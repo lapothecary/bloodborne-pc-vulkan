@@ -5,6 +5,9 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 #include "render/vk_vsm_shadow_memo.h"
 #include "textures/texture_cache.h"
@@ -27,7 +30,13 @@ struct NativeSamplerSlot {
 };
 std::array<NativeSamplerSlot, kMaxNativeSamplers> g_sampler_slots{};
 
-// N2.1: Seqlock 4-way set-associative content-deduplicated native T# SRV/UAV table (uid = 1..65535).
+inline void CpuRelax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_pause();
+#endif
+}
+
+// N2.1: Seqlock 16-way set-associative content-deduplicated native T# SRV/UAV table (uid = 1..65535).
 struct NativeSrvSlot {
     std::atomic<u32> seq{0}; // 0 = empty, odd = writing, even != 0 = ready
     u64 clean_qw[4]{0, 0, 0, 0};
@@ -35,10 +44,13 @@ struct NativeSrvSlot {
     u8 gen8{0};
     bool is_immutable{false};
 };
-constexpr u32 kSrvBucketCount = kMaxNativeSrvs / 4u; // 16384 buckets x 4 ways
+constexpr u32 kSrvWays = 16u;
+constexpr u32 kSrvWayShift = 4u;
+constexpr u32 kSrvBucketCount = kMaxNativeSrvs / kSrvWays; // 4096 buckets x 16 ways
 std::array<NativeSrvSlot, kMaxNativeSrvs> g_srv_slots{};
 std::array<u8, kSrvBucketCount> g_srv_bucket_clock{};
 std::array<std::mutex, 64> g_srv_bucket_locks{};
+std::atomic<u64> g_srv_evictions{0};
 
 void PushEvent(const Event& ev) {
     std::scoped_lock lock{g_queue_mutex};
@@ -186,8 +198,8 @@ u16 RegisterNativeSrv(void* tsharp_8dw, u32 resource_id, bool is_immutable) noex
 
     std::scoped_lock lk{g_srv_bucket_locks[bucket & 63u]};
     u32 empty_uid = 0u;
-    for (u32 w = first_way; w < 4u; ++w) {
-        const u32 uid = (bucket << 2) | w;
+    for (u32 w = first_way; w < kSrvWays; ++w) {
+        const u32 uid = (bucket << kSrvWayShift) | w;
         auto& s = g_srv_slots[uid];
         const u32 seq = s.seq.load(std::memory_order_relaxed);
         if (seq == 0u) {
@@ -198,6 +210,9 @@ u16 RegisterNativeSrv(void* tsharp_8dw, u32 resource_id, bool is_immutable) noex
         }
         if (s.clean_qw[0] == raw[0] && s.clean_qw[1] == raw[1] &&
             s.clean_qw[2] == raw[2] && s.clean_qw[3] == raw[3]) {
+            if (is_immutable && !s.is_immutable) {
+                s.is_immutable = true;
+            }
             out_dw[7] = (kSrvTagMagic << 24) | (static_cast<u32>(s.gen8) << 16) | uid;
             return static_cast<u16>(uid);
         }
@@ -205,9 +220,22 @@ u16 RegisterNativeSrv(void* tsharp_8dw, u32 resource_id, bool is_immutable) noex
 
     u32 target_uid = empty_uid;
     if (target_uid == 0u) {
+        g_srv_evictions.fetch_add(1u, std::memory_order_relaxed);
+        const u32 span = kSrvWays - first_way;
         const u32 clk = g_srv_bucket_clock[bucket]++;
-        const u32 way = (bucket == 0u) ? (1u + (clk % 3u)) : (clk & 3u);
-        target_uid = (bucket << 2) | way;
+        // Prefer evicting non-immutable (transient/RT/Scaleform) entries before permanent assets.
+        for (u32 probe = 0u; probe < span; ++probe) {
+            const u32 way = first_way + ((clk + probe) % span);
+            const u32 cand_uid = (bucket << kSrvWayShift) | way;
+            if (!g_srv_slots[cand_uid].is_immutable) {
+                target_uid = cand_uid;
+                break;
+            }
+        }
+        if (target_uid == 0u) {
+            const u32 way = first_way + (clk % span);
+            target_uid = (bucket << kSrvWayShift) | way;
+        }
     }
 
     auto& s = g_srv_slots[target_uid];
@@ -273,9 +301,13 @@ bool ReadNativeSrvByUid(u16 uid, u8 expected_gen8, Gcn::Image& out_clean_tsharp)
         return false;
     }
     const auto& s = g_srv_slots[uid];
-    for (u32 tries = 0; tries < 4u; ++tries) {
+    for (u32 tries = 0; tries < 1024u; ++tries) {
         const u32 seq1 = s.seq.load(std::memory_order_acquire);
-        if (seq1 == 0u || (seq1 & 1u) != 0u) {
+        if (seq1 == 0u) {
+            return false;
+        }
+        if ((seq1 & 1u) != 0u) [[unlikely]] {
+            CpuRelax();
             continue;
         }
         const u8 slot_gen = s.gen8;
@@ -286,15 +318,52 @@ bool ReadNativeSrvByUid(u16 uid, u8 expected_gen8, Gcn::Image& out_clean_tsharp)
         raw[3] = s.clean_qw[3];
         std::atomic_thread_fence(std::memory_order_acquire);
         const u32 seq2 = s.seq.load(std::memory_order_relaxed);
-        if (seq1 == seq2) {
+        if (seq1 == seq2) [[likely]] {
             if (slot_gen != expected_gen8) {
                 return false;
             }
             std::memcpy(&out_clean_tsharp, raw, sizeof(out_clean_tsharp));
             return true;
         }
+        CpuRelax();
     }
     return false;
+}
+
+bool ValidateNativeSrvTag(u32 dw7, u64 qw0, u64 qw1, u64 qw2, u32 dw6) noexcept {
+    if ((dw7 >> 24) != kSrvTagMagic) {
+        return false;
+    }
+    const u32 uid = dw7 & 0xFFFFu;
+    const u8 tag_gen = static_cast<u8>((dw7 >> 16) & 0xFFu);
+    if (uid == 0u || uid >= kMaxNativeSrvs || tag_gen == 0u) {
+        return false;
+    }
+    const auto& s = g_srv_slots[uid];
+    for (u32 tries = 0; tries < 64u; ++tries) {
+        const u32 seq1 = s.seq.load(std::memory_order_acquire);
+        if (seq1 == 0u) {
+            return false;
+        }
+        if ((seq1 & 1u) != 0u) [[unlikely]] {
+            CpuRelax();
+            continue;
+        }
+        const bool match = (s.gen8 == tag_gen) && (s.clean_qw[0] == qw0) &&
+                           (s.clean_qw[1] == qw1) && (s.clean_qw[2] == qw2) &&
+                           (static_cast<u32>(s.clean_qw[3]) == dw6);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const u32 seq2 = s.seq.load(std::memory_order_relaxed);
+        if (seq1 == seq2) [[likely]] {
+            return match;
+        }
+        CpuRelax();
+    }
+    return false;
+}
+
+u64 SrvEvictionCount() noexcept {
+    return g_srv_evictions.load(std::memory_order_relaxed);
 }
 
 u16 ImmutableRoEpoch16() noexcept {

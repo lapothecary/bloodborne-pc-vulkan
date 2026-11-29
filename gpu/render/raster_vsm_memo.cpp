@@ -1518,6 +1518,7 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         for (u32 i = 0; i < pending_face.num_draws; ++i) {
             auto& d = pending_face.draws[i];
             RestoreStageBChunks(lp.regs, d.regs_chunks);
+            ++lp.dyn_reg_epoch;
             lp.last_cb_extent = d.cb_extent;
             lp.last_db_extent = d.db_extent;
             lp.last_cb_uid = d.cb_uid;
@@ -1555,6 +1556,7 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         }
 
         RestoreStageBChunks(lp.regs, caller_chunks);
+        ++lp.dyn_reg_epoch;
         lp.last_cb_extent = caller_cb_extent;
         lp.last_db_extent = caller_db_extent;
         lp.last_cb_uid = caller_cb_uid;

@@ -1956,6 +1956,7 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         const auto saved_db_uid = lp.last_db_uid;
 
         RestoreStageBChunks(lp.regs, open.base_chunks);
+        ++lp.dyn_reg_epoch;
         lp.regs.num_indices = open.num_verts;
         lp.regs.index_offset = 0u;
         lp.regs.primitive_type = open.prim_type;
@@ -1984,6 +1985,7 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         }
 
         RestoreStageBChunks(lp.regs, saved_chunks);
+        ++lp.dyn_reg_epoch;
         lp.last_cb_extent = saved_cb_extent;
         lp.last_db_extent = saved_db_extent;
         lp.last_cb_uid = saved_cb_uid;

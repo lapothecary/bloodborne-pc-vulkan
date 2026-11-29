@@ -55,8 +55,8 @@ inline bb_native_stream::SetDynamicStatePayload ExtractDynamicState(const Gcn::R
     for (u32 i = 0; i < 4u; ++i) {
         d.blend_rgba[i] = BitsToFloat(regs.reg_array[0xA105 + i]);
     }
-    d.depth_bias_const = BitsToFloat(regs.reg_array[0xA2E0]);
-    d.depth_bias_slope = BitsToFloat(regs.reg_array[0xA2E1]);
+    d.depth_bias_const = BitsToFloat(regs.reg_array[0xA2E1]);
+    d.depth_bias_slope = BitsToFloat(regs.reg_array[0xA2E0]) / 16.0f;
     d.depth_bias_clamp = BitsToFloat(regs.reg_array[0xA2DF]);
     d.depth_bounds_min = BitsToFloat(regs.reg_array[0xA008]);
     d.depth_bounds_max = BitsToFloat(regs.reg_array[0xA009]);

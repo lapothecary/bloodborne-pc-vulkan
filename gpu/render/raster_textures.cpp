@@ -590,7 +590,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
         const auto data_fmt = tsharp.GetDataFmt();
         const auto num_fmt = tsharp.GetNumberFmt();
-        if (tsharp.Address() == 0 || data_fmt == Gcn::DataFormat::FormatInvalid) {
+        if (tsharp.Address() == 0 || data_fmt == Gcn::DataFormat::FormatInvalid ||
+            (image_desc.is_depth && data_fmt != Gcn::DataFormat::Format16 &&
+             data_fmt != Gcn::DataFormat::Format32)) {
             bind_null();
             continue;
         }
@@ -970,6 +972,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         image.backing && image.backing->subresource_states.empty() &&
                         layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
                         image.backing->state.access_mask == vk::AccessFlagBits2::eShaderRead &&
+                        (image.backing->state.pl_stage &
+                         vk::PipelineStageFlagBits2::eAllGraphics) ==
+                            vk::PipelineStageFlagBits2::eAllGraphics &&
                         !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
                         const auto& raw_sharp = resolved_tagged_sharps[binding_index];
                         const u32 raw_dw7 = reinterpret_cast<const u32*>(&raw_sharp)[7];
@@ -1107,6 +1112,9 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
         : u8(std::clamp(BbSettings::Get().anisotropic.load(std::memory_order_relaxed), 0, 16));
     const u64 cur_evict_gen = texture_cache.SamplerEvictGeneration();
 
+    const bool allow_smp_fast =
+        bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SamplerFastCache);
+
     for (u32 idx = 0; idx < samplers.size(); ++idx) {
         const u32 packed = samplers[idx];
         const u16 uid = static_cast<u16>(packed & 0xFFFu);
@@ -1116,7 +1124,8 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
         if (uid != 0u && uid < VideoCore::DirectTextures::kMaxNativeSamplers &&
             native_sampler_cache) [[likely]] {
             auto& sc = native_sampler_cache[uid];
-            if (sc.handles[variant] && sc.touched_ticks[variant] == cur_evict_gen &&
+            if (allow_smp_fast && sc.handles[variant] &&
+                sc.touched_ticks[variant] == cur_evict_gen &&
                 sc.forced_aniso == forced_aniso && sc.forced_aniso_off == aniso_off &&
                 (variant == 2u || sc.bias_bits == color_bias_bits) &&
                 sc.bc_base.base_addr == bc_base.base_addr) [[likely]] {
@@ -1200,7 +1209,7 @@ void Rasterizer::BindNativeTextures(
     const Shader::Info& stage, std::span<const bb_native_stream::NativeSrvBinding> srvs,
     std::span<const u32> samplers, u32 ta_bc_base_addr, Shader::Backend::Bindings& binding,
     u32& write_index, bool& barrier, u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast,
-    u32& out_smp_slow) {
+    u32& out_smp_slow, u32* out_srv_uid_miss) {
     if (srvs.empty()) {
         if (!samplers.empty()) {
             BB_SECTION(BindTextures);
@@ -1216,13 +1225,17 @@ void Rasterizer::BindNativeTextures(
     // Fast-path (2-tier O(1)):
     //   Tier 1: `native_srv_fast_cache[uid]` for settled DirectImmutable assets (~2 ns).
     //   Tier 2: `native_srv_cache[uid]` for already-settled `GpuModified` RT/Shadow/SSAO/IBL SRVs
-    //           in `eShaderReadOnlyOptimal`, preventing a single shadow-map slot from invalidating
+    //           in `eShaderReadOnlyOptimal` with full graphics-stage Sync2 visibility (`eAllGraphics`),
+    //           non-proxied, non-prompt, preventing a single shadow-map slot from invalidating
     //           the entire stage's O(1) hits (0 `ReadNativeSrvByUid`, 0 `ImageDescHash`, 0 sets).
-    if (native_srv_fast_cache && native_srv_cache && !BbToggle::Disabled(BbToggle::TextureSetMemo) &&
+    if (bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SrvFastCache) &&
+        native_srv_fast_cache && native_srv_cache && !BbToggle::Disabled(BbToggle::TextureSetMemo) &&
         !(ui_pass_started && stage.sw_stage == Shader::SwStage::Fragment &&
           BbSettings::Get().ui_upscale.load(std::memory_order_relaxed))) [[likely]] {
         const u16 cur_imm_epoch16 = VideoCore::DirectTextures::ImmutableRoEpoch16();
         const u64 cur_reg_gen = texture_cache.RegistryGeneration();
+        const bool reduced_proxies = scene_targets && scene_targets->Reduced();
+        const bool prompts_active = prompts && prompts->Active();
         const u8 tq_bits = static_cast<u8>(
             std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
             << 4);
@@ -1238,6 +1251,14 @@ void Rasterizer::BindNativeTextures(
             const u64 qw0 = static_cast<u64>(sb.dw0) | (static_cast<u64>(sb.dw1) << 32);
             auto& fe = native_srv_fast_cache[uid];
             const auto& res = stage.images[i];
+            if (res.is_depth) {
+                const auto dfmt = Gcn::RemapDataFormat(
+                    static_cast<Gcn::DataFormat>((sb.dw1 >> 20) & 0x3Fu));
+                if (dfmt != Gcn::DataFormat::Format16 && dfmt != Gcn::DataFormat::Format32) {
+                    fast_ok = false;
+                    break;
+                }
+            }
             const u8 rflags = (u8(res.is_depth) << 1) | (u8(res.is_array) << 2) | tq_bits;
             if (fe.valid && fe.dw7_tag == dw7 && fe.qw0 == qw0 && fe.res_flags == rflags) [[likely]] {
                 if (fe.imm_epoch16 != cur_imm_epoch16) [[unlikely]] {
@@ -1255,6 +1276,9 @@ void Rasterizer::BindNativeTextures(
                             img.backing->subresource_states.empty() &&
                             img.backing->state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
                             img.backing->state.access_mask == vk::AccessFlagBits2::eShaderRead &&
+                            (img.backing->state.pl_stage &
+                             vk::PipelineStageFlagBits2::eAllGraphics) ==
+                                vk::PipelineStageFlagBits2::eAllGraphics &&
                             static_cast<VkImageView>(fe.view) != VK_NULL_HANDLE;
                     }
                     if (!still_ok) {
@@ -1271,7 +1295,8 @@ void Rasterizer::BindNativeTextures(
             }
 
             // Tier 2: Settled RT/Depth/Shadow map or non-fast-cached immutable SRV via O(1)
-            // `native_srv_cache[uid]` (`ViewMemo` + active-target & layout safety checks).
+            // `native_srv_cache[uid]` (`ViewMemo` + active-target, Sync2 `pl_stage`, proxy & prompt
+            // safety checks).
             const u8 gen8 = static_cast<u8>((dw7 >> 16) & 0xFFu);
             const auto& slow = native_srv_cache[uid];
             bool tier2_ok = false;
@@ -1292,19 +1317,31 @@ void Rasterizer::BindNativeTextures(
                     auto& img = texture_cache.GetImageUntouched(slow.found_id);
                     constexpr auto BadTier2Flags =
                         VideoCore::ImageFlagBits::Dirty | VideoCore::ImageFlagBits::SharedHotPage;
+                    const bool prompt_bypass =
+                        prompts_active &&
+                        (img.prompt_icon || img.prompt_atlas || img.MaybePromptIcon());
+                    const bool proxy_bypass =
+                        reduced_proxies && !res.needs_native && img.scene_proxy;
                     if (img.image_uid == slow.found_uid && img.backing &&
                         img.backing == slow.view_memo.backing && !img.binding.needs_rebind &&
-                        !img.binding.is_target && !VideoCore::True(img.flags & BadTier2Flags) &&
+                        !img.binding.is_target && !prompt_bypass && !proxy_bypass &&
+                        !VideoCore::True(img.flags & BadTier2Flags) &&
                         img.backing->subresource_states.empty() &&
                         img.backing->state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
                         img.backing->state.access_mask == vk::AccessFlagBits2::eShaderRead &&
+                        (img.backing->state.pl_stage &
+                         vk::PipelineStageFlagBits2::eAllGraphics) ==
+                            vk::PipelineStageFlagBits2::eAllGraphics &&
                         !texture_cache.GetAssociatedDepth(img)) {
                         tier2_view =
                             texture_cache.GetImageView(slow.view_memo.view_id).image_view.get();
                         if (static_cast<VkImageView>(tier2_view) != VK_NULL_HANDLE) {
                             tier2_ok = true;
+                            img.usage.texture = 1u;
+                            texture_cache.MarkFound(slow.found_id);
                             texture_cache.NoteMtImageAccess(slow.found_id);
-                            if (slow.found_direct_immutable &&
+                            if (slow.found_direct_immutable && !img.scene_proxy &&
+                                !img.prompt_icon && !img.prompt_atlas && !img.MaybePromptIcon() &&
                                 !VideoCore::True(img.flags &
                                                  VideoCore::ImageFlagBits::GpuModified)) {
                                 fe.qw0 = qw0;
@@ -1368,13 +1405,37 @@ void Rasterizer::BindNativeTextures(
     std::array<Gcn::Image, Shader::NUM_IMAGES> local_sharps{};
     for (u32 i = 0; i < stage_img_cnt; ++i) {
         const auto& sb = srvs[i];
+        const auto& idesc = stage.images[i];
         const u32 dw7 = sb.dw7_tag;
         const u16 uid = static_cast<u16>(dw7 & 0xFFFFu);
         const u8 gen8 = static_cast<u8>((dw7 >> 16) & 0xFFu);
         Gcn::Image tsharp{};
-        if ((dw7 >> 24) == VideoCore::DirectTextures::kSrvTagMagic &&
-            VideoCore::DirectTextures::ReadNativeSrvByUid(uid, gen8, tsharp)) {
-            reinterpret_cast<u32*>(&tsharp)[7] = dw7;
+        if ((dw7 >> 24) == VideoCore::DirectTextures::kSrvTagMagic && uid != 0u) {
+            if (VideoCore::DirectTextures::ReadNativeSrvByUid(uid, gen8, tsharp)) {
+                reinterpret_cast<u32*>(&tsharp)[7] = dw7;
+            } else [[unlikely]] {
+                if (out_srv_uid_miss) {
+                    ++(*out_srv_uid_miss);
+                }
+                static std::atomic<u32> miss_logs{0};
+                const u32 n = miss_logs.fetch_add(1u, std::memory_order_relaxed);
+                if (n < 8u) {
+                    std::printf("[NativeStream] ReadNativeSrvByUid MISS #%u: uid=%u gen8=%u "
+                                "dw0=0x%08x dw1=0x%08x pgm=%016llx slot=%u evictions=%llu\n",
+                                n + 1u, uid, u32(gen8), sb.dw0, sb.dw1,
+                                static_cast<unsigned long long>(stage.pgm_hash), i,
+                                static_cast<unsigned long long>(
+                                    VideoCore::DirectTextures::SrvEvictionCount()));
+                }
+            }
+        }
+        if (!tsharp.Valid()) {
+            tsharp = Gcn::Image::Null(idesc.is_depth);
+        } else if (idesc.is_depth) {
+            const auto dfmt = tsharp.GetDataFmt();
+            if (dfmt != Gcn::DataFormat::Format16 && dfmt != Gcn::DataFormat::Format32) {
+                tsharp = Gcn::Image::Null(true);
+            }
         }
         local_sharps[i] = tsharp;
     }

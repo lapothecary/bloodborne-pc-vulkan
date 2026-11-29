@@ -163,6 +163,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_COPY_THREADS` | =N (0-16): threads for large guest memory copies |
 | `BB_CORE_RESERVE` | =0 / 1: keep the game's threads off a reserved core (Linux, SMT CPUs with 6+ cores) |
 | `BB_CSM_CADENCE` | =0 / 1 / 2 / 3: far directional CSM Cascade 2 & 3 temporal cadence (0 off, 1 adaptive default, 2 2-phase, 3 4-phase) |
+| `BB_CSM_SLOPE_BIAS` | =float (default 4.0, 0: raw gparam 0.005): minimum slope-scaled depth bias floor for CSM shadow atlas passes |
+| `BB_CSM_CONST_BIAS` | =float (default 100.0): minimum constant depth bias floor (D32_SFLOAT ULPs) for CSM shadow atlas passes |
+| `BB_CSM_BIAS_CLAMP` | =float (default 0.01): depth bias clamp for CSM shadow atlas passes |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
@@ -601,6 +604,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_NATIVE_SHADER_MIN` | =0..118: lower index bound for native SPIR-V shader bisection |
 | `BB_NATIVE_SHADER_SKIP_MAX` | =0..118: upper index bound to skip in native SPIR-V shader registry |
 | `BB_NATIVE_SHADER_SKIP_MIN` | =0..118: lower index bound to skip in native SPIR-V shader registry |
+| `BB_NATIVE_STREAM_MASK` | =0xFF: Stage 5 NativeStream sub-feature bitmask (`0x01` BeginRP, `0x02` SrvFast, `0x04` SmpFast, `0x08` DynDelta, `0x10` BatchOvr, `0x20` ReuseVB, `0x40` RawPm4Intern, `0x80` SteadyPassMemo; default `0xFF`) |
 | `BB_NATIVE_STREAM_SHADOW` | =1: Stage 5 shadow parity & specSkip verification audit (default 0) |
 | `BB_NATIVE_VK_MASK` | =hex: Native Vulkan resource bitmask (bit 0 = N1 buffers, bit 1 = N2 textures) |
 | `BB_NGX_LOG` | =1 / 2: NVIDIA NGX log into the port's (2: verbose) |

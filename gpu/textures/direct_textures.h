@@ -34,7 +34,7 @@ inline constexpr u32 kSamplerTagMagic = 0x2Au;      // 6-bit magic in S# dword 3
 inline constexpr u32 kMaxNativeSamplers = 4096u;    // uid = 1..4095
 
 inline constexpr u32 kSrvTagMagic = 0xB2u;          // 8-bit magic in T# dword 7 bits [31:24]
-inline constexpr u32 kMaxNativeSrvs = 65536u;       // 16384 buckets x 4 ways, uid = 1..65535
+inline constexpr u32 kMaxNativeSrvs = 65536u;       // 4096 buckets x 16 ways, uid = 1..65535
 
 enum class EventKind : u8 {
     RetireRange = 0,
@@ -65,6 +65,11 @@ u16 RegisterNativeSrv(void* tsharp_8dw, u32 resource_id, bool is_immutable) noex
 [[nodiscard]] u16 UnpackAndCleanSrv(Gcn::Image& tsharp, u8& out_gen8) noexcept;
 [[nodiscard]] bool ReadNativeSrvByUid(u16 uid, u8 expected_gen8,
                                       Gcn::Image& out_clean_tsharp) noexcept;
+/// Lock-free Stage-A verification that `dw7` still maps to the exact live 7-dword T# (`dw0..dw6`)
+/// in `g_srv_slots[uid]`, preventing stale/evicted/mutated tags from ever producing a null texture
+/// on Stage B.
+[[nodiscard]] bool ValidateNativeSrvTag(u32 dw7, u64 qw0, u64 qw1, u64 qw2, u32 dw6) noexcept;
+[[nodiscard]] u64 SrvEvictionCount() noexcept;
 
 // Phase 3.1: Non-zero 16-bit epoch bumped only when a DirectImmutable image is unregistered or
 // transitions out of its settled read-only ShaderReadOnlyOptimal state.

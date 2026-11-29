@@ -123,7 +123,7 @@ inline bb_native_stream::SetDynamicStatePayload ExtractNativeDynamicState(
         d.blend_rgba[i] = regs.blend_constants[i];
     }
     d.depth_bias_const = regs.poly_offset.front_offset;
-    d.depth_bias_slope = regs.poly_offset.front_scale;
+    d.depth_bias_slope = regs.poly_offset.front_scale / 16.0f;
     d.depth_bias_clamp = regs.poly_offset.depth_bias;
     d.depth_bounds_min = regs.depth_bounds_min;
     d.depth_bounds_max = regs.depth_bounds_max;
@@ -1305,7 +1305,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         };
         if (verify || indirect || pipeline == nullptr || FrameCapture::Active() ||
             Breadcrumbs::Enabled() || DynCheck::Enabled() || BbCeStats::Enabled() ||
-            (occlusion && occlusion->Events() != 0)) {
+            (occlusion && occlusion->Events() != 0) ||
+            (batch_override != nullptr &&
+             !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_BatchOverride))) {
             note_rej(NativeStageAReject::PreGate);
         } else {
             const auto* gpipe = static_cast<const GraphicsPipeline*>(pipeline);
@@ -1314,10 +1316,13 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             const auto& gkey = gpipe->GetGraphicsKey();
             const auto* ps_st = gpipe->GetStages()[u32(Shader::SwStage::Fragment)];
             const u64 ps_hash = ps_st ? ps_st->pgm_hash : 0ull;
+            const bool allow_raw_intern =
+                bb_native_stream::SubEnabled(bb_native_stream::kNsBit_RawPm4Intern);
             u16 n_rs_id = pkt_rs_id;
             u16 n_bs_id = pkt_bs_id;
             u16 n_ds_id = pkt_ds_id;
-            if (n_rs_id == 0u || n_bs_id == 0u || n_ds_id == 0u) [[unlikely]] {
+            if ((n_rs_id == 0u || n_bs_id == 0u || n_ds_id == 0u) && allow_raw_intern)
+                [[unlikely]] {
                 InternStateIdsFromRegs(regs, n_rs_id, n_bs_id, n_ds_id);
             }
             const auto cur_cmode = regs.color_control.mode;
@@ -1370,6 +1375,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 const bool cur_dvalid = regs.depth_buffer.DepthValid();
                 const bool cur_svalid = regs.depth_buffer.StencilValid();
                 const bool need_begin_pass =
+                    !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SteadyPassMemo) ||
                     !native_stage_a_pass.valid || is_clear_draw ||
                     cur_cb_mask != native_stage_a_pass.cb_mask ||
                     gkey.mrt_mask != native_stage_a_pass.mrt_mask ||
@@ -1386,8 +1392,16 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 const auto n_stages = gpipe->GetStages();
                 const BatchedLightStageOverride* vs_ovr = nullptr;
                 bool stages_native_ok = true;
+                if (need_begin_pass &&
+                    !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_BeginRenderPass)) {
+                    note_rej(NativeStageAReject::PassChange);
+                    stages_native_ok = false;
+                }
                 u32 scan_slot = 0u;
                 for (const auto* stage : n_stages) {
+                    if (!stages_native_ok) {
+                        break;
+                    }
                     if (!stage) {
                         continue;
                     }
@@ -1439,12 +1453,17 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     }
                     for (const auto& idesc : stage->images) {
                         const auto& sf = idesc.sharp_fetch;
+                        bool any_unknown = false;
+                        for (u32 k = 0; k < 8u; ++k) {
+                            if (sf.offsets[k] == Shader::UNKNOWN_LOCATION) {
+                                any_unknown = true;
+                                break;
+                            }
+                        }
                         if (idesc.is_written ||
                             idesc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
                             idesc.is_r128 || idesc.post_op != Shader::SharpFetchPostOp::None ||
-                            sf.load_mask != 0xFFu || sf.offsets[0] == Shader::UNKNOWN_LOCATION ||
-                            sf.offsets[1] == Shader::UNKNOWN_LOCATION ||
-                            sf.offsets[7] == Shader::UNKNOWN_LOCATION) {
+                            sf.load_mask != 0xFFu || any_unknown) {
                             note_rej(NativeStageAReject::SrvMeta);
                             stages_native_ok = false;
                             break;
@@ -1455,7 +1474,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     }
                     for (const auto& sdesc : stage->samplers) {
                         const auto& sf = sdesc.sharp_fetch;
-                        if ((sf.load_mask & 8u) == 0u || sf.offsets[3] == Shader::UNKNOWN_LOCATION) {
+                        if (!allow_raw_intern &&
+                            (sdesc.post_op != Shader::SharpFetchPostOp::None ||
+                             sf.load_mask != 0xFu ||
+                             sf.offsets[3] == Shader::UNKNOWN_LOCATION)) {
                             note_rej(NativeStageAReject::SmpTag);
                             stages_native_ok = false;
                             break;
@@ -1483,16 +1505,19 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 n_ok &= nw.Emit(bb_native_stream::CmdOp::SetPipelineState, 0u, pp);
 
                 // 2. Delta SetDynamicState (1-cycle epoch fast-skip when regs & rs_id unchanged)
+                const bool allow_dyn_delta =
+                    bb_native_stream::SubEnabled(bb_native_stream::kNsBit_DynDeltaSkip);
                 const u64 cur_dyn_epoch = liverpool->dyn_reg_epoch;
                 const bool dyn_fast_skip =
-                    !need_begin_pass && native_stage_a_pass.has_dyn &&
+                    allow_dyn_delta && !need_begin_pass && !batch_override &&
+                    native_stage_a_pass.has_dyn &&
                     native_stage_a_pass.last_dyn_epoch == cur_dyn_epoch &&
                     native_stage_a_pass.last_rs_id == n_rs_id;
                 bb_native_stream::SetDynamicStatePayload cur_dyn{};
                 u8 dflags = 0u;
                 if (!dyn_fast_skip) {
                     cur_dyn = ExtractNativeDynamicState(regs, n_rs_id);
-                    if (need_begin_pass || !native_stage_a_pass.has_dyn) {
+                    if (!allow_dyn_delta || need_begin_pass || !native_stage_a_pass.has_dyn) {
                         dflags = 0xFFu;
                     } else {
                         const auto& prev = native_stage_a_pass.last_dyn;
@@ -1685,14 +1710,30 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
 
                 const u32 n_vsc = static_cast<u32>(active_n_vs->size());
                 const bool can_cache_n_vs = n_vsc > 0u && n_vsc <= stage_a_last_vsharps.size();
-                const bool gen_hit_n_vs =
+                bool gen_hit_n_vs =
                     can_cache_n_vs && fast_vs_gen != 0u && fast_vs_gen == stage_a_last_vsharps_gen &&
                     stage_a_last_num_vsharps == n_vsc;
+                if (gen_hit_n_vs && bb_native_stream::ShadowVerifyEnabled()) [[unlikely]] {
+                    if (std::memcmp(active_n_vs->data(), stage_a_last_vsharps.data(),
+                                    n_vsc * sizeof(Gcn::Buffer)) != 0) {
+                        static u32 s_vs_gen_warn = 0u;
+                        if (s_vs_gen_warn < 8u) {
+                            ++s_vs_gen_warn;
+                            std::printf("[NativeStream-Parity] V# gen mismatch #%u: gen=%llu "
+                                        "n_vsc=%u\n",
+                                        s_vs_gen_warn,
+                                        static_cast<unsigned long long>(fast_vs_gen), n_vsc);
+                            std::fflush(stdout);
+                        }
+                        gen_hit_n_vs = false;
+                    }
+                }
                 const bool reuse_n_vs =
-                    gen_hit_n_vs ||
-                    (can_cache_n_vs && stage_a_last_num_vsharps == n_vsc &&
-                     std::memcmp(active_n_vs->data(), stage_a_last_vsharps.data(),
-                                 n_vsc * sizeof(Gcn::Buffer)) == 0);
+                    bb_native_stream::SubEnabled(bb_native_stream::kNsBit_ReuseVsharps) &&
+                    (gen_hit_n_vs ||
+                     (can_cache_n_vs && stage_a_last_num_vsharps == n_vsc &&
+                      std::memcmp(active_n_vs->data(), stage_a_last_vsharps.data(),
+                                  n_vsc * sizeof(Gcn::Buffer)) == 0));
 
                 const u8 vb_flags = static_cast<u8>(
                     (is_indexed ? bb_native_stream::kVbFlagIndexed : 0u) |
@@ -1785,24 +1826,74 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     for (u32 i = 0; i < num_srvs; ++i) {
                         const auto& idesc = stage->images[i];
                         const auto& sf = idesc.sharp_fetch;
-                        u32 dw7 = flat[sf.offsets[7]];
-                        if ((dw7 >> 24) != VideoCore::DirectTextures::kSrvTagMagic ||
-                            (dw7 & 0xFFFFu) == 0u) [[unlikely]] {
-                            // Scaleform UI / raw PM4 untagged T#: intern lock-free on a stack copy.
-                            const Gcn::Image raw_t = idesc.GetSharpDirect(flat);
-                            u32 tmp_t[8];
-                            std::memcpy(tmp_t, &raw_t, sizeof(tmp_t));
-                            if (VideoCore::DirectTextures::RegisterNativeSrv(tmp_t, 0u, false) !=
-                                0u) {
-                                dw7 = tmp_t[7];
-                            } else {
-                                note_rej(NativeStageAReject::SrvTag);
-                                n_ok = false;
-                                break;
+                        u32 raw_dw[8];
+                        const u32 o0 = sf.offsets[0];
+                        if (sf.offsets[1] == o0 + 1u && sf.offsets[2] == o0 + 2u &&
+                            sf.offsets[3] == o0 + 3u && sf.offsets[4] == o0 + 4u &&
+                            sf.offsets[5] == o0 + 5u && sf.offsets[6] == o0 + 6u &&
+                            sf.offsets[7] == o0 + 7u) [[likely]] {
+                            std::memcpy(raw_dw, flat + o0, sizeof(raw_dw));
+                        } else {
+                            for (u32 k = 0; k < 8u; ++k) {
+                                raw_dw[k] = flat[sf.offsets[k]];
                             }
                         }
-                        const bb_native_stream::NativeSrvBinding sb{
-                            dw7, flat[sf.offsets[0]], flat[sf.offsets[1]]};
+                        u32 dw0 = raw_dw[0];
+                        u32 dw1 = raw_dw[1];
+                        u32 dw7 = raw_dw[7];
+                        bool force_null = (dw0 == 0u && (dw1 & 0x3Fu) == 0u);
+                        if (!force_null && idesc.is_depth) {
+                            const auto dfmt = Gcn::RemapDataFormat(
+                                static_cast<Gcn::DataFormat>((dw1 >> 20) & 0x3Fu));
+                            if (dfmt != Gcn::DataFormat::Format16 &&
+                                dfmt != Gcn::DataFormat::Format32) {
+                                force_null = true;
+                            }
+                        }
+                        if (force_null) [[unlikely]] {
+                            dw0 = 0u;
+                            dw1 = 0u;
+                            dw7 = 0u;
+                        } else {
+                            // Verify the embedded `dw7` tag against `g_srv_slots[uid]` (`gen8` +
+                            // all 7 T# dwords `dw0..dw6`) so an evicted slot, in-place mutated T#,
+                            // or raw PM4 untagged T# is NEVER passed to Stage B with a stale tag!
+                            u64 qw0 = 0u, qw1 = 0u, qw2 = 0u;
+                            std::memcpy(&qw0, &raw_dw[0], sizeof(u64));
+                            std::memcpy(&qw1, &raw_dw[2], sizeof(u64));
+                            std::memcpy(&qw2, &raw_dw[4], sizeof(u64));
+                            const u32 dw6 = raw_dw[6];
+                            if (!VideoCore::DirectTextures::ValidateNativeSrvTag(
+                                    dw7, qw0, qw1, qw2, dw6)) [[unlikely]] {
+                                const bool was_untagged =
+                                    (dw7 >> 24) != VideoCore::DirectTextures::kSrvTagMagic ||
+                                    (dw7 & 0xFFFFu) == 0u;
+                                if (was_untagged && !allow_raw_intern) {
+                                    note_rej(NativeStageAReject::SrvTag);
+                                    n_ok = false;
+                                    break;
+                                }
+                                Gcn::Image raw_t{};
+                                std::memcpy(&raw_t, raw_dw, sizeof(raw_dw));
+                                if (raw_t.Address() == 0u || !raw_t.Valid()) {
+                                    dw0 = 0u;
+                                    dw1 = 0u;
+                                    dw7 = 0u;
+                                } else {
+                                    u32 tmp_t[8];
+                                    std::memcpy(tmp_t, raw_dw, sizeof(tmp_t));
+                                    if (VideoCore::DirectTextures::RegisterNativeSrv(
+                                            tmp_t, 0u, false) != 0u) {
+                                        dw7 = tmp_t[7];
+                                    } else {
+                                        note_rej(NativeStageAReject::SrvTag);
+                                        n_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        const bb_native_stream::NativeSrvBinding sb{dw7, dw0, dw1};
                         std::memcpy(bout, &sb, sizeof(sb));
                         bout += 3u;
                     }
@@ -1811,15 +1902,17 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     }
                     for (u32 s = 0; s < num_smps; ++s) {
                         const auto& sdesc = stage->samplers[s];
-                        const auto& sf = sdesc.sharp_fetch;
-                        const u32 dw3 = flat[sf.offsets[3]];
-                        u16 uid = 0u;
-                        if (((dw3 >> 24) & 0x3Fu) == VideoCore::DirectTextures::kSamplerTagMagic &&
-                            ((dw3 >> 12) & 0xFFFu) != 0u) [[likely]] {
-                            uid = static_cast<u16>((dw3 >> 12) & 0xFFFu);
-                        } else {
-                            // Scaleform UI / raw PM4 untagged S#: intern lock-free on a stack copy.
-                            const Gcn::Sampler raw_s = sdesc.GetSharpDirect(flat);
+                        // `GetSharpDirect` applies any `post_op` (clamp overrides, single-LOD
+                        // aniso disable) and constant-folded dwords; `UnpackAndCleanSampler`
+                        // verifies the `dw3` tag AND all 16 bytes against `g_sampler_slots[uid]`.
+                        Gcn::Sampler raw_s = sdesc.GetSharpDirect(flat);
+                        u16 uid = VideoCore::DirectTextures::UnpackAndCleanSampler(raw_s);
+                        if (uid == 0u) [[unlikely]] {
+                            if (!allow_raw_intern) {
+                                note_rej(NativeStageAReject::SmpTag);
+                                n_ok = false;
+                                break;
+                            }
                             u32 tmp_s[4];
                             std::memcpy(tmp_s, &raw_s, sizeof(tmp_s));
                             uid = VideoCore::DirectTextures::RegisterNativeSampler(tmp_s);
@@ -1835,19 +1928,18 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         break;
                     }
 
-                    u32 r_cur = 0u;
                     const VAddr pgm_base = st_ovr ? st_ovr->pgm_base : stage->pgm_base;
                     const u64 ring_align = std::max<u64>(instance.StorageMinAlignment(),
                                                          instance.UniformMinAlignment());
                     const bool is_vs_motion =
                         (gkey.motion_vectors != 0u && stage->sw_stage == Shader::SwStage::Vertex);
                     for (u32 b = 0; b < num_cbs; ++b) {
-                        while (r_cur < n_ring.size() && n_ring[r_cur].index < b) {
-                            ++r_cur;
-                        }
                         const RingBinding* hit_rb = nullptr;
-                        if (r_cur < n_ring.size() && n_ring[r_cur].index == b) {
-                            hit_rb = &n_ring[r_cur++];
+                        for (const auto& rb : n_ring) {
+                            if (rb.index == b) {
+                                hit_rb = &rb;
+                                break;
+                            }
                         }
                         const auto& desc = stage->buffers[b];
                         bb_native_stream::NativeConstBinding cb{};
@@ -1978,7 +2070,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         native_stage_a_pass.valid = true;
                         if (!dyn_fast_skip) {
                             native_stage_a_pass.last_dyn = cur_dyn;
-                            native_stage_a_pass.last_dyn_epoch = cur_dyn_epoch;
+                            native_stage_a_pass.last_dyn_epoch = batch_override ? 0u : cur_dyn_epoch;
                             native_stage_a_pass.last_rs_id = n_rs_id;
                         }
                         native_stage_a_pass.has_dyn = true;
@@ -2525,10 +2617,62 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         std::memcpy(out, &liverpool->regs, sizeof(Gcn::Regs));
         out += sizeof(Gcn::Regs);
     }
-    // Stage 5 / Step P1: Always invalidate `native_stage_a_pass` after any legacy HLE `DrawPacket`
-    // (~0.3% of draws) so the next `NativeDraw` cleanly re-syncs pass state via `BeginRenderPass`.
-    native_stage_a_pass.valid = false;
-    native_stage_a_pass.has_dyn = false;
+    // Stage 5 / Step P1: Normally invalidate `native_stage_a_pass` after any legacy HLE
+    // `DrawPacket` (~0.3% of draws) so the next `NativeDraw` cleanly re-syncs pass state via
+    // `BeginRenderPass`. When `BB_NATIVE_STREAM_MASK` explicitly disables `kNsBit_BeginRenderPass`
+    // (bisecting pass-start vs steady-pass), arm `native_stage_a_pass` from this legacy draw so
+    // subsequent draws in the same render pass still execute on `NativeStream`!
+    if (bb_native_stream::Enabled() &&
+        !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_BeginRenderPass) && !cs &&
+        !indirect && !verify && pipeline != nullptr) [[unlikely]] {
+        const auto* gpipe = static_cast<const GraphicsPipeline*>(pipeline);
+        const auto& regs = liverpool->regs;
+        const auto& gkey = gpipe->GetGraphicsKey();
+        const auto cur_cmode = regs.color_control.mode;
+        const bool is_clear_draw = regs.depth_render_control.depth_clear_enable ||
+                                   regs.depth_render_control.stencil_clear_enable;
+        if (!is_clear_draw && (cur_cmode == Gcn::ColorControl::OperationMode::Normal ||
+                               cur_cmode == Gcn::ColorControl::OperationMode::Disable)) {
+            const bool skip_cb_bind = (cur_cmode == Gcn::ColorControl::OperationMode::Disable);
+            const s32 num_cb_slots = std::bit_width(gkey.mrt_mask);
+            u8 active_cb_mask = 0u;
+            if (!skip_cb_bind) {
+                for (s32 cb = 0; cb < num_cb_slots; ++cb) {
+                    if ((gkey.mrt_mask & (1u << cb)) != 0u && regs.color_buffers[cb] &&
+                        regs.color_target_mask.GetMask(cb) != 0u) {
+                        active_cb_mask |= static_cast<u8>(1u << cb);
+                    }
+                }
+            }
+            const bool want_depth =
+                (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+            const bool want_cb0_hint =
+                (active_cb_mask == 0u) && want_depth && bool(regs.color_buffers[0]);
+            native_stage_a_pass.valid = true;
+            native_stage_a_pass.has_dyn = false;
+            native_stage_a_pass.cb_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw;
+            native_stage_a_pass.mrt_mask = gkey.mrt_mask;
+            native_stage_a_pass.color_mode = u32(cur_cmode);
+            native_stage_a_pass.msaa_samples = u32(regs.aa_config.msaa_num_samples);
+            native_stage_a_pass.depth_write = bool(regs.depth_control.depth_write_enable);
+            native_stage_a_pass.writes_stencil = regs.WritesStencil();
+            native_stage_a_pass.depth_valid = regs.depth_buffer.DepthValid();
+            native_stage_a_pass.stencil_valid = regs.depth_buffer.StencilValid();
+            native_stage_a_pass.cb_uid = liverpool->last_cb_uid;
+            native_stage_a_pass.db_uid = liverpool->last_db_uid;
+            native_stage_a_pass.targets_sig = ComputeNativeTargetsSig(
+                regs, liverpool->last_cb_extent.data(), liverpool->last_cb_uid.data(),
+                liverpool->last_db_extent, liverpool->last_db_uid, active_cb_mask, want_depth,
+                want_cb0_hint);
+        } else {
+            native_stage_a_pass.valid = false;
+            native_stage_a_pass.has_dyn = false;
+        }
+    } else {
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+    }
     dirty.Clear();
     draw_pipe->Commit(static_cast<u32>(out - start), resolve);
     PrintPipeStats();

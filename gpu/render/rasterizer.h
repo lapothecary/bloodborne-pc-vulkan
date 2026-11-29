@@ -148,6 +148,7 @@ public:
         bool is_gbuffer{false};
         bool is_scene_depth{false};
         bool is_scene_color{false};
+        bool is_csm_shadow_pass{false};
         bool depth_write_or_stencil_write{false};
         bool has_motion_attachment{false};
         u8 bail_substep{0};
@@ -700,6 +701,7 @@ private:
         std::array<float, 2> target_scale{};
         UiPlacement ui_placement;
         u64 cmd_epoch = 0;
+        bool in_csm_shadow_pass = false;
     } begin_memo;
     bool last_begin_memo_hit = false;
     mutable u64 last_dyn_reg_epoch = 0;
@@ -709,6 +711,7 @@ private:
     mutable bool last_dyn_is_indexed = false;
     mutable bool last_dyn_feedback_loop = false;
     mutable bool last_dyn_from_stage_b = false;
+    mutable bool last_dyn_csm_shadow_pass = false;
     u64 pipe_dyn_reg_epoch = 1;
     u64 pipe_vp_scissor_epoch = 1;
     u16 pipe_rs_id = 0;
@@ -827,7 +830,7 @@ private:
                             std::span<const u32> samplers, u32 ta_bc_base,
                             Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                             u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast,
-                            u32& out_smp_slow);
+                            u32& out_smp_slow, u32* out_srv_uid_miss = nullptr);
     void BindNativeSamplers(const Shader::Info& stage, std::span<const u32> samplers,
                             u32 ta_bc_base, Shader::Backend::Bindings& binding, u32& write_index,
                             u32& out_smp_fast, u32& out_smp_slow);
@@ -1009,6 +1012,7 @@ private:
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
+    bool in_csm_shadow_pass = false;               ///< depth-only pass writing the 4096x4096 CSM atlas
     UiPlacement ui_placement;
     /// A solid fill of the UI on the edges of the game's screen reaches the output's edges.
     void UiEdgeStretch(const GraphicsPipeline* pipeline);

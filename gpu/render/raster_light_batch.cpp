@@ -1565,6 +1565,7 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
         if (g.has_vport_scissor) {
             lp.regs.viewport_scissors[0] = g.union_vport_scissor0;
         }
+        ++lp.dyn_reg_epoch;
 
         StageBChunks cur_chunks{};
         CaptureStageBChunks(lp.regs, cur_chunks);
@@ -1591,6 +1592,7 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
     }
 
     RestoreStageBChunks(lp.regs, saved_chunks);
+    ++lp.dyn_reg_epoch;
     lp.last_cb_extent = saved_cb_extent;
     lp.last_db_extent = saved_db_extent;
     lp.last_cb_uid = saved_cb_uid;

@@ -1462,7 +1462,8 @@ void UpdateWorkerColorBlendingState(DynamicState& dyn_state, const Gcn::Regs& re
 void UpdateWorkerDynamicStateFull(DynamicState& dyn_state, const Instance& instance,
                                   const Gcn::Regs& regs, const GraphicsPipeline* pipeline,
                                   bool is_indexed, const std::array<float, 2>& target_scale,
-                                  const std::array<float, 2>& draw_jitter) {
+                                  const std::array<float, 2>& draw_jitter,
+                                  bool is_csm_shadow_pass) {
     // 1. Viewports & Scissors (with upscaler target_scale & scene-depth Halton jitter)
     const Gcn::Scissor combined = MtCombinedScissor(regs);
     const auto& ctl = regs.viewport_control;
@@ -1540,13 +1541,19 @@ void UpdateWorkerDynamicStateFull(DynamicState& dyn_state, const Instance& insta
     if (depth.depth_bounds_enable) {
         dyn_state.SetDepthBounds(regs.depth_bounds_min, regs.depth_bounds_max);
     }
-    const bool depth_bias = regs.polygon_control.NeedsBias();
+    const bool depth_write =
+        depth_test && depth.depth_write_enable && !regs.depth_render_control.depth_clear_enable;
+    bool depth_bias = regs.polygon_control.NeedsBias();
+    const auto& offset = regs.poly_offset;
+    const bool front = regs.polygon_control.enable_polygon_offset_front;
+    float db_const = front ? offset.front_offset : offset.back_offset;
+    float db_clamp = offset.depth_bias;
+    float db_slope = (front ? offset.front_scale : offset.back_scale) / 16.f;
+    ApplyCsmDepthBias(is_csm_shadow_pass, target_scale[0], depth_write, depth_bias, db_const,
+                      db_clamp, db_slope);
     dyn_state.SetDepthBiasEnabled(depth_bias);
     if (depth_bias) {
-        const auto& offset = regs.poly_offset;
-        const bool front = regs.polygon_control.enable_polygon_offset_front;
-        dyn_state.SetDepthBias(front ? offset.front_offset : offset.back_offset, offset.depth_bias,
-                               (front ? offset.front_scale : offset.back_scale) / 16.f);
+        dyn_state.SetDepthBias(db_const, db_clamp, db_slope);
     }
 
     const bool stencil_test = depth.stencil_enable && regs.depth_buffer.StencilValid();
@@ -3675,6 +3682,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
     bool has_prev_dyn = false;
     u64 prev_dyn_epoch = 0ULL;
     bool prev_dyn_indexed = false;
+    bool prev_dyn_csm_shadow_pass = false;
     std::array<float, 2> prev_dyn_jitter{0.0f, 0.0f};
 
     VertexInputs<vk::VertexInputBindingDescription2EXT> prev_vb_bindings;
@@ -4543,15 +4551,17 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
 
                     if (has_prev_dyn && !w.dyn_state.AnyDirty() &&
                         prev_dyn_epoch == replay_dyn_epoch && prev_dyn_indexed == dp.is_indexed &&
+                        prev_dyn_csm_shadow_pass == cur_ts.is_csm_shadow_pass &&
                         prev_dyn_jitter == cur_draw_jitter) {
                         UpdateWorkerColorBlendingState(w.dyn_state, rregs, pso);
                     } else {
                         UpdateWorkerDynamicStateFull(w.dyn_state, instance, rregs, pso,
                                                      dp.is_indexed, cur_ts.target_scale,
-                                                     cur_draw_jitter);
+                                                     cur_draw_jitter, cur_ts.is_csm_shadow_pass);
                         has_prev_dyn = true;
                         prev_dyn_epoch = replay_dyn_epoch;
                         prev_dyn_indexed = dp.is_indexed;
+                        prev_dyn_csm_shadow_pass = cur_ts.is_csm_shadow_pass;
                         prev_dyn_jitter = cur_draw_jitter;
                     }
                     if (w.dyn_state.AnyDirty()) {

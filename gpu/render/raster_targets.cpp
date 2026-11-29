@@ -802,6 +802,9 @@ bool Rasterizer::InspectMtPassTargets(
         out.is_scene_depth && out.cb_ids[0] && std::popcount(active_guest_cb_mask) <= 2 &&
         cb0_info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
         cb0_info.size.width == db_info.size.width && cb0_info.size.height == db_info.size.height;
+    out.is_csm_shadow_pass =
+        !pass_reduced && active_guest_cb_mask == 0u && want_depth &&
+        VideoCore::Image::IsCsmShadowAtlas(db_info);
 
     if (pass_reduced && scene_targets) {
         const auto sz = scene_targets->SizeMt();
@@ -888,6 +891,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline, u8 seco
             attachment_feedback_loop = false;
             push_data.scene_size = begin_memo.scene_size;
             target_scale = begin_memo.target_scale;
+            in_csm_shadow_pass = begin_memo.in_csm_shadow_pass;
             ui_placement = begin_memo.ui_placement;
             return begin_memo.state;
         }
@@ -915,7 +919,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline, u8 seco
             memo_state.depth_stencil_attachment.clear_value = {};
             // Recomputed after the full path: it may have started the scene (scene_started).
             begin_memo = {true, MakeBeginSignature(pipeline), memo_state, push_data.scene_size,
-                          target_scale, ui_placement};
+                          target_scale, ui_placement, 0, in_csm_shadow_pass};
         }
     }
     return state;
@@ -1217,6 +1221,7 @@ void Rasterizer::ApplyTargetRedirect(RenderState& state, const TargetRedirect& r
     // A pass drawn into the upscaler's output-size images (UI, display pass): every attachment
     // must be redirected; viewports and scissors are scaled.
     target_scale = {1.0f, 1.0f};
+    in_csm_shadow_pass = false;
     ui_placement = {};
     if (!redirect.color && !redirect.depth) {
         return;
@@ -1333,6 +1338,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             [](const auto& color) { return bool(color.image_view); });
         if (depth_only) {
             const auto& depth_img = texture_cache.GetImage(db_desc.first);
+            in_csm_shadow_pass = VideoCore::Image::IsCsmShadowAtlas(depth_img.info);
             if (depth_img.backing) {
                 const u32 host_w = depth_img.backing->image.image_ci.extent.width;
                 const u32 host_h = depth_img.backing->image.image_ci.extent.height;

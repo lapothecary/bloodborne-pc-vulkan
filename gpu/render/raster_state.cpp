@@ -98,7 +98,8 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
         last_dyn_is_indexed == is_indexed &&
         last_dyn_target_scale == target_scale &&
         last_dyn_jitter == draw_jitter &&
-        last_dyn_feedback_loop == attachment_feedback_loop) {
+        last_dyn_feedback_loop == attachment_feedback_loop &&
+        last_dyn_csm_shadow_pass == in_csm_shadow_pass) {
         UpdateColorBlendingState(pipeline);
         if (dynamic_state.AnyDirty()) {
             dynamic_state.CommitWith(
@@ -154,10 +155,17 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
         if (cds->depth_bounds_enable) {
             dynamic_state.SetDepthBounds(regs.depth_bounds_min, regs.depth_bounds_max);
         }
-        dynamic_state.SetDepthBiasEnabled(crs->depth_bias_enable);
-        if (crs->depth_bias_enable) {
-            dynamic_state.SetDepthBias(crs->depth_bias_const, crs->depth_bias_clamp,
-                                       crs->depth_bias_slope);
+        const bool depth_write =
+            depth_test && cds->depth_write_enable && !regs.depth_render_control.depth_clear_enable;
+        bool db_en = crs->depth_bias_enable;
+        float db_const = crs->depth_bias_const;
+        float db_clamp = crs->depth_bias_clamp;
+        float db_slope = crs->depth_bias_slope;
+        ApplyCsmDepthBias(in_csm_shadow_pass, target_scale[0], depth_write, db_en, db_const,
+                          db_clamp, db_slope);
+        dynamic_state.SetDepthBiasEnabled(db_en);
+        if (db_en) {
+            dynamic_state.SetDepthBias(db_const, db_clamp, db_slope);
         }
         const bool stencil_test = cds->stencil_enable && regs.depth_buffer.StencilValid();
         dynamic_state.SetStencilTestEnabled(stencil_test);
@@ -223,6 +231,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     last_dyn_target_scale = target_scale;
     last_dyn_jitter = draw_jitter;
     last_dyn_feedback_loop = attachment_feedback_loop;
+    last_dyn_csm_shadow_pass = in_csm_shadow_pass;
 }
 
 void Rasterizer::UpdateViewportScissorState() const {
@@ -327,14 +336,19 @@ void Rasterizer::UpdateDepthStencilState() const {
     if (depth.depth_bounds_enable) {
         dynamic_state.SetDepthBounds(regs.depth_bounds_min, regs.depth_bounds_max);
     }
-    const bool depth_bias = regs.polygon_control.NeedsBias();
+    const bool depth_write =
+        depth_test && depth.depth_write_enable && !regs.depth_render_control.depth_clear_enable;
+    bool depth_bias = regs.polygon_control.NeedsBias();
+    const auto& offset = regs.poly_offset;
+    const bool front_bias = regs.polygon_control.enable_polygon_offset_front;
+    float db_const = front_bias ? offset.front_offset : offset.back_offset;
+    float db_clamp = offset.depth_bias;
+    float db_slope = (front_bias ? offset.front_scale : offset.back_scale) / 16.f;
+    ApplyCsmDepthBias(in_csm_shadow_pass, target_scale[0], depth_write, depth_bias, db_const,
+                      db_clamp, db_slope);
     dynamic_state.SetDepthBiasEnabled(depth_bias);
     if (depth_bias) {
-        const auto& offset = regs.poly_offset;
-        const bool front = regs.polygon_control.enable_polygon_offset_front;
-        dynamic_state.SetDepthBias(front ? offset.front_offset : offset.back_offset,
-                                   offset.depth_bias,
-                                   (front ? offset.front_scale : offset.back_scale) / 16.f);
+        dynamic_state.SetDepthBias(db_const, db_clamp, db_slope);
     }
 
     const bool stencil_test = depth.stencil_enable && regs.depth_buffer.StencilValid();

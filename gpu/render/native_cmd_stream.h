@@ -24,11 +24,26 @@ using NativeSrvUid = uint16_t;        // 1..65535 (VideoCore::DirectTextures)
 using NativeSamplerUid = uint16_t;    // 1..4095 (VideoCore::DirectTextures)
 
 /// Runtime A/B master toggle (`BB_NATIVE_STREAM=1|0`): switches Stage B to the direct
-/// `NativeStreamConsumer` for steady-pass 3D draws (default ON; set `=0` for legacy rollback).
+/// `NativeStreamConsumer` for steady-pass 3D draws (default ON; automatically falls back to OFF
+/// when `BB_DIRECT_VULKAN=0` or `BB_NATIVE_VK_MASK=0` raw-PM4 bisection mode is active).
 inline bool Enabled() noexcept {
     static const bool enabled = []() -> bool {
         const char* env = std::getenv("BB_NATIVE_STREAM");
-        return !(env != nullptr && env[0] == '0');
+        if (env != nullptr && env[0] == '0') {
+            return false;
+        }
+        if (env != nullptr && env[0] == '1') {
+            return true;
+        }
+        const char* dv = std::getenv("BB_DIRECT_VULKAN");
+        if (dv != nullptr && dv[0] == '0') {
+            return false;
+        }
+        const char* nvm = std::getenv("BB_NATIVE_VK_MASK");
+        if (nvm != nullptr && nvm[0] == '0' && nvm[1] == '\0') {
+            return false;
+        }
+        return true;
     }();
     return enabled;
 }
@@ -40,6 +55,33 @@ inline bool ShadowVerifyEnabled() noexcept {
         return env != nullptr && env[0] == '1';
     }();
     return enabled;
+}
+
+/// Granular bisection bitmask (`BB_NATIVE_STREAM_MASK=0xFF`, default all ON) allowing instant
+/// isolation of individual NativeStream sub-features without losing the rest of Stage 5.
+inline constexpr uint32_t kNsBit_BeginRenderPass  = 1u << 0; // 0x01: BeginRenderPass packet in NativeStream
+inline constexpr uint32_t kNsBit_SrvFastCache     = 1u << 1; // 0x02: BindNativeTextures Tier 1/2 O(1) cache
+inline constexpr uint32_t kNsBit_SamplerFastCache = 1u << 2; // 0x04: BindNativeSamplers UID cache
+inline constexpr uint32_t kNsBit_DynDeltaSkip     = 1u << 3; // 0x08: Delta SetDynamicState & epoch fast-skip
+inline constexpr uint32_t kNsBit_BatchOverride    = 1u << 4; // 0x10: VfxUiBatcher / LightTileBatcher via NativeStream
+inline constexpr uint32_t kNsBit_ReuseVsharps     = 1u << 5; // 0x20: kVbFlagReuseVsharps VB descriptor dedup
+inline constexpr uint32_t kNsBit_RawPm4Intern     = 1u << 6; // 0x40: Scaleform / untagged T#/S# & reg state interning
+inline constexpr uint32_t kNsBit_SteadyPassMemo   = 1u << 7; // 0x80: Steady-pass skip of BeginRenderPass
+inline constexpr uint32_t kNsMask_All             = 0xFFu;
+
+inline uint32_t SubMask() noexcept {
+    static const uint32_t mask = []() -> uint32_t {
+        const char* env = std::getenv("BB_NATIVE_STREAM_MASK");
+        if (!env || !env[0]) {
+            return kNsMask_All;
+        }
+        return static_cast<uint32_t>(std::strtoul(env, nullptr, 0)) & kNsMask_All;
+    }();
+    return mask;
+}
+
+inline bool SubEnabled(uint32_t bit) noexcept {
+    return (SubMask() & bit) != 0u;
 }
 
 /// Complete native command vocabulary replacing PS4 PM4 + `Gcn::Regs` for 97.5% (100% 3D) draws,

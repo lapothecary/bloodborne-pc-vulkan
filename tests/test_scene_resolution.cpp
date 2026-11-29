@@ -1476,6 +1476,124 @@ int main() {
                             assert(!rpr.Next(rh, rp) && rpr.Empty());
                             std::puts(
                                 "Stage 5 Steps P1+P2 DirectStates::Intern*Desc + BeginRenderPass PASS");
+
+                            // Stage 5 Hotfix #4: DirectTextures 16-way SRV table, ValidateNativeSrvTag
+                            // (eviction + in-place mutation detection), and immutable-preserving eviction.
+                            {
+                                using namespace VideoCore::DirectTextures;
+                                auto hash_bucket = [](const u32 dw[8]) -> u32 {
+                                    u64 raw[4];
+                                    std::memcpy(raw, dw, sizeof(raw));
+                                    raw[3] &= 0x00000000FFFFFFFFULL;
+                                    u64 h = (raw[0] * 0x9E3779B97F4A7C15ULL) ^
+                                            (raw[1] * 0xBF58476D1CE4E5B9ULL) ^
+                                            (raw[2] * 0x94D049BB133111EBULL) ^ raw[3];
+                                    h ^= (h >> 32);
+                                    return static_cast<u32>(h) & 4095u;
+                                };
+                                auto make_tsharp = [](u32 seed, u32 out[8]) {
+                                    out[0] = 0x100000u + seed;
+                                    out[1] = 0x00A00001u;
+                                    out[2] = 0x00FF00FFu;
+                                    out[3] = 0x00000000u;
+                                    out[4] = 0x00000001u;
+                                    out[5] = 0x00000000u;
+                                    out[6] = 0x00000000u;
+                                    out[7] = 0x00000000u;
+                                };
+                                auto check_valid_tag = [](const u32 dw[8]) -> bool {
+                                    u64 qw0 = 0, qw1 = 0, qw2 = 0;
+                                    std::memcpy(&qw0, &dw[0], 8);
+                                    std::memcpy(&qw1, &dw[2], 8);
+                                    std::memcpy(&qw2, &dw[4], 8);
+                                    return ValidateNativeSrvTag(dw[7], qw0, qw1, qw2, dw[6]);
+                                };
+
+                                // Collect 12 immutable + 10 transient T#s in the exact same 12-bit bucket
+                                // (bucket != 0 so all 16 ways are usable).
+                                const u32 target_bucket = 1337u;
+                                std::vector<std::array<u32, 8>> imm_tsharps;
+                                std::vector<std::array<u32, 8>> tmp_tsharps;
+                                for (u32 seed = 1u; imm_tsharps.size() < 12u || tmp_tsharps.size() < 10u;
+                                     ++seed) {
+                                    std::array<u32, 8> t{};
+                                    make_tsharp(seed, t.data());
+                                    if (hash_bucket(t.data()) != target_bucket) {
+                                        continue;
+                                    }
+                                    if (imm_tsharps.size() < 12u) {
+                                        imm_tsharps.push_back(t);
+                                    } else {
+                                        tmp_tsharps.push_back(t);
+                                    }
+                                }
+
+                                // 1) Register 12 immutable assets into target_bucket.
+                                for (auto& t : imm_tsharps) {
+                                    const u16 uid = RegisterNativeSrv(t.data(), 0u, true);
+                                    assert(uid != 0u && (uid >> 4) == target_bucket);
+                                    assert(check_valid_tag(t.data()));
+                                    // Re-registering with is_immutable=false must keep same UID & tag.
+                                    std::array<u32, 8> copy = t;
+                                    copy[7] = 0u;
+                                    const u16 uid2 = RegisterNativeSrv(copy.data(), 0u, false);
+                                    assert(uid2 == uid && copy[7] == t[7]);
+                                }
+
+                                // 2) In-place mutation detection: altering dw0, dw2, or dw6 while
+                                // retaining dw7 MUST fail ValidateNativeSrvTag.
+                                {
+                                    std::array<u32, 8> mut = imm_tsharps[0];
+                                    assert(check_valid_tag(mut.data()));
+                                    mut[0] ^= 0x100u;
+                                    assert(!check_valid_tag(mut.data()));
+                                    mut = imm_tsharps[0];
+                                    mut[2] ^= 0x1u;
+                                    assert(!check_valid_tag(mut.data()));
+                                    mut = imm_tsharps[0];
+                                    mut[6] ^= 0x4u;
+                                    assert(!check_valid_tag(mut.data()));
+                                }
+
+                                // 3) Flood 10 transient T#s into the remaining 4 ways -> triggers
+                                // evictions among transient slots ONLY; all 12 immutable assets must
+                                // remain valid and readable with zero misses!
+                                const u64 evict_before = SrvEvictionCount();
+                                for (auto& t : tmp_tsharps) {
+                                    const u16 uid = RegisterNativeSrv(t.data(), 0u, false);
+                                    assert(uid != 0u && (uid >> 4) == target_bucket);
+                                    assert(check_valid_tag(t.data()));
+                                }
+                                assert(SrvEvictionCount() >= evict_before + 6u);
+                                for (const auto& t : imm_tsharps) {
+                                    assert(check_valid_tag(t.data()));
+                                    Gcn::Image read_back{};
+                                    const u16 uid = static_cast<u16>(t[7] & 0xFFFFu);
+                                    const u8 gen8 = static_cast<u8>((t[7] >> 16) & 0xFFu);
+                                    assert(ReadNativeSrvByUid(uid, gen8, read_back));
+                                    u32 rb[8];
+                                    std::memcpy(rb, &read_back, sizeof(rb));
+                                    for (u32 k = 0; k < 7u; ++k) {
+                                        assert(rb[k] == t[k]);
+                                    }
+                                }
+                                // Early transient T#s were evicted -> stale tag detected by both
+                                // ValidateNativeSrvTag and ReadNativeSrvByUid, and re-interning
+                                // yields a fresh valid tag.
+                                assert(!check_valid_tag(tmp_tsharps[0].data()));
+                                {
+                                    Gcn::Image stale_out{};
+                                    const u16 old_uid = static_cast<u16>(tmp_tsharps[0][7] & 0xFFFFu);
+                                    const u8 old_gen = static_cast<u8>((tmp_tsharps[0][7] >> 16) & 0xFFu);
+                                    assert(!ReadNativeSrvByUid(old_uid, old_gen, stale_out));
+                                    const u16 fresh_uid =
+                                        RegisterNativeSrv(tmp_tsharps[0].data(), 0u, false);
+                                    assert(fresh_uid != 0u && check_valid_tag(tmp_tsharps[0].data()));
+                                }
+                                assert(bb_native_stream::SubMask() == bb_native_stream::kNsMask_All);
+                                std::puts(
+                                    "Stage 5 Hotfix #4 DirectTextures 16-way + ValidateNativeSrvTag + immutable-preserving eviction PASS");
+                            }
                         }
                     }
                 }

@@ -2225,6 +2225,9 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                         flat_hash == st.last_flat_hash) {
                         if (want_vsharps) {
                             f.last_vsharps_inv_epoch = 0;
+                            f.last_vsharps_vb_base = nullptr;
+                            f.last_vsharps_verified_stage = nullptr;
+                            ++f.last_vsharps_gen;
                             f.last_vsharps = f.vs_memo.vsharps;
                             if (cur_inv_epoch != 0u && cur_ud_epoch != 0u) {
                                 f.last_vsharps_ud_epoch = cur_ud_epoch;
@@ -2247,10 +2250,16 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
             }
             if (want_vsharps) {
                 f.last_vsharps_inv_epoch = 0;
+                f.last_vsharps_vb_base = nullptr;
+                f.last_vsharps_verified_stage = nullptr;
+                ++f.last_vsharps_gen;
             }
             if (!modules[st.perm_idx].spec.MatchesInPlace(
                     info, st.runtime_info, profile, binding, way_fetch[i], st.rt_verified,
                     want_vsharps ? &f.last_vsharps : nullptr)) {
+                if (want_vsharps) {
+                    f.last_vsharps.clear();
+                }
                 spec_ok = false;
                 break;
             }

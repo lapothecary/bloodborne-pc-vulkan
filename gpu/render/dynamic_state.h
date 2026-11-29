@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdlib>
 
 #include <boost/container/static_vector.hpp>
 
@@ -17,6 +19,93 @@
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
+
+/// Bloodborne's 86 `.gparam.dcx` map files all export `Slope Scaled Depth Bias = 0.005`
+/// (copy-pasted from `Depth Smooth Compare`, overriding the engine's C++ default of `3.0f` in
+/// `sub_eabaa0`), with `Depth Offset = 0.0` in Central Yharnam (`m24_00_0000`) and
+/// `depthBiasInt = 0`. At 4096x4096+ CSM resolution, Bloodborne's 4-tap PCF + 2x2 bilinear shadow
+/// lookup spans ~2.0 shadow texels, causing grazing mesh triangles to self-shadow and flicker
+/// whenever temporal upscaling (FSR4/DLSS) is off (and worsening at 6144/8192 where texels shrink).
+/// Applying a conservative clamped slope/constant depth-bias floor strictly on CSM shadow atlas
+/// depth-only passes eliminates per-triangle shadow acne without peter-panning.
+/// Overrides: `BB_CSM_SLOPE_BIAS=<float>` (`0` restores raw gparam 0.005),
+/// `BB_CSM_CONST_BIAS=<float>`, `BB_CSM_BIAS_CLAMP=<float>`.
+struct CsmDepthBiasConfig {
+    float min_slope;
+    float min_const;
+    float max_clamp;
+    bool raw_gcn_pcf;
+};
+
+inline const CsmDepthBiasConfig& GetCsmDepthBiasConfig() noexcept {
+    static const CsmDepthBiasConfig cfg = [] {
+        auto parse_f = [](const char* name, float def) noexcept -> float {
+            if (const char* env = std::getenv(name); env && *env) {
+                char* end = nullptr;
+                const float v = std::strtof(env, &end);
+                if (end != env && std::isfinite(v) && v >= 0.0f) {
+                    return v;
+                }
+            }
+            return def;
+        };
+        const bool raw_gcn = [] {
+            const char* e = std::getenv("BB_NATIVE_SHADERS");
+            return e && e[0] == '0';
+        }();
+        return CsmDepthBiasConfig{
+            .min_slope = parse_f("BB_CSM_SLOPE_BIAS", 4.0f),
+            .min_const = parse_f("BB_CSM_CONST_BIAS", 100.0f),
+            .max_clamp = parse_f("BB_CSM_BIAS_CLAMP", 0.01f),
+            .raw_gcn_pcf = raw_gcn,
+        };
+    }();
+    return cfg;
+}
+
+inline void ApplyCsmDepthBias(bool is_csm_shadow_pass, float target_scale_x,
+                              bool depth_write_eligible, bool& depth_bias_enable,
+                              float& constant_bias, float& bias_clamp,
+                              float& slope_bias) noexcept {
+    if (!is_csm_shadow_pass || !depth_write_eligible) [[likely]] {
+        return;
+    }
+    const auto& cfg = GetCsmDepthBiasConfig();
+    if (cfg.min_slope <= 0.0f && cfg.min_const <= 0.0f) [[unlikely]] {
+        return;
+    }
+    // Scale slope floor by CSM atlas resolution:
+    // - Low (0.25x, 1024): 4x wider texels already produce 4x larger m; keep bias tight (2.0).
+    // - Default (1.0x, 4096): 4.0 covers KernelScale(1.5) + BlurRadius(2.0) + 0.5-texel bilinear
+    //   footprint, while const=100 ULPs (~0.6 mm in 100 m Cascade 0 Volume Depth) prevents flat
+    //   reprojection acne with zero visible peter-panning.
+    // - High/Ultra (1.5x/2.0x) with raw GCN ps_f55643de: UV PCF radius is unscaled, so texel span
+    //   grows with target_scale_x; scale slope floor proportionally.
+    // - High/Ultra with native GLSL ps_f55643de: pcf_res_scale keeps PCF at constant texel span,
+    //   so 4.0 covers the full footprint while remaining 1.5-2x tighter in world space.
+    float eff_slope = cfg.min_slope;
+    if (target_scale_x < 0.5f) {
+        eff_slope *= 0.5f;
+    } else if (cfg.raw_gcn_pcf && target_scale_x > 1.0f) {
+        eff_slope *= target_scale_x;
+    }
+    if (!depth_bias_enable) {
+        depth_bias_enable = true;
+        constant_bias = cfg.min_const;
+        bias_clamp = cfg.max_clamp;
+        slope_bias = eff_slope;
+        return;
+    }
+    if (slope_bias >= 0.0f && slope_bias < eff_slope) {
+        slope_bias = eff_slope;
+        if (constant_bias >= 0.0f && constant_bias < cfg.min_const) {
+            constant_bias = cfg.min_const;
+        }
+        if (bias_clamp == 0.0f && cfg.max_clamp > 0.0f) {
+            bias_clamp = cfg.max_clamp;
+        }
+    }
+}
 
 using Viewports = boost::container::static_vector<vk::Viewport, Gcn::NUM_VIEWPORTS>;
 using Scissors = boost::container::static_vector<vk::Rect2D, Gcn::NUM_VIEWPORTS>;

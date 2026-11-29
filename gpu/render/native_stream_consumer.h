@@ -49,6 +49,7 @@ struct NativeConsumerStats {
     u64 dyn_skips = 0;
     u64 dyn_updates = 0;
     u64 mid_pass_rebinds = 0;
+    u64 srv_uid_misses = 0;
     u64 stream_errors = 0;
 };
 
@@ -87,7 +88,8 @@ private:
     void ApplyNativeDynamicState(Rasterizer& r, const GraphicsPipeline* pipeline, u16 rs_id,
                                  u16 ds_id, Gcn::PrimitiveType prim_type, bool is_indexed,
                                  bool prim_restart_en, u32 prim_restart_idx, bool depth_valid,
-                                 bool stencil_valid, u8 dyn_flags) noexcept;
+                                 bool stencil_valid, bool depth_clear, bool stencil_clear,
+                                 u8 dyn_flags) noexcept;
 
     // Cached Stage B dynamic state maintained purely from delta `SetDynamicState` packets.
     bool has_dyn_ = false;
@@ -103,6 +105,9 @@ private:
     bool last_prim_restart_ = false;
     bool last_depth_valid_ = false;
     bool last_stencil_valid_ = false;
+    bool last_depth_clear_ = false;
+    bool last_stencil_clear_ = false;
+    bool last_csm_shadow_pass_ = false;
     std::array<float, 2> last_vp_scale_{};
     std::array<float, 2> last_vp_jitter_{};
     u64 last_vsharps_hash_ = 0;
@@ -110,6 +115,11 @@ private:
     /// Dedicated Stage-B scratch `Gcn::Regs` populated strictly on `CmdOp::BeginRenderPass`
     /// (~60x/frame) so `r.pipe_regs` stays 100% isolated for legacy HLE bridge draws (`+0 B` TLS).
     std::unique_ptr<Gcn::Regs> pass_regs_;
+    bool has_pass_regs_ = false;
+    std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> last_pass_cb_ext_{};
+    std::array<u16, Gcn::NUM_COLOR_BUFFERS> last_pass_cb_uid_{};
+    Gcn::CbDbExtent last_pass_db_ext_{};
+    u16 last_pass_db_uid_ = 0u;
 
     NativeConsumerStats total_{};
     NativeConsumerStats window_{};
