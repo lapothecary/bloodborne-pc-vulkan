@@ -3780,7 +3780,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             "PipeXRay/f: Pkts %.0f (Tasks %.0f, Resolve %.0f / %.2f ms, ResWakes %.0f, B_WaitRes %.2f ms) | FastPSO %.1f%% (full %.0f/f, Sig %.2f Flat %.2f Match %.2f) | A_Cull[Tot %.2f Micro %.2f Vsm %.2f Light %.2f Vel %.2f Vfx %.2f] | B_Sub[Unpack %.2f DrawMisc %.2f (OccSort %.2f DrawEmit %.2f) BindBuf %.2f VtxIdx %.2f BindTex %.2f PipeBind %.2f PrepSt %.2f BeginRP %.2f EmitVtx %.2f DynSt %.2f Kick %.2f Mot %.2f]\n"
             "GPU Render Passes: TotalBusy %.2f ms (Avg %.2f) | MidBubble %.2f ms (Avg %.2f) | InterWait %.2f ms (Avg %.2f) | PresentSync %.2f ms (Avg %.2f)\n"
             "  1.Shadow %.2f ms (1a.CSM/Spot %.2f | 1b.VSM/PCF %.2f) | 2.GBuf %.2f ms (2a.World/Chr %.2f | 2b.Foliage %.2f)\n"
-            "  3.SSAO %.2f ms (3a.RawGen %.2f | 3b.Blur/Up %.3f) | 4.DefPBR %.2f ms (4a.Sun/IBL/Local %.2f | 4b.Sky/Fog/Shafts %.2f)\n"
+            "  3.SSAO %.2f ms (3a.RawGen %.2f | 3b.Blur/Up %.3f) | 4.DefPBR %.2f ms (4a.Sun/IBL/Local %.2f | 4b.Sky/Fog/Shafts %.2f | 4c.SSGI %.2f)\n"
             "  5.SSR %.2f ms (5a.Raymarch %.2f | 5b.HiZ/Mips %.2f) | 6.FwdAlpha %.2f ms (6a.Hair/Blood/Water %.2f | 6b.Particles/VFX %.2f)\n"
             "  7.CompCopy %.2f ms (7a.ParticleCS %.2f | 7b.Copies/HLE %.2f) | %s %.2f ms (8a.DoF %.2f | 8b.MotBlur %.2f | 8c.Bloom/Glow %.2f | 8d.Tonemap/LUT %.2f)\n"
             "  9.AA/Upscale %.2f ms (9a.Upscaler %.2f) | 10.UI/Present %.2f ms (10a.ScaleformHUD %.2f | 10b.RCAS+Overlay+Flip %.2f)\n"
@@ -3840,7 +3840,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             h.hw_gpu_cat_ms[0], h.hw_gpu_subcat_ms[BbStats::GpuSub_Shadow_CascadeAtlas], h.hw_gpu_subcat_ms[BbStats::GpuSub_Shadow_VsmAndPcf],
             h.hw_gpu_cat_ms[1], h.hw_gpu_subcat_ms[BbStats::GpuSub_GBuf_WorldAndChr], h.hw_gpu_subcat_ms[BbStats::GpuSub_GBuf_FoliageAndCloth],
             h.hw_gpu_cat_ms[2], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ssao_GenReproj], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ssao_BilateralBlur],
-            h.hw_gpu_cat_ms[3], h.hw_gpu_subcat_ms[BbStats::GpuSub_Def_DirectLocalPbr], h.hw_gpu_subcat_ms[BbStats::GpuSub_Def_SkyFogShafts],
+            h.hw_gpu_cat_ms[3], h.hw_gpu_subcat_ms[BbStats::GpuSub_Def_DirectLocalPbr], h.hw_gpu_subcat_ms[BbStats::GpuSub_Def_SkyFogShafts], h.hw_gpu_subcat_ms[BbStats::GpuSub_Def_Ssgi],
             h.hw_gpu_cat_ms[4], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ssr_Raymarch], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ssr_HiZAndMips],
             h.hw_gpu_cat_ms[5], h.hw_gpu_subcat_ms[BbStats::GpuSub_Fwd_HairClothAlpha], h.hw_gpu_subcat_ms[BbStats::GpuSub_Fwd_SoftParticles],
             h.hw_gpu_cat_ms[6], h.hw_gpu_subcat_ms[BbStats::GpuSub_Comp_ParticlesCs], h.hw_gpu_subcat_ms[BbStats::GpuSub_Comp_CopiesAndHle],
@@ -4839,6 +4839,10 @@ void FpsCounter() {
             case BbStats::GpuCat_DeferredLight:
                 row_gpu_sub("  4a. Sun/IBL & Local Point Lights", BbStats::GpuSub_Def_DirectLocalPbr);
                 row_gpu_sub("  4b. Sky Dome, Fog & Light Shafts", BbStats::GpuSub_Def_SkyFogShafts);
+                if (s.ssgi_enabled.load(std::memory_order_relaxed) ||
+                    h.hw_gpu_subcat_ms[BbStats::GpuSub_Def_Ssgi] >= 0.005f) {
+                    row_gpu_sub("  4c. Half-Res SSGI Bounce", BbStats::GpuSub_Def_Ssgi);
+                }
                 break;
             case BbStats::GpuCat_Ssr:
                 row_gpu_sub("  5a. Half-Res SSR Raymarching", BbStats::GpuSub_Ssr_Raymarch);

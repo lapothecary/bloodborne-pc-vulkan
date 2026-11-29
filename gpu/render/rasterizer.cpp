@@ -6041,6 +6041,15 @@ u8 ClassifyHudRenderSubPass(u64 vs_hash, u64 ps_hash, u32 width, u32 height, u32
 
 void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& state,
                           bool will_begin) {
+    if (!GpuProfiler::IsHudOrProfilerActive() && !IsSfxFireDumpActive()) [[likely]] {
+        return;
+    }
+    MarkPassDirect(pipeline, state, will_begin, u32(Regs().num_indices),
+                   u32(std::max<u32>(1u, Regs().num_instances.NumInstances())));
+}
+
+void Rasterizer::MarkPassDirect(const GraphicsPipeline* pipeline, const RenderState& state,
+                                bool will_begin, u32 num_indices, u32 num_instances) {
     auto* profiler = GpuProfiler::Get();
     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -6057,16 +6066,14 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
     }
     if (IsSfxFireDumpActive()) {
         RecordSfxFireDumpDraw(pipeline, state.width, state.height, state.num_color_attachments,
-                              state.depth_stencil_attachment.has_depth, u32(Regs().num_indices),
-                              u32(std::max<u32>(1u, Regs().num_instances.NumInstances())), false,
-                              ui_pass_started || (upscaler && upscaler->InUiPhase()));
+                              state.depth_stencil_attachment.has_depth, num_indices, num_instances,
+                              false, ui_pass_started || (upscaler && upscaler->InUiPhase()));
     }
     if (!profiler) {
         return;
     }
     if (profiler->Records(&scheduler)) {
-        const u64 idx_inst =
-            u64(Regs().num_indices) * u64(std::max<u32>(1u, Regs().num_instances.NumInstances()));
+        const u64 idx_inst = u64(num_indices) * u64(num_instances);
         profiler->NoteDraw(vs.pgm_hash, ps_hash, state.width, state.height,
                            state.num_color_attachments, idx_inst);
     }

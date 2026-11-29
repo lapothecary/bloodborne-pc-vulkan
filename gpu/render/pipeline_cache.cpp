@@ -375,6 +375,11 @@ struct PipelineCache::FastSelect {
         u32 perm_idx = 0;
         const u32* last_fetch_code = nullptr;
         const CachedFetch* last_cached_fetch = nullptr;
+        u64 last_fetch_ud_epoch = 0;
+        u64 last_fetch_inv_epoch = 0;
+        u64 last_motion_ud_epoch = 0;
+        u64 last_motion_inv_epoch = 0;
+        bool last_motion_val = false;
         bool rt_verified = false;
         bool fast_check_attempted = false;
         bool fast_check_ready = false;
@@ -535,6 +540,12 @@ void PipelineCache::InvalidateFastSelect() {
                 s.fast_check_k2 = 0;
                 s.fast_check_attempted = false;
                 s.fast_check_ready = false;
+                s.last_fetch_code = nullptr;
+                s.last_cached_fetch = nullptr;
+                s.last_fetch_ud_epoch = 0;
+                s.last_fetch_inv_epoch = 0;
+                s.last_motion_ud_epoch = 0;
+                s.last_motion_inv_epoch = 0;
                 s.last_verified_ud_epoch = 0;
                 s.last_verified_spec_epoch = 0;
                 s.last_verified_inv_epoch = 0;
@@ -1272,6 +1283,11 @@ void PipelineCache::NoteFastProgram(Program* program, HwStage hw_stage, SwStage 
     st.perm_idx = static_cast<u32>(perm_idx);
     st.last_fetch_code = nullptr;
     st.last_cached_fetch = nullptr;
+    st.last_fetch_ud_epoch = 0;
+    st.last_fetch_inv_epoch = 0;
+    st.last_motion_ud_epoch = 0;
+    st.last_motion_inv_epoch = 0;
+    st.last_motion_val = false;
     st.rt_verified = true;
     st.fast_check_attempted = false;
     st.fast_check_count = 0;
@@ -1585,8 +1601,18 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
         }
     }
 
+    const u32 set_idx = static_cast<u32>(set_base / FastSelect::NumWays);
+    const u32 mru_w = f.mru_way[set_idx] & (FastSelect::NumWays - 1u);
+    // Step B3: Align `first_match` with `mru_w` when `mru_w` is in `matching_ways_mask` so
+    // `AFpsoFlat` refreshes the winning way directly and `AFpsoMatch` hits the zero-copy
+    // `&way == first_match` fast path on the very first probe.
+    if (((matching_ways_mask >> mru_w) & 1u) != 0u) [[likely]] {
+        first_match = &f.entries[set_base + mru_w];
+    }
+
     const u64 cur_epoch = DirectShaders::InvalidationEpoch();
     const bool epoch_valid = (first_match->shader_epoch == cur_epoch);
+    const bool fetch_cache_on = !BbToggle::Disabled(BbToggle::FetchShaderCache);
 
     const auto verify_code_hash = [&](VAddr base, u64 expected_hash) -> bool {
         if (base == 0) {
@@ -1611,45 +1637,48 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
         if (!code) {
             return nullptr;
         }
-        if (st_slot && st_slot->last_cached_fetch &&
-            !BbToggle::Disabled(BbToggle::FetchShaderCache)) {
-            if (st_slot->last_fetch_code == code) {
-                if (epoch_valid ||
-                    std::memcmp(code, st_slot->last_cached_fetch->words.data(),
-                                st_slot->last_cached_fetch->words.size() * sizeof(u32)) == 0) {
+        if (fetch_cache_on) [[likely]] {
+            if (st_slot && st_slot->last_cached_fetch) {
+                if (st_slot->last_fetch_code == code) {
+                    if (epoch_valid ||
+                        std::memcmp(code, st_slot->last_cached_fetch->words.data(),
+                                    st_slot->last_cached_fetch->words.size() * sizeof(u32)) == 0) {
+                        return &st_slot->last_cached_fetch->data;
+                    }
+                } else if (!st_slot->last_cached_fetch->words.empty() &&
+                           code[0] == st_slot->last_cached_fetch->words[0] &&
+                           std::memcmp(code, st_slot->last_cached_fetch->words.data(),
+                                       st_slot->last_cached_fetch->words.size() * sizeof(u32)) ==
+                               0) {
+                    st_slot->last_fetch_code = code;
                     return &st_slot->last_cached_fetch->data;
                 }
-            } else if (!st_slot->last_cached_fetch->words.empty() &&
-                       code[0] == st_slot->last_cached_fetch->words[0] &&
-                       std::memcmp(code, st_slot->last_cached_fetch->words.data(),
-                                   st_slot->last_cached_fetch->words.size() * sizeof(u32)) == 0) {
-                st_slot->last_fetch_code = code;
-                return &st_slot->last_cached_fetch->data;
+            }
+            auto& mru = f.fetch_mru[(reinterpret_cast<uintptr_t>(code) >> 4) & 63];
+            if (mru.first == code && mru.second &&
+                (epoch_valid ||
+                 std::memcmp(code, mru.second->words.data(),
+                             mru.second->words.size() * sizeof(u32)) == 0)) {
+                if (st_slot) {
+                    st_slot->last_fetch_code = code;
+                    st_slot->last_cached_fetch = mru.second;
+                }
+                return &mru.second->data;
+            }
+            if (const auto it = f.fetch_map.find(code);
+                it != f.fetch_map.end() &&
+                (epoch_valid ||
+                 std::memcmp(code, it->second.words.data(),
+                             it->second.words.size() * sizeof(u32)) == 0)) {
+                mru = {code, &it->second};
+                if (st_slot) {
+                    st_slot->last_fetch_code = code;
+                    st_slot->last_cached_fetch = &it->second;
+                }
+                return &it->second.data;
             }
         }
         auto& mru = f.fetch_mru[(reinterpret_cast<uintptr_t>(code) >> 4) & 63];
-        if (!BbToggle::Disabled(BbToggle::FetchShaderCache) && mru.first == code && mru.second &&
-            (epoch_valid ||
-             std::memcmp(code, mru.second->words.data(),
-                         mru.second->words.size() * sizeof(u32)) == 0)) {
-            if (st_slot) {
-                st_slot->last_fetch_code = code;
-                st_slot->last_cached_fetch = mru.second;
-            }
-            return &mru.second->data;
-        }
-        if (const auto it = f.fetch_map.find(code);
-            !BbToggle::Disabled(BbToggle::FetchShaderCache) && it != f.fetch_map.end() &&
-            (epoch_valid ||
-             std::memcmp(code, it->second.words.data(),
-                         it->second.words.size() * sizeof(u32)) == 0)) {
-            mru = {code, &it->second};
-            if (st_slot) {
-                st_slot->last_fetch_code = code;
-                st_slot->last_cached_fetch = &it->second;
-            }
-            return &it->second.data;
-        }
         if (program_write_sync) {
             program_write_sync(reinterpret_cast<VAddr>(code), 256);
         }
@@ -1668,6 +1697,8 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                 for (auto& s : e.stages) {
                     s.last_fetch_code = nullptr;
                     s.last_cached_fetch = nullptr;
+                    s.last_fetch_ud_epoch = 0;
+                    s.last_fetch_inv_epoch = 0;
                 }
             }
         }
@@ -1685,6 +1716,8 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
     // Refresh user data & fetch shader once per stage across all candidate ways in the set.
     std::array<const Shader::Gcn::FetchShaderData*, FastSelect::MaxStages> cur_fetch{};
     const Shader::Info* vs_info = nullptr;
+    FastSelect::Stage* vs_stage_slot = nullptr;
+    u64 vs_ud_epoch = 0;
     {
         BB_SECTION(AFpsoFlat);
         for (u32 i = 0; i < first_match->num_stages; ++i) {
@@ -1730,14 +1763,29 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                 }
             }
             if (info.has_fetch_shader) {
-                cur_fetch[i] = lookup_fetch(info, &st);
-                if (!cur_fetch[i]) {
-                    ++f.miss_program;
-                    return nullptr;
+                if (fetch_cache_on && epoch_valid && cur_inv_epoch != 0u && cur_ud_epoch != 0u &&
+                    st.last_cached_fetch && st.last_fetch_ud_epoch == cur_ud_epoch &&
+                    st.last_fetch_inv_epoch == cur_inv_epoch) {
+                    cur_fetch[i] = &st.last_cached_fetch->data;
+                } else {
+                    cur_fetch[i] = lookup_fetch(info, &st);
+                    if (!cur_fetch[i]) {
+                        ++f.miss_program;
+                        return nullptr;
+                    }
+                    if (cur_inv_epoch != 0u && cur_ud_epoch != 0u && st.last_cached_fetch) {
+                        st.last_fetch_ud_epoch = cur_ud_epoch;
+                        st.last_fetch_inv_epoch = cur_inv_epoch;
+                    } else {
+                        st.last_fetch_ud_epoch = 0;
+                        st.last_fetch_inv_epoch = 0;
+                    }
                 }
             }
             if (st.sw_stage == SwStage::Vertex) {
                 vs_info = &info;
+                vs_stage_slot = &st;
+                vs_ud_epoch = cur_ud_epoch;
             }
         }
         if (!epoch_valid) {
@@ -1745,58 +1793,88 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
         }
     }
 
-    const bool cur_motion = first_match->motion_possible &&
-                            (AllMotionEnv() || (vs_info && VsSelectsMotion(*vs_info)));
+    bool cur_motion = false;
+    if (first_match->motion_possible) {
+        if (AllMotionEnv()) {
+            cur_motion = true;
+        } else if (vs_info) {
+            if (cur_inv_epoch != 0u && vs_ud_epoch != 0u && vs_stage_slot &&
+                vs_stage_slot->last_motion_ud_epoch == vs_ud_epoch &&
+                vs_stage_slot->last_motion_inv_epoch == cur_inv_epoch) {
+                cur_motion = vs_stage_slot->last_motion_val;
+            } else {
+                cur_motion = VsSelectsMotion(*vs_info);
+                if (cur_inv_epoch != 0u && vs_ud_epoch != 0u && vs_stage_slot) {
+                    vs_stage_slot->last_motion_ud_epoch = vs_ud_epoch;
+                    vs_stage_slot->last_motion_inv_epoch = cur_inv_epoch;
+                    vs_stage_slot->last_motion_val = cur_motion;
+                }
+            }
+        }
+    }
 
     BB_SECTION(AFpsoMatch);
+    const bool shadow_verify_on = bb_native_stream::ShadowVerifyEnabled();
     bool saw_motion_mismatch = false;
-    const u32 set_idx = static_cast<u32>(set_base / FastSelect::NumWays);
-    const u32 mru_w = f.mru_way[set_idx] & (FastSelect::NumWays - 1u);
-    for (u32 wi = 0; wi < FastSelect::NumWays; ++wi) {
-        const u32 w = (mru_w + wi) & (FastSelect::NumWays - 1u);
-        if (((matching_ways_mask >> w) & 1u) == 0) {
-            continue;
+    u32 rem_ways = matching_ways_mask;
+    bool try_mru_first = ((rem_ways >> mru_w) & 1u) != 0u;
+    if (try_mru_first) {
+        rem_ways &= ~(1u << mru_w);
+    }
+    while (try_mru_first || rem_ways != 0u) {
+        u32 w = 0u;
+        if (try_mru_first) {
+            w = mru_w;
+            try_mru_first = false;
+        } else {
+            w = static_cast<u32>(std::countr_zero(rem_ways));
+            rem_ways &= (rem_ways - 1u);
         }
         auto& way = f.entries[set_base + w];
-        if (way.num_stages != first_match->num_stages) {
+        const bool is_first = (&way == first_match);
+        if (!is_first && way.num_stages != first_match->num_stages) {
             continue;
         }
         if (way.motion_possible && way.motion != cur_motion) {
             saw_motion_mismatch = true;
             continue;
         }
-        bool programs_ok = true;
-        std::array<const Shader::Gcn::FetchShaderData*, FastSelect::MaxStages> way_fetch =
-            cur_fetch;
-        for (u32 i = 0; i < way.num_stages; ++i) {
-            const auto& fst = first_match->stages[i];
-            auto& wst = way.stages[i];
-            if (wst.hw_stage != fst.hw_stage || wst.pgm_base != fst.pgm_base ||
-                wst.shader_hash != fst.shader_hash ||
-                wst.copy_pgm_base != fst.copy_pgm_base ||
-                wst.copy_shader_hash != fst.copy_shader_hash) {
-                programs_ok = false;
-                break;
-            }
-            if (wst.program != fst.program) {
-                const auto* pgm = regs.ProgramForStage(static_cast<u32>(wst.hw_stage));
-                auto& winfo = wst.program->info;
-                winfo.pgm_base = wst.pgm_base;
-                winfo.user_data = pgm->user_data;
-                winfo.RefreshFlatBuf();
-                if (winfo.has_fetch_shader) {
-                    way_fetch[i] = lookup_fetch(winfo, &wst);
-                    if (!way_fetch[i]) {
-                        programs_ok = false;
-                        break;
+        const Shader::Gcn::FetchShaderData* const* way_fetch = cur_fetch.data();
+        std::array<const Shader::Gcn::FetchShaderData*, FastSelect::MaxStages> way_fetch_storage;
+        if (!is_first) [[unlikely]] {
+            bool programs_ok = true;
+            way_fetch_storage = cur_fetch;
+            for (u32 i = 0; i < way.num_stages; ++i) {
+                const auto& fst = first_match->stages[i];
+                auto& wst = way.stages[i];
+                if (wst.hw_stage != fst.hw_stage || wst.pgm_base != fst.pgm_base ||
+                    wst.shader_hash != fst.shader_hash ||
+                    wst.copy_pgm_base != fst.copy_pgm_base ||
+                    wst.copy_shader_hash != fst.copy_shader_hash) {
+                    programs_ok = false;
+                    break;
+                }
+                if (wst.program != fst.program) {
+                    const auto* pgm = regs.ProgramForStage(static_cast<u32>(wst.hw_stage));
+                    auto& winfo = wst.program->info;
+                    winfo.pgm_base = wst.pgm_base;
+                    winfo.user_data = pgm->user_data;
+                    winfo.RefreshFlatBuf();
+                    if (winfo.has_fetch_shader) {
+                        way_fetch_storage[i] = lookup_fetch(winfo, &wst);
+                        if (!way_fetch_storage[i]) {
+                            programs_ok = false;
+                            break;
+                        }
+                    } else {
+                        way_fetch_storage[i] = nullptr;
                     }
-                } else {
-                    way_fetch[i] = nullptr;
                 }
             }
-        }
-        if (!programs_ok) {
-            continue;
+            if (!programs_ok) {
+                continue;
+            }
+            way_fetch = way_fetch_storage.data();
         }
         Shader::Backend::Bindings binding{};
         bool spec_ok = true;
@@ -2123,8 +2201,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                         st.last_verified_spec_epoch == cur_spec_epoch &&
                         st.last_verified_inv_epoch == cur_inv_epoch &&
                         st.last_verified_start == start_binding;
-                    const bool verify_spec_skip =
-                        can_skip_spec_checks && bb_native_stream::ShadowVerifyEnabled();
+                    const bool verify_spec_skip = can_skip_spec_checks && shadow_verify_on;
                     if (!can_skip_spec_checks || verify_spec_skip) {
                         const auto* p = f.fast_checks_pool.data() + st.fast_check_offset;
                         const u32 n0 = st.fast_check_k0;

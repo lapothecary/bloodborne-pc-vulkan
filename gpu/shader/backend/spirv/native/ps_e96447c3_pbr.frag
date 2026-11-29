@@ -1,12 +1,14 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_demote_to_helper_invocation : require
+precision highp float;
+precision highp int;
 
 layout(early_fragment_tests) in;
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 1) in vec4 fs_in_attr1_p;
-layout(location = 0) out vec4 frag_color0;
-layout(location = 1) out vec4 frag_color1;
+layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 1) out mediump vec4 frag_color1;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -51,7 +53,7 @@ vec3 cube_uv_face_e9(vec3 sv) {
     float face = is_z ? ((nsv.z < 0.0) ? 5.0 : 4.0)
                : (is_y ? ((nsv.y < 0.0) ? 3.0 : 2.0)
                        : ((nsv.x < 0.0) ? 1.0 : 0.0));
-    float inv_ma = 1.0 / abs(is_z ? (sv.z * -2.0) : (is_y ? (sv.y * -2.0) : (sv.x * -2.0)));
+    float inv_ma = 1.0 / max(abs(is_z ? (sv.z * -2.0) : (is_y ? (sv.y * -2.0) : (sv.x * -2.0))), 1e-30);
     float sc = is_z ? ((nsv.z < 0.0) ? sv.x : -sv.x)
              : (is_y ? -sv.x : ((nsv.x < 0.0) ? -sv.z : sv.z));
     float tc = is_z ? sv.y : (is_y ? ((nsv.y < 0.0) ? sv.z : -sv.z) : sv.y);
@@ -143,57 +145,68 @@ void main() {
         return;
     }
 
-    vec4 t_norm = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
-    vec4 t_mask = textureLod(sampler2D(fs_img2, fs_samp1), uv, 0.0);
-    vec4 t_spec = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0);
-    vec4 t_mat  = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0);
+    mediump vec4 t_norm = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
+    mediump vec4 t_mat  = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0);
 
-    vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
-    vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
-    vec3 N = vec3(
+    mediump vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
+    mediump vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
+    mediump vec3 N = vec3(
         dot(load_s1_v3(d0 + 16u), n_ts),
         dot(load_s1_v3(d0 + 20u), n_ts),
         dot(load_s1_v3(d0 + 24u), n_ts)
     );
 
-    vec3 neg_V = pos_v * safe_rsq(dot(pos_v, pos_v));
-    vec3 R_v = neg_V - N * (2.0 * dot(N, neg_V));
-    float rim = max(0.0, 1.0 + dot(-neg_V, N));
-    float rim_base = 0.25 * (rim * rim);
+    mediump vec3 neg_V = pos_v * safe_rsq(dot(pos_v, pos_v));
+    mediump vec3 R_v = neg_V - N * (2.0 * dot(N, neg_V));
+    mediump vec3 L_dir = L_vec * safe_rsq(d2);
+    mediump float NdotL = dot(N, L_dir);
+    mediump float trans = 10.0 * t_mat.y;
+    float RdotL_c = clamp(float(dot(R_v, L_dir)), 0.0, 1.0);
+    if (NdotL <= 0.0 && trans == 0.0 && RdotL_c <= 0.0) {
+        demote;
+        frag_color1 = vec4(0.0, 0.0, 0.0, 1.0);
+        frag_color0 = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
 
-    vec3 L_dir = L_vec * safe_rsq(d2);
-    float NdotL = dot(N, L_dir);
-    float NdotL_c = clamp(NdotL, 0.0, 1.0);
-    float falloff = 1.0 - sqrt(clamp(inv_r2 * d2, 0.0, 1.0));
-    float atten = falloff * falloff;
-    float shadow = eval_cube_vsm(d1, pos_v);
+    mediump vec4 t_mask = textureLod(sampler2D(fs_img2, fs_samp1), uv, 0.0);
+    mediump vec4 t_spec = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0);
 
-    vec3 d_col = load_s2_v3(d1 + 4u);
-    float l_exp = s2f(d1 + 7u);
-    vec3 s_col = load_s2_v3(d1 + 8u);
-    float rim_scale = s2f(d1 + 12u);
+    mediump float rim = max(0.0, 1.0 + dot(-neg_V, N));
+    mediump float rim_base = 0.25 * (rim * rim);
+
+    mediump float NdotL_c = clamp(NdotL, 0.0, 1.0);
+    mediump float falloff = 1.0 - sqrt(clamp(inv_r2 * d2, 0.0, 1.0));
+    mediump float atten = falloff * falloff;
+    mediump float shadow = eval_cube_vsm(d1, pos_v);
+
+    mediump vec3 d_col = load_s2_v3(d1 + 4u);
+    mediump vec3 s_col = load_s2_v3(d1 + 8u);
+    mediump float rim_scale = s2f(d1 + 12u);
     float rim_pow = s2f(d1 + 13u);
 
-    float exp_g = exp2(13.0 * t_mat.x);
-    float trans = 10.0 * t_mat.y;
-    float trans_denom = fma(2.0, trans, 1.0);
+    mediump float trans_denom = fma(2.0, trans, 1.0);
 
-    vec3 acc_diff;
+    mediump vec3 acc_diff;
     if (trans == 0.0) {
         acc_diff = shadow * (d_col * (atten * NdotL_c));
     } else {
-        float LdotNegV_c = clamp(dot(L_dir, neg_V), 0.0, 1.0);
-        float back_pow = exp2((rim_pow * 32.0) * log2(LdotNegV_c));
-        float wrap = (atten * shadow) * (max(0.0, trans + NdotL) / trans_denom) + trans * (atten * (back_pow * (rim_scale * rim_base)));
+        float LdotNegV_c = clamp(float(dot(L_dir, neg_V)), 0.0, 1.0);
+        mediump float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
+        mediump float wrap = (atten * shadow) * (max(0.0, trans + NdotL) / trans_denom) + trans * (atten * (back_pow * (rim_scale * rim_base)));
         acc_diff = d_col * wrap;
     }
 
-    float spec_exp = max(1.0, (l_exp * exp_g) / (exp_g * 0.0100021362 + l_exp));
-    float RdotL_c = clamp(dot(R_v, L_dir), 0.0, 1.0);
-    float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * (0.125 * spec_exp + 0.25);
-    vec3 acc_spec = shadow * (atten * (s_col * spec_pow));
+    mediump vec3 acc_spec = vec3(0.0);
+    if (RdotL_c > 0.0) {
+        float exp_g = exp2(13.0 * float(t_mat.x));
+        float l_exp = s2f(d1 + 7u);
+        float spec_exp = max(1.0, (l_exp * exp_g) / (exp_g * 0.0100021362 + l_exp));
+        mediump float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * (0.125 * spec_exp + 0.25);
+        acc_spec = shadow * (atten * (s_col * spec_pow));
+    }
 
-    vec3 f0 = t_spec.xyz * t_spec.xyz;
+    mediump vec3 f0 = t_spec.xyz * t_spec.xyz;
     frag_color1 = vec4(f0 * (t_mask.x * acc_spec), 1.0);
     frag_color0 = vec4(t_mask.x * (acc_diff - (f0 * acc_diff) * 0.5), 1.0);
 }

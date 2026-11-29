@@ -4,6 +4,8 @@
 // soft-Z depth weighting (no background bleed over foreground hunter/pillars), and
 // Interleaved Gradient Noise jittering (zero banding/comb artifacts on branches & weapons).
 #version 460
+precision highp float;
+precision highp int;
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -52,7 +54,7 @@ void main() {
     const vec2 res = vec2(float(pc.width), float(pc.height));
     const vec2 uv = (vec2(px) + 0.5) / res;
 
-    const vec3 center_rgb = max(textureLod(sampler2D(hdr_scene, linear_samp), uv, 0.0).rgb, vec3(0.0));
+    const mediump vec3 center_rgb = max(textureLod(sampler2D(hdr_scene, linear_samp), uv, 0.0).rgb, vec3(0.0));
 
     float tile_max_v = 1e6;
     if (!debug_vis) {
@@ -152,25 +154,26 @@ void main() {
                                                : 8;
     const float inv_taps = 1.0 / float(kHalfTaps);
 
-    vec3 accum = center_rgb * 0.5;
-    float w_sum = 0.5;
+    mediump vec3 accum = center_rgb * 0.5;
+    mediump float w_sum = 0.5;
 
     for (int i = 0; i < kHalfTaps; ++i) {
         const float t = (float(i) + 0.5 + jitter) * inv_taps; // (0..1)
         const vec2 off = blur_vel * (0.5 * t);
+        const float t_blur = t * blur_px_len;
+        const mediump float center_covers = clamp((center_px_len - t_blur) * 0.5 + 1.0, 0.0, 1.0);
 
         // Positive direction
         {
             const vec2 suv = clamp(uv + off, 0.0, 1.0);
             const vec4 sv = textureLod(sampler2D(vel_map, linear_samp), suv, 0.0);
-            const vec3 sc = max(textureLod(sampler2D(hdr_scene, linear_samp), suv, 0.0).rgb, vec3(0.0));
+            const mediump vec3 sc = max(textureLod(sampler2D(hdr_scene, linear_samp), suv, 0.0).rgb, vec3(0.0));
             const float s_len = length(sv.xy * res);
             // Soft-Z foreground/background classification (forward-Z: smaller d = closer).
-            const float fg = clamp((d_center - sv.z) * 400.0 + 1.0, 0.0, 1.0);
-            const float bg = clamp((sv.z - d_center) * 400.0 + 1.0, 0.0, 1.0);
-            const float sample_covers = clamp((s_len - t * blur_px_len) * 0.5 + 1.0, 0.0, 1.0);
-            const float center_covers = clamp((center_px_len - t * blur_px_len) * 0.5 + 1.0, 0.0, 1.0);
-            const float w = max(fg * sample_covers, bg * center_covers);
+            const mediump float fg = clamp((d_center - sv.z) * 400.0 + 1.0, 0.0, 1.0);
+            const mediump float bg = clamp((sv.z - d_center) * 400.0 + 1.0, 0.0, 1.0);
+            const mediump float sample_covers = clamp((s_len - t_blur) * 0.5 + 1.0, 0.0, 1.0);
+            const mediump float w = max(fg * sample_covers, bg * center_covers);
             accum += sc * w;
             w_sum += w;
         }
@@ -178,13 +181,12 @@ void main() {
         {
             const vec2 suv = clamp(uv - off, 0.0, 1.0);
             const vec4 sv = textureLod(sampler2D(vel_map, linear_samp), suv, 0.0);
-            const vec3 sc = max(textureLod(sampler2D(hdr_scene, linear_samp), suv, 0.0).rgb, vec3(0.0));
+            const mediump vec3 sc = max(textureLod(sampler2D(hdr_scene, linear_samp), suv, 0.0).rgb, vec3(0.0));
             const float s_len = length(sv.xy * res);
-            const float fg = clamp((d_center - sv.z) * 400.0 + 1.0, 0.0, 1.0);
-            const float bg = clamp((sv.z - d_center) * 400.0 + 1.0, 0.0, 1.0);
-            const float sample_covers = clamp((s_len - t * blur_px_len) * 0.5 + 1.0, 0.0, 1.0);
-            const float center_covers = clamp((center_px_len - t * blur_px_len) * 0.5 + 1.0, 0.0, 1.0);
-            const float w = max(fg * sample_covers, bg * center_covers);
+            const mediump float fg = clamp((d_center - sv.z) * 400.0 + 1.0, 0.0, 1.0);
+            const mediump float bg = clamp((sv.z - d_center) * 400.0 + 1.0, 0.0, 1.0);
+            const mediump float sample_covers = clamp((s_len - t_blur) * 0.5 + 1.0, 0.0, 1.0);
+            const mediump float w = max(fg * sample_covers, bg * center_covers);
             accum += sc * w;
             w_sum += w;
         }

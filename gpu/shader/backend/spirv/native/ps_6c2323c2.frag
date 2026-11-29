@@ -1,12 +1,16 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+precision highp float;
+precision highp int;
 // Native Vulkan 1.3 GLSL replacement for 0x6c2323c2 (Filter\GXSsr.ppo)
 // Two-Phase Adaptive Screen-Space Reflections Raymarcher (max 48-64 steps + 5-step Binary Search refinement)
+
+layout(early_fragment_tests) in;
 
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 1) in vec4 fs_in_attr1_p;
 
-layout(location = 0) out vec4 frag_color0;
+layout(location = 0) out mediump vec4 frag_color0;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -55,8 +59,8 @@ void main() {
         return;
     }
 
-    const vec3 gbuf_n_raw = texture(sampler2D(fs_img1, fs_samp1), uv).rgb * 2.0 - 1.0;
-    const vec3 n_ws = gbuf_n_raw * safe_rsq(dot(gbuf_n_raw, gbuf_n_raw));
+    const mediump vec3 gbuf_n_raw = texture(sampler2D(fs_img1, fs_samp1), uv).rgb * 2.0 - 1.0;
+    const vec3 n_ws = vec3(gbuf_n_raw) * safe_rsq(dot(vec3(gbuf_n_raw), vec3(gbuf_n_raw)));
 
     const vec3 vrow0 = vec3(load_cb(b0, 32u), load_cb(b0, 33u), load_cb(b0, 34u));
     const vec3 vrow1 = vec3(load_cb(b0, 36u), load_cb(b0, 37u), load_cb(b0, 38u));
@@ -82,12 +86,12 @@ void main() {
         return;
     }
 
-    const float dir_fade_lin = clamp(r_vs.z - min_reflect_z, 0.0, 1.0);
-    const float dir_fade = dir_fade_lin * dir_fade_lin;
+    const mediump float dir_fade_lin = clamp(r_vs.z - min_reflect_z, 0.0, 1.0);
+    const mediump float dir_fade = dir_fade_lin * dir_fade_lin;
     const vec2 centered_uv = uv_origin - vec2(0.5);
-    const float edge_dist = clamp(length(centered_uv) * 2.0, 0.0, 1.0);
-    const float edge_fade = 1.0 - edge_dist * edge_dist;
-    const float alpha_fade = min(1.0, min(dir_fade, edge_fade));
+    const mediump float edge_dist = clamp(length(centered_uv) * 2.0, 0.0, 1.0);
+    const mediump float edge_fade = 1.0 - edge_dist * edge_dist;
+    const mediump float alpha_fade = min(1.0, min(dir_fade, edge_fade));
     if (alpha_fade <= 0.0) {
         frag_color0 = vec4(0.0);
         return;
@@ -145,16 +149,15 @@ void main() {
     vec3 hit_hi = ray_pos;
     float hit_scene_depth = depth;
 
+    const float neg_depth_param1 = -depth_param1;
     for (int i = 0; i < max_steps; ++i) {
         if (ray_pos.x < 0.0 || ray_pos.x > 1.0 || ray_pos.y < 0.0 || ray_pos.y > 1.0 || ray_pos.z >= 1.0) {
             break;
         }
         const float denom = depth_param0 - ray_pos.z;
-        if (denom != 0.0) {
-            const float linear_z = -depth_param1 / denom;
-            if (linear_z > max_ray_dist) {
-                break;
-            }
+        if ((denom > 0.0 && neg_depth_param1 > max_ray_dist * denom) ||
+            (denom < 0.0 && neg_depth_param1 < max_ray_dist * denom)) {
+            break;
         }
 
         const float scene_depth = textureLod(sampler2D(fs_img0, fs_samp0), ray_pos.xy, 0.0).r;
@@ -208,7 +211,7 @@ void main() {
     const vec2 reproj_ndc = vec2(dot(rrow0, hit_clip), dot(rrow1, hit_clip)) * reproj_w_rcp;
     const vec2 reproj_uv = vec2(0.5 * reproj_ndc.x + 0.5, -0.5 * reproj_ndc.y + 0.5);
 
-    const vec3 prev_rgb = textureGrad(sampler2D(fs_img2, fs_samp2), reproj_uv, ddx_uv, ddy_uv).rgb;
+    const mediump vec3 prev_rgb = textureGrad(sampler2D(fs_img2, fs_samp2), reproj_uv, ddx_uv, ddy_uv).rgb;
     if (any(isnan(prev_rgb))) {
         frag_color0 = vec4(0.0);
         return;

@@ -1,5 +1,7 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+precision highp float;
+precision highp int;
 
 // Auxiliary data block
 layout(push_constant) uniform AuxData {
@@ -19,11 +21,12 @@ layout(push_constant) uniform AuxData {
 } push_data;
 
 // Deferred IBL / SSR Ambient Combine 2-MRT — ps_3fe9e964
+layout(early_fragment_tests) in;
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 1) in vec4 fs_in_attr1_p;
 
-layout(location = 0) out vec4 frag_color0;
-layout(location = 1) out vec4 frag_color1;
+layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 1) out mediump vec4 frag_color1;
 
 layout(set = 0, binding = 0, std430) readonly buffer ssbo_1_buf { uint data[]; } ssbo_1;
 layout(set = 0, binding = 1, std430) readonly buffer ssbo_2_buf { uint data[]; } ssbo_2;
@@ -62,52 +65,62 @@ void main() {
     uint d0 = bitfieldExtract(u0, 0, 8) >> 2u;
     uint d1 = bitfieldExtract(u0, 8, 8) >> 2u;
 
-    vec4 tex_gloss = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
-    vec4 tex_nrm   = textureLod(sampler2D(fs_img2, fs_samp1), uv, 0.0);
-    vec4 tex_spec  = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0);
-    vec4 tex_ao    = textureLod(sampler2D(fs_img4, fs_samp2), uv, 0.0);
-    vec4 tex_env   = textureLod(sampler2D(fs_img5, fs_samp0), uv, 0.0);
-    float ssr_mip  = min(5.0, 6.5 - tex_gloss.x * 6.5);
-    vec4 tex_ssr   = textureLod(sampler2D(fs_img6, fs_samp3), uv, ssr_mip);
-    vec4 tex_diff  = textureLod(sampler2D(fs_img7, fs_samp0), uv, 0.0);
+    mediump float gloss_x = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).x;
+    mediump vec4 tex_ao   = textureLod(sampler2D(fs_img4, fs_samp2), uv, 0.0);
+    mediump vec4 tex_env  = textureLod(sampler2D(fs_img5, fs_samp0), uv, 0.0);
+    mediump float ssr_mip = min(5.0, 6.5 - gloss_x * 6.5);
+    mediump vec4 tex_ssr  = textureLod(sampler2D(fs_img6, fs_samp3), uv, ssr_mip);
+    mediump vec3 tex_diff = textureLod(sampler2D(fs_img7, fs_samp0), uv, 0.0).xyz;
 
-    vec4 clip_p = vec4(fs_in_attr0_p.xy, depth, 1.0);
-    float inv_w = 1.0 / dot(load_s1_v4(d0 + 12u), clip_p);
-    vec3 pos_v = vec3(
-        dot(load_s1_v4(d0 + 0u), clip_p),
-        dot(load_s1_v4(d0 + 4u), clip_p),
-        dot(load_s1_v4(d0 + 8u), clip_p)
-    ) * inv_w;
-    vec3 V = -pos_v * safe_rsq(dot(pos_v, pos_v));
+    mediump vec3 ao_w = vec3(s2f(d1 + 76u), s2f(d1 + 77u), s2f(d1 + 78u));
+    mediump float raw_ao_prod = tex_ao.x * tex_ao.y;
+    mediump vec3 ao_factor = raw_ao_prod * fma(vec3(tex_env.w), -1.0 + (tex_ao.w * ao_w + (1.0 - ao_w)), vec3(1.0));
 
-    vec3 N_unorm = fma(vec3(2.0), tex_nrm.xyz, vec3(-1.0));
-    vec3 N = N_unorm * safe_rsq(dot(N_unorm, N_unorm));
-    vec3 V_world = vec3(
-        dot(vec3(s1f(d0 + 32u), s1f(d0 + 33u), s1f(d0 + 34u)), V),
-        dot(vec3(s1f(d0 + 36u), s1f(d0 + 37u), s1f(d0 + 38u)), V),
-        dot(vec3(s1f(d0 + 40u), s1f(d0 + 41u), s1f(d0 + 42u)), V)
-    );
-    float NdotV = clamp(dot(V_world, N), 0.0, 1.0);
-    float om_nv = 1.0 - NdotV;
-    float om_nv2 = om_nv * om_nv;
-    float fresnel = om_nv2 * om_nv2 * om_nv;
+    bool has_ssr = (tex_ssr.w > 0.0);
+    bool spec_ao_on = (((push_data.buf_offsets2.y >> 24u) & 0x01u) != 0u) && (raw_ao_prod > 0.0);
 
-    vec3 ao_w = vec3(s2f(d1 + 76u), s2f(d1 + 77u), s2f(d1 + 78u));
-    float raw_ao_prod = tex_ao.x * tex_ao.y;
-    vec3 ao_factor = raw_ao_prod * fma(vec3(tex_env.w), -1.0 + (tex_ao.w * ao_w + (1.0 - ao_w)), vec3(1.0));
+    mediump vec3 env_ssr = tex_env.xyz;
+    mediump vec3 spec_ao_factor = ao_factor;
+    if (has_ssr || (spec_ao_on && dot(env_ssr, env_ssr) > 0.0)) {
+        mediump vec3 tex_nrm = textureLod(sampler2D(fs_img2, fs_samp1), uv, 0.0).xyz;
+        vec4 clip_p = vec4(fs_in_attr0_p.xy, depth, 1.0);
+        float inv_w = 1.0 / dot(load_s1_v4(d0 + 12u), clip_p);
+        vec3 pos_v = vec3(
+            dot(load_s1_v4(d0 + 0u), clip_p),
+            dot(load_s1_v4(d0 + 4u), clip_p),
+            dot(load_s1_v4(d0 + 8u), clip_p)
+        ) * inv_w;
+        vec3 V = -pos_v * safe_rsq(dot(pos_v, pos_v));
 
-    vec3 spec_sq = tex_spec.xyz * tex_spec.xyz;
-    float gloss_sq = tex_gloss.x * tex_gloss.x;
-    vec3 spec_fresnel = spec_sq + ((-spec_sq * fresnel + fresnel) * gloss_sq);
-    vec3 env_ssr = tex_ssr.w * (spec_fresnel * tex_ssr.xyz - tex_env.xyz) + tex_env.xyz;
-    vec3 spec_ao_factor = ao_factor;
-    if (dot(env_ssr, env_ssr) > 0.0 && raw_ao_prod > 0.0 && ((push_data.buf_offsets2.y >> 24u) & 0x01u) != 0u) {
-        // Lagarde / Frostbite Specular Micro-Occlusion: suppresses glowing grazing specular inside crevices
-        float raw_ao = clamp(raw_ao_prod, 0.0, 1.0);
-        float spec_ao = clamp(exp2(log2(max(NdotV + raw_ao, 1e-6)) * exp2(fma(16.0, tex_gloss.x, -17.0))) - 1.0 + raw_ao, 0.0, 1.0);
-        spec_ao_factor *= mix(1.0, spec_ao / max(raw_ao, 1e-4), 0.85);
+        mediump vec3 N_unorm = fma(vec3(2.0), tex_nrm, vec3(-1.0));
+        mediump vec3 N = N_unorm * safe_rsq(dot(N_unorm, N_unorm));
+        mediump vec3 V_world = vec3(
+            dot(vec3(s1f(d0 + 32u), s1f(d0 + 33u), s1f(d0 + 34u)), V),
+            dot(vec3(s1f(d0 + 36u), s1f(d0 + 37u), s1f(d0 + 38u)), V),
+            dot(vec3(s1f(d0 + 40u), s1f(d0 + 41u), s1f(d0 + 42u)), V)
+        );
+        mediump float NdotV = clamp(dot(V_world, N), 0.0, 1.0);
+
+        if (has_ssr) {
+            mediump vec3 tex_spec = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0).xyz;
+            mediump float om_nv = 1.0 - NdotV;
+            mediump float om_nv2 = om_nv * om_nv;
+            mediump float fresnel = om_nv2 * om_nv2 * om_nv;
+            mediump vec3 spec_sq = tex_spec * tex_spec;
+            mediump float gloss_sq = gloss_x * gloss_x;
+            mediump vec3 spec_fresnel = spec_sq + ((-spec_sq * fresnel + fresnel) * gloss_sq);
+            env_ssr = tex_ssr.w * (spec_fresnel * tex_ssr.xyz - tex_env.xyz) + tex_env.xyz;
+        }
+
+        if (spec_ao_on && dot(env_ssr, env_ssr) > 0.0) {
+            // Lagarde / Frostbite Specular Micro-Occlusion: suppresses glowing grazing specular inside crevices
+            float raw_ao = clamp(float(raw_ao_prod), 0.0, 1.0);
+            float spec_ao = clamp(exp2(log2(max(float(NdotV) + raw_ao, 1e-6)) * exp2(fma(16.0, float(gloss_x), -17.0))) - 1.0 + raw_ao, 0.0, 1.0);
+            mediump float ao_scale = mix(1.0, spec_ao / max(raw_ao, 1e-4), 0.85);
+            spec_ao_factor *= ao_scale;
+        }
     }
 
     frag_color1 = vec4(spec_ao_factor * env_ssr, 1.0);
-    frag_color0 = vec4(tex_diff.xyz * ao_factor, 1.0);
+    frag_color0 = vec4(tex_diff * ao_factor, 1.0);
 }

@@ -2,9 +2,12 @@
 // Native Vulkan 1.3 Post-Process — Step 1: Unified Tonemap + Original 3D LUT +
 // True Black & Vibrance + Chromatic Aberration + Vignette + Auto-Exposure.
 #version 460
+precision highp float;
+precision highp int;
+layout(early_fragment_tests) in;
 
 layout(location = 0) in vec2 uv;
-layout(location = 0) out vec4 frag_color0;
+layout(location = 0) out mediump vec4 frag_color0;
 
 layout(set = 0, binding = 0) uniform texture2D hdr_scene;
 layout(set = 0, binding = 1) uniform texture3D lut3d_tex;
@@ -41,7 +44,7 @@ float IgnNoise(vec2 px, uint frame_idx) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-vec3 SampleSceneWithCA(vec2 base_uv, bool ca_on, vec2 lat_disp, vec2 uni_disp, uint wave_samples) {
+mediump vec3 SampleSceneWithCA(vec2 base_uv, bool ca_on, vec2 lat_disp, vec2 uni_disp, uint wave_samples) {
     if (!ca_on || (dot(lat_disp, lat_disp) + dot(uni_disp, uni_disp) < 1e-10)) {
         return max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).rgb, vec3(0.0));
     }
@@ -58,48 +61,46 @@ vec3 SampleSceneWithCA(vec2 base_uv, bool ca_on, vec2 lat_disp, vec2 uni_disp, u
     }
 
     if (wave_samples <= 3u) {
-        const float r = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + shift, 0.0, 1.0), 0.0).r;
-        const float g = textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).g;
-        const float b = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - shift, 0.0, 1.0), 0.0).b;
+        const mediump float r = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + shift, 0.0, 1.0), 0.0).r;
+        const mediump float g = textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).g;
+        const mediump float b = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - shift, 0.0, 1.0), 0.0).b;
         return max(vec3(r, g, b), vec3(0.0));
     }
 
     // 5-tap or 7-tap spectral dispersion (smooth, zero colour banding at high resolutions).
     const int taps = (wave_samples >= 7u) ? 7 : 5;
     const float inv_half = 2.0 / float(taps - 1);
-    vec3 accum = vec3(0.0);
-    vec3 w_sum = vec3(0.0);
+    mediump vec3 accum = vec3(0.0);
+    mediump vec3 w_sum = vec3(0.0);
     for (int i = 0; i < taps; ++i) {
         const float t = float(i) * inv_half - 1.0; // -1 (blue) .. 0 (green) .. +1 (red)
         const vec2 suv = clamp(base_uv + shift * t, 0.0, 1.0);
-        const vec3 s = max(textureLod(sampler2D(hdr_scene, linear_samp), suv, 0.0).rgb, vec3(0.0));
+        const mediump vec3 s = max(textureLod(sampler2D(hdr_scene, linear_samp), suv, 0.0).rgb, vec3(0.0));
         // Smooth spectral weights: R peaks at +1, G peaks at 0, B peaks at -1.
-        const vec3 w = vec3(
-            clamp(0.5 + 0.5 * t, 0.0, 1.0) * clamp(0.5 + 0.5 * t, 0.0, 1.0),
-            max(1.0 - abs(t), 0.0),
-            clamp(0.5 - 0.5 * t, 0.0, 1.0) * clamp(0.5 - 0.5 * t, 0.0, 1.0)
-        );
+        const mediump float tm_p = clamp(0.5 + 0.5 * t, 0.0, 1.0);
+        const mediump float tm_n = clamp(0.5 - 0.5 * t, 0.0, 1.0);
+        const mediump vec3 w = vec3(tm_p * tm_p, max(1.0 - abs(t), 0.0), tm_n * tm_n);
         accum += s * w;
         w_sum += w;
     }
     return accum / max(w_sum, vec3(1e-4));
 }
 
-vec3 ApplyHueSatValContrast(vec3 c, vec4 cc) {
+mediump vec3 ApplyHueSatValContrast(mediump vec3 c, vec4 cc) {
     // Only pay ALU cost when GPARAM actually deviates from identity (hue=0, sat=1, val=1, contrast=1).
     const float hue = cc.x;
-    const float sat = cc.y;
-    const float val = cc.z;
-    const float contrast = cc.w;
+    const mediump float sat = cc.y;
+    const mediump float val = cc.z;
+    const mediump float contrast = cc.w;
 
     if (abs(hue) > 1e-4) {
-        const float cosH = cos(hue);
-        const float sinH = sin(hue);
-        const vec3 k = vec3(0.57735027); // 1/sqrt(3)
+        const mediump float cosH = cos(hue);
+        const mediump float sinH = sin(hue);
+        const mediump vec3 k = vec3(0.57735027); // 1/sqrt(3)
         c = c * cosH + cross(k, c) * sinH + k * dot(k, c) * (1.0 - cosH);
     }
     if (abs(sat - 1.0) > 1e-4) {
-        const float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        const mediump float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
         c = mix(vec3(luma), c, sat);
     }
     if (abs(val - 1.0) > 1e-4) {
@@ -141,12 +142,12 @@ void main() {
             scene_uv = clamp(uv + disp, 0.0, 1.0);
         }
     }
-    vec3 scene_rgb = SampleSceneWithCA(scene_uv, ca_on, u.ca_params.xy, u.ca_params.zw, u.flags_misc.z);
+    mediump vec3 scene_rgb = SampleSceneWithCA(scene_uv, ca_on, u.ca_params.xy, u.ca_params.zw, u.flags_misc.z);
     if (scene_uv != uv) {
         // Anti-bleed guard: prevent hot fire core pixels from smearing onto dark foreground silhouettes.
-        const vec3 orig_rgb = max(textureLod(sampler2D(hdr_scene, linear_samp), uv, 0.0).rgb, vec3(0.0));
-        const float l_orig = dot(orig_rgb, vec3(0.299, 0.587, 0.114));
-        const float l_dist = dot(scene_rgb, vec3(0.299, 0.587, 0.114));
+        const mediump vec3 orig_rgb = max(textureLod(sampler2D(hdr_scene, linear_samp), uv, 0.0).rgb, vec3(0.0));
+        const mediump float l_orig = dot(orig_rgb, vec3(0.299, 0.587, 0.114));
+        const mediump float l_dist = dot(scene_rgb, vec3(0.299, 0.587, 0.114));
         if (l_dist > l_orig * 2.2 + 0.45) {
             scene_rgb = orig_rgb;
         }
@@ -166,11 +167,11 @@ void main() {
     const float exposure = (auto_exp_on && exp_state.initialized != 0u)
                                ? exp_state.adapted_exposure
                                : u.tone_params.x;
-    const vec3 hdr = max(scene_rgb * (exposure * u.scene_vig.x * vig), vec3(0.0));
+    const vec3 hdr = max(vec3(scene_rgb) * (exposure * u.scene_vig.x * vig), vec3(0.0));
 
     // 4. Exact Yebis2 Tone Mapping Curve (matches ps_5e67d866.frag / ps_5c02eaf8.frag).
     const uint tone_type = u.flags_misc.y;
-    vec3 tm;
+    mediump vec3 tm;
     if (tone_type == 0u) {
         // Linear
         tm = clamp(hdr, 0.0, 1.0);
@@ -182,45 +183,45 @@ void main() {
         //   ex = exp(-tone_factor * max(hdr, 6.1035e-5))
         //   tm = (1 - filmic_contrast * ex)^2 * (1 - ex)
         const float tone_factor = max(u.tone_params.z, 1e-3);
-        const float filmic_c = clamp(u.tone_params.w, 0.0, 1.0);
-        const vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(6.10351562e-05), hdr));
-        const vec3 tm_base = fma(vec3(-filmic_c), ex, vec3(1.0));
+        const mediump float filmic_c = clamp(u.tone_params.w, 0.0, 1.0);
+        const mediump vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(6.10351562e-05), hdr));
+        const mediump vec3 tm_base = fma(vec3(-filmic_c), ex, vec3(1.0));
         tm = clamp((tm_base * tm_base) * (vec3(1.0) - ex), 0.0, 1.0);
     }
 
     // 4b. FP16 Bloom & Glare Screen Blend (exact Yebis2 formula from ps_5e67d866.frag:
     //     comb = tm + blm - tm * blm, preserving highlights without hard clipping).
     if (bloom_on && u.bloom_params.x > 1e-5) {
-        const vec3 bloom_raw = max(textureLod(sampler2D(bloom_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
-        const vec3 blm = clamp(bloom_raw * u.bloom_params.x, 0.0, 1.0);
+        const mediump vec3 bloom_raw = max(textureLod(sampler2D(bloom_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
+        const mediump vec3 blm = clamp(bloom_raw * u.bloom_params.x, 0.0, 1.0);
         tm = clamp(fma(-tm, blm, tm + blm), 0.0, 1.0);
     }
 
     // 5. Optional GPARAM HSV & Contrast Color Correction (applied before gamma, like Yebis2).
     tm = ApplyHueSatValContrast(tm, u.color_corr);
 
-    // 6. Gamma Encode (pow(tm, 1.0 / gamma) matching ps_5e67d866.frag).
-    vec3 c = exp2(u.tone_params.y * log2(max(tm, vec3(2.38418579e-07))));
+    // 6. Gamma Encode (pow(tm, 1.0 / gamma) matching ps_5e67d866.frag; highp guards dark shadows).
+    mediump vec3 c = exp2(u.tone_params.y * log2(max(vec3(tm), vec3(2.38418579e-07))));
 
     // 7. Original FromSoftware 16x16x16 Biome 3D LUT (fused from Part D1 / ps_ed4c7668_lut3d.frag).
     if (lut3d_on) {
-        const vec3 lut_uv = fma(clamp(c, 0.0, 1.0), vec3(0.9375), vec3(0.03125));
+        const mediump vec3 lut_uv = fma(clamp(c, 0.0, 1.0), vec3(0.9375), vec3(0.03125));
         c = max(textureLod(sampler3D(lut3d_tex, linear_samp), lut_uv, 0.0).rgb, vec3(0.0));
     }
 
     // 8. True Black / OLED Shadow De-Haze + Filmic S-Contrast + Skin/Blood-Safe Vibrance
     //    (1:1 with ps_ed4c7668_lut3d.frag).
     if (true_black_on) {
-        const float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        const float shadow_weight = 1.0 - smoothstep(0.0, 0.22, luma);
-        const float toe = 0.011 * shadow_weight;
+        const mediump float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        const mediump float shadow_weight = 1.0 - smoothstep(0.0, 0.22, luma);
+        const mediump float toe = 0.011 * shadow_weight;
         c = max(c - vec3(toe), vec3(0.0)) / max(1.0 - toe, 1e-4);
-        const vec3 s_curve = c * c * (3.0 - 2.0 * c);
+        const mediump vec3 s_curve = c * c * (3.0 - 2.0 * c);
         c = mix(c, s_curve, 0.12);
-        const float luma2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        const float max_c = max(c.r, max(c.g, c.b));
-        const float min_c = min(c.r, min(c.g, c.b));
-        const float sat = max_c - min_c;
+        const mediump float luma2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        const mediump float max_c = max(c.r, max(c.g, c.b));
+        const mediump float min_c = min(c.r, min(c.g, c.b));
+        const mediump float sat = max_c - min_c;
         c = clamp(mix(vec3(luma2), c, 1.0 + 0.14 * (1.0 - sat)), 0.0, 1.0);
     }
 
@@ -228,7 +229,7 @@ void main() {
     const float n1 = IgnNoise(gl_FragCoord.xy, u.flags_misc.w);
     const float n2 = IgnNoise(gl_FragCoord.xy + vec2(17.0, 31.0), u.flags_misc.w + 1u);
     const float tri_dither = (n1 - n2) * (0.5 / 255.0);
-    c = clamp(c + vec3(tri_dither), 0.0, 1.0);
+    const mediump vec3 c_out = clamp(vec3(c) + vec3(tri_dither), 0.0, 1.0);
 
-    frag_color0 = vec4(bgra_export ? c.bgr : c, 1.0);
+    frag_color0 = vec4(bgra_export ? c_out.bgr : c_out, 1.0);
 }

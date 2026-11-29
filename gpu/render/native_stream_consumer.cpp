@@ -1142,15 +1142,26 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 vb_hdr.prim_restart_idx, depth_valid, stencil_valid, pass_depth_clear,
                 pass_stencil_clear, dyn_flags);
 
+            const RenderState* active_state = nullptr;
+            bool will_begin_now = false;
             if (has_begin_pass_cmd) [[unlikely]] {
-                if (will_begin_pass || need_flush_barriers || !r.scheduler.IsRenderingWith(pass_state)) {
-                    r.scheduler.BeginRendering(pass_state, 0u);
-                }
+                active_state = &pass_state;
+                will_begin_now = will_begin_pass || need_flush_barriers ||
+                                 !r.scheduler.IsRenderingWith(pass_state);
+            } else if (r.begin_memo.valid) [[likely]] {
+                active_state = &r.begin_memo.state;
+                will_begin_now = (will_begin_pass || need_flush_barriers);
+            }
+            if (active_state && GpuProfiler::IsHudOrProfilerActive()) [[unlikely]] {
+                r.MarkPassDirect(pipeline, *active_state, will_begin_now, num_indices,
+                                 std::max<u32>(1u, num_instances));
+            }
+            if (active_state && will_begin_now) [[unlikely]] {
+                r.scheduler.BeginRendering(*active_state, 0u);
                 if (r.begin_memo.valid) {
                     r.begin_memo.cmd_epoch = r.scheduler.DescriptorStateEpoch();
                 }
-            } else if ((will_begin_pass || need_flush_barriers) && r.begin_memo.valid) [[unlikely]] {
-                r.scheduler.BeginRendering(r.begin_memo.state, 0u);
+            } else if (has_begin_pass_cmd && r.begin_memo.valid) [[unlikely]] {
                 r.begin_memo.cmd_epoch = r.scheduler.DescriptorStateEpoch();
             }
 

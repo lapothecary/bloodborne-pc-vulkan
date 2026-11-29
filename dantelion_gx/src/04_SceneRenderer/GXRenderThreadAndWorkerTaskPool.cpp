@@ -1022,13 +1022,17 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
                 auto* cb_vtbl = *reinterpret_cast<void***>(cb);
                 if (cb_vtbl != nullptr && cb_vtbl[2] == reinterpret_cast<void*>(GX_VMA(0x294a400ULL))) {
                     static uint32_t s_rr_294a400 = 0u;
+                    if (*reinterpret_cast<uint8_t*>(base + 0x31) == 0u) {
+                        s_rr_294a400 = 0u;
+                    }
                     const int32_t orig_start = *reinterpret_cast<int32_t*>(t + 0x10);
                     const int32_t orig_end = *reinterpret_cast<int32_t*>(t + 0x14);
                     const int32_t orig_grain = *reinterpret_cast<int32_t*>(t + 0x18);
                     const int32_t total_items = orig_end - orig_start;
 
-                    constexpr int32_t kMaxDrawChunkItems = 28;
-                    constexpr int32_t kMaxSplitsPerChunk = 3;
+                    constexpr int32_t kMaxDrawChunkItems = 14;
+                    constexpr int32_t kMaxSplitsPerChunk = 12;
+                    constexpr int32_t kMaxStealGrain = 8;
                     int32_t num_splits = 1;
                     if (total_items > kMaxDrawChunkItems) {
                         // Guard against exceeding the 512-slot GXContextStateShadowPool.
@@ -1040,7 +1044,8 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
                                 auto* ctx_pool =
                                     *reinterpret_cast<uint8_t**>(gx_dev + 0x350 + active_idx * 8);
                                 if (ctx_pool != nullptr &&
-                                    *reinterpret_cast<int32_t*>(ctx_pool + 0x28) >= 384) {
+                                    __atomic_load_n(reinterpret_cast<const int32_t*>(ctx_pool + 0x28),
+                                                    __ATOMIC_RELAXED) >= 384) {
                                     pool_has_headroom = false;
                                 }
                             }
@@ -1052,6 +1057,14 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
                             }
                         }
                     }
+
+                    const auto compute_steal_grain = [orig_grain](int32_t len) noexcept -> int32_t {
+                        int32_t g = (orig_grain > 0 && orig_grain < len) ? orig_grain : len;
+                        if (g > kMaxStealGrain && len >= kMaxStealGrain * 2) {
+                            g = kMaxStealGrain;
+                        }
+                        return g;
+                    };
 
                     int32_t cur = orig_start;
                     if (num_splits > 1) {
@@ -1071,8 +1084,7 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
                                 break;
                             }
                             const int32_t sub_end = cur + chunk_len;
-                            const int32_t sub_grain =
-                                (orig_grain > 0 && orig_grain < chunk_len) ? orig_grain : chunk_len;
+                            const int32_t sub_grain = compute_steal_grain(chunk_len);
                             *reinterpret_cast<void**>(sub_task + 0x08) = cb;
                             *reinterpret_cast<int32_t*>(sub_task + 0x10) = cur;
                             *reinterpret_cast<int32_t*>(sub_task + 0x14) = sub_end;
@@ -1086,8 +1098,7 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
 
                     // Push the remaining [cur, orig_end) range using the caller's original task node.
                     const int32_t tail_len = orig_end - cur;
-                    const int32_t tail_grain =
-                        (orig_grain > 0 && orig_grain < tail_len) ? orig_grain : tail_len;
+                    const int32_t tail_grain = compute_steal_grain(tail_len);
                     *reinterpret_cast<int32_t*>(t + 0x10) = cur;
                     *reinterpret_cast<int32_t*>(t + 0x14) = orig_end;
                     *reinterpret_cast<int32_t*>(t + 0x18) = tail_grain;
@@ -1662,36 +1673,26 @@ void GXWorkerTaskPool_Ctor(void* self) {
 // ============================================================================
 void* GXInternalTaskPool_AllocateTaskNode(void* pool_slot) {
     auto* base = static_cast<uint8_t*>(pool_slot);
-    if (*reinterpret_cast<uint64_t*>(base + 0x38) != 0) {
-        uint8_t* mtx = base + 0x20;
-        {
-            auto* m_vtbl = *reinterpret_cast<FnVoidPtrU32**>(mtx);
-            m_vtbl[3](mtx, 0xFFFFFFFFu);
-        }
-
-        auto* node = *reinterpret_cast<uint8_t**>(base + 0x38);
-        *reinterpret_cast<uint64_t*>(base + 0x38) = 0;
+    if (__atomic_load_n(reinterpret_cast<uint8_t* const*>(base + 0x38), __ATOMIC_ACQUIRE) != nullptr) {
+        auto* node = __atomic_exchange_n(
+            reinterpret_cast<uint8_t**>(base + 0x38), nullptr, __ATOMIC_ACQ_REL);
         int32_t write_idx = *reinterpret_cast<int32_t*>(base + 0x14);
         int32_t cap = *reinterpret_cast<int32_t*>(base + 0x18);
+        auto* ring = *reinterpret_cast<uint8_t***>(base + 0x00);
 
         while (node != nullptr) {
             auto* next_node = *reinterpret_cast<uint8_t**>(node + 0x20);
             int32_t next_idx = write_idx + 1;
             int32_t wrap_sub = (next_idx < cap) ? 0 : cap;
-            auto* ring = *reinterpret_cast<uint8_t***>(base + 0x00);
             ring[write_idx] = node;
             write_idx = write_idx - wrap_sub + 1;
             node = next_node;
         }
 
         *reinterpret_cast<int32_t*>(base + 0x14) = write_idx;
-        *reinterpret_cast<uint32_t*>(base + 0x58) += *reinterpret_cast<uint32_t*>(base + 0x54);
-        *reinterpret_cast<uint32_t*>(base + 0x54) = 0;
-
-        {
-            auto* m_vtbl = *reinterpret_cast<FnVoidPtr**>(mtx);
-            m_vtbl[5](mtx);
-        }
+        const uint32_t drained = __atomic_exchange_n(
+            reinterpret_cast<uint32_t*>(base + 0x54), 0u, __ATOMIC_RELAXED);
+        *reinterpret_cast<uint32_t*>(base + 0x58) += drained;
     }
 
     int32_t read_idx = *reinterpret_cast<int32_t*>(base + 0x10);
@@ -1924,18 +1925,13 @@ void GXParallelForTask_ExecuteAndRecycle(void* self, uint32_t worker_id) {
         return;
     }
 
-    uint8_t* mtx = slot + 0x20;
-    {
-        auto* m_vtbl = *reinterpret_cast<FnVoidPtrU32**>(mtx);
-        m_vtbl[3](mtx, 0xFFFFFFFFu);
-    }
-    *reinterpret_cast<uint64_t*>(task + 0x20) = *reinterpret_cast<uint64_t*>(slot + 0x38);
-    *reinterpret_cast<void**>(slot + 0x38) = task;
-    *reinterpret_cast<uint32_t*>(slot + 0x54) += 1u;
-    {
-        auto* m_vtbl = *reinterpret_cast<FnVoidPtr**>(mtx);
-        m_vtbl[5](mtx);
-    }
+    auto* head_ptr = reinterpret_cast<uint8_t**>(slot + 0x38);
+    uint8_t* old_head = __atomic_load_n(head_ptr, __ATOMIC_RELAXED);
+    do {
+        *reinterpret_cast<uint8_t**>(task + 0x20) = old_head;
+    } while (!__atomic_compare_exchange_n(
+        head_ptr, &old_head, task, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    __atomic_fetch_add(reinterpret_cast<uint32_t*>(slot + 0x54), 1u, __ATOMIC_RELAXED);
 }
 
 // ============================================================================

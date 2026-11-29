@@ -82,6 +82,11 @@ public:
     void BeginFrame();
     static void OnFrame();
 
+    /// Fast 1-cycle check: true only while F9 GPU HUD or BB_GPU_PROFILE / manual capture is active.
+    [[nodiscard]] static bool IsHudOrProfilerActive() noexcept {
+        return instance_ptr != nullptr || (stored_ptr != nullptr && stored_ptr->hud_enabled);
+    }
+
     /// V7.3: Zero-RenderPass-break submission-boundary & per-pass GPU meter for the HUD.
     static void HudBeginSubmission(const Scheduler* sched);
     static void HudSetNextPassCat(const Scheduler* sched, u8 subcat);

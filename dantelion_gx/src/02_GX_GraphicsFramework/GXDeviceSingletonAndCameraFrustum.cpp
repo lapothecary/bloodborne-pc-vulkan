@@ -15,6 +15,7 @@
 #include <immintrin.h>
 
 #include "gx_direct_vulkan.h"
+#include "gx_fast_sync.h"
 
 namespace GX {
 
@@ -3254,31 +3255,26 @@ uint8_t GXDevice_SubmitDeferredContextToCommandQueue(uint8_t* pDevice, uint8_t* 
 
     int64_t activeIdx = *(int32_t*)(pDevice + 0x380);
     uint8_t* pCtxPool = *(uint8_t**)(pDevice + 0x350 + activeIdx * 8);
-    uint8_t* pMutex   = pCtxPool + 0x30;
-
-    void (**mutexVtable)(void*, uint32_t) = *(void (***)(void*, uint32_t))pMutex;
-    mutexVtable[3](pMutex, 0xFFFFFFFFu);
-
-    int64_t curUsed = *(int32_t*)(pCtxPool + 0x28);
-    uint8_t* pBegin = *(uint8_t**)(pCtxPool + 0x08);
-    uint8_t* pEnd   = *(uint8_t**)(pCtxPool + 0x10);
-    uint64_t capacity = (uint64_t)(pEnd - pBegin) / 0xF0u;
-
-    uint8_t* pSlot = nullptr;
-    if ((uint64_t)curUsed < capacity) {
-        *(int32_t*)(pCtxPool + 0x28) = (int32_t)(curUsed + 1);
-        pSlot = pBegin + (uint64_t)curUsed * 0xF0u;
-    }
-
-    mutexVtable = *(void (***)(void*, uint32_t))pMutex;
-    reinterpret_cast<void (*)(void*)>(reinterpret_cast<uintptr_t>(mutexVtable[5]))(pMutex);
-
+    uint8_t* pSlot = gx_fast_sync::AcquireContextShadowSlotLockFree(pCtxPool);
     if (!pSlot) {
         return 0;
     }
 
-    extern void sub_e47930(void* pOutSlot, void* pDeferredCtx);
-    sub_e47930(pSlot, pDeferredCtx);
+    // Fast path for unnamed deferred contexts (common case for parallel draw chunks):
+    // skips `sub_e47930` -> `DLWString::assign` (`0x262e720`) when both inline strings are empty.
+    if (*reinterpret_cast<const uint64_t*>(pDeferredCtx + 0x20C8) < 8ULL &&
+        *reinterpret_cast<const uint16_t*>(pDeferredCtx + 0x20B0) == 0u &&
+        *reinterpret_cast<const uint64_t*>(pSlot + 0xC8) == 0ULL &&
+        *reinterpret_cast<const uint64_t*>(pSlot + 0xD0) < 8ULL &&
+        *reinterpret_cast<const uint16_t*>(pSlot + 0xB8) == 0u) [[likely]] {
+        *reinterpret_cast<uint32_t*>(pSlot + 0xE8) =
+            *reinterpret_cast<const uint32_t*>(pDeferredCtx + 0x20E0);
+        reinterpret_cast<uint8_t (GX_SYSV_ABI *)(void*, void*, uint8_t)>(GX_VMA(0x21a1970ULL))(
+            pDeferredCtx, pSlot, 0u);
+    } else {
+        extern void sub_e47930(void* pOutSlot, void* pDeferredCtx);
+        sub_e47930(pSlot, pDeferredCtx);
+    }
 
     int64_t submitIdx = *(int32_t*)(pDevice + 0x380);
     void* pActiveCmdQueue = *(void**)(pDevice + 0x360 + submitIdx * 8);

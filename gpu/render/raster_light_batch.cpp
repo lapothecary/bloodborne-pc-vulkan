@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "buffers/direct_buffers.h"
 #include "common/alignment.h"
@@ -52,20 +55,25 @@ void ZeroStageBWordRange(LightTileBatcher::StageBChunks& c, u32 first_word,
     }
 }
 
+static_assert(Gcn::RegDirty::StageBNumChunks == 118u && Gcn::RegDirty::StageBChunkWords == 8u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(0u) == 0xA000u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(113u) == 0xA000u + 113u * 8u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(114u) == 0xC038u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(115u) == 0xC240u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(117u) == 0xC240u + 2u * 8u);
+
 void CaptureStageBChunks(const Gcn::Regs& regs, LightTileBatcher::StageBChunks& out) noexcept {
-    for (u32 bit = 0; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
-        std::memcpy(&out[bit * Gcn::RegDirty::StageBChunkWords],
-                    regs.reg_array.data() + Gcn::RegDirty::StageBChunkWordOffset(bit),
-                    Gcn::RegDirty::StageBChunkWords * sizeof(u32));
-    }
+    const u32* const r = regs.reg_array.data();
+    std::memcpy(&out[0u], r + 0xA000u, 114u * 8u * sizeof(u32));
+    std::memcpy(&out[114u * 8u], r + 0xC038u, 8u * sizeof(u32));
+    std::memcpy(&out[115u * 8u], r + 0xC240u, 3u * 8u * sizeof(u32));
 }
 
 void RestoreStageBChunks(Gcn::Regs& regs, const LightTileBatcher::StageBChunks& in) noexcept {
-    for (u32 bit = 0; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
-        std::memcpy(regs.reg_array.data() + Gcn::RegDirty::StageBChunkWordOffset(bit),
-                    &in[bit * Gcn::RegDirty::StageBChunkWords],
-                    Gcn::RegDirty::StageBChunkWords * sizeof(u32));
-    }
+    u32* const r = regs.reg_array.data();
+    std::memcpy(r + 0xA000u, &in[0u], 114u * 8u * sizeof(u32));
+    std::memcpy(r + 0xC038u, &in[114u * 8u], 8u * sizeof(u32));
+    std::memcpy(r + 0xC240u, &in[115u * 8u], 3u * 8u * sizeof(u32));
 }
 
 void NormalizeStageBChunksForPass(LightTileBatcher::StageBChunks& c) noexcept {
@@ -170,18 +178,51 @@ bool StageBMatchesPass(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
 void MarkStageBDiffDirty(const LightTileBatcher::StageBChunks& prev,
                          const LightTileBatcher::StageBChunks& next,
                          Gcn::RegDirty& dirty) noexcept {
+    u64 m0 = 0ULL;
+    u64 m1 = 0ULL;
+#if defined(__AVX2__)
+    for (u32 bit = 0; bit < 64u; ++bit) {
+        const __m256i va = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(&prev[bit * Gcn::RegDirty::StageBChunkWords]));
+        const __m256i vb = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(&next[bit * Gcn::RegDirty::StageBChunkWords]));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb)) != -1) {
+            m0 |= (1ULL << bit);
+        }
+    }
+    for (u32 bit = 64u; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
+        const __m256i va = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(&prev[bit * Gcn::RegDirty::StageBChunkWords]));
+        const __m256i vb = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(&next[bit * Gcn::RegDirty::StageBChunkWords]));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb)) != -1) {
+            m1 |= (1ULL << (bit - 64u));
+        }
+    }
+#else
     for (u32 bit = 0; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
         if (std::memcmp(&prev[bit * Gcn::RegDirty::StageBChunkWords],
                         &next[bit * Gcn::RegDirty::StageBChunkWords],
                         Gcn::RegDirty::StageBChunkWords * sizeof(u32)) != 0) {
             if (bit < 64u) {
-                dirty.stage_b_mask[0] |= (1ULL << bit);
+                m0 |= (1ULL << bit);
             } else {
-                dirty.stage_b_mask[1] |= (1ULL << (bit - 64u));
+                m1 |= (1ULL << (bit - 64u));
             }
-            const u32 word_off = Gcn::RegDirty::StageBChunkWordOffset(bit);
-            dirty.blocks.set(word_off / Gcn::RegDirty::BlockWords);
         }
+    }
+#endif
+    dirty.stage_b_mask[0] |= m0;
+    dirty.stage_b_mask[1] |= m1;
+    while (m0) {
+        const u32 bit = static_cast<u32>(std::countr_zero(m0));
+        m0 &= (m0 - 1ULL);
+        dirty.blocks.set(Gcn::RegDirty::StageBChunkWordOffset(bit) / Gcn::RegDirty::BlockWords);
+    }
+    while (m1) {
+        const u32 bit = 64u + static_cast<u32>(std::countr_zero(m1));
+        m1 &= (m1 - 1ULL);
+        dirty.blocks.set(Gcn::RegDirty::StageBChunkWordOffset(bit) / Gcn::RegDirty::BlockWords);
     }
 }
 
@@ -298,6 +339,7 @@ void LightTileBatcher::WipeCpuShadow() noexcept {
     ++coarse_wipe_bias;
     shadow_min_va = ~VAddr{0};
     shadow_max_va = 0;
+    shadow_mru = {~0u, ~0u};
     cached_quad.valid = false;
 }
 
@@ -517,6 +559,35 @@ const u8* LightTileBatcher::LookupCpuShadow(VAddr addr, u32 size,
         addr >= shadow_max_va || (addr + size) <= shadow_min_va) {
         return nullptr;
     }
+    // Step B2: 2-entry exact-base MRU avoids scanning 16-way `shadow_meta` (512 B) for repeated
+    // `cbLightAccPass` (`ssbo1`) / constant-buffer slots across consecutive light tiles.
+    for (u32 mi = 0; mi < 2u; ++mi) {
+        const u32 idx = shadow_mru[mi];
+        if (idx < kShadowSlots) [[likely]] {
+            auto& slot = shadow_meta[idx];
+            if (slot.byte_size != 0u && slot.dst_va == addr && slot.byte_size >= size) {
+                if (slot.coarse_e0 != CoarseEpochAt(slot.dst_va) ||
+                    slot.coarse_e1 != CoarseEpochAt(slot.dst_va + slot.byte_size - 1u)) {
+                    slot.byte_size = 0u;
+                    slot.dst_va = 0u;
+                    shadow_mru[mi] = ~0u;
+                    continue;
+                }
+                if (mi == 1u) {
+                    shadow_mru[1] = shadow_mru[0];
+                    shadow_mru[0] = idx;
+                }
+                slot.last_use = ++shadow_clock;
+                if (out_entry_remaining) {
+                    *out_entry_remaining = slot.byte_size;
+                }
+                if (out_write_ver) {
+                    *out_write_ver = slot.write_ver;
+                }
+                return &shadow_bytes[static_cast<size_t>(idx) * kMaxShadowBytes];
+            }
+        }
+    }
     const u64 page = addr >> 11;
     // Fast exact-base check in `page` set first:
     {
@@ -529,6 +600,11 @@ const u8* LightTileBatcher::LookupCpuShadow(VAddr addr, u32 size,
                     slot.byte_size = 0u;
                     slot.dst_va = 0u;
                     continue;
+                }
+                const u32 hit_idx = static_cast<u32>(set_base + w);
+                if (shadow_mru[0] != hit_idx) {
+                    shadow_mru[1] = shadow_mru[0];
+                    shadow_mru[0] = hit_idx;
                 }
                 slot.last_use = ++shadow_clock;
                 if (out_entry_remaining) {
@@ -577,8 +653,21 @@ const u8* LightTileBatcher::LookupCpuShadow(VAddr addr, u32 size,
 bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* pipeline,
                                     const PreparedDraw* /*used_prepared*/, bool is_indexed,
                                     u32 index_offset) {
-    if (!Enabled() || flushing || !pipeline || is_indexed || index_offset != 0u ||
-        !rasterizer.OnStageA() || !rasterizer.constant_ring ||
+    // Step B2: Reject non-light draws immediately (~1 ns, zero atomics/toggles) before checking
+    // feature gates, ConstantRing, or debug hooks.
+    if (!pipeline || is_indexed || index_offset != 0u || flushing) {
+        return false;
+    }
+    const auto stages_span = pipeline->GetStages();
+    const auto* vs_ptr = stages_span[u32(Shader::SwStage::Vertex)];
+    if (!vs_ptr || vs_ptr->pgm_hash != kLightAccVsHash || vs_ptr->uses_dma) [[likely]] {
+        return false;
+    }
+    const auto* ps = stages_span[u32(Shader::SwStage::Fragment)];
+    if (!ps || !IsBatchedLightAccPsHash(ps->pgm_hash) || ps->uses_dma) {
+        return false;
+    }
+    if (!Enabled() || !rasterizer.OnStageA() || !rasterizer.constant_ring ||
         BbToggle::Disabled(BbToggle::ConstantRing) ||
         !Shader::Backend::SPIRV::NativeShadersEnabled() ||
         Shader::Backend::SPIRV::NativeShadersCustomRange()) {
@@ -597,17 +686,9 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         BbCeStats::Enabled() || rasterizer.liverpool->pipe_dirty.reset) {
         return false;
     }
-
-    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
-    if (vs.pgm_hash != kLightAccVsHash || vs.uses_dma) {
-        return false;
-    }
-    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    if (!ps || !IsBatchedLightAccPsHash(ps->pgm_hash) || ps->uses_dma) {
-        return false;
-    }
+    const auto& vs = *vs_ptr;
     for (u32 st = 0; st < Shader::MaxStageTypes; ++st) {
-        const auto* s = pipeline->GetStages()[st];
+        const auto* s = stages_span[st];
         if (s && st != u32(Shader::SwStage::Fragment) && st != u32(Shader::SwStage::Vertex)) {
             return false;
         }
@@ -667,7 +748,9 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         return fail(fb_layout);
     }
     // Ensure >= 2 MiB headroom in ConstantRing so `Flush()` never fails mid-batch.
-    if (!rasterizer.constant_ring->HasFreeSpace(2ULL << 20, 256u)) {
+    // Checking every 16 tiles (`<= 36 KiB` worst-case spend) keeps `> 1.96 MiB` safety margin.
+    if ((!pass_active || (pending_tiles & 15u) == 0u) &&
+        !rasterizer.constant_ring->HasFreeSpace(2ULL << 20, 256u)) {
         if (HasPendingTiles()) {
             Flush(rasterizer);
         }
@@ -676,24 +759,44 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         }
     }
 
-    // Locate buffer descriptors (cached per `pipeline` in 16-slot MRU):
+    // Locate buffer descriptors & blend commutativity (cached per `pipeline` with 1-entry MRU):
     u32 vs_buf_idx = ~0u;
     u32 vs_flatbuf_idx = ~0u;
     u32 ps_buf_idx[2]{~0u, ~0u};
     u32 ps_flatbuf_idx = ~0u;
+    bool cur_commutative = false;
     bool layout_cached = false;
-    for (const auto& e : pipe_layout_cache) {
-        if (e.pipeline == pipeline) {
-            if (!e.valid) {
+    {
+        const auto& mru_e = pipe_layout_cache[pipe_layout_mru];
+        if (mru_e.pipeline == pipeline) [[likely]] {
+            if (!mru_e.valid) {
                 return fail(fb_layout);
             }
-            vs_buf_idx = e.vs_buf_idx;
-            vs_flatbuf_idx = e.vs_flatbuf_idx;
-            ps_buf_idx[0] = e.ps_buf_idx0;
-            ps_buf_idx[1] = e.ps_buf_idx1;
-            ps_flatbuf_idx = e.ps_flatbuf_idx;
+            vs_buf_idx = mru_e.vs_buf_idx;
+            vs_flatbuf_idx = mru_e.vs_flatbuf_idx;
+            ps_buf_idx[0] = mru_e.ps_buf_idx0;
+            ps_buf_idx[1] = mru_e.ps_buf_idx1;
+            ps_flatbuf_idx = mru_e.ps_flatbuf_idx;
+            cur_commutative = mru_e.commutative;
             layout_cached = true;
-            break;
+        } else {
+            for (u32 li = 0; li < kPipeLayoutCacheSize; ++li) {
+                const auto& e = pipe_layout_cache[li];
+                if (e.pipeline == pipeline) {
+                    pipe_layout_mru = li;
+                    if (!e.valid) {
+                        return fail(fb_layout);
+                    }
+                    vs_buf_idx = e.vs_buf_idx;
+                    vs_flatbuf_idx = e.vs_flatbuf_idx;
+                    ps_buf_idx[0] = e.ps_buf_idx0;
+                    ps_buf_idx[1] = e.ps_buf_idx1;
+                    ps_flatbuf_idx = e.ps_flatbuf_idx;
+                    cur_commutative = e.commutative;
+                    layout_cached = true;
+                    break;
+                }
+            }
         }
     }
     if (!layout_cached) [[unlikely]] {
@@ -731,10 +834,14 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         if (vs_non_special != 1u || ps_non_special != 2u) {
             ok = false;
         }
-        auto& slot = pipe_layout_cache[pipe_layout_next++ & (kPipeLayoutCacheSize - 1u)];
+        cur_commutative = ok && IsCommutativeLightBlend(pipeline);
+        const u32 ins_idx = pipe_layout_next++ & (kPipeLayoutCacheSize - 1u);
+        pipe_layout_mru = ins_idx;
+        auto& slot = pipe_layout_cache[ins_idx];
         slot = PipeLayoutEntry{
             .pipeline = pipeline,
             .valid = ok,
+            .commutative = cur_commutative,
             .vs_buf_idx = vs_buf_idx,
             .vs_flatbuf_idx = vs_flatbuf_idx,
             .ps_buf_idx0 = ps_buf_idx[0],
@@ -1017,8 +1124,6 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
     }
 
     // Check pass-level state compatibility against any open light-tile batch pass (zero-copy!).
-    const bool cur_commutative = IsCommutativeLightBlend(pipeline);
-
     if (pass_active) {
         const bool same_pass =
             cur_commutative == pass_commutative_blend &&
@@ -1109,6 +1214,9 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         const auto& cur_flat = ps->flattened_ud_buf;
         const u32 cur_flat_n = static_cast<u32>(cur_flat.size());
         const u32* const cur_flat_ptr = cur_flat.data();
+        const bool contig_o =
+            (sf1.load_mask == 0xFu) && (o1 == o0 + 1u) && (o2 == o0 + 2u) && (o3 == o0 + 3u) &&
+            (o0 + 4u <= cur_flat_n);
 
         auto try_fast_group = [&](u32 idx) noexcept -> bool {
             auto& g = groups[idx];
@@ -1127,9 +1235,22 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
                 (ssbo1_write_ver != 0u && ssbo1_write_ver == g.ssbo1_write_ver &&
                  ps_b0_sharp.base_address == g.ssbo1_addr);
             const u32* const ref_ptr = ref_flat.data();
-            for (u32 k = 0; k < cur_flat_n; ++k) {
-                if (cur_flat_ptr[k] != ref_ptr[k] && k != o0 && k != o1 && k != o2 && k != o3) {
+            if (contig_o) [[likely]] {
+                if (o0 != 0u && std::memcmp(cur_flat_ptr, ref_ptr, o0 * sizeof(u32)) != 0) {
                     return false;
+                }
+                const u32 tail_off = o0 + 4u;
+                if (tail_off < cur_flat_n &&
+                    std::memcmp(cur_flat_ptr + tail_off, ref_ptr + tail_off,
+                                (cur_flat_n - tail_off) * sizeof(u32)) != 0) {
+                    return false;
+                }
+            } else {
+                for (u32 k = 0; k < cur_flat_n; ++k) {
+                    if (cur_flat_ptr[k] != ref_ptr[k] && k != o0 && k != o1 && k != o2 &&
+                        k != o3) {
+                        return false;
+                    }
                 }
             }
             if (!ssbo1_fast_same && std::memcmp(g.ssbo1.data(), ssbo1_ptr, ssbo1_bytes) != 0) {
@@ -1389,16 +1510,18 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         };
     }
 
-    if (target_group->tile_count == 0u) {
-        target_group->vertices.insert(target_group->vertices.end(), std::begin(t_verts),
-                                      std::end(t_verts));
+    const size_t old_v = target_group->vertices.size();
+    if (target_group->tile_count == 0u) [[unlikely]] {
+        target_group->vertices.resize(old_v + 4u);
+        std::memcpy(target_group->vertices.data() + old_v, t_verts, 4u * sizeof(TileVertex));
     } else {
         // 2 degenerate duplicate vertices `[prev_t3, t0]` stitch consecutive `TriangleStrip` quads
         // with 6*t even vertex offset (preserving exact front/back winding parity) and 0-area seams.
-        target_group->vertices.push_back(target_group->last_t3);
-        target_group->vertices.push_back(t_verts[0]);
-        target_group->vertices.insert(target_group->vertices.end(), std::begin(t_verts),
-                                      std::end(t_verts));
+        target_group->vertices.resize(old_v + 6u);
+        TileVertex* const dst_v = target_group->vertices.data() + old_v;
+        dst_v[0] = target_group->last_t3;
+        dst_v[1] = t_verts[0];
+        std::memcpy(dst_v + 2, t_verts, 4u * sizeof(TileVertex));
     }
     target_group->last_t3 = t_verts[3];
     ++target_group->tile_count;
@@ -1439,7 +1562,20 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
     static constexpr float kDummyVsCb0[4]{0.0f, 1.0f, 1.0f, 1.0f};
     const auto dummy_vs_off = rasterizer.constant_ring->Allocate(sizeof(kDummyVsCb0), cb_align);
 
-    StageBChunks prev_emitted_chunks{};
+    static_assert(sizeof(lp.regs.depth_control) == 4u && sizeof(lp.regs.screen_scissor) == 8u &&
+                  sizeof(lp.regs.viewport_scissors[0]) == 8u);
+    auto set_stage_b_words = [](StageBChunks& c, u32 reg_word, const void* src,
+                                u32 n_words) noexcept {
+        const auto* w = static_cast<const u32*>(src);
+        for (u32 i = 0; i < n_words; ++i) {
+            const s32 slot = RegWordToStageBSlot(reg_word + i);
+            if (slot >= 0) {
+                c[static_cast<size_t>(slot)] = w[i];
+            }
+        }
+    };
+    StageBChunks chunk_bufs[2];
+    u32 cur_chunk_idx = 0u;
     bool any_emitted = false;
 
     for (u32 gi = 0; gi < active_groups; ++gi) {
@@ -1567,14 +1703,30 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
         }
         ++lp.dyn_reg_epoch;
 
-        StageBChunks cur_chunks{};
-        CaptureStageBChunks(lp.regs, cur_chunks);
+        StageBChunks& cur_chunks = chunk_bufs[cur_chunk_idx];
+        cur_chunks = g.base_chunks;
+        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, num_indices) / 4u),
+                          &lp.regs.num_indices, 1u);
+        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, index_offset) / 4u),
+                          &lp.regs.index_offset, 1u);
+        const u32 prim_u32 = static_cast<u32>(lp.regs.primitive_type);
+        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, primitive_type) / 4u),
+                          &prim_u32, 1u);
+        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, depth_control) / 4u),
+                          &lp.regs.depth_control, 1u);
+        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, screen_scissor) / 4u),
+                          &lp.regs.screen_scissor, 2u);
+        if (g.has_vport_scissor) {
+            set_stage_b_words(cur_chunks,
+                              static_cast<u32>(offsetof(Gcn::Regs, viewport_scissors) / 4u),
+                              &lp.regs.viewport_scissors[0], 2u);
+        }
         if (!any_emitted) {
             lp.pipe_dirty = saved_dirty;
             MarkStageBDiffDirty(saved_chunks, cur_chunks, lp.pipe_dirty);
         } else {
             lp.pipe_dirty.Clear();
-            MarkStageBDiffDirty(prev_emitted_chunks, cur_chunks, lp.pipe_dirty);
+            MarkStageBDiffDirty(chunk_bufs[cur_chunk_idx ^ 1u], cur_chunks, lp.pipe_dirty);
         }
 
         const BatchedLightDrawOverride draw_ovr{
@@ -1586,7 +1738,7 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
         ++stat_batches_emitted;
         rasterizer.NoteLightBatchCullStats(g.tile_count,
                                            g.tile_count > 1u ? (g.tile_count - 1u) : 0u);
-        prev_emitted_chunks = cur_chunks;
+        cur_chunk_idx ^= 1u;
         any_emitted = true;
         g.Reset();
     }
@@ -1600,7 +1752,7 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
     if (any_emitted) {
         lp.pipe_dirty.Clear();
         lp.pipe_dirty.blocks |= saved_dirty.blocks;
-        MarkStageBDiffDirty(prev_emitted_chunks, saved_chunks, lp.pipe_dirty);
+        MarkStageBDiffDirty(chunk_bufs[cur_chunk_idx ^ 1u], saved_chunks, lp.pipe_dirty);
     } else {
         lp.pipe_dirty = saved_dirty;
     }

@@ -287,6 +287,7 @@ inline void ExecuteStageBindingBytecode(
 
     const uint32_t* cmds = hdr->binding_cmds;
     uint32_t* srt_dwords = self->srt_user_data_dwords[gnm_stage];
+    bool wrote_srt = false;
 
     gx_direct_vk::StageUserDataBatch local_ud_batch;
     auto& ud_batch = ext_ud_batch ? *ext_ud_batch : local_ud_batch;
@@ -398,6 +399,7 @@ inline void ExecuteStageBindingBytecode(
                 const int32_t idx   = static_cast<int32_t>(dst_reg) - 16;
                 srt_dwords[idx]     = static_cast<uint32_t>(addr);
                 srt_dwords[idx + 1] = static_cast<uint32_t>(addr >> 32);
+                wrote_srt = true;
             }
             break;
         }
@@ -435,6 +437,7 @@ inline void ExecuteStageBindingBytecode(
                 const int32_t idx   = static_cast<int32_t>(dst_reg) - 16;
                 srt_dwords[idx]     = static_cast<uint32_t>(addr);
                 srt_dwords[idx + 1] = static_cast<uint32_t>(addr >> 32);
+                wrote_srt = true;
             }
             break;
         }
@@ -463,6 +466,7 @@ inline void ExecuteStageBindingBytecode(
                 const int32_t idx   = static_cast<int32_t>(dst_reg) - 16;
                 srt_dwords[idx]     = static_cast<uint32_t>(addr);
                 srt_dwords[idx + 1] = static_cast<uint32_t>(addr >> 32);
+                wrote_srt = true;
             }
             break;
         }
@@ -491,6 +495,7 @@ inline void ExecuteStageBindingBytecode(
                 const int32_t idx   = static_cast<int32_t>(dst_reg) - 16;
                 srt_dwords[idx]     = static_cast<uint32_t>(addr);
                 srt_dwords[idx + 1] = static_cast<uint32_t>(addr >> 32);
+                wrote_srt = true;
             }
             break;
         }
@@ -519,29 +524,51 @@ inline void ExecuteStageBindingBytecode(
                 const int32_t idx   = static_cast<int32_t>(dst_reg) - 16;
                 srt_dwords[idx]     = static_cast<uint32_t>(addr);
                 srt_dwords[idx + 1] = static_cast<uint32_t>(addr >> 32);
+                wrote_srt = true;
             }
             break;
         }
         case 13:
-            if (dst_reg >= 16u) std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_srv_tsharps[binder_stage_idx][src_slot], 16);
+            if (dst_reg >= 16u) {
+                std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_srv_tsharps[binder_stage_idx][src_slot], 16);
+                wrote_srt = true;
+            }
             break;
         case 14:
-            if (dst_reg >= 16u) std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_srv_tsharps[binder_stage_idx][src_slot], 32);
+            if (dst_reg >= 16u) {
+                std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_srv_tsharps[binder_stage_idx][src_slot], 32);
+                wrote_srt = true;
+            }
             break;
         case 15:
-            if (dst_reg >= 16u) std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_uav_tsharps[binder_stage_idx][src_slot], 16);
+            if (dst_reg >= 16u) {
+                std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_uav_tsharps[binder_stage_idx][src_slot], 16);
+                wrote_srt = true;
+            }
             break;
         case 16:
-            if (dst_reg >= 16u) std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_uav_tsharps[binder_stage_idx][src_slot], 32);
+            if (dst_reg >= 16u) {
+                std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_uav_tsharps[binder_stage_idx][src_slot], 32);
+                wrote_srt = true;
+            }
             break;
         case 17:
-            if (dst_reg >= 16u) std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_sampler_ssharps[binder_stage_idx][src_slot], 16);
+            if (dst_reg >= 16u) {
+                std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_sampler_ssharps[binder_stage_idx][src_slot], 16);
+                wrote_srt = true;
+            }
             break;
         case 18:
-            if (dst_reg >= 16u) std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_cb_vsharps[binder_stage_idx][src_slot], 16);
+            if (dst_reg >= 16u) {
+                std::memcpy(&srt_dwords[static_cast<int32_t>(dst_reg) - 16], self->staged_cb_vsharps[binder_stage_idx][src_slot], 16);
+                wrote_srt = true;
+            }
             break;
         case 19:
-            if (dst_reg >= 16u) srt_dwords[static_cast<int32_t>(dst_reg) - 16] = gds_range_dword;
+            if (dst_reg >= 16u) {
+                srt_dwords[static_cast<int32_t>(dst_reg) - 16] = gds_range_dword;
+                wrote_srt = true;
+            }
             break;
         case 26: {
             const uint64_t copy_bytes = static_cast<uint64_t>(cmd >> 24) << 2;
@@ -556,6 +583,10 @@ inline void ExecuteStageBindingBytecode(
         default:
             break;
         }
+    }
+
+    if (wrote_srt && gnm_stage < 7u) {
+        self->pad_b36c |= (1u << gnm_stage);
     }
 
     if (direct_ud) {
@@ -726,6 +757,9 @@ inline void BindVertexBuffersAndFetchShaderImpl(
                 } else {
                     const int32_t srt_idx = static_cast<int32_t>(sgpr_target & 0xFFu) - 16;
                     std::memcpy(&srt_dwords[srt_idx], dst_vsharp, 16);
+                    if (gnm_shader_stage < 7u) {
+                        self->pad_b36c |= (1u << gnm_shader_stage);
+                    }
                     st.dirty_cmd_mask |= st.fetch_cmd_bitmask;
                 }
             }
@@ -799,6 +833,9 @@ inline void BindVertexBuffersAndFetchShaderImpl(
             const int32_t srt_idx   = static_cast<int32_t>(fs_sgpr & 0xFFu) - 16;
             srt_dwords[srt_idx]     = static_cast<uint32_t>(addr);
             srt_dwords[srt_idx + 1] = static_cast<uint32_t>(addr >> 32);
+            if (gnm_shader_stage < 7u) {
+                self->pad_b36c |= (1u << gnm_shader_stage);
+            }
             self->stages[binder_stage_idx].dirty_cmd_mask |= self->stages[binder_stage_idx].fetch_cmd_bitmask;
         }
         self->dirty_vb_mask &= ~table_dirty;
@@ -1163,20 +1200,42 @@ void CGShaderResourceBinderGnm_Reset(CGShaderResourceBinderGnm* self, uint8_t* g
     self->primitive_type_cached  = 0xFFu;
     self->bound_index_buffer     = nullptr;
     for (int s = 0; s < 6; ++s) {
-        self->stages[s].dirty_srv_mask_lo = ~0ULL;
-        self->stages[s].dirty_srv_mask_hi = ~0ULL;
-        self->stages[s].dirty_other_mask  = ~0ULL;
-        self->stages[s].dirty_cmd_mask    = ~0ULL;
-        self->stages[s].bound_shader_hdr  = reinterpret_cast<const CGShaderBindingHeaderGnm*>(~0ULL);
-        std::memset(self->stages[s].uav_counter_base, 0, 0x610);
+        CGStageDependencyCacheGnm& st = self->stages[s];
+        st.dirty_srv_mask_lo  = ~0ULL;
+        st.dirty_srv_mask_hi  = ~0ULL;
+        st.dirty_other_mask   = ~0ULL;
+        st.dirty_cmd_mask     = ~0ULL;
+        st.bound_shader_hdr   = reinterpret_cast<const CGShaderBindingHeaderGnm*>(~0ULL);
+        std::memset(st.uav_counter_base, 0, sizeof(st.uav_counter_base));
+        st.active_srv_mask_lo = 0ULL;
+        st.active_srv_mask_hi = 0ULL;
+        st.active_other_mask  = 0ULL;
+        st.other_dep_masks[35] = 0ULL;
+        st.fetch_cmd_bitmask  = 0ULL;
+        st.srt_cmd_bitmask    = 0ULL;
     }
-    self->dirty_vb_mask      = 0xFFFFFFFFu;
-    self->bound_input_layout = reinterpret_cast<void*>(~0ULL);
-    std::memset(&self->direct_sgpr_vb_mask, 0, 0x108);
-    std::memset(self->input_elem_vsharp_Templates, 0, 0x20e);
-    self->pad28d0[1] = 0ULL;
-    self->pad28d0[0] = 0ULL;
-    std::memset(self->srt_user_data_dwords, 0, 0xE00);
+    self->dirty_vb_mask          = 0xFFFFFFFFu;
+    self->bound_input_layout     = reinterpret_cast<void*>(~0ULL);
+    self->direct_sgpr_vb_mask    = 0u;
+    self->eud_table_vb_mask      = 0u;
+    self->fetch_shader_sgpr_info = nullptr;
+    self->pad28c8                = 0u;
+    self->fetch_table_start_slot = 0u;
+    self->fetch_table_slot_count = 0u;
+    self->pad28d0[1]             = 0ULL;
+    self->pad28d0[0]             = 0ULL;
+    constexpr uint32_t kSrtTrackMagic = 0x53520000u;
+    if ((self->pad_b36c & 0xFFFF0000u) == kSrtTrackMagic) [[likely]] {
+        uint32_t dirty_srt = self->pad_b36c & 0x7Fu;
+        while (dirty_srt != 0u) {
+            const uint32_t s = static_cast<uint32_t>(__builtin_ctz(dirty_srt));
+            dirty_srt &= (dirty_srt - 1u);
+            std::memset(self->srt_user_data_dwords[s], 0, 0x200);
+        }
+    } else {
+        std::memset(self->srt_user_data_dwords, 0, 0xE00);
+    }
+    self->pad_b36c = kSrtTrackMagic;
 }
 
 // VMA: 0x26cd0b0 (223 B)
@@ -2467,21 +2526,43 @@ void CGShaderResourceBinderGnm_ResetStateCaches(CGShaderResourceBinderGnm* self)
     self->bound_streamout_shader    = nullptr;
 
     for (int i = 0; i < 6; ++i) {
-        self->stages[i].dirty_srv_mask_lo = ~0ULL;
-        self->stages[i].dirty_srv_mask_hi = ~0ULL;
-        self->stages[i].dirty_other_mask  = ~0ULL;
-        self->stages[i].dirty_cmd_mask    = ~0ULL;
-        self->stages[i].bound_shader_hdr  = reinterpret_cast<const CGShaderBindingHeaderGnm*>(~0ULL);
-        std::memset(self->stages[i].uav_counter_base, 0, 0x610);
+        CGStageDependencyCacheGnm& st = self->stages[i];
+        st.dirty_srv_mask_lo  = ~0ULL;
+        st.dirty_srv_mask_hi  = ~0ULL;
+        st.dirty_other_mask   = ~0ULL;
+        st.dirty_cmd_mask     = ~0ULL;
+        st.bound_shader_hdr   = reinterpret_cast<const CGShaderBindingHeaderGnm*>(~0ULL);
+        std::memset(st.uav_counter_base, 0, sizeof(st.uav_counter_base));
+        st.active_srv_mask_lo = 0ULL;
+        st.active_srv_mask_hi = 0ULL;
+        st.active_other_mask  = 0ULL;
+        st.other_dep_masks[35] = 0ULL;
+        st.fetch_cmd_bitmask  = 0ULL;
+        st.srt_cmd_bitmask    = 0ULL;
     }
 
-    self->dirty_vb_mask      = 0xFFFFFFFFu;
-    self->bound_input_layout = reinterpret_cast<void*>(~0ULL);
-    std::memset(&self->direct_sgpr_vb_mask, 0, 0x108);
-    std::memset(self->input_elem_vsharp_Templates, 0, 0x20e);
-    self->pad28d0[1] = 0ULL;
-    self->pad28d0[0] = 0ULL;
-    std::memset(self->srt_user_data_dwords, 0, 0xE00);
+    self->dirty_vb_mask          = 0xFFFFFFFFu;
+    self->bound_input_layout     = reinterpret_cast<void*>(~0ULL);
+    self->direct_sgpr_vb_mask    = 0u;
+    self->eud_table_vb_mask      = 0u;
+    self->fetch_shader_sgpr_info = nullptr;
+    self->pad28c8                = 0u;
+    self->fetch_table_start_slot = 0u;
+    self->fetch_table_slot_count = 0u;
+    self->pad28d0[1]             = 0ULL;
+    self->pad28d0[0]             = 0ULL;
+    constexpr uint32_t kSrtTrackMagic = 0x53520000u;
+    if ((self->pad_b36c & 0xFFFF0000u) == kSrtTrackMagic) [[likely]] {
+        uint32_t dirty_srt = self->pad_b36c & 0x7Fu;
+        while (dirty_srt != 0u) {
+            const uint32_t s = static_cast<uint32_t>(__builtin_ctz(dirty_srt));
+            dirty_srt &= (dirty_srt - 1u);
+            std::memset(self->srt_user_data_dwords[s], 0, 0x200);
+        }
+    } else {
+        std::memset(self->srt_user_data_dwords, 0, 0xE00);
+    }
+    self->pad_b36c = kSrtTrackMagic;
 }
 
 // VMA: 0x26bbe10 (628 B)

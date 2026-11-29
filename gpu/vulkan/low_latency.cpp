@@ -27,6 +27,9 @@ std::atomic<int> g_backend{BbSettings::LowLatencyBackendNone};
 std::atomic<int> g_applied_mode{-1};
 
 std::atomic<u64> g_sleep_sema_value{0};
+std::atomic<u64> g_pending_sleep_val{0};
+std::atomic<u64> g_pending_poll_ns{0};
+std::atomic<u32> g_sleep_timeouts{0};
 std::atomic<u64> g_next_sim_id{0};
 std::atomic<u64> g_active_sim_id{0};
 std::atomic<u64> g_last_render_id{0};
@@ -150,6 +153,9 @@ void Init(const Instance& instance) {
     g_swapchain = vk::SwapchainKHR{};
     g_sleep_semaphore = vk::Semaphore{};
     g_sleep_sema_value.store(0, std::memory_order_relaxed);
+    g_pending_sleep_val.store(0, std::memory_order_relaxed);
+    g_pending_poll_ns.store(0, std::memory_order_relaxed);
+    g_sleep_timeouts.store(0, std::memory_order_relaxed);
     g_next_sim_id.store(0, std::memory_order_relaxed);
     g_active_sim_id.store(0, std::memory_order_relaxed);
     g_last_render_id.store(0, std::memory_order_relaxed);
@@ -219,6 +225,9 @@ void Shutdown() {
     g_device = vk::Device{};
     g_backend.store(BbSettings::LowLatencyBackendNone, std::memory_order_release);
     g_applied_mode.store(-1, std::memory_order_release);
+    g_pending_sleep_val.store(0, std::memory_order_relaxed);
+    g_pending_poll_ns.store(0, std::memory_order_relaxed);
+    g_sleep_timeouts.store(0, std::memory_order_relaxed);
     BbStats::reflex_pc_latency_us.store(0, std::memory_order_relaxed);
 }
 
@@ -279,6 +288,28 @@ bool Sleep(bool loading_burst) {
 
 #ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
     if (backend == BbSettings::LowLatencyBackendNvReflex) {
+        // Per VK_NV_low_latency2 spec, never call vkLatencySleepNV again until the previous
+        // signalSemaphore value has actually been reached. On NVIDIA Linux Wayland + Mailbox
+        // under compositor/capture contention, a missed signal previously caused repeated 100 ms
+        // vkWaitSemaphores timeouts (~10 FPS freezes). Poll non-blockingly until caught up.
+        if (const u64 pending_val = g_pending_sleep_val.load(std::memory_order_acquire);
+            pending_val != 0) [[unlikely]] {
+            const u64 now_ns = NowNs();
+            if (now_ns < g_pending_poll_ns.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            g_pending_poll_ns.store(now_ns + 250'000'000ull, std::memory_order_relaxed);
+            std::shared_lock lock{g_swapchain_mutex};
+            if (!g_device || !g_sleep_semaphore) {
+                return false;
+            }
+            const auto [cnt_res, cur_val] = g_device.getSemaphoreCounterValue(g_sleep_semaphore);
+            if (cnt_res != vk::Result::eSuccess || cur_val < pending_val) {
+                return false;
+            }
+            g_pending_sleep_val.store(0, std::memory_order_release);
+        }
+
         vk::Device dev{};
         vk::Semaphore sema{};
         u64 wait_val = 0;
@@ -300,16 +331,29 @@ bool Sleep(bool loading_burst) {
             sema = g_sleep_semaphore;
         }
         // Wait outside g_swapchain_mutex so a concurrent swapchain resize can never deadlock.
+        // Cap wait to 20 ms (with minimumIntervalUs=0, healthy Reflex sleeps <= 1 GPU frame).
         const u64 t0 = NowNs();
         const vk::SemaphoreWaitInfo wait_info{
             .semaphoreCount = 1,
             .pSemaphores = &sema,
             .pValues = &wait_val,
         };
-        (void)dev.waitSemaphores(wait_info, 100'000'000ull);
+        const vk::Result wait_res = dev.waitSemaphores(wait_info, 20'000'000ull);
         const u64 t1 = NowNs();
         if (t1 > t0) {
             BbStats::low_latency_sleep_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+        }
+        if (wait_res == vk::Result::eTimeout) [[unlikely]] {
+            g_pending_sleep_val.store(wait_val, std::memory_order_release);
+            g_pending_poll_ns.store(t1 + 250'000'000ull, std::memory_order_relaxed);
+            const u32 cnt = g_sleep_timeouts.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (cnt <= 5u || (cnt & 31u) == 0u) {
+                std::printf(
+                    "[LowLatency] vkLatencySleepNV wait timed out after 20 ms (val=%llu, count=%u) "
+                    "— pausing Reflex sleep until semaphore signals\n",
+                    static_cast<unsigned long long>(wait_val), cnt);
+                std::fflush(stdout);
+            }
         }
         return true;
     }

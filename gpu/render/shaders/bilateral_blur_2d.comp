@@ -9,6 +9,8 @@
 //  4. Pre-scaled reciprocal `sqrt(144.269501) / (z_a - d)` in LDS -> saves 12 muls/px in loop.
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+precision highp float;
+precision highp int;
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -59,9 +61,9 @@ void load_halo_texel(int col, int row, int bx, int by, int halo, int w, int h) {
     s_a[idx] = s.a;
 }
 
-float eval_12taps(int cx_l, int cy_l, float d0, float a0) {
-    float w_sum = 1.0;
-    float val_sum = a0;
+mediump float eval_12taps(int cx_l, int cy_l, float d0, mediump float a0) {
+    mediump float w_sum = 1.0;
+    mediump float val_sum = a0;
 
 #define ACCUM_TAP2D(PACKED, SHIFT, KW)                                     \
     do {                                                                   \
@@ -69,9 +71,10 @@ float eval_12taps(int cx_l, int cy_l, float d0, float a0) {
         const int dy = bitfieldExtract(int(PACKED), (SHIFT) + 8, 8);       \
         const int idx = (cy_l + dy) * kStride + (cx_l + dx);               \
         const float x = (d0 - s_d[idx]) * s_inv[idx];                      \
-        const float wk = (KW) * exp2(-(x * x));                            \
+        const mediump float wk = (KW) * exp2(-(x * x));                    \
+        const mediump float sa = s_a[idx];                                 \
         w_sum += wk;                                                       \
-        val_sum += s_a[idx] * wk;                                          \
+        val_sum += sa * wk;                                                \
     } while (false)
 
     ACCUM_TAP2D(pc.dxy0.x,  0, pc.kw0.x);

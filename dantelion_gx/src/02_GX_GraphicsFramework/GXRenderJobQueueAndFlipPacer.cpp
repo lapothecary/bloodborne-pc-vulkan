@@ -31,6 +31,11 @@
 #include <cstring>
 #include <algorithm>
 #include "gx_runtime_vma_and_tls.h"
+#include "gx_fast_sync.h"
+
+extern "C" {
+alignas(64) uint32_t g_gx_job_queue_spinlocks[16 * 16]{};
+}
 
 namespace FromSoftware {
 namespace GX {
@@ -756,7 +761,7 @@ bool GXRenderJobQueue_EnqueueJobType1(
     void* arg1,
     uint32_t sortKey)
 {
-    self->jobQueueMutex.vptr->Lock(&self->jobQueueMutex, 0xFFFFFFFFu);
+    gx_fast_sync::LockJobQueue(self);
 
     if (sortKey == 0xFFFFFFFFu) {
         uint32_t curKey = self->highestSortKey;
@@ -764,7 +769,7 @@ bool GXRenderJobQueue_EnqueueJobType1(
         sortKey = (curKey & 0xF03FFFFFu) | nextBucket;
     }
 
-    auto* pkt = static_cast<uint8_t*>(GXLinearRingBuffer_Allocate(&self->jobPacketArena, 0x1Cu, 4u));
+    auto* pkt = static_cast<uint8_t*>(gx_fast_sync::LinearRingAllocateFast(&self->jobPacketArena, 0x1Cu, 4u));
     void** payload = nullptr;
     if (pkt && self->jobCount < self->jobCapacity) {
         pkt[0] = 1; // Job Type 1 (callback + 2 arguments)
@@ -784,7 +789,7 @@ bool GXRenderJobQueue_EnqueueJobType1(
         }
     }
 
-    self->jobQueueMutex.vptr->Unlock(&self->jobQueueMutex);
+    gx_fast_sync::UnlockJobQueue(self);
     if (!payload) {
         return false;
     }
@@ -809,7 +814,7 @@ bool GXRenderJobQueue_EnqueueJobType0(
         return false;
     }
 
-    self->jobQueueMutex.vptr->Lock(&self->jobQueueMutex, 0xFFFFFFFFu);
+    gx_fast_sync::LockJobQueue(self);
 
     if (sortKey == 0xFFFFFFFFu) {
         uint32_t curKey = self->highestSortKey;
@@ -817,7 +822,7 @@ bool GXRenderJobQueue_EnqueueJobType0(
         sortKey = (curKey & 0xF03FFFFFu) | nextBucket;
     }
 
-    auto* pkt = static_cast<uint8_t*>(GXLinearRingBuffer_Allocate(&self->jobPacketArena, 0x0Cu, 4u));
+    auto* pkt = static_cast<uint8_t*>(gx_fast_sync::LinearRingAllocateFast(&self->jobPacketArena, 0x0Cu, 4u));
     void** payload = nullptr;
     if (pkt && self->jobCount < self->jobCapacity) {
         pkt[0] = 0; // Job Type 0 (job object pointer)
@@ -837,7 +842,7 @@ bool GXRenderJobQueue_EnqueueJobType0(
         }
     }
 
-    self->jobQueueMutex.vptr->Unlock(&self->jobQueueMutex);
+    gx_fast_sync::UnlockJobQueue(self);
     if (!payload) {
         return false;
     }
@@ -1137,16 +1142,8 @@ bool GXContextStateShadowPool_AcquireAndSnapshot(
         return false;
     }
 
-    self->poolMutex.vptr->Lock(&self->poolMutex, 0xFFFFFFFFu);
-
-    size_t totalCapacity = static_cast<size_t>(self->end - self->begin);
-    GXNamedContextStateShadow* slot = nullptr;
-    if (self->allocatedUsed < totalCapacity) {
-        slot = &self->begin[self->allocatedUsed++];
-    }
-
-    self->poolMutex.vptr->Unlock(&self->poolMutex);
-
+    auto* slot = reinterpret_cast<GXNamedContextStateShadow*>(
+        gx_fast_sync::AcquireContextShadowSlotLockFree(reinterpret_cast<uint8_t*>(self)));
     if (slot == nullptr) {
         return false;
     }

@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_demote_to_helper_invocation : require
+precision highp float;
+precision highp int;
 // Native Vulkan 1.3 GLSL PS 0x00000000dbeccd9c (G-Buffer unbaked cutout 6-MRT foliage)
 
 layout(location = 0) in vec4 fs_in_attr0_p;
@@ -8,12 +10,12 @@ layout(location = 1) in vec4 fs_in_attr1_p;
 layout(location = 2) in vec4 fs_in_attr2_p;
 layout(location = 3) in vec4 fs_in_attr3_p;
 
-layout(location = 0) out vec4 frag_color0;
-layout(location = 1) out vec4 frag_color1;
-layout(location = 2) out vec4 frag_color2;
-layout(location = 3) out vec4 frag_color3;
-layout(location = 4) out vec4 frag_color4;
-layout(location = 5) out vec4 frag_color5;
+layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 1) out mediump vec4 frag_color1;
+layout(location = 2) out mediump vec4 frag_color2;
+layout(location = 3) out mediump vec4 frag_color3;
+layout(location = 4) out mediump vec4 frag_color4;
+layout(location = 5) out mediump vec4 frag_color5;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -59,18 +61,19 @@ void main() {
     const uint d3 = bitfieldExtract(bo0, 24, 8) >> 2u;
 
     const vec2 uv = fs_in_attr3_p.xy * vec2(s2f(d1 + 0u), s2f(d1 + 1u)) + vec2(s2f(d1 + 2u), s2f(d1 + 3u));
-    const vec4 base_tex = texture(sampler2D(fs_img1, fs_samp1), uv);
+    const mediump vec4 base_tex = texture(sampler2D(fs_img1, fs_samp1), uv);
 
     const uint mat_row = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
-    const float alpha_raw = base_tex.w * fs_in_attr1_p.w;
-    const float out_alpha = alpha_raw * ssbo_3.data[d2 + (mat_row + 7u) * 4u + 3u];
-    const float alpha_ref = s4f(d3 + 20u);
-    const float dither_scale = s4f(d3 + 21u);
-    float alpha_cmp = alpha_raw;
+    const mediump float alpha_raw = base_tex.w * fs_in_attr1_p.w;
+    const mediump float out_alpha = alpha_raw * ssbo_3.data[d2 + (mat_row + 7u) * 4u + 3u];
+    const mediump float alpha_ref = s4f(d3 + 20u);
+    const mediump float dither_scale = s4f(d3 + 21u);
+    mediump float alpha_cmp = alpha_raw;
     if (dither_scale != 0.0) {
         const vec2 screen_uv = fma(vec2(0.5, -0.5) * fs_in_attr2_p.xy, vec2(1.0 / fs_in_attr2_p.w), vec2(0.5));
         const vec2 dither_uv = 0.25 * vec2(s1f(d0 + 4u), s1f(d0 + 5u)) * screen_uv;
-        alpha_cmp += dither_scale * (texture(sampler2D(fs_img0, fs_samp0), dither_uv).w - 0.5);
+        const mediump float dither_w = texture(sampler2D(fs_img0, fs_samp0), dither_uv).w;
+        alpha_cmp += dither_scale * (dither_w - 0.5);
     }
     const bool alpha_fail = (out_alpha == 0.0) || (alpha_ref > alpha_cmp);
     if (alpha_fail) {
@@ -82,21 +85,21 @@ void main() {
 
     const vec3 n_in = fs_in_attr0_p.xyz;
     const bool is_front = gl_FrontFacing;
-    const vec3 N_world = (is_front ? 1.0 : -1.0) * (n_in * safe_rsq(dot(n_in, n_in)));
+    const mediump vec3 N_world = (is_front ? 1.0 : -1.0) * (n_in * safe_rsq(dot(n_in, n_in)));
 
-    const vec4 sh_r = load_s3_v4(d2 + (mat_row + 9u) * 4u);
-    const vec4 sh_g = load_s3_v4(d2 + (mat_row + 10u) * 4u);
-    const vec4 sh_b = load_s3_v4(d2 + (mat_row + 11u) * 4u);
-    const vec3 sh_dot = vec3(dot(N_world, sh_r.xyz), dot(N_world, sh_g.xyz), dot(N_world, sh_b.xyz));
-    const vec3 sh_w = vec3(sh_r.w, sh_g.w, sh_b.w);
-    const vec3 sh_amb = max(vec3(0.0), max(sh_w + sh_dot, (sh_w - sh_dot) * 0.85));
+    const mediump vec4 sh_r = load_s3_v4(d2 + (mat_row + 9u) * 4u);
+    const mediump vec4 sh_g = load_s3_v4(d2 + (mat_row + 10u) * 4u);
+    const mediump vec4 sh_b = load_s3_v4(d2 + (mat_row + 11u) * 4u);
+    const mediump vec3 sh_dot = vec3(dot(N_world, sh_r.xyz), dot(N_world, sh_g.xyz), dot(N_world, sh_b.xyz));
+    const mediump vec3 sh_w = vec3(sh_r.w, sh_g.w, sh_b.w);
+    const mediump vec3 sh_amb = max(vec3(0.0), max(sh_w + sh_dot, (sh_w - sh_dot) * 0.85));
 
-    const vec3 albedo = base_tex.rgb * vec3(s4f(d3 + 0u), s4f(d3 + 1u), s4f(d3 + 2u));
+    const mediump vec3 albedo = base_tex.rgb * vec3(s4f(d3 + 0u), s4f(d3 + 1u), s4f(d3 + 2u));
     const bool blend_alpha = (s4f(d3 + 22u) != 0.0);
-    const float a01 = blend_alpha ? out_alpha : 0.0;
-    const float mat_id = 0.00392156886 * float(floatBitsToUint(ssbo_3.data[d2 + (mat_row + 6u) * 4u]));
-    const float amb_w = ssbo_3.data[d2 + (mat_row + 8u) * 4u + 3u];
-    const float vel_z = ssbo_3.data[d2 + (mat_row + 12u) * 4u];
+    const mediump float a01 = blend_alpha ? out_alpha : 0.0;
+    const mediump float mat_id = 0.00392156886 * float(floatBitsToUint(ssbo_3.data[d2 + (mat_row + 6u) * 4u]));
+    const mediump float amb_w = ssbo_3.data[d2 + (mat_row + 8u) * 4u + 3u];
+    const mediump float vel_z = ssbo_3.data[d2 + (mat_row + 12u) * 4u];
 
     frag_color0 = vec4(fma(vec3(0.5), N_world, vec3(0.500488758)), a01);
     frag_color1 = vec4(0.0, is_front ? 0.0 : 0.08, vel_z, a01);

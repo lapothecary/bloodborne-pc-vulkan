@@ -182,6 +182,7 @@ private:
     u32 coarse_wipe_bias = 0;
     bool shadow_awake = true;
     u64 last_stage_a_active_frame = 0;
+    std::array<u32, 2> shadow_mru{~0u, ~0u};
 
     bool pass_active = false;
     bool pass_commutative_blend = false;
@@ -213,6 +214,7 @@ private:
     struct PipeLayoutEntry {
         const GraphicsPipeline* pipeline = nullptr;
         bool valid = false;
+        bool commutative = false;
         u32 vs_buf_idx = ~0u;
         u32 vs_flatbuf_idx = ~0u;
         u32 ps_buf_idx0 = ~0u;
@@ -222,6 +224,7 @@ private:
     static constexpr u32 kPipeLayoutCacheSize = 16u;
     std::array<PipeLayoutEntry, kPipeLayoutCacheSize> pipe_layout_cache{};
     u32 pipe_layout_next = 0u;
+    u32 pipe_layout_mru = 0u;
 
     // Diagnostic counters (1-line summary after 2,000 tiles + optional `BB_LIGHT_TILE_BATCH_LOG=1`)
     u64 stat_seen = 0;

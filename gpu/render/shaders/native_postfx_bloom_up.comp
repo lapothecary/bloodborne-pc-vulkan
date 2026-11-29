@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Native Vulkan 1.3 Post-Process — Step 2: FP16 9-tap Tent Bloom Upsample & Progressive Combine.
 #version 460
+precision highp float;
+precision highp int;
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -28,7 +30,7 @@ void main() {
     const float ry = pc.radius_y;
 
     // 9-tap tent filter (1-2-1 x 1-2-1 / 16): ultra-smooth isotropic circular halo, zero box artifacts.
-    vec4 up = textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-rx, -ry), 0.0) * 1.0
+    mediump vec4 up = textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-rx, -ry), 0.0) * 1.0
             + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(0.0, -ry), 0.0) * 2.0
             + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( rx, -ry), 0.0) * 1.0
             + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-rx, 0.0), 0.0) * 2.0
@@ -39,9 +41,9 @@ void main() {
             + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( rx,  ry), 0.0) * 1.0;
     up *= (1.0 / 16.0);
 
-    const vec4 cur = imageLoad(dst_img, ivec2(px));
-    const vec3 combined = max(cur.rgb * pc.cur_weight + up.rgb * pc.up_weight, vec3(0.0));
+    const mediump vec4 cur = imageLoad(dst_img, ivec2(px));
+    const mediump vec3 combined = max(cur.rgb * pc.cur_weight + up.rgb * pc.up_weight, vec3(0.0));
     // Keep pure fire-emission mask (.a) tight to flames (no wide halo bleeding onto ground below fire).
-    const float fire_a = clamp(cur.a * 0.72 + up.a * 0.28, 0.0, 1.0);
+    const mediump float fire_a = clamp(cur.a * 0.72 + up.a * 0.28, 0.0, 1.0);
     imageStore(dst_img, ivec2(px), vec4(combined, fire_a));
 }

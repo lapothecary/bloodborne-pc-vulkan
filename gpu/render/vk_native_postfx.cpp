@@ -1381,6 +1381,7 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
     }
 
     scheduler.EndRendering();
+    GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Def_Ssgi);
     if (!use_proxy) {
         runtime.Transit(&hdr_image, vk::ImageLayout::eColorAttachmentOptimal,
                         vk::PipelineStageFlagBits2::eColorAttachmentOutput,

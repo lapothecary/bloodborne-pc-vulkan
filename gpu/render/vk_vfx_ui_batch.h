@@ -125,6 +125,8 @@ private:
         const Shader::Info* info = nullptr;
         u64 pgm_hash = 0;
         VAddr pgm_base = 0;
+        u64 last_ud_epoch = 0;
+        u64 last_inv_epoch = 0;
         std::vector<u32> user_data;
         std::vector<u32> flattened_ud_buf;
         u32 num_bufs = 0;
@@ -164,6 +166,8 @@ private:
         std::vector<u32> sf2404_cb_dwords;
 
         void Reset() noexcept {
+            const u32 clear_attrs = std::min<u32>(num_attrs, static_cast<u32>(kMaxAttrs));
+            const u32 clear_stages = std::min<u32>(num_stages, static_cast<u32>(Shader::MaxStageTypes));
             active = false;
             mode = Mode::None;
             pipeline = nullptr;
@@ -175,12 +179,15 @@ private:
             vs_slot = 0u;
             ffx_ps_slot = 0u;
             sf2404_cb_dwords.clear();
-            for (auto& a : attrs) {
-                a.bytes.clear();
-                a.stride = 0u;
+            for (u32 a = 0; a < clear_attrs; ++a) {
+                attrs[a].bytes.clear();
+                attrs[a].stride = 0u;
             }
-            for (auto& st : stages) {
+            for (u32 s = 0; s < clear_stages; ++s) {
+                auto& st = stages[s];
                 st.info = nullptr;
+                st.last_ud_epoch = 0u;
+                st.last_inv_epoch = 0u;
                 st.user_data.clear();
                 st.flattened_ud_buf.clear();
                 for (u32 b = 0; b < st.num_bufs; ++b) {
@@ -237,6 +244,7 @@ private:
     static constexpr u32 kPipeMetaCacheSize = 16u;
     std::array<PipeMetaEntry, kPipeMetaCacheSize> pipe_meta_cache{};
     u32 pipe_meta_next = 0u;
+    u32 pipe_meta_mru = 0u;
 
     u64 stat_candidates_seen = 0;
     u64 stat_ffx_draws_in = 0;

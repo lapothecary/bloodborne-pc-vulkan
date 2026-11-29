@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include "gx_fast_sync.h"
 
 namespace Bloodborne {
 namespace GX {
@@ -954,9 +955,9 @@ void GXRenderThreadJobDispatcher_SubmitAllContextJobs() {
 
     // 1. Allocate and enqueue Begin-Frame job packet (callback 0x219d9a0)
     {
-        uint8_t* pLock = pJobQueue + 0xB0;
-        (*reinterpret_cast<void(**)(void*, uint32_t)>(*reinterpret_cast<uintptr_t*>(pLock) + 0x18))(pLock, ~0u);
-        uint8_t* pHdr = reinterpret_cast<uint8_t*>(sub_e45560(pJobQueue + 0x48, 0x1C, 4));
+        gx_fast_sync::LockJobQueue(pJobQueue);
+        uint8_t* pHdr = reinterpret_cast<uint8_t*>(
+            gx_fast_sync::LinearRingAllocateFast(pJobQueue + 0x48, 0x1C, 4));
         uint8_t* pPayload = nullptr;
         if (pHdr) {
             pHdr[0] = 1;
@@ -974,7 +975,7 @@ void GXRenderThreadJobDispatcher_SubmitAllContextJobs() {
                 *reinterpret_cast<uint32_t*>(pSlot + 0x08) = 0;
             }
         }
-        (*reinterpret_cast<void(**)(void*)>(*reinterpret_cast<uintptr_t*>(pLock) + 0x28))(pLock);
+        gx_fast_sync::UnlockJobQueue(pJobQueue);
 
         if (pPayload) {
             *reinterpret_cast<void(**)()>(pPayload + 0x00) = &GXRenderJob_NoOpCallbackA;
@@ -990,19 +991,7 @@ void GXRenderThreadJobDispatcher_SubmitAllContextJobs() {
         if (pCtx[0x2093] == 0) {
             int64_t slot = *reinterpret_cast<int32_t*>(pGlobal + 0x380);
             uint8_t* pCmdPool = *reinterpret_cast<uint8_t**>(pGlobal + slot * 8 + 0x350);
-            uint8_t* pPoolLock = pCmdPool + 0x30;
-            (*reinterpret_cast<void(**)(void*, uint32_t)>(*reinterpret_cast<uintptr_t*>(pPoolLock) + 0x18))(pPoolLock, ~0u);
-
-            int64_t usedCount = *reinterpret_cast<int32_t*>(pCmdPool + 0x28);
-            uint8_t* pBegin = *reinterpret_cast<uint8_t**>(pCmdPool + 0x08);
-            uint8_t* pEnd   = *reinterpret_cast<uint8_t**>(pCmdPool + 0x10);
-            size_t capEntries = static_cast<size_t>(pEnd - pBegin) / 0xF0;
-            uint8_t* pJobEntry = nullptr;
-            if (static_cast<size_t>(usedCount) < capEntries) {
-                *reinterpret_cast<int32_t*>(pCmdPool + 0x28) = static_cast<int32_t>(usedCount + 1);
-                pJobEntry = pBegin + usedCount * 0xF0;
-            }
-            (*reinterpret_cast<void(**)(void*)>(*reinterpret_cast<uintptr_t*>(pPoolLock) + 0x28))(pPoolLock);
+            uint8_t* pJobEntry = gx_fast_sync::AcquireContextShadowSlotLockFree(pCmdPool);
 
             if (pJobEntry) {
                 sub_e47930(pJobEntry, pCtx);
@@ -1017,9 +1006,9 @@ void GXRenderThreadJobDispatcher_SubmitAllContextJobs() {
     {
         int64_t endSlot = *reinterpret_cast<int32_t*>(pGlobal + 0x380);
         uint8_t* pEndQueue = *reinterpret_cast<uint8_t**>(pGlobal + endSlot * 8 + 0x360);
-        uint8_t* pLock = pEndQueue + 0xB0;
-        (*reinterpret_cast<void(**)(void*, uint32_t)>(*reinterpret_cast<uintptr_t*>(pLock) + 0x18))(pLock, ~0u);
-        uint8_t* pHdr = reinterpret_cast<uint8_t*>(sub_e45560(pEndQueue + 0x48, 0x1C, 4));
+        gx_fast_sync::LockJobQueue(pEndQueue);
+        uint8_t* pHdr = reinterpret_cast<uint8_t*>(
+            gx_fast_sync::LinearRingAllocateFast(pEndQueue + 0x48, 0x1C, 4));
         uint8_t* pPayload = nullptr;
         if (pHdr) {
             pHdr[0] = 1;
@@ -1037,7 +1026,7 @@ void GXRenderThreadJobDispatcher_SubmitAllContextJobs() {
                 *reinterpret_cast<uint32_t*>(pSlot + 0x08) = 0;
             }
         }
-        (*reinterpret_cast<void(**)(void*)>(*reinterpret_cast<uintptr_t*>(pLock) + 0x28))(pLock);
+        gx_fast_sync::UnlockJobQueue(pEndQueue);
 
         if (pPayload) {
             *reinterpret_cast<void(**)()>(pPayload + 0x00) = &GXRenderJob_NoOpCallbackB;

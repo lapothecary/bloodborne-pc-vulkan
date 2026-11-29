@@ -254,7 +254,9 @@ enum HudGpuSubCat : std::uint8_t {
     // 10. Scaleform UI & Present (GpuCat_UiPresent)
     GpuSub_Ui_ScaleformHud = 19,    // 10a. Scaleform Game HUD & Menus
     GpuSub_Ui_RcasPresent = 20,     // 10b. RCAS Sharpen, Overlay & Flip
-    GpuSub_Count = 21,
+    // 4c. Half-Res SSGI Bounce (GpuCat_DeferredLight)
+    GpuSub_Def_Ssgi = 21,           // 4c. Half-Res SSGI Bounce & Denoise
+    GpuSub_Count = 22,
     GpuSub_Gap = 0xFF
 };
 constexpr std::uint8_t ParentGpuCat(std::uint8_t subcat) noexcept {
@@ -270,6 +272,7 @@ constexpr std::uint8_t ParentGpuCat(std::uint8_t subcat) noexcept {
         return GpuCat_Ssao;
     case GpuSub_Def_DirectLocalPbr:
     case GpuSub_Def_SkyFogShafts:
+    case GpuSub_Def_Ssgi:
         return GpuCat_DeferredLight;
     case GpuSub_Ssr_Raymarch:
     case GpuSub_Ssr_HiZAndMips:

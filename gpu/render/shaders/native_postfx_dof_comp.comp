@@ -3,6 +3,8 @@
 // Computes exact per-pixel full-res signed CoC so in-focus silhouettes (Hunter, weapons,
 // branches, fences) stay 100% native 1440p/4K sharp with zero half-res edge softness.
 #version 460
+precision highp float;
+precision highp int;
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -74,7 +76,7 @@ void main() {
         return;
     }
 
-    const vec3 sharp_rgb = max(texelFetch(sampler2D(hdr_scene, linear_samp), ivec2(px), 0).rgb, vec3(0.0));
+    const mediump vec3 sharp_rgb = max(texelFetch(sampler2D(hdr_scene, linear_samp), ivec2(px), 0).rgb, vec3(0.0));
     const ivec2 depth_dim = textureSize(sampler2D(depth_tex, linear_samp), 0);
     const ivec2 depth_max = max(depth_dim - ivec2(1), ivec2(0));
     const bool reduced_or_jittered =
@@ -164,10 +166,10 @@ void main() {
     const float b2 = (1.0 - f.x) * f.y;
     const float b3 = f.x * f.y;
 
-    const vec4 bk0 = texelFetch(sampler2D(bokeh_tex, linear_samp), h0, 0);
-    const vec4 bk1 = texelFetch(sampler2D(bokeh_tex, linear_samp), h1, 0);
-    const vec4 bk2 = texelFetch(sampler2D(bokeh_tex, linear_samp), h2, 0);
-    const vec4 bk3 = texelFetch(sampler2D(bokeh_tex, linear_samp), h3, 0);
+    const mediump vec4 bk0 = texelFetch(sampler2D(bokeh_tex, linear_samp), h0, 0);
+    const mediump vec4 bk1 = texelFetch(sampler2D(bokeh_tex, linear_samp), h1, 0);
+    const mediump vec4 bk2 = texelFetch(sampler2D(bokeh_tex, linear_samp), h2, 0);
+    const mediump vec4 bk3 = texelFetch(sampler2D(bokeh_tex, linear_samp), h3, 0);
 
     const float c0 = texelFetch(sampler2D(coc_tex, linear_samp), h0, 0).a;
     const float c1 = texelFetch(sampler2D(coc_tex, linear_samp), h1, 0).a;
@@ -175,12 +177,12 @@ void main() {
     const float c3 = texelFetch(sampler2D(coc_tex, linear_samp), h3, 0).a;
 
     // For near-field bleed (bk.a > 0) keep bilinear weight; for far-field gate strictly by CoC similarity.
-    const float w0 = b0 * max(bk0.a, exp(-abs(c0 - full_coc) * 1800.0));
-    const float w1 = b1 * max(bk1.a, exp(-abs(c1 - full_coc) * 1800.0));
-    const float w2 = b2 * max(bk2.a, exp(-abs(c2 - full_coc) * 1800.0));
-    const float w3 = b3 * max(bk3.a, exp(-abs(c3 - full_coc) * 1800.0));
-    const float w_sum = w0 + w1 + w2 + w3;
-    const vec4 bokeh = (w_sum > 1e-4)
+    const mediump float w0 = b0 * max(float(bk0.a), exp(-abs(c0 - full_coc) * 1800.0));
+    const mediump float w1 = b1 * max(float(bk1.a), exp(-abs(c1 - full_coc) * 1800.0));
+    const mediump float w2 = b2 * max(float(bk2.a), exp(-abs(c2 - full_coc) * 1800.0));
+    const mediump float w3 = b3 * max(float(bk3.a), exp(-abs(c3 - full_coc) * 1800.0));
+    const mediump float w_sum = w0 + w1 + w2 + w3;
+    const mediump vec4 bokeh = (w_sum > 1e-4)
         ? ((bk0 * w0 + bk1 * w1 + bk2 * w2 + bk3 * w3) / w_sum)
         : (bk0 * b0 + bk1 * b1 + bk2 * b2 + bk3 * b3);
 
@@ -190,11 +192,11 @@ void main() {
     // samples, while background sky/moon/pillar bokeh stays silky smooth.
     if (reduced_or_jittered && (coc_max - coc_closest) > 0.0007 &&
         coc_closest > -0.0005 && coc_closest < 0.0010 && coc_max > 0.0014) {
-        const vec3 bk_rgb = max(bokeh.rgb, vec3(0.0));
-        const float l_sharp = dot(sharp_rgb, vec3(0.2126, 0.7152, 0.0722));
-        const float l_bokeh = dot(bk_rgb, vec3(0.2126, 0.7152, 0.0722));
-        const float col_diff = length(sharp_rgb - bk_rgb) / max(max(l_sharp, l_bokeh), 0.04);
-        const float fg_snap = smoothstep(0.14, 0.36, col_diff);
+        const mediump vec3 bk_rgb = max(bokeh.rgb, vec3(0.0));
+        const mediump float l_sharp = dot(sharp_rgb, vec3(0.2126, 0.7152, 0.0722));
+        const mediump float l_bokeh = dot(bk_rgb, vec3(0.2126, 0.7152, 0.0722));
+        const mediump float col_diff = length(sharp_rgb - bk_rgb) / max(max(l_sharp, l_bokeh), 0.04);
+        const float fg_snap = smoothstep(0.14, 0.36, float(col_diff));
         full_coc = mix(full_coc, coc_closest, fg_snap);
     }
 
@@ -202,10 +204,10 @@ void main() {
     // - Sub-1.2px CoC (trees/midground at 10..18m) stays 100% razor-sharp native full-res!
     // - Far-field smoothly ramps in from ~1.2px to ~3.0px radius (exact Yebis2 depth progression).
     // - Near-field smoothly blends blurred foreground over sharp background using bokeh.a.
-    const float far_blend = smoothstep(0.00080, 0.00205, max(full_coc, 0.0));
-    const float near_self = smoothstep(0.00060, 0.00190, max(-full_coc, 0.0));
-    const float blend = clamp(max(far_blend, max(near_self, bokeh.a)), 0.0, 1.0);
+    const mediump float far_blend = smoothstep(0.00080, 0.00205, max(full_coc, 0.0));
+    const mediump float near_self = smoothstep(0.00060, 0.00190, max(-full_coc, 0.0));
+    const mediump float blend = clamp(max(far_blend, max(near_self, bokeh.a)), 0.0, 1.0);
 
-    const vec3 final_rgb = mix(sharp_rgb, max(bokeh.rgb, vec3(0.0)), blend);
+    const mediump vec3 final_rgb = mix(sharp_rgb, max(bokeh.rgb, vec3(0.0)), blend);
     imageStore(out_hdr_img, ivec2(px), vec4(final_rgb, 1.0));
 }

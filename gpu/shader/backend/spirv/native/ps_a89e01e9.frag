@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_demote_to_helper_invocation : require
+precision highp float;
+precision highp int;
 // ps_a89e01e9 — Clean vectorized G-Buffer foliage shader (two-sided canopy + detail + AO/subsurface)
 
 layout(location = 0) in vec4 fs_in_attr0_p;
@@ -9,12 +11,12 @@ layout(location = 2) in vec4 fs_in_attr2_p;
 layout(location = 3) in vec4 fs_in_attr3_p;
 layout(location = 4) in vec4 fs_in_attr4_p;
 
-layout(location = 0) out vec4 frag_color0;
-layout(location = 1) out vec4 frag_color1;
-layout(location = 2) out vec4 frag_color2;
-layout(location = 3) out vec4 frag_color3;
-layout(location = 4) out vec4 frag_color4;
-layout(location = 5) out vec4 frag_color5;
+layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 1) out mediump vec4 frag_color1;
+layout(location = 2) out mediump vec4 frag_color2;
+layout(location = 3) out mediump vec4 frag_color3;
+layout(location = 4) out mediump vec4 frag_color4;
+layout(location = 5) out mediump vec4 frag_color5;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -78,7 +80,7 @@ vec3 cube_uv(vec3 r) {
     bool iz = (abs(r.z) >= abs(r.x)) && (abs(r.z) >= abs(r.y));
     bool iy = (abs(r.y) >= abs(r.x));
     float ma = iz ? (r.z * 2.0) : (iy ? (r.y * 2.0) : (r.x * 2.0));
-    float inv_ma = 1.0 / abs(ma);
+    float inv_ma = 1.0 / max(abs(ma), 1e-30);
     float face = iz ? ((r.z < 0.0) ? 5.0 : 4.0)
                     : (iy ? ((r.y < 0.0) ? 3.0 : 2.0) : ((r.x < 0.0) ? 1.0 : 0.0));
     float sc = iz ? ((r.z < 0.0) ? -r.x : r.x)
@@ -86,9 +88,9 @@ vec3 cube_uv(vec3 r) {
     float tc = iz ? -r.y : (iy ? ((r.y < 0.0) ? -r.z : r.z) : -r.y);
     return vec3(sc * inv_ma + 0.5, tc * inv_ma + 0.5, fma(floor(face * 0.125), -2.0, face));
 }
-float eval_sh(uint base, vec3 n) {
-    float d = n.z * ssbo_3.data[base + 2u] + (n.x * ssbo_3.data[base] + n.y * ssbo_3.data[base + 1u]);
-    float c = ssbo_3.data[base + 3u];
+mediump float eval_sh(uint base, mediump vec3 n) {
+    mediump float d = n.z * ssbo_3.data[base + 2u] + (n.x * ssbo_3.data[base] + n.y * ssbo_3.data[base + 1u]);
+    mediump float c = ssbo_3.data[base + 3u];
     return max(0.0, max(c + d, (c - d) * 0.85));
 }
 
@@ -103,19 +105,20 @@ void main() {
     uint d6 = (bo0.y >> 18u) & 0x3Fu;
 
     vec2 uv0 = xform_uv(d1, fs_in_attr3_p.xy);
-    vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), uv0);
+    mediump vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), uv0);
 
     uint inst_off = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
-    float alpha_raw = tex2.w * fs_in_attr2_p.w;
-    float alpha_val = alpha_raw * ssbo_3.data[(inst_off + 7u) * 4u + 3u + d2];
-    float alpha_ref = s4f(d3 + 20u);
-    float dither_scale = s4f(d3 + 21u);
-    float alpha_cmp = alpha_raw;
+    mediump float alpha_raw = tex2.w * fs_in_attr2_p.w;
+    mediump float alpha_val = alpha_raw * ssbo_3.data[(inst_off + 7u) * 4u + 3u + d2];
+    mediump float alpha_ref = s4f(d3 + 20u);
+    mediump float dither_scale = s4f(d3 + 21u);
+    mediump float alpha_cmp = alpha_raw;
     if (dither_scale != 0.0) {
         float inv_w = 1.0 / fs_in_attr4_p.w;
         vec2 screen_uv = vec2(0.25 * (s1f(d0 + 4u) * fma(0.5 * fs_in_attr4_p.x, inv_w, 0.5)),
                               0.25 * (s1f(d0 + 5u) * fma(-0.5 * fs_in_attr4_p.y, inv_w, 0.5)));
-        alpha_cmp += dither_scale * (texture(sampler2D(fs_img0, fs_samp0), screen_uv).w - 0.5);
+        mediump float dither_w = texture(sampler2D(fs_img0, fs_samp0), screen_uv).w;
+        alpha_cmp += dither_scale * (dither_w - 0.5);
     }
     bool alpha_fail = (alpha_val == 0.0) || (alpha_ref > alpha_cmp);
     if (alpha_fail) {
@@ -128,68 +131,78 @@ void main() {
     }
 
     bool alpha_pass = (s4f(d3 + 22u) != 0.0);
-    vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), fs_in_attr3_p.zw);
-    vec4 tex3 = texture(sampler2D(fs_img3, fs_samp2), xform_uv(d1 + 12u, fs_in_attr3_p.xy));
-    float tex4_x = texture(sampler2D(fs_img4, fs_samp3), xform_uv(d1 + 8u, fs_in_attr3_p.xy)).x;
-    vec2 tex5_xy = texture(sampler2D(fs_img5, fs_samp3), fs_in_attr3_p.zw).xy;
-    vec3 tex6_rgb = texture(sampler2D(fs_img6, fs_samp3), xform_uv(d1 + 4u, fs_in_attr3_p.xy)).rgb;
-    float tex9_x = alpha_pass ? 0.0 : texture(sampler2D(fs_img9, fs_samp0), uv0).x;
+    mediump float det_w = s4f(d3 + 24u);
+    mediump vec4 tex1 = vec4(0.0);
+    mediump vec2 tex5_xy = vec2(0.0);
+    if (det_w != 0.0) {
+        tex1 = texture(sampler2D(fs_img1, fs_samp1), fs_in_attr3_p.zw);
+        tex5_xy = texture(sampler2D(fs_img5, fs_samp3), fs_in_attr3_p.zw).xy;
+    }
+    mediump vec4 tex3 = texture(sampler2D(fs_img3, fs_samp2), xform_uv(d1 + 12u, fs_in_attr3_p.xy));
+    mediump float tex4_x = texture(sampler2D(fs_img4, fs_samp3), xform_uv(d1 + 8u, fs_in_attr3_p.xy)).x;
+    mediump vec3 tex6_rgb = texture(sampler2D(fs_img6, fs_samp3), xform_uv(d1 + 4u, fs_in_attr3_p.xy)).rgb;
+    mediump float tex9_x = alpha_pass ? 0.0 : texture(sampler2D(fs_img9, fs_samp0), uv0).x;
     if (keep == 0.0) {
         return;
     }
 
     bool is_front = gl_FrontFacing;
-    vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
-    vec3 N_vert = is_front ? n_unit : -n_unit;
-    vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
-    vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
+    mediump vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
+    mediump vec3 N_vert = is_front ? n_unit : -n_unit;
+    mediump vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
+    mediump vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
 
-    float nx = fma(2.0, tex3.x, -1.0) * fma(2.0, tex3.w, -1.0);
-    float ny = fma(2.0, tex3.y, -1.0);
-    float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
-    vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
+    mediump float nx = fma(2.0, tex3.x, -1.0) * fma(2.0, tex3.w, -1.0);
+    mediump float ny = fma(2.0, tex3.y, -1.0);
+    mediump float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
+    mediump vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
     float inv_proj_w = 1.0 / s1_row_dot(d0 + 32u, fs_in_attr4_p);
-    vec3 V = safe_norm(vec3(
+    mediump vec3 V = safe_norm(vec3(
         -s1_row_dot(d0 + 20u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 183u),
         -s1_row_dot(d0 + 24u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 187u),
         -s1_row_dot(d0 + 28u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 191u)
     ));
-    vec3 R = -V + N * (dot(N, V) * 2.0);
+    mediump vec3 R = -V + N * (dot(N, V) * 2.0);
 
-    float det_w = s4f(d3 + 24u);
-    float gloss_scale = s4f(d3 + 8u) * 0.00390625;
-    float gloss = (det_w * ((tex1.w * tex4_x + tex5_xy.x) - tex4_x) + tex4_x) * gloss_scale;
-    float mip_lod = min(6.0, 6.5 - gloss * 6.5);
-    vec3 c_uv = cube_uv(is_front ? R : vec3(R.x, abs(R.y), R.z));
-    vec3 env0 = textureLod(sampler2DArray(fs_img7, fs_samp0), c_uv, mip_lod).rgb;
-    vec3 env1 = textureLod(sampler2DArray(fs_img8, fs_samp0), c_uv, mip_lod).rgb;
-
-    bool mono_spec = (tex6_rgb.z == 0.0) && (0.0 == tex6_rgb.y);
-    vec3 spec_tex = mono_spec ? vec3(tex6_rgb.x) : tex6_rgb;
-    vec3 spec = det_w * ((tex1.w * spec_tex + tex5_xy.y * tex5_xy.y) - spec_tex) + spec_tex;
+    mediump float gloss_scale = s4f(d3 + 8u) * 0.00390625;
+    mediump float gloss = ((det_w != 0.0) ? (det_w * ((tex1.w * tex4_x + tex5_xy.x) - tex4_x) + tex4_x) : tex4_x) * gloss_scale;
 
     uint sh_base = (inst_off + 8u) * 4u + d2;
-    float e_w0 = ssbo_3.data[sh_base];
-    float e_w1 = ssbo_3.data[sh_base + 1u];
-    float e_w2 = ssbo_3.data[sh_base + 2u];
-    float horizon = clamp(dot(R, N_vert) + 1.0, 0.0, 1.0);
-    vec3 env_blend = (e_w0 * (-e_w1 * env1 + e_w2 * env0) + e_w1 * env1) * (horizon * horizon);
-    vec3 env_tint = vec3(s4f(d3 + 4u), s4f(d3 + 5u), s4f(d3 + 6u)) * s7f(d6 + 12u);
+    mediump float e_w0 = ssbo_3.data[sh_base];
+    mediump float e_w1 = ssbo_3.data[sh_base + 1u];
+    mediump float e_w2 = ssbo_3.data[sh_base + 2u];
+    mediump float c_env0 = e_w0 * e_w2;
+    mediump float c_env1 = e_w1 * (1.0 - e_w0);
+    mediump float horizon = clamp(dot(R, N_vert) + 1.0, 0.0, 1.0);
+    mediump vec3 env_blend = vec3(0.0);
+    if (horizon > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
+        mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);
+        vec3 c_uv = cube_uv(is_front ? R : vec3(R.x, abs(R.y), R.z));
+        mediump vec3 env_acc = vec3(0.0);
+        if (c_env0 != 0.0) env_acc += c_env0 * textureLod(sampler2DArray(fs_img7, fs_samp0), c_uv, mip_lod).rgb;
+        if (c_env1 != 0.0) env_acc += c_env1 * textureLod(sampler2DArray(fs_img8, fs_samp0), c_uv, mip_lod).rgb;
+        env_blend = env_acc * (horizon * horizon);
+    }
 
-    vec3 sh_rgb = vec3(eval_sh(sh_base + 4u, N), eval_sh(sh_base + 8u, N), eval_sh(sh_base + 12u, N));
-    vec3 c_sc = clamp(sqrt(tex2.xyz) * vec3(s6f(d5 + 24u), s6f(d5 + 25u), s6f(d5 + 26u)), vec3(0.0), vec3(1.0));
-    vec3 c_sq = c_sc * c_sc;
-    vec3 alb_base = det_w * (-c_sq + (tex1.w * c_sq + tex1.xyz)) + c_sq;
+    bool mono_spec = (tex6_rgb.z == 0.0) && (0.0 == tex6_rgb.y);
+    mediump vec3 spec_tex = mono_spec ? vec3(tex6_rgb.x) : tex6_rgb;
+    mediump vec3 spec = (det_w != 0.0) ? (det_w * ((tex1.w * spec_tex + tex5_xy.y * tex5_xy.y) - spec_tex) + spec_tex) : spec_tex;
+    mediump vec3 env_tint = vec3(s4f(d3 + 4u), s4f(d3 + 5u), s4f(d3 + 6u)) * s7f(d6 + 12u);
 
-    float alpha_zero = alpha_pass ? alpha_val : 0.0;
-    float mat_id = 0.00392156886 * float(floatBitsToUint(ssbo_3.data[(inst_off + 6u) * 4u + d2]));
+    mediump vec3 sh_rgb = vec3(eval_sh(sh_base + 4u, N), eval_sh(sh_base + 8u, N), eval_sh(sh_base + 12u, N));
+    mediump vec3 c_sc = clamp(sqrt(max(tex2.xyz, vec3(0.0))) * vec3(s6f(d5 + 24u), s6f(d5 + 25u), s6f(d5 + 26u)), vec3(0.0), vec3(1.0));
+    mediump vec3 c_sq = c_sc * c_sc;
+    mediump vec3 alb_base = (det_w != 0.0) ? (det_w * (-c_sq + (tex1.w * c_sq + tex1.xyz)) + c_sq) : c_sq;
+
+    mediump float alpha_zero = alpha_pass ? alpha_val : 0.0;
+    mediump float mat_id = 0.00392156886 * float(floatBitsToUint(ssbo_3.data[(inst_off + 6u) * 4u + d2]));
 
     frag_color5 = vec4((spec * env_blend) * env_tint, alpha_pass ? alpha_val : ssbo_3.data[sh_base + 3u]);
     frag_color4 = vec4(-spec * sh_rgb + sh_rgb, alpha_pass ? alpha_val : 1.0);
-    frag_color3 = vec4(sqrt(spec), alpha_pass ? alpha_val : mat_id);
+    frag_color3 = vec4(sqrt(max(spec, vec3(0.0))), alpha_pass ? alpha_val : mat_id);
     frag_color2 = vec4(vec3(s4f(d3), s4f(d3 + 1u), s4f(d3 + 2u)) * alb_base, alpha_pass ? alpha_val : tex9_x);
-    float raw_trans = 0.100000001 * (s5f(d4 + 4u) * fs_in_attr2_p.y);
+    mediump float raw_trans = 0.100000001 * (s5f(d4 + 4u) * fs_in_attr2_p.y);
     frag_color1 = vec4(gloss_scale * gloss, is_front ? raw_trans : max(raw_trans, 0.08), ssbo_3.data[sh_base + 16u], alpha_pass ? alpha_val : (s4f(d3 + 56u) * 0.00392156886));
     frag_color0 = vec4(fma(vec3(0.5), N, vec3(0.500488758)), alpha_zero);
 }

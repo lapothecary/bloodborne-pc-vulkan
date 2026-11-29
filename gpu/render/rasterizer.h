@@ -948,6 +948,9 @@ private:
     /// BB_GPU_PROFILE: a timestamp where a render pass starts (vk_gpu_profiler.h).
     void MarkPass(const GraphicsPipeline* pipeline, const RenderState& state,
                   bool will_begin = false);
+    /// Zero-`Gcn::Regs` overload for `NativeStreamConsumer` (same F9 HUD & profiler parity).
+    void MarkPassDirect(const GraphicsPipeline* pipeline, const RenderState& state,
+                        bool will_begin, u32 num_indices, u32 num_instances);
     void BindVertexBuffers(const GraphicsPipeline* pipeline,
                            const PreparedDraw* prepared = nullptr);
     void BindIndexBuffer(u32 index_offset = 0);

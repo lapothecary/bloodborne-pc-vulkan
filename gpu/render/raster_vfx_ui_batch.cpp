@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__AVX2__) || defined(__F16C__)
+#include <immintrin.h>
+#endif
 
 #include "buffers/direct_buffers.h"
 #include "common/alignment.h"
@@ -80,20 +83,25 @@ void ZeroStageBWordRange(VfxUiBatcher::StageBChunks& c, u32 first_word, u32 word
     }
 }
 
+static_assert(Gcn::RegDirty::StageBNumChunks == 118u && Gcn::RegDirty::StageBChunkWords == 8u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(0u) == 0xA000u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(113u) == 0xA000u + 113u * 8u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(114u) == 0xC038u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(115u) == 0xC240u);
+static_assert(Gcn::RegDirty::StageBChunkWordOffset(117u) == 0xC240u + 2u * 8u);
+
 void CaptureStageBChunks(const Gcn::Regs& regs, VfxUiBatcher::StageBChunks& out) noexcept {
-    for (u32 bit = 0; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
-        std::memcpy(&out[bit * Gcn::RegDirty::StageBChunkWords],
-                    regs.reg_array.data() + Gcn::RegDirty::StageBChunkWordOffset(bit),
-                    Gcn::RegDirty::StageBChunkWords * sizeof(u32));
-    }
+    const u32* const r = regs.reg_array.data();
+    std::memcpy(&out[0u], r + 0xA000u, 114u * 8u * sizeof(u32));
+    std::memcpy(&out[114u * 8u], r + 0xC038u, 8u * sizeof(u32));
+    std::memcpy(&out[115u * 8u], r + 0xC240u, 3u * 8u * sizeof(u32));
 }
 
 void RestoreStageBChunks(Gcn::Regs& regs, const VfxUiBatcher::StageBChunks& in) noexcept {
-    for (u32 bit = 0; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
-        std::memcpy(regs.reg_array.data() + Gcn::RegDirty::StageBChunkWordOffset(bit),
-                    &in[bit * Gcn::RegDirty::StageBChunkWords],
-                    Gcn::RegDirty::StageBChunkWords * sizeof(u32));
-    }
+    u32* const r = regs.reg_array.data();
+    std::memcpy(r + 0xA000u, &in[0u], 114u * 8u * sizeof(u32));
+    std::memcpy(r + 0xC038u, &in[114u * 8u], 8u * sizeof(u32));
+    std::memcpy(r + 0xC240u, &in[115u * 8u], 3u * 8u * sizeof(u32));
 }
 
 void NormalizeStageBChunksForRun(VfxUiBatcher::StageBChunks& c) noexcept {
@@ -176,20 +184,62 @@ bool StageBMatchesRun(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     return true;
 }
 
-void MarkStageBDiffDirty(const VfxUiBatcher::StageBChunks& prev,
-                         const VfxUiBatcher::StageBChunks& next, Gcn::RegDirty& dirty) noexcept {
+struct StageBDiffMask {
+    u64 mask[2]{0ULL, 0ULL};
+};
+
+StageBDiffMask ComputeStageBDiff(const VfxUiBatcher::StageBChunks& prev,
+                                 const VfxUiBatcher::StageBChunks& next) noexcept {
+    StageBDiffMask diff{};
+#if defined(__AVX2__)
+    for (u32 bit = 0; bit < 64u; ++bit) {
+        const __m256i va = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(&prev[bit * Gcn::RegDirty::StageBChunkWords]));
+        const __m256i vb = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(&next[bit * Gcn::RegDirty::StageBChunkWords]));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb)) != -1) {
+            diff.mask[0] |= (1ULL << bit);
+        }
+    }
+    for (u32 bit = 64u; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
+        const __m256i va = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(&prev[bit * Gcn::RegDirty::StageBChunkWords]));
+        const __m256i vb = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(&next[bit * Gcn::RegDirty::StageBChunkWords]));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb)) != -1) {
+            diff.mask[1] |= (1ULL << (bit - 64u));
+        }
+    }
+#else
     for (u32 bit = 0; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
         if (std::memcmp(&prev[bit * Gcn::RegDirty::StageBChunkWords],
                         &next[bit * Gcn::RegDirty::StageBChunkWords],
                         Gcn::RegDirty::StageBChunkWords * sizeof(u32)) != 0) {
             if (bit < 64u) {
-                dirty.stage_b_mask[0] |= (1ULL << bit);
+                diff.mask[0] |= (1ULL << bit);
             } else {
-                dirty.stage_b_mask[1] |= (1ULL << (bit - 64u));
+                diff.mask[1] |= (1ULL << (bit - 64u));
             }
-            const u32 word_off = Gcn::RegDirty::StageBChunkWordOffset(bit);
-            dirty.blocks.set(word_off / Gcn::RegDirty::BlockWords);
         }
+    }
+#endif
+    return diff;
+}
+
+void ApplyStageBDiffDirty(const StageBDiffMask& diff, Gcn::RegDirty& dirty) noexcept {
+    u64 m0 = diff.mask[0];
+    u64 m1 = diff.mask[1];
+    dirty.stage_b_mask[0] |= m0;
+    dirty.stage_b_mask[1] |= m1;
+    while (m0) {
+        const u32 bit = static_cast<u32>(std::countr_zero(m0));
+        m0 &= (m0 - 1ULL);
+        dirty.blocks.set(Gcn::RegDirty::StageBChunkWordOffset(bit) / Gcn::RegDirty::BlockWords);
+    }
+    while (m1) {
+        const u32 bit = 64u + static_cast<u32>(std::countr_zero(m1));
+        m1 &= (m1 - 1ULL);
+        dirty.blocks.set(Gcn::RegDirty::StageBChunkWordOffset(bit) / Gcn::RegDirty::BlockWords);
     }
 }
 
@@ -214,6 +264,9 @@ bool BatchLogEnabled() noexcept {
 }
 
 float HalfToFloat(u16 h) noexcept {
+#if defined(__F16C__)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+#else
     const u32 sign = static_cast<u32>(h & 0x8000u) << 16u;
     const u32 exp = (h >> 10u) & 0x1Fu;
     const u32 mant = h & 0x03FFu;
@@ -237,7 +290,17 @@ float HalfToFloat(u16 h) noexcept {
         bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
     }
     return std::bit_cast<float>(bits);
+#endif
 }
+
+constexpr std::array<float, 256> MakeUnorm8Lut() noexcept {
+    std::array<float, 256> lut{};
+    for (u32 i = 0; i < 256u; ++i) {
+        lut[i] = static_cast<float>(i) / 255.0f;
+    }
+    return lut;
+}
+constexpr auto kUnorm8Lut = MakeUnorm8Lut();
 
 u32 DataFormatByteSize(Gcn::DataFormat dfmt) noexcept {
     using DF = Gcn::DataFormat;
@@ -384,6 +447,151 @@ bool DecodeAttrFloat4(const Gcn::Buffer& vsharp, const u8* elem_ptr,
     }
     return true;
 }
+
+struct FastFloat4Decoder {
+    enum class Kind : u8 {
+        Invalid = 0,
+        F32x4_RGBA,
+        F32x2_XY01,
+        U8x4_Unorm_RGBA,
+        U8x4_Unorm_BGRA,
+        F16x4_RGBA,
+        F16x2_XY01,
+        Generic,
+    };
+    Kind kind = Kind::Invalid;
+    Gcn::Buffer vsharp{};
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return kind != Kind::Invalid;
+    }
+
+    static FastFloat4Decoder Prepare(const Gcn::Buffer& vs) noexcept {
+        using DF = Gcn::DataFormat;
+        using NF = Gcn::NumberFormat;
+        using CS = Gcn::CompSwizzle;
+        FastFloat4Decoder d{};
+        if (Gcn::GetNumberClass(vs.GetNumberFmt()) != Gcn::NumberClass::Float ||
+            vs.GetNumberConversion() != Gcn::NumberConversion::None) {
+            return d;
+        }
+        const DF dfmt = DF(vs.data_format);
+        switch (dfmt) {
+        case DF::Format32:
+        case DF::Format32_32:
+        case DF::Format32_32_32:
+        case DF::Format32_32_32_32:
+        case DF::Format16:
+        case DF::Format16_16:
+        case DF::Format16_16_16_16:
+        case DF::Format8:
+        case DF::Format8_8:
+        case DF::Format8_8_8_8:
+            break;
+        default:
+            return d;
+        }
+        const CS sx = CS(vs.dst_sel_x);
+        const CS sy = CS(vs.dst_sel_y);
+        const CS sz = CS(vs.dst_sel_z);
+        const CS sw = CS(vs.dst_sel_w);
+        const auto valid_sel = [](CS s) noexcept {
+            return s == CS::Zero || s == CS::One || s == CS::Red || s == CS::Green ||
+                   s == CS::Blue || s == CS::Alpha;
+        };
+        if (!valid_sel(sx) || !valid_sel(sy) || !valid_sel(sz) || !valid_sel(sw)) {
+            return d;
+        }
+        d.vsharp = vs;
+        const NF nfmt = NF(vs.num_format);
+        const bool rgba = (sx == CS::Red && sy == CS::Green && sz == CS::Blue && sw == CS::Alpha);
+        const bool xy01 = (sx == CS::Red && sy == CS::Green && (sz == CS::Blue || sz == CS::Zero) &&
+                           (sw == CS::Alpha || sw == CS::One));
+        if (dfmt == DF::Format32_32_32_32 && nfmt == NF::Float && rgba) {
+            d.kind = Kind::F32x4_RGBA;
+        } else if (dfmt == DF::Format32_32 && nfmt == NF::Float && xy01) {
+            d.kind = Kind::F32x2_XY01;
+        } else if (dfmt == DF::Format8_8_8_8 && nfmt == NF::Unorm && rgba) {
+            d.kind = Kind::U8x4_Unorm_RGBA;
+        } else if (dfmt == DF::Format8_8_8_8 && nfmt == NF::Unorm && sx == CS::Blue &&
+                   sy == CS::Green && sz == CS::Red && sw == CS::Alpha) {
+            d.kind = Kind::U8x4_Unorm_BGRA;
+        } else if (dfmt == DF::Format16_16_16_16 && nfmt == NF::Float && rgba) {
+            d.kind = Kind::F16x4_RGBA;
+        } else if (dfmt == DF::Format16_16 && nfmt == NF::Float && xy01) {
+            d.kind = Kind::F16x2_XY01;
+        } else {
+            d.kind = Kind::Generic;
+        }
+        return d;
+    }
+
+    [[gnu::always_inline]] void Decode(const u8* src, float out[4]) const noexcept {
+        switch (kind) {
+        case Kind::F32x4_RGBA:
+            std::memcpy(out, src, 16u);
+            return;
+        case Kind::F32x2_XY01:
+            std::memcpy(out, src, 8u);
+            out[2] = 0.0f;
+            out[3] = 1.0f;
+            return;
+        case Kind::U8x4_Unorm_RGBA:
+            out[0] = kUnorm8Lut[src[0]];
+            out[1] = kUnorm8Lut[src[1]];
+            out[2] = kUnorm8Lut[src[2]];
+            out[3] = kUnorm8Lut[src[3]];
+            return;
+        case Kind::U8x4_Unorm_BGRA:
+            out[0] = kUnorm8Lut[src[2]];
+            out[1] = kUnorm8Lut[src[1]];
+            out[2] = kUnorm8Lut[src[0]];
+            out[3] = kUnorm8Lut[src[3]];
+            return;
+        case Kind::F16x4_RGBA: {
+#if defined(__F16C__)
+            u64 h4 = 0;
+            std::memcpy(&h4, src, 8u);
+            _mm_storeu_ps(out, _mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<long long>(h4))));
+#else
+            u16 h[4];
+            std::memcpy(h, src, 8u);
+            out[0] = HalfToFloat(h[0]);
+            out[1] = HalfToFloat(h[1]);
+            out[2] = HalfToFloat(h[2]);
+            out[3] = HalfToFloat(h[3]);
+#endif
+            return;
+        }
+        case Kind::F16x2_XY01: {
+#if defined(__F16C__)
+            u32 h2 = 0;
+            std::memcpy(&h2, src, 4u);
+            alignas(16) float tmp[4];
+            _mm_store_ps(tmp, _mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h2))));
+            out[0] = tmp[0];
+            out[1] = tmp[1];
+            out[2] = 0.0f;
+            out[3] = 1.0f;
+#else
+            u16 h[2];
+            std::memcpy(h, src, 4u);
+            out[0] = HalfToFloat(h[0]);
+            out[1] = HalfToFloat(h[1]);
+            out[2] = 0.0f;
+            out[3] = 1.0f;
+#endif
+            return;
+        }
+        default: {
+            std::array<float, 4> tmp{};
+            DecodeAttrFloat4(vsharp, src, tmp);
+            std::memcpy(out, tmp.data(), 16u);
+            return;
+        }
+        }
+    }
+};
 
 bool DecodeAttrBitcastU32X(const Gcn::Buffer& vsharp, const u8* elem_ptr, u32& out_u32) noexcept {
     using DF = Gcn::DataFormat;
@@ -969,18 +1177,37 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
     Mode cand_mode = Mode::None;
     u32 patch_cp = 1u;
     bool pipe_cached = false;
-    for (const auto& pm : pipe_meta_cache) {
-        if (pm.pipeline == pipeline && pm.prim == prim && pm.native_sf2404 == native_sf2404) {
-            if (!pm.valid) {
+    {
+        const auto& mru_pm = pipe_meta_cache[pipe_meta_mru];
+        if (mru_pm.pipeline == pipeline && mru_pm.prim == prim &&
+            mru_pm.native_sf2404 == native_sf2404) [[likely]] {
+            if (!mru_pm.valid) {
                 if (HasPendingDraws()) {
                     Flush(rasterizer);
                 }
                 return false;
             }
-            cand_mode = pm.mode;
-            patch_cp = pm.patch_cp;
+            cand_mode = mru_pm.mode;
+            patch_cp = mru_pm.patch_cp;
             pipe_cached = true;
-            break;
+        } else {
+            for (u32 pi = 0; pi < kPipeMetaCacheSize; ++pi) {
+                const auto& pm = pipe_meta_cache[pi];
+                if (pm.pipeline == pipeline && pm.prim == prim &&
+                    pm.native_sf2404 == native_sf2404) {
+                    pipe_meta_mru = pi;
+                    if (!pm.valid) {
+                        if (HasPendingDraws()) {
+                            Flush(rasterizer);
+                        }
+                        return false;
+                    }
+                    cand_mode = pm.mode;
+                    patch_cp = pm.patch_cp;
+                    pipe_cached = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -1056,7 +1283,9 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
                 ok = false;
             }
         }
-        auto& slot = pipe_meta_cache[pipe_meta_next++ & (kPipeMetaCacheSize - 1u)];
+        const u32 ins_idx = pipe_meta_next++ & (kPipeMetaCacheSize - 1u);
+        pipe_meta_mru = ins_idx;
+        auto& slot = pipe_meta_cache[ins_idx];
         slot = PipeMetaEntry{
             .pipeline = pipeline,
             .prim = prim,
@@ -1137,6 +1366,7 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
         u32 num_bufs;
         u32 num_images;
         u32 num_samplers;
+        bool t_s_from_open;
         std::array<LocalBuf, kMaxNonSpecialBufs> bufs;
         std::array<Gcn::Image, 24> images;
         std::array<Gcn::Sampler, 16> samplers;
@@ -1238,11 +1468,24 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
                 .size = static_cast<u32>(clamped_sz),
             };
         }
-        for (const auto& img_desc : st->images) {
-            ls.images[ls.num_images++] = img_desc.GetSharp(*st);
-        }
-        for (const auto& samp_desc : st->samplers) {
-            ls.samplers[ls.num_samplers++] = samp_desc.GetSharp(*st);
+        const bool ud_unchanged =
+            open.active && slot < open.num_stages && open.stages[slot].info == st &&
+            st->last_flat_inv_epoch != 0u && st->last_flat_ud_epoch != 0u &&
+            st->last_flat_inv_epoch == lp.flat_invalidation_epoch &&
+            st->last_flat_inv_epoch == open.stages[slot].last_inv_epoch &&
+            st->last_flat_ud_epoch == open.stages[slot].last_ud_epoch;
+        if (ud_unchanged) {
+            ls.num_images = static_cast<u32>(st->images.size());
+            ls.num_samplers = static_cast<u32>(st->samplers.size());
+            ls.t_s_from_open = true;
+        } else {
+            ls.t_s_from_open = false;
+            for (const auto& img_desc : st->images) {
+                ls.images[ls.num_images++] = img_desc.GetSharp(*st);
+            }
+            for (const auto& samp_desc : st->samplers) {
+                ls.samplers[ls.num_samplers++] = samp_desc.GetSharp(*st);
+            }
         }
     }
 
@@ -1307,17 +1550,19 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
                 compat = false;
                 break;
             }
-            if (lst.num_images > 0u &&
-                std::memcmp(ost.images.data(), lst.images.data(),
-                            lst.num_images * sizeof(Gcn::Image)) != 0) {
-                compat = false;
-                break;
-            }
-            if (lst.num_samplers > 0u &&
-                std::memcmp(ost.samplers.data(), lst.samplers.data(),
-                            lst.num_samplers * sizeof(Gcn::Sampler)) != 0) {
-                compat = false;
-                break;
+            if (!lst.t_s_from_open) {
+                if (lst.num_images > 0u &&
+                    std::memcmp(ost.images.data(), lst.images.data(),
+                                lst.num_images * sizeof(Gcn::Image)) != 0) {
+                    compat = false;
+                    break;
+                }
+                if (lst.num_samplers > 0u &&
+                    std::memcmp(ost.samplers.data(), lst.samplers.data(),
+                                lst.num_samplers * sizeof(Gcn::Sampler)) != 0) {
+                    compat = false;
+                    break;
+                }
             }
             for (u32 b = 0; b < lst.num_bufs; ++b) {
                 if (ost.bufs[b].sharp_idx != lst.bufs[b].sharp_idx) {
@@ -1374,10 +1619,11 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
         vertex_offset = vs_stage->UserData()[fetch->vertex_offset_sgpr];
     }
 
-    std::array<u32, kMaxSmallDrawIndices> exp_indices{};
-    std::array<u8, kMaxSmallDrawIndices> exp_restart{};
+    u32 exp_indices[kMaxSmallDrawIndices];
+    u8 exp_restart[kMaxSmallDrawIndices];
     u32 max_vtx_idx = 0u;
     bool any_valid_idx = false;
+    bool any_restart = false;
     const bool prim_restart_en = is_indexed && regs.enable_primitive_restart != 0u;
     const u32 restart_val = regs.primitive_restart_index;
 
@@ -1395,32 +1641,58 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
             }
             return false;
         }
-        const u32 restart_cmp = is_u16 ? (restart_val & 0xFFFFu) : restart_val;
-        for (u32 i = 0; i < num_indices; ++i) {
-            u32 raw_idx = 0u;
-            if (is_u16) {
-                u16 v16 = 0;
-                std::memcpy(&v16, ib_ptr + i * 2u, 2u);
-                raw_idx = v16;
-            } else {
-                std::memcpy(&raw_idx, ib_ptr + i * 4u, 4u);
-            }
-            if (prim_restart_en && raw_idx == restart_cmp) {
-                exp_restart[i] = 1u;
-                continue;
-            }
-            const u32 vtx = raw_idx + vertex_offset;
-            exp_indices[i] = vtx;
-            max_vtx_idx = any_valid_idx ? std::max(max_vtx_idx, vtx) : vtx;
+        if (!prim_restart_en) [[likely]] {
             any_valid_idx = true;
+            if (is_u16) {
+                for (u32 i = 0; i < num_indices; ++i) {
+                    u16 v16 = 0;
+                    std::memcpy(&v16, ib_ptr + i * 2u, 2u);
+                    const u32 vtx = static_cast<u32>(v16) + vertex_offset;
+                    exp_indices[i] = vtx;
+                    if (vtx > max_vtx_idx) {
+                        max_vtx_idx = vtx;
+                    }
+                }
+            } else {
+                for (u32 i = 0; i < num_indices; ++i) {
+                    u32 raw_idx = 0;
+                    std::memcpy(&raw_idx, ib_ptr + i * 4u, 4u);
+                    const u32 vtx = raw_idx + vertex_offset;
+                    exp_indices[i] = vtx;
+                    if (vtx > max_vtx_idx) {
+                        max_vtx_idx = vtx;
+                    }
+                }
+            }
+        } else {
+            const u32 restart_cmp = is_u16 ? (restart_val & 0xFFFFu) : restart_val;
+            for (u32 i = 0; i < num_indices; ++i) {
+                u32 raw_idx = 0u;
+                if (is_u16) {
+                    u16 v16 = 0;
+                    std::memcpy(&v16, ib_ptr + i * 2u, 2u);
+                    raw_idx = v16;
+                } else {
+                    std::memcpy(&raw_idx, ib_ptr + i * 4u, 4u);
+                }
+                if (raw_idx == restart_cmp) {
+                    exp_restart[i] = 1u;
+                    any_restart = true;
+                    continue;
+                }
+                exp_restart[i] = 0u;
+                const u32 vtx = raw_idx + vertex_offset;
+                exp_indices[i] = vtx;
+                max_vtx_idx = any_valid_idx ? std::max(max_vtx_idx, vtx) : vtx;
+                any_valid_idx = true;
+            }
         }
     } else {
         for (u32 i = 0; i < num_indices; ++i) {
-            const u32 vtx = vertex_offset + i;
-            exp_indices[i] = vtx;
-            max_vtx_idx = any_valid_idx ? std::max(max_vtx_idx, vtx) : vtx;
-            any_valid_idx = true;
+            exp_indices[i] = vertex_offset + i;
         }
+        max_vtx_idx = vertex_offset + num_indices - 1u;
+        any_valid_idx = true;
     }
 
     if (!any_valid_idx) {
@@ -1566,125 +1838,148 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
             ? (local_stages[vs_slot].bufs[0].size >> 2u)
             : 0u;
 
-    auto encode_vertex_attr = [&](u32 vtx_idx, u32 attr_idx,
-                                  std::array<u8, 64>& dst_rec) noexcept -> bool {
-        const u8* src_elem =
-            attr_ptrs[attr_idx] + static_cast<size_t>(vtx_idx) * attr_src_strides[attr_idx];
-        if (cand_mode == Mode::Scaleform2404 && attr_idx == 1u) {
-            std::array<float, 4> p{};
-            if (!DecodeAttrFloat4(attr_sharps[1], src_elem, p)) {
-                return false;
-            }
-            const float out_v[4]{
-                p[0],
-                p[1],
-                0.0f,
-                -static_cast<float>(cur_sf2404_quad_idx + 1u),
-            };
-            std::memcpy(dst_rec.data(), out_v, 16u);
-            return true;
-        }
-        if (cand_mode == Mode::ScaleformE94B) {
-            std::array<float, 4> f{};
-            if (!DecodeAttrFloat4(attr_sharps[attr_idx], src_elem, f)) {
-                return false;
-            }
-            float out_v[4]{};
-            if (attr_idx == 0u) {
-                for (u32 c = 0; c < 4u; ++c) {
-                    out_v[c] = f[c] * sf_cb_f32[4u + c] + sf_cb_f32[c];
-                }
-            } else if (attr_idx == 1u) {
-                out_v[0] = f[0];
-                out_v[1] = f[1];
-                out_v[2] = 0.0f;
-                out_v[3] = 1.0f;
-            } else {
-                const float px = f[0];
-                const float py = f[1];
-                out_v[0] = sf_cb_f32[8u] * px + sf_cb_f32[9u] * py + sf_cb_f32[11u];
-                out_v[1] = sf_cb_f32[12u] * px + sf_cb_f32[13u] * py + sf_cb_f32[15u];
-                out_v[2] = 0.0f;
-                out_v[3] = 1.0f;
-            }
-            std::memcpy(dst_rec.data(), out_v, 16u);
-            return true;
-        }
-        if (cand_mode == Mode::ScaleformA400) {
-            if (attr_idx == 1u) {
-                std::memset(dst_rec.data(), 0, 16u);
-                return true;
-            }
-            std::array<float, 4> p{};
-            if (!DecodeAttrFloat4(attr_sharps[0], src_elem, p)) {
-                return false;
+    // Step B1: Prepare hoisted per-attribute decoders ONCE per draw (eliminates the old double
+    // vertex decode pass and per-vertex DecodeAttrFloat4 format/swizzle dispatch).
+    FastFloat4Decoder dec0{};
+    FastFloat4Decoder dec1{};
+    FastFloat4Decoder dec2{};
+    u16 a400_r0[kMaxSmallDrawIndices];
+    u16 a400_r1[kMaxSmallDrawIndices];
+    bool decoders_ok = true;
+    if (cand_mode == Mode::Scaleform2404) {
+        dec1 = FastFloat4Decoder::Prepare(attr_sharps[1]);
+        decoders_ok = dec1.IsValid();
+    } else if (cand_mode == Mode::ScaleformE94B) {
+        dec0 = FastFloat4Decoder::Prepare(attr_sharps[0]);
+        dec1 = FastFloat4Decoder::Prepare(attr_sharps[1]);
+        dec2 = FastFloat4Decoder::Prepare(attr_sharps[2]);
+        decoders_ok = dec0.IsValid() && dec1.IsValid() && dec2.IsValid();
+    } else if (cand_mode == Mode::ScaleformA400) {
+        dec0 = FastFloat4Decoder::Prepare(attr_sharps[0]);
+        decoders_ok = dec0.IsValid();
+        for (u32 i = 0; decoders_ok && i < num_indices; ++i) {
+            if (any_restart && exp_restart[i]) {
+                continue;
             }
             const u8* src_m =
-                attr_ptrs[1] + static_cast<size_t>(vtx_idx) * attr_src_strides[1];
+                attr_ptrs[1] + static_cast<size_t>(exp_indices[i]) * attr_src_strides[1];
             u32 m_idx = 0u;
             if (!DecodeAttrBitcastU32X(attr_sharps[1], src_m, m_idx)) {
-                return false;
+                decoders_ok = false;
+                break;
             }
             const float base_r = static_cast<float>(m_idx << 1u) + 0.1f;
             if (!(base_r >= 0.0f && base_r < 16384.0f)) {
-                return false;
+                decoders_ok = false;
+                break;
             }
             const u32 r0 = static_cast<u32>(static_cast<s32>(base_r));
             const u32 r1 = static_cast<u32>(static_cast<s32>(base_r + 1.0f));
             if (r1 * 4u + 4u > sf_cb_dwords) {
-                return false;
+                decoders_ok = false;
+                break;
             }
-            const float* row0 = sf_cb_f32 + r0 * 4u;
-            const float* row1 = sf_cb_f32 + r1 * 4u;
-            const float out_v[4]{
-                row0[0] * p[0] + row0[1] * p[1] + row0[3],
-                row1[0] * p[0] + row1[1] * p[1] + row1[3],
-                0.0f,
-                1.0f,
-            };
-            std::memcpy(dst_rec.data(), out_v, 16u);
-            return true;
+            a400_r0[i] = static_cast<u16>(r0);
+            a400_r1[i] = static_cast<u16>(r1);
         }
-        if (cand_mode == Mode::FfxTintBaked && attr_idx == 1u) {
-            std::array<float, 4> c{};
-            if (!DecodeAttrFloat4(attr_sharps[1], src_elem, c)) {
-                return false;
-            }
-            // Both 0x4cd21a0f and 0x41ae600f swizzle vs_in_attr1.zyxw into fs_in_attr0_p:
-            const float out_v[4]{
-                c[0] * ffx_tint[2],
-                c[1] * ffx_tint[1],
-                c[2] * ffx_tint[0],
-                c[3] * ffx_tint[3],
-            };
-            std::memcpy(dst_rec.data(), out_v, 16u);
-            return true;
+    } else if (cand_mode == Mode::FfxTintBaked) {
+        dec1 = FastFloat4Decoder::Prepare(attr_sharps[1]);
+        decoders_ok = dec1.IsValid();
+    }
+    if (!decoders_ok) {
+        ++fb_vb;
+        if (open.active) {
+            Flush(rasterizer);
         }
+        return false;
+    }
 
-        const u32 stride = out_strides[attr_idx];
-        const u32 elem_sz = attr_elem_bytes[attr_idx];
-        std::memcpy(dst_rec.data(), src_elem, elem_sz);
-        if (stride > elem_sz) {
-            std::memset(dst_rec.data() + elem_sz, 0, stride - elem_sz);
-        }
-        return true;
-    };
+    // Build flat emit vertex list (with exact degenerate stitching for TriangleStrip) BEFORE
+    // mutating `open` so degenerate empty strips return cleanly with zero rollback:
+    static constexpr u32 kMaxEmitVerts = kMaxSmallDrawIndices + 256u;
+    u32 emit_vtx_buf[kMaxEmitVerts];
+    u16 emit_src_i[kMaxEmitVerts];
+    const u32* emit_vtx_ptr = exp_indices;
+    bool use_direct_indices = true;
+    u32 init_repeat_count = 0u;
+    u32 emit_count = 0u;
+    u32 appended_prims = 0u;
 
-    // Pre-validate all referenced vertices before mutating `open`:
-    for (u32 i = 0; i < num_indices; ++i) {
-        if (exp_restart[i]) {
-            continue;
-        }
-        std::array<u8, 64> tmp{};
-        for (u32 a = 0; a < num_attrs; ++a) {
-            if (!encode_vertex_attr(exp_indices[i], a, tmp)) {
-                ++fb_vb;
-                if (open.active) {
-                    Flush(rasterizer);
+    if (prim == Gcn::PrimitiveType::TriangleStrip) {
+        use_direct_indices = false;
+        emit_vtx_ptr = emit_vtx_buf;
+        u32 cur_verts = open.active ? open.num_verts : 0u;
+        bool have_intra_prev = false;
+        u32 prev_last_vtx = 0u;
+        u16 prev_last_i = 0u;
+        u32 seg_start = 0u;
+        while (seg_start < num_indices) {
+            if (any_restart) {
+                while (seg_start < num_indices && exp_restart[seg_start]) {
+                    ++seg_start;
                 }
-                return false;
+            }
+            u32 seg_end = seg_start;
+            if (any_restart) {
+                while (seg_end < num_indices && !exp_restart[seg_end]) {
+                    ++seg_end;
+                }
+            } else {
+                seg_end = num_indices;
+            }
+            const u32 seg_len = seg_end - seg_start;
+            if (seg_len >= 3u) {
+                if (cur_verts > 0u) {
+                    // Preserve even vertex offset parity so front/back triangle winding is exact!
+                    const u32 prev_copies = ((cur_verts & 1u) == 0u) ? 1u : 2u;
+                    if (!have_intra_prev) {
+                        init_repeat_count = prev_copies;
+                    } else {
+                        for (u32 c = 0; c < prev_copies; ++c) {
+                            emit_vtx_buf[emit_count] = prev_last_vtx;
+                            emit_src_i[emit_count] = prev_last_i;
+                            ++emit_count;
+                        }
+                    }
+                    cur_verts += prev_copies;
+                    emit_vtx_buf[emit_count] = exp_indices[seg_start];
+                    emit_src_i[emit_count] = static_cast<u16>(seg_start);
+                    ++emit_count;
+                    ++cur_verts;
+                }
+                for (u32 k = seg_start; k < seg_end; ++k) {
+                    emit_vtx_buf[emit_count] = exp_indices[k];
+                    emit_src_i[emit_count] = static_cast<u16>(k);
+                    ++emit_count;
+                }
+                cur_verts += seg_len;
+                have_intra_prev = true;
+                prev_last_vtx = exp_indices[seg_end - 1u];
+                prev_last_i = static_cast<u16>(seg_end - 1u);
+                ++appended_prims;
+            }
+            seg_start = seg_end + 1u;
+        }
+    } else if (!any_restart) [[likely]] {
+        emit_vtx_ptr = exp_indices;
+        use_direct_indices = true;
+        emit_count = num_indices;
+        appended_prims = num_indices;
+    } else {
+        use_direct_indices = false;
+        emit_vtx_ptr = emit_vtx_buf;
+        for (u32 i = 0; i < num_indices; ++i) {
+            if (!exp_restart[i]) {
+                emit_vtx_buf[emit_count] = exp_indices[i];
+                emit_src_i[emit_count] = static_cast<u16>(i);
+                ++emit_count;
             }
         }
+        appended_prims = emit_count;
+    }
+
+    if (appended_prims == 0u) {
+        return false;
     }
 
     // Initialize `open` if starting a new sequential batch:
@@ -1718,6 +2013,11 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
             dst_st.info = src_st.info;
             dst_st.pgm_hash = src_st.info->pgm_hash;
             dst_st.pgm_base = src_st.info->ProgramBase();
+            dst_st.last_ud_epoch = src_st.info->last_flat_ud_epoch;
+            dst_st.last_inv_epoch =
+                (src_st.info->last_flat_inv_epoch == lp.flat_invalidation_epoch)
+                    ? src_st.info->last_flat_inv_epoch
+                    : 0u;
             const auto ud = src_st.info->UserData();
             const auto flat = src_st.info->FlatUserData();
             dst_st.user_data.assign(ud.begin(), ud.end());
@@ -1762,76 +2062,145 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
                     }
                 }
             }
-            dst_st.images.assign(src_st.images.data(), src_st.images.data() + src_st.num_images);
-            dst_st.samplers.assign(src_st.samplers.data(),
-                                   src_st.samplers.data() + src_st.num_samplers);
-        }
-    }
-
-    // Append vertices (with exact degenerate stitching for TriangleStrip!):
-    auto push_vtx = [&](u32 vtx_idx) {
-        std::array<u8, 64> rec{};
-        for (u32 a = 0; a < num_attrs; ++a) {
-            encode_vertex_attr(vtx_idx, a, rec);
-            auto& stream = open.attrs[a];
-            stream.bytes.insert(stream.bytes.end(), rec.data(), rec.data() + stream.stride);
-            std::memcpy(stream.last_vtx.data(), rec.data(), stream.stride);
-        }
-        ++open.num_verts;
-    };
-
-    auto push_repeat_last = [&]() {
-        for (u32 a = 0; a < num_attrs; ++a) {
-            auto& stream = open.attrs[a];
-            stream.bytes.insert(stream.bytes.end(), stream.last_vtx.data(),
-                                stream.last_vtx.data() + stream.stride);
-        }
-        ++open.num_verts;
-    };
-
-    u32 appended_prims = 0u;
-    if (prim == Gcn::PrimitiveType::TriangleStrip) {
-        u32 seg_start = 0u;
-        while (seg_start < num_indices) {
-            while (seg_start < num_indices && exp_restart[seg_start]) {
-                ++seg_start;
-            }
-            u32 seg_end = seg_start;
-            while (seg_end < num_indices && !exp_restart[seg_end]) {
-                ++seg_end;
-            }
-            const u32 seg_len = seg_end - seg_start;
-            if (seg_len >= 3u) {
-                if (open.num_verts > 0u) {
-                    // Preserve even vertex offset parity so front/back triangle winding is exact!
-                    const u32 prev_copies = ((open.num_verts & 1u) == 0u) ? 1u : 2u;
-                    for (u32 c = 0; c < prev_copies; ++c) {
-                        push_repeat_last();
-                    }
-                    push_vtx(exp_indices[seg_start]);
+            if (src_st.t_s_from_open) {
+                dst_st.images.resize(src_st.info->images.size());
+                for (size_t i = 0; i < src_st.info->images.size(); ++i) {
+                    dst_st.images[i] = src_st.info->images[i].GetSharp(*src_st.info);
                 }
-                for (u32 k = seg_start; k < seg_end; ++k) {
-                    push_vtx(exp_indices[k]);
+                dst_st.samplers.resize(src_st.info->samplers.size());
+                for (size_t i = 0; i < src_st.info->samplers.size(); ++i) {
+                    dst_st.samplers[i] = src_st.info->samplers[i].GetSharp(*src_st.info);
                 }
-                ++appended_prims;
-            }
-            seg_start = seg_end + 1u;
-        }
-    } else {
-        for (u32 i = 0; i < num_indices; ++i) {
-            if (!exp_restart[i]) {
-                push_vtx(exp_indices[i]);
-                ++appended_prims;
+            } else {
+                dst_st.images.assign(src_st.images.data(), src_st.images.data() + src_st.num_images);
+                dst_st.samplers.assign(src_st.samplers.data(),
+                                       src_st.samplers.data() + src_st.num_samplers);
             }
         }
     }
 
-    if (appended_prims == 0u) {
-        if (open.num_draws == 0u) {
-            open.Reset();
+    // Step B1: Single-pass attribute-major vertex packing with one `resize` per stream and zero
+    // per-vertex `vector::insert` / `last_vtx` copies:
+    const u32 total_added = init_repeat_count + emit_count;
+    for (u32 a = 0; a < num_attrs; ++a) {
+        auto& stream = open.attrs[a];
+        const u32 out_stride = stream.stride;
+        const size_t old_sz = stream.bytes.size();
+        stream.bytes.resize(old_sz + static_cast<size_t>(total_added) * out_stride);
+        u8* dst = stream.bytes.data() + old_sz;
+        for (u32 r = 0; r < init_repeat_count; ++r) {
+            std::memcpy(dst, stream.last_vtx.data(), out_stride);
+            dst += out_stride;
         }
-        return false;
+        const u8* const src_base = attr_ptrs[a];
+        const size_t src_stride = attr_src_strides[a];
+
+        if (cand_mode == Mode::Scaleform2404 && a == 1u) {
+            const float q_neg = -static_cast<float>(cur_sf2404_quad_idx + 1u);
+            for (u32 k = 0; k < emit_count; ++k) {
+                float p[4];
+                dec1.Decode(src_base + static_cast<size_t>(emit_vtx_ptr[k]) * src_stride, p);
+                const float out_v[4]{p[0], p[1], 0.0f, q_neg};
+                std::memcpy(dst, out_v, 16u);
+                dst += 16u;
+            }
+        } else if (cand_mode == Mode::ScaleformE94B) {
+            if (a == 0u) {
+                const float a0 = sf_cb_f32[0], a1 = sf_cb_f32[1], a2 = sf_cb_f32[2],
+                            a3 = sf_cb_f32[3];
+                const float m0 = sf_cb_f32[4], m1 = sf_cb_f32[5], m2 = sf_cb_f32[6],
+                            m3 = sf_cb_f32[7];
+                for (u32 k = 0; k < emit_count; ++k) {
+                    float f[4];
+                    dec0.Decode(src_base + static_cast<size_t>(emit_vtx_ptr[k]) * src_stride, f);
+                    const float out_v[4]{
+                        f[0] * m0 + a0,
+                        f[1] * m1 + a1,
+                        f[2] * m2 + a2,
+                        f[3] * m3 + a3,
+                    };
+                    std::memcpy(dst, out_v, 16u);
+                    dst += 16u;
+                }
+            } else if (a == 1u) {
+                for (u32 k = 0; k < emit_count; ++k) {
+                    float f[4];
+                    dec1.Decode(src_base + static_cast<size_t>(emit_vtx_ptr[k]) * src_stride, f);
+                    const float out_v[4]{f[0], f[1], 0.0f, 1.0f};
+                    std::memcpy(dst, out_v, 16u);
+                    dst += 16u;
+                }
+            } else {
+                const float m00 = sf_cb_f32[8u], m01 = sf_cb_f32[9u], m03 = sf_cb_f32[11u];
+                const float m10 = sf_cb_f32[12u], m11 = sf_cb_f32[13u], m13 = sf_cb_f32[15u];
+                for (u32 k = 0; k < emit_count; ++k) {
+                    float f[4];
+                    dec2.Decode(src_base + static_cast<size_t>(emit_vtx_ptr[k]) * src_stride, f);
+                    const float out_v[4]{
+                        m00 * f[0] + m01 * f[1] + m03,
+                        m10 * f[0] + m11 * f[1] + m13,
+                        0.0f,
+                        1.0f,
+                    };
+                    std::memcpy(dst, out_v, 16u);
+                    dst += 16u;
+                }
+            }
+        } else if (cand_mode == Mode::ScaleformA400) {
+            if (a == 1u) {
+                std::memset(dst, 0, static_cast<size_t>(emit_count) * 16u);
+                dst += static_cast<size_t>(emit_count) * 16u;
+            } else {
+                for (u32 k = 0; k < emit_count; ++k) {
+                    float p[4];
+                    dec0.Decode(src_base + static_cast<size_t>(emit_vtx_ptr[k]) * src_stride, p);
+                    const u32 si = use_direct_indices ? k : static_cast<u32>(emit_src_i[k]);
+                    const float* row0 = sf_cb_f32 + static_cast<u32>(a400_r0[si]) * 4u;
+                    const float* row1 = sf_cb_f32 + static_cast<u32>(a400_r1[si]) * 4u;
+                    const float out_v[4]{
+                        row0[0] * p[0] + row0[1] * p[1] + row0[3],
+                        row1[0] * p[0] + row1[1] * p[1] + row1[3],
+                        0.0f,
+                        1.0f,
+                    };
+                    std::memcpy(dst, out_v, 16u);
+                    dst += 16u;
+                }
+            }
+        } else if (cand_mode == Mode::FfxTintBaked && a == 1u) {
+            // Both 0x4cd21a0f and 0x41ae600f swizzle vs_in_attr1.zyxw into fs_in_attr0_p:
+            const float t0 = ffx_tint[2], t1 = ffx_tint[1], t2 = ffx_tint[0], t3 = ffx_tint[3];
+            for (u32 k = 0; k < emit_count; ++k) {
+                float c[4];
+                dec1.Decode(src_base + static_cast<size_t>(emit_vtx_ptr[k]) * src_stride, c);
+                const float out_v[4]{c[0] * t0, c[1] * t1, c[2] * t2, c[3] * t3};
+                std::memcpy(dst, out_v, 16u);
+                dst += 16u;
+            }
+        } else {
+            const u32 elem_sz = attr_elem_bytes[a];
+            if (out_stride == elem_sz) [[likely]] {
+                for (u32 k = 0; k < emit_count; ++k) {
+                    std::memcpy(dst, src_base + static_cast<size_t>(emit_vtx_ptr[k]) * src_stride,
+                                elem_sz);
+                    dst += elem_sz;
+                }
+            } else {
+                const u32 pad = out_stride - elem_sz;
+                for (u32 k = 0; k < emit_count; ++k) {
+                    std::memcpy(dst, src_base + static_cast<size_t>(emit_vtx_ptr[k]) * src_stride,
+                                elem_sz);
+                    std::memset(dst + elem_sz, 0, pad);
+                    dst += out_stride;
+                }
+            }
+        }
+
+        if (prim == Gcn::PrimitiveType::TriangleStrip) {
+            std::memcpy(stream.last_vtx.data(), dst - out_stride, out_stride);
+        }
     }
+    open.num_verts += total_added;
 
     if (cand_mode == Mode::Scaleform2404) {
         const size_t base_dw = open.sf2404_cb_dwords.size();
@@ -1966,10 +2335,25 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         lp.last_cb_uid = open.cb_uid;
         lp.last_db_uid = open.db_uid;
 
-        StageBChunks cur_chunks{};
-        CaptureStageBChunks(lp.regs, cur_chunks);
+        StageBChunks cur_chunks = open.base_chunks;
+        const auto set_stage_b_slot = [](StageBChunks& c, u32 reg_word, u32 val) noexcept {
+            const s32 slot = RegWordToStageBSlot(reg_word);
+            if (slot >= 0) {
+                c[static_cast<size_t>(slot)] = val;
+            }
+        };
+        set_stage_b_slot(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, num_indices) / 4u),
+                         lp.regs.num_indices);
+        set_stage_b_slot(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, index_offset) / 4u),
+                         lp.regs.index_offset);
+        set_stage_b_slot(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, primitive_type) / 4u),
+                         static_cast<u32>(lp.regs.primitive_type));
+        set_stage_b_slot(cur_chunks,
+                         static_cast<u32>(offsetof(Gcn::Regs, enable_primitive_restart) / 4u),
+                         lp.regs.enable_primitive_restart);
+        const StageBDiffMask stage_b_diff = ComputeStageBDiff(saved_chunks, cur_chunks);
         lp.pipe_dirty = saved_dirty;
-        MarkStageBDiffDirty(saved_chunks, cur_chunks, lp.pipe_dirty);
+        ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
 
         const BatchedLightDrawOverride draw_ovr{
             .stages = std::span<const BatchedLightStageOverride>{stage_ovrs.data(), open.num_stages},
@@ -1994,7 +2378,7 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         lp.pipe_dirty.blocks |= saved_dirty.blocks;
         lp.pipe_dirty.stage_b_mask[0] |= saved_dirty.stage_b_mask[0];
         lp.pipe_dirty.stage_b_mask[1] |= saved_dirty.stage_b_mask[1];
-        MarkStageBDiffDirty(cur_chunks, saved_chunks, lp.pipe_dirty);
+        ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
         lp.pipe_dirty.MarkAllBatchStageBDirty();
 
         const u64 total_saved =
