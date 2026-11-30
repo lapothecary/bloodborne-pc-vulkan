@@ -231,6 +231,9 @@ public:
     bool IsBufferMarkerSupported() const {
         return ext.buffer_marker;
     }
+    bool IsDeviceFaultSupported() const {
+        return ext.device_fault;
+    }
     bool IsHdrMetadataSupported() const {
         return ext.hdr_metadata;
     }
@@ -409,7 +412,8 @@ private:
             trinary_minmax, nv_mixed_samples, amd_mixed_samples, atomic_float, atomic_float2,
             workgroup_layout, view_2d_of_3d, image_view_min_lod, memory_budget, memory_priority,
             memory_fd, dma_buf, memory_host, compute_derivatives, mixed_float_dot, cooperative_matrix,
-            float8, shader_clock, guest_uncached, hdr_metadata, nv_low_latency2, amd_anti_lag;
+            float8, shader_clock, guest_uncached, hdr_metadata, nv_low_latency2, amd_anti_lag,
+            device_fault;
     };
 
     vk::UniqueInstance instance;

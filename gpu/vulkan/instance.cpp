@@ -221,6 +221,10 @@ void Instance::CreateDevice() {
         ,
         vk::PhysicalDeviceAntiLagFeaturesAMD
 #endif
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+        ,
+        vk::PhysicalDeviceFaultFeaturesEXT
+#endif
         >();
     features = query.get().features;
     const auto& vk11 = query.get<vk::PhysicalDeviceVulkan11Features>();
@@ -261,6 +265,10 @@ void Instance::CreateDevice() {
                        enable(VK_AMD_ANTI_LAG_EXTENSION_NAME);
 #endif
     ext.buffer_marker = enable(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); // GPU breadcrumbs
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    ext.device_fault = query.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
+                       enable(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+#endif
     // The feedback loop layout only with its dynamic state.
     ext.feedback_loop = has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
                         has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
@@ -489,6 +497,9 @@ void Instance::CreateDevice() {
 #ifdef VK_AMD_ANTI_LAG_EXTENSION_NAME
     vk::PhysicalDeviceAntiLagFeaturesAMD anti_lag{.antiLag = true};
 #endif
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    vk::PhysicalDeviceFaultFeaturesEXT device_fault_features{.deviceFault = true};
+#endif
 
     vk::DeviceCreateInfo create_info{
         .queueCreateInfoCount = u32(queues.size()),
@@ -534,6 +545,9 @@ void Instance::CreateDevice() {
 #endif
 #ifdef VK_AMD_ANTI_LAG_EXTENSION_NAME
     link_if(ext.amd_anti_lag, anti_lag);
+#endif
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    link_if(ext.device_fault, device_fault_features);
 #endif
 
     // DLSS (optional bridge library) needs its own device extensions on NVIDIA GPUs.
@@ -620,6 +634,11 @@ void Instance::CreateDevice() {
     require(ext.amd_anti_lag,
             reinterpret_cast<const void*>(dispatch.vkAntiLagUpdateAMD),
             VK_AMD_ANTI_LAG_EXTENSION_NAME);
+#endif
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    require(ext.device_fault,
+            reinterpret_cast<const void*>(dispatch.vkGetDeviceFaultInfoEXT),
+            VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 #endif
     ASSERT_MSG(dispatch.vkCmdPushDescriptorSetKHR,
                "the driver does not resolve vkCmdPushDescriptorSetKHR (VK_KHR_push_descriptor)");

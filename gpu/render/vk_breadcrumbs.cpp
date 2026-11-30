@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "render/vk_breadcrumbs.h"
@@ -42,6 +43,7 @@ std::array<Stream, MaxStreams> streams;
 std::atomic<u32> num_streams{0};
 bool enabled = false;
 std::once_flag init_once;
+std::atomic<VkDevice> fault_device{VK_NULL_HANDLE};
 vk::Buffer marker_buffer{};
 VmaAllocation marker_allocation{};
 volatile u32* markers = nullptr;
@@ -240,6 +242,11 @@ void DumpPrograms(const Stream& stream, u64 id) {
 } // Anonymous namespace
 
 u32 NewStream(const Instance& instance, const char* name) {
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    if (instance.IsDeviceFaultSupported()) {
+        fault_device.store(static_cast<VkDevice>(instance.GetDevice()), std::memory_order_release);
+    }
+#endif
     std::call_once(init_once, [&] { Init(instance); });
     const u32 index = num_streams.fetch_add(1, std::memory_order_relaxed);
     if (index >= MaxStreams) {
@@ -291,12 +298,97 @@ void CopyArgs(vk::CommandBuffer cmdbuf, vk::Buffer source, u64 offset, u32 slot)
 
 namespace {
 void Report(const char* title, const char* where);
+
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+const char* FaultAddressTypeName(VkDeviceFaultAddressTypeEXT type) noexcept {
+    switch (type) {
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT:
+        return "none";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT:
+        return "read_invalid";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT:
+        return "write_invalid";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT:
+        return "execute_invalid";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT:
+        return "ip_unknown";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT:
+        return "ip_invalid";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT:
+        return "ip_fault";
+    default:
+        return "unknown";
+    }
 }
+#endif
+
+void ReportDeviceFault(const char* where) {
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    const VkDevice dev = fault_device.load(std::memory_order_acquire);
+    const auto fn = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT;
+    if (!dev || !fn) {
+        return;
+    }
+    VkDeviceFaultCountsEXT counts{};
+    counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+    VkResult res = fn(dev, &counts, nullptr);
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        std::printf("GPU device fault (%s): vkGetDeviceFaultInfoEXT count query returned %d\n",
+                    where ? where : "?", static_cast<int>(res));
+        std::fflush(stdout);
+        return;
+    }
+    const u32 addr_count = std::min<u32>(counts.addressInfoCount, 32u);
+    const u32 vendor_count = std::min<u32>(counts.vendorInfoCount, 32u);
+    counts.addressInfoCount = addr_count;
+    counts.vendorInfoCount = vendor_count;
+    counts.vendorBinarySize = 0;
+    std::vector<VkDeviceFaultAddressInfoEXT> addrs(addr_count);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendors(vendor_count);
+    VkDeviceFaultInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+    info.pAddressInfos = addr_count ? addrs.data() : nullptr;
+    info.pVendorInfos = vendor_count ? vendors.data() : nullptr;
+    res = fn(dev, &counts, &info);
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        std::printf("GPU device fault (%s): vkGetDeviceFaultInfoEXT query returned %d\n",
+                    where ? where : "?", static_cast<int>(res));
+        std::fflush(stdout);
+        return;
+    }
+    info.description[VK_MAX_DESCRIPTION_SIZE - 1] = '\0';
+    std::printf("GPU device fault (%s): %s (addresses=%u, vendor=%u)\n", where ? where : "?",
+                info.description[0] ? info.description : "<none>", counts.addressInfoCount,
+                counts.vendorInfoCount);
+    for (u32 i = 0; i < counts.addressInfoCount; ++i) {
+        const auto& a = addrs[i];
+        std::printf("  fault addr[%u]: type=%s va=%#llx precision=%#llx\n", i,
+                    FaultAddressTypeName(a.addressType),
+                    static_cast<unsigned long long>(a.reportedAddress),
+                    static_cast<unsigned long long>(a.addressPrecision));
+    }
+    for (u32 i = 0; i < counts.vendorInfoCount; ++i) {
+        auto v = vendors[i];
+        v.description[VK_MAX_DESCRIPTION_SIZE - 1] = '\0';
+        std::printf("  fault vendor[%u]: code=%#llx data=%#llx desc=%s\n", i,
+                    static_cast<unsigned long long>(v.vendorFaultCode),
+                    static_cast<unsigned long long>(v.vendorFaultData),
+                    v.description[0] ? v.description : "<none>");
+    }
+    std::fflush(stdout);
+#else
+    (void)where;
+#endif
+}
+} // namespace
 
 void ReportDeviceLost(const char* where) {
     static std::atomic_flag reported = ATOMIC_FLAG_INIT;
-    if (enabled && !reported.test_and_set()) {
-        Report("at device lost", where);
+    if (!reported.test_and_set()) {
+        ReportDeviceFault(where);
+        if (enabled) {
+            Report("at device lost", where);
+        }
     }
 }
 

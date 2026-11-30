@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Exercises the production target/resolve path on Vulkan (Lavapipe works, no game/window).
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include "common/slot_vector.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -495,14 +497,15 @@ int main() {
         std::puts("DirectTargets persistent UID + lazy auto-reg + stack-temp guard PASS");
     }
 
-    // ConstantRing starvation/livelock regression tests (FlushIfTickAdvanced, same-end Stamp,
-    // and >1024 tiny menu ticks overflowing the stamp queue prior to first wrap).
+    // ConstantRing starvation/livelock, MemoGuardBytes safety & concurrent SPSC stress tests
+    // (FlushIfTickAdvanced, same-end Stamp, >2048 tiny menu ticks, memo-wrap guard, and 2-thread
+    // concurrent Allocate/Retire vs Stamp/Publish across >4 full ring wraps).
     {
         ConstantRing ring(instance, scheduler);
         constexpr u64 kChunk = 1ull << 20;
-        const u64 chunks_per_ring = ConstantRing::Capacity / kChunk;
+        const u64 chunks_per_ring = ConstantRing::EffectiveCapacity / kChunk;
 
-        // 1) Fill entire ring in one tick -> Allocate fails -> Finish advances tick ->
+        // 1) Fill effective ring capacity in one tick -> Allocate fails -> Finish advances tick ->
         // FlushIfTickAdvanced() must publish pending_end and unblock allocation immediately.
         for (u64 i = 0; i < chunks_per_ring; ++i) {
             assert(ring.Allocate(kChunk, 256).has_value());
@@ -522,9 +525,9 @@ int main() {
         ring.Stamp(full_pos);
         assert(ring.Allocate(kChunk, 256).has_value());
 
-        // 3) Simulate 1,500 tiny menu submissions (>1,024 stamps queue) before wrapping, then
-        // verify full ring capacity retires cleanly via proactive drain + latest seqlock.
-        for (int f = 0; f < 1500; ++f) {
+        // 3) Simulate 2,500 tiny menu submissions (>2,048 stamps queue) before wrapping, then
+        // verify full effective capacity retires cleanly via proactive consumer drain + seqlock.
+        for (int f = 0; f < 2500; ++f) {
             assert(ring.Allocate(1024, 256).has_value());
             ring.Stamp(ring.Position());
             scheduler.Flush();
@@ -532,9 +535,9 @@ int main() {
         }
         scheduler.Finish();
         ring.FlushIfTickAdvanced();
-        // Starting from non-zero offset (1500 KiB), one 1 MiB wrap-tail gap (<1 MiB) is skipped,
-        // so chunks_per_ring - 1 (31 MiB) must fit and the next 1 MiB chunk must be refused
-        // until stamped and retired.
+        // Starting from a non-zero physical offset, at most one 1 MiB wrap-tail gap (<1 MiB) is
+        // skipped, so `chunks_per_ring - 1` chunks must fit and the next must be refused until
+        // stamped and retired.
         for (u64 i = 0; i < chunks_per_ring - 1; ++i) {
             assert(ring.Allocate(kChunk, 256).has_value());
         }
@@ -543,7 +546,90 @@ int main() {
         scheduler.Finish();
         ring.FlushIfTickAdvanced();
         assert(ring.Allocate(kChunk, 256).has_value());
-        std::puts("ConstantRing starvation/livelock + 1500-tick stamp-overflow recovery PASS");
+
+        // 4) MemoGuardBytes wrap-safety invariant: even after T0 (offset 0, 256B) retires,
+        // `Allocate` must refuse to enter the final `MemoGuardBytes` zone until later ticks past
+        // the guard distance have also retired.
+        {
+            ConstantRing guard_ring(instance, scheduler);
+            const auto off0 = guard_ring.Allocate(256, 256);
+            assert(off0.has_value() && *off0 == 0ull);
+            guard_ring.Stamp(guard_ring.Position());
+            scheduler.Finish();
+            guard_ring.FlushIfTickAdvanced();
+            // Fill up to EffectiveCapacity + 256 (T0 retired 256, later ticks NOT retired).
+            u64 filled = 256;
+            while (filled + 256 <= ConstantRing::EffectiveCapacity + 256) {
+                assert(guard_ring.Allocate(256, 256).has_value());
+                filled += 256;
+            }
+            assert(guard_ring.Retired() == 256ull);
+            assert(!guard_ring.Allocate(256, 256).has_value());
+            guard_ring.Stamp(guard_ring.Position());
+            scheduler.Finish();
+            guard_ring.FlushIfTickAdvanced();
+            assert(guard_ring.Allocate(256, 256).has_value());
+        }
+
+        // 5) Multi-threaded SPSC stress test: Producer thread concurrently runs Stamp/Flush while
+        // Consumer thread runs Allocate/HasFreeSpace/Retire across >4 full 32 MiB wraps.
+        {
+            ConstantRing spsc_ring(instance, scheduler);
+            std::atomic<u64> latest_pos{0};
+            std::atomic<bool> done{false};
+            std::thread producer([&] {
+                u64 last_stamped = 0;
+                u32 flushes = 0;
+                while (true) {
+                    const u64 p = latest_pos.load(std::memory_order_acquire);
+                    if (p > last_stamped) {
+                        spsc_ring.Stamp(p);
+                        last_stamped = p;
+                        if ((++flushes & 7u) == 0u) {
+                            scheduler.Flush();
+                            spsc_ring.FlushIfTickAdvanced();
+                        }
+                    } else if (done.load(std::memory_order_acquire)) {
+                        spsc_ring.Stamp(last_stamped);
+                        scheduler.Finish();
+                        spsc_ring.FlushIfTickAdvanced();
+                        break;
+                    } else {
+                        scheduler.Flush();
+                        spsc_ring.FlushIfTickAdvanced();
+                        std::this_thread::yield();
+                    }
+                }
+            });
+
+            constexpr u64 kAllocSz = 4096ull;
+            const u64 target_bytes = ConstantRing::Capacity * 4ull + (1ull << 20);
+            u64 prev_retired = 0;
+            u64 alloc_count = 0;
+            while (spsc_ring.Position() < target_bytes) {
+                if ((alloc_count & 63u) == 0u) {
+                    (void)spsc_ring.HasFreeSpace(kAllocSz, 256u);
+                }
+                const auto off = spsc_ring.Allocate(kAllocSz, 256u);
+                if (!off) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                assert(*off + kAllocSz <= ConstantRing::Capacity);
+                const u64 pos = spsc_ring.Position();
+                const u64 ret = spsc_ring.Retired();
+                assert(ret >= prev_retired);
+                assert(ret <= pos);
+                assert(pos - ret <= ConstantRing::Capacity);
+                prev_retired = ret;
+                latest_pos.store(pos, std::memory_order_release);
+                ++alloc_count;
+            }
+            done.store(true, std::memory_order_release);
+            producer.join();
+            assert(spsc_ring.Position() >= target_bytes);
+        }
+        std::puts("ConstantRing starvation/livelock + MemoGuard + MT-SPSC 4-wrap stress PASS");
     }
 
     // Stage 2A DirectPso: exhaustive 16x64x16x64 (1,048,576-pair) sampled-image format-class

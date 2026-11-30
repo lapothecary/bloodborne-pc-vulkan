@@ -190,7 +190,7 @@ void Rasterizer::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexc
         object_vel_culler->NoteStageACpuCopyBatch(raw_regions, count);
     }
     if (vfx_ui_batcher) {
-        vfx_ui_batcher->NoteStageACpuCopyBatch(raw_regions, count);
+        vfx_ui_batcher->NoteStageACpuCopyBatch(raw_regions, count, liverpool->graphics_subm_seq);
     }
     NoteOccCullStageACpuCopyBatch(raw_regions, count);
 }
@@ -765,7 +765,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 u32 offset = 0;
                 u64 hash = 0;
                 u64 frame = ~0ull;
-                u64 ring_pos = 0;
+                u64 start_pos = 0;
             };
             static constexpr size_t kRingMemoSize = 4096;
             using RingMemoArray = std::array<RingMemo, kRingMemoSize>;
@@ -783,7 +783,8 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             auto& memo = tls_ring_memo[slot];
             const u64 cur_pos = constant_ring->Position();
             if (memo.frame == cur_frame && memo.addr == address && memo.size == size &&
-                memo.hash == h && cur_pos - memo.ring_pos < (24ull << 20)) {
+                memo.hash == h && cur_pos >= memo.start_pos &&
+                (cur_pos - memo.start_pos) < ConstantRing::MemoGuardBytes) {
                 out.push_back({index, static_cast<u32>(size), memo.offset, address, 0, 0});
                 return true;
             }
@@ -799,7 +800,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             memo.offset = static_cast<u32>(*offset);
             memo.hash = h;
             memo.frame = cur_frame;
-            memo.ring_pos = constant_ring->Position();
+            memo.start_pos = constant_ring->Position() - size;
             out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
             return true;
         }
@@ -3165,10 +3166,9 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
         VAddr key_addr = 0;
         u32 size = 0;
         u32 offset = 0;
-        u64 hash_or_subm = 0;
-        u64 frame_or_stamp = ~0ull;
-        u64 ring_pos = 0;
-        bool is_cue = false;
+        u64 hash = 0;
+        u64 frame = ~0ull;
+        u64 start_pos = 0;
     };
     static constexpr size_t kResolveMemoSize = 4096;
     using ResolveMemoArray = std::array<ResolveRingMemo, kResolveMemoSize>;
@@ -3178,65 +3178,13 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
     }
     auto& tls_memo = *tls_resolve_memo_ptr;
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
-    const u64 max_memo_age = std::min<u64>(24ull << 20, ConstantRing::Capacity / 2);
+    const u64 max_memo_age = ConstantRing::MemoGuardBytes;
     VAddr cue_base = 0;
     VAddr cue_end = 0;
     VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
-    const auto copy_cue_memoized = [&](VAddr key_addr, u64 size, u32 subm_seq32,
-                                       RingBinding& binding, bool& used_ring_out) {
-        if (!precise_readbacks && size >= 16 && size <= 4096) {
-            const u64 cue_stamp = VideoCore::DirectBuffers::ComputeTransientCueStampFast(
-                key_addr, size, cue_base, cue_end);
-            if (cue_stamp != 0u) [[likely]] {
-                const size_t slot =
-                    ((key_addr >> 5) ^ (size << 3) ^ (key_addr >> 16)) & (kResolveMemoSize - 1);
-                auto& memo = tls_memo[slot];
-                const u64 cur_pos = ring.Position();
-                if (memo.is_cue && memo.hash_or_subm == u64(subm_seq32) &&
-                    memo.key_addr == key_addr && memo.size == size &&
-                    memo.frame_or_stamp == cue_stamp && cur_pos - memo.ring_pos < max_memo_age) {
-                    binding.offset = memo.offset;
-                    binding.ring = 1 + worker;
-                    used_ring_out = true;
-                    return true;
-                }
-                const auto offset = ring.Allocate(size, alignment);
-                if (!offset) {
-                    if (BbCp::Diagnostics::DcbStatsEnabled()) [[unlikely]] {
-                        BbCp::Diagnostics::NoteStageBBufAudit(8u, size);
-                    }
-                    binding.offset = RingNotCopied;
-                    return false;
-                }
-                std::memcpy(ring.Data(*offset), reinterpret_cast<const void*>(key_addr), size);
-                ring.Flush(*offset, size);
-                memo.key_addr = key_addr;
-                memo.size = static_cast<u32>(size);
-                memo.offset = static_cast<u32>(*offset);
-                memo.hash_or_subm = u64(subm_seq32);
-                memo.frame_or_stamp = cue_stamp;
-                memo.ring_pos = ring.Position();
-                memo.is_cue = true;
-                binding.offset = *offset;
-                binding.ring = 1 + worker;
-                used_ring_out = true;
-                return true;
-            }
-        }
-        if (const auto offset = ring.Allocate(size, alignment)) {
-            std::memcpy(ring.Data(*offset), reinterpret_cast<const void*>(key_addr), size);
-            ring.Flush(*offset, size);
-            binding.offset = *offset;
-            binding.ring = 1 + worker;
-            used_ring_out = true;
-            return true;
-        }
-        if (BbCp::Diagnostics::DcbStatsEnabled()) [[unlikely]] {
-            BbCp::Diagnostics::NoteStageBBufAudit(8u, size);
-        }
-        binding.offset = RingNotCopied;
-        return false;
-    };
+    // Content-exact `XXH3_64bits` memo bounded strictly by `ConstantRing::MemoGuardBytes` so
+    // neither async `cueHeap` suballoc reuse nor cross-submission ring wrap can ever serve stale
+    // or overwritten CB bytes.
     const auto copy_memoized = [&](VAddr key_addr, const void* src_ptr, u64 size,
                                    RingBinding& binding, bool& used_ring_out) {
         if (!precise_readbacks && size >= 16 && size <= 4096) {
@@ -3245,9 +3193,9 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                 ((key_addr >> 5) ^ (size << 3) ^ (key_addr >> 16)) & (kResolveMemoSize - 1);
             auto& memo = tls_memo[slot];
             const u64 cur_pos = ring.Position();
-            if (!memo.is_cue && memo.frame_or_stamp == cur_frame && memo.key_addr == key_addr &&
-                memo.size == size && memo.hash_or_subm == h &&
-                cur_pos - memo.ring_pos < max_memo_age) {
+            if (memo.frame == cur_frame && memo.key_addr == key_addr && memo.size == size &&
+                memo.hash == h && cur_pos >= memo.start_pos &&
+                (cur_pos - memo.start_pos) < max_memo_age) {
                 binding.offset = memo.offset;
                 binding.ring = 1 + worker;
                 used_ring_out = true;
@@ -3266,10 +3214,9 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
             memo.key_addr = key_addr;
             memo.size = static_cast<u32>(size);
             memo.offset = static_cast<u32>(*offset);
-            memo.hash_or_subm = h;
-            memo.frame_or_stamp = cur_frame;
-            memo.ring_pos = ring.Position();
-            memo.is_cue = false;
+            memo.hash = h;
+            memo.frame = cur_frame;
+            memo.start_pos = ring.Position() - size;
             binding.offset = *offset;
             binding.ring = 1 + worker;
             used_ring_out = true;
@@ -3329,7 +3276,8 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                     bool copied_ok = false;
                     if (fast_cue_resolve && !cue_gpu_modified && !cue_has_const_ram &&
                         address >= cue_base && address < cue_end && (cue_end - address) >= sz) {
-                        copied_ok = copy_cue_memoized(address, sz, npkt.subm_seq32, tmp, used_ring);
+                        copied_ok = copy_memoized(address, reinterpret_cast<const void*>(address),
+                                                  sz, tmp, used_ring);
                     } else {
                         static const bool n1_native_buf =
                             gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);

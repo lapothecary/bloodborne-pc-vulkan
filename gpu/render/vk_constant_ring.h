@@ -7,9 +7,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <optional>
 
 #include "common/assert.h"
@@ -30,6 +32,12 @@ public:
         return std::bit_ceil(raw);
     }();
     static inline const u64 CapacityMask = Capacity - 1ull;
+    /// Maximum monotonic distance from an allocation's `start_pos` across which ring memo tables
+    /// may reuse an existing ring offset. Keeping `EffectiveCapacity = Capacity - MemoGuardBytes`
+    /// mathematically guarantees no physical byte can be overwritten while any later tick that
+    /// memo-reused it is still in flight on the FIFO graphics queue.
+    static inline const u64 MemoGuardBytes = std::min<u64>(4ull << 20, Capacity / 4ull);
+    static inline const u64 EffectiveCapacity = Capacity - MemoGuardBytes;
 
     ConstantRing(const Instance& instance, Scheduler& scheduler_)
         : scheduler{scheduler_},
@@ -41,18 +49,32 @@ public:
         return buffer.Handle();
     }
 
-    /// Stage A: `size` bytes at `alignment`; returns the ring offset, or nullopt when the ring is
-    /// still in use by the GPU (the caller leaves the binding to stage B).
+    /// Stage A / Resolve consumer: `size` bytes at `alignment`; returns the ring offset, or
+    /// nullopt when the ring is still in use by the GPU (the caller leaves the binding to stage B).
     [[gnu::always_inline]] std::optional<u64> Allocate(u64 size, u64 alignment) noexcept {
+        if (size > EffectiveCapacity) [[unlikely]] {
+            return std::nullopt;
+        }
+        // Proactively drain `stamps` strictly on the consumer thread every 32 allocations so
+        // tiny high-FPS menu submissions never overflow the stamp queue without bouncing the
+        // producer's `stamps_head` cache line on every CB allocation.
+        if ((retire_probe++ & 31u) == 0u) [[unlikely]] {
+            if (stamps_head.load(std::memory_order_relaxed) -
+                    stamps_tail.load(std::memory_order_relaxed) >=
+                (kStampsCap / 2u)) [[unlikely]] {
+                Retire();
+            }
+        }
         u64 at = (position + alignment - 1ull) & ~(alignment - 1ull);
         u64 off = at & CapacityMask;
         if (off + size > Capacity) [[unlikely]] {
             at += Capacity - off; // wrap to the ring start
             off = 0ull;
         }
-        if (at + size > Capacity && (at + size - Capacity) > retired) [[unlikely]] {
+        if (at + size > EffectiveCapacity && (at + size - EffectiveCapacity) > retired)
+            [[unlikely]] {
             Retire();
-            if (at + size > Capacity && (at + size - Capacity) > retired) {
+            if (at + size > EffectiveCapacity && (at + size - EffectiveCapacity) > retired) {
                 return std::nullopt;
             }
         }
@@ -60,16 +82,21 @@ public:
         return off;
     }
 
-    /// Stage A: checks whether `size` bytes at `alignment` fit without advancing `position`.
+    /// Stage A / Resolve consumer: checks whether `size` bytes at `alignment` fit without advancing
+    /// `position`.
     [[nodiscard]] bool HasFreeSpace(u64 size, u64 alignment = 256) noexcept {
+        if (size > EffectiveCapacity) [[unlikely]] {
+            return false;
+        }
         u64 at = (position + alignment - 1ull) & ~(alignment - 1ull);
         const u64 off = at & CapacityMask;
         if (off + size > Capacity) [[unlikely]] {
             at += Capacity - off;
         }
-        if (at + size > Capacity && (at + size - Capacity) > retired) [[unlikely]] {
+        if (at + size > EffectiveCapacity && (at + size - EffectiveCapacity) > retired)
+            [[unlikely]] {
             Retire();
-            if (at + size > Capacity && (at + size - Capacity) > retired) {
+            if (at + size > EffectiveCapacity && (at + size - EffectiveCapacity) > retired) {
                 return false;
             }
         }
@@ -87,20 +114,21 @@ public:
         }
     }
 
-    /// Stage A: the position the next packet's allocations end at.
+    /// Stage A / Resolve consumer: the position the next packet's allocations end at.
     [[nodiscard]] u64 Position() const noexcept {
         return position;
     }
 
-    /// Stage B, after recording a packet whose allocations end at `end`. Stamps of one
+    /// Stage A / Resolve consumer: highest monotonic byte position retired by the GPU.
+    [[nodiscard]] u64 Retired() const noexcept {
+        return retired;
+    }
+
+    /// Stage B producer, after recording a packet whose allocations end at `end`. Stamps of one
     /// submission tick are merged: only the last end per tick is published. Always flushes any
     /// older tick's pending end even when `end == pending_end` so a full ring can never starve.
+    /// Strictly SPSC producer-only: NEVER mutates `retired` or `stamps_tail`.
     void Stamp(u64 end) {
-        if (stamps_head.load(std::memory_order_relaxed) -
-                stamps_tail.load(std::memory_order_relaxed) >=
-            (stamps.size() / 2)) [[unlikely]] {
-            Retire();
-        }
         const u64 tick = scheduler.CurrentTick();
         if (tick != pending_tick && pending_end != last_published) {
             Publish(pending_end, pending_tick);
@@ -111,7 +139,7 @@ public:
         }
     }
 
-    /// Stage B: publish any pending end once `scheduler.CurrentTick()` has advanced past
+    /// Stage B producer: publish any pending end once `scheduler.CurrentTick()` has advanced past
     /// `pending_tick`, even when subsequent packets did not allocate from this ring.
     void FlushIfTickAdvanced() noexcept {
         if (pending_end == last_published) [[likely]] {
@@ -124,9 +152,13 @@ public:
     }
 
 private:
+    static constexpr size_t kStampsCap = 2048u;
+    static constexpr size_t kStampsMask = kStampsCap - 1u;
+
     void UpdateLatest(u64 end, u64 tick) noexcept {
         const u64 seq = latest_seq.load(std::memory_order_relaxed);
-        latest_seq.store(seq + 1, std::memory_order_release);
+        latest_seq.store(seq + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         latest_end.store(end, std::memory_order_relaxed);
         latest_tick.store(tick, std::memory_order_relaxed);
         latest_seq.store(seq + 2, std::memory_order_release);
@@ -155,20 +187,21 @@ private:
         last_published = end;
         UpdateLatest(end, tick);
         const u64 at = stamps_head.load(std::memory_order_relaxed);
-        if (at - stamps_tail.load(std::memory_order_acquire) >= stamps.size()) {
+        if (at - stamps_tail.load(std::memory_order_acquire) >= kStampsCap) {
             return; // full: latest_{end,tick} guarantees full retirement once tick finishes
         }
-        stamps[at % stamps.size()] = {end, tick};
+        stamps[at & kStampsMask] = {end, tick};
         stamps_head.store(at + 1, std::memory_order_release);
     }
 
+    /// Consumer-only: retires completed GPU submission ticks and advances `retired`.
     void Retire() {
         auto* semaphore = scheduler.GetWorkSemaphore();
         semaphore->Refresh();
         u64 at = stamps_tail.load(std::memory_order_relaxed);
         const u64 head = stamps_head.load(std::memory_order_acquire);
-        while (at < head && semaphore->IsFree(stamps[at % stamps.size()].tick)) {
-            const u64 stamp_end = stamps[at % stamps.size()].end;
+        while (at < head && semaphore->IsFree(stamps[at & kStampsMask].tick)) {
+            const u64 stamp_end = stamps[at & kStampsMask].end;
             if (stamp_end > retired) {
                 retired = stamp_end;
             }
@@ -190,13 +223,14 @@ private:
     };
     Scheduler& scheduler;
     VideoCore::Buffer buffer;
-    u64 position = 0;     ///< stage A
-    u64 retired = 0;      ///< stage A: the GPU is done with everything before this
-    u64 pending_end = 0, pending_tick = 0, last_published = 0; ///< stage B
-    std::array<StampEntry, 1024> stamps{};
-    alignas(64) std::atomic<u64> stamps_head{0}; ///< stage B writes
-    alignas(64) std::atomic<u64> stamps_tail{0}; ///< stage A reads
-    alignas(64) std::atomic<u64> latest_seq{0};  ///< stage B writes (seqlock for overflow recovery)
+    u64 position = 0;     ///< consumer thread only
+    u64 retired = 0;      ///< consumer thread only: the GPU is done with everything before this
+    u32 retire_probe = 0; ///< consumer thread only: periodic proactive stamp drain counter
+    u64 pending_end = 0, pending_tick = 0, last_published = 0; ///< producer thread only
+    std::array<StampEntry, kStampsCap> stamps{};
+    alignas(64) std::atomic<u64> stamps_head{0}; ///< producer writes, consumer reads
+    alignas(64) std::atomic<u64> stamps_tail{0}; ///< consumer writes, producer reads
+    alignas(64) std::atomic<u64> latest_seq{0};  ///< producer writes (seqlock for overflow recovery)
     std::atomic<u64> latest_end{0};
     std::atomic<u64> latest_tick{0};
 };

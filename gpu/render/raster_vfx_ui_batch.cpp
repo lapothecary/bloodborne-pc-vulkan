@@ -857,7 +857,8 @@ void VfxUiBatcher::WakeStagingShadow(u64 cur_frame) noexcept {
     last_shadow_active_frame = cur_frame;
 }
 
-void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexcept {
+void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count,
+                                          u64 subm_seq) noexcept {
     if (!shadow_awake || !raw_regions || count == 0u || count > 32u || !Enabled()) [[likely]] {
         return;
     }
@@ -867,6 +868,9 @@ void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noe
         WipeStagingShadow();
         return;
     }
+    VAddr cue_base = 0;
+    VAddr cue_end = 0;
+    VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
     for (u32 i = 0; i < count; ++i) {
         Rasterizer::DirectCopyRegion reg{};
         std::memcpy(&reg, raw_regions + i * 6u, sizeof(reg));
@@ -878,6 +882,8 @@ void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noe
             InvalidateCpuShadow(reg.dst_va, reg.byte_size);
             continue;
         }
+        const u64 src_cue_stamp = VideoCore::DirectBuffers::ComputeTransientCueStampFast(
+            reg.src_va, reg.byte_size, cue_base, cue_end);
         const u32 stamp = ++staging_clock;
         if (reg.byte_size <= kSmallStagingMaxBytes) {
             const u32 ce0 = CoarseEpochAt(reg.dst_va);
@@ -889,6 +895,8 @@ void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noe
                 if (s.byte_size == reg.byte_size && s.dst_va == reg.dst_va && s.coarse_e0 == ce0 &&
                     s.coarse_e1 == ce1) {
                     s.src_va = reg.src_va;
+                    s.recorded_subm_seq = subm_seq;
+                    s.src_cue_stamp = src_cue_stamp;
                     s.last_use = stamp;
                     updated_in_place = true;
                     break;
@@ -901,7 +909,8 @@ void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noe
             size_t victim = set_base;
             for (size_t w = 0; w < kCpuStagingWays; ++w) {
                 const auto& s = small_staging_map[set_base + w];
-                if (s.byte_size == 0u || s.dst_va == reg.dst_va) {
+                if (s.byte_size == 0u || s.dst_va == reg.dst_va ||
+                    s.recorded_subm_seq != subm_seq) {
                     victim = set_base + w;
                     break;
                 }
@@ -912,6 +921,8 @@ void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noe
             auto& slot = small_staging_map[victim];
             slot.dst_va = reg.dst_va;
             slot.src_va = reg.src_va;
+            slot.recorded_subm_seq = subm_seq;
+            slot.src_cue_stamp = src_cue_stamp;
             slot.byte_size = reg.byte_size;
             slot.last_use = stamp;
             slot.coarse_e0 = ce0;
@@ -923,6 +934,8 @@ void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noe
                 for (auto& s : large_staging) {
                     if (s.byte_size == reg.byte_size && s.dst_va == reg.dst_va) {
                         s.src_va = reg.src_va;
+                        s.recorded_subm_seq = subm_seq;
+                        s.src_cue_stamp = src_cue_stamp;
                         s.last_use = stamp;
                         updated_in_place = true;
                         break;
@@ -935,7 +948,8 @@ void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noe
             InvalidateCpuShadow(reg.dst_va, reg.byte_size);
             size_t victim = 0u;
             for (size_t s = 0; s < large_staging.size(); ++s) {
-                if (large_staging[s].byte_size == 0u || large_staging[s].dst_va == reg.dst_va) {
+                if (large_staging[s].byte_size == 0u || large_staging[s].dst_va == reg.dst_va ||
+                    large_staging[s].recorded_subm_seq != subm_seq) {
                     victim = s;
                     break;
                 }
@@ -946,6 +960,8 @@ void VfxUiBatcher::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noe
             auto& slot = large_staging[victim];
             slot.dst_va = reg.dst_va;
             slot.src_va = reg.src_va;
+            slot.recorded_subm_seq = subm_seq;
+            slot.src_cue_stamp = src_cue_stamp;
             slot.byte_size = reg.byte_size;
             slot.last_use = stamp;
             RecomputeLargeStagingBounds();
@@ -998,13 +1014,18 @@ void VfxUiBatcher::InvalidateCpuShadow(VAddr addr, u64 size) noexcept {
     }
 
     // 2. Tight-bounded `32`-slot check for `> 4 KiB` dynamic VB/IB rings (shrinks bounds on clear):
-    if (large_active_count != 0u && addr < large_max_va && end > large_min_va) {
+    if (large_active_count != 0u) {
         bool cleared_any = false;
+        const bool overlaps_dst_bounds = (addr < large_max_va && end > large_min_va);
         for (auto& slot : large_staging) {
             if (slot.byte_size == 0u) {
                 continue;
             }
-            if (addr < (slot.dst_va + slot.byte_size) && slot.dst_va < end) {
+            const bool dst_hit =
+                overlaps_dst_bounds && addr < (slot.dst_va + slot.byte_size) && slot.dst_va < end;
+            const bool src_hit =
+                slot.src_va != 0u && addr < (slot.src_va + slot.byte_size) && slot.src_va < end;
+            if (dst_hit || src_hit) {
                 slot = CpuStagingSlot{};
                 cleared_any = true;
             }
@@ -1043,12 +1064,20 @@ const u8* VfxUiBatcher::ResolveCpuReadableRange(Rasterizer& rasterizer, VAddr ad
 
     // Dynamic native-owned `GXGnmBuffer`: consult Stage-A `CopyBufferBatch` staging shadow (or
     // wake the shadow cleanly if it was asleep so subsequent draws have fresh staging).
+    // Transient `src_va` pointers (`cueHeap` / `auxCpuRing`) are strictly valid only within the
+    // exact submission (`recorded_subm_seq == cur_subm_seq`) and while their `cueHeap` granule
+    // stamp is unchanged; older persistent buffers cleanly fall back to `NativeStream` VRAM bind.
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
     if (!shadow_awake || cur_frame > last_shadow_active_frame + kShadowSleepFrames) {
         WakeStagingShadow(cur_frame);
         return nullptr;
     }
     last_shadow_active_frame = cur_frame;
+
+    const u64 cur_subm_seq = rasterizer.liverpool->graphics_subm_seq;
+    VAddr cue_base = 0;
+    VAddr cue_end = 0;
+    VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
 
     u32 best_use = 0u;
     const u8* best_ptr = nullptr;
@@ -1061,7 +1090,14 @@ const u8* VfxUiBatcher::ResolveCpuReadableRange(Rasterizer& rasterizer, VAddr ad
             const size_t set_base = SmallStagingSet(page - step) * kCpuStagingWays;
             for (size_t w = 0; w < kCpuStagingWays; ++w) {
                 auto& slot = small_staging_map[set_base + w];
-                if (slot.byte_size == 0u || addr < slot.dst_va) {
+                if (slot.byte_size == 0u) {
+                    continue;
+                }
+                if (slot.recorded_subm_seq != cur_subm_seq) {
+                    slot.byte_size = 0u;
+                    continue;
+                }
+                if (addr < slot.dst_va) {
                     continue;
                 }
                 const u64 sub_off = addr - slot.dst_va;
@@ -1069,7 +1105,15 @@ const u8* VfxUiBatcher::ResolveCpuReadableRange(Rasterizer& rasterizer, VAddr ad
                     continue;
                 }
                 if (slot.coarse_e0 != CoarseEpochAt(slot.dst_va) ||
-                    slot.coarse_e1 != CoarseEpochAt(slot.dst_va + slot.byte_size - 1u)) [[unlikely]] {
+                    slot.coarse_e1 != CoarseEpochAt(slot.dst_va + slot.byte_size - 1u))
+                    [[unlikely]] {
+                    slot.byte_size = 0u;
+                    continue;
+                }
+                if (slot.src_cue_stamp != 0u &&
+                    VideoCore::DirectBuffers::ComputeTransientCueStampFast(
+                        slot.src_va, slot.byte_size, cue_base, cue_end) != slot.src_cue_stamp)
+                    [[unlikely]] {
                     slot.byte_size = 0u;
                     continue;
                 }
@@ -1085,19 +1129,41 @@ const u8* VfxUiBatcher::ResolveCpuReadableRange(Rasterizer& rasterizer, VAddr ad
     }
     if (large_active_count != 0u && addr >= large_min_va && addr < large_max_va &&
         byte_size <= (large_max_va - addr)) {
-        for (const auto& slot : large_staging) {
-            if (slot.byte_size == 0u || addr < slot.dst_va) {
+        bool expired_large = false;
+        for (auto& slot : large_staging) {
+            if (slot.byte_size == 0u) {
+                continue;
+            }
+            if (slot.recorded_subm_seq != cur_subm_seq) {
+                slot = CpuStagingSlot{};
+                expired_large = true;
+                continue;
+            }
+            if (addr < slot.dst_va) {
                 continue;
             }
             const u64 sub_off = addr - slot.dst_va;
-            if (sub_off < slot.byte_size && byte_size <= (slot.byte_size - sub_off) &&
-                slot.last_use >= best_use) {
+            if (sub_off >= slot.byte_size || byte_size > (slot.byte_size - sub_off)) {
+                continue;
+            }
+            if (slot.src_cue_stamp != 0u &&
+                VideoCore::DirectBuffers::ComputeTransientCueStampFast(
+                    slot.src_va, slot.byte_size, cue_base, cue_end) != slot.src_cue_stamp)
+                [[unlikely]] {
+                slot = CpuStagingSlot{};
+                expired_large = true;
+                continue;
+            }
+            if (slot.last_use >= best_use) {
                 const VAddr src = slot.src_va + sub_off;
                 if (IsReadableCpuSourceRange(src, byte_size)) {
                     best_use = slot.last_use;
                     best_ptr = reinterpret_cast<const u8*>(src);
                 }
             }
+        }
+        if (expired_large) {
+            RecomputeLargeStagingBounds();
         }
     }
     return best_ptr;
@@ -2247,71 +2313,76 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
     const u64 cb_align = std::max<u64>(rasterizer.instance.StorageMinAlignment(),
                                        rasterizer.instance.UniformMinAlignment());
 
-    // 1. Allocate all vertex attribute streams in ConstantRing:
+    // 1+2. Allocate all vertex attribute streams & stage CBs in ConstantRing.
+    // Never silently drop batched UI/VFX draws if the ring is momentarily full: drain & wait for
+    // the GPU to retire older ticks (`flushing == true` prevents recursion) and retry cleanly.
     std::array<Gcn::Buffer, kMaxAttrs> vsharps_ovr{};
-    bool alloc_ok = true;
-    for (u32 a = 0; a < open.num_attrs; ++a) {
-        auto& stream = open.attrs[a];
-        const u64 vb_bytes = stream.bytes.size();
-        const auto vb_off = rasterizer.constant_ring->Allocate(vb_bytes, 16u);
-        if (!vb_off) {
-            alloc_ok = false;
-            break;
-        }
-        std::memcpy(rasterizer.constant_ring->Data(*vb_off), stream.bytes.data(), vb_bytes);
-        rasterizer.constant_ring->Flush(*vb_off, vb_bytes);
-        Gcn::Buffer vs_desc = stream.out_vsharp;
-        vs_desc.base_address = kConstRingVertexBase + *vb_off;
-        vs_desc.num_records = open.num_verts;
-        vsharps_ovr[a] = vs_desc;
-    }
-
-    // 2. Allocate all non-special stage CBs in ConstantRing:
     std::array<std::array<Rasterizer::RingBinding, Shader::NUM_BUFFERS>, Shader::MaxStageTypes>
         stage_rings{};
     std::array<BatchedLightStageOverride, Shader::MaxStageTypes> stage_ovrs{};
-    for (u32 s = 0; alloc_ok && s < open.num_stages; ++s) {
-        const auto& st = open.stages[s];
-        for (u32 b = 0; b < st.num_bufs; ++b) {
-            const u8* cb_src = nullptr;
-            u64 cb_bytes = 0u;
-            if (s == open.vs_slot && b == 0u && open.mode == Mode::Scaleform2404) {
-                cb_src = reinterpret_cast<const u8*>(open.sf2404_cb_dwords.data());
-                cb_bytes = open.sf2404_cb_dwords.size() * sizeof(u32);
-            } else {
-                cb_src = st.bufs[b].bytes.data();
-                cb_bytes = st.bufs[b].bytes.size();
+    const auto allocate_batch = [&]() -> bool {
+        for (u32 a = 0; a < open.num_attrs; ++a) {
+            auto& stream = open.attrs[a];
+            const u64 vb_bytes = stream.bytes.size();
+            const auto vb_off = rasterizer.constant_ring->Allocate(vb_bytes, 16u);
+            if (!vb_off) {
+                return false;
             }
-            const u64 alloc_bytes = std::max<u64>(Common::AlignUp(cb_bytes, 16ULL), 16ULL);
-            const auto cb_off = rasterizer.constant_ring->Allocate(alloc_bytes, cb_align);
-            if (!cb_off) {
-                alloc_ok = false;
-                break;
+            std::memcpy(rasterizer.constant_ring->Data(*vb_off), stream.bytes.data(), vb_bytes);
+            rasterizer.constant_ring->Flush(*vb_off, vb_bytes);
+            Gcn::Buffer vs_desc = stream.out_vsharp;
+            vs_desc.base_address = kConstRingVertexBase + *vb_off;
+            vs_desc.num_records = open.num_verts;
+            vsharps_ovr[a] = vs_desc;
+        }
+        for (u32 s = 0; s < open.num_stages; ++s) {
+            const auto& st = open.stages[s];
+            for (u32 b = 0; b < st.num_bufs; ++b) {
+                const u8* cb_src = nullptr;
+                u64 cb_bytes = 0u;
+                if (s == open.vs_slot && b == 0u && open.mode == Mode::Scaleform2404) {
+                    cb_src = reinterpret_cast<const u8*>(open.sf2404_cb_dwords.data());
+                    cb_bytes = open.sf2404_cb_dwords.size() * sizeof(u32);
+                } else {
+                    cb_src = st.bufs[b].bytes.data();
+                    cb_bytes = st.bufs[b].bytes.size();
+                }
+                const u64 alloc_bytes = std::max<u64>(Common::AlignUp(cb_bytes, 16ULL), 16ULL);
+                const auto cb_off = rasterizer.constant_ring->Allocate(alloc_bytes, cb_align);
+                if (!cb_off) {
+                    return false;
+                }
+                u8* dst = rasterizer.constant_ring->Data(*cb_off);
+                if (cb_bytes > 0u) {
+                    std::memcpy(dst, cb_src, cb_bytes);
+                }
+                if (alloc_bytes > cb_bytes) {
+                    std::memset(dst + cb_bytes, 0, alloc_bytes - cb_bytes);
+                }
+                rasterizer.constant_ring->Flush(*cb_off, alloc_bytes);
+                stage_rings[s][b] = Rasterizer::RingBinding{
+                    .index = st.bufs[b].sharp_idx,
+                    .size = static_cast<u32>(alloc_bytes),
+                    .offset = *cb_off,
+                    .address = 0u,
+                    .ring = 0u,
+                    .always_note = 0u,
+                };
             }
-            u8* dst = rasterizer.constant_ring->Data(*cb_off);
-            if (cb_bytes > 0u) {
-                std::memcpy(dst, cb_src, cb_bytes);
-            }
-            if (alloc_bytes > cb_bytes) {
-                std::memset(dst + cb_bytes, 0, alloc_bytes - cb_bytes);
-            }
-            rasterizer.constant_ring->Flush(*cb_off, alloc_bytes);
-            stage_rings[s][b] = Rasterizer::RingBinding{
-                .index = st.bufs[b].sharp_idx,
-                .size = static_cast<u32>(alloc_bytes),
-                .offset = *cb_off,
-                .address = 0u,
-                .ring = 0u,
-                .always_note = 0u,
+            stage_ovrs[s] = BatchedLightStageOverride{
+                .pgm_base = st.pgm_base,
+                .user_data = st.user_data,
+                .flattened_ud_buf = st.flattened_ud_buf,
+                .ring_bindings =
+                    std::span<const Rasterizer::RingBinding>{stage_rings[s].data(), st.num_bufs},
             };
         }
-        stage_ovrs[s] = BatchedLightStageOverride{
-            .pgm_base = st.pgm_base,
-            .user_data = st.user_data,
-            .flattened_ud_buf = st.flattened_ud_buf,
-            .ring_bindings =
-                std::span<const Rasterizer::RingBinding>{stage_rings[s].data(), st.num_bufs},
-        };
+        return true;
+    };
+    bool alloc_ok = allocate_batch();
+    if (!alloc_ok) [[unlikely]] {
+        rasterizer.Finish();
+        alloc_ok = allocate_batch();
     }
 
     if (alloc_ok) {

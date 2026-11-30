@@ -72,8 +72,8 @@ public:
 
     /// Records `kCopyFlagKnownCpuSource` buffer copies of ANY size on Stage A (redirecting
     /// native-owned dynamic VB/IB/CB `dst_va` reads directly to their live `auxCpuRing`/`cueHeap`
-    /// `src_va` staging bytes with zero Stage-B locks).
-    void NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexcept;
+    /// `src_va` staging bytes within the same submission with zero Stage-B locks).
+    void NoteStageACpuCopyBatch(const u32* raw_regions, u32 count, u64 subm_seq) noexcept;
 
     /// Invalidates any Stage-A staging redirect overlapping `[addr, addr + size)`.
     void InvalidateCpuShadow(VAddr addr, u64 size) noexcept;
@@ -110,6 +110,8 @@ private:
     struct CpuStagingSlot {
         VAddr dst_va = 0;
         VAddr src_va = 0;
+        u64 recorded_subm_seq = 0;
+        u64 src_cue_stamp = 0;
         u32 byte_size = 0;
         u32 last_use = 0;
         u32 coarse_e0 = 0;

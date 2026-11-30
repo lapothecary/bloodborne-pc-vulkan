@@ -1551,10 +1551,12 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     }
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
     const u64 cur_subm_seq = r.liverpool->graphics_subm_seq;
-    const u64 max_memo_age = std::min<u64>(24ull << 20, ConstantRing::Capacity / 2);
+    const u64 cur_tick = r.scheduler.CurrentTick();
+    const u64 flat_subm_tick = cur_subm_seq ^ (cur_tick * 0x9E3779B97F4A7C15ULL);
+    const u64 max_memo_age = ConstantRing::MemoGuardBytes;
 
-    // Zero-XXH3 `Flatbuf` memo keyed on `(stage_ptr|1, sz, cur_subm_seq, ud_epoch ^ inv_epoch)`:
-    // bit 0 is set on `key_addr`, so it can never alias aligned `cueHeap` VAddrs in `unified_ring_memo_`.
+    // Zero-XXH3 `Flatbuf` memo keyed on `(stage_ptr|1, sz, subm_seq^tick, ud_epoch^inv_epoch)`:
+    // bit 0 is set on `key_addr`, so it can never alias aligned CB VAddrs in `unified_ring_memo_`.
     auto copy_flat_epoch_to_ring = [&](VAddr key_addr, const void* src_ptr, u64 sz, u64 epoch_sig,
                                        u32& out_off) noexcept -> bool {
         auto& ring = *r.constant_ring;
@@ -1563,9 +1565,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 ((key_addr >> 5) ^ (sz << 3) ^ (key_addr >> 16)) & (kUnifiedRingMemoSize - 1);
             auto& memo = (*unified_ring_memo_)[slot];
             const u64 cur_pos = ring.Position();
-            if (memo.is_cue && memo.hash_or_subm == cur_subm_seq && memo.addr == key_addr &&
-                memo.size == sz && memo.frame_or_stamp == epoch_sig &&
-                cur_pos - memo.ring_pos < max_memo_age) {
+            if (memo.is_flat && memo.hash_or_subm == flat_subm_tick && memo.addr == key_addr &&
+                memo.size == sz && memo.frame_or_stamp == epoch_sig && cur_pos >= memo.start_pos &&
+                (cur_pos - memo.start_pos) < max_memo_age) {
                 out_off = memo.offset;
                 return true;
             }
@@ -1578,10 +1580,10 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             memo.addr = key_addr;
             memo.size = static_cast<u32>(sz);
             memo.offset = static_cast<u32>(*off);
-            memo.hash_or_subm = cur_subm_seq;
+            memo.hash_or_subm = flat_subm_tick;
             memo.frame_or_stamp = epoch_sig;
-            memo.ring_pos = ring.Position();
-            memo.is_cue = true;
+            memo.start_pos = ring.Position() - sz;
+            memo.is_flat = true;
             out_off = static_cast<u32>(*off);
             return true;
         }
@@ -1594,51 +1596,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         return false;
     };
 
-    // Zero-XXH3 `cueHeap` ring memo: within a single submission (`cur_subm_seq`), `cueHeap` bytes
-    // are already finalized by CPU 1 before `sceGnmSubmitCommandBuffers`; `ComputeTransientCueStamp`
-    // detects any alloc/free/copy overlap in O(1) (~2 ns) without hashing 864B-4KiB buffers.
-    auto copy_cue_to_ring = [&](VAddr address, u64 sz, u32& out_off) noexcept -> bool {
-        auto& ring = *r.constant_ring;
-        if (!precise_readbacks && sz >= 16 && sz <= 4096) {
-            const u64 cue_stamp = VideoCore::DirectBuffers::ComputeTransientCueStampFast(
-                address, sz, cue_base, cue_end);
-            if (cue_stamp != 0u) [[likely]] {
-                const size_t slot =
-                    ((address >> 5) ^ (sz << 3) ^ (address >> 16)) & (kUnifiedRingMemoSize - 1);
-                auto& memo = (*unified_ring_memo_)[slot];
-                const u64 cur_pos = ring.Position();
-                if (memo.is_cue && memo.hash_or_subm == cur_subm_seq && memo.addr == address &&
-                    memo.size == sz && memo.frame_or_stamp == cue_stamp &&
-                    cur_pos - memo.ring_pos < max_memo_age) {
-                    out_off = memo.offset;
-                    return true;
-                }
-                const auto off = ring.Allocate(sz, ring_alignment);
-                if (!off) {
-                    return false;
-                }
-                std::memcpy(ring.Data(*off), reinterpret_cast<const void*>(address), sz);
-                ring.Flush(*off, sz);
-                memo.addr = address;
-                memo.size = static_cast<u32>(sz);
-                memo.offset = static_cast<u32>(*off);
-                memo.hash_or_subm = cur_subm_seq;
-                memo.frame_or_stamp = cue_stamp;
-                memo.ring_pos = ring.Position();
-                memo.is_cue = true;
-                out_off = static_cast<u32>(*off);
-                return true;
-            }
-        }
-        if (const auto off = ring.Allocate(sz, ring_alignment)) {
-            std::memcpy(ring.Data(*off), reinterpret_cast<const void*>(address), sz);
-            ring.Flush(*off, sz);
-            out_off = static_cast<u32>(*off);
-            return true;
-        }
-        return false;
-    };
-
+    // Content-exact `XXH3_64bits` memo bounded strictly by `ConstantRing::MemoGuardBytes`.
     auto copy_to_ring = [&](VAddr key_addr, const void* src_ptr, u64 sz,
                             u32& out_off) noexcept -> bool {
         auto& ring = *r.constant_ring;
@@ -1648,9 +1606,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 ((key_addr >> 5) ^ (sz << 3) ^ (key_addr >> 16)) & (kUnifiedRingMemoSize - 1);
             auto& memo = (*unified_ring_memo_)[slot];
             const u64 cur_pos = ring.Position();
-            if (!memo.is_cue && memo.frame_or_stamp == cur_frame && memo.addr == key_addr &&
-                memo.size == sz && memo.hash_or_subm == h &&
-                cur_pos - memo.ring_pos < max_memo_age) {
+            if (!memo.is_flat && memo.frame_or_stamp == cur_frame && memo.addr == key_addr &&
+                memo.size == sz && memo.hash_or_subm == h && cur_pos >= memo.start_pos &&
+                (cur_pos - memo.start_pos) < max_memo_age) {
                 out_off = memo.offset;
                 return true;
             }
@@ -1665,8 +1623,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             memo.offset = static_cast<u32>(*off);
             memo.hash_or_subm = h;
             memo.frame_or_stamp = cur_frame;
-            memo.ring_pos = ring.Position();
-            memo.is_cue = false;
+            memo.start_pos = ring.Position() - sz;
+            memo.is_flat = false;
             out_off = static_cast<u32>(*off);
             return true;
         }
@@ -1792,7 +1750,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                               address, unclamped_sz)
                                         : std::min<u64>(unclamped_sz, cue_end - address);
                                 if (csz > 0u && csz <= VideoCore::BufferCache::STREAM_THRESHOLD &&
-                                    copy_cue_to_ring(address, csz, ring_off)) {
+                                    copy_to_ring(address, reinterpret_cast<const void*>(address),
+                                                 csz, ring_off)) {
                                     ring_sz = csz;
                                     bound_from_ring = true;
                                 }

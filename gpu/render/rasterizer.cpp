@@ -5862,6 +5862,14 @@ void Rasterizer::Finish() {
     direct_buffers.FlushPendingWritebacks();
     PublishSignals();
     scheduler.Finish();
+    // DrawPipe is drained above (Stage B idle), so publishing any pending ring stamps here lets
+    // Stage A / Resolve workers immediately reclaim the entire finished ring on the next Allocate.
+    if (constant_ring) {
+        constant_ring->FlushIfTickAdvanced();
+    }
+    for (auto& wr : worker_rings) {
+        wr->FlushIfTickAdvanced();
+    }
 }
 
 void Rasterizer::ProcessDirectTextureEvents() {

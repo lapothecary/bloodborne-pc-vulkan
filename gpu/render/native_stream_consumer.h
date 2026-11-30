@@ -278,16 +278,17 @@ private:
     VAddr cached_cue_end_ = 0;
 
     /// Heap-allocated inline `ConstantRing` memo for `ExecuteDirectDraw` (`+0 B` `PT_TLS`).
-    /// For `cueHeap` CBs (`cue_stamp != 0`): zero-XXH3 `(addr, size, subm_seq, cue_stamp)` key.
-    /// For non-`cueHeap` CPU CBs (`cue_stamp == 0`): exact `XXH3_64bits` hash key.
+    /// For `Flatbuf` (`is_flat == true`): `(stage_ptr|1, size, subm_seq^tick, epoch_sig)` key.
+    /// For all CBs (`is_flat == false`): content-exact `XXH3_64bits` hash key bounded strictly by
+    /// `ConstantRing::MemoGuardBytes`.
     struct UnifiedRingMemo {
         VAddr addr = 0;
         u32 size = 0;
         u32 offset = 0;
         u64 hash_or_subm = 0;
         u64 frame_or_stamp = 0;
-        u64 ring_pos = 0;
-        bool is_cue = false;
+        u64 start_pos = 0;
+        bool is_flat = false;
     };
     static constexpr size_t kUnifiedRingMemoSize = 4096;
     std::unique_ptr<std::array<UnifiedRingMemo, kUnifiedRingMemoSize>> unified_ring_memo_;
