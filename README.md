@@ -44,6 +44,11 @@ BloodBorne/
 
 ---
 
+## ⚠️ Known Issues
+
+- **Occasional Missing Wall / Trim Textures** — Certain architectural details (such as stone ledges or cornices) may temporarily disappear due to a known alpha-threshold bug in one native shader. A hotfix is coming shortly.
+
+
 ## ✨ Key Features
 
 - **Authentic Native Launcher (Zero Bundled Game Assets)** — Fast, frameless C++20 launcher with 1-click SHA-256 updates, unified gothic hover tooltips, Mods, Online (`bbnet20`), and live Shader/Recipe Pre-Bake counter. On first run it decodes Bloodborne's own title art, official Victorian font (with full Cyrillic support), menu SFX, and ambient music (*Hunter's Dream* & *Omen*) straight from your local game files.
