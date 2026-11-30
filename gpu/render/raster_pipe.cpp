@@ -2,6 +2,8 @@
 // bbport render: Rasterizer, the two-stage draw pipeline: stage A (GPU command thread) packs each draw
 // (dirty registers, user data, constants) and stage B (draw recording thread) records it.
 
+#include <algorithm>
+#include <cstring>
 #include "render/raster_internal.h"
 #include "render/direct_states.h"
 #include "render/vk_light_tile_batch.h"
@@ -56,151 +58,11 @@ struct NativeDrawPacket {
     u16 occ_handoff;
     u16 stream_dwords;
     u32 worker; ///< Resolve worker that stamped `kNativeRingPending` CBs (~0u = none)
-    u32 pad0;
+    u32 subm_seq32; ///< Low 32 bits of `Liverpool::graphics_subm_seq` for zero-XXH3 `cueHeap` memo
     u64 ring_end;
     u64 worker_ring_end;
 };
 static_assert(sizeof(NativeDrawPacket) == 32u, "NativeDrawPacket must be 32 bytes");
-
-inline bool IsSpecialStageBInterceptPs(u64 ps_hash) noexcept {
-    return ps_hash == 0x000000000f61fd27ULL || // VSM Blur Compute Batcher
-           ps_hash == 0x0000000011ffdfb5ULL || // Bilateral Shadow Blur Compute HLE
-           ps_hash == 0x0000000038d65b32ULL || // Display Gamma LUT1D PassFusion
-           ps_hash == 0x00000000abf92450ULL || // Dead Yebis2 MotionBlurDilateVelocity skip
-           ps_hash == 0x0000000032e47788ULL;   // SSGI & Fire Heat Haze HDR capture
-}
-
-inline bb_native_stream::SetDynamicStatePayload ExtractNativeDynamicState(
-    const Gcn::Regs& regs, u16 rs_id) noexcept {
-    bb_native_stream::SetDynamicStatePayload d{};
-    const auto* crs = DirectStates::GetCompiledRasterDyn(rs_id);
-    const auto& ctl = regs.viewport_control;
-    const auto& vp = regs.viewports[0];
-    d.vp_xscale = ctl.xscale_enable ? vp.xscale : 1.0f;
-    d.vp_xoffset = ctl.xoffset_enable ? vp.xoffset : 0.0f;
-    d.vp_yscale = ctl.yscale_enable ? vp.yscale : 1.0f;
-    d.vp_yoffset = ctl.yoffset_enable ? vp.yoffset : 0.0f;
-    const float zoffset = ctl.zoffset_enable ? vp.zoffset : 0.0f;
-    const float zscale = ctl.zscale_enable ? vp.zscale : 1.0f;
-    const bool minus_w_to_w = crs ? ((crs->vp_flags & 2u) != 0u)
-                                  : (regs.clipper_control.clip_space == Gcn::ClipSpace::MinusWToW);
-    d.vp_zmin = minus_w_to_w ? (zoffset - zscale) : zoffset;
-    d.vp_zmax = zoffset + zscale;
-
-    const bool offset = !regs.window_scissor.window_offset_disable;
-    const s16 off_x = offset ? regs.window_offset.window_x_offset : 0;
-    const s16 off_y = offset ? regs.window_offset.window_y_offset : 0;
-    Gcn::Scissor sc{};
-    sc.top_left_x = std::max({regs.screen_scissor.top_left_x,
-                              s16(regs.window_scissor.top_left_x + off_x),
-                              s16(regs.generic_scissor.top_left_x + off_x)});
-    sc.top_left_y = std::max({regs.screen_scissor.top_left_y,
-                              s16(regs.window_scissor.top_left_y + off_y),
-                              s16(regs.generic_scissor.top_left_y + off_y)});
-    sc.bottom_right_x = std::min({regs.screen_scissor.bottom_right_x,
-                                  s16(regs.window_scissor.bottom_right_x + off_x),
-                                  s16(regs.generic_scissor.bottom_right_x + off_x)});
-    sc.bottom_right_y = std::min({regs.screen_scissor.bottom_right_y,
-                                  s16(regs.window_scissor.bottom_right_y + off_y),
-                                  s16(regs.generic_scissor.bottom_right_y + off_y)});
-    const bool vport_sc_en = crs ? ((crs->vp_flags & 4u) != 0u)
-                                 : (regs.mode_control.vport_scissor_enable != 0u);
-    if (vport_sc_en) {
-        const auto& own = regs.viewport_scissors[0];
-        sc.top_left_x = std::max(sc.top_left_x, s16(own.top_left_x));
-        sc.top_left_y = std::max(sc.top_left_y, s16(own.top_left_y));
-        sc.bottom_right_x = std::min(Gcn::Scissor::Clamp(sc.bottom_right_x), own.bottom_right_x);
-        sc.bottom_right_y = std::min(Gcn::Scissor::Clamp(sc.bottom_right_y), own.bottom_right_y);
-    }
-    const u32 sc_w = sc.GetWidth();
-    const u32 sc_h = sc.GetHeight();
-    d.sc_left = sc.top_left_x;
-    d.sc_top = sc.top_left_y;
-    d.sc_right = static_cast<int16_t>(std::min<s32>(s32(sc.top_left_x) + s32(sc_w), 32767));
-    d.sc_bottom = static_cast<int16_t>(std::min<s32>(s32(sc.top_left_y) + s32(sc_h), 32767));
-
-    for (u32 i = 0; i < 4u; ++i) {
-        d.blend_rgba[i] = regs.blend_constants[i];
-    }
-    d.depth_bias_const = regs.poly_offset.front_offset;
-    d.depth_bias_slope = regs.poly_offset.front_scale / 16.0f;
-    d.depth_bias_clamp = regs.poly_offset.depth_bias;
-    d.depth_bounds_min = regs.depth_bounds_min;
-    d.depth_bounds_max = regs.depth_bounds_max;
-    d.stencil_ref_front = regs.reg_array[0xA10C];
-    d.stencil_ref_back = regs.reg_array[0xA10D];
-    d.line_width = regs.line_control.Width();
-    d.ta_bc_base = regs.ta_bc_base.base_addr;
-    return d;
-}
-
-inline void InternStateIdsFromRegs(const Gcn::Regs& regs, u16& rs_id, u16& bs_id,
-                                   u16& ds_id) noexcept {
-    if (rs_id == 0u) {
-        DirectStates::RasterStateDesc rs{};
-        rs.primitive_setup = regs.reg_array[0xA204] & 0x0F7FE03Fu;
-        rs.clip_control = regs.reg_array[0xA205] & 0x00393FFFu;
-        rs.slope_scale_depth_bias_bits = regs.reg_array[0xA2E1];
-        rs.depth_bias_clamp_bits = regs.reg_array[0xA2DF];
-        float db = 0.0f;
-        std::memcpy(&db, &regs.reg_array[0xA2E0], sizeof(float));
-        db *= (1.0f / 16.0f);
-        std::memcpy(&rs.depth_bias_bits, &db, sizeof(u32));
-        rs.msaa_enable = static_cast<u8>(regs.reg_array[0xA292] & 1u);
-        rs.scissor_enable = static_cast<u8>((regs.reg_array[0xA292] >> 1) & 1u);
-        rs_id = DirectStates::InternRasterStateDesc(rs);
-    }
-    if (bs_id == 0u) {
-        DirectStates::BlendStateDesc bs{};
-        bs.render_target_channel_mask = regs.reg_array[0xA08E];
-        for (u32 s = 0; s < 8u; ++s) {
-            bs.blend_control[s] = regs.reg_array[0xA1E0 + s] & 0xFFFF1FFFu;
-        }
-        bs.alpha_to_coverage_enable = static_cast<u8>(regs.reg_array[0xA2DC] & 1u);
-        bs_id = DirectStates::InternBlendStateDesc(bs);
-    }
-    if (ds_id == 0u) {
-        DirectStates::DepthStencilStateDesc ds{};
-        ds.depth_control = regs.reg_array[0xA200] & 0xC07007FFu;
-        ds.stencil_control = regs.reg_array[0xA10B] & 0x00FFFFFFu;
-        ds.stencil_op_control = regs.reg_array[0xA10C] & 0x00FFFF00u;
-        ds_id = DirectStates::InternDepthStencilStateDesc(ds);
-    }
-}
-
-inline u64 ComputeNativeTargetsSig(const Gcn::Regs& regs, const Gcn::CbDbExtent* cb_ext,
-                                   const u16* cb_uid, Gcn::CbDbExtent db_ext, u16 db_uid,
-                                   u8 active_cb_mask, bool want_depth,
-                                   bool want_cb0_hint) noexcept {
-    u64 h = u64(active_cb_mask) | (u64(want_depth ? 1u : 0u) << 8) |
-            (u64(want_cb0_hint ? 1u : 0u) << 9);
-    u8 m = active_cb_mask;
-    while (m != 0u) {
-        const u32 c = static_cast<u32>(std::countr_zero(m));
-        m &= static_cast<u8>(m - 1u);
-        if (cb_uid[c] == 0u) {
-            const auto& cb = regs.color_buffers[c];
-            u32 view_raw = 0u;
-            std::memcpy(&view_raw, &cb.view, sizeof(u32));
-            const u64 mix = (u64(cb.base_address) << 32) ^ u64(cb.info.raw) ^
-                            (u64(cb_ext[c].raw) << 17) ^ u64(view_raw);
-            h = (h ^ mix) * 0x9E3779B97F4A7C15ULL;
-        }
-    }
-    if (want_cb0_hint) {
-        h = (h ^ regs.color_buffers[0].Address()) * 0x94D049BB133111EBULL;
-    }
-    if (want_depth && db_uid == 0u) {
-        u32 zinfo_raw = 0u;
-        u32 dview_raw = 0u;
-        std::memcpy(&zinfo_raw, &regs.depth_buffer.z_info, sizeof(u32));
-        std::memcpy(&dview_raw, &regs.depth_view, sizeof(u32));
-        const u64 mix = (u64(regs.depth_buffer.z_read_base) << 32) ^ u64(zinfo_raw) ^
-                        (u64(db_ext.raw) << 17) ^ u64(dview_raw);
-        h = (h ^ mix) * 0xBF58476D1CE4E5B9ULL;
-    }
-    return h;
-}
 struct DrawPacket {
     static constexpr u8 kHasRtMeta = 0x20u;
     static constexpr u8 kReusePrevVsharps = 0x40u;
@@ -258,6 +120,9 @@ bool DrawDescEnabled() {
 } // namespace
 
 bool Rasterizer::DrawPipeWanted() {
+    if (const char* uenv = std::getenv("BB_UNIFIED_PIPE"); uenv && uenv[0] == '1') {
+        return false;
+    }
     const char* env = std::getenv("BB_DRAW_PIPE");
     if (env && env[0]) {
         return env[0] == '1';
@@ -270,8 +135,24 @@ bool Rasterizer::DrawPipeWanted() {
     return BbThreads::Available() >= 8;
 }
 
+bool Rasterizer::UnifiedPipeWanted() {
+    if (DrawPipeWanted()) {
+        return false;
+    }
+    if (const char* uenv = std::getenv("BB_UNIFIED_PIPE"); uenv && uenv[0]) {
+        return uenv[0] != '0';
+    }
+    // Automatically upgrade 2-pipeline mode (BB_DRAW_PIPE=0 or < 8 threads / Steam Deck) to the
+    // unified zero-serialization Native Vulkan path when `bb_native_stream` is active.
+    return bb_native_stream::Enabled();
+}
+
 bool Rasterizer::UseDrawPipe() const {
     return draw_pipe && !host_markers_enabled && !BbToggle::Disabled(BbToggle::DrawPipeline);
+}
+
+bool Rasterizer::UseUnifiedPipe() const noexcept {
+    return unified_pipe && !draw_pipe && !host_markers_enabled;
 }
 
 bool Rasterizer::OnStageA() const {
@@ -291,6 +172,10 @@ void Rasterizer::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexc
             std::memcpy(&reg, raw_regions + i * 6u, sizeof(reg));
             if (reg.dst_va && reg.byte_size) {
                 VideoCore::DirectBuffers::ClearCpuImmutableRange(reg.dst_va, reg.byte_size);
+                if (VideoCore::DirectBuffers::OverlapsTransientCueHeap(reg.dst_va, reg.byte_size))
+                    [[unlikely]] {
+                    VideoCore::DirectBuffers::NoteTransientCueWrite(reg.dst_va, reg.byte_size);
+                }
                 VsmShadowMemo::NoteBufferWriteGlobal(reg.dst_va, reg.byte_size);
             }
         }
@@ -313,6 +198,9 @@ void Rasterizer::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexc
 void Rasterizer::InvalidateStageACpuShadow(VAddr addr, u64 size) noexcept {
     if (addr && size != 0u) {
         VideoCore::DirectBuffers::ClearCpuImmutableRange(addr, size);
+        if (VideoCore::DirectBuffers::OverlapsTransientCueHeap(addr, size)) [[unlikely]] {
+            VideoCore::DirectBuffers::NoteTransientCueWrite(addr, size);
+        }
     }
     VsmShadowMemo::NoteBufferWriteGlobal(addr, size);
     if (!OnStageA()) {
@@ -361,7 +249,7 @@ void Rasterizer::FlushVsmShadowMemo() {
 }
 
 bool Rasterizer::TryInterceptVsmClearColor(const DirectClearColorArgs& args) {
-    if (!vsm_shadow_memo || !UseDrawPipe() || !OnStageA()) {
+    if (!vsm_shadow_memo || !(UseDrawPipe() || UseUnifiedPipe()) || !OnStageA()) {
         return false;
     }
     if (HasPendingVfxUiBatches()) {
@@ -377,7 +265,7 @@ bool Rasterizer::TryInterceptVsmClearDepth(const DirectClearDepthStencilArgs& ar
     if (((args.stencil_and_flags >> 16) & 0xFu) != 0u) {
         return false;
     }
-    if (!vsm_shadow_memo || !UseDrawPipe() || !OnStageA()) {
+    if (!vsm_shadow_memo || !(UseDrawPipe() || UseUnifiedPipe()) || !OnStageA()) {
         return false;
     }
     if (HasPendingVfxUiBatches()) {
@@ -390,7 +278,7 @@ bool Rasterizer::TryInterceptVsmClearDepth(const DirectClearDepthStencilArgs& ar
 }
 
 bool Rasterizer::TryInterceptVsmCopyTextureRegion(const DirectCopyTextureRegionArgs& args) {
-    if (!vsm_shadow_memo || !UseDrawPipe() || !OnStageA()) {
+    if (!vsm_shadow_memo || !(UseDrawPipe() || UseUnifiedPipe()) || !OnStageA()) {
         return false;
     }
     if (HasPendingVfxUiBatches()) {
@@ -415,7 +303,31 @@ void Rasterizer::InvalidateVsmTargetRange(VAddr dst_va, u64 byte_size) {
 }
 
 void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
-    if (!draw_pipe || !OnStageA()) {
+    if (!OnStageA()) {
+        return;
+    }
+    if (!draw_pipe) {
+        if (unified_pipe) {
+            FlushVsmShadowMemo();
+            FlushLightTileBatches();
+            FlushVfxUiBatches();
+            if (vsm_blur_batcher) {
+                if (vsm_blur_batcher->HasDeferredCopy()) {
+                    FlushDeferredVsmCopy();
+                }
+                if (vsm_blur_batcher->HasPendingCopyBacks()) {
+                    FlushVsmBlurCopyBacks();
+                }
+            }
+            native_stage_a_pass.valid = false;
+            native_stage_a_pass.has_dyn = false;
+            if (native_consumer) {
+                native_consumer->InvalidatePass();
+            }
+            if (constant_ring) {
+                constant_ring->FlushIfTickAdvanced();
+            }
+        }
         return;
     }
     FlushVsmShadowMemo();
@@ -598,7 +510,7 @@ void Rasterizer::NotePendingCopySrcBatch(const u32* raw_regions, u32 count) noex
         return;
     }
     const bool skip_non_ce = FastNonCeRamSkip();
-    if (skip_non_ce && !buffer_cache.IsConstRamRange(0, (1ULL << 40) - 1)) [[likely]] {
+    if (skip_non_ce && !buffer_cache.HasAnyConstRam()) [[likely]] {
         return;
     }
     static const bool guest_in_place = VideoCore::GuestInPlace();
@@ -936,7 +848,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     VAddr cue_end = 0;
     VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
     const bool cue_gpu_modified = VideoCore::DirectBuffers::IsCueHeapEverGpuModified();
-    const bool has_const_ram = buffer_cache.IsConstRamRange(0, (1ULL << 40) - 1);
+    const bool has_const_ram = buffer_cache.HasAnyConstRam();
     const bool cue_has_const_ram =
         has_const_ram && cue_end > cue_base &&
         buffer_cache.IsConstRamRange(cue_base, cue_end - cue_base);
@@ -1245,11 +1157,134 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     }
 }
 
+void Rasterizer::ExecuteUnifiedDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
+                                    bool is_indexed, u32 index_offset,
+                                    const Gcn::ComputeProgram* cs, const IndirectDraw* indirect,
+                                    const BatchedLightDrawOverride* batch_override, u16 occ_handoff,
+                                    u8 gbuf_bucket) {
+    BbSections::PauseACullScope pause_cull;
+    if (!batch_override) {
+        if (HasPendingVsmShadowWork()) {
+            FlushVsmShadowMemo();
+        }
+        if (HasPendingLightTiles()) {
+            FlushLightTileBatches();
+        }
+        if (HasPendingVfxUiBatches()) {
+            FlushVfxUiBatches();
+        }
+    }
+    if (constant_ring) {
+        constant_ring->FlushIfTickAdvanced();
+    }
+    if (!cs && !indirect && pipeline != nullptr && native_consumer != nullptr) [[likely]] {
+        const auto* gpipe = static_cast<const GraphicsPipeline*>(pipeline);
+        if (native_consumer->ExecuteDirectDraw(*this, gpipe, used_prepared, is_indexed,
+                                               index_offset, batch_override, occ_handoff))
+            [[likely]] {
+            if (constant_ring) {
+                constant_ring->Stamp(constant_ring->Position());
+            }
+            return;
+        }
+    }
+
+    // Seamless same-thread fallback (~0.5% DisplayPass / SpecialPs / DrawIndirect / Compute /
+    // Clear / FilterDraw) — zero `DrainDrawPipe()`, zero `DrawPipe` packet copy.
+    if (pipeline == nullptr) {
+        FrameCapture::Poll();
+        scheduler.PopPendingOperations();
+        FilterDraw();
+    } else if (cs != nullptr) {
+        const auto* cpipe = static_cast<const ComputePipeline*>(pipeline);
+        if (indirect != nullptr) {
+            DispatchIndirectRecord(cpipe, indirect->args, indirect->stride);
+        } else {
+            DispatchRecord(cpipe);
+        }
+    } else if (indirect != nullptr) {
+        DrawIndirectRecord(static_cast<const GraphicsPipeline*>(pipeline), is_indexed, *indirect);
+    } else {
+        const auto* gpipe = static_cast<const GraphicsPipeline*>(pipeline);
+        std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
+                   Shader::Info::MaxUdSnapshots>
+            ovr_rings{};
+        if (batch_override != nullptr) {
+            u32 s_idx = 0u;
+            for (const auto* stage : gpipe->GetStages()) {
+                if (!stage || s_idx >= Shader::Info::MaxUdSnapshots) {
+                    continue;
+                }
+                const auto* st_ovr = (s_idx < batch_override->stages.size())
+                                         ? &batch_override->stages[s_idx]
+                                         : nullptr;
+                if (st_ovr) {
+                    Shader::Info::ud_snapshots[s_idx] = {
+                        stage,
+                        st_ovr->user_data.data(),
+                        static_cast<u32>(st_ovr->user_data.size()),
+                        st_ovr->flattened_ud_buf.data(),
+                        static_cast<u32>(st_ovr->flattened_ud_buf.size()),
+                        st_ovr->pgm_base,
+                    };
+                    if (!st_ovr->collect_ring_bindings) {
+                        ring_stages[s_idx] = {stage, st_ovr->ring_bindings.data(),
+                                              static_cast<u32>(st_ovr->ring_bindings.size())};
+                    } else if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
+                        CollectRingBindings(*stage, used_prepared, ovr_rings[s_idx], nullptr,
+                                            st_ovr);
+                        ring_stages[s_idx] = {stage, ovr_rings[s_idx].data(),
+                                              static_cast<u32>(ovr_rings[s_idx].size())};
+                    } else {
+                        ring_stages[s_idx] = {stage, nullptr, 0u};
+                    }
+                } else {
+                    const auto ud = stage->UserData();
+                    Shader::Info::ud_snapshots[s_idx] = {
+                        stage,
+                        ud.data(),
+                        static_cast<u32>(ud.size()),
+                        stage->flattened_ud_buf.data(),
+                        static_cast<u32>(stage->flattened_ud_buf.size()),
+                        stage->pgm_base,
+                    };
+                    ring_stages[s_idx] = {stage, nullptr, 0u};
+                }
+                ++s_idx;
+            }
+            Shader::Info::num_ud_snapshots = s_idx;
+            num_ring_stages = s_idx;
+            packet_vsharps = batch_override->vsharps;
+        } else {
+            const auto* fast_vs = pipeline_cache.PeekFastVsharps(gpipe);
+            packet_vsharps = fast_vs ? std::span<const Gcn::Buffer>{fast_vs->data(), fast_vs->size()}
+                                     : std::span<const Gcn::Buffer>{};
+        }
+        DrawRecord(gpipe, used_prepared, is_indexed, index_offset, occ_handoff, gbuf_bucket);
+        Shader::Info::num_ud_snapshots = 0u;
+        num_ring_stages = 0u;
+        packet_vsharps = {};
+    }
+    native_stage_a_pass.valid = false;
+    native_stage_a_pass.has_dyn = false;
+    if (native_consumer) {
+        native_consumer->OnLegacyDraw(pipeline != nullptr && cs == nullptr && indirect == nullptr);
+    }
+    if (constant_ring) {
+        constant_ring->Stamp(constant_ring->Position());
+    }
+}
+
 void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
                           bool is_indexed, u32 index_offset, const Gcn::ComputeProgram* cs,
                           const IndirectDraw* indirect,
                           const BatchedLightDrawOverride* batch_override, u16 occ_handoff,
                           u8 gbuf_bucket) {
+    if (!draw_pipe && unified_pipe) {
+        ExecuteUnifiedDraw(pipeline, used_prepared, is_indexed, index_offset, cs, indirect,
+                           batch_override, occ_handoff, gbuf_bucket);
+        return;
+    }
     if (!batch_override) {
         if (HasPendingVsmShadowWork()) {
             FlushVsmShadowMemo();
@@ -1314,8 +1349,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             const u16 pso_id = gpipe->GetNativePsoId();
             const auto& regs = liverpool->regs;
             const auto& gkey = gpipe->GetGraphicsKey();
-            const auto* ps_st = gpipe->GetStages()[u32(Shader::SwStage::Fragment)];
-            const u64 ps_hash = ps_st ? ps_st->pgm_hash : 0ull;
+            const auto& ns = gpipe->GetNativeStreamMeta();
+            const u64 ps_hash = ns.ps_hash;
+            (void)ps_hash;
             const bool allow_raw_intern =
                 bb_native_stream::SubEnabled(bb_native_stream::kNsBit_RawPm4Intern);
             u16 n_rs_id = pkt_rs_id;
@@ -1330,8 +1366,16 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             if (pso_id == 0u || n_rs_id == 0u || n_bs_id == 0u || n_ds_id == 0u) {
                 note_rej(NativeStageAReject::PreGate);
                 pass_ok = false;
-            } else if (IsSpecialStageBInterceptPs(ps_hash)) {
+            } else if ((ns.flags & GraphicsPipeline::NativeStreamMeta::kSpecialPs) != 0u) {
                 note_rej(NativeStageAReject::SpecialPs);
+                pass_ok = false;
+            } else if ((ns.flags & GraphicsPipeline::NativeStreamMeta::kEligible) == 0u)
+                [[unlikely]] {
+                note_rej(static_cast<NativeStageAReject>(ns.reject_reason));
+                pass_ok = false;
+            } else if (!allow_raw_intern &&
+                       (ns.flags & GraphicsPipeline::NativeStreamMeta::kRawSmpOk) == 0u) {
+                note_rej(NativeStageAReject::SmpTag);
                 pass_ok = false;
             } else if ((!regs.IsClipDisabled() && regs.viewports[0].xscale == 0.0f) ||
                        regs.viewports[1].xscale != 0.0f ||
@@ -1390,101 +1434,31 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     cur_targets_sig != native_stage_a_pass.targets_sig;
 
                 const auto n_stages = gpipe->GetStages();
-                const BatchedLightStageOverride* vs_ovr = nullptr;
+                const BatchedLightStageOverride* vs_ovr =
+                    (batch_override && ns.vs_slot < batch_override->stages.size())
+                        ? &batch_override->stages[ns.vs_slot]
+                        : nullptr;
                 bool stages_native_ok = true;
                 if (need_begin_pass &&
                     !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_BeginRenderPass)) {
                     note_rej(NativeStageAReject::PassChange);
                     stages_native_ok = false;
-                }
-                u32 scan_slot = 0u;
-                for (const auto* stage : n_stages) {
-                    if (!stages_native_ok) {
-                        break;
-                    }
-                    if (!stage) {
-                        continue;
-                    }
-                    const auto* st_ovr =
-                        (batch_override && scan_slot < batch_override->stages.size())
-                            ? &batch_override->stages[scan_slot]
-                            : nullptr;
-                    ++scan_slot;
-                    if (stage->sw_stage == Shader::SwStage::Vertex) {
-                        vs_ovr = st_ovr;
-                    }
-                    if (stage->uses_dma || stage->images.size() > TextureSet::MaxImages ||
-                        stage->samplers.size() > 16u || stage->buffers.size() > Shader::NUM_BUFFERS) {
-                        note_rej(NativeStageAReject::StageMeta);
-                        stages_native_ok = false;
-                        break;
-                    }
-                    const std::span<const u32> st_flat =
-                        st_ovr ? st_ovr->flattened_ud_buf
-                               : std::span<const u32>{stage->flattened_ud_buf};
-                    bool need_flat = !stage->images.empty() || !stage->samplers.empty();
-                    for (const auto& bdesc : stage->buffers) {
-                        if (bdesc.is_written) {
-                            note_rej(NativeStageAReject::SpecialBuf);
-                            stages_native_ok = false;
-                            break;
-                        }
-                        if (bdesc.IsSpecial()) {
-                            if (bdesc.buffer_type == Shader::BufferType::Flatbuf) {
-                                need_flat = true;
-                            } else if (bdesc.buffer_type != Shader::BufferType::ClipPlanes &&
-                                       bdesc.buffer_type != Shader::BufferType::BdaPagetable &&
-                                       bdesc.buffer_type != Shader::BufferType::FaultBuffer) {
-                                note_rej(NativeStageAReject::SpecialBuf);
+                } else {
+                    for (u32 si = 0; si < ns.num_active_stages; ++si) {
+                        if (((ns.need_flat_mask >> si) & 1u) != 0u) {
+                            const auto* st_ovr =
+                                (batch_override && si < batch_override->stages.size())
+                                    ? &batch_override->stages[si]
+                                    : nullptr;
+                            const bool flat_empty = st_ovr
+                                                        ? st_ovr->flattened_ud_buf.empty()
+                                                        : ns.active_stages[si]->flattened_ud_buf.empty();
+                            if (flat_empty) [[unlikely]] {
+                                note_rej(NativeStageAReject::StageMeta);
                                 stages_native_ok = false;
                                 break;
                             }
-                        } else {
-                            need_flat = true;
                         }
-                    }
-                    if (!stages_native_ok) {
-                        break;
-                    }
-                    if (need_flat && st_flat.empty()) {
-                        note_rej(NativeStageAReject::StageMeta);
-                        stages_native_ok = false;
-                        break;
-                    }
-                    for (const auto& idesc : stage->images) {
-                        const auto& sf = idesc.sharp_fetch;
-                        bool any_unknown = false;
-                        for (u32 k = 0; k < 8u; ++k) {
-                            if (sf.offsets[k] == Shader::UNKNOWN_LOCATION) {
-                                any_unknown = true;
-                                break;
-                            }
-                        }
-                        if (idesc.is_written ||
-                            idesc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
-                            idesc.is_r128 || idesc.post_op != Shader::SharpFetchPostOp::None ||
-                            sf.load_mask != 0xFFu || any_unknown) {
-                            note_rej(NativeStageAReject::SrvMeta);
-                            stages_native_ok = false;
-                            break;
-                        }
-                    }
-                    if (!stages_native_ok) {
-                        break;
-                    }
-                    for (const auto& sdesc : stage->samplers) {
-                        const auto& sf = sdesc.sharp_fetch;
-                        if (!allow_raw_intern &&
-                            (sdesc.post_op != Shader::SharpFetchPostOp::None ||
-                             sf.load_mask != 0xFu ||
-                             sf.offsets[3] == Shader::UNKNOWN_LOCATION)) {
-                            note_rej(NativeStageAReject::SmpTag);
-                            stages_native_ok = false;
-                            break;
-                        }
-                    }
-                    if (!stages_native_ok) {
-                        break;
                     }
                 }
 
@@ -1633,7 +1607,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 static const bool no_stream_constram_n = std::getenv("BB_EXP_NO_STREAM") != nullptr;
                 const bool fast_native_skip_n = n1_native_post_n && FastNonCeRamSkip();
                 const bool has_any_constram_n =
-                    buffer_cache.IsConstRamRange(0, (1ULL << 40) - 1);
+                    buffer_cache.HasAnyConstRam();
                 auto note_n_read = [&](VAddr r_addr, u64 r_size) {
                     if (FastNonCeRamSkip() &&
                         (!has_any_constram_n || !buffer_cache.IsConstRamRange(r_addr, r_size))) {
@@ -2098,7 +2072,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         .occ_handoff = occ_handoff,
                         .stream_dwords = static_cast<u16>(stream_dw),
                         .worker = ~0u,
-                        .pad0 = 0u,
+                        .subm_seq32 = static_cast<u32>(liverpool->graphics_subm_seq),
                         .ring_end = constant_ring ? constant_ring->Position() : 0u,
                         .worker_ring_end = 0u,
                     };
@@ -2303,7 +2277,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         size += AlignPacket(sizeof(Gcn::ComputeProgram));
     }
     static const bool no_stream_constram = std::getenv("BB_EXP_NO_STREAM") != nullptr;
-    const bool has_any_constram = buffer_cache.IsConstRamRange(0, (1ULL << 40) - 1);
+    const bool has_any_constram = buffer_cache.HasAnyConstRam();
     auto note_stage_b_read = [&](VAddr r_addr, u64 r_size) {
         if (FastNonCeRamSkip() && (!has_any_constram || !buffer_cache.IsConstRamRange(r_addr, r_size))) {
             return;
@@ -2679,7 +2653,18 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
 }
 
 void Rasterizer::RetireSubmission() {
-    if (!draw_pipe || !OnStageA()) {
+    if (!OnStageA()) {
+        return;
+    }
+    if (!draw_pipe) {
+        if (unified_pipe) {
+            FlushVsmShadowMemo();
+            FlushLightTileBatches();
+            FlushVfxUiBatches();
+            if (constant_ring) {
+                constant_ring->FlushIfTickAdvanced();
+            }
+        }
         return;
     }
     FlushVsmShadowMemo();
@@ -2697,6 +2682,60 @@ void Rasterizer::RetireSubmission() {
 bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 toggle,
                             bool reads_guest_memory) {
     if (!UseDrawPipe() || BbToggle::Disabled(toggle)) {
+        if (UseUnifiedPipe() && OnStageA()) {
+            if (HasPendingVsmShadowWork() && task != &BbCp::Tasks::DirectVkCopyBatchTask &&
+                task != &BbCp::Tasks::DirectVkReleaseLabelsBatchTask &&
+                task != &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask) {
+                FlushVsmShadowMemo();
+            }
+            if (HasPendingLightTiles() &&
+                !LightTileBatcher::IsBatchSafeCpuConstantCopyTask(task, data, size)) {
+                light_tile_batcher->NoteTaskFlush();
+                FlushLightTileBatches();
+            }
+            if (HasPendingVfxUiBatches() && !VfxUiBatcher::IsBatchSafeTask(task, data, size)) {
+                vfx_ui_batcher->NoteTaskFlush();
+                FlushVfxUiBatches();
+            }
+            if (vsm_blur_batcher) {
+                const bool is_benign_meta_task =
+                    task == &BbCp::Tasks::DirectVkCopyBatchTask ||
+                    task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
+                    task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask;
+                if (vsm_blur_batcher->HasDeferredCopy() && !is_benign_meta_task) [[unlikely]] {
+                    FlushDeferredVsmCopy();
+                }
+                if (vsm_blur_batcher->HasPendingCopyBacks() && !is_benign_meta_task &&
+                    task != &BbCp::Tasks::DirectVkCopyTextureRegionTask &&
+                    task != &BbCp::Tasks::DirectVkClearColorTask &&
+                    task != &BbCp::Tasks::DirectVkClearDepthStencilTask) [[unlikely]] {
+                    FlushVsmBlurCopyBacks();
+                }
+            }
+            const bool is_pass_preserving_task =
+                task == &BbCp::Tasks::DirectVkCopyBatchTask ||
+                task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
+                task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask ||
+                task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
+                task == &BbCp::Tasks::EventWriteEopTask ||
+                task == &BbCp::Tasks::WriteDataTask;
+            {
+                BB_SECTION(Task);
+                buffer_cache.NewPacket();
+                task(*this, static_cast<const u8*>(data));
+            }
+            if (!is_pass_preserving_task) {
+                native_stage_a_pass.valid = false;
+                if (native_consumer) {
+                    native_consumer->InvalidatePass();
+                }
+            }
+            native_stage_a_pass.has_dyn = false;
+            if (constant_ring) {
+                constant_ring->FlushIfTickAdvanced();
+            }
+            return false;
+        }
         DrainDrawPipe(DrawPipe::ReasonRasterizer);
         BB_SECTION(Task);
         task(*this, static_cast<const u8*>(data));
@@ -3126,9 +3165,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
         VAddr key_addr = 0;
         u32 size = 0;
         u32 offset = 0;
-        u64 hash = 0;
-        u64 frame = ~0ull;
+        u64 hash_or_subm = 0;
+        u64 frame_or_stamp = ~0ull;
         u64 ring_pos = 0;
+        bool is_cue = false;
     };
     static constexpr size_t kResolveMemoSize = 4096;
     using ResolveMemoArray = std::array<ResolveRingMemo, kResolveMemoSize>;
@@ -3138,6 +3178,65 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
     }
     auto& tls_memo = *tls_resolve_memo_ptr;
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    const u64 max_memo_age = std::min<u64>(24ull << 20, ConstantRing::Capacity / 2);
+    VAddr cue_base = 0;
+    VAddr cue_end = 0;
+    VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
+    const auto copy_cue_memoized = [&](VAddr key_addr, u64 size, u32 subm_seq32,
+                                       RingBinding& binding, bool& used_ring_out) {
+        if (!precise_readbacks && size >= 16 && size <= 4096) {
+            const u64 cue_stamp = VideoCore::DirectBuffers::ComputeTransientCueStampFast(
+                key_addr, size, cue_base, cue_end);
+            if (cue_stamp != 0u) [[likely]] {
+                const size_t slot =
+                    ((key_addr >> 5) ^ (size << 3) ^ (key_addr >> 16)) & (kResolveMemoSize - 1);
+                auto& memo = tls_memo[slot];
+                const u64 cur_pos = ring.Position();
+                if (memo.is_cue && memo.hash_or_subm == u64(subm_seq32) &&
+                    memo.key_addr == key_addr && memo.size == size &&
+                    memo.frame_or_stamp == cue_stamp && cur_pos - memo.ring_pos < max_memo_age) {
+                    binding.offset = memo.offset;
+                    binding.ring = 1 + worker;
+                    used_ring_out = true;
+                    return true;
+                }
+                const auto offset = ring.Allocate(size, alignment);
+                if (!offset) {
+                    if (BbCp::Diagnostics::DcbStatsEnabled()) [[unlikely]] {
+                        BbCp::Diagnostics::NoteStageBBufAudit(8u, size);
+                    }
+                    binding.offset = RingNotCopied;
+                    return false;
+                }
+                std::memcpy(ring.Data(*offset), reinterpret_cast<const void*>(key_addr), size);
+                ring.Flush(*offset, size);
+                memo.key_addr = key_addr;
+                memo.size = static_cast<u32>(size);
+                memo.offset = static_cast<u32>(*offset);
+                memo.hash_or_subm = u64(subm_seq32);
+                memo.frame_or_stamp = cue_stamp;
+                memo.ring_pos = ring.Position();
+                memo.is_cue = true;
+                binding.offset = *offset;
+                binding.ring = 1 + worker;
+                used_ring_out = true;
+                return true;
+            }
+        }
+        if (const auto offset = ring.Allocate(size, alignment)) {
+            std::memcpy(ring.Data(*offset), reinterpret_cast<const void*>(key_addr), size);
+            ring.Flush(*offset, size);
+            binding.offset = *offset;
+            binding.ring = 1 + worker;
+            used_ring_out = true;
+            return true;
+        }
+        if (BbCp::Diagnostics::DcbStatsEnabled()) [[unlikely]] {
+            BbCp::Diagnostics::NoteStageBBufAudit(8u, size);
+        }
+        binding.offset = RingNotCopied;
+        return false;
+    };
     const auto copy_memoized = [&](VAddr key_addr, const void* src_ptr, u64 size,
                                    RingBinding& binding, bool& used_ring_out) {
         if (!precise_readbacks && size >= 16 && size <= 4096) {
@@ -3146,9 +3245,9 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                 ((key_addr >> 5) ^ (size << 3) ^ (key_addr >> 16)) & (kResolveMemoSize - 1);
             auto& memo = tls_memo[slot];
             const u64 cur_pos = ring.Position();
-            const u64 max_memo_age = std::min<u64>(24ull << 20, ConstantRing::Capacity / 2);
-            if (memo.frame == cur_frame && memo.key_addr == key_addr && memo.size == size &&
-                memo.hash == h && cur_pos - memo.ring_pos < max_memo_age) {
+            if (!memo.is_cue && memo.frame_or_stamp == cur_frame && memo.key_addr == key_addr &&
+                memo.size == size && memo.hash_or_subm == h &&
+                cur_pos - memo.ring_pos < max_memo_age) {
                 binding.offset = memo.offset;
                 binding.ring = 1 + worker;
                 used_ring_out = true;
@@ -3167,9 +3266,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
             memo.key_addr = key_addr;
             memo.size = static_cast<u32>(size);
             memo.offset = static_cast<u32>(*offset);
-            memo.hash = h;
-            memo.frame = cur_frame;
+            memo.hash_or_subm = h;
+            memo.frame_or_stamp = cur_frame;
             memo.ring_pos = ring.Position();
+            memo.is_cue = false;
             binding.offset = *offset;
             binding.ring = 1 + worker;
             used_ring_out = true;
@@ -3190,10 +3290,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
         return false;
     };
 
-    VAddr cue_base = 0;
-    VAddr cue_end = 0;
-    VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
     const bool cue_gpu_modified = VideoCore::DirectBuffers::IsCueHeapEverGpuModified();
+    const bool cue_has_const_ram =
+        cue_end > cue_base && self.buffer_cache.HasAnyConstRam() &&
+        self.buffer_cache.IsConstRamRange(cue_base, cue_end - cue_base);
     bool used_ring = false;
 
     if (is_native_draw) {
@@ -3227,10 +3327,9 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                     tmp.size = cb.byte_size;
                     tmp.offset = RingPending;
                     bool copied_ok = false;
-                    if (fast_cue_resolve && !cue_gpu_modified && address >= cue_base &&
-                        address < cue_end && (cue_end - address) >= sz) {
-                        copied_ok = copy_memoized(address, reinterpret_cast<const void*>(address),
-                                                  sz, tmp, used_ring);
+                    if (fast_cue_resolve && !cue_gpu_modified && !cue_has_const_ram &&
+                        address >= cue_base && address < cue_end && (cue_end - address) >= sz) {
+                        copied_ok = copy_cue_memoized(address, sz, npkt.subm_seq32, tmp, used_ring);
                     } else {
                         static const bool n1_native_buf =
                             gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);

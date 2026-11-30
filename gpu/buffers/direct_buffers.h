@@ -107,6 +107,35 @@ void NoteTransientCueHeapFree(VAddr addr, u64 byte_size) noexcept;
 /// dynamic vertex buffer uploads in g_tls_cue_memo.
 void NoteTransientCueWrite(VAddr addr, u64 byte_size) noexcept;
 [[nodiscard]] u64 ComputeTransientCueStamp(VAddr addr, u64 byte_size) noexcept;
+namespace detail {
+inline constexpr u64 kMaxCueHeapBytes = 512ULL << 20;
+inline constexpr u32 kCueGranuleShift = 16u;
+inline constexpr size_t kMaxCueGranules = static_cast<size_t>(kMaxCueHeapBytes >> kCueGranuleShift);
+extern std::array<std::atomic<u32>, kMaxCueGranules> g_cue_granule_gen;
+} // namespace detail
+/// Point 9 (P9.4): Inline zero-acquire `cueHeap` granule stamp for hot CB rings after
+/// `sceGnmSubmitCommandBuffers` has already synchronized CPU 1 writes.
+[[gnu::always_inline]] inline u64 ComputeTransientCueStampFast(VAddr addr, u64 byte_size,
+                                                               VAddr cue_base,
+                                                               VAddr cue_end) noexcept {
+    const VAddr max_end =
+        (cue_end < cue_base + detail::kMaxCueHeapBytes) ? cue_end : (cue_base + detail::kMaxCueHeapBytes);
+    if (byte_size == 0u || addr < cue_base || addr >= max_end || (max_end - addr) < byte_size)
+        [[unlikely]] {
+        return 0u;
+    }
+    const u64 rel_start = addr - cue_base;
+    const size_t first_g = static_cast<size_t>(rel_start >> detail::kCueGranuleShift);
+    const size_t last_g = static_cast<size_t>((rel_start + byte_size - 1ULL) >> detail::kCueGranuleShift);
+    if (first_g == last_g) [[likely]] {
+        return 1ULL + detail::g_cue_granule_gen[first_g].load(std::memory_order_relaxed);
+    }
+    u64 sum = 1ULL;
+    for (size_t g = first_g; g <= last_g; ++g) {
+        sum += detail::g_cue_granule_gen[g].load(std::memory_order_relaxed);
+    }
+    return sum;
+}
 
 /// N1.1 / N1.2 / N1.2c: Global 16 GiB lock-free NativeAllocDirectory ([0x1000000000, 0x1400000000)),
 /// lossless 4-byte-granule NativeOwnedBitmap (0 collisions, 0 evictions, O(1) interior-offset hit),

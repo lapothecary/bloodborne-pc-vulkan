@@ -342,6 +342,9 @@ public:
     void NoteConstRamWrite(VAddr addr, u64 size) noexcept {
         constram_pages.Note(addr, size);
     }
+    [[nodiscard]] bool HasAnyConstRam() const noexcept {
+        return constram_pages.has_any.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] bool IsConstRamRange(VAddr addr, u64 size) const noexcept {
         return constram_pages.Overlaps(addr, size);
     }

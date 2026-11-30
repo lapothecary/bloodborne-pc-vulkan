@@ -126,6 +126,8 @@ inline thread_local bool command_thread = false;
 inline std::uint32_t a_decode_depth = 0;
 inline std::uint32_t a_decode_pause_depth = 0;
 inline std::uint64_t a_decode_excluded_cycles = 0;
+inline std::uint32_t a_cull_pause_depth = 0;
+inline std::uint64_t a_cull_paused_total = 0;
 
 inline void ExcludeFromADecode(std::uint64_t cycles) noexcept {
     if (command_thread && a_decode_depth > 0 && a_decode_pause_depth == 0) {
@@ -151,9 +153,30 @@ struct PauseADecodeScope {
     }
 };
 
+/// Excludes synchronous Unified-mode draw execution (`ExecuteUnifiedDraw` triggered by batcher
+/// flushes inside `ACullLight`/`ACullVfx`/`ACullVsm`) from Stage-A cull/batch timers.
+struct PauseACullScope {
+    std::uint64_t start = 0;
+    bool active = false;
+    PauseACullScope() noexcept {
+        if (Enabled() && command_thread) {
+            active = true;
+            if (a_cull_pause_depth++ == 0) {
+                start = __rdtsc();
+            }
+        }
+    }
+    ~PauseACullScope() noexcept {
+        if (active && --a_cull_pause_depth == 0 && start) {
+            a_cull_paused_total += (__rdtsc() - start);
+        }
+    }
+};
+
 struct Scope {
     explicit Scope(Id id_)
-        : id{id_}, start{Enabled() && (recording_thread || command_thread) ? __rdtsc() : 0} {
+        : id{id_}, start{Enabled() && (recording_thread || command_thread) ? __rdtsc() : 0},
+          cull_paused_start{(id_ >= ACullBatch && id_ <= ACullVfx) ? a_cull_paused_total : 0} {
         if (start && id == ADecode && command_thread) {
             if (a_decode_depth++ == 0) {
                 a_decode_pause_depth = 0;
@@ -167,6 +190,9 @@ struct Scope {
             if (id == ADecode && command_thread && --a_decode_depth == 0) {
                 delta = delta > a_decode_excluded_cycles ? (delta - a_decode_excluded_cycles) : 0;
                 a_decode_excluded_cycles = 0;
+            } else if (id >= ACullBatch && id <= ACullVfx && command_thread) {
+                const std::uint64_t paused = a_cull_paused_total - cull_paused_start;
+                delta = delta > paused ? (delta - paused) : 0;
             }
             auto& counters = recording_thread ? cycles_b : cycles_a;
             counters[id].store(counters[id].load(std::memory_order_relaxed) + delta,
@@ -175,6 +201,7 @@ struct Scope {
     }
     Id id;
     std::uint64_t start;
+    std::uint64_t cull_paused_start;
 };
 
 /// Game-engine (`FD4TaskExecutor::RunTask` / `0x103d3b0`) per-`SprjTaskGroup` + per-task X-Ray profiler.

@@ -185,6 +185,7 @@ BB_ENV(BB_NATIVE_STREAM_MASK, DEBUG, "=0xFF: Stage 5 NativeStream sub-feature bi
 BB_ENV(BB_NATIVE_STREAM_SHADOW, DEBUG, "=1: Stage 5 shadow parity & specSkip verification audit (default 0)")
 BB_ENV(BB_DISABLE_HTTPS, TUNING, "=1: the game's HTTPS requests go out as plain HTTP (online)")
 BB_ENV(BB_DRAW_PIPE, TUNING, "=0 / N: the draw pipeline off, or its depth")
+BB_ENV(BB_UNIFIED_PIPE, TUNING, "=1 / 0: Unified 2-pipeline Native Vulkan mode (eliminates Stage A/B split, DrawPipe & Resolve0; auto when BB_DRAW_PIPE=0)")
 BB_ENV(BB_FAST_LOAD, TUNING, "=0 / 1: host SIMD zlib .dcx decompression, 500 Hz loading-screen pacer, P-core loader affinity, and async save fsync (default 1)")
 BB_ENV(BB_FAST_WRITER_FAULTS, TUNING, "=1: fast path for guest write faults (off: a device loss on a GTX 1050)")
 BB_ENV(BB_FAULT_WINDOW, TUNING, "=KiB: window unprotected around a guest write fault (default 256)")

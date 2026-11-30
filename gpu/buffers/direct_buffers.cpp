@@ -27,6 +27,10 @@ extern "C" bool BbLookupMappedEnd(u64 address, uintptr_t& out_end);
 
 namespace VideoCore::DirectBuffers {
 
+namespace detail {
+std::array<std::atomic<u32>, kMaxCueGranules> g_cue_granule_gen{};
+} // namespace detail
+
 namespace {
 
 std::atomic<BufferCache*> g_active_buf_cache{nullptr};
@@ -129,18 +133,18 @@ void PushEvent(const Event& ev) {
 // Stores the relative byte offset (from g_cue_heap_base) of the end of the highest live
 // CGGpuFreeListAllocatorGnm block covering each 4 KiB page, allowing O(1) lock-free bounding of
 // 0xFFFFFFFF unbounded V# shader/vertex descriptors inside cueHeap instead of clamping to 480+ MiB.
-constexpr u64 kMaxCueHeapBytes = 512ULL << 20;
+constexpr u64 kMaxCueHeapBytes = detail::kMaxCueHeapBytes;
 constexpr u32 kCuePageShift = 12u;
 constexpr u64 kCuePageSize = 1ULL << kCuePageShift;
 constexpr size_t kMaxCueHeapPages = static_cast<size_t>(kMaxCueHeapBytes >> kCuePageShift);
 constexpr u64 kMinBigCueBlockBytes = 64ULL << 10;
 constexpr u64 kMaxBigCueBlockBytes = 4ULL << 20;
-constexpr u32 kCueGranuleShift = 16u; // 64 KiB granules (8192 x 4B = 32 KiB)
-constexpr size_t kMaxCueGranules = static_cast<size_t>(kMaxCueHeapBytes >> kCueGranuleShift);
+constexpr u32 kCueGranuleShift = detail::kCueGranuleShift; // 64 KiB granules (8192 x 4B = 32 KiB)
+constexpr size_t kMaxCueGranules = detail::kMaxCueGranules;
 std::array<std::atomic<u32>, kMaxCueHeapPages> g_cue_page_end_rel{};
 std::array<std::atomic<u32>, kMaxCueHeapPages> g_cue_page_big_start_p1{};
 std::array<std::atomic<u32>, kMaxCueHeapPages> g_cue_page_big_end{};
-std::array<std::atomic<u32>, kMaxCueGranules> g_cue_granule_gen{};
+using detail::g_cue_granule_gen;
 
 // N2.5: Lock-free auxiliary transient CPU command/constant ring directory (`dcbRingBuffer`,
 // `ccbRingBuffer`, `CGGlobalRing` DCB/CCB & Yebis2 `g_GlobalCueHeap`).

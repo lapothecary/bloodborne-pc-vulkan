@@ -2,7 +2,9 @@
 // bbport render: Rasterizer, texture and sampler binding with the memoized descriptions, lookups and texture
 // sets.
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <unordered_map>
 #include <chrono>
@@ -175,7 +177,7 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
             std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
             << 4);
         const u8 rflags = (u8(res.is_depth) << 1) | (u8(res.is_array) << 2) | tq_bits;
-        if (!fe.valid || fe.dw7_tag != dw7 || fe.qw0 != qw0 || fe.res_flags != rflags ||
+        if (fe.res_flags_valid != (rflags | 1u) || fe.dw7_tag != dw7 || fe.qw0 != qw0 ||
             fe.imm_epoch16 != cur_imm_epoch16) {
             image_infos.resize(saved_img_sz);
             return false;
@@ -303,7 +305,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                             (static_cast<u64>(stage_flat[sf.offsets[1]]) << 32);
             auto& fe = native_srv_fast_cache[uid];
             const u8 rflags = (u8(res.is_depth) << 1) | (u8(res.is_array) << 2) | tq_bits;
-            if (!fe.valid || fe.dw7_tag != dw7 || fe.qw0 != qw0 || fe.res_flags != rflags) {
+            if (fe.res_flags_valid != (rflags | 1u) || fe.dw7_tag != dw7 || fe.qw0 != qw0) {
                 fast_uid_ok = false;
                 break;
             }
@@ -325,7 +327,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         static_cast<VkImageView>(fe.view) != VK_NULL_HANDLE;
                 }
                 if (!still_ok) {
-                    fe.valid = 0u;
+                    fe.res_flags_valid = 0u;
                     fast_uid_ok = false;
                     break;
                 }
@@ -393,8 +395,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     const u16 uid = static_cast<u16>(dw7 & 0xFFFFu);
                     if (uid != 0u) {
                         auto& fe = native_srv_fast_cache[uid];
-                        if (fe.valid && fe.dw7_tag == dw7 && fe.imm_epoch16 != cur_imm_epoch16)
-                            [[unlikely]] {
+                        if ((fe.res_flags_valid & 1u) != 0u && fe.dw7_tag == dw7 &&
+                            fe.imm_epoch16 != cur_imm_epoch16) [[unlikely]] {
                             fe.imm_epoch16 = cur_imm_epoch16;
                         }
                     }
@@ -456,7 +458,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
                 << 4);
             const u8 rflags = (u8(res.is_depth) << 1) | (u8(res.is_array) << 2) | tq_bits;
-            if (!fe.valid || fe.dw7_tag != dw7 || fe.qw0 != qw0 || fe.res_flags != rflags) {
+            if (fe.res_flags_valid != (rflags | 1u) || fe.dw7_tag != dw7 || fe.qw0 != qw0) {
                 fast_srv_ok = false;
                 break;
             }
@@ -478,7 +480,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                static_cast<VkImageView>(fe.view) != VK_NULL_HANDLE;
                 }
                 if (!still_ok) {
-                    fe.valid = 0u;
+                    fe.res_flags_valid = 0u;
                     fast_srv_ok = false;
                     break;
                 }
@@ -981,15 +983,17 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         if ((raw_dw7 >> 24) == VideoCore::DirectTextures::kSrvTagMagic &&
                             static_cast<u16>(raw_dw7 & 0xFFFFu) == f_uid) {
                             u64 raw_qw0 = 0;
-                            std::memcpy(&raw_qw0, &raw_sharp, sizeof(u64));
+                            const auto* raw_u32 = reinterpret_cast<const u32*>(&raw_sharp);
+                            std::memcpy(&raw_qw0, raw_u32 + 0, sizeof(u64));
                             auto& fe = native_srv_fast_cache[f_uid];
                             fe.qw0 = raw_qw0;
                             fe.view = view;
                             fe.dw7_tag = raw_dw7;
+                            fe.rest_sig = ComputeSrvRestSig(raw_u32);
                             fe.id = image_id;
                             fe.imm_epoch16 = VideoCore::DirectTextures::ImmutableRoEpoch16();
-                            fe.res_flags = resolved_res_flags[binding_index];
-                            fe.valid = 1u;
+                            fe.last_access_tick8 = static_cast<u8>(scheduler.CurrentTick());
+                            fe.res_flags_valid = resolved_res_flags[binding_index] | 1u;
                             if (mt_srv_publish) {
                                 auto& mp = mt_srv_publish[f_uid];
                                 u32 exp = mp.seq.load(std::memory_order_relaxed) & ~1u;
@@ -1000,7 +1004,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                     mp.qw0 = raw_qw0;
                                     mp.view = static_cast<VkImageView>(view);
                                     mp.imm_epoch16 = fe.imm_epoch16;
-                                    mp.res_flags = fe.res_flags;
+                                    mp.res_flags = resolved_res_flags[binding_index];
                                     mp.image_id = image_id;
                                     std::atomic_thread_fence(std::memory_order_release);
                                     mp.seq.store(exp + 2u, std::memory_order_release);
@@ -1234,6 +1238,7 @@ void Rasterizer::BindNativeTextures(
           BbSettings::Get().ui_upscale.load(std::memory_order_relaxed))) [[likely]] {
         const u16 cur_imm_epoch16 = VideoCore::DirectTextures::ImmutableRoEpoch16();
         const u64 cur_reg_gen = texture_cache.RegistryGeneration();
+        const u8 cur_tick8 = static_cast<u8>(scheduler.CurrentTick());
         const bool reduced_proxies = scene_targets && scene_targets->Reduced();
         const bool prompts_active = prompts && prompts->Active();
         const u8 tq_bits = static_cast<u8>(
@@ -1260,7 +1265,8 @@ void Rasterizer::BindNativeTextures(
                 }
             }
             const u8 rflags = (u8(res.is_depth) << 1) | (u8(res.is_array) << 2) | tq_bits;
-            if (fe.valid && fe.dw7_tag == dw7 && fe.qw0 == qw0 && fe.res_flags == rflags) [[likely]] {
+            if (fe.res_flags_valid == (rflags | 1u) && fe.dw7_tag == dw7 && fe.qw0 == qw0)
+                [[likely]] {
                 if (fe.imm_epoch16 != cur_imm_epoch16) [[unlikely]] {
                     const auto& slow = native_srv_cache[uid];
                     bool still_ok = false;
@@ -1282,13 +1288,16 @@ void Rasterizer::BindNativeTextures(
                             static_cast<VkImageView>(fe.view) != VK_NULL_HANDLE;
                     }
                     if (!still_ok) {
-                        fe.valid = 0u;
+                        fe.res_flags_valid = 0u;
                         fast_ok = false;
                         break;
                     }
                     fe.imm_epoch16 = cur_imm_epoch16;
                 }
-                texture_cache.NoteMtImageAccess(fe.id);
+                if (fe.last_access_tick8 != cur_tick8) [[unlikely]] {
+                    fe.last_access_tick8 = cur_tick8;
+                    texture_cache.NoteMtImageAccess(fe.id);
+                }
                 image_infos.emplace_back(VK_NULL_HANDLE, fe.view,
                                          vk::ImageLayout::eShaderReadOnlyOptimal);
                 continue;
@@ -1344,13 +1353,16 @@ void Rasterizer::BindNativeTextures(
                                 !img.prompt_icon && !img.prompt_atlas && !img.MaybePromptIcon() &&
                                 !VideoCore::True(img.flags &
                                                  VideoCore::ImageFlagBits::GpuModified)) {
+                                u32 slow_dw[8];
+                                std::memcpy(slow_dw, slow.sharp.data(), sizeof(slow_dw));
                                 fe.qw0 = qw0;
                                 fe.view = tier2_view;
                                 fe.dw7_tag = dw7;
+                                fe.rest_sig = ComputeSrvRestSig(slow_dw);
                                 fe.id = slow.found_id;
                                 fe.imm_epoch16 = cur_imm_epoch16;
-                                fe.res_flags = rflags;
-                                fe.valid = 1u;
+                                fe.last_access_tick8 = cur_tick8;
+                                fe.res_flags_valid = rflags | 1u;
                             }
                         }
                     }
@@ -1444,6 +1456,447 @@ void Rasterizer::BindNativeTextures(
                  local_sharps.data(), /*bind_samplers=*/false);
     BindNativeSamplers(stage, samplers, ta_bc_base_addr, binding, write_index,
                        out_smp_fast, out_smp_slow);
+}
+
+void Rasterizer::BindDirectTextures(
+    const Shader::Info& stage, const u32* stage_flat, u32 ta_bc_base_addr, u32 img_contig_mask,
+    u16 smp_contig_mask, Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
+    u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast, u32& out_smp_slow,
+    u32* out_first_srv_dw7) {
+    const u32 stage_img_cnt = static_cast<u32>(stage.images.size());
+    const u32 stage_smp_cnt = static_cast<u32>(stage.samplers.size());
+    if (stage_img_cnt == 0u && stage_smp_cnt == 0u) {
+        return;
+    }
+    BB_SECTION(BindTextures);
+
+    if (stage_img_cnt != 0u) {
+        const u32 first_image_idx = image_infos.size();
+        bool fast_ok = false;
+        const bool allow_raw_intern =
+            bb_native_stream::SubEnabled(bb_native_stream::kNsBit_RawPm4Intern);
+        if (bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SrvFastCache) &&
+            native_srv_fast_cache && native_srv_cache &&
+            !BbToggle::Disabled(BbToggle::TextureSetMemo) &&
+            !(ui_pass_started && stage.sw_stage == Shader::SwStage::Fragment &&
+              BbSettings::Get().ui_upscale.load(std::memory_order_relaxed))) [[likely]] {
+            const u16 cur_imm_epoch16 = VideoCore::DirectTextures::ImmutableRoEpoch16();
+            const u64 cur_reg_gen = texture_cache.RegistryGeneration();
+            const u8 cur_tick8 = static_cast<u8>(scheduler.CurrentTick());
+            const bool reduced_proxies = scene_targets && scene_targets->Reduced();
+            const bool prompts_active = prompts && prompts->Active();
+            const u8 tq_bits = static_cast<u8>(
+                std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
+                << 4);
+            fast_ok = true;
+            for (u32 i = 0; i < stage_img_cnt; ++i) {
+                const auto& res = stage.images[i];
+                const auto& sf = res.sharp_fetch;
+                u32 tmp_dw[8];
+                const u32* raw_dw = nullptr;
+                if (((img_contig_mask >> i) & 1u) != 0u) [[likely]] {
+                    raw_dw = stage_flat + sf.offsets[0];
+                } else {
+                    for (u32 k = 0; k < 8u; ++k) {
+                        tmp_dw[k] = stage_flat[sf.offsets[k]];
+                    }
+                    raw_dw = tmp_dw;
+                }
+                const u32 dw0 = raw_dw[0];
+                const u32 dw1 = raw_dw[1];
+                if (dw0 == 0u && (dw1 & 0x3Fu) == 0u) [[unlikely]] {
+                    if (i == 0u && out_first_srv_dw7) {
+                        *out_first_srv_dw7 = raw_dw[7];
+                    }
+                    fast_ok = false;
+                    break;
+                }
+                if (res.is_depth) {
+                    const auto dfmt = Gcn::RemapDataFormat(
+                        static_cast<Gcn::DataFormat>((dw1 >> 20) & 0x3Fu));
+                    if (dfmt != Gcn::DataFormat::Format16 && dfmt != Gcn::DataFormat::Format32) {
+                        if (i == 0u && out_first_srv_dw7) {
+                            *out_first_srv_dw7 = raw_dw[7];
+                        }
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                u32 dw7 = raw_dw[7];
+                u16 uid = static_cast<u16>(dw7 & 0xFFFFu);
+                if ((dw7 >> 24) != VideoCore::DirectTextures::kSrvTagMagic || uid == 0u)
+                    [[unlikely]] {
+                    // Intern untagged RT/shadow/Scaleform SRVs on a local stack copy (never
+                    // mutating `stage_flat`) so Tier 1/2 still hit O(1) without bailing the stage.
+                    if (allow_raw_intern) {
+                        if (raw_dw != tmp_dw) {
+                            std::memcpy(tmp_dw, raw_dw, sizeof(tmp_dw));
+                            raw_dw = tmp_dw;
+                        }
+                        VideoCore::DirectTextures::RegisterNativeSrv(tmp_dw, 0u, false);
+                        dw7 = tmp_dw[7];
+                        uid = static_cast<u16>(dw7 & 0xFFFFu);
+                    }
+                    if ((dw7 >> 24) != VideoCore::DirectTextures::kSrvTagMagic || uid == 0u) {
+                        if (i == 0u && out_first_srv_dw7) {
+                            *out_first_srv_dw7 = dw7;
+                        }
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                if (i == 0u && out_first_srv_dw7) {
+                    *out_first_srv_dw7 = dw7;
+                }
+                u64 qw0 = 0;
+                std::memcpy(&qw0, &raw_dw[0], sizeof(u64));
+                const u32 rest_sig = ComputeSrvRestSig(raw_dw);
+                const u8 rflags = (u8(res.is_depth) << 1) | (u8(res.is_array) << 2) | tq_bits;
+
+                // Tier 1: Compact 32-byte `NativeSrvFastEntry` (`qw0 + rest_sig + dw7_tag`)
+                // matching all 28 T# bytes with zero seqlock and 2x L2 cache density.
+                auto& fe = native_srv_fast_cache[uid];
+                if (fe.res_flags_valid == (rflags | 1u) && fe.dw7_tag == dw7 && fe.qw0 == qw0 &&
+                    fe.rest_sig == rest_sig) [[likely]] {
+                    if (fe.imm_epoch16 != cur_imm_epoch16) [[unlikely]] {
+                        const auto& slow = native_srv_cache[uid];
+                        bool still_ok = false;
+                        if (slow.found_id == fe.id && slow.flags == rflags &&
+                            texture_cache.IsRegisteredImmutable(fe.id, slow.found_uid)) {
+                            const auto& img = texture_cache.GetImageUntouched(fe.id);
+                            constexpr auto BadFlags = VideoCore::ImageFlagBits::Dirty |
+                                                      VideoCore::ImageFlagBits::GpuModified |
+                                                      VideoCore::ImageFlagBits::SharedHotPage;
+                            still_ok =
+                                img.backing && !img.binding.needs_rebind &&
+                                !img.binding.is_target &&
+                                !VideoCore::True(img.flags & BadFlags) &&
+                                img.backing->subresource_states.empty() &&
+                                img.backing->state.layout ==
+                                    vk::ImageLayout::eShaderReadOnlyOptimal &&
+                                img.backing->state.access_mask ==
+                                    vk::AccessFlagBits2::eShaderRead &&
+                                (img.backing->state.pl_stage &
+                                 vk::PipelineStageFlagBits2::eAllGraphics) ==
+                                    vk::PipelineStageFlagBits2::eAllGraphics &&
+                                static_cast<VkImageView>(fe.view) != VK_NULL_HANDLE;
+                        }
+                        if (!still_ok) {
+                            fe.res_flags_valid = 0u;
+                            fast_ok = false;
+                            break;
+                        }
+                        fe.imm_epoch16 = cur_imm_epoch16;
+                    }
+                    if (fe.last_access_tick8 != cur_tick8) [[unlikely]] {
+                        fe.last_access_tick8 = cur_tick8;
+                        texture_cache.NoteMtImageAccess(fe.id);
+                    }
+                    image_infos.emplace_back(VK_NULL_HANDLE, fe.view,
+                                             vk::ImageLayout::eShaderReadOnlyOptimal);
+                    continue;
+                }
+
+                // Tier 2: Settled RT/Depth/Shadow or unpromoted immutable SRV via `native_srv_cache`
+                // with full 28-byte match (zero `ValidateNativeSrvTag` seqlock).
+                u64 qw1 = 0, qw2 = 0;
+                std::memcpy(&qw1, &raw_dw[2], sizeof(u64));
+                std::memcpy(&qw2, &raw_dw[4], sizeof(u64));
+                const u32 dw6 = raw_dw[6];
+                const u8 gen8 = static_cast<u8>((dw7 >> 16) & 0xFFu);
+                const auto& slow = native_srv_cache[uid];
+                bool tier2_ok = false;
+                vk::ImageView tier2_view{};
+                if (slow.flags == rflags && slow.srv_gen8 == gen8 && slow.sharp[0] == qw0 &&
+                    slow.sharp[1] == qw1 && slow.sharp[2] == qw2 &&
+                    static_cast<u32>(slow.sharp[3]) == dw6 && slow.found_id &&
+                    slow.view_memo.image_id == slow.found_id && slow.view_memo.view_id &&
+                    (slow.found_generation == cur_reg_gen ||
+                     (slow.found_direct_immutable &&
+                      texture_cache.IsRegisteredImmutable(slow.found_id, slow.found_uid)))) {
+                    bool is_active_target = (slow.found_id == db_desc.first);
+                    for (u32 c = 0; !is_active_target && c < Gcn::NUM_COLOR_BUFFERS; ++c) {
+                        if (cb_descs[c].first == slow.found_id) {
+                            is_active_target = true;
+                        }
+                    }
+                    if (!is_active_target &&
+                        !(upscaler && upscaler->RedirectsSampledMt(slow.found_id))) {
+                        auto& img = texture_cache.GetImageUntouched(slow.found_id);
+                        constexpr auto BadTier2Flags = VideoCore::ImageFlagBits::Dirty |
+                                                       VideoCore::ImageFlagBits::SharedHotPage;
+                        const bool prompt_bypass =
+                            prompts_active &&
+                            (img.prompt_icon || img.prompt_atlas || img.MaybePromptIcon());
+                        const bool proxy_bypass =
+                            reduced_proxies && !res.needs_native && img.scene_proxy;
+                        if (img.image_uid == slow.found_uid && img.backing &&
+                            img.backing == slow.view_memo.backing && !img.binding.needs_rebind &&
+                            !img.binding.is_target && !prompt_bypass && !proxy_bypass &&
+                            !VideoCore::True(img.flags & BadTier2Flags) &&
+                            img.backing->subresource_states.empty() &&
+                            img.backing->state.layout ==
+                                vk::ImageLayout::eShaderReadOnlyOptimal &&
+                            img.backing->state.access_mask == vk::AccessFlagBits2::eShaderRead &&
+                            (img.backing->state.pl_stage &
+                             vk::PipelineStageFlagBits2::eAllGraphics) ==
+                                vk::PipelineStageFlagBits2::eAllGraphics &&
+                            !texture_cache.GetAssociatedDepth(img)) {
+                            tier2_view =
+                                texture_cache.GetImageView(slow.view_memo.view_id).image_view.get();
+                            if (static_cast<VkImageView>(tier2_view) != VK_NULL_HANDLE) {
+                                tier2_ok = true;
+                                img.usage.texture = 1u;
+                                texture_cache.MarkFound(slow.found_id);
+                                texture_cache.NoteMtImageAccess(slow.found_id);
+                                if (slow.found_direct_immutable && !img.scene_proxy &&
+                                    !img.prompt_icon && !img.prompt_atlas &&
+                                    !img.MaybePromptIcon() &&
+                                    !VideoCore::True(img.flags &
+                                                     VideoCore::ImageFlagBits::GpuModified)) {
+                                    fe.qw0 = qw0;
+                                    fe.view = tier2_view;
+                                    fe.dw7_tag = dw7;
+                                    fe.rest_sig = rest_sig;
+                                    fe.id = slow.found_id;
+                                    fe.imm_epoch16 = cur_imm_epoch16;
+                                    fe.last_access_tick8 = cur_tick8;
+                                    fe.res_flags_valid = rflags | 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!tier2_ok) {
+                    fast_ok = false;
+                    break;
+                }
+                image_infos.emplace_back(VK_NULL_HANDLE, tier2_view,
+                                         vk::ImageLayout::eShaderReadOnlyOptimal);
+            }
+            if (fast_ok) {
+                ++texture_set_hits;
+                out_srv_fast += stage_img_cnt;
+                BbStats::native_tex_hits.fetch_add(stage_img_cnt, std::memory_order_relaxed);
+                for (u32 i = 0; i < stage_img_cnt; ++i) {
+                    set_writes[write_index++] = vk::WriteDescriptorSet{
+                        .dstBinding = binding.unified++,
+                        .descriptorCount = 1,
+                        .descriptorType = vk::DescriptorType::eSampledImage,
+                        .pImageInfo = &image_infos[first_image_idx + i],
+                    };
+                }
+            } else {
+                image_infos.resize(first_image_idx);
+            }
+        }
+
+        if (!fast_ok) {
+            for (u32 c = 0; c < Gcn::NUM_COLOR_BUFFERS; ++c) {
+                if (const auto cid = cb_descs[c].first) {
+                    auto& cimg = texture_cache.GetImageUntouched(cid);
+                    if (!cimg.binding.is_target) {
+                        cimg.binding.is_target = 1u;
+                        bound_images.push_back(cid);
+                    }
+                }
+            }
+            if (const auto did = db_desc.first) {
+                auto& dimg = texture_cache.GetImageUntouched(did);
+                if (!dimg.binding.is_target) {
+                    dimg.binding.is_target = 1u;
+                    bound_images.push_back(did);
+                }
+            }
+            std::array<Gcn::Image, Shader::NUM_IMAGES> local_sharps{};
+            for (u32 i = 0; i < stage_img_cnt; ++i) {
+                const auto& idesc = stage.images[i];
+                const auto& sf = idesc.sharp_fetch;
+                u32 raw_dw[8];
+                if (((img_contig_mask >> i) & 1u) != 0u) [[likely]] {
+                    std::memcpy(raw_dw, stage_flat + sf.offsets[0], sizeof(raw_dw));
+                } else {
+                    for (u32 k = 0; k < 8u; ++k) {
+                        raw_dw[k] = stage_flat[sf.offsets[k]];
+                    }
+                }
+                if (allow_raw_intern &&
+                    ((raw_dw[7] >> 24) != VideoCore::DirectTextures::kSrvTagMagic ||
+                     (raw_dw[7] & 0xFFFFu) == 0u) &&
+                    (raw_dw[0] != 0u || (raw_dw[1] & 0x3Fu) != 0u)) {
+                    VideoCore::DirectTextures::RegisterNativeSrv(raw_dw, 0u, false);
+                }
+                if (i == 0u && out_first_srv_dw7) {
+                    *out_first_srv_dw7 = raw_dw[7];
+                }
+                Gcn::Image tsharp{};
+                std::memcpy(&tsharp, raw_dw, sizeof(raw_dw));
+                if (!tsharp.Valid()) {
+                    tsharp = Gcn::Image::Null(idesc.is_depth);
+                } else if (idesc.is_depth) {
+                    const auto dfmt = tsharp.GetDataFmt();
+                    if (dfmt != Gcn::DataFormat::Format16 && dfmt != Gcn::DataFormat::Format32) {
+                        tsharp = Gcn::Image::Null(true);
+                    }
+                }
+                local_sharps[i] = tsharp;
+            }
+            out_srv_slow += stage_img_cnt;
+            BindTextures(stage, nullptr, binding, write_index, barrier, /*on_helper=*/false,
+                         local_sharps.data(), /*bind_samplers=*/false);
+        }
+    }
+
+    // Single-pass direct samplers (zero `UnpackAndCleanSampler` atomic seqlock on O(1) hit).
+    if (stage_smp_cnt != 0u) {
+        Gcn::BorderColorBuffer bc_base{};
+        bc_base.base_addr = ta_bc_base_addr;
+        const u32 color_bias_bits = std::bit_cast<u32>(sampler_lod_bias);
+        const bool aniso_off = BbToggle::Disabled(BbToggle::ForcedAniso);
+        const u8 forced_aniso = aniso_off
+            ? u8(0)
+            : u8(std::clamp(BbSettings::Get().anisotropic.load(std::memory_order_relaxed), 0, 16));
+        const u64 cur_evict_gen = texture_cache.SamplerEvictGeneration();
+        const bool allow_smp_fast =
+            bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SamplerFastCache);
+        static const bool n2_native_tex =
+            gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN2_NativeTextures);
+        u64 local_smp_hits = 0u;
+        for (u32 s = 0; s < stage_smp_cnt; ++s) {
+            const auto& sampler = stage.samplers[s];
+            Gcn::Sampler ssharp{};
+            if (((smp_contig_mask >> s) & 1u) != 0u) [[likely]] {
+                std::memcpy(&ssharp, stage_flat + sampler.sharp_fetch.offsets[0], sizeof(ssharp));
+            } else {
+                ssharp = sampler.GetSharpDirect(stage_flat);
+            }
+            const u32 variant = sampler.is_depth ? 2u : 0u;
+            const u32 dw3 = reinterpret_cast<const u32*>(&ssharp)[3];
+            if (allow_smp_fast &&
+                ((dw3 >> 24) & 0x3Fu) == VideoCore::DirectTextures::kSamplerTagMagic &&
+                native_sampler_cache) [[likely]] {
+                const u32 cand_uid = (dw3 >> 12) & 0xFFFu;
+                if (cand_uid != 0u && cand_uid < VideoCore::DirectTextures::kMaxNativeSamplers)
+                    [[likely]] {
+                    auto& sc = native_sampler_cache[cand_uid];
+                    if (sc.handles[variant] && sc.tagged_sharp == ssharp &&
+                        sc.touched_ticks[variant] == cur_evict_gen &&
+                        sc.forced_aniso == forced_aniso && sc.forced_aniso_off == aniso_off &&
+                        (variant == 2u || sc.bias_bits == color_bias_bits) &&
+                        sc.bc_base.base_addr == bc_base.base_addr) [[likely]] {
+                        ++out_smp_fast;
+                        ++local_smp_hits;
+                        image_infos.push_back(sc.desc_infos[variant]);
+                        set_writes[write_index++] = vk::WriteDescriptorSet{
+                            .dstBinding = binding.unified++,
+                            .descriptorCount = 1,
+                            .descriptorType = vk::DescriptorType::eSampler,
+                            .pImageInfo = &image_infos.back(),
+                        };
+                        continue;
+                    }
+                }
+            }
+            // Point 9 (P9.4): Lock-free 32-entry MRU for untagged & `post_op` (`DisableAniso`)
+            // samplers (avoids repeated `UnpackAndCleanSampler` + `RegisterNativeSampler` mutex).
+            const u32* sdw = reinterpret_cast<const u32*>(&ssharp);
+            const u32 mru_slot =
+                ((sdw[0] ^ (sdw[1] >> 5) ^ (sdw[2] >> 11) ^ sdw[3] ^ (variant << 3)) & 31u);
+            auto& rm = raw_sampler_mru[mru_slot];
+            if (allow_smp_fast && rm.variant == static_cast<u8>(variant) &&
+                rm.evict_gen == cur_evict_gen && rm.raw_sharp == ssharp &&
+                rm.forced_aniso == forced_aniso && rm.forced_aniso_off == aniso_off &&
+                (variant == 2u || rm.bias_bits == color_bias_bits) &&
+                rm.bc_base_addr == bc_base.base_addr) [[likely]] {
+                ++out_smp_fast;
+                ++local_smp_hits;
+                image_infos.push_back(rm.desc_info);
+                set_writes[write_index++] = vk::WriteDescriptorSet{
+                    .dstBinding = binding.unified++,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eSampler,
+                    .pImageInfo = &image_infos.back(),
+                };
+                continue;
+            }
+            ++out_smp_slow;
+            const Gcn::Sampler orig_raw_ssharp = ssharp;
+            auto tagged_ssharp = ssharp;
+            u16 smp_uid = VideoCore::DirectTextures::UnpackAndCleanSampler(ssharp);
+            if (smp_uid == 0u && n2_native_tex) {
+                if (VideoCore::DirectTextures::RegisterNativeSampler(&ssharp) != 0u) {
+                    tagged_ssharp = ssharp;
+                    smp_uid = VideoCore::DirectTextures::UnpackAndCleanSampler(ssharp);
+                }
+            }
+            vk::Sampler vk_sampler{};
+            if (smp_uid != 0u && native_sampler_cache) {
+                ++local_smp_hits;
+                auto& sc = native_sampler_cache[smp_uid];
+                if (!(sc.clean_sharp == ssharp) || sc.forced_aniso != forced_aniso ||
+                    sc.forced_aniso_off != aniso_off ||
+                    sc.bc_base.base_addr != bc_base.base_addr) {
+                    sc.tagged_sharp = tagged_ssharp;
+                    sc.clean_sharp = ssharp;
+                    sc.bias_bits = color_bias_bits;
+                    sc.bc_base = bc_base;
+                    sc.forced_aniso = forced_aniso;
+                    sc.forced_aniso_off = aniso_off;
+                    sc.touched_ticks = {~0ULL, ~0ULL, ~0ULL};
+                    sc.handles = {};
+                    sc.desc_infos = {};
+                } else if (variant != 2u && sc.bias_bits != color_bias_bits) {
+                    sc.bias_bits = color_bias_bits;
+                    sc.touched_ticks[0] = ~0ULL;
+                    sc.touched_ticks[1] = ~0ULL;
+                    sc.handles[0] = VK_NULL_HANDLE;
+                    sc.handles[1] = VK_NULL_HANDLE;
+                    sc.desc_infos[0] = vk::DescriptorImageInfo{};
+                    sc.desc_infos[1] = vk::DescriptorImageInfo{};
+                }
+                if (sc.handles[variant] && sc.touched_ticks[variant] == cur_evict_gen) [[likely]] {
+                    sc.tagged_sharp = tagged_ssharp;
+                    vk_sampler = sc.handles[variant];
+                } else {
+                    auto eff_sharp = ssharp;
+                    ForceAnisotropy(eff_sharp, sampler.is_depth);
+                    vk_sampler = texture_cache.GetSampler(
+                        eff_sharp, bc_base, sampler.is_depth,
+                        sampler.is_depth ? 0.0f : sampler_lod_bias);
+                    sc.tagged_sharp = tagged_ssharp;
+                    sc.handles[variant] = vk_sampler;
+                    sc.desc_infos[variant] = vk::DescriptorImageInfo{
+                        vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral};
+                    sc.touched_ticks[variant] = cur_evict_gen;
+                }
+            } else {
+                ForceAnisotropy(ssharp, sampler.is_depth);
+                vk_sampler = texture_cache.GetSampler(
+                    ssharp, bc_base, sampler.is_depth,
+                    sampler.is_depth ? 0.0f : sampler_lod_bias);
+            }
+            const vk::DescriptorImageInfo dinfo{vk_sampler, VK_NULL_HANDLE,
+                                                vk::ImageLayout::eGeneral};
+            rm.raw_sharp = orig_raw_ssharp;
+            rm.evict_gen = cur_evict_gen;
+            rm.bias_bits = color_bias_bits;
+            rm.bc_base_addr = bc_base.base_addr;
+            rm.desc_info = dinfo;
+            rm.variant = static_cast<u8>(variant);
+            rm.forced_aniso = forced_aniso;
+            rm.forced_aniso_off = aniso_off;
+            image_infos.push_back(dinfo);
+            set_writes[write_index++] = vk::WriteDescriptorSet{
+                .dstBinding = binding.unified++,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eSampler,
+                .pImageInfo = &image_infos.back(),
+            };
+        }
+        if (local_smp_hits != 0u) {
+            BbStats::native_tex_hits.fetch_add(local_smp_hits, std::memory_order_relaxed);
+        }
+    }
 }
 
 // bbport: the PS4 build samples most scene textures with little or no anisotropic filtering.

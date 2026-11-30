@@ -9,6 +9,8 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
+#include <optional>
 
 #include "common/assert.h"
 #include "common/types.h"
@@ -19,12 +21,15 @@ namespace Vulkan {
 
 class ConstantRing {
 public:
-    /// 32 MiB; BB_CONSTANT_RING_MB (diagnostics) another size.
+    /// 32 MiB power-of-2; BB_CONSTANT_RING_MB (diagnostics) rounded up to power-of-2 so
+    /// `Allocate()` uses 1-cycle `& CapacityMask` instead of 3x 64-bit hardware `divq` per CB.
     static inline const u64 Capacity = [] {
         const char* env = std::getenv("BB_CONSTANT_RING_MB");
         const u64 mb = env ? std::strtoull(env, nullptr, 10) : 0;
-        return (mb ? mb : 32ull) << 20;
+        const u64 raw = (mb ? mb : 32ull) << 20;
+        return std::bit_ceil(raw);
     }();
+    static inline const u64 CapacityMask = Capacity - 1ull;
 
     ConstantRing(const Instance& instance, Scheduler& scheduler_)
         : scheduler{scheduler_},
@@ -38,39 +43,33 @@ public:
 
     /// Stage A: `size` bytes at `alignment`; returns the ring offset, or nullopt when the ring is
     /// still in use by the GPU (the caller leaves the binding to stage B).
-    std::optional<u64> Allocate(u64 size, u64 alignment) {
-        // Proactively drain completed stamps before the 1024-entry SPSC queue can fill during
-        // long bursts of tiny menu/loading submissions prior to the first 32 MiB wrap.
-        if (stamps_head.load(std::memory_order_relaxed) -
-                stamps_tail.load(std::memory_order_relaxed) >=
-            (stamps.size() / 2)) [[unlikely]] {
-            Retire();
+    [[gnu::always_inline]] std::optional<u64> Allocate(u64 size, u64 alignment) noexcept {
+        u64 at = (position + alignment - 1ull) & ~(alignment - 1ull);
+        u64 off = at & CapacityMask;
+        if (off + size > Capacity) [[unlikely]] {
+            at += Capacity - off; // wrap to the ring start
+            off = 0ull;
         }
-        u64 at = (position + alignment - 1) & ~(alignment - 1);
-        if (at % Capacity + size > Capacity) {
-            at += Capacity - at % Capacity; // wrap to the ring start
-        }
-        const auto in_use = [&] { return at + size > Capacity && at + size - Capacity > retired; };
-        if (in_use()) {
+        if (at + size > Capacity && (at + size - Capacity) > retired) [[unlikely]] {
             Retire();
-            if (in_use()) {
+            if (at + size > Capacity && (at + size - Capacity) > retired) {
                 return std::nullopt;
             }
         }
         position = at + size;
-        return at % Capacity;
+        return off;
     }
 
     /// Stage A: checks whether `size` bytes at `alignment` fit without advancing `position`.
     [[nodiscard]] bool HasFreeSpace(u64 size, u64 alignment = 256) noexcept {
-        u64 at = (position + alignment - 1) & ~(alignment - 1);
-        if (at % Capacity + size > Capacity) {
-            at += Capacity - at % Capacity;
+        u64 at = (position + alignment - 1ull) & ~(alignment - 1ull);
+        const u64 off = at & CapacityMask;
+        if (off + size > Capacity) [[unlikely]] {
+            at += Capacity - off;
         }
-        const auto in_use = [&] { return at + size > Capacity && at + size - Capacity > retired; };
-        if (in_use()) {
+        if (at + size > Capacity && (at + size - Capacity) > retired) [[unlikely]] {
             Retire();
-            if (in_use()) {
+            if (at + size > Capacity && (at + size - Capacity) > retired) {
                 return false;
             }
         }
@@ -97,6 +96,11 @@ public:
     /// submission tick are merged: only the last end per tick is published. Always flushes any
     /// older tick's pending end even when `end == pending_end` so a full ring can never starve.
     void Stamp(u64 end) {
+        if (stamps_head.load(std::memory_order_relaxed) -
+                stamps_tail.load(std::memory_order_relaxed) >=
+            (stamps.size() / 2)) [[unlikely]] {
+            Retire();
+        }
         const u64 tick = scheduler.CurrentTick();
         if (tick != pending_tick && pending_end != last_published) {
             Publish(pending_end, pending_tick);

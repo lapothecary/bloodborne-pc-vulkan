@@ -1746,20 +1746,29 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
             }
             auto& info = st.program->info;
             info.pgm_base = base;
-            info.user_data = pgm->user_data;
             const u32 hw_idx = static_cast<u32>(st.hw_stage);
             const u64 cur_ud_epoch =
                 (can_cache_flat && hw_idx < 6u) ? liverpool->stage_ud_epoch[hw_idx] : 0ULL;
-            if (cur_inv_epoch != 0u) [[likely]] {
-                const u32 flat_res = info.RefreshFlatBufCached(cur_ud_epoch, cur_inv_epoch);
+            if (cur_inv_epoch != 0u && cur_ud_epoch != 0u && !Shader::flat_buf_replay &&
+                info.last_flat_inv_epoch == cur_inv_epoch &&
+                info.last_flat_ud_epoch == cur_ud_epoch &&
+                info.flattened_ud_buf.size() == info.srt_info.flattened_bufsize_dw) [[likely]] {
                 if (audit) [[unlikely]] {
-                    BbCp::Diagnostics::NoteFastPsoAudit(
-                        flat_res == 0u ? 3u : (flat_res == 1u ? 4u : 5u));
+                    BbCp::Diagnostics::NoteFastPsoAudit(4u);
                 }
             } else {
-                info.RefreshFlatBuf();
-                if (audit) [[unlikely]] {
-                    BbCp::Diagnostics::NoteFastPsoAudit(3u);
+                info.user_data = pgm->user_data;
+                if (cur_inv_epoch != 0u) [[likely]] {
+                    const u32 flat_res = info.RefreshFlatBufCached(cur_ud_epoch, cur_inv_epoch);
+                    if (audit) [[unlikely]] {
+                        BbCp::Diagnostics::NoteFastPsoAudit(
+                            flat_res == 0u ? 3u : (flat_res == 1u ? 4u : 5u));
+                    }
+                } else {
+                    info.RefreshFlatBuf();
+                    if (audit) [[unlikely]] {
+                        BbCp::Diagnostics::NoteFastPsoAudit(3u);
+                    }
                 }
             }
             if (info.has_fetch_shader) {

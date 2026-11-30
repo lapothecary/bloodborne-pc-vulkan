@@ -607,7 +607,7 @@ ApplyDirectStateSubOp(Gcn::Regs& regs, Gcn::RegDirty* dirty, bool track_all, Dir
     return true;
 }
 
-[[gnu::noinline]] bool ApplyDrawBundlePacket(
+bool ApplyDrawBundlePacket(
     Regs& regs, RegDirty* dirty, bool track_all, u32 op_word, const u32* body, u32 body_words,
     u64* pso_sig_epoch, u64* dyn_reg_epoch, u64* pso_non_shader_epoch = nullptr,
     u64* stage_ud_epoch = nullptr,
@@ -672,7 +672,7 @@ ApplyDirectStateSubOp(Gcn::Regs& regs, Gcn::RegDirty* dirty, bool track_all, Dir
     return true;
 }
 
-[[gnu::noinline]] bool ApplySetRenderTargetPacket(
+bool ApplySetRenderTargetPacket(
     Regs& regs, RegDirty* dirty, bool track_all, DirectVk::Op vk_op, u32 op_word, const u32* body,
     u32 body_words, u64* pso_sig_epoch, u64* dyn_reg_epoch, u64* pso_non_shader_epoch = nullptr,
     CommandProcessor::DirectStateTrack* direct_state = nullptr) noexcept {

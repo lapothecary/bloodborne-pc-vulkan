@@ -3198,7 +3198,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
     h.fast_pso_hit_pct = (dfh + dff) > 0 ? float(100.0 * double(dfh) / double(dfh + dff)) : 100.0f;
     h.fast_pso_full_pf = float(double(dff) * inv_f);
     h.a_sync_base_ms = a_sync_base_ms;
-    h.a_pipelined_breakdown = (h.b_total_ms >= 0.02f || a_draw_ms >= 0.02f);
+    h.a_pipelined_breakdown = (h.b_total_ms >= 0.02f);
     if (h.a_pipelined_breakdown) {
         const float a_post_only_ms = std::max(0.0f, a_postdraw_ms - h.a_ring_ms);
         const float a_draw_misc_ms = std::max(0.0f, a_draw_ms - a_pipeline_ms - a_postdraw_ms);
@@ -3222,6 +3222,27 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         h.a_submit_sync_ms = a_sync_base_ms;
         h.a_decode_pso_ms = std::max(0.0f, h.a_total_ms - (h.a_buf_ring_ms + h.a_tex_desc_ms +
                                                            h.a_state_draw_ms + h.a_submit_sync_ms));
+        // Mirror unified thread Vulkan sub-sections into `B_Sub` telemetry so `[bb_frame]`
+        // shows exact per-function timing in 2-pipeline mode too.
+        h.b_bind_buf_ms = cyc_to_ms(dca[BbSections::BindBuffers]);
+        h.b_vtx_idx_ms = cyc_to_ms(dca[BbSections::ResolveVertexBuffers] +
+                                   dca[BbSections::ResolveIndexBuffer]);
+        h.b_bind_tex_ms = cyc_to_ms(dca[BbSections::BindTextures]);
+        h.b_pipe_bind_ms = cyc_to_ms(dca[BbSections::PipelineBind]);
+        h.b_prep_state_ms = cyc_to_ms(dca[BbSections::PrepareRenderState]);
+        h.b_begin_rp_ms = cyc_to_ms(dca[BbSections::BeginRendering]);
+        h.b_emit_vtx_ms = cyc_to_ms(dca[BbSections::EmitVertexBuffers]);
+        h.b_dyn_state_ms = cyc_to_ms(dca[BbSections::UpdateDynamicState]);
+        h.b_kick_ms = cyc_to_ms(dca[BbSections::Kick]);
+        h.b_motion_hle_ms = cyc_to_ms(dca[BbSections::Motion] + dca[BbSections::Preupload] +
+                                      dca[BbSections::DispatchRecord]);
+        h.b_occ_sort_ms = cyc_to_ms(dca[BbSections::BOccSort]);
+        h.b_draw_emit_ms = cyc_to_ms(dca[BbSections::BDrawEmit]);
+        const float u_state_sum = h.b_prep_state_ms + h.b_begin_rp_ms + h.b_emit_vtx_ms +
+                                  h.b_dyn_state_ms + h.b_kick_ms + h.b_motion_hle_ms;
+        h.b_draw_misc_ms = std::max(
+            0.0f, cyc_to_ms(dca[BbSections::DrawRecord]) - (a_buf_only_ms + h.a_tex_desc_ms +
+                                                            u_state_sum));
     }
 
     // CPU 1 (Main Thread) 5-bucket X-Ray breakdown for live F9 overlay (zero overhead: ~50 tasks/f).
@@ -3809,9 +3830,11 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             static_cast<unsigned long long>(shd.worker_direct_hits),
             h.game_cpu_work_ms, h.avg_game_cpu_work_ms, h.main_sync_wait_ms, h.avg_main_sync_wait_ms,
             h.fps_cap_sleep_ms, h.avg_fps_cap_sleep_ms, h.gnm_wait_ms, h.avg_gnm_wait_ms,
-            ns_on ? "CPU 2. Native Stream (Cull & Pack)" : "CPU 2. Stage A (DirectVk RHI)",
+            h.a_pipelined_breakdown
+                ? (ns_on ? "CPU 2. Native Stream (Cull & Pack)" : "CPU 2. Stage A (DirectVk RHI)")
+                : (ns_on ? "CPU 2. Native Vulkan (Unified)" : "CPU 2. DirectVk RHI (Unified)"),
             h.a_total_ms, h.avg_a_total_ms,
-            h.a_pipelined_breakdown ? (ns_on ? "2a.CmdStream" : "2a.PM4+Regs") : "2a.PM4+FastPSO",
+            h.a_pipelined_breakdown ? (ns_on ? "2a.CmdStream" : "2a.PM4+Regs") : "2a.Cmd+Cull+PSO",
             h.a_decode_pso_ms,
             h.a_pipelined_breakdown ? (ns_on ? "2b.DirectPso" : "2b.FastPSO") : "2b.Buf+Vtx+Ring",
             h.a_buf_ring_ms,
@@ -4760,9 +4783,13 @@ void FpsCounter() {
                                        : (h.avg_gnm_wait_ms + (thread_syncing ? h.avg_main_sync_wait_ms : 0.0f));
         row_cpu(sync_row_label, sync_row_now, sync_row_avg, h.bottleneck_kind == 4, true);
         const bool ns_hud = bb_native_stream::Enabled();
-        row_cpu(ns_hud ? "CPU 2. Native Stream (Cull & Pack)" : "CPU 2. Stage A (DirectVk RHI)",
-                h.a_total_ms, h.avg_a_total_ms, h.bottleneck_kind == 2);
         const bool stage_b_active = (h.b_total_ms >= 0.02f || h.avg_b_total_ms >= 0.02f);
+        row_cpu(stage_b_active
+                    ? (ns_hud ? "CPU 2. Native Stream (Cull & Pack)"
+                              : "CPU 2. Stage A (DirectVk RHI)")
+                    : (ns_hud ? "CPU 2. Native Vulkan (Unified)"
+                              : "CPU 2. DirectVk RHI (Unified)"),
+                h.a_total_ms, h.avg_a_total_ms, h.bottleneck_kind == 2);
         if (xray) {
             if (h.a_pipelined_breakdown) {
                 row_cpu_sub(ns_hud ? "  2a. DirectVk CmdStream" : "  2a. PM4 Decode & Regs",
@@ -4784,18 +4811,20 @@ void FpsCounter() {
                 if (!stage_b_active || h.a_state_draw_ms >= 0.015f || h.avg_a_state_draw_ms >= 0.015f) {
                     row_cpu_sub("  2d. RenderPass, State & Draws", h.a_state_draw_ms, h.avg_a_state_draw_ms);
                 }
-                row_cpu_sub("  2e. Queue Submit & Sync", h.a_submit_sync_ms, h.avg_a_submit_sync_ms);
+                row_cpu_sub("  2e. Tasks, Copies & Sync", h.a_submit_sync_ms, h.avg_a_submit_sync_ms);
             }
         }
-        row_cpu(ns_hud ? "CPU 3. Vulkan Record (Native)" : "CPU 3. Stage B (Vulkan Record)",
-                h.b_total_ms, h.avg_b_total_ms, h.bottleneck_kind == 3);
-        if (xray && stage_b_active) {
-            row_cpu_sub("  3a. Buffers, Vtx/Idx & VRAM", h.b_buffers_ms, h.avg_b_buffers_ms);
-            row_cpu_sub("  3b. Textures & PushDesc", h.b_tex_desc_ms, h.avg_b_tex_desc_ms);
-            row_cpu_sub("  3c. RenderPass, State & Draws", h.b_state_pass_ms, h.avg_b_state_pass_ms);
-            row_cpu_sub("  3d. Async Tasks & Copies", h.b_tasks_ms, h.avg_b_tasks_ms);
-            row_cpu_sub(ns_hud ? "  3e. Stream & UI Bridge" : "  3e. Pipe Packet & Regs",
-                        h.b_packet_misc_ms, h.avg_b_packet_misc_ms);
+        if (stage_b_active) {
+            row_cpu(ns_hud ? "CPU 3. Vulkan Record (Native)" : "CPU 3. Stage B (Vulkan Record)",
+                    h.b_total_ms, h.avg_b_total_ms, h.bottleneck_kind == 3);
+            if (xray) {
+                row_cpu_sub("  3a. Buffers, Vtx/Idx & VRAM", h.b_buffers_ms, h.avg_b_buffers_ms);
+                row_cpu_sub("  3b. Textures & PushDesc", h.b_tex_desc_ms, h.avg_b_tex_desc_ms);
+                row_cpu_sub("  3c. RenderPass, State & Draws", h.b_state_pass_ms, h.avg_b_state_pass_ms);
+                row_cpu_sub("  3d. Async Tasks & Copies", h.b_tasks_ms, h.avg_b_tasks_ms);
+                row_cpu_sub(ns_hud ? "  3e. Stream & UI Bridge" : "  3e. Pipe Packet & Regs",
+                            h.b_packet_misc_ms, h.avg_b_packet_misc_ms);
+            }
         }
 
         // Full 10-pass + 21-subpass Hardware GPU Render Pass Breakdown

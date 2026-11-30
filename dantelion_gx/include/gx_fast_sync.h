@@ -12,7 +12,10 @@
 extern "C" {
 // 16 cache-line-isolated TTAS spinlock words defined in GXRenderJobQueueAndFlipPacer.cpp.
 // Shared across all GXRenderJobQueue::jobQueueMutex call sites (all inside dantelion_gx).
-alignas(64) extern uint32_t g_gx_job_queue_spinlocks[16 * 16];
+// Explicit hidden visibility is mandatory so Stage-1 ELF -fPIC emits direct RIP-relative
+// `leaq` instead of `@GOTPCREL` (which LLVM's Win32 COFF assembler miscompiles into a
+// direct `movq` reading zeroed `.bss` contents as a NULL base pointer).
+__attribute__((visibility("hidden"))) alignas(64) extern uint32_t g_gx_job_queue_spinlocks[16 * 16];
 }
 
 namespace gx_fast_sync {

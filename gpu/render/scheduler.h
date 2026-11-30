@@ -379,6 +379,9 @@ public:
     /// dispatch: nothing but the dynamic state and the render pass carries over to the next
     /// command) a long enough segment is cut there, and the next one goes to another thread.
     void KickRecording(bool force = false);
+    void SetKickThresholdBytes(u32 bytes) noexcept {
+        kick_threshold_bytes = bytes;
+    }
 
     /// Work that may not span command buffers or render pass instances (an occlusion
     /// query, vk_occlusion.h). While one is set, Suspend is called before every boundary (a
@@ -815,6 +818,7 @@ private:
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
     size_t segment_bytes = 0;          ///< closures of the current segment handed over or retired
     size_t split_bytes = 0;            ///< segment length at which the stream is cut
+    u32 kick_threshold_bytes = 16 * 1024; ///< chunk bytes before handing over to `bb:VkRecorder`
     bool resume_rendering = false;     ///< a cut closed the render pass with render_state
     void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
     std::unique_ptr<RecordChunk> record_chunk;

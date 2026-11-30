@@ -178,6 +178,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DISABLE_HTTPS` | =1: the game's HTTPS requests go out as plain HTTP (online) |
 | `BB_DRAW_BUNDLE` | =1 / 0: opt-in fuse per-draw DirectVk state + draw packets into Op::DrawBundle (default 0) |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
+| `BB_UNIFIED_PIPE` | =1 / 0: Unified 2-pipeline Native Vulkan mode (eliminates Stage A/B split, DrawPipe & Resolve0; auto when BB_DRAW_PIPE=0) |
 | `BB_FAST_LOAD` | =0 / 1: host SIMD zlib .dcx decompression, 500 Hz loading-screen pacer, P-core loader affinity, and async save fsync (default 1) |
 | `BB_FAST_WRITER_FAULTS` | =1: fast path for guest write faults (off: a device loss on a GTX 1050) |
 | `BB_FAULT_WINDOW` | =KiB: window unprotected around a guest write fault (default 256) |

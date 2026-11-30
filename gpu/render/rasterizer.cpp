@@ -1265,6 +1265,16 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             draw_pipe->StartResolvers(&ResolvePacket, resolvers);
             std::printf("GPU: %u constant resolve workers (BB_RESOLVE_WORKERS)\n", resolvers);
         }
+        scheduler.SetKickThresholdBytes(32 * 1024);
+    } else if (UnifiedPipeWanted()) {
+        unified_pipe = true;
+        scheduler.SetKickThresholdBytes(48 * 1024);
+        constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+        light_tile_batcher = std::make_unique<LightTileBatcher>();
+        vsm_shadow_memo = std::make_unique<VsmShadowMemo>();
+        vfx_ui_batcher = std::make_unique<VfxUiBatcher>();
+        native_consumer = std::make_unique<NativeStreamConsumer>();
+        std::printf("GPU: Unified 2-pipeline Native Vulkan mode active (BB_UNIFIED_PIPE=1, zero Stage A/B split)\n");
     }
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
@@ -2686,12 +2696,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     // bbport: with the draw pipeline this thread only selects the pipeline and hands the draw
     // to the recording thread (DrawRecord there); draws FilterDraw handles itself run here.
     const bool pipelined = UseDrawPipe();
+    const bool unified = !pipelined && UseUnifiedPipe();
     if (pipelined && !FilterDrawPasses() &&
         !BbToggle::Disabled(BbToggle::PipelinedMemoryWrites)) {
         PostDraw(nullptr, nullptr, false, 0);
         return;
     }
-    if (!pipelined || !FilterDrawPasses()) {
+    if ((!pipelined && !unified) || !FilterDrawPasses()) {
         DrainDrawPipe(DrawPipe::ReasonDraw);
         BB_SECTION(Task);
         FrameCapture::Poll();
@@ -2723,18 +2734,19 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             liverpool->last_db_uid, liverpool->direct_state.rs_id, liverpool->direct_state.bs_id,
             liverpool->direct_state.ds_id, *pipeline);
     }
-    if (pipelined && FilterDrawPasses()) {
+    if ((pipelined || unified) && FilterDrawPasses()) {
         const bool run_stage_a_occ =
             scene_occlusion_culler && scene_occlusion_culler->stage_a_occ_cull && OnStageA();
         u16 occ_handoff = run_stage_a_occ ? kOccNoProbe : kOccStageBFallback;
         u8 gbuf_bucket = 0xFFu;
+        if (vfx_ui_batcher && vfx_ui_batcher->HasPendingDraws() &&
+            vfx_ui_batcher->CurrentPipeline() != pipeline) {
+            BB_SECTION(ACullBatch);
+            BB_SECTION(ACullVfx);
+            vfx_ui_batcher->Flush(*this);
+        }
         {
             BB_SECTION(ACullBatch);
-            if (vfx_ui_batcher && vfx_ui_batcher->HasPendingDraws() &&
-                vfx_ui_batcher->CurrentPipeline() != pipeline) {
-                BB_SECTION(ACullVfx);
-                vfx_ui_batcher->Flush(*this);
-            }
             {
                 BB_SECTION(ACullMicro);
                 if (OnStageA() && TryCullMicroShadowDraw(pipeline, is_indexed)) {
@@ -2778,8 +2790,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             run_stage_a_occ && camera_motion && camera_motion->Enabled() &&
             liverpool->regs.color_buffers[0] &&
             FrameCapture::IsDisplayBuffer(liverpool->regs.color_buffers[0].Address());
-        PostDraw(pipeline, used_prepared, is_indexed, index_offset, nullptr, nullptr, nullptr,
-                 occ_handoff, gbuf_bucket);
+        if (unified) {
+            ExecuteUnifiedDraw(pipeline, used_prepared, is_indexed, index_offset, nullptr, nullptr,
+                               nullptr, occ_handoff, gbuf_bucket);
+        } else {
+            PostDraw(pipeline, used_prepared, is_indexed, index_offset, nullptr, nullptr, nullptr,
+                     occ_handoff, gbuf_bucket);
+        }
         if (is_display_pass_draw) [[unlikely]] {
             scene_occlusion_culler->NoteStageAFrameStart();
         }
@@ -5308,6 +5325,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
     DrawIndirectRecord(pipeline, is_indexed, indirect);
+    if (UseUnifiedPipe()) {
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+        if (native_consumer) {
+            native_consumer->OnLegacyDraw(false);
+        }
+    }
 }
 
 void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
@@ -5526,6 +5550,13 @@ void Rasterizer::DispatchDirect() {
         return;
     }
     DispatchRecord(pipeline);
+    if (UseUnifiedPipe()) {
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+        if (native_consumer) {
+            native_consumer->OnLegacyDraw(false);
+        }
+    }
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
@@ -5690,6 +5721,13 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         return;
     }
     DispatchIndirectRecord(pipeline, address + offset, size);
+    if (UseUnifiedPipe()) {
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+        if (native_consumer) {
+            native_consumer->OnLegacyDraw(false);
+        }
+    }
 }
 
 void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr address,
@@ -5853,7 +5891,7 @@ void Rasterizer::OnSubmit() {
         }
         if (native_srv_fast_cache) {
             for (u32 i = 0; i < VideoCore::DirectTextures::kMaxNativeSrvs; ++i) {
-                native_srv_fast_cache[i].valid = 0u;
+                native_srv_fast_cache[i].res_flags_valid = 0u;
                 native_srv_fast_cache[i].view = vk::ImageView{};
                 native_srv_fast_cache[i].imm_epoch16 = 0u;
             }

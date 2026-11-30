@@ -244,6 +244,33 @@ public:
         return key;
     }
 
+    /// Point 9 (P9.3): Immutable per-pipeline `bb_native_stream` eligibility & layout metadata
+    /// precomputed once at `GraphicsPipeline` construction (replaces ~225k per-draw stage/buffer/
+    /// image/offset checks per frame in both Unified 2-Pipeline and 3-Pipeline `PostDraw`).
+    struct NativeStreamMeta {
+        static constexpr u8 kEligible = 1u << 0;
+        static constexpr u8 kRawSmpOk = 1u << 1;
+        static constexpr u8 kSpecialPs = 1u << 2;
+        static constexpr u32 kMaxNativeStageImages = 24u;
+        u8 flags = 0u;
+        u8 reject_reason = 0u; ///< Matches `NativeStageAReject` when !(flags & kEligible)
+        u8 num_active_stages = 0u;
+        u8 need_flat_mask = 0u; ///< bit i => active stage i requires non-empty `flattened_ud_buf`
+        u8 vs_slot = 0xFFu;
+        u8 ps_slot = 0xFFu;
+        u16 total_desc = 0u;
+        u64 vs_hash = 0u;
+        u64 ps_hash = 0u;
+        std::array<const Shader::Info*, Shader::Info::MaxUdSnapshots> active_stages{};
+        std::array<u32, Shader::Info::MaxUdSnapshots> img_contig_mask{}; ///< bit j => img j offsets[0..7] contiguous
+        std::array<u32, Shader::Info::MaxUdSnapshots> buf_contig_mask{}; ///< bit b => non-special buf b offsets[0..3] contiguous, post_op==None
+        std::array<u16, Shader::Info::MaxUdSnapshots> smp_contig_mask{}; ///< bit s => smp s offsets[0..3] contiguous, post_op==None
+    };
+
+    [[nodiscard]] const NativeStreamMeta& GetNativeStreamMeta() const noexcept {
+        return native_stream_meta;
+    }
+
     void UpdateStageHash(u32 sw_stage, u64 new_hash) noexcept {
         if (sw_stage < key.stage_hashes.size()) {
             key.stage_hashes[sw_stage] = new_hash;
@@ -263,6 +290,7 @@ public:
 private:
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
+    NativeStreamMeta native_stream_meta{};
 };
 
 struct ClipDistanceShaderKey {

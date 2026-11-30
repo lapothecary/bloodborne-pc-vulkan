@@ -630,7 +630,9 @@ public:
     }
 
     static bool DrawPipeWanted();
+    static bool UnifiedPipeWanted();
     bool UseDrawPipe() const;
+    bool UseUnifiedPipe() const noexcept;
     bool OnStageA() const;
 
     template <typename Func>
@@ -791,6 +793,14 @@ private:
                   const IndirectDraw* indirect = nullptr,
                   const BatchedLightDrawOverride* batch_override = nullptr,
                   u16 occ_handoff = kOccNoProbe, u8 gbuf_bucket = 0xFFu);
+    /// Unified 2-pipeline mode (`BB_UNIFIED_PIPE=1`): executes a draw directly on the single
+    /// native Vulkan thread with zero `DrawPipe` / `NativeStream` serialization or `Resolve0`.
+    void ExecuteUnifiedDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
+                            bool is_indexed, u32 index_offset,
+                            const Gcn::ComputeProgram* cs = nullptr,
+                            const IndirectDraw* indirect = nullptr,
+                            const BatchedLightDrawOverride* batch_override = nullptr,
+                            u16 occ_handoff = kOccNoProbe, u8 gbuf_bucket = 0xFFu);
     /// Everything of a direct dispatch after the pipeline selection (GPU thread or stage B).
     void DispatchRecord(const ComputePipeline* pipeline);
     /// The compute registers of the dispatch being recorded.
@@ -831,6 +841,14 @@ private:
                             Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                             u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast,
                             u32& out_smp_slow, u32* out_srv_uid_miss = nullptr);
+    /// Point 9 (P9.2 / P9.3 / P9.4): Single-pass Unified direct SRV + Sampler binder reading
+    /// `T#`/`S#` straight from `stage_flat` using 32-byte `NativeSrvFastEntry`, precomputed
+    /// `img_contig_mask`/`smp_contig_mask`, and lock-free `raw_sampler_mru`.
+    void BindDirectTextures(const Shader::Info& stage, const u32* stage_flat, u32 ta_bc_base,
+                            u32 img_contig_mask, u16 smp_contig_mask,
+                            Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
+                            u32& out_srv_fast, u32& out_srv_slow, u32& out_smp_fast,
+                            u32& out_smp_slow, u32* out_first_srv_dw7 = nullptr);
     void BindNativeSamplers(const Shader::Info& stage, std::span<const u32> samplers,
                             u32 ta_bc_base, Shader::Backend::Bindings& binding, u32& write_index,
                             u32& out_smp_fast, u32& out_smp_slow);
@@ -1066,17 +1084,23 @@ private:
     std::array<ImageDescCacheEntry, 4096> image_desc_cache{};
     /// N2.1: Direct O(1) 65,536-slot Stage-B SRV/UAV cache indexed by T#.dw[7] uid16 (0 hash evictions).
     std::unique_ptr<ImageDescCacheEntry[]> native_srv_cache;
-    /// Phase 3.4: Compact 32-byte ready VkImageView mirror for settled DirectImmutable read-only
-    /// SRVs indexed by T#.dw[7] uid16, matched via 64-bit qw0 + 32-bit dw7_tag (0 32B memcmp).
+    /// Point 9 (P9.3): Compact 32-byte ready VkImageView mirror (`2.0 MiB` total — 2x L2 cache
+    /// density vs 64B) for settled DirectImmutable read-only SRVs indexed by T#.dw[7] uid16,
+    /// carrying `qw0 + rest_sig(dw2..dw6) + dw7_tag` for full 28-byte integrity + `last_access_tick8`
+    /// guard (zero seqlock reads, zero cold `Image` touches per draw).
+    static inline u32 ComputeSrvRestSig(const u32* dw) noexcept {
+        return dw[2] ^ std::rotl(dw[3], 7) ^ std::rotl(dw[4], 13) ^ std::rotl(dw[5], 19) ^
+               std::rotl(dw[6], 25);
+    }
     struct alignas(32) NativeSrvFastEntry {
         u64 qw0 = 0;
         vk::ImageView view{};
         u32 dw7_tag = 0;
+        u32 rest_sig = 0;
         VideoCore::ImageId id{};
         u16 imm_epoch16 = 0;
-        u8 res_flags = 0xFFu;
-        u8 valid = 0u;
-        u32 pad = 0;
+        u8 last_access_tick8 = 0xFFu;
+        u8 res_flags_valid = 0u; ///< bit 0 = valid, bits 1..7 = res_flags
     };
     static_assert(sizeof(NativeSrvFastEntry) == 32);
     std::unique_ptr<NativeSrvFastEntry[]> native_srv_fast_cache;
@@ -1093,6 +1117,19 @@ private:
         std::array<vk::DescriptorImageInfo, 3> desc_infos{};
     };
     std::unique_ptr<NativeSamplerStageBEntry[]> native_sampler_cache;
+    /// Point 9 (P9.4): Lock-free 32-entry MRU for untagged & `post_op` (`DisableAniso`) samplers
+    /// in `BindDirectTextures` (eliminates repeated `RegisterNativeSampler` mutex locks).
+    struct RawSamplerMruEntry {
+        Gcn::Sampler raw_sharp{};
+        u64 evict_gen = ~0ULL;
+        u32 bias_bits = 0u;
+        u32 bc_base_addr = 0u;
+        vk::DescriptorImageInfo desc_info{};
+        u8 variant = 0xFFu;
+        u8 forced_aniso = 0u;
+        bool forced_aniso_off = false;
+    };
+    std::array<RawSamplerMruEntry, 32> raw_sampler_mru{};
     /// Phase 4.1: Heap-allocated wait-free seqlock publication mirrors for DirectSrvs [65536] and
     /// DirectSamplers [4096] read concurrently by `GXWorker:1..5` and Stage B (+0 B PT_TLS).
     struct alignas(32) MtSrvPublishEntry {
@@ -1721,6 +1758,7 @@ private:
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;
+    bool unified_pipe = false;
 
     /// BB_HONEST_LABELS (SignalAfterGpu). Last: its thread stops before the scheduler goes.
     struct GpuSignal {

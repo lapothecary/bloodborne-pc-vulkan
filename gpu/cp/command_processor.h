@@ -211,6 +211,9 @@ public:
     /// Stage 2A: Invalidated on submission start, ClearState, InitHwState, DMA/Copy/WriteData,
     /// ExecuteSecondaryCmds, and Raw PM4 register writes / draws.
     u64 flat_invalidation_epoch = 1;
+    /// Point 9 (P9.2): Monotonic graphics submission sequence (`BeginGraphics`), used for
+    /// zero-XXH3 `cueHeap` constant-ring memoization (`(addr, size, subm_seq, cue_stamp)`).
+    u64 graphics_subm_seq = 1;
     /// Stage 2A: True when the active draw originated from DirectVk (`dantelion_gx`).
     bool current_draw_is_direct_vk = false;
     /// Stage 3B-1: Lazily allocated NativeCmdStream shadow producer & Gcn::Regs parity verifier

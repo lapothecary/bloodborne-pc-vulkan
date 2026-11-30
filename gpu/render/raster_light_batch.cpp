@@ -1703,30 +1703,36 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
         }
         ++lp.dyn_reg_epoch;
 
-        StageBChunks& cur_chunks = chunk_bufs[cur_chunk_idx];
-        cur_chunks = g.base_chunks;
-        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, num_indices) / 4u),
-                          &lp.regs.num_indices, 1u);
-        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, index_offset) / 4u),
-                          &lp.regs.index_offset, 1u);
-        const u32 prim_u32 = static_cast<u32>(lp.regs.primitive_type);
-        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, primitive_type) / 4u),
-                          &prim_u32, 1u);
-        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, depth_control) / 4u),
-                          &lp.regs.depth_control, 1u);
-        set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, screen_scissor) / 4u),
-                          &lp.regs.screen_scissor, 2u);
-        if (g.has_vport_scissor) {
+        const bool track_pipe_dirty = rasterizer.UseDrawPipe();
+        if (track_pipe_dirty) {
+            StageBChunks& cur_chunks = chunk_bufs[cur_chunk_idx];
+            cur_chunks = g.base_chunks;
+            set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, num_indices) / 4u),
+                              &lp.regs.num_indices, 1u);
+            set_stage_b_words(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, index_offset) / 4u),
+                              &lp.regs.index_offset, 1u);
+            const u32 prim_u32 = static_cast<u32>(lp.regs.primitive_type);
             set_stage_b_words(cur_chunks,
-                              static_cast<u32>(offsetof(Gcn::Regs, viewport_scissors) / 4u),
-                              &lp.regs.viewport_scissors[0], 2u);
-        }
-        if (!any_emitted) {
-            lp.pipe_dirty = saved_dirty;
-            MarkStageBDiffDirty(saved_chunks, cur_chunks, lp.pipe_dirty);
-        } else {
-            lp.pipe_dirty.Clear();
-            MarkStageBDiffDirty(chunk_bufs[cur_chunk_idx ^ 1u], cur_chunks, lp.pipe_dirty);
+                              static_cast<u32>(offsetof(Gcn::Regs, primitive_type) / 4u),
+                              &prim_u32, 1u);
+            set_stage_b_words(cur_chunks,
+                              static_cast<u32>(offsetof(Gcn::Regs, depth_control) / 4u),
+                              &lp.regs.depth_control, 1u);
+            set_stage_b_words(cur_chunks,
+                              static_cast<u32>(offsetof(Gcn::Regs, screen_scissor) / 4u),
+                              &lp.regs.screen_scissor, 2u);
+            if (g.has_vport_scissor) {
+                set_stage_b_words(cur_chunks,
+                                  static_cast<u32>(offsetof(Gcn::Regs, viewport_scissors) / 4u),
+                                  &lp.regs.viewport_scissors[0], 2u);
+            }
+            if (!any_emitted) {
+                lp.pipe_dirty = saved_dirty;
+                MarkStageBDiffDirty(saved_chunks, cur_chunks, lp.pipe_dirty);
+            } else {
+                lp.pipe_dirty.Clear();
+                MarkStageBDiffDirty(chunk_bufs[cur_chunk_idx ^ 1u], cur_chunks, lp.pipe_dirty);
+            }
         }
 
         const BatchedLightDrawOverride draw_ovr{
@@ -1749,14 +1755,16 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
     lp.last_db_extent = saved_db_extent;
     lp.last_cb_uid = saved_cb_uid;
     lp.last_db_uid = saved_db_uid;
-    if (any_emitted) {
-        lp.pipe_dirty.Clear();
-        lp.pipe_dirty.blocks |= saved_dirty.blocks;
-        MarkStageBDiffDirty(chunk_bufs[cur_chunk_idx ^ 1u], saved_chunks, lp.pipe_dirty);
-    } else {
-        lp.pipe_dirty = saved_dirty;
+    if (rasterizer.UseDrawPipe()) {
+        if (any_emitted) {
+            lp.pipe_dirty.Clear();
+            lp.pipe_dirty.blocks |= saved_dirty.blocks;
+            MarkStageBDiffDirty(chunk_bufs[cur_chunk_idx ^ 1u], saved_chunks, lp.pipe_dirty);
+        } else {
+            lp.pipe_dirty = saved_dirty;
+        }
+        lp.pipe_dirty.MarkAllBatchStageBDirty();
     }
-    lp.pipe_dirty.MarkAllBatchStageBDirty();
     last_group_idx = 0u;
 
     if (!first_active_logged && pending_tiles >= 16u && any_emitted) {

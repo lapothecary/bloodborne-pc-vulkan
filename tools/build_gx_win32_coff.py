@@ -64,6 +64,8 @@ SYSV_LIBC_REWRITES = {
 CALL_JMP_RE = re.compile(
     r"^(\s*(?:callq|jmp|jmpq)\s+)([A-Za-z0-9_$.]+)(?:@PLT)?(\s*(?:#.*)?)$"
 )
+ELF_RELOC_MOD_RE = re.compile(r"@[A-Za-z0-9_]+")
+ZMM_REG_RE = re.compile(r"%zmm\d+\b")
 WEAK_RE = re.compile(r"^\s*\.weak\s+([A-Za-z0-9_$.]+)\s*$")
 GLBL_RE = re.compile(r"^\s*\.globl\s+([A-Za-z0-9_$.]+)\s*$")
 
@@ -227,6 +229,29 @@ def compile_one_source(src_path: Path, index: int) -> Path:
         )
 
     coff_asm = convert_elf_asm_to_coff(s_elf.read_text(), drop_weaks)
+    # Hard safety gate: LLVM's COFF64 assembler silently turns ELF `@GOTPCREL(%rip)`
+    # `movq` loads into direct RIP-relative `movq` loads (reading `.bss` contents as
+    # a NULL pointer instead of loading the symbol's address). Reject any ELF-only
+    # relocation modifier or AVX-512 `%zmm` register before assembling.
+    bad_relocs: list[str] = []
+    bad_zmm: list[str] = []
+    for lineno, raw_line in enumerate(coff_asm.splitlines(), 1):
+        code = raw_line.split("#", 1)[0]
+        if ELF_RELOC_MOD_RE.search(code):
+            bad_relocs.append(f"{s_coff.name}:{lineno}: {code.strip()}")
+        if ZMM_REG_RE.search(code):
+            bad_zmm.append(f"{s_coff.name}:{lineno}: {code.strip()}")
+    if bad_relocs:
+        raise RuntimeError(
+            "Forbidden ELF relocation modifier(s) in Win32 COFF64 assembly "
+            "(add __attribute__((visibility(\"hidden\"))) to extern declarations):\n  "
+            + "\n  ".join(bad_relocs[:10])
+        )
+    if bad_zmm:
+        raise RuntimeError(
+            "Forbidden AVX-512 %zmm instruction(s) in Win32 COFF64 assembly:\n  "
+            + "\n  ".join(bad_zmm[:10])
+        )
     s_coff.write_text(coff_asm)
 
     cmd_c = [

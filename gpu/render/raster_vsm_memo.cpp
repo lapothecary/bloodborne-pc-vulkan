@@ -879,7 +879,8 @@ bool VsmShadowMemo::TryInterceptCopyTextureRegion(
 bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline* pipeline,
                                   const PreparedDraw* used_prepared, bool is_indexed,
                                   u32 index_offset) {
-    if (!Enabled() || replaying || !pipeline || !rasterizer.draw_pipe || !rasterizer.liverpool ||
+    if (!Enabled() || replaying || !pipeline ||
+        !(rasterizer.UseDrawPipe() || rasterizer.UseUnifiedPipe()) || !rasterizer.liverpool ||
         FrameCapture::Active() || (rasterizer.occlusion && rasterizer.occlusion->Events() != 0u)) {
         FlushAll(rasterizer);
         return false;

@@ -2335,25 +2335,30 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         lp.last_cb_uid = open.cb_uid;
         lp.last_db_uid = open.db_uid;
 
-        StageBChunks cur_chunks = open.base_chunks;
-        const auto set_stage_b_slot = [](StageBChunks& c, u32 reg_word, u32 val) noexcept {
-            const s32 slot = RegWordToStageBSlot(reg_word);
-            if (slot >= 0) {
-                c[static_cast<size_t>(slot)] = val;
-            }
-        };
-        set_stage_b_slot(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, num_indices) / 4u),
-                         lp.regs.num_indices);
-        set_stage_b_slot(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, index_offset) / 4u),
-                         lp.regs.index_offset);
-        set_stage_b_slot(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, primitive_type) / 4u),
-                         static_cast<u32>(lp.regs.primitive_type));
-        set_stage_b_slot(cur_chunks,
-                         static_cast<u32>(offsetof(Gcn::Regs, enable_primitive_restart) / 4u),
-                         lp.regs.enable_primitive_restart);
-        const StageBDiffMask stage_b_diff = ComputeStageBDiff(saved_chunks, cur_chunks);
-        lp.pipe_dirty = saved_dirty;
-        ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
+        const bool track_pipe_dirty = rasterizer.UseDrawPipe();
+        StageBDiffMask stage_b_diff{};
+        if (track_pipe_dirty) {
+            StageBChunks cur_chunks = open.base_chunks;
+            const auto set_stage_b_slot = [](StageBChunks& c, u32 reg_word, u32 val) noexcept {
+                const s32 slot = RegWordToStageBSlot(reg_word);
+                if (slot >= 0) {
+                    c[static_cast<size_t>(slot)] = val;
+                }
+            };
+            set_stage_b_slot(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, num_indices) / 4u),
+                             lp.regs.num_indices);
+            set_stage_b_slot(cur_chunks, static_cast<u32>(offsetof(Gcn::Regs, index_offset) / 4u),
+                             lp.regs.index_offset);
+            set_stage_b_slot(cur_chunks,
+                             static_cast<u32>(offsetof(Gcn::Regs, primitive_type) / 4u),
+                             static_cast<u32>(lp.regs.primitive_type));
+            set_stage_b_slot(cur_chunks,
+                             static_cast<u32>(offsetof(Gcn::Regs, enable_primitive_restart) / 4u),
+                             lp.regs.enable_primitive_restart);
+            stage_b_diff = ComputeStageBDiff(saved_chunks, cur_chunks);
+            lp.pipe_dirty = saved_dirty;
+            ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
+        }
 
         const BatchedLightDrawOverride draw_ovr{
             .stages = std::span<const BatchedLightStageOverride>{stage_ovrs.data(), open.num_stages},
@@ -2374,12 +2379,14 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         lp.last_db_extent = saved_db_extent;
         lp.last_cb_uid = saved_cb_uid;
         lp.last_db_uid = saved_db_uid;
-        lp.pipe_dirty.Clear();
-        lp.pipe_dirty.blocks |= saved_dirty.blocks;
-        lp.pipe_dirty.stage_b_mask[0] |= saved_dirty.stage_b_mask[0];
-        lp.pipe_dirty.stage_b_mask[1] |= saved_dirty.stage_b_mask[1];
-        ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
-        lp.pipe_dirty.MarkAllBatchStageBDirty();
+        if (track_pipe_dirty) {
+            lp.pipe_dirty.Clear();
+            lp.pipe_dirty.blocks |= saved_dirty.blocks;
+            lp.pipe_dirty.stage_b_mask[0] |= saved_dirty.stage_b_mask[0];
+            lp.pipe_dirty.stage_b_mask[1] |= saved_dirty.stage_b_mask[1];
+            ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
+            lp.pipe_dirty.MarkAllBatchStageBDirty();
+        }
 
         const u64 total_saved =
             stat_ffx_draws_saved + stat_ui_draws_saved + stat_eq_draws_saved;

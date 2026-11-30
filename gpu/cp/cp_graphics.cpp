@@ -130,6 +130,7 @@ void WatchCommandWrite(const char* what, VAddr address, u64 bytes, const void* d
 void CommandProcessor::BeginGraphics(Work& work) {
     work.started = true;
     ++flat_invalidation_epoch;
+    ++graphics_subm_seq;
     current_draw_is_direct_vk = false;
     const bool top = work.seq != NoSeq;
     if (top && bb_native_stream::ShadowVerifyEnabled()) [[unlikely]] {

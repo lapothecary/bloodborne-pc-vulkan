@@ -669,8 +669,9 @@ void Scheduler::KickRecording(bool force) {
     if (!force) {
         MaybeSplit();
     }
-    // Batches of ~16 KiB stream promptly to the active worker with compact 24 B draw closures.
-    if (!force && full_chunks.empty() && CurrentChunk().Size() < 16 * 1024) {
+    // Batches stream promptly to the active worker with compact 24 B draw closures (48 KiB in
+    // Unified mode to cut mutex/futex wakeups by ~3x, 16 KiB in 3-pipeline Stage B).
+    if (!force && full_chunks.empty() && CurrentChunk().Size() < kick_threshold_bytes) {
         return;
     }
     HandOver();

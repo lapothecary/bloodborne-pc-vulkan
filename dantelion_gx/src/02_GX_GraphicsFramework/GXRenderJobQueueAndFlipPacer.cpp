@@ -34,7 +34,7 @@
 #include "gx_fast_sync.h"
 
 extern "C" {
-alignas(64) uint32_t g_gx_job_queue_spinlocks[16 * 16]{};
+__attribute__((visibility("hidden"))) alignas(64) uint32_t g_gx_job_queue_spinlocks[16 * 16]{};
 }
 
 namespace FromSoftware {
