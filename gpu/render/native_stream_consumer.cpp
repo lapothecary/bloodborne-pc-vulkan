@@ -1553,7 +1553,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     const u64 cur_subm_seq = r.liverpool->graphics_subm_seq;
     const u64 cur_tick = r.scheduler.CurrentTick();
     const u64 flat_subm_tick = cur_subm_seq ^ (cur_tick * 0x9E3779B97F4A7C15ULL);
-    const u64 max_memo_age = ConstantRing::MemoGuardBytes;
+    const u64 max_memo_age = ConstantRing::GetMemoGuardBytes();
 
     // Zero-XXH3 `Flatbuf` memo keyed on `(stage_ptr|1, sz, subm_seq^tick, ud_epoch^inv_epoch)`:
     // bit 0 is set on `key_addr`, so it can never alias aligned CB VAddrs in `unified_ring_memo_`.

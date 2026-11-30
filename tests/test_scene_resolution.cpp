@@ -501,9 +501,16 @@ int main() {
     // (FlushIfTickAdvanced, same-end Stamp, >2048 tiny menu ticks, memo-wrap guard, and 2-thread
     // concurrent Allocate/Retire vs Stamp/Publish across >4 full ring wraps).
     {
+        const auto& layout = ConstantRing::GetLayout();
+        assert(layout.capacity >= (1ull << 20));
+        assert((layout.capacity & layout.capacity_mask) == 0ull);
+        assert(layout.capacity_mask == layout.capacity - 1ull);
+        assert(layout.memo_guard_bytes > 0ull && layout.memo_guard_bytes <= layout.capacity / 4ull);
+        assert(layout.effective_capacity == layout.capacity - layout.memo_guard_bytes);
+
         ConstantRing ring(instance, scheduler);
         constexpr u64 kChunk = 1ull << 20;
-        const u64 chunks_per_ring = ConstantRing::EffectiveCapacity / kChunk;
+        const u64 chunks_per_ring = ConstantRing::GetEffectiveCapacity() / kChunk;
 
         // 1) Fill effective ring capacity in one tick -> Allocate fails -> Finish advances tick ->
         // FlushIfTickAdvanced() must publish pending_end and unblock allocation immediately.
@@ -559,7 +566,7 @@ int main() {
             guard_ring.FlushIfTickAdvanced();
             // Fill up to EffectiveCapacity + 256 (T0 retired 256, later ticks NOT retired).
             u64 filled = 256;
-            while (filled + 256 <= ConstantRing::EffectiveCapacity + 256) {
+            while (filled + 256 <= ConstantRing::GetEffectiveCapacity() + 256) {
                 assert(guard_ring.Allocate(256, 256).has_value());
                 filled += 256;
             }
@@ -603,7 +610,8 @@ int main() {
             });
 
             constexpr u64 kAllocSz = 4096ull;
-            const u64 target_bytes = ConstantRing::Capacity * 4ull + (1ull << 20);
+            const u64 cap = ConstantRing::GetCapacity();
+            const u64 target_bytes = cap * 4ull + (1ull << 20);
             u64 prev_retired = 0;
             u64 alloc_count = 0;
             while (spsc_ring.Position() < target_bytes) {
@@ -615,12 +623,12 @@ int main() {
                     std::this_thread::yield();
                     continue;
                 }
-                assert(*off + kAllocSz <= ConstantRing::Capacity);
+                assert(*off + kAllocSz <= cap);
                 const u64 pos = spsc_ring.Position();
                 const u64 ret = spsc_ring.Retired();
                 assert(ret >= prev_retired);
                 assert(ret <= pos);
-                assert(pos - ret <= ConstantRing::Capacity);
+                assert(pos - ret <= cap);
                 prev_retired = ret;
                 latest_pos.store(pos, std::memory_order_release);
                 ++alloc_count;

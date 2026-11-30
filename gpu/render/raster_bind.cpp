@@ -666,7 +666,7 @@ void Rasterizer::ResolveVertexBuffersImpl(const GraphicsPipeline* pipeline,
         pipeline->GetVertexInputs(attributes, bindings, divisors, guest_buffers,
                                   step0_reg, step1_reg, packet_vsharps);
         const vk::Buffer ring_handle = constant_ring->Handle();
-        const u64 ring_cap = ConstantRing::Capacity;
+        const u64 ring_cap = ConstantRing::GetCapacity();
         for (const auto& buffer : guest_buffers) {
             const u64 off = buffer.base_address >= kConstRingVertexBase
                                 ? (buffer.base_address - kConstRingVertexBase)

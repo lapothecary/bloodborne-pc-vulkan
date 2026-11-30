@@ -784,7 +784,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             const u64 cur_pos = constant_ring->Position();
             if (memo.frame == cur_frame && memo.addr == address && memo.size == size &&
                 memo.hash == h && cur_pos >= memo.start_pos &&
-                (cur_pos - memo.start_pos) < ConstantRing::MemoGuardBytes) {
+                (cur_pos - memo.start_pos) < ConstantRing::GetMemoGuardBytes()) {
                 out.push_back({index, static_cast<u32>(size), memo.offset, address, 0, 0});
                 return true;
             }
@@ -3178,7 +3178,7 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
     }
     auto& tls_memo = *tls_resolve_memo_ptr;
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
-    const u64 max_memo_age = ConstantRing::MemoGuardBytes;
+    const u64 max_memo_age = ConstantRing::GetMemoGuardBytes();
     VAddr cue_base = 0;
     VAddr cue_end = 0;
     VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);

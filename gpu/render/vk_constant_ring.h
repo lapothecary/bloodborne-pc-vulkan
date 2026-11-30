@@ -23,26 +23,55 @@ namespace Vulkan {
 
 class ConstantRing {
 public:
+    struct Layout {
+        u64 capacity;
+        u64 capacity_mask;
+        u64 memo_guard_bytes;
+        u64 effective_capacity;
+    };
+
+    /// Single Meyers-singleton layout: eliminates cross-TU `.ctors` COMDAT static initialization
+    /// order hazards on Windows MinGW/CLANG64 where interdependent `static inline const` globals
+    /// can initialize in reverse link order (leaving `CapacityMask = ~0ULL` or `EffectiveCapacity = 0`).
     /// 32 MiB power-of-2; BB_CONSTANT_RING_MB (diagnostics) rounded up to power-of-2 so
-    /// `Allocate()` uses 1-cycle `& CapacityMask` instead of 3x 64-bit hardware `divq` per CB.
-    static inline const u64 Capacity = [] {
-        const char* env = std::getenv("BB_CONSTANT_RING_MB");
-        const u64 mb = env ? std::strtoull(env, nullptr, 10) : 0;
-        const u64 raw = (mb ? mb : 32ull) << 20;
-        return std::bit_ceil(raw);
-    }();
-    static inline const u64 CapacityMask = Capacity - 1ull;
-    /// Maximum monotonic distance from an allocation's `start_pos` across which ring memo tables
-    /// may reuse an existing ring offset. Keeping `EffectiveCapacity = Capacity - MemoGuardBytes`
-    /// mathematically guarantees no physical byte can be overwritten while any later tick that
-    /// memo-reused it is still in flight on the FIFO graphics queue.
-    static inline const u64 MemoGuardBytes = std::min<u64>(4ull << 20, Capacity / 4ull);
-    static inline const u64 EffectiveCapacity = Capacity - MemoGuardBytes;
+    /// `Allocate()` uses 1-cycle `& capacity_mask` instead of 3x 64-bit hardware `divq` per CB.
+    /// Keeping `effective_capacity = capacity - memo_guard_bytes` mathematically guarantees no
+    /// physical byte can be overwritten while any later tick that memo-reused it is still in
+    /// flight on the FIFO graphics queue.
+    [[nodiscard]] static const Layout& GetLayout() noexcept {
+        static const Layout layout = [] {
+            const char* env = std::getenv("BB_CONSTANT_RING_MB");
+            const u64 mb = env ? std::strtoull(env, nullptr, 10) : 0;
+            const u64 raw = (mb ? mb : 32ull) << 20;
+            const u64 cap = std::bit_ceil(raw);
+            const u64 guard = std::min<u64>(4ull << 20, cap / 4ull);
+            return Layout{cap, cap - 1ull, guard, cap - guard};
+        }();
+        return layout;
+    }
+
+    [[nodiscard]] static u64 GetCapacity() noexcept {
+        return GetLayout().capacity;
+    }
+    [[nodiscard]] static u64 GetCapacityMask() noexcept {
+        return GetLayout().capacity_mask;
+    }
+    [[nodiscard]] static u64 GetMemoGuardBytes() noexcept {
+        return GetLayout().memo_guard_bytes;
+    }
+    [[nodiscard]] static u64 GetEffectiveCapacity() noexcept {
+        return GetLayout().effective_capacity;
+    }
 
     ConstantRing(const Instance& instance, Scheduler& scheduler_)
         : scheduler{scheduler_},
-          buffer{instance, 0, Capacity, VideoCore::MemoryType::Stream, "bbport constant ring"} {
+          capacity{GetLayout().capacity},
+          capacity_mask{GetLayout().capacity_mask},
+          effective_capacity{GetLayout().effective_capacity},
+          buffer{instance, 0, capacity, VideoCore::MemoryType::Stream, "bbport constant ring"} {
         ASSERT(!buffer.mapped_data.empty());
+        ASSERT(capacity >= (1ull << 20) && (capacity & capacity_mask) == 0ull);
+        ASSERT(effective_capacity > 0ull && effective_capacity < capacity);
     }
 
     [[nodiscard]] vk::Buffer Handle() const noexcept {
@@ -52,7 +81,7 @@ public:
     /// Stage A / Resolve consumer: `size` bytes at `alignment`; returns the ring offset, or
     /// nullopt when the ring is still in use by the GPU (the caller leaves the binding to stage B).
     [[gnu::always_inline]] std::optional<u64> Allocate(u64 size, u64 alignment) noexcept {
-        if (size > EffectiveCapacity) [[unlikely]] {
+        if (size > effective_capacity) [[unlikely]] {
             return std::nullopt;
         }
         // Proactively drain `stamps` strictly on the consumer thread every 32 allocations so
@@ -66,15 +95,15 @@ public:
             }
         }
         u64 at = (position + alignment - 1ull) & ~(alignment - 1ull);
-        u64 off = at & CapacityMask;
-        if (off + size > Capacity) [[unlikely]] {
-            at += Capacity - off; // wrap to the ring start
+        u64 off = at & capacity_mask;
+        if (off + size > capacity) [[unlikely]] {
+            at += capacity - off; // wrap to the ring start
             off = 0ull;
         }
-        if (at + size > EffectiveCapacity && (at + size - EffectiveCapacity) > retired)
+        if (at + size > effective_capacity && (at + size - effective_capacity) > retired)
             [[unlikely]] {
             Retire();
-            if (at + size > EffectiveCapacity && (at + size - EffectiveCapacity) > retired) {
+            if (at + size > effective_capacity && (at + size - effective_capacity) > retired) {
                 return std::nullopt;
             }
         }
@@ -85,18 +114,18 @@ public:
     /// Stage A / Resolve consumer: checks whether `size` bytes at `alignment` fit without advancing
     /// `position`.
     [[nodiscard]] bool HasFreeSpace(u64 size, u64 alignment = 256) noexcept {
-        if (size > EffectiveCapacity) [[unlikely]] {
+        if (size > effective_capacity) [[unlikely]] {
             return false;
         }
         u64 at = (position + alignment - 1ull) & ~(alignment - 1ull);
-        const u64 off = at & CapacityMask;
-        if (off + size > Capacity) [[unlikely]] {
-            at += Capacity - off;
+        const u64 off = at & capacity_mask;
+        if (off + size > capacity) [[unlikely]] {
+            at += capacity - off;
         }
-        if (at + size > EffectiveCapacity && (at + size - EffectiveCapacity) > retired)
+        if (at + size > effective_capacity && (at + size - effective_capacity) > retired)
             [[unlikely]] {
             Retire();
-            if (at + size > EffectiveCapacity && (at + size - EffectiveCapacity) > retired) {
+            if (at + size > effective_capacity && (at + size - effective_capacity) > retired) {
                 return false;
             }
         }
@@ -222,6 +251,9 @@ private:
         u64 tick;
     };
     Scheduler& scheduler;
+    const u64 capacity;
+    const u64 capacity_mask;
+    const u64 effective_capacity;
     VideoCore::Buffer buffer;
     u64 position = 0;     ///< consumer thread only
     u64 retired = 0;      ///< consumer thread only: the GPU is done with everything before this
