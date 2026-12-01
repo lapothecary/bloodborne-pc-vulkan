@@ -7,6 +7,7 @@
 // the old data. Elsewhere (unbound memory: shader code, descriptors the command processor reads)
 // the CPU does it in decode order.
 
+#include "render/native_stream_consumer.h"
 #include "render/raster_internal.h"
 #include "render/vk_native_postfx.h"
 #include "render/vk_ssr_spd.h"
@@ -1688,6 +1689,11 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
     if ((csm_dyn_begin || csm_dyn_end) && !clear_z && !clear_s) {
         scheduler.EndRendering();
         begin_memo.valid = false;
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+        if (native_consumer) {
+            native_consumer->InvalidatePass();
+        }
         scheduler.GetDynamicState().InvalidateViewports();
         runtime.SetCsmDynamicRedirect(csm_dyn_begin);
         return;
@@ -1828,7 +1834,7 @@ void Rasterizer::DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline,
     const auto& vps = scheduler.GetDynamicState().CurrentViewports();
     const u32 y_flip = (!vps.empty() && vps[0].height < 0.0f) ? 1u : 0u;
     Shader::PushData ov_push = push_data;
-    ov_push.buf_offsets[32] = static_cast<u8>(runtime.CsmDynamicActiveQuadMask() & 0x0Eu);
+    ov_push.buf_offsets[32] = static_cast<u8>(runtime.CsmDynamicActiveQuadMask() & 0x0Cu);
     ov_push.buf_offsets[33] = static_cast<u8>(y_flip);
 
     pipeline->BindResources({set_writes.data(), set_write_index}, ov_push,
@@ -1838,6 +1844,7 @@ void Rasterizer::DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline,
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, overlay_pipe);
         cmdbuf.draw(3u, 1u, 0u, 0u);
     });
+    Runtime::NoteCsmDynamicOverlay();
 
     *patched_img_info = saved_img_info;
     bound_graphics_pipeline = vk::Pipeline{};

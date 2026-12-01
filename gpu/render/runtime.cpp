@@ -98,8 +98,27 @@ void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
 }
 
 std::atomic<bool> g_csm_static_cache_low_vram{false};
+std::atomic<u64> g_csm_dyn_draws_total{0ull};
+std::atomic<u64> g_csm_dyn_overlays_total{0ull};
 
 } // namespace
+
+void Runtime::NoteCsmDynamicDraw() noexcept {
+    ++csm_dyn_atlas.draw_count;
+    g_csm_dyn_draws_total.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void Runtime::NoteCsmDynamicOverlay() noexcept {
+    g_csm_dyn_overlays_total.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+u64 Runtime::CsmDynamicTotalDraws() noexcept {
+    return g_csm_dyn_draws_total.load(std::memory_order_relaxed);
+}
+
+u64 Runtime::CsmDynamicTotalOverlays() noexcept {
+    return g_csm_dyn_overlays_total.load(std::memory_order_relaxed);
+}
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_},
@@ -1175,7 +1194,7 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
     csm_dyn_atlas.redirect_active = false;
     csm_dyn_atlas.sampled_ready = false;
 
-    dyn_quad_mask &= 0x0Eu;
+    dyn_quad_mask &= 0x0Cu;
     if (instance.IsLowVramDevice() || !live_csm || !live_csm->backing || dyn_quad_mask == 0u) {
         return false;
     }

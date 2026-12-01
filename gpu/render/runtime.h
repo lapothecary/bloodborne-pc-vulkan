@@ -144,9 +144,10 @@ public:
     [[nodiscard]] u32 CsmDynamicActiveQuadMask() const noexcept {
         return csm_dyn_atlas.active_quad_mask;
     }
-    void NoteCsmDynamicDraw() noexcept {
-        ++csm_dyn_atlas.draw_count;
-    }
+    void NoteCsmDynamicDraw() noexcept;
+    static void NoteCsmDynamicOverlay() noexcept;
+    [[nodiscard]] static u64 CsmDynamicTotalDraws() noexcept;
+    [[nodiscard]] static u64 CsmDynamicTotalOverlays() noexcept;
     [[nodiscard]] bool CsmDynamicOverlayReady() const noexcept {
         return csm_dyn_atlas.sampled_ready && csm_dyn_atlas.draw_count > 0u &&
                csm_dyn_atlas.active_quad_mask != 0u && bool(csm_dyn_atlas.view);

@@ -77,9 +77,13 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_csm_dyn_redirec
         return;
     }
     uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
-    // Confirmed from sub_eacb30 (0eacbec) & sub_eb0d90 (0eb0ebb):
-    // [pRenderCtx + 0x430] -> pDevCtx; [pDevCtx + 0x08] -> gnmx_ctx_wrapper (+0x10 = gnmx_ctx).
+    // Confirmed from sub_ec6f80 (0xecb220..0xecb275): serial main-loop packets (bFlag1=0, bFlag0=0)
+    // record into [pRenderCtx + 0x430] and submit that exact GXDeviceContext with sortKey =
+    // (hdr.packedWord & 0xFFFF0000) | startIdx, strictly bracketing parallel worker draw chunks.
     uint8_t* pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x430);
+    if (!pDevCtx) {
+        pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x730);
+    }
     if (!pDevCtx) {
         return;
     }

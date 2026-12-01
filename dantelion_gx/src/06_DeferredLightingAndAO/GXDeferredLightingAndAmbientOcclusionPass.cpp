@@ -1795,8 +1795,9 @@ __attribute__((visibility("hidden"))) void gx_csm_arm_quadrant_clear_cb(
                                  static_cast<uint32_t>(packedMasksU64));
 }
 
-// Render-Thread callback executed at (0, 0) / (0x3f, 4) around DynamicOnly & DynamicOverlay
-// passes to redirect dynamic Chr/Obj shadow casters into the 2048x2048 CsmDynamicAtlas.
+// Render-Thread callback executed at (0, 4) / (0x3f, 2) strictly inside sub_eacb30 op=1..op=2
+// around DynamicOnly & DynamicOverlay passes to redirect dynamic Chr/Obj shadow casters into the
+// 2048x2048 CsmDynamicAtlas on the active pass context ([pRenderCtx + 0x730]).
 __attribute__((visibility("hidden"))) void gx_csm_dyn_redirect_cb(
     void* pRenderCtx, uint64_t enableU64, uint64_t /*unused*/) noexcept {
     bb_gx_emit_csm_dyn_redirect(pRenderCtx, enableU64 != 0ULL);
@@ -1804,8 +1805,7 @@ __attribute__((visibility("hidden"))) void gx_csm_dyn_redirect_cb(
 
 static inline void emitCsmSetupPacket(uint8_t* passCtx,
                                       const void* pArmDepthTarget,
-                                      uint32_t packedMasks,
-                                      bool beginDynRedirect) noexcept {
+                                      uint32_t packedMasks) noexcept {
     passCtx[0x400] = 1;
     passCtx[0x401] = 1;
     passCtx[0x403] = 1;
@@ -1844,11 +1844,6 @@ static inline void emitCsmSetupPacket(uint8_t* passCtx,
             anyCommitted = true;
         }
     }
-    if (beginDynRedirect) {
-        if (emitCb(reinterpret_cast<uintptr_t>(&gx_csm_dyn_redirect_cb), 1ULL, 0ULL)) {
-            anyCommitted = true;
-        }
-    }
     const bool needClose = anyCommitted || (passCtx[0x401] == 0);
     passCtx[0x400] = 0;
     passCtx[0x403] = 0;
@@ -1859,12 +1854,24 @@ static inline void emitCsmSetupPacket(uint8_t* passCtx,
     *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
 }
 
-static inline void emitCsmEndDynRedirectPacket(uint8_t* passCtx) noexcept {
+static inline void emitCsmDynRedirectPacket(uint8_t* passCtx,
+                                            uint32_t subPass,
+                                            uint32_t phase,
+                                            bool enable) noexcept {
+    // CRITICAL (verified from sub_ec6f80 0xecb01e..0xecb275 & vtbl+0x20 0xecbc80):
+    // Setting passCtx[0x403] = 1 (hdr.bFlag1 = 1) causes sub_ec6f80's pre-pass (0xecb040, flags=1)
+    // to execute ALL bFlag1==1 packets for the entire frame UP FRONT at sortKey=0 BEFORE ANY DRAW
+    // runs — causing Bit 24 and Bit 25 to fire back-to-back before draws so every dynamic caster
+    // rendered into the uncleared static quadrant of live_csm_atlas!
+    // Setting passCtx[0x403] = 0, passCtx[0x402] = 0 (hdr.bFlag1 = 0, hdr.bFlag0 = 0) skips the
+    // pre-pass and executes this packet serially on [pRenderCtx + 0x430] at its exact sorted
+    // (passId, subPass, phase) position (0xecb220..0xecb275), strictly bracketing parallel workers.
     passCtx[0x400] = 1;
     passCtx[0x401] = 1;
-    passCtx[0x403] = 1;
-    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0x3fu;
-    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 4u;
+    passCtx[0x402] = 0;
+    passCtx[0x403] = 0;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
 
     uint8_t* pPkt = static_cast<uint8_t*>(
         sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 4, 0x18, 4));
@@ -1883,7 +1890,7 @@ static inline void emitCsmEndDynRedirectPacket(uint8_t* passCtx) noexcept {
         }
         uint8_t* pSlot = pPkt + pPkt[1] + 4;
         *reinterpret_cast<uint64_t*>(pSlot)        = reinterpret_cast<uintptr_t>(&gx_csm_dyn_redirect_cb);
-        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = 0ULL;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = enable ? 1ULL : 0ULL;
         *reinterpret_cast<uint64_t*>(pSlot + 0x10) = 0ULL;
         passCtx[0x400] = 0;
         passCtx[0x403] = 0;
@@ -2071,8 +2078,13 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
             sub_22d4fd0(passCtx, *reinterpret_cast<void**>(pRenderDevHolder),
                         pRenderDevHolder, viewIdx, passId, const_cast<void*>(pPassCam),
                         nullptr, 0, 0, 0, 0);
-            emitCsmSetupPacket(passCtx, pArmDepthTarget, packedClearDynMasks, redirectToDynAtlas);
+            emitCsmSetupPacket(passCtx, pArmDepthTarget, packedClearDynMasks);
             sub_eac680(pCsmMgr, passCtx, &lightDir, cascadeIdx);
+            if (redirectToDynAtlas) {
+                // Phase 4 strictly follows sub_eacb30 op=1 (0, 3) which binds the CSM DSV/viewport
+                // on [pRenderCtx + 0x730], and strictly precedes sub_2294570 (0, 5) and all draws.
+                emitCsmDynRedirectPacket(passCtx, 0u, 4u, true);
+            }
             if (filterMode != gx_csm::kCsmFilterFull) {
                 bb_gx_begin_csm_scene_filter(passCtx, filterMode, cascadeIdx);
             }
@@ -2082,7 +2094,9 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
                 bb_gx_end_csm_scene_filter();
             }
             if (redirectToDynAtlas) {
-                emitCsmEndDynRedirectPacket(passCtx);
+                // Phase 2 at subPass=0x3f strictly follows all draws and precedes sub_eacb30 op=2
+                // (0x3f, 3) so [pRenderCtx + 0x730] is still the active pass context.
+                emitCsmDynRedirectPacket(passCtx, 0x3fu, 2u, false);
             }
             sub_22d5480(passCtx);
         };
@@ -2112,8 +2126,13 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
             return;
         }
 
-        // Split Static/Dynamic 4-Cascade CSM path (Cascades 1..3 cached static MapPiece depth;
-        // Cascade 0 and all dynamic Chr/Obj/doors/elevators/breakables render every frame).
+        // Split Static/Dynamic 4-Cascade CSM path:
+        //   - Cascades 0 & 1 (0..8m in Central Yharnam: Hunter body + melee combat) ALWAYS render
+        //     100% live at full live_csm_atlas resolution (4096x4096/quadrant at SQ=4) so close-up
+        //     character shadows stay razor-sharp with zero sprint-rebuild churn.
+        //   - Cascades 2 & 3 (8m..17m+: wide static world architecture) keep immutable static
+        //     MapPiece / stationary rigid Obj depth cached in-place inside live_csm_atlas Q2/Q3
+        //     while dynamic Chr/Obj casters render every frame into CsmDynamicAtlas.
         CsmStaticCacheSlot* slot = nullptr;
         for (auto& s : g_csm_static_slots) {
             if (s.csmMgr == csm) {
@@ -2199,7 +2218,7 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
         for (uint32_t c = 0; c < 4; ++c) {
             std::memcpy(&liveCam[c], camBytes, 0x84);
             sub_eac540(pCsmMgr, &liveCam[c], camBytes, &lightDir, c);
-            if (c == 0u) {
+            if (c < 2u) {
                 continue;
             }
             if (bb_gx_consume_csm_static_hash_mismatch(c)) {
@@ -2214,29 +2233,29 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
             }
         }
 
-        // Staggered max-1-build-per-frame invariant: avoids passId=0x3d collision and prevents
-        // multi-cascade frame-time spikes on teleport/area transitions. Any other dirty cascade
-        // renders a normal full pass this frame and builds its static cache on the next frame.
+        // Staggered max-1-build-per-frame invariant over cached far cascades (2 & 3): avoids
+        // passId=0x3d collision and prevents multi-cascade frame-time spikes on transitions.
         int buildCascade = -1;
         if (dirtyMask != 0u) {
-            for (uint32_t step = 0; step < 3u; ++step) {
-                const uint32_t cand = 1u + ((slot->rrBuildIdx + step) % 3u);
+            for (uint32_t step = 0; step < 2u; ++step) {
+                const uint32_t cand = 2u + ((slot->rrBuildIdx + step) & 1u);
                 if ((dirtyMask & (1u << cand)) != 0u) {
                     buildCascade = static_cast<int>(cand);
-                    slot->rrBuildIdx = (cand % 3u);
+                    slot->rrBuildIdx = (cand & 1u) ^ 1u;
                     break;
                 }
             }
         }
 
-        const uint32_t dynMask     = (hitMask | (buildCascade > 0 ? (1u << static_cast<uint32_t>(buildCascade)) : 0u)) & 0x0Eu;
-        const uint32_t clearMask   = (~hitMask) & 0x0Fu;
+        const uint32_t dynMask     = (hitMask | (buildCascade >= 2 ? (1u << static_cast<uint32_t>(buildCascade)) : 0u)) & 0x0Cu;
+        const uint32_t clearMask   = ((~hitMask) & 0x0Fu) | 0x03u;
         const uint32_t packedMasks = clearMask | (dynMask << 4);
 
         for (uint32_t c = 0; c < 4; ++c) {
-            if (c == 0u) {
-                runCsmPass(1u, 0u, &liveCam[0], gx_csm::kCsmFilterFull,
-                           pCsmDepthTarget, packedMasks, false);
+            if (c < 2u) {
+                runCsmPass(c + 1u, c, &liveCam[c], gx_csm::kCsmFilterFull,
+                           (c == 0u) ? pCsmDepthTarget : nullptr,
+                           (c == 0u) ? packedMasks : 0u, false);
             } else if ((hitMask & (1u << c)) != 0u) {
                 // Static quadrant `c` stays untouched in-place inside live_csm_atlas (ZERO copy!);
                 // dynamic Chr/Obj casters render into the 2048x2048 CsmDynamicAtlas.

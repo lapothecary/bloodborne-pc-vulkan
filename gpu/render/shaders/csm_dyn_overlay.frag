@@ -37,7 +37,7 @@ void main() {
     if ((fx_bits & 0x40u) != 0u) {
         discard;
     }
-    const uint dyn_mask = push_data.buf_offsets2.x & 0x0Eu;
+    const uint dyn_mask = push_data.buf_offsets2.x & 0x0Cu;
     if (dyn_mask == 0u) {
         discard;
     }
@@ -73,13 +73,12 @@ void main() {
     float inv_w = 1.0 / (r3.x * in_x + (r3.y * in_y + (r3.z * d + r3.w)));
     float vz = (r2.x * in_x + (r2.y * in_y + (r2.z * d + r2.w))) * inv_w;
 
-    float split0 = uintBitsToFloat(ssbo_1.data[b0 + 80u]);
-    if (vz <= split0) {
-        discard; // Cascade 0 already has 100% full static+dynamic shadows
-    }
     float split1 = uintBitsToFloat(ssbo_1.data[b0 + 81u]);
+    if (vz <= split1) {
+        discard; // Cascades 0 & 1 render 100% live full-res into live_csm_atlas
+    }
     float split2 = uintBitsToFloat(ssbo_1.data[b0 + 82u]);
-    uint cascade = 1u + (vz > split1 ? 1u : 0u) + (vz > split2 ? 1u : 0u);
+    uint cascade = (vz > split2) ? 3u : 2u;
     if ((dyn_mask & (1u << cascade)) == 0u) {
         discard;
     }
@@ -132,7 +131,9 @@ void main() {
         discard;
     }
 
-    // Fast 4-tap rotated hardware bilinear PCF on 2048x2048 dynamic shadow atlas.
+    // Fast 4-tap rotated hardware bilinear PCF on 2048x2048 dynamic shadow atlas with tight
+    // receiver bias to prevent grazing self-shadowing on distant 1024x1024 dynamic casters.
+    const float dyn_dref = max(dref - 0.00018, 0.0);
     const float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     const float ang = ign * 6.28318530718;
     const float s = sin(ang);
@@ -141,10 +142,10 @@ void main() {
     const vec2 o0 = vec2( c * r,  s * r);
     const vec2 o1 = vec2(-s * r,  c * r);
     float pcf = 0.25 * (
-        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c + o0.x, v_c + o0.y, dref)) +
-        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c - o0.x, v_c - o0.y, dref)) +
-        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c + o1.x, v_c + o1.y, dref)) +
-        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c - o1.x, v_c - o1.y, dref)));
+        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c + o0.x, v_c + o0.y, dyn_dref)) +
+        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c - o0.x, v_c - o0.y, dyn_dref)) +
+        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c + o1.x, v_c + o1.y, dyn_dref)) +
+        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c - o1.x, v_c - o1.y, dyn_dref)));
     if (pcf >= 0.999) {
         discard; // Fast reject: unshadowed by dynamic casters -> keep static shadow untouched
     }

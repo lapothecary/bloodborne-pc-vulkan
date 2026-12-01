@@ -805,6 +805,9 @@ bool Rasterizer::InspectMtPassTargets(
     out.is_csm_shadow_pass =
         !pass_reduced && active_guest_cb_mask == 0u && want_depth &&
         VideoCore::Image::IsCsmShadowAtlas(db_info);
+    if (out.is_csm_shadow_pass && runtime.IsCsmDynamicRedirectActive()) {
+        return fail(14, db_addr);
+    }
 
     if (pass_reduced && scene_targets) {
         const auto sz = scene_targets->SizeMt();

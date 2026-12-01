@@ -54,6 +54,7 @@ __attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_obj_mask_l
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_obj_mask_hi = 0ULL;
 __attribute__((visibility("hidden"))) constinit uint32_t g_csm_cached_map_mask_ready = 0u;
 __attribute__((visibility("hidden"))) constinit uint32_t g_csm_static_frame = 1u;
+__attribute__((visibility("hidden"))) constinit uint32_t g_csm_sub2295500_active = 0u;
 // Lock-free 2-way associative rigid-Obj transform tracker (4096 slots = 32 KiB, zero TLS).
 // Entry bit layout:
 //   bits  0..27: matHash28 (28-bit transform/AABB/visibility hash across all ModelIns matrices)
@@ -1344,8 +1345,14 @@ __attribute__((visibility("hidden"))) void bb_gx_reset_csm_static_tracker() noex
 void sub_22956b0(void* pSelf) {
     uint8_t* selfBytes = static_cast<uint8_t*>(pSelf);
     void* pHeap688 = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
-    const uint32_t csmFilterMode = *reinterpret_cast<const uint32_t*>(selfBytes + 0x18);
-    const uint32_t csmCascadeIdx = *reinterpret_cast<const uint32_t*>(selfBytes + 0x1c);
+    uint32_t csmFilterMode = gx_csm::kCsmFilterFull;
+    uint32_t csmCascadeIdx = 0u;
+    // Guard against partial BB_GX_SKIP bisection skipping 0x2295500 (guest allocates 0x18-byte job
+    // without +0x18/+0x1c filter fields) while 0x22956b0 stays native.
+    if (__atomic_load_n(&g_csm_sub2295500_active, __ATOMIC_ACQUIRE) != 0u) {
+        csmFilterMode = *reinterpret_cast<const uint32_t*>(selfBytes + 0x18);
+        csmCascadeIdx = *reinterpret_cast<const uint32_t*>(selfBytes + 0x1c);
+    }
 
     void* pCtx10 = *reinterpret_cast<void**>(selfBytes + 0x10);
     void* vtbl10 = *reinterpret_cast<void**>(pCtx10);
@@ -1379,6 +1386,9 @@ void sub_22956b0(void* pSelf) {
 // Dispatches render callback across registered listeners [pSelf+0x18 .. +0x20)
 // ============================================================================
 void sub_2295500(void* pSelf, void* pContext) {
+    if (__atomic_load_n(&g_csm_sub2295500_active, __ATOMIC_RELAXED) == 0u) {
+        __atomic_store_n(&g_csm_sub2295500_active, 1u, __ATOMIC_RELEASE);
+    }
     uint32_t csmFilterMode = gx_csm::kCsmFilterFull;
     uint32_t csmCascadeIdx = 0u;
     const void* activePassCtx = __atomic_load_n(&g_csm_scene_filter.activePassCtx, __ATOMIC_ACQUIRE);

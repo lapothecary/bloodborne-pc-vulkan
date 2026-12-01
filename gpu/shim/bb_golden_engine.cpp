@@ -47,6 +47,12 @@ std::atomic<std::uint64_t> g_cpp_gpu_write_bytes{0};
 std::atomic<std::uint64_t> g_cpp_manifest_hits{0};
 std::atomic<std::uint64_t> g_cpp_camera_updates{0};
 BbGoldenEngine::CameraBridgeState g_camera_bridge{};
+// Bitmask tracking installation of the 4 cooperative Sprint 3 CSM static-cache functions:
+//   bit 0 = 0x2295500 (listener job dispatcher), bit 1 = 0x22956b0 (listener job executor),
+//   bit 2 = 0x229cb70 (4-cascade CSM loop),      bit 3 = 0x26b5f50 (ClearDepthStencilTarget).
+// Partial BB_GX_SKIP bisection disabling any one of these cleanly disables CSM static caching
+// so passId=0x3d is never emitted without native sub_2295500's drawMask fixup.
+std::atomic<std::uint32_t> g_csm_static_hooks_installed{0u};
 } // namespace
 
 extern "C" {
@@ -233,7 +239,8 @@ int GX_SYSV_ABI bb_direct_vk_csm_static_cache_allowed() noexcept {
         }
         return std::atoi(v) != 0;
     }();
-    if (!env_enabled || Vulkan::Runtime::IsCsmStaticCacheLowVram()) {
+    if (!env_enabled || Vulkan::Runtime::IsCsmStaticCacheLowVram() ||
+        (g_csm_static_hooks_installed.load(std::memory_order_acquire) & 0x0Fu) != 0x0Fu) {
         return 0;
     }
     return 1;
@@ -249,13 +256,13 @@ void GX_SYSV_ABI bb_direct_vk_log_csm_static_stats(const std::uint64_t* stats12)
     }
     const double inv = 100.0 / static_cast<double>(frames);
     std::fprintf(stderr,
-                 "[CSM-Static] %llu frames (%llux%llu sq=%llu): hit c1=%.1f%% c2=%.1f%% c3=%.1f%% | "
-                 "builds=%llu full_fb=%llu inv=%llu | nodes: static_skipped=%llu dyn_kept=%llu static_built=%llu\n",
+                 "[CSM-Static] %llu frames (%llux%llu sq=%llu): hit c2=%.1f%% c3=%.1f%% (c0/c1=live) | "
+                 "builds=%llu full_fb=%llu inv=%llu | nodes: static_skipped=%llu dyn_kept=%llu static_built=%llu | "
+                 "gpu: dyn_draws=%llu overlays=%llu\n",
                  static_cast<unsigned long long>(frames),
                  static_cast<unsigned long long>(stats12[8]),
                  static_cast<unsigned long long>(stats12[8]),
                  static_cast<unsigned long long>(stats12[9]),
-                 static_cast<double>(stats12[1]) * inv,
                  static_cast<double>(stats12[2]) * inv,
                  static_cast<double>(stats12[3]) * inv,
                  static_cast<unsigned long long>(stats12[4]),
@@ -263,7 +270,9 @@ void GX_SYSV_ABI bb_direct_vk_log_csm_static_stats(const std::uint64_t* stats12)
                  static_cast<unsigned long long>(stats12[6]),
                  static_cast<unsigned long long>(stats12[7]),
                  static_cast<unsigned long long>(stats12[10]),
-                 static_cast<unsigned long long>(stats12[11]));
+                 static_cast<unsigned long long>(stats12[11]),
+                 static_cast<unsigned long long>(Vulkan::Runtime::CsmDynamicTotalDraws()),
+                 static_cast<unsigned long long>(Vulkan::Runtime::CsmDynamicTotalOverlays()));
     std::fflush(stderr);
 }
 
@@ -1100,6 +1109,7 @@ void PatchImage(unsigned char* image, u64 size) {
 
     std::size_t installed = 0;
     std::size_t redirected = 0;
+    std::uint32_t csm_hooks_mask = 0u;
     for (std::size_t i = 0; i < kGXDecompiledFunctionCount; ++i) {
         const GXDecompiledFunctionEntry& e = kGXDecompiledFunctions[i];
         if (!ShouldInstallEntry(e, size, skip_min, skip_max, env_skip_mods, env_mods)) {
@@ -1148,8 +1158,18 @@ void PatchImage(unsigned char* image, u64 size) {
         std::memcpy(guest_fn + 1, &rel32, 4);
         ::mprotect(reinterpret_cast<void*>(patch_begin), patch_end - patch_begin,
                    Core::GuestCodeProtection());
+        if (e.vma == 0x02295500ULL) {
+            csm_hooks_mask |= 0x01u;
+        } else if (e.vma == 0x022956b0ULL) {
+            csm_hooks_mask |= 0x02u;
+        } else if (e.vma == 0x0229cb70ULL) {
+            csm_hooks_mask |= 0x04u;
+        } else if (e.vma == 0x026b5f50ULL) {
+            csm_hooks_mask |= 0x08u;
+        }
         ++installed;
     }
+    g_csm_static_hooks_installed.store(csm_hooks_mask, std::memory_order_release);
 
     // Install thread-safe + quarantine-protected C++20 FixedBlockPool hooks (0x263b8b0..0x263bc40)
     // to eliminate >480 FPS (1000+ FPS) loading-screen races and late EoP fence free-list corruption.

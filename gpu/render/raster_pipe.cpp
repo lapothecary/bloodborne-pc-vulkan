@@ -262,7 +262,9 @@ bool Rasterizer::TryInterceptVsmClearColor(const DirectClearColorArgs& args) {
 }
 
 bool Rasterizer::TryInterceptVsmClearDepth(const DirectClearDepthStencilArgs& args) {
-    if (((args.stencil_and_flags >> 16) & 0xFu) != 0u) {
+    // Skip CSM partial-quadrant clears (bits 16..19), dynamic CSM atlas masks (bits 20..23),
+    // and zero-copy CSM dynamic redirect begin/end marker packets (bits 24..25).
+    if ((args.stencil_and_flags & 0x03FF0000u) != 0u) {
         return false;
     }
     if (!vsm_shadow_memo || !(UseDrawPipe() || UseUnifiedPipe()) || !OnStageA()) {
