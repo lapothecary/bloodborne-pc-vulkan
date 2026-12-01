@@ -1300,6 +1300,12 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 }
             }
 
+            if (const auto* csm_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+                csm_ps && csm_ps->pgm_hash == 0x00000000f55643deULL &&
+                r.runtime.CsmDynamicOverlayReady() && active_state) [[unlikely]] {
+                r.DrawCsmDynamicOverlay(pipeline, *active_state);
+            }
+
             {
                 BB_SECTION(Kick);
                 r.ResetBindings(false);
@@ -2401,6 +2407,12 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 });
             }
         }
+    }
+
+    if (const auto* csm_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        csm_ps && csm_ps->pgm_hash == 0x00000000f55643deULL &&
+        r.runtime.CsmDynamicOverlayReady() && active_state) [[unlikely]] {
+        r.DrawCsmDynamicOverlay(pipeline, *active_state);
     }
 
     {

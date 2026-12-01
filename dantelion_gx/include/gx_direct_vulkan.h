@@ -82,6 +82,8 @@ GX_HOST_IMPORT void bb_direct_vk_retire_shader_range(const void* gpu_addr,
 GX_HOST_IMPORT int bb_direct_vk_is_effect_enabled(uint32_t effect_index) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_quality() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_csm_cadence_allowed() noexcept;
+GX_HOST_IMPORT int bb_direct_vk_csm_static_cache_allowed() noexcept;
+GX_HOST_IMPORT void bb_direct_vk_log_csm_static_stats(const uint64_t* stats12) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_motion_blur_scales(float* out_time_scale,
                                                         float* out_obj_vel_scale,
                                                         float* out_max_len_scale,
@@ -539,6 +541,20 @@ inline bool CsmCadenceAllowed() noexcept {
         return true;
     }
     return bb_direct_vk_csm_cadence_allowed() != 0;
+}
+
+inline bool CsmStaticCacheAllowed() noexcept {
+    if (!EnabledV1Sub(kV1Sub_ClearDepthDraw) || !EnabledV5Sub(kV5Sub_NativePostFx) ||
+        !bb_direct_vk_csm_static_cache_allowed) {
+        return false;
+    }
+    return bb_direct_vk_csm_static_cache_allowed() != 0;
+}
+
+inline void LogCsmStaticStats(const uint64_t stats12[12]) noexcept {
+    if (bb_direct_vk_log_csm_static_stats && stats12) {
+        bb_direct_vk_log_csm_static_stats(stats12);
+    }
 }
 
 inline uint32_t GxCommandHeapBytes() noexcept {

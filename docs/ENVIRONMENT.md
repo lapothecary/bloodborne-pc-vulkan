@@ -167,6 +167,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CORE_RESERVE` | =0 / 1: keep the game's threads off a reserved core (Linux, SMT CPUs with 6+ cores) |
 | `BB_CSM_BIAS_CLAMP` | =float (default 0.01): depth bias clamp for CSM shadow atlas passes |
 | `BB_CSM_CADENCE` | =0 / 1 / 2 / 3: far directional CSM Cascade 2 & 3 temporal cadence (0 off, 1 adaptive default, 2 2-phase, 3 4-phase) |
+| `BB_CSM_STATIC_CACHE` | =0 / 1: split static/dynamic 4-cascade directional CSM shadow caching (default 1; auto-disabled on low-VRAM GPUs) |
 | `BB_CSM_CONST_BIAS` | =float (default 100.0): minimum constant depth bias floor (D32_SFLOAT ULPs) for CSM shadow atlas passes |
 | `BB_CSM_SLOPE_BIAS` | =float (default 4.0, 0: raw gparam 0.005): minimum slope-scaled depth bias floor for CSM shadow atlas passes |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |

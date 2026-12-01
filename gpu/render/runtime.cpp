@@ -3,11 +3,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 
 #include <boost/container/small_vector.hpp>
+#include <vk_mem_alloc.h>
 #include <vulkan/vulkan_format_traits.hpp>
 
+#include "bbgpu/shaders/csm_dyn_overlay_frag.h"
+#include "bbgpu/shaders/csm_dyn_overlay_vert.h"
 #include "bbport_toggles.h"
 #include "render/gcn_to_vk.h"
 #include "render/vk_gpu_profiler.h"
@@ -93,14 +97,74 @@ void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
+std::atomic<bool> g_csm_static_cache_low_vram{false};
+
 } // namespace
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_},
       blitter{std::make_unique<VideoCore::ImageBlitter>(instance_, scheduler_)},
-      staging_pool{instance_, scheduler_} {}
+      staging_pool{instance_, scheduler_} {
+    g_csm_static_cache_low_vram.store(instance_.IsLowVramDevice(), std::memory_order_relaxed);
+}
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+    const vk::Device dev = instance.GetDevice();
+    for (u32 i = 0; i < csm_dyn_atlas.overlay_pipe_count; ++i) {
+        if (csm_dyn_atlas.overlay_pipes[i].pipeline) {
+            dev.destroyPipeline(csm_dyn_atlas.overlay_pipes[i].pipeline);
+        }
+    }
+    if (csm_dyn_atlas.overlay_vs) {
+        dev.destroyShaderModule(csm_dyn_atlas.overlay_vs);
+    }
+    if (csm_dyn_atlas.overlay_fs) {
+        dev.destroyShaderModule(csm_dyn_atlas.overlay_fs);
+    }
+    if (csm_dyn_atlas.view) {
+        dev.destroyImageView(csm_dyn_atlas.view);
+    }
+    if (csm_dyn_atlas.image) {
+        BbStats::vk_image_bytes.fetch_sub(csm_dyn_atlas.size_bytes, std::memory_order_relaxed);
+        vmaDestroyImage(instance.GetAllocator(), csm_dyn_atlas.image, csm_dyn_atlas.allocation);
+    }
+    csm_dyn_atlas = {};
+}
+
+bool Runtime::IsCsmStaticCacheLowVram() noexcept {
+    return g_csm_static_cache_low_vram.load(std::memory_order_relaxed);
+}
+
+void Runtime::RetireCsmDynamicAtlas() {
+    if (!csm_dyn_atlas.image && !csm_dyn_atlas.view) {
+        return;
+    }
+    const vk::Device dev = instance.GetDevice();
+    const VmaAllocator allocator = instance.GetAllocator();
+    const vk::ImageView old_view = csm_dyn_atlas.view;
+    const VkImage old_img = csm_dyn_atlas.image;
+    const VmaAllocation old_alloc = csm_dyn_atlas.allocation;
+    const vk::DeviceSize old_bytes = csm_dyn_atlas.size_bytes;
+    csm_dyn_atlas.image = vk::Image{};
+    csm_dyn_atlas.view = vk::ImageView{};
+    csm_dyn_atlas.allocation = nullptr;
+    csm_dyn_atlas.size_bytes = 0;
+    csm_dyn_atlas.format = vk::Format::eUndefined;
+    csm_dyn_atlas.width = 0;
+    csm_dyn_atlas.height = 0;
+    csm_dyn_atlas.layout = Layout::eUndefined;
+    csm_dyn_atlas.redirect_active = false;
+    csm_dyn_atlas.sampled_ready = false;
+    scheduler.DeferOperation([dev, allocator, old_view, old_img, old_alloc, old_bytes]() {
+        if (old_view) {
+            dev.destroyImageView(old_view);
+        }
+        if (old_img) {
+            BbStats::vk_image_bytes.fetch_sub(old_bytes, std::memory_order_relaxed);
+            vmaDestroyImage(allocator, old_img, old_alloc);
+        }
+    });
+}
 
 void Runtime::TickFrame() {
     staging_pool.TickFrame();
@@ -1094,6 +1158,343 @@ void Runtime::ClearDepthStencilQuadrants(VideoCore::Image* dst, vk::ImageView de
         });
     });
     MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+}
+
+void Runtime::ResetCsmDynamicFrame() noexcept {
+    csm_dyn_atlas.active_quad_mask = 0u;
+    csm_dyn_atlas.draw_count = 0u;
+    csm_dyn_atlas.redirect_active = false;
+    csm_dyn_atlas.sampled_ready = false;
+}
+
+bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
+                                   const vk::ClearDepthStencilValue& clear_val,
+                                   u32 dyn_quad_mask) {
+    csm_dyn_atlas.active_quad_mask = 0u;
+    csm_dyn_atlas.draw_count = 0u;
+    csm_dyn_atlas.redirect_active = false;
+    csm_dyn_atlas.sampled_ready = false;
+
+    dyn_quad_mask &= 0x0Eu;
+    if (instance.IsLowVramDevice() || !live_csm || !live_csm->backing || dyn_quad_mask == 0u) {
+        return false;
+    }
+    const auto& src_ci = live_csm->backing->image.image_ci;
+    const vk::ImageAspectFlags aspect = live_csm->aspect_mask & vk::ImageAspectFlagBits::eDepth;
+    if (!aspect || src_ci.samples != vk::SampleCountFlagBits::e1) {
+        return false;
+    }
+    static constexpr u32 kCsmDynSize = 2048u;
+    const bool need_recreate =
+        !csm_dyn_atlas.image || !csm_dyn_atlas.view || csm_dyn_atlas.format != src_ci.format ||
+        csm_dyn_atlas.width != kCsmDynSize || csm_dyn_atlas.height != kCsmDynSize ||
+        csm_dyn_atlas.aspect_mask != aspect;
+    if (need_recreate) {
+        RetireCsmDynamicAtlas();
+        const vk::ImageCreateInfo ci{
+            .imageType = vk::ImageType::e2D,
+            .format = src_ci.format,
+            .extent = {kCsmDynSize, kCsmDynSize, 1u},
+            .mipLevels = 1u,
+            .arrayLayers = 1u,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment |
+                     vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .sharingMode = vk::SharingMode::eExclusive,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        };
+        const VkImageCreateInfo vk_ci = ci;
+        const VmaAllocationCreateInfo alloc_ci{
+            .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            .priority = 0.75f,
+        };
+        VkImage created_img{};
+        VmaAllocation created_alloc{};
+        VmaAllocationInfo alloc_info{};
+        const VkResult res = vmaCreateImage(instance.GetAllocator(), &vk_ci, &alloc_ci,
+                                            &created_img, &created_alloc, &alloc_info);
+        if (res != VK_SUCCESS || !created_img) {
+            g_csm_static_cache_low_vram.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        const vk::ImageViewCreateInfo view_ci{
+            .image = created_img,
+            .viewType = vk::ImageViewType::e2D,
+            .format = src_ci.format,
+            .subresourceRange = {aspect, 0u, 1u, 0u, 1u},
+        };
+        vk::ImageView created_view{};
+        if (instance.GetDevice().createImageView(&view_ci, nullptr, &created_view) !=
+                vk::Result::eSuccess ||
+            !created_view) {
+            vmaDestroyImage(instance.GetAllocator(), created_img, created_alloc);
+            g_csm_static_cache_low_vram.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        BbStats::vk_image_bytes.fetch_add(alloc_info.size, std::memory_order_relaxed);
+        csm_dyn_atlas.image = created_img;
+        csm_dyn_atlas.view = created_view;
+        csm_dyn_atlas.allocation = created_alloc;
+        csm_dyn_atlas.size_bytes = alloc_info.size;
+        csm_dyn_atlas.format = src_ci.format;
+        csm_dyn_atlas.width = kCsmDynSize;
+        csm_dyn_atlas.height = kCsmDynSize;
+        csm_dyn_atlas.aspect_mask = aspect;
+        csm_dyn_atlas.layout = Layout::eUndefined;
+    }
+
+    BeforeImageAccess();
+    scheduler.EndRendering();
+
+    const vk::Image dyn_img = csm_dyn_atlas.image;
+    const Layout prev_layout = csm_dyn_atlas.layout;
+    const vk::ImageSubresourceRange dyn_range{aspect, 0u, 1u, 0u, 1u};
+    scheduler.Record([dyn_img, prev_layout, dyn_range, clear_val](vk::CommandBuffer cmdbuf) {
+        vk::PipelineStageFlags2 src_stage = Stage::eNone;
+        vk::AccessFlags2 src_access = AccessBit::eNone;
+        if (prev_layout == Layout::eShaderReadOnlyOptimal) {
+            src_stage = Stage::eFragmentShader;
+            src_access = AccessBit::eShaderSampledRead;
+        } else if (prev_layout == Layout::eDepthAttachmentOptimal) {
+            src_stage = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests;
+            src_access = AccessBit::eDepthStencilAttachmentWrite;
+        } else if (prev_layout == Layout::eTransferDstOptimal) {
+            src_stage = Stage::eClear;
+            src_access = AccessBit::eTransferWrite;
+        }
+        const vk::ImageMemoryBarrier2 pre{
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = Stage::eClear,
+            .dstAccessMask = AccessBit::eTransferWrite,
+            .oldLayout = prev_layout,
+            .newLayout = Layout::eTransferDstOptimal,
+            .image = dyn_img,
+            .subresourceRange = dyn_range,
+        };
+        cmdbuf.pipelineBarrier2({
+            .imageMemoryBarrierCount = 1u,
+            .pImageMemoryBarriers = &pre,
+        });
+        cmdbuf.clearDepthStencilImage(dyn_img, Layout::eTransferDstOptimal, &clear_val, 1u,
+                                      &dyn_range);
+    });
+    csm_dyn_atlas.layout = Layout::eTransferDstOptimal;
+    csm_dyn_atlas.live_guest_address = live_csm->info.guest_address;
+    csm_dyn_atlas.active_quad_mask = dyn_quad_mask;
+    return true;
+}
+
+void Runtime::SetCsmDynamicRedirect(bool enable) {
+    if (enable) {
+        csm_dyn_atlas.redirect_active =
+            bool(csm_dyn_atlas.image) && bool(csm_dyn_atlas.view) &&
+            (csm_dyn_atlas.active_quad_mask != 0u);
+        return;
+    }
+    csm_dyn_atlas.redirect_active = false;
+    if (!csm_dyn_atlas.image || csm_dyn_atlas.draw_count == 0u ||
+        csm_dyn_atlas.layout == Layout::eShaderReadOnlyOptimal) {
+        if (csm_dyn_atlas.draw_count > 0u && csm_dyn_atlas.layout == Layout::eShaderReadOnlyOptimal) {
+            csm_dyn_atlas.sampled_ready = true;
+        }
+        return;
+    }
+    BeforeImageAccess();
+    scheduler.EndRendering();
+    const vk::Image dyn_img = csm_dyn_atlas.image;
+    const Layout prev_layout = csm_dyn_atlas.layout;
+    const vk::ImageSubresourceRange dyn_range{csm_dyn_atlas.aspect_mask, 0u, 1u, 0u, 1u};
+    scheduler.Record([dyn_img, prev_layout, dyn_range](vk::CommandBuffer cmdbuf) {
+        const vk::PipelineStageFlags2 src_stage =
+            (prev_layout == Layout::eDepthAttachmentOptimal)
+                ? (Stage::eEarlyFragmentTests | Stage::eLateFragmentTests)
+                : Stage::eClear;
+        const vk::AccessFlags2 src_access =
+            (prev_layout == Layout::eDepthAttachmentOptimal)
+                ? AccessBit::eDepthStencilAttachmentWrite
+                : AccessBit::eTransferWrite;
+        const vk::ImageMemoryBarrier2 barrier{
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = Stage::eFragmentShader,
+            .dstAccessMask = AccessBit::eShaderSampledRead,
+            .oldLayout = prev_layout,
+            .newLayout = Layout::eShaderReadOnlyOptimal,
+            .image = dyn_img,
+            .subresourceRange = dyn_range,
+        };
+        cmdbuf.pipelineBarrier2({
+            .imageMemoryBarrierCount = 1u,
+            .pImageMemoryBarriers = &barrier,
+        });
+    });
+    csm_dyn_atlas.layout = Layout::eShaderReadOnlyOptimal;
+    csm_dyn_atlas.sampled_ready = true;
+}
+
+void Runtime::TransitCsmDynamicForWrite() {
+    if (!csm_dyn_atlas.image || csm_dyn_atlas.layout == Layout::eDepthAttachmentOptimal) {
+        return;
+    }
+    BeforeImageAccess();
+    scheduler.EndRendering();
+    const vk::Image dyn_img = csm_dyn_atlas.image;
+    const Layout prev_layout = csm_dyn_atlas.layout;
+    const vk::ImageSubresourceRange dyn_range{csm_dyn_atlas.aspect_mask, 0u, 1u, 0u, 1u};
+    scheduler.Record([dyn_img, prev_layout, dyn_range](vk::CommandBuffer cmdbuf) {
+        vk::PipelineStageFlags2 src_stage = Stage::eNone;
+        vk::AccessFlags2 src_access = AccessBit::eNone;
+        if (prev_layout == Layout::eTransferDstOptimal) {
+            src_stage = Stage::eClear;
+            src_access = AccessBit::eTransferWrite;
+        } else if (prev_layout == Layout::eShaderReadOnlyOptimal) {
+            src_stage = Stage::eFragmentShader;
+            src_access = AccessBit::eShaderSampledRead;
+        }
+        const vk::ImageMemoryBarrier2 barrier{
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+            .dstAccessMask = AccessBit::eDepthStencilAttachmentRead |
+                             AccessBit::eDepthStencilAttachmentWrite,
+            .oldLayout = prev_layout,
+            .newLayout = Layout::eDepthAttachmentOptimal,
+            .image = dyn_img,
+            .subresourceRange = dyn_range,
+        };
+        cmdbuf.pipelineBarrier2({
+            .imageMemoryBarrierCount = 1u,
+            .pImageMemoryBarriers = &barrier,
+        });
+    });
+    csm_dyn_atlas.layout = Layout::eDepthAttachmentOptimal;
+    csm_dyn_atlas.sampled_ready = false;
+}
+
+vk::Pipeline Runtime::GetCsmDynamicOverlayPipeline(vk::PipelineLayout layout,
+                                                   vk::Format color_format,
+                                                   vk::Format depth_format,
+                                                   vk::Format stencil_format) {
+    if (!layout || color_format == vk::Format::eUndefined) {
+        return {};
+    }
+    for (u32 i = 0; i < csm_dyn_atlas.overlay_pipe_count; ++i) {
+        const auto& e = csm_dyn_atlas.overlay_pipes[i];
+        if (e.layout == layout && e.color_format == color_format &&
+            e.depth_format == depth_format && e.stencil_format == stencil_format) {
+            return e.pipeline;
+        }
+    }
+    const vk::Device dev = instance.GetDevice();
+    if (!csm_dyn_atlas.overlay_vs) {
+        const vk::ShaderModuleCreateInfo vs_ci{
+            .codeSize = sizeof(CSM_DYN_OVERLAY_VERT),
+            .pCode = CSM_DYN_OVERLAY_VERT,
+        };
+        if (dev.createShaderModule(&vs_ci, nullptr, &csm_dyn_atlas.overlay_vs) !=
+            vk::Result::eSuccess) {
+            return {};
+        }
+    }
+    if (!csm_dyn_atlas.overlay_fs) {
+        const vk::ShaderModuleCreateInfo fs_ci{
+            .codeSize = sizeof(CSM_DYN_OVERLAY_FRAG),
+            .pCode = CSM_DYN_OVERLAY_FRAG,
+        };
+        if (dev.createShaderModule(&fs_ci, nullptr, &csm_dyn_atlas.overlay_fs) !=
+            vk::Result::eSuccess) {
+            return {};
+        }
+    }
+
+    const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
+        {.stage = vk::ShaderStageFlagBits::eVertex,
+         .module = csm_dyn_atlas.overlay_vs,
+         .pName = "main"},
+        {.stage = vk::ShaderStageFlagBits::eFragment,
+         .module = csm_dyn_atlas.overlay_fs,
+         .pName = "main"},
+    }};
+    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo viewport_state{};
+    const vk::PipelineRasterizationStateCreateInfo rasterizer{
+        .polygonMode = vk::PolygonMode::eFill,
+        .cullMode = vk::CullModeFlagBits::eNone,
+        .frontFace = vk::FrontFace::eCounterClockwise,
+        .lineWidth = 1.0f,
+    };
+    const vk::PipelineMultisampleStateCreateInfo multisampling{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+    };
+    const vk::PipelineDepthStencilStateCreateInfo depth_stencil{
+        .depthTestEnable = VK_FALSE,
+        .depthWriteEnable = VK_FALSE,
+        .stencilTestEnable = VK_FALSE,
+    };
+    const vk::PipelineColorBlendAttachmentState blend_att{
+        .blendEnable = VK_TRUE,
+        .srcColorBlendFactor = vk::BlendFactor::eZero,
+        .dstColorBlendFactor = vk::BlendFactor::eOne,
+        .colorBlendOp = vk::BlendOp::eAdd,
+        .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+        .dstAlphaBlendFactor = vk::BlendFactor::eOne,
+        .alphaBlendOp = vk::BlendOp::eMin,
+        .colorWriteMask = vk::ColorComponentFlagBits::eA,
+    };
+    const vk::PipelineColorBlendStateCreateInfo color_blend{
+        .attachmentCount = 1u,
+        .pAttachments = &blend_att,
+    };
+    static constexpr std::array<vk::DynamicState, 2> dyn_states{
+        vk::DynamicState::eViewportWithCount,
+        vk::DynamicState::eScissorWithCount,
+    };
+    const vk::PipelineDynamicStateCreateInfo dynamic_info{
+        .dynamicStateCount = static_cast<u32>(dyn_states.size()),
+        .pDynamicStates = dyn_states.data(),
+    };
+    const vk::PipelineRenderingCreateInfo rendering_ci{
+        .colorAttachmentCount = 1u,
+        .pColorAttachmentFormats = &color_format,
+        .depthAttachmentFormat = depth_format,
+        .stencilAttachmentFormat = stencil_format,
+    };
+    const vk::GraphicsPipelineCreateInfo pci{
+        .pNext = &rendering_ci,
+        .stageCount = static_cast<u32>(stages.size()),
+        .pStages = stages.data(),
+        .pVertexInputState = &vertex_input,
+        .pInputAssemblyState = &input_assembly,
+        .pViewportState = &viewport_state,
+        .pRasterizationState = &rasterizer,
+        .pMultisampleState = &multisampling,
+        .pDepthStencilState = &depth_stencil,
+        .pColorBlendState = &color_blend,
+        .pDynamicState = &dynamic_info,
+        .layout = layout,
+    };
+    vk::Pipeline created{};
+    if (dev.createGraphicsPipelines({}, 1u, &pci, nullptr, &created) != vk::Result::eSuccess ||
+        !created) {
+        return {};
+    }
+    if (csm_dyn_atlas.overlay_pipe_count < csm_dyn_atlas.overlay_pipes.size()) {
+        csm_dyn_atlas.overlay_pipes[csm_dyn_atlas.overlay_pipe_count++] = {
+            layout, color_format, depth_format, stencil_format, created,
+        };
+    } else {
+        dev.destroyPipeline(csm_dyn_atlas.overlay_pipes[0].pipeline);
+        csm_dyn_atlas.overlay_pipes[0] = {
+            layout, color_format, depth_format, stencil_format, created,
+        };
+    }
+    return created;
 }
 
 void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing) {

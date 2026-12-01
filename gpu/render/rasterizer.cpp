@@ -4624,6 +4624,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (gbuf_reorder_bucket < Scheduler::kNumReorderBuckets) {
         scheduler.LeaveReorderBucket();
     }
+    if (ps_info_sort && ps_info_sort->pgm_hash == 0x00000000f55643deULL &&
+        runtime.CsmDynamicOverlayReady()) [[unlikely]] {
+        DrawCsmDynamicOverlay(pipeline, state);
+    }
     if (ps_info_sort && ps_info_sort->pgm_hash == 0x0000000032e47788ULL && native_postfx &&
         state.num_color_attachments > 0u && cb_descs[0].first) {
         auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);

@@ -224,6 +224,193 @@ static uint32_t selectCsmCascadeUpdateMask(
     return updateMask;
 }
 
+// ============================================================================
+// Sprint 3: Cached Static Shadows (Split Static/Dynamic 4-Cascade Directional CSM)
+// Zero-TLS, Scene-Thread-owned padded frustum containment + Render-Thread static
+// depth quadrant snapshot/restore. Dynamic Chr/Obj/doors/elevators/breakables
+// render every frame at full framerate in all 4 cascades (zero 30-FPS blinking).
+// ============================================================================
+struct CsmStaticCacheSlot {
+    const void*               csmMgr;
+    const void*               depthTarget;
+    const void*               depthTex;
+    uint32_t                  atlasW;
+    uint32_t                  atlasH;
+    int                       shadowQuality;
+    float                     lightDir[3];
+    float                     splits[4];
+    float                     fadeDistance;
+    uint32_t                  drawGroup[8];
+    bool                      hasDrawGroup;
+    bool                      initialized;
+    uint32_t                  rrBuildIdx;
+    bool                      cascadeValid[4];
+    gx_csm::GXCsmCameraParams cachedCam[4];
+};
+
+__attribute__((visibility("hidden"))) constinit CsmStaticCacheSlot g_csm_static_slots[4] = {};
+
+struct CsmStaticTelemetry {
+    uint64_t frames;
+    uint64_t hits[4];
+    uint64_t builds;
+    uint64_t fullFallbacks;
+    uint64_t globalInvalidations;
+};
+
+__attribute__((visibility("hidden"))) constinit CsmStaticTelemetry g_csm_static_telemetry = {};
+
+static inline void invalidateAllCsmStaticSlots() noexcept {
+    for (auto& s : g_csm_static_slots) {
+        s.cascadeValid[0] = false;
+        s.cascadeValid[1] = false;
+        s.cascadeValid[2] = false;
+        s.cascadeValid[3] = false;
+        s.initialized = false;
+    }
+    bb_gx_reset_csm_static_tracker();
+}
+
+static inline bool readActiveMapDrawGroup(uint32_t out[8]) noexcept {
+    const auto* ppStageRend =
+        reinterpret_cast<uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrStageRendSingleton));
+    if (ppStageRend == nullptr) {
+        return false;
+    }
+    const uint8_t* pStageRend = *ppStageRend;
+    if (pStageRend == nullptr ||
+        reinterpret_cast<uintptr_t>(pStageRend) == 0x2a2a2a2a2a2a2a2aULL) {
+        return false;
+    }
+    const uint8_t* pInner = *reinterpret_cast<uint8_t* const*>(pStageRend + 0x10);
+    if (pInner == nullptr ||
+        reinterpret_cast<uintptr_t>(pInner) == 0x2a2a2a2a2a2a2a2aULL) {
+        return false;
+    }
+    std::memcpy(out, pInner + gx_csm::kStageRendActiveDrawGroupOff, 32);
+    return true;
+}
+
+static inline float cameraAspect(const gx_csm::GXCsmCameraParams* cam) noexcept {
+    if (cam->aspectOverride > 0.1f && cam->aspectOverride < 10.0f &&
+        std::isfinite(cam->aspectOverride)) {
+        return cam->aspectOverride;
+    }
+    if (cam->viewportWidth > 0u && cam->viewportHeight > 0u) {
+        return static_cast<float>(cam->viewportWidth) / static_cast<float>(cam->viewportHeight);
+    }
+    return 16.0f / 9.0f;
+}
+
+static inline bool normalizeVec3(const float in[3], float out[3]) noexcept {
+    const float lenSq = in[0] * in[0] + in[1] * in[1] + in[2] * in[2];
+    if (!(lenSq > 1e-12f) || !std::isfinite(lenSq)) {
+        return false;
+    }
+    const float invLen = 1.0f / std::sqrt(lenSq);
+    out[0] = in[0] * invLen;
+    out[1] = in[1] * invLen;
+    out[2] = in[2] * invLen;
+    return true;
+}
+
+/// Checks that all 8 world-space frustum corners of `live` lie strictly inside `cached`
+/// (with a safety margin so live shadows never clip at a frustum edge).
+/// Uses the exact positive-+Z row-vector convention extracted from `sub_22926f0`.
+static bool isLiveFrustumInsideCached(const gx_csm::GXCsmCameraParams* live,
+                                      const gx_csm::GXCsmCameraParams* cached) noexcept {
+    if (!live || !cached) {
+        return false;
+    }
+    if (!(live->fovY > 0.05f && live->fovY < 2.8f && live->nearZ > 0.0f &&
+          live->farZ > live->nearZ) ||
+        !(cached->fovY > 0.05f && cached->fovY < 2.8f && cached->nearZ > 0.0f &&
+          cached->farZ > cached->nearZ)) {
+        return false;
+    }
+    float lR[3], lU[3], lF[3];
+    float cR[3], cU[3], cF[3];
+    if (!normalizeVec3(live->camToWorld[0], lR) || !normalizeVec3(live->camToWorld[1], lU) ||
+        !normalizeVec3(live->camToWorld[2], lF) || !normalizeVec3(cached->camToWorld[0], cR) ||
+        !normalizeVec3(cached->camToWorld[1], cU) || !normalizeVec3(cached->camToWorld[2], cF)) {
+        return false;
+    }
+
+    const float liveAspect = cameraAspect(live);
+    const float cachedAspect = cameraAspect(cached);
+    const float liveTanHalf = std::tan(live->fovY * 0.5f);
+    const float cachedTanY = std::tan(cached->fovY * 0.5f) * 0.985f;
+    const float cachedTanX = cachedTanY * cachedAspect;
+    const float minZ = cached->nearZ * 0.99f;
+    const float maxZ = cached->farZ * 1.005f;
+
+    const float lEye[3] = {live->camToWorld[3][0], live->camToWorld[3][1], live->camToWorld[3][2]};
+    const float cEye[3] = {cached->camToWorld[3][0], cached->camToWorld[3][1], cached->camToWorld[3][2]};
+
+    const float zVals[2] = {live->nearZ, live->farZ};
+    for (int zi = 0; zi < 2; ++zi) {
+        const float z = zVals[zi];
+        const float halfH = z * liveTanHalf;
+        const float halfW = halfH * liveAspect;
+        const float fX = lEye[0] + lF[0] * z;
+        const float fY = lEye[1] + lF[1] * z;
+        const float fZ = lEye[2] + lF[2] * z;
+        for (int sxi = -1; sxi <= 1; sxi += 2) {
+            const float rx = static_cast<float>(sxi) * halfW;
+            const float rX = fX + lR[0] * rx;
+            const float rY = fY + lR[1] * rx;
+            const float rZ = fZ + lR[2] * rx;
+            for (int syi = -1; syi <= 1; syi += 2) {
+                const float uy = static_cast<float>(syi) * halfH;
+                const float dX = (rX + lU[0] * uy) - cEye[0];
+                const float dY = (rY + lU[1] * uy) - cEye[1];
+                const float dZ = (rZ + lU[2] * uy) - cEye[2];
+
+                const float lz = dX * cF[0] + dY * cF[1] + dZ * cF[2];
+                if (!(lz >= minZ && lz <= maxZ)) {
+                    return false;
+                }
+                const float lx = dX * cR[0] + dY * cR[1] + dZ * cR[2];
+                const float ly = dX * cU[0] + dY * cU[1] + dZ * cU[2];
+                if (std::fabs(lx) > lz * cachedTanX || std::fabs(ly) > lz * cachedTanY) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/// Expands a sliced cascade camera slightly so camera rotation & modest walking stay inside the
+/// cached static shadow frustum for many consecutive frames without noticeable texel-density loss.
+static void padCascadeCameraForStaticCache(gx_csm::GXCsmCameraParams* cam, int sq) noexcept {
+    if (!cam) {
+        return;
+    }
+    float fwd[3];
+    if (!normalizeVec3(cam->camToWorld[2], fwd)) {
+        return;
+    }
+    const float fovScale = (sq >= 3) ? 1.11f : 1.09f;
+    const float backFrac = 0.06f;
+    const float farFrac  = 0.07f;
+
+    const float origNear = cam->nearZ;
+    const float origFar  = cam->farZ;
+    const float span = (origFar > origNear) ? (origFar - origNear) : 1.0f;
+    const float backShift = backFrac * ((origNear > 1.0f) ? origNear : 1.0f);
+
+    cam->camToWorld[3][0] -= fwd[0] * backShift;
+    cam->camToWorld[3][1] -= fwd[1] * backShift;
+    cam->camToWorld[3][2] -= fwd[2] * backShift;
+
+    const float paddedNear = origNear * 0.92f;
+    cam->nearZ = (paddedNear > 0.05f) ? paddedNear : 0.05f;
+    cam->farZ  = origFar + backShift + farFrac * span;
+    const float paddedFov = cam->fovY * fovScale;
+    cam->fovY  = (paddedFov < 2.25f) ? paddedFov : 2.25f;
+}
+
 } // namespace
 
 extern "C" {
@@ -1600,6 +1787,120 @@ void sub_229d2a0(void* pSelf, uint32_t val) {
     *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pSelf) + 0x6f4) = val;
 }
 
+// Render-Thread callback executed at Cascade 0 (subPass=0, phase=0) strictly BEFORE
+// sub_eacb30 op=0 (phase=1) clears the CSM depth atlas. Eliminates Scene/Render-Thread overlap.
+__attribute__((visibility("hidden"))) void gx_csm_arm_quadrant_clear_cb(
+    void* /*pRenderCtx*/, uint64_t pDepthTargetU64, uint64_t packedMasksU64) noexcept {
+    bb_gx_set_csm_quadrant_clear(reinterpret_cast<const void*>(pDepthTargetU64),
+                                 static_cast<uint32_t>(packedMasksU64));
+}
+
+// Render-Thread callback executed at (0, 0) / (0x3f, 4) around DynamicOnly & DynamicOverlay
+// passes to redirect dynamic Chr/Obj shadow casters into the 2048x2048 CsmDynamicAtlas.
+__attribute__((visibility("hidden"))) void gx_csm_dyn_redirect_cb(
+    void* pRenderCtx, uint64_t enableU64, uint64_t /*unused*/) noexcept {
+    bb_gx_emit_csm_dyn_redirect(pRenderCtx, enableU64 != 0ULL);
+}
+
+static inline void emitCsmSetupPacket(uint8_t* passCtx,
+                                      const void* pArmDepthTarget,
+                                      uint32_t packedMasks,
+                                      bool beginDynRedirect) noexcept {
+    passCtx[0x400] = 1;
+    passCtx[0x401] = 1;
+    passCtx[0x403] = 1;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
+
+    auto emitCb = [&](uint64_t fnAddr, uint64_t arg0, uint64_t arg1) -> bool {
+        uint8_t* pPkt = static_cast<uint8_t*>(
+            sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 4, 0x18, 4));
+        if (pPkt == nullptr) {
+            return false;
+        }
+        if (passCtx[0x401] != 0) {
+            CmdPacketHeader hdr{};
+            hdr.packedWord = packCmdQueueHeader(*reinterpret_cast<uint64_t*>(passCtx + 0x110),
+                                                *reinterpret_cast<uint64_t*>(passCtx + 0x118));
+            uint8_t bFlag403 = passCtx[0x403];
+            hdr.bFlag0 = (bFlag403 != 0) ? 0 : (passCtx[0x402] != 0 ? 1 : 0);
+            hdr.bFlag1 = bFlag403;
+            hdr.pPayload = pPkt;
+            sub_2289ca0(*reinterpret_cast<void**>(passCtx + 0x450), &hdr);
+            passCtx[0x401] = 0;
+        }
+        uint8_t* pSlot = pPkt + pPkt[1] + 4;
+        *reinterpret_cast<uint64_t*>(pSlot)        = fnAddr;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = arg0;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = arg1;
+        return true;
+    };
+
+    bool anyCommitted = emitCb(GX_VMA(0x229d2a0ULL), 0ULL, 0ULL);
+    if (pArmDepthTarget != nullptr && packedMasks != 0u) {
+        if (emitCb(reinterpret_cast<uintptr_t>(&gx_csm_arm_quadrant_clear_cb),
+                   reinterpret_cast<uintptr_t>(pArmDepthTarget),
+                   static_cast<uint64_t>(packedMasks))) {
+            anyCommitted = true;
+        }
+    }
+    if (beginDynRedirect) {
+        if (emitCb(reinterpret_cast<uintptr_t>(&gx_csm_dyn_redirect_cb), 1ULL, 0ULL)) {
+            anyCommitted = true;
+        }
+    }
+    const bool needClose = anyCommitted || (passCtx[0x401] == 0);
+    passCtx[0x400] = 0;
+    passCtx[0x403] = 0;
+    passCtx[0x402] = 0;
+    if (needClose) {
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
+}
+
+static inline void emitCsmEndDynRedirectPacket(uint8_t* passCtx) noexcept {
+    passCtx[0x400] = 1;
+    passCtx[0x401] = 1;
+    passCtx[0x403] = 1;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0x3fu;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 4u;
+
+    uint8_t* pPkt = static_cast<uint8_t*>(
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 4, 0x18, 4));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0) {
+            CmdPacketHeader hdr{};
+            hdr.packedWord = packCmdQueueHeader(*reinterpret_cast<uint64_t*>(passCtx + 0x110),
+                                                *reinterpret_cast<uint64_t*>(passCtx + 0x118));
+            uint8_t bFlag403 = passCtx[0x403];
+            hdr.bFlag0 = (bFlag403 != 0) ? 0 : (passCtx[0x402] != 0 ? 1 : 0);
+            hdr.bFlag1 = bFlag403;
+            hdr.pPayload = pPkt;
+            sub_2289ca0(*reinterpret_cast<void**>(passCtx + 0x450), &hdr);
+            passCtx[0x401] = 0;
+        }
+        uint8_t* pSlot = pPkt + pPkt[1] + 4;
+        *reinterpret_cast<uint64_t*>(pSlot)        = reinterpret_cast<uintptr_t>(&gx_csm_dyn_redirect_cb);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = 0ULL;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = 0ULL;
+        passCtx[0x400] = 0;
+        passCtx[0x403] = 0;
+        passCtx[0x402] = 0;
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+    } else {
+        passCtx[0x400] = 0;
+        passCtx[0x403] = 0;
+        passCtx[0x402] = 0;
+        if (bFlag == 0) {
+            sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
+}
+
 // ============================================================================
 // 0x229cb70: sub_229cb70 (1,829 bytes)
 // 4-Cascade Directional Shadow Map (CSM) Evaluation & Rendering Loop
@@ -1611,7 +1912,11 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
         return;
     }
     uint8_t* viewBytes = static_cast<uint8_t*>(pViewCtx);
-    if (viewBytes[0x296c] == 0 || gx_direct_vk::GetShadowQuality() == 0) {
+    const int sq = gx_direct_vk::GetShadowQuality();
+    if (viewBytes[0x296c] == 0 || sq == 0) {
+        if (sq == 0) {
+            invalidateAllCsmStaticSlots();
+        }
         return;
     }
 
@@ -1734,81 +2039,256 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
         }
 
         const void* pCsmDepthTarget = nullptr;
-        if (csm->projectors[0] != nullptr && csm->projectors[0]->pDepthTexture != nullptr) {
+        void* pCsmDepthTex =
+            (csm->projectors[0] != nullptr) ? csm->projectors[0]->pDepthTexture : nullptr;
+        if (pCsmDepthTex != nullptr) {
             extern void* gx_csm_get_dsv_by_mip(void*, uint32_t)
                 __asm__("_ZN10Bloodborne2GX47GXDepthStencilResource_GetDepthStencilViewByMipEPNS0_22GXDepthStencilResourceEj");
-            void* pDsv = gx_csm_get_dsv_by_mip(csm->projectors[0]->pDepthTexture, 0u);
+            void* pDsv = gx_csm_get_dsv_by_mip(pCsmDepthTex, 0u);
             if (pDsv != nullptr) {
                 pCsmDepthTarget = static_cast<const uint8_t*>(pDsv) + 0x10;
             }
         }
         alignas(16) float lightDirArr[4];
         _mm_store_ps(lightDirArr, lightDir);
-        const uint32_t csmUpdateMask = selectCsmCascadeUpdateMask(
-            csm,
-            reinterpret_cast<const gx_csm::GXCsmCameraParams*>(camBytes),
-            lightDirArr,
-            oldAtlasW,
-            oldAtlasH,
-            pCsmDepthTarget);
-        if (pCsmDepthTarget != nullptr) {
-            bb_gx_set_csm_quadrant_clear(pCsmDepthTarget, csmUpdateMask);
-        }
+
+        const bool useStaticCache =
+            (viewIdx == 0u) &&
+            gx_direct_vk::CsmStaticCacheAllowed() &&
+            pCsmDepthTarget != nullptr &&
+            pCsmDepthTex != nullptr &&
+            csm->atlasWidth >= 512u && csm->atlasHeight >= 512u;
 
         std::memset(passCtx, 0, sizeof(passCtx));
-        for (uint32_t cascadeIdx = 0; cascadeIdx < 4; ++cascadeIdx) {
-            if ((csmUpdateMask & (1u << cascadeIdx)) == 0u) {
-                continue;
-            }
-            std::memcpy(cascadeCam, camBytes, 0x84);
-            sub_eac540(pCsmMgr, cascadeCam, camBytes, &lightDir, cascadeIdx);
 
-            uint32_t nextIdx = cascadeIdx + 1;
+        auto runCsmPass = [&](uint32_t passId,
+                              uint32_t cascadeIdx,
+                              const void* pPassCam,
+                              uint32_t filterMode,
+                              const void* pArmDepthTarget,
+                              uint32_t packedClearDynMasks,
+                              bool redirectToDynAtlas) {
             sub_22d4fd0(passCtx, *reinterpret_cast<void**>(pRenderDevHolder),
-                        pRenderDevHolder, viewIdx, nextIdx, cascadeCam, nullptr, 0, 0, 0, 0);
-
-            passCtx[0x400] = 1;
-            passCtx[0x401] = 1;
-            passCtx[0x403] = 1;
-            *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0;
-            *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
-
-            uint8_t* pPkt = static_cast<uint8_t*>(sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 4, 0x18, 4));
-            uint8_t bFlag = passCtx[0x401];
-            if (pPkt != nullptr) {
-                if (bFlag != 0) {
-                    CmdPacketHeader hdr{};
-                    hdr.packedWord = packCmdQueueHeader(*reinterpret_cast<uint64_t*>(passCtx + 0x110),
-                                                        *reinterpret_cast<uint64_t*>(passCtx + 0x118));
-                    uint8_t bFlag403 = passCtx[0x403];
-                    hdr.bFlag0 = (bFlag403 != 0) ? 0 : (passCtx[0x402] != 0 ? 1 : 0);
-                    hdr.bFlag1 = bFlag403;
-                    hdr.pPayload = pPkt;
-                    sub_2289ca0(*reinterpret_cast<void**>(passCtx + 0x450), &hdr);
-                    passCtx[0x401] = 0;
-                }
-                uint8_t* pSlot = pPkt + pPkt[1] + 4;
-                *reinterpret_cast<uint64_t*>(pSlot) = GX_VMA(0x229d2a0ULL);
-                *reinterpret_cast<uint64_t*>(pSlot + 0x08) = 0;
-                *reinterpret_cast<uint64_t*>(pSlot + 0x10) = 0;
-                passCtx[0x400] = 0;
-                passCtx[0x403] = 0;
-                passCtx[0x402] = 0;
-                sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
-            } else {
-                passCtx[0x400] = 0;
-                passCtx[0x403] = 0;
-                passCtx[0x402] = 0;
-                if (bFlag == 0) {
-                    sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
-                }
-            }
-            *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
-
+                        pRenderDevHolder, viewIdx, passId, const_cast<void*>(pPassCam),
+                        nullptr, 0, 0, 0, 0);
+            emitCsmSetupPacket(passCtx, pArmDepthTarget, packedClearDynMasks, redirectToDynAtlas);
             sub_eac680(pCsmMgr, passCtx, &lightDir, cascadeIdx);
+            if (filterMode != gx_csm::kCsmFilterFull) {
+                bb_gx_begin_csm_scene_filter(passCtx, filterMode, cascadeIdx);
+            }
             void* vtbl = *reinterpret_cast<void**>(pArg4);
             (*reinterpret_cast<void (**)(void*, void*)>(vtbl))(pArg4, passCtx);
+            if (filterMode != gx_csm::kCsmFilterFull) {
+                bb_gx_end_csm_scene_filter();
+            }
+            if (redirectToDynAtlas) {
+                emitCsmEndDynRedirectPacket(passCtx);
+            }
             sub_22d5480(passCtx);
+        };
+
+        if (!useStaticCache) {
+            if (viewIdx == 0u) {
+                invalidateAllCsmStaticSlots();
+            }
+            const uint32_t csmUpdateMask = selectCsmCascadeUpdateMask(
+                csm,
+                reinterpret_cast<const gx_csm::GXCsmCameraParams*>(camBytes),
+                lightDirArr,
+                oldAtlasW,
+                oldAtlasH,
+                pCsmDepthTarget);
+            for (uint32_t cascadeIdx = 0; cascadeIdx < 4; ++cascadeIdx) {
+                if ((csmUpdateMask & (1u << cascadeIdx)) == 0u) {
+                    continue;
+                }
+                std::memcpy(cascadeCam, camBytes, 0x84);
+                sub_eac540(pCsmMgr, cascadeCam, camBytes, &lightDir, cascadeIdx);
+                runCsmPass(cascadeIdx + 1u, cascadeIdx, cascadeCam, gx_csm::kCsmFilterFull,
+                           (cascadeIdx == 0u) ? pCsmDepthTarget : nullptr,
+                           (cascadeIdx == 0u) ? csmUpdateMask : 0u,
+                           false);
+            }
+            return;
+        }
+
+        // Split Static/Dynamic 4-Cascade CSM path (Cascades 1..3 cached static MapPiece depth;
+        // Cascade 0 and all dynamic Chr/Obj/doors/elevators/breakables render every frame).
+        CsmStaticCacheSlot* slot = nullptr;
+        for (auto& s : g_csm_static_slots) {
+            if (s.csmMgr == csm) {
+                slot = &s;
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            for (auto& s : g_csm_static_slots) {
+                if (s.csmMgr == nullptr) {
+                    s.csmMgr = csm;
+                    slot = &s;
+                    break;
+                }
+            }
+        }
+        if (slot == nullptr) {
+            slot = &g_csm_static_slots[0];
+            *slot = {};
+            slot->csmMgr = csm;
+        }
+
+        const float curSplits[4] = {csm->splitNear, csm->split0, csm->split1, csm->split2};
+        uint32_t curDrawGroup[8] = {};
+        const bool hasDrawGroup = readActiveMapDrawGroup(curDrawGroup);
+        const float lightCos = normalizedCos3(lightDirArr, slot->lightDir);
+
+        bool globalInvalidate =
+            !slot->initialized ||
+            oldAtlasW != csm->atlasWidth ||
+            oldAtlasH != csm->atlasHeight ||
+            slot->atlasW != csm->atlasWidth ||
+            slot->atlasH != csm->atlasHeight ||
+            slot->depthTarget != pCsmDepthTarget ||
+            slot->depthTex != pCsmDepthTex ||
+            slot->shadowQuality != sq ||
+            lightCos < 0.99995f ||
+            std::fabs(csm->fadeDistance - slot->fadeDistance) > 0.5f ||
+            (hasDrawGroup && (!slot->hasDrawGroup ||
+                              std::memcmp(curDrawGroup, slot->drawGroup, 32) != 0));
+        if (!globalInvalidate) {
+            for (uint32_t i = 0; i < 4; ++i) {
+                if (std::fabs(curSplits[i] - slot->splits[i]) > 0.05f) {
+                    globalInvalidate = true;
+                    break;
+                }
+            }
+        }
+
+        if (globalInvalidate) {
+            slot->cascadeValid[0] = false;
+            slot->cascadeValid[1] = false;
+            slot->cascadeValid[2] = false;
+            slot->cascadeValid[3] = false;
+            slot->depthTarget = pCsmDepthTarget;
+            slot->depthTex = pCsmDepthTex;
+            slot->atlasW = csm->atlasWidth;
+            slot->atlasH = csm->atlasHeight;
+            slot->shadowQuality = sq;
+            for (uint32_t k = 0; k < 3; ++k) {
+                slot->lightDir[k] = lightDirArr[k];
+            }
+            for (uint32_t i = 0; i < 4; ++i) {
+                slot->splits[i] = curSplits[i];
+            }
+            slot->fadeDistance = csm->fadeDistance;
+            if (hasDrawGroup) {
+                std::memcpy(slot->drawGroup, curDrawGroup, 32);
+                slot->hasDrawGroup = true;
+            } else {
+                slot->hasDrawGroup = false;
+            }
+            slot->initialized = true;
+            bb_gx_reset_csm_static_tracker();
+            ++g_csm_static_telemetry.globalInvalidations;
+        }
+
+        bb_gx_advance_csm_static_frame();
+
+        alignas(16) gx_csm::GXCsmCameraParams liveCam[4];
+        uint32_t hitMask = 0u;
+        uint32_t dirtyMask = 0u;
+        for (uint32_t c = 0; c < 4; ++c) {
+            std::memcpy(&liveCam[c], camBytes, 0x84);
+            sub_eac540(pCsmMgr, &liveCam[c], camBytes, &lightDir, c);
+            if (c == 0u) {
+                continue;
+            }
+            if (bb_gx_consume_csm_static_hash_mismatch(c)) {
+                slot->cascadeValid[c] = false;
+            }
+            if (slot->cascadeValid[c] &&
+                isLiveFrustumInsideCached(&liveCam[c], &slot->cachedCam[c])) {
+                hitMask |= (1u << c);
+            } else {
+                slot->cascadeValid[c] = false;
+                dirtyMask |= (1u << c);
+            }
+        }
+
+        // Staggered max-1-build-per-frame invariant: avoids passId=0x3d collision and prevents
+        // multi-cascade frame-time spikes on teleport/area transitions. Any other dirty cascade
+        // renders a normal full pass this frame and builds its static cache on the next frame.
+        int buildCascade = -1;
+        if (dirtyMask != 0u) {
+            for (uint32_t step = 0; step < 3u; ++step) {
+                const uint32_t cand = 1u + ((slot->rrBuildIdx + step) % 3u);
+                if ((dirtyMask & (1u << cand)) != 0u) {
+                    buildCascade = static_cast<int>(cand);
+                    slot->rrBuildIdx = (cand % 3u);
+                    break;
+                }
+            }
+        }
+
+        const uint32_t dynMask     = (hitMask | (buildCascade > 0 ? (1u << static_cast<uint32_t>(buildCascade)) : 0u)) & 0x0Eu;
+        const uint32_t clearMask   = (~hitMask) & 0x0Fu;
+        const uint32_t packedMasks = clearMask | (dynMask << 4);
+
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (c == 0u) {
+                runCsmPass(1u, 0u, &liveCam[0], gx_csm::kCsmFilterFull,
+                           pCsmDepthTarget, packedMasks, false);
+            } else if ((hitMask & (1u << c)) != 0u) {
+                // Static quadrant `c` stays untouched in-place inside live_csm_atlas (ZERO copy!);
+                // dynamic Chr/Obj casters render into the 2048x2048 CsmDynamicAtlas.
+                runCsmPass(c + 1u, c, &slot->cachedCam[c], gx_csm::kCsmFilterDynamicOnly,
+                           nullptr, 0u, true);
+                ++g_csm_static_telemetry.hits[c];
+            } else if (static_cast<int>(c) == buildCascade) {
+                slot->cachedCam[c] = liveCam[c];
+                padCascadeCameraForStaticCache(&slot->cachedCam[c], sq);
+                // Pass A (synchronous BVH traversal in sub_2295500): render immutable MapPieces
+                // directly into cleared quadrant `c` of live_csm_atlas (ZERO snapshot copy!).
+                runCsmPass(c + 1u, c, &slot->cachedCam[c], gx_csm::kCsmFilterStaticOnly,
+                           nullptr, 0u, false);
+                // Pass B (passId=0x3d, strictly after passes 1..4 and before Main Scene 0x3e):
+                // render dynamic Chr/Obj casters into quadrant `c` of CsmDynamicAtlas.
+                runCsmPass(0x3du, c, &slot->cachedCam[c], gx_csm::kCsmFilterDynamicOverlay,
+                           nullptr, 0u, true);
+                slot->cascadeValid[c] = true;
+                ++g_csm_static_telemetry.builds;
+            } else {
+                runCsmPass(c + 1u, c, &liveCam[c], gx_csm::kCsmFilterFull,
+                           nullptr, 0u, false);
+                ++g_csm_static_telemetry.fullFallbacks;
+            }
+        }
+
+        ++g_csm_static_telemetry.frames;
+        if (g_csm_static_telemetry.frames >= 900ULL) {
+            uint64_t staticSkipped = 0ULL;
+            uint64_t dynKept = 0ULL;
+            uint64_t staticBuilt = 0ULL;
+            bb_gx_read_csm_static_filter_stats(&staticSkipped, &dynKept, &staticBuilt);
+            static uint8_t s_logged_csm_summary = 0u;
+            if (s_logged_csm_summary == 0u && staticSkipped > 0ULL) {
+                s_logged_csm_summary = 1u;
+                const uint64_t stats12[12] = {
+                    g_csm_static_telemetry.frames,
+                    g_csm_static_telemetry.hits[1],
+                    g_csm_static_telemetry.hits[2],
+                    g_csm_static_telemetry.hits[3],
+                    g_csm_static_telemetry.builds,
+                    g_csm_static_telemetry.fullFallbacks,
+                    g_csm_static_telemetry.globalInvalidations,
+                    staticSkipped,
+                    static_cast<uint64_t>(csm->atlasWidth),
+                    static_cast<uint64_t>(sq),
+                    dynKept,
+                    staticBuilt,
+                };
+                gx_direct_vk::LogCsmStaticStats(stats12);
+            }
+            g_csm_static_telemetry = {};
         }
     }
 }

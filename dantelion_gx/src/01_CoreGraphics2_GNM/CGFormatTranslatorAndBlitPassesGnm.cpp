@@ -39,11 +39,11 @@ constinit CsmQuadrantClearSlot g_csm_quadrant_clear_slots[4] = {};
 
 } // namespace
 
-extern "C" void bb_gx_set_csm_quadrant_clear(const void* depth_target, uint32_t quadrant_mask) noexcept {
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_set_csm_quadrant_clear(const void* depth_target, uint32_t packed_masks) noexcept {
     if (!depth_target) {
         return;
     }
-    const uint32_t masked = quadrant_mask & 0xFu;
+    const uint32_t masked = packed_masks & 0xFFu;
     int empty_idx = -1;
     for (int i = 0; i < 4; ++i) {
         const void* cur = __atomic_load_n(&g_csm_quadrant_clear_slots[i].depth_target, __ATOMIC_ACQUIRE);
@@ -60,7 +60,7 @@ extern "C" void bb_gx_set_csm_quadrant_clear(const void* depth_target, uint32_t 
     __atomic_store_n(&g_csm_quadrant_clear_slots[slot].depth_target, depth_target, __ATOMIC_RELEASE);
 }
 
-extern "C" uint32_t bb_gx_consume_csm_quadrant_clear(const void* depth_target) noexcept {
+extern "C" __attribute__((visibility("hidden"))) uint32_t bb_gx_consume_csm_quadrant_clear(const void* depth_target) noexcept {
     if (!depth_target) {
         return 0u;
     }
@@ -70,6 +70,29 @@ extern "C" uint32_t bb_gx_consume_csm_quadrant_clear(const void* depth_target) n
         }
     }
     return 0u;
+}
+
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_csm_dyn_redirect(void* pRenderCtx, bool enable) noexcept {
+    if (!pRenderCtx || !gx_direct_vk::EnabledV1Sub(gx_direct_vk::kV1Sub_ClearDepthDraw)) {
+        return;
+    }
+    uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
+    // Confirmed from sub_eacb30 (0eacbec) & sub_eb0d90 (0eb0ebb):
+    // [pRenderCtx + 0x430] -> pDevCtx; [pDevCtx + 0x08] -> gnmx_ctx_wrapper (+0x10 = gnmx_ctx).
+    uint8_t* pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x430);
+    if (!pDevCtx) {
+        return;
+    }
+    uint8_t* gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(pDevCtx + 0x08);
+    if (!gnmx_ctx_wrapper) {
+        return;
+    }
+    gx_direct_vk::ClearDepthStencilArgs cargs{};
+    cargs.slice_count = 1u;
+    // Bit 24 = begin redirect to 2048x2048 CsmDynamicAtlas, Bit 25 = end redirect & transition for sampling.
+    cargs.stencil_and_flags = enable ? (1u << 24) : (1u << 25);
+    void* gnmx_ctx = gnmx_ctx_wrapper + 0x10;
+    gx_direct_vk::EmitClearDepthStencil(gnmx_ctx, cargs);
 }
 
 namespace Bloodborne::CoreGraphics2::Gnm {
@@ -1439,9 +1462,11 @@ void CGGpuBlitAndClearPassesGnm_ClearDepthStencilTarget(
     bool clear_z = (clear_flags & 1u) != 0u;
     bool clear_s = ((clear_flags & 2u) != 0u) && (GX_CALL(uint32_t, 0x10727a0ULL, (const void*), depth_target) != 0u);
 
-    const uint32_t csm_quad_mask = clear_z ? (bb_gx_consume_csm_quadrant_clear(depth_target) & 0xFu) : 0u;
+    const uint32_t csm_packed_masks = clear_z ? bb_gx_consume_csm_quadrant_clear(depth_target) : 0u;
+    const uint32_t csm_quad_mask = csm_packed_masks & 0xFu;
+    const uint32_t csm_restore_mask = (csm_packed_masks >> 4) & 0xFu;
     const bool partial_csm_clear =
-        (csm_quad_mask != 0u && csm_quad_mask != 0xFu) &&
+        ((csm_restore_mask != 0u) || (csm_quad_mask != 0u && csm_quad_mask != 0xFu)) &&
         gx_direct_vk::EnabledV1Sub(gx_direct_vk::kV1Sub_ClearDepthDraw);
 
     if (!partial_csm_clear && GX_CALL(bool, 0x1072730ULL, (const void*), depth_target)) {
@@ -1564,7 +1589,8 @@ void CGGpuBlitAndClearPassesGnm_ClearDepthStencilTarget(
         cargs.stencil_and_flags = static_cast<uint32_t>(stencil_clear_value) |
                                   (clear_z ? 0x100u : 0u) |
                                   (clear_s ? 0x200u : 0u) |
-                                  (partial_csm_clear ? (csm_quad_mask << 16) : 0u);
+                                  (partial_csm_clear ? (csm_quad_mask << 16) : 0u) |
+                                  (partial_csm_clear ? (csm_restore_mask << 20) : 0u);
         GX_CALL(void, 0x26b9850ULL, (void*, void*), sync_tracker, gnmx_ctx);
         if (gx_direct_vk::EmitClearDepthStencil(gnmx_ctx, cargs)) {
             const uint32_t s_base256 = GX_CALL(uint32_t, 0x1072770ULL, (const void*), depth_target);

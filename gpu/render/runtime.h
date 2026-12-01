@@ -118,6 +118,44 @@ public:
                                     vk::ImageAspectFlags aspect,
                                     const vk::ClearDepthStencilValue& value,
                                     u32 quadrant_mask);
+    /// Sprint 3 (Zero-Copy Dual-Atlas CSM): Allocates/clears the 2048x2048 dynamic-only CSM depth
+    /// atlas (`16 MiB` D32F, ~0.008 ms clear, ZERO vkCmdCopyImage) for Cascades 1..3 whose static
+    /// MapPiece depth remains untouched in-place inside `live_csm`.
+    bool BeginCsmDynamicFrame(VideoCore::Image* live_csm,
+                              const vk::ClearDepthStencilValue& clear_val, u32 dyn_quad_mask);
+    void ResetCsmDynamicFrame() noexcept;
+    void SetCsmDynamicRedirect(bool enable);
+    void TransitCsmDynamicForWrite();
+    [[nodiscard]] bool IsCsmDynamicRedirectActive() const noexcept {
+        return csm_dyn_atlas.redirect_active;
+    }
+    [[nodiscard]] u64 CsmLiveGuestAddress() const noexcept {
+        return csm_dyn_atlas.live_guest_address;
+    }
+    [[nodiscard]] vk::ImageView CsmDynamicAtlasView() const noexcept {
+        return csm_dyn_atlas.view;
+    }
+    [[nodiscard]] u32 CsmDynamicAtlasWidth() const noexcept {
+        return csm_dyn_atlas.width;
+    }
+    [[nodiscard]] u32 CsmDynamicAtlasHeight() const noexcept {
+        return csm_dyn_atlas.height;
+    }
+    [[nodiscard]] u32 CsmDynamicActiveQuadMask() const noexcept {
+        return csm_dyn_atlas.active_quad_mask;
+    }
+    void NoteCsmDynamicDraw() noexcept {
+        ++csm_dyn_atlas.draw_count;
+    }
+    [[nodiscard]] bool CsmDynamicOverlayReady() const noexcept {
+        return csm_dyn_atlas.sampled_ready && csm_dyn_atlas.draw_count > 0u &&
+               csm_dyn_atlas.active_quad_mask != 0u && bool(csm_dyn_atlas.view);
+    }
+    [[nodiscard]] vk::Pipeline GetCsmDynamicOverlayPipeline(vk::PipelineLayout layout,
+                                                            vk::Format color_format,
+                                                            vk::Format depth_format,
+                                                            vk::Format stencil_format);
+    [[nodiscard]] static bool IsCsmStaticCacheLowVram() noexcept;
 
     /// Switches `image` to its backing with `num_samples` (made on first use), copying the
     /// contents over when `copy_backing`.
@@ -189,6 +227,35 @@ private:
     StagingBufferPool staging_pool;
     std::unique_ptr<VideoCore::Buffer> zero_clear_buffer;
     std::vector<std::unique_ptr<VideoCore::Buffer>> retired_zero_clear_buffers;
+    struct CsmDynamicOverlayPipeEntry {
+        vk::PipelineLayout layout{};
+        vk::Format color_format = vk::Format::eUndefined;
+        vk::Format depth_format = vk::Format::eUndefined;
+        vk::Format stencil_format = vk::Format::eUndefined;
+        vk::Pipeline pipeline{};
+    };
+    struct CsmDynamicAtlas {
+        vk::Image image{};
+        vk::ImageView view{};
+        VmaAllocation allocation{};
+        vk::DeviceSize size_bytes = 0;
+        vk::Format format = vk::Format::eUndefined;
+        u32 width = 0;
+        u32 height = 0;
+        vk::ImageAspectFlags aspect_mask{};
+        vk::ImageLayout layout = vk::ImageLayout::eUndefined;
+        u64 live_guest_address = 0;
+        u32 active_quad_mask = 0;
+        u32 draw_count = 0;
+        bool redirect_active = false;
+        bool sampled_ready = false;
+        vk::ShaderModule overlay_vs{};
+        vk::ShaderModule overlay_fs{};
+        std::array<CsmDynamicOverlayPipeEntry, 4> overlay_pipes{};
+        u32 overlay_pipe_count = 0;
+    };
+    CsmDynamicAtlas csm_dyn_atlas{};
+    void RetireCsmDynamicAtlas();
     AccessTracker accesses;
     VideoCore::Image::Barriers image_barriers;
     vk::PipelineStageFlags2 pending_stages{};       ///< of accesses since the last barrier

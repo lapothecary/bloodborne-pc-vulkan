@@ -463,6 +463,10 @@ public:
         scheduler.NoteHostCopySource(address, size);
     }
 
+    /// Sprint 3 (Zero-Copy Dual-Atlas CSM): Emits the 1-draw VK_BLEND_OP_MIN alpha overlay
+    /// immediately after ps_f55643de evaluates static Cascades 1..3 + full Cascade 0.
+    void DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline, const RenderState& active_state);
+
     /// bbport: GPU command thread: waits until the draw recording thread has recorded every
     /// draw handed to it (vk_draw_pipe.h); no-op on other threads.
     /// `line`/`function`: the caller, for the statistics of where stage A waits.

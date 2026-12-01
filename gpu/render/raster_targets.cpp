@@ -1161,7 +1161,14 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
                vk::AccessFlagBits2::eShaderRead)
             : (vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                vk::AccessFlagBits2::eDepthStencilAttachmentRead);
-    if (!reduced) {
+    const bool csm_dyn_redirect_target =
+        runtime.IsCsmDynamicRedirectActive() &&
+        image.info.guest_address == runtime.CsmLiveGuestAddress() &&
+        VideoCore::Image::IsCsmShadowAtlas(image.info) &&
+        std::ranges::none_of(
+            std::span{state.color_attachments}.first(state.num_color_attachments),
+            [](const auto& color) { return bool(color.image_view); });
+    if (!reduced && !csm_dyn_redirect_target) {
         needs_barrier |= runtime.Transit(&image, layout, dst_stage, dst_access,
                                          desc.view_info.range);
     }
@@ -1339,7 +1346,18 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         if (depth_only) {
             const auto& depth_img = texture_cache.GetImage(db_desc.first);
             in_csm_shadow_pass = VideoCore::Image::IsCsmShadowAtlas(depth_img.info);
-            if (depth_img.backing) {
+            if (in_csm_shadow_pass && runtime.IsCsmDynamicRedirectActive() &&
+                depth_img.info.guest_address == runtime.CsmLiveGuestAddress()) {
+                runtime.TransitCsmDynamicForWrite();
+                state.depth_stencil_attachment.image_view = runtime.CsmDynamicAtlasView();
+                state.depth_stencil_attachment.image_layout =
+                    vk::ImageLayout::eDepthAttachmentOptimal;
+                state.width = runtime.CsmDynamicAtlasWidth();
+                state.height = runtime.CsmDynamicAtlasHeight();
+                target_scale = {float(state.width) / float(depth_img.info.size.width),
+                                float(state.height) / float(depth_img.info.size.height)};
+                runtime.NoteCsmDynamicDraw();
+            } else if (depth_img.backing) {
                 const u32 host_w = depth_img.backing->image.image_ci.extent.width;
                 const u32 host_h = depth_img.backing->image.image_ci.extent.height;
                 if (host_w != depth_img.info.size.width || host_h != depth_img.info.size.height) {

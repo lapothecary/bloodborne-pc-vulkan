@@ -12,6 +12,7 @@
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "render/direct_shaders.h"
+#include "render/runtime.h"
 #include "render/vk_obj_vel_cull.h"
 
 #define GX_HOST_PROVIDES_CYG_PROFILE 1
@@ -222,6 +223,48 @@ int GX_SYSV_ABI bb_direct_vk_csm_cadence_allowed() noexcept {
     // Disable temporal far-cascade cadence below ~55 FPS so 30/40/45 FPS players never see
     // 100 ms moving-mob shadow blinking on Default/Low.
     return BbFrameRate::CurrentFramesPer30() <= 0.55f ? 1 : 0;
+}
+
+int GX_SYSV_ABI bb_direct_vk_csm_static_cache_allowed() noexcept {
+    static const bool env_enabled = []() {
+        const char* v = std::getenv("BB_CSM_STATIC_CACHE");
+        if (!v || !*v) {
+            return true;
+        }
+        return std::atoi(v) != 0;
+    }();
+    if (!env_enabled || Vulkan::Runtime::IsCsmStaticCacheLowVram()) {
+        return 0;
+    }
+    return 1;
+}
+
+void GX_SYSV_ABI bb_direct_vk_log_csm_static_stats(const std::uint64_t* stats12) noexcept {
+    if (!stats12) {
+        return;
+    }
+    const std::uint64_t frames = stats12[0];
+    if (frames == 0) {
+        return;
+    }
+    const double inv = 100.0 / static_cast<double>(frames);
+    std::fprintf(stderr,
+                 "[CSM-Static] %llu frames (%llux%llu sq=%llu): hit c1=%.1f%% c2=%.1f%% c3=%.1f%% | "
+                 "builds=%llu full_fb=%llu inv=%llu | nodes: static_skipped=%llu dyn_kept=%llu static_built=%llu\n",
+                 static_cast<unsigned long long>(frames),
+                 static_cast<unsigned long long>(stats12[8]),
+                 static_cast<unsigned long long>(stats12[8]),
+                 static_cast<unsigned long long>(stats12[9]),
+                 static_cast<double>(stats12[1]) * inv,
+                 static_cast<double>(stats12[2]) * inv,
+                 static_cast<double>(stats12[3]) * inv,
+                 static_cast<unsigned long long>(stats12[4]),
+                 static_cast<unsigned long long>(stats12[5]),
+                 static_cast<unsigned long long>(stats12[6]),
+                 static_cast<unsigned long long>(stats12[7]),
+                 static_cast<unsigned long long>(stats12[10]),
+                 static_cast<unsigned long long>(stats12[11]));
+    std::fflush(stderr);
 }
 
 std::uint32_t GX_SYSV_ABI bb_direct_vk_motion_blur_scales(float* out_time_scale,

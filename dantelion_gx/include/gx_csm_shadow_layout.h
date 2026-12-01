@@ -155,11 +155,110 @@ static_assert(offsetof(GXCsmManagerLayout, atlasWidth) == 0x860);
 static_assert(offsetof(GXCsmManagerLayout, atlasHeight) == 0x864);
 static_assert(sizeof(GXCsmManagerLayout) == 0x870);
 
+// ============================================================================
+// Sealed Scene Graph & Draw-Category Layouts for Split Static/Dynamic CSM
+// Extracted from PS4 Bloodborne eboot.bin (CUSA03173 v1.09):
+//   - SprjFD4ModelDispEntity (vtable 0x053a0820):
+//       +0x000: vtbl, +0x020: drawMask64, +0x040..0x05f: worldAabb (32 B),
+//       +0x088: circular doubly-linked ModelIns list sentinel (entry+0x10 = ModelIns*),
+//       +0x214: categoryMask[4] (16 B), +0x224: mapDrawGroup[8] (32 B)
+//   - GXModelIns (vtable 0x053a2ac0, 0x540 B, sub_1d6e380 / Draw sub_1d6f9d0):
+//       +0x458: flags458 (u8), +0x460: GXModelMatArray* (vtable 0x053a0eb0),
+//       +0x468: extraMat*, +0x490: pCloth*, +0x498: pExtraDeform*,
+//       +0x4ec: rootMatSlot (u32), +0x530: isVisible (u8)
+//   - GXModelMatArray (vtable 0x053a0eb0, 0x68 B, sub_1d2d370):
+//       +0x058: matrixCount (u32), +0x060: float* matrices (matrixCount * 48 B, 3x4)
+//   - g_drawCategoryMasks_53bef20 (VMA 0x053bef20 -> 0x05588cc0):
+//       +0x10: immutable MapPiece category mask (sub_158a900 / sub_1ca12e0 ONLY)
+//       +0x20: Obj (static props like lampposts/statues/tombstones/fences + doors/breakables)
+//       +0x30: Chr (Hunter, mobs, bosses, weapons, armor, cloth)
+//   - g_stageRend_5540298 (VMA 0x05540298 -> [+0x10] -> +0x4e0):
+//       32-byte active Map DrawGroup visibility mask (room/area transitions)
+//   - SceneListener BVH (vtable 0x05360d20, StageRend +0x328) vs Flat (0x05360d80)
+//   - SceneVisitor (sub_0ec5450):
+//       +0x008: uint64_t drawMask64 (bit 0=GBuf, bit 1=CSM, bit 2=VSM)
+//       +0x010: uint8_t  isOccEnabled (checked by vtbl[+0x30] = 0x2948890)
+//       +0x080: void*    pPassCtx
+//       +0x0b8: GXSceneDrawJobList*
+//   - GXSceneDrawJobList (sub_0ec5970 / sub_2948990):
+//       +0x010: void**    nodesBegin
+//       +0x018: void**    nodesEnd
+//       +0x038: uint32_t* visFlagsBegin
+//       +0x040: uint32_t* visFlagsEnd
+// ============================================================================
+constexpr uint64_t kVmaVtblSprjModelDispEntity   = 0x053a0820ULL; // categoryMask at +0x214
+constexpr uint64_t kVmaVtblMapClusterA           = 0x053a02f0ULL; // categoryMask at +0x70
+constexpr uint64_t kVmaVtblMapClusterB           = 0x053a0940ULL; // categoryMask at +0x70
+constexpr uint64_t kVmaVtblModelIns              = 0x053a2ac0ULL; // 0x540 B drawable in DispEntity+0x88 list
+constexpr uint64_t kVmaVtblModelMatArray         = 0x053a0eb0ULL; // 0x68 B 3x4 matrix array at ModelIns+0x460
+constexpr uint64_t kVmaVtblSceneBvhListener      = 0x05360d20ULL;
+constexpr uint64_t kVmaVtblJobListSceneVisitor   = 0x052e9e60ULL; // 0xc0 B (sub_ec5450, [0x513ad1c] != 0)
+constexpr uint64_t kVmaVtblImmediateSceneVisitor = 0x052e9f50ULL; // 0x90 B (sub_ec60e0, retail [0x513ad1c] == 0)
+constexpr uint64_t kVmaFnImmediateVisitNode      = 0x00ec6380ULL; // vtbl 0x52e9f50[+0x58]
+constexpr uint64_t kVmaFnImmediateSubClone       = 0x00ec6420ULL; // vtbl 0x52e9f50[+0x68]
+constexpr uint64_t kVmaPtrDrawCategoryMasks      = 0x053bef20ULL;
+constexpr uint64_t kVmaPtrStageRendSingleton     = 0x05540298ULL;
+
+constexpr size_t kImmediateVisitorVtblSlots = 17u; // +0x00 .. +0x80 inclusive
+
+constexpr size_t kModelDispDrawMaskOffset       = 0x20u;
+constexpr size_t kModelDispAabbOffset           = 0x40u;
+constexpr size_t kModelDispListHeadOffset       = 0x88u;
+constexpr size_t kModelDispCategoryMaskOffset   = 0x214u;
+constexpr size_t kMapClusterCategoryMaskOffset  = 0x70u;
+constexpr size_t kModelInsFlags458Offset        = 0x458u;
+constexpr size_t kModelInsMatArrayOffset        = 0x460u;
+constexpr size_t kModelInsExtraMatOffset        = 0x468u;
+constexpr size_t kModelInsClothOffset           = 0x490u;
+constexpr size_t kModelInsExtraDeformOffset     = 0x498u;
+constexpr size_t kModelInsRootMatSlotOffset     = 0x4ecu;
+constexpr size_t kModelInsVisibleOffset         = 0x530u;
+constexpr size_t kMatArrayCountOffset           = 0x58u;
+constexpr size_t kMatArrayDataOffset            = 0x60u;
+constexpr uint32_t kMaxStaticObjMatrices        = 8u;
+constexpr size_t kDrawCategoryMapPieceOffset    = 0x10u;
+constexpr size_t kDrawCategoryObjOffset         = 0x20u;
+constexpr size_t kStageRendActiveDrawGroupOff   = 0x4e0u;
+
+struct GXSceneDrawJobList {
+    uint8_t   pad00[0x10];
+    void**    nodesBegin;    // +0x10
+    void**    nodesEnd;      // +0x18
+    void**    nodesCap;      // +0x20
+    uint8_t   pad28[0x10];
+    uint32_t* visFlagsBegin; // +0x38
+    uint32_t* visFlagsEnd;   // +0x40
+    uint32_t* visFlagsCap;   // +0x48
+};
+static_assert(offsetof(GXSceneDrawJobList, nodesBegin) == 0x10);
+static_assert(offsetof(GXSceneDrawJobList, nodesEnd) == 0x18);
+static_assert(offsetof(GXSceneDrawJobList, visFlagsBegin) == 0x38);
+static_assert(offsetof(GXSceneDrawJobList, visFlagsEnd) == 0x40);
+
+enum CsmStaticFilterMode : uint32_t {
+    kCsmFilterFull           = 0u,
+    kCsmFilterStaticOnly     = 1u,
+    kCsmFilterDynamicOnly    = 2u,
+    kCsmFilterDynamicOverlay = 3u,
+};
+
 } // namespace gx_csm
 
 extern "C" {
-// Cross-TU hooks (Linux ELF + Windows COFF64 compatible) pairing a CSM DepthRenderTarget
-// (`dsvBase + 0x10`) with the 4-bit quadrant clear mask (`bit c = Cascade c`) for the next clear.
-void bb_gx_set_csm_quadrant_clear(const void* depth_target, uint32_t quadrant_mask) noexcept;
-uint32_t bb_gx_consume_csm_quadrant_clear(const void* depth_target) noexcept;
+// Cross-TU hooks (Linux ELF + Windows COFF64 hidden visibility) pairing a CSM DepthRenderTarget
+// (`dsvBase + 0x10`) with packed masks: bits 0..3 = clear_mask, bits 4..7 = restore_mask.
+__attribute__((visibility("hidden"))) void bb_gx_set_csm_quadrant_clear(const void* depth_target, uint32_t packed_masks) noexcept;
+__attribute__((visibility("hidden"))) uint32_t bb_gx_consume_csm_quadrant_clear(const void* depth_target) noexcept;
+// Emits a zero-copy DirectVk dynamic-CSM redirect marker (bit 24 = begin, bit 25 = end).
+__attribute__((visibility("hidden"))) void bb_gx_emit_csm_dyn_redirect(void* pRenderCtx, bool enable) noexcept;
+// Scopes split Static/Dynamic jobList filtering in sub_2295500 / sub_22956b0 (zero TLS, passCtx-keyed).
+__attribute__((visibility("hidden"))) void bb_gx_begin_csm_scene_filter(const void* pPassCtx, uint32_t filterMode, uint32_t cascadeIdx) noexcept;
+__attribute__((visibility("hidden"))) void bb_gx_end_csm_scene_filter() noexcept;
+// Returns true once if a DynamicOnly HIT frame observed a changed static MapPiece node set in BVH.
+__attribute__((visibility("hidden"))) bool bb_gx_consume_csm_static_hash_mismatch(uint32_t cascadeIdx) noexcept;
+// Accumulates & fetches telemetry counters for [CSM-Static] periodic logging.
+__attribute__((visibility("hidden"))) void bb_gx_read_csm_static_filter_stats(uint64_t* outStaticSkipped, uint64_t* outDynKept, uint64_t* outStaticBuilt) noexcept;
+// Advances per-frame monotonic counter & resets rigid-Obj transform motion tracker on area/light change.
+__attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noexcept;
+__attribute__((visibility("hidden"))) void bb_gx_reset_csm_static_tracker() noexcept;
 }

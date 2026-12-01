@@ -1679,6 +1679,19 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
     }
     const bool clear_z = (args.stencil_and_flags & 0x100u) != 0u;
     const bool clear_s = (args.stencil_and_flags & 0x200u) != 0u;
+    const u32 clear_quad_mask = (args.stencil_and_flags >> 16) & 0xFu;
+    const u32 dyn_quad_mask = (args.stencil_and_flags >> 20) & 0xFu;
+    const bool csm_dyn_begin = (args.stencil_and_flags & (1u << 24)) != 0u;
+    const bool csm_dyn_end = (args.stencil_and_flags & (1u << 25)) != 0u;
+
+    // Sprint 3 (Zero-Copy Dual-Atlas CSM): Pure redirect begin/end marker packet.
+    if ((csm_dyn_begin || csm_dyn_end) && !clear_z && !clear_s) {
+        scheduler.EndRendering();
+        begin_memo.valid = false;
+        scheduler.GetDynamicState().InvalidateViewports();
+        runtime.SetCsmDynamicRedirect(csm_dyn_begin);
+        return;
+    }
     if (!clear_z && !clear_s) {
         return;
     }
@@ -1712,6 +1725,16 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
     const auto& view = texture_cache.FindDepthTarget(image_id, desc);
     auto& image = texture_cache.GetImage(image_id);
 
+    const u32 max_layer = std::min(args.first_slice + args.slice_count,
+                                   image.info.resources.layers);
+    if (max_layer <= args.first_slice) {
+        return;
+    }
+    const VideoCore::SubresourceRange range{
+        .base = {.level = 0, .layer = args.first_slice},
+        .extent = {.levels = 1, .layers = max_layer - args.first_slice},
+    };
+
     vk::ImageAspectFlags aspect{};
     if (clear_z && (image.aspect_mask & vk::ImageAspectFlagBits::eDepth)) {
         aspect |= vk::ImageAspectFlagBits::eDepth;
@@ -1723,32 +1746,102 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
         return;
     }
 
-    const u32 max_layer = std::min(args.first_slice + args.slice_count,
-                                   image.info.resources.layers);
-    if (max_layer <= args.first_slice) {
-        return;
-    }
     if (clear_z && htile_address != 0) {
         for (u32 slice = args.first_slice; slice < max_layer; ++slice) {
             texture_cache.TouchMeta(htile_address, slice, false);
         }
     }
 
-    const VideoCore::SubresourceRange range{
-        .base = {.level = 0, .layer = args.first_slice},
-        .extent = {.levels = 1, .layers = max_layer - args.first_slice},
-    };
     const u32 stencil_val = args.stencil_and_flags & 0xFFu;
-    const u32 quad_mask = (args.stencil_and_flags >> 16) & 0xFu;
-    if (quad_mask != 0u && quad_mask != 0xFu) {
-        runtime.ClearDepthStencilQuadrants(
-            &image, *view.image_view, range, aspect,
-            vk::ClearDepthStencilValue{args.depth_clear, stencil_val}, quad_mask);
+    const vk::ClearDepthStencilValue clear_val{args.depth_clear, stencil_val};
+    if (dyn_quad_mask != 0u) {
+        // Zero-Copy Dual-Atlas: clear the tiny 2048x2048 (16 MiB) dynamic CSM atlas (~0.008 ms)
+        // while keeping cached static MapPiece quadrants untouched in-place inside `image`.
+        if (!runtime.BeginCsmDynamicFrame(&image, clear_val, dyn_quad_mask)) {
+            // OOM / low-VRAM fallback: clear full live atlas cleanly so no shadows vanish.
+            runtime.ClearDepthStencilImage(&image, range, aspect, clear_val);
+            image.gpu_write_tick = scheduler.CurrentTick();
+            return;
+        }
+    } else if (VideoCore::Image::IsCsmShadowAtlas(image.info)) {
+        runtime.ResetCsmDynamicFrame();
+    }
+
+    if (clear_quad_mask != 0u && clear_quad_mask != 0xFu) {
+        runtime.ClearDepthStencilQuadrants(&image, *view.image_view, range, aspect, clear_val,
+                                           clear_quad_mask);
     } else {
-        runtime.ClearDepthStencilImage(&image, range, aspect,
-                                       vk::ClearDepthStencilValue{args.depth_clear, stencil_val});
+        runtime.ClearDepthStencilImage(&image, range, aspect, clear_val);
     }
     image.gpu_write_tick = scheduler.CurrentTick();
+}
+
+void Rasterizer::DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline,
+                                       const RenderState& active_state) {
+    if (!pipeline || !runtime.CsmDynamicOverlayReady() || active_state.num_color_attachments == 0u ||
+        !cb_descs[0].first) {
+        return;
+    }
+    const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    if (!cb0_img.backing) {
+        return;
+    }
+    const vk::Format color_format = cb0_img.backing->image.image_ci.format;
+    vk::Format depth_format = vk::Format::eUndefined;
+    vk::Format stencil_format = vk::Format::eUndefined;
+    if (active_state.depth_stencil_attachment.image_view && db_desc.first) {
+        const auto& db_img = texture_cache.GetImage(db_desc.first);
+        if (db_img.backing) {
+            const vk::Format dfmt = db_img.backing->image.image_ci.format;
+            if (active_state.depth_stencil_attachment.has_depth) {
+                depth_format = dfmt;
+            }
+            if (active_state.depth_stencil_attachment.has_stencil) {
+                stencil_format = dfmt;
+            }
+        }
+    }
+    const vk::Pipeline overlay_pipe = runtime.GetCsmDynamicOverlayPipeline(
+        pipeline->GetLayout(), color_format, depth_format, stencil_format);
+    if (!overlay_pipe) {
+        return;
+    }
+
+    // Temporarily swap binding 3 (`fs_img1`, live_csm_atlas) to `CsmDynamicAtlas` (2048x2048).
+    vk::DescriptorImageInfo* patched_img_info = nullptr;
+    vk::DescriptorImageInfo saved_img_info{};
+    for (u32 i = 0; i < set_write_index; ++i) {
+        const auto& w = set_writes[i];
+        if (w.dstBinding == 3u && w.descriptorType == vk::DescriptorType::eSampledImage &&
+            w.pImageInfo != nullptr) {
+            patched_img_info = const_cast<vk::DescriptorImageInfo*>(w.pImageInfo);
+            saved_img_info = *patched_img_info;
+            patched_img_info->imageView = runtime.CsmDynamicAtlasView();
+            patched_img_info->imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            break;
+        }
+    }
+    if (!patched_img_info) {
+        return;
+    }
+
+    const auto& vps = scheduler.GetDynamicState().CurrentViewports();
+    const u32 y_flip = (!vps.empty() && vps[0].height < 0.0f) ? 1u : 0u;
+    Shader::PushData ov_push = push_data;
+    ov_push.buf_offsets[32] = static_cast<u8>(runtime.CsmDynamicActiveQuadMask() & 0x0Eu);
+    ov_push.buf_offsets[33] = static_cast<u8>(y_flip);
+
+    pipeline->BindResources({set_writes.data(), set_write_index}, ov_push,
+                            {image_infos.data(), image_infos.size()},
+                            {buffer_infos.data(), buffer_infos.size()}, true);
+    scheduler.Record([overlay_pipe](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, overlay_pipe);
+        cmdbuf.draw(3u, 1u, 0u, 0u);
+    });
+
+    *patched_img_info = saved_img_info;
+    bound_graphics_pipeline = vk::Pipeline{};
+    scheduler.GetDynamicState().Invalidate();
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {

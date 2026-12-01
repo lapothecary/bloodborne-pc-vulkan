@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <immintrin.h>
 
+#include "gx_csm_shadow_layout.h"
 #include "gx_direct_vulkan.h"
 
 extern "C" {
@@ -21,6 +22,567 @@ void (*g_bb_sub_2293060_record)(uint64_t fn_va, uint64_t cycles, uint32_t kind, 
 }
 
 namespace {
+
+// ============================================================================
+// Sprint 3: Zero-TLS, PassCtx-Keyed Split Static/Dynamic CSM Node Filter
+// Supports BOTH retail ImmediateSceneVisitor (vtable 0x52e9f50, 0x90 B, [0x513ad1c] == 0)
+// via static shadow-vtable hook on vtbl[+0x58]/[+0x68], and JobListSceneVisitor (0x52e9e60, 0xc0 B).
+// ============================================================================
+struct CsmSceneFilterState {
+    const void* activePassCtx;
+    uint32_t    filterMode;
+    uint32_t    cascadeIdx;
+};
+
+struct alignas(64) CsmVisitAccum {
+    uint64_t staticXor;
+    uint64_t staticCount;
+    uint64_t skipCount;
+    uint64_t dynCount;
+};
+
+__attribute__((visibility("hidden"))) constinit CsmSceneFilterState g_csm_scene_filter = {};
+__attribute__((visibility("hidden"))) constinit CsmVisitAccum g_csm_visit_accum[4] = {};
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_built_static_sig[4] = {};
+__attribute__((visibility("hidden"))) constinit uint32_t g_csm_static_hash_mismatch[4] = {};
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_stat_static_skipped = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_stat_dyn_kept = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_stat_static_built = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_map_mask_lo = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_map_mask_hi = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_obj_mask_lo = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_obj_mask_hi = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint32_t g_csm_cached_map_mask_ready = 0u;
+__attribute__((visibility("hidden"))) constinit uint32_t g_csm_static_frame = 1u;
+// Lock-free 2-way associative rigid-Obj transform tracker (4096 slots = 32 KiB, zero TLS).
+// Entry bit layout:
+//   bits  0..27: matHash28 (28-bit transform/AABB/visibility hash across all ModelIns matrices)
+//   bits 28..47: nodeTag20 (non-zero 20-bit upper pointer tag)
+//   bits 48..61: lastFrame14 (14-bit monotonic frame counter of last state/matrix transition)
+//   bits 62..63: state2 (0=STATIONARY, 1=SETTLING[3f], 2=MOVING[60f], 3=PROMOTING[1f])
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_rigid_tracker[4096] = {};
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_shadow_vtbl[12][gx_csm::kImmediateVisitorVtblSlots] = {};
+__attribute__((visibility("hidden"))) constinit uint32_t g_csm_shadow_vtbl_state = 0u;
+
+static inline uint64_t mix64(uint64_t x) noexcept {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static inline uint64_t mixPtr64(uintptr_t ptr) noexcept {
+    return mix64(static_cast<uint64_t>(ptr));
+}
+
+static inline bool isSaneGuestPtr(const void* p) noexcept {
+    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+    return u >= 0x10000ULL && u != 0x2a2a2a2a2a2a2a2aULL;
+}
+
+static inline uint64_t hashMem64(uint64_t seed, const void* ptr, size_t numQwords) noexcept {
+    const uint8_t* p = static_cast<const uint8_t*>(ptr);
+    uint64_t h = seed;
+    for (size_t i = 0; i < numQwords; ++i) {
+        uint64_t w = 0ULL;
+        std::memcpy(&w, p + i * 8u, 8u);
+        h ^= mix64(w + 0x9e3779b97f4a7c15ULL * (i + 1u));
+        h = (h << 13) | (h >> 51);
+    }
+    return h;
+}
+
+static inline bool resolveStaticCategoryMasks(uint64_t& mapLo, uint64_t& mapHi,
+                                              uint64_t& objLo, uint64_t& objHi) noexcept {
+    if (__atomic_load_n(&g_csm_cached_map_mask_ready, __ATOMIC_ACQUIRE) != 0u) {
+        mapLo = g_csm_cached_map_mask_lo;
+        mapHi = g_csm_cached_map_mask_hi;
+        objLo = g_csm_cached_obj_mask_lo;
+        objHi = g_csm_cached_obj_mask_hi;
+        return true;
+    }
+    const uint8_t* const* ppCatTable =
+        reinterpret_cast<const uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrDrawCategoryMasks));
+    const uint8_t* pCatTable = (ppCatTable != nullptr) ? *ppCatTable : nullptr;
+    if (!isSaneGuestPtr(pCatTable)) {
+        return false;
+    }
+    const uint8_t* candMap = pCatTable + gx_csm::kDrawCategoryMapPieceOffset;
+    const uint8_t* candObj = pCatTable + gx_csm::kDrawCategoryObjOffset;
+    uint64_t mLo = 0ULL, mHi = 0ULL, oLo = 0ULL, oHi = 0ULL;
+    std::memcpy(&mLo, candMap, 8);
+    std::memcpy(&mHi, candMap + 8, 8);
+    std::memcpy(&oLo, candObj, 8);
+    std::memcpy(&oHi, candObj + 8, 8);
+    if (mLo == oLo && mHi == oHi) {
+        return false;
+    }
+    g_csm_cached_map_mask_lo = mLo;
+    g_csm_cached_map_mask_hi = mHi;
+    g_csm_cached_obj_mask_lo = oLo;
+    g_csm_cached_obj_mask_hi = oHi;
+    __atomic_store_n(&g_csm_cached_map_mask_ready, 1u, __ATOMIC_RELEASE);
+    mapLo = mLo;
+    mapHi = mHi;
+    objLo = oLo;
+    objHi = oHi;
+    return true;
+}
+
+struct CsmNodeClass {
+    bool     inStaticSet; // Counts toward static signature & renders in StaticOnly Pass A
+    bool     skipDraw;    // Skipped in DynamicOnly & DynamicOverlay Pass B
+    uint64_t sigHash;     // 64-bit identity + transform/visibility hash for auto-invalidation
+};
+
+static inline uint64_t packRigidTrackerEntry(uint64_t matHash28, uint64_t nodeTag20,
+                                             uint32_t frame14, uint64_t state2) noexcept {
+    return (matHash28 & 0x0FFFFFFFULL) |
+           ((nodeTag20 & 0xFFFFFULL) << 28) |
+           ((static_cast<uint64_t>(frame14) & 0x3FFFULL) << 48) |
+           ((state2 & 0x3ULL) << 62);
+}
+
+/// Evaluates whether a rigid non-cloth `<Obj` (`SprjFD4ModelDispEntity`) has remained
+/// transform-stationary across frames via a lock-free 4-state atomic FSM:
+///   0=STATIONARY (cached static), 1=SETTLING (3f grace for freshly spawned debris),
+///   2=MOVING (60f dynamic cooldown on transform change -> zero rebuild thrash),
+///   3=PROMOTING (1f overlap: joins static signature to trigger rebuild while still drawing dynamically).
+static inline CsmNodeClass trackStationaryRigidObj(const void* pNode, uint64_t matHash,
+                                                   uint32_t curFrame) noexcept {
+    const uint64_t hNode = mixPtr64(reinterpret_cast<uintptr_t>(pNode));
+    const uint32_t baseSlot = static_cast<uint32_t>(hNode & 0xFFEu);
+    const uint64_t nodeTag20 = ((hNode >> 20) & 0xFFFFFULL) | 1ULL;
+    const uint64_t matHash28 = (matHash ^ (matHash >> 28)) & 0x0FFFFFFFULL;
+    const uint32_t f14 = curFrame & 0x3FFFu;
+    const uint64_t sigHash = hNode ^ mix64(matHash);
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        int matchIdx = -1;
+        int emptyIdx = -1;
+        uint64_t matchVal = 0ULL;
+        for (uint32_t way = 0u; way < 2u; ++way) {
+            const uint32_t idx = baseSlot | way;
+            const uint64_t val = __atomic_load_n(&g_csm_rigid_tracker[idx], __ATOMIC_ACQUIRE);
+            if (val == 0ULL) {
+                if (emptyIdx < 0) {
+                    emptyIdx = static_cast<int>(idx);
+                }
+            } else if (((val >> 28) & 0xFFFFFULL) == nodeTag20) {
+                matchIdx = static_cast<int>(idx);
+                matchVal = val;
+                break;
+            }
+        }
+
+        if (matchIdx >= 0) {
+            const uint64_t oldMat28 = matchVal & 0x0FFFFFFFULL;
+            const uint32_t oldF14   = static_cast<uint32_t>((matchVal >> 48) & 0x3FFFULL);
+            const uint64_t oldState = (matchVal >> 62) & 0x3ULL;
+
+            if (oldMat28 != matHash28) {
+                // Transform, AABB, or visibility changed -> switch to MOVING (60f dynamic cooldown).
+                uint64_t expected = matchVal;
+                const uint64_t nextVal = packRigidTrackerEntry(matHash28, nodeTag20, f14, 2ULL);
+                if (__atomic_compare_exchange_n(&g_csm_rigid_tracker[matchIdx], &expected, nextVal,
+                                                true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    return {false, false, 0ULL};
+                }
+                continue;
+            }
+
+            if (oldState == 0ULL) {
+                return {true, true, sigHash};
+            }
+            if (oldState == 3ULL) {
+                if (oldF14 == f14) {
+                    return {true, false, sigHash};
+                }
+                uint64_t expected = matchVal;
+                const uint64_t nextVal = packRigidTrackerEntry(matHash28, nodeTag20, f14, 0ULL);
+                if (__atomic_compare_exchange_n(&g_csm_rigid_tracker[matchIdx], &expected, nextVal,
+                                                true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    return {true, true, sigHash};
+                }
+                continue;
+            }
+            const uint32_t age = (f14 - oldF14) & 0x3FFFu;
+            const uint32_t grace = (oldState == 1ULL) ? 3u : 60u;
+            if (age >= grace) {
+                uint64_t expected = matchVal;
+                const uint64_t nextVal = packRigidTrackerEntry(matHash28, nodeTag20, f14, 3ULL);
+                if (__atomic_compare_exchange_n(&g_csm_rigid_tracker[matchIdx], &expected, nextVal,
+                                                true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    return {true, false, sigHash};
+                }
+                continue;
+            }
+            return {false, false, 0ULL};
+        }
+
+        if (emptyIdx >= 0) {
+            uint64_t expected = 0ULL;
+            const uint64_t nextVal = packRigidTrackerEntry(matHash28, nodeTag20, f14, 1ULL);
+            if (__atomic_compare_exchange_n(&g_csm_rigid_tracker[emptyIdx], &expected, nextVal,
+                                            true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return {false, false, 0ULL};
+            }
+            continue;
+        }
+
+        // Both associative ways occupied by other nodes: stay conservatively dynamic.
+        return {false, false, 0ULL};
+    }
+    return {false, false, 0ULL};
+}
+
+/// Classifies a CSM shadow caster node into static (cached in-place in `live_csm_atlas` Q1-Q3)
+/// vs dynamic (rendered every frame into `CsmDynamicAtlas`):
+///   - `<Map` (`categoryMask == *g_53bef20 + 0x10`): always immutable static architecture.
+///   - `<Obj` (`categoryMask == *g_53bef20 + 0x20`): static ONLY when every attached `GXModelIns`
+///     (vtable 0x53a2ac0) has no Havok cloth (`+0x490 == nullptr`), no extra deform (`+0x498 == nullptr`),
+///     no extra matrix (`+0x468 == nullptr`), `1..8` rigid 3x4 matrices (`+0x460` vtable 0x53a0eb0),
+///     and all matrices/AABB/visibility have stayed bit-identical in `g_csm_rigid_tracker`.
+///   - `<Chr` (Hunter, mobs, weapons, cloth), high-bone skeletons (corpses), moving/breaking props,
+///     and unknown node classes always return dynamic (`inStaticSet = false, skipDraw = false`).
+static inline CsmNodeClass classifyCsmCasterNode(const void* pNode, uint32_t curFrame) noexcept {
+    if (!isSaneGuestPtr(pNode)) {
+        return {false, false, 0ULL};
+    }
+    uint64_t mapLo = 0ULL, mapHi = 0ULL, objLo = 0ULL, objHi = 0ULL;
+    if (!resolveStaticCategoryMasks(mapLo, mapHi, objLo, objHi)) {
+        return {false, false, 0ULL};
+    }
+
+    const uint8_t* nodeBytes = static_cast<const uint8_t*>(pNode);
+    const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(nodeBytes);
+    const uintptr_t modelDispVtbl = GX_VMA(gx_csm::kVmaVtblSprjModelDispEntity);
+
+    if (vtbl == GX_VMA(gx_csm::kVmaVtblMapClusterA) ||
+        vtbl == GX_VMA(gx_csm::kVmaVtblMapClusterB)) {
+        uint64_t lo = 0ULL, hi = 0ULL;
+        std::memcpy(&lo, nodeBytes + gx_csm::kMapClusterCategoryMaskOffset, 8);
+        std::memcpy(&hi, nodeBytes + gx_csm::kMapClusterCategoryMaskOffset + 8, 8);
+        if (lo == mapLo && hi == mapHi) {
+            return {true, true, mixPtr64(reinterpret_cast<uintptr_t>(pNode))};
+        }
+        return {false, false, 0ULL};
+    }
+
+    if (vtbl != modelDispVtbl) {
+        return {false, false, 0ULL};
+    }
+
+    uint64_t catLo = 0ULL, catHi = 0ULL;
+    std::memcpy(&catLo, nodeBytes + gx_csm::kModelDispCategoryMaskOffset, 8);
+    std::memcpy(&catHi, nodeBytes + gx_csm::kModelDispCategoryMaskOffset + 8, 8);
+
+    if (catLo == mapLo && catHi == mapHi) {
+        uint64_t h = hashMem64(mixPtr64(reinterpret_cast<uintptr_t>(pNode)),
+                               nodeBytes + gx_csm::kModelDispAabbOffset, 4u);
+        uint64_t dm = 0ULL;
+        std::memcpy(&dm, nodeBytes + gx_csm::kModelDispDrawMaskOffset, 8);
+        h ^= mix64(dm);
+        return {true, true, h};
+    }
+
+    if (catLo != objLo || catHi != objHi) {
+        return {false, false, 0ULL};
+    }
+
+    // `<Obj` candidate: inspect attached `GXModelIns` list at SprjFD4ModelDispEntity+0x88.
+    const void* pHead = *reinterpret_cast<void* const*>(nodeBytes + gx_csm::kModelDispListHeadOffset);
+    if (!isSaneGuestPtr(pHead)) {
+        return {false, false, 0ULL};
+    }
+    const void* pCur = *reinterpret_cast<void* const*>(pHead);
+    if (!isSaneGuestPtr(pCur) || pCur == pHead) {
+        return {false, false, 0ULL};
+    }
+
+    const uintptr_t modelInsVtbl = GX_VMA(gx_csm::kVmaVtblModelIns);
+    const uintptr_t matArrayVtbl = GX_VMA(gx_csm::kVmaVtblModelMatArray);
+    uint64_t matHash = hashMem64(0x243f6a8885a308d3ULL,
+                                 nodeBytes + gx_csm::kModelDispAabbOffset, 4u);
+    uint64_t dm = 0ULL;
+    std::memcpy(&dm, nodeBytes + gx_csm::kModelDispDrawMaskOffset, 8);
+    matHash ^= mix64(dm);
+
+    uint32_t modelCount = 0u;
+    while (pCur != pHead) {
+        if (++modelCount > 4u) {
+            return {false, false, 0ULL};
+        }
+        const uint8_t* entryBytes = static_cast<const uint8_t*>(pCur);
+        const void* pModel = *reinterpret_cast<void* const*>(entryBytes + 0x10);
+        if (pModel != nullptr) {
+            if (!isSaneGuestPtr(pModel)) {
+                return {false, false, 0ULL};
+            }
+            const uint8_t* mb = static_cast<const uint8_t*>(pModel);
+            if (*reinterpret_cast<const uintptr_t*>(mb) != modelInsVtbl) {
+                return {false, false, 0ULL};
+            }
+            if (*reinterpret_cast<void* const*>(mb + gx_csm::kModelInsClothOffset) != nullptr ||
+                *reinterpret_cast<void* const*>(mb + gx_csm::kModelInsExtraDeformOffset) != nullptr) {
+                return {false, false, 0ULL};
+            }
+            const void* pMatArray = *reinterpret_cast<void* const*>(mb + gx_csm::kModelInsMatArrayOffset);
+            if (!isSaneGuestPtr(pMatArray)) {
+                return {false, false, 0ULL};
+            }
+            const uint8_t* ab = static_cast<const uint8_t*>(pMatArray);
+            if (*reinterpret_cast<const uintptr_t*>(ab) != matArrayVtbl) {
+                return {false, false, 0ULL};
+            }
+            const uint32_t matCount = *reinterpret_cast<const uint32_t*>(ab + gx_csm::kMatArrayCountOffset);
+            const void* pMatData = *reinterpret_cast<void* const*>(ab + gx_csm::kMatArrayDataOffset);
+            if (matCount == 0u || matCount > gx_csm::kMaxStaticObjMatrices || !isSaneGuestPtr(pMatData)) {
+                return {false, false, 0ULL};
+            }
+            const uint32_t rootSlot = *reinterpret_cast<const uint32_t*>(mb + gx_csm::kModelInsRootMatSlotOffset);
+            const uint64_t meta = (static_cast<uint64_t>(mb[gx_csm::kModelInsFlags458Offset])) |
+                                  (static_cast<uint64_t>(mb[gx_csm::kModelInsVisibleOffset]) << 8) |
+                                  (static_cast<uint64_t>(matCount) << 16) |
+                                  (static_cast<uint64_t>(rootSlot) << 32);
+            matHash ^= mixPtr64(reinterpret_cast<uintptr_t>(pModel)) ^ mix64(meta);
+            matHash = hashMem64(matHash, pMatData, static_cast<size_t>(matCount) * 6u);
+
+            // Optional secondary matrix array (`ModelIns + 0x468`, sub_1d70c80, same GXModelMatArray layout):
+            // hash all its 3x4 matrices as well so any bone/override update triggers immediate invalidation.
+            const void* pExtraMat = *reinterpret_cast<void* const*>(mb + gx_csm::kModelInsExtraMatOffset);
+            if (pExtraMat != nullptr) {
+                if (!isSaneGuestPtr(pExtraMat)) {
+                    return {false, false, 0ULL};
+                }
+                const uint8_t* eb = static_cast<const uint8_t*>(pExtraMat);
+                if (*reinterpret_cast<const uintptr_t*>(eb) != matArrayVtbl) {
+                    return {false, false, 0ULL};
+                }
+                const uint32_t extraCount = *reinterpret_cast<const uint32_t*>(eb + gx_csm::kMatArrayCountOffset);
+                const void* pExtraData = *reinterpret_cast<void* const*>(eb + gx_csm::kMatArrayDataOffset);
+                if (extraCount == 0u || extraCount > gx_csm::kMaxStaticObjMatrices || !isSaneGuestPtr(pExtraData)) {
+                    return {false, false, 0ULL};
+                }
+                matHash = hashMem64(matHash ^ mix64(extraCount), pExtraData, static_cast<size_t>(extraCount) * 6u);
+            }
+        }
+        pCur = *reinterpret_cast<void* const*>(entryBytes);
+        if (!isSaneGuestPtr(pCur)) {
+            return {false, false, 0ULL};
+        }
+    }
+
+    return trackStationaryRigidObj(pNode, matHash, curFrame);
+}
+
+static inline uint32_t csmShadowVtblSlot(uint32_t filterMode, uint32_t cascadeIdx) noexcept {
+    return (filterMode - 1u) * 4u + cascadeIdx;
+}
+
+template <uint32_t FilterMode, uint32_t CascadeIdx>
+static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
+    const uint32_t curFrame = __atomic_load_n(&g_csm_static_frame, __ATOMIC_RELAXED);
+    const CsmNodeClass cls = classifyCsmCasterNode(pNode, curFrame);
+
+    if constexpr (FilterMode == gx_csm::kCsmFilterStaticOnly) {
+        if (!cls.inStaticSet) {
+            return; // Skip dynamic Chr/Obj/etc. BEFORE frustum test & Draw()
+        }
+        __atomic_fetch_xor(&g_csm_visit_accum[CascadeIdx].staticXor, cls.sigHash, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_csm_visit_accum[CascadeIdx].staticCount, 1ULL, __ATOMIC_RELAXED);
+    } else if constexpr (FilterMode == gx_csm::kCsmFilterDynamicOnly) {
+        if (cls.inStaticSet) {
+            __atomic_fetch_xor(&g_csm_visit_accum[CascadeIdx].staticXor, cls.sigHash, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_csm_visit_accum[CascadeIdx].staticCount, 1ULL, __ATOMIC_RELAXED);
+        }
+        if (cls.skipDraw) {
+            __atomic_fetch_add(&g_csm_visit_accum[CascadeIdx].skipCount, 1ULL, __ATOMIC_RELAXED);
+            return; // Skip cached static MapPiece / stationary rigid Obj BEFORE frustum test & Draw()
+        }
+        __atomic_fetch_add(&g_csm_visit_accum[CascadeIdx].dynCount, 1ULL, __ATOMIC_RELAXED);
+    } else if constexpr (FilterMode == gx_csm::kCsmFilterDynamicOverlay) {
+        if (cls.skipDraw) {
+            return; // Already baked into static live_csm_atlas during Pass A
+        }
+    }
+    reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(GX_VMA(gx_csm::kVmaFnImmediateVisitNode))(pVisitor, pNode);
+}
+
+template <uint32_t FilterMode, uint32_t CascadeIdx>
+static void* GX_SYSV_ABI csmImmediateSubClone(void* pVisitor, void* pArg1, void* pAlloc) {
+    void* pChild = reinterpret_cast<void* (GX_SYSV_ABI *)(void*, void*, void*)>(
+        GX_VMA(gx_csm::kVmaFnImmediateSubClone))(pVisitor, pArg1, pAlloc);
+    if (pChild != nullptr) {
+        constexpr uint32_t slot = (FilterMode - 1u) * 4u + CascadeIdx;
+        *reinterpret_cast<const void**>(pChild) = &g_csm_shadow_vtbl[slot][0];
+    }
+    return pChild;
+}
+
+static void initCsmShadowVtablesOnce() noexcept {
+    if (__atomic_load_n(&g_csm_shadow_vtbl_state, __ATOMIC_ACQUIRE) == 2u) {
+        return;
+    }
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&g_csm_shadow_vtbl_state, &expected, 1u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        const auto* srcVtbl =
+            reinterpret_cast<const uint64_t*>(GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
+        for (uint32_t s = 0u; s < 12u; ++s) {
+            std::memcpy(g_csm_shadow_vtbl[s], srcVtbl,
+                        gx_csm::kImmediateVisitorVtblSlots * sizeof(uint64_t));
+        }
+        auto patch = [&](uint32_t mode, uint32_t c, void (GX_SYSV_ABI *visitFn)(void*, void*),
+                         void* (GX_SYSV_ABI *subCloneFn)(void*, void*, void*)) {
+            const uint32_t s = csmShadowVtblSlot(mode, c);
+            g_csm_shadow_vtbl[s][11] = reinterpret_cast<uintptr_t>(visitFn);    // +0x58
+            g_csm_shadow_vtbl[s][13] = reinterpret_cast<uintptr_t>(subCloneFn); // +0x68
+        };
+        patch(1u, 0u, &csmImmediateVisitNode<1u, 0u>, &csmImmediateSubClone<1u, 0u>);
+        patch(1u, 1u, &csmImmediateVisitNode<1u, 1u>, &csmImmediateSubClone<1u, 1u>);
+        patch(1u, 2u, &csmImmediateVisitNode<1u, 2u>, &csmImmediateSubClone<1u, 2u>);
+        patch(1u, 3u, &csmImmediateVisitNode<1u, 3u>, &csmImmediateSubClone<1u, 3u>);
+        patch(2u, 0u, &csmImmediateVisitNode<2u, 0u>, &csmImmediateSubClone<2u, 0u>);
+        patch(2u, 1u, &csmImmediateVisitNode<2u, 1u>, &csmImmediateSubClone<2u, 1u>);
+        patch(2u, 2u, &csmImmediateVisitNode<2u, 2u>, &csmImmediateSubClone<2u, 2u>);
+        patch(2u, 3u, &csmImmediateVisitNode<2u, 3u>, &csmImmediateSubClone<2u, 3u>);
+        patch(3u, 0u, &csmImmediateVisitNode<3u, 0u>, &csmImmediateSubClone<3u, 0u>);
+        patch(3u, 1u, &csmImmediateVisitNode<3u, 1u>, &csmImmediateSubClone<3u, 1u>);
+        patch(3u, 2u, &csmImmediateVisitNode<3u, 2u>, &csmImmediateSubClone<3u, 2u>);
+        patch(3u, 3u, &csmImmediateVisitNode<3u, 3u>, &csmImmediateSubClone<3u, 3u>);
+        __atomic_store_n(&g_csm_shadow_vtbl_state, 2u, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_csm_shadow_vtbl_state, __ATOMIC_ACQUIRE) != 2u) {
+            _mm_pause();
+        }
+    }
+}
+
+static inline void commitCsmStaticSignature(uint32_t filterMode, uint32_t cascadeIdx,
+                                            uint64_t staticXor, uint64_t staticCount,
+                                            uint64_t skipCount, uint64_t dynCount) noexcept {
+    if (cascadeIdx >= 4u) {
+        return;
+    }
+    const uint64_t sig = (staticXor ^ (staticCount << 32)) | 1ULL;
+    if (filterMode == gx_csm::kCsmFilterStaticOnly) {
+        __atomic_store_n(&g_csm_built_static_sig[cascadeIdx], sig, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_csm_stat_static_built, staticCount, __ATOMIC_RELAXED);
+    } else if (filterMode == gx_csm::kCsmFilterDynamicOnly) {
+        const uint64_t builtSig =
+            __atomic_load_n(&g_csm_built_static_sig[cascadeIdx], __ATOMIC_ACQUIRE);
+        if (builtSig != 0ULL && builtSig != sig) {
+            __atomic_store_n(&g_csm_static_hash_mismatch[cascadeIdx], 1u, __ATOMIC_RELEASE);
+        }
+        __atomic_fetch_add(&g_csm_stat_static_skipped, skipCount, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_csm_stat_dyn_kept, dynCount, __ATOMIC_RELAXED);
+    }
+}
+
+static void filterCsmVisitorJobList(void* pVisitor, uint32_t filterMode, uint32_t cascadeIdx) noexcept {
+    if (pVisitor == nullptr || filterMode == gx_csm::kCsmFilterFull) {
+        return;
+    }
+    if (*reinterpret_cast<const uintptr_t*>(pVisitor) != GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor)) {
+        return;
+    }
+    auto* pJobList = *reinterpret_cast<gx_csm::GXSceneDrawJobList**>(
+        static_cast<uint8_t*>(pVisitor) + 0xb8);
+    if (pJobList == nullptr || pJobList->nodesBegin == nullptr || pJobList->nodesEnd == nullptr ||
+        pJobList->visFlagsBegin == nullptr || pJobList->visFlagsEnd == nullptr) {
+        return;
+    }
+    void** nodes = pJobList->nodesBegin;
+    uint32_t* vis = pJobList->visFlagsBegin;
+    const ptrdiff_t nNodes = pJobList->nodesEnd - nodes;
+    const ptrdiff_t nVis = pJobList->visFlagsEnd - vis;
+    if (nNodes <= 0 || nNodes != nVis) {
+        commitCsmStaticSignature(filterMode, cascadeIdx, 0ULL, 0ULL, 0ULL, 0ULL);
+        return;
+    }
+
+    const uint32_t curFrame = __atomic_load_n(&g_csm_static_frame, __ATOMIC_RELAXED);
+    const bool keepStatic = (filterMode == gx_csm::kCsmFilterStaticOnly);
+
+    size_t out = 0;
+    uint64_t staticXor = 0ULL;
+    uint64_t staticCount = 0ULL;
+    uint64_t skipCount = 0ULL;
+    uint64_t dynCount = 0ULL;
+    const size_t total = static_cast<size_t>(nNodes);
+    for (size_t i = 0; i < total; ++i) {
+        void* node = nodes[i];
+        const CsmNodeClass cls = classifyCsmCasterNode(node, curFrame);
+        if (cls.inStaticSet) {
+            staticXor ^= cls.sigHash;
+            ++staticCount;
+        }
+        const bool keep = keepStatic ? cls.inStaticSet : !cls.skipDraw;
+        if (!keepStatic) {
+            if (cls.skipDraw) {
+                ++skipCount;
+            } else {
+                ++dynCount;
+            }
+        }
+        if (keep) {
+            if (out != i) {
+                nodes[out] = node;
+                vis[out] = vis[i];
+            }
+            ++out;
+        }
+    }
+    pJobList->nodesEnd = nodes + out;
+    pJobList->visFlagsEnd = vis + out;
+    commitCsmStaticSignature(filterMode, cascadeIdx, staticXor, staticCount, skipCount, dynCount);
+}
+
+static void invokeBvhListenerWithCsmFilter(void* pListener, void* pVisitor,
+                                           uint32_t csmFilterMode, uint32_t csmCascadeIdx) {
+    const bool filterBvh =
+        (csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
+         csmFilterMode <= gx_csm::kCsmFilterDynamicOverlay &&
+         csmCascadeIdx < 4u &&
+         pListener != nullptr && pVisitor != nullptr &&
+         *reinterpret_cast<const uintptr_t*>(pListener) == GX_VMA(gx_csm::kVmaVtblSceneBvhListener));
+    const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
+    const bool hookImmediate =
+        filterBvh && (origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
+
+    if (hookImmediate) {
+        initCsmShadowVtablesOnce();
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+            csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            __atomic_store_n(&g_csm_visit_accum[csmCascadeIdx].staticXor, 0ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_csm_visit_accum[csmCascadeIdx].staticCount, 0ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_csm_visit_accum[csmCascadeIdx].skipCount, 0ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_csm_visit_accum[csmCascadeIdx].dynCount, 0ULL, __ATOMIC_RELAXED);
+        }
+        const uint32_t slot = csmShadowVtblSlot(csmFilterMode, csmCascadeIdx);
+        *reinterpret_cast<const void**>(pVisitor) = &g_csm_shadow_vtbl[slot][0];
+    }
+
+    void* lisVtbl = *reinterpret_cast<void**>(pListener);
+    (*reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(lisVtbl) + 0x10))(pListener, pVisitor);
+
+    if (hookImmediate) {
+        *reinterpret_cast<uintptr_t*>(pVisitor) = origVtbl;
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+            csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            const uint64_t sx = __atomic_load_n(&g_csm_visit_accum[csmCascadeIdx].staticXor, __ATOMIC_RELAXED);
+            const uint64_t sc = __atomic_load_n(&g_csm_visit_accum[csmCascadeIdx].staticCount, __ATOMIC_RELAXED);
+            const uint64_t sk = __atomic_load_n(&g_csm_visit_accum[csmCascadeIdx].skipCount, __ATOMIC_RELAXED);
+            const uint64_t dc = __atomic_load_n(&g_csm_visit_accum[csmCascadeIdx].dynCount, __ATOMIC_RELAXED);
+            commitCsmStaticSignature(csmFilterMode, csmCascadeIdx, sx, sc, sk, dc);
+        }
+    } else if (filterBvh && origVtbl == GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor)) {
+        filterCsmVisitorJobList(pVisitor, csmFilterMode, csmCascadeIdx);
+    }
+}
 
 static inline void removePointerFromVector(uint8_t* pVecObj, void* targetPtr, size_t beginOff = 0x08, size_t endOff = 0x10) {
     if (pVecObj == nullptr) {
@@ -727,6 +1289,54 @@ uint32_t sub_2295760() { return 0; }
 uint32_t sub_2295750() { return 0; }
 uint32_t sub_2295740() { return 0; }
 
+__attribute__((visibility("hidden"))) void bb_gx_begin_csm_scene_filter(const void* pPassCtx, uint32_t filterMode, uint32_t cascadeIdx) noexcept {
+    if (filterMode == gx_csm::kCsmFilterStaticOnly && cascadeIdx < 4u) {
+        __atomic_store_n(&g_csm_built_static_sig[cascadeIdx], 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_csm_static_hash_mismatch[cascadeIdx], 0u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_csm_scene_filter.filterMode, filterMode, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_csm_scene_filter.cascadeIdx, cascadeIdx, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_csm_scene_filter.activePassCtx, pPassCtx, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("hidden"))) void bb_gx_end_csm_scene_filter() noexcept {
+    __atomic_store_n(&g_csm_scene_filter.activePassCtx, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_csm_scene_filter.filterMode, gx_csm::kCsmFilterFull, __ATOMIC_RELAXED);
+}
+
+__attribute__((visibility("hidden"))) bool bb_gx_consume_csm_static_hash_mismatch(uint32_t cascadeIdx) noexcept {
+    if (cascadeIdx >= 4u) {
+        return false;
+    }
+    return __atomic_exchange_n(&g_csm_static_hash_mismatch[cascadeIdx], 0u, __ATOMIC_ACQ_REL) != 0u;
+}
+
+__attribute__((visibility("hidden"))) void bb_gx_read_csm_static_filter_stats(uint64_t* outStaticSkipped, uint64_t* outDynKept, uint64_t* outStaticBuilt) noexcept {
+    if (outStaticSkipped) {
+        *outStaticSkipped = __atomic_exchange_n(&g_csm_stat_static_skipped, 0ULL, __ATOMIC_RELAXED);
+    }
+    if (outDynKept) {
+        *outDynKept = __atomic_exchange_n(&g_csm_stat_dyn_kept, 0ULL, __ATOMIC_RELAXED);
+    }
+    if (outStaticBuilt) {
+        *outStaticBuilt = __atomic_exchange_n(&g_csm_stat_static_built, 0ULL, __ATOMIC_RELAXED);
+    }
+}
+
+__attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noexcept {
+    __atomic_fetch_add(&g_csm_static_frame, 1u, __ATOMIC_RELAXED);
+}
+
+__attribute__((visibility("hidden"))) void bb_gx_reset_csm_static_tracker() noexcept {
+    for (uint32_t i = 0u; i < 4096u; ++i) {
+        __atomic_store_n(&g_csm_rigid_tracker[i], 0ULL, __ATOMIC_RELAXED);
+    }
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        __atomic_store_n(&g_csm_built_static_sig[c], 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_csm_static_hash_mismatch[c], 0u, __ATOMIC_RELAXED);
+    }
+}
+
 // ============================================================================
 // 0x22956b0: sub_22956b0 (133 bytes)
 // Executes deferred listener command task (vtable 0x5361010) and frees self
@@ -734,6 +1344,8 @@ uint32_t sub_2295740() { return 0; }
 void sub_22956b0(void* pSelf) {
     uint8_t* selfBytes = static_cast<uint8_t*>(pSelf);
     void* pHeap688 = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
+    const uint32_t csmFilterMode = *reinterpret_cast<const uint32_t*>(selfBytes + 0x18);
+    const uint32_t csmCascadeIdx = *reinterpret_cast<const uint32_t*>(selfBytes + 0x1c);
 
     void* pCtx10 = *reinterpret_cast<void**>(selfBytes + 0x10);
     void* vtbl10 = *reinterpret_cast<void**>(pCtx10);
@@ -741,8 +1353,7 @@ void sub_22956b0(void* pSelf) {
 
     void* pTarget08 = *reinterpret_cast<void**>(selfBytes + 0x08);
     void* pArg10 = *reinterpret_cast<void**>(selfBytes + 0x10);
-    void* vtbl08 = *reinterpret_cast<void**>(pTarget08);
-    (*reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(vtbl08) + 0x10))(pTarget08, pArg10);
+    invokeBvhListenerWithCsmFilter(pTarget08, pArg10, csmFilterMode, csmCascadeIdx);
 
     pCtx10 = *reinterpret_cast<void**>(selfBytes + 0x10);
     vtbl10 = *reinterpret_cast<void**>(pCtx10);
@@ -768,25 +1379,79 @@ void sub_22956b0(void* pSelf) {
 // Dispatches render callback across registered listeners [pSelf+0x18 .. +0x20)
 // ============================================================================
 void sub_2295500(void* pSelf, void* pContext) {
+    uint32_t csmFilterMode = gx_csm::kCsmFilterFull;
+    uint32_t csmCascadeIdx = 0u;
+    const void* activePassCtx = __atomic_load_n(&g_csm_scene_filter.activePassCtx, __ATOMIC_ACQUIRE);
+    if (activePassCtx != nullptr && pContext != nullptr) {
+        const void* visitorPassCtx =
+            *reinterpret_cast<const void* const*>(static_cast<const uint8_t*>(pContext) + 0x80);
+        if (visitorPassCtx == activePassCtx) {
+            csmFilterMode = __atomic_load_n(&g_csm_scene_filter.filterMode, __ATOMIC_RELAXED);
+            csmCascadeIdx = __atomic_load_n(&g_csm_scene_filter.cascadeIdx, __ATOMIC_RELAXED);
+            if (csmFilterMode == gx_csm::kCsmFilterDynamicOverlay) {
+                // passId=0x3d entered the default G-Buffer branch in sub_22f8a80 (mask|=0x1, occ=1).
+                // Restore the exact CSM shadow-caster mask (0x2) and disable occlusion culling BEFORE
+                // sub_2295500 clones pContext for parallel listener workers.
+                uint8_t* visBytes = static_cast<uint8_t*>(pContext);
+                uint64_t& drawMask = *reinterpret_cast<uint64_t*>(visBytes + 0x08);
+                drawMask = (drawMask & ~0x3FULL) | 0x2ULL;
+                visBytes[0x10] = 0u;
+            }
+        }
+    }
+
     uint8_t* selfBytes = static_cast<uint8_t*>(pSelf);
     void** pCur = *reinterpret_cast<void***>(selfBytes + 0x18);
     void** pEnd = *reinterpret_cast<void***>(selfBytes + 0x20);
     while (pCur != pEnd) {
+        void* pListener = *pCur;
+        const bool isBvhListener =
+            (pListener != nullptr) &&
+            (*reinterpret_cast<uintptr_t*>(pListener) == GX_VMA(gx_csm::kVmaVtblSceneBvhListener));
+        // StaticOnly pass builds the immutable MapPiece static CSM quadrant: skip dynamic flat
+        // lists (Listener2) and SFX listeners completely.
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly && !isBvhListener) {
+            ++pCur;
+            continue;
+        }
         void* ctxVtbl = *reinterpret_cast<void**>(pContext);
         uint8_t mode = (*reinterpret_cast<uint8_t (**)(void*)>(static_cast<uint8_t*>(ctxVtbl) + 0x48))(pContext);
         if (mode == 1 && *reinterpret_cast<uint8_t*>(GX_VMA(0x513ad19ULL)) != 0 && *reinterpret_cast<uint8_t*>(GX_VMA(0x513ad1bULL)) != 0) {
+            if (csmFilterMode == gx_csm::kCsmFilterStaticOnly) {
+                // Execute Pass A (StaticOnly) synchronously using the exact same cloned-visitor
+                // lifecycle as sub_22956b0 so Pass A finishes reading csm->cullVolumes[c] BEFORE
+                // Pass B (DynamicOverlay, passId=0x3d) calls sub_eac680 for the same cascade.
+                void* pHeap688 = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
+                ctxVtbl = *reinterpret_cast<void**>(pContext);
+                void* pClonedCtx = (*reinterpret_cast<void* (**)(void*, void*)>(
+                    static_cast<uint8_t*>(ctxVtbl) + 0x70))(pContext, pHeap688);
+                if (pClonedCtx != nullptr) {
+                    void* clonedVtbl = *reinterpret_cast<void**>(pClonedCtx);
+                    (*reinterpret_cast<void (**)(void*)>(static_cast<uint8_t*>(clonedVtbl) + 0x78))(pClonedCtx);
+                    invokeBvhListenerWithCsmFilter(pListener, pClonedCtx, csmFilterMode, csmCascadeIdx);
+                    clonedVtbl = *reinterpret_cast<void**>(pClonedCtx);
+                    (*reinterpret_cast<void (**)(void*)>(static_cast<uint8_t*>(clonedVtbl) + 0x80))(pClonedCtx);
+                    clonedVtbl = *reinterpret_cast<void**>(pClonedCtx);
+                    (*reinterpret_cast<void (**)(void*)>(clonedVtbl))(pClonedCtx);
+                    void* heapVtbl = *reinterpret_cast<void**>(pHeap688);
+                    (*reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(heapVtbl) + 0x70))(pHeap688, pClonedCtx);
+                }
+                ++pCur;
+                continue;
+            }
             void* pHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
             void* heapVtbl = *reinterpret_cast<void**>(pHeap);
             uint8_t* pJob = static_cast<uint8_t*>(
-                (*reinterpret_cast<void* (**)(void*, uint64_t, uint64_t)>(static_cast<uint8_t*>(heapVtbl) + 0x58))(pHeap, 0x18, 8));
+                (*reinterpret_cast<void* (**)(void*, uint64_t, uint64_t)>(static_cast<uint8_t*>(heapVtbl) + 0x58))(pHeap, 0x20, 8));
             if (pJob != nullptr) {
-                void* pListener = *pCur;
                 *reinterpret_cast<uint64_t*>(pJob + 0x00) = GX_VMA(0x5361010ULL);
                 *reinterpret_cast<void**>(pJob + 0x08) = pListener;
                 void* pCloneHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
                 ctxVtbl = *reinterpret_cast<void**>(pContext);
                 *reinterpret_cast<void**>(pJob + 0x10) =
                     (*reinterpret_cast<void* (**)(void*, void*)>(static_cast<uint8_t*>(ctxVtbl) + 0x70))(pContext, pCloneHeap);
+                *reinterpret_cast<uint32_t*>(pJob + 0x18) = csmFilterMode;
+                *reinterpret_cast<uint32_t*>(pJob + 0x1c) = csmCascadeIdx;
             }
             uint8_t* pGlobal6c8 = *reinterpret_cast<uint8_t**>(GX_VMA(0x55406c8ULL));
             uint8_t* pQueueOwner = *reinterpret_cast<uint8_t**>(pGlobal6c8 + 0x278);
@@ -796,9 +1461,7 @@ void sub_2295500(void* pSelf, void* pContext) {
             }
             pGlobal6c8[0x2a9] = 1;
         } else {
-            void* pListener = *pCur;
-            void* lisVtbl = *reinterpret_cast<void**>(pListener);
-            (*reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(lisVtbl) + 0x10))(pListener, pContext);
+            invokeBvhListenerWithCsmFilter(pListener, pContext, csmFilterMode, csmCascadeIdx);
         }
         ++pCur;
     }
