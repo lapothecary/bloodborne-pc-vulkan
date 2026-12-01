@@ -3769,6 +3769,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool inputs_resolved = draw_inputs.resolved;
     draw_inputs.pending = false;
     if (!bound) {
+        ResetBindings(false);
         draw_inputs.pipeline = nullptr;
         return;
     }
@@ -5688,6 +5689,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     PrepareRenderState(pipeline);
     NoteUpscalerDraw(pipeline);
     if (!BindResources(pipeline)) {
+        ResetBindings(false);
         return;
     }
     if (HasPendingHleCopies() && PendingHleCopiesConflict(indirect.args, stride * max_count)) {
@@ -6049,6 +6051,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     buffer_cache.NewPacket();
     scheduler.PopPendingOperations();
     if (!BindResources(pipeline)) {
+        ResetBindings(true);
         return;
     }
     if (direct_buffers.NeedsProcessEvents(scheduler.IsRendering())) [[unlikely]] {

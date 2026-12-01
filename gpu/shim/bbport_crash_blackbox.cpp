@@ -8,6 +8,15 @@
 #endif
 
 #include "bbport_crash_blackbox.h"
+#if __has_include("bb_build_version.h")
+#include "bb_build_version.h"
+#endif
+#ifndef BB_BUILD_TAG
+#define BB_BUILD_TAG "dev"
+#endif
+#ifndef BB_BUILD_COMMIT
+#define BB_BUILD_COMMIT "unknown"
+#endif
 
 #include "bb_env.h"
 #include "bb_golden_engine.h"
@@ -1253,6 +1262,8 @@ void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
                 "================================================================================\n");
     sink.Printf("  Timestamp      : %s (uptime %.3f s, frame ~%u)\n",
                 wall_str, uptime_s, g_frame_counter.load(std::memory_order_relaxed));
+    sink.Printf("  Build          : %s (commit %s, built %s)\n",
+                BB_BUILD_TAG, BB_BUILD_COMMIT, __DATE__);
     sink.Printf("  Platform       : %s\n", os_name);
     char redacted_log_path[512]{};
     if (sink.file_path[0] != '\0') {

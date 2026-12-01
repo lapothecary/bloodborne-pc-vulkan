@@ -295,6 +295,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
             return false;
         }
         ++bind_epoch;
+        image_desc_overflow.clear();
         auto& desc_entry = ResolveImageDescEntry(
             tsharp, srv_uid, srv_gen8, image_res,
             prepared ? &prepared->image_hashes[0] : nullptr);

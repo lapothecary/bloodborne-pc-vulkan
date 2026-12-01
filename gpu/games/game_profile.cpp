@@ -7,6 +7,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if __has_include("bb_build_version.h")
+#include "bb_build_version.h"
+#endif
+#ifndef BB_BUILD_TAG
+#define BB_BUILD_TAG "dev"
+#endif
+#ifndef BB_BUILD_COMMIT
+#define BB_BUILD_COMMIT "unknown"
+#endif
 
 namespace Game {
 
@@ -19,6 +28,8 @@ std::atomic<const Profile*> active{nullptr};
 } // namespace
 
 void Select(const char* serial) {
+    std::printf("Build: Bloodborne PC Vulkan %s (commit %s, built %s)\n",
+                BB_BUILD_TAG, BB_BUILD_COMMIT, __DATE__);
     const char* env = std::getenv("BB_GAME_PROFILE");
     if (env && std::strcmp(env, "none") == 0) {
         std::printf("Game profile: none (BB_GAME_PROFILE=none): the game runs as an unknown one\n");

@@ -1081,6 +1081,8 @@ void Rasterizer::DirectCopyTextureRegion(const DirectCopyTextureRegionArgs& args
             Shader::ImageResource res{};
             res.is_written = is_written;
             res.needs_native = true;
+            ++bind_epoch;
+            image_desc_overflow.clear();
             auto& entry = ResolveImageDescEntry(sharp, srv_uid, srv_gen8, res, nullptr);
             const u64 current_gen = texture_cache.RegistryGeneration();
             if ((entry.found_generation == current_gen ||
@@ -1203,6 +1205,8 @@ void Rasterizer::FlushPendingTextureRegionCopies() {
         Shader::ImageResource res{};
         res.is_written = is_written;
         res.needs_native = true;
+        ++bind_epoch;
+        image_desc_overflow.clear();
         auto& entry = ResolveImageDescEntry(sharp, srv_uid, srv_gen8, res, nullptr);
         const u64 current_gen = texture_cache.RegistryGeneration();
         if ((entry.found_generation == current_gen ||
@@ -1625,10 +1629,12 @@ void Rasterizer::DirectUploadTextureSubresource(const DirectUploadTextureArgs& a
     if (info.guest_address != 0 && info.guest_size != 0) {
         const u64 h = VideoCore::TextureCache::ComputeSmallOrSampleHash(info);
         dst_img.hash = h != 0 ? h : 1ULL;
-        if (dst_img.mip_hashes.size() < info.resources.levels) {
+        const size_t want_levels =
+            std::min<size_t>(info.resources.levels, dst_img.mip_hashes.capacity());
+        if (dst_img.mip_hashes.size() < want_levels) {
             const size_t prev_sz = dst_img.mip_hashes.size();
-            dst_img.mip_hashes.resize(info.resources.levels, 0);
-            for (size_t l = prev_sz; l < info.resources.levels && l < info.mips_layout.size();
+            dst_img.mip_hashes.resize(want_levels, 0);
+            for (size_t l = prev_sz; l < want_levels && l < info.mips_layout.size();
                  ++l) {
                 const auto& lay = info.mips_layout[l];
                 if (lay.offset + lay.size <= info.guest_size) {

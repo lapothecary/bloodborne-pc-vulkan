@@ -1064,9 +1064,12 @@ private:
     using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
     std::array<RenderTargetInfo, Gcn::NUM_COLOR_BUFFERS> cb_descs;
     std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
-    boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
-    boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
-    boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
+    // Pointer-stable inline descriptor buffers sized for multi-stage (VS+PS+...) pipelines.
+    boost::container::static_vector<vk::DescriptorImageInfo,
+                                    (Shader::NUM_IMAGES + Shader::NUM_SAMPLERS) * 2>
+        image_infos;
+    boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS * 2> buffer_infos;
+    boost::container::small_vector<VideoCore::ImageId, Shader::NUM_IMAGES * 2> bound_images;
     struct BoundBuffer {
         const VideoCore::Buffer* buffer;
         u64 offset;

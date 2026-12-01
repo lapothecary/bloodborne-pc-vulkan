@@ -676,6 +676,9 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
         }
         case bb_native_stream::CmdOp::BindStageResources: {
             if (!pipeline) [[unlikely]] {
+                if (has_begin_pass_cmd || !r.bound_images.empty()) {
+                    r.ResetBindings(false);
+                }
                 ++total_.stream_errors;
                 return false;
             }
@@ -694,6 +697,9 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 ++stage_cursor;
             }
             if (!stage) [[unlikely]] {
+                if (has_begin_pass_cmd || !r.bound_images.empty()) {
+                    r.ResetBindings(false);
+                }
                 ++total_.stream_errors;
                 return false;
             }

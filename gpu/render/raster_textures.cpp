@@ -45,10 +45,11 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const Gcn::Ima
     } else {
         // Replace the least recently used way that no binding of this call points at.
         slot = set[0].last_use <= set[1].last_use ? &set[0] : &set[1];
-        if (slot->pinned == bind_epoch) {
+        if (bind_epoch != 0 && slot->pinned == bind_epoch) {
             slot = slot == &set[0] ? &set[1] : &set[0];
         }
-        if (slot->pinned == bind_epoch) {
+        if (bind_epoch != 0 && slot->pinned == bind_epoch &&
+            image_desc_overflow.size() < image_desc_overflow.capacity()) {
             slot = &image_desc_overflow.emplace_back();
         }
     }
@@ -642,10 +643,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
         const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
         // Same as image_desc.NumBindings(stage), without fetching the T# again.
-        const u32 num_bindings =
+        const u32 raw_num_bindings =
             mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex
-                ? static_cast<u32>(tsharp.last_level - tsharp.base_level + 1)
+                ? (tsharp.last_level >= tsharp.base_level
+                       ? static_cast<u32>(tsharp.last_level - tsharp.base_level + 1)
+                       : 1u)
                 : 1u;
+        const u32 rem_bindings =
+            image_bindings.size() < image_bindings.capacity()
+                ? static_cast<u32>(image_bindings.capacity() - image_bindings.size())
+                : 0u;
+        const u32 num_bindings = std::min(raw_num_bindings, rem_bindings);
+        if (num_bindings == 0u) [[unlikely]] {
+            break;
+        }
         const bool norm_candidate = num_bindings == 1 && !image_desc.needs_native &&
                                     !image_desc.is_written &&
                                     mip_fallback_mode == Shader::MipStorageFallbackMode::None;
