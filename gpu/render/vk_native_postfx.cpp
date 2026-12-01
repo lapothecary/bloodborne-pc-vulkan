@@ -29,6 +29,7 @@
 #include "gcn/sharps.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/vk_async_compute.h"
 #include "render/vk_gpu_profiler.h"
 #include "shader/info.h"
 #include "shim/bbport_frame_rate.h"
@@ -217,11 +218,23 @@ inline void ComputeYebisSensitometricParams(float filmic_contrast, float& out_c8
 
 NativePostFx::NativePostFx(const Instance& instance_, Scheduler& scheduler_,
                            VideoCore::TextureCache& texture_cache_,
-                           VideoCore::BufferCache& buffer_cache_, Runtime& runtime_)
+                           VideoCore::BufferCache& buffer_cache_, Runtime& runtime_,
+                           AsyncComputeQueue* async_compute_)
     : instance(instance_), scheduler(scheduler_), texture_cache(texture_cache_),
-      buffer_cache(buffer_cache_), runtime(runtime_) {}
+      buffer_cache(buffer_cache_), runtime(runtime_), async_compute(async_compute_) {}
+
+bool NativePostFx::AsyncBloomEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ASYNC_POSTFX_BLOOM");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
 
 NativePostFx::~NativePostFx() {
+    if (async_compute) {
+        async_compute->WaitIdle(scheduler);
+    }
     if (hist_buf != VK_NULL_HANDLE) {
         vmaDestroyBuffer(instance.GetAllocator(), hist_buf, hist_alloc);
         hist_buf = VK_NULL_HANDLE;
@@ -263,6 +276,9 @@ void NativePostFx::ReleaseDisabledTargets() {
     }
 
     scheduler.Finish();
+    if (async_compute) {
+        async_compute->WaitIdle(scheduler);
+    }
     if (drop_bloom) {
         for (auto& view : bloom_mip_views) {
             view.reset();
@@ -355,6 +371,12 @@ bool NativePostFx::EnsureInit() {
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
     }));
 
+    const bool share_async = async_compute && async_compute->Available();
+    const std::array<u32, 2> share_families{
+        instance.GetGraphicsQueueFamilyIndex(),
+        share_async ? async_compute->QueueFamilyIndex() : instance.GetGraphicsQueueFamilyIndex(),
+    };
+
     // 2b. 1x1 dummy 2D black image for binding 5 when Bloom is disabled.
     dummy_black_2d = VideoCore::HostImage(device, allocator);
     dummy_black_2d.Create(vk::ImageCreateInfo{
@@ -366,6 +388,9 @@ bool NativePostFx::EnsureInit() {
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
         .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        .sharingMode = share_async ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = share_async ? 2u : 0u,
+        .pQueueFamilyIndices = share_async ? share_families.data() : nullptr,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     dummy_black_2d_view = Check<"create dummy black 2d view">(device.createImageViewUnique({
@@ -381,7 +406,9 @@ bool NativePostFx::EnsureInit() {
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = bytes;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        bci.sharingMode = share_async ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        bci.queueFamilyIndexCount = share_async ? 2u : 0u;
+        bci.pQueueFamilyIndices = share_async ? share_families.data() : nullptr;
         VmaAllocationCreateInfo aci{};
         aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         return vmaCreateBuffer(allocator, &bci, &aci, &out_buf, &out_alloc, nullptr) == VK_SUCCESS;
@@ -1050,8 +1077,16 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
     }
 
     scheduler.Finish();
+    if (async_compute) {
+        async_compute->WaitIdle(scheduler);
+    }
     const vk::Device device = instance.GetDevice();
     const VmaAllocator allocator = instance.GetAllocator();
+    const bool share_async = async_compute && async_compute->Available();
+    const std::array<u32, 2> share_families{
+        instance.GetGraphicsQueueFamilyIndex(),
+        share_async ? async_compute->QueueFamilyIndex() : instance.GetGraphicsQueueFamilyIndex(),
+    };
     for (auto& v : bloom_mip_views) {
         v.reset();
     }
@@ -1065,6 +1100,9 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
         .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
+        .sharingMode = share_async ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = share_async ? 2u : 0u,
+        .pQueueFamilyIndices = share_async ? share_families.data() : nullptr,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     u32 mw = base_w;
@@ -1094,8 +1132,16 @@ bool NativePostFx::EnsureOpaqueHdrTarget(u32 hdr_w, u32 hdr_h) {
     }
 
     scheduler.Finish();
+    if (async_compute) {
+        async_compute->WaitIdle(scheduler);
+    }
     const vk::Device device = instance.GetDevice();
     const VmaAllocator allocator = instance.GetAllocator();
+    const bool share_async = async_compute && async_compute->Available();
+    const std::array<u32, 2> share_families{
+        instance.GetGraphicsQueueFamilyIndex(),
+        share_async ? async_compute->QueueFamilyIndex() : instance.GetGraphicsQueueFamilyIndex(),
+    };
     opaque_hdr_view.reset();
     opaque_hdr_half = VideoCore::HostImage(device, allocator);
     opaque_hdr_half.Create(vk::ImageCreateInfo{
@@ -1107,6 +1153,9 @@ bool NativePostFx::EnsureOpaqueHdrTarget(u32 hdr_w, u32 hdr_h) {
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
         .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        .sharingMode = share_async ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = share_async ? 2u : 0u,
+        .pQueueFamilyIndices = share_async ? share_families.data() : nullptr,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     opaque_hdr_view = Check<"create opaque hdr half view">(device.createImageViewUnique({
@@ -2158,6 +2207,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     }
     const bool dof_active =
         dof_wanted && has_depth && EnsureDofTargets(render_extent.width, render_extent.height);
+    const bool bloom_on =
+        bloom_flag_on && EnsureBloomPyramid(post_aa_extent.width, post_aa_extent.height);
 
     if (!reduced_proxy && !(wants_prepost_hdr && aa_res.executed)) {
         runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -2506,6 +2557,457 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 .pImageMemoryBarriers = dummy_bars.data(),
             });
         });
+    }
+
+    const vk::ImageView raw_hdr_view = src_hdr_view;
+    const vk::ImageLayout raw_hdr_layout = src_hdr_layout;
+    const bool heat_haze_on =
+        bloom_on && settings.fire_heat_haze.load(std::memory_order_relaxed);
+    const float heat_haze_str =
+        heat_haze_on
+            ? std::clamp(settings.fire_heat_haze_strength.load(std::memory_order_relaxed), 0.0f, 2.0f)
+            : 0.0f;
+    const float manual_exp = (args.exposure > 1e-4f) ? args.exposure : 1.0f;
+
+    // Metering rect from GPARAM (width, height, offX, offY).
+    const float mw = (args.meter_rect[0] > 0.05f && args.meter_rect[0] <= 1.0f) ? args.meter_rect[0]
+                                                                                 : 1.0f;
+    const float mh = (args.meter_rect[1] > 0.05f && args.meter_rect[1] <= 1.0f) ? args.meter_rect[1]
+                                                                                 : 1.0f;
+    const float mcx = 0.5f + std::clamp(args.meter_rect[2], -0.45f, 0.45f);
+    const float mcy = 0.5f + std::clamp(args.meter_rect[3], -0.45f, 0.45f);
+    const u32 hist_stride = 4u;
+    const HistPush hist_pc{
+        .width = post_aa_extent.width,
+        .height = post_aa_extent.height,
+        .min_log_lum = kMinLogLum,
+        .inv_log_lum_range = 1.0f / kLogLumRange,
+        .meter_min_x = std::clamp(mcx - 0.5f * mw, 0.0f, 1.0f),
+        .meter_min_y = std::clamp(mcy - 0.5f * mh, 0.0f, 1.0f),
+        .meter_max_x = std::clamp(mcx + 0.5f * mw, 0.0f, 1.0f),
+        .meter_max_y = std::clamp(mcy + 0.5f * mh, 0.0f, 1.0f),
+        .scene_lum_scale = inv_lum_scale,
+        .stride = hist_stride,
+    };
+
+    const float bright_rate = std::clamp(
+        (args.adapt_scale > 1e-4f ? args.adapt_scale : 0.1f) * 18.0f, 0.5f, 12.0f);
+    const float dark_raw = (args.dark_scale > 1e-4f) ? args.dark_scale : args.adapt_scale;
+    const float dark_rate = std::clamp((dark_raw > 1e-4f ? dark_raw : 0.05f) * 12.0f, 0.25f, 10.0f);
+    const float bright_lim = (args.adapt_speed_limit > 1e-4f) ? args.adapt_speed_limit : 4.0f;
+    const float dark_lim =
+        (args.dark_speed_limit > 1e-4f) ? args.dark_speed_limit : bright_lim;
+
+    const AutoExpPush auto_exp_pc{
+        .min_log_lum = kMinLogLum,
+        .log_lum_range = kLogLumRange,
+        .middle_gray = (args.middle_gray > 1e-3f && args.middle_gray <= 2.0f) ? args.middle_gray
+                                                                               : 0.18f,
+        .min_exposure = (args.min_exposure > 1e-3f) ? args.min_exposure : 0.05f,
+        .max_exposure = (args.max_exposure > 1e-3f) ? args.max_exposure : 16.0f,
+        .manual_exposure = manual_exp,
+        .dt_sec = std::clamp(args.delta_time_sec, 1e-4f, 0.25f),
+        .bright_adapt_rate = bright_rate,
+        .dark_adapt_rate = dark_rate,
+        .bright_speed_limit = bright_lim,
+        .dark_speed_limit = dark_lim,
+        .flags = (auto_exp_on ? 1u : 0u) | (reset_history ? 2u : 0u),
+    };
+
+    const vk::ImageView bloom_final_view =
+        bloom_on ? *bloom_mip_views[0] : *dummy_black_2d_view;
+    const vk::Image bloom_img = bloom_on ? vk::Image(bloom_pyramid) : vk::Image{};
+    std::array<vk::ImageView, kBloomMips> b_views{};
+    std::array<vk::Extent2D, kBloomMips> b_extents{};
+    if (bloom_on) {
+        for (u32 i = 0; i < kBloomMips; ++i) {
+            b_views[i] = *bloom_mip_views[i];
+            b_extents[i] = bloom_mip_extents[i];
+        }
+    }
+
+    const float bloom_thr_mult =
+        std::clamp(settings.native_bloom_threshold.load(std::memory_order_relaxed), 0.50f, 5.00f);
+    const float bloom_thr = std::clamp(args.bloom_threshold * bloom_thr_mult, 0.20f, 4.00f);
+    const float bloom_knee = std::max(bloom_thr * 0.30f, 0.08f);
+    const float bloom_luma_gam =
+        (args.bloom_luma_gamma > 0.1f && args.bloom_luma_gamma < 10.0f) ? args.bloom_luma_gamma
+                                                                        : 1.0f;
+    const float bloom_remap = std::clamp(args.bloom_remap, 0.0f, 5.0f);
+    const float bloom_rad_scale =
+        std::clamp(args.bloom_radius_scale > 0.05f ? args.bloom_radius_scale : 1.0f, 0.35f, 4.0f);
+    const float bloom_disp =
+        std::clamp(args.bloom_dispersion > 0.05f ? args.bloom_dispersion : 1.0f, 0.25f, 2.5f);
+    const float bloom_up_w = 0.52f * std::pow(bloom_disp, 0.25f);
+    const float bloom_cur_w = 0.62f;
+    const bool use_opaque_diff =
+        heat_haze_on && opaque_hdr_valid && opaque_hdr_view &&
+        (opaque_hdr_src_vk == hdr_image.GetImage());
+    opaque_hdr_valid = false;
+    const vk::ImageView opaque_v = use_opaque_diff ? *opaque_hdr_view : *dummy_black_2d_view;
+
+    auto record_bloom_autoexp =
+        [=](vk::CommandBuffer cmdbuf, vk::ImageView bloom_src_view,
+            vk::ImageLayout bloom_src_layout, bool on_async_queue) {
+            const vk::PipelineStageFlags2 init_src_stage =
+                on_async_queue ? vk::PipelineStageFlagBits2::eTopOfPipe
+                               : (vk::PipelineStageFlagBits2::eComputeShader |
+                                  vk::PipelineStageFlagBits2::eFragmentShader);
+            const vk::PipelineStageFlags2 read_dst_stage =
+                on_async_queue ? vk::PipelineStageFlagBits2::eComputeShader
+                               : (vk::PipelineStageFlagBits2::eComputeShader |
+                                  vk::PipelineStageFlagBits2::eFragmentShader);
+            const bool fused_hist = bloom_on && auto_exp_on;
+            const vk::DescriptorBufferInfo hist_info{
+                .buffer = h_buf,
+                .offset = 0,
+                .range = kHistBufBytes,
+            };
+            const vk::DescriptorBufferInfo exp_info{
+                .buffer = e_buf,
+                .offset = 0,
+                .range = kExpStateBufBytes,
+            };
+            const std::array<vk::WriteDescriptorSet, 2> ae_writes{{
+                {.dstBinding = 0,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eStorageBuffer,
+                 .pBufferInfo = &hist_info},
+                {.dstBinding = 1,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eStorageBuffer,
+                 .pBufferInfo = &exp_info},
+            }};
+
+            // Standalone Auto-Exposure path (only when Bloom is OFF; when Bloom is ON, histogram is
+            // fused directly into bloom_down mip 0 with zero extra HDR texture reads).
+            if (auto_exp_on && !fused_hist) {
+                const vk::DescriptorImageInfo hdr_info{
+                    .sampler = VK_NULL_HANDLE,
+                    .imageView = raw_hdr_view,
+                    .imageLayout = raw_hdr_layout,
+                };
+                const vk::DescriptorImageInfo samp_info{
+                    .sampler = samp,
+                    .imageView = VK_NULL_HANDLE,
+                    .imageLayout = vk::ImageLayout::eUndefined,
+                };
+                const std::array<vk::WriteDescriptorSet, 3> hist_writes{{
+                    {.dstBinding = 0,
+                     .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eSampledImage,
+                     .pImageInfo = &hdr_info},
+                    {.dstBinding = 1,
+                     .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eSampler,
+                     .pImageInfo = &samp_info},
+                    {.dstBinding = 2,
+                     .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eStorageBuffer,
+                     .pBufferInfo = &hist_info},
+                }};
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, h_pipe);
+                cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, h_layout, 0,
+                                            hist_writes);
+                cmdbuf.pushConstants(h_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                     sizeof(HistPush), &hist_pc);
+                const u32 sample_w = (post_aa_extent.width + hist_stride - 1u) / hist_stride;
+                const u32 sample_h = (post_aa_extent.height + hist_stride - 1u) / hist_stride;
+                cmdbuf.dispatch((sample_w + 15u) / 16u, (sample_h + 15u) / 16u, 1u);
+
+                const vk::MemoryBarrier2 hist_to_ae{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                     vk::AccessFlagBits2::eShaderWrite,
+                };
+                cmdbuf.pipelineBarrier2(
+                    {.memoryBarrierCount = 1, .pMemoryBarriers = &hist_to_ae});
+
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, ae_pipe);
+                cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, ae_layout, 0,
+                                            ae_writes);
+                cmdbuf.pushConstants(ae_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                     sizeof(AutoExpPush), &auto_exp_pc);
+                cmdbuf.dispatch(1u, 1u, 1u);
+
+                if (!on_async_queue) {
+                    const vk::MemoryBarrier2 ae_to_next{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                        .dstStageMask = read_dst_stage,
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                    };
+                    cmdbuf.pipelineBarrier2(
+                        {.memoryBarrierCount = 1, .pMemoryBarriers = &ae_to_next});
+                }
+            }
+
+            // Pass 2b (Compute): 5-level FP16 Dual-Kawase / Jimenez Bloom Pyramid (down + up),
+            // with Phase 3 Step 3.1 Fused Auto-Exposure Histogram in mip 0 & batched mip transitions.
+            if (bloom_on) {
+                const vk::DescriptorImageInfo samp_info{
+                    .sampler = samp,
+                    .imageView = VK_NULL_HANDLE,
+                    .imageLayout = vk::ImageLayout::eUndefined,
+                };
+
+                // Transition all 5 bloom mips to eGeneral in ONE single batched barrier.
+                const vk::ImageMemoryBarrier2 all_mips_to_storage{
+                    .srcStageMask = init_src_stage,
+                    .srcAccessMask = vk::AccessFlagBits2::eNone,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .image = bloom_img,
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, kBloomMips, 0, 1},
+                };
+                cmdbuf.pipelineBarrier2(
+                    {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &all_mips_to_storage});
+
+                // Downsample chain: mip 0 (prefilter + Karis + fused AutoExp hist) -> mip 1..4.
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, bd_pipe);
+                for (u32 mip = 0; mip < kBloomMips; ++mip) {
+                    const vk::ImageView src_v = (mip == 0u) ? bloom_src_view : b_views[mip - 1u];
+                    const vk::ImageLayout src_l =
+                        (mip == 0u) ? bloom_src_layout : vk::ImageLayout::eShaderReadOnlyOptimal;
+                    const vk::Extent2D src_ext =
+                        (mip == 0u) ? post_aa_extent : b_extents[mip - 1u];
+                    const vk::Extent2D dst_ext = b_extents[mip];
+
+                    const vk::DescriptorImageInfo src_info{
+                        .sampler = VK_NULL_HANDLE,
+                        .imageView = src_v,
+                        .imageLayout = src_l,
+                    };
+                    const vk::DescriptorImageInfo dst_info{
+                        .sampler = VK_NULL_HANDLE,
+                        .imageView = b_views[mip],
+                        .imageLayout = vk::ImageLayout::eGeneral,
+                    };
+                    const vk::DescriptorImageInfo op_info{
+                        .sampler = VK_NULL_HANDLE,
+                        .imageView = opaque_v,
+                        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                    };
+                    const vk::DescriptorImageInfo raw_hdr_info{
+                        .sampler = VK_NULL_HANDLE,
+                        .imageView = raw_hdr_view,
+                        .imageLayout = raw_hdr_layout,
+                    };
+                    const std::array<vk::WriteDescriptorSet, 7> bd_writes{{
+                        {.dstBinding = 0,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eSampledImage,
+                         .pImageInfo = &src_info},
+                        {.dstBinding = 1,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eSampler,
+                         .pImageInfo = &samp_info},
+                        {.dstBinding = 2,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eStorageImage,
+                         .pImageInfo = &dst_info},
+                        {.dstBinding = 3,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eStorageBuffer,
+                         .pBufferInfo = &exp_info},
+                        {.dstBinding = 4,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eSampledImage,
+                         .pImageInfo = &op_info},
+                        {.dstBinding = 5,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eSampledImage,
+                         .pImageInfo = &raw_hdr_info},
+                        {.dstBinding = 6,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eStorageBuffer,
+                         .pBufferInfo = &hist_info},
+                    }};
+                    const BloomDownPush bd_pc{
+                        .dst_w = dst_ext.width,
+                        .dst_h = dst_ext.height,
+                        .inv_src_w = 1.0f / float(src_ext.width),
+                        .inv_src_h = 1.0f / float(src_ext.height),
+                        .manual_exposure = manual_exp,
+                        .inv_scene_lum_scale = inv_lum_scale,
+                        .threshold = bloom_thr,
+                        .knee = bloom_knee,
+                        .luma_gamma = bloom_luma_gam,
+                        .remap_factor = bloom_remap,
+                        .flags = ((mip == 0u) ? 1u : 0u) | (auto_exp_on ? 2u : 0u) |
+                                 ((mip == 0u && use_opaque_diff) ? 4u : 0u) |
+                                 ((mip == 0u && fused_hist) ? 8u : 0u) |
+                                 ((mip == 0u && fused_hist &&
+                                   (post_aa_extent.width / std::max(dst_ext.width, 1u)) >= 3u)
+                                      ? 16u
+                                      : 0u) |
+                                 ((mip == 0u && bloom_src_view == raw_hdr_view) ? 32u : 0u),
+                        .min_log_lum = hist_pc.min_log_lum,
+                        .inv_log_lum_range = hist_pc.inv_log_lum_range,
+                        .meter_min_x = hist_pc.meter_min_x,
+                        .meter_min_y = hist_pc.meter_min_y,
+                        .meter_max_x = hist_pc.meter_max_x,
+                        .meter_max_y = hist_pc.meter_max_y,
+                    };
+                    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, bd_layout, 0,
+                                                bd_writes);
+                    cmdbuf.pushConstants(bd_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                         sizeof(BloomDownPush), &bd_pc);
+                    cmdbuf.dispatch((dst_ext.width + 15u) / 16u, (dst_ext.height + 15u) / 16u, 1u);
+
+                    const vk::ImageMemoryBarrier2 to_sampled{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                        .dstStageMask = read_dst_stage,
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                        .oldLayout = vk::ImageLayout::eGeneral,
+                        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                        .image = bloom_img,
+                        .subresourceRange = {vk::ImageAspectFlagBits::eColor, mip, 1, 0, 1},
+                    };
+                    if (mip == 0u && fused_hist) {
+                        const vk::MemoryBarrier2 hist_to_ae{
+                            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                             vk::AccessFlagBits2::eShaderWrite,
+                        };
+                        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1,
+                                                 .pMemoryBarriers = &hist_to_ae,
+                                                 .imageMemoryBarrierCount = 1,
+                                                 .pImageMemoryBarriers = &to_sampled});
+                        // Dispatch 1x1x1 Auto-Exposure reduction concurrently with bloom mips 1..4!
+                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, ae_pipe);
+                        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, ae_layout, 0,
+                                                    ae_writes);
+                        cmdbuf.pushConstants(ae_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                             sizeof(AutoExpPush), &auto_exp_pc);
+                        cmdbuf.dispatch(1u, 1u, 1u);
+                        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, bd_pipe);
+                    } else {
+                        cmdbuf.pipelineBarrier2(
+                            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_sampled});
+                    }
+                }
+
+                // Upsample chain: mip 4 -> 3 -> 2 -> 1 -> 0 (9-tap tent progressive combine).
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, bu_pipe);
+                for (int mip = int(kBloomMips) - 2; mip >= 0; --mip) {
+                    const u32 umip = u32(mip);
+                    const vk::ImageMemoryBarrier2 to_rw{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                         vk::AccessFlagBits2::eShaderWrite,
+                        .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                        .newLayout = vk::ImageLayout::eGeneral,
+                        .image = bloom_img,
+                        .subresourceRange = {vk::ImageAspectFlagBits::eColor, umip, 1, 0, 1},
+                    };
+                    cmdbuf.pipelineBarrier2(
+                        {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_rw});
+
+                    const vk::Extent2D dst_ext = b_extents[umip];
+                    const vk::DescriptorImageInfo lower_info{
+                        .sampler = VK_NULL_HANDLE,
+                        .imageView = b_views[umip + 1u],
+                        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                    };
+                    const vk::DescriptorImageInfo dst_info{
+                        .sampler = VK_NULL_HANDLE,
+                        .imageView = b_views[umip],
+                        .imageLayout = vk::ImageLayout::eGeneral,
+                    };
+                    const std::array<vk::WriteDescriptorSet, 3> bu_writes{{
+                        {.dstBinding = 0,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eSampledImage,
+                         .pImageInfo = &lower_info},
+                        {.dstBinding = 1,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eSampler,
+                         .pImageInfo = &samp_info},
+                        {.dstBinding = 2,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eStorageImage,
+                         .pImageInfo = &dst_info},
+                    }};
+                    const float lower_inv_h =
+                        1.0f / float(std::max(b_extents[umip + 1u].height, 1u));
+                    const float rad_y = lower_inv_h * 0.85f * bloom_rad_scale;
+                    const float rad_x = rad_y / aspect;
+                    const BloomUpPush bu_pc{
+                        .dst_w = dst_ext.width,
+                        .dst_h = dst_ext.height,
+                        .radius_x = rad_x,
+                        .radius_y = rad_y,
+                        .up_weight = bloom_up_w,
+                        .cur_weight = bloom_cur_w,
+                    };
+                    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, bu_layout, 0,
+                                                bu_writes);
+                    cmdbuf.pushConstants(bu_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                         sizeof(BloomUpPush), &bu_pc);
+                    cmdbuf.dispatch((dst_ext.width + 15u) / 16u, (dst_ext.height + 15u) / 16u, 1u);
+
+                    const bool final_async_mip0 = (umip == 0u && on_async_queue);
+                    const vk::ImageMemoryBarrier2 to_sampled{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                        .dstStageMask = final_async_mip0 ? vk::PipelineStageFlagBits2::eNone
+                                                         : read_dst_stage,
+                        .dstAccessMask = final_async_mip0 ? vk::AccessFlagBits2::eNone
+                                                          : vk::AccessFlagBits2::eShaderRead,
+                        .oldLayout = vk::ImageLayout::eGeneral,
+                        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                        .image = bloom_img,
+                        .subresourceRange = {vk::ImageAspectFlagBits::eColor, umip, 1, 0, 1},
+                    };
+                    if (umip == 0u && fused_hist && !on_async_queue) {
+                        const vk::MemoryBarrier2 ae_to_tonemap{
+                            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                            .dstStageMask = read_dst_stage,
+                            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                        };
+                        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1,
+                                                 .pMemoryBarriers = &ae_to_tonemap,
+                                                 .imageMemoryBarrierCount = 1,
+                                                 .pImageMemoryBarriers = &to_sampled});
+                    } else {
+                        cmdbuf.pipelineBarrier2(
+                            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_sampled});
+                    }
+                }
+            }
+        };
+
+    // Sprint 1 Async Compute Overlap #2: when Upscaler produced an eConcurrent Linear HDR image
+    // (`aa_res.executed`) AND MotionBlur or DoF will run on Graphics (~0.08..0.18 ms window),
+    // dispatch the entire 5-mip Bloom + Fused Auto-Exposure chain onto the dedicated Async Compute
+    // Queue right now so its low-occupancy mip dispatches hide completely behind MotionBlur + DoF!
+    const bool run_bloom_async = async_compute && async_compute->Available() &&
+                                 AsyncBloomEnabled() && (auto_exp_on || bloom_on) &&
+                                 (mb_active || dof_active) && aa_res.executed && !need_clear;
+    u64 bloom_async_tick = 0u;
+    if (run_bloom_async) {
+        bloom_async_tick = async_compute->FlushGraphicsAndSubmit(
+            scheduler, vk::PipelineStageFlagBits2::eComputeShader,
+            [record_bloom_autoexp, raw_hdr_view, raw_hdr_layout](vk::CommandBuffer cmdbuf) {
+                record_bloom_autoexp(cmdbuf, raw_hdr_view, raw_hdr_layout, true);
+            });
+        BbStats::async_compute_bloom_waves.fetch_add(1u, std::memory_order_relaxed);
+        if (!logged_async_bloom) {
+            logged_async_bloom = true;
+            std::printf("NativePostFX: Async Compute Bloom+AutoExp overlap active behind "
+                        "MotionBlur+DoF (BB_ASYNC_POSTFX_BLOOM=0 to disable)\n");
+        }
     }
 
     // Pass 0 (Compute): Native 16-tap Bilateral IGN Motion Blur (Camera Depth + Object velWrap).
@@ -2907,8 +3409,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         });
     }
 
-    const vk::ImageView raw_hdr_view = src_hdr_view;
-    const vk::ImageLayout raw_hdr_layout = src_hdr_layout;
+    // Wait for Async Compute Bloom+AutoExp right before Tonemap (after flushing MotionBlur + DoF
+    // so both ran concurrently on the GPU).
+    if (bloom_async_tick != 0u) {
+        scheduler.EndRendering();
+        scheduler.Flush();
+        scheduler.AddNextSubmitWait(async_compute->SemaphoreHandle(), bloom_async_tick,
+                                    vk::PipelineStageFlagBits::eFragmentShader);
+    }
 
     // Prepare final output target (direct ui_image on upscaled/FG frames, or guest out_image).
     const bool use_ui_target = aa_res.executed && aa_res.use_ui_target && aa_res.ui_image &&
@@ -2928,15 +3436,6 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         runtime.FlushBarriers();
     }
 
-    const bool bloom_on =
-        bloom_flag_on && EnsureBloomPyramid(post_aa_extent.width, post_aa_extent.height);
-    const bool heat_haze_on =
-        bloom_on && settings.fire_heat_haze.load(std::memory_order_relaxed);
-    const float heat_haze_str =
-        heat_haze_on
-            ? std::clamp(settings.fire_heat_haze_strength.load(std::memory_order_relaxed), 0.0f, 2.0f)
-            : 0.0f;
-
     u32 shader_flags = 0u;
     if (lut3d_active) shader_flags |= kShaderFlagLut3d;
     if (auto_exp_on) shader_flags |= kShaderFlagAutoExp;
@@ -2955,7 +3454,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         bloom_on ? std::clamp(args.bloom_luminance * bloom_int_scale, 0.0f, 2.25f) : 0.0f;
 
     TonemapUbo ubo{};
-    ubo.tone_params[0] = (args.exposure > 1e-4f) ? args.exposure : 1.0f;
+    ubo.tone_params[0] = manual_exp;
     ubo.tone_params[1] = 1.0f / safe_gamma;
     ubo.tone_params[2] = c832;
     ubo.tone_params[3] = c833;
@@ -2984,86 +3483,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.flags_misc[3] = args.frame_index;
     const u64 ubo_offset = stream.Copy(&ubo, sizeof(ubo), 256);
 
-    // Metering rect from GPARAM (width, height, offX, offY).
-    const float mw = (args.meter_rect[0] > 0.05f && args.meter_rect[0] <= 1.0f) ? args.meter_rect[0]
-                                                                                 : 1.0f;
-    const float mh = (args.meter_rect[1] > 0.05f && args.meter_rect[1] <= 1.0f) ? args.meter_rect[1]
-                                                                                 : 1.0f;
-    const float mcx = 0.5f + std::clamp(args.meter_rect[2], -0.45f, 0.45f);
-    const float mcy = 0.5f + std::clamp(args.meter_rect[3], -0.45f, 0.45f);
-    const u32 hist_stride = 4u;
-    const HistPush hist_pc{
-        .width = post_aa_extent.width,
-        .height = post_aa_extent.height,
-        .min_log_lum = kMinLogLum,
-        .inv_log_lum_range = 1.0f / kLogLumRange,
-        .meter_min_x = std::clamp(mcx - 0.5f * mw, 0.0f, 1.0f),
-        .meter_min_y = std::clamp(mcy - 0.5f * mh, 0.0f, 1.0f),
-        .meter_max_x = std::clamp(mcx + 0.5f * mw, 0.0f, 1.0f),
-        .meter_max_y = std::clamp(mcy + 0.5f * mh, 0.0f, 1.0f),
-        .scene_lum_scale = inv_lum_scale,
-        .stride = hist_stride,
-    };
-
-    const float bright_rate = std::clamp(
-        (args.adapt_scale > 1e-4f ? args.adapt_scale : 0.1f) * 18.0f, 0.5f, 12.0f);
-    const float dark_raw = (args.dark_scale > 1e-4f) ? args.dark_scale : args.adapt_scale;
-    const float dark_rate = std::clamp((dark_raw > 1e-4f ? dark_raw : 0.05f) * 12.0f, 0.25f, 10.0f);
-    const float bright_lim = (args.adapt_speed_limit > 1e-4f) ? args.adapt_speed_limit : 4.0f;
-    const float dark_lim =
-        (args.dark_speed_limit > 1e-4f) ? args.dark_speed_limit : bright_lim;
-
-    const AutoExpPush auto_exp_pc{
-        .min_log_lum = kMinLogLum,
-        .log_lum_range = kLogLumRange,
-        .middle_gray = (args.middle_gray > 1e-3f && args.middle_gray <= 2.0f) ? args.middle_gray
-                                                                               : 0.18f,
-        .min_exposure = (args.min_exposure > 1e-3f) ? args.min_exposure : 0.05f,
-        .max_exposure = (args.max_exposure > 1e-3f) ? args.max_exposure : 16.0f,
-        .manual_exposure = ubo.tone_params[0],
-        .dt_sec = std::clamp(args.delta_time_sec, 1e-4f, 0.25f),
-        .bright_adapt_rate = bright_rate,
-        .dark_adapt_rate = dark_rate,
-        .bright_speed_limit = bright_lim,
-        .dark_speed_limit = dark_lim,
-        .flags = (auto_exp_on ? 1u : 0u) | (reset_history ? 2u : 0u),
-    };
-
-    const vk::ImageView bloom_final_view =
-        bloom_on ? *bloom_mip_views[0] : *dummy_black_2d_view;
-    const vk::Image bloom_img = bloom_on ? vk::Image(bloom_pyramid) : vk::Image{};
-    std::array<vk::ImageView, kBloomMips> b_views{};
-    std::array<vk::Extent2D, kBloomMips> b_extents{};
-    if (bloom_on) {
-        for (u32 i = 0; i < kBloomMips; ++i) {
-            b_views[i] = *bloom_mip_views[i];
-            b_extents[i] = bloom_mip_extents[i];
-        }
-    }
-
-    const float bloom_thr_mult =
-        std::clamp(settings.native_bloom_threshold.load(std::memory_order_relaxed), 0.50f, 5.00f);
-    const float bloom_thr = std::clamp(args.bloom_threshold * bloom_thr_mult, 0.20f, 4.00f);
-    const float bloom_knee = std::max(bloom_thr * 0.30f, 0.08f);
-    const float bloom_luma_gam =
-        (args.bloom_luma_gamma > 0.1f && args.bloom_luma_gamma < 10.0f) ? args.bloom_luma_gamma
-                                                                        : 1.0f;
-    const float bloom_remap = std::clamp(args.bloom_remap, 0.0f, 5.0f);
-    const float bloom_rad_scale =
-        std::clamp(args.bloom_radius_scale > 0.05f ? args.bloom_radius_scale : 1.0f, 0.35f, 4.0f);
-    const float bloom_disp =
-        std::clamp(args.bloom_dispersion > 0.05f ? args.bloom_dispersion : 1.0f, 0.25f, 2.5f);
-    const float bloom_up_w = 0.52f * std::pow(bloom_disp, 0.25f);
-    const float bloom_cur_w = 0.62f;
-    const float manual_exp = ubo.tone_params[0];
-    const bool use_opaque_diff =
-        heat_haze_on && opaque_hdr_valid && opaque_hdr_view &&
-        (opaque_hdr_src_vk == hdr_image.GetImage());
-    opaque_hdr_valid = false;
-    const vk::ImageView opaque_v = use_opaque_diff ? *opaque_hdr_view : *dummy_black_2d_view;
-
-    // Pass 1 & 2 (Compute): True-dt Auto-Exposure + 5-level FP16 Dual-Kawase Bloom Pyramid.
-    if (auto_exp_on || bloom_on) {
+    // Pass 1 & 2 (Compute, synchronous fallback when Async Compute Bloom did not run):
+    if ((auto_exp_on || bloom_on) && bloom_async_tick == 0u) {
         GpuProfiler::HudMarkPass(&scheduler, bloom_on ? BbStats::GpuSub_Post_BloomGlare
                                                       : BbStats::GpuSub_Post_TonemapLut);
         if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
@@ -3079,328 +3500,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                                             post_aa_extent.width, post_aa_extent.height);
                        });
         }
-        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        const bool fused_hist = bloom_on && auto_exp_on;
-        const vk::DescriptorBufferInfo hist_info{
-            .buffer = h_buf,
-            .offset = 0,
-            .range = kHistBufBytes,
-        };
-        const vk::DescriptorBufferInfo exp_info{
-            .buffer = e_buf,
-            .offset = 0,
-            .range = kExpStateBufBytes,
-        };
-        const std::array<vk::WriteDescriptorSet, 2> ae_writes{{
-            {.dstBinding = 0,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageBuffer,
-             .pBufferInfo = &hist_info},
-            {.dstBinding = 1,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageBuffer,
-             .pBufferInfo = &exp_info},
-        }};
-
-        // Standalone Auto-Exposure path (only when Bloom is OFF; when Bloom is ON, histogram is
-        // fused directly into bloom_down mip 0 with zero extra HDR texture reads).
-        if (auto_exp_on && !fused_hist) {
-            const vk::DescriptorImageInfo hdr_info{
-                .sampler = VK_NULL_HANDLE,
-                .imageView = raw_hdr_view,
-                .imageLayout = raw_hdr_layout,
-            };
-            const vk::DescriptorImageInfo samp_info{
-                .sampler = samp,
-                .imageView = VK_NULL_HANDLE,
-                .imageLayout = vk::ImageLayout::eUndefined,
-            };
-            const std::array<vk::WriteDescriptorSet, 3> hist_writes{{
-                {.dstBinding = 0,
-                 .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eSampledImage,
-                 .pImageInfo = &hdr_info},
-                {.dstBinding = 1,
-                 .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eSampler,
-                 .pImageInfo = &samp_info},
-                {.dstBinding = 2,
-                 .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eStorageBuffer,
-                 .pBufferInfo = &hist_info},
-            }};
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, h_pipe);
-            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, h_layout, 0, hist_writes);
-            cmdbuf.pushConstants(h_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(HistPush),
-                                 &hist_pc);
-            const u32 sample_w = (post_aa_extent.width + hist_stride - 1u) / hist_stride;
-            const u32 sample_h = (post_aa_extent.height + hist_stride - 1u) / hist_stride;
-            cmdbuf.dispatch((sample_w + 15u) / 16u, (sample_h + 15u) / 16u, 1u);
-
-            const vk::MemoryBarrier2 hist_to_ae{
-                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                                 vk::AccessFlagBits2::eShaderWrite,
-            };
-            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &hist_to_ae});
-
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, ae_pipe);
-            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, ae_layout, 0, ae_writes);
-            cmdbuf.pushConstants(ae_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                                 sizeof(AutoExpPush), &auto_exp_pc);
-            cmdbuf.dispatch(1u, 1u, 1u);
-
-            const vk::MemoryBarrier2 ae_to_next{
-                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                                vk::PipelineStageFlagBits2::eFragmentShader,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-            };
-            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &ae_to_next});
-        }
-
-        // Pass 2b (Compute): 5-level FP16 Dual-Kawase / Jimenez Bloom Pyramid (down + up),
-        // with Phase 3 Step 3.1 Fused Auto-Exposure Histogram in mip 0 & batched mip transitions.
-        if (bloom_on) {
-            const vk::DescriptorImageInfo samp_info{
-                .sampler = samp,
-                .imageView = VK_NULL_HANDLE,
-                .imageLayout = vk::ImageLayout::eUndefined,
-            };
-
-            // Transition all 5 bloom mips to eGeneral in ONE single batched barrier.
-            const vk::ImageMemoryBarrier2 all_mips_to_storage{
-                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                                vk::PipelineStageFlagBits2::eFragmentShader,
-                .srcAccessMask = vk::AccessFlagBits2::eNone,
-                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eGeneral,
-                .image = bloom_img,
-                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, kBloomMips, 0, 1},
-            };
-            cmdbuf.pipelineBarrier2(
-                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &all_mips_to_storage});
-
-            // Downsample chain: mip 0 (prefilter + Karis + fused AutoExp hist) -> mip 1 -> 2 -> 3 -> 4.
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, bd_pipe);
-            for (u32 mip = 0; mip < kBloomMips; ++mip) {
-                const vk::ImageView src_v = (mip == 0u) ? post_scene_view : b_views[mip - 1u];
-                const vk::ImageLayout src_l =
-                    (mip == 0u) ? post_scene_layout : vk::ImageLayout::eShaderReadOnlyOptimal;
-                const vk::Extent2D src_ext = (mip == 0u) ? post_aa_extent : b_extents[mip - 1u];
-                const vk::Extent2D dst_ext = b_extents[mip];
-
-                const vk::DescriptorImageInfo src_info{
-                    .sampler = VK_NULL_HANDLE,
-                    .imageView = src_v,
-                    .imageLayout = src_l,
-                };
-                const vk::DescriptorImageInfo dst_info{
-                    .sampler = VK_NULL_HANDLE,
-                    .imageView = b_views[mip],
-                    .imageLayout = vk::ImageLayout::eGeneral,
-                };
-                const vk::DescriptorImageInfo op_info{
-                    .sampler = VK_NULL_HANDLE,
-                    .imageView = opaque_v,
-                    .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                };
-                const vk::DescriptorImageInfo raw_hdr_info{
-                    .sampler = VK_NULL_HANDLE,
-                    .imageView = raw_hdr_view,
-                    .imageLayout = raw_hdr_layout,
-                };
-                const std::array<vk::WriteDescriptorSet, 7> bd_writes{{
-                    {.dstBinding = 0,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eSampledImage,
-                     .pImageInfo = &src_info},
-                    {.dstBinding = 1,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eSampler,
-                     .pImageInfo = &samp_info},
-                    {.dstBinding = 2,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eStorageImage,
-                     .pImageInfo = &dst_info},
-                    {.dstBinding = 3,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                     .pBufferInfo = &exp_info},
-                    {.dstBinding = 4,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eSampledImage,
-                     .pImageInfo = &op_info},
-                    {.dstBinding = 5,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eSampledImage,
-                     .pImageInfo = &raw_hdr_info},
-                    {.dstBinding = 6,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                     .pBufferInfo = &hist_info},
-                }};
-                const BloomDownPush bd_pc{
-                    .dst_w = dst_ext.width,
-                    .dst_h = dst_ext.height,
-                    .inv_src_w = 1.0f / float(src_ext.width),
-                    .inv_src_h = 1.0f / float(src_ext.height),
-                    .manual_exposure = manual_exp,
-                    .inv_scene_lum_scale = inv_lum_scale,
-                    .threshold = bloom_thr,
-                    .knee = bloom_knee,
-                    .luma_gamma = bloom_luma_gam,
-                    .remap_factor = bloom_remap,
-                    .flags = ((mip == 0u) ? 1u : 0u) | (auto_exp_on ? 2u : 0u) |
-                             ((mip == 0u && use_opaque_diff) ? 4u : 0u) |
-                             ((mip == 0u && fused_hist) ? 8u : 0u) |
-                             ((mip == 0u && fused_hist &&
-                               (post_aa_extent.width / std::max(dst_ext.width, 1u)) >= 3u)
-                                  ? 16u
-                                  : 0u) |
-                             ((mip == 0u && post_scene_view == raw_hdr_view) ? 32u : 0u),
-                    .min_log_lum = hist_pc.min_log_lum,
-                    .inv_log_lum_range = hist_pc.inv_log_lum_range,
-                    .meter_min_x = hist_pc.meter_min_x,
-                    .meter_min_y = hist_pc.meter_min_y,
-                    .meter_max_x = hist_pc.meter_max_x,
-                    .meter_max_y = hist_pc.meter_max_y,
-                };
-                cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, bd_layout, 0, bd_writes);
-                cmdbuf.pushConstants(bd_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                                     sizeof(BloomDownPush), &bd_pc);
-                cmdbuf.dispatch((dst_ext.width + 15u) / 16u, (dst_ext.height + 15u) / 16u, 1u);
-
-                const vk::ImageMemoryBarrier2 to_sampled{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                                    vk::PipelineStageFlagBits2::eFragmentShader,
-                    .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-                    .oldLayout = vk::ImageLayout::eGeneral,
-                    .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                    .image = bloom_img,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, mip, 1, 0, 1},
-                };
-                if (mip == 0u && fused_hist) {
-                    const vk::MemoryBarrier2 hist_to_ae{
-                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                                         vk::AccessFlagBits2::eShaderWrite,
-                    };
-                    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1,
-                                             .pMemoryBarriers = &hist_to_ae,
-                                             .imageMemoryBarrierCount = 1,
-                                             .pImageMemoryBarriers = &to_sampled});
-                    // Dispatch 1x1x1 Auto-Exposure reduction concurrently with bloom_down mips 1..4!
-                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, ae_pipe);
-                    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, ae_layout, 0,
-                                                ae_writes);
-                    cmdbuf.pushConstants(ae_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                                         sizeof(AutoExpPush), &auto_exp_pc);
-                    cmdbuf.dispatch(1u, 1u, 1u);
-                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, bd_pipe);
-                } else {
-                    cmdbuf.pipelineBarrier2(
-                        {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_sampled});
-                }
-            }
-
-            // Upsample chain: mip 4 -> 3 -> 2 -> 1 -> 0 (9-tap tent progressive combine).
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, bu_pipe);
-            for (int mip = int(kBloomMips) - 2; mip >= 0; --mip) {
-                const u32 umip = u32(mip);
-                const vk::ImageMemoryBarrier2 to_rw{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                                     vk::AccessFlagBits2::eShaderWrite,
-                    .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                    .newLayout = vk::ImageLayout::eGeneral,
-                    .image = bloom_img,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, umip, 1, 0, 1},
-                };
-                cmdbuf.pipelineBarrier2(
-                    {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_rw});
-
-                const vk::Extent2D dst_ext = b_extents[umip];
-                const vk::DescriptorImageInfo lower_info{
-                    .sampler = VK_NULL_HANDLE,
-                    .imageView = b_views[umip + 1u],
-                    .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                };
-                const vk::DescriptorImageInfo dst_info{
-                    .sampler = VK_NULL_HANDLE,
-                    .imageView = b_views[umip],
-                    .imageLayout = vk::ImageLayout::eGeneral,
-                };
-                const std::array<vk::WriteDescriptorSet, 3> bu_writes{{
-                    {.dstBinding = 0,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eSampledImage,
-                     .pImageInfo = &lower_info},
-                    {.dstBinding = 1,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eSampler,
-                     .pImageInfo = &samp_info},
-                    {.dstBinding = 2,
-                     .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eStorageImage,
-                     .pImageInfo = &dst_info},
-                }};
-                const float lower_inv_h = 1.0f / float(std::max(b_extents[umip + 1u].height, 1u));
-                const float rad_y = lower_inv_h * 0.85f * bloom_rad_scale;
-                const float rad_x = rad_y / aspect;
-                const BloomUpPush bu_pc{
-                    .dst_w = dst_ext.width,
-                    .dst_h = dst_ext.height,
-                    .radius_x = rad_x,
-                    .radius_y = rad_y,
-                    .up_weight = bloom_up_w,
-                    .cur_weight = bloom_cur_w,
-                };
-                cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, bu_layout, 0, bu_writes);
-                cmdbuf.pushConstants(bu_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                                     sizeof(BloomUpPush), &bu_pc);
-                cmdbuf.dispatch((dst_ext.width + 15u) / 16u, (dst_ext.height + 15u) / 16u, 1u);
-
-                const vk::ImageMemoryBarrier2 to_sampled{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                                    vk::PipelineStageFlagBits2::eFragmentShader,
-                    .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-                    .oldLayout = vk::ImageLayout::eGeneral,
-                    .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                    .image = bloom_img,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, umip, 1, 0, 1},
-                };
-                if (umip == 0u && fused_hist) {
-                    const vk::MemoryBarrier2 ae_to_tonemap{
-                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                                        vk::PipelineStageFlagBits2::eFragmentShader,
-                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-                    };
-                    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1,
-                                             .pMemoryBarriers = &ae_to_tonemap,
-                                             .imageMemoryBarrierCount = 1,
-                                             .pImageMemoryBarriers = &to_sampled});
-                } else {
-                    cmdbuf.pipelineBarrier2(
-                        {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_sampled});
-                }
-            }
-        }
+        scheduler.Record([record_bloom_autoexp, post_scene_view,
+                          post_scene_layout](vk::CommandBuffer cmdbuf) {
+            record_bloom_autoexp(cmdbuf, post_scene_view, post_scene_layout, false);
         });
     }
 

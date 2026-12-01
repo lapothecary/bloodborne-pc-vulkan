@@ -633,7 +633,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                         col0 && col0.GetDataFmt() == Gcn::DataFormat::Format16_16 &&
                         col0.GetNumberFmt() == Gcn::NumberFormat::Float;
                     if (!is_vsm_target) {
-                        r.FlushVsmBlurCopyBacks();
+                        r.FlushVsmBlurCopyBacks(true);
                     }
                 }
             }
@@ -945,7 +945,13 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                         r.FlushDeferredVsmCopy();
                     }
                     if (r.vsm_blur_batcher->HasPendingCopyBacks()) [[unlikely]] {
-                        r.FlushVsmBlurCopyBacks();
+                        const bool is_vsm_target =
+                            r.cb_descs[0].first &&
+                            r.texture_cache.GetImageUntouched(r.cb_descs[0].first)
+                                    .info.pixel_format == vk::Format::eR16G16Sfloat;
+                        if (!is_vsm_target) {
+                            r.FlushVsmBlurCopyBacks(true);
+                        }
                     }
                 }
                 if (r.upscaler->Enabled() && r.db_desc.first &&
@@ -1517,7 +1523,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                     col0 && col0.GetDataFmt() == Gcn::DataFormat::Format16_16 &&
                     col0.GetNumberFmt() == Gcn::NumberFormat::Float;
                 if (!is_vsm_target) {
-                    r.FlushVsmBlurCopyBacks();
+                    r.FlushVsmBlurCopyBacks(true);
                 }
             }
         }
@@ -2053,7 +2059,13 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 r.FlushDeferredVsmCopy();
             }
             if (r.vsm_blur_batcher->HasPendingCopyBacks()) [[unlikely]] {
-                r.FlushVsmBlurCopyBacks();
+                const bool is_vsm_target =
+                    r.cb_descs[0].first &&
+                    r.texture_cache.GetImageUntouched(r.cb_descs[0].first).info.pixel_format ==
+                        vk::Format::eR16G16Sfloat;
+                if (!is_vsm_target) {
+                    r.FlushVsmBlurCopyBacks(true);
+                }
             }
         }
         if (r.upscaler->Enabled() && r.db_desc.first &&

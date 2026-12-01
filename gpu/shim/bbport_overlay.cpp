@@ -3787,6 +3787,25 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                           BbSettings::IsDlssFrameGen(fg_eff) ? "DLSS" : "FSR3");
         }
         const bool ns_on = bb_native_stream::Enabled();
+        static std::uint64_t last_ac_submits = 0;
+        static std::uint64_t last_ac_busy_ns = 0;
+        static std::uint64_t last_ac_frames = cur_frames;
+        const std::uint64_t cur_ac_submits =
+            BbStats::async_compute_submits.load(std::memory_order_relaxed);
+        const std::uint64_t cur_ac_busy_ns =
+            BbStats::async_compute_busy_ns.load(std::memory_order_relaxed);
+        const std::uint64_t d_ac_sub =
+            cur_ac_submits >= last_ac_submits ? (cur_ac_submits - last_ac_submits) : 0ull;
+        const std::uint64_t d_ac_ns =
+            cur_ac_busy_ns >= last_ac_busy_ns ? (cur_ac_busy_ns - last_ac_busy_ns) : 0ull;
+        const std::uint64_t d_ac_frames =
+            cur_frames >= last_ac_frames ? (cur_frames - last_ac_frames) : 0ull;
+        last_ac_submits = cur_ac_submits;
+        last_ac_busy_ns = cur_ac_busy_ns;
+        last_ac_frames = cur_frames;
+        const double ac_frames = std::max(1.0, double(d_ac_frames));
+        const double ac_busy_ms = (double(d_ac_ns) * 1e-6) / ac_frames;
+        const double ac_sub_pf = double(d_ac_sub) / ac_frames;
         char hud_buf[4096];
         std::snprintf(
             hud_buf, sizeof(hud_buf),
@@ -3799,7 +3818,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             "%s: Total %.2f ms (Avg %.2f) -> [%s %.2f | %s %.2f | %s %.2f | %s %.2f | %s %.2f]\n"
             "%s: Total %.2f ms (Avg %.2f) -> [3a.Buffers %.2f | 3b.Tex+Desc %.2f | 3c.Pass+Draw+Disp %.2f | 3d.Tasks %.2f | %s %.2f]\n"
             "PipeXRay/f: Pkts %.0f (Tasks %.0f, Resolve %.0f / %.2f ms, ResWakes %.0f, B_WaitRes %.2f ms) | FastPSO %.1f%% (full %.0f/f, Sig %.2f Flat %.2f Match %.2f) | A_Cull[Tot %.2f Micro %.2f Vsm %.2f Light %.2f Vel %.2f Vfx %.2f] | B_Sub[Unpack %.2f DrawMisc %.2f (OccSort %.2f DrawEmit %.2f) BindBuf %.2f VtxIdx %.2f BindTex %.2f PipeBind %.2f PrepSt %.2f BeginRP %.2f EmitVtx %.2f DynSt %.2f Kick %.2f Mot %.2f]\n"
-            "GPU Render Passes: TotalBusy %.2f ms (Avg %.2f) | MidBubble %.2f ms (Avg %.2f) | InterWait %.2f ms (Avg %.2f) | PresentSync %.2f ms (Avg %.2f)\n"
+            "GPU Render Passes: TotalBusy %.2f ms (Avg %.2f) | MidBubble %.2f ms (Avg %.2f) | InterWait %.2f ms (Avg %.2f) | PresentSync %.2f ms (Avg %.2f) | AsyncComp %.2f ms (Sub %.1f/f, VSM %llu, Bloom %llu)\n"
             "  1.Shadow %.2f ms (1a.CSM/Spot %.2f | 1b.VSM/PCF %.2f) | 2.GBuf %.2f ms (2a.World/Chr %.2f | 2b.Foliage %.2f)\n"
             "  3.SSAO %.2f ms (3a.RawGen %.2f | 3b.Blur/Up %.3f) | 4.DefPBR %.2f ms (4a.Sun/IBL/Local %.2f | 4b.Sky/Fog/Shafts %.2f | 4c.SSGI %.2f)\n"
             "  5.SSR %.2f ms (5a.Raymarch %.2f | 5b.HiZ/Mips %.2f) | 6.FwdAlpha %.2f ms (6a.Hair/Blood/Water %.2f | 6b.Particles/VFX %.2f)\n"
@@ -3860,6 +3879,9 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             h.hw_gpu_busy_ms, h.avg_hw_gpu_busy_ms, h.hw_gpu_gap_ms, h.avg_hw_gpu_gap_ms,
             h.hw_gpu_inter_gap_ms, h.avg_hw_gpu_inter_gap_ms,
             gpu_wait_now_ms, h.avg_gpu_wait_ms,
+            ac_busy_ms, ac_sub_pf,
+            static_cast<unsigned long long>(BbStats::async_compute_vsm_waves.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(BbStats::async_compute_bloom_waves.load(std::memory_order_relaxed)),
             h.hw_gpu_cat_ms[0], h.hw_gpu_subcat_ms[BbStats::GpuSub_Shadow_CascadeAtlas], h.hw_gpu_subcat_ms[BbStats::GpuSub_Shadow_VsmAndPcf],
             h.hw_gpu_cat_ms[1], h.hw_gpu_subcat_ms[BbStats::GpuSub_GBuf_WorldAndChr], h.hw_gpu_subcat_ms[BbStats::GpuSub_GBuf_FoliageAndCloth],
             h.hw_gpu_cat_ms[2], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ssao_GenReproj], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ssao_BilateralBlur],

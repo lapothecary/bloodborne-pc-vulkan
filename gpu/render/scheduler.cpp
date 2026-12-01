@@ -1136,13 +1136,6 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 }
 
 void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info) {
-    // A prepared frame is first read by the present blit (Transfer), and diagnostic
-    // dumps also read it before ColorAttachmentOutput. Waiting only at color output
-    // lets those reads race the encode that produces the frame. All submission waits
-    // cover their earliest consumers, regardless of their index in SubmitInfo.
-    static constexpr std::array<vk::PipelineStageFlags, SubmitInfo::MaxSemaphores> wait_stages{
-        vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands,
-        vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands};
     const vk::TimelineSemaphoreSubmitInfo timeline{
         .waitSemaphoreValueCount = info.num_wait_semas,
         .pWaitSemaphoreValues = info.wait_ticks.data(),
@@ -1165,7 +1158,7 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
         .pNext = submit_pnext,
         .waitSemaphoreCount = info.num_wait_semas,
         .pWaitSemaphores = info.wait_semas.data(),
-        .pWaitDstStageMask = wait_stages.data(),
+        .pWaitDstStageMask = info.wait_stages.data(),
         .commandBufferCount = u32(cmdbufs.size()),
         .pCommandBuffers = cmdbufs.data(),
         .signalSemaphoreCount = info.num_signal_semas,
@@ -1179,6 +1172,9 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
         Breadcrumbs::ReportDeviceLost("submit");
     }
     Check<"submit commands">(result);
+    for (auto& operation : info.after_submit) {
+        operation();
+    }
     recorded_segments.fetch_add(cmdbufs.size(), std::memory_order_relaxed);
     recorded_submissions.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1198,6 +1194,11 @@ void Scheduler::OpenSubmissionProfile() {
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     ProducerScope producer{*this, "SubmitExecution"};
+    for (u32 i = 0; i < num_next_submit_waits; ++i) {
+        info.AddWait(next_submit_waits[i].semaphore, next_submit_waits[i].tick,
+                     next_submit_waits[i].stage);
+    }
+    num_next_submit_waits = 0;
     if (async_submit) {
         SubmitAsync(info);
         return;

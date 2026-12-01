@@ -348,30 +348,49 @@ void Instance::CreateDevice() {
     ext.shader_clock = enable(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     subgroup_clock = query.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderSubgroupClock;
 
-    // Queues: the first graphics family; a compute family without graphics for readbacks.
+    // Queues: the first graphics family; a compute family without graphics for readbacks
+    // and dedicated hardware Async Compute overlap (queue 0 = readback, queue 1 = async compute
+    // when queueCount >= 2; shared via mutex when the compute family exposes only 1 queue).
     const auto families = physical_device.getQueueFamilyProperties();
     const auto graphics = std::ranges::find_if(families, [](const auto& family) {
         return bool(family.queueFlags & vk::QueueFlagBits::eGraphics);
     });
     ASSERT_MSG(graphics != families.end(), "the GPU has no graphics queue");
     graphics_family = u32(graphics - families.begin());
-    static constexpr float priority = 1.0f;
+    static constexpr std::array<float, 2> queue_priorities{1.0f, 1.0f};
     std::vector<vk::DeviceQueueCreateInfo> queues{{
         .queueFamilyIndex = graphics_family,
         .queueCount = 1,
-        .pQueuePriorities = &priority,
+        .pQueuePriorities = queue_priorities.data(),
     }};
-    if (const char* env = std::getenv("BB_READBACK_QUEUE"); !env || env[0] != '0') {
+    const bool want_readback = [] {
+        const char* env = std::getenv("BB_READBACK_QUEUE");
+        return !env || env[0] != '0';
+    }();
+    const bool want_async_compute = [] {
+        const char* env = std::getenv("BB_ASYNC_COMPUTE");
+        return !env || env[0] != '0';
+    }();
+    u32 compute_queues_created = 0;
+    if (want_readback || want_async_compute) {
         const auto compute = std::ranges::find_if(families, [](const auto& family) {
             return !(family.queueFlags & vk::QueueFlagBits::eGraphics) &&
                    (family.queueFlags & vk::QueueFlagBits::eCompute) && family.queueCount > 0;
         });
         if (compute != families.end()) {
-            readback_family = u32(compute - families.begin());
+            const u32 comp_family = u32(compute - families.begin());
+            const u32 wanted = (want_readback ? 1u : 0u) + (want_async_compute ? 1u : 0u);
+            compute_queues_created = std::min<u32>(wanted, compute->queueCount);
+            if (want_readback) {
+                readback_family = comp_family;
+            }
+            if (want_async_compute) {
+                async_compute_family = comp_family;
+            }
             queues.push_back({
-                .queueFamilyIndex = readback_family,
-                .queueCount = 1,
-                .pQueuePriorities = &priority,
+                .queueFamilyIndex = comp_family,
+                .queueCount = compute_queues_created,
+                .pQueuePriorities = queue_priorities.data(),
             });
         }
     }
@@ -649,6 +668,15 @@ void Instance::CreateDevice() {
     if (readback_family != NoFamily) {
         readback_queue = device->getQueue(readback_family, 0);
         LOG_INFO(Render_Vulkan, "Readback queue: family {}", readback_family);
+    }
+    if (async_compute_family != NoFamily) {
+        const bool dedicated_second = (readback_family != NoFamily && compute_queues_created >= 2u);
+        const u32 queue_idx = dedicated_second ? 1u : 0u;
+        async_compute_queue = device->getQueue(async_compute_family, queue_idx);
+        async_compute_shared_with_readback = (readback_family != NoFamily && !dedicated_second);
+        std::printf("Async compute queue: family %u queue %u (%s, BB_ASYNC_COMPUTE=0 to disable)\n",
+                    async_compute_family, queue_idx,
+                    async_compute_shared_with_readback ? "shared-mutex" : "dedicated");
     }
 }
 

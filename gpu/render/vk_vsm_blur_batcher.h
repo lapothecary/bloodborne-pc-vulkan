@@ -26,6 +26,7 @@ class TextureCache;
 
 namespace Vulkan {
 
+class AsyncComputeQueue;
 class Instance;
 class Runtime;
 class Scheduler;
@@ -50,13 +51,15 @@ public:
     };
 
     VsmBlurBatcher(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
-                   VideoCore::TextureCache& texture_cache);
+                   VideoCore::TextureCache& texture_cache,
+                   AsyncComputeQueue* async_compute = nullptr);
     ~VsmBlurBatcher();
 
     VsmBlurBatcher(const VsmBlurBatcher&) = delete;
     VsmBlurBatcher& operator=(const VsmBlurBatcher&) = delete;
 
     [[nodiscard]] static bool Enabled() noexcept;
+    [[nodiscard]] static bool AsyncEnabled() noexcept;
     [[nodiscard]] static constexpr bool IsSupportedDim(u32 dim) noexcept {
         return dim == 32u || dim == 64u || dim == 128u || dim == 256u;
     }
@@ -79,8 +82,12 @@ public:
     [[nodiscard]] bool HasPendingCopyBacks() const noexcept {
         return !pending_blurs.empty();
     }
+    [[nodiscard]] bool HasInFlightAsync() const noexcept {
+        return in_flight_async_tick != 0u;
+    }
     [[nodiscard]] bool ConflictsWithCopyBack(VideoCore::ImageId id, u32 mip,
                                              u32 layer) const noexcept;
+    [[nodiscard]] bool ConflictsWithImage(VideoCore::ImageId id) const noexcept;
 
     /// Consumes `deferred_copy` and queues the face's 13-tap Gaussian blur for the single-wave
     /// Compute flush. `ssbo1_immutable` / `ssbo2_immutable` indicate whether each buffer already
@@ -94,9 +101,26 @@ public:
                                                  bool ssbo2_immutable);
 
     /// Executes ALL queued VSM blurs in ONE concurrent Compute wave + ONE grouped copy-back.
-    void FlushCopyBacks();
+    /// When `allow_async` is true and AsyncComputeQueue is available, offloads the compute wave +
+    /// copy-back onto the dedicated compute-only queue so it overlaps `2. G-Buffer + 3. SSAO`.
+    void FlushCopyBacks(bool allow_async = false);
+
+    /// Acquires any in-flight async VSM cubemap faces back onto the Graphics queue (flushing the
+    /// preceding overlapped G-Buffer submission first, then queuing timeline wait + QFOT acquire).
+    void AcquireAsyncOnGraphics();
 
 private:
+    struct InFlightFace {
+        VideoCore::ImageId face_id{};
+        vk::Image vk_image{};
+        vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor;
+        u32 mip = 0;
+        u32 host_mip = 0;
+        u32 layer = 0;
+    };
+
+    static void OnRuntimeImageTransit(void* ctx, VideoCore::Image* image);
+    void FlushCopyBacksAsync();
     struct PendingBlur {
         VideoCore::ImageId face_id{};
         u32 mip = 0;
@@ -127,12 +151,14 @@ private:
     Scheduler& scheduler;
     Runtime& runtime;
     VideoCore::TextureCache& texture_cache;
+    AsyncComputeQueue* async_compute = nullptr;
 
     bool pipelines_ready = false;
     bool scratch_ready = false;
     bool params_ready = false;
     bool used_params_this_wave = false;
     bool logged_first_use = false;
+    bool logged_first_async = false;
 
     vk::UniqueSampler linear_clamp_sampler;
 
@@ -148,6 +174,10 @@ private:
 
     DeferredCopy deferred_copy{};
     boost::container::small_vector<PendingBlur, kMaxScratchSlices> pending_blurs;
+
+    u64 in_flight_async_tick = 0;
+    boost::container::small_vector<InFlightFace, kMaxScratchSlices> in_flight_faces;
+    boost::container::small_vector<vk::Image, 8> in_flight_vk_images;
 };
 
 } // namespace Vulkan

@@ -493,4 +493,25 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     whole = target;
 }
 
+Image::State Image::GetSubresourceState(u32 mip, u32 layer) const noexcept {
+    const auto& parts = backing->subresource_states;
+    if (parts.empty()) {
+        return backing->state;
+    }
+    const u32 idx = mip * info.resources.layers + layer;
+    return idx < parts.size() ? parts[idx] : backing->state;
+}
+
+void Image::SetSubresourceState(u32 mip, u32 layer, const State& st) {
+    auto& parts = backing->subresource_states;
+    if (parts.empty()) {
+        parts.assign(info.resources.levels * info.resources.layers, backing->state);
+    }
+    const u32 idx = mip * info.resources.layers + layer;
+    if (idx < parts.size()) {
+        parts[idx] = st;
+    }
+    backing->settled = false;
+}
+
 } // namespace VideoCore

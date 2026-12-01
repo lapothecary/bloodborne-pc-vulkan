@@ -160,6 +160,14 @@ public:
         }
     }
 
+    /// Sprint 1: Optional fast-path hook invoked by `Transit()` ONLY while an AsyncComputeQueue
+    /// wave holds exclusive ownership of one or more images (null in steady state = 0 overhead).
+    using AsyncImageAcquireHook = void (*)(void*, VideoCore::Image*);
+    void SetAsyncImageAcquireHook(AsyncImageAcquireHook hook, void* context) noexcept {
+        async_acquire_hook = hook;
+        async_acquire_context = context;
+    }
+
 private:
     /// Records the copies between two images in transfer layouts (after their transitions).
     void CopyImageRegions(VideoCore::Image* src, VideoCore::Image* dst,
@@ -173,6 +181,8 @@ private:
 
     void (*image_access_hook)(void*) = nullptr;
     void* image_access_context = nullptr;
+    AsyncImageAcquireHook async_acquire_hook = nullptr;
+    void* async_acquire_context = nullptr;
     const Instance& instance;
     Scheduler& scheduler;
     std::unique_ptr<VideoCore::ImageBlitter> blitter;

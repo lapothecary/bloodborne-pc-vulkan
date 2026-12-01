@@ -291,6 +291,9 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       std::optional<VideoCore::SubresourceRange> range,
                       std::source_location caller) {
     BeforeImageAccess();
+    if (async_acquire_hook) [[unlikely]] {
+        async_acquire_hook(async_acquire_context, image);
+    }
     if (scene_targets) {
         scene_targets->NativeAccess(*image, dst_access, caller);
     }

@@ -219,6 +219,10 @@ struct Image {
 
         bool operator==(const State&) const = default;
     };
+    /// Reads the tracked layout/stage/access of `(mip, layer)` without mutating state.
+    [[nodiscard]] State GetSubresourceState(u32 mip, u32 layer) const noexcept;
+    /// Updates the tracked layout/stage/access of `(mip, layer)` after an explicit QFOT barrier.
+    void SetSubresourceState(u32 mip, u32 layer, const State& st);
     struct BackingImage {
         HostImage image;
         State state;

@@ -176,10 +176,19 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         .usage = AllFlags,
         .sharingMode = vk::SharingMode::eExclusive,
     };
-    // Arenas are read by the readback queue too.
-    const std::array<u32, 2> families = {instance.GetGraphicsQueueFamilyIndex(),
-                                         instance.GetReadbackQueueFamilyIndex()};
-    if (type == MemoryType::Sparse && instance.GetReadbackQueue()) {
+    // Arenas are read by the readback queue, and Stream/DeviceLocal/Sparse buffers are read by
+    // the dedicated Async Compute queue (buffers carry no DCC/tile compression on any GPU).
+    const u32 comp_family = instance.GetAsyncComputeQueueFamilyIndex() != Vulkan::Instance::NoFamily
+                                ? instance.GetAsyncComputeQueueFamilyIndex()
+                                : instance.GetReadbackQueueFamilyIndex();
+    const std::array<u32, 2> families = {instance.GetGraphicsQueueFamilyIndex(), comp_family};
+    const bool share_with_compute =
+        comp_family != Vulkan::Instance::NoFamily && comp_family != families[0] &&
+        ((type == MemoryType::Sparse && instance.GetReadbackQueue()) ||
+         (instance.GetAsyncComputeQueue() &&
+          (type == MemoryType::Sparse || type == MemoryType::Stream ||
+           type == MemoryType::DeviceLocal)));
+    if (share_with_compute) {
         create_info.sharingMode = vk::SharingMode::eConcurrent;
         create_info.queueFamilyIndexCount = u32(families.size());
         create_info.pQueueFamilyIndices = families.data();

@@ -115,7 +115,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (288)
+## Tuning (295)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -124,8 +124,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ADB` | path of adb for BB_APP0_ADB (default: adb) |
 | `BB_ANTI_LAG` | =1: AMD Anti-Lag 2 through Mesa's layer (measured ~0 gain, #289) |
 | `BB_APP0_ADB` | =serial: the game's files fetched from a phone over adb on first open |
+| `BB_ASYNC_COMPUTE` | =0: disable dedicated hardware Async Compute Queue overlap (default 1 when a compute-only queue family exists) |
 | `BB_ASYNC_PIPELINE_THREADS` | =N: threads compiling pipelines in the background |
+| `BB_ASYNC_POSTFX_BLOOM` | =0: disable Async Compute Bloom + Auto-Exposure overlap behind MotionBlur + DoF (default 1) |
 | `BB_ASYNC_SUBMIT` | =0: the presenter submits the frame itself instead of a submit thread |
+| `BB_ASYNC_VSM_BLUR` | =0: disable Async Compute VSM cubemap blur overlap behind G-Buffer (default 1) |
 | `BB_AUDIO` | =none: no audio device (headless runs) |
 | `BB_AUDIO_GAIN` | =f: master audio gain multiplier 0..8 (default 1.0) |
 | `BB_AUTO_NOHIZ` | =0 (run.sh): no automatic RADV_DEBUG=nohiz on the GPUs that need it |
@@ -162,10 +165,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_COPY_SKIP_SAME` | =0: off (default on): of the game's copy shader calls only the copies that change their destinations run (checked on thread bb:CopyFilter) |
 | `BB_COPY_THREADS` | =N (0-16): threads for large guest memory copies |
 | `BB_CORE_RESERVE` | =0 / 1: keep the game's threads off a reserved core (Linux, SMT CPUs with 6+ cores) |
-| `BB_CSM_CADENCE` | =0 / 1 / 2 / 3: far directional CSM Cascade 2 & 3 temporal cadence (0 off, 1 adaptive default, 2 2-phase, 3 4-phase) |
-| `BB_CSM_SLOPE_BIAS` | =float (default 4.0, 0: raw gparam 0.005): minimum slope-scaled depth bias floor for CSM shadow atlas passes |
-| `BB_CSM_CONST_BIAS` | =float (default 100.0): minimum constant depth bias floor (D32_SFLOAT ULPs) for CSM shadow atlas passes |
 | `BB_CSM_BIAS_CLAMP` | =float (default 0.01): depth bias clamp for CSM shadow atlas passes |
+| `BB_CSM_CADENCE` | =0 / 1 / 2 / 3: far directional CSM Cascade 2 & 3 temporal cadence (0 off, 1 adaptive default, 2 2-phase, 3 4-phase) |
+| `BB_CSM_CONST_BIAS` | =float (default 100.0): minimum constant depth bias floor (D32_SFLOAT ULPs) for CSM shadow atlas passes |
+| `BB_CSM_SLOPE_BIAS` | =float (default 4.0, 0: raw gparam 0.005): minimum slope-scaled depth bias floor for CSM shadow atlas passes |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
@@ -178,7 +181,6 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DISABLE_HTTPS` | =1: the game's HTTPS requests go out as plain HTTP (online) |
 | `BB_DRAW_BUNDLE` | =1 / 0: opt-in fuse per-draw DirectVk state + draw packets into Op::DrawBundle (default 0) |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
-| `BB_UNIFIED_PIPE` | =1 / 0: Unified 2-pipeline Native Vulkan mode (eliminates Stage A/B split, DrawPipe & Resolve0; auto when BB_DRAW_PIPE=0) |
 | `BB_FAST_LOAD` | =0 / 1: host SIMD zlib .dcx decompression, 500 Hz loading-screen pacer, P-core loader affinity, and async save fsync (default 1) |
 | `BB_FAST_WRITER_FAULTS` | =1: fast path for guest write faults (off: a device loss on a GTX 1050) |
 | `BB_FAULT_WINDOW` | =KiB: window unprotected around a guest write fault (default 256) |
@@ -387,6 +389,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_UFFD` | =0 / 1: Linux userfaultfd write tracking |
 | `BB_UI_UPSCALE_CACHE_MB` | =N (16-1024): byte cap for GPU-upscaled UI texture cache (default 64 low-VRAM / 256 normal) |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
+| `BB_UNIFIED_PIPE` | =1 / 0: Unified 2-pipeline Native Vulkan mode (eliminates Stage A/B split, DrawPipe & Resolve0; auto when BB_DRAW_PIPE=0) |
 | `BB_VBAO_BLUR` | =N (default 2, 0: raw): VBAO denoise taps per side |
 | `BB_VBAO_BLUR_DEPTH` | =f (default 0.05): relative depth difference that stops the VBAO blur |
 | `BB_VBAO_BLUR_NORMAL` | =f (default 8, 0 ignores normals): how sharply the VBAO blur stops at normal changes |
@@ -414,7 +417,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_WINDOW_POLL_DELAY` | =1: fall back to legacy 2 ms SDL_Delay window polling instead of event-driven SDL_WaitEventTimeout (default 0) |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (315)
+## Diagnostics (316)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -605,7 +608,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_NATIVE_SHADER_MIN` | =0..118: lower index bound for native SPIR-V shader bisection |
 | `BB_NATIVE_SHADER_SKIP_MAX` | =0..118: upper index bound to skip in native SPIR-V shader registry |
 | `BB_NATIVE_SHADER_SKIP_MIN` | =0..118: lower index bound to skip in native SPIR-V shader registry |
-| `BB_NATIVE_STREAM_MASK` | =0xFF: Stage 5 NativeStream sub-feature bitmask (`0x01` BeginRP, `0x02` SrvFast, `0x04` SmpFast, `0x08` DynDelta, `0x10` BatchOvr, `0x20` ReuseVB, `0x40` RawPm4Intern, `0x80` SteadyPassMemo; default `0xFF`) |
+| `BB_NATIVE_STREAM_MASK` | =0xFF: Stage 5 NativeStream sub-feature bitmask (0x01 BeginRP, 0x02 SrvFast, 0x04 SmpFast, 0x08 DynDelta, 0x10 BatchOvr, 0x20 ReuseVB, 0x40 RawPm4Intern, 0x80 SteadyPassMemo; default 0xFF) |
 | `BB_NATIVE_STREAM_SHADOW` | =1: Stage 5 shadow parity & specSkip verification audit (default 0) |
 | `BB_NATIVE_VK_MASK` | =hex: Native Vulkan resource bitmask (bit 0 = N1 buffers, bit 1 = N2 textures) |
 | `BB_NGX_LOG` | =1 / 2: NVIDIA NGX log into the port's (2: verbose) |

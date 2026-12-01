@@ -77,6 +77,9 @@ struct SubmitInfo {
     static constexpr u32 MaxSemaphores = 4;
     std::array<vk::Semaphore, MaxSemaphores> wait_semas{};
     std::array<u64, MaxSemaphores> wait_ticks{};
+    std::array<vk::PipelineStageFlags, MaxSemaphores> wait_stages{
+        vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands,
+        vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands};
     std::array<vk::Semaphore, MaxSemaphores> signal_semas{};
     std::array<u64, MaxSemaphores> signal_ticks{};
     vk::Fence fence{};
@@ -86,12 +89,26 @@ struct SubmitInfo {
     /// Queue operations that go out right before the submission, in queue order (sparse
     /// binds): with BB_ASYNC_SUBMIT the submission itself goes out later, on a recording thread.
     std::vector<std::function<void()>> before_submit;
+    /// Queue operations that go out immediately AFTER the graphics vkQueueSubmit succeeds, on the
+    /// same submitting thread (used by AsyncComputeQueue to submit dependent compute work right
+    /// after its graphics timeline signal enters the driver).
+    std::vector<std::function<void()>> after_submit;
 
-    /// `tick` of a timeline semaphore (1 for a binary one).
-    void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
+    /// `tick` of a timeline semaphore (1 for a binary one). Merges duplicate timeline semaphores
+    /// to max(tick) and union(stage) so multiple async-compute waits never overflow MaxSemaphores.
+    void AddWait(vk::Semaphore semaphore, u64 tick = 1,
+                 vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
+        for (u32 i = 0; i < num_wait_semas; ++i) {
+            if (wait_semas[i] == semaphore) {
+                wait_ticks[i] = std::max(wait_ticks[i], tick);
+                wait_stages[i] |= stage;
+                return;
+            }
+        }
         ASSERT(num_wait_semas < MaxSemaphores);
         wait_semas[num_wait_semas] = semaphore;
-        wait_ticks[num_wait_semas++] = tick;
+        wait_ticks[num_wait_semas] = tick;
+        wait_stages[num_wait_semas++] = stage;
     }
     void AddSignal(vk::Semaphore semaphore, u64 tick = 1) {
         ASSERT(num_signal_semas < MaxSemaphores);
@@ -115,6 +132,21 @@ public:
     /// signals); the next commands belong to the next tick.
     void Flush(SubmitInfo& info);
     void Flush();
+
+    /// Attaches a timeline semaphore wait to the *current* (next-to-be-flushed) graphics
+    /// submission. Used when Graphics acquires an image/buffer produced by AsyncComputeQueue.
+    void AddNextSubmitWait(vk::Semaphore semaphore, u64 tick,
+                           vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
+        for (u32 i = 0; i < num_next_submit_waits; ++i) {
+            if (next_submit_waits[i].semaphore == semaphore) {
+                next_submit_waits[i].tick = std::max(next_submit_waits[i].tick, tick);
+                next_submit_waits[i].stage |= stage;
+                return;
+            }
+        }
+        ASSERT(num_next_submit_waits < SubmitInfo::MaxSemaphores);
+        next_submit_waits[num_next_submit_waits++] = {semaphore, tick, stage};
+    }
 
     /// Submits and waits until the GPU has run it.
     void Finish();
@@ -769,6 +801,13 @@ private:
     u32 active_reorder_bucket = kNoReorderBucket;
     bool reorder_has_draws = false;
     SubmitFunc on_submit{};
+    struct PendingSubmitWait {
+        vk::Semaphore semaphore{};
+        u64 tick = 0;
+        vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
+    };
+    std::array<PendingSubmitWait, SubmitInfo::MaxSemaphores> next_submit_waits{};
+    u32 num_next_submit_waits = 0;
     EndRenderingFunc on_end_rendering = nullptr;
     void* on_end_rendering_ctx = nullptr;
     bool has_end_rendering_work = false;

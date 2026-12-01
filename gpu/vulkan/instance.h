@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -77,6 +78,20 @@ public:
     }
     u32 GetReadbackQueueFamilyIndex() const {
         return readback_family;
+    }
+    /// Dedicated compute-only queue (queue index 1 when queueCount >= 2, else shared with readback
+    /// under GetSharedComputeQueueMutex()) for overlapping compute passes behind graphics passes.
+    vk::Queue GetAsyncComputeQueue() const noexcept {
+        return async_compute_queue;
+    }
+    u32 GetAsyncComputeQueueFamilyIndex() const noexcept {
+        return async_compute_family;
+    }
+    bool IsAsyncComputeSharedWithReadback() const noexcept {
+        return async_compute_shared_with_readback;
+    }
+    std::mutex& GetSharedComputeQueueMutex() const noexcept {
+        return shared_compute_queue_mutex;
     }
 
     // Identity.
@@ -425,8 +440,12 @@ private:
     mutable std::atomic<u32> active_world_bc_pool{0};
     vk::Queue graphics_queue;
     vk::Queue readback_queue;
+    vk::Queue async_compute_queue;
     u32 graphics_family = 0;
     u32 readback_family = NoFamily;
+    u32 async_compute_family = NoFamily;
+    bool async_compute_shared_with_readback = false;
+    mutable std::mutex shared_compute_queue_mutex;
 
     vk::PhysicalDeviceProperties properties;
     vk::PhysicalDeviceMemoryProperties memory_properties;

@@ -1287,6 +1287,14 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     output_image = VideoCore::HostImage(device, allocator);
+    const u32 ac_family = instance.GetAsyncComputeQueueFamilyIndex();
+    const bool share_output_async = instance.GetAsyncComputeQueue() &&
+                                    ac_family != Instance::NoFamily &&
+                                    ac_family != instance.GetGraphicsQueueFamilyIndex();
+    const std::array<u32, 2> output_families{
+        instance.GetGraphicsQueueFamilyIndex(),
+        share_output_async ? ac_family : instance.GetGraphicsQueueFamilyIndex(),
+    };
     output_image.Create(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D,
         .format = vk::Format::eR16G16B16A16Sfloat,
@@ -1297,6 +1305,10 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         .tiling = vk::ImageTiling::eOptimal,
         .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
                  vk::ImageUsageFlagBits::eTransferSrc,
+        .sharingMode = share_output_async ? vk::SharingMode::eConcurrent
+                                          : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = share_output_async ? 2u : 0u,
+        .pQueueFamilyIndices = share_output_async ? output_families.data() : nullptr,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     output_view = Check(device.createImageViewUnique({

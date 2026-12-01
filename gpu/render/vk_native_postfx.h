@@ -18,6 +18,7 @@ class TextureCache;
 
 namespace Vulkan {
 
+class AsyncComputeQueue;
 class Instance;
 class Runtime;
 class Scheduler;
@@ -27,11 +28,13 @@ class NativePostFx {
 public:
     NativePostFx(const Instance& instance, Scheduler& scheduler,
                  VideoCore::TextureCache& texture_cache, VideoCore::BufferCache& buffer_cache,
-                 Runtime& runtime);
+                 Runtime& runtime, AsyncComputeQueue* async_compute = nullptr);
     ~NativePostFx();
 
     NativePostFx(const NativePostFx&) = delete;
     NativePostFx& operator=(const NativePostFx&) = delete;
+
+    [[nodiscard]] static bool AsyncBloomEnabled() noexcept;
 
     /// Runs the native Vulkan post-process pipeline for a single frame (returns true if rendered).
     bool Execute(const BbCp::DirectVk::NativePostProcessArgs& args, TemporalUpscaler* upscaler);
@@ -74,10 +77,12 @@ private:
     VideoCore::TextureCache& texture_cache;
     VideoCore::BufferCache& buffer_cache;
     Runtime& runtime;
+    AsyncComputeQueue* async_compute = nullptr;
 
     bool initialized = false;
     bool init_failed = false;
     bool gpu_state_cleared = false;
+    bool logged_async_bloom = false;
 
     vk::UniqueSampler linear_sampler;
     VideoCore::HostImage dummy_lut3d;

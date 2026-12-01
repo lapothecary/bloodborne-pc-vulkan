@@ -2718,14 +2718,21 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                 const bool is_benign_meta_task =
                     task == &BbCp::Tasks::DirectVkCopyBatchTask ||
                     task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
-                    task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask;
+                    task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask ||
+                    task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
+                    task == &BbCp::Tasks::EventWriteEopTask ||
+                    task == &BbCp::Tasks::EventWriteEosTask ||
+                    task == &BbCp::Tasks::WriteDataTask ||
+                    task == &BbCp::Tasks::DirectVkFillTask ||
+                    task == &BbCp::Tasks::DirectVkOcclusionQueryTask;
                 if (vsm_blur_batcher->HasDeferredCopy() && !is_benign_meta_task) [[unlikely]] {
                     FlushDeferredVsmCopy();
                 }
                 if (vsm_blur_batcher->HasPendingCopyBacks() && !is_benign_meta_task &&
                     task != &BbCp::Tasks::DirectVkCopyTextureRegionTask &&
                     task != &BbCp::Tasks::DirectVkClearColorTask &&
-                    task != &BbCp::Tasks::DirectVkClearDepthStencilTask) [[unlikely]] {
+                    task != &BbCp::Tasks::DirectVkClearDepthStencilTask &&
+                    task != &BbCp::Tasks::DirectVkDecompressDepthTask) [[unlikely]] {
                     FlushVsmBlurCopyBacks();
                 }
             }
@@ -2873,14 +2880,21 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             const bool is_benign_meta_task =
                 task.task == &BbCp::Tasks::DirectVkCopyBatchTask ||
                 task.task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
-                task.task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask;
+                task.task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask ||
+                task.task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
+                task.task == &BbCp::Tasks::EventWriteEopTask ||
+                task.task == &BbCp::Tasks::EventWriteEosTask ||
+                task.task == &BbCp::Tasks::WriteDataTask ||
+                task.task == &BbCp::Tasks::DirectVkFillTask ||
+                task.task == &BbCp::Tasks::DirectVkOcclusionQueryTask;
             if (self.vsm_blur_batcher->HasDeferredCopy() && !is_benign_meta_task) [[unlikely]] {
                 self.FlushDeferredVsmCopy();
             }
             if (self.vsm_blur_batcher->HasPendingCopyBacks() && !is_benign_meta_task &&
                 task.task != &BbCp::Tasks::DirectVkCopyTextureRegionTask &&
                 task.task != &BbCp::Tasks::DirectVkClearColorTask &&
-                task.task != &BbCp::Tasks::DirectVkClearDepthStencilTask) [[unlikely]] {
+                task.task != &BbCp::Tasks::DirectVkClearDepthStencilTask &&
+                task.task != &BbCp::Tasks::DirectVkDecompressDepthTask) [[unlikely]] {
                 self.FlushVsmBlurCopyBacks();
             }
         }

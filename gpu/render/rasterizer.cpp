@@ -12,6 +12,7 @@
 #include "render/vk_light_tile_batch.h"
 #include "render/vk_mt_direct_recorder.h"
 #include "render/vk_vsm_shadow_memo.h"
+#include "render/vk_async_compute.h"
 #include "render/vk_bilateral_blur.h"
 #include "render/vk_ssr_spd.h"
 #include "render/vk_vsm_blur_batcher.h"
@@ -1221,14 +1222,21 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                   *camera_motion, *scene_targets);
     prompts = std::make_unique<ButtonPrompts>(instance, scheduler, buffer_cache);
     texture_cache.SetImageDeletedCallback([this](u64 uid) {
+        if (vsm_blur_batcher && vsm_blur_batcher->HasInFlightAsync()) {
+            vsm_blur_batcher->AcquireAsyncOnGraphics();
+            if (async_compute) {
+                async_compute->WaitIdle(scheduler);
+            }
+        }
         if (prompts) {
             prompts->OnImageDeleted(uid);
         }
     });
+    async_compute = std::make_unique<AsyncComputeQueue>(instance);
     native_postfx = std::make_unique<NativePostFx>(instance, scheduler, texture_cache,
-                                                   buffer_cache, runtime);
+                                                   buffer_cache, runtime, async_compute.get());
     vsm_blur_batcher = std::make_unique<VsmBlurBatcher>(instance, scheduler, runtime,
-                                                        texture_cache);
+                                                        texture_cache, async_compute.get());
     bilateral_blur = std::make_unique<BilateralBlurCompute>(instance, scheduler, runtime,
                                                             texture_cache);
     ssr_spd = std::make_unique<SsrSpdCompute>(instance, scheduler, runtime, texture_cache);
@@ -3738,7 +3746,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const bool is_vsm_target = col0 && col0.GetDataFmt() == Gcn::DataFormat::Format16_16 &&
                                        col0.GetNumberFmt() == Gcn::NumberFormat::Float;
             if (!is_vsm_target) {
-                FlushVsmBlurCopyBacks();
+                FlushVsmBlurCopyBacks(true);
             }
         }
     }
@@ -6149,6 +6157,7 @@ bool Rasterizer::HasPendingWork() {
 
 void Rasterizer::Finish() {
     DrainDrawPipe();
+    FlushVsmBlurCopyBacks(false);
     FlushPendingBufferCopies();
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*this);
@@ -6159,6 +6168,9 @@ void Rasterizer::Finish() {
     direct_buffers.FlushPendingWritebacks();
     PublishSignals();
     scheduler.Finish();
+    if (async_compute) {
+        async_compute->WaitIdle(scheduler);
+    }
     // DrawPipe is drained above (Stage B idle), so publishing any pending ring stamps here lets
     // Stage A / Resolve workers immediately reclaim the entire finished ring on the next Allocate.
     if (constant_ring) {

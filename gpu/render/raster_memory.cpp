@@ -972,9 +972,10 @@ void Rasterizer::DirectClearColorImage(const DirectClearColorArgs& args) {
                           .base = {.level = 0, .layer = 0},
                           .extent = image.info.resources};
             if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks()) {
-                if (slice_layer < 0 ||
-                    vsm_blur_batcher->ConflictsWithCopyBack(image_id, 0u, u32(slice_layer))) {
-                    vsm_blur_batcher->FlushCopyBacks();
+                if ((slice_layer < 0 && vsm_blur_batcher->ConflictsWithImage(image_id)) ||
+                    (slice_layer >= 0 &&
+                     vsm_blur_batcher->ConflictsWithCopyBack(image_id, 0u, u32(slice_layer)))) {
+                    vsm_blur_batcher->FlushCopyBacks(false);
                 }
             }
             if (VideoCore::True(image.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
@@ -1038,9 +1039,15 @@ void Rasterizer::FlushDeferredVsmCopy() {
     FlushPendingTextureRegionCopies();
 }
 
-void Rasterizer::FlushVsmBlurCopyBacks() {
-    if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks()) {
-        vsm_blur_batcher->FlushCopyBacks();
+void Rasterizer::FlushVsmBlurCopyBacks(bool allow_async) {
+    if (!vsm_blur_batcher) {
+        return;
+    }
+    if (vsm_blur_batcher->HasPendingCopyBacks()) {
+        vsm_blur_batcher->FlushCopyBacks(allow_async);
+    }
+    if (!allow_async && vsm_blur_batcher->HasInFlightAsync()) {
+        vsm_blur_batcher->AcquireAsyncOnGraphics();
     }
 }
 
