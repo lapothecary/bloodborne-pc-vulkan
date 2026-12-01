@@ -216,6 +216,7 @@ public:
     /// Called on Stage B on pass-breaking ops (`Task`, `Dispatch`, `Special`, `Drain`).
     void InvalidatePass() noexcept {
         has_dyn_ = false;
+        deferred_dyn_flags_ = 0u;
         last_dyn_cmd_epoch_ = 0u;
         last_vp_cmd_epoch_ = 0u;
         last_unified_dyn_epoch_ = 0u;
@@ -252,6 +253,7 @@ private:
 
     // Cached Stage B dynamic state maintained purely from delta `SetDynamicState` packets.
     bool has_dyn_ = false;
+    u8 deferred_dyn_flags_ = 0u;
     bb_native_stream::SetDynamicStatePayload cur_dyn_{};
     u64 last_dyn_cmd_epoch_ = 0;
     u64 last_vp_cmd_epoch_ = 0;

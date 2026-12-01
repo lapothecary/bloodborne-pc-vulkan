@@ -392,7 +392,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
 
     const GraphicsPipeline* pipeline = nullptr;
     bb_native_stream::SetPipelineStatePayload pipe_pay{};
-    u8 dyn_flags = 0u;
+    u8 dyn_flags = deferred_dyn_flags_;
 
     // Vertex / index state extracted from `SetVertexBuffers`.
     bool has_vb_cmd = false;
@@ -679,7 +679,6 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 ++total_.stream_errors;
                 return false;
             }
-            begin_resources();
             bb_native_stream::BindStageResourcesHeader bh{};
             std::memcpy(&bh, pay, sizeof(bh));
             const u32* p = pay + 1u;
@@ -698,6 +697,60 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 ++total_.stream_errors;
                 return false;
             }
+
+            // Stage-B 3D hardware occlusion culling right at VS `BindStageResources` — BEFORE
+            // touching PS textures, vertex/index resolution, descriptors, or Vulkan draw emission.
+            if (stage->sw_stage == Shader::SwStage::Vertex && (pipe_pay.pad & 4u) != 0u &&
+                vb_indexed && has_vb_cmd && occ_handoff != Rasterizer::kOccNoProbe &&
+                size_dwords >= 6u) {
+                bb_native_stream::CmdHeader tail_hdr{};
+                std::memcpy(&tail_hdr, stream + (size_dwords - 6u), sizeof(tail_hdr));
+                if (tail_hdr.op == static_cast<u8>(bb_native_stream::CmdOp::DrawIndexed) &&
+                    tail_hdr.size_dwords == 6u) {
+                    bb_native_stream::DrawIndexedPayload tail_dp{};
+                    std::memcpy(&tail_dp, stream + (size_dwords - 5u), sizeof(tail_dp));
+                    const auto* vs_cbs_in =
+                        reinterpret_cast<const bb_native_stream::NativeConstBinding*>(
+                            p + num_ud + u32(bh.num_srvs) * 3u + u32(bh.num_samplers));
+                    std::array<Rasterizer::NativeOccCbSlot, Shader::NUM_BUFFERS> occ_cbs{};
+                    u32 occ_cb_count = 0u;
+                    for (u32 i = 0u; i < bh.num_cbs && occ_cb_count < occ_cbs.size(); ++i) {
+                        const auto& cb = vs_cbs_in[i];
+                        if ((cb.flags & (bb_native_stream::kNativeCbFlagSpecialNull |
+                                         bb_native_stream::kNativeCbFlagSpecialBind)) != 0u) {
+                            continue;
+                        }
+                        occ_cbs[occ_cb_count++] = Rasterizer::NativeOccCbSlot{
+                            .gpu_va = cb.gpu_va,
+                            .byte_size = cb.byte_size,
+                            .ring_offset = cb.ring_offset,
+                            .ring_id = cb.ring_id,
+                            .stride16 =
+                                (cb.flags & bb_native_stream::kNativeCbFlagStride16) != 0u,
+                        };
+                    }
+                    u16 probe_entry = Rasterizer::kOccNoProbe;
+                    const bool occluded = r.EvalNativeSceneOcclusion(
+                        pipeline, vb_hdr.index_va, tail_dp.index_count,
+                        std::max<u32>(1u, tail_dp.instance_count),
+                        static_cast<u32>(tail_dp.vertex_offset), tail_dp.first_instance,
+                        r.packet_vsharps, r.packet_vsharps_hash, {occ_cbs.data(), occ_cb_count},
+                        occ_handoff, /*allow_skip=*/!has_begin_pass_cmd, probe_entry);
+                    if (r.packet_vsharps_hash != 0u && vb_hdr.num_vbs > 0u &&
+                        vb_hdr.num_vbs <= r.stage_b_last_vsharps.size()) {
+                        last_vsharps_hash_ = r.packet_vsharps_hash;
+                        last_vsharps_count_ = vb_hdr.num_vbs;
+                    }
+                    if (occluded) {
+                        deferred_dyn_flags_ |= dyn_flags;
+                        r.packet_vsharps = {};
+                        return true;
+                    }
+                    occ_handoff = probe_entry;
+                }
+            }
+
+            begin_resources();
 
             // 1. Inline scalar push user-data dwords (`PushData::ud_regs`).
             if (num_ud != 0u) {
@@ -1149,6 +1202,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 static_cast<Gcn::PrimitiveType>(pipe_pay.prim_type), is_indexed, vb_prim_restart,
                 vb_hdr.prim_restart_idx, depth_valid, stencil_valid, pass_depth_clear,
                 pass_stencil_clear, dyn_flags);
+            deferred_dyn_flags_ = 0u;
 
             const RenderState* active_state = nullptr;
             bool will_begin_now = false;
@@ -1406,7 +1460,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     const bool dyn_fast_skip =
         allow_dyn_delta && !need_begin_pass && !batch_override && has_dyn_ &&
         last_unified_dyn_epoch_ == cur_dyn_epoch && last_unified_rs_id_ == n_rs_id;
-    u8 dyn_flags = 0u;
+    u8 dyn_flags = deferred_dyn_flags_;
     if (!dyn_fast_skip) {
         const auto next_dyn = ExtractNativeDynamicState(regs, n_rs_id);
         if (!allow_dyn_delta || need_begin_pass || !has_dyn_) {
@@ -1476,6 +1530,90 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 r.FlushVsmBlurCopyBacks();
             }
         }
+    }
+
+    // 2b. Unified 2-pipeline 3D hardware occlusion culling BEFORE ConstantRing & DirectTextures.
+    const u32 occ_exp_mrt = gkey.motion_vectors ? 0x7fu : 0x3fu;
+    if (is_indexed && !batch_override && regs.num_indices >= 72u &&
+        active_cb_mask == occ_exp_mrt && occ_handoff != Rasterizer::kOccNoProbe &&
+        ns.vs_slot < num_active_stages &&
+        Rasterizer::IsSafeOpaqueGBufferDrawForOcc(regs, gkey.mrt_mask, occ_exp_mrt)) {
+        const auto& vs_ref = active_stages[ns.vs_slot];
+        const auto& vs_st = *vs_ref.info;
+        const auto& fetch_occ = pipeline->GetFetchShader();
+        boost::container::static_vector<Gcn::Buffer, Shader::NUM_BUFFERS> occ_local_vs;
+        std::span<const Gcn::Buffer> occ_vsharps{};
+        u64 occ_vs_gen = 0u;
+        u64 occ_vs_hash = 0u;
+        if (fetch_occ && fetch_occ->attributes.size() <= occ_local_vs.capacity()) {
+            const auto* fast_vs = r.pipeline_cache.PeekFastVsharps(pipeline, &occ_vs_gen);
+            if (fast_vs && fast_vs->size() == fetch_occ->attributes.size()) {
+                occ_vsharps = {fast_vs->data(), fast_vs->size()};
+            } else {
+                occ_vs_gen = 0u;
+                const auto vs_ud = vs_st.UserData();
+                for (const auto& attrib : fetch_occ->attributes) {
+                    occ_local_vs.push_back(attrib.GetSharpDirect(vs_ud));
+                }
+                occ_vsharps = {occ_local_vs.data(), occ_local_vs.size()};
+            }
+            if (bb_native_stream::SubEnabled(bb_native_stream::kNsBit_ReuseVsharps) &&
+                occ_vs_gen != 0u && occ_vs_gen == last_unified_vsharps_gen_ &&
+                occ_vsharps.size() == last_vsharps_count_) {
+                occ_vs_hash = last_vsharps_hash_;
+            }
+        }
+        std::array<Rasterizer::NativeOccCbSlot, Shader::NUM_BUFFERS> occ_cbs{};
+        u32 occ_cb_count = 0u;
+        const VAddr vs_pgm_base = vs_st.ProgramBase();
+        for (u32 b = 0u; b < vs_st.buffers.size() && occ_cb_count < occ_cbs.size(); ++b) {
+            const auto& bdesc = vs_st.buffers[b];
+            if (bdesc.IsSpecial()) {
+                continue;
+            }
+            const Gcn::Buffer vsharp = bdesc.GetSharpDirect(vs_ref.flat, vs_pgm_base);
+            if (!vsharp.Valid()) {
+                continue;
+            }
+            occ_cbs[occ_cb_count++] = Rasterizer::NativeOccCbSlot{
+                .gpu_va = vsharp.base_address,
+                .byte_size = vsharp.GetSize(),
+                .ring_offset = 0xFFFFFFFFu,
+                .ring_id = 0xFFu,
+                .stride16 = (vsharp.GetStride() == 16u),
+            };
+        }
+        const u32 occ_idx_sz =
+            (regs.index_buffer_type.index_type == Gcn::IndexType::Index16) ? 2u : 4u;
+        const VAddr occ_idx_va =
+            regs.index_base_address.Address<VAddr>() + u64(index_offset) * occ_idx_sz;
+        u32 occ_first_vtx = regs.index_offset;
+        u32 occ_first_inst = 0u;
+        if (fetch_occ) {
+            const auto vs_ud = vs_st.UserData();
+            if (occ_first_vtx == 0u && fetch_occ->vertex_offset_sgpr != -1) {
+                occ_first_vtx = vs_ud[fetch_occ->vertex_offset_sgpr];
+            }
+            if (fetch_occ->instance_offset_sgpr != -1) {
+                occ_first_inst = vs_ud[fetch_occ->instance_offset_sgpr];
+            }
+        }
+        u16 probe_entry = Rasterizer::kOccNoProbe;
+        const bool occluded = r.EvalNativeSceneOcclusion(
+            pipeline, occ_idx_va, regs.num_indices,
+            std::max<u32>(1u, regs.num_instances.NumInstances()), occ_first_vtx, occ_first_inst,
+            occ_vsharps, occ_vs_hash, {occ_cbs.data(), occ_cb_count}, occ_handoff,
+            /*allow_skip=*/!need_begin_pass, probe_entry);
+        if (occ_vs_gen != 0u && occ_vs_hash != 0u && !occ_vsharps.empty()) {
+            last_vsharps_hash_ = occ_vs_hash;
+            last_vsharps_count_ = static_cast<u32>(occ_vsharps.size());
+            last_unified_vsharps_gen_ = occ_vs_gen;
+        }
+        if (occluded) {
+            deferred_dyn_flags_ |= dyn_flags;
+            return true;
+        }
+        occ_handoff = probe_entry;
     }
 
     // 3. Upscaler / UI phase tracking & resource binding setup.
@@ -2162,6 +2300,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     ApplyNativeDynamicState(r, pipeline, n_rs_id, n_ds_id, regs.primitive_type, is_indexed,
                             prim_restart, prim_restart_idx, cur_dvalid, cur_svalid,
                             pass_depth_clear, pass_stencil_clear, dyn_flags);
+    deferred_dyn_flags_ = 0u;
 
     const RenderState* active_state = nullptr;
     bool will_begin_now = false;

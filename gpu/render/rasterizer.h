@@ -996,6 +996,23 @@ private:
     void ResolveIndexBufferDirect(VAddr address, bool index16, u32 num_indices);
     bool TryAllocateSceneOccQuery(u16 occ_handoff, vk::QueryPool& out_pool,
                                   u32& out_slot) noexcept;
+    struct NativeOccCbSlot {
+        VAddr gpu_va = 0;
+        u32 byte_size = 0;
+        u32 ring_offset = 0xFFFFFFFFu;
+        u8 ring_id = 0xFFu;
+        bool stride16 = false;
+    };
+    [[nodiscard]] static bool IsSafeOpaqueGBufferDrawForOcc(const Gcn::Regs& regs, u32 mrt_mask,
+                                                            u32 expected_mrt_mask) noexcept;
+    [[nodiscard]] bool EvalNativeSceneOcclusion(const GraphicsPipeline* pipeline, VAddr index_va,
+                                                u32 num_indices, u32 num_instances,
+                                                u32 first_vertex, u32 first_instance,
+                                                std::span<const Gcn::Buffer> vsharps,
+                                                u64& io_vsharps_hash,
+                                                std::span<const NativeOccCbSlot> vs_cbs,
+                                                u16 occ_handoff, bool allow_skip,
+                                                u16& out_probe_entry) noexcept;
     void EmitIndexBuffer();
 
     void ResetBindings(bool is_compute);

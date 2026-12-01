@@ -2219,6 +2219,303 @@ bool Rasterizer::TryAllocateSceneOccQuery(u16 occ_handoff, vk::QueryPool& out_po
     return true;
 }
 
+bool Rasterizer::IsSafeOpaqueGBufferDrawForOcc(const Gcn::Regs& regs, u32 mrt_mask,
+                                               u32 expected_mrt_mask) noexcept {
+    return SceneOcclusionCuller::IsSafeOpaqueGBufferDraw(regs, mrt_mask, expected_mrt_mask);
+}
+
+bool Rasterizer::EvalNativeSceneOcclusion(const GraphicsPipeline* pipeline, VAddr index_va,
+                                          u32 num_indices, u32 num_instances, u32 first_vertex,
+                                          u32 first_instance,
+                                          std::span<const Gcn::Buffer> vsharps,
+                                          u64& io_vsharps_hash,
+                                          std::span<const NativeOccCbSlot> vs_cbs, u16 occ_handoff,
+                                          bool allow_skip, u16& out_probe_entry) noexcept {
+    out_probe_entry = kOccNoProbe;
+    if (!scene_occlusion_culler || !pipeline || num_indices < SceneOcclusionCuller::kMinCullIndices) {
+        return false;
+    }
+    BB_SECTION(BOccSort);
+    auto& culler = *scene_occlusion_culler;
+    culler.EnsureInit(instance);
+    if (!culler.enabled || !culler.pool ||
+        guest_occlusion_seen.load(std::memory_order_relaxed) ||
+        (occlusion && occlusion->Events() != 0)) {
+        return false;
+    }
+    const u32 gbuf_ord = ++culler.gbuf_draws_in_frame;
+    if (gbuf_ord == 1u) {
+        culler.CollectRetiredSlices(instance.GetDevice(), scheduler);
+    }
+    if (occ_handoff < SceneOcclusionCuller::TotalEntries) {
+        if (!DynCheck::Enabled()) [[likely]] {
+            out_probe_entry = occ_handoff;
+        }
+        return false;
+    }
+    if (occ_handoff != kOccStageBFallback) {
+        return false;
+    }
+
+    VAddr cue_base = 0;
+    VAddr cue_end = 0;
+    VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
+    for (const auto& vb : vsharps) {
+        if (vb.base_address >= cue_base && vb.base_address < cue_end) {
+            return false;
+        }
+    }
+    u64 vtx_buf_hash = io_vsharps_hash;
+    if (vtx_buf_hash == 0u && !vsharps.empty()) {
+        vtx_buf_hash = XXH3_64bits(vsharps.data(), vsharps.size() * sizeof(Gcn::Buffer));
+        io_vsharps_hash = vtx_buf_hash;
+    }
+
+    const u32 frame_tag = culler.cur_frame.load(std::memory_order_relaxed);
+    const auto& vs_stage = pipeline->GetStage(Shader::SwStage::Vertex);
+    const u64 vs_hash = vs_stage.pgm_hash;
+    const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const u64 ps_hash = ps_stage ? ps_stage->pgm_hash : 0ull;
+    const bool is_inst_gbuf_vs = (vs_hash == 0x6a833138ull || vs_hash == 0xecbef4c7ull);
+    bool need_cam = (culler.cam_updated_frame.load(std::memory_order_relaxed) != frame_tag);
+    bool has_model_cb = false;
+    u32 model_base_matrix_idx = 0u;
+    const u8* inst_cb_ptr = nullptr;
+    u32 inst_cb_size = 0u;
+    const u8* palette_ptr = nullptr;
+    u32 palette_size = 0u;
+
+    enum class OccRole : u8 { None = 0, SceneCam, ModelCb, InstCb, Palette };
+    for (const auto& cb : vs_cbs) {
+        if (!need_cam && has_model_cb && palette_ptr) {
+            break;
+        }
+        if (!cb.stride16) {
+            continue;
+        }
+        const u32 cb_size = cb.byte_size;
+        OccRole role = OccRole::None;
+        if (cb_size == 864u) {
+            if (need_cam) {
+                role = OccRole::SceneCam;
+            }
+        } else if (cb_size == 416u && !is_inst_gbuf_vs) {
+            if (!has_model_cb) {
+                role = OccRole::ModelCb;
+            }
+        } else if (is_inst_gbuf_vs && cb_size >= 208u && cb_size <= 32768u &&
+                   (cb_size % 208u) == 0u) {
+            if (!inst_cb_ptr) {
+                role = OccRole::InstCb;
+            }
+        } else if (cb_size >= 48u && cb_size <= 16384u && (cb_size % 48u) == 0u) {
+            if (!palette_ptr) {
+                role = OccRole::Palette;
+            }
+        }
+        if (role == OccRole::None) {
+            continue;
+        }
+        // Prefer cached CPU RAM (`cueHeap`, `AuxCpuRing`, `Immutable`, `CpuMirrorPtr`, mapped
+        // guest RAM) over uncacheable WC `ConstantRing::Data()` (~5 ms/f penalty if hit directly).
+        const u8* cb_ptr = nullptr;
+        if (cb.gpu_va != 0u) {
+            if ((cb.gpu_va >= cue_base && cb.gpu_va + cb_size <= cue_end) ||
+                VideoCore::DirectBuffers::IsTransientAuxCpuRing(cb.gpu_va, cb_size) ||
+                VideoCore::DirectBuffers::IsCpuReadableImmutableRange(cb.gpu_va, cb_size)) {
+                cb_ptr = reinterpret_cast<const u8*>(cb.gpu_va);
+            } else if (const u8* mirror = direct_buffers.TryGetCpuMirrorPtr(cb.gpu_va, cb_size)) {
+                cb_ptr = mirror;
+            } else if (!VideoCore::DirectBuffers::OverlapsNativeOwnedRange(cb.gpu_va, cb_size) &&
+                       !buffer_cache.IsConstRamRange(cb.gpu_va, cb_size) &&
+                       memory->ClampRangeSize(cb.gpu_va, cb_size) == cb_size) {
+                cb_ptr = reinterpret_cast<const u8*>(cb.gpu_va);
+            }
+        }
+        if (!cb_ptr && cb.ring_id != 0xFFu && cb.ring_offset < 0xFFFFFFFEu) {
+            cb_ptr = (cb.ring_id == 0u) ? constant_ring->Data(cb.ring_offset)
+                                        : worker_rings[cb.ring_id - 1u]->Data(cb.ring_offset);
+        }
+        if (!cb_ptr) {
+            continue;
+        }
+        switch (role) {
+        case OccRole::SceneCam:
+            if (reinterpret_cast<const float*>(cb_ptr)[0] == 3000.0f) {
+                culler.UpdateCameraFromSceneConstants(reinterpret_cast<const float*>(cb_ptr),
+                                                      frame_tag);
+                need_cam = false;
+            }
+            break;
+        case OccRole::ModelCb:
+            std::memcpy(&model_base_matrix_idx, cb_ptr + 80, sizeof(u32));
+            has_model_cb = true;
+            break;
+        case OccRole::InstCb:
+            inst_cb_ptr = cb_ptr;
+            inst_cb_size = cb_size;
+            std::memcpy(&model_base_matrix_idx, cb_ptr + 80, sizeof(u32));
+            has_model_cb = true;
+            break;
+        case OccRole::Palette:
+            palette_ptr = cb_ptr;
+            palette_size = cb_size;
+            break;
+        case OccRole::None:
+            break;
+        }
+    }
+
+    if (!palette_ptr || palette_size < 48u) {
+        return false;
+    }
+    bool is_skeleton = false;
+    if (!has_model_cb && palette_size >= 640u) {
+        is_skeleton = true;
+    } else if (has_model_cb && !is_inst_gbuf_vs && model_base_matrix_idx == 0u &&
+               palette_size >= 640u) {
+        is_skeleton = true;
+    }
+    if (is_skeleton && !culler.skel_occ_cull) {
+        return false;
+    }
+
+    const u32 mat_byte_off =
+        (has_model_cb && u64(model_base_matrix_idx) * 48ull + 48ull <= u64(palette_size))
+            ? (model_base_matrix_idx * 48u)
+            : 0u;
+    const u64 off_mix = (u64(first_vertex) * 0x9E3779B97F4A7C15ull) ^
+                        (u64(first_instance) * 0xBF58476D1CE4E5B9ull);
+    const u64 base_mesh_key =
+        index_va ^ (vs_hash * 0x9E3779B97F4A7C15ull) ^ (ps_hash * 0xD6E8FEB86659FD93ull) ^
+        (u64(num_indices) * 0xBF58476D1CE4E5B9ull) ^
+        (u64(num_instances) * 0x94D049BB133111EBull) ^ off_mix ^
+        (vtx_buf_hash * 0xC2B2AE3D27D4EB4Full);
+    const u16 mesh_slot =
+        SceneOcclusionCuller::ComputeMeshFilterSlot(index_va, vs_hash, num_indices);
+
+    bool inserted = false;
+    u16 e_idx = 0xFFFFu;
+    float skel_wx = 0.0f;
+    float skel_wy = 0.0f;
+    float skel_wz = 0.0f;
+    if (is_skeleton) {
+        const float* mf = reinterpret_cast<const float*>(palette_ptr + mat_byte_off);
+        skel_wx = mf[3];
+        skel_wy = mf[7];
+        skel_wz = mf[11];
+        if (std::isfinite(skel_wx) && std::isfinite(skel_wy) && std::isfinite(skel_wz) &&
+            culler.pub_cam_valid.load(std::memory_order_acquire)) {
+            const float cdx = skel_wx - culler.pub_cam_pos[0].load(std::memory_order_relaxed);
+            const float cdy = skel_wy - culler.pub_cam_pos[1].load(std::memory_order_relaxed);
+            const float cdz = skel_wz - culler.pub_cam_pos[2].load(std::memory_order_relaxed);
+            if (cdx * cdx + cdy * cdy + cdz * cdz >= SceneOcclusionCuller::kMinSkelCullDistSq) {
+                u64 skel_key = base_mesh_key ^
+                               (u64(model_base_matrix_idx) * 0x9E3779B97F4A7C15ull) ^
+                               (u64(palette_size) * 0x94D049BB133111EBull);
+                if (skel_key == 0u) {
+                    skel_key = 1u;
+                }
+                culler.stat_gbuf_candidates.fetch_add(1, std::memory_order_relaxed);
+                culler.stat_skel_candidates.fetch_add(1, std::memory_order_relaxed);
+                e_idx = culler.FindOrInsertSkelEntry(skel_key, mesh_slot, skel_wx, skel_wy, skel_wz,
+                                                     frame_tag, inserted);
+            }
+        }
+    } else if ((num_instances <= 1u || is_inst_gbuf_vs) &&
+               !(culler.pub_cam_valid.load(std::memory_order_acquire) &&
+                 SceneOcclusionCuller::IsNearCameraWorldObject(
+                     palette_ptr, palette_size, mat_byte_off, is_inst_gbuf_vs, num_instances,
+                     inst_cb_ptr, inst_cb_size,
+                     culler.pub_cam_pos[0].load(std::memory_order_relaxed),
+                     culler.pub_cam_pos[1].load(std::memory_order_relaxed),
+                     culler.pub_cam_pos[2].load(std::memory_order_relaxed)))) {
+        culler.stat_gbuf_candidates.fetch_add(1, std::memory_order_relaxed);
+        const u32 hash_bytes =
+            std::min<u32>(palette_size - mat_byte_off, is_inst_gbuf_vs ? 384u : 192u);
+        u64 world_palette_hash = XXH3_64bits_withSeed(
+            palette_ptr + mat_byte_off, hash_bytes,
+            (u64(model_base_matrix_idx) * 0x9E3779B97F4A7C15ull) ^ u64(palette_size));
+        if (inst_cb_ptr && inst_cb_size > 0u) {
+            world_palette_hash ^= XXH3_64bits_withSeed(
+                inst_cb_ptr, std::min<u32>(inst_cb_size, 1040u), 0xD6E8FEB86659FD93ull);
+            if (is_inst_gbuf_vs && num_instances > 1u) {
+                const u32 extra_inst = std::min<u32>(num_instances, 4u);
+                for (u32 k = 1u; k < extra_inst; ++k) {
+                    const u32 ioff = k * 208u + 80u;
+                    if (ioff + sizeof(u32) <= inst_cb_size) {
+                        u32 ibone = 0u;
+                        std::memcpy(&ibone, inst_cb_ptr + ioff, sizeof(u32));
+                        if (u64(ibone) * 48ull + 48ull <= u64(palette_size)) {
+                            world_palette_hash ^= XXH3_64bits_withSeed(
+                                palette_ptr + ibone * 48u, 48u, 0x9E3779B97F4A7C15ull * u64(k + 1u));
+                        }
+                    }
+                }
+            }
+        }
+        u64 draw_key = base_mesh_key ^ world_palette_hash;
+        if (draw_key == 0u) {
+            draw_key = 1u;
+        }
+        e_idx = culler.FindOrInsertEntry(draw_key, mesh_slot, frame_tag, inserted);
+    }
+
+    if (e_idx == 0xFFFFu) {
+        return false;
+    }
+    auto& e = culler.entries[e_idx];
+    bool is_dup_in_frame = false;
+    if (!inserted) {
+        const u32 prev_seen = e.last_seen_frame.exchange(frame_tag, std::memory_order_acq_rel);
+        if (prev_seen == frame_tag) {
+            e.multi_occ.store(8u, std::memory_order_relaxed);
+            e.zero_streak.store(0u, std::memory_order_relaxed);
+            e.skip_until_frame.store(0u, std::memory_order_relaxed);
+            culler.SetEntryOccActive(e, false);
+            culler.stat_multi_occ.fetch_add(1, std::memory_order_relaxed);
+            is_dup_in_frame = true;
+        } else {
+            if (is_skeleton) {
+                e.pos_x.store(skel_wx, std::memory_order_relaxed);
+                e.pos_y.store(skel_wy, std::memory_order_relaxed);
+                e.pos_z.store(skel_wz, std::memory_order_relaxed);
+            }
+            if (prev_seen != 0u && static_cast<s32>(frame_tag - prev_seen) > 16) {
+                e.zero_streak.store(0u, std::memory_order_relaxed);
+                e.skip_until_frame.store(0u, std::memory_order_relaxed);
+                e.multi_occ.store(0u, std::memory_order_relaxed);
+                culler.SetEntryOccActive(e, false);
+            } else if (const u8 m = e.multi_occ.load(std::memory_order_relaxed); m > 0u) {
+                e.multi_occ.store(static_cast<u8>(m - 1u), std::memory_order_relaxed);
+            }
+        }
+    }
+    if (!is_dup_in_frame && gbuf_ord > 12u && e.multi_occ.load(std::memory_order_relaxed) == 0u &&
+        !culler.fast_camera_turn.load(std::memory_order_relaxed)) {
+        const u16 zs = e.zero_streak.load(std::memory_order_relaxed);
+        const u8 p_if = e.probe_in_flight.load(std::memory_order_acquire);
+        if (allow_skip && zs >= SceneOcclusionCuller::kMinZeroStreak && p_if == 0u &&
+            frame_tag < e.skip_until_frame.load(std::memory_order_relaxed)) {
+            culler.stat_gbuf_skipped.fetch_add(1, std::memory_order_relaxed);
+            if (is_skeleton) {
+                culler.stat_skel_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (u64 cur = BbStats::draws.load(std::memory_order_relaxed); cur > 0u) {
+                BbStats::draws.compare_exchange_weak(cur, cur - 1u, std::memory_order_relaxed);
+            }
+            return true;
+        }
+        const u32 probe_mask =
+            (is_skeleton || culler.camera_moving.load(std::memory_order_relaxed)) ? 1u : 3u;
+        if (p_if == 0u && !DynCheck::Enabled() &&
+            (zs > 0u || ((frame_tag + u32(e_idx)) & probe_mask) == 0u)) {
+            out_probe_entry = e_idx;
+        }
+    }
+    return false;
+}
+
 void Rasterizer::InvalidateOccCullStageACpuShadow(VAddr addr, u64 size) noexcept {
     if (scene_occlusion_culler) {
         scene_occlusion_culler->InvalidateStageACpuShadow(addr, size);

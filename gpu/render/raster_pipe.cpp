@@ -1469,6 +1469,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 bool n_ok = true;
 
                 // 1. SetPipelineState
+                const u32 occ_exp_mrt = gkey.motion_vectors ? 0x7fu : 0x3fu;
+                const bool occ_gbuf_cand =
+                    is_indexed && regs.num_indices >= 72u && active_cb_mask == occ_exp_mrt &&
+                    IsSafeOpaqueGBufferDrawForOcc(regs, gkey.mrt_mask, occ_exp_mrt);
                 bb_native_stream::SetPipelineStatePayload pp{};
                 pp.raster_id = n_rs_id;
                 pp.blend_id = n_bs_id;
@@ -1476,7 +1480,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 pp.pso_id = pso_id;
                 pp.prim_type = static_cast<u8>(regs.primitive_type);
                 pp.stage_enable = static_cast<u8>(regs.stage_enable.raw);
-                pp.pad = static_cast<u8>((cur_dvalid ? 1u : 0u) | (cur_svalid ? 2u : 0u));
+                pp.pad = static_cast<u8>((cur_dvalid ? 1u : 0u) | (cur_svalid ? 2u : 0u) |
+                                         (occ_gbuf_cand ? 4u : 0u));
                 n_ok &= nw.Emit(bb_native_stream::CmdOp::SetPipelineState, 0u, pp);
 
                 // 2. Delta SetDynamicState (1-cycle epoch fast-skip when regs & rs_id unchanged)
@@ -1908,6 +1913,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                                                          instance.UniformMinAlignment());
                     const bool is_vs_motion =
                         (gkey.motion_vectors != 0u && stage->sw_stage == Shader::SwStage::Vertex);
+                    const bool is_vs_occ =
+                        (occ_gbuf_cand && stage->sw_stage == Shader::SwStage::Vertex);
                     for (u32 b = 0; b < num_cbs; ++b) {
                         const RingBinding* hit_rb = nullptr;
                         for (const auto& rb : n_ring) {
@@ -1970,8 +1977,16 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                                 cb.ring_id = static_cast<u8>(hit_rb->ring);
                             }
                             cb.flags = bb_native_stream::kNativeCbFlagRing;
-                            if (is_vs_motion &&
-                                Motion::ClassifyBuffer(hit_rb->size) != Motion::BufferRole::Other) {
+                            const bool need_stride16 =
+                                (is_vs_motion &&
+                                 Motion::ClassifyBuffer(hit_rb->size) !=
+                                     Motion::BufferRole::Other) ||
+                                (is_vs_occ &&
+                                 (hit_rb->size == 864u || hit_rb->size == 416u ||
+                                  (hit_rb->size >= 48u && hit_rb->size <= 32768u &&
+                                   ((hit_rb->size % 48u) == 0u ||
+                                    (hit_rb->size % 208u) == 0u))));
+                            if (need_stride16) {
                                 const auto vsharp = have_stage_vsharps
                                                         ? stage_vsharps[b]
                                                         : desc.GetSharpDirect(flat, pgm_base);
@@ -1989,7 +2004,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                             cb.ring_id = 0xFFu;
                             cb.flags = desc.is_formatted ? bb_native_stream::kNativeCbFlagFormatted
                                                          : 0u;
-                            if (is_vs_motion && vsharp.Valid() && vsharp.GetStride() == 16u) {
+                            if ((is_vs_motion || is_vs_occ) && vsharp.Valid() &&
+                                vsharp.GetStride() == 16u) {
                                 cb.flags |= bb_native_stream::kNativeCbFlagStride16;
                             }
                         }
