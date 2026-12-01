@@ -94,35 +94,35 @@ void main() {
         return;
     }
 
-    mediump vec4 t_norm = textureLod(sampler2D(fs_img1, fs_samp0), uv, 0.0);
-    mediump vec4 t_mat  = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0);
+    vec4 t_norm = textureLod(sampler2D(fs_img1, fs_samp0), uv, 0.0);
+    vec4 t_mat  = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0);
     mediump vec4 t_alb  = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0);
     mediump float ao    = textureLod(sampler2D(fs_img4, fs_samp1), uv, 0.0).x;
 
-    mediump vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
-    mediump vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
-    mediump vec3 N = vec3(
+    vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
+    vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
+    vec3 N = vec3(
         dot(s1_v3(d0 + 16u), n_ts),
         dot(s1_v3(d0 + 20u), n_ts),
         dot(s1_v3(d0 + 24u), n_ts)
     );
 
     float pos_rsq = safe_rsq(dot(pos, pos));
-    mediump vec3 V_dir = pos * pos_rsq;
-    mediump vec3 V = -V_dir;
-    mediump vec3 R_v = V_dir - N * (2.0 * dot(N, V_dir));
+    vec3 V_dir = pos * pos_rsq;
+    vec3 V = -V_dir;
+    vec3 R_v = V_dir - N * (2.0 * dot(N, V_dir));
 
     mediump float rim = 0.5 * max(0.0, 1.0 + dot(V, N));
     mediump float rim_factor = rim * rim;
 
-    float exp_13 = exp2(13.0 * float(t_mat.x));
+    float exp_13 = exp2(13.0 * t_mat.x);
     mediump float trans = 10.0 * t_mat.y;
 
     vec3 L_vec = s2_v3(d1 + 0u) - pos;
     float d2 = dot(L_vec, L_vec);
-    mediump vec3 L = L_vec * safe_rsq(d2);
-    mediump float NdotL = dot(N, L);
-    mediump float NdotL_pos = clamp(NdotL, 0.0, 1.0);
+    vec3 L = L_vec * safe_rsq(d2);
+    float NdotL = dot(N, L);
+    float NdotL_pos = clamp(NdotL, 0.0, 1.0);
 
     float r = s2f(d1 + 3u);
     float inv_r2 = 1.0 / (r * r);
@@ -141,19 +141,18 @@ void main() {
         float cone_att = radial;
         att_diff = max(0.0, (1.0 / max(d2, 1e-30)) - inv_r2) * cone_att;
         mediump float att_spec = (1.0 - clamp(d2 * inv_r2, 0.0, 1.0)) * cone_att;
-        mediump vec3 H_raw = L + V;
-        mediump vec3 H = H_raw * safe_rsq(dot(H_raw, H_raw));
-        float nh_c = clamp(float(dot(H, N)), 0.0, 1.0);
-        float nl_c = float(NdotL_pos);
-        mediump float NdotH_pow = (nh_c > 0.0) ? (exp2(spec_pow * log2(nh_c)) * (0.125 * spec_pow + 0.25)) : 0.0;
-        mediump float NdotL_grazing = (nl_c > 0.0) ? exp2(0.0999755859 * log2(nl_c)) : 0.0;
+        vec3 H_raw = L + V;
+        vec3 H = H_raw * safe_rsq(dot(H_raw, H_raw));
+        float nh_c = clamp(dot(H, N), 0.0, 1.0);
+        float NdotH_pow = (nh_c > 0.0) ? (exp2(spec_pow * log2(nh_c)) * (0.125 * spec_pow + 0.25)) : 0.0;
+        mediump float NdotL_grazing = (NdotL_pos > 0.0) ? exp2(0.0999755859 * log2(NdotL_pos)) : 0.0;
         spec_contrib = att_spec * (NdotL_grazing * (spec_col * NdotH_pow));
     } else {
         float cone_att = radial * radial;
         float dist_att = clamp(1.0 - (pw / r), 0.0, 1.0);
         att_diff = cone_att * (dist_att * dist_att);
-        float rl_c = clamp(float(dot(L, R_v)), 0.0, 1.0);
-        mediump float RdotL_pow = (rl_c > 0.0) ? (exp2((0.25 * spec_pow) * log2(rl_c)) * (0.125 * spec_pow + 0.25)) : 0.0;
+        float rl_c = clamp(dot(L, R_v), 0.0, 1.0);
+        float RdotL_pow = (rl_c > 0.0) ? (exp2((0.25 * spec_pow) * log2(rl_c)) * (0.125 * spec_pow + 0.25)) : 0.0;
         spec_contrib = att_diff * (spec_col * RdotL_pow);
     }
 
@@ -162,7 +161,7 @@ void main() {
         diff_contrib = att_diff * (light_col * NdotL_pos);
     } else {
         mediump float wrap = att_diff * (max(0.0, trans + NdotL) / fma(2.0, trans, 1.0));
-        float lv_c = clamp(float(dot(L, V_dir)), 0.0, 1.0);
+        float lv_c = clamp(dot(L, V_dir), 0.0, 1.0);
         mediump float trans_spec = ((lv_c > 0.0) ? exp2(trans_pow * log2(lv_c)) : 0.0) * (trans_scale * rim_factor);
         diff_contrib = light_col * (wrap + trans * (att_diff * trans_spec));
     }

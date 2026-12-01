@@ -100,8 +100,8 @@ void main() {
         // 1. Far-field gather: only accept samples whose CoC reaches this pixel AND are not in front
         //    of the center pixel (strictly prevents background halos leaking over sharp Hunter/trees).
         if (c_coc > 0.0006 && s_coc > 0.0005) {
-            const mediump float bg_guard = smoothstep(c_coc - 0.00055, c_coc + 0.00020, s_coc);
-            const mediump float disk_cov = smoothstep(r_uv - 0.00045, r_uv + 0.00045, s_coc);
+            const float bg_guard = smoothstep(c_coc - 0.00055, c_coc + 0.00020, s_coc);
+            const float disk_cov = smoothstep(r_uv - 0.00045, r_uv + 0.00045, s_coc);
             const mediump float w = bg_guard * disk_cov * aperture_w;
             far_accum += s_rgb * w;
             far_w += w;
@@ -110,7 +110,7 @@ void main() {
         // 2. Near-field gather: blurry foreground samples bleed softly over sharp/far background.
         if (s_coc < -0.0005) {
             const float near_r = -s_coc;
-            const mediump float disk_cov = smoothstep(r_uv - 0.00055, r_uv + 0.00055, near_r);
+            const float disk_cov = smoothstep(r_uv - 0.00055, r_uv + 0.00055, near_r);
             const mediump float nw = disk_cov * aperture_w;
             near_accum += s_rgb * nw;
             near_w += nw;

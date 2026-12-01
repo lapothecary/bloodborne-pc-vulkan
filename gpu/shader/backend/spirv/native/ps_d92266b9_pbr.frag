@@ -78,12 +78,12 @@ void main() {
     uint d2 = bitfieldExtract(u0, 16, 8) >> 2u;
 
     vec4 tex_spec = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
-    mediump vec4 tex_nrm  = textureLod(sampler2D(fs_img1, fs_samp0), uv, 0.0);
-    mediump vec4 tex_mat  = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0);
+    vec4 tex_nrm  = textureLod(sampler2D(fs_img1, fs_samp0), uv, 0.0);
+    vec4 tex_mat  = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0);
     mediump vec4 tex_sh   = textureLod(sampler2D(fs_img4, fs_samp1), uv, 0.0);
 
-    mediump vec3 N_unorm = fma(vec3(2.0), tex_nrm.xyz, vec3(-1.0));
-    mediump vec3 N = N_unorm * safe_rsq(dot(N_unorm, N_unorm));
+    vec3 N_unorm = fma(vec3(2.0), tex_nrm.xyz, vec3(-1.0));
+    vec3 N = N_unorm * safe_rsq(dot(N_unorm, N_unorm));
 
     vec4 clip_p = vec4(fs_in_attr0_p.xy, depth, 1.0);
     float inv_w = 1.0 / dot(load_s2_v4(d1 + 12u), clip_p);
@@ -97,7 +97,7 @@ void main() {
     vec3 r1 = vec3(s2f(d1 + 36u), s2f(d1 + 37u), s2f(d1 + 38u));
     vec3 r2 = vec3(s2f(d1 + 40u), s2f(d1 + 41u), s2f(d1 + 42u));
     vec3 view_vec = -vec3(dot(r0, pos_v), dot(r1, pos_v), dot(r2, pos_v));
-    mediump vec3 V = view_vec * safe_rsq(dot(view_vec, view_vec));
+    vec3 V = view_vec * safe_rsq(dot(view_vec, view_vec));
 
     uint lset_idx = uint(int(255.0 * tex_spec.w));
     uint lbase = lset_idx * 18u;
@@ -105,8 +105,8 @@ void main() {
 
     vec4 L0 = load_s1_v4(sb1 + 0u);
     vec4 L1 = load_s1_v4((lbase + 1u) * 4u + d0);
-    mediump vec3 L0_dir = L0.xyz;
-    mediump vec3 L1_dir = L1.xyz;
+    vec3 L0_dir = L0.xyz;
+    vec3 L1_dir = L1.xyz;
     mediump vec3 D0 = load_s1_v4((lbase + 4u) * 4u + d0).xyz;
     mediump vec3 D1 = load_s1_v4((lbase + 5u) * 4u + d0).xyz;
     mediump vec4 sh_w = load_s1_v4((lbase + 17u) * 4u + d0);
@@ -154,31 +154,31 @@ void main() {
     float exp_g = 1.0;
     float exp_g_s = 0.0100021362;
     if ((h_fade0 > 0.0 && sh0 > 0.0) || (h_fade1 > 0.0 && sh1 > 0.0) || has_l2 || has_l3) {
-        exp_g = exp2(13.0 * float(tex_mat.x));
+        exp_g = exp2(13.0 * tex_mat.x);
         exp_g_s = exp_g * 0.0100021362;
     }
 
     mediump vec3 spec_acc = vec3(0.0);
     if (h_fade0 > 0.0 && sh0 > 0.0) {
-        mediump vec3 H0_raw = V + L0_dir;
-        mediump vec3 H0 = H0_raw * safe_rsq(dot(H0_raw, H0_raw));
-        float nh0 = clamp(float(dot(H0, N)), 0.0, 1.0);
+        vec3 H0_raw = V + L0_dir;
+        vec3 H0 = H0_raw * safe_rsq(dot(H0_raw, H0_raw));
+        float nh0 = clamp(dot(H0, N), 0.0, 1.0);
         if (nh0 > 0.0) {
             mediump vec3 S0 = load_s1_v4((lbase + 8u) * 4u + d0).xyz;
             float sp_e0 = max(1.0, (L0.w * exp_g) * (1.0 / (exp_g_s + L0.w)));
-            mediump float bl0 = exp2(sp_e0 * log2(nh0)) * (sp_e0 * 0.125 + 0.25);
+            float bl0 = exp2(sp_e0 * log2(nh0)) * (sp_e0 * 0.125 + 0.25);
             mediump float fr0 = schlick5(dot(V, H0));
             spec_acc += (sh_mod * (h_fade0 * (bl0 * (sh0 * S0)))) * ((-fr0 * spec_sq) + (spec_sq + fr0));
         }
     }
     if (h_fade1 > 0.0 && sh1 > 0.0) {
-        mediump vec3 H1_raw = V + L1_dir;
-        mediump vec3 H1 = H1_raw * safe_rsq(dot(H1_raw, H1_raw));
-        float nh1 = clamp(float(dot(H1, N)), 0.0, 1.0);
+        vec3 H1_raw = V + L1_dir;
+        vec3 H1 = H1_raw * safe_rsq(dot(H1_raw, H1_raw));
+        float nh1 = clamp(dot(H1, N), 0.0, 1.0);
         if (nh1 > 0.0) {
             mediump vec3 S1 = load_s1_v4((lbase + 9u) * 4u + d0).xyz;
             float sp_e1 = max(1.0, (L1.w * exp_g) * (1.0 / (exp_g_s + L1.w)));
-            mediump float bl1 = exp2(sp_e1 * log2(nh1)) * (0.125 * sp_e1 + 0.25);
+            float bl1 = exp2(sp_e1 * log2(nh1)) * (0.125 * sp_e1 + 0.25);
             mediump float fr1 = schlick5(dot(V, H1));
             spec_acc += ((-fr1 * spec_sq) + (spec_sq + fr1)) * (h_fade1 * (bl1 * (sh1 * S1)));
         }
@@ -186,20 +186,20 @@ void main() {
 
     if (has_l2) {
         vec4 L2 = load_s1_v4((lbase + 2u) * 4u + d0);
-        mediump vec3 L2_dir = L2.xyz;
+        vec3 L2_dir = L2.xyz;
         mediump vec3 D2 = load_s1_v4((lbase + 6u) * 4u + d0).xyz;
         mediump float hemi2 = fma(0.5, dot(L2_dir, N), 0.5);
         mediump float nl2 = clamp(hemi2 * hemi2, 0.0, 1.0);
         diff_acc += (sh2 * D2) * ((-spec_sq * nl2) + nl2);
 
         if (sh2 > 0.0) {
-            mediump vec3 H2_raw = V + L2_dir;
-            mediump vec3 H2 = H2_raw * safe_rsq(dot(H2_raw, H2_raw));
-            float nh2 = clamp(float(dot(H2, N)), 0.0, 1.0);
+            vec3 H2_raw = V + L2_dir;
+            vec3 H2 = H2_raw * safe_rsq(dot(H2_raw, H2_raw));
+            float nh2 = clamp(dot(H2, N), 0.0, 1.0);
             if (nh2 > 0.0) {
                 mediump vec3 S2 = load_s1_v4((lbase + 10u) * 4u + d0).xyz;
                 float sp_e2 = max(1.0, (exp_g * L2.w) * (1.0 / (exp_g_s + L2.w)));
-                mediump float bl2 = exp2(sp_e2 * log2(nh2)) * (0.125 * sp_e2 + 0.25);
+                float bl2 = exp2(sp_e2 * log2(nh2)) * (0.125 * sp_e2 + 0.25);
                 mediump float fr2 = schlick5(dot(V, H2));
                 spec_acc += (bl2 * (sh2 * S2)) * ((-fr2 * spec_sq) + (spec_sq + fr2));
             }
@@ -208,20 +208,20 @@ void main() {
 
     if (has_l3) {
         vec4 L3 = load_s1_v4((lbase + 3u) * 4u + d0);
-        mediump vec3 L3_dir = L3.xyz;
+        vec3 L3_dir = L3.xyz;
         mediump vec3 D3 = load_s1_v4((lbase + 7u) * 4u + d0).xyz;
         mediump float hemi3 = fma(0.5, dot(L3_dir, N), 0.5);
         mediump float nl3 = clamp(hemi3 * hemi3, 0.0, 1.0);
         diff_acc += (sh3 * D3) * ((-spec_sq * nl3) + nl3);
 
         if (sh3 > 0.0) {
-            mediump vec3 H3_raw = V + L3_dir;
-            mediump vec3 H3 = H3_raw * safe_rsq(dot(H3_raw, H3_raw));
-            float nh3 = clamp(float(dot(H3, N)), 0.0, 1.0);
+            vec3 H3_raw = V + L3_dir;
+            vec3 H3 = H3_raw * safe_rsq(dot(H3_raw, H3_raw));
+            float nh3 = clamp(dot(H3, N), 0.0, 1.0);
             if (nh3 > 0.0) {
                 mediump vec3 S3 = load_s1_v4((lbase + 11u) * 4u + d0).xyz;
                 float sp_e3 = max(1.0, (exp_g * L3.w) * (1.0 / (exp_g_s + L3.w)));
-                mediump float bl3 = exp2(sp_e3 * log2(nh3)) * (0.125 * sp_e3 + 0.25);
+                float bl3 = exp2(sp_e3 * log2(nh3)) * (0.125 * sp_e3 + 0.25);
                 mediump float fr3 = schlick5(dot(V, H3));
                 spec_acc += (bl3 * (sh3 * S3)) * ((-fr3 * spec_sq) + (spec_sq + fr3));
             }
@@ -231,8 +231,8 @@ void main() {
     if (dot(spec_acc, spec_acc) > 0.0 && ((push_data.buf_offsets2.y >> 24u) & 0x01u) != 0u) {
         // Lagarde / Frostbite Specular Micro-Occlusion for directional sun/moon lighting
         float raw_ao = clamp(float(tex_sh.z), 0.0, 1.0);
-        float ndotv = clamp(float(dot(V, N)), 0.0, 1.0);
-        float spec_ao = clamp(exp2(log2(max(ndotv + raw_ao, 1e-6)) * exp2(fma(16.0, float(tex_mat.x), -17.0))) - 1.0 + raw_ao, 0.0, 1.0);
+        float ndotv = clamp(dot(V, N), 0.0, 1.0);
+        float spec_ao = clamp(exp2(log2(max(ndotv + raw_ao, 1e-6)) * exp2(fma(16.0, tex_mat.x, -17.0))) - 1.0 + raw_ao, 0.0, 1.0);
         mediump float ao_scale = mix(1.0, spec_ao / max(raw_ao, 1e-4), 0.80);
         spec_acc *= ao_scale;
     }

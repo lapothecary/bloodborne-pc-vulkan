@@ -110,13 +110,13 @@ void main() {
     }
 
     const vec2 decal_uv = vec2(loc_x, loc_z);
-    const mediump vec4 albedo_s = texture(sampler2D(fs_img1, fs_samp1), decal_uv);
+    const vec4 albedo_s = texture(sampler2D(fs_img1, fs_samp1), decal_uv);
 
-    const mediump float fade_lo = clamp(loc_y * s1f(d0 + 97u) - s1f(d0 + 96u) * s1f(d0 + 97u), 0.0, 1.0);
-    const mediump float fade_hi = clamp(loc_y * s1f(d0 + 99u) - s1f(d0 + 98u) * s1f(d0 + 99u), 0.0, 1.0);
-    const mediump float edge_fade = fade_lo - fade_lo * fade_hi;
-    const mediump float alpha = s2f(d1 + 3u) * (edge_fade * (s1f(d0 + 83u) * albedo_s.a));
-    const mediump float out_alpha = s1f(d0 + 70u) * alpha;
+    const float fade_lo = clamp(loc_y * s1f(d0 + 97u) - s1f(d0 + 96u) * s1f(d0 + 97u), 0.0, 1.0);
+    const float fade_hi = clamp(loc_y * s1f(d0 + 99u) - s1f(d0 + 98u) * s1f(d0 + 99u), 0.0, 1.0);
+    const float edge_fade = fade_lo - fade_lo * fade_hi;
+    const float alpha = s2f(d1 + 3u) * (edge_fade * (s1f(d0 + 83u) * albedo_s.a));
+    const float out_alpha = s1f(d0 + 70u) * alpha;
 
     if (!in_box || !(0.0 < out_alpha)) {
         demote;

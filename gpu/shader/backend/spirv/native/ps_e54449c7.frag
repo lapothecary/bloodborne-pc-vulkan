@@ -14,7 +14,7 @@ layout(location = 4) in vec4 fs_in_attr4_p;
 layout(location = 5) in vec4 fs_in_attr5_p;
 layout(location = 6) in vec4 fs_in_attr6_p;
 
-layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 0) out vec4 frag_color0;
 layout(location = 1) out mediump vec4 frag_color1;
 layout(location = 2) out mediump vec4 frag_color2;
 layout(location = 3) out mediump vec4 frag_color3;
@@ -100,42 +100,42 @@ void main() {
     vec2 uv0 = fs_in_attr4_p.xy;
     vec2 uv1 = fs_in_attr4_p.zw;
 
-    // Stage 1: Mask + Dual Normal maps -> Dual TBN -> N
-    mediump float tex0_x = texture(sampler2D(fs_img0, fs_samp0), xform_uv(d0 + 56u, fs_in_attr5_p.zw)).x;
-    mediump float mask_bias = s2f(d1 + 12u) * tex0_x + s2f(d1 + 14u);
-    mediump float mask_lin = clamp((0.0 < mask_bias) ? (mask_bias * fs_in_attr0_p.w + fs_in_attr0_p.w)
-                                                     : (mask_bias * (1.0 - fs_in_attr0_p.w) + fs_in_attr0_p.w), 0.0, 1.0);
-    mediump float blend_w = (mask_lin * mask_lin) * (3.0 - 2.0 * mask_lin);
+    // Stage 1: Mask + Dual Normal maps -> Dual TBN -> N (FP32 for 10-bit normal precision)
+    float tex0_x = texture(sampler2D(fs_img0, fs_samp0), xform_uv(d0 + 56u, fs_in_attr5_p.zw)).x;
+    float mask_bias = s2f(d1 + 12u) * tex0_x + s2f(d1 + 14u);
+    float mask_lin = clamp((0.0 < mask_bias) ? (mask_bias * fs_in_attr0_p.w + fs_in_attr0_p.w)
+                                             : (mask_bias * (1.0 - fs_in_attr0_p.w) + fs_in_attr0_p.w), 0.0, 1.0);
+    float blend_w = (mask_lin * mask_lin) * (3.0 - 2.0 * mask_lin);
 
-    mediump vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d0 + 12u, uv0));
-    mediump vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), xform_uv(d0 + 40u, uv1));
+    vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d0 + 12u, uv0));
+    vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), xform_uv(d0 + 40u, uv1));
 
-    mediump vec3 n_unit = safe_norm(fs_in_attr1_p.xyz);
-    mediump vec3 N_vert = is_front ? n_unit : -n_unit;
-    mediump vec3 T0 = safe_norm(fs_in_attr2_p.xyz);
-    mediump vec3 B0 = safe_norm(cross(fs_in_attr1_p.xyz, fs_in_attr2_p.xyz) * fs_in_attr2_p.w);
-    mediump vec3 T1 = safe_norm(fs_in_attr3_p.xyz);
-    mediump vec3 B1 = safe_norm(cross(fs_in_attr1_p.xyz, fs_in_attr3_p.xyz) * fs_in_attr3_p.w);
+    vec3 n_unit = safe_norm(fs_in_attr1_p.xyz);
+    vec3 N_vert = is_front ? n_unit : -n_unit;
+    vec3 T0 = safe_norm(fs_in_attr2_p.xyz);
+    vec3 B0 = safe_norm(cross(fs_in_attr1_p.xyz, fs_in_attr2_p.xyz) * fs_in_attr2_p.w);
+    vec3 T1 = safe_norm(fs_in_attr3_p.xyz);
+    vec3 B1 = safe_norm(cross(fs_in_attr1_p.xyz, fs_in_attr3_p.xyz) * fs_in_attr3_p.w);
 
-    mediump float nx0 = fma(2.0, tex1.x, -1.0) * fma(2.0, tex1.w, -1.0);
-    mediump float ny0 = fma(2.0, tex1.y, -1.0);
-    mediump float nz0 = sqrt(1.0 - clamp(nx0 * nx0 + ny0 * ny0, 0.0, 1.0));
-    mediump vec3 N0 = B0 * nx0 + (T0 * ny0 + N_vert * nz0);
+    float nx0 = fma(2.0, float(tex1.x), -1.0) * fma(2.0, float(tex1.w), -1.0);
+    float ny0 = fma(2.0, float(tex1.y), -1.0);
+    float nz0 = sqrt(1.0 - clamp(nx0 * nx0 + ny0 * ny0, 0.0, 1.0));
+    vec3 N0 = B0 * nx0 + (T0 * ny0 + N_vert * nz0);
 
-    mediump float nx1 = fma(2.0, tex2.x, -1.0) * fma(2.0, tex2.w, -1.0);
-    mediump float ny1 = fma(2.0, tex2.y, -1.0);
-    mediump float nz1 = sqrt(1.0 - clamp(nx1 * nx1 + ny1 * ny1, 0.0, 1.0));
-    mediump vec3 N1 = B1 * nx1 + (T1 * ny1 + N_vert * nz1);
-    mediump vec3 N = safe_norm(blend_w * (N1 - N0) + N0);
+    float nx1 = fma(2.0, float(tex2.x), -1.0) * fma(2.0, float(tex2.w), -1.0);
+    float ny1 = fma(2.0, float(tex2.y), -1.0);
+    float nz1 = sqrt(1.0 - clamp(nx1 * nx1 + ny1 * ny1, 0.0, 1.0));
+    vec3 N1 = B1 * nx1 + (T1 * ny1 + N_vert * nz1);
+    vec3 N = safe_norm(float(blend_w) * (N1 - N0) + N0);
 
     // Stage 2: View + Gloss + Specular + Uniform-gated Cubemap IBL
     float inv_proj_w = 1.0 / s3_row_dot(d2 + 32u, fs_in_attr6_p);
-    mediump vec3 V = safe_norm(vec3(
+    vec3 V = safe_norm(vec3(
         -s3_row_dot(d2 + 20u, fs_in_attr6_p) * inv_proj_w + s3f(d2 + 183u),
         -s3_row_dot(d2 + 24u, fs_in_attr6_p) * inv_proj_w + s3f(d2 + 187u),
         -s3_row_dot(d2 + 28u, fs_in_attr6_p) * inv_proj_w + s3f(d2 + 191u)
     ));
-    mediump float NdotV = dot(N, V);
+    float NdotV = dot(N, V);
 
     mediump float tex3_x = texture(sampler2D(fs_img3, fs_samp2), xform_uv(d0 + 8u, uv0)).x;
     mediump float tex4_x = texture(sampler2D(fs_img4, fs_samp2), xform_uv(d0 + 36u, uv1)).x;
@@ -175,20 +175,20 @@ void main() {
     }
 
     // Stage 3: Lightmap + 2-Layer Albedo -> 6-MRT export
-    mediump vec4 tex5 = texture(sampler2D(fs_img5, fs_samp3), fs_in_attr5_p.xy);
+    vec4 tex5 = texture(sampler2D(fs_img5, fs_samp3), fs_in_attr5_p.xy);
     mediump vec4 tex8 = texture(sampler2D(fs_img8, fs_samp3), fs_in_attr5_p.xy);
     mediump vec4 tex11 = texture(sampler2D(fs_img11, fs_samp5), xform_uv(d0, uv0));
     mediump vec4 tex12 = texture(sampler2D(fs_img12, fs_samp5), xform_uv(d0 + 28u, uv1));
 
-    mediump vec3 L_dir = safe_norm(fma(vec3(2.0), tex5.xyz, vec3(-1.0)));
-    mediump vec3 H_dir = safe_norm(V + L_dir);
-    mediump float lm_w = clamp(s4f(d3 + 41u) + tex5.w, 0.0, 1.0);
-    float lm_pow = max(0.00100000005, (lm_w > 0.0) ? exp2(s4f(d3 + 42u) * log2(float(lm_w))) : 0.0) * (100.0 - s4f(d3 + 40u)) + s4f(d3 + 40u);
+    vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex5.xyz), vec3(-1.0)));
+    vec3 H_dir = safe_norm(V + L_dir);
+    float lm_w = clamp(s4f(d3 + 41u) + float(tex5.w), 0.0, 1.0);
+    float lm_pow = max(0.00100000005, (lm_w > 0.0) ? exp2(s4f(d3 + 42u) * log2(lm_w)) : 0.0) * (100.0 - s4f(d3 + 40u)) + s4f(d3 + 40u);
     mediump float vh_fres = schlick5(1.0 - clamp(dot(V, H_dir), 0.0, 1.0));
     float spec_exp_raw = exp2(13.0 * float(gloss));
     float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
-    mediump float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
-    mediump float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(float(ndoth))) : 0.0) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
+    float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
+    float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(ndoth)) : 0.0) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
     mediump float ndotl_raw = dot(L_dir, N);
     mediump float nl_wrap = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
 

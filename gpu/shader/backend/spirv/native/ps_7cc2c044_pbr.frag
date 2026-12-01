@@ -46,14 +46,14 @@ vec3 load_s1_v3(uint i) { return vec3(s1f(i), s1f(i + 1u), s1f(i + 2u)); }
 vec3 load_s2_v3(uint i) { return vec3(s2f(i), s2f(i + 1u), s2f(i + 2u)); }
 
 mediump mat2x3 eval_point_light_phong(
-    uint base, vec3 pos_v, mediump vec3 N, mediump vec3 neg_V, mediump vec3 R_v,
+    uint base, vec3 pos_v, vec3 N, vec3 neg_V, vec3 R_v,
     float exp_g, float exp_g_scaled, mediump float trans, mediump float trans_denom, mediump float rim_base
 ) {
     vec3 L_vec = -pos_v + load_s2_v3(base + 0u);
     float d2 = dot(L_vec, L_vec);
-    mediump vec3 L_dir = L_vec * safe_rsq(d2);
-    mediump float NdotL = dot(N, L_dir);
-    float RdotL_c = clamp(float(dot(R_v, L_dir)), 0.0, 1.0);
+    vec3 L_dir = L_vec * safe_rsq(d2);
+    float NdotL = dot(N, L_dir);
+    float RdotL_c = clamp(dot(R_v, L_dir), 0.0, 1.0);
     if (NdotL <= 0.0 && trans == 0.0 && RdotL_c <= 0.0) {
         return mat2x3(vec3(0.0), vec3(0.0));
     }
@@ -70,7 +70,7 @@ mediump mat2x3 eval_point_light_phong(
     } else {
         mediump float rim_scale = s2f(base + 12u);
         float rim_pow = s2f(base + 13u);
-        float LdotNegV_c = clamp(float(dot(L_dir, neg_V)), 0.0, 1.0);
+        float LdotNegV_c = clamp(dot(L_dir, neg_V), 0.0, 1.0);
         mediump float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
         mediump float wrap = atten * (max(0.0, trans + NdotL) / trans_denom) + trans * (atten * (back_pow * (rim_scale * rim_base)));
         diff = d_col * wrap;
@@ -81,7 +81,7 @@ mediump mat2x3 eval_point_light_phong(
         float l_exp = s2f(base + 7u);
         mediump vec3 s_col = load_s2_v3(base + 8u);
         float spec_exp = max(1.0, (l_exp * exp_g) / (exp_g_scaled + l_exp));
-        mediump float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * (0.125 * spec_exp + 0.25);
+        float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * (0.125 * spec_exp + 0.25);
         spec = atten * (s_col * spec_pow);
     }
 
@@ -128,25 +128,25 @@ void main() {
         return;
     }
 
-    mediump vec4 t_norm = textureLod(sampler2D(fs_img1, fs_samp0), uv, 0.0);
-    mediump vec4 t_mat  = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0);
+    vec4 t_norm = textureLod(sampler2D(fs_img1, fs_samp0), uv, 0.0);
+    vec4 t_mat  = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0);
     mediump vec4 t_spec = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0);
     mediump vec4 t_mask = textureLod(sampler2D(fs_img4, fs_samp1), uv, 0.0);
 
-    mediump vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
-    mediump vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
-    mediump vec3 N = vec3(
+    vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
+    vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
+    vec3 N = vec3(
         dot(load_s1_v3(d0 + 16u), n_ts),
         dot(load_s1_v3(d0 + 20u), n_ts),
         dot(load_s1_v3(d0 + 24u), n_ts)
     );
 
-    mediump vec3 neg_V = pos_v * safe_rsq(dot(pos_v, pos_v));
-    mediump vec3 R_v = neg_V - N * (2.0 * dot(N, neg_V));
+    vec3 neg_V = pos_v * safe_rsq(dot(pos_v, pos_v));
+    vec3 R_v = neg_V - N * (2.0 * dot(N, neg_V));
     mediump float rim = max(0.0, 1.0 + dot(-neg_V, N));
     mediump float rim_base = 0.25 * (rim * rim);
 
-    float exp_g = exp2(13.0 * float(t_mat.x));
+    float exp_g = exp2(13.0 * t_mat.x);
     float exp_g_scaled = exp_g * 0.0100021362;
     mediump float trans = 10.0 * t_mat.y;
     mediump float trans_denom = fma(2.0, trans, 1.0);

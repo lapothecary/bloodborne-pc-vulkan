@@ -12,7 +12,7 @@ layout(location = 2) in vec4 fs_in_attr2_p;
 layout(location = 3) in vec4 fs_in_attr3_p;
 layout(location = 4) in vec4 fs_in_attr4_p;
 
-layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 0) out vec4 frag_color0;
 layout(location = 1) out mediump vec4 frag_color1;
 layout(location = 2) out mediump vec4 frag_color2;
 layout(location = 3) out mediump vec4 frag_color3;
@@ -92,25 +92,25 @@ void main() {
     vec2 uv0 = fs_in_attr3_p.xy;
 
     // Stage 1: Normal map -> TBN -> N
-    mediump vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), xform_uv(d2 + 12u, uv0));
-    mediump vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
-    mediump vec3 N_vert = is_front ? n_unit : -n_unit;
-    mediump vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
-    mediump vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
+    vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), xform_uv(d2 + 12u, uv0));
+    vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
+    vec3 N_vert = is_front ? n_unit : -n_unit;
+    vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
+    vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
 
-    mediump float nx = fma(2.0, tex0.x, -1.0) * fma(2.0, tex0.w, -1.0);
-    mediump float ny = fma(2.0, tex0.y, -1.0);
-    mediump float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
-    mediump vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
+    float nx = fma(2.0, float(tex0.x), -1.0) * fma(2.0, float(tex0.w), -1.0);
+    float ny = fma(2.0, float(tex0.y), -1.0);
+    float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
+    vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
     // Stage 2: View + Gloss + Specular + Uniform-gated Cubemap IBL
     float inv_proj_w = 1.0 / s1_row_dot(d0 + 32u, fs_in_attr4_p);
-    mediump vec3 V = safe_norm(vec3(
+    vec3 V = safe_norm(vec3(
         -s1_row_dot(d0 + 20u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 183u),
         -s1_row_dot(d0 + 24u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 187u),
         -s1_row_dot(d0 + 28u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 191u)
     ));
-    mediump float NdotV = dot(N, V);
+    float NdotV = dot(N, V);
 
     mediump float tex1_x = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d2 + 8u, uv0)).x;
     mediump vec3 tex3_rgb = texture(sampler2D(fs_img3, fs_samp1), xform_uv(d2 + 4u, uv0)).rgb;
@@ -145,19 +145,19 @@ void main() {
     }
 
     // Stage 3: Lightmap + Albedo -> 6-MRT export
-    mediump vec4 tex2 = texture(sampler2D(fs_img2, fs_samp2), fs_in_attr3_p.zw);
+    vec4 tex2 = texture(sampler2D(fs_img2, fs_samp2), fs_in_attr3_p.zw);
     mediump vec4 tex4 = texture(sampler2D(fs_img4, fs_samp2), fs_in_attr3_p.zw);
     mediump vec4 tex7 = texture(sampler2D(fs_img7, fs_samp4), xform_uv(d2, uv0));
 
-    mediump vec3 L_dir = safe_norm(fma(vec3(2.0), tex2.xyz, vec3(-1.0)));
-    mediump vec3 H_dir = safe_norm(V + L_dir);
+    vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex2.xyz), vec3(-1.0)));
+    vec3 H_dir = safe_norm(V + L_dir);
     float lm_w = clamp(s2f(d1 + 41u) + float(tex2.w), 0.0, 1.0);
     float lm_pow = max(0.00100000005, (lm_w > 0.0) ? exp2(s2f(d1 + 42u) * log2(lm_w)) : 0.0) * (100.0 - s2f(d1 + 40u)) + s2f(d1 + 40u);
     mediump float vh_fres = schlick5(1.0 - clamp(dot(V, H_dir), 0.0, 1.0));
     float spec_exp_raw = exp2(13.0 * float(gloss));
     float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
-    float ndoth = clamp(float(dot(H_dir, N)), 0.0, 1.0);
-    mediump float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(ndoth)) : 0.0) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
+    float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
+    float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(ndoth)) : 0.0) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
     mediump float ndotl_raw = dot(L_dir, N);
     mediump float nl_wrap = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
 

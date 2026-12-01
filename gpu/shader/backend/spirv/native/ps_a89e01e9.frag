@@ -11,7 +11,7 @@ layout(location = 2) in vec4 fs_in_attr2_p;
 layout(location = 3) in vec4 fs_in_attr3_p;
 layout(location = 4) in vec4 fs_in_attr4_p;
 
-layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 0) out vec4 frag_color0;
 layout(location = 1) out mediump vec4 frag_color1;
 layout(location = 2) out mediump vec4 frag_color2;
 layout(location = 3) out mediump vec4 frag_color3;
@@ -105,19 +105,19 @@ void main() {
     uint d6 = (bo0.y >> 18u) & 0x3Fu;
 
     vec2 uv0 = xform_uv(d1, fs_in_attr3_p.xy);
-    mediump vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), uv0);
+    vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), uv0);
 
     uint inst_off = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
-    mediump float alpha_raw = tex2.w * fs_in_attr2_p.w;
-    mediump float alpha_val = alpha_raw * ssbo_3.data[(inst_off + 7u) * 4u + 3u + d2];
-    mediump float alpha_ref = s4f(d3 + 20u);
-    mediump float dither_scale = s4f(d3 + 21u);
-    mediump float alpha_cmp = alpha_raw;
+    float alpha_raw = tex2.w * fs_in_attr2_p.w;
+    float alpha_val = alpha_raw * ssbo_3.data[(inst_off + 7u) * 4u + 3u + d2];
+    float alpha_ref = s4f(d3 + 20u);
+    float dither_scale = s4f(d3 + 21u);
+    float alpha_cmp = alpha_raw;
     if (dither_scale != 0.0) {
         float inv_w = 1.0 / fs_in_attr4_p.w;
         vec2 screen_uv = vec2(0.25 * (s1f(d0 + 4u) * fma(0.5 * fs_in_attr4_p.x, inv_w, 0.5)),
                               0.25 * (s1f(d0 + 5u) * fma(-0.5 * fs_in_attr4_p.y, inv_w, 0.5)));
-        mediump float dither_w = texture(sampler2D(fs_img0, fs_samp0), screen_uv).w;
+        float dither_w = texture(sampler2D(fs_img0, fs_samp0), screen_uv).w;
         alpha_cmp += dither_scale * (dither_w - 0.5);
     }
     bool alpha_fail = (alpha_val == 0.0) || (alpha_ref > alpha_cmp);
@@ -138,7 +138,7 @@ void main() {
         tex1 = texture(sampler2D(fs_img1, fs_samp1), fs_in_attr3_p.zw);
         tex5_xy = texture(sampler2D(fs_img5, fs_samp3), fs_in_attr3_p.zw).xy;
     }
-    mediump vec4 tex3 = texture(sampler2D(fs_img3, fs_samp2), xform_uv(d1 + 12u, fs_in_attr3_p.xy));
+    vec4 tex3 = texture(sampler2D(fs_img3, fs_samp2), xform_uv(d1 + 12u, fs_in_attr3_p.xy));
     mediump float tex4_x = texture(sampler2D(fs_img4, fs_samp3), xform_uv(d1 + 8u, fs_in_attr3_p.xy)).x;
     mediump vec3 tex6_rgb = texture(sampler2D(fs_img6, fs_samp3), xform_uv(d1 + 4u, fs_in_attr3_p.xy)).rgb;
     mediump float tex9_x = alpha_pass ? 0.0 : texture(sampler2D(fs_img9, fs_samp0), uv0).x;
@@ -147,15 +147,15 @@ void main() {
     }
 
     bool is_front = gl_FrontFacing;
-    mediump vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
-    mediump vec3 N_vert = is_front ? n_unit : -n_unit;
-    mediump vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
-    mediump vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
+    vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
+    vec3 N_vert = is_front ? n_unit : -n_unit;
+    vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
+    vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
 
-    mediump float nx = fma(2.0, tex3.x, -1.0) * fma(2.0, tex3.w, -1.0);
-    mediump float ny = fma(2.0, tex3.y, -1.0);
-    mediump float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
-    mediump vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
+    float nx = fma(2.0, float(tex3.x), -1.0) * fma(2.0, float(tex3.w), -1.0);
+    float ny = fma(2.0, float(tex3.y), -1.0);
+    float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
+    vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
     float inv_proj_w = 1.0 / s1_row_dot(d0 + 32u, fs_in_attr4_p);
     mediump vec3 V = safe_norm(vec3(

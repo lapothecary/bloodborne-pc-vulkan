@@ -12,7 +12,7 @@ layout(location = 2) in vec4 fs_in_attr2_p;
 layout(location = 3) in vec4 fs_in_attr3_p;
 layout(location = 4) in vec4 fs_in_attr4_p;
 
-layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 0) out vec4 frag_color0;
 layout(location = 1) out mediump vec4 frag_color1;
 layout(location = 2) out mediump vec4 frag_color2;
 layout(location = 3) out mediump vec4 frag_color3;
@@ -91,19 +91,19 @@ void main() {
 
     bool is_front = gl_FrontFacing;
 
-    mediump vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), xform_uv(d1 + 12u, fs_in_attr4_p.xy));
+    vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), xform_uv(d1 + 12u, fs_in_attr4_p.xy));
     mediump vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d1 + 8u, fs_in_attr4_p.xy));
     mediump vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), xform_uv(d1 + 4u, fs_in_attr4_p.xy));
 
-    mediump vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
-    mediump vec3 N_vert = is_front ? n_unit : -n_unit;
-    mediump vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
-    mediump vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz)) * fs_in_attr1_p.w;
+    vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
+    vec3 N_vert = is_front ? n_unit : -n_unit;
+    vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
+    vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz)) * fs_in_attr1_p.w;
 
-    mediump float nx = fma(2.0, tex0.x, -1.0) * fma(2.0, tex0.w, -1.0);
-    mediump float ny = fma(2.0, tex0.y, -1.0);
-    mediump float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
-    mediump vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
+    float nx = fma(2.0, tex0.x, -1.0) * fma(2.0, tex0.w, -1.0);
+    float ny = fma(2.0, tex0.y, -1.0);
+    float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
+    vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
     float inv_proj_w = 1.0 / s1_row_dot(d0 + 32u, fs_in_attr3_p);
     mediump vec3 V = safe_norm(vec3(

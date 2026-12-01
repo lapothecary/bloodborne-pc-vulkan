@@ -65,7 +65,7 @@ void main() {
     uint d0 = bitfieldExtract(u0, 0, 8) >> 2u;
     uint d1 = bitfieldExtract(u0, 8, 8) >> 2u;
 
-    mediump float gloss_x = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).x;
+    float gloss_x = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).x;
     mediump vec4 tex_ao   = textureLod(sampler2D(fs_img4, fs_samp2), uv, 0.0);
     mediump vec4 tex_env  = textureLod(sampler2D(fs_img5, fs_samp0), uv, 0.0);
     mediump float ssr_mip = min(5.0, 6.5 - gloss_x * 6.5);
@@ -82,7 +82,7 @@ void main() {
     mediump vec3 env_ssr = tex_env.xyz;
     mediump vec3 spec_ao_factor = ao_factor;
     if (has_ssr || (spec_ao_on && dot(env_ssr, env_ssr) > 0.0)) {
-        mediump vec3 tex_nrm = textureLod(sampler2D(fs_img2, fs_samp1), uv, 0.0).xyz;
+        vec3 tex_nrm = textureLod(sampler2D(fs_img2, fs_samp1), uv, 0.0).xyz;
         vec4 clip_p = vec4(fs_in_attr0_p.xy, depth, 1.0);
         float inv_w = 1.0 / dot(load_s1_v4(d0 + 12u), clip_p);
         vec3 pos_v = vec3(
@@ -92,14 +92,14 @@ void main() {
         ) * inv_w;
         vec3 V = -pos_v * safe_rsq(dot(pos_v, pos_v));
 
-        mediump vec3 N_unorm = fma(vec3(2.0), tex_nrm, vec3(-1.0));
-        mediump vec3 N = N_unorm * safe_rsq(dot(N_unorm, N_unorm));
-        mediump vec3 V_world = vec3(
+        vec3 N_unorm = fma(vec3(2.0), tex_nrm, vec3(-1.0));
+        vec3 N = N_unorm * safe_rsq(dot(N_unorm, N_unorm));
+        vec3 V_world = vec3(
             dot(vec3(s1f(d0 + 32u), s1f(d0 + 33u), s1f(d0 + 34u)), V),
             dot(vec3(s1f(d0 + 36u), s1f(d0 + 37u), s1f(d0 + 38u)), V),
             dot(vec3(s1f(d0 + 40u), s1f(d0 + 41u), s1f(d0 + 42u)), V)
         );
-        mediump float NdotV = clamp(dot(V_world, N), 0.0, 1.0);
+        float NdotV = clamp(dot(V_world, N), 0.0, 1.0);
 
         if (has_ssr) {
             mediump vec3 tex_spec = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0).xyz;
@@ -115,7 +115,7 @@ void main() {
         if (spec_ao_on && dot(env_ssr, env_ssr) > 0.0) {
             // Lagarde / Frostbite Specular Micro-Occlusion: suppresses glowing grazing specular inside crevices
             float raw_ao = clamp(float(raw_ao_prod), 0.0, 1.0);
-            float spec_ao = clamp(exp2(log2(max(float(NdotV) + raw_ao, 1e-6)) * exp2(fma(16.0, float(gloss_x), -17.0))) - 1.0 + raw_ao, 0.0, 1.0);
+            float spec_ao = clamp(exp2(log2(max(NdotV + raw_ao, 1e-6)) * exp2(fma(16.0, gloss_x, -17.0))) - 1.0 + raw_ao, 0.0, 1.0);
             mediump float ao_scale = mix(1.0, spec_ao / max(raw_ao, 1e-4), 0.85);
             spec_ao_factor *= ao_scale;
         }

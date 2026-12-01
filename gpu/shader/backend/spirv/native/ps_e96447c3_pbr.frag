@@ -145,23 +145,23 @@ void main() {
         return;
     }
 
-    mediump vec4 t_norm = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
-    mediump vec4 t_mat  = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0);
+    vec4 t_norm = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
+    vec4 t_mat  = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0);
 
-    mediump vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
-    mediump vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
-    mediump vec3 N = vec3(
+    vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
+    vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
+    vec3 N = vec3(
         dot(load_s1_v3(d0 + 16u), n_ts),
         dot(load_s1_v3(d0 + 20u), n_ts),
         dot(load_s1_v3(d0 + 24u), n_ts)
     );
 
-    mediump vec3 neg_V = pos_v * safe_rsq(dot(pos_v, pos_v));
-    mediump vec3 R_v = neg_V - N * (2.0 * dot(N, neg_V));
-    mediump vec3 L_dir = L_vec * safe_rsq(d2);
-    mediump float NdotL = dot(N, L_dir);
+    vec3 neg_V = pos_v * safe_rsq(dot(pos_v, pos_v));
+    vec3 R_v = neg_V - N * (2.0 * dot(N, neg_V));
+    vec3 L_dir = L_vec * safe_rsq(d2);
+    float NdotL = dot(N, L_dir);
     mediump float trans = 10.0 * t_mat.y;
-    float RdotL_c = clamp(float(dot(R_v, L_dir)), 0.0, 1.0);
+    float RdotL_c = clamp(dot(R_v, L_dir), 0.0, 1.0);
     if (NdotL <= 0.0 && trans == 0.0 && RdotL_c <= 0.0) {
         demote;
         frag_color1 = vec4(0.0, 0.0, 0.0, 1.0);
@@ -191,7 +191,7 @@ void main() {
     if (trans == 0.0) {
         acc_diff = shadow * (d_col * (atten * NdotL_c));
     } else {
-        float LdotNegV_c = clamp(float(dot(L_dir, neg_V)), 0.0, 1.0);
+        float LdotNegV_c = clamp(dot(L_dir, neg_V), 0.0, 1.0);
         mediump float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
         mediump float wrap = (atten * shadow) * (max(0.0, trans + NdotL) / trans_denom) + trans * (atten * (back_pow * (rim_scale * rim_base)));
         acc_diff = d_col * wrap;
@@ -199,10 +199,10 @@ void main() {
 
     mediump vec3 acc_spec = vec3(0.0);
     if (RdotL_c > 0.0) {
-        float exp_g = exp2(13.0 * float(t_mat.x));
+        float exp_g = exp2(13.0 * t_mat.x);
         float l_exp = s2f(d1 + 7u);
         float spec_exp = max(1.0, (l_exp * exp_g) / (exp_g * 0.0100021362 + l_exp));
-        mediump float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * (0.125 * spec_exp + 0.25);
+        float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * (0.125 * spec_exp + 0.25);
         acc_spec = shadow * (atten * (s_col * spec_pow));
     }
 

@@ -11,7 +11,7 @@ layout(location = 2) in vec4 fs_in_attr2_p;
 layout(location = 3) in vec4 fs_in_attr3_p;
 layout(location = 4) in vec4 fs_in_attr4_p;
 
-layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 0) out vec4 frag_color0;
 layout(location = 1) out mediump vec4 frag_color1;
 layout(location = 2) out mediump vec4 frag_color2;
 layout(location = 3) out mediump vec4 frag_color3;
@@ -79,17 +79,17 @@ void main() {
     const uint d6 = bitfieldExtract(bo1, 16, 8) >> 2u;
 
     const vec2 uv0 = fs_in_attr3_p.xy;
-    const mediump vec4 base_tex = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d2 + 0u, uv0));
+    const vec4 base_tex = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d2 + 0u, uv0));
     const uint mat_row = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
-    const mediump float alpha_raw = base_tex.w * fs_in_attr2_p.w;
-    const mediump float out_alpha = alpha_raw * ssbo_4.data[d3 + (mat_row + 7u) * 4u + 3u];
-    const mediump float alpha_ref = s5f(d4 + 20u);
-    const mediump float dither_scale = s5f(d4 + 21u);
+    const float alpha_raw = base_tex.w * fs_in_attr2_p.w;
+    const float out_alpha = alpha_raw * ssbo_4.data[d3 + (mat_row + 7u) * 4u + 3u];
+    const float alpha_ref = s5f(d4 + 20u);
+    const float dither_scale = s5f(d4 + 21u);
     const vec4 clip_in = fs_in_attr4_p;
-    mediump float alpha_cmp = alpha_raw;
+    float alpha_cmp = alpha_raw;
     if (dither_scale != 0.0) {
         const vec2 screen_uv = fma(vec2(0.5, -0.5) * clip_in.xy, vec2(1.0 / clip_in.w), vec2(0.5));
-        const mediump float dither_a = texture(sampler2D(fs_img0, fs_samp0), 0.25 * vec2(s1f(d0 + 4u), s1f(d0 + 5u)) * screen_uv).w - 0.5;
+        const float dither_a = texture(sampler2D(fs_img0, fs_samp0), 0.25 * vec2(s1f(d0 + 4u), s1f(d0 + 5u)) * screen_uv).w - 0.5;
         alpha_cmp += dither_scale * dither_a;
     }
     const bool alpha_fail = (out_alpha == 0.0) || (alpha_ref > alpha_cmp);
@@ -102,8 +102,8 @@ void main() {
         return;
     }
 
-    const mediump vec4 nrm_tex = texture(sampler2D(fs_img2, fs_samp2), xform_uv(d2 + 12u, uv0));
-    const mediump vec4 ldir_tex = texture(sampler2D(fs_img3, fs_samp3), fs_in_attr3_p.zw);
+    const vec4 nrm_tex = texture(sampler2D(fs_img2, fs_samp2), xform_uv(d2 + 12u, uv0));
+    const vec4 ldir_tex = texture(sampler2D(fs_img3, fs_samp3), fs_in_attr3_p.zw);
     const mediump vec4 lcol_tex = texture(sampler2D(fs_img4, fs_samp3), fs_in_attr3_p.zw);
     const mediump float gloss_tex = texture(sampler2D(fs_img5, fs_samp4), xform_uv(d2 + 8u, uv0)).x;
     const mediump vec3 spec_tex = texture(sampler2D(fs_img6, fs_samp4), xform_uv(d2 + 4u, uv0)).rgb;
@@ -113,21 +113,21 @@ void main() {
 
     const vec3 n_in = fs_in_attr0_p.xyz;
     const bool is_front = gl_FrontFacing;
-    const mediump vec3 N_vert = (is_front ? 1.0 : -1.0) * safe_norm(n_in);
-    const mediump vec3 T = safe_norm(fs_in_attr1_p.xyz);
-    const mediump vec3 B = safe_norm(cross(n_in, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
-    const mediump float nx = fma(2.0, nrm_tex.x, -1.0) * fma(2.0, nrm_tex.w, -1.0);
-    const mediump float ny = fma(2.0, nrm_tex.y, -1.0);
-    const mediump float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
-    const mediump vec3 N = safe_norm(B * nx + (T * ny + N_vert * nz));
+    const vec3 N_vert = (is_front ? 1.0 : -1.0) * safe_norm(n_in);
+    const vec3 T = safe_norm(fs_in_attr1_p.xyz);
+    const vec3 B = safe_norm(cross(n_in, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
+    const float nx = fma(2.0, float(nrm_tex.x), -1.0) * fma(2.0, float(nrm_tex.w), -1.0);
+    const float ny = fma(2.0, float(nrm_tex.y), -1.0);
+    const float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
+    const vec3 N = safe_norm(B * nx + (T * ny + N_vert * nz));
 
     const vec3 wpos = vec3(s1_row_dot(d0 + 20u, clip_in), s1_row_dot(d0 + 24u, clip_in), s1_row_dot(d0 + 28u, clip_in));
     const float inv_w = 1.0 / s1_row_dot(d0 + 32u, clip_in);
     const vec3 cam_pos = vec3(s1f(d0 + 183u), s1f(d0 + 187u), s1f(d0 + 191u));
-    const mediump vec3 V = safe_norm((-wpos) * inv_w + cam_pos);
+    const vec3 V = safe_norm((-wpos) * inv_w + cam_pos);
 
-    const mediump vec3 L = safe_norm(fma(vec3(2.0), ldir_tex.rgb, vec3(-1.0)));
-    const mediump vec3 H = safe_norm(V + L);
+    const vec3 L = safe_norm(fma(vec3(2.0), vec3(ldir_tex.rgb), vec3(-1.0)));
+    const vec3 H = safe_norm(V + L);
     const mediump float gloss_scale = s5f(d4 + 8u) * 0.00390625;
     const mediump float gloss = gloss_tex * gloss_scale;
     const float spec_pow = exp2(13.0 * float(gloss));
@@ -137,7 +137,7 @@ void main() {
     const float spec_exp = max(1.0, (spec_pow * atten_mix) / (spec_pow * 0.0100021362 + atten_mix));
 
     const mediump float VdotH = clamp(dot(V, H), 0.0, 1.0);
-    const float NdotH = clamp(float(dot(N, H)), 0.0, 1.0);
+    const float NdotH = clamp(dot(N, H), 0.0, 1.0);
     const mediump float ndotl_raw = dot(N, L);
     const mediump float NdotL = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
     const mediump float fresnel = schlick5(1.0 - VdotH);
@@ -147,7 +147,7 @@ void main() {
     const mediump vec3 lcol_sq = vec3(s7f(d6 + 0u), s7f(d6 + 1u), s7f(d6 + 2u)) * lcol_tex.rgb * lcol_tex.rgb * s2f(d1 + 43u);
     const mediump float lmap_w_m = lmap_w;
     const mediump vec3 lcol_dir = lcol_sq * lmap_w_m;
-    const mediump float spec_brdf = ((NdotH > 0.0) ? exp2(spec_exp * log2(NdotH)) : 0.0) * (0.125 * spec_exp + 0.25);
+    const float spec_brdf = ((NdotH > 0.0) ? exp2(spec_exp * log2(NdotH)) : 0.0) * (0.125 * spec_exp + 0.25);
     const mediump vec3 out_spec = (F * (lcol_dir * spec_brdf)) * (vec3(s5f(d4 + 4u), s5f(d4 + 5u), s5f(d4 + 6u)) * s2f(d1 + 12u));
     const mediump vec3 out_diff = (fma(-F0, vec3(NdotL), vec3(NdotL)) * lcol_dir + (lcol_sq - lcol_dir)) * (1.0 - F0);
 

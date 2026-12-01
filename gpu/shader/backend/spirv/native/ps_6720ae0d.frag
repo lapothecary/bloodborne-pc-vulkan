@@ -96,10 +96,10 @@ void main() {
 
     // Issue all implicit-LOD textures in one parallel wave (no serial stall on live pixels),
     // then early-exit before 4-tap 4K CSM, lightmap specular, wrap/SSS, 4 lights, and fog.
-    mediump vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), dither_uv);
-    mediump vec4 tex7 = texture(sampler2D(fs_img8, fs_samp5), xform_uv(d2, fs_in_attr3_p.xy));
-    mediump vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d2 + 12u, fs_in_attr3_p.xy));
-    mediump vec4 tex2 = texture(sampler2D(fs_img2, fs_samp2), fs_in_attr3_p.zw);
+    vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), dither_uv);
+    vec4 tex7 = texture(sampler2D(fs_img8, fs_samp5), xform_uv(d2, fs_in_attr3_p.xy));
+    vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d2 + 12u, fs_in_attr3_p.xy));
+    vec4 tex2 = texture(sampler2D(fs_img2, fs_samp2), fs_in_attr3_p.zw);
     mediump vec4 tex3 = texture(sampler2D(fs_img3, fs_samp2), fs_in_attr3_p.zw);
     mediump vec4 tex4 = texture(sampler2D(fs_img4, fs_samp3), xform_uv(d2 + 8u, fs_in_attr3_p.xy));
     mediump vec4 tex5 = texture(sampler2D(fs_img5, fs_samp3), xform_uv(d2 + 4u, fs_in_attr3_p.xy));
@@ -107,24 +107,24 @@ void main() {
 
     uint inst_off = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
     uint tint_base = (inst_off + 7u) * 4u + d3;
-    mediump float alpha_base = tex7.w * fs_in_attr2_p.w;
-    mediump float out_alpha = alpha_base * ssbo_4.data[tint_base + 3u];
+    float alpha_base = tex7.w * fs_in_attr2_p.w;
+    float out_alpha = alpha_base * ssbo_4.data[tint_base + 3u];
     bool do_demote = (s5f(d4 + 20u) > s5f(d4 + 21u) * (tex0.w - 0.5) + alpha_base) || (out_alpha == 0.0);
     if (do_demote) {
         demote;
         return;
     }
 
-    mediump vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
-    mediump vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
-    mediump vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
-    mediump vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
+    vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
+    vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
+    vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
+    vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
 
-    mediump float nx = fma(2.0, tex1.x, -1.0) * fma(2.0, tex1.w, -1.0);
-    mediump float ny = fma(2.0, tex1.y, -1.0);
-    mediump float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
-    mediump vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
-    mediump vec3 V = safe_norm(fs_in_attr5_p.xyz);
+    float nx = fma(2.0, float(tex1.x), -1.0) * fma(2.0, float(tex1.w), -1.0);
+    float ny = fma(2.0, float(tex1.y), -1.0);
+    float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
+    vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
+    vec3 V = safe_norm(fs_in_attr5_p.xyz);
 
     // View-space position & gated 4-tap CSM shadow lookup
     vec4 ndc4 = vec4(ndc, 1.0);
@@ -168,7 +168,7 @@ void main() {
     float spec_denom_bias = spec_exp_raw * 0.0100021362;
 
     // Directional lightmap diffuse & specular
-    mediump vec3 lm_dir = safe_norm(fma(vec3(2.0), tex2.xyz, vec3(-1.0)));
+    vec3 lm_dir = safe_norm(fma(vec3(2.0), vec3(tex2.xyz), vec3(-1.0)));
     float lm_factor = clamp(s2f(d1 + 41u) + float(tex2.w), 0.0, 1.0);
     mediump vec3 lm_col = s2f(d1 + 43u) * (tex3.xyz * (s6v3(d5) * tex3.xyz));
     mediump float lm_factor_m = lm_factor;
@@ -180,20 +180,20 @@ void main() {
 
     mediump vec3 lm_spec = vec3(0.0);
     if (ao > 0.0 && lm_factor > 0.0) {
-        mediump vec3 H_lm = safe_norm(V + lm_dir);
-        float lm_nh_c = clamp(float(dot(H_lm, N)), 0.0, 1.0);
+        vec3 H_lm = safe_norm(V + lm_dir);
+        float lm_nh_c = clamp(dot(H_lm, N), 0.0, 1.0);
         if (lm_nh_c > 0.0) {
             float lm_area = max(0.00100000005, exp2(s2f(d1 + 42u) * log2(lm_factor))) * (100.0 - s2f(d1 + 40u)) + s2f(d1 + 40u);
             float lm_exp = max(1.0, (spec_exp_raw * lm_area) * (1.0 / (spec_denom_bias + lm_area)));
-            mediump float lm_nh = exp2(lm_exp * log2(lm_nh_c)) * (ao * (0.125 * lm_exp + 0.25));
+            float lm_nh = exp2(lm_exp * log2(lm_nh_c)) * (float(ao) * (0.125 * lm_exp + 0.25));
             mediump float lm_vh = schlick5(dot(V, H_lm));
             lm_spec = ((-spec) * lm_vh + (spec + lm_vh)) * (lm_dir_col * lm_nh);
         }
     }
 
     // Direct Lights 0 & 1 (standard or subsurface-wrap)
-    mediump vec3 L0 = s8v3(d7);
-    mediump vec3 L1 = s8v3(d7 + 4u);
+    vec3 L0 = s8v3(d7);
+    vec3 L1 = s8v3(d7 + 4u);
     mediump float wrap = s7f(d6 + 4u) * fs_in_attr2_p.y;
     mediump float ndotl0 = dot(L0, N);
     mediump float ndotl1 = dot(L1, N);
@@ -213,51 +213,51 @@ void main() {
     mediump vec3 spec_acc = vec3(0.0);
     mediump float h_fade0 = clamp(ndotl0 * 16.0, 0.0, 1.0);
     if (h_fade0 > 0.0) {
-        mediump vec3 H0 = safe_norm(V + L0);
-        float nh0_c = clamp(float(dot(H0, N)), 0.0, 1.0);
+        vec3 H0 = safe_norm(V + L0);
+        float nh0_c = clamp(dot(H0, N), 0.0, 1.0);
         if (nh0_c > 0.0) {
             float exp0 = max(1.0, (s8f(d7 + 3u) * spec_exp_raw) * (1.0 / (spec_denom_bias + s8f(d7 + 3u))));
-            mediump float nh0 = exp2(exp0 * log2(nh0_c)) * (exp0 * 0.125 + 0.25);
+            float nh0 = exp2(exp0 * log2(nh0_c)) * (exp0 * 0.125 + 0.25);
             mediump float vh0 = schlick5(dot(V, H0));
             spec_acc += (h_fade0 * (nh0 * (s8v3(d7 + 32u) * shadow_lm))) * ((-spec) * vh0 + (spec + vh0));
         }
     }
     mediump float h_fade1 = clamp(ndotl1 * 16.0, 0.0, 1.0);
     if (h_fade1 > 0.0) {
-        mediump vec3 H1 = safe_norm(V + L1);
-        float nh1_c = clamp(float(dot(H1, N)), 0.0, 1.0);
+        vec3 H1 = safe_norm(V + L1);
+        float nh1_c = clamp(dot(H1, N), 0.0, 1.0);
         if (nh1_c > 0.0) {
             float exp1 = max(1.0, (s8f(d7 + 7u) * spec_exp_raw) * (1.0 / (spec_denom_bias + s8f(d7 + 7u))));
-            mediump float nh1 = exp2(exp1 * log2(nh1_c)) * (0.125 * exp1 + 0.25);
+            float nh1 = exp2(exp1 * log2(nh1_c)) * (0.125 * exp1 + 0.25);
             mediump float vh1 = schlick5(dot(V, H1));
             spec_acc += ((-spec) * vh1 + (spec + vh1)) * (h_fade1 * (nh1 * s8v3(d7 + 36u)));
         }
     }
 
     if (ssbo_8.data[d7 + 64u] > 0u) {
-        mediump vec3 L2 = s8v3(d7 + 8u);
+        vec3 L2 = s8v3(d7 + 8u);
         mediump float hw2 = fma(0.5, dot(L2, N), 0.5);
         mediump float c2 = clamp(hw2 * hw2, 0.0, 1.0);
         diff_acc = s8v3(d7 + 24u) * ((-spec) * c2 + c2) + diff_acc;
-        mediump vec3 H2 = safe_norm(V + L2);
-        float nh2_c = clamp(float(dot(H2, N)), 0.0, 1.0);
+        vec3 H2 = safe_norm(V + L2);
+        float nh2_c = clamp(dot(H2, N), 0.0, 1.0);
         if (nh2_c > 0.0) {
             float exp2_v = max(1.0, (s8f(d7 + 11u) * spec_exp_raw) * (1.0 / (spec_denom_bias + s8f(d7 + 11u))));
-            mediump float nh2 = exp2(exp2_v * log2(nh2_c)) * (0.125 * exp2_v + 0.25);
+            float nh2 = exp2(exp2_v * log2(nh2_c)) * (0.125 * exp2_v + 0.25);
             mediump float vh2 = schlick5(dot(V, H2));
             spec_acc += (nh2 * s8v3(d7 + 40u)) * ((-spec) * vh2 + (spec + vh2));
         }
     }
     if (ssbo_8.data[d7 + 65u] > 0u) {
-        mediump vec3 L3 = s8v3(d7 + 12u);
+        vec3 L3 = s8v3(d7 + 12u);
         mediump float hw3 = fma(0.5, dot(L3, N), 0.5);
         mediump float c3 = clamp(hw3 * hw3, 0.0, 1.0);
         diff_acc = s8v3(d7 + 28u) * ((-spec) * c3 + c3) + diff_acc;
-        mediump vec3 H3 = safe_norm(V + L3);
-        float nh3_c = clamp(float(dot(H3, N)), 0.0, 1.0);
+        vec3 H3 = safe_norm(V + L3);
+        float nh3_c = clamp(dot(H3, N), 0.0, 1.0);
         if (nh3_c > 0.0) {
             float exp3_v = max(1.0, (s8f(d7 + 15u) * spec_exp_raw) * (1.0 / (spec_denom_bias + s8f(d7 + 15u))));
-            mediump float nh3 = exp2(exp3_v * log2(nh3_c)) * (0.125 * exp3_v + 0.25);
+            float nh3 = exp2(exp3_v * log2(nh3_c)) * (0.125 * exp3_v + 0.25);
             mediump float vh3 = schlick5(dot(V, H3));
             spec_acc += (nh3 * s8v3(d7 + 44u)) * ((-spec) * vh3 + (spec + vh3));
         }

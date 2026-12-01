@@ -92,27 +92,27 @@ void main() {
 
     float inv_w = 1.0 / fs_in_attr3_p.w;
     vec2 screen_uv = vec2(fma(0.5, fs_in_attr3_p.x * inv_w, 0.5), fma(-0.5, fs_in_attr3_p.y * inv_w, 0.5));
-    mediump vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), xform_uv(d0 + 12u, fs_in_attr5_p.xy));
-    mediump vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d0 + 8u, fs_in_attr5_p.xy));
+    vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), xform_uv(d0 + 12u, fs_in_attr5_p.xy));
+    vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d0 + 8u, fs_in_attr5_p.xy));
     mediump vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), xform_uv(d0 + 4u, fs_in_attr5_p.xy));
     mediump vec4 tex3 = texture(sampler2D(fs_img3, fs_samp2), screen_uv);
     mediump vec4 tex7 = texture(sampler2D(fs_img7, fs_samp4), xform_uv(d0, fs_in_attr5_p.xy));
 
-    mediump vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
-    mediump vec3 N_vert = is_front ? n_unit : -n_unit;
-    mediump vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
-    mediump vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz)) * fs_in_attr1_p.w;
+    vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
+    vec3 N_vert = is_front ? n_unit : -n_unit;
+    vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
+    vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz)) * fs_in_attr1_p.w;
 
-    mediump float nx = fma(2.0, tex0.x, -1.0) * fma(2.0, tex0.w, -1.0);
-    mediump float ny = fma(2.0, tex0.y, -1.0);
-    mediump float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
-    mediump vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
+    float nx = fma(2.0, tex0.x, -1.0) * fma(2.0, tex0.w, -1.0);
+    float ny = fma(2.0, tex0.y, -1.0);
+    float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
+    vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
-    mediump vec3 V = safe_norm(fs_in_attr4_p.xyz);
-    mediump float NdotV = dot(N, V);
-    mediump vec3 R = -V + N * (NdotV * 2.0);
+    vec3 V = safe_norm(fs_in_attr4_p.xyz);
+    float NdotV = dot(N, V);
+    vec3 R = -V + N * (NdotV * 2.0);
 
-    mediump float gloss = tex1.x * (s2f(d1 + 8u) * 0.00390625);
+    float gloss = tex1.x * (s2f(d1 + 8u) * 0.00390625);
 
     uint inst_off = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
     uint sh_base = (inst_off + 8u) * 4u + d2;
@@ -146,8 +146,8 @@ void main() {
     }
     mediump vec3 sh_rgb = vec3(eval_sh(sh_base + 4u, N), eval_sh(sh_base + 8u, N), eval_sh(sh_base + 12u, N));
 
-    mediump vec3 L0 = s4v3(d3);
-    mediump vec3 L1 = s4v3(d3 + 4u);
+    vec3 L0 = s4v3(d3);
+    vec3 L1 = s4v3(d3 + 4u);
     mediump float dn0 = dot(L0, N);
     mediump float dn1 = dot(L1, N);
     mediump float nl0 = max(dn0, -dn0 * 0.85);
@@ -157,56 +157,56 @@ void main() {
     mediump vec3 diff_acc = (s4v3(d3 + 16u) * sh_shadow) * ((-spec) * nl0_c + nl0_c)
                   + s4v3(d3 + 20u) * ((-spec) * nl1_c + nl1_c);
 
-    float spec_exp_raw = exp2(13.0 * float(gloss));
+    float spec_exp_raw = exp2(13.0 * gloss);
     float spec_denom_bias = spec_exp_raw * 0.0100021362;
     mediump vec3 spec_acc = vec3(0.0);
     mediump float h_fade0 = clamp(nl0 * 16.0, 0.0, 1.0);
     if (h_fade0 > 0.0) {
-        mediump vec3 H0 = safe_norm(V + L0);
-        float nh0_c = clamp(float(dot(H0, N)), 0.0, 1.0);
+        vec3 H0 = safe_norm(V + L0);
+        float nh0_c = clamp(dot(H0, N), 0.0, 1.0);
         if (nh0_c > 0.0) {
             float exp0 = max(1.0, (s4f(d3 + 3u) * spec_exp_raw) * (1.0 / (spec_denom_bias + s4f(d3 + 3u))));
-            mediump float nh0 = exp2(exp0 * log2(nh0_c)) * (0.125 * exp0 + 0.25);
+            float nh0 = exp2(exp0 * log2(nh0_c)) * (0.125 * exp0 + 0.25);
             mediump float vh0 = schlick5(dot(V, H0));
             spec_acc += (h_fade0 * (nh0 * (s4v3(d3 + 32u) * sh_shadow))) * ((-spec) * vh0 + (spec + vh0));
         }
     }
     mediump float h_fade1 = clamp(nl1 * 16.0, 0.0, 1.0);
     if (h_fade1 > 0.0) {
-        mediump vec3 H1 = safe_norm(V + L1);
-        float nh1_c = clamp(float(dot(H1, N)), 0.0, 1.0);
+        vec3 H1 = safe_norm(V + L1);
+        float nh1_c = clamp(dot(H1, N), 0.0, 1.0);
         if (nh1_c > 0.0) {
             float exp1 = max(1.0, (s4f(d3 + 7u) * spec_exp_raw) * (1.0 / (spec_denom_bias + s4f(d3 + 7u))));
-            mediump float nh1 = exp2(exp1 * log2(nh1_c)) * (exp1 * 0.125 + 0.25);
+            float nh1 = exp2(exp1 * log2(nh1_c)) * (exp1 * 0.125 + 0.25);
             mediump float vh1 = schlick5(dot(V, H1));
             spec_acc += ((-spec) * vh1 + (spec + vh1)) * (h_fade1 * (nh1 * s4v3(d3 + 36u)));
         }
     }
 
     if (ssbo_4.data[d3 + 64u] > 0u) {
-        mediump vec3 L2 = s4v3(d3 + 8u);
+        vec3 L2 = s4v3(d3 + 8u);
         mediump float hw2 = fma(0.5, dot(L2, N), 0.5);
         mediump float c2 = clamp(hw2 * hw2, 0.0, 1.0);
         diff_acc = s4v3(d3 + 24u) * ((-spec) * c2 + c2) + diff_acc;
-        mediump vec3 H2 = safe_norm(V + L2);
-        float nh2_c = clamp(float(dot(H2, N)), 0.0, 1.0);
+        vec3 H2 = safe_norm(V + L2);
+        float nh2_c = clamp(dot(H2, N), 0.0, 1.0);
         if (nh2_c > 0.0) {
             float exp2_v = max(1.0, (s4f(d3 + 11u) * spec_exp_raw) * (1.0 / (spec_denom_bias + s4f(d3 + 11u))));
-            mediump float nh2 = exp2(exp2_v * log2(nh2_c)) * (0.125 * exp2_v + 0.25);
+            float nh2 = exp2(exp2_v * log2(nh2_c)) * (0.125 * exp2_v + 0.25);
             mediump float vh2 = schlick5(dot(V, H2));
             spec_acc += (nh2 * s4v3(d3 + 40u)) * ((-spec) * vh2 + (spec + vh2));
         }
     }
     if (ssbo_4.data[d3 + 65u] > 0u) {
-        mediump vec3 L3 = s4v3(d3 + 12u);
+        vec3 L3 = s4v3(d3 + 12u);
         mediump float hw3 = fma(0.5, dot(L3, N), 0.5);
         mediump float c3 = clamp(hw3 * hw3, 0.0, 1.0);
         diff_acc = s4v3(d3 + 28u) * ((-spec) * c3 + c3) + diff_acc;
-        mediump vec3 H3 = safe_norm(V + L3);
-        float nh3_c = clamp(float(dot(H3, N)), 0.0, 1.0);
+        vec3 H3 = safe_norm(V + L3);
+        float nh3_c = clamp(dot(H3, N), 0.0, 1.0);
         if (nh3_c > 0.0) {
             float exp3_v = max(1.0, (s4f(d3 + 15u) * spec_exp_raw) * (1.0 / (spec_denom_bias + s4f(d3 + 15u))));
-            mediump float nh3 = exp2(exp3_v * log2(nh3_c)) * (0.125 * exp3_v + 0.25);
+            float nh3 = exp2(exp3_v * log2(nh3_c)) * (0.125 * exp3_v + 0.25);
             mediump float vh3 = schlick5(dot(V, H3));
             spec_acc += (nh3 * s4v3(d3 + 44u)) * ((-spec) * vh3 + (spec + vh3));
         }

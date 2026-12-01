@@ -96,10 +96,10 @@ vec2 sample_vsm_pcss(texture2DArray sm_tex, vec3 sv, float sh_dist, out float ou
     return vsm;
 }
 
-mediump mat2x3 eval_vsm_point_light(uint base, vec3 L_vec, float d2, texture2DArray sm_tex, vec3 pos, mediump vec3 N, mediump vec3 V_dir, mediump vec3 R_v, float exp_13, mediump float trans, mediump float rim_factor) {
-    mediump vec3 L = L_vec * safe_rsq(d2);
-    mediump float NdotL = dot(N, L);
-    float RdotL_c = clamp(float(dot(R_v, L)), 0.0, 1.0);
+mediump mat2x3 eval_vsm_point_light(uint base, vec3 L_vec, float d2, texture2DArray sm_tex, vec3 pos, vec3 N, vec3 V_dir, vec3 R_v, float exp_13, mediump float trans, mediump float rim_factor) {
+    vec3 L = L_vec * safe_rsq(d2);
+    float NdotL = dot(N, L);
+    float RdotL_c = clamp(dot(R_v, L), 0.0, 1.0);
     if (NdotL <= 0.0 && trans == 0.0 && RdotL_c <= 0.0) {
         return mat2x3(vec3(0.0), vec3(0.0));
     }
@@ -126,7 +126,7 @@ mediump mat2x3 eval_vsm_point_light(uint base, vec3 L_vec, float d2, texture2DAr
     if (RdotL_c > 0.0) {
         float l_exp = s2f(base + 7u);
         float spec_pow = max(1.0, (l_exp * exp_13) / (exp_13 * 0.0100021362 + l_exp));
-        mediump float spec_brdf = exp2((0.25 * spec_pow) * log2(RdotL_c)) * (0.125 * spec_pow + 0.25);
+        float spec_brdf = exp2((0.25 * spec_pow) * log2(RdotL_c)) * (0.125 * spec_pow + 0.25);
         spec_contrib = (att2 * sh_factor) * (s2_v3(base + 8u) * spec_brdf);
     }
 
@@ -136,7 +136,7 @@ mediump mat2x3 eval_vsm_point_light(uint base, vec3 L_vec, float d2, texture2DAr
         diff_contrib = sh_factor * (light_col * (att2 * clamp(NdotL, 0.0, 1.0)));
     } else {
         mediump float wrap = (att2 * sh_factor) * (max(0.0, trans + NdotL) / fma(2.0, trans, 1.0));
-        float lv_c = clamp(float(dot(L, V_dir)), 0.0, 1.0);
+        float lv_c = clamp(dot(L, V_dir), 0.0, 1.0);
         mediump float trans_spec = ((lv_c > 0.0) ? exp2((s2f(base + 13u) * 32.0) * log2(lv_c)) : 0.0) * (s2f(base + 12u) * rim_factor);
         diff_contrib = light_col * (wrap + trans * (att2 * trans_spec));
     }
@@ -189,26 +189,26 @@ void main() {
         return;
     }
 
-    mediump vec4 t_norm = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
-    mediump vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
-    mediump vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
-    mediump vec3 N = vec3(
+    vec4 t_norm = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
+    vec3 n_raw = fma(vec3(2.0), t_norm.xyz, vec3(-1.0));
+    vec3 n_ts = n_raw * safe_rsq(dot(n_raw, n_raw));
+    vec3 N = vec3(
         dot(s1_v3(d0 + 16u), n_ts),
         dot(s1_v3(d0 + 20u), n_ts),
         dot(s1_v3(d0 + 24u), n_ts)
     );
 
-    mediump vec3 V_dir = pos * safe_rsq(dot(pos, pos));
-    mediump vec3 R_v = V_dir - N * (2.0 * dot(N, V_dir));
+    vec3 V_dir = pos * safe_rsq(dot(pos, pos));
+    vec3 R_v = V_dir - N * (2.0 * dot(N, V_dir));
     mediump float rim = max(0.0, 1.0 + dot(-V_dir, N));
     mediump float rim_factor = 0.25 * (rim * rim);
 
     mediump float ao = textureLod(sampler2D(fs_img2, fs_samp1), uv, 0.0).x;
     mediump vec3 albedo = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0).xyz;
     mediump vec3 albedo2 = albedo * albedo;
-    mediump vec4 t_mat = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0);
+    vec4 t_mat = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0);
 
-    float exp_13 = exp2(13.0 * float(t_mat.x));
+    float exp_13 = exp2(13.0 * t_mat.x);
     mediump float trans = 10.0 * t_mat.y;
 
     mediump vec3 diff_acc = vec3(0.0);
