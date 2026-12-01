@@ -53,13 +53,33 @@ void main() {
     const vec2 ddx_uv = dFdx(uv_origin);
     const vec2 ddy_uv = dFdy(uv_origin);
 
+    // Corner circle cull (21.46% of screen has edge_fade == 0 -> alpha_fade == 0):
+    // exit BEFORE depth/normal fetches and all 4x4 matrix math (100% bit-exact).
+    const vec2 centered_uv = uv_origin - vec2(0.5);
+    const mediump float edge_fade = 1.0 - min(1.0, dot(centered_uv, centered_uv) * 4.0);
+    if (edge_fade <= 0.0) {
+        frag_color0 = vec4(0.0);
+        return;
+    }
+
     const float depth = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).r;
     if (!(1.0 > depth)) {
         frag_color0 = vec4(0.0);
         return;
     }
 
-    const mediump vec3 gbuf_n_raw = texture(sampler2D(fs_img1, fs_samp1), uv).rgb * 2.0 - 1.0;
+    const float min_reflect_z = load_cb(b0, 64u);
+    const float depth_param0  = load_cb(b0, 68u);
+    const float depth_param1  = load_cb(b0, 69u);
+    const float max_ray_dist  = load_cb(b0, 78u);
+    const bool std_proj = (depth_param0 > 1.0) && (depth_param1 < 0.0) && (max_ray_dist > 0.0);
+    const float z_limit = std_proj ? min(1.0, depth_param0 + depth_param1 / max_ray_dist) : 1.0;
+    if (std_proj && min_reflect_z >= 0.0 && depth >= z_limit) {
+        frag_color0 = vec4(0.0);
+        return;
+    }
+
+    const mediump vec3 gbuf_n_raw = textureLod(sampler2D(fs_img1, fs_samp1), uv, 0.0).rgb * 2.0 - 1.0;
     const vec3 n_ws = vec3(gbuf_n_raw) * safe_rsq(dot(vec3(gbuf_n_raw), vec3(gbuf_n_raw)));
 
     const vec3 vrow0 = vec3(load_cb(b0, 32u), load_cb(b0, 33u), load_cb(b0, 34u));
@@ -80,7 +100,6 @@ void main() {
     const vec3 r_raw = v_vs - n_vs * (2.0 * dot(v_vs, n_vs));
     const vec3 r_vs = r_raw * safe_rsq(dot(r_raw, r_raw));
 
-    const float min_reflect_z = load_cb(b0, 64u);
     if (!(min_reflect_z <= r_vs.z)) {
         frag_color0 = vec4(0.0);
         return;
@@ -88,9 +107,6 @@ void main() {
 
     const mediump float dir_fade_lin = clamp(r_vs.z - min_reflect_z, 0.0, 1.0);
     const mediump float dir_fade = dir_fade_lin * dir_fade_lin;
-    const vec2 centered_uv = uv_origin - vec2(0.5);
-    const mediump float edge_dist = clamp(length(centered_uv) * 2.0, 0.0, 1.0);
-    const mediump float edge_fade = 1.0 - edge_dist * edge_dist;
     const mediump float alpha_fade = min(1.0, min(dir_fade, edge_fade));
     if (alpha_fade <= 0.0) {
         frag_color0 = vec4(0.0);
@@ -135,10 +151,7 @@ void main() {
 
     const float min_thickness   = load_cb(b0, 76u);
     const float thickness_scale = load_cb(b0, 77u);
-    const float max_ray_dist    = load_cb(b0, 78u);
     const float init_offset     = load_cb(b0, 79u);
-    const float depth_param0    = load_cb(b0, 68u);
-    const float depth_param1    = load_cb(b0, 69u);
 
     const vec3 base_step = (d_uvz_unit / (eff_screen_steps * uv_len)) * (1.0 + init_offset);
 
@@ -150,19 +163,22 @@ void main() {
     float hit_scene_depth = depth;
 
     const float neg_depth_param1 = -depth_param1;
+    const float abs_base_dz = abs(base_step.z);
+    float step_dz = abs_base_dz;
     for (int i = 0; i < max_steps; ++i) {
-        if (ray_pos.x < 0.0 || ray_pos.x > 1.0 || ray_pos.y < 0.0 || ray_pos.y > 1.0 || ray_pos.z >= 1.0) {
+        if (any(lessThan(ray_pos.xy, vec2(0.0))) || any(greaterThan(ray_pos.xy, vec2(1.0))) || ray_pos.z >= z_limit) {
             break;
         }
-        const float denom = depth_param0 - ray_pos.z;
-        if ((denom > 0.0 && neg_depth_param1 > max_ray_dist * denom) ||
-            (denom < 0.0 && neg_depth_param1 < max_ray_dist * denom)) {
-            break;
+        if (!std_proj) {
+            const float denom = depth_param0 - ray_pos.z;
+            if ((denom > 0.0 && neg_depth_param1 > max_ray_dist * denom) ||
+                (denom < 0.0 && neg_depth_param1 < max_ray_dist * denom)) {
+                break;
+            }
         }
 
         const float scene_depth = textureLod(sampler2D(fs_img0, fs_samp0), ray_pos.xy, 0.0).r;
         const float depth_diff = ray_pos.z - scene_depth;
-        const float step_dz = abs(ray_pos.z - prev_pos.z);
         const float step_thickness = max(min_thickness, thickness_scale * step_dz) + step_dz;
 
         if (depth_diff >= 0.0 && depth_diff < step_thickness) {
@@ -175,8 +191,9 @@ void main() {
 
         prev_pos = ray_pos;
         const float fi = float(i + 1);
-        const float stride = 1.0 + 0.05 * fi + 0.004 * (fi * fi);
+        const float stride = fma(0.004 * fi, fi, fma(0.05, fi, 1.0));
         ray_pos += base_step * stride;
+        step_dz = abs_base_dz * stride;
     }
 
     if (!hit) {

@@ -93,7 +93,7 @@ void main() {
 
     const vec2 ndc = fs_in_attr0_p.xy * (1.0 / fs_in_attr0_p.w);
     const vec2 screen_uv = vec2(fma(0.5, ndc.x, 0.5), fma(-0.5, ndc.y, 0.5));
-    const float depth = texture(sampler2D(fs_img0, fs_samp0), screen_uv).x;
+    const float depth = textureLod(sampler2D(fs_img0, fs_samp0), screen_uv, 0.0).x;
 
     const vec4 clip_p = vec4(ndc.x, ndc.y, depth, 1.0);
     const float loc_w = dot(s1v4(d0 + 12u), clip_p);
@@ -108,6 +108,11 @@ void main() {
     if (!in_box) {
         demote;
     }
+    const float keep_box = (!in_box || helperInvocationEXT()) ? 0.0 : 1.0;
+    const float row_box = float((keep_box + abs(dFdxFine(keep_box))) > 0.0);
+    if ((row_box + abs(dFdyFine(row_box))) == 0.0) {
+        return;
+    }
 
     const vec2 decal_uv = vec2(loc_x, loc_z);
     const vec4 albedo_s = texture(sampler2D(fs_img1, fs_samp1), decal_uv);
@@ -118,17 +123,23 @@ void main() {
     const float alpha = s2f(d1 + 3u) * (edge_fade * (s1f(d0 + 83u) * albedo_s.a));
     const float out_alpha = s1f(d0 + 70u) * alpha;
 
-    if (!in_box || !(0.0 < out_alpha)) {
+    const bool alpha_fail = !in_box || !(0.0 < out_alpha);
+    if (alpha_fail) {
         demote;
     }
+    const float keep = (alpha_fail || helperInvocationEXT()) ? 0.0 : 1.0;
+    const float row_alive = float((keep + abs(dFdxFine(keep))) > 0.0);
+    if ((row_alive + abs(dFdyFine(row_alive))) == 0.0) {
+        return;
+    }
 
-    const mediump vec3 n_raw = texture(sampler2D(fs_img2, fs_samp2), screen_uv).xyz;
     const mediump float shin_raw = texture(sampler2D(fs_img3, fs_samp3), decal_uv).x;
     const mediump vec3 spec_raw = texture(sampler2D(fs_img4, fs_samp3), decal_uv).xyz;
 
-    if (helperInvocationEXT()) {
+    if (keep == 0.0) {
         return;
     }
+    const mediump vec3 n_raw = textureLod(sampler2D(fs_img2, fs_samp2), screen_uv, 0.0).xyz;
 
     const float wp_w = dot(s1v4(d0 + 28u), clip_p);
     const float inv_wp_w = 1.0 / wp_w;

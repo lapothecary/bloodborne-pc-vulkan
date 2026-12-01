@@ -4,14 +4,17 @@
 // When Enhanced Fire & Embers (fx_mask & 0x80) is active on additive warm-flame draws
 // (mb_mask & 0x20), upgrades ribbons with 170-FPS 3D FBM flame sculpting, physical Blackbody
 // HDR radiation (1400K..4800K), and rising glowing micro-embers.
-#version 450
+#version 460
+precision highp float;
+precision highp int;
+layout(early_fragment_tests) in;
 
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 1) in vec4 fs_in_attr1_p;
 layout(location = 2) in vec4 fs_in_attr2_p;
 layout(location = 3) in vec4 fs_in_attr3_p;
 
-layout(location = 0) out vec4 frag_color0;
+layout(location = 0) out mediump vec4 frag_color0;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -53,24 +56,24 @@ void main() {
     const uint d0 = (b0 & 0xFFu) >> 2u;
     const uint d1 = ((b0 >> 8u) & 0xFFu) >> 2u;
 
-    const vec4 s_lo = texture(sampler2D(fs_img0, fs_samp0), fs_in_attr2_p.xy);
-    const vec4 s_hi = texture(sampler2D(fs_img0, fs_samp0), fs_in_attr3_p.xy);
+    const mediump vec4 s_lo = texture(sampler2D(fs_img0, fs_samp0), fs_in_attr2_p.xy);
+    const mediump vec4 s_hi = texture(sampler2D(fs_img0, fs_samp0), fs_in_attr3_p.xy);
 
-    const vec3 lo_sq = s_lo.rgb * s_lo.rgb;
-    const vec3 hi_sq = s_hi.rgb * s_hi.rgb;
-    const float blend_t = fs_in_attr3_p.z;
+    const mediump vec3 lo_sq = s_lo.rgb * s_lo.rgb;
+    const mediump vec3 hi_sq = s_hi.rgb * s_hi.rgb;
+    const mediump float blend_t = fs_in_attr3_p.z;
 
-    const vec3 col = fma(vec3(blend_t), hi_sq - lo_sq, lo_sq);
-    const float alpha = fma(blend_t, s_hi.a - s_lo.a, s_lo.a);
+    const mediump vec3 col = fma(vec3(blend_t), hi_sq - lo_sq, lo_sq);
+    const mediump float alpha = fma(blend_t, s_hi.a - s_lo.a, s_lo.a);
 
-    const vec4 tint = vec4(s1f(d0 + 36u), s1f(d0 + 37u), s1f(d0 + 38u), s1f(d0 + 39u)) * fs_in_attr0_p;
-    vec3 rgb_out;
-    float a_out = alpha * tint.w;
+    const mediump vec4 tint = vec4(s1f(d0 + 36u), s1f(d0 + 37u), s1f(d0 + 38u), s1f(d0 + 39u)) * fs_in_attr0_p;
+    mediump vec3 rgb_out;
+    mediump float a_out = alpha * tint.w;
     if (ssbo_1.data[d0 + 95u] == 2u) {
-        const vec3 ca = col * alpha;
-        const vec3 lo_br = (tint.rgb * ca) * 2.0;
-        const vec3 inv_t = vec3(1.0) - tint.rgb;
-        const vec3 hi_br = vec3(1.0) - 2.0 * (inv_t - alpha * (col * inv_t));
+        const mediump vec3 ca = col * alpha;
+        const mediump vec3 lo_br = (tint.rgb * ca) * 2.0;
+        const mediump vec3 inv_t = vec3(1.0) - tint.rgb;
+        const mediump vec3 hi_br = vec3(1.0) - 2.0 * (inv_t - alpha * (col * inv_t));
         rgb_out = vec3((ca.x < 0.5) ? lo_br.x : hi_br.x,
                        (ca.y < 0.5) ? lo_br.y : hi_br.y,
                        (0.5 > ca.z) ? lo_br.z : hi_br.z);
@@ -78,26 +81,34 @@ void main() {
         rgb_out = tint.rgb * col;
     }
 
-
     if (a_out > 0.0) {
-        const float luma = fma(rgb_out.z, 0.114480004,
-                           fma(rgb_out.x, 0.298909992, 0.586610019 * rgb_out.y));
-        const float luma_m1 = luma - 1.0;
+        const mediump float luma = fma(rgb_out.z, 0.114480004,
+                                   fma(rgb_out.x, 0.298909992, 0.586610019 * rgb_out.y));
+        const mediump float luma_m1 = luma - 1.0;
 
-        const float dist_xz = sqrt(fs_in_attr1_p.x * fs_in_attr1_p.x + fs_in_attr1_p.z * fs_in_attr1_p.z);
+        mediump vec3 mix1 = rgb_out;
         const float b8 = s2f(d1 + 8u);
-        const float fog_rad = clamp(b8 - b8 * exp2(-(s2f(d1 + 10u) * (dist_xz - s2f(d1 + 9u)))), 0.0, 1.0);
+        if (b8 > 0.0) {
+            const float dist_xz = sqrt(fs_in_attr1_p.x * fs_in_attr1_p.x + fs_in_attr1_p.z * fs_in_attr1_p.z);
+            const mediump float fog_rad = clamp(b8 - b8 * exp2(-(s2f(d1 + 10u) * (dist_xz - s2f(d1 + 9u)))), 0.0, 1.0);
+            if (fog_rad > 0.0) {
+                const mediump vec3 fcol1 = vec3(s2f(d1 + 4u), s2f(d1 + 5u), s2f(d1 + 6u));
+                mix1 = fma(vec3(fog_rad), fcol1 * fma(s2f(d1 + 7u), luma_m1, 1.0) - rgb_out, rgb_out);
+            }
+        }
 
-        const vec3 fcol1 = vec3(s2f(d1 + 4u), s2f(d1 + 5u), s2f(d1 + 6u));
-        const vec3 mix1 = fma(vec3(fog_rad), fcol1 * fma(s2f(d1 + 7u), luma_m1, 1.0) - rgb_out, rgb_out);
+        mediump vec3 fogged = mix1;
+        const float hf_str = s2f(d1 + 12u);
+        if (hf_str > 0.0) {
+            const float h_fac = clamp(s2f(d1 + 14u) * ((s2f(d1 + 15u) - fs_in_attr1_p.y) - s2f(d1 + 13u)), 0.0, 1.0);
+            const mediump float fog_h = clamp(hf_str * h_fac, 0.0, 1.0);
+            if (fog_h > 0.0) {
+                const mediump vec3 fcol2 = vec3(s2f(d1 + 16u), s2f(d1 + 17u), s2f(d1 + 18u));
+                fogged = fma(vec3(fog_h), fcol2 * fma(s2f(d1 + 19u), luma_m1, 1.0) - mix1, mix1);
+            }
+        }
 
-        const float h_fac = clamp(s2f(d1 + 14u) * ((s2f(d1 + 15u) - fs_in_attr1_p.y) - s2f(d1 + 13u)), 0.0, 1.0);
-        const float fog_h = clamp(s2f(d1 + 12u) * h_fac, 0.0, 1.0);
-
-        const vec3 fcol2 = vec3(s2f(d1 + 16u), s2f(d1 + 17u), s2f(d1 + 18u));
-        const vec3 fogged = fma(vec3(fog_h), fcol2 * fma(s2f(d1 + 19u), luma_m1, 1.0) - mix1, mix1);
-
-        const vec3 k_rgb = vec3(s1f(d0 + 43u), s1f(d0 + 47u), s1f(d0 + 51u));
+        const mediump vec3 k_rgb = vec3(s1f(d0 + 43u), s1f(d0 + 47u), s1f(d0 + 51u));
         rgb_out = k_rgb * fogged;
     }
 

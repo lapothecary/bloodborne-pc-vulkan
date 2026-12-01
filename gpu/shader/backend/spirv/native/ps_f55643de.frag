@@ -1,6 +1,7 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 // Native GLSL replacement for 0xf55643de (Screen-Space Cascaded Shadow + Depth Packing Pass)
+layout(early_fragment_tests) in;
 
 layout(push_constant) uniform AuxData {
     float xoffset;

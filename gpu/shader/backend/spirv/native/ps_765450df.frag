@@ -1,5 +1,7 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+precision highp float;
+precision highp int;
 
 // Bloodborne Native GLSL 460 — 0x765450df (Dithered Alpha-Test Forward + Distance/Height Fog)
 layout(location = 0) in vec4 fs_in_attr0_p;
@@ -8,7 +10,7 @@ layout(location = 2) in vec4 fs_in_attr2_p;
 layout(location = 3) in vec4 fs_in_attr3_p;
 layout(location = 4) in vec4 fs_in_attr4_p;
 
-layout(location = 0) out vec4 frag_color0;
+layout(location = 0) out mediump vec4 frag_color0;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -54,33 +56,49 @@ void main() {
     uint sb3_base = (inst_idx * 13u + 7u) * 4u + d2;
     vec4 inst_col = vec4(ssbo_3.data[sb3_base], ssbo_3.data[sb3_base + 1u], ssbo_3.data[sb3_base + 2u], ssbo_3.data[sb3_base + 3u]);
 
-    float inv_w = 1.0 / fs_in_attr3_p.w;
-    vec2 scr_uv = vec2(fma(0.5 * fs_in_attr3_p.x, inv_w, 0.5), fma(-0.5 * fs_in_attr3_p.y, inv_w, 0.5));
-    vec2 dither_uv = 0.25 * (vec2(s1f(d0 + 4u), s1f(d0 + 5u)) * scr_uv);
-    float dither_a = texture(sampler2D(fs_img0, fs_samp0), dither_uv).w;
-
     vec2 alb_uv = fs_in_attr4_p.xy * vec2(s2f(d1 + 0u), s2f(d1 + 1u)) + vec2(s2f(d1 + 2u), s2f(d1 + 3u));
     vec4 tex = texture(sampler2D(fs_img1, fs_samp1), alb_uv);
 
     float base_a = tex.w * fs_in_attr2_p.w;
     float out_a = base_a * inst_col.w;
-    if ((s4f(d3 + 20u) > (s4f(d3 + 21u) * (-0.5 + dither_a) + base_a)) || (out_a == 0.0)) {
+    float dither_scale = s4f(d3 + 21u);
+    float alpha_cmp = base_a;
+    if (dither_scale != 0.0) {
+        float inv_w = 1.0 / fs_in_attr3_p.w;
+        vec2 scr_uv = vec2(fma(0.5 * fs_in_attr3_p.x, inv_w, 0.5), fma(-0.5 * fs_in_attr3_p.y, inv_w, 0.5));
+        vec2 dither_uv = 0.25 * (vec2(s1f(d0 + 4u), s1f(d0 + 5u)) * scr_uv);
+        float dither_a = texture(sampler2D(fs_img0, fs_samp0), dither_uv).w;
+        alpha_cmp += dither_scale * (dither_a - 0.5);
+    }
+    if ((s4f(d3 + 20u) > alpha_cmp) || (out_a == 0.0)) {
         discard;
     }
 
-    vec3 mat_tint = vec3(s4f(d3 + 0u), s4f(d3 + 1u), s4f(d3 + 2u)) * tex.xyz;
-    vec3 col = mat_tint * inst_col.xyz;
-    float luma_m1 = -1.0 + (col.z * 0.114480004 + (col.x * 0.298909992 + 0.586610019 * col.y));
+    mediump vec3 mat_tint = vec3(s4f(d3 + 0u), s4f(d3 + 1u), s4f(d3 + 2u)) * tex.xyz;
+    mediump vec3 col = mat_tint * inst_col.xyz;
+    mediump float luma_m1 = -1.0 + (col.z * 0.114480004 + (col.x * 0.298909992 + 0.586610019 * col.y));
 
-    float xz_dist = sqrt(fs_in_attr1_p.x * fs_in_attr1_p.x + fs_in_attr1_p.z * fs_in_attr1_p.z);
-    float dist_fog_t = clamp(s5f(d4 + 8u) + s5f(d4 + 8u) * (-exp2(-(s5f(d4 + 10u) * (xz_dist - s5f(d4 + 9u))))), 0.0, 1.0);
-    vec3 dist_fog_col = vec3(s5f(d4 + 4u), s5f(d4 + 5u), s5f(d4 + 6u)) * (s5f(d4 + 7u) * luma_m1 + 1.0);
-    vec3 col_df = dist_fog_t * ((-mat_tint) * inst_col.xyz + dist_fog_col) + col;
+    mediump vec3 col_df = col;
+    float df_str = s5f(d4 + 8u);
+    if (df_str > 0.0) {
+        float xz_dist = sqrt(fs_in_attr1_p.x * fs_in_attr1_p.x + fs_in_attr1_p.z * fs_in_attr1_p.z);
+        mediump float dist_fog_t = clamp(df_str + df_str * (-exp2(-(s5f(d4 + 10u) * (xz_dist - s5f(d4 + 9u))))), 0.0, 1.0);
+        if (dist_fog_t > 0.0) {
+            mediump vec3 dist_fog_col = vec3(s5f(d4 + 4u), s5f(d4 + 5u), s5f(d4 + 6u)) * (s5f(d4 + 7u) * luma_m1 + 1.0);
+            col_df = dist_fog_t * (dist_fog_col - col) + col;
+        }
+    }
 
-    float h_fog_raw = clamp(s5f(d4 + 14u) * ((s5f(d4 + 15u) - fs_in_attr1_p.y) - s5f(d4 + 13u)), 0.0, 1.0);
-    float h_fog_t = clamp(s5f(d4 + 12u) * h_fog_raw, 0.0, 1.0);
-    vec3 h_fog_col = vec3(s5f(d4 + 16u), s5f(d4 + 17u), s5f(d4 + 18u)) * (s5f(d4 + 19u) * luma_m1 + 1.0);
-    vec3 out_rgb = h_fog_t * (h_fog_col - col_df) + col_df;
+    mediump vec3 out_rgb = col_df;
+    float hf_str = s5f(d4 + 12u);
+    if (hf_str > 0.0) {
+        float h_fog_raw = clamp(s5f(d4 + 14u) * ((s5f(d4 + 15u) - fs_in_attr1_p.y) - s5f(d4 + 13u)), 0.0, 1.0);
+        mediump float h_fog_t = clamp(hf_str * h_fog_raw, 0.0, 1.0);
+        if (h_fog_t > 0.0) {
+            mediump vec3 h_fog_col = vec3(s5f(d4 + 16u), s5f(d4 + 17u), s5f(d4 + 18u)) * (s5f(d4 + 19u) * luma_m1 + 1.0);
+            out_rgb = h_fog_t * (h_fog_col - col_df) + col_df;
+        }
+    }
 
     frag_color0 = vec4(out_rgb, out_a);
 }

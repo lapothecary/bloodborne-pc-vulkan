@@ -121,35 +121,41 @@ void main() {
     const float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
     const vec3 N = safe_norm(B * nx + (T * ny + N_vert * nz));
 
-    const vec3 wpos = vec3(s1_row_dot(d0 + 20u, clip_in), s1_row_dot(d0 + 24u, clip_in), s1_row_dot(d0 + 28u, clip_in));
-    const float inv_w = 1.0 / s1_row_dot(d0 + 32u, clip_in);
-    const vec3 cam_pos = vec3(s1f(d0 + 183u), s1f(d0 + 187u), s1f(d0 + 191u));
-    const vec3 V = safe_norm((-wpos) * inv_w + cam_pos);
-
-    const vec3 L = safe_norm(fma(vec3(2.0), vec3(ldir_tex.rgb), vec3(-1.0)));
-    const vec3 H = safe_norm(V + L);
     const mediump float gloss_scale = s5f(d4 + 8u) * 0.00390625;
     const mediump float gloss = gloss_tex * gloss_scale;
-    const float spec_pow = exp2(13.0 * float(gloss));
-    const float lmap_w = clamp(s2f(d1 + 41u) + float(ldir_tex.w), 0.0, 1.0);
-    const float atten_pow = max(0.00100000005, (lmap_w > 0.0) ? exp2(s2f(d1 + 42u) * log2(lmap_w)) : 0.0);
-    const float atten_mix = atten_pow * (100.0 - s2f(d1 + 40u)) + s2f(d1 + 40u);
-    const float spec_exp = max(1.0, (spec_pow * atten_mix) / (spec_pow * 0.0100021362 + atten_mix));
-
-    const mediump float VdotH = clamp(dot(V, H), 0.0, 1.0);
-    const float NdotH = clamp(dot(N, H), 0.0, 1.0);
-    const mediump float ndotl_raw = dot(N, L);
-    const mediump float NdotL = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
-    const mediump float fresnel = schlick5(1.0 - VdotH);
     const mediump vec3 F0 = (spec_tex.z == 0.0 && spec_tex.y == 0.0) ? vec3(spec_tex.x) : spec_tex;
-    const mediump vec3 F = fma(-F0, vec3(fresnel), F0 + vec3(fresnel));
-
     const mediump vec3 lcol_sq = vec3(s7f(d6 + 0u), s7f(d6 + 1u), s7f(d6 + 2u)) * lcol_tex.rgb * lcol_tex.rgb * s2f(d1 + 43u);
-    const mediump float lmap_w_m = lmap_w;
-    const mediump vec3 lcol_dir = lcol_sq * lmap_w_m;
-    const float spec_brdf = ((NdotH > 0.0) ? exp2(spec_exp * log2(NdotH)) : 0.0) * (0.125 * spec_exp + 0.25);
-    const mediump vec3 out_spec = (F * (lcol_dir * spec_brdf)) * (vec3(s5f(d4 + 4u), s5f(d4 + 5u), s5f(d4 + 6u)) * s2f(d1 + 12u));
-    const mediump vec3 out_diff = (fma(-F0, vec3(NdotL), vec3(NdotL)) * lcol_dir + (lcol_sq - lcol_dir)) * (1.0 - F0);
+    const float lmap_w = clamp(s2f(d1 + 41u) + float(ldir_tex.w), 0.0, 1.0);
+
+    mediump vec3 out_spec = vec3(0.0);
+    mediump vec3 out_diff = lcol_sq * (1.0 - F0);
+    if (lmap_w > 0.0) {
+        const vec3 wpos = vec3(s1_row_dot(d0 + 20u, clip_in), s1_row_dot(d0 + 24u, clip_in), s1_row_dot(d0 + 28u, clip_in));
+        const float inv_w = 1.0 / s1_row_dot(d0 + 32u, clip_in);
+        const vec3 cam_pos = vec3(s1f(d0 + 183u), s1f(d0 + 187u), s1f(d0 + 191u));
+        const vec3 V = safe_norm((-wpos) * inv_w + cam_pos);
+
+        const vec3 L = safe_norm(fma(vec3(2.0), vec3(ldir_tex.rgb), vec3(-1.0)));
+        const vec3 H = safe_norm(V + L);
+        const float NdotH = clamp(dot(N, H), 0.0, 1.0);
+        const mediump float ndotl_raw = dot(N, L);
+        const mediump float NdotL = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
+        const mediump float lmap_w_m = lmap_w;
+        const mediump vec3 lcol_dir = lcol_sq * lmap_w_m;
+
+        if (NdotH > 0.0) {
+            const float spec_pow = exp2(13.0 * float(gloss));
+            const float atten_pow = max(0.00100000005, exp2(s2f(d1 + 42u) * log2(lmap_w)));
+            const float atten_mix = atten_pow * (100.0 - s2f(d1 + 40u)) + s2f(d1 + 40u);
+            const float spec_exp = max(1.0, (spec_pow * atten_mix) / (spec_pow * 0.0100021362 + atten_mix));
+            const mediump float VdotH = clamp(dot(V, H), 0.0, 1.0);
+            const mediump float fresnel = schlick5(1.0 - VdotH);
+            const mediump vec3 F = fma(-F0, vec3(fresnel), F0 + vec3(fresnel));
+            const float spec_brdf = exp2(spec_exp * log2(NdotH)) * (0.125 * spec_exp + 0.25);
+            out_spec = (F * (lcol_dir * spec_brdf)) * (vec3(s5f(d4 + 4u), s5f(d4 + 5u), s5f(d4 + 6u)) * s2f(d1 + 12u));
+        }
+        out_diff = (fma(-F0, vec3(NdotL), vec3(NdotL)) * lcol_dir + (lcol_sq - lcol_dir)) * (1.0 - F0);
+    }
 
     const mediump vec3 albedo = base_tex.rgb * vec3(s5f(d4 + 0u), s5f(d4 + 1u), s5f(d4 + 2u));
     const bool blend_alpha = (s5f(d4 + 22u) != 0.0);

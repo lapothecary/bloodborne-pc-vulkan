@@ -103,17 +103,13 @@ void main() {
     float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
     vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
-    // Stage 2: View + Gloss + Specular + Uniform-gated Cubemap IBL
-    float inv_proj_w = 1.0 / s1_row_dot(d0 + 32u, fs_in_attr4_p);
-    vec3 V = safe_norm(vec3(
-        -s1_row_dot(d0 + 20u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 183u),
-        -s1_row_dot(d0 + 24u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 187u),
-        -s1_row_dot(d0 + 28u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 191u)
-    ));
-    float NdotV = dot(N, V);
-
+    // Stage 2: Gloss, Specular, Lightmap & Uniform-gated Cubemap IBL
     mediump float tex1_x = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d2 + 8u, uv0)).x;
     mediump vec3 tex3_rgb = texture(sampler2D(fs_img3, fs_samp1), xform_uv(d2 + 4u, uv0)).rgb;
+    vec4 tex2 = texture(sampler2D(fs_img2, fs_samp2), fs_in_attr3_p.zw);
+    mediump vec4 tex4 = texture(sampler2D(fs_img4, fs_samp2), fs_in_attr3_p.zw);
+    mediump vec4 tex7 = texture(sampler2D(fs_img7, fs_samp4), xform_uv(d2, uv0));
+
     mediump float gloss_scale = s4f(d3 + 8u) * 0.00390625;
     mediump float gloss = tex1_x * gloss_scale;
     bool mono_spec = (tex3_rgb.z == 0.0) && (0.0 == tex3_rgb.y);
@@ -122,8 +118,22 @@ void main() {
     uint inst_off = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
     uint sh_base = (inst_off + 8u) * 4u + d4;
     mediump float env_weight = s7f(d6 + 36u);
+    float lm_w = clamp(s2f(d1 + 41u) + float(tex2.w), 0.0, 1.0);
+    bool need_v = (env_weight != 0.0) || (lm_w > 0.0 && env_weight != 1.0);
+
+    vec3 V = vec3(0.0);
+    if (need_v) {
+        float inv_proj_w = 1.0 / s1_row_dot(d0 + 32u, fs_in_attr4_p);
+        V = safe_norm(vec3(
+            -s1_row_dot(d0 + 20u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 183u),
+            -s1_row_dot(d0 + 24u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 187u),
+            -s1_row_dot(d0 + 28u, fs_in_attr4_p) * inv_proj_w + s1f(d0 + 191u)
+        ));
+    }
+
     mediump vec3 env_spec_term = vec3(0.0);
     if (env_weight != 0.0) {
+        float NdotV = dot(N, V);
         mediump vec3 R = -V + N * (NdotV * 2.0);
         mediump float e_w0 = ssbo_5.data[sh_base];
         mediump float e_w1 = ssbo_5.data[sh_base + 1u];
@@ -145,26 +155,29 @@ void main() {
     }
 
     // Stage 3: Lightmap + Albedo -> 6-MRT export
-    vec4 tex2 = texture(sampler2D(fs_img2, fs_samp2), fs_in_attr3_p.zw);
-    mediump vec4 tex4 = texture(sampler2D(fs_img4, fs_samp2), fs_in_attr3_p.zw);
-    mediump vec4 tex7 = texture(sampler2D(fs_img7, fs_samp4), xform_uv(d2, uv0));
-
-    vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex2.xyz), vec3(-1.0)));
-    vec3 H_dir = safe_norm(V + L_dir);
-    float lm_w = clamp(s2f(d1 + 41u) + float(tex2.w), 0.0, 1.0);
-    float lm_pow = max(0.00100000005, (lm_w > 0.0) ? exp2(s2f(d1 + 42u) * log2(lm_w)) : 0.0) * (100.0 - s2f(d1 + 40u)) + s2f(d1 + 40u);
-    mediump float vh_fres = schlick5(1.0 - clamp(dot(V, H_dir), 0.0, 1.0));
-    float spec_exp_raw = exp2(13.0 * float(gloss));
-    float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
-    float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
-    float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(ndoth)) : 0.0) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
-    mediump float ndotl_raw = dot(L_dir, N);
-    mediump float nl_wrap = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
-
     mediump vec3 lm_rgb = s2f(d1 + 43u) * (tex4.xyz * (vec3(s6f(d5), s6f(d5 + 1u), s6f(d5 + 2u)) * tex4.xyz));
-    mediump float lm_w_m = lm_w;
-    mediump vec3 lm_dir_rgb = lm_w_m * lm_rgb;
-    mediump vec3 dir_spec = ((-spec) * vh_fres + (spec + vh_fres)) * (lm_dir_rgb * nh_spec);
+    mediump vec3 dir_spec = vec3(0.0);
+    mediump vec3 diff_lm = lm_rgb * (1.0 - spec);
+    if (lm_w > 0.0) {
+        vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex2.xyz), vec3(-1.0)));
+        mediump float lm_w_m = lm_w;
+        mediump vec3 lm_dir_rgb = lm_w_m * lm_rgb;
+        mediump float ndotl_raw = dot(L_dir, N);
+        mediump float nl_wrap = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
+        diff_lm = (((-spec) * nl_wrap + nl_wrap) * lm_dir_rgb + (lm_rgb - lm_dir_rgb)) * (1.0 - spec);
+        if (env_weight != 1.0) {
+            vec3 H_dir = safe_norm(V + L_dir);
+            float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
+            if (ndoth > 0.0) {
+                float lm_pow = max(0.00100000005, exp2(s2f(d1 + 42u) * log2(lm_w))) * (100.0 - s2f(d1 + 40u)) + s2f(d1 + 40u);
+                mediump float vh_fres = schlick5(1.0 - clamp(dot(V, H_dir), 0.0, 1.0));
+                float spec_exp_raw = exp2(13.0 * float(gloss));
+                float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
+                float nh_spec = exp2(spec_exp * log2(ndoth)) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
+                dir_spec = ((-spec) * vh_fres + (spec + vh_fres)) * (lm_dir_rgb * nh_spec);
+            }
+        }
+    }
     mediump vec3 env_tint = vec3(s4f(d3 + 4u), s4f(d3 + 5u), s4f(d3 + 6u)) * s2f(d1 + 12u);
 
     mediump float alpha_val = (tex7.w * fs_in_attr2_p.w) * ssbo_5.data[(inst_off + 7u) * 4u + 3u + d4];
@@ -173,7 +186,7 @@ void main() {
     mediump float mat_id = 0.00392156886 * float(floatBitsToUint(ssbo_5.data[(inst_off + 6u) * 4u + d4]));
 
     frag_color5 = vec4((env_spec_term + dir_spec) * env_tint, alpha_pass ? alpha_val : ssbo_5.data[sh_base + 3u]);
-    frag_color4 = vec4((((-spec) * nl_wrap + nl_wrap) * lm_dir_rgb + (lm_rgb - lm_dir_rgb)) * (1.0 - spec), alpha_pass ? alpha_val : 1.0);
+    frag_color4 = vec4(diff_lm, alpha_pass ? alpha_val : 1.0);
     frag_color3 = vec4(sqrt(max(spec, vec3(0.0))), alpha_pass ? alpha_val : mat_id);
     frag_color2 = vec4(vec3(s4f(d3), s4f(d3 + 1u), s4f(d3 + 2u)) * tex7.xyz, alpha_val);
     frag_color1 = vec4(gloss_scale * gloss, 0.100000001 * (s7f(d6 + 4u) * fs_in_attr2_p.y), tex4.w, alpha_zero);

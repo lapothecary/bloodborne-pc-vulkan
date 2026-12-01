@@ -689,9 +689,10 @@ void VsmBlurBatcher::FlushCopyBacks(bool allow_async) {
         for (const auto& b : pending_blurs) {
             total_texels += u64(b.dim) * u64(b.dim);
         }
-        // Offload multi-face / 256x256 VSM waves (>= 64K texels) so the ~0.03 ms submit split
-        // cost is always strictly smaller than the overlapped compute blur + copy-back duration.
-        if (total_texels >= 65536ull) {
+        // Offload multi-face waves (>= 2 faces) or >= 128x128 single faces (>= 8K texels) so
+        // 32x32/64x64 multi-face interior/Cathedral batches overlap behind 2. G-Buffer while
+        // single tiny 32x32/64x64 frames avoid an unnecessary extra submit split.
+        if (pending_blurs.size() >= 2 || total_texels >= 8192ull) {
             FlushCopyBacksAsync();
             return;
         }

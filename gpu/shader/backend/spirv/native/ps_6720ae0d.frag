@@ -89,31 +89,46 @@ void main() {
     uint d7 = (bo0.y >> 26u) & 0x3Fu;
     uint d8 = (bo0.z >> 2u) & 0x3Fu;
 
-    float inv_w = 1.0 / fs_in_attr4_p.w;
-    vec3 ndc = fs_in_attr4_p.xyz * inv_w;
-    vec2 screen_uv = vec2(fma(0.5, ndc.x, 0.5), fma(-0.5, ndc.y, 0.5));
-    vec2 dither_uv = vec2(0.25 * s1f(d0 + 4u) * screen_uv.x, 0.25 * s1f(d0 + 5u) * screen_uv.y);
-
-    // Issue all implicit-LOD textures in one parallel wave (no serial stall on live pixels),
-    // then early-exit before 4-tap 4K CSM, lightmap specular, wrap/SSS, 4 lights, and fog.
-    vec4 tex0 = texture(sampler2D(fs_img0, fs_samp0), dither_uv);
+    // Cutout alpha + uniform-gated dither FIRST, then 2x2 quad-alive early-exit
+    // before the 5 remaining anisotropic material fetches (preserving exact quad derivatives).
     vec4 tex7 = texture(sampler2D(fs_img8, fs_samp5), xform_uv(d2, fs_in_attr3_p.xy));
+    uint inst_off = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
+    uint tint_base = (inst_off + 7u) * 4u + d3;
+    float alpha_base = tex7.w * fs_in_attr2_p.w;
+    float out_alpha = alpha_base * ssbo_4.data[tint_base + 3u];
+    float dither_scale = s5f(d4 + 21u);
+    float alpha_cmp = alpha_base;
+    if (dither_scale != 0.0) {
+        float inv_w_d = 1.0 / fs_in_attr4_p.w;
+        vec2 scr_uv_d = vec2(fma(0.5 * fs_in_attr4_p.x, inv_w_d, 0.5), fma(-0.5 * fs_in_attr4_p.y, inv_w_d, 0.5));
+        vec2 dither_uv = vec2(0.25 * s1f(d0 + 4u) * scr_uv_d.x, 0.25 * s1f(d0 + 5u) * scr_uv_d.y);
+        float dither_w = texture(sampler2D(fs_img0, fs_samp0), dither_uv).w;
+        alpha_cmp += dither_scale * (dither_w - 0.5);
+    }
+    bool do_demote = (s5f(d4 + 20u) > alpha_cmp) || (out_alpha == 0.0);
+    if (do_demote) {
+        demote;
+    }
+    const float keep = (do_demote || helperInvocationEXT()) ? 0.0 : 1.0;
+    const float row_alive = float((keep + abs(dFdxFine(keep))) > 0.0);
+    if ((row_alive + abs(dFdyFine(row_alive))) == 0.0) {
+        return;
+    }
+
     vec4 tex1 = texture(sampler2D(fs_img1, fs_samp1), xform_uv(d2 + 12u, fs_in_attr3_p.xy));
     vec4 tex2 = texture(sampler2D(fs_img2, fs_samp2), fs_in_attr3_p.zw);
     mediump vec4 tex3 = texture(sampler2D(fs_img3, fs_samp2), fs_in_attr3_p.zw);
     mediump vec4 tex4 = texture(sampler2D(fs_img4, fs_samp3), xform_uv(d2 + 8u, fs_in_attr3_p.xy));
     mediump vec4 tex5 = texture(sampler2D(fs_img5, fs_samp3), xform_uv(d2 + 4u, fs_in_attr3_p.xy));
-    mediump vec4 tex6 = texture(sampler2D(fs_img7, fs_samp0), screen_uv);
-
-    uint inst_off = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
-    uint tint_base = (inst_off + 7u) * 4u + d3;
-    float alpha_base = tex7.w * fs_in_attr2_p.w;
-    float out_alpha = alpha_base * ssbo_4.data[tint_base + 3u];
-    bool do_demote = (s5f(d4 + 20u) > s5f(d4 + 21u) * (tex0.w - 0.5) + alpha_base) || (out_alpha == 0.0);
-    if (do_demote) {
-        demote;
+    if (keep == 0.0) {
         return;
     }
+
+    float inv_w = 1.0 / fs_in_attr4_p.w;
+    vec3 ndc = fs_in_attr4_p.xyz * inv_w;
+    vec2 screen_uv = vec2(fma(0.5, ndc.x, 0.5), fma(-0.5, ndc.y, 0.5));
+    mediump float ao_w = s5f(d4 + 12u);
+    mediump float ao_tex_x = (ao_w != 0.0) ? textureLod(sampler2D(fs_img7, fs_samp0), screen_uv, 0.0).x : 0.0;
 
     vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
     vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
@@ -156,7 +171,7 @@ void main() {
     }
 
     mediump float e_w3 = ssbo_4.data[(inst_off + 8u) * 4u + 3u + d3];
-    mediump float ao = ((fs_in_attr2_p.x != 0.0) ? fs_in_attr2_p.x : 1.0) * ((s5f(d4 + 12u) * tex6.x + 1.0) - s5f(d4 + 12u));
+    mediump float ao = ((fs_in_attr2_p.x != 0.0) ? fs_in_attr2_p.x : 1.0) * ((ao_w * ao_tex_x + 1.0) - ao_w);
 
     mediump vec3 shadow_rgb = (pcf - 1.0) * (vec3(s1f(d0 + 76u), s1f(d0 + 77u), s1f(d0 + 78u)) * shadow_fade) + vec3(sh_inst);
     mediump vec3 env_sh_shadow = sh_inst * fma(vec3(e_w3), shadow_rgb - 1.0, vec3(1.0));
