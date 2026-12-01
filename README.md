@@ -44,10 +44,6 @@ BloodBorne/
 
 ---
 
-## ⚠️ Known Issues
-
-- **Occasional Missing Wall / Trim Textures** — Certain architectural details (such as stone ledges or cornices) may temporarily disappear due to a known alpha-threshold bug in one native shader. A hotfix is coming shortly.
-
 
 ## ✨ Key Features
 
