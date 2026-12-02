@@ -367,6 +367,7 @@ void NativePostFx::ReleaseDisabledTargets() {
         bloom_pyramid = VideoCore::HostImage{};
         bloom_mip_extents = {};
         bloom_base_w = bloom_base_h = 0u;
+        bloom_mip_count = 0u;
     }
     if (drop_haze) {
         opaque_hdr_view.reset();
@@ -1237,13 +1238,21 @@ bool NativePostFx::EnsureInit() {
 }
 
 bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
-    // Quarter-res base at >=1080p (480x270 @ 1080p matches PS4 Yebis2, 640x360 @ 1440p, 960x540 @ 4K):
-    // 13-tap bilinear Jimenez downsample cleanly covers all 16 source pixels per 4x4 block with zero
-    // aliasing while keeping mip 0 L2-resident (~1.8 MB @ 1440p) and 4x lighter on mid-range GPUs.
-    const u32 div = (hdr_w > 1280u || hdr_h > 720u) ? 4u : 2u;
+    // Half-res base (1280x720 @ 1440p, 6 mips down to 1/64 screen) on standard GPUs so every
+    // Jimenez 13-tap downsample step is an exact overlapping 2x pass, eliminating 4x4 blocky
+    // halo staircases along high-contrast silhouettes (e.g. Hunter hat against the Moon) while
+    // running asynchronously behind MotionBlur+DoF. Low-VRAM GPUs keep quarter-res (5 mips).
+    static const bool s_allow_half_res = []() {
+        const char* env = std::getenv("BB_BLOOM_HALF_RES");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    const bool use_half_res = s_allow_half_res && !instance.IsLowVramDevice();
+    const u32 div = use_half_res ? 2u : ((hdr_w > 1280u || hdr_h > 720u) ? 4u : 2u);
     const u32 base_w = std::max(hdr_w / div, 16u);
     const u32 base_h = std::max(hdr_h / div, 16u);
-    if (bloom_pyramid && bloom_base_w == base_w && bloom_base_h == base_h) {
+    const u32 target_mips = (div == 2u && (hdr_w > 1280u || hdr_h > 720u)) ? 6u : 5u;
+    if (bloom_pyramid && bloom_base_w == base_w && bloom_base_h == base_h &&
+        bloom_mip_count == target_mips) {
         return true;
     }
 
@@ -1261,12 +1270,13 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
     for (auto& v : bloom_mip_views) {
         v.reset();
     }
+    bloom_mip_extents = {};
     bloom_pyramid = VideoCore::HostImage(device, allocator);
     bloom_pyramid.Create(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D,
         .format = vk::Format::eR16G16B16A16Sfloat,
         .extent = {base_w, base_h, 1},
-        .mipLevels = kBloomMips,
+        .mipLevels = target_mips,
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
@@ -1278,7 +1288,7 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
     });
     u32 mw = base_w;
     u32 mh = base_h;
-    for (u32 i = 0; i < kBloomMips; ++i) {
+    for (u32 i = 0; i < target_mips; ++i) {
         bloom_mip_extents[i] = vk::Extent2D{mw, mh};
         bloom_mip_views[i] = Check<"create bloom mip view">(device.createImageViewUnique({
             .image = vk::Image(bloom_pyramid),
@@ -1291,6 +1301,7 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
     }
     bloom_base_w = base_w;
     bloom_base_h = base_h;
+    bloom_mip_count = target_mips;
     return true;
 }
 
@@ -3128,10 +3139,11 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const vk::ImageView bloom_final_view =
         bloom_on ? *bloom_mip_views[0] : *dummy_black_2d_view;
     const vk::Image bloom_img = bloom_on ? vk::Image(bloom_pyramid) : vk::Image{};
-    std::array<vk::ImageView, kBloomMips> b_views{};
-    std::array<vk::Extent2D, kBloomMips> b_extents{};
+    const u32 b_mips = bloom_on ? std::clamp(bloom_mip_count, 2u, kMaxBloomMips) : 0u;
+    std::array<vk::ImageView, kMaxBloomMips> b_views{};
+    std::array<vk::Extent2D, kMaxBloomMips> b_extents{};
     if (bloom_on) {
-        for (u32 i = 0; i < kBloomMips; ++i) {
+        for (u32 i = 0; i < b_mips; ++i) {
             b_views[i] = *bloom_mip_views[i];
             b_extents[i] = bloom_mip_extents[i];
         }
@@ -3149,8 +3161,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         std::clamp(args.bloom_radius_scale > 0.05f ? args.bloom_radius_scale : 1.0f, 0.35f, 4.0f);
     const float bloom_disp =
         std::clamp(args.bloom_dispersion > 0.05f ? args.bloom_dispersion : 1.0f, 0.25f, 2.5f);
-    const float bloom_up_w = 0.52f * std::pow(bloom_disp, 0.25f);
-    const float bloom_cur_w = 0.62f;
+    const float bloom_disp_pow = std::pow(bloom_disp, 0.25f);
+    const float bloom_up_w = 0.52f * bloom_disp_pow;
+    const float bloom_cur_w = 0.58f;
+    // On the final upsample step (mip 1 -> mip 0), favor the multi-scale tent pyramid over raw
+    // unblurred mip 0 (20% vs 86%) so silhouettes against the Moon/fires have a silky optical halo
+    // rather than sharp unblurred mip-0 texel steps, while keeping total DC bloom energy matched.
+    const float bloom_up_w_mip0 = 0.86f * bloom_disp_pow;
+    const float bloom_cur_w_mip0 = 0.20f;
     const bool use_opaque_diff =
         heat_haze_on && opaque_hdr_valid && opaque_hdr_view &&
         (opaque_hdr_src_vk == hdr_image.GetImage());
@@ -3264,7 +3282,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     .imageLayout = vk::ImageLayout::eUndefined,
                 };
 
-                // Transition all 5 bloom mips to eGeneral in ONE single batched barrier.
+                // Transition all bloom mips to eGeneral in ONE single batched barrier.
                 const vk::ImageMemoryBarrier2 all_mips_to_storage{
                     .srcStageMask = init_src_stage,
                     .srcAccessMask = vk::AccessFlagBits2::eNone,
@@ -3273,14 +3291,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     .oldLayout = vk::ImageLayout::eUndefined,
                     .newLayout = vk::ImageLayout::eGeneral,
                     .image = bloom_img,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, kBloomMips, 0, 1},
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, b_mips, 0, 1},
                 };
                 cmdbuf.pipelineBarrier2(
                     {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &all_mips_to_storage});
 
-                // Downsample chain: mip 0 (prefilter + Karis + fused AutoExp hist) -> mip 1..4.
+                // Downsample chain: mip 0 (prefilter + Karis + fused AutoExp hist) -> mip 1..b_mips-1.
                 cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, bd_pipe);
-                for (u32 mip = 0; mip < kBloomMips; ++mip) {
+                for (u32 mip = 0; mip < b_mips; ++mip) {
                     const vk::ImageView src_v = (mip == 0u) ? bloom_src_view : b_views[mip - 1u];
                     const vk::ImageLayout src_l =
                         (mip == 0u) ? bloom_src_layout : vk::ImageLayout::eShaderReadOnlyOptimal;
@@ -3406,9 +3424,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     }
                 }
 
-                // Upsample chain: mip 4 -> 3 -> 2 -> 1 -> 0 (9-tap tent progressive combine).
+                // Upsample chain: coarsest mip -> ... -> 1 -> 0 (9-tap tent progressive combine).
                 cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, bu_pipe);
-                for (int mip = int(kBloomMips) - 2; mip >= 0; --mip) {
+                for (int mip = int(b_mips) - 2; mip >= 0; --mip) {
                     const u32 umip = u32(mip);
                     const vk::ImageMemoryBarrier2 to_rw{
                         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -3458,8 +3476,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                         .dst_h = dst_ext.height,
                         .radius_x = rad_x,
                         .radius_y = rad_y,
-                        .up_weight = bloom_up_w,
-                        .cur_weight = bloom_cur_w,
+                        .up_weight = (umip == 0u) ? bloom_up_w_mip0 : bloom_up_w,
+                        .cur_weight = (umip == 0u) ? bloom_cur_w_mip0 : bloom_cur_w,
                     };
                     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, bu_layout, 0,
                                                 bu_writes);
