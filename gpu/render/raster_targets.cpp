@@ -98,6 +98,13 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     const bool memo_enabled = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
     if (memo_enabled && last.generation == generation && last.key_size == key_size &&
         std::memcmp(last.key.data(), key.data(), key_size) == 0) {
+        if (last.memo_slot < target_memo.size()) {
+            const auto& slot = target_memo[last.memo_slot];
+            if (slot.generation == generation && slot.key_size == key_size &&
+                std::memcmp(slot.key.data(), key.data(), key_size) == 0) {
+                desc = slot.desc;
+            }
+        }
         last.changed = false;
         texture_cache.MarkFound(last.image_id);
         return last.image_id;
@@ -345,6 +352,8 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             if ((active_cb_mask & (1u << cb)) == 0) {
                 image_id = {};
                 active_cb_uid[cb] = 0;
+                last_targets[cb].generation = ~0ULL;
+                last_targets[cb].memo_slot = ~0u;
                 continue;
             }
             const auto& col_buf = regs.color_buffers[cb];
@@ -353,6 +362,10 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             VideoCore::ImageId resolved = ResolveDirectColorTarget(uid, col_buf, hint, desc);
             if (resolved) {
                 active_cb_uid[cb] = uid;
+                // Direct target overwrote `desc`; invalidate `last_targets[cb]` so a later
+                // fallback draw cannot hit L1 `last_targets[cb]` with this direct target's `desc`.
+                last_targets[cb].generation = ~0ULL;
+                last_targets[cb].memo_slot = ~0u;
             } else {
                 active_cb_uid[cb] = 0;
                 const u32 tag = 1;
@@ -383,6 +396,8 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
                 desc);
             if (resolved) {
                 active_db_uid = uid;
+                last_targets[Gcn::NUM_COLOR_BUFFERS].generation = ~0ULL;
+                last_targets[Gcn::NUM_COLOR_BUFFERS].memo_slot = ~0u;
             } else {
                 active_db_uid = 0;
                 const u32 tag = 2;
@@ -1019,6 +1034,9 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
             if (active_cb_uid[cb] != 0 && active_cb_uid[cb] < direct_target_cache.size()) {
                 direct_target_cache[active_cb_uid[cb]].registry_generation = ~0ULL;
             }
+            // Reconstruct `desc` cleanly from the live ColorBuffer register so stale sub-mip /
+            // sub-slice offsets from a previous FindImage() call never leak into the rebound image.
+            std::construct_at(&desc, regs.color_buffers[cb], CbExtent(cb));
             image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
         }

@@ -1688,6 +1688,52 @@ int main() {
                                 std::puts(
                                     "Stage 5 Hotfix #4 DirectTextures 16-way + ValidateNativeSrvTag + immutable-preserving eviction PASS");
                             }
+                            {
+                                // Regression: SubresourceExtent component-wise Covers/Union (prevents
+                                // lexicographical {5,1} vs {1,6} overlap mis-alias) + Image::GetBarriers
+                                // out-of-range subresource clamping without assert crash or mip corruption.
+                                using VideoCore::SubresourceExtent;
+                                constexpr SubresourceExtent mip_chain{5u, 1u};
+                                constexpr SubresourceExtent cubemap{1u, 6u};
+                                assert(!mip_chain.Covers(cubemap));
+                                assert(!cubemap.Covers(mip_chain));
+                                constexpr SubresourceExtent merged = SubresourceExtent::Union(mip_chain, cubemap);
+                                assert(merged.levels == 5u && merged.layers == 6u);
+                                assert(merged.Covers(mip_chain) && merged.Covers(cubemap));
+
+                                VideoCore::ImageInfo img_info{};
+                                img_info.type = Gcn::ImageType::Color2D;
+                                img_info.pixel_format = vk::Format::eR8G8B8A8Unorm;
+                                img_info.size = {64u, 64u, 1u};
+                                img_info.pitch = 64u;
+                                img_info.resources = {3u, 1u};
+                                img_info.num_bits = 32u;
+                                img_info.guest_address = 0x900000000ull;
+                                img_info.guest_size = 64u * 64u * 4u * 2u;
+                                Common::SlotVector<VideoCore::ImageView> views_tmp;
+                                VideoCore::Image test_img(instance, runtime, views_tmp, img_info);
+                                VideoCore::Image::Barriers barriers;
+                                // Valid partial mip 1 transition
+                                test_img.GetBarriers(
+                                    barriers, vk::ImageLayout::eColorAttachmentOptimal,
+                                    vk::AccessFlagBits2::eColorAttachmentWrite,
+                                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                    VideoCore::SubresourceRange{{1u, 0u}, {1u, 1u}});
+                                assert(test_img.GetSubresourceState(1u, 0u).layout ==
+                                       vk::ImageLayout::eColorAttachmentOptimal);
+                                assert(test_img.GetSubresourceState(2u, 0u).layout ==
+                                       vk::ImageLayout::eUndefined);
+                                // Out-of-range layer=5, level=4 must clamp safely without crashing or corrupting mip 2.
+                                barriers.clear();
+                                test_img.GetBarriers(
+                                    barriers, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    vk::AccessFlagBits2::eShaderRead,
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
+                                    VideoCore::SubresourceRange{{0u, 5u}, {1u, 2u}});
+                                assert(test_img.GetSubresourceState(2u, 0u).layout ==
+                                       vk::ImageLayout::eUndefined);
+                                std::puts("SubresourceExtent::Covers/Union + Image::GetBarriers bounds hardening PASS");
+                            }
                         }
                     }
                 }

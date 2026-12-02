@@ -154,6 +154,10 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         LOG_ERROR(Render_Vulkan, "image view type {} does not fit image type {}", u64(info.type),
                   u64(image.info.type));
     }
+    const u32 host_layers = std::max(1u, image.info.resources.layers);
+    const u32 vk_base_layer = std::min(info.range.base.layer, host_layers - 1u);
+    const u32 vk_layer_count =
+        std::clamp(info.range.extent.layers, 1u, host_layers - vk_base_layer);
     const vk::ImageViewCreateInfo create_info = {
         .pNext = &usage,
         .image = image.GetImage(),
@@ -164,8 +168,8 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
             .aspectMask = aspect,
             .baseMipLevel = vk_base_mip,
             .levelCount = vk_level_count,
-            .baseArrayLayer = info.range.base.layer,
-            .layerCount = info.range.extent.layers,
+            .baseArrayLayer = vk_base_layer,
+            .layerCount = vk_layer_count,
         },
     };
     auto [result, view] = instance.GetDevice().createImageViewUnique(create_info);

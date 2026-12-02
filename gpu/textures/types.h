@@ -40,6 +40,18 @@ struct SubresourceExtent {
     u32 levels = 1;
     u32 layers = 1;
 
+    /// True when this extent covers every mip level and array layer of `other`.
+    [[nodiscard]] constexpr bool Covers(const SubresourceExtent& other) const noexcept {
+        return levels >= other.levels && layers >= other.layers;
+    }
+
+    /// Component-wise union (max levels, max layers).
+    [[nodiscard]] static constexpr SubresourceExtent Union(const SubresourceExtent& a,
+                                                           const SubresourceExtent& b) noexcept {
+        return {a.levels > b.levels ? a.levels : b.levels,
+                a.layers > b.layers ? a.layers : b.layers};
+    }
+
     auto operator<=>(const SubresourceExtent&) const = default;
 };
 

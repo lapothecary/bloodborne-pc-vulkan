@@ -188,13 +188,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     ForEachImageInRegion(info.guest_address, info.guest_size,
                          [&](ImageId id, Image&) { overlapping.push_back(id); });
 
-    // An exact match: same place, size and extent, a compatible format and the type (but for
-    // 1x1x1 images); the last one wins.
+    // An exact match: same place, size and extent, covering resources, a compatible format and the
+    // type (but for 1x1x1 images); the last one wins.
     ImageId image_id{};
     for (const ImageId id : overlapping) {
         const ImageInfo& cached = slot_images[id].info;
         if (cached.guest_address == info.guest_address && cached.guest_size == info.guest_size &&
-            cached.size == info.size &&
+            cached.size == info.size && cached.resources.Covers(info.resources) &&
             IsVulkanFormatCompatible(cached.pixel_format, info.pixel_format) &&
             (cached.type == info.type || info.size == Extent3D{1, 1, 1}) &&
             (!exact_fmt || cached.pixel_format == info.pixel_format)) {
@@ -234,12 +234,26 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
     if (image_id) {
         const Image& resolved = slot_images[image_id];
+        const u32 eff_base_level = view_mip > 0 ? u32(view_mip) : desc.view_info.range.base.level;
+        const u32 eff_base_layer = view_slice > 0 ? u32(view_slice) : desc.view_info.range.base.layer;
+        const bool range_fits =
+            eff_base_level + desc.view_info.range.extent.levels <= resolved.info.resources.levels &&
+            eff_base_layer + desc.view_info.range.extent.layers <= resolved.info.resources.layers;
         if (exact_fmt && info.pixel_format != resolved.info.pixel_format) {
             image_id = {}; // the very format is needed
-        } else if (resolved.info.resources < info.resources) {
+            view_mip = -1;
+            view_slice = -1;
+        } else if (!resolved.info.resources.Covers(info.resources) || !range_fits) {
             FreeImage(image_id); // picked up wrongly
             image_id = {};
-            LOG_WARNING(Render_Vulkan, "Image overlap resolve failed");
+            view_mip = -1;
+            view_slice = -1;
+            LOG_WARNING(Render_Vulkan,
+                        "Image overlap resolve failed (resolved L{}x{} vs requested L{}x{}, view m{}+{} l{}+{})",
+                        resolved.info.resources.levels, resolved.info.resources.layers,
+                        info.resources.levels, info.resources.layers, eff_base_level,
+                        desc.view_info.range.extent.levels, eff_base_layer,
+                        desc.view_info.range.extent.layers);
         }
     }
     if (!image_id) {
@@ -292,7 +306,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
         return {};
     }
     // Recreated with the other aspect or more subresources; else the view handles it.
-    bool recreate = cached.info.resources < requested.resources;
+    bool recreate = !cached.info.resources.Covers(requested.resources);
     switch (binding) {
     case BindingType::Texture:
         // A depth texture where the cache holds a color image of the same bits.
@@ -320,7 +334,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
     }
 
     ImageInfo info = requested;
-    info.resources = std::max(requested.resources, cached.info.resources);
+    info.resources = SubresourceExtent::Union(requested.resources, cached.info.resources);
     info.UpdateSize();
     const ImageId new_id = InsertImage(info);
     Image& image = slot_images[new_id];
@@ -363,17 +377,31 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& info
             info.props.is_pow2 != old.props.is_pow2 && info.tile_mode == old.tile_mode &&
             info.size == old.size && info.pitch == old.pitch && info.resources.levels == 1 &&
             old.resources.levels == 1 && info.resources.layers == 1 && old.resources.layers == 1;
-        // Another format, or not larger: a view of the image.
-        if (info.pixel_format != old.pixel_format || info.guest_size <= old.guest_size ||
-            only_pow2_padding) {
+        // Another format, or not larger: a view of the image (only if existing levels & layers cover it).
+        if (old.resources.Covers(info.resources) &&
+            (info.pixel_format != old.pixel_format || info.guest_size <= old.guest_size ||
+             only_pow2_padding)) {
             const ImageId result = merged_id ? merged_id : cache_id;
             const bool fits =
+                slot_images[result].info.resources.Covers(info.resources) &&
                 IsVulkanFormatCompatible(slot_images[result].info.pixel_format, info.pixel_format);
             return {fits ? result : ImageId{}, -1, -1};
         }
-        // More levels or layers: expanded.
-        if (info.type == old.type && info.resources > old.resources) {
-            return {ExpandImage(info, cache_id), -1, -1};
+        // More levels or layers on the same extent: expanded to cover both.
+        if (info.type == old.type && info.size == old.size &&
+            !old.resources.Covers(info.resources)) {
+            ImageInfo expanded = info;
+            expanded.resources = SubresourceExtent::Union(info.resources, old.resources);
+            expanded.UpdateSize();
+            return {ExpandImage(expanded, cache_id), -1, -1};
+        }
+        // Different extent at the same address whose subresources do not cover the new request:
+        // guest pool memory reused for a different texture/target.
+        if (info.size != old.size && !old.resources.Covers(info.resources)) {
+            if (stale) {
+                FreeImage(cache_id);
+            }
+            return {merged_id, -1, -1};
         }
         // Larger only by its tiling: the address reused for another image.
         if (info.tile_mode != old.tile_mode) {

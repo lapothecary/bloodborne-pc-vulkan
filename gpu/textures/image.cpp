@@ -455,10 +455,30 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
             rows.clear();
         }
     }
-    if (parts.empty()) {
-        parts.assign(info.resources.levels * num_layers, whole);
+    const u32 max_levels = info.resources.levels;
+    const size_t expected_parts = size_t(max_levels) * size_t(num_layers);
+    if (parts.size() != expected_parts) {
+        parts.assign(expected_parts, whole);
     }
-    const SubresourceRange walk = partial ? *range : SubresourceRange{{}, info.resources};
+    SubresourceRange walk = partial ? *range : SubresourceRange{{}, info.resources};
+    if (walk.base.level >= max_levels || walk.base.layer >= num_layers ||
+        walk.base.level + walk.extent.levels > max_levels ||
+        walk.base.layer + walk.extent.layers > num_layers) {
+        static u32 clamp_logs = 0;
+        if (clamp_logs < 16) {
+            ++clamp_logs;
+            LOG_WARNING(Render_Vulkan,
+                        "Image::GetBarriers clamped out-of-range subresource "
+                        "m{}+{} l{}+{} to image L{}x{} ({:#x} {}x{})",
+                        walk.base.level, walk.extent.levels, walk.base.layer, walk.extent.layers,
+                        max_levels, num_layers, info.guest_address, info.size.width,
+                        info.size.height);
+        }
+        walk.base.level = std::min(walk.base.level, max_levels > 0 ? max_levels - 1u : 0u);
+        walk.base.layer = std::min(walk.base.layer, num_layers > 0 ? num_layers - 1u : 0u);
+        walk.extent.levels = std::min(walk.extent.levels, max_levels - walk.base.level);
+        walk.extent.layers = std::min(walk.extent.layers, num_layers - walk.base.layer);
+    }
     if (backing->settled && backing->settled_range == walk && backing->settled_state == target &&
         !NeedsBarrier(target, dst_layout, dst_mask)) {
         whole = target;
