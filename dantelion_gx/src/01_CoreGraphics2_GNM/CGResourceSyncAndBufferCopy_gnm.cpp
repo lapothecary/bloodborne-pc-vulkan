@@ -210,6 +210,19 @@ GpuRangeNode* GpuRangeHeap_AllocateFromTree(GpuRangeAllocator* alloc, uint64_t s
     return node;
 }
 
+// Checks whether CGGpuFreeListAllocatorGnm (+0x98, +0xa0, +0xa8, +0xb0) still holds
+// any deferred-free blocks waiting for GPU EoP completion (state == 2 -> 4).
+static bool GpuHeapHasPendingDeferredFrees(const void* gpu_heap) noexcept {
+    if (!gpu_heap) {
+        return false;
+    }
+    const auto* base = static_cast<const uint8_t*>(gpu_heap);
+    return __atomic_load_n(reinterpret_cast<void* const*>(base + 0x98), __ATOMIC_ACQUIRE) != nullptr ||
+           __atomic_load_n(reinterpret_cast<void* const*>(base + 0xa0), __ATOMIC_ACQUIRE) != nullptr ||
+           __atomic_load_n(reinterpret_cast<void* const*>(base + 0xa8), __ATOMIC_ACQUIRE) != nullptr ||
+           __atomic_load_n(reinterpret_cast<void* const*>(base + 0xb0), __ATOMIC_ACQUIRE) != nullptr;
+}
+
 // ----------------------------------------------------------------------------
 // VMA: 0x26addc0 (Size: 393 bytes)
 // Suballocates `size` bytes (<= 64 KB) from `StagingPool64K` (`ctx + 0xb3e0`),
@@ -261,10 +274,27 @@ uint8_t* StagingPool_Suballocate64K(StagingPool64K* pool, void* fence_ctx, uint6
 
     using Alloc64KFn = GpuRangeNode* (*)(GpuRangeAllocator*, uint64_t);
     using ReclaimFn = void (*)(GpuRangeAllocator*, void*);
-    GpuRangeNode* chunk = reinterpret_cast<Alloc64KFn>(GX_VMA(0x026a9d50ULL))(pool->gpu_heap, 0x10000ull);
+    using YieldFn = void (*)();
+    auto alloc64k = reinterpret_cast<Alloc64KFn>(GX_VMA(0x026a9d50ULL));
+    auto reclaim = reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL));
+    auto yieldThread = reinterpret_cast<YieldFn>(GX_VMA(0x0207f970ULL));
+    GpuRangeNode* chunk = alloc64k(pool->gpu_heap, 0x10000ull);
     if (!chunk) {
-        reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL))(pool->gpu_heap, fence_ctx);
-        chunk = reinterpret_cast<Alloc64KFn>(GX_VMA(0x026a9d50ULL))(pool->gpu_heap, 0x10000ull);
+        for (uint32_t round = 0; round < 64u; ++round) {
+            reclaim(pool->gpu_heap, fence_ctx);
+            chunk = alloc64k(pool->gpu_heap, 0x10000ull);
+            if (chunk) {
+                break;
+            }
+            if (!GpuHeapHasPendingDeferredFrees(pool->gpu_heap)) {
+                break;
+            }
+            // Yield between reclaim probes so concurrent workers do not thrash
+            // the heap mutex while bb:DrawRec completes in-flight EoP labels.
+            for (uint32_t y = 0; y < 64u; ++y) {
+                yieldThread();
+            }
+        }
         if (!chunk) {
             return nullptr;
         }
@@ -532,9 +562,12 @@ void GpuUtil_ScatterGatherCopy(
     uint64_t total_groups = 0;
 
     for (uint32_t i = 0; i < record_count; ++i) {
+        const uint64_t sz = records[i].byte_size;
+        if (sz == 0) {
+            continue;
+        }
         const uint64_t dst_lo = records[i].dst_va;
         const uint64_t src_lo = records[i].src_va;
-        const uint64_t sz = records[i].byte_size;
         const uint64_t dst_hi = dst_lo + sz;
         const uint64_t src_hi = src_lo + sz;
 
@@ -545,6 +578,29 @@ void GpuUtil_ScatterGatherCopy(
         total_groups += (sz + 0xFFull) >> 8;
     }
 
+    if (total_groups == 0) {
+        return;
+    }
+
+    // Legacy fefebf9f uses 32-bit dword offsets relative to min_src / min_dst.
+    // With >4 GiB guest direct memory (e.g. extra port cache at 0x1169f20000), a span >= 4 GiB
+    // would wrap in 32-bit arithmetic; fall back cleanly to per-record single copies instead.
+    if ((max_src - min_src) >= 0x100000000ull || (max_dst - min_dst) >= 0x100000000ull) {
+        for (uint32_t i = 0; i < record_count; ++i) {
+            if (records[i].byte_size == 0) {
+                continue;
+            }
+            GpuUtil_SingleCopy_Impl(
+                ctx,
+                records[i].dst_va,
+                dst_cache_policy,
+                records[i].src_va,
+                src_cache_policy,
+                records[i].byte_size);
+        }
+        return;
+    }
+
     const uint32_t ctrl_bytes = static_cast<uint32_t>(total_groups) * 12u;
     uint8_t* outer_ctx = *reinterpret_cast<uint8_t**>(gfxc + 0xb490);
     void* dyn_heap = *reinterpret_cast<void**>(outer_ctx + 0x08);
@@ -552,7 +608,25 @@ void GpuUtil_ScatterGatherCopy(
     using HeapAllocFn = GpuRangeNode* (*)(void*, uint64_t, uint64_t);
     GpuRangeNode* ctrl_node = reinterpret_cast<HeapAllocFn>(heap_vtbl[3])(dyn_heap, ctrl_bytes, 4ull);
     if (!ctrl_node) {
-        return;
+        void* fence_ptr = gfxc;
+        void* inner_heap = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(dyn_heap) + 0x08);
+        using ReclaimFn = void (*)(void*, void*);
+        auto reclaim = reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL));
+        auto yieldThread = reinterpret_cast<void (*)()>(GX_VMA(0x0207f970ULL));
+        for (uint32_t round = 0; round < 64u; ++round) {
+            reclaim(inner_heap, &fence_ptr);
+            heap_vtbl = *reinterpret_cast<void***>(dyn_heap);
+            ctrl_node = reinterpret_cast<HeapAllocFn>(heap_vtbl[3])(dyn_heap, ctrl_bytes, 4ull);
+            if (ctrl_node || !GpuHeapHasPendingDeferredFrees(inner_heap)) {
+                break;
+            }
+            for (uint32_t y = 0; y < 64u; ++y) {
+                yieldThread();
+            }
+        }
+        if (!ctrl_node) {
+            return;
+        }
     }
 
     uint64_t ctrl_va = ctrl_node->start_va;
@@ -561,8 +635,14 @@ void GpuUtil_ScatterGatherCopy(
         size_t rec_idx = 0;
         uint32_t dword_off = 0;
         for (uint64_t g = 0; g < total_groups; ++g) {
-            const uint32_t dst_dw = ((static_cast<uint32_t>(records[rec_idx].dst_va) - static_cast<uint32_t>(min_dst)) >> 2) + dword_off;
-            const uint32_t src_dw = ((static_cast<uint32_t>(records[rec_idx].src_va) - static_cast<uint32_t>(min_src)) >> 2) + dword_off;
+            while (rec_idx < record_count && records[rec_idx].byte_size == 0) {
+                ++rec_idx;
+            }
+            if (rec_idx >= record_count) {
+                break;
+            }
+            const uint32_t dst_dw = static_cast<uint32_t>((records[rec_idx].dst_va - min_dst) >> 2) + dword_off;
+            const uint32_t src_dw = static_cast<uint32_t>((records[rec_idx].src_va - min_src) >> 2) + dword_off;
             out_ctrl[0] = dst_dw;
             out_ctrl[1] = src_dw;
             out_ctrl[2] = 0x3Fu;
@@ -570,7 +650,7 @@ void GpuUtil_ScatterGatherCopy(
             const uint32_t rec_dwords = records[rec_idx].byte_size >> 2;
             uint32_t next_off = dword_off + 0x40u;
             if (rec_dwords <= next_off) {
-                out_ctrl[2] = rec_dwords + (~dword_off);
+                out_ctrl[2] = (rec_dwords > dword_off) ? (rec_dwords - dword_off - 1u) : 0u;
                 ++rec_idx;
                 next_off = 0;
             }
@@ -1159,9 +1239,22 @@ int32_t MapDynamicBuffer_B_Impl(
     if (!node) {
         void* fence_ptr = gfxc;
         void* inner_heap = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(dyn_heap) + 0x08);
-        reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL))(inner_heap, &fence_ptr);
-        heap_vtbl = *reinterpret_cast<void***>(dyn_heap);
-        node = reinterpret_cast<HeapAllocFn>(heap_vtbl[3])(dyn_heap, byte_size, 0x10ull);
+        auto reclaim = reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL));
+        auto yieldThread = reinterpret_cast<void (*)()>(GX_VMA(0x0207f970ULL));
+        for (uint32_t round = 0; round < 64u; ++round) {
+            reclaim(inner_heap, &fence_ptr);
+            heap_vtbl = *reinterpret_cast<void***>(dyn_heap);
+            node = reinterpret_cast<HeapAllocFn>(heap_vtbl[3])(dyn_heap, byte_size, 0x10ull);
+            if (node) {
+                break;
+            }
+            if (!GpuHeapHasPendingDeferredFrees(inner_heap)) {
+                break;
+            }
+            for (uint32_t y = 0; y < 64u; ++y) {
+                yieldThread();
+            }
+        }
         if (!node) {
             return 9;
         }

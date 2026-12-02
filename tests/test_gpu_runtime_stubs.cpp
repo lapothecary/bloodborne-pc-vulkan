@@ -59,4 +59,5 @@ void runtime_set_flight_recorder(void (*)(const char*, const char*)) {}
 void runtime_flight_record(const char*, const char*) {}
 void runtime_file_drain_sync() {}
 void runtime_re_watch(uint64_t) {}
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_mt_note_copy_batch(const void*, uint32_t) {}
 }

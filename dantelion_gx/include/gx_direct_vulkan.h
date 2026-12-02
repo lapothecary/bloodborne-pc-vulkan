@@ -1062,9 +1062,16 @@ inline bool EmitCopyBufferBatch(void* dcb_raw, const CopyRegion* regions, uint32
     constexpr uint32_t kMaxRegionsPerPacket = 32u;
     uint32_t offset = 0u;
     while (offset < count) {
-        const uint32_t batch = ((count - offset) < kMaxRegionsPerPacket) ? (count - offset) : kMaxRegionsPerPacket;
-        const uint32_t body_dwords = 2u + batch * 6u; // [0]=kNopPayloadTag, [1]=Op|(batch<<16), [2..]=CopyRegion[batch]
+        uint32_t batch = ((count - offset) < kMaxRegionsPerPacket) ? (count - offset) : kMaxRegionsPerPacket;
+        uint32_t body_dwords = 2u + batch * 6u; // [0]=kNopPayloadTag, [1]=Op|(batch<<16), [2..]=CopyRegion[batch]
         uint32_t* pkt = ReserveDcbDwords(dcb_raw, 1u + body_dwords);
+        while (!pkt && batch > 1u) {
+            // Shrink packet size down to 1 region (9 dwords) so a nearly-full DCB chunk
+            // does not needlessly fall back to the legacy fefebf9f compute copy shader.
+            batch >>= 1;
+            body_dwords = 2u + batch * 6u;
+            pkt = ReserveDcbDwords(dcb_raw, 1u + body_dwords);
+        }
         if (!pkt) {
             return false;
         }
@@ -2739,15 +2746,28 @@ struct ReleaseLabelBatch {
             count = 0u;
             return;
         }
-        // Packet layout: [0]=NOP header (body = 2 + 2*count), [1]=kNopPayloadTag,
-        // [2]=Op::ReleaseLabelsBatch | (count << 16), [3..2+2*count]=uint64_t addresses[count]
-        const uint32_t body_dwords = 2u + count * 2u;
-        uint32_t* pkt = ReserveDcbDwords(dcb, 1u + body_dwords);
-        if (pkt) {
+        // Packet layout: [0]=NOP header (body = 2 + 2*batch), [1]=kNopPayloadTag,
+        // [2]=Op::ReleaseLabelsBatch | (batch << 16), [3..2+2*batch]=uint64_t addresses[batch]
+        // Split down to 1 label (5 dwords) if needed so nearly-full DCB chunks never drop
+        // EoP label releases and permanently leak DCB/CCB ring slots.
+        uint32_t offset = 0u;
+        while (offset < count) {
+            uint32_t batch = count - offset;
+            uint32_t body_dwords = 2u + batch * 2u;
+            uint32_t* pkt = ReserveDcbDwords(dcb, 1u + body_dwords);
+            while (!pkt && batch > 1u) {
+                batch >>= 1;
+                body_dwords = 2u + batch * 2u;
+                pkt = ReserveDcbDwords(dcb, 1u + body_dwords);
+            }
+            if (!pkt) {
+                break;
+            }
             pkt[0] = MakeNopHeader(body_dwords);
             pkt[1] = kNopPayloadTag;
-            pkt[2] = static_cast<uint32_t>(Op::ReleaseLabelsBatch) | (count << 16);
-            std::memcpy(pkt + 3u, addrs, static_cast<size_t>(count) * sizeof(uint64_t));
+            pkt[2] = static_cast<uint32_t>(Op::ReleaseLabelsBatch) | (batch << 16);
+            std::memcpy(pkt + 3u, &addrs[offset], static_cast<size_t>(batch) * sizeof(uint64_t));
+            offset += batch;
         }
         count = 0u;
     }
@@ -2784,16 +2804,29 @@ struct ReleaseU32LabelBatch {
             count = 0u;
             return;
         }
-        // Packet layout: [0]=NOP header (body = 3 + 2*count), [1]=kNopPayloadTag,
-        // [2]=Op::ReleaseU32LabelsBatch | (count << 16), [3]=value, [4..3+2*count]=uint64_t addrs[count]
-        const uint32_t body_dwords = 3u + count * 2u;
-        uint32_t* pkt = ReserveDcbDwords(dcb, 1u + body_dwords);
-        if (pkt) {
+        // Packet layout: [0]=NOP header (body = 3 + 2*batch), [1]=kNopPayloadTag,
+        // [2]=Op::ReleaseU32LabelsBatch | (batch << 16), [3]=value, [4..3+2*batch]=uint64_t addrs[batch]
+        // Split down to 1 label (6 dwords) if needed so nearly-full DCB chunks never drop
+        // EoP block-free labels and permanently leak 64 KiB GX resource cache blocks.
+        uint32_t offset = 0u;
+        while (offset < count) {
+            uint32_t batch = count - offset;
+            uint32_t body_dwords = 3u + batch * 2u;
+            uint32_t* pkt = ReserveDcbDwords(dcb, 1u + body_dwords);
+            while (!pkt && batch > 1u) {
+                batch >>= 1;
+                body_dwords = 3u + batch * 2u;
+                pkt = ReserveDcbDwords(dcb, 1u + body_dwords);
+            }
+            if (!pkt) {
+                break;
+            }
             pkt[0] = MakeNopHeader(body_dwords);
             pkt[1] = kNopPayloadTag;
-            pkt[2] = static_cast<uint32_t>(Op::ReleaseU32LabelsBatch) | (count << 16);
+            pkt[2] = static_cast<uint32_t>(Op::ReleaseU32LabelsBatch) | (batch << 16);
             pkt[3] = value;
-            std::memcpy(pkt + 4u, addrs, static_cast<size_t>(count) * sizeof(uint64_t));
+            std::memcpy(pkt + 4u, &addrs[offset], static_cast<size_t>(batch) * sizeof(uint64_t));
+            offset += batch;
         }
         count = 0u;
     }

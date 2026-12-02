@@ -190,16 +190,24 @@ void GX_SYSV_ABI BbGoldenEngine_UpgradeResourceCache(void** io_cueHeap, std::uin
     if (*io_cueHeapByteSize != kNativeBytes) {
         return;
     }
-    static const std::uint32_t bytes = [] {
+    static const std::uint32_t requested_bytes = [] {
         const char* env = std::getenv("BB_RENDER_RESOURCE_CACHE_MB");
-        const long mb = env ? std::strtol(env, nullptr, 10) : 512;
-        return static_cast<std::uint32_t>(std::clamp(mb, 160l, 512l)) << 20;
+        const long mb = env ? std::strtol(env, nullptr, 10) : 1024;
+        return static_cast<std::uint32_t>(std::clamp(mb, 160l, 1024l)) << 20;
     }();
+    std::uint32_t bytes = requested_bytes;
     if (bytes == kNativeBytes) {
         return;
     }
     void* block = nullptr;
-    if (const int error = runtime_extra_direct_map(bytes, 64ull << 10, &block); error || !block) {
+    int error = runtime_extra_direct_map(bytes, 64ull << 10, &block);
+    if ((error || !block) && bytes > (512u << 20)) {
+        // Gracefully step down to 512 MiB if the user explicitly capped BB_DMEM_EXTRA_MB=512.
+        bytes = 512u << 20;
+        block = nullptr;
+        error = runtime_extra_direct_map(bytes, 64ull << 10, &block);
+    }
+    if (error || !block) {
         std::printf("[bb_vulkan] Golden Engine C++20: no port memory for %u MiB resource cache (err=%#x), using 160 MiB\n",
                     bytes >> 20, static_cast<unsigned>(error));
         return;

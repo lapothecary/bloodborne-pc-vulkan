@@ -376,6 +376,37 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
                             gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull, packet, body_words + 1);
                     }
                 }
+            } else if (vk_op == DirectVk::Op::ReleaseLabelsBatch) {
+                const u32 count = op_word >> 16;
+                if (count > 0u && count <= 32u && body_words == 2u + count * 2u) {
+                    std::array<VAddr, 32> addrs{};
+                    std::memcpy(addrs.data(), body + 2u, count * sizeof(VAddr));
+                    if (rasterizer->RunInOrder(&Tasks::DirectVkReleaseLabelsBatchTask,
+                                               body + 1u,
+                                               (1u + count * 2u) * sizeof(u32),
+                                               BbToggle::PipelinedTasks, false)) {
+                        DropReachedFences();
+                        for (u32 i = 0; i < count; ++i) {
+                            NotePending(addrs[i], 0ULL, 8u, true);
+                        }
+                    }
+                }
+            } else if (vk_op == DirectVk::Op::ReleaseU32LabelsBatch) {
+                const u32 count = op_word >> 16;
+                if (count > 0u && count <= 32u && body_words == 3u + count * 2u) {
+                    const u32 value = body[2];
+                    std::array<VAddr, 32> addrs{};
+                    std::memcpy(addrs.data(), body + 3u, count * sizeof(VAddr));
+                    if (rasterizer->RunInOrder(&Tasks::DirectVkReleaseU32LabelsBatchTask,
+                                               body + 1u,
+                                               (2u + count * 2u) * sizeof(u32),
+                                               BbToggle::PipelinedTasks, false)) {
+                        DropReachedFences();
+                        for (u32 i = 0; i < count; ++i) {
+                            NotePending(addrs[i], value, 4u, true);
+                        }
+                    }
+                }
             }
         }
         break;

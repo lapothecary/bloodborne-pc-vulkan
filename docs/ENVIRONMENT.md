@@ -30,7 +30,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_DISPLAY` | =N: the monitor to open the window on |
 | `BB_DLSS` | =0: no DLSS even on NVIDIA RTX |
 | `BB_DLSS_MIP_OFFSET` | =auto/-2..0: alias for BB_UPSCALER_MIP_BIAS |
-| `BB_DMEM_EXTRA_MB` | =N (0-2048, default 512): direct memory beyond the PS4's for the port's extras |
+| `BB_DMEM_EXTRA_MB` | =N (0-2048, default 1024): direct memory beyond the PS4's for the port's extras |
 | `BB_DMEM_MB` | =N: the game's direct memory size in MiB (PS4: 5056; raised for high resolutions and large heaps) |
 | `BB_EVDEV_TOUCHPAD` | =0: no DualSense/DualShock touchpad through evdev |
 | `BB_FFX_DIR` | the folder with AMD's FSR DLLs for Vulkan, amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (upscaler fsr_amd; default <user>/fsr, then beside the game) |
@@ -115,7 +115,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (295)
+## Tuning (296)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -167,9 +167,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CORE_RESERVE` | =0 / 1: keep the game's threads off a reserved core (Linux, SMT CPUs with 6+ cores) |
 | `BB_CSM_BIAS_CLAMP` | =float (default 0.01): depth bias clamp for CSM shadow atlas passes |
 | `BB_CSM_CADENCE` | =0 / 1 / 2 / 3: far directional CSM Cascade 2 & 3 temporal cadence (0 off, 1 adaptive default, 2 2-phase, 3 4-phase) |
-| `BB_CSM_STATIC_CACHE` | =0 / 1: split static/dynamic 4-cascade directional CSM shadow caching (default 1; auto-disabled on low-VRAM GPUs) |
 | `BB_CSM_CONST_BIAS` | =float (default 100.0): minimum constant depth bias floor (D32_SFLOAT ULPs) for CSM shadow atlas passes |
 | `BB_CSM_SLOPE_BIAS` | =float (default 4.0, 0: raw gparam 0.005): minimum slope-scaled depth bias floor for CSM shadow atlas passes |
+| `BB_CSM_STATIC_CACHE` | =0 / 1: split static/dynamic 4-cascade directional CSM shadow caching (default 1; auto-disabled on low-VRAM GPUs) |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |

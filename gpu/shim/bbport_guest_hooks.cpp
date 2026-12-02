@@ -755,14 +755,21 @@ extern "C" int runtime_extra_direct_map(uint64_t size, uint64_t alignment, void*
 void PS4_SYSV_ABI ResourceCacheBacking(u64, const Core::GuestRegisterSnapshot* r) {
     constexpr u64 native_bytes = 160ull << 20;
     if ((JobProbeWord(r->r14 + 0x54) & 0xffffffffu) != native_bytes || !r->rax) return;
-    static const std::uint32_t bytes = [] {
+    static const std::uint32_t requested_bytes = [] {
         const char* env = std::getenv("BB_RENDER_RESOURCE_CACHE_MB");
-        const long mb = env ? std::strtol(env, nullptr, 10) : 512;
-        return std::uint32_t(std::clamp(mb, 160l, 512l)) << 20;
+        const long mb = env ? std::strtol(env, nullptr, 10) : 1024;
+        return std::uint32_t(std::clamp(mb, 160l, 1024l)) << 20;
     }();
+    std::uint32_t bytes = requested_bytes;
     if (bytes == native_bytes) return;
     void* block = nullptr;
-    if (const int error = runtime_extra_direct_map(bytes, 64ull << 10, &block); error || !block) {
+    int error = runtime_extra_direct_map(bytes, 64ull << 10, &block);
+    if ((error || !block) && bytes > (512u << 20)) {
+        bytes = 512u << 20;
+        block = nullptr;
+        error = runtime_extra_direct_map(bytes, 64ull << 10, &block);
+    }
+    if (error || !block) {
         std::printf("Render resource cache: no port memory for %u MiB (error %#x): the game's "
                     "160 MiB\n", bytes >> 20, unsigned(error));
         return;

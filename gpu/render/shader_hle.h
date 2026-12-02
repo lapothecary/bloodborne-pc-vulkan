@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/types.h"
+
 namespace Gcn {
 struct ComputeProgram;
 union Regs;
@@ -18,6 +20,27 @@ struct Info;
 namespace Vulkan {
 
 class Rasterizer;
+
+/// Control record read by the game's scatter-gather buffer copy compute shader (`fefebf9f`).
+struct CopyShaderControlRecord {
+    u32 dst_idx;
+    u32 src_idx;
+    u32 end;
+};
+static_assert(sizeof(CopyShaderControlRecord) == 12);
+
+/// Validated byte offsets and size decoded from one `CopyShaderControlRecord` in 64-bit arithmetic.
+struct DecodedCopyShaderRecord {
+    u64 src_offset;
+    u64 dst_offset;
+    u64 byte_size;
+};
+
+/// Decodes and bounds-checks one `fefebf9f` control record in 64-bit arithmetic against
+/// `src_buf_size` and `dst_buf_size`. Rejects `end == 0xFFFFFFFFu`, zero stride/size,
+/// integer overflow, and out-of-range offsets.
+bool DecodeCopyShaderRecord(const CopyShaderControlRecord& rec, u64 stride, u64 src_buf_size,
+                            u64 dst_buf_size, DecodedCopyShaderRecord& out) noexcept;
 
 /// True if the dispatch was done here.
 bool ExecuteShaderHLE(const Shader::Info& info, const Gcn::Regs& regs,

@@ -20,6 +20,7 @@
 #include "textures/direct_textures.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/shader_hle.h"
 #include "render/vk_button_prompts.h"
 #include "render/vk_constant_ring.h"
 #include "upscale/vk_scene_resolution.h"
@@ -1733,6 +1734,95 @@ int main() {
                                 assert(test_img.GetSubresourceState(2u, 0u).layout ==
                                        vk::ImageLayout::eUndefined);
                                 std::puts("SubresourceExtent::Covers/Union + Image::GetBarriers bounds hardening PASS");
+                            }
+                            {
+                                // Regression: ExecuteCopyShaderHLE record decoding (64-bit bounds, no u32 wrap,
+                                // rejects crash-20261202_142311 src_idx=0x3f800002 & end=0xFFFFFFFFu) and
+                                // DCB packet shrinking for EmitCopyBufferBatch / ReleaseLabelBatch / ReleaseU32LabelBatch.
+                                DecodedCopyShaderRecord dec{};
+                                assert(DecodeCopyShaderRecord({16u, 4u, 63u}, 4u, 4096u, 4096u, dec));
+                                assert(dec.src_offset == 16u && dec.dst_offset == 64u && dec.byte_size == 256u);
+                                // Exact crash record (0x3f800002 * 4 = 0xfe000008 > 512 MiB buffer)
+                                assert(!DecodeCopyShaderRecord({0u, 0x3f800002u, 1u}, 4u, 512ull << 20, 512ull << 20, dec));
+                                // end == 0xFFFFFFFFu must never wrap to byte_size == 0
+                                assert(!DecodeCopyShaderRecord({0u, 0u, 0xFFFFFFFFu}, 4u, 4096u, 4096u, dec));
+                                // 32-bit multiplication wraparound (0x40000001 * 4 == 0x100000004)
+                                assert(!DecodeCopyShaderRecord({0x40000001u, 0u, 0u}, 4u, 4096u, 4096u, dec));
+                                assert(!DecodeCopyShaderRecord({0u, 0x40000001u, 0u}, 4u, 4096u, 4096u, dec));
+                                // Zero stride or out-of-bounds tail
+                                assert(!DecodeCopyShaderRecord({0u, 0u, 0u}, 0u, 4096u, 4096u, dec));
+                                assert(!DecodeCopyShaderRecord({1023u, 0u, 1u}, 4u, 4096u, 4096u, dec));
+
+                                // Verify ReleaseLabelBatch / ReleaseU32LabelBatch / EmitCopyBufferBatch shrink packets
+                                // to fit a tight DCB when the out-of-space callback refuses to grow.
+                                std::vector<std::uint8_t> mock_dcb_storage(0xB600, 0u);
+                                std::uint8_t* mock_dcb = mock_dcb_storage.data();
+                                alignas(16) std::uint32_t dcb_words[32]{};
+                                auto never_grow = +[](void*, std::uint32_t, void*) -> bool { return false; };
+                                auto reset_mock_dcb = [&](std::uint32_t dword_cap) {
+                                    std::memset(dcb_words, 0, sizeof(dcb_words));
+                                    gx_direct_vk::InitDrawCommandBuffer(
+                                        mock_dcb, dcb_words, dword_cap * 4u,
+                                        reinterpret_cast<void*>(never_grow), nullptr);
+                                };
+                                // 4 labels in one packet = 11 dwords; with 10 dwords available, shrinking to 2+2
+                                // emits 2 packets? 2 labels = 7 dwords, remaining 3 dwords -> emits first 2 labels
+                                // instead of dropping all 4! With 14 dwords available (fits 2+2 = 7+7), emits ALL 4!
+                                reset_mock_dcb(14u);
+                                {
+                                    gx_direct_vk::ReleaseLabelBatch rb(mock_dcb);
+                                    for (std::uint64_t i = 0; i < 4; ++i) {
+                                        rb.addrs[rb.count++] = 0x1000000000ull + i * 8u;
+                                    }
+                                    // Directly force 4 labels into 14 dwords (one 4-label packet = 11 dwords fits!)
+                                    rb.Flush();
+                                    const auto written_dw =
+                                        (*reinterpret_cast<std::uintptr_t*>(mock_dcb + 0x10) -
+                                         *reinterpret_cast<std::uintptr_t*>(mock_dcb + 0x00)) >> 2;
+                                    assert(written_dw == 11u);
+                                }
+                                // 4 labels in 10 dwords: full 11-dword packet does not fit, shrinks to 2 labels (7 dwords)
+                                reset_mock_dcb(10u);
+                                {
+                                    gx_direct_vk::ReleaseLabelBatch rb(mock_dcb);
+                                    for (std::uint64_t i = 0; i < 4; ++i) {
+                                        rb.addrs[rb.count++] = 0x1000000000ull + i * 8u;
+                                    }
+                                    rb.Flush();
+                                    const auto written_dw =
+                                        (*reinterpret_cast<std::uintptr_t*>(mock_dcb + 0x10) -
+                                         *reinterpret_cast<std::uintptr_t*>(mock_dcb + 0x00)) >> 2;
+                                    assert(written_dw == 7u);
+                                    assert((dcb_words[2] >> 16) == 2u);
+                                }
+                                // ReleaseU32LabelBatch: 4 labels (12 dwords) in 10 dwords shrinks to 2 labels (8 dwords)
+                                reset_mock_dcb(10u);
+                                {
+                                    gx_direct_vk::ReleaseU32LabelBatch u32b(mock_dcb, 4u);
+                                    for (std::uint64_t i = 0; i < 4; ++i) {
+                                        u32b.Add(0x1169f20000ull + i * 0x30u);
+                                    }
+                                    u32b.Flush();
+                                    const auto written_dw =
+                                        (*reinterpret_cast<std::uintptr_t*>(mock_dcb + 0x10) -
+                                         *reinterpret_cast<std::uintptr_t*>(mock_dcb + 0x00)) >> 2;
+                                    assert(written_dw == 8u);
+                                    assert((dcb_words[2] >> 16) == 2u && dcb_words[3] == 4u);
+                                }
+                                // EmitCopyBufferBatch: 2 regions (15 dwords) in 18 dwords fits as 1+1 = 9+9 if 1-region
+                                // shrinking triggers on 14 dwords (emits 1 region, returns false on 2nd) and succeeds
+                                // for 2 regions when 15 dwords available.
+                                gx_direct_vk::CopyRegion regs[2] = {
+                                    {0x1040000000ull, 0x1169f20000ull, 64u, 0u},
+                                    {0x1040001000ull, 0x1169f21000ull, 64u, 0u},
+                                };
+                                reset_mock_dcb(15u);
+                                assert(gx_direct_vk::EmitCopyBufferBatch(mock_dcb, regs, 2u));
+                                assert((dcb_words[2] >> 16) == 2u);
+                                reset_mock_dcb(14u);
+                                assert(!gx_direct_vk::EmitCopyBufferBatch(mock_dcb, regs, 2u));
+                                assert((dcb_words[2] >> 16) == 1u);
+                                std::puts("CopyShaderHLE bounds + DCB batch shrinking regression PASS");
                             }
                         }
                     }

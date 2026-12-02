@@ -35,12 +35,12 @@ static uint64_t game_pool_bytes(void) {
 }
 /* bbport: direct memory past the game's size, for the port's own guest allocations
  * (runtime_extra_direct_map: the render resource cache's larger backing). The game neither sees
- * nor allocates it. BB_DMEM_EXTRA_MB (0..2048, default 512). */
+ * nor allocates it. BB_DMEM_EXTRA_MB (0..2048, default 1024). */
 static uint64_t extra_pool_bytes(void) {
     static int64_t size=-1;
     if (size<0) {
         const char *env = bb_env("BB_DMEM_EXTRA_MB");
-        uint64_t mb = env ? strtoull(env, NULL, 10) : 512;
+        uint64_t mb = env ? strtoull(env, NULL, 10) : 1024;
         if (mb > 2048) mb = 2048;
         size = (int64_t)(mb * 1024 * 1024);
     }

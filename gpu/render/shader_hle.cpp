@@ -4,7 +4,9 @@
 // that each group needs one source and one destination buffer, and each group is one dispatch
 // of buffer_multi_copy.comp (or vkCmdCopyBuffer for a few copies).
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -23,8 +25,45 @@
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
 extern std::unique_ptr<BbCp::CommandProcessor> liverpool;
+extern "C" int runtime_memory_is_mapped(std::uintptr_t address, std::uint64_t size);
 
 namespace Vulkan {
+
+bool DecodeCopyShaderRecord(const CopyShaderControlRecord& rec, u64 stride, u64 src_buf_size,
+                            u64 dst_buf_size, DecodedCopyShaderRecord& out) noexcept {
+    if (stride == 0 || rec.end == 0xFFFFFFFFu) {
+        return false;
+    }
+    const u64 count = u64{rec.end} + 1ull;
+    if (count > (~0ull) / stride || u64{rec.src_idx} > (~0ull) / stride ||
+        u64{rec.dst_idx} > (~0ull) / stride) {
+        return false;
+    }
+    const u64 byte_size = count * stride;
+    const u64 src_offset = u64{rec.src_idx} * stride;
+    const u64 dst_offset = u64{rec.dst_idx} * stride;
+    if (byte_size == 0 || src_offset > src_buf_size || byte_size > src_buf_size - src_offset ||
+        dst_offset > dst_buf_size || byte_size > dst_buf_size - dst_offset) {
+        return false;
+    }
+    out = DecodedCopyShaderRecord{
+        .src_offset = src_offset,
+        .dst_offset = dst_offset,
+        .byte_size = byte_size,
+    };
+    return true;
+}
+
+static bool IsGuestRangeMappedSafe(u64 base, u64 offset, u64 size) noexcept {
+    if (base == 0 || size == 0 || offset > (~0ull) - base) {
+        return false;
+    }
+    const u64 addr = base + offset;
+    if (size > (~0ull) - addr) {
+        return false;
+    }
+    return runtime_memory_is_mapped(static_cast<std::uintptr_t>(addr), size) != 0;
+}
 
 // The copy shader runs ~57 times per frame with ~1024 small ranges each. As one
 // vkCmdCopyBuffer with that many regions it cost ~37 ns of GPU time per range (~2.1 ms per
@@ -333,20 +372,34 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const Gcn::ComputePro
     auto& runtime = rasterizer.GetRuntime();
     auto& buffer_cache = rasterizer.GetBufferCache();
 
+    if (info.buffers.size() < 3 || cs_program.dim_x == 0) {
+        return true;
+    }
+
     const auto ctl_buf_sharp = info.buffers[0].GetSharp(info);
     const auto src_buf_sharp = info.buffers[1].GetSharp(info);
     const auto dst_buf_sharp = info.buffers[2].GetSharp(info);
-    const auto buf_stride = src_buf_sharp.GetStride();
-    ASSERT(buf_stride == dst_buf_sharp.GetStride());
-
-    struct CopyShaderControl {
-        u32 dst_idx;
-        u32 src_idx;
-        u32 end;
-    };
-    static_assert(sizeof(CopyShaderControl) == 12);
-    ASSERT(ctl_buf_sharp.GetStride() == sizeof(CopyShaderControl));
-    const auto ctl_buf = reinterpret_cast<const CopyShaderControl*>(ctl_buf_sharp.base_address);
+    const u64 buf_stride = src_buf_sharp.GetStride();
+    const u64 ctl_bytes = u64{cs_program.dim_x} * sizeof(CopyShaderControlRecord);
+    if (buf_stride == 0 || buf_stride != dst_buf_sharp.GetStride() ||
+        ctl_buf_sharp.GetStride() != sizeof(CopyShaderControlRecord) ||
+        ctl_buf_sharp.base_address == 0 || src_buf_sharp.base_address == 0 ||
+        dst_buf_sharp.base_address == 0 || ctl_bytes > ctl_buf_sharp.GetSize() ||
+        !IsGuestRangeMappedSafe(ctl_buf_sharp.base_address, 0, ctl_bytes)) {
+        static std::atomic<u32> bad_dispatch_logs{0};
+        const u32 n = bad_dispatch_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            LOG_ERROR(Render_Vulkan,
+                      "CopyShaderHLE: skipped malformed dispatch #{} (dim_x={}, ctl={:#x} sz={} stride={}, "
+                      "src={:#x} sz={} stride={}, dst={:#x} sz={} stride={})",
+                      n, cs_program.dim_x, ctl_buf_sharp.base_address, ctl_buf_sharp.GetSize(),
+                      ctl_buf_sharp.GetStride(), src_buf_sharp.base_address, src_buf_sharp.GetSize(),
+                      buf_stride, dst_buf_sharp.base_address, dst_buf_sharp.GetSize(),
+                      dst_buf_sharp.GetStride());
+        }
+        return true;
+    }
+    const auto ctl_buf = reinterpret_cast<const CopyShaderControlRecord*>(ctl_buf_sharp.base_address);
 
     static std::vector<vk::BufferCopy> copies;
     copies.clear();
@@ -361,9 +414,10 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const Gcn::ComputePro
             last = std::chrono::steady_clock::now();
             u64 bytes = 0, lo = ~0ull, hi = 0;
             for (u32 i = 0; i < cs_program.dim_x; ++i) {
-                bytes += u64(ctl_buf[i].end + 1) * buf_stride;
-                lo = std::min<u64>(lo, u64(ctl_buf[i].dst_idx) * buf_stride);
-                hi = std::max<u64>(hi, u64(ctl_buf[i].dst_idx + ctl_buf[i].end + 1) * buf_stride);
+                const u64 cnt = (ctl_buf[i].end == 0xFFFFFFFFu) ? 0ull : (u64{ctl_buf[i].end} + 1ull);
+                bytes += cnt * buf_stride;
+                lo = std::min<u64>(lo, u64{ctl_buf[i].dst_idx} * buf_stride);
+                hi = std::max<u64>(hi, (u64{ctl_buf[i].dst_idx} + cnt) * buf_stride);
             }
             std::printf("Copy shader: %u calls; this one %u ranges %llu bytes; ctl %#llx size %u; "
                         "src %#llx size %u stride %u fmt %u/%u; dst %#llx size %u stride %u fmt "
@@ -382,12 +436,43 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const Gcn::ComputePro
         }
     }
 
+    const u64 src_buf_size = src_buf_sharp.GetSize();
+    const u64 dst_buf_size = dst_buf_sharp.GetSize();
+    u32 skipped_records = 0;
+    u64 first_bad_src_off = 0;
+    u64 first_bad_dst_off = 0;
+    u64 first_bad_size = 0;
     for (u32 i = 0; i < cs_program.dim_x; i++) {
-        const auto& [dst_idx, src_idx, end] = ctl_buf[i];
-        const u32 local_dst_offset = dst_idx * buf_stride;
-        const u32 local_src_offset = src_idx * buf_stride;
-        const u32 local_size = (end + 1) * buf_stride;
-        copies.emplace_back(local_src_offset, local_dst_offset, local_size);
+        DecodedCopyShaderRecord decoded{};
+        if (!DecodeCopyShaderRecord(ctl_buf[i], buf_stride, src_buf_size, dst_buf_size, decoded) ||
+            !IsGuestRangeMappedSafe(src_buf_sharp.base_address, decoded.src_offset,
+                                    decoded.byte_size) ||
+            !IsGuestRangeMappedSafe(dst_buf_sharp.base_address, decoded.dst_offset,
+                                    decoded.byte_size)) {
+            if (skipped_records == 0) {
+                first_bad_src_off = u64{ctl_buf[i].src_idx} * buf_stride;
+                first_bad_dst_off = u64{ctl_buf[i].dst_idx} * buf_stride;
+                first_bad_size = (u64{ctl_buf[i].end} + 1ull) * buf_stride;
+            }
+            ++skipped_records;
+            continue;
+        }
+        copies.emplace_back(decoded.src_offset, decoded.dst_offset, decoded.byte_size);
+    }
+    if (skipped_records > 0) {
+        static std::atomic<u32> bad_rec_logs{0};
+        const u32 n = bad_rec_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            LOG_ERROR(Render_Vulkan,
+                      "CopyShaderHLE: skipped {}/{} out-of-bounds/unmapped records (#{}, "
+                      "src={:#x}+{} sz={}, dst={:#x}+{} sz={}, first_len={})",
+                      skipped_records, cs_program.dim_x, n, src_buf_sharp.base_address,
+                      first_bad_src_off, src_buf_size, dst_buf_sharp.base_address,
+                      first_bad_dst_off, dst_buf_size, first_bad_size);
+        }
+    }
+    if (copies.empty()) {
+        return true;
     }
 
     // Grouping distance: 64 KiB max span, 256 B max destination gap so ObtainBuffer(..., true)
@@ -588,16 +673,14 @@ bool CopyShaderDestinations(
     const auto src_sharp = info.buffers[1].GetSharp(info);
     const auto dst_sharp = info.buffers[2].GetSharp(info);
     const u64 stride = dst_sharp.GetStride();
-    if (ctl_sharp.GetStride() != 12 || stride == 0 || ctl_sharp.base_address == 0 ||
-        u64(groups) * 12 > ctl_sharp.GetSize()) {
+    const u64 ctl_bytes = u64{groups} * sizeof(CopyShaderControlRecord);
+    if (ctl_sharp.GetStride() != sizeof(CopyShaderControlRecord) || stride == 0 ||
+        ctl_sharp.base_address == 0 || dst_sharp.base_address == 0 ||
+        ctl_bytes > ctl_sharp.GetSize() ||
+        !IsGuestRangeMappedSafe(ctl_sharp.base_address, 0, ctl_bytes)) {
         return false;
     }
-    struct Control {
-        u32 dst_idx;
-        u32 src_idx;
-        u32 end;
-    };
-    const auto* ctl = reinterpret_cast<const Control*>(ctl_sharp.base_address);
+    const auto* ctl = reinterpret_cast<const CopyShaderControlRecord*>(ctl_sharp.base_address);
     const auto merge_ranges =
         [&](std::vector<std::pair<unsigned long long, unsigned long long>>& vec, size_t first) {
             if (vec.size() <= first) {
@@ -620,14 +703,24 @@ bool CopyShaderDestinations(
     const size_t first_out = out.size();
     const size_t first_reads = reads_out ? reads_out->size() : 0;
     const u64 src_stride = src_sharp.GetStride();
+    const u64 src_size = src_sharp.GetSize();
+    const u64 dst_size = dst_sharp.GetSize();
     const bool track_reads = reads_out && src_stride != 0 && src_sharp.base_address != 0;
     for (u32 i = 0; i < groups; ++i) {
-        const u64 count = u64(ctl[i].end) + 1;
-        const u64 begin = dst_sharp.base_address + u64(ctl[i].dst_idx) * stride;
-        out.emplace_back(begin, begin + count * stride);
+        DecodedCopyShaderRecord decoded{};
+        const u64 check_src_size = (track_reads && src_stride == stride) ? src_size : ~0ull;
+        if (!DecodeCopyShaderRecord(ctl[i], stride, check_src_size, dst_size, decoded)) {
+            continue;
+        }
+        const u64 begin = dst_sharp.base_address + decoded.dst_offset;
+        out.emplace_back(begin, begin + decoded.byte_size);
         if (track_reads) {
-            const u64 r_begin = src_sharp.base_address + u64(ctl[i].src_idx) * src_stride;
-            reads_out->emplace_back(r_begin, r_begin + count * src_stride);
+            const u64 r_off = u64{ctl[i].src_idx} * src_stride;
+            const u64 r_len = (u64{ctl[i].end} + 1ull) * src_stride;
+            if (r_off <= src_size && r_len <= src_size - r_off) {
+                const u64 r_begin = src_sharp.base_address + r_off;
+                reads_out->emplace_back(r_begin, r_begin + r_len);
+            }
         }
     }
     merge_ranges(out, first_out);

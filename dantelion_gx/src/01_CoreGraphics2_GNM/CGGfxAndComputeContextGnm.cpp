@@ -511,6 +511,32 @@ bool CGGfxContextGnm_ImmediateDcbFullCallback(
     return true;
 }
 
+// Bounded yield-wait when all DCB/CCB ring slots are temporarily in-flight
+// (AllocateSlot == 1, status == 2) so high-FPS bursts (170-320+ FPS) wait for
+// bb:DrawRec to drain prior frames instead of dropping commands or EoP labels.
+// Stops immediately if AllocateSlot == 2 (all slots held by unsubmitted work)
+// or after `maxYields` yields to prevent deadlocks.
+static bool AllocateRingSlotWithWait(
+    uint8_t* labelPool,
+    void** outBuf,
+    uint32_t maxYields) noexcept
+{
+    using AllocSlotFn = int32_t (*)(void*, void**);
+    using YieldFn = void (*)();
+    auto allocSlot = reinterpret_cast<AllocSlotFn>(GX_VMA(0x26d3b80ULL));
+    auto yieldThread = reinterpret_cast<YieldFn>(GX_VMA(0x207f970ULL));
+    for (uint32_t attempt = 0;; ++attempt) {
+        const int32_t err = allocSlot(labelPool, outBuf);
+        if (err == 0) {
+            return true;
+        }
+        if (err != 1 || attempt >= maxYields) {
+            return false;
+        }
+        yieldThread();
+    }
+}
+
 // 0x026af230 (448 bytes)
 // Out-of-space callback for recording command chunks into `self + 0xb498..0xb4b4`.
 bool CGGfxContextGnm_RecordImmediateCommandChunk(
@@ -521,8 +547,7 @@ bool CGGfxContextGnm_RecordImmediateCommandChunk(
     uint8_t* labelPool = *reinterpret_cast<uint8_t**>(self + 0xb4c8);
     uint64_t poolQwords = *reinterpret_cast<uint64_t*>(labelPool + 0x08);
     void* newDcbBuf = nullptr;
-    if (reinterpret_cast<int32_t(*)(void*, void**)>(GX_VMA(0x26d3b80ULL))(
-            labelPool, &newDcbBuf) != 0) {
+    if (!AllocateRingSlotWithWait(labelPool, &newDcbBuf, 250000u)) {
         return false;
     }
 
@@ -1004,8 +1029,7 @@ bool CGGfxContextGnm_DeferredDcbFullCallback(
     uint8_t* labelPool = *reinterpret_cast<uint8_t**>(self + 0xb4c8);
     uint64_t poolQwords = *reinterpret_cast<uint64_t*>(labelPool + 0x08);
     void* newDcbBuf = nullptr;
-    if (reinterpret_cast<int32_t(*)(void*, void**)>(GX_VMA(0x26d3b80ULL))(
-            labelPool, &newDcbBuf) != 0) {
+    if (!AllocateRingSlotWithWait(labelPool, &newDcbBuf, 500000u)) {
         return false;
     }
 
