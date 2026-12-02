@@ -1589,16 +1589,12 @@ extern "C" bool sub_21c2100(void* self, void* src_tex, void* dst_tex) {
 // ============================================================================
 // 31b. 0xe5b220 (176 B) - sub_e5b220
 // Enqueues half/quarter-res depth pyramid downsample pass (ps_e820ee9d).
-// When SSR is enabled (owning GXSceneRenderer flag +0x2974, i.e. self + 0x47c != 0),
-// stage 0x0c (0x22a3808) has already downsampled scene depth into self (+0x24f8),
-// so the duplicate call at stage 0x1b (0x22ab09c) is skipped, saving 2 RenderPasses/frame.
+// Must run at BOTH stage 0x0c (pre-SSR) and stage 0x1b (post-water/transparent
+// depth updates); skipping stage 0x1b breaks water refraction/shoreline reflections.
 // ============================================================================
 extern "C" void sub_e5b220(void* self, void* cmd_list, std::uint32_t stage_id,
                            std::uint32_t sub_id, void* src_depth) {
     if (MemRef<std::uint8_t>(self, 0xb8) == 0) {
-        return;
-    }
-    if (stage_id == 0x1bU && MemRef<std::uint8_t>(self, 0x47c) != 0) {
         return;
     }
     auto fn_alloc = reinterpret_cast<void*(*)(void*, std::uint32_t, std::uint32_t)>(GX_VMA(0x2289db0ULL));
