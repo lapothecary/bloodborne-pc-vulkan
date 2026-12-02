@@ -45,7 +45,7 @@ static void sample_host(PadData *d) {
     if (!__atomic_load_n(&bindings_ready,__ATOMIC_RELAXED)) {
         load_bindings();
         __atomic_store_n(&bindings_ready,1,__ATOMIC_RELAXED);
-        bbgpu_mouse_look_enable(mouse_look);
+        bbgpu_mouse_look_enable(mouse_look && !gamepad_only_mode());
         __atomic_add_fetch(&prompt_generation,1,__ATOMIC_RELAXED);
     }
     /* The mouse's motion and wheel since the last sample (always taken: none of it piles up while
@@ -130,7 +130,8 @@ static void sample_host(PadData *d) {
         motion_from_desktop(d,k,&mouse_dx,&mouse_dy,captured);
         motion_report(d,motion_dt);
     }
-    apply_mouse_look(d,mouse_dx,mouse_dy,d->timestamp,captured);
+    const int mlook=mouse_look && !gamepad_only_mode();
+    apply_mouse_look(d,mlook ? mouse_dx : 0,mlook ? mouse_dy : 0,d->timestamp,mlook ? captured : 0);
 }
 
 /* BB_PAD_FILE=<file>: scripted input for automated runs. The file holds whitespace-separated

@@ -93,6 +93,10 @@ public:
         return *upscaler;
     }
 
+    [[nodiscard]] class NativePostFx* GetNativePostFx() const noexcept {
+        return native_postfx.get();
+    }
+
     [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
         return texture_cache;
     }
@@ -1792,6 +1796,8 @@ private:
     std::unique_ptr<class ButtonPrompts> prompts; ///< bbport: the key guide icons for the device in use
     std::unique_ptr<class AsyncComputeQueue> async_compute; ///< Sprint 1: dedicated hardware Async Compute Queue
     std::unique_ptr<class NativePostFx> native_postfx; ///< Remaster v2: native Vulkan 1.3 PostFX (A/B vs Yebis2)
+    bool heat_haze_capture_armed = false; ///< Armed after GXLightComposite; captures pre-VFX HDR right before first GXFfx particle draw
+    void MaybeCapturePreVfxHdr(const GraphicsPipeline* pipeline, const RenderState& state);
     std::unique_ptr<class VsmBlurBatcher> vsm_blur_batcher; ///< Pack #4 v2: Deferred Single-Wave Compute VSM blur batcher
     std::unique_ptr<class BilateralBlurCompute> bilateral_blur; ///< Pack #3: Compute + LDS 12-tap bilateral shadow blur (ps_11ffdfb5)
     std::unique_ptr<class SsrSpdCompute> ssr_spd; ///< Phase 2 (v1.2.4): Compute SPD (LDS) for SSR glossy mips 1..5

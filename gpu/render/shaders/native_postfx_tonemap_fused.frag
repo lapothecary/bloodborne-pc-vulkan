@@ -11,6 +11,10 @@ layout(early_fragment_tests) in;
 
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 frag_color0;
+#ifdef BB_NATIVE_HDR_OUT
+layout(location = 1) out vec4 frag_hdr1;
+layout(location = 2) out vec4 frag_pre_hud2;
+#endif
 
 layout(set = 0, binding = 0) uniform texture2D hdr_scene;
 layout(set = 0, binding = 1) uniform texture3D lut3d_tex;
@@ -29,6 +33,7 @@ layout(set = 0, binding = 4, std140) uniform PostFxParams {
     vec4 ca_params;       // xy=lat_disp, zw=uni_disp
     vec4 bloom_params;    // x=bloom_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
     uvec4 flags_misc;     // x=flags, y=tone_type, z=ca_samples, w=frame_index
+    vec4 hdr_params;      // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
 } u;
 
 layout(set = 0, binding = 5) uniform texture2D bloom_tex;
@@ -370,6 +375,58 @@ vec3 ApplyHueSatValContrast(vec3 c, vec4 cc) {
     return clamp(c, 0.0, 1.0);
 }
 
+#ifdef BB_NATIVE_HDR_OUT
+vec3 DecodeSrgb(vec3 encoded) {
+    const vec3 e = clamp(encoded, 0.0, 1.0);
+    const vec3 curve = pow(max(e + vec3(0.055), vec3(0.0)) / 1.055, vec3(2.4));
+    return mix(curve, e / 12.92, lessThan(e, vec3(0.04045)));
+}
+
+vec3 GradeToSrgb(vec3 tm_in, bool lut3d_on, bool true_black_on) {
+    vec3 tm_cc = ApplyHueSatValContrast(tm_in, u.color_corr);
+    vec3 c = exp2(u.tone_params.y * log2(max(tm_cc, vec3(2.38418579e-07))));
+    if (lut3d_on) {
+        const vec3 lut_uv = fma(clamp(c, 0.0, 1.0), vec3(0.9375), vec3(0.03125));
+        c = max(textureLod(sampler3D(lut3d_tex, linear_samp), lut_uv, 0.0).rgb, vec3(0.0));
+    }
+    if (true_black_on) {
+        const float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        const float shadow_weight = 1.0 - smoothstep(0.0, 0.22, luma);
+        const float toe = 0.011 * shadow_weight;
+        c = max(c - vec3(toe), vec3(0.0)) / max(1.0 - toe, 1e-4);
+        const vec3 s_curve = c * c * (3.0 - 2.0 * c);
+        c = mix(c, s_curve, 0.12);
+        const float luma2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        const float max_c = max(c.r, max(c.g, c.b));
+        const float min_c = min(c.r, min(c.g, c.b));
+        const float sat = max_c - min_c;
+        c = clamp(mix(vec3(luma2), c, 1.0 + 0.14 * (1.0 - sat)), 0.0, 1.0);
+    }
+    return clamp(c, 0.0, 1.0);
+}
+
+vec3 EvalUnclippedYebis(vec3 x, uint tone_type) {
+    const float x_a = u.hdr_params.x;
+    const float slope = u.hdr_params.y;
+    const float y_a = u.hdr_params.w;
+    vec3 t_val;
+    if (tone_type == 0u) {
+        t_val = max(x, vec3(0.0));
+        return t_val;
+    } else if (tone_type == 1u) {
+        t_val = x / (vec3(1.0) + x);
+    } else {
+        const float tone_factor = max(u.tone_params.z, 1e-3);
+        const float filmic_c = clamp(u.tone_params.w, 0.0, 1.0);
+        const vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(6.10351562e-05), x));
+        const vec3 tm_base = fma(vec3(-filmic_c), ex, vec3(1.0));
+        t_val = clamp((tm_base * tm_base) * (vec3(1.0) - ex), 0.0, 1.0);
+    }
+    const vec3 lin_cont = vec3(y_a) + slope * (x - vec3(x_a));
+    return mix(t_val, lin_cont, greaterThan(x, vec3(x_a)));
+}
+#endif
+
 void main() {
     const uint flags = u.flags_misc.x;
     const bool lut3d_on = (flags & 1u) != 0u;
@@ -379,6 +436,7 @@ void main() {
     const bool bloom_on = (flags & 32u) != 0u;
     const bool mb_on = (flags & 64u) != 0u;
     const bool dof_on = (flags & 128u) != 0u;
+    const bool has_depth = (flags & 256u) != 0u;
 
     const ivec2 max_px = ivec2(int(pc.width) - 1, int(pc.height) - 1);
     const ivec2 center_px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), max_px);
@@ -391,7 +449,20 @@ void main() {
         const float h2 = textureLod(sampler2D(bloom_tex, linear_samp), clamp(uv + vec2(0.0, 0.048), 0.0, 1.0), 0.0).a;
         const float h3 = textureLod(sampler2D(bloom_tex, linear_samp), clamp(uv + vec2(0.0, 0.088), 0.0, 1.0), 0.0).a;
         const float h_src = h1 * 0.45 + h2 * 0.35 + h3 * 0.20;
-        const float h_energy = smoothstep(0.04, 0.40, h_src);
+        float h_energy = smoothstep(0.04, 0.40, h_src);
+        if (h_energy > 0.005 && has_depth) {
+            // Physical sky/distance gate: Sun/Moon/God-Rays sit on the infinite skybox (>65m),
+            // whereas real fires/torches/braziers (even held up against the sky) always have a
+            // solid emitter within ~35-65m at or directly beneath the rising heat plume.
+            const float d0 = textureLod(sampler2D(depth_tex, linear_samp), uv, 0.0).r;
+            const float d1 = textureLod(sampler2D(depth_tex, linear_samp), clamp(uv + vec2(0.0, 0.025), 0.0, 1.0), 0.0).r;
+            const float d2 = textureLod(sampler2D(depth_tex, linear_samp), clamp(uv + vec2(0.0, 0.060), 0.0, 1.0), 0.0).r;
+            const float z_min = LinearizeDepth(min(d0, min(d1, d2)));
+            h_energy *= (1.0 - smoothstep(32.0, 65.0, z_min));
+            if (d0 >= 0.9997 && z_min > 35.0) {
+                h_energy = 0.0;
+            }
+        }
         if (h_energy > 0.005) {
             const float t_hh = u.bloom_params.z;
             const vec2 wp = vec2(uv.x * u.scene_vig.w * 26.0, uv.y * 22.0 + t_hh * 5.8);
@@ -455,11 +526,16 @@ void main() {
     }
 
     // 4b. FP16 Bloom & Glare Screen Blend.
+    vec3 bloom_hdr = vec3(0.0);
     if (bloom_on && u.bloom_params.x > 1e-5) {
         const vec3 bloom_raw = max(textureLod(sampler2D(bloom_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
-        const vec3 blm = clamp(bloom_raw * u.bloom_params.x, 0.0, 1.0);
+        bloom_hdr = bloom_raw * u.bloom_params.x;
+        const vec3 blm = clamp(bloom_hdr, 0.0, 1.0);
         tm = clamp(fma(-tm, blm, tm + blm), 0.0, 1.0);
     }
+#ifdef BB_NATIVE_HDR_OUT
+    const float tm_pre_cc_max = max(max(tm.r, tm.g), max(tm.b, 1e-4));
+#endif
 
     // 5. GPARAM HSV & Contrast Color Correction.
     tm = ApplyHueSatValContrast(tm, u.color_corr);
@@ -495,4 +571,29 @@ void main() {
     const vec3 c_out = clamp(c + vec3(tri_dither), 0.0, 1.0);
 
     frag_color0 = vec4(bgra_export ? c_out.bgr : c_out, 1.0);
+
+#ifdef BB_NATIVE_HDR_OUT
+    frag_pre_hud2 = vec4(c_out, 1.0);
+    const vec3 sdr_lin = DecodeSrgb(c);
+    const vec3 scene_hdr_raw = max(hdr + bloom_hdr * 0.65, vec3(0.0));
+    const vec3 hdr_c1 = EvalUnclippedYebis(scene_hdr_raw, tone_type);
+    const float m_c1 = max(hdr_c1.r, max(hdr_c1.g, hdr_c1.b));
+    const float x_a = u.hdr_params.x;
+    vec3 hdr_lin709 = sdr_lin;
+    if (m_c1 > x_a + 1e-4) {
+        const float gain = max(m_c1 / tm_pre_cc_max, 1.0);
+        const vec3 scaled_sdr = sdr_lin * gain;
+        const float norm_scale = max(m_c1, 1.0);
+        const vec3 norm_lin = clamp(hdr_c1 / norm_scale, 0.0, 1.0);
+        vec3 chroma_hdr = DecodeSrgb(GradeToSrgb(norm_lin, lut3d_on, true_black_on)) * norm_scale;
+        // Gentle optical incandescent core desaturation only for extreme >6x paper-white cores.
+        const float incand = clamp((m_c1 - 6.0) / 24.0, 0.0, 0.30);
+        const float c_luma = dot(chroma_hdr, vec3(0.2126, 0.7152, 0.0722));
+        chroma_hdr = mix(chroma_hdr, vec3(max(c_luma, m_c1 * 0.55)), incand);
+        const float w_hi = smoothstep(x_a, x_a + 0.55, m_c1);
+        const float cp = clamp(u.hdr_params.z, 0.0, 1.0) * w_hi;
+        hdr_lin709 = clamp(mix(scaled_sdr, chroma_hdr, cp), vec3(0.0), vec3(1000.0));
+    }
+    frag_hdr1 = vec4(hdr_lin709, 1.0);
+#endif
 }

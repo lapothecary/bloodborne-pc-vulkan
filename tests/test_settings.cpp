@@ -211,6 +211,48 @@ int main() {
         assert(s.audio_mode.load() == am);
     }
 
+    // Control Type & Gamepad button bindings round-trip + formatting.
+    assert(s.control_type.load() == BbSettings::ControlAuto);
+    for (int ct : {BbSettings::ControlKeyboardMouse, BbSettings::ControlGamepadPS,
+                   BbSettings::ControlGamepadXbox, BbSettings::ControlAuto}) {
+        s.control_type = ct;
+        BbSettings::Save();
+        s.control_type = (ct + 1) % BbSettings::ControlTypeCount;
+        BbSettings::Load();
+        assert(s.control_type.load() == ct);
+    }
+    BbSettings::SetPadBinding(BbSettings::PadAttackR1, "y");
+    BbSettings::SetPadBinding(BbSettings::PadPersonalEffects, "misc1");
+    BbSettings::Save();
+    BbSettings::ResetPadBindingsToDefault();
+    assert(BbSettings::GetPadBinding(BbSettings::PadAttackR1) == "rightshoulder");
+    BbSettings::Load();
+    assert(BbSettings::GetPadBinding(BbSettings::PadAttackR1) == "y");
+    assert(BbSettings::GetPadBinding(BbSettings::PadPersonalEffects) == "misc1");
+    assert(BbSettings::FormatPadBinding("rightshoulder", true, false) == "R1");
+    assert(BbSettings::FormatPadBinding("rightshoulder", false, false) == "RB");
+    assert(BbSettings::FormatPadBinding("a", true, false) == "Cross");
+    assert(BbSettings::FormatPadBinding("a", false, false) == "A");
+    assert(BbSettings::FormatPadBinding("back, touchpad", false, false) == "View / Touchpad");
+
+    // Pre-Tonemap Native HDR10 settings round-trip.
+    s.hdr_native = false;
+    s.hdr_peak_nits = 1400.0f;
+    s.hdr_peak_chosen = true;
+    s.hdr_paper_white = 260.0f;
+    s.hdr_paper_white_chosen = true;
+    s.hdr_color_preserve = 0.65f;
+    BbSettings::Save();
+    s.hdr_native = true;
+    s.hdr_peak_nits = 1000.0f;
+    s.hdr_paper_white = 220.0f;
+    s.hdr_color_preserve = 0.80f;
+    BbSettings::Load();
+    assert(!s.hdr_native.load());
+    assert(std::abs(s.hdr_peak_nits.load() - 1400.0f) < 1e-3f);
+    assert(std::abs(s.hdr_paper_white.load() - 260.0f) < 1e-3f);
+    assert(std::abs(s.hdr_color_preserve.load() - 0.65f) < 1e-3f);
+
     unlink(path);
-    std::puts("PASS: settings save keeps other keys, menu position, menu language, and native CSOptionsData");
+    std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, and native CSOptionsData");
 }

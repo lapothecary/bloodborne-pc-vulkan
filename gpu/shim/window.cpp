@@ -232,6 +232,37 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     height = h;
     LOG_INFO(Frontend, "Window {}x{} on {}", w, h, driver);
     TellMonitor(window);
+    ReadHdrLevels();
+}
+
+void WindowSDL::ReadHdrLevels() {
+    if (!window) {
+        return;
+    }
+    const SDL_PropertiesID wp = SDL_GetWindowProperties(window);
+    const bool hdr_on = SDL_GetBooleanProperty(wp, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    const float sdr_white =
+        SDL_GetFloatProperty(wp, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 0.0f) * 80.0f;
+    const float headroom = SDL_GetFloatProperty(wp, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 0.0f);
+    const float peak = (sdr_white > 0.0f && headroom > 1.01f) ? (sdr_white * headroom) : 0.0f;
+    auto& s = BbSettings::Get();
+    s.display_hdr_enabled.store(hdr_on, std::memory_order_relaxed);
+    s.display_sdr_white_nits.store(sdr_white, std::memory_order_relaxed);
+    s.display_hdr_peak_nits.store(peak, std::memory_order_relaxed);
+    if (peak >= 300.0f && peak <= 4000.0f && !s.hdr_peak_chosen.load(std::memory_order_relaxed)) {
+        const float rounded_peak = std::round(peak / 10.0f) * 10.0f;
+        s.hdr_peak_nits.store(std::clamp(rounded_peak, 300.0f, 4000.0f), std::memory_order_relaxed);
+    }
+    if (sdr_white >= 80.0f && sdr_white <= 500.0f &&
+        !s.hdr_paper_white_chosen.load(std::memory_order_relaxed)) {
+        const float rounded_white = std::round(sdr_white / 10.0f) * 10.0f;
+        s.hdr_paper_white.store(std::clamp(rounded_white, 80.0f, 500.0f),
+                                std::memory_order_relaxed);
+    }
+    if (hdr_on && peak > 0.0f) {
+        std::printf("Display: OS HDR active (SDR white %.0f nits, peak %.0f nits)\n",
+                    double(sdr_white), double(peak));
+    }
 }
 
 WindowSDL::~WindowSDL() {
@@ -488,6 +519,9 @@ bool WindowSDL::PollEvents() {
             }
         }
         switch (event.type) {
+        case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
+            ReadHdrLevels();
+            break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         case SDL_EVENT_WINDOW_RESIZED: {
@@ -499,6 +533,7 @@ bool WindowSDL::PollEvents() {
         }
         case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
             TellMonitor(window);
+            ReadHdrLevels();
             break;
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:

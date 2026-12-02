@@ -8,7 +8,9 @@
 
 #include "bbgpu/shaders/fullscreen_vert.h"
 #include "bbgpu/shaders/present_encode_frag.h"
+#include "bbgpu/shaders/present_encode_hdr_native_frag.h"
 #include "bbgpu/shaders/present_encode_lut1d_frag.h"
+#include "bbgpu/shaders/present_encode_lut1d_hdr_native_frag.h"
 
 namespace Vulkan {
 
@@ -85,10 +87,90 @@ EncodePass::EncodePass(vk::Device device, vk::Format sdr_output_format)
         .pPushConstantRanges = &constants,
     }));
 
+    const std::array<vk::DescriptorSetLayoutBinding, 3> hdr_native_bindings{{
+        {
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        },
+        {
+            .binding = 2,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        },
+        {
+            .binding = 3,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        },
+    }};
+    set_layout_hdr_native =
+        Check<"create encode hdr_native set layout">(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = u32(hdr_native_bindings.size()),
+            .pBindings = hdr_native_bindings.data(),
+        }));
+    const vk::DescriptorSetLayout set_hdr_native = *set_layout_hdr_native;
+    layout_hdr_native = Check<"create encode hdr_native layout">(device.createPipelineLayoutUnique({
+        .setLayoutCount = 1,
+        .pSetLayouts = &set_hdr_native,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &constants,
+    }));
+
+    const std::array<vk::DescriptorSetLayoutBinding, 4> fused_hdr_native_bindings{{
+        {
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        },
+        {
+            .binding = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        },
+        {
+            .binding = 2,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        },
+        {
+            .binding = 3,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        },
+    }};
+    set_layout_fused_hdr_native =
+        Check<"create encode fused hdr_native set layout">(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = u32(fused_hdr_native_bindings.size()),
+            .pBindings = fused_hdr_native_bindings.data(),
+        }));
+    const vk::DescriptorSetLayout set_fused_hdr_native = *set_layout_fused_hdr_native;
+    layout_fused_hdr_native =
+        Check<"create encode fused hdr_native layout">(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &set_fused_hdr_native,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &constants,
+        }));
+
     const vk::ShaderModule vertex = CompileSPV(FULLSCREEN_VERT, device);
     const vk::ShaderModule fragment = CompileSPV(PRESENT_ENCODE_FRAG, device);
     const vk::ShaderModule fragment_fused = CompileSPV(PRESENT_ENCODE_LUT1D_FRAG, device);
-    ASSERT_MSG(vertex && fragment && fragment_fused, "encode pass shaders did not compile");
+    const vk::ShaderModule fragment_hdr_native = CompileSPV(PRESENT_ENCODE_HDR_NATIVE_FRAG, device);
+    const vk::ShaderModule fragment_fused_hdr_native =
+        CompileSPV(PRESENT_ENCODE_LUT1D_HDR_NATIVE_FRAG, device);
+    ASSERT_MSG(vertex && fragment && fragment_fused && fragment_hdr_native &&
+                   fragment_fused_hdr_native,
+               "encode pass shaders did not compile");
     const std::array stages{
         vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eVertex,
@@ -110,6 +192,30 @@ EncodePass::EncodePass(vk::Device device, vk::Format sdr_output_format)
         vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
             .module = fragment_fused,
+            .pName = "main",
+        },
+    };
+    const std::array stages_hdr_native{
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .module = vertex,
+            .pName = "main",
+        },
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eFragment,
+            .module = fragment_hdr_native,
+            .pName = "main",
+        },
+    };
+    const std::array stages_fused_hdr_native{
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .module = vertex,
+            .pName = "main",
+        },
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eFragment,
+            .module = fragment_fused_hdr_native,
             .pName = "main",
         },
     };
@@ -166,9 +272,17 @@ EncodePass::EncodePass(vk::Device device, vk::Format sdr_output_format)
                                         stages_fused, *layout_fused);
     pipeline_hdr_fused = build_pipeline(vk::Format::eA2B10G10R10UnormPack32,
                                         "present encode hdr10 lut1d", stages_fused, *layout_fused);
+    pipeline_hdr_native = build_pipeline(vk::Format::eA2B10G10R10UnormPack32,
+                                         "present encode hdr10 native", stages_hdr_native,
+                                         *layout_hdr_native);
+    pipeline_hdr_native_fused = build_pipeline(
+        vk::Format::eA2B10G10R10UnormPack32, "present encode hdr10 native lut1d",
+        stages_fused_hdr_native, *layout_fused_hdr_native);
     device.destroyShaderModule(vertex);
     device.destroyShaderModule(fragment);
     device.destroyShaderModule(fragment_fused);
+    device.destroyShaderModule(fragment_hdr_native);
+    device.destroyShaderModule(fragment_fused_hdr_native);
 }
 
 EncodePass::~EncodePass() = default;
@@ -176,7 +290,8 @@ EncodePass::~EncodePass() = default;
 void EncodePass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::ImageView output,
                         vk::Extent2D output_size, const Settings& settings,
                         vk::ImageLayout input_layout, vk::ImageView lut1d_view,
-                        vk::ImageLayout lut1d_layout) {
+                        vk::ImageLayout lut1d_layout, vk::ImageView native_hdr_view,
+                        vk::ImageView pre_hud_view) {
     const vk::RenderingAttachmentInfo attachment{
         .imageView = output,
         .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
@@ -189,15 +304,86 @@ void EncodePass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::Image
         .imageLayout = input_layout,
     };
     const bool fused = bool(lut1d_view);
-    const vk::PipelineLayout active_layout = fused ? *layout_fused : *layout;
+    const bool native_hdr = (settings.hdr == 3u) && bool(native_hdr_view) && bool(pre_hud_view);
+    const vk::PipelineLayout active_layout =
+        native_hdr ? (fused ? *layout_fused_hdr_native : *layout_hdr_native)
+                   : (fused ? *layout_fused : *layout);
     const vk::Pipeline active_pipe =
-        fused ? (settings.hdr != 0u ? *pipeline_hdr_fused : *pipeline_sdr_fused)
-              : (settings.hdr != 0u ? *pipeline_hdr : *pipeline_sdr);
+        native_hdr ? (fused ? *pipeline_hdr_native_fused : *pipeline_hdr_native)
+                   : (fused ? (settings.hdr != 0u ? *pipeline_hdr_fused : *pipeline_sdr_fused)
+                            : (settings.hdr != 0u ? *pipeline_hdr : *pipeline_sdr));
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, active_pipe);
     cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(output_size.width),
                                        float(output_size.height), 0.0f, 1.0f});
     cmdbuf.setScissor(0, vk::Rect2D{{0, 0}, output_size});
-    if (fused) {
+    if (native_hdr) {
+        const vk::DescriptorImageInfo nhdr_info{
+            .sampler = *sampler,
+            .imageView = native_hdr_view,
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        };
+        const vk::DescriptorImageInfo phud_info{
+            .sampler = *sampler,
+            .imageView = pre_hud_view,
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        };
+        if (fused) {
+            const vk::DescriptorImageInfo lut1d{
+                .sampler = *sampler,
+                .imageView = lut1d_view,
+                .imageLayout = lut1d_layout,
+            };
+            const std::array<vk::WriteDescriptorSet, 4> writes{{
+                {
+                    .dstBinding = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &source,
+                },
+                {
+                    .dstBinding = 1,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &lut1d,
+                },
+                {
+                    .dstBinding = 2,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &nhdr_info,
+                },
+                {
+                    .dstBinding = 3,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &phud_info,
+                },
+            }};
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, active_layout, 0, writes);
+        } else {
+            const std::array<vk::WriteDescriptorSet, 3> writes{{
+                {
+                    .dstBinding = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &source,
+                },
+                {
+                    .dstBinding = 2,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &nhdr_info,
+                },
+                {
+                    .dstBinding = 3,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                    .pImageInfo = &phud_info,
+                },
+            }};
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, active_layout, 0, writes);
+        }
+    } else if (fused) {
         const vk::DescriptorImageInfo lut1d{
             .sampler = *sampler,
             .imageView = lut1d_view,

@@ -1981,6 +1981,7 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcessArgs& args) {
+    heat_haze_capture_armed = false;
     if (!native_postfx) {
         return;
     }

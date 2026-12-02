@@ -25,6 +25,8 @@
 #include "bbgpu/shaders/native_postfx_ssgi_upsample_frag.h"
 #include "bbgpu/shaders/native_postfx_tonemap_frag.h"
 #include "bbgpu/shaders/native_postfx_tonemap_fused_frag.h"
+#include "bbgpu/shaders/native_postfx_tonemap_fused_hdr_frag.h"
+#include "bbgpu/shaders/native_postfx_tonemap_hdr_frag.h"
 #include "buffers/buffer_cache.h"
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
@@ -175,10 +177,11 @@ struct TonemapUbo {
     float scene_vig[4];    // x=inv_scene_lum_scale, y=vig_power, z=vig_tan_half_fov, w=aspect
     float color_corr[4];   // x=hue_rad, y=saturation, z=value_scale, w=contrast
     float ca_params[4];    // xy=lat_disp, zw=uni_disp
-    float bloom_params[4]; // x=bloom_intensity, yzw=reserved
+    float bloom_params[4]; // x=bloom_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
     u32 flags_misc[4];     // x=flags, y=tone_type, z=ca_samples, w=frame_index
+    float hdr_params[4];   // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
 };
-static_assert(sizeof(TonemapUbo) == 96);
+static_assert(sizeof(TonemapUbo) == 112);
 
 constexpr u32 kShaderFlagLut3d = 1u << 0;
 constexpr u32 kShaderFlagAutoExp = 1u << 1;
@@ -188,6 +191,7 @@ constexpr u32 kShaderFlagBgraExport = 1u << 4;
 constexpr u32 kShaderFlagBloom = 1u << 5;
 constexpr u32 kShaderFlagMbFused = 1u << 6;
 constexpr u32 kShaderFlagDofFused = 1u << 7;
+constexpr u32 kShaderFlagHasDepth = 1u << 8;
 
 struct FusedPostPush {
     u32 width;
@@ -223,6 +227,45 @@ inline void ComputeYebisSensitometricParams(float filmic_contrast, float& out_c8
     const float frac = scaled - static_cast<float>(i0);
     out_c833 = kYebisSensitometricTable[i0] +
                (kYebisSensitometricTable[i1] - kYebisSensitometricTable[i0]) * frac;
+}
+
+inline void ComputeYebisHdrAnchor(int tone_type, float tone_factor, float filmic_c, float& out_xa,
+                                  float& out_slope, float& out_ya) noexcept {
+    constexpr float kYAnchor = 0.45f;
+    out_ya = kYAnchor;
+    if (tone_type <= 0) {
+        out_xa = kYAnchor;
+        out_slope = 1.0f;
+        return;
+    }
+    if (tone_type == 1) {
+        // Reinhard T(x) = x / (1 + x): T(x_a) = 0.45 => x_a = 0.45 / 0.55, slope = (1 - 0.45)^2.
+        out_xa = kYAnchor / (1.0f - kYAnchor);
+        out_slope = (1.0f - kYAnchor) * (1.0f - kYAnchor);
+        return;
+    }
+    const float k = std::max(tone_factor, 1e-3f);
+    const float fc = std::clamp(filmic_c, 0.0f, 1.0f);
+    auto eval_t = [k, fc](float x) noexcept {
+        const float ex = std::exp(-k * std::max(6.10351562e-5f, x));
+        const float b = 1.0f - fc * ex;
+        return b * b * (1.0f - ex);
+    };
+    float lo = 0.0f;
+    float hi = 6.0f;
+    for (int it = 0; it < 28; ++it) {
+        const float mid = 0.5f * (lo + hi);
+        if (eval_t(mid) < kYAnchor) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    const float x_a = 0.5f * (lo + hi);
+    const float eps = 1e-3f;
+    const float slope = (eval_t(x_a + eps) - eval_t(std::max(x_a - eps, 1e-4f))) / (2.0f * eps);
+    out_xa = x_a;
+    out_slope = std::clamp(slope, 0.25f, 3.0f);
 }
 
 } // namespace
@@ -266,6 +309,18 @@ NativePostFx::~NativePostFx() {
     }
 }
 
+void NativePostFx::InvalidateNativeHdrOutput() {
+    std::scoped_lock lock{native_hdr_mutex};
+    pending_native_hdr = {};
+}
+
+NativePostFx::NativeHdrOutput NativePostFx::ConsumeNativeHdrOutput() {
+    std::scoped_lock lock{native_hdr_mutex};
+    NativeHdrOutput out = pending_native_hdr;
+    pending_native_hdr = {};
+    return out;
+}
+
 void NativePostFx::ReleaseDisabledTargets() {
     const auto& settings = BbSettings::Get();
     const bool native_on = settings.native_postfx.load(std::memory_order_relaxed);
@@ -282,6 +337,9 @@ void NativePostFx::ReleaseDisabledTargets() {
          mb_debug);
     const bool dof_enabled =
         native_on && settings.effects[1].load(std::memory_order_relaxed) && !mb_debug;
+    const bool native_hdr_enabled =
+        native_on && settings.hdr_swapchain_active.load(std::memory_order_relaxed) &&
+        settings.hdr_native.load(std::memory_order_relaxed);
 
     const bool drop_bloom = !bloom_enabled && bool(bloom_pyramid);
     const bool drop_haze = !haze_enabled && bool(opaque_hdr_half);
@@ -290,10 +348,14 @@ void NativePostFx::ReleaseDisabledTargets() {
                             bool(ssgi_denoise_img));
     const bool drop_mb = !mb_enabled && (bool(mb_vel_img) || bool(mb_tile_max_img) || bool(mb_color_img));
     const bool drop_dof = !dof_enabled && (bool(dof_coc_img) || bool(dof_bokeh_img) || bool(dof_color_img));
-    if (!drop_bloom && !drop_haze && !drop_ssgi && !drop_mb && !drop_dof) {
+    const bool drop_hdr = !native_hdr_enabled && (bool(native_hdr_img) || bool(pre_hud_sdr_img));
+    if (!drop_bloom && !drop_haze && !drop_ssgi && !drop_mb && !drop_dof && !drop_hdr) {
         return;
     }
 
+    if (drop_hdr) {
+        InvalidateNativeHdrOutput();
+    }
     scheduler.Finish();
     if (async_compute) {
         async_compute->WaitIdle(scheduler);
@@ -345,6 +407,13 @@ void NativePostFx::ReleaseDisabledTargets() {
         dof_color_img = VideoCore::HostImage{};
         dof_half_extent = vk::Extent2D{0u, 0u};
         dof_full_extent = vk::Extent2D{0u, 0u};
+    }
+    if (drop_hdr) {
+        native_hdr_view.reset();
+        pre_hud_sdr_view.reset();
+        native_hdr_img = VideoCore::HostImage{};
+        pre_hud_sdr_img = VideoCore::HostImage{};
+        native_hdr_extent = vk::Extent2D{0u, 0u};
     }
 }
 
@@ -882,7 +951,7 @@ bool NativePostFx::EnsureInit() {
 
     // 6. Graphics pipeline layout & shader modules for Tonemap + Bloom + 3D LUT + CA + Vignette + TrueBlack.
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 6> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 7> bindings{{
             {.binding = 0,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
@@ -907,6 +976,10 @@ bool NativePostFx::EnsureInit() {
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 6,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
         }};
         tonemap_ds_layout =
             Check<"create postfx tonemap ds layout">(device.createDescriptorSetLayoutUnique({
@@ -921,6 +994,8 @@ bool NativePostFx::EnsureInit() {
         }));
         tonemap_vs = vk::UniqueShaderModule(CompileSPV(FULLSCREEN_VERT, device), device);
         tonemap_fs = vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_TONEMAP_FRAG, device), device);
+        tonemap_hdr_fs =
+            vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_TONEMAP_HDR_FRAG, device), device);
     }
 
     // 6b. Fused 3-in-1 Graphics pipeline layout & fragment shader (MotionBlur + DoF + Tonemap/LUT).
@@ -996,6 +1071,8 @@ bool NativePostFx::EnsureInit() {
             }));
         tonemap_fused_fs =
             vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_TONEMAP_FUSED_FRAG, device), device);
+        tonemap_fused_hdr_fs = vk::UniqueShaderModule(
+            CompileSPV(NATIVE_POSTFX_TONEMAP_FUSED_HDR_FRAG, device), device);
     }
 
     // 7. Half-Res L2-Resident SSGI pipelines (Prefilter + Trace + Bilateral Upsample).
@@ -1274,11 +1351,10 @@ void NativePostFx::CaptureOpaqueHdr(VideoCore::Image& hdr_image, vk::Image proxy
     if (w < 64u || h < 64u || !src_img) {
         return;
     }
+    scheduler.EndRendering();
     if (!EnsureOpaqueHdrTarget(w, h)) {
         return;
     }
-
-    scheduler.EndRendering();
     if (!use_proxy) {
         runtime.Transit(&hdr_image, vk::ImageLayout::eTransferSrcOptimal,
                         vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
@@ -2123,6 +2199,216 @@ vk::Pipeline NativePostFx::GetOrCreateTonemapFusedPipeline(vk::Format color_form
     return handle;
 }
 
+bool NativePostFx::EnsureNativeHdrTargets(u32 out_w, u32 out_h) {
+    if (out_w < 64u || out_h < 64u) {
+        return false;
+    }
+    if (native_hdr_img && native_hdr_view && pre_hud_sdr_img && pre_hud_sdr_view &&
+        native_hdr_extent.width == out_w && native_hdr_extent.height == out_h) {
+        return true;
+    }
+
+    InvalidateNativeHdrOutput();
+    scheduler.Finish();
+    if (async_compute) {
+        async_compute->WaitIdle(scheduler);
+    }
+    const vk::Device device = instance.GetDevice();
+    const VmaAllocator allocator = instance.GetAllocator();
+
+    native_hdr_view.reset();
+    native_hdr_img = VideoCore::HostImage(device, allocator);
+    native_hdr_img.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR16G16B16A16Sfloat,
+        .extent = {out_w, out_h, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    native_hdr_view = Check<"create native hdr view">(device.createImageViewUnique({
+        .image = vk::Image(native_hdr_img),
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR16G16B16A16Sfloat,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    }));
+
+    pre_hud_sdr_view.reset();
+    pre_hud_sdr_img = VideoCore::HostImage(device, allocator);
+    pre_hud_sdr_img.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR8G8B8A8Unorm,
+        .extent = {out_w, out_h, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    pre_hud_sdr_view = Check<"create pre hud sdr view">(device.createImageViewUnique({
+        .image = vk::Image(pre_hud_sdr_img),
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR8G8B8A8Unorm,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    }));
+
+    native_hdr_extent = vk::Extent2D{out_w, out_h};
+    return true;
+}
+
+vk::Pipeline NativePostFx::GetOrCreateTonemapHdrPipeline(vk::Format color_format) {
+    if (auto it = tonemap_hdr_pipelines.find(color_format); it != tonemap_hdr_pipelines.end()) {
+        return *it->second;
+    }
+
+    const vk::Device device = instance.GetDevice();
+    const std::array stages{
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .module = *tonemap_vs,
+            .pName = "main",
+        },
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eFragment,
+            .module = *tonemap_hdr_fs,
+            .pName = "main",
+        },
+    };
+    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+    const vk::PipelineInputAssemblyStateCreateInfo assembly{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+    const vk::PipelineRasterizationStateCreateInfo raster{.lineWidth = 1.0f};
+    const vk::PipelineMultisampleStateCreateInfo multisample{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+    };
+    const vk::PipelineColorBlendAttachmentState write_all{
+        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+    };
+    const std::array<vk::PipelineColorBlendAttachmentState, 3> blend_atts{
+        write_all,
+        write_all,
+        write_all,
+    };
+    const vk::PipelineColorBlendStateCreateInfo blend{
+        .attachmentCount = u32(blend_atts.size()),
+        .pAttachments = blend_atts.data(),
+    };
+    const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = u32(dynamic_states.size()),
+        .pDynamicStates = dynamic_states.data(),
+    };
+    const std::array<vk::Format, 3> formats{
+        color_format,
+        vk::Format::eR16G16B16A16Sfloat,
+        vk::Format::eR8G8B8A8Unorm,
+    };
+    const vk::PipelineRenderingCreateInfo rendering{
+        .colorAttachmentCount = u32(formats.size()),
+        .pColorAttachmentFormats = formats.data(),
+    };
+    auto pipe = Check<"create native postfx tonemap_hdr pipeline">(
+        device.createGraphicsPipelineUnique(
+            {}, vk::GraphicsPipelineCreateInfo{
+                    .pNext = &rendering,
+                    .stageCount = u32(stages.size()),
+                    .pStages = stages.data(),
+                    .pVertexInputState = &vertex_input,
+                    .pInputAssemblyState = &assembly,
+                    .pViewportState = &viewport,
+                    .pRasterizationState = &raster,
+                    .pMultisampleState = &multisample,
+                    .pColorBlendState = &blend,
+                    .pDynamicState = &dynamic,
+                    .layout = *tonemap_layout,
+                }));
+    const vk::Pipeline handle = *pipe;
+    tonemap_hdr_pipelines.emplace(color_format, std::move(pipe));
+    return handle;
+}
+
+vk::Pipeline NativePostFx::GetOrCreateTonemapFusedHdrPipeline(vk::Format color_format) {
+    if (auto it = tonemap_fused_hdr_pipelines.find(color_format);
+        it != tonemap_fused_hdr_pipelines.end()) {
+        return *it->second;
+    }
+
+    const vk::Device device = instance.GetDevice();
+    const std::array stages{
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .module = *tonemap_vs,
+            .pName = "main",
+        },
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eFragment,
+            .module = *tonemap_fused_hdr_fs,
+            .pName = "main",
+        },
+    };
+    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+    const vk::PipelineInputAssemblyStateCreateInfo assembly{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+    const vk::PipelineRasterizationStateCreateInfo raster{.lineWidth = 1.0f};
+    const vk::PipelineMultisampleStateCreateInfo multisample{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+    };
+    const vk::PipelineColorBlendAttachmentState write_all{
+        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+    };
+    const std::array<vk::PipelineColorBlendAttachmentState, 3> blend_atts{
+        write_all,
+        write_all,
+        write_all,
+    };
+    const vk::PipelineColorBlendStateCreateInfo blend{
+        .attachmentCount = u32(blend_atts.size()),
+        .pAttachments = blend_atts.data(),
+    };
+    const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = u32(dynamic_states.size()),
+        .pDynamicStates = dynamic_states.data(),
+    };
+    const std::array<vk::Format, 3> formats{
+        color_format,
+        vk::Format::eR16G16B16A16Sfloat,
+        vk::Format::eR8G8B8A8Unorm,
+    };
+    const vk::PipelineRenderingCreateInfo rendering{
+        .colorAttachmentCount = u32(formats.size()),
+        .pColorAttachmentFormats = formats.data(),
+    };
+    auto pipe = Check<"create native postfx tonemap_fused_hdr pipeline">(
+        device.createGraphicsPipelineUnique(
+            {}, vk::GraphicsPipelineCreateInfo{
+                    .pNext = &rendering,
+                    .stageCount = u32(stages.size()),
+                    .pStages = stages.data(),
+                    .pVertexInputState = &vertex_input,
+                    .pInputAssemblyState = &assembly,
+                    .pViewportState = &viewport,
+                    .pRasterizationState = &raster,
+                    .pMultisampleState = &multisample,
+                    .pColorBlendState = &blend,
+                    .pDynamicState = &dynamic,
+                    .layout = *tonemap_fused_layout,
+                }));
+    const vk::Pipeline handle = *pipe;
+    tonemap_fused_hdr_pipelines.emplace(color_format, std::move(pipe));
+    return handle;
+}
+
 bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            TemporalUpscaler* upscaler) {
     if (!EnsureInit()) {
@@ -2225,11 +2511,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool mb_wanted = (mb_gparam_on && (mb_cam_lvl > 0 || mb_obj_lvl > 0)) || mb_debug_vis;
     const bool dof_wanted =
         ((args.flags & BbCp::DirectVk::kNativePostFlagDof) != 0u) && !mb_debug_vis;
+    const bool haze_depth_wanted =
+        bloom_flag_on && settings.fire_heat_haze.load(std::memory_order_relaxed);
 
     bool has_depth = false;
     VideoCore::ImageId depth_id{};
     vk::ImageView depth_view = *dummy_black_2d_view;
-    if ((mb_wanted || dof_wanted) && (args.flags & BbCp::DirectVk::kNativePostFlagHasDepth) != 0u) {
+    if ((mb_wanted || dof_wanted || haze_depth_wanted) &&
+        (args.flags & BbCp::DirectVk::kNativePostFlagHasDepth) != 0u) {
         Gcn::Image depth_sharp{};
         std::memcpy(&depth_sharp, args.in_depth_tsharp, sizeof(depth_sharp));
         u8 depth_gen8 = 0u;
@@ -2392,14 +2681,30 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool bloom_on =
         bloom_flag_on && EnsureBloomPyramid(post_aa_extent.width, post_aa_extent.height);
 
-    const vk::Pipeline tm_fused_pipe =
-        (can_fuse_postfx && (mb_active || dof_active))
-            ? GetOrCreateTonemapFusedPipeline(out_image.info.pixel_format)
-            : vk::Pipeline{};
-    if (can_fuse_postfx && (mb_active || dof_active) && !tm_fused_pipe) {
+    // True Pre-Tonemap FP16 Native HDR10 capture (allocated lazily only when HDR10 is active).
+    const bool want_native_hdr = settings.hdr_swapchain_active.load(std::memory_order_relaxed) &&
+                                 settings.hdr_native.load(std::memory_order_relaxed);
+    const bool native_hdr_active =
+        want_native_hdr && EnsureNativeHdrTargets(final_out_extent.width, final_out_extent.height);
+    if (!native_hdr_active) {
+        InvalidateNativeHdrOutput();
+    } else if (!logged_native_hdr) {
+        logged_native_hdr = true;
+        std::printf("NativePostFX: True Pre-Tonemap FP16 Native HDR10 active (%ux%u, MRT-3 with "
+                    "paper-white HUD isolation)\n",
+                    final_out_extent.width, final_out_extent.height);
+    }
+
+    const bool fuse_postfx = can_fuse_postfx && (mb_active || dof_active);
+    const vk::Pipeline active_tm_pipe =
+        fuse_postfx
+            ? (native_hdr_active ? GetOrCreateTonemapFusedHdrPipeline(out_image.info.pixel_format)
+                                 : GetOrCreateTonemapFusedPipeline(out_image.info.pixel_format))
+            : (native_hdr_active ? GetOrCreateTonemapHdrPipeline(out_image.info.pixel_format)
+                                 : tonemap_pipe);
+    if (!active_tm_pipe) {
         return false;
     }
-    const bool fuse_postfx = can_fuse_postfx && (mb_active || dof_active);
     if (fuse_postfx && !logged_postfx_fusion) {
         logged_postfx_fusion = true;
         std::printf("NativePostFX: 3-in-1 Pass Fusion active (MotionBlur+DoF+Tonemap -> 1 "
@@ -2412,7 +2717,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                             vk::PipelineStageFlagBits2::eFragmentShader,
                         vk::AccessFlagBits2::eShaderRead);
     }
-    if ((mb_active || dof_active) && has_depth && depth_id && !reduced_proxy) {
+    if ((mb_active || dof_active || haze_depth_wanted) && has_depth && depth_id && !reduced_proxy) {
         auto& depth_image = texture_cache.GetImage(depth_id);
         runtime.Transit(&depth_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eComputeShader |
@@ -2630,7 +2935,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         dof_ubo.depth_jitter[3] = 0.0f;
         dof_ubo_offset = stream.Copy(&dof_ubo, sizeof(dof_ubo), 256);
     } else if (fuse_postfx) {
-        const DofUbo zero_dof{};
+        DofUbo zero_dof{};
+        zero_dof.clip_phys[0] = std::max(args.dof_view_near_z, 0.01f);
+        zero_dof.clip_phys[1] = std::max(args.dof_view_far_z, zero_dof.clip_phys[0] + 1.0f);
         dof_ubo_offset = stream.Copy(&zero_dof, sizeof(zero_dof), 256);
     }
 
@@ -3699,6 +4006,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (bloom_on) shader_flags |= kShaderFlagBloom;
     if (fuse_postfx && mb_active) shader_flags |= kShaderFlagMbFused;
     if (fuse_postfx && dof_active) shader_flags |= kShaderFlagDofFused;
+    if (has_depth) shader_flags |= kShaderFlagHasDepth;
 
     float c832 = 1.0f;
     float c833 = 0.0f;
@@ -3737,6 +4045,17 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.flags_misc[1] = static_cast<u32>(std::max(args.tone_type, 0));
     ubo.flags_misc[2] = static_cast<u32>(std::clamp(args.ca_wave_samples, 3, 7));
     ubo.flags_misc[3] = args.frame_index;
+    float hdr_xa = 0.45f;
+    float hdr_slope = 1.0f;
+    float hdr_ya = 0.45f;
+    if (native_hdr_active) {
+        ComputeYebisHdrAnchor(args.tone_type, c832, c833, hdr_xa, hdr_slope, hdr_ya);
+    }
+    ubo.hdr_params[0] = hdr_xa;
+    ubo.hdr_params[1] = hdr_slope;
+    ubo.hdr_params[2] =
+        std::clamp(settings.hdr_color_preserve.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    ubo.hdr_params[3] = hdr_ya;
     const u64 ubo_offset = stream.Copy(&ubo, sizeof(ubo), 256);
 
     // Pass 1 & 2 (Compute, synchronous fallback when Async Compute Bloom did not run):
@@ -3780,7 +4099,34 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         .inv_vel_w = mb_blur_pc.inv_vel_w,
         .inv_vel_h = mb_blur_pc.inv_vel_h,
     };
+    const vk::Image nhdr_img = native_hdr_active ? vk::Image(native_hdr_img) : vk::Image{};
+    const vk::ImageView nhdr_view = native_hdr_active ? *native_hdr_view : vk::ImageView{};
+    const vk::Image phud_img = native_hdr_active ? vk::Image(pre_hud_sdr_img) : vk::Image{};
+    const vk::ImageView phud_view = native_hdr_active ? *pre_hud_sdr_view : vk::ImageView{};
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+        if (native_hdr_active) {
+            const std::array<vk::ImageMemoryBarrier2, 2> hdr_to_att{{
+                {.srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                 .srcAccessMask = vk::AccessFlagBits2::eNone,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                 .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                 .oldLayout = vk::ImageLayout::eUndefined,
+                 .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                 .image = nhdr_img,
+                 .subresourceRange = one_range},
+                {.srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                 .srcAccessMask = vk::AccessFlagBits2::eNone,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                 .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                 .oldLayout = vk::ImageLayout::eUndefined,
+                 .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                 .image = phud_img,
+                 .subresourceRange = one_range},
+            }};
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(hdr_to_att.size()),
+                                     .pImageMemoryBarriers = hdr_to_att.data()});
+        }
         const vk::DescriptorImageInfo hdr_info{
             .sampler = VK_NULL_HANDLE,
             .imageView = post_scene_view,
@@ -3811,12 +4157,20 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             .imageView = bloom_final_view,
             .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
         };
-        const vk::RenderingAttachmentInfo color_att{
-            .imageView = final_out_view,
-            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-            .loadOp = vk::AttachmentLoadOp::eDontCare,
-            .storeOp = vk::AttachmentStoreOp::eStore,
-        };
+        const std::array<vk::RenderingAttachmentInfo, 3> color_atts{{
+            {.imageView = final_out_view,
+             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+             .loadOp = vk::AttachmentLoadOp::eDontCare,
+             .storeOp = vk::AttachmentStoreOp::eStore},
+            {.imageView = nhdr_view,
+             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+             .loadOp = vk::AttachmentLoadOp::eDontCare,
+             .storeOp = vk::AttachmentStoreOp::eStore},
+            {.imageView = phud_view,
+             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+             .loadOp = vk::AttachmentLoadOp::eDontCare,
+             .storeOp = vk::AttachmentStoreOp::eStore},
+        }};
         cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(final_out_extent.width),
                                            float(final_out_extent.height), 0.0f, 1.0f});
         cmdbuf.setScissor(0, vk::Rect2D{{0, 0}, final_out_extent});
@@ -3901,13 +4255,18 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                  .descriptorType = vk::DescriptorType::eUniformBuffer,
                  .pBufferInfo = &dof_ubo_info},
             }};
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, tm_fused_pipe);
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, active_tm_pipe);
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, tm_fused_layout, 0,
                                         fused_writes);
             cmdbuf.pushConstants(tm_fused_layout, vk::ShaderStageFlagBits::eFragment, 0,
                                  sizeof(FusedPostPush), &fused_pc);
         } else {
-            const std::array<vk::WriteDescriptorSet, 6> tm_writes{{
+            const vk::DescriptorImageInfo depth_in_info{
+                .sampler = VK_NULL_HANDLE,
+                .imageView = depth_view,
+                .imageLayout = depth_read_layout,
+            };
+            const std::array<vk::WriteDescriptorSet, 7> tm_writes{{
                 {.dstBinding = 0,
                  .descriptorCount = 1,
                  .descriptorType = vk::DescriptorType::eSampledImage,
@@ -3932,18 +4291,44 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                  .descriptorCount = 1,
                  .descriptorType = vk::DescriptorType::eSampledImage,
                  .pImageInfo = &bloom_info},
+                {.dstBinding = 6,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &depth_in_info},
             }};
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, tonemap_pipe);
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, active_tm_pipe);
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, tm_layout, 0, tm_writes);
         }
         cmdbuf.beginRendering({
             .renderArea = {{0, 0}, final_out_extent},
             .layerCount = 1,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &color_att,
+            .colorAttachmentCount = native_hdr_active ? 3u : 1u,
+            .pColorAttachments = color_atts.data(),
         });
         cmdbuf.draw(3u, 1u, 0u, 0u);
         cmdbuf.endRendering();
+        if (native_hdr_active) {
+            const std::array<vk::ImageMemoryBarrier2, 2> hdr_to_read{{
+                {.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                 .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                 .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                 .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                 .image = nhdr_img,
+                 .subresourceRange = one_range},
+                {.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                 .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                 .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                 .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                 .image = phud_img,
+                 .subresourceRange = one_range},
+            }};
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(hdr_to_read.size()),
+                                     .pImageMemoryBarriers = hdr_to_read.data()});
+        }
         if (use_ui_target && final_out_ui_img) {
             const vk::ImageMemoryBarrier2 ui_ready{
                 .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -3959,12 +4344,22 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
                 .newLayout = vk::ImageLayout::eGeneral,
                 .image = final_out_ui_img,
-                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                .subresourceRange = one_range,
             };
             cmdbuf.pipelineBarrier2(
                 {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ui_ready});
         }
     });
+
+    if (native_hdr_active) {
+        std::scoped_lock lock{native_hdr_mutex};
+        pending_native_hdr = {
+            .hdr_view = *native_hdr_view,
+            .pre_hud_view = *pre_hud_sdr_view,
+            .extent = final_out_extent,
+            .valid = true,
+        };
+    }
 
     out_image.gpu_write_tick = scheduler.CurrentTick();
     if (upscaler && !use_ui_target) {

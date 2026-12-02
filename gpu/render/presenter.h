@@ -121,6 +121,8 @@ private:
     Scheduler present_scheduler;
     Swapchain swapchain;
     u32 last_swapchain_generation = 0;
+    float last_hdr_meta_peak = 0.0f;
+    float last_hdr_meta_paper = 0.0f;
     SplashScreen splash;
     Runtime runtime;
     std::unique_ptr<Rasterizer> rasterizer;

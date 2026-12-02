@@ -195,27 +195,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
     }
     LowLatency::AttachSwapchain(swapchain);
     if (use_hdr && instance.IsHdrMetadataSupported()) {
-        static const float peak_nits = [] {
-            const char* env = std::getenv("BB_HDR_PEAK_NITS");
-            const float v = env && *env ? std::strtof(env, nullptr) : 800.0f;
-            return std::clamp(v, 300.0f, 4000.0f);
-        }();
-        static const float paper_white = [] {
-            const char* env = std::getenv("BB_HDR_PAPER_WHITE");
-            const float v = env && *env ? std::strtof(env, nullptr) : 240.0f;
-            return std::clamp(v, 80.0f, 600.0f);
-        }();
-        const vk::HdrMetadataEXT meta{
-            .displayPrimaryRed = {0.708f, 0.292f},
-            .displayPrimaryGreen = {0.170f, 0.797f},
-            .displayPrimaryBlue = {0.131f, 0.046f},
-            .whitePoint = {0.3127f, 0.3290f},
-            .maxLuminance = peak_nits,
-            .minLuminance = 0.005f,
-            .maxContentLightLevel = peak_nits,
-            .maxFrameAverageLightLevel = paper_white,
-        };
-        device.setHdrMetadataEXT(swapchain, meta);
+        const auto& s = BbSettings::Get();
+        UpdateHdrMetadata(s.hdr_peak_nits.load(std::memory_order_relaxed),
+                          s.hdr_paper_white.load(std::memory_order_relaxed));
     }
 
     images = Check<"get swapchain images">(device.getSwapchainImagesKHR(swapchain));
@@ -278,6 +260,25 @@ void Swapchain::SetHDR(bool hdr) {
     }
     use_hdr = hdr;
     Recreate(width, height);
+}
+
+void Swapchain::UpdateHdrMetadata(float peak_nits, float paper_white) {
+    if (!use_hdr || !swapchain || !instance.IsHdrMetadataSupported()) {
+        return;
+    }
+    const float safe_peak = std::clamp(peak_nits, 300.0f, 4000.0f);
+    const float safe_paper = std::clamp(paper_white, 80.0f, 500.0f);
+    const vk::HdrMetadataEXT meta{
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = safe_peak,
+        .minLuminance = 0.005f,
+        .maxContentLightLevel = safe_peak,
+        .maxFrameAverageLightLevel = safe_paper,
+    };
+    instance.GetDevice().setHdrMetadataEXT(swapchain, meta);
 }
 
 bool Swapchain::AcquireNextImage() {

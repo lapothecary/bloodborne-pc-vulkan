@@ -33,6 +33,8 @@ public:
 
     /// Switches the images to HDR10 (PQ) or back, when the surface supports it.
     void SetHDR(bool hdr);
+    /// Updates live VK_EXT_hdr_metadata (Rec.2020 mastering luminance & MaxCLL/MaxFALL) when HDR10 is active.
+    void UpdateHdrMetadata(float peak_nits, float paper_white);
     bool HasHDR() const {
         return supports_hdr;
     }

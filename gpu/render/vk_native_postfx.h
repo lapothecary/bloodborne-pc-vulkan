@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "vulkan/vk_common.h"
@@ -40,13 +41,12 @@ public:
     /// Runs the native Vulkan post-process pipeline for a single frame (returns true if rendered).
     bool Execute(const BbCp::DirectVk::NativePostProcessArgs& args, TemporalUpscaler* upscaler);
 
-    /// Captures a half-res snapshot of the opaque HDR scene right after `ps_32e47788_atmos_fog`
-    /// (before GXFfx fire sprites draw) so Heat Haze isolates 100% pure fire emission and NEVER
-    /// triggers on wet cobblestone specular reflections.
-    /// When reduced-resolution upscaling is active, pass the active reduced proxy image & extent
-    /// (`proxy_img != VK_NULL_HANDLE`), while keeping `hdr_image` as the guest identity tag.
+    /// Captures a half-res snapshot of the pre-VFX HDR scene right before the first GXFfx particle
+    /// draw (after opaque deferred lighting, skybox, Sun/Moon, and forward geometry) so Fire Heat
+    /// Haze isolates 100% pure GXFfx fire emission and NEVER triggers on the Sun/Moon or wet floors.
     void CaptureOpaqueHdr(VideoCore::Image& hdr_image, vk::Image proxy_img = VK_NULL_HANDLE,
                           u32 proxy_w = 0u, u32 proxy_h = 0u);
+    void InvalidateOpaqueHdr() noexcept { opaque_hdr_valid = false; }
 
     /// Runs Half-Res L2-resident 16-tap HBIL SSGI + Full-Res depth-aware bilateral upsample
     /// directly onto `hdr_image` (or its active reduced proxy) right after `ps_32e47788_atmos_fog`.
@@ -58,8 +58,20 @@ public:
                             u32 proxy_w = 0u, u32 proxy_h = 0u);
 
     /// Releases intermediate VRAM targets for any NativePostFX effects currently disabled in
-    /// settings so toggling Bloom / Heat Haze / SSGI / Motion Blur / DoF Off reclaims VRAM.
+    /// settings so toggling Bloom / Heat Haze / SSGI / Motion Blur / DoF / HDR10 Off reclaims VRAM.
     void ReleaseDisabledTargets();
+
+    /// True Pre-Tonemap FP16 Native HDR10 output handoff from NativePostFX Pass 3 to Presenter.
+    struct NativeHdrOutput {
+        vk::ImageView hdr_view{};     ///< R16G16B16A16Sfloat linear Rec.709 HDR (1.0 = paper white)
+        vk::ImageView pre_hud_view{}; ///< R8G8B8A8Unorm canonical RGB before Scaleform HUD
+        vk::Extent2D extent{};
+        bool valid = false;
+    };
+    /// Consumes and invalidates the current frame's True Pre-Tonemap Native HDR10 output (if any).
+    [[nodiscard]] NativeHdrOutput ConsumeNativeHdrOutput();
+    /// Clears any pending Native HDR10 output (e.g. on SDR / menu / legacy frames).
+    void InvalidateNativeHdrOutput();
 
 private:
     bool EnsureInit();
@@ -68,8 +80,11 @@ private:
     bool EnsureSsgiTargets(u32 hdr_w, u32 hdr_h);
     bool EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h, bool need_full_color = true);
     bool EnsureDofTargets(u32 hdr_w, u32 hdr_h, bool need_full_color = true);
+    bool EnsureNativeHdrTargets(u32 out_w, u32 out_h);
     vk::Pipeline GetOrCreateTonemapPipeline(vk::Format color_format);
+    vk::Pipeline GetOrCreateTonemapHdrPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateTonemapFusedPipeline(vk::Format color_format);
+    vk::Pipeline GetOrCreateTonemapFusedHdrPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateSsgiUpsamplePipeline(vk::Format color_format);
 
     static constexpr u32 kBloomMips = 5u;
@@ -193,12 +208,26 @@ private:
     vk::UniquePipelineLayout tonemap_layout;
     vk::UniqueShaderModule tonemap_vs;
     vk::UniqueShaderModule tonemap_fs;
+    vk::UniqueShaderModule tonemap_hdr_fs;
     std::unordered_map<vk::Format, vk::UniquePipeline> tonemap_pipelines;
+    std::unordered_map<vk::Format, vk::UniquePipeline> tonemap_hdr_pipelines;
 
     vk::UniqueDescriptorSetLayout tonemap_fused_ds_layout;
     vk::UniquePipelineLayout tonemap_fused_layout;
     vk::UniqueShaderModule tonemap_fused_fs;
+    vk::UniqueShaderModule tonemap_fused_hdr_fs;
     std::unordered_map<vk::Format, vk::UniquePipeline> tonemap_fused_pipelines;
+    std::unordered_map<vk::Format, vk::UniquePipeline> tonemap_fused_hdr_pipelines;
+
+    // Lazily allocated only when HDR10 swapchain + hdr_native are active (0 MiB in SDR).
+    VideoCore::HostImage native_hdr_img;
+    vk::UniqueImageView native_hdr_view;
+    VideoCore::HostImage pre_hud_sdr_img;
+    vk::UniqueImageView pre_hud_sdr_view;
+    vk::Extent2D native_hdr_extent{};
+    std::mutex native_hdr_mutex;
+    NativeHdrOutput pending_native_hdr{};
+    bool logged_native_hdr = false;
 };
 
 } // namespace Vulkan

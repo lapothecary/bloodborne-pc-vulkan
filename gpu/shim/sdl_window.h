@@ -57,6 +57,7 @@ private:
     std::string text, text_prompt, base_title;
     void UpdateTextTitle();
     void UpdateCursor();
+    void ReadHdrLevels();
     void ApplyWindowMode(int mode, s32 target_w, s32 target_h);
     int applied_window_mode{-1};
     s32 applied_output_w{0};

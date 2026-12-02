@@ -157,6 +157,86 @@ std::array<std::string, KeyActionCount> key_bindings = [] {
     return arr;
 }();
 
+constexpr PadActionDef kPadDefs[PadActionCount] = {
+    {"pad.r1", "Attack (R1)", "Обычный удар (R1)",
+     "Right-hand weapon light attack (R1 / RB)",
+     "Быстрый удар оружием в правой руке (R1 / RB)",
+     "rightshoulder"},
+    {"pad.r2", "Strong Attack (R2)", "Сильный удар (R2)",
+     "Right-hand heavy / charged attack (R2 / RT)",
+     "Сильная / заряженная атака (R2 / RT)",
+     "righttrigger"},
+    {"pad.l2", "Firearm / Parry (L2)", "Выстрел / Парирование (L2)",
+     "Left-hand firearm shot or two-handed L2 parry (L2 / LT)",
+     "Выстрел из пистолета или особая атака / парирование (L2 / LT)",
+     "lefttrigger"},
+    {"pad.l1", "Transform Weapon (L1)", "Трансформация (L1)",
+     "Trick weapon transformation (L1 / LB)",
+     "Трансформация оружия-обманки (L1 / LB)",
+     "leftshoulder"},
+    {"pad.circle", "Dodge / Sprint / Back", "Уклонение / Бег / Назад",
+     "Tap to Dodge/Roll, hold to Sprint, Back in menus (Circle / B)",
+     "Нажатие — уклонение, удержание — бег, Назад в меню (Круг / B)",
+     "b"},
+    {"pad.triangle", "Heal / Blood Vial", "Лечение (Пузырёк)",
+     "Use Blood Vial to restore HP (Triangle / Y)",
+     "Использовать Пузырёк крови для лечения (Треугольник / Y)",
+     "y"},
+    {"pad.square", "Use Quick Item", "Применить предмет",
+     "Use selected quick item or Hunter Tool (Square / X)",
+     "Применить выбранный быстрый предмет или инструмент (Квадрат / X)",
+     "x"},
+    {"pad.cross", "Interact / Confirm", "Действие / ОК",
+     "Interact, pick up items, light lamps, confirm in menus (Cross / A)",
+     "Действие, подбор предметов, зажечь фонарь, подтвердить (Крест / A)",
+     "a"},
+    {"pad.r3", "Lock-On Target (R3)", "Захват цели (R3)",
+     "Lock camera onto enemy or reset camera forward (R3 / RS)",
+     "Захват цели камерой или центрирование камеры (R3 / RS)",
+     "rightstick"},
+    {"pad.down", "Switch Quick Item (Down)", "Смена предмета (Вниз)",
+     "Cycle equipped quick items / Hunter Tools (D-Pad Down)",
+     "Переключение быстрого предмета / инструмента (Крестовина вниз)",
+     "dpdown"},
+    {"pad.up", "Blood Bullets (Up)", "Кровавые пули (Вверх)",
+     "Create +5 emergency Quicksilver Bullets using HP (D-Pad Up)",
+     "Создать +5 экстренных ртутных пуль за счёт здоровья (Крест. вверх)",
+     "dpup"},
+    {"pad.right", "Switch Right Weapon", "Смена правого оружия",
+     "Cycle right-hand trick weapons (D-Pad Right)",
+     "Переключение оружия в правой руке (Крестовина вправо)",
+     "dpright"},
+    {"pad.left", "Switch Left Weapon", "Смена левого оружия",
+     "Cycle left-hand firearms / torches (D-Pad Left)",
+     "Переключение пистолета / факела в левой руке (Крестовина влево)",
+     "dpleft"},
+    {"pad.touchpad", "Gestures (Left Pad)", "Жесты (Левый тачпад)",
+     "Open Gestures menu (Left Touchpad / View)",
+     "Открыть меню жестов (Левая сторона тачпада / View)",
+     "back, touchpad"},
+    {"pad.touchpad_right", "Personal Effects (Right)", "Личные вещи (Правый)",
+     "Optional button for Right Touchpad quick belt (PS4/PS5 touchpad works natively)",
+     "Доп. кнопка для меню личных вещей (правый тачпад PS4/PS5 работает нативно)",
+     ""},
+    {"pad.l3", "Jump / Sort (L3)", "Прыжок / Сортировка (L3)",
+     "Left Stick Click (L3 / LS): sort inventory or jump",
+     "Нажатие левого стика (L3 / LS): сортировка или прыжок",
+     "leftstick"},
+    {"pad.options", "System Menu (Options)", "Меню системы (Options)",
+     "Open main equipment, inventory, and system menu (Options / Menu)",
+     "Открыть главное меню экипировки, инвентаря и системы (Options / Menu)",
+     "start"},
+};
+
+std::mutex pad_mutex;
+std::array<std::string, PadActionCount> pad_bindings = [] {
+    std::array<std::string, PadActionCount> arr{};
+    for (int i = 0; i < PadActionCount; ++i) {
+        arr[i] = kPadDefs[i].default_val;
+    }
+    return arr;
+}();
+
 std::mutex net_pw_mutex;
 std::string network_password_str;
 std::atomic<long long> last_known_ini_mtime_ns{0};
@@ -473,6 +553,20 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.true_black_hdr = (value != "0" && value != "false" && value != "off");
     } else if (key == "hdr_output") {
         v.hdr_output = (value != "0" && value != "false" && value != "off");
+    } else if (key == "hdr_native") {
+        v.hdr_native = (value != "0" && value != "false" && value != "off");
+    } else if (key == "hdr_peak_nits") {
+        if (f > 0.0f) {
+            v.hdr_peak_nits = std::clamp(f, 300.0f, 4000.0f);
+            v.hdr_peak_chosen = true;
+        }
+    } else if (key == "hdr_paper_white") {
+        if (f > 0.0f) {
+            v.hdr_paper_white = std::clamp(f, 80.0f, 500.0f);
+            v.hdr_paper_white_chosen = true;
+        }
+    } else if (key == "hdr_color_preserve") {
+        v.hdr_color_preserve = std::clamp(f, 0.0f, 1.0f);
     } else if (key == "pcss_shadows") {
         v.pcss_shadows = (value != "0" && value != "false" && value != "off");
     } else if (key == "ssgi_enabled") {
@@ -548,10 +642,40 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "game_text_language") {
         v.game_text_language = ParseGameLanguageCode(value, GameLanguageCount);
         v.native_chosen_mask.fetch_or(Values::NativeGameTextLanguage, std::memory_order_relaxed);
+    } else if (key == "control_type" || key == "button_prompts") {
+        if (value == "keyboard" || value == "kbm" || value == "1") {
+            v.control_type = ControlKeyboardMouse;
+        } else if (value == "gamepad_ps" || value == "playstation" || value == "ps" || value == "gamepad" ||
+                   value == "2") {
+            v.control_type = ControlGamepadPS;
+        } else if (value == "gamepad_xbox" || value == "xbox" || value == "3") {
+            v.control_type = ControlGamepadXbox;
+        } else {
+            v.control_type = ControlAuto;
+        }
     } else if (key == "game_voice_language") {
         v.game_voice_language = ParseGameLanguageCode(value, GameVoiceLanguageCount);
         v.native_chosen_mask.fetch_or(Values::NativeGameVoiceLanguage, std::memory_order_relaxed);
     } else {
+        for (int p = 0; p < PadActionCount; ++p) {
+            if (key == kPadDefs[p].ini_key) {
+                std::string trimmed = value;
+                const auto first = trimmed.find_first_not_of(" \t");
+                if (first != std::string::npos) {
+                    trimmed = trimmed.substr(first, trimmed.find_last_not_of(" \t") - first + 1);
+                } else {
+                    trimmed.clear();
+                }
+                if (trimmed == "None" || trimmed == "none" || trimmed == "Unbound" || trimmed == "Delete") {
+                    trimmed.clear();
+                }
+                {
+                    std::scoped_lock lock{pad_mutex};
+                    pad_bindings[p] = trimmed;
+                }
+                return;
+            }
+        }
         for (int k = 0; k < KeyActionCount; ++k) {
             if (key == kKeyDefs[k].ini_key ||
                 (k == KeyDebug && key == "key.debug") ||
@@ -674,6 +798,96 @@ void ResetKeyBindingsToDefault() {
     v.mouse_look = true;
     v.mouse_invert_y = false;
     v.mouse_sensitivity = 1.0f;
+}
+
+const PadActionDef& GetPadActionDef(int action) {
+    return kPadDefs[std::clamp(action, 0, PadActionCount - 1)];
+}
+
+std::string GetPadBinding(int action) {
+    std::scoped_lock lock{pad_mutex};
+    return pad_bindings[std::clamp(action, 0, PadActionCount - 1)];
+}
+
+void SetPadBinding(int action, const std::string& value) {
+    const int idx = std::clamp(action, 0, PadActionCount - 1);
+    std::scoped_lock lock{pad_mutex};
+    if (value == "None" || value == "none" || value == "Unbound" || value == "Delete") {
+        pad_bindings[idx].clear();
+    } else {
+        pad_bindings[idx] = value;
+    }
+}
+
+std::string FormatPadBinding(const std::string& raw, bool playstation_style, bool russian) {
+    auto trim = [](std::string s) {
+        const auto a = s.find_first_not_of(" \t");
+        if (a == std::string::npos) return std::string{};
+        return s.substr(a, s.find_last_not_of(" \t") - a + 1);
+    };
+    auto lower = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        }
+        return s;
+    };
+    auto pretty_pad = [&](const std::string& tok) -> std::string {
+        const std::string t = lower(tok);
+        if (t == "a" || t == "south") return playstation_style ? (russian ? "Крест" : "Cross") : "A";
+        if (t == "b" || t == "east") return playstation_style ? (russian ? "Круг" : "Circle") : "B";
+        if (t == "x" || t == "west") return playstation_style ? (russian ? "Квадрат" : "Square") : "X";
+        if (t == "y" || t == "north") return playstation_style ? (russian ? "Треугольник" : "Triangle") : "Y";
+        if (t == "leftshoulder") return playstation_style ? "L1" : "LB";
+        if (t == "rightshoulder") return playstation_style ? "R1" : "RB";
+        if (t == "lefttrigger") return playstation_style ? "L2" : "LT";
+        if (t == "righttrigger") return playstation_style ? "R2" : "RT";
+        if (t == "leftstick") return playstation_style ? "L3" : "LS";
+        if (t == "rightstick") return playstation_style ? "R3" : "RS";
+        if (t == "start") return playstation_style ? "Options" : "Menu";
+        if (t == "back") return playstation_style ? "Share / Back" : "View";
+        if (t == "touchpad") return russian ? "Тачпад" : "Touchpad";
+        if (t == "dpup") return russian ? "Крест. вверх" : "D-Pad Up";
+        if (t == "dpdown") return russian ? "Крест. вниз" : "D-Pad Down";
+        if (t == "dpleft") return russian ? "Крест. влево" : "D-Pad Left";
+        if (t == "dpright") return russian ? "Крест. вправо" : "D-Pad Right";
+        if (t == "misc1") return playstation_style ? "Mic / Share" : "Share";
+        if (t == "paddle1" || t == "rightpaddle1") return "Paddle 1";
+        if (t == "paddle2" || t == "leftpaddle1") return "Paddle 2";
+        if (t == "paddle3" || t == "rightpaddle2") return "Paddle 3";
+        if (t == "paddle4" || t == "leftpaddle2") return "Paddle 4";
+        return tok;
+    };
+    std::string out;
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        const std::size_t comma = raw.find(',', pos);
+        std::string item = trim(raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        pos = comma == std::string::npos ? raw.size() : comma + 1;
+        if (item.empty() || item == "None" || item == "none" || item == "Unbound") continue;
+        if (!out.empty()) out += " / ";
+        out += pretty_pad(item);
+    }
+    if (out.empty()) {
+        return russian ? "Нет" : "None";
+    }
+    return out;
+}
+
+void ResetPadBindingsToDefault() {
+    std::scoped_lock lock{pad_mutex};
+    for (int i = 0; i < PadActionCount; ++i) {
+        pad_bindings[i] = kPadDefs[i].default_val;
+    }
+}
+
+const char* ControlTypeName(int mode) {
+    static constexpr const char* names[ControlTypeCount] = {"auto", "keyboard", "gamepad_ps", "gamepad_xbox"};
+    return names[std::clamp(mode, 0, ControlTypeCount - 1)];
+}
+
+const char* ButtonPromptsName(int mode) {
+    static constexpr const char* names[ControlTypeCount] = {"auto", "keyboard", "playstation", "xbox"};
+    return names[std::clamp(mode, 0, ControlTypeCount - 1)];
 }
 
 std::string GetNetworkPassword() {
@@ -933,7 +1147,10 @@ void Load() {
         {"BB_FRAME_GEN", "frame_generation"},       {"BB_UI_UPSCALE", "ui_upscale"},
         {"BB_SSAO_QUALITY", "ssao_quality"},        {"BB_CONTACT_SHADOWS", "contact_shadows"},
         {"BB_SSR_QUALITY", "ssr_quality"},          {"BB_TRUE_BLACK_HDR", "true_black_hdr"},
-        {"BB_HDR_OUTPUT", "hdr_output"},            {"BB_PCSS_SHADOWS", "pcss_shadows"},
+        {"BB_HDR_OUTPUT", "hdr_output"},            {"BB_HDR_NATIVE", "hdr_native"},
+        {"BB_HDR_PEAK_NITS", "hdr_peak_nits"},      {"BB_HDR_PAPER_WHITE", "hdr_paper_white"},
+        {"BB_HDR_COLOR_PRESERVE", "hdr_color_preserve"},
+        {"BB_PCSS_SHADOWS", "pcss_shadows"},
         {"BB_SSGI", "ssgi_enabled"},                {"BB_NATIVE_POSTFX", "native_postfx"},
         {"BB_FIRE_HEAT_HAZE", "fire_heat_haze"},
         {"BB_MOTION_BLUR_CAMERA", "motion_blur_camera"},
@@ -1311,6 +1528,8 @@ void Save() {
                 fixed(v.native_dof_strength.load(), 2));
         put("native_mb_debug_vis", flag(v.native_mb_debug_vis.load()));
     }
+    put("control_type", ControlTypeName(v.control_type.load()));
+    put("button_prompts", ButtonPromptsName(v.control_type.load()));
     put("mouse_look", flag(v.mouse_look));
     put("mouse_invert_y", flag(v.mouse_invert_y));
     put("mouse_sensitivity", fixed(v.mouse_sensitivity, 2));
@@ -1336,6 +1555,19 @@ void Save() {
     put("ssr_quality", flag(v.ssr_quality.load()));
     put("true_black_hdr", flag(v.true_black_hdr.load()));
     put("hdr_output", flag(v.hdr_output.load()));
+    put("hdr_native", flag(v.hdr_native.load()));
+    if (v.hdr_peak_chosen.load(std::memory_order_relaxed)) {
+        put("hdr_peak_nits", std::to_string(int(std::lround(v.hdr_peak_nits.load()))));
+    }
+    if (v.hdr_paper_white_chosen.load(std::memory_order_relaxed)) {
+        put("hdr_paper_white", std::to_string(int(std::lround(v.hdr_paper_white.load()))));
+    }
+    {
+        char cp_buf[16];
+        std::snprintf(cp_buf, sizeof(cp_buf), "%.2f",
+                      double(std::clamp(v.hdr_color_preserve.load(), 0.0f, 1.0f)));
+        put("hdr_color_preserve", cp_buf);
+    }
     put("pcss_shadows", flag(v.pcss_shadows.load()));
     put("ssgi_enabled", flag(v.ssgi_enabled.load()));
     put("fire_heat_haze", flag(v.fire_heat_haze.load()));
@@ -1381,6 +1613,9 @@ void Save() {
     }
     for (int k = 0; k < KeyActionCount; ++k) {
         put(kKeyDefs[k].ini_key, GetKeyBinding(k));
+    }
+    for (int p = 0; p < PadActionCount; ++p) {
+        put(kPadDefs[p].ini_key, GetPadBinding(p));
     }
 
     std::string out;

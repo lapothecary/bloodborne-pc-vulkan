@@ -187,5 +187,28 @@ int main(void) {
         bindings[IN_CROSS].keys[1]=SDL_SCANCODE_E; bindings[IN_CROSS].mods[1]=-1;
         assert(runtime_pad_prompt("cross",1,lbl,sizeof lbl)=='M' && !strcmp(lbl,"X1"));
     }
+    /* Control Type (control_type=gamepad_ps / gamepad_xbox / keyboard / auto) forces prompts & releases mouse look. */
+    {
+        char cfg[]="/tmp/bbport-pad-ctrl-XXXXXX";
+        int cfd=mkstemp(cfg);
+        assert(cfd>=0);
+        close(cfd);
+        setenv("BB_CONFIG",cfg,1);
+        FILE *f=fopen(cfg,"w"); assert(f); fputs("control_type=gamepad_xbox\npad.r1=y\n",f); fclose(f);
+        load_bindings();
+        assert(prompt_forced==1 && gamepad_only_mode()==1);
+        assert(bindings[IN_R1].pad_count==1 && bindings[IN_R1].pad[0]==SDL_GAMEPAD_BUTTON_NORTH);
+        f=fopen(cfg,"w"); assert(f); fputs("control_type=gamepad_ps\n",f); fclose(f);
+        load_bindings();
+        assert(prompt_forced==0 && gamepad_only_mode()==1);
+        f=fopen(cfg,"w"); assert(f); fputs("control_type=keyboard\n",f); fclose(f);
+        load_bindings();
+        assert(prompt_forced==2 && gamepad_only_mode()==0);
+        f=fopen(cfg,"w"); assert(f); fputs("control_type=auto\n",f); fclose(f);
+        load_bindings();
+        assert(prompt_forced==-1 && gamepad_only_mode()==0);
+        unlink(cfg);
+        unsetenv("BB_CONFIG");
+    }
     puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse");
 }

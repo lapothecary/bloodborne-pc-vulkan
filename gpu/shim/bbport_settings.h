@@ -138,6 +138,58 @@ std::string GetKeyBinding(int action);
 void SetKeyBinding(int action, const std::string& value);
 std::string FormatKeyBinding(const std::string& raw, bool russian = false);
 void ResetKeyBindingsToDefault();
+
+/// Control input mode & HUD button prompt style (live-reloaded in src/runtime_pad.c).
+enum ControlType : int {
+    ControlAuto = 0,          ///< Both KB+M and Gamepad active; HUD icons switch automatically
+    ControlKeyboardMouse = 1, ///< Keyboard & Mouse prompts and bindings
+    ControlGamepadPS = 2,     ///< PlayStation prompts and Gamepad button bindings
+    ControlGamepadXbox = 3,   ///< Xbox prompts and Gamepad button bindings
+    ControlTypeCount = 4
+};
+const char* ControlTypeName(int mode);
+const char* ButtonPromptsName(int mode);
+inline bool IsGamepadControlType(int mode) {
+    return mode == ControlGamepadPS || mode == ControlGamepadXbox;
+}
+
+/// Configurable gamepad button bindings (stored in bbport.ini as pad.<name>=..., reloaded live
+/// in src/runtime_pad.c without restarting).
+enum PadAction : int {
+    PadAttackR1 = 0,
+    PadStrongR2,
+    PadFirearmL2,
+    PadTransformL1,
+    PadDodgeSprintCircle,
+    PadHealTriangle,
+    PadItemSquare,
+    PadInteractCross,
+    PadLockOnR3,
+    PadSwitchItemDown,
+    PadBloodBulletsUp,
+    PadSwitchRight,
+    PadSwitchLeft,
+    PadGesturesTouchpad,
+    PadPersonalEffects,
+    PadJumpSortL3,
+    PadOptionsMenu,
+    PadActionCount
+};
+
+struct PadActionDef {
+    const char* ini_key;
+    const char* name_en;
+    const char* name_ru;
+    const char* help_en;
+    const char* help_ru;
+    const char* default_val;
+};
+
+const PadActionDef& GetPadActionDef(int action);
+std::string GetPadBinding(int action);
+void SetPadBinding(int action, const std::string& value);
+std::string FormatPadBinding(const std::string& raw, bool playstation_style, bool russian = false);
+void ResetPadBindingsToDefault();
 /// Output aspect ratios, and the output resolutions of each: the upscaler's output and the UI's
 /// targets, changed live. The game keeps its 1920x1080 frame; for another aspect ratio its camera,
 /// HUD markers and UI placement follow the output at run time (bbport_guest_hooks, the UI
@@ -270,6 +322,8 @@ struct Values {
     /// DLSS (gpu/dlss_bridge, NVIDIA RTX) is ready, or why not (null before the device exists).
     std::atomic<bool> dlss_supported{false};
     std::atomic<const char*> dlss_problem{nullptr};
+    /// Control input mode & prompt style: 0 = Auto, 1 = Keyboard & Mouse, 2 = Gamepad (PS), 3 = Gamepad (Xbox).
+    std::atomic<int> control_type{ControlAuto};
     /// Mouse camera controls (live-reloaded in src/runtime_pad.c).
     std::atomic<bool> mouse_look{true};
     std::atomic<bool> mouse_invert_y{false};
@@ -321,6 +375,21 @@ struct Values {
     std::atomic<bool> true_black_hdr{true};
     /// Native 10-bit HDR10 (Rec.2020 ST.2084 PQ) Vulkan swapchain output with highlight expansion.
     std::atomic<bool> hdr_output{false};
+    /// True Pre-Tonemap FP16 Native HDR10 capture inside NativePostFX (with paper-white HUD isolation).
+    std::atomic<bool> hdr_native{true};
+    /// Display peak luminance (nits) for ITU-R BT.2390 PQ roll-off & VK_EXT_hdr_metadata.
+    std::atomic<float> hdr_peak_nits{1000.0f};
+    std::atomic<bool> hdr_peak_chosen{false};
+    /// Reference diffuse white / HUD luminance (nits) in HDR10 mode.
+    std::atomic<float> hdr_paper_white{220.0f};
+    std::atomic<bool> hdr_paper_white_chosen{false};
+    /// True pre-tonemap highlight chromaticity preservation (0.0 = filmic white-core, 1.0 = full hue).
+    std::atomic<float> hdr_color_preserve{0.80f};
+    /// Runtime-only HDR state reported by Presenter & SDL3 (not persisted to bbport.ini).
+    std::atomic<bool> hdr_swapchain_active{false};
+    std::atomic<bool> display_hdr_enabled{false};
+    std::atomic<float> display_hdr_peak_nits{0.0f};
+    std::atomic<float> display_sdr_white_nits{0.0f};
     /// PCSS Contact-Hardening Soft Shadows (blocker-distance penumbra for 4K CSM + VSM point lights).
     std::atomic<bool> pcss_shadows{true};
     /// Horizon-Based Screen-Space Global Illumination (HBIL indirect bounce lighting in GXLightComposite).

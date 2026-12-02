@@ -102,7 +102,9 @@ void MarkDirty() {
     dirty = true;
     last_dirty_ns = SteadyNowNs();
 }
-int rebinding_action = -1; // >= 0 while waiting for a key/mouse press to rebind KeyAction
+int rebinding_action = -1; // >= 0 while waiting for a key/mouse/gamepad press to rebind
+bool rebinding_is_pad = false;
+long long rebind_started_ns = 0;
 bool rebind_wait_initial_release = false;
 int rebind_wheel_dir = 0; // +1 Wheel Up, -1 Wheel Down
 std::vector<std::string> rebind_tokens;
@@ -275,6 +277,7 @@ void SetOpen(bool value) {
     }
     if (!value) {
         rebinding_action = -1;
+        rebinding_is_pad = false;
     }
     if (!value && dirty) {
         dirty = false;
@@ -1262,10 +1265,81 @@ void Menu() {
                                   "Настоящий HDR10 вывод (Rec.2020 ST.2084 PQ)"),
              s.hdr_output);
     Hint(BbSettings::MenuText(
-        "Switches the Vulkan swapchain live to 10-bit HDR10 (ST.2084 PQ) with linear highlight "
-        "expansion for torches, bonfires, and moonlight. Requires HDR enabled in OS display settings.",
-        "Переключает Vulkan swapchain на лету в 10-битный HDR10 (ST.2084 PQ) с расширением яркости "
-        "факелов, костров и луны. Для полного эффекта включи HDR в настройках экрана ОС."));
+        "Switches the Vulkan swapchain live to 10-bit HDR10 (ST.2084 PQ) with BT.2390 highlight "
+        "roll-off for torches, bonfires, and moonlight. Requires HDR enabled in OS display settings.",
+        "Переключает Vulkan swapchain на лету в 10-битный HDR10 (ST.2084 PQ) с плавным BT.2390 "
+        "расширением яркости факелов, костров и луны. Для эффекта включи HDR в настройках ОС."));
+    if (s.hdr_output.load(std::memory_order_relaxed)) {
+        ImGui::Indent(16.0f);
+        if (s.hdr_swapchain_active.load(std::memory_order_relaxed)) {
+            ImGui::TextColored(
+                ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "%s",
+                s.hdr_native.load(std::memory_order_relaxed)
+                    ? BbSettings::MenuText("Active: 10-bit ST.2084 PQ (Pre-Tonemap FP16)",
+                                           "Активно: 10-бит ST.2084 PQ (Pre-Tonemap FP16)")
+                    : BbSettings::MenuText("Active: 10-bit ST.2084 PQ (BT.2390 ITMO)",
+                                           "Активно: 10-бит ST.2084 PQ (BT.2390 ITMO)"));
+        } else {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.72f, 0.30f, 1.0f), "%s",
+                BbSettings::MenuText(
+                    "HDR10 swapchain not advertised by display (enable HDR in OS / Wayland)",
+                    "Дисплей не отдал HDR10 swapchain (включи HDR в настройках ОС / Wayland)"));
+        }
+        Checkbox(BbSettings::MenuText("Pre-Tonemap Native HDR10 (FP16 Highlights)",
+                                      "Нативный Pre-Tonemap HDR10 (FP16 хайлайты)"),
+                 s.hdr_native);
+        Hint(BbSettings::MenuText(
+            "Captures true unclipped FP16 scene radiance before tonemapping (post-AA/upscaling) "
+            "preserving fiery chromaticity and locking HUD & menus strictly to Paper White.",
+            "Захватывает настоящий линейный FP16 свет до тонмаппинга (после сглаживания/апскейла), "
+            "сохраняя насыщенный цвет огня и фиксируя HUD и меню строго на уровне Paper White."));
+        float peak_nits = s.hdr_peak_nits.load(std::memory_order_relaxed);
+        ImGui::SetNextItemWidth(220.0f * base_scale);
+        if (ImGui::SliderFloat(
+                BbSettings::MenuText("Peak Brightness (nits)", "Пиковая яркость (нит)"),
+                &peak_nits, 300.0f, 4000.0f, "%.0f nit")) {
+            peak_nits = std::round(std::clamp(peak_nits, 300.0f, 4000.0f) / 10.0f) * 10.0f;
+            s.hdr_peak_nits.store(peak_nits, std::memory_order_relaxed);
+            s.hdr_peak_chosen.store(true, std::memory_order_relaxed);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            BbSettings::Save();
+        }
+        const float os_peak = s.display_hdr_peak_nits.load(std::memory_order_relaxed);
+        if (os_peak >= 300.0f) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(BbSettings::MenuText("(Display: %.0f)", "(Экран: %.0f)"),
+                                double(os_peak));
+        }
+        float paper_white = s.hdr_paper_white.load(std::memory_order_relaxed);
+        ImGui::SetNextItemWidth(220.0f * base_scale);
+        if (ImGui::SliderFloat(
+                BbSettings::MenuText("Paper White / UI (nits)", "Белый / интерфейс (нит)"),
+                &paper_white, 80.0f, 500.0f, "%.0f nit")) {
+            paper_white = std::round(std::clamp(paper_white, 80.0f, 500.0f) / 10.0f) * 10.0f;
+            s.hdr_paper_white.store(paper_white, std::memory_order_relaxed);
+            s.hdr_paper_white_chosen.store(true, std::memory_order_relaxed);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            BbSettings::Save();
+        }
+        if (s.hdr_native.load(std::memory_order_relaxed)) {
+            float color_pres = s.hdr_color_preserve.load(std::memory_order_relaxed);
+            ImGui::SetNextItemWidth(220.0f * base_scale);
+            if (ImGui::SliderFloat(
+                    BbSettings::MenuText("Highlight Color Preservation",
+                                         "Насыщенность ярких огней"),
+                    &color_pres, 0.0f, 1.0f, "%.2f")) {
+                s.hdr_color_preserve.store(std::clamp(color_pres, 0.0f, 1.0f),
+                                           std::memory_order_relaxed);
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                BbSettings::Save();
+            }
+        }
+        ImGui::Unindent(16.0f);
+    }
     Checkbox(BbSettings::MenuText("PCSS Soft Shadows (Contact-Hardening)",
                                   "Мягкие тени PCSS (контактное размытие)"),
              s.pcss_shadows);
@@ -1433,187 +1507,393 @@ void Menu() {
             "бинауральный 3D-звук для любых наушников/IEM на Linux и Windows (переключается на лету, "
             "нейтральный тональный баланс). Объёмный (7.1): ресиверы 5.1/7.1 или Windows Dolby Atmos/DTS."));
     }
-    ImGui::SeparatorText(BbSettings::MenuText("Controls (Keyboard & Mouse)", "Управление (Клавиатура и мышь)"));
+    ImGui::SeparatorText(BbSettings::MenuText("Controls (Keyboard, Mouse & Gamepad)",
+                                              "Управление (КиМ и Геймпад)"));
     const bool controls_prev_open = s.menu_sec_controls.load(std::memory_order_relaxed);
     ImGui::SetNextItemOpen(controls_prev_open, ImGuiCond_Always);
     const bool controls_open = ImGui::CollapsingHeader(
-        BbSettings::MenuText("Keybindings & Mouse Camera (Live)###sec_controls",
-                             "Горячие клавиши и мышь (на лету)###sec_controls"));
+        BbSettings::MenuText("Control Type, Keybindings & Gamepad (Live)###sec_controls",
+                             "Тип управления, клавиши и геймпад (на лету)###sec_controls"));
     if (controls_open != controls_prev_open) {
         Store(s.menu_sec_controls, controls_open, true);
     }
     if (controls_open) {
-        ImGui::TextWrapped("%s", BbSettings::MenuText(
-            "Movement: WASD  |  Walk: Left Ctrl + WASD  |  Jump: hold Sprint + press Dodge\n"
-            "Switch weapons: 1 (Left hand), 2 (Right hand)  |  Switch items/magic: Mouse Wheel or 3 / 4\n"
-            "Personal effects (Right Touchpad): Backspace  |  Release mouse cursor: F1",
-            "Движение: WASD  |  Шаг: Left Ctrl + WASD  |  Прыжок: удерживать Бег + нажать Уклонение\n"
-            "Смена оружия: 1 (левая рука), 2 (правая рука)  |  Смена предметов: Колесо мыши или 3 / 4\n"
-            "Личные вещи (правый тачпад): Backspace  |  Освободить курсор мыши: F1"));
-        ImGui::Spacing();
-        Checkbox(BbSettings::MenuText("Mouse camera look", "Обзор камерой мыши"), s.mouse_look);
-        ImGui::SameLine();
-        Checkbox(BbSettings::MenuText("Invert Y axis", "Инверсия оси Y"), s.mouse_invert_y);
-        ImGui::BeginDisabled(!s.mouse_look);
-        Slider(BbSettings::MenuText("Mouse sensitivity", "Чувствительность мыши"), s.mouse_sensitivity, 0.10f, 4.00f);
-        ImGui::EndDisabled();
+        const char* ctrl_types[] = {
+            BbSettings::MenuText("Auto (KB+M / Gamepad)", "Авто (КиМ / Геймпад)"),
+            BbSettings::MenuText("Keyboard & Mouse", "Клавиатура и мышь"),
+            BbSettings::MenuText("Gamepad (PlayStation)", "Геймпад (PlayStation)"),
+            BbSettings::MenuText("Gamepad (Xbox)", "Геймпад (Xbox)")};
+        int ctrl_type = std::clamp(s.control_type.load(std::memory_order_relaxed),
+                                   0, BbSettings::ControlTypeCount - 1);
+        ImGui::SetNextItemWidth(250.0f * base_scale);
+        if (ImGui::Combo(BbSettings::MenuText("Control type", "Тип управления"), &ctrl_type,
+                         ctrl_types, BbSettings::ControlTypeCount)) {
+            rebinding_action = -1;
+            rebinding_is_pad = false;
+            rebind_tokens.clear();
+            Store(s.control_type, ctrl_type, true);
+            BbSettings::Save();
+        }
+        Hint(BbSettings::MenuText(
+            "Auto: Keyboard+Mouse and Gamepad both work, HUD icons switch automatically. "
+            "Keyboard & Mouse: locks KB+M prompts and edits keyboard/mouse bindings. "
+            "Gamepad (PlayStation / Xbox): locks gamepad prompts, releases mouse look, and edits gamepad button bindings live.",
+            "Авто: работают и КиМ, и геймпад, иконки переключаются сами. "
+            "Клавиатура и мышь: фиксирует КиМ-подсказки и настройки клавиш. "
+            "Геймпад (PlayStation / Xbox): фиксирует иконки геймпада, освобождает мышь и позволяет переназначать кнопки геймпада на лету."));
+
+        // Show live connected SDL3 gamepad status
+        std::string connected_pad_name;
+        if (SDL_WasInit(SDL_INIT_GAMEPAD)) {
+            int pad_cnt = 0;
+            if (SDL_JoystickID* pad_ids = SDL_GetGamepads(&pad_cnt)) {
+                if (pad_cnt > 0) {
+                    if (const char* n = SDL_GetGamepadNameForID(pad_ids[0]); n && *n) {
+                        connected_pad_name = n;
+                    } else {
+                        connected_pad_name = "SDL Gamepad";
+                    }
+                }
+                SDL_free(pad_ids);
+            }
+        }
+        const bool is_pad_mode = BbSettings::IsGamepadControlType(ctrl_type);
+        const bool ps_style = (ctrl_type != BbSettings::ControlGamepadXbox);
+        if (!connected_pad_name.empty()) {
+            ImGui::TextColored(
+                ImVec4(0.45f, 0.90f, 0.55f, 1.0f),
+                BbSettings::MenuText("Connected gamepad: %s", "Подключён геймпад: %s"),
+                connected_pad_name.c_str());
+        } else if (is_pad_mode) {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.72f, 0.30f, 1.0f), "%s",
+                BbSettings::MenuText(
+                    "No gamepad detected — connect a PlayStation / Xbox / Steam controller to play or rebind",
+                    "Геймпад не обнаружен — подключи контроллер PlayStation / Xbox / Steam для игры и настройки"));
+        }
+
         const char* cam_modes[] = {
             BbSettings::MenuText("Original (PS4)", "Оригинал (PS4)"),
             BbSettings::MenuText("Balanced", "Баланс"),
             BbSettings::MenuText("Locked (Rigid 1:1)", "Жёсткая (1:1)")};
         int cam_mode = std::clamp(s.camera_follow_mode.load(std::memory_order_relaxed),
                                   0, BbSettings::CameraFollowCount - 1);
-        if (ImGui::Combo(BbSettings::MenuText("Camera follow mode", "Следование камеры"), &cam_mode,
-                         cam_modes, BbSettings::CameraFollowCount)) {
-            Store(s.camera_follow_mode, cam_mode, true);
-        }
-        Hint(BbSettings::MenuText(
-            "Original (PS4): authentic Bloodborne camera inertia scaled smoothly to any FPS. "
-            "Balanced: responsive substepped spring follow with subtle sprint pull-back and 1:1 mouse look. "
-            "Locked (Rigid 1:1): zero-lag 1:1 character lock. Hotkey: F4.",
-            "Оригинал (PS4): классическая плавная инерция Bloodborne с коррекцией под любой FPS. "
-            "Баланс: отзывчивая пружина следования с лёгким отдалением на спринте и 1:1 обзором мыши. "
-            "Жёсткая (1:1): жёсткая привязка 1:1 без отставания. Горячая клавиша: F4."));
-        ImGui::Spacing();
+        const bool is_ru = s.menu_language == BbSettings::MenuLanguage::Russian;
 
-        if (rebinding_action >= 0 && SDL_WasInit(SDL_INIT_VIDEO)) {
-            int num_keys = 0;
-            const bool* keys = SDL_GetKeyboardState(&num_keys);
-            const SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
-            const bool esc_down = keys && num_keys > SDL_SCANCODE_ESCAPE && keys[SDL_SCANCODE_ESCAPE];
-            std::vector<std::string> down;
-            if (keys) {
-                for (int sc = 4; sc < std::min(num_keys, int(SDL_SCANCODE_COUNT)); ++sc) {
-                    if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_INSERT || !keys[sc]) continue;
-                    const char* raw_name = SDL_GetScancodeName(SDL_Scancode(sc));
-                    if (!raw_name || !*raw_name) continue;
-                    std::string name = raw_name;
-                    if (name == "Return") name = "Enter";
-                    down.push_back(std::move(name));
-                }
+        if (is_pad_mode) {
+            ImGui::TextWrapped("%s", BbSettings::MenuText(
+                "Left Stick: Move  |  Right Stick: Camera  |  Overlay: L3 + R3 (or Insert)\n"
+                "Click any action below and press a gamepad button or trigger (L2/R2) to rebind live.",
+                "Левый стик: Движение  |  Правый стик: Камера  |  Оверлей: L3 + R3 (или Insert)\n"
+                "Нажми на действие ниже и нажми кнопку или курок (L2/R2) на геймпаде для переназначения на лету."));
+            ImGui::Spacing();
+            if (ImGui::Combo(BbSettings::MenuText("Camera follow mode", "Следование камеры"), &cam_mode,
+                             cam_modes, BbSettings::CameraFollowCount)) {
+                Store(s.camera_follow_mode, cam_mode, true);
             }
-            if (mb & SDL_BUTTON_LMASK) down.emplace_back("Mouse Left");
-            if (mb & SDL_BUTTON_RMASK) down.emplace_back("Mouse Right");
-            if (mb & SDL_BUTTON_MMASK) down.emplace_back("Mouse Middle");
-            if (mb & SDL_BUTTON_X1MASK) down.emplace_back("Mouse 4");
-            if (mb & SDL_BUTTON_X2MASK) down.emplace_back("Mouse 5");
+            Hint(BbSettings::MenuText(
+                "Original (PS4): authentic Bloodborne camera inertia scaled smoothly to any FPS. "
+                "Balanced: responsive substepped spring follow with subtle sprint pull-back. "
+                "Locked (Rigid 1:1): zero-lag 1:1 character lock. Hotkey: F4.",
+                "Оригинал (PS4): классическая плавная инерция Bloodborne с коррекцией под любой FPS. "
+                "Баланс: отзывчивая пружина следования с лёгким отдалением на спринте. "
+                "Жёсткая (1:1): жёсткая привязка 1:1 без отставания. Горячая клавиша: F4."));
+            ImGui::Spacing();
 
-            if (rebind_wait_initial_release) {
-                rebind_wheel_dir = 0;
-                if (!esc_down && down.empty()) {
-                    rebind_wait_initial_release = false;
+            if (rebinding_action >= 0 && rebinding_is_pad) {
+                bool cancel_down = false;
+                bool delete_down = false;
+                if (SDL_WasInit(SDL_INIT_VIDEO)) {
+                    int num_keys = 0;
+                    const bool* keys = SDL_GetKeyboardState(&num_keys);
+                    if (keys) {
+                        if (num_keys > SDL_SCANCODE_ESCAPE && keys[SDL_SCANCODE_ESCAPE]) cancel_down = true;
+                        if (num_keys > SDL_SCANCODE_DELETE && keys[SDL_SCANCODE_DELETE]) delete_down = true;
+                    }
+                    const SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
+                    if (mb & SDL_BUTTON_RMASK) cancel_down = true;
                 }
-            } else if (esc_down) {
-                rebind_wheel_dir = 0;
-                rebind_tokens.clear();
-                rebinding_action = -1;
-            } else {
-                if (rebind_wheel_dir != 0) {
-                    const std::string wheel_tok = rebind_wheel_dir > 0 ? "Wheel Up" : "Wheel Down";
-                    rebind_wheel_dir = 0;
-                    auto is_mod = [](const std::string& t) {
-                        return t == "Left Shift" || t == "Right Shift" || t == "Left Ctrl" ||
-                               t == "Right Ctrl" || t == "Left Alt" || t == "Right Alt";
-                    };
-                    for (const std::string& tok : down) {
-                        if (is_mod(tok) && rebind_tokens.size() < 2 &&
-                            std::find(rebind_tokens.begin(), rebind_tokens.end(), tok) == rebind_tokens.end()) {
-                            rebind_tokens.push_back(tok);
+                std::vector<std::string> pad_down;
+                if (SDL_WasInit(SDL_INIT_GAMEPAD)) {
+                    int pad_cnt = 0;
+                    if (SDL_JoystickID* pad_ids = SDL_GetGamepads(&pad_cnt)) {
+                        for (int i = 0; i < pad_cnt; ++i) {
+                            SDL_Gamepad* g = SDL_GetGamepadFromID(pad_ids[i]);
+                            if (!g) continue;
+                            for (int b = 0; b < int(SDL_GAMEPAD_BUTTON_COUNT); ++b) {
+                                const auto btn = SDL_GamepadButton(b);
+                                if (!SDL_GetGamepadButton(g, btn)) continue;
+                                if (btn == SDL_GAMEPAD_BUTTON_GUIDE) {
+                                    cancel_down = true;
+                                    continue;
+                                }
+                                const char* name = SDL_GetGamepadStringForButton(btn);
+                                if (name && *name &&
+                                    std::find(pad_down.begin(), pad_down.end(), name) == pad_down.end()) {
+                                    pad_down.emplace_back(name);
+                                }
+                            }
+                            if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000 &&
+                                std::find(pad_down.begin(), pad_down.end(), "lefttrigger") == pad_down.end()) {
+                                pad_down.emplace_back("lefttrigger");
+                            }
+                            if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000 &&
+                                std::find(pad_down.begin(), pad_down.end(), "righttrigger") == pad_down.end()) {
+                                pad_down.emplace_back("righttrigger");
+                            }
                         }
-                    }
-                    if (std::find(rebind_tokens.begin(), rebind_tokens.end(), wheel_tok) == rebind_tokens.end()) {
-                        rebind_tokens.push_back(wheel_tok);
-                    }
-                    down.clear();
-                }
-                for (const std::string& tok : down) {
-                    if (rebind_tokens.size() < 3 &&
-                        std::find(rebind_tokens.begin(), rebind_tokens.end(), tok) == rebind_tokens.end()) {
-                        rebind_tokens.push_back(tok);
+                        SDL_free(pad_ids);
                     }
                 }
-                if (down.empty() && !rebind_tokens.empty()) {
-                    auto is_mod = [](const std::string& t) {
-                        return t == "Left Shift" || t == "Right Shift" || t == "Left Ctrl" ||
-                               t == "Right Ctrl" || t == "Left Alt" || t == "Right Alt";
-                    };
-                    std::stable_partition(rebind_tokens.begin(), rebind_tokens.end(), is_mod);
-                    std::string bound;
-                    for (std::size_t i = 0; i < rebind_tokens.size(); ++i) {
-                        if (i > 0) bound += "+";
-                        bound += rebind_tokens[i];
+                const long long now_ns = SteadyNowNs();
+                if (rebind_wait_initial_release) {
+                    const SDL_MouseButtonFlags mb = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(nullptr, nullptr) : 0;
+                    if (!cancel_down && !delete_down && pad_down.empty() && (mb & SDL_BUTTON_LMASK) == 0) {
+                        rebind_wait_initial_release = false;
+                        rebind_started_ns = now_ns;
                     }
-                    if (bound == "Delete") {
-                        BbSettings::SetKeyBinding(rebinding_action, "");
-                    } else {
-                        BbSettings::SetKeyBinding(rebinding_action, bound);
-                        if (rebinding_action == BbSettings::KeyAdditionalDebug &&
-                            BbSettings::GetKeyBinding(BbSettings::KeyDebug) == bound) {
-                            BbSettings::SetKeyBinding(BbSettings::KeyDebug, "");
-                        } else if (rebinding_action == BbSettings::KeyDebug &&
-                                   BbSettings::GetKeyBinding(BbSettings::KeyAdditionalDebug) == bound) {
-                            BbSettings::SetKeyBinding(BbSettings::KeyAdditionalDebug, "");
-                        }
-                    }
+                } else if (cancel_down || (rebind_tokens.empty() && rebind_started_ns > 0 &&
+                                           now_ns - rebind_started_ns > 8000000000LL)) {
+                    rebind_tokens.clear();
+                    rebinding_action = -1;
+                    rebinding_is_pad = false;
+                } else if (delete_down && rebind_tokens.empty()) {
+                    BbSettings::SetPadBinding(rebinding_action, "");
                     dirty = true;
                     BbSettings::Save();
                     rebind_tokens.clear();
                     rebinding_action = -1;
-                }
-            }
-        }
-
-        const bool is_ru = s.menu_language == BbSettings::MenuLanguage::Russian;
-        for (int k = 0; k < BbSettings::KeyActionCount; ++k) {
-            ImGui::PushID(k);
-            const auto& def = BbSettings::GetKeyActionDef(k);
-            const std::string cur = BbSettings::FormatKeyBinding(BbSettings::GetKeyBinding(k), is_ru);
-            const bool waiting = (rebinding_action == k);
-            std::string waiting_label;
-            if (waiting) {
-                if (!rebind_tokens.empty()) {
-                    waiting_label = "[ ";
-                    for (std::size_t i = 0; i < rebind_tokens.size(); ++i) {
-                        if (i > 0) waiting_label += " + ";
-                        waiting_label += rebind_tokens[i];
-                    }
-                    waiting_label += " ... ]";
-                } else {
-                    waiting_label = BbSettings::MenuText("[ Press key (Del: clear, Esc: cancel) ]",
-                                                         "[ Нажмите кл. (Del: убрать, Esc: отмена) ]");
-                }
-            }
-            const char* btn_label = waiting ? waiting_label.c_str() : cur.c_str();
-            if (waiting) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.10f, 1.0f));
-            }
-            if (ImGui::Button(btn_label, ImVec2(230.0f * base_scale, 0.0f))) {
-                if (waiting) {
+                    rebinding_is_pad = false;
+                } else if (!pad_down.empty() && rebind_tokens.empty()) {
+                    rebind_tokens.push_back(pad_down.front());
+                } else if (pad_down.empty() && !rebind_tokens.empty()) {
+                    BbSettings::SetPadBinding(rebinding_action, rebind_tokens.front());
+                    dirty = true;
+                    BbSettings::Save();
+                    rebind_tokens.clear();
                     rebinding_action = -1;
-                    rebind_wheel_dir = 0;
-                    rebind_tokens.clear();
-                } else {
-                    rebinding_action = k;
-                    rebind_wait_initial_release = true;
-                    rebind_wheel_dir = 0;
-                    rebind_tokens.clear();
+                    rebinding_is_pad = false;
                 }
             }
-            if (waiting) {
-                ImGui::PopStyleColor();
+
+            for (int p = 0; p < BbSettings::PadActionCount; ++p) {
+                ImGui::PushID(1000 + p);
+                const auto& def = BbSettings::GetPadActionDef(p);
+                const std::string cur = BbSettings::FormatPadBinding(BbSettings::GetPadBinding(p), ps_style, is_ru);
+                const bool waiting = (rebinding_action == p && rebinding_is_pad);
+                std::string waiting_label;
+                if (waiting) {
+                    if (!rebind_tokens.empty()) {
+                        waiting_label = "[ " + BbSettings::FormatPadBinding(rebind_tokens.front(), ps_style, is_ru) + " ... ]";
+                    } else {
+                        waiting_label = BbSettings::MenuText("[ Press button (Esc: cancel) ]",
+                                                             "[ Нажмите кнопку (Esc: отмена) ]");
+                    }
+                }
+                const char* btn_label = waiting ? waiting_label.c_str() : cur.c_str();
+                if (waiting) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.10f, 1.0f));
+                }
+                if (ImGui::Button(btn_label, ImVec2(230.0f * base_scale, 0.0f))) {
+                    if (waiting) {
+                        rebinding_action = -1;
+                        rebinding_is_pad = false;
+                        rebind_tokens.clear();
+                    } else {
+                        rebinding_action = p;
+                        rebinding_is_pad = true;
+                        rebind_wait_initial_release = true;
+                        rebind_started_ns = SteadyNowNs();
+                        rebind_tokens.clear();
+                    }
+                }
+                if (waiting) {
+                    ImGui::PopStyleColor();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted(BbSettings::MenuText(def.name_en, def.name_ru));
+                Hint(BbSettings::MenuText(def.help_en, def.help_ru));
+                ImGui::PopID();
             }
+            ImGui::Spacing();
+            if (ImGui::Button(BbSettings::MenuText("Reset gamepad bindings to defaults",
+                                                   "Сбросить кнопки геймпада по умолчанию"))) {
+                rebinding_action = -1;
+                rebinding_is_pad = false;
+                rebind_tokens.clear();
+                BbSettings::ResetPadBindingsToDefault();
+                dirty = true;
+                BbSettings::Save();
+            }
+        } else {
+            ImGui::TextWrapped("%s", BbSettings::MenuText(
+                "Movement: WASD  |  Walk: Left Ctrl + WASD  |  Jump: hold Sprint + press Dodge\n"
+                "Switch weapons: 1 (Left hand), 2 (Right hand)  |  Switch items/magic: Mouse Wheel or 3 / 4\n"
+                "Personal effects (Right Touchpad): Backspace  |  Release mouse cursor: F1",
+                "Движение: WASD  |  Шаг: Left Ctrl + WASD  |  Прыжок: удерживать Бег + нажать Уклонение\n"
+                "Смена оружия: 1 (левая рука), 2 (правая рука)  |  Смена предметов: Колесо мыши или 3 / 4\n"
+                "Личные вещи (правый тачпад): Backspace  |  Освободить курсор мыши: F1"));
+            ImGui::Spacing();
+            Checkbox(BbSettings::MenuText("Mouse camera look", "Обзор камерой мыши"), s.mouse_look);
             ImGui::SameLine();
-            ImGui::TextUnformatted(BbSettings::MenuText(def.name_en, def.name_ru));
-            Hint(BbSettings::MenuText(def.help_en, def.help_ru));
-            ImGui::PopID();
-        }
-        ImGui::Spacing();
-        if (ImGui::Button(BbSettings::MenuText("Reset controls to defaults", "Сбросить клавиши по умолчанию"))) {
-            rebinding_action = -1;
-            rebind_tokens.clear();
-            BbSettings::ResetKeyBindingsToDefault();
-            dirty = true;
-            BbSettings::Save();
+            Checkbox(BbSettings::MenuText("Invert Y axis", "Инверсия оси Y"), s.mouse_invert_y);
+            ImGui::BeginDisabled(!s.mouse_look);
+            Slider(BbSettings::MenuText("Mouse sensitivity", "Чувствительность мыши"), s.mouse_sensitivity, 0.10f, 4.00f);
+            ImGui::EndDisabled();
+            if (ImGui::Combo(BbSettings::MenuText("Camera follow mode", "Следование камеры"), &cam_mode,
+                             cam_modes, BbSettings::CameraFollowCount)) {
+                Store(s.camera_follow_mode, cam_mode, true);
+            }
+            Hint(BbSettings::MenuText(
+                "Original (PS4): authentic Bloodborne camera inertia scaled smoothly to any FPS. "
+                "Balanced: responsive substepped spring follow with subtle sprint pull-back and 1:1 mouse look. "
+                "Locked (Rigid 1:1): zero-lag 1:1 character lock. Hotkey: F4.",
+                "Оригинал (PS4): классическая плавная инерция Bloodborne с коррекцией под любой FPS. "
+                "Баланс: отзывчивая пружина следования с лёгким отдалением на спринте и 1:1 обзором мыши. "
+                "Жёсткая (1:1): жёсткая привязка 1:1 без отставания. Горячая клавиша: F4."));
+            ImGui::Spacing();
+
+            if (rebinding_action >= 0 && !rebinding_is_pad && SDL_WasInit(SDL_INIT_VIDEO)) {
+                int num_keys = 0;
+                const bool* keys = SDL_GetKeyboardState(&num_keys);
+                const SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
+                const bool esc_down = keys && num_keys > SDL_SCANCODE_ESCAPE && keys[SDL_SCANCODE_ESCAPE];
+                std::vector<std::string> down;
+                if (keys) {
+                    for (int sc = 4; sc < std::min(num_keys, int(SDL_SCANCODE_COUNT)); ++sc) {
+                        if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_INSERT || !keys[sc]) continue;
+                        const char* raw_name = SDL_GetScancodeName(SDL_Scancode(sc));
+                        if (!raw_name || !*raw_name) continue;
+                        std::string name = raw_name;
+                        if (name == "Return") name = "Enter";
+                        down.push_back(std::move(name));
+                    }
+                }
+                if (mb & SDL_BUTTON_LMASK) down.emplace_back("Mouse Left");
+                if (mb & SDL_BUTTON_RMASK) down.emplace_back("Mouse Right");
+                if (mb & SDL_BUTTON_MMASK) down.emplace_back("Mouse Middle");
+                if (mb & SDL_BUTTON_X1MASK) down.emplace_back("Mouse 4");
+                if (mb & SDL_BUTTON_X2MASK) down.emplace_back("Mouse 5");
+
+                if (rebind_wait_initial_release) {
+                    rebind_wheel_dir = 0;
+                    if (!esc_down && down.empty()) {
+                        rebind_wait_initial_release = false;
+                    }
+                } else if (esc_down) {
+                    rebind_wheel_dir = 0;
+                    rebind_tokens.clear();
+                    rebinding_action = -1;
+                } else {
+                    if (rebind_wheel_dir != 0) {
+                        const std::string wheel_tok = rebind_wheel_dir > 0 ? "Wheel Up" : "Wheel Down";
+                        rebind_wheel_dir = 0;
+                        auto is_mod = [](const std::string& t) {
+                            return t == "Left Shift" || t == "Right Shift" || t == "Left Ctrl" ||
+                                   t == "Right Ctrl" || t == "Left Alt" || t == "Right Alt";
+                        };
+                        for (const std::string& tok : down) {
+                            if (is_mod(tok) && rebind_tokens.size() < 2 &&
+                                std::find(rebind_tokens.begin(), rebind_tokens.end(), tok) == rebind_tokens.end()) {
+                                rebind_tokens.push_back(tok);
+                            }
+                        }
+                        if (std::find(rebind_tokens.begin(), rebind_tokens.end(), wheel_tok) == rebind_tokens.end()) {
+                            rebind_tokens.push_back(wheel_tok);
+                        }
+                        down.clear();
+                    }
+                    for (const std::string& tok : down) {
+                        if (rebind_tokens.size() < 3 &&
+                            std::find(rebind_tokens.begin(), rebind_tokens.end(), tok) == rebind_tokens.end()) {
+                            rebind_tokens.push_back(tok);
+                        }
+                    }
+                    if (down.empty() && !rebind_tokens.empty()) {
+                        auto is_mod = [](const std::string& t) {
+                            return t == "Left Shift" || t == "Right Shift" || t == "Left Ctrl" ||
+                                   t == "Right Ctrl" || t == "Left Alt" || t == "Right Alt";
+                        };
+                        std::stable_partition(rebind_tokens.begin(), rebind_tokens.end(), is_mod);
+                        std::string bound;
+                        for (std::size_t i = 0; i < rebind_tokens.size(); ++i) {
+                            if (i > 0) bound += "+";
+                            bound += rebind_tokens[i];
+                        }
+                        if (bound == "Delete") {
+                            BbSettings::SetKeyBinding(rebinding_action, "");
+                        } else {
+                            BbSettings::SetKeyBinding(rebinding_action, bound);
+                            if (rebinding_action == BbSettings::KeyAdditionalDebug &&
+                                BbSettings::GetKeyBinding(BbSettings::KeyDebug) == bound) {
+                                BbSettings::SetKeyBinding(BbSettings::KeyDebug, "");
+                            } else if (rebinding_action == BbSettings::KeyDebug &&
+                                       BbSettings::GetKeyBinding(BbSettings::KeyAdditionalDebug) == bound) {
+                                BbSettings::SetKeyBinding(BbSettings::KeyAdditionalDebug, "");
+                            }
+                        }
+                        dirty = true;
+                        BbSettings::Save();
+                        rebind_tokens.clear();
+                        rebinding_action = -1;
+                    }
+                }
+            }
+
+            for (int k = 0; k < BbSettings::KeyActionCount; ++k) {
+                ImGui::PushID(k);
+                const auto& def = BbSettings::GetKeyActionDef(k);
+                const std::string cur = BbSettings::FormatKeyBinding(BbSettings::GetKeyBinding(k), is_ru);
+                const bool waiting = (rebinding_action == k && !rebinding_is_pad);
+                std::string waiting_label;
+                if (waiting) {
+                    if (!rebind_tokens.empty()) {
+                        waiting_label = "[ ";
+                        for (std::size_t i = 0; i < rebind_tokens.size(); ++i) {
+                            if (i > 0) waiting_label += " + ";
+                            waiting_label += rebind_tokens[i];
+                        }
+                        waiting_label += " ... ]";
+                    } else {
+                        waiting_label = BbSettings::MenuText("[ Press key (Del: clear, Esc: cancel) ]",
+                                                             "[ Нажмите кл. (Del: убрать, Esc: отмена) ]");
+                    }
+                }
+                const char* btn_label = waiting ? waiting_label.c_str() : cur.c_str();
+                if (waiting) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.10f, 1.0f));
+                }
+                if (ImGui::Button(btn_label, ImVec2(230.0f * base_scale, 0.0f))) {
+                    if (waiting) {
+                        rebinding_action = -1;
+                        rebinding_is_pad = false;
+                        rebind_wheel_dir = 0;
+                        rebind_tokens.clear();
+                    } else {
+                        rebinding_action = k;
+                        rebinding_is_pad = false;
+                        rebind_wait_initial_release = true;
+                        rebind_wheel_dir = 0;
+                        rebind_tokens.clear();
+                    }
+                }
+                if (waiting) {
+                    ImGui::PopStyleColor();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted(BbSettings::MenuText(def.name_en, def.name_ru));
+                Hint(BbSettings::MenuText(def.help_en, def.help_ru));
+                ImGui::PopID();
+            }
+            ImGui::Spacing();
+            if (ImGui::Button(BbSettings::MenuText("Reset controls to defaults", "Сбросить клавиши по умолчанию"))) {
+                rebinding_action = -1;
+                rebinding_is_pad = false;
+                rebind_tokens.clear();
+                BbSettings::ResetKeyBindingsToDefault();
+                dirty = true;
+                BbSettings::Save();
+            }
         }
     }
 
@@ -5409,6 +5689,9 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_GAMEPAD_BUTTON_UP: {
         const bool down = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         const u8 button = event.gbutton.button;
+        if (is_open && rebinding_action >= 0) {
+            return true;
+        }
         if (button == SDL_GAMEPAD_BUTTON_LEFT_STICK) {
             l3_down = down;
         } else if (button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
@@ -5579,6 +5862,57 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         style.ScaleAllSizes(scale / base_scale);
         style.FontScaleMain = scale;
         base_scale = scale;
+    }
+
+    // Transform ImGui palette between SDR sRGB and Rec.2020 ST.2084 PQ (at Paper White)
+    // whenever the HDR10 swapchain activates or deactivates so the overlay never turns neon-blue.
+    {
+        static bool sdr_colors_saved = false;
+        static ImVec4 sdr_colors[ImGuiCol_COUNT];
+        static bool last_hdr_active = false;
+        static float last_hdr_pw = -1.0f;
+        ImGuiStyle& style = ImGui::GetStyle();
+        if (!sdr_colors_saved) {
+            std::memcpy(sdr_colors, style.Colors, sizeof(sdr_colors));
+            sdr_colors_saved = true;
+        }
+        const auto& cfg = BbSettings::Get();
+        const bool hdr_on = cfg.hdr_swapchain_active.load(std::memory_order_relaxed);
+        const float pw = std::clamp(cfg.hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+        if (hdr_on != last_hdr_active || (hdr_on && std::abs(pw - last_hdr_pw) > 1.0f)) {
+            if (!hdr_on) {
+                std::memcpy(style.Colors, sdr_colors, sizeof(sdr_colors));
+            } else {
+                auto srgb_to_lin = [](float x) -> float {
+                    x = std::clamp(x, 0.0f, 1.0f);
+                    return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
+                };
+                auto nits_to_pq = [](float nits) -> float {
+                    const float y = std::clamp(nits / 10000.0f, 0.0f, 1.0f);
+                    constexpr float m1 = 0.1593017578125f;
+                    constexpr float m2 = 78.84375f;
+                    constexpr float c1 = 0.8359375f;
+                    constexpr float c2 = 18.8515625f;
+                    constexpr float c3 = 18.6875f;
+                    const float ym1 = std::pow(y, m1);
+                    return std::pow((c1 + c2 * ym1) / (1.0f + c3 * ym1), m2);
+                };
+                for (int ci = 0; ci < ImGuiCol_COUNT; ++ci) {
+                    const ImVec4 c = sdr_colors[ci];
+                    const float lr = srgb_to_lin(c.x);
+                    const float lg = srgb_to_lin(c.y);
+                    const float lb = srgb_to_lin(c.z);
+                    const float r2020 = std::max(0.0f, 0.6274039f * lr + 0.3292830f * lg + 0.0433131f * lb);
+                    const float g2020 = std::max(0.0f, 0.0690973f * lr + 0.9195404f * lg + 0.0113623f * lb);
+                    const float b2020 = std::max(0.0f, 0.0163914f * lr + 0.0880133f * lg + 0.8955953f * lb);
+                    style.Colors[ci] = ImVec4(nits_to_pq(r2020 * pw),
+                                              nits_to_pq(g2020 * pw),
+                                              nits_to_pq(b2020 * pw), c.w);
+                }
+            }
+            last_hdr_active = hdr_on;
+            last_hdr_pw = pw;
+        }
     }
 
     ImGui_ImplVulkan_NewFrame();

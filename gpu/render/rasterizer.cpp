@@ -4075,6 +4075,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
 
     const auto state = BeginRendering(pipeline);
+    if (heat_haze_capture_armed) [[unlikely]] {
+        MaybeCapturePreVfxHdr(pipeline, state);
+    }
 
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared);
@@ -4703,7 +4706,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
             if (s.native_postfx.load(std::memory_order_relaxed) &&
                 s.fire_heat_haze.load(std::memory_order_relaxed)) {
-                native_postfx->CaptureOpaqueHdr(cb0_img, proxy_img, proxy_w, proxy_h);
+                native_postfx->InvalidateOpaqueHdr();
+                heat_haze_capture_armed = true;
+            } else {
+                heat_haze_capture_armed = false;
             }
         }
     }
@@ -5469,6 +5475,79 @@ u8 Rasterizer::ComputeFullscreenOverwriteMask(const GraphicsPipeline* pipeline,
     return covered ? candidate_mask : 0;
 }
 
+void Rasterizer::MaybeCapturePreVfxHdr(const GraphicsPipeline* pipeline, const RenderState& state) {
+    if (!heat_haze_capture_armed || !pipeline || !native_postfx ||
+        state.num_color_attachments == 0u || !cb_descs[0].first) {
+        return;
+    }
+    const auto* vs_stage = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+    const u64 vs_hash = vs_stage ? vs_stage->pgm_hash : 0ull;
+    switch (vs_hash) {
+    case 0x000000000934da13ULL: // GXFfxbumpTexture.vpo
+    case 0x000000005dba4ec5ULL: // GXFfxcolorOnly.vpo
+    case 0x0000000050ef54e7ULL: // GXFfxmultiTexture.vpo
+    case 0x0000000089be0747ULL: // GXFfxpointSprite.vpo
+    case 0x00000000ff9ac40bULL: // GXFfxsimpleTexture.vpo
+    case 0x000000007d63e82dULL: // GXFfxsoftBumpTexture.vpo
+    case 0x00000000a54ce70eULL: // GXFfxsoftMultiTexture.vpo
+    case 0x0000000041ae600fULL: // GXFfxsoftTexture.vpo
+    case 0x000000004cd21a0fULL: // GXFfxtessellate(Soft)(Bump)Texture.vpo
+    case 0x000000008b2c5098ULL: // GXFfxtessellateMultiTexture.vpo
+    case 0x00000000c863cbbcULL: // GXFfxtessellatePointSprite.vpo
+    case 0x00000000df0f1658ULL: // GXFfxtessellateQuadLineColorOnly.vpo
+    case 0x00000000d2a80d7aULL: // GXFfxtessellateSoftMultiTexture.vpo
+    case 0x000000004dde1a10ULL: // GXFfxtessellateTexture.vpo
+    case 0x00000000e8b6cda1ULL: // GXFfxtessellateTracerBumpTexture.vpo
+    case 0x000000002cdb6271ULL: // GXFfxtessellateTracerTexture.vpo
+    case 0x000000004d803411ULL: // GXFfxtexture.vpo
+    case 0x000000000ed5d637ULL: // VS_VFX_OptStandardParticle.vpo
+    case 0x00000000073ddffcULL: // VS_VFX_SparkParticle.vpo
+    case 0x0000000016e3fa9fULL: // VS_VFX_StandardParticle.vpo
+        break;
+    default:
+        return;
+    }
+    auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+    const bool is_main_hdr =
+        cb0_img.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
+        ((base_sz.width == 0u || base_sz.height == 0u) ||
+         SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
+                                          base_sz.width, base_sz.height));
+    if (!is_main_hdr) {
+        return;
+    }
+    if (scheduler.HasPendingReorderBuckets()) {
+        scheduler.FlushReorderBuckets();
+    }
+    vk::Image proxy_img = VK_NULL_HANDLE;
+    u32 proxy_w = 0u;
+    u32 proxy_h = 0u;
+    if (scene_targets && scene_targets->Reduced() && scene_targets->ProxyCurrent(cb0_img, 0u)) {
+        const auto tgt =
+            scene_targets->Attachment(cb_descs[0].first, cb_descs[0].second.view_info);
+        if (tgt.image && tgt.view == state.color_attachments[0].image_view) {
+            const auto psz = scene_targets->ProxySize(cb0_img, 0u);
+            proxy_img = tgt.image;
+            proxy_w = psz.width;
+            proxy_h = psz.height;
+        }
+    }
+    native_postfx->CaptureOpaqueHdr(cb0_img, proxy_img, proxy_w, proxy_h);
+    if (!proxy_img) {
+        runtime.Transit(&cb0_img, vk::ImageLayout::eColorAttachmentOptimal,
+                        vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                        vk::AccessFlagBits2::eColorAttachmentRead |
+                            vk::AccessFlagBits2::eColorAttachmentWrite);
+        runtime.FlushBarriers();
+    }
+    // Critical: CaptureOpaqueHdr ended the active dynamic render pass to run vkCmdBlitImage.
+    // Invalidate BeginRendering's render-pass memo so BeginDraw reopens vkCmdBeginRendering!
+    last_begin_memo_hit = false;
+    begin_memo.valid = false;
+    heat_haze_capture_armed = false;
+}
+
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
                            bool is_indexed, bool jitter_eligible,
                            const PreparedDraw* draw_prepared, u32 index_offset,
@@ -5754,6 +5833,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             indirect_guard->CheckDrawArgs(*buffer, base, stride, max_count, is_indexed);
     }
     const auto state = BeginRendering(pipeline);
+    if (heat_haze_capture_armed) [[unlikely]] {
+        MaybeCapturePreVfxHdr(pipeline, state);
+    }
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {

@@ -308,19 +308,95 @@ struct DynamicText {
     char16_t english[DynamicLength]{}, russian[DynamicLength]{};
 };
 constexpr u32 OutputSlots = 16;    ///< BbSettings::OutputList
-constexpr int ControlsSlotCount = 11; ///< all 11 visible rows in Controls scroll across all 35 items
-constexpr int FirstControlSettingItem = BbSettings::KeyActionCount;
-constexpr int ItemMouseSpeed = FirstControlSettingItem + 0;
-constexpr int ItemVibration = FirstControlSettingItem + 1;
-constexpr int ItemCameraSens = FirstControlSettingItem + 2;
-constexpr int ItemCameraFollow = FirstControlSettingItem + 3;
-constexpr int ItemCameraX = FirstControlSettingItem + 4;
-constexpr int ItemCameraY = FirstControlSettingItem + 5;
-constexpr int ItemAutoTarget = FirstControlSettingItem + 6;
-constexpr int ItemCameraAdjust = FirstControlSettingItem + 7;
-constexpr int ItemLoadingTipsTimer = FirstControlSettingItem + 8;
-constexpr int TotalControlsItems = BbSettings::KeyActionCount + 9; ///< 27 keybinds + Mouse Speed + Camera Follow + Loading Tips Timer + 6 native settings
-constexpr int MaxControlsScroll = TotalControlsItems - ControlsSlotCount;
+constexpr int ControlsSlotCount = 11; ///< all 11 visible rows in Controls scroll across the active layout
+enum class ControlsRowKind {
+    ControlType,
+    KeyBind,
+    PadBind,
+    MouseSpeed,
+    Vibration,
+    CameraSens,
+    CameraFollow,
+    CameraX,
+    CameraY,
+    AutoTarget,
+    CameraAdjust,
+    LoadingTipsTimer,
+};
+struct ControlsRowDesc {
+    ControlsRowKind kind = ControlsRowKind::ControlType;
+    int bind_idx = -1;
+};
+bool ControlsUsesGamepadLayout() {
+    return BbSettings::IsGamepadControlType(
+        BbSettings::Get().control_type.load(std::memory_order_relaxed));
+}
+bool ControlsPlayStationStyle() {
+    return BbSettings::Get().control_type.load(std::memory_order_relaxed) !=
+           BbSettings::ControlGamepadXbox;
+}
+int ActiveControlsCount() {
+    // Row 0 = Control Type; then either 17 Pad bindings + 8 settings (26) or 30 Key bindings + 9 settings (40).
+    return ControlsUsesGamepadLayout() ? (1 + BbSettings::PadActionCount + 8)
+                                       : (1 + BbSettings::KeyActionCount + 9);
+}
+int ActiveMaxControlsScroll() {
+    return std::max(0, ActiveControlsCount() - ControlsSlotCount);
+}
+ControlsRowDesc ResolveControlsItem(int item_idx) {
+    const int total = ActiveControlsCount();
+    const int idx = std::clamp(item_idx, 0, total - 1);
+    if (idx == 0) {
+        return {ControlsRowKind::ControlType, -1};
+    }
+    if (ControlsUsesGamepadLayout()) {
+        if (idx <= BbSettings::PadActionCount) {
+            return {ControlsRowKind::PadBind, idx - 1};
+        }
+        switch (idx - (1 + BbSettings::PadActionCount)) {
+        case 0: return {ControlsRowKind::Vibration, -1};
+        case 1: return {ControlsRowKind::CameraSens, -1};
+        case 2: return {ControlsRowKind::CameraFollow, -1};
+        case 3: return {ControlsRowKind::CameraX, -1};
+        case 4: return {ControlsRowKind::CameraY, -1};
+        case 5: return {ControlsRowKind::AutoTarget, -1};
+        case 6: return {ControlsRowKind::CameraAdjust, -1};
+        default: return {ControlsRowKind::LoadingTipsTimer, -1};
+        }
+    }
+    if (idx <= BbSettings::KeyActionCount) {
+        return {ControlsRowKind::KeyBind, idx - 1};
+    }
+    switch (idx - (1 + BbSettings::KeyActionCount)) {
+    case 0: return {ControlsRowKind::MouseSpeed, -1};
+    case 1: return {ControlsRowKind::Vibration, -1};
+    case 2: return {ControlsRowKind::CameraSens, -1};
+    case 3: return {ControlsRowKind::CameraFollow, -1};
+    case 4: return {ControlsRowKind::CameraX, -1};
+    case 5: return {ControlsRowKind::CameraY, -1};
+    case 6: return {ControlsRowKind::AutoTarget, -1};
+    case 7: return {ControlsRowKind::CameraAdjust, -1};
+    default: return {ControlsRowKind::LoadingTipsTimer, -1};
+    }
+}
+bool IsControlsBindable(ControlsRowKind k) {
+    return k == ControlsRowKind::KeyBind || k == ControlsRowKind::PadBind;
+}
+bool IsControlsSlider(ControlsRowKind k) {
+    return k == ControlsRowKind::MouseSpeed || k == ControlsRowKind::Vibration ||
+           k == ControlsRowKind::CameraSens;
+}
+bool IsControlsSelectChoice(ControlsRowKind k) {
+    return k == ControlsRowKind::ControlType || k == ControlsRowKind::CameraFollow ||
+           k == ControlsRowKind::CameraX || k == ControlsRowKind::CameraY ||
+           k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
+           k == ControlsRowKind::LoadingTipsTimer;
+}
+bool IsControlsInlineToggle(ControlsRowKind k) {
+    return k == ControlsRowKind::CameraX || k == ControlsRowKind::CameraY ||
+           k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
+           k == ControlsRowKind::LoadingTipsTimer;
+}
 constexpr int DisplaySlotCount = 11; ///< 11 visible rows per screen in Display
 enum DisplayItem : int {
     DispItemAspect = 0,
@@ -786,7 +862,9 @@ enum class CapturePhase { WaitInitialRelease, WaitPressAndRelease, WaitEscapeRel
 std::atomic<int> capturing_action{-1};
 std::atomic<int> captured_wheel{0};
 int capturing_slot = -1;
-bool capturing_alt = false; ///< false: Primary Key 1, true: Alt Key 2
+bool capturing_alt = false;    ///< false: Primary Key/Button 1, true: Alt Key/Button 2
+bool capturing_is_pad = false; ///< true when capturing a gamepad button/trigger (pad.*)
+long long capture_started_ms = 0;
 CapturePhase capture_phase = CapturePhase::WaitInitialRelease;
 std::vector<std::string> captured_tokens;
 std::string last_capture_preview;
@@ -925,6 +1003,71 @@ std::vector<std::string> CollectDownTokens(bool* escape_down) {
     return out;
 }
 
+std::vector<std::string> CollectDownGamepadTokens(bool* cancel_down, bool* delete_down,
+                                                  bool* any_pad_connected = nullptr) {
+    std::vector<std::string> out;
+    if (cancel_down) *cancel_down = false;
+    if (delete_down) *delete_down = false;
+    if (any_pad_connected) *any_pad_connected = false;
+    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+        int num_keys = 0;
+        const bool* keys = SDL_GetKeyboardState(&num_keys);
+        if (keys) {
+            if (num_keys > SDL_SCANCODE_ESCAPE && keys[SDL_SCANCODE_ESCAPE]) {
+                if (cancel_down) *cancel_down = true;
+            }
+            if (num_keys > SDL_SCANCODE_DELETE && keys[SDL_SCANCODE_DELETE]) {
+                if (delete_down) *delete_down = true;
+            }
+        }
+        const SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
+        if (mb & SDL_BUTTON_RMASK) {
+            if (cancel_down) *cancel_down = true;
+        }
+    }
+    if (!SDL_WasInit(SDL_INIT_GAMEPAD)) {
+        return out;
+    }
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    if (!ids || count <= 0) {
+        if (ids) SDL_free(ids);
+        return out;
+    }
+    if (any_pad_connected) *any_pad_connected = true;
+    for (int i = 0; i < count; ++i) {
+        SDL_Gamepad* g = SDL_GetGamepadFromID(ids[i]);
+        if (!g) {
+            continue;
+        }
+        for (int b = 0; b < int(SDL_GAMEPAD_BUTTON_COUNT); ++b) {
+            const auto btn = SDL_GamepadButton(b);
+            if (!SDL_GetGamepadButton(g, btn)) {
+                continue;
+            }
+            if (btn == SDL_GAMEPAD_BUTTON_GUIDE) {
+                if (cancel_down) *cancel_down = true;
+                continue;
+            }
+            const char* name = SDL_GetGamepadStringForButton(btn);
+            if (name && *name &&
+                std::find(out.begin(), out.end(), name) == out.end()) {
+                out.emplace_back(name);
+            }
+        }
+        if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000 &&
+            std::find(out.begin(), out.end(), "lefttrigger") == out.end()) {
+            out.emplace_back("lefttrigger");
+        }
+        if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000 &&
+            std::find(out.begin(), out.end(), "righttrigger") == out.end()) {
+            out.emplace_back("righttrigger");
+        }
+    }
+    SDL_free(ids);
+    return out;
+}
+
 void PlayMenuClickSound() {
     if (*reinterpret_cast<int*>(image_base + 0x557fc64) <= 0) {
         *reinterpret_cast<u64*>(image_base + 0x557fc60) = 0x3e8;
@@ -946,11 +1089,6 @@ void PlayMenuStepSound() {
     }
 }
 
-/// Returns keybind action index (0..12) for item_idx (0..19), or -1 if it's a slider/toggle setting.
-int ItemKeyAction(int item_idx) {
-    return (item_idx >= 0 && item_idx < BbSettings::KeyActionCount) ? item_idx : -1;
-}
-
 int CurrentMouseSpeedStep() {
     const auto& s = BbSettings::Get();
     return s.mouse_look
@@ -969,24 +1107,55 @@ void SetMouseSpeedStep(int step) {
 }
 
 void RefreshSlotTexts(int slot) {
-    const int item_idx = std::clamp(controls_scroll + slot, 0, TotalControlsItems - 1);
+    const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + slot);
     const u32 name_id = ControlsSlotName + u32(slot);
     const u32 help_id = ControlsSlotHelp + u32(slot);
     const u32 val_id = ControlsSlotVal + u32(slot);
 
-    const int k = ItemKeyAction(item_idx);
-    if (k >= 0) {
-        const auto& def = BbSettings::GetKeyActionDef(k);
+    if (desc.kind == ControlsRowKind::ControlType) {
+        SetDynamic(name_id, "Control Type", "Тип управления");
+        SetDynamic(help_id,
+                   "Choose input & HUD prompts: Auto (KB+M & Gamepad), Keyboard & Mouse, or Gamepad (PS / Xbox) to remap gamepad buttons",
+                   "Выбор управления и иконок: Авто (КиМ + Геймпад), Клавиатура и мышь или Геймпад (PS / Xbox) для настройки кнопок");
+        const int mode = std::clamp(
+            BbSettings::Get().control_type.load(std::memory_order_relaxed),
+            0, BbSettings::ControlTypeCount - 1);
+        const char* en = mode == BbSettings::ControlKeyboardMouse ? "Keyboard & Mouse"
+                         : mode == BbSettings::ControlGamepadPS   ? "Gamepad (PlayStation)"
+                         : mode == BbSettings::ControlGamepadXbox ? "Gamepad (Xbox)"
+                                                                  : "Auto";
+        const char* ru = mode == BbSettings::ControlKeyboardMouse ? "Клавиатура и мышь"
+                         : mode == BbSettings::ControlGamepadPS   ? "Геймпад (PlayStation)"
+                         : mode == BbSettings::ControlGamepadXbox ? "Геймпад (Xbox)"
+                                                                  : "Авто";
+        SetDynamic(val_id, en, ru);
+        return;
+    }
+
+    if (desc.kind == ControlsRowKind::KeyBind) {
+        const auto& def = BbSettings::GetKeyActionDef(desc.bind_idx);
         SetDynamic(name_id, def.name_en, def.name_ru);
         SetDynamic(help_id, def.help_en, def.help_ru);
-        const std::string raw = BbSettings::GetKeyBinding(k);
+        const std::string raw = BbSettings::GetKeyBinding(desc.bind_idx);
         const std::string en = BbSettings::FormatKeyBinding(raw, false);
         const std::string ru = BbSettings::FormatKeyBinding(raw, true);
         SetDynamic(val_id, en.c_str(), ru.c_str());
         return;
     }
 
-    if (item_idx == ItemMouseSpeed) {
+    if (desc.kind == ControlsRowKind::PadBind) {
+        const auto& def = BbSettings::GetPadActionDef(desc.bind_idx);
+        SetDynamic(name_id, def.name_en, def.name_ru);
+        SetDynamic(help_id, def.help_en, def.help_ru);
+        const std::string raw = BbSettings::GetPadBinding(desc.bind_idx);
+        const bool ps = ControlsPlayStationStyle();
+        const std::string en = BbSettings::FormatPadBinding(raw, ps, false);
+        const std::string ru = BbSettings::FormatPadBinding(raw, ps, true);
+        SetDynamic(val_id, en.c_str(), ru.c_str());
+        return;
+    }
+
+    if (desc.kind == ControlsRowKind::MouseSpeed) {
         SetDynamic(name_id, "Mouse Speed", "Чувствит. мыши");
         SetDynamic(help_id,
                    "Mouse camera sensitivity (Left/Right): 0 mouse look off, 5 default (1.0x), 10 fast (2.0x)",
@@ -997,7 +1166,7 @@ void RefreshSlotTexts(int slot) {
         return;
     }
 
-    if (item_idx == ItemVibration) {
+    if (desc.kind == ControlsRowKind::Vibration) {
         SetDynamic(name_id, "Controller Vibration", "Вибрация геймпада");
         SetDynamic(help_id,
                    "Controller vibration strength (Left/Right): 0 off, 10 strongest",
@@ -1008,7 +1177,7 @@ void RefreshSlotTexts(int slot) {
         return;
     }
 
-    if (item_idx == ItemCameraSens) {
+    if (desc.kind == ControlsRowKind::CameraSens) {
         SetDynamic(name_id, "Camera Sensitivity", "Скорость камеры");
         SetDynamic(help_id, "Gamepad & lock-on camera rotation speed (Left/Right: 0 .. 10)",
                    "Скорость вращения камеры (Влево/Вправо: 0 .. 10)");
@@ -1018,7 +1187,7 @@ void RefreshSlotTexts(int slot) {
         return;
     }
 
-    if (item_idx == ItemCameraFollow) {
+    if (desc.kind == ControlsRowKind::CameraFollow) {
         SetDynamic(name_id, "Camera Follow Mode", "Следование камеры");
         SetDynamic(help_id,
                    "Camera follow inertia: Original (PS4), Balanced (spring + subtle sprint pull-back), or Locked (1:1). Hotkey: F4",
@@ -1036,31 +1205,31 @@ void RefreshSlotTexts(int slot) {
         return;
     }
 
-    if (item_idx == ItemCameraX) {
+    if (desc.kind == ControlsRowKind::CameraX) {
         SetDynamic(name_id, "Camera X-Axis", "Камера по оси X");
         SetDynamic(help_id, "Horizontal camera rotation direction (Left/Right to toggle)",
                    "Направление вращения камеры по горизонтали (Влево/Вправо)");
         const bool inv = active_game_settings && active_game_settings[0x9] == 0;
         SetDynamic(val_id, inv ? "Inverted" : "Normal", inv ? "Инверсия" : "Обычная");
-    } else if (item_idx == ItemCameraY) {
+    } else if (desc.kind == ControlsRowKind::CameraY) {
         SetDynamic(name_id, "Camera Y-Axis", "Камера по оси Y");
         SetDynamic(help_id, "Vertical camera rotation direction (Left/Right to toggle)",
                    "Направление вращения камеры по вертикали (Влево/Вправо)");
         const bool inv = active_game_settings && active_game_settings[0xa] == 0;
         SetDynamic(val_id, inv ? "Inverted" : "Normal", inv ? "Инверсия" : "Обычная");
-    } else if (item_idx == ItemAutoTarget) {
+    } else if (desc.kind == ControlsRowKind::AutoTarget) {
         SetDynamic(name_id, "Auto Target Switch", "Автосмена цели");
         SetDynamic(help_id, "Automatically switch lock-on target when current target is defeated",
                    "Автоматическое переключение захвата цели после гибели текущей цели");
         const bool on = !active_game_settings || active_game_settings[0xb] != 0;
         SetDynamic(val_id, on ? "On" : "Off", on ? "Вкл" : "Выкл");
-    } else if (item_idx == ItemCameraAdjust) {
+    } else if (desc.kind == ControlsRowKind::CameraAdjust) {
         SetDynamic(name_id, "Camera Auto-Adjust", "Автокоррекция камеры");
         SetDynamic(help_id, "Automatically adjust camera when colliding with walls",
                    "Автоматический обход стен при движении камеры");
         const bool on = !active_game_settings || active_game_settings[0xc] != 0;
         SetDynamic(val_id, on ? "On" : "Off", on ? "Вкл" : "Выкл");
-    } else if (item_idx == ItemLoadingTipsTimer) {
+    } else if (desc.kind == ControlsRowKind::LoadingTipsTimer) {
         SetDynamic(name_id, "Loading Screen Tips Timer", "Таймер подсказок загрузки");
         SetDynamic(help_id,
                    "Keep original 12-second minimum timer to read item tips on loading screens (Off = instant close)",
@@ -1070,14 +1239,14 @@ void RefreshSlotTexts(int slot) {
     }
 }
 
-int GetItemSliderValue(int item_idx) {
-    if (item_idx == ItemMouseSpeed) {
+int GetItemSliderValue(ControlsRowKind kind) {
+    if (kind == ControlsRowKind::MouseSpeed) {
         return CurrentMouseSpeedStep();
     }
-    if (item_idx == ItemVibration) {
+    if (kind == ControlsRowKind::Vibration) {
         return active_game_settings ? std::clamp(int(active_game_settings[0x1]), 0, 10) : 10;
     }
-    if (item_idx == ItemCameraSens) {
+    if (kind == ControlsRowKind::CameraSens) {
         return active_game_settings ? std::clamp(int(active_game_settings[0x0]), 0, 10) : 5;
     }
     return -1;
@@ -1174,10 +1343,10 @@ void SyncPageSlotSliderWidget(u8* page, u8* row, int slot, int slider_val, bool 
 }
 
 void SyncSlotSliderWidget(u8* row, int slot, bool is_focused) {
-    const int item_idx = std::clamp(controls_scroll + slot, 0, TotalControlsItems - 1);
+    const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + slot);
     const char16_t* combo_text =
-        (item_idx >= ItemCameraX) ? TextOf(ControlsSlotVal + u32(slot)) : nullptr;
-    SyncPageSlotSliderWidget(active_controls_page, row, slot, GetItemSliderValue(item_idx), is_focused,
+        IsControlsInlineToggle(desc.kind) ? TextOf(ControlsSlotVal + u32(slot)) : nullptr;
+    SyncPageSlotSliderWidget(active_controls_page, row, slot, GetItemSliderValue(desc.kind), is_focused,
                              combo_text);
 }
 
@@ -1213,37 +1382,45 @@ void PopulateSelectRowChoices(u8* row, int field_idx, const std::vector<u32>& ch
 void BuildControlsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_selected_idx) {
     out_choices.clear();
     out_selected_idx = 0;
-    const int item_idx = std::clamp(controls_scroll + slot, 0, TotalControlsItems - 1);
+    const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + slot);
     const u32 base_id = ControlsSlotChoices + u32(slot * 4);
     auto add_choice = [&](const char* en, const char* ru) {
         const u32 id = base_id + u32(out_choices.size());
         SetDynamic(id, en, ru);
         out_choices.push_back(id);
     };
-    if (item_idx == ItemCameraFollow) {
+    if (desc.kind == ControlsRowKind::ControlType) {
+        add_choice("Auto", "Авто");
+        add_choice("Keyboard & Mouse", "Клавиатура и мышь");
+        add_choice("Gamepad (PlayStation)", "Геймпад (PlayStation)");
+        add_choice("Gamepad (Xbox)", "Геймпад (Xbox)");
+        out_selected_idx = std::clamp(
+            BbSettings::Get().control_type.load(std::memory_order_relaxed),
+            0, BbSettings::ControlTypeCount - 1);
+    } else if (desc.kind == ControlsRowKind::CameraFollow) {
         add_choice("Original (PS4)", "Оригинал (PS4)");
         add_choice("Balanced", "Баланс");
         add_choice("Locked (Rigid 1:1)", "Жёсткая (1:1)");
         out_selected_idx = std::clamp(
             BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed),
             0, BbSettings::CameraFollowCount - 1);
-    } else if (item_idx == ItemCameraX) {
+    } else if (desc.kind == ControlsRowKind::CameraX) {
         add_choice("Normal", "Обычная");
         add_choice("Inverted", "Инверсия");
         out_selected_idx = (active_game_settings && active_game_settings[0x9] == 0) ? 1 : 0;
-    } else if (item_idx == ItemCameraY) {
+    } else if (desc.kind == ControlsRowKind::CameraY) {
         add_choice("Normal", "Обычная");
         add_choice("Inverted", "Инверсия");
         out_selected_idx = (active_game_settings && active_game_settings[0xa] == 0) ? 1 : 0;
-    } else if (item_idx == ItemAutoTarget) {
+    } else if (desc.kind == ControlsRowKind::AutoTarget) {
         add_choice("Off", "Выкл");
         add_choice("On", "Вкл");
         out_selected_idx = (!active_game_settings || active_game_settings[0xb] != 0) ? 1 : 0;
-    } else if (item_idx == ItemCameraAdjust) {
+    } else if (desc.kind == ControlsRowKind::CameraAdjust) {
         add_choice("Off", "Выкл");
         add_choice("On", "Вкл");
         out_selected_idx = (!active_game_settings || active_game_settings[0xc] != 0) ? 1 : 0;
-    } else if (item_idx == ItemLoadingTipsTimer) {
+    } else if (desc.kind == ControlsRowKind::LoadingTipsTimer) {
         add_choice("Off", "Выкл");
         add_choice("On", "Вкл");
         out_selected_idx =
@@ -1253,8 +1430,8 @@ void BuildControlsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_
 
 void UpdateSlotRowDisplay(u8* row, int slot) {
     if (!row) return;
-    const int item_idx = std::clamp(controls_scroll + slot, 0, TotalControlsItems - 1);
-    if (item_idx >= ItemCameraFollow) {
+    const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + slot);
+    if (IsControlsSelectChoice(desc.kind)) {
         std::vector<u32> choice_ids;
         int selected_idx = 0;
         BuildControlsSlotChoices(slot, choice_ids, selected_idx);
@@ -1268,7 +1445,7 @@ void UpdateSlotRowDisplay(u8* row, int slot) {
 }
 
 void RefreshControlsPage() {
-    controls_scroll = std::clamp(controls_scroll, 0, MaxControlsScroll);
+    controls_scroll = std::clamp(controls_scroll, 0, ActiveMaxControlsScroll());
     for (int slot = 0; slot < ControlsSlotCount; ++slot) {
         RefreshSlotTexts(slot);
     }
@@ -1289,7 +1466,7 @@ void RefreshControlsPage() {
     }
     BbMenuEngine::SyncPortScrollBar(
         active_controls_page + BbMenuEngine::OptionPageLayout::kRootMovieClip, image_base,
-        controls_scroll, ControlsSlotCount, TotalControlsItems);
+        controls_scroll, ControlsSlotCount, ActiveControlsCount());
 }
 
 // ---- Unified Native CSOptionsData <-> bbport.ini <-> SPRJ0005/userdata0010 Sync ----
@@ -1571,8 +1748,15 @@ void CommitActiveControlsNativeSettings() {
 }
 
 void ApplyControlsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
-    const int item_idx = std::clamp(controls_scroll + slot, 0, TotalControlsItems - 1);
-    if (item_idx == ItemCameraFollow) {
+    const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + slot);
+    if (desc.kind == ControlsRowKind::ControlType) {
+        const int m = std::clamp(choice_idx, 0, BbSettings::ControlTypeCount - 1);
+        BbSettings::Get().control_type.store(m, std::memory_order_relaxed);
+        BbSettings::Save();
+        RefreshControlsPage();
+        return;
+    }
+    if (desc.kind == ControlsRowKind::CameraFollow) {
         const int m = std::clamp(choice_idx, 0, BbSettings::CameraFollowCount - 1);
         BbSettings::Get().camera_follow_mode.store(m, std::memory_order_relaxed);
         BbSettings::Save();
@@ -1582,16 +1766,16 @@ void ApplyControlsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
     }
     const int idx = std::clamp(choice_idx, 0, 1);
     bool native_changed = false;
-    if (item_idx == ItemCameraX && active_game_settings) {
+    if (desc.kind == ControlsRowKind::CameraX && active_game_settings) {
         active_game_settings[0x9] = idx == 0 ? 1 : 0; // 1 = Normal, 0 = Inverted (CSOptionsData +0x0a)
         native_changed = true;
-    } else if (item_idx == ItemCameraY && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::CameraY && active_game_settings) {
         active_game_settings[0xa] = idx == 0 ? 1 : 0; // 1 = Normal, 0 = Inverted (CSOptionsData +0x0b)
         native_changed = true;
-    } else if (item_idx == ItemAutoTarget && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::AutoTarget && active_game_settings) {
         active_game_settings[0xb] = idx == 1 ? 1 : 0; // 1 = On, 0 = Off
         native_changed = true;
-    } else if (item_idx == ItemCameraAdjust && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::CameraAdjust && active_game_settings) {
         active_game_settings[0xc] = idx == 1 ? 1 : 0; // 1 = On, 0 = Off
         native_changed = true;
     }
@@ -1603,10 +1787,24 @@ void ApplyControlsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
 }
 
 void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
-    const int item_idx = std::clamp(controls_scroll + slot, 0, TotalControlsItems - 1);
+    const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + slot);
     bool is_slider = false;
     bool changed = false;
-    if (item_idx == ItemMouseSpeed) {
+    bool refresh_whole_page = false;
+    if (desc.kind == ControlsRowKind::ControlType) {
+        auto& s = BbSettings::Get();
+        const int cur = std::clamp(s.control_type.load(std::memory_order_relaxed),
+                                   0, BbSettings::ControlTypeCount - 1);
+        int next = cur + delta;
+        next = wrap ? (next + BbSettings::ControlTypeCount) % BbSettings::ControlTypeCount
+                    : std::clamp(next, 0, BbSettings::ControlTypeCount - 1);
+        if (next != cur) {
+            s.control_type.store(next, std::memory_order_relaxed);
+            BbSettings::Save();
+            changed = true;
+            refresh_whole_page = true;
+        }
+    } else if (desc.kind == ControlsRowKind::MouseSpeed) {
         is_slider = true;
         const int cur = CurrentMouseSpeedStep();
         int step = cur + delta;
@@ -1615,7 +1813,7 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
             SetMouseSpeedStep(step);
             changed = true;
         }
-    } else if (item_idx == ItemVibration && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::Vibration && active_game_settings) {
         is_slider = true;
         const int cur = std::clamp(int(active_game_settings[0x1]), 0, 10);
         int vib = cur + delta;
@@ -1624,7 +1822,7 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
             active_game_settings[0x1] = u8(vib);
             changed = true;
         }
-    } else if (item_idx == ItemCameraSens && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::CameraSens && active_game_settings) {
         is_slider = true;
         const int cur = std::clamp(int(active_game_settings[0x0]), 0, 10);
         int sens = cur + delta;
@@ -1633,7 +1831,7 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
             active_game_settings[0x0] = u8(sens);
             changed = true;
         }
-    } else if (item_idx == ItemCameraFollow) {
+    } else if (desc.kind == ControlsRowKind::CameraFollow) {
         auto& s = BbSettings::Get();
         const int cur = std::clamp(s.camera_follow_mode.load(std::memory_order_relaxed),
                                    0, BbSettings::CameraFollowCount - 1);
@@ -1645,19 +1843,19 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
             BbSettings::Save();
             changed = true;
         }
-    } else if (item_idx == ItemCameraX && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::CameraX && active_game_settings) {
         active_game_settings[0x9] = active_game_settings[0x9] ? 0 : 1;
         changed = true;
-    } else if (item_idx == ItemCameraY && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::CameraY && active_game_settings) {
         active_game_settings[0xa] = active_game_settings[0xa] ? 0 : 1;
         changed = true;
-    } else if (item_idx == ItemAutoTarget && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::AutoTarget && active_game_settings) {
         active_game_settings[0xb] = active_game_settings[0xb] ? 0 : 1;
         changed = true;
-    } else if (item_idx == ItemCameraAdjust && active_game_settings) {
+    } else if (desc.kind == ControlsRowKind::CameraAdjust && active_game_settings) {
         active_game_settings[0xc] = active_game_settings[0xc] ? 0 : 1;
         changed = true;
-    } else if (item_idx == ItemLoadingTipsTimer) {
+    } else if (desc.kind == ControlsRowKind::LoadingTipsTimer) {
         auto& s = BbSettings::Get();
         const bool next = !s.loading_tips_timer.load(std::memory_order_relaxed);
         s.loading_tips_timer.store(next, std::memory_order_relaxed);
@@ -1666,8 +1864,9 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
         changed = true;
     }
     if (changed) {
-        if (item_idx == ItemVibration || item_idx == ItemCameraSens ||
-            (item_idx >= ItemCameraX && item_idx <= ItemCameraAdjust)) {
+        if (desc.kind == ControlsRowKind::Vibration || desc.kind == ControlsRowKind::CameraSens ||
+            desc.kind == ControlsRowKind::CameraX || desc.kind == ControlsRowKind::CameraY ||
+            desc.kind == ControlsRowKind::AutoTarget || desc.kind == ControlsRowKind::CameraAdjust) {
             CommitActiveControlsNativeSettings();
         }
         if (is_slider) {
@@ -1676,8 +1875,12 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
             PlayMenuStepSound();
         }
     }
-    RefreshSlotTexts(slot);
-    UpdateSlotRowDisplay(row, slot);
+    if (refresh_whole_page) {
+        RefreshControlsPage();
+    } else {
+        RefreshSlotTexts(slot);
+        UpdateSlotRowDisplay(row, slot);
+    }
 }
 
 // ---- Scrollable 9-item System -> Display Window ----
@@ -3100,23 +3303,125 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
     ApplyEffectsSlotChoiceIndex(row, slot, cur ? 0 : 1);
 }
 
-void ShowCapturePrompt(u8* row, int slot, int k, const std::string& captured_text) {
+void ShowCapturePrompt(u8* row, int slot, int k, const std::string& captured_text, bool is_pad) {
     std::string primary, alt;
-    SplitBinding(BbSettings::GetKeyBinding(k), primary, alt);
+    if (is_pad) {
+        SplitBinding(BbSettings::GetPadBinding(k), primary, alt);
+    } else {
+        SplitBinding(BbSettings::GetKeyBinding(k), primary, alt);
+    }
     std::string en, ru;
     if (!capturing_alt) {
-        en = captured_text.empty() ? "[ Press Key... ]" : ("[ " + captured_text + " ... ]");
-        ru = captured_text.empty() ? "[ Нажмите клавишу... ]" : ("[ " + captured_text + " ... ]");
+        if (is_pad) {
+            en = captured_text.empty() ? "[ Press Button... ]" : ("[ " + captured_text + " ... ]");
+            ru = captured_text.empty() ? "[ Нажмите кнопку... ]" : ("[ " + captured_text + " ... ]");
+        } else {
+            en = captured_text.empty() ? "[ Press Key... ]" : ("[ " + captured_text + " ... ]");
+            ru = captured_text.empty() ? "[ Нажмите клавишу... ]" : ("[ " + captured_text + " ... ]");
+        }
     } else {
-        const std::string a_en =
-            captured_text.empty() ? "[ +Alt Key... ]" : ("[ " + captured_text + " ... ]");
-        const std::string a_ru =
-            captured_text.empty() ? "[ +2-я кл.... ]" : ("[ " + captured_text + " ... ]");
-        en = BbSettings::FormatKeyBinding(primary, false) + " / " + a_en;
-        ru = BbSettings::FormatKeyBinding(primary, true) + " / " + a_ru;
+        const std::string a_en = captured_text.empty()
+                                     ? (is_pad ? "[ +Alt Button... ]" : "[ +Alt Key... ]")
+                                     : ("[ " + captured_text + " ... ]");
+        const std::string a_ru = captured_text.empty()
+                                     ? (is_pad ? "[ +2-я кн.... ]" : "[ +2-я кл.... ]")
+                                     : ("[ " + captured_text + " ... ]");
+        if (is_pad) {
+            const bool ps = ControlsPlayStationStyle();
+            en = BbSettings::FormatPadBinding(primary, ps, false) + " / " + a_en;
+            ru = BbSettings::FormatPadBinding(primary, ps, true) + " / " + a_ru;
+        } else {
+            en = BbSettings::FormatKeyBinding(primary, false) + " / " + a_en;
+            ru = BbSettings::FormatKeyBinding(primary, true) + " / " + a_ru;
+        }
     }
     SetDynamic(ControlsSlotVal + u32(slot), en.c_str(), ru.c_str());
     UpdateSlotRowDisplay(row, slot);
+}
+
+void StepPadCapture(u8* row, int slot, int p) {
+    const long long now = NowSteadyMs();
+    last_capture_step_ms.store(now, std::memory_order_relaxed);
+    bool cancel_down = false;
+    bool delete_down = false;
+    std::vector<std::string> pad_down = CollectDownGamepadTokens(&cancel_down, &delete_down);
+    bool kb_esc = false;
+    const std::vector<std::string> kb_down = CollectDownTokens(&kb_esc);
+    if (kb_esc) cancel_down = true;
+
+    if (capture_phase == CapturePhase::WaitInitialRelease) {
+        captured_wheel.store(0, std::memory_order_relaxed);
+        if (!cancel_down && !delete_down && pad_down.empty() && kb_down.empty()) {
+            capture_phase = CapturePhase::WaitPressAndRelease;
+            capture_started_ms = now;
+        }
+        return;
+    }
+    if (capture_phase == CapturePhase::WaitEscapeRelease) {
+        if (!cancel_down && pad_down.empty()) {
+            RefreshSlotTexts(slot);
+            UpdateSlotRowDisplay(row, slot);
+            capture_cooldown_ms.store(now + 300, std::memory_order_relaxed);
+            capturing_action.store(-1, std::memory_order_relaxed);
+            capturing_is_pad = false;
+        }
+        return;
+    }
+    if (cancel_down) {
+        capture_phase = CapturePhase::WaitEscapeRelease;
+        return;
+    }
+    if (captured_tokens.empty() && capture_started_ms > 0 && now - capture_started_ms > 8000) {
+        RefreshSlotTexts(slot);
+        UpdateSlotRowDisplay(row, slot);
+        capture_cooldown_ms.store(now + 300, std::memory_order_relaxed);
+        capturing_action.store(-1, std::memory_order_relaxed);
+        capturing_is_pad = false;
+        return;
+    }
+    if (delete_down && captured_tokens.empty()) {
+        std::string primary, alt;
+        SplitBinding(BbSettings::GetPadBinding(p), primary, alt);
+        if (capturing_alt) {
+            BbSettings::SetPadBinding(p, primary);
+        } else {
+            BbSettings::SetPadBinding(p, "");
+        }
+        BbSettings::Save();
+        RefreshControlsPage();
+        PlayMenuClickSound();
+        capture_cooldown_ms.store(now + 300, std::memory_order_relaxed);
+        capturing_action.store(-1, std::memory_order_relaxed);
+        capturing_is_pad = false;
+        return;
+    }
+    if (!pad_down.empty() && captured_tokens.empty()) {
+        captured_tokens.push_back(pad_down.front());
+        const bool ps = ControlsPlayStationStyle();
+        const std::string preview = BbSettings::FormatPadBinding(captured_tokens.front(), ps, RussianTexts());
+        if (preview != last_capture_preview) {
+            last_capture_preview = preview;
+            ShowCapturePrompt(row, slot, p, preview, true);
+        }
+        return;
+    }
+    if (pad_down.empty() && !captured_tokens.empty()) {
+        const std::string new_binding = captured_tokens.front();
+        std::string primary, alt;
+        SplitBinding(BbSettings::GetPadBinding(p), primary, alt);
+        if (capturing_alt) {
+            alt = new_binding;
+            BbSettings::SetPadBinding(p, JoinBinding(primary, alt));
+        } else {
+            BbSettings::SetPadBinding(p, new_binding);
+        }
+        BbSettings::Save();
+        RefreshControlsPage();
+        PlayMenuClickSound();
+        capture_cooldown_ms.store(now + 300, std::memory_order_relaxed);
+        capturing_action.store(-1, std::memory_order_relaxed);
+        capturing_is_pad = false;
+    }
 }
 
 void StepKeyCapture(u8* row, int slot, int k) {
@@ -3173,7 +3478,7 @@ void StepKeyCapture(u8* row, int slot, int k) {
         }
         if (preview != last_capture_preview) {
             last_capture_preview = preview;
-            ShowCapturePrompt(row, slot, k, preview);
+            ShowCapturePrompt(row, slot, k, preview, false);
         }
         return;
     }
@@ -3190,7 +3495,7 @@ void StepKeyCapture(u8* row, int slot, int k) {
             captured_tokens.clear();
             last_capture_preview.clear();
             PlayMenuClickSound();
-            ShowCapturePrompt(row, slot, k, {});
+            ShowCapturePrompt(row, slot, k, {}, false);
             return;
         }
         std::string primary, alt;
@@ -3245,7 +3550,7 @@ void PS4_SYSV_ABI ControlsContentHook(void* page, u8* game_settings) {
     ClearActiveCustomPages();
     active_controls_page = static_cast<u8*>(page);
     in_controls_page.store(true, std::memory_order_relaxed);
-    BbPrompts::SetControlsGuideActive(true);
+    BbPrompts::SetControlsGuideActive(false);
     active_game_settings = game_settings;
     controls_scroll = 0;
     controls_wrapped_from_top = false;
@@ -3262,7 +3567,7 @@ void PS4_SYSV_ABI ControlsContentHook(void* page, u8* game_settings) {
     }
     BbMenuEngine::SyncPortScrollBar(
         active_controls_page + BbMenuEngine::OptionPageLayout::kRootMovieClip, image_base,
-        controls_scroll, ControlsSlotCount, TotalControlsItems);
+        controls_scroll, ControlsSlotCount, ActiveControlsCount());
 }
 
 using OptionsPageNavigateFn = void (PS4_SYSV_ABI*)(u8*, u8*, float);
@@ -3544,6 +3849,7 @@ void ResetControlsPageToDefaults() {
     for (int k = 0; k < BbSettings::KeyActionCount; ++k) {
         BbSettings::SetKeyBinding(k, BbSettings::GetKeyActionDef(k).default_val);
     }
+    BbSettings::ResetPadBindingsToDefault();
     BbSettings::Get().camera_follow_mode.store(BbSettings::CameraFollowBalanced,
                                                std::memory_order_relaxed);
     BbSettings::Get().loading_tips_timer.store(false, std::memory_order_relaxed);
@@ -3599,19 +3905,20 @@ void PS4_SYSV_ABI OptionsPageNavigateHook(u8* page, u8* input, float frame_time)
         } else {
             in_controls_page.store(true, std::memory_order_relaxed);
             const int sel = GetSelectedControlsRow();
-            const int item_idx = std::clamp(controls_scroll + std::max(0, sel), 0, TotalControlsItems - 1);
-            BbPrompts::SetControlsGuideActive(sel >= 0 && sel < ControlsSlotCount && ItemKeyAction(item_idx) >= 0);
+            const ControlsRowDesc cur_desc = ResolveControlsItem(controls_scroll + std::max(0, sel));
+            BbPrompts::SetControlsGuideActive(sel >= 0 && sel < ControlsSlotCount &&
+                                              cur_desc.kind == ControlsRowKind::KeyBind);
             if (capturing_action.load(std::memory_order_relaxed) >= 0 || InCaptureCooldown()) {
                 return;
             }
-            HandleScrollablePageNavigate(page, input, frame_time, ControlsSlotCount, MaxControlsScroll,
+            HandleScrollablePageNavigate(page, input, frame_time, ControlsSlotCount, ActiveMaxControlsScroll(),
                                          controls_scroll, controls_wrapped_from_top, &values[FirstSlot],
-                                         slot_rows, TotalControlsItems, &RefreshControlsPage, &SyncAllControlsSliders);
+                                         slot_rows, ActiveControlsCount(), &RefreshControlsPage, &SyncAllControlsSliders);
             if (ValidateActivePageRows(page, ControlsSlotCount, &values[FirstSlot], slot_rows)) {
                 const int new_sel = GetSelectedControlsRow();
-                const int new_idx = std::clamp(controls_scroll + std::max(0, new_sel), 0, TotalControlsItems - 1);
+                const ControlsRowDesc new_desc = ResolveControlsItem(controls_scroll + std::max(0, new_sel));
                 BbPrompts::SetControlsGuideActive(new_sel >= 0 && new_sel < ControlsSlotCount &&
-                                                  ItemKeyAction(new_idx) >= 0);
+                                                  new_desc.kind == ControlsRowKind::KeyBind);
                 Game<void (PS4_SYSV_ABI*)(void*)>(UpdatePageButtonGuide)(page);
             }
             return;
@@ -3727,14 +4034,19 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             ResetControlsPageToDefaults();
             return 0;
         }
-        const int item_idx = std::clamp(controls_scroll + slot, 0, TotalControlsItems - 1);
+        const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + slot);
         const u8 in = u8(a1);
         const bool is_focused = (slot == GetSelectedControlsRow());
-        const int k = ItemKeyAction(item_idx);
-        if (k >= 0) {
+        if (IsControlsBindable(desc.kind)) {
+            const int k = desc.bind_idx;
+            const bool is_pad = (desc.kind == ControlsRowKind::PadBind);
             const int active_k = capturing_action.load(std::memory_order_relaxed);
-            if (active_k == k && capturing_slot == slot) {
-                StepKeyCapture(row, slot, k);
+            if (active_k == k && capturing_slot == slot && capturing_is_pad == is_pad) {
+                if (is_pad) {
+                    StepPadCapture(row, slot, k);
+                } else {
+                    StepKeyCapture(row, slot, k);
+                }
                 return 0;
             }
             if (active_k < 0 && !InCaptureCooldown() && is_focused) {
@@ -3753,7 +4065,11 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
                     }
                 }
                 if (del_pressed) {
-                    BbSettings::SetKeyBinding(k, "");
+                    if (is_pad) {
+                        BbSettings::SetPadBinding(k, "");
+                    } else {
+                        BbSettings::SetKeyBinding(k, "");
+                    }
                     BbSettings::Save();
                     RefreshControlsPage();
                     PlayMenuClickSound();
@@ -3768,16 +4084,19 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
                     captured_wheel.store(0, std::memory_order_relaxed);
                     last_capture_preview.clear();
                     capture_phase = CapturePhase::WaitInitialRelease;
-                    last_capture_step_ms.store(NowSteadyMs(), std::memory_order_relaxed);
+                    const long long now_ms = NowSteadyMs();
+                    last_capture_step_ms.store(now_ms, std::memory_order_relaxed);
+                    capture_started_ms = now_ms;
                     capturing_slot = slot;
                     capturing_alt = right;
+                    capturing_is_pad = is_pad;
                     capturing_action.store(k, std::memory_order_relaxed);
-                    ShowCapturePrompt(row, slot, k, {});
+                    ShowCapturePrompt(row, slot, k, {}, is_pad);
                 }
             }
             return 0;
         }
-        if (item_idx >= ItemMouseSpeed && item_idx <= ItemCameraSens) {
+        if (IsControlsSlider(desc.kind)) {
             // Slider row (Mouse Speed, Camera Sensitivity, Controller Vibration)
             SyncSlotSliderWidget(row, slot, is_focused);
             if (is_focused && in != 0 && capturing_action.load(std::memory_order_relaxed) < 0 && !InCaptureCooldown()) {
@@ -3788,8 +4107,8 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return 0;
         }
-        if (item_idx == ItemCameraFollow) {
-            // 3-choice Camera Follow Mode row: supports both native pop-up dropdown (Confirm) and quick Left/Right step.
+        if (desc.kind == ControlsRowKind::ControlType || desc.kind == ControlsRowKind::CameraFollow) {
+            // Multi-choice row (Control Type / Camera Follow Mode): supports native pop-up dropdown (Confirm) and quick Left/Right step.
             SyncSlotSliderWidget(row, slot, is_focused);
             if (row[0x3c0] != 0) {
                 const u64 res = row_input_original(row, a1, a2, a3, a4, a5, frame_time);
@@ -3807,7 +4126,7 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return row_input_original(row, a1, a2, a3, a4, a5, frame_time);
         }
-        // Camera & Target 2-choice toggle row (ItemCameraX..ItemCameraAdjust): uses <| Normal / Inverted |> ComboBox arrows.
+        // Camera & Target 2-choice toggle row (CameraX..LoadingTipsTimer): uses <| Normal / Inverted |> ComboBox arrows.
         SyncSlotSliderWidget(row, slot, is_focused);
         if (is_focused && in != 0 && capturing_action.load(std::memory_order_relaxed) < 0 && !InCaptureCooldown()) {
             const int step = HorizontalMenuStep(in);
@@ -3904,14 +4223,19 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
         active_controls_page != nullptr) {
         const int sel = GetSelectedControlsRow();
         if (sel >= 0 && sel < ControlsSlotCount) {
-            const int item_idx = std::clamp(controls_scroll + sel, 0, TotalControlsItems - 1);
-            if (ItemKeyAction(item_idx) >= 0) {
+            const ControlsRowDesc desc = ResolveControlsItem(controls_scroll + sel);
+            if (desc.kind == ControlsRowKind::KeyBind) {
                 BbPrompts::SetControlsGuideActive(true);
                 static const std::u16string edit_en = Utf16(
                     "Edit　<img src='KG_R_L' vspace='-8'>：Alt Edit　<img src='KG_R_U' vspace='-8'>：Clear");
                 static const std::u16string edit_ru = Utf16(
                     "Изменить　<img src='KG_R_L' vspace='-8'>：2-я кл.　<img src='KG_R_U' vspace='-8'>：Убрать");
                 return RussianTexts() ? edit_ru.c_str() : edit_en.c_str();
+            }
+            if (desc.kind == ControlsRowKind::PadBind) {
+                static const std::u16string pad_edit_en = Utf16("Edit　D-Pad →：Alt Edit");
+                static const std::u16string pad_edit_ru = Utf16("Изменить　→：2-я кнопка");
+                return RussianTexts() ? pad_edit_ru.c_str() : pad_edit_en.c_str();
             }
         }
     }

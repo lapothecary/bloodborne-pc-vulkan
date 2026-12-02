@@ -30,6 +30,7 @@
 #include "render/rasterizer.h"
 #include "render/shader_hle.h"
 #include "render/vk_gpu_profiler.h"
+#include "render/vk_native_postfx.h"
 #include "vulkan/low_latency.h"
 #include "vulkan/platform.h"
 
@@ -118,7 +119,11 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
             device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled}));
         free_frames.push_back(&frames[i]);
     }
-    hdr.store(swapchain.GetHDR(), std::memory_order_relaxed);
+    const bool initial_hdr = swapchain.GetHDR();
+    hdr.store(initial_hdr, std::memory_order_relaxed);
+    BbSettings::Get().hdr_swapchain_active.store(initial_hdr, std::memory_order_relaxed);
+    last_hdr_meta_peak = BbSettings::Get().hdr_peak_nits.load(std::memory_order_relaxed);
+    last_hdr_meta_paper = BbSettings::Get().hdr_paper_white.load(std::memory_order_relaxed);
     BbOverlay::Init(instance, swapchain.GetActiveFormat(), frame_count);
 }
 
@@ -160,10 +165,13 @@ void Presenter::SetHDR(bool enable) {
         BbOverlay::SetSwapchainFormat(swapchain.GetActiveFormat());
         last_swapchain_generation =
             BbSettings::Get().swapchain_generation.load(std::memory_order_relaxed);
+        last_hdr_meta_peak = BbSettings::Get().hdr_peak_nits.load(std::memory_order_relaxed);
+        last_hdr_meta_paper = BbSettings::Get().hdr_paper_white.load(std::memory_order_relaxed);
         std::printf("Presenter: switched output live to %s\n",
                     effective ? "HDR10 (A2B10G10R10 ST.2084 PQ)" : "SDR (sRGB)");
     }
     hdr.store(effective, std::memory_order_release);
+    BbSettings::Get().hdr_swapchain_active.store(effective, std::memory_order_release);
 }
 
 VideoCore::Image& Presenter::RegisterVideoOutSurface(
@@ -358,21 +366,31 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     shown_aspect.store(float(source_size.width) / float(source_size.height),
                        std::memory_order_relaxed);
 
-    static const float hdr_peak_nits = [] {
-        const char* env = std::getenv("BB_HDR_PEAK_NITS");
-        const float v = env && *env ? std::strtof(env, nullptr) : 800.0f;
-        return std::clamp(v, 300.0f, 4000.0f);
-    }();
-    static const float hdr_paper_white = [] {
-        const char* env = std::getenv("BB_HDR_PAPER_WHITE");
-        const float v = env && *env ? std::strtof(env, nullptr) : 240.0f;
-        return std::clamp(v, 80.0f, 600.0f);
-    }();
+    const auto& bb_settings = BbSettings::Get();
+    const float hdr_peak_nits =
+        std::clamp(bb_settings.hdr_peak_nits.load(std::memory_order_relaxed), 300.0f, 4000.0f);
+    const float hdr_paper_white =
+        std::clamp(bb_settings.hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+    NativePostFx::NativeHdrOutput native_hdr{};
+    if (rasterizer && rasterizer->GetNativePostFx()) {
+        native_hdr = rasterizer->GetNativePostFx()->ConsumeNativeHdrOutput();
+    }
+    const bool hdr_native_pref = bb_settings.hdr_native.load(std::memory_order_relaxed);
+    const bool use_native_hdr = frame->is_hdr && hdr_native_pref && native_hdr.valid &&
+                                native_hdr.hdr_view && native_hdr.pre_hud_view &&
+                                native_hdr.extent == source_size &&
+                                attribute.attrib.pixel_format !=
+                                    BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
+    const bool pure_ui_hdr =
+        frame->is_hdr && hdr_native_pref && !use_native_hdr &&
+        bb_settings.native_postfx.load(std::memory_order_relaxed) &&
+        attribute.attrib.pixel_format != BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
     const u32 hdr_mode =
         !frame->is_hdr
             ? 0u
-            : (attribute.attrib.pixel_format == BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq ? 1u
-                                                                                             : 2u);
+            : (attribute.attrib.pixel_format == BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq
+                   ? 1u
+                   : (use_native_hdr ? 3u : (pure_ui_hdr ? 4u : 2u)));
     const EncodePass::Settings encode{
         .gamma = gamma.load(std::memory_order_relaxed),
         .hdr = hdr_mode,
@@ -383,12 +401,14 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         // Sharpening without an upscaler, or with DLSS/DLAA (NGX DLSS 2.5.1+ removed internal sharpening).
         .sharpen = (BbSettings::EffectiveUpscaler() == BbSettings::UpscalerOff ||
                     BbSettings::EffectiveUpscaler() == BbSettings::UpscalerDlss) &&
-                           BbSettings::Get().sharpen
-                       ? std::clamp(BbSettings::Get().sharpness.load(), 0.0f, 2.0f)
+                           bb_settings.sharpen
+                       ? std::clamp(bb_settings.sharpness.load(), 0.0f, 2.0f)
                        : 0.0f,
         .hdr_peak_nits = hdr_peak_nits,
         .hdr_paper_white = hdr_paper_white,
     };
+    const vk::ImageView nhdr_view = use_native_hdr ? native_hdr.hdr_view : vk::ImageView{};
+    const vk::ImageView phud_view = use_native_hdr ? native_hdr.pre_hud_view : vk::ImageView{};
     // Numbered here, in command order; marked where the commands are recorded.
     const u32 stream = draw_scheduler.CrumbStream();
     const u32 crumb = Breadcrumbs::Enabled()
@@ -398,14 +418,16 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     // threads at once.
     GpuProfiler::HudMarkPass(&draw_scheduler, BbStats::GpuSub_Ui_RcasPresent);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&draw_scheduler)) {
-        prof->Mark(fused_gamma ? 0x9A71FE20ULL : 0x9A71FE21ULL, [frame, fused_gamma, sharpen = encode.sharpen] {
-            return fmt::format("Presenter: EncodePass {}x{} [FusedGamma1D:{} RCAS:{}] [VULKAN-NATIVE]",
-                               frame->width, frame->height, fused_gamma ? 1 : 0,
-                               sharpen > 0.0f ? 1 : 0);
-        });
+        prof->Mark(fused_gamma ? 0x9A71FE20ULL : 0x9A71FE21ULL,
+                   [frame, fused_gamma, sharpen = encode.sharpen, hdr_mode] {
+                       return fmt::format(
+                           "Presenter: EncodePass {}x{} [FusedGamma1D:{} RCAS:{} HDR:{}] [VULKAN-NATIVE]",
+                           frame->width, frame->height, fused_gamma ? 1 : 0,
+                           sharpen > 0.0f ? 1 : 0, hdr_mode);
+                   });
     }
-    draw_scheduler.Record([this, frame, source, source_layout, lut1d_view, lut1d_layout, encode,
-                           stream, crumb](vk::CommandBuffer cmdbuf) {
+    draw_scheduler.Record([this, frame, source, source_layout, lut1d_view, lut1d_layout, nhdr_view,
+                           phud_view, encode, stream, crumb](vk::CommandBuffer cmdbuf) {
         if (crumb) {
             Breadcrumbs::Mark(cmdbuf, stream, crumb, false);
         }
@@ -422,7 +444,7 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_attachment});
         encode_pass.Render(cmdbuf, source, frame->image_view, size, encode, source_layout,
-                           lut1d_view, lut1d_layout);
+                           lut1d_view, lut1d_layout, nhdr_view, phud_view);
         // Read by the present blit (or a dump) in the general layout, after a semaphore wait.
         const vk::ImageMemoryBarrier2 to_general{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -448,12 +470,18 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         ((fused_gamma || upscaled) && upscaler.GetFrameGeneration())
             ? upscaler.GetFrameGeneration()->TakeOutputs(cpu_address, interps, &fg_backend)
             : 0u;
+    EncodePass::Settings interp_encode = encode;
+    if (interp_encode.hdr == 3u) {
+        // Interpolated frames are generated from SDR ui_image without FP16 sidecars: match peak
+        // luminance smoothly via BT.2390 ITMO HDR10 with identical paper_white & peak_nits.
+        interp_encode.hdr = 2u;
+    }
     for (u32 slot = 0; slot < std::min<u32>(interp_n, Frame::MaxInterpSlots); ++slot) {
         const auto& interp = interps[slot];
         if (interp.width == source_size.width && interp.height == source_size.height) {
             EncodeInterpolated(
                 frame, slot, interp.image, interp.format, interp.width, interp.height,
-                view_info.format, encode, fused_gamma,
+                view_info.format, interp_encode, fused_gamma,
                 fused.has_src_view_params ? fused.src_format : vk::Format::eUndefined,
                 fused.has_src_view_params ? fused.src_mapping : vk::ComponentMapping{},
                 lut1d_view, lut1d_layout);
@@ -880,6 +908,18 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         SetHDR(guest_hdr.load(std::memory_order_relaxed));
         if (!swapchain.IsPresentable()) {
             return false;
+        }
+    }
+    if (swapchain.GetHDR()) {
+        const float cur_peak =
+            BbSettings::Get().hdr_peak_nits.load(std::memory_order_relaxed);
+        const float cur_paper =
+            BbSettings::Get().hdr_paper_white.load(std::memory_order_relaxed);
+        if (std::abs(cur_peak - last_hdr_meta_peak) > 0.5f ||
+            std::abs(cur_paper - last_hdr_meta_paper) > 0.5f) {
+            swapchain.UpdateHdrMetadata(cur_peak, cur_paper);
+            last_hdr_meta_peak = cur_peak;
+            last_hdr_meta_paper = cur_paper;
         }
     }
     // A resized window, a live VSync change, or a previously minimised surface needs a new swapchain.
