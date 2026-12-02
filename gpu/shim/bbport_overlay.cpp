@@ -51,6 +51,7 @@ void StartSfxFireDump(u32 duration_ms = 5000u) noexcept;
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
+#include "../../dantelion_gx/include/gx_adhoc_opt.h"
 
 // DejaVu Sans (Cyrillic), embedded (third_party/fonts, Bitstream Vera license).
 #ifdef _WIN32
@@ -4148,6 +4149,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         log_out += '\n';
                     }
                 }
+                } // if (deep_enabled)
                 {
                     static std::array<std::uint64_t, 6> prev_gp{};
                     std::array<std::uint64_t, 6> dgp{};
@@ -4218,7 +4220,8 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         std::sort(parrows.begin(), parrows.begin() + pn2,
                                   [](const ParRow& a, const ParRow& b) { return a.tot_ms > b.tot_ms; });
                         log_out += "GxParTaskXRay/f:";
-                        const std::size_t show = std::min<std::size_t>(pn2, 8);
+                        const std::size_t show = std::min<std::size_t>(
+                            pn2, BbSections::main_xray.deep_enabled.load(std::memory_order_relaxed) ? 8 : 5);
                         for (std::size_t k = 0; k < show; ++k) {
                             const auto& r = parrows[k];
                             AppendLogFmt(log_out, "%s 0x%llx tot=%.2f(t0=%.2f,max=%.2f,%.0fc/%.0fi)",
@@ -4228,8 +4231,29 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         }
                         log_out += '\n';
                     }
+                    static std::array<std::uint64_t, 9> prev_ao{};
+                    std::array<std::uint64_t, 9> cur_ao{};
+                    gx_adhoc_opt_snapshot(cur_ao.data());
+                    std::array<std::uint64_t, 9> dao{};
+                    for (std::size_t i = 1; i <= 6; ++i) {
+                        dao[i] = (mx_seeded && cur_ao[i] >= prev_ao[i]) ? (cur_ao[i] - prev_ao[i]) : 0ULL;
+                        prev_ao[i] = cur_ao[i];
+                    }
+                    dao[8] = (mx_seeded && cur_ao[8] >= prev_ao[8]) ? (cur_ao[8] - prev_ao[8]) : 0ULL;
+                    prev_ao[8] = cur_ao[8];
+                    if (mx_seeded && log_df > 0) {
+                        const double inv_f = 1.0 / double(log_df);
+                        const std::uint32_t act_w = static_cast<std::uint32_t>(cur_ao[7] & 0xFFFFFFFFULL);
+                        const std::uint32_t ext_w = static_cast<std::uint32_t>(cur_ao[7] >> 32);
+                        AppendLogFmt(
+                            log_out,
+                            "AdhocOpt/f [%s, w=%u+%u]: CullAVX2=%.0f | SkinAVX2=%.0fb (IdSkip=%.0fb) | "
+                            "DequeFast=%.0f | RBLinear=%.0f | Tlsf294=%.0f\n",
+                            cur_ao[0] ? "ON" : "OFF", act_w, ext_w,
+                            double(dao[1]) * inv_f, double(dao[2]) * inv_f, double(dao[3]) * inv_f,
+                            double(dao[4]) * inv_f, double(dao[6]) * inv_f, double(dao[8]) * inv_f);
+                    }
                 }
-                } // if (deep_enabled)
                 mx_seeded = true;
             }
             {

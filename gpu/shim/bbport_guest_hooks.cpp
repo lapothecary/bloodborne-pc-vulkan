@@ -2607,10 +2607,12 @@ bool InstallMainTaskProfiler() {
         }
 
         g_bb_sub_2293060_record = &BbSub2293060Record;
-        g_bb_gxpool_event = &BbGxPoolEvent;
-        g_bb_gxpool_partask = &BbGxPoolParTask;
         BbSections::main_xray.deep_enabled.store(true, std::memory_order_release);
     }
+    // Always attach low-overhead GXWorkerTaskPool & parallel-task telemetry (< 3 us/frame)
+    // so normal game logs report GxPoolXRay/f, GxParTaskXRay/f, and AdhocOpt/f without flags.
+    g_bb_gxpool_event = &BbGxPoolEvent;
+    g_bb_gxpool_partask = &BbGxPoolParTask;
     BbSections::main_xray.installed.store(true, std::memory_order_release);
     return true;
 }

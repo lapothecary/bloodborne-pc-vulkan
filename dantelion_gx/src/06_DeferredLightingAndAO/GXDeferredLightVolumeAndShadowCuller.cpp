@@ -14,6 +14,7 @@
 
 #include "gx_csm_shadow_layout.h"
 #include "gx_direct_vulkan.h"
+#include "gx_adhoc_opt.h"
 
 extern "C" {
 uint8_t* sub_2ba2b10();
@@ -2837,9 +2838,48 @@ uint32_t sub_22928a0(const void* pSelf, const void* pAABB) {
 
     bMin = _mm_or_ps(_mm_and_ps(bMin, maskXYZ), unitW);
     bMax = _mm_or_ps(_mm_and_ps(bMax, maskXYZ), unitW);
-    const __m128 allOnes = _mm_castsi128_ps(_mm_set1_epi32(-1));
 
     const uint8_t* planes = selfBytes + 0x160;
+#if defined(__AVX2__)
+    if (gx_adhoc_opt::Enabled()) [[likely]] {
+        gx_adhoc_opt::AddFrustumAvx2Calls(1ULL);
+        const __m256 bMin256 = _mm256_insertf128_ps(_mm256_castps128_ps256(bMin), bMin, 1);
+        const __m256 bMax256 = _mm256_insertf128_ps(_mm256_castps128_ps256(bMax), bMax, 1);
+        const __m256 maskXYZ256 = _mm256_insertf128_ps(_mm256_castps128_ps256(maskXYZ), maskXYZ, 1);
+        const __m256 zero256 = _mm256_setzero_ps();
+        __m256 nOutAny = zero256;
+
+        auto testPlanePair = [&](const float* p2) noexcept -> bool {
+            const __m256 pl = _mm256_loadu_ps(p2);
+            const __m256 geZero = _mm256_cmp_ps(zero256, _mm256_and_ps(pl, maskXYZ256), _CMP_LE_OQ);
+
+            const __m256 pVert = _mm256_blendv_ps(bMax256, bMin256, geZero);
+            const __m256 pMul  = _mm256_mul_ps(pl, pVert);
+            const __m256 pSums = _mm256_add_ps(pMul, _mm256_movehdup_ps(pMul));
+            const __m256 pDot  = _mm256_add_ps(pSums, _mm256_permute_ps(pSums, 0x4E));
+            if ((_mm256_movemask_ps(_mm256_cmp_ps(zero256, pDot, _CMP_LT_OQ)) & 0x11) != 0) {
+                return false;
+            }
+
+            const __m256 nVert = _mm256_blendv_ps(bMin256, bMax256, geZero);
+            const __m256 nMul  = _mm256_mul_ps(pl, nVert);
+            const __m256 nSums = _mm256_add_ps(nMul, _mm256_movehdup_ps(nMul));
+            const __m256 nDot  = _mm256_add_ps(nSums, _mm256_permute_ps(nSums, 0x4E));
+            nOutAny = _mm256_or_ps(nOutAny, _mm256_cmp_ps(zero256, nDot, _CMP_LT_OQ));
+            return true;
+        };
+
+        if (!testPlanePair(reinterpret_cast<const float*>(planes + 0x00)) ||
+            !testPlanePair(reinterpret_cast<const float*>(planes + 0x20)) ||
+            !testPlanePair(reinterpret_cast<const float*>(planes + 0x40))) {
+            return 0;
+        }
+        const uint32_t anyIntersect = ((_mm256_movemask_ps(nOutAny) & 0x11) != 0) ? 1u : 0u;
+        return 2u - anyIntersect;
+    }
+#endif
+
+    const __m128 allOnes = _mm_castsi128_ps(_mm_set1_epi32(-1));
     uint32_t anyIntersect = 0;
     for (int i = 0; i < 6; ++i) {
         __m128 pl = _mm_load_ps(reinterpret_cast<const float*>(planes + i * 0x10));

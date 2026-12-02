@@ -16,6 +16,7 @@
 
 #include "gx_direct_vulkan.h"
 #include "gx_fast_sync.h"
+#include "gx_adhoc_opt.h"
 
 namespace GX {
 
@@ -2768,14 +2769,18 @@ bool GXDevice_CreateAndInitializeSingleton(uint8_t* pInitParams) {
     }
 
     *reinterpret_cast<uint32_t*>(pDevice + 0x18) = 0x48u;
-    *reinterpret_cast<uint32_t*>(pDevice + 0x80) = 6u;
+    const uint32_t extraWorkers = gx_adhoc_opt::ExtraWorkerCount();
+    const uint32_t totalWorkers = 6u + extraWorkers;
+    g_gx_adhoc_opt_counters.extra_workers.store(extraWorkers, std::memory_order_relaxed);
+    *reinterpret_cast<uint32_t*>(pDevice + 0x80) = totalWorkers;
 
     auto pfnCreateLowDeferredCtx = reinterpret_cast<void (*)(void*, void**, uint32_t, uint32_t)>(GX_VMA(0x21676c0ULL));
+    const size_t workerPtrArrayBytes = static_cast<size_t>(totalWorkers) * sizeof(void*);
 
-    *reinterpret_cast<void**>(pDevice + 0x50) = GXDevice_HeapAllocUnaligned(*ppMainHeap, 0x30u);
-    *reinterpret_cast<void**>(pDevice + 0x58) = GXDevice_HeapAllocUnaligned(*ppMainHeap, 0x30u);
+    *reinterpret_cast<void**>(pDevice + 0x50) = GXDevice_HeapAllocUnaligned(*ppMainHeap, workerPtrArrayBytes);
+    *reinterpret_cast<void**>(pDevice + 0x58) = GXDevice_HeapAllocUnaligned(*ppMainHeap, workerPtrArrayBytes);
     if (*reinterpret_cast<void**>(pDevice + 0x58) != nullptr) {
-        for (uint32_t i = 0; i < 6u; ++i) {
+        for (uint32_t i = 0; i < totalWorkers; ++i) {
             void** ppLoArr = *reinterpret_cast<void***>(pDevice + 0x50);
             pfnCreateLowDeferredCtx(*reinterpret_cast<void**>(pDevice + 0x00), &ppLoArr[i], 0u, 0u);
             uint8_t* pDefCtx = GXDevice_AllocAndInitDeviceContext(*ppMainHeap, (*reinterpret_cast<void***>(pDevice + 0x50))[i], 0u, i);
@@ -2787,13 +2792,13 @@ bool GXDevice_CreateAndInitializeSingleton(uint8_t* pInitParams) {
         }
     }
 
-    *reinterpret_cast<void**>(pDevice + 0x60) = GXDevice_HeapAllocUnaligned(*ppMainHeap, 0x30u);
-    *reinterpret_cast<void**>(pDevice + 0x68) = GXDevice_HeapAllocUnaligned(*ppMainHeap, 0x30u);
+    *reinterpret_cast<void**>(pDevice + 0x60) = GXDevice_HeapAllocUnaligned(*ppMainHeap, workerPtrArrayBytes);
+    *reinterpret_cast<void**>(pDevice + 0x68) = GXDevice_HeapAllocUnaligned(*ppMainHeap, workerPtrArrayBytes);
     if (*reinterpret_cast<void**>(pDevice + 0x68) != nullptr) {
         const void* pResUpdTitle = reinterpret_cast<const void*>(GX_VMA(0x49c2da0ULL));
         auto pfnWcsLen = reinterpret_cast<uint64_t (*)(const void*)>(GX_VMA(0x2bbf228ULL));
         auto pfnAssignWStr = reinterpret_cast<void (*)(void*, const void*, uint64_t)>(GX_VMA(0x262a720ULL));
-        for (uint32_t i = 0; i < 6u; ++i) {
+        for (uint32_t i = 0; i < totalWorkers; ++i) {
             void** ppLoArr = *reinterpret_cast<void***>(pDevice + 0x60);
             pfnCreateLowDeferredCtx(*reinterpret_cast<void**>(pDevice + 0x00), &ppLoArr[i], 0u, 0u);
             uint8_t* pDefCtx = GXDevice_AllocAndInitDeviceContext(*ppMainHeap, (*reinterpret_cast<void***>(pDevice + 0x60))[i], 0u, i);
@@ -2859,14 +2864,16 @@ bool GXDevice_CreateAndInitializeSingleton(uint8_t* pInitParams) {
             uint32_t threadCount;
             uint32_t stackSize;
             uint64_t userContext;
-        } poolDesc = { 6u, 0x20000u, *reinterpret_cast<uint64_t*>(pDevice + 0x178) };
+        } poolDesc = { totalWorkers, 0x20000u, *reinterpret_cast<uint64_t*>(pDevice + 0x178) };
         reinterpret_cast<void (*)(void*, const void*, const void*)>(GX_VMA(0x21b8140ULL))(
             pDevice + 0x278,
             &poolDesc,
             pDevice + 0x1f0);
     }
+    // Keep legacy debug slider / default max_workers cap at 6u; `GXWorkerTaskPool` selectively
+    // unlocks extra PC workers (6..totalWorkers-1) ONLY for verified safe `0x294a400` batches.
     *reinterpret_cast<uint32_t*>(pDevice + 0x2f0) = 6u;
-    reinterpret_cast<void (*)(uint32_t, uint32_t)>(GX_VMA(0x21b7050ULL))(6u, 0x200u);
+    reinterpret_cast<void (*)(uint32_t, uint32_t)>(GX_VMA(0x21b7050ULL))(totalWorkers, 0x200u);
 
     {
         uint8_t*  pWorkerCoreBools = reinterpret_cast<uint8_t*>(GX_VMA(0x56a6bd8ULL));

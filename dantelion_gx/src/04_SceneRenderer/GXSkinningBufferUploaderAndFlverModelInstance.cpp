@@ -15,8 +15,186 @@
 #include <immintrin.h>
 
 #include "gx_motion_activity.h"
+#include "gx_adhoc_opt.h"
 
 namespace Bloodborne::SceneRenderer {
+
+namespace {
+
+#if defined(__AVX2__) && defined(__FMA__)
+// 2-bones-per-iteration AVX2+FMA 3x4 affine bone * inv_bind multiply (0 %zmm).
+inline void SkinMulBoneInvBind_AVX2(
+    float* dst_base,
+    const float* src_base,
+    const float* inv_bind_base,
+    int64_t bone_count) noexcept
+{
+    const __m256 c_0001_256 = _mm256_setr_ps(
+        0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    int64_t b = 0;
+    for (; b + 1 < bone_count; b += 2) {
+        const float* ibA = inv_bind_base + b * 12;
+        const float* ibB = ibA + 12;
+        const float* sA  = src_base + b * 12;
+        const float* sB  = sA + 12;
+        float* dA        = dst_base + b * 12;
+        float* dB        = dA + 12;
+
+        const __m256 ib0 = _mm256_insertf128_ps(
+            _mm256_castps128_ps256(_mm_loadu_ps(ibA + 0)), _mm_loadu_ps(ibB + 0), 1);
+        const __m256 ib1 = _mm256_insertf128_ps(
+            _mm256_castps128_ps256(_mm_loadu_ps(ibA + 4)), _mm_loadu_ps(ibB + 4), 1);
+        const __m256 ib2 = _mm256_insertf128_ps(
+            _mm256_castps128_ps256(_mm_loadu_ps(ibA + 8)), _mm_loadu_ps(ibB + 8), 1);
+
+        for (int r = 0; r < 3; ++r) {
+            const __m256 row = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_loadu_ps(sA + r * 4)), _mm_loadu_ps(sB + r * 4), 1);
+            const __m256 x = _mm256_permute_ps(row, 0x00);
+            const __m256 y = _mm256_permute_ps(row, 0x55);
+            const __m256 z = _mm256_permute_ps(row, 0xAA);
+            const __m256 w = _mm256_permute_ps(row, 0xFF);
+            __m256 res = _mm256_mul_ps(w, c_0001_256);
+            res = _mm256_fmadd_ps(z, ib2, res);
+            res = _mm256_fmadd_ps(y, ib1, res);
+            res = _mm256_fmadd_ps(x, ib0, res);
+            _mm_storeu_ps(dA + r * 4, _mm256_castps256_ps128(res));
+            _mm_storeu_ps(dB + r * 4, _mm256_extractf128_ps(res, 1));
+        }
+    }
+    if (b < bone_count) {
+        const __m128 c_0001 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        const float* ib = inv_bind_base + b * 12;
+        const float* sm = src_base + b * 12;
+        float* dm       = dst_base + b * 12;
+        const __m128 ib0 = _mm_loadu_ps(ib + 0);
+        const __m128 ib1 = _mm_loadu_ps(ib + 4);
+        const __m128 ib2 = _mm_loadu_ps(ib + 8);
+        for (int r = 0; r < 3; ++r) {
+            const __m128 row = _mm_loadu_ps(sm + r * 4);
+            const __m128 x = _mm_permute_ps(row, 0x00);
+            const __m128 y = _mm_permute_ps(row, 0x55);
+            const __m128 z = _mm_permute_ps(row, 0xAA);
+            const __m128 w = _mm_permute_ps(row, 0xFF);
+            __m128 res = _mm_mul_ps(w, c_0001);
+            res = _mm_fmadd_ps(z, ib2, res);
+            res = _mm_fmadd_ps(y, ib1, res);
+            res = _mm_fmadd_ps(x, ib0, res);
+            _mm_storeu_ps(dm + r * 4, res);
+        }
+    }
+}
+
+// Fast FMA 3x4 affine velocity-delta pass: dst[i] = cur[i] * inv(prev[i]).
+// Exploits exact stationary-bone identity skip and 3x3 cross-product affine inverse.
+inline float SkinComputeVelocityDelta_AVX2(
+    float* dst_base,
+    const float* cur_base,
+    const float* prv_base,
+    int64_t bone_count,
+    uint64_t& out_ident_skips) noexcept
+{
+    const __m128 c_0001   = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+    const __m128 id0      = _mm_setr_ps(1.0f, 0.0f, 0.0f, 0.0f);
+    const __m128 id1      = _mm_setr_ps(0.0f, 1.0f, 0.0f, 0.0f);
+    const __m128 id2      = _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f);
+    const __m128 abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+    const __m128 sign_all = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0x80000000u)));
+    const __m128 mask_xyz = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+    const __m128 ones     = _mm_set1_ps(1.0f);
+    __m128 max_bone_diff  = _mm_setzero_ps();
+    uint64_t ident_skips  = 0ULL;
+
+    auto cross3 = [](const __m128 a, const __m128 b) noexcept -> __m128 {
+        const __m128 a_yzx = _mm_permute_ps(a, 0xC9);
+        const __m128 b_zxy = _mm_permute_ps(b, 0xD2);
+        const __m128 a_zxy = _mm_permute_ps(a, 0xD2);
+        const __m128 b_yzx = _mm_permute_ps(b, 0xC9);
+        return _mm_fmsub_ps(a_yzx, b_zxy, _mm_mul_ps(a_zxy, b_yzx));
+    };
+
+    for (int64_t i = 0; i < bone_count; ++i) {
+        const float* cp = cur_base + i * 12;
+        const float* pp = prv_base + i * 12;
+        float* dp       = dst_base + i * 12;
+
+        const __m128 c0 = _mm_loadu_ps(cp + 0);
+        const __m128 c1 = _mm_loadu_ps(cp + 4);
+        const __m128 c2 = _mm_loadu_ps(cp + 8);
+        const __m128 r0 = _mm_loadu_ps(pp + 0);
+        const __m128 r1 = _mm_loadu_ps(pp + 4);
+        const __m128 r2 = _mm_loadu_ps(pp + 8);
+
+        __m128 u0 = cross3(r1, r2);
+        __m128 d  = _mm_and_ps(_mm_mul_ps(r0, u0), mask_xyz);
+        d = _mm_add_ps(d, _mm_movehdup_ps(d));
+        d = _mm_add_ps(d, _mm_permute_ps(d, 0x4E));
+        const __m128 det_vec = _mm_permute_ps(d, 0x00);
+
+        const __m128 eq = _mm_and_ps(
+            _mm_cmpeq_ps(c0, r0),
+            _mm_and_ps(_mm_cmpeq_ps(c1, r1), _mm_cmpeq_ps(c2, r2)));
+        if (_mm_movemask_ps(eq) == 0xF) {
+            const float det_s = _mm_cvtss_f32(det_vec);
+            if (det_s != 0.0f && (det_s * 0.0f == 0.0f)) {
+                _mm_storeu_ps(dp + 0, id0);
+                _mm_storeu_ps(dp + 4, id1);
+                _mm_storeu_ps(dp + 8, id2);
+                ++ident_skips;
+                continue;
+            }
+        }
+
+        max_bone_diff = _mm_max_ps(
+            max_bone_diff,
+            _mm_max_ps(
+                _mm_and_ps(_mm_sub_ps(c0, r0), abs_mask),
+                _mm_max_ps(
+                    _mm_and_ps(_mm_sub_ps(c1, r1), abs_mask),
+                    _mm_and_ps(_mm_sub_ps(c2, r2), abs_mask))));
+
+        __m128 u1 = cross3(r2, r0);
+        __m128 u2 = cross3(r0, r1);
+        const __m128 inv_det = _mm_div_ps(ones, det_vec);
+        u0 = _mm_mul_ps(u0, inv_det);
+        u1 = _mm_mul_ps(u1, inv_det);
+        u2 = _mm_mul_ps(u2, inv_det);
+
+        const __m128 t0 = _mm_permute_ps(r0, 0xFF);
+        const __m128 t1 = _mm_permute_ps(r1, 0xFF);
+        const __m128 t2 = _mm_permute_ps(r2, 0xFF);
+        __m128 u3 = _mm_xor_ps(
+            _mm_fmadd_ps(u0, t0, _mm_fmadd_ps(u1, t1, _mm_mul_ps(u2, t2))),
+            sign_all);
+        _MM_TRANSPOSE4_PS(u0, u1, u2, u3);
+
+        auto mul_row = [&](const __m128 row) noexcept -> __m128 {
+            const __m128 x = _mm_permute_ps(row, 0x00);
+            const __m128 y = _mm_permute_ps(row, 0x55);
+            const __m128 z = _mm_permute_ps(row, 0xAA);
+            const __m128 w = _mm_permute_ps(row, 0xFF);
+            __m128 res = _mm_mul_ps(w, c_0001);
+            res = _mm_fmadd_ps(z, u2, res);
+            res = _mm_fmadd_ps(y, u1, res);
+            res = _mm_fmadd_ps(x, u0, res);
+            return res;
+        };
+
+        _mm_storeu_ps(dp + 0, mul_row(c0));
+        _mm_storeu_ps(dp + 4, mul_row(c1));
+        _mm_storeu_ps(dp + 8, mul_row(c2));
+    }
+
+    out_ident_skips = ident_skips;
+    alignas(16) float diff_lanes[4];
+    _mm_store_ps(diff_lanes, max_bone_diff);
+    const float m01 = (diff_lanes[0] > diff_lanes[1]) ? diff_lanes[0] : diff_lanes[1];
+    const float m23 = (diff_lanes[2] > diff_lanes[3]) ? diff_lanes[2] : diff_lanes[3];
+    return (m01 > m23) ? m01 : m23;
+}
+#endif
+
+} // namespace
 
 // ----------------------------------------------------------------------------
 // External Engine Entry Points & Runtime Globals
@@ -372,6 +550,19 @@ void sub_21c8c50(void* self, const float* bone_matrices,
             if (*reinterpret_cast<int32_t*>(cur_model + 0x1ec) != 0) {
                 if (prev_bone_matrices != nullptr) {
                     if (bone_count > 0) {
+#if defined(__AVX2__) && defined(__FMA__)
+                        if (gx_adhoc_opt::Enabled()) [[likely]] {
+                            uint64_t ident_skips = 0ULL;
+                            const float max_delta = SkinComputeVelocityDelta_AVX2(
+                                static_cast<float*>(temp_buf), bone_matrices, prev_bone_matrices,
+                                bone_count, ident_skips);
+                            gx_adhoc_opt::AddSkinAvx2Bones(static_cast<uint64_t>(bone_count), ident_skips);
+                            if (max_delta > gx_direct_vk::ObjectVelocityBoneDeltaThreshold()) {
+                                gx_direct_vk::NoteActiveObjectVelocity();
+                            }
+                        } else
+#endif
+                        {
                         auto* dst_ptr = static_cast<float*>(temp_buf) + 8;
                         const float* cur_ptr = bone_matrices + 8;
                         const float* prv_ptr = prev_bone_matrices + 8;
@@ -528,6 +719,7 @@ void sub_21c8c50(void* self, const float* bone_matrices,
                         if (max_delta > gx_direct_vk::ObjectVelocityBoneDeltaThreshold()) {
                             gx_direct_vk::NoteActiveObjectVelocity();
                         }
+                        }
                     }
 
                     int64_t r_idx = *reinterpret_cast<int32_t*>(s + 0x98);
@@ -535,8 +727,16 @@ void sub_21c8c50(void* self, const float* bone_matrices,
                     sub_2168a20(cmd_ctx, cmd_ctx + 0xb730, cb_vel, 0, 0, temp_buf, 0, 0);
 
                     if (bone_count > 0) {
-                        const __m128 c_0001 = _mm_load_ps(kSimd0001_4920ca0);
                         const float* const inv_bind_base = *reinterpret_cast<const float* const*>(model + 0x1f0);
+#if defined(__AVX2__) && defined(__FMA__)
+                        if (gx_adhoc_opt::Enabled()) [[likely]] {
+                            SkinMulBoneInvBind_AVX2(
+                                static_cast<float*>(temp_buf), prev_bone_matrices, inv_bind_base, bone_count);
+                            gx_adhoc_opt::AddSkinAvx2Bones(static_cast<uint64_t>(bone_count), 0ULL);
+                        } else
+#endif
+                        {
+                        const __m128 c_0001 = _mm_load_ps(kSimd0001_4920ca0);
                         for (int64_t b = 0; b < bone_count; ++b) {
                             const float* inv_bind = inv_bind_base + b * 12;
                             const float* src_m = prev_bone_matrices + b * 12;
@@ -557,6 +757,7 @@ void sub_21c8c50(void* self, const float* bone_matrices,
                                 res = _mm_add_ps(_mm_mul_ps(w, c_0001), res);
                                 _mm_storeu_ps(dst_m + r * 4, res);
                             }
+                        }
                         }
                     }
 
@@ -579,8 +780,16 @@ void sub_21c8c50(void* self, const float* bone_matrices,
                     sub_2168a20(cmd_ctx, cmd_ctx + 0xb730, cb_prv, 0, 0, temp_buf, 0, 0);
 
                     if (bone_count > 0) {
-                        const __m128 c_0001 = _mm_load_ps(kSimd0001_4920ca0);
                         const float* const inv_bind_base = *reinterpret_cast<const float* const*>(model + 0x1f0);
+#if defined(__AVX2__) && defined(__FMA__)
+                        if (gx_adhoc_opt::Enabled()) [[likely]] {
+                            SkinMulBoneInvBind_AVX2(
+                                static_cast<float*>(temp_buf), bone_matrices, inv_bind_base, bone_count);
+                            gx_adhoc_opt::AddSkinAvx2Bones(static_cast<uint64_t>(bone_count), 0ULL);
+                        } else
+#endif
+                        {
+                        const __m128 c_0001 = _mm_load_ps(kSimd0001_4920ca0);
                         for (int64_t b = 0; b < bone_count; ++b) {
                             const float* inv_bind = inv_bind_base + b * 12;
                             const float* src_m = bone_matrices + b * 12;
@@ -601,6 +810,7 @@ void sub_21c8c50(void* self, const float* bone_matrices,
                                 res = _mm_add_ps(_mm_mul_ps(w, c_0001), res);
                                 _mm_storeu_ps(dst_m + r * 4, res);
                             }
+                        }
                         }
                     }
                     r_idx = *reinterpret_cast<int32_t*>(s + 0x98);
@@ -639,9 +849,18 @@ void sub_21c8c50(void* self, const float* bone_matrices,
         auto* cur_model2 = *reinterpret_cast<uint8_t**>(s + 0xb0);
         if (*reinterpret_cast<int32_t*>(cur_model2 + 0x1ec) != 0) {
             if (bone_count > 0) {
+                const float* const inv_bind_base = *reinterpret_cast<const float* const*>(model + 0x1f0);
+#if defined(__AVX2__) && defined(__FMA__)
+                if (gx_adhoc_opt::Enabled()) [[likely]] {
+                    SkinMulBoneInvBind_AVX2(
+                        static_cast<float*>(temp_buf), bone_matrices, inv_bind_base, bone_count);
+                    gx_adhoc_opt::AddSkinAvx2Bones(static_cast<uint64_t>(bone_count), 0ULL);
+                } else
+#endif
+                {
                 const __m128 c_0001 = _mm_load_ps(kSimd0001_4920ca0);
                 for (int64_t b = 0; b < bone_count; ++b) {
-                    const auto* inv_bind = *reinterpret_cast<const float* const*>(model + 0x1f0) + b * 12;
+                    const auto* inv_bind = inv_bind_base + b * 12;
                     const float* src_m = bone_matrices + b * 12;
                     float* dst_m = static_cast<float*>(temp_buf) + b * 12;
 
@@ -660,6 +879,7 @@ void sub_21c8c50(void* self, const float* bone_matrices,
                         res = _mm_add_ps(_mm_mul_ps(w, c_0001), res);
                         _mm_storeu_ps(dst_m + r * 4, res);
                     }
+                }
                 }
             }
         } else {

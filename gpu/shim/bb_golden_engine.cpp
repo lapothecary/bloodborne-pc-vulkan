@@ -334,6 +334,10 @@ extern "C" int GX_SYSV_ABI bb_direct_vk_true_black_enabled() noexcept {
     return BbSettings::Get().true_black_hdr.load(std::memory_order_relaxed) ? 1 : 0;
 }
 
+extern "C" std::uint32_t GX_SYSV_ABI bb_direct_vk_host_cpu_threads() noexcept {
+    return static_cast<std::uint32_t>(std::thread::hardware_concurrency());
+}
+
 std::uint32_t GX_SYSV_ABI bb_direct_vk_gx_command_heap_bytes() noexcept {
     static const std::uint32_t kHeapBytes = []() noexcept -> std::uint32_t {
         if (const char* env_kb = std::getenv("BB_GX_COMMAND_HEAP_KB"); env_kb && env_kb[0] != '\0') {

@@ -2902,7 +2902,7 @@ inline bool TryDirectTimestampQuery(void* dcb_raw,
 // Reads Orbis `GXWorkerThreadContext*` from guest TLS slot `0x53e4658` (`+0xa0` = `worker_id`:
 // `0` = master render thread, `1..5` = `GXWorker:1..5`, `7` = fallback/other) with `+0 B` host
 // static `PT_TLS` overhead.
-inline constexpr uint32_t kMaxMtDirectWorkers = 8u;
+inline constexpr uint32_t kMaxMtDirectWorkers = 16u;
 
 inline uint32_t CurrentGxWorkerId() noexcept {
     if (__builtin_expect(g_eboot_live_slide == 0ULL, 0)) {
@@ -2910,11 +2910,11 @@ inline uint32_t CurrentGxWorkerId() noexcept {
     }
     const void* ctx = *reinterpret_cast<void* const*>(gx_guest_tls_slot(0x53e4658ULL));
     if (!ctx) {
-        return 7u;
+        return 15u;
     }
     const uint32_t wid =
         *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(ctx) + 0xa0u);
-    return wid < kMaxMtDirectWorkers ? wid : 7u;
+    return wid < kMaxMtDirectWorkers ? wid : 15u;
 }
 
 inline int MtDirectVkMode() noexcept {
