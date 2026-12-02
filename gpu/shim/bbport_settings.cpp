@@ -363,10 +363,15 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.native_postfx = i != 0;
         v.native_postfx_tuning_chosen = true;
     } else if (key == "native_postfx_tuning") {
-        float bi = 0.25f, bt = 2.50f, mb = 1.00f, df = 1.00f;
+        float bi = 1.00f, bt = 1.00f, mb = 1.00f, df = 1.00f;
         if (std::sscanf(value.c_str(), "%f,%f,%f,%f", &bi, &bt, &mb, &df) == 4) {
-            v.native_bloom_intensity = Clamp(bi, 0.0f, 0.40f);
-            v.native_bloom_threshold = Clamp(bt, 0.50f, 5.00f);
+            // Migrate legacy pre-tonemap v1.2.5 default pair (0.250, 2.50) to exact 1.00x parity.
+            if (std::abs(bi - 0.25f) < 0.005f && std::abs(bt - 2.50f) < 0.02f) {
+                bi = 1.00f;
+                bt = 1.00f;
+            }
+            v.native_bloom_intensity = Clamp(bi, 0.0f, 2.00f);
+            v.native_bloom_threshold = Clamp(bt, 0.25f, 4.00f);
             v.native_mb_obj_boost = Clamp(mb, 0.25f, 4.00f);
             v.native_dof_strength = Clamp(df, 0.25f, 3.00f);
             v.native_postfx_tuning_chosen = true;

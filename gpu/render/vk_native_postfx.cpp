@@ -107,8 +107,11 @@ struct BloomUpPush {
     float radius_y;
     float up_weight;
     float cur_weight;
+    float lds_w0;
+    float lds_w1;
+    float lds_w2;
 };
-static_assert(sizeof(BloomUpPush) == 24);
+static_assert(sizeof(BloomUpPush) == 36);
 
 struct MbVelUbo {
     float clip_to_prev[16];
@@ -207,6 +210,26 @@ constexpr float kLogLumRange = kMaxLogLum - kMinLogLum;
 
 constexpr VkDeviceSize kHistBufBytes = 256u * sizeof(u32);
 constexpr VkDeviceSize kExpStateBufBytes = 64u;
+
+// Exact 14-entry Yebis2 GlareShape preset Bloom scale table (fGlareLuminance * fBloomLuminance)
+// extracted from eboot.bin 0xc6df70..0xc6e700 (applied at 0xc01340..0xc0134e for shapes 0..13;
+// shape 14 = Custom is applied upstream via GPARAM customGlareLum * customBloomLum).
+constexpr std::array<float, 14> kYebisGlareShapeBloomScale = {
+    0.00f, // 0: Disable
+    1.00f, // 1: Bloom (1.00 * 1.00)
+    1.00f, // 2: Lens Flare (1.00 * 1.00)
+    1.00f, // 3: Standard (1.00 * 1.00)
+    1.44f, // 4: Cheap Lens Camera (1.20 * 1.20)
+    1.00f, // 5: Afterimage (1.00 * 1.00)
+    1.50f, // 6: Cross Screen Filter (1.00 * 1.50)
+    1.50f, // 7: Spectral Cross Filter (1.00 * 1.50)
+    1.50f, // 8: Snow Cross Filter (1.00 * 1.50)
+    1.50f, // 9: Spectral Snow Cross (1.00 * 1.50)
+    1.50f, // 10: Sunny Cross Filter (1.00 * 1.50)
+    1.50f, // 11: Spectral Sunny Cross (1.00 * 1.50)
+    1.50f, // 12: Horizontal Streak (1.00 * 1.50)
+    1.50f, // 13: Vertical Streak (1.00 * 1.50)
+};
 
 // Exact 21-entry Yebis2 Sensitometric S-Curve contrast lookup table extracted from eboot.bin
 // (file offset 0x2be3fa0, sampled at 0xc31e07..0xc31e94 for c832 / c833 in ps_5e67d866.frag).
@@ -429,7 +452,10 @@ bool NativePostFx::EnsureInit() {
     const vk::Device device = instance.GetDevice();
     const VmaAllocator allocator = instance.GetAllocator();
 
-    // 1. Linear clamp-to-edge sampler shared across histogram, scene, and 3D LUT.
+    // 1. Linear clamp-to-edge sampler shared across histogram, scene, and 3D LUT,
+    //    plus linear clamp-to-transparent-black sampler for the Bloom pyramid (exact PS4 Yebis2
+    //    EGPUSSF_ADDRESS_BORDERBLACK = 0 verified from boot.bin 0xc70e54, 0xbfa4f6, 0xbfab20,
+    //    0xbfd075 & 0xc0128e — prevents bright sky/lights at screen edges from mirroring out).
     linear_sampler = Check<"create native postfx sampler">(device.createSamplerUnique({
         .magFilter = vk::Filter::eLinear,
         .minFilter = vk::Filter::eLinear,
@@ -438,6 +464,16 @@ bool NativePostFx::EnsureInit() {
         .addressModeV = vk::SamplerAddressMode::eClampToEdge,
         .addressModeW = vk::SamplerAddressMode::eClampToEdge,
         .maxLod = 0.0f,
+    }));
+    bloom_border_sampler = Check<"create native postfx bloom border sampler">(device.createSamplerUnique({
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eNearest,
+        .addressModeU = vk::SamplerAddressMode::eClampToBorder,
+        .addressModeV = vk::SamplerAddressMode::eClampToBorder,
+        .addressModeW = vk::SamplerAddressMode::eClampToBorder,
+        .maxLod = 0.0f,
+        .borderColor = vk::BorderColor::eFloatTransparentBlack,
     }));
 
     // 2. 1x1x1 dummy 3D image for binding 1 when a scene has no active 3D LUT.
@@ -1238,10 +1274,10 @@ bool NativePostFx::EnsureInit() {
 }
 
 bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
-    // Half-res base (1280x720 @ 1440p, 6 mips down to 1/64 screen) on standard GPUs so every
-    // Jimenez 13-tap downsample step is an exact overlapping 2x pass, eliminating 4x4 blocky
-    // halo staircases along high-contrast silhouettes (e.g. Hunter hat against the Moon) while
-    // running asynchronously behind MotionBlur+DoF. Low-VRAM GPUs keep quarter-res (5 mips).
+    // Half-res base (1280x720 @ 1440p, 8 mips down to 1/256 screen = 10x5) on standard GPUs so
+    // every Jimenez 13-tap downsample step is an exact overlapping 2x pass while covering all 7
+    // distinct PS4 Yebis2 glare scales (1/4..1/256 for GlareNumLevels = 8) on Async Compute.
+    // Low-VRAM GPUs keep quarter-res (7 mips = 1/4..1/256 @ 1080p/1440p).
     static const bool s_allow_half_res = []() {
         const char* env = std::getenv("BB_BLOOM_HALF_RES");
         return !(env && env[0] == '0' && env[1] == '\0');
@@ -1250,9 +1286,16 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
     const u32 div = use_half_res ? 2u : ((hdr_w > 1280u || hdr_h > 720u) ? 4u : 2u);
     const u32 base_w = std::max(hdr_w / div, 16u);
     const u32 base_h = std::max(hdr_h / div, 16u);
-    const u32 target_mips = (div == 2u && (hdr_w > 1280u || hdr_h > 720u)) ? 6u : 5u;
+    u32 max_valid_mips = 1u;
+    for (u32 dim = std::max(base_w, base_h); dim > 1u; dim >>= 1u) {
+        ++max_valid_mips;
+    }
+    const u32 desired_mips =
+        (div == 2u) ? ((hdr_w > 1280u || hdr_h > 720u) ? 8u : 7u)
+                    : ((hdr_w > 1280u || hdr_h > 720u) ? 7u : 6u);
+    const u32 target_mips = std::clamp(desired_mips, 2u, std::min(max_valid_mips, kMaxBloomMips));
     if (bloom_pyramid && bloom_base_w == base_w && bloom_base_h == base_h &&
-        bloom_mip_count == target_mips) {
+        bloom_mip_count == target_mips && bloom_half_res == (div == 2u)) {
         return true;
     }
 
@@ -1302,6 +1345,7 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
     bloom_base_w = base_w;
     bloom_base_h = base_h;
     bloom_mip_count = target_mips;
+    bloom_half_res = (div == 2u);
     return true;
 }
 
@@ -2956,6 +3000,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     gpu_state_cleared = true;
 
     const vk::Sampler samp = *linear_sampler;
+    const vk::Sampler bloom_samp = *bloom_border_sampler;
     const vk::Image dummy_img = vk::Image(dummy_lut3d);
     const vk::Image dummy_blk_img = vk::Image(dummy_black_2d);
     const vk::Buffer h_buf = hist_buf;
@@ -3139,7 +3184,16 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const vk::ImageView bloom_final_view =
         bloom_on ? *bloom_mip_views[0] : *dummy_black_2d_view;
     const vk::Image bloom_img = bloom_on ? vk::Image(bloom_pyramid) : vk::Image{};
-    const u32 b_mips = bloom_on ? std::clamp(bloom_mip_count, 2u, kMaxBloomMips) : 0u;
+    const u32 gparam_bloom_levels =
+        (args.bloom_reserved > 0u && args.bloom_reserved <= 8u) ? args.bloom_reserved : 8u;
+    // PS4 Yebis2 (eboot.bin 0xbfa2f9..0xbfa386 & 0xc00ad5): m_nNumSubLevels = 2 keeps levels 0 & 1
+    // at 1/4-res, so N glare levels span max(N - 1, 1) distinct resolution scales (1/4..1/256 for
+    // N = 8; 1/4..1/16 for N = 4). Half-Res adds mip 0 (1/2-res) for smooth reconstruction.
+    const u32 yebis_scales = (gparam_bloom_levels > 1u) ? (gparam_bloom_levels - 1u) : 1u;
+    const u32 level_cap_mips =
+        std::clamp(yebis_scales + (bloom_half_res ? 1u : 0u), 2u, kMaxBloomMips);
+    const u32 b_mips =
+        bloom_on ? std::clamp(std::min(bloom_mip_count, level_cap_mips), 2u, kMaxBloomMips) : 0u;
     std::array<vk::ImageView, kMaxBloomMips> b_views{};
     std::array<vk::Extent2D, kMaxBloomMips> b_extents{};
     if (bloom_on) {
@@ -3149,10 +3203,13 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         }
     }
 
+    // Exact PS4 Yebis2 GlareThreshold (eboot.bin 0xbff7d6..0xc28362): most Bloodborne night/indoor
+    // maps (Hemwick, Central Yharnam Night, Cathedral Ward, Woods, Chalice, DLC) use 0.05..0.10,
+    // so never clamp with an artificial 0.20 floor!
     const float bloom_thr_mult =
-        std::clamp(settings.native_bloom_threshold.load(std::memory_order_relaxed), 0.50f, 5.00f);
-    const float bloom_thr = std::clamp(args.bloom_threshold * bloom_thr_mult, 0.20f, 4.00f);
-    const float bloom_knee = std::max(bloom_thr * 0.30f, 0.08f);
+        std::clamp(settings.native_bloom_threshold.load(std::memory_order_relaxed), 0.25f, 4.00f);
+    const float bloom_thr = std::clamp(args.bloom_threshold * bloom_thr_mult, 0.0f, 8.00f);
+    const float bloom_knee = 0.0f;
     const float bloom_luma_gam =
         (args.bloom_luma_gamma > 0.1f && args.bloom_luma_gamma < 10.0f) ? args.bloom_luma_gamma
                                                                         : 1.0f;
@@ -3162,13 +3219,45 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const float bloom_disp =
         std::clamp(args.bloom_dispersion > 0.05f ? args.bloom_dispersion : 1.0f, 0.25f, 2.5f);
     const float bloom_disp_pow = std::pow(bloom_disp, 0.25f);
-    const float bloom_up_w = 0.52f * bloom_disp_pow;
-    const float bloom_cur_w = 0.58f;
-    // On the final upsample step (mip 1 -> mip 0), favor the multi-scale tent pyramid over raw
-    // unblurred mip 0 (20% vs 86%) so silhouettes against the Moon/fires have a silky optical halo
-    // rather than sharp unblurred mip-0 texel steps, while keeping total DC bloom energy matched.
-    const float bloom_up_w_mip0 = 0.86f * bloom_disp_pow;
-    const float bloom_cur_w_mip0 = 0.20f;
+    // Exact PS4 Yebis2 equal-octave weights (eboot.bin 0xc0078d, 0xc00ad5 & 0xc014ce..0xc01667):
+    //   - Float HDR sets decay = 1.0 across all octaves (eliminates coarsest-mip haze spike).
+    //   - m_nNumSubLevels = 2 keeps BOTH levels 0 & 1 at 1/4-res (weight 2.0 on q0_mip) and 1
+    //     level per coarser octave 1/8..1/256 (weight 1.0 each), so total DC == N for all N >= 2
+    //     and every octave carries its exact 0.035 * GlareLuminance share without excess wide bleed.
+    //   - Half-Res mip 0 (1/2-res) uses cur_weight = 0.0 (pure smooth 13-tap circular Gaussian
+    //     reconstruction from mip 1..N + tight fire_a for Heat Haze), skipping LDS blur on 75%
+    //     of upsample pixels while matching Yebis2's exact 1/4-res top-octave radius.
+    std::array<float, kMaxBloomMips> bloom_up_w_arr{};
+    std::array<float, kMaxBloomMips> bloom_cur_w_arr{};
+    float bloom_pyramid_dc = 1.0f;
+    if (bloom_on && b_mips >= 2u) {
+        const int q0_mip = bloom_half_res ? 1 : 0;
+        for (int mip = int(b_mips) - 2; mip >= 0; --mip) {
+            float uw = 1.0f * bloom_disp_pow;
+            float cw = 1.0f;
+            if (mip < q0_mip) {
+                uw = 1.0f;
+                cw = 0.0f;
+            } else if (mip == q0_mip && gparam_bloom_levels >= 2u) {
+                cw = 2.0f;
+            }
+            bloom_up_w_arr[u32(mip)] = uw;
+            bloom_cur_w_arr[u32(mip)] = cw;
+            bloom_pyramid_dc = cw + uw * bloom_pyramid_dc;
+        }
+    }
+    // Linearly track GPARAM GaussianRadiusScale (eboot.bin 0xc009c0..0xc00f00 & 0xc461eb):
+    // Maps like Hemwick Night (m22_00_0001) set GaussianRadiusScale = 0.5 for crisp local halos
+    // (L0 ~ 4 px @ 1080p), standard maps use 1.0 (L0 ~ 7 px), and dreamy maps use 2.0 (~9-10 px).
+    const float bloom_lds_sigma = std::clamp(0.95f * bloom_rad_scale, 0.45f, 1.45f);
+    const float inv_2sig2 = 0.5f / (bloom_lds_sigma * bloom_lds_sigma);
+    const float k_lds_1 = std::exp(-1.0f * inv_2sig2);
+    const float k_lds_2 = std::exp(-4.0f * inv_2sig2);
+    const float inv_lds_sum = 1.0f / (1.0f + 2.0f * k_lds_1 + 2.0f * k_lds_2);
+    const float bloom_lds_w0 = 1.0f * inv_lds_sum;
+    const float bloom_lds_w1 = k_lds_1 * inv_lds_sum;
+    const float bloom_lds_w2 = k_lds_2 * inv_lds_sum;
+    const float bloom_up_rad_scale = std::clamp(0.85f * bloom_rad_scale, 0.42f, 1.45f);
     const bool use_opaque_diff =
         heat_haze_on && opaque_hdr_valid && opaque_hdr_view &&
         (opaque_hdr_src_vk == hdr_image.GetImage());
@@ -3273,11 +3362,11 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 }
             }
 
-            // Pass 2b (Compute): 5-level FP16 Dual-Kawase / Jimenez Bloom Pyramid (down + up),
-            // with Phase 3 Step 3.1 Fused Auto-Exposure Histogram in mip 0 & batched mip transitions.
+            // Pass 2b (Compute): FP16 True-Gaussian 8-mip Bloom Pyramid (down + up) with
+            // EGPUSSF_ADDRESS_BORDERBLACK border padding and fused Auto-Exposure Histogram in mip 0.
             if (bloom_on) {
                 const vk::DescriptorImageInfo samp_info{
-                    .sampler = samp,
+                    .sampler = bloom_samp,
                     .imageView = VK_NULL_HANDLE,
                     .imageLayout = vk::ImageLayout::eUndefined,
                 };
@@ -3469,15 +3558,20 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                     }};
                     const float lower_inv_h =
                         1.0f / float(std::max(b_extents[umip + 1u].height, 1u));
-                    const float rad_y = lower_inv_h * 0.85f * bloom_rad_scale;
+                    // 13-tap concentric circular Gaussian scaled linearly by GPARAM
+                    // GaussianRadiusScale (0.5 -> 0.42, 1.0 -> 0.85, 2.0 -> 1.45; 0 ripples).
+                    const float rad_y = lower_inv_h * bloom_up_rad_scale;
                     const float rad_x = rad_y / aspect;
                     const BloomUpPush bu_pc{
                         .dst_w = dst_ext.width,
                         .dst_h = dst_ext.height,
                         .radius_x = rad_x,
                         .radius_y = rad_y,
-                        .up_weight = (umip == 0u) ? bloom_up_w_mip0 : bloom_up_w,
-                        .cur_weight = (umip == 0u) ? bloom_cur_w_mip0 : bloom_cur_w,
+                        .up_weight = bloom_up_w_arr[umip],
+                        .cur_weight = bloom_cur_w_arr[umip],
+                        .lds_w0 = bloom_lds_w0,
+                        .lds_w1 = bloom_lds_w1,
+                        .lds_w2 = bloom_lds_w2,
                     };
                     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, bu_layout, 0,
                                                 bu_writes);
@@ -4030,10 +4124,22 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     float c833 = 0.0f;
     ComputeYebisSensitometricParams(args.filmic_contrast, c832, c833);
 
+    // Exact PS4 Yebis2 Bloom composite weight (eboot.bin 0xc0132f..0xc01667, 0xbfa2f9 & 0xc6df70):
+    //   total_dc_gain = 0.035 * GlareLuminance * GlareShapeScale * GlareNumLevels
+    // Dividing by `bloom_pyramid_dc` makes total Bloom energy 100% invariant to resolution and
+    // Half-Res vs Quarter-Res mip count, while `native_bloom_intensity = 1.00` = exact PS4 parity.
     const float bloom_int_scale =
-        std::clamp(settings.native_bloom_intensity.load(std::memory_order_relaxed), 0.0f, 0.40f);
+        std::clamp(settings.native_bloom_intensity.load(std::memory_order_relaxed), 0.0f, 2.00f);
+    const float shape_bloom_scale =
+        (args.glare_shape >= 0 && args.glare_shape < int(kYebisGlareShapeBloomScale.size()))
+            ? kYebisGlareShapeBloomScale[static_cast<size_t>(args.glare_shape)]
+            : 1.0f;
+    const float yebis_eff_levels = static_cast<float>(gparam_bloom_levels);
+    const float yebis_bloom_gain =
+        (0.035f * yebis_eff_levels * shape_bloom_scale) / std::max(bloom_pyramid_dc, 1e-3f);
     const float bloom_intensity =
-        bloom_on ? std::clamp(args.bloom_luminance * bloom_int_scale, 0.0f, 2.25f) : 0.0f;
+        bloom_on ? std::clamp(args.bloom_luminance * yebis_bloom_gain * bloom_int_scale, 0.0f, 8.0f)
+                 : 0.0f;
 
     TonemapUbo ubo{};
     ubo.tone_params[0] = manual_exp;

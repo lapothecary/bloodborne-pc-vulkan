@@ -539,28 +539,28 @@ void main() {
                                : u.tone_params.x;
     const vec3 hdr = max(vec3(scene_rgb) * (exposure * u.scene_vig.x * vig), vec3(0.0));
 
-    // 3b. Optical FP16 Bloom (C2 Cubic B-Spline upsample, added physically in linear HDR before
-    //     Yebis2 tonemapping so the filmic shadow toe preserves crisp dark silhouettes while fires
-    //     and the Moon bloom smoothly with zero blocky halo steps or milky post-tonemap haze).
-    vec3 bloom_hdr = vec3(0.0);
-    if (bloom_on && u.bloom_params.x > 1e-5) {
-        bloom_hdr = SampleBloomBicubic(uv) * u.bloom_params.x;
-    }
-    const vec3 hdr_bloomed = hdr + bloom_hdr;
-
     // 4. Exact Yebis2 Tone Mapping Curve.
     const uint tone_type = u.flags_misc.y;
     vec3 tm;
     if (tone_type == 0u) {
-        tm = clamp(hdr_bloomed, 0.0, 1.0);
+        tm = clamp(hdr, 0.0, 1.0);
     } else if (tone_type == 1u) {
-        tm = hdr_bloomed / (vec3(1.0) + hdr_bloomed);
+        tm = hdr / (vec3(1.0) + hdr);
     } else {
         const float tone_factor = max(u.tone_params.z, 1e-3);
         const float filmic_c = clamp(u.tone_params.w, 0.0, 1.0);
-        const vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(6.10351562e-05), hdr_bloomed));
+        const vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(6.10351562e-05), hdr));
         const vec3 tm_base = fma(vec3(-filmic_c), ex, vec3(1.0));
         tm = clamp((tm_base * tm_base) * (vec3(1.0) - ex), 0.0, 1.0);
+    }
+
+    // 4b. Exact PS4 Yebis2 Post-Tonemap Screen-Blend Bloom (ps_5e67d866.frag:62-63 /
+    //     ps_5c02eaf8.frag:79-80) with C2 Cubic B-Spline upsample (zero blocky halo steps).
+    vec3 bloom_raw = vec3(0.0);
+    if (bloom_on && u.bloom_params.x > 1e-5) {
+        bloom_raw = SampleBloomBicubic(uv) * (u.bloom_params.x * vig);
+        const vec3 blm = clamp(bloom_raw, 0.0, 1.0);
+        tm = clamp(fma(-tm, blm, tm + blm), 0.0, 1.0);
     }
 #ifdef BB_NATIVE_HDR_OUT
     const float tm_pre_cc_max = max(max(tm.r, tm.g), max(tm.b, 1e-4));
@@ -604,7 +604,7 @@ void main() {
 #ifdef BB_NATIVE_HDR_OUT
     frag_pre_hud2 = vec4(c_out, 1.0);
     const vec3 sdr_lin = DecodeSrgb(c);
-    const vec3 hdr_c1 = EvalUnclippedYebis(hdr_bloomed, tone_type);
+    const vec3 hdr_c1 = EvalUnclippedYebis(hdr + bloom_raw, tone_type);
     const float m_c1 = max(hdr_c1.r, max(hdr_c1.g, hdr_c1.b));
     const float x_a = u.hdr_params.x;
     vec3 hdr_lin709 = sdr_lin;

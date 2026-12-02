@@ -2064,20 +2064,20 @@ void Menu() {
         if (s.native_postfx.load(std::memory_order_relaxed)) {
             float bloom_int = s.native_bloom_intensity.load(std::memory_order_relaxed);
             if (ImGui::SliderFloat(
-                    BbSettings::MenuText("Bloom Intensity (GPARAM scale)",
-                                         "Сила Bloom (множитель GPARAM)"),
-                    &bloom_int, 0.00f, 0.40f, "%.3f")) {
-                s.native_bloom_intensity.store(std::clamp(bloom_int, 0.0f, 0.40f),
+                    BbSettings::MenuText("Bloom Intensity",
+                                         "Сила Bloom"),
+                    &bloom_int, 0.00f, 2.00f, "%.2fx")) {
+                s.native_bloom_intensity.store(std::clamp(bloom_int, 0.0f, 2.00f),
                                                std::memory_order_relaxed);
                 s.native_postfx_tuning_chosen = true;
                 MarkDirty();
             }
             float bloom_thr = s.native_bloom_threshold.load(std::memory_order_relaxed);
             if (ImGui::SliderFloat(
-                    BbSettings::MenuText("Bloom Threshold (GPARAM mult)",
-                                         "Порог Bloom (множитель GPARAM)"),
-                    &bloom_thr, 0.50f, 5.00f, "%.2f")) {
-                s.native_bloom_threshold.store(std::clamp(bloom_thr, 0.50f, 5.00f),
+                    BbSettings::MenuText("Bloom Threshold",
+                                         "Порог Bloom"),
+                    &bloom_thr, 0.25f, 4.00f, "%.2fx")) {
+                s.native_bloom_threshold.store(std::clamp(bloom_thr, 0.25f, 4.00f),
                                                std::memory_order_relaxed);
                 s.native_postfx_tuning_chosen = true;
                 MarkDirty();

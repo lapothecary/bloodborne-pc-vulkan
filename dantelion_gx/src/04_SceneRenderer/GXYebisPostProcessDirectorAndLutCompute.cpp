@@ -2201,7 +2201,9 @@ void sub_21d5f80(void* self, void* renderCmdCtx, void* filterParam) {
             postArgs.bloom_luma_gamma   = *reinterpret_cast<const float*>(param + 0x0fc);
             postArgs.bloom_dispersion   = bloomDisp;
             postArgs.glare_shape        = glareShape;
-            postArgs.bloom_reserved     = 0u;
+            const int32_t rawNativeBloomLevels = *reinterpret_cast<const int32_t*>(param + 0x0e4);
+            postArgs.bloom_reserved     = static_cast<uint32_t>(
+                (rawNativeBloomLevels > 0 && rawNativeBloomLevels <= 8) ? rawNativeBloomLevels : 8);
 
             // Step 3: Exact row-vector clip_to_prev_clip = inv(curVP) * prevVP for Camera Motion Blur.
             static bool s_hasPrevVp = false;
@@ -2596,9 +2598,9 @@ void sub_21d5f80(void* self, void* renderCmdCtx, void* filterParam) {
             sub_bb2850(ppfxCtx, glareShape);
         }
 
-        const int32_t rawBloomLevels = *reinterpret_cast<const int32_t*>(param + 0x0e4);
-        const int32_t bloomLevels = (rawBloomLevels <= 0 || rawBloomLevels > 3) ? 3 : rawBloomLevels;
-        sub_bb40e0(ppfxCtx, bloomLevels);
+        // Exact PS4 eboot.bin 0x21d745b: pass param+0x0e4 (GlareNumLevels) directly to sub_bb40e0
+        // (Yebis2 internally clamps to [1, m_nMaxBloomLevels] at 0xbf9030).
+        sub_bb40e0(ppfxCtx, *reinterpret_cast<const int32_t*>(param + 0x0e4));
         sub_bb3c10(ppfxCtx, *reinterpret_cast<const float*>(param + 0x0e8));
         sub_bb4130(ppfxCtx, *reinterpret_cast<const float*>(param + 0x0ec));
         sub_bb4100(ppfxCtx, *reinterpret_cast<const float*>(param + 0x0f0));

@@ -87,7 +87,7 @@ private:
     vk::Pipeline GetOrCreateTonemapFusedHdrPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateSsgiUpsamplePipeline(vk::Format color_format);
 
-    static constexpr u32 kMaxBloomMips = 6u;
+    static constexpr u32 kMaxBloomMips = 8u;
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -103,6 +103,7 @@ private:
     bool logged_postfx_fusion = false;
 
     vk::UniqueSampler linear_sampler;
+    vk::UniqueSampler bloom_border_sampler;
     VideoCore::HostImage dummy_lut3d;
     vk::UniqueImageView dummy_lut3d_view;
     VideoCore::HostImage dummy_black_2d;
@@ -113,7 +114,8 @@ private:
     std::array<vk::Extent2D, kMaxBloomMips> bloom_mip_extents{};
     u32 bloom_base_w = 0u;
     u32 bloom_base_h = 0u;
-    u32 bloom_mip_count = 5u;
+    u32 bloom_mip_count = 6u;
+    bool bloom_half_res = true;
 
     VideoCore::HostImage opaque_hdr_half;
     vk::UniqueImageView opaque_hdr_view;
