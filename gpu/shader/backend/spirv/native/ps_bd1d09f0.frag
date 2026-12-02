@@ -75,8 +75,7 @@ vec3 cube_uv(vec3 r) {
 }
 mediump float eval_sh(uint base, mediump vec3 n) {
     mediump float d = n.z * ssbo_3.data[base + 2u] + (n.x * ssbo_3.data[base] + n.y * ssbo_3.data[base + 1u]);
-    mediump float c = ssbo_3.data[base + 3u];
-    return max(0.0, max(c + d, (c - d) * 0.85));
+    return max(0.0, ssbo_3.data[base + 3u] + d);
 }
 
 void main() {
@@ -136,7 +135,7 @@ void main() {
         mediump float c_env1 = fma(-e_w0, e_w1, e_w1);
         mediump vec3 env_acc = vec3(0.0);
         if (env_mask > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
-            vec3 c_uv = cube_uv(is_front ? R : vec3(R.x, abs(R.y), R.z));
+            vec3 c_uv = cube_uv(R);
             if (c_env0 != 0.0) env_acc += c_env0 * textureLod(sampler2DArray(fs_img4, fs_samp2), c_uv, mip_lod).rgb;
             if (c_env1 != 0.0) env_acc += c_env1 * textureLod(sampler2DArray(fs_img6, fs_samp2), c_uv, mip_lod).rgb;
         }
@@ -148,10 +147,8 @@ void main() {
 
     vec3 L0 = s4v3(d3);
     vec3 L1 = s4v3(d3 + 4u);
-    mediump float dn0 = dot(L0, N);
-    mediump float dn1 = dot(L1, N);
-    mediump float nl0 = max(dn0, -dn0 * 0.85);
-    mediump float nl1 = max(dn1, -dn1 * 0.85);
+    mediump float nl0 = dot(L0, N);
+    mediump float nl1 = dot(L1, N);
     mediump float nl0_c = clamp(nl0, 0.0, 1.0);
     mediump float nl1_c = clamp(nl1, 0.0, 1.0);
     mediump vec3 diff_acc = (s4v3(d3 + 16u) * sh_shadow) * ((-spec) * nl0_c + nl0_c)

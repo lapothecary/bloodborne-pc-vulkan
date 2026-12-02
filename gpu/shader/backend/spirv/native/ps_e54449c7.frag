@@ -189,8 +189,7 @@ void main() {
     float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
     float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
     float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(ndoth)) : 0.0) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
-    mediump float ndotl_raw = dot(L_dir, N);
-    mediump float nl_wrap = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
+    mediump float nl_wrap = clamp(dot(L_dir, N), 0.0, 1.0);
 
     mediump vec3 lm_rgb = s4f(d3 + 43u) * (tex8.xyz * (vec3(s7f(d6), s7f(d6 + 1u), s7f(d6 + 2u)) * tex8.xyz));
     mediump vec3 lm_dir_rgb = lm_w * lm_rgb;

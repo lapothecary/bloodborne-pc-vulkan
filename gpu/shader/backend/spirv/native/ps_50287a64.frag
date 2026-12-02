@@ -137,7 +137,7 @@ void main() {
     float gloss_scale = s3f(d2 + 8u) * 0.00390625;
     float gloss = ((detail_w * ((tex_detail0.w * tex_rgh_x + tex_detail3.x) - tex_rgh_x)) + tex_rgh_x) * gloss_scale;
     float mip = min(6.0, 6.5 - gloss * 6.5);
-    vec3 cube_tc = cubemap_coords(front ? R : vec3(R.x, abs(R.y), R.z));
+    vec3 cube_tc = cubemap_coords(R);
     vec3 env0 = textureLod(sampler2DArray(fs_img6, fs_samp3), cube_tc, mip).rgb;
     vec3 env1 = textureLod(sampler2DArray(fs_img7, fs_samp3), cube_tc, mip).rgb;
 
@@ -169,9 +169,9 @@ void main() {
     float dg = dot(N, sh_g.xyz);
     float db = dot(N, sh_b.xyz);
     vec3 sh_amb = vec3(
-        max(0.0, max(sh_r.w + dr, (sh_r.w - dr) * 0.85)),
-        max(0.0, max(sh_g.w + dg, (sh_g.w - dg) * 0.85)),
-        max(0.0, max(sh_b.w + db, (sh_b.w - db) * 0.85))
+        max(0.0, sh_r.w + dr),
+        max(0.0, sh_g.w + dg),
+        max(0.0, sh_b.w + db)
     );
 
     vec3 col_bias = vec3(s6f(d5 + 24u), s6f(d5 + 25u), s6f(d5 + 26u));
@@ -186,7 +186,7 @@ void main() {
     float raw_trans = 0.100000001 * (s5f(d4 + 4u) * fs_in_attr2_p.y);
     frag_color1 = vec4(
         gloss_scale * gloss,
-        front ? raw_trans : max(raw_trans, 0.08),
+        raw_trans,
         ssbo_4.data[(inst_base + 12u) * 4u + d3],
         use_alpha ? alpha_out : (s3f(d2 + 56u) * 0.00392156886)
     );

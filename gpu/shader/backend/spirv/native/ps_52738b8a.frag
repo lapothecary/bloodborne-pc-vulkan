@@ -205,9 +205,9 @@ void main() {
     float dg = dot(N, sh_g.xyz);
     float db = dot(N, sh_b.xyz);
     vec3 sh_amb = vec3(
-        max(0.0, max(sh_r.w + dr, (sh_r.w - dr) * 0.85)),
-        max(0.0, max(sh_g.w + dg, (sh_g.w - dg) * 0.85)),
-        max(0.0, max(sh_b.w + db, (sh_b.w - db) * 0.85))
+        max(0.0, sh_r.w + dr),
+        max(0.0, sh_g.w + dg),
+        max(0.0, sh_b.w + db)
     );
 
     vec3 col_bias = vec3(s6f(d5 + 24u), s6f(d5 + 25u), s6f(d5 + 26u));

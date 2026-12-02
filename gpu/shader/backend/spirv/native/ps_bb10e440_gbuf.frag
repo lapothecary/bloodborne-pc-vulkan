@@ -110,8 +110,7 @@ void main() {
     float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
     float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
     float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(ndoth)) : 0.0) * (0.125 * spec_exp + 0.25);
-    mediump float ndotl_raw = dot(L_dir, N);
-    mediump float nl_wrap = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
+    mediump float nl_wrap = clamp(dot(L_dir, N), 0.0, 1.0);
 
     // Stage 3: Lightmap color + Specular + Albedo -> 6-MRT export
     mediump vec4 tex2 = texture(sampler2D(fs_img2, fs_samp1), fs_in_attr3_p.zw);

@@ -92,7 +92,7 @@ void main() {
     const mediump vec4 sh_b = load_s3_v4(d2 + (mat_row + 11u) * 4u);
     const mediump vec3 sh_dot = vec3(dot(N_world, sh_r.xyz), dot(N_world, sh_g.xyz), dot(N_world, sh_b.xyz));
     const mediump vec3 sh_w = vec3(sh_r.w, sh_g.w, sh_b.w);
-    const mediump vec3 sh_amb = max(vec3(0.0), max(sh_w + sh_dot, (sh_w - sh_dot) * 0.85));
+    const mediump vec3 sh_amb = max(vec3(0.0), sh_w + sh_dot);
 
     const mediump vec3 albedo = base_tex.rgb * vec3(s4f(d3 + 0u), s4f(d3 + 1u), s4f(d3 + 2u));
     const bool blend_alpha = (s4f(d3 + 22u) != 0.0);
@@ -102,7 +102,7 @@ void main() {
     const mediump float vel_z = ssbo_3.data[d2 + (mat_row + 12u) * 4u];
 
     frag_color0 = vec4(fma(vec3(0.5), N_world, vec3(0.500488758)), a01);
-    frag_color1 = vec4(0.0, is_front ? 0.0 : 0.08, vel_z, a01);
+    frag_color1 = vec4(0.0, 0.0, vel_z, a01);
     frag_color2 = vec4(albedo, out_alpha);
     frag_color3 = vec4(0.0, 0.0, 0.0, blend_alpha ? out_alpha : mat_id);
     frag_color4 = vec4(sh_amb, blend_alpha ? out_alpha : 1.0);

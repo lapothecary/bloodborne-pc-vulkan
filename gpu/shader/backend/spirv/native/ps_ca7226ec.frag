@@ -162,8 +162,7 @@ void main() {
         vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex2.xyz), vec3(-1.0)));
         mediump float lm_w_m = lm_w;
         mediump vec3 lm_dir_rgb = lm_w_m * lm_rgb;
-        mediump float ndotl_raw = dot(L_dir, N);
-        mediump float nl_wrap = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
+        mediump float nl_wrap = clamp(dot(L_dir, N), 0.0, 1.0);
         diff_lm = (((-spec) * nl_wrap + nl_wrap) * lm_dir_rgb + (lm_rgb - lm_dir_rgb)) * (1.0 - spec);
         if (env_weight != 1.0) {
             vec3 H_dir = safe_norm(V + L_dir);

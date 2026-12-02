@@ -138,8 +138,7 @@ void main() {
         const vec3 L = safe_norm(fma(vec3(2.0), vec3(ldir_tex.rgb), vec3(-1.0)));
         const vec3 H = safe_norm(V + L);
         const float NdotH = clamp(dot(N, H), 0.0, 1.0);
-        const mediump float ndotl_raw = dot(N, L);
-        const mediump float NdotL = clamp(max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
+        const mediump float NdotL = clamp(dot(N, L), 0.0, 1.0);
         const mediump float lmap_w_m = lmap_w;
         const mediump vec3 lcol_dir = lcol_sq * lmap_w_m;
 

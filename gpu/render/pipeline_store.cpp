@@ -282,7 +282,7 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
         if (fast_fp) {
             prefix = use_native_prefix
                          ? (has_native
-                                ? "opt67"
+                                ? "opt68"
                                 : (IsOpt63GlowOptShaderHash(pgm_hash)
                                        ? "opt63"
                                        : (IsOpt56Pack5ShaderHash(pgm_hash)

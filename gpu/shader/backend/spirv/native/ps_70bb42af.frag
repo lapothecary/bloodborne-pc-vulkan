@@ -144,7 +144,7 @@ void main() {
     const mediump vec4 sh_11 = load_s3_v4(d2 + (mat_row + 11u) * 4u);
     const mediump vec3 sh_dot = vec3(dot(N, sh_9.xyz), dot(N, sh_10.xyz), dot(N, sh_11.xyz));
     const mediump vec3 sh_w = vec3(sh_9.w, sh_10.w, sh_11.w);
-    const mediump vec3 sh_amb = max(vec3(0.0), max(sh_w + sh_dot, (sh_w - sh_dot) * 0.85));
+    const mediump vec3 sh_amb = max(vec3(0.0), sh_w + sh_dot);
 
     const mediump float r_occ = clamp(dot(R, N_vert) + 1.0, 0.0, 1.0);
     const mediump float c_env0 = sh_8.x * sh_8.z;
@@ -152,7 +152,7 @@ void main() {
     mediump vec3 env_col = vec3(0.0);
     if (r_occ > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
         const mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);
-        const vec3 cuv = cube_uv(is_front ? R : vec3(R.x, abs(R.y), R.z));
+        const vec3 cuv = cube_uv(R);
         const mediump vec3 env0 = (c_env0 != 0.0) ? textureLod(sampler2DArray(fs_img7, fs_samp0), cuv, mip_lod).rgb : vec3(0.0);
         const mediump vec3 env1 = (c_env1 != 0.0) ? textureLod(sampler2DArray(fs_img8, fs_samp0), cuv, mip_lod).rgb : vec3(0.0);
         env_col = fma(vec3(c_env0), env0, c_env1 * env1) * (r_occ * r_occ);
@@ -170,7 +170,7 @@ void main() {
     const mediump float vel_z = ssbo_3.data[d2 + (mat_row + 12u) * 4u];
 
     frag_color0 = vec4(fma(vec3(0.5), N, vec3(0.500488758)), a01);
-    frag_color1 = vec4(gloss_scale * gloss, is_front ? 0.0 : 0.08, vel_z, a01);
+    frag_color1 = vec4(gloss_scale * gloss, 0.0, vel_z, a01);
     frag_color2 = vec4(albedo, out_alpha);
     frag_color3 = vec4(sqrt(max(F0, vec3(0.0))), blend_alpha ? out_alpha : mat_id);
     frag_color4 = vec4(-F0 * sh_amb + sh_amb, blend_alpha ? out_alpha : 1.0);

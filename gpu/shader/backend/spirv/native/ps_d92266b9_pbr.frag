@@ -130,10 +130,8 @@ void main() {
         mediump float rim = max(0.0, 1.0 + dot(V, N));
         mediump float rim_term = 0.25 * (rim * rim);
         mediump float inv_wrap = 1.0 / fma(2.0, trans, 1.0);
-        mediump float nl0_t = max(ndotl0_raw, -ndotl0_raw * 0.85);
-        mediump float nl1_t = max(ndotl1_raw, -ndotl1_raw * 0.85);
-        mediump float w0 = max(0.0, trans + nl0_t) * inv_wrap;
-        mediump float w1 = max(0.0, trans + nl1_t) * inv_wrap;
+        mediump float w0 = max(0.0, trans + ndotl0_raw) * inv_wrap;
+        mediump float w1 = max(0.0, trans + ndotl1_raw) * inv_wrap;
         mediump vec3 base_d = (sh0 * (D0 * w0)) * sh_mod + sh1 * (D1 * w1);
         mediump float b0 = pow32_clamped(dot(L0_dir, -V)) * rim_term;
         mediump float b1 = pow32_clamped(dot(L1_dir, -V)) * rim_term;

@@ -94,8 +94,7 @@ vec3 cube_uv(vec3 r) {
 }
 mediump float eval_sh(uint base, mediump vec3 n) {
     mediump float d = n.z * ssbo_3.data[base + 2u] + (n.x * ssbo_3.data[base] + n.y * ssbo_3.data[base + 1u]);
-    mediump float c = ssbo_3.data[base + 3u];
-    return max(0.0, max(c + d, (c - d) * 0.85));
+    return max(0.0, ssbo_3.data[base + 3u] + d);
 }
 
 void main() {

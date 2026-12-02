@@ -87,8 +87,7 @@ vec3 cube_uv(vec3 r) {
 }
 mediump float eval_sh(uint base, mediump vec3 n) {
     mediump float d = n.z * ssbo_3.data[base + 2u] + (n.x * ssbo_3.data[base] + n.y * ssbo_3.data[base + 1u]);
-    mediump float c = ssbo_3.data[base + 3u];
-    return max(0.0, max(c + d, (c - d) * 0.85));
+    return max(0.0, ssbo_3.data[base + 3u] + d);
 }
 
 void main() {
@@ -170,7 +169,7 @@ void main() {
     mediump vec3 env_blend = vec3(0.0);
     if (horizon > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
         mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);
-        vec3 c_uv = cube_uv(is_front ? R : vec3(R.x, abs(R.y), R.z));
+        vec3 c_uv = cube_uv(R);
         mediump vec3 env_acc = vec3(0.0);
         if (c_env0 != 0.0) env_acc += c_env0 * textureLod(sampler2DArray(fs_img7, fs_samp0), c_uv, mip_lod).rgb;
         if (c_env1 != 0.0) env_acc += c_env1 * textureLod(sampler2DArray(fs_img8, fs_samp0), c_uv, mip_lod).rgb;
@@ -195,6 +194,6 @@ void main() {
     frag_color4 = vec4(-spec * sh_rgb + sh_rgb, alpha_pass ? alpha_val : 1.0);
     frag_color3 = vec4(sqrt(max(spec, vec3(0.0))), alpha_pass ? alpha_val : mat_id);
     frag_color2 = vec4(vec3(s4f(d3), s4f(d3 + 1u), s4f(d3 + 2u)) * alb_base, alpha_val);
-    frag_color1 = vec4(gloss_scale * gloss, is_front ? 0.0 : 0.08, ssbo_3.data[sh_base + 16u], alpha_zero);
+    frag_color1 = vec4(gloss_scale * gloss, 0.0, ssbo_3.data[sh_base + 16u], alpha_zero);
     frag_color0 = vec4(fma(vec3(0.5), N, vec3(0.500488758)), alpha_zero);
 }
