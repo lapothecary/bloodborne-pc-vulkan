@@ -251,6 +251,9 @@ public:
         static constexpr u8 kEligible = 1u << 0;
         static constexpr u8 kRawSmpOk = 1u << 1;
         static constexpr u8 kSpecialPs = 1u << 2;
+        static constexpr u8 kCullLight = 1u << 3;
+        static constexpr u8 kCullVel = 1u << 4;
+        static constexpr u8 kCullVfx = 1u << 5;
         static constexpr u32 kMaxNativeStageImages = 24u;
         u8 flags = 0u;
         u8 reject_reason = 0u; ///< Matches `NativeStageAReject` when !(flags & kEligible)

@@ -93,8 +93,11 @@ public:
 
     void FlushWorkerStats(u64 seen, u64 culled) noexcept;
 
-    /// Records CPU-source constant/palette buffer copies (`16..24576 B`) on Stage A.
-    void NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexcept;
+    /// Records CPU-source constant/palette buffer copies (`16..32768 B`) on Stage A.
+    /// When `delegate_le2k_to_light` is true, `<= 2048 B` copies are already shadowed by
+    /// `LightTileBatcher` and skipped here to eliminate duplicate Stage-A `memcpy` traffic.
+    void NoteStageACpuCopyBatch(const u32* raw_regions, u32 count,
+                                bool delegate_le2k_to_light = false) noexcept;
 
     /// Invalidates any cached CPU shadow overlapping `[addr, addr + size)` on Stage A.
     void InvalidateCpuShadow(VAddr addr, u64 size) noexcept;
@@ -168,6 +171,9 @@ private:
     u32 coarse_wipe_bias = 0;
     bool shadow_awake = false;
     bool occ_keep_awake = false;
+    bool has_tiny_small = false;
+    VAddr large_min_va = ~VAddr{0};
+    VAddr large_max_va = 0;
     u64 last_stage_a_active_frame = 0;
     u64 shadow_upload_gen = 0;
 

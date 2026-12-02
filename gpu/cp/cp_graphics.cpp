@@ -29,6 +29,8 @@
 #include "render/vk_draw_pipe.h"
 #include "render/vk_draw_prep.h"
 #include "buffers/buffer_cache.h"
+#include "buffers/direct_buffers.h"
+#include "render/cpu2_opt.h"
 #include "render/rasterizer.h"
 #include "render/direct_states.h"
 #include "render/native_stream_shadow.h"
@@ -798,6 +800,90 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                             continue;
                         }
                         break;
+                    case DirectVk::Op::CopyBufferBatch: {
+                        const u32 count = op_word >> 16;
+                        if (count > 0u && count <= 32u && bw == 2u + count * 6u) [[likely]] {
+                            const u32* const raw_regs = level.at + 3u;
+                            rasterizer->NotifyVsmBeforeCopyBatch(raw_regs, count);
+                            rasterizer->NotePendingCopySrcBatch(raw_regs, count);
+                            const bool queued = rasterizer->RunInOrder(
+                                &Tasks::DirectVkCopyBatchTask, level.at + 2u,
+                                (1u + count * 6u) * sizeof(u32), BbToggle::PipelinedMemoryWrites,
+                                false);
+                            bool need_flat_inv = !BbCpu2Opt::Enabled();
+                            for (u32 i = 0; i < count; ++i) {
+                                DirectVk::CopyRegion reg{};
+                                std::memcpy(&reg, raw_regs + i * 6u, sizeof(reg));
+                                if (reg.dst_va && reg.byte_size) {
+                                    const bool is_native =
+                                        VideoCore::DirectBuffers::IsNativeOwnedAddress(reg.dst_va);
+                                    const bool overlaps_cue =
+                                        VideoCore::DirectBuffers::OverlapsTransientCueHeap(
+                                            reg.dst_va, reg.byte_size);
+                                    if (!is_native || overlaps_cue) [[unlikely]] {
+                                        need_flat_inv = true;
+                                    }
+                                    if (queued) {
+                                        rasterizer->NotePendingGpuWrite(reg.dst_va, reg.byte_size,
+                                                                        false);
+                                    }
+                                    if (!is_native && !overlaps_cue) [[unlikely]] {
+                                        rasterizer->NoteCopyIntoMemory(reg.dst_va, reg.byte_size);
+                                    }
+                                }
+                            }
+                            if (need_flat_inv) [[unlikely]] {
+                                ++flat_invalidation_epoch;
+                            } else {
+                                ++BbCpu2Opt::g_counters.flat_inv_skips;
+                            }
+                            rasterizer->NoteStageACpuCopyBatch(raw_regs, count);
+                            level.at += 1u + bw;
+                            continue;
+                        }
+                        break;
+                    }
+                    case DirectVk::Op::ReleaseLabelsBatch: {
+                        const u32 count = op_word >> 16;
+                        if (!BbFreeCheck::Enabled() && count > 0u && count <= 32u &&
+                            bw == 2u + count * 2u) [[likely]] {
+                            std::array<VAddr, 32> addrs{};
+                            std::memcpy(addrs.data(), level.at + 3u, count * sizeof(VAddr));
+                            if (rasterizer->RunInOrder(&Tasks::DirectVkReleaseLabelsBatchTask,
+                                                       level.at + 2u,
+                                                       (1u + count * 2u) * sizeof(u32),
+                                                       BbToggle::PipelinedTasks, false)) {
+                                DropReachedFences();
+                                for (u32 i = 0; i < count; ++i) {
+                                    NotePending(addrs[i], 0ULL, 8u, true);
+                                }
+                            }
+                            level.at += 1u + bw;
+                            continue;
+                        }
+                        break;
+                    }
+                    case DirectVk::Op::ReleaseU32LabelsBatch: {
+                        const u32 count = op_word >> 16;
+                        if (!BbFreeCheck::Enabled() && count > 0u && count <= 32u &&
+                            bw == 3u + count * 2u) [[likely]] {
+                            const u32 value = level.at[3];
+                            std::array<VAddr, 32> addrs{};
+                            std::memcpy(addrs.data(), level.at + 4u, count * sizeof(VAddr));
+                            if (rasterizer->RunInOrder(&Tasks::DirectVkReleaseU32LabelsBatchTask,
+                                                       level.at + 2u,
+                                                       (2u + count * 2u) * sizeof(u32),
+                                                       BbToggle::PipelinedTasks, false)) {
+                                DropReachedFences();
+                                for (u32 i = 0; i < count; ++i) {
+                                    NotePending(addrs[i], value, 4u, true);
+                                }
+                            }
+                            level.at += 1u + bw;
+                            continue;
+                        }
+                        break;
+                    }
                     default:
                         break;
                     }
@@ -1266,7 +1352,6 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
                     break;
                 }
                 case DirectVk::Op::CopyBufferBatch: {
-                    ++flat_invalidation_epoch;
                     const u32 count = op_word >> 16;
                     if (rasterizer && count > 0 && count <= 32 && body_words == 2u + count * 6u) {
                         rasterizer->NotifyVsmBeforeCopyBatch(body + 2u, count);
@@ -1274,35 +1359,66 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
                         const bool queued = rasterizer->RunInOrder(
                             &Tasks::DirectVkCopyBatchTask, body + 1, (1u + count * 6u) * sizeof(u32),
                             BbToggle::PipelinedMemoryWrites, false);
+                        bool need_flat_inv = !BbCpu2Opt::Enabled();
                         for (u32 i = 0; i < count; ++i) {
                             DirectVk::CopyRegion reg{};
                             std::memcpy(&reg, body + 2u + i * 6u, sizeof(reg));
                             if (reg.dst_va && reg.byte_size) {
+                                const bool is_native =
+                                    VideoCore::DirectBuffers::IsNativeOwnedAddress(reg.dst_va);
+                                const bool overlaps_cue =
+                                    VideoCore::DirectBuffers::OverlapsTransientCueHeap(
+                                        reg.dst_va, reg.byte_size);
+                                if (!is_native || overlaps_cue) [[unlikely]] {
+                                    need_flat_inv = true;
+                                }
                                 if (queued) {
                                     rasterizer->NotePendingGpuWrite(reg.dst_va, reg.byte_size,
                                                                     false);
                                 }
-                                rasterizer->NoteCopyIntoMemory(reg.dst_va, reg.byte_size);
+                                if (!is_native && !overlaps_cue) [[unlikely]] {
+                                    rasterizer->NoteCopyIntoMemory(reg.dst_va, reg.byte_size);
+                                }
                             }
                         }
+                        if (need_flat_inv) [[unlikely]] {
+                            ++flat_invalidation_epoch;
+                        } else {
+                            ++BbCpu2Opt::g_counters.flat_inv_skips;
+                        }
                         rasterizer->NoteStageACpuCopyBatch(body + 2u, count);
+                    } else {
+                        ++flat_invalidation_epoch;
                     }
                     break;
                 }
                 case DirectVk::Op::FillBuffer: {
-                    ++flat_invalidation_epoch;
                     if (rasterizer && body_words == 6u) {
                         DirectVk::FillArgs args{};
                         std::memcpy(&args, body + 2u, sizeof(args));
                         if (args.dst_va && args.byte_size) {
+                            const bool is_native =
+                                VideoCore::DirectBuffers::IsNativeOwnedAddress(args.dst_va);
+                            const bool overlaps_cue =
+                                VideoCore::DirectBuffers::OverlapsTransientCueHeap(
+                                    args.dst_va, args.byte_size);
+                            if (!BbCpu2Opt::Enabled() || !is_native || overlaps_cue) [[unlikely]] {
+                                ++flat_invalidation_epoch;
+                            } else {
+                                ++BbCpu2Opt::g_counters.flat_inv_skips;
+                            }
                             rasterizer->InvalidateStageACpuShadow(args.dst_va, args.byte_size);
                             if (rasterizer->RunInOrder(&Tasks::DirectVkFillTask, body + 2u,
                                                        sizeof(DirectVk::FillArgs),
                                                        BbToggle::PipelinedMemoryWrites, false)) {
                                 rasterizer->NotePendingGpuWrite(args.dst_va, args.byte_size, false);
                             }
-                            rasterizer->NoteCopyIntoMemory(args.dst_va, args.byte_size);
+                            if (!is_native && !overlaps_cue) [[unlikely]] {
+                                rasterizer->NoteCopyIntoMemory(args.dst_va, args.byte_size);
+                            }
                         }
+                    } else {
+                        ++flat_invalidation_epoch;
                     }
                     break;
                 }

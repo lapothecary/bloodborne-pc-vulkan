@@ -660,12 +660,17 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
     }
     const auto stages_span = pipeline->GetStages();
     const auto* vs_ptr = stages_span[u32(Shader::SwStage::Vertex)];
-    if (!vs_ptr || vs_ptr->pgm_hash != kLightAccVsHash || vs_ptr->uses_dma) [[likely]] {
-        return false;
-    }
     const auto* ps = stages_span[u32(Shader::SwStage::Fragment)];
-    if (!ps || !IsBatchedLightAccPsHash(ps->pgm_hash) || ps->uses_dma) {
-        return false;
+    const bool pre_cull_light =
+        (pipeline->GetNativeStreamMeta().flags & GraphicsPipeline::NativeStreamMeta::kCullLight) !=
+        0u;
+    if (!pre_cull_light) {
+        if (!vs_ptr || vs_ptr->pgm_hash != kLightAccVsHash || vs_ptr->uses_dma) [[likely]] {
+            return false;
+        }
+        if (!ps || !IsBatchedLightAccPsHash(ps->pgm_hash) || ps->uses_dma) {
+            return false;
+        }
     }
     if (!Enabled() || !rasterizer.OnStageA() || !rasterizer.constant_ring ||
         BbToggle::Disabled(BbToggle::ConstantRing) ||
@@ -687,21 +692,25 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         return false;
     }
     const auto& vs = *vs_ptr;
-    for (u32 st = 0; st < Shader::MaxStageTypes; ++st) {
-        const auto* s = stages_span[st];
-        if (s && st != u32(Shader::SwStage::Fragment) && st != u32(Shader::SwStage::Vertex)) {
-            return false;
+    if (!pre_cull_light) {
+        for (u32 st = 0; st < Shader::MaxStageTypes; ++st) {
+            const auto* s = stages_span[st];
+            if (s && st != u32(Shader::SwStage::Fragment) && st != u32(Shader::SwStage::Vertex)) {
+                return false;
+            }
         }
     }
 
-    const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
-    if (!shadow_awake || cur_frame > last_stage_a_active_frame + kShadowSleepFrames) {
-        WipeCpuShadow();
-        shadow_awake = true;
+    if (!pass_active || !shadow_awake) {
+        const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        if (!shadow_awake || cur_frame > last_stage_a_active_frame + kShadowSleepFrames) {
+            WipeCpuShadow();
+            shadow_awake = true;
+            last_stage_a_active_frame = cur_frame;
+            return false;
+        }
         last_stage_a_active_frame = cur_frame;
-        return false;
     }
-    last_stage_a_active_frame = cur_frame;
 
     ++stat_seen;
     auto fail = [&](u64& bucket) noexcept {
@@ -1527,7 +1536,6 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
     ++target_group->tile_count;
     ++pending_tiles;
     ++stat_tiles_batched;
-    BbStats::draws.fetch_sub(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1577,6 +1585,7 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
     StageBChunks chunk_bufs[2];
     u32 cur_chunk_idx = 0u;
     bool any_emitted = false;
+    u32 emitted_groups = 0u;
 
     for (u32 gi = 0; gi < active_groups; ++gi) {
         auto& g = groups[gi];
@@ -1740,7 +1749,7 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
             .vsharps = vsharps_ovr,
         };
         rasterizer.PostDraw(g.pipeline, nullptr, false, 0u, nullptr, nullptr, &draw_ovr);
-        BbStats::draws.fetch_add(1, std::memory_order_relaxed);
+        ++emitted_groups;
         ++stat_batches_emitted;
         rasterizer.NoteLightBatchCullStats(g.tile_count,
                                            g.tile_count > 1u ? (g.tile_count - 1u) : 0u);
@@ -1816,6 +1825,9 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
         }
     }
 
+    if (pending_tiles > emitted_groups) {
+        BbStats::draws.fetch_sub(pending_tiles - emitted_groups, std::memory_order_relaxed);
+    }
     active_groups = 0u;
     pending_tiles = 0u;
     pass_active = false;

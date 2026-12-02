@@ -42,6 +42,7 @@ void StartSfxFireDump(u32 duration_ms = 5000u) noexcept;
 #include "bbport_settings.h"
 #include "bbport_system_info.h"
 #include "bbport_toggles.h"
+#include "render/cpu2_opt.h"
 #include "render/native_cmd_stream.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -4255,6 +4256,46 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                     }
                 }
                 mx_seeded = true;
+            }
+            {
+                static BbCpu2Opt::Counters prev_c2{};
+                static bool c2_seeded = false;
+                const BbCpu2Opt::Counters cur_c2 = BbCpu2Opt::g_counters;
+                const auto c2_delta = [&](std::uint64_t cur, std::uint64_t& prev) -> std::uint64_t {
+                    const std::uint64_t d = (c2_seeded && cur >= prev) ? (cur - prev) : 0ULL;
+                    prev = cur;
+                    return d;
+                };
+                const std::uint64_t d_smp_h = c2_delta(cur_c2.smp_l1_hits, prev_c2.smp_l1_hits);
+                const std::uint64_t d_smp_t = c2_delta(cur_c2.smp_l1_total, prev_c2.smp_l1_total);
+                const std::uint64_t d_pass_h =
+                    c2_delta(cur_c2.pass_skip_hits, prev_c2.pass_skip_hits);
+                const std::uint64_t d_pass_t =
+                    c2_delta(cur_c2.pass_skip_total, prev_c2.pass_skip_total);
+                const std::uint64_t d_cull_s =
+                    c2_delta(cur_c2.cull_pre_skips, prev_c2.cull_pre_skips);
+                const std::uint64_t d_pso_f =
+                    c2_delta(cur_c2.pso_fast_hits, prev_c2.pso_fast_hits);
+                const std::uint64_t d_finv_s =
+                    c2_delta(cur_c2.flat_inv_skips, prev_c2.flat_inv_skips);
+                const std::uint64_t d_vdup_s =
+                    c2_delta(cur_c2.vel_dup_skips, prev_c2.vel_dup_skips);
+                const std::uint64_t d_vsm_s =
+                    c2_delta(cur_c2.vsm_page_skips, prev_c2.vsm_page_skips);
+                if (c2_seeded && log_df > 0 && (d_smp_t + d_pass_t + d_pso_f + d_cull_s) > 0) {
+                    const double inv_f = 1.0 / double(log_df);
+                    AppendLogFmt(
+                        log_out,
+                        "Cpu2Opt/f [%s]: SmpL1=%.0f/%.0f | PassSkip=%.0f/%.0f | CullSkip=%.0f | "
+                        "PsoFast=%.0f | FlatInvSkip=%.0f | VelDupSkip=%.0f | VsmPgSkip=%.0f\n",
+                        BbCpu2Opt::Enabled() ? "ON" : "OFF",
+                        double(d_smp_h) * inv_f, double(d_smp_t) * inv_f,
+                        double(d_pass_h) * inv_f, double(d_pass_t) * inv_f,
+                        double(d_cull_s) * inv_f, double(d_pso_f) * inv_f,
+                        double(d_finv_s) * inv_f, double(d_vdup_s) * inv_f,
+                        double(d_vsm_s) * inv_f);
+                }
+                c2_seeded = true;
             }
             {
                 const std::uint32_t cnt = log_frame_ms_cnt;

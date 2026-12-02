@@ -77,6 +77,10 @@ public:
     /// Invalidates any Stage-A CPU shadow slot overlapping `[addr, addr + size)`.
     void InvalidateCpuShadow(VAddr addr, u64 size) noexcept;
 
+    [[nodiscard]] bool IsShadowAwake() const noexcept {
+        return shadow_awake;
+    }
+
     /// Looks up a CPU-source constant buffer shadow (`<= 2048 B`) recorded on Stage A.
     [[nodiscard]] const u8* LookupCpuShadow(VAddr addr, u32 size,
                                             u32* out_entry_remaining = nullptr,

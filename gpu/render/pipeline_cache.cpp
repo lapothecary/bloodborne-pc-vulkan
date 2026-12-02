@@ -33,6 +33,7 @@
 #include "cp/cp_diagnostics.h"
 #include "game_profile.h"
 #include "gcn/decoder.h"
+#include "render/cpu2_opt.h"
 #include "render/direct_pso.h"
 #include "render/direct_shaders.h"
 #include "render/gcn_to_vk.h"
@@ -451,6 +452,7 @@ struct PipelineCache::FastSelect {
     size_t last_set_base = 0;
     u32 last_matching_ways_mask = 0;
     Entry* last_first_match = nullptr;
+    Entry* last_winning_way = nullptr;
 
     std::array<Stage, MaxStages> pending{};
     u32 num_pending = 0;
@@ -556,6 +558,7 @@ void PipelineCache::InvalidateFastSelect() {
         fast->use_clock = 0;
         fast->last_sig_epoch = 0;
         fast->last_first_match = nullptr;
+        fast->last_winning_way = nullptr;
         fast->last_matching_ways_mask = 0;
         fast->last_vsharps_pipeline = nullptr;
         fast->last_vsharps_ud_epoch = 0;
@@ -1301,6 +1304,7 @@ void PipelineCache::CommitFastSelect(const GraphicsPipeline* pipeline,
     auto& f = *fast;
     f.last_sig_epoch = 0;
     f.last_first_match = nullptr;
+    f.last_winning_way = nullptr;
     f.last_matching_ways_mask = 0;
     const auto& regs = liverpool->regs;
     if (!pipeline || !f.pending_ok || f.num_pending == 0) {
@@ -1470,6 +1474,208 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
     const VAddr cur_pos_addr = Shader::MotionVectors::positions_address;
     const bool cur_obj_motion = BbSettings::Get().object_motion.load(std::memory_order_relaxed);
     const int cur_upscaler = BbSettings::EffectiveUpscaler();
+
+    // CPU 2 Step 1C: Object-Level Repeat-PSO Ultra-Fast Bypass.
+    // When consecutive draws share `pso_sig_epoch` (same shader pair, RT formats, RS/BS, draw
+    // params) and each active stage's `stage_spec_epoch` matches its last verified specialization,
+    // bypass `AFpsoSig`/`AFpsoFlat`/`AFpsoMatch` loops and section timers completely while still
+    // refreshing `flattened_ud_buf` and hoisted `batched_vb` V#s whenever `stage_ud_epoch` changed.
+    if (BbCpu2Opt::Enabled() && f.last_winning_way != nullptr && cur_inv_epoch != 0u &&
+        !Shader::flat_buf_replay && !Shader::guest_read_hook &&
+        !bb_native_stream::ShadowVerifyEnabled() && !profile.paged_buffers && !audit &&
+        f.last_sig_epoch == cur_sig_epoch && f.last_positions_addr == cur_pos_addr &&
+        f.last_obj_motion == cur_obj_motion && f.last_upscaler == cur_upscaler &&
+        std::memcmp(&f.last_params, &params, sizeof(params)) == 0) [[likely]] {
+        auto& way = *f.last_winning_way;
+        const u64 cur_epoch = DirectShaders::InvalidationEpoch();
+        if (way.pipeline != nullptr && way.num_stages > 0u && way.num_stages <= 2u &&
+            way.shader_epoch == cur_epoch && !BbToggle::Disabled(BbToggle::FetchShaderCache))
+            [[likely]] {
+            bool fast_bypass_ok = true;
+            Shader::Backend::Bindings binding{};
+            std::array<const Gcn::ShaderProgram*, 2> stage_pgms{};
+            std::array<u64, 2> stage_ud_epochs{};
+            bool filled_vsharps = false;
+            bool vs_need_vsharps_copy = false;
+            size_t vs_n_attrs = 0;
+            const u32* vs_vb_base = nullptr;
+            FastSelect::Stage* vs_stage_ptr = nullptr;
+            u64 vs_stage_ud_epoch = 0;
+            const Shader::Gcn::FetchShaderData* vs_fdata = nullptr;
+            std::array<Gcn::Buffer, 16> tmp_vs{};
+
+            for (u32 i = 0; i < way.num_stages; ++i) {
+                auto& st = way.stages[i];
+                const u32 hw_idx = static_cast<u32>(st.hw_stage);
+                if (st.hw_stage == HwStage::Geometry || st.hw_stage == HwStage::Local ||
+                    st.sw_stage == SwStage::TessellationControl || hw_idx >= 6u ||
+                    !st.fast_check_ready || st.perm_idx >= st.program->modules.size()) {
+                    fast_bypass_ok = false;
+                    break;
+                }
+                const auto* pgm = regs.ProgramForStage(hw_idx);
+                if (!pgm || pgm->Address<VAddr>() != st.pgm_base || st.pgm_base == 0u) {
+                    fast_bypass_ok = false;
+                    break;
+                }
+                const u64 cur_ud_epoch = liverpool->stage_ud_epoch[hw_idx];
+                const u64 cur_spec_epoch = liverpool->direct_state.stage_spec_epoch[hw_idx];
+                auto& info = st.program->info;
+                if (cur_ud_epoch == 0u || cur_spec_epoch == 0u ||
+                    st.last_verified_spec_epoch != cur_spec_epoch ||
+                    st.last_verified_inv_epoch != cur_inv_epoch ||
+                    st.last_verified_start != binding || st.fast_check_start != binding ||
+                    info.srt_info.flattened_bufsize_dw < st.fast_check_min_flat) {
+                    fast_bypass_ok = false;
+                    break;
+                }
+                const std::span<const u32> ud_span{pgm->user_data};
+                const u32 ud_words = static_cast<u32>(ud_span.size());
+                const Shader::Gcn::FetchShaderData* fdata = nullptr;
+                if (info.has_fetch_shader) {
+                    if (!st.last_cached_fetch || !st.last_fetch_code ||
+                        u32(info.fetch_shader_sgpr_base) + 1u >= ud_words) {
+                        fast_bypass_ok = false;
+                        break;
+                    }
+                    const u32* code_ptr = nullptr;
+                    std::memcpy(&code_ptr, &ud_span[info.fetch_shader_sgpr_base],
+                                sizeof(code_ptr));
+                    if (code_ptr != st.last_fetch_code) {
+                        fast_bypass_ok = false;
+                        break;
+                    }
+                    fdata = &st.last_cached_fetch->data;
+                    if (st.last_verified_fetch != fdata) {
+                        fast_bypass_ok = false;
+                        break;
+                    }
+                }
+                if (st.sw_stage == SwStage::Vertex) {
+                    vs_stage_ptr = &st;
+                    vs_stage_ud_epoch = cur_ud_epoch;
+                    if (info.has_fetch_shader && fdata != nullptr) {
+                        const auto& attrs = fdata->attributes;
+                        const size_t n_attrs = attrs.size();
+                        if (st.fast_vs_fetch != fdata || st.fast_vs_attr_count != n_attrs ||
+                            n_attrs == 0u || n_attrs > tmp_vs.size() ||
+                            n_attrs > f.last_vsharps.capacity() ||
+                            st.fast_vs_single_sgpr == 0xFFu || !st.fast_vs_no_typed_fmt ||
+                            u32(st.fast_vs_single_sgpr) + 1u >= ud_words) {
+                            fast_bypass_ok = false;
+                            break;
+                        }
+                        u64 raw_ptr = 0;
+                        std::memcpy(&raw_ptr, &ud_span[st.fast_vs_single_sgpr], sizeof(raw_ptr));
+                        const u32* vb_base =
+                            reinterpret_cast<const u32*>(raw_ptr & 0xFFFFFFFFFFFFULL);
+                        if (!vb_base) {
+                            fast_bypass_ok = false;
+                            break;
+                        }
+                        vs_vb_base = vb_base;
+                        vs_fdata = fdata;
+                        vs_n_attrs = n_attrs;
+                        filled_vsharps = true;
+                        const bool reuse_vsharps =
+                            (f.last_vsharps_inv_epoch == cur_inv_epoch &&
+                             f.last_vsharps_fetch == fdata &&
+                             f.last_vsharps.size() == n_attrs &&
+                             f.last_vsharps_verified_stage == &st &&
+                             (f.last_vsharps_ud_epoch == cur_ud_epoch ||
+                              f.last_vsharps_vb_base == vb_base));
+                        if (!reuse_vsharps) {
+                            const u16 vmask = st.fast_vs_valid_mask;
+                            const auto* const attr_p = attrs.data();
+                            const u32* const exp_dw3 = st.fast_vs_dw3_exp.data();
+                            u32 any_mismatch = 0u;
+                            for (size_t a = 0; a < n_attrs; ++a) {
+                                const auto& desc = attr_p[a];
+                                Gcn::Buffer sharp{};
+                                std::memcpy(&sharp, vb_base + desc.dword_offset,
+                                            sizeof(Gcn::Buffer));
+                                sharp.base_address += desc.inst_offset;
+                                tmp_vs[a] = sharp;
+                                const u32 is_valid = static_cast<u32>(static_cast<bool>(sharp));
+                                const u32 exp_valid = (vmask >> a) & 1u;
+                                u32 dw3 = 0u;
+                                std::memcpy(&dw3, reinterpret_cast<const u8*>(&sharp) + 12u,
+                                            sizeof(u32));
+                                any_mismatch |=
+                                    (is_valid ^ exp_valid) |
+                                    (is_valid ? ((dw3 & 0x007FFFFFu) ^ exp_dw3[a]) : 0u);
+                            }
+                            if (any_mismatch != 0u) [[unlikely]] {
+                                fast_bypass_ok = false;
+                                break;
+                            }
+                            vs_need_vsharps_copy = true;
+                        }
+                    }
+                }
+                stage_pgms[i] = pgm;
+                stage_ud_epochs[i] = cur_ud_epoch;
+                info.AddBindings(binding);
+            }
+
+            if (fast_bypass_ok && way.motion_possible) {
+                if (AllMotionEnv()) {
+                    if (!way.motion) {
+                        fast_bypass_ok = false;
+                    }
+                } else if (!vs_stage_ptr ||
+                           vs_stage_ptr->last_motion_ud_epoch != vs_stage_ud_epoch ||
+                           vs_stage_ptr->last_motion_inv_epoch != cur_inv_epoch ||
+                           vs_stage_ptr->last_motion_val != way.motion) {
+                    fast_bypass_ok = false;
+                }
+            }
+
+            if (fast_bypass_ok) [[likely]] {
+                for (u32 i = 0; i < way.num_stages; ++i) {
+                    auto& st = way.stages[i];
+                    auto& info = st.program->info;
+                    const u64 cur_ud_epoch = stage_ud_epochs[i];
+                    info.pgm_base = st.pgm_base;
+                    if (info.last_flat_inv_epoch != cur_inv_epoch ||
+                        info.last_flat_ud_epoch != cur_ud_epoch ||
+                        info.flattened_ud_buf.size() != info.srt_info.flattened_bufsize_dw) {
+                        info.user_data = stage_pgms[i]->user_data;
+                        info.RefreshFlatBufCached(cur_ud_epoch, cur_inv_epoch);
+                    }
+                    st.last_verified_ud_epoch = cur_ud_epoch;
+                    if (info.has_fetch_shader) {
+                        st.last_fetch_ud_epoch = cur_ud_epoch;
+                        st.last_fetch_inv_epoch = cur_inv_epoch;
+                    }
+                    st.program->last_used = st.perm_idx;
+                }
+                if (vs_need_vsharps_copy) {
+                    f.last_vsharps.resize(vs_n_attrs);
+                    std::memcpy(f.last_vsharps.data(), tmp_vs.data(),
+                                vs_n_attrs * sizeof(Gcn::Buffer));
+                    ++f.last_vsharps_gen;
+                    f.last_vsharps_ud_epoch = vs_stage_ud_epoch;
+                    f.last_vsharps_inv_epoch = cur_inv_epoch;
+                    f.last_vsharps_vb_base = vs_vb_base;
+                    f.last_vsharps_verified_stage = vs_stage_ptr;
+                    f.last_vsharps_fetch = vs_fdata;
+                } else if (filled_vsharps) {
+                    f.last_vsharps_ud_epoch = vs_stage_ud_epoch;
+                }
+                if (filled_vsharps) {
+                    f.last_vsharps_pipeline = way.pipeline;
+                }
+                way.last_use = ++f.use_clock;
+                ++f.hits;
+                ++BbCpu2Opt::g_counters.pso_fast_hits;
+                BbSections::fast_pso_hits.store(
+                    BbSections::fast_pso_hits.load(std::memory_order_relaxed) + 1,
+                    std::memory_order_relaxed);
+                return way.pipeline;
+            }
+        }
+    }
 
     size_t set_base = 0;
     FastSelect::Entry* first_match = nullptr;
@@ -1777,17 +1983,32 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
                     st.last_fetch_inv_epoch == cur_inv_epoch) {
                     cur_fetch[i] = &st.last_cached_fetch->data;
                 } else {
-                    cur_fetch[i] = lookup_fetch(info, &st);
-                    if (!cur_fetch[i]) {
-                        ++f.miss_program;
-                        return nullptr;
+                    const u32* inline_code = nullptr;
+                    if (BbCpu2Opt::Enabled() && fetch_cache_on && epoch_valid &&
+                        st.last_cached_fetch && st.last_fetch_code && !Shader::guest_read_hook &&
+                        u32(info.fetch_shader_sgpr_base) + 1u < info.user_data.size()) {
+                        std::memcpy(&inline_code, &info.user_data[info.fetch_shader_sgpr_base],
+                                    sizeof(inline_code));
                     }
-                    if (cur_inv_epoch != 0u && cur_ud_epoch != 0u && st.last_cached_fetch) {
-                        st.last_fetch_ud_epoch = cur_ud_epoch;
-                        st.last_fetch_inv_epoch = cur_inv_epoch;
+                    if (inline_code != nullptr && inline_code == st.last_fetch_code) [[likely]] {
+                        cur_fetch[i] = &st.last_cached_fetch->data;
+                        if (cur_inv_epoch != 0u && cur_ud_epoch != 0u) {
+                            st.last_fetch_ud_epoch = cur_ud_epoch;
+                            st.last_fetch_inv_epoch = cur_inv_epoch;
+                        }
                     } else {
-                        st.last_fetch_ud_epoch = 0;
-                        st.last_fetch_inv_epoch = 0;
+                        cur_fetch[i] = lookup_fetch(info, &st);
+                        if (!cur_fetch[i]) {
+                            ++f.miss_program;
+                            return nullptr;
+                        }
+                        if (cur_inv_epoch != 0u && cur_ud_epoch != 0u && st.last_cached_fetch) {
+                            st.last_fetch_ud_epoch = cur_ud_epoch;
+                            st.last_fetch_inv_epoch = cur_inv_epoch;
+                        } else {
+                            st.last_fetch_ud_epoch = 0;
+                            st.last_fetch_inv_epoch = 0;
+                        }
                     }
                 }
             }
@@ -2606,6 +2827,7 @@ const GraphicsPipeline* PipelineCache::TryFastSelect(const DrawIndirectParams& p
         }
         if (spec_ok) {
             f.mru_way[set_idx] = static_cast<u8>(w);
+            f.last_winning_way = &way;
             for (u32 i = 0; i < way.num_stages; ++i) {
                 way.stages[i].program->last_used = way.stages[i].perm_idx;
             }

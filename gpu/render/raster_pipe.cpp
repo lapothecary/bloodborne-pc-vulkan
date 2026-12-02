@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include "render/raster_internal.h"
+#include "render/cpu2_opt.h"
 #include "render/direct_states.h"
 #include "render/vk_light_tile_batch.h"
 #include "render/vk_vsm_shadow_memo.h"
@@ -167,6 +168,8 @@ std::unordered_map<const char*, std::unordered_map<u32, u64>> drain_sites;
 
 void Rasterizer::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexcept {
     if (raw_regions && count > 0u && count <= 32u) {
+        const bool cpu2_opt = BbCpu2Opt::Enabled();
+        VAddr last_vsm_page = ~VAddr{0};
         for (u32 i = 0; i < count; ++i) {
             DirectCopyRegion reg{};
             std::memcpy(&reg, raw_regions + i * 6u, sizeof(reg));
@@ -176,7 +179,14 @@ void Rasterizer::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexc
                     [[unlikely]] {
                     VideoCore::DirectBuffers::NoteTransientCueWrite(reg.dst_va, reg.byte_size);
                 }
-                VsmShadowMemo::NoteBufferWriteGlobal(reg.dst_va, reg.byte_size);
+                const VAddr p0 = reg.dst_va >> 16;
+                const VAddr p1 = (reg.dst_va + reg.byte_size - 1u) >> 16;
+                if (cpu2_opt && p0 == p1 && p0 == last_vsm_page) {
+                    ++BbCpu2Opt::g_counters.vsm_page_skips;
+                } else {
+                    VsmShadowMemo::NoteBufferWriteGlobal(reg.dst_va, reg.byte_size);
+                    last_vsm_page = (p0 == p1) ? p0 : ~VAddr{0};
+                }
             }
         }
     }
@@ -187,7 +197,9 @@ void Rasterizer::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexc
         light_tile_batcher->NoteStageACpuCopyBatch(raw_regions, count);
     }
     if (object_vel_culler) {
-        object_vel_culler->NoteStageACpuCopyBatch(raw_regions, count);
+        const bool delegate_le2k =
+            BbCpu2Opt::Enabled() && light_tile_batcher && light_tile_batcher->IsShadowAwake();
+        object_vel_culler->NoteStageACpuCopyBatch(raw_regions, count, delegate_le2k);
     }
     if (vfx_ui_batcher) {
         vfx_ui_batcher->NoteStageACpuCopyBatch(raw_regions, count, liverpool->graphics_subm_seq);
@@ -1392,49 +1404,89 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             }
 
             if (pass_ok) [[likely]] {
-                const bool skip_cb_bind = (cur_cmode == Gcn::ColorControl::OperationMode::Disable);
-                const s32 num_cb_slots = std::bit_width(gkey.mrt_mask);
-                u8 active_cb_mask = 0u;
-                if (!skip_cb_bind) {
-                    for (s32 cb = 0; cb < num_cb_slots; ++cb) {
-                        if ((gkey.mrt_mask & (1u << cb)) != 0u && regs.color_buffers[cb] &&
-                            regs.color_target_mask.GetMask(cb) != 0u) {
-                            active_cb_mask |= static_cast<u8>(1u << cb);
-                        }
-                    }
-                }
-                const bool want_depth =
-                    (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-                    (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
-                const bool want_cb0_hint =
-                    (active_cb_mask == 0u) && want_depth && bool(regs.color_buffers[0]);
-                const u64 cur_targets_sig = ComputeNativeTargetsSig(
-                    regs, liverpool->last_cb_extent.data(), liverpool->last_cb_uid.data(),
-                    liverpool->last_db_extent, liverpool->last_db_uid, active_cb_mask, want_depth,
-                    want_cb0_hint);
+                const bool cpu2_opt = BbCpu2Opt::Enabled();
                 const bool is_clear_draw =
                     regs.depth_render_control.depth_clear_enable ||
                     regs.depth_render_control.stencil_clear_enable;
-                const u32 cur_cb_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw;
-                const u32 cur_msaa = u32(regs.aa_config.msaa_num_samples);
-                const bool cur_dwrite = bool(regs.depth_control.depth_write_enable);
-                const bool cur_wsten = regs.WritesStencil();
-                const bool cur_dvalid = regs.depth_buffer.DepthValid();
-                const bool cur_svalid = regs.depth_buffer.StencilValid();
-                const bool need_begin_pass =
-                    !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SteadyPassMemo) ||
-                    !native_stage_a_pass.valid || is_clear_draw ||
-                    cur_cb_mask != native_stage_a_pass.cb_mask ||
-                    gkey.mrt_mask != native_stage_a_pass.mrt_mask ||
-                    u32(cur_cmode) != native_stage_a_pass.color_mode ||
-                    cur_msaa != native_stage_a_pass.msaa_samples ||
-                    cur_dwrite != native_stage_a_pass.depth_write ||
-                    cur_wsten != native_stage_a_pass.writes_stencil ||
-                    cur_dvalid != native_stage_a_pass.depth_valid ||
-                    cur_svalid != native_stage_a_pass.stencil_valid ||
-                    liverpool->last_cb_uid != native_stage_a_pass.cb_uid ||
-                    liverpool->last_db_uid != native_stage_a_pass.db_uid ||
-                    cur_targets_sig != native_stage_a_pass.targets_sig;
+                const u64 cur_ns_epoch = liverpool->pso_non_shader_epoch;
+                u8 active_cb_mask = 0u;
+                bool want_depth = false;
+                bool want_cb0_hint = false;
+                u64 cur_targets_sig = 0u;
+                u32 cur_cb_mask = 0u;
+                u32 cur_msaa = 0u;
+                bool cur_dwrite = false;
+                bool cur_wsten = false;
+                bool cur_dvalid = false;
+                bool cur_svalid = false;
+                bool need_begin_pass = true;
+
+                ++BbCpu2Opt::g_counters.pass_skip_total;
+                const bool steady_memo_on =
+                    bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SteadyPassMemo);
+                if (cpu2_opt && steady_memo_on && !batch_override && !is_clear_draw &&
+                    native_stage_a_pass.valid &&
+                    native_stage_a_pass.last_non_shader_epoch == cur_ns_epoch &&
+                    gkey.mrt_mask == native_stage_a_pass.mrt_mask &&
+                    liverpool->last_db_uid == native_stage_a_pass.db_uid &&
+                    liverpool->last_db_extent.raw == native_stage_a_pass.db_extent_raw &&
+                    liverpool->last_cb_uid == native_stage_a_pass.cb_uid &&
+                    std::memcmp(liverpool->last_cb_extent.data(),
+                                native_stage_a_pass.cb_extent_raw.data(),
+                                sizeof(native_stage_a_pass.cb_extent_raw)) == 0) [[likely]] {
+                    active_cb_mask = native_stage_a_pass.active_cb_mask;
+                    want_depth = native_stage_a_pass.want_depth;
+                    want_cb0_hint = native_stage_a_pass.want_cb0_hint;
+                    cur_targets_sig = native_stage_a_pass.targets_sig;
+                    cur_cb_mask = native_stage_a_pass.cb_mask;
+                    cur_msaa = native_stage_a_pass.msaa_samples;
+                    cur_dwrite = native_stage_a_pass.depth_write;
+                    cur_wsten = native_stage_a_pass.writes_stencil;
+                    cur_dvalid = native_stage_a_pass.depth_valid;
+                    cur_svalid = native_stage_a_pass.stencil_valid;
+                    need_begin_pass = false;
+                    ++BbCpu2Opt::g_counters.pass_skip_hits;
+                } else {
+                    const bool skip_cb_bind = (cur_cmode == Gcn::ColorControl::OperationMode::Disable);
+                    const s32 num_cb_slots = std::bit_width(gkey.mrt_mask);
+                    if (!skip_cb_bind) {
+                        for (s32 cb = 0; cb < num_cb_slots; ++cb) {
+                            if ((gkey.mrt_mask & (1u << cb)) != 0u && regs.color_buffers[cb] &&
+                                regs.color_target_mask.GetMask(cb) != 0u) {
+                                active_cb_mask |= static_cast<u8>(1u << cb);
+                            }
+                        }
+                    }
+                    want_depth =
+                        (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+                    want_cb0_hint =
+                        (active_cb_mask == 0u) && want_depth && bool(regs.color_buffers[0]);
+                    cur_targets_sig = ComputeNativeTargetsSig(
+                        regs, liverpool->last_cb_extent.data(), liverpool->last_cb_uid.data(),
+                        liverpool->last_db_extent, liverpool->last_db_uid, active_cb_mask, want_depth,
+                        want_cb0_hint);
+                    cur_cb_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw;
+                    cur_msaa = u32(regs.aa_config.msaa_num_samples);
+                    cur_dwrite = bool(regs.depth_control.depth_write_enable);
+                    cur_wsten = regs.WritesStencil();
+                    cur_dvalid = regs.depth_buffer.DepthValid();
+                    cur_svalid = regs.depth_buffer.StencilValid();
+                    need_begin_pass =
+                        !steady_memo_on ||
+                        !native_stage_a_pass.valid || is_clear_draw ||
+                        cur_cb_mask != native_stage_a_pass.cb_mask ||
+                        gkey.mrt_mask != native_stage_a_pass.mrt_mask ||
+                        u32(cur_cmode) != native_stage_a_pass.color_mode ||
+                        cur_msaa != native_stage_a_pass.msaa_samples ||
+                        cur_dwrite != native_stage_a_pass.depth_write ||
+                        cur_wsten != native_stage_a_pass.writes_stencil ||
+                        cur_dvalid != native_stage_a_pass.depth_valid ||
+                        cur_svalid != native_stage_a_pass.stencil_valid ||
+                        liverpool->last_cb_uid != native_stage_a_pass.cb_uid ||
+                        liverpool->last_db_uid != native_stage_a_pass.db_uid ||
+                        cur_targets_sig != native_stage_a_pass.targets_sig;
+                }
 
                 const auto n_stages = gpipe->GetStages();
                 const BatchedLightStageOverride* vs_ovr =
@@ -1745,14 +1797,16 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 bool n_resolve = false;
                 boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS> n_ring;
                 std::array<Gcn::Buffer, Shader::NUM_BUFFERS> stage_vsharps;
+                auto* const smp_l1 = cpu2_opt ? stage_a_smp_cache.data() : nullptr;
                 u32 emit_slot = 0u;
                 for (const auto* stage : n_stages) {
                     if (!stage) {
                         continue;
                     }
+                    const u32 cur_slot = emit_slot;
                     const auto* st_ovr =
-                        (batch_override && emit_slot < batch_override->stages.size())
-                            ? &batch_override->stages[emit_slot]
+                        (batch_override && cur_slot < batch_override->stages.size())
+                            ? &batch_override->stages[cur_slot]
                             : nullptr;
                     ++emit_slot;
                     if (!n_ok) {
@@ -1805,16 +1859,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         st_ovr ? st_ovr->flattened_ud_buf
                                : std::span<const u32>{stage->flattened_ud_buf};
                     const u32* const flat = st_flat.data();
+                    const u32 img_contig =
+                        (cur_slot < ns.img_contig_mask.size()) ? ns.img_contig_mask[cur_slot] : 0u;
                     for (u32 i = 0; i < num_srvs; ++i) {
                         const auto& idesc = stage->images[i];
                         const auto& sf = idesc.sharp_fetch;
                         u32 raw_dw[8];
-                        const u32 o0 = sf.offsets[0];
-                        if (sf.offsets[1] == o0 + 1u && sf.offsets[2] == o0 + 2u &&
-                            sf.offsets[3] == o0 + 3u && sf.offsets[4] == o0 + 4u &&
-                            sf.offsets[5] == o0 + 5u && sf.offsets[6] == o0 + 6u &&
-                            sf.offsets[7] == o0 + 7u) [[likely]] {
-                            std::memcpy(raw_dw, flat + o0, sizeof(raw_dw));
+                        if ((img_contig & (1u << i)) != 0u) [[likely]] {
+                            std::memcpy(raw_dw, flat + sf.offsets[0], sizeof(raw_dw));
                         } else {
                             for (u32 k = 0; k < 8u; ++k) {
                                 raw_dw[k] = flat[sf.offsets[k]];
@@ -1838,8 +1890,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                             dw7 = 0u;
                         } else {
                             // Verify the embedded `dw7` tag against `g_srv_slots[uid]` (`gen8` +
-                            // all 7 T# dwords `dw0..dw6`) so an evicted slot, in-place mutated T#,
-                            // or raw PM4 untagged T# is NEVER passed to Stage B with a stale tag!
+                            // all 7 T# dwords `dw0..dw6`) directly — on x86-64 `ValidateNativeSrvTag`
+                            // touches a single cache line with zero barriers (avoiding L1D thrash).
                             u64 qw0 = 0u, qw1 = 0u, qw2 = 0u;
                             std::memcpy(&qw0, &raw_dw[0], sizeof(u64));
                             std::memcpy(&qw1, &raw_dw[2], sizeof(u64));
@@ -1882,26 +1934,61 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                     if (!n_ok) {
                         break;
                     }
+                    const u16 smp_contig =
+                        (cur_slot < ns.smp_contig_mask.size()) ? ns.smp_contig_mask[cur_slot] : 0u;
                     for (u32 s = 0; s < num_smps; ++s) {
                         const auto& sdesc = stage->samplers[s];
-                        // `GetSharpDirect` applies any `post_op` (clamp overrides, single-LOD
-                        // aniso disable) and constant-folded dwords; `UnpackAndCleanSampler`
-                        // verifies the `dw3` tag AND all 16 bytes against `g_sampler_slots[uid]`.
-                        Gcn::Sampler raw_s = sdesc.GetSharpDirect(flat);
-                        u16 uid = VideoCore::DirectTextures::UnpackAndCleanSampler(raw_s);
-                        if (uid == 0u) [[unlikely]] {
-                            if (!allow_raw_intern) {
-                                note_rej(NativeStageAReject::SmpTag);
-                                n_ok = false;
-                                break;
+                        // Fast contiguous 16-byte load when `post_op == None` and all 4 dwords are
+                        // adjacent; Stage-A L1 cache skips `g_sampler_slots` atomic loads since
+                        // sampler UIDs are strictly append-only.
+                        u64 raw_q[2];
+                        if ((smp_contig & static_cast<u16>(1u << s)) != 0u) [[likely]] {
+                            std::memcpy(raw_q, flat + sdesc.sharp_fetch.offsets[0], sizeof(raw_q));
+                        } else {
+                            const Gcn::Sampler raw_s = sdesc.GetSharpDirect(flat);
+                            std::memcpy(raw_q, &raw_s, sizeof(raw_q));
+                        }
+                        const u32 dw3 = static_cast<u32>(raw_q[1] >> 32);
+                        const u64 clean_qw0 = raw_q[0];
+                        const u64 clean_qw1 =
+                            raw_q[1] & ~(u64(VideoCore::DirectTextures::kSamplerTagMask) << 32);
+                        u16 uid = 0u;
+                        ++BbCpu2Opt::g_counters.smp_l1_total;
+                        if (smp_l1 &&
+                            ((dw3 >> 24) & 0x3Fu) == VideoCore::DirectTextures::kSamplerTagMagic)
+                            [[likely]] {
+                            const u16 cand_uid = static_cast<u16>((dw3 >> 12) & 0xFFFu);
+                            if (cand_uid != 0u) [[likely]] {
+                                const auto& ce = smp_l1[cand_uid & (kStageASmpCacheSize - 1u)];
+                                if (ce.uid == cand_uid && ce.clean_qw0 == clean_qw0 &&
+                                    ce.clean_qw1 == clean_qw1) [[likely]] {
+                                    uid = cand_uid;
+                                    ++BbCpu2Opt::g_counters.smp_l1_hits;
+                                }
                             }
-                            u32 tmp_s[4];
-                            std::memcpy(tmp_s, &raw_s, sizeof(tmp_s));
-                            uid = VideoCore::DirectTextures::RegisterNativeSampler(tmp_s);
-                            if (uid == 0u) {
-                                note_rej(NativeStageAReject::SmpTag);
-                                n_ok = false;
-                                break;
+                        }
+                        if (uid == 0u) [[unlikely]] {
+                            Gcn::Sampler raw_s{};
+                            std::memcpy(&raw_s, raw_q, sizeof(raw_s));
+                            uid = VideoCore::DirectTextures::UnpackAndCleanSampler(raw_s);
+                            if (uid == 0u) [[unlikely]] {
+                                if (!allow_raw_intern) {
+                                    note_rej(NativeStageAReject::SmpTag);
+                                    n_ok = false;
+                                    break;
+                                }
+                                u32 tmp_s[4];
+                                std::memcpy(tmp_s, &raw_s, sizeof(tmp_s));
+                                uid = VideoCore::DirectTextures::RegisterNativeSampler(tmp_s);
+                                if (uid == 0u) {
+                                    note_rej(NativeStageAReject::SmpTag);
+                                    n_ok = false;
+                                    break;
+                                }
+                            }
+                            if (smp_l1) {
+                                smp_l1[uid & (kStageASmpCacheSize - 1u)] =
+                                    StageASmpCacheEntry{clean_qw0, clean_qw1, uid, 0u, 0u};
                             }
                         }
                         *bout++ = (s << 16) | u32(uid);
@@ -1917,14 +2004,18 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         (gkey.motion_vectors != 0u && stage->sw_stage == Shader::SwStage::Vertex);
                     const bool is_vs_occ =
                         (occ_gbuf_cand && stage->sw_stage == Shader::SwStage::Vertex);
-                    for (u32 b = 0; b < num_cbs; ++b) {
-                        const RingBinding* hit_rb = nullptr;
-                        for (const auto& rb : n_ring) {
-                            if (rb.index == b) {
-                                hit_rb = &rb;
-                                break;
-                            }
+                    std::array<s8, Shader::NUM_BUFFERS> ring_idx_by_slot;
+                    ring_idx_by_slot.fill(-1);
+                    for (u32 ri = 0; ri < static_cast<u32>(n_ring.size()); ++ri) {
+                        const u32 slot_i = n_ring[ri].index;
+                        if (slot_i < Shader::NUM_BUFFERS && ring_idx_by_slot[slot_i] < 0) {
+                            ring_idx_by_slot[slot_i] = static_cast<s8>(ri);
                         }
+                    }
+                    for (u32 b = 0; b < num_cbs; ++b) {
+                        const s8 ri = ring_idx_by_slot[b];
+                        const RingBinding* hit_rb =
+                            (ri >= 0) ? &n_ring[static_cast<u32>(ri)] : nullptr;
                         const auto& desc = stage->buffers[b];
                         bb_native_stream::NativeConstBinding cb{};
                         cb.slot = static_cast<u16>(b);
@@ -2077,6 +2168,15 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                         native_stage_a_pass.stencil_valid = cur_svalid;
                         native_stage_a_pass.cb_uid = liverpool->last_cb_uid;
                         native_stage_a_pass.db_uid = liverpool->last_db_uid;
+                        native_stage_a_pass.active_cb_mask = active_cb_mask;
+                        native_stage_a_pass.want_depth = want_depth;
+                        native_stage_a_pass.want_cb0_hint = want_cb0_hint;
+                        native_stage_a_pass.db_extent_raw = liverpool->last_db_extent.raw;
+                        std::memcpy(native_stage_a_pass.cb_extent_raw.data(),
+                                    liverpool->last_cb_extent.data(),
+                                    sizeof(native_stage_a_pass.cb_extent_raw));
+                        native_stage_a_pass.last_non_shader_epoch =
+                            batch_override ? 0u : cur_ns_epoch;
                         native_stage_a_pass.targets_sig = cur_targets_sig;
                     } else {
                         native_stage_a_pass.valid = false;
@@ -2654,6 +2754,15 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             native_stage_a_pass.stencil_valid = regs.depth_buffer.StencilValid();
             native_stage_a_pass.cb_uid = liverpool->last_cb_uid;
             native_stage_a_pass.db_uid = liverpool->last_db_uid;
+            native_stage_a_pass.active_cb_mask = active_cb_mask;
+            native_stage_a_pass.want_depth = want_depth;
+            native_stage_a_pass.want_cb0_hint = want_cb0_hint;
+            native_stage_a_pass.db_extent_raw = liverpool->last_db_extent.raw;
+            std::memcpy(native_stage_a_pass.cb_extent_raw.data(),
+                        liverpool->last_cb_extent.data(),
+                        sizeof(native_stage_a_pass.cb_extent_raw));
+            native_stage_a_pass.last_non_shader_epoch =
+                batch_override ? 0u : liverpool->pso_non_shader_epoch;
             native_stage_a_pass.targets_sig = ComputeNativeTargetsSig(
                 regs, liverpool->last_cb_extent.data(), liverpool->last_cb_uid.data(),
                 liverpool->last_db_extent, liverpool->last_db_uid, active_cb_mask, want_depth,

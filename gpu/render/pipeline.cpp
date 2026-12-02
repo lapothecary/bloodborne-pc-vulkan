@@ -16,6 +16,7 @@
 #include "render/gfx_push_state_tracker.h"
 #include "render/pipeline.h"
 #include "render/native_stream_consumer.h"
+#include "render/vk_light_tile_batch.h"
 #include "render/scheduler.h"
 #include "shader/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader/backend/spirv/emit_spirv_quad_rect.h"
@@ -869,6 +870,31 @@ GraphicsPipeline::GraphicsPipeline(
         }
         if (raw_smp_ok) {
             ns.flags |= NativeStreamMeta::kRawSmpOk;
+        }
+        // Precompute Stage-A culler/batcher eligibility bits once per pipeline so `Rasterizer::Draw`
+        // skips non-matching cullers & their `BB_SECTION` timers in a single bit-test.
+        const Shader::Info* st_vs = stages[u32(Shader::SwStage::Vertex)];
+        const Shader::Info* st_ps = stages[u32(Shader::SwStage::Fragment)];
+        const Shader::Info* st_gs = stages[u32(Shader::SwStage::Geometry)];
+        const Shader::Info* st_hs = stages[u32(Shader::SwStage::TessellationControl)];
+        const Shader::Info* st_ds = stages[u32(Shader::SwStage::TessellationEval)];
+        if (st_vs && st_ps && !st_gs && !st_hs && !st_ds &&
+            st_vs->pgm_hash == 0x000000008747a367ULL && !st_vs->uses_dma && !st_ps->uses_dma &&
+            LightTileBatcher::IsBatchedLightAccPsHash(st_ps->pgm_hash)) {
+            ns.flags |= NativeStreamMeta::kCullLight;
+        }
+        if (st_ps && (st_ps->pgm_hash == 0x00000000749e4f9eULL ||
+                      st_ps->pgm_hash == 0x00000000b25e4faeULL ||
+                      st_ps->pgm_hash == 0x0000000034bc187cULL)) {
+            ns.flags |= NativeStreamMeta::kCullVel;
+        }
+        if (st_vs && !st_gs &&
+            (st_vs->pgm_hash == 0x0000000024042a9bULL ||
+             st_vs->pgm_hash == 0x00000000e94b5b06ULL ||
+             st_vs->pgm_hash == 0x00000000a400228bULL ||
+             st_vs->pgm_hash == 0x000000004cd21a0fULL ||
+             st_vs->pgm_hash == 0x0000000041ae600fULL)) {
+            ns.flags |= NativeStreamMeta::kCullVfx;
         }
     }
     const auto debug_name = GetDebugString();

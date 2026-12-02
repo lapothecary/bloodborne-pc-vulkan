@@ -13,7 +13,9 @@
 #include <immintrin.h>
 
 #include "buffers/direct_buffers.h"
+#include "render/cpu2_opt.h"
 #include "render/raster_internal.h"
+#include "render/vk_light_tile_batch.h"
 #include "render/vk_vsm_shadow_memo.h"
 #include "shim/bbport_frame_rate.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
@@ -190,6 +192,9 @@ void ObjectVelocityCuller::InvalidateCpuShadow(VAddr addr, u64 size) noexcept {
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
     if (!occ_keep_awake && cur_frame > last_stage_a_active_frame + kShadowSleepFrames) {
         shadow_awake = false;
+        has_tiny_small = false;
+        large_min_va = ~VAddr{0};
+        large_max_va = 0;
         ++coarse_wipe_bias;
         pair_memo.fill(PairMemoEntry{});
         return;
@@ -218,35 +223,37 @@ void ObjectVelocityCuller::InvalidateCpuShadow(VAddr addr, u64 size) noexcept {
     }
 
     // Exact per-slot invalidation for `<= 32 KiB` writes (never invalidates neighboring CBs):
-    {
-        const VAddr p_lo = (addr >= kTinySlotStride) ? ((addr - kTinySlotStride) >> 9) : 0ULL;
-        const VAddr p_hi = (end - 1u) >> 9;
-        for (VAddr p = p_lo; p <= p_hi; ++p) {
-            const size_t set_base = TinyPageSet(p) * kTinyWays;
-            for (size_t w = 0; w < kTinyWays; ++w) {
-                auto& slot = tiny_meta[set_base + w];
-                if (slot.byte_size != 0u && slot.dst_va < end &&
-                    addr < (slot.dst_va + slot.byte_size)) {
-                    slot.byte_size = 0u;
+    if (has_tiny_small) {
+        {
+            const VAddr p_lo = (addr >= kTinySlotStride) ? ((addr - kTinySlotStride) >> 9) : 0ULL;
+            const VAddr p_hi = (end - 1u) >> 9;
+            for (VAddr p = p_lo; p <= p_hi; ++p) {
+                const size_t set_base = TinyPageSet(p) * kTinyWays;
+                for (size_t w = 0; w < kTinyWays; ++w) {
+                    auto& slot = tiny_meta[set_base + w];
+                    if (slot.byte_size != 0u && slot.dst_va < end &&
+                        addr < (slot.dst_va + slot.byte_size)) {
+                        slot.byte_size = 0u;
+                    }
+                }
+            }
+        }
+        {
+            const VAddr p_lo = (addr >= kMaxSmallBytes) ? ((addr - kMaxSmallBytes) >> 11) : 0ULL;
+            const VAddr p_hi = (end - 1u) >> 11;
+            for (VAddr p = p_lo; p <= p_hi; ++p) {
+                const size_t set_base = SmallPageSet(p) * kSmallWays;
+                for (size_t w = 0; w < kSmallWays; ++w) {
+                    auto& slot = small_meta[set_base + w];
+                    if (slot.byte_size != 0u && slot.dst_va < end &&
+                        addr < (slot.dst_va + slot.byte_size)) {
+                        slot.byte_size = 0u;
+                    }
                 }
             }
         }
     }
-    {
-        const VAddr p_lo = (addr >= kMaxSmallBytes) ? ((addr - kMaxSmallBytes) >> 11) : 0ULL;
-        const VAddr p_hi = (end - 1u) >> 11;
-        for (VAddr p = p_lo; p <= p_hi; ++p) {
-            const size_t set_base = SmallPageSet(p) * kSmallWays;
-            for (size_t w = 0; w < kSmallWays; ++w) {
-                auto& slot = small_meta[set_base + w];
-                if (slot.byte_size != 0u && slot.dst_va < end &&
-                    addr < (slot.dst_va + slot.byte_size)) {
-                    slot.byte_size = 0u;
-                }
-            }
-        }
-    }
-    {
+    if (large_max_va != 0u && addr < large_max_va && end > large_min_va) {
         const VAddr p_lo = (addr >= kMaxLargeBytes) ? ((addr - kMaxLargeBytes) >> 15) : 0ULL;
         const VAddr p_hi = (end - 1u) >> 15;
         for (VAddr p = p_lo; p <= p_hi; ++p) {
@@ -262,7 +269,8 @@ void ObjectVelocityCuller::InvalidateCpuShadow(VAddr addr, u64 size) noexcept {
     }
 }
 
-void ObjectVelocityCuller::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexcept {
+void ObjectVelocityCuller::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count,
+                                                  bool delegate_le2k_to_light) noexcept {
     if (!shadow_awake || !raw_regions || count == 0u || count > 32u ||
         (!Enabled() && !occ_keep_awake)) [[likely]] {
         return;
@@ -270,14 +278,34 @@ void ObjectVelocityCuller::NoteStageACpuCopyBatch(const u32* raw_regions, u32 co
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
     if (!occ_keep_awake && cur_frame > last_stage_a_active_frame + kShadowSleepFrames) {
         shadow_awake = false;
+        has_tiny_small = false;
+        large_min_va = ~VAddr{0};
+        large_max_va = 0;
         ++coarse_wipe_bias;
         pair_memo.fill(PairMemoEntry{});
         return;
+    }
+    if (delegate_le2k_to_light && has_tiny_small) [[unlikely]] {
+        for (auto& s : tiny_meta) {
+            s.byte_size = 0u;
+        }
+        for (auto& s : small_meta) {
+            s.byte_size = 0u;
+        }
+        has_tiny_small = false;
     }
     for (u32 i = 0; i < count; ++i) {
         Rasterizer::DirectCopyRegion reg{};
         std::memcpy(&reg, raw_regions + i * 6u, sizeof(reg));
         if (!reg.dst_va || reg.byte_size == 0u) {
+            continue;
+        }
+        if (delegate_le2k_to_light && reg.byte_size <= kMaxSmallBytes) [[likely]] {
+            ++BbCpu2Opt::g_counters.vel_dup_skips;
+            if (large_max_va != 0u && reg.dst_va < large_max_va &&
+                (reg.dst_va + reg.byte_size) > large_min_va) [[unlikely]] {
+                InvalidateCpuShadow(reg.dst_va, reg.byte_size);
+            }
             continue;
         }
         if (reg.reserved != gx_direct_vk::kCopyFlagKnownCpuSource || !reg.src_va ||
@@ -300,6 +328,7 @@ void ObjectVelocityCuller::NoteStageACpuCopyBatch(const u32* raw_regions, u32 co
         // byte_size)` slot with valid coarse epochs cannot overlap any other live slot and skips
         // the cross-tier multi-page `InvalidateCpuShadow` scan (~500 slot checks saved per copy).
         if (reg.byte_size <= kMaxTinyPivot) {
+            has_tiny_small = true;
             const size_t set_base = TinyPageSet(reg.dst_va >> 9) * kTinyWays;
             for (size_t w = 0; w < kTinyWays; ++w) {
                 auto& s = tiny_meta[set_base + w];
@@ -334,6 +363,7 @@ void ObjectVelocityCuller::NoteStageACpuCopyBatch(const u32* raw_regions, u32 co
             std::memcpy(&tiny_bytes[victim * size_t(kTinySlotStride)],
                         reinterpret_cast<const void*>(reg.src_va), reg.byte_size);
         } else if (reg.byte_size <= kMaxSmallBytes) {
+            has_tiny_small = true;
             const size_t set_base = SmallPageSet(reg.dst_va >> 11) * kSmallWays;
             for (size_t w = 0; w < kSmallWays; ++w) {
                 auto& s = small_meta[set_base + w];
@@ -399,6 +429,8 @@ void ObjectVelocityCuller::NoteStageACpuCopyBatch(const u32* raw_regions, u32 co
             dst.upload_gen = gen;
             dst.coarse_e0 = ce0;
             dst.coarse_e1 = ce1;
+            large_min_va = std::min(large_min_va, reg.dst_va);
+            large_max_va = std::max(large_max_va, reg.dst_va + reg.byte_size);
             std::memcpy(&large_bytes[victim * size_t(kMaxLargeBytes)],
                         reinterpret_cast<const void*>(reg.src_va), reg.byte_size);
         }
@@ -413,7 +445,7 @@ const u8* ObjectVelocityCuller::LookupCpuShadow(VAddr addr, u32 min_bytes, u32 s
     }
 
     auto try_tiny = [&]() -> const u8* {
-        if (min_bytes > kMaxTinyPivot) {
+        if (!has_tiny_small || min_bytes > kMaxTinyPivot) {
             return nullptr;
         }
         const VAddr page = addr >> 9;
@@ -450,7 +482,7 @@ const u8* ObjectVelocityCuller::LookupCpuShadow(VAddr addr, u32 min_bytes, u32 s
     };
 
     auto try_small = [&]() -> const u8* {
-        if (min_bytes > kMaxSmallBytes) {
+        if (!has_tiny_small || min_bytes > kMaxSmallBytes) {
             return nullptr;
         }
         const VAddr page = addr >> 11;
@@ -487,6 +519,9 @@ const u8* ObjectVelocityCuller::LookupCpuShadow(VAddr addr, u32 min_bytes, u32 s
     };
 
     auto try_large = [&]() -> const u8* {
+        if (large_max_va == 0u || addr >= large_max_va || (addr + min_bytes) <= large_min_va) {
+            return nullptr;
+        }
         const VAddr page = addr >> 15;
         for (u32 step = 0; step < 2u; ++step) {
             if (step == 1u && page == 0u) {
@@ -693,10 +728,21 @@ bool ObjectVelocityCuller::TryCullDraw(Rasterizer& rasterizer, const GraphicsPip
         }
 
         // Tier 1: Stage-A CPU shadow (`CopyBufferBatch` with `kCopyFlagKnownCpuSource`).
+        // `<= 2048 B` CBs are shared with `LightTileBatcher`'s shadow (zero duplicate copies).
         u32 shadow_rem = 0u;
         u64 shadow_gen = 0ULL;
         const u32 hint_sz = static_cast<u32>(std::min<u64>(raw_sz, kMaxLargeBytes));
-        if (const u8* sh = LookupCpuShadow(addr, min_bytes, hint_sz, &shadow_rem, &shadow_gen)) {
+        const u8* sh = LookupCpuShadow(addr, min_bytes, hint_sz, &shadow_rem, &shadow_gen);
+        if (!sh && min_bytes <= LightTileBatcher::kMaxShadowBytes &&
+            rasterizer.light_tile_batcher) {
+            u32 l_ver = 0u;
+            sh = rasterizer.light_tile_batcher->LookupCpuShadow(addr, min_bytes, &shadow_rem,
+                                                                &l_ver);
+            if (sh) {
+                shadow_gen = (1ULL << 63) | static_cast<u64>(l_ver);
+            }
+        }
+        if (sh) {
             const u64 bounded = (raw_sz >= min_bytes && raw_sz <= kMaxLargeBytes)
                                     ? std::min<u64>(raw_sz, shadow_rem)
                                     : u64(shadow_rem);

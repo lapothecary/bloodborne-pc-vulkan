@@ -1379,10 +1379,27 @@ private:
         std::array<u16, Gcn::NUM_COLOR_BUFFERS> cb_uid{};
         u16 db_uid = 0;
         u16 last_rs_id = 0;
+        u8 active_cb_mask = 0;
+        bool want_depth = false;
+        bool want_cb0_hint = false;
+        u32 db_extent_raw = 0;
+        std::array<u32, Gcn::NUM_COLOR_BUFFERS> cb_extent_raw{};
+        u64 last_non_shader_epoch = 0;
         u64 targets_sig = 0;
         u64 last_dyn_epoch = 0;
         bb_native_stream::SetDynamicStatePayload last_dyn{};
     } native_stage_a_pass{};
+    // Stage-A compact L1 cache for zero-atomic append-only sampler UID lookup (1.5 KiB, 99.3% hit;
+    // written & read strictly on Stage A / bb:GpuComm; zero static TLS).
+    struct StageASmpCacheEntry {
+        u64 clean_qw0 = 0;
+        u64 clean_qw1 = 0;
+        u16 uid = 0;
+        u16 pad = 0;
+        u32 pad2 = 0;
+    };
+    static constexpr u32 kStageASmpCacheSize = 64u;
+    std::array<StageASmpCacheEntry, kStageASmpCacheSize> stage_a_smp_cache{};
     std::unique_ptr<NativeStreamConsumer> native_consumer;
     alignas(64) std::array<std::array<u32, kMaxCachedStageWords>, Shader::MaxStageTypes>
         stage_b_ud_cache{};

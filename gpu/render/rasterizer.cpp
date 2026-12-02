@@ -7,6 +7,7 @@
 #include <string>
 #include <filesystem>
 #include "render/raster_internal.h"
+#include "render/cpu2_opt.h"
 #include "render/native_stream_shadow.h"
 #include "render/shader_hle.h"
 #include "render/vk_light_tile_batch.h"
@@ -3052,6 +3053,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         }
         {
             BB_SECTION(ACullBatch);
+            const bool cpu2_opt = BbCpu2Opt::Enabled();
+            const u8 ns_flags = pipeline->GetNativeStreamMeta().flags;
             {
                 BB_SECTION(ACullMicro);
                 if (OnStageA() && TryCullMicroShadowDraw(pipeline, is_indexed)) {
@@ -3066,16 +3069,28 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                 }
             }
             if (light_tile_batcher) {
-                BB_SECTION(ACullLight);
-                if (light_tile_batcher->TryBatchDraw(*this, pipeline, used_prepared, is_indexed,
-                                                     index_offset)) {
-                    return;
+                if (!cpu2_opt ||
+                    ((ns_flags & GraphicsPipeline::NativeStreamMeta::kCullLight) != 0u &&
+                     !is_indexed && index_offset == 0u)) {
+                    BB_SECTION(ACullLight);
+                    if (light_tile_batcher->TryBatchDraw(*this, pipeline, used_prepared, is_indexed,
+                                                         index_offset)) {
+                        return;
+                    }
+                } else {
+                    ++BbCpu2Opt::g_counters.cull_pre_skips;
                 }
             }
             if (object_vel_culler) {
-                BB_SECTION(ACullVel);
-                if (object_vel_culler->TryCullDraw(*this, pipeline, is_indexed)) {
-                    return;
+                if (!cpu2_opt ||
+                    ((ns_flags & GraphicsPipeline::NativeStreamMeta::kCullVel) != 0u &&
+                     is_indexed)) {
+                    BB_SECTION(ACullVel);
+                    if (object_vel_culler->TryCullDraw(*this, pipeline, is_indexed)) {
+                        return;
+                    }
+                } else {
+                    ++BbCpu2Opt::g_counters.cull_pre_skips;
                 }
             }
             if (run_stage_a_occ &&
@@ -3084,10 +3099,16 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                 return;
             }
             if (vfx_ui_batcher) {
-                BB_SECTION(ACullVfx);
-                if (vfx_ui_batcher->TryBatchDraw(*this, pipeline, used_prepared, is_indexed,
-                                                 index_offset)) {
-                    return;
+                if (!cpu2_opt ||
+                    (ns_flags & GraphicsPipeline::NativeStreamMeta::kCullVfx) != 0u ||
+                    vfx_ui_batcher->HasPendingDraws()) {
+                    BB_SECTION(ACullVfx);
+                    if (vfx_ui_batcher->TryBatchDraw(*this, pipeline, used_prepared, is_indexed,
+                                                     index_offset)) {
+                        return;
+                    }
+                } else {
+                    ++BbCpu2Opt::g_counters.cull_pre_skips;
                 }
             }
         }
