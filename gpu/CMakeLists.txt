@@ -150,6 +150,7 @@ add_own_shader(render/shaders/native_postfx_ssgi_prefilter.comp native_postfx_ss
 add_own_shader(render/shaders/native_postfx_ssgi_trace.comp native_postfx_ssgi_trace_comp)
 add_own_shader(render/shaders/native_postfx_ssgi_upsample.frag native_postfx_ssgi_upsample_frag)
 add_own_shader(render/shaders/native_postfx_tonemap.frag native_postfx_tonemap_frag)
+add_own_shader(render/shaders/native_postfx_tonemap_fused.frag native_postfx_tonemap_fused_frag)
 add_own_shader(render/shaders/csm_dyn_overlay.vert csm_dyn_overlay_vert)
 add_own_shader(render/shaders/csm_dyn_overlay.frag csm_dyn_overlay_frag)
 add_own_shader(render/shaders/bilateral_blur_2d.comp bilateral_blur_2d_comp)

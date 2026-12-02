@@ -24,6 +24,7 @@
 #include "bbgpu/shaders/native_postfx_ssgi_trace_comp.h"
 #include "bbgpu/shaders/native_postfx_ssgi_upsample_frag.h"
 #include "bbgpu/shaders/native_postfx_tonemap_frag.h"
+#include "bbgpu/shaders/native_postfx_tonemap_fused_frag.h"
 #include "buffers/buffer_cache.h"
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
@@ -185,6 +186,16 @@ constexpr u32 kShaderFlagCa = 1u << 2;
 constexpr u32 kShaderFlagTrueBlack = 1u << 3;
 constexpr u32 kShaderFlagBgraExport = 1u << 4;
 constexpr u32 kShaderFlagBloom = 1u << 5;
+constexpr u32 kShaderFlagMbFused = 1u << 6;
+constexpr u32 kShaderFlagDofFused = 1u << 7;
+
+struct FusedPostPush {
+    u32 width;
+    u32 height;
+    float inv_vel_w;
+    float inv_vel_h;
+};
+static_assert(sizeof(FusedPostPush) == 16);
 
 constexpr float kMinLogLum = -10.0f;
 constexpr float kMaxLogLum = 6.0f;
@@ -226,6 +237,14 @@ NativePostFx::NativePostFx(const Instance& instance_, Scheduler& scheduler_,
 bool NativePostFx::AsyncBloomEnabled() noexcept {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_ASYNC_POSTFX_BLOOM");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+bool NativePostFx::PostFxFusionEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_POSTFX_FUSION");
         return !(env && env[0] == '0');
     }();
     return enabled;
@@ -902,6 +921,81 @@ bool NativePostFx::EnsureInit() {
         }));
         tonemap_vs = vk::UniqueShaderModule(CompileSPV(FULLSCREEN_VERT, device), device);
         tonemap_fs = vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_TONEMAP_FRAG, device), device);
+    }
+
+    // 6b. Fused 3-in-1 Graphics pipeline layout & fragment shader (MotionBlur + DoF + Tonemap/LUT).
+    {
+        const std::array<vk::DescriptorSetLayoutBinding, 12> bindings{{
+            {.binding = 0,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 2,
+             .descriptorType = vk::DescriptorType::eSampler,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 3,
+             .descriptorType = vk::DescriptorType::eStorageBuffer,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 4,
+             .descriptorType = vk::DescriptorType::eUniformBuffer,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 5,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 6,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 7,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 8,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 9,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 10,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 11,
+             .descriptorType = vk::DescriptorType::eUniformBuffer,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+        }};
+        tonemap_fused_ds_layout = Check<"create postfx tonemap_fused ds layout">(
+            device.createDescriptorSetLayoutUnique({
+                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+                .bindingCount = u32(bindings.size()),
+                .pBindings = bindings.data(),
+            }));
+        const vk::PushConstantRange pc_range{
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+            .offset = 0,
+            .size = sizeof(FusedPostPush),
+        };
+        const vk::DescriptorSetLayout dsl = *tonemap_fused_ds_layout;
+        tonemap_fused_layout =
+            Check<"create postfx tonemap_fused layout">(device.createPipelineLayoutUnique({
+                .setLayoutCount = 1,
+                .pSetLayouts = &dsl,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &pc_range,
+            }));
+        tonemap_fused_fs =
+            vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_TONEMAP_FUSED_FRAG, device), device);
     }
 
     // 7. Half-Res L2-Resident SSGI pipelines (Prefilter + Trace + Bilateral Upsample).
@@ -1761,15 +1855,18 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
     scheduler.BumpPushConstantsEpoch();
 }
 
-bool NativePostFx::EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h) {
+bool NativePostFx::EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h, bool need_full_color) {
     const u32 vel_w = std::max(hdr_w / 2u, 16u);
     const u32 vel_h = std::max(hdr_h / 2u, 16u);
     const u32 tile_w = (vel_w + 15u) / 16u;
     const u32 tile_h = (vel_h + 15u) / 16u;
-    if (mb_vel_img && mb_tile_max_img && mb_color_img && mb_vel_extent.width == vel_w &&
-        mb_vel_extent.height == vel_h && mb_tile_extent.width == tile_w &&
-        mb_tile_extent.height == tile_h && mb_color_extent.width == hdr_w &&
-        mb_color_extent.height == hdr_h) {
+    const bool half_ok = mb_vel_img && mb_tile_max_img && mb_vel_extent.width == vel_w &&
+                         mb_vel_extent.height == vel_h && mb_tile_extent.width == tile_w &&
+                         mb_tile_extent.height == tile_h;
+    const bool full_ok =
+        !need_full_color ||
+        (mb_color_img && mb_color_extent.width == hdr_w && mb_color_extent.height == hdr_h);
+    if (half_ok && full_ok) {
         return true;
     }
 
@@ -1777,78 +1874,85 @@ bool NativePostFx::EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h) {
     const vk::Device device = instance.GetDevice();
     const VmaAllocator allocator = instance.GetAllocator();
 
-    mb_vel_view.reset();
-    mb_vel_img = VideoCore::HostImage(device, allocator);
-    mb_vel_img.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .extent = {vel_w, vel_h, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    mb_vel_view = Check<"create mb vel view">(device.createImageViewUnique({
-        .image = vk::Image(mb_vel_img),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
-    mb_vel_extent = vk::Extent2D{vel_w, vel_h};
+    if (!half_ok) {
+        mb_vel_view.reset();
+        mb_vel_img = VideoCore::HostImage(device, allocator);
+        mb_vel_img.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR16G16B16A16Sfloat,
+            .extent = {vel_w, vel_h, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        mb_vel_view = Check<"create mb vel view">(device.createImageViewUnique({
+            .image = vk::Image(mb_vel_img),
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR16G16B16A16Sfloat,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        mb_vel_extent = vk::Extent2D{vel_w, vel_h};
 
-    mb_tile_max_view.reset();
-    mb_tile_max_img = VideoCore::HostImage(device, allocator);
-    mb_tile_max_img.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR32Sfloat,
-        .extent = {tile_w, tile_h, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    mb_tile_max_view = Check<"create mb tile_max view">(device.createImageViewUnique({
-        .image = vk::Image(mb_tile_max_img),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR32Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
-    mb_tile_extent = vk::Extent2D{tile_w, tile_h};
+        mb_tile_max_view.reset();
+        mb_tile_max_img = VideoCore::HostImage(device, allocator);
+        mb_tile_max_img.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR32Sfloat,
+            .extent = {tile_w, tile_h, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        mb_tile_max_view = Check<"create mb tile_max view">(device.createImageViewUnique({
+            .image = vk::Image(mb_tile_max_img),
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR32Sfloat,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        mb_tile_extent = vk::Extent2D{tile_w, tile_h};
+    }
 
-    mb_color_view.reset();
-    mb_color_img = VideoCore::HostImage(device, allocator);
-    mb_color_img.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .extent = {hdr_w, hdr_h, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
-                 vk::ImageUsageFlagBits::eTransferSrc,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    mb_color_view = Check<"create mb color view">(device.createImageViewUnique({
-        .image = vk::Image(mb_color_img),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
-    mb_color_extent = vk::Extent2D{hdr_w, hdr_h};
+    if (need_full_color && !full_ok) {
+        mb_color_view.reset();
+        mb_color_img = VideoCore::HostImage(device, allocator);
+        mb_color_img.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR16G16B16A16Sfloat,
+            .extent = {hdr_w, hdr_h, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+                     vk::ImageUsageFlagBits::eTransferSrc,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        mb_color_view = Check<"create mb color view">(device.createImageViewUnique({
+            .image = vk::Image(mb_color_img),
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR16G16B16A16Sfloat,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        mb_color_extent = vk::Extent2D{hdr_w, hdr_h};
+    }
     return true;
 }
 
-bool NativePostFx::EnsureDofTargets(u32 hdr_w, u32 hdr_h) {
+bool NativePostFx::EnsureDofTargets(u32 hdr_w, u32 hdr_h, bool need_full_color) {
     const u32 half_w = std::max(hdr_w / 2u, 16u);
     const u32 half_h = std::max(hdr_h / 2u, 16u);
-    if (dof_coc_img && dof_bokeh_img && dof_color_img && dof_half_extent.width == half_w &&
-        dof_half_extent.height == half_h && dof_full_extent.width == hdr_w &&
-        dof_full_extent.height == hdr_h) {
+    const bool half_ok = dof_coc_img && dof_bokeh_img && dof_half_extent.width == half_w &&
+                         dof_half_extent.height == half_h;
+    const bool full_ok =
+        !need_full_color ||
+        (dof_color_img && dof_full_extent.width == hdr_w && dof_full_extent.height == hdr_h);
+    if (half_ok && full_ok) {
         return true;
     }
 
@@ -1879,11 +1983,15 @@ bool NativePostFx::EnsureDofTargets(u32 hdr_w, u32 hdr_h) {
         }));
     };
 
-    create_rgba16f(dof_coc_img, dof_coc_view, half_w, half_h);
-    create_rgba16f(dof_bokeh_img, dof_bokeh_view, half_w, half_h);
-    create_rgba16f(dof_color_img, dof_color_view, hdr_w, hdr_h);
-    dof_half_extent = vk::Extent2D{half_w, half_h};
-    dof_full_extent = vk::Extent2D{hdr_w, hdr_h};
+    if (!half_ok) {
+        create_rgba16f(dof_coc_img, dof_coc_view, half_w, half_h);
+        create_rgba16f(dof_bokeh_img, dof_bokeh_view, half_w, half_h);
+        dof_half_extent = vk::Extent2D{half_w, half_h};
+    }
+    if (need_full_color && !full_ok) {
+        create_rgba16f(dof_color_img, dof_color_view, hdr_w, hdr_h);
+        dof_full_extent = vk::Extent2D{hdr_w, hdr_h};
+    }
     return true;
 }
 
@@ -1947,6 +2055,71 @@ vk::Pipeline NativePostFx::GetOrCreateTonemapPipeline(vk::Format color_format) {
             }));
     const vk::Pipeline handle = *pipe;
     tonemap_pipelines.emplace(color_format, std::move(pipe));
+    return handle;
+}
+
+vk::Pipeline NativePostFx::GetOrCreateTonemapFusedPipeline(vk::Format color_format) {
+    if (auto it = tonemap_fused_pipelines.find(color_format);
+        it != tonemap_fused_pipelines.end()) {
+        return *it->second;
+    }
+
+    const vk::Device device = instance.GetDevice();
+    const std::array stages{
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eVertex,
+            .module = *tonemap_vs,
+            .pName = "main",
+        },
+        vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eFragment,
+            .module = *tonemap_fused_fs,
+            .pName = "main",
+        },
+    };
+    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+    const vk::PipelineInputAssemblyStateCreateInfo assembly{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+    const vk::PipelineRasterizationStateCreateInfo raster{.lineWidth = 1.0f};
+    const vk::PipelineMultisampleStateCreateInfo multisample{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+    };
+    const vk::PipelineColorBlendAttachmentState write_all{
+        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+    };
+    const vk::PipelineColorBlendStateCreateInfo blend{
+        .attachmentCount = 1,
+        .pAttachments = &write_all,
+    };
+    const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = u32(dynamic_states.size()),
+        .pDynamicStates = dynamic_states.data(),
+    };
+    const vk::PipelineRenderingCreateInfo rendering{
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &color_format,
+    };
+    auto pipe = Check<"create native postfx tonemap_fused pipeline">(
+        device.createGraphicsPipelineUnique(
+            {}, vk::GraphicsPipelineCreateInfo{
+                    .pNext = &rendering,
+                    .stageCount = u32(stages.size()),
+                    .pStages = stages.data(),
+                    .pVertexInputState = &vertex_input,
+                    .pInputAssemblyState = &assembly,
+                    .pViewportState = &viewport,
+                    .pRasterizationState = &raster,
+                    .pMultisampleState = &multisample,
+                    .pColorBlendState = &blend,
+                    .pDynamicState = &dynamic,
+                    .layout = *tonemap_fused_layout,
+                }));
+    const vk::Pipeline handle = *pipe;
+    tonemap_fused_pipelines.emplace(color_format, std::move(pipe));
     return handle;
 }
 
@@ -2185,11 +2358,19 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         }
     }
 
+    // 3-in-1 Pass Fusion eligibility: fuse full-res MotionBlur + DoF Composite into Tonemap
+    // when CA and MB debug visualization are inactive and render == output resolution.
+    // Eliminates both full-res FP16 intermediates (59 MiB VRAM @ 1440p) and ~118 MiB/f bandwidth.
+    const bool can_fuse_postfx = PostFxFusionEnabled() && !ca_on && !mb_debug_vis &&
+                                 render_extent.width == final_out_extent.width &&
+                                 render_extent.height == final_out_extent.height;
+
     const bool cam_moved = (args.flags & BbCp::DirectVk::kNativePostFlagCamMoved) != 0u;
     const bool mb_cam_active = mb_wanted && (mb_cam_lvl > 0) && has_depth && cam_moved;
     const bool mb_obj_active = mb_wanted && (mb_obj_lvl > 0) && has_vel && obj_moved;
     const bool mb_active = (mb_cam_active || mb_obj_active || mb_debug_vis) &&
-                           EnsureMotionBlurTargets(render_extent.width, render_extent.height);
+                           EnsureMotionBlurTargets(render_extent.width, render_extent.height,
+                                                   !can_fuse_postfx);
     // Pack #1 (#6 + #10): After >=2 consecutive static frames with neither camera nor object
     // motion, let Rasterizer skip the redundant 2-pass ps_abf92450 velocity dilation (which is
     // a mathematical no-op when v==0). Immediately cleared on any motion frame.
@@ -2206,9 +2387,24 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         }
     }
     const bool dof_active =
-        dof_wanted && has_depth && EnsureDofTargets(render_extent.width, render_extent.height);
+        dof_wanted && has_depth &&
+        EnsureDofTargets(render_extent.width, render_extent.height, !can_fuse_postfx);
     const bool bloom_on =
         bloom_flag_on && EnsureBloomPyramid(post_aa_extent.width, post_aa_extent.height);
+
+    const vk::Pipeline tm_fused_pipe =
+        (can_fuse_postfx && (mb_active || dof_active))
+            ? GetOrCreateTonemapFusedPipeline(out_image.info.pixel_format)
+            : vk::Pipeline{};
+    if (can_fuse_postfx && (mb_active || dof_active) && !tm_fused_pipe) {
+        return false;
+    }
+    const bool fuse_postfx = can_fuse_postfx && (mb_active || dof_active);
+    if (fuse_postfx && !logged_postfx_fusion) {
+        logged_postfx_fusion = true;
+        std::printf("NativePostFX: 3-in-1 Pass Fusion active (MotionBlur+DoF+Tonemap -> 1 "
+                    "full-res pass, BB_POSTFX_FUSION=0 to disable)\n");
+    }
 
     if (!reduced_proxy && !(wants_prepost_hdr && aa_res.executed)) {
         runtime.Transit(&hdr_image, vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -2219,7 +2415,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if ((mb_active || dof_active) && has_depth && depth_id && !reduced_proxy) {
         auto& depth_image = texture_cache.GetImage(depth_id);
         runtime.Transit(&depth_image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eFragmentShader,
                         vk::AccessFlagBits2::eShaderRead);
     }
     if (mb_active && has_vel && vel_id && !vel_transited_early) {
@@ -2432,6 +2629,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         dof_ubo.depth_jitter[2] = 0.0f;
         dof_ubo.depth_jitter[3] = 0.0f;
         dof_ubo_offset = stream.Copy(&dof_ubo, sizeof(dof_ubo), 256);
+    } else if (fuse_postfx) {
+        const DofUbo zero_dof{};
+        dof_ubo_offset = stream.Copy(&zero_dof, sizeof(zero_dof), 256);
     }
 
     const bool need_clear = !gpu_state_cleared;
@@ -2461,28 +2661,31 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const vk::Pipeline dm_pipe = *dof_comp_pipeline;
     const vk::PipelineLayout dm_layout = *dof_comp_layout;
     const vk::PipelineLayout tm_layout = *tonemap_layout;
+    const vk::PipelineLayout tm_fused_layout = *tonemap_fused_layout;
 
+    const bool mb_full = mb_active && !fuse_postfx;
+    const bool dof_full = dof_active && !fuse_postfx;
     const vk::Image mb_v_img = mb_active ? vk::Image(mb_vel_img) : vk::Image{};
     const vk::ImageView mb_v_view = mb_active ? *mb_vel_view : *dummy_black_2d_view;
     const vk::Extent2D mb_v_ext = mb_vel_extent;
     const vk::Image mb_tm_img = mb_active ? vk::Image(mb_tile_max_img) : vk::Image{};
     const vk::ImageView mb_tm_view = mb_active ? *mb_tile_max_view : *dummy_black_2d_view;
-    const vk::Image mb_c_img = mb_active ? vk::Image(mb_color_img) : vk::Image{};
-    const vk::ImageView mb_c_view = mb_active ? *mb_color_view : src_hdr_view;
-    const vk::ImageView after_mb_view = mb_active ? mb_c_view : src_hdr_view;
+    const vk::Image mb_c_img = mb_full ? vk::Image(mb_color_img) : vk::Image{};
+    const vk::ImageView mb_c_view = mb_full ? *mb_color_view : src_hdr_view;
+    const vk::ImageView after_mb_view = mb_full ? mb_c_view : src_hdr_view;
     const vk::ImageLayout after_mb_layout =
-        mb_active ? vk::ImageLayout::eShaderReadOnlyOptimal : src_hdr_layout;
+        mb_full ? vk::ImageLayout::eShaderReadOnlyOptimal : src_hdr_layout;
 
     const vk::Image d_coc_img = dof_active ? vk::Image(dof_coc_img) : vk::Image{};
     const vk::ImageView d_coc_view = dof_active ? *dof_coc_view : *dummy_black_2d_view;
     const vk::Image d_bok_img = dof_active ? vk::Image(dof_bokeh_img) : vk::Image{};
     const vk::ImageView d_bok_view = dof_active ? *dof_bokeh_view : *dummy_black_2d_view;
     const vk::Extent2D d_half_ext = dof_half_extent;
-    const vk::Image d_col_img = dof_active ? vk::Image(dof_color_img) : vk::Image{};
-    const vk::ImageView d_col_view = dof_active ? *dof_color_view : after_mb_view;
-    vk::ImageView post_scene_view = dof_active ? d_col_view : after_mb_view;
+    const vk::Image d_col_img = dof_full ? vk::Image(dof_color_img) : vk::Image{};
+    const vk::ImageView d_col_view = dof_full ? *dof_color_view : after_mb_view;
+    vk::ImageView post_scene_view = dof_full ? d_col_view : after_mb_view;
     vk::ImageLayout post_scene_layout =
-        dof_active ? vk::ImageLayout::eShaderReadOnlyOptimal : after_mb_layout;
+        dof_full ? vk::ImageLayout::eShaderReadOnlyOptimal : after_mb_layout;
     const DofBokehPush dof_bokeh_pc{
         .width = d_half_ext.width,
         .height = d_half_ext.height,
@@ -2535,7 +2738,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                  .subresourceRange = one_range},
                 {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
                  .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                 .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
+                                 vk::PipelineStageFlagBits2::eComputeShader,
                  .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
                  .oldLayout = vk::ImageLayout::eTransferDstOptimal,
                  .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -3022,7 +3226,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         scheduler.Record([=](vk::CommandBuffer cmdbuf) {
             const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
             const std::array<vk::ImageMemoryBarrier2, 2> vel_to_write{{
-                {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                 vk::PipelineStageFlagBits2::eFragmentShader,
                  .srcAccessMask = vk::AccessFlagBits2::eNone,
                  .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                  .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -3030,7 +3235,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                  .newLayout = vk::ImageLayout::eGeneral,
                  .image = mb_v_img,
                  .subresourceRange = one_range},
-                {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                 vk::PipelineStageFlagBits2::eFragmentShader,
                  .srcAccessMask = vk::AccessFlagBits2::eNone,
                  .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                  .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -3101,6 +3307,33 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, mv_pipe);
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, mv_layout, 0, mv_writes);
             cmdbuf.dispatch((mb_v_ext.width + 15u) / 16u, (mb_v_ext.height + 15u) / 16u, 1u);
+
+            if (fuse_postfx) {
+                // Fused 3-in-1 path: transition half-res velocity + tile_max directly for the
+                // fused Tonemap fragment pass (dstStage=eFragmentShader lets downstream half-res
+                // DoF compute dispatches overlap concurrently with mb_vel!).
+                const std::array<vk::ImageMemoryBarrier2, 2> vel_to_frag{{
+                    {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                     .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                     .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                     .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                     .oldLayout = vk::ImageLayout::eGeneral,
+                     .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                     .image = mb_v_img,
+                     .subresourceRange = one_range},
+                    {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                     .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                     .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                     .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                     .oldLayout = vk::ImageLayout::eGeneral,
+                     .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                     .image = mb_tm_img,
+                     .subresourceRange = one_range},
+                }};
+                cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(vel_to_frag.size()),
+                                         .pImageMemoryBarriers = vel_to_frag.data()});
+                return;
+            }
 
             const std::array<vk::ImageMemoryBarrier2, 3> vel_done_bars{{
                 {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -3230,7 +3463,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
 
             // 0b-1: Half-res CoC + Karis-weighted HDR pre-filter.
             const vk::ImageMemoryBarrier2 coc_to_write{
-                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader,
                 .srcAccessMask = vk::AccessFlagBits2::eNone,
                 .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                 .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -3277,13 +3511,15 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             const std::array<vk::ImageMemoryBarrier2, 2> coc_done_bars{{
                 {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                  .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                 .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                 vk::PipelineStageFlagBits2::eFragmentShader,
                  .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
                  .oldLayout = vk::ImageLayout::eGeneral,
                  .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                  .image = d_coc_img,
                  .subresourceRange = one_range},
-                {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                 vk::PipelineStageFlagBits2::eFragmentShader,
                  .srcAccessMask = vk::AccessFlagBits2::eNone,
                  .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                  .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -3324,6 +3560,24 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             cmdbuf.pushConstants(db_layout, vk::ShaderStageFlagBits::eCompute, 0,
                                  sizeof(DofBokehPush), &dof_bokeh_pc);
             cmdbuf.dispatch((d_half_ext.width + 15u) / 16u, (d_half_ext.height + 15u) / 16u, 1u);
+
+            if (fuse_postfx) {
+                // Fused 3-in-1 path: transition half-res bokeh directly for fused Tonemap pass,
+                // skipping the full-res dof_comp compute dispatch and dof_color_img write.
+                const vk::ImageMemoryBarrier2 bok_to_frag{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                    .oldLayout = vk::ImageLayout::eGeneral,
+                    .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                    .image = d_bok_img,
+                    .subresourceRange = one_range,
+                };
+                cmdbuf.pipelineBarrier2(
+                    {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bok_to_frag});
+                return;
+            }
 
             // 0b-3: Full-res bilateral composite (preserves native 1440p/4K sharp silhouettes).
             const std::array<vk::ImageMemoryBarrier2, 2> bok_done_bars{{
@@ -3443,6 +3697,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (true_black_on) shader_flags |= kShaderFlagTrueBlack;
     if (bgra_export) shader_flags |= kShaderFlagBgraExport;
     if (bloom_on) shader_flags |= kShaderFlagBloom;
+    if (fuse_postfx && mb_active) shader_flags |= kShaderFlagMbFused;
+    if (fuse_postfx && dof_active) shader_flags |= kShaderFlagDofFused;
 
     float c832 = 1.0f;
     float c833 = 0.0f;
@@ -3506,15 +3762,24 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         });
     }
 
-    // Pass 3 (Graphics): Unified Tonemap + Bloom + Original 3D LUT + CA + Vignette + True Black.
+    // Pass 3 (Graphics): Unified Tonemap + Bloom + Original 3D LUT + CA + Vignette + True Black
+    // (or 3-in-1 Fused MotionBlur + DoF Composite + Tonemap when fuse_postfx is active).
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Post_TonemapLut);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71FE13ULL, [final_out_extent, bloom_on, heat_haze_on] {
-            return fmt::format("NativePostFX: Tonemap+LUT {}x{} [Bloom:{} Haze:{}] [VULKAN-NATIVE]",
-                               final_out_extent.width, final_out_extent.height, bloom_on ? 1 : 0,
-                               heat_haze_on ? 1 : 0);
+        prof->Mark(0x9A71FE13ULL, [final_out_extent, bloom_on, heat_haze_on, fuse_postfx] {
+            return fmt::format(
+                "NativePostFX: {} {}x{} [Bloom:{} Haze:{}] [VULKAN-NATIVE]",
+                fuse_postfx ? "Fused(MB+DoF+Tonemap+LUT)" : "Tonemap+LUT",
+                final_out_extent.width, final_out_extent.height, bloom_on ? 1 : 0,
+                heat_haze_on ? 1 : 0);
         });
     }
+    const FusedPostPush fused_pc{
+        .width = final_out_extent.width,
+        .height = final_out_extent.height,
+        .inv_vel_w = mb_blur_pc.inv_vel_w,
+        .inv_vel_h = mb_blur_pc.inv_vel_h,
+    };
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const vk::DescriptorImageInfo hdr_info{
             .sampler = VK_NULL_HANDLE,
@@ -3546,43 +3811,131 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             .imageView = bloom_final_view,
             .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
         };
-        const std::array<vk::WriteDescriptorSet, 6> tm_writes{{
-            {.dstBinding = 0,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &hdr_info},
-            {.dstBinding = 1,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &lut_info},
-            {.dstBinding = 2,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampler,
-             .pImageInfo = &samp_info},
-            {.dstBinding = 3,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageBuffer,
-             .pBufferInfo = &exp_info},
-            {.dstBinding = 4,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eUniformBuffer,
-             .pBufferInfo = &ubo_info},
-            {.dstBinding = 5,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &bloom_info},
-        }};
         const vk::RenderingAttachmentInfo color_att{
             .imageView = final_out_view,
             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
             .loadOp = vk::AttachmentLoadOp::eDontCare,
             .storeOp = vk::AttachmentStoreOp::eStore,
         };
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, tonemap_pipe);
         cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(final_out_extent.width),
                                            float(final_out_extent.height), 0.0f, 1.0f});
         cmdbuf.setScissor(0, vk::Rect2D{{0, 0}, final_out_extent});
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, tm_layout, 0, tm_writes);
+        if (fuse_postfx) {
+            const vk::DescriptorImageInfo vel_read_info{
+                .sampler = VK_NULL_HANDLE,
+                .imageView = mb_v_view,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            };
+            const vk::DescriptorImageInfo tm_read_info{
+                .sampler = VK_NULL_HANDLE,
+                .imageView = mb_tm_view,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            };
+            const vk::DescriptorImageInfo depth_in_info{
+                .sampler = VK_NULL_HANDLE,
+                .imageView = depth_view,
+                .imageLayout = depth_read_layout,
+            };
+            const vk::DescriptorImageInfo bok_read_info{
+                .sampler = VK_NULL_HANDLE,
+                .imageView = d_bok_view,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            };
+            const vk::DescriptorImageInfo coc_read_info{
+                .sampler = VK_NULL_HANDLE,
+                .imageView = d_coc_view,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            };
+            const vk::DescriptorBufferInfo dof_ubo_info{
+                .buffer = ubo_buffer,
+                .offset = dof_ubo_offset,
+                .range = sizeof(DofUbo),
+            };
+            const std::array<vk::WriteDescriptorSet, 12> fused_writes{{
+                {.dstBinding = 0,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &hdr_info},
+                {.dstBinding = 1,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &lut_info},
+                {.dstBinding = 2,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampler,
+                 .pImageInfo = &samp_info},
+                {.dstBinding = 3,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eStorageBuffer,
+                 .pBufferInfo = &exp_info},
+                {.dstBinding = 4,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eUniformBuffer,
+                 .pBufferInfo = &ubo_info},
+                {.dstBinding = 5,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &bloom_info},
+                {.dstBinding = 6,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &vel_read_info},
+                {.dstBinding = 7,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &tm_read_info},
+                {.dstBinding = 8,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &depth_in_info},
+                {.dstBinding = 9,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &bok_read_info},
+                {.dstBinding = 10,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &coc_read_info},
+                {.dstBinding = 11,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eUniformBuffer,
+                 .pBufferInfo = &dof_ubo_info},
+            }};
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, tm_fused_pipe);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, tm_fused_layout, 0,
+                                        fused_writes);
+            cmdbuf.pushConstants(tm_fused_layout, vk::ShaderStageFlagBits::eFragment, 0,
+                                 sizeof(FusedPostPush), &fused_pc);
+        } else {
+            const std::array<vk::WriteDescriptorSet, 6> tm_writes{{
+                {.dstBinding = 0,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &hdr_info},
+                {.dstBinding = 1,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &lut_info},
+                {.dstBinding = 2,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampler,
+                 .pImageInfo = &samp_info},
+                {.dstBinding = 3,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eStorageBuffer,
+                 .pBufferInfo = &exp_info},
+                {.dstBinding = 4,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eUniformBuffer,
+                 .pBufferInfo = &ubo_info},
+                {.dstBinding = 5,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &bloom_info},
+            }};
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, tonemap_pipe);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, tm_layout, 0, tm_writes);
+        }
         cmdbuf.beginRendering({
             .renderArea = {{0, 0}, final_out_extent},
             .layerCount = 1,
@@ -3618,6 +3971,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         upscaler->OnColorTarget(out_id);
     }
     scheduler.BumpDescriptorStateEpoch();
+    scheduler.BumpPushConstantsEpoch();
     return true;
 }
 

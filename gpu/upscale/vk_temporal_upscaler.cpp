@@ -712,9 +712,11 @@ TemporalUpscaler::PrePostInput TemporalUpscaler::ResolvePrePostInput(
             auto& d_img = texture_cache.GetImage(eff_depth_id);
             VideoCore::ImageViewInfo di{};
             di.format = d_img.info.pixel_format;
-            const auto dp = scene_targets.Read(eff_depth_id, di,
-                                               vk::PipelineStageFlagBits2::eComputeShader,
-                                               vk::AccessFlagBits2::eShaderRead);
+            const auto dp = scene_targets.Read(
+                eff_depth_id, di,
+                vk::PipelineStageFlagBits2::eComputeShader |
+                    vk::PipelineStageFlagBits2::eFragmentShader,
+                vk::AccessFlagBits2::eShaderRead);
             res.depth_image = dp.image;
             res.depth_view = dp.view;
             res.depth_layout = dp.layout;

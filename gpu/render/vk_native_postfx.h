@@ -35,6 +35,7 @@ public:
     NativePostFx& operator=(const NativePostFx&) = delete;
 
     [[nodiscard]] static bool AsyncBloomEnabled() noexcept;
+    [[nodiscard]] static bool PostFxFusionEnabled() noexcept;
 
     /// Runs the native Vulkan post-process pipeline for a single frame (returns true if rendered).
     bool Execute(const BbCp::DirectVk::NativePostProcessArgs& args, TemporalUpscaler* upscaler);
@@ -65,9 +66,10 @@ private:
     bool EnsureBloomPyramid(u32 hdr_w, u32 hdr_h);
     bool EnsureOpaqueHdrTarget(u32 hdr_w, u32 hdr_h);
     bool EnsureSsgiTargets(u32 hdr_w, u32 hdr_h);
-    bool EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h);
-    bool EnsureDofTargets(u32 hdr_w, u32 hdr_h);
+    bool EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h, bool need_full_color = true);
+    bool EnsureDofTargets(u32 hdr_w, u32 hdr_h, bool need_full_color = true);
     vk::Pipeline GetOrCreateTonemapPipeline(vk::Format color_format);
+    vk::Pipeline GetOrCreateTonemapFusedPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateSsgiUpsamplePipeline(vk::Format color_format);
 
     static constexpr u32 kBloomMips = 5u;
@@ -83,6 +85,7 @@ private:
     bool init_failed = false;
     bool gpu_state_cleared = false;
     bool logged_async_bloom = false;
+    bool logged_postfx_fusion = false;
 
     vk::UniqueSampler linear_sampler;
     VideoCore::HostImage dummy_lut3d;
@@ -191,6 +194,11 @@ private:
     vk::UniqueShaderModule tonemap_vs;
     vk::UniqueShaderModule tonemap_fs;
     std::unordered_map<vk::Format, vk::UniquePipeline> tonemap_pipelines;
+
+    vk::UniqueDescriptorSetLayout tonemap_fused_ds_layout;
+    vk::UniquePipelineLayout tonemap_fused_layout;
+    vk::UniqueShaderModule tonemap_fused_fs;
+    std::unordered_map<vk::Format, vk::UniquePipeline> tonemap_fused_pipelines;
 };
 
 } // namespace Vulkan
