@@ -1502,11 +1502,17 @@ void sub_21baff0(void* pass_ctx, void* resource_view) {
     x0 = _mm_mul_ps(x4, x0);
     x2 = _mm_mul_ps(x4, x2);
 
+    // 0x21bb403..0x21bb43f: transpose inv(M) before passing inv_mat to sub_2192170
+    __m128 it0 = _mm_movelh_ps(x1, x3);
+    __m128 it1 = _mm_movehl_ps(x3, x1);
+    __m128 it2 = _mm_movelh_ps(x0, x2);
+    __m128 it3 = _mm_movehl_ps(x2, x0);
+
     alignas(16) __m128 inv_mat[4];
-    inv_mat[0] = x1;
-    inv_mat[1] = x3;
-    inv_mat[2] = x0;
-    inv_mat[3] = x2;
+    inv_mat[0] = _mm_shuffle_ps(it0, it2, 0x88);
+    inv_mat[1] = _mm_shuffle_ps(it0, it2, 0xdd);
+    inv_mat[2] = _mm_shuffle_ps(it1, it3, 0x88);
+    inv_mat[3] = _mm_shuffle_ps(it1, it3, 0xdd);
 
     cur_root = *reinterpret_cast<uint8_t* const*>(GX_VMA(0x55406c8ULL));
     sub_2192170(*reinterpret_cast<void* const*>(cur_root + 0x388), cur_cmd, inv_mat, 0u);

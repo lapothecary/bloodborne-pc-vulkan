@@ -491,10 +491,15 @@ void sub_22af630(
     adj2 = _mm_mul_ps(invDet, adj2);
     adj3 = _mm_mul_ps(invDet, adj3);
 
-    camMatrices[4] = adj0;
-    camMatrices[5] = adj1;
-    camMatrices[6] = adj2;
-    camMatrices[7] = adj3;
+    // 0x22af9aa..0x22af9e6: transpose inv(M) before storing into camMatrices[4..7]
+    __m128 invT0 = _mm_movelh_ps(adj0, adj1);
+    __m128 invT1 = _mm_movehl_ps(adj1, adj0);
+    __m128 invT2 = _mm_movelh_ps(adj2, adj3);
+    __m128 invT3 = _mm_movehl_ps(adj3, adj2);
+    camMatrices[4] = _mm_shuffle_ps(invT0, invT2, 0x88);
+    camMatrices[5] = _mm_shuffle_ps(invT0, invT2, 0xdd);
+    camMatrices[6] = _mm_shuffle_ps(invT1, invT3, 0x88);
+    camMatrices[7] = _mm_shuffle_ps(invT1, invT3, 0xdd);
 
     uint8_t* pDrawImpl = *reinterpret_cast<uint8_t**>(pDrawCtx + 0x8);
     sub_2168a20(pDrawImpl, pDrawImpl + 0xb730, pCameraCBuffer, 0, 0, camMatrices, 0, 0);

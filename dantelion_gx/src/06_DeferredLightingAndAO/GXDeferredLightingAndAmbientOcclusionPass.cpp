@@ -1379,6 +1379,17 @@ static inline void invertMatrix4x4SIMD(const __m128* src, __m128* dst) {
     dst[3] = a3;
 }
 
+static inline void transposeMatrix4x4SIMD(const __m128* src, __m128* dst) {
+    __m128 t0 = _mm_movelh_ps(src[0], src[1]);
+    __m128 t1 = _mm_movehl_ps(src[1], src[0]);
+    __m128 t2 = _mm_movelh_ps(src[2], src[3]);
+    __m128 t3 = _mm_movehl_ps(src[3], src[2]);
+    dst[0] = _mm_shuffle_ps(t0, t2, 0x88);
+    dst[1] = _mm_shuffle_ps(t0, t2, 0xdd);
+    dst[2] = _mm_shuffle_ps(t1, t3, 0x88);
+    dst[3] = _mm_shuffle_ps(t1, t3, 0xdd);
+}
+
 static inline void releaseRefCountedSlot(uint8_t* pOwner, size_t slotOffset) {
     uint8_t* pObj = *reinterpret_cast<uint8_t**>(pOwner + slotOffset);
     if (pObj == nullptr) {
@@ -1466,8 +1477,10 @@ void sub_229e480(void* pSelf, const void* pSrc) {
         _mm_load_ps(reinterpret_cast<const float*>(selfBytes + 0x80))
     };
 
-    __m128 inv0[4];
-    invertMatrix4x4SIMD(reinterpret_cast<const __m128*>(selfBytes + 0x10), inv0);
+    __m128 inv0Raw[4], inv0[4];
+    invertMatrix4x4SIMD(reinterpret_cast<const __m128*>(selfBytes + 0x10), inv0Raw);
+    // 0x229e6ac..0x229e6cb: plane transforms by inv(M)^T
+    transposeMatrix4x4SIMD(inv0Raw, inv0);
 
     __m128 v = _mm_load_ps(reinterpret_cast<const float*>(srcBytes + 0x2a30));
     __m128 v0 = _mm_add_ps(
@@ -1477,8 +1490,10 @@ void sub_229e480(void* pSelf, const void* pSrc) {
                    _mm_mul_ps(_mm_shuffle_ps(v, v, 0xff), inv0[3])));
 
     __m128 src1[4] = { m1[0], m1[1], m1_hi[0], m1_hi[1] };
-    __m128 inv1[4];
-    invertMatrix4x4SIMD(src1, inv1);
+    __m128 inv1Raw[4], inv1[4];
+    invertMatrix4x4SIMD(src1, inv1Raw);
+    // 0x229e8fe..0x229e91d: plane transforms by inv(M)^T
+    transposeMatrix4x4SIMD(inv1Raw, inv1);
 
     __m128 v1 = _mm_add_ps(
         _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(v0, v0, 0x00), inv1[0]),
@@ -1491,7 +1506,7 @@ void sub_229e480(void* pSelf, const void* pSrc) {
 
 // ============================================================================
 // 0x229e0c0: sub_229e0c0 (946 bytes)
-// Uploads camera matrix and its 4x4 inverse to constant buffer slot 11
+// Uploads camera matrix and its 4x4 inverse-transpose to constant buffer slot 11
 // ============================================================================
 void sub_229e0c0(void* pCtx) {
     uint8_t* ctxBytes = static_cast<uint8_t*>(pCtx);
@@ -1510,7 +1525,10 @@ void sub_229e0c0(void* pCtx) {
     cbufData[1] = _mm_load_ps(reinterpret_cast<const float*>(pMatSrc + 0x10));
     cbufData[2] = _mm_load_ps(reinterpret_cast<const float*>(pMatSrc + 0x20));
     cbufData[3] = _mm_load_ps(reinterpret_cast<const float*>(pMatSrc + 0x30));
-    invertMatrix4x4SIMD(cbufData, &cbufData[4]);
+    __m128 invRaw[4];
+    invertMatrix4x4SIMD(cbufData, invRaw);
+    // 0x229e343..0x229e37f: transpose inv(M) before storing into cbufData[4..7]
+    transposeMatrix4x4SIMD(invRaw, &cbufData[4]);
 
     uint8_t* pDrawImpl = *reinterpret_cast<uint8_t**>(pDrawCtx + 0x08);
     sub_2168a20(pDrawImpl, pDrawImpl + 0xb730, pCBufferObj, 0, 0, cbufData, 0, 0);
