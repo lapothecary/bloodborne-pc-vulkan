@@ -269,12 +269,13 @@ private:
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
-    vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
+    vk::ShaderModule CompileModule(Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
                                    std::span<const u32> code, size_t perm_idx,
                                    Shader::Backend::Bindings& binding);
     vk::ShaderModule CompileModuleRaw(Shader::Pools& use_pools, Shader::Info& info,
-                                      Shader::RuntimeInfo& runtime_info, std::span<const u32> code,
-                                      size_t perm_idx, Shader::Backend::Bindings& binding,
+                                      const Shader::RuntimeInfo& runtime_info,
+                                      std::span<const u32> code, size_t perm_idx,
+                                      Shader::Backend::Bindings& binding,
                                       std::vector<u32>* out_raw_spv, std::vector<u32>* out_opt_spv,
                                       bool runtime_fast_opt = false);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,

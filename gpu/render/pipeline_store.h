@@ -19,7 +19,7 @@ struct StageSpecialization;
 namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
-constexpr u32 ShaderBinaryVersion = 22u; // copy shader experiment (21) reverted: as 20
+constexpr u32 ShaderBinaryVersion = 24u; // fix ShaderBaker clip_distance num_inputs + EUD synth + NoContraction
 constexpr u32 ShaderMetaVersion = 7u;    // ImageResource::needs_native
 constexpr u32 PipelineKeyVersion = 5u;   // Info layout (ImageResource::needs_native)
 

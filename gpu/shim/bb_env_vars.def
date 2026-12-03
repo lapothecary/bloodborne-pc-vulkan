@@ -242,6 +242,7 @@ BB_ENV(BB_NATIVE_SHADER_SKIP_MAX, DEBUG, "=0..118: upper index bound to skip in 
 BB_ENV(BB_SPIRV_OPT, TUNING, "=1 / 0: in-process SPIR-V optimizer and shader replacements")
 BB_ENV(BB_SHADER_FAST_FP, TUNING, "=1 / 0: fast floating-point & safe-rsq SPIR-V pass")
 BB_ENV(BB_HW_INTERP, TUNING, "=1 / 0: hardware fragment interpolation SPIR-V rewrite")
+BB_ENV(BB_AUTO_BAKE, TUNING, "=1 / 0: background shader auto-baker (default 1)")
 BB_ENV(BB_CONTACT_SHADOWS, SETTING, "=1 / 0: contact micro-shadows & 12-tap Vogel PCF")
 BB_ENV(BB_SSAO_QUALITY, SETTING, "=1 / 0: multi-scale GTAO/SSAO remaster enhancement")
 BB_ENV(BB_SSR_QUALITY, SETTING, "=1 / 0: high-precision SSR & 30Hz cubemap fix")

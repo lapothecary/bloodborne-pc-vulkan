@@ -1329,11 +1329,9 @@ bool ApplyFastFpSpirvPass(const std::vector<u32>& in, std::vector<u32>& out) {
             pos += wc;
             continue;
         }
-        if (op == kOpDecorate && wc == 3 && in[pos + 2] == kDecoNoContraction) {
-            ++nocontract;
-            pos += wc;
-            continue;
-        }
+        // Preserve OpDecorate NoContraction for strict PS4 GCN float parity on translated shaders
+        // while keeping all safe FastFp transforms (trivial V_MUL_LEGACY_F32 folding, branchless
+        // safe-rsq, vec4 output store coalescing).
         if (strip_inf_nan) {
             if (op == kOpCapability && wc == 2 && in[pos + 1] == kCapSignedZeroInfNanPreserve) {
                 stripped_mode = true;

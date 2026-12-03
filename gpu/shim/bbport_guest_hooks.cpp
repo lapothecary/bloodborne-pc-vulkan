@@ -259,7 +259,6 @@ constexpr u64 SceneTargetsVtable1 = 0x53b8480ull; // Secondary vtable written at
 std::mutex effects_objects_mutex{};
 std::array<std::atomic<u64>, MaxEffectObjects> effects_objects{};
 std::atomic<std::size_t> effects_object_count{0};
-std::atomic<int> effects_applied[BbSettings::EffectCount];
 struct HotCode {
     int effect;              ///< BbSettings::Effects index
     u64 offset;
@@ -269,12 +268,18 @@ struct HotCode {
     bool data = false;          /// a constant in the game's data, not code
     std::array<u8, 12> original{};
     bool ready = false;
+    int applied = -1;
 };
-/// SSR requires the complete startup patch, including its resource dimensions.
-/// Partial live writes leave a half-size target behind full-size shader accesses.
-std::array<HotCode, 3> hot_code = {{
+/// Hot-patched code sites kept in sync with BbSettings::effects[] even when BB_GX_MODULES=none.
+/// SSR (effect 6) also pre-allocates its full-size targets (+0x24f8, +0x1078) in InstallHotEffects()
+/// so toggling SSR live never mismatches target dimensions, while 0x22c4fd3 (+0x2974 vs +0x2977)
+/// and 0x22c3d7d (+0x296f = 1 vs 0) ensure newly constructed SceneTargets start with SSR matching
+/// the setting even without C++20 06_DeferredLightingAndAO.
+std::array<HotCode, 5> hot_code = {{
     {0, 0x229faa8, {0xc7, 0x83, 0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90}, 12},
     {1, 0x21d7bbc, {0xe9, 0xdf, 0x00, 0x00, 0x00, 0x90}, 6},
+    {6, 0x22c4fd3, {0x74}, 1, /*patch_when_on=*/true},  // sub_22c39f0: write +0x2974 (SSR on) vs +0x2977
+    {6, 0x22c3d7d, {0x00}, 1, /*patch_when_on=*/false}, // sub_22c39f0: +0x296f = 0 when SSR off (retail 1)
     {7, 0x21d72f0, {0x31, 0xf6, 0x0f, 0x1f, 0x40, 0x00}, 6}, // "Disable Bloom"
 }};
 struct HotFlag {
@@ -355,10 +360,10 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
             continue;
         }
         const int want = settings.effects[code.effect].load(std::memory_order_relaxed) ? 1 : 0;
-        if (!force && effects_applied[code.effect].load() == want) {
+        if (!force && code.applied == want) {
             continue;
         }
-        effects_applied[code.effect].store(want);
+        code.applied = want;
         const bool use_patch = (want != 0) == code.patch_when_on;
         WriteHotCode(ImageBase + code.offset, use_patch ? code.patch.data() : code.original.data(), code.size,
                      code.data);
@@ -638,7 +643,7 @@ bool InstallHotEffects() {
     hot_effects_installed.store(true, std::memory_order_release);
     for (auto& code : hot_code) {
         if (code.ready) {
-            effects_applied[code.effect].store(-1);
+            code.applied = -1;
         }
     }
     ApplyHotEffects(true); // the code effects before the game runs

@@ -321,7 +321,8 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                                                                                                                     : "opt31")))))))))))))
                          : (ltb_patched ? "opt6_ltb2" : "opt6_nonat");
         } else {
-            prefix = ltb_patched ? "opt3_ltb2" : "opt3_strict";
+            prefix = (native_sh && has_native) ? "opt74_strict"
+                                               : (ltb_patched ? "opt3_ltb2" : "opt3_strict");
         }
     } else if (fast_fp) {
         prefix = ltb_patched ? "opt2_ltb2" : "opt2_r2";
@@ -1378,13 +1379,19 @@ void PipelineCache::WarmUp() {
                             }
                         }
                         if (spv.empty()) {
+                            if (!bypass_opt_cache) {
+                                // Standalone `.meta` entries have no prewarmed PSO key; skip
+                                // synchronous CPU spirv-opt here so toggling opt flags (e.g.
+                                // BB_SHADER_FAST_FP=0) never stalls startup for 20+ seconds across
+                                // 5,000+ unused shaders. They compile/optimize lazily on demand.
+                                continue;
+                            }
                             Store().Load(BbCache::BlobType::ShaderBinary,
                                          BinaryName(pgm_hash, item.perm_idx), spv);
                             if (spv.size() < 5 || spv[0] != 0x07230203u) {
                                 continue;
                             }
                             OptimizeSpirvInWarmUp(spv, pgm_hash);
-                            upgraded = !bypass_opt_cache;
                         }
                     } else {
                         Store().Load(BbCache::BlobType::ShaderBinary,

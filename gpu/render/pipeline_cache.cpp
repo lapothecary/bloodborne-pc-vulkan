@@ -4007,7 +4007,7 @@ bool PipelineCache::RefreshComputeKey() {
 }
 
 vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shader::Info& info,
-                                                 Shader::RuntimeInfo& runtime_info,
+                                                 const Shader::RuntimeInfo& runtime_info,
                                                  std::span<const u32> code, size_t perm_idx,
                                                  Shader::Backend::Bindings& binding,
                                                  std::vector<u32>* out_raw_spv,
@@ -4020,16 +4020,18 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
     // BB_SHADER_CAPTURE: only on the main GPU thread (`&use_pools == &pools`).
     const bool capture = (&use_pools == &pools) && BbShaderCapture::Enabled();
     std::optional<Shader::Info> in_info;
-    const auto in_runtime_info = runtime_info;
+    // Keep a local mutable copy so `InjectClipDistanceAttributes` (++hw.fs.num_inputs) never
+    // mutates the caller's `runtime_info` before `StageSpecialization` records the pre-inject key.
+    Shader::RuntimeInfo compile_rt = runtime_info;
     const auto in_binding = binding;
     if (capture) {
         in_info.emplace(info);
         BbShaderCapture::Begin();
     }
-    const auto ir_program = Shader::TranslateProgram(code, use_pools, info, runtime_info, profile);
-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    const auto ir_program = Shader::TranslateProgram(code, use_pools, info, compile_rt, profile);
+    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, compile_rt, ir_program, binding);
     if (capture) {
-        BbShaderCapture::Write(*in_info, in_runtime_info, profile, in_binding, code, perm_idx, spv,
+        BbShaderCapture::Write(*in_info, runtime_info, profile, in_binding, code, perm_idx, spv,
                                info, binding);
     }
     if (Shader::Backend::SPIRV::SpirvOptEnabled()) {
@@ -4068,7 +4070,8 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
     return module;
 }
 
-vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
+vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info,
+                                              const Shader::RuntimeInfo& runtime_info,
                                               std::span<const u32> code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding) {
     const auto spv_t0 = std::chrono::steady_clock::now();

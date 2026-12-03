@@ -3,16 +3,17 @@
 // NoContraction: the host compiler must not fuse what GCN computed separately.
 #include "shader/backend/spirv/emit_spirv_instructions.h"
 #include "shader/backend/spirv/spirv_emit_context.h"
-#include "shader/backend/spirv/spirv_opt.h"
 
 namespace Shader::Backend::SPIRV {
 
 namespace {
 
 Id Exact(EmitContext& ctx, Id op) {
-    if (!FastFpEnabled()) {
-        ctx.Decorate(op, spv::Decoration::NoContraction);
-    }
+    // Always preserve NoContraction on PS4 GCN-translated FP arithmetic so raw 0x*.spv stays
+    // 100% invariant with respect to BB_SHADER_FAST_FP (no cache split or precision drift).
+    // All 141 hot shaders already bypass GCN->SPIR-V via native GLSL 460 replacements, so keeping
+    // exact contraction on remaining translated shaders has negligible GPU cost.
+    ctx.Decorate(op, spv::Decoration::NoContraction);
     return op;
 }
 

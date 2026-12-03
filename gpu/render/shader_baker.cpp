@@ -420,16 +420,21 @@ Gcn::Buffer MakeSyntheticBuffer(uintptr_t backing_addr, u32 stride) noexcept {
     return b;
 }
 
-Gcn::Image MakeSyntheticImage(uintptr_t valid_addr, Gcn::ImageType img_type,
+Gcn::Image MakeSyntheticImage(uintptr_t /*valid_addr*/, Gcn::ImageType img_type,
                               bool is_storage) noexcept {
     Gcn::Image img{};
-    const u64 shifted = (static_cast<u64>(valid_addr) >> 8) & ((1ULL << 38) - 1ULL);
-    img.base_address = shifted != 0 ? shifted : 0x2000ULL;
+    // Use a deterministic non-zero base_address with bit 15 (Gcn::Sampler::force_unnormalized) and
+    // bit 20 (Gcn::Sampler::force_degamma) cleared so seeding EUD with default_img never injects
+    // ASLR-dependent sRGB Pow(..., 2.4) degamma ops into sampler slots during offline pre-baking.
+    img.base_address = 0x2000ULL;
     img.data_format = u64(is_storage ? Gcn::DataFormat::Format32_32_32_32
                                      : Gcn::DataFormat::Format8_8_8_8);
     img.num_format = u64(is_storage ? Gcn::NumberFormat::Float : Gcn::NumberFormat::Unorm);
-    img.width = 1023;
-    img.height = 1023;
+    // Keep width=height=pitch=0 so dword 2 & 4 bits 15/20 stay clear when EUD is seeded with
+    // 8-dword default_img and a 4-dword sampler lives at any 4-dword offset (prevents bogus
+    // force_unnormalized / force_degamma Pow(2.4) ops during offline base baking).
+    img.width = 0;
+    img.height = 0;
     img.dst_sel_x = u64(Gcn::CompSwizzle::Red);
     img.dst_sel_y = u64(Gcn::CompSwizzle::Green);
     img.dst_sel_z = u64(Gcn::CompSwizzle::Blue);
@@ -440,7 +445,7 @@ Gcn::Image MakeSyntheticImage(uintptr_t valid_addr, Gcn::ImageType img_type,
     img.type = u64(img_type);
     img.depth = (img_type == Gcn::ImageType::Color3D) ? 31
                 : (img_type == Gcn::ImageType::Color2DArray) ? 3 : 0;
-    img.pitch = 1023;
+    img.pitch = 0;
     img.last_array = (img_type == Gcn::ImageType::Cube) ? 5
                      : (img_type == Gcn::ImageType::Color2DArray) ? 3 : 0;
     return img;
@@ -795,8 +800,7 @@ std::vector<u32> BuildReconciledRecipeFlatBuf(const Shader::Info* template_info,
         }
         im.type = u64(desired_type);
         if (im.base_address == 0) {
-            const u64 shifted = (static_cast<u64>(dummy_ptr) >> 8) & ((1ULL << 38) - 1ULL);
-            im.base_address = shifted != 0 ? shifted : 0x2000ULL;
+            im.base_address = 0x2000ULL;
         }
         if (desc.is_depth) {
             im.data_format = u64(Gcn::DataFormat::Format32);
@@ -878,15 +882,21 @@ std::vector<u32> BuildReconciledRecipeFlatBuf(const Shader::Info* template_info,
     return flat;
 }
 
-/// `StageRecipe::spec.runtime_info` is captured AFTER `TranslateProgram` runs
-/// `InjectClipDistanceAttributes` (which increments `hw.fs.num_inputs` by 1 when
-/// `clip_distance_emulation` is active). Undo that +1 before re-running `TranslateProgram`
-/// so offline replay compiles the exact same clip-distance attribute slot and matches `rec.spec`.
-Shader::RuntimeInfo PrepareRecipeRuntimeInfo(const RecipeCatalog::StageRecipe& rec) noexcept {
+/// Normalizes `rec.spec.runtime_info` back to pre-`InjectClipDistanceAttributes` `hw.fs.num_inputs`
+/// ONLY when a legacy catalog recipe was captured by an older `perm 0` / async-worker path that
+/// stored `num_inputs == hw_num_interp + 1`. Recipes captured from `perm >= 1` already store
+/// pre-inject `hw_num_interp` — blindly decrementing them drops the last fragment input attribute
+/// (`fs_in_attrN_p`) on every planar-reflection clip-plane shader (e.g. Byrgenwerth moon
+/// reflection) while still colliding with live runtime's pre-inject `StageSpecialization`.
+Shader::RuntimeInfo PrepareRecipeRuntimeInfo(const RecipeCatalog::StageRecipe& rec,
+                                             const ParsedOrbShader& sh) noexcept {
     auto rt_info = rec.spec.runtime_info;
     if (rec.sw_stage == SwStage::Fragment && rt_info.hw.fs.clip_distance_emulation &&
         rt_info.hw.fs.num_inputs > 0) {
-        --rt_info.hw.fs.num_inputs;
+        const u32 hw_num_interp = std::min<u32>(sh.ps_in_control & 0x3Fu, u32(sh.ps_inputs.size()));
+        if (hw_num_interp > 0 && rt_info.hw.fs.num_inputs == hw_num_interp + 1u) {
+            --rt_info.hw.fs.num_inputs;
+        }
     }
     return rt_info;
 }
@@ -906,7 +916,16 @@ bool StageSpecCoversRecipe(const Shader::StageSpecialization& m_spec,
     for (auto& b : r_norm.buffers) {
         b.paged = false;
     }
-    return m_norm == r_norm;
+    if (m_norm == r_norm) {
+        return true;
+    }
+    if (r_norm.runtime_info.sw_stage == Shader::SwStage::Fragment &&
+        r_norm.runtime_info.hw.fs.clip_distance_emulation &&
+        r_norm.runtime_info.hw.fs.num_inputs == m_norm.runtime_info.hw.fs.num_inputs + 1u) {
+        --r_norm.runtime_info.hw.fs.num_inputs;
+        return m_norm == r_norm;
+    }
+    return false;
 }
 
 /// Returns false when a catalog StageRecipe was captured by an older translator revision that
@@ -1872,7 +1891,7 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
                             .code = sh.code,
                             .hash = sh.hash,
                         };
-                        auto rt_info = PrepareRecipeRuntimeInfo(rec);
+                        auto rt_info = PrepareRecipeRuntimeInfo(rec, sh);
                         auto run_bnd = rec.spec.start;
                         Shader::Info info(rec.hw_stage, rec.sw_stage, params);
                         std::vector<u32> raw_spv;
@@ -2704,7 +2723,7 @@ void PipelineCache::StartBackgroundAutoBake() {
                         .code = sh.code,
                         .hash = sh.hash,
                     };
-                    auto rt_info = PrepareRecipeRuntimeInfo(rec);
+                    auto rt_info = PrepareRecipeRuntimeInfo(rec, sh);
                     auto run_bnd = rec.spec.start;
                     auto item = std::make_shared<AutoBakeReadyStage>();
                     item->hw_stage = rec.hw_stage;
