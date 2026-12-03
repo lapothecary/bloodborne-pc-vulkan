@@ -76,7 +76,7 @@ vec3 cubemap_coords(vec3 r) {
     bool z_maj = (ar.z >= ar.x) && (ar.z >= ar.y);
     bool y_maj = (ar.y >= ar.x);
     float ma = z_maj ? (r.z * 2.0) : (y_maj ? (r.y * 2.0) : (r.x * 2.0));
-    float inv_ma = 1.0 / abs(ma);
+    float inv_ma = 1.0 / max(abs(ma), 1e-30);
     float sc = z_maj ? ((r.z < 0.0) ? -r.x : r.x) : (y_maj ? r.x : ((r.x < 0.0) ? r.z : -r.z));
     float tc = z_maj ? -r.y : (y_maj ? ((r.y < 0.0) ? -r.z : r.z) : -r.y);
     float face = z_maj ? ((r.z < 0.0) ? 5.0 : 4.0) : (y_maj ? ((r.y < 0.0) ? 3.0 : 2.0) : ((r.x < 0.0) ? 1.0 : 0.0));

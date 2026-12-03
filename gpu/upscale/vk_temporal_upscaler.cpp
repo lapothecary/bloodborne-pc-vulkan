@@ -530,7 +530,10 @@ bool TemporalUpscaler::OnFrameStart() {
         BbSettings::Get().active_render_height = render_height;
     } else {
         const auto base = scene_targets.BaseSize();
-        auto active_size = depth_blit
+        // Live preset scaling uses reduced SceneTargets proxies (which also support D32S8 on
+        // AMD RADV via VK_EXT_shader_stencil_export even when D32S8 lacks vkCmdBlitImage support).
+        const bool can_live_scale = depth_blit || instance.IsShaderStencilExportSupported();
+        auto active_size = can_live_scale
             ? SceneResolution::ForPreset(active ? preset : 0, {target_width, target_height})
             : base;
         if (active_size.width > base.width || active_size.height > base.height) {
@@ -1744,7 +1747,7 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
     const u32 ow = color.info.size.width, oh = color.info.size.height;
     // Scaled presets: the scene fills the top-left of its aligned targets (see RunScaled).
     const auto scene = Scaled() ? SceneSize(ow, oh) : std::array<u32, 2>{ow, oh};
-    if (scaled_session && depth_blit) {
+    if (!reduced && scaled_session && depth_blit) {
         const auto req = SceneResolution::ForPreset(applied_preset, {target_width, target_height});
         if (req.width != scene[0] || req.height != scene[1]) {
             return;
@@ -2952,8 +2955,14 @@ void TemporalUpscaler::RunScaled() {
     if (depth.info.size.width != iw || depth.info.size.height != ih) {
         return;
     }
+    const bool reduced_proxy = scene_targets.Reduced() &&
+                               scene_targets.EligibleScene(color) &&
+                               scene_targets.EligibleScene(depth);
     u32 w = guest_w, h = guest_h;
-    if (scaled_session && depth_blit) {
+    if (reduced_proxy) {
+        w = scene_targets.Size().width;
+        h = scene_targets.Size().height;
+    } else if (scaled_session && depth_blit) {
         const auto req = SceneResolution::ForPreset(applied_preset, {ow, oh});
         if (req.width > 0 && req.height > 0 && req.width <= guest_w && req.height <= guest_h) {
             w = req.width;
@@ -2975,9 +2984,7 @@ void TemporalUpscaler::RunScaled() {
     vk::ImageView depth_view{}, color_view{};
     vk::ImageLayout depth_layout = vk::ImageLayout::eGeneral;
     u32 source_width = iw, source_height = ih;
-    if (!scaled_session ||
-        (scene_targets.Reduced() && scene_targets.EligibleScene(color) &&
-         scene_targets.EligibleScene(depth))) {
+    if (!scaled_session || reduced_proxy) {
         VideoCore::ImageViewInfo ci, di;
         ci.format = color.info.pixel_format;
         di.format = depth_format;

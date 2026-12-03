@@ -69,10 +69,12 @@ bool IsOrphanableTransientTarget(const Image& image) noexcept {
 } // namespace
 
 void TextureCache::UpdateMemoryBudget() {
+    const u64 cap_vram = instance.IsIntegrated() ? instance.GetTotalMemoryBudget()
+                                                 : instance.GetPhysicalVramBytes();
     if (!instance.CanReportMemoryUsage()) {
         if (instance.IsLowVramDevice()) {
-            ComputeLowVramMarks(instance.GetPhysicalVramBytes(), trigger_gc_memory,
-                                pressure_gc_memory, critical_gc_memory);
+            ComputeLowVramMarks(cap_vram, trigger_gc_memory, pressure_gc_memory,
+                                critical_gc_memory);
             return;
         }
         trigger_gc_memory = 0;
@@ -83,15 +85,14 @@ void TextureCache::UpdateMemoryBudget() {
     if (instance.IsLowVramDevice()) {
         const u64 raw_budget = instance.GetDeviceMemoryBudgetNow();
         const u64 eff_budget =
-            raw_budget != 0 ? std::min(raw_budget, instance.GetPhysicalVramBytes())
-                            : instance.GetPhysicalVramBytes();
+            raw_budget != 0 ? std::min(raw_budget, cap_vram) : cap_vram;
         ComputeLowVramMarks(eff_budget, trigger_gc_memory, pressure_gc_memory, critical_gc_memory);
         std::printf("Texture cache: low-VRAM collector marks trigger=%llu MiB, pressure=%llu MiB, "
                     "critical=%llu MiB (VRAM=%llu MiB)\n",
                     (unsigned long long)(trigger_gc_memory >> 20),
                     (unsigned long long)(pressure_gc_memory >> 20),
                     (unsigned long long)(critical_gc_memory >> 20),
-                    (unsigned long long)(instance.GetPhysicalVramBytes() >> 20));
+                    (unsigned long long)(cap_vram >> 20));
         return;
     }
     const s64 local = s64(instance.GetTotalMemoryBudget());
@@ -209,9 +210,14 @@ void TextureCache::GarbageCollectImages() {
         if (instance.IsIntegrated() || forced_budget) {
             const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
             if (budget != 0) {
-                trigger_gc_memory = budget / 10 * 7;
-                pressure_gc_memory = budget / 100 * 85;
-                critical_gc_memory = budget / 100 * 95;
+                if (instance.IsLowVramDevice() && !forced_budget) {
+                    ComputeLowVramMarks(budget, trigger_gc_memory, pressure_gc_memory,
+                                        critical_gc_memory);
+                } else {
+                    trigger_gc_memory = budget / 10 * 7;
+                    pressure_gc_memory = budget / 100 * 85;
+                    critical_gc_memory = budget / 100 * 95;
+                }
             }
         }
     }

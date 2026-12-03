@@ -173,6 +173,22 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info, VmaPool pool) {
         };
         result = vmaCreateImage(allocator, &vk_create_info, &alloc_ci, &handle, &allocation,
                                 &alloc_info);
+        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            // Soft budget enforcement (`WITHIN_BUDGET_BIT`) or dedicated allocation can reject an
+            // image during transient VRAM/GTT spikes on 2-4 GB GPUs and low-RAM iGPUs. Retry
+            // without the soft budget cap and dedicated bit so VMA can reuse blocks or spill to
+            // GTT/system memory instead of crashing.
+            VmaAllocationCreateInfo fallback_ci = alloc_ci;
+            fallback_ci.flags &= ~(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+                                   VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT);
+            result = vmaCreateImage(allocator, &vk_create_info, &fallback_ci, &handle, &allocation,
+                                    &alloc_info);
+            if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+                fallback_ci.usage = VMA_MEMORY_USAGE_AUTO;
+                result = vmaCreateImage(allocator, &vk_create_info, &fallback_ci, &handle,
+                                        &allocation, &alloc_info);
+            }
+        }
     }
     ASSERT_MSG(result == VK_SUCCESS, "image allocation: {}", vk::to_string(vk::Result{result}));
     image = handle;

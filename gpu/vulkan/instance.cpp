@@ -106,8 +106,10 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 device_ind
                VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion));
     CreateDevice();
     LowLatency::Init(*this);
-    CreateAllocator();
+    // Compute effective memory budget before CreateAllocator so IsLowVramDevice() is valid for
+    // integrated GPUs when picking the VMA large-heap block size.
     ComputeMemoryBudget();
+    CreateAllocator();
     ReadFormats();
 }
 
@@ -811,9 +813,10 @@ void Instance::ComputeMemoryBudget() {
     // At least 8 GiB left for the system on integrated GPUs.
     const s64 available = s64(total_memory_budget - initial_usage);
     total_memory_budget = u64(std::max<s64>(available - s64(8_GB), s64(local_memory)));
-    const u64 effective_igpu_vram =
-        (VramLimit() != 0) ? std::min(total_memory_budget, VramLimit()) : total_memory_budget;
-    BbSettings::ConfigureVramDefaults(effective_igpu_vram);
+    if (VramLimit() != 0) {
+        total_memory_budget = std::min(total_memory_budget, VramLimit());
+    }
+    BbSettings::ConfigureVramDefaults(total_memory_budget);
 }
 
 u64 Instance::GetDeviceMemoryUsage() const {

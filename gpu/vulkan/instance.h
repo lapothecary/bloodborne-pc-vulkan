@@ -395,10 +395,14 @@ public:
     [[nodiscard]] u64 GetPhysicalVramBytes() const noexcept {
         return physical_vram_bytes;
     }
-    /// Discrete GPUs with <= 4.5 GiB effective VRAM (2 GB / 3 GB / 4 GB cards).
+    /// Discrete GPUs with <= 4.5 GiB effective VRAM (2/3/4 GB cards), or integrated GPUs whose
+    /// effective memory budget (after reserving system RAM) is <= 4.5 GiB (e.g. 7-8 GB RAM APUs).
     [[nodiscard]] bool IsLowVramDevice() const noexcept {
         constexpr u64 LowVramLimit = (4ULL << 30) + (512ULL << 20);
-        return !IsIntegrated() && physical_vram_bytes > 0 && physical_vram_bytes <= LowVramLimit;
+        if (!IsIntegrated()) {
+            return physical_vram_bytes > 0 && physical_vram_bytes <= LowVramLimit;
+        }
+        return total_memory_budget > 0 && total_memory_budget <= LowVramLimit;
     }
 
     // Formats.

@@ -51,7 +51,7 @@ vec3 cube_uv_face_f4(vec3 sv) {
     float face = is_z ? ((nsv.z < 0.0) ? 5.0 : 4.0)
                : (is_y ? ((nsv.y < 0.0) ? 3.0 : 2.0)
                        : ((nsv.x < 0.0) ? 1.0 : 0.0));
-    float inv_ma = 1.0 / abs(is_z ? (sv.z * -2.0) : (is_y ? (sv.y * -2.0) : (sv.x * -2.0)));
+    float inv_ma = 1.0 / max(abs(is_z ? (sv.z * -2.0) : (is_y ? (sv.y * -2.0) : (sv.x * -2.0))), 1e-30);
     float sc = is_z ? ((nsv.z < 0.0) ? sv.x : -sv.x)
              : (is_y ? -sv.x : ((nsv.x < 0.0) ? -sv.z : sv.z));
     float tc = is_z ? sv.y : (is_y ? ((nsv.y < 0.0) ? sv.z : -sv.z) : sv.y);

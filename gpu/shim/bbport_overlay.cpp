@@ -2647,7 +2647,7 @@ void PollGpuHwSensors(HudBreakdown& h) noexcept {
         return false;
     };
     for (const char* card : {"/sys/class/drm/card0/device", "/sys/class/drm/card1/device"}) {
-        char p[256];
+        char p[512];
         std::uint64_t val = 0;
         std::snprintf(p, sizeof(p), "%s/gpu_busy_percent", card);
         if (read_sysfs_u64(p, val)) {
@@ -2661,25 +2661,39 @@ void PollGpuHwSensors(HudBreakdown& h) noexcept {
             if (read_sysfs_u64(p, val)) {
                 h.vram_total_gb = float(double(val) / (1024.0 * 1024.0 * 1024.0));
             }
-            for (int hm = 0; hm < 6; ++hm) {
-                std::snprintf(p, sizeof(p), "%s/hwmon/hwmon%d/power1_average", card, hm);
-                if (!read_sysfs_u64(p, val)) {
-                    std::snprintf(p, sizeof(p), "%s/hwmon/hwmon%d/power1_input", card, hm);
-                }
-                if (val > 0) {
-                    h.gpu_power_w = float(double(val) * 1e-6);
-                    BbStats::gpu_power_mw.store(static_cast<std::uint32_t>(val / 1000ull),
-                                                std::memory_order_relaxed);
-                    std::snprintf(p, sizeof(p), "%s/hwmon/hwmon%d/temp1_input", card, hm);
-                    if (read_sysfs_u64(p, val)) {
-                        h.gpu_temp_c = int(val / 1000);
+            char hm_dir[256];
+            std::snprintf(hm_dir, sizeof(hm_dir), "%s/hwmon", card);
+            if (DIR* dir = ::opendir(hm_dir)) {
+                while (struct dirent* ent = ::readdir(dir)) {
+                    if (std::strncmp(ent->d_name, "hwmon", 5) != 0) {
+                        continue;
                     }
-                    std::snprintf(p, sizeof(p), "%s/hwmon/hwmon%d/freq1_input", card, hm);
-                    if (read_sysfs_u64(p, val)) {
-                        h.gpu_clock_mhz = int(val / 1000000);
+                    std::uint64_t pwr = 0;
+                    std::snprintf(p, sizeof(p), "%s/%s/power1_average", hm_dir, ent->d_name);
+                    bool has_pwr = read_sysfs_u64(p, pwr);
+                    if (!has_pwr || pwr == 0) {
+                        pwr = 0;
+                        std::snprintf(p, sizeof(p), "%s/%s/power1_input", hm_dir, ent->d_name);
+                        has_pwr = read_sysfs_u64(p, pwr);
+                    }
+                    if (has_pwr && pwr > 0) {
+                        h.gpu_power_w = float(double(pwr) * 1e-6);
+                        BbStats::gpu_power_mw.store(static_cast<std::uint32_t>(pwr / 1000ull),
+                                                    std::memory_order_relaxed);
+                    }
+                    std::uint64_t tmp = 0;
+                    std::snprintf(p, sizeof(p), "%s/%s/temp1_input", hm_dir, ent->d_name);
+                    if (read_sysfs_u64(p, tmp)) {
+                        h.gpu_temp_c = int(tmp / 1000);
+                    }
+                    std::uint64_t frq = 0;
+                    std::snprintf(p, sizeof(p), "%s/%s/freq1_input", hm_dir, ent->d_name);
+                    if (read_sysfs_u64(p, frq)) {
+                        h.gpu_clock_mhz = int(frq / 1000000);
                     }
                     break;
                 }
+                ::closedir(dir);
             }
             break;
         }
