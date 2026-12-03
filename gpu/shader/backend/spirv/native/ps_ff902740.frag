@@ -4,6 +4,8 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 
+layout(early_fragment_tests) in;
+
 layout(location = 0) in vec4 fs_in_attr0_p;
 
 layout(location = 0) out vec4 frag_color0;

@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+layout(early_fragment_tests) in;
 
 // Bloodborne Native GLSL 460 — 0x5e4596f4 (UI/VFX BGRA + Alpha Modulate)
 layout(location = 0) in vec4 fs_in_attr0_p;

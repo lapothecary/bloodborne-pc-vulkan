@@ -1,5 +1,7 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+
+layout(early_fragment_tests) in;
 // Native Vulkan 1.3 GLSL replacement for 0x4b766f62 (Yebis 2 1-Tap Weighted Downsample Pass)
 
 layout(location = 0) in vec4 fs_in_attr0_p;

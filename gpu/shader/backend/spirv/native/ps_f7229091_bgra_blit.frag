@@ -3,6 +3,8 @@
 // (1280x720 BGRA -> RGBA downsample blit, 4 passes/frame).
 #version 450
 
+layout(early_fragment_tests) in;
+
 layout(location = 0) in vec2 fs_in_uv;
 layout(location = 0) out vec4 frag_color0;
 

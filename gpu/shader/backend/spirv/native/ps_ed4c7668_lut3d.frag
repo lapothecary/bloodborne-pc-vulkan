@@ -3,6 +3,8 @@
 // (2560x1440 16x16x16 3D Color-Grading LUT pass).
 #version 450
 
+layout(early_fragment_tests) in;
+
 layout(push_constant) uniform AuxData {
     float xoffset;
     float yoffset;

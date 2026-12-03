@@ -111,16 +111,23 @@ void main() {
     mediump float gloss_scale = s6f(d5 + 8u) * 0.00390625;
     mediump float gloss = tex4_x * gloss_scale;
 
-    vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex2.xyz), vec3(-1.0)));
-    vec3 H_dir = safe_norm(V + L_dir);
     float lm_w = clamp(s4f(d3 + 41u) + float(tex2.w), 0.0, 1.0);
-    float lm_pow = max(0.00100000005, (lm_w > 0.0) ? exp2(s4f(d3 + 42u) * log2(lm_w)) : 0.0) * (100.0 - s4f(d3 + 40u)) + s4f(d3 + 40u);
-    mediump float vh_fres = schlick5(1.0 - clamp(dot(V, H_dir), 0.0, 1.0));
-    float spec_exp_raw = exp2(13.0 * float(gloss));
-    float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
-    float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
-    float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(ndoth)) : 0.0) * (0.125 * spec_exp + 0.25);
-    mediump float nl_wrap = clamp(dot(L_dir, N), 0.0, 1.0);
+    mediump float vh_fres = 0.0;
+    float nh_spec = 0.0;
+    mediump float nl_wrap = 0.0;
+    if (lm_w > 0.0) {
+        vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex2.xyz), vec3(-1.0)));
+        nl_wrap = clamp(dot(L_dir, N), 0.0, 1.0);
+        vec3 H_dir = safe_norm(V + L_dir);
+        float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
+        if (ndoth > 0.0) {
+            float lm_pow = max(0.00100000005, exp2(s4f(d3 + 42u) * log2(lm_w))) * (100.0 - s4f(d3 + 40u)) + s4f(d3 + 40u);
+            vh_fres = schlick5(1.0 - clamp(dot(V, H_dir), 0.0, 1.0));
+            float spec_exp_raw = exp2(13.0 * float(gloss));
+            float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
+            nh_spec = exp2(spec_exp * log2(ndoth)) * (0.125 * spec_exp + 0.25);
+        }
+    }
 
     // Stage 3: Lightmap col + Specular + 2-Layer Albedo -> 6-MRT export
     mediump vec4 tex3 = texture(sampler2D(fs_img3, fs_samp2), fs_in_attr5_p.xy);

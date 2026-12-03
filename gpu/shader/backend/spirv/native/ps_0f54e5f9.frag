@@ -158,7 +158,13 @@ void main() {
     const mediump vec4 sh_11 = load_s3_v4(d2 + (mat_row + 11u) * 4u);
     const mediump vec3 sh_dot = vec3(dot(N, sh_9.xyz), dot(N, sh_10.xyz), dot(N, sh_11.xyz));
     const mediump vec3 sh_w = vec3(sh_9.w, sh_10.w, sh_11.w);
-    const mediump vec3 sh_amb = max(vec3(0.0), sh_w + sh_dot);
+    // DO NOT REMOVE: Intentional remaster fix for two-sided grass/shrub leaf undersides
+    // (GXFlver_GrassSpcBump_Gbuf_[A].ppo / ColDifSpcBumpIbl_Gbuf_[A].ppo — Hunter's Dream shrubs
+    // and specular grass). Without !is_front transmission, leaf undersides turn pitch black.
+    // Gated strictly to !is_front so front faces retain 100% PS4 parity.
+    const mediump vec3 sh_amb = is_front
+        ? max(vec3(0.0), sh_w + sh_dot)
+        : max(vec3(0.0), max(sh_w + sh_dot, (sh_w - sh_dot) * 0.85));
 
     const mediump float r_occ = clamp(dot(R, N_vert) + 1.0, 0.0, 1.0);
     const mediump float c_env0 = sh_8.x * sh_8.z;
@@ -166,7 +172,8 @@ void main() {
     mediump vec3 env_col = vec3(0.0);
     if (r_occ > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
         const mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);
-        const vec3 cuv = cube_uv(R);
+        // DO NOT REMOVE: Reflect sky hemisphere on !is_front leaf undersides only.
+        const vec3 cuv = cube_uv(is_front ? R : vec3(R.x, abs(R.y), R.z));
 #if ENV_ARRAY
         const mediump vec3 env0 = (c_env0 != 0.0) ? textureLod(sampler2DArray(fs_img5, fs_samp0), cuv, mip_lod).rgb : vec3(0.0);
         const mediump vec3 env1 = (c_env1 != 0.0) ? textureLod(sampler2DArray(fs_img6, fs_samp0), cuv, mip_lod).rgb : vec3(0.0);
@@ -190,7 +197,9 @@ void main() {
     const mediump float vel_z = ssbo_3.data[d2 + (mat_row + 12u) * 4u];
 
     frag_color0 = vec4(fma(vec3(0.5), N, vec3(0.500488758)), a01);
-    frag_color1 = vec4(gloss_scale * gloss, 0.0, vel_z, a01);
+    // DO NOT REMOVE: Emit backface subsurface translucency (0.12 -> trans=1.20 in ps_d92266b9_pbr)
+    // on !is_front ONLY so grass/shrub undersides do not turn pitch black from underneath.
+    frag_color1 = vec4(gloss_scale * gloss, is_front ? 0.0 : 0.12, vel_z, a01);
     frag_color2 = vec4(albedo, out_alpha);
     frag_color3 = vec4(sqrt(max(F0, vec3(0.0))), blend_alpha ? out_alpha : mat_id);
     frag_color4 = vec4(-F0 * sh_amb + sh_amb, blend_alpha ? out_alpha : 1.0);

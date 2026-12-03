@@ -142,10 +142,10 @@ void main() {
     const vec2 o0 = vec2( c * r,  s * r);
     const vec2 o1 = vec2(-s * r,  c * r);
     float pcf = 0.25 * (
-        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c + o0.x, v_c + o0.y, dyn_dref)) +
-        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c - o0.x, v_c - o0.y, dyn_dref)) +
-        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c + o1.x, v_c + o1.y, dyn_dref)) +
-        texture(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c - o1.x, v_c - o1.y, dyn_dref)));
+        textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c + o0.x, v_c + o0.y, dyn_dref), 0.0) +
+        textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c - o0.x, v_c - o0.y, dyn_dref), 0.0) +
+        textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c + o1.x, v_c + o1.y, dyn_dref), 0.0) +
+        textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(u_c - o1.x, v_c - o1.y, dyn_dref), 0.0));
     if (pcf >= 0.999) {
         discard; // Fast reject: unshadowed by dynamic casters -> keep static shadow untouched
     }

@@ -83,42 +83,58 @@ mediump vec3 SampleSceneWithCA(vec2 base_uv, bool ca_on, vec2 lat_disp, vec2 uni
     if (!ca_on || (dot(lat_disp, lat_disp) + dot(uni_disp, uni_disp) < 1e-10)) {
         return max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).rgb, vec3(0.0));
     }
-    // Resolution-independent radial + uniform chromatic dispersion matching Yebis2's lens model.
+    // Exact PS4 Yebis2 Chromatic Aberration (boot.bin 0xc2ac90..0xc2b390):
+    // Pure linear radial lateral scale (centered * lat_disp) + direct UV uniform dispersion,
+    // centered on green (t = 0) with exact 3/5/7-tap Yebis2 spectral weight tables (sum == 1.0).
     const vec2 centered = base_uv - vec2(0.5);
-    const float r2 = dot(centered, centered);
-    // Keep subtle physical lens shift (Yebis2 latDisp is typically 0.005..0.03 in Bloodborne).
-    const vec2 shift = centered * (lat_disp * (0.35 + 1.30 * r2)) + uni_disp * 0.01;
-    // Phase 3 Step 3.3: Center-screen CA fast-path (< 0.20 px radial dispersion -> 1 tap, 0 visible diff).
-    const vec2 shift_h = vec2(shift.x * u.scene_vig.w, shift.y);
+    const vec2 total_disp = centered * lat_disp + uni_disp;
+    const vec2 half_shift = total_disp * 0.5;
+    // Center-screen CA fast-path (< 0.20 px half-shift -> 1 tap, zero visible difference).
+    const vec2 shift_h = vec2(half_shift.x * u.scene_vig.w, half_shift.y);
     const float inv_h = u.bloom_params.w;
     if (dot(shift_h, shift_h) < (0.04 * inv_h * inv_h)) {
         return max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).rgb, vec3(0.0));
     }
 
     if (wave_samples <= 3u) {
-        const mediump float r = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + shift, 0.0, 1.0), 0.0).r;
+        const mediump float r = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).r;
         const mediump float g = textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).g;
-        const mediump float b = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - shift, 0.0, 1.0), 0.0).b;
+        const mediump float b = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).b;
         return max(vec3(r, g, b), vec3(0.0));
     }
 
-    // 5-tap or 7-tap spectral dispersion (smooth, zero colour banding at high resolutions).
-    const int taps = (wave_samples >= 7u) ? 7 : 5;
-    const float inv_half = 2.0 / float(taps - 1);
-    mediump vec3 accum = vec3(0.0);
-    mediump vec3 w_sum = vec3(0.0);
-    for (int i = 0; i < taps; ++i) {
-        const float t = float(i) * inv_half - 1.0; // -1 (blue) .. 0 (green) .. +1 (red)
-        const vec2 suv = clamp(base_uv + shift * t, 0.0, 1.0);
-        const mediump vec3 s = max(textureLod(sampler2D(hdr_scene, linear_samp), suv, 0.0).rgb, vec3(0.0));
-        // Smooth spectral weights: R peaks at +1, G peaks at 0, B peaks at -1.
-        const mediump float tm_p = clamp(0.5 + 0.5 * t, 0.0, 1.0);
-        const mediump float tm_n = clamp(0.5 - 0.5 * t, 0.0, 1.0);
-        const mediump vec3 w = vec3(tm_p * tm_p, max(1.0 - abs(t), 0.0), tm_n * tm_n);
-        accum += s * w;
-        w_sum += w;
+    if (wave_samples < 7u) {
+        // Exact PS4 Yebis2 5-tap spectral weights (boot.bin 0xc2ae44..0xc2aeb5; Bloodborne default):
+        // R: [7/12, 5/12, 0, 0, 0], G: [0, 1/6, 2/3, 1/6, 0], B: [0, 0, 0, 1/3, 2/3] -> sum (1,1,1).
+        const vec2 q_shift = total_disp * 0.25;
+        const mediump vec3 s0 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+        const mediump vec3 s1 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+        const mediump vec3 s2 = max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv,                               0.0).rgb, vec3(0.0));
+        const mediump vec3 s3 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+        const mediump vec3 s4 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+        return vec3(
+            s0.r * 0.5833333 + s1.r * 0.4166667,
+            s1.g * 0.1666667 + s2.g * 0.6666667 + s3.g * 0.1666667,
+            s3.b * 0.3333333 + s4.b * 0.6666667
+        );
     }
-    return accum / max(w_sum, vec3(1e-4));
+
+    // Exact PS4 Yebis2 7-tap spectral weights (boot.bin 0xc2aeb6..0xc2af9f, step = 0.25):
+    // Includes exact 0.025 violet-end secondary red lobe; channel sums == (1.0, 1.0, 1.0).
+    const vec2 q_shift = total_disp * 0.25;
+    const vec2 t3_shift = total_disp * 0.75;
+    const mediump vec3 s0 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + t3_shift,   0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s1 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s2 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s3 = max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv,                               0.0).rgb, vec3(0.0));
+    const mediump vec3 s4 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s5 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s6 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - t3_shift,   0.0, 1.0), 0.0).rgb, vec3(0.0));
+    return vec3(
+        s0.r * 0.1625 + s1.r * 0.5625 + s2.r * 0.25 + s6.r * 0.025,
+        s2.g * 0.25   + s3.g * 0.50   + s4.g * 0.25,
+        s4.b * 0.25   + s5.b * 0.50   + s6.b * 0.25
+    );
 }
 
 vec3 ApplyHueSatValContrast(vec3 c, vec4 cc) {
@@ -251,14 +267,14 @@ void main() {
         }
     }
 
-    // 2. Optical Vignette (cos^power law from Yebis2, modulated by FOV dependence).
+    // 2. Exact PS4 Yebis2 Optical Vignette (natural cos^4(theta) = 1 / (1 + |d|^2)^2,
+    //    u.scene_vig.z = vig_power * (tan(pi/8)*(1-fovDep) + fovDep*tan(fovY/2))).
     float vig = 1.0;
-    const float vig_power = u.scene_vig.y;
-    if (vig_power > 1e-4) {
+    if (u.scene_vig.y > 1e-4) {
         const vec2 ndc = uv * 2.0 - 1.0;
         const vec2 d = vec2(ndc.x * u.scene_vig.w, ndc.y) * u.scene_vig.z;
-        const float cos_theta = inversesqrt(1.0 + dot(d, d));
-        vig = pow(cos_theta, vig_power);
+        const float inv_r2 = 1.0 / (1.0 + dot(d, d));
+        vig = inv_r2 * inv_r2;
     }
 
     // 3. Exposure (true-dt Auto-Exposure SSBO or manual GPARAM exposure) * SceneLuminanceScale.

@@ -92,7 +92,14 @@ void main() {
     const mediump vec4 sh_b = load_s3_v4(d2 + (mat_row + 11u) * 4u);
     const mediump vec3 sh_dot = vec3(dot(N_world, sh_r.xyz), dot(N_world, sh_g.xyz), dot(N_world, sh_b.xyz));
     const mediump vec3 sh_w = vec3(sh_r.w, sh_g.w, sh_b.w);
-    const mediump vec3 sh_amb = max(vec3(0.0), sh_w + sh_dot);
+    // DO NOT REMOVE: Intentional remaster fix for two-sided grass/lily leaf undersides
+    // (GXFlver_Grass_Gbuf_[A].ppo — Hunter's Dream lilies, ferns, wild grass).
+    // On backfaces (!is_front), flipping N_world points N into the dark ground SH hemisphere
+    // with trans=0, turning leaf undersides pitch black. Gated strictly to !is_front so front
+    // faces retain 100% PS4 parity while keeping N_world camera-facing in RT0 for SSAO.
+    const mediump vec3 sh_amb = is_front
+        ? max(vec3(0.0), sh_w + sh_dot)
+        : max(vec3(0.0), max(sh_w + sh_dot, (sh_w - sh_dot) * 0.85));
 
     const mediump vec3 albedo = base_tex.rgb * vec3(s4f(d3 + 0u), s4f(d3 + 1u), s4f(d3 + 2u));
     const bool blend_alpha = (s4f(d3 + 22u) != 0.0);
@@ -102,7 +109,10 @@ void main() {
     const mediump float vel_z = ssbo_3.data[d2 + (mat_row + 12u) * 4u];
 
     frag_color0 = vec4(fma(vec3(0.5), N_world, vec3(0.500488758)), a01);
-    frag_color1 = vec4(0.0, 0.0, vel_z, a01);
+    // DO NOT REMOVE: Emit backface subsurface translucency (0.12 -> trans=1.20 in ps_d92266b9_pbr)
+    // on !is_front ONLY so grass/lily undersides receive directional sun/moon wrap & backlight
+    // instead of turning pitch black when viewed from underneath.
+    frag_color1 = vec4(0.0, is_front ? 0.0 : 0.12, vel_z, a01);
     frag_color2 = vec4(albedo, out_alpha);
     frag_color3 = vec4(0.0, 0.0, 0.0, blend_alpha ? out_alpha : mat_id);
     frag_color4 = vec4(sh_amb, blend_alpha ? out_alpha : 1.0);

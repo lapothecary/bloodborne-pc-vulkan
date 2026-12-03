@@ -138,7 +138,12 @@ void main() {
         const vec3 L = safe_norm(fma(vec3(2.0), vec3(ldir_tex.rgb), vec3(-1.0)));
         const vec3 H = safe_norm(V + L);
         const float NdotH = clamp(dot(N, H), 0.0, 1.0);
-        const mediump float NdotL = clamp(dot(N, L), 0.0, 1.0);
+        // DO NOT REMOVE: Intentional remaster fix for two-sided alpha-tested foliage undersides
+        // (GXFlver_ColDifSpcBumpDOL_Gbuf_[A].ppo — bushes, ferns, tree canopies). Gated strictly
+        // to !is_front so front-facing surfaces retain 100% PS4 parity; removing this turns leaf
+        // undersides pitch black when viewed from below.
+        const mediump float ndotl_raw = dot(N, L);
+        const mediump float NdotL = clamp(is_front ? ndotl_raw : max(ndotl_raw, -ndotl_raw * 0.85), 0.0, 1.0);
         const mediump float lmap_w_m = lmap_w;
         const mediump vec3 lcol_dir = lcol_sq * lmap_w_m;
 
@@ -163,7 +168,10 @@ void main() {
     const mediump float amb_w = ssbo_4.data[d3 + (mat_row + 8u) * 4u + 3u];
 
     frag_color0 = vec4(fma(vec3(0.5), N, vec3(0.500488758)), a01);
-    frag_color1 = vec4(gloss_scale * gloss, 0.100000001 * (s6f(d5 + 4u) * fs_in_attr2_p.y), lcol_tex.w, a01);
+    // DO NOT REMOVE: Preserve backface subsurface translucency floor (0.12) on !is_front ONLY
+    // so two-sided foliage undersides do not turn pitch black under overhead sun/moon light.
+    const mediump float raw_trans = 0.100000001 * (s6f(d5 + 4u) * fs_in_attr2_p.y);
+    frag_color1 = vec4(gloss_scale * gloss, is_front ? raw_trans : max(raw_trans, 0.12), lcol_tex.w, a01);
     frag_color2 = vec4(albedo, out_alpha);
     frag_color3 = vec4(sqrt(max(F0, vec3(0.0))), blend_alpha ? out_alpha : mat_id);
     frag_color4 = vec4(out_diff, blend_alpha ? out_alpha : 1.0);

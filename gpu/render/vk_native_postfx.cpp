@@ -2807,10 +2807,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                                                                         : 1.0f;
     // Yebis2 (eboot.bin 0xbe8f60: vdivss 0x6b0(%r12), %xmm0, %xmm0) DIVIDES by SceneLuminanceScale!
     const float inv_lum_scale = 1.0f / safe_lum_scale;
+    // Exact PS4 Yebis2 Optical Vignette tangent (boot.bin 0xbffb69..0xbffb95 & 0xbff339..0xbff37e):
+    // base reference is tan(pi / 8 = 22.5 deg) = 0.41421356, blended toward tan(fov_y / 2) by
+    // vig_fov_dep, then scaled linearly by vig_power for natural cos^4(theta) = 1 / (1 + |d|^2)^2.
     const float safe_fov = std::clamp(args.fov_y_rad, 0.2f, 2.5f);
     const float fov_dep = std::clamp(args.vig_fov_dep, 0.0f, 1.0f);
     const float tan_half_fov = std::tan(0.5f * safe_fov);
-    const float vig_tan = 0.57735027f + (tan_half_fov - 0.57735027f) * fov_dep;
+    const float vig_power = (args.vig_power > 0.0f) ? args.vig_power : 0.0f;
+    const float vig_tan = (0.41421356f * (1.0f - fov_dep) + tan_half_fov * fov_dep) * vig_power;
     const float aspect = (args.aspect > 0.2f && args.aspect < 6.0f)
                              ? args.aspect
                              : (float(final_out_extent.width) / float(final_out_extent.height));

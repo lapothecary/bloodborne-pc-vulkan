@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+layout(early_fragment_tests) in;
 // ps_9837d1c8
 
 

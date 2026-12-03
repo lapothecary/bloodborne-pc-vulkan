@@ -2,6 +2,7 @@
 // Phase 2 (v1.2.4): Native Vulkan 1.3 GLSL 460 replacement for ps 0x0000000083da8467
 // (gxposteffect ScreenSpaceAO2_WithNormalReProj.ppo — 8-pair normal-oriented SSAO + temporal reprojection).
 #version 460
+layout(early_fragment_tests) in;
 
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 0) out vec4 frag_color0;
@@ -55,7 +56,6 @@ void main() {
 
     const vec2 uv = fs_in_attr0_p.xy;
     const float d0 = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).r;
-    const vec3 n_raw = texture(sampler2D(fs_img1, fs_samp1), uv).rgb;
 
     const vec4 r0 = load_vec4_b0(b0 + 0u);
     const vec4 r1 = load_vec4_b0(b0 + 4u);
@@ -71,6 +71,7 @@ void main() {
             textureLod(sampler2D(fs_img2, fs_samp2), uv * dim_params.xy * 0.015625, 0.0).rg;
         const vec2 rot = fma(vec2(2.0), rot_raw, vec2(-1.0));
 
+        const vec3 n_raw = textureLod(sampler2D(fs_img1, fs_samp1), uv, 0.0).rgb;
         const vec3 n_dec = fma(vec3(2.0), n_raw, vec3(-1.0));
         const vec3 n_world = n_dec * inversesqrt(max(dot(n_dec, n_dec), 1e-20));
         const vec3 nm0 = vec3(uintBitsToFloat(ssbo_1.data[b0 + 20u]),
@@ -144,7 +145,7 @@ void main() {
         const float cur_prev_z = (-zb) / (za - prev_z_raw * inv_rw);
         const float hist_z = dot(hist_gba, vec3(1.53787005e-5, 0.00392156886, 1.0));
         const float cur_z_scaled = z_scale * cur_prev_z;
-        const float z_tol = uintBitsToFloat(ssbo_1.data[b0 + 62u]) * cur_z_scaled;
+        const float z_tol = max(uintBitsToFloat(ssbo_1.data[b0 + 62u]) * cur_z_scaled, 1e-6);
         const float z_diff = clamp(abs(cur_z_scaled - z_scale * hist_z) / z_tol, 0.0, 1.0);
 
         const float w_base = uintBitsToFloat(ssbo_1.data[b0 + 60u]);

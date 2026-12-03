@@ -139,22 +139,27 @@ void main() {
     float tex_rgh0_x = texture(sampler2D(fs_img4, fs_samp3), xform_uv1(d0 + 8u, uv0)).x;
     float tex_rgh1_x = texture(sampler2D(fs_img5, fs_samp3), xform_uv1(d0 + 36u, uv1)).x;
 
-    vec3 L_dir = safe_normalize(fma(vec3(2.0), tex_lmap_dir.xyz, vec3(-1.0)));
-    vec3 H = safe_normalize(V + L_dir);
-
     float gloss_scale = s6f(d5 + 8u) * 0.00390625;
     float gloss = (blend_w * (tex_rgh1_x - tex_rgh0_x) + tex_rgh0_x) * gloss_scale;
 
     float lm_w = clamp(s4f(d3 + 41u) + tex_lmap_dir.w, 0.0, 1.0);
-    float lm_pow = max(0.00100000005, (lm_w > 0.0) ? exp2(s4f(d3 + 42u) * log2(lm_w)) : 0.0) * (100.0 - s4f(d3 + 40u)) + s4f(d3 + 40u);
-    float exp_g = exp2(13.0 * gloss);
-    float spec_exp = max(1.0, (exp_g * lm_pow) * (1.0 / (exp_g * 0.0100021362 + lm_pow)));
-
-    float VdotH = clamp(dot(V, H), 0.0, 1.0);
-    float fresnel = schlick5(1.0 - VdotH);
-    float NdotL = clamp(dot(L_dir, N), 0.0, 1.0);
-    float NdotH = clamp(dot(H, N), 0.0, 1.0);
-    float blinn = ((NdotH > 0.0) ? exp2(spec_exp * log2(NdotH)) : 0.0) * (0.125 * spec_exp + 0.25);
+    float fresnel = 0.0;
+    float NdotL = 0.0;
+    float blinn = 0.0;
+    if (lm_w > 0.0) {
+        vec3 L_dir = safe_normalize(fma(vec3(2.0), tex_lmap_dir.xyz, vec3(-1.0)));
+        NdotL = clamp(dot(L_dir, N), 0.0, 1.0);
+        vec3 H = safe_normalize(V + L_dir);
+        float NdotH = clamp(dot(H, N), 0.0, 1.0);
+        if (NdotH > 0.0) {
+            float lm_pow = max(0.00100000005, exp2(s4f(d3 + 42u) * log2(lm_w))) * (100.0 - s4f(d3 + 40u)) + s4f(d3 + 40u);
+            float exp_g = exp2(13.0 * gloss);
+            float spec_exp = max(1.0, (exp_g * lm_pow) * (1.0 / (exp_g * 0.0100021362 + lm_pow)));
+            float VdotH = clamp(dot(V, H), 0.0, 1.0);
+            fresnel = schlick5(1.0 - VdotH);
+            blinn = exp2(spec_exp * log2(NdotH)) * (0.125 * spec_exp + 0.25);
+        }
+    }
 
     // Stage 3: Specular + Lightmap col + 2-Layer Albedo -> 6-MRT export
     vec3 tex_spec0 = texture(sampler2D(fs_img6, fs_samp3), xform_uv1(d0 + 4u, uv0)).rgb;
@@ -187,7 +192,7 @@ void main() {
     frag_color1 = vec4(gloss_scale * gloss, 0.100000001 * (s2f(d1 + 4u) * fs_in_attr0_p.y), tex_lmap_col.w, alpha_opt);
     frag_color2 = vec4(albedo, alpha_out);
     frag_color3 = vec4(
-        sqrt(spec_col),
+        sqrt(max(spec_col, vec3(0.0))),
         use_alpha ? alpha_out : (0.00392156886 * float(floatBitsToUint(ssbo_5.data[(inst_base + 6u) * 4u + d4])))
     );
     frag_color4 = vec4(

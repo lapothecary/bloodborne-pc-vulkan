@@ -1,5 +1,7 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+
+layout(early_fragment_tests) in;
 // Native Vulkan 1.3 GLSL replacement for 0x474f0123 (Yebis 2 4-Tap Box/Tent Downsample Pass)
 
 layout(location = 0) in vec4 fs_in_attr0_p;

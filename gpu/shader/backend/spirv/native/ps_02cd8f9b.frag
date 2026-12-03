@@ -35,7 +35,7 @@ layout(set = 0, binding = 6) uniform texture2D fs_img4;
 layout(set = 0, binding = 7) uniform sampler fs_samp0;
 layout(set = 0, binding = 8) uniform sampler fs_samp1;
 
-float safe_rsq(float x) { return (x > 0.0) ? inversesqrt(x) : 0.0; }
+float safe_rsq(float x) { return (x > 0.0) ? inversesqrt(max(x, 1.17549435e-38)) : 0.0; }
 float s1f(uint i) { return uintBitsToFloat(ssbo_1.data[i]); }
 float s2f(uint i) { return uintBitsToFloat(ssbo_2.data[i]); }
 
@@ -76,22 +76,30 @@ mat2x3 eval_spot_light(
     float spec_norm = 0.125 * spec_exp + 0.25;
 
     float atten_d;
-    vec3 spec;
+    vec3 spec = vec3(0.0);
     if (s2f(base + 15u) > 0.0) {
         float inv_r2 = 1.0 / (r * r);
-        atten_d = max(0.0, (1.0 / d2) - inv_r2) * cone_c;
+        atten_d = max(0.0, (1.0 / max(d2, 1.17549435e-38)) - inv_r2) * cone_c;
         float atten_s = (1.0 - clamp(d2 * inv_r2, 0.0, 1.0)) * cone_c;
-        vec3 H = (-neg_V + L_dir) * safe_rsq(dot(-neg_V + L_dir, -neg_V + L_dir));
-        float NdotH_c = clamp(dot(H, N), 0.0, 1.0);
-        float spec_pow = exp2(spec_exp * log2(NdotH_c));
-        float nl_pow = exp2(0.0999755859 * log2(NdotL_c));
-        spec = spec_norm * (atten_s * (nl_pow * (s_col * spec_pow)));
+        if (NdotL_c > 0.0 && atten_s > 0.0) {
+            vec3 H = (-neg_V + L_dir) * safe_rsq(dot(-neg_V + L_dir, -neg_V + L_dir));
+            float NdotH_c = clamp(dot(H, N), 0.0, 1.0);
+            if (NdotH_c > 0.0) {
+                float spec_pow = exp2(spec_exp * log2(NdotH_c));
+                float nl_pow = exp2(0.0999755859 * log2(NdotL_c));
+                spec = spec_norm * (atten_s * (nl_pow * (s_col * spec_pow)));
+            }
+        }
     } else {
         float z_c = clamp(1.0 - pw * (1.0 / r), 0.0, 1.0);
         atten_d = (cone_c * cone_c) * (z_c * z_c);
-        float RdotL_c = clamp(dot(L_dir, R_v), 0.0, 1.0);
-        float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * spec_norm;
-        spec = atten_d * (s_col * spec_pow);
+        if (atten_d > 0.0) {
+            float RdotL_c = clamp(dot(L_dir, R_v), 0.0, 1.0);
+            if (RdotL_c > 0.0) {
+                float spec_pow = exp2((0.25 * spec_exp) * log2(RdotL_c)) * spec_norm;
+                spec = atten_d * (s_col * spec_pow);
+            }
+        }
     }
 
     vec3 diff;
@@ -99,7 +107,7 @@ mat2x3 eval_spot_light(
         diff = atten_d * (d_col * NdotL_c);
     } else {
         float LdotNegV_c = clamp(dot(L_dir, neg_V), 0.0, 1.0);
-        float back_pow = exp2((rim_pow * 32.0) * log2(LdotNegV_c));
+        float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
         float wrap = atten_d * (max(0.0, trans + NdotL) / trans_denom) + trans * (atten_d * (rim_scale * rim_base * back_pow));
         diff = d_col * wrap;
     }

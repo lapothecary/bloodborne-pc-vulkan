@@ -20,6 +20,7 @@ layout(push_constant) uniform AuxData {
 } push_data;
 
 // Deferred 2-Point-Light Omnidirectional VSM Cubemap Shadow PBR 2-MRT — ps_b5b52d63
+layout(early_fragment_tests) in;
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 1) in vec4 fs_in_attr1_p;
 
@@ -53,7 +54,7 @@ vec3 shadow_cube_coords(vec3 v) {
     bool z_maj = (ar.z >= ar.x) && (ar.z >= ar.y);
     bool y_maj = (ar.y >= ar.x);
     float ma = z_maj ? (v.z * -2.0) : (y_maj ? (v.y * -2.0) : (v.x * -2.0));
-    float inv_ma = 1.0 / abs(ma);
+    float inv_ma = 1.0 / max(abs(ma), 1e-30);
     float sc = z_maj ? ((nr.z < 0.0) ? v.x : -v.x) : (y_maj ? -v.x : ((nr.x < 0.0) ? -v.z : v.z));
     float tc = z_maj ? v.y : (y_maj ? ((nr.y < 0.0) ? v.z : -v.z) : v.y);
     float face = z_maj ? ((nr.z < 0.0) ? 5.0 : 4.0) : (y_maj ? ((nr.y < 0.0) ? 3.0 : 2.0) : ((nr.x < 0.0) ? 1.0 : 0.0));
@@ -62,26 +63,31 @@ vec3 shadow_cube_coords(vec3 v) {
 }
 
 void eval_shadowed_point_light(
-    uint base, vec4 sh_tex, vec3 sh_vec,
+    uint base, texture2DArray sh_img, vec3 sh_vec,
     vec3 pos_v, vec3 V, vec3 neg_V, vec3 N,
     float gloss, float exp_g, float trans, float rim_term,
     out vec3 out_diff, out vec3 out_spec
 ) {
     vec3 L_vec = -pos_v + vec3(s2f(base + 0u), s2f(base + 1u), s2f(base + 2u));
     float d2 = dot(L_vec, L_vec);
+    float atten_d = max(0.0, (1.0 / max(d2, 1.17549435e-38)) - s2f(base + 3u));
+    float atten_s = 1.0 - clamp(s2f(base + 3u) * d2, 0.0, 1.0);
     vec3 L_dir = L_vec * safe_rsq(d2);
-    vec3 H = (V + L_dir) * safe_rsq(dot(V + L_dir, V + L_dir));
+    float NdotL = dot(N, L_dir);
+    float NdotL_c = clamp(NdotL, 0.0, 1.0);
 
+    if ((NdotL <= 0.0 && trans == 0.0) || (atten_d <= 0.0 && atten_s <= 0.0)) {
+        out_diff = vec3(0.0);
+        out_spec = vec3(0.0);
+        return;
+    }
+
+    vec4 sh_tex = textureLod(sampler2DArray(sh_img, fs_samp1), shadow_cube_coords(sh_vec), 0.0);
     float sh_scale = (-s2f(base + 17u)) * (1.0 / (s2f(base + 16u) + -1.0));
     float sh_var = max(0.00100000005 / sh_scale, (-sh_tex.x) * sh_tex.x + sh_tex.y);
     float sh_dist = max(abs(sh_vec.z), max(abs(sh_vec.x), abs(sh_vec.y))) * (1.0 / sh_scale);
     float cheb = max((sh_tex.x >= sh_dist) ? 1.0 : 0.0, sh_var * (1.0 / ((sh_dist - sh_tex.x) * (sh_dist - sh_tex.x) + sh_var)));
     float shadow = s2f(base + 19u) * (-1.0 + cheb) + 1.0;
-
-    float NdotL = dot(N, L_dir);
-    float NdotL_c = clamp(NdotL, 0.0, 1.0);
-    float atten_d = max(0.0, (1.0 / d2) - s2f(base + 3u));
-    float atten_s = 1.0 - clamp(s2f(base + 3u) * d2, 0.0, 1.0);
 
     vec3 l_col = vec3(s2f(base + 4u), s2f(base + 5u), s2f(base + 6u));
     if (trans == 0.0) {
@@ -89,16 +95,24 @@ void eval_shadowed_point_light(
     } else {
         float wrap = (atten_d * shadow) * (max(0.0, trans + NdotL) * (1.0 / fma(2.0, trans, 1.0)));
         float back_cos = clamp(dot(L_dir, neg_V), 0.0, 1.0);
-        float back = trans * (atten_d * (exp2((s2f(base + 13u) * 32.0) * log2(back_cos)) * (s2f(base + 12u) * rim_term)));
+        float back_pow = (back_cos > 0.0) ? exp2((s2f(base + 13u) * 32.0) * log2(back_cos)) : 0.0;
+        float back = trans * (atten_d * (back_pow * (s2f(base + 12u) * rim_term)));
         out_diff = l_col * (wrap + back);
     }
 
-    float l_pow = s2f(base + 7u);
-    float spec_exp = max(1.0, (l_pow * exp_g) * (1.0 / (exp_g * 0.0100021362 + l_pow)));
-    float blinn = exp2(spec_exp * log2(clamp(dot(H, N), 0.0, 1.0)));
-    float nrm_fade = exp2(0.0999755859 * log2(NdotL_c));
-    vec3 s_col = vec3(s2f(base + 8u), s2f(base + 9u), s2f(base + 10u));
-    out_spec = (atten_s * (shadow * ((s_col * blinn) * nrm_fade))) * (0.125 * spec_exp + 0.25);
+    out_spec = vec3(0.0);
+    if (NdotL_c > 0.0 && atten_s > 0.0) {
+        vec3 H = (V + L_dir) * safe_rsq(dot(V + L_dir, V + L_dir));
+        float NdotH_c = clamp(dot(H, N), 0.0, 1.0);
+        if (NdotH_c > 0.0) {
+            float l_pow = s2f(base + 7u);
+            float spec_exp = max(1.0, (l_pow * exp_g) * (1.0 / (exp_g * 0.0100021362 + l_pow)));
+            float blinn = exp2(spec_exp * log2(NdotH_c));
+            float nrm_fade = exp2(0.0999755859 * log2(NdotL_c));
+            vec3 s_col = vec3(s2f(base + 8u), s2f(base + 9u), s2f(base + 10u));
+            out_spec = (atten_s * (shadow * ((s_col * blinn) * nrm_fade))) * (0.125 * spec_exp + 0.25);
+        }
+    }
 }
 
 void main() {
@@ -107,7 +121,13 @@ void main() {
     uint d1 = bitfieldExtract(u0, 8, 8) >> 2u;
 
     vec2 uv = fs_in_attr1_p.xy;
-    vec4 tex_depth = texture(sampler2D(fs_img0, fs_samp0), uv);
+    vec4 tex_depth = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
+    if (tex_depth.x >= 0.999999) {
+        frag_color0 = vec4(0.0, 0.0, 0.0, 1.0);
+        frag_color1 = vec4(0.0, 0.0, 0.0, 1.0);
+        demote;
+        return;
+    }
     uint tile_v4 = uint(fs_in_attr1_p.z + 0.5);
     if (tile_v4 > 0u) {
         uint thdr = d1 + ((tile_v4 - 1u) << 2u);
@@ -119,24 +139,19 @@ void main() {
         }
         d1 = thdr + 4u;
     }
-    vec4 tex_nrm   = texture(sampler2D(fs_img1, fs_samp0), uv);
+    vec4 tex_nrm   = textureLod(sampler2D(fs_img1, fs_samp0), uv, 0.0);
 
     vec4 clip_p = vec4(fs_in_attr0_p.xy, tex_depth.x, 1.0);
     float inv_w = 1.0 / dot(load_s1_v4(d0 + 12u), clip_p);
-    vec3 pos_u = vec3(
+    vec3 pos_v = vec3(
         dot(load_s1_v4(d0 + 0u), clip_p),
         dot(load_s1_v4(d0 + 4u), clip_p),
         dot(load_s1_v4(d0 + 8u), clip_p)
-    );
-    vec3 pos_v = pos_u * inv_w;
+    ) * inv_w;
 
-    vec3 sh_vec0 = -pos_u * inv_w + vec3(s2f(d1 + 20u), s2f(d1 + 21u), s2f(d1 + 22u));
-    vec4 sh_tex0 = texture(sampler2DArray(fs_img2, fs_samp1), shadow_cube_coords(sh_vec0));
-    vec4 tex_mat = texture(sampler2D(fs_img3, fs_samp0), uv);
-    vec4 tex_spec = texture(sampler2D(fs_img4, fs_samp0), uv);
-    vec4 tex_ao = texture(sampler2D(fs_img5, fs_samp1), uv);
-    vec3 sh_vec1 = -pos_u * inv_w + vec3(s2f(d1 + 44u), s2f(d1 + 45u), s2f(d1 + 46u));
-    vec4 sh_tex1 = texture(sampler2DArray(fs_img6, fs_samp1), shadow_cube_coords(sh_vec1));
+    vec4 tex_mat  = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0);
+    vec4 tex_spec = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0);
+    vec4 tex_ao   = textureLod(sampler2D(fs_img5, fs_samp1), uv, 0.0);
 
     vec3 N_w = fma(vec3(2.0), tex_nrm.xyz, vec3(-1.0));
     N_w *= safe_rsq(dot(N_w, N_w));
@@ -155,9 +170,12 @@ void main() {
     float exp_g = exp2(13.0 * tex_mat.x);
     float trans = 10.0 * tex_mat.y;
 
+    vec3 sh_vec0 = -pos_v + vec3(s2f(d1 + 20u), s2f(d1 + 21u), s2f(d1 + 22u));
+    vec3 sh_vec1 = -pos_v + vec3(s2f(d1 + 44u), s2f(d1 + 45u), s2f(d1 + 46u));
+
     vec3 diff0, spec0, diff1, spec1;
-    eval_shadowed_point_light(d1 + 0u,  sh_tex0, sh_vec0, pos_v, V, neg_V, N, tex_mat.x, exp_g, trans, rim_term, diff0, spec0);
-    eval_shadowed_point_light(d1 + 24u, sh_tex1, sh_vec1, pos_v, V, neg_V, N, tex_mat.x, exp_g, trans, rim_term, diff1, spec1);
+    eval_shadowed_point_light(d1 + 0u,  fs_img2, sh_vec0, pos_v, V, neg_V, N, tex_mat.x, exp_g, trans, rim_term, diff0, spec0);
+    eval_shadowed_point_light(d1 + 24u, fs_img6, sh_vec1, pos_v, V, neg_V, N, tex_mat.x, exp_g, trans, rim_term, diff1, spec1);
 
     vec3 diff_sum = diff0 + diff1;
     vec3 spec_sum = spec0 + spec1;

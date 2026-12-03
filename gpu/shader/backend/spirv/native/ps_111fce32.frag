@@ -1,4 +1,6 @@
 #version 460
+
+layout(early_fragment_tests) in;
 // Native GLSL replacement for 0x111fce32 (Fullscreen DoF / Blur Lerp Pass)
 
 layout(push_constant) uniform AuxData {

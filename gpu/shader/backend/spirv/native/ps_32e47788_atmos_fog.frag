@@ -47,17 +47,6 @@ float s2f(uint idx) {
     return uintBitsToFloat(ssbo_2.data[idx]);
 }
 
-vec3 reconstruct_pos(vec2 uv_s, float d_s, vec2 uv0, vec2 ndc0, vec2 dndc_duv, uint d1) {
-    const vec2 n = ndc0 + (uv_s - uv0) * dndc_duv;
-    const float cw = fma(s2f(d1 + 12u), n.x, fma(s2f(d1 + 13u), n.y, fma(s2f(d1 + 14u), d_s, s2f(d1 + 15u))));
-    const float inv_w = 1.0 / cw;
-    return vec3(
-        fma(s2f(d1 + 0u), n.x, fma(s2f(d1 + 1u), n.y, fma(s2f(d1 + 2u), d_s, s2f(d1 + 3u)))) * inv_w,
-        fma(s2f(d1 + 4u), n.x, fma(s2f(d1 + 5u), n.y, fma(s2f(d1 + 6u), d_s, s2f(d1 + 7u)))) * inv_w,
-        fma(s2f(d1 + 8u), n.x, fma(s2f(d1 + 9u), n.y, fma(s2f(d1 + 10u), d_s, s2f(d1 + 11u)))) * inv_w
-    );
-}
-
 void main() {
     const uint b0 = push_data.buf_offsets0.x;
     const uint d0 = (b0 & 0xFFu) >> 2u;

@@ -180,16 +180,25 @@ void main() {
     mediump vec4 tex11 = texture(sampler2D(fs_img11, fs_samp5), xform_uv(d0, uv0));
     mediump vec4 tex12 = texture(sampler2D(fs_img12, fs_samp5), xform_uv(d0 + 28u, uv1));
 
-    vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex5.xyz), vec3(-1.0)));
-    vec3 H_dir = safe_norm(V + L_dir);
     float lm_w = clamp(s4f(d3 + 41u) + float(tex5.w), 0.0, 1.0);
-    float lm_pow = max(0.00100000005, (lm_w > 0.0) ? exp2(s4f(d3 + 42u) * log2(lm_w)) : 0.0) * (100.0 - s4f(d3 + 40u)) + s4f(d3 + 40u);
-    mediump float vh_fres = schlick5(1.0 - clamp(dot(V, H_dir), 0.0, 1.0));
-    float spec_exp_raw = exp2(13.0 * float(gloss));
-    float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
-    float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
-    float nh_spec = ((ndoth > 0.0) ? exp2(spec_exp * log2(ndoth)) : 0.0) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
-    mediump float nl_wrap = clamp(dot(L_dir, N), 0.0, 1.0);
+    mediump float vh_fres = 0.0;
+    float nh_spec = 0.0;
+    mediump float nl_wrap = 0.0;
+    if (lm_w > 0.0) {
+        vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex5.xyz), vec3(-1.0)));
+        nl_wrap = clamp(dot(L_dir, N), 0.0, 1.0);
+        if (float(env_weight) != 1.0) {
+            vec3 H_dir = safe_norm(V + L_dir);
+            float ndoth = clamp(dot(H_dir, N), 0.0, 1.0);
+            if (ndoth > 0.0) {
+                float lm_pow = max(0.00100000005, exp2(s4f(d3 + 42u) * log2(lm_w))) * (100.0 - s4f(d3 + 40u)) + s4f(d3 + 40u);
+                vh_fres = schlick5(1.0 - clamp(dot(V, H_dir), 0.0, 1.0));
+                float spec_exp_raw = exp2(13.0 * float(gloss));
+                float spec_exp = max(1.0, (spec_exp_raw * lm_pow) * (1.0 / (spec_exp_raw * 0.0100021362 + lm_pow)));
+                nh_spec = exp2(spec_exp * log2(ndoth)) * ((0.125 * spec_exp + 0.25) * (1.0 - float(env_weight)));
+            }
+        }
+    }
 
     mediump vec3 lm_rgb = s4f(d3 + 43u) * (tex8.xyz * (vec3(s7f(d6), s7f(d6 + 1u), s7f(d6 + 2u)) * tex8.xyz));
     mediump vec3 lm_dir_rgb = lm_w * lm_rgb;

@@ -123,14 +123,20 @@ void main() {
     float tex_rgh_x = texture(sampler2D(fs_img1, fs_samp1), xform_uv2(d1 + 8u, uv)).x;
     float gloss_scale = s3f(d2 + 8u) * 0.00390625;
     float gloss = tex_rgh_x * gloss_scale;
-    float mip = min(6.0, 6.5 - gloss * 6.5);
-    vec3 cube_tc = cubemap_coords(R);
-    vec3 env0 = textureLod(sampler2DArray(fs_img3, fs_samp2), cube_tc, mip).rgb;
-    vec3 env1 = textureLod(sampler2DArray(fs_img4, fs_samp2), cube_tc, mip).rgb;
 
     uint inst_base = uint(fs_in_attr0_p.w * 1.00001526) * 13u;
     vec4 env_w = load_s4_v4((inst_base + 8u) * 4u + d3);
-    vec3 env_col = (env_w.x * (-env_w.y * env1 + env_w.z * env0) + env_w.y * env1) * (horizon * horizon);
+    float c_env0 = env_w.x * env_w.z;
+    float c_env1 = fma(-env_w.x, env_w.y, env_w.y);
+    vec3 env_col = vec3(0.0);
+    if (horizon > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
+        float mip = min(6.0, 6.5 - gloss * 6.5);
+        vec3 cube_tc = cubemap_coords(R);
+        vec3 env_acc = vec3(0.0);
+        if (c_env0 != 0.0) env_acc += c_env0 * textureLod(sampler2DArray(fs_img3, fs_samp2), cube_tc, mip).rgb;
+        if (c_env1 != 0.0) env_acc += c_env1 * textureLod(sampler2DArray(fs_img4, fs_samp2), cube_tc, mip).rgb;
+        env_col = env_acc * (horizon * horizon);
+    }
 
     // Stage 3: Specular + Albedo -> 6-MRT export
     vec3 tex_spec = texture(sampler2D(fs_img2, fs_samp1), xform_uv2(d1 + 4u, uv)).rgb;
@@ -165,7 +171,7 @@ void main() {
     frag_color1 = vec4(gloss_scale * gloss, 0.0, ssbo_4.data[(inst_base + 12u) * 4u + d3], alpha_opt);
     frag_color2 = vec4(albedo, alpha_out);
     frag_color3 = vec4(
-        sqrt(spec_col),
+        sqrt(max(spec_col, vec3(0.0))),
         use_alpha ? alpha_out : (0.00392156886 * float(floatBitsToUint(ssbo_4.data[(inst_base + 6u) * 4u + d3])))
     );
     frag_color4 = vec4(-spec_col * sh_amb + sh_amb, use_alpha ? alpha_out : 1.0);

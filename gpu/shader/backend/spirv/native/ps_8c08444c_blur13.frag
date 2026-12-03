@@ -4,6 +4,8 @@
 // Streams taps sequentially instead of preloading 13 RGB samples + 39 SSBO scalars (~80 VGPRs -> ~12 VGPRs).
 #version 450
 
+layout(early_fragment_tests) in;
+
 layout(constant_id = 0) const uint kBgraExport = 1u;
 
 layout(location = 0) in vec2 fs_in_uv;

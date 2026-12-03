@@ -1,5 +1,6 @@
 #version 460
 // Native GLSL replacement for 0xe55e45eb (Radial Light Shafts / God-Rays Pass)
+layout(early_fragment_tests) in;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -28,6 +29,10 @@ void main() {
     uint b0 = bitfieldExtract(push_data.buf_offsets0.x, 0, 8) >> 2;
 
     int num_samples = int(ssbo_1.data[b0 + 66]);
+    if (num_samples <= 0) {
+        frag_color0 = vec4(0.0);
+        return;
+    }
     float decay     = uintBitsToFloat(ssbo_1.data[b0 + 60]);
     float weight    = uintBitsToFloat(ssbo_1.data[b0 + 61]);
     float density   = uintBitsToFloat(ssbo_1.data[b0 + 62]);
@@ -43,14 +48,13 @@ void main() {
         uv = clamp(uv - step_uv * (ign - 0.5), vec2(0.0), vec2(1.0));
     }
 
-    float cur_decay = 1.0;
+    float cur_w = weight;
     vec4 acc = vec4(0.0);
     for (int i = 0; i < num_samples; ++i) {
         uv = clamp(uv - step_uv, vec2(0.0), vec2(1.0));
         vec4 s = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
-        float w = weight * cur_decay;
-        cur_decay *= decay;
-        acc += vec4(s.rgb * s.rgb, s.a) * w;
+        acc += vec4(s.rgb * s.rgb, s.a) * cur_w;
+        cur_w *= decay;
     }
 
     frag_color0 = vec4(max(acc.rgb, vec3(0.0)) * exposure, clamp(acc.a, 0.0, 1.0));

@@ -7,6 +7,7 @@
 // full-resolution texture fetches on non-skin pixels (step_scale == 0.0, ~98% of the screen).
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+layout(early_fragment_tests) in;
 
 #ifndef SSS_AXIS_Y
 #define SSS_AXIS_Y 0
@@ -58,12 +59,6 @@ void main() {
     const vec2 uv = fs_in_attr0.xy;
     const float gbuf_a = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).a;
     const vec4 center_col = textureLod(sampler2D(fs_img1, fs_samp0), uv, 0.0);
-    const float center_d = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0).r;
-
-    const float proj_a = uintBitsToFloat(ssbo_1.data[b0 + 68u]);
-    const float proj_b = uintBitsToFloat(ssbo_1.data[b0 + 70u]);
-    const float neg_proj_b = -proj_b;
-    const float center_z = neg_proj_b / (proj_a - center_d);
 
     const uint sss_id = uint(int(gbuf_a * 255.0));
     const uint base = sss_id * 72u + b1;
@@ -72,13 +67,12 @@ void main() {
                          ssbo_2.data[base + 5u],
                          ssbo_2.data[base + 6u]);
 
-    const float step_scale = (1.0 / center_z) * sss_width * center_col.a * 0.333333343;
     const vec2 inv_img1_sz = (kUnnormSampler1 != 0u) ? (1.0 / vec2(textureSize(fs_img1, 0))) : vec2(1.0);
 
-    // Exact algebraic fast-path when step_scale == 0.0 (non-skin / zero-width / zero-strength):
-    // every tap samples the exact same `uv` with `abs(center_z - tap_z) == 0.0`, eliminating
-    // 31 full-resolution texture fetches while preserving exact profile weight sums.
-    if (step_scale == 0.0) {
+    // Exact algebraic fast-path when sss_width == 0.0 or center_col.a == 0.0 (non-skin, ~98% of
+    // screen): skip the full-res depth fetch (`fs_img2`) + 2 divisions + 31 tap fetches while
+    // preserving exact profile weight sums.
+    if (sss_width == 0.0 || center_col.a == 0.0) {
         const vec2 uv1 = (kUnnormSampler1 != 0u) ? (uv * inv_img1_sz) : uv;
         const vec3 tap_col0 = textureLod(sampler2D(fs_img1, fs_samp1), uv1, 0.0).rgb;
         vec3 w_sum = vec3(0.0);
@@ -89,6 +83,13 @@ void main() {
         frag_color0 = vec4(fma(w_sum, tap_col0, w0 * center_col.rgb), center_col.a);
         return;
     }
+
+    const float center_d = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0).r;
+    const float proj_a = uintBitsToFloat(ssbo_1.data[b0 + 68u]);
+    const float proj_b = uintBitsToFloat(ssbo_1.data[b0 + 70u]);
+    const float neg_proj_b = -proj_b;
+    const float center_z = neg_proj_b / (proj_a - center_d);
+    const float step_scale = (1.0 / center_z) * sss_width * center_col.a * 0.333333343;
 
     const float falloff_scale = 300.0 * sss_width;
     vec3 acc = w0 * center_col.rgb;

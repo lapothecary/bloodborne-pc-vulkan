@@ -3,6 +3,8 @@
 // (6b. Forward Alpha / Soft Particle Constant-Color Fill Pass).
 #version 460
 
+layout(early_fragment_tests) in;
+
 layout(location = 0) out vec4 frag_color0;
 
 layout(push_constant) uniform AuxData {

@@ -2,6 +2,7 @@
 #extension GL_EXT_samplerless_texture_functions : require
 
 // Bloodborne Native GLSL 460 — 0xe0305cef (Post-FX Velocity-Guided Bilateral Motion Blur)
+layout(early_fragment_tests) in;
 layout(location = 0) in vec4 fs_in_attr0_p;
 
 layout(location = 0) out vec4 frag_color0;
@@ -43,10 +44,9 @@ void main() {
     vec2 vel = v_scale * v0_raw + v_bias;
 
     if (s1f(d0 + 754u) <= (abs(vel.x) + abs(vel.y))) {
-        float v_len = sqrt(vel.y * vel.y + vel.x * vel.x);
         vec2 step_uv = vec2(s1f(d0 + 748u), s1f(d0 + 749u)) * v0_raw + vec2(s1f(d0 + 750u), s1f(d0 + 751u));
         float min_w = s1f(d0 + 757u) + c0.w;
-        float min_dot = v_len * (s1f(d0 + 756u) * v_len);
+        float min_dot = dot(vel, vel) * s1f(d0 + 756u);
 
         vec2 b_scale = vec2(s1f(d0 + 760u), s1f(d0 + 761u));
         vec2 b_bias  = vec2(s1f(d0 + 762u), s1f(d0 + 763u));

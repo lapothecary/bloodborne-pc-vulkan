@@ -42,8 +42,8 @@ void main() {
     const vec4 col_in = vs_in_attr3;
     const vec4 uv_in = vec4(vs_in_attr4) * 0.00048828125;
 
-    const vec3 n_in = fma(vec3(nrm_u.xyz), vec3(0.00784313772), vec3(-1.0));
-    const vec4 t_in = fma(vec4(tan_u), vec4(0.00784313772), vec4(-1.0));
+    const vec3 n_in = (vec3(nrm_u.xyz) - 127.0) * 0.00787401572;
+    const vec4 t_in = (vec4(tan_u) - 127.0) * 0.00787401572;
 
     const uvec4 bo0 = push_data.buf_offsets0;
     const uint d7 = (bo0.y >> 24u) >> 2u;
@@ -98,25 +98,25 @@ void main() {
     out_attr3 = vec4(u0, v0, u1, v1);
     out_attr4 = clip_pos;
 
-    const uint mp = (push_data.motion_param != 0u) ? push_data.buf_offsets2.x : 0u;
+    const uint mp = push_data.motion_param;
     if (mp != 0u) {
-        const vec2 mp_lo = unpackHalf2x16(mp);
-        const vec2 mp_hi = unpackHalf2x16(push_data.scene_size);
-        const float px = clamp(pos_in.x, -1.0, 1.0);
-        const float py = clamp(pos_in.y, -1.0, 1.0);
-        const bool is_quad = (abs(pos_in.x - px) < 0.0001) && (abs(pos_in.y - py) < 0.0001) && (abs(pos_in.z) < 0.0001) &&
-                             (abs(clip_pos.x - px) < 0.01) && (abs(clip_pos.y - py) < 0.01) && (abs(clip_pos.w - 1.0) < 0.0001);
-        if (!is_quad) {
-            const float inv_w = (abs(clip_pos.w) > 9.99999975e-06) ? (1.0 / clip_pos.w) : 0.0;
-            const float ndc_x = clip_pos.x * inv_w;
-            const float ndc_y = clip_pos.y * inv_w;
-            const float sx = ndc_x * mp_lo.x + mp_hi.x * (1.0 - mp_lo.x);
-            const float sy = ndc_y * mp_lo.x + (-mp_hi.y) * (1.0 - mp_lo.x);
-            const float z_lin = 1.0 - (clip_pos.z * inv_w) * mp_lo.y;
-            const float inv_z = 1.0 / max(z_lin, 0.0001);
-            clip_pos.x = sx * clip_pos.w;
-            clip_pos.y = sy * clip_pos.w;
-            clip_pos.z = ((1.0 - (1.0 - mp_lo.y) * inv_z) * clip_pos.w) * float(mp_lo.y > 0.0) + clip_pos.z * float(!(mp_lo.y > 0.0));
+        const float lim_x = float(mp >> 16u) * 1.52590219e-05;
+        const float lim_y = float((mp & 65534u) >> 1u) * 3.05185094e-05;
+        const bool flip_y = (mp & 1u) != 0u;
+        const float abs_w = abs(clip_pos.w);
+        const float sy = flip_y ? clip_pos.y : -clip_pos.y;
+        const bool cond_y_gt = sy > (abs_w * 0.400000006);
+        const float abs_y = abs(clip_pos.y);
+        const bool out_y = abs_y >= (abs_w * (lim_y - 0.00200000009));
+        const float abs_x = abs(clip_pos.x);
+        const bool out_x = abs_x >= (abs_w * (lim_x - 0.00200000009));
+        const bool both_out = out_x && out_y;
+        const bool in_x_max = abs_x <= (abs_w * (lim_x + 0.00400000019));
+        if (both_out || (cond_y_gt && out_x && in_x_max)) {
+            clip_pos.x = (clip_pos.x * abs_w) / abs_x;
+        }
+        if (both_out) {
+            clip_pos.y = (clip_pos.y * abs_w) / abs_y;
         }
     }
     gl_Position = clip_pos;

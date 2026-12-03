@@ -5,6 +5,7 @@
 // before 8-bit UNORM quantization so high-FPS (90..300+ FPS) weapon swings/dodges retain full
 // 30-FPS 8-bit precision instead of quantizing to 0x7F/0x80.
 #version 460
+layout(early_fragment_tests) in;
 
 layout(location = 0) in vec4 fs_in_attr0; // cur clip pos
 layout(location = 1) in vec4 fs_in_attr1; // prev clip pos

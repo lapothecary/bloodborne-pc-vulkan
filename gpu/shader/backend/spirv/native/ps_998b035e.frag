@@ -149,7 +149,8 @@ void main() {
         return;
     }
 
-    vec3 N_vert = safe_norm(fs_in_attr0_p.xyz);
+    vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
+    vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
     vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
     vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz) * fs_in_attr1_p.w);
 

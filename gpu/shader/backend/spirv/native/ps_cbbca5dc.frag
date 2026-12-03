@@ -1,5 +1,6 @@
 #version 460
 // Native GLSL replacement for 0xcbbca5dc (16-Tap SSAO Generation + Depth Packing Pass)
+layout(early_fragment_tests) in;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -37,7 +38,6 @@ void main() {
 
     vec2 uv = fs_in_attr0.xy;
     float d = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).r;
-    vec3 gbuf_n = texture(sampler2D(fs_img1, fs_samp1), uv).rgb;
 
     vec4 p0 = vec4(uintBitsToFloat(ssbo_1.data[b0 + 0u]),
                    uintBitsToFloat(ssbo_1.data[b0 + 1u]),
@@ -82,6 +82,7 @@ void main() {
                                    noise.x * ign_cs.y + noise.y * ign_cs.x));
         }
 
+        vec3 gbuf_n = textureLod(sampler2D(fs_img1, fs_samp1), uv, 0.0).rgb;
         vec3 n_ws = gbuf_n * 2.0 - 1.0;
         float n_len2 = dot(n_ws, n_ws);
         vec3 n_unit = (n_len2 > 0.0) ? (n_ws * inversesqrt(n_len2)) : vec3(0.0);

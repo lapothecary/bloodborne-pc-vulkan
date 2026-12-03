@@ -3,6 +3,7 @@
 // (5b. SSR Hi-Z 4-Tap Minimum Depth Pyramid Downsample Pass).
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+layout(early_fragment_tests) in;
 
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 0) out vec4 frag_color0;
@@ -40,10 +41,10 @@ void main() {
     const vec2 o3 = vec2(uintBitsToFloat(ssbo_1.data[d0 + 12u]),
                          uintBitsToFloat(ssbo_1.data[d0 + 13u]));
 
-    const float s2 = texture(sampler2D(fs_img0, fs_samp0), uv + o2).x;
-    const float s3 = texture(sampler2D(fs_img0, fs_samp0), uv + o3).x;
-    const float s1 = texture(sampler2D(fs_img0, fs_samp0), uv + o1).x;
-    const float s0 = texture(sampler2D(fs_img0, fs_samp0), uv + o0).x;
+    const float s2 = textureLod(sampler2D(fs_img0, fs_samp0), uv + o2, 0.0).x;
+    const float s3 = textureLod(sampler2D(fs_img0, fs_samp0), uv + o3, 0.0).x;
+    const float s1 = textureLod(sampler2D(fs_img0, fs_samp0), uv + o1, 0.0).x;
+    const float s0 = textureLod(sampler2D(fs_img0, fs_samp0), uv + o0, 0.0).x;
 
     frag_color0 = vec4(min(min(s0, s1), min(s2, s3)), 0.0, 0.0, 1.0);
 }

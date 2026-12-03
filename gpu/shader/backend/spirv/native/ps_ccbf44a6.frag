@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 
+layout(early_fragment_tests) in;
+
 // Bloodborne Native GLSL 460 — 0xccbf44a6 (Post-FX Non-Negative Clamp)
 layout(location = 0) in vec4 fs_in_attr0_p;
 

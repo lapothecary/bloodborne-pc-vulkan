@@ -2,6 +2,7 @@
 #extension GL_EXT_samplerless_texture_functions : require
 
 // Bloodborne Native GLSL 460 — 0x5e67d866 (Post-FX Tonemap + Bloom + Color Grade + Grain BGRA)
+layout(early_fragment_tests) in;
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 1) in vec4 fs_in_attr1_p;
 layout(location = 3) in vec4 fs_in_attr2_p;
@@ -60,7 +61,7 @@ void main() {
     vec3 tm = clamp((tm_base * tm_base) * (vec3(1.0) - ex), 0.0, 1.0);
 
     vec3 blm = clamp(s1f(d0 + 617u) * fma(c2, g0, g1), 0.0, 1.0);
-    vec3 comb = clamp(fma(-tm, blm, tm + blm) + vec3(2.38418579e-07), 0.0, 1.0);
+    vec3 comb = clamp(fma(-tm, blm, tm + blm) + vec3(2.38418579e-07), 2.38418579e-07, 1.0);
     vec3 gamma_rgb = exp2(s1f(d0 + 808u) * log2(comb));
 
     vec3 out_rgb = fma(vec3(s1f(d0 + 809u)), vec3(grain), gamma_rgb) + vec3(s1f(d0 + 810u));

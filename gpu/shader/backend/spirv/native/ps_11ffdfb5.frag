@@ -1,6 +1,7 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 // Native GLSL replacement for 0x11ffdfb5 (12-Tap Bilateral Depth-Aware Blur Pass)
+layout(early_fragment_tests) in;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -53,7 +54,8 @@ void main() {
 
         vec4 sk = textureLod(sampler2D(fs_img0, fs_samp0), uv + off_uv, 0.0);
         float dk_p = unpack_depth(sk.rgb);
-        float rel_dz = (d0_p - dk_p) / (z_a - dk_p);
+        float dz_denom = z_a - dk_p;
+        float rel_dz = (abs(dz_denom) > 1e-7) ? ((d0_p - dk_p) / dz_denom) : 100.0;
         float wk = kw * exp2((-rel_dz * rel_dz) * 144.269501);
 
         w_sum += wk;

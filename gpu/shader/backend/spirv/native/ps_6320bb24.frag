@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+layout(early_fragment_tests) in;
 // Native Vulkan 1.3 GLSL replacement for 0x6320bb24 (GXSimple_Single2DTexture_F.ppo)
 // SSR Glossy Mip-Pyramid Blur / Simple 2D Texture Composite Pass (22 passes/frame)
 
@@ -36,7 +37,7 @@ void main() {
 
     vec4 tex = textureLod(sampler2D(fs_img0, fs_samp0), fs_in_attr1_p.xy, 0.0);
     if (ssbo_1.data[b0] != 0u) {
-        tex.rgb = exp2(log2(tex.rgb) * 0.454545438);
+        tex.rgb = mix(vec3(0.0), exp2(log2(max(tex.rgb, vec3(1e-30))) * 0.454545438), greaterThan(tex.rgb, vec3(0.0)));
     }
 
     const vec4 cb_col = vec4(uintBitsToFloat(ssbo_2.data[b1 + 0u]),

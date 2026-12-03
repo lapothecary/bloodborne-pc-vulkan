@@ -523,14 +523,14 @@ void main() {
         }
     }
 
-    // 2. Optical Vignette.
+    // 2. Exact PS4 Yebis2 Optical Vignette (natural cos^4(theta) = 1 / (1 + |d|^2)^2,
+    //    u.scene_vig.z = vig_power * (tan(pi/8)*(1-fovDep) + fovDep*tan(fovY/2))).
     float vig = 1.0;
-    const float vig_power = u.scene_vig.y;
-    if (vig_power > 1e-4) {
+    if (u.scene_vig.y > 1e-4) {
         const vec2 ndc = uv * 2.0 - 1.0;
         const vec2 d = vec2(ndc.x * u.scene_vig.w, ndc.y) * u.scene_vig.z;
-        const float cos_theta = inversesqrt(1.0 + dot(d, d));
-        vig = pow(cos_theta, vig_power);
+        const float inv_r2 = 1.0 / (1.0 + dot(d, d));
+        vig = inv_r2 * inv_r2;
     }
 
     // 3. Exposure * SceneLuminanceScale * Vignette.

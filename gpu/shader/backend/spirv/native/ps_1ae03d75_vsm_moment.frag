@@ -10,6 +10,7 @@
 layout(location = 0) in vec4 cldist_attr0;
 layout(location = 2) in float fs_in_depth;
 #else
+layout(early_fragment_tests) in;
 layout(location = 1) in float fs_in_depth;
 #endif
 

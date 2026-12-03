@@ -4,6 +4,8 @@
 // Eliminates software BaryCoordKHR interpolation and vectorizes matrix reprojection.
 #version 460
 
+layout(early_fragment_tests) in;
+
 layout(constant_id = 0) const uint kUnnormObjUv = 0u;
 
 layout(location = 0) in vec4 fs_in_attr0; // depth UV

@@ -68,7 +68,7 @@ void main() {
     float gloss_x = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).x;
     mediump vec4 tex_ao   = textureLod(sampler2D(fs_img4, fs_samp2), uv, 0.0);
     mediump vec4 tex_env  = textureLod(sampler2D(fs_img5, fs_samp0), uv, 0.0);
-    mediump float ssr_mip = min(5.0, 6.5 - gloss_x * 6.5);
+    mediump float ssr_mip = min(6.0, 6.5 - gloss_x * 6.5);
     mediump vec4 tex_ssr  = textureLod(sampler2D(fs_img6, fs_samp3), uv, ssr_mip);
     mediump vec3 tex_diff = textureLod(sampler2D(fs_img7, fs_samp0), uv, 0.0).xyz;
 

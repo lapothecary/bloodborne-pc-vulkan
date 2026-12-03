@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+layout(early_fragment_tests) in;
 
 // Auxiliary data block
 layout(push_constant) uniform AuxData {
@@ -69,7 +70,7 @@ void main() {
 
     float inv_w = 1.0 / fs_in_attr2_p.w;
     vec2 screen_uv = vec2(fma(0.5, fs_in_attr2_p.x * inv_w, 0.5), fma(-0.5, fs_in_attr2_p.y * inv_w, 0.5));
-    vec4 tex_depth = texture(sampler2D(fs_img1, fs_samp0), screen_uv);
+    vec4 tex_depth = textureLod(sampler2D(fs_img1, fs_samp0), screen_uv, 0.0);
     float lin_z = (-s1f(d0 + 16u)) * (1.0 / (s1f(d0 + 17u) * tex_depth.x - s1f(d0 + 18u)));
     float soft_fade = max(0.0, min(fs_in_attr1_p.w, lin_z - fs_in_attr1_p.z));
     float alpha_raw = (s1f(d0 + 39u) * (tex_a * fs_in_attr0_p.w)) * soft_fade;

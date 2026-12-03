@@ -85,7 +85,7 @@ void main() {
         rgb_out = tint.rgb * col;
     }
 
-    const float scene_d = texture(sampler2D(fs_img1, fs_samp0), screen_uv).x;
+    const float scene_d = textureLod(sampler2D(fs_img1, fs_samp0), screen_uv, 0.0).x;
     const float p16 = s1f(d0 + 16u);
     const float p17 = s1f(d0 + 17u);
     const float p18 = s1f(d0 + 18u);

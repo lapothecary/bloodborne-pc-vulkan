@@ -1,5 +1,7 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+
+layout(early_fragment_tests) in;
 // Native Vulkan 1.3 GLSL replacement for 0x3c2b7974 (Yebis 2 3-Tap Gaussian Filter Pass)
 
 layout(location = 0) in vec4 fs_in_attr0_p;

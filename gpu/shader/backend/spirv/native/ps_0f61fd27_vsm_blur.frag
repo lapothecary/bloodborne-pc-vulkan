@@ -4,6 +4,7 @@
 // Streams taps sequentially instead of preloading 13 vec4 samples + 39 SSBO scalars (~91 VGPRs -> ~12 VGPRs),
 // preserving the original GCN tap summation order (1, 0, 2..12).
 #version 450
+layout(early_fragment_tests) in;
 
 layout(location = 0) in vec2 fs_in_uv;
 layout(location = 0) out vec4 frag_color0;

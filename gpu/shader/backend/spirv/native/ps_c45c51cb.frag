@@ -3,6 +3,7 @@
 // (gxposteffect ScreenSpaceAO2_BilateralUpScale.ppo — 2x2 depth-aware SSAO bilateral upscale).
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
+layout(early_fragment_tests) in;
 
 layout(constant_id = 0) const uint kUnnormDepthUv = 0u;
 
@@ -51,7 +52,7 @@ void main() {
     const vec4 s1 = textureLod(sampler2D(fs_img0, fs_samp0), vec2(uv.x - hs.x, uv.y - hs.y), 0.0);
     const vec4 s2 = textureLod(sampler2D(fs_img0, fs_samp0), vec2(uv.x - hs.x, uv.y + hs.y), 0.0);
     const vec4 s3 = textureLod(sampler2D(fs_img0, fs_samp0), vec2(uv.x + hs.x, uv.y + hs.y), 0.0);
-    const float d_full = texture(sampler2D(fs_img1, fs_samp1), d_uv).r;
+    const float d_full = textureLod(sampler2D(fs_img1, fs_samp1), d_uv, 0.0).r;
 
     const float z_a = uintBitsToFloat(ssbo_2.data[b1 + 0u]);
     const float z_b = uintBitsToFloat(ssbo_2.data[b1 + 1u]);
@@ -68,7 +69,7 @@ void main() {
     const vec4 sp_d2 = vec4(f2.x + of2.y, of2.x + of2.y, of2.x + f2.y, f2.x + f2.y);
 
     const vec4 w_z = 1.0 / (abs(fma(vec4(inv_lin_z), z_taps, vec4(-1.0))) + 0.01);
-    const vec4 w = w_z * inversesqrt(sp_d2);
+    const vec4 w = w_z * inversesqrt(max(sp_d2, vec4(1e-6)));
 
     const float ao = dot(vec4(s0.r, s1.r, s2.r, s3.r), w) / dot(w, vec4(1.0));
     frag_color0 = vec4(ao);

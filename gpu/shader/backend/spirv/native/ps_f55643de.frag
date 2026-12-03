@@ -34,7 +34,7 @@ void main() {
     uint b0 = bitfieldExtract(push_data.buf_offsets0.x, 0, 8) >> 2;
     uint b1 = bitfieldExtract(push_data.buf_offsets0.x, 8, 8) >> 2;
 
-    float d = texture(sampler2D(fs_img0, fs_samp0), fs_in_attr1.xy).r;
+    float d = textureLod(sampler2D(fs_img0, fs_samp0), fs_in_attr1.xy, 0.0).r;
     if (d >= 0.999999) {
         float f255   = fract(d * 255.0);
         float f65025 = fract(d * 65025.0);
@@ -164,8 +164,12 @@ void main() {
     const bool pcss_shadows = !shadows_off && ((fx_bits & 0x10u) != 0u);
 
     float pcf_avg = 1.0;
-    const float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    const float base_ang = ign * 6.28318530718;
+    float ign = 0.0;
+    float base_ang = 0.0;
+    if ((pcss_shadows || enhanced_shadows) && d < 0.9999) {
+        ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        base_ang = ign * 6.28318530718;
+    }
 
     if (!c3_outside && !shadows_off) {
         const vec2 tex_size = csm_tex_size;

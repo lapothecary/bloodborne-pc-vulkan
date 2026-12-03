@@ -4,6 +4,8 @@
 // Streams taps sequentially instead of preloading 13 RGBA samples + 39 SSBO scalars.
 #version 460
 
+layout(early_fragment_tests) in;
+
 layout(constant_id = 0) const uint kBgraExport = 0u;
 
 layout(location = 0) in vec4 fs_in_attr0_p;

@@ -3,6 +3,8 @@
 // (10a. Scaleform HUD Premultiplied Color-Transform BGRA Output Pass).
 #version 460
 
+layout(early_fragment_tests) in;
+
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 1) in vec4 fs_in_attr1_p;
 layout(location = 2) in vec4 fs_in_attr2_p;

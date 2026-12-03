@@ -223,108 +223,114 @@ void main() {
     if (in0) {
         const vec3 L0 = l0_vec * safe_inversesqrt(l0_dist2);
         const float ndotl0 = dot(N, L0);
-        const float att0_t = 1.0 - sqrt(max(l0_norm2, 0.0));
-        const float att0 = att0_t * att0_t;
-
-        const vec3 sh0_vec = neg_pos + vec3(s2f(20u + buf1_dword_off), s2f(21u + buf1_dword_off), s2f(22u + buf1_dword_off));
-        const float sh0_max = max(abs(sh0_vec.z), max(abs(sh0_vec.x), abs(sh0_vec.y)));
-        const float sh0_scale = (-s2f(17u + buf1_dword_off)) * (1.0 / (s2f(16u + buf1_dword_off) - 1.0));
-        const float sh0_dist = sh0_max * (1.0 / sh0_scale);
-
-        const float vsm0_p = eval_vsm_pcss(fs_img5, sh0_vec, sh0_dist, sh0_scale, enh_vsm, pcss_vsm);
-        const float sh0 = s2f(19u + buf1_dword_off) * (vsm0_p - 1.0) + 1.0;
-
-        const float sp0_k = s2f(7u + buf1_dword_off);
-        const float sp0_pow = max(1.0, (sp0_k * gloss_exp) / (gloss_scaled + sp0_k));
         const float rdotl0 = clamp(dot(R, L0), 0.0, 1.0);
-        const float sp0_val = (rdotl0 > 0.0 && sh0 > 0.0)
-                                  ? (exp2((0.25 * sp0_pow) * log2(rdotl0)) * (0.125 * sp0_pow + 0.25))
-                                  : 0.0;
+        if (ndotl0 > 0.0 || !no_trans || rdotl0 > 0.0) {
+            const float att0_t = 1.0 - sqrt(max(l0_norm2, 0.0));
+            const float att0 = att0_t * att0_t;
 
-        const vec3 l0_diff_col = vec3(s2f(4u + buf1_dword_off), s2f(5u + buf1_dword_off), s2f(6u + buf1_dword_off));
-        if (no_trans) {
-            total_diff += l0_diff_col * (att0 * clamp(ndotl0, 0.0, 1.0) * sh0);
-        } else {
-            const float wrap0 = max(0.0, trans_k + ndotl0) / trans_denom;
-            const float vdotl0 = clamp(dot(V, L0), 0.0, 1.0);
-            const float tr0_spec = (vdotl0 > 0.0)
-                                       ? (exp2((s2f(13u + buf1_dword_off) * 32.0) * log2(vdotl0)) * (s2f(12u + buf1_dword_off) * rim_term))
-                                       : 0.0;
-            total_diff += l0_diff_col * ((att0 * sh0) * wrap0 + trans_k * (att0 * tr0_spec));
+            const vec3 sh0_vec = neg_pos + vec3(s2f(20u + buf1_dword_off), s2f(21u + buf1_dword_off), s2f(22u + buf1_dword_off));
+            const float sh0_max = max(abs(sh0_vec.z), max(abs(sh0_vec.x), abs(sh0_vec.y)));
+            const float sh0_scale = (-s2f(17u + buf1_dword_off)) * (1.0 / (s2f(16u + buf1_dword_off) - 1.0));
+            const float sh0_dist = sh0_max * (1.0 / sh0_scale);
+
+            const float vsm0_p = eval_vsm_pcss(fs_img5, sh0_vec, sh0_dist, sh0_scale, enh_vsm, pcss_vsm);
+            const float sh0 = s2f(19u + buf1_dword_off) * (vsm0_p - 1.0) + 1.0;
+
+            if (rdotl0 > 0.0 && sh0 > 0.0) {
+                const float sp0_k = s2f(7u + buf1_dword_off);
+                const float sp0_pow = max(1.0, (sp0_k * gloss_exp) / (gloss_scaled + sp0_k));
+                const float sp0_val = exp2((0.25 * sp0_pow) * log2(rdotl0)) * (0.125 * sp0_pow + 0.25);
+                total_spec += vec3(s2f(8u + buf1_dword_off), s2f(9u + buf1_dword_off), s2f(10u + buf1_dword_off)) * (sp0_val * att0 * sh0);
+            }
+
+            const vec3 l0_diff_col = vec3(s2f(4u + buf1_dword_off), s2f(5u + buf1_dword_off), s2f(6u + buf1_dword_off));
+            if (no_trans) {
+                total_diff += l0_diff_col * (att0 * clamp(ndotl0, 0.0, 1.0) * sh0);
+            } else {
+                const float wrap0 = max(0.0, trans_k + ndotl0) / trans_denom;
+                const float vdotl0 = clamp(dot(V, L0), 0.0, 1.0);
+                const float tr0_spec = (vdotl0 > 0.0)
+                                           ? (exp2((s2f(13u + buf1_dword_off) * 32.0) * log2(vdotl0)) * (s2f(12u + buf1_dword_off) * rim_term))
+                                           : 0.0;
+                total_diff += l0_diff_col * ((att0 * sh0) * wrap0 + trans_k * (att0 * tr0_spec));
+            }
         }
-        total_spec += vec3(s2f(8u + buf1_dword_off), s2f(9u + buf1_dword_off), s2f(10u + buf1_dword_off)) * (sp0_val * att0 * sh0);
     }
 
     // --- Light 1 ---
     if (in1) {
-        const vec3 sh1_vec = neg_pos + vec3(s2f(44u + buf1_dword_off), s2f(45u + buf1_dword_off), s2f(46u + buf1_dword_off));
-        const float sh1_max = max(abs(sh1_vec.z), max(abs(sh1_vec.x), abs(sh1_vec.y)));
-        const float sh1_scale = (-s2f(41u + buf1_dword_off)) * (1.0 / (s2f(40u + buf1_dword_off) - 1.0));
-        const float sh1_dist = sh1_max * (1.0 / sh1_scale);
-
         const vec3 L1 = l1_vec * safe_inversesqrt(l1_dist2);
         const float ndotl1 = dot(N, L1);
-        const float att1_t = 1.0 - sqrt(max(l1_norm2, 0.0));
-        const float att1 = att1_t * att1_t;
-
-        const float vsm1_p = eval_vsm_pcss(fs_img6, sh1_vec, sh1_dist, sh1_scale, enh_vsm, pcss_vsm);
-        const float sh1 = s2f(43u + buf1_dword_off) * (vsm1_p - 1.0) + 1.0;
-
-        const float sp1_k = s2f(31u + buf1_dword_off);
-        const float sp1_pow = max(1.0, (sp1_k * gloss_exp) / (gloss_scaled + sp1_k));
         const float rdotl1 = clamp(dot(R, L1), 0.0, 1.0);
-        const float sp1_val = (rdotl1 > 0.0 && sh1 > 0.0)
-                                  ? (exp2((0.25 * sp1_pow) * log2(rdotl1)) * (0.125 * sp1_pow + 0.25))
-                                  : 0.0;
+        if (ndotl1 > 0.0 || !no_trans || rdotl1 > 0.0) {
+            const float att1_t = 1.0 - sqrt(max(l1_norm2, 0.0));
+            const float att1 = att1_t * att1_t;
 
-        const vec3 l1_diff_col = vec3(s2f(28u + buf1_dword_off), s2f(29u + buf1_dword_off), s2f(30u + buf1_dword_off));
-        if (no_trans) {
-            total_diff += l1_diff_col * (att1 * clamp(ndotl1, 0.0, 1.0) * sh1);
-        } else {
-            const float wrap1 = max(0.0, trans_k + ndotl1) / trans_denom;
-            const float vdotl1 = clamp(dot(V, L1), 0.0, 1.0);
-            const float tr1_spec = (vdotl1 > 0.0)
-                                       ? (exp2((s2f(37u + buf1_dword_off) * 32.0) * log2(vdotl1)) * (s2f(36u + buf1_dword_off) * rim_term))
-                                       : 0.0;
-            total_diff += l1_diff_col * ((att1 * sh1) * wrap1 + trans_k * (att1 * tr1_spec));
+            const vec3 sh1_vec = neg_pos + vec3(s2f(44u + buf1_dword_off), s2f(45u + buf1_dword_off), s2f(46u + buf1_dword_off));
+            const float sh1_max = max(abs(sh1_vec.z), max(abs(sh1_vec.x), abs(sh1_vec.y)));
+            const float sh1_scale = (-s2f(41u + buf1_dword_off)) * (1.0 / (s2f(40u + buf1_dword_off) - 1.0));
+            const float sh1_dist = sh1_max * (1.0 / sh1_scale);
+
+            const float vsm1_p = eval_vsm_pcss(fs_img6, sh1_vec, sh1_dist, sh1_scale, enh_vsm, pcss_vsm);
+            const float sh1 = s2f(43u + buf1_dword_off) * (vsm1_p - 1.0) + 1.0;
+
+            if (rdotl1 > 0.0 && sh1 > 0.0) {
+                const float sp1_k = s2f(31u + buf1_dword_off);
+                const float sp1_pow = max(1.0, (sp1_k * gloss_exp) / (gloss_scaled + sp1_k));
+                const float sp1_val = exp2((0.25 * sp1_pow) * log2(rdotl1)) * (0.125 * sp1_pow + 0.25);
+                total_spec += vec3(s2f(32u + buf1_dword_off), s2f(33u + buf1_dword_off), s2f(34u + buf1_dword_off)) * (sp1_val * att1 * sh1);
+            }
+
+            const vec3 l1_diff_col = vec3(s2f(28u + buf1_dword_off), s2f(29u + buf1_dword_off), s2f(30u + buf1_dword_off));
+            if (no_trans) {
+                total_diff += l1_diff_col * (att1 * clamp(ndotl1, 0.0, 1.0) * sh1);
+            } else {
+                const float wrap1 = max(0.0, trans_k + ndotl1) / trans_denom;
+                const float vdotl1 = clamp(dot(V, L1), 0.0, 1.0);
+                const float tr1_spec = (vdotl1 > 0.0)
+                                           ? (exp2((s2f(37u + buf1_dword_off) * 32.0) * log2(vdotl1)) * (s2f(36u + buf1_dword_off) * rim_term))
+                                           : 0.0;
+                total_diff += l1_diff_col * ((att1 * sh1) * wrap1 + trans_k * (att1 * tr1_spec));
+            }
         }
-        total_spec += vec3(s2f(32u + buf1_dword_off), s2f(33u + buf1_dword_off), s2f(34u + buf1_dword_off)) * (sp1_val * att1 * sh1);
     }
 
     // --- Light 2 ---
     if (in2) {
-        const vec3 sh2_vec = neg_pos + vec3(s2f(68u + buf1_dword_off), s2f(69u + buf1_dword_off), s2f(70u + buf1_dword_off));
-        const float sh2_max = max(abs(sh2_vec.z), max(abs(sh2_vec.x), abs(sh2_vec.y)));
-        const float sh2_scale = (-s2f(65u + buf1_dword_off)) * (1.0 / (s2f(64u + buf1_dword_off) - 1.0));
-        const float sh2_dist = sh2_max * (1.0 / sh2_scale);
-
         const vec3 L2 = l2_vec * safe_inversesqrt(l2_dist2);
         const float ndotl2 = dot(N, L2);
-        const float att2_t = 1.0 - sqrt(max(l2_norm2, 0.0));
-        const float att2 = att2_t * att2_t;
-
-        const float vsm2_p = eval_vsm_pcss(fs_img7, sh2_vec, sh2_dist, sh2_scale, enh_vsm, pcss_vsm);
-        const float sh2 = s2f(67u + buf1_dword_off) * (vsm2_p - 1.0) + 1.0;
-
-        const float sp2_k = s2f(55u + buf1_dword_off);
-        const float sp2_pow = max(1.0, (sp2_k * gloss_exp) / (gloss_scaled + sp2_k));
         const float rdotl2 = clamp(dot(R, L2), 0.0, 1.0);
-        const float sp2_val = (rdotl2 > 0.0 && sh2 > 0.0)
-                                  ? (exp2((0.25 * sp2_pow) * log2(rdotl2)) * (0.125 * sp2_pow + 0.25))
-                                  : 0.0;
+        if (ndotl2 > 0.0 || !no_trans || rdotl2 > 0.0) {
+            const float att2_t = 1.0 - sqrt(max(l2_norm2, 0.0));
+            const float att2 = att2_t * att2_t;
 
-        const vec3 l2_diff_col = vec3(s2f(52u + buf1_dword_off), s2f(53u + buf1_dword_off), s2f(54u + buf1_dword_off));
-        if (no_trans) {
-            total_diff += l2_diff_col * (att2 * clamp(ndotl2, 0.0, 1.0) * sh2);
-        } else {
-            const float wrap2 = max(0.0, trans_k + ndotl2) / trans_denom;
-            const float vdotl2 = clamp(dot(V, L2), 0.0, 1.0);
-            const float tr2_spec = (vdotl2 > 0.0)
-                                       ? (exp2((s2f(61u + buf1_dword_off) * 32.0) * log2(vdotl2)) * (s2f(60u + buf1_dword_off) * rim_term))
-                                       : 0.0;
-            total_diff += l2_diff_col * ((att2 * sh2) * wrap2 + trans_k * (att2 * tr2_spec));
+            const vec3 sh2_vec = neg_pos + vec3(s2f(68u + buf1_dword_off), s2f(69u + buf1_dword_off), s2f(70u + buf1_dword_off));
+            const float sh2_max = max(abs(sh2_vec.z), max(abs(sh2_vec.x), abs(sh2_vec.y)));
+            const float sh2_scale = (-s2f(65u + buf1_dword_off)) * (1.0 / (s2f(64u + buf1_dword_off) - 1.0));
+            const float sh2_dist = sh2_max * (1.0 / sh2_scale);
+
+            const float vsm2_p = eval_vsm_pcss(fs_img7, sh2_vec, sh2_dist, sh2_scale, enh_vsm, pcss_vsm);
+            const float sh2 = s2f(67u + buf1_dword_off) * (vsm2_p - 1.0) + 1.0;
+
+            if (rdotl2 > 0.0 && sh2 > 0.0) {
+                const float sp2_k = s2f(55u + buf1_dword_off);
+                const float sp2_pow = max(1.0, (sp2_k * gloss_exp) / (gloss_scaled + sp2_k));
+                const float sp2_val = exp2((0.25 * sp2_pow) * log2(rdotl2)) * (0.125 * sp2_pow + 0.25);
+                total_spec += vec3(s2f(56u + buf1_dword_off), s2f(57u + buf1_dword_off), s2f(58u + buf1_dword_off)) * (sp2_val * att2 * sh2);
+            }
+
+            const vec3 l2_diff_col = vec3(s2f(52u + buf1_dword_off), s2f(53u + buf1_dword_off), s2f(54u + buf1_dword_off));
+            if (no_trans) {
+                total_diff += l2_diff_col * (att2 * clamp(ndotl2, 0.0, 1.0) * sh2);
+            } else {
+                const float wrap2 = max(0.0, trans_k + ndotl2) / trans_denom;
+                const float vdotl2 = clamp(dot(V, L2), 0.0, 1.0);
+                const float tr2_spec = (vdotl2 > 0.0)
+                                           ? (exp2((s2f(61u + buf1_dword_off) * 32.0) * log2(vdotl2)) * (s2f(60u + buf1_dword_off) * rim_term))
+                                           : 0.0;
+                total_diff += l2_diff_col * ((att2 * sh2) * wrap2 + trans_k * (att2 * tr2_spec));
+            }
         }
-        total_spec += vec3(s2f(56u + buf1_dword_off), s2f(57u + buf1_dword_off), s2f(58u + buf1_dword_off)) * (sp2_val * att2 * sh2);
     }
 
     const vec3 diff_energy = total_diff - (spec_sq * total_diff) * 0.5;

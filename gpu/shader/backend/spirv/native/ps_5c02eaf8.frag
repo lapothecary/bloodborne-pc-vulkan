@@ -1,5 +1,6 @@
 #version 460
 // Native GLSL replacement for 0x5c02eaf8 (Final HDR Tone-Mapping + Color Grading + Dither Pass)
+layout(early_fragment_tests) in;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -93,7 +94,7 @@ void main() {
                    uintBitsToFloat(ssbo_1.data[b0 + 850]),
                    uintBitsToFloat(ssbo_1.data[b0 + 851]));
 
-    vec3 graded = clamp(vec3(dot(m0, screen4), dot(m1, screen4), dot(m2, screen4)) + 2.38418579e-07, 0.0, 1.0);
+    vec3 graded = clamp(vec3(dot(m0, screen4), dot(m1, screen4), dot(m2, screen4)) + 2.38418579e-07, 2.38418579e-07, 1.0);
     float inv_gamma = uintBitsToFloat(ssbo_1.data[b0 + 808]);
     float dither_scale = uintBitsToFloat(ssbo_1.data[b0 + 809]);
     float dither_bias = uintBitsToFloat(ssbo_1.data[b0 + 810]);

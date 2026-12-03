@@ -79,8 +79,13 @@ vec3 cube_uv(vec3 r) {
     float tc = iz ? -r.y : (iy ? ((r.y < 0.0) ? -r.z : r.z) : -r.y);
     return vec3(sc * inv_ma + 0.5, tc * inv_ma + 0.5, fma(floor(face * 0.125), -2.0, face));
 }
-mediump float eval_sh(uint base, mediump vec3 n) {
-    return max(0.0, ssbo_4.data[base + 3u] + (n.z * ssbo_4.data[base + 2u] + (n.x * ssbo_4.data[base] + n.y * ssbo_4.data[base + 1u])));
+mediump float eval_sh(uint base, mediump vec3 n, bool is_front) {
+    mediump float d = n.z * ssbo_4.data[base + 2u] + (n.x * ssbo_4.data[base] + n.y * ssbo_4.data[base + 1u]);
+    mediump float c = ssbo_4.data[base + 3u];
+    // DO NOT REMOVE: Two-sided forward grass/foliage underside translucency fix
+    // (GXFlver_GrassSpcBump_FwdSdw_[A].ppo). Gated strictly to !is_front so front faces
+    // stay 100% PS4 parity while grass undersides do not turn pitch black from below.
+    return is_front ? max(0.0, c + d) : max(0.0, max(c + d, (c - d) * 0.85));
 }
 
 void main() {
@@ -133,7 +138,8 @@ void main() {
     mediump float ao_tex_x = (ao_w != 0.0) ? textureLod(sampler2D(fs_img4, fs_samp0), screen_uv, 0.0).x : 0.0;
 
     vec3 n_unit = safe_norm(fs_in_attr0_p.xyz);
-    vec3 N_vert = gl_FrontFacing ? n_unit : -n_unit;
+    bool is_front = gl_FrontFacing;
+    vec3 N_vert = is_front ? n_unit : -n_unit;
     vec3 T_vert = safe_norm(fs_in_attr1_p.xyz);
     vec3 B_vert = safe_norm(cross(fs_in_attr0_p.xyz, fs_in_attr1_p.xyz)) * fs_in_attr1_p.w;
 
@@ -208,14 +214,15 @@ void main() {
         mediump float fres = schlick5(NdotV) * clamp(((NdotV + ao) * (NdotV + ao) + ao) - 1.0, 0.0, 1.0);
         spec_fres = (fres - spec * fres) * (gloss * gloss) + spec;
     }
-    mediump vec3 sh_rgb = vec3(eval_sh(sh_base + 4u, N), eval_sh(sh_base + 8u, N), eval_sh(sh_base + 12u, N));
+    mediump vec3 sh_rgb = vec3(eval_sh(sh_base + 4u, N, is_front), eval_sh(sh_base + 8u, N, is_front), eval_sh(sh_base + 12u, N, is_front));
 
     vec3 L0 = s5v3(d4);
     vec3 L1 = s5v3(d4 + 4u);
     mediump float ndotl0 = dot(L0, N);
     mediump float ndotl1 = dot(L1, N);
-    mediump float nl0 = clamp(ndotl0, 0.0, 1.0);
-    mediump float nl1 = clamp(ndotl1, 0.0, 1.0);
+    // DO NOT REMOVE: Forward grass/foliage underside directional transmission (!is_front ONLY).
+    mediump float nl0 = clamp(is_front ? ndotl0 : max(ndotl0, -ndotl0 * 0.85), 0.0, 1.0);
+    mediump float nl1 = clamp(is_front ? ndotl1 : max(ndotl1, -ndotl1 * 0.85), 0.0, 1.0);
     mediump vec3 diff_acc = (s5v3(d4 + 16u) * shadow_rgb) * ((-spec) * nl0 + nl0)
                   + s5v3(d4 + 20u) * ((-spec) * nl1 + nl1);
 

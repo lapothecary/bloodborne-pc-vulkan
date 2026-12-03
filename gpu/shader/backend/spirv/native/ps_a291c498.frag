@@ -36,8 +36,8 @@ void main() {
     uint d0 = bitfieldExtract(push_data.buf_offsets0.x, 0, 8) >> 2u;
 
     vec2 uv = fs_in_attr0_p.xy;
-    float z  = texture(sampler2D(fs_img0, fs_samp0), uv).z;
-    float x1 = texture(sampler2D(fs_img1, fs_samp1), uv).x;
+    float z  = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0).z;
+    float x1 = textureLod(sampler2D(fs_img1, fs_samp1), uv, 0.0).x;
     vec2 coc = vec2(s1f(d0 + 1u), s1f(d0 + 2u)) * z + vec2(s1f(d0 + 5u), s1f(d0 + 6u));
 
     frag_color0 = vec4(x1, coc, 1.0);

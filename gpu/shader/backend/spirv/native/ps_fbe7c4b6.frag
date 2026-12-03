@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 
+layout(early_fragment_tests) in;
+
 // Bloodborne Native GLSL 460 — 0xfbe7c4b6 (Post-FX LUT / Color Scale)
 layout(location = 0) in vec4 fs_in_attr0_p;
 
