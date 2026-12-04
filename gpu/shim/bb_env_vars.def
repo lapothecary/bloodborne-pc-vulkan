@@ -396,6 +396,7 @@ BB_ENV(BB_SCENE_DEPTH_PROXIES, TUNING, "=0: depth images read at the native size
 BB_ENV(BB_SCENE_STENCIL_ZERO, TUNING, "=0: no depth proxies where stencil export is missing, the scene stays native")
 BB_ENV(BB_SCENE_UPSIZE, TUNING, "=0: a scene larger than native drawn at the native size")
 BB_ENV(BB_SCENE_WITHOUT_UI, TUNING, "=0: cinematics without a UI pass are not finished as scenes")
+BB_ENV(BB_SFX_EMIT_FIX, TUNING, "=0: disable high-FPS FXNode emitter interval floor and State-5 infinite-child deadlock guard (default 1)")
 BB_ENV(BB_SHADOWS, TUNING, "=1: shadow copies of written buffers on discrete GPUs")
 BB_ENV(BB_SKIP_EMPTY_DRAWS, TUNING, "=1 (experiment): draws that write nothing are left out")
 BB_ENV(BB_SKIP_NOOP_DRAWS, TUNING, "=1: draws without effect left out (#352, no gain measured)")

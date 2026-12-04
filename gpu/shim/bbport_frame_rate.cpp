@@ -1759,6 +1759,221 @@ bool HookFoliageSway() {
            Detour(site_step, code_step, sizeof(code_step), e_step);
 }
 
+bool SfxEmitFixEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_SFX_EMIT_FIX");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
+
+/// Sealed C++20 layouts for FromSoftware's FXLibrary node emitter runtime (verified against
+/// eboot.bin 0x284df80 FXNodeContainer::Proceed, 0x284e6b0 FXNodeEmitter::Update,
+/// 0x284ec70 FXNodeEmitter::Stop, and 0x284f7f0 FXNodeEmitter::Start).
+struct FxNodeStateDesc {
+    std::uint32_t id;
+    std::uint32_t flags; ///< bit 1 (0x2): NodeEmitter; bit 2 (0x4): ClusterEmitter; bit 8 (0x100): wait-break
+    float delay_s;
+    std::uint8_t pad[0xa0 - 0x0c];
+};
+static_assert(sizeof(FxNodeStateDesc) == 0xa0, "FXNodeStateDesc stride must match 0x284e297..0x284e29f");
+static_assert(offsetof(FxNodeStateDesc, flags) == 0x04, "FXNodeStateDesc::flags offset");
+static_assert(offsetof(FxNodeStateDesc, delay_s) == 0x08, "FXNodeStateDesc::delay_s offset");
+
+struct FxNodeStateTable {
+    std::uint64_t desc_count;     ///< +0x00: number of FxNodeStateDesc entries (checked at 0x284e24d)
+    std::uint32_t* state_to_desc; ///< +0x08: cur_state_idx -> desc_idx lookup table
+    FxNodeStateDesc* descs;       ///< +0x10: contiguous array of 0xa0-byte descriptors
+};
+static_assert(offsetof(FxNodeStateTable, desc_count) == 0x00, "FxNodeStateTable::desc_count");
+static_assert(offsetof(FxNodeStateTable, state_to_desc) == 0x08, "FxNodeStateTable::state_to_desc");
+static_assert(offsetof(FxNodeStateTable, descs) == 0x10, "FxNodeStateTable::descs");
+
+struct FxNode {
+    std::uint8_t pad00[0x58];
+    void* effect;                  ///< +0x58: owning FXEffect*
+    FxNode* parent;                ///< +0x60: parent node in FX tree
+    FxNode* next_sibling;          ///< +0x68: intrusive sibling list
+    FxNode* first_child;           ///< +0x70: intrusive child list head
+    std::uint32_t flags;           ///< +0x78: 0x1=active, 0x2=parent_dead, 0x4=dead, 0x8=is_emitter_node
+    float current_tick;            ///< +0x7c: accumulated node lifetime in seconds
+    std::uint8_t pad80[0x48];
+    void* state_machine;           ///< +0xc8: state controller
+    FxNodeStateTable* state_table; ///< +0xd0: valid only when (flags & 0x8) != 0
+    std::uint32_t cur_state_idx;   ///< +0xd8: current FXR state index
+    std::uint32_t state;           ///< +0xdc: 0=delay, 1=emitting, 5=wait_children, 6=stop, 7=wait_body, 9=dead
+    std::uint32_t emit_count;      ///< +0xe0: number of completed emission bursts
+    float next_emit_time;          ///< +0xe4: next scheduled emission time (seconds)
+    std::uint32_t max_emit_count;  ///< +0xe8: max bursts (0xffffffff = infinite)
+    float duration;                ///< +0xec: emitter duration in seconds (+inf when FXR duration < 0)
+    float emit_interval;           ///< +0xf0: interval between emissions (reused as wait_end_time in State 5)
+};
+static_assert(offsetof(FxNode, effect) == 0x58, "FxNode::effect");
+static_assert(offsetof(FxNode, parent) == 0x60, "FxNode::parent");
+static_assert(offsetof(FxNode, next_sibling) == 0x68, "FxNode::next_sibling");
+static_assert(offsetof(FxNode, first_child) == 0x70, "FxNode::first_child");
+static_assert(offsetof(FxNode, flags) == 0x78, "FxNode::flags");
+static_assert(offsetof(FxNode, current_tick) == 0x7c, "FxNode::current_tick");
+static_assert(offsetof(FxNode, state_machine) == 0xc8, "FxNode::state_machine");
+static_assert(offsetof(FxNode, state_table) == 0xd0, "FxNode::state_table");
+static_assert(offsetof(FxNode, cur_state_idx) == 0xd8, "FxNode::cur_state_idx");
+static_assert(offsetof(FxNode, state) == 0xdc, "FxNode::state");
+static_assert(offsetof(FxNode, emit_count) == 0xe0, "FxNode::emit_count");
+static_assert(offsetof(FxNode, next_emit_time) == 0xe4, "FxNode::next_emit_time");
+static_assert(offsetof(FxNode, max_emit_count) == 0xe8, "FxNode::max_emit_count");
+static_assert(offsetof(FxNode, duration) == 0xec, "FxNode::duration");
+static_assert(offsetof(FxNode, emit_interval) == 0xf0, "FxNode::emit_interval");
+
+constexpr std::uint32_t FxNodeFlagParentDead = 0x2u;
+constexpr std::uint32_t FxNodeFlagDead = 0x4u;
+constexpr std::uint32_t FxNodeFlagIsEmitter = 0x8u;
+constexpr std::uint32_t FxDescFlagNodeEmitter = 0x2u;
+constexpr std::uint32_t FxStateWaitChildren = 5u;
+constexpr std::uint32_t FxStateStop = 6u;
+/// 0.995 * (1/30 s) keeps native 30 FPS cadence jitter-proof while preventing >30 Hz frame-spam
+/// on zero-interval emitters and eliminating >60 FPS NodeEmitter State-5 deadlocks (e.g. Ebrietas
+/// f001251720.fxr PL@0x430 with duration=1/60s, max_emit_count=1, emit_interval=0.0f).
+constexpr float SfxMinNodeInterval = Frame30 * 0.995f;
+
+inline std::uint32_t ReadFxNodeDescFlags(const FxNode* node) noexcept {
+    if (!node || (node->flags & FxNodeFlagIsEmitter) == 0u) {
+        return 0u;
+    }
+    const FxNodeStateTable* tbl = node->state_table;
+    if (!tbl || !tbl->state_to_desc || !tbl->descs || tbl->desc_count == 0u) {
+        return 0u;
+    }
+    const std::uint32_t desc_idx = tbl->state_to_desc[node->cur_state_idx];
+    if (static_cast<std::uint64_t>(desc_idx) >= tbl->desc_count) {
+        return 0u;
+    }
+    return tbl->descs[desc_idx].flags;
+}
+
+/// Layer 1 (0x284eb2d in FXNodeEmitter::Update): enforces native 30 Hz floor on:
+///   - All NodeEmitters (desc->flags & 0x2) with 0 <= emit_interval < 1/30 s, and
+///   - ClusterEmitters (!(desc->flags & 0x2)) with emit_interval == 0.0f.
+/// ClusterEmitters with emit_interval > 0 (e.g. 1/60 s Action 27/66 ribbons & trails) remain
+/// untouched for full high-FPS smoothness.
+void PS4_SYSV_ABI FxNodeAdvanceNextEmitHook(FxNode* node, float current_tick) noexcept {
+    if (!node) {
+        return;
+    }
+    const float iv = node->emit_interval;
+    if (!std::isfinite(iv) || iv < 0.0f) {
+        node->next_emit_time = current_tick + iv;
+        return;
+    }
+    const std::uint32_t desc_flags = ReadFxNodeDescFlags(node);
+    const bool is_node_emitter = (desc_flags & FxDescFlagNodeEmitter) != 0u;
+    const bool clamp_to_30hz = is_node_emitter ? (iv < SfxMinNodeInterval) : (iv == 0.0f);
+    if (!clamp_to_30hz) {
+        node->next_emit_time = current_tick + iv;
+        return;
+    }
+    const float prev_nt = node->next_emit_time;
+    const float phase_nt = prev_nt + SfxMinNodeInterval;
+    node->next_emit_time =
+        (std::isfinite(prev_nt) && prev_nt <= current_tick && phase_nt > current_tick)
+            ? phase_nt
+            : (current_tick + SfxMinNodeInterval);
+}
+
+std::atomic<bool> sfx_deadlock_logged{false};
+
+/// Layer 2 (0x284e37d in FXNodeContainer::Proceed): defense-in-depth State-5 deadlock breaker.
+/// If a finite-duration NodeEmitter enters State 5 (wait_children) and its duration has already
+/// elapsed while any live emitter child has infinite duration (+inf) and has not been signalled
+/// with FxNodeFlagParentDead (0x2), break the mutual wait by transitioning to State 6 (stop).
+std::uint32_t PS4_SYSV_ABI FxNodeState5DeadlockCheckHook(const FxNode* node) noexcept {
+    if (!node || (node->flags & FxNodeFlagIsEmitter) == 0u) {
+        return FxStateWaitChildren;
+    }
+    if ((ReadFxNodeDescFlags(node) & FxDescFlagNodeEmitter) == 0u) {
+        return FxStateWaitChildren;
+    }
+    if (!std::isfinite(node->duration) || node->current_tick < node->duration) {
+        return FxStateWaitChildren;
+    }
+    const FxNode* ch = node->first_child;
+    for (int depth = 0; ch && depth < 256; ++depth, ch = ch->next_sibling) {
+        if ((ch->flags & FxNodeFlagIsEmitter) == 0u) {
+            continue;
+        }
+        if ((ch->flags & (FxNodeFlagDead | FxNodeFlagParentDead)) != 0u) {
+            continue;
+        }
+        if (std::isinf(ch->duration) && ch->duration > 0.0f && ch->state <= 1u) {
+            if (!sfx_deadlock_logged.exchange(true, std::memory_order_relaxed)) {
+                std::printf("Frame rate: FXNode State-5 infinite-child deadlock prevented\n");
+            }
+            return FxStateStop;
+        }
+    }
+    return FxStateWaitChildren;
+}
+
+/// Universal high-FPS FXLibrary emitter pacing & State-5 deadlock protection (BB_SFX_EMIT_FIX).
+/// Fixes Ebrietas's infinite bouncing stone-chunk flood (f001251720.fxr in m24_02 & Isz Chalice)
+/// and all >30 FPS zero-interval FXR emitter over-spawning game-wide without modifying assets.
+int HookSfxNodeEmitters() {
+    if (!SfxEmitFixEnabled()) {
+        return 0;
+    }
+    int hooked = 0;
+
+    // Site 1: FXNodeEmitter::Update (0x284eb2d..0x284eb44, 23 B):
+    //   vmovss xmm0, [rbp - 0x44]
+    //   vaddss xmm0, xmm0, [r13 + 0xf0]
+    //   vmovss [r13 + 0xe4], xmm0
+    // Jump-target verified: jumps enter only at 0x284eb2d; rsp is 16-byte aligned; all caller-saved
+    // regs are dead before the 0x284eb44 epilogue.
+    {
+        constexpr u64 site = 0x284eb2d;
+        constexpr u8 code[23] = {
+            0xc5, 0xfa, 0x10, 0x45, 0xbc,
+            0xc4, 0xc1, 0x7a, 0x58, 0x85, 0xf0, 0x00, 0x00, 0x00,
+            0xc4, 0xc1, 0x7a, 0x11, 0x85, 0xe4, 0x00, 0x00, 0x00,
+        };
+        Emitter e;
+        e.Bytes({0x4c, 0x89, 0xef});             // mov rdi, r13
+        e.Bytes({0xc5, 0xfa, 0x10, 0x45, 0xbc}); // vmovss xmm0, [rbp - 0x44]
+        e.CallAbs(reinterpret_cast<const void*>(&FxNodeAdvanceNextEmitHook));
+        e.JmpAbs(image_base + site + sizeof(code));
+        if (Detour(site, code, sizeof(code), e)) {
+            ++hooked;
+        }
+    }
+
+    // Site 2: FXNodeContainer::Proceed State 5 store (0x284e37d..0x284e386, 9 B):
+    //   mov dword [r13 + 0xdc], eax
+    //   jmp 0x284e391
+    // Jump-target verified: 0x284e34e, 0x284e376, and 0x284e378 all land cleanly at 0x284e37d;
+    // rsp is 16-byte aligned; only callee-saved regs + rsi ([rbp - 0x50]) are live at 0x284e391.
+    {
+        constexpr u64 site = 0x284e37d;
+        constexpr u8 code[9] = {
+            0x41, 0x89, 0x85, 0xdc, 0x00, 0x00, 0x00,
+            0xeb, 0x0b,
+        };
+        Emitter e;
+        e.Bytes({0x83, 0xf8, 0x05}); // cmp eax, 5
+        const std::size_t jne_disp_pos = e.size + 1;
+        e.Bytes({0x75, 0x00});       // jne store (patched below)
+        e.Bytes({0x4c, 0x89, 0xef}); // mov rdi, r13
+        e.CallAbs(reinterpret_cast<const void*>(&FxNodeState5DeadlockCheckHook));
+        e.Bytes({0x48, 0x8b, 0x75, 0xb0}); // mov rsi, [rbp - 0x50]
+        e.code[jne_disp_pos] = static_cast<u8>(e.size - (jne_disp_pos + 1));
+        e.Bytes({0x41, 0x89, 0x85, 0xdc, 0x00, 0x00, 0x00}); // mov dword [r13 + 0xdc], eax
+        e.JmpAbs(image_base + 0x284e391);
+        if (Detour(site, code, sizeof(code), e)) {
+            ++hooked;
+        }
+    }
+
+    return hooked;
+}
+
 bool ClothFixed30Enabled() noexcept {
     static const bool enabled = [] {
         const char* fix = std::getenv("BB_CLOTH_FIX");
@@ -3454,6 +3669,7 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     unlocked = true;
     int steps = HookFixedStep(0x17f9b71, -0x48) + HookFixedStep(0x1572a7d, -0x30);
     const bool foliage = HookFoliageSway();
+    const int sfx_emit = HookSfxNodeEmitters();
     const int run = HookRunSpeed();
     const bool cloth = HookClothStiffness();
     const int cloth_friction = HookClothFriction();
@@ -3499,13 +3715,13 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     }();
     std::printf("Frame rate: free (hooks, no patches): the game steps by each frame's time "
                 "(pacer=%s%s, sim=1/%d..1/30 s); %d fixed steps, %d of %zu per-frame values follow the frame's "
-                "time, foliage sway=%s, pacer usleep spin=%d/3, the run's wall check %s, "
+                "time, foliage sway=%s, sfx_emit=%d/2, pacer usleep spin=%d/3, the run's wall check %s, "
                 "cloth=%s (stiffness %s, exp=%.3f, type5=%d [r8=%d/2], friction=%d/17, world_dt_sync=%s, "
                 "dir_wind=%s, wind_eval=%d/3, pbd_damp=%.2f, post_col=%d)\n",
                 live->shortest > 0.0f ? "capped" : "truly uncapped (0.0 ms)",
                 pacer_wait_hooked ? " + monotonic-abstime" : "", MaxRate,
                 steps, redirected, std::size(Redirects),
-                foliage ? "fixed-amplitude + dt-phase" : "unchanged", spin_redirected,
+                foliage ? "fixed-amplitude + dt-phase" : "unchanged", sfx_emit, spin_redirected,
                 run == 1 ? "by speed" : run == 2 ? "by speed (a Sprint Fix patch did it already)"
                                                  : "unchanged (not found)",
                 cloth_fixed30_hooked ? "fixed30+interp" : "native",
