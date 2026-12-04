@@ -4,9 +4,13 @@
 
 #include "common/logging/log.h"
 
+#ifndef BB_HOST_EXPORT
+#define BB_HOST_EXPORT
+#endif
+
 /// Stops the port; noreturn in practice (assert.cpp).
-void assert_fail_impl();
-[[noreturn]] void unreachable_impl();
+BB_HOST_EXPORT void assert_fail_impl();
+[[noreturn]] BB_HOST_EXPORT void unreachable_impl();
 
 #define ASSERT(cond)                                                                               \
     do {                                                                                           \

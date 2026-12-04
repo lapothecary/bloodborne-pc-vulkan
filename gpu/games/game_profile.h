@@ -46,8 +46,12 @@ struct Profile {
 /// game as an unknown one (no profile), for checking the generic paths.
 void Select(const char* serial);
 
+#ifndef BB_HOST_EXPORT
+#define BB_HOST_EXPORT
+#endif
+
 /// The active profile, or nullptr (an unknown game, or BB_GAME_PROFILE=none).
-const Profile* Active();
+BB_HOST_EXPORT const Profile* Active();
 
 /// The active profile's buffer copy shader, or 0.
 inline std::uint64_t BufferCopyShader() {

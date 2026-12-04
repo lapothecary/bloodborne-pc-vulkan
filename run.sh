@@ -361,7 +361,15 @@ else
 fi
 # Online play (BB_ONLINE=1, launcher: Online; the online module gpu/bbnet): the game's own server
 # goes to the community server, summon signs to the shadNet WebAPI (scripts/online.py).
-if [[ ${BB_ONLINE:-0} == 1 && -f scripts/online.py ]]; then
+if [[ ${BB_ONLINE:-0} == 1 && ${BB_NET_BACKEND:-} == local_chalice ]]; then
+    # Built-in C++20 Offline Chalice Glyph Server (inside libbbnet20.so, 127.0.0.1 loopback only).
+    export BB_NET_GEN=20
+    unset BB_BBSC BB_SHADNET_SERVER BB_SHADNET_WEBAPI BB_SHADNET_NPID BB_SHADNET_PASSWORD BB_SHADNET_TOKEN
+    if [[ -z ${BB_NET_MODULE:-} ]]; then
+        if [[ -n ${BB_PREBUILT:-} && -f $PWD/bin/gpu/libbbnet20.so ]]; then BB_NET_MODULE=$PWD/bin/gpu/libbbnet20.so; else BB_NET_MODULE=$PWD/out/gpu/libbbnet20.so; fi
+        export BB_NET_MODULE
+    fi
+elif [[ ${BB_ONLINE:-0} == 1 && -f scripts/online.py ]]; then
     # The shadPS4 0.20 module (gpu/bbnet20) answers both pools: Seamless Hunt (shadNet with BBSC) and
     # The Hunter's Dream (BB_NET_BACKEND=thd, without BBSC). BB_NET_GEN=19: the older shadp2p module
     # (gpu/bbnet) with BBSC, kept as a fallback.

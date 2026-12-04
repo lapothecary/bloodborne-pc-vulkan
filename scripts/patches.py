@@ -76,6 +76,8 @@ SKIP_NETWORK_CHOICE='Skip Online/Offline Choice'
 
 
 def skip_network_choice(env=os.environ):
+    if env.get('BB_ONLINE') == '1':
+        return False
     return env.get('BB_SKIP_NETWORK_CHOICE','1')!='0'
 
 

@@ -71,6 +71,7 @@
 #include "core/cpu_patches.h"
 #include "core/file_format/psf.h"
 #include "games/game_profile.h"
+#include "local_chalice/local_chalice_server.h"
 #include "thd/thd.h"
 
 #include "bbnet.h"
@@ -469,7 +470,11 @@ void SymbolsResolver::AddSymbol(const char* nid, const char*, const char*, Symbo
 }
 } // namespace Core::Loader
 
+#ifdef _WIN32
+#define BBNET_EXPORT extern "C" __declspec(dllexport)
+#else
 #define BBNET_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
 
 BBNET_EXPORT uintptr_t bbnet_resolve(const char* scoped_nid) {
     const char* hash = std::strchr(scoped_nid, '#');
@@ -512,8 +517,9 @@ BBNET_EXPORT void bbnet_image_ready(uint64_t base, uint64_t size) {
                  std::filesystem::path(user ? user : "user") / "savedata", error)) {
             const auto folder = id.path() / "CUSA00207" / "SPRJ0005";
             if (std::filesystem::is_directory(folder, error)) {
-                setenv("BBSC_SAVE_DIR", folder.c_str(), 0);
-                std::printf("BBSC: save folder %s\n", folder.c_str());
+                const std::string folder_str = folder.string();
+                setenv("BBSC_SAVE_DIR", folder_str.c_str(), 0);
+                std::printf("BBSC: save folder %s\n", folder_str.c_str());
                 break;
             }
         }
@@ -583,6 +589,10 @@ void InitializeRuntime();
 BBNET_EXPORT void bbnet_start(void) {
     // The online session starts with the game (not at registration: the account and the
     // game's SDK version are known only now).
+    if (BbLocalChalice::Enabled()) {
+        BbLocalChalice::Initialize();
+        return;
+    }
     if (BbThd::Enabled()) {
         BbThd::Initialize();
         return;
@@ -617,7 +627,15 @@ BBNET_EXPORT int bbnet_init(const BbNetHost* host) {
                 EmulatorSettings.IsConnectedToNetwork() ? "; online play on" : "");
     Core::Loader::SymbolsResolver resolver;
     Core::Loader::SymbolsResolver* sym = &resolver;
-    if (BbThd::Enabled()) {
+    if (BbLocalChalice::Enabled()) {
+        // Built-in Offline Chalice Glyph Server: local loopback HTTP + local-only PSN/NP stubs.
+        Libraries::Net::RegisterLib(sym);
+        Libraries::NetCtl::RegisterLib(sym);
+        Libraries::Http::RegisterLib(sym);
+        Libraries::Http2::RegisterLib(sym);
+        Libraries::Ssl2::RegisterLib(sym);
+        BbLocalChalice::Register(sym);
+    } else if (BbThd::Enabled()) {
         // The Hunter's Dream: its NP and sceNet imports; the game's HTTP stays sceHttp's.
         BbThd::Register(sym);
         Libraries::Http::RegisterLib(sym);
@@ -644,7 +662,8 @@ BBNET_EXPORT int bbnet_init(const BbNetHost* host) {
         Libraries::Np::NpWebApi2::RegisterLib(sym);
     }
     std::printf("Online: %zu network and PSN functions (%s)\n", g_symbols.size(),
-                BbThd::Enabled() ? "The Hunter's Dream" : "shadNet");
+                BbLocalChalice::Enabled() ? "Offline Chalice Server"
+                                          : (BbThd::Enabled() ? "The Hunter's Dream" : "shadNet"));
     return 0;
 }
 

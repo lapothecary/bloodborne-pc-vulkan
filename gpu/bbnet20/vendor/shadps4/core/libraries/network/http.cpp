@@ -367,11 +367,16 @@ static const HostOverrideState& GetHostOverrideState() {
     return s;
 }
 
-// bbport: The Hunter's Dream backend (gpu/bbnet/thd).
+// bbport: The Hunter's Dream backend (gpu/bbnet/thd) and built-in offline Chalice Server.
 extern "C" bool bbthd_enabled();
 extern "C" void bbthd_add_game_headers(std::vector<std::pair<std::string, std::string>>* headers);
+extern "C" bool bblocal_chalice_override_host(std::string* scheme, std::string* host, u16* port,
+                                              bool* is_secure);
 
 bool ApplyHostOverride(std::string& scheme, std::string& host, u16& port, bool& is_secure) {
+    if (bblocal_chalice_override_host(&scheme, &host, &port, &is_secure)) {
+        return true;
+    }
     const auto& state = GetHostOverrideState();
     if (state.entries.empty()) {
         return false;

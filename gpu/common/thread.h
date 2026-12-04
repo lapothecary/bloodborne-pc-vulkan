@@ -13,8 +13,12 @@ namespace Common {
 
 enum class ThreadPriority : u32 { Low, Normal, High, VeryHigh, Critical };
 
+#ifndef BB_HOST_EXPORT
+#define BB_HOST_EXPORT
+#endif
+
 /// Names the calling thread (as top and debuggers show it; 15 characters at most).
-void SetCurrentThreadName(const char* name);
+BB_HOST_EXPORT void SetCurrentThreadName(const char* name);
 /// Names a thread by its pthread handle.
 void SetThreadName(void* thread, const char* name);
 [[nodiscard]] std::string GetCurrentThreadName();

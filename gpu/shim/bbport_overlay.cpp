@@ -27,9 +27,11 @@ extern "C" void runtime_wait_report(double frames);
 #endif
 
 #include <SDL3/SDL.h>
+#include "bbport_chalice_catalog.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_frame_rate.h"
+#include "sdl_window.h"
 #include "cloth_exp/cloth_exp_registry.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
 
@@ -113,6 +115,7 @@ float base_scale = 1.0f;
 // is open. In fullscreen the window title that showed it is not visible (issues #17, #19).
 std::mutex prompt_mutex;
 std::atomic<bool> prompt_active{false};
+std::atomic<bool> chalice_tab_select_once{false};
 /// A module's line over the game (bbgpu_overlay_banner: BBSC's "joining the host" during its
 /// loads, where the game itself shows a black screen).
 std::mutex banner_mutex;
@@ -268,6 +271,9 @@ void SetOpen(bool value) {
     // the next motion: mouse motion is not passed on while the menu is closed.
     if (value) {
         restore_scroll_frames = 2;
+        if (prompt_active.load(std::memory_order_relaxed)) {
+            chalice_tab_select_once.store(true, std::memory_order_relaxed);
+        }
         if (SDL_Window* window = SDL_GetMouseFocus()) {
             float x = 0.0f, y = 0.0f;
             SDL_GetMouseState(&x, &y);
@@ -555,6 +561,259 @@ void ToyPadSection() {
     }
 }
 
+void DrawChaliceGlyphsTab() {
+    const bool is_ru = BbSettings::Get().menu_language == BbSettings::MenuLanguage::Russian;
+    const auto& catalog = BbChaliceOverlay::GetCatalog();
+    const bool server_active = BbChaliceOverlay::LocalChaliceServerActive();
+
+    // 1. Server status banner (inactive banner still allows full catalog browsing & copying).
+    if (server_active) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.20f, 0.12f, 0.85f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.32f, 0.72f, 0.44f, 0.75f));
+        if (ImGui::BeginChild("##chalice_status_ok", ImVec2(0.0f, 36.0f * base_scale), true,
+                              ImGuiWindowFlags_NoScrollbar)) {
+            ImGui::TextColored(
+                ImVec4(0.62f, 0.96f, 0.72f, 1.0f),
+                BbSettings::MenuText(
+                    "Built-in Offline Chalice Server: ACTIVE (%zu verified glyphs + deterministic seeds)",
+                    "Встроенный офлайн-сервер Чаш: АКТИВЕН (%zu проверенных глифов + генератор сидов)"),
+                catalog.items.size());
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.24f, 0.16f, 0.06f, 0.90f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.84f, 0.62f, 0.24f, 0.85f));
+        if (ImGui::BeginChild("##chalice_status_warn", ImVec2(0.0f, 56.0f * base_scale), true,
+                              ImGuiWindowFlags_NoScrollbar)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.84f, 0.50f, 1.0f));
+            ImGui::TextWrapped("%s", BbSettings::MenuText(
+                "Local Chalice Server is inactive. Enable 'Offline Chalice Glyphs' in the launcher "
+                "to search these glyphs at the altar.",
+                "Локальный сервер чаш не активен. Включите 'Офлайн-глифы Чаш' в лаунчере, чтобы "
+                "искать эти глифы на алтаре."));
+            ImGui::PopStyleColor();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    }
+
+    // 2. Active IME pre-fill queue indicator (if user sent a glyph before opening the Altar prompt).
+    if (const std::string queued = Frontend::WindowSDL::QueuedTextInput(); !queued.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.45f, 1.0f));
+        ImGui::Text(BbSettings::MenuText("Ready for Altar IME: %s  (open Search by Chalice Glyph)",
+                                         "Готово для Алтаря: %s  (откройте Поиск по глифу чаши)"),
+                    BbChaliceOverlay::detail::FormatSplitCode(queued).c_str());
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        if (ImGui::SmallButton(BbSettings::MenuText("Clear##clear_ime", "Сброс##clear_ime"))) {
+            Frontend::WindowSDL::ClearQueuedTextInput();
+        }
+    }
+
+    if (!catalog.loaded) {
+        ImGui::Spacing();
+        ImGui::TextWrapped("%s", BbSettings::MenuText(
+            "Could not load data/chalice_glyphs.json. Make sure the file exists in the port's data/ folder.",
+            "Не удалось загрузить data/chalice_glyphs.json. Убедитесь, что файл находится в папке data/ порта."));
+        return;
+    }
+
+    // 3. Instant search bar + Featured filter toggle.
+    static char search_buf[128]{};
+    static int cat_idx = 0;
+    static bool featured_only = false;
+
+    const float clear_w = 64.0f * base_scale;
+    const float feat_w = 132.0f * base_scale;
+    ImGui::SetNextItemWidth(std::max(120.0f * base_scale,
+                                     ImGui::GetContentRegionAvail().x - clear_w - feat_w - 16.0f * base_scale));
+    ImGui::InputTextWithHint(
+        "##chalice_search",
+        BbSettings::MenuText("Search glyph, weapon, gem, rune, boss...",
+                             "Поиск: глиф, оружие, самоцвет, руна, босс..."),
+        search_buf, sizeof(search_buf));
+    ImGui::SameLine();
+    if (ImGui::Button(BbSettings::MenuText("Clear##qclr", "Очист.##qclr"), ImVec2(clear_w, 0.0f))) {
+        search_buf[0] = '\0';
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox(BbSettings::MenuText("Top only", "Избранные"), &featured_only);
+
+    // 4. Category filter bar.
+    struct CatTab {
+        const char* key;
+        const char* en;
+        const char* ru;
+    };
+    static constexpr CatTab kCats[] = {
+        {"all", "All", "Все"},
+        {"echoes", "Echoes", "Отголоски"},
+        {"weapons", "Weapons", "Оружие"},
+        {"gems", "Gems", "Самоцветы"},
+        {"runes", "Runes", "Руны"},
+        {"materials", "Materials", "Материалы"},
+        {"cut_content", "Cut Content", "Вырезанное"},
+    };
+    for (int i = 0; i < int(std::size(kCats)); ++i) {
+        if (i > 0) {
+            const float next_w = ImGui::CalcTextSize(is_ru ? kCats[i].ru : kCats[i].en).x + 22.0f * base_scale;
+            if (ImGui::GetContentRegionAvail().x > next_w) {
+                ImGui::SameLine();
+            }
+        }
+        const bool selected = (cat_idx == i);
+        if (selected) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.56f, 0.42f, 0.18f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66f, 0.50f, 0.22f, 1.0f));
+        }
+        char label[64];
+        std::snprintf(label, sizeof(label), "%s##cat_%d", is_ru ? kCats[i].ru : kCats[i].en, i);
+        if (ImGui::SmallButton(label)) {
+            cat_idx = i;
+        }
+        if (selected) {
+            ImGui::PopStyleColor(2);
+        }
+    }
+
+    const std::string_view active_cat = kCats[cat_idx].key;
+    const std::string_view query(search_buf);
+
+    // Collect filtered indices so we can show exact match count.
+    std::vector<std::size_t> matches;
+    matches.reserve(catalog.items.size());
+    for (std::size_t i = 0; i < catalog.items.size(); ++i) {
+        const auto& g = catalog.items[i];
+        if (featured_only && !g.featured) continue;
+        if (active_cat != "all" && g.category != active_cat) continue;
+        if (!BbChaliceOverlay::MatchesQuery(g, query)) continue;
+        matches.push_back(i);
+    }
+
+    ImGui::TextDisabled(
+        BbSettings::MenuText("Showing %zu of %zu glyphs  |  Tip: Any valid 1-8 letter code also generates a deterministic labyrinth",
+                             "Показано %zu из %zu глифов  |  Подсказка: любой код 1–8 латинских символов создаёт уникальный сид"),
+        matches.size(), catalog.items.size());
+
+    // 5. Scrollable catalog list with high-contrast split 4+4 glyph code, Send-to-Game, and Copy.
+    if (ImGui::BeginChild("##chalice_scroll", ImVec2(0.0f, 0.0f), true)) {
+        const bool ime_open_now = prompt_active.load(std::memory_order_relaxed);
+        for (std::size_t idx : matches) {
+            const auto& g = catalog.items[idx];
+            ImGui::PushID(int(idx));
+
+            // Header bar: large 8-char code grouped visually into 4+4 halves (two-tone gold,
+            // no literal space so keyboard typists always enter it without spaces).
+            ImGui::SetWindowFontScale(1.42f);
+            if (g.glyph.size() == 8) {
+                const std::string h1 = g.glyph.substr(0, 4);
+                const std::string h2 = g.glyph.substr(4, 4);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.82f, 0.42f, 1.0f));
+                ImGui::TextUnformatted(h1.c_str());
+                ImGui::PopStyleColor();
+                ImGui::SameLine(0.0f, 3.0f * base_scale);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.94f, 0.88f, 0.68f, 1.0f));
+                ImGui::TextUnformatted(h2.c_str());
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.82f, 0.42f, 1.0f));
+                ImGui::TextUnformatted(g.glyph.c_str());
+                ImGui::PopStyleColor();
+            }
+            ImGui::SetWindowFontScale(1.0f);
+
+            ImGui::SameLine();
+            char meta[96];
+            std::string rite_tags;
+            if (g.fetid) rite_tags += "F";
+            if (g.rotted) rite_tags += "R";
+            if (g.cursed) rite_tags += "C";
+            if (g.sinister) rite_tags += (rite_tags.empty() ? "Sinister" : "+S");
+            if (g.terrible_curse) rite_tags += (rite_tags.empty() ? "TC" : "+TC");
+            const char* ctype_lbl = g.chalice_type.c_str();
+            if (g.chalice_type == "pthumeru") ctype_lbl = is_ru ? "Птумеру" : "Pthumeru";
+            else if (g.chalice_type == "hintertomb") ctype_lbl = is_ru ? "Гробница" : "Hintertomb";
+            else if (g.chalice_type == "loran") ctype_lbl = is_ru ? "Лоран" : "Loran";
+            else if (g.chalice_type == "isz") ctype_lbl = is_ru ? "Изз" : "Isz";
+            if (rite_tags.empty()) {
+                std::snprintf(meta, sizeof(meta), "[%s · D%d]%s", ctype_lbl, g.depth,
+                              g.featured ? " *" : "");
+            } else {
+                std::snprintf(meta, sizeof(meta), "[%s · D%d · %s]%s", ctype_lbl, g.depth,
+                              rite_tags.c_str(), g.featured ? " *" : "");
+            }
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(ImVec4(0.68f, 0.74f, 0.84f, 1.0f), "%s", meta);
+
+            // Right-aligned action buttons: Send to Game + Copy.
+            const char* send_lbl = ime_open_now
+                                       ? BbSettings::MenuText("Insert Now", "Ввести сейчас")
+                                       : BbSettings::MenuText("Send to Game", "Ввести в игру");
+            const char* copy_lbl = BbSettings::MenuText("Copy", "Копир.");
+            const float send_w = ImGui::CalcTextSize(send_lbl).x + 18.0f * base_scale;
+            const float copy_w = ImGui::CalcTextSize(copy_lbl).x + 18.0f * base_scale;
+            const float right_x = ImGui::GetWindowContentRegionMax().x - send_w - copy_w - 8.0f * base_scale;
+            if (right_x > ImGui::GetCursorPosX()) {
+                ImGui::SameLine(right_x);
+            } else {
+                ImGui::SameLine();
+            }
+
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.46f, 0.34f, 0.14f, 0.92f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.62f, 0.46f, 0.18f, 1.0f));
+            if (ImGui::SmallButton(send_lbl)) {
+                const bool sent_now = Frontend::WindowSDL::SubmitOrQueueTextInput(g.glyph);
+                SDL_SetClipboardText(g.glyph.c_str());
+                ImGui::SetClipboardText(g.glyph.c_str());
+                char toast[192];
+                if (sent_now) {
+                    std::snprintf(toast, sizeof(toast),
+                                  BbSettings::MenuText("Sent glyph '%s' to Altar!",
+                                                       "Глиф '%s' отправлен на Алтарь!"),
+                                  g.display_code.c_str());
+                } else {
+                    std::snprintf(toast, sizeof(toast),
+                                  BbSettings::MenuText("Queued '%s' — open Search by Chalice Glyph & press Enter / A",
+                                                       "Глиф '%s' готов — откройте Поиск по глифу и нажмите Enter / Крест"),
+                                  g.display_code.c_str());
+                }
+                ShowToast(toast, 3.2f);
+                SetOpen(false);
+            }
+            ImGui::PopStyleColor(2);
+
+            ImGui::SameLine();
+            if (ImGui::SmallButton(copy_lbl)) {
+                SDL_SetClipboardText(g.glyph.c_str());
+                ImGui::SetClipboardText(g.glyph.c_str());
+                char toast[128];
+                std::snprintf(toast, sizeof(toast),
+                              BbSettings::MenuText("Copied glyph: %s", "Скопирован глиф: %s"),
+                              g.display_code.c_str());
+                ShowToast(toast, 2.0f);
+            }
+
+            // Title & description.
+            const std::string& title = is_ru ? g.name_ru : g.name_en;
+            const std::string& desc = is_ru ? g.desc_ru : g.desc_en;
+            ImGui::TextColored(ImVec4(0.94f, 0.92f, 0.88f, 1.0f), "%s", title.c_str());
+            if (!desc.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.74f, 0.74f, 0.76f, 1.0f));
+                ImGui::TextWrapped("%s", desc.c_str());
+                ImGui::PopStyleColor();
+            }
+            ImGui::Separator();
+            ImGui::PopID();
+        }
+        if (matches.empty()) {
+            ImGui::TextDisabled("%s", BbSettings::MenuText(
+                "No glyphs match your filter.", "По вашему запросу глифы не найдены."));
+        }
+    }
+    ImGui::EndChild();
+}
+
 // The settings menu as in 0.3 and 0.4: one window (moved with the mouse, its place kept in
 // bbport.ini), sections one under the other, ImGui's own widgets and keyboard/gamepad navigation.
 void Menu() {
@@ -633,9 +892,16 @@ void Menu() {
     }
     ImGui::Text(BbSettings::MenuText("%.0f FPS  (%.1f ms)", "%.0f FPS  (%.1f мс)"),
                 frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f, frame_ms_avg);
-    ToyPadSection();
 
-    ImGui::SeparatorText(BbSettings::MenuText("Anti-Aliasing & Upscaler", "Сглаживание и апскейлер"));
+    const bool select_chalice = chalice_tab_select_once.exchange(false, std::memory_order_relaxed);
+    bool settings_tab_active = false;
+    if (ImGui::BeginTabBar("##bbport_main_tabs")) {
+        if (ImGui::BeginTabItem(BbSettings::MenuText("Settings###tab_settings",
+                                                     "Настройки###tab_settings"))) {
+            settings_tab_active = true;
+            ToyPadSection();
+
+            ImGui::SeparatorText(BbSettings::MenuText("Anti-Aliasing & Upscaler", "Сглаживание и апскейлер"));
     {
         const char* aa_labels[] = {
             BbSettings::MenuText("Off", "Выкл"),
@@ -2164,18 +2430,32 @@ void Menu() {
 
     // Restore saved scroll on open (2 frames so collapsed/expanded sections finish laying out),
     // then track live scroll offset & debounced auto-save (`350 ms` after mouse/scroll settles):
-    if (restore_scroll_frames > 0) {
-        const float target_sy =
-            std::max(0.0f, s.menu_scroll_y.load(std::memory_order_relaxed)) * base_scale;
-        const float clamped_sy =
-            (restore_scroll_frames == 1) ? std::min(target_sy, ImGui::GetScrollMaxY()) : target_sy;
-        ImGui::SetScrollY(clamped_sy);
-        --restore_scroll_frames;
-    } else {
-        const float cur_sy = ImGui::GetScrollY() / std::max(base_scale, 0.1f);
-        if (std::abs(cur_sy - s.menu_scroll_y.load(std::memory_order_relaxed)) >= 1.0f) {
-            s.menu_scroll_y.store(cur_sy, std::memory_order_relaxed);
-            MarkDirty();
+            ImGui::EndTabItem();
+        }
+        const ImGuiTabItemFlags chalice_flags =
+            select_chalice ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+        if (ImGui::BeginTabItem(BbSettings::MenuText("Chalice Glyphs###tab_chalice",
+                                                     "Глифы Чаш###tab_chalice"),
+                                nullptr, chalice_flags)) {
+            DrawChaliceGlyphsTab();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    if (settings_tab_active) {
+        if (restore_scroll_frames > 0) {
+            const float target_sy =
+                std::max(0.0f, s.menu_scroll_y.load(std::memory_order_relaxed)) * base_scale;
+            const float clamped_sy =
+                (restore_scroll_frames == 1) ? std::min(target_sy, ImGui::GetScrollMaxY()) : target_sy;
+            ImGui::SetScrollY(clamped_sy);
+            --restore_scroll_frames;
+        } else {
+            const float cur_sy = ImGui::GetScrollY() / std::max(base_scale, 0.1f);
+            if (std::abs(cur_sy - s.menu_scroll_y.load(std::memory_order_relaxed)) >= 1.0f) {
+                s.menu_scroll_y.store(cur_sy, std::memory_order_relaxed);
+                MarkDirty();
+            }
         }
     }
     if (dirty && !ImGui::IsAnyMouseDown() && (SteadyNowNs() - last_dirty_ns) >= 350'000'000LL) {
@@ -5325,9 +5605,13 @@ void TextPrompt() {
                      ImGuiWindowFlags_NoFocusOnAppearing);
     ImGui::TextUnformatted(title.c_str());
     ImGui::Separator();
-    ImGui::Text("%s_", text.c_str());
+    ImGui::SetWindowFontScale(1.35f);
+    ImGui::TextColored(ImVec4(0.96f, 0.84f, 0.52f, 1.0f), "%s_", text.c_str());
+    ImGui::SetWindowFontScale(1.0f);
     ImGui::Separator();
-    ImGui::TextUnformatted("Keyboard: type, Backspace = delete, Enter = OK, Esc = cancel");
+    ImGui::TextUnformatted(BbSettings::MenuText(
+        "Type or Ctrl+V  |  Enter = OK  |  Esc = Cancel  |  Insert = Glyph Catalog  (Pad: A / B / L3+R3)",
+        "Ввод или Ctrl+V  |  Enter = OK  |  Esc = Отмена  |  Insert = Каталог глифов  (Геймпад: Крест / Круг / L3+R3)"));
     ImGui::End();
 }
 
@@ -5685,7 +5969,8 @@ bool HandleEvent(const SDL_Event& event) {
             SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
             return true;
         }
-        if (down && !event.key.repeat && TryHandleDebugHotkeys(event)) {
+        if (down && !event.key.repeat && !prompt_active.load(std::memory_order_relaxed) &&
+            TryHandleDebugHotkeys(event)) {
             return true;
         }
         if (!is_open) {

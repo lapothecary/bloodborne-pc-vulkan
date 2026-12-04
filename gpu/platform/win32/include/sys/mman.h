@@ -30,7 +30,7 @@ extern "C" {
 
 void* mmap(void* address, size_t size, int prot, int flags, int fd, off_t offset);
 int munmap(void* address, size_t size);
-int mprotect(void* address, size_t size, int prot);
+BB_HOST_EXPORT int mprotect(void* address, size_t size, int prot);
 int madvise(void* address, size_t size, int advice);
 
 /// Guest memory (posix_memory.cpp): a pagefile-backed section standing for a memfd (mmap maps

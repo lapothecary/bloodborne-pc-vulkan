@@ -21,24 +21,39 @@ namespace {
 
 #ifdef _WIN32
 // One region. The emulator changes page protection all the time (GPU tracking), so a page that was
-// readable a moment ago may fault now: the search runs under SEH and a fault just ends the region.
+// readable a moment ago may fault now: copy in chunks via ReadProcessMemory so protected pages fail
+// cleanly without needing MSVC-only SEH (__try/__except) under MinGW Clang.
 void SearchRegion(const std::uint8_t* start, std::size_t size, const std::uint8_t* needle,
                   std::size_t length, std::vector<std::uint64_t>& hits, std::size_t max_hits) {
-    __try {
-        const std::uint8_t* end = start + size;
-        const std::uint8_t* at = start;
-        while (hits.size() < max_hits && end - at >= static_cast<std::ptrdiff_t>(length)) {
-            at = static_cast<const std::uint8_t*>(
-                std::memchr(at, needle[0], static_cast<std::size_t>(end - at) - length + 1));
-            if (at == nullptr) {
+    if (length == 0 || size < length) {
+        return;
+    }
+    constexpr std::size_t Piece = 1u << 20;
+    std::vector<std::uint8_t> buffer(Piece + length);
+    const HANDLE self = GetCurrentProcess();
+    const auto base = reinterpret_cast<std::uint64_t>(start);
+    const std::uint64_t end = base + size;
+    for (std::uint64_t at = base; at < end && hits.size() < max_hits; at += Piece) {
+        const std::size_t want =
+            static_cast<std::size_t>(std::min<std::uint64_t>(end - at, Piece + length - 1));
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(self, reinterpret_cast<LPCVOID>(at), buffer.data(), want, &got) ||
+            got < length) {
+            continue;
+        }
+        const std::uint8_t* data = buffer.data();
+        const std::uint8_t* last = data + got - length;
+        for (const std::uint8_t* p = data; p <= last && hits.size() < max_hits; ++p) {
+            p = static_cast<const std::uint8_t*>(
+                std::memchr(p, needle[0], static_cast<std::size_t>(last - p) + 1));
+            if (!p) {
                 break;
             }
-            if (std::memcmp(at, needle, length) == 0) {
-                hits.push_back(reinterpret_cast<std::uint64_t>(at));
+            if (static_cast<std::size_t>(p - data) < Piece &&
+                std::memcmp(p, needle, length) == 0) {
+                hits.push_back(at + static_cast<std::uint64_t>(p - data));
             }
-            ++at;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 #endif

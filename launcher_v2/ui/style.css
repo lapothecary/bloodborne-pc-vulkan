@@ -560,6 +560,15 @@ html, body {
 .panel-desc { margin: 0 0 16px; font-size: 13px; color: var(--text-dim); max-width: 720px; line-height: 1.5; }
 
 .card-list { display: flex; flex-direction: column; gap: 10px; max-width: 780px; }
+.builtin-list { margin-bottom: 20px; }
+.section-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin: 4px 0 10px;
+}
 
 .bb-setting-row {
   position: relative;
@@ -574,6 +583,15 @@ html, body {
   -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--slate-dim);
   border-radius: 3px;
+}
+.bb-setting-row.disabled {
+  opacity: 0.56;
+}
+.bb-setting-row.disabled .bb-switch .slider {
+  cursor: not-allowed;
+}
+.row-sub.warn-note {
+  color: #d6a95c;
 }
 .bb-setting-row.dd-row-open,
 .bb-setting-row:has(.bb-dropdown.open) {

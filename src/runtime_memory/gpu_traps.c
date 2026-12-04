@@ -205,6 +205,9 @@ int runtime_memory_direct_phys(uintptr_t address, uint64_t *phys, uintptr_t *end
 }
 /* bbport: protection and direct memory type of the mapping at address (type -1: not direct
  * memory); 0 when nothing is mapped there. */
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 int runtime_memory_vma_info(uintptr_t address, int *prot, int *type, uintptr_t *end) {
     read_lock();
     const size_t i=vma_index(address);

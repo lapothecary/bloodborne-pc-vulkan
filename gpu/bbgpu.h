@@ -53,8 +53,12 @@ void bbgpu_mouse_look_enable(int enabled);
 int bbgpu_audio_mode(void);
 /* A module's look at the window's events first (an SDL_Event and the SDL_Window, on the window
  * thread): nonzero takes the event (the port and the game do not see it). Up to 4. */
+#ifndef BB_HOST_EXPORT
+#define BB_HOST_EXPORT
+#endif
+
 typedef int (*BbGpuEventFilter)(const void *sdl_event, void *sdl_window);
-void bbgpu_add_event_filter(BbGpuEventFilter filter);
+BB_HOST_EXPORT void bbgpu_add_event_filter(BbGpuEventFilter filter);
 /* A module's menu pointer: nonzero while the game shows a menu the mouse points into. The window
  * then lets the mouse go and shows the cursor, and takes the mouse back after (as it had it).
  * Up to 4; pointer_wanted: any of them says so. */
@@ -76,7 +80,7 @@ void bbgpu_filter_pad(uint32_t *buttons, const uint8_t *sticks);
 /* The shown frame's width / height (the display buffer's; the window letterboxes it). */
 float bbgpu_frame_aspect(void);
 /* A line of text over the game, near the bottom, until called with NULL (any thread). */
-void bbgpu_overlay_banner(const char *utf8);
+BB_HOST_EXPORT void bbgpu_overlay_banner(const char *utf8);
 /* Trophies (gpu/shim/bbport_trophies.cpp): setup takes the game's sce_sys folder and the user
  * folder (once); unlock keeps the trophy and announces it over the frame the first time, and
  * returns the platinum unlocked along with it, else -1. */

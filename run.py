@@ -115,6 +115,14 @@ def online(env, user, bindir):
         env.pop('BB_ONLINE', None)
         return
     env['BB_NET_MODULE'] = str(module)
+    if env.get('BB_NET_BACKEND') == 'local_chalice':
+        env.pop('BB_BBSC', None)
+        for name in ('BB_SHADNET_SERVER', 'BB_SHADNET_WEBAPI', 'BB_SHADNET_NPID', 'BB_SHADNET_PASSWORD',
+                     'BB_SHADNET_TOKEN'):
+            env.pop(name, None)
+            os.environ.pop(name, None)
+        log(f'Online: {module.name}, Offline Chalice Glyphs (Built-in 127.0.0.1 Server)')
+        return
     if env.get('BB_NET_BACKEND') == 'thd':
         env.pop('BB_BBSC', None)
         if not env.get('BB_THD_TOKEN') or not env.get('BB_THD_ONLINE_ID'):
@@ -375,10 +383,29 @@ def _load_saved_launcher_and_ini(env, data):
     if s.get('display'):
         setdefault(env, 'BB_DISPLAY', str(s['display']))
 
-    skip_net = ini.get('skip_network_choice')
-    if skip_net is None:
-        skip_net = '0' if s.get('skip_network_choice') is False else '1'
-    setdefault(env, 'BB_SKIP_NETWORK_CHOICE', skip_net)
+    # Apply launcher online_pool from bbport.ini unless caller explicitly set BB_ONLINE in env.
+    if 'BB_ONLINE' not in env:
+        pool = (ini.get('online_pool') or 'offline').strip().lower()
+        if pool == 'local_chalice':
+            env['BB_ONLINE'] = '1'
+            env['BB_NET_BACKEND'] = 'local_chalice'
+            env.pop('BB_BBSC', None)
+        elif pool == 'seamless':
+            env['BB_ONLINE'] = '1'
+            env['BB_BBSC'] = '1'
+            env.pop('BB_NET_BACKEND', None)
+        elif pool in ('dream', 'huntersdream'):
+            env['BB_ONLINE'] = '1'
+            env['BB_NET_BACKEND'] = 'thd'
+            env.pop('BB_BBSC', None)
+
+    if env.get('BB_ONLINE') == '1':
+        env['BB_SKIP_NETWORK_CHOICE'] = '0'
+    else:
+        skip_net = ini.get('skip_network_choice')
+        if skip_net is None:
+            skip_net = '0' if s.get('skip_network_choice') is False else '1'
+        setdefault(env, 'BB_SKIP_NETWORK_CHOICE', skip_net)
 
     if s.get('hdr'):
         setdefault(env, 'BB_HDR', '1')

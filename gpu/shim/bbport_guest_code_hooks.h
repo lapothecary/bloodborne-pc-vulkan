@@ -42,17 +42,21 @@ struct alignas(16) GuestRegisterSnapshot {
 using GuestCodeHook = void(__attribute__((sysv_abi)) *)(std::uint64_t tag,
                                                          const GuestRegisterSnapshot* registers);
 
+#ifndef BB_HOST_EXPORT
+#define BB_HOST_EXPORT
+#endif
+
 /// Installs a hook at `address` over `expected_instructions` (checked byte for byte). False: the
 /// bytes differ (another build of the game, or a port patch there), the span is not whole
 /// position-independent instructions, it overlaps a hook, or no trampoline memory is in reach.
-bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected_instructions,
-                          std::uint64_t tag, GuestCodeHook hook,
-                          const std::uint8_t* skip_flag = nullptr);
+BB_HOST_EXPORT bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected_instructions,
+                                         std::uint64_t tag, GuestCodeHook hook,
+                                         const std::uint8_t* skip_flag = nullptr);
 
 /// The protection the game's code goes back to after the port patches it: read and execute, or
 /// read, write and execute once a game module writes its own code (BBSC's byte patches, some
 /// switched while the game runs) and calls KeepGuestCodeWritable.
 int GuestCodeProtection();
-void KeepGuestCodeWritable();
+BB_HOST_EXPORT void KeepGuestCodeWritable();
 
 } // namespace Core

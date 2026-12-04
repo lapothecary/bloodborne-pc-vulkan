@@ -37,6 +37,12 @@ public:
     void BeginTextInput(const std::string& initial, const std::string& prompt);
     /// 0 while typing, 1 confirmed (Enter), 2 cancelled (Escape); text is UTF-8.
     int PollTextInput(std::string& text);
+    /// From the overlay (any thread): if the IME dialog is currently open, fills and confirms it
+    /// immediately (returns true); otherwise queues a one-shot pre-fill for the next BeginTextInput
+    /// (returns false).
+    static bool SubmitOrQueueTextInput(const std::string& value);
+    static std::string QueuedTextInput();
+    static void ClearQueuedTextInput();
     /// Mouse look (bbgpu_mouse_take): motion and wheel notches since the last call, reset.
     void TakeMouse(double& dx, double& dy, int& wheel_up, int& wheel_down);
     /// The window holds the mouse (relative mode) for looking around.
@@ -52,6 +58,7 @@ private:
     std::atomic<bool> is_open{true};
     std::mutex text_mutex;
     std::atomic<bool> text_requested{false};
+    std::atomic<bool> text_stop_requested{false};
     bool text_active{};
     int text_state{};
     std::string text, text_prompt, base_title;

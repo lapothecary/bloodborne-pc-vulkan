@@ -28,9 +28,13 @@ namespace Common::Log {
 
 enum class Level : int { trace, debug, info, warn, err, critical, off };
 
-[[nodiscard]] bool ShouldLog(Level level);
-void Write(std::string_view log_class, Level level, const char* file, int line,
-           std::string&& message);
+#ifndef BB_HOST_EXPORT
+#define BB_HOST_EXPORT
+#endif
+
+[[nodiscard]] BB_HOST_EXPORT bool ShouldLog(Level level);
+BB_HOST_EXPORT void Write(std::string_view log_class, Level level, const char* file, int line,
+                          std::string&& message);
 inline void Flush() {}
 
 } // namespace Common::Log

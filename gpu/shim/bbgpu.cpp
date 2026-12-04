@@ -378,16 +378,16 @@ boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
 namespace Libraries::Kernel {
 u64 PS4_SYSV_ABI sceKernelGetTscFrequency() { return runtime_tsc_frequency(); }
 u64 PS4_SYSV_ABI sceKernelReadTsc() { return Common::FencedRDTSC(); }
-u64 PS4_SYSV_ABI sceKernelGetProcessTime() { return runtime_process_time_us(); }
-u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() { return runtime_process_time_counter(); }
-u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() { return 1'000'000'000; }
+BB_HOST_EXPORT u64 PS4_SYSV_ABI sceKernelGetProcessTime() { return runtime_process_time_us(); }
+BB_HOST_EXPORT u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() { return runtime_process_time_counter(); }
+BB_HOST_EXPORT u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() { return 1'000'000'000; }
 s32 PS4_SYSV_ABI sceKernelIsNeoMode() { return 0; } // base PS4
-s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
+BB_HOST_EXPORT s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
     if (!ver) return BbErr::KernelInvalid;
     *ver = s32(g_sdk_version);
     return BbErr::Ok;
 }
-s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
+BB_HOST_EXPORT s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
     std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
     return BbErr::Ok;
 }

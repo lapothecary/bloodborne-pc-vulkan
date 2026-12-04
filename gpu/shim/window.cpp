@@ -20,6 +20,9 @@
 
 namespace {
 std::array<std::atomic<BbGpuEventFilter>, 4> event_filters{};
+std::atomic<Frontend::WindowSDL*> g_active_window{nullptr};
+std::mutex g_queued_ime_mutex;
+std::string g_queued_ime_text;
 
 bool FilteredByModule(const SDL_Event* event, SDL_Window* window) {
     for (const auto& slot : event_filters) {
@@ -204,6 +207,7 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     applied_window_mode = init_mode;
     applied_output_w = init_w;
     applied_output_h = init_h;
+    g_active_window.store(this, std::memory_order_release);
     // The cursor over the game: the port's own (BB_CURSOR=0: the system's).
     if (SDL_Cursor* cursor = BbCursor::Create()) {
         SDL_SetCursor(cursor);
@@ -266,14 +270,25 @@ void WindowSDL::ReadHdrLevels() {
 }
 
 WindowSDL::~WindowSDL() {
+    WindowSDL* expected = this;
+    g_active_window.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     SDL_DestroyWindow(window);
 }
 
 void WindowSDL::BeginTextInput(const std::string& initial, const std::string& prompt) {
+    std::string prefill;
+    {
+        std::scoped_lock qlock{g_queued_ime_mutex};
+        if (!g_queued_ime_text.empty()) {
+            prefill = std::move(g_queued_ime_text);
+            g_queued_ime_text.clear();
+        }
+    }
     std::scoped_lock lock{text_mutex};
-    text = initial;
+    text = !prefill.empty() ? prefill : initial;
     text_prompt = prompt;
     text_state = 0;
+    text_stop_requested.store(false, std::memory_order_relaxed);
     text_requested = true;
 }
 
@@ -281,6 +296,34 @@ int WindowSDL::PollTextInput(std::string& out) {
     std::scoped_lock lock{text_mutex};
     out = text;
     return text_state;
+}
+
+bool WindowSDL::SubmitOrQueueTextInput(const std::string& value) {
+    if (WindowSDL* win = g_active_window.load(std::memory_order_acquire)) {
+        std::scoped_lock lock{win->text_mutex};
+        if (win->text_active || win->text_requested.load(std::memory_order_relaxed)) {
+            win->text = value;
+            win->text_state = 1; // confirmed
+            win->text_active = false;
+            win->text_requested.store(false, std::memory_order_relaxed);
+            win->text_stop_requested.store(true, std::memory_order_release);
+            BbOverlay::SetTextPrompt(false, "", "");
+            return true;
+        }
+    }
+    std::scoped_lock qlock{g_queued_ime_mutex};
+    g_queued_ime_text = value;
+    return false;
+}
+
+std::string WindowSDL::QueuedTextInput() {
+    std::scoped_lock qlock{g_queued_ime_mutex};
+    return g_queued_ime_text;
+}
+
+void WindowSDL::ClearQueuedTextInput() {
+    std::scoped_lock qlock{g_queued_ime_mutex};
+    g_queued_ime_text.clear();
 }
 
 void WindowSDL::TakeMouse(double& dx, double& dy, int& up, int& down) {
@@ -374,8 +417,14 @@ bool WindowSDL::PollEvents() {
     const u64 poll_ticks = SDL_GetTicks();
     bool do_housekeeping = (poll_ticks - last_housekeeping_ms >= 4) ||
                            text_requested.load(std::memory_order_relaxed) ||
+                           text_stop_requested.load(std::memory_order_relaxed) ||
                            capture_requested.load(std::memory_order_relaxed) ||
                            BbOverlay::MenuOpen() || text_active;
+    if (text_stop_requested.exchange(false, std::memory_order_acq_rel)) {
+        std::scoped_lock lock{text_mutex};
+        SDL_StopTextInput(window);
+        UpdateTextTitle();
+    }
     if (text_requested.load(std::memory_order_relaxed)) {
         std::scoped_lock lock{text_mutex};
         if (text_requested.exchange(false, std::memory_order_relaxed)) { // SDL text input must be toggled from the window thread
@@ -421,23 +470,62 @@ bool WindowSDL::PollEvents() {
                 BbStats::mouse_raw_events.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        if (text_active && (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_KEY_DOWN)) {
-            std::scoped_lock lock{text_mutex};
-            if (event.type == SDL_EVENT_TEXT_INPUT) {
-                text += event.text.text;
-            } else if (event.key.key == SDLK_BACKSPACE && !text.empty()) {
-                size_t cut = text.size() - 1; // drop one UTF-8 code point
-                while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
-                text.erase(cut);
-            } else if (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER || event.key.key == SDLK_ESCAPE) {
-                text_state = event.key.key == SDLK_ESCAPE ? 2 : 1;
-                text_active = false;
-                SDL_StopTextInput(window);
-            }
-            UpdateTextTitle();
+        // Let the Insert / L3+R3 overlay handle events first so the player can open the Chalice
+        // Glyphs browser even while the game's IME text dialog is active.
+        if (BbOverlay::HandleEvent(event)) {
             continue;
         }
-        if (BbOverlay::HandleEvent(event)) {
+        if (text_active && !BbOverlay::MenuOpen() &&
+            (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_KEY_DOWN ||
+             event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
+            std::scoped_lock lock{text_mutex};
+            const bool is_glyph_prompt =
+                text_prompt.find("Glyph") != std::string::npos ||
+                text_prompt.find("glyph") != std::string::npos ||
+                text_prompt.find("\xD0\xB3\xD0\xBB\xD0\xB8\xD1\x84") != std::string::npos || // глиф
+                text_prompt.find("\xD0\x93\xD0\xBB\xD0\xB8\xD1\x84") != std::string::npos;   // Глиф
+            if (event.type == SDL_EVENT_TEXT_INPUT) {
+                for (const char* p = event.text.text; *p; ++p) {
+                    if (is_glyph_prompt && (*p == ' ' || *p == '\t')) continue;
+                    text.push_back(*p);
+                }
+            } else if (event.type == SDL_EVENT_KEY_DOWN) {
+                if ((event.key.mod & SDL_KMOD_CTRL) != 0 && event.key.key == SDLK_V) {
+                    if (char* clip = SDL_GetClipboardText()) {
+                        for (const char* p = clip; *p; ++p) {
+                            if (*p == '\r' || *p == '\n' || *p == '\t') continue;
+                            if (is_glyph_prompt && *p == ' ') continue;
+                            text.push_back(*p);
+                        }
+                        SDL_free(clip);
+                    }
+                } else if (event.key.key == SDLK_BACKSPACE && !text.empty()) {
+                    size_t cut = text.size() - 1; // drop one UTF-8 code point
+                    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+                    text.erase(cut);
+                } else if (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER ||
+                           event.key.key == SDLK_ESCAPE) {
+                    text_state = event.key.key == SDLK_ESCAPE ? 2 : 1;
+                    text_active = false;
+                    SDL_StopTextInput(window);
+                }
+            } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                const u8 btn = event.gbutton.button;
+                if (btn == SDL_GAMEPAD_BUTTON_SOUTH || btn == SDL_GAMEPAD_BUTTON_START) {
+                    text_state = 1; // Confirm
+                    text_active = false;
+                    SDL_StopTextInput(window);
+                } else if (btn == SDL_GAMEPAD_BUTTON_EAST) {
+                    text_state = 2; // Cancel
+                    text_active = false;
+                    SDL_StopTextInput(window);
+                } else if (btn == SDL_GAMEPAD_BUTTON_WEST && !text.empty()) {
+                    size_t cut = text.size() - 1;
+                    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+                    text.erase(cut);
+                }
+            }
+            UpdateTextTitle();
             continue;
         }
         // Mouse look: a click in the game takes the mouse (that click is not passed on as a

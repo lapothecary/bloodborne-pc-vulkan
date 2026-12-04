@@ -164,6 +164,21 @@
             <button id="btn-open-mods" class="bb-btn-secondary" data-i18n="open_mods_dir">Open mods/ folder</button>
           </div>
           <div class="ornament-rule"><span></span><i></i><span></span></div>
+          <div class="section-kicker" data-i18n="builtin_patches_title">Built-in Patches</div>
+          <div class="card-list builtin-list">
+            <div id="row-builtin-chalice" class="bb-setting-row">
+              <div>
+                <div class="row-title" data-i18n="builtin_chalice_title">Offline Chalice Glyphs (Built-in Server)</div>
+                <div id="builtin-chalice-sub" class="row-sub" data-i18n="builtin_chalice_sub">215 verified PS4 glyphs + deterministic seed generator on 127.0.0.1 (no internet required)</div>
+              </div>
+              <label class="bb-switch">
+                <input id="chk-builtin-chalice" type="checkbox" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="section-kicker" data-i18n="user_mods_title">User Mods (mods/)</div>
           <p class="panel-desc" data-i18n="mods_desc">Mods are staged before launch. Toggle mod folders inside mods/ without deleting files.</p>
           <div id="mods-list" class="card-list"></div>
         </section>
@@ -191,7 +206,8 @@
                   <span class="bb-dd-caret">▾</span>
                 </button>
                 <div class="bb-dd-menu" id="dd-online-menu">
-                  <button type="button" class="bb-dd-item" data-val="offline">Offline</button>
+                  <button type="button" class="bb-dd-item" data-val="offline" data-i18n="pool_offline">Offline</button>
+                  <button type="button" class="bb-dd-item" data-val="local_chalice" data-i18n="pool_local_chalice">Offline Chalice Glyphs (Built-in Server)</button>
                   <button type="button" class="bb-dd-item" data-val="seamless">Seamless Hunt (BBSC)</button>
                   <button type="button" class="bb-dd-item" data-val="dream">The Hunter's Dream</button>
                 </div>

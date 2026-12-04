@@ -123,8 +123,16 @@ size_t bb_win32_format_thread_stack(unsigned tid, char* out, size_t cap);
 }
 #endif
 
+#if defined(_WIN32) && defined(BB_HOST_BUILDING)
+#define BB_HOST_EXPORT __declspec(dllexport)
+#else
+#define BB_HOST_EXPORT
+#endif
+
 // The runtime's (C) file and time calls with Linux semantics.
+#ifndef BB_NO_POSIX_C_SHIM
 #include "bbport_posix_c.h"
+#endif
 
 // clock_nanosleep: winpthreads takes CLOCK_REALTIME only (EINVAL at once for CLOCK_MONOTONIC), so
 // the audio pacing loop and the vblank timer spun a core each on Windows (GTX 1050 laptop: 72 %

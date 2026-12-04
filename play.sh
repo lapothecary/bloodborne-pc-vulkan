@@ -101,7 +101,34 @@ export BB_LIVE_RES="${BB_LIVE_RES:-0}"
 export BB_WINDOW_MODE="${BB_WINDOW_MODE:-$(ini_val window_mode "")}"
 export BB_FULLSCREEN="${BB_FULLSCREEN:-$(ini_val fullscreen 1)}"
 export BB_PRESENT_MODE="${BB_PRESENT_MODE:-$(ini_val present_mode Mailbox)}"
-export BB_SKIP_NETWORK_CHOICE="${BB_SKIP_NETWORK_CHOICE:-$(ini_val skip_network_choice 1)}"
+# Map launcher online_pool from bbport.ini unless caller explicitly set BB_ONLINE in env.
+if [[ -z ${BB_ONLINE:-} ]]; then
+    _online_pool="$(ini_val online_pool "offline")"
+    case "$_online_pool" in
+        local_chalice)
+            export BB_ONLINE=1
+            export BB_NET_BACKEND=local_chalice
+            unset BB_BBSC
+            ;;
+        seamless)
+            export BB_ONLINE=1
+            export BB_BBSC=1
+            unset BB_NET_BACKEND
+            ;;
+        dream|huntersdream)
+            export BB_ONLINE=1
+            export BB_NET_BACKEND=thd
+            unset BB_BBSC
+            ;;
+        *)
+            ;;
+    esac
+fi
+if [[ ${BB_ONLINE:-0} == 1 ]]; then
+    export BB_SKIP_NETWORK_CHOICE=0
+else
+    export BB_SKIP_NETWORK_CHOICE="${BB_SKIP_NETWORK_CHOICE:-$(ini_val skip_network_choice 1)}"
+fi
 export BB_LANGUAGE="${BB_LANGUAGE:-$(ini_val language 1)}"
 
 exec bash ./run.sh "$@"

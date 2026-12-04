@@ -31,13 +31,17 @@ enum class PathType {
     CustomModulesDir,
 };
 
+#ifndef BB_HOST_EXPORT
+#define BB_HOST_EXPORT
+#endif
+
 /// Not empty and not longer than the system allows.
 [[nodiscard]] bool ValidatePath(const std::filesystem::path& path);
-[[nodiscard]] std::string PathToUTF8String(const std::filesystem::path& path);
+[[nodiscard]] BB_HOST_EXPORT std::string PathToUTF8String(const std::filesystem::path& path);
 
 /// The folder of `type` (created now if it is not there).
-[[nodiscard]] const std::filesystem::path& GetUserPath(PathType type);
-[[nodiscard]] std::string GetUserPathString(PathType type);
+[[nodiscard]] BB_HOST_EXPORT const std::filesystem::path& GetUserPath(PathType type);
+[[nodiscard]] BB_HOST_EXPORT std::string GetUserPathString(PathType type);
 /// Points `type` at another existing folder.
 void SetUserPath(PathType type, const std::filesystem::path& path);
 

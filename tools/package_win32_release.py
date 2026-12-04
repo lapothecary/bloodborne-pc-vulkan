@@ -277,6 +277,38 @@ def main() -> None:
         emit_error(f"Failed to bundle required MSYS2 DLLs (only {len(copied_dlls)} found in {clang64_bin})")
         sys.exit(1)
 
+    # 4.2 Bundle online/bbnet20.dll (Offline Chalice Glyph Server + Co-op) and its own DLLs
+    bbnet_src = build_gpu / "bbnet20.dll"
+    if bbnet_src.is_file():
+        online_dir = stage / "online"
+        online_dir.mkdir(parents=True, exist_ok=True)
+        bbnet_dst = online_dir / "bbnet20.dll"
+        if llvm_strip.is_file():
+            res = subprocess.run([str(llvm_strip), "--strip-debug", "-o", str(bbnet_dst), str(bbnet_src)])
+            if res.returncode != 0:
+                shutil.copy2(bbnet_src, bbnet_dst)
+        else:
+            shutil.copy2(bbnet_src, bbnet_dst)
+        net_queue = [bbnet_dst]
+        net_seen = set(seen) | {"bloodborne.exe", "bb-probe.exe", "vulkan-1.dll"}
+        net_dlls = []
+        while net_queue:
+            cur = net_queue.pop(0)
+            for dll in parse_pe_imports(cur):
+                key = dll.lower()
+                if key in net_seen:
+                    continue
+                net_seen.add(key)
+                if key in clang_dll_map:
+                    src_dll = clang_dll_map[key]
+                    dst_dll = online_dir / src_dll.name
+                    shutil.copy2(src_dll, dst_dll)
+                    net_dlls.append(src_dll.name)
+                    net_queue.append(dst_dll)
+        print(f"=== Bundled online/bbnet20.dll + {len(net_dlls)} module DLLs: {', '.join(sorted(net_dlls))} ===", flush=True)
+    else:
+        print("=== Note: build_win32_gpu/bbnet20.dll not found; packaging offline-only ===", flush=True)
+
     # 4.5 Build NVIDIA DLSS 4.5 / DLAA 4 Bridge (bbport_dlss.dll) + Bundle nvngx_dlss.dll
     dlss_sdk_dir = root / "dist_win" / "dlss_sdk"
     dlss_build_dir = root / "dist_win" / "dlss_bridge"

@@ -11,6 +11,14 @@
       btn_play: "Play",
       pick_game: "Game Folder (eboot.bin)",
       open_mods_dir: "Open mods/ folder",
+      builtin_patches_title: "Built-in Patches",
+      user_mods_title: "User Mods (mods/)",
+      builtin_chalice_title: "Offline Chalice Glyphs (Built-in Server)",
+      builtin_chalice_sub: "215 verified PS4 glyphs + deterministic seed generator on 127.0.0.1 (no internet required)",
+      builtin_chalice_disabled: "Disabled while external Online server is active",
+      pool_offline: "Offline",
+      pool_local_chalice: "Offline Chalice Glyphs (Built-in Server)",
+      home_pool_chalice: "Offline Chalices",
       mods_desc: "Mods are staged before launch. Toggle mod folders inside mods/ without deleting files.",
       mods_empty: "No mods found in mods/ yet. Extract mods into mods/ to toggle them here.",
       online_desc: "Online layer inherited from bbport 0.7 (Seamless Hunt / The Hunter's Dream). Configured before launch.",
@@ -71,6 +79,14 @@
       btn_play: "Начать охоту",
       pick_game: "Папка игры (eboot.bin)",
       open_mods_dir: "Открыть папку mods/",
+      builtin_patches_title: "Встроенные патчи",
+      user_mods_title: "Пользовательские моды (mods/)",
+      builtin_chalice_title: "Офлайн-глифы Чаш (встроенный сервер)",
+      builtin_chalice_sub: "215 проверенных PS4-глифов + детерминированный генератор сидов на 127.0.0.1 (без интернета)",
+      builtin_chalice_disabled: "Отключено, пока активен внешний онлайн-сервер",
+      pool_offline: "Офлайн",
+      pool_local_chalice: "Офлайн-глифы Чаш (встроенный сервер)",
+      home_pool_chalice: "Глифы Чаш",
       mods_desc: "Моды монтируются до запуска игры. Переключайте папки внутри mods/ без удаления файлов.",
       mods_empty: "Папка mods/ пока пуста. Положите распакованные моды в mods/ и обновите список.",
       online_desc: "Сетевой модуль из базового bbport 0.7 (Seamless Hunt / The Hunter's Dream). Настраивается до старта игры.",
@@ -122,11 +138,12 @@
     }
   };
 
-  const POOL_LABELS = {
-    offline: "Offline",
-    seamless: "Seamless Hunt (BBSC)",
-    dream: "The Hunter's Dream",
-  };
+  function poolLabel(key) {
+    if (key === "local_chalice") return tr("pool_local_chalice");
+    if (key === "seamless") return "Seamless Hunt (BBSC)";
+    if (key === "dream") return "The Hunter's Dream";
+    return tr("pool_offline");
+  }
 
   let state = {
     lang: "en",
@@ -531,11 +548,32 @@
 
     const poolKey = state.onlinePool || "offline";
     document.getElementById("home-online-val").textContent =
-      poolKey === "seamless" ? "Seamless Hunt" : poolKey === "dream" ? "Hunter's Dream" : "Offline";
-    document.getElementById("dd-online-label").textContent = POOL_LABELS[poolKey] || "Offline";
+      poolKey === "seamless"
+        ? "Seamless Hunt"
+        : poolKey === "dream"
+          ? "Hunter's Dream"
+          : poolKey === "local_chalice"
+            ? tr("home_pool_chalice")
+            : tr("pool_offline");
+    document.getElementById("dd-online-label").textContent = poolLabel(poolKey);
     document.querySelectorAll("#dd-online-menu .bb-dd-item").forEach((item) => {
       item.classList.toggle("selected", item.dataset.val === poolKey);
     });
+
+    // Strict sync between Online Pool and Built-in Patches -> Offline Chalice Glyphs toggle.
+    const externalOnline = poolKey === "seamless" || poolKey === "dream";
+    const chaliceChk = document.getElementById("chk-builtin-chalice");
+    const chaliceRow = document.getElementById("row-builtin-chalice");
+    const chaliceSub = document.getElementById("builtin-chalice-sub");
+    if (chaliceChk && chaliceRow && chaliceSub) {
+      chaliceChk.disabled = externalOnline;
+      chaliceChk.checked = poolKey === "local_chalice";
+      chaliceRow.classList.toggle("disabled", externalOnline);
+      chaliceSub.classList.toggle("warn-note", externalOnline);
+      chaliceSub.textContent = externalOnline
+        ? tr("builtin_chalice_disabled")
+        : tr("builtin_chalice_sub");
+    }
 
     const totalShaders = Math.max(1, state.shaderTotal || 5761);
     const shaderCount = state.shaderCount || 0;
@@ -901,6 +939,17 @@
         renderState();
       });
     });
+
+    const builtinChaliceChk = document.getElementById("chk-builtin-chalice");
+    if (builtinChaliceChk) {
+      builtinChaliceChk.addEventListener("change", async () => {
+        if (builtinChaliceChk.disabled) return;
+        playSfx("select");
+        const nextPool = builtinChaliceChk.checked ? "local_chalice" : "offline";
+        state = await window.bbInvoke("setOnline", { onlinePool: nextPool });
+        renderState();
+      });
+    }
 
     document.getElementById("dd-bgm-trigger").addEventListener("click", (e) => {
       e.stopPropagation();

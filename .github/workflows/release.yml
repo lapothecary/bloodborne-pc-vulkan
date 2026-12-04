@@ -245,6 +245,10 @@ jobs:
             mingw-w64-clang-x86_64-xxhash
             mingw-w64-clang-x86_64-zlib
             mingw-w64-clang-x86_64-zydis
+            mingw-w64-clang-x86_64-protobuf
+            mingw-w64-clang-x86_64-nlohmann-json
+            mingw-w64-clang-x86_64-openssl
+            mingw-w64-clang-x86_64-miniupnpc
             mingw-w64-clang-x86_64-python
 
       - name: Setup Windows Python 3.12 for PyInstaller
@@ -289,7 +293,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DBB_LTO=OFF -DBB_PGO=off -DBB_NET=OFF > cmake_win32.log 2>&1; then
+            -DBB_LTO=OFF -DBB_PGO=off -DBB_NET=ON > cmake_win32.log 2>&1; then
             cat cmake_win32.log
             grep -E "CMake Error|error:|not found|Could NOT" cmake_win32.log | head -n 15 | while IFS= read -r line; do
               echo "::error::CMAKE: $line"
@@ -297,7 +301,11 @@ jobs:
             exit 1
           fi
           cat cmake_win32.log
-          if ! ninja -C build_win32_gpu bb-probe > ninja_win32.log 2>&1; then
+          win_targets="bb-probe"
+          if grep -q "^build bbnet20:" build_win32_gpu/build.ninja || grep -q "bbnet20.dll" build_win32_gpu/build.ninja; then
+            win_targets="$win_targets bbnet20"
+          fi
+          if ! ninja -C build_win32_gpu $win_targets > ninja_win32.log 2>&1; then
             tail -n 120 ninja_win32.log
             grep -E "error:|undefined symbol:|ld.lld: error:|FAILED:" ninja_win32.log | head -n 15 | while IFS= read -r line; do
               echo "::error::NINJA: $line"

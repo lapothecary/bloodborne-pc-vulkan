@@ -1037,7 +1037,9 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
     }
     if (action == "setOnline") {
         const std::string pool = ExtractJsonField(payload, "onlinePool");
-        if (!pool.empty()) WriteIniValue("online_pool", pool);
+        if (pool == "offline" || pool == "local_chalice" || pool == "seamless" || pool == "dream") {
+            WriteIniValue("online_pool", pool);
+        }
         const std::string upnp = ExtractJsonField(payload, "onlineUpnp");
         if (upnp == "true" || upnp == "false") WriteIniValue("online_upnp", upnp == "true" ? "1" : "0");
         return BuildStateJson();
