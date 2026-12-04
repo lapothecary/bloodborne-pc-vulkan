@@ -21,6 +21,6 @@ s32 PS4_SYSV_ABI sceKernelIsNeoMode();
 BB_HOST_EXPORT s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver);
 BB_HOST_EXPORT s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds);
 /// The calling guest thread's errno.
-int* PS4_SYSV_ABI __Error();
+BB_HOST_EXPORT int* PS4_SYSV_ABI __Error();
 
 } // namespace Libraries::Kernel

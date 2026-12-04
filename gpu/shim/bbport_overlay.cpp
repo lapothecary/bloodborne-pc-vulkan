@@ -6327,6 +6327,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
 
 } // namespace BbOverlay
 
-extern "C" void bbgpu_overlay_banner(const char* text) {
+#ifndef BB_HOST_EXPORT
+#define BB_HOST_EXPORT
+#endif
+
+extern "C" BB_HOST_EXPORT void bbgpu_overlay_banner(const char* text) {
     BbOverlay::SetBanner(text);
 }

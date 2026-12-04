@@ -514,7 +514,7 @@ extern "C" unsigned bbgpu_symbol_count(void) {
 }
 
 namespace Libraries::Kernel {
-int* PS4_SYSV_ABI __Error() {
+BB_HOST_EXPORT int* PS4_SYSV_ABI __Error() {
     return runtime_errno();
 }
 } // namespace Libraries::Kernel
