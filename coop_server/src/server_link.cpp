@@ -3,6 +3,7 @@
 #include "server_link.h"
 
 #include <algorithm>
+#include <cstring>
 #include <QFile>
 #include <QRandomGenerator>
 #include <QtEndian>

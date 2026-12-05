@@ -118,10 +118,11 @@ struct Service {
             return true;
         }
         const QHostAddress from = request.remoteAddress();
-        const bool inside = from.isLoopback() || from.isPrivateUse() ||
+        const bool inside = from.isLoopback() ||
                             from.isInSubnet(QHostAddress::parseSubnet("10.0.0.0/8")) ||
                             from.isInSubnet(QHostAddress::parseSubnet("172.16.0.0/12")) ||
-                            from.isInSubnet(QHostAddress::parseSubnet("192.168.0.0/16"));
+                            from.isInSubnet(QHostAddress::parseSubnet("192.168.0.0/16")) ||
+                            from.isInSubnet(QHostAddress::parseSubnet("fc00::/7"));
         return inside && request.value("X-Forwarded-Proto").toLower() == "https";
     }
 
