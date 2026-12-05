@@ -415,11 +415,12 @@ static bool mouse_grabbed = false;
 bool WindowSDL::PollEvents() {
     BbStats::mouse_window_wakeups.fetch_add(1, std::memory_order_relaxed);
     const u64 poll_ticks = SDL_GetTicks();
+    const bool overlay_active = BbOverlay::CapturesInput();
     bool do_housekeeping = (poll_ticks - last_housekeeping_ms >= 4) ||
                            text_requested.load(std::memory_order_relaxed) ||
                            text_stop_requested.load(std::memory_order_relaxed) ||
                            capture_requested.load(std::memory_order_relaxed) ||
-                           BbOverlay::MenuOpen() || text_active;
+                           overlay_active || text_active;
     if (text_stop_requested.exchange(false, std::memory_order_acq_rel)) {
         std::scoped_lock lock{text_mutex};
         SDL_StopTextInput(window);
@@ -477,7 +478,8 @@ bool WindowSDL::PollEvents() {
         }
         if (text_active && !BbOverlay::MenuOpen() &&
             (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_KEY_DOWN ||
-             event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
+             event.type == SDL_EVENT_KEY_UP || event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+             event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP)) {
             std::scoped_lock lock{text_mutex};
             const bool is_glyph_prompt =
                 text_prompt.find("Glyph") != std::string::npos ||
@@ -524,6 +526,11 @@ bool WindowSDL::PollEvents() {
                     while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
                     text.erase(cut);
                 }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                       event.button.button == SDL_BUTTON_RIGHT) {
+                text_state = 2; // RMB cancels modal text prompt cleanly
+                text_active = false;
+                SDL_StopTextInput(window);
             }
             UpdateTextTitle();
             continue;
@@ -536,7 +543,7 @@ bool WindowSDL::PollEvents() {
             continue;
         }
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !mouse_captured.load(std::memory_order_relaxed) &&
-            mouse_look.load(std::memory_order_relaxed) && !BbOverlay::MenuOpen() && !pointer) {
+            mouse_look.load(std::memory_order_relaxed) && !BbOverlay::CapturesInput() && !pointer) {
             CaptureMouse(true);
             continue;
         }
@@ -650,15 +657,30 @@ bool WindowSDL::PollEvents() {
             ApplyWindowMode(wanted_mode, wanted_out.width, wanted_out.height);
         }
     }
+    const bool captures = BbOverlay::CapturesInput();
     // A request from the game's side (runtime_pad.c: the spray can taken): as a click would.
-    if (capture_requested.exchange(false, std::memory_order_relaxed) && !BbOverlay::MenuOpen() &&
+    if (capture_requested.exchange(false, std::memory_order_relaxed) && !captures &&
         !text_active) {
         CaptureMouse(true);
     }
-    // The menu, the name dialog and mouse_look=0 want the cursor.
+    // The overlay/co-op modal, the name dialog and mouse_look=0 want the system cursor.
+    static bool released_for_overlay = false;
     if (mouse_captured.load(std::memory_order_relaxed) &&
-        (BbOverlay::MenuOpen() || text_active || !mouse_look.load(std::memory_order_relaxed))) {
+        (captures || text_active || !mouse_look.load(std::memory_order_relaxed))) {
         CaptureMouse(false);
+        if (captures) {
+            released_for_overlay = true;
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(window, &ww, &wh);
+            SDL_WarpMouseInWindow(window, float(ww) * 0.5f, float(wh) * 0.5f);
+            last_mouse_motion_ms = SDL_GetTicks();
+        }
+    } else if (!captures && released_for_overlay) {
+        released_for_overlay = false;
+        if (mouse_look.load(std::memory_order_relaxed) && !pointer && !text_active &&
+            !mouse_user_released && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
+            CaptureMouse(true);
+        }
     }
     // The game's pointer menus: the mouse goes, and comes back when they close.
     if (pointer && mouse_captured.load(std::memory_order_relaxed)) {
@@ -671,8 +693,8 @@ bool WindowSDL::PollEvents() {
         last_mouse_motion_ms = SDL_GetTicks();
     } else if (!pointer && released_for_pointer) {
         released_for_pointer = false;
-        if (mouse_look.load(std::memory_order_relaxed) && !BbOverlay::MenuOpen() && !text_active &&
-            (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
+        if (mouse_look.load(std::memory_order_relaxed) && !captures && !text_active &&
+            !mouse_user_released && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
             CaptureMouse(true);
         }
     }
@@ -687,7 +709,7 @@ bool WindowSDL::PollEvents() {
         // compositor may refuse it).
         static u64 last_try_ms = 0;
         if (hold && !mouse_captured.load(std::memory_order_relaxed) &&
-            mouse_look.load(std::memory_order_relaxed) && !BbOverlay::MenuOpen() && !text_active &&
+            mouse_look.load(std::memory_order_relaxed) && !captures && !text_active &&
             !pointer && !released_for_pointer && SDL_GetTicks() - last_try_ms > 500) {
             last_try_ms = SDL_GetTicks();
             CaptureMouse(true);
@@ -758,7 +780,7 @@ void WindowSDL::UpdateCursor() {
     // Keep the cursor visible the entire time a game menu (`pointer_shown`) or settings overlay is
     // open (`InMenu()` immediately clears `pointer_shown` on the exact frame the menu closes).
     const u64 idle = SDL_GetTicks() - last_mouse_motion_ms;
-    const bool hide = !BbOverlay::MenuOpen() &&
+    const bool hide = !BbOverlay::CapturesInput() &&
                       (mouse_captured.load(std::memory_order_relaxed) ||
                        (!pointer_shown && (fullscreen || idle > 3000)));
     if (hide != cursor_hidden) {

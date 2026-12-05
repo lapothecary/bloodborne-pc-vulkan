@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <code>Windows 10/11 &amp; Linux (x86_64)</code> · <code>2,940 Decompiled C++20 Engine Functions</code> · <code>152 Native Vulkan Shaders</code> · <code>3,995 Pre-Bake Recipes</code> · <code>1-Click Auto-Updater</code>
+  <code>Windows 10/11 &amp; Linux (x86_64)</code> · <code>2,940 Decompiled C++20 Engine Functions</code> · <code>152 Native Vulkan Shaders</code> · <code>5,694 Pre-Bake Recipes</code> · <code>Seamless Co-op &amp; Offline Glyphs</code>
 </p>
 
 An optimization-focused **Windows 10/11** and **Linux (`x86_64`)** PC port for **Bloodborne** (`CUSA03173` / `CUSA00900` v1.09), built on top of [`bbport`](https://github.com/deadinside28/bloodborne_pc) and [`shadPS4`](https://github.com/shadps4-emu/shadPS4).
@@ -47,7 +47,9 @@ BloodBorne/
 
 ## ✨ Key Features
 
-- **Authentic Native Launcher (Zero Bundled Game Assets)** — Fast, frameless C++20 launcher with 1-click SHA-256 updates, unified gothic hover tooltips, Mods, Online (`bbnet20`), and live Shader/Recipe Pre-Bake counter. On first run it decodes Bloodborne's own title art, official Victorian font (with full Cyrillic support), menu SFX, and ambient music (*Hunter's Dream* & *Omen*) straight from your local game files.
+- **Built-In Seamless Co-op & Native `Multiplayer` Menu** — Play full cross-OS Windows ↔ Linux seamless co-op (*Yharnam Together*) with a built-in 1-click local/LAN server (works over LAN, Radmin VPN, Tailscale, ZeroTier), shared boss progression, party HUD, live 2D/3D World Map (`M`), and a redesigned 5-tab **`Multiplayer`** menu right on Bloodborne's Title Screen decoded from your own game files with authentic bell & menu SFX. Choosing `Play Offline` keeps solo play 100% untouched.
+- **Built-In Offline Chalice Glyphs (`215+` Verified)** — Enter famous PS4 Chalice Dungeon glyphs (`cummmfpk`, False Depth Uncanny/Lost weapons, top gems, Tier 3 runes, Blood Rocks, cut bosses) right at the Hunter's Dream altar 100% offline with zero internet or save editing — plus a searchable in-game catalog (`Insert`) with 1-click **`Send to Game`**.
+- **Authentic Native Launcher (Zero Bundled Game Assets)** — Fast, frameless C++20 launcher with 1-click SHA-256 updates, unified gothic hover tooltips, Mods, Online/Co-op hosting, and live Shader/Recipe Pre-Bake counter. On first run it decodes Bloodborne's own title art, official Victorian font (with full Cyrillic support), menu SFX, and ambient music (*Hunter's Dream* & *Omen*) straight from your local game files.
 - **Full-Game Shader Pre-Bake (`5,761` Shaders + `3,995` Recipes)** — Pre-compile all game shaders once in the launcher (~4 s on Linux!) or let the quiet background auto-baker finish while you play, with zero-stutter async compile fallback during combat.
 - **Runs Even on `2–4 GB VRAM` GPUs** — True split PC VRAM (`DEVICE_LOCAL`), Vulkan memory priority pinning, bounded UI-upscale cache, live **`Texture Quality`** (saving up to ~1 GB VRAM on the fly), and `16:10` / `1366×768` support make Bloodborne smooth all the way from `GTX 1050 2 GB` up to `RTX 4090`.
 - **Silky-Smooth Frame Pacing & `1000+ Hz` Mouse Camera** — Overhauled multi-core L3/P+E CPU scheduling, dual-stage frame/present pacing (`~0.13–0.49 ms` jitter), **NVIDIA Reflex** low latency, and event-driven mouse input remove camera stutter at 60–300+ FPS (with automatic slow-motion protection below FPS caps).
@@ -66,10 +68,10 @@ BloodBorne/
 
 ## 🆕 Recent Highlights
 
+- **Native Bloodborne `Multiplayer` Menu & Seamless Co-op (`v1.2.7`)** — Built-in Windows ↔ Linux Seamless Co-op server + redesigned 5-tab Bloodborne Grimoire **`Multiplayer`** screen right on the Title Screen (`New Game` → **`Multiplayer`** → `System` → `Exit Game`), complete with native slide/fade animations, authentic menu & bell SFX with stone-chamber reverb, full mouse/clipboard support, clean `Play Offline` isolation, and `Back`/`Esc` return from the pre-hunt screen.
+- **Built-In Offline Chalice Glyphs (`215+` Curated + In-Game `Insert` Catalog)** — Use PS4 community glyphs (`cummmfpk`, False Depth weapons, Blood Rocks, top gems, runes) 100% offline with zero accounts or save editing, plus deterministic custom 8-char glyph generation.
 - **Live `Cloth Physics` (`Default` / `Native Smooth` / `Enhanced XPBD`)** — Switch cloth simulation live in `System -> Display` for ultra-smooth coats, capes, and belts at any frame rate (60–500 FPS) with zero jitter or stretched waist straps.
 - **DLSS & FSR 3.1 Frame Generation (`2×–4×`) + NVIDIA Reflex** — Hardware DLSS Frame Generation on RTX 40/50 and universal FSR 3.1 `2×/3×/4×` Frame Generation on any Vulkan 1.3 GPU, paired with Reflex low-latency pacing.
-- **Low-VRAM (`2–4 GB`) & Windows Stability Overhaul** — Dedicated VRAM priority & budget management, bounded UI-upscale cache, Windows DXGI flip-queue stall fix, `16:10` / `1366×768` resolution fixes, and instant VRAM release when toggling effects off.
-- **C++20 Engine Audit, Blood & Lighting Polish** — Full static audit across all `2,940` decompiled graphics functions, fixed persistent character/clothing blood mipmaps, refined `SSGI` with a smooth À-Trous denoiser (off by default), updated default PC controls (`V`/`R`/`Q`), and persistent `Insert` overlay layout.
 
 *(See [Releases](https://github.com/lapothecary/bloodborne-pc-vulkan/releases) for clean per-version changelogs.)*
 
@@ -146,7 +148,9 @@ BB_GX_MODULES="01,02,03,04,07" ./play.sh # Enable only selected C++20 graphics m
 3. Запустите **`Bloodborne.exe`** / **`Launcher.exe`** (Windows) или **`./play.sh`** / **`./launcher.sh`** (Linux).
 
 ### Что делает этот порт удобным для игры
-- **Аутентичный нативный лаунчер** — быстрый C++20 лаунчер с автообновлением в 1 клик, едиными готическими подсказками, модами, онлайном и предкомпиляцией шейдеров. Не хранит защищённых файлов Sony: при первом запуске сам декодирует прямо из вашей папки игры родной арт, официальный шрифт Bloodborne (с кириллицей), звуки меню и музыку *Hunter's Dream* / *Omen*.
+- **Встроенный Seamless Co-op и нативное меню `Мультиплеер` прямо на главном экране** — бесшовный кооператив Windows ↔ Linux с локальным/LAN-сервером в 1 клик (LAN, Radmin VPN, Tailscale, ZeroTier), общей прогрессией боссов, живой 2D/3D картой мира (`M`) и полностью переработанным 5-вкладочным меню **`Мультиплеер`** прямо в корне главного меню Bloodborne (с аутентичной графикой, плавными переходами и звуками колоколов/меню из ваших файлов игры). В режиме `Play Offline` кооп полностью скрыт.
+- **Оффлайн-глифы Чаш (`215+` проверенных)** — вводите знаменитые PS4-глифы (`cummmfpk`, False Depth оружие, лучшие самоцветы, руны, Кровавые камни) на алтаре Сна Охотника полностью оффлайн без интернета и редактирования сохранений, плюс встроенный каталог с поиском (`Insert` → **Отправить в игру**).
+- **Аутентичный нативный лаунчер** — быстрый C++20 лаунчер с автообновлением в 1 клик, едиными готическими подсказками, модами, кооп-сервером и предкомпиляцией шейдеров. Не хранит защищённых файлов Sony: при первом запуске сам декодирует прямо из вашей папки игры родной арт, официальный шрифт Bloodborne (с кириллицей), звуки меню и музыку *Hunter's Dream* / *Omen*.
 - **Работает даже на картах с `2–4 ГБ VRAM`** — раздельный ПК-VRAM с приоритетами памяти, ограниченный кэш UI-апскейлера, живое переключение **`Texture Quality`** (экономия до ~1 ГБ VRAM на лету) и поддержка `16:10` / `1366×768` (проверено от `GTX 1050 2 GB` до `RTX 4090`).
 - **Полный пре-бейк (`5,761` шейдер + `3,995` рецептов)** — один раз прогоняется в лаунчере (~4 сек на Linux) или тихо в фоне во время игры, убирая статтеры компиляции шейдеров.
 - **Плавная камера, фреймпейсинг и новая физика ткани на 60–500 FPS** — событийный опрос мыши `1000+ Гц`, **NVIDIA Reflex**, планировщик под многоядерные AMD и Intel `P+E` (`~0.2–0.5 мс` джиттер), режим плавной камеры **`Balanced`** (`F4`), настройка **`Cloth Physics`** (`Default` / `Native Smooth` / **`Enhanced XPBD`**) прямо в `System -> Display` и плавные лестницы.

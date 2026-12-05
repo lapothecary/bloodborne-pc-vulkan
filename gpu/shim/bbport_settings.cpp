@@ -688,6 +688,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         if (value == "live" || value == "lit" || value == "2") v.map_3d = Map3dLive;
         else if (value == "prerendered" || value == "solid" || value == "1" || value == "on") v.map_3d = Map3dPrerendered;
         else v.map_3d = Map3dOff;
+    } else if (key == "ui_sfx") {
+        v.ui_sfx = value != "0" && value != "false" && value != "off";
     } else {
         for (int p = 0; p < PadActionCount; ++p) {
             if (key == kPadDefs[p].ini_key) {
@@ -1582,6 +1584,7 @@ void Save() {
     put("free_camera", flag(v.free_camera.load()));
     put("map_fog", flag(v.map_fog.load()));
     put("map_3d", v.map_3d.load() == Map3dLive ? "live" : (v.map_3d.load() == Map3dPrerendered ? "prerendered" : "off"));
+    put("ui_sfx", flag(v.ui_sfx.load()));
     put("mouse_look", flag(v.mouse_look));
     put("mouse_invert_y", flag(v.mouse_invert_y));
     put("mouse_sensitivity", fixed(v.mouse_sensitivity, 2));

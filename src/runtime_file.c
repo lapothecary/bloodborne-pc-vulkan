@@ -535,9 +535,9 @@ static void pack_matrix15(uint8_t out[5],int tx,int ty) {
     out[4]=(uint8_t)v;
 }
 int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out_buf,size_t *out_size);
-/* Appends a 6th row slot (`Item_5_0`) to `Top.CommandList` in `title*.gfx` so all 6 Title Menu
- * items (`Continue`, `Load Game`, `New Game`, `System`, `Log In` / `Information`, `Exit Game`)
- * render simultaneously without scrolling. */
+/* Appends 6th & 7th row slots (`Item_5_0`, `Item_6_0`) to `Top.CommandList` in `title*.gfx` so all
+ * 7 online Title Menu items (`Continue`, `Load Game`, `New Game`, `Multiplayer`, `System`,
+ * `Log In` / `Information`, `Exit Game`) render simultaneously without scrolling. */
 static int fix_title_layout(const uint8_t *src,size_t size,uint8_t **out_buf,size_t *out_size) {
     if (size<16 || memcmp(src,"GFX",3)) return 0;
     const size_t rect=(5+4*(src[8]>>3)+7)/8, first=8+rect+4;
@@ -565,7 +565,7 @@ static int fix_title_layout(const uint8_t *src,size_t size,uint8_t **out_buf,siz
             if (c!=26 && c!=70) continue;
             const char *name=swf_place_name(src+inner,c,ilen);
             if (!name) continue;
-            if (!strcmp(name,"Item_5_0")) return 0;
+            if (!strcmp(name,"Item_5_0") || !strcmp(name,"Item_6_0")) return 0;
             if (!strncmp(name,"Item_",5) && name[5]>='0' && name[5]<='4' && !strcmp(name+6,"_0")) {
                 const int idx=name[5]-'0';
                 if (c!=26 || ilen<6 || (src[inner]&0x06)!=0x06) return 0;
@@ -580,22 +580,35 @@ static int fix_title_layout(const uint8_t *src,size_t size,uint8_t **out_buf,siz
         for (int i=0;i<5;++i) if (!found[i] || !depth[i]) return 0;
         const int step_y=ty[4]-ty[3];
         const int ty5=ty[4]+step_y;
+        const int ty6=ty[4]+2*step_y;
         if (tx[4]!=tx[3] || step_y<=0 || depth[3]<=depth[4]) return 0;
-        if (tx[4]<-16384 || tx[4]>16383 || ty5<-16384 || ty5>16383) return 0;
+        if (tx[4]<-16384 || tx[4]>16383 || ty6<-16384 || ty6>16383) return 0;
         const unsigned depth_step=depth[3]-depth[4];
-        uint8_t item5[25]={
+        const unsigned depth_shift=2*depth_step;
+        const unsigned depth5=depth[4]+depth_step;
+        uint8_t item6[25]={
             0xbf, 0x06, 19, 0, 0, 0,
             0x26,
             (uint8_t)(depth[4]&0xff), (uint8_t)(depth[4]>>8),
             (uint8_t)(item_cid&0xff), (uint8_t)(item_cid>>8),
             0, 0, 0, 0, 0,
+            'I','t','e','m','_','6','_','0',0
+        };
+        uint8_t item5[25]={
+            0xbf, 0x06, 19, 0, 0, 0,
+            0x26,
+            (uint8_t)(depth5&0xff), (uint8_t)(depth5>>8),
+            (uint8_t)(item_cid&0xff), (uint8_t)(item_cid>>8),
+            0, 0, 0, 0, 0,
             'I','t','e','m','_','5','_','0',0
         };
+        pack_matrix15(item6+11,tx[4],ty6);
         pack_matrix15(item5+11,tx[4],ty5);
 
         const size_t orig_hdr=body-at;
-        const size_t new_sprite_len=len+sizeof(item5);
-        const size_t new_total=size-orig_hdr+6+sizeof(item5);
+        const size_t added_bytes=sizeof(item6)+sizeof(item5);
+        const size_t new_sprite_len=len+added_bytes;
+        const size_t new_total=size-orig_hdr+6+added_bytes;
         uint8_t *dst=malloc(new_total);
         if (!dst) return 0;
         size_t wp=0;
@@ -606,6 +619,7 @@ static int fix_title_layout(const uint8_t *src,size_t size,uint8_t **out_buf,siz
         dst[wp++]=(uint8_t)((new_sprite_len>>16)&0xff);
         dst[wp++]=(uint8_t)((new_sprite_len>>24)&0xff);
         memcpy(dst+wp,src+body,4); wp+=4;
+        memcpy(dst+wp,item6,sizeof(item6)); wp+=sizeof(item6);
         memcpy(dst+wp,item5,sizeof(item5)); wp+=sizeof(item5);
         const size_t existing_start=wp;
         const size_t existing_len=len-4;
@@ -614,8 +628,8 @@ static int fix_title_layout(const uint8_t *src,size_t size,uint8_t **out_buf,siz
             uint8_t *d=swf_depth(dst,c,inner,ilen);
             if (!d) continue;
             const unsigned v=(unsigned)d[0] | ((unsigned)d[1]<<8);
-            if (v+depth_step>0xffffu) { free(dst); return 0; }
-            const unsigned nv=v+depth_step;
+            if (v+depth_shift>0xffffu) { free(dst); return 0; }
+            const unsigned nv=v+depth_shift;
             d[0]=(uint8_t)(nv&0xff);
             d[1]=(uint8_t)(nv>>8);
         }
@@ -675,7 +689,7 @@ static int menu_layout_file(const char *guest,int host) {
     } else {
         static int told_title;
         if (!__atomic_exchange_n(&told_title,1,__ATOMIC_RELAXED))
-            printf("Runtime: %s: added 6th CommandList row slot (Exit Game)\n",guest);
+            printf("Runtime: %s: expanded CommandList to 7 row slots (Multiplayer + Exit Game)\n",guest);
     }
     return fixed;
 }

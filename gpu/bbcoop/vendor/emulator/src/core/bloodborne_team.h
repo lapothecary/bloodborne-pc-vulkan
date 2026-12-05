@@ -56,11 +56,11 @@ std::vector<std::pair<std::string, std::string>> TeamLoadMembers(const bbcoop::L
 
 class TeamGate {
 public:
-    enum class Step { Load, Hold };
+    enum class Step { Load, Hold, Cancel };
     // The team screen's buttons (bbport_overlay.cpp): the leader's Start (a member's is its
-    // Ready), or, in no team, this save plays alone. Ready is the screen's own (Kaniel
-    // 2026-10-20: no Ready to press): Decision::ready.
-    enum class Choice { Ready, Start, Alone };
+    // Ready), or, in no team, this save plays alone, or Cancel back to the Title Menu. Ready is
+    // the screen's own (Kaniel 2026-10-20: no Ready to press): Decision::ready.
+    enum class Choice { Ready, Start, Alone, Cancel };
     // A member's Ready not answered by the lobby is said again after this long.
     static constexpr s64 ReadyAgainMs = 3000;
     struct Decision {
@@ -105,6 +105,7 @@ private:
     std::optional<s64> ready_said; // when this load's Ready went
     u32 slot = 0;
     bool alone = false;
+    bool cancelled = false;
 };
 
 // Kaniel 2026-10-16: the team menu in game (the team screen over the game, from the System menu:

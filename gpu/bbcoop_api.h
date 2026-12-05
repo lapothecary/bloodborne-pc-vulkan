@@ -533,8 +533,8 @@ typedef struct bbcoop_team_load {
 /* The vote as the overlay shows it: 1 while some of those watching want to skip. */
 
 /* Its buttons: the leader's start (a member is ready by itself, Kaniel 2026-10-20), or, in no
- * team, this save plays alone. */
-enum { BBCOOP_TEAM_GO_START = 1, BBCOOP_TEAM_GO_ALONE = 2 };
+ * team, this save plays alone, or cancel back to the Title Menu. */
+enum { BBCOOP_TEAM_GO_START = 1, BBCOOP_TEAM_GO_ALONE = 2, BBCOOP_TEAM_GO_CANCEL = 3 };
 
 
 /* Kaniel 2026-10-25: team duels (the co-op code's bloodborne_duel.h). The team screen proposes one

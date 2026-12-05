@@ -458,7 +458,14 @@ else()
     endif()
     set(BB_GX_ENGINE_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/../dantelion_gx/build/libbb_gx_engine_native.a")
 endif()
-target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
+file(GLOB BB_ATRAC9_SOURCES CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
+add_library(bbatrac9 STATIC ${BB_ATRAC9_SOURCES})
+target_include_directories(bbatrac9 PUBLIC ../third_party/LibAtrac9/C/src)
+target_compile_options(bbatrac9 PRIVATE -w)
+if (NOT WIN32)
+    target_compile_options(bbatrac9 PRIVATE -fvisibility=hidden)
+endif()
+target_link_libraries(bbgpu PRIVATE bbatrac9 ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
     PkgConfig::SPIRV_TOOLS
     "${BB_GX_ENGINE_ARCHIVE}")
 target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum
@@ -472,9 +479,6 @@ endif()
 # into 40-bit fields: no high-entropy address randomization.
 if (WIN32)
     file(GLOB BB_RUNTIME_SOURCES CONFIGURE_DEPENDS ../src/runtime*.c)
-    file(GLOB BB_ATRAC9_SOURCES CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
-    add_library(bbatrac9 STATIC ${BB_ATRAC9_SOURCES})
-    target_compile_options(bbatrac9 PRIVATE -w)
     add_executable(bb-probe ../src/probe.c ../src/vulkan_smoke.c ${BB_RUNTIME_SOURCES}
         platform/win32/bb-probe.rc)
     set_target_properties(bb-probe PROPERTIES OUTPUT_NAME "Bloodborne" C_STANDARD 11 C_EXTENSIONS ON

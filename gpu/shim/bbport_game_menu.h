@@ -43,4 +43,12 @@ void NotifyWheelCapture(int dir);
 
 /// True while a scrollable custom options page (Controls/Display/Effects) is active with no popup open.
 bool DirectWheelScrollActive();
+
+/// Live in-game System -> Environment -> Sound Effects slider value (0..10), read directly from
+/// CSOptionsData in guest RAM with fallback to BbSettings::Get().se_volume.
+int LiveSeVolume();
+
+/// True when the player chose "Play Offline" on Bloodborne's startup prompt (guest byte
+/// image_base + 0x558037e == 1, verified at 0x1b38875 & 0x1b4a9c5).
+bool IsOfflineMode();
 } // namespace BbGameMenu

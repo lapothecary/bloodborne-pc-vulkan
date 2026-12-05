@@ -478,6 +478,7 @@ struct Values {
     std::atomic<bool> free_camera{false};
     std::atomic<bool> map_fog{true};
     std::atomic<int> map_3d{Map3dOff};
+    std::atomic<bool> ui_sfx{true};             ///< Authentic Bloodborne FSB menu & co-op bell SFX
 
     /// Startup settings for the explicit BB_RENDER_RES compatibility patch only.
     int startup_preset = NativeAA;

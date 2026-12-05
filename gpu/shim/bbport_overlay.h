@@ -42,6 +42,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
 /// The menu or the text dialog is open: the game's input is held neutral.
 bool CapturesInput();
 
+/// True while CapturesInput() is true OR during the brief post-close key/click release shield
+/// (prevents Enter/Esc/LMB/RMB used to close F2/M/Insert from leaking into Title/Pause menus).
+bool InputSuppressed();
+
 /// The settings menu is open: the window shows the system cursor over it.
 bool MenuOpen();
 

@@ -599,6 +599,10 @@ extern "C" int bbcoop_lobby_view(bbcoop_lobby* lobby) {
     if (!Coop::TeamModeOn()) {
         return 0;
     }
+    lobby->menu = Coop::TeamMenuOpen() ? 1 : 0;
+    bool in_hunt = false;
+    lobby->playing = Coop::TeamPlaying(&in_hunt) ? 1 : 0;
+    lobby->in_hunt = in_hunt ? 1 : 0;
     // Refused (another release): the screen says why instead of "reaching", also over a lobby the
     // game's sign-in got before its build was known (the build check on join refuses the hello
     // that names it; nothing of that lobby works then).
@@ -613,10 +617,6 @@ extern "C" int bbcoop_lobby_view(bbcoop_lobby* lobby) {
     const std::string me = Coop::TeamLobbyMember();
     CopyName(lobby->me, sizeof(lobby->me), me);
     lobby->signed_in = 1;
-    lobby->menu = Coop::TeamMenuOpen() ? 1 : 0;
-    bool in_hunt = false;
-    lobby->playing = Coop::TeamPlaying(&in_hunt) ? 1 : 0;
-    lobby->in_hunt = in_hunt ? 1 : 0;
     // Another installation than the others' links; the screen says so (Kaniel 2026-10-25). Before
     // it, a game not signed in to the game's own server (Discord audit A1: its teammates never
     // see it).
@@ -769,7 +769,8 @@ extern "C" int bbcoop_lobby_view(bbcoop_lobby* lobby) {
 }
 
 static_assert(BBCOOP_TEAM_GO_START == int(Core::Bloodborne::TeamGate::Choice::Start) &&
-              BBCOOP_TEAM_GO_ALONE == int(Core::Bloodborne::TeamGate::Choice::Alone));
+              BBCOOP_TEAM_GO_ALONE == int(Core::Bloodborne::TeamGate::Choice::Alone) &&
+              BBCOOP_TEAM_GO_CANCEL == int(Core::Bloodborne::TeamGate::Choice::Cancel));
 
 extern "C" int bbcoop_team_screen(void) {
     return Core::Bloodborne::Coop::TeamScreenUp() ? 1 : 0;

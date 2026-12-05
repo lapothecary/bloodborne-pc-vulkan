@@ -3252,6 +3252,11 @@ constexpr u64 TitleLoadSlotOffset = 0x1490; // GameMan's (GlobalState's) save sl
 // The title's result (docs/native-netcode/title-menu.md): 1 when the save starts at the game's
 // beginning (state 5, the first-time start: a new character), 2 for any other load.
 constexpr u64 TitleResultOffset = 0x05580334;
+// u8: 1 when the player chose "Play Offline" (0x61f9f), 0 when "Play Online" (0x61f9e); verified
+// at 0x1b38875 and 0x1b4a9c5.
+constexpr u64 TitleOfflineModeOffset = 0x0558037E;
+// u8: set to 1 by TitleStep State 5 (0x195b449) & State 6 (0x195b4a9) when starting a save load.
+constexpr u64 TitleLoadStartedFlagOffset = 0x05562880;
 
 // Phase 4 (docs/SERVER_COOP_PLAN.md): one game runs each occupied map's enemies, the one shadNet
 // names (bbcoop::EnemyOwners: the session's host while it is there, else the member there first,

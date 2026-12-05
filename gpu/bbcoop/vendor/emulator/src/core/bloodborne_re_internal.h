@@ -975,11 +975,10 @@ bool TickTeamJoin(bool ready);
 void ReceiveSeamlessPlacement(const SummonPlacementDescriptor& placement);
 // At the game's start: signs in to the server's lobby once the game has its online id.
 void StartTeamLobby();
-// The title loads the save in `slot` (TitleStep's load state, the game thread): true holds the load
-// a frame more (waiting for the team's Start); false lets it go, the team's party set if any.
-// `fresh`: the game starts that character at the beginning (a new one: Kaniel 2026-10-16, its
-// team's world is a new one unless the leader picks another).
-bool HoldTitleLoadForTeam(u32 slot, bool fresh = false);
+// The title loads the save in `slot` (TitleStep's load state, the game thread): Hold waits a frame
+// more (pre-hunt team screen), Load lets it go (party set if any), Cancel returns to Title Menu.
+enum class TitleHoldAction { Load, Hold, Cancel };
+TitleHoldAction HoldTitleLoadForTeam(u32 slot, bool fresh = false);
 // A save file opened (NoteSaveFileOpened): the game's character name is the save's soon after.
 void NoteSaveOpenedForName();
 // The title menu is up again: the next load asks the team again.

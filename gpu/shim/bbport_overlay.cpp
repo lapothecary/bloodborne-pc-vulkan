@@ -46,9 +46,11 @@ void StartSfxFireDump(u32 duration_ms = 5000u) noexcept;
 #include "bbport_settings.h"
 #include "bbport_system_info.h"
 #include "bbport_toggles.h"
+#include "bbport_ui_sfx.h"
 #include "render/cpu2_opt.h"
 #include "render/native_cmd_stream.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
 #include "vulkan/instance.h"
 #include "vulkan/low_latency.h"
@@ -272,6 +274,7 @@ void SetOpen(bool value) {
     if (menu_open.exchange(value) == value) {
         return;
     }
+    BbUiSfx::Play(value ? BbUiSfx::Sound::MenuOpen : BbUiSfx::Sound::MenuClose);
     // The system cursor shows over the menu (window.cpp); ImGui learns where it is now, not at
     // the next motion: mouse motion is not passed on while the menu is closed.
     if (value) {
@@ -917,9 +920,12 @@ void Menu() {
 
     const bool select_chalice = chalice_tab_select_once.exchange(false, std::memory_order_relaxed);
     bool settings_tab_active = false;
+    static int last_active_tab = -1;
+    int cur_active_tab = -1;
     if (ImGui::BeginTabBar("##bbport_main_tabs")) {
         if (ImGui::BeginTabItem(BbSettings::MenuText("Settings###tab_settings",
                                                      "Настройки###tab_settings"))) {
+            cur_active_tab = 0;
             settings_tab_active = true;
             ToyPadSection();
 
@@ -1787,6 +1793,13 @@ void Menu() {
                          BbSettings::AudioModeCount)) {
             Store(s.audio_mode, am, true);
         }
+        bool ui_sfx = s.ui_sfx.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(BbSettings::MenuText("Menu & Co-op UI Sounds", "Звуки меню и коопа"), &ui_sfx)) {
+            Store(s.ui_sfx, ui_sfx, true);
+            if (ui_sfx) {
+                BbUiSfx::Play(BbUiSfx::Sound::Select);
+            }
+        }
         Hint(BbSettings::MenuText(
             "Stereo: clean full-loudness 7.1->2.0 fold. Headphones (7.1 HRTF): built-in 48 kHz "
             "binaural 3D surround for any headphones/IEMs on Linux & Windows (switches live, zero "
@@ -2459,15 +2472,23 @@ void Menu() {
         if (ImGui::BeginTabItem(BbSettings::MenuText("Chalice Glyphs###tab_chalice",
                                                      "Глифы Чаш###tab_chalice"),
                                 nullptr, chalice_flags)) {
+            cur_active_tab = 1;
             DrawChaliceGlyphsTab();
             ImGui::EndTabItem();
         }
         if (bbcoop_active() &&
             ImGui::BeginTabItem(BbSettings::MenuText("Co-op HUD###tab_coop", "Co-op HUD###tab_coop"))) {
+            cur_active_tab = 2;
             BbCoopHud::DrawSettingsSection(dirty);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
+    }
+    if (cur_active_tab >= 0 && last_active_tab >= 0 && cur_active_tab != last_active_tab) {
+        BbUiSfx::Play(BbUiSfx::Sound::TabSwitch);
+    }
+    if (cur_active_tab >= 0) {
+        last_active_tab = cur_active_tab;
     }
     if (settings_tab_active) {
         if (restore_scroll_frames > 0) {
@@ -5621,24 +5642,36 @@ void TextPrompt() {
         title = prompt_title;
         text = prompt_text;
     }
+    const bool is_glyph_prompt =
+        title.find("Glyph") != std::string::npos || title.find("glyph") != std::string::npos ||
+        title.find("\xD0\xB3\xD0\xBB\xD0\xB8\xD1\x84") != std::string::npos ||
+        title.find("\xD0\x93\xD0\xBB\xD0\xB8\xD1\x84") != std::string::npos;
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
                                    viewport->WorkPos.y + viewport->WorkSize.y * 0.5f),
                             ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.9f);
+    ImGui::SetNextWindowBgAlpha(0.95f);
     ImGui::Begin("##textprompt", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
+    // Always stay strictly above fullscreen co-op / team lobby windows.
+    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
     ImGui::TextUnformatted(title.c_str());
     ImGui::Separator();
     ImGui::SetWindowFontScale(1.35f);
     ImGui::TextColored(ImVec4(0.96f, 0.84f, 0.52f, 1.0f), "%s_", text.c_str());
     ImGui::SetWindowFontScale(1.0f);
     ImGui::Separator();
-    ImGui::TextUnformatted(BbSettings::MenuText(
-        "Type or Ctrl+V  |  Enter = OK  |  Esc = Cancel  |  Insert = Glyph Catalog  (Pad: A / B / L3+R3)",
-        "Ввод или Ctrl+V  |  Enter = OK  |  Esc = Отмена  |  Insert = Каталог глифов  (Геймпад: Крест / Круг / L3+R3)"));
+    if (is_glyph_prompt) {
+        ImGui::TextUnformatted(BbSettings::MenuText(
+            "Type or Ctrl+V  |  Enter = OK  |  Esc / RMB = Cancel  |  Insert = Glyph Catalog  (Pad: A / B / L3+R3)",
+            "Ввод или Ctrl+V  |  Enter = OK  |  Esc / ПКМ = Отмена  |  Insert = Каталог глифов  (Геймпад: Крест / Круг / L3+R3)"));
+    } else {
+        ImGui::TextUnformatted(BbSettings::MenuText(
+            "Type or Ctrl+V  |  Enter = OK  |  Esc / RMB = Cancel  (Pad: Cross = OK / Circle = Cancel)",
+            "Ввод или Ctrl+V  |  Enter = OK  |  Esc / ПКМ = Отмена  (Геймпад: Крест = OK / Круг = Отмена)"));
+    }
     ImGui::End();
 }
 
@@ -5720,6 +5753,23 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
     io.BackendPlatformName = "bbport";
 
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    pio.Platform_GetClipboardTextFn = [](ImGuiContext*) -> const char* {
+        static std::string clip_cache;
+        if (char* text = SDL_GetClipboardText()) {
+            clip_cache = text;
+            SDL_free(text);
+        } else {
+            clip_cache.clear();
+        }
+        return clip_cache.c_str();
+    };
+    pio.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+        if (text) {
+            SDL_SetClipboardText(text);
+        }
+    };
+
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 6.0f;
@@ -5764,6 +5814,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         ImGui::DestroyContext();
         return;
     }
+    BbUiSfx::Init();
     BbCoopHud::Init(instance, sans_font, bb_font_ttf, int(bb_font_ttf_end - bb_font_ttf));
     initialized = true;
     std::printf("Overlay: menu ready (Insert or L3+R3)\n");
@@ -5787,16 +5838,26 @@ void SetSwapchainFormat(vk::Format format) {
 }
 
 void UpdateTextInput(SDL_Window* window) {
+    static bool was_any_ui = false;
     const bool any_ui = menu_open.load(std::memory_order_relaxed) || BbCoopHud::TakesEvents();
     if (!any_ui) {
+        was_any_ui = false;
         if (SDL_TextInputActive(window)) {
             SDL_StopTextInput(window);
         }
         return;
     }
+    const bool just_opened = !was_any_ui;
+    was_any_ui = true;
     bool want = false;
     {
         std::scoped_lock lock{imgui_mutex};
+        if (initialized && just_opened && window) {
+            float mx = 0.0f, my = 0.0f;
+            SDL_GetMouseState(&mx, &my);
+            const float density = PixelDensity(SDL_GetWindowID(window));
+            ImGui::GetIO().AddMousePosEvent(mx * density, my * density);
+        }
         want = initialized && any_ui && ImGui::GetIO().WantTextInput;
     }
     if (want != SDL_TextInputActive(window)) {
@@ -5999,6 +6060,7 @@ bool HandleEvent(const SDL_Event& event) {
     }
     ImGuiIO& io = ImGui::GetIO();
     const bool is_open = menu_open;
+    const bool prompt_on = prompt_active.load(std::memory_order_relaxed);
     const bool takes_events = is_open || BbCoopHud::TakesEvents();
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
@@ -6012,13 +6074,19 @@ bool HandleEvent(const SDL_Event& event) {
             SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
             return true;
         }
-        if (down && !event.key.repeat && !prompt_active.load(std::memory_order_relaxed) &&
+        // While the modal text prompt (Team Code / Invite Name / Chalice Glyph) is active and the
+        // Insert menu is closed, forward all key events directly to WindowSDL's text_active handler
+        // so Escape, Enter, Backspace, and Ctrl+V work immediately even over the F2 co-op lobby.
+        if (prompt_on && !is_open) {
+            return false;
+        }
+        if (down && !event.key.repeat && !prompt_on &&
             !BbCoopHud::TakesEvents() && TryHandleDebugHotkeys(event)) {
             return true;
         }
         if (down && BbCoopHud::HandleKeyDown(
                         event.key.key, event.key.repeat, takes_events,
-                        prompt_active.load(std::memory_order_relaxed),
+                        prompt_on,
                         []() -> bool {
                             SetOpen(false);
                             return true;
@@ -6055,6 +6123,9 @@ bool HandleEvent(const SDL_Event& event) {
             SetOpen(!is_open);
             return true;
         }
+        if (prompt_on && !is_open) {
+            return false;
+        }
         if (!takes_events) {
             if (const ImGuiKey key = KeyFromGamepad(button); !down && key != ImGuiKey_None) {
                 io.AddKeyEvent(key, false);
@@ -6067,8 +6138,11 @@ bool HandleEvent(const SDL_Event& event) {
         return true;
     }
     case SDL_EVENT_TEXT_INPUT: {
-        // Typed characters (Ctrl+click on a slider, a text field): key events alone erase but
-        // do not type. SDL sends them while text input is on (UpdateTextInput).
+        // Typed characters: when the modal text prompt is active (and Insert menu is closed),
+        // let WindowSDL's text_active handler receive them directly instead of ImGui.
+        if (prompt_on && !is_open) {
+            return false;
+        }
         if (!takes_events) {
             return false;
         }
@@ -6085,6 +6159,9 @@ bool HandleEvent(const SDL_Event& event) {
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
+        if (prompt_on && !is_open) {
+            return false;
+        }
         const int button = event.button.button == SDL_BUTTON_LEFT    ? 0
                            : event.button.button == SDL_BUTTON_RIGHT  ? 1
                            : event.button.button == SDL_BUTTON_MIDDLE ? 2
@@ -6105,6 +6182,8 @@ bool HandleEvent(const SDL_Event& event) {
             return true;
         }
         if (button >= 0) {
+            const float density = PixelDensity(event.button.windowID);
+            io.AddMousePosEvent(event.button.x * density, event.button.y * density);
             io.AddMouseButtonEvent(button, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
         }
         return true;
@@ -6167,6 +6246,46 @@ bool MenuOpen() {
 bool CapturesInput() {
     // The text dialog too: keys typed into it (Backspace is the touchpad) stay out of the game.
     return menu_open || prompt_active || BbCoopHud::TakesEvents();
+}
+
+bool InputSuppressed() {
+    static std::atomic<bool> was_capturing{false};
+    static std::atomic<long long> min_until_ms{0};
+    static std::atomic<long long> max_until_ms{0};
+
+    const bool now_cap = CapturesInput();
+    const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+    if (now_cap) {
+        was_capturing.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    if (was_capturing.exchange(false, std::memory_order_acq_rel)) {
+        min_until_ms.store(now_ms + 220, std::memory_order_relaxed);
+        max_until_ms.store(now_ms + 900, std::memory_order_relaxed);
+        return true;
+    }
+    if (now_ms < min_until_ms.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    if (now_ms < max_until_ms.load(std::memory_order_relaxed)) {
+        int num_keys = 0;
+        const bool* keys = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(&num_keys) : nullptr;
+        const bool key_held =
+            keys &&
+            ((int(SDL_SCANCODE_RETURN) < num_keys && keys[SDL_SCANCODE_RETURN]) ||
+             (int(SDL_SCANCODE_KP_ENTER) < num_keys && keys[SDL_SCANCODE_KP_ENTER]) ||
+             (int(SDL_SCANCODE_SPACE) < num_keys && keys[SDL_SCANCODE_SPACE]) ||
+             (int(SDL_SCANCODE_ESCAPE) < num_keys && keys[SDL_SCANCODE_ESCAPE]));
+        const SDL_MouseButtonFlags mb = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(nullptr, nullptr) : 0;
+        const bool mouse_held = (mb & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK)) != 0;
+        if (key_held || mouse_held) {
+            return true;
+        }
+        max_until_ms.store(0, std::memory_order_relaxed);
+    }
+    return false;
 }
 
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, vk::Rect2D game) {

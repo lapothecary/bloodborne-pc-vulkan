@@ -1657,9 +1657,9 @@ void NoteSaveOpenedForName() {
     save_opened_ms.store(SteadyMilliseconds());
 }
 
-bool HoldTitleLoadForTeam(u32 slot, bool fresh) {
+TitleHoldAction HoldTitleLoadForTeam(u32 slot, bool fresh) {
     if (!team_switch) {
-        return false;
+        return TitleHoldAction::Load;
     }
     TeamGate::Decision decision;
     std::string me;
@@ -1716,8 +1716,15 @@ bool HoldTitleLoadForTeam(u32 slot, bool fresh) {
                 lobby_outbox.push_back(std::move(envelope));
             }
         }
+        if (decision.step == TeamGate::Step::Cancel) {
+            team_gate.Reset();
+            team_world_default_sent = false;
+            lobby_hello_due = true;
+            LOG_INFO(Debug, "Co-op team lobby: pre-hunt load cancelled; returning to Title Menu");
+            return TitleHoldAction::Cancel;
+        }
         if (decision.step == TeamGate::Step::Hold) {
-            return true;
+            return TitleHoldAction::Hold;
         }
         if (decision.start && team_party != decision.start->party()) {
             // The team's party from its Start: the party's hello goes now, and the load waits
@@ -1746,7 +1753,7 @@ bool HoldTitleLoadForTeam(u32 slot, bool fresh) {
         }
     }
     if (hold_for_world) {
-        return true;
+        return TitleHoldAction::Hold;
     }
     {
         std::scoped_lock lock{team_mutex};
@@ -1789,7 +1796,7 @@ bool HoldTitleLoadForTeam(u32 slot, bool fresh) {
         }
         LOG_INFO(Debug, "Co-op team lobby: the save plays alone");
     }
-    return false;
+    return TitleHoldAction::Load;
 }
 
 TeamLoad::View TeamLoadView() {
@@ -2356,9 +2363,10 @@ void TeamChoose(TeamGate::Choice choice) {
     if (!team_gate.Holding() || lobby_playing) {
         return;
     }
-    static constexpr std::array<const char*, 3> Names{"ready", "start", "alone"};
+    static constexpr std::array<const char*, 4> Names{"ready", "start", "alone", "cancel"};
+    const size_t name_idx = static_cast<size_t>(choice);
     LOG_INFO(Debug, "Co-op team lobby: the team screen chose {}",
-             Names[static_cast<size_t>(choice)]);
+             name_idx < Names.size() ? Names[name_idx] : "unknown");
     for (bbcoop::TeamRequest& request : team_gate.Choose(choice, lobby_member)) {
         bbcoop::Envelope envelope;
         *envelope.mutable_team_request() = std::move(request);

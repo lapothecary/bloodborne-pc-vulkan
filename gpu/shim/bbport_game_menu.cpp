@@ -4,6 +4,7 @@
 #include "../bbcoop_api.h"
 #include "bbport_fast_load.h"
 #include "bbport_trade_menu.h"
+#include "coop_ui/bbport_grimoire_lobby.h"
 
 #include <new>
 #include <sys/mman.h>
@@ -27,6 +28,7 @@
 #include "bbport_menu_engine.h"
 #include "bbport_settings.h"
 #include "bbport_system_info.h"
+#include "bbport_ui_sfx.h"
 #include "cloth_exp/cloth_exp_registry.h"
 #include "vulkan/low_latency.h"
 #include "games/bloodborne_menu_pointer.h"
@@ -119,6 +121,8 @@ constexpr u32 TextName = 0xc8, TextHelp = 0xc9; // SP_menu text / SP_one-line he
 constexpr u32 ControlsItem = 110000;            // "Controls" in the System menu: Keybinds follow it
 constexpr u32 ScreenSoundItem = 110001;         // "Screen/Sound" in the System menu: Display/Effects follow it
 constexpr u32 TitleNewGameItem = 401303;        // "New Game" / "Новая игра" on the Title Screen
+constexpr u64 AddTitleMenuItem = 0x1b4c9a0;     // (menu, pair, factory_fn, arg): adds Continue/Load/NewGame/System
+constexpr u64 TitleSystemAddRet = 0x1b4a925;    // return address of AddTitleMenuItem for System in TitleMenuBuilder (0x1b4a3d0)
 constexpr u64 BindCommandList = 0x1bea820;      // (out_step, menu, cmd_list_mc): binds Title/Startup menu items
 constexpr u64 TitleMenuBindRet = 0x1b4adb8;     // return address of BindCommandList inside TitleMenuBuilder (0x1b4a3d0)
 
@@ -601,9 +605,9 @@ void DefineTexts() {
     exit_game_name = AddText("Exit Game", "Выйти из игры");
     exit_game_help = AddText("Exit Bloodborne and return to desktop.",
                              "Выйти из Bloodborne на рабочий стол.");
-    team_page_name = AddText("Co-op Team", "Кооператив");
-    team_page_help = AddText("Manage your co-op team, invite players, or join a hunt",
-                             "Управление отрядом, приглашения и поиск охоты");
+    team_page_name = AddText("Multiplayer", "Мультиплеер");
+    team_page_help = AddText("Form a hunting party, join friends by code, duel, or configure team rules",
+                             "Собрать отряд, войти по коду, дуэли и правила совместной охоты");
     team_row_name = AddText("Team screen", "Экран команды");
     team_row_help = AddText("The team screen is open over the game",
                             "Экран команды открыт поверх игры");
@@ -877,39 +881,71 @@ void* const factories[MaxPages] = {
     reinterpret_cast<void*>(&PageFactory<2>), reinterpret_cast<void*>(&PageFactory<3>),
     reinterpret_cast<void*>(&PageFactory<4>), reinterpret_cast<void*>(&PageFactory<5>)};
 
-// ---- Yharnam Together System -> Co-op Team & Map pages (shown only when bbcoop_active()) ----
-int coop_team_value = 0;
+long long NowSteadyMs();
+
+// ---- Yharnam Together Multiplayer & Map entries (shown only when bbcoop_active()) ----
+// Native FromSoftware MenuStep ABI (verified from eboot.bin 0x1c1bc10 SequenceStep::Tick & 0x53310a0):
+//   +0x00: vtable { DestroyAndFree, Dtor, DeletingDtor, Tick(self, ctx) -> StepResult }
+//   +0x08: intrusive atomic int32 refcount (decremented by caller; 1 -> 0 invokes vtable[0])
+// Returning 0 keeps the parent Title/System command list hidden (after its native slide-out);
+// returning 2 completes the step so Bloodborne natively slides & fades the parent menu back in.
+struct NativeMultiplayerStep {
+    const void* const* vtable;
+    std::atomic<std::int32_t> refs{1};
+    bool opened = false;
+    long long close_wait_start_ms = 0;
+    explicit NativeMultiplayerStep(const void* const* vt) : vtable(vt) {}
+};
+
+void PS4_SYSV_ABI NativeMultiplayerStepDestroy(void* self) {
+    delete static_cast<NativeMultiplayerStep*>(self);
+}
+void PS4_SYSV_ABI NativeMultiplayerStepDtor(void*) {}
+u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* /*ctx*/) {
+    auto* step = static_cast<NativeMultiplayerStep*>(self);
+    if (!step->opened) {
+        step->opened = true;
+        bbcoop_team_menu(2);
+        return 0; // Running
+    }
+    if (bbcoop_team_screen() != 0) {
+        step->close_wait_start_ms = 0;
+        return 0ULL; // Running while Grimoire is open
+    }
+    // Wait until the Grimoire slide-up + fade-out finishes before returning 2ULL so Bloodborne's
+    // parent Title/System menu slides back in cleanly *after* the Grimoire disappears (no 50/50
+    // visual overlap or flicker). Cap at 350 ms so a minimized window can never stall the step.
+    if (BbGrimoireLobby::IsAnimatingOut()) {
+        const long long now_ms = NowSteadyMs();
+        if (step->close_wait_start_ms == 0) {
+            step->close_wait_start_ms = now_ms;
+        }
+        if (now_ms - step->close_wait_start_ms < 350) {
+            return 0ULL;
+        }
+    }
+    return 2ULL; // Done -> Bloodborne natively slides & fades the parent menu back in
+}
+
+const void* const kNativeMultiplayerStepVtable[4] = {
+    reinterpret_cast<const void*>(&NativeMultiplayerStepDestroy),
+    reinterpret_cast<const void*>(&NativeMultiplayerStepDtor),
+    reinterpret_cast<const void*>(&NativeMultiplayerStepDestroy),
+    reinterpret_cast<const void*>(&NativeMultiplayerStepTick),
+};
+
+void* PS4_SYSV_ABI CoopTeamPageFactory(void* out, void* /*arg*/) {
+    // Note: CommandList::BuildStep (0x1be9380) invokes item factories both when selected AND when
+    // rebuilding the CommandList upon returning to the Title Menu. Keep the factory completely
+    // silent and side-effect free; NativeMultiplayerStepTick (which only runs when actually
+    // clicked) opens the screen so UpdateVisible() plays MenuOpen exactly once!
+    auto* step = new NativeMultiplayerStep(kNativeMultiplayerStepVtable);
+    *static_cast<void**>(out) = step;
+    return out;
+}
+
 int coop_map_value = 0;
 const int coop_page_default = 0;
-
-void PS4_SYSV_ABI CoopTeamRows(void* page, void*) {
-    using Push = void (PS4_SYSV_ABI*)(void*, void*);
-    using AddRow = void (PS4_SYSV_ABI*)(void*, void*, int*, void*, const int*);
-    using Make = void* (PS4_SYSV_ABI*)(void*, u32, u32);
-    alignas(16) u8 pair[2 * TextSize] = {};
-    MakeTexts(pair, team_row_name, team_row_help);
-    auto* list = static_cast<u8*>(::operator new(ListSize, std::align_val_t{16}));
-    std::memset(list, 0, ListSize);
-    alignas(16) u8 value[ValueSize] = {};
-    Game<Make>(MakeText)(value + 8, TextName, team_row_value);
-    Game<Push>(ListPush)(list, value);
-    DestroyText(value + 8);
-    coop_team_value = 0;
-    Game<AddRow>(ListRow)(page, pair, &coop_team_value, list, &coop_page_default);
-    DestroyValues(list, ListCountOffset);
-    ::operator delete(list, std::align_val_t{16});
-    DestroyTexts(pair);
-    bbcoop_team_menu(1);
-}
-void* PS4_SYSV_ABI CoopTeamContent(void* a, void* b) {
-    using Open = void* (PS4_SYSV_ABI*)(void*, void*, const char*, void*, u64, u64);
-    building_page = -1;
-    return Game<Open>(OpenPage)(a, b, Game<const char*>(ControlsLayout.name),
-                                reinterpret_cast<void*>(&CoopTeamRows), 0, 0);
-}
-void* PS4_SYSV_ABI CoopTeamPageFactory(void* out, void* arg) {
-    return Factory(out, arg, reinterpret_cast<void*>(&CoopTeamContent), -1);
-}
 
 void PS4_SYSV_ABI CoopMapRows(void* page, void*) {
     using Push = void (PS4_SYSV_ABI*)(void*, void*);
@@ -4267,11 +4303,13 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
 
 using LookupFn = const char16_t* (PS4_SYSV_ABI*)(void*, u32, u32, u32);
 using AddFn = void* (PS4_SYSV_ABI*)(void*, void*, void*, void*);
+using AddTitleFn = void* (PS4_SYSV_ABI*)(void*, void*, void*, u64);
 using BindCommandListFn = void* (PS4_SYSV_ABI*)(void*, void*, void*);
 using DeserializeOptionsFn = int (PS4_SYSV_ABI*)(BbMenuEngine::CSOptionsData*, void*);
 using CommitPageToOptionsFn = void (PS4_SYSV_ABI*)(BbMenuEngine::CSOptionsData*, const void*);
 LookupFn lookup_original = nullptr;
 AddFn add_original = nullptr;
+AddTitleFn add_title_item_original = nullptr;
 BindCommandListFn bind_command_list_original = nullptr;
 DeserializeOptionsFn deserialize_options_original = nullptr;
 CommitPageToOptionsFn commit_page_to_options_original = nullptr;
@@ -4438,7 +4476,7 @@ void* PS4_SYSV_ABI AddHook(void* menu, void* pair, void* function, void* out) {
         }
         if (bbcoop_active()) {
             bbcoop_lobby lobby;
-            if (bbcoop_lobby_view(&lobby)) {
+            if (!BbGameMenu::IsOfflineMode() && bbcoop_lobby_view(&lobby)) {
                 AddItem(menu, team_page_name, team_page_help,
                         reinterpret_cast<void*>(&CoopTeamPageFactory));
             }
@@ -4460,6 +4498,23 @@ void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
     SDL_PushEvent(&quit);
     std::_Exit(0);
     return out;
+}
+
+void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 arg) {
+    const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
+    // Inject "Multiplayer" right between "New Game" and "System" on the Root Title Menu
+    // whenever Yharnam Together seamless co-op is active AND the player chose "Play Online".
+    // Use AddItem (AddPageItem 0x1b4e2a0, bit0=0 — matching native Information & Exit Game) so
+    // returning from Multiplayer slides the Title Menu buttons back in without rebuilding the menu.
+    if (ret_va == TitleSystemAddRet && bbcoop_active() && !BbGameMenu::IsOfflineMode() &&
+        team_page_name != 0) {
+        bbcoop_lobby probe{};
+        if (bbcoop_lobby_view(&probe)) {
+            AddItem(menu, team_page_name, team_page_help,
+                    reinterpret_cast<void*>(&CoopTeamPageFactory));
+        }
+    }
+    return add_title_item_original(menu, pair, function, arg);
 }
 
 void* PS4_SYSV_ABI BindCommandListHook(void* out, void* menu, void* cmd_list_mc) {
@@ -4570,6 +4625,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
                reinterpret_cast<void*>(&LookupHook), reinterpret_cast<void**>(&lookup_original), cursor) &&
         Detour(image, AddPageItem, AddPageItemPrologue, sizeof(AddPageItemPrologue),
                reinterpret_cast<void*>(&AddHook), reinterpret_cast<void**>(&add_original), cursor) &&
+        Detour(image, AddTitleMenuItem, AddPageItemPrologue, sizeof(AddPageItemPrologue),
+               reinterpret_cast<void*>(&AddTitleItemHook),
+               reinterpret_cast<void**>(&add_title_item_original), cursor) &&
         Detour(image, ControlsContent, AddPageItemPrologue, sizeof(AddPageItemPrologue),
                reinterpret_cast<void*>(&ControlsContentHook),
                reinterpret_cast<void**>(&controls_content_original), cursor) &&
@@ -4854,6 +4912,22 @@ void DestroyGameText(unsigned char* text) {
 
 void DestroyGameFunction(unsigned char* function) {
     DestroyFunction(function);
+}
+
+int LiveSeVolume() {
+    if (const BbMenuEngine::CSOptionsData* opt = ActiveSystemOptions()) {
+        return std::clamp(int(opt->se_volume), 0, 10);
+    }
+    return std::clamp(BbSettings::Get().se_volume.load(std::memory_order_relaxed), 0, 10);
+}
+
+bool IsOfflineMode() {
+    if (image_base == 0) {
+        return false;
+    }
+    const auto* flag = reinterpret_cast<const volatile u8*>(
+        image_base + BbMenuEngine::Vma::TitleOfflineModeFlag);
+    return *flag == 1;
 }
 
 } // namespace BbGameMenu

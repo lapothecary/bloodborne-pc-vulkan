@@ -936,11 +936,30 @@ void PS4_SYSV_ABI SetEnemyHitState(u64, GuestRegisterSnapshot* registers) {
 
 // Phase 5 (bloodborne_team.h): the title's load waits for the team's Start (state 6 skipped while
 // HoldTitleLoadForTeam says so), and the title menu tells the lobby the player is back.
-bool PS4_SYSV_ABI HoldTitleLoad(u64, const GuestRegisterSnapshot*) {
+bool PS4_SYSV_ABI HoldTitleLoad(u64, const GuestRegisterSnapshot* registers) {
+    // When the player explicitly chose "Play Offline" on Bloodborne's startup prompt, never hold
+    // Continue/Load Game behind the co-op pre-hunt lobby.
+    if (ReadValue<u8>(image_base + TitleOfflineModeOffset, 0) == 1) {
+        return false;
+    }
     const u64 game = GetGlobalState();
     const s32 slot = game >= 0x10000 ? ReadValue<s32>(game, TitleLoadSlotOffset) : -1;
     const bool fresh = ReadValue<u32>(image_base + TitleResultOffset, 0) == 1;
-    return HoldTitleLoadForTeam(slot < 0 ? 0u : static_cast<u32>(slot), fresh);
+    const TitleHoldAction action =
+        HoldTitleLoadForTeam(slot < 0 ? 0u : static_cast<u32>(slot), fresh);
+    if (action == TitleHoldAction::Cancel) {
+        // Cleanly abort the save load before TitleLoadState (0x195b480) touches any state and
+        // return TitleStep (rdi) to State 2 (TitleMenuState 0x195ae80), matching Bloodborne's
+        // native State 4 -> State 2 return at 0x195b424.
+        if (registers && registers->rdi >= 0x10000) {
+            WriteValue<u8>(image_base + TitleLoadStartedFlagOffset, 0, 0);
+            WriteValue<u32>(image_base + TitleResultOffset, 0, 0);
+            WriteValue<u16>(registers->rdi, 0x1C0, 0);
+            WriteValue<s32>(registers->rdi, 0x0C, 2);
+        }
+        return true;
+    }
+    return action == TitleHoldAction::Hold;
 }
 
 void PS4_SYSV_ABI NoteTitleMenu(u64, const GuestRegisterSnapshot*) {

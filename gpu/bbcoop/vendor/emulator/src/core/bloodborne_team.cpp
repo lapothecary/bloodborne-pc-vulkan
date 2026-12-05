@@ -115,6 +115,10 @@ bool TeamMemberReady(const bbcoop::LobbyState& lobby, const std::string& me) {
 
 TeamGate::Decision TeamGate::Tick(const std::string& me, u32 slot_now, s64 now_ms) {
     Decision decision;
+    if (cancelled) {
+        decision.step = Step::Cancel;
+        return decision;
+    }
     if (!holding_since) {
         holding_since = now_ms;
     }
@@ -147,6 +151,9 @@ std::vector<bbcoop::TeamRequest> TeamGate::Choose(Choice choice, const std::stri
     case Choice::Alone:
         alone = true;
         break;
+    case Choice::Cancel:
+        cancelled = true;
+        break;
     case Choice::Ready:
     case Choice::Start: {
         bbcoop::TeamRequest& ready = requests.emplace_back();
@@ -166,6 +173,7 @@ void TeamGate::Reset() {
     holding_since.reset();
     ready_said.reset();
     alone = false;
+    cancelled = false;
 }
 
 TeamPlayStep TeamPlayStepOf(const bbcoop::LobbyState* lobby, std::string_view party,

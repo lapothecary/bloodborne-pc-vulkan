@@ -915,7 +915,7 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
         }
         return 1;
     }
-    const bool ours = !bbgpu_mouse_captured() && !BbOverlay::MenuOpen() &&
+    const bool ours = !bbgpu_mouse_captured() && !BbOverlay::InputSuppressed() &&
                       !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() && InMenu();
     if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
         left_held.store(false, std::memory_order_relaxed);

@@ -85,9 +85,10 @@ inline constexpr u64 MakeText             = 0x1ae8cc0; // (out_entry 0x40B, cate
 // Title Screen menu builder (`sub_1b4a3d0`, FMG 0xc8 IDs 401301..401307) & CommandList binding
 inline constexpr u64 StartupMenuBuilder   = 0x1b39030; // Play Offline / Play Online 2-item startup prompt
 inline constexpr u64 TitleMenuBuilder     = 0x1b4a3d0; // Main Title Menu builder (Continue/Load/New/System/LogIn)
-inline constexpr u64 AddActionItem        = 0x1b4c9a0; // (menu, name_help_texts, action_fn, out)
+inline constexpr u64 AddActionItem        = 0x1b4c9a0; // (menu, name_help_texts, action_fn, out) [bit0=1: title action]
 inline constexpr u64 BindCommandList      = 0x1bea820; // (out_step, menu, cmd_list_mc) -> binds items to Top.CommandList
 inline constexpr u64 TitleMenuBindRet     = 0x1b4adb8; // Return VMA of BindCommandList call inside TitleMenuBuilder
+inline constexpr u64 TitleOfflineModeFlag = 0x558037e; // u8: 1 = Play Offline (0x61f9f), 0 = Play Online (0x61f9e)
 
 // Scaleform GFx MovieClip (`0x60`-byte wrapper) & Value operations
 inline constexpr u64 SetMovieClipPosition = 0x1acb8c0; // (GFxMovieClip* mc, int x, int y)

@@ -32,10 +32,14 @@
 #include "bbport_map_3d.h"
 #include "bbport_map_charts.h"
 #include "bbport_menu_focus.h"
+#include "bbport_overlay.h"
 #include "bbport_overlay_input.h"
 #include "bbport_party_icons.h"
 #include "bbport_party_layout.h"
 #include "bbport_settings.h"
+#include "bbport_ui_sfx.h"
+#include "coop_ui/bbport_grimoire_art.h"
+#include "coop_ui/bbport_grimoire_lobby.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
@@ -340,6 +344,9 @@ void Load() {
         ImGui::RegisterUserTexture(textures[i]);
         ++loaded;
 
+    }
+    if (const auto it = files.find("menu/common.tpf.dcx"); it != files.end() && it->second) {
+        BbGrimoireArt::LoadFromCommonTpf(*it->second);
     }
     if (const auto ttf = BbGameArt::TtfFromGfxFont(ReadGameFile("menu/engus/font.gfx"))) {
         void* data = IM_ALLOC(ttf->size());
@@ -885,6 +892,9 @@ struct Focus {
     // of the next frame's page, so this frame's buttons do not settle it (the focus went to the
     // settings' last row by its index, and back to the wrong button).
     bool page_switched = false;
+    bool mouse_active = true;   // mouse hover leads until directional keys/dpad move
+    std::string prev_id;        // last settled focus id (drives authentic Hover SFX)
+    int online_scroll = 0;      // mouse-wheel scroll offset for Hunters online list
 };
 Focus focus;
 
@@ -892,6 +902,7 @@ Focus focus;
 void SettleFocus() {
     if (focus.page_switched) {
         focus.page_switched = false;
+        focus.prev_id = focus.id;
         return;
     }
     if (focus.items <= 0) {
@@ -909,6 +920,10 @@ void SettleFocus() {
     }
     focus.focus = BbMenuFocus::Settle(focus.rects, current, focus.pointed, focus.move);
     focus.id = focus.ids[static_cast<size_t>(focus.focus)];
+    if (!focus.prev_id.empty() && focus.id != focus.prev_id) {
+        BbUiSfx::Play(BbUiSfx::Sound::Hover);
+    }
+    focus.prev_id = focus.id;
 }
 
 // A friend the lobby does not list (a hosted server lists 32 players): the hunter's name to invite,
@@ -935,14 +950,18 @@ void PollAsk() {
         return; // still typing
     }
     if (state == 1 && text[0] != 0) {
+        BbUiSfx::Play(BbUiSfx::Sound::Confirm);
         bbcoop_lobby_request(asking == Ask::Name ? BBCOOP_TEAM_INVITE_NAME : BBCOOP_TEAM_JOIN_CODE, text);
+    } else {
+        BbUiSfx::Play(BbUiSfx::Sound::Cancel);
     }
     asking = Ask::None;
 }
 
 /// A button's place in the focus and the mouse, `size` at `at`: true when pressed (clicked, or
 /// Cross on it); `focused` says whether the focus is on it.
-bool Press(const char* id, ImVec2 at, ImVec2 size, bool enabled, bool& focused) {
+bool Press(const char* id, ImVec2 at, ImVec2 size, bool enabled, bool& focused,
+           BbUiSfx::Sound sfx = BbUiSfx::Sound::Select) {
     const int index = focus.items++;
     focus.ids.emplace_back(id);
     focus.rects.push_back({at.x, at.y, at.x + size.x, at.y + size.y, enabled});
@@ -951,20 +970,24 @@ bool Press(const char* id, ImVec2 at, ImVec2 size, bool enabled, bool& focused) 
     const bool clicked = ImGui::InvisibleButton("##b", size) && enabled;
     const bool hovered = ImGui::IsItemHovered();
     ImGui::PopID();
-    const ImVec2 delta = ImGui::GetIO().MouseDelta;
-    if (clicked || (hovered && delta.x * delta.x + delta.y * delta.y > 0.0f)) {
+    const bool mouse_hover = hovered && enabled && focus.mouse_active;
+    if (clicked || mouse_hover) {
         focus.pointed = index; // the focus goes here once the frame is drawn (SettleFocus)
     }
-    // One focused button a frame: the one SettleFocus chose last frame, by its id.
-    focused = focus.id.empty() ? focus.focus == index : focus.id == id;
-    return clicked || (enabled && focused && focus.activate);
+    // One focused button a frame: immediate mouse highlight or the one SettleFocus chose.
+    focused = mouse_hover || (focus.id.empty() ? focus.focus == index : focus.id == id);
+    const bool pressed = clicked || (enabled && focused && focus.activate);
+    if (pressed && sfx != BbUiSfx::Sound::Count) {
+        BbUiSfx::Play(sfx);
+    }
+    return pressed;
 }
 
 /// One button: its label (drawn centred in `size` at `at`), true when pressed.
 bool Button(ImDrawList* draw, const char* id, const char* label, ImVec2 at, ImVec2 size, bool enabled = true,
-            bool primary = false) {
+            bool primary = false, BbUiSfx::Sound sfx = BbUiSfx::Sound::Select) {
     bool focused = false;
-    const bool pressed = Press(id, at, size, enabled, focused);
+    const bool pressed = Press(id, at, size, enabled, focused, sfx);
     const ImVec2 end(at.x + size.x, at.y + size.y);
     // The game's row; the focused one framed in gold over it (the game's selected row is tinted
     // blue, out of place on this screen's stone).
@@ -1247,6 +1270,7 @@ void OpenDuelSetup() {
     focus.id = duel_setup.teams ? "dteams" : "dffa";
     focus.activate = false; // the press that opened it is used up
     focus.page_switched = true;
+    BbUiSfx::Play(BbUiSfx::Sound::TabSwitch);
 }
 
 void CloseDuelSetup() {
@@ -1272,7 +1296,9 @@ const char* DuelTeamsProblem() {
 }
 
 void DrawDuelSetup(ImDrawList* draw, ImVec2 win, ImVec2 size) {
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+        ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        BbUiSfx::Play(BbUiSfx::Sound::Cancel);
         CloseDuelSetup();
         return;
     }
@@ -1354,7 +1380,7 @@ void DrawDuelSetup(ImDrawList* draw, ImVec2 win, ImVec2 size) {
         bx += bw + gap;
     }
     if (Button(draw, "dsend", T("Send the challenge", "Бросить вызов"), ImVec2(bx, by), ImVec2(bw, bh), can_send,
-               true)) {
+               true, BbUiSfx::Sound::InvasionOmen)) {
         if (duel_setup.teams) {
             bbcoop_duel_propose_teams(duel_setup.hunters, duel_setup.team, duel_setup.count);
         } else {
@@ -1364,7 +1390,8 @@ void DrawDuelSetup(ImDrawList* draw, ImVec2 win, ImVec2 size) {
         bbcoop_team_menu(0);
     }
     bx += bw + gap;
-    if (Button(draw, "dback", T("Back", "Назад"), ImVec2(bx, by), ImVec2(bw, bh))) {
+    if (Button(draw, "dback", T("Back", "Назад"), ImVec2(bx, by), ImVec2(bw, bh), true, false,
+               BbUiSfx::Sound::Cancel)) {
         CloseDuelSetup();
     }
     ImGui::PopFont();
@@ -1496,6 +1523,7 @@ void OpenSettings() {
     focus.id = "set_join";
     focus.activate = false; // the press that opened it is used up
     focus.page_switched = true;
+    BbUiSfx::Play(BbUiSfx::Sound::TabSwitch);
 }
 
 void CloseSettings() {
@@ -1509,7 +1537,7 @@ void CloseSettings() {
 /// slot "looks really bad"), dimmed until it has the focus, a faint ring behind it then; drawn without the art.
 bool SettingsButton(ImDrawList* draw, ImVec2 at, float side) {
     bool focused = false;
-    const bool pressed = Press("settings", at, ImVec2(side, side), true, focused);
+    const bool pressed = Press("settings", at, ImVec2(side, side), true, focused, BbUiSfx::Sound::Count);
     const ImVec2 mid(at.x + side * 0.5f, at.y + side * 0.5f);
     if (focused) {
         draw->AddCircleFilled(mid, side * 0.56f, Gold(0.12f), 40);
@@ -1536,7 +1564,7 @@ bool SettingRow(ImDrawList* draw, const char* id, const char* name, const char* 
                 bool enabled) {
     // The focus goes onto a row its player cannot change too: what it means shows under the rows.
     bool focused = false;
-    const bool pressed = Press(id, at, size, true, focused) && enabled;
+    const bool pressed = Press(id, at, size, true, focused, enabled ? BbUiSfx::Sound::Select : BbUiSfx::Sound::Count) && enabled;
     const ImVec2 end(at.x + size.x, at.y + size.y);
     if (MenuArt::Nine(draw, MenuArt::Row, at, end, 12.0f, S(9.0f), enabled ? 1.0f : 0.6f)) {
         if (focused) {
@@ -1560,7 +1588,8 @@ bool SettingRow(ImDrawList* draw, const char* id, const char* name, const char* 
 void DrawSettings(ImDrawList* draw, ImVec2 win, ImVec2 size) {
     const bool back = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
                       ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
-                      ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false);
+                      ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false) ||
+                      ImGui::IsMouseClicked(ImGuiMouseButton_Right);
     ImGui::PushFont(MenuArt::Font(), 40.0f);
     const char* title = T("Team settings", "Настройки команды");
     ImVec2 ts = ImGui::CalcTextSize(title);
@@ -1783,6 +1812,7 @@ void DrawSettings(ImDrawList* draw, ImVec2 win, ImVec2 size) {
                 win.y + size.y - S(BbKeyGuide::BottomClearance));
     ImGui::PopFont();
     if (back) {
+        BbUiSfx::Play(BbUiSfx::Sound::Cancel);
         CloseSettings();
     }
 }
@@ -1794,6 +1824,7 @@ void OpenWorldPicker() {
     picker.moved = false;
     picker.armed.clear();
     picker.reset_armed.clear();
+    BbUiSfx::Play(BbUiSfx::Sound::TabSwitch);
 }
 
 /// The list over the whole screen (the team screen's wall behind it).
@@ -1811,6 +1842,7 @@ void DrawWorldPicker(ImDrawList* draw, ImVec2 win, ImVec2 size) {
         picker.row = lobby.world >= 0 && lobby.world < lobby.world_count ? lobby.world + 1 : 0;
     }
     picker.row = std::clamp(picker.row, 0, rows - 1);
+    const int prev_picker_row = picker.row;
     if (pressed({ImGuiKey_UpArrow, ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadLStickUp})) {
         picker.row = (picker.row + rows - 1) % rows;
         picker.moved = true;
@@ -1818,7 +1850,8 @@ void DrawWorldPicker(ImDrawList* draw, ImVec2 win, ImVec2 size) {
         picker.row = (picker.row + 1) % rows;
         picker.moved = true;
     }
-    bool back = ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+    bool back = ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+                ImGui::IsMouseClicked(ImGuiMouseButton_Right);
     bool choose = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
                   ImGui::IsKeyPressed(ImGuiKey_Space, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false);
     bool forget = ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false);
@@ -1842,6 +1875,12 @@ void DrawWorldPicker(ImDrawList* draw, ImVec2 win, ImVec2 size) {
     const float list_y = win.y + S(130.0f), list_end = win.y + size.y - S(170.0f);
     const float row_h = S(104.0f), row_gap = S(8.0f);
     const int shown = std::max(1, static_cast<int>((list_end - list_y + row_gap) / (row_h + row_gap)));
+    if (const float wheel = ImGui::GetIO().MouseWheel; wheel != 0.0f && rows > shown) {
+        picker.top -= wheel > 0.0f ? 1 : -1;
+        picker.top = std::clamp(picker.top, 0, std::max(0, rows - shown));
+        picker.row = std::clamp(picker.row, picker.top, std::min(rows - 1, picker.top + shown - 1));
+        picker.moved = true;
+    }
     if (picker.row < picker.top) {
         picker.top = picker.row;
     } else if (picker.row >= picker.top + shown) {
@@ -1859,7 +1898,7 @@ void DrawWorldPicker(ImDrawList* draw, ImVec2 win, ImVec2 size) {
         const bool clicked = ImGui::InvisibleButton("##world", ImVec2(list_w, row_h));
         const bool hovered = ImGui::IsItemHovered();
         ImGui::PopID();
-        if (hovered && (ImGui::GetIO().MouseDelta.x != 0.0f || ImGui::GetIO().MouseDelta.y != 0.0f)) {
+        if (hovered && focus.mouse_active) {
             picker.row = r;
             picker.moved = true;
         }
@@ -1998,7 +2037,11 @@ void DrawWorldPicker(ImDrawList* draw, ImVec2 win, ImVec2 size) {
                 win.y + size.y - S(BbKeyGuide::BottomClearance));
     ImGui::PopFont();
 
+    if (picker.row != prev_picker_row) {
+        BbUiSfx::Play(BbUiSfx::Sound::Hover);
+    }
     if (reset && focused_world && !focused_world->busy) {
+        BbUiSfx::Play(reset_armed ? BbUiSfx::Sound::Confirm : BbUiSfx::Sound::Select);
         if (reset_armed) {
             picker.reset_armed.clear();
             bbcoop_lobby_request(BBCOOP_TEAM_RESET_LAMPS, focused_world->id);
@@ -2008,6 +2051,7 @@ void DrawWorldPicker(ImDrawList* draw, ImVec2 win, ImVec2 size) {
             picker.armed.clear();
         }
     } else if (forget && focused_world && !focused_world->busy) {
+        BbUiSfx::Play(armed ? BbUiSfx::Sound::BellCancel : BbUiSfx::Sound::Select);
         if (armed) {
             picker.armed.clear();
             bbcoop_lobby_request(BBCOOP_TEAM_FORGET_WORLD, focused_world->id);
@@ -2017,9 +2061,11 @@ void DrawWorldPicker(ImDrawList* draw, ImVec2 win, ImVec2 size) {
             picker.reset_armed.clear();
         }
     } else if (choose && !(focused_world && focused_world->busy)) {
+        BbUiSfx::Play(BbUiSfx::Sound::Confirm);
         bbcoop_lobby_request(BBCOOP_TEAM_WORLD, focused_world ? focused_world->id : "");
         picker.open = false;
     } else if (back) {
+        BbUiSfx::Play(BbUiSfx::Sound::Cancel);
         picker.open = false;
     }
 }
@@ -2037,17 +2083,24 @@ struct FriendsPage {
     // Amanises 2026-10-25: the team screen's box over Hunters online (only the names holding it).
     char online_filter[40] = {};
     bool online_typing = false;
+    int friend_scroll = 0;
+    int req_scroll = 0;
+    int search_scroll = 0;
 };
 FriendsPage friends;
 
 void OpenFriends() {
     friends.open = true;
     friends.removing.clear();
+    friends.friend_scroll = 0;
+    friends.req_scroll = 0;
+    friends.search_scroll = 0;
     focus.fresh = true;
     // The press that opened it is used up: over the game the team screen's fresh focus is its Close
     // button, which the same press closed at once (the screen and the game's page under it).
     focus.activate = false;
     std::snprintf(friends.query, sizeof(friends.query), "%s", lobby.search_query);
+    BbUiSfx::Play(BbUiSfx::Sound::TabSwitch);
 }
 
 /// One player's row: the name, then `status` right-aligned before `buttons` of width each.
@@ -2067,7 +2120,8 @@ void FriendRow(ImDrawList* draw, float x, float y, float w, float h, const bbcoo
 
 void DrawFriends(ImDrawList* draw, ImVec2 win, ImVec2 size) {
     const bool back = !friends.typing && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-                                          ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false));
+                                          ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+                                          ImGui::IsMouseClicked(ImGuiMouseButton_Right));
     ImGui::PushFont(MenuArt::Font(), 40.0f);
     const char* title = T("Friends", "Друзья");
     ImVec2 ts = ImGui::CalcTextSize(title);
@@ -2127,14 +2181,33 @@ void DrawFriends(ImDrawList* draw, ImVec2 win, ImVec2 size) {
         }
     };
 
+    // Mouse-wheel scrolling for all 3 columns in Friends.
+    if (const float wheel = ImGui::GetIO().MouseWheel; wheel != 0.0f) {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        if (mp.y >= lists_y && mp.y <= lists_end) {
+            const int step = wheel > 0.0f ? -1 : 1;
+            if (mp.x >= col_x[0] && mp.x <= col_x[0] + col_w) {
+                friends.friend_scroll += step;
+            } else if (mp.x >= col_x[1] && mp.x <= col_x[1] + col_w) {
+                friends.req_scroll += step;
+            } else if (mp.x >= col_x[2] && mp.x <= col_x[2] + col_w) {
+                friends.search_scroll += step;
+            }
+        }
+    }
+    friends.friend_scroll = std::clamp(friends.friend_scroll, 0, std::max(0, lobby.friend_count - rows));
+    const int total_reqs = lobby.request_count + lobby.sent_count;
+    friends.req_scroll = std::clamp(friends.req_scroll, 0, std::max(0, total_reqs - rows));
+    friends.search_scroll = std::clamp(friends.search_scroll, 0, std::max(0, lobby.search_count - rows));
+
     // Friends: online first (the server's order). Remove asks again before it removes.
     float y = lists_y + S(50.0f);
     if (lobby.friend_count == 0) {
         draw->AddText(ImVec2(col_x[0], y + S(8.0f)), Dim(),
                       T("No friends yet: search for a hunter", "Пока нет друзей: найдите охотника"));
     }
-    const int friend_rows = std::min(lobby.friend_count, rows);
-    for (int i = 0; i < friend_rows; ++i, y += row_h) {
+    const int friend_end = std::min(lobby.friend_count, friends.friend_scroll + rows);
+    for (int i = friends.friend_scroll; i < friend_end; ++i, y += row_h) {
         const bbcoop_lobby_entry& f = lobby.friends[i];
         const bool armed = friends.removing == f.id && ImGui::GetTime() - friends.removing_at < 4.0;
         const std::string status = TeamStateText(f);
@@ -2147,7 +2220,7 @@ void DrawFriends(ImDrawList* draw, ImVec2 win, ImVec2 size) {
             bbcoop_lobby_request(BBCOOP_TEAM_INVITE, f.id);
         }
         if (Button(draw, (std::string("fremove") + f.id).c_str(), armed ? T("Sure?", "Точно?") : T("Remove", "Удалить"),
-                   ImVec2(b2, y), bs)) {
+                   ImVec2(b2, y), bs, true, false, armed ? BbUiSfx::Sound::Cancel : BbUiSfx::Sound::Select)) {
             if (armed) {
                 friends.removing.clear();
                 bbcoop_lobby_request(BBCOOP_TEAM_FRIEND_REMOVE, f.id);
@@ -2157,7 +2230,7 @@ void DrawFriends(ImDrawList* draw, ImVec2 win, ImVec2 size) {
             }
         }
     }
-    more(col_x[0], y, lobby.friend_count - friend_rows);
+    more(col_x[0], y, lobby.friend_count - friend_end);
 
     // Requests: the ones to answer, then the ones sent (Cancel takes one back).
     y = lists_y + S(50.0f);
@@ -2165,28 +2238,31 @@ void DrawFriends(ImDrawList* draw, ImVec2 win, ImVec2 size) {
     if (lobby.request_count == 0 && lobby.sent_count == 0) {
         draw->AddText(ImVec2(col_x[1], y + S(8.0f)), Dim(), T("None", "Нет"));
     }
-    for (int i = 0; i < lobby.request_count && used < rows; ++i, ++used, y += row_h) {
-        const bbcoop_lobby_entry& r = lobby.requests[i];
-        FriendRow(draw, col_x[1], y, col_w, row_h, r, T("asks you", "просит"), Gold(), 2, small_w);
-        const float b1 = col_x[1] + col_w - 2 * small_w - S(6.0f), b2 = col_x[1] + col_w - small_w;
-        const ImVec2 bs(small_w, row_h - S(6.0f));
-        if (Button(draw, (std::string("faccept") + r.id).c_str(), T("Accept", "Принять"), ImVec2(b1, y), bs, true,
-                   true)) {
-            bbcoop_lobby_request(BBCOOP_TEAM_FRIEND_ADD, r.id);
-        }
-        if (Button(draw, (std::string("fdecline") + r.id).c_str(), T("Decline", "Отклонить"), ImVec2(b2, y), bs)) {
-            bbcoop_lobby_request(BBCOOP_TEAM_FRIEND_DECLINE, r.id);
+    for (int idx = friends.req_scroll; idx < total_reqs && used < rows; ++idx, ++used, y += row_h) {
+        if (idx < lobby.request_count) {
+            const bbcoop_lobby_entry& r = lobby.requests[idx];
+            FriendRow(draw, col_x[1], y, col_w, row_h, r, T("asks you", "просит"), Gold(), 2, small_w);
+            const float b1 = col_x[1] + col_w - 2 * small_w - S(6.0f), b2 = col_x[1] + col_w - small_w;
+            const ImVec2 bs(small_w, row_h - S(6.0f));
+            if (Button(draw, (std::string("faccept") + r.id).c_str(), T("Accept", "Принять"), ImVec2(b1, y), bs, true,
+                       true, BbUiSfx::Sound::Confirm)) {
+                bbcoop_lobby_request(BBCOOP_TEAM_FRIEND_ADD, r.id);
+            }
+            if (Button(draw, (std::string("fdecline") + r.id).c_str(), T("Decline", "Отклонить"), ImVec2(b2, y), bs,
+                       true, false, BbUiSfx::Sound::Cancel)) {
+                bbcoop_lobby_request(BBCOOP_TEAM_FRIEND_DECLINE, r.id);
+            }
+        } else {
+            const bbcoop_lobby_entry& s = lobby.sent[idx - lobby.request_count];
+            FriendRow(draw, col_x[1], y, col_w, row_h, s, T("asked", "отправлено"), Plain(0.7f), 1, small_w);
+            if (Button(draw, (std::string("fcancel") + s.id).c_str(), T("Cancel", "Отменить"),
+                       ImVec2(col_x[1] + col_w - small_w, y), ImVec2(small_w, row_h - S(6.0f)), true, false,
+                       BbUiSfx::Sound::Cancel)) {
+                bbcoop_lobby_request(BBCOOP_TEAM_FRIEND_REMOVE, s.id);
+            }
         }
     }
-    for (int i = 0; i < lobby.sent_count && used < rows; ++i, ++used, y += row_h) {
-        const bbcoop_lobby_entry& s = lobby.sent[i];
-        FriendRow(draw, col_x[1], y, col_w, row_h, s, T("asked", "отправлено"), Plain(0.7f), 1, small_w);
-        if (Button(draw, (std::string("fcancel") + s.id).c_str(), T("Cancel", "Отменить"),
-                   ImVec2(col_x[1] + col_w - small_w, y), ImVec2(small_w, row_h - S(6.0f)))) {
-            bbcoop_lobby_request(BBCOOP_TEAM_FRIEND_REMOVE, s.id);
-        }
-    }
-    more(col_x[1], y, lobby.request_count + lobby.sent_count - used);
+    more(col_x[1], y, total_reqs - (friends.req_scroll + used));
 
     // The search: each found hunter with what can be done (online or not).
     y = lists_y + S(50.0f);
@@ -2195,7 +2271,8 @@ void DrawFriends(ImDrawList* draw, ImVec2 win, ImVec2 size) {
                       lobby.search_query[0] ? T("Nobody by that name", "Никого с таким именем")
                                             : T("Type a name and press Search", "Введите имя и нажмите «Найти»"));
     }
-    for (int i = 0; i < lobby.search_count && i < rows; ++i, y += row_h) {
+    const int search_end = std::min(lobby.search_count, friends.search_scroll + rows);
+    for (int i = friends.search_scroll; i < search_end; ++i, y += row_h) {
         const bbcoop_lobby_entry& p = lobby.search[i];
         const bool self = p.relation == BBCOOP_FRIEND_SELF;
         FriendRow(draw, col_x[2], y, col_w, row_h, p, self ? T("You", "Вы") : TeamStateText(p).c_str(),
@@ -2211,13 +2288,15 @@ void DrawFriends(ImDrawList* draw, ImVec2 win, ImVec2 size) {
             bbcoop_lobby_request(BBCOOP_TEAM_FRIEND_ADD, p.id);
         }
     }
+    more(col_x[2], y, lobby.search_count - search_end);
     ImGui::PopFont();
 
     // Back, the server's last refusal or the hint, and the keys.
     ImGui::PushFont(MenuArt::Font(), 24.0f);
     const float bw = S(260.0f), bh = S(54.0f), by = win.y + size.y - S(180.0f);
     const bool pressed_back = Button(draw, "friends_back", T("Back", "Назад"),
-                                     ImVec2(win.x + (size.x - bw) * 0.5f, by), ImVec2(bw, bh));
+                                     ImVec2(win.x + (size.x - bw) * 0.5f, by), ImVec2(bw, bh), true, false,
+                                     BbUiSfx::Sound::Cancel);
     ImGui::PopFont();
     ImGui::PushFont(MenuArt::Font(), 18.0f);
     const char* line = lobby.notice[0]
@@ -2234,6 +2313,9 @@ void DrawFriends(ImDrawList* draw, ImVec2 win, ImVec2 size) {
                 win.y + size.y - S(BbKeyGuide::BottomClearance));
     ImGui::PopFont();
     if (back || pressed_back) {
+        if (back && !pressed_back) {
+            BbUiSfx::Play(BbUiSfx::Sound::Cancel);
+        }
         friends.open = false;
         friends.typing = false;
         focus.fresh = true;
@@ -2260,6 +2342,12 @@ void Screen() {
                      ? Dir::Right
                  : pressed_any({ImGuiKey_Tab}) ? Dir::Next
                                                : Dir::None;
+    if (focus.move != Dir::None) {
+        focus.mouse_active = false;
+    } else if (ImGui::GetIO().MouseDelta.x != 0.0f || ImGui::GetIO().MouseDelta.y != 0.0f ||
+               ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        focus.mouse_active = true;
+    }
     focus.activate = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
                      ImGui::IsKeyPressed(ImGuiKey_Space, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false);
     focus.items = 0;
@@ -2273,10 +2361,11 @@ void Screen() {
         focus.move = Dir::None; // the pad's other buttons stay with the text entry
         focus.activate = false;
     }
-    // Kaniel 2026-10-16: opened from the game's System menu (lobby.menu), Circle or Escape closes
-    // it, as the game's own pages close (the friends page takes them first: back to the team).
-    if (lobby.menu && !friends.open && !settings.open && !friends.online_typing && !duel_setup.open &&
-        (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) {
+    // Kaniel 2026-10-16: opened from the game's System menu (lobby.menu), Circle, Escape or RMB closes
+    // it, as the game's own pages close (subpages take them first: back to the team).
+    if (lobby.menu && !typing && !friends.open && !settings.open && !duel_setup.open && !picker.open &&
+        (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+         ImGui::IsMouseClicked(ImGuiMouseButton_Right))) {
         bbcoop_team_menu(0);
     }
     // Over the game the world stays in sight behind it, darkened as under the game's menus.
@@ -2302,7 +2391,8 @@ void Screen() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::Begin("##bbport_team", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav);
+                     ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
     ImDrawList* draw = ImGui::GetWindowDrawList();
     if (wall) {
         MenuArt::Cover(draw, MenuArt::Wall, ImVec2(0, 0), display, 1.0f);
@@ -2387,6 +2477,7 @@ void Screen() {
     // A server's refusal is the notice line's already (at the bottom): up here only what to check,
     // not "Reaching..." for ever.
     const bool reason_below = sign_in_failed && lobby.notice[0];
+    const bool has_copy_code = lobby.signed_in && lobby.in_team && lobby.leader && lobby.code[0] != '\0';
     if (sign_in_failed && !reason_below) {
         status = sign_in.what;
     } else if (reason_below) {
@@ -2399,15 +2490,37 @@ void Screen() {
     } else {
         status = std::string(lobby.members[0].name) + T("'s team", " — команда") + "   " +
                  std::to_string(lobby.member_count) + T(" of ", " из ") + std::to_string(lobby.team_size);
-        if (lobby.leader && lobby.code[0]) {
-            // For a friend the lobby does not list: it types the code (Join by code).
-            status += std::string("   ") + T("Team code", "Код команды") + ": " + lobby.code;
-        }
     }
     ts = ImGui::CalcTextSize(status.c_str());
     const float status_y = win.y + S(MenuArt::Has(MenuArt::HeaderOrnament) ? 102.0f : 84.0f);
-    draw->AddText(ImVec2(win.x + (size.x - ts.x) * 0.5f, status_y),
-                  sign_in_failed ? ImU32(IM_COL32(220, 150, 110, 255)) : Gold(0.85f), status.c_str());
+    if (has_copy_code) {
+        const std::string code_lbl = std::string(T("Team code", "Код команды")) + ": " + lobby.code +
+                                     T("  [Copy]", "  [Копировать]");
+        const ImVec2 cs = ImGui::CalcTextSize(code_lbl.c_str());
+        const float pad_x = S(12.0f), pad_y = S(3.0f), gap_c = S(18.0f);
+        const float pill_w = cs.x + pad_x * 2.0f, pill_h = cs.y + pad_y * 2.0f;
+        const float total_w = ts.x + gap_c + pill_w;
+        const float sx = win.x + (size.x - total_w) * 0.5f;
+        draw->AddText(ImVec2(sx, status_y), Gold(0.85f), status.c_str());
+        const ImVec2 p0(sx + ts.x + gap_c, status_y - pad_y);
+        const ImVec2 p1(p0.x + pill_w, p0.y + pill_h);
+        ImGui::SetCursorScreenPos(p0);
+        const bool copy_clicked = ImGui::InvisibleButton("##copy_team_code", ImVec2(pill_w, pill_h));
+        const bool copy_hover = ImGui::IsItemHovered();
+        draw->AddRectFilled(p0, p1, copy_hover ? Gold(0.24f) : Gold(0.11f), S(3.0f));
+        draw->AddRect(p0, p1, copy_hover ? Gold(0.95f) : Gold(0.55f), S(3.0f), 0, S(1.2f));
+        draw->AddText(ImVec2(p0.x + pad_x, status_y), copy_hover ? Bright() : Gold(0.95f), code_lbl.c_str());
+        if (copy_clicked) {
+            SDL_SetClipboardText(lobby.code);
+            BbUiSfx::Play(BbUiSfx::Sound::Select);
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), T("Team code copied: %s", "Код команды скопирован: %s"), lobby.code);
+            BbOverlay::ShowToast(msg);
+        }
+    } else {
+        draw->AddText(ImVec2(win.x + (size.x - ts.x) * 0.5f, status_y),
+                      sign_in_failed ? ImU32(IM_COL32(220, 150, 110, 255)) : Gold(0.85f), status.c_str());
+    }
     ImGui::PopFont();
     if (sign_in_failed) {
         // The longest languages' line (Italian, Spanish: 145 letters) on a narrow window (4:3):
@@ -2448,7 +2561,8 @@ void Screen() {
             const std::string id = std::string("remove") + m.id;
             const ImVec2 at(cards_x + i * (card_w + gap) + (card_w - remove_size.x) * 0.5f,
                             cards_y + card_h - remove_size.y - S(12.0f));
-            if (Button(draw, id.c_str(), T("Remove", "Исключить"), at, remove_size)) {
+            if (Button(draw, id.c_str(), T("Remove", "Исключить"), at, remove_size, true, false,
+                       BbUiSfx::Sound::BellCancel)) {
                 bbcoop_lobby_request(BBCOOP_TEAM_REMOVE, m.id);
             }
         }
@@ -2498,7 +2612,7 @@ void Screen() {
         const ImVec2 fsize(S(170.0f), ask_size.y);
         if (Button(draw, "friends", label.c_str(),
                    ImVec2(left_x + list_w - ask_size.x - S(12.0f) - fsize.x, ask_y), fsize,
-                   lobby.signed_in != 0 && asking == Ask::None, lobby.request_count > 0)) {
+                   lobby.signed_in != 0 && asking == Ask::None, lobby.request_count > 0, BbUiSfx::Sound::Count)) {
             OpenFriends();
         }
     }
@@ -2551,7 +2665,26 @@ void Screen() {
                           list_w - S(8.0f))
                           .c_str());
     }
-    for (int n = 0; n < static_cast<int>(shown.size()) && n < rows - 1; ++n, y += row_h) {
+    const int visible_online = std::max(1, rows - 1);
+    const int max_online_scroll = std::max(0, static_cast<int>(shown.size()) - visible_online);
+    if (const float wheel = ImGui::GetIO().MouseWheel; wheel != 0.0f && max_online_scroll > 0) {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        if (mp.x >= left_x - S(8.0f) && mp.x <= left_x + list_w + S(8.0f) &&
+            mp.y >= y - S(8.0f) && mp.y <= y + visible_online * row_h + S(8.0f)) {
+            focus.online_scroll += wheel > 0.0f ? -1 : 1;
+        }
+    }
+    focus.online_scroll = std::clamp(focus.online_scroll, 0, max_online_scroll);
+    if (max_online_scroll > 0) {
+        char sc_buf[32];
+        std::snprintf(sc_buf, sizeof(sc_buf), "%d-%d / %d", focus.online_scroll + 1,
+                      std::min<int>(static_cast<int>(shown.size()), focus.online_scroll + visible_online),
+                      static_cast<int>(shown.size()));
+        const ImVec2 scs = ImGui::CalcTextSize(sc_buf);
+        draw->AddText(ImVec2(left_x + list_w - scs.x, lists_y + S(4.0f)), Dim(0.75f), sc_buf);
+    }
+    for (int n = focus.online_scroll;
+         n < static_cast<int>(shown.size()) && n < focus.online_scroll + visible_online; ++n, y += row_h) {
         const bbcoop_lobby_entry& p = lobby.players[shown[static_cast<size_t>(n)]];
         MenuArt::Nine(draw, MenuArt::Row, ImVec2(left_x - S(6.0f), y - S(2.0f)),
                       ImVec2(left_x + list_w + S(4.0f), y + row_h - S(4.0f)), 10.0f, S(6.0f), 0.7f);
@@ -2604,11 +2737,12 @@ void Screen() {
                       Fit(text, list_w - button_w - S(32.0f)).c_str());
         const ImVec2 at(right_x + list_w - button_w, y), button(button_w, row_h - S(6.0f));
         if (lobby.in_team) {
-            if (Button(draw, "quickcancel", T("Cancel", "Отмена"), at, button)) {
+            if (Button(draw, "quickcancel", T("Cancel", "Отмена"), at, button, true, false,
+                       BbUiSfx::Sound::BellCancel)) {
                 bbcoop_lobby_request(BBCOOP_TEAM_LEAVE, "");
             }
         } else if (Button(draw, "quickmatch", T("Quick match", "Быстрый подбор"), at, button,
-                          lobby.signed_in != 0 && !searching, true)) {
+                          lobby.signed_in != 0 && !searching, true, BbUiSfx::Sound::BellFriend)) {
             quick_pressed = ImGui::GetTime();
             bbcoop_lobby_request(BBCOOP_TEAM_QUICK_MATCH, "");
         }
@@ -2639,7 +2773,8 @@ void Screen() {
         const std::string accept = std::string("accept") + inv.id, decline = std::string("decline") + inv.id;
         if (Button(draw, accept.c_str(), T("Join", "Вступить"),
                    ImVec2(right_x + list_w - 2 * button_w - S(8.0f), y), ImVec2(button_w, row_h - S(6.0f)),
-                   !lobby.in_team, true)) {
+                   !lobby.in_team, true, BbUiSfx::Sound::Confirm)) {
+            BbUiSfx::Play(BbUiSfx::Sound::BellFriend);
             if (lobby.playing) {
                 bbcoop_team_join_hunt(inv.id); // in game: into the team and its hunt at once
             } else {
@@ -2647,7 +2782,7 @@ void Screen() {
             }
         }
         if (Button(draw, decline.c_str(), T("Decline", "Отклонить"), ImVec2(right_x + list_w - button_w, y),
-                   ImVec2(button_w, row_h - S(6.0f)))) {
+                   ImVec2(button_w, row_h - S(6.0f)), true, false, BbUiSfx::Sound::Cancel)) {
             bbcoop_lobby_request(BBCOOP_TEAM_DECLINE, inv.id);
         }
     }
@@ -2733,11 +2868,11 @@ void Screen() {
     const bool leader_hosts = lobby.leader && lobby.in_hunt && lobby.member_count > 1;
     if (!lobby.in_team) {
         if (Button(draw, "create", T("Create a team", "Создать команду"), ImVec2(bx, by), ImVec2(bw, bh),
-                   lobby.signed_in != 0)) {
+                   lobby.signed_in != 0, false, BbUiSfx::Sound::BellHost)) {
             bbcoop_lobby_request(BBCOOP_TEAM_CREATE, "");
         }
     } else if (Button(draw, "leave", T("Leave the team", "Покинуть команду"), ImVec2(bx, by), ImVec2(bw, bh),
-                      !leader_hosts)) {
+                      !leader_hosts, false, BbUiSfx::Sound::BellCancel)) {
         bbcoop_lobby_request(BBCOOP_TEAM_LEAVE, "");
     }
     bx += bw + gap;
@@ -2756,13 +2891,15 @@ void Screen() {
         if (!lobby.in_team && lobby.playing) {
             const char* invade =
                 invading ? T("Leave the invasion", "Покинуть вторжение") : T("Invade a hunt", "Вторгнуться в охоту");
-            if (Button(draw, "invade", invade, ImVec2(bx, by), ImVec2(bw, bh), lobby.signed_in != 0)) {
+            if (Button(draw, "invade", invade, ImVec2(bx, by), ImVec2(bw, bh), lobby.signed_in != 0, false,
+                       invading ? BbUiSfx::Sound::BellCancel : BbUiSfx::Sound::InvasionOmen)) {
                 bbcoop_invade(invading ? 0 : 1);
             }
         } else {
             const char* hunt = lobby.in_hunt ? T("In the hunt", "На охоте") : T("Join the hunt", "Вступить в охоту");
             if (Button(draw, "hunt", hunt, ImVec2(bx, by), ImVec2(bw, bh),
-                       lobby.playing && lobby.in_team && !lobby.in_hunt, true)) {
+                       lobby.playing && lobby.in_team && !lobby.in_hunt, true, BbUiSfx::Sound::Confirm)) {
+                BbUiSfx::Play(BbUiSfx::Sound::BellHost);
                 bbcoop_team_join_hunt("");
             }
         }
@@ -2772,16 +2909,18 @@ void Screen() {
         bbcoop_duel duel{};
         bbcoop_duel_view(&duel);
         if (duel.may_cancel) {
-            if (Button(draw, "duel", T("End the duel", "Завершить дуэль"), ImVec2(bx, by), ImVec2(bw, bh))) {
+            if (Button(draw, "duel", T("End the duel", "Завершить дуэль"), ImVec2(bx, by), ImVec2(bw, bh), true,
+                       false, BbUiSfx::Sound::BellCancel)) {
                 bbcoop_duel_cancel();
                 bbcoop_team_menu(0);
             }
         } else if (Button(draw, "duel", T("Duel", "Дуэль"), ImVec2(bx, by), ImVec2(bw, bh),
-                          duel.may_propose != 0)) {
+                          duel.may_propose != 0, false, BbUiSfx::Sound::Count)) {
             OpenDuelSetup(); // Amanises 2026-10-29: free for all or teams first
         }
         bx += bw + gap;
-        if (Button(draw, "close", T("Close", "Закрыть"), ImVec2(bx, by), ImVec2(bw, bh))) {
+        if (Button(draw, "close", T("Close", "Закрыть"), ImVec2(bx, by), ImVec2(bw, bh), true, false,
+                   BbUiSfx::Sound::Count)) {
             bbcoop_team_menu(0);
         }
         ImGui::PopFont();
@@ -2818,7 +2957,10 @@ void Screen() {
         focus.id = "friends"; // in no team, as before the settings button came first
     }
     if (Button(draw, "go", T("Begin the hunt", "Начать охоту"), ImVec2(bx, by), ImVec2(bw, bh),
-               !lobby.in_team || lobby.leader, true)) {
+               !lobby.in_team || lobby.leader, true, BbUiSfx::Sound::Confirm)) {
+        if (lobby.in_team) {
+            BbUiSfx::Play(BbUiSfx::Sound::BellHost);
+        }
         bbcoop_team_choose(lobby.in_team ? BBCOOP_TEAM_GO_START : BBCOOP_TEAM_GO_ALONE);
     }
     bx += bw + gap;
@@ -2835,7 +2977,7 @@ void Screen() {
         const ImVec2 at(bx, by), end(bx + bw, by + bh);
         bool lit = false;
         if (pick) {
-            if (Button(draw, "world", "", at, ImVec2(bw, bh))) {
+            if (Button(draw, "world", "", at, ImVec2(bw, bh), true, false, BbUiSfx::Sound::Count)) {
                 OpenWorldPicker();
             }
             lit = focus.id == "world";
@@ -5216,11 +5358,15 @@ void DrawList(ImDrawList* draw, ImVec2 at, float width, float bottom, const std:
             state.focus = int(i);
             state.asking = lamps[i]->warp_point;
             state.ask_yes = true;
+            BbUiSfx::Play(BbUiSfx::Sound::Select);
         }
         if (ImGui::IsItemHovered() && ImGui::GetIO().MouseDelta.x * ImGui::GetIO().MouseDelta.x +
                                               ImGui::GetIO().MouseDelta.y * ImGui::GetIO().MouseDelta.y >
                                           0.0f) {
-            state.focus = int(i);
+            if (state.focus != int(i)) {
+                state.focus = int(i);
+                BbUiSfx::Play(BbUiSfx::Sound::Hover);
+            }
         }
         ImGui::PopID();
         const bool focused = int(i) == state.focus;
@@ -5300,7 +5446,10 @@ void DrawQuestion(ImDrawList* draw, ImVec2 display, bool yes_pressed, bool no_pr
             state.ask_yes = yes;
         }
         if (ImGui::IsItemHovered()) {
-            state.ask_yes = yes;
+            if (state.ask_yes != yes) {
+                state.ask_yes = yes;
+                BbUiSfx::Play(BbUiSfx::Sound::Hover);
+            }
         }
         ImGui::PopID();
         const bool focused = state.ask_yes == yes;
@@ -5315,14 +5464,17 @@ void DrawQuestion(ImDrawList* draw, ImVec2 display, bool yes_pressed, bool no_pr
     ImGui::PopFont();
     if (choose && state.ask_yes) {
         if (view.block == BBCOOP_MAP_GO) {
+            BbUiSfx::Play(BbUiSfx::Sound::TravelWarp);
             bbcoop_map_travel(state.asking);
             bbcoop_map_menu(0);
         } else {
+            BbUiSfx::Play(BbUiSfx::Sound::Cancel);
             state.notice = BlockText(view.block);
             state.notice_until = ImGui::GetTime() + 3.0;
         }
         state.asking = 0;
     } else if (cancel || (choose && !state.ask_yes)) {
+        BbUiSfx::Play(BbUiSfx::Sound::Cancel);
         state.asking = 0;
     }
 }
@@ -5801,9 +5953,11 @@ void Draw(ImVec2 display) {
                           ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadDpadUp,
                           ImGuiKey_GamepadDpadDown})) {
         yes = !yes;
+        BbUiSfx::Play(BbUiSfx::Sound::Hover);
     }
     bool choose = ready && pressed({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown});
-    bool cancel = ready && pressed({ImGuiKey_Escape, ImGuiKey_GamepadFaceRight});
+    bool cancel = ready && (pressed({ImGuiKey_Escape, ImGuiKey_GamepadFaceRight}) ||
+                            ImGui::IsMouseClicked(ImGuiMouseButton_Right));
     const ImVec2 size(S(680.0f), S(250.0f));
     const ImVec2 p0((display.x - size.x) * 0.5f, (display.y - size.y) * 0.5f), p1(p0.x + size.x, p0.y + size.y);
     draw->AddRectFilled(ImVec2(0, 0), display, Party::Rgba(0, 0, 0, 0.45f));
@@ -5833,7 +5987,10 @@ void Draw(ImVec2 display) {
         const ImVec2 a(bx + float(b) * (bw + gap), by), end(a.x + bw, a.y + bh);
         MenuArt::Nine(draw, MenuArt::Row, a, end, 12.0f, S(9.0f), 1.0f);
         if (ImGui::IsMouseHoveringRect(a, end)) {
-            yes = is_yes;
+            if (yes != is_yes) {
+                yes = is_yes;
+                BbUiSfx::Play(BbUiSfx::Sound::Hover);
+            }
             choose = choose || (ready && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
         }
         const bool focused = yes == is_yes;
@@ -5848,7 +6005,9 @@ void Draw(ImVec2 display) {
     }
     ImGui::PopFont();
     if (choose || cancel) {
-        bbcoop_team_travel_answer(choose && yes ? 1 : 0);
+        const bool accepted = choose && yes;
+        BbUiSfx::Play(accepted ? BbUiSfx::Sound::TravelWarp : BbUiSfx::Sound::Cancel);
+        bbcoop_team_travel_answer(accepted ? 1 : 0);
         view.question = 0; // until the next read
     }
 }
@@ -5890,24 +6049,76 @@ bool UpdateVisible() {
     const bool pings = Pings::Read();
     const bool compass = Compass::Read();
     const bool skip_vote = SkipVote::Read();
+    const bool was_invasion = Invasion::shown;
     const bool invasion = Invasion::Read();
+    if (invasion && !was_invasion) {
+        BbUiSfx::Play(BbUiSfx::Sound::InvasionOmen);
+    }
     const bool rot = Party::ReadRot();
     const bool was_asking = TeamTravel::Asking();
     const bool team_travel = TeamTravel::Read();
     if (TeamTravel::Asking() && !was_asking) {
         TeamTravel::yes = true;
+        BbUiSfx::Play(BbUiSfx::Sound::MenuOpen);
     }
     const bool was_team = Team::open;
-    Team::open = bbcoop_team_screen() != 0 && bbcoop_lobby_view(&Team::lobby) != 0;
+    const bool offline = BbGameMenu::IsOfflineMode();
+    Team::open = !offline && bbcoop_team_screen() != 0 && bbcoop_lobby_view(&Team::lobby) != 0;
+    // Play authentic resonant bell chimes for incoming invites or teammates joining even while F2 is closed.
+    {
+        static int bg_poll_tick = 0;
+        static bool bg_seen = false;
+        static int prev_invites = 0;
+        static int prev_members = 0;
+        static bool prev_in_team = false;
+        bbcoop_lobby snap{};
+        bool have_snap = false;
+        if (Team::open) {
+            snap = Team::lobby;
+            have_snap = true;
+        } else if (++bg_poll_tick % 15 == 0 && bbcoop_lobby_view(&snap) != 0) {
+            have_snap = true;
+        }
+        if (have_snap) {
+            if (bg_seen) {
+                if (snap.invite_count > prev_invites) {
+                    BbUiSfx::Play(BbUiSfx::Sound::BellFriend);
+                } else if (snap.in_team && prev_in_team && snap.member_count > prev_members) {
+                    BbUiSfx::Play(BbUiSfx::Sound::BellFriend);
+                }
+            }
+            bg_seen = true;
+            prev_invites = snap.invite_count;
+            prev_members = snap.member_count;
+            prev_in_team = snap.in_team != 0;
+        }
+    }
+    if (Team::open != was_team) {
+        if (Team::open) {
+            if (!BbGrimoireLobby::ConsumeSuppressOpenSfx()) {
+                BbUiSfx::Play(BbUiSfx::Sound::MenuOpen);
+            }
+        } else {
+            BbUiSfx::Play(BbUiSfx::Sound::MenuClose);
+        }
+    }
     if (!Team::open) {
+        if (was_team) {
+            BbGrimoireLobby::OnClose();
+        }
         Team::friends.open = false;
         Team::friends.online_typing = false;
         Team::settings.open = false;
+        Team::asking = Team::Ask::None;
+        Team::focus.prev_id.clear();
     }
     Joining::open = bbcoop_team_load_view(&Joining::load) != 0;
     loading_cover.store(Joining::open, std::memory_order_relaxed);
     Map::was_open = Map::open;
     Map::open = bbcoop_map_screen() != 0;
+    if (Map::open != Map::was_open) {
+        BbUiSfx::Play(Map::open ? BbUiSfx::Sound::MenuOpen : BbUiSfx::Sound::MenuClose);
+    }
     if (Map::open || Map::was_open || ++Map::shut_reads % 120 == 0) {
         bbcoop_map_view(&Map::view, Map::open ? 1 : 0);
         if (!Map::open && Map::view.in_world && Map::view.map != 0) {
@@ -5919,12 +6130,15 @@ bool UpdateVisible() {
         Map::rebuild = true;
     }
     if (Team::open && !was_team) {
+        BbGrimoireLobby::OnOpen();
         Team::focus.fresh = true;
+        Team::focus.mouse_active = true;
+        Team::focus.online_scroll = 0;
     }
     const bool takes = Team::open || Joining::open || Map::open || TeamTravel::Asking();
     modal_open.store(takes, std::memory_order_relaxed);
     return party || compass || pings || skip_vote || invasion || rot || team_travel ||
-           Team::open || Joining::open || Map::open || FreeCamera::flying;
+           Team::open || BbGrimoireLobby::IsAnimatingOut() || Joining::open || Map::open || FreeCamera::flying;
 }
 
 bool TakesEvents() {
@@ -5953,9 +6167,16 @@ bool HandleKeyDown(SDL_Keycode key, bool repeat, bool overlay_takes_events, bool
         return true;
     }
     if (key == SDLK_F2) {
+        if (BbGameMenu::IsOfflineMode()) {
+            return false;
+        }
         if (bbcoop_lobby probe; bbcoop_lobby_view(&probe)) {
             if (Team::open) {
-                bbcoop_team_menu(0);
+                if (Team::lobby.menu) {
+                    BbGrimoireLobby::RequestClose();
+                } else {
+                    BbGrimoireLobby::RequestCancelPreHunt();
+                }
             } else if (!Map::open) {
                 if (close_insert_menu) close_insert_menu();
                 bbcoop_team_menu(2);
@@ -6026,7 +6247,17 @@ void Draw(vk::Rect2D game, bool menu_open, bool quit_open) {
         Invasion::Draw();
     }
     if (Team::open && !menu_open) {
-        Team::Screen();
+        static const bool use_legacy_ui = []() {
+            const char* v = std::getenv("BB_OLD_COOP_UI");
+            return v && v[0] == '1';
+        }();
+        if (use_legacy_ui) {
+            Team::Screen();
+        } else {
+            BbGrimoireLobby::Draw(Team::lobby, MenuArt::Font(), base_scale, Map::view.in_world != 0);
+        }
+    } else if (BbGrimoireLobby::IsAnimatingOut() && !menu_open) {
+        BbGrimoireLobby::DrawClosing(MenuArt::Font(), base_scale);
     }
     if (Joining::open && !menu_open) {
         Joining::Screen();
@@ -6092,6 +6323,7 @@ void DrawSettingsSection(bool& dirty) {
         }
     }
     toggle(T("Co-op Free Camera (F7 / L3+Square)", "Свободная камера коопа (F7 / L3+Square)"), s.free_camera);
+    toggle(T("Menu & Co-op UI Sounds", "Звуки меню и коопа"), s.ui_sfx);
 }
 
 } // namespace BbCoopHud
