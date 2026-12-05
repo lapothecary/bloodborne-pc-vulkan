@@ -59,7 +59,19 @@ enum CameraFollowMode : int {
     CameraFollowCount
 };
 enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugViewCount };
+enum CompassPosition : int { CompassTop = 0, CompassBottom = 1, CompassReticle = 2, CompassPositionCount };
+inline constexpr const char* CompassPositionNames[] = {"top", "bottom", "reticle"};
+enum Map3d : int { Map3dOff = 0, Map3dPrerendered = 1, Map3dLive = 2, Map3dCount };
+inline constexpr const char* PingKeyNames[] = {"T", "V", "Z", "X", "B", "H", "N", "Y", "U", "O", "P", "CapsLock"};
+inline constexpr int PingKeyCount = int(sizeof(PingKeyNames) / sizeof(PingKeyNames[0]));
 enum class MenuLanguage { English, Russian };
+inline constexpr int MenuLanguageCount = 2;
+inline const char* LanguageCode(MenuLanguage language) {
+    return language == MenuLanguage::Russian ? "ru" : "en";
+}
+inline const char* Translate(MenuLanguage language, const char* english, const char* russian) {
+    return (language == MenuLanguage::Russian && russian && russian[0]) ? russian : english;
+}
 
 /// Game effects switched by the community patches at start (patches.py EFFECTS): ini key,
 /// menu label, default (the game's own behaviour).
@@ -457,6 +469,16 @@ struct Values {
     std::atomic<int> game_text_language{-1};  ///< -1 = auto, or 0..20 index in GAME_LANGUAGES
     std::atomic<int> game_voice_language{-1}; ///< -1 = auto, or 0..7 index in GAME_LANGUAGES
 
+    // --- Yharnam Together Seamless Co-op HUD Settings (persisted in bbport.ini) ---------------
+    std::atomic<bool> compass{true};
+    std::atomic<int> compass_position{CompassTop};
+    std::atomic<bool> bloodstains{true};
+    std::atomic<bool> team_pings{true};
+    std::atomic<int> ping_key{0};             ///< SDL_Scancode (0 = default T)
+    std::atomic<bool> free_camera{false};
+    std::atomic<bool> map_fog{true};
+    std::atomic<int> map_3d{Map3dOff};
+
     /// Startup settings for the explicit BB_RENDER_RES compatibility patch only.
     int startup_preset = NativeAA;
     int startup_upscaler = UpscalerFsr3;
@@ -471,6 +493,7 @@ struct Values {
 Values& Get();
 /// Localized overlay text; the Language selector itself stays in English.
 const char* MenuText(const char* english, const char* russian);
+MenuLanguage GameLanguage();
 
 /// Reads the file, then the environment overrides. Called once at start.
 void Load();

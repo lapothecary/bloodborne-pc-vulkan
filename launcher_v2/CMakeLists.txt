@@ -61,7 +61,7 @@ if(WIN32)
         target_include_directories(Launcher PRIVATE "${WEBVIEW2_SDK_DIR}/build/native/include")
         target_link_libraries(Launcher PRIVATE "${WEBVIEW2_SDK_DIR}/build/native/x64/WebView2LoaderStatic.lib")
     endif()
-    target_link_libraries(Launcher PRIVATE dwmapi shlwapi ole32 shell32 user32 gdi32 advapi32 uuid version)
+    target_link_libraries(Launcher PRIVATE dwmapi shlwapi ole32 shell32 user32 gdi32 advapi32 uuid version ws2_32)
 
     # Native zero-Python root Bloodborne.exe starter (~130 KiB, static /MT, Hunter's Mark icon)
     add_executable(BloodborneStarter WIN32 bloodborne_starter.cpp launcher.rc)

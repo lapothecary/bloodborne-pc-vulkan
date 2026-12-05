@@ -22,6 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "out"
 GPU_DIR = OUT / "gpu"
+SERVER_DIR = OUT / "server"
+SERVER_LIB_DIR = SERVER_DIR / "lib"
 
 # Core OS, glibc, C++ runtime, graphics driver, display server, and audio server libraries
 # that MUST ALWAYS come from the host OS (never bundle these!).
@@ -93,7 +95,8 @@ SYSTEM_LIB_PREFIXES = (
     "libsoup",
     "libexpat",
     "libffi",
-    "libpcre",
+    "libpcre.so",
+    "libpcre2-8",
     "libmount",
     "libblkid",
     "libselinux",
@@ -123,6 +126,7 @@ SYSTEM_LIB_PREFIXES = (
     "libcuda",
     "libbbgpu.so",
     "libbbnet20.so",
+    "libbbcoop.so",
     "libbbport_dlss.so",
 )
 
@@ -149,7 +153,8 @@ def parse_ldd(path: Path) -> list[tuple[str, Path]]:
     return out
 
 
-def bundle_deps(targets: list[Path]) -> list[Path]:
+def bundle_deps(targets: list[Path], dest_dir: Path = GPU_DIR) -> list[Path]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
     queue: list[Path] = [t for t in targets if t.is_file()]
     visited: set[Path] = set()
     bundled: dict[str, Path] = {}
@@ -163,7 +168,7 @@ def bundle_deps(targets: list[Path]) -> list[Path]:
         for soname, resolved in parse_ldd(cur):
             if is_system_lib(soname):
                 continue
-            dst = GPU_DIR / soname
+            dst = dest_dir / soname
             if soname not in bundled:
                 if resolved.resolve() != dst.resolve():
                     shutil.copy2(resolved, dst)
@@ -171,10 +176,62 @@ def bundle_deps(targets: list[Path]) -> list[Path]:
                 bundled[soname] = dst
                 queue.append(dst)
 
-    print(f"[bundle_linux_deps] Bundled {len(bundled)} shared libraries into {GPU_DIR}")
+    print(f"[bundle_linux_deps] Bundled {len(bundled)} shared libraries into {dest_dir}")
     for name in sorted(bundled):
         print(f"  + {name}")
     return list(bundled.values())
+
+
+def find_qt6_sqlite_plugin() -> Path | None:
+    plugin_roots: list[Path] = []
+    for tool, args in (("qtpaths6", ["--query", "QT_INSTALL_PLUGINS"]),
+                       ("qmake6", ["-query", "QT_INSTALL_PLUGINS"])):
+        if shutil.which(tool):
+            res = run([tool, *args], check=False)
+            p = res.stdout.strip()
+            if p:
+                plugin_roots.append(Path(p))
+    plugin_roots.extend([
+        Path("/usr/lib/x86_64-linux-gnu/qt6/plugins"),
+        Path("/usr/lib/qt6/plugins"),
+        Path("/usr/lib64/qt6/plugins"),
+    ])
+    for root in plugin_roots:
+        cand = root / "sqldrivers" / "libqsqlite.so"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def bundle_server_deps() -> tuple[list[Path], list[Path]]:
+    server_bin = SERVER_DIR / "bb-coop-server"
+    if not server_bin.is_file():
+        return [], []
+    targets = [server_bin]
+    plugins: list[Path] = []
+    qsqlite = find_qt6_sqlite_plugin()
+    if qsqlite is not None:
+        dst_dir = SERVER_DIR / "sqldrivers"
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst_plugin = dst_dir / "libqsqlite.so"
+        shutil.copy2(qsqlite, dst_plugin)
+        os.chmod(dst_plugin, 0o755)
+        targets.append(dst_plugin)
+        plugins.append(dst_plugin)
+        print(f"[bundle_linux_deps] Bundled Qt6 SQLite plugin: {dst_plugin}")
+    else:
+        print("[bundle_linux_deps] WARNING: Qt6 libqsqlite.so not found", file=sys.stderr)
+    (SERVER_DIR / "qt.conf").write_text("[Paths]\nPlugins = .\n", encoding="utf-8")
+    srv_libs = bundle_deps(targets, dest_dir=SERVER_LIB_DIR)
+    if shutil.which("patchelf"):
+        run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/lib:$ORIGIN", str(server_bin)])
+        for lib in srv_libs:
+            if lib.is_file():
+                run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", str(lib)])
+        for plg in plugins:
+            if plg.is_file():
+                run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/../lib:$ORIGIN", str(plg)])
+    return [server_bin], srv_libs + plugins
 
 
 def patch_rpaths(executables: list[Path], libs: list[Path]) -> None:
@@ -233,14 +290,16 @@ def verify_isa_and_tls(own_binaries: list[Path], all_check_files: list[Path]) ->
 
 def main() -> None:
     own_exes = [OUT / "bb-vulkan", OUT / "bb-gpu-capabilities"]
-    own_libs = [GPU_DIR / "libbbgpu.so", GPU_DIR / "libbbnet20.so"]
+    own_libs = [GPU_DIR / "libbbgpu.so", GPU_DIR / "libbbnet20.so", GPU_DIR / "libbbcoop.so"]
     launcher = OUT / "bb-launcher"
 
     bundled_libs = bundle_deps(own_exes + [l for l in own_libs if l.is_file()])
     patch_rpaths(own_exes, [l for l in own_libs if l.is_file()] + bundled_libs)
 
-    own_all = [p for p in own_exes + [launcher] + own_libs if p.is_file()]
-    verify_isa_and_tls(own_all, own_all + bundled_libs)
+    srv_exes, srv_extra = bundle_server_deps()
+
+    own_all = [p for p in own_exes + [launcher] + own_libs + srv_exes if p.is_file()]
+    verify_isa_and_tls(own_all, own_all + bundled_libs + srv_extra)
 
 
 if __name__ == "__main__":

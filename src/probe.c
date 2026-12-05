@@ -754,6 +754,9 @@ int main(int argc, char **argv) {
     patch_guest_tls(segments, ns);
 #endif
     if (!cpu_only) bbgpu_patch_image(image, size);
+    for (uint64_t i = 0; i < ns; ++i)
+        runtime_coop_note_segment((uint64_t)(uintptr_t)(image + segments[i].address), segments[i].size, (unsigned)segments[i].flags);
+    runtime_coop_install(image, module_count ? modules[0].base : size, app0);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Lightweight Qt6::Network (QTcpServer) fallback for Qt6::HttpServer when the optional
+// Qt6HttpServer module is absent (e.g. Arch/minimal Linux or Qt < 6.8).
+#pragma once
+
+#include <QByteArray>
+#include <QDebug>
+#include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QList>
+#include <QObject>
+#include <QRegularExpression>
+#include <QString>
+#include <QStringList>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QUrl>
+#include <QUrlQuery>
+#include <QtGlobal>
+
+#include <QHttpHeaders>
+
+#include <functional>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+class QHttpServerRequest {
+public:
+    enum class Method : quint32 {
+        Unknown = 0x0000,
+        Get     = 0x0001,
+        Put     = 0x0002,
+        Delete  = 0x0004,
+        Post    = 0x0008,
+        Head    = 0x0010,
+        Options = 0x0020,
+        Patch   = 0x0040,
+        Connect = 0x0080,
+        Trace   = 0x0100,
+        AnyKnown = Get | Put | Delete | Post | Head | Options | Patch | Connect | Trace,
+    };
+    Q_DECLARE_FLAGS(Methods, Method)
+
+    Method method() const { return m_method; }
+    QUrl url() const { return m_url; }
+    QUrlQuery query() const { return QUrlQuery(m_url); }
+    const QHttpHeaders& headers() const { return m_headers; }
+    QByteArray body() const { return m_body; }
+    QHostAddress remoteAddress() const { return m_remoteAddress; }
+    quint16 remotePort() const { return m_remotePort; }
+    QHostAddress localAddress() const { return m_localAddress; }
+    quint16 localPort() const { return m_localPort; }
+    QByteArray value(const QByteArray& key) const {
+        return m_headers.value(key).toByteArray();
+    }
+
+    Method m_method = Method::Unknown;
+    QUrl m_url;
+    QHttpHeaders m_headers;
+    QByteArray m_body;
+    QHostAddress m_remoteAddress;
+    quint16 m_remotePort = 0;
+    QHostAddress m_localAddress;
+    quint16 m_localPort = 0;
+};
+Q_DECLARE_OPERATORS_FOR_FLAGS(QHttpServerRequest::Methods)
+
+inline QDebug operator<<(QDebug dbg, QHttpServerRequest::Method m) {
+    switch (m) {
+    case QHttpServerRequest::Method::Get: return dbg << "GET";
+    case QHttpServerRequest::Method::Post: return dbg << "POST";
+    case QHttpServerRequest::Method::Put: return dbg << "PUT";
+    case QHttpServerRequest::Method::Delete: return dbg << "DELETE";
+    case QHttpServerRequest::Method::Head: return dbg << "HEAD";
+    case QHttpServerRequest::Method::Options: return dbg << "OPTIONS";
+    case QHttpServerRequest::Method::Patch: return dbg << "PATCH";
+    default: return dbg << static_cast<int>(m);
+    }
+}
+
+class QHttpServerResponder {
+public:
+    enum class StatusCode : int {
+        Continue = 100,
+        Ok = 200,
+        Created = 201,
+        Accepted = 202,
+        NoContent = 204,
+        MovedPermanently = 301,
+        Found = 302,
+        NotModified = 304,
+        BadRequest = 400,
+        Unauthorized = 401,
+        Forbidden = 403,
+        NotFound = 404,
+        MethodNotAllowed = 405,
+        Conflict = 409,
+        PayloadTooLarge = 413,
+        UnsupportedMediaType = 415,
+        TooManyRequests = 429,
+        InternalServerError = 500,
+        NotImplemented = 501,
+        BadGateway = 502,
+        ServiceUnavailable = 503,
+    };
+
+    explicit QHttpServerResponder(QTcpSocket* socket, bool head_only = false)
+        : m_socket(socket), m_headOnly(head_only) {}
+
+    void sendResponse(const class QHttpServerResponse& response);
+
+private:
+    QTcpSocket* m_socket = nullptr;
+    bool m_headOnly = false;
+    bool m_sent = false;
+};
+
+class QHttpServerResponse {
+public:
+    using StatusCode = QHttpServerResponder::StatusCode;
+
+    explicit QHttpServerResponse(StatusCode status = StatusCode::Ok) : m_status(status) {}
+
+    QHttpServerResponse(const QByteArray& mimeType, const QByteArray& data,
+                        StatusCode status = StatusCode::Ok)
+        : m_status(status), m_data(data) {
+        if (!mimeType.isEmpty()) {
+            m_headers.append(QByteArrayLiteral("Content-Type"), mimeType);
+        }
+    }
+
+    QHttpServerResponse(const char* mimeType, const QByteArray& data,
+                        StatusCode status = StatusCode::Ok)
+        : QHttpServerResponse(QByteArray(mimeType), data, status) {}
+
+    QHttpServerResponse(const char* mimeType, const char* data,
+                        StatusCode status = StatusCode::Ok)
+        : QHttpServerResponse(QByteArray(mimeType), QByteArray(data), status) {}
+
+    QHttpServerResponse(const QString& data, StatusCode status = StatusCode::Ok)
+        : QHttpServerResponse(QByteArrayLiteral("text/plain; charset=utf-8"), data.toUtf8(),
+                              status) {}
+
+    QHttpServerResponse(const QByteArray& data, StatusCode status = StatusCode::Ok)
+        : QHttpServerResponse(QByteArrayLiteral("application/octet-stream"), data, status) {}
+
+    QHttpServerResponse(const QJsonObject& obj, StatusCode status = StatusCode::Ok)
+        : QHttpServerResponse(QByteArrayLiteral("application/json"),
+                              QJsonDocument(obj).toJson(QJsonDocument::Compact), status) {}
+
+    QHttpServerResponse(const QJsonArray& arr, StatusCode status = StatusCode::Ok)
+        : QHttpServerResponse(QByteArrayLiteral("application/json"),
+                              QJsonDocument(arr).toJson(QJsonDocument::Compact), status) {}
+
+    StatusCode statusCode() const { return m_status; }
+    const QByteArray& data() const { return m_data; }
+    QHttpHeaders headers() const { return m_headers; }
+    void setHeaders(QHttpHeaders headers) { m_headers = std::move(headers); }
+    void setHeaders(const QHttpHeaders& headers, bool /*unused*/) { m_headers = headers; }
+
+private:
+    StatusCode m_status = StatusCode::Ok;
+    QByteArray m_data;
+    QHttpHeaders m_headers;
+};
+
+class QHttpServer : public QObject {
+public:
+    explicit QHttpServer(QObject* parent = nullptr) : QObject(parent) {}
+
+    bool bind(QTcpServer* server);
+
+    template <typename Handler>
+    bool route(const QString& rule, QHttpServerRequest::Methods methods, Handler&& handler) {
+        return addRouteImpl(rule, methods, std::forward<Handler>(handler));
+    }
+
+    template <typename Handler>
+    bool route(const QString& rule, Handler&& handler) {
+        return addRouteImpl(rule, QHttpServerRequest::Method::AnyKnown,
+                            std::forward<Handler>(handler));
+    }
+
+    template <typename Context, typename Handler>
+    void setMissingHandler(Context* /*ctx*/, Handler&& handler) {
+        m_missingHandler = [fn = std::forward<Handler>(handler)](const QHttpServerRequest& req,
+                                                                 QHttpServerResponder& resp) {
+            fn(req, resp);
+        };
+    }
+
+private:
+    struct RouteEntry {
+        QRegularExpression regex;
+        int argCount = 0;
+        QHttpServerRequest::Methods methods = QHttpServerRequest::Method::AnyKnown;
+        std::function<void(const QStringList&, const QHttpServerRequest&, QHttpServerResponder&)>
+            invoke;
+    };
+
+    static QRegularExpression compileRule(const QString& rule, int& argCountOut);
+    void dispatchRequest(const QHttpServerRequest& req, QHttpServerResponder& resp);
+    void handleConnection(QTcpSocket* socket);
+
+    template <typename Handler>
+    bool addRouteImpl(const QString& rule, QHttpServerRequest::Methods methods, Handler&& handler) {
+        using Fn = std::decay_t<Handler>;
+        int argCount = 0;
+        QRegularExpression rx = compileRule(rule, argCount);
+        RouteEntry entry;
+        entry.regex = std::move(rx);
+        entry.argCount = argCount;
+        entry.methods = methods;
+        entry.invoke = [fn = Fn(std::forward<Handler>(handler)), argCount](
+                           const QStringList& args, const QHttpServerRequest& req,
+                           QHttpServerResponder& resp) {
+            auto send = [&](auto&& result) { resp.sendResponse(result); };
+            if constexpr (std::is_invocable_r_v<QHttpServerResponse, Fn>) {
+                (void)args;
+                (void)req;
+                (void)argCount;
+                send(fn());
+            } else if constexpr (std::is_invocable_r_v<QHttpServerResponse, Fn,
+                                                       const QHttpServerRequest&>) {
+                (void)args;
+                (void)argCount;
+                send(fn(req));
+            } else if constexpr (std::is_invocable_v<Fn, const QHttpServerRequest&,
+                                                     QHttpServerResponder&>) {
+                (void)args;
+                (void)argCount;
+                fn(req, resp);
+            } else if constexpr (std::is_invocable_r_v<QHttpServerResponse, Fn, const QString&,
+                                                       const QHttpServerRequest&>) {
+                send(fn(args.value(0), req));
+            } else if constexpr (std::is_invocable_v<Fn, const QString&, const QHttpServerRequest&,
+                                                     QHttpServerResponder&>) {
+                fn(args.value(0), req, resp);
+            } else if constexpr (std::is_invocable_r_v<QHttpServerResponse, Fn, const QString&,
+                                                       const QString&, const QHttpServerRequest&>) {
+                send(fn(args.value(0), args.value(1), req));
+            } else if constexpr (std::is_invocable_v<Fn, const QString&, const QString&,
+                                                     const QHttpServerRequest&,
+                                                     QHttpServerResponder&>) {
+                fn(args.value(0), args.value(1), req, resp);
+            } else if constexpr (std::is_invocable_r_v<QHttpServerResponse, Fn, const QString&>) {
+                (void)req;
+                send(fn(args.value(0)));
+            } else if constexpr (std::is_invocable_r_v<QHttpServerResponse, Fn, const QString&,
+                                                       const QString&>) {
+                (void)req;
+                send(fn(args.value(0), args.value(1)));
+            } else {
+                static_assert(sizeof(Fn) == 0, "Unsupported QHttpServer route handler signature");
+            }
+        };
+        m_routes.push_back(std::move(entry));
+        return true;
+    }
+
+    std::vector<RouteEntry> m_routes;
+    std::function<void(const QHttpServerRequest&, QHttpServerResponder&)> m_missingHandler;
+};

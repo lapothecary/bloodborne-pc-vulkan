@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "../gpu/shim/bb_env.h"
+#include "gpu/bbcoop_api.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -688,6 +689,7 @@ int runtime_file_host_path(const char *guest,char *out,size_t size) {
     return runtime_remote_fetch(out);
 }
 static int64_t do_open(const char *guest,int flags,int mode) {
+    if (guest) bbcoop_file_opened(guest);
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));

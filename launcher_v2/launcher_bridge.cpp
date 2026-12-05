@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -22,9 +23,16 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -39,6 +47,14 @@ std::string Trim(std::string s) {
     s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
     s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
     return s;
+}
+
+bool HasJsonKey(const std::string& json, const std::string& key) {
+    const std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return false;
+    pos = json.find(':', pos + needle.size());
+    return pos != std::string::npos;
 }
 
 std::string ExtractJsonField(const std::string& json, const std::string& key) {
@@ -259,6 +275,131 @@ int RunProcessStreaming(const std::vector<std::string>& argv,
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 #endif
+
+#ifdef _WIN32
+void EnsureWinsock() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        WSADATA wsa{};
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+}
+#endif
+
+bool IsTcpPortOpen(const char* host, uint16_t port, int timeout_ms = 120) {
+#ifdef _WIN32
+    EnsureWinsock();
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET) return false;
+    u_long nb = 1;
+    ioctlsocket(fd, FIONBIO, &nb);
+#else
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+#ifdef _WIN32
+        closesocket(fd);
+#else
+        close(fd);
+#endif
+        return false;
+    }
+
+    int rc = connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    bool open = false;
+    if (rc == 0) {
+        open = true;
+    } else {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        timeval tv{};
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        if (select(static_cast<int>(fd + 1), nullptr, &wfds, nullptr, &tv) > 0) {
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0) {
+                open = true;
+            }
+        }
+    }
+#ifdef _WIN32
+    closesocket(fd);
+#else
+    close(fd);
+#endif
+    return open;
+}
+
+std::string DetectLanIp() {
+#ifdef _WIN32
+    EnsureWinsock();
+    SOCKET fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd == INVALID_SOCKET) return "127.0.0.1";
+#else
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return "127.0.0.1";
+#endif
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(80);
+    inet_pton(AF_INET, "8.8.8.8", &dst.sin_addr);
+    std::string out = "127.0.0.1";
+    if (connect(fd, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) == 0) {
+        sockaddr_in local{};
+        socklen_t len = sizeof(local);
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0) {
+            char buf[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf)) && buf[0] != '\0') {
+                out = buf;
+            }
+        }
+    }
+#ifdef _WIN32
+    closesocket(fd);
+#else
+    close(fd);
+#endif
+    return out;
+}
+
+std::string SanitizeHostInput(std::string s) {
+    s = Trim(std::move(s));
+    const size_t scheme = s.find("://");
+    if (scheme != std::string::npos) s = s.substr(scheme + 3);
+    const size_t slash = s.find('/');
+    if (slash != std::string::npos) s = s.substr(0, slash);
+    if (!s.empty() && s[0] != '[') {
+        const size_t colon = s.find(':');
+        if (colon != std::string::npos) s = s.substr(0, colon);
+    }
+    std::string clean;
+    clean.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '.' || c == '-' || c == '_') clean.push_back(static_cast<char>(c));
+    }
+    return clean;
+}
+
+std::string SanitizeNickname(std::string s) {
+    s = Trim(std::move(s));
+    std::string clean;
+    clean.reserve(std::min<size_t>(s.size(), 24));
+    for (unsigned char c : s) {
+        if (clean.size() >= 24) break;
+        if (c >= 0x20 && c < 0x7f && c != '=' && c != '\r' && c != '\n' && c != '\t') {
+            clean.push_back(static_cast<char>(c));
+        }
+    }
+    return clean;
+}
 
 }  // namespace
 
@@ -917,6 +1058,203 @@ std::string LauncherBridge::BuildUpdateJson() const {
     return os.str();
 }
 
+fs::path LauncherBridge::FindCoopServerBinary() const {
+    std::error_code ec;
+#ifdef _WIN32
+    const fs::path cands[] = {
+        ctx_.package_dir / "server" / "bb-coop-server.exe",
+        ctx_.package_dir / "bin" / "bb-coop-server.exe",
+    };
+#else
+    const fs::path cands[] = {
+        ctx_.package_dir / "server" / "bb-coop-server",
+        ctx_.package_dir / "out" / "server" / "bb-coop-server",
+    };
+#endif
+    for (const auto& p : cands) {
+        if (fs::is_regular_file(p, ec)) return p;
+    }
+    return {};
+}
+
+fs::path LauncherBridge::StageCoopServerData(const fs::path& server_dir,
+                                             const fs::path& user_dir) const {
+    const fs::path data_dir = user_dir / "coop_server_data";
+    std::error_code ec;
+    fs::create_directories(data_dir, ec);
+    for (const char* fn : {"worlds.cfg", "scoreboards.cfg"}) {
+        const fs::path src = server_dir / fn;
+        const fs::path dst = data_dir / fn;
+        if (fs::is_regular_file(src, ec) && !fs::is_regular_file(dst, ec)) {
+            fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+        }
+    }
+    for (const char* sub : {"data", "backend"}) {
+        const fs::path src = server_dir / sub;
+        const fs::path dst = data_dir / sub;
+        if (fs::is_directory(src, ec)) {
+            fs::copy(src, dst,
+                     fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        }
+    }
+    const fs::path cfg = data_dir / "shadnet.cfg";
+    if (!fs::is_regular_file(cfg, ec)) {
+        const fs::path src_cfg = server_dir / "shadnet.cfg";
+        if (fs::is_regular_file(src_cfg, ec)) {
+            fs::copy_file(src_cfg, cfg, fs::copy_options::overwrite_existing, ec);
+        } else {
+            std::ofstream f(cfg);
+            if (f) {
+                f << "[General]\n"
+                  << "Host=0.0.0.0\n"
+                  << "UnsecuredPort=31313\n"
+                  << "MatchingUdpPort=31314\n"
+                  << "WebApiPort=31315\n"
+                  << "StatsPort=31320\n"
+                  << "BloodborneBackend=true\n"
+                  << "BloodborneSeamlessCoop=true\n"
+                  << "CheckServerBuild=false\n"
+                  << "TcpLocalOnly=false\n"
+                  << "MakeAccountsAtSignIn=true\n"
+                  << "BackendPort=20443\n"
+                  << "BackendFolder=./backend\n"
+                  << "Hosted=false\n";
+            }
+        }
+    }
+    return data_dir;
+}
+
+bool LauncherBridge::StartCoopServer() const {
+    if (IsTcpPortOpen("127.0.0.1", 31315, 100)) return true;
+    const fs::path bin = FindCoopServerBinary();
+    if (bin.empty()) return false;
+    const fs::path data_dir = StageCoopServerData(bin.parent_path(), ResolveUserDir());
+    const fs::path log_path = data_dir / "server.log";
+    const fs::path pid_path = data_dir / "server.pid";
+    long long child_pid = -1;
+
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = CreateFileW(log_path.wstring().c_str(), GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    if (hLog != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hLog;
+        si.hStdError = hLog;
+        si.hStdInput = nullptr;
+    }
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = QuoteWinArg(bin.wstring());
+    std::wstring cwd_w = data_dir.wstring();
+    BOOL ok = CreateProcessW(bin.wstring().c_str(), cmd.data(), nullptr, nullptr,
+                             hLog != INVALID_HANDLE_VALUE ? TRUE : FALSE,
+                             CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr,
+                             cwd_w.c_str(), &si, &pi);
+    if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+    if (!ok) return false;
+    child_pid = static_cast<long long>(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+#else
+    const fs::path srv_lib = bin.parent_path() / "lib";
+    std::error_code ec;
+    const bool has_srv_lib = fs::is_directory(srv_lib, ec);
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setsid();
+        int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+        }
+        if (has_srv_lib) {
+            const char* prev = std::getenv("LD_LIBRARY_PATH");
+            std::string ld = srv_lib.string();
+            if (prev && prev[0] != '\0') ld += ":" + std::string(prev);
+            setenv("LD_LIBRARY_PATH", ld.c_str(), 1);
+        }
+        (void)chdir(data_dir.c_str());
+        execl(bin.c_str(), bin.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    child_pid = static_cast<long long>(pid);
+#endif
+
+    if (child_pid > 0) {
+        std::ofstream pf(pid_path);
+        if (pf) pf << child_pid << "\n";
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (IsTcpPortOpen("127.0.0.1", 31315, 80) && IsTcpPortOpen("127.0.0.1", 20443, 80)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    return IsTcpPortOpen("127.0.0.1", 31315, 100);
+}
+
+bool LauncherBridge::StopCoopServer() const {
+    const fs::path pid_path = ResolveUserDir() / "coop_server_data" / "server.pid";
+    long long pid_val = -1;
+    {
+        std::ifstream pf(pid_path);
+        if (pf) pf >> pid_val;
+    }
+    if (pid_val > 0) {
+#ifdef _WIN32
+        HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid_val));
+        if (hProc) {
+            TerminateProcess(hProc, 0);
+            CloseHandle(hProc);
+        }
+#else
+        kill(static_cast<pid_t>(pid_val), SIGTERM);
+#endif
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!IsTcpPortOpen("127.0.0.1", 31315, 50)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    if (IsTcpPortOpen("127.0.0.1", 31315, 60)) {
+#ifdef _WIN32
+        RunProcessStreaming({"taskkill", "/IM", "bb-coop-server.exe", "/F"},
+                            ctx_.package_dir, nullptr, nullptr);
+#else
+        RunProcessStreaming({"pkill", "-x", "bb-coop-server"},
+                            ctx_.package_dir, nullptr, nullptr);
+#endif
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+#ifndef _WIN32
+    if (pid_val > 0) {
+        int st = 0;
+        waitpid(static_cast<pid_t>(pid_val), &st, WNOHANG);
+    }
+#endif
+    std::error_code ec;
+    fs::remove(pid_path, ec);
+    return !IsTcpPortOpen("127.0.0.1", 31315, 80);
+}
+
+std::string LauncherBridge::BuildCoopServerJson() const {
+    const bool avail = !FindCoopServerBinary().empty();
+    const bool running = IsTcpPortOpen("127.0.0.1", 31315, 80);
+    const std::string lan_ip = DetectLanIp();
+    std::ostringstream os;
+    os << "{\"available\":" << (avail ? "true" : "false")
+       << ",\"running\":" << (running ? "true" : "false")
+       << ",\"lanIp\":\"" << JsonEscape(lan_ip) << "\"}";
+    return os.str();
+}
+
 std::string LauncherBridge::BuildStateJson() const {
     const fs::path game_dir = ResolveGameDir();
     const bool valid = IsValidGameDir(game_dir);
@@ -934,7 +1272,18 @@ std::string LauncherBridge::BuildStateJson() const {
     if (bgm_track != "hunters_dream" && bgm_track != "omen") bgm_track = "hunters_dream";
 
     std::string online_pool = ReadIniValue("online_pool", "offline");
+    if (online_pool == "seamless") online_pool = "yharnam_together";
     bool online_upnp = ReadIniValue("online_upnp", "1") != "0";
+
+    std::string coop_mode = ReadIniValue("coop_mode", "host");
+    if (coop_mode != "host" && coop_mode != "join") coop_mode = "host";
+    std::string coop_ip = ReadIniValue("coop_server_ip", "127.0.0.1");
+    if (coop_ip.empty()) coop_ip = "127.0.0.1";
+    std::string coop_nick = ReadIniValue("coop_nickname", "");
+    bool coop_no_glow = ReadIniValue("coop_no_phantom_glow", "1") != "0";
+    const bool coop_srv_avail = !FindCoopServerBinary().empty();
+    const bool coop_srv_running = IsTcpPortOpen("127.0.0.1", 31315, 80);
+    const std::string coop_lan_ip = DetectLanIp();
 
     std::ostringstream os;
     os << "{"
@@ -954,6 +1303,13 @@ std::string LauncherBridge::BuildStateJson() const {
        << "\"recipePsos\":" << (recipes.gfx_psos + recipes.cs_psos) << ","
        << "\"onlinePool\":\"" << JsonEscape(online_pool) << "\","
        << "\"onlineUpnp\":" << (online_upnp ? "true" : "false") << ","
+       << "\"coopMode\":\"" << JsonEscape(coop_mode) << "\","
+       << "\"coopServerIp\":\"" << JsonEscape(coop_ip) << "\","
+       << "\"coopNickname\":\"" << JsonEscape(coop_nick) << "\","
+       << "\"coopNoPhantomGlow\":" << (coop_no_glow ? "true" : "false") << ","
+       << "\"coopLanIp\":\"" << JsonEscape(coop_lan_ip) << "\","
+       << "\"coopServerAvailable\":" << (coop_srv_avail ? "true" : "false") << ","
+       << "\"coopServerRunning\":" << (coop_srv_running ? "true" : "false") << ","
        << "\"mods\":" << BuildModsJson()
        << "}";
     return os.str();
@@ -1036,13 +1392,46 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
         return BuildStateJson();
     }
     if (action == "setOnline") {
-        const std::string pool = ExtractJsonField(payload, "onlinePool");
-        if (pool == "offline" || pool == "local_chalice" || pool == "seamless" || pool == "dream") {
+        std::string pool = ExtractJsonField(payload, "onlinePool");
+        if (pool == "seamless") pool = "yharnam_together";
+        if (pool == "offline" || pool == "local_chalice" || pool == "yharnam_together" || pool == "dream") {
             WriteIniValue("online_pool", pool);
         }
         const std::string upnp = ExtractJsonField(payload, "onlineUpnp");
         if (upnp == "true" || upnp == "false") WriteIniValue("online_upnp", upnp == "true" ? "1" : "0");
         return BuildStateJson();
+    }
+    if (action == "setCoopSettings") {
+        if (HasJsonKey(payload, "coopMode")) {
+            const std::string mode = ExtractJsonField(payload, "coopMode");
+            if (mode == "host" || mode == "join") WriteIniValue("coop_mode", mode);
+        }
+        if (HasJsonKey(payload, "coopServerIp")) {
+            std::string ip = SanitizeHostInput(ExtractJsonField(payload, "coopServerIp"));
+            if (ip.empty()) ip = "127.0.0.1";
+            WriteIniValue("coop_server_ip", ip);
+        }
+        if (HasJsonKey(payload, "coopNickname")) {
+            WriteIniValue("coop_nickname", SanitizeNickname(ExtractJsonField(payload, "coopNickname")));
+        }
+        if (HasJsonKey(payload, "coopNoPhantomGlow")) {
+            const std::string ng = ExtractJsonField(payload, "coopNoPhantomGlow");
+            if (ng == "true" || ng == "false") {
+                WriteIniValue("coop_no_phantom_glow", ng == "true" ? "1" : "0");
+            }
+        }
+        return BuildStateJson();
+    }
+    if (action == "startCoopServer") {
+        StartCoopServer();
+        return BuildStateJson();
+    }
+    if (action == "stopCoopServer") {
+        StopCoopServer();
+        return BuildStateJson();
+    }
+    if (action == "getCoopStatus") {
+        return BuildCoopServerJson();
     }
     if (action == "pickGameFolder") {
         if (folder_picker_) {

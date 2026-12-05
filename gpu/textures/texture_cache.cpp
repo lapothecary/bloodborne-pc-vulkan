@@ -7,7 +7,9 @@
 
 #include <xxhash.h>
 
+#include "bbcoop_api.h"
 #include "bbport_button_prompts.h"
+#include "bbport_portraits.h"
 #include "bbport_settings.h"
 #include "common/assert.h"
 #include "common/hash.h"
@@ -39,6 +41,52 @@ u64 FoundSlot(const ImageInfo& info, TextureCache::BindingType type, bool exact_
 }
 
 } // namespace
+
+void TextureCache::NotePortraitTexture(Image& image) {
+    const auto format = image.info.pixel_format;
+    if (image.info.size.width != BbPortraits::ModelWidth ||
+        image.info.size.height != BbPortraits::ModelHeight ||
+        (format != vk::Format::eR8G8B8A8Srgb && format != vk::Format::eB8G8R8A8Srgb) ||
+        !True(image.flags & ImageFlagBits::GpuModified)) {
+        return;
+    }
+    static std::atomic<s64> captured_at{0};
+    const s64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    s64 last = captured_at.load(std::memory_order_relaxed);
+    if (now - last < 500 || !captured_at.compare_exchange_strong(last, now)) {
+        return;
+    }
+    const u32 width = image.info.size.width;
+    const u32 height = image.info.size.height;
+    const u32 size = width * height * 4u;
+    const bool bgra = format == vk::Format::eB8G8R8A8Srgb;
+    const auto download = runtime.GetStagingPool().Request(size, MemoryType::HostCached, 16, true);
+    const vk::BufferImageCopy copy = {
+        .bufferOffset = download.offset,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                             .mipLevel = 0,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1},
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {width, height, 1},
+    };
+    runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1});
+    scheduler.DeferPriorityOperation([this, download, size, width, height, bgra] {
+        download.Invalidate();
+        std::vector<u8> rgba(download.mapped, download.mapped + size);
+        if (bgra) {
+            for (size_t at = 0; at < rgba.size(); at += 4) {
+                std::swap(rgba[at], rgba[at + 2]);
+            }
+        }
+        bbcoop_portrait_model(rgba.data(), int(width), int(height));
+        runtime.GetStagingPool().FreeDeferred(download);
+    });
+}
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                            Vulkan::Runtime& runtime_, BbCp::CommandProcessor* command_processor_,
@@ -662,6 +710,9 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     }
     image.usage.render_target = 1;
     UpdateImage(image_id);
+    if (bbcoop_active() && bbcoop_portrait_offscreen_wanted() != 0) {
+        NotePortraitTexture(image);
+    }
     // Its metadata surfaces.
     if (const VAddr cmask = desc.info.meta_info.cmask_addr) {
         surface_metas.emplace(cmask, MetaInfo{.type = MetaType::CMask});

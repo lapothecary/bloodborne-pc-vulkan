@@ -291,6 +291,8 @@ def main():
     parser.add_argument('--enabled', choices=('0', '1'), default='1')
     parser.add_argument('--saves', type=Path, help='the save folder, copied when the set of mods changes')
     parser.add_argument('--state', type=Path, help='where the last launch\'s set of mods is kept')
+    parser.add_argument('--extra-mod', action='append', default=[], type=Path,
+                        help='extra read-only overlay folder (e.g. Yharnam Together patched boss events)')
     args = parser.parse_args()
     base_game, patch_game = game_check.resolve_patch_pair(args.game)
     layers = []
@@ -311,6 +313,13 @@ def main():
                 layers.append((name, args.mods_dir / name))
     if args.saves and args.state:
         backup_saves(args.saves, args.state, [name for name, _ in layers])
+    extra_dirs = list(args.extra_mod)
+    env_extra = os.environ.get('BB_COOP_EVENTS_DIR', '').strip()
+    if env_extra:
+        extra_dirs.append(Path(env_extra))
+    for extra in extra_dirs:
+        if extra.is_dir() and content_root(extra):
+            layers.append((extra.name, extra))
     print(build_overlay(base_game, args.out, layers, patch=patch_game))
 
 

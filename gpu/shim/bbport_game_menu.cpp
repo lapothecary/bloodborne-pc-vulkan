@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "common/types.h"
 #include "bbport_game_menu.h"
+#include "../bbcoop_api.h"
 #include "bbport_fast_load.h"
+#include "bbport_trade_menu.h"
 
 #include <new>
 #include <sys/mman.h>
@@ -303,6 +305,9 @@ bool RussianTexts() {
 // the 6 dynamic rows inside the unified Controls page, and the 6 dynamic rows inside Display):
 // fixed buffers rewritten in place, so a text the game holds stays valid.
 constexpr u32 DynamicBase = IdBase + 0x8000;
+constexpr u32 CoopDynamicBase = IdBase + 0x9000;
+constexpr int CoopDynamicSlots = 8;
+std::u16string coop_dynamic_texts[CoopDynamicSlots];
 constexpr std::size_t DynamicLength = 128;
 struct DynamicText {
     char16_t english[DynamicLength]{}, russian[DynamicLength]{};
@@ -589,11 +594,26 @@ std::vector<Row> controls_rows;
 std::vector<Row> env_audio_rows;
 u32 exit_game_name = 0;
 u32 exit_game_help = 0;
+u32 team_page_name = 0, team_page_help = 0, team_row_name = 0, team_row_help = 0, team_row_value = 0;
+u32 map_page_name = 0, map_page_help = 0, map_row_name = 0, map_row_help = 0;
 
 void DefineTexts() {
     exit_game_name = AddText("Exit Game", "Выйти из игры");
     exit_game_help = AddText("Exit Bloodborne and return to desktop.",
                              "Выйти из Bloodborne на рабочий стол.");
+    team_page_name = AddText("Co-op Team", "Кооператив");
+    team_page_help = AddText("Manage your co-op team, invite players, or join a hunt",
+                             "Управление отрядом, приглашения и поиск охоты");
+    team_row_name = AddText("Team screen", "Экран команды");
+    team_row_help = AddText("The team screen is open over the game",
+                            "Экран команды открыт поверх игры");
+    team_row_value = AddText("Open", "Открыт");
+    map_page_name = AddText("Map", "Карта");
+    map_page_help = AddText("View the world map, teammates, and travel to a lit lamp",
+                            "Карта мира, союзники и перемещение к зажжённой лампе");
+    map_row_name = AddText("Map screen", "Экран карты");
+    map_row_help = AddText("The map is open over the game",
+                           "Карта открыта поверх игры");
     const u32 off = AddText("Off", "Выкл"), on = AddText("On", "Вкл");
     const std::vector<u32> toggle = {off, on};
     const auto page = [](const char* en, const char* ru, const char* help_en, const char* help_ru,
@@ -856,6 +876,88 @@ void* const factories[MaxPages] = {
     reinterpret_cast<void*>(&PageFactory<0>), reinterpret_cast<void*>(&PageFactory<1>),
     reinterpret_cast<void*>(&PageFactory<2>), reinterpret_cast<void*>(&PageFactory<3>),
     reinterpret_cast<void*>(&PageFactory<4>), reinterpret_cast<void*>(&PageFactory<5>)};
+
+// ---- Yharnam Together System -> Co-op Team & Map pages (shown only when bbcoop_active()) ----
+int coop_team_value = 0;
+int coop_map_value = 0;
+const int coop_page_default = 0;
+
+void PS4_SYSV_ABI CoopTeamRows(void* page, void*) {
+    using Push = void (PS4_SYSV_ABI*)(void*, void*);
+    using AddRow = void (PS4_SYSV_ABI*)(void*, void*, int*, void*, const int*);
+    using Make = void* (PS4_SYSV_ABI*)(void*, u32, u32);
+    alignas(16) u8 pair[2 * TextSize] = {};
+    MakeTexts(pair, team_row_name, team_row_help);
+    auto* list = static_cast<u8*>(::operator new(ListSize, std::align_val_t{16}));
+    std::memset(list, 0, ListSize);
+    alignas(16) u8 value[ValueSize] = {};
+    Game<Make>(MakeText)(value + 8, TextName, team_row_value);
+    Game<Push>(ListPush)(list, value);
+    DestroyText(value + 8);
+    coop_team_value = 0;
+    Game<AddRow>(ListRow)(page, pair, &coop_team_value, list, &coop_page_default);
+    DestroyValues(list, ListCountOffset);
+    ::operator delete(list, std::align_val_t{16});
+    DestroyTexts(pair);
+    bbcoop_team_menu(1);
+}
+void* PS4_SYSV_ABI CoopTeamContent(void* a, void* b) {
+    using Open = void* (PS4_SYSV_ABI*)(void*, void*, const char*, void*, u64, u64);
+    building_page = -1;
+    return Game<Open>(OpenPage)(a, b, Game<const char*>(ControlsLayout.name),
+                                reinterpret_cast<void*>(&CoopTeamRows), 0, 0);
+}
+void* PS4_SYSV_ABI CoopTeamPageFactory(void* out, void* arg) {
+    return Factory(out, arg, reinterpret_cast<void*>(&CoopTeamContent), -1);
+}
+
+void PS4_SYSV_ABI CoopMapRows(void* page, void*) {
+    using Push = void (PS4_SYSV_ABI*)(void*, void*);
+    using AddRow = void (PS4_SYSV_ABI*)(void*, void*, int*, void*, const int*);
+    using Make = void* (PS4_SYSV_ABI*)(void*, u32, u32);
+    alignas(16) u8 pair[2 * TextSize] = {};
+    MakeTexts(pair, map_row_name, map_row_help);
+    auto* list = static_cast<u8*>(::operator new(ListSize, std::align_val_t{16}));
+    std::memset(list, 0, ListSize);
+    alignas(16) u8 value[ValueSize] = {};
+    Game<Make>(MakeText)(value + 8, TextName, team_row_value);
+    Game<Push>(ListPush)(list, value);
+    DestroyText(value + 8);
+    coop_map_value = 0;
+    Game<AddRow>(ListRow)(page, pair, &coop_map_value, list, &coop_page_default);
+    DestroyValues(list, ListCountOffset);
+    ::operator delete(list, std::align_val_t{16});
+    DestroyTexts(pair);
+    bbcoop_map_menu(1);
+}
+void* PS4_SYSV_ABI CoopMapContent(void* a, void* b) {
+    using Open = void* (PS4_SYSV_ABI*)(void*, void*, const char*, void*, u64, u64);
+    building_page = -1;
+    return Game<Open>(OpenPage)(a, b, Game<const char*>(ControlsLayout.name),
+                                reinterpret_cast<void*>(&CoopMapRows), 0, 0);
+}
+void* PS4_SYSV_ABI CoopMapPageFactory(void* out, void* arg) {
+    return Factory(out, arg, reinterpret_cast<void*>(&CoopMapContent), -1);
+}
+
+const char16_t* SignInDialogText() {
+    BbGameMenu::SignInWords words;
+    if (!BbGameMenu::SignInNotice(words, true)) {
+        return nullptr;
+    }
+    const std::string text = words.what + "\n" + words.check;
+    static std::mutex made_mutex;
+    static std::map<std::string, std::u16string> made;
+    std::scoped_lock lock{made_mutex};
+    auto [it, added] = made.try_emplace(text);
+    if (added) {
+        it->second = Utf16(text.c_str());
+        std::printf("Game menu: co-op sign-in notice: %s | %s\n", words.what.c_str(),
+                    words.check.c_str());
+        std::fflush(stdout);
+    }
+    return it->second.c_str();
+}
 
 // ---- Unified System -> Controls Window (Keybinds + Mouse + Camera/Controller) ----
 enum class CapturePhase { WaitInitialRelease, WaitPressAndRelease, WaitEscapeRelease };
@@ -4194,6 +4296,14 @@ void PS4_SYSV_ABI CommitPageToOptionsHook(BbMenuEngine::CSOptionsData* dst, cons
 }
 
 const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 category, u32 id) {
+    if (id >= CoopDynamicBase && id < CoopDynamicBase + u32(CoopDynamicSlots)) {
+        return coop_dynamic_texts[id - CoopDynamicBase].c_str();
+    }
+    if (bbcoop_active() && bbcoop_is_psn_sign_in_text(category, id)) {
+        if (const char16_t* reason = SignInDialogText()) {
+            return reason;
+        }
+    }
     if (OurText(id)) {
         // BB_GAME_MENU_TRACE=1: how often the game asks for our texts (per 2 s).
         static const bool count = [] {
@@ -4325,6 +4435,15 @@ void* PS4_SYSV_ABI AddHook(void* menu, void* pair, void* function, void* out) {
     if (screen_sound && item_text == screen_sound) {
         for (std::size_t i = 0; i < pages.size() && i < MaxPages; ++i) {
             AddItem(menu, pages[i].name, pages[i].help, factories[i]);
+        }
+        if (bbcoop_active()) {
+            bbcoop_lobby lobby;
+            if (bbcoop_lobby_view(&lobby)) {
+                AddItem(menu, team_page_name, team_page_help,
+                        reinterpret_cast<void*>(&CoopTeamPageFactory));
+            }
+            AddItem(menu, map_page_name, map_page_help,
+                    reinterpret_cast<void*>(&CoopMapPageFactory));
         }
     }
     return result;
@@ -4474,6 +4593,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         Detour(image, BbMenuEngine::Vma::CommitPageToOptions, AddPageItemPrologue,
                sizeof(AddPageItemPrologue), reinterpret_cast<void*>(&CommitPageToOptionsHook),
                reinterpret_cast<void**>(&commit_page_to_options_original), cursor);
+    if (ok && bbcoop_active()) {
+        BbTradeMenu::PatchImage(image, size, cursor);
+    }
     mprotect(stubs, page, PROT_READ | PROT_EXEC);
     std::printf("Game menu: %s (Title Exit Game + unified Controls + %zu pages in System)\n",
                 ok ? "the port's pages are in" : "hooks failed, off", pages.size());
@@ -4656,6 +4778,82 @@ void Poll() {
     if (saved) {
         BbSettings::Save();
     }
+}
+
+bool SignInNotice(SignInWords& words, bool game_language) {
+    if (!bbcoop_active()) {
+        return false;
+    }
+    char server[96] = {};
+    char reason[128] = {};
+    const int problem = bbcoop_sign_in_problem(server, sizeof(server), reason, sizeof(reason));
+    if (problem == BBCOOP_SIGN_IN_OK) {
+        return false;
+    }
+    const BbSettings::MenuLanguage game = BbSettings::GameLanguage();
+    const auto T = [&](const char* english, const char* russian) {
+        return game_language ? BbSettings::Translate(game, english, russian)
+                             : BbSettings::MenuText(english, russian);
+    };
+    const char* what = nullptr;
+    const char* check = nullptr;
+    switch (problem) {
+    case BBCOOP_SIGN_IN_REFUSED:
+        words.what = reason;
+        words.check = T("Update the game and the server to the same release, then start the game again.",
+                        "Обновите игру и сервер до одной версии и запустите игру снова.");
+        return true;
+    case BBCOOP_SIGN_IN_NO_ANSWER:
+        what = T("Can't reach the co-op server at %s", "Нет связи с кооп-сервером %s");
+        check = T("The server may not be started, a firewall may be blocking it, or the address is wrong. "
+                  "Fix it, then start the game again.",
+                  "Возможно, сервер не запущен, его блокирует брандмауэр или адрес неверен. "
+                  "Исправьте это и запустите игру снова.");
+        break;
+    case BBCOOP_SIGN_IN_WRONG_LOGIN:
+        what = T("The co-op server at %s did not accept your login or password",
+                 "Кооп-сервер %s не принял ваш логин или пароль");
+        check = T("Check them in the launcher's co-op settings, then start the game again.",
+                  "Проверьте их в настройках кооператива в лаунчере и запустите игру снова.");
+        if (reason[0]) {
+            words.what = reason;
+            words.check = check;
+            return true;
+        }
+        break;
+    default:
+        what = T("Could not sign in to the co-op server at %s", "Не удалось войти на кооп-сервер %s");
+        check = T("Start the game again. If it stays, update the game and the server to the same release.",
+                  "Запустите игру снова. Если не поможет, обновите игру и сервер до одной версии.");
+        break;
+    }
+    char line[256];
+    std::snprintf(line, sizeof(line), what, server);
+    words.what = line;
+    words.check = check;
+    return true;
+}
+
+std::uint64_t ImageBase() {
+    return image_base;
+}
+
+std::uint32_t AddGameText(const char* english, const char* russian) {
+    return AddText(english, russian);
+}
+
+std::uint32_t SetDynamicText(int slot, const char* utf8) {
+    slot = std::clamp(slot, 0, CoopDynamicSlots - 1);
+    coop_dynamic_texts[slot] = Utf16(utf8 ? utf8 : "");
+    return CoopDynamicBase + u32(slot);
+}
+
+void DestroyGameText(unsigned char* text) {
+    DestroyText(text);
+}
+
+void DestroyGameFunction(unsigned char* function) {
+    DestroyFunction(function);
 }
 
 } // namespace BbGameMenu

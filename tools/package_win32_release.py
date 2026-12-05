@@ -204,6 +204,10 @@ def main() -> None:
 
     for py_file in (root / "scripts").glob("*.py"):
         shutil.copy2(py_file, stage / "scripts" / py_file.name)
+    boss_patcher = root / "tools" / "party_boss_events.py"
+    if boss_patcher.is_file():
+        (stage / "tools").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(boss_patcher, stage / "tools" / "party_boss_events.py")
     bbsc_dir = root / "scripts" / "bbsc_gameserver"
     if bbsc_dir.is_dir():
         for item in bbsc_dir.iterdir():
@@ -277,19 +281,24 @@ def main() -> None:
         emit_error(f"Failed to bundle required MSYS2 DLLs (only {len(copied_dlls)} found in {clang64_bin})")
         sys.exit(1)
 
-    # 4.2 Bundle online/bbnet20.dll (Offline Chalice Glyph Server + Co-op) and its own DLLs
-    bbnet_src = build_gpu / "bbnet20.dll"
-    if bbnet_src.is_file():
-        online_dir = stage / "online"
-        online_dir.mkdir(parents=True, exist_ok=True)
-        bbnet_dst = online_dir / "bbnet20.dll"
-        if llvm_strip.is_file():
-            res = subprocess.run([str(llvm_strip), "--strip-debug", "-o", str(bbnet_dst), str(bbnet_src)])
-            if res.returncode != 0:
-                shutil.copy2(bbnet_src, bbnet_dst)
-        else:
-            shutil.copy2(bbnet_src, bbnet_dst)
-        net_queue = [bbnet_dst]
+    # 4.2 Bundle online/bbnet20.dll (Offline Chalice Glyph Server / THD) and online/bbcoop.dll (Yharnam Together)
+    online_dir = stage / "online"
+    net_queue = []
+    bundled_net_mods = []
+    for mod_name in ("bbnet20.dll", "bbcoop.dll"):
+        mod_src = build_gpu / mod_name
+        if mod_src.is_file():
+            online_dir.mkdir(parents=True, exist_ok=True)
+            mod_dst = online_dir / mod_name
+            if llvm_strip.is_file():
+                res = subprocess.run([str(llvm_strip), "--strip-debug", "-o", str(mod_dst), str(mod_src)])
+                if res.returncode != 0:
+                    shutil.copy2(mod_src, mod_dst)
+            else:
+                shutil.copy2(mod_src, mod_dst)
+            net_queue.append(mod_dst)
+            bundled_net_mods.append(mod_name)
+    if net_queue:
         net_seen = set(seen) | {"bloodborne.exe", "bb-probe.exe", "vulkan-1.dll"}
         net_dlls = []
         while net_queue:
@@ -305,9 +314,74 @@ def main() -> None:
                     shutil.copy2(src_dll, dst_dll)
                     net_dlls.append(src_dll.name)
                     net_queue.append(dst_dll)
-        print(f"=== Bundled online/bbnet20.dll + {len(net_dlls)} module DLLs: {', '.join(sorted(net_dlls))} ===", flush=True)
+        print(f"=== Bundled online/{', '.join(bundled_net_mods)} + {len(net_dlls)} module DLLs: {', '.join(sorted(net_dlls))} ===", flush=True)
     else:
-        print("=== Note: build_win32_gpu/bbnet20.dll not found; packaging offline-only ===", flush=True)
+        print("=== Note: neither bbnet20.dll nor bbcoop.dll found; packaging offline-only ===", flush=True)
+
+    # 4.3 Bundle standalone C++20 Yharnam Together Co-op Server (server/bb-coop-server.exe + Qt6/Protobuf DLLs + qsqlite)
+    coop_srv_src = root / "build_win32_coop_server" / "bb-coop-server.exe"
+    if not coop_srv_src.is_file():
+        coop_srv_src = root / "out" / "server" / "bb-coop-server.exe"
+    if coop_srv_src.is_file():
+        srv_stage = stage / "server"
+        srv_stage.mkdir(parents=True, exist_ok=True)
+        srv_dst = srv_stage / "bb-coop-server.exe"
+        if llvm_strip.is_file():
+            res = subprocess.run([str(llvm_strip), "--strip-debug", "-o", str(srv_dst), str(coop_srv_src)])
+            if res.returncode != 0:
+                shutil.copy2(coop_srv_src, srv_dst)
+        else:
+            shutil.copy2(coop_srv_src, srv_dst)
+
+        coop_src_dir = root / "coop_server"
+        for cfg_name in ("shadnet.cfg", "worlds.cfg", "scoreboards.cfg"):
+            csrc = coop_src_dir / cfg_name
+            if csrc.is_file():
+                shutil.copy2(csrc, srv_stage / cfg_name)
+        for sub_name in ("data", "backend"):
+            sd = coop_src_dir / sub_name
+            if sd.is_dir():
+                shutil.copytree(sd, srv_stage / sub_name, dirs_exist_ok=True)
+        (srv_stage / "qt.conf").write_text("[Paths]\nPlugins = .\n", encoding="utf-8")
+
+        srv_queue = [srv_dst]
+        qsqlite_cands = [
+            clang64_bin.parent / "share" / "qt6" / "plugins" / "sqldrivers" / "qsqlite.dll",
+            clang64_bin.parent / "lib" / "qt6" / "plugins" / "sqldrivers" / "qsqlite.dll",
+            clang64_bin.parent / "plugins" / "sqldrivers" / "qsqlite.dll",
+        ]
+        qsqlite_src = next((p for p in qsqlite_cands if p.is_file()), None)
+        if qsqlite_src is not None:
+            (srv_stage / "sqldrivers").mkdir(parents=True, exist_ok=True)
+            qsqlite_dst = srv_stage / "sqldrivers" / "qsqlite.dll"
+            shutil.copy2(qsqlite_src, qsqlite_dst)
+            srv_queue.append(qsqlite_dst)
+        else:
+            print("=== WARNING: Qt6 qsqlite.dll not found in MSYS2 CLANG64 ===", flush=True)
+
+        # Fresh seen set: bb-coop-server.exe runs standalone from server/ (not bin/).
+        srv_seen: set[str] = set()
+        srv_dlls = []
+        while srv_queue:
+            cur = srv_queue.pop(0)
+            for dll in parse_pe_imports(cur):
+                key = dll.lower()
+                if key in srv_seen:
+                    continue
+                srv_seen.add(key)
+                if key in clang_dll_map:
+                    src_dll = clang_dll_map[key]
+                    dst_dll = srv_stage / src_dll.name
+                    shutil.copy2(src_dll, dst_dll)
+                    srv_dlls.append(src_dll.name)
+                    srv_queue.append(dst_dll)
+        print(
+            f"=== Bundled server/bb-coop-server.exe + {len(srv_dlls)} DLLs "
+            f"(qsqlite={qsqlite_src is not None}): {', '.join(sorted(srv_dlls))} ===",
+            flush=True,
+        )
+    else:
+        print("=== Note: bb-coop-server.exe not found; skipping local server bundle ===", flush=True)
 
     # 4.5 Build NVIDIA DLSS 4.5 / DLAA 4 Bridge (bbport_dlss.dll) + Bundle nvngx_dlss.dll
     dlss_sdk_dir = root / "dist_win" / "dlss_sdk"

@@ -4,7 +4,7 @@
       nav_home: "Home",
       nav_mods: "Mods & Patches",
       nav_online: "Online",
-      nav_online_title: "Online (bbnet20)",
+      nav_online_title: "Online & Co-op",
       nav_system: "System, Cache & Files",
       hero_ready: "Ready to hunt",
       hero_setup: "Welcome to Yharnam",
@@ -15,16 +15,48 @@
       user_mods_title: "User Mods (mods/)",
       builtin_chalice_title: "Offline Chalice Glyphs (Built-in Server)",
       builtin_chalice_sub: "215 verified PS4 glyphs + deterministic seed generator on 127.0.0.1 (no internet required)",
-      builtin_chalice_disabled: "Disabled while external Online server is active",
+      builtin_chalice_disabled: "Disabled while The Hunter's Dream server is active",
+      builtin_coop_title: "Yharnam Together (Seamless Co-op)",
+      builtin_coop_sub: "Seamless co-op with shared bosses, live HUD, 3D map & local/LAN server hosting",
+      builtin_coop_disabled: "Disabled while The Hunter's Dream server is active",
       pool_offline: "Offline",
       pool_local_chalice: "Offline Chalice Glyphs (Built-in Server)",
+      pool_yharnam_together: "Yharnam Together (Seamless Co-op)",
       home_pool_chalice: "Offline Chalices",
+      home_pool_coop: "Yharnam Together",
       mods_desc: "Mods are staged before launch. Toggle mod folders inside mods/ without deleting files.",
       mods_empty: "No mods found in mods/ yet. Extract mods into mods/ to toggle them here.",
-      online_desc: "Online layer inherited from bbport 0.7 (Seamless Hunt / The Hunter's Dream). Configured before launch.",
-      online_pool: "Online Pool",
-      online_pool_sub: "Choose a community server or play offline",
+      online_desc: "Play solo, use Offline Chalice Glyphs, host or join Yharnam Together seamless co-op, or connect to The Hunter's Dream.",
+      online_pool: "Online Mode",
+      online_pool_sub: "Choose offline play, Chalice Glyphs, Yharnam Together co-op, or community server",
       online_upnp_sub: "Automatic UPnP port forwarding for co-op",
+      coop_mode_title: "Session Role",
+      coop_mode_sub: "Host a built-in server on this PC or join a friend's server IP",
+      coop_mode_host: "Host Local / LAN",
+      coop_mode_join: "Join Server (IP)",
+      coop_server_title: "Local Co-op Server",
+      coop_srv_running: "Running · Ports 31313–31315, 20443",
+      coop_srv_stopped: "Stopped (auto-starts on Play)",
+      coop_srv_missing: "Server binary not found in server/",
+      coop_btn_start: "Start Server",
+      coop_btn_stop: "Stop Server",
+      coop_lan_label: "Your LAN IP:",
+      coop_btn_copy: "Copy IP",
+      coop_host_hint: "Share your LAN IP (or Radmin VPN / ZeroTier / Tailscale IP) with friends. The server also starts automatically when you click Play.",
+      coop_ip_title: "Host Server IP",
+      coop_ip_sub: "Enter the host's LAN, Radmin VPN, ZeroTier, or Tailscale IP address",
+      coop_nick_title: "Hunter Nickname",
+      coop_nick_sub: "Shown in the team lobby and co-op HUD (auto-generated if empty)",
+      coop_glow_title: "Natural Look (No Phantom Glow)",
+      coop_glow_sub: "Keep natural character colors instead of glowing co-op phantom aura",
+      coop_hk_lobby: "Team Lobby",
+      coop_hk_map: "World Map",
+      coop_hk_ping: "Ping",
+      coop_hk_freecam: "Free Cam",
+      toast_ip_copied: "LAN IP copied to clipboard",
+      toast_srv_started: "Local co-op server started",
+      toast_srv_stopped: "Local co-op server stopped",
+      toast_srv_failed: "Failed to start local co-op server",
       shader_cache_title: "Vulkan Shader Cache (5,761)",
       btn_prebake: "Pre-Bake",
       btn_cancel_bake: "Cancel",
@@ -72,7 +104,7 @@
       nav_home: "Главная",
       nav_mods: "Моды и патчи",
       nav_online: "Онлайн",
-      nav_online_title: "Онлайн (bbnet20)",
+      nav_online_title: "Онлайн и кооператив",
       nav_system: "Система, кэш и файлы",
       hero_ready: "Готов к охоте",
       hero_setup: "Добро пожаловать в Ярнам",
@@ -83,16 +115,48 @@
       user_mods_title: "Пользовательские моды (mods/)",
       builtin_chalice_title: "Офлайн-глифы Чаш (встроенный сервер)",
       builtin_chalice_sub: "215 проверенных PS4-глифов + детерминированный генератор сидов на 127.0.0.1 (без интернета)",
-      builtin_chalice_disabled: "Отключено, пока активен внешний онлайн-сервер",
+      builtin_chalice_disabled: "Отключено, пока активен сервер The Hunter's Dream",
+      builtin_coop_title: "Yharnam Together (Бесшовный кооператив)",
+      builtin_coop_sub: "Бесшовный кооператив с общими боссами, HUD, 3D-картой и локальным/LAN-сервером",
+      builtin_coop_disabled: "Отключено, пока активен сервер The Hunter's Dream",
       pool_offline: "Офлайн",
       pool_local_chalice: "Офлайн-глифы Чаш (встроенный сервер)",
+      pool_yharnam_together: "Yharnam Together (Бесшовный кооператив)",
       home_pool_chalice: "Глифы Чаш",
+      home_pool_coop: "Yharnam Together",
       mods_desc: "Моды монтируются до запуска игры. Переключайте папки внутри mods/ без удаления файлов.",
       mods_empty: "Папка mods/ пока пуста. Положите распакованные моды в mods/ и обновите список.",
-      online_desc: "Сетевой модуль из базового bbport 0.7 (Seamless Hunt / The Hunter's Dream). Настраивается до старта игры.",
+      online_desc: "Соло-режим, офлайн-глифы Чаш, бесшовный кооператив Yharnam Together (локальный/LAN-сервер) или The Hunter's Dream.",
       online_pool: "Сетевой режим",
-      online_pool_sub: "Выберите сервер или автономную игру",
+      online_pool_sub: "Выберите офлайн, Глифы Чаш, кооператив Yharnam Together или внешний сервер",
       online_upnp_sub: "Автоматический проброс P2P-портов для кооператива",
+      coop_mode_title: "Роль в сессии",
+      coop_mode_sub: "Запустите встроенный сервер на этом ПК или подключитесь по IP друга",
+      coop_mode_host: "Создать сервер (Хост)",
+      coop_mode_join: "Подключиться (IP)",
+      coop_server_title: "Локальный сервер кооператива",
+      coop_srv_running: "Запущен · Порты 31313–31315, 20443",
+      coop_srv_stopped: "Остановлен (запустится сам при нажатии «Начать охоту»)",
+      coop_srv_missing: "Исполняемый файл сервера не найден в server/",
+      coop_btn_start: "Запустить сервер",
+      coop_btn_stop: "Остановить сервер",
+      coop_lan_label: "Ваш LAN IP:",
+      coop_btn_copy: "Скопировать IP",
+      coop_host_hint: "Отправьте друзьям ваш LAN IP (или IP из Radmin VPN / ZeroTier / Tailscale). Сервер также запускается автоматически при старте игры.",
+      coop_ip_title: "IP-адрес сервера хоста",
+      coop_ip_sub: "Введите LAN IP или IP из Radmin VPN / ZeroTier / Tailscale",
+      coop_nick_title: "Имя охотника",
+      coop_nick_sub: "Отображается в лобби и кооп-HUD (генерируется автоматически, если пусто)",
+      coop_glow_title: "Обычный вид (без свечения фантома)",
+      coop_glow_sub: "Сохраняет естественные цвета персонажа вместо яркого свечения фантома",
+      coop_hk_lobby: "Лобби отряда",
+      coop_hk_map: "Карта мира",
+      coop_hk_ping: "Метка",
+      coop_hk_freecam: "Свободная камера",
+      toast_ip_copied: "LAN IP скопирован в буфер обмена",
+      toast_srv_started: "Локальный сервер кооператива запущен",
+      toast_srv_stopped: "Локальный сервер кооператива остановлен",
+      toast_srv_failed: "Не удалось запустить сервер кооператива",
       shader_cache_title: "Кэш шейдеров Vulkan (5,761)",
       btn_prebake: "Прекомпиляция",
       btn_cancel_bake: "Отмена",
@@ -140,7 +204,7 @@
 
   function poolLabel(key) {
     if (key === "local_chalice") return tr("pool_local_chalice");
-    if (key === "seamless") return "Seamless Hunt (BBSC)";
+    if (key === "yharnam_together" || key === "seamless") return tr("pool_yharnam_together");
     if (key === "dream") return "The Hunter's Dream";
     return tr("pool_offline");
   }
@@ -546,10 +610,11 @@
     document.getElementById("home-mods-val").textContent =
       enabledMods > 0 ? `${enabledMods} / ${state.mods.length}` : "0";
 
-    const poolKey = state.onlinePool || "offline";
+    const rawPool = state.onlinePool || "offline";
+    const poolKey = rawPool === "seamless" ? "yharnam_together" : rawPool;
     document.getElementById("home-online-val").textContent =
-      poolKey === "seamless"
-        ? "Seamless Hunt"
+      poolKey === "yharnam_together"
+        ? tr("home_pool_coop")
         : poolKey === "dream"
           ? "Hunter's Dream"
           : poolKey === "local_chalice"
@@ -560,19 +625,81 @@
       item.classList.toggle("selected", item.dataset.val === poolKey);
     });
 
-    // Strict sync between Online Pool and Built-in Patches -> Offline Chalice Glyphs toggle.
-    const externalOnline = poolKey === "seamless" || poolKey === "dream";
+    // Strict 2-way sync between Online Mode and Built-in Patches toggles (mutually exclusive).
+    const externalDream = poolKey === "dream";
     const chaliceChk = document.getElementById("chk-builtin-chalice");
     const chaliceRow = document.getElementById("row-builtin-chalice");
     const chaliceSub = document.getElementById("builtin-chalice-sub");
     if (chaliceChk && chaliceRow && chaliceSub) {
-      chaliceChk.disabled = externalOnline;
+      chaliceChk.disabled = externalDream;
       chaliceChk.checked = poolKey === "local_chalice";
-      chaliceRow.classList.toggle("disabled", externalOnline);
-      chaliceSub.classList.toggle("warn-note", externalOnline);
-      chaliceSub.textContent = externalOnline
+      chaliceRow.classList.toggle("disabled", externalDream);
+      chaliceSub.classList.toggle("warn-note", externalDream);
+      chaliceSub.textContent = externalDream
         ? tr("builtin_chalice_disabled")
         : tr("builtin_chalice_sub");
+    }
+    const coopChk = document.getElementById("chk-builtin-coop");
+    const coopRow = document.getElementById("row-builtin-coop");
+    const coopSub = document.getElementById("builtin-coop-sub");
+    if (coopChk && coopRow && coopSub) {
+      coopChk.disabled = externalDream;
+      coopChk.checked = poolKey === "yharnam_together";
+      coopRow.classList.toggle("disabled", externalDream);
+      coopSub.classList.toggle("warn-note", externalDream);
+      coopSub.textContent = externalDream
+        ? tr("builtin_coop_disabled")
+        : tr("builtin_coop_sub");
+    }
+
+    // Yharnam Together Co-op Panel inside Online tab
+    const coopPanel = document.getElementById("coop-panel");
+    if (coopPanel) {
+      const showCoop = poolKey === "yharnam_together";
+      coopPanel.classList.toggle("hidden", !showCoop);
+      const coopMode = state.coopMode === "join" ? "join" : "host";
+      const btnHost = document.getElementById("btn-coop-mode-host");
+      const btnJoin = document.getElementById("btn-coop-mode-join");
+      if (btnHost) btnHost.classList.toggle("active", coopMode === "host");
+      if (btnJoin) btnJoin.classList.toggle("active", coopMode === "join");
+
+      const hostBox = document.getElementById("coop-host-box");
+      const joinBox = document.getElementById("coop-join-box");
+      if (hostBox) hostBox.classList.toggle("hidden", coopMode !== "host");
+      if (joinBox) joinBox.classList.toggle("hidden", coopMode !== "join");
+
+      const srvDot = document.getElementById("coop-srv-dot");
+      const srvStatus = document.getElementById("coop-srv-status");
+      const srvBtn = document.getElementById("btn-coop-server");
+      const srvAvail = !!state.coopServerAvailable;
+      const srvRunning = !!state.coopServerRunning;
+      if (srvDot) srvDot.classList.toggle("running", srvRunning);
+      if (srvStatus) {
+        srvStatus.textContent = !srvAvail
+          ? tr("coop_srv_missing")
+          : srvRunning
+            ? tr("coop_srv_running")
+            : tr("coop_srv_stopped");
+      }
+      if (srvBtn) {
+        srvBtn.disabled = !srvAvail;
+        srvBtn.textContent = srvRunning ? tr("coop_btn_stop") : tr("coop_btn_start");
+        srvBtn.classList.toggle("danger", srvRunning);
+        srvBtn.classList.toggle("accent", !srvRunning);
+      }
+      const lanEl = document.getElementById("coop-lan-ip");
+      if (lanEl) lanEl.textContent = state.coopLanIp || "127.0.0.1";
+
+      const ipInput = document.getElementById("inp-coop-ip");
+      if (ipInput && document.activeElement !== ipInput) {
+        ipInput.value = state.coopServerIp || "";
+      }
+      const nickInput = document.getElementById("inp-coop-nick");
+      if (nickInput && document.activeElement !== nickInput) {
+        nickInput.value = state.coopNickname || "";
+      }
+      const glowChk = document.getElementById("chk-coop-no-glow");
+      if (glowChk) glowChk.checked = state.coopNoPhantomGlow !== false;
     }
 
     const totalShaders = Math.max(1, state.shaderTotal || 5761);
@@ -948,6 +1075,102 @@
         const nextPool = builtinChaliceChk.checked ? "local_chalice" : "offline";
         state = await window.bbInvoke("setOnline", { onlinePool: nextPool });
         renderState();
+      });
+    }
+
+    const builtinCoopChk = document.getElementById("chk-builtin-coop");
+    if (builtinCoopChk) {
+      builtinCoopChk.addEventListener("change", async () => {
+        if (builtinCoopChk.disabled) return;
+        playSfx("select");
+        const nextPool = builtinCoopChk.checked ? "yharnam_together" : "offline";
+        state = await window.bbInvoke("setOnline", { onlinePool: nextPool });
+        renderState();
+      });
+    }
+
+    // Yharnam Together Co-op Controls
+    const setCoopMode = async (mode) => {
+      playSfx("select");
+      state = await window.bbInvoke("setCoopSettings", { coopMode: mode });
+      renderState();
+    };
+    const btnCoopHost = document.getElementById("btn-coop-mode-host");
+    const btnCoopJoin = document.getElementById("btn-coop-mode-join");
+    if (btnCoopHost) btnCoopHost.addEventListener("click", () => setCoopMode("host"));
+    if (btnCoopJoin) btnCoopJoin.addEventListener("click", () => setCoopMode("join"));
+
+    let coopInputTimer = null;
+    const inpCoopIp = document.getElementById("inp-coop-ip");
+    if (inpCoopIp) {
+      const saveIp = async () => {
+        state = await window.bbInvoke("setCoopSettings", { coopServerIp: inpCoopIp.value.trim() });
+        renderState();
+      };
+      inpCoopIp.addEventListener("change", saveIp);
+      inpCoopIp.addEventListener("input", () => {
+        clearTimeout(coopInputTimer);
+        coopInputTimer = setTimeout(saveIp, 250);
+      });
+    }
+    const inpCoopNick = document.getElementById("inp-coop-nick");
+    if (inpCoopNick) {
+      const saveNick = async () => {
+        state = await window.bbInvoke("setCoopSettings", { coopNickname: inpCoopNick.value.trim() });
+        renderState();
+      };
+      inpCoopNick.addEventListener("change", saveNick);
+      inpCoopNick.addEventListener("input", () => {
+        clearTimeout(coopInputTimer);
+        coopInputTimer = setTimeout(saveNick, 250);
+      });
+    }
+    const chkCoopGlow = document.getElementById("chk-coop-no-glow");
+    if (chkCoopGlow) {
+      chkCoopGlow.addEventListener("change", async (e) => {
+        playSfx("select");
+        state = await window.bbInvoke("setCoopSettings", { coopNoPhantomGlow: e.target.checked });
+        renderState();
+      });
+    }
+    const btnCoopSrv = document.getElementById("btn-coop-server");
+    if (btnCoopSrv) {
+      btnCoopSrv.addEventListener("click", async () => {
+        if (btnCoopSrv.disabled) return;
+        btnCoopSrv.disabled = true;
+        if (state.coopServerRunning) {
+          playSfx("cancel");
+          state = await window.bbInvoke("stopCoopServer", {});
+          renderState();
+          showToast(tr("toast_srv_stopped"));
+        } else {
+          playSfx("click");
+          state = await window.bbInvoke("startCoopServer", {});
+          renderState();
+          showToast(state.coopServerRunning ? tr("toast_srv_started") : tr("toast_srv_failed"));
+        }
+      });
+    }
+    const btnCoopCopy = document.getElementById("btn-coop-copy-ip");
+    if (btnCoopCopy) {
+      btnCoopCopy.addEventListener("click", async () => {
+        playSfx("click");
+        const ip = state.coopLanIp || "127.0.0.1";
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(ip);
+          } else {
+            const ta = document.createElement("textarea");
+            ta.value = ip;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            document.body.removeChild(ta);
+          }
+          showToast(tr("toast_ip_copied") + `: ${ip}`);
+        } catch (_) {
+          showToast(ip);
+        }
       });
     }
 

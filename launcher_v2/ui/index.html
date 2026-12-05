@@ -176,6 +176,16 @@
                 <span class="slider"></span>
               </label>
             </div>
+            <div id="row-builtin-coop" class="bb-setting-row">
+              <div>
+                <div class="row-title" data-i18n="builtin_coop_title">Yharnam Together (Seamless Co-op)</div>
+                <div id="builtin-coop-sub" class="row-sub" data-i18n="builtin_coop_sub">Seamless co-op with shared bosses, live HUD, 3D map &amp; local/LAN server hosting</div>
+              </div>
+              <label class="bb-switch">
+                <input id="chk-builtin-coop" type="checkbox" />
+                <span class="slider"></span>
+              </label>
+            </div>
           </div>
 
           <div class="section-kicker" data-i18n="user_mods_title">User Mods (mods/)</div>
@@ -188,17 +198,17 @@
           <div class="panel-header">
             <div>
               <div class="eyebrow">BLOODBORNE <span class="sep">/</span> <span data-i18n="nav_online">Online</span></div>
-              <h2 class="page-title" data-i18n="nav_online_title">Online (bbnet20)</h2>
+              <h2 class="page-title" data-i18n="nav_online_title">Online &amp; Co-op</h2>
             </div>
           </div>
           <div class="ornament-rule"><span></span><i></i><span></span></div>
-          <p class="panel-desc" data-i18n="online_desc">Online layer inherited from bbport 0.7 (Seamless Hunt / The Hunter's Dream). Configured before launch.</p>
+          <p class="panel-desc" data-i18n="online_desc">Play solo, use Offline Chalice Glyphs, host or join Yharnam Together seamless co-op, or connect to The Hunter's Dream.</p>
 
           <div class="card-list">
             <div class="bb-setting-row">
               <div>
-                <div class="row-title" data-i18n="online_pool">Online Pool</div>
-                <div class="row-sub" data-i18n="online_pool_sub">Choose a community server or play offline</div>
+                <div class="row-title" data-i18n="online_pool">Online Mode</div>
+                <div class="row-sub" data-i18n="online_pool_sub">Choose offline play, Chalice Glyphs, Yharnam Together co-op, or community server</div>
               </div>
               <div id="dd-online-pool" class="bb-dropdown">
                 <button type="button" class="bb-dd-trigger" id="dd-online-trigger">
@@ -208,9 +218,82 @@
                 <div class="bb-dd-menu" id="dd-online-menu">
                   <button type="button" class="bb-dd-item" data-val="offline" data-i18n="pool_offline">Offline</button>
                   <button type="button" class="bb-dd-item" data-val="local_chalice" data-i18n="pool_local_chalice">Offline Chalice Glyphs (Built-in Server)</button>
-                  <button type="button" class="bb-dd-item" data-val="seamless">Seamless Hunt (BBSC)</button>
+                  <button type="button" class="bb-dd-item" data-val="yharnam_together" data-i18n="pool_yharnam_together">Yharnam Together (Seamless Co-op)</button>
                   <button type="button" class="bb-dd-item" data-val="dream">The Hunter's Dream</button>
                 </div>
+              </div>
+            </div>
+
+            <!-- Yharnam Together Seamless Co-op Settings Panel -->
+            <div id="coop-panel" class="coop-panel hidden">
+              <div class="bb-setting-row">
+                <div>
+                  <div class="row-title" data-i18n="coop_mode_title">Session Role</div>
+                  <div class="row-sub" data-i18n="coop_mode_sub">Host a built-in server on this PC or join a friend's server IP</div>
+                </div>
+                <div class="bb-seg-group">
+                  <button type="button" id="btn-coop-mode-host" class="bb-seg-btn" data-mode="host" data-i18n="coop_mode_host">Host Local / LAN</button>
+                  <button type="button" id="btn-coop-mode-join" class="bb-seg-btn" data-mode="join" data-i18n="coop_mode_join">Join Server (IP)</button>
+                </div>
+              </div>
+
+              <!-- Host Mode Box -->
+              <div id="coop-host-box" class="bb-setting-row column-row">
+                <div class="row-top-line">
+                  <div>
+                    <div class="row-title coop-srv-head">
+                      <span id="coop-srv-dot" class="status-dot"></span>
+                      <span data-i18n="coop_server_title">Local Co-op Server</span>
+                    </div>
+                    <div id="coop-srv-status" class="row-sub">Stopped</div>
+                  </div>
+                  <div class="btn-group">
+                    <button type="button" id="btn-coop-server" class="bb-btn-secondary accent" data-i18n="coop_btn_start">Start Server</button>
+                  </div>
+                </div>
+                <div class="coop-lan-bar">
+                  <div class="coop-lan-info">
+                    <span class="coop-lan-label" data-i18n="coop_lan_label">Your LAN IP:</span>
+                    <code id="coop-lan-ip" class="coop-ip-pill">127.0.0.1</code>
+                  </div>
+                  <button type="button" id="btn-coop-copy-ip" class="bb-btn-mini" data-i18n="coop_btn_copy">Copy IP</button>
+                </div>
+                <div class="row-sub" data-i18n="coop_host_hint">Share your LAN IP (or Radmin VPN / ZeroTier / Tailscale IP) with friends. The server also starts automatically when you click Play.</div>
+              </div>
+
+              <!-- Join Mode Box -->
+              <div id="coop-join-box" class="bb-setting-row hidden">
+                <div>
+                  <div class="row-title" data-i18n="coop_ip_title">Host Server IP</div>
+                  <div class="row-sub" data-i18n="coop_ip_sub">Enter the host's LAN, Radmin VPN, ZeroTier, or Tailscale IP address</div>
+                </div>
+                <input id="inp-coop-ip" class="bb-text-input" type="text" placeholder="192.168.1.42" maxlength="64" autocomplete="off" spellcheck="false" />
+              </div>
+
+              <div class="bb-setting-row">
+                <div>
+                  <div class="row-title" data-i18n="coop_nick_title">Hunter Nickname</div>
+                  <div class="row-sub" data-i18n="coop_nick_sub">Shown in the team lobby and co-op HUD (auto-generated if empty)</div>
+                </div>
+                <input id="inp-coop-nick" class="bb-text-input" type="text" placeholder="Hunter" maxlength="24" autocomplete="off" spellcheck="false" />
+              </div>
+
+              <div class="bb-setting-row">
+                <div>
+                  <div class="row-title" data-i18n="coop_glow_title">Natural Look (No Phantom Glow)</div>
+                  <div class="row-sub" data-i18n="coop_glow_sub">Keep natural character colors instead of glowing co-op phantom aura</div>
+                </div>
+                <label class="bb-switch">
+                  <input id="chk-coop-no-glow" type="checkbox" checked />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="coop-hotkeys-bar">
+                <span class="coop-hk"><kbd>F2</kbd> <span data-i18n="coop_hk_lobby">Team Lobby</span></span>
+                <span class="coop-hk"><kbd>M</kbd> <span data-i18n="coop_hk_map">World Map</span></span>
+                <span class="coop-hk"><kbd>T</kbd> <span data-i18n="coop_hk_ping">Ping</span></span>
+                <span class="coop-hk"><kbd>F7</kbd> <span data-i18n="coop_hk_freecam">Free Cam</span></span>
               </div>
             </div>
 

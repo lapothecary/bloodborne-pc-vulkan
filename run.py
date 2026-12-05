@@ -101,21 +101,36 @@ def setdefault(env, name, value):
         env[name] = value
 
 
-def online(env, user, bindir):
+def online(env, user, bindir, prepare_only=False):
     """Online play (BB_ONLINE=1, the launcher's Online section), as run.sh sets it up: the online
-    module online/bbnet20.dll (BB_NET_MODULE overrides it) and the addresses of the pool: Seamless
-    Hunt (the shadNet server and its WebAPI, the game server in host_overrides.json) or The
-    Hunter's Dream (BB_NET_BACKEND=thd: the account from the launcher's Discord sign-in, its
-    overrides). BBSC's local game server fallback is Linux-only for now."""
+    module online/bbnet20.dll or online/bbcoop.dll (BB_NET_MODULE overrides it) and the addresses
+    of the pool: Offline Chalice Glyphs (local_chalice), Yharnam Together Seamless Co-op
+    (yharnam_together), or The Hunter's Dream (thd)."""
     if env.get('BB_ONLINE') != '1':
         return
-    module = Path(env.get('BB_NET_MODULE') or PACKAGE_DIR / 'online' / 'bbnet20.dll')
+    backend = env.get('BB_NET_BACKEND', '')
+    if env.get('BB_NET_MODULE'):
+        module = Path(env['BB_NET_MODULE'])
+    elif backend == 'yharnam_together':
+        cands = (
+            PACKAGE_DIR / 'online' / 'bbcoop.dll',
+            PACKAGE_DIR / 'out' / 'gpu' / 'libbbcoop.so',
+            PACKAGE_DIR / 'gpu' / 'libbbcoop.so',
+        )
+        module = next((p for p in cands if p.is_file()), cands[0])
+    else:
+        cands = (
+            PACKAGE_DIR / 'online' / 'bbnet20.dll',
+            PACKAGE_DIR / 'out' / 'gpu' / 'libbbnet20.so',
+            PACKAGE_DIR / 'gpu' / 'libbbnet20.so',
+        )
+        module = next((p for p in cands if p.is_file()), cands[0])
     if not module.is_file():
         log(f'Online: no {module}: offline play')
         env.pop('BB_ONLINE', None)
         return
     env['BB_NET_MODULE'] = str(module)
-    if env.get('BB_NET_BACKEND') == 'local_chalice':
+    if backend == 'local_chalice':
         env.pop('BB_BBSC', None)
         for name in ('BB_SHADNET_SERVER', 'BB_SHADNET_WEBAPI', 'BB_SHADNET_NPID', 'BB_SHADNET_PASSWORD',
                      'BB_SHADNET_TOKEN'):
@@ -123,7 +138,38 @@ def online(env, user, bindir):
             os.environ.pop(name, None)
         log(f'Online: {module.name}, Offline Chalice Glyphs (Built-in 127.0.0.1 Server)')
         return
-    if env.get('BB_NET_BACKEND') == 'thd':
+    if backend == 'yharnam_together':
+        env.pop('BB_BBSC', None)
+        ident_out = script('coop_setup.py', 'ensure-identity', '--config', env['BB_CONFIG']).strip().splitlines()
+        parts = ident_out[-1].split('\t') if ident_out else []
+        coop_mode = (parts[0] if len(parts) > 0 else 'host') or 'host'
+        coop_host = (parts[1] if len(parts) > 1 else '127.0.0.1') or '127.0.0.1'
+        coop_nick = (parts[2] if len(parts) > 2 else 'Hunter') or 'Hunter'
+        coop_pass = (parts[3] if len(parts) > 3 else '')
+        coop_no_glow = (parts[4] if len(parts) > 4 else '1')
+        if env.get('BB_COOP_MODE'):
+            coop_mode = env['BB_COOP_MODE'].strip().lower()
+        if env.get('BB_SHADNET_SERVER'):
+            coop_host = env['BB_SHADNET_SERVER'].rsplit(':', 1)[0]
+        env['SHADPS4_BLOODBORNE_SEAMLESS_COOP'] = '1'
+        setdefault(env, 'SHADPS4_BLOODBORNE_RE_TRACE', '0')
+        setdefault(env, 'SHADPS4_BLOODBORNE_SEND_PACE', '1')
+        setdefault(env, 'BB_SHADNET_SERVER', f'{coop_host}:31314')
+        setdefault(env, 'BB_SHADNET_WEBAPI', f'http://{coop_host}:31315')
+        setdefault(env, 'BB_SHADNET_NPID', coop_nick)
+        if coop_pass:
+            setdefault(env, 'BB_SHADNET_PASSWORD', coop_pass)
+        if coop_no_glow == '1':
+            setdefault(env, 'SHADPS4_BLOODBORNE_NO_PHANTOM_GLOW', '1')
+        ov_lines = script('coop_setup.py', 'write-overrides', '--host', coop_host, '--user', user).strip().splitlines()
+        if ov_lines:
+            env['SHADPS4_HTTP_HOST_OVERRIDES_JSON'] = ov_lines[-1].strip()
+        os.environ.update(env)
+        if coop_mode == 'host':
+            coop_local_server(user, bindir, prepare_only=prepare_only)
+        log(f'Online: {module.name}, Yharnam Together ({coop_mode}, host={coop_host}, nick={env["BB_SHADNET_NPID"]})')
+        return
+    if backend == 'thd':
         env.pop('BB_BBSC', None)
         if not env.get('BB_THD_TOKEN') or not env.get('BB_THD_ONLINE_ID'):
             raise RuntimeError("The Hunter's Dream: not signed in (launcher: Online -> Sign in with Discord)")
@@ -158,7 +204,86 @@ def online(env, user, bindir):
 
 
 _bbsc_server = None
+_coop_server = None
 _mod_games = []
+
+
+def _port_open(host, port, timeout=0.25):
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def coop_local_server(user, bindir, prepare_only=False):
+    """Starts the bundled C++20 bb-coop-server in <user>/coop_server_data when hosting locally
+    and no server is already listening on 127.0.0.1:31315."""
+    global _coop_server
+    if _port_open('127.0.0.1', 31315):
+        log('Co-op: bb-coop-server already listening on 127.0.0.1:31315')
+        return
+    cands = (
+        PACKAGE_DIR / 'server' / 'bb-coop-server.exe',
+        PACKAGE_DIR / 'server' / 'bb-coop-server',
+        PACKAGE_DIR / 'out' / 'server' / 'bb-coop-server',
+        bindir / 'bb-coop-server.exe',
+    )
+    server_bin = next((p for p in cands if p.is_file()), None)
+    if server_bin is None:
+        log('Co-op: bundled bb-coop-server not found (start external server or set Join mode)')
+        return
+    data_lines = script('coop_setup.py', 'stage-server', '--server-dir', server_bin.parent, '--user', user).strip().splitlines()
+    server_data = Path(data_lines[-1].strip()) if data_lines else (Path(user) / 'coop_server_data')
+    server_data.mkdir(parents=True, exist_ok=True)
+    log_path = server_data / 'server.log'
+    flags = NO_WINDOW
+    if prepare_only and sys.platform == 'win32':
+        flags |= getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    srv_env = dict(os.environ)
+    if sys.platform != 'win32':
+        srv_lib_dir = str(server_bin.parent / 'lib')
+        if Path(srv_lib_dir).is_dir():
+            prev = srv_env.get('LD_LIBRARY_PATH', '')
+            srv_env['LD_LIBRARY_PATH'] = f'{srv_lib_dir}:{prev}' if prev else srv_lib_dir
+    console = open(log_path, 'w', encoding='utf-8', errors='replace')
+    try:
+        proc = subprocess.Popen(
+            [str(server_bin)],
+            stdout=console,
+            stderr=subprocess.STDOUT,
+            cwd=str(server_data),
+            env=srv_env,
+            creationflags=flags,
+            start_new_session=(prepare_only and sys.platform != 'win32'),
+        )
+    except OSError as error:
+        log(f'Co-op: failed to start {server_bin.name} ({error})')
+        return
+    finally:
+        console.close()
+    if not prepare_only:
+        _coop_server = proc
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if _port_open('127.0.0.1', 31315, timeout=0.15) and _port_open('127.0.0.1', 20443, timeout=0.15):
+            break
+        if proc.poll() is not None:
+            log(f'Co-op: {server_bin.name} exited early (code {proc.returncode}); see {log_path}')
+            return
+        time.sleep(0.1)
+    log(f'Co-op: started {server_bin.name} (pid={proc.pid}, data={server_data}, ports 31313-31315/20443)')
+
+
+def stop_coop_local_server():
+    global _coop_server
+    if _coop_server is not None:
+        with contextlib.suppress(OSError):
+            _coop_server.terminate()
+        with contextlib.suppress(Exception):
+            _coop_server.wait(timeout=5)
+        _coop_server = None
 
 
 def bbsc_local_server(env, user):
@@ -390,10 +515,10 @@ def _load_saved_launcher_and_ini(env, data):
             env['BB_ONLINE'] = '1'
             env['BB_NET_BACKEND'] = 'local_chalice'
             env.pop('BB_BBSC', None)
-        elif pool == 'seamless':
+        elif pool in ('yharnam_together', 'seamless'):
             env['BB_ONLINE'] = '1'
-            env['BB_BBSC'] = '1'
-            env.pop('BB_NET_BACKEND', None)
+            env['BB_NET_BACKEND'] = 'yharnam_together'
+            env.pop('BB_BBSC', None)
         elif pool in ('dream', 'huntersdream'):
             env['BB_ONLINE'] = '1'
             env['BB_NET_BACKEND'] = 'thd'
@@ -581,10 +706,24 @@ def run(extra_args=(), env=None, on_line=None, prepare_only=False):
             for old_mod in out.glob('mod-game-*'):
                 if old_mod.is_dir():
                     shutil.rmtree(old_mod, ignore_errors=True)
+        mods_extra = []
+        if env.get('BB_ONLINE') == '1' and env.get('BB_NET_BACKEND') == 'yharnam_together':
+            ev_args = ['prepare-events', '--game', game, '--user', user]
+            if patch_cand is not None:
+                ev_args += ['--patch-game', patch_cand]
+            try:
+                ev_lines = script('coop_setup.py', *ev_args).strip().splitlines()
+                if ev_lines:
+                    coop_events_dir = ev_lines[-1].strip()
+                    env['BB_COOP_EVENTS_DIR'] = coop_events_dir
+                    mods_extra = ['--extra-mod', coop_events_dir]
+            except RuntimeError as error:
+                log(f'Co-op: boss events auto-patch skipped ({error})')
         game = Path(script('mods.py', game, '--out', out, '--mods-dir', env.get('BB_MODS_DIR', data / 'mods'),
                            '--config', env.get('BB_MODS_CONFIG', data / 'mods.json'),
                            '--enabled', env.get('BB_MODS_ENABLED', '1'),
-                           '--saves', user / 'savedata', '--state', data / 'mods.last').strip().splitlines()[-1])
+                           '--saves', user / 'savedata', '--state', data / 'mods.last',
+                           *mods_extra).strip().splitlines()[-1])
         if game != original_game and game.name.startswith('mod-game-'):
             _mod_games.append(game)  # the game with the mods' files linked in: removed at the end
         import check_boot_cache
@@ -715,7 +854,7 @@ def run(extra_args=(), env=None, on_line=None, prepare_only=False):
         if 'BB_IMAGE_SHAPES' not in env and (PACKAGE_DIR / 'image_shapes.txt').is_file():
             env['BB_IMAGE_SHAPES'] = str(PACKAGE_DIR / 'image_shapes.txt')
         setdefault(env, 'BB_SHADER_GAME_DIR', str(original_game))
-        online(env, user, bindir)
+        online(env, user, bindir, prepare_only=prepare_only)
         probe = Path(env['BB_PROBE']) if env.get('BB_PROBE') else (
             bindir / 'Bloodborne.exe' if (bindir / 'Bloodborne.exe').is_file() else bindir / 'bb-probe.exe'
         )
@@ -744,6 +883,7 @@ def run(extra_args=(), env=None, on_line=None, prepare_only=False):
         return 1
     finally:
         if not prepare_only:
+            stop_coop_local_server()
             stop_bbsc_local_server()
             # As run.sh: the linked game folder goes (links and junctions only, never what they point to).
             while _mod_games:

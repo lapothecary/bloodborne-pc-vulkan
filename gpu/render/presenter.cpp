@@ -723,11 +723,15 @@ void Presenter::RecordPresent(vk::CommandBuffer cmdbuf, const Frame* frame, vk::
         .subresourceRange = ColorRange,
     };
     cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_transfer});
+    vk::Rect2D game_rect{{0, 0}, extent};
     if (use_splash) {
         splash.RecordBlit(cmdbuf, target, extent);
     } else {
         const vk::Rect2D rect =
             frame ? Letterbox({frame->width, frame->height}, extent) : vk::Rect2D{{0, 0}, {0, 0}};
+        if (rect.extent.width > 0 && rect.extent.height > 0) {
+            game_rect = rect;
+        }
         const bool bars = rect.extent != extent;
         if (bars) {
             const vk::ClearColorValue black{std::array{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -777,7 +781,7 @@ void Presenter::RecordPresent(vk::CommandBuffer cmdbuf, const Frame* frame, vk::
     };
     cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &after_transfer});
     if (overlay) {
-        BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
+        BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent, game_rect);
         const vk::ImageMemoryBarrier2 to_present{
             .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,

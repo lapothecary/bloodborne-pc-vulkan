@@ -38,6 +38,7 @@
 #include "runtime.h"
 #include "../gpu/shim/bb_env.h"
 #include "gpu/bbgpu.h"
+#include "gpu/bbcoop_api.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

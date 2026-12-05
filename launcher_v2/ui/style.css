@@ -794,6 +794,134 @@ html, body {
 .wiz-actions { display: flex; align-items: center; gap: 12px; }
 .wiz-btn { width: auto; padding: 0 24px; margin-bottom: 0; height: 42px; font-size: 14.5px; }
 
+/* Yharnam Together Seamless Co-op Panel */
+.coop-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bb-seg-group {
+  display: inline-flex;
+  border: 1px solid var(--slate-line);
+  border-radius: 3px;
+  overflow: hidden;
+  background: rgba(14, 16, 21, 0.85);
+  flex-shrink: 0;
+}
+.bb-seg-btn {
+  padding: 7px 13px;
+  border: none;
+  border-right: 1px solid var(--slate-dim);
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--serif);
+  font-size: 12.5px;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.bb-seg-btn:last-child { border-right: none; }
+.bb-seg-btn:hover { color: var(--text-bone); background: rgba(196, 208, 226, 0.10); }
+.bb-seg-btn.active {
+  color: #ffffff;
+  background: linear-gradient(180deg, rgba(72, 80, 96, 0.88) 0%, rgba(38, 43, 52, 0.92) 100%);
+  box-shadow: inset 0 1px 0 rgba(235, 242, 252, 0.22);
+}
+
+.bb-text-input {
+  width: 220px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--slate-line);
+  border-radius: 3px;
+  background: rgba(14, 16, 21, 0.88);
+  color: var(--text-bone);
+  font-family: var(--sans);
+  font-size: 13px;
+  user-select: text;
+  -webkit-user-select: text;
+  outline: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+.bb-text-input:focus {
+  border-color: var(--silver-bright);
+  background: rgba(24, 27, 34, 0.95);
+}
+.bb-text-input::placeholder { color: var(--text-faint); }
+
+.coop-srv-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #676e7a;
+  box-shadow: 0 0 0 2px rgba(103, 110, 122, 0.22);
+  flex-shrink: 0;
+}
+.status-dot.running {
+  background: #5fd18a;
+  box-shadow: 0 0 8px rgba(95, 209, 138, 0.72), 0 0 0 2px rgba(95, 209, 138, 0.22);
+}
+
+.coop-lan-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  background: rgba(10, 12, 16, 0.65);
+  border: 1px solid var(--slate-dim);
+  border-radius: 3px;
+}
+.coop-lan-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.coop-ip-pill {
+  padding: 2px 8px;
+  border-radius: 3px;
+  background: rgba(196, 208, 226, 0.12);
+  border: 1px solid rgba(202, 210, 224, 0.25);
+  color: var(--silver-bright);
+  font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  font-size: 12.5px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.coop-hotkeys-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 10px 14px;
+  background: rgba(12, 14, 18, 0.58);
+  border: 1px solid var(--slate-dim);
+  border-radius: 3px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.coop-hk {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.coop-hk kbd {
+  padding: 2px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--slate-line);
+  background: rgba(34, 38, 46, 0.85);
+  color: var(--silver-bright);
+  font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  font-size: 11px;
+}
+
 .toast {
   position: fixed;
   right: 26px;

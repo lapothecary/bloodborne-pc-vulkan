@@ -12,6 +12,7 @@
  * keys and no mouse at all. BB_DECK_DESKTOP_INPUT=1 keeps the keyboard and mouse. */
 /* For the window (gpu/shim/window.cpp): its keyboard and mouse events are dropped as well. */
 #include "../../gpu/shim/bb_env.h"
+#include "../../gpu/bbcoop_api.h"
 int runtime_pad_steam_only(void) { return atomic_load_explicit(&steam_only_now,memory_order_relaxed); }
 
 static int steam_pad_only(SDL_Gamepad *g) {
@@ -318,8 +319,23 @@ static void sample(PadData *d) {
     if (tap_ms>0 && d->timestamp>=tap_start && (d->timestamp-tap_start)%1200000<(uint64_t)tap_ms*1000) d->right_x=255;
     if (injected.mouse[0]!=0 || injected.mouse[1]!=0)
         apply_mouse_look(d,injected.mouse[0],injected.mouse[1],d->timestamp,1);
-    /* Game modules (a menu pointer's presses). */
-    const uint8_t sticks[4]={d->left_x,d->left_y,d->right_x,d->right_y};
+    /* Game modules (a menu pointer's presses) + optional Yharnam Together Seamless Co-op input. */
+    uint8_t sticks[4]={d->left_x,d->left_y,d->right_x,d->right_y};
     bbgpu_filter_pad(&d->buttons,sticks);
+    if (bbcoop_active()) {
+        uint32_t auto_btn=0;
+        uint8_t auto_sticks[4]={128,128,128,128};
+        if (bbcoop_autoplay_pad(&auto_btn,auto_sticks)) {
+            d->buttons=auto_btn;
+            sticks[0]=auto_sticks[0]; sticks[1]=auto_sticks[1];
+            sticks[2]=auto_sticks[2]; sticks[3]=auto_sticks[3];
+        }
+        bbcoop_party_death_pad(&d->buttons,sticks,&d->l2,&d->r2);
+        bbcoop_free_camera_pad(&d->buttons,sticks,&d->l2,&d->r2);
+        if (bbcoop_cutscene_vote_pad((d->buttons & BTN_OPTIONS)!=0)) d->buttons&=~BTN_OPTIONS;
+        if (bbcoop_cutscene_skip()) d->buttons|=BTN_OPTIONS;
+        if (bbcoop_team_menu_back()) d->buttons|=BTN_CIRCLE;
+        d->left_x=sticks[0]; d->left_y=sticks[1]; d->right_x=sticks[2]; d->right_y=sticks[3];
+    }
     touch_ids(d);
 }

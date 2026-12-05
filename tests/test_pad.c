@@ -18,6 +18,7 @@ unsigned long long bbgpu_world_us(void) { return now_us(); }
 int runtime_memory_low_info(uintptr_t va, int *prot, uintptr_t *end) { (void)va; (void)prot; (void)end; return 0; }
 void bbgpu_filter_pad(uint32_t *buttons, const uint8_t *sticks) { (void)buttons; (void)sticks; }
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) { (void)pad_buffer; (void)reads; }
+const BbCoopApi *runtime_coop_api(void) { return NULL; }
 uintptr_t runtime_libc_base;
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     (void)table; (void)count; (void)name;

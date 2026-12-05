@@ -1,7 +1,8 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "gpu/bbgpu.h"
-#include "gpu/bbnet/bbnet.h"
+#include "gpu/bbnet20/bbnet.h"
+#include "gpu/bbcoop_api.h"
 #include <assert.h>
 #include <dlfcn.h>
 #include <stdint.h>
@@ -12,8 +13,8 @@
 void runtime_restart(void) { abort(); }
 
 /* Online play (BB_ONLINE=1): the game's network and PSN imports resolve to the online module
- * (out/gpu/libbbnet.so); trophies stay with the runtime. Without the module (a build without its
- * libraries) there is nothing to check. */
+ * (out/gpu/libbbnet20.so by default, or BB_NET_MODULE such as out/gpu/libbbcoop.so); trophies stay
+ * with the runtime. Without the module (a build without its libraries) there is nothing to check. */
 int main(void) {
     static const char *const online[]={
         "Nlev7Lg8k3A#E#F",  /* sceNetInit */
@@ -24,7 +25,8 @@ int main(void) {
         "3KOuC4RmZZU#T#U",  /* sceNpSignalingInitialize */
     };
     static const char *const local="XbkjbobZlCY#l#m"; /* sceNpTrophyCreateContext */
-    const char *path="out/gpu/libbbnet.so";
+    const char *path=getenv("BB_NET_MODULE");
+    if (!path || !path[0]) path="out/gpu/libbbnet20.so";
     void *module=dlopen(path,RTLD_NOW|RTLD_LOCAL); /* the same handle the runtime gets */
     if (!module) {
         printf("SKIP: no online module (%s)\n",dlerror());
@@ -32,6 +34,7 @@ int main(void) {
     }
     const BbNetResolveFn resolve=(BbNetResolveFn)dlsym(module,"bbnet_resolve");
     assert(resolve);
+    const int expect_coop=dlsym(module,"bbcoop_get_api")!=NULL;
     setenv("BB_ONLINE","1",1);
     setenv("BB_NET_MODULE",path,1);
     runtime_start(1);
@@ -45,6 +48,7 @@ int main(void) {
     }
     uintptr_t trophy=runtime_resolve(local,0);
     assert(trophy && trophy!=resolve(local));
-    printf("PASS: online imports go to the online module, trophies stay local\n");
+    assert(bbcoop_active()==expect_coop);
+    printf("PASS: online imports go to %s (bbcoop_active=%d), trophies stay local\n",path,bbcoop_active());
     return 0;
 }

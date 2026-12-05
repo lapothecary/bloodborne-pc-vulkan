@@ -6,8 +6,22 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace BbGameMenu {
+/// Localized explanation when signing into the Yharnam Together co-op server fails.
+struct SignInWords {
+    std::string what;
+    std::string check;
+};
+bool SignInNotice(SignInWords& words, bool game_language);
+
+/// Host helpers used by co-op trade & duel dialogs (bbport_trade_menu.cpp) on the game's thread.
+std::uint64_t ImageBase();
+std::uint32_t AddGameText(const char* english, const char* russian);
+std::uint32_t SetDynamicText(int slot, const char* utf8);
+void DestroyGameText(unsigned char* text);
+void DestroyGameFunction(unsigned char* function);
 /// Installs the hooks (the loader calls it once, before any game code runs, while the image is
 /// still writable). Each hooked function is checked byte for byte against the 1.09 eboot.
 void PatchImage(unsigned char* image, std::uint64_t size);

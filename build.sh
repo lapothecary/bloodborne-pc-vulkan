@@ -51,10 +51,10 @@ fi
 fsr_patches_apply
 cmake -S gpu -B out/gpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_PGO="$pgo" \
     -DBB_LTO="${BB_LTO:-ON}" -DBB_PGO_DIR="$PWD/pgo" > out/gpu-cmake.log
-grep '^-- Online module' out/gpu-cmake.log || true
+grep '^-- \(Online\|Co-op\) module' out/gpu-cmake.log || true
 echo "GPU library: PGO $pgo, LTO ${BB_LTO:-ON}"
 # A failed GPU build must stop here: an older libbbgpu.so would otherwise be used silently.
-if ! ninja -C out/gpu bbgpu $(grep -q "^build bbnet:" out/gpu/build.ninja && echo bbnet) $(grep -q "^build bbnet20:" out/gpu/build.ninja && echo bbnet20) > out/gpu-build.log 2>&1; then
+if ! ninja -C out/gpu bbgpu $(grep -q "^build bbnet:" out/gpu/build.ninja && echo bbnet) $(grep -q "^build bbnet20:" out/gpu/build.ninja && echo bbnet20) $(grep -q "^build bbcoop:" out/gpu/build.ninja && echo bbcoop) > out/gpu-build.log 2>&1; then
     grep -v '^\[' out/gpu-build.log | tail -40 >&2
     echo 'GPU library build failed (full log: out/gpu-build.log)' >&2; exit 1
 fi
@@ -85,6 +85,23 @@ fi
 echo "Built $PWD/out/bb-vulkan"
 # GPU check for run.sh (live_resolution=auto) and the launcher's gamepad list (--gamepads).
 "$CC" -std=c11 -O2 "${portable_arch[@]}" -Wall -Wextra -Werror "${includes[@]}" tools/gpu_capabilities.c "${libraries[@]}" -o out/bb-gpu-capabilities
+# Optional C++20 Yharnam Together co-op server (bb-coop-server -> out/server/).
+if [[ -f coop_server/CMakeLists.txt ]]; then
+    if cmake -S coop_server -B build_coop_server -G Ninja -DCMAKE_BUILD_TYPE=Release > out/coop-server-cmake.log 2>&1; then
+        if ninja -C build_coop_server bb-coop-server > out/coop-server-build.log 2>&1; then
+            mkdir -p out/server
+            cp -f build_coop_server/bb-coop-server out/server/bb-coop-server
+            cp -f coop_server/shadnet.cfg coop_server/worlds.cfg coop_server/scoreboards.cfg out/server/
+            cp -rf coop_server/data coop_server/backend out/server/
+            chmod +x out/server/bb-coop-server
+            echo "Built $PWD/out/server/bb-coop-server"
+        else
+            echo "Co-op server build failed (see out/coop-server-build.log)" >&2
+        fi
+    else
+        echo "Co-op server skipped (Qt6 + Protobuf not found; see out/coop-server-cmake.log)"
+    fi
+fi
 if [[ ${1:-} == --test ]]; then
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc tests/test_pad.c "${libraries[@]}" -lm -o out/pad-test
     out/pad-test

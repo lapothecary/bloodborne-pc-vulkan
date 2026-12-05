@@ -341,6 +341,8 @@ foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_own_shader(textures/shaders/detile.comp detile_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_own_shader(textures/shaders/detile.comp detile_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
 endforeach()
+add_own_shader(shim/shaders/map_3d.vert map_3d_vert)
+add_own_shader(shim/shaders/map_3d.frag map_3d_frag)
 add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 
 file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS shader/*.cpp)
@@ -390,9 +392,14 @@ set_source_files_properties(third_party/imgui/imgui.cpp third_party/imgui/imgui_
     third_party/imgui/backends/imgui_impl_vulkan.cpp PROPERTIES
     COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
 target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
-    BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
+    BBCOOP_IN_GPU=1
+    BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf"
+    BB_PARTY_ICONS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/art/party_icons.bin"
+    BB_COOP_ART_PATH="${CMAKE_CURRENT_SOURCE_DIR}/art/coop_art.bin")
 set_source_files_properties(shim/bbport_overlay.cpp PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
+set_source_files_properties(shim/bbport_coop_hud.cpp PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/art/party_icons.bin;${CMAKE_CURRENT_SOURCE_DIR}/art/coop_art.bin")
 target_include_directories(bbgpu PRIVATE . shim layer games cp ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include third_party/xbyak)
 # Stamp exact release tag & git commit SHA into startup logs and crash black-box (only 2 TUs include it).
 find_package(Git QUIET)
@@ -610,6 +617,15 @@ if (BB_NET)
         endif()
         list(JOIN missing ", " missing)
         message(STATUS "Online module: off (missing: ${missing}; shell.nix lists the packages)")
+    endif()
+    if (Protobuf_FOUND AND (nlohmann_json_FOUND OR TARGET nlohmann_json::nlohmann_json) AND
+        OpenSSL_FOUND AND ZLIB_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bbcoop/CMakeLists.txt")
+        add_subdirectory(bbcoop)
+        if (WIN32)
+            message(STATUS "Co-op module: on (bbcoop.dll, Yharnam Together)")
+        else()
+            message(STATUS "Co-op module: on (libbbcoop.so, Yharnam Together)")
+        endif()
     endif()
 endif()
 

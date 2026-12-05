@@ -33,7 +33,8 @@ jobs:
             libxss-dev libwayland-dev libxkbcommon-dev libdbus-1-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev \
             libwebkit2gtk-4.1-dev libprotobuf-dev protobuf-compiler \
-            nlohmann-json3-dev libssl-dev libminiupnpc-dev
+            nlohmann-json3-dev libssl-dev libminiupnpc-dev \
+            qt6-base-dev libqt6sql6-sqlite
 
       - name: Cache Portable Linux Third-Party Deps (Vulkan 1.4.365, SDL3, Zydis, VMA)
         id: cache-linux-deps
@@ -128,10 +129,16 @@ jobs:
           if grep -q "^build bbnet20:" build_gpu/build.ninja; then
             targets="$targets bbnet20"
           fi
+          if grep -q "^build bbcoop:" build_gpu/build.ninja; then
+            targets="$targets bbcoop"
+          fi
           ninja -C build_gpu $targets
           cp -f build_gpu/libbbgpu.so out/gpu/
           if [ -f build_gpu/libbbnet20.so ]; then
             cp -f build_gpu/libbbnet20.so out/gpu/
+          fi
+          if [ -f build_gpu/libbbcoop.so ]; then
+            cp -f build_gpu/libbbcoop.so out/gpu/
           fi
 
           # 3. Portable bb-vulkan + bb-gpu-capabilities (Ubuntu 24.04 baseline crt1.o + x86-64-v3)
@@ -159,7 +166,19 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           ninja -C launcher_v2/build_ci
           cp -f launcher_v2/build_ci/bb-launcher out/bb-launcher
-          chmod +x out/bb-launcher out/bb-vulkan out/bb-gpu-capabilities play.sh launcher.sh run.sh
+
+          # 4.5 Portable C++20 Yharnam Together Co-op Server (x86-64-v3, no AVX-512)
+          rm -rf build_coop_server out/server
+          cmake -S coop_server -B build_coop_server -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ninja -C build_coop_server bb-coop-server
+          mkdir -p out/server
+          cp -f build_coop_server/bb-coop-server out/server/bb-coop-server
+          cp -f coop_server/shadnet.cfg coop_server/worlds.cfg coop_server/scoreboards.cfg out/server/
+          cp -rf coop_server/data coop_server/backend out/server/
+
+          chmod +x out/bb-launcher out/bb-vulkan out/bb-gpu-capabilities out/server/bb-coop-server play.sh launcher.sh run.sh
           ccache --show-stats
 
           # 5. Bundle non-system .so deps & enforce ZERO x86-64-v4 / ZERO zmm / PT_TLS <= 0x124e8
@@ -171,10 +190,11 @@ jobs:
           tar --exclude='__pycache__' -czf bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz \
             .bbport-version.json \
             play.sh launcher.sh run.sh run.py bin \
-            scripts patches launcher launcher_v2/ui \
+            scripts tools/party_boss_events.py patches launcher launcher_v2/ui \
             out/bb-launcher out/bb-vulkan out/bb-gpu-capabilities \
             out/libbbport_dlss.so out/libnvidia-ngx-dlss.so.310.9.1 out/libnvidia-ngx-dlssg.so.310.9.16 \
             out/gpu/*.so* \
+            out/server \
             fsr4_shaders data
           sha256sum bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz > bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz.sha256
           python3 launcher/bbport_updater.py --write-manifest \
@@ -249,6 +269,7 @@ jobs:
             mingw-w64-clang-x86_64-nlohmann-json
             mingw-w64-clang-x86_64-openssl
             mingw-w64-clang-x86_64-miniupnpc
+            mingw-w64-clang-x86_64-qt6-base
             mingw-w64-clang-x86_64-python
 
       - name: Setup Windows Python 3.12 for PyInstaller
@@ -305,6 +326,9 @@ jobs:
           if grep -q "^build bbnet20:" build_win32_gpu/build.ninja || grep -q "bbnet20.dll" build_win32_gpu/build.ninja; then
             win_targets="$win_targets bbnet20"
           fi
+          if grep -q "^build bbcoop:" build_win32_gpu/build.ninja || grep -q "bbcoop.dll" build_win32_gpu/build.ninja; then
+            win_targets="$win_targets bbcoop"
+          fi
           if ! ninja -C build_win32_gpu $win_targets > ninja_win32.log 2>&1; then
             tail -n 120 ninja_win32.log
             grep -E "error:|undefined symbol:|ld.lld: error:|FAILED:" ninja_win32.log | head -n 15 | while IFS= read -r line; do
@@ -314,6 +338,21 @@ jobs:
           fi
           clang -std=c11 -O2 -Wall -Wextra -I/clang64/include tools/gpu_capabilities.c \
             -L/clang64/lib -lvulkan-1 -lSDL3 -o build_win32_gpu/bb-gpu-capabilities.exe
+
+          # Build standalone C++20 Yharnam Together Co-op Server (bb-coop-server.exe)
+          rm -rf build_win32_coop_server
+          if ! cmake -S coop_server -B build_win32_coop_server -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache > cmake_win32_server.log 2>&1; then
+            cat cmake_win32_server.log
+            exit 1
+          fi
+          cat cmake_win32_server.log
+          if ! ninja -C build_win32_coop_server bb-coop-server > ninja_win32_server.log 2>&1; then
+            tail -n 120 ninja_win32_server.log
+            exit 1
+          fi
           ccache --show-stats
 
       - name: Build Unified Python Launcher, DLSS 4.5 Bridge & Package ZIP

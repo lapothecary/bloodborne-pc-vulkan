@@ -11,6 +11,7 @@
 #include "../gpu/shim/bb_env.h"
 #include "runtime_trophy.h"
 #include "gpu/bbgpu.h"
+#include "gpu/bbcoop_api.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -315,6 +316,15 @@ static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *
         fprintf(stderr,"Runtime: trophy %d not recorded in " TROPHY_STORE_FILE "\n",id);
     const int32_t plat=bbgpu_trophy_unlock(id);
     if (platinum) *platinum=plat;
+    bbcoop_trophy_unlocked(id);
+    return 0;
+}
+/* Co-op (libbbcoop / bbcoop.dll): a trophy another party member unlocked. */
+int32_t runtime_trophy_unlock_from_party(int32_t id) {
+    printf("Runtime: trophy %d unlocked (party)\n",id);
+    if (trophy_store_append(runtime_file_user_dir(),trophy_store_title_id(),id))
+        fprintf(stderr,"Runtime: trophy %d not recorded in " TROPHY_STORE_FILE "\n",id);
+    bbgpu_trophy_unlock(id);
     return 0;
 }
 static ABI int32_t trophy_game_info(int32_t ctx,int32_t handle,void *details,void *data) {

@@ -10,6 +10,7 @@
  * runs, BB_AUDIO=none) ports only follow the clock. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/bbcoop_api.h"
 #include "runtime_audio_hrtf.h"
 #include "runtime_audio_spatial.h"
 #include "../gpu/bbgpu.h"
@@ -421,6 +422,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
             }
         }
 
+        if (bbcoop_sound_held()) memset(converted, 0, out_bytes);
         if (p->dump) fwrite(converted, 1, out_bytes, p->dump);
         if (p->stats) {
             uint64_t now = now_ns();

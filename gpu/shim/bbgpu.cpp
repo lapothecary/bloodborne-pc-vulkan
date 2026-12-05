@@ -31,6 +31,7 @@
 #include <vector>
 #include <SDL3/SDL.h>
 #include "../bbgpu.h"
+#include "../bbcoop_api.h"
 #include "platform/kernel/event_queue.h"
 #include "platform/videoout/videoout.h"
 #include "common/elf_info.h"
@@ -450,6 +451,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         while (window->PollEvents()) {
             window->WaitEvents(4);
         }
+        bbcoop_window_closing();
         LOG_INFO(Frontend, "Window closed by user");
         std::fflush(stdout);
         std::_Exit(0);
@@ -511,6 +513,18 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
 
 extern "C" unsigned bbgpu_symbol_count(void) {
     return unsigned(g_symbols.size());
+}
+
+namespace {
+std::atomic<const BbCoopApi*> g_bbgpu_coop_api{nullptr};
+} // namespace
+
+extern "C" void bbgpu_set_coop_api(const void* api) {
+    g_bbgpu_coop_api.store(static_cast<const BbCoopApi*>(api), std::memory_order_release);
+}
+
+extern "C" const BbCoopApi* bbgpu_coop_api(void) {
+    return g_bbgpu_coop_api.load(std::memory_order_acquire);
 }
 
 namespace Libraries::Kernel {

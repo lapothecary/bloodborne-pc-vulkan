@@ -89,6 +89,11 @@ uintptr_t runtime_net_resolve(const char *name);
 void runtime_net_image_ready(uintptr_t base, uint64_t size);
 void runtime_net_image_mapped(uint8_t *image, uint64_t size);
 void runtime_net_start(void);
+const uint64_t *runtime_memory_generation(void);
+int runtime_memory_protection(uintptr_t address, uintptr_t *start, uintptr_t *end, uint32_t *prot);
+int32_t runtime_trophy_unlock_from_party(int32_t trophy_id);
+void runtime_coop_note_segment(uint64_t address, uint64_t size, unsigned flags);
+void runtime_coop_install(unsigned char *image, uint64_t eboot_size, const char *app0);
 __attribute__((noreturn)) void runtime_thread_exit(void *value);
 /* Guest threads for host code (the online module's NP threads); 0 or a positive errno value. */
 int32_t runtime_thread_spawn(void **thread, void *(ABI *entry)(void *), void *argument, uint64_t stack, const char *name);

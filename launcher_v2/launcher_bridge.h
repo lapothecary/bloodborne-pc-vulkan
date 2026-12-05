@@ -83,6 +83,12 @@ private:
     std::string BuildModsJson() const;
     std::string BuildBakeJson() const;
     std::string BuildUpdateJson() const;
+    std::string BuildCoopServerJson() const;
+    std::filesystem::path FindCoopServerBinary() const;
+    std::filesystem::path StageCoopServerData(const std::filesystem::path& server_dir,
+                                              const std::filesystem::path& user_dir) const;
+    bool StartCoopServer() const;
+    bool StopCoopServer() const;
     void ToggleMod(const std::string& mod_name, bool enabled) const;
     bool ClearShaderCache() const;
     bool ResetGraphicsSafeMode() const;

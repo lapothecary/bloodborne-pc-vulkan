@@ -36,7 +36,8 @@ void SetBanner(const char* text);
 void ShowToast(const char* text, float duration_sec = 2.2f);
 
 /// Present thread: draws into `view` (layout ColorAttachmentOptimal).
-void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
+void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
+            vk::Rect2D game = {});
 
 /// The menu or the text dialog is open: the game's input is held neutral.
 bool CapturesInput();

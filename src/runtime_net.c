@@ -8,6 +8,7 @@
 #include "runtime.h"
 #include "../gpu/shim/bb_env.h"
 #include "gpu/bbnet20/bbnet.h"
+#include "gpu/bbcoop_api.h"
 #include <dlfcn.h>
 #include <limits.h>
 #include <stdio.h>
@@ -66,8 +67,15 @@ void runtime_net_start(void) {
     if (start) start();
 }
 
-/* The module: BB_NET_MODULE, else gpu/libbbnet20.so beside bb-probe (where libbbgpu.so is);
-   on Windows online/bbnet20.dll beside bin/ (the package's folder). */
+extern void runtime_coop_register(const BbCoopApi *api);
+
+static void *coop_low_map_adapter(uint64_t size, int prot) {
+    return runtime_low_map((size_t)size, prot);
+}
+
+/* The module: BB_NET_MODULE, else gpu/libbbcoop.so (when BB_NET_BACKEND=yharnam_together) or
+   gpu/libbbnet20.so beside bb-probe (where libbbgpu.so is); on Windows online/bbcoop.dll or
+   online/bbnet20.dll beside bin/ (the package's folder). */
 static BbNetResolveFn module_resolve(void) {
     static int tried;
     static BbNetResolveFn resolve;
@@ -75,6 +83,8 @@ static BbNetResolveFn module_resolve(void) {
     tried=1;
     char path[PATH_MAX];
     const char *forced=bb_env("BB_NET_MODULE");
+    const char *backend=bb_env("BB_NET_BACKEND");
+    const int want_coop=backend && !strcmp(backend,"yharnam_together");
     if (forced && forced[0]) {
         snprintf(path,sizeof(path),"%s",forced);
     } else {
@@ -85,9 +95,9 @@ static BbNetResolveFn module_resolve(void) {
         char *slash=strrchr(exe,'/');
         if (slash) *slash=0;
 #ifdef _WIN32
-        snprintf(path,sizeof(path),"%s/../online/bbnet20.dll",exe);
+        snprintf(path,sizeof(path),"%s/../online/%s",exe,want_coop ? "bbcoop.dll" : "bbnet20.dll");
 #else
-        snprintf(path,sizeof(path),"%s/gpu/libbbnet20.so",exe);
+        snprintf(path,sizeof(path),"%s/gpu/%s",exe,want_coop ? "libbbcoop.so" : "libbbnet20.so");
 #endif
     }
     /* RTLD_LOCAL: its C++ (network and NP libraries) stays out of the process's symbol scope. */
@@ -97,6 +107,22 @@ static BbNetResolveFn module_resolve(void) {
         return NULL;
     }
     module_handle=module;
+    /* Optional Yharnam Together Seamless Co-op host bridge (present only in libbbcoop / bbcoop.dll). */
+    const BbCoopInitHostFn coop_init=(BbCoopInitHostFn)dlsym(module,"bbcoop_init_host");
+    const BbCoopGetApiFn coop_get=(BbCoopGetApiFn)dlsym(module,"bbcoop_get_api");
+    if (coop_init && coop_get) {
+        const BbCoopHost chost={
+            .abi=BBCOOP_ABI_VERSION,
+            .memory_generation=runtime_memory_generation,
+            .memory_protection=runtime_memory_protection,
+            .trophy_unlock_from_party=runtime_trophy_unlock_from_party,
+            .low_map=coop_low_map_adapter,
+            .keep_guest_code_writable=NULL,
+        };
+        if (coop_init(&chost)==0) {
+            runtime_coop_register(coop_get());
+        }
+    }
     const BbNetInitFn init=(BbNetInitFn)dlsym(module,"bbnet_init");
     const BbNetResolveFn found=(BbNetResolveFn)dlsym(module,"bbnet_resolve");
     const BbNetHost host={
@@ -107,6 +133,8 @@ static BbNetResolveFn module_resolve(void) {
     };
     if (!init || !found || init(&host)!=0) {
         printf("Online: %s did not start: offline play\n",path);
+        runtime_coop_register(NULL);
+        module_handle=NULL;
         return NULL;
     }
     printf("Online: module %s\n",path);

@@ -19,6 +19,9 @@ void Install(RangeCallback on_gpu_range_allocated);
 /// update (wider: more to the sides, taller: more above and below), and the HUD markers' places
 /// in the UI the port draws in the middle of the output at its height (width). 16:9: the game's.
 void SetDisplayAspect(float aspect);
+/// Whether the game's HUD is anchored to the outer edges on ultrawide displays (BB_HUD_ANCHOR!=0).
+bool HudEdgeAnchor();
+void HudEdgeShift(float& dx, float& dy);
 /// The current camera's state the hooks above write (its projection at +0x50), 0 until known.
 std::uint64_t CameraState();
 /// The free camera (community patch) is on: the mouse drives it, not the follow camera.

@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Lightweight QHttpHeaders fallback for Qt < 6.7 (e.g. Ubuntu 24.04 Qt 6.4.2).
+#pragma once
+
+#include <QByteArray>
+#include <QByteArrayView>
+#include <QList>
+#include <QPair>
+#include <QtGlobal>
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0) && !defined(BB_FORCE_COMPAT_QHTTPHEADERS)
+#include_next <QHttpHeaders>
+#else
+class QHttpHeaders {
+public:
+    enum class WellKnownHeader {
+        Host,
+        ContentType,
+        ContentLength,
+        Authorization,
+        UserAgent,
+        Accept,
+        Connection,
+        CacheControl,
+        Location,
+    };
+
+    static QByteArray WellKnownName(WellKnownHeader h) {
+        switch (h) {
+        case WellKnownHeader::Host: return QByteArrayLiteral("host");
+        case WellKnownHeader::ContentType: return QByteArrayLiteral("content-type");
+        case WellKnownHeader::ContentLength: return QByteArrayLiteral("content-length");
+        case WellKnownHeader::Authorization: return QByteArrayLiteral("authorization");
+        case WellKnownHeader::UserAgent: return QByteArrayLiteral("user-agent");
+        case WellKnownHeader::Accept: return QByteArrayLiteral("accept");
+        case WellKnownHeader::Connection: return QByteArrayLiteral("connection");
+        case WellKnownHeader::CacheControl: return QByteArrayLiteral("cache-control");
+        case WellKnownHeader::Location: return QByteArrayLiteral("location");
+        }
+        return {};
+    }
+
+    bool append(QByteArrayView name, QByteArrayView value) {
+        if (name.isEmpty()) return false;
+        m_items.append({name.toByteArray(), value.toByteArray()});
+        return true;
+    }
+    bool append(WellKnownHeader name, QByteArrayView value) {
+        return append(WellKnownName(name), value);
+    }
+    bool replaceOrAppend(QByteArrayView name, QByteArrayView value) {
+        if (name.isEmpty()) return false;
+        for (auto& kv : m_items) {
+            if (kv.first.compare(name, Qt::CaseInsensitive) == 0) {
+                kv.second = value.toByteArray();
+                return true;
+            }
+        }
+        return append(name, value);
+    }
+    QByteArrayView value(QByteArrayView name, QByteArrayView defaultValue = {}) const {
+        for (const auto& kv : m_items) {
+            if (kv.first.compare(name, Qt::CaseInsensitive) == 0) {
+                return kv.second;
+            }
+        }
+        return defaultValue;
+    }
+    QByteArrayView value(WellKnownHeader name, QByteArrayView defaultValue = {}) const {
+        return value(WellKnownName(name), defaultValue);
+    }
+    bool contains(QByteArrayView name) const {
+        for (const auto& kv : m_items) {
+            if (kv.first.compare(name, Qt::CaseInsensitive) == 0) return true;
+        }
+        return false;
+    }
+    qsizetype size() const { return m_items.size(); }
+    QByteArrayView nameAt(qsizetype i) const { return m_items[i].first; }
+    QByteArrayView valueAt(qsizetype i) const { return m_items[i].second; }
+
+private:
+    QList<QPair<QByteArray, QByteArray>> m_items;
+};
+#endif

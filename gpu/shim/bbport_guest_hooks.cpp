@@ -3180,6 +3180,20 @@ std::uint64_t CameraState() {
     return camera_state.load(std::memory_order_relaxed);
 }
 
+bool HudEdgeAnchor() {
+    return hud_anchor_on.load(std::memory_order_relaxed);
+}
+
+void HudEdgeShift(float& dx, float& dy) {
+    if (!hud_anchor_on.load(std::memory_order_relaxed)) {
+        dx = 0.0f;
+        dy = 0.0f;
+        return;
+    }
+    dx = hud_dx.load(std::memory_order_relaxed);
+    dy = hud_dy.load(std::memory_order_relaxed);
+}
+
 void SetDisplayAspect(float aspect) {
     constexpr float game = 16.0f / 9.0f;
     const bool other = aspect > 0.5f && aspect < 8.0f && std::abs(aspect - game) > 0.001f;

@@ -110,10 +110,10 @@ if [[ -z ${BB_ONLINE:-} ]]; then
             export BB_NET_BACKEND=local_chalice
             unset BB_BBSC
             ;;
-        seamless)
+        yharnam_together|seamless)
             export BB_ONLINE=1
-            export BB_BBSC=1
-            unset BB_NET_BACKEND
+            export BB_NET_BACKEND=yharnam_together
+            unset BB_BBSC
             ;;
         dream|huntersdream)
             export BB_ONLINE=1

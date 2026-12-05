@@ -159,6 +159,12 @@ fi
 game=${BB_GAME_DIR:-../CUSA03173}
 if [[ ! -f $game/eboot.bin ]]; then echo "No eboot.bin in $game (set BB_GAME_DIR or select the game folder in bb-launcher)." >&2; exit 1; fi
 original_game=$game
+if [[ ${BB_ONLINE:-0} == 1 && ${BB_NET_BACKEND:-} == yharnam_together && -f scripts/coop_setup.py ]]; then
+    BB_COOP_EVENTS_DIR=$("$PYTHON" scripts/coop_setup.py prepare-events --game "$game" --user "${BB_USER_DIR:-$data/user}") || true
+    export BB_COOP_EVENTS_DIR
+else
+    unset BB_COOP_EVENTS_DIR
+fi
 game=$("$PYTHON" scripts/mods.py "$game" --out "$out" \
     --mods-dir "${BB_MODS_DIR:-$data/mods}" --config "${BB_MODS_CONFIG:-$data/mods.json}" \
     --enabled "${BB_MODS_ENABLED:-1}")
@@ -368,6 +374,57 @@ if [[ ${BB_ONLINE:-0} == 1 && ${BB_NET_BACKEND:-} == local_chalice ]]; then
     if [[ -z ${BB_NET_MODULE:-} ]]; then
         if [[ -n ${BB_PREBUILT:-} && -f $PWD/bin/gpu/libbbnet20.so ]]; then BB_NET_MODULE=$PWD/bin/gpu/libbbnet20.so; else BB_NET_MODULE=$PWD/out/gpu/libbbnet20.so; fi
         export BB_NET_MODULE
+    fi
+elif [[ ${BB_ONLINE:-0} == 1 && ${BB_NET_BACKEND:-} == yharnam_together ]]; then
+    # Yharnam Together Seamless Co-op (isolated libbbcoop.so + local/LAN C++20 bb-coop-server).
+    unset BB_BBSC
+    if [[ -z ${BB_NET_MODULE:-} ]]; then
+        if [[ -n ${BB_PREBUILT:-} && -f $PWD/bin/gpu/libbbcoop.so ]]; then BB_NET_MODULE=$PWD/bin/gpu/libbbcoop.so
+        else BB_NET_MODULE=$PWD/out/gpu/libbbcoop.so; fi
+        export BB_NET_MODULE
+    fi
+    user_data=${BB_USER_DIR:-$data/user}
+    IFS=$'\t' read -r _coop_mode _coop_host _coop_nick _coop_pass _coop_noglow < <("$PYTHON" scripts/coop_setup.py ensure-identity --config "$BB_CONFIG")
+    _coop_host=${_coop_host:-127.0.0.1}
+    export SHADPS4_BLOODBORNE_SEAMLESS_COOP=1
+    export SHADPS4_BLOODBORNE_RE_TRACE=0
+    export SHADPS4_BLOODBORNE_SEND_PACE=1
+    export BB_SHADNET_SERVER="${BB_SHADNET_SERVER:-${_coop_host}:31314}"
+    export BB_SHADNET_WEBAPI="${BB_SHADNET_WEBAPI:-http://${_coop_host}:31315}"
+    export BB_SHADNET_NPID="${BB_SHADNET_NPID:-$_coop_nick}"
+    export BB_SHADNET_PASSWORD="${BB_SHADNET_PASSWORD:-$_coop_pass}"
+    if [[ $_coop_noglow == 1 ]]; then
+        export SHADPS4_BLOODBORNE_NO_PHANTOM_GLOW=1
+    else
+        unset SHADPS4_BLOODBORNE_NO_PHANTOM_GLOW
+    fi
+    SHADPS4_HTTP_HOST_OVERRIDES_JSON=$("$PYTHON" scripts/coop_setup.py write-overrides --host "$_coop_host" --user "$user_data")
+    export SHADPS4_HTTP_HOST_OVERRIDES_JSON
+    # Auto-start local C++20 bb-coop-server when hosting and :31315 is not already listening.
+    if [[ $_coop_mode == host ]]; then
+        _srv_bin=""
+        for _cand in "$PWD/out/server/bb-coop-server" "$PWD/bin/server/bb-coop-server" "$PWD/server/bb-coop-server"; do
+            [[ -x $_cand ]] && { _srv_bin=$_cand; break; }
+        done
+        if [[ -n $_srv_bin ]] && ! (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null; then
+            _srv_data=$("$PYTHON" scripts/coop_setup.py stage-server --server-dir "$(dirname -- "$_srv_bin")" --user "$user_data")
+            mkdir -p "$user_data/logs"
+            ( cd "$_srv_data" && QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES='*.debug=false' \
+                "$_srv_bin" > "$user_data/logs/coop-server.log" 2>&1 &
+              _spid=$!
+              _gpid=$$
+              while kill -0 "$_gpid" 2>/dev/null && kill -0 "$_spid" 2>/dev/null; do sleep 2; done
+              kill "$_spid" 2>/dev/null || true ) &
+            for _i in {1..40}; do
+                (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null && break
+                sleep 0.1
+            done
+            echo "Co-op: Yharnam Together local/LAN server ready on :31313-31315, :20443 (as $_coop_nick)"
+        elif [[ -n $_srv_bin ]]; then
+            echo "Co-op: using running Yharnam Together server on 127.0.0.1 (as $_coop_nick)"
+        fi
+    else
+        echo "Co-op: joining Yharnam Together server at $_coop_host (as $_coop_nick)"
     fi
 elif [[ ${BB_ONLINE:-0} == 1 && -f scripts/online.py ]]; then
     # The shadPS4 0.20 module (gpu/bbnet20) answers both pools: Seamless Hunt (shadNet with BBSC) and

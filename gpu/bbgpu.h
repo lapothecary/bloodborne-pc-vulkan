@@ -116,6 +116,8 @@ int bbgpu_free_camera(void);
 uint64_t bbgpu_camera_state(void);
 /* Patches the loaded image before the game runs (image still writable): libGnm entry hooks. */
 void bbgpu_patch_image(unsigned char *image, uint64_t size);
+/* Registers the optional Yharnam Together Seamless Co-op API vtable (NULL when inactive). */
+void bbgpu_set_coop_api(const void *api);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
 #ifdef __cplusplus

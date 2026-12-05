@@ -477,10 +477,14 @@ static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int
     mouse_auto_rotation_hold(mouse_look && captured && !bbgpu_free_camera());
     /* The free camera (patch) takes the mouse through the right stick below. */
     if (captured && (dx!=0 || dy!=0) && !bbgpu_free_camera()) {
-        const float k=MOUSE_RAD_PER_PIXEL*mouse_sensitivity;
-        /* The camera's pitch grows as it rises (looking down): the mouse moving down (dy > 0)
-           looks down, as the stick pushed down does. */
-        if (bbgpu_camera_look((float)(mouse_invert_x ? -dx : dx)*k,(float)(mouse_invert_y ? -dy : dy)*k)) dx=dy=0;
+        if (bbcoop_camera_mouse((float)(mouse_invert_x ? -dx : dx),(float)(mouse_invert_y ? -dy : dy))) {
+            dx=dy=0;
+        } else {
+            const float k=MOUSE_RAD_PER_PIXEL*mouse_sensitivity;
+            /* The camera's pitch grows as it rises (looking down): the mouse moving down (dy > 0)
+               looks down, as the stick pushed down does. */
+            if (bbgpu_camera_look((float)(mouse_invert_x ? -dx : dx)*k,(float)(mouse_invert_y ? -dy : dy)*k)) dx=dy=0;
+        }
     }
     float dt=look_last_us && now>look_last_us ? (float)(now-look_last_us) : 0.0f;
     look_last_us=now;

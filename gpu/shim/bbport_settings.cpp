@@ -661,6 +661,33 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "game_voice_language") {
         v.game_voice_language = ParseGameLanguageCode(value, GameVoiceLanguageCount);
         v.native_chosen_mask.fetch_or(Values::NativeGameVoiceLanguage, std::memory_order_relaxed);
+    } else if (key == "compass") {
+        v.compass = value != "0" && value != "false" && value != "off";
+    } else if (key == "compass_position") {
+        if (value == "bottom" || value == "1") v.compass_position = CompassBottom;
+        else if (value == "reticle" || value == "2") v.compass_position = CompassReticle;
+        else v.compass_position = CompassTop;
+    } else if (key == "bloodstains") {
+        v.bloodstains = value != "0" && value != "false" && value != "off";
+    } else if (key == "team_pings") {
+        v.team_pings = value != "0" && value != "false" && value != "off";
+    } else if (key == "ping_key") {
+        int found = -1;
+        for (int i = 0; i < PingKeyCount; ++i) {
+            if (value == PingKeyNames[i]) {
+                found = i;
+                break;
+            }
+        }
+        v.ping_key = found >= 0 ? found : std::clamp(std::atoi(value.c_str()), 0, PingKeyCount - 1);
+    } else if (key == "free_camera") {
+        v.free_camera = value == "1" || value == "true" || value == "on";
+    } else if (key == "map_fog") {
+        v.map_fog = value != "0" && value != "false" && value != "off";
+    } else if (key == "map_3d") {
+        if (value == "live" || value == "lit" || value == "2") v.map_3d = Map3dLive;
+        else if (value == "prerendered" || value == "solid" || value == "1" || value == "on") v.map_3d = Map3dPrerendered;
+        else v.map_3d = Map3dOff;
     } else {
         for (int p = 0; p < PadActionCount; ++p) {
             if (key == kPadDefs[p].ini_key) {
@@ -1116,6 +1143,18 @@ const char* MenuText(const char* english, const char*) {
     return english;
 }
 
+MenuLanguage GameLanguage() {
+    if (const char* env = std::getenv("BB_LANGUAGE")) {
+        if (std::atoi(env) == 8) return MenuLanguage::Russian;
+    }
+    const int idx = Get().game_text_language.load();
+    if (idx >= 0) {
+        const char* code = GameLanguageCode(idx);
+        if (code && std::strncmp(code, "ru", 2) == 0) return MenuLanguage::Russian;
+    }
+    return Get().menu_language.load();
+}
+
 void Load() {
     auto& v = Get();
     for (int e = 0; e < EffectCount; ++e) {
@@ -1535,6 +1574,14 @@ void Save() {
     }
     put("control_type", ControlTypeName(v.control_type.load()));
     put("button_prompts", ButtonPromptsName(v.control_type.load()));
+    put("compass", flag(v.compass.load()));
+    put("compass_position", CompassPositionNames[std::clamp(v.compass_position.load(), 0, CompassPositionCount - 1)]);
+    put("bloodstains", flag(v.bloodstains.load()));
+    put("team_pings", flag(v.team_pings.load()));
+    put("ping_key", PingKeyNames[std::clamp(v.ping_key.load(), 0, PingKeyCount - 1)]);
+    put("free_camera", flag(v.free_camera.load()));
+    put("map_fog", flag(v.map_fog.load()));
+    put("map_3d", v.map_3d.load() == Map3dLive ? "live" : (v.map_3d.load() == Map3dPrerendered ? "prerendered" : "off"));
     put("mouse_look", flag(v.mouse_look));
     put("mouse_invert_y", flag(v.mouse_invert_y));
     put("mouse_sensitivity", fixed(v.mouse_sensitivity, 2));

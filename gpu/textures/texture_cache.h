@@ -428,6 +428,7 @@ public:
     }
 
 private:
+    void NotePortraitTexture(Image& image);
     using ImageIds = boost::container::small_vector<ImageId, 16>;
 
     bool IsUpToDate(const Image& image) const {

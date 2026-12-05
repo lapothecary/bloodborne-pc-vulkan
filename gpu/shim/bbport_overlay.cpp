@@ -27,7 +27,9 @@ extern "C" void runtime_wait_report(double frames);
 #endif
 
 #include <SDL3/SDL.h>
+#include "../bbcoop_api.h"
 #include "bbport_chalice_catalog.h"
+#include "bbport_coop_hud.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_frame_rate.h"
@@ -264,6 +266,9 @@ float log_max_frame_ms = 0.0f;
 float PixelDensity(SDL_WindowID id);
 
 void SetOpen(bool value) {
+    if (value && BbCoopHud::LoadingCover()) {
+        return;
+    }
     if (menu_open.exchange(value) == value) {
         return;
     }
@@ -314,6 +319,20 @@ ImGuiKey KeyFromSdl(SDL_Keycode key) {
     case SDLK_RSHIFT: return ImGuiKey_RightShift;
     case SDLK_LALT: return ImGuiKey_LeftAlt;
     case SDLK_RALT: return ImGuiKey_RightAlt;
+    case SDLK_Q: return ImGuiKey_Q;
+    case SDLK_E: return ImGuiKey_E;
+    case SDLK_W: return ImGuiKey_W;
+    case SDLK_A: return ImGuiKey_A;
+    case SDLK_S: return ImGuiKey_S;
+    case SDLK_D: return ImGuiKey_D;
+    case SDLK_C: return ImGuiKey_C;
+    case SDLK_M: return ImGuiKey_M;
+    case SDLK_F: return ImGuiKey_F;
+    case SDLK_V: return ImGuiKey_V;
+    case SDLK_Z: return ImGuiKey_Z;
+    case SDLK_X: return ImGuiKey_X;
+    case SDLK_EQUALS: return ImGuiKey_Equal;
+    case SDLK_MINUS: return ImGuiKey_Minus;
     default: return ImGuiKey_None;
     }
 }
@@ -330,8 +349,11 @@ ImGuiKey KeyFromGamepad(u8 button) {
     case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return ImGuiKey_GamepadDpadRight;
     case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return ImGuiKey_GamepadL1;
     case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return ImGuiKey_GamepadR1;
+    case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return ImGuiKey_GamepadR3;
+    case SDL_GAMEPAD_BUTTON_LEFT_STICK: return ImGuiKey_GamepadL3;
     case SDL_GAMEPAD_BUTTON_START: return ImGuiKey_GamepadStart;
     case SDL_GAMEPAD_BUTTON_BACK: return ImGuiKey_GamepadBack;
+    case SDL_GAMEPAD_BUTTON_TOUCHPAD: return ImGuiKey_GamepadBack;
     default: return ImGuiKey_None;
     }
 }
@@ -2438,6 +2460,11 @@ void Menu() {
                                                      "Глифы Чаш###tab_chalice"),
                                 nullptr, chalice_flags)) {
             DrawChaliceGlyphsTab();
+            ImGui::EndTabItem();
+        }
+        if (bbcoop_active() &&
+            ImGui::BeginTabItem(BbSettings::MenuText("Co-op HUD###tab_coop", "Co-op HUD###tab_coop"))) {
+            BbCoopHud::DrawSettingsSection(dirty);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -5702,8 +5729,9 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
 
     ImFontConfig font_config;
     font_config.FontDataOwnedByAtlas = false;
-    io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(bb_font_ttf),
-                                   int(bb_font_ttf_end - bb_font_ttf), 18.0f, &font_config);
+    ImFont* sans_font = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(bb_font_ttf),
+                                                       int(bb_font_ttf_end - bb_font_ttf), 18.0f,
+                                                       &font_config);
 
     const vk::Instance vk_instance = instance.GetInstance();
     ImGui_ImplVulkan_LoadFunctions(
@@ -5722,7 +5750,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     info.Device = instance.GetDevice();
     info.QueueFamily = instance.GetGraphicsQueueFamilyIndex();
     info.Queue = instance.GetGraphicsQueue();
-    info.DescriptorPoolSize = 16;
+    info.DescriptorPoolSize = 256;
     info.MinImageCount = std::max(image_count, 2u);
     info.ImageCount = std::max(image_count, 2u);
     info.UseDynamicRendering = true;
@@ -5736,6 +5764,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         ImGui::DestroyContext();
         return;
     }
+    BbCoopHud::Init(instance, sans_font, bb_font_ttf, int(bb_font_ttf_end - bb_font_ttf));
     initialized = true;
     std::printf("Overlay: menu ready (Insert or L3+R3)\n");
     BbSysInfo::LogSystemPassport();
@@ -5758,7 +5787,8 @@ void SetSwapchainFormat(vk::Format format) {
 }
 
 void UpdateTextInput(SDL_Window* window) {
-    if (!menu_open.load(std::memory_order_relaxed)) {
+    const bool any_ui = menu_open.load(std::memory_order_relaxed) || BbCoopHud::TakesEvents();
+    if (!any_ui) {
         if (SDL_TextInputActive(window)) {
             SDL_StopTextInput(window);
         }
@@ -5767,7 +5797,7 @@ void UpdateTextInput(SDL_Window* window) {
     bool want = false;
     {
         std::scoped_lock lock{imgui_mutex};
-        want = initialized && menu_open && ImGui::GetIO().WantTextInput;
+        want = initialized && any_ui && ImGui::GetIO().WantTextInput;
     }
     if (want != SDL_TextInputActive(window)) {
         if (want) {
@@ -5931,21 +5961,33 @@ bool TryHandleDebugHotkeys(const SDL_Event& event) {
 }
 
 bool HandleEvent(const SDL_Event& event) {
-    if (!menu_open.load(std::memory_order_relaxed)) {
+    const bool coop_takes = BbCoopHud::TakesEvents();
+    if (!menu_open.load(std::memory_order_relaxed) && !coop_takes) {
         switch (event.type) {
         case SDL_EVENT_KEY_DOWN:
             if (event.key.repeat) {
                 return false;
             }
             break;
+        case SDL_EVENT_KEY_UP:
+            if (!bbcoop_active()) {
+                return false;
+            }
+            break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         case SDL_EVENT_GAMEPAD_BUTTON_UP:
-            if (event.gbutton.button != SDL_GAMEPAD_BUTTON_LEFT_STICK &&
+            if (!bbcoop_active() &&
+                event.gbutton.button != SDL_GAMEPAD_BUTTON_LEFT_STICK &&
                 event.gbutton.button != SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
                 return false;
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (!bbcoop_active()) {
+                return false;
+            }
             break;
         default:
             return false;
@@ -5957,6 +5999,7 @@ bool HandleEvent(const SDL_Event& event) {
     }
     ImGuiIO& io = ImGui::GetIO();
     const bool is_open = menu_open;
+    const bool takes_events = is_open || BbCoopHud::TakesEvents();
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
@@ -5970,10 +6013,22 @@ bool HandleEvent(const SDL_Event& event) {
             return true;
         }
         if (down && !event.key.repeat && !prompt_active.load(std::memory_order_relaxed) &&
-            TryHandleDebugHotkeys(event)) {
+            !BbCoopHud::TakesEvents() && TryHandleDebugHotkeys(event)) {
             return true;
         }
-        if (!is_open) {
+        if (down && BbCoopHud::HandleKeyDown(
+                        event.key.key, event.key.repeat, takes_events,
+                        prompt_active.load(std::memory_order_relaxed),
+                        []() -> bool {
+                            SetOpen(false);
+                            return true;
+                        })) {
+            return true;
+        }
+        if (!takes_events) {
+            if (const ImGuiKey key = KeyFromSdl(event.key.key); !down && key != ImGuiKey_None) {
+                io.AddKeyEvent(key, false);
+            }
             return false;
         }
         io.AddKeyEvent(ImGuiMod_Ctrl, (event.key.mod & SDL_KMOD_CTRL) != 0);
@@ -6000,7 +6055,10 @@ bool HandleEvent(const SDL_Event& event) {
             SetOpen(!is_open);
             return true;
         }
-        if (!is_open) {
+        if (!takes_events) {
+            if (const ImGuiKey key = KeyFromGamepad(button); !down && key != ImGuiKey_None) {
+                io.AddKeyEvent(key, false);
+            }
             return false;
         }
         if (const ImGuiKey key = KeyFromGamepad(button); key != ImGuiKey_None) {
@@ -6011,14 +6069,14 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_TEXT_INPUT: {
         // Typed characters (Ctrl+click on a slider, a text field): key events alone erase but
         // do not type. SDL sends them while text input is on (UpdateTextInput).
-        if (!is_open) {
+        if (!takes_events) {
             return false;
         }
         io.AddInputCharactersUTF8(event.text.text);
         return true;
     }
     case SDL_EVENT_MOUSE_MOTION: {
-        if (!is_open) {
+        if (!takes_events) {
             return false;
         }
         const float density = PixelDensity(event.motion.windowID);
@@ -6027,32 +6085,35 @@ bool HandleEvent(const SDL_Event& event) {
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
-        if (!is_open) {
+        const int button = event.button.button == SDL_BUTTON_LEFT    ? 0
+                           : event.button.button == SDL_BUTTON_RIGHT  ? 1
+                           : event.button.button == SDL_BUTTON_MIDDLE ? 2
+                                                                      : -1;
+        if (!takes_events) {
+            if (button >= 0 && event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                io.AddMouseButtonEvent(button, false);
+            }
             if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && TryHandleDebugHotkeys(event)) {
                 return true;
             }
             return false;
         }
-        if (rebinding_action >= 0) {
+        if (is_open && rebinding_action >= 0) {
             if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
                 io.AddMouseButtonEvent(0, false);
             }
             return true;
         }
-        const int button = event.button.button == SDL_BUTTON_LEFT    ? 0
-                           : event.button.button == SDL_BUTTON_RIGHT  ? 1
-                           : event.button.button == SDL_BUTTON_MIDDLE ? 2
-                                                                      : -1;
         if (button >= 0) {
             io.AddMouseButtonEvent(button, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
         }
         return true;
     }
     case SDL_EVENT_MOUSE_WHEEL:
-        if (!is_open) {
+        if (!takes_events) {
             return false;
         }
-        if (rebinding_action >= 0) {
+        if (is_open && rebinding_action >= 0) {
             const float notches =
                 event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y;
             if (notches != 0.0f) {
@@ -6093,9 +6154,10 @@ void ShowToast(const char* text, float duration_sec) {
 }
 
 bool Visible() {
+    const bool coop = initialized && BbCoopHud::UpdateVisible();
     return initialized && (menu_open || prompt_active || banner_active ||
                            ToastActiveNow() || ShaderCompilePillActiveNow() ||
-                           BbSettings::Get().show_fps);
+                           BbSettings::Get().show_fps || coop);
 }
 
 bool MenuOpen() {
@@ -6104,10 +6166,13 @@ bool MenuOpen() {
 
 bool CapturesInput() {
     // The text dialog too: keys typed into it (Backspace is the touchpad) stay out of the game.
-    return menu_open || prompt_active;
+    return menu_open || prompt_active || BbCoopHud::TakesEvents();
 }
 
-void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
+void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, vk::Rect2D game) {
+    if (game.extent.width == 0 || game.extent.height == 0) {
+        game = vk::Rect2D{{0, 0}, extent};
+    }
 
     // Present interval for the FPS readout (measured also while nothing is drawn).
     const auto now = std::chrono::steady_clock::now();
@@ -6214,8 +6279,12 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         }
     }
 
+    BbCoopHud::SyncFrame(base_scale, menu_open);
+    BbCoopHud::PrepareTextures(menu_open, false);
+
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
+    BbCoopHud::Draw(game, menu_open, false);
     if (menu_open) {
         Menu();
     }
@@ -6304,6 +6373,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         }
     }
     ImGui::Render();
+    BbCoopHud::Draw3dMap(cmdbuf);
 
     const vk::RenderingAttachmentInfo attachment{
         .imageView = view,
