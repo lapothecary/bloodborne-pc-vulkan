@@ -252,13 +252,13 @@
                   </div>
                 </div>
                 <div class="coop-lan-bar">
-                  <div class="coop-lan-info">
-                    <span class="coop-lan-label" data-i18n="coop_lan_label">Your LAN IP:</span>
-                    <code id="coop-lan-ip" class="coop-ip-pill">127.0.0.1</code>
-                  </div>
+                  <span class="coop-lan-label" data-i18n="coop_lan_label">Share IP:</span>
+                  <input id="inp-coop-host-ip" class="bb-text-input coop-host-ip-input" type="text" placeholder="26.x.x.x / 192.168.x.x" maxlength="64" autocomplete="off" spellcheck="false" />
+                  <button type="button" id="btn-coop-refresh-ips" class="bb-btn-mini coop-refresh-btn" data-i18n-title="coop_tip_refresh" title="Rescan network adapters">↻</button>
                   <button type="button" id="btn-coop-copy-ip" class="bb-btn-mini" data-i18n="coop_btn_copy">Copy IP</button>
                 </div>
-                <div class="row-sub" data-i18n="coop_host_hint">Share your LAN IP (or Radmin VPN / ZeroTier / Tailscale IP) with friends. The server also starts automatically when you click Play.</div>
+                <div id="coop-ip-chips" class="coop-ip-chips"></div>
+                <div class="row-sub" data-i18n="coop_host_hint">Server listens on all interfaces (0.0.0.0) simultaneously — pick any detected Radmin VPN / Tailscale / ZeroTier / LAN IP or type your own address for friends to join.</div>
               </div>
 
               <!-- Join Mode Box -->

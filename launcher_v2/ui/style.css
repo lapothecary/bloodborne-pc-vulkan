@@ -651,7 +651,8 @@ html, body {
 .btn-group { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 
 /* Custom Gothic Dropdown */
-.bb-dropdown { position: relative; min-width: 230px; }
+.bb-dropdown { position: relative; min-width: 230px; flex-shrink: 0; }
+#dd-online-pool { min-width: 296px; }
 .bb-dropdown.compact { min-width: 158px; }
 .bb-dropdown.compact .bb-dd-trigger { height: 32px; padding: 0 11px; font-size: 12.5px; }
 .bb-dropdown.compact .bb-dd-item { padding: 8px 11px; font-size: 12.5px; }
@@ -670,6 +671,7 @@ html, body {
   font-family: var(--serif);
   font-size: 13.5px;
   letter-spacing: 0.03em;
+  white-space: nowrap;
   cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
 }
@@ -870,30 +872,69 @@ html, body {
 .coop-lan-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: 8px;
+  padding: 8px 10px;
   background: rgba(10, 12, 16, 0.65);
   border: 1px solid var(--slate-dim);
   border-radius: 3px;
 }
-.coop-lan-info {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.coop-lan-label {
   font-size: 12.5px;
   color: var(--text-dim);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
-.coop-ip-pill {
-  padding: 2px 8px;
-  border-radius: 3px;
-  background: rgba(196, 208, 226, 0.12);
-  border: 1px solid rgba(202, 210, 224, 0.25);
-  color: var(--silver-bright);
+.coop-host-ip-input {
+  flex: 1;
+  width: auto;
+  min-width: 140px;
+  height: 30px;
+  padding: 0 10px;
   font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
   font-size: 12.5px;
-  user-select: text;
-  -webkit-user-select: text;
+}
+.coop-refresh-btn {
+  padding: 4px 8px;
+  font-size: 13px;
+  line-height: 1;
+}
+.coop-ip-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.coop-ip-chips:empty { display: none; }
+.coop-ip-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid var(--slate-dim);
+  border-radius: 3px;
+  background: rgba(18, 21, 27, 0.82);
+  color: var(--text-dim);
+  font-family: var(--sans);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.coop-ip-chip:hover {
+  border-color: var(--slate-line);
+  background: rgba(42, 47, 58, 0.88);
+  color: var(--text-bone);
+}
+.coop-ip-chip.active {
+  border-color: var(--silver-bright);
+  background: linear-gradient(180deg, rgba(66, 74, 88, 0.90) 0%, rgba(34, 39, 48, 0.92) 100%);
+  color: #ffffff;
+}
+.coop-ip-chip .chip-tag {
+  font-weight: 600;
+  color: #c9d4e6;
+}
+.coop-ip-chip .chip-addr {
+  font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  color: var(--silver-bright);
 }
 
 .coop-hotkeys-bar {

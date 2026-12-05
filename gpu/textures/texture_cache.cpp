@@ -435,6 +435,23 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& info
                 IsVulkanFormatCompatible(slot_images[result].info.pixel_format, info.pixel_format);
             return {fits ? result : ImageId{}, -1, -1};
         }
+        // Same layout, extent, format, and tiling where the new descriptor only reports a
+        // larger padded slice size (e.g. ColorBuffer GetColorSliceSize vs T# UpdateSize on a
+        // 32x32 tiled array mip): expand once to track the larger guest_size so future lookups
+        // hit the fast path with zero copies and zero assertion crashes.
+        if (info.type == old.type && info.size == old.size && info.pitch == old.pitch &&
+            info.tile_mode == old.tile_mode && info.pixel_format == old.pixel_format &&
+            old.resources.Covers(info.resources) && info.guest_size > old.guest_size) {
+            ImageInfo expanded = info;
+            expanded.resources = SubresourceExtent::Union(info.resources, old.resources);
+            if (expanded.resources != info.resources) {
+                expanded.UpdateSize();
+                if (expanded.guest_size < info.guest_size) {
+                    expanded.guest_size = info.guest_size;
+                }
+            }
+            return {ExpandImage(expanded, cache_id), -1, -1};
+        }
         // More levels or layers on the same extent: expanded to cover both.
         if (info.type == old.type && info.size == old.size &&
             !old.resources.Covers(info.resources)) {
@@ -458,22 +475,28 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& info
             }
             return {merged_id, -1, -1};
         }
-        LOG_ERROR(Render_Vulkan,
-                  "Unresolvable image overlap at {:#x}: cached {}x{}x{} {} type {} pitch {} "
-                  "L{} x{} S{} tile {} bits {} block {} size {:#x} pow2 {} alt {} (unused {} "
-                  "ticks); requested {}x{}x{} {} type {} pitch {} L{} x{} S{} tile {} bits {} "
-                  "block {} size {:#x} pow2 {} alt {}; binding {}, merged {}",
-                  info.guest_address, old.size.width, old.size.height, old.size.depth,
-                  vk::to_string(old.pixel_format), u64(old.type), old.pitch, old.resources.levels,
-                  old.resources.layers, old.num_samples, u32(old.tile_mode), old.num_bits,
-                  bool(old.props.is_block), old.guest_size, bool(old.props.is_pow2),
-                  old.alt_tile, CurrentTick() - cached.LastAccessTick(), info.size.width,
-                  info.size.height, info.size.depth, vk::to_string(info.pixel_format),
-                  u64(info.type), info.pitch, info.resources.levels, info.resources.layers,
-                  info.num_samples, u32(info.tile_mode), info.num_bits, bool(info.props.is_block),
-                  info.guest_size, bool(info.props.is_pow2), info.alt_tile, u32(binding),
-                  merged_id.index);
-        UNREACHABLE_MSG("unresolvable image overlap at the same address");
+        // Fallback for any other same-address pool reuse (e.g. differing type/alt_tile/pow2
+        // padding with larger guest_size): never abort a live session; evict if stale and let
+        // FindImage insert a clean image for the new descriptor.
+        LOG_WARNING(Render_Vulkan,
+                    "Same-address image overlap fallback at {:#x}: cached {}x{}x{} {} type {} "
+                    "pitch {} L{} x{} S{} tile {} bits {} block {} size {:#x} pow2 {} alt {} "
+                    "(unused {} ticks); requested {}x{}x{} {} type {} pitch {} L{} x{} S{} tile {} "
+                    "bits {} block {} size {:#x} pow2 {} alt {}; binding {}, merged {}",
+                    info.guest_address, old.size.width, old.size.height, old.size.depth,
+                    vk::to_string(old.pixel_format), u64(old.type), old.pitch, old.resources.levels,
+                    old.resources.layers, old.num_samples, u32(old.tile_mode), old.num_bits,
+                    bool(old.props.is_block), old.guest_size, bool(old.props.is_pow2),
+                    old.alt_tile, CurrentTick() - cached.LastAccessTick(), info.size.width,
+                    info.size.height, info.size.depth, vk::to_string(info.pixel_format),
+                    u64(info.type), info.pitch, info.resources.levels, info.resources.layers,
+                    info.num_samples, u32(info.tile_mode), info.num_bits, bool(info.props.is_block),
+                    info.guest_size, bool(info.props.is_pow2), info.alt_tile, u32(binding),
+                    merged_id.index);
+        if (stale) {
+            FreeImage(cache_id);
+        }
+        return {merged_id, -1, -1};
     }
 
     if (info.guest_address > old.guest_address) {

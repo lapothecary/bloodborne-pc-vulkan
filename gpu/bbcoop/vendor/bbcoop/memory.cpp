@@ -12,9 +12,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include <fstream>
-#include <sstream>
-#include <string>
+#include <cstdio>
+#include <cstdlib>
 #endif
 #include "bbcoop/bbcoop_internal.h"
 #include "core/memory.h"
@@ -84,34 +83,56 @@ bool HostRegion(uintptr_t address, Region& found) {
     return true;
 }
 #else
-// /proc/self/maps, read again when an address is not in it or it is older than a moment: the
-// co-op code asks about stack words in bursts (a call chain), one region after another.
+// /proc/self/maps snapshot refreshed at most every 250 ms for BOTH hits and misses:
+// re-reading /proc/self/maps on every unmapped pointer miss caused 11-15 ms/s tick spikes
+// in TickEnemyOwner on Linux hosts. Sorted binary search + strtoull keeps queries ~10 ns.
+bool FindSorted(const std::vector<Region>& regions, uintptr_t address, Region& found) {
+    auto it = std::upper_bound(regions.begin(), regions.end(), address,
+                               [](uintptr_t addr, const Region& r) { return addr < r.start; });
+    if (it == regions.begin()) {
+        return false;
+    }
+    --it;
+    if (address >= it->start && address < it->end && it->prot != 0) {
+        found = *it;
+        return true;
+    }
+    return false;
+}
+
 bool HostRegion(uintptr_t address, Region& found) {
     using Clock = std::chrono::steady_clock;
     static std::mutex mutex;
     static std::vector<Region> regions;
-    static Clock::time_point read_at;
+    static Clock::time_point read_at{};
+    static bool initialized = false;
     std::scoped_lock lock{mutex};
     const auto now = Clock::now();
-    if (now - read_at < std::chrono::milliseconds{250} && FindIn(regions, address, found)) {
-        return true;
+    if (initialized && (now - read_at < std::chrono::milliseconds{250})) {
+        return FindSorted(regions, address, found);
     }
     regions.clear();
     read_at = now;
-    std::ifstream maps{"/proc/self/maps"};
-    for (std::string line; std::getline(maps, line);) {
-        uintptr_t start{}, end{};
-        char dash{};
-        std::string perms;
-        std::istringstream fields{line};
-        fields >> std::hex >> start >> dash >> end >> perms;
-        if (perms.size() >= 3) {
-            regions.push_back({start, end,
-                               (perms[0] == 'r' ? Read : 0) | (perms[1] == 'w' ? Write : 0) |
-                                   (perms[2] == 'x' ? Execute : 0)});
+    initialized = true;
+    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), f)) {
+            char* p = nullptr;
+            const uintptr_t start = static_cast<uintptr_t>(std::strtoull(line, &p, 16));
+            if (!p || *p != '-') continue;
+            const uintptr_t end = static_cast<uintptr_t>(std::strtoull(p + 1, &p, 16));
+            if (!p || *p != ' ') continue;
+            ++p;
+            if (!p[0] || !p[1] || !p[2]) continue;
+            const u32 prot = (p[0] == 'r' ? Read : 0) | (p[1] == 'w' ? Write : 0) |
+                             (p[2] == 'x' ? Execute : 0);
+            if (prot != 0 && end > start) {
+                regions.push_back({start, end, prot});
+            }
         }
+        std::fclose(f);
     }
-    return FindIn(regions, address, found) && found.prot != 0;
+    return FindSorted(regions, address, found);
 }
 #endif
 

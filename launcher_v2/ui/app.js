@@ -40,9 +40,10 @@
       coop_srv_missing: "Server binary not found in server/",
       coop_btn_start: "Start Server",
       coop_btn_stop: "Stop Server",
-      coop_lan_label: "Your LAN IP:",
+      coop_lan_label: "Share IP:",
       coop_btn_copy: "Copy IP",
-      coop_host_hint: "Share your LAN IP (or Radmin VPN / ZeroTier / Tailscale IP) with friends. The server also starts automatically when you click Play.",
+      coop_tip_refresh: "Rescan active network adapters (Radmin VPN / Tailscale / ZeroTier / LAN)",
+      coop_host_hint: "Server listens on all interfaces (0.0.0.0) simultaneously — pick any detected Radmin VPN / Tailscale / ZeroTier / LAN IP or type your own address for friends to join.",
       coop_ip_title: "Host Server IP",
       coop_ip_sub: "Enter the host's LAN, Radmin VPN, ZeroTier, or Tailscale IP address",
       coop_nick_title: "Hunter Nickname",
@@ -53,7 +54,8 @@
       coop_hk_map: "World Map",
       coop_hk_ping: "Ping",
       coop_hk_freecam: "Free Cam",
-      toast_ip_copied: "LAN IP copied to clipboard",
+      toast_ip_copied: "Share IP copied to clipboard",
+      toast_ips_refreshed: "Network adapters refreshed",
       toast_srv_started: "Local co-op server started",
       toast_srv_stopped: "Local co-op server stopped",
       toast_srv_failed: "Failed to start local co-op server",
@@ -140,9 +142,10 @@
       coop_srv_missing: "Исполняемый файл сервера не найден в server/",
       coop_btn_start: "Запустить сервер",
       coop_btn_stop: "Остановить сервер",
-      coop_lan_label: "Ваш LAN IP:",
+      coop_lan_label: "IP для друзей:",
       coop_btn_copy: "Скопировать IP",
-      coop_host_hint: "Отправьте друзьям ваш LAN IP (или IP из Radmin VPN / ZeroTier / Tailscale). Сервер также запускается автоматически при старте игры.",
+      coop_tip_refresh: "Обновить список сетевых адаптеров (Radmin VPN / Tailscale / ZeroTier / LAN)",
+      coop_host_hint: "Сервер слушает все интерфейсы (0.0.0.0) одновременно — выберите любой найденный IP (Radmin VPN / Tailscale / ZeroTier / LAN) или введите свой вручную.",
       coop_ip_title: "IP-адрес сервера хоста",
       coop_ip_sub: "Введите LAN IP или IP из Radmin VPN / ZeroTier / Tailscale",
       coop_nick_title: "Имя охотника",
@@ -153,7 +156,8 @@
       coop_hk_map: "Карта мира",
       coop_hk_ping: "Метка",
       coop_hk_freecam: "Свободная камера",
-      toast_ip_copied: "LAN IP скопирован в буфер обмена",
+      toast_ip_copied: "IP скопирован в буфер обмена",
+      toast_ips_refreshed: "Список сетевых интерфейсов обновлён",
       toast_srv_started: "Локальный сервер кооператива запущен",
       toast_srv_stopped: "Локальный сервер кооператива остановлен",
       toast_srv_failed: "Не удалось запустить сервер кооператива",
@@ -687,8 +691,41 @@
         srvBtn.classList.toggle("danger", srvRunning);
         srvBtn.classList.toggle("accent", !srvRunning);
       }
-      const lanEl = document.getElementById("coop-lan-ip");
-      if (lanEl) lanEl.textContent = state.coopLanIp || "127.0.0.1";
+      const hostIps = Array.isArray(state.coopHostIps) ? state.coopHostIps : [];
+      const fallbackHostIp = (hostIps[0] && hostIps[0].ip) || state.coopLanIp || "127.0.0.1";
+      const activeHostIp = (state.coopHostIp && state.coopHostIp.trim()) || fallbackHostIp;
+      const hostIpInput = document.getElementById("inp-coop-host-ip");
+      if (hostIpInput && document.activeElement !== hostIpInput) {
+        hostIpInput.value = activeHostIp;
+      }
+      const chipsWrap = document.getElementById("coop-ip-chips");
+      if (chipsWrap) {
+        chipsWrap.innerHTML = "";
+        hostIps.forEach((entry) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "coop-ip-chip" + (entry.ip === activeHostIp ? " active" : "");
+          btn.title = entry.iface ? `${entry.label} (${entry.iface})` : entry.label;
+          const tagSpan = document.createElement("span");
+          tagSpan.className = "chip-tag";
+          tagSpan.textContent = entry.label;
+          const sepSpan = document.createElement("span");
+          sepSpan.textContent = "·";
+          const addrSpan = document.createElement("span");
+          addrSpan.className = "chip-addr";
+          addrSpan.textContent = entry.ip;
+          btn.appendChild(tagSpan);
+          btn.appendChild(sepSpan);
+          btn.appendChild(addrSpan);
+          btn.addEventListener("click", async () => {
+            playSfx("select");
+            if (hostIpInput) hostIpInput.value = entry.ip;
+            state = await window.bbInvoke("setCoopSettings", { coopHostIp: entry.ip });
+            renderState();
+          });
+          chipsWrap.appendChild(btn);
+        });
+      }
 
       const ipInput = document.getElementById("inp-coop-ip");
       if (ipInput && document.activeElement !== ipInput) {
@@ -1151,11 +1188,35 @@
         }
       });
     }
+    let coopHostIpTimer = null;
+    const inpCoopHostIp = document.getElementById("inp-coop-host-ip");
+    if (inpCoopHostIp) {
+      const saveHostIp = async () => {
+        state = await window.bbInvoke("setCoopSettings", { coopHostIp: inpCoopHostIp.value.trim() });
+        renderState();
+      };
+      inpCoopHostIp.addEventListener("change", saveHostIp);
+      inpCoopHostIp.addEventListener("input", () => {
+        clearTimeout(coopHostIpTimer);
+        coopHostIpTimer = setTimeout(saveHostIp, 250);
+      });
+    }
+    const btnCoopRefresh = document.getElementById("btn-coop-refresh-ips");
+    if (btnCoopRefresh) {
+      btnCoopRefresh.addEventListener("click", async () => {
+        playSfx("click");
+        state = await window.bbInvoke("getState", {});
+        renderState();
+        showToast(tr("toast_ips_refreshed"));
+      });
+    }
     const btnCoopCopy = document.getElementById("btn-coop-copy-ip");
     if (btnCoopCopy) {
       btnCoopCopy.addEventListener("click", async () => {
         playSfx("click");
-        const ip = state.coopLanIp || "127.0.0.1";
+        const hostIps = Array.isArray(state.coopHostIps) ? state.coopHostIps : [];
+        const fallbackIp = (hostIps[0] && hostIps[0].ip) || state.coopLanIp || "127.0.0.1";
+        const ip = (inpCoopHostIp && inpCoopHostIp.value.trim()) || state.coopHostIp || fallbackIp;
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(ip);

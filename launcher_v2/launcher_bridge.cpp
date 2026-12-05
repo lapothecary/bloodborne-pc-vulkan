@@ -25,11 +25,14 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <shellapi.h>
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -368,6 +371,143 @@ std::string DetectLanIp() {
     close(fd);
 #endif
     return out;
+}
+
+struct HostIpEntry {
+    std::string ip;
+    std::string label;
+    std::string iface;
+    int priority = 50;
+};
+
+std::string ToLowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+HostIpEntry ClassifyHostIp(const std::string& ip,
+                           const std::string& iface,
+                           const std::string& default_lan_ip) {
+    HostIpEntry e{ip, iface, iface, 50};
+    const std::string low = ToLowerAscii(iface);
+
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    const bool parsed = (std::sscanf(ip.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) == 4);
+
+    if (low.find("radmin") != std::string::npos || (parsed && a == 26u)) {
+        e.label = "Radmin VPN";
+        e.priority = 10;
+    } else if (low.find("tailscale") != std::string::npos ||
+               (parsed && a == 100u && b >= 64u && b <= 127u)) {
+        e.label = "Tailscale";
+        e.priority = 15;
+    } else if (low.find("zerotier") != std::string::npos ||
+               (low.size() >= 2 && low[0] == 'z' && low[1] == 't')) {
+        e.label = "ZeroTier";
+        e.priority = 20;
+    } else if (low.find("hamachi") != std::string::npos || (parsed && a == 25u)) {
+        e.label = "Hamachi";
+        e.priority = 25;
+    } else if (ip == default_lan_ip) {
+        e.label = "LAN";
+        e.priority = 30;
+    } else if (parsed && (a == 192u && b == 168u)) {
+        e.label = "LAN";
+        e.priority = 35;
+    } else if (low.find("wg") == 0 || low.find("wireguard") != std::string::npos) {
+        e.label = "WireGuard";
+        e.priority = 28;
+    } else {
+        e.label = iface.empty() ? "IPv4" : iface;
+        e.priority = 45;
+    }
+    return e;
+}
+
+bool IsUsableHostIpv4(const std::string& ip) {
+    if (ip.empty()) return false;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (std::sscanf(ip.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false;
+    if (a == 0u || a == 127u) return false;                  // 0.0.0.0/8, loopback
+    if (a == 169u && b == 254u) return false;                // APIPA link-local
+    if (a >= 224u) return false;                             // multicast/reserved
+    return true;
+}
+
+#ifdef _WIN32
+std::string WideToUtf8(const wchar_t* ws) {
+    if (!ws || !ws[0]) return {};
+    int need = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (need <= 1) return {};
+    std::string out(static_cast<size_t>(need - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), need - 1, nullptr, nullptr);
+    return out;
+}
+#endif
+
+std::vector<HostIpEntry> EnumerateHostIps(const std::string& default_lan_ip) {
+    std::vector<HostIpEntry> entries;
+    auto push_unique = [&](const std::string& ip, const std::string& iface) {
+        if (!IsUsableHostIpv4(ip)) return;
+        for (const auto& cur : entries) {
+            if (cur.ip == ip) return;
+        }
+        entries.push_back(ClassifyHostIp(ip, iface, default_lan_ip));
+    };
+
+#ifdef _WIN32
+    EnsureWinsock();
+    ULONG buf_len = 16384;
+    std::vector<char> buf(buf_len);
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG ret = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                     reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &buf_len);
+    if (ret == ERROR_BUFFER_OVERFLOW && buf_len > 0 && buf_len <= 1024 * 1024) {
+        buf.resize(buf_len);
+        ret = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                   reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &buf_len);
+    }
+    if (ret == NO_ERROR) {
+        for (const auto* aa = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buf.data());
+             aa != nullptr; aa = aa->Next) {
+            if (aa->OperStatus != IfOperStatusUp) continue;
+            if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            std::string iface = WideToUtf8(aa->FriendlyName);
+            if (iface.empty() && aa->Description) iface = WideToUtf8(aa->Description);
+            for (const auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+                if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
+                char ip_buf[INET_ADDRSTRLEN]{};
+                if (inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf))) {
+                    push_unique(ip_buf, iface);
+                }
+            }
+        }
+    }
+#else
+    ifaddrs* ifas = nullptr;
+    if (getifaddrs(&ifas) == 0 && ifas) {
+        for (const ifaddrs* ifa = ifas; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
+            char ip_buf[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf))) {
+                push_unique(ip_buf, ifa->ifa_name ? ifa->ifa_name : "");
+            }
+        }
+        freeifaddrs(ifas);
+    }
+#endif
+
+    if (entries.empty() && IsUsableHostIpv4(default_lan_ip)) {
+        entries.push_back(ClassifyHostIp(default_lan_ip, "LAN", default_lan_ip));
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const HostIpEntry& x, const HostIpEntry& y) {
+        if (x.priority != y.priority) return x.priority < y.priority;
+        return x.ip < y.ip;
+    });
+    return entries;
 }
 
 std::string SanitizeHostInput(std::string s) {
@@ -1175,6 +1315,8 @@ bool LauncherBridge::StartCoopServer() const {
             dup2(fd, STDERR_FILENO);
             close(fd);
         }
+        setenv("QT_FORCE_STDERR_LOGGING", "1", 1);
+        setenv("QT_LOGGING_RULES", "*.debug=false", 1);
         if (has_srv_lib) {
             const char* prev = std::getenv("LD_LIBRARY_PATH");
             std::string ld = srv_lib.string();
@@ -1284,6 +1426,18 @@ std::string LauncherBridge::BuildStateJson() const {
     const bool coop_srv_avail = !FindCoopServerBinary().empty();
     const bool coop_srv_running = IsTcpPortOpen("127.0.0.1", 31315, 80);
     const std::string coop_lan_ip = DetectLanIp();
+    const std::vector<HostIpEntry> host_ips = EnumerateHostIps(coop_lan_ip);
+    std::string coop_host_ip = ReadIniValue("coop_host_ip", "");
+
+    std::ostringstream host_ips_json;
+    host_ips_json << "[";
+    for (size_t i = 0; i < host_ips.size(); ++i) {
+        if (i > 0) host_ips_json << ",";
+        host_ips_json << "{\"ip\":\"" << JsonEscape(host_ips[i].ip)
+                      << "\",\"label\":\"" << JsonEscape(host_ips[i].label)
+                      << "\",\"iface\":\"" << JsonEscape(host_ips[i].iface) << "\"}";
+    }
+    host_ips_json << "]";
 
     std::ostringstream os;
     os << "{"
@@ -1305,9 +1459,11 @@ std::string LauncherBridge::BuildStateJson() const {
        << "\"onlineUpnp\":" << (online_upnp ? "true" : "false") << ","
        << "\"coopMode\":\"" << JsonEscape(coop_mode) << "\","
        << "\"coopServerIp\":\"" << JsonEscape(coop_ip) << "\","
+       << "\"coopHostIp\":\"" << JsonEscape(coop_host_ip) << "\","
        << "\"coopNickname\":\"" << JsonEscape(coop_nick) << "\","
        << "\"coopNoPhantomGlow\":" << (coop_no_glow ? "true" : "false") << ","
        << "\"coopLanIp\":\"" << JsonEscape(coop_lan_ip) << "\","
+       << "\"coopHostIps\":" << host_ips_json.str() << ","
        << "\"coopServerAvailable\":" << (coop_srv_avail ? "true" : "false") << ","
        << "\"coopServerRunning\":" << (coop_srv_running ? "true" : "false") << ","
        << "\"mods\":" << BuildModsJson()
@@ -1410,6 +1566,9 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
             std::string ip = SanitizeHostInput(ExtractJsonField(payload, "coopServerIp"));
             if (ip.empty()) ip = "127.0.0.1";
             WriteIniValue("coop_server_ip", ip);
+        }
+        if (HasJsonKey(payload, "coopHostIp")) {
+            WriteIniValue("coop_host_ip", SanitizeHostInput(ExtractJsonField(payload, "coopHostIp")));
         }
         if (HasJsonKey(payload, "coopNickname")) {
             WriteIniValue("coop_nickname", SanitizeNickname(ExtractJsonField(payload, "coopNickname")));
