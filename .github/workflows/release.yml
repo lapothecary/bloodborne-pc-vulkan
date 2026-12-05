@@ -311,13 +311,16 @@ jobs:
           restore-keys: |
             win32-ccache-v1-
 
-      - name: Cache Windows WebView2 SDK & Pip Wheels
+      - name: Cache Windows WebView2 SDK, DLSS SDK & Pip Wheels
         uses: actions/cache@v4
         with:
           path: |
             dist_win/webview2_sdk
+            dist_win/dlss_sdk
             ~/AppData/Local/pip/Cache
-          key: win32-packdeps-v1-py312-wv2-1.0.2903.40
+          key: win32-packdeps-v2-py312-wv2-1.0.2903.40-dlss
+          restore-keys: |
+            win32-packdeps-v1-py312-wv2-1.0.2903.40
 
       - name: Build Windows x86_64 Bloodborne.exe & bb-gpu-capabilities.exe
         run: |

@@ -387,9 +387,42 @@ def main() -> None:
     dlss_sdk_dir = root / "dist_win" / "dlss_sdk"
     dlss_build_dir = root / "dist_win" / "dlss_bridge"
     if not (dlss_sdk_dir / "include" / "nvsdk_ngx_vk.h").is_file():
-        if dlss_sdk_dir.exists():
-            shutil.rmtree(dlss_sdk_dir)
-        run_checked(["git", "clone", "--depth", "1", "https://github.com/NVIDIA/DLSS.git", str(dlss_sdk_dir)], "GIT_DLSS_SDK")
+        clone_ok = False
+        for attempt in range(1, 4):
+            if dlss_sdk_dir.exists():
+                shutil.rmtree(dlss_sdk_dir, ignore_errors=True)
+            cmd = ["git", "-c", "http.postBuffer=524288000"]
+            if attempt >= 2:
+                cmd += ["-c", "http.version=HTTP/1.1"]
+            cmd += ["clone", "--depth", "1", "https://github.com/NVIDIA/DLSS.git", str(dlss_sdk_dir)]
+            print(f"=== Cloning NVIDIA DLSS SDK (attempt {attempt}/3) ===", flush=True)
+            res = subprocess.run(cmd)
+            if res.returncode == 0 and (dlss_sdk_dir / "include" / "nvsdk_ngx_vk.h").is_file():
+                clone_ok = True
+                break
+        if not clone_ok:
+            print("=== git clone failed; downloading NVIDIA DLSS archive ZIP fallback ===", flush=True)
+            if dlss_sdk_dir.exists():
+                shutil.rmtree(dlss_sdk_dir, ignore_errors=True)
+            dlss_zip = root / "dist_win" / "dlss_sdk.zip"
+            dlss_tmp = root / "dist_win" / "dlss_tmp"
+            if dlss_tmp.exists():
+                shutil.rmtree(dlss_tmp, ignore_errors=True)
+            req = urllib.request.Request(
+                "https://github.com/NVIDIA/DLSS/archive/refs/heads/main.zip",
+                headers={"User-Agent": "BloodbornePCVulkan-CI/1.2.6"},
+            )
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                dlss_zip.write_bytes(resp.read())
+            with zipfile.ZipFile(dlss_zip, "r") as zf:
+                zf.extractall(dlss_tmp)
+            dlss_zip.unlink(missing_ok=True)
+            extracted = next((p for p in dlss_tmp.iterdir() if p.is_dir()), None)
+            if extracted is None or not (extracted / "include" / "nvsdk_ngx_vk.h").is_file():
+                emit_error("Failed to download NVIDIA DLSS SDK via both git clone and ZIP archive")
+                sys.exit(1)
+            shutil.move(str(extracted), str(dlss_sdk_dir))
+            shutil.rmtree(dlss_tmp, ignore_errors=True)
     if dlss_build_dir.exists():
         shutil.rmtree(dlss_build_dir)
     vulkan_inc = root / "dist_win" / "vk_headers_inc"
