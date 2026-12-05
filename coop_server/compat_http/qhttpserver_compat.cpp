@@ -101,8 +101,9 @@ void QHttpServerResponder::sendResponse(const QHttpServerResponse& response) {
     bool hasConnection = false;
     for (qsizetype i = 0; i < hdrs.size(); ++i) {
         const auto nameView = hdrs.nameAt(i);
+        const auto valView = hdrs.valueAt(i);
         const QByteArray name(nameView.data(), nameView.size());
-        const QByteArray val = hdrs.valueAt(i).toByteArray();
+        const QByteArray val(valView.data(), valView.size());
         if (name.compare("content-length", Qt::CaseInsensitive) == 0) {
             hasContentLength = true;
         } else if (name.compare("connection", Qt::CaseInsensitive) == 0) {

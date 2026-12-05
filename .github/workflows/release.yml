@@ -132,7 +132,13 @@ jobs:
           if grep -q "^build bbcoop:" build_gpu/build.ninja; then
             targets="$targets bbcoop"
           fi
-          ninja -C build_gpu $targets
+          if ! ninja -C build_gpu $targets > ninja_linux_gpu.log 2>&1; then
+            tail -n 120 ninja_linux_gpu.log
+            grep -E "error:|undefined reference|FAILED:" ninja_linux_gpu.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::NINJA_GPU: $line"
+            done
+            exit 1
+          fi
           cp -f build_gpu/libbbgpu.so out/gpu/
           if [ -f build_gpu/libbbnet20.so ]; then
             cp -f build_gpu/libbbnet20.so out/gpu/
@@ -169,10 +175,23 @@ jobs:
 
           # 4.5 Portable C++20 Yharnam Together Co-op Server (x86-64-v3, no AVX-512)
           rm -rf build_coop_server out/server
-          cmake -S coop_server -B build_coop_server -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          if ! cmake -S coop_server -B build_coop_server -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          ninja -C build_coop_server bb-coop-server
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache > cmake_linux_server.log 2>&1; then
+            cat cmake_linux_server.log
+            grep -E "CMake Error|error:|not found|Could NOT" cmake_linux_server.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::CMAKE_SERVER: $line"
+            done
+            exit 1
+          fi
+          cat cmake_linux_server.log
+          if ! ninja -C build_coop_server bb-coop-server > ninja_linux_server.log 2>&1; then
+            tail -n 120 ninja_linux_server.log
+            grep -E "error:|undefined reference|FAILED:" ninja_linux_server.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::NINJA_SERVER: $line"
+            done
+            exit 1
+          fi
           mkdir -p out/server
           cp -f build_coop_server/bb-coop-server out/server/bb-coop-server
           cp -f coop_server/shadnet.cfg coop_server/worlds.cfg coop_server/scoreboards.cfg out/server/
@@ -182,7 +201,14 @@ jobs:
           ccache --show-stats
 
           # 5. Bundle non-system .so deps & enforce ZERO x86-64-v4 / ZERO zmm / PT_TLS <= 0x124e8
-          python3 tools/bundle_linux_deps.py
+          if ! python3 tools/bundle_linux_deps.py > bundle_linux.log 2>&1; then
+            cat bundle_linux.log
+            grep -E "ERROR:|FAILED|Traceback" bundle_linux.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::BUNDLE: $line"
+            done
+            exit 1
+          fi
+          cat bundle_linux.log
 
       - name: Package prebuilt Linux x86_64 archive
         run: |
@@ -346,11 +372,17 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache > cmake_win32_server.log 2>&1; then
             cat cmake_win32_server.log
+            grep -E "CMake Error|error:|not found|Could NOT" cmake_win32_server.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::CMAKE_WIN_SRV: $line"
+            done
             exit 1
           fi
           cat cmake_win32_server.log
           if ! ninja -C build_win32_coop_server bb-coop-server > ninja_win32_server.log 2>&1; then
             tail -n 120 ninja_win32_server.log
+            grep -E "error:|undefined symbol:|ld.lld: error:|FAILED:" ninja_win32_server.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::NINJA_WIN_SRV: $line"
+            done
             exit 1
           fi
           ccache --show-stats

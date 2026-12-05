@@ -277,7 +277,7 @@ bool HasActiveInvitation(const SharedState& shared, const QString& sessionId, in
 
 // ms-epoch -> ISO8601 UTC (e.g. "2012-01-01T23:59:59Z") for invitation date fields.
 QString IsoUtc(qint64 ms) {
-    return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC).toString(Qt::ISODate);
+    return QDateTime::fromMSecsSinceEpoch(ms, Qt::UTC).toString(Qt::ISODate);
 }
 
 // Fan a sessionInvitation push event (NotificationType::WebApiPushEvent) out to each ONLINE

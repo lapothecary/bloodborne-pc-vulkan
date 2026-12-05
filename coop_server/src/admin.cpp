@@ -21,7 +21,7 @@ QString Time(qint64 ms) {
     if (ms <= 0) {
         return {};
     }
-    return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::utc()).toString(Qt::ISODate);
+    return QDateTime::fromMSecsSinceEpoch(ms, Qt::UTC).toString(Qt::ISODate);
 }
 
 QJsonArray Strings(const auto& list) {

@@ -195,7 +195,7 @@ QString WithBan(const QString& text, const BanLine& ban, qint64 now_s) {
     QStringList comment;
     if (ban.until_s != 0) {
         added += QStringLiteral(" until=%1").arg(ban.until_s);
-        comment.append(QDateTime::fromSecsSinceEpoch(ban.until_s, QTimeZone::utc())
+        comment.append(QDateTime::fromSecsSinceEpoch(ban.until_s, Qt::UTC)
                            .toString(QStringLiteral("'until' yyyy-MM-dd HH:mm 'UTC'")));
     }
     if (!ban.note.isEmpty()) {

@@ -215,6 +215,7 @@ if(USE_QT_HTTPSERVER)
 endif()
 
 if(WIN32)
+    target_compile_definitions(bb-coop-server PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     target_link_libraries(bb-coop-server PRIVATE ws2_32)
 endif()
 

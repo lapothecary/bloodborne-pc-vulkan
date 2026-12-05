@@ -168,7 +168,9 @@ target_compile_options(bbcoop PRIVATE
 )
 
 if (WIN32)
-    target_compile_definitions(bbcoop PRIVATE WIN32 NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(bbcoop PRIVATE
+        WIN32 NOMINMAX WIN32_LEAN_AND_MEAN
+        _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A000008)
     foreach(root ${CMAKE_FIND_ROOT_PATH})
         target_link_directories(bbcoop PRIVATE ${root}/lib)
     endforeach()
