@@ -419,8 +419,18 @@ void DrawRuledJournalBox(ImDrawList* draw, ImVec2 p0, ImVec2 p1, float line_step
 }
 
 void DrawDivider(ImDrawList* draw, float x0, float x1, float y, float height, float alpha) {
+    const float avail_w = x1 - x0;
+    if (avail_w <= 2.0f) return;
     if (Has(Piece::DividerOrn)) {
-        DrawPiece(draw, Piece::DividerOrn, ImVec2(x0, y), ImVec2(x1, y + height), alpha);
+        // Preserve DividerOrn's exact native 356x32 (11.125:1) aspect ratio so the gothic scroll
+        // never stretches horizontally across wide columns.
+        constexpr float kNativeAspect = 356.0f / 32.0f;
+        const float orn_w = std::min(avail_w, height * kNativeAspect);
+        const float orn_h = orn_w / kNativeAspect;
+        const float mid_x = (x0 + x1) * 0.5f;
+        const float mid_y = y + height * 0.5f;
+        DrawPiece(draw, Piece::DividerOrn, ImVec2(mid_x - orn_w * 0.5f, mid_y - orn_h * 0.5f),
+                  ImVec2(mid_x + orn_w * 0.5f, mid_y + orn_h * 0.5f), alpha);
     } else {
         const float mid_y = y + height * 0.5f;
         draw->AddLine(ImVec2(x0, mid_y), ImVec2(x1, mid_y), ColGold(0.35f * alpha), 1.0f);

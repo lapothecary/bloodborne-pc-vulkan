@@ -4055,7 +4055,7 @@ void DuelLine(ImDrawList* draw) {
                           Bone(0.45f), 0.0f, 0, S(1.0f));
         }
         if (BbGrimoireArt::Has(BbGrimoireArt::Piece::DividerOrn)) {
-            const float dw = S(260.0f), dh = S(22.0f);
+            const float dh = S(22.0f), dw = dh * (356.0f / 32.0f);
             BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::DividerOrn,
                                      ImVec2(mid - dw * 0.5f, by + h + S(2.0f)),
                                      ImVec2(mid + dw * 0.5f, by + h + S(2.0f) + dh), 0.65f);
@@ -4669,7 +4669,7 @@ void Draw() {
                                   band, clear, clear, band);
     Party::Text(draw, font, S(20.0f), ImVec2(mid, y), Ui::Plain(0.95f), line, 0.5f);
     if (BbGrimoireArt::Has(BbGrimoireArt::Piece::DividerOrn)) {
-        const float dw = S(240.0f), dh = S(18.0f);
+        const float dh = S(20.0f), dw = dh * (356.0f / 32.0f);
         BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::DividerOrn,
                                  ImVec2(mid - dw * 0.5f, y + S(26.0f)),
                                  ImVec2(mid + dw * 0.5f, y + S(26.0f) + dh), 0.70f);
@@ -4772,7 +4772,7 @@ void Draw() {
     }
     Party::Text(draw, font, sz, ImVec2(mid, y), Party::Blood(0.96f), line, 0.5f);
     if (BbGrimoireArt::Has(GPiece::DividerOrn)) {
-        const float dw = std::max(S(260.0f), ts.x + S(80.0f)), dh = S(20.0f);
+        const float dh = S(26.0f), dw = dh * (356.0f / 32.0f);
         BbGrimoireArt::DrawPiece(draw, GPiece::DividerOrn,
                                  ImVec2(mid - dw * 0.5f, y + ts.y + S(6.0f)),
                                  ImVec2(mid + dw * 0.5f, y + ts.y + S(6.0f) + dh), 0.72f,
@@ -5094,9 +5094,9 @@ void Refresh() {
         state.three_d = false;
     }
     const bool live = BbSettings::Get().map_3d == BbSettings::Map3dLive;
-    // Kaniel 2026-10-19 ("an opt in option to view rendered in real time"): the live view's meshes
-    // of the areas on screen, made ahead and put on the GPU as they are ready; gone when it is off.
-    if (live) {
+    // Only build and upload 3D meshes once 3D view is actually toggled on, keeping 2D mode
+    // zero-cost in VRAM/CPU while allowing instant V / L3 3D activation right from the map.
+    if (live && state.three_d) {
         for (const uint32_t map : order) {
             if (map != 0 && charts.contains(map) && !BbMap3d::Has(map)) {
                 if (const auto mesh = BbMapCharts::GetMesh(map)) {
@@ -5105,7 +5105,7 @@ void Refresh() {
                 }
             }
         }
-    } else {
+    } else if (!live) {
         BbMap3d::Clear();
     }
     // Kaniel 2026-10-19 ("now it shows this state with boxes"): with the 3D map on, the areas on
@@ -5720,9 +5720,7 @@ void DrawKeys(ImDrawList* draw, float x0, float x1, float bottom) {
     if (state.three_d && Live()) {
         keys.insert(keys.begin() + 3, {"RS", "Z X", T("Turn", "Поворот")});
     }
-    if (state.three_d || BbSettings::Get().map_3d) {
-        keys.push_back({"L3", "V", state.three_d ? T("Flat", "Плоско") : T("3D", "3D")});
-    }
+    keys.push_back({"L3", "V", state.three_d ? T("2D", "2D") : T("3D", "3D")});
     keys.push_back({"Cross", "Enter", T("Travel", "В путь")});
     keys.push_back({"Circle", "Esc", T("Close", "Закрыть")});
     Keys::Guide(draw, keys, x0, x1, bottom);
@@ -6041,18 +6039,18 @@ void Screen() {
         if (Pressed({ImGuiKey_GamepadR3, ImGuiKey_F}) && view.has_me) {
             state.floors = std::isnan(drawn_floors) ? 2 : 1;
         }
-        // Kaniel 2026-10-19 ("3d map ... as an optional feature"): L3 (or V) turns the 3D view on
-        // and off; it stays as left for the next time.
+        // L3 (or V) toggles 3D view right on the map; if map_3d was still Off, auto-enables
+        // Live 3D (real-time rotatable mesh) so players can use it in 1 keypress without digging into Insert.
         if (Pressed({ImGuiKey_GamepadL3, ImGuiKey_V})) {
-            if (BbSettings::Get().map_3d || state.three_d) {
-                state.three_d = !state.three_d;
-                three_d_kept = state.three_d;
-                std::printf("Map: %s view\n", state.three_d ? "3D" : "flat");
+            if (BbSettings::Get().map_3d == BbSettings::Map3dOff) {
+                BbSettings::Get().map_3d.store(BbSettings::Map3dLive, std::memory_order_relaxed);
+                BbSettings::Save();
+                state.three_d = true;
             } else {
-                state.notice = T("Turn on the 3D map in the settings (Insert, Display)",
-                                 "Включите 3D-карту в настройках (Insert, Изображение)");
-                state.notice_until = ImGui::GetTime() + 3.0;
+                state.three_d = !state.three_d;
             }
+            three_d_kept = state.three_d;
+            std::printf("Map: %s view\n", state.three_d ? "3D" : "flat");
         }
         // Kaniel 2026-10-17 ("one big map"), 2026-10-19 ("just one picture"): Triangle shows every
         // world drawn so far.
