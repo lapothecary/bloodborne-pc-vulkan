@@ -76,4 +76,16 @@ bool IsDirectTitleLaunchReady();
 /// Arms the active NativeMultiplayerStep to seamlessly transition into Bloodborne's native
 /// Continue save loader for `slot` (0..9) as soon as the Grimoire closes.
 bool RequestDirectTitleLaunch(int slot);
+
+/// True when Bloodborne's Title Screen can launch native Character Creation (ChrMakeTop) and
+/// return straight to the Multiplayer menu (title_ctx captured and < 10 occupied save slots).
+bool CanCreateTitleCharacter();
+
+/// Arms the Title Screen to open Bloodborne's native Character Creator (ChrMakeTop), skip the
+/// opening Blood Minister cutscene, save the new Hunter to userdata000X + userdata0010, and
+/// return directly to the Multiplayer Grimoire without loading Iosefka's Clinic.
+bool RequestTitleCreateCharacter();
+
+/// True while standalone Title-Screen Character Creation from Multiplayer is active.
+bool IsTitleCharCreateActive();
 } // namespace BbGameMenu

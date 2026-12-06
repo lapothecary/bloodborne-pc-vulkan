@@ -46,6 +46,10 @@ bool IsAnimatingOut();
 /// Returns the last character save slot chosen in the Grimoire (0..9), or -1 if none yet.
 int SelectedSaveSlot();
 
+/// Thread-safe notification from the game menu thread after native standalone ChrMakeTop saves a
+/// new Hunter slot (`new_slot` 0..9) and re-opens the Multiplayer Grimoire.
+void OnCharacterCreated(int new_slot);
+
 /// Draws the interactive full-screen Open Grimoire Multiplayer screen for the current frame.
 void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float base_scale, bool in_world);
 

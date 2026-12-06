@@ -760,10 +760,27 @@ TeamLobby::Outcome TeamLobby::Request(const std::string& member, const bbcoop::T
         bbcoop::TeamMember& m = *team.add_members();
         m.set_member(member);
         m.set_name(names[member]);
-        // Kaniel 2026-10-17: the world its maker picked before it.
-        if (const std::string& pick = players[member].world;
-            !pick.empty() && FindWorld(pick) && !PlayedBy(pick, nullptr)) {
-            PickWorld(team, pick);
+        // Kaniel 2026-10-17: the world its maker picked before it; otherwise auto-pick the most
+        // recently played free world unless the player explicitly requested "A New World".
+        const Player& maker = players[member];
+        if (!maker.world.empty() && FindWorld(maker.world) && !PlayedBy(maker.world, nullptr)) {
+            PickWorld(team, maker.world);
+        } else if (!maker.world_explicit) {
+            const bbcoop::TeamWorldInfo* newest = nullptr;
+            for (const bbcoop::TeamWorldInfo& w : worlds) {
+                if (hosted && !Lists(w.members(), member)) {
+                    continue;
+                }
+                if (PlayedBy(w.id(), nullptr)) {
+                    continue;
+                }
+                if (!newest || w.played_ms() > newest->played_ms()) {
+                    newest = &w;
+                }
+            }
+            if (newest) {
+                PickWorld(team, newest->id());
+            }
         }
         // Kaniel 2026-10-25: its host rules; Kaniel 2026-11-05: the server's when it sent none.
         *team.mutable_rules() = players[member].rules.value_or(default_rules);
@@ -947,11 +964,13 @@ TeamLobby::Outcome TeamLobby::Request(const std::string& member, const bbcoop::T
             if (!request.world().empty() && !FindWorld(request.world())) {
                 return refuse("the server has no such world");
             }
-            std::string& pick = players[member].world;
-            if (pick == request.world()) {
+            Player& p = players[member];
+            const bool want_explicit = request.world().empty();
+            if (p.world == request.world() && p.world_explicit == want_explicit) {
                 return {};
             }
-            pick = request.world();
+            p.world = request.world();
+            p.world_explicit = want_explicit;
             return {.changed = true};
         }
         if (mine->leader() != member) {
@@ -970,6 +989,8 @@ TeamLobby::Outcome TeamLobby::Request(const std::string& member, const bbcoop::T
         if (!request.world().empty() && PlayedBy(request.world(), mine)) {
             return refuse("another team plays that world now");
         }
+        players[member].world = request.world();
+        players[member].world_explicit = request.world().empty();
         if (mine->world() == request.world()) {
             return {};
         }
@@ -1259,6 +1280,10 @@ TeamLobby::Outcome TeamLobby::Request(const std::string& member, const bbcoop::T
             }
             bbcoop::TeamWorldInfo& world = *FindWorld(mine->world());
             world.set_played_ms(latest + 1);
+            if (auto it = players.find(mine->leader()); it != players.end()) {
+                it->second.world = world.id();
+                it->second.world_explicit = false;
+            }
             for (const bbcoop::TeamMember& m : mine->members()) {
                 AddCharacter(world, m.character()); // each hunter's, as it readied
                 if (hosted && !Lists(world.members(), m.member())) {

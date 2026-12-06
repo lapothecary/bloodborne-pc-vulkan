@@ -236,6 +236,9 @@ private:
         bool playing = false;
         // Kaniel 2026-10-17: the world it picked while in no team (the team it makes takes it).
         std::string world;
+        // True only when the player explicitly picked "A New World" (""); prevents silently
+        // creating duplicate worlds after reconnects or server restarts when existing worlds exist.
+        bool world_explicit = false;
         // Amanises 2026-10-25: its character's level, as its last quick match said (0: unknown).
         u32 level = 0;
         // Kaniel 2026-10-25: its launcher's host rules (the team it makes takes them); none sent

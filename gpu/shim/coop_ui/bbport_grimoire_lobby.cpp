@@ -243,9 +243,13 @@ struct State {
     int search_scroll = 0;
     int world_scroll = 0;
 
-    // World picker state
-    int selected_world_row = 0; // 0 = New world, 1.. = lobby.worlds[row-1]
+    // World picker state (rows 0..world_count-1 = existing worlds, row world_count = "+ Create a New World")
+    int selected_world_row = 0;
     bool world_moved = false;
+    std::string saved_last_world_id;
+    bool explicit_new_world = false;
+    bool auto_world_applied = false;
+    double world_click_hold_until = 0.0;
     std::string forget_armed;
     double forget_armed_at = 0.0;
     std::string reset_armed;
@@ -308,6 +312,8 @@ State g{};
 std::atomic<bool> g_suppress_open_sfx{false};
 std::atomic<bool> g_animating_out{false};
 std::atomic<bool> g_has_snapshot_atomic{false};
+std::atomic<bool> g_created_char_notify{false};
+std::atomic<int> g_created_char_slot{-1};
 
 constexpr float kOpenDuration = 0.21f;
 constexpr float kCloseDuration = 0.155f;
@@ -446,6 +452,87 @@ void SaveCoopServerToIni(bool host_mode, const std::string& server_ip) {
     for (const auto& l : lines) out << l << "\n";
 }
 
+void SaveLastWorldToIni(const std::string& world_id) {
+    if (g.ini_path.empty()) return;
+    std::ifstream in(g.ini_path);
+    std::vector<std::string> lines;
+    bool wrote = false;
+    if (in) {
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                const std::string k = TrimCopy(line.substr(0, eq).c_str());
+                if (k == "coop_last_world") {
+                    if (!world_id.empty()) {
+                        lines.push_back("coop_last_world=" + world_id);
+                    }
+                    wrote = true;
+                    continue;
+                }
+            }
+            lines.push_back(std::move(line));
+        }
+    }
+    if (!wrote && !world_id.empty()) {
+        lines.push_back("coop_last_world=" + world_id);
+    }
+    std::ofstream out(g.ini_path, std::ios::trunc);
+    if (!out) return;
+    for (const auto& l : lines) out << l << "\n";
+}
+
+bool CanPickWorld(const bbcoop_lobby& lobby);
+
+void SyncRememberedWorld(const bbcoop_lobby& lobby) {
+    if (!lobby.signed_in) {
+        g.auto_world_applied = false;
+        return;
+    }
+    if (lobby.playing || !CanPickWorld(lobby)) return;
+    const double now = ImGui::GetTime();
+    // Never overwrite or clear explicit user clicks while their WORLD packet is still in flight!
+    if (now < g.world_click_hold_until) {
+        return;
+    }
+    if (lobby.world >= 0 && lobby.world < lobby.world_count) {
+        g.auto_world_applied = true;
+        const char* cur_id = lobby.worlds[lobby.world].id;
+        if (cur_id[0] != '\0' && !g.explicit_new_world && g.saved_last_world_id != cur_id) {
+            g.saved_last_world_id = cur_id;
+            SaveLastWorldToIni(cur_id);
+        }
+        return;
+    }
+    // Auto-select ONCE per sign-in/server-connection when the server defaulted to "A New World"
+    // ("") even though existing worlds exist. Never fight an explicit "+ Create a New World" click!
+    if (lobby.world_count <= 0 || g.explicit_new_world || g.auto_world_applied) return;
+    g.auto_world_applied = true;
+
+    const char* pick_id = nullptr;
+    if (!g.saved_last_world_id.empty()) {
+        for (int i = 0; i < lobby.world_count; ++i) {
+            if (!lobby.worlds[i].busy && g.saved_last_world_id == lobby.worlds[i].id) {
+                pick_id = lobby.worlds[i].id;
+                break;
+            }
+        }
+    }
+    if (!pick_id) {
+        for (int i = 0; i < lobby.world_count; ++i) {
+            if (!lobby.worlds[i].busy) {
+                pick_id = lobby.worlds[i].id;
+                break;
+            }
+        }
+    }
+    if (pick_id && pick_id[0] != '\0') {
+        g.world_click_hold_until = now + 1.0;
+        bbcoop_lobby_request(BBCOOP_TEAM_WORLD, pick_id);
+    }
+}
+
 void RefreshLiveServerStatus() {
     char srv[96] = {};
     char reason[128] = {};
@@ -475,6 +562,10 @@ void RequestLiveServerSwitch(const std::string& raw_target, bool persist_ini) {
     g.display_ip = to_local ? (!g.local_lan_ip.empty() ? g.local_lan_ip : "127.0.0.1") : host_only;
     g.title_ready_armed = false;
     g.title_launch_fired = false;
+    g.explicit_new_world = false;
+    g.auto_world_applied = false;
+    g.world_click_hold_until = 0.0;
+    g.world_moved = false;
     if (persist_ini) {
         SaveCoopServerToIni(to_local, to_local ? std::string{} : host_only);
     }
@@ -518,6 +609,7 @@ void LoadConnectionBadge() {
             if (k == "coop_mode") coop_mode = v;
             else if (k == "coop_host_ip") host_ip = v;
             else if (k == "coop_server_ip") server_ip = v;
+            else if (k == "coop_last_world") g.saved_last_world_id = v;
         }
         break;
     }
@@ -1152,12 +1244,18 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
 
     if (lobby.menu && !lobby.playing) {
         const BbGameMenu::SaveSlotInfo* cur_char = SelectedSlotInfo();
+        const bool can_create_char = BbGameMenu::CanCreateTitleCharacter();
+        const bool can_open_picker = !g.save_slots.empty() || can_create_char;
         const float pick_h = l.S(42.0f);
         const float pick_w = std::min(l.S(366.0f), lw * 0.62f);
         char char_btn[128];
         if (cur_char) {
             std::snprintf(char_btn, sizeof(char_btn), "%s: %s · BL %u  %s",
                           T("Hunter", "Охотник"), cur_char->name.c_str(), cur_char->level,
+                          g.char_picker_open ? "▲" : "▼");
+        } else if (can_create_char) {
+            std::snprintf(char_btn, sizeof(char_btn), "%s  %s",
+                          T("+ Create New Character", "+ Создать охотника"),
                           g.char_picker_open ? "▲" : "▼");
         } else {
             std::snprintf(char_btn, sizeof(char_btn), "%s",
@@ -1167,11 +1265,12 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
         g.char_picker_w = pick_w;
         if (GrimoireButton(draw, "char_picker_btn", char_btn, Piece::IconHuntersMark,
                            ImVec2(lx0, sum_y), ImVec2(pick_w, pick_h), sc, font, 16.5f,
-                           !g.save_slots.empty(), g.char_picker_open, BbUiSfx::Sound::Select)) {
-            if (!g.save_slots.empty()) {
+                           can_open_picker, g.char_picker_open, BbUiSfx::Sound::Select)) {
+            if (can_open_picker) {
                 g.char_picker_open = !g.char_picker_open;
-                if (g.char_picker_open && g.selected_slot >= 0) {
-                    g.focus_id = "char_slot_" + std::to_string(g.selected_slot);
+                if (g.char_picker_open) {
+                    g.focus_id = (g.selected_slot >= 0) ? ("char_slot_" + std::to_string(g.selected_slot))
+                                                        : "char_create_new";
                 }
             }
         }
@@ -2073,10 +2172,11 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
     const float top = l.content_top;
     const float bot_y = l.footer_y - l.S(20.0f);
     const bool editable = CanPickWorld(lobby);
+    const int new_world_row = lobby.world_count; // Existing worlds first; "+ Create a New World" at the end
     const int total_rows = lobby.world_count + 1;
 
     if (!g.world_moved) {
-        g.selected_world_row = (lobby.world >= 0 && lobby.world < lobby.world_count) ? (lobby.world + 1) : 0;
+        g.selected_world_row = (lobby.world >= 0 && lobby.world < lobby.world_count) ? lobby.world : new_world_row;
     }
     g.selected_world_row = std::clamp(g.selected_world_row, 0, total_rows - 1);
 
@@ -2101,8 +2201,9 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
 
     for (int n = 0; n < vis && (g.world_scroll + n) < total_rows; ++n) {
         const int r = g.world_scroll + n;
-        const bbcoop_lobby_world* w = (r == 0) ? nullptr : &lobby.worlds[r - 1];
-        const bool is_chosen = (r == 0) ? (lobby.world < 0) : (lobby.world == r - 1);
+        const bool is_new_row = (r == new_world_row);
+        const bbcoop_lobby_world* w = is_new_row ? nullptr : &lobby.worlds[r];
+        const bool is_chosen = is_new_row ? (lobby.world < 0) : (lobby.world == r);
         const bool is_selected = (g.selected_world_row == r);
         const bool busy = (w != nullptr && w->busy != 0);
 
@@ -2115,6 +2216,13 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
             g.selected_world_row = r;
             g.world_moved = true;
             if (editable && !busy) {
+                g.explicit_new_world = is_new_row;
+                g.auto_world_applied = true;
+                g.world_click_hold_until = ImGui::GetTime() + 1.0;
+                if (!is_new_row && w && w->id[0] != '\0') {
+                    g.saved_last_world_id = w->id;
+                    SaveLastWorldToIni(w->id);
+                }
                 bbcoop_lobby_request(BBCOOP_TEAM_WORLD, w ? w->id : "");
             }
         }
@@ -2134,9 +2242,9 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
 
         const float tx = rp0.x + l.S(76.0f);
         ImGui::PushFont(font, 21.0f * fr);
-        const char* wname = w ? w->name : T("A New World", "Новый мир");
+        const char* wname = w ? w->name : T("+ Create a New World", "+ Создать новый мир");
         draw->AddText(ImVec2(tx, rp0.y + l.S(14.0f)),
-                      busy ? ColDim(0.75f) : (is_selected ? ColBright() : ColPlain()),
+                      busy ? ColDim(0.75f) : (is_selected ? ColBright() : (is_new_row ? ColGold(0.92f) : ColPlain())),
                       FitText(wname, lw - l.S(200.0f)).c_str());
         if (is_chosen) {
             const char* tag = T("Active", "Выбран");
@@ -2147,7 +2255,9 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
 
         char sub[160];
         if (!w) {
-            std::snprintf(sub, sizeof(sub), "%s", T("Starts fresh from the leader's save", "Начинается с сохранения лидера"));
+            std::snprintf(sub, sizeof(sub), "%s",
+                          T("Manual: creates a fresh world from the leader's save",
+                            "Вручную: создаёт новый мир из сохранения лидера"));
         } else if (busy) {
             std::snprintf(sub, sizeof(sub), "%s", T("Busy — another team is hunting here", "Занят другой командой"));
         } else {
@@ -2163,7 +2273,8 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
 
     // ---- RIGHT PAGE: SELECTED WORLD DETAILS & ACTIONS ----
     const float rx0 = l.right_x0, rx1 = l.right_x1, rw = rx1 - rx0;
-    const bbcoop_lobby_world* sel = (g.selected_world_row > 0) ? &lobby.worlds[g.selected_world_row - 1] : nullptr;
+    const bool sel_is_new = (g.selected_world_row == new_world_row);
+    const bbcoop_lobby_world* sel = sel_is_new ? nullptr : &lobby.worlds[g.selected_world_row];
 
     ImGui::PushFont(font, 24.0f * fr);
     draw->AddText(ImVec2(rx0 + l.S(4.0f), top + l.S(2.0f)), ColGold(1.0f),
@@ -2178,16 +2289,16 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
     const float px = rx0 + l.S(22.0f);
     ImGui::PushFont(font, 25.0f * fr);
     draw->AddText(ImVec2(px, card_y + l.S(14.0f)), ColBright(),
-                  FitText(sel ? sel->name : T("A New World", "Новый мир"), rw - l.S(44.0f)).c_str());
+                  FitText(sel ? sel->name : T("Create a New World", "Создать новый мир"), rw - l.S(44.0f)).c_str());
     ImGui::PopFont();
 
     ImGui::PushFont(font, 17.5f * fr);
     if (!sel) {
         DrawWrappedText(draw, ImVec2(px, card_y + l.S(70.0f)), rw - l.S(44.0f), ColPlain(0.90f),
                         T("Creates a dedicated world slot on the server initialized from the party leader's current "
-                          "save file. Any team can return to this world later.",
+                          "save file. Only used when you explicitly select it here.",
                           "Создаёт отдельный мир на сервере на основе текущего сохранения лидера. "
-                          "В дальнейшем к этому миру сможет вернуться любая команда."));
+                          "Используется только при явном выборе вручную."));
     } else {
         char l1[128], l2[128], l3[128], l4[220];
         std::snprintf(l1, sizeof(l1), "%s:  %s", T("Last Played", "Последняя игра"),
@@ -2208,15 +2319,23 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
     const float act_y = card_y + card_h + l.S(28.0f);
     const float ab_h = l.S(48.0f);
     const bool can_act_world = editable && sel != nullptr && !sel->busy;
-    const bool is_chosen = (g.selected_world_row == 0) ? (lobby.world < 0)
-                                                       : (lobby.world == g.selected_world_row - 1);
+    const bool is_chosen = sel_is_new ? (lobby.world < 0) : (lobby.world == g.selected_world_row);
 
     if (GrimoireButton(draw, "world_select",
-                       is_chosen ? T("Currently Active World", "Этот мир уже выбран")
-                                 : T("Select This World", "Выбрать этот мир"),
+                       is_chosen ? (sel_is_new ? T("New World Selected", "Выбран новый мир")
+                                               : T("Currently Active World", "Этот мир уже выбран"))
+                                 : (sel_is_new ? T("Use a New World", "Создать новый мир")
+                                               : T("Select This World", "Выбрать этот мир")),
                        Piece::IconLampLit, ImVec2(rx0, act_y), ImVec2(rw, ab_h), sc, font, 19.0f,
                        editable && !(sel && sel->busy) && !is_chosen, !is_chosen && editable,
                        BbUiSfx::Sound::Select)) {
+        g.explicit_new_world = sel_is_new;
+        g.auto_world_applied = true;
+        g.world_click_hold_until = ImGui::GetTime() + 1.0;
+        if (!sel_is_new && sel && sel->id[0] != '\0') {
+            g.saved_last_world_id = sel->id;
+            SaveLastWorldToIni(sel->id);
+        }
         bbcoop_lobby_request(BBCOOP_TEAM_WORLD, sel ? sel->id : "");
     }
 
@@ -2249,6 +2368,14 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
                        forget_armed ? BbUiSfx::Sound::BellCancel : BbUiSfx::Sound::Select, true)) {
         if (forget_armed) {
             g.forget_armed.clear();
+            if (g.saved_last_world_id == sel->id) {
+                g.saved_last_world_id.clear();
+                SaveLastWorldToIni({});
+            }
+            g.explicit_new_world = false;
+            g.auto_world_applied = false;
+            g.world_click_hold_until = ImGui::GetTime() + 0.5;
+            g.world_moved = false;
             bbcoop_lobby_request(BBCOOP_TEAM_FORGET_WORLD, sel->id);
         } else {
             g.forget_armed = sel->id;
@@ -2910,8 +3037,9 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
     BbGrimoireArt::SetMasterAlpha(1.0f);
     // When the floating Character Picker dropdown is open, render the entire Grimoire beneath it
     // non-interactively so background slots/Invite/Access buttons never hover or click through!
+    const bool has_picker_entries = !g.save_slots.empty() || BbGameMenu::CanCreateTitleCharacter();
     const bool picker_modal = interactive && g.char_picker_open && g.tab == Tab::Lobby &&
-                              lobby.menu && !lobby.playing && !g.save_slots.empty();
+                              lobby.menu && !lobby.playing && has_picker_entries;
     g.render_only = !interactive || picker_modal;
     if (interactive) {
         g.items = 0;
@@ -2953,7 +3081,7 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
 
     // 5. Floating Title-Screen Character Picker dropdown (modal: drawn last, absorbs all clicks)
     const bool show_picker = interactive && g.char_picker_open && g.tab == Tab::Lobby &&
-                             lobby.menu && !lobby.playing && !g.save_slots.empty();
+                             lobby.menu && !lobby.playing && has_picker_entries;
     if (show_picker) {
         const bool opened_this_frame = !picker_modal;
         draw->AddRectFilled(ImVec2(0.0f, 0.0f), l.display, ColRgba(6, 6, 8, 115));
@@ -2963,7 +3091,11 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
         const float row_h = l.S(46.0f);
         const float pad = l.S(8.0f);
         const int n_rows = int(g.save_slots.size());
-        const float pop_h = n_rows * row_h + 2.0f * pad;
+        const bool can_create_char = BbGameMenu::CanCreateTitleCharacter();
+        const bool slots_full = (g.save_slots.size() >= 10);
+        const bool show_create_row = (can_create_char || slots_full);
+        const float sep_h = (n_rows > 0 && show_create_row) ? l.S(10.0f) : 0.0f;
+        const float pop_h = float(n_rows + (show_create_row ? 1 : 0)) * row_h + sep_h + 2.0f * pad;
         const float px0 = g.char_picker_anchor.x;
         const float px1 = px0 + std::max(g.char_picker_w, l.S(390.0f));
         const float py1 = g.char_picker_anchor.y - l.S(6.0f);
@@ -2994,6 +3126,24 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
                 g.focus_id = "char_picker_btn";
                 if (g.title_ready_armed && lobby.in_team && !lobby.leader && !lobby.started) {
                     SendTitleReady(s);
+                }
+            }
+        }
+        if (show_create_row) {
+            float cy = py0 + pad + float(n_rows) * row_h;
+            if (n_rows > 0) {
+                draw->AddLine(ImVec2(px0 + pad + l.S(8.0f), cy + l.S(3.0f)),
+                              ImVec2(px1 - pad - l.S(8.0f), cy + l.S(3.0f)), ColGold(0.38f), 1.0f);
+                cy += sep_h;
+            }
+            const char* create_lbl = slots_full ? T("Max 10 Characters Reached", "Максимум 10 персонажей")
+                                                : T("+ Create New Character", "+ Создать нового охотника");
+            if (GrimoireButton(draw, "char_create_new", create_lbl, Piece::IconBeckoning,
+                               ImVec2(px0 + pad, cy), ImVec2((px1 - px0) - 2.0f * pad, row_h - l.S(4.0f)),
+                               sc, font, 16.5f, can_create_char, false, BbUiSfx::Sound::Confirm)) {
+                g.char_picker_open = false;
+                if (BbGameMenu::RequestTitleCreateCharacter()) {
+                    RequestClose();
                 }
             }
         }
@@ -3099,9 +3249,30 @@ int SelectedSaveSlot() {
     return g.selected_slot;
 }
 
+void OnCharacterCreated(int new_slot) {
+    g_created_char_slot.store(new_slot, std::memory_order_release);
+    g_created_char_notify.store(true, std::memory_order_release);
+}
+
 void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float /*base_scale*/, bool in_world) {
     if (!g.conn_loaded) {
         LoadConnectionBadge();
+    }
+    if (g_created_char_notify.exchange(false, std::memory_order_acq_rel)) {
+        const int created_slot = g_created_char_slot.load(std::memory_order_acquire);
+        RefreshSaveSlots();
+        if (created_slot >= 0) {
+            g.selected_slot = created_slot;
+            BbGameMenu::SetSelectedSaveSlot(created_slot);
+        }
+        if (const BbGameMenu::SaveSlotInfo* s = SelectedSlotInfo()) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), T("Hunter created: %s", "Охотник создан: %s"), s->name.c_str());
+            BbOverlay::ShowToast(msg, 2.8f);
+            if (g.title_ready_armed && lobby.in_team && !lobby.leader && !lobby.started) {
+                SendTitleReady(*s);
+            }
+        }
     }
     g.closing = false;
     g_animating_out.store(false, std::memory_order_release);
@@ -3166,6 +3337,7 @@ void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float /*base_scale*/, bo
         }
     }
 
+    SyncRememberedWorld(lobby);
     if (!lobby.in_team || lobby.playing) {
         g.title_ready_armed = false;
     }

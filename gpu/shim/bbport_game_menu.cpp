@@ -125,9 +125,17 @@ constexpr u64 AddTitleMenuItem = 0x1b4c9a0;     // (menu, pair, factory_fn, arg)
 constexpr u64 TitleContinueAddRet = 0x1b4a507;  // return address of AddTitleMenuItem for Continue in TitleMenuBuilder
 constexpr u64 TitleLoadGameAddRet = 0x1b4a609;  // return address of AddTitleMenuItem for Load Game in TitleMenuBuilder
 constexpr u64 TitleNewGameAddRet = 0x1b4a66e;   // return address of AddTitleMenuItem for New Game in TitleMenuBuilder
+constexpr u64 TitleNewGameNoSavesAddRet = 0x1b4a823; // return address of AddTitleMenuItem for New Game when 0 saves exist
 constexpr u64 TitleSystemAddRet = 0x1b4a925;    // return address of AddTitleMenuItem for System in TitleMenuBuilder (0x1b4a3d0)
 constexpr u64 ContinueStepBuildFn = 0x1b481d0;  // Continue std::function invoke (vtable 0x533bcf0 +0x10)
 constexpr u64 ContinueFunctorVtable = 0x533bcf0;
+constexpr u64 NewGameStepBuildFn = 0x1b399d0;   // (out, title_ctx, widget+0x48): builds native New Game / ChrMakeTop step
+constexpr u64 NewGameStartMovieFn = 0x1b3c8c0;  // VT 0x533ac00[2]: starts pre-CharMake opening Blood Minister CSMovie
+constexpr u64 TitleResultGlobal = 0x5580334;    // u32: 1 = fresh New Game (State 5 Clinic intro), 0 = normal Load/Title
+constexpr u64 TitleMovieStateGlobal = 0x5580380; // u32: 2 while intro movie active, 0 on Title Menu
+constexpr u64 SoundManGlobal = 0x5562fd8;       // CSSoundMan**
+constexpr u64 PlayTitleBgmFn = 0x17747a0;       // (SoundMan*, 0xa): restores Title Screen BGM (verified at Cancel 0x1b3e347)
+constexpr u64 ShowCommandListFn = 0x1b17980;    // (widget, bool show): slides Title Menu CommandList in/out (0x1beceb0)
 constexpr u64 GameDataManGlobal = 0x553b130;    // GameDataMan* (+0x50 profile->+0x7d0 last_slot, +0x58 save_list)
 constexpr u64 BindCommandList = 0x1bea820;      // (out_step, menu, cmd_list_mc): binds Title/Startup menu items
 constexpr u64 TitleMenuBindRet = 0x1b4adb8;     // return address of BindCommandList inside TitleMenuBuilder (0x1b4a3d0)
@@ -135,6 +143,7 @@ constexpr u64 TitleMenuStepTick = 0x1c1d420;    // vtable 0x5345ee0[3]: ticks Co
 
 const u8 MsgLookupPrologue[] = {0x89, 0xf0, 0x48, 0x8b, 0x77, 0x08, 0x48, 0x8b, 0x34, 0xc6};
 const u8 AddPageItemPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+const u8 NewGameStartMoviePrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56};
 const u8 RowInputPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
 
 u64 image_base = 0;
@@ -917,12 +926,45 @@ struct CapturedContinueFunctor {
 CapturedContinueFunctor g_continue_functor{};
 std::atomic<bool> g_native_mp_title_active{false};
 std::atomic<int> g_pending_title_launch_slot{-1};
+std::atomic<bool> g_pending_title_create_char{false};
+std::atomic<bool> g_title_char_create_active{false};
 // Root Title Menu step tracking (vtable 0x5345ee0, returned in *out by BindCommandList at
 // TitleMenuBindRet 0x1b4adb8) so direct launch works from ANY entry point on the Title Screen
 // (Title -> Multiplayer, F2 shortcut, or background Ready-guest auto-launch).
 std::atomic<void*> g_title_menu_step{nullptr};
 std::atomic<long long> g_title_menu_step_alive_ms{0};
-void* g_direct_continue_child = nullptr; // driven strictly on the game menu thread inside TitleMenuStepTickHook
+void* g_direct_continue_child = nullptr;    // driven strictly on the game menu thread inside TitleMenuStepTickHook
+void* g_direct_char_create_child = nullptr; // F2-path native ChrMakeTop child step
+
+void FinishCoopCharCreate(u32 code) {
+    g_title_char_create_active.store(false, std::memory_order_release);
+    if (image_base != 0) {
+        // Clear TitleResult so TitleState2_A (0x195cb74) never transitions to State 5
+        // ("Good, all signed and sealed..." Clinic transfusion intro).
+        *Game<u32*>(TitleResultGlobal) = 0;
+        *Game<u32*>(TitleMovieStateGlobal) = 0;
+        if (code == MenuStepSucceeded) {
+            // Native Finalize (0x1b3e5e0) faded Title BGM out expecting State 5; restore it
+            // identically to Bloodborne's Cancel branch (0x1b3e347).
+            if (void* sound_man = *Game<void**>(SoundManGlobal)) {
+                Game<void (PS4_SYSV_ABI*)(void*, u32)>(PlayTitleBgmFn)(sound_man, 0xa);
+            }
+        }
+    }
+    if (code == MenuStepSucceeded) {
+        int new_slot = -1;
+        std::vector<BbGameMenu::SaveSlotInfo> slots;
+        BbGameMenu::ReadSaveSlots(slots, new_slot);
+        BbGrimoireLobby::OnCharacterCreated(new_slot);
+        std::printf("Game menu: standalone ChrMakeTop saved slot %d -> returning to Multiplayer menu\n",
+                    new_slot);
+    } else {
+        std::printf("Game menu: standalone ChrMakeTop cancelled (code=%u) -> returning to Multiplayer menu\n",
+                    code);
+    }
+    std::fflush(stdout);
+    bbcoop_team_menu(2);
+}
 
 void ReleaseMenuStep(void* child) {
     if (!child) return;
@@ -937,8 +979,9 @@ void ReleaseMenuStep(void* child) {
 struct NativeMultiplayerStep {
     const void* const* vtable;
     std::atomic<std::int32_t> refs{1};
-    void* cmd_ctx = nullptr;        // exact r13 (arg - 0x48, verified at eboot.bin 0x1b6ee2f)
-    void* continue_child = nullptr; // native Continue step spawned on direct Title-Screen launch
+    void* cmd_ctx = nullptr;           // exact r13 (arg - 0x48, verified at eboot.bin 0x1b6ee2f)
+    void* continue_child = nullptr;    // native Continue step spawned on direct Title-Screen launch
+    void* char_create_child = nullptr; // native NewGame/ChrMakeTop step spawned for Create Character
     bool from_title = false;
     bool opened = false;
     long long close_wait_start_ms = 0;
@@ -951,6 +994,11 @@ void PS4_SYSV_ABI NativeMultiplayerStepDestroy(void* self) {
     if (step->from_title) {
         g_native_mp_title_active.store(false, std::memory_order_release);
     }
+    if (step->char_create_child) {
+        g_title_char_create_active.store(false, std::memory_order_release);
+        ReleaseMenuStep(step->char_create_child);
+        step->char_create_child = nullptr;
+    }
     if (step->continue_child) {
         ReleaseMenuStep(step->continue_child);
         step->continue_child = nullptr;
@@ -960,6 +1008,20 @@ void PS4_SYSV_ABI NativeMultiplayerStepDestroy(void* self) {
 void PS4_SYSV_ABI NativeMultiplayerStepDtor(void*) {}
 u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
     auto* step = static_cast<NativeMultiplayerStep*>(self);
+    // Drive standalone Character Creation (ChrMakeTop) until it finishes saving (code=2) or
+    // cancels (code=3), then intercept BEFORE State 5 and return straight to Multiplayer!
+    if (step->char_create_child) {
+        auto* vt = *reinterpret_cast<void* const* const*>(step->char_create_child);
+        using TickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
+        const u64 res = reinterpret_cast<TickFn>(vt[3])(step->char_create_child, ctx);
+        const u32 code = static_cast<u32>(res & 0xFFFFFFFFULL);
+        if (code >= MenuStepSucceeded) {
+            ReleaseMenuStep(step->char_create_child);
+            step->char_create_child = nullptr;
+            FinishCoopCharCreate(code);
+        }
+        return MenuStepRunning;
+    }
     // If we already handed off to Bloodborne's native Continue step, tick it cleanly until its
     // low 32-bit StepResult reaches >= 2 (0/1 mean async PS4 save read is still running!).
     if (step->continue_child) {
@@ -989,6 +1051,7 @@ u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
         step->opened = true;
         if (step->from_title) {
             g_pending_title_launch_slot.store(-1, std::memory_order_relaxed);
+            g_pending_title_create_char.store(false, std::memory_order_relaxed);
             g_native_mp_title_active.store(true, std::memory_order_release);
         }
         bbcoop_team_menu(2);
@@ -999,7 +1062,7 @@ u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
         return MenuStepRunning; // Running while Grimoire is open
     }
     // Wait until the Grimoire slide-up + fade-out finishes before returning (or launching
-    // Continue) so there is zero 50/50 visual overlap or flicker. Cap at 350 ms for safety.
+    // Continue / ChrMakeTop) so there is zero 50/50 visual overlap or flicker. Cap at 350 ms.
     if (BbGrimoireLobby::IsAnimatingOut()) {
         const long long now_ms = NowSteadyMs();
         if (step->close_wait_start_ms == 0) {
@@ -1009,9 +1072,27 @@ u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
             return MenuStepRunning;
         }
     }
-    // Check if the user triggered direct launch (Begin the Hunt / Join the Hunt / Play Solo)
-    // right from Title-Screen Multiplayer!
+    // Check if the user triggered Create New Character or direct launch right from Title-Screen
+    // Multiplayer!
     if (step->from_title) {
+        if (g_pending_title_create_char.exchange(false, std::memory_order_acq_rel)) {
+            if (g_continue_functor.title_ctx && step->cmd_ctx) {
+                g_title_char_create_active.store(true, std::memory_order_release);
+                using NewGameBuildFn = void*(PS4_SYSV_ABI*)(void*, void*, void*);
+                void* child = nullptr;
+                Game<NewGameBuildFn>(NewGameStepBuildFn)(&child, g_continue_functor.title_ctx,
+                                                         static_cast<u8*>(step->cmd_ctx) + 0x48);
+                if (child) {
+                    step->char_create_child = child;
+                    std::printf("Game menu: Title Multiplayer -> native ChrMakeTop (skip intro movie)\n");
+                    std::fflush(stdout);
+                    return MenuStepRunning;
+                }
+                g_title_char_create_active.store(false, std::memory_order_release);
+            }
+            bbcoop_team_menu(2);
+            return MenuStepRunning;
+        }
         const int launch_slot = g_pending_title_launch_slot.exchange(-1, std::memory_order_acq_rel);
         if (launch_slot >= 0 && launch_slot < 10 && g_continue_functor.vtable &&
             g_continue_functor.title_ctx && step->cmd_ctx &&
@@ -4413,6 +4494,7 @@ using AddFn = void* (PS4_SYSV_ABI*)(void*, void*, void*, void*);
 using AddTitleFn = void* (PS4_SYSV_ABI*)(void*, void*, void*, u64);
 using BindCommandListFn = void* (PS4_SYSV_ABI*)(void*, void*, void*);
 using TitleMenuStepTickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
+using NewGameStartMovieFnType = void (PS4_SYSV_ABI*)(void*);
 using DeserializeOptionsFn = int (PS4_SYSV_ABI*)(BbMenuEngine::CSOptionsData*, void*);
 using CommitPageToOptionsFn = void (PS4_SYSV_ABI*)(BbMenuEngine::CSOptionsData*, const void*);
 LookupFn lookup_original = nullptr;
@@ -4420,6 +4502,7 @@ AddFn add_original = nullptr;
 AddTitleFn add_title_item_original = nullptr;
 BindCommandListFn bind_command_list_original = nullptr;
 TitleMenuStepTickFn title_menu_step_tick_original = nullptr;
+NewGameStartMovieFnType new_game_start_movie_original = nullptr;
 DeserializeOptionsFn deserialize_options_original = nullptr;
 CommitPageToOptionsFn commit_page_to_options_original = nullptr;
 std::atomic<const void*> screen_sound_text{nullptr};
@@ -4629,10 +4712,11 @@ void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
 
 void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 arg) {
     const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
-    // Capture TitleMenu's persistent title_ctx (r14) from Continue/Load/NewGame functors so
-    // Title-Screen Multiplayer can directly invoke ContinueStepBuildFn (0x1b481d0) for any slot.
+    // Capture TitleMenu's persistent title_ctx (r14) from Continue/Load/NewGame functors (both
+    // saves and 0-saves branches) so Title-Screen Multiplayer can directly invoke native Continue
+    // (0x1b481d0) and native ChrMakeTop (0x1b399d0).
     if ((ret_va == TitleContinueAddRet || ret_va == TitleLoadGameAddRet ||
-         ret_va == TitleNewGameAddRet) &&
+         ret_va == TitleNewGameAddRet || ret_va == TitleNewGameNoSavesAddRet) &&
         function) {
         void* callable = *reinterpret_cast<void**>(static_cast<u8*>(function) + 0x20);
         if (callable) {
@@ -4661,6 +4745,11 @@ void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 
 void* PS4_SYSV_ABI BindCommandListHook(void* out, void* menu, void* cmd_list_mc) {
     const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
     if (ret_va == TitleMenuBindRet) {
+        if (g_direct_char_create_child) {
+            g_title_char_create_active.store(false, std::memory_order_release);
+            ReleaseMenuStep(g_direct_char_create_child);
+            g_direct_char_create_child = nullptr;
+        }
         if (g_direct_continue_child) {
             ReleaseMenuStep(g_direct_continue_child);
             g_direct_continue_child = nullptr;
@@ -4677,10 +4766,35 @@ void* PS4_SYSV_ABI BindCommandListHook(void* out, void* menu, void* cmd_list_mc)
     return ret;
 }
 
+void PS4_SYSV_ABI NewGameStartMovieHook(void* self) {
+    if (g_title_char_create_active.load(std::memory_order_acquire)) {
+        // Skip opening Blood Minister movie ("Oh, yes... Paleblood...") when launching standalone
+        // ChrMakeTop from Multiplayer; WaitMovie (0x1b3c770) immediately advances into ChrMakeTop.
+        return;
+    }
+    new_game_start_movie_original(self);
+}
+
 u64 PS4_SYSV_ABI TitleMenuStepTickHook(void* step, void* step_ctx) {
     if (step && step == g_title_menu_step.load(std::memory_order_acquire)) {
         g_title_menu_step_alive_ms.store(NowSteadyMs(), std::memory_order_release);
         void* widget = *reinterpret_cast<void**>(static_cast<u8*>(step) + 0xd0);
+        // Drive standalone ChrMakeTop launched from F2 Multiplayer directly on the Title Screen.
+        if (g_direct_char_create_child) {
+            auto* vt = *reinterpret_cast<void* const* const*>(g_direct_char_create_child);
+            using TickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
+            const u64 res = reinterpret_cast<TickFn>(vt[3])(g_direct_char_create_child, step_ctx);
+            const u32 code = static_cast<u32>(res & 0xFFFFFFFFULL);
+            if (code >= MenuStepSucceeded) {
+                ReleaseMenuStep(g_direct_char_create_child);
+                g_direct_char_create_child = nullptr;
+                if (widget) {
+                    Game<void (PS4_SYSV_ABI*)(void*, int)>(ShowCommandListFn)(widget, 1);
+                }
+                FinishCoopCharCreate(code);
+            }
+            return MenuStepRunning;
+        }
         // Drive an active F2 / background direct-launch Continue step with Bloodborne's real step_ctx!
         if (g_direct_continue_child) {
             auto* vt = *reinterpret_cast<void* const* const*>(g_direct_continue_child);
@@ -4705,9 +4819,29 @@ u64 PS4_SYSV_ABI TitleMenuStepTickHook(void* step, void* step_ctx) {
             }
             return MenuStepRunning;
         }
-        // Start a pending F2 / background Ready-guest direct launch once widget exists & Grimoire closes.
+        // Start pending F2 standalone ChrMakeTop or F2/background direct launch once Grimoire closes.
         if (widget && !g_native_mp_title_active.load(std::memory_order_acquire) &&
             bbcoop_team_screen() == 0 && !BbGrimoireLobby::IsAnimatingOut()) {
+            if (g_pending_title_create_char.exchange(false, std::memory_order_acq_rel)) {
+                if (g_continue_functor.title_ctx) {
+                    Game<void (PS4_SYSV_ABI*)(void*, int)>(ShowCommandListFn)(widget, 0);
+                    g_title_char_create_active.store(true, std::memory_order_release);
+                    using NewGameBuildFn = void*(PS4_SYSV_ABI*)(void*, void*, void*);
+                    void* child = nullptr;
+                    Game<NewGameBuildFn>(NewGameStepBuildFn)(&child, g_continue_functor.title_ctx,
+                                                             static_cast<u8*>(widget) + 0x48);
+                    if (child) {
+                        g_direct_char_create_child = child;
+                        std::printf("Game menu: F2 Title Multiplayer -> native ChrMakeTop (skip intro movie)\n");
+                        std::fflush(stdout);
+                        return MenuStepRunning;
+                    }
+                    g_title_char_create_active.store(false, std::memory_order_release);
+                    Game<void (PS4_SYSV_ABI*)(void*, int)>(ShowCommandListFn)(widget, 1);
+                }
+                bbcoop_team_menu(2);
+                return MenuStepRunning;
+            }
             const int launch_slot = g_pending_title_launch_slot.exchange(-1, std::memory_order_acq_rel);
             if (launch_slot >= 0 && launch_slot < 10 && g_continue_functor.vtable &&
                 g_continue_functor.title_ctx && BbGameMenu::SetSelectedSaveSlot(launch_slot)) {
@@ -4855,6 +4989,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         Detour(image, TitleMenuStepTick, AddPageItemPrologue, sizeof(AddPageItemPrologue),
                reinterpret_cast<void*>(&TitleMenuStepTickHook),
                reinterpret_cast<void**>(&title_menu_step_tick_original), cursor) &&
+        Detour(image, NewGameStartMovieFn, NewGameStartMoviePrologue,
+               sizeof(NewGameStartMoviePrologue), reinterpret_cast<void*>(&NewGameStartMovieHook),
+               reinterpret_cast<void**>(&new_game_start_movie_original), cursor) &&
         Detour(image, BbMenuEngine::Vma::DeserializeOptionsData, AddPageItemPrologue,
                sizeof(AddPageItemPrologue), reinterpret_cast<void*>(&DeserializeOptionsHook),
                reinterpret_cast<void**>(&deserialize_options_original), cursor) &&
@@ -5244,6 +5381,29 @@ bool RequestDirectTitleLaunch(int slot) {
     }
     g_pending_title_launch_slot.store(slot, std::memory_order_release);
     return true;
+}
+
+bool CanCreateTitleCharacter() {
+    if (!IsDirectTitleLaunchReady() || g_title_char_create_active.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::vector<SaveSlotInfo> slots;
+    int last_slot = -1;
+    ReadSaveSlots(slots, last_slot);
+    return slots.size() < 10;
+}
+
+bool RequestTitleCreateCharacter() {
+    if (!CanCreateTitleCharacter()) {
+        return false;
+    }
+    g_pending_title_create_char.store(true, std::memory_order_release);
+    return true;
+}
+
+bool IsTitleCharCreateActive() {
+    return g_title_char_create_active.load(std::memory_order_acquire) ||
+           g_pending_title_create_char.load(std::memory_order_acquire);
 }
 
 } // namespace BbGameMenu

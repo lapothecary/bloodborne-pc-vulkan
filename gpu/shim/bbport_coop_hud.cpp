@@ -6454,7 +6454,7 @@ bool HandleKeyDown(SDL_Keycode key, bool repeat, bool overlay_takes_events, bool
         return true;
     }
     if (key == SDLK_F2) {
-        if (BbGameMenu::IsOfflineMode()) {
+        if (BbGameMenu::IsOfflineMode() || BbGameMenu::IsTitleCharCreateActive()) {
             return false;
         }
         if (bbcoop_lobby probe; bbcoop_lobby_view(&probe)) {
