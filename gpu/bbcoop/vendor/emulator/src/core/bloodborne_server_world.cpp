@@ -1721,7 +1721,10 @@ TitleHoldAction HoldTitleLoadForTeam(u32 slot, bool fresh) {
         // Kaniel 2026-10-16: the leader's screen starts on this save's own world (a new one for
         // a new character); the leader may pick another. Kaniel 2026-10-17: so does the screen of
         // a player in no team yet (the team it makes takes the pick).
-        if (decision.step == TeamGate::Step::Hold && !team_world_default_sent) {
+        // Skip overriding when a direct launch from Title-Screen Multiplayer is already in flight
+        // so the leader's explicit UI World choice is never clobbered during high-latency Start.
+        if (decision.step == TeamGate::Step::Hold && !team_world_default_sent &&
+            title_launch_intent == TitleLaunchIntent::None) {
             const auto& lobby = team_gate.Lobby();
             if (lobby && (!lobby->has_team() || lobby->team().leader() == me)) {
                 team_world_default_sent = true;

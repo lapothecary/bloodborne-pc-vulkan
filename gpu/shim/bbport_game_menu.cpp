@@ -890,11 +890,22 @@ void* const factories[MaxPages] = {
 long long NowSteadyMs();
 
 // ---- Yharnam Together Multiplayer & Map entries (shown only when bbcoop_active()) ----
-// Native FromSoftware MenuStep ABI (verified from eboot.bin 0x1c1bc10 SequenceStep::Tick & 0x53310a0):
+// Native FromSoftware MenuStep ABI (verified from eboot.bin 0x1c1bc10 SequenceStep::Tick,
+// 0x1beee20 BranchWrapper::Tick, 0x1be9380 CommandList::BuildStep, 0x1b4c9a0 AddTitleMenuItem):
 //   +0x00: vtable { DestroyAndFree, Dtor, DeletingDtor, Tick(self, ctx) -> StepResult }
 //   +0x08: intrusive atomic int32 refcount (decremented by caller; 1 -> 0 invokes vtable[0])
-// Returning 0 keeps the parent Title/System command list hidden (after its native slide-out);
-// returning 2 completes the step so Bloodborne natively slides & fades the parent menu back in.
+// Low 32-bit StepResult values checked by SequenceStep::Tick (cmp ebx, 2) & BranchWrapper::Tick:
+//   0 / 1 (< 2): Running (still active; caller keeps ticking every frame)
+//   2     (== 2): Succeeded (advances SequenceStep; BranchWrapper sets cond=1 -> for
+//                 AddTitleMenuItem bit0=1, sets [cmd_ctx+0x1c0]=2 and exits TitleMenuState
+//                 -> TitleState2_A 0x195cb70 -> State 6 TitleLoadState)
+//   3     (>= 3): Cancelled/Back (aborts SequenceStep; BranchWrapper sets cond=0 -> for
+//                 AddTitleMenuItem bit0=1 with result_code=0, runs ShowCommandList(cmd_ctx, 1)
+//                 to slide the parent Title Menu back in cleanly)
+constexpr u64 MenuStepRunning = 1ULL;
+constexpr u64 MenuStepSucceeded = 2ULL;
+constexpr u64 MenuStepCancelled = 3ULL;
+
 // Captured TitleMenu Continue factory functor {vtable=0x533bcf0, title_ctx=r14} so Title-Screen
 // Multiplayer can directly invoke Bloodborne's native Continue save loader (0x1b481d0) for any
 // chosen character slot (0..9) without returning to the Title Menu or showing a second menu.
@@ -942,20 +953,30 @@ void PS4_SYSV_ABI NativeMultiplayerStepDestroy(void* self) {
 void PS4_SYSV_ABI NativeMultiplayerStepDtor(void*) {}
 u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
     auto* step = static_cast<NativeMultiplayerStep*>(self);
-    // If we already handed off to Bloodborne's native Continue step, tick it cleanly to completion!
+    // If we already handed off to Bloodborne's native Continue step, tick it cleanly until its
+    // low 32-bit StepResult reaches >= 2 (0/1 mean async PS4 save read is still running!).
     if (step->continue_child) {
         auto* vt = *reinterpret_cast<void* const* const*>(step->continue_child);
         using TickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
         const u64 res = reinterpret_cast<TickFn>(vt[3])(step->continue_child, ctx);
-        if (res != 0) {
+        const u32 code = static_cast<u32>(res & 0xFFFFFFFFULL);
+        if (code >= MenuStepSucceeded) {
             ReleaseMenuStep(step->continue_child);
             step->continue_child = nullptr;
             if (step->from_title) {
                 g_native_mp_title_active.store(false, std::memory_order_release);
             }
-            return 2ULL; // TitleResultOffset is now 2 -> Bloodborne proceeds straight to State 6!
+            if (code == MenuStepSucceeded) {
+                std::printf("Game menu: native Continue completed (code=2) -> entering TitleLoadState\n");
+                std::fflush(stdout);
+                return MenuStepSucceeded; // Exits TitleMenu -> TitleState2_A -> State 6!
+            }
+            std::printf("Game menu: native Continue aborted (code=%u) -> returning to Title Menu\n",
+                        code);
+            std::fflush(stdout);
+            return MenuStepCancelled; // Slides parent Title Menu back in cleanly
         }
-        return 0ULL;
+        return MenuStepRunning;
     }
     if (!step->opened) {
         step->opened = true;
@@ -964,13 +985,13 @@ u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
             g_native_mp_title_active.store(true, std::memory_order_release);
         }
         bbcoop_team_menu(2);
-        return 0; // Running
+        return MenuStepRunning;
     }
     if (bbcoop_team_screen() != 0) {
         step->close_wait_start_ms = 0;
-        return 0ULL; // Running while Grimoire is open
+        return MenuStepRunning; // Running while Grimoire is open
     }
-    // Wait until the Grimoire slide-up + fade-out finishes before returning 2ULL (or launching
+    // Wait until the Grimoire slide-up + fade-out finishes before returning (or launching
     // Continue) so there is zero 50/50 visual overlap or flicker. Cap at 350 ms for safety.
     if (BbGrimoireLobby::IsAnimatingOut()) {
         const long long now_ms = NowSteadyMs();
@@ -978,7 +999,7 @@ u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
             step->close_wait_start_ms = now_ms;
         }
         if (now_ms - step->close_wait_start_ms < 350) {
-            return 0ULL;
+            return MenuStepRunning;
         }
     }
     // Check if the user triggered direct launch (Begin the Hunt / Join the Hunt / Play Solo)
@@ -996,12 +1017,13 @@ u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
                 std::printf("Game menu: direct Title Multiplayer launch -> native Continue slot %d\n",
                             launch_slot);
                 std::fflush(stdout);
-                return 0ULL; // Next tick runs Bloodborne's native Continue save loader
+                return MenuStepRunning; // Next tick runs Bloodborne's native Continue save loader
             }
         }
         g_native_mp_title_active.store(false, std::memory_order_release);
+        return MenuStepCancelled; // Back -> CommandList (bit0=1) slides Title Menu back in
     }
-    return 2ULL; // Done -> Bloodborne natively slides & fades the parent menu back in
+    return MenuStepSucceeded; // Done -> System CommandList (bit0=0) slides System menu back in
 }
 
 const void* const kNativeMultiplayerStepVtable[4] = {
@@ -1011,15 +1033,13 @@ const void* const kNativeMultiplayerStepVtable[4] = {
     reinterpret_cast<const void*>(&NativeMultiplayerStepTick),
 };
 
-void* PS4_SYSV_ABI CoopTeamPageFactory(void* out, void* arg) {
-    // Note: CommandList::BuildStep (0x1be9380) invokes item factories both when selected AND when
-    // rebuilding the CommandList upon returning to the Title Menu. Keep the factory completely
-    // silent and side-effect free; NativeMultiplayerStepTick (which only runs when actually
-    // clicked) opens the screen so UpdateVisible() plays MenuOpen exactly once!
+template <bool FromTitle>
+void* PS4_SYSV_ABI CoopTeamPageFactoryImpl(void* out, void* arg) {
+    // Note: CommandList::BuildStep (0x1be9380) invokes item factories both on cursor hover
+    // (edx=0) and twice per click (true/false branches). Keep the factory completely silent and
+    // side-effect free; NativeMultiplayerStepTick opens the screen once actually ticked.
     void* cmd_ctx = arg ? (static_cast<u8*>(arg) - 0x48) : nullptr;
-    bbcoop_lobby probe{};
-    const bool from_title = (bbcoop_lobby_view(&probe) != 0 && probe.playing == 0);
-    auto* step = new NativeMultiplayerStep(kNativeMultiplayerStepVtable, cmd_ctx, from_title);
+    auto* step = new NativeMultiplayerStep(kNativeMultiplayerStepVtable, cmd_ctx, FromTitle);
     *static_cast<void**>(out) = step;
     return out;
 }
@@ -4544,6 +4564,24 @@ void AddItem(void* menu, u32 name, u32 help, void* factory) {
     DestroyTexts(pair);
 }
 
+void AddTitleItem(void* menu, u32 name, u32 help, void* factory) {
+    using ToFunction = void* (PS4_SYSV_ABI*)(void*, void*);
+    alignas(16) u8 pair[2 * TextSize] = {};
+    MakeTexts(pair, name, help);
+    alignas(16) u8 source[FunctionSize] = {};
+    *reinterpret_cast<u64*>(source) = image_base + FactoryVtable;
+    *reinterpret_cast<void**>(source + 8) = factory;
+    *reinterpret_cast<void**>(source + 0x20) = source;
+    alignas(16) u8 function[FunctionSize] = {};
+    *reinterpret_cast<void**>(function + 0x20) = Game<ToFunction>(FactoryToFunction)(source, function);
+    // AddTitleMenuItem (0x1b4c9a0) with result_code=0 sets bit0=1 so CommandList::BuildStep
+    // branches on MenuStep::Tick result: 2ULL exits TitleMenuState -> State 6 (TitleLoadState),
+    // 3ULL slides the Title Menu back in without rebuilding (matching Continue/LoadGame/System).
+    add_title_item_original(menu, pair, function, 0ULL);
+    DestroyFunction(function);
+    DestroyTexts(pair);
+}
+
 void* PS4_SYSV_ABI AddHook(void* menu, void* pair, void* function, void* out) {
     void* result = add_original(menu, pair, function, out);
     const void* item_text = *reinterpret_cast<const void* const*>(pair);
@@ -4558,7 +4596,7 @@ void* PS4_SYSV_ABI AddHook(void* menu, void* pair, void* function, void* out) {
             bbcoop_lobby lobby;
             if (!BbGameMenu::IsOfflineMode() && bbcoop_lobby_view(&lobby)) {
                 AddItem(menu, team_page_name, team_page_help,
-                        reinterpret_cast<void*>(&CoopTeamPageFactory));
+                        reinterpret_cast<void*>(&CoopTeamPageFactoryImpl<false>));
             }
             AddItem(menu, map_page_name, map_page_help,
                     reinterpret_cast<void*>(&CoopMapPageFactory));
@@ -4596,14 +4634,16 @@ void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 
     }
     // Inject "Multiplayer" right between "New Game" and "System" on the Root Title Menu
     // whenever Yharnam Together seamless co-op is active AND the player chose "Play Online".
-    // Use AddItem (AddPageItem 0x1b4e2a0, bit0=0 — matching native Information & Exit Game) so
-    // returning from Multiplayer slides the Title Menu buttons back in without rebuilding the menu.
+    // Use AddTitleItem (AddTitleMenuItem 0x1b4c9a0, bit0=1, result_code=0 — matching native
+    // Continue/Load Game/System) so direct Begin/Join/Solo launch (2ULL) exits TitleMenuState
+    // straight into State 6 (TitleLoadState), while normal Close (3ULL) slides the Title Menu
+    // buttons back in cleanly without rebuilding the menu.
     if (ret_va == TitleSystemAddRet && bbcoop_active() && !BbGameMenu::IsOfflineMode() &&
         team_page_name != 0) {
         bbcoop_lobby probe{};
         if (bbcoop_lobby_view(&probe)) {
-            AddItem(menu, team_page_name, team_page_help,
-                    reinterpret_cast<void*>(&CoopTeamPageFactory));
+            AddTitleItem(menu, team_page_name, team_page_help,
+                         reinterpret_cast<void*>(&CoopTeamPageFactoryImpl<true>));
         }
     }
     return add_title_item_original(menu, pair, function, arg);

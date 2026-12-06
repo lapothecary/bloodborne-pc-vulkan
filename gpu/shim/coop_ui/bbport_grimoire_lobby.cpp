@@ -3124,8 +3124,17 @@ void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float /*base_scale*/, bo
         g.title_ready_armed = false;
     }
     // Auto-launch ready members the instant the Leader starts the hunt from Title-Screen Multiplayer!
+    bool self_ready_in_lobby = g.title_ready_armed;
+    if (lobby.in_team && !self_ready_in_lobby) {
+        for (int i = 0; i < lobby.member_count; ++i) {
+            if (std::strcmp(lobby.members[i].id, lobby.me) == 0 && lobby.members[i].ready != 0) {
+                self_ready_in_lobby = true;
+                break;
+            }
+        }
+    }
     if (lobby.menu && !lobby.playing && lobby.in_team && !lobby.leader && lobby.started &&
-        g.title_ready_armed && !g.title_launch_fired) {
+        self_ready_in_lobby && !g.title_launch_fired) {
         TriggerTitleLaunch("join");
     }
 
