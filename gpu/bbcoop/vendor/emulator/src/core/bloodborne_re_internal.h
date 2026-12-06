@@ -1016,6 +1016,10 @@ void TeamChoose(TeamGate::Choice choice);
 void TeamTitleAction(int action, const std::string& payload);
 /// Reset cached lobby/team/stream state when switching co-op servers live without restarting.
 void ResetForServerSwitch();
+/// Request a fresh LobbyState snapshot from the server (lightweight LobbyHello ping).
+void RefreshTeamLobby();
+/// Cleanly leave an unstarted lobby room when the game window closes so no ghost room lingers.
+void LeaveLobbyOnWindowClose();
 // Kaniel 2026-10-16: the team screen over the game, opened from its System menu (the port's
 // "Co-op Team" page) and closed by its own buttons; Circle for the game's page under it a moment
 // after it closed (the port's pad); whether a save plays (and in its team's world); the menu's

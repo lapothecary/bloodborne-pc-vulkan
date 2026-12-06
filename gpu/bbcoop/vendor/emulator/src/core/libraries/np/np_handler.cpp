@@ -561,6 +561,27 @@ void NpHandler::SwitchServer(const std::string& host, u16 udp_port) {
     LOG_INFO(NpHandler, "Live server switch requested -> {}:{}", host, port);
 }
 
+void NpHandler::RetryNow() {
+    if (!EmulatorSettings.IsShadNetEnabled() || IsActuallySignedIn() || IsConnecting()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    bool woke = false;
+    {
+        std::lock_guard lock(m_mutex_clients);
+        for (auto& [_, st] : m_reconnect) {
+            st.backoff = std::chrono::milliseconds(2000);
+            st.next_attempt = now;
+            woke = true;
+        }
+    }
+    if (woke) {
+        m_connecting.store(true, std::memory_order_release);
+        StartWorker();
+        m_worker_cv.notify_all();
+    }
+}
+
 bool NpHandler::IsConnecting() const {
     return m_connecting.load(std::memory_order_acquire);
 }

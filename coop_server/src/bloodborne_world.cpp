@@ -2454,8 +2454,9 @@ void Service::OnLobbyHello(Member& member, const bbcoop::LobbyHello& hello, qint
     }
     TakeOutOfTeams(arrived_outcome, now_ms, result);
     Settle(arrived_outcome, now_ms, result);
-    if (arrived) {
-        // Its state even when nothing changed for the others.
+    if (arrived || !arrived_outcome.changed) {
+        // Always answer a client's LobbyHello / periodic live-refresh with its current snapshot
+        // when Settle() did not already broadcast a changed state.
         bbcoop::Envelope envelope;
         *envelope.mutable_lobby_state() = LobbyStateFor(member);
         SendTo(member, envelope, now_ms);

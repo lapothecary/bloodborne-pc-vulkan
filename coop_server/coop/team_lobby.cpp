@@ -1433,6 +1433,10 @@ bbcoop::LobbyState TeamLobby::StateFor(const std::string& member) const {
             if (static_cast<size_t>(team.members_size()) >= TeamSize) {
                 continue;
             }
+            // Never list ghost rooms whose leader has already closed the game or gone silent.
+            if (!players.contains(team.leader()) || quiet_since.contains(team.leader())) {
+                continue;
+            }
             const bool visible =
                 team.join() == bbcoop::Team::OPEN || team.join() == bbcoop::Team::ASK ||
                 (team.join() == bbcoop::Team::FRIENDS && friend_check &&

@@ -267,8 +267,10 @@ struct State {
     bool rules_custom = false;
     std::string hovered_rule_id = "set_join";
 
-    // Quick match pulse
+    // Quick match pulse & live auto-refresh
     double quick_pressed_at = -100.0;
+    double last_auto_refresh_at = -10.0;
+    double refresh_spin_at = -10.0;
 
     // Host/Server connection badge & live Join-by-IP state
     bool conn_loaded = false;
@@ -901,6 +903,41 @@ void DrawHeader(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby& l
     DrawTitleUnderline(draw, l.inner_x0, l.inner_x1 - l.S(6.0f), l.header_rule_y, sc, 0.94f);
 }
 
+bool DrawRefreshIconButton(ImDrawList* draw, const char* id, ImVec2 at, float sz, float sc) {
+    bool focused = false;
+    const bool clicked = Press(id, at, ImVec2(sz, sz), true, focused, BbUiSfx::Sound::Select);
+    const ImVec2 p1(at.x + sz, at.y + sz);
+    DrawNineSlice(draw, focused ? Piece::RowSelected : Piece::RowNormal, at, p1, 10.0f, 8.0f * sc,
+                  focused ? 0.96f : 0.84f);
+    const double elapsed = ImGui::GetTime() - g.refresh_spin_at;
+    float spin = 0.0f;
+    if (elapsed >= 0.0 && elapsed < 0.45) {
+        spin = EaseOutCubic(float(elapsed / 0.45)) * 6.2831853f;
+    }
+    const ImVec2 c(at.x + sz * 0.5f, at.y + sz * 0.5f);
+    const float r = sz * 0.27f;
+    const float a0 = -1.25f + spin;
+    const float a1 = a0 + 4.85f; // ~278 deg open circular arrow
+    const ImU32 col = focused ? ColGold(1.0f) : ColPlain(0.86f);
+    draw->PathClear();
+    draw->PathArcTo(c, r, a0, a1, 18);
+    draw->PathStroke(col, ImDrawFlags_None, std::max(1.5f, 2.0f * sc));
+    // Crisp triangular arrowhead at the leading end of the arc (a1)
+    const float tip_x = c.x + std::cos(a1) * r;
+    const float tip_y = c.y + std::sin(a1) * r;
+    const float tx = -std::sin(a1); // tangent along arc direction
+    const float ty = std::cos(a1);
+    const float rx = std::cos(a1);  // outward radial
+    const float ry = std::sin(a1);
+    const float ah = sz * 0.145f;
+    const float aw = sz * 0.115f;
+    const ImVec2 p_tip(tip_x + tx * ah * 0.85f, tip_y + ty * ah * 0.85f);
+    const ImVec2 p_out(tip_x - tx * ah * 0.45f + rx * aw, tip_y - ty * ah * 0.45f + ry * aw);
+    const ImVec2 p_in(tip_x - tx * ah * 0.45f - rx * aw, tip_y - ty * ah * 0.45f - ry * aw);
+    draw->AddTriangleFilled(p_tip, p_out, p_in, col);
+    return clicked;
+}
+
 // -----------------------------------------------------------------------------
 // Tab 1: Lobby (Exact Open Grimoire v2 Layout)
 // -----------------------------------------------------------------------------
@@ -1155,10 +1192,18 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
 
     // ================= RIGHT PAGE: HUNTERS ONLINE + INVITATIONS + INLINE CODE =================
     const float rx0 = l.right_x0, rx1 = l.right_x1, rw = rx1 - rx0;
+    const float ref_sz = l.S(32.0f);
     ImGui::PushFont(font, 24.0f * fr);
     draw->AddText(ImVec2(rx0 + l.S(4.0f), top + l.S(2.0f)), ColGold(1.0f),
                   T("Hunters Online & Open Teams", "Охотники в сети и открытые команды"));
     ImGui::PopFont();
+    if (DrawRefreshIconButton(draw, "lobby_refresh_btn", ImVec2(rx1 - ref_sz, top - l.S(1.0f)),
+                              ref_sz, sc)) {
+        const double now_t = ImGui::GetTime();
+        g.refresh_spin_at = now_t;
+        g.last_auto_refresh_at = now_t;
+        bbcoop_lobby_request(BBCOOP_TEAM_REFRESH, "1");
+    }
     DrawTitleUnderline(draw, rx0, rx1, top + l.S(36.0f), sc, 0.72f);
 
     float ry = top + l.S(58.0f);
@@ -1244,15 +1289,32 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
         items.push_back({OnlineRowItem::QuickMatch, 0});
     }
     // Show joinable Active Rooms / Open Hunts FIRST when solo so friends' rooms are 1 click away!
+    // Deduplicate: leaders already represented by a joinable OpenTeam row are merged into that
+    // single row (preserving their Friend badge) instead of appearing twice with a disabled Invite.
+    std::vector<const char*> shown_open_leaders;
     if (!lobby.in_team) {
         for (int i = 0; i < lobby.open_count; ++i) {
             if (wanted.empty() || ToLower(lobby.open_teams[i].name).find(wanted) != std::string::npos) {
                 items.push_back({OnlineRowItem::OpenTeam, i});
+                shown_open_leaders.push_back(lobby.open_teams[i].name);
             }
         }
     }
     for (int i = 0; i < lobby.player_count; ++i) {
-        if (wanted.empty() || ToLower(lobby.players[i].name).find(wanted) != std::string::npos) {
+        const bbcoop_lobby_entry& p = lobby.players[i];
+        bool dup_open_leader = false;
+        if (!lobby.in_team) {
+            for (const char* lname : shown_open_leaders) {
+                if (lname && std::strcmp(p.name, lname) == 0) {
+                    dup_open_leader = true;
+                    break;
+                }
+            }
+        }
+        if (dup_open_leader) {
+            continue;
+        }
+        if (wanted.empty() || ToLower(p.name).find(wanted) != std::string::npos) {
             items.push_back({OnlineRowItem::Player, i});
         }
     }
@@ -1420,10 +1482,22 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
                 draw->AddText(ImVec2(rx0 + l.S(48.0f), cy - nsz.y * 0.5f), ColGold(0.98f), nm.c_str());
                 ImGui::PopFont();
 
-                char stbuf[96];
-                std::snprintf(stbuf, sizeof(stbuf), "%s · %d/%d",
-                              tm.started ? T("In Hunt", "На охоте") : T("In Lobby", "В лобби"),
-                              tm.members, cap);
+                bool leader_is_friend = false;
+                for (int pi = 0; pi < lobby.player_count; ++pi) {
+                    if (std::strcmp(lobby.players[pi].name, tm.name) == 0 &&
+                        lobby.players[pi].relation == BBCOOP_FRIEND_YES) {
+                        leader_is_friend = true;
+                        break;
+                    }
+                }
+                char stbuf[112];
+                const char* phase = tm.started ? T("In Hunt", "На охоте") : T("In Lobby", "В лобби");
+                if (leader_is_friend) {
+                    std::snprintf(stbuf, sizeof(stbuf), "%s · %s · %d/%d",
+                                  T("Friend", "Друг"), phase, tm.members, cap);
+                } else {
+                    std::snprintf(stbuf, sizeof(stbuf), "%s · %d/%d", phase, tm.members, cap);
+                }
                 ImGui::PushFont(font, 15.5f * fr);
                 const std::string stf = FitText(stbuf, st_max);
                 const ImVec2 ssz = ImGui::CalcTextSize(stf.c_str());
@@ -1450,7 +1524,7 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
                       std::min<int>(int(items.size()), g.online_scroll + vis_rows), int(items.size()));
         ImGui::PushFont(font, 13.5f * fr);
         const ImVec2 sz = ImGui::CalcTextSize(sc_buf);
-        draw->AddText(ImVec2(rx1 - sz.x - l.S(4.0f), top + l.S(12.0f)), ColDim(0.85f), sc_buf);
+        draw->AddText(ImVec2(rx1 - ref_sz - l.S(10.0f) - sz.x, top + l.S(10.0f)), ColDim(0.85f), sc_buf);
         ImGui::PopFont();
     }
 
@@ -2016,7 +2090,6 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
             g.selected_world_row = r;
             g.world_moved = true;
             if (editable && !busy) {
-                BbUiSfx::Play(BbUiSfx::Sound::Confirm);
                 bbcoop_lobby_request(BBCOOP_TEAM_WORLD, w ? w->id : "");
             }
         }
@@ -2118,7 +2191,7 @@ void DrawTabWorld(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
                                  : T("Select This World", "Выбрать этот мир"),
                        Piece::IconLampLit, ImVec2(rx0, act_y), ImVec2(rw, ab_h), sc, font, 19.0f,
                        editable && !(sel && sel->busy) && !is_chosen, !is_chosen && editable,
-                       BbUiSfx::Sound::Confirm)) {
+                       BbUiSfx::Sound::Select)) {
         bbcoop_lobby_request(BBCOOP_TEAM_WORLD, sel ? sel->id : "");
     }
 
@@ -2810,6 +2883,12 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
         g.ids.clear();
         g.rects.clear();
         g.pointed = -1;
+        // Lightweight live auto-refresh every 3 s while Grimoire is open (~75 B/s UDP).
+        const double now_t = ImGui::GetTime();
+        if (!g.closing && lobby.signed_in && (now_t - g.last_auto_refresh_at) >= 3.0) {
+            g.last_auto_refresh_at = now_t;
+            bbcoop_lobby_request(BBCOOP_TEAM_REFRESH, "0");
+        }
     }
 
     // 1. Open Grimoire Book Background Canvas (Loading Screen aesthetic!)
@@ -2925,6 +3004,8 @@ void OnOpen() {
     g.prev_focus_id.clear();
     g.char_picker_open = false;
     g.title_launch_fired = false;
+    g.last_auto_refresh_at = ImGui::GetTime();
+    bbcoop_lobby_request(BBCOOP_TEAM_REFRESH, "0");
     RefreshSaveSlots();
     LoadConnectionBadge();
 }

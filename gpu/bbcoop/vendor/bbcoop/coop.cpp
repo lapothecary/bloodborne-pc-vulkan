@@ -151,6 +151,7 @@ extern "C" void bbcoop_crash_report(void* exception_pointers) {
 }
 
 extern "C" void bbcoop_window_closing(void) {
+    Core::Bloodborne::Coop::LeaveLobbyOnWindowClose();
     Core::Bloodborne::ReportFreezeOnClose();
 }
 
@@ -954,6 +955,16 @@ static_assert(BBCOOP_JOIN_INVITE_ONLY == bbcoop::Team::INVITE_ONLY &&
               BBCOOP_JOIN_FRIENDS == bbcoop::Team::FRIENDS);
 
 extern "C" void bbcoop_lobby_request(int action, const char* id) {
+    if (action == BBCOOP_TEAM_REFRESH) {
+        const bool manual = (id && id[0] == '1');
+        auto& np = Libraries::Np::NpHandler::GetInstance();
+        if (np.IsActuallySignedIn()) {
+            Core::Bloodborne::Coop::RefreshTeamLobby();
+        } else if (manual) {
+            np.RetryNow();
+        }
+        return;
+    }
     if (action == BBCOOP_TEAM_SWITCH_SERVER) {
         std::string raw = id ? id : "";
         while (!raw.empty() && static_cast<unsigned char>(raw.front()) <= ' ') {

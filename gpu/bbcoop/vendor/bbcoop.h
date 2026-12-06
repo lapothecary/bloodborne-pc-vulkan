@@ -462,7 +462,10 @@ enum { BBCOOP_TEAM_CREATE = 1, BBCOOP_TEAM_INVITE = 2, BBCOOP_TEAM_ACCEPT = 3,
        BBCOOP_TEAM_TITLE_LAUNCH = 102,
        /* Local live server switch: `id` is "<host>" or "<host>:<udp_port>", or "" / "127.0.0.1"
         * for the built-in local host server. */
-       BBCOOP_TEAM_SWITCH_SERVER = 103 };
+       BBCOOP_TEAM_SWITCH_SERVER = 103,
+       /* Local live lobby refresh: `id` == "1" for manual click (also wakes reconnect if offline),
+        * "" / "0" for lightweight periodic auto-refresh. */
+       BBCOOP_TEAM_REFRESH = 104 };
 enum { BBCOOP_JOIN_INVITE_ONLY = 0, BBCOOP_JOIN_ASK = 1, BBCOOP_JOIN_OPEN = 2,
        BBCOOP_JOIN_FRIENDS = 3 };
 void bbcoop_lobby_request(int action, const char *id);

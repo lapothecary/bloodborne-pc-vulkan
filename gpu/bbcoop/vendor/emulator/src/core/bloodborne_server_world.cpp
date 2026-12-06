@@ -2081,6 +2081,35 @@ void ResetForServerSwitch() {
     LOG_INFO(Debug, "Co-op: reset lobby & stream state for live server switch (run={})", next_run);
 }
 
+void RefreshTeamLobby() {
+    if (!team_switch) {
+        return;
+    }
+    std::scoped_lock lock{team_mutex};
+    if (!lobby_member.empty()) {
+        lobby_hello_due = true;
+    }
+}
+
+void LeaveLobbyOnWindowClose() {
+    if (!team_switch) {
+        return;
+    }
+    bool should_flush = false;
+    {
+        std::scoped_lock lock{team_mutex};
+        if (!lobby_playing && in_team.load()) {
+            bbcoop::Envelope envelope;
+            envelope.mutable_team_request()->set_action(bbcoop::TeamRequest::LEAVE);
+            lobby_outbox.push_back(std::move(envelope));
+            should_flush = true;
+        }
+    }
+    if (should_flush) {
+        StreamTick(SteadyMilliseconds());
+    }
+}
+
 void TeamTitleAction(int action, const std::string& payload) {
     if (!team_switch) {
         return;

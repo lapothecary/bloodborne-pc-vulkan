@@ -218,6 +218,7 @@ public:
 
     // Live zero-restart server switch for Yharnam Together (runs asynchronously on WorkerThread).
     void SwitchServer(const std::string& host, u16 udp_port = 31314);
+    void RetryNow();
     bool IsConnecting() const;
     bool IsActuallySignedIn() const;
     std::string CurrentServerText() const;
