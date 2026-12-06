@@ -778,6 +778,36 @@ void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes) {
     }
 }
 
+void VmaProcessMemoryUsage(u64& vram_bytes, u64& gtt_bytes) {
+    vram_bytes = gtt_bytes = 0;
+    if (!stats_instance) {
+        return;
+    }
+    const auto& memory = stats_instance->GetMemoryProperties();
+    if (stats_instance->CanReportMemoryUsage()) {
+        vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+        vk::PhysicalDeviceMemoryProperties2 props{.pNext = &budget};
+        stats_instance->GetPhysicalDevice().getMemoryProperties2(&props);
+        for (u32 heap = 0; heap < memory.memoryHeapCount; ++heap) {
+            if (memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+                vram_bytes += budget.heapUsage[heap];
+            } else {
+                gtt_bytes += budget.heapUsage[heap];
+            }
+        }
+        return;
+    }
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+    vmaGetHeapBudgets(stats_instance->GetAllocator(), budgets.data());
+    for (u32 heap = 0; heap < memory.memoryHeapCount; ++heap) {
+        if (memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+            vram_bytes += budgets[heap].usage;
+        } else {
+            gtt_bytes += budgets[heap].usage;
+        }
+    }
+}
+
 void Instance::ComputeMemoryBudget() {
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
     vk::PhysicalDeviceMemoryProperties2 props{.pNext = ext.memory_budget ? &budget : nullptr};

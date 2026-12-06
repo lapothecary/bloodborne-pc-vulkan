@@ -273,6 +273,15 @@ struct State {
     bool is_host_mode = true;
     std::string display_ip;
 
+    // Title-Screen Character Picker & Direct Launch state (read live from GameDataMan RAM)
+    std::vector<BbGameMenu::SaveSlotInfo> save_slots;
+    int selected_slot = -1;
+    bool char_picker_open = false;
+    ImVec2 char_picker_anchor{};
+    float char_picker_w = 0.0f;
+    bool title_ready_armed = false;
+    bool title_launch_fired = false;
+
     // Smooth Bloodborne slide+fade animation state (open, close, tab page-turn)
     float open_anim = 1.0f;    // 0 -> 1 over kOpenDuration
     float close_anim = 0.0f;   // 0 -> 1 over kCloseDuration while closing
@@ -302,6 +311,72 @@ float EaseOutCubic(float t) {
 float EaseInOutQuad(float t) {
     t = std::clamp(t, 0.0f, 1.0f);
     return t < 0.5f ? (2.0f * t * t) : (1.0f - (-2.0f * t + 2.0f) * (-2.0f * t + 2.0f) * 0.5f);
+}
+
+void RefreshSaveSlots() {
+    int last_slot = -1;
+    BbGameMenu::ReadSaveSlots(g.save_slots, last_slot);
+    bool kept = false;
+    if (g.selected_slot >= 0) {
+        for (const auto& s : g.save_slots) {
+            if (s.slot == g.selected_slot) {
+                kept = true;
+                break;
+            }
+        }
+    }
+    if (!kept) {
+        g.selected_slot = last_slot;
+    }
+}
+
+const BbGameMenu::SaveSlotInfo* SelectedSlotInfo() {
+    for (const auto& s : g.save_slots) {
+        if (s.slot == g.selected_slot) {
+            return &s;
+        }
+    }
+    return g.save_slots.empty() ? nullptr : &g.save_slots.front();
+}
+
+std::string FormatPlaytime(uint32_t sec) {
+    const uint32_t h = sec / 3600u;
+    const uint32_t m = (sec / 60u) % 60u;
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%u:%02u", h, m);
+    return buf;
+}
+
+void SendTitleReady(const BbGameMenu::SaveSlotInfo& slot_info) {
+    char payload[96];
+    std::snprintf(payload, sizeof(payload), "%d|%s", slot_info.slot, slot_info.name.c_str());
+    bbcoop_lobby_request(BBCOOP_TEAM_TITLE_READY, payload);
+    g.title_ready_armed = true;
+}
+
+void TriggerTitleLaunch(const char* mode) {
+    const BbGameMenu::SaveSlotInfo* slot_info = SelectedSlotInfo();
+    if (!slot_info) {
+        BbOverlay::ShowToast(T("Create a character via New Game first", "Сначала создайте персонажа в «Новой игре»"),
+                             2.4f);
+        return;
+    }
+    g.title_launch_fired = true;
+    g.char_picker_open = false;
+    char payload[128];
+    std::snprintf(payload, sizeof(payload), "%d:%s|%s", slot_info->slot, mode, slot_info->name.c_str());
+    bbcoop_lobby_request(BBCOOP_TEAM_TITLE_LAUNCH, payload);
+    if (BbGameMenu::IsDirectTitleLaunchReady() && BbGameMenu::RequestDirectTitleLaunch(slot_info->slot)) {
+        BbGrimoireLobby::RequestClose();
+    } else {
+        // Fallback if opened via F2 shortcut directly on Title Screen instead of Title -> Multiplayer.
+        BbGameMenu::SetSelectedSaveSlot(slot_info->slot);
+        BbGrimoireLobby::RequestClose();
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), T("Selected %s — press Continue to enter", "Выбран %s — нажмите «Продолжить»"),
+                      slot_info->name.c_str());
+        BbOverlay::ShowToast(msg, 3.0f);
+    }
 }
 
 void LoadConnectionBadge() {
@@ -382,7 +457,7 @@ const char* DuelTeamsProblem() {
 }
 
 bool CanPickWorld(const bbcoop_lobby& lobby) {
-    return lobby.signed_in && !lobby.menu && (lobby.in_team ? (lobby.leader && !lobby.started) : true);
+    return lobby.signed_in && (lobby.in_team ? (lobby.leader && !lobby.started) : true);
 }
 
 void SwitchTab(Tab target, const bbcoop_lobby& lobby) {
@@ -788,19 +863,27 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
     const float div_y = code_area_top;
     DrawDivider(draw, lx0 + l.S(10.0f), lx1 - l.S(10.0f), div_y, l.S(20.0f), 0.78f);
 
-    const float code_lbl_y = div_y + l.S(26.0f);
-    const float code_row_y = div_y + l.S(48.0f);
-    const float code_h = l.S(46.0f);
+    const float code_lbl_y = div_y + l.S(22.0f);
+    const float code_row_y = div_y + l.S(42.0f);
+    const float code_h = l.S(42.0f);
+
+    const double now_t = ImGui::GetTime();
+    const int cur_join = (g.opt_join >= 0 && now_t - g.opt_pressed_at <= 2.0) ? g.opt_join : lobby.join;
+    const char* access_short = cur_join == BBCOOP_JOIN_OPEN      ? T("Access: Open", "Доступ: Открыта")
+                               : cur_join == BBCOOP_JOIN_FRIENDS ? T("Access: Friends", "Доступ: Друзья")
+                               : cur_join == BBCOOP_JOIN_ASK     ? T("Access: Request", "Доступ: Запрос")
+                                                                 : T("Access: Invite", "Доступ: Инвайт");
 
     if (lobby.in_team && lobby.leader && lobby.code[0] != '\0') {
-        ImGui::PushFont(font, 14.0f * fr);
-        draw->AddText(ImVec2(lx0 + l.S(4.0f), code_lbl_y), ColGold(0.88f), T("TEAM CODE", "КОД КОМАНДЫ"));
+        ImGui::PushFont(font, 13.5f * fr);
+        draw->AddText(ImVec2(lx0 + l.S(4.0f), code_lbl_y), ColGold(0.88f),
+                      T("TEAM CODE & ROOM ACCESS", "КОД КОМАНДЫ И ДОСТУП К КОМНАТЕ"));
         ImGui::PopFont();
 
-        const float code_w = l.S(276.0f);
-        const float copy_w = l.S(136.0f);
-        const float new_w = l.S(154.0f);
-        const float gap_c = l.S(12.0f);
+        const float gap_c = l.S(10.0f);
+        const float code_w = l.S(212.0f);
+        const float new_w = l.S(120.0f);
+        const float acc_w = std::max(l.S(150.0f), lw - code_w - new_w - 2.0f * gap_c);
 
         // Space out characters visually for crystal-clear readability
         std::string pretty;
@@ -817,68 +900,125 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
         };
 
         if (GrimoireButton(draw, "code_pill", pretty.c_str(), Piece::Count, ImVec2(lx0, code_row_y),
-                           ImVec2(code_w, code_h), sc, font, 21.0f, true, true, BbUiSfx::Sound::Select)) {
-            copy_code();
-        }
-        if (GrimoireButton(draw, "code_copy", T("Copy", "Копировать"), Piece::Count,
-                           ImVec2(lx0 + code_w + gap_c, code_row_y), ImVec2(copy_w, code_h), sc, font, 17.5f)) {
+                           ImVec2(code_w, code_h), sc, font, 19.5f, true, true, BbUiSfx::Sound::Select)) {
             copy_code();
         }
         if (GrimoireButton(draw, "code_new", T("New Code", "Новый код"), Piece::Count,
-                           ImVec2(lx0 + code_w + copy_w + 2.0f * gap_c, code_row_y), ImVec2(new_w, code_h),
-                           sc, font, 17.5f)) {
+                           ImVec2(lx0 + code_w + gap_c, code_row_y), ImVec2(new_w, code_h),
+                           sc, font, 16.0f)) {
             bbcoop_lobby_request(BBCOOP_TEAM_NEW_CODE, "");
         }
+        if (GrimoireButton(draw, "lobby_access", access_short, Piece::Count,
+                           ImVec2(lx0 + code_w + new_w + 2.0f * gap_c, code_row_y), ImVec2(acc_w, code_h),
+                           sc, font, 16.0f, true, cur_join == BBCOOP_JOIN_OPEN || cur_join == BBCOOP_JOIN_FRIENDS,
+                           BbUiSfx::Sound::Select)) {
+            g.opt_join = cur_join == BBCOOP_JOIN_OPEN      ? BBCOOP_JOIN_FRIENDS
+                         : cur_join == BBCOOP_JOIN_FRIENDS ? BBCOOP_JOIN_ASK
+                         : cur_join == BBCOOP_JOIN_ASK     ? BBCOOP_JOIN_INVITE_ONLY
+                                                           : BBCOOP_JOIN_OPEN;
+            g.opt_pressed_at = now_t;
+            const char* code = g.opt_join == BBCOOP_JOIN_FRIENDS ? "3"
+                               : g.opt_join == BBCOOP_JOIN_OPEN  ? "2"
+                               : g.opt_join == BBCOOP_JOIN_ASK   ? "1"
+                                                                 : "0";
+            bbcoop_lobby_request(BBCOOP_TEAM_OPEN, code);
+        }
     } else if (lobby.in_team) {
-        ImGui::PushFont(font, 14.0f * fr);
+        ImGui::PushFont(font, 13.5f * fr);
         draw->AddText(ImVec2(lx0 + l.S(4.0f), code_lbl_y), ColGold(0.85f), T("PARTY STATUS", "СТАТУС ОТРЯДА"));
         ImGui::PopFont();
-        char party_line[128];
+        char party_line[160];
         std::snprintf(party_line, sizeof(party_line),
-                      T("%s's Hunting Party · %d of %d Hunters", "Отряд %s · %d из %d охотников"),
+                      lobby.started ? T("%s's Hunt · In Progress (%d/%d)", "Охота %s · Идёт (%d/%d)")
+                                    : T("%s's Hunting Party · %d of %d Hunters", "Отряд %s · %d из %d охотников"),
                       lobby.members[0].name, lobby.member_count, cap);
-        ImGui::PushFont(font, 20.0f * fr);
-        draw->AddText(ImVec2(lx0 + l.S(4.0f), code_row_y + l.S(10.0f)), ColBright(0.95f),
+        ImGui::PushFont(font, 19.0f * fr);
+        draw->AddText(ImVec2(lx0 + l.S(4.0f), code_row_y + l.S(8.0f)),
+                      lobby.started ? ColReady(0.98f) : ColBright(0.95f),
                       FitText(party_line, lw - l.S(8.0f)).c_str());
         ImGui::PopFont();
     } else {
-        ImGui::PushFont(font, 14.0f * fr);
-        draw->AddText(ImVec2(lx0 + l.S(4.0f), code_lbl_y), ColGold(0.85f), T("TEAM CODE", "КОД КОМАНДЫ"));
+        ImGui::PushFont(font, 13.5f * fr);
+        draw->AddText(ImVec2(lx0 + l.S(4.0f), code_lbl_y), ColGold(0.85f),
+                      T("GETTING STARTED", "НАЧАЛО ОХОТЫ"));
         ImGui::PopFont();
-        ImGui::PushFont(font, 18.0f * fr);
-        draw->AddText(ImVec2(lx0 + l.S(4.0f), code_row_y + l.S(12.0f)), ColDim(0.92f),
-                      FitText(T("Create a team below to generate a shareable invite code.",
-                                "Создайте команду ниже, чтобы получить код для друзей."),
+        ImGui::PushFont(font, 17.0f * fr);
+        draw->AddText(ImVec2(lx0 + l.S(4.0f), code_row_y + l.S(10.0f)), ColDim(0.92f),
+                      FitText(T("Create a team below, or join a friend's active room on the right.",
+                                "Создайте команду ниже или войдите в комнату друга справа."),
                               lw - l.S(8.0f))
                           .c_str());
         ImGui::PopFont();
     }
 
-    // Two crisp world & rules summary lines below Team Code
+    // Row 2 below Team Code: on Title Screen -> Native Character Picker + World Summary!
+    // In-game -> compact 2-line World & Rules summary.
     const bbcoop_lobby_world* chosen_w =
         (lobby.world >= 0 && lobby.world < lobby.world_count) ? &lobby.worlds[lobby.world] : nullptr;
     const char* world_name = (chosen_w && chosen_w->name[0]) ? chosen_w->name : T("New World", "Новый мир");
-    const char* join_mode = (!lobby.in_team || lobby.join == BBCOOP_JOIN_INVITE_ONLY) ? T("Invite Only", "По приглашению")
-                            : lobby.join == BBCOOP_JOIN_ASK                           ? T("On Request", "По запросу")
-                                                                                      : T("Open (1-Click Join)", "Открыта");
-    const TeamRules r = LobbyRules(lobby);
-    char sum1[160], sum2[160];
-    std::snprintf(sum1, sizeof(sum1), "%s: %s   ·   %s: %s",
-                  T("World", "Мир"), world_name, T("Access", "Доступ"), join_mode);
-    std::snprintf(sum2, sizeof(sum2), "%s: %s (%s)   ·   %s: %s   ·   %s: %s",
-                  T("Difficulty", "Сложность"),
-                  r.scale ? T("Auto", "Авто") : T("Fixed", "Фикс."),
-                  StrengthShortName(r).c_str(),
-                  T("Invasions", "Вторжения"),
-                  (lobby.in_team && lobby.allow_invaders) ? T("On", "Вкл.") : T("Off", "Выкл."),
-                  T("Death", "Смерть"),
-                  (lobby.in_team && lobby.death_mode == BBCOOP_DEATH_SPECTATE) ? T("Spectate", "Наблюд.")
-                                                                               : T("Revive", "Подъём"));
-    const float sum_y = code_row_y + code_h + l.S(14.0f);
-    ImGui::PushFont(font, 15.5f * fr);
-    draw->AddText(ImVec2(lx0 + l.S(4.0f), sum_y), ColPlain(0.86f), FitText(sum1, lw - l.S(8.0f)).c_str());
-    draw->AddText(ImVec2(lx0 + l.S(4.0f), sum_y + l.S(24.0f)), ColDim(0.90f), FitText(sum2, lw - l.S(8.0f)).c_str());
-    ImGui::PopFont();
+    const float sum_y = code_row_y + code_h + l.S(12.0f);
+
+    if (lobby.menu && !lobby.playing) {
+        const BbGameMenu::SaveSlotInfo* cur_char = SelectedSlotInfo();
+        const float pick_h = l.S(42.0f);
+        const float pick_w = std::min(l.S(366.0f), lw * 0.62f);
+        char char_btn[128];
+        if (cur_char) {
+            std::snprintf(char_btn, sizeof(char_btn), "%s: %s · BL %u  %s",
+                          T("Hunter", "Охотник"), cur_char->name.c_str(), cur_char->level,
+                          g.char_picker_open ? "▲" : "▼");
+        } else {
+            std::snprintf(char_btn, sizeof(char_btn), "%s",
+                          T("No Saved Hunters (New Game)", "Нет персонажей (Новая игра)"));
+        }
+        g.char_picker_anchor = ImVec2(lx0, sum_y);
+        g.char_picker_w = pick_w;
+        if (GrimoireButton(draw, "char_picker_btn", char_btn, Piece::IconHuntersMark,
+                           ImVec2(lx0, sum_y), ImVec2(pick_w, pick_h), sc, font, 16.5f,
+                           !g.save_slots.empty(), g.char_picker_open, BbUiSfx::Sound::Select)) {
+            if (g.save_slots.size() > 1) {
+                g.char_picker_open = !g.char_picker_open;
+            }
+        }
+        // Compact World + Rules note cleanly to the right of the Character Picker
+        const float wx = lx0 + pick_w + l.S(14.0f);
+        const float ww = std::max(l.S(80.0f), lx1 - wx - l.S(4.0f));
+        const TeamRules r = LobbyRules(lobby);
+        char wline[128], rline[128];
+        std::snprintf(wline, sizeof(wline), "%s: %s", T("World", "Мир"), world_name);
+        std::snprintf(rline, sizeof(rline), "%s (%s) · %s",
+                      r.scale ? T("Auto", "Авто") : T("Fixed", "Фикс."),
+                      StrengthShortName(r).c_str(),
+                      (lobby.in_team && lobby.death_mode == BBCOOP_DEATH_SPECTATE) ? T("Spectate", "Наблюд.")
+                                                                                   : T("Revive", "Подъём"));
+        ImGui::PushFont(font, 15.0f * fr);
+        draw->AddText(ImVec2(wx, sum_y + l.S(2.0f)), ColPlain(0.90f), FitText(wline, ww).c_str());
+        draw->AddText(ImVec2(wx, sum_y + l.S(22.0f)), ColDim(0.88f), FitText(rline, ww).c_str());
+        ImGui::PopFont();
+    } else {
+        const char* join_mode = !lobby.in_team                     ? T("Open (Friends & LAN)", "Открыта (Друзья и LAN)")
+                                : cur_join == BBCOOP_JOIN_OPEN     ? T("Open (Friends & LAN)", "Открыта (Друзья и LAN)")
+                                : cur_join == BBCOOP_JOIN_FRIENDS  ? T("Friends Only", "Только друзья")
+                                : cur_join == BBCOOP_JOIN_ASK      ? T("On Request", "По запросу")
+                                                                   : T("Invite Only", "По приглашению");
+        const TeamRules r = LobbyRules(lobby);
+        char sum1[160], sum2[160];
+        std::snprintf(sum1, sizeof(sum1), "%s: %s   ·   %s: %s",
+                      T("World", "Мир"), world_name, T("Access", "Доступ"), join_mode);
+        std::snprintf(sum2, sizeof(sum2), "%s: %s (%s)   ·   %s: %s   ·   %s: %s",
+                      T("Difficulty", "Сложность"),
+                      r.scale ? T("Auto", "Авто") : T("Fixed", "Фикс."),
+                      StrengthShortName(r).c_str(),
+                      T("Invasions", "Вторжения"),
+                      (lobby.in_team && lobby.allow_invaders) ? T("On", "Вкл.") : T("Off", "Выкл."),
+                      T("Death", "Смерть"),
+                      (lobby.in_team && lobby.death_mode == BBCOOP_DEATH_SPECTATE) ? T("Spectate", "Наблюд.")
+                                                                                   : T("Revive", "Подъём"));
+        ImGui::PushFont(font, 15.5f * fr);
+        draw->AddText(ImVec2(lx0 + l.S(4.0f), sum_y), ColPlain(0.86f), FitText(sum1, lw - l.S(8.0f)).c_str());
+        draw->AddText(ImVec2(lx0 + l.S(4.0f), sum_y + l.S(24.0f)), ColDim(0.90f), FitText(sum2, lw - l.S(8.0f)).c_str());
+        ImGui::PopFont();
+    }
 
     // ================= RIGHT PAGE: HUNTERS ONLINE + INVITATIONS + INLINE CODE =================
     const float rx0 = l.right_x0, rx1 = l.right_x1, rw = rx1 - rx0;
@@ -970,16 +1110,17 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
     if (show_quick && wanted.empty()) {
         items.push_back({OnlineRowItem::QuickMatch, 0});
     }
-    for (int i = 0; i < lobby.player_count; ++i) {
-        if (wanted.empty() || ToLower(lobby.players[i].name).find(wanted) != std::string::npos) {
-            items.push_back({OnlineRowItem::Player, i});
-        }
-    }
+    // Show joinable Active Rooms / Open Hunts FIRST when solo so friends' rooms are 1 click away!
     if (!lobby.in_team) {
         for (int i = 0; i < lobby.open_count; ++i) {
             if (wanted.empty() || ToLower(lobby.open_teams[i].name).find(wanted) != std::string::npos) {
                 items.push_back({OnlineRowItem::OpenTeam, i});
             }
+        }
+    }
+    for (int i = 0; i < lobby.player_count; ++i) {
+        if (wanted.empty() || ToLower(lobby.players[i].name).find(wanted) != std::string::npos) {
+            items.push_back({OnlineRowItem::Player, i});
         }
     }
     if (search_entered && !wanted.empty() && items.empty() && lobby.signed_in) {
@@ -1104,28 +1245,33 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
                 }
             } else {
                 const bbcoop_lobby_open& tm = lobby.open_teams[item.index];
-                const float bw = l.S(116.0f);
+                const float bw = l.S(138.0f);
                 const float st_x = rx0 + l.S(212.0f);
                 const float st_max = std::max(l.S(80.0f), (rx1 - bw - l.S(24.0f)) - st_x);
 
+                // Warm lamp/bell emblem for active joinable room
+                DrawPiece(draw, tm.started ? Piece::IconLampLit : Piece::IconBeckoning,
+                          ImVec2(rx0 + l.S(10.0f), r_y + l.S(10.0f)),
+                          ImVec2(rx0 + l.S(40.0f), r_y + l.S(40.0f)));
+
                 ImGui::PushFont(font, 18.5f * fr);
-                const std::string nm = FitText(tm.name, l.S(184.0f));
+                const std::string nm = FitText(tm.name, l.S(160.0f));
                 const ImVec2 nsz = ImGui::CalcTextSize(nm.c_str());
-                draw->AddText(ImVec2(rx0 + l.S(16.0f), cy - nsz.y * 0.5f), ColPlain(0.96f), nm.c_str());
+                draw->AddText(ImVec2(rx0 + l.S(48.0f), cy - nsz.y * 0.5f), ColGold(0.98f), nm.c_str());
                 ImGui::PopFont();
 
                 char stbuf[96];
-                std::snprintf(stbuf, sizeof(stbuf), "%s (%d/%d)%s",
-                              tm.open ? T("Open Team", "Открытая команда") : T("Team", "Команда"),
-                              tm.members, cap,
-                              tm.started ? T(" · In the hunt", " · На охоте") : "");
+                std::snprintf(stbuf, sizeof(stbuf), "%s · %d/%d",
+                              tm.started ? T("In Hunt", "На охоте") : T("In Lobby", "В лобби"),
+                              tm.members, cap);
                 ImGui::PushFont(font, 15.5f * fr);
                 const std::string stf = FitText(stbuf, st_max);
                 const ImVec2 ssz = ImGui::CalcTextSize(stf.c_str());
-                draw->AddText(ImVec2(st_x, cy - ssz.y * 0.5f), ColReady(0.92f), stf.c_str());
+                draw->AddText(ImVec2(st_x, cy - ssz.y * 0.5f),
+                              tm.started ? ColReady(0.96f) : ColPlain(0.88f), stf.c_str());
                 ImGui::PopFont();
 
-                const char* jlbl = tm.open    ? T("Join", "Вступить")
+                const char* jlbl = tm.open    ? (tm.started ? T("Join Hunt", "В охоту") : T("Join Room", "Войти"))
                                    : tm.asked ? T("Asked", "Отправлено")
                                               : T("Ask", "Запрос");
                 const std::string jid = std::string("join_open_") + tm.id;
@@ -1416,11 +1562,34 @@ void DrawTabFriends(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobb
             draw->AddText(ImVec2(st_x, cy - ssz.y * 0.5f), online ? ColPlain(0.80f) : ColDim(0.65f), st.c_str());
             ImGui::PopFont();
 
-            const bool may_inv = LobbyRows::MayInvite(can_invite, f.in_my_team != 0, f.team_leader) && online;
-            if (GrimoireButton(draw, (std::string("finv_") + f.id).c_str(), T("Invite", "Позвать"), Piece::Count,
-                               ImVec2(lx1 - 2.0f * bw - l.S(18.0f), y + (row_h - bh) * 0.5f), ImVec2(bw, bh),
-                               sc, font, 15.0f, may_inv, false, BbUiSfx::Sound::BellFriend)) {
-                bbcoop_lobby_request(BBCOOP_TEAM_INVITE, f.id);
+            const bbcoop_lobby_open* joinable = nullptr;
+            if (!lobby.in_team && online && f.team_leader[0] != '\0') {
+                for (int oi = 0; oi < lobby.open_count; ++oi) {
+                    if (std::strcmp(lobby.open_teams[oi].name, f.team_leader) == 0) {
+                        joinable = &lobby.open_teams[oi];
+                        break;
+                    }
+                }
+            }
+            if (joinable) {
+                const char* jlbl = joinable->open    ? (joinable->started ? T("Join Hunt", "В охоту") : T("Join", "Войти"))
+                                   : joinable->asked ? T("Asked", "Запрос...")
+                                                     : T("Ask", "Запрос");
+                if (GrimoireButton(draw, (std::string("fjoin_") + f.id).c_str(), jlbl, Piece::Count,
+                                   ImVec2(lx1 - 2.0f * bw - l.S(18.0f), y + (row_h - bh) * 0.5f), ImVec2(bw, bh),
+                                   sc, font, 15.0f, true, joinable->open || !joinable->asked,
+                                   BbUiSfx::Sound::BellFriend)) {
+                    bbcoop_lobby_request(joinable->asked && !joinable->open ? BBCOOP_TEAM_ASK_CANCEL
+                                                                            : BBCOOP_TEAM_ASK_JOIN,
+                                         joinable->id);
+                }
+            } else {
+                const bool may_inv = LobbyRows::MayInvite(can_invite, f.in_my_team != 0, f.team_leader) && online;
+                if (GrimoireButton(draw, (std::string("finv_") + f.id).c_str(), T("Invite", "Позвать"), Piece::Count,
+                                   ImVec2(lx1 - 2.0f * bw - l.S(18.0f), y + (row_h - bh) * 0.5f), ImVec2(bw, bh),
+                                   sc, font, 15.0f, may_inv, false, BbUiSfx::Sound::BellFriend)) {
+                    bbcoop_lobby_request(BBCOOP_TEAM_INVITE, f.id);
+                }
             }
             if (GrimoireButton(draw, (std::string("frem_") + f.id).c_str(),
                                armed ? T("Sure?", "Точно?") : T("Remove", "Удалить"), Piece::Count,
@@ -1955,10 +2124,10 @@ void DrawTabDuels(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
 // -----------------------------------------------------------------------------
 const char* RuleDescription(const std::string& id, const bbcoop_lobby& lobby) {
     if (id == "set_join") {
-        return T("Invite only: hunters join only via invitation or code. On request: team is listed and leader "
-                 "approves requests. Open to all: anyone listed joins in one click.",
-                 "По приглашению: вход только по инвайту или коду. По запросу: команда видна в списке, лидер "
-                 "одобряет заявки. Открыта всем: любой входит в один клик.");
+        return T("Open (Friends & LAN): peers join in one click (default on LAN). Friends only: confirmed friends "
+                 "join in one click. On request: leader approves requests. Invite only: invite or code only.",
+                 "Открыта (Друзья и LAN): вход в один клик (по умолчанию в локалке). Только друзья: мгновенный вход "
+                 "для друзей. По запросу: лидер одобряет заявки. По приглашению: только инвайт или код.");
     }
     if (id == "set_invaders") {
         return T("Allowed: solo hunters from other worlds may invade your party as red phantoms when the server "
@@ -2073,17 +2242,22 @@ void DrawTabRules(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
     DrawTitleUnderline(draw, lx0, lx1, top + l.S(36.0f), sc, 0.72f);
 
     float y = top + l.S(58.0f);
-    const char* join_txt = join == BBCOOP_JOIN_OPEN  ? T("Open to all", "Открыта всем")
-                           : join == BBCOOP_JOIN_ASK ? T("On request", "По запросу")
-                                                     : T("Invite only", "По приглашению");
+    const char* join_txt = join == BBCOOP_JOIN_OPEN      ? T("Open (Friends & LAN)", "Открыта (Друзья и LAN)")
+                           : join == BBCOOP_JOIN_FRIENDS ? T("Friends only", "Только друзья")
+                           : join == BBCOOP_JOIN_ASK     ? T("On request", "По запросу")
+                                                         : T("Invite only", "По приглашению");
     if (DrawRuleRow(draw, "set_join", T("Joining", "Вступление"), join_txt, ImVec2(lx0, y), ImVec2(lw, row_h),
                     sc, font, leads)) {
-        g.opt_join = join == BBCOOP_JOIN_INVITE_ONLY ? BBCOOP_JOIN_ASK
-                     : join == BBCOOP_JOIN_ASK       ? BBCOOP_JOIN_OPEN
-                                                     : BBCOOP_JOIN_INVITE_ONLY;
+        g.opt_join = join == BBCOOP_JOIN_OPEN      ? BBCOOP_JOIN_FRIENDS
+                     : join == BBCOOP_JOIN_FRIENDS ? BBCOOP_JOIN_ASK
+                     : join == BBCOOP_JOIN_ASK     ? BBCOOP_JOIN_INVITE_ONLY
+                                                   : BBCOOP_JOIN_OPEN;
         g.opt_pressed_at = now;
-        bbcoop_lobby_request(BBCOOP_TEAM_OPEN,
-                             g.opt_join == BBCOOP_JOIN_ASK ? "1" : g.opt_join == BBCOOP_JOIN_OPEN ? "2" : "0");
+        const char* code = g.opt_join == BBCOOP_JOIN_FRIENDS ? "3"
+                           : g.opt_join == BBCOOP_JOIN_OPEN  ? "2"
+                           : g.opt_join == BBCOOP_JOIN_ASK   ? "1"
+                                                             : "0";
+        bbcoop_lobby_request(BBCOOP_TEAM_OPEN, code);
     }
     y += row_h + gap;
 
@@ -2261,25 +2435,76 @@ void DrawFooterActions(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_l
     }
     bx += w1 + gap;
 
-    // 2. Primary glowing action: JOIN THE HUNT / BEGIN THE HUNT / INVADE
+    // 2. Primary glowing action:
+    //    - In Yharnam (lobby.playing): INVADE / JOIN THE HUNT / IN THE HUNT
+    //    - On Title Screen (lobby.menu && !lobby.playing): BEGIN THE HUNT (leader) /
+    //      JOIN THE HUNT (started team) / READY FOR HUNT (waiting member) / PLAY SOLO (no team)
+    //    - Pre-hunt hold fallback (!lobby.menu): BEGIN THE HUNT / PLAY SOLO
     if (lobby.menu) {
-        if (!lobby.in_team && lobby.playing) {
-            const char* lbl = invading ? T("LEAVE INVASION", "ПОКИНУТЬ ВТОРЖЕНИЕ")
-                                       : T("INVADE A HUNT", "ВТОРГНУТЬСЯ В ОХОТУ");
-            if (GrimoireButton(draw, "act_primary", lbl,
-                               invading ? Piece::IconSilencing : Piece::IconSinister,
-                               ImVec2(bx, ay), ImVec2(w2, ah), sc, font, 20.0f, lobby.signed_in != 0, true,
-                               invading ? BbUiSfx::Sound::BellCancel : BbUiSfx::Sound::InvasionOmen, true)) {
-                bbcoop_invade(invading ? 0 : 1);
+        if (lobby.playing) {
+            if (!lobby.in_team) {
+                const char* lbl = invading ? T("LEAVE INVASION", "ПОКИНУТЬ ВТОРЖЕНИЕ")
+                                           : T("INVADE A HUNT", "ВТОРГНУТЬСЯ В ОХОТУ");
+                if (GrimoireButton(draw, "act_primary", lbl,
+                                   invading ? Piece::IconSilencing : Piece::IconSinister,
+                                   ImVec2(bx, ay), ImVec2(w2, ah), sc, font, 20.0f, lobby.signed_in != 0, true,
+                                   invading ? BbUiSfx::Sound::BellCancel : BbUiSfx::Sound::InvasionOmen, true)) {
+                    bbcoop_invade(invading ? 0 : 1);
+                }
+            } else {
+                const char* lbl = lobby.in_hunt ? T("IN THE HUNT", "НА ОХОТЕ")
+                                                : T("JOIN THE HUNT", "ВСТУПИТЬ В ОХОТУ");
+                const bool can_join = !lobby.in_hunt;
+                if (GrimoireButton(draw, "act_primary", lbl, Piece::IconBeckoning,
+                                   ImVec2(bx, ay), ImVec2(w2, ah), sc, font, 20.5f, can_join, can_join,
+                                   BbUiSfx::Sound::BellHost)) {
+                    bbcoop_team_join_hunt("");
+                }
             }
         } else {
-            const char* lbl = lobby.in_hunt ? T("IN THE HUNT", "НА ОХОТЕ")
-                                            : T("JOIN THE HUNT", "ВСТУПИТЬ В ОХОТУ");
-            const bool can_join = (lobby.playing && lobby.in_team && !lobby.in_hunt);
-            if (GrimoireButton(draw, "act_primary", lbl, Piece::IconBeckoning,
-                               ImVec2(bx, ay), ImVec2(w2, ah), sc, font, 20.5f, can_join, can_join,
-                               BbUiSfx::Sound::BellHost)) {
-                bbcoop_team_join_hunt("");
+            // Title-Screen Multiplayer: direct launch with the selected Hunter slot (0..9)!
+            const BbGameMenu::SaveSlotInfo* cur_char = SelectedSlotInfo();
+            const bool has_char = (cur_char != nullptr);
+            if (!lobby.in_team) {
+                if (GrimoireButton(draw, "act_primary", T("PLAY SOLO", "ИГРАТЬ ОДНОМУ"), Piece::IconHuntersMark,
+                                   ImVec2(bx, ay), ImVec2(w2, ah), sc, font, 20.0f, has_char, has_char,
+                                   BbUiSfx::Sound::Confirm)) {
+                    TriggerTitleLaunch("solo");
+                }
+            } else if (lobby.leader) {
+                if (GrimoireButton(draw, "act_primary", T("BEGIN THE HUNT", "НАЧАТЬ ОХОТУ"), Piece::IconBeckoning,
+                                   ImVec2(bx, ay), ImVec2(w2, ah), sc, font, 20.5f, has_char, has_char,
+                                   BbUiSfx::Sound::BellHost)) {
+                    TriggerTitleLaunch("start");
+                }
+            } else if (lobby.started) {
+                if (GrimoireButton(draw, "act_primary", T("JOIN THE HUNT", "ВСТУПИТЬ В ОХОТУ"), Piece::IconBeckoning,
+                                   ImVec2(bx, ay), ImVec2(w2, ah), sc, font, 20.5f, has_char, has_char,
+                                   BbUiSfx::Sound::BellHost)) {
+                    TriggerTitleLaunch("join");
+                }
+            } else {
+                // Waiting member in an unstarted team: toggle Ready with selected character!
+                bool self_ready = g.title_ready_armed;
+                for (int i = 0; i < lobby.member_count; ++i) {
+                    if (std::strcmp(lobby.members[i].id, lobby.me) == 0) {
+                        self_ready = (lobby.members[i].ready != 0);
+                        break;
+                    }
+                }
+                const char* rlbl = self_ready ? T("READY  (CANCEL)", "ГОТОВ  (ОТМЕНА)")
+                                              : T("READY FOR HUNT", "ГОТОВ К ОХОТЕ");
+                if (GrimoireButton(draw, "act_primary", rlbl,
+                                   self_ready ? Piece::IconLampLit : Piece::IconResonant,
+                                   ImVec2(bx, ay), ImVec2(w2, ah), sc, font, 20.0f, has_char, !self_ready,
+                                   self_ready ? BbUiSfx::Sound::Cancel : BbUiSfx::Sound::BellFriend)) {
+                    if (self_ready) {
+                        bbcoop_lobby_request(BBCOOP_TEAM_TITLE_UNREADY, "");
+                        g.title_ready_armed = false;
+                    } else if (cur_char) {
+                        SendTitleReady(*cur_char);
+                    }
+                }
             }
         }
     } else {
@@ -2396,6 +2621,57 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
     // 4. Bottom Action Bar & Footer Key Legend
     DrawFooterActions(draw, l, lobby, font, in_world);
 
+    // 5. Floating Title-Screen Character Picker dropdown (drawn last so it sits cleanly above slots)
+    if (interactive && g.char_picker_open && g.tab == Tab::Lobby && lobby.menu && !lobby.playing &&
+        !g.save_slots.empty()) {
+        const float sc = l.scale;
+        const float row_h = l.S(46.0f);
+        const float pad = l.S(8.0f);
+        const int n_rows = int(g.save_slots.size());
+        const float pop_h = n_rows * row_h + 2.0f * pad;
+        const float px0 = g.char_picker_anchor.x;
+        const float px1 = px0 + std::max(g.char_picker_w, l.S(390.0f));
+        const float py1 = g.char_picker_anchor.y - l.S(6.0f);
+        const float py0 = std::max(l.content_top + l.S(8.0f), py1 - pop_h);
+
+        draw->AddRectFilled(ImVec2(px0, py0), ImVec2(px1, py1), ColRgba(16, 15, 18, 246));
+        if (!DrawNineSlice(draw, Piece::GothicCard, ImVec2(px0, py0), ImVec2(px1, py1), 22.0f, l.S(18.0f), 0.98f)) {
+            draw->AddRect(ImVec2(px0, py0), ImVec2(px1, py1), ColGold(0.80f), 0.0f, 0, 1.2f);
+        }
+        draw->AddRect(ImVec2(px0 + 1.0f, py0 + 1.0f), ImVec2(px1 - 1.0f, py1 - 1.0f),
+                      ColGold(0.55f), 0.0f, 0, 1.0f);
+
+        for (int i = 0; i < n_rows; ++i) {
+            const auto& s = g.save_slots[static_cast<size_t>(i)];
+            const float ry = py0 + pad + float(i) * row_h;
+            const bool sel = (s.slot == g.selected_slot);
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "%s   ·   BL %u   ·   %s",
+                          s.name.c_str(), s.level, FormatPlaytime(s.playtime_sec).c_str());
+            char bid[32];
+            std::snprintf(bid, sizeof(bid), "char_slot_%d", s.slot);
+            if (GrimoireButton(draw, bid, lbl, sel ? Piece::IconLampLit : Piece::IconHuntersMark,
+                               ImVec2(px0 + pad, ry), ImVec2((px1 - px0) - 2.0f * pad, row_h - l.S(4.0f)),
+                               sc, font, 16.5f, true, sel, BbUiSfx::Sound::Select)) {
+                g.selected_slot = s.slot;
+                g.char_picker_open = false;
+                if (g.title_ready_armed && lobby.in_team && !lobby.leader && !lobby.started) {
+                    SendTitleReady(s);
+                }
+            }
+        }
+        // Close dropdown on click outside its rect (and outside the trigger button)
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+            const bool in_pop = (mp.x >= px0 && mp.x <= px1 && mp.y >= py0 && mp.y <= py1);
+            const bool in_btn = (mp.x >= g.char_picker_anchor.x && mp.x <= g.char_picker_anchor.x + g.char_picker_w &&
+                                 mp.y >= g.char_picker_anchor.y && mp.y <= g.char_picker_anchor.y + l.S(42.0f));
+            if (!in_pop && !in_btn) {
+                g.char_picker_open = false;
+            }
+        }
+    }
+
     g.render_only = false;
     if (interactive) {
         SettleFocus();
@@ -2431,12 +2707,16 @@ void OnOpen() {
     g.reset_armed.clear();
     g.removing_friend.clear();
     g.prev_focus_id.clear();
+    g.char_picker_open = false;
+    g.title_launch_fired = false;
+    RefreshSaveSlots();
     LoadConnectionBadge();
 }
 
 void OnClose() {
     g.any_typing = false;
     g.invite_inline_open = false;
+    g.char_picker_open = false;
     g.prev_focus_id.clear();
     if (g.has_snapshot) {
         if (!g.closing) {
@@ -2543,14 +2823,26 @@ void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float /*base_scale*/, bo
         }
     }
 
-    // Esc / Circle / RMB: close inline invite box first, or return to Lobby tab, or close menu!
+    if (!lobby.in_team || lobby.playing) {
+        g.title_ready_armed = false;
+    }
+    // Auto-launch ready members the instant the Leader starts the hunt from Title-Screen Multiplayer!
+    if (lobby.menu && !lobby.playing && lobby.in_team && !lobby.leader && lobby.started &&
+        g.title_ready_armed && !g.title_launch_fired) {
+        TriggerTitleLaunch("join");
+    }
+
+    // Esc / Circle / RMB: close character picker or inline invite box first, or return to Lobby tab, or close menu!
     // Never early-return without drawing: render this frame non-interactively so there is zero
     // 1-frame empty gap before DrawClosing() takes over on the next frame.
     bool closing_now = false;
     if (!was_typing &&
         (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
          ImGui::IsMouseClicked(ImGuiMouseButton_Right))) {
-        if (g.invite_inline_open) {
+        if (g.char_picker_open) {
+            g.char_picker_open = false;
+            BbUiSfx::Play(BbUiSfx::Sound::Cancel);
+        } else if (g.invite_inline_open) {
             g.invite_inline_open = false;
             BbUiSfx::Play(BbUiSfx::Sound::Cancel);
         } else if (g.tab != Tab::Lobby) {
@@ -2572,7 +2864,9 @@ void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float /*base_scale*/, bo
     g.was_in_team = (lobby.in_team != 0);
     if (g.fresh) {
         g.fresh = false;
-        g.focus_id = (lobby.menu && !(lobby.playing && lobby.in_team && !lobby.in_hunt)) ? "act_close" : "act_primary";
+        const bool title_primary_ready = (lobby.menu && !lobby.playing && SelectedSlotInfo() != nullptr);
+        const bool ingame_primary_ready = (lobby.menu && lobby.playing && (!lobby.in_team || !lobby.in_hunt));
+        g.focus_id = (!lobby.menu || title_primary_ready || ingame_primary_ready) ? "act_primary" : "act_close";
     }
 
     // Bloodborne-authentic entrance: gently glides upward (+24 px -> 0) while fading in (0 -> 1)
@@ -2616,6 +2910,219 @@ void DrawClosing(ImFont* menu_font, float /*base_scale*/) {
     g.move = BbMenuFocus::Dir::None;
     g.activate = false;
     DrawGrimoireContents(g.last_lobby, font, g.last_in_world, alpha, off_y, 0.0f, 1.0f, false);
+}
+
+namespace {
+float g_sync_open_anim = 1.0f;
+} // namespace
+
+void OnHuntSyncOpen() {
+    g_sync_open_anim = 0.0f;
+}
+
+void DrawHuntSyncScreen(const bbcoop_team_load& load, const bbcoop_lobby& lobby, ImFont* menu_font,
+                        DrawHpBarFn draw_hp_bar, DrawLogoFn draw_logo, DrawRuneFn draw_rune) {
+    ImFont* font = menu_font ? menu_font : ImGui::GetFont();
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+
+    // Always cover the entire viewport opaquely so zero uninitialized loading frames leak through
+    // underneath while Bloodborne streams the co-op map/session.
+    draw->AddRectFilled(ImVec2(0.0f, 0.0f), display, IM_COL32(5, 4, 4, 255));
+
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0005f, 0.05f);
+    if (g_sync_open_anim < 1.0f) {
+        g_sync_open_anim = std::min(1.0f, g_sync_open_anim + dt / 0.22f);
+    }
+    const float fade = EaseOutCubic(g_sync_open_anim);
+    const float sc_raw = std::clamp(std::min(display.x / 1920.0f, display.y / 1080.0f), 0.45f, 2.5f);
+    const float off_y = (1.0f - fade) * 18.0f * sc_raw;
+
+    const GrimoireLayout l = BbGrimoireArt::ComputeLayout(display, off_y);
+    const float sc = l.scale;
+    const float fr = FontRatio(sc);
+    const float mid = display.x * 0.5f;
+
+    BbGrimoireArt::SetMasterAlpha(fade);
+
+    // 1. Exact Open Grimoire Book spread (same weathered dark pages, leather rims, and stone wall
+    //    as our Multiplayer menu, without the corner loading mark).
+    DrawOpenGrimoireCanvas(draw, l, false);
+
+    // Helper for crisp shadow-backed centered text respecting master alpha.
+    const auto draw_centered = [&](const char* s, float px, float cx, float y, ImU32 col) {
+        ImGui::PushFont(font, px * fr);
+        const ImVec2 sz = ImGui::CalcTextSize(s);
+        const float tx = std::floor(cx - sz.x * 0.5f);
+        draw->AddText(ImVec2(tx + l.S(2.0f), y + l.S(2.0f)), ColRgba(0, 0, 0, 210), s);
+        draw->AddText(ImVec2(tx, y), col, s);
+        ImGui::PopFont();
+    };
+
+    // 2. Top Spread Header: Bloodborne wordmark + "The Hunt Begins" + active Co-op World + curled rule
+    const float logo_y = l.book_p0.y + l.S(48.0f);
+    float title_y = logo_y + l.S(12.0f);
+    if (draw_logo) {
+        const float lw = l.S(460.0f);
+        const float lh = lw * 0.23f; // native Bloodborne wordmark aspect ratio
+        if (draw_logo(draw, ImVec2(mid - lw * 0.5f, logo_y), ImVec2(mid + lw * 0.5f, logo_y + lh), 0.90f * fade)) {
+            title_y = logo_y + lh + l.S(12.0f);
+        }
+    }
+
+    draw_centered(T("The Hunt Begins", "Охота начинается"), 34.0f, mid, title_y, ColGold(1.0f));
+
+    const int count = std::clamp(load.count, 1, static_cast<int>(BBCOOP_LOBBY_TEAM));
+    const bbcoop_lobby_world* active_world =
+        (lobby.world >= 0 && lobby.world < lobby.world_count) ? &lobby.worlds[lobby.world] : nullptr;
+    char sub_line[160];
+    if (active_world && active_world->name[0] != '\0') {
+        std::snprintf(sub_line, sizeof(sub_line), "%s  ·  %d %s", active_world->name, count,
+                      count == 1 ? T("Hunter", "охотник") : T("Hunters", "охотников"));
+    } else {
+        std::snprintf(sub_line, sizeof(sub_line), "%s  ·  %d %s",
+                      T("Shared Hunt", "Совместная охота"), count,
+                      count == 1 ? T("Hunter", "охотник") : T("Hunters", "охотников"));
+    }
+    const float sub_y = title_y + l.S(44.0f);
+    draw_centered(sub_line, 18.0f, mid, sub_y, ColPlain(0.86f));
+
+    // Curled silver title underline + Bath Messengers matching the Multiplayer Grimoire
+    const float rule_y = sub_y + l.S(36.0f);
+    DrawMessengers(draw, count, l.inner_x1 - l.S(10.0f), rule_y - l.S(48.0f), l.S(46.0f), 0.94f);
+    DrawTitleUnderline(draw, l.inner_x0, l.inner_x1 - l.S(6.0f), rule_y, sc, 0.92f);
+
+    // 3. Center Showcase: 1..5 Native Grimoire Hunter Sync Cards across the book spread
+    const float inner_w = l.inner_x1 - l.inner_x0;
+    const float gap = l.S(count >= 5 ? 18.0f : 26.0f);
+    const float max_card_w = l.S(276.0f);
+    const float card_w = std::min(max_card_w, (inner_w - gap * float(count - 1)) / float(count));
+    const float cards_top = rule_y + l.S(34.0f);
+    const float footer_top = l.book_p1.y - l.S(126.0f);
+    const float card_h = std::clamp(footer_top - cards_top - l.S(28.0f), l.S(310.0f), l.S(410.0f));
+    const float y0 = cards_top + ((footer_top - cards_top - l.S(20.0f)) - card_h) * 0.5f;
+    const float total_cards_w = card_w * float(count) + gap * float(count - 1);
+    const float x_start = mid - total_cards_w * 0.5f;
+
+    const auto stage_text = [](int stage) -> const char* {
+        switch (stage) {
+        case BBCOOP_LOAD_READY:   return T("Ready", "Готов");
+        case BBCOOP_LOAD_JOINING: return T("Joining the hunt", "Присоединяется");
+        case BBCOOP_LOAD_LOADING: return T("Loading world", "Загрузка мира");
+        default:                  return T("Waiting", "Ожидание");
+        }
+    };
+
+    const float pulse = 0.5f + 0.5f * std::sin(float(ImGui::GetTime()) * 3.2f);
+    for (int i = 0; i < load.count && i < BBCOOP_LOBBY_TEAM; ++i) {
+        const bbcoop_team_load_row& row = load.rows[i];
+        const float x0 = x_start + float(i) * (card_w + gap);
+        const float x1 = x0 + card_w;
+        const float y1 = y0 + card_h;
+        const float cx = (x0 + x1) * 0.5f;
+        const bool ready = (row.stage == BBCOOP_LOAD_READY);
+        const bool is_host = (i == 0);
+        const bool is_self = (row.self != 0);
+
+        // Native dark parchment card + GothicCard 9-slice frame
+        draw->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1),
+                            ready ? ColRgba(26, 23, 18, 224) : ColRgba(17, 17, 20, 218));
+        if (!DrawNineSlice(draw, Piece::GothicCard, ImVec2(x0, y0), ImVec2(x1, y1), 24.0f, l.S(22.0f),
+                           ready ? 0.96f : 0.84f)) {
+            draw->AddRect(ImVec2(x0, y0), ImVec2(x1, y1),
+                          ready ? ColGold(0.75f) : ColRgba(140, 134, 120, 140), 0.0f, 0, 1.0f);
+        }
+        if (ready || is_self) {
+            draw->AddRect(ImVec2(x0 + 1.0f, y0 + 1.0f), ImVec2(x1 - 1.0f, y1 - 1.0f),
+                          ready ? ColGold(0.72f) : ColRgba(208, 182, 126, 110), 0.0f, 0, l.S(1.4f));
+        }
+        if (ready) {
+            // Warm golden flare along the top crest of ready hunter cards
+            DrawPiece(draw, Piece::GoldFlare, ImVec2(x0 + l.S(10.0f), y0 - l.S(6.0f)),
+                      ImVec2(x1 - l.S(10.0f), y0 + l.S(28.0f)), 0.78f);
+        }
+
+        // Top-right corner Ready lamp icon (native common.tpf.dcx)
+        if (ready) {
+            const float bs = l.S(30.0f);
+            DrawPiece(draw, Piece::AmberGlow, ImVec2(x1 - bs - l.S(14.0f), y0 + l.S(10.0f)),
+                      ImVec2(x1 - l.S(6.0f), y0 + bs + l.S(18.0f)), 0.65f);
+            DrawPiece(draw, Piece::IconLampLit, ImVec2(x1 - bs - l.S(10.0f), y0 + l.S(14.0f)),
+                      ImVec2(x1 - l.S(10.0f), y0 + bs + l.S(14.0f)), 0.96f);
+        }
+
+        // Role badge at top-left ("HOST" / "YOU")
+        if (is_host || is_self) {
+            const char* tag = is_host ? T("HOST", "ХОСТ") : T("YOU", "ВЫ");
+            ImGui::PushFont(font, 13.0f * fr);
+            draw->AddText(ImVec2(x0 + l.S(16.0f), y0 + l.S(14.0f)),
+                          is_host ? ColGold(0.92f) : ColPlain(0.76f), tag);
+            ImGui::PopFont();
+        }
+
+        // Medallion slot + Caryll Rune (or native Bell icon fallback)
+        const float med = l.S(104.0f);
+        const float my = y0 + l.S(44.0f);
+        if (ready) {
+            const float gpad = l.S(18.0f);
+            DrawPiece(draw, Piece::AmberGlow, ImVec2(cx - med * 0.5f - gpad, my - gpad),
+                      ImVec2(cx + med * 0.5f + gpad, my + med + gpad), 0.50f + 0.15f * pulse);
+        }
+        DrawNineSlice(draw, ready ? Piece::SlotSel : Piece::SlotBg,
+                      ImVec2(cx - med * 0.5f, my), ImVec2(cx + med * 0.5f, my + med), 18.0f, l.S(16.0f),
+                      ready ? 0.98f : 0.88f);
+        const float icon_s = med * 0.64f;
+        const ImVec2 ip0(cx - icon_s * 0.5f, my + (med - icon_s) * 0.5f);
+        const ImVec2 ip1(cx + icon_s * 0.5f, my + (med + icon_s) * 0.5f);
+        const float icon_alpha = (row.stage == BBCOOP_LOAD_WAITING) ? 0.45f : 0.96f;
+        if (!draw_rune || !draw_rune(draw, i, ip0, ip1, icon_alpha * fade)) {
+            DrawPiece(draw, is_host ? Piece::IconBeckoning : Piece::IconResonant, ip0, ip1, icon_alpha);
+        }
+
+        // Hunter Name
+        ImGui::PushFont(font, 25.0f * fr);
+        const std::string fit_name = FitText(row.name[0] ? row.name : T("Hunter", "Охотник"), card_w - l.S(28.0f));
+        ImGui::PopFont();
+        draw_centered(fit_name.c_str(), 25.0f, cx, my + med + l.S(18.0f),
+                      ready ? ColBright(1.0f) : ColPlain(0.95f));
+
+        // Stage subtitle
+        const ImU32 st_col = ready                             ? ColReady(1.0f)
+                             : row.stage == BBCOOP_LOAD_WAITING ? ColDim(0.88f)
+                                                                : ColGold(0.94f);
+        draw_centered(stage_text(row.stage), 18.5f, cx, my + med + l.S(54.0f), st_col);
+
+        // Native Bloodborne HP Gauge progress bar + crisp percentage
+        const float bar_w = card_w - l.S(48.0f);
+        const float bar_h = l.S(16.0f);
+        const float bx = cx - bar_w * 0.5f;
+        const float by = y1 - l.S(76.0f);
+        const int pct = std::clamp(row.percent, 0, 100);
+        const float fill = float(pct) / 100.0f;
+        if (!draw_hp_bar || !draw_hp_bar(draw, ImVec2(bx, by), bar_w, bar_h, fill, fade)) {
+            draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bar_w, by + bar_h), ColRgba(28, 22, 18, 235));
+            draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bar_w * fill, by + bar_h),
+                                ready ? ColRgba(168, 46, 36, 255) : ColGold(0.92f));
+            draw->AddRect(ImVec2(bx, by), ImVec2(bx + bar_w, by + bar_h), ColRgba(130, 118, 96, 170));
+        }
+
+        char pbuf[16];
+        std::snprintf(pbuf, sizeof(pbuf), "%d%%", pct);
+        draw_centered(pbuf, 18.5f, cx, by + bar_h + l.S(10.0f), ready ? ColGold(0.96f) : ColPlain(0.84f));
+
+        // Filigree micro-divider near bottom of card
+        DrawDivider(draw, x0 + l.S(26.0f), x1 - l.S(26.0f), y1 - l.S(20.0f), l.S(12.0f), 0.52f);
+    }
+
+    // 4. Bottom Spread Footer: filigree divider + synchronization message
+    const float div_w = std::min(l.S(640.0f), inner_w * 0.60f);
+    DrawDivider(draw, mid - div_w * 0.5f, mid + div_w * 0.5f, footer_top + l.S(8.0f), l.S(18.0f), 0.78f);
+
+    const char* wait_msg = T("The hunt opens for everyone once all hunters are ready",
+                             "Охота откроется для всех одновременно, когда все охотники будут готовы");
+    draw_centered(wait_msg, 19.5f, mid, footer_top + l.S(42.0f), ColPlain(0.76f + 0.16f * pulse));
+
+    BbGrimoireArt::SetMasterAlpha(1.0f);
 }
 
 } // namespace BbGrimoireLobby

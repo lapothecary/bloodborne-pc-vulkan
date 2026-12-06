@@ -29,6 +29,8 @@ std::atomic<int> g_applied_mode{-1};
 std::atomic<u64> g_sleep_sema_value{0};
 std::atomic<u64> g_pending_sleep_val{0};
 std::atomic<u64> g_pending_poll_ns{0};
+std::atomic<u64> g_cooldown_until_ns{0};
+std::atomic<u32> g_consecutive_timeouts{0};
 std::atomic<u32> g_sleep_timeouts{0};
 std::atomic<u64> g_next_sim_id{0};
 std::atomic<u64> g_active_sim_id{0};
@@ -155,6 +157,8 @@ void Init(const Instance& instance) {
     g_sleep_sema_value.store(0, std::memory_order_relaxed);
     g_pending_sleep_val.store(0, std::memory_order_relaxed);
     g_pending_poll_ns.store(0, std::memory_order_relaxed);
+    g_cooldown_until_ns.store(0, std::memory_order_relaxed);
+    g_consecutive_timeouts.store(0, std::memory_order_relaxed);
     g_sleep_timeouts.store(0, std::memory_order_relaxed);
     g_next_sim_id.store(0, std::memory_order_relaxed);
     g_active_sim_id.store(0, std::memory_order_relaxed);
@@ -227,6 +231,8 @@ void Shutdown() {
     g_applied_mode.store(-1, std::memory_order_release);
     g_pending_sleep_val.store(0, std::memory_order_relaxed);
     g_pending_poll_ns.store(0, std::memory_order_relaxed);
+    g_cooldown_until_ns.store(0, std::memory_order_relaxed);
+    g_consecutive_timeouts.store(0, std::memory_order_relaxed);
     g_sleep_timeouts.store(0, std::memory_order_relaxed);
     BbStats::reflex_pc_latency_us.store(0, std::memory_order_relaxed);
 }
@@ -235,6 +241,10 @@ void AttachSwapchain(vk::SwapchainKHR swapchain) {
     std::unique_lock lock{g_swapchain_mutex};
     g_swapchain = swapchain;
     g_applied_mode.store(-1, std::memory_order_relaxed);
+    g_pending_sleep_val.store(0, std::memory_order_release);
+    g_pending_poll_ns.store(0, std::memory_order_relaxed);
+    g_cooldown_until_ns.store(0, std::memory_order_relaxed);
+    g_consecutive_timeouts.store(0, std::memory_order_relaxed);
     const int backend = g_backend.load(std::memory_order_acquire);
     if (backend != BbSettings::LowLatencyBackendNone && g_swapchain) {
         const int want = EffectiveMode(
@@ -246,6 +256,9 @@ void AttachSwapchain(vk::SwapchainKHR swapchain) {
 void DetachSwapchain() {
     std::unique_lock lock{g_swapchain_mutex};
     g_swapchain = vk::SwapchainKHR{};
+    g_pending_sleep_val.store(0, std::memory_order_release);
+    g_cooldown_until_ns.store(0, std::memory_order_relaxed);
+    g_consecutive_timeouts.store(0, std::memory_order_relaxed);
 }
 
 void SyncModeIfChanged() {
@@ -280,21 +293,29 @@ bool Sleep(bool loading_burst) {
     if (loading_burst || backend == BbSettings::LowLatencyBackendNone) {
         return false;
     }
-    const int mode =
-        EffectiveMode(backend, BbSettings::Get().low_latency.load(std::memory_order_relaxed));
+    const int raw_mode = BbSettings::Get().low_latency.load(std::memory_order_relaxed);
+    const int mode = EffectiveMode(backend, raw_mode);
     if (mode == BbSettings::LowLatencyOff) {
         return false;
     }
 
 #ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
     if (backend == BbSettings::LowLatencyBackendNvReflex) {
+        // When Reflex was only auto-enabled for DLSS Frame Generation (user left Low Latency
+        // Off) and DLSS-G is currently paused (menus / title screen), skip vkLatencySleepNV so
+        // DXGI layered swapchain + Reflex never stalls menu presents while no FG frames run.
+        if (raw_mode == BbSettings::LowLatencyOff &&
+            !BbStats::fg_active.load(std::memory_order_relaxed)) {
+            return false;
+        }
+
         // Per VK_NV_low_latency2 spec, never call vkLatencySleepNV again until the previous
-        // signalSemaphore value has actually been reached. On NVIDIA Linux Wayland + Mailbox
-        // under compositor/capture contention, a missed signal previously caused repeated 100 ms
-        // vkWaitSemaphores timeouts (~10 FPS freezes). Poll non-blockingly until caught up.
+        // signalSemaphore value has actually been reached. Also honor exponential backoff
+        // cooldown (0.5 s -> 2 s -> 5 s) on consecutive timeouts so a wedged Windows DXGI /
+        // Wayland Reflex cadence never causes rhythmic 130 ms stalls every 250 ms.
+        const u64 now_ns = NowNs();
         if (const u64 pending_val = g_pending_sleep_val.load(std::memory_order_acquire);
             pending_val != 0) [[unlikely]] {
-            const u64 now_ns = NowNs();
             if (now_ns < g_pending_poll_ns.load(std::memory_order_relaxed)) {
                 return false;
             }
@@ -308,6 +329,9 @@ bool Sleep(bool loading_burst) {
                 return false;
             }
             g_pending_sleep_val.store(0, std::memory_order_release);
+        }
+        if (now_ns < g_cooldown_until_ns.load(std::memory_order_relaxed)) [[unlikely]] {
+            return false;
         }
 
         vk::Device dev{};
@@ -344,16 +368,23 @@ bool Sleep(bool loading_burst) {
             BbStats::low_latency_sleep_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
         }
         if (wait_res == vk::Result::eTimeout) [[unlikely]] {
+            const u32 streak = g_consecutive_timeouts.fetch_add(1, std::memory_order_relaxed) + 1u;
+            const u64 backoff_ns =
+                (streak <= 1u) ? 500'000'000ull : ((streak == 2u) ? 2'000'000'000ull : 5'000'000'000ull);
             g_pending_sleep_val.store(wait_val, std::memory_order_release);
             g_pending_poll_ns.store(t1 + 250'000'000ull, std::memory_order_relaxed);
+            g_cooldown_until_ns.store(t1 + backoff_ns, std::memory_order_relaxed);
             const u32 cnt = g_sleep_timeouts.fetch_add(1, std::memory_order_relaxed) + 1u;
-            if (cnt <= 5u || (cnt & 31u) == 0u) {
+            if (cnt <= 3u || (cnt & 31u) == 0u) {
                 std::printf(
-                    "[LowLatency] vkLatencySleepNV wait timed out after 20 ms (val=%llu, count=%u) "
-                    "— pausing Reflex sleep until semaphore signals\n",
-                    static_cast<unsigned long long>(wait_val), cnt);
+                    "[LowLatency] vkLatencySleepNV wait timed out after 20 ms (val=%llu, count=%u, "
+                    "backoff=%.1fs) — pausing Reflex sleep until swapchain recovers\n",
+                    static_cast<unsigned long long>(wait_val), cnt, double(backoff_ns) / 1e9);
                 std::fflush(stdout);
             }
+        } else if (wait_res == vk::Result::eSuccess) {
+            g_consecutive_timeouts.store(0, std::memory_order_relaxed);
+            g_cooldown_until_ns.store(0, std::memory_order_relaxed);
         }
         return true;
     }

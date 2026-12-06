@@ -247,6 +247,8 @@ std::string ActivityJson(const Core::Bloodborne::PartyPanel& panel, const bbcoop
         state = "In a team";
         if (lobby.join == BBCOOP_JOIN_OPEN) {
             state += " - open to all";
+        } else if (lobby.join == BBCOOP_JOIN_FRIENDS) {
+            state += " - friends can join";
         } else if (lobby.join == BBCOOP_JOIN_ASK) {
             state += " - ask to join";
         }

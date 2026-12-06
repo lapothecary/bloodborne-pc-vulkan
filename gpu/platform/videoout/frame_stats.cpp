@@ -16,6 +16,15 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "bbport_heap_sites.h"
 #include "bbport_toggles.h"
@@ -172,6 +181,7 @@ static bool IsVerboseStats() {
 
 static void PrintMemory() {
     u64 vram_kib = 0, gtt_kib = 0;
+#ifndef _WIN32
     if (IsVerboseStats()) {
         std::vector<u64> clients;
         if (DIR* dir = opendir("/proc/self/fdinfo")) {
@@ -202,6 +212,47 @@ static void PrintMemory() {
             closedir(dir);
         }
     }
+#endif
+    if (vram_kib == 0 && gtt_kib == 0) {
+        u64 vram_bytes = 0, gtt_bytes = 0;
+        Vulkan::VmaProcessMemoryUsage(vram_bytes, gtt_bytes);
+        vram_kib = vram_bytes >> 10;
+        gtt_kib = gtt_bytes >> 10;
+    }
+    u64 rss = 0;
+#ifdef _WIN32
+    struct ProcMemCounters {
+        DWORD cb;
+        DWORD PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+    };
+    using FnGetProcMem = BOOL(__stdcall*)(HANDLE, ProcMemCounters*, DWORD);
+    static FnGetProcMem fn_get_mem = []() -> FnGetProcMem {
+        if (HMODULE k32 = GetModuleHandleA("kernel32.dll")) {
+            if (auto f = reinterpret_cast<FnGetProcMem>(GetProcAddress(k32, "K32GetProcessMemoryInfo"))) {
+                return f;
+            }
+        }
+        if (HMODULE ps = LoadLibraryA("psapi.dll")) {
+            return reinterpret_cast<FnGetProcMem>(GetProcAddress(ps, "GetProcessMemoryInfo"));
+        }
+        return nullptr;
+    }();
+    if (fn_get_mem) {
+        ProcMemCounters pmc{};
+        pmc.cb = sizeof(pmc);
+        if (fn_get_mem(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            rss = u64(pmc.WorkingSetSize);
+        }
+    }
+#else
     unsigned long long size_pages = 0, rss_pages = 0;
     if (FILE* statm = std::fopen("/proc/self/statm", "r")) {
         if (std::fscanf(statm, "%llu %llu", &size_pages, &rss_pages) != 2) {
@@ -209,7 +260,8 @@ static void PrintMemory() {
         }
         std::fclose(statm);
     }
-    const u64 rss = u64(rss_pages) * u64(sysconf(_SC_PAGESIZE));
+    rss = u64(rss_pages) * u64(sysconf(_SC_PAGESIZE));
+#endif
     const u64 device = BbStats::device_alloc_bytes.load() - BbStats::device_free_bytes.load();
     u64 vma_blocks = 0, vma_used = 0;
     Vulkan::VmaDeviceUsage(vma_blocks, vma_used);

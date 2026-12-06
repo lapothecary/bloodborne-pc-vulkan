@@ -5,15 +5,24 @@
 
 #include "../../bbcoop_api.h"
 
+struct ImDrawList;
 struct ImFont;
+struct ImVec2;
 
 namespace BbGrimoireLobby {
+
+using DrawHpBarFn = bool (*)(ImDrawList* draw, ImVec2 b0, float width, float height, float fill, float alpha);
+using DrawLogoFn = bool (*)(ImDrawList* draw, ImVec2 p0, ImVec2 p1, float alpha);
+using DrawRuneFn = bool (*)(ImDrawList* draw, int index, ImVec2 p0, ImVec2 p1, float alpha);
 
 /// Called when the Multiplayer / Team screen opens (starts smooth slide-up + fade-in animation).
 void OnOpen();
 
 /// Called when the Multiplayer / Team screen closes (starts non-interactive slide-up + fade-out).
 void OnClose();
+
+/// Called when the pre-hunt synchronized loading screen ("The Hunt Begins") opens.
+void OnHuntSyncOpen();
 
 /// Thread-safe request to close the Multiplayer screen: arms the closing animation state *before*
 /// notifying libbbcoop so NativeMultiplayerStep waits for the fade-out to complete before sliding
@@ -39,5 +48,11 @@ void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float base_scale, bool i
 
 /// Draws the non-interactive fading/gliding Open Grimoire while closing (returns when done).
 void DrawClosing(ImFont* menu_font, float base_scale);
+
+/// Draws the synchronized pre-hunt loading screen ("The Hunt Begins") in the native Open Grimoire
+/// style (same common.tpf.dcx Open Grimoire Book spread, Gothic cards, Caryll runes, Bath
+/// Messengers, curled silver rule, and Bloodborne's native HP gauge progress bars).
+void DrawHuntSyncScreen(const bbcoop_team_load& load, const bbcoop_lobby& lobby, ImFont* menu_font,
+                        DrawHpBarFn draw_hp_bar, DrawLogoFn draw_logo, DrawRuneFn draw_rune);
 
 } // namespace BbGrimoireLobby

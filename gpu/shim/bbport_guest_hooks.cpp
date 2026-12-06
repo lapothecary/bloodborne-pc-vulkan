@@ -3155,11 +3155,48 @@ void Install(RangeCallback on_gpu_range_allocated) {
                 }
             }
         }
+        // Expand Bloodborne's retail Profile-1 MAIN heap (Heap#4097) from 524 MiB to 768 MiB (+244 MiB)
+        // in the static heap-size table (`0x4736d40 + 1*128 + 0*8 = 0x4736dc0`).
+        // Stock Profile 1 uses 4589.1 MiB out of the retail 5056 MiB direct-memory pool, leaving
+        // 466.9 MiB unused; +244 MiB stays 222 MiB below 5056 MiB while preventing MAIN OOM /
+        // fragmentation crashes (e.g. `c5000.anibnd` / `eboot.bin+0x518c6d` in Cathedral Ward co-op).
+        // DevKit Profile 0 uses 984 MiB for the same heap.
+        std::uint64_t main_heap_mb_applied = 0;
+        {
+            constexpr u64 MainHeapProfile1Vma = 0x4736dc0ull;
+            constexpr u64 StockMainHeapBytes  = 524ull << 20; // 0x20c00000
+            u64 target_mb = 768ull;
+            if (const char* env = std::getenv("BB_MAIN_HEAP_MB"); env && *env) {
+                char* endp = nullptr;
+                const unsigned long long parsed = std::strtoull(env, &endp, 10);
+                if (endp != env) {
+                    target_mb = (parsed == 0ull) ? 524ull : std::clamp<u64>(u64(parsed), 524ull, 960ull);
+                }
+            }
+            target_mb &= ~1ull; // 2 MiB alignment
+            const u64 slot_addr = ImageBase + MainHeapProfile1Vma;
+            if (target_mb > 524ull &&
+                *reinterpret_cast<const u64*>(slot_addr) == StockMainHeapBytes) {
+                const long page_size = sysconf(_SC_PAGESIZE);
+                void* page = reinterpret_cast<void*>(slot_addr & ~u64(page_size - 1));
+                const std::size_t span = (slot_addr + sizeof(u64)) - reinterpret_cast<u64>(page);
+                if (mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                    *reinterpret_cast<u64*>(slot_addr) = target_mb << 20;
+                    mprotect(page, span, Core::GuestCodeProtection());
+                    main_heap_mb_applied = target_mb;
+                }
+            }
+        }
         if (stub_page) {
             mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
         }
-        std::printf("Engine fixes: high frame rate play time %s, hit collector cap %s, save character id guard %s\n",
+        std::printf("Engine fixes: high frame rate play time %s, hit collector cap %s, save character id guard %s",
                     play_ok ? "on" : "off", hits_ok ? "on (fast native stub)" : "off", chara_ok ? "on" : "off");
+        if (main_heap_mb_applied > 524ull) {
+            std::printf(", MAIN heap 524 -> %llu MiB",
+                        static_cast<unsigned long long>(main_heap_mb_applied));
+        }
+        std::printf("\n");
     }
     BbHeapSites::Install();
     if (!gx_direct_vk::EnabledV5Sub(gx_direct_vk::kV5Sub_AsyncFramePipeline)) {

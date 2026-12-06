@@ -464,8 +464,13 @@ enum { BBCOOP_TEAM_CREATE = 1, BBCOOP_TEAM_INVITE = 2, BBCOOP_TEAM_ACCEPT = 3,
        /* Kaniel 2026-11-05: the leader sets the team's rules on the team screen; `id` is
         * "rot,travel,vote,scale,tempo,hp,damage,poise" (ScreenRulesText), and ",1" after
         * them with friendly fire. */
-       BBCOOP_TEAM_RULES = 16 };
-enum { BBCOOP_JOIN_INVITE_ONLY = 0, BBCOOP_JOIN_ASK = 1, BBCOOP_JOIN_OPEN = 2 };
+       BBCOOP_TEAM_RULES = 16,
+       /* Local client actions for Title-Screen Multiplayer direct launch. */
+       BBCOOP_TEAM_TITLE_READY = 100,
+       BBCOOP_TEAM_TITLE_UNREADY = 101,
+       BBCOOP_TEAM_TITLE_LAUNCH = 102 };
+enum { BBCOOP_JOIN_INVITE_ONLY = 0, BBCOOP_JOIN_ASK = 1, BBCOOP_JOIN_OPEN = 2,
+       BBCOOP_JOIN_FRIENDS = 3 };
 
 /* Amanises 2026-10-25, Discord parties: friends who pressed Ask to Join on this player's Discord
  * status (`name`, `id` their Discord user), at most `most`; the answer sends them Discord's

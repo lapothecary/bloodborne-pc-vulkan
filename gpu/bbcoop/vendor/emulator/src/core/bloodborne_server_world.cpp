@@ -100,6 +100,11 @@ std::once_flag thread_started;
 constexpr bool team_switch = server_world_switch;
 std::mutex team_mutex;
 TeamGate team_gate;
+enum class TitleLaunchIntent { None, Solo, Start, Join };
+TitleLaunchIntent title_launch_intent = TitleLaunchIntent::None;
+u32 title_launch_slot = 0;
+s64 title_launch_at_ms = 0;
+constexpr s64 TitleLaunchHoldTimeoutMs = 5000;
 std::string team_party;   // the team's party key once its Start let this game's load go
 std::string lobby_member; // this player in the lobby (its board name), once known
 std::string lobby_name;   // its character's name (phase 11), "" before one is known
@@ -1668,8 +1673,23 @@ TitleHoldAction HoldTitleLoadForTeam(u32 slot, bool fresh) {
     {
         std::scoped_lock lock{team_mutex};
         me = lobby_member;
+        const s64 now_ms = SteadyMilliseconds();
         const bool first = !team_gate.Holding();
-        decision = team_gate.Tick(me, slot, SteadyMilliseconds());
+        if (first) {
+            // Skip the redundant second pre-hunt screen when:
+            // (a) the player launched Solo directly from Title-Screen Multiplayer, or
+            // (b) the player clicked Continue / Load Game / New Game while NOT in any team.
+            const auto& lobby = team_gate.Lobby();
+            const bool solo_direct =
+                title_launch_intent == TitleLaunchIntent::Solo ||
+                (title_launch_intent == TitleLaunchIntent::None &&
+                 (!lobby || !lobby->has_team()));
+            if (solo_direct) {
+                team_gate.Reset();
+                (void)team_gate.Choose(TeamGate::Choice::Alone, me);
+            }
+        }
+        decision = team_gate.Tick(me, slot, now_ms);
         if (first) {
             ForgetStoryRemovals();
             title_fresh = fresh;
@@ -1679,16 +1699,24 @@ TitleHoldAction HoldTitleLoadForTeam(u32 slot, bool fresh) {
             // stale name in the world's hunters list either).
             lobby_name = fresh ? std::string{} : ReadCharacterName(static_cast<int>(slot));
             lobby_name_read_ms = 0;
-            title_load_ms = SteadyMilliseconds();
+            title_load_ms = now_ms;
             lobby_hello_due = true;
             LOG_INFO(Debug,
-                     "Co-op team lobby: the title loads slot {}{}: the team screen decides "
+                     "Co-op team lobby: the title loads slot {}{}: {} "
                      "({}; its team world {})",
                      slot, fresh ? " (a new character)" : "",
+                     decision.step == TeamGate::Step::Load ? "proceeding directly"
+                                                           : "the team screen decides",
                      !team_gate.Lobby()              ? "no word from the lobby yet"
                      : team_gate.Lobby()->has_team() ? "in a team"
                                                      : "not in a team",
                      team_world_hint.empty() ? "none" : team_world_hint);
+        }
+        // Expire pending direct-launch suppression if the server failed to answer in time so the
+        // user sees the Multiplayer screen + notice instead of a silent wait.
+        if (title_launch_intent != TitleLaunchIntent::None &&
+            now_ms - title_launch_at_ms > TitleLaunchHoldTimeoutMs) {
+            title_launch_intent = TitleLaunchIntent::None;
         }
         // Kaniel 2026-10-16: the leader's screen starts on this save's own world (a new one for
         // a new character); the leader may pick another. Kaniel 2026-10-17: so does the screen of
@@ -1719,6 +1747,7 @@ TitleHoldAction HoldTitleLoadForTeam(u32 slot, bool fresh) {
         if (decision.step == TeamGate::Step::Cancel) {
             team_gate.Reset();
             team_world_default_sent = false;
+            title_launch_intent = TitleLaunchIntent::None;
             lobby_hello_due = true;
             LOG_INFO(Debug, "Co-op team lobby: pre-hunt load cancelled; returning to Title Menu");
             return TitleHoldAction::Cancel;
@@ -1765,6 +1794,7 @@ TitleHoldAction HoldTitleLoadForTeam(u32 slot, bool fresh) {
         }
         lobby_playing = true;
         lobby_hello_due = true;
+        title_launch_intent = TitleLaunchIntent::None;
         // A save alone after a team's plays no team's world.
         if (!decision.start) {
             team_party.clear();
@@ -2018,7 +2048,94 @@ bool TeamScreenUp() {
         return true;
     }
     std::scoped_lock lock{team_mutex};
+    if (title_launch_intent != TitleLaunchIntent::None &&
+        SteadyMilliseconds() - title_launch_at_ms <= TitleLaunchHoldTimeoutMs) {
+        return false;
+    }
     return team_gate.Holding() && !lobby_playing;
+}
+
+void TeamTitleAction(int action, const std::string& payload) {
+    if (!team_switch) {
+        return;
+    }
+    std::scoped_lock lock{team_mutex};
+    const s64 now_ms = SteadyMilliseconds();
+    // Parse "<slot>|<name>" or "<slot>:<mode>|<name>"
+    const size_t pipe = payload.find('|');
+    const std::string head = pipe == std::string::npos ? payload : payload.substr(0, pipe);
+    const std::string char_name = pipe == std::string::npos ? std::string{} : payload.substr(pipe + 1);
+    const size_t colon = head.find(':');
+    const std::string slot_str = colon == std::string::npos ? head : head.substr(0, colon);
+    const std::string mode_str = colon == std::string::npos ? std::string{} : head.substr(colon + 1);
+    u32 slot = 0;
+    if (!slot_str.empty()) {
+        const int parsed = std::atoi(slot_str.c_str());
+        if (parsed >= 0 && parsed < 10) {
+            slot = static_cast<u32>(parsed);
+        }
+    }
+    if (!char_name.empty()) {
+        lobby_name = char_name;
+    }
+    if (action == 100) { // BBCOOP_TEAM_TITLE_READY
+        bbcoop::Envelope env;
+        env.mutable_team_request()->set_action(bbcoop::TeamRequest::READY);
+        env.mutable_team_request()->set_slot(slot);
+        if (!lobby_name.empty()) {
+            env.mutable_team_request()->set_character(lobby_name);
+        }
+        lobby_outbox.push_back(std::move(env));
+        LOG_INFO(Debug, "Co-op team lobby: title screen marks slot {} ({}) ready", slot, lobby_name);
+        return;
+    }
+    if (action == 101) { // BBCOOP_TEAM_TITLE_UNREADY
+        bbcoop::Envelope env;
+        env.mutable_team_request()->set_action(bbcoop::TeamRequest::UNREADY);
+        lobby_outbox.push_back(std::move(env));
+        LOG_INFO(Debug, "Co-op team lobby: title screen clears ready state");
+        return;
+    }
+    if (action == 102) { // BBCOOP_TEAM_TITLE_LAUNCH
+        if (mode_str == "solo") {
+            team_gate.Reset();
+            title_launch_intent = TitleLaunchIntent::Solo;
+            title_launch_slot = slot;
+            title_launch_at_ms = now_ms;
+            LOG_INFO(Debug, "Co-op team lobby: direct title solo launch for slot {} ({})", slot, lobby_name);
+            return;
+        }
+        const auto& lobby = team_gate.Lobby();
+        if (team_gate.Start() && (!lobby || !lobby->has_team() ||
+                                  team_gate.Start()->team() != lobby->team().id())) {
+            team_gate.DropStart();
+        }
+        title_launch_slot = slot;
+        title_launch_at_ms = now_ms;
+        title_launch_intent =
+            (mode_str == "start") ? TitleLaunchIntent::Start : TitleLaunchIntent::Join;
+
+        // Send READY with chosen slot + character name (keep whichever World is selected in UI,
+        // including explicit "A New World", without overriding it).
+        {
+            bbcoop::Envelope renv;
+            renv.mutable_team_request()->set_action(bbcoop::TeamRequest::READY);
+            renv.mutable_team_request()->set_slot(slot);
+            if (!lobby_name.empty()) {
+                renv.mutable_team_request()->set_character(lobby_name);
+            }
+            lobby_outbox.push_back(std::move(renv));
+        }
+        // Leader starting the team also sends START immediately.
+        if (mode_str == "start" && lobby && lobby->has_team() &&
+            lobby->team().leader() == lobby_member) {
+            bbcoop::Envelope senv;
+            senv.mutable_team_request()->set_action(bbcoop::TeamRequest::START);
+            lobby_outbox.push_back(std::move(senv));
+        }
+        LOG_INFO(Debug, "Co-op team lobby: direct title {} launch for slot {} ({})", mode_str, slot,
+                 lobby_name);
+    }
 }
 
 void TeamMenu(bool open, bool from_page) {
@@ -2420,6 +2537,7 @@ void TeamBackAtTitle() {
     left_team_in_play = false;
     leave_home.reset();
     team_world_default_sent = false;
+    title_launch_intent = TitleLaunchIntent::None;
     team_load_covers.store(false, std::memory_order_relaxed);
     team_menu_open.store(false, std::memory_order_relaxed);
     {
@@ -3864,7 +3982,7 @@ void InvasionRequest(bool cancel) {
 }
 
 void KeepTeamChoice(bbcoop::TeamRequest::Action action, u32 value) {
-    if (action == bbcoop::TeamRequest::OPEN && value <= 2) {
+    if (action == bbcoop::TeamRequest::OPEN && value <= 3) {
         StoreTeamChoice([value](TeamChoices& choices) { choices.join = value; });
     } else if (action == bbcoop::TeamRequest::INVADERS) {
         StoreTeamChoice([value](TeamChoices& choices) { choices.invaders = value != 0; });

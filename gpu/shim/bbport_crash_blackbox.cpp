@@ -594,10 +594,14 @@ struct DiscoveredHeap {
     std::uint64_t arena_end = 0;
     std::uint64_t first_chunk = 0;
     std::uint64_t end_sentinel = 0;
+    std::uint64_t total_bytes = 0;
     std::uint64_t used_bytes = 0;
+    std::uint64_t free_bytes = 0;
+    std::uint64_t max_free_block_bytes = 0;
     std::uint64_t alloc_count = 0;
     std::uint32_t heap_id = 0;
     bool is_regular_heap = false;
+    bool is_dynamic_heap = false;
     char name[48]{};
 };
 
@@ -653,6 +657,9 @@ std::size_t EnumerateFromSoftwareHeaps(const unsigned char* guest_img,
     if (!guest_img) return 0;
     const auto img_base = reinterpret_cast<std::uintptr_t>(guest_img);
 
+    std::uint64_t main_alloc = 0;
+    SafeReadVal(img_base + kMainAllocatorGlobalVma, &main_alloc);
+
     std::uint64_t gx_main_alloc = 0;
     SafeReadVal(img_base + kGXMainAllocatorGlobalVma, &gx_main_alloc);
 
@@ -691,7 +698,7 @@ std::size_t EnumerateFromSoftwareHeaps(const unsigned char* guest_img,
         h.arena_start = entry.arena_start;
         h.arena_end = entry.arena_end;
 
-        // Inspect DLDefaultHeapStrategy (`*(allocator + 0x08) == heap_impl`)
+        // Inspect DLDefaultHeapStrategy / DLDynamicHeapStrategy (`*(allocator + 0x08) == heap_impl`)
         std::uint64_t impl_ptr = 0;
         if (entry.allocator >= 0x10000u &&
             SafeReadVal(static_cast<std::uintptr_t>(entry.allocator + 0x08u), &impl_ptr) &&
@@ -699,12 +706,7 @@ std::size_t EnumerateFromSoftwareHeaps(const unsigned char* guest_img,
             h.heap_impl = impl_ptr;
             SafeReadVal(static_cast<std::uintptr_t>(impl_ptr + kImplHeapIdOffset), &h.heap_id);
 
-            std::uint64_t name_ptr = 0;
-            if (SafeReadVal(static_cast<std::uintptr_t>(impl_ptr + kImplHeapNamePtrOffset), &name_ptr)) {
-                ReadHeapNameSafe(static_cast<std::uintptr_t>(name_ptr), h.name, sizeof(h.name));
-            }
-
-            // Read embedded DLRegularHeap header (first 0x28 bytes before bins[64])
+            // 1. Try embedded DLRegularHeap header (first 0x28 bytes before bins[64])
             struct RegularHeadCompact {
                 std::uint64_t bitmap;
                 std::uint64_t first_chunk;
@@ -721,13 +723,75 @@ std::size_t EnumerateFromSoftwareHeaps(const unsigned char* guest_img,
                     h.reg_heap_addr = impl_ptr + kImplRegularHeapOffset;
                     h.first_chunk = reg.first_chunk;
                     h.end_sentinel = reg.end_sentinel;
+                    h.total_bytes = reg.end_sentinel - reg.first_chunk;
                     h.used_bytes = reg.used_bytes;
+                    h.free_bytes = (h.total_bytes > reg.used_bytes) ? (h.total_bytes - reg.used_bytes) : 0ULL;
                     h.alloc_count = reg.alloc_count;
+                }
+            }
+
+            // 2. Try embedded DLDynamicHeap RB-tree header (MAIN / Heap#4097 @ 0x20863f0..0x2086810)
+            if (!h.is_regular_heap) {
+                DLDynamicHeapState dyn{};
+                if (SafeReadVal(static_cast<std::uintptr_t>(impl_ptr + kImplDynamicHeapOffset), &dyn)) {
+                    const bool bounds_ok =
+                        dyn.first_chunk >= entry.arena_start &&
+                        dyn.first_chunk < entry.arena_end &&
+                        dyn.end_sentinel > dyn.first_chunk &&
+                        dyn.end_sentinel <= entry.arena_end &&
+                        dyn.small_bins_ptr >= entry.arena_start &&
+                        dyn.small_bins_ptr <= dyn.first_chunk &&
+                        dyn.total_bytes == (dyn.end_sentinel - dyn.first_chunk) &&
+                        dyn.free_bytes <= dyn.total_bytes;
+                    if (bounds_ok) {
+                        h.is_dynamic_heap = true;
+                        h.reg_heap_addr = impl_ptr + kImplDynamicHeapOffset;
+                        h.first_chunk = dyn.first_chunk;
+                        h.end_sentinel = dyn.end_sentinel;
+                        h.total_bytes = dyn.total_bytes;
+                        h.free_bytes = dyn.free_bytes;
+                        h.used_bytes = dyn.total_bytes - dyn.free_bytes;
+                        h.alloc_count = dyn.live_allocs;
+
+                        // Walk rightmost RB-tree spine (largest contiguous free block > 0x1f8 B)
+                        std::uint64_t node_addr = dyn.rb_root;
+                        for (int step = 0; step < 64 && node_addr >= dyn.first_chunk &&
+                                           node_addr < dyn.end_sentinel; ++step) {
+                            DLDynamicRbNode node{};
+                            if (!SafeReadVal(static_cast<std::uintptr_t>(node_addr), &node)) {
+                                break;
+                            }
+                            if (node.block_size <= dyn.total_bytes &&
+                                node.block_size > h.max_free_block_bytes) {
+                                h.max_free_block_bytes = node.block_size;
+                            }
+                            if (node.right == 0 || node.right == node_addr) {
+                                break;
+                            }
+                            node_addr = node.right;
+                        }
+                    }
+                }
+            }
+
+            // Read UTF-16LE / ASCII heap name from the verified class-specific offset
+            const std::size_t name_offsets[3] = {
+                h.is_dynamic_heap ? kImplDynamicHeapNamePtrOffset : kImplHeapNamePtrOffset,
+                h.is_dynamic_heap ? kImplHeapNamePtrOffset : kImplDynamicHeapNamePtrOffset,
+                kImplHeapNamePtrLegacyOffset,
+            };
+            for (const std::size_t off : name_offsets) {
+                std::uint64_t name_ptr = 0;
+                if (SafeReadVal(static_cast<std::uintptr_t>(impl_ptr + off), &name_ptr)) {
+                    ReadHeapNameSafe(static_cast<std::uintptr_t>(name_ptr), h.name, sizeof(h.name));
+                    if (h.name[0] != '\0') break;
                 }
             }
         }
         if (h.name[0] == '\0') {
-            if (gx_main_alloc != 0 && entry.allocator == gx_main_alloc) {
+            if (main_alloc != 0 && entry.allocator == main_alloc) {
+                std::snprintf(h.name, sizeof(h.name), "MAIN (Heap#%u)", h.heap_id);
+            } else if (gx_main_alloc != 0 && entry.allocator == gx_main_alloc) {
                 std::snprintf(h.name, sizeof(h.name), "GFX (g_pGXMainAllocator)");
             } else {
                 std::snprintf(h.name, sizeof(h.name), "Heap#%u", h.heap_id);
@@ -736,6 +800,11 @@ std::size_t EnumerateFromSoftwareHeaps(const unsigned char* guest_img,
                    std::strstr(h.name, "g_pGXMain") == nullptr) {
             char tagged[48];
             std::snprintf(tagged, sizeof(tagged), "%s (GFX Main)", h.name);
+            std::snprintf(h.name, sizeof(h.name), "%s", tagged);
+        } else if (main_alloc != 0 && entry.allocator == main_alloc &&
+                   std::strstr(h.name, "Heap#") == nullptr) {
+            char tagged[48];
+            std::snprintf(tagged, sizeof(tagged), "%s (Heap#%u)", h.name, h.heap_id);
             std::snprintf(h.name, sizeof(h.name), "%s", tagged);
         }
     }
@@ -1376,6 +1445,11 @@ void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
             sink.Printf("    * Indirect CALL / JMP to invalid function pointer RIP=0x%llx.\n",
                         static_cast<unsigned long long>(rip));
         }
+    } else if (sig == SIGSEGV && faddr < 0x10000u &&
+               guest_vma >= kHkPackfileLoadBegin && guest_vma < kHkPackfileLoadEnd) {
+        sink.Printf("    * Havok packfile unpacker (+0x%llx) received NULL output buffer (MAIN heap OOM / fragmentation)!\n"
+                    "    * Check MAIN heap free/max_blk in Section 3 (or raise BB_MAIN_HEAP_MB).\n",
+                    static_cast<unsigned long long>(guest_vma));
     } else if (sig == SIGSEGV && faddr < 0x10000u) {
         sink.Printf("    * Null or near-null struct pointer dereference at offset +0x%llx during %s.\n",
                     static_cast<unsigned long long>(faddr), access_kind);
@@ -1387,6 +1461,17 @@ void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
                     static_cast<unsigned long long>(faddr), fh->name);
     } else {
         sink.Printf("    * Unhandled %s at %s.\n", access_kind, rip_sym);
+    }
+    for (std::size_t i = 0; i < heap_count; ++i) {
+        const auto& h = heaps[i];
+        if (h.is_dynamic_heap && (h.free_bytes < (8ULL << 20) || h.max_free_block_bytes < (2ULL << 20))) {
+            sink.Printf("    * WARNING: Dynamic heap \"%s\" is nearly exhausted/fragmented: "
+                        "free=%.2f MiB, largest contiguous block=%.2f MiB (cap=%.1f MiB).\n",
+                        h.name,
+                        static_cast<double>(h.free_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(h.max_free_block_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(h.arena_end - h.arena_start) / (1024.0 * 1024.0));
+        }
     }
 
     // ========================================================================
@@ -1558,6 +1643,18 @@ void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
                             static_cast<unsigned long long>(h.arena_start),
                             static_cast<unsigned long long>(h.arena_end),
                             cap_mb, used_mb, static_cast<unsigned long long>(h.alloc_count));
+            } else if (h.is_dynamic_heap) {
+                const double used_mb = static_cast<double>(h.used_bytes) / (1024.0 * 1024.0);
+                const double free_mb = static_cast<double>(h.free_bytes) / (1024.0 * 1024.0);
+                const double max_mb  = static_cast<double>(h.max_free_block_bytes) / (1024.0 * 1024.0);
+                sink.Printf("    [%2zu] %-24s alloc=0x%010llx  arena=[0x%010llx..0x%010llx) "
+                            "%6.1f MiB | used=%6.2f MiB (free=%6.2f MiB, max_blk=%6.2f MiB, %llu live)\n",
+                            i, h.name,
+                            static_cast<unsigned long long>(h.allocator),
+                            static_cast<unsigned long long>(h.arena_start),
+                            static_cast<unsigned long long>(h.arena_end),
+                            cap_mb, used_mb, free_mb, max_mb,
+                            static_cast<unsigned long long>(h.alloc_count));
             } else {
                 sink.Printf("    [%2zu] %-24s alloc=0x%010llx  arena=[0x%010llx..0x%010llx) %6.1f MiB\n",
                             i, h.name,
@@ -1622,7 +1719,15 @@ void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
                             static_cast<unsigned long long>(ci.next_hdr + 0x08u));
             }
             if (ci.corrupted) {
-                sink.Printf("    >>> *** CORRUPTED HEAP HEADER DETECTED ***: %s\n", ci.summary);
+                const bool in_heap_code =
+                    (guest_vma >= kDLRegularHeapAllocBegin && guest_vma < kDLRegularHeapFreeEnd) ||
+                    (guest_vma >= kDLDefaultStratFreeBegin && guest_vma < kDLDefaultStratFreeEnd);
+                if (in_heap_code) {
+                    sink.Printf("    >>> *** CORRUPTED HEAP HEADER DETECTED ***: %s\n", ci.summary);
+                } else {
+                    sink.Printf("    >>> [Note: not a chunk base — likely an interior pointer inside a larger buffer (e.g. BND4/sub-arena)]: %s\n",
+                                ci.summary);
+                }
             }
             // Dump [-64..+64] bytes around the chunk header (shows tail of previous object + start of this payload)
             DumpHexAsciiWindow(sink, "Memory around current chunk header [hdr-0x40..hdr+0x40]",

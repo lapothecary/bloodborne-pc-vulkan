@@ -348,7 +348,7 @@ std::optional<TeamChoices> ParseTeamChoices(std::string_view text) {
         text.remove_suffix(1);
     }
     // Three single digits and two commas.
-    if (text.size() != 5 || text[1] != ',' || text[3] != ',' || text[0] < '0' || text[0] > '2' ||
+    if (text.size() != 5 || text[1] != ',' || text[3] != ',' || text[0] < '0' || text[0] > '3' ||
         text[2] < '0' || text[2] > '1' || text[4] < '0' || text[4] > '1') {
         return std::nullopt;
     }

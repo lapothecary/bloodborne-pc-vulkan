@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace BbGameMenu {
 /// Localized explanation when signing into the Yharnam Together co-op server fails.
@@ -51,4 +52,28 @@ int LiveSeVolume();
 /// True when the player chose "Play Offline" on Bloodborne's startup prompt (guest byte
 /// image_base + 0x558037e == 1, verified at 0x1b38875 & 0x1b4a9c5).
 bool IsOfflineMode();
+
+/// Summary of one occupied Bloodborne save slot (0..9) read live from GameDataMan (+0x58) in RAM.
+struct SaveSlotInfo {
+    int slot = -1;
+    std::string name;
+    std::uint32_t level = 0;
+    std::uint32_t playtime_sec = 0;
+};
+
+/// Reads all occupied Bloodborne character slots (0..9) from guest RAM (GameDataMan->+0x58,
+/// verified from eboot.bin 0x168c0fe..0x168c225 & 0x1b48200..0x1b4822a) plus Bloodborne's
+/// last played slot (GameDataMan->+0x50->+0x7d0). Returns true when at least one slot exists.
+bool ReadSaveSlots(std::vector<SaveSlotInfo>& out_slots, int& out_last_slot);
+
+/// Updates Bloodborne's last played slot (GameDataMan->+0x50->+0x7d0) so Continue loads `slot`.
+bool SetSelectedSaveSlot(int slot);
+
+/// True when the Title Screen's native Multiplayer MenuStep is active and can directly invoke
+/// Bloodborne's native Continue loader (0x1b481d0) for any chosen character slot (0..9).
+bool IsDirectTitleLaunchReady();
+
+/// Arms the active NativeMultiplayerStep to seamlessly transition into Bloodborne's native
+/// Continue save loader for `slot` (0..9) as soon as the Grimoire closes.
+bool RequestDirectTitleLaunch(int slot);
 } // namespace BbGameMenu

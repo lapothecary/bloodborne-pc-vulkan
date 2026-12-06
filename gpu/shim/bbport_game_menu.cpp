@@ -122,7 +122,13 @@ constexpr u32 ControlsItem = 110000;            // "Controls" in the System menu
 constexpr u32 ScreenSoundItem = 110001;         // "Screen/Sound" in the System menu: Display/Effects follow it
 constexpr u32 TitleNewGameItem = 401303;        // "New Game" / "Новая игра" on the Title Screen
 constexpr u64 AddTitleMenuItem = 0x1b4c9a0;     // (menu, pair, factory_fn, arg): adds Continue/Load/NewGame/System
+constexpr u64 TitleContinueAddRet = 0x1b4a507;  // return address of AddTitleMenuItem for Continue in TitleMenuBuilder
+constexpr u64 TitleLoadGameAddRet = 0x1b4a609;  // return address of AddTitleMenuItem for Load Game in TitleMenuBuilder
+constexpr u64 TitleNewGameAddRet = 0x1b4a66e;   // return address of AddTitleMenuItem for New Game in TitleMenuBuilder
 constexpr u64 TitleSystemAddRet = 0x1b4a925;    // return address of AddTitleMenuItem for System in TitleMenuBuilder (0x1b4a3d0)
+constexpr u64 ContinueStepBuildFn = 0x1b481d0;  // Continue std::function invoke (vtable 0x533bcf0 +0x10)
+constexpr u64 ContinueFunctorVtable = 0x533bcf0;
+constexpr u64 GameDataManGlobal = 0x553b130;    // GameDataMan* (+0x50 profile->+0x7d0 last_slot, +0x58 save_list)
 constexpr u64 BindCommandList = 0x1bea820;      // (out_step, menu, cmd_list_mc): binds Title/Startup menu items
 constexpr u64 TitleMenuBindRet = 0x1b4adb8;     // return address of BindCommandList inside TitleMenuBuilder (0x1b4a3d0)
 
@@ -889,22 +895,74 @@ long long NowSteadyMs();
 //   +0x08: intrusive atomic int32 refcount (decremented by caller; 1 -> 0 invokes vtable[0])
 // Returning 0 keeps the parent Title/System command list hidden (after its native slide-out);
 // returning 2 completes the step so Bloodborne natively slides & fades the parent menu back in.
+// Captured TitleMenu Continue factory functor {vtable=0x533bcf0, title_ctx=r14} so Title-Screen
+// Multiplayer can directly invoke Bloodborne's native Continue save loader (0x1b481d0) for any
+// chosen character slot (0..9) without returning to the Title Menu or showing a second menu.
+struct CapturedContinueFunctor {
+    void* vtable = nullptr;
+    void* title_ctx = nullptr;
+};
+CapturedContinueFunctor g_continue_functor{};
+std::atomic<bool> g_native_mp_title_active{false};
+std::atomic<int> g_pending_title_launch_slot{-1};
+
+void ReleaseMenuStep(void* child) {
+    if (!child) return;
+    auto* refs = reinterpret_cast<std::atomic<std::int32_t>*>(static_cast<u8*>(child) + 8);
+    if (refs->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        auto* vt = *reinterpret_cast<void* const* const*>(child);
+        using DestroyFn = void (PS4_SYSV_ABI*)(void*);
+        reinterpret_cast<DestroyFn>(vt[0])(child);
+    }
+}
+
 struct NativeMultiplayerStep {
     const void* const* vtable;
     std::atomic<std::int32_t> refs{1};
+    void* cmd_ctx = nullptr;        // exact r13 (arg - 0x48, verified at eboot.bin 0x1b6ee2f)
+    void* continue_child = nullptr; // native Continue step spawned on direct Title-Screen launch
+    bool from_title = false;
     bool opened = false;
     long long close_wait_start_ms = 0;
-    explicit NativeMultiplayerStep(const void* const* vt) : vtable(vt) {}
+    explicit NativeMultiplayerStep(const void* const* vt, void* ctx, bool title)
+        : vtable(vt), cmd_ctx(ctx), from_title(title) {}
 };
 
 void PS4_SYSV_ABI NativeMultiplayerStepDestroy(void* self) {
-    delete static_cast<NativeMultiplayerStep*>(self);
+    auto* step = static_cast<NativeMultiplayerStep*>(self);
+    if (step->from_title) {
+        g_native_mp_title_active.store(false, std::memory_order_release);
+    }
+    if (step->continue_child) {
+        ReleaseMenuStep(step->continue_child);
+        step->continue_child = nullptr;
+    }
+    delete step;
 }
 void PS4_SYSV_ABI NativeMultiplayerStepDtor(void*) {}
-u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* /*ctx*/) {
+u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* ctx) {
     auto* step = static_cast<NativeMultiplayerStep*>(self);
+    // If we already handed off to Bloodborne's native Continue step, tick it cleanly to completion!
+    if (step->continue_child) {
+        auto* vt = *reinterpret_cast<void* const* const*>(step->continue_child);
+        using TickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
+        const u64 res = reinterpret_cast<TickFn>(vt[3])(step->continue_child, ctx);
+        if (res != 0) {
+            ReleaseMenuStep(step->continue_child);
+            step->continue_child = nullptr;
+            if (step->from_title) {
+                g_native_mp_title_active.store(false, std::memory_order_release);
+            }
+            return 2ULL; // TitleResultOffset is now 2 -> Bloodborne proceeds straight to State 6!
+        }
+        return 0ULL;
+    }
     if (!step->opened) {
         step->opened = true;
+        if (step->from_title) {
+            g_pending_title_launch_slot.store(-1, std::memory_order_relaxed);
+            g_native_mp_title_active.store(true, std::memory_order_release);
+        }
         bbcoop_team_menu(2);
         return 0; // Running
     }
@@ -912,9 +970,8 @@ u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* /*ctx*/) {
         step->close_wait_start_ms = 0;
         return 0ULL; // Running while Grimoire is open
     }
-    // Wait until the Grimoire slide-up + fade-out finishes before returning 2ULL so Bloodborne's
-    // parent Title/System menu slides back in cleanly *after* the Grimoire disappears (no 50/50
-    // visual overlap or flicker). Cap at 350 ms so a minimized window can never stall the step.
+    // Wait until the Grimoire slide-up + fade-out finishes before returning 2ULL (or launching
+    // Continue) so there is zero 50/50 visual overlap or flicker. Cap at 350 ms for safety.
     if (BbGrimoireLobby::IsAnimatingOut()) {
         const long long now_ms = NowSteadyMs();
         if (step->close_wait_start_ms == 0) {
@@ -923,6 +980,26 @@ u64 PS4_SYSV_ABI NativeMultiplayerStepTick(void* self, void* /*ctx*/) {
         if (now_ms - step->close_wait_start_ms < 350) {
             return 0ULL;
         }
+    }
+    // Check if the user triggered direct launch (Begin the Hunt / Join the Hunt / Play Solo)
+    // right from Title-Screen Multiplayer!
+    if (step->from_title) {
+        const int launch_slot = g_pending_title_launch_slot.exchange(-1, std::memory_order_acq_rel);
+        if (launch_slot >= 0 && launch_slot < 10 && g_continue_functor.vtable &&
+            g_continue_functor.title_ctx && step->cmd_ctx &&
+            BbGameMenu::SetSelectedSaveSlot(launch_slot)) {
+            using ContinueBuildFn = void*(PS4_SYSV_ABI*)(void*, void*, void*);
+            void* child = nullptr;
+            Game<ContinueBuildFn>(ContinueStepBuildFn)(&child, &g_continue_functor, step->cmd_ctx);
+            if (child) {
+                step->continue_child = child;
+                std::printf("Game menu: direct Title Multiplayer launch -> native Continue slot %d\n",
+                            launch_slot);
+                std::fflush(stdout);
+                return 0ULL; // Next tick runs Bloodborne's native Continue save loader
+            }
+        }
+        g_native_mp_title_active.store(false, std::memory_order_release);
     }
     return 2ULL; // Done -> Bloodborne natively slides & fades the parent menu back in
 }
@@ -934,12 +1011,15 @@ const void* const kNativeMultiplayerStepVtable[4] = {
     reinterpret_cast<const void*>(&NativeMultiplayerStepTick),
 };
 
-void* PS4_SYSV_ABI CoopTeamPageFactory(void* out, void* /*arg*/) {
+void* PS4_SYSV_ABI CoopTeamPageFactory(void* out, void* arg) {
     // Note: CommandList::BuildStep (0x1be9380) invokes item factories both when selected AND when
     // rebuilding the CommandList upon returning to the Title Menu. Keep the factory completely
     // silent and side-effect free; NativeMultiplayerStepTick (which only runs when actually
     // clicked) opens the screen so UpdateVisible() plays MenuOpen exactly once!
-    auto* step = new NativeMultiplayerStep(kNativeMultiplayerStepVtable);
+    void* cmd_ctx = arg ? (static_cast<u8*>(arg) - 0x48) : nullptr;
+    bbcoop_lobby probe{};
+    const bool from_title = (bbcoop_lobby_view(&probe) != 0 && probe.playing == 0);
+    auto* step = new NativeMultiplayerStep(kNativeMultiplayerStepVtable, cmd_ctx, from_title);
     *static_cast<void**>(out) = step;
     return out;
 }
@@ -4502,6 +4582,18 @@ void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
 
 void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 arg) {
     const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
+    // Capture TitleMenu's persistent title_ctx (r14) from Continue/Load/NewGame functors so
+    // Title-Screen Multiplayer can directly invoke ContinueStepBuildFn (0x1b481d0) for any slot.
+    if ((ret_va == TitleContinueAddRet || ret_va == TitleLoadGameAddRet ||
+         ret_va == TitleNewGameAddRet) &&
+        function) {
+        void* callable = *reinterpret_cast<void**>(static_cast<u8*>(function) + 0x20);
+        if (callable) {
+            g_continue_functor.vtable = reinterpret_cast<void*>(image_base + ContinueFunctorVtable);
+            g_continue_functor.title_ctx =
+                *reinterpret_cast<void**>(static_cast<u8*>(callable) + 0x08);
+        }
+    }
     // Inject "Multiplayer" right between "New Game" and "System" on the Root Title Menu
     // whenever Yharnam Together seamless co-op is active AND the player chose "Play Online".
     // Use AddItem (AddPageItem 0x1b4e2a0, bit0=0 — matching native Information & Exit Game) so
@@ -4928,6 +5020,106 @@ bool IsOfflineMode() {
     const auto* flag = reinterpret_cast<const volatile u8*>(
         image_base + BbMenuEngine::Vma::TitleOfflineModeFlag);
     return *flag == 1;
+}
+
+static std::string Utf16LeToUtf8(const std::uint16_t* src, std::size_t max_chars) {
+    std::string out;
+    out.reserve(max_chars * 2);
+    for (std::size_t i = 0; i < max_chars; ++i) {
+        const std::uint32_t cp = src[i];
+        if (cp == 0) break;
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+        } else {
+            out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+        }
+    }
+    return out;
+}
+
+bool ReadSaveSlots(std::vector<SaveSlotInfo>& out_slots, int& out_last_slot) {
+    out_slots.clear();
+    out_last_slot = -1;
+    if (image_base == 0) {
+        return false;
+    }
+    const auto* gdm = *reinterpret_cast<const u8* const*>(image_base + GameDataManGlobal);
+    if (reinterpret_cast<std::uintptr_t>(gdm) < 0x10000) {
+        return false;
+    }
+    const auto* profile = *reinterpret_cast<const u8* const*>(gdm + 0x50);
+    const auto* save_list = *reinterpret_cast<const u8* const*>(gdm + 0x58);
+    if (reinterpret_cast<std::uintptr_t>(save_list) < 0x10000) {
+        return false;
+    }
+    int last_slot = -1;
+    if (reinterpret_cast<std::uintptr_t>(profile) >= 0x10000) {
+        last_slot = *reinterpret_cast<const std::int32_t*>(profile + 0x7d0);
+    }
+    for (int slot = 0; slot < 10; ++slot) {
+        if (save_list[0x10 + slot] == 0) {
+            continue;
+        }
+        // Verified exact RAM struct layout at eboot.bin 0x168c0fe..0x168c225 & 0x1b48223:
+        //   entry = save_list + 0x20 + slot * 0x220
+        //   +0x00: char16_t name[17], +0x24: u32 level, +0x28: u32 playtime_sec
+        const u8* entry = save_list + 0x20 + std::size_t(slot) * 0x220;
+        SaveSlotInfo info;
+        info.slot = slot;
+        info.name = Utf16LeToUtf8(reinterpret_cast<const std::uint16_t*>(entry), 16);
+        if (info.name.empty()) {
+            info.name = "Hunter " + std::to_string(slot + 1);
+        }
+        info.level = *reinterpret_cast<const std::uint32_t*>(entry + 0x24);
+        info.playtime_sec = *reinterpret_cast<const std::uint32_t*>(entry + 0x28);
+        out_slots.push_back(std::move(info));
+        if (slot == last_slot) {
+            out_last_slot = slot;
+        }
+    }
+    if (out_last_slot < 0 && !out_slots.empty()) {
+        out_last_slot = out_slots.front().slot;
+    }
+    return !out_slots.empty();
+}
+
+bool SetSelectedSaveSlot(int slot) {
+    if (image_base == 0 || slot < 0 || slot >= 10) {
+        return false;
+    }
+    const auto* gdm = *reinterpret_cast<const u8* const*>(image_base + GameDataManGlobal);
+    if (reinterpret_cast<std::uintptr_t>(gdm) < 0x10000) {
+        return false;
+    }
+    auto* profile = *reinterpret_cast<u8* const*>(gdm + 0x50);
+    const auto* save_list = *reinterpret_cast<const u8* const*>(gdm + 0x58);
+    if (reinterpret_cast<std::uintptr_t>(profile) < 0x10000 ||
+        reinterpret_cast<std::uintptr_t>(save_list) < 0x10000) {
+        return false;
+    }
+    if (save_list[0x10 + slot] == 0) {
+        return false;
+    }
+    *reinterpret_cast<std::int32_t*>(profile + 0x7d0) = slot;
+    return true;
+}
+
+bool IsDirectTitleLaunchReady() {
+    return g_native_mp_title_active.load(std::memory_order_acquire) &&
+           g_continue_functor.vtable != nullptr && g_continue_functor.title_ctx != nullptr;
+}
+
+bool RequestDirectTitleLaunch(int slot) {
+    if (slot < 0 || slot >= 10 || !IsDirectTitleLaunchReady()) {
+        return false;
+    }
+    g_pending_title_launch_slot.store(slot, std::memory_order_release);
+    return true;
 }
 
 } // namespace BbGameMenu

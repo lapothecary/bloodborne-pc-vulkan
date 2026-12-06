@@ -486,4 +486,8 @@ private:
 /// free space VMA keeps).
 void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes);
 
+/// Process-wide GPU memory usage from VK_EXT_memory_budget (or VMA fallback): device-local
+/// heaps (`vram_bytes`) and host-visible / shared system heaps (`gtt_bytes`). Cross-platform.
+void VmaProcessMemoryUsage(u64& vram_bytes, u64& gtt_bytes);
+
 } // namespace Vulkan

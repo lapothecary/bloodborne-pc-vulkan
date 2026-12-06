@@ -746,6 +746,9 @@ TeamLobby::Outcome TeamLobby::Request(const std::string& member, const bbcoop::T
         bbcoop::Team& team = teams.emplace_back();
         team.set_id(id);
         team.set_leader(member);
+        // Local/LAN servers default to Open (Friends & LAN) so peers immediately see and join
+        // the room in 1 click (including mid-hunt); public hosted servers default to Friends Only.
+        team.set_join(hosted ? bbcoop::Team::FRIENDS : bbcoop::Team::OPEN);
         // A region: a team made again on the shard it moved to keeps its code (its members join it
         // with that one); only a ticket's request carries one.
         const std::string kept = NormalizeTeamCode(request.code());
@@ -1132,6 +1135,13 @@ TeamLobby::Outcome TeamLobby::Request(const std::string& member, const bbcoop::T
             AddMember(*team, member); // open to all: in at once (its asks are over)
             return {.changed = true};
         }
+        if (team->join() == bbcoop::Team::FRIENDS) {
+            if (friend_check && friend_check(team->leader(), member)) {
+                AddMember(*team, member);
+                return {.changed = true};
+            }
+            return refuse("only the leader's friends may join that team");
+        }
         // One ask at a time: asking another team takes the last one back.
         DropAsksBy(member);
         asks[team->id()].push_back(member);
@@ -1420,8 +1430,14 @@ bbcoop::LobbyState TeamLobby::StateFor(const std::string& member) const {
     if (!mine) {
         std::vector<const bbcoop::Team*> open;
         for (const bbcoop::Team& team : teams) {
-            if (team.join() != bbcoop::Team::INVITE_ONLY &&
-                static_cast<size_t>(team.members_size()) < TeamSize) {
+            if (static_cast<size_t>(team.members_size()) >= TeamSize) {
+                continue;
+            }
+            const bool visible =
+                team.join() == bbcoop::Team::OPEN || team.join() == bbcoop::Team::ASK ||
+                (team.join() == bbcoop::Team::FRIENDS && friend_check &&
+                 friend_check(team.leader(), member));
+            if (visible) {
                 open.push_back(&team);
             }
         }

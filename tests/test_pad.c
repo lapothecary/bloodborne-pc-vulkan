@@ -211,5 +211,27 @@ int main(void) {
         unlink(cfg);
         unsetenv("BB_CONFIG");
     }
-    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse");
+    /* Seamless Co-op touchpad/Back hold -> Map, double-tap -> Ping, lone tap -> game click. */
+    {
+        MapHold mh={0};
+        int click=-1;
+        /* Hold >= 450 ms triggers TOUCH_MAP once and never leaks a tap click. */
+        assert(map_hold_step(&mh,1,0,1000000,&click)==0 && click==-1);
+        assert(map_hold_step(&mh,1,0,1450000,&click)==TOUCH_MAP && click==-1);
+        assert(map_hold_step(&mh,1,0,1600000,&click)==0 && click==-1);
+        assert(map_hold_step(&mh,0,0,1700000,&click)==0 && click==-1);
+        assert(map_hold_step(&mh,0,0,2100000,&click)==0 && click==-1);
+        /* Double-tap within 250 ms triggers TOUCH_PING and suppresses both taps. */
+        assert(map_hold_step(&mh,1,1,3000000,&click)==0 && click==-1);
+        assert(map_hold_step(&mh,0,1,3060000,&click)==0 && click==-1);
+        assert(map_hold_step(&mh,1,1,3180000,&click)==TOUCH_PING && click==-1);
+        assert(map_hold_step(&mh,0,1,3240000,&click)==0 && click==-1);
+        assert(map_hold_step(&mh,0,1,3600000,&click)==0 && click==-1);
+        /* Single right-side tap delivers click=1 after the double-tap window expires. */
+        assert(map_hold_step(&mh,1,1,4000000,&click)==0 && click==-1);
+        assert(map_hold_step(&mh,0,1,4050000,&click)==0 && click==-1);
+        assert(map_hold_step(&mh,0,1,4310000,&click)==0 && click==1);
+        assert(map_hold_step(&mh,0,1,4450000,&click)==0 && click==-1);
+    }
+    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad");
 }

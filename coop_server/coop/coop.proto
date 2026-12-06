@@ -883,6 +883,7 @@ message Team {
         INVITE_ONLY = 0;
         ASK = 1;
         OPEN = 2;
+        FRIENDS = 3;
     }
     Join join = 12;
     // Kaniel 2026-11-01: made by quick match: its leader's screen says it waits for hunters.

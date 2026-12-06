@@ -190,6 +190,22 @@ public:
     // lobby refuses friend requests and searches. Not owned; it outlives the service.
     void SetFriendBook(FriendBook* book) {
         friend_book = book;
+        if (book) {
+            lobby.SetFriendCheck([this](const std::string& a, const std::string& b) {
+                if (!friend_book) {
+                    return false;
+                }
+                const FriendRelations& rel = RelationsOf(a);
+                for (const FriendEntry& e : rel.friends) {
+                    if (e.member == b) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+        } else {
+            lobby.SetFriendCheck({});
+        }
     }
 
     struct Send {

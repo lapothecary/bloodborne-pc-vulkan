@@ -30,6 +30,40 @@ static int steam_pad_only(SDL_Gamepad *g) {
     return steam;
 }
 
+/* Gamepad Touchpad / Back shortcuts while Seamless Co-op is active:
+ * - hold (>= 450 ms): open the live co-op World Map (bbcoop_map_from_pad)
+ * - double-tap (<= 250 ms): drop a 3D team ping where the camera aims (bbcoop_ping_aim)
+ * - lone short tap: delivered to Bloodborne on the pressed half (gestures / personal effects) */
+#define MAP_HOLD_US 450000u
+#define MAP_TAP_US 120000u
+#define TOUCH_DOUBLE_US 250000u
+enum { TOUCH_MAP=1, TOUCH_PING=2 };
+typedef struct {
+    uint64_t since; int fired, side;
+    uint64_t tap_until; int tap_side;
+    uint64_t lone_until; int lone_side;
+} MapHold;
+static int map_hold_step(MapHold *h, int down, int side, uint64_t now, int *click) {
+    int what=0;
+    if (h->lone_until && now>=h->lone_until) {
+        h->tap_until=h->lone_until+MAP_TAP_US; h->tap_side=h->lone_side; h->lone_until=0;
+    }
+    if (down) {
+        if (!h->since) {
+            h->since=now ? now : 1; h->fired=0; h->side=side;
+            if (h->lone_until) { h->lone_until=0; h->fired=1; what=TOUCH_PING; }
+        }
+        if (!h->fired && now-h->since>=MAP_HOLD_US) { h->fired=1; what=TOUCH_MAP; }
+    } else if (h->since) {
+        if (!h->fired) { h->lone_until=now+TOUCH_DOUBLE_US; h->lone_side=h->side; }
+        h->since=0;
+    }
+    *click=!down && now<h->tap_until ? h->tap_side : -1;
+    return what;
+}
+static MapHold map_hold;
+static int coop_hold_after_capture;
+
 static void sample_host(PadData *d) {
     report_guest_heap();
     memset(d,0,sizeof(*d));
@@ -55,7 +89,11 @@ static void sample_host(PadData *d) {
     int wheel_up=0, wheel_down=0;
     bbgpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
     const int captured=bbgpu_mouse_captured();
-    if (bbgpu_overlay_captures_input()) { apply_mouse_look(d,0,0,d->timestamp,0); return; } /* menu open: neutral input */
+    if (bbgpu_overlay_captures_input()) {
+        memset(&map_hold,0,sizeof(map_hold));
+        apply_mouse_look(d,0,0,d->timestamp,0);
+        return;
+    } /* menu open: neutral input */
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     mouse_buttons=captured && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
     const int pad_only=steam_pad_only(g);
@@ -101,9 +139,21 @@ static void sample_host(PadData *d) {
         }
 #endif
         if (motion_on()) motion_from_pad(d,g,motion_dt);
-        // Back/Select on pads without a touch surface is a left-side click.
-        if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
-        if (touch_right) touch_click(d,1);
+        if (bbcoop_active()) {
+            const int touch_down=(d->buttons & BTN_TOUCHPAD) || touch_right;
+            const int side=touch_right || (d->touch_count && d->touches[0].x>959);
+            int click=-1;
+            const int touch=map_hold_step(&map_hold,touch_down,side,d->timestamp,&click);
+            if (touch==TOUCH_MAP) bbcoop_map_from_pad();
+            else if (touch==TOUCH_PING) bbcoop_ping_aim();
+            d->buttons&=~(uint32_t)BTN_TOUCHPAD;
+            d->touch_count=0;
+            if (click>=0) touch_click(d,click);
+        } else {
+            // Back/Select on pads without a touch surface is a left-side click.
+            if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
+            if (touch_right) touch_click(d,1);
+        }
     }
     {
         /* BB_PAD_TRACE=1 (diagnostics): the gamepad's buttons and touches as read, on change. */
@@ -301,7 +351,17 @@ static void touch_ids(PadData *d) {
 }
 static void sample(PadData *d) {
     sample_host(d);
-    if (bbgpu_overlay_captures_input()) return;
+    if (bbgpu_overlay_captures_input()) {
+        if (bbcoop_active()) {
+            uint32_t ignored_buttons=0;
+            uint8_t ignored_sticks[4]={128,128,128,128};
+            bbcoop_autoplay_pad(&ignored_buttons,ignored_sticks);
+            coop_hold_after_capture=1;
+            if (bbcoop_cutscene_skip()) d->buttons=BTN_OPTIONS;
+            if (bbcoop_team_menu_back()) d->buttons|=BTN_CIRCLE;
+        }
+        return;
+    }
     record_sample(d);
     read_inject();
     replay_sample(d);
@@ -332,10 +392,16 @@ static void sample(PadData *d) {
         }
         bbcoop_party_death_pad(&d->buttons,sticks,&d->l2,&d->r2);
         bbcoop_free_camera_pad(&d->buttons,sticks,&d->l2,&d->r2);
-        if (bbcoop_cutscene_vote_pad((d->buttons & BTN_OPTIONS)!=0)) d->buttons&=~BTN_OPTIONS;
+        if (coop_hold_after_capture) {
+            if (d->buttons) d->buttons=0;
+            else coop_hold_after_capture=0;
+        }
+        const int vote=bbcoop_cutscene_vote_pad((d->buttons & BTN_OPTIONS)!=0);
+        if (vote==1) d->buttons&=~(uint32_t)BTN_OPTIONS;
+        else if (vote==2) d->buttons|=BTN_OPTIONS;
         if (bbcoop_cutscene_skip()) d->buttons|=BTN_OPTIONS;
         if (bbcoop_team_menu_back()) d->buttons|=BTN_CIRCLE;
-        d->left_x=sticks[0]; d->left_y=sticks[1]; d->right_x=sticks[2]; d->right_y=sticks[3];
     }
+    d->left_x=sticks[0]; d->left_y=sticks[1]; d->right_x=sticks[2]; d->right_y=sticks[3];
     touch_ids(d);
 }

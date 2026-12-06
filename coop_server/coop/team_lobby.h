@@ -165,6 +165,10 @@ public:
     void SetShardName(std::string name) {
         shard_name = std::move(name);
     }
+    // Mutual-friendship predicate for Team::FRIENDS join mode (true when `a` and `b` are friends).
+    void SetFriendCheck(std::function<bool(const std::string&, const std::string&)> check) {
+        friend_check = std::move(check);
+    }
     // An invite from another shard's team (its team "@<shard>/<code>"), listed as any other;
     // whether `member` is here to see it.
     Outcome InviteFromElsewhere(const std::string& member, const bbcoop::TeamInvite& invite);
@@ -295,6 +299,7 @@ private:
 
     std::function<std::string()> make_id;
     std::function<std::string()> make_code;
+    std::function<bool(const std::string&, const std::string&)> friend_check;
     std::map<std::string, std::vector<s64>> wrong_lookups; // by player, the last window's
     std::map<std::string, Player> players;                 // signed in
     std::vector<bbcoop::Team> teams;

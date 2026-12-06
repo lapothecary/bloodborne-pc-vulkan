@@ -533,7 +533,12 @@ void CopyTeam(bbcoop_lobby_entry& entry, const bbcoop::LobbyPlayer& player, cons
     }
     CopyName(entry.team_leader, sizeof(entry.team_leader), player.team_leader());
     entry.team_members = static_cast<int>(player.team_members());
-    entry.team_open = player.team_join() == bbcoop::Team::OPEN ? 1 : 0;
+    entry.team_open =
+        (player.team_join() == bbcoop::Team::OPEN ||
+         (player.team_join() == bbcoop::Team::FRIENDS &&
+          player.relation() == bbcoop::LobbyPlayer::FRIEND))
+            ? 1
+            : 0;
     entry.team_started = player.team_started() ? 1 : 0;
 }
 
@@ -747,7 +752,7 @@ extern "C" int bbcoop_lobby_view(bbcoop_lobby* lobby) {
         out.members = static_cast<int>(open.members());
         out.started = open.started() ? 1 : 0;
         out.asked = open.asked() ? 1 : 0;
-        out.open = open.join() == bbcoop::Team::OPEN ? 1 : 0;
+        out.open = (open.join() == bbcoop::Team::OPEN || open.join() == bbcoop::Team::FRIENDS) ? 1 : 0;
     }
     for (const bbcoop::TeamAsk& ask : state->asks()) {
         if (lobby->ask_count == BBCOOP_LOBBY_ASKS) {
@@ -938,13 +943,20 @@ static_assert(BBCOOP_TEAM_WORLD == bbcoop::TeamRequest::WORLD &&
               BBCOOP_TEAM_RULES == bbcoop::TeamRequest::RULES &&
               BBCOOP_TEAM_QUICK_MATCH == bbcoop::TeamRequest::QUICK_MATCH);
 static_assert(BBCOOP_JOIN_INVITE_ONLY == bbcoop::Team::INVITE_ONLY &&
-              BBCOOP_JOIN_ASK == bbcoop::Team::ASK && BBCOOP_JOIN_OPEN == bbcoop::Team::OPEN);
+              BBCOOP_JOIN_ASK == bbcoop::Team::ASK && BBCOOP_JOIN_OPEN == bbcoop::Team::OPEN &&
+              BBCOOP_JOIN_FRIENDS == bbcoop::Team::FRIENDS);
 
 extern "C" void bbcoop_lobby_request(int action, const char* id) {
-    // Kaniel 2026-11-11: the team screen's joining and death mode rows ("0", "1" or "2") are kept for
+    if (action == BBCOOP_TEAM_TITLE_READY || action == BBCOOP_TEAM_TITLE_UNREADY ||
+        action == BBCOOP_TEAM_TITLE_LAUNCH) {
+        Core::Bloodborne::Coop::TeamTitleAction(action, id ? id : "");
+        return;
+    }
+    // Kaniel 2026-11-11: the team screen's joining and death mode rows ("0".."3") are kept for
     // the leader's next team.
+    const char max_digit = action == BBCOOP_TEAM_OPEN ? '3' : '1';
     if ((action == BBCOOP_TEAM_OPEN || action == BBCOOP_TEAM_DEATH_MODE) && id && id[0] >= '0' &&
-        id[0] <= '2' && id[1] == 0) {
+        id[0] <= max_digit && id[1] == 0) {
         Core::Bloodborne::Coop::KeepTeamChoice(static_cast<bbcoop::TeamRequest::Action>(action),
                                                static_cast<u32>(id[0] - '0'));
     }

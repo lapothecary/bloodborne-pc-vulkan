@@ -602,7 +602,7 @@
 
   function renderState() {
     applyTranslations();
-    document.getElementById("ver-badge").textContent = state.version || "v1.1.6";
+    document.getElementById("ver-badge").textContent = state.version || "v1.2.7";
     document.getElementById("hero-title").textContent = state.gameValid ? tr("hero_ready") : tr("hero_setup");
 
     // Show First-Time Setup Wizard automatically if game folder is not valid & not skipped

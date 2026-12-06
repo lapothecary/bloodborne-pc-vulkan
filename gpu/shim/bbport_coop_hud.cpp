@@ -1649,17 +1649,21 @@ void DrawSettings(ImDrawList* draw, ImVec2 win, ImVec2 size) {
     const float rx = mid - row.x * 0.5f, gap = S(fit.gap);
     // Amanises 2026-10-25, open teams: how the team is joined, each press the next way (by invite
     // only, listed with its leader taking who asks, listed for anyone to join).
-    const char* join_text = join == BBCOOP_JOIN_OPEN  ? T("Open to all", "Открыт всем")
-                            : join == BBCOOP_JOIN_ASK ? T("On request", "По запросу")
-                                                      : T("Invite only", "По приглашению");
+    const char* join_text = join == BBCOOP_JOIN_OPEN      ? T("Open (Friends & LAN)", "Открыта (Друзья и LAN)")
+                            : join == BBCOOP_JOIN_FRIENDS ? T("Friends only", "Только друзья")
+                            : join == BBCOOP_JOIN_ASK     ? T("On request", "По запросу")
+                                                          : T("Invite only", "По приглашению");
     if (SettingRow(draw, "set_join", T("Joining", "Вступление"), join_text, ImVec2(rx, y), row, leads)) {
-        settings.join = join == BBCOOP_JOIN_INVITE_ONLY ? BBCOOP_JOIN_ASK
-                        : join == BBCOOP_JOIN_ASK      ? BBCOOP_JOIN_OPEN
-                                                       : BBCOOP_JOIN_INVITE_ONLY;
+        settings.join = join == BBCOOP_JOIN_OPEN      ? BBCOOP_JOIN_FRIENDS
+                        : join == BBCOOP_JOIN_FRIENDS ? BBCOOP_JOIN_ASK
+                        : join == BBCOOP_JOIN_ASK     ? BBCOOP_JOIN_INVITE_ONLY
+                                                      : BBCOOP_JOIN_OPEN;
         settings.pressed_at = now;
-        bbcoop_lobby_request(BBCOOP_TEAM_OPEN, settings.join == BBCOOP_JOIN_ASK    ? "1"
-                                               : settings.join == BBCOOP_JOIN_OPEN ? "2"
-                                                                                   : "0");
+        const char* code = settings.join == BBCOOP_JOIN_FRIENDS ? "3"
+                           : settings.join == BBCOOP_JOIN_OPEN  ? "2"
+                           : settings.join == BBCOOP_JOIN_ASK   ? "1"
+                                                                : "0";
+        bbcoop_lobby_request(BBCOOP_TEAM_OPEN, code);
     }
     y += row.y + gap;
     // Invasions (docs/INVASIONS.md): the leader allows invaders into the team's world (the server
@@ -6112,7 +6116,12 @@ bool UpdateVisible() {
         Team::asking = Team::Ask::None;
         Team::focus.prev_id.clear();
     }
+    const bool was_joining = Joining::open;
     Joining::open = bbcoop_team_load_view(&Joining::load) != 0;
+    if (Joining::open && !was_joining) {
+        BbGrimoireLobby::OnHuntSyncOpen();
+        bbcoop_lobby_view(&Team::lobby);
+    }
     loading_cover.store(Joining::open, std::memory_order_relaxed);
     Map::was_open = Map::open;
     Map::open = bbcoop_map_screen() != 0;
@@ -6260,7 +6269,31 @@ void Draw(vk::Rect2D game, bool menu_open, bool quit_open) {
         BbGrimoireLobby::DrawClosing(MenuArt::Font(), base_scale);
     }
     if (Joining::open && !menu_open) {
-        Joining::Screen();
+        static const bool use_legacy_ui = []() {
+            const char* v = std::getenv("BB_OLD_COOP_UI");
+            return v && v[0] == '1';
+        }();
+        if (use_legacy_ui || !BbGrimoireArt::IsReady()) {
+            Joining::Screen();
+        } else {
+            const auto draw_logo = [](ImDrawList* draw, ImVec2 p0, ImVec2 p1, float alpha) -> bool {
+                if (!MenuArt::Has(MenuArt::Logo)) return false;
+                const ImVec2 sz = MenuArt::SizeOf(MenuArt::Logo);
+                if (sz.x <= 0.0f || sz.y <= 0.0f) return false;
+                const float w = p1.x - p0.x;
+                const float h = w * (sz.y / sz.x);
+                const float cy = (p0.y + p1.y) * 0.5f;
+                MenuArt::Draw(draw, MenuArt::Logo, ImVec2(p0.x, cy - h * 0.5f),
+                              ImVec2(p1.x, cy + h * 0.5f), alpha);
+                return true;
+            };
+            const auto draw_rune = [](ImDrawList* draw, int idx, ImVec2 p0, ImVec2 p1, float alpha) -> bool {
+                MenuArt::Rune(draw, idx, p0, p1, alpha);
+                return true;
+            };
+            BbGrimoireLobby::DrawHuntSyncScreen(Joining::load, Team::lobby, MenuArt::Font(),
+                                                Party::GameHpBar, draw_logo, draw_rune);
+        }
     }
     if (Map::open && !menu_open && !Team::open && !Joining::open) {
         Map::Screen();

@@ -28,7 +28,7 @@ import urllib.request
 import zipfile
 
 GITHUB_REPO = "lapothecary/bloodborne-pc-vulkan"
-USER_AGENT = "BloodbornePCVulkan-Updater/1.1.9"
+USER_AGENT = "BloodbornePCVulkan-Updater/1.2.7"
 VERSION_STATE_FILE = ".bbport-version.json"
 
 LINUX_ARCHIVE = "bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz"
@@ -38,6 +38,8 @@ WINDOWS_MANIFEST = "windows-manifest.json"
 
 LINUX_CORE_FILES = (
     "out/gpu/libbbgpu.so",
+    "out/gpu/libbbcoop.so",
+    "out/gpu/libbbnet20.so",
     "out/bb-vulkan",
     "out/bb-launcher",
     "launcher_v2/ui/app.js",
@@ -46,6 +48,8 @@ LINUX_CORE_FILES = (
 WINDOWS_CORE_FILES = (
     "bin/Bloodborne.exe",
     "Bloodborne.exe",
+    "online/bbcoop.dll",
+    "online/bbnet20.dll",
     "Launcher.exe",
     "launcher_v2/ui/app.js",
     "data/shader_recipes.bbrc",
@@ -744,8 +748,17 @@ if __name__ == "__main__":
         print("[UPD-RESULT] " + json.dumps(res, ensure_ascii=False), flush=True)
         sys.exit(0 if res.get("ok") else 1)
 
-    tag_val = os.environ.get("GITHUB_REF_NAME") or "v1.1.9"
-    sha_val = os.environ.get("GITHUB_SHA") or ""
+    def _git_out(cmd: list[str]) -> str:
+        try:
+            r = subprocess.run(cmd, cwd=str(Path(args.stage_root)), capture_output=True, text=True, timeout=3)
+            if r.returncode == 0:
+                return r.stdout.strip()
+        except Exception:
+            pass
+        return ""
+
+    tag_val = os.environ.get("GITHUB_REF_NAME") or _git_out(["git", "describe", "--tags", "--abbrev=0"]) or "v1.2.7"
+    sha_val = os.environ.get("GITHUB_SHA") or _git_out(["git", "rev-parse", "--short", "HEAD"]) or ""
     if args.write_version:
         write_build_manifest(
             Path(""), Path(""), Path(args.write_version), Path(args.stage_root), tag_val, sha_val, args.windows
