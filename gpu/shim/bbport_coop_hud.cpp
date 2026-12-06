@@ -5431,119 +5431,129 @@ void DrawPicture(ImDrawList* draw, const Frame& frame, const std::vector<const b
                 sides_shown = true;
             }
         }
-        // Kaniel 2026-10-19 ("now it shows this state with boxes"): while the sides are still
-        // being drawn, the flat map with a note.
         const bool preparing = state.three_d && !sides_shown;
-        if (!sides_shown) {
-            for (const auto& [map, c] : charts) {
-                if (map != state.shown && c.texture != nullptr) {
-                    picture(c, 0.62f);
+        if (preparing) {
+            // Hide the 2D flat map cleanly while switching to 3D so the loading text never
+            // overlaps the 2D chart or its markers.
+            ImGui::PushFont(MenuArt::Font(), 24.0f);
+            const uint32_t fail_key = Live() ? (state.shown | 7u) : (state.shown | uint32_t(state.side));
+            const bool failed_3d = BbMapCharts::Failed(fail_key);
+            const std::string text = failed_3d
+                ? std::string(T("3D view unavailable for this area", "3D-вид недоступен для этой области"))
+                : std::string(T("Preparing the 3D view", "Готовится 3D-вид")) +
+                      std::string(int(ImGui::GetTime() * 2.0) % 4, '.');
+            const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
+            const ImVec2 m = frame.Mid();
+            draw->AddText(ImVec2(m.x - ts.x * 0.5f, m.y - ts.y * 0.5f), failed_3d ? Dim() : Plain(0.88f), text.c_str());
+            ImGui::PopFont();
+        } else {
+            if (!sides_shown) {
+                for (const auto& [map, c] : charts) {
+                    if (map != state.shown && c.texture != nullptr) {
+                        picture(c, 0.62f);
+                    }
+                }
+                picture(*shown, 1.0f);
+            }
+            // Zoomed out: each area's name over its middle.
+            if (state.zoom < S(1.2f) && charts.size() > 1) {
+                for (const auto& [map, c] : charts) {
+                    const BbMapArt::Chart& chart = *c.chart;
+                    const ImVec2 at = frame.At(map, chart.x0 + float(chart.width) / chart.ppm * 0.5f,
+                                               chart.z1 - float(chart.height) / chart.ppm * 0.5f);
+                    Party::Text(draw, MenuArt::Font(), S(map == state.shown ? 24.0f : 20.0f), at,
+                                map == state.shown ? Bright() : Plain(0.8f), AreaName(map).c_str(), 0.5f);
+                    NoteName(MenuArt::Font(), S(map == state.shown ? 24.0f : 20.0f), at, AreaName(map).c_str(), 0.5f);
                 }
             }
-            picture(*shown, 1.0f);
-        }
-        // Zoomed out: each area's name over its middle.
-        if (state.zoom < S(1.2f) && charts.size() > 1) {
-            for (const auto& [map, c] : charts) {
-                const BbMapArt::Chart& chart = *c.chart;
-                const ImVec2 at = frame.At(map, chart.x0 + float(chart.width) / chart.ppm * 0.5f,
-                                           chart.z1 - float(chart.height) / chart.ppm * 0.5f);
-                Party::Text(draw, MenuArt::Font(), S(map == state.shown ? 24.0f : 20.0f), at,
-                            map == state.shown ? Bright() : Plain(0.8f), AreaName(map).c_str(), 0.5f);
-                NoteName(MenuArt::Font(), S(map == state.shown ? 24.0f : 20.0f), at, AreaName(map).c_str(), 0.5f);
-            }
-        }
-        // Kaniel 2026-10-18: the places the game names (Iosefka's Clinic, the Healing Church
-        // Workshop) where their floors lie, once close enough to read.
-        if (state.zoom >= S(1.0f)) {
-            for (const auto& [map, c] : charts) {
-                for (const BbMapArt::Chart::Label& label : c.chart->labels) {
-                    const std::string name = BbMapCharts::AreaName(label.name_id);
-                    if (!name.empty()) {
-                        // A little under its middle: a lamp's name sits over the lamp there.
-                        const ImVec2 at = frame.At(map, label.x, label.z, TopAt(label.x + AtlasOffset(map).dx,
-                                                                                label.z + AtlasOffset(map).dz));
-                        Party::Text(draw, MenuArt::Font(), S(17.0f), ImVec2(at.x, at.y + S(22.0f)), Plain(0.85f),
-                                    name.c_str(), 0.5f);
-                        NoteName(MenuArt::Font(), S(17.0f), ImVec2(at.x, at.y + S(22.0f)), name.c_str(), 0.5f);
+            // Kaniel 2026-10-18: the places the game names (Iosefka's Clinic, the Healing Church
+            // Workshop) where their floors lie, once close enough to read.
+            if (state.zoom >= S(1.0f)) {
+                for (const auto& [map, c] : charts) {
+                    for (const BbMapArt::Chart::Label& label : c.chart->labels) {
+                        const std::string name = BbMapCharts::AreaName(label.name_id);
+                        if (!name.empty()) {
+                            // A little under its middle: a lamp's name sits over the lamp there.
+                            const ImVec2 at = frame.At(map, label.x, label.z, TopAt(label.x + AtlasOffset(map).dx,
+                                                                                    label.z + AtlasOffset(map).dz));
+                            Party::Text(draw, MenuArt::Font(), S(17.0f), ImVec2(at.x, at.y + S(22.0f)), Plain(0.85f),
+                                        name.c_str(), 0.5f);
+                            NoteName(MenuArt::Font(), S(17.0f), ImVec2(at.x, at.y + S(22.0f)), name.c_str(), 0.5f);
+                        }
                     }
                 }
             }
-        }
-        // The lamps lit in the other areas, then the shown area's (focusable).
-        for (int i = 0; i < view.lamp_count; ++i) {
-            const bbcoop_map_lamp& lamp = view.lamps[i];
-            if (lamp.lit && lamp.map != state.shown && charts.contains(lamp.map)) {
-                LampMark(draw, frame.At(lamp.map, lamp.x, lamp.z, lamp.y), false, 0.0f);
+            // The lamps lit in the other areas, then the shown area's (focusable).
+            for (int i = 0; i < view.lamp_count; ++i) {
+                const bbcoop_map_lamp& lamp = view.lamps[i];
+                if (lamp.lit && lamp.map != state.shown && charts.contains(lamp.map)) {
+                    LampMark(draw, frame.At(lamp.map, lamp.x, lamp.z, lamp.y), false, 0.0f);
+                }
             }
-        }
-        for (size_t i = 0; i < lamps.size(); ++i) {
-            LampMark(draw, frame.At(lamps[i]->map, lamps[i]->x, lamps[i]->z, lamps[i]->y), int(i) == state.focus, pulse);
-        }
-        // Kaniel 2026-10-20: this player's bloodstain on its map, under the members.
-        if (BbSettings::Get().bloodstains && view.has_stain && charts.contains(view.stain.map)) {
-            StainMark(draw, view.stain, frame.At(view.stain.map, view.stain.x, view.stain.z, view.stain.y));
-        }
-        for (int i = 0; i < view.member_count; ++i) {
-            const bbcoop_map_member& m = view.members[i];
-            if (m.has_at && m.map != 0) {
-                MemberMark(draw, frame.At(m.map, m.x, m.z, m.y), i);
+            for (size_t i = 0; i < lamps.size(); ++i) {
+                LampMark(draw, frame.At(lamps[i]->map, lamps[i]->x, lamps[i]->z, lamps[i]->y), int(i) == state.focus, pulse);
             }
-        }
-        if (view.has_me && view.map != 0) {
-            PlayerMark(draw, frame.At(view.map, view.x, view.z, view.y));
-        }
-        // The lamp under the cursor (else the list's): ringed, its name over it.
-        const bbcoop_map_lamp* named = nullptr;
-        for (int i = 0; i < view.lamp_count; ++i) {
-            if (view.lamps[i].warp_point == state.hover) {
-                named = &view.lamps[i];
+            // Kaniel 2026-10-20: this player's bloodstain on its map, under the members.
+            if (BbSettings::Get().bloodstains && view.has_stain && charts.contains(view.stain.map)) {
+                StainMark(draw, view.stain, frame.At(view.stain.map, view.stain.x, view.stain.z, view.stain.y));
             }
-        }
-        if (named == nullptr && state.focus >= 0 && state.focus < int(lamps.size())) {
-            named = lamps[size_t(state.focus)];
-        }
-        if (named != nullptr) {
-            const ImVec2 at = frame.At(named->map, named->x, named->z, named->y);
-            LampMark(draw, at, true, pulse);
-            const std::string name = BbMapCharts::LampName(named->name_id);
-            Party::Text(draw, MenuArt::Font(), S(20.0f), ImVec2(at.x, at.y - S(40.0f)), Bright(), name.c_str(), 0.5f);
-            NoteName(MenuArt::Font(), S(20.0f), ImVec2(at.x, at.y - S(40.0f)), name.c_str(), 0.5f);
-        }
-        // Kaniel 2026-10-24: the team's pings, on every map, drawn last: their words go off the
-        // place names (one on another area than this player's names it).
-        for (int i = 0; i < Pings::view.count; ++i) {
-            const bbcoop_ping& ping = Pings::view.pings[i];
-            if (!charts.contains(ping.map)) {
-                continue;
+            for (int i = 0; i < view.member_count; ++i) {
+                const bbcoop_map_member& m = view.members[i];
+                if (m.has_at && m.map != 0) {
+                    MemberMark(draw, frame.At(m.map, m.x, m.z, m.y), i);
+                }
             }
-            const float alpha = Pings::Alpha(ping), r = S(11.0f), size = S(17.0f);
-            const ImVec2 at = frame.At(ping.map, ping.x, ping.z, ping.y);
-            Pings::Mark(draw, at, r, alpha);
-            const std::string line = Pings::Label(ping, false, ping.map != view.map ? AreaName(ping.map) : std::string{});
-            const ImVec2 extent = sans_font->CalcTextSizeA(size, FLT_MAX, 0.0f, line.c_str());
-            float box[4];
-            bbcoop_ping_label_place(at.x, at.y, r, extent.x, extent.y, name_boxes.data(), int(name_boxes.size() / 4),
-                                    S(4.0f), box);
-            Pings::Words(draw, size, ImVec2(box[0], box[1]), alpha, line.c_str(), 0.0f);
-            name_boxes.insert(name_boxes.end(), box, box + 4);
-        }
-        // The cursor: a ring with four ticks, in the compass's light gray.
-        if (state.cursor.x >= 0.0f) {
-            const ImVec2 c = state.cursor;
-            const float r = S(16.0f), t = S(10.0f); // Kaniel 2026-10-19: "a bit bigger"
-            const ImU32 ink = Party::Rgba(0, 0, 0, 0.6f), gray = Gray(0.95f);
-            for (const auto& [color, width] : {std::pair{ink, S(3.5f)}, {gray, S(1.6f)}}) {
-                draw->AddCircle(c, r, color, 32, width);
-                draw->AddLine(ImVec2(c.x - r - t, c.y), ImVec2(c.x - r + S(2.0f), c.y), color, width);
-                draw->AddLine(ImVec2(c.x + r - S(2.0f), c.y), ImVec2(c.x + r + t, c.y), color, width);
-                draw->AddLine(ImVec2(c.x, c.y - r - t), ImVec2(c.x, c.y - r + S(2.0f)), color, width);
-                draw->AddLine(ImVec2(c.x, c.y + r - S(2.0f)), ImVec2(c.x, c.y + r + t), color, width);
+            if (view.has_me && view.map != 0) {
+                PlayerMark(draw, frame.At(view.map, view.x, view.z, view.y));
             }
-        }
-        if (preparing) {
-            Party::Text(draw, MenuArt::Font(), S(22.0f), ImVec2(frame.Mid().x, frame.p0.y + S(16.0f)), Plain(0.9f),
-                        T("Preparing the 3D view...", "Готовится 3D-вид..."), 0.5f);
+            // The lamp under the cursor (else the list's): ringed, its name over it.
+            const bbcoop_map_lamp* named = nullptr;
+            for (int i = 0; i < view.lamp_count; ++i) {
+                if (view.lamps[i].warp_point == state.hover) {
+                    named = &view.lamps[i];
+                }
+            }
+            if (named == nullptr && state.focus >= 0 && state.focus < int(lamps.size())) {
+                named = lamps[size_t(state.focus)];
+            }
+            if (named != nullptr) {
+                const ImVec2 at = frame.At(named->map, named->x, named->z, named->y);
+                LampMark(draw, at, true, pulse);
+                const std::string name = BbMapCharts::LampName(named->name_id);
+                Party::Text(draw, MenuArt::Font(), S(20.0f), ImVec2(at.x, at.y - S(40.0f)), Bright(), name.c_str(), 0.5f);
+                NoteName(MenuArt::Font(), S(20.0f), ImVec2(at.x, at.y - S(40.0f)), name.c_str(), 0.5f);
+            }
+            // Kaniel 2026-10-24: the team's pings, on every map, drawn last: their words go off the
+            // place names (one on another area than this player's names it).
+            for (int i = 0; i < Pings::view.count; ++i) {
+                const bbcoop_ping& ping = Pings::view.pings[i];
+                if (!charts.contains(ping.map)) {
+                    continue;
+                }
+                const float alpha = Pings::Alpha(ping), r = S(11.0f), size = S(17.0f);
+                const ImVec2 at = frame.At(ping.map, ping.x, ping.z, ping.y);
+                Pings::Mark(draw, at, r, alpha);
+                const std::string line = Pings::Label(ping, false, ping.map != view.map ? AreaName(ping.map) : std::string{});
+                const ImVec2 extent = sans_font->CalcTextSizeA(size, FLT_MAX, 0.0f, line.c_str());
+                float box[4];
+                bbcoop_ping_label_place(at.x, at.y, r, extent.x, extent.y, name_boxes.data(), int(name_boxes.size() / 4),
+                                        S(4.0f), box);
+                Pings::Words(draw, size, ImVec2(box[0], box[1]), alpha, line.c_str(), 0.0f);
+                name_boxes.insert(name_boxes.end(), box, box + 4);
+            }
+            // The cursor: a ring with four ticks, in the compass's light gray.
+            if (state.cursor.x >= 0.0f) {
+                const ImVec2 c = state.cursor;
+                const float r = S(16.0f), t = S(10.0f); // Kaniel 2026-10-19: "a bit bigger"
+                const ImU32 ink = Party::Rgba(0, 0, 0, 0.6f), gray = Gray(0.95f);
+                for (const auto& [color, width] : {std::pair{ink, S(3.5f)}, {gray, S(1.6f)}}) {
+                    draw->AddCircle(c, r, color, 32, width);
+                    draw->AddLine(ImVec2(c.x - r - t, c.y), ImVec2(c.x - r + S(2.0f), c.y), color, width);
+                    draw->AddLine(ImVec2(c.x + r - S(2.0f), c.y), ImVec2(c.x + r + t, c.y), color, width);
+                    draw->AddLine(ImVec2(c.x, c.y - r - t), ImVec2(c.x, c.y - r + S(2.0f)), color, width);
+                    draw->AddLine(ImVec2(c.x, c.y + r - S(2.0f)), ImVec2(c.x, c.y + r + t), color, width);
+                }
+            }
         }
     } else {
         ImGui::PushFont(MenuArt::Font(), 24.0f);
@@ -6250,9 +6260,9 @@ void Init(const Vulkan::Instance& instance, ImFont* sans, const unsigned char* f
     fallback_ttf_bytes = fallback_ttf_size;
     initialized = true;
     bbgpu_add_pointer_query(&QueryCoopPointer);
-    if (bbcoop_active()) {
-        BbMap3d::Init(instance);
-    }
+    // BbMap3d::Init only caches Vulkan handles (zero allocations until Upload()); always init
+    // unconditionally because libbbcoop.so loads ~25 ms AFTER BbOverlay::Init completes!
+    BbMap3d::Init(instance);
 }
 
 void SyncFrame(float scale, bool /*menu_open*/) {

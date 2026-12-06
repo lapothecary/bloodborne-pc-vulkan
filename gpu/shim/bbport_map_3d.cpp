@@ -18,6 +18,7 @@
 #include "vulkan/vk_common.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
+#include "render/scheduler.h"
 #include "vulkan/shader_module.h"
 
 namespace BbMap3d {
@@ -187,7 +188,10 @@ bool EnsureTargets(std::uint32_t w, std::uint32_t h) {
     if (w <= target_width && h <= target_height && color.image != VK_NULL_HANDLE) {
         return true;
     }
-    (void)device.waitIdle();
+    {
+        std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
+        (void)device.waitIdle();
+    }
     if (texture != VK_NULL_HANDLE) {
         ImGui_ImplVulkan_RemoveTexture(texture);
         texture = VK_NULL_HANDLE;
@@ -437,7 +441,10 @@ void Clear() {
     if (meshes.empty()) {
         return;
     }
-    (void)device.waitIdle();
+    {
+        std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
+        (void)device.waitIdle();
+    }
     for (auto& [map, mesh] : meshes) {
         FreeMesh(mesh);
     }
