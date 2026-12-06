@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
@@ -215,6 +216,12 @@ public:
     s32 RegisterStateCallback(StateCallback cb, void* userdata);
     void UnregisterStateCallback(s32 handle);
 
+    // Live zero-restart server switch for Yharnam Together (runs asynchronously on WorkerThread).
+    void SwitchServer(const std::string& host, u16 udp_port = 31314);
+    bool IsConnecting() const;
+    bool IsActuallySignedIn() const;
+    std::string CurrentServerText() const;
+
 private:
     NpHandler() = default;
     ~NpHandler() = default;
@@ -297,7 +304,17 @@ private:
     // Worker thread
     std::atomic<bool> m_initialized{false};
     std::atomic<bool> m_worker_running{false};
+    std::atomic<bool> m_connecting{false};
+    std::atomic<u64> m_switch_generation{0};
     std::thread m_worker_thread;
+    std::mutex m_worker_mutex;
+    std::condition_variable m_worker_cv;
+
+    struct PendingSwitch {
+        std::string host;
+        u16 port = 31314;
+    };
+    std::optional<PendingSwitch> m_pending_switch;
 
     // Users dropped by a network error and awaiting transparent reconnect
     struct ReconnectState {

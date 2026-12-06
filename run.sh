@@ -398,34 +398,40 @@ elif [[ ${BB_ONLINE:-0} == 1 && ${BB_NET_BACKEND:-} == yharnam_together ]]; then
     else
         unset SHADPS4_BLOODBORNE_NO_PHANTOM_GLOW
     fi
-    SHADPS4_HTTP_HOST_OVERRIDES_JSON=$("$PYTHON" scripts/coop_setup.py write-overrides --host "$_coop_host" --user "$user_data")
-    export SHADPS4_HTTP_HOST_OVERRIDES_JSON
-    # Auto-start local C++20 bb-coop-server when hosting and :31315 is not already listening.
-    if [[ $_coop_mode == host ]]; then
-        _srv_bin=""
-        for _cand in "$PWD/out/server/bb-coop-server" "$PWD/bin/server/bb-coop-server" "$PWD/server/bb-coop-server"; do
-            [[ -x $_cand ]] && { _srv_bin=$_cand; break; }
+    # Always keep the local C++20 bb-coop-server ready on 127.0.0.1 so Play Online succeeds
+    # immediately even if a remote host IP is offline, and live Host <-> Join by IP switching works.
+    _srv_bin=""
+    _local_srv_ready=0
+    for _cand in "$PWD/out/server/bb-coop-server" "$PWD/bin/server/bb-coop-server" "$PWD/server/bb-coop-server"; do
+        [[ -x $_cand ]] && { _srv_bin=$_cand; break; }
+    done
+    if [[ -n $_srv_bin ]] && ! (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null; then
+        _srv_data=$("$PYTHON" scripts/coop_setup.py stage-server --server-dir "$(dirname -- "$_srv_bin")" --user "$user_data")
+        mkdir -p "$user_data/logs"
+        ( cd "$_srv_data" && QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES='*.debug=false' \
+            "$_srv_bin" > "$user_data/logs/coop-server.log" 2>&1 &
+          _spid=$!
+          _gpid=$$
+          while kill -0 "$_gpid" 2>/dev/null && kill -0 "$_spid" 2>/dev/null; do sleep 2; done
+          kill "$_spid" 2>/dev/null || true ) &
+        for _i in {1..40}; do
+            if (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null; then
+                _local_srv_ready=1
+                break
+            fi
+            sleep 0.1
         done
-        if [[ -n $_srv_bin ]] && ! (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null; then
-            _srv_data=$("$PYTHON" scripts/coop_setup.py stage-server --server-dir "$(dirname -- "$_srv_bin")" --user "$user_data")
-            mkdir -p "$user_data/logs"
-            ( cd "$_srv_data" && QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES='*.debug=false' \
-                "$_srv_bin" > "$user_data/logs/coop-server.log" 2>&1 &
-              _spid=$!
-              _gpid=$$
-              while kill -0 "$_gpid" 2>/dev/null && kill -0 "$_spid" 2>/dev/null; do sleep 2; done
-              kill "$_spid" 2>/dev/null || true ) &
-            for _i in {1..40}; do
-                (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null && break
-                sleep 0.1
-            done
-            echo "Co-op: Yharnam Together local/LAN server ready on :31313-31315, :20443 (as $_coop_nick)"
-        elif [[ -n $_srv_bin ]]; then
-            echo "Co-op: using running Yharnam Together server on 127.0.0.1 (as $_coop_nick)"
-        fi
-    else
-        echo "Co-op: joining Yharnam Together server at $_coop_host (as $_coop_nick)"
+        echo "Co-op: Yharnam Together local/LAN server ready on :31313-31315, :20443 (target=$_coop_host, as $_coop_nick)"
+    elif (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null; then
+        _local_srv_ready=1
+        echo "Co-op: using running Yharnam Together server on 127.0.0.1 (target=$_coop_host, as $_coop_nick)"
     fi
+    _override_host="$_coop_host"
+    if [[ $_local_srv_ready == 1 ]]; then
+        _override_host="127.0.0.1"
+    fi
+    SHADPS4_HTTP_HOST_OVERRIDES_JSON=$("$PYTHON" scripts/coop_setup.py write-overrides --host "$_override_host" --user "$user_data")
+    export SHADPS4_HTTP_HOST_OVERRIDES_JSON
 elif [[ ${BB_ONLINE:-0} == 1 && -f scripts/online.py ]]; then
     # The shadPS4 0.20 module (gpu/bbnet20) answers both pools: Seamless Hunt (shadNet with BBSC) and
     # The Hunter's Dream (BB_NET_BACKEND=thd, without BBSC). BB_NET_GEN=19: the older shadp2p module

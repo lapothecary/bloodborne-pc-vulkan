@@ -1014,6 +1014,8 @@ void PS4_SYSV_ABI NoteRemoStep(u64 step, const GuestRegisterSnapshot* registers)
 void TeamChoose(TeamGate::Choice choice);
 /// Local Title-Screen Multiplayer actions (BBCOOP_TEAM_TITLE_READY / UNREADY / LAUNCH).
 void TeamTitleAction(int action, const std::string& payload);
+/// Reset cached lobby/team/stream state when switching co-op servers live without restarting.
+void ResetForServerSwitch();
 // Kaniel 2026-10-16: the team screen over the game, opened from its System menu (the port's
 // "Co-op Team" page) and closed by its own buttons; Circle for the game's page under it a moment
 // after it closed (the port's pad); whether a save plays (and in its team's world); the menu's

@@ -488,6 +488,8 @@ public:
             }
             link_ticket.clear();
             link_other_keys = 0;
+            link_refusal.clear();
+            link_warning.clear();
             ++work_generation; // a work under way was for the other id
         }
         LOG_INFO(Lib_Net, "Server link: every frame for a peer goes through the server at {:#x}:{}",

@@ -9,9 +9,11 @@
 #include <httplib.h>
 #include "common/elf_info.h"
 #include "common/logging/log.h"
+#include "core/bloodborne_re_internal.h"
 #include "core/bloodborne_sign_in.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/invitation_dialog/invitation_dialog.h"
+#include "core/libraries/network/http.h"
 #include "core/libraries/network/rpc_bridge.h"
 #include "core/libraries/network/server_link.h"
 #include "core/libraries/network/sockets.h"
@@ -205,6 +207,37 @@ void NpHandler::Initialize() {
     }
 
     const auto logged_in = UserManagement.GetLoggedInUsers(); // get all login users
+    if (Net::ServerLinkSwitchOn()) {
+        // Non-blocking startup: pre-seed NP IDs and quiet-reconnect entries so eboot.bin boots
+        // immediately into the Title Screen without a 47-second stall when a remote host is off.
+        int queued = 0;
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard lock(m_mutex_clients);
+            for (int i = 0; i < Libraries::UserService::ORBIS_USER_SERVICE_MAX_LOGIN_USERS; ++i) {
+                const User* u = logged_in[i];
+                if (!u || !u->shadnet_enabled || u->shadnet_npid.empty() ||
+                    u->shadnet_password.empty()) {
+                    continue;
+                }
+                OrbisNpId np_id{};
+                SetNpId(np_id, u->shadnet_npid);
+                m_np_ids[u->user_id] = np_id;
+                auto& st = m_reconnect[u->user_id];
+                st.backoff = std::chrono::milliseconds(2000);
+                st.next_attempt = now;
+                st.quiet = true;
+                ++queued;
+            }
+        }
+        if (queued > 0) {
+            m_connecting.store(true, std::memory_order_release);
+            StartWorker();
+            m_worker_cv.notify_all();
+        }
+        return;
+    }
+
     int connected_count = 0;
     for (int i = 0; i < Libraries::UserService::ORBIS_USER_SERVICE_MAX_LOGIN_USERS; ++i) {
         const User* u = logged_in[i];
@@ -227,6 +260,9 @@ void NpHandler::Shutdown() {
         return;
 
     m_worker_running = false;
+    m_connecting = false;
+    m_switch_generation.fetch_add(1, std::memory_order_acq_rel);
+    m_worker_cv.notify_all();
 
     // Stop any pending reconnect retries.
     {
@@ -292,18 +328,54 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
     // Phase 11, one port (the port): the server's address is its link's UDP port. The link's
     // hello signs the player in, and the shadNet client's TCP connection goes to the Rpc bridge
     // on 127.0.0.1, which carries it through the link to shadNet.
+    const u64 start_gen = m_switch_generation.load(std::memory_order_acquire);
     std::string client_host = host;
     u16 client_port = port;
     const u32 link_addr = Net::ServerLinkSwitchOn() ? ResolveIpv4(host) : 0;
     if (Net::ServerLinkSwitchOn()) {
         if (link_addr == 0 || !Net::EnsureP2PTransport()) {
             LOG_ERROR(NpHandler, "user_id={} no server link to {}:{}", user_id, host, port);
-            Core::Bloodborne::SignInNotesOfThisGame().Failed(
-                Core::Bloodborne::SignInProblem::NoAnswer, host, port);
+            if (m_switch_generation.load(std::memory_order_acquire) == start_gen) {
+                Core::Bloodborne::SignInNotesOfThisGame().Failed(
+                    Core::Bloodborne::SignInProblem::NoAnswer, host, port);
+            }
             return false;
         }
         Net::ConfigureServerLink(link_addr, htons(port), npid, password,
                                  EmulatorSettings.GetShadNetServerKey());
+        // Fast interruptible UDP welcome check (~3.5 s max instead of 47 s of TCP bridge retries).
+        constexpr int kWelcomeTimeoutMs = 3500;
+        constexpr int kPollStepMs = 25;
+        int waited_ms = 0;
+        while (!Net::ServerLinkWelcomed() && Net::ServerLinkRefusal().empty() &&
+               waited_ms < kWelcomeTimeoutMs) {
+            if (!m_worker_running.load(std::memory_order_acquire) ||
+                m_switch_generation.load(std::memory_order_acquire) != start_gen) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(kPollStepMs));
+            waited_ms += kPollStepMs;
+        }
+        if (m_switch_generation.load(std::memory_order_acquire) != start_gen) {
+            return false;
+        }
+        if (!Net::ServerLinkRefusal().empty()) {
+            const std::string refusal = Net::ServerLinkRefusal();
+            const auto problem = Core::Bloodborne::IsAccountRefusal(refusal)
+                                     ? Core::Bloodborne::SignInProblem::WrongLogin
+                                     : Core::Bloodborne::SignInProblem::Refused;
+            Core::Bloodborne::SignInNotesOfThisGame().Failed(problem, host, port);
+            LOG_WARNING(NpHandler, "user_id={} server link refused by {}:{}: {}", user_id, host,
+                        port, refusal);
+            return false;
+        }
+        if (!Net::ServerLinkWelcomed()) {
+            Core::Bloodborne::SignInNotesOfThisGame().Failed(
+                Core::Bloodborne::SignInProblem::NoAnswer, host, port);
+            LOG_WARNING(NpHandler, "user_id={} no UDP welcome from {}:{} within {} ms", user_id,
+                        host, port, kWelcomeTimeoutMs);
+            return false;
+        }
         client_port = Net::StartRpcBridge();
         client_host = "127.0.0.1";
         if (client_port == 0) {
@@ -311,8 +383,8 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
                                                              host, port);
             return false;
         }
-        LOG_INFO(NpHandler, "user_id={} signs in through the server link {}:{}", user_id, host,
-                 port);
+        LOG_INFO(NpHandler, "user_id={} signs in through the server link {}:{} (welcome in {} ms)",
+                 user_id, host, port, waited_ms);
     }
 
     auto client = make_client();
@@ -395,6 +467,7 @@ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, cons
         // The rooms' server is the link's (the client's own address is the bridge's).
         NpMatching2::SetMmShadNetClient(client, host, static_cast<u16>(port - 1));
         NpMatching2::SetMmServerEndpoint(link_addr, htons(port));
+        Libraries::Http::FollowLinkHost(host);
     } else {
         NpMatching2::SetMmShadNetClient(client, host, port);
         // shadPS4: the peers' frames through shadNet's matching UDP port.
@@ -468,11 +541,93 @@ void NpHandler::OnUserLoggedOut(s32 user_id) {
     DisconnectUser(user_id);
 }
 
+void NpHandler::SwitchServer(const std::string& host, u16 udp_port) {
+    if (host.empty()) {
+        return;
+    }
+    const u16 port = udp_port ? udp_port : static_cast<u16>(31314);
+    const std::string server = host + ":" + std::to_string(port);
+    const std::string webapi = "http://" + host + ":31315";
+    EmulatorSettings.SetShadNetSessionDisabled(false);
+    EmulatorSettings.SetRuntimeServer(server, webapi, true);
+    m_switch_generation.fetch_add(1, std::memory_order_acq_rel);
+    m_connecting.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(m_mutex_clients);
+        m_pending_switch = PendingSwitch{host, port};
+    }
+    StartWorker();
+    m_worker_cv.notify_all();
+    LOG_INFO(NpHandler, "Live server switch requested -> {}:{}", host, port);
+}
+
+bool NpHandler::IsConnecting() const {
+    return m_connecting.load(std::memory_order_acquire);
+}
+
+bool NpHandler::IsActuallySignedIn() const {
+    std::lock_guard lock(m_mutex_clients);
+    for (const auto& [_, client] : m_clients) {
+        if (client && client->IsAuthenticated()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string NpHandler::CurrentServerText() const {
+    return EmulatorSettings.GetShadNetServer();
+}
+
 void NpHandler::WorkerThread() {
     constexpr auto INTERVAL = std::chrono::milliseconds(500);
 
     while (m_worker_running) {
-        std::this_thread::sleep_for(INTERVAL);
+        // Handle any live server switch immediately before sleeping.
+        std::optional<PendingSwitch> sw;
+        {
+            std::lock_guard lock(m_mutex_clients);
+            if (m_pending_switch) {
+                sw = std::exchange(m_pending_switch, std::nullopt);
+            }
+        }
+        if (sw) {
+            std::vector<s32> active_ids;
+            {
+                std::lock_guard lock(m_mutex_clients);
+                for (const auto& [uid, _] : m_clients) {
+                    active_ids.push_back(uid);
+                }
+                m_reconnect.clear();
+            }
+            for (s32 uid : active_ids) {
+                DisconnectUser(uid, /*tell_game=*/false);
+            }
+            Net::ResetRpcBridge();
+            Core::Bloodborne::Coop::ResetForServerSwitch();
+            Core::Bloodborne::SignInNotesOfThisGame().SignedIn();
+
+            const auto logged_in = UserManagement.GetLoggedInUsers();
+            const auto now = std::chrono::steady_clock::now();
+            {
+                std::lock_guard lock(m_mutex_clients);
+                for (int i = 0; i < Libraries::UserService::ORBIS_USER_SERVICE_MAX_LOGIN_USERS;
+                     ++i) {
+                    const User* u = logged_in[i];
+                    if (!u || !u->shadnet_enabled || u->shadnet_npid.empty() ||
+                        u->shadnet_password.empty()) {
+                        continue;
+                    }
+                    OrbisNpId np_id{};
+                    SetNpId(np_id, u->shadnet_npid);
+                    m_np_ids[u->user_id] = np_id;
+                    auto& st = m_reconnect[u->user_id];
+                    st.backoff = std::chrono::milliseconds(2000);
+                    st.next_attempt = now;
+                    st.quiet = true;
+                }
+            }
+        }
 
         // Collect ids of dropped clients
         std::vector<s32> dropped;
@@ -495,6 +650,17 @@ void NpHandler::WorkerThread() {
         }
 
         TryReconnect();
+
+        {
+            std::unique_lock wlock(m_worker_mutex);
+            m_worker_cv.wait_for(wlock, INTERVAL, [this] {
+                if (!m_worker_running.load(std::memory_order_acquire)) {
+                    return true;
+                }
+                std::lock_guard lock(m_mutex_clients);
+                return m_pending_switch.has_value();
+            });
+        }
     }
 }
 
@@ -531,7 +697,13 @@ void NpHandler::TryReconnect() {
             continue;
         }
         // ConnectUserById locks m_mutex_clients internally; call it unlocked.
+        const u64 gen = m_switch_generation.load(std::memory_order_acquire);
+        m_connecting.store(true, std::memory_order_release);
         const bool ok = ConnectUserById(uid);
+        if (m_switch_generation.load(std::memory_order_acquire) != gen) {
+            return; // superseded by a newer SwitchServer request
+        }
+        m_connecting.store(false, std::memory_order_release);
         std::lock_guard lock(m_mutex_clients);
         if (ok || m_clients.count(uid)) {
             m_reconnect.erase(uid);
@@ -584,7 +756,19 @@ std::string NpHandler::GetAvatarUrl(s32 user_id) const {
 OrbisNpAccountId NpHandler::GetAccountId(s32 user_id) const {
     std::lock_guard lock(m_mutex_clients);
     auto it = m_clients.find(user_id);
-    return it != m_clients.end() ? static_cast<OrbisNpAccountId>(it->second->GetUserId()) : 0;
+    if (it != m_clients.end()) {
+        return static_cast<OrbisNpAccountId>(it->second->GetUserId());
+    }
+    if (auto np_it = m_np_ids.find(user_id); np_it != m_np_ids.end()) {
+        u64 h = 14695981039346656037ULL;
+        for (size_t i = 0; i < sizeof(np_it->second.handle.data) && np_it->second.handle.data[i];
+             ++i) {
+            h ^= static_cast<u8>(np_it->second.handle.data[i]);
+            h *= 1099511628211ULL;
+        }
+        return static_cast<OrbisNpAccountId>(h ? h : 1u);
+    }
+    return 0;
 }
 
 std::string NpHandler::GetBearerToken(s32 user_id) const {

@@ -225,10 +225,12 @@ struct State {
     char online_filter[64] = {};
     char invite_name_buf[64] = {};
     char join_code_buf[32] = {};
+    char server_ip_buf[96] = {};
     char friend_query[40] = {};
     bool invite_inline_open = false;
     bool focus_invite_next = false;
     bool focus_code_next = false;
+    bool focus_server_next = false;
     bool any_typing = false;
 
     // Scroll positions
@@ -268,10 +270,15 @@ struct State {
     // Quick match pulse
     double quick_pressed_at = -100.0;
 
-    // Host/Server connection badge from bbport.ini
+    // Host/Server connection badge & live Join-by-IP state
     bool conn_loaded = false;
     bool is_host_mode = true;
+    std::string local_lan_ip;
     std::string display_ip;
+    std::string active_server_host;
+    int last_sign_in_status = BBCOOP_SIGN_IN_OK;
+    std::string last_sign_in_reason;
+    std::string ini_path;
 
     // Title-Screen Character Picker & Direct Launch state (read live from GameDataMan RAM)
     std::vector<BbGameMenu::SaveSlotInfo> save_slots;
@@ -379,10 +386,110 @@ void TriggerTitleLaunch(const char* mode) {
     }
 }
 
+std::string StripServerPort(const std::string& raw) {
+    std::string s = TrimCopy(raw.c_str());
+    if (s.rfind("http://", 0) == 0) s.erase(0, 7);
+    else if (s.rfind("https://", 0) == 0) s.erase(0, 8);
+    if (const size_t slash = s.find('/'); slash != std::string::npos) s.resize(slash);
+    if (const size_t colon = s.rfind(':'); colon != std::string::npos) s.resize(colon);
+    return s;
+}
+
+bool LooksLikeServerHost(const std::string& s) {
+    if (s.size() < 7 || s.size() > 64) return false;
+    int dots = 0;
+    bool has_digit = false;
+    for (char c : s) {
+        if (c == '.') ++dots;
+        else if (c >= '0' && c <= '9') has_digit = true;
+        else if (c == ':' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') continue;
+        else return false;
+    }
+    return dots >= 2 && has_digit;
+}
+
+void SaveCoopServerToIni(bool host_mode, const std::string& server_ip) {
+    if (g.ini_path.empty()) return;
+    std::ifstream in(g.ini_path);
+    std::vector<std::string> lines;
+    bool wrote_mode = false;
+    bool wrote_srv = false;
+    if (in) {
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                const std::string k = TrimCopy(line.substr(0, eq).c_str());
+                if (k == "coop_mode") {
+                    lines.push_back(std::string("coop_mode=") + (host_mode ? "host" : "join"));
+                    wrote_mode = true;
+                    continue;
+                }
+                if (k == "coop_server_ip" && !host_mode && !server_ip.empty()) {
+                    lines.push_back("coop_server_ip=" + server_ip);
+                    wrote_srv = true;
+                    continue;
+                }
+            }
+            lines.push_back(std::move(line));
+        }
+    }
+    if (!wrote_mode) lines.push_back(std::string("coop_mode=") + (host_mode ? "host" : "join"));
+    if (!wrote_srv && !host_mode && !server_ip.empty()) lines.push_back("coop_server_ip=" + server_ip);
+    std::ofstream out(g.ini_path, std::ios::trunc);
+    if (!out) return;
+    for (const auto& l : lines) out << l << "\n";
+}
+
+void RefreshLiveServerStatus() {
+    char srv[96] = {};
+    char reason[128] = {};
+    g.last_sign_in_status = bbcoop_sign_in_problem(srv, sizeof(srv), reason, sizeof(reason));
+    g.last_sign_in_reason = reason;
+    const std::string host = StripServerPort(srv);
+    if (!host.empty()) {
+        g.active_server_host = host;
+        g.is_host_mode = (host == "127.0.0.1" || host == "localhost");
+        if (g.is_host_mode) {
+            g.display_ip = !g.local_lan_ip.empty() ? g.local_lan_ip : "127.0.0.1";
+        } else {
+            g.display_ip = host;
+        }
+    }
+}
+
+void RequestLiveServerSwitch(const std::string& raw_target, bool persist_ini) {
+    const std::string cleaned = TrimCopy(raw_target.c_str());
+    const std::string host_only = StripServerPort(cleaned);
+    const bool to_local = host_only.empty() || host_only == "127.0.0.1" || host_only == "localhost" ||
+                          host_only == "local";
+    const std::string target = to_local ? std::string("127.0.0.1") : cleaned;
+    bbcoop_lobby_request(BBCOOP_TEAM_SWITCH_SERVER, target.c_str());
+    g.is_host_mode = to_local;
+    g.active_server_host = to_local ? "127.0.0.1" : host_only;
+    g.display_ip = to_local ? (!g.local_lan_ip.empty() ? g.local_lan_ip : "127.0.0.1") : host_only;
+    g.title_ready_armed = false;
+    g.title_launch_fired = false;
+    if (persist_ini) {
+        SaveCoopServerToIni(to_local, to_local ? std::string{} : host_only);
+    }
+    char msg[128];
+    if (to_local) {
+        std::snprintf(msg, sizeof(msg), "%s",
+                      T("Switched to your local host server", "Переключено на ваш локальный сервер"));
+    } else {
+        std::snprintf(msg, sizeof(msg), T("Connecting to %s...", "Подключение к %s..."), host_only.c_str());
+    }
+    BbOverlay::ShowToast(msg, 2.2f);
+}
+
 void LoadConnectionBadge() {
     g.conn_loaded = true;
     g.is_host_mode = true;
     g.display_ip.clear();
+    g.local_lan_ip.clear();
+    g.ini_path.clear();
 
     const char* env_cfg = std::getenv("BB_CONFIG");
     const std::string paths[] = {
@@ -397,6 +504,7 @@ void LoadConnectionBadge() {
         if (p.empty()) continue;
         std::ifstream f(p);
         if (!f) continue;
+        g.ini_path = p;
         std::string line;
         while (std::getline(f, line)) {
             const auto eq = line.find('=');
@@ -410,12 +518,17 @@ void LoadConnectionBadge() {
         break;
     }
 
+    g.local_lan_ip = !host_ip.empty() ? host_ip : "127.0.0.1";
     g.is_host_mode = (coop_mode != "join");
+    if (!server_ip.empty() && server_ip != "127.0.0.1" && g.server_ip_buf[0] == '\0') {
+        std::snprintf(g.server_ip_buf, sizeof(g.server_ip_buf), "%s", server_ip.c_str());
+    }
     if (g.is_host_mode) {
-        g.display_ip = !host_ip.empty() ? host_ip : (!server_ip.empty() ? server_ip : "127.0.0.1");
+        g.display_ip = g.local_lan_ip;
     } else {
         g.display_ip = !server_ip.empty() ? server_ip : "127.0.0.1";
     }
+    RefreshLiveServerStatus();
 }
 
 void DealDuelTeams(bool shuffle) {
@@ -677,7 +790,8 @@ void DrawHeader(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby& l
                   T("THE HUNT TOGETHER", "СОВМЕСТНАЯ ОХОТА"));
     ImGui::PopFont();
 
-    // Right: Connection Status Pill (positioned cleanly before top-right Hunter's Mark)
+    // Right: Live Connection Status Pill (positioned cleanly before top-right Hunter's Mark)
+    RefreshLiveServerStatus();
     const float pill_w = l.S(284.0f);
     const float pill_h = l.S(42.0f);
     const float pill_x = l.inner_x1 - pill_w - l.S(8.0f);
@@ -685,29 +799,48 @@ void DrawHeader(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby& l
     {
         const ImVec2 p0(pill_x, pill_y), p1(pill_x + pill_w, pill_y + pill_h);
         bool pill_focused = false;
-        const bool can_copy_ip = !g.display_ip.empty();
-        if (Press("conn_pill", p0, ImVec2(pill_w, pill_h), can_copy_ip, pill_focused, BbUiSfx::Sound::Select)) {
-            SDL_SetClipboardText(g.display_ip.c_str());
-            char msg[128];
-            std::snprintf(msg, sizeof(msg), T("Server IP copied: %s", "IP сервера скопирован: %s"),
-                          g.display_ip.c_str());
-            BbOverlay::ShowToast(msg, 2.2f);
+        const bool is_offline_err =
+            !lobby.signed_in &&
+            (g.last_sign_in_status == BBCOOP_SIGN_IN_NO_ANSWER ||
+             g.last_sign_in_status == BBCOOP_SIGN_IN_REFUSED ||
+             g.last_sign_in_status == BBCOOP_SIGN_IN_WRONG_LOGIN ||
+             g.last_sign_in_status == BBCOOP_SIGN_IN_OTHER);
+        const bool is_connecting = !lobby.signed_in && !is_offline_err;
+        if (Press("conn_pill", p0, ImVec2(pill_w, pill_h), true, pill_focused, BbUiSfx::Sound::Select)) {
+            if (lobby.signed_in && !g.display_ip.empty()) {
+                SDL_SetClipboardText(g.display_ip.c_str());
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), T("Server IP copied: %s", "IP сервера скопирован: %s"),
+                              g.display_ip.c_str());
+                BbOverlay::ShowToast(msg, 2.2f);
+            } else {
+                SwitchTab(Tab::Lobby, lobby);
+                g.focus_server_next = true;
+            }
         }
         DrawNineSlice(draw, pill_focused ? Piece::RowSelected : Piece::RowNormal, p0, p1, 12.0f,
                       l.S(10.0f), 0.90f);
-        const ImU32 dot_col = lobby.signed_in ? ColOnlineDot(1.0f) : ColWarn(1.0f);
+        const float pulse = 0.60f + 0.40f * std::sin(float(ImGui::GetTime() * 5.0));
+        const ImU32 dot_col = lobby.signed_in ? ColOnlineDot(1.0f)
+                              : is_connecting ? ColGold(pulse)
+                                              : ColCrimson(1.0f);
         draw->AddCircleFilled(ImVec2(p0.x + l.S(16.0f), p0.y + pill_h * 0.5f), l.S(5.0f), dot_col, 16);
 
         char pill_txt[96];
-        if (!lobby.signed_in) {
-            std::snprintf(pill_txt, sizeof(pill_txt), "%s · %s",
+        if (is_offline_err) {
+            const char* lbl = g.last_sign_in_status == BBCOOP_SIGN_IN_REFUSED
+                                  ? T("Refused", "Отказ")
+                                  : T("No answer", "Нет ответа");
+            std::snprintf(pill_txt, sizeof(pill_txt), "%s · %s", lbl, g.display_ip.c_str());
+        } else if (is_connecting) {
+            std::snprintf(pill_txt, sizeof(pill_txt), "%s · %s...",
                           T("Connecting", "Подключение"), g.display_ip.c_str());
         } else if (g.is_host_mode) {
             std::snprintf(pill_txt, sizeof(pill_txt), "%s · %s [%s]",
                           T("Host", "Хост"), g.display_ip.c_str(), T("Copy", "Коп."));
         } else {
-            std::snprintf(pill_txt, sizeof(pill_txt), "%s · %s",
-                          T("Server", "Сервер"), g.display_ip.c_str());
+            std::snprintf(pill_txt, sizeof(pill_txt), "%s · %s [%s]",
+                          T("Server", "Сервер"), g.display_ip.c_str(), T("Copy", "Коп."));
         }
         ImGui::PushFont(font, 14.0f * fr);
         const std::string fit = FitText(pill_txt, pill_w - l.S(34.0f));
@@ -1149,14 +1282,41 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
     g.online_scroll = std::clamp(g.online_scroll, 0, max_scroll);
 
     if (items.empty()) {
-        ImGui::PushFont(font, 17.5f * fr);
-        const char* empty_msg =
-            !lobby.signed_in ? T("Waiting for co-op server...", "Ожидание кооп-сервера...")
-            : wanted.empty() ? T("No other hunters online right now", "Сейчас других охотников в сети нет")
-                             : T("No matches here — press Enter to search the whole server",
-                                 "Нет совпадений — нажмите Enter для поиска по серверу");
-        draw->AddText(ImVec2(rx0 + l.S(18.0f), ry + l.S(16.0f)), ColDim(0.90f),
-                      FitText(empty_msg, rw - l.S(36.0f)).c_str());
+        ImGui::PushFont(font, 17.0f * fr);
+        std::string empty_msg;
+        ImU32 empty_col = ColDim(0.90f);
+        if (!lobby.signed_in) {
+            if (g.last_sign_in_status == BBCOOP_SIGN_IN_NO_ANSWER) {
+                char ebuf[192];
+                std::snprintf(ebuf, sizeof(ebuf),
+                              T("No answer from %s — enter a host IP below or click My Host.",
+                                "Нет ответа от %s — введите IP хоста ниже или нажмите «Мой хост»."),
+                              g.display_ip.c_str());
+                empty_msg = ebuf;
+                empty_col = ColWarn(0.95f);
+            } else if (g.last_sign_in_status == BBCOOP_SIGN_IN_REFUSED && !g.last_sign_in_reason.empty()) {
+                empty_msg = g.last_sign_in_reason;
+                empty_col = ColCrimson(0.96f);
+            } else if (g.last_sign_in_status == BBCOOP_SIGN_IN_WRONG_LOGIN) {
+                empty_msg = T("Server refused sign-in — check nickname or switch server below.",
+                              "Сервер отклонил вход — проверьте ник или смените сервер ниже.");
+                empty_col = ColCrimson(0.96f);
+            } else {
+                char ebuf[160];
+                std::snprintf(ebuf, sizeof(ebuf),
+                              T("Connecting to co-op server %s...", "Подключение к кооп-серверу %s..."),
+                              g.display_ip.c_str());
+                empty_msg = ebuf;
+                empty_col = ColGold(0.92f);
+            }
+        } else if (wanted.empty()) {
+            empty_msg = T("No other hunters online right now", "Сейчас других охотников в сети нет");
+        } else {
+            empty_msg = T("No matches here — press Enter to search the whole server",
+                          "Нет совпадений — нажмите Enter для поиска по серверу");
+        }
+        draw->AddText(ImVec2(rx0 + l.S(18.0f), ry + l.S(16.0f)), empty_col,
+                      FitText(empty_msg.c_str(), rw - l.S(36.0f)).c_str());
         ImGui::PopFont();
     } else {
         for (int n = 0; n < vis_rows && (g.online_scroll + n) < int(items.size()); ++n) {
@@ -1419,13 +1579,18 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
     const float join_w = l.S(154.0f);
     const float code_in_w = rw - paste_w - join_w - l.S(24.0f);
 
-    // Global Ctrl+V shortcut into inline Team Code box whenever not typing in another field
+    // Global Ctrl+V shortcut: smart-routes IP addresses to Server IP box, otherwise Team Code box.
     if (!g.any_typing && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V, false)) {
         if (char* clip = SDL_GetClipboardText()) {
             const std::string clean = TrimCopy(clip);
             SDL_free(clip);
             if (!clean.empty()) {
-                std::snprintf(g.join_code_buf, sizeof(g.join_code_buf), "%s", clean.c_str());
+                if (LooksLikeServerHost(clean)) {
+                    std::snprintf(g.server_ip_buf, sizeof(g.server_ip_buf), "%s", clean.c_str());
+                    BbOverlay::ShowToast(T("Server IP pasted — click Connect", "IP вставлен — нажмите «Подкл.»"), 2.0f);
+                } else {
+                    std::snprintf(g.join_code_buf, sizeof(g.join_code_buf), "%s", clean.c_str());
+                }
                 BbUiSfx::Play(BbUiSfx::Sound::Select);
             }
         }
@@ -1462,14 +1627,65 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
         g.join_code_buf[0] = '\0';
     }
 
-    ImGui::PushFont(font, 14.5f * fr);
-    const char* code_tip =
-        lobby.in_team ? T("Leave your current team first to join another team by code.",
-                          "Сначала покиньте текущую команду, чтобы войти в другую по коду.")
-                      : T("Tip: Click Paste or press Ctrl+V anytime to paste a friend's code.",
-                          "Подсказка: нажмите «Вставить» или Ctrl+V, чтобы вставить код друга.");
-    draw->AddText(ImVec2(rx0 + l.S(4.0f), sum_y), ColDim(0.88f), FitText(code_tip, rw - l.S(8.0f)).c_str());
+    // ---- ROW 2 BELOW TEAM CODE: LIVE JOIN BY IP / MY HOST (ZERO RESTART!) ----
+    const float srv_lbl_y = sum_y + l.S(1.0f);
+    const float srv_row_y = sum_y + l.S(21.0f);
+    const float srv_h = l.S(40.0f);
+    const bool can_switch_srv = !(lobby.playing && lobby.in_team);
+
+    ImGui::PushFont(font, 13.5f * fr);
+    draw->AddText(ImVec2(rx0 + l.S(4.0f), srv_lbl_y), ColGold(0.88f),
+                  can_switch_srv
+                      ? T("JOIN BY SERVER IP (LIVE SWITCH · NO RESTART)",
+                          "ПОДКЛЮЧЕНИЕ ПО IP СЕРВЕРА (БЕЗ ПЕРЕЗАПУСКА ИГРЫ)")
+                      : T("SERVER IP (LEAVE ACTIVE HUNT TO SWITCH SERVER)",
+                          "IP СЕРВЕРА (ПОКИНЬТЕ ОХОТУ, ЧТОБЫ СМЕНИТЬ СЕРВЕР)"));
     ImGui::PopFont();
+
+    const float gap_s = l.S(8.0f);
+    const float spaste_w = l.S(98.0f);
+    const float sconn_w = l.S(124.0f);
+    const float shost_w = l.S(112.0f);
+    const float sip_w = std::max(l.S(140.0f), rw - spaste_w - sconn_w - shost_w - 3.0f * gap_s);
+
+    const bool srv_entered = StyledInputBox(
+        draw, "##gr_server_ip", T("Friend's IP (e.g. 26.x.x.x)...", "IP друга (напр. 26.x.x.x)..."),
+        g.server_ip_buf, sizeof(g.server_ip_buf), ImVec2(rx0, srv_row_y), ImVec2(sip_w, srv_h),
+        sc, font, 16.5f, nullptr, g.focus_server_next);
+    g.focus_server_next = false;
+
+    if (GrimoireButton(draw, "srv_ip_paste", T("Paste", "Встав."), Piece::Count,
+                       ImVec2(rx0 + sip_w + gap_s, srv_row_y), ImVec2(spaste_w, srv_h),
+                       sc, font, 16.0f, can_switch_srv, false, BbUiSfx::Sound::Select)) {
+        if (char* clip = SDL_GetClipboardText()) {
+            const std::string clean = TrimCopy(clip);
+            SDL_free(clip);
+            if (!clean.empty()) {
+                std::snprintf(g.server_ip_buf, sizeof(g.server_ip_buf), "%s", clean.c_str());
+            } else {
+                BbOverlay::ShowToast(T("Clipboard is empty", "Буфер обмена пуст"), 1.6f);
+            }
+        }
+    }
+
+    const std::string trimmed_ip = TrimCopy(g.server_ip_buf);
+    const bool can_connect_ip = can_switch_srv && !trimmed_ip.empty();
+    if (GrimoireButton(draw, "srv_ip_connect", T("Connect", "Подкл."), Piece::Count,
+                       ImVec2(rx0 + sip_w + spaste_w + 2.0f * gap_s, srv_row_y), ImVec2(sconn_w, srv_h),
+                       sc, font, 16.0f, can_connect_ip, can_connect_ip && !lobby.signed_in,
+                       BbUiSfx::Sound::BellFriend) ||
+        (srv_entered && can_connect_ip)) {
+        if (srv_entered) BbUiSfx::Play(BbUiSfx::Sound::BellFriend);
+        RequestLiveServerSwitch(trimmed_ip, true);
+    }
+
+    const bool already_local = g.is_host_mode && lobby.signed_in;
+    if (GrimoireButton(draw, "srv_my_host", T("My Host", "Мой хост"), Piece::Count,
+                       ImVec2(rx1 - shost_w, srv_row_y), ImVec2(shost_w, srv_h),
+                       sc, font, 15.5f, can_switch_srv && !already_local, already_local,
+                       BbUiSfx::Sound::Select)) {
+        RequestLiveServerSwitch("127.0.0.1", true);
+    }
 }
 
 // -----------------------------------------------------------------------------

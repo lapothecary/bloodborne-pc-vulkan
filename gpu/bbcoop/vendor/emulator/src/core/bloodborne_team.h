@@ -82,6 +82,11 @@ public:
     std::vector<bbcoop::TeamRequest> Choose(Choice choice, const std::string& me);
     // Back at the title: the next load asks again.
     void Reset();
+    // Live server switch: drop any cached lobby/team state from the previous server.
+    void ClearLobby() {
+        lobby.reset();
+        Reset();
+    }
 
     const std::optional<bbcoop::LobbyState>& Lobby() const {
         return lobby;

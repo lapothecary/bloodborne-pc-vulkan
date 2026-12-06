@@ -40,6 +40,7 @@
 #include "core/cpu_patches.h"
 #include "core/file_format/psf.h"
 #include "core/libraries/network/server_link.h"
+#include "core/libraries/np/np_handler.h"
 #include "core/libraries/np/np_trophy.h"
 
 extern "C" int32_t runtime_trophy_unlock_from_party(int32_t trophy_id);
@@ -576,15 +577,21 @@ extern "C" int bbcoop_sign_in_problem(char* server, size_t server_size, char* re
     if (reason_size != 0) {
         reason[0] = '\0';
     }
+    const auto& np = Libraries::Np::NpHandler::GetInstance();
     const Core::Bloodborne::SignInFailure failure =
         Core::Bloodborne::SignInNotesOfThisGame().Last();
     const std::string refusal = Libraries::Net::ServerLinkRefusal();
     const auto problem = Core::Bloodborne::ShownSignInProblem(failure.problem, refusal);
+    if (server_size != 0) {
+        const std::string active_srv =
+            !failure.server.empty() ? failure.server : np.CurrentServerText();
+        CopyName(server, server_size, active_srv);
+    }
+    if (np.IsConnecting() && !np.IsActuallySignedIn() && refusal.empty()) {
+        return BBCOOP_SIGN_IN_CONNECTING;
+    }
     if (problem == Core::Bloodborne::SignInProblem::None) {
         return BBCOOP_SIGN_IN_OK;
-    }
-    if (server_size != 0) {
-        CopyName(server, server_size, failure.server);
     }
     // A refusal (of this release, or of the account: then a wrong login) is said in the server's
     // own words.
@@ -947,6 +954,41 @@ static_assert(BBCOOP_JOIN_INVITE_ONLY == bbcoop::Team::INVITE_ONLY &&
               BBCOOP_JOIN_FRIENDS == bbcoop::Team::FRIENDS);
 
 extern "C" void bbcoop_lobby_request(int action, const char* id) {
+    if (action == BBCOOP_TEAM_SWITCH_SERVER) {
+        std::string raw = id ? id : "";
+        while (!raw.empty() && static_cast<unsigned char>(raw.front()) <= ' ') {
+            raw.erase(raw.begin());
+        }
+        while (!raw.empty() && static_cast<unsigned char>(raw.back()) <= ' ') {
+            raw.pop_back();
+        }
+        if (raw.rfind("http://", 0) == 0) {
+            raw.erase(0, 7);
+        } else if (raw.rfind("https://", 0) == 0) {
+            raw.erase(0, 8);
+        }
+        if (const size_t slash = raw.find('/'); slash != std::string::npos) {
+            raw.resize(slash);
+        }
+        u16 port = 31314;
+        std::string host = raw;
+        if (const size_t colon = raw.rfind(':'); colon != std::string::npos) {
+            host = raw.substr(0, colon);
+            const std::string pstr = raw.substr(colon + 1);
+            try {
+                const int parsed = std::stoi(pstr);
+                if (parsed > 0 && parsed <= 65535) {
+                    port = static_cast<u16>(parsed);
+                }
+            } catch (...) {
+            }
+        }
+        if (host.empty() || host == "local" || host == "localhost") {
+            host = "127.0.0.1";
+        }
+        Libraries::Np::NpHandler::GetInstance().SwitchServer(host, port);
+        return;
+    }
     if (action == BBCOOP_TEAM_TITLE_READY || action == BBCOOP_TEAM_TITLE_UNREADY ||
         action == BBCOOP_TEAM_TITLE_LAUNCH) {
         Core::Bloodborne::Coop::TeamTitleAction(action, id ? id : "");

@@ -441,6 +441,17 @@ bool ApplyHostOverride(std::string& scheme, std::string& host, u16& port, bool& 
         it = state.entries.find("*");
     }
     if (it == state.entries.end()) {
+        // Also redirect direct ss.info-returned Bloodborne backend / WebAPI requests after a live
+        // server switch (FollowLinkHost), even when the game connects directly to the earlier IP.
+        if (port == 20443 || port == 31315) {
+            const std::string before = host;
+            FollowedHost(host);
+            if (host != before) {
+                LOG_INFO(Lib_Http, "live server-switch host follow: {}://{}:{} -> {}://{}:{}",
+                         scheme, before, port, scheme, host, port);
+                return true;
+            }
+        }
         return false;
     }
 

@@ -4,6 +4,7 @@
 #include "core/libraries/network/rpc_bridge.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <random>
@@ -105,11 +106,19 @@ public:
         return port;
     }
 
+    void RequestReset() {
+        reset_due.store(true, std::memory_order_release);
+    }
+
 private:
     void Run() {
         std::array<u8, 16384> buffer{};
         while (true) {
             const s64 now_ms = NowMs();
+            if (reset_due.exchange(false, std::memory_order_acq_rel)) {
+                DropClient();
+                tunnel.Close(now_ms);
+            }
             if (client == NoSocket) {
                 if (Readable(listener, TickMs)) {
                     Accept(now_ms);
@@ -178,6 +187,7 @@ private:
     }
 
     std::mutex mutex;
+    std::atomic<bool> reset_due{false};
     u16 port = 0;
     Socket listener = NoSocket;
     Socket client = NoSocket;
@@ -196,6 +206,10 @@ Bridge& Instance() {
 
 u16 StartRpcBridge() {
     return Instance().Start();
+}
+
+void ResetRpcBridge() {
+    Instance().RequestReset();
 }
 
 } // namespace Libraries::Net

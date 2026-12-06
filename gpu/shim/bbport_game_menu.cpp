@@ -4937,7 +4937,7 @@ bool SignInNotice(SignInWords& words, bool game_language) {
     char server[96] = {};
     char reason[128] = {};
     const int problem = bbcoop_sign_in_problem(server, sizeof(server), reason, sizeof(reason));
-    if (problem == BBCOOP_SIGN_IN_OK) {
+    if (problem == BBCOOP_SIGN_IN_OK || problem == BBCOOP_SIGN_IN_CONNECTING) {
         return false;
     }
     const BbSettings::MenuLanguage game = BbSettings::GameLanguage();

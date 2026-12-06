@@ -64,10 +64,10 @@ std::mutex owners_mutex;
 std::vector<EnemyOwnerEntry> server_owners;
 s64 owners_heard_ms = 0;
 
-const u32 run = [] {
+std::atomic<u32> run{[] {
     std::random_device random;
     return static_cast<u32>(random()) | 1u;
-}();
+}()};
 
 // The stream and its queues: the world thread and the game thread.
 std::mutex stream_mutex;
@@ -909,7 +909,7 @@ void StreamTick(s64 now_ms) {
             hello.mutable_hello()->set_protocol(CoopProtocol);
             hello.mutable_hello()->set_party(hello_party);
             hello.mutable_hello()->set_member(hello_member);
-            hello.mutable_hello()->set_run(run);
+            hello.mutable_hello()->set_run(run.load(std::memory_order_relaxed));
             hello.mutable_hello()->set_host(!IsPartyGuestRole());
             hello.mutable_hello()->set_enemy_owner(enemy_owner_switch);
             stream->Send(EncodeEnvelope(hello), now_ms);
@@ -950,7 +950,7 @@ void StartThread() {
     std::call_once(thread_started, [] {
         {
             std::scoped_lock lock{stream_mutex};
-            stream.emplace(LocalOnlineId(), run);
+            stream.emplace(LocalOnlineId(), run.load(std::memory_order_relaxed));
         }
         std::thread{[] {
             while (true) {
@@ -2053,6 +2053,32 @@ bool TeamScreenUp() {
         return false;
     }
     return team_gate.Holding() && !lobby_playing;
+}
+
+void ResetForServerSwitch() {
+    // Acquire stream_mutex before team_mutex (same lock order as StreamTick) to stay deadlock-free.
+    const u32 next_run = (run.fetch_add(1, std::memory_order_relaxed) + 1u) | 1u;
+    {
+        std::scoped_lock slock{stream_mutex};
+        if (stream) {
+            stream.emplace(LocalOnlineId(), next_run);
+        }
+        inbox.clear();
+        outbox.clear();
+        inbox_news.store(false);
+        hello_due = true;
+    }
+    {
+        std::scoped_lock tlock{team_mutex};
+        team_gate.ClearLobby();
+        team_session.reset();
+        team_party.clear();
+        lobby_outbox.clear();
+        lobby_hello_due = true;
+        title_launch_intent = TitleLaunchIntent::None;
+        in_team.store(false);
+    }
+    LOG_INFO(Debug, "Co-op: reset lobby & stream state for live server switch (run={})", next_run);
 }
 
 void TeamTitleAction(int action, const std::string& payload) {

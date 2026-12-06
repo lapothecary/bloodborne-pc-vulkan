@@ -387,6 +387,7 @@ enum {
     BBCOOP_SIGN_IN_WRONG_LOGIN = 2, /* the server refused the login or its password */
     BBCOOP_SIGN_IN_OTHER = 3,
     BBCOOP_SIGN_IN_REFUSED = 4,     /* the server refused this game: `reason` */
+    BBCOOP_SIGN_IN_CONNECTING = 5,  /* background connect / live server switch in progress */
 };
 int bbcoop_sign_in_problem(char *server, size_t server_size, char *reason, size_t reason_size);
 /* 1 for the game's own "not signed in to PlayStation Network" texts (its message category and
@@ -458,7 +459,10 @@ enum { BBCOOP_TEAM_CREATE = 1, BBCOOP_TEAM_INVITE = 2, BBCOOP_TEAM_ACCEPT = 3,
         * where mode is "solo", "start", or "join". */
        BBCOOP_TEAM_TITLE_READY = 100,
        BBCOOP_TEAM_TITLE_UNREADY = 101,
-       BBCOOP_TEAM_TITLE_LAUNCH = 102 };
+       BBCOOP_TEAM_TITLE_LAUNCH = 102,
+       /* Local live server switch: `id` is "<host>" or "<host>:<udp_port>", or "" / "127.0.0.1"
+        * for the built-in local host server. */
+       BBCOOP_TEAM_SWITCH_SERVER = 103 };
 enum { BBCOOP_JOIN_INVITE_ONLY = 0, BBCOOP_JOIN_ASK = 1, BBCOOP_JOIN_OPEN = 2,
        BBCOOP_JOIN_FRIENDS = 3 };
 void bbcoop_lobby_request(int action, const char *id);

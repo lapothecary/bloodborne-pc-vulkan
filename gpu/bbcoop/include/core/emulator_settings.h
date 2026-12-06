@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include "common/types.h"
 
@@ -85,11 +86,44 @@ public:
     bool IsConnectedToNetwork() { static const auto value = Flag("BB_ONLINE", false); return value; }
     bool IsShadNetEnabled() { return IsConnectedToNetwork() && !shadnet_session_disabled.load(); }
     void SetShadNetSessionDisabled(bool v) { shadnet_session_disabled.store(v); }
-    std::string GetShadNetServer() { return Text("BB_SHADNET_SERVER", "127.0.0.1:31314"); }
-    std::string GetShadNetWebApiServer() { return Text("BB_SHADNET_WEBAPI", "http://127.0.0.1:31315"); }
-    std::string GetShadNetServerKey() { return Text("BB_SHADNET_SERVER_KEY", ""); }
+    void SetRuntimeServer(const std::string& server, const std::string& webapi,
+                          bool clear_key = true) {
+        std::lock_guard lock(runtime_server_mutex);
+        runtime_shadnet_server = server;
+        runtime_shadnet_webapi = webapi;
+        runtime_server_set = true;
+        if (clear_key) {
+            runtime_key_cleared = true;
+        }
+    }
+    std::string GetShadNetServer() {
+        std::lock_guard lock(runtime_server_mutex);
+        if (runtime_server_set) {
+            return runtime_shadnet_server;
+        }
+        return Text("BB_SHADNET_SERVER", "127.0.0.1:31314");
+    }
+    std::string GetShadNetWebApiServer() {
+        std::lock_guard lock(runtime_server_mutex);
+        if (runtime_server_set) {
+            return runtime_shadnet_webapi;
+        }
+        return Text("BB_SHADNET_WEBAPI", "http://127.0.0.1:31315");
+    }
+    std::string GetShadNetServerKey() {
+        std::lock_guard lock(runtime_server_mutex);
+        if (runtime_key_cleared) {
+            return {};
+        }
+        return Text("BB_SHADNET_SERVER_KEY", "");
+    }
 
 private:
     std::atomic<bool> shadnet_session_disabled{false};
+    std::mutex runtime_server_mutex;
+    bool runtime_server_set = false;
+    bool runtime_key_cleared = false;
+    std::string runtime_shadnet_server;
+    std::string runtime_shadnet_webapi;
 };
 #define EmulatorSettings (*EmulatorSettingsImpl::GetInstance())

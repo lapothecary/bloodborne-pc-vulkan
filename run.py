@@ -161,13 +161,20 @@ def online(env, user, bindir, prepare_only=False):
             setdefault(env, 'BB_SHADNET_PASSWORD', coop_pass)
         if coop_no_glow == '1':
             setdefault(env, 'SHADPS4_BLOODBORNE_NO_PHANTOM_GLOW', '1')
-        ov_lines = script('coop_setup.py', 'write-overrides', '--host', coop_host, '--user', user).strip().splitlines()
+        os.environ.update(env)
+        # Always keep the lightweight local bb-coop-server ready on 127.0.0.1 so:
+        # 1. Bloodborne's Play Online (ss.info / /basic_utils/login) ALWAYS succeeds in <5 ms even
+        #    if a remote friend's IP is currently offline or changed.
+        # 2. Any player can switch live between My Host (127.0.0.1) and Join by IP inside the
+        #    Grimoire Multiplayer menu without restarting the game.
+        # Once NpHandler signs into a remote server, Http::FollowLinkHost(host) routes HTTP there.
+        local_ready = coop_local_server(user, bindir, prepare_only=prepare_only)
+        override_host = '127.0.0.1' if local_ready else coop_host
+        ov_lines = script('coop_setup.py', 'write-overrides', '--host', override_host, '--user', user).strip().splitlines()
         if ov_lines:
             env['SHADPS4_HTTP_HOST_OVERRIDES_JSON'] = ov_lines[-1].strip()
-        os.environ.update(env)
-        if coop_mode == 'host':
-            coop_local_server(user, bindir, prepare_only=prepare_only)
-        log(f'Online: {module.name}, Yharnam Together ({coop_mode}, host={coop_host}, nick={env["BB_SHADNET_NPID"]})')
+            os.environ['SHADPS4_HTTP_HOST_OVERRIDES_JSON'] = env['SHADPS4_HTTP_HOST_OVERRIDES_JSON']
+        log(f'Online: {module.name}, Yharnam Together ({coop_mode}, target={coop_host}, local_ready={int(local_ready)}, nick={env["BB_SHADNET_NPID"]})')
         return
     if backend == 'thd':
         env.pop('BB_BBSC', None)
@@ -218,12 +225,12 @@ def _port_open(host, port, timeout=0.25):
 
 
 def coop_local_server(user, bindir, prepare_only=False):
-    """Starts the bundled C++20 bb-coop-server in <user>/coop_server_data when hosting locally
-    and no server is already listening on 127.0.0.1:31315."""
+    """Starts the bundled C++20 bb-coop-server in <user>/coop_server_data when not already
+    listening on 127.0.0.1:31315. Returns True when 127.0.0.1:31315 and :20443 are ready."""
     global _coop_server
-    if _port_open('127.0.0.1', 31315):
-        log('Co-op: bb-coop-server already listening on 127.0.0.1:31315')
-        return
+    if _port_open('127.0.0.1', 31315) and _port_open('127.0.0.1', 20443):
+        log('Co-op: bb-coop-server already listening on 127.0.0.1:31315/20443')
+        return True
     cands = (
         PACKAGE_DIR / 'server' / 'bb-coop-server.exe',
         PACKAGE_DIR / 'server' / 'bb-coop-server',
@@ -233,7 +240,7 @@ def coop_local_server(user, bindir, prepare_only=False):
     server_bin = next((p for p in cands if p.is_file()), None)
     if server_bin is None:
         log('Co-op: bundled bb-coop-server not found (start external server or set Join mode)')
-        return
+        return False
     data_lines = script('coop_setup.py', 'stage-server', '--server-dir', server_bin.parent, '--user', user).strip().splitlines()
     server_data = Path(data_lines[-1].strip()) if data_lines else (Path(user) / 'coop_server_data')
     server_data.mkdir(parents=True, exist_ok=True)
@@ -260,20 +267,23 @@ def coop_local_server(user, bindir, prepare_only=False):
         )
     except OSError as error:
         log(f'Co-op: failed to start {server_bin.name} ({error})')
-        return
+        return False
     finally:
         console.close()
     if not prepare_only:
         _coop_server = proc
     deadline = time.monotonic() + 5.0
+    ready = False
     while time.monotonic() < deadline:
         if _port_open('127.0.0.1', 31315, timeout=0.15) and _port_open('127.0.0.1', 20443, timeout=0.15):
+            ready = True
             break
         if proc.poll() is not None:
             log(f'Co-op: {server_bin.name} exited early (code {proc.returncode}); see {log_path}')
-            return
+            return False
         time.sleep(0.1)
-    log(f'Co-op: started {server_bin.name} (pid={proc.pid}, data={server_data}, ports 31313-31315/20443)')
+    log(f'Co-op: started {server_bin.name} (pid={proc.pid}, data={server_data}, ports 31313-31315/20443, ready={int(ready)})')
+    return ready
 
 
 def stop_coop_local_server():

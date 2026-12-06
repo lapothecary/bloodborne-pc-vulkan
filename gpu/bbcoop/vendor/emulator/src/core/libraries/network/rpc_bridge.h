@@ -15,4 +15,7 @@ namespace Libraries::Net {
 // not listen. One connection at a time; a new one ends the one before.
 u16 StartRpcBridge();
 
+// Drops any active bridged client and closes the RPC tunnel so a live server switch starts fresh.
+void ResetRpcBridge();
+
 } // namespace Libraries::Net
