@@ -1027,7 +1027,7 @@ const char* StateText(const bbcoop_lobby_entry& e, bool member) {
     if (member && e.ready) {
         return T("Ready", "Готов");
     }
-    return T("Choosing", "Выбирает");
+    return T("Selected", "Выбран");
 }
 
 ImU32 StateColor(const bbcoop_lobby_entry& e, bool member) {

@@ -583,6 +583,7 @@ void SwitchTab(Tab target, const bbcoop_lobby& lobby) {
     g.tab_anim = 0.0f;
     g.page_switched = true;
     g.invite_inline_open = false;
+    g.char_picker_open = false;
     g.activate = false;
     BbUiSfx::Play(BbUiSfx::Sound::TabSwitch);
     if (target == Tab::Friends) {
@@ -745,7 +746,7 @@ const char* MemberStateWord(const bbcoop_lobby_entry& e, bool in_team) {
     if (e.state == BBCOOP_LOBBY_PLAYING) return T("In the hunt", "На охоте");
     if (e.state == BBCOOP_LOBBY_OFFLINE) return T("Away", "Не в сети");
     if (in_team && e.ready) return T("Ready", "Готов");
-    return T("Choosing character...", "Выбирает персонажа...");
+    return T("Character selected", "Персонаж выбран");
 }
 
 std::string TeamStateSummary(const bbcoop_lobby& lobby, const bbcoop_lobby_entry& e) {
@@ -989,7 +990,26 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
             desc.name = m.name;
             char sub[128];
             const char* role = is_leader ? T("Leader", "Лидер") : T("Cooperator", "Союзник");
-            std::snprintf(sub, sizeof(sub), "%s · %s", role, MemberStateWord(m, true));
+            const bool is_me = (lobby.me[0] != '\0' && std::strcmp(m.id, lobby.me) == 0);
+            if (is_me && lobby.menu && !lobby.playing) {
+                const BbGameMenu::SaveSlotInfo* cur_char = SelectedSlotInfo();
+                if (cur_char) {
+                    if (is_ready) {
+                        std::snprintf(sub, sizeof(sub), "%s · %s (%s · %s %u)", role,
+                                      T("Ready", "Готов"), cur_char->name.c_str(), T("BL", "Ур."),
+                                      cur_char->level);
+                    } else {
+                        std::snprintf(sub, sizeof(sub), "%s · %s: %s (%s %u)", role,
+                                      T("Selected", "Выбран"), cur_char->name.c_str(), T("BL", "Ур."),
+                                      cur_char->level);
+                    }
+                } else {
+                    std::snprintf(sub, sizeof(sub), "%s · %s", role,
+                                  T("No character", "Нет персонажа"));
+                }
+            } else {
+                std::snprintf(sub, sizeof(sub), "%s · %s", role, MemberStateWord(m, true));
+            }
             desc.subtitle = sub;
             desc.has_remove_slot = can_remove;
 
@@ -1148,8 +1168,11 @@ void DrawTabLobby(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_lobby&
         if (GrimoireButton(draw, "char_picker_btn", char_btn, Piece::IconHuntersMark,
                            ImVec2(lx0, sum_y), ImVec2(pick_w, pick_h), sc, font, 16.5f,
                            !g.save_slots.empty(), g.char_picker_open, BbUiSfx::Sound::Select)) {
-            if (g.save_slots.size() > 1) {
+            if (!g.save_slots.empty()) {
                 g.char_picker_open = !g.char_picker_open;
+                if (g.char_picker_open && g.selected_slot >= 0) {
+                    g.focus_id = "char_slot_" + std::to_string(g.selected_slot);
+                }
             }
         }
         // Compact World + Rules note cleanly to the right of the Character Picker
@@ -2885,7 +2908,11 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
     BbGrimoireArt::SetMasterAlpha(1.0f);
-    g.render_only = !interactive;
+    // When the floating Character Picker dropdown is open, render the entire Grimoire beneath it
+    // non-interactively so background slots/Invite/Access buttons never hover or click through!
+    const bool picker_modal = interactive && g.char_picker_open && g.tab == Tab::Lobby &&
+                              lobby.menu && !lobby.playing && !g.save_slots.empty();
+    g.render_only = !interactive || picker_modal;
     if (interactive) {
         g.items = 0;
         g.ids.clear();
@@ -2907,7 +2934,7 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
     DrawHeader(draw, l, lobby, font);
 
     // 3. Active Tab Content inside the Open Grimoire Pages (with gentle page-turn glide!)
-    if (interactive && bbcoop_team_world_list_asked() && CanPickWorld(lobby)) {
+    if (interactive && !picker_modal && bbcoop_team_world_list_asked() && CanPickWorld(lobby)) {
         SwitchTab(Tab::World, lobby);
     }
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::clamp(clamped_alpha * tab_alpha, 0.004f, 1.0f));
@@ -2924,9 +2951,14 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
     // 4. Bottom Action Bar & Footer Key Legend
     DrawFooterActions(draw, l, lobby, font, in_world);
 
-    // 5. Floating Title-Screen Character Picker dropdown (drawn last so it sits cleanly above slots)
-    if (interactive && g.char_picker_open && g.tab == Tab::Lobby && lobby.menu && !lobby.playing &&
-        !g.save_slots.empty()) {
+    // 5. Floating Title-Screen Character Picker dropdown (modal: drawn last, absorbs all clicks)
+    const bool show_picker = interactive && g.char_picker_open && g.tab == Tab::Lobby &&
+                             lobby.menu && !lobby.playing && !g.save_slots.empty();
+    if (show_picker) {
+        const bool opened_this_frame = !picker_modal;
+        draw->AddRectFilled(ImVec2(0.0f, 0.0f), l.display, ColRgba(6, 6, 8, 115));
+        g.render_only = opened_this_frame;
+
         const float sc = l.scale;
         const float row_h = l.S(46.0f);
         const float pad = l.S(8.0f);
@@ -2957,20 +2989,22 @@ void DrawGrimoireContents(const bbcoop_lobby& lobby, ImFont* font, bool in_world
                                ImVec2(px0 + pad, ry), ImVec2((px1 - px0) - 2.0f * pad, row_h - l.S(4.0f)),
                                sc, font, 16.5f, true, sel, BbUiSfx::Sound::Select)) {
                 g.selected_slot = s.slot;
+                BbGameMenu::SetSelectedSaveSlot(s.slot);
                 g.char_picker_open = false;
+                g.focus_id = "char_picker_btn";
                 if (g.title_ready_armed && lobby.in_team && !lobby.leader && !lobby.started) {
                     SendTitleReady(s);
                 }
             }
         }
-        // Close dropdown on click outside its rect (and outside the trigger button)
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        // Close dropdown on click outside its rect (including clicking the trigger button again)
+        if (!opened_this_frame && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             const ImVec2 mp = ImGui::GetIO().MousePos;
             const bool in_pop = (mp.x >= px0 && mp.x <= px1 && mp.y >= py0 && mp.y <= py1);
-            const bool in_btn = (mp.x >= g.char_picker_anchor.x && mp.x <= g.char_picker_anchor.x + g.char_picker_w &&
-                                 mp.y >= g.char_picker_anchor.y && mp.y <= g.char_picker_anchor.y + l.S(42.0f));
-            if (!in_pop && !in_btn) {
+            if (!in_pop) {
                 g.char_picker_open = false;
+                g.focus_id = "char_picker_btn";
+                BbUiSfx::Play(BbUiSfx::Sound::Cancel);
             }
         }
     }
@@ -3115,8 +3149,8 @@ void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float /*base_scale*/, bo
         g.activate = false;
     }
 
-    // L1 / R1 gamepad tab switching
-    if (!was_typing) {
+    // L1 / R1 gamepad tab switching (disabled while character picker modal is open)
+    if (!was_typing && !g.char_picker_open) {
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) {
             int next = (int(g.tab) + int(Tab::Count) - 1) % int(Tab::Count);
             if (!lobby.signed_in && (next == int(Tab::Friends) || next == int(Tab::World) || next == int(Tab::Duels))) {
