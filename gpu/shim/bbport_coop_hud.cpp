@@ -78,6 +78,7 @@ extern "C" const unsigned char bb_party_icons[];
 extern "C" const unsigned char bb_party_icons_end[];
 extern "C" const unsigned char bb_coop_art[];
 extern "C" const unsigned char bb_coop_art_end[];
+extern "C" int runtime_pad_prompt_device(void);
 
 namespace BbCoopHud {
 
@@ -588,7 +589,15 @@ char IconSet() {
     switch (BbSettings::Get().control_type.load(std::memory_order_relaxed)) {
     case BbSettings::ControlKeyboardMouse: return 'k';
     case BbSettings::ControlGamepadXbox: return 'x';
-    default: return 'p';
+    case BbSettings::ControlGamepadPS: return 'p';
+    default: {
+        // ControlAuto: follow the last active input device reported by runtime_pad
+        // (0 = PlayStation pad, 1 = Xbox/other pad, 2 = Keyboard & Mouse, -1 = default KB/M).
+        const int dev = runtime_pad_prompt_device();
+        if (dev == 0) return 'p';
+        if (dev == 1) return 'x';
+        return 'k';
+    }
     }
 }
 
@@ -3351,16 +3360,33 @@ void RingShare(ImDrawList* draw, ImVec2 centre, float size, BbPartyIcons::Ring r
     draw->PathStroke(Blood(alpha), 0, ring.width * unit);
 }
 
-/// The revive ring: the iron ring of the icons, its red share and the percentage in its middle.
-/// Plain circles without the icons.
+/// The revive ring: Bloodborne's metallic HUD ring + crimson progress arc and percentage in its middle.
 void ReviveRing(ImDrawList* draw, ImVec2 centre, float radius, u32 landed, u32 needed,
                 float alpha) {
     const float share = bbcoop_revive_share(landed, needed), size = radius * 2.0f;
-    if (!Icon(draw, BbPartyIcons::Icon::ReviveRing, centre, size, alpha)) {
+    using GPiece = BbGrimoireArt::Piece;
+    if (BbGrimoireArt::Has(GPiece::HudRingMetal)) {
+        draw->AddCircleFilled(centre, radius * 0.90f, Rgba(0.03f, 0.02f, 0.02f, 0.84f * alpha), 48);
+        if (BbGrimoireArt::Has(GPiece::CrimsonGlow)) {
+            const float gr = radius * 1.15f;
+            BbGrimoireArt::DrawPiece(draw, GPiece::CrimsonGlow, ImVec2(centre.x - gr, centre.y - gr),
+                                     ImVec2(centre.x + gr, centre.y + gr), alpha * (0.35f + 0.45f * share));
+        }
+        const float mr = radius * 0.96f;
+        BbGrimoireArt::DrawPiece(draw, GPiece::HudRingMetal, ImVec2(centre.x - mr, centre.y - mr),
+                                 ImVec2(centre.x + mr, centre.y + mr), alpha * 0.92f);
+        if (share > 0.0f) {
+            const float top = -IM_PI * 0.5f;
+            draw->PathArcTo(centre, radius * 0.82f, top, top + 2.0f * IM_PI * std::min(share, 1.0f), 64);
+            draw->PathStroke(Blood(alpha), 0, std::max(2.0f, radius * 0.14f));
+        }
+    } else if (!Icon(draw, BbPartyIcons::Icon::ReviveRing, centre, size, alpha)) {
         draw->AddCircleFilled(centre, radius, Rgba(0.03f, 0.03f, 0.03f, 0.85f * alpha));
         draw->AddCircle(centre, radius * 0.75f, Iron(alpha), 0, radius * 0.19f);
+        RingShare(draw, centre, size, BbPartyIcons::ReviveRing, share, alpha);
+    } else {
+        RingShare(draw, centre, size, BbPartyIcons::ReviveRing, share, alpha);
     }
-    RingShare(draw, centre, size, BbPartyIcons::ReviveRing, share, alpha);
     char text[8];
     std::snprintf(text, sizeof(text), "%d%%", int(std::lround(share * 100.0f)));
     const float font = radius * 0.42f;
@@ -3554,12 +3580,59 @@ void MemberList(ImDrawList* draw, float pulse) {
                                  : Rgba(0.03f, 0.03f, 0.03f, 0.62f * a);
         draw->AddRectFilledMultiColor(ImVec2(x + S(8.0f), y), ImVec2(x + S(330.0f), y + height),
                                       frame, clear, clear, frame);
-        // The icon: the downed drop with its ring filling red with the revive, the headstone
-        // while dead, the lantern on another map, the hunter while up.
+        // Authentic Bloodborne HUD emblems decoded from common.tpf.dcx (zero custom SVG art):
+        // crimson diamond skull while downed (+ revive progress arc), Messenger-on-Skull while dead,
+        // Lit Lantern on another map, and FromSoftware Tricorne Hunter Cloak while alive.
         const ImVec2 icon(x + S(34.0f), mid_y);
-        const float icon_size = S(48.0f);
+        const float icon_size = S(46.0f);
+        const float ih = icon_size * 0.5f;
+        const ImVec2 ip0(icon.x - ih, icon.y - ih), ip1(icon.x + ih, icon.y + ih);
         using BbPartyIcons::Icon;
-        if (down && Party::Icon(draw, Icon::Downed, icon, icon_size, a)) {
+        using GPiece = BbGrimoireArt::Piece;
+        if (down && BbGrimoireArt::Has(GPiece::HudBloodSkull)) {
+            if (BbGrimoireArt::Has(GPiece::CrimsonGlow)) {
+                const float gh = ih * 1.25f;
+                BbGrimoireArt::DrawPiece(draw, GPiece::CrimsonGlow,
+                                         ImVec2(icon.x - gh, icon.y - gh),
+                                         ImVec2(icon.x + gh, icon.y + gh), a * (0.45f + 0.30f * pulse));
+            }
+            const float sh = ih * 0.88f;
+            BbGrimoireArt::DrawPiece(draw, GPiece::HudBloodSkull,
+                                     ImVec2(icon.x - sh * 0.93f, icon.y - sh),
+                                     ImVec2(icon.x + sh * 0.93f, icon.y + sh), a);
+            const float share = bbcoop_revive_share(member.landed, member.needed);
+            if (share > 0.0f) {
+                const float top = -IM_PI * 0.5f;
+                draw->PathArcTo(icon, ih * 0.96f, top, top + 2.0f * IM_PI * std::min(share, 1.0f), 48);
+                draw->PathStroke(Blood(a * (0.82f + 0.18f * pulse)), 0, S(2.8f));
+            }
+        } else if (dead && BbGrimoireArt::Has(GPiece::HudMsgSkull)) {
+            if (BbGrimoireArt::Has(GPiece::SlotBg)) {
+                BbGrimoireArt::DrawPiece(draw, GPiece::SlotBg, ip0, ip1, a * 0.80f);
+            }
+            const float pad = S(3.0f);
+            BbGrimoireArt::DrawPiece(draw, GPiece::HudMsgSkull,
+                                     ImVec2(ip0.x + pad, ip0.y + pad),
+                                     ImVec2(ip1.x - pad, ip1.y - pad), a * 0.82f,
+                                     IM_COL32(185, 180, 172, 255));
+        } else if (!down && !dead && !member.here && BbGrimoireArt::Has(GPiece::IconLampLit)) {
+            if (BbGrimoireArt::Has(GPiece::SlotBg)) {
+                BbGrimoireArt::DrawPiece(draw, GPiece::SlotBg, ip0, ip1, a * 0.90f);
+            }
+            const float pad = S(3.0f);
+            BbGrimoireArt::DrawPiece(draw, GPiece::IconLampLit,
+                                     ImVec2(ip0.x + pad, ip0.y + pad),
+                                     ImVec2(ip1.x - pad, ip1.y - pad), a);
+        } else if (!down && !dead && member.here && BbGrimoireArt::Has(GPiece::HudHunterCloak)) {
+            if (BbGrimoireArt::Has(GPiece::SlotBg)) {
+                BbGrimoireArt::DrawPiece(draw, GPiece::SlotBg, ip0, ip1, a * 0.95f);
+            }
+            const float pad = S(3.0f);
+            BbGrimoireArt::DrawPiece(draw, GPiece::HudHunterCloak,
+                                     ImVec2(ip0.x + pad, ip0.y + pad),
+                                     ImVec2(ip1.x - pad, ip1.y - pad), a);
+            draw->AddRect(ip0, ip1, Rgba(0.68f, 0.65f, 0.58f, 0.38f * a), 0.0f, 0, S(1.0f));
+        } else if (down && Party::Icon(draw, Icon::Downed, icon, icon_size, a)) {
             RingShare(draw, icon, icon_size, BbPartyIcons::DownedRing,
                       bbcoop_revive_share(member.landed, member.needed),
                       a * (0.80f + 0.20f * pulse));
@@ -3662,7 +3735,14 @@ void RevivePrompt(ImDrawList* draw) {
     const float total = g1 + gap + slash + gap + g2 + gap * 2.0f + words;
     float x = mid - total * 0.5f;
     const float glyph_y = y + S(2.0f) + size * 0.55f;
-    Icon(draw, BbPartyIcons::Icon::Strike, ImVec2(x - S(30.0f), y + S(14.0f)), S(40.0f), 1.0f);
+    if (BbGrimoireArt::Has(BbGrimoireArt::Piece::HudWeaponStrike)) {
+        const float sh = S(18.0f);
+        const ImVec2 sc(x - S(28.0f), y + S(14.0f));
+        BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::HudWeaponStrike,
+                                 ImVec2(sc.x - sh, sc.y - sh), ImVec2(sc.x + sh, sc.y + sh), 1.0f);
+    } else {
+        Icon(draw, BbPartyIcons::Icon::Strike, ImVec2(x - S(30.0f), y + S(14.0f)), S(40.0f), 1.0f);
+    }
     x += ButtonGlyph(draw, InputR1, ImVec2(x, glyph_y), glyph_h, 1.0f) + gap;
     Text(draw, serif_font, size, ImVec2(x, y + S(2.0f)), Bone(), "/");
     x += slash + gap;
@@ -3728,9 +3808,17 @@ void OwnDown(ImDrawList* draw, float pulse) {
     const float give_up_w = sans_font->CalcTextSizeA(S(15.0f), FLT_MAX, 0.0f, hold).x +
                             sans_font->CalcTextSizeA(S(15.0f), FLT_MAX, 0.0f, to_give_up).x +
                             S(15.0f) * 2.0f;
-    Icon(draw, BbPartyIcons::Icon::GiveUp,
-         ImVec2(mid - give_up_w * 0.5f - S(30.0f), centre.y + S(DownGiveUpBelow) + S(9.0f)),
-         S(28.0f), 0.95f);
+    if (BbGrimoireArt::Has(BbGrimoireArt::Piece::HudPoisonSkull)) {
+        const float gh = S(14.0f);
+        const ImVec2 gc(mid - give_up_w * 0.5f - S(28.0f), centre.y + S(DownGiveUpBelow) + S(9.0f));
+        BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::HudPoisonSkull,
+                                 ImVec2(gc.x - gh * 0.93f, gc.y - gh),
+                                 ImVec2(gc.x + gh * 0.93f, gc.y + gh), 0.95f);
+    } else {
+        Icon(draw, BbPartyIcons::Icon::GiveUp,
+             ImVec2(mid - give_up_w * 0.5f - S(30.0f), centre.y + S(DownGiveUpBelow) + S(9.0f)),
+             S(28.0f), 0.95f);
+    }
     TextWithGlyph(draw, sans_font, S(15.0f), mid, centre.y + S(DownGiveUpBelow), Bone(0.85f), hold,
                   InputCircle, to_give_up);
     GiveUpBar(draw, mid, centre.y);
@@ -3811,9 +3899,8 @@ void PromptGlyph(ImDrawList* draw) {
                 size, 1.0f);
 }
 
-/// Kaniel 2026-10-18: a member's Blood Vials and Quicksilver Bullets, right aligned at `right`
-/// and centred on `cy` (`unit` screen pixels to a 1080p pixel): a red vial and its count, a silver
-/// bullet and its count.
+/// Teammate's Blood Vials and Quicksilver Bullets using Bloodborne's own top-left HUD tiles
+/// decoded at runtime from MENU_Common_00091 (common.tpf.dcx), right-aligned at `right`.
 void SupplyCounts(ImDrawList* draw, float right, float cy, float unit, uint32_t vials,
                   uint32_t bullets, float alpha) {
     ImFont* font = MenuArt::Font();
@@ -3828,8 +3915,17 @@ void SupplyCounts(ImDrawList* draw, float right, float cy, float unit, uint32_t 
         draw->AddText(font, size, at, ink, text);
         right -= extent.x + 4.0f * unit;
     };
+    using GPiece = BbGrimoireArt::Piece;
+    const float tile = 19.0f * unit;
+    const float half = tile * 0.5f;
     count(bullets);
-    {
+    if (BbGrimoireArt::Has(GPiece::HudBullet)) {
+        const ImVec2 p0(std::floor(right - tile), std::floor(cy - half));
+        const ImVec2 p1(p0.x + tile, p0.y + tile);
+        BbGrimoireArt::DrawPiece(draw, GPiece::HudBullet, p0, p1, alpha);
+        draw->AddRect(p0, p1, IM_COL32(165, 162, 152, int(90 * alpha)), 0.0f, 0, std::max(1.0f, 0.8f * unit));
+        right = p0.x - 9.0f * unit;
+    } else {
         const float w = 6.0f * unit, h = 13.0f * unit, x0 = right - w, y0 = cy - h * 0.5f;
         draw->AddRectFilled(ImVec2(x0, y0 + w * 0.5f), ImVec2(x0 + w, y0 + h),
                             IM_COL32(150, 154, 160, int(240 * alpha)), 1.0f * unit);
@@ -3838,7 +3934,12 @@ void SupplyCounts(ImDrawList* draw, float right, float cy, float unit, uint32_t 
         right = x0 - 10.0f * unit;
     }
     count(vials);
-    {
+    if (BbGrimoireArt::Has(GPiece::HudVial)) {
+        const ImVec2 p0(std::floor(right - tile), std::floor(cy - half));
+        const ImVec2 p1(p0.x + tile, p0.y + tile);
+        BbGrimoireArt::DrawPiece(draw, GPiece::HudVial, p0, p1, alpha);
+        draw->AddRect(p0, p1, IM_COL32(165, 162, 152, int(90 * alpha)), 0.0f, 0, std::max(1.0f, 0.8f * unit));
+    } else {
         const float r = 5.0f * unit, x = right - r, y = cy + 2.0f * unit;
         draw->AddRectFilled(ImVec2(x - 1.6f * unit, y - r - 6.0f * unit), ImVec2(x + 1.6f * unit, y - r + 1.0f * unit),
                             IM_COL32(170, 170, 176, int(240 * alpha)));
@@ -3944,13 +4045,21 @@ void DuelLine(ImDrawList* draw) {
             }
             Text(draw, font, S(72.0f), ImVec2(mid, y), Bone(), number, 0.5f);
         }
-        const float w = S(320.0f), h = S(4.0f), by = y + S(86.0f);
-        const ImVec2 b0(mid - w * 0.5f, by), b1(mid + w * 0.5f, by + h);
-        draw->AddRectFilled(b0, b1, Rgba(0.0f, 0.0f, 0.0f, 0.6f));
-        draw->AddRectFilled(b0, ImVec2(b0.x + w * std::clamp(duel.countdown_fill, 0.0f, 1.0f), b1.y),
-                            Bone(0.9f));
-        draw->AddRect(ImVec2(b0.x - S(1.0f), b0.y - S(1.0f)), ImVec2(b1.x + S(1.0f), b1.y + S(1.0f)),
-                      Bone(0.45f), 0.0f, 0, S(1.0f));
+        const float w = S(320.0f), h = S(10.0f), by = y + S(86.0f);
+        const float fill = std::clamp(duel.countdown_fill, 0.0f, 1.0f);
+        if (!GameHpBar(draw, ImVec2(mid - w * 0.5f, by), w, h, fill, 0.92f)) {
+            const ImVec2 b0(mid - w * 0.5f, by), b1(mid + w * 0.5f, by + S(4.0f));
+            draw->AddRectFilled(b0, b1, Rgba(0.0f, 0.0f, 0.0f, 0.6f));
+            draw->AddRectFilled(b0, ImVec2(b0.x + w * fill, b1.y), Bone(0.9f));
+            draw->AddRect(ImVec2(b0.x - S(1.0f), b0.y - S(1.0f)), ImVec2(b1.x + S(1.0f), b1.y + S(1.0f)),
+                          Bone(0.45f), 0.0f, 0, S(1.0f));
+        }
+        if (BbGrimoireArt::Has(BbGrimoireArt::Piece::DividerOrn)) {
+            const float dw = S(260.0f), dh = S(22.0f);
+            BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::DividerOrn,
+                                     ImVec2(mid - dw * 0.5f, by + h + S(2.0f)),
+                                     ImVec2(mid + dw * 0.5f, by + h + S(2.0f) + dh), 0.65f);
+        }
     } else if (duel.part == BBCOOP_DUEL_OUT) {
         Text(draw, serif_font, S(22.0f), ImVec2(mid, y), Bone(0.85f),
              T("Defeated: the duel goes on without you", "Вы побеждены: дуэль идёт без вас"), 0.5f);
@@ -4028,9 +4137,14 @@ void Draw(float x, float y, float w, float h) {
     const float mid = x + w * 0.5f, top = y + h * 0.88f;
     Party::Text(draw, serif_font, S(20.0f), ImVec2(mid, top), Party::Bone(0.9f), T("Free camera", "Свободная камера"),
                 0.5f);
-    Party::GlyphLine(draw, sans_font, S(14.0f), mid, top + S(30.0f), Party::Bone(0.8f),
-                     {{nullptr, Party::InputL3}, {"+"}, {nullptr, Party::InputSquare},
-                      {T("or F7: back to your hunter", "или F7: назад к охотнику")}});
+    if (Ui::Keys::IconSet() == 'k') {
+        Party::Text(draw, sans_font, S(14.0f), ImVec2(mid, top + S(30.0f)), Party::Bone(0.8f),
+                    T("F7: back to your hunter", "F7: назад к охотнику"), 0.5f);
+    } else {
+        Party::GlyphLine(draw, sans_font, S(14.0f), mid, top + S(30.0f), Party::Bone(0.8f),
+                         {{nullptr, Party::InputL3}, {"+"}, {nullptr, Party::InputSquare},
+                          {T("or F7: back to your hunter", "или F7: назад к охотнику")}});
+    }
 }
 } // namespace FreeCamera
 
@@ -4152,29 +4266,64 @@ ImTextureData* Portrait(int place, const bbcoop_compass_marker& marker) {
     return slot.has && slot.member == marker.board ? slot.texture : nullptr;
 }
 
-/// A member's marker centred on `at`: its portrait (or its initial on a dark disc) ringed in its
-/// colour, its distance under it; `arrow` -1 or 1 puts a chevron on that side (a member past the
-/// strip's end). Down: larger, the party list's downed badge with its red revive share pulsing
-/// round it and the revive's percentage with the distance. Dead: the party list's headstone.
+void DrawCompassChevron(ImDrawList* draw, ImVec2 at, float r, int arrow, float alpha, ImU32 fallback_col) {
+    using Ui::S;
+    if (arrow == 0) return;
+    if (BbGrimoireArt::Has(BbGrimoireArt::Piece::HudChevron)) {
+        const float cw = S(7.5f), ch = S(14.0f);
+        const float cx = at.x + float(arrow) * (r + S(8.0f));
+        BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::HudChevron,
+                                 ImVec2(cx - cw * 0.5f, at.y - ch * 0.5f),
+                                 ImVec2(cx + cw * 0.5f, at.y + ch * 0.5f),
+                                 alpha * Opacity, IM_COL32_WHITE, arrow < 0);
+    } else {
+        const float x = at.x + float(arrow) * (r + S(5.0f)), h = S(6.0f);
+        draw->AddTriangleFilled(ImVec2(x, at.y - h), ImVec2(x + float(arrow) * h, at.y), ImVec2(x, at.y + h),
+                                fallback_col);
+    }
+}
+
+/// A member's marker centred on `at` using authentic Bloodborne HUD medallions from common.tpf.dcx.
 void Marker(ImDrawList* draw, ImVec2 at, int place, const bbcoop_compass_marker& marker, int arrow) {
     using Ui::S;
+    using GPiece = BbGrimoireArt::Piece;
     const bool down = marker.vital == BBCOOP_VITAL_DOWN, dead = marker.vital == BBCOOP_VITAL_DEAD;
     const float pulse = 0.5f + 0.5f * std::sin(float(ImGui::GetTime()) * 4.0f);
-    const float r = down ? S(17.0f) : S(13.0f);
+    const float r = down ? S(17.0f) : S(14.0f);
     const ImU32 color = down ? Party::Blood((0.75f + 0.25f * pulse) * Opacity) : Gray(dead ? 0.5f : 1.0f);
-    draw->AddCircleFilled(ImVec2(at.x + S(1.0f), at.y + S(1.5f)), r + S(1.5f), Faded(0, 0, 0, 0.55f), 32);
+    draw->AddCircleFilled(ImVec2(at.x + S(1.0f), at.y + S(1.5f)), r + S(2.0f), Faded(0, 0, 0, 0.55f), 32);
     using BbPartyIcons::Icon;
-    if (down && Party::Icon(draw, Icon::Downed, at, r * 2.6f, Opacity)) {
-        // The badge's own ring fills red with the revive, as on the party list.
+    if (down && BbGrimoireArt::Has(GPiece::HudBloodSkull)) {
+        if (BbGrimoireArt::Has(GPiece::CrimsonGlow)) {
+            const float gr = r * 1.45f;
+            BbGrimoireArt::DrawPiece(draw, GPiece::CrimsonGlow, ImVec2(at.x - gr, at.y - gr),
+                                     ImVec2(at.x + gr, at.y + gr), (0.45f + 0.30f * pulse) * Opacity);
+        }
+        const float sh = r * 1.10f;
+        BbGrimoireArt::DrawPiece(draw, GPiece::HudBloodSkull,
+                                 ImVec2(at.x - sh * 0.93f, at.y - sh),
+                                 ImVec2(at.x + sh * 0.93f, at.y + sh), Opacity);
+        const float top = -IM_PI * 0.5f;
+        draw->PathArcTo(at, r + S(2.5f), top, top + 2.0f * IM_PI * std::clamp(marker.revive, 0.0f, 1.0f), 48);
+        draw->PathStroke(Party::Blood((0.85f + 0.15f * pulse) * Opacity), 0, S(2.6f));
+    } else if (dead && BbGrimoireArt::Has(GPiece::HudMsgSkull)) {
+        const float sh = r * 1.05f;
+        BbGrimoireArt::DrawPiece(draw, GPiece::HudMsgSkull, ImVec2(at.x - sh, at.y - sh),
+                                 ImVec2(at.x + sh, at.y + sh), 0.72f * Opacity, IM_COL32(190, 185, 178, 255));
+    } else if (down && Party::Icon(draw, Icon::Downed, at, r * 2.6f, Opacity)) {
         Party::RingShare(draw, at, r * 2.6f, BbPartyIcons::DownedRing, marker.revive,
                          (0.8f + 0.2f * pulse) * Opacity);
     } else if (dead && Party::Icon(draw, Icon::Fallen, at, r * 2.6f, 0.6f * Opacity)) {
     } else {
-        draw->AddCircleFilled(at, r, Faded(0.06f, 0.05f, 0.05f, 0.88f), 32);
+        draw->AddCircleFilled(at, r, Faded(0.05f, 0.04f, 0.04f, 0.88f), 32);
         if (ImTextureData* face = dead ? nullptr : Portrait(place, marker)) {
-            const float f = r - S(1.0f);
+            const float f = r - S(1.5f);
             draw->AddImage(face->GetTexRef(), ImVec2(at.x - f, at.y - f), ImVec2(at.x + f, at.y + f), ImVec2(0, 0),
                           ImVec2(1, 1), Faded(1, 1, 1, 1));
+        } else if (!dead && BbGrimoireArt::Has(GPiece::HudHunterCloak)) {
+            const float f = r * 0.82f;
+            BbGrimoireArt::DrawPiece(draw, GPiece::HudHunterCloak, ImVec2(at.x - f, at.y - f),
+                                     ImVec2(at.x + f, at.y + f), Opacity);
         } else {
             const std::string initial = Initial(marker.name[0] != '\0' ? marker.name : Ui::T("Hunter", "Охотник"));
             const float size = S(17.0f);
@@ -4182,18 +4331,20 @@ void Marker(ImDrawList* draw, ImVec2 at, int place, const bbcoop_compass_marker&
             Party::Text(draw, serif_font, size, ImVec2(at.x, at.y - extent.y * 0.5f),
                         Gray(dead ? 0.5f : 1.0f), initial.c_str(), 0.5f);
         }
-        draw->AddCircle(at, r, color, 32, S(2.0f));
+        if (BbGrimoireArt::Has(GPiece::HudRingMetal)) {
+            const float rr = r * 1.18f;
+            BbGrimoireArt::DrawPiece(draw, GPiece::HudRingMetal, ImVec2(at.x - rr, at.y - rr),
+                                     ImVec2(at.x + rr, at.y + rr), Opacity);
+        } else {
+            draw->AddCircle(at, r, color, 32, S(2.0f));
+        }
         if (down) {
-            // No badge art: the revive's share as a red arc round the ring.
             const float top = -IM_PI * 0.5f;
             draw->PathArcTo(at, r + S(3.0f), top, top + 2.0f * IM_PI * std::clamp(marker.revive, 0.0f, 1.0f), 48);
             draw->PathStroke(Party::Blood(0.9f * Opacity), 0, S(3.0f));
         }
     }
-    if (arrow != 0) {
-        const float x = at.x + arrow * (r + S(5.0f)), h = S(6.0f);
-        draw->AddTriangleFilled(ImVec2(x, at.y - h), ImVec2(x + arrow * h, at.y), ImVec2(x, at.y + h), color);
-    }
+    DrawCompassChevron(draw, at, r, arrow, 0.95f, color);
     char line[40];
     if (down) {
         std::snprintf(line, sizeof(line), marker.distance < 10.0f ? "%d%%  %.1f m" : "%d%%  %.0f m",
@@ -4205,8 +4356,7 @@ void Marker(ImDrawList* draw, ImVec2 at, int place, const bbcoop_compass_marker&
                 down ? Faded(1.0f, 0.52f, 0.46f, 1.0f) : Gray(dead ? 0.6f : 0.95f), line, 0.5f);
 }
 
-/// Kaniel 2026-10-20: a bloodstain as a drop of blood, in the compass's gray on a soft shadow (the
-/// game has no icon of its own for one): its point up, round below, centred on `at`, `r` high.
+/// Kaniel 2026-10-20: fallback geometric drop when common.tpf.dcx is unavailable.
 void Drop(ImDrawList* draw, ImVec2 at, float r, ImU32 color, ImU32 shadow) {
     const ImVec2 belly(at.x, at.y + r * 0.28f);
     const float round = r * 0.62f;
@@ -4216,36 +4366,45 @@ void Drop(ImDrawList* draw, ImVec2 at, float r, ImU32 color, ImU32 shadow) {
                             ImVec2(at.x - round * 0.93f, belly.y - round * 0.37f), color);
 }
 
-/// This player's bloodstain on the compass: the drop and its distance under it; `arrow` as a member
-/// marker's.
+/// This player's bloodstain on the compass: authentic Blood Dreg icon + distance.
 void StainMarker(ImDrawList* draw, ImVec2 at, const bbcoop_compass_stain& stain, int arrow) {
     using Ui::S;
-    const float r = S(11.0f);
-    Drop(draw, at, r, Gray(0.95f), Faded(0, 0, 0, 0.45f));
-    if (arrow != 0) {
-        const float x = at.x + arrow * (r + S(4.0f)), h = S(5.0f);
-        draw->AddTriangleFilled(ImVec2(x, at.y - h), ImVec2(x + arrow * h, at.y), ImVec2(x, at.y + h), Gray(0.9f));
+    const float r = S(13.0f);
+    if (BbGrimoireArt::Has(BbGrimoireArt::Piece::HudBloodDreg)) {
+        draw->AddCircleFilled(ImVec2(at.x + S(1.0f), at.y + S(1.5f)), r, Faded(0, 0, 0, 0.45f), 24);
+        BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::HudBloodDreg,
+                                 ImVec2(at.x - r, at.y - r), ImVec2(at.x + r, at.y + r), Opacity * 0.95f);
+    } else {
+        Drop(draw, at, S(11.0f), Gray(0.95f), Faded(0, 0, 0, 0.45f));
     }
+    DrawCompassChevron(draw, at, r * 0.85f, arrow, 0.9f, Gray(0.9f));
     char line[48];
     std::snprintf(line, sizeof(line), stain.distance < 10.0f ? "%.1f m" : "%.0f m", stain.distance);
-    Party::Text(draw, sans_font, S(12.0f), ImVec2(at.x, at.y + r + S(3.0f)), Gray(0.85f), line, 0.5f);
+    Party::Text(draw, sans_font, S(12.0f), ImVec2(at.x, at.y + r + S(2.0f)), Gray(0.85f), line, 0.5f);
 }
 
 void Strip(ImDrawList* draw, float y) {
     using Ui::S;
     constexpr float Pi = 3.14159265f;
     const float mid = game.x + game.w * 0.5f, half = S(280.0f);
-    // The shade behind it, fading out to both ends; no frame.
-    const ImU32 shade = Faded(0.02f, 0.02f, 0.02f, 0.50f), clear = Party::Rgba(0, 0, 0, 0);
-    draw->AddRectFilledMultiColor(ImVec2(mid - half, y - S(10.0f)), ImVec2(mid, y + S(10.0f)), clear, shade,
+    // Soft smoke backdrop fading out cleanly to both ends.
+    const ImU32 shade = Faded(0.02f, 0.02f, 0.02f, 0.52f), clear = Party::Rgba(0, 0, 0, 0);
+    draw->AddRectFilledMultiColor(ImVec2(mid - half, y - S(12.0f)), ImVec2(mid, y + S(12.0f)), clear, shade,
                                   shade, clear);
-    draw->AddRectFilledMultiColor(ImVec2(mid, y - S(10.0f)), ImVec2(mid + half, y + S(10.0f)), shade, clear,
+    draw->AddRectFilledMultiColor(ImVec2(mid, y - S(12.0f)), ImVec2(mid + half, y + S(12.0f)), shade, clear,
                                   clear, shade);
-    // The line, fading out to both ends, as the game's dialog borders.
+    // Authentic Bloodborne gothic filigree arch ornament subtly crowning the top compass strip.
+    if (BbGrimoireArt::Has(BbGrimoireArt::Piece::HudCompassArch)) {
+        const float aw = S(420.0f), ah = S(32.0f);
+        BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::HudCompassArch,
+                                 ImVec2(mid - aw * 0.5f, y - ah + S(4.0f)),
+                                 ImVec2(mid + aw * 0.5f, y + S(4.0f)), Opacity * 0.65f);
+    }
+    // The baseline, fading out to both ends, as Bloodborne's HUD borders.
     const int pieces = 24;
     for (int i = 0; i < pieces; ++i) {
         const float t0 = float(i) / pieces, t1 = float(i + 1) / pieces;
-        const float a = 0.8f * std::sin(Pi * (t0 + t1) * 0.5f);
+        const float a = 0.78f * std::sin(Pi * (t0 + t1) * 0.5f);
         draw->AddLine(ImVec2(mid - half + 2 * half * t0, y), ImVec2(mid - half + 2 * half * t1, y), Gray(a),
                       S(1.0f));
     }
@@ -4263,9 +4422,11 @@ void Strip(ImDrawList* draw, float y) {
         const float h = major ? S(6.0f) : S(3.5f);
         draw->AddLine(ImVec2(x, y - h), ImVec2(x, y + h), Gray(a), S(major ? 1.5f : 1.0f));
     }
-    // Straight ahead: a small notch above the line.
-    draw->AddTriangleFilled(ImVec2(mid - S(5.0f), y - S(14.0f)), ImVec2(mid + S(5.0f), y - S(14.0f)),
-                            ImVec2(mid, y - S(7.0f)), Gray(0.9f));
+    // Straight-ahead center pointer: crisp gothic diamond with subtle lantern glow.
+    const float dn = S(4.5f);
+    const float cy = y - S(11.0f);
+    draw->AddQuadFilled(ImVec2(mid, cy - dn), ImVec2(mid + dn, cy), ImVec2(mid, cy + dn), ImVec2(mid - dn, cy),
+                        Gray(0.95f));
     // The bloodstain first: the members' markers go over it.
     if (view.has_stain) {
         const bbcoop_compass_stain& stain = view.stain;
@@ -4362,13 +4523,28 @@ ImU32 Edge(float alpha) {
     return Compass::Faded(0.02f, 0.02f, 0.02f, 0.9f * alpha);
 }
 
-/// The mark centred on `at`, `r` its ring's radius: a 3 px ring (at 1080p) round a dot.
+/// Authentic Bloodborne metallic echo ring + subtle warm glow for 3D & compass pings.
 void Mark(ImDrawList* draw, ImVec2 at, float r, float alpha) {
     using Ui::S;
-    draw->AddCircle(at, r, Edge(alpha), 32, S(6.0f));
-    draw->AddCircleFilled(at, r * 0.32f + S(1.5f), Edge(alpha), 16);
-    draw->AddCircle(at, r, Compass::Gray(alpha), 32, S(3.0f));
-    draw->AddCircleFilled(at, r * 0.32f, Compass::Gray(alpha), 16);
+    using GPiece = BbGrimoireArt::Piece;
+    if (BbGrimoireArt::Has(GPiece::HudRingMetal)) {
+        if (BbGrimoireArt::Has(GPiece::AmberGlow)) {
+            const float gr = r * 1.9f;
+            BbGrimoireArt::DrawPiece(draw, GPiece::AmberGlow, ImVec2(at.x - gr, at.y - gr),
+                                     ImVec2(at.x + gr, at.y + gr), alpha * 0.55f);
+        }
+        const float mr = r * 1.35f;
+        BbGrimoireArt::DrawPiece(draw, GPiece::HudRingMetal, ImVec2(at.x - mr, at.y - mr),
+                                 ImVec2(at.x + mr, at.y + mr), alpha * 0.95f);
+        const float d = r * 0.42f;
+        draw->AddQuadFilled(ImVec2(at.x, at.y - d), ImVec2(at.x + d, at.y), ImVec2(at.x, at.y + d),
+                            ImVec2(at.x - d, at.y), Compass::Gray(alpha));
+    } else {
+        draw->AddCircle(at, r, Edge(alpha), 32, S(6.0f));
+        draw->AddCircleFilled(at, r * 0.32f + S(1.5f), Edge(alpha), 16);
+        draw->AddCircle(at, r, Compass::Gray(alpha), 32, S(3.0f));
+        draw->AddCircleFilled(at, r * 0.32f, Compass::Gray(alpha), 16);
+    }
 }
 
 /// A chevron beside a mark of radius `r`, pointing `angle` (radians on the screen, 0 right).
@@ -4483,12 +4659,25 @@ void Draw() {
                   watching);
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
     const BbPartyLayout::Rect stage = BbPartyLayout::Stage(game); // the game's 16:9 screen
-    Party::Text(draw, sans_font, S(18.0f), ImVec2(stage.x + stage.w * 0.5f, stage.y + stage.h * 0.86f),
-                Ui::Plain(0.9f), line, 0.5f);
+    const float mid = stage.x + stage.w * 0.5f, y = stage.y + stage.h * 0.86f;
+    ImFont* font = MenuArt::Font();
+    const float w = S(380.0f);
+    const ImU32 band = Party::Rgba(0.02f, 0.02f, 0.02f, 0.56f), clear = Party::Rgba(0, 0, 0, 0);
+    draw->AddRectFilledMultiColor(ImVec2(mid - w * 0.5f, y - S(10.0f)), ImVec2(mid, y + S(32.0f)),
+                                  clear, band, band, clear);
+    draw->AddRectFilledMultiColor(ImVec2(mid, y - S(10.0f)), ImVec2(mid + w * 0.5f, y + S(32.0f)),
+                                  band, clear, clear, band);
+    Party::Text(draw, font, S(20.0f), ImVec2(mid, y), Ui::Plain(0.95f), line, 0.5f);
+    if (BbGrimoireArt::Has(BbGrimoireArt::Piece::DividerOrn)) {
+        const float dw = S(240.0f), dh = S(18.0f);
+        BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::DividerOrn,
+                                 ImVec2(mid - dw * 0.5f, y + S(26.0f)),
+                                 ImVec2(mid + dw * 0.5f, y + S(26.0f) + dh), 0.70f);
+    }
     // Kaniel 2026-10-19: which button votes, as the game's icon.
     const Ui::Keys::Hint keys[] = {{"Options", nullptr, T("Skip", "Пропустить")}};
-    ImGui::PushFont(MenuArt::Font(), 18.0f);
-    Ui::Keys::Guide(draw, keys, stage.x, stage.x + stage.w, stage.y + stage.h * 0.86f + S(62.0f));
+    ImGui::PushFont(font, 18.0f);
+    Ui::Keys::Guide(draw, keys, stage.x, stage.x + stage.w, y + S(62.0f));
     ImGui::PopFont();
 }
 
@@ -4556,8 +4745,39 @@ void Draw() {
         break;
     }
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
-    Party::Text(draw, sans_font, S(24.0f), ImVec2(game.x + game.w * 0.5f, game.y + game.h * 0.16f),
-                Party::Blood(0.95f), line, 0.5f);
+    ImFont* font = MenuArt::Font();
+    const float mid = game.x + game.w * 0.5f, y = game.y + game.h * 0.16f;
+    const float sz = S(26.0f);
+    const ImVec2 ts = font->CalcTextSizeA(sz, FLT_MAX, 0.0f, line);
+    const float bw = ts.x + S(160.0f);
+    const ImU32 band = Party::Rgba(0.04f, 0.01f, 0.01f, 0.65f), clear = Party::Rgba(0, 0, 0, 0);
+    draw->AddRectFilledMultiColor(ImVec2(mid - bw * 0.5f, y - S(10.0f)), ImVec2(mid, y + ts.y + S(14.0f)),
+                                  clear, band, band, clear);
+    draw->AddRectFilledMultiColor(ImVec2(mid, y - S(10.0f)), ImVec2(mid + bw * 0.5f, y + ts.y + S(14.0f)),
+                                  band, clear, clear, band);
+    using GPiece = BbGrimoireArt::Piece;
+    if (BbGrimoireArt::Has(GPiece::CrimsonGlow)) {
+        const float gr = S(58.0f);
+        BbGrimoireArt::DrawPiece(draw, GPiece::CrimsonGlow,
+                                 ImVec2(mid - ts.x * 0.5f - S(26.0f) - gr * 0.5f, y + ts.y * 0.5f - gr * 0.5f),
+                                 ImVec2(mid - ts.x * 0.5f - S(26.0f) + gr * 0.5f, y + ts.y * 0.5f + gr * 0.5f), 0.55f);
+    }
+    if (BbGrimoireArt::Has(GPiece::IconSinister)) {
+        const float bh = S(32.0f);
+        const float bx = mid - ts.x * 0.5f - S(26.0f);
+        const float by = y + ts.y * 0.5f;
+        BbGrimoireArt::DrawPiece(draw, GPiece::IconSinister,
+                                 ImVec2(bx - bh * 0.5f, by - bh * 0.5f),
+                                 ImVec2(bx + bh * 0.5f, by + bh * 0.5f), 0.95f);
+    }
+    Party::Text(draw, font, sz, ImVec2(mid, y), Party::Blood(0.96f), line, 0.5f);
+    if (BbGrimoireArt::Has(GPiece::DividerOrn)) {
+        const float dw = std::max(S(260.0f), ts.x + S(80.0f)), dh = S(20.0f);
+        BbGrimoireArt::DrawPiece(draw, GPiece::DividerOrn,
+                                 ImVec2(mid - dw * 0.5f, y + ts.y + S(6.0f)),
+                                 ImVec2(mid + dw * 0.5f, y + ts.y + S(6.0f) + dh), 0.72f,
+                                 IM_COL32(215, 110, 100, 255));
+    }
 }
 
 } // namespace Invasion
@@ -6095,6 +6315,56 @@ bool UpdateVisible() {
             prev_invites = snap.invite_count;
             prev_members = snap.member_count;
             prev_in_team = snap.in_team != 0;
+
+            // Background Ready-Guest auto-launch on the Title Screen: even if a ready guest closed
+            // Multiplayer (Esc / F2) while waiting on the Title Menu, launch straight into the hunt
+            // the instant the leader starts the team!
+            static bool bg_title_launch_fired = false;
+            if (!snap.in_team || !snap.started || snap.playing) {
+                bg_title_launch_fired = false;
+            } else if (!Team::open && !Joining::open && !BbGrimoireLobby::IsAnimatingOut() &&
+                       snap.menu && !snap.leader && !bg_title_launch_fired &&
+                       BbGameMenu::IsDirectTitleLaunchReady()) {
+                bool self_ready = false;
+                for (int i = 0; i < snap.member_count; ++i) {
+                    if (std::strcmp(snap.members[i].id, snap.me) == 0 && snap.members[i].ready != 0) {
+                        self_ready = true;
+                        break;
+                    }
+                }
+                if (self_ready) {
+                    std::vector<BbGameMenu::SaveSlotInfo> slots;
+                    int last_slot = -1;
+                    if (BbGameMenu::ReadSaveSlots(slots, last_slot) && !slots.empty()) {
+                        const BbGameMenu::SaveSlotInfo* chosen = nullptr;
+                        const int pref_slot = BbGrimoireLobby::SelectedSaveSlot();
+                        if (pref_slot >= 0) {
+                            for (const auto& s : slots) {
+                                if (s.slot == pref_slot) {
+                                    chosen = &s;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!chosen) {
+                            for (const auto& s : slots) {
+                                if (s.slot == last_slot) {
+                                    chosen = &s;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!chosen) chosen = &slots.front();
+                        bg_title_launch_fired = true;
+                        char payload[128];
+                        std::snprintf(payload, sizeof(payload), "%d:join|%s", chosen->slot, chosen->name.c_str());
+                        bbcoop_lobby_request(BBCOOP_TEAM_TITLE_LAUNCH, payload);
+                        if (BbGameMenu::RequestDirectTitleLaunch(chosen->slot)) {
+                            BbUiSfx::Play(BbUiSfx::Sound::BellHost);
+                        }
+                    }
+                }
+            }
         }
     }
     if (Team::open != was_team) {
@@ -6207,8 +6477,8 @@ void PrepareTextures(bool menu_open, bool quit_open) {
     if (Party::shown || Joining::open) {
         Party::LoadGauge();
     }
-    if (Team::open || Joining::open || Map::open || Party::shown || SkipVote::shown ||
-        TeamTravel::shown) {
+    if (Team::open || Joining::open || Map::open || Party::shown || Compass::shown ||
+        Pings::shown || Invasion::shown || SkipVote::shown || TeamTravel::shown) {
         MenuArt::Load();
     }
     MenuArt::LoadLanguage();
@@ -6222,6 +6492,8 @@ void Draw(vk::Rect2D game, bool menu_open, bool quit_open) {
     if (!initialized || !bbcoop_active()) {
         return;
     }
+    // Always start HUD overlays at full master alpha (Grimoire fade-out sets < 1.0 later).
+    BbGrimoireArt::SetMasterAlpha(1.0f);
     const BbPartyLayout::Rect frame{float(game.offset.x), float(game.offset.y),
                                     float(game.extent.width), float(game.extent.height)};
     BbPartyLayout::Shift hud_shift{};

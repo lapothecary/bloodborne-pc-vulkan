@@ -131,6 +131,7 @@ constexpr u64 ContinueFunctorVtable = 0x533bcf0;
 constexpr u64 GameDataManGlobal = 0x553b130;    // GameDataMan* (+0x50 profile->+0x7d0 last_slot, +0x58 save_list)
 constexpr u64 BindCommandList = 0x1bea820;      // (out_step, menu, cmd_list_mc): binds Title/Startup menu items
 constexpr u64 TitleMenuBindRet = 0x1b4adb8;     // return address of BindCommandList inside TitleMenuBuilder (0x1b4a3d0)
+constexpr u64 TitleMenuStepTick = 0x1c1d420;    // vtable 0x5345ee0[3]: ticks CommandList MenuStep every frame
 
 const u8 MsgLookupPrologue[] = {0x89, 0xf0, 0x48, 0x8b, 0x77, 0x08, 0x48, 0x8b, 0x34, 0xc6};
 const u8 AddPageItemPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
@@ -916,6 +917,12 @@ struct CapturedContinueFunctor {
 CapturedContinueFunctor g_continue_functor{};
 std::atomic<bool> g_native_mp_title_active{false};
 std::atomic<int> g_pending_title_launch_slot{-1};
+// Root Title Menu step tracking (vtable 0x5345ee0, returned in *out by BindCommandList at
+// TitleMenuBindRet 0x1b4adb8) so direct launch works from ANY entry point on the Title Screen
+// (Title -> Multiplayer, F2 shortcut, or background Ready-guest auto-launch).
+std::atomic<void*> g_title_menu_step{nullptr};
+std::atomic<long long> g_title_menu_step_alive_ms{0};
+void* g_direct_continue_child = nullptr; // driven strictly on the game menu thread inside TitleMenuStepTickHook
 
 void ReleaseMenuStep(void* child) {
     if (!child) return;
@@ -4405,12 +4412,14 @@ using LookupFn = const char16_t* (PS4_SYSV_ABI*)(void*, u32, u32, u32);
 using AddFn = void* (PS4_SYSV_ABI*)(void*, void*, void*, void*);
 using AddTitleFn = void* (PS4_SYSV_ABI*)(void*, void*, void*, u64);
 using BindCommandListFn = void* (PS4_SYSV_ABI*)(void*, void*, void*);
+using TitleMenuStepTickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
 using DeserializeOptionsFn = int (PS4_SYSV_ABI*)(BbMenuEngine::CSOptionsData*, void*);
 using CommitPageToOptionsFn = void (PS4_SYSV_ABI*)(BbMenuEngine::CSOptionsData*, const void*);
 LookupFn lookup_original = nullptr;
 AddFn add_original = nullptr;
 AddTitleFn add_title_item_original = nullptr;
 BindCommandListFn bind_command_list_original = nullptr;
+TitleMenuStepTickFn title_menu_step_tick_original = nullptr;
 DeserializeOptionsFn deserialize_options_original = nullptr;
 CommitPageToOptionsFn commit_page_to_options_original = nullptr;
 std::atomic<const void*> screen_sound_text{nullptr};
@@ -4651,10 +4660,76 @@ void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 
 
 void* PS4_SYSV_ABI BindCommandListHook(void* out, void* menu, void* cmd_list_mc) {
     const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
-    if (ret_va == TitleMenuBindRet && exit_game_name != 0) {
-        AddItem(menu, exit_game_name, exit_game_help, reinterpret_cast<void*>(&ExitGameFactory));
+    if (ret_va == TitleMenuBindRet) {
+        if (g_direct_continue_child) {
+            ReleaseMenuStep(g_direct_continue_child);
+            g_direct_continue_child = nullptr;
+        }
+        g_title_menu_step.store(nullptr, std::memory_order_release);
+        if (exit_game_name != 0) {
+            AddItem(menu, exit_game_name, exit_game_help, reinterpret_cast<void*>(&ExitGameFactory));
+        }
     }
-    return bind_command_list_original(out, menu, cmd_list_mc);
+    void* ret = bind_command_list_original(out, menu, cmd_list_mc);
+    if (ret_va == TitleMenuBindRet && out) {
+        g_title_menu_step.store(*static_cast<void**>(out), std::memory_order_release);
+    }
+    return ret;
+}
+
+u64 PS4_SYSV_ABI TitleMenuStepTickHook(void* step, void* step_ctx) {
+    if (step && step == g_title_menu_step.load(std::memory_order_acquire)) {
+        g_title_menu_step_alive_ms.store(NowSteadyMs(), std::memory_order_release);
+        void* widget = *reinterpret_cast<void**>(static_cast<u8*>(step) + 0xd0);
+        // Drive an active F2 / background direct-launch Continue step with Bloodborne's real step_ctx!
+        if (g_direct_continue_child) {
+            auto* vt = *reinterpret_cast<void* const* const*>(g_direct_continue_child);
+            using TickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
+            const u64 res = reinterpret_cast<TickFn>(vt[3])(g_direct_continue_child, step_ctx);
+            const u32 code = static_cast<u32>(res & 0xFFFFFFFFULL);
+            if (code >= MenuStepSucceeded) {
+                ReleaseMenuStep(g_direct_continue_child);
+                g_direct_continue_child = nullptr;
+                if (code == MenuStepSucceeded && widget) {
+                    // Verified at eboot.bin 0x1c1d8ef..0x1c1d912: setting widget+0x1c0 = 2 makes
+                    // TitleMenuStep::Tick run its native 0x1c1d940 teardown and return 2 ->
+                    // TitleState2_A (0x195cb70) -> State 6 (TitleLoadState).
+                    *reinterpret_cast<u64*>(static_cast<u8*>(widget) + 0x1c0) = MenuStepSucceeded;
+                    g_title_menu_step.store(nullptr, std::memory_order_release);
+                    std::printf("Game menu: direct F2/background Continue completed (code=2) -> entering TitleLoadState\n");
+                    std::fflush(stdout);
+                    return title_menu_step_tick_original(step, step_ctx);
+                }
+                std::printf("Game menu: direct F2/background Continue aborted (code=%u)\n", code);
+                std::fflush(stdout);
+            }
+            return MenuStepRunning;
+        }
+        // Start a pending F2 / background Ready-guest direct launch once widget exists & Grimoire closes.
+        if (widget && !g_native_mp_title_active.load(std::memory_order_acquire) &&
+            bbcoop_team_screen() == 0 && !BbGrimoireLobby::IsAnimatingOut()) {
+            const int launch_slot = g_pending_title_launch_slot.exchange(-1, std::memory_order_acq_rel);
+            if (launch_slot >= 0 && launch_slot < 10 && g_continue_functor.vtable &&
+                g_continue_functor.title_ctx && BbGameMenu::SetSelectedSaveSlot(launch_slot)) {
+                using ContinueBuildFn = void*(PS4_SYSV_ABI*)(void*, void*, void*);
+                void* child = nullptr;
+                Game<ContinueBuildFn>(ContinueStepBuildFn)(&child, &g_continue_functor, widget);
+                if (child) {
+                    g_direct_continue_child = child;
+                    std::printf("Game menu: direct F2/background Title launch -> native Continue slot %d\n",
+                                launch_slot);
+                    std::fflush(stdout);
+                    return MenuStepRunning;
+                }
+            }
+        }
+        const u64 r = title_menu_step_tick_original(step, step_ctx);
+        if ((r & 0xFFFFFFFFULL) >= MenuStepSucceeded) {
+            g_title_menu_step.store(nullptr, std::memory_order_release);
+        }
+        return r;
+    }
+    return title_menu_step_tick_original(step, step_ctx);
 }
 
 /// `jmp hook` at the function (via a near thunk); its moved prologue + `jmp` back is the original.
@@ -4777,6 +4852,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         Detour(image, BindCommandList, AddPageItemPrologue, sizeof(AddPageItemPrologue),
                reinterpret_cast<void*>(&BindCommandListHook),
                reinterpret_cast<void**>(&bind_command_list_original), cursor) &&
+        Detour(image, TitleMenuStepTick, AddPageItemPrologue, sizeof(AddPageItemPrologue),
+               reinterpret_cast<void*>(&TitleMenuStepTickHook),
+               reinterpret_cast<void**>(&title_menu_step_tick_original), cursor) &&
         Detour(image, BbMenuEngine::Vma::DeserializeOptionsData, AddPageItemPrologue,
                sizeof(AddPageItemPrologue), reinterpret_cast<void*>(&DeserializeOptionsHook),
                reinterpret_cast<void**>(&deserialize_options_original), cursor) &&
@@ -5150,8 +5228,14 @@ bool SetSelectedSaveSlot(int slot) {
 }
 
 bool IsDirectTitleLaunchReady() {
-    return g_native_mp_title_active.load(std::memory_order_acquire) &&
-           g_continue_functor.vtable != nullptr && g_continue_functor.title_ctx != nullptr;
+    if (!g_continue_functor.vtable || !g_continue_functor.title_ctx) {
+        return false;
+    }
+    if (g_native_mp_title_active.load(std::memory_order_acquire)) {
+        return true;
+    }
+    return g_title_menu_step.load(std::memory_order_acquire) != nullptr &&
+           (NowSteadyMs() - g_title_menu_step_alive_ms.load(std::memory_order_acquire)) < 600;
 }
 
 bool RequestDirectTitleLaunch(int slot) {

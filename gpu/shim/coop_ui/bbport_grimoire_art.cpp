@@ -66,6 +66,18 @@ constexpr PieceSource kSources[int(Piece::Count)] = {
     {"MENU_Icon_00001", {80, 240, 160, 320}, AlphaMode::Opaque, 1.0f},  // [1,3] Old Hunter Bell
     {"MENU_Icon_00001", {480, 400, 560, 480}, AlphaMode::Opaque, 1.0f}, // [6,5] Top-Hat Messenger
     {"MENU_Common_00100", {0, 240, 80, 320}, AlphaMode::Opaque, 1.0f},  // [0,3] Clockwork Gear
+    // Authentic in-game HUD art decoded from player's common.tpf.dcx (pixel-verified bounds)
+    {"MENU_Common_00091", {759, 112, 807, 160}, AlphaMode::Opaque, 1.0f},    // HUD Blood Vial tile (48x48)
+    {"MENU_Common_00091", {817, 111, 865, 159}, AlphaMode::Opaque, 1.0f},    // HUD Quicksilver Bullet tile (48x48)
+    {"MENU_Common_00100", {880, 80, 960, 160}, AlphaMode::Opaque, 1.0f},     // [11,1] Tricorne Hunter Cloak
+    {"MENU_Common_00100", {240, 0, 320, 80}, AlphaMode::Opaque, 1.0f},       // [3,0] Hunter Weapon Strike
+    {"MENU_Common_00091", {835, 241, 878, 287}, AlphaMode::Opaque, 1.0f},    // Crimson Diamond Blood Skull (Downed)
+    {"MENU_Common_00091", {784, 241, 827, 287}, AlphaMode::Opaque, 1.0f},    // Dark Diamond Skull (Give Up)
+    {"MENU_Icon_00001", {400, 240, 480, 320}, AlphaMode::Opaque, 1.0f},      // [5,3] Messenger-on-Skull (Fallen)
+    {"MENU_Icon_00001", {0, 240, 80, 320}, AlphaMode::Opaque, 1.0f},         // [0,3] Blood Dreg (Bloodstain)
+    {"MENU_Common_00091", {608, 60, 632, 84}, AlphaMode::LumaAlpha, 1.50f},  // Clean Metallic Ring (24x24)
+    {"MENU_Common_00003", {30, 59, 448, 106}, AlphaMode::LumaAlpha, 1.30f},  // Gothic Filigree Arch (Compass)
+    {"MENU_Common_00003", {198, 111, 209, 132}, AlphaMode::Opaque, 1.0f},    // Native HUD Chevron Arrow (11x21)
 };
 
 std::array<ImTextureData*, int(Piece::Count)> g_tex{};

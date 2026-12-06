@@ -52,7 +52,12 @@ if (NOT jj_failed AND working_copy MATCHES "^([0-9a-f]+) (true|false) ?(.*)$")
 else()
     execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${SOURCE}"
                     OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    execute_process(COMMAND git status --porcelain --untracked-files=no WORKING_DIRECTORY "${SOURCE}"
+    # Ignore tracked prebuilt binaries rewritten during Linux/Windows CI (libbb_gx_engine_native.a,
+    # out/gpu/libbbgpu.so) so release builds never embed a spurious "-dirty" suffix.
+    execute_process(COMMAND git status --porcelain --untracked-files=no -- .
+                            ":!dantelion_gx/build_win32/libbb_gx_engine_native.a"
+                            ":!out/"
+                    WORKING_DIRECTORY "${SOURCE}"
                     OUTPUT_VARIABLE changes OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
     if (NOT changes STREQUAL "")
         set(dirty TRUE)

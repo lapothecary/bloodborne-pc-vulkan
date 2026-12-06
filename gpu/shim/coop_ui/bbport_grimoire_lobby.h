@@ -43,6 +43,9 @@ bool ConsumeSuppressOpenSfx();
 /// Thread-safe: true while the closing fade/slide-out animation is still finishing.
 bool IsAnimatingOut();
 
+/// Returns the last character save slot chosen in the Grimoire (0..9), or -1 if none yet.
+int SelectedSaveSlot();
+
 /// Draws the interactive full-screen Open Grimoire Multiplayer screen for the current frame.
 void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float base_scale, bool in_world);
 

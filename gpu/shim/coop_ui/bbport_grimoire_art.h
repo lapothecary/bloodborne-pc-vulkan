@@ -49,6 +49,18 @@ enum class Piece : int {
     IconOldBell,
     IconTopHat,
     IconGear,
+    // Authentic in-game HUD art decoded directly from common.tpf.dcx (zero custom SVGs)
+    HudVial,
+    HudBullet,
+    HudHunterCloak,
+    HudWeaponStrike,
+    HudBloodSkull,
+    HudPoisonSkull,
+    HudMsgSkull,
+    HudBloodDreg,
+    HudRingMetal,
+    HudCompassArch,
+    HudChevron,
     Count
 };
 

@@ -35,6 +35,50 @@ std::vector<std::uint8_t> ReadFile(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
+// PS4 dumps on Linux may use either lowercase ("map/mapstudio") or mixed case ("map/MapStudio").
+// Fast path checks the exact path first; on miss, resolves each missing component case-insensitively.
+std::filesystem::path ResolveCaseInsensitive(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return path;
+#else
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) {
+        return path;
+    }
+    auto lower_ascii = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        }
+        return s;
+    };
+    std::filesystem::path cur;
+    for (const auto& part : path) {
+        if (part.empty()) continue;
+        std::filesystem::path candidate = cur.empty() ? part : (cur / part);
+        if (std::filesystem::exists(candidate, ec)) {
+            cur = std::move(candidate);
+            continue;
+        }
+        if (cur.empty() || !std::filesystem::is_directory(cur, ec)) {
+            return path;
+        }
+        const std::string want = lower_ascii(part.string());
+        bool matched = false;
+        for (const auto& entry : std::filesystem::directory_iterator(cur, ec)) {
+            if (lower_ascii(entry.path().filename().string()) == want) {
+                cur = entry.path();
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            return path;
+        }
+    }
+    return cur.empty() ? path : cur;
+#endif
+}
+
 std::vector<std::uint8_t> ReadGameFile(const std::string& relative) {
 #ifdef _WIN32
     // The drawing threads (the worker's and ChartArea's) all read through here: each yields to
@@ -49,7 +93,7 @@ std::vector<std::uint8_t> ReadGameFile(const std::string& relative) {
     if (!bbcoop_game_file(("dvdroot_ps4/" + relative).c_str(), path, sizeof(path))) {
         return {};
     }
-    return ReadFile(std::filesystem::u8path(path));
+    return ReadFile(ResolveCaseInsensitive(std::filesystem::u8path(path)));
 }
 
 /// Bytes [offset, offset + size) of a file of the game's (a texture archive's piece).
@@ -58,7 +102,7 @@ std::vector<std::uint8_t> ReadGameRange(const std::string& relative, std::uint64
     if (!bbcoop_game_file(("dvdroot_ps4/" + relative).c_str(), path, sizeof(path))) {
         return {};
     }
-    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+    std::ifstream file(ResolveCaseInsensitive(std::filesystem::u8path(path)), std::ios::binary);
     std::vector<std::uint8_t> bytes(size);
     file.seekg(std::streamoff(offset));
     file.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(size));
@@ -285,7 +329,8 @@ extern "C" int bbport_prepare_map(const char* dvdroot, const char* user_dir) {
     const std::filesystem::path root = std::filesystem::u8path(dvdroot);
     std::vector<std::uint32_t> areas;
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator(root / "map" / "MapStudio", error)) {
+    const std::filesystem::path map_studio_dir = ResolveCaseInsensitive(root / "map" / "MapStudio");
+    for (const auto& entry : std::filesystem::directory_iterator(map_studio_dir, error)) {
         // mAA_BB_00_00.msb.dcx: one area; the others (_00_01, …) are its variants.
         const std::string name = entry.path().filename().string();
         unsigned aa = 0, bb = 0;
@@ -303,9 +348,11 @@ extern "C" int bbport_prepare_map(const char* dvdroot, const char* user_dir) {
 #else
     setenv("BB_GPU_USER_DIR", user_dir, 1);
 #endif
-    const BbMapArt::ReadFile read = [&](const std::string& relative) { return ReadFile(root / relative); };
+    const BbMapArt::ReadFile read = [&](const std::string& relative) {
+        return ReadFile(ResolveCaseInsensitive(root / relative));
+    };
     const BbMapArt::ReadRange read_range = [&](const std::string& relative, std::uint64_t offset, std::uint64_t size) {
-        std::ifstream file(root / relative, std::ios::binary);
+        std::ifstream file(ResolveCaseInsensitive(root / relative), std::ios::binary);
         std::vector<std::uint8_t> bytes(size);
         file.seekg(std::streamoff(offset));
         file.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(size));

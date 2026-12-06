@@ -27,6 +27,8 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 
+extern "C" int runtime_pad_prompt_device(void);
+
 namespace BbGrimoireLobby {
 namespace {
 
@@ -2840,11 +2842,17 @@ void DrawFooterActions(ImDrawList* draw, const GrimoireLayout& l, const bbcoop_l
         }
     }
 
-    // Subtle keybind legend cleanly below the book bottom leather rim
+    // Subtle keybind legend cleanly below the book bottom leather rim (adapts to KB/M vs Gamepad)
     ImGui::PushFont(font, 16.5f * fr);
-    const char* footer_hint =
-        T("LMB Select   ·   RMB / Esc Back   ·   Wheel Scroll   ·   L1 / R1 Tabs   ·   F2 Toggle Multiplayer   ·   M World Map",
-          "ЛКМ Выбор   ·   ПКМ / Esc Назад   ·   Колесо Прокрутка   ·   L1 / R1 Вкладки   ·   F2 Мультиплеер   ·   M Карта");
+    const int ctype = BbSettings::Get().control_type.load(std::memory_order_relaxed);
+    const bool use_pad_legend =
+        (ctype == BbSettings::ControlGamepadPS || ctype == BbSettings::ControlGamepadXbox) ||
+        (ctype == BbSettings::ControlAuto && (runtime_pad_prompt_device() == 0 || runtime_pad_prompt_device() == 1));
+    const char* footer_hint = use_pad_legend
+        ? T("D-Pad Navigate   ·   Confirm / Back   ·   L1 / R1 Tabs   ·   F2 Multiplayer   ·   Hold Touchpad Map",
+            "Крестовина Выбор   ·   Подтвердить / Назад   ·   L1 / R1 Вкладки   ·   F2 Мультиплеер   ·   Удерж. Touchpad Карта")
+        : T("LMB Select   ·   RMB / Esc Back   ·   Wheel Scroll   ·   F2 Toggle Multiplayer   ·   M World Map",
+            "ЛКМ Выбор   ·   ПКМ / Esc Назад   ·   Колесо Прокрутка   ·   F2 Мультиплеер   ·   M Карта");
     const std::string fit_hint = FitText(footer_hint, l.display.x - l.S(48.0f));
     const ImVec2 hsz = ImGui::CalcTextSize(fit_hint.c_str());
     draw->AddText(ImVec2((l.display.x - hsz.x) * 0.5f, l.hint_y - hsz.y * 0.5f), ColDim(0.92f), fit_hint.c_str());
@@ -3051,6 +3059,10 @@ bool ConsumeSuppressOpenSfx() {
 
 bool IsAnimatingOut() {
     return g_animating_out.load(std::memory_order_acquire);
+}
+
+int SelectedSaveSlot() {
+    return g.selected_slot;
 }
 
 void Draw(const bbcoop_lobby& lobby, ImFont* menu_font, float /*base_scale*/, bool in_world) {
