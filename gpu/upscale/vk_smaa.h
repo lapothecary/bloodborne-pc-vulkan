@@ -32,17 +32,23 @@ public:
 
     /// Records the three SMAA 1x Ultra passes (plus the SMAA T2x temporal resolve pass when
     /// `temporal` is true) over `color` (sampled in `color_layout` through `color_view`, a UNORM
-    /// view) of `width` x `height`. The result is Output(), RGBA8 in the GENERAL layout, readable
-    /// by any later command. False: nothing recorded.
+    /// view) of `width` x `height`. `subsample_phase` is 1 or 2 when 2-phase SMAA T2x RGSS
+    /// subpixel jitter is active, or 0 when unjittered. The result is Output(), RGBA8 in the
+    /// GENERAL layout, readable by any later command. False: nothing recorded.
     bool Record(vk::ImageView color_view, vk::ImageLayout color_layout, u32 width, u32 height,
-                bool temporal = false, bool reset_history = false);
+                bool temporal = false, bool reset_history = false, u32 subsample_phase = 0);
+
+    /// Records native Vulkan FXAA 3.11 High Quality (single compute pass) over `color` (sampled
+    /// in `color_layout` through `color_view`, a UNORM view) of `width` x `height`. The result is
+    /// Output(), RGBA8 in the GENERAL layout. False: nothing recorded.
+    bool RecordFxaa(vk::ImageView color_view, vk::ImageLayout color_layout, u32 width, u32 height);
 
     [[nodiscard]] vk::Image Output() const {
         return last_output;
     }
 
 private:
-    bool EnsureImages(u32 width, u32 height, bool temporal);
+    bool EnsureImages(u32 width, u32 height, bool temporal, bool fxaa_only = false);
     void UploadLookupTextures();
 
     const Instance& instance;
@@ -55,6 +61,7 @@ private:
     vk::UniquePipeline weights_pipeline;
     vk::UniquePipeline blend_pipeline;
     vk::UniquePipeline resolve_pipeline;
+    vk::UniquePipeline fxaa_pipeline;
     VideoCore::HostImage area_image, search_image; ///< SMAA's precomputed lookup textures
     vk::UniqueImageView area_view, search_view;
     bool uploaded = false;
@@ -65,7 +72,6 @@ private:
     std::array<VideoCore::HostImage, 2> history_images{};
     std::array<vk::UniqueImageView, 2> history_views{};
     u32 history_next = 0;
-    u32 frame_parity = 0;
     bool history_valid = false;
     int last_reported_mode = -1;
     vk::Image last_output{};

@@ -519,7 +519,13 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             v.fps_limit = (hz >= 30) ? hz : 0;
         } else {
             v.fps_limit_auto = false;
-            v.fps_limit = (i <= 0) ? 0 : std::clamp(i, 30, 5000);
+            v.fps_limit = (i <= 0) ? 0 : std::clamp(i, 15, 5000);
+        }
+    } else if (key == "background_fps_limit") {
+        if (value == "off" || value == "0" || i <= 0) {
+            v.background_fps_limit = 0;
+        } else {
+            v.background_fps_limit = std::clamp(i, 15, 5000);
         }
     } else if (key == "present_mode" || key == "vsync") {
         std::string lower = value;
@@ -1226,6 +1232,11 @@ void Load() {
             Set(v, "fps_limit", env);
         }
     }
+    if (const char* env = std::getenv("BB_BG_FPS_LIMIT")) {
+        if (env[0] != '\0') {
+            Set(v, "background_fps_limit", env);
+        }
+    }
     if (!v.vsync_mode_chosen.load()) {
         if (const char* env = std::getenv("BB_PRESENT_MODE")) {
             if (env[0] != '\0') {
@@ -1264,6 +1275,7 @@ void Load() {
         v.effects[4] = (v.aa_mode.load() == AaFxaa);
     }
     BbFrameRate::SetLimit(v.fps_limit.load());
+    BbFrameRate::SetBackgroundLimit(v.background_fps_limit.load());
     v.startup_preset = v.preset;
     v.startup_upscaler = v.upscaler;
     v.startup_object_motion = v.object_motion;
@@ -1602,6 +1614,7 @@ void Save() {
     put("anisotropic", std::to_string(v.anisotropic.load()));
     put("audio_mode", AudioModeName(v.audio_mode.load()));
     put("fps_limit", v.fps_limit_auto.load() ? std::string("auto") : std::to_string(v.fps_limit.load()));
+    put("background_fps_limit", std::to_string(v.background_fps_limit.load()));
     put("present_mode", PresentModeKey(v.vsync_mode.load()));
     put("low_latency", LowLatencyModeKey(v.low_latency.load()));
     put("ui_upscale", flag(v.ui_upscale.load()));
@@ -1754,6 +1767,7 @@ bool ReloadExternalIfModified() {
     std::fclose(file);
     last_known_ini_mtime_ns.store(mtime, std::memory_order_relaxed);
     BbFrameRate::SetLimit(v.fps_limit.load());
+    BbFrameRate::SetBackgroundLimit(v.background_fps_limit.load());
     if (runtime_pad_reload_bindings) {
         runtime_pad_reload_bindings();
     }

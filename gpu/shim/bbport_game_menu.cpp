@@ -435,6 +435,7 @@ enum DisplayItem : int {
     DispItemResolution,
     DispItemWindowMode,
     DispItemFpsLimit,
+    DispItemBackgroundFps,
     DispItemVsync,
     DispItemLowLatency,
     DispItemAntiAliasing,
@@ -2246,7 +2247,7 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
 
 // ---- Scrollable 9-item System -> Display Window ----
 constexpr int GameAaEffectIdx = 4; // "effect_game_aa" in BbSettings::Effects
-constexpr int FpsPresets[] = {0, 30, 60, 72, 75, 90, 100, 120, 144, 165, 170, 180, 200, 240, 280, 300, 360, 480};
+constexpr int FpsPresets[] = {0, 15, 30, 60, 72, 75, 90, 100, 120, 144, 165, 170, 180, 200, 240, 280, 300, 360, 480};
 constexpr int FpsPresetCount = int(sizeof(FpsPresets) / sizeof(FpsPresets[0]));
 constexpr int AnisoValues[] = {1, 4, 8, 16};
 constexpr int AnisoValueCount = 4;
@@ -2383,6 +2384,31 @@ std::vector<int> BuildFpsValuesList(int* out_cur_idx) {
                 cur_idx = i;
                 break;
             }
+        }
+    }
+    if (out_cur_idx) *out_cur_idx = cur_idx;
+    return vals;
+}
+
+std::vector<int> BuildBackgroundFpsValuesList(int* out_cur_idx) {
+    std::vector<int> vals;
+    vals.reserve(MaxChoicesPerSlot);
+    for (int p : FpsPresets) {
+        vals.push_back(p); // 0 = Off, followed by 15, 30, 60, ...
+    }
+    const int cur = std::max(0, BbSettings::Get().background_fps_limit.load(std::memory_order_relaxed));
+    if (cur > 0 && std::find(vals.begin(), vals.end(), cur) == vals.end() &&
+        int(vals.size()) < MaxChoicesPerSlot) {
+        vals.push_back(cur);
+    }
+    if (vals.size() > 1) {
+        std::sort(vals.begin() + 1, vals.end());
+    }
+    int cur_idx = 0;
+    for (int i = 0; i < int(vals.size()); ++i) {
+        if (vals[i] == cur) {
+            cur_idx = i;
+            break;
         }
     }
     if (out_cur_idx) *out_cur_idx = cur_idx;
@@ -2553,6 +2579,26 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
                 const int base_fps = (mon_hz >= 60 && fps >= mon_hz) ? std::max(30, fps / fg_mult) : fps;
                 const std::string en = fmt::format("{} -> {} FPS", base_fps, base_fps * fg_mult);
                 add_choice(en.c_str(), en.c_str());
+            } else {
+                bool is_preset = false;
+                for (int p : FpsPresets) {
+                    if (p == fps) is_preset = true;
+                }
+                const std::string en = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Custom)", fps);
+                const std::string ru = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Свой)", fps);
+                add_choice(en.c_str(), ru.c_str());
+            }
+        }
+        out_selected_idx = std::clamp(cur_idx, 0, int(out_choices.size()) - 1);
+        return;
+    }
+
+    if (item_idx == DispItemBackgroundFps) {
+        int cur_idx = 0;
+        const std::vector<int> bg_vals = BuildBackgroundFpsValuesList(&cur_idx);
+        for (int fps : bg_vals) {
+            if (fps <= 0) {
+                add_choice("Off", "Выкл");
             } else {
                 bool is_preset = false;
                 for (int p : FpsPresets) {
@@ -2801,6 +2847,26 @@ void RefreshDisplaySlotTexts(int slot) {
             }
             const std::string en = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Custom)", fps);
             const std::string ru = is_preset ? fmt::format("{} FPS", fps) : fmt::format("{} FPS (Свой)", fps);
+            SetDynamic(val_id, en.c_str(), ru.c_str());
+        }
+        return;
+    }
+
+    if (item_idx == DispItemBackgroundFps) {
+        SetDynamic(name_id, "Background FPS", "Фоновый FPS");
+        SetDynamic(help_id,
+                   "Frame rate limit when the game window is unfocused or minimized (Off uses FPS Limit; applies live)",
+                   "Лимит кадров, когда окно игры не в фокусе или свёрнуто (Выкл — как Лимит FPS; применяется сразу)");
+        const int bg_fps = std::max(0, s.background_fps_limit.load(std::memory_order_relaxed));
+        if (bg_fps <= 0) {
+            SetDynamic(val_id, "Off", "Выкл");
+        } else {
+            bool is_preset = false;
+            for (int p : FpsPresets) {
+                if (p == bg_fps) is_preset = true;
+            }
+            const std::string en = is_preset ? fmt::format("{} FPS", bg_fps) : fmt::format("{} FPS (Custom)", bg_fps);
+            const std::string ru = is_preset ? fmt::format("{} FPS", bg_fps) : fmt::format("{} FPS (Свой)", bg_fps);
             SetDynamic(val_id, en.c_str(), ru.c_str());
         }
         return;
@@ -3157,6 +3223,22 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
                 if (changed) {
                     BbSettings::Save();
                 }
+            }
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemBackgroundFps) {
+        const std::vector<int> bg_vals = BuildBackgroundFpsValuesList(nullptr);
+        if (!bg_vals.empty()) {
+            const int chosen = bg_vals[std::clamp(choice_idx, 0, int(bg_vals.size()) - 1)];
+            const bool changed = chosen != s.background_fps_limit.load(std::memory_order_relaxed);
+            s.background_fps_limit = chosen;
+            BbFrameRate::SetBackgroundLimit(chosen);
+            if (changed) {
+                BbSettings::Save();
             }
         }
         RefreshDisplaySlotTexts(slot);
@@ -4170,6 +4252,8 @@ void ResetDisplayPageToDefaults() {
     const int target_fps = (mon_hz >= 30) ? mon_hz : 0;
     s.fps_limit = target_fps;
     BbFrameRate::SetLimit(target_fps);
+    s.background_fps_limit = 0;
+    BbFrameRate::SetBackgroundLimit(0);
     SetSharpnessStep(4, false);
     s.texture_quality = 0;
     s.texture_quality_chosen = false;

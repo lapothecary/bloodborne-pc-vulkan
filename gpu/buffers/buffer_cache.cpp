@@ -4660,6 +4660,23 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     QueuePromotions(submitted);
 }
 
+std::string BufferCache::DescribeArenaBinds() {
+    const u64 calls = arena_bind_calls.load(std::memory_order_relaxed);
+    if (calls == 0) {
+        return {};
+    }
+    const u64 signaled = arena_bind_signaled.load(std::memory_order_relaxed);
+    const auto [result, done] =
+        instance.GetDevice().getSemaphoreCounterValue(memory_semaphore.Handle());
+    return fmt::format(
+        "  Arena binds: {} vkQueueBindSparse calls ({} ranges); signaled {}, GPU at {}{}\n", calls,
+        arena_bind_ranges.load(std::memory_order_relaxed), signaled,
+        result == vk::Result::eSuccess ? done : 0ull,
+        result == vk::Result::eSuccess && done < signaled
+            ? " (submissions after it wait for an incomplete bind)"
+            : "");
+}
+
 void BufferCache::ReportArenaBinds() {
     const u64 signaled = arena_bind_signaled.load(std::memory_order_relaxed);
     const auto [result, done] =

@@ -12,6 +12,7 @@
 
 namespace BbFrameRate {
 void SetLimit(int) {}
+void SetBackgroundLimit(int) {}
 } // namespace BbFrameRate
 namespace BbSysInfo {
 std::string RedactHomePath(std::string_view path) {
@@ -252,6 +253,22 @@ int main() {
     assert(std::abs(s.hdr_peak_nits.load() - 1400.0f) < 1e-3f);
     assert(std::abs(s.hdr_paper_white.load() - 260.0f) < 1e-3f);
     assert(std::abs(s.hdr_color_preserve.load() - 0.65f) < 1e-3f);
+
+    // 15 FPS general mode and Background FPS limit persistence round-trip.
+    s.fps_limit_auto = false;
+    s.fps_limit = 15;
+    s.background_fps_limit = 15;
+    BbSettings::Save();
+    s.fps_limit = 60;
+    s.background_fps_limit = 0;
+    BbSettings::Load();
+    assert(!s.fps_limit_auto.load() && s.fps_limit.load() == 15);
+    assert(s.background_fps_limit.load() == 15);
+    s.background_fps_limit = 0;
+    BbSettings::Save();
+    s.background_fps_limit = 30;
+    BbSettings::Load();
+    assert(s.background_fps_limit.load() == 0);
 
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, and native CSOptionsData");

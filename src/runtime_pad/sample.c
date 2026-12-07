@@ -64,6 +64,24 @@ static int map_hold_step(MapHold *h, int down, int side, uint64_t now, int *clic
 static MapHold map_hold;
 static int coop_hold_after_capture;
 
+/* Suppresses any mouse button that was already physically held when gameplay mouse capture
+ * resumed (e.g. the LMB click that confirmed an NPC dialog choice, closed a menu/overlay, or
+ * refocused the window) until that physical button is released. */
+static SDL_MouseButtonFlags filter_captured_mouse_buttons(SDL_MouseButtonFlags raw_mouse,
+                                                          int mouse_active,
+                                                          SDL_MouseButtonFlags *suppressed_mask,
+                                                          int *was_active) {
+    if (!mouse_active) {
+        *suppressed_mask=raw_mouse;
+        *was_active=0;
+        return 0;
+    }
+    if (!*was_active) *suppressed_mask|=raw_mouse;
+    *was_active=1;
+    *suppressed_mask&=raw_mouse;
+    return raw_mouse & ~(*suppressed_mask);
+}
+
 static void sample_host(PadData *d) {
     report_guest_heap();
     memset(d,0,sizeof(*d));
@@ -89,14 +107,21 @@ static void sample_host(PadData *d) {
     int wheel_up=0, wheel_down=0;
     bbgpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
     const int captured=bbgpu_mouse_captured();
+    static SDL_MouseButtonFlags mouse_capture_mask=0;
+    static int prev_mouse_active=0;
+    const SDL_MouseButtonFlags raw_mouse=
+        SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
     if (bbgpu_overlay_captures_input()) {
+        filter_captured_mouse_buttons(raw_mouse,0,&mouse_capture_mask,&prev_mouse_active);
         memset(&map_hold,0,sizeof(map_hold));
         apply_mouse_look(d,0,0,d->timestamp,0);
         return;
     } /* menu open: neutral input */
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
-    mouse_buttons=captured && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
     const int pad_only=steam_pad_only(g);
+    const int mouse_active=captured && !pad_only && !bbgpu_pointer_wanted();
+    mouse_buttons=filter_captured_mouse_buttons(raw_mouse,mouse_active,&mouse_capture_mask,
+                                                &prev_mouse_active);
     atomic_store_explicit(&steam_only_now,pad_only,memory_order_relaxed);
     if (pad_only) {
         k=NULL; mouse_buttons=0; wheel_up=wheel_down=0; mouse_dx=mouse_dy=0;

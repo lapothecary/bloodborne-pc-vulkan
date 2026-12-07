@@ -11,6 +11,7 @@
 
 namespace BbFrameRate {
 void SetLimit(int) {}
+void SetBackgroundLimit(int) {}
 } // namespace BbFrameRate
 namespace BbSysInfo {
 std::string RedactHomePath(std::string_view path) {

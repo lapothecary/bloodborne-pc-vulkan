@@ -8,6 +8,7 @@
 
 #include "bbport_settings.h"
 #include "core/emulator_settings.h"
+#include "render/vk_breadcrumbs.h"
 #include "sdl_window.h"
 #include "vulkan/instance.h"
 #include "vulkan/low_latency.h"
@@ -207,8 +208,11 @@ void Swapchain::Create(u32 width_, u32 height_) {
                 extent.height, vk::to_string(present_mode).c_str(), image_count, requested_images,
                 use_hdr ? 1 : 0);
     views.resize(image_count);
-    acquired.resize(image_count);
+    const u32 acquire_count = std::max(image_count, 8u);
+    acquired.resize(acquire_count);
+    acquired_submit_ticks.assign(acquire_count, 0);
     present_ready.resize(image_count);
+    image_submit_ticks.assign(image_count, 0);
     for (u32 i = 0; i < image_count; ++i) {
         views[i] = Check<"create swapchain view">(device.createImageView({
             .image = images[i],
@@ -216,13 +220,17 @@ void Swapchain::Create(u32 width_, u32 height_) {
             .format = format.format,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         }));
-        acquired[i] = Check<"create swapchain semaphore">(device.createSemaphore({}));
         present_ready[i] = Check<"create swapchain semaphore">(device.createSemaphore({}));
         SetObjectName(device, images[i], "swapchain image {}", i);
         SetObjectName(device, views[i], "swapchain view {}", i);
-        SetObjectName(device, acquired[i], "swapchain acquired {}", i);
         SetObjectName(device, present_ready[i], "swapchain present ready {}", i);
     }
+    for (u32 i = 0; i < acquire_count; ++i) {
+        acquired[i] = Check<"create swapchain semaphore">(device.createSemaphore({}));
+        SetObjectName(device, acquired[i], "swapchain acquired {}", i);
+    }
+    acquire_fence = Check<"create swapchain acquire fence">(device.createFence({}));
+    SetObjectName(device, acquire_fence, "swapchain acquire fence");
     frame_index = 0;
 }
 
@@ -242,9 +250,15 @@ void Swapchain::DestroyResources() {
     for (const auto semaphore : present_ready) {
         device.destroySemaphore(semaphore);
     }
+    if (acquire_fence) {
+        device.destroyFence(acquire_fence);
+        acquire_fence = vk::Fence{};
+    }
     views.clear();
     acquired.clear();
+    acquired_submit_ticks.clear();
     present_ready.clear();
+    image_submit_ticks.clear();
 }
 
 void Swapchain::Recreate(u32 width_, u32 height_) {
@@ -282,13 +296,51 @@ void Swapchain::UpdateHdrMetadata(float peak_nits, float paper_white) {
 }
 
 bool Swapchain::AcquireNextImage() {
-    const vk::Result result = instance.GetDevice().acquireNextImageKHR(
-        swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], VK_NULL_HANDLE,
+    const vk::Device device = instance.GetDevice();
+    const vk::Result result = device.acquireNextImageKHR(
+        swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], acquire_fence,
         &image_index);
     switch (result) {
-    case vk::Result::eSuccess:
+    case vk::Result::eSuccess: {
+        // Wait for the presentation engine to finish any prior vkQueuePresentKHR on image_index
+        // (including its wait on present_ready[image_index]) before vkQueueSubmit re-signals
+        // present_ready[image_index] (VUID-vkQueueSubmit-pSignalSemaphores-00067). On Linux
+        // Wayland Mailbox, skipping this allows a rapid back-to-back present to rebind
+        // present_ready[image_index] while the WSI thread is still waiting on it, creating a
+        // circular deadlock on the shared graphics queue channel. Waiting on the dedicated present
+        // thread also keeps unsignaled WSI acquires from head-of-line stalling draw_scheduler.
+        u32 waited_sec = 0;
+        for (;;) {
+            const vk::Result wait_res =
+                device.waitForFences(acquire_fence, vk::True, 1'000'000'000ull);
+            if (wait_res == vk::Result::eSuccess) {
+                break;
+            }
+            if (wait_res == vk::Result::eTimeout) {
+                ++waited_sec;
+                if (waited_sec == 2u || waited_sec == 10u) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Swapchain acquire fence pending for {} s (image={}, slot={})",
+                                waited_sec, image_index, frame_index);
+                }
+                continue;
+            }
+            if (wait_res == vk::Result::eErrorDeviceLost) {
+                Breadcrumbs::ReportDeviceLost("waiting for swapchain acquire");
+            }
+            Check<"wait for swapchain acquire fence">(wait_res);
+        }
+        Check<"reset swapchain acquire fence">(device.resetFences(acquire_fence));
         break;
+    }
     case vk::Result::eSuboptimalKHR:
+        // VK_SUBOPTIMAL_KHR still acquired an image and queued a signal on acquire_fence and
+        // acquired[frame_index]; drain acquire_fence before DestroyResources tears them down.
+        if (device.waitForFences(acquire_fence, vk::True, 200'000'000ull) == vk::Result::eSuccess) {
+            (void)device.resetFences(acquire_fence);
+        }
+        needs_recreation = true;
+        break;
     case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
     case vk::Result::eErrorUnknown:
@@ -314,7 +366,7 @@ bool Swapchain::Present() {
     } else {
         Check<"present">(result);
     }
-    frame_index = (frame_index + 1) % image_count;
+    frame_index = (frame_index + 1) % u32(acquired.size());
     return !needs_recreation;
 }
 

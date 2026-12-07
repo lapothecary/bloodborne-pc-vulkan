@@ -362,9 +362,11 @@ struct Values {
     std::atomic<int> anisotropic{16};
     /// Cross-platform audio output mode: 0 = Stereo, 1 = Headphones (7.1 HRTF), 2 = Surround (7.1).
     std::atomic<int> audio_mode{AudioStereo};
-    /// Persistent FPS limit (0 = Uncapped, or 30..5000; auto = monitor refresh Hz).
+    /// Persistent FPS limit (0 = Uncapped, or 15..5000; auto = monitor refresh Hz).
     std::atomic<int> fps_limit{0};
     std::atomic<bool> fps_limit_auto{true};
+    /// Persistent background FPS limit when unfocused/minimized (0 = Off / follow fps_limit, or 15..5000).
+    std::atomic<int> background_fps_limit{0};
     /// Swapchain VSync mode: 0 = Fast (Mailbox), 1 = On (Fifo), 2 = Off (Immediate).
     std::atomic<int> vsync_mode{VsyncFast};
     std::atomic<bool> vsync_mode_chosen{false};

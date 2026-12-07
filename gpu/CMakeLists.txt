@@ -173,11 +173,13 @@ add_own_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_ldr_comp LDR_OUTPUT=
 add_own_shader(upscale/shaders/fsr4_color.comp fsr4_decode_comp)
 add_own_shader(upscale/shaders/fsr4_color.comp fsr4_encode_comp ENCODE=1)
 add_own_shader(upscale/shaders/fsr4_reactive.comp fsr4_reactive_comp)
-# SMAA 1x Ultra / SMAA T2x for aa_mode=smaa / smaa_t2x (upscale/vk_smaa.cpp; third_party/smaa, MIT).
+# SMAA 1x Ultra / SMAA T2x for aa_mode=smaa / smaa_t2x (upscale/vk_smaa.cpp; third_party/smaa, MIT)
+# and native Vulkan FXAA 3.11 Quality for aa_mode=fxaa under NativePostFX.
 add_own_shader(upscale/shaders/smaa.comp smaa_edges_comp PASS=0)
 add_own_shader(upscale/shaders/smaa.comp smaa_weights_comp PASS=1)
 add_own_shader(upscale/shaders/smaa.comp smaa_blend_comp PASS=2)
 add_own_shader(upscale/shaders/smaa.comp smaa_resolve_comp PASS=3)
+add_own_shader(upscale/shaders/fxaa.comp fxaa_comp)
 add_own_shader(render/shaders/buffer_multi_copy.comp buffer_multi_copy_comp)
 add_own_shader(render/shaders/occlusion_resolve.comp occlusion_resolve_comp)
 add_own_shader(render/shaders/gpu_timestamp.comp gpu_timestamp_comp)
@@ -653,3 +655,9 @@ add_executable(crash-blackbox-test EXCLUDE_FROM_ALL ../tests/test_crash_blackbox
 target_include_directories(crash-blackbox-test PRIVATE .. . shim)
 target_compile_options(crash-blackbox-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_link_libraries(crash-blackbox-test PRIVATE bbgpu)
+
+add_executable(item-spawner-test EXCLUDE_FROM_ALL ../tests/test_item_spawner.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(item-spawner-test PRIVATE .. . shim)
+target_compile_options(item-spawner-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_link_libraries(item-spawner-test PRIVATE bbgpu)

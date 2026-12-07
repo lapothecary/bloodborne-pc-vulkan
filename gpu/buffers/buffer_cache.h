@@ -248,6 +248,7 @@ public:
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
     /// bbport (GPU watchdog): prints how far the GPU got with the arena binds (vkQueueBindSparse).
     void ReportArenaBinds();
+    std::string DescribeArenaBinds();
 
     /// bbport BB_GUEST_IN_PLACE: the game unmapped [addr, addr + size) (a guest thread): arena
     /// blocks bound to its memory there are unbound before the next binding (GPU side).

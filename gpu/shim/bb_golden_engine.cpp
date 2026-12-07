@@ -300,9 +300,12 @@ std::uint32_t GX_SYSV_ABI bb_direct_vk_motion_blur_scales(float* out_time_scale,
         // (`viewBytes[0x2969]` & `velWrap` binding). Keep Pass 0x2e active whenever temporal
         // upscaling or Frame Generation is active so skinned characters, cloth, and weapons retain
         // exact per-pixel motion vectors even when visual Motion Blur is turned Off.
+        const bool smaa_t2x_on =
+            (s.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff) &&
+            (s.aa_mode.load(std::memory_order_relaxed) == BbSettings::AaSmaaT2x);
         const bool need_vel_for_temporal =
             (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff) ||
-            (BbSettings::EffectiveFrameGen() != BbSettings::FrameGenOff);
+            (BbSettings::EffectiveFrameGen() != BbSettings::FrameGenOff) || smaa_t2x_on;
         return flags | (need_vel_for_temporal ? 4u : 0u);
     }
 

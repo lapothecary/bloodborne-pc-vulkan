@@ -50,6 +50,7 @@ namespace {
 using Addr = std::uintptr_t;
 
 constexpr Addr ImageBase = 0x800000000ull;
+constexpr Addr TextEnd = 0x2be0000;
 constexpr Addr CodeEnd = 0x50d96dc;
 
 constexpr Addr ListUpdate = 0x1acff30;
@@ -106,19 +107,25 @@ T Field(const std::uint8_t* object, std::size_t offset) {
     return value;
 }
 
-/// A function of the game (its usual prologue), from a vtable or a field.
+/// A function of the game inside its executable text/PLT segment (`0x1000 .. TextEnd`).
+/// Many of Bloodborne's menu `std::function` listeners (Inventory, Blood Gems, Equipment, Shop,
+/// Storage, Chalices) are frameless tail-call thunks (`mov esi, [rsi]; mov rdi, [rdi+8]; jmp`)
+/// without a `push rbp; mov rbp, rsp` prologue, so check the executable segment and readability
+/// instead of requiring `55 48 89 e5`.
 bool IsGameFunction(Addr address) {
-    if (address < At(0) || address >= At(CodeEnd)) {
+    if (address < At(0x1000) || address >= At(TextEnd)) {
         return false;
     }
-    std::uint8_t prologue[4] = {};
-    return Read(address, prologue, sizeof(prologue)) && prologue[0] == 0x55 &&
-           prologue[1] == 0x48 && prologue[2] == 0x89 && prologue[3] == 0xe5;
+    std::uint8_t byte = 0;
+    return Read(address, &byte, sizeof(byte));
 }
 
 Addr VirtualFunction(Addr object, std::size_t slot_offset) {
     const Addr vtable = Get<Addr>(object);
-    const Addr function = vtable ? Get<Addr>(vtable + slot_offset) : 0;
+    if (vtable < At(0x1000) || vtable >= At(0x6000000)) {
+        return 0;
+    }
+    const Addr function = Get<Addr>(vtable + slot_offset);
     return IsGameFunction(function) ? function : 0;
 }
 
@@ -164,7 +171,7 @@ public:
     void SetVisible(bool visible) {
         const Addr vtable = Field<Addr>(bytes, 0);
         const Addr set = vtable ? Get<Addr>(vtable + 8) : 0;
-        if (DisplayObject() && set >= At(0x1000) && set < At(CodeEnd)) {
+        if (DisplayObject() && IsGameFunction(set)) {
             using Fn = void(PS4_SYSV_ABI*)(void*, int);
             reinterpret_cast<Fn>(set)(bytes, visible ? 1 : 0);
         }
@@ -408,7 +415,7 @@ public:
         const Addr prov = Field<Addr>(c, Provider);
         const Addr vtbl = prov ? Get<Addr>(prov) : 0;
         const Addr fn = vtbl ? Get<Addr>(vtbl + 0x28) : 0;
-        if (fn < At(0x1000) || fn >= At(CodeEnd)) {
+        if (!IsGameFunction(fn)) {
             return false;
         }
         using Fn = void(PS4_SYSV_ABI*)(void*, void*);
@@ -549,8 +556,12 @@ bool InputBlocked() {
 
 bool InMenu() {
     const Addr flow = Get<Addr>(At(MenuFlow));
+    const Addr menu_man = Get<Addr>(At(InputBlock));
     const bool title = flow && !Get<std::uint8_t>(flow + 0xb11, 1);
-    const bool menu = flow && Get<Addr>(flow + 0xa88);
+    // `MenuFlow + 0xa88` holds the active Scaleform menu/dialog object; `MenuMan + 0x78` is the
+    // engine's dedicated SelectMenu / YesNoDialog flag (`eboot.bin 0x1c29a93`, `0x176b8ba`).
+    const bool menu = (flow && Get<Addr>(flow + 0xa88)) ||
+                      (menu_man && Get<std::uint32_t>(menu_man + 0x78) != 0);
     // The menu object going away is the menu closing: the list-focus tail (400 ms, for pop-up
     // lists that have no menu object) would keep the pointer ~0.4 s over the game after it.
     static std::atomic<bool> had_menu{false};
@@ -614,6 +625,47 @@ std::atomic<const void*> last_updated_list{nullptr};
 std::atomic<int> last_post_hover_cursor{-1};
 std::atomic<std::int64_t> direct_list_wheel_ms{0};
 
+/// Computes the narrow visual track rect of a Scaleform `ScrollBarV` movieclip.
+/// Native Bloodborne `ScrollBarV` containers (Inventory, Storage, Shop, Gems, Attire, etc.)
+/// can report a wide root `StageBounds` spanning the entire item list (~770 px), while the
+/// actual vertical thumb (`Bar`) and arrows (`ArrowUp`/`ArrowDown` or `GothicUp`/`GothicDown`)
+/// occupy a narrow strip along the right edge.
+bool ScrollBarTrackRect(Value& sb, Addr sb_obj, Rect& out) {
+    Rect root{};
+    if (!sb_obj || !Shown(sb_obj) || !StageBounds(sb_obj, root)) {
+        return false;
+    }
+    constexpr float MaxScrollBarWidth = 64.0f;
+    bool have_narrow_x = false;
+    float x1 = 1e9f, x2 = -1e9f;
+    for (const char* child_name : {"Bar", "ArrowUp", "ArrowDown", "GothicUp", "GothicDown"}) {
+        Value child;
+        sb.Child(child_name, child);
+        const Addr co = child.DisplayObject();
+        Rect cr{};
+        if (co && Shown(co) && StageBounds(co, cr) && (cr.x2 - cr.x1) > 0.5f &&
+            (cr.x2 - cr.x1) <= MaxScrollBarWidth) {
+            if (!have_narrow_x) {
+                x1 = cr.x1;
+                x2 = cr.x2;
+                have_narrow_x = true;
+            } else if (std::fabs(cr.CenterX() - (x1 + x2) * 0.5f) <= MaxScrollBarWidth) {
+                x1 = std::min(x1, cr.x1);
+                x2 = std::max(x2, cr.x2);
+            }
+        }
+    }
+    if (have_narrow_x && (x2 - x1) <= MaxScrollBarWidth) {
+        out = {x1, root.y1, x2, root.y2};
+        return true;
+    }
+    if ((root.x2 - root.x1) <= MaxScrollBarWidth) {
+        out = root;
+        return true;
+    }
+    return false;
+}
+
 /// The game's list update (0x1acff30) is about to run for `component`.
 void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot* registers) {
     auto* component = reinterpret_cast<std::uint8_t*>(registers->rdi);
@@ -634,6 +686,20 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
     const int count = Field<std::int32_t>(component, Count);
     const int lines = Field<std::int32_t>(component, Lines);
     const int per_line = Field<std::int32_t>(component, PerLine);
+
+    // Track whether a multi-row item list is actively focused on the same frame so clicking a
+    // companion horizontal category tab bar (e.g. Inventory/Shop/Storage top tabs) switches tabs
+    // cleanly without also firing Confirm (`Cross`) onto the newly-focused tab's first item.
+    static const std::uint8_t* last_multi_row_list = nullptr;
+    static std::int64_t last_multi_row_ms = 0;
+    const std::int64_t update_now_ms = NowMs();
+    if (lines > 1) {
+        last_multi_row_list = component;
+        last_multi_row_ms = update_now_ms;
+    }
+    const bool is_companion_tab_bar =
+        lines == 1 && per_line >= 3 && component != last_multi_row_list &&
+        (update_now_ms - last_multi_row_ms) < 60;
 
     const auto sync_list_scrollbar_arrows = [&]() {
         if (count > lines && lines > 0 && per_line == 1) {
@@ -707,7 +773,7 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
         if (list.MakeScrollBar(sb)) {
             const Addr sb_obj = sb.DisplayObject();
             Rect sb_rect{};
-            if (sb_obj && Shown(sb_obj) && StageBounds(sb_obj, sb_rect)) {
+            if (ScrollBarTrackRect(sb, sb_obj, sb_rect)) {
                 const float track_y1 = sb_rect.y1 + 16.0f;
                 const float track_y2 = sb_rect.y2 - 16.0f;
                 const float track_h = std::max(1.0f, track_y2 - track_y1);
@@ -720,7 +786,10 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
                     sync_list_scrollbar_arrows();
                     return;
                 }
-                const bool over_sb = x >= sb_rect.x1 - 18.0f && x <= sb_rect.x2 + 18.0f &&
+                std::uint64_t sb_item_slot = 0;
+                const bool over_item = list.ItemAt(x, y, sb_item_slot) >= 0;
+                const float left_pad = over_item ? 2.0f : 12.0f;
+                const bool over_sb = x >= sb_rect.x1 - left_pad && x <= sb_rect.x2 + 18.0f &&
                                      y >= sb_rect.y1 - 12.0f && y <= sb_rect.y2 + 12.0f;
                 if (clicked && over_sb && click.exchange(false, std::memory_order_relaxed)) {
                     nav_hover_locked.store(false, std::memory_order_relaxed);
@@ -828,7 +897,7 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
     }
     const bool ok = list.MoveTo(index, slot);
     last_post_hover_cursor.store(list.CursorIndex(), std::memory_order_relaxed);
-    if (ok && clicked) {
+    if (ok && clicked && !is_companion_tab_bar) {
         const std::uint32_t button = list.ClickButton(slot, x, y, ConfirmButton());
         presses.fetch_or(button, std::memory_order_relaxed);
         // A held click on a slider's arrow keeps moving it.

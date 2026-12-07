@@ -386,6 +386,13 @@ std::string BuildActiveSettingsLine() {
                           : (ll_mode == BbSettings::LowLatencyOn ? "Reflex(On)" : "Reflex(Off)"))
                    : (ll_mode != BbSettings::LowLatencyOff ? "AntiLag2(On)" : "AntiLag2(Off)"));
     const int cap = BbFrameRate::Limit();
+    const int bg_cap = BbFrameRate::BackgroundLimit();
+    char cap_str[32];
+    if (bg_cap > 0) {
+        std::snprintf(cap_str, sizeof(cap_str), "Cap %d/BG %d", cap, bg_cap);
+    } else {
+        std::snprintf(cap_str, sizeof(cap_str), "Cap %d", cap);
+    }
     const std::string up_label = FormatActiveUpscalerLabel();
     const char* preset_str = BbSettings::PresetName(BbSettings::RenderPreset());
     const int dlss_p = s.dlss_preset.load(std::memory_order_relaxed);
@@ -414,10 +421,10 @@ std::string BuildActiveSettingsLine() {
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
-        "Active Settings: %dx%d -> %dx%d (%s, %s, Cap %d, LL %s) | Up: %s (%s, P=%d, Jit=%d, FG=%s) | "
+        "Active Settings: %dx%d -> %dx%d (%s, %s, %s, LL %s) | Up: %s (%s, P=%d, Jit=%d, FG=%s) | "
         "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d Haze=%d CA=%d) | "
         "SSAO=%d SSR=%d SSGI=%d PCSS=%d HDR=%d TQ=%d SQ=%d AF=%dx",
-        rw, rh, out.width, out.height, win_str, vsync_str, cap, ll_str, up_label.c_str(), preset_str,
+        rw, rh, out.width, out.height, win_str, vsync_str, cap_str, ll_str, up_label.c_str(), preset_str,
         dlss_p, jitter_on, fg_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_on,
         haze_on, ca_on, ssao_on, ssr_on, ssgi_on, pcss_on, hdr_on, tq, sq, af);
     return std::string(buf);

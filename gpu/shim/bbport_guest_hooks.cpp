@@ -414,8 +414,11 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
                 // whenever temporal upscaling or Frame Generation is active so skinned characters,
                 // cloth, and weapons have exact per-pixel motion vectors even when visual Motion
                 // Blur (`settings.effects[2]`) is turned Off in Effects.
+                const bool smaa_t2x_on =
+                    (settings.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff) &&
+                    (settings.aa_mode.load(std::memory_order_relaxed) == BbSettings::AaSmaaT2x);
                 if (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerOff ||
-                    BbSettings::EffectiveFrameGen() != BbSettings::FrameGenOff) {
+                    BbSettings::EffectiveFrameGen() != BbSettings::FrameGenOff || smaa_t2x_on) {
                     want = 1;
                 }
             }

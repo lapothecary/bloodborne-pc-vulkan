@@ -418,6 +418,11 @@ std::array<float, 2> TemporalUpscaler::MtJitterForGuestFrame() const noexcept {
     }
     const u32 idx =
         (j_idx == 0u) ? ((delta - 1u) % phases + 1u) : ((j_idx - 1u + delta) % phases + 1u);
+    if (phases == 2u) {
+        // SMAA T2x 2-phase diagonal RGSS subpixel jitter (synchronized with subsampleIndices 1/2).
+        return (idx == 1u) ? std::array<float, 2>{-0.25f, -0.25f}
+                           : std::array<float, 2>{+0.25f, +0.25f};
+    }
     return {Halton(idx, 2) - 0.5f, Halton(idx, 3) - 0.5f};
 }
 
@@ -469,7 +474,12 @@ bool TemporalUpscaler::OnFrameStart() {
         failed = true;
     }
     const bool active = Active();
-    const bool jitter_on = active && settings.jitter && !BbToggle::Disabled(1u << 25);
+    const int aa_mode = settings.aa_mode.load(std::memory_order_relaxed);
+    const bool smaa_t2x_active =
+        !active && settings.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff &&
+        aa_mode == BbSettings::AaSmaaT2x;
+    const bool jitter_on =
+        (active || smaa_t2x_active) && settings.jitter && !BbToggle::Disabled(1u << 25);
     const int dlss_preset = [&] {
         const int p = settings.dlss_preset.load();
         if (settings.upscaler.load() == BbSettings::UpscalerOff) {
@@ -507,7 +517,7 @@ bool TemporalUpscaler::OnFrameStart() {
     }
     const bool changed = output_changed || applied_preset != preset || active != last_active ||
                          jitter_on != last_jitter || applied_upscaler != upscaler ||
-                         applied_dlss_preset != dlss_preset;
+                         applied_dlss_preset != dlss_preset || applied_aa_mode != aa_mode;
     if (applied_upscaler != upscaler || (output_changed && BbSettings::IsFsr4(upscaler))) {
         // A failed provider keeps a fatal flag internally; a user retry gets a fresh context, and
         // so does another output (one it could not do, 7680x2160, must not keep it off at 2560x1080).
@@ -549,6 +559,7 @@ bool TemporalUpscaler::OnFrameStart() {
     applied_output = output;
     applied_upscaler = upscaler;
     applied_dlss_preset = dlss_preset;
+    applied_aa_mode = aa_mode;
     last_active = active;
     last_jitter = jitter_on;
     dispatched_last_frame = false;
@@ -641,6 +652,16 @@ bool TemporalUpscaler::OnFrameStart() {
     if (!jitter_on) {
         jitter = {};
         mt_jitter_state.store(PackMtJitterState(next_eff_flips, jitter_index, 8u, false),
+                              std::memory_order_release);
+        return changed;
+    }
+    if (smaa_t2x_active) {
+        // SMAA T2x 2-phase diagonal RGSS subpixel jitter (Jimenez et al. SIGGRAPH 2012):
+        // phase 1 -> (-0.25, -0.25) -> subsampleIndices (1,1,1,0); phase 2 -> (+0.25, +0.25) -> (2,2,2,0).
+        jitter_index = (jitter_index % 2u) + 1u;
+        jitter = (jitter_index == 1u) ? std::array<float, 2>{-0.25f, -0.25f}
+                                      : std::array<float, 2>{+0.25f, +0.25f};
+        mt_jitter_state.store(PackMtJitterState(next_eff_flips, jitter_index, 2u, true),
                               std::memory_order_release);
         return changed;
     }
@@ -2279,6 +2300,17 @@ bool TemporalUpscaler::SmaaWanted() const {
            !Active() && camera_motion.Ready();
 }
 
+bool TemporalUpscaler::FxaaWanted() const {
+    const auto& s = BbSettings::Get();
+    const int aa = s.aa_mode.load(std::memory_order_relaxed);
+    return aa == BbSettings::AaFxaa && !Active() &&
+           s.native_postfx.load(std::memory_order_relaxed) && camera_motion.Ready();
+}
+
+bool TemporalUpscaler::PostLdrAaWanted() const {
+    return SmaaWanted() || FxaaWanted();
+}
+
 vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
     auto& color = texture_cache.GetImage(color_id);
     // Gamma-space RGBA8 (luma edges want it so), sampled through its own UNORM format.
@@ -2289,7 +2321,9 @@ vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
     if (!smaa) {
         smaa = std::make_unique<Smaa>(instance, scheduler);
     }
+    const bool is_fxaa = FxaaWanted();
     const bool temporal =
+        !is_fxaa &&
         BbSettings::Get().aa_mode.load(std::memory_order_relaxed) == BbSettings::AaSmaaT2x &&
         bool(camera_motion.Depth());
     scheduler.EndRendering();
@@ -2326,6 +2360,9 @@ vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
         }
         runtime.FlushBarriers();
     }
+    if (is_fxaa) {
+        return smaa->RecordFxaa(view, layout, w, h) ? smaa->Output() : vk::Image{};
+    }
     if (temporal) {
         if (!smaa->PrepareMotion(w, h)) {
             return {};
@@ -2333,7 +2370,9 @@ vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
         camera_motion.RecordMotion(depth_view, smaa->MotionView(), w, h);
     }
     const bool frame_reset = reset;
-    if (smaa->Record(view, layout, w, h, temporal, frame_reset)) {
+    const u32 subsample_phase =
+        (temporal && jitter[0] != 0.0f) ? (jitter[0] < 0.0f ? 1u : 2u) : 0u;
+    if (smaa->Record(view, layout, w, h, temporal, frame_reset, subsample_phase)) {
         if (temporal) {
             reset = false;
             dispatched_last_frame = true;
@@ -2423,8 +2462,8 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, u64 ps_hash, VideoCore::ImageId color
         }
         return;
     }
-    if (!Scaled() && !fg_wanted && vs_hash == ui_trigger_vs) {
-        if (!smaa_done && ldr_target && (!color || color == ldr_target) && SmaaWanted()) {
+    if (!Scaled() && !fg_wanted && (vs_hash == ui_trigger_vs || UiComposition::MovieShader(vs_hash))) {
+        if (!smaa_done && ldr_target && (!color || color == ldr_target) && PostLdrAaWanted()) {
             if (const vk::Image smoothed = RunSmaa(ldr_target)) {
                 auto& image = texture_cache.GetImage(ldr_target);
                 runtime.Transit(&image, vk::ImageLayout::eTransferDstOptimal,
@@ -2611,7 +2650,10 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
 
 void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId depth_id) {
     const auto& color = texture_cache.GetImage(color_id);
-    const bool smaa_active = !hdr_prepost_done && color_id == ldr_target && SmaaWanted();
+    const bool smaa_active = !hdr_prepost_done && color_id == ldr_target && PostLdrAaWanted();
+    const bool smaa_temporal =
+        smaa_active &&
+        BbSettings::Get().aa_mode.load(std::memory_order_relaxed) == BbSettings::AaSmaaT2x;
     const bool proxy_scene = camera_motion.Depth() && scene_targets.Reduced() &&
                              scene_targets.EligibleScene(color);
     const auto edges = UiComposition::ScreenEdges(target_width, target_height);
@@ -2733,7 +2775,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
         barrier.newLayout = vk::ImageLayout::eGeneral;
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
     });
-    if (!hdr_prepost_done) {
+    if (!hdr_prepost_done && !(smaa_temporal && smoothed)) {
         reset = true; // returning to 3D must not reuse history from before a menu/loading screen
     }
     // Support Frame Generation even when Upscaler is Off or SMAA/SMAA T2x: generate camera+object
@@ -3635,6 +3677,26 @@ void TemporalUpscaler::OnDisplayPassStart(VAddr address) {
                             ui_width, ui_height, static_cast<unsigned long long>(count));
             }
         }
+    } else if (finish_without_ui && !Scaled() && !FrameGenWanted() && !smaa_done && ldr_target &&
+               PostLdrAaWanted()) {
+        if (const vk::Image smoothed = RunSmaa(ldr_target)) {
+            auto& image = texture_cache.GetImage(ldr_target);
+            runtime.Transit(&image, vk::ImageLayout::eTransferDstOptimal,
+                            vk::PipelineStageFlagBits2::eCopy,
+                            vk::AccessFlagBits2::eTransferWrite);
+            runtime.FlushBarriers();
+            const vk::ImageCopy region{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .extent = {image.info.size.width, image.info.size.height, 1},
+            };
+            scheduler.Record([smoothed, target = image.GetImage(), region](vk::CommandBuffer cmd) {
+                cmd.copyImage(smoothed, vk::ImageLayout::eGeneral, target,
+                              vk::ImageLayout::eTransferDstOptimal, region);
+            });
+        }
+        smaa_done = true;
+        done_this_frame = true;
     }
     if (frame_generation) {
         if (ui_phase && !ui_in_place && ui_image && frame_generation->Wanted()) {

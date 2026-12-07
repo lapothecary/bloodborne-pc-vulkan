@@ -45,6 +45,9 @@ public:
     bool IsPresentable() const {
         return swapchain && !zero_extent;
     }
+    bool NeedsRecreation() const {
+        return needs_recreation;
+    }
     vk::Image Image() const {
         return images[image_index];
     }
@@ -80,6 +83,24 @@ public:
     vk::Semaphore GetPresentReadySemaphore() const {
         return present_ready[image_index];
     }
+    /// Timeline tick of the last present_scheduler submit that waited on the next acquire slot.
+    u64 PendingAcquireTick() const noexcept {
+        return frame_index < acquired_submit_ticks.size() ? acquired_submit_ticks[frame_index] : 0;
+    }
+    /// Timeline tick of the last present_scheduler submit that wrote and signaled the current image.
+    u64 PendingImageTick() const noexcept {
+        return image_index < image_submit_ticks.size() ? image_submit_ticks[image_index] : 0;
+    }
+    /// Records the present_scheduler timeline tick that consumes acquired[frame_index] and signals
+    /// present_ready[image_index] so neither binary semaphore is ever reused while still in flight.
+    void NotePresentSubmitted(u64 present_tick) noexcept {
+        if (frame_index < acquired_submit_ticks.size()) {
+            acquired_submit_ticks[frame_index] = present_tick;
+        }
+        if (image_index < image_submit_ticks.size()) {
+            image_submit_ticks[image_index] = present_tick;
+        }
+    }
 
 private:
     void ChooseFormat();
@@ -100,8 +121,11 @@ private:
     vk::CompositeAlphaFlagBitsKHR composite_alpha = vk::CompositeAlphaFlagBitsKHR::eOpaque;
     std::vector<vk::Image> images;
     std::vector<vk::ImageView> views;
-    std::vector<vk::Semaphore> acquired;      ///< per frame in flight
-    std::vector<vk::Semaphore> present_ready; ///< per image
+    std::vector<vk::Semaphore> acquired;      ///< per acquire slot (>= 8)
+    std::vector<u64> acquired_submit_ticks;   ///< present_scheduler tick consuming acquired[slot]
+    std::vector<vk::Semaphore> present_ready; ///< per swapchain image
+    std::vector<u64> image_submit_ticks;      ///< present_scheduler tick signaling present_ready[img]
+    vk::Fence acquire_fence{};                ///< ensures WSI finished prior present before reuse
     u32 width = 0;
     u32 height = 0;
     u32 image_count = 0;

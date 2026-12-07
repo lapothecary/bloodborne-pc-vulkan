@@ -9,6 +9,7 @@
 
 #include <vk_mem_alloc.h>
 
+#include "bbgpu/shaders/fxaa_comp.h"
 #include "bbgpu/shaders/smaa_blend_comp.h"
 #include "bbgpu/shaders/smaa_edges_comp.h"
 #include "bbgpu/shaders/smaa_resolve_comp.h"
@@ -118,14 +119,17 @@ Smaa::Smaa(const Instance& instance_, Scheduler& scheduler_)
     weights_pipeline = create(SMAA_WEIGHTS_COMP);
     blend_pipeline = create(SMAA_BLEND_COMP);
     resolve_pipeline = create(SMAA_RESOLVE_COMP);
+    fxaa_pipeline = create(FXAA_COMP);
 }
 
 Smaa::~Smaa() = default;
 
-bool Smaa::EnsureImages(u32 width, u32 height, bool temporal) {
+bool Smaa::EnsureImages(u32 width, u32 height, bool temporal, bool fxaa_only) {
     const bool size_changed = !output_image || width != image_width || height != image_height;
-    const bool need_temporal = temporal && (!motion_image || !history_images[0] || !history_images[1]);
-    if (!size_changed && !need_temporal) {
+    const bool need_smaa = !fxaa_only && (!edges_image || !weights_image);
+    const bool need_temporal =
+        !fxaa_only && temporal && (!motion_image || !history_images[0] || !history_images[1]);
+    if (!size_changed && !need_smaa && !need_temporal) {
         return true;
     }
     const auto device = instance.GetDevice();
@@ -159,15 +163,17 @@ bool Smaa::EnsureImages(u32 width, u32 height, bool temporal) {
                                   ov = std::move(output_view), mv = std::move(motion_view),
                                   hv0 = std::move(history_views[0]),
                                   hv1 = std::move(history_views[1])]() mutable {});
-        make(edges_image, edges_view, vk::Format::eR8G8B8A8Unorm, {});
-        make(weights_image, weights_view, vk::Format::eR8G8B8A8Unorm, {});
         make(output_image, output_view, vk::Format::eR8G8B8A8Unorm,
              vk::ImageUsageFlagBits::eTransferSrc);
         image_width = width;
         image_height = height;
         history_valid = false;
     }
-    if (temporal && (!motion_image || !history_images[0] || !history_images[1])) {
+    if (!fxaa_only && (!edges_image || !weights_image)) {
+        make(edges_image, edges_view, vk::Format::eR8G8B8A8Unorm, {});
+        make(weights_image, weights_view, vk::Format::eR8G8B8A8Unorm, {});
+    }
+    if (!fxaa_only && temporal && (!motion_image || !history_images[0] || !history_images[1])) {
         make(motion_image, motion_view, vk::Format::eR16G16Sfloat, {});
         for (u32 i = 0; i < 2; ++i) {
             make(history_images[i], history_views[i], vk::Format::eR8G8B8A8Unorm,
@@ -176,7 +182,11 @@ bool Smaa::EnsureImages(u32 width, u32 height, bool temporal) {
         history_next = 0;
         history_valid = false;
     }
-    return bool(output_image) && (!temporal || (bool(motion_image) && bool(history_images[0])));
+    if (fxaa_only) {
+        return bool(output_image);
+    }
+    return bool(output_image) && bool(edges_image) && bool(weights_image) &&
+           (!temporal || (bool(motion_image) && bool(history_images[0])));
 }
 
 bool Smaa::PrepareMotion(u32 width, u32 height) {
@@ -276,7 +286,7 @@ void Smaa::UploadLookupTextures() {
 }
 
 bool Smaa::Record(vk::ImageView color_view, vk::ImageLayout color_layout, u32 width,
-                  u32 height, bool temporal, bool reset_history) {
+                  u32 height, bool temporal, bool reset_history, u32 subsample_phase) {
     if (!color_view || width == 0 || height == 0 || !EnsureImages(width, height, temporal)) {
         return false;
     }
@@ -296,7 +306,11 @@ bool Smaa::Record(vk::ImageView color_view, vk::ImageLayout color_layout, u32 wi
     }
     const std::array<float, 4> metrics{1.0f / float(width), 1.0f / float(height), float(width),
                                        float(height)};
-    const float sub_idx = temporal ? ((frame_parity++ & 1u) == 0u ? 1.0f : 2.0f) : 0.0f;
+    // Synchronize SMAA T2x diagonal AreaTex subsampleIndices with the exact 2-phase RGSS viewport
+    // jitter applied to this frame's G-Buffer (phase 1 -> (1,1,1,0), phase 2 -> (2,2,2,0),
+    // unjittered -> (0,0,0,0)).
+    const float sub_idx =
+        (temporal && (subsample_phase == 1u || subsample_phase == 2u)) ? float(subsample_phase) : 0.0f;
     const std::array<float, 4> weights_sub{sub_idx, sub_idx, sub_idx, 0.0f};
     const bool do_reset = reset_history || !history_valid;
     const u32 cur_hist = history_next;
@@ -397,6 +411,61 @@ bool Smaa::Record(vk::ImageView color_view, vk::ImageLayout color_layout, u32 wi
             push(output_view, vk::ImageLayout::eGeneral, hist_cur_view, hist_prev_view,
                  vk::ImageLayout::eGeneral, motion_v, vk::ImageLayout::eGeneral, resolve_sub);
             Barrier(cmdbuf, hist_cur_img, vk::ImageLayout::eGeneral, compute, write, all, any);
+        });
+    scheduler.BumpDescriptorStateEpoch();
+    return true;
+}
+
+bool Smaa::RecordFxaa(vk::ImageView color_view, vk::ImageLayout color_layout, u32 width,
+                      u32 height) {
+    if (!color_view || width == 0 || height == 0 ||
+        !EnsureImages(width, height, /*temporal=*/false, /*fxaa_only=*/true)) {
+        return false;
+    }
+    if (last_reported_mode != 3) {
+        last_reported_mode = 3;
+        history_valid = false;
+        std::printf("FXAA: on (3.11 high quality, native Vulkan), %ux%u\n", width, height);
+    }
+    const std::array<float, 4> metrics{1.0f / float(width), 1.0f / float(height), float(width),
+                                       float(height)};
+    // FXAA 3.11 Quality defaults: subpix=0.75, edge_threshold=0.125, edge_threshold_min=0.0625.
+    const std::array<float, 4> params{0.75f, 0.125f, 0.0625f, 0.0f};
+    last_output = vk::Image(output_image);
+
+    scheduler.RecordCrumb(
+        {.name = "FXAA 3.11"},
+        [metrics, params, color_view, color_layout, output = vk::Image(output_image),
+         output_view = *output_view, pipeline = *fxaa_pipeline,
+         layout = *pipeline_layout](vk::CommandBuffer cmdbuf) {
+            constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+            constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
+            constexpr auto any =
+                vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+            constexpr auto write = vk::AccessFlagBits2::eShaderStorageWrite;
+
+            Barrier(cmdbuf, output, vk::ImageLayout::eUndefined, all, any, compute, write);
+            const std::array<vk::DescriptorImageInfo, 2> infos{{
+                {.imageView = color_view, .imageLayout = color_layout},
+                {.imageView = output_view, .imageLayout = vk::ImageLayout::eGeneral},
+            }};
+            const std::array<vk::WriteDescriptorSet, 2> writes{{
+                {.dstBinding = 0,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                 .pImageInfo = &infos[0]},
+                {.dstBinding = 1,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eStorageImage,
+                 .pImageInfo = &infos[1]},
+            }};
+            const PushConstants constants{metrics, params};
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+            cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(constants),
+                                 &constants);
+            cmdbuf.dispatch((u32(metrics[2]) + 7) / 8, (u32(metrics[3]) + 7) / 8, 1);
+            Barrier(cmdbuf, output, vk::ImageLayout::eGeneral, compute, write, all, any);
         });
     scheduler.BumpDescriptorStateEpoch();
     return true;

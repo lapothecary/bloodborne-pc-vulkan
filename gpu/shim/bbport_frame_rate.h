@@ -16,12 +16,22 @@ bool Unlocked();
 /// Controlled by BB_CLEAN_PACER (default 1): disables PS4's 5 ms Main busy-spin and avoids
 /// redundant VideoOut double-limiting when the unlocked guest pacer already enforces BB_FPS_LIMIT.
 bool CleanPacerEnabled() noexcept;
-/// A frame rate limit while the game runs (30..480; 0: the launched mode and limit). The game's
+/// A frame rate limit while the game runs (15..5000; 0: the launched mode and limit). The game's
 /// frame pacer waits for it itself. Lowers a running game to 30 FPS for what the unlocked rate
 /// breaks (the cinematic of Laurence, the optional boss: a hang above 30 FPS, as with the
 /// community 60 FPS patch).
 void SetLimit(int fps);
 int Limit();
+/// Background frame rate limit when the game window is unfocused or minimized (0 = Off / same as
+/// foreground limit, or 15..5000).
+void SetBackgroundLimit(int fps);
+int BackgroundLimit() noexcept;
+/// Called by the window layer when input focus or minimized state changes.
+void SetWindowFocused(bool focused) noexcept;
+/// True while the window is unfocused/minimized and a non-zero background FPS limit is active.
+bool IsBackgroundThrottled() noexcept;
+/// Currently active effective FPS cap (foreground limit when focused, or min(fg, bg) when unfocused).
+int EffectiveLimit() noexcept;
 /// Monotonic clock in nanoseconds (CLOCK_MONOTONIC on Linux, QPC steady_clock on Win32).
 std::uint64_t NowMonotonicNs() noexcept;
 /// High-precision deadline wait (TIMER_ABSTIME / high-res waitable timer + short _mm_pause tail).

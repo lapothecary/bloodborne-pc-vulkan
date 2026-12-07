@@ -87,6 +87,13 @@ void eval_shadowed_point_light(
     float sh_var = max(0.00100000005 / sh_scale, (-sh_tex.x) * sh_tex.x + sh_tex.y);
     float sh_dist = max(abs(sh_vec.z), max(abs(sh_vec.x), abs(sh_vec.y))) * (1.0 / sh_scale);
     float cheb = max((sh_tex.x >= sh_dist) ? 1.0 : 0.0, sh_var * (1.0 / ((sh_dist - sh_tex.x) * (sh_dist - sh_tex.x) + sh_var)));
+    const uint fx_bits = push_data.buf_offsets2.y >> 24u;
+    if ((fx_bits & 0x10u) != 0u) {
+        const float penumbra = sqrt(clamp((sh_dist - sh_tex.x) / max(sh_tex.x, 0.04), 0.0, 1.0));
+        cheb = smoothstep(mix(0.32, 0.14, penumbra), 1.0, cheb);
+    } else if ((fx_bits & 0x02u) != 0u) {
+        cheb = smoothstep(0.18, 1.0, cheb);
+    }
     float shadow = s2f(base + 19u) * (-1.0 + cheb) + 1.0;
 
     vec3 l_col = vec3(s2f(base + 4u), s2f(base + 5u), s2f(base + 6u));

@@ -595,6 +595,9 @@ bool WindowSDL::PollEvents() {
             std::scoped_lock lock{mouse_mutex};
             (notches > 0 ? wheel_up : wheel_down) += notches != 0 ? 1 : 0;
         }
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED) {
+            BbFrameRate::SetWindowFocused(false);
+        }
         if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
             CaptureMouse(false);
             if (mouse_grabbed) {
@@ -607,8 +610,13 @@ bool WindowSDL::PollEvents() {
             }
         }
         if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_RESTORED) {
+            const SDL_WindowFlags wflags = SDL_GetWindowFlags(window);
+            const bool active_fg =
+                (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || (wflags & SDL_WINDOW_INPUT_FOCUS) != 0) &&
+                (wflags & SDL_WINDOW_MINIMIZED) == 0;
+            BbFrameRate::SetWindowFocused(active_fg);
             if (applied_window_mode != BbSettings::WindowModeWindowed &&
-                (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) == 0) {
+                (wflags & SDL_WINDOW_FULLSCREEN) == 0) {
                 SDL_SetWindowFullscreenMode(window, nullptr);
                 SDL_SetWindowFullscreen(window, true);
             }
@@ -676,13 +684,16 @@ bool WindowSDL::PollEvents() {
             last_mouse_motion_ms = SDL_GetTicks();
         }
     } else if (!captures && released_for_overlay) {
-        released_for_overlay = false;
-        if (mouse_look.load(std::memory_order_relaxed) && !pointer && !text_active &&
-            !mouse_user_released && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
-            CaptureMouse(true);
+        if ((SDL_GetMouseState(nullptr, nullptr) & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK)) == 0) {
+            released_for_overlay = false;
+            if (mouse_look.load(std::memory_order_relaxed) && !pointer && !text_active &&
+                !mouse_user_released && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
+                CaptureMouse(true);
+            }
         }
     }
-    // The game's pointer menus: the mouse goes, and comes back when they close.
+    // The game's pointer menus: the mouse goes, and comes back when they close (after LMB/RMB
+    // from the closing click is released so the click tail never fires R1/L1 in-world).
     if (pointer && mouse_captured.load(std::memory_order_relaxed)) {
         CaptureMouse(false);
         released_for_pointer = true;
@@ -692,14 +703,18 @@ bool WindowSDL::PollEvents() {
         SDL_WarpMouseInWindow(window, float(ww) * 0.5f, float(wh) * 0.5f);
         last_mouse_motion_ms = SDL_GetTicks();
     } else if (!pointer && released_for_pointer) {
-        released_for_pointer = false;
-        if (mouse_look.load(std::memory_order_relaxed) && !captures && !text_active &&
-            !mouse_user_released && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
-            CaptureMouse(true);
+        if ((SDL_GetMouseState(nullptr, nullptr) & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK)) == 0) {
+            released_for_pointer = false;
+            if (mouse_look.load(std::memory_order_relaxed) && !captures && !text_active &&
+                !mouse_user_released && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
+                CaptureMouse(true);
+            }
         }
     }
     {
-        const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+        const SDL_WindowFlags wflags = SDL_GetWindowFlags(window);
+        const bool focused = (wflags & SDL_WINDOW_INPUT_FOCUS) != 0;
+        BbFrameRate::SetWindowFocused(focused && (wflags & SDL_WINDOW_MINIMIZED) == 0);
         const bool hold = focused && !mouse_user_released;
         if (hold != mouse_grabbed) {
             mouse_grabbed = hold;

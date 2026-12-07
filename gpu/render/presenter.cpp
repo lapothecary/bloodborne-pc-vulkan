@@ -802,17 +802,17 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
     };
     const bool blank = frame == &blank_frame;
     // Track smoothed real-frame arrival interval (ns) for unified half-frame FG pacing.
+    // Reset immediately on pacer_epoch changes (Alt-Tab Background FPS return, live FPS cap
+    // change, or Fast Load exit) so stale low-FPS intervals (e.g. 66.7 ms at 15 FPS BG) never
+    // trap Presenter in a multi-second self-braking EMA ramp or build up a queue drain overshoot.
     static u64 last_real_ns = 0;
+    static u64 real_seen_epoch = 0;
     static double real_interval_ns = 16'666'667.0;
+    static bool real_interval_valid = false;
     static u32 no_interp_streak = 0;
     const u64 now_ns = BbFrameRate::NowMonotonicNs();
-    if (last_real_ns != 0 && now_ns > last_real_ns) {
-        const double dt_ns = double(now_ns - last_real_ns);
-        if (dt_ns > 2'000'000.0 && dt_ns < 100'000'000.0) {
-            real_interval_ns = real_interval_ns * 0.9 + dt_ns * 0.1;
-        }
-    }
-    last_real_ns = now_ns;
+    const u64 cur_epoch = BbFrameRate::PacerEpoch();
+    const bool epoch_changed = (cur_epoch != real_seen_epoch);
 
     const u32 fg_n = (!blank) ? std::min<u32>(frame->interp_count, Frame::MaxInterpSlots) : 0u;
     const bool has_fg = fg_n > 0u && frame->interp_images[0];
@@ -827,6 +827,37 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
         BbStats::fg_active.store(false, std::memory_order_relaxed);
         BbStats::fg_multiplier.store(1, std::memory_order_relaxed);
         BbStats::fg_backend.store(0, std::memory_order_relaxed);
+    }
+
+    const u64 cap_period_ns =
+        (BbFrameRate::PresentPacingEnabled() && !BbFastLoad::IsLoadingBurstActive())
+            ? BbFrameRate::TargetPeriodNs()
+            : 0ull;
+    if (epoch_changed) {
+        real_seen_epoch = cur_epoch;
+        last_real_ns = now_ns;
+        if (cap_period_ns > 0) {
+            real_interval_ns = double(cap_period_ns) * double(mult);
+            real_interval_valid = true;
+        } else {
+            real_interval_valid = false;
+        }
+    } else if (last_real_ns != 0 && now_ns > last_real_ns) {
+        const double dt_ns = double(now_ns - last_real_ns);
+        if (dt_ns > 2'000'000.0 && dt_ns < 100'000'000.0) {
+            if (!real_interval_valid) {
+                real_interval_ns = dt_ns;
+                real_interval_valid = true;
+            } else if (dt_ns < real_interval_ns) {
+                // Track speedups faster so recovery from temporary stalls never self-brakes.
+                real_interval_ns = real_interval_ns * 0.7 + dt_ns * 0.3;
+            } else {
+                real_interval_ns = real_interval_ns * 0.9 + dt_ns * 0.1;
+            }
+        }
+        last_real_ns = now_ns;
+    } else {
+        last_real_ns = now_ns;
     }
 
     // BB_FRAME_GEN_ONLY=1 (diagnostics): only the interpolated frames are shown.
@@ -846,17 +877,15 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
                         (unsigned long long)(n + fg_n - 1u), mult);
             std::fflush(stdout);
         }
-        const u64 cap_period_ns =
-            (BbFrameRate::PresentPacingEnabled() && !BbFastLoad::IsLoadingBurstActive())
-                ? BbFrameRate::TargetPeriodNs()
-                : 0ull;
-        u64 slot_ns = std::clamp<u64>(static_cast<u64>(real_interval_ns / double(mult)),
-                                      1'000'000ull, 50'000'000ull);
+        u64 slot_ns = real_interval_valid
+                          ? std::clamp<u64>(static_cast<u64>(real_interval_ns / double(mult)),
+                                            1'000'000ull, 50'000'000ull)
+                          : 1'000'000ull;
         if (cap_period_ns > 0) {
             // When hitting cap/mult base (within ~6%), lock strictly to the display cap period so
             // all interpolated and real frames hit the exact monotonic display grid.
             const u64 cap_group_hi = cap_period_ns * u64(mult) + (cap_period_ns / 8ull);
-            slot_ns = (static_cast<u64>(real_interval_ns) <= cap_group_hi)
+            slot_ns = (!real_interval_valid || static_cast<u64>(real_interval_ns) <= cap_group_hi)
                           ? cap_period_ns
                           : std::max<u64>(cap_period_ns, slot_ns);
         }
@@ -929,7 +958,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     // A resized window, a live VSync change, or a previously minimised surface needs a new swapchain.
     const u32 sc_gen = BbSettings::Get().swapchain_generation.load(std::memory_order_relaxed);
     if (width != swapchain.GetWidth() || height != swapchain.GetHeight() ||
-        sc_gen != last_swapchain_generation || !swapchain.IsPresentable()) {
+        sc_gen != last_swapchain_generation || !swapchain.IsPresentable() ||
+        swapchain.NeedsRecreation()) {
         last_swapchain_generation = sc_gen;
         recreate();
         if (!swapchain.IsPresentable()) {
@@ -1051,13 +1081,29 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         }
     }
     const u64 acq_t0 = BbFrameRate::NowMonotonicNs();
+    // Ensure the previous present_scheduler submit waiting on acquired[frame_index] has finished
+    // before vkAcquireNextImageKHR re-signals it (VUID-vkAcquireNextImageKHR-semaphore-01779).
+    if (const u64 acquire_tick = swapchain.PendingAcquireTick(); acquire_tick != 0) {
+        present_scheduler.Wait(acquire_tick);
+    }
     if (!swapchain.AcquireNextImage()) {
         recreate();
+        if (!swapchain.IsPresentable()) {
+            return false;
+        }
+        if (const u64 acquire_tick = swapchain.PendingAcquireTick(); acquire_tick != 0) {
+            present_scheduler.Wait(acquire_tick);
+        }
         if (!swapchain.AcquireNextImage()) {
             // Resized faster than the swapchain can follow: this frame is skipped.
             LOG_WARNING(Render_Vulkan, "Skipping a frame: no swapchain image");
             return false;
         }
+    }
+    // Ensure our previous present_scheduler submit that wrote this swapchain image and signaled
+    // present_ready[image_index] has also completed on the GPU before reusing it.
+    if (const u64 image_tick = swapchain.PendingImageTick(); image_tick != 0) {
+        present_scheduler.Wait(image_tick);
     }
     const u64 acq_t1 = BbFrameRate::NowMonotonicNs();
     const u64 acq_ns = acq_t1 > acq_t0 ? (acq_t1 - acq_t0) : 0ull;
@@ -1164,6 +1210,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     if (!blank && frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
         draw_scheduler.WaitSubmitted(frame->ready_tick);
     }
+    const u64 pres_tick = present_scheduler.CurrentTick();
     SubmitInfo info{};
     info.AddWait(swapchain.GetImageAcquiredSemaphore());
     if (!blank) {
@@ -1175,6 +1222,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     }
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
+    swapchain.NotePresentSubmitted(pres_tick);
     const u64 fl_t1 = BbFrameRate::NowMonotonicNs();
     prev_flush_ns = fl_t1 > fl_t0 ? (fl_t1 - fl_t0) : 0ull;
     const u64 ll_present_id = (!blank && last) ? frame->present_id : 0ull;

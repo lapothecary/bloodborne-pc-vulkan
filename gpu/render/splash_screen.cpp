@@ -683,8 +683,14 @@ void SplashScreen::PresentInitialFrame(Scheduler& present_scheduler, Swapchain& 
     if (extent.width == 0 || extent.height == 0) {
         return;
     }
+    if (const u64 acquire_tick = swapchain.PendingAcquireTick(); acquire_tick != 0) {
+        present_scheduler.Wait(acquire_tick);
+    }
     if (!swapchain.AcquireNextImage()) {
         return;
+    }
+    if (const u64 image_tick = swapchain.PendingImageTick(); image_tick != 0) {
+        present_scheduler.Wait(image_tick);
     }
     const auto cmdbuf = present_scheduler.CommandBuffer();
     const vk::Image target = swapchain.Image();
@@ -713,11 +719,16 @@ void SplashScreen::PresentInitialFrame(Scheduler& present_scheduler, Swapchain& 
     };
     cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_present});
 
+    const u64 pres_tick = present_scheduler.CurrentTick();
     SubmitInfo info{};
     info.AddWait(swapchain.GetImageAcquiredSemaphore());
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
-    (void)swapchain.Present();
+    swapchain.NotePresentSubmitted(pres_tick);
+    {
+        std::scoped_lock lock{Scheduler::submit_mutex};
+        (void)swapchain.Present();
+    }
 }
 
 void SplashScreen::RecordProbe(vk::CommandBuffer cmdbuf, vk::Image game_image,

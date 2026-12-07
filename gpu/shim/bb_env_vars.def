@@ -29,6 +29,7 @@ BB_ENV(BB_MAIN_HEAP_MB, SETTING, "=N: Bloodborne MAIN heap (Heap#4097) size in M
 BB_ENV(BB_EVDEV_TOUCHPAD, SETTING, "=0: no DualSense/DualShock touchpad through evdev")
 BB_ENV(BB_FPS, SETTING, "=uncap (default) / 90 / 60 / 30: the frame rate (the launcher's)")
 BB_ENV(BB_FPS_LIMIT, SETTING, "=N: frame rate limit (the launcher's)")
+BB_ENV(BB_BG_FPS_LIMIT, SETTING, "=N (0=off, 15..5000): background FPS limit when unfocused or minimized")
 BB_ENV(BB_FRAME_GEN, SETTING, "=fsr3 / dlss / fsr_amd (1: fsr3): frame generation")
 BB_ENV(BB_FRAME_GEN_MULTIPLIER, SETTING, "=2..4: frames shown per rendered one with frame generation")
 BB_ENV(BB_FRAME_STATS, SETTING, "set: frame statistics in the log every 5 s and slow frames (the launcher's statistics switch)")

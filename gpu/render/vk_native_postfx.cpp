@@ -2596,6 +2596,15 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         upscaler && upscaler->WantsPrePostHdr() &&
         (hdr_image.info.pixel_format == vk::Format::eR16G16B16A16Sfloat);
     const bool fg_wanted_now = upscaler && upscaler->FrameGenWanted();
+    const int aa_mode_now = settings.aa_mode.load(std::memory_order_relaxed);
+    const bool upscaler_off_now =
+        (settings.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff);
+    const bool smaa_t2x_wanted = !wants_prepost_hdr && upscaler_off_now &&
+                                 (aa_mode_now == BbSettings::AaSmaaT2x);
+    const bool post_ldr_aa_wanted =
+        !wants_prepost_hdr && upscaler_off_now &&
+        (aa_mode_now == BbSettings::AaFxaa || aa_mode_now == BbSettings::AaSmaa ||
+         aa_mode_now == BbSettings::AaSmaaT2x);
     const bool obj_moved = (args.flags & BbCp::DirectVk::kNativePostFlagObjMoved) != 0u;
     bool has_vel = false;
     VideoCore::ImageId vel_id{};
@@ -2603,7 +2612,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     u32 vel_fmt_dbg = 0u;
     u32 vel_w_dbg = 0u;
     u32 vel_h_dbg = 0u;
-    if ((mb_wanted || wants_prepost_hdr || fg_wanted_now) &&
+    if ((mb_wanted || wants_prepost_hdr || fg_wanted_now || smaa_t2x_wanted) &&
         (args.flags & BbCp::DirectVk::kNativePostFlagHasVel) != 0u) {
         Gcn::Image vel_sharp{};
         std::memcpy(&vel_sharp, args.vel_tsharp, sizeof(vel_sharp));
@@ -2671,7 +2680,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const int fps_q4_int_now =
         std::clamp(static_cast<int>(std::lround(fps_scale_now * 16.0f)), 16, 255);
     bool vel_transited_early = false;
-    if (upscaler && has_vel && vel_id && obj_moved && (wants_prepost_hdr || fg_wanted_now)) {
+    if (upscaler && has_vel && vel_id && obj_moved &&
+        (wants_prepost_hdr || fg_wanted_now || smaa_t2x_wanted)) {
         auto& vel_image = texture_cache.GetImage(vel_id);
         runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eComputeShader,
@@ -2737,8 +2747,12 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         bloom_flag_on && EnsureBloomPyramid(post_aa_extent.width, post_aa_extent.height);
 
     // True Pre-Tonemap FP16 Native HDR10 capture (allocated lazily only when HDR10 is active).
+    // When post-tonemap LDR AA (FXAA / SMAA 1x / SMAA T2x) runs downstream in RunUiOnly/OnDraw,
+    // let Presenter's BT.2390 ITMO HDR10 encode the antialiased LDR output directly rather than
+    // bypassing post-tonemap AA with an un-antialiased FP16 sidecar.
     const bool want_native_hdr = settings.hdr_swapchain_active.load(std::memory_order_relaxed) &&
-                                 settings.hdr_native.load(std::memory_order_relaxed);
+                                 settings.hdr_native.load(std::memory_order_relaxed) &&
+                                 !post_ldr_aa_wanted;
     const bool native_hdr_active =
         want_native_hdr && EnsureNativeHdrTargets(final_out_extent.width, final_out_extent.height);
     if (!native_hdr_active) {

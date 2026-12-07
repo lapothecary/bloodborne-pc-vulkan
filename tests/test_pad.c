@@ -233,5 +233,26 @@ int main(void) {
         assert(map_hold_step(&mh,0,1,4310000,&click)==0 && click==1);
         assert(map_hold_step(&mh,0,1,4450000,&click)==0 && click==-1);
     }
+    /* Mouse-button capture latch: holding LMB across an NPC dialog / menu / overlay close
+     * or window refocus click must never fire R1/L2 in-world until LMB is physically lifted. */
+    {
+        SDL_MouseButtonFlags mask=0;
+        int active=0;
+        /* 1. Dialog open (inactive): LMB clicked -> suppressed while inactive and after resume. */
+        assert(filter_captured_mouse_buttons(SDL_BUTTON_LMASK,0,&mask,&active)==0);
+        assert(filter_captured_mouse_buttons(SDL_BUTTON_LMASK,1,&mask,&active)==0);
+        assert(filter_captured_mouse_buttons(SDL_BUTTON_LMASK,1,&mask,&active)==0);
+        /* Independent RMB pressed while LMB is still suppressed still passes through cleanly. */
+        assert(filter_captured_mouse_buttons(SDL_BUTTON_LMASK|SDL_BUTTON_RMASK,1,&mask,&active)==SDL_BUTTON_RMASK);
+        /* Lifting LMB clears its suppression so the next fresh LMB click attacks immediately. */
+        assert(filter_captured_mouse_buttons(0,1,&mask,&active)==0);
+        assert(filter_captured_mouse_buttons(SDL_BUTTON_LMASK,1,&mask,&active)==SDL_BUTTON_LMASK);
+        /* 2. Fast transition (window refocus or instant dialog close between polls): LMB already
+         * down on the first active poll is still latched until release. */
+        assert(filter_captured_mouse_buttons(0,0,&mask,&active)==0);
+        assert(filter_captured_mouse_buttons(SDL_BUTTON_LMASK,1,&mask,&active)==0);
+        assert(filter_captured_mouse_buttons(0,1,&mask,&active)==0);
+        assert(filter_captured_mouse_buttons(SDL_BUTTON_LMASK,1,&mask,&active)==SDL_BUTTON_LMASK);
+    }
     puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad");
 }

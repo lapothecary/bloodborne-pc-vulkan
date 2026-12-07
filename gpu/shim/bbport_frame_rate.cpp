@@ -20,6 +20,7 @@
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code.h"
+#include "bbport_item_spawner.h"
 #include "bbport_sections.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -73,6 +74,7 @@ constexpr float Frame30 = 1.0f / 30.0f;
 /// the pacer supports true uncapped frame rate (`ShortestFrame = 0.0f` when `fps_limit == 0`) or
 /// explicit targets up to `MaxRate = 5000` FPS, while clamping simulation `dt >= MinSimDt` so
 /// Havok physics never divides by zero on sub-millisecond frames.
+constexpr int MinRate = 15;
 constexpr int MaxRate = 5000;
 constexpr float ShortestFrame = 0.0f;
 constexpr float MinSimDt = 1.0f / float(MaxRate);
@@ -179,7 +181,29 @@ std::uint32_t ClothSkipMask() noexcept {
 void UpdateClothNativeTiming(float cdt, bool update_t5_pulse) noexcept;
 int base_rate = 0;               /// the launched mode's rate (0 = truly uncapped)
 std::atomic<int> live_limit{0};
+std::atomic<int> background_limit{0};
+std::atomic<bool> window_focused{true};
 std::atomic<u64> pacer_epoch{1};
+
+int ComputeEffectiveRate() noexcept {
+    const int fg_raw = live_limit.load(std::memory_order_relaxed);
+    const int fg_rate = fg_raw > 0 ? std::clamp(fg_raw, MinRate, MaxRate) : base_rate;
+    const int bg_raw = background_limit.load(std::memory_order_relaxed);
+    if (!window_focused.load(std::memory_order_relaxed) && bg_raw > 0) {
+        const int bg_rate = std::clamp(bg_raw, MinRate, MaxRate);
+        return fg_rate > 0 ? std::min(fg_rate, bg_rate) : bg_rate;
+    }
+    return fg_rate;
+}
+
+void SyncLiveShortest() noexcept {
+    pacer_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (!unlocked.load(std::memory_order_relaxed) || !live) {
+        return;
+    }
+    const int rate = ComputeEffectiveRate();
+    live->shortest = rate > 0 ? (1.0f / float(rate)) : ShortestFrame;
+}
 bool pacer_wait_hooked = false;
 u64 pacer_prev_exit_ns = 0;
 u64 pacer_prev_exit_cpu_ns = 0;
@@ -271,7 +295,9 @@ void SleepUntilDeadlineImpl(u64 entry_ns, u64 deadline_ns, int timer_slot) noexc
                     LARGE_INTEGER due{};
                     due.QuadPart = -static_cast<LONGLONG>(sleep_100ns);
                     if (SetWaitableTimer(ht, &due, 0, nullptr, nullptr, FALSE)) {
-                        WaitForSingleObject(ht, 50);
+                        const DWORD timeout_ms =
+                            static_cast<DWORD>(std::min<u64>(sleep_100ns / 10'000ull + 50ull, 5000ull));
+                        WaitForSingleObject(ht, timeout_ms);
                     }
                 }
             }
@@ -406,7 +432,8 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
             mx_on ? BbSections::main_xray.frame_max_t0_movemap_state.exchange(
                         -1, std::memory_order_relaxed)
                   : -1;
-        if (!loading_burst && frame_draws >= 100 && pacer_prev_exit_ns != 0 &&
+        const bool is_focused = window_focused.load(std::memory_order_relaxed);
+        if (is_focused && !loading_burst && frame_draws >= 100 && pacer_prev_exit_ns != 0 &&
             entry_ns >= pacer_prev_exit_ns) {
             const u64 wall_ns = entry_ns - pacer_prev_exit_ns;
             const u64 delta_spv_cnt = cur_spv_cnt - prev_hitch_spv_cnt;
@@ -527,6 +554,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         prev_hitch_pres_ns = cur_pres_w;
     }
 
+    const bool bg_throttled = IsBackgroundThrottled();
     const float target_s = live ? live->shortest : 0.0f;
     u64 period_ns =
         (target_s > 0.0f && std::isfinite(target_s))
@@ -537,7 +565,8 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         // during active .dcx loading screens instead of sleeping 11.7..16.6 ms per step.
         constexpr u64 kFastLoadPeriodNs = 2'000'000ull;
         period_ns = (period_ns == 0ull) ? kFastLoadPeriodNs : std::min<u64>(period_ns, kFastLoadPeriodNs);
-    } else if (period_ns > 0ull && BbStats::fg_active.load(std::memory_order_relaxed)) {
+    } else if (period_ns > 0ull && !bg_throttled &&
+               BbStats::fg_active.load(std::memory_order_relaxed)) {
         period_ns = ComputeFgSimPeriodNs(period_ns);
     }
     const u8 reset_273 = *reinterpret_cast<const u8*>(pacer + 0x273);
@@ -593,7 +622,8 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
     const u64 sleep_ns = exit_ns > entry_ns ? (exit_ns - entry_ns) : 0ull;
     if (did_wait && exit_ns > pacer_next_deadline_ns + 500'000ull) {
         const u64 over_ns = exit_ns - pacer_next_deadline_ns;
-        if (!loading_burst && frame_draws >= 100 && over_ns >= 2'500'000ull) [[unlikely]] {
+        if (window_focused.load(std::memory_order_relaxed) && !loading_burst &&
+            frame_draws >= 100 && over_ns >= 2'500'000ull) [[unlikely]] {
             const u64 target_sleep_ns =
                 pacer_next_deadline_ns > pace_now_ns ? (pacer_next_deadline_ns - pace_now_ns) : 0ull;
             BbStats::LogHitch(
@@ -678,7 +708,8 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
             const char* env = std::getenv("BB_CAP_DT_STABILIZE");
             return !env || !*env || !(env[0] == '0' && env[1] == '\0');
         }();
-        if (cap_dt_stabilize && pacer_wait_hooked && live->shortest > 0.0f) {
+        if (cap_dt_stabilize && pacer_wait_hooked && live->shortest > 0.0f &&
+            !BbFastLoad::IsLoadingBurstActive()) {
             static double dt_debt_s = 0.0;
             static u64 dt_stab_epoch = 0;
             static float dt_stab_target = 0.0f;
@@ -686,7 +717,8 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
             const u64 raw_ns = static_cast<u64>(
                 std::llround(double(live->shortest) * 1'000'000'000.0));
             const u64 sim_ns =
-                (raw_ns > 0ull && BbStats::fg_active.load(std::memory_order_relaxed))
+                (raw_ns > 0ull && !IsBackgroundThrottled() &&
+                 BbStats::fg_active.load(std::memory_order_relaxed))
                     ? ComputeFgSimPeriodNs(raw_ns)
                     : raw_ns;
             const float target_f =
@@ -762,6 +794,9 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
         UpdateClothNativeTiming(dt, false);
     }
     MaybePrintClothTrace(dt);
+    if (BbItemSpawner::HasPending()) {
+        BbItemSpawner::TickOnGameThread();
+    }
 }
 
 // ---- Cloth + Wind diagnostic telemetry (BB_CLOTH_TRACE=1; zero overhead when off) ----
@@ -3650,16 +3685,14 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     // The mode's rate and BB_FPS_LIMIT (the launcher's frame rate limit): the game's pacer waits for
     // it itself, before the frame's simulation (lower latency than holding finished frames back at
     // the present). When uncapped (rate == 0), live->shortest is 0.0f (truly unlimited).
-    int rate = is_uncapped ? 0 : std::clamp(mode, 30, MaxRate);
+    int rate = is_uncapped ? 0 : std::clamp(mode, MinRate, MaxRate);
     if (const char* limit = std::getenv("BB_FPS_LIMIT"); limit && std::atoi(limit) > 0) {
-        const int lim = std::clamp(std::atoi(limit), 30, MaxRate);
+        const int lim = std::clamp(std::atoi(limit), MinRate, MaxRate);
         rate = rate > 0 ? std::min(rate, lim) : lim;
     }
-    live->shortest = rate > 0 ? (1.0f / float(rate)) : ShortestFrame;
     base_rate = rate;
-    if (const int saved = live_limit.load(std::memory_order_relaxed); saved > 0) {
-        live->shortest = 1.0f / float(std::clamp(saved, 30, MaxRate));
-    }
+    const int eff_rate = ComputeEffectiveRate();
+    live->shortest = eff_rate > 0 ? (1.0f / float(eff_rate)) : ShortestFrame;
     // The core first: without all three the game keeps its own frame rate.
     if (!(HookPacerMode() && HookPacerLate() && HookStep())) {
         std::printf("Frame rate: the game's frame pacer is not the expected code: 30 FPS\n");
@@ -3744,13 +3777,12 @@ bool Unlocked() {
     return unlocked.load(std::memory_order_relaxed);
 }
 void SetLimit(int fps) {
-    live_limit.store(fps, std::memory_order_relaxed);
-    pacer_epoch.fetch_add(1, std::memory_order_relaxed);
+    live_limit.store(fps > 0 ? std::clamp(fps, MinRate, MaxRate) : 0, std::memory_order_relaxed);
+    SyncLiveShortest();
     if (!unlocked.load(std::memory_order_relaxed) || !live) {
         return;
     }
-    const int rate = fps > 0 ? std::clamp(fps, 30, MaxRate) : base_rate;
-    live->shortest = rate > 0 ? (1.0f / float(rate)) : ShortestFrame;
+    const int rate = fps > 0 ? std::clamp(fps, MinRate, MaxRate) : base_rate;
     if (rate > 0) {
         std::printf("Frame rate: limit %d FPS (live)\n", rate);
     } else {
@@ -3759,6 +3791,41 @@ void SetLimit(int fps) {
 }
 int Limit() {
     return live_limit.load(std::memory_order_relaxed);
+}
+void SetBackgroundLimit(int fps) {
+    const int clamped = fps > 0 ? std::clamp(fps, MinRate, MaxRate) : 0;
+    const int prev = background_limit.exchange(clamped, std::memory_order_relaxed);
+    if (prev == clamped) {
+        return;
+    }
+    SyncLiveShortest();
+    if (!unlocked.load(std::memory_order_relaxed) || !live) {
+        return;
+    }
+    if (clamped > 0) {
+        std::printf("Frame rate: background limit %d FPS (live)\n", clamped);
+    } else {
+        std::printf("Frame rate: background limit off (live)\n");
+    }
+}
+int BackgroundLimit() noexcept {
+    return background_limit.load(std::memory_order_relaxed);
+}
+void SetWindowFocused(bool focused) noexcept {
+    const bool prev = window_focused.exchange(focused, std::memory_order_relaxed);
+    if (prev == focused) {
+        return;
+    }
+    if (background_limit.load(std::memory_order_relaxed) > 0) {
+        SyncLiveShortest();
+    }
+}
+bool IsBackgroundThrottled() noexcept {
+    return !window_focused.load(std::memory_order_relaxed) &&
+           background_limit.load(std::memory_order_relaxed) > 0;
+}
+int EffectiveLimit() noexcept {
+    return ComputeEffectiveRate();
 }
 
 std::uint64_t NowMonotonicNs() noexcept {
@@ -3791,6 +3858,9 @@ std::uint64_t TargetPeriodNs() noexcept {
     if (raw_ns > 0ull && BbStats::fg_active.load(std::memory_order_relaxed)) {
         const u64 mult = static_cast<u64>(
             std::clamp(BbStats::fg_multiplier.load(std::memory_order_relaxed), 1, 4));
+        if (IsBackgroundThrottled()) {
+            return raw_ns / mult;
+        }
         return ComputeFgSimPeriodNs(raw_ns) / mult;
     }
     return raw_ns;

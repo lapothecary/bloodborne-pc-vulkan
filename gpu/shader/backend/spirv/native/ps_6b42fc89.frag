@@ -89,28 +89,14 @@ vec3 cube_array_uv(vec3 d) {
 
 float eval_vsm_pcss(texture2DArray sm_tex, vec3 sh_vec, float sh_dist, float sh_scale,
                     bool enh_vsm, bool pcss_vsm) {
-    vec2 vsm = textureLod(sampler2DArray(sm_tex, fs_samp1), cube_array_uv(sh_vec), 0.0).xy;
+    // Single clean hardware-filtered fetch on Bloodborne's 13-tap Gaussian-blurred VSM cubemap
+    // with analytical contact-hardening light-bleeding reduction (no wide-cone IGN moment
+    // averaging, avoiding VSM light-bleeding, 1-px black stipple, and TAA/DLAA pixel shimmer).
+    const vec2 vsm = textureLod(sampler2DArray(sm_tex, fs_samp1), cube_array_uv(sh_vec), 0.0).xy;
     float penumbra = 0.0;
     if (pcss_vsm) {
         const float gap = clamp((sh_dist - vsm.x) / max(vsm.x, 0.04), 0.0, 1.0);
         penumbra = sqrt(gap);
-        const float sv_len = length(sh_vec);
-        if (sv_len > 1e-4) {
-            const vec3 d_dir = sh_vec / sv_len;
-            const vec3 up_ref = (abs(d_dir.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-            const vec3 t_axis = normalize(cross(up_ref, d_dir));
-            const vec3 b_axis = cross(d_dir, t_axis);
-            const float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-            const float ang0 = ign * 6.28318530718;
-            const float cone = mix(0.004, 0.038, penumbra) * sv_len;
-            vec2 mom = vsm;
-            for (uint k = 0u; k < 4u; ++k) {
-                float a = ang0 + float(k) * 1.57079633;
-                vec3 tap_v = sh_vec + (t_axis * cos(a) + b_axis * sin(a)) * cone;
-                mom += textureLod(sampler2DArray(sm_tex, fs_samp1), cube_array_uv(tap_v), 0.0).xy;
-            }
-            vsm = mom * 0.2;
-        }
     }
     const float cmp = (vsm.x >= sh_dist) ? 1.0 : 0.0;
     const float var = max(0.00100000005 / sh_scale, (-vsm.x) * vsm.x + vsm.y);

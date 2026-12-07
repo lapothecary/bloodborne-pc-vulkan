@@ -199,13 +199,14 @@ bool IsOpt40RemasterSsgiShaderHash(u64 pgm_hash) noexcept {
 
 bool IsOpt39RemasterPcssShaderHash(u64 pgm_hash) noexcept {
     switch (pgm_hash) {
-    // Remaster-v2 Stage 1.2: PCSS contact-hardening soft shadows (4K CSM + 5 cubemap VSM point-light shaders)
+    // Remaster-v2 Stage 1.2: PCSS contact-hardening soft shadows (4K CSM + 6 cubemap VSM point-light shaders)
     case 0x00000000f55643deULL:
     case 0x000000006b42fc89ULL:
     case 0x000000000ef50047ULL:
     case 0x00000000a22c7f71ULL:
     case 0x00000000e96447c3ULL:
     case 0x00000000f40da260ULL:
+    case 0x00000000b5b52d63ULL:
         return true;
     default:
         return false;
@@ -282,7 +283,7 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
         if (fast_fp) {
             prefix = use_native_prefix
                          ? (has_native
-                                ? "opt76"
+                                ? "opt77"
                                 : (IsOpt63GlowOptShaderHash(pgm_hash)
                                        ? "opt63"
                                        : (IsOpt56Pack5ShaderHash(pgm_hash)

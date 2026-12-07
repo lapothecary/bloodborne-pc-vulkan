@@ -279,10 +279,15 @@ private:
     /// Available and switched on (menu setting, toggle 1 << 24).
     [[nodiscard]] bool Active() const;
     [[nodiscard]] bool ReactiveOn() const;
-    /// SMAA wanted on this frame's scene: aa_mode=smaa, no upscaler, a 3D scene.
+    /// SMAA wanted on this frame's scene: aa_mode=smaa/smaa_t2x, no upscaler, a 3D scene.
     [[nodiscard]] bool SmaaWanted() const;
-    /// Runs SMAA 1x on `color` (or its `scene_targets` proxy) and returns the smoothed image in
-    /// GENERAL layout (null if it could not run).
+    /// Native Vulkan FXAA 3.11 wanted: aa_mode=fxaa, no upscaler, NativePostFX enabled (Yebis2
+    /// runs Bloodborne's own FXAA when NativePostFX is off), a 3D scene.
+    [[nodiscard]] bool FxaaWanted() const;
+    /// Any post-tonemap LDR AA pass (SMAA 1x / SMAA T2x / native FXAA 3.11) wanted this frame.
+    [[nodiscard]] bool PostLdrAaWanted() const;
+    /// Runs SMAA 1x / SMAA T2x / native FXAA 3.11 on `color` (or its `scene_targets` proxy) and
+    /// returns the smoothed image in GENERAL layout (null if it could not run).
     vk::Image RunSmaa(VideoCore::ImageId color, bool proxy = false);
     bool EnsureResources(u32 width, u32 height, u32 out_width, u32 out_height, bool hdr);
     /// Releases the FSR 3 context and shared upscaler intermediate images back to VMA/WDDM.
@@ -317,6 +322,7 @@ private:
     int applied_preset = -1;
     int applied_upscaler = -1;
     int applied_dlss_preset = -1;
+    int applied_aa_mode = -1;
     bool dispatched_last_frame = false;
     bool last_active = false, last_jitter = false;
 
