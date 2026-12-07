@@ -6369,7 +6369,7 @@ u64 FileHash(const std::filesystem::path& file) {
     }
     // FNV-1a, as EventFilesHash.
     u64 hash = 0xcbf29ce484222325ull;
-    std::vector<char> chunk(1 << 16);
+    std::vector<char> chunk(1 << 20);
     while (stream.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) ||
            stream.gcount() > 0) {
         for (std::streamsize i = 0; i < stream.gcount(); ++i) {

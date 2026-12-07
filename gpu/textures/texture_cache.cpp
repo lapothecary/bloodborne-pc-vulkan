@@ -556,8 +556,13 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
 
 ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid,
                                          size_t max_tail) {
+    if (size == 0 || !registry.AnyPageActive(address, 1)) {
+        return {};
+    }
     ImageIds candidates;
-    ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
+    // Any registered image with `guest_address == address` covers `[address, address + 1)`, so
+    // probing 1 byte avoids scanning tens of 1 MiB pages on 15-30 MiB render-target copies.
+    ForEachImageInRegion(address, 1, [&](ImageId id, Image& image) {
         if (image.info.guest_address == address && (!ensure_valid || image.SafeToDownload())) {
             candidates.push_back(id);
         }

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* Kernel semaphores: 32-bit IDs, counted tokens and FIFO waiters.
+ * Per-semaphore lock + pre-initialized condvar + adaptive brief user-space spin eliminate global
+ * mutex contention and kernel futex wakeup overhead across Havok/FD4/GX worker barriers.
  * Priority-ordered semaphores are approximated by FIFO order. */
 #define _GNU_SOURCE
 #include "runtime.h"
@@ -11,162 +13,308 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
+#define SEMA_SLOTS 4096u
+
+static inline void cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
 typedef struct Waiter {
     int32_t need, result;
     int done;
-    pthread_cond_t event;
     struct Waiter *next;
 } Waiter;
+
 typedef struct Sema {
+    pthread_mutex_t mtx;
+    pthread_cond_t cond;
     uint32_t id, attr;
     int32_t count, initial, maximum;
-    unsigned active;
+    unsigned sleepers;
     int deleted;
+    unsigned fast_streak;
     Waiter *first;
+    size_t acquired, signaled, timed_out;
     struct Sema *next;
 } Sema;
-static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-static Sema *registry;
-static uint32_t next_id=1;
-static size_t created, deleted, acquired, signaled, timed_out;
-static Sema *find(uint32_t id) {
-    for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
-    return NULL;
-}
+
+static pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static Sema *sema_slots[SEMA_SLOTS];
+static Sema *overflow_list;
+static uint32_t next_id = 1;
+static size_t created, deleted;
+
 static void host_check(int e) {
-    if (e) { fprintf(stderr,"STOP: semaphore host error %d\n",e); exit(21); }
+    if (e) { fprintf(stderr, "STOP: semaphore host error %d\n", e); exit(21); }
 }
+
 static uint64_t now_ns(void) {
     struct timespec t;
-    if (clock_gettime(RUNTIME_COND_CLOCK,&t)) { perror("clock_gettime"); exit(1); }
-    return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
+    if (clock_gettime(RUNTIME_COND_CLOCK, &t)) { perror("clock_gettime"); exit(1); }
+    return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
 }
-static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
-                              int32_t initial,int32_t maximum,const void *options) {
-    if (!out || !name || attr>2 || initial<0 || maximum<=0 || initial>maximum) return ERR(22);
-    if (options) { fputs("STOP: semaphore options are not implemented\n",stderr); exit(21); }
-    Sema *s=calloc(1,sizeof(*s));
-    if (!s) return ERR(12);
-    pthread_mutex_lock(&lock);
-    if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
-    s->id=next_id++; s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
-    s->next=registry; registry=s; *out=s->id; ++created;
-    if (bb_env_on("BB_VERBOSE_RUNTIME")) {
-        printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",s->id,attr,initial,maximum);
+
+static Sema *lookup_sema(uint32_t id) {
+    if (id > 0 && id < SEMA_SLOTS) {
+        return __atomic_load_n(&sema_slots[id], __ATOMIC_ACQUIRE);
     }
-    pthread_mutex_unlock(&lock);
+    if (id == 0) return NULL;
+    pthread_mutex_lock(&reg_lock);
+    Sema *found = NULL;
+    for (Sema *s = overflow_list; s; s = s->next) {
+        if (s->id == id) { found = s; break; }
+    }
+    pthread_mutex_unlock(&reg_lock);
+    return found;
+}
+
+static ABI int32_t sem_create(uint32_t *out, const char *name, uint32_t attr,
+                              int32_t initial, int32_t maximum, const void *options) {
+    if (!out || !name || attr > 2 || initial < 0 || maximum <= 0 || initial > maximum)
+        return ERR(22);
+    if (options) { fputs("STOP: semaphore options are not implemented\n", stderr); exit(21); }
+    Sema *s = NULL;
+#if defined(_WIN32)
+    s = calloc(1, sizeof(*s));
+#else
+    if (posix_memalign((void **)&s, 64, sizeof(*s)) == 0) memset(s, 0, sizeof(*s));
+    else s = NULL;
+#endif
+    if (!s) return ERR(12);
+    host_check(pthread_mutex_init(&s->mtx, NULL));
+    pthread_condattr_t cattr;
+    host_check(pthread_condattr_init(&cattr));
+    host_check(pthread_condattr_setclock(&cattr, RUNTIME_COND_CLOCK));
+    host_check(pthread_cond_init(&s->cond, &cattr));
+    host_check(pthread_condattr_destroy(&cattr));
+
+    pthread_mutex_lock(&reg_lock);
+    if (next_id == UINT32_MAX) {
+        pthread_mutex_unlock(&reg_lock);
+        pthread_cond_destroy(&s->cond);
+        pthread_mutex_destroy(&s->mtx);
+        free(s);
+        return ERR(28);
+    }
+    uint32_t id = next_id++;
+    s->id = id;
+    s->attr = attr;
+    s->count = s->initial = initial;
+    s->maximum = maximum;
+    if (id < SEMA_SLOTS) {
+        __atomic_store_n(&sema_slots[id], s, __ATOMIC_RELEASE);
+    } else {
+        s->next = overflow_list;
+        overflow_list = s;
+    }
+    *out = id;
+    ++created;
+    if (bb_env_on("BB_VERBOSE_RUNTIME")) {
+        printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",
+               s->id, attr, initial, maximum);
+    }
+    pthread_mutex_unlock(&reg_lock);
     return 0;
 }
-static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) {
-    pthread_mutex_lock(&lock);
-    Sema *s=find(id);
-    int32_t result=0;
-    if (!s) result=ERR(3);
-    else if (need<=0 || need>s->maximum) result=ERR(22);
-    else if (s->count>=need) { s->count-=need; ++acquired; }
-    else if (!block) result=ERR(16);
-    else if (timeout && !*timeout) { result=ERR(60); ++timed_out; }
-    else {
-        /* Priority-ordered semaphores (attr 2) are served FIFO: there is no
-           PS4 priority scheduler, host threads run at equal priority. */
-        if (bb_env("BB_TRACE_SEMA")) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
-        Waiter w={.need=need};
-        pthread_condattr_t attr;
-        host_check(pthread_condattr_init(&attr));
-        host_check(pthread_condattr_setclock(&attr,RUNTIME_COND_CLOCK));
-        host_check(pthread_cond_init(&w.event,&attr));
-        host_check(pthread_condattr_destroy(&attr));
-        Waiter **tail=&s->first;
-        while (*tail) tail=&(*tail)->next;
-        *tail=&w; ++s->active;
-        const uint64_t wait_start=runtime_wait_clock();
-        uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
-        struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
-        while (!w.done) {
-            int e=timeout ? pthread_cond_timedwait(&w.event,&lock,&end) : pthread_cond_wait(&w.event,&lock);
-            if (e==ETIMEDOUT && !w.done) {
-                Waiter **p=&s->first;
-                while (*p!=&w) p=&(*p)->next;
-                *p=w.next; w.result=ERR(60); w.done=1; ++timed_out;
-            } else if (e!=ETIMEDOUT) host_check(e);
-        }
-        runtime_wait_note(2,runtime_wait_clock()-wait_start);
-        result=w.result;
-        if (!result) ++acquired;
-        if (timeout) {
-            uint64_t now=now_ns();
-            *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
-        }
-        host_check(pthread_cond_destroy(&w.event));
-        if (!--s->active && s->deleted) free(s);
+
+static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int block) {
+    Sema *s = lookup_sema(id);
+    if (!s) return ERR(3);
+    static int trace_sema = -1;
+    if (trace_sema < 0) trace_sema = bb_env("BB_TRACE_SEMA") != NULL ? 1 : 0;
+
+    pthread_mutex_lock(&s->mtx);
+    if (s->deleted) { pthread_mutex_unlock(&s->mtx); return ERR(3); }
+    if (need <= 0 || need > s->maximum) { pthread_mutex_unlock(&s->mtx); return ERR(22); }
+    if (s->count >= need) {
+        s->count -= need;
+        ++s->acquired;
+        pthread_mutex_unlock(&s->mtx);
+        return 0;
     }
-    pthread_mutex_unlock(&lock);
-    return result;
-}
-static ABI int32_t sem_wait(uint32_t id,int32_t need,uint32_t *timeout) { return wait_count(id,need,timeout,1); }
-static ABI int32_t sem_poll(uint32_t id,int32_t need) { return wait_count(id,need,NULL,0); }
-static ABI int32_t sem_signal(uint32_t id,int32_t count) {
-    pthread_mutex_lock(&lock);
-    Sema *s=find(id);
-    int32_t result=0;
-    if (!s) result=ERR(3);
-    else if (count<=0 || count>s->maximum-s->count) result=ERR(22);
-    else {
-        s->count+=count; ++signaled;
-        Waiter **p=&s->first;
-        while (*p) {
-            Waiter *w=*p;
-            if (w->need>s->count) { p=&w->next; continue; }
-            s->count-=w->need; *p=w->next; w->done=1;
-            host_check(pthread_cond_signal(&w->event));
+    if (!block) { pthread_mutex_unlock(&s->mtx); return ERR(16); }
+    if (timeout && !*timeout) { ++s->timed_out; pthread_mutex_unlock(&s->mtx); return ERR(60); }
+
+    /* Priority-ordered semaphores (attr 2) are served FIFO: there is no
+       PS4 priority scheduler, host threads run at equal priority. */
+    if (trace_sema) {
+        fprintf(stderr, "Runtime: blocking wait on semaphore %u (need %d, count %d)\n",
+                id, need, s->count);
+    }
+    Waiter w = {.need = need, .result = 0, .done = 0, .next = NULL};
+    Waiter **tail = &s->first;
+    while (*tail) tail = &(*tail)->next;
+    *tail = &w;
+    /* Adaptive spin budget: 16 us for hot worker barriers, 2 us for idle/long waits. */
+    uint64_t spin_ns = (s->fast_streak > 0) ? 16000ULL : 2000ULL;
+    if (timeout) {
+        const uint64_t t_ns = (uint64_t)*timeout * 1000ULL;
+        if (t_ns < 100000ULL) spin_ns = 0;
+        else if (spin_ns > t_ns / 4ULL) spin_ns = t_ns / 4ULL;
+    }
+    pthread_mutex_unlock(&s->mtx);
+
+    const uint64_t wait_start = runtime_wait_clock();
+    const uint64_t cond_start = timeout ? now_ns() : 0ULL;
+    const uint64_t deadline = timeout ? cond_start + (uint64_t)*timeout * 1000ULL : 0ULL;
+
+    /* Brief user-space spin outside the mutex: catches 10-60 us Havok/FD4 worker barriers in
+       ~40 ns without kernel futex sleep/wake or mutex bounce. */
+    if (spin_ns > 0) {
+        unsigned iter = 0;
+        while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+            cpu_pause();
+            if ((++iter & 31u) == 0u) {
+                if (runtime_wait_clock() - wait_start >= spin_ns) break;
+            }
         }
     }
-    pthread_mutex_unlock(&lock);
+
+    int woke_fast = __atomic_load_n(&w.done, __ATOMIC_ACQUIRE);
+    if (!woke_fast) {
+        struct timespec end = {
+            .tv_sec = (time_t)(deadline / 1000000000ULL),
+            .tv_nsec = (long)(deadline % 1000000000ULL),
+        };
+        pthread_mutex_lock(&s->mtx);
+        if (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+            ++s->sleepers;
+            while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+                int e = timeout ? pthread_cond_timedwait(&s->cond, &s->mtx, &end)
+                                : pthread_cond_wait(&s->cond, &s->mtx);
+                if (e == ETIMEDOUT && !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+                    Waiter **p = &s->first;
+                    while (*p && *p != &w) p = &(*p)->next;
+                    if (*p == &w) *p = w.next;
+                    w.result = ERR(60);
+                    __atomic_store_n(&w.done, 1, __ATOMIC_RELEASE);
+                    ++s->timed_out;
+                } else if (e != 0 && e != ETIMEDOUT) {
+                    host_check(e);
+                }
+            }
+            --s->sleepers;
+            if (s->fast_streak > 0) --s->fast_streak;
+        } else {
+            woke_fast = 1;
+        }
+        pthread_mutex_unlock(&s->mtx);
+    }
+
+    const uint64_t wait_elapsed = runtime_wait_clock() - wait_start;
+    runtime_wait_note(2, wait_elapsed);
+    if (woke_fast && wait_elapsed < 16000ULL) {
+        unsigned cur = __atomic_load_n(&s->fast_streak, __ATOMIC_RELAXED);
+        if (cur < 8u) __atomic_store_n(&s->fast_streak, cur + 2u, __ATOMIC_RELAXED);
+    }
+    const int32_t result = w.result;
+    if (timeout) {
+        uint64_t now = now_ns();
+        *timeout = result ? 0u : (uint32_t)(now >= deadline ? 0ULL : (deadline - now) / 1000ULL);
+    }
     return result;
 }
-static int32_t wake_all(Sema *s,int32_t result) {
-    int32_t count=0;
+
+static ABI int32_t sem_wait(uint32_t id, int32_t need, uint32_t *timeout) {
+    return wait_count(id, need, timeout, 1);
+}
+
+static ABI int32_t sem_poll(uint32_t id, int32_t need) {
+    return wait_count(id, need, NULL, 0);
+}
+
+static ABI int32_t sem_signal(uint32_t id, int32_t count) {
+    Sema *s = lookup_sema(id);
+    if (!s) return ERR(3);
+    pthread_mutex_lock(&s->mtx);
+    if (s->deleted) { pthread_mutex_unlock(&s->mtx); return ERR(3); }
+    if (count <= 0 || count > s->maximum - s->count) {
+        pthread_mutex_unlock(&s->mtx);
+        return ERR(22);
+    }
+    s->count += count;
+    ++s->signaled;
+    int woken = 0;
+    Waiter **p = &s->first;
+    while (*p) {
+        Waiter *w = *p;
+        if (w->need > s->count) { p = &w->next; continue; }
+        s->count -= w->need;
+        *p = w->next;
+        w->result = 0;
+        ++s->acquired;
+        __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+        ++woken;
+    }
+    /* Signal/broadcast while holding s->mtx so a new waiter cannot enter pthread_cond_wait
+       between unlock and signal (which would allow pthread_cond_signal to wake the wrong waiter).
+       Hot Havok/FD4 barriers hit the user-space spin (sleepers == 0) and skip this path entirely. */
+    if (woken > 0 && s->sleepers > 0) {
+        if (woken == 1 && s->sleepers == 1) host_check(pthread_cond_signal(&s->cond));
+        else host_check(pthread_cond_broadcast(&s->cond));
+    }
+    pthread_mutex_unlock(&s->mtx);
+    return 0;
+}
+
+static int32_t wake_all_locked(Sema *s, int32_t result) {
+    int32_t count = 0;
     while (s->first) {
-        Waiter *w=s->first; s->first=w->next;
-        w->result=result; w->done=1; ++count;
-        host_check(pthread_cond_signal(&w->event));
+        Waiter *w = s->first;
+        s->first = w->next;
+        w->result = result;
+        __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+        ++count;
     }
     return count;
 }
-static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
-    pthread_mutex_lock(&lock);
-    Sema *s=find(id);
-    int32_t result=0;
-    if (!s) result=ERR(3);
-    else if (count>s->maximum) result=ERR(22);
-    else {
-        int32_t n=wake_all(s,ERR(85));
-        if (waiters) *waiters=n;
-        s->count=count<0 ? s->initial : count;
-    }
-    pthread_mutex_unlock(&lock);
-    return result;
-}
-static ABI int32_t sem_delete(uint32_t id) {
-    pthread_mutex_lock(&lock);
-    Sema **p=&registry;
-    while (*p && (*p)->id!=id) p=&(*p)->next;
-    if (!*p) { pthread_mutex_unlock(&lock); return ERR(3); }
-    Sema *s=*p; *p=s->next; s->deleted=1; ++deleted;
-    wake_all(s,ERR(13));
-    if (!s->active) free(s);
-    pthread_mutex_unlock(&lock);
+
+static ABI int32_t sem_cancel(uint32_t id, int32_t count, int32_t *waiters) {
+    Sema *s = lookup_sema(id);
+    if (!s) return ERR(3);
+    pthread_mutex_lock(&s->mtx);
+    if (s->deleted) { pthread_mutex_unlock(&s->mtx); return ERR(3); }
+    if (count > s->maximum) { pthread_mutex_unlock(&s->mtx); return ERR(22); }
+    const int32_t n = wake_all_locked(s, ERR(85));
+    if (waiters) *waiters = n;
+    s->count = count < 0 ? s->initial : count;
+    if (n > 0 && s->sleepers > 0) host_check(pthread_cond_broadcast(&s->cond));
+    pthread_mutex_unlock(&s->mtx);
     return 0;
 }
+
+static ABI int32_t sem_delete(uint32_t id) {
+    Sema *s = lookup_sema(id);
+    if (!s) return ERR(3);
+    pthread_mutex_lock(&s->mtx);
+    if (s->deleted) { pthread_mutex_unlock(&s->mtx); return ERR(3); }
+    s->deleted = 1;
+    const int32_t n = wake_all_locked(s, ERR(13));
+    if (n > 0 && s->sleepers > 0) host_check(pthread_cond_broadcast(&s->cond));
+    pthread_mutex_unlock(&s->mtx);
+    __atomic_fetch_add(&deleted, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
 /* Read-only test/diagnostic snapshot, not exposed to guest code. */
 unsigned runtime_sema_waiters(uint32_t id) {
-    pthread_mutex_lock(&lock);
-    Sema *s=find(id); unsigned n=0;
-    if (s) for (Waiter *w=s->first;w;w=w->next) ++n;
-    pthread_mutex_unlock(&lock);
+    Sema *s = lookup_sema(id);
+    if (!s) return 0;
+    pthread_mutex_lock(&s->mtx);
+    unsigned n = 0;
+    if (!s->deleted) {
+        for (Waiter *w = s->first; w; w = w->next) ++n;
+    }
+    pthread_mutex_unlock(&s->mtx);
     return n;
 }
+
 uintptr_t runtime_sema_resolve(const char *name) {
     if (runtime_nid_is(name, "188x57JYp0g")) return (uintptr_t)sem_create;
     if (runtime_nid_is(name, "Zxa0VhQVTsk")) return (uintptr_t)sem_wait;
@@ -176,9 +324,25 @@ uintptr_t runtime_sema_resolve(const char *name) {
     if (runtime_nid_is(name, "R1Jvn8bSCW8")) return (uintptr_t)sem_delete;
     return 0;
 }
+
 void runtime_sema_report(void) {
-    pthread_mutex_lock(&lock);
+    size_t tot_acq = 0, tot_sig = 0, tot_to = 0;
+    pthread_mutex_lock(&reg_lock);
+    const uint32_t lim = next_id < SEMA_SLOTS ? next_id : SEMA_SLOTS;
+    for (uint32_t i = 1; i < lim; ++i) {
+        Sema *s = __atomic_load_n(&sema_slots[i], __ATOMIC_ACQUIRE);
+        if (s) {
+            tot_acq += s->acquired;
+            tot_sig += s->signaled;
+            tot_to += s->timed_out;
+        }
+    }
+    for (Sema *s = overflow_list; s; s = s->next) {
+        tot_acq += s->acquired;
+        tot_sig += s->signaled;
+        tot_to += s->timed_out;
+    }
     printf("Runtime: semaphores created=%zu, deleted=%zu, acquired=%zu, signals=%zu, timeouts=%zu\n",
-           created,deleted,acquired,signaled,timed_out);
-    pthread_mutex_unlock(&lock);
+           created, deleted, tot_acq, tot_sig, tot_to);
+    pthread_mutex_unlock(&reg_lock);
 }

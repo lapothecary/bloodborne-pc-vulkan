@@ -201,9 +201,11 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         return false;
     }
 
-    s32 dx[12]{};
-    s32 dy[12]{};
-    f32 kws[12]{};
+    s32 u_dx[12]{};
+    s32 u_dy[12]{};
+    f32 u_kw[12]{};
+    u32 unique_count = 0u;
+    f32 center_w = 1.0f;
     u32 max_abs_x = 0u;
     u32 max_abs_y = 0u;
     bool all_linear_exact = true;
@@ -214,10 +216,9 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         const f32 ox = cb[4u + k * 4u + 0u];
         const f32 oy = cb[4u + k * 4u + 1u];
         const f32 kw = cb[4u + k * 4u + 2u];
-        if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(kw)) {
+        if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(kw) || kw < 0.0f) {
             return false;
         }
-        kws[k] = kw;
 
         const f32 tx = ox * fw * tap_scale;
         const f32 ty = oy * fh * tap_scale;
@@ -229,10 +230,31 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
             (std::fabs(tx - std::round(tx)) > 0.04f || std::fabs(ty - std::round(ty)) > 0.04f)) {
             all_linear_exact = false;
         }
-        dx[k] = ix;
-        dy[k] = iy;
-        max_abs_x = std::max(max_abs_x, static_cast<u32>(std::abs(ix)));
-        max_abs_y = std::max(max_abs_y, static_cast<u32>(std::abs(iy)));
+        if (kw == 0.0f) {
+            continue;
+        }
+        // Fold (0,0) taps directly into center_w (bit-exact: d0 - s_d[center] == 0 -> exp2(0) == 1)
+        // and merge duplicate (ix, iy) offsets by summing their weights (bit-exact: identical x).
+        if (ix == 0 && iy == 0) {
+            center_w += kw;
+            continue;
+        }
+        bool merged = false;
+        for (u32 j = 0u; j < unique_count; ++j) {
+            if (u_dx[j] == ix && u_dy[j] == iy) {
+                u_kw[j] += kw;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            u_dx[unique_count] = ix;
+            u_dy[unique_count] = iy;
+            u_kw[unique_count] = kw;
+            ++unique_count;
+            max_abs_x = std::max(max_abs_x, static_cast<u32>(std::abs(ix)));
+            max_abs_y = std::max(max_abs_y, static_cast<u32>(std::abs(iy)));
+        }
     }
 
     if (!is_nearest && !all_linear_exact) {
@@ -243,6 +265,21 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
                         w, h, cb[4] * fw, cb[5] * fh, cb[8] * fw, cb[9] * fh);
         }
         return false;
+    }
+
+    // If all 12 taps collapsed onto (0,0), the bilateral blur is a bit-exact identity copy.
+    if (unique_count == 0u) {
+        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_VsmAndPcf);
+        const vk::ImageCopy region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, src_mip, src_layer, 1u},
+            .srcOffset = {0, 0, 0},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, dst_mip, dst_layer, 1u},
+            .dstOffset = {0, 0, 0},
+            .extent = {w, h, 1u},
+        };
+        runtime.CopyImageSubresource(&src_img, &dst_img, src_range, dst_range, region);
+        dst_img.gpu_write_tick = scheduler.CurrentTick();
+        return true;
     }
 
     enum class Mode : u8 { None, H, V, TwoD };
@@ -317,8 +354,10 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         pc.height = h;
         pc.z_a = cb[0];
         pc.halo = std::clamp(is_h ? max_abs_x : max_abs_y, 1u, kMaxHalo1D);
-        std::memcpy(pc.delta, is_h ? dx : dy, sizeof(pc.delta));
-        std::memcpy(pc.kw, kws, sizeof(pc.kw));
+        pc.tap_count = unique_count;
+        pc.center_w = center_w;
+        std::memcpy(pc.delta, is_h ? u_dx : u_dy, sizeof(pc.delta));
+        std::memcpy(pc.kw, u_kw, sizeof(pc.kw));
 
         const vk::Pipeline pipe = is_h ? *pipeline_h : *pipeline_v;
         const u32 gx = is_h ? ((w + 127u) / 128u) : ((w + 15u) / 16u);
@@ -356,13 +395,14 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
 
         if (is_h && !logged_h) {
             logged_h = true;
-            std::printf("BilateralBlurCompute: Pack #3 LDS H active (%ux%u, halo=%u, nearest=%d, "
-                        "BB_BILATERAL_COMPUTE=0 to disable)\n",
-                        w, h, pc.halo, is_nearest ? 1 : 0);
+            std::printf("BilateralBlurCompute: Pack #3 v3 LDS H active (%ux%u, halo=%u, taps=%u/12, "
+                        "center_w=%.2f, nearest=%d, BB_BILATERAL_COMPUTE=0 to disable)\n",
+                        w, h, pc.halo, pc.tap_count, pc.center_w, is_nearest ? 1 : 0);
         } else if (!is_h && !logged_v) {
             logged_v = true;
-            std::printf("BilateralBlurCompute: Pack #3 LDS V active (%ux%u, halo=%u, nearest=%d)\n",
-                        w, h, pc.halo, is_nearest ? 1 : 0);
+            std::printf("BilateralBlurCompute: Pack #3 v3 LDS V active (%ux%u, halo=%u, taps=%u/12, "
+                        "center_w=%.2f, nearest=%d)\n",
+                        w, h, pc.halo, pc.tap_count, pc.center_w, is_nearest ? 1 : 0);
         }
     } else {
         PushConstants2D pc{};
@@ -370,14 +410,16 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         pc.height = h;
         pc.z_a = cb[0];
         pc.halo = std::clamp(std::max(max_abs_x, max_abs_y), 1u, kMaxHalo2D);
+        pc.tap_count = unique_count;
+        pc.center_w = center_w;
         for (u32 i = 0u; i < 6u; ++i) {
-            const u32 p0 = (static_cast<u32>(dx[i * 2u]) & 0xFFu) |
-                           ((static_cast<u32>(dy[i * 2u]) & 0xFFu) << 8u);
-            const u32 p1 = (static_cast<u32>(dx[i * 2u + 1u]) & 0xFFu) |
-                           ((static_cast<u32>(dy[i * 2u + 1u]) & 0xFFu) << 8u);
+            const u32 p0 = (static_cast<u32>(u_dx[i * 2u]) & 0xFFu) |
+                           ((static_cast<u32>(u_dy[i * 2u]) & 0xFFu) << 8u);
+            const u32 p1 = (static_cast<u32>(u_dx[i * 2u + 1u]) & 0xFFu) |
+                           ((static_cast<u32>(u_dy[i * 2u + 1u]) & 0xFFu) << 8u);
             pc.dxy[i] = p0 | (p1 << 16u);
         }
-        std::memcpy(pc.kw, kws, sizeof(pc.kw));
+        std::memcpy(pc.kw, u_kw, sizeof(pc.kw));
 
         const vk::Pipeline pipe = *pipeline_2d;
         const u32 gx = (w + 31u) / 32u;
@@ -417,10 +459,11 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         const u32 hbit = 1u << std::min(pc.halo, 31u);
         if ((logged_halo_mask & hbit) == 0u) {
             logged_halo_mask |= hbit;
-            std::printf("BilateralBlurCompute: Pack #3 v2 LDS 2D active (%ux%u, halo=%u, nearest=%d, "
-                        "taps=[(%d,%d),(%d,%d),(%d,%d)...], BB_BILATERAL_COMPUTE=0 to disable)\n",
-                        w, h, pc.halo, is_nearest ? 1 : 0, dx[0], dy[0], dx[1], dy[1], dx[2],
-                        dy[2]);
+            std::printf("BilateralBlurCompute: Pack #3 v3 LDS 2D active (%ux%u, halo=%u, taps=%u/12, "
+                        "center_w=%.2f, nearest=%d, taps=[(%d,%d),(%d,%d),(%d,%d)...], "
+                        "BB_BILATERAL_COMPUTE=0 to disable)\n",
+                        w, h, pc.halo, pc.tap_count, pc.center_w, is_nearest ? 1 : 0, u_dx[0],
+                        u_dy[0], u_dx[1], u_dy[1], u_dx[2], u_dy[2]);
         }
     }
 

@@ -30,6 +30,20 @@ layout(set = 0, binding = 3) uniform texture2D fs_img1;
 layout(set = 0, binding = 4) uniform sampler fs_samp0;
 layout(set = 0, binding = 5) uniform samplerShadow fs_samp1;
 
+// Precomputed 16-tap Vogel disk unit pattern (r_i = sqrt((i + 0.5) / 16), theta_i = i * 2.39996323).
+// Any N-tap prefix shares identical directions scaled by sqrt(16.0 / N), eliminating ~82 per-pixel
+// SFU sqrt/cos/sin instructions in favor of a single per-pixel 2x2 rotation matrix.
+const vec2 kVogel16[16] = vec2[16](
+    vec2(+0.17677670, +0.00000000), vec2(-0.22577219, +0.20682582),
+    vec2(+0.03455805, -0.39377118), vec2(+0.28457122, +0.37117276),
+    vec2(-0.52222319, -0.09237393), vec2(+0.49469539, -0.31468471),
+    vec2(-0.16546593, +0.61552500), vec2(-0.31556147, -0.60759440),
+    vec2(+0.68464216, +0.25003022), vec2(-0.71225609, +0.29400896),
+    vec2(+0.34335450, -0.73372862), vec2(+0.25373024, +0.80893199),
+    vec2(-0.76474589, -0.44318588), vec2(+0.89713398, -0.19723239),
+    vec2(-0.54750691, +0.77877223), vec2(-0.12648677, -0.97608970)
+);
+
 void main() {
     uint b0 = bitfieldExtract(push_data.buf_offsets0.x, 0, 8) >> 2;
     uint b1 = bitfieldExtract(push_data.buf_offsets0.x, 8, 8) >> 2;
@@ -165,10 +179,13 @@ void main() {
 
     float pcf_avg = 1.0;
     float ign = 0.0;
-    float base_ang = 0.0;
+    float rot_ca = 1.0;
+    float rot_sa = 0.0;
     if ((pcss_shadows || enhanced_shadows) && d < 0.9999) {
         ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-        base_ang = ign * 6.28318530718;
+        const float base_ang = ign * 6.28318530718;
+        rot_ca = cos(base_ang);
+        rot_sa = sin(base_ang);
     }
 
     if (!c3_outside && !shadows_off) {
@@ -189,15 +206,16 @@ void main() {
 
             // Step 1: IGN-rotated Vogel disk blocker search in raw CSM depth (12 taps near, 8 taps far).
             const uint blocker_taps = (cascade < 2u) ? 12u : 8u;
-            const float inv_btaps = (cascade < 2u) ? (1.0 / 12.0) : (1.0 / 8.0);
+            const float b_rad = search_r * ((cascade < 2u) ? 1.15470054 : 1.41421356);
+            const mat2 rot_b = mat2(rot_ca, rot_sa, -rot_sa, rot_ca) * b_rad;
+            const vec2 uv_c = vec2(u_c, v_c);
+            const float dref_occ = dref - 0.00028;
             float blocker_sum = 0.0;
             float blocker_count = 0.0;
             for (uint i = 0u; i < blocker_taps; ++i) {
-                float r = sqrt((float(i) + 0.5) * inv_btaps) * search_r;
-                float theta = float(i) * 2.39996323 + base_ang;
-                vec2 suv = clamp(vec2(u_c, v_c) + vec2(cos(theta), sin(theta)) * r, q_min, q_max);
+                vec2 suv = clamp(uv_c + rot_b * kVogel16[i], q_min, q_max);
                 float z_occ = texelFetch(fs_img1, ivec2(suv * tex_size), 0).r;
-                if (z_occ < dref - 0.00028) {
+                if (z_occ < dref_occ) {
                     blocker_sum += z_occ;
                     blocker_count += 1.0;
                 }
@@ -218,11 +236,14 @@ void main() {
                 const float dref_pcss = max(dref - z_bias, 0.0);
                 const uint pcf_taps = (cascade < 2u) ? 16u : 10u;
                 const float inv_ptaps = (cascade < 2u) ? (1.0 / 16.0) : (1.0 / 10.0);
+                // Rotate by +pi/4 without extra cos/sin: cos(a+pi/4) = (ca-sa)*sqrt(0.5), sin = (sa+ca)*sqrt(0.5).
+                const float p_scale = filter_r * ((cascade < 2u) ? 0.70710678 : 0.89442719);
+                const float ca45 = (rot_ca - rot_sa) * p_scale;
+                const float sa45 = (rot_sa + rot_ca) * p_scale;
+                const mat2 rot_p = mat2(ca45, sa45, -sa45, ca45);
                 float pcss_sum = 0.0;
                 for (uint i = 0u; i < pcf_taps; ++i) {
-                    float r = sqrt((float(i) + 0.5) * inv_ptaps) * filter_r;
-                    float theta = float(i) * 2.39996323 + base_ang + 0.78539816;
-                    vec2 puv = clamp(vec2(u_c, v_c) + vec2(cos(theta), sin(theta)) * r, q_min, q_max);
+                    vec2 puv = clamp(uv_c + rot_p * kVogel16[i], q_min, q_max);
                     pcss_sum += textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(puv, dref_pcss), 0.0);
                 }
                 pcf_avg = pcss_sum * inv_ptaps;
@@ -243,11 +264,10 @@ void main() {
             if (enhanced_shadows && d < 0.9999) {
                 const float rad_step = length(vec2(da_s, db_s));
                 if (rad_step > 0.0) {
+                    const mat2 rot_e = mat2(rot_ca, rot_sa, -rot_sa, rot_ca) * (rad_step * 1.41421356);
                     float vogel_sum = pcf_avg * 4.0;
                     for (uint i = 0u; i < 8u; ++i) {
-                        float r = sqrt((float(i) + 0.5) * 0.125) * rad_step;
-                        float theta = float(i) * 2.39996323 + base_ang;
-                        vec2 off = vec2(cos(theta), sin(theta)) * r;
+                        vec2 off = rot_e * kVogel16[i];
                         vogel_sum += textureLod(sampler2DShadow(fs_img1, fs_samp1),
                                                 vec3((sx + off.x) * inv_sw, (sy + off.y) * inv_sw, dref), 0.0);
                     }
@@ -293,8 +313,11 @@ void main() {
                     float scene_d = textureLod(sampler2D(fs_img0, fs_samp0), sample_uv, 0.0).r;
                     float diff = ray_d - scene_d;
                     if (diff > base_bias * t && diff < thickness) {
+                        // Weight w = 1.0 - (s - 1)*0.11 strictly decreases with s, so the first hit
+                        // is guaranteed to be the global maximum — break immediately (bit-exact).
                         float w = 1.0 - (float(s - 1u) * 0.11);
-                        contact_occ = max(contact_occ, 0.72 * w);
+                        contact_occ = 0.72 * w;
+                        break;
                     }
                 }
                 pcf_avg *= (1.0 - contact_occ * contact_fade);

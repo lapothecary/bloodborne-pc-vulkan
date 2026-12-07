@@ -2469,6 +2469,22 @@ void PS4_SYSV_ABI AdhocSubEndHook(u32 idx) noexcept {
     }
 }
 
+u64 g_movemap_sub_t0[BbSections::MainXRay::MoveMapSubCount]{};
+
+void PS4_SYSV_ABI MoveMapSubBeginHook(u32 idx) noexcept {
+    if (idx < BbSections::MainXRay::MoveMapSubCount) {
+        g_movemap_sub_t0[idx] = __rdtsc();
+    }
+}
+
+void PS4_SYSV_ABI MoveMapSubEndHook(u32 idx) noexcept {
+    if (idx < BbSections::MainXRay::MoveMapSubCount) {
+        const u64 dt = __rdtsc() - g_movemap_sub_t0[idx];
+        BbSections::main_xray.movemap_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
+        BbSections::main_xray.movemap_sub_calls[idx].fetch_add(1ULL, std::memory_order_relaxed);
+    }
+}
+
 extern "C" {
 extern void (PS4_SYSV_ABI *g_bb_sub_2293060_record)(std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t) noexcept;
 extern void (PS4_SYSV_ABI *g_bb_gxpool_event)(std::uint32_t, std::uint64_t, std::uint32_t) noexcept;
@@ -2615,6 +2631,158 @@ bool InstallMainTaskProfiler() {
                     WriteJumpOverTrap(ImageBase + scene_sites[i].call_off, 0xe8, rels[i]);
                 }
                 BbSections::main_xray.adhoc_sub_installed.store(true, std::memory_order_release);
+            }
+        }
+
+        // Deep diagnostic probe for MoveMapStep state 13 (`0x0193ac10`) & WorldChrMan (`0x019173b0`):
+        // instruments direct & indirect call sites so `BB_MAIN_XRAY=1` breaks down the entire
+        // ~1.05 ms `MoveMapStep` budget by exact FromSoftware class + VMA (0 ns when unset).
+        struct MoveMapSubSite {
+            u64 call_off;
+            u64 target_off; // for direct e8 calls; label tag for indirect calls
+            const char* label;
+            u8 orig_len; // 5 for direct e8; 6 or 8 for indirect call / mov+call
+            std::array<u8, 8> orig_bytes;
+        };
+        static constexpr std::array<MoveMapSubSite, BbSections::MainXRay::MoveMapSubCount>
+            movemap_sites = {{
+                // Top-level MoveMapStep state 13 (`0x0193ac10`) hot callers (13 slots):
+                {0x0193b5b3, 0x0154a680, "LuaEvent", 5, {}},
+                {0x0193b859, 0x01918880, "Chr_1918880", 5, {}},
+                {0x0193ba0c, 0x01939c80, "EventMan", 5, {}},
+                {0x0193bacc, 0x01915320, "WCM_TOTAL", 5, {}},
+                {0x0193bb04, 0x012df630, "WorldAi", 5, {}},
+                {0x0193bb49, 0x01a011a0, "BulletMan", 5, {}},
+                {0x0193be42, 0x014368b0, "ChrDbg_14368b0", 5, {}},
+                {0x0193bfa5, 0x01918f80, "Chr_1918f80", 5, {}},
+                {0x0193cd0e, 0x019e8190, "Chr_19e8190", 5, {}},
+                {0x0193ce38, 0x018e9820, "Chr_18e9820", 5, {}},
+                {0x0193ced0, 0x018eb000, "Chr_18eb000", 5, {}},
+                {0x0193d7c9, 0x01640cf0, "RendMan", 5, {}},
+                {0x0193dbc6, 0x01d12070, "WindWorld", 5, {}},
+                // Internal sub-calls inside WorldChrMan::Update (`0x01915320`, 18 slots):
+                {0x019154d8, 0x0190e3b0, "WCM_ChrSetPre", 5, {}},
+                {0x0191550a, 0x018eb900, "WCM_18eb900", 5, {}},
+                {0x019156f5, 0x019172b0, "WCM_19172b0", 5, {}},
+                {0x01915b7b, 0x018ccc50, "WCM_18ccc50A", 5, {}},
+                {0x01915c6a, 0x018ccc50, "WCM_18ccc50B", 5, {}},
+                {0x019160e7, 0x01d16830, "WCM_1d16830", 5, {}},
+                {0x019161cd, 0x0191c7c0, "WCM_191c7c0", 5, {}},
+                {0x019164b1, 0x0153bf10, "WCM_153bf10", 5, {}},
+                {0x01916aff, 0x018f0780, "WCM_18f0780", 5, {}},
+                {0x01916b2f, 0x018eceb0, "WCM_18eceb0", 5, {}},
+                {0x01916b3f, 0x019173b0, "WCM_19173b0", 5, {}},
+                {0x01916b59, 0x0153b2f0, "WCM_153b2f0", 5, {}},
+                {0x01916b61, 0x0153bb60, "WCM_153bb60", 5, {}},
+                {0x01916b69, 0x0153e490, "WCM_153e490", 5, {}},
+                {0x01916fb6, 0x019186e0, "WCM_19186e0", 5, {}},
+                {0x01917008, 0x0188d0c0, "WCM_188d0c0", 5, {}},
+                {0x01917026, 0x0188e900, "WCM_188e900", 5, {}},
+                {0x019171a8, 0x018c68b0, "WCM_18c68b0", 5, {}},
+                // Internal sub-calls inside `0x019173b0` (23 slots = 100% phase accounting):
+                {0x019176d8, 0x128, "C_Build_vt128", 6, {0xff, 0x92, 0x28, 0x01, 0x00, 0x00}},
+                {0x01917c65, 0x0191d7a0, "C_Sort_191d7a0", 5, {}},
+                {0x01917d30, 0x01917d30, "C_Wait0", 8, {0xbe, 0xff, 0xff, 0xff, 0xff, 0xff, 0x50, 0x18}},
+                {0x01917de4, 0xc8, "C_Act_vtc8", 6, {0xff, 0x90, 0xc8, 0x00, 0x00, 0x00}},
+                {0x01917e41, 0x01a64e80, "C_Act_Push1", 5, {}},
+                {0x01917e9a, 0x02032200, "C_Kick1", 5, {}},
+                {0x01917ec5, 0x01917ec5, "C_Wait1", 8, {0xbe, 0xff, 0xff, 0xff, 0xff, 0xff, 0x50, 0x18}},
+                {0x01917f24, 0xd8, "C_Act_vtd8", 6, {0xff, 0x90, 0xd8, 0x00, 0x00, 0x00}},
+                {0x01917f73, 0x01a653e0, "C_P2_Begin", 5, {}},
+                {0x01917fb5, 0x100, "C_Lod_vt100", 6, {0xff, 0x90, 0x00, 0x01, 0x00, 0x00}},
+                {0x01918011, 0x01a651c0, "C_Lod_Push", 5, {}},
+                {0x01918065, 0x100, "C_Dorm_vt100", 6, {0xff, 0x90, 0x00, 0x01, 0x00, 0x00}},
+                {0x019180c1, 0x01a652d0, "C_Dorm_Push", 5, {}},
+                {0x01918152, 0x0094c490, "C_HkBeh_94c490", 5, {}},
+                {0x019181ee, 0x00420880, "C_HkBeh_420880", 5, {}},
+                {0x01918208, 0x01dddcb0, "C_HkBeh_1dddcb0", 5, {}},
+                {0x0191827d, 0x0191827d, "C_Wait2", 8, {0xbe, 0xff, 0xff, 0xff, 0xff, 0xff, 0x50, 0x18}},
+                {0x019182ee, 0xe0, "C_Act_vte0", 6, {0xff, 0x90, 0xe0, 0x00, 0x00, 0x00}},
+                {0x01918341, 0x01a65020, "C_Act_Push4", 5, {}},
+                {0x0191839a, 0x02032200, "C_Kick4", 5, {}},
+                {0x019183c5, 0x019183c5, "C_Wait3", 8, {0xbe, 0xff, 0xff, 0xff, 0xff, 0xff, 0x50, 0x18}},
+                {0x01918624, 0xf8, "C_Act_vtf8", 6, {0xff, 0x90, 0xf8, 0x00, 0x00, 0x00}},
+                {0x01918654, 0x110, "C_Lod_vt110", 6, {0xff, 0x90, 0x10, 0x01, 0x00, 0x00}},
+            }};
+        bool all_mm_ok = true;
+        for (const auto& s : movemap_sites) {
+            const auto* p = reinterpret_cast<const u8*>(ImageBase + s.call_off);
+            if (s.orig_len == 5) {
+                if (p[0] != 0xe8) {
+                    all_mm_ok = false;
+                    break;
+                }
+                s32 rel = 0;
+                std::memcpy(&rel, p + 1, sizeof(rel));
+                if (s.call_off + 5ULL + static_cast<u64>(static_cast<s64>(rel)) != s.target_off) {
+                    all_mm_ok = false;
+                    break;
+                }
+            } else {
+                if (std::memcmp(p, s.orig_bytes.data(), s.orig_len) != 0) {
+                    all_mm_ok = false;
+                    break;
+                }
+            }
+        }
+        if (all_mm_ok) {
+            std::array<std::uint32_t, movemap_sites.size()> mm_rels{};
+            bool mm_stubs_ok = true;
+            for (std::size_t i = 0; i < movemap_sites.size(); ++i) {
+                const auto& s = movemap_sites[i];
+                BbSections::main_xray.movemap_sub_names[i] = s.label;
+                BbSections::main_xray.movemap_sub_targets[i] = s.target_off;
+                Emitter e;
+                e.SaveVolatile();
+                e.Bytes({0x48, 0x83, 0xec, 0x10, 0xf3, 0x0f, 0x7f, 0x04, 0x24}); // sub rsp,16; movdqu [rsp],xmm0
+                e.Bytes({0xbf});
+                e.U32(static_cast<u32>(i));
+                e.CallAbs(reinterpret_cast<const void*>(&MoveMapSubBeginHook));
+                e.Bytes({0xf3, 0x0f, 0x6f, 0x04, 0x24, 0x48, 0x83, 0xc4, 0x10}); // movdqu xmm0,[rsp]; add rsp,16
+                e.RestoreVolatile();
+                e.Bytes({0x48, 0x83, 0xec, 0x08});
+                if (s.orig_len == 5) {
+                    e.Bytes({0x49, 0xbb});
+                    e.U64(ImageBase + s.target_off);
+                    e.Bytes({0x41, 0xff, 0xd3});
+                } else {
+                    for (u8 b = 0; b < s.orig_len; ++b) {
+                        e.Bytes({s.orig_bytes[b]});
+                    }
+                }
+                e.Bytes({0x48, 0x83, 0xc4, 0x08});
+                e.SaveVolatile();
+                e.Bytes({0x48, 0x83, 0xec, 0x10, 0xf3, 0x0f, 0x7f, 0x04, 0x24}); // sub rsp,16; movdqu [rsp],xmm0
+                e.Bytes({0xbf});
+                e.U32(static_cast<u32>(i));
+                e.CallAbs(reinterpret_cast<const void*>(&MoveMapSubEndHook));
+                e.Bytes({0xf3, 0x0f, 0x6f, 0x04, 0x24, 0x48, 0x83, 0xc4, 0x10}); // movdqu xmm0,[rsp]; add rsp,16
+                e.RestoreVolatile();
+                e.Bytes({0xc3});
+                const u64 stub = PlaceStub(e);
+                if (!stub || !Rel32To(ImageBase + s.call_off + 5ULL, stub, mm_rels[i])) {
+                    mm_stubs_ok = false;
+                    break;
+                }
+            }
+            if (mm_stubs_ok) {
+                const long page_size = sysconf(_SC_PAGESIZE);
+                for (std::size_t i = 0; i < movemap_sites.size(); ++i) {
+                    const u64 addr = ImageBase + movemap_sites[i].call_off;
+                    WriteJumpOverTrap(addr, 0xe8, mm_rels[i]);
+                    if (movemap_sites[i].orig_len > 5) {
+                        void* page = reinterpret_cast<void*>(addr & ~u64(page_size - 1));
+                        const std::size_t span =
+                            (addr + movemap_sites[i].orig_len) - reinterpret_cast<u64>(page);
+                        mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC);
+                        auto* p = reinterpret_cast<u8*>(addr);
+                        for (u8 k = 5; k < movemap_sites[i].orig_len; ++k) {
+                            p[k] = 0x90;
+                        }
+                        mprotect(page, span, Core::GuestCodeProtection());
+                    }
+                }
+                BbSections::main_xray.movemap_sub_installed.store(true, std::memory_order_release);
             }
         }
 

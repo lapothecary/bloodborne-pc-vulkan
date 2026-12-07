@@ -13,6 +13,9 @@ layout(push_constant) uniform BilateralParams {
     uint height;
     float z_a;
     uint halo;
+    uint tap_count;
+    float center_w;
+    uvec2 pad;
     ivec4 delta0;
     ivec4 delta1;
     ivec4 delta2;
@@ -33,6 +36,8 @@ shared float s_d[kMaxTileH * kBlockW];
 shared float s_inv[kMaxTileH * kBlockW];
 shared float s_a[kMaxTileH * kBlockW];
 shared uint s_rgba[kMaxTileH * kBlockW];
+shared uint s_diff_a;
+shared float s_ref_a;
 
 float unpack_depth(vec3 rgb) {
     return rgb.b + (rgb.g * 0.00392156886 + rgb.r * 1.53787005e-05);
@@ -54,18 +59,56 @@ void main() {
     const int cx = clamp(gx, 0, w - 1);
     const int tile_h = kBlockH + 2 * halo;
 
-    // 1. Coalesced 2D cooperative load into LDS (16-wide rows -> 64 B aligned, 0 bank conflicts).
+    if (lx == 0 && ly == 0) {
+        s_diff_a = 0u;
+    }
+    barrier();
+
+    // 1. Coalesced 2D cooperative load into LDS (defer SFU 1/(z_a - d) until tile proves non-uniform).
     for (int row = ly; row < tile_h; row += 16) {
         const int cy = clamp(by - halo + row, 0, h - 1);
         const vec4 s = texelFetch(src_tex, ivec2(cx, cy), 0);
-        const float d = unpack_depth(s.rgb);
         const int idx = row * kBlockW + lx;
-        s_d[idx] = d;
-        s_inv[idx] = safe_inv(pc.z_a - d);
         s_a[idx] = s.a;
         s_rgba[idx] = packUnorm4x8(s);
+        if (lx == 0 && row == 0) {
+            s_ref_a = s.a;
+        }
+    }
+    barrier();
+
+    const float ref_a = s_ref_a;
+    bool diff = false;
+    for (int row = ly; row < tile_h; row += 16) {
+        if (s_a[row * kBlockW + lx] != ref_a) {
+            diff = true;
+        }
+    }
+    if (diff) {
+        atomicOr(s_diff_a, 1u);
+    }
+    barrier();
+
+    if (s_diff_a == 0u) {
+        if (gx < w) {
+            for (int p = 0; p < 2; ++p) {
+                const int local_y = ly + p * 16;
+                const int gy = by + local_y;
+                if (gy < h) {
+                    const int cidx = (local_y + halo) * kBlockW + lx;
+                    imageStore(dst_img, ivec2(gx, gy), unpackUnorm4x8(s_rgba[cidx]));
+                }
+            }
+        }
+        return;
     }
 
+    for (int row = ly; row < tile_h; row += 16) {
+        const int idx = row * kBlockW + lx;
+        const float d = unpack_depth(unpackUnorm4x8(s_rgba[idx]).rgb);
+        s_d[idx] = d;
+        s_inv[idx] = safe_inv(pc.z_a - d);
+    }
     barrier();
 
     if (gx >= w) {
@@ -73,6 +116,7 @@ void main() {
     }
 
     // 2. Compute 2 vertical output pixels per thread (row ly and row ly + 16).
+    const uint n = pc.tap_count;
     for (int p = 0; p < 2; ++p) {
         const int local_y = ly + p * 16;
         const int gy = by + local_y;
@@ -88,30 +132,32 @@ void main() {
             continue;
         }
 
-        float w_sum = 1.0;
-        float val_sum = s0.a;
+        float w_sum = pc.center_w;
+        float val_sum = s0.a * pc.center_w;
 
-#define ACCUM_TAP(DELTA, KW)                                                     \
+#define ACCUM_TAP(IDX_U, DELTA, KW)                                              \
         do {                                                                     \
-            const int idx = (center_row + (DELTA)) * kBlockW + lx;               \
-            const float rel_dz = (d0 - s_d[idx]) * s_inv[idx];                   \
-            const float wk = (KW) * exp2((rel_dz * rel_dz) * (-144.269501));     \
-            w_sum += wk;                                                         \
-            val_sum += s_a[idx] * wk;                                            \
+            if (n > (IDX_U)) {                                                   \
+                const int idx = (center_row + (DELTA)) * kBlockW + lx;           \
+                const float rel_dz = (d0 - s_d[idx]) * s_inv[idx];               \
+                const float wk = (KW) * exp2((rel_dz * rel_dz) * (-144.269501)); \
+                w_sum += wk;                                                     \
+                val_sum += s_a[idx] * wk;                                        \
+            }                                                                    \
         } while (false)
 
-        ACCUM_TAP(pc.delta0.x, pc.kw0.x);
-        ACCUM_TAP(pc.delta0.y, pc.kw0.y);
-        ACCUM_TAP(pc.delta0.z, pc.kw0.z);
-        ACCUM_TAP(pc.delta0.w, pc.kw0.w);
-        ACCUM_TAP(pc.delta1.x, pc.kw1.x);
-        ACCUM_TAP(pc.delta1.y, pc.kw1.y);
-        ACCUM_TAP(pc.delta1.z, pc.kw1.z);
-        ACCUM_TAP(pc.delta1.w, pc.kw1.w);
-        ACCUM_TAP(pc.delta2.x, pc.kw2.x);
-        ACCUM_TAP(pc.delta2.y, pc.kw2.y);
-        ACCUM_TAP(pc.delta2.z, pc.kw2.z);
-        ACCUM_TAP(pc.delta2.w, pc.kw2.w);
+        ACCUM_TAP( 0u, pc.delta0.x, pc.kw0.x);
+        ACCUM_TAP( 1u, pc.delta0.y, pc.kw0.y);
+        ACCUM_TAP( 2u, pc.delta0.z, pc.kw0.z);
+        ACCUM_TAP( 3u, pc.delta0.w, pc.kw0.w);
+        ACCUM_TAP( 4u, pc.delta1.x, pc.kw1.x);
+        ACCUM_TAP( 5u, pc.delta1.y, pc.kw1.y);
+        ACCUM_TAP( 6u, pc.delta1.z, pc.kw1.z);
+        ACCUM_TAP( 7u, pc.delta1.w, pc.kw1.w);
+        ACCUM_TAP( 8u, pc.delta2.x, pc.kw2.x);
+        ACCUM_TAP( 9u, pc.delta2.y, pc.kw2.y);
+        ACCUM_TAP(10u, pc.delta2.z, pc.kw2.z);
+        ACCUM_TAP(11u, pc.delta2.w, pc.kw2.w);
 
 #undef ACCUM_TAP
 

@@ -2201,7 +2201,6 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
     }
     *reinterpret_cast<std::int32_t*>(sim + 0x1b8) = total_col_count;
 
-    using HkMemCpyFn = void(PS4_SYSV_ABI*)(void*, const void*, int);
     for (std::int32_t i = 0; i < total_col_count; ++i) {
         u8* dst = *reinterpret_cast<u8* const*>(sim + 0x1c0) + std::size_t(i) * 0x90u;
         const u8* src = nullptr;
@@ -2212,7 +2211,7 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
         } else {
             src = *reinterpret_cast<const u8* const*>(sim + 0xf0);
         }
-        ResolveFn<HkMemCpyFn>(0x0446140ULL)(dst, src, 0x90);
+        std::memcpy(dst, src, 0x90);
         float* p_col = reinterpret_cast<float*>(dst + 0x50);
         if (i >= n_inst_col) {
             XpbdColliderSnapshot& snap = st->col_snaps[std::size_t(i)];
@@ -2295,33 +2294,35 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
                 _mm_store_ps(reinterpret_cast<float*>(col + 0x50),
                              _mm_add_ps(_mm_mul_ps(sdt_vec, lin_v), old_t));
 
-                alignas(16) __m128 q_cur{};
-                ResolveFn<MatToQuatFn>(0x0449900ULL)(&q_cur, col + 0x20);
                 const __m128 half_w = _mm_mul_ps(
                     half_sdt_vec, _mm_load_ps(reinterpret_cast<const float*>(col + 0x70)));
                 const float x = _mm_cvtss_f32(_mm_dp_ps(half_w, half_w, 0x7f));
-                constexpr float kC0 = std::bit_cast<float>(0x3ecf817au);
-                constexpr float kC1 = std::bit_cast<float>(0xbeaac436u);
-                constexpr float kC2 = std::bit_cast<float>(0xbe05a965u);
-                constexpr float kC3 = std::bit_cast<float>(0xbc93704cu);
-                const float t = x * kC0;
-                const float t2 = t * t;
-                const float w_comp = ((x * kC1 + 1.0f) + t2 * kC2) + (x * kC3) * t2;
-                const __m128 dq = _mm_insert_ps(half_w, _mm_set_ss(w_comp), 0x30);
+                if (x > 1e-12f) {
+                    alignas(16) __m128 q_cur{};
+                    ResolveFn<MatToQuatFn>(0x0449900ULL)(&q_cur, col + 0x20);
+                    constexpr float kC0 = std::bit_cast<float>(0x3ecf817au);
+                    constexpr float kC1 = std::bit_cast<float>(0xbeaac436u);
+                    constexpr float kC2 = std::bit_cast<float>(0xbe05a965u);
+                    constexpr float kC3 = std::bit_cast<float>(0xbc93704cu);
+                    const float t = x * kC0;
+                    const float t2 = t * t;
+                    const float w_comp = ((x * kC1 + 1.0f) + t2 * kC2) + (x * kC3) * t2;
+                    const __m128 dq = _mm_insert_ps(half_w, _mm_set_ss(w_comp), 0x30);
 
-                const __m128 q1 = q_cur;
-                const __m128 dq_w = _mm_shuffle_ps(dq, dq, 0xff);
-                const __m128 q1_w = _mm_shuffle_ps(q1, q1, 0xff);
-                __m128 cross = _mm_sub_ps(_mm_mul_ps(_mm_shuffle_ps(q1, q1, 0xc9), dq),
-                                          _mm_mul_ps(q1, _mm_shuffle_ps(dq, dq, 0xc9)));
-                cross = _mm_shuffle_ps(cross, cross, 0xc9);
-                const __m128 xyz =
-                    _mm_add_ps(_mm_mul_ps(q1_w, dq), _mm_add_ps(_mm_mul_ps(q1, dq_w), cross));
-                const __m128 prod = _mm_mul_ps(q1, dq);
-                const __m128 w_new =
-                    _mm_sub_ps(_mm_shuffle_ps(prod, prod, 0xff), _mm_dp_ps(dq, q1, 0x7f));
-                alignas(16) __m128 q_next = NormalizeQuatNR(_mm_blend_ps(xyz, w_new, 0x08));
-                ResolveFn<QuatToMatFn>(0x0429b00ULL)(col + 0x20, &q_next);
+                    const __m128 q1 = q_cur;
+                    const __m128 dq_w = _mm_shuffle_ps(dq, dq, 0xff);
+                    const __m128 q1_w = _mm_shuffle_ps(q1, q1, 0xff);
+                    __m128 cross = _mm_sub_ps(_mm_mul_ps(_mm_shuffle_ps(q1, q1, 0xc9), dq),
+                                              _mm_mul_ps(q1, _mm_shuffle_ps(dq, dq, 0xc9)));
+                    cross = _mm_shuffle_ps(cross, cross, 0xc9);
+                    const __m128 xyz =
+                        _mm_add_ps(_mm_mul_ps(q1_w, dq), _mm_add_ps(_mm_mul_ps(q1, dq_w), cross));
+                    const __m128 prod = _mm_mul_ps(q1, dq);
+                    const __m128 w_new =
+                        _mm_sub_ps(_mm_shuffle_ps(prod, prod, 0xff), _mm_dp_ps(dq, q1, 0x7f));
+                    alignas(16) __m128 q_next = NormalizeQuatNR(_mm_blend_ps(xyz, w_new, 0x08));
+                    ResolveFn<QuatToMatFn>(0x0429b00ULL)(col + 0x20, &q_next);
+                }
             }
         }
 
@@ -2530,6 +2531,18 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
                 }
             }
             u8* const active_cols_base = *reinterpret_cast<u8* const*>(sim + 0x1c0);
+            constexpr std::int32_t kStackColCap = 64;
+            double col_rot_v_stack[kStackColCap];
+            const std::int32_t cached_col_n =
+                (active_cols_base != nullptr) ? std::min(total_col_count, kStackColCap) : 0;
+            for (std::int32_t k = 0; k < cached_col_n; ++k) {
+                const float* av =
+                    reinterpret_cast<const float*>(active_cols_base + std::size_t(k) * 0x90u + 0x70);
+                col_rot_v_stack[k] =
+                    0.45 * std::sqrt(double(av[0]) * double(av[0]) +
+                                     double(av[1]) * double(av[1]) +
+                                     double(av[2]) * double(av[2]));
+            }
             for (std::int32_t i = 0; i < n_part; ++i) {
                 if (st->pin_mask[std::size_t(i)] == 0u) {
                     const std::size_t i3 = std::size_t(i) * 3u;
@@ -2558,13 +2571,18 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
                                 for (std::int32_t k = 0; k < total_col_count; ++k) {
                                     const u8* col_k = active_cols_base + std::size_t(k) * 0x90u;
                                     const float* lv = reinterpret_cast<const float*>(col_k + 0x60);
-                                    const float* av = reinterpret_cast<const float*>(col_k + 0x70);
                                     const double dir_lv =
                                         double(lv[0]) * ux + double(lv[1]) * uy + double(lv[2]) * uz;
-                                    const double rot_v =
-                                        0.45 * std::sqrt(double(av[0]) * double(av[0]) +
-                                                         double(av[1]) * double(av[1]) +
-                                                         double(av[2]) * double(av[2]));
+                                    double rot_v = 0.0;
+                                    if (k < cached_col_n) {
+                                        rot_v = col_rot_v_stack[k];
+                                    } else {
+                                        const float* av =
+                                            reinterpret_cast<const float*>(col_k + 0x70);
+                                        rot_v = 0.45 * std::sqrt(double(av[0]) * double(av[0]) +
+                                                                 double(av[1]) * double(av[1]) +
+                                                                 double(av[2]) * double(av[2]));
+                                    }
                                     max_col_spd = std::max(max_col_spd, dir_lv + rot_v);
                                 }
                             }

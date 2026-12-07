@@ -535,9 +535,10 @@ static void pack_matrix15(uint8_t out[5],int tx,int ty) {
     out[4]=(uint8_t)v;
 }
 int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out_buf,size_t *out_size);
-/* Appends 6th & 7th row slots (`Item_5_0`, `Item_6_0`) to `Top.CommandList` in `title*.gfx` so all
- * 7 online Title Menu items (`Continue`, `Load Game`, `New Game`, `Multiplayer`, `System`,
- * `Log In` / `Information`, `Exit Game`) render simultaneously without scrolling. */
+/* Appends 6th & 7th row slots (`Item_5_0`, `Item_6_0`) to `Top.CommandList` in `title*.gfx`
+ * so all 7 online Title Menu items (`Continue`, `Load Game`, `New Game`, `Multiplayer`,
+ * `System`, `Switch to Offline`, `Exit Game`) render simultaneously without scrolling
+ * (obsolete PS4 PSN `Information` item is omitted in `bbport_game_menu.cpp`). */
 static int fix_title_layout(const uint8_t *src,size_t size,uint8_t **out_buf,size_t *out_size) {
     if (size<16 || memcmp(src,"GFX",3)) return 0;
     const size_t rect=(5+4*(src[8]>>3)+7)/8, first=8+rect+4;
@@ -689,7 +690,7 @@ static int menu_layout_file(const char *guest,int host) {
     } else {
         static int told_title;
         if (!__atomic_exchange_n(&told_title,1,__ATOMIC_RELAXED))
-            printf("Runtime: %s: expanded CommandList to 7 row slots (Multiplayer + Exit Game)\n",guest);
+            printf("Runtime: %s: expanded CommandList to 7 row slots (Multiplayer + Online/Offline Switch + Exit Game)\n",guest);
     }
     return fixed;
 }

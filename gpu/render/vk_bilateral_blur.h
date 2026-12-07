@@ -30,10 +30,13 @@ public:
         u32 height = 0u;
         f32 z_a = 1.0f;
         u32 halo = 6u;
+        u32 tap_count = 0u;
+        f32 center_w = 1.0f;
+        u32 pad[2]{};
         s32 delta[12]{};
         f32 kw[12]{};
     };
-    static_assert(sizeof(PushConstants1D) == 112u);
+    static_assert(sizeof(PushConstants1D) == 128u);
 
     struct PushConstants2D {
         u32 width = 0u;
@@ -41,7 +44,8 @@ public:
         f32 z_a = 1.0f;
         u32 halo = 4u;
         u32 dxy[6]{};
-        u32 pad[2]{};
+        u32 tap_count = 0u;
+        f32 center_w = 1.0f;
         f32 kw[12]{};
     };
     static_assert(sizeof(PushConstants2D) == 96u);

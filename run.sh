@@ -45,8 +45,9 @@ if [[ -n ${HOME:-} ]]; then
     done
     if [[ -n $bb_icon ]]; then
         bb_apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-        mkdir -p "$bb_apps" 2>/dev/null || true
-        cat > "$bb_apps/bloodborne-vulkan.desktop" 2>/dev/null <<EOF || true
+        if [[ ! -f "$bb_apps/bloodborne-vulkan.desktop" ]]; then
+            mkdir -p "$bb_apps" 2>/dev/null || true
+            cat > "$bb_apps/bloodborne-vulkan.desktop" 2>/dev/null <<EOF || true
 [Desktop Entry]
 Type=Application
 Name=Bloodborne Vulkan Remaster
@@ -55,6 +56,7 @@ Exec=$PWD/play.sh
 StartupWMClass=bloodborne-vulkan
 NoDisplay=true
 EOF
+        fi
     fi
 fi
 if [[ -z ${BB_PREBUILT:-} && -z ${BB_IN_NIX_SHELL:-} ]] && ! { command -v pkg-config >/dev/null && pkg-config --exists vulkan sdl3; } && command -v nix-shell >/dev/null; then
@@ -159,6 +161,33 @@ fi
 game=${BB_GAME_DIR:-../CUSA03173}
 if [[ ! -f $game/eboot.bin ]]; then echo "No eboot.bin in $game (set BB_GAME_DIR or select the game folder in bb-launcher)." >&2; exit 1; fi
 original_game=$game
+if [[ -n ${BB_PROBE:-} ]]; then caps=$(dirname -- "$BB_PROBE")/bb-gpu-capabilities
+elif [[ -n ${BB_PREBUILT:-} && -x bin/bb-gpu-capabilities ]]; then caps=bin/bb-gpu-capabilities
+else caps=out/bb-gpu-capabilities; fi
+fps=${BB_FPS:-uncap}
+gpu_vendor= gpu_name=
+_PREP_USED=0
+if [[ -f scripts/launch_prep.py ]]; then
+    _prep_env_file="$out/.launch_env.$$.sh"
+    "$PYTHON" scripts/launch_prep.py \
+        --game "$game" --data "$data" --out "$out" \
+        --config "$BB_CONFIG" --user "${BB_USER_DIR:-$data/user}" \
+        --caps "$caps" --shell-env "$_prep_env_file"
+    if [[ -f "$_prep_env_file" ]]; then
+        # shellcheck disable=SC1090
+        source "$_prep_env_file"
+        rm -f "$_prep_env_file"
+        game=$_PREP_GAME
+        gpu_vendor=${_PREP_GPU_VENDOR:-}
+        gpu_name=${_PREP_GPU_NAME:-}
+        if [[ -n ${_PREP_MOD_GAME:-} ]]; then
+            mod_game=$_PREP_MOD_GAME
+            trap '"$PYTHON" -c '\''import shutil,sys; shutil.rmtree(sys.argv[1])'\'' "$mod_game"' EXIT
+        fi
+        _PREP_USED=1
+    fi
+fi
+if [[ $_PREP_USED == 0 ]]; then
 if [[ ${BB_ONLINE:-0} == 1 && ${BB_NET_BACKEND:-} == yharnam_together && -f scripts/coop_setup.py ]]; then
     BB_COOP_EVENTS_DIR=$("$PYTHON" scripts/coop_setup.py prepare-events --game "$game" --user "${BB_USER_DIR:-$data/user}") || true
     export BB_COOP_EVENTS_DIR
@@ -186,24 +215,6 @@ fi
 if [[ ${BB_AUTO_RENDER_RES:-} == 1 ]]; then
     unset BB_RENDER_RES BB_OUTPUT_RES BB_AUTO_RENDER_RES
 fi
-# BB_RENDER_RES=WxH explicitly sets the game's render resolution (a patch at start).
-# Frame rate: BB_FPS=uncap (default; hooks in the game's code, gpu/shim/bbport_frame_rate.cpp:
-# each frame's real time; vblank 480 Hz, frames shown at once; BB_FRAME_HOOKS=0: the patches),
-# 60/90 (the same hooks, at most 60/90 frames a second) or 30 (the game's own). BB_PATCHES adds
-# patch names ("a;b").
-fps=${BB_FPS:-uncap}
-# bbport.ini output_res other than 1080p (720p for the Steam Deck, 1440p, 2160p): the whole game
-# renders at the preset's size of the output (a patch), the upscaler fills the output, the UI is
-# drawn at the output size. Preset and output changes need a restart.
-# Live resolution changes keep the guest at 1920x1080 and scale host targets at run time instead
-# (output and presets change in the menu without a restart, but post-processing stays at 1080p
-# and scene targets are copied back: much slower on the Steam Deck and older GPUs). Chosen by
-# BB_LIVE_RES=0/1, else bbport.ini live_resolution=0/1/auto (auto: the GPU check, strong
-# discrete GPUs get them); off when unset. 1080p output and TAA always use the live path.
-# The GPU tools (bb-gpu-capabilities: the game's GPU, its live resolution support).
-if [[ -n ${BB_PROBE:-} ]]; then caps=$(dirname -- "$BB_PROBE")/bb-gpu-capabilities
-elif [[ -n ${BB_PREBUILT:-} && -x bin/bb-gpu-capabilities ]]; then caps=bin/bb-gpu-capabilities
-else caps=out/bb-gpu-capabilities; fi
 # output_res=auto (and no key, the default): query the monitor's native resolution so patches.py
 # patches the whole engine + Yebis2 post-process to true native 1440p/4K instead of 1080p live fallback.
 _out_res=auto
@@ -267,29 +278,11 @@ elif [[ -n ${scaled_output:-} ]]; then
 fi
 "$PYTHON" scripts/patches.py --out "$out" --fps "$fps" --extra "${BB_PATCHES:-}" --settings "$BB_CONFIG" --game-dir "$game" --render-res "${BB_RENDER_RES:-}" --output-res "${BB_OUTPUT_RES:-}" \
     --patches-dir "${BB_PATCHES_DIR:-$data/patches}" --patches-config "${BB_PATCHES_CONFIG:-$data/patches.json}"
-# Background upload of the game's GPU memory into VRAM ahead of use (BufferCache::Preupload):
-# 1 = only memory already in VRAM that the game rewrote (no new VRAM), 2 = all of it (~3 GB more
-# VRAM), 0 = off. BB_GUEST_GPU_MEMORY=1 puts guest direct memory in GPU-visible dma-buf chunks
-# (BB_GUEST_IN_PLACE below implies it: it commits all allocated memory up front and rules out BB_UFFD).
-export BB_PREUPLOAD=${BB_PREUPLOAD:-1}
-# Memory model and translation. BB_PC_MODEL=1 (the launcher's "Memory model": "Auto" gives it to
-# every GPU; BB_PC_MODEL=1/0 by hand) selects how a PC release would
-# work: the GPU uses the game's memory where it is (GPU-visible system memory) and keeps the data
-# it reads often in VRAM, the command processor's work is translated rather than emulated
-# (BB_GUEST_IN_PLACE=1 and what depends on it). Every GPU gets the layer's memory module, which
-# binds the game's memory in place and keeps VRAM copies without sparse binding (NVIDIA's sparse
-# binding stalls the GPU for seconds; on AMD it is faster than the sparse arena too);
-# BB_LAYER_MEMORY=0: AMD's sparse arena, as before 0.52.
-# 0: the model of 0.3 (VRAM copies of the game's memory, write tracking),
-# with the fixes made since. BB_GUEST_IN_PLACE set by hand overrides it.
-# BB_AS_0_3=1 (the launcher's developer switch "Synchronisation as in 0.3"): what changed since the
-# 0.3 release is reverted for comparisons: the 0.3 memory model, WRITE_DATA/DMA waiting for every
-# host copy, the scheduler's concurrent recording check.
-# The game's GPU (vendor ID and name), for the choices below that depend on it.
-gpu_vendor= gpu_name=
 if [[ -z ${BB_PC_MODEL:-} || ( ${BB_AUTO_NOHIZ:-1} != 0 && -z ${RADV_DEBUG:-} ) ]]; then
     IFS=$'\t' read -r gpu_vendor gpu_name < <("$caps" --device 2> /dev/null) || true
 fi
+fi
+export BB_PREUPLOAD=${BB_PREUPLOAD:-1}
 # Memory model left to the port: the new one on every GPU (0.6). It goes through the layer's memory
 # module: no sparse binding of the game's memory, so nothing NVIDIA-specific stalls; a driver that
 # fails the startup checks (BbGuestMemory::Usable) still falls back to VRAM copies by itself.
@@ -384,8 +377,16 @@ elif [[ ${BB_ONLINE:-0} == 1 && ${BB_NET_BACKEND:-} == yharnam_together ]]; then
         export BB_NET_MODULE
     fi
     user_data=${BB_USER_DIR:-$data/user}
-    IFS=$'\t' read -r _coop_mode _coop_host _coop_nick _coop_pass _coop_noglow < <("$PYTHON" scripts/coop_setup.py ensure-identity --config "$BB_CONFIG")
-    _coop_host=${_coop_host:-127.0.0.1}
+    if [[ $_PREP_USED == 1 && -n ${_PREP_COOP_NICK:-} ]]; then
+        _coop_mode=$_PREP_COOP_MODE
+        _coop_host=${_PREP_COOP_HOST:-127.0.0.1}
+        _coop_nick=$_PREP_COOP_NICK
+        _coop_pass=$_PREP_COOP_PASS
+        _coop_noglow=$_PREP_COOP_NOGLOW
+    else
+        IFS=$'\t' read -r _coop_mode _coop_host _coop_nick _coop_pass _coop_noglow < <("$PYTHON" scripts/coop_setup.py ensure-identity --config "$BB_CONFIG")
+        _coop_host=${_coop_host:-127.0.0.1}
+    fi
     export SHADPS4_BLOODBORNE_SEAMLESS_COOP=1
     export SHADPS4_BLOODBORNE_RE_TRACE=0
     export SHADPS4_BLOODBORNE_SEND_PACE=1
@@ -400,38 +401,51 @@ elif [[ ${BB_ONLINE:-0} == 1 && ${BB_NET_BACKEND:-} == yharnam_together ]]; then
     fi
     # Always keep the local C++20 bb-coop-server ready on 127.0.0.1 so Play Online succeeds
     # immediately even if a remote host IP is offline, and live Host <-> Join by IP switching works.
-    _srv_bin=""
-    _local_srv_ready=0
-    for _cand in "$PWD/out/server/bb-coop-server" "$PWD/bin/server/bb-coop-server" "$PWD/server/bb-coop-server"; do
-        [[ -x $_cand ]] && { _srv_bin=$_cand; break; }
-    done
-    if [[ -n $_srv_bin ]] && ! (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null; then
-        _srv_data=$("$PYTHON" scripts/coop_setup.py stage-server --server-dir "$(dirname -- "$_srv_bin")" --user "$user_data")
-        mkdir -p "$user_data/logs"
-        ( cd "$_srv_data" && QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES='*.debug=false' \
-            "$_srv_bin" > "$user_data/logs/coop-server.log" 2>&1 &
-          _spid=$!
-          _gpid=$$
-          while kill -0 "$_gpid" 2>/dev/null && kill -0 "$_spid" 2>/dev/null; do sleep 2; done
-          kill "$_spid" 2>/dev/null || true ) &
-        for _i in {1..40}; do
-            if (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null; then
-                _local_srv_ready=1
-                break
-            fi
-            sleep 0.1
-        done
-        echo "Co-op: Yharnam Together local/LAN server ready on :31313-31315, :20443 (target=$_coop_host, as $_coop_nick)"
-    elif (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null; then
+    if [[ $_PREP_USED == 1 && ${_PREP_LOCAL_SRV_READY:-0} == 1 ]]; then
         _local_srv_ready=1
         echo "Co-op: using running Yharnam Together server on 127.0.0.1 (target=$_coop_host, as $_coop_nick)"
+        export SHADPS4_HTTP_HOST_OVERRIDES_JSON="$_PREP_OVERRIDES_JSON"
+    else
+        _srv_bin="${_PREP_SRV_BIN:-}"
+        _local_srv_ready=0
+        if [[ -z $_srv_bin ]]; then
+            for _cand in "$PWD/out/server/bb-coop-server" "$PWD/bin/server/bb-coop-server" "$PWD/server/bb-coop-server"; do
+                [[ -x $_cand ]] && { _srv_bin=$_cand; break; }
+            done
+        fi
+        if [[ -n $_srv_bin ]] && ! (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null; then
+            _srv_data="${_PREP_SRV_DATA:-}"
+            [[ -n $_srv_data ]] || _srv_data=$("$PYTHON" scripts/coop_setup.py stage-server --server-dir "$(dirname -- "$_srv_bin")" --user "$user_data")
+            mkdir -p "$user_data/logs"
+            ( cd "$_srv_data" && QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES='*.debug=false' \
+                "$_srv_bin" > "$user_data/logs/coop-server.log" 2>&1 &
+              _spid=$!
+              _gpid=$$
+              while kill -0 "$_gpid" 2>/dev/null && kill -0 "$_spid" 2>/dev/null; do sleep 2; done
+              kill "$_spid" 2>/dev/null || true ) &
+            for _i in {1..150}; do
+                if (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null; then
+                    _local_srv_ready=1
+                    break
+                fi
+                sleep 0.02
+            done
+            echo "Co-op: Yharnam Together local/LAN server ready on :31313-31315, :20443 (target=$_coop_host, as $_coop_nick)"
+        elif (exec 3<>/dev/tcp/127.0.0.1/31315) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/20443) 2>/dev/null; then
+            _local_srv_ready=1
+            echo "Co-op: using running Yharnam Together server on 127.0.0.1 (target=$_coop_host, as $_coop_nick)"
+        fi
+        if [[ $_PREP_USED == 1 && $_local_srv_ready == 1 && -n ${_PREP_OVERRIDES_JSON:-} ]]; then
+            export SHADPS4_HTTP_HOST_OVERRIDES_JSON="$_PREP_OVERRIDES_JSON"
+        else
+            _override_host="$_coop_host"
+            if [[ $_local_srv_ready == 1 ]]; then
+                _override_host="127.0.0.1"
+            fi
+            SHADPS4_HTTP_HOST_OVERRIDES_JSON=$("$PYTHON" scripts/coop_setup.py write-overrides --host "$_override_host" --user "$user_data")
+            export SHADPS4_HTTP_HOST_OVERRIDES_JSON
+        fi
     fi
-    _override_host="$_coop_host"
-    if [[ $_local_srv_ready == 1 ]]; then
-        _override_host="127.0.0.1"
-    fi
-    SHADPS4_HTTP_HOST_OVERRIDES_JSON=$("$PYTHON" scripts/coop_setup.py write-overrides --host "$_override_host" --user "$user_data")
-    export SHADPS4_HTTP_HOST_OVERRIDES_JSON
 elif [[ ${BB_ONLINE:-0} == 1 && -f scripts/online.py ]]; then
     # The shadPS4 0.20 module (gpu/bbnet20) answers both pools: Seamless Hunt (shadNet with BBSC) and
     # The Hunter's Dream (BB_NET_BACKEND=thd, without BBSC). BB_NET_GEN=19: the older shadp2p module

@@ -2116,6 +2116,24 @@ void Manager::StageNativeCpuCopyBatch(std::span<const NativeCopyRegion> regions,
                         e.has_cpu_shadow = true;
                         e.zero_known = false;
                         e.gpu_written_without_shadow = false;
+                        if (newly_published && e.cpu_shadow) {
+                            PublishShadowDirEntry(s.base_va, e.raw_size, e.alloc_size,
+                                                  e.cpu_shadow.get());
+                        }
+                        if (s.emit_to_stream) {
+                            u8* stream_dst = data + s.rel_offset;
+                            if (s.fast_memcpy) {
+                                std::memcpy(stream_dst, reinterpret_cast<const void*>(s.src_va),
+                                            s.copy_bytes);
+                            } else {
+                                std::memcpy(stream_dst, e.cpu_shadow.get(), s.copy_bytes);
+                            }
+                            if (s.slice_span > s.copy_bytes) {
+                                std::memset(stream_dst + s.copy_bytes, 0,
+                                            s.slice_span - s.copy_bytes);
+                            }
+                        }
+                        continue;
                     } else {
                         if (!e.has_cpu_shadow || !e.cpu_shadow) {
                             if (!e.cpu_shadow) {
@@ -2218,7 +2236,18 @@ void Manager::StageNativeCpuCopyBatch(std::span<const NativeCopyRegion> regions,
     };
 
     constexpr u64 kMaxStageBufferBytes = 4ULL << 20;
+    std::array<u8, kMaxStagedSlices> region_queued{};
+    u64 prev_min_dst = ~0ULL;
+    u64 prev_max_dst = 0ULL;
     for (u32 idx = 0; idx < regions.size(); ++idx) {
+        if (idx > 0) {
+            const auto& pr = regions[idx - 1];
+            if (pr.byte_size != 0) {
+                if (pr.dst_va < prev_min_dst) prev_min_dst = pr.dst_va;
+                const u64 pr_end = pr.dst_va + pr.byte_size;
+                if (pr_end > prev_max_dst) prev_max_dst = pr_end;
+            }
+        }
         const auto& reg = regions[idx];
         if (reg.byte_size == 0 || reg.byte_size > kMaxStageBufferBytes || reg.dst_va >= kMaxGuestVa) {
             continue;
@@ -2272,27 +2301,33 @@ void Manager::StageNativeCpuCopyBatch(std::span<const NativeCopyRegion> regions,
         }
 
         bool ordering_hazard = false;
-        for (u32 prev = 0; prev < idx; ++prev) {
-            if (RangesOverlap(reg.src_va, reg.byte_size, regions[prev].dst_va,
-                              regions[prev].byte_size)) {
-                ordering_hazard = true;
-                break;
-            }
-            const bool prev_will_handle =
-                out_handled[prev] != 0u ||
-                std::any_of(staged.begin(), staged.begin() + staged_count,
-                            [prev](const StagedSlice& s) { return s.region_idx == prev; });
-            if (!prev_will_handle &&
-                RangesOverlap(base_va, e.alloc_size, regions[prev].dst_va,
-                              regions[prev].byte_size)) {
-                ordering_hazard = true;
-                break;
-            }
-            if (prev_will_handle && !full_overwrite && !can_use_shadow &&
-                RangesOverlap(base_va, e.alloc_size, regions[prev].dst_va,
-                              regions[prev].byte_size)) {
-                ordering_hazard = true;
-                break;
+        if (prev_min_dst < prev_max_dst &&
+            (RangesOverlap(reg.src_va, reg.byte_size, prev_min_dst, prev_max_dst - prev_min_dst) ||
+             RangesOverlap(base_va, e.alloc_size, prev_min_dst, prev_max_dst - prev_min_dst))) {
+            for (u32 prev = 0; prev < idx; ++prev) {
+                if (RangesOverlap(reg.src_va, reg.byte_size, regions[prev].dst_va,
+                                  regions[prev].byte_size)) {
+                    ordering_hazard = true;
+                    break;
+                }
+                const bool prev_will_handle =
+                    out_handled[prev] != 0u ||
+                    (prev < kMaxStagedSlices
+                         ? (region_queued[prev] != 0u)
+                         : std::any_of(staged.begin(), staged.begin() + staged_count,
+                                       [prev](const StagedSlice& s) { return s.region_idx == prev; }));
+                if (!prev_will_handle &&
+                    RangesOverlap(base_va, e.alloc_size, regions[prev].dst_va,
+                                  regions[prev].byte_size)) {
+                    ordering_hazard = true;
+                    break;
+                }
+                if (prev_will_handle && !full_overwrite && !can_use_shadow &&
+                    RangesOverlap(base_va, e.alloc_size, regions[prev].dst_va,
+                                  regions[prev].byte_size)) {
+                    ordering_hazard = true;
+                    break;
+                }
             }
         }
         if (ordering_hazard) {
@@ -2340,6 +2375,18 @@ void Manager::StageNativeCpuCopyBatch(std::span<const NativeCopyRegion> regions,
             }
         }
 
+        // Fast-path: ~65% of full constant-buffer updates re-upload identical bytes already in
+        // `cpu_shadow` and GPU VRAM (`e.buffer` or active `stream_override_buf`). Skip PCIe WC
+        // `StreamBuffer` writes, `WriteLockGuard`, `atomic_override_gen`, and GPU writebacks.
+        if (!coalesced_prev && use_shadow && full_overwrite && fast_mapped &&
+            reg.byte_size == e.raw_size && e.has_cpu_shadow && e.cpu_shadow &&
+            !e.needs_zero_init && !e.gpu_written_without_shadow && e.noted_ext_gpu_mod &&
+            std::memcmp(e.cpu_shadow.get(), reinterpret_cast<const void*>(reg.src_va),
+                        reg.byte_size) == 0) {
+            out_handled[idx] = 1u;
+            continue;
+        }
+
         u64 rel_off = 0;
         if (coalesced_prev) {
             coalesced_prev->emit_to_stream = false;
@@ -2355,6 +2402,9 @@ void Manager::StageNativeCpuCopyBatch(std::span<const NativeCopyRegion> regions,
             total_bytes = rel_off + slice_span;
         }
         any_shadow_slice |= use_shadow;
+        if (idx < kMaxStagedSlices) {
+            region_queued[idx] = 1u;
+        }
         staged[staged_count++] = StagedSlice{
             .region_idx = idx,
             .fast_memcpy = fast_mapped,

@@ -7,6 +7,7 @@ image places eboot vaddr 0 at image offset 0. Only literal writes are supported
 (bytes, bytes16/32/64, float32/64, utf8, utf16); pattern ("mask") patches are rejected.
 """
 import argparse
+import hashlib
 import json
 import os
 import struct
@@ -470,26 +471,56 @@ def compile_external(selected, segments):
     return writes
 
 
-def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--patches-dir',type=Path,help='third-party patch XML files (shadPS4 format)')
-    p.add_argument('--patches-config',type=Path,help='patches.json: enabled/disabled external patches')
-    p.add_argument('--xml',type=Path,default=Path(__file__).resolve().parent.parent/'patches/Bloodborne.xml')
-    p.add_argument('--fps',choices=sorted(FPS_PRESETS),default='uncap')
-    p.add_argument('--extra',default='',help='additional patch names, separated by ";"')
-    p.add_argument('--app-version',default='01.09')
-    p.add_argument('--out',type=Path,default=Path(__file__).resolve().parent.parent/'out')
-    p.add_argument('--settings',type=Path,default=Path(__file__).resolve().parent.parent/'bbport.ini')
-    p.add_argument('--game-dir',type=Path,default=Path(os.environ.get('BB_GAME_DIR','../CUSA03173')))
-    p.add_argument('--render-res',default='',help='render resolution WxH (overrides the preset)')
-    p.add_argument('--print-preset-size',action='store_true',help='print the selected preset size, if reduced')
-    p.add_argument('--output-res',default='',help='output resolution WxH (the upscaler\'s; the UI stays 1920x1080)')
-    p.add_argument('--large-heaps',choices=('0','1'),default='0',
-                   help='1: the full graphics heaps whatever the resolution (a texture pack, #240)')
-    p.add_argument('--print-scaled',action='store_true',
-                   help='print "RENDER OUTPUT" (WxH) when bbport.ini selects an output other than 1080p')
-    p.add_argument('--align',type=int,default=2,help='--print-scaled: the scene size\'s multiple (8: live presets)')
-    a=p.parse_args()
+def _stat_meta(path):
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    resolved = p.resolve()
+    st = resolved.stat()
+    return [str(resolved), st.st_size, st.st_mtime_ns]
+
+
+def _patches_stamp(a):
+    ext_files = []
+    if a.patches_dir and Path(a.patches_dir).is_dir():
+        xml_resolved = Path(a.xml).resolve() if Path(a.xml).is_file() else None
+        for f in sorted(Path(a.patches_dir).glob('*.xml')):
+            if xml_resolved and f.resolve() == xml_resolved:
+                continue
+            ext_files.append(_stat_meta(f))
+    # Resolve game_dir/dvdroot_ps4 for debug menu font checks, NOT random mod-game-* dir name.
+    dbg_ok = all(find_ignoring_case(Path(a.game_dir) / 'dvdroot_ps4', rel) is not None
+                 for rel in (*DEBUG_MENU_FONTS, *DEBUG_MENU_SHADERS))
+    env_keys = (
+        'BB_ONLINE', 'BB_SKIP_NETWORK_CHOICE', 'BB_INTEL_TONEMAP_FIX',
+        'BB_GX_COMMAND_HEAP', 'BB_FRAME_HOOKS', 'BB_HOT_EFFECTS',
+        'BB_MONITOR_SIZE', 'BB_FIXED_PRESET_RES', 'BB_UPSCALER',
+        'BB_UPSCALE_PRESET', 'PROCESSOR_IDENTIFIER',
+    )
+    payload = {
+        'v': 1,
+        'script': _stat_meta(Path(__file__)),
+        'eboot_elf': _stat_meta(Path(a.out) / 'eboot.elf'),
+        'xml': _stat_meta(a.xml),
+        'settings': _stat_meta(a.settings),
+        'patches_config': _stat_meta(a.patches_config),
+        'ext_files': ext_files,
+        'dbg_ok': dbg_ok,
+        'fps': a.fps,
+        'extra': a.extra,
+        'app_version': a.app_version,
+        'render_res': a.render_res,
+        'output_res': a.output_res,
+        'large_heaps': a.large_heaps,
+        'env': {k: os.environ.get(k) for k in env_keys},
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compile_from_args(a):
     if a.print_scaled:
         sizes=scaled_sizes(read_settings(a.settings),a.align)
         if sizes: print(f'{sizes[0][0]}x{sizes[0][1]} {sizes[1][0]}x{sizes[1][1]}')
@@ -503,6 +534,20 @@ def main():
         size=render_size(settings)
         if size: print(f'{size[0]}x{size[1]}')
         return
+    stamp_path = Path(a.out) / '.patches_prep.stamp.json'
+    out_bin = Path(a.out) / 'patches.bin'
+    sig = _patches_stamp(a)
+    if (os.environ.get('BB_FORCE_PATCHES', '') != '1' and os.environ.get('BB_FORCE_PREPARE', '') != '1'
+            and stamp_path.is_file() and out_bin.is_file() and out_bin.stat().st_size >= 24):
+        try:
+            cached = json.loads(stamp_path.read_text(encoding='utf-8'))
+            if cached.get('sig') == sig:
+                for line in cached.get('logs', ()):
+                    print(line)
+                return
+        except (OSError, ValueError):
+            pass
+    logs = []
     names=fps_patches(a.fps)+[n.strip() for n in a.extra.split(';') if n.strip()]
     names+=[n for n in effect_patches(read_settings(a.settings)) if n not in names]
     if intel_tonemap_fix() and INTEL_TONEMAP not in names:
@@ -529,14 +574,16 @@ def main():
         heaps=graphics_heap_writes(elf,size,full=large)
         if heaps:
             writes+=heaps
-            print('Patches: graphics heaps '+', '.join(
+            msg = ('Patches: graphics heaps '+', '.join(
                 f'{struct.unpack("<Q",data)[0]>>20} MiB' for _,data in heaps)+
                 (' (texture pack)' if large else ' for the scene'))
+            print(msg); logs.append(msg)
         else:
             writes+=compile_patches(a.xml,[GRAPHICS_HEAP_PATCH],a.app_version,segments)
             names.append(GRAPHICS_HEAP_PATCH)
     if size:
-        print(f'Patches: scene {size[0]}x{size[1]}; UI {ui[0]}x{ui[1]}')
+        msg = f'Patches: scene {size[0]}x{size[1]}; UI {ui[0]}x{ui[1]}'
+        print(msg); logs.append(msg)
     if a.patches_dir:
         # After the built-in ones: an external patch of the same bytes wins.
         writes+=compile_external(external_selection(external_patches(a.patches_dir,a.app_version,a.xml),
@@ -545,8 +592,33 @@ def main():
     # relocated slots (60/90 FPS++ replace function pointers).
     blob=struct.pack('<8sQQ',b'BBPATCH2',EBOOT_BASE,len(writes))
     for offset,data in writes: blob+=struct.pack('<QQ',offset,len(data))+data
-    (a.out/'patches.bin').write_bytes(blob)
-    print(f'Patches: FPS preset {a.fps}; {len(writes)} writes from {names or "none"}')
+    out_bin.write_bytes(blob)
+    summary = f'Patches: FPS preset {a.fps}; {len(writes)} writes from {names or "none"}'
+    print(summary)
+    logs.append(summary + ' (cached)')
+    stamp_path.write_text(json.dumps({'v': 1, 'sig': sig, 'logs': logs}) + '\n', encoding='utf-8')
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--patches-dir',type=Path,help='third-party patch XML files (shadPS4 format)')
+    p.add_argument('--patches-config',type=Path,help='patches.json: enabled/disabled external patches')
+    p.add_argument('--xml',type=Path,default=Path(__file__).resolve().parent.parent/'patches/Bloodborne.xml')
+    p.add_argument('--fps',choices=sorted(FPS_PRESETS),default='uncap')
+    p.add_argument('--extra',default='',help='additional patch names, separated by ";"')
+    p.add_argument('--app-version',default='01.09')
+    p.add_argument('--out',type=Path,default=Path(__file__).resolve().parent.parent/'out')
+    p.add_argument('--settings',type=Path,default=Path(__file__).resolve().parent.parent/'bbport.ini')
+    p.add_argument('--game-dir',type=Path,default=Path(os.environ.get('BB_GAME_DIR','../CUSA03173')))
+    p.add_argument('--render-res',default='',help='render resolution WxH (overrides the preset)')
+    p.add_argument('--print-preset-size',action='store_true',help='print the selected preset size, if reduced')
+    p.add_argument('--output-res',default='',help='output resolution WxH (the upscaler\'s; the UI stays 1920x1080)')
+    p.add_argument('--large-heaps',choices=('0','1'),default='0',
+                   help='1: the full graphics heaps whatever the resolution (a texture pack, #240)')
+    p.add_argument('--print-scaled',action='store_true',
+                   help='print "RENDER OUTPUT" (WxH) when bbport.ini selects an output other than 1080p')
+    p.add_argument('--align',type=int,default=2,help='--print-scaled: the scene size\'s multiple (8: live presets)')
+    compile_from_args(p.parse_args())
 
 
 if __name__=='__main__':

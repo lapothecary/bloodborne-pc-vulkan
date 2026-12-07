@@ -13,6 +13,9 @@ layout(push_constant) uniform BilateralParams {
     uint height;
     float z_a;
     uint halo;
+    uint tap_count;
+    float center_w;
+    uvec2 pad;
     ivec4 delta0;
     ivec4 delta1;
     ivec4 delta2;
@@ -31,6 +34,8 @@ const int kTileW = kBlockW + 2 * kMaxHalo; // 160
 shared float s_d[kTileW];
 shared float s_inv[kTileW];
 shared float s_a[kTileW];
+shared uint s_diff_a;
+shared float s_ref_a;
 
 float unpack_depth(vec3 rgb) {
     return rgb.b + (rgb.g * 0.00392156886 + rgb.r * 1.53787005e-05);
@@ -55,24 +60,49 @@ void main() {
     const int gx = bx + lx;
     const int cx = clamp(gx, 0, w - 1);
     const vec4 s0 = texelFetch(src_tex, ivec2(cx, y), 0);
+    if (lx == 0) {
+        s_diff_a = 0u;
+        s_ref_a = s0.a;
+    }
+    barrier();
+
+    const float ref_a = s_ref_a;
+    bool diff = (s0.a != ref_a);
+
+    // 2. Left & right halo loads (2 * halo threads do 1 extra load each).
+    vec4 sh = vec4(0.0);
+    int hslot = 0;
+    const bool has_halo = lx < 2 * halo;
+    if (has_halo) {
+        const bool is_left = lx < halo;
+        const int hx = clamp(is_left ? (bx - halo + lx) : (bx + kBlockW + (lx - halo)), 0, w - 1);
+        hslot = is_left ? lx : (kBlockW + lx);
+        sh = texelFetch(src_tex, ivec2(hx, y), 0);
+        diff = diff || (sh.a != ref_a);
+    }
+    if (diff) {
+        atomicOr(s_diff_a, 1u);
+    }
+    barrier();
+
+    if (s_diff_a == 0u) {
+        if (gx < w) {
+            imageStore(dst_img, ivec2(gx, y), s0);
+        }
+        return;
+    }
+
     const float d0 = unpack_depth(s0.rgb);
     const int center = lx + halo;
     s_d[center] = d0;
     s_inv[center] = safe_inv(pc.z_a - d0);
     s_a[center] = s0.a;
-
-    // 2. Left & right halo loads (2 * halo threads do 1 extra load each).
-    if (lx < 2 * halo) {
-        const bool is_left = lx < halo;
-        const int hx = clamp(is_left ? (bx - halo + lx) : (bx + kBlockW + (lx - halo)), 0, w - 1);
-        const int slot = is_left ? lx : (kBlockW + lx);
-        const vec4 sh = texelFetch(src_tex, ivec2(hx, y), 0);
+    if (has_halo) {
         const float dh = unpack_depth(sh.rgb);
-        s_d[slot] = dh;
-        s_inv[slot] = safe_inv(pc.z_a - dh);
-        s_a[slot] = sh.a;
+        s_d[hslot] = dh;
+        s_inv[hslot] = safe_inv(pc.z_a - dh);
+        s_a[hslot] = sh.a;
     }
-
     barrier();
 
     if (gx >= w) {
@@ -83,30 +113,33 @@ void main() {
         return;
     }
 
-    float w_sum = 1.0;
-    float val_sum = s0.a;
+    float w_sum = pc.center_w;
+    float val_sum = s0.a * pc.center_w;
+    const uint n = pc.tap_count;
 
-#define ACCUM_TAP(DELTA, KW)                                               \
+#define ACCUM_TAP(IDX_U, DELTA, KW)                                        \
     do {                                                                   \
-        const int idx = center + (DELTA);                                  \
-        const float rel_dz = (d0 - s_d[idx]) * s_inv[idx];                 \
-        const float wk = (KW) * exp2((rel_dz * rel_dz) * (-144.269501));   \
-        w_sum += wk;                                                       \
-        val_sum += s_a[idx] * wk;                                          \
+        if (n > (IDX_U)) {                                                 \
+            const int idx = center + (DELTA);                              \
+            const float rel_dz = (d0 - s_d[idx]) * s_inv[idx];             \
+            const float wk = (KW) * exp2((rel_dz * rel_dz) * (-144.269501)); \
+            w_sum += wk;                                                   \
+            val_sum += s_a[idx] * wk;                                      \
+        }                                                                  \
     } while (false)
 
-    ACCUM_TAP(pc.delta0.x, pc.kw0.x);
-    ACCUM_TAP(pc.delta0.y, pc.kw0.y);
-    ACCUM_TAP(pc.delta0.z, pc.kw0.z);
-    ACCUM_TAP(pc.delta0.w, pc.kw0.w);
-    ACCUM_TAP(pc.delta1.x, pc.kw1.x);
-    ACCUM_TAP(pc.delta1.y, pc.kw1.y);
-    ACCUM_TAP(pc.delta1.z, pc.kw1.z);
-    ACCUM_TAP(pc.delta1.w, pc.kw1.w);
-    ACCUM_TAP(pc.delta2.x, pc.kw2.x);
-    ACCUM_TAP(pc.delta2.y, pc.kw2.y);
-    ACCUM_TAP(pc.delta2.z, pc.kw2.z);
-    ACCUM_TAP(pc.delta2.w, pc.kw2.w);
+    ACCUM_TAP( 0u, pc.delta0.x, pc.kw0.x);
+    ACCUM_TAP( 1u, pc.delta0.y, pc.kw0.y);
+    ACCUM_TAP( 2u, pc.delta0.z, pc.kw0.z);
+    ACCUM_TAP( 3u, pc.delta0.w, pc.kw0.w);
+    ACCUM_TAP( 4u, pc.delta1.x, pc.kw1.x);
+    ACCUM_TAP( 5u, pc.delta1.y, pc.kw1.y);
+    ACCUM_TAP( 6u, pc.delta1.z, pc.kw1.z);
+    ACCUM_TAP( 7u, pc.delta1.w, pc.kw1.w);
+    ACCUM_TAP( 8u, pc.delta2.x, pc.kw2.x);
+    ACCUM_TAP( 9u, pc.delta2.y, pc.kw2.y);
+    ACCUM_TAP(10u, pc.delta2.z, pc.kw2.z);
+    ACCUM_TAP(11u, pc.delta2.w, pc.kw2.w);
 
 #undef ACCUM_TAP
 

@@ -5,19 +5,29 @@ cd -- "$(dirname -- "$0")"
 export BB_PREBUILT="${BB_PREBUILT:-1}"
 export BB_DATA_DIR="${BB_DATA_DIR:-$PWD}"
 
-# Read launcher-persisted startup flags from bbport.ini if present (handles both key=val and key = val)
+# Read launcher-persisted startup flags from bbport.ini once using pure bash builtins (0 forks).
 INI_FILE="$BB_DATA_DIR/bbport.ini"
+declare -A _BB_INI=()
+if [[ -f "$INI_FILE" ]]; then
+    while IFS= read -r _ini_line || [[ -n "$_ini_line" ]]; do
+        _ini_line=${_ini_line%$'\r'}
+        [[ -z "$_ini_line" || "$_ini_line" == \#* || "$_ini_line" != *=* ]] && continue
+        _ik=${_ini_line%%=*}
+        _iv=${_ini_line#*=}
+        _ik=${_ik#"${_ik%%[![:space:]]*}"}
+        _ik=${_ik%"${_ik##*[![:space:]]}"}
+        _iv=${_iv#"${_iv%%[![:space:]]*}"}
+        _iv=${_iv%"${_iv##*[![:space:]]}"}
+        [[ -n "$_ik" && -n "$_iv" ]] && _BB_INI["$_ik"]="$_iv"
+    done < "$INI_FILE"
+fi
 ini_val() {
     local key="$1" def="$2"
-    if [[ -f "$INI_FILE" ]]; then
-        local v
-        v="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$INI_FILE" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
-        if [[ -n "$v" ]]; then
-            echo "$v"
-            return
-        fi
+    if [[ -n ${_BB_INI[$key]+x} ]]; then
+        printf '%s\n' "${_BB_INI[$key]}"
+    else
+        printf '%s\n' "$def"
     fi
-    echo "$def"
 }
 
 # Normalize a candidate path (direct CUSA*, inside dvdroot_ps4, or parent folder containing CUSA*)
@@ -124,11 +134,7 @@ if [[ -z ${BB_ONLINE:-} ]]; then
             ;;
     esac
 fi
-if [[ ${BB_ONLINE:-0} == 1 ]]; then
-    export BB_SKIP_NETWORK_CHOICE=0
-else
-    export BB_SKIP_NETWORK_CHOICE="${BB_SKIP_NETWORK_CHOICE:-$(ini_val skip_network_choice 1)}"
-fi
+export BB_SKIP_NETWORK_CHOICE="${BB_SKIP_NETWORK_CHOICE:-$(ini_val skip_network_choice 1)}"
 export BB_LANGUAGE="${BB_LANGUAGE:-$(ini_val language 1)}"
 
 exec bash ./run.sh "$@"

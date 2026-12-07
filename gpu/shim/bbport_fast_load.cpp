@@ -34,6 +34,7 @@ constexpr std::uint64_t kHostZlibBridgeMagic = 0x42425A4C42524447ull; // "BBZLBR
 constexpr std::uint64_t kBurstActiveWindowNs = 250'000'000ull;        // 250 ms post-inflate hold
 constexpr std::uint64_t kMaxLoadingScreenDraws = 160ull;              // 3D gameplay is 450..1500+
 constexpr std::uint64_t kMaxNowLoadingDraws = 320ull;                 // sanity guard while MenuMan NowLoading is active
+constexpr std::uint64_t kMaxBootBurstDurationNs = 10'000'000'000ull;  // hard 10s safety cap for cold-boot 500 Hz burst
 
 // Zero thread_local variables (strictly preserves PT_TLS <= 73.00 KiB ceiling).
 std::atomic<unsigned char*> g_image_base{nullptr};
@@ -43,6 +44,8 @@ std::atomic<std::uint64_t> g_last_inflate_ns{0};
 std::atomic<std::uint64_t> g_inflated_bytes{0};
 std::atomic<std::uint64_t> g_inflate_calls{0};
 std::atomic<bool> g_loading_burst_active{false};
+std::atomic<bool> g_title_menu_reached{false};
+std::atomic<std::uint64_t> g_boot_start_ns{0};
 
 void PS4_SYSV_ABI HostZlibBridgeFree(void* opaque, void* address) noexcept {
     (void)opaque;
@@ -386,15 +389,129 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         SyncLoadingTipsTimer(BbSettings::Get().loading_tips_timer.load(std::memory_order_relaxed));
     }
 
+    // Fast Boot #1: Auto-enter Play Online at 0x01b39030 when BB_ONLINE=1 and network-choice skip
+    // is enabled (symmetric 1-call counterpart to Skip Online/Offline Choice -> 0x01b49eb0 / 0x0533be80).
+    bool auto_online_applied = false;
+    const char* env_online = bb_env("BB_ONLINE");
+    const char* env_skip_net = bb_env("BB_SKIP_NETWORK_CHOICE");
+    const bool want_auto_online =
+        (env_online && env_online[0] == '1' && env_online[1] == '\0') &&
+        !(env_skip_net && env_skip_net[0] == '0' && env_skip_net[1] == '\0');
+    static constexpr std::array<std::uint8_t, 13> kExpectedOnlineChoicePrologue = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53,
+    };
+    static constexpr std::array<std::uint8_t, 46> kAutoOnlineStub = {
+        0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x18, 0x48, 0x89, 0xfb,
+        0x48, 0x8d, 0x05, 0x3d, 0x2e, 0x80, 0x03, // lea rax, [rip+0x3802e3d] -> 0x533be80 (Play Online vt)
+        0x48, 0x89, 0x04, 0x24,                   // mov [rsp], rax
+        0x48, 0x89, 0x74, 0x24, 0x08,             // mov [rsp+8], rsi (title_ctx)
+        0x48, 0x89, 0xe6,                         // mov rsi, rsp
+        0xe8, 0x5c, 0x0e, 0x01, 0x00,             // call 0x1b49eb0 (Play Online functor)
+        0x48, 0x89, 0xd8, 0x48, 0x83, 0xc4, 0x18, 0x5b, 0x5d, 0xc3,
+    };
+    if (want_auto_online && Vma::Title_OnlineChoiceFn + kAutoOnlineStub.size() <= size &&
+        std::memcmp(image + Vma::Title_OnlineChoiceFn, kExpectedOnlineChoicePrologue.data(),
+                    kExpectedOnlineChoicePrologue.size()) == 0) {
+        auto_online_applied = WriteVerifiedBytes(image + Vma::Title_OnlineChoiceFn,
+                                                 kAutoOnlineStub.data(), kAutoOnlineStub.size(), page);
+    }
+
+    // Fast Boot #2: Bypass Bloodborne's artificial 1.0s minimum display DelayMenuStep per online
+    // login status banner ("Checking network status...", "Acquiring server info...", "Logging in...").
+    bool online_delay_bypassed = false;
+    static constexpr std::array<std::uint8_t, 6> kExpectedMinDelayJae = {
+        0x0f, 0x83, 0xbd, 0x00, 0x00, 0x00, // jae 0x1c364a2
+    };
+    static constexpr std::array<std::uint8_t, 6> kPatchedMinDelayJmp = {
+        0xe9, 0xbe, 0x00, 0x00, 0x00, 0x90, // jmp 0x1c364a2; nop
+    };
+    static constexpr std::array<std::uint8_t, 6> kExpectedBannerHoldJb = {
+        0x0f, 0x82, 0xff, 0x00, 0x00, 0x00, // jb 0x1c366d7
+    };
+    static constexpr std::array<std::uint8_t, 6> kPatchedBannerHoldNop = {
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    };
+    if (Vma::OnlineLogin_MinDelayJae + kExpectedMinDelayJae.size() <= size &&
+        Vma::OnlineLogin_BannerHoldJb + kExpectedBannerHoldJb.size() <= size &&
+        std::memcmp(image + Vma::OnlineLogin_MinDelayJae, kExpectedMinDelayJae.data(),
+                    kExpectedMinDelayJae.size()) == 0 &&
+        std::memcmp(image + Vma::OnlineLogin_BannerHoldJb, kExpectedBannerHoldJb.data(),
+                    kExpectedBannerHoldJb.size()) == 0) {
+        const bool a = WriteVerifiedBytes(image + Vma::OnlineLogin_MinDelayJae,
+                                          kPatchedMinDelayJmp.data(), kPatchedMinDelayJmp.size(), page);
+        const bool b = WriteVerifiedBytes(image + Vma::OnlineLogin_BannerHoldJb,
+                                          kPatchedBannerHoldNop.data(), kPatchedBannerHoldNop.size(), page);
+        online_delay_bypassed = a && b;
+    }
+
+    // Fast Boot #3: When Skip Intro zeroed Logo_Fromsoft (0x04999138), patch ONLY the 4 logo-gate
+    // call sites inside LogoSequenceBuilder (0x01bb5060) to `xor eax, eax; nop; nop; nop` so
+    // TitleStep State 1 never opens empty `menu/.gfx` files or runs dummy logo fade steps, while
+    // leaving shared helper 0x01ae9a90 untouched for TitleScreen (0x01bb58c9) and System menus.
+    bool logo_gates_skipped = false;
+    const bool skip_intro_active =
+        (Vma::LogoStr_Fromsoft + sizeof(std::uint32_t) <= size) &&
+        (*reinterpret_cast<const std::uint32_t*>(image + Vma::LogoStr_Fromsoft) == 0u);
+    struct LogoCallSite {
+        std::uint64_t vma;
+        std::array<std::uint8_t, 5> expected;
+    };
+    static constexpr std::array<LogoCallSite, 4> kLogoCallSites = {{
+        {Vma::LogoCall_TgsEsrb, {0xe8, 0xea, 0x49, 0xf3, 0xff}},
+        {Vma::LogoCall_Sce, {0xe8, 0x96, 0x49, 0xf3, 0xff}},
+        {Vma::LogoCall_Jstudio, {0xe8, 0x4b, 0x49, 0xf3, 0xff}},
+        {Vma::LogoCall_Fromsoft, {0xe8, 0x00, 0x49, 0xf3, 0xff}},
+    }};
+    static constexpr std::array<std::uint8_t, 5> kXorEaxNop3 = {
+        0x31, 0xc0, 0x90, 0x90, 0x90, // xor eax, eax; nop; nop; nop
+    };
+    if (skip_intro_active) {
+        bool all_match = true;
+        for (const auto& site : kLogoCallSites) {
+            if (site.vma + site.expected.size() > size ||
+                std::memcmp(image + site.vma, site.expected.data(), site.expected.size()) != 0) {
+                all_match = false;
+                break;
+            }
+        }
+        if (all_match) {
+            bool ok = true;
+            for (const auto& site : kLogoCallSites) {
+                ok = WriteVerifiedBytes(image + site.vma, kXorEaxNop3.data(), kXorEaxNop3.size(),
+                                        page) &&
+                     ok;
+            }
+            logo_gates_skipped = ok;
+        }
+    }
+
+    g_boot_start_ns.store(BbFrameRate::NowMonotonicNs(), std::memory_order_relaxed);
+    g_title_menu_reached.store(false, std::memory_order_release);
+
     std::printf("[bb_vulkan] Fast Load: host SIMD zlib %s (%zu/11 hooks, libz %s), DcxDflt 64 KiB "
-                "chunk %s, 500 Hz loading pacer ON, 12s tips timer %s\n",
+                "chunk %s, 500 Hz loading+boot pacer ON, 12s tips timer %s, auto-online %s, "
+                "login 1s delays %s, logo gates %s\n",
                 installed == 11 ? "ON" : "PARTIAL", installed, ::zlibVersion(),
                 chunk_64k ? "ON" : "OFF",
                 g_tips_timer_site_verified.load(std::memory_order_relaxed)
                     ? (BbSettings::Get().loading_tips_timer.load(std::memory_order_relaxed)
                            ? "KEPT (menu=On)"
                            : "BYPASSED (menu=Off)")
-                    : "UNAVAILABLE");
+                    : "UNAVAILABLE",
+                auto_online_applied ? "ON" : "OFF",
+                online_delay_bypassed ? "BYPASSED" : "UNCHANGED",
+                logo_gates_skipped ? "SKIPPED" : "UNCHANGED");
+}
+
+void NotifyTitleMenuReached() noexcept {
+    if (!g_title_menu_reached.exchange(true, std::memory_order_acq_rel)) {
+        const std::uint64_t t0 = g_boot_start_ns.load(std::memory_order_relaxed);
+        const std::uint64_t now = BbFrameRate::NowMonotonicNs();
+        const double dur_s = (t0 != 0 && now >= t0) ? double(now - t0) * 1e-9 : 0.0;
+        std::printf("[bb_vulkan] Fast Boot: Title Menu interactive (+%.2f s from guest boot)\n",
+                    dur_s);
+        std::fflush(stdout);
+    }
 }
 
 void SyncLoadingTipsTimer(bool keep_tips_timer) noexcept {
@@ -478,16 +595,23 @@ bool UpdateFrameAndCheckBurst(std::uint64_t now_ns, std::uint64_t frame_draws) n
     }
     prev_engine_loading = engine_now_loading;
 
-    // 2. Fallback heuristic ONLY for early boot before MenuMan exists. Once MenuMan is mapped,
-    //    trust engine_now_loading exclusively so background .dcx asset streaming during gameplay
-    //    never false-triggers 500 Hz burst / drops frames / bypasses PresentPacing.
+    // 2. Cold-boot 500 Hz burst until the first interactive Title Menu binds (capped at 10s &
+    //    frame_draws < 160 so 3D gameplay can never trigger it), plus fallback inflate heuristic
+    //    before MenuMan exists. Once Title Menu has appeared and MenuMan is mapped, trust
+    //    engine_now_loading exclusively so background .dcx streaming during gameplay never fires.
+    const std::uint64_t boot_t0 = g_boot_start_ns.load(std::memory_order_relaxed);
+    const bool boot_burst =
+        !g_title_menu_reached.load(std::memory_order_acquire) &&
+        frame_draws < kMaxLoadingScreenDraws &&
+        (boot_t0 == 0 || now_ns < boot_t0 || (now_ns - boot_t0) < kMaxBootBurstDurationNs);
     const std::uint64_t last_ns = g_last_inflate_ns.load(std::memory_order_relaxed);
     const bool recent_inflate =
         (last_ns != 0) && (now_ns >= last_ns ? (now_ns - last_ns <= kBurstActiveWindowNs) : true);
     const bool active =
-        have_menu_man
-            ? (engine_now_loading && frame_draws < kMaxNowLoadingDraws)
-            : (recent_inflate && frame_draws < kMaxLoadingScreenDraws);
+        boot_burst ||
+        (have_menu_man
+             ? (engine_now_loading && frame_draws < kMaxNowLoadingDraws)
+             : (recent_inflate && frame_draws < kMaxLoadingScreenDraws));
     g_loading_burst_active.store(active, std::memory_order_relaxed);
     return active;
 }

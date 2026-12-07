@@ -10,10 +10,13 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
+#include <fmt/format.h>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -24,6 +27,7 @@
 #include "bbcoop_revision.h"
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
+#include "common/path_util.h"
 #include "common/singleton.h"
 #include "coop/team_code.h"
 #include "core/bloodborne_compass.h"
@@ -77,6 +81,122 @@ extern "C" void bbcoop_note_segment(uint64_t address, uint64_t size, unsigned fl
 
 namespace {
 std::string game_folder; // app0, as bbcoop_install got it
+
+struct CachedHashEntry {
+    std::string stamp;
+    u64 hash = 0;
+};
+
+std::filesystem::path HashCachePath() {
+    return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "bbcoop_hash_cache.txt";
+}
+
+std::unordered_map<std::string, CachedHashEntry> LoadHashCache(const std::filesystem::path& path) {
+    std::unordered_map<std::string, CachedHashEntry> entries;
+    std::ifstream in{path};
+    if (!in) {
+        return entries;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto tab1 = line.find('\t');
+        if (tab1 == std::string::npos) {
+            continue;
+        }
+        const auto tab2 = line.find('\t', tab1 + 1);
+        if (tab2 == std::string::npos) {
+            continue;
+        }
+        std::string key = line.substr(0, tab1);
+        std::string stamp = line.substr(tab1 + 1, tab2 - tab1 - 1);
+        const std::string hex = line.substr(tab2 + 1);
+        char* end = nullptr;
+        const u64 value = std::strtoull(hex.c_str(), &end, 16);
+        if (end != hex.c_str() && value != 0) {
+            entries.emplace(std::move(key), CachedHashEntry{std::move(stamp), value});
+        }
+    }
+    return entries;
+}
+
+void SaveHashCache(const std::filesystem::path& path,
+                   const std::unordered_map<std::string, CachedHashEntry>& entries) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const auto tmp = path.string() + ".tmp";
+    {
+        std::ofstream out{tmp, std::ios::trunc};
+        if (!out) {
+            return;
+        }
+        for (const auto& [key, entry] : entries) {
+            out << key << '\t' << entry.stamp << '\t' << fmt::format("{:016x}", entry.hash) << '\n';
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+}
+
+std::string SingleFileStamp(const std::filesystem::path& file) {
+    std::error_code ec;
+    const auto canonical = std::filesystem::weakly_canonical(file, ec);
+    const auto& target = ec ? file : canonical;
+    ec.clear();
+    const auto size = std::filesystem::file_size(target, ec);
+    if (ec) {
+        return {};
+    }
+    const auto mtime = std::filesystem::last_write_time(target, ec);
+    if (ec) {
+        return {};
+    }
+    return fmt::format("{}|{}|{}", target.string(), size, mtime.time_since_epoch().count());
+}
+
+std::string EventFolderStamp(const std::filesystem::path& folder) {
+    std::error_code ec;
+    std::vector<std::pair<std::string, std::filesystem::path>> files;
+    for (const auto& entry : std::filesystem::directory_iterator{folder, ec}) {
+        const std::string name = entry.path().filename().string();
+        if (name.ends_with(".emevd.dcx")) {
+            files.emplace_back(name, entry.path());
+        }
+    }
+    if (ec || files.empty()) {
+        return {};
+    }
+    std::ranges::sort(files, [](const auto& a, const auto& b) { return a.first < b.first; });
+    u64 meta_hash = 0xcbf29ce484222325ull;
+    const auto mix_str = [&meta_hash](std::string_view s) {
+        for (char c : s) {
+            meta_hash = (meta_hash ^ static_cast<u8>(c)) * 0x100000001b3ull;
+        }
+        meta_hash = (meta_hash ^ 0xffu) * 0x100000001b3ull;
+    };
+    const auto mix_u64 = [&meta_hash](u64 v) {
+        for (int i = 0; i < 8; ++i) {
+            meta_hash = (meta_hash ^ static_cast<u8>((v >> (i * 8)) & 0xffu)) * 0x100000001b3ull;
+        }
+    };
+    mix_u64(files.size());
+    for (const auto& [name, path] : files) {
+        std::error_code cec;
+        const auto canon = std::filesystem::weakly_canonical(path, cec);
+        const auto& target = cec ? path : canon;
+        const auto sz = std::filesystem::file_size(target, ec);
+        if (ec) {
+            return {};
+        }
+        const auto mt = std::filesystem::last_write_time(target, ec);
+        if (ec) {
+            return {};
+        }
+        mix_str(name);
+        mix_str(target.string());
+        mix_u64(sz);
+        mix_u64(static_cast<u64>(mt.time_since_epoch().count()));
+    }
+    return fmt::format("events|{}|{:016x}", files.size(), meta_hash);
+}
 } // namespace
 
 extern "C" int bbcoop_game_file(const char* relative, char* out, size_t size) {
@@ -109,13 +229,45 @@ extern "C" void bbcoop_install(unsigned char* image, uint64_t eboot_size, void* 
     // into patches.bin), and the map event files the game reads (the kit's co-op ones over the
     // game's). The build and the event files also go to the room's peers (PeerHello).
     const auto app0_folder = std::filesystem::path{game_folder.empty() ? "." : game_folder};
-    const u64 event_files = Core::Bloodborne::EventFilesHash(app0_folder / "dvdroot_ps4" / "event");
+    const auto cache_path = HashCachePath();
+    auto hash_cache = LoadHashCache(cache_path);
+    bool cache_dirty = false;
+
+    const auto cached_or_compute = [&](const char* key, const std::string& stamp,
+                                       auto&& compute) -> u64 {
+        if (!stamp.empty()) {
+            if (const auto it = hash_cache.find(key);
+                it != hash_cache.end() && it->second.stamp == stamp && it->second.hash != 0) {
+                return it->second.hash;
+            }
+        }
+        const u64 computed = compute();
+        if (computed != 0 && !stamp.empty()) {
+            hash_cache[key] = CachedHashEntry{stamp, computed};
+            cache_dirty = true;
+        }
+        return computed;
+    };
+
+    const auto event_dir = app0_folder / "dvdroot_ps4" / "event";
+    const u64 event_files = cached_or_compute("events", EventFolderStamp(event_dir),
+                                              [&] { return Core::Bloodborne::EventFilesHash(event_dir); });
+    const auto eboot_path = app0_folder / "eboot.bin";
+    const u64 eboot_hash = cached_or_compute("eboot", SingleFileStamp(eboot_path),
+                                             [&] { return Core::Bloodborne::FileHash(eboot_path); });
     // Build check on join: the game files and patches.bin (run.py names it in BB_PATCHES_FILE)
     // go into the build fingerprint with the build and the settings.
     const char* patches_file = std::getenv("BB_PATCHES_FILE");
-    Core::Bloodborne::SetBuildIdentity(
-        BB_SCM_REV, event_files, Core::Bloodborne::FileHash(app0_folder / "eboot.bin"),
-        patches_file != nullptr ? Core::Bloodborne::FileHash(patches_file) : 0);
+    u64 patches_hash = 0;
+    if (patches_file != nullptr && *patches_file != '\0') {
+        const std::filesystem::path ppath{patches_file};
+        patches_hash = cached_or_compute("patches", SingleFileStamp(ppath),
+                                         [&] { return Core::Bloodborne::FileHash(ppath); });
+    }
+    if (cache_dirty) {
+        SaveHashCache(cache_path, hash_cache);
+    }
+    Core::Bloodborne::SetBuildIdentity(BB_SCM_REV, event_files, eboot_hash, patches_hash);
     const auto environment = [](const char* name, const char* absent) {
         const char* value = std::getenv(name);
         return std::string{value != nullptr && *value != '\0' ? value : absent};

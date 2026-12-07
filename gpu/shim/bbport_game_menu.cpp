@@ -121,12 +121,18 @@ constexpr u32 TextName = 0xc8, TextHelp = 0xc9; // SP_menu text / SP_one-line he
 constexpr u32 ControlsItem = 110000;            // "Controls" in the System menu: Keybinds follow it
 constexpr u32 ScreenSoundItem = 110001;         // "Screen/Sound" in the System menu: Display/Effects follow it
 constexpr u32 TitleNewGameItem = 401303;        // "New Game" / "Новая игра" on the Title Screen
+constexpr u32 TitleLogInItem = 401306;          // 0x61f9a: native "Log In" item on Offline Title Screen
 constexpr u64 AddTitleMenuItem = 0x1b4c9a0;     // (menu, pair, factory_fn, arg): adds Continue/Load/NewGame/System
 constexpr u64 TitleContinueAddRet = 0x1b4a507;  // return address of AddTitleMenuItem for Continue in TitleMenuBuilder
 constexpr u64 TitleLoadGameAddRet = 0x1b4a609;  // return address of AddTitleMenuItem for Load Game in TitleMenuBuilder
 constexpr u64 TitleNewGameAddRet = 0x1b4a66e;   // return address of AddTitleMenuItem for New Game in TitleMenuBuilder
 constexpr u64 TitleNewGameNoSavesAddRet = 0x1b4a823; // return address of AddTitleMenuItem for New Game when 0 saves exist
 constexpr u64 TitleSystemAddRet = 0x1b4a925;    // return address of AddTitleMenuItem for System in TitleMenuBuilder (0x1b4a3d0)
+constexpr u64 TitleInfoAddRet = 0x1b4ab33;      // return address of AddPageItem for PS4 PSN Information (0x61f99) in TitleMenuBuilder
+constexpr u64 TitleLogInAddRet = 0x1b4b1f9;     // return address of AddTitleMenuItem for native Log In in TitleMenuBuilder
+constexpr u64 TitleOnlineContextGlobal = 0x55801c8; // TitleOnlineContext (+0x1b4 init, +0x1b5/+0x1b6 offline flag)
+constexpr u64 FrpgNetManGlobal = 0x553b120;         // FrpgNetMan** (+0x0a online enabled byte)
+constexpr u64 RefreshTitleHeaderFn = 0x1b38820;     // (title_ctx): refreshes top-right ONLINE/OFFLINE badge & version text
 constexpr u64 ContinueStepBuildFn = 0x1b481d0;  // Continue std::function invoke (vtable 0x533bcf0 +0x10)
 constexpr u64 ContinueFunctorVtable = 0x533bcf0;
 constexpr u64 NewGameStepBuildFn = 0x1b399d0;   // (out, title_ctx, widget+0x48): builds native New Game / ChrMakeTop step
@@ -138,6 +144,7 @@ constexpr u64 PlayTitleBgmFn = 0x17747a0;       // (SoundMan*, 0xa): restores Ti
 constexpr u64 ShowCommandListFn = 0x1b17980;    // (widget, bool show): slides Title Menu CommandList in/out (0x1beceb0)
 constexpr u64 GameDataManGlobal = 0x553b130;    // GameDataMan* (+0x50 profile->+0x7d0 last_slot, +0x58 save_list)
 constexpr u64 BindCommandList = 0x1bea820;      // (out_step, menu, cmd_list_mc): binds Title/Startup menu items
+constexpr u64 TitleOnlineChoiceBindRet = 0x1b39303; // return address of BindCommandList in Online/Offline choice (0x1b39030)
 constexpr u64 TitleMenuBindRet = 0x1b4adb8;     // return address of BindCommandList inside TitleMenuBuilder (0x1b4a3d0)
 constexpr u64 TitleMenuStepTick = 0x1c1d420;    // vtable 0x5345ee0[3]: ticks CommandList MenuStep every frame
 
@@ -614,13 +621,41 @@ std::vector<Row> controls_rows;
 std::vector<Row> env_audio_rows;
 u32 exit_game_name = 0;
 u32 exit_game_help = 0;
+u32 switch_offline_name = 0;
+u32 switch_offline_help = 0;
+u32 switch_online_name = 0;
+u32 switch_online_help = 0;
 u32 team_page_name = 0, team_page_help = 0, team_row_name = 0, team_row_help = 0, team_row_value = 0;
 u32 map_page_name = 0, map_page_help = 0, map_row_name = 0, map_row_help = 0;
+
+/// True only when an actual online/co-op backend is enabled (Yharnam Together, The Hunter's Dream,
+/// or shadNet/BBSC). False for Pure Offline (BB_ONLINE=0) and Offline Chalice Glyphs (local_chalice),
+/// so offline modes never show an Online/Offline mode switcher on the Title Menu.
+bool IsCoopOnlineBackend() noexcept {
+    static const bool enabled = [] {
+        const char* online = std::getenv("BB_ONLINE");
+        if (!online || online[0] != '1' || online[1] != '\0') {
+            return false;
+        }
+        const char* backend = std::getenv("BB_NET_BACKEND");
+        if (backend && std::strcmp(backend, "local_chalice") == 0) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
 
 void DefineTexts() {
     exit_game_name = AddText("Exit Game", "Выйти из игры");
     exit_game_help = AddText("Exit Bloodborne and return to desktop.",
                              "Выйти из Bloodborne на рабочий стол.");
+    switch_offline_name = AddText("Switch to Offline", "Перейти в офлайн");
+    switch_offline_help = AddText("Switch to offline solo mode without restarting the game.",
+                                  "Перейти в одиночный офлайн-режим без перезапуска игры.");
+    switch_online_name = AddText("Switch to Online", "Перейти в онлайн");
+    switch_online_help = AddText("Reconnect to online co-op mode.",
+                                 "Вернуться в онлайн-режим кооператива.");
     team_page_name = AddText("Multiplayer", "Мультиплеер");
     team_page_help = AddText("Form a hunting party, join friends by code, duel, or configure team rules",
                              "Собрать отряд, войти по коду, дуэли и правила совместной охоты");
@@ -4637,6 +4672,18 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
         }
         game_language = cyrillic ? GameLanguage::Russian : GameLanguage::English;
     }
+    // Relabel native "Log In" (0x61f9a) on the Offline Title Menu to "Switch to Online" when a
+    // co-op backend is active so it mirrors our "Switch to Offline" toggle cleanly.
+    if (id == TitleLogInItem && IsCoopOnlineBackend()) {
+        if (category == TextName && switch_online_name >= IdBase) {
+            const auto& entry = texts[switch_online_name - IdBase];
+            return (game_language == GameLanguage::Russian ? entry.russian : entry.english).c_str();
+        }
+        if (category == TextHelp && switch_online_help >= IdBase) {
+            const auto& entry = texts[switch_online_help - IdBase];
+            return (game_language == GameLanguage::Russian ? entry.russian : entry.english).c_str();
+        }
+    }
     return text;
 }
 
@@ -4675,6 +4722,11 @@ void AddTitleItem(void* menu, u32 name, u32 help, void* factory) {
 }
 
 void* PS4_SYSV_ABI AddHook(void* menu, void* pair, void* function, void* out) {
+    const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
+    if (ret_va == TitleInfoAddRet) {
+        // Omit obsolete PS4 PSN server-news "Information" item (0x61f99) on the Title Menu.
+        return menu;
+    }
     void* result = add_original(menu, pair, function, out);
     const void* item_text = *reinterpret_cast<const void* const*>(pair);
     const void* screen_sound = screen_sound_text.load();
@@ -4697,6 +4749,59 @@ void* PS4_SYSV_ABI AddHook(void* menu, void* pair, void* function, void* out) {
     return result;
 }
 
+struct SwitchOfflineStep {
+    const void* const* vtable;
+    std::atomic<std::int32_t> refs{1};
+    explicit SwitchOfflineStep(const void* const* vt) : vtable(vt) {}
+};
+
+void PS4_SYSV_ABI SwitchOfflineStepDestroy(void* self) {
+    delete static_cast<SwitchOfflineStep*>(self);
+}
+void PS4_SYSV_ABI SwitchOfflineStepDtor(void*) {}
+u64 PS4_SYSV_ABI SwitchOfflineStepTick(void* /*self*/, void* /*ctx*/) {
+    // Mirror PlayOffline's exact state writes in 0x1c3feb0: set TitleOnlineContext offline flags
+    // (+0x1b4=1, +0x1b5=1, +0x1b6=1) and FrpgNetMan->online_enabled (+0x0a) = 0, then refresh the
+    // top-right ONLINE/OFFLINE header and return MenuStepSucceeded with TitleResultGlobal == 0 so
+    // TitleMenu's native loop wrapper (0x1b4a090) cleanly rebuilds TitleMenuBuilder in Offline mode.
+    if (image_base != 0) {
+        if (bbcoop_active()) {
+            bbcoop_lobby probe{};
+            if (bbcoop_lobby_view(&probe) && probe.in_team) {
+                bbcoop_lobby_request(BBCOOP_TEAM_LEAVE, "");
+            }
+        }
+        auto* online_ctx = reinterpret_cast<volatile u8*>(image_base + TitleOnlineContextGlobal);
+        online_ctx[0x1b4] = 1;
+        online_ctx[0x1b5] = 1;
+        online_ctx[0x1b6] = 1;
+        auto* net_man = *reinterpret_cast<u8* const*>(image_base + FrpgNetManGlobal);
+        if (reinterpret_cast<std::uintptr_t>(net_man) >= 0x10000) {
+            net_man[0x0a] = 0;
+        }
+        *reinterpret_cast<volatile u32*>(image_base + TitleResultGlobal) = 0;
+        if (g_continue_functor.title_ctx) {
+            using RefreshHeaderFn = void (PS4_SYSV_ABI*)(void*);
+            Game<RefreshHeaderFn>(RefreshTitleHeaderFn)(g_continue_functor.title_ctx);
+        }
+        std::printf("Game menu: switched Title Screen to Offline mode\n");
+        std::fflush(stdout);
+    }
+    return MenuStepSucceeded;
+}
+
+const void* const SwitchOfflineStepVtable[] = {
+    reinterpret_cast<const void*>(&SwitchOfflineStepDestroy),
+    reinterpret_cast<const void*>(&SwitchOfflineStepDtor),
+    reinterpret_cast<const void*>(&SwitchOfflineStepDtor),
+    reinterpret_cast<const void*>(&SwitchOfflineStepTick),
+};
+
+void* PS4_SYSV_ABI SwitchOfflineFactory(void* out, void* /*arg*/) {
+    *static_cast<void**>(out) = new SwitchOfflineStep(SwitchOfflineStepVtable);
+    return out;
+}
+
 void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
     BbGameMenu::FlushPendingSaves();
     std::printf("Game menu: Exit Game selected by user\n");
@@ -4712,6 +4817,11 @@ void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
 
 void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 arg) {
     const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
+    // In Pure Offline (BB_ONLINE=0) or Offline Chalice (local_chalice), omit native "Log In"
+    // so offline modes never offer an Online/Offline switch on the Title Menu.
+    if (ret_va == TitleLogInAddRet && !IsCoopOnlineBackend()) {
+        return menu;
+    }
     // Capture TitleMenu's persistent title_ctx (r14) from Continue/Load/NewGame functors (both
     // saves and 0-saves branches) so Title-Screen Multiplayer can directly invoke native Continue
     // (0x1b481d0) and native ChrMakeTop (0x1b399d0).
@@ -4744,6 +4854,9 @@ void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 
 
 void* PS4_SYSV_ABI BindCommandListHook(void* out, void* menu, void* cmd_list_mc) {
     const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
+    if (ret_va == TitleMenuBindRet || ret_va == TitleOnlineChoiceBindRet) {
+        BbFastLoad::NotifyTitleMenuReached();
+    }
     if (ret_va == TitleMenuBindRet) {
         if (g_direct_char_create_child) {
             g_title_char_create_active.store(false, std::memory_order_release);
@@ -4755,6 +4868,12 @@ void* PS4_SYSV_ABI BindCommandListHook(void* out, void* menu, void* cmd_list_mc)
             g_direct_continue_child = nullptr;
         }
         g_title_menu_step.store(nullptr, std::memory_order_release);
+        // When a co-op backend is enabled and we are currently Online, add "Switch to Offline"
+        // right above "Exit Game" (Offline state uses native "Log In" relabeled "Switch to Online").
+        if (IsCoopOnlineBackend() && !BbGameMenu::IsOfflineMode() && switch_offline_name != 0) {
+            AddTitleItem(menu, switch_offline_name, switch_offline_help,
+                         reinterpret_cast<void*>(&SwitchOfflineFactory));
+        }
         if (exit_game_name != 0) {
             AddItem(menu, exit_game_name, exit_game_help, reinterpret_cast<void*>(&ExitGameFactory));
         }

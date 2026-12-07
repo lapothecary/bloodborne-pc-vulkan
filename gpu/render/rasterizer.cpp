@@ -15,6 +15,7 @@
 #include "render/vk_vsm_shadow_memo.h"
 #include "render/vk_async_compute.h"
 #include "render/vk_bilateral_blur.h"
+#include "render/vk_light_shaft.h"
 #include "render/vk_ssr_spd.h"
 #include "render/vk_vsm_blur_batcher.h"
 #include "render/vk_obj_vel_cull.h"
@@ -1240,6 +1241,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                         texture_cache, async_compute.get());
     bilateral_blur = std::make_unique<BilateralBlurCompute>(instance, scheduler, runtime,
                                                             texture_cache);
+    light_shaft = std::make_unique<LightShaftCompute>(instance, scheduler, runtime, texture_cache);
     ssr_spd = std::make_unique<SsrSpdCompute>(instance, scheduler, runtime, texture_cache);
     if (!EmulatorSettings.IsNullGPU()) {
         liverpool->BindRasterizer(this);
@@ -1299,6 +1301,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
 Rasterizer::~Rasterizer() {
     texture_cache.SetImageDeletedCallback({});
+    light_shaft.reset();
     bilateral_blur.reset();
     vsm_blur_batcher.reset();
     mt_direct_recorder.reset();
@@ -3978,6 +3981,206 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         logged_cb_miss = true;
                         std::printf("BilateralBlurCompute: cb miss (ring=%d cb_sz=%u cb_p=%p)\n",
                                     ring ? 1 : 0, cb_sz, static_cast<const void*>(cb_p));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pack #6: Half-Resolution FP16 Radial Light-Shaft Compute + Sparse Bilinear Additive Composite
+    // (`vs 0x637500e0 + ps 0xe55e45eb` Pass 2: 1280x720 -> 2560x1440 R16G16B16A16Sfloat).
+    if (light_shaft && LightShaftCompute::Enabled() && !FrameCapture::Active() &&
+        !(scene_targets && scene_targets->Reduced())) {
+        const auto* ls_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (ls_ps && ls_ps->pgm_hash == 0x00000000e55e45ebULL) [[unlikely]] {
+            const auto& ls_vs = pipeline->GetStage(Shader::SwStage::Vertex);
+            const auto& bl = Regs().blend_control[0];
+            const bool ls_state_ok =
+                ls_vs.pgm_hash == 0x00000000637500e0ULL && cb_descs[0].first &&
+                !bound_images.empty() && ls_ps->buffers.size() == 1u &&
+                ls_ps->images.size() == 1u && ui_placement.edge_x == 0.0f &&
+                ui_placement.edge_y == 0.0f && !Regs().depth_control.depth_enable &&
+                !Regs().depth_control.stencil_enable && bl.enable &&
+                bl.color_src_factor == Gcn::BlendControl::BlendFactor::SrcAlpha &&
+                bl.color_dst_factor == Gcn::BlendControl::BlendFactor::One &&
+                bl.color_func == Gcn::BlendControl::BlendFunc::Add &&
+                (Regs().color_target_mask.GetMask(0) & 0xFu) == 0xFu;
+            if (ls_state_ok) {
+                const PreparedStage* ps_prep =
+                    draw_prepared ? FindPreparedStage(*ls_ps) : nullptr;
+                const RingBinding* ring =
+                    (num_ring_stages != 0) ? FindRingBinding(*ls_ps, 0u) : nullptr;
+                VAddr cue_base = 0;
+                VAddr cue_end = 0;
+                VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
+                const u8* cb_p = nullptr;
+                u32 cb_sz = 0u;
+                if (ring) {
+                    cb_sz = ring->size;
+                    if (ring->address != 0 && cb_sz >= 280u) {
+                        if ((ring->address >= cue_base && ring->address + cb_sz <= cue_end) ||
+                            VideoCore::DirectBuffers::IsTransientAuxCpuRing(ring->address, cb_sz) ||
+                            VideoCore::DirectBuffers::IsCpuReadableImmutableRange(ring->address,
+                                                                                  cb_sz)) {
+                            cb_p = reinterpret_cast<const u8*>(ring->address);
+                        } else if (const u8* m =
+                                       direct_buffers.TryGetCpuMirrorPtr(ring->address, cb_sz)) {
+                            cb_p = m;
+                        } else if (!VideoCore::DirectBuffers::OverlapsNativeOwnedRange(
+                                       ring->address, cb_sz) &&
+                                   !buffer_cache.IsConstRamRange(ring->address, cb_sz) &&
+                                   memory->ClampRangeSize(ring->address, cb_sz) == cb_sz) {
+                            cb_p = reinterpret_cast<const u8*>(ring->address);
+                        }
+                    }
+                    if (!cb_p && cb_sz >= 280u) {
+                        cb_p = (ring->ring == 0) ? constant_ring->Data(ring->offset)
+                                                 : worker_rings[ring->ring - 1]->Data(ring->offset);
+                    }
+                } else {
+                    const Gcn::Buffer sharp =
+                        ps_prep ? ps_prep->buffer_sharps[0]
+                                : ls_ps->buffers[0].GetSharpDirect(
+                                      ls_ps->FlatUserData().data(), ls_ps->pgm_base);
+                    if (sharp.Valid()) {
+                        cb_sz = sharp.GetSize();
+                        const VAddr va = sharp.base_address;
+                        if (va != 0 && cb_sz >= 280u) {
+                            if ((va >= cue_base && va + cb_sz <= cue_end) ||
+                                VideoCore::DirectBuffers::IsTransientAuxCpuRing(va, cb_sz) ||
+                                VideoCore::DirectBuffers::IsCpuReadableImmutableRange(va, cb_sz)) {
+                                cb_p = reinterpret_cast<const u8*>(va);
+                            } else if (const u8* m = direct_buffers.TryGetCpuMirrorPtr(va, cb_sz)) {
+                                cb_p = m;
+                            } else if (!VideoCore::DirectBuffers::OverlapsNativeOwnedRange(va,
+                                                                                           cb_sz) &&
+                                       memory->ClampRangeSize(va, cb_sz) == cb_sz) {
+                                cb_p = reinterpret_cast<const u8*>(va);
+                            }
+                        }
+                    }
+                }
+                if (cb_p && cb_sz >= 280u) {
+                    const Gcn::Image src_tsharp =
+                        ps_prep ? ps_prep->image_sharps[0]
+                                : ls_ps->images[0].GetSharpDirect(ls_ps->FlatUserData().data());
+                    const auto& cb0_range = cb_descs[0].second.view_info.range;
+                    VideoCore::ImageId src_id{};
+                    for (auto it = bound_images.rbegin(); it != bound_images.rend(); ++it) {
+                        if (*it && *it != cb_descs[0].first) {
+                            src_id = *it;
+                            break;
+                        }
+                    }
+                    const bool ign_enable = (push_data.buf_offsets[39] & 0x0Au) != 0u;
+                    if (light_shaft->TryDispatch(src_id, src_tsharp.base_level,
+                                                 src_tsharp.base_array, cb_descs[0].first,
+                                                 cb0_range.base.level, cb0_range.base.layer,
+                                                 cb_p, cb_sz, ign_enable)) {
+                        last_begin_memo_hit = false;
+                        begin_memo.valid = false;
+                        ResetBindings(false);
+                        draw_inputs.pipeline = nullptr;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pack #6: Direct Hardware DMA Copy HLE for 1:1 fullscreen `SampleColor1.ppo` (`ps 0x86e96401`,
+    // `vs 0x0b0acf50`). Replaces full graphics render-pass + fragment shader with `vkCmdCopyImage`
+    // (100% bit-exact when src/dst dims, format, and full viewport match). Controlled by `BB_COPY_HLE=1`.
+    static const bool copy_hle_enabled = [] {
+        const char* env = std::getenv("BB_COPY_HLE");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    if (copy_hle_enabled && !FrameCapture::Active() &&
+        !(scene_targets && scene_targets->Reduced())) {
+        const auto* cp_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (cp_ps && cp_ps->pgm_hash == 0x0000000086e96401ULL) [[unlikely]] {
+            const auto& cp_vs = pipeline->GetStage(Shader::SwStage::Vertex);
+            if (cp_vs.pgm_hash == 0x000000000b0acf50ULL && cb_descs[0].first &&
+                !bound_images.empty() && cp_ps->images.size() == 1u &&
+                ui_placement.edge_x == 0.0f && ui_placement.edge_y == 0.0f &&
+                !Regs().depth_control.depth_enable && !Regs().depth_control.stencil_enable &&
+                !Regs().blend_control[0].enable &&
+                (Regs().color_target_mask.GetMask(0) & 0xFu) == 0xFu) {
+                VideoCore::ImageId src_id{};
+                for (auto it = bound_images.rbegin(); it != bound_images.rend(); ++it) {
+                    if (*it && *it != cb_descs[0].first) {
+                        src_id = *it;
+                        break;
+                    }
+                }
+                if (src_id) {
+                    const PreparedStage* ps_prep =
+                        draw_prepared ? FindPreparedStage(*cp_ps) : nullptr;
+                    const Gcn::Image src_tsharp =
+                        ps_prep ? ps_prep->image_sharps[0]
+                                : cp_ps->images[0].GetSharpDirect(cp_ps->FlatUserData().data());
+                    auto& src_img = texture_cache.GetImage(src_id);
+                    auto& dst_img = texture_cache.GetImage(cb_descs[0].first);
+                    const auto& cb0_range = cb_descs[0].second.view_info.range;
+                    const u32 smip =
+                        std::min<u32>(src_tsharp.base_level, src_img.info.resources.levels - 1u);
+                    const u32 slayer =
+                        std::min<u32>(src_tsharp.base_array, src_img.info.resources.layers - 1u);
+                    const u32 dmip =
+                        std::min<u32>(cb0_range.base.level, dst_img.info.resources.levels - 1u);
+                    const u32 dlayer =
+                        std::min<u32>(cb0_range.base.layer, dst_img.info.resources.layers - 1u);
+                    const u32 sw = std::max(1u, src_img.info.size.width >> smip);
+                    const u32 sh = std::max(1u, src_img.info.size.height >> smip);
+                    const u32 dw = std::max(1u, dst_img.info.size.width >> dmip);
+                    const u32 dh = std::max(1u, dst_img.info.size.height >> dmip);
+                    const auto& vp = Regs().viewports[0];
+                    const bool full_vp =
+                        !Regs().viewport_control.xscale_enable ||
+                        (std::fabs(std::fabs(vp.xscale) * 2.0f - static_cast<f32>(dw)) <= 2.0f &&
+                         std::fabs(std::fabs(vp.yscale) * 2.0f - static_cast<f32>(dh)) <= 2.0f &&
+                         vp.yscale < 0.0f);
+                    if (src_img.GetImage() != dst_img.GetImage() && sw == dw && sh == dh &&
+                        sw >= 64u && sh >= 64u && full_vp &&
+                        src_img.info.pixel_format == dst_img.info.pixel_format &&
+                        src_img.info.num_samples == 1u && dst_img.info.num_samples == 1u &&
+                        !src_img.info.props.is_depth && !dst_img.info.props.is_depth &&
+                        !src_img.info.props.is_block && !dst_img.info.props.is_block) {
+                        const VideoCore::SubresourceRange src_range{
+                            .base = {smip, slayer}, .extent = {1u, 1u}};
+                        const VideoCore::SubresourceRange dst_range{
+                            .base = {dmip, dlayer}, .extent = {1u, 1u}};
+                        const vk::ImageCopy region{
+                            .srcSubresource = {vk::ImageAspectFlagBits::eColor, smip, slayer, 1u},
+                            .srcOffset = {0, 0, 0},
+                            .dstSubresource = {vk::ImageAspectFlagBits::eColor, dmip, dlayer, 1u},
+                            .dstOffset = {0, 0, 0},
+                            .extent = {dw, dh, 1u},
+                        };
+                        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Comp_CopiesAndHle);
+                        if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+                            prof->Mark(0x9A71FE62ULL, [dw, dh] {
+                                return fmt::format("SampleColor1 DMA Copy {}x{} [VULKAN-NATIVE]",
+                                                   dw, dh);
+                            });
+                        }
+                        scheduler.EndRendering();
+                        runtime.CopyImageSubresource(&src_img, &dst_img, src_range, dst_range,
+                                                     region);
+                        dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
+                        dst_img.gpu_write_tick = scheduler.CurrentTick();
+                        last_begin_memo_hit = false;
+                        begin_memo.valid = false;
+                        static bool logged_cp = false;
+                        if (!logged_cp) {
+                            logged_cp = true;
+                            std::printf("SampleColor1 DMA Copy HLE: active (%ux%u, fmt=%d, "
+                                        "BB_COPY_HLE=0 to disable)\n",
+                                        dw, dh, int(dst_img.info.pixel_format));
+                        }
+                        ResetBindings(true);
+                        draw_inputs.pipeline = nullptr;
+                        return;
                     }
                 }
             }

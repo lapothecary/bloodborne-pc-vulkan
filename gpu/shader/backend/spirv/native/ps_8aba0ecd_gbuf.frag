@@ -98,14 +98,7 @@ void main() {
     float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
     vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
-    // Stage 2: View + Lightmap dir + Gloss
-    float inv_proj_w = 1.0 / s3_row_dot(d2 + 32u, fs_in_attr4_p);
-    vec3 V = safe_norm(vec3(
-        -s3_row_dot(d2 + 20u, fs_in_attr4_p) * inv_proj_w + s3f(d2 + 183u),
-        -s3_row_dot(d2 + 24u, fs_in_attr4_p) * inv_proj_w + s3f(d2 + 187u),
-        -s3_row_dot(d2 + 28u, fs_in_attr4_p) * inv_proj_w + s3f(d2 + 191u)
-    ));
-
+    // Stage 2: Lightmap dir + Gloss (defer 4x4 View projection until lm_w > 0.0)
     vec4 tex2 = texture(sampler2D(fs_img2, fs_samp2), fs_in_attr5_p.xy);
     mediump float tex4_x = texture(sampler2D(fs_img4, fs_samp3), xform_uv(d0 + 8u, uv0)).x;
     mediump float gloss_scale = s6f(d5 + 8u) * 0.00390625;
@@ -116,6 +109,12 @@ void main() {
     float nh_spec = 0.0;
     mediump float nl_wrap = 0.0;
     if (lm_w > 0.0) {
+        float inv_proj_w = 1.0 / s3_row_dot(d2 + 32u, fs_in_attr4_p);
+        vec3 V = safe_norm(vec3(
+            -s3_row_dot(d2 + 20u, fs_in_attr4_p) * inv_proj_w + s3f(d2 + 183u),
+            -s3_row_dot(d2 + 24u, fs_in_attr4_p) * inv_proj_w + s3f(d2 + 187u),
+            -s3_row_dot(d2 + 28u, fs_in_attr4_p) * inv_proj_w + s3f(d2 + 191u)
+        ));
         vec3 L_dir = safe_norm(fma(vec3(2.0), vec3(tex2.xyz), vec3(-1.0)));
         nl_wrap = clamp(dot(L_dir, N), 0.0, 1.0);
         vec3 H_dir = safe_norm(V + L_dir);

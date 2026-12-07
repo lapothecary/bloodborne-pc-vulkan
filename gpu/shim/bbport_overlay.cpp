@@ -4719,6 +4719,55 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                             BbSections::main_xray.movemap_last_state.load(std::memory_order_relaxed));
                     }
                 }
+                if (BbSections::main_xray.movemap_sub_installed.load(std::memory_order_relaxed)) {
+                    static std::array<std::uint64_t, BbSections::MainXRay::MoveMapSubCount> prev_mmc{};
+                    static std::array<std::uint64_t, BbSections::MainXRay::MoveMapSubCount> prev_mmn{};
+                    struct MmRow {
+                        std::size_t idx;
+                        double ms;
+                        double calls;
+                    };
+                    std::array<MmRow, BbSections::MainXRay::MoveMapSubCount> mrows{};
+                    std::size_t mn = 0;
+                    double mtot = 0.0;
+                    for (std::size_t i = 0; i < BbSections::MainXRay::MoveMapSubCount; ++i) {
+                        const std::uint64_t cc =
+                            BbSections::main_xray.movemap_sub_cycles[i].load(std::memory_order_relaxed);
+                        const std::uint64_t cn =
+                            BbSections::main_xray.movemap_sub_calls[i].load(std::memory_order_relaxed);
+                        const std::uint64_t dc =
+                            (mx_seeded && cc >= prev_mmc[i]) ? (cc - prev_mmc[i]) : 0ULL;
+                        const std::uint64_t dn =
+                            (mx_seeded && cn >= prev_mmn[i]) ? (cn - prev_mmn[i]) : 0ULL;
+                        prev_mmc[i] = cc;
+                        prev_mmn[i] = cn;
+                        if (dc > 0 && cyc_per_ms > 0.0) {
+                            const double m = (double(dc) / cyc_per_ms) / double(log_df);
+                            mtot += m;
+                            if (m >= 0.005) {
+                                mrows[mn++] = {i, m, double(dn) / double(log_df)};
+                            }
+                        }
+                    }
+                    if (mx_seeded && mn > 0) {
+                        std::sort(mrows.begin(), mrows.begin() + mn,
+                                  [](const MmRow& a, const MmRow& b) { return a.ms > b.ms; });
+                        AppendLogFmt(log_out, "MoveMapSubXRay/f (%.2f ms tracked):", mtot);
+                        const std::size_t show = std::min<std::size_t>(mn, 24);
+                        for (std::size_t k = 0; k < show; ++k) {
+                            const auto mi = mrows[k].idx;
+                            AppendLogFmt(
+                                log_out, "%s %s@0x%llx %.3f (%.0f/f)", k ? " |" : "",
+                                BbSections::main_xray.movemap_sub_names[mi]
+                                    ? BbSections::main_xray.movemap_sub_names[mi]
+                                    : "?",
+                                static_cast<unsigned long long>(
+                                    BbSections::main_xray.movemap_sub_targets[mi]),
+                                mrows[k].ms, mrows[k].calls);
+                        }
+                        log_out += '\n';
+                    }
+                }
                 {
                     static std::array<std::uint64_t, BbSections::MainXRay::MaxPassCallbacks> prev_pc{};
                     static std::array<std::uint64_t, BbSections::MainXRay::MaxPassCallbacks> prev_pn{};

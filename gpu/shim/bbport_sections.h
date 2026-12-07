@@ -230,6 +230,15 @@ struct MainXRay {
     std::atomic<std::int32_t> movemap_last_state{-1};
     std::atomic<bool> adhoc_sub_installed{false};
 
+    // Sub-timers for the subsystem calls inside `MoveMapStep` state 13 (`0x0193ac10`) &
+    // `WorldChrMan::Update` (`0x019173b0`, active only when `BB_MAIN_XRAY=1`, zero overhead otherwise).
+    static constexpr std::size_t MoveMapSubCount = 54;
+    alignas(64) std::array<std::atomic<std::uint64_t>, MoveMapSubCount> movemap_sub_cycles{};
+    alignas(64) std::array<std::atomic<std::uint64_t>, MoveMapSubCount> movemap_sub_calls{};
+    std::array<const char*, MoveMapSubCount> movemap_sub_names{};
+    std::array<std::uint64_t, MoveMapSubCount> movemap_sub_targets{};
+    std::atomic<bool> movemap_sub_installed{false};
+
     // Per-frame slowest Thread-0 task snapshot (reset by PacerWait on MOMainThread; zero TLS).
     std::atomic<std::uint64_t> frame_max_t0_cycles{0};
     std::atomic<std::uint64_t> frame_max_t0_fn_off{0};

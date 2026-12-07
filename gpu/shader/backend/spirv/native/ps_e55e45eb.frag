@@ -37,6 +37,10 @@ void main() {
     float weight    = uintBitsToFloat(ssbo_1.data[b0 + 61]);
     float density   = uintBitsToFloat(ssbo_1.data[b0 + 62]);
     float exposure  = uintBitsToFloat(ssbo_1.data[b0 + 63]);
+    if (weight <= 0.0 || exposure <= 0.0) {
+        frag_color0 = vec4(0.0);
+        return;
+    }
     vec2 light_pos  = vec2(uintBitsToFloat(ssbo_1.data[b0 + 68]),
                            uintBitsToFloat(ssbo_1.data[b0 + 69]));
 
@@ -48,11 +52,15 @@ void main() {
         uv = clamp(uv - step_uv * (ign - 0.5), vec2(0.0), vec2(1.0));
     }
 
+    // `step_uv` is constant per pixel (monotonic on both axes), so stepping `uv -= step_uv` and
+    // clamping only the sampled coordinate breaks the loop-carried clamp dependency chain
+    // identically to `uv = clamp(uv - step_uv, 0, 1)`.
     float cur_w = weight;
     vec4 acc = vec4(0.0);
     for (int i = 0; i < num_samples; ++i) {
-        uv = clamp(uv - step_uv, vec2(0.0), vec2(1.0));
-        vec4 s = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
+        uv -= step_uv;
+        vec2 suv = clamp(uv, vec2(0.0), vec2(1.0));
+        vec4 s = textureLod(sampler2D(fs_img0, fs_samp0), suv, 0.0);
         acc += vec4(s.rgb * s.rgb, s.a) * cur_w;
         cur_w *= decay;
     }

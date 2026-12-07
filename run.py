@@ -534,13 +534,10 @@ def _load_saved_launcher_and_ini(env, data):
             env['BB_NET_BACKEND'] = 'thd'
             env.pop('BB_BBSC', None)
 
-    if env.get('BB_ONLINE') == '1':
-        env['BB_SKIP_NETWORK_CHOICE'] = '0'
-    else:
-        skip_net = ini.get('skip_network_choice')
-        if skip_net is None:
-            skip_net = '0' if s.get('skip_network_choice') is False else '1'
-        setdefault(env, 'BB_SKIP_NETWORK_CHOICE', skip_net)
+    skip_net = ini.get('skip_network_choice')
+    if skip_net is None:
+        skip_net = '0' if s.get('skip_network_choice') is False else '1'
+    setdefault(env, 'BB_SKIP_NETWORK_CHOICE', skip_net)
 
     if s.get('hdr'):
         setdefault(env, 'BB_HDR', '1')

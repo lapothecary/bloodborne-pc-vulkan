@@ -113,13 +113,33 @@ inline constexpr std::uint64_t MenuMan_MinTimerOff     = 0x17c0ull;     // float
 // Patching 0x01938b62 between 0x74 (je = 12.0s on death/warp) and 0xeb (jmp = 0.0s like Load Game)
 // toggles the artificial 12s item-tips timer live without restarting.
 inline constexpr std::uint64_t StageFlow_TipsTimerJe   = 0x01938b62ull;
+
+// Fast boot & online login state machine sites (verified statically in eboot.bin):
+//   - 0x01b39030: Title Online/Offline choice menu builder (Skip Online/Offline Choice target;
+//                 patched to invoke Play Online functor 0x01b49eb0 / vtable 0x0533be80 when BB_ONLINE=1).
+//   - 0x01c363df: Online login status-banner minimum 1.0s DelayMenuStep gate (`jae +0xbd` -> `jmp +0xbe`).
+//   - 0x01c365d2: Online login status-banner 1.0s post-completion hold (`jb +0xff` -> `nop * 6`).
+//   - 0x01bb5081/0f5/140/18b: The 4 logo-gate call sites inside LogoSequenceBuilder (0x01bb5060);
+//                 patching only those calls (not shared helper 0x01ae9a90!) skips logo widgets
+//                 cleanly when Skip Intro zeroed 0x04999138 without affecting TitleScreen/System.
+inline constexpr std::uint64_t Title_OnlineChoiceFn      = 0x01b39030ull;
+inline constexpr std::uint64_t OnlineLogin_MinDelayJae   = 0x01c363dfull;
+inline constexpr std::uint64_t OnlineLogin_BannerHoldJb  = 0x01c365d2ull;
+inline constexpr std::uint64_t LogoCall_TgsEsrb          = 0x01bb5081ull;
+inline constexpr std::uint64_t LogoCall_Sce              = 0x01bb50f5ull;
+inline constexpr std::uint64_t LogoCall_Jstudio          = 0x01bb5140ull;
+inline constexpr std::uint64_t LogoCall_Fromsoft         = 0x01bb518bull;
+inline constexpr std::uint64_t LogoStr_Fromsoft          = 0x04999138ull;
 } // namespace Vma
 
 /// Whether BB_FAST_LOAD is enabled (default 1; BB_FAST_LOAD=0 disables all fast-load paths).
 bool Enabled() noexcept;
 
-/// Installs host SIMD zlib detours and DcxDflt 64 KiB read-chunk upgrade into the guest image.
+/// Installs host SIMD zlib detours, fast boot/login patches, and DcxDflt 64 KiB read-chunk upgrade.
 void PatchImage(unsigned char* image, std::uint64_t size);
+
+/// Signals that the first interactive Title Menu has bound so cold-boot 500 Hz burst stops immediately.
+void NotifyTitleMenuReached() noexcept;
 
 /// Live-toggles Bloodborne's artificial 12s/5s loading-screen item-tips reading timer
 /// (false = instant close when loaded; true = original PS4 item-tips reading timer).

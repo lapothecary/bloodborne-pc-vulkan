@@ -182,19 +182,20 @@ inline void ClampXpbdInelasticPushFp64(const double pre_x[3], const double post_
     }
 }
 
-/// Selects Small-Steps XPBD substep count in `[2, 6]` (`target_sdt = 1/180 s`) with `+/-15%`
+/// Selects Small-Steps XPBD substep count in `[1, 6]` (`target_sdt = 1/180 s`) with `+/-15%`
 /// deadband hysteresis around `prev_substeps` so minor frame-time variance (e.g. 85-95 FPS FG base
-/// rate or 170-185 FPS native) never toggles `2 <-> 3` substeps from frame to frame.
+/// rate or 170-185 FPS native) never toggles substeps from frame to frame. At >180 FPS native
+/// (`smooth_dt <= 5.556 ms`), 1 substep already runs finer than the 180 Hz Small-Steps target.
 inline int SelectXpbdSubstepsWithHysteresis(double smooth_dt, int prev_substeps) noexcept {
     constexpr double kTargetSdt = 1.0 / 180.0; // 5.556 ms
     const int raw_cld = static_cast<int>(std::ceil(smooth_dt / kTargetSdt));
-    const int raw_sub = (raw_cld < 2) ? 2 : ((raw_cld > 6) ? 6 : raw_cld);
-    if (prev_substeps < 2 || prev_substeps > 6) {
+    const int raw_sub = (raw_cld < 1) ? 1 : ((raw_cld > 6) ? 6 : raw_cld);
+    if (prev_substeps < 1 || prev_substeps > 6) {
         return raw_sub;
     }
     const double upper_dt = static_cast<double>(prev_substeps) * kTargetSdt * 1.15;
     const double lower_dt = static_cast<double>(prev_substeps - 1) * kTargetSdt * 0.85;
-    if (smooth_dt > upper_dt || (prev_substeps > 2 && smooth_dt < lower_dt)) {
+    if (smooth_dt > upper_dt || (prev_substeps > 1 && smooth_dt < lower_dt)) {
         return raw_sub;
     }
     return prev_substeps;

@@ -346,8 +346,8 @@ void Rasterizer::ExecuteDirectCopyBuffers(std::span<const DirectCopyRegion> regi
     // (`DEFAULT` ConstantBuffers and `DEFAULT` buffers updated from CPU / cueHeap).
     static thread_local std::vector<u8> native_handled;
     static thread_local std::vector<VideoCore::DirectBuffers::NativeCopyRegion> nat_regs;
-    native_handled.assign(regions.size(), 0u);
     if (n1_native_bufs && !VideoCore::GuestInPlace() && !VideoCore::BufferCache::LayerActive()) {
+        native_handled.resize(regions.size());
         nat_regs.resize(regions.size());
         size_t active_count = 0;
         for (size_t idx = 0; idx < regions.size(); ++idx) {
@@ -380,6 +380,8 @@ void Rasterizer::ExecuteDirectCopyBuffers(std::span<const DirectCopyRegion> regi
         if (handled_count == active_count) {
             return;
         }
+    } else {
+        native_handled.clear();
     }
 
     const auto is_native_handled = [](size_t idx) noexcept {
@@ -669,6 +671,28 @@ void Rasterizer::ExecuteDirectCopyBuffers(std::span<const DirectCopyRegion> regi
         // Scale tail allowance with resource size so 4K/8K D32SfloatS8Uint depth copies (where
         // S8 stencil + HTILE tail is ~8.9 MiB at 3840x2160) stay on the zero-upload VkImage path.
         if (reg.byte_size >= 4096) {
+            if (reg.reserved != gx_direct_vk::kCopyFlagKnownCpuSource) {
+                const u64 cur_tex_gen = texture_cache.RegistryGeneration() + 1ULL;
+                const size_t slot = static_cast<size_t>(
+                    (((reg.src_va >> 12) * 0x9E3779B97F4A7C15ULL) ^
+                     ((reg.dst_va >> 12) * 0xBF58476D1CE4E5B9ULL)) &
+                    (kDirectBufImgCopyMemoSlots - 1));
+                const auto& m = direct_buf_img_copy_memo[slot];
+                if (m.tex_gen == cur_tex_gen && m.src_va == reg.src_va && m.dst_va == reg.dst_va &&
+                    m.byte_size == reg.byte_size && m.src_id && m.dst_id &&
+                    !VideoCore::DirectBuffers::OverlapsNativeOwnedRange(reg.dst_va,
+                                                                        reg.byte_size)) {
+                    flush_resolved();
+                    auto& src_img = texture_cache.GetImage(m.src_id);
+                    auto& dst_img = texture_cache.GetImage(m.dst_id);
+                    if (VideoCore::True(dst_img.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
+                        texture_cache.DemoteDirectImmutable(m.dst_id);
+                    }
+                    runtime.CopyColorAndDepth(&src_img, &dst_img);
+                    dst_img.gpu_write_tick = scheduler.CurrentTick();
+                    continue;
+                }
+            }
             auto src_img_id =
                 texture_cache.FindImageFromRange(reg.src_va, reg.byte_size, true, lookup_max_tail);
             auto dst_img_id =

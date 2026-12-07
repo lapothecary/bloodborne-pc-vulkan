@@ -1800,6 +1800,7 @@ private:
     void MaybeCapturePreVfxHdr(const GraphicsPipeline* pipeline, const RenderState& state);
     std::unique_ptr<class VsmBlurBatcher> vsm_blur_batcher; ///< Pack #4 v2: Deferred Single-Wave Compute VSM blur batcher
     std::unique_ptr<class BilateralBlurCompute> bilateral_blur; ///< Pack #3: Compute + LDS 12-tap bilateral shadow blur (ps_11ffdfb5)
+    std::unique_ptr<class LightShaftCompute> light_shaft; ///< Pack #6: Half-res FP16 LightShaft Compute + Sparse Additive Composite (ps_e55e45eb)
     std::unique_ptr<class SsrSpdCompute> ssr_spd; ///< Phase 2 (v1.2.4): Compute SPD (LDS) for SSR glossy mips 1..5
     std::unique_ptr<class GpuTimestamps> timestamps;
     std::unique_ptr<class IndirectGuard> indirect_guard; ///< stage B only (lazily)
