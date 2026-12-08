@@ -1811,7 +1811,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             while (m != 0u) {
                 const u32 bit = static_cast<u32>(std::countr_zero(m));
                 m &= (m - 1u);
-                r.push_data.ud_regs[binding.user_data++] = ud[bit];
+                r.push_data.ud_regs[binding.user_data++] = (bit < ud.size()) ? ud[bit] : 0u;
             }
         }
 

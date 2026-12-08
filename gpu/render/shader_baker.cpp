@@ -1717,8 +1717,11 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
                     {
                         std::scoped_lock lk{commit_mutex};
                         if (!program_cache.contains(sh.hash)) {
-                            auto new_prog = std::make_unique<Program>(hw_st, sw_st, params);
+                            auto new_prog = std::make_unique<Program>();
                             new_prog->info = std::move(info);
+                            new_prog->info.user_data = {};
+                            new_prog->info.last_flat_ud_epoch = 0;
+                            new_prog->info.last_flat_inv_epoch = 0;
                             spec.info = &new_prog->info;
                             spec.NormalizeUnboundDefaults(profile);
                             if (!raw_spv.empty()) {
@@ -1929,8 +1932,11 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
                         std::scoped_lock lk{commit_mutex};
                         auto pit = program_cache.find(rec.pgm_hash);
                         if (pit == program_cache.end() || !pit->second) {
-                            auto new_prog = std::make_unique<Program>(rec.hw_stage, rec.sw_stage, params);
+                            auto new_prog = std::make_unique<Program>();
                             new_prog->info = std::move(info);
+                            new_prog->info.user_data = {};
+                            new_prog->info.last_flat_ud_epoch = 0;
+                            new_prog->info.last_flat_inv_epoch = 0;
                             built_spec.info = &new_prog->info;
                             built_spec.NormalizeUnboundDefaults(profile);
                             const size_t actual_idx = 0;
@@ -2894,6 +2900,9 @@ void PipelineCache::DrainAutoBakeReadyStages() {
         }
         auto new_prog = std::make_unique<Program>();
         new_prog->info = std::move(item->info);
+        new_prog->info.user_data = {};
+        new_prog->info.last_flat_ud_epoch = 0;
+        new_prog->info.last_flat_inv_epoch = 0;
         item->spec.info = &new_prog->info;
         new_prog->AddPermut(item->mod, std::move(item->spec));
         new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);

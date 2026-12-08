@@ -263,7 +263,7 @@ struct Info : InfoPersistent {
             const u32 index = std::countr_zero(mask);
             ASSERT(bnd.user_data < NUM_USER_DATA_REGS && index < NUM_USER_DATA_REGS);
             mask &= ~(1U << index);
-            push.ud_regs[bnd.user_data++] = ud[index];
+            push.ud_regs[bnd.user_data++] = (index < ud.size()) ? ud[index] : 0u;
         }
     }
 

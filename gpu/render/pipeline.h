@@ -83,8 +83,10 @@ public:
         return *stages[u32(stage)];
     }
 
-    void SetStageInfo(u32 sw_stage, const Shader::Info* info) noexcept {
-        stages[sw_stage] = info;
+    virtual void SetStageInfo(u32 sw_stage, const Shader::Info* info) noexcept {
+        if (sw_stage < stages.size()) {
+            stages[sw_stage] = info;
+        }
     }
 
     bool IsCompute() const {
@@ -274,6 +276,15 @@ public:
         return native_stream_meta;
     }
 
+    /// Rebinds a single stage's Info pointer and refreshes `native_stream_meta` so cached
+    /// `active_stages[]` pointers can never diverge from `Pipeline::stages[]`.
+    void SetStageInfo(u32 sw_stage, const Shader::Info* info) noexcept override;
+
+    /// Atomically rebinds all graphics stage Info pointers (e.g. from temporary worker clones to
+    /// permanent `Program::info` in `program_cache`) and rebuilds `native_stream_meta` once.
+    void RebindStageInfos(
+        std::span<const Shader::Info* const, MaxShaderStages> new_stages) noexcept;
+
     void UpdateStageHash(u32 sw_stage, u64 new_hash) noexcept {
         if (sw_stage < key.stage_hashes.size()) {
             key.stage_hashes[sw_stage] = new_hash;
@@ -291,6 +302,8 @@ public:
                          u32 step_rate_1, std::span<const Gcn::Buffer> sharps = {}) const;
 
 private:
+    void RebuildNativeStreamMeta() noexcept;
+
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
     NativeStreamMeta native_stream_meta{};

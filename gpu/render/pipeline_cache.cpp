@@ -3411,18 +3411,45 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipelineMt(const Gcn::Regs&
             }
         }
         if (!resolved_pso) {
-            const auto pipeline_hash =
-                std::hash<GraphicsPipelineKey>{}(worker_state.sel.graphics_key);
-            GraphicsPipeline::SerializationSupport sdata{};
-            auto built = std::make_unique<GraphicsPipeline>(
-                instance, scheduler, desc_heap, profile, worker_state.sel.graphics_key,
-                *pipeline_cache, worker_state.sel.infos, worker_state.sel.runtime_infos,
-                worker_state.sel.fetch_shader, worker_state.sel.modules, sdata, false);
-            PipelineStore::SaveGraphics(worker_state.sel.graphics_key, pipeline_hash, sdata);
-            NoteDriverPipelineCacheDirty();
-            resolved_pso = built.get();
-            std::unique_lock gr_lk{graphics_pipelines_mutex};
-            graphics_pipelines.insert_or_assign(worker_state.sel.graphics_key, std::move(built));
+            // Resolve canonical permanent `&Program::info` pointers from `prep_worker.stages`
+            // so the published pipeline never retains pointers into this worker's private
+            // `MtWorkerPsoState::prep_worker.infos` clones.
+            std::array<const Shader::Info*, MaxShaderStages> canonical_infos{};
+            bool all_canonical_bound = true;
+            for (u32 s = 0; s < MaxShaderStages; ++s) {
+                const Shader::Info* w_info = worker_state.sel.infos[s];
+                if (!w_info) {
+                    continue;
+                }
+                const Shader::Info* canon = nullptr;
+                for (const auto& pst : worker_state.prep_worker.stages) {
+                    if (pst.worker_info == w_info && pst.program != nullptr) {
+                        canon = &pst.program->info;
+                        break;
+                    }
+                }
+                if (!canon) {
+                    all_canonical_bound = false;
+                    break;
+                }
+                canonical_infos[s] = canon;
+            }
+            if (all_canonical_bound) {
+                const auto pipeline_hash =
+                    std::hash<GraphicsPipelineKey>{}(worker_state.sel.graphics_key);
+                GraphicsPipeline::SerializationSupport sdata{};
+                auto built = std::make_unique<GraphicsPipeline>(
+                    instance, scheduler, desc_heap, profile, worker_state.sel.graphics_key,
+                    *pipeline_cache, worker_state.sel.infos, worker_state.sel.runtime_infos,
+                    worker_state.sel.fetch_shader, worker_state.sel.modules, sdata, false);
+                built->RebindStageInfos(canonical_infos);
+                PipelineStore::SaveGraphics(worker_state.sel.graphics_key, pipeline_hash, sdata);
+                NoteDriverPipelineCacheDirty();
+                resolved_pso = built.get();
+                std::unique_lock gr_lk{graphics_pipelines_mutex};
+                graphics_pipelines.insert_or_assign(worker_state.sel.graphics_key,
+                                                    std::move(built));
+            }
         }
     }
     if (!resolved_pso) {
@@ -4517,15 +4544,17 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
             size_t actual_perm = 0;
             auto found = program_cache.find(bs.hash);
             if (found == program_cache.end()) {
-                Shader::ShaderParams dummy_params{
-                    .user_data = std::span<const u32, Gcn::NUM_USER_DATA>{
-                        job->ctx.stages[static_cast<u32>(bs.hw_stage)].user_data},
-                    .code = {},
-                    .hash = bs.hash,
-                };
-                auto new_prog = std::make_unique<Program>(bs.hw_stage, bs.sw_stage, dummy_params);
+                auto new_prog = std::make_unique<Program>();
                 new_prog->info = bs.info;
                 new_prog->info.pgm_base = bs.pgm_base;
+                // Clear per-draw transient span/flat buffers pointing into `job->ctx` before
+                // persisting metadata or cloning `info_template` so nothing can dangle after
+                // `job` is destroyed at the end of `DrainCompletedAsyncSpvJobs()`.
+                new_prog->info.user_data = {};
+                new_prog->info.flattened_ud_buf.assign(
+                    new_prog->info.srt_info.flattened_bufsize_dw, 0u);
+                new_prog->info.last_flat_ud_epoch = 0;
+                new_prog->info.last_flat_inv_epoch = 0;
                 bs.spec.info = &new_prog->info;
                 actual_perm = 0;
                 if (!bs.raw_spv.empty()) {
@@ -4578,6 +4607,10 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
                     if (!bs.opt_spv.empty()) {
                         PipelineStore::SaveOptShaderBinary(std::move(bs.opt_spv), bs.hash, actual_perm);
                     }
+                    bs.info.user_data = {};
+                    bs.info.flattened_ud_buf.assign(bs.info.srt_info.flattened_bufsize_dw, 0u);
+                    bs.info.last_flat_ud_epoch = 0;
+                    bs.info.last_flat_inv_epoch = 0;
                     PipelineStore::SaveShaderMeta(bs.info, bs.spec,
                                                   HashCombine(bs.hash, actual_perm), actual_perm);
                     prog.AddPermut(bs.module, std::move(bs.spec));
@@ -4600,11 +4633,11 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
             }
         }
         if (job->pipeline) {
+            std::array<const Shader::Info*, MaxShaderStages> bound_infos{};
             bool all_stages_bound = true;
             for (u32 s = 0; s < MaxShaderStages; ++s) {
                 const u64 ph = job->stage_pgm_hashes[s];
                 if (!ph) {
-                    job->pipeline->SetStageInfo(s, nullptr);
                     continue;
                 }
                 const auto pit = program_cache.find(ph);
@@ -4612,15 +4645,21 @@ void PipelineCache::DrainCompletedAsyncSpvJobs() {
                     all_stages_bound = false;
                     break;
                 }
-                job->pipeline->SetStageInfo(s, &pit->second->info);
+                bound_infos[s] = &pit->second->info;
             }
-            if (all_stages_bound && !graphics_pipelines.contains(job->key)) {
-                const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(job->key);
-                PipelineStore::SaveGraphics(job->key, pso_hash, job->sdata);
-                NoteDriverPipelineCacheDirty();
-                std::unique_lock gr_lk{graphics_pipelines_mutex};
-                graphics_pipelines.insert_or_assign(job->key, std::move(job->pipeline));
-                added_any = true;
+            if (all_stages_bound) {
+                // Rebind BOTH `Pipeline::stages[]` and `GraphicsPipeline::native_stream_meta`
+                // from temporary `job->ctx` stage clones to permanent `Program::info` before
+                // `job` is destroyed.
+                job->pipeline->RebindStageInfos(bound_infos);
+                if (!graphics_pipelines.contains(job->key)) {
+                    const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(job->key);
+                    PipelineStore::SaveGraphics(job->key, pso_hash, job->sdata);
+                    NoteDriverPipelineCacheDirty();
+                    std::unique_lock gr_lk{graphics_pipelines_mutex};
+                    graphics_pipelines.insert_or_assign(job->key, std::move(job->pipeline));
+                    added_any = true;
+                }
             }
         }
         if (!added_any && failed_spv_sigs.size() < 4096) {

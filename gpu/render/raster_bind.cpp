@@ -1560,7 +1560,11 @@ void Rasterizer::BindSpecialBuffer(const Shader::BufferResource& desc, const Sha
     case Shader::BufferType::Flatbuf: {
         // The flattened user data (ReadConst), copied into the stream buffer.
         const auto flat = stage.FlatUserData();
-        const u32 size = flat.size() * sizeof(u32);
+        const u32 size = static_cast<u32>(flat.size() * sizeof(u32));
+        if (size == 0u) [[unlikely]] {
+            buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+            break;
+        }
         if (FrameCapture::Active()) {
             FrameCapture::Buffer(stage.pgm_hash, slot, 0, flat.data(), size);
         }

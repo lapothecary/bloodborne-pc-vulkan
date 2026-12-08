@@ -739,164 +739,7 @@ GraphicsPipeline::GraphicsPipeline(
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
-    {
-        auto& ns = native_stream_meta;
-        ns = {};
-        bool eligible = true;
-        bool raw_smp_ok = true;
-        u8 rej = 0u;
-        u32 total_d = 0u;
-        for (const auto* st : stages) {
-            if (!st) {
-                continue;
-            }
-            if (ns.num_active_stages >= Shader::Info::MaxUdSnapshots) {
-                eligible = false;
-                rej = static_cast<u8>(NativeStageAReject::StageMeta);
-                break;
-            }
-            const u32 slot = ns.num_active_stages++;
-            ns.active_stages[slot] = st;
-            if (st->sw_stage == Shader::SwStage::Vertex) {
-                ns.vs_slot = static_cast<u8>(slot);
-                ns.vs_hash = st->pgm_hash;
-            } else if (st->sw_stage == Shader::SwStage::Fragment) {
-                ns.ps_slot = static_cast<u8>(slot);
-                ns.ps_hash = st->pgm_hash;
-                if (IsSpecialStageBInterceptPs(st->pgm_hash)) {
-                    ns.flags |= NativeStreamMeta::kSpecialPs;
-                }
-            }
-            const u32 n_srvs = static_cast<u32>(st->images.size());
-            const u32 n_smps = static_cast<u32>(st->samplers.size());
-            total_d += static_cast<u32>(st->buffers.size()) + n_srvs + n_smps;
-            if (st->uses_dma || n_srvs > NativeStreamMeta::kMaxNativeStageImages ||
-                n_smps > 16u || st->buffers.size() > Shader::NUM_BUFFERS) {
-                if (eligible) {
-                    eligible = false;
-                    rej = static_cast<u8>(NativeStageAReject::StageMeta);
-                }
-                continue;
-            }
-            bool need_flat = (n_srvs != 0u || n_smps != 0u);
-            u32 b_contig = 0u;
-            for (u32 b = 0; b < st->buffers.size(); ++b) {
-                const auto& bdesc = st->buffers[b];
-                if (bdesc.is_written) {
-                    if (eligible) {
-                        eligible = false;
-                        rej = static_cast<u8>(NativeStageAReject::SpecialBuf);
-                    }
-                    break;
-                }
-                if (bdesc.IsSpecial()) {
-                    if (bdesc.buffer_type == Shader::BufferType::Flatbuf) {
-                        need_flat = true;
-                    } else if (bdesc.buffer_type != Shader::BufferType::ClipPlanes &&
-                               bdesc.buffer_type != Shader::BufferType::BdaPagetable &&
-                               bdesc.buffer_type != Shader::BufferType::FaultBuffer) {
-                        if (eligible) {
-                            eligible = false;
-                            rej = static_cast<u8>(NativeStageAReject::SpecialBuf);
-                        }
-                        break;
-                    }
-                } else {
-                    need_flat = true;
-                    const auto& bsf = bdesc.sharp_fetch;
-                    if (b < 32u && bdesc.post_op == Shader::SharpFetchPostOp::None &&
-                        bsf.load_mask == 0xFu && bsf.offsets[0] != Shader::UNKNOWN_LOCATION &&
-                        bsf.offsets[1] == bsf.offsets[0] + 1u &&
-                        bsf.offsets[2] == bsf.offsets[0] + 2u &&
-                        bsf.offsets[3] == bsf.offsets[0] + 3u) {
-                        b_contig |= (1u << b);
-                    }
-                }
-            }
-            ns.buf_contig_mask[slot] = b_contig;
-            if (need_flat) {
-                ns.need_flat_mask |= static_cast<u8>(1u << slot);
-            }
-            u32 contig_mask = 0u;
-            for (u32 i = 0; i < n_srvs; ++i) {
-                const auto& idesc = st->images[i];
-                const auto& sf = idesc.sharp_fetch;
-                bool any_unknown = false;
-                for (u32 k = 0; k < 8u; ++k) {
-                    if (sf.offsets[k] == Shader::UNKNOWN_LOCATION) {
-                        any_unknown = true;
-                        break;
-                    }
-                }
-                if (idesc.is_written ||
-                    idesc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
-                    idesc.is_r128 || idesc.post_op != Shader::SharpFetchPostOp::None ||
-                    sf.load_mask != 0xFFu || any_unknown) {
-                    if (eligible) {
-                        eligible = false;
-                        rej = static_cast<u8>(NativeStageAReject::SrvMeta);
-                    }
-                    break;
-                }
-                const u32 o0 = sf.offsets[0];
-                if (sf.offsets[1] == o0 + 1u && sf.offsets[2] == o0 + 2u &&
-                    sf.offsets[3] == o0 + 3u && sf.offsets[4] == o0 + 4u &&
-                    sf.offsets[5] == o0 + 5u && sf.offsets[6] == o0 + 6u &&
-                    sf.offsets[7] == o0 + 7u) {
-                    contig_mask |= (1u << i);
-                }
-            }
-            ns.img_contig_mask[slot] = contig_mask;
-            u16 s_contig = 0u;
-            for (u32 s = 0; s < n_smps; ++s) {
-                const auto& sdesc = st->samplers[s];
-                const auto& sf = sdesc.sharp_fetch;
-                if (sdesc.post_op != Shader::SharpFetchPostOp::None || sf.load_mask != 0xFu ||
-                    sf.offsets[3] == Shader::UNKNOWN_LOCATION) {
-                    raw_smp_ok = false;
-                } else if (s < 16u && sf.offsets[0] != Shader::UNKNOWN_LOCATION &&
-                           sf.offsets[1] == sf.offsets[0] + 1u &&
-                           sf.offsets[2] == sf.offsets[0] + 2u &&
-                           sf.offsets[3] == sf.offsets[0] + 3u) {
-                    s_contig |= static_cast<u16>(1u << s);
-                }
-            }
-            ns.smp_contig_mask[slot] = s_contig;
-        }
-        ns.total_desc = static_cast<u16>(total_d);
-        ns.reject_reason = rej;
-        if (eligible) {
-            ns.flags |= NativeStreamMeta::kEligible;
-        }
-        if (raw_smp_ok) {
-            ns.flags |= NativeStreamMeta::kRawSmpOk;
-        }
-        // Precompute Stage-A culler/batcher eligibility bits once per pipeline so `Rasterizer::Draw`
-        // skips non-matching cullers & their `BB_SECTION` timers in a single bit-test.
-        const Shader::Info* st_vs = stages[u32(Shader::SwStage::Vertex)];
-        const Shader::Info* st_ps = stages[u32(Shader::SwStage::Fragment)];
-        const Shader::Info* st_gs = stages[u32(Shader::SwStage::Geometry)];
-        const Shader::Info* st_hs = stages[u32(Shader::SwStage::TessellationControl)];
-        const Shader::Info* st_ds = stages[u32(Shader::SwStage::TessellationEval)];
-        if (st_vs && st_ps && !st_gs && !st_hs && !st_ds &&
-            st_vs->pgm_hash == 0x000000008747a367ULL && !st_vs->uses_dma && !st_ps->uses_dma &&
-            LightTileBatcher::IsBatchedLightAccPsHash(st_ps->pgm_hash)) {
-            ns.flags |= NativeStreamMeta::kCullLight;
-        }
-        if (st_ps && (st_ps->pgm_hash == 0x00000000749e4f9eULL ||
-                      st_ps->pgm_hash == 0x00000000b25e4faeULL ||
-                      st_ps->pgm_hash == 0x0000000034bc187cULL)) {
-            ns.flags |= NativeStreamMeta::kCullVel;
-        }
-        if (st_vs && !st_gs &&
-            (st_vs->pgm_hash == 0x0000000024042a9bULL ||
-             st_vs->pgm_hash == 0x00000000e94b5b06ULL ||
-             st_vs->pgm_hash == 0x00000000a400228bULL ||
-             st_vs->pgm_hash == 0x000000004cd21a0fULL ||
-             st_vs->pgm_hash == 0x0000000041ae600fULL)) {
-            ns.flags |= NativeStreamMeta::kCullVfx;
-        }
-    }
+    RebuildNativeStreamMeta();
     const auto debug_name = GetDebugString();
     CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name);
     const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
@@ -1096,6 +939,179 @@ GraphicsPipeline::GraphicsPipeline(
 }
 
 GraphicsPipeline::~GraphicsPipeline() = default;
+
+void GraphicsPipeline::SetStageInfo(u32 sw_stage, const Shader::Info* info) noexcept {
+    if (sw_stage < stages.size()) {
+        stages[sw_stage] = info;
+    }
+    RebuildNativeStreamMeta();
+}
+
+void GraphicsPipeline::RebindStageInfos(
+    std::span<const Shader::Info* const, MaxShaderStages> new_stages) noexcept {
+    std::ranges::copy(new_stages, stages.begin());
+    stages[static_cast<u32>(Shader::SwStage::Compute)] = nullptr;
+    RebuildNativeStreamMeta();
+}
+
+void GraphicsPipeline::RebuildNativeStreamMeta() noexcept {
+    auto& ns = native_stream_meta;
+    ns = {};
+    bool eligible = true;
+    bool raw_smp_ok = true;
+    u8 rej = 0u;
+    u32 total_d = 0u;
+    for (const auto* st : stages) {
+        if (!st) {
+            continue;
+        }
+        if (ns.num_active_stages >= Shader::Info::MaxUdSnapshots) {
+            eligible = false;
+            rej = static_cast<u8>(NativeStageAReject::StageMeta);
+            break;
+        }
+        const u32 slot = ns.num_active_stages++;
+        ns.active_stages[slot] = st;
+        if (st->sw_stage == Shader::SwStage::Vertex) {
+            ns.vs_slot = static_cast<u8>(slot);
+            ns.vs_hash = st->pgm_hash;
+        } else if (st->sw_stage == Shader::SwStage::Fragment) {
+            ns.ps_slot = static_cast<u8>(slot);
+            ns.ps_hash = st->pgm_hash;
+            if (IsSpecialStageBInterceptPs(st->pgm_hash)) {
+                ns.flags |= NativeStreamMeta::kSpecialPs;
+            }
+        }
+        const u32 n_srvs = static_cast<u32>(st->images.size());
+        const u32 n_smps = static_cast<u32>(st->samplers.size());
+        total_d += static_cast<u32>(st->buffers.size()) + n_srvs + n_smps;
+        if (st->uses_dma || n_srvs > NativeStreamMeta::kMaxNativeStageImages ||
+            n_smps > 16u || st->buffers.size() > Shader::NUM_BUFFERS) {
+            if (eligible) {
+                eligible = false;
+                rej = static_cast<u8>(NativeStageAReject::StageMeta);
+            }
+            continue;
+        }
+        bool need_flat = (n_srvs != 0u || n_smps != 0u);
+        u32 b_contig = 0u;
+        for (u32 b = 0; b < st->buffers.size(); ++b) {
+            const auto& bdesc = st->buffers[b];
+            if (bdesc.is_written) {
+                if (eligible) {
+                    eligible = false;
+                    rej = static_cast<u8>(NativeStageAReject::SpecialBuf);
+                }
+                break;
+            }
+            if (bdesc.IsSpecial()) {
+                if (bdesc.buffer_type == Shader::BufferType::Flatbuf) {
+                    need_flat = true;
+                } else if (bdesc.buffer_type != Shader::BufferType::ClipPlanes &&
+                           bdesc.buffer_type != Shader::BufferType::BdaPagetable &&
+                           bdesc.buffer_type != Shader::BufferType::FaultBuffer) {
+                    if (eligible) {
+                        eligible = false;
+                        rej = static_cast<u8>(NativeStageAReject::SpecialBuf);
+                    }
+                    break;
+                }
+            } else {
+                need_flat = true;
+                const auto& bsf = bdesc.sharp_fetch;
+                if (b < 32u && bdesc.post_op == Shader::SharpFetchPostOp::None &&
+                    bsf.load_mask == 0xFu && bsf.offsets[0] != Shader::UNKNOWN_LOCATION &&
+                    bsf.offsets[1] == bsf.offsets[0] + 1u &&
+                    bsf.offsets[2] == bsf.offsets[0] + 2u &&
+                    bsf.offsets[3] == bsf.offsets[0] + 3u) {
+                    b_contig |= (1u << b);
+                }
+            }
+        }
+        ns.buf_contig_mask[slot] = b_contig;
+        if (need_flat) {
+            ns.need_flat_mask |= static_cast<u8>(1u << slot);
+        }
+        u32 contig_mask = 0u;
+        for (u32 i = 0; i < n_srvs; ++i) {
+            const auto& idesc = st->images[i];
+            const auto& sf = idesc.sharp_fetch;
+            bool any_unknown = false;
+            for (u32 k = 0; k < 8u; ++k) {
+                if (sf.offsets[k] == Shader::UNKNOWN_LOCATION) {
+                    any_unknown = true;
+                    break;
+                }
+            }
+            if (idesc.is_written ||
+                idesc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
+                idesc.is_r128 || idesc.post_op != Shader::SharpFetchPostOp::None ||
+                sf.load_mask != 0xFFu || any_unknown) {
+                if (eligible) {
+                    eligible = false;
+                    rej = static_cast<u8>(NativeStageAReject::SrvMeta);
+                }
+                break;
+            }
+            const u32 o0 = sf.offsets[0];
+            if (sf.offsets[1] == o0 + 1u && sf.offsets[2] == o0 + 2u &&
+                sf.offsets[3] == o0 + 3u && sf.offsets[4] == o0 + 4u &&
+                sf.offsets[5] == o0 + 5u && sf.offsets[6] == o0 + 6u &&
+                sf.offsets[7] == o0 + 7u) {
+                contig_mask |= (1u << i);
+            }
+        }
+        ns.img_contig_mask[slot] = contig_mask;
+        u16 s_contig = 0u;
+        for (u32 s = 0; s < n_smps; ++s) {
+            const auto& sdesc = st->samplers[s];
+            const auto& sf = sdesc.sharp_fetch;
+            if (sdesc.post_op != Shader::SharpFetchPostOp::None || sf.load_mask != 0xFu ||
+                sf.offsets[3] == Shader::UNKNOWN_LOCATION) {
+                raw_smp_ok = false;
+            } else if (s < 16u && sf.offsets[0] != Shader::UNKNOWN_LOCATION &&
+                       sf.offsets[1] == sf.offsets[0] + 1u &&
+                       sf.offsets[2] == sf.offsets[0] + 2u &&
+                       sf.offsets[3] == sf.offsets[0] + 3u) {
+                s_contig |= static_cast<u16>(1u << s);
+            }
+        }
+        ns.smp_contig_mask[slot] = s_contig;
+    }
+    ns.total_desc = static_cast<u16>(total_d);
+    ns.reject_reason = rej;
+    if (eligible) {
+        ns.flags |= NativeStreamMeta::kEligible;
+    }
+    if (raw_smp_ok) {
+        ns.flags |= NativeStreamMeta::kRawSmpOk;
+    }
+    // Precompute Stage-A culler/batcher eligibility bits once per pipeline so `Rasterizer::Draw`
+    // skips non-matching cullers & their `BB_SECTION` timers in a single bit-test.
+    const Shader::Info* st_vs = stages[u32(Shader::SwStage::Vertex)];
+    const Shader::Info* st_ps = stages[u32(Shader::SwStage::Fragment)];
+    const Shader::Info* st_gs = stages[u32(Shader::SwStage::Geometry)];
+    const Shader::Info* st_hs = stages[u32(Shader::SwStage::TessellationControl)];
+    const Shader::Info* st_ds = stages[u32(Shader::SwStage::TessellationEval)];
+    if (st_vs && st_ps && !st_gs && !st_hs && !st_ds &&
+        st_vs->pgm_hash == 0x000000008747a367ULL && !st_vs->uses_dma && !st_ps->uses_dma &&
+        LightTileBatcher::IsBatchedLightAccPsHash(st_ps->pgm_hash)) {
+        ns.flags |= NativeStreamMeta::kCullLight;
+    }
+    if (st_ps && (st_ps->pgm_hash == 0x00000000749e4f9eULL ||
+                  st_ps->pgm_hash == 0x00000000b25e4faeULL ||
+                  st_ps->pgm_hash == 0x0000000034bc187cULL)) {
+        ns.flags |= NativeStreamMeta::kCullVel;
+    }
+    if (st_vs && !st_gs &&
+        (st_vs->pgm_hash == 0x0000000024042a9bULL ||
+         st_vs->pgm_hash == 0x00000000e94b5b06ULL ||
+         st_vs->pgm_hash == 0x00000000a400228bULL ||
+         st_vs->pgm_hash == 0x000000004cd21a0fULL ||
+         st_vs->pgm_hash == 0x0000000041ae600fULL)) {
+        ns.flags |= NativeStreamMeta::kCullVfx;
+    }
+}
 
 template <typename Attribute, typename Binding>
 void GraphicsPipeline::GetVertexInputs(
