@@ -3,15 +3,6 @@ description: Report a crash, freeze, stutter, visual glitch, or gameplay bug / �
 title: "[BUG] "
 labels: ["bug"]
 body:
-  - type: markdown
-    attributes:
-      value: |
-        **No need to type your CPU, GPU, driver, OS, resolution, or game settings manually!**
-        Everything — including your hardware passport, build version, active settings, Crash Black-Box dumps (`crash-*.log`), stutter logs (`bb_hitch.log`), and missing shader recipes (`recipes/unknown_recipes.bbrc`) — is recorded automatically inside your **`logs/`** folder.
-
-        **Не нужно вручную вписывать процессор, видеокарту, драйвер, ОС и настройки игры!**
-        Всё это (плюс дампы крашей, логи статтеров и новые шейдерные рецепты) уже автоматически сохраняется в папке **`logs/`**.
-
   - type: dropdown
     id: bug_type
     attributes:
