@@ -19,6 +19,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -41,7 +42,11 @@ inline constexpr std::uint64_t kPivotResumeVma = 0x143bab1ull; // kPivotSiteVma 
 
 // Sealed layout of Bloodborne's ChrExFollowCam (verified from 0x143a3e0..0x143f0a0).
 struct ChrExFollowCamLayout {
-    std::uint8_t pad_000[0x50];
+    std::uint8_t pad_000[0x10];
+    float cam_right[4];               // +0x010: camera world-space right basis (0x143ebb2)
+    float cam_up[4];                  // +0x020: camera world-space up basis (0x143ebb8)
+    float cam_forward[4];             // +0x030: camera world-space look forward (0x143ebbe)
+    float cam_eye[4];                 // +0x040: camera world-space eye transform translation
     float fov_rad;                    // +0x050: vertical FOV in radians (blended at 0x143af5e..0x143af70)
     std::uint8_t pad_054[0x0c];
     float basis_right[4];             // +0x060: camera right basis (written at 0x143ba5e)
@@ -89,6 +94,10 @@ struct ChrExFollowCamLayout {
     float param_blend_lerp;           // +0x330: LockCamParam transition lerp (PS4 default 0.05f @ 30 FPS)
 };
 
+static_assert(offsetof(ChrExFollowCamLayout, cam_right) == 0x10);
+static_assert(offsetof(ChrExFollowCamLayout, cam_up) == 0x20);
+static_assert(offsetof(ChrExFollowCamLayout, cam_forward) == 0x30);
+static_assert(offsetof(ChrExFollowCamLayout, cam_eye) == 0x40);
 static_assert(offsetof(ChrExFollowCamLayout, fov_rad) == 0x50);
 static_assert(offsetof(ChrExFollowCamLayout, pivot_xyz) == 0x90);
 static_assert(offsetof(ChrExFollowCamLayout, lookat_pivot) == 0xc0);
@@ -159,6 +168,41 @@ inline void ClampSphericalLeash(float (&cur)[3], const float (&target)[4], float
     }
 }
 
+// Lock-free snapshot of the active follow-camera 3D look basis & frame delta (zero TLS).
+struct LiveCameraBasis {
+    std::atomic<float> fwd_x{0.0f};
+    std::atomic<float> fwd_y{0.0f};
+    std::atomic<float> fwd_z{1.0f};
+    std::atomic<float> right_x{1.0f};
+    std::atomic<float> right_y{0.0f};
+    std::atomic<float> right_z{0.0f};
+    std::atomic<float> dt{1.0f / 60.0f};
+    std::atomic<bool> valid{false};
+};
+
+inline LiveCameraBasis& SharedCameraBasis() noexcept {
+    static LiveCameraBasis s_basis{};
+    return s_basis;
+}
+
+inline bool GetLatestCameraBasis(float fwd[3], float right[3], float& out_dt) noexcept {
+    const auto& b = SharedCameraBasis();
+    if (!b.valid.load(std::memory_order_acquire)) {
+        fwd[0] = 0.0f; fwd[1] = 0.0f; fwd[2] = 1.0f;
+        right[0] = 1.0f; right[1] = 0.0f; right[2] = 0.0f;
+        out_dt = 1.0f / 60.0f;
+        return false;
+    }
+    fwd[0] = b.fwd_x.load(std::memory_order_relaxed);
+    fwd[1] = b.fwd_y.load(std::memory_order_relaxed);
+    fwd[2] = b.fwd_z.load(std::memory_order_relaxed);
+    right[0] = b.right_x.load(std::memory_order_relaxed);
+    right[1] = b.right_y.load(std::memory_order_relaxed);
+    right[2] = b.right_z.load(std::memory_order_relaxed);
+    out_dt = b.dt.load(std::memory_order_relaxed);
+    return true;
+}
+
 struct RuntimeState {
     ChrExFollowCamLayout* last_cam = nullptr;
     float current_dt = 1.0f / 60.0f;
@@ -199,6 +243,52 @@ struct RuntimeState {
                              ? std::clamp(raw_dt, 1.0f / 2000.0f, 0.10f)
                              : (1.0f / 60.0f);
         current_dt = dt;
+
+        // Publish exact world-space camera forward & right basis for camera-directed Flight.
+        {
+            float fx = cam->cam_forward[0];
+            float fy = cam->cam_forward[1];
+            float fz = cam->cam_forward[2];
+            float f_len_sq = fx * fx + fy * fy + fz * fz;
+            if (!std::isfinite(f_len_sq) || f_len_sq < 0.25f || f_len_sq > 4.0f) {
+                fx = cam->lookat_pivot[0] - cam->final_eye_xyz[0];
+                fy = cam->lookat_pivot[1] - cam->final_eye_xyz[1];
+                fz = cam->lookat_pivot[2] - cam->final_eye_xyz[2];
+                f_len_sq = fx * fx + fy * fy + fz * fz;
+            }
+            if (std::isfinite(f_len_sq) && f_len_sq > 1e-6f) {
+                const float inv_f = 1.0f / std::sqrt(f_len_sq);
+                fx *= inv_f;
+                fy *= inv_f;
+                fz *= inv_f;
+                float rx = cam->cam_right[0];
+                float ry = cam->cam_right[1];
+                float rz = cam->cam_right[2];
+                float r_len_sq = rx * rx + ry * ry + rz * rz;
+                if (!std::isfinite(r_len_sq) || r_len_sq < 0.25f || r_len_sq > 4.0f) {
+                    // Verified from ChrExFollowCam 0x143ea47: screen right = normalize(+fz, 0, -fx).
+                    rx = fz;
+                    ry = 0.0f;
+                    rz = -fx;
+                    r_len_sq = rx * rx + rz * rz;
+                }
+                if (std::isfinite(r_len_sq) && r_len_sq > 1e-6f) {
+                    const float inv_r = 1.0f / std::sqrt(r_len_sq);
+                    rx *= inv_r;
+                    ry *= inv_r;
+                    rz *= inv_r;
+                    auto& b = SharedCameraBasis();
+                    b.fwd_x.store(fx, std::memory_order_relaxed);
+                    b.fwd_y.store(fy, std::memory_order_relaxed);
+                    b.fwd_z.store(fz, std::memory_order_relaxed);
+                    b.right_x.store(rx, std::memory_order_relaxed);
+                    b.right_y.store(ry, std::memory_order_relaxed);
+                    b.right_z.store(rz, std::memory_order_relaxed);
+                    b.dt.store(dt, std::memory_order_relaxed);
+                    b.valid.store(true, std::memory_order_release);
+                }
+            }
+        }
 
         // Restore pure LockCamParam arm_length before 0x143ae6c / 0x143af76 blend it.
         if (applied_arm_boost > 0.0f) {

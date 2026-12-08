@@ -5,6 +5,8 @@
 #include "bbport_game_menu.h"
 #include "bbport_gnm_hooks.h"
 #include "bbport_item_spawner.h"
+#include "bbport_respec.h"
+#include "bbport_cheats.h"
 #include "bb_golden_engine.h"
 #include "cloth_exp/cloth_exp_registry.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
@@ -509,6 +511,8 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbClothExp::PatchImage(image, size);
     BbFastLoad::PatchImage(image, size);
     BbItemSpawner::PatchImage(image, size);
+    BbRespec::PatchImage(image, size);
+    BbCheats::PatchImage(image, size);
     BbCrashBlackBox::RecordEventFmt("BOOT", "Guest image patched (base=%p, size=0x%llx)",
                                     static_cast<void*>(image), static_cast<unsigned long long>(size));
 }

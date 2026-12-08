@@ -146,6 +146,10 @@ constexpr KeyActionDef kKeyDefs[KeyActionCount] = {
      "Cycle camera follow mode: Original (PS4) / Balanced / Locked (1:1) (default: F4)",
      "Переключить режим слежения камеры: Оригинал (PS4) / Баланс / Жёсткий (1:1) (по умолч.: F4)",
      "F4"},
+    {"hotkey.god_menu", "God Menu", "God Menu",
+     "Open or close the PC port overlay & God Menu (default: Insert)",
+     "Открыть или закрыть меню настроек и God Menu (по умолч.: Insert)",
+     "Insert"},
 };
 
 std::mutex key_mutex;
@@ -239,6 +243,8 @@ std::array<std::string, PadActionCount> pad_bindings = [] {
 
 std::mutex net_pw_mutex;
 std::string network_password_str;
+std::mutex fly_hotkey_mutex;
+std::string fly_hotkey_str;
 std::atomic<long long> last_known_ini_mtime_ns{0};
 
 constexpr const char* kGameLanguages[GameLanguageCount] = {
@@ -270,6 +276,26 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         else if (value == "ru") v.menu_language = MenuLanguage::Russian;
         else std::printf("Settings: unknown menu_language '%s' (expected en or ru)\n", value.c_str());
         v.menu_language_chosen = value == "en" || value == "ru";
+    } else if (key == "god_menu_theme") {
+        if (value == "native" || value == "grimoire" || value == "1") {
+            v.god_menu_theme = GodMenuThemeNative;
+        } else if (value == "classic" || value == "imgui" || value == "0") {
+            v.god_menu_theme = GodMenuThemeClassic;
+        } else {
+            std::printf("Settings: unknown god_menu_theme '%s' (expected classic or native)\n",
+                        value.c_str());
+        }
+    } else if (key == "spawner_view_mode") {
+        if (value == "list" || value == "1") {
+            v.spawner_view_mode = SpawnerViewList;
+        } else if (value == "grid" || value == "matrix" || value == "0") {
+            v.spawner_view_mode = SpawnerViewGrid;
+        } else {
+            std::printf("Settings: unknown spawner_view_mode '%s' (expected grid or list)\n",
+                        value.c_str());
+        }
+    } else if (key == "cheats.fly_hotkey") {
+        SetFlyHotkey(value);
     } else if (key == "upscaler") {
         for (int u = 0; u < UpscalerCount; ++u) {
             if (value == UpscalerName(u)) {
@@ -719,7 +745,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         for (int k = 0; k < KeyActionCount; ++k) {
             if (key == kKeyDefs[k].ini_key ||
                 (k == KeyDebug && key == "key.debug") ||
-                (k == KeyAdditionalDebug && key == "key.additional_debug")) {
+                (k == KeyAdditionalDebug && key == "key.additional_debug") ||
+                (k == KeyGodMenu && key == "key.god_menu")) {
                 std::string trimmed = value;
                 const auto first = trimmed.find_first_not_of(" \t");
                 if (first != std::string::npos) {
@@ -958,6 +985,27 @@ void SetNetworkPassword(const std::string& password) {
     network_password_str = std::move(trimmed);
 }
 
+std::string GetFlyHotkey() {
+    std::scoped_lock lock{fly_hotkey_mutex};
+    return fly_hotkey_str;
+}
+
+void SetFlyHotkey(const std::string& value) {
+    std::string trimmed = value;
+    const auto first = trimmed.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos) {
+        trimmed = trimmed.substr(first, trimmed.find_last_not_of(" \t\r\n") - first + 1);
+    } else {
+        trimmed.clear();
+    }
+    if (trimmed == "None" || trimmed == "none" || trimmed == "Off" || trimmed == "off" ||
+        trimmed == "Unbound" || trimmed == "Delete") {
+        trimmed.clear();
+    }
+    std::scoped_lock lock{fly_hotkey_mutex};
+    fly_hotkey_str = std::move(trimmed);
+}
+
 const char* GameLanguageCode(int index) {
     if (index < 0 || index >= GameLanguageCount) {
         return "auto";
@@ -1169,6 +1217,7 @@ void Load() {
         v.effects[e] = Effects[e].default_on;
     }
     v.menu_language = MenuLanguage::English;
+    SetFlyHotkey("");
     if (FILE* file = std::fopen(Path(), "r")) {
         char line[256];
         while (std::fgets(line, sizeof(line), file)) {
@@ -1514,6 +1563,12 @@ void Save() {
     const auto flag = [](bool value) { return std::string(value ? "1" : "0"); };
     if (v.menu_language_chosen) {
         put("menu_language", v.menu_language == MenuLanguage::Russian ? "ru" : "en");
+    }
+    put("god_menu_theme", GodMenuThemeKey(v.god_menu_theme.load()));
+    put("spawner_view_mode", SpawnerViewModeKey(v.spawner_view_mode.load()));
+    {
+        const std::string fhk = GetFlyHotkey();
+        put("cheats.fly_hotkey", fhk.empty() ? std::string("None") : fhk);
     }
     put("aa_mode", AaModeName(v.aa_mode));
     put("upscaler", UpscalerName(v.upscaler == UpscalerTaa ? UpscalerOff : v.upscaler.load()));

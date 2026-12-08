@@ -604,14 +604,46 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
     const auto en_goods = BbItemNames::GameText(en_item_bnd, 10);
     const auto en_weaps = BbItemNames::GameText(en_item_bnd, 11);
     const auto en_armor = BbItemNames::GameText(en_item_bnd, 12);
+    const auto en_goods_desc = BbItemNames::GameText(en_item_bnd, 20);
+    const auto en_weaps_desc = BbItemNames::GameText(en_item_bnd, 21);
+    const auto en_armor_desc = BbItemNames::GameText(en_item_bnd, 22);
     const auto en_gems  = BbItemNames::GameText(en_menu_bnd, 31);
     const auto en_effs  = BbItemNames::GameText(en_menu_bnd, 35);
 
     const auto ru_goods = BbItemNames::GameText(ru_item_bnd, 10);
     const auto ru_weaps = BbItemNames::GameText(ru_item_bnd, 11);
     const auto ru_armor = BbItemNames::GameText(ru_item_bnd, 12);
+    const auto ru_goods_desc = BbItemNames::GameText(ru_item_bnd, 20);
+    const auto ru_weaps_desc = BbItemNames::GameText(ru_item_bnd, 21);
+    const auto ru_armor_desc = BbItemNames::GameText(ru_item_bnd, 22);
     const auto ru_gems  = BbItemNames::GameText(ru_menu_bnd, 31);
     const auto ru_effs  = BbItemNames::GameText(ru_menu_bnd, 35);
+
+    auto first_line = [](std::string s) {
+        for (char& ch : s) {
+            if (ch == '\r' || ch == '\n') {
+                ch = ' ';
+            }
+        }
+        return s;
+    };
+
+    auto extract_rune_badge = [](const std::string& desc) -> std::string {
+        for (std::size_t i = 0; i < desc.size(); ++i) {
+            if ((desc[i] == '+' || desc[i] == '-') && i + 1 < desc.size() &&
+                desc[i + 1] >= '0' && desc[i + 1] <= '9') {
+                std::size_t j = i + 1;
+                while (j < desc.size() && ((desc[j] >= '0' && desc[j] <= '9') || desc[j] == '.')) {
+                    ++j;
+                }
+                if (j < desc.size() && desc[j] == '%') {
+                    ++j;
+                }
+                return desc.substr(i, j - i);
+            }
+        }
+        return {};
+    };
 
     auto push_entry = [&](CatalogEntry e) {
         if (e.name_en.empty()) {
@@ -656,13 +688,23 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
                     max_lvl = lvl;
                 }
             }
+            u16 icon_id = 0;
+            (void)ReadBytesAt(parsed.blob, r.data_offset + 0xBAu, icon_id);
             CatalogEntry e{};
             e.category = Category::Weapons;
             e.raw_id = rid;
+            e.icon_id = icon_id;
             e.max_stack = 1;
             e.max_upgrade = max_lvl;
+            if (name_en.find("Uncanny") != std::string::npos) {
+                e.badge = "U";
+            } else if (name_en.find("Lost") != std::string::npos) {
+                e.badge = "L";
+            }
             e.name_en = std::move(name_en);
             e.name_ru = CleanName(ru_weaps, rid);
+            e.desc_en = first_line(CleanName(en_weaps_desc, rid));
+            e.desc_ru = first_line(CleanName(ru_weaps_desc, rid));
             push_entry(std::move(e));
         }
     }
@@ -679,12 +721,17 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
             if (name_en.empty()) {
                 continue;
             }
+            u16 icon_id = 0;
+            (void)ReadBytesAt(parsed.blob, r.data_offset + 0xA2u, icon_id);
             CatalogEntry e{};
             e.category = Category::Armor;
             e.raw_id = rid;
+            e.icon_id = icon_id;
             e.max_stack = 1;
             e.name_en = std::move(name_en);
             e.name_ru = CleanName(ru_armor, rid);
+            e.desc_en = first_line(CleanName(en_armor_desc, rid));
+            e.desc_ru = first_line(CleanName(ru_armor_desc, rid));
             push_entry(std::move(e));
         }
     }
@@ -728,12 +775,17 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
                 continue;
             }
 
+            u16 icon_id = 0;
+            (void)ReadBytesAt(parsed.blob, r.data_offset + 0x2Cu, icon_id);
             CatalogEntry e{};
             e.category = cat;
             e.raw_id = rid;
+            e.icon_id = icon_id;
             e.max_stack = std::clamp<u16>(max_num == 0 ? 1 : max_num, 1, 99);
             e.name_en = std::move(name_en);
             e.name_ru = CleanName(ru_goods, rid);
+            e.desc_en = first_line(CleanName(en_goods_desc, rid));
+            e.desc_ru = first_line(CleanName(ru_goods_desc, rid));
             push_entry(std::move(e));
         }
     }
@@ -772,6 +824,7 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
 
         struct RuneCandidate {
             u32 gen_id = 0;
+            u16 icon_id = 0;
             bool is_oath = false;
             std::string name_en;
             std::string name_ru;
@@ -808,6 +861,8 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
                 continue;
             }
             const bool is_oath = (flags_word & 0x80000000u) != 0u;
+            const u16 raw_ico = static_cast<u16>(flags_word & 0xFFFFu);
+            const u16 eff_ico = static_cast<u16>(raw_ico + (is_oath ? 200u : 0u));
             const u32 fmg_id = (is_oath ? 12000000u : 11000000u) + static_cast<u32>(name_offset);
 
             std::string name_en = CleanName(en_gems, fmg_id);
@@ -819,6 +874,7 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
             if (cur == runes_by_effect.end() || gen_id > cur->second.gen_id) {
                 runes_by_effect[eff_id] = RuneCandidate{
                     gen_id,
+                    eff_ico,
                     is_oath,
                     std::move(name_en),
                     CleanName(ru_gems, fmg_id),
@@ -833,8 +889,10 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
             CatalogEntry e{};
             e.category = Category::Runes;
             e.raw_id = rc.gen_id;
+            e.icon_id = rc.icon_id;
             e.max_stack = 1;
             e.is_oath_rune = rc.is_oath;
+            e.badge = rc.is_oath ? "Oath" : extract_rune_badge(rc.desc_en);
             e.name_en = std::move(rc.name_en);
             e.name_ru = std::move(rc.name_ru);
             e.desc_en = std::move(rc.desc_en);
@@ -843,12 +901,25 @@ std::vector<CatalogEntry> BuildCatalogFromBuffers(
         }
     }
 
-    // Sort cleanly inside each category: Oath runes first in Runes, then alphabetical EN + raw_id.
+    // Sort cleanly inside each category:
+    //   - Weapons: normal base weapons first, then Uncanny/Lost variants (alphabetical EN).
+    //   - Armor: grouped by icon_id so 4-piece Hunter sets appear side-by-side in the Matrix Grid.
+    //   - Runes: 6 Oath runes first, then alphabetical EN + badge/raw_id.
     std::sort(catalog.begin(), catalog.end(), [](const CatalogEntry& a, const CatalogEntry& b) {
         if (a.category != b.category) {
             return static_cast<u8>(a.category) < static_cast<u8>(b.category);
         }
-        if (a.is_oath_rune != b.is_oath_rune) {
+        if (a.category == Category::Weapons) {
+            const int av = a.badge.empty() ? 0 : (a.badge == "U" ? 1 : 2);
+            const int bv = b.badge.empty() ? 0 : (b.badge == "U" ? 1 : 2);
+            if (av != bv) {
+                return av < bv;
+            }
+        } else if (a.category == Category::Armor) {
+            if (a.icon_id != b.icon_id) {
+                return a.icon_id < b.icon_id;
+            }
+        } else if (a.is_oath_rune != b.is_oath_rune) {
             return a.is_oath_rune > b.is_oath_rune;
         }
         if (a.name_en != b.name_en) {

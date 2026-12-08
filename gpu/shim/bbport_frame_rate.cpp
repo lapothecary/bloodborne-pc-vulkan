@@ -21,6 +21,8 @@
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code.h"
 #include "bbport_item_spawner.h"
+#include "bbport_respec.h"
+#include "bbport_cheats.h"
 #include "bbport_sections.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -796,6 +798,12 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     MaybePrintClothTrace(dt);
     if (BbItemSpawner::HasPending()) {
         BbItemSpawner::TickOnGameThread();
+    }
+    if (BbRespec::NeedsTick()) {
+        BbRespec::TickOnGameThread();
+    }
+    if (BbCheats::NeedsTick()) {
+        BbCheats::TickOnGameThread();
     }
 }
 

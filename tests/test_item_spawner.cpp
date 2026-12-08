@@ -3,9 +3,12 @@
 #include "bbport_game_art.h"
 #include "bbport_gem_studio.h"
 #include "bbport_item_spawner.h"
+#include "bbport_respec.h"
+#include "bbport_cheats.h"
 
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -76,6 +79,17 @@ void TestRealGameAssetsIfPresent() {
 
     for (const auto& e : catalog) {
         counts[static_cast<std::size_t>(e.category)]++;
+        // Every single item in the catalog must carry a verified non-zero GameParam iconId!
+        assert(e.icon_id > 0u);
+        if (e.category == BbItemSpawner::Category::Weapons) {
+            assert(e.icon_id >= 1000u && e.icon_id < 1072u);
+        } else if (e.category == BbItemSpawner::Category::Armor) {
+            assert(e.icon_id >= 2000u && e.icon_id < 2288u);
+        } else if (e.category == BbItemSpawner::Category::Runes) {
+            assert(e.icon_id >= 1144u && e.icon_id < 1288u);
+        } else {
+            assert(e.icon_id < 432u);
+        }
         if (e.is_oath_rune) {
             oath_runes++;
         }
@@ -250,13 +264,131 @@ void TestRealGameAssetsIfPresent() {
 
     std::printf("GemStudio: %zu legal effects, 11/11 S-tier presets + 15/15 anti-exploit checks PASS\n",
                 gem_db.all_effects.size());
+
+    // Verify BbRespec dynamic Origin catalog & exact math against real CUSA03173 GameParam + FMGs.
+    const auto respec_cat = BbRespec::BuildCatalogFromBuffers(gp, en_menu, ru_menu);
+    assert(respec_cat.loaded);
+    assert(respec_cat.origins.size() == BbRespec::kOriginCount);
+    assert(respec_cat.origins[0].name_en == "Milquetoast");
+    assert(respec_cat.origins[0].name_ru == "Робкий");
+    assert(respec_cat.origins[0].base_level == 10);
+    assert((respec_cat.origins[0].base_stats == std::array<std::int32_t, 6>{11, 10, 12, 10, 9, 8}));
+    assert(respec_cat.origins[8].name_en == "Waste of Skin");
+    assert(respec_cat.origins[8].name_ru == "Ничтожество");
+    assert(respec_cat.origins[8].base_level == 4);
+    assert((respec_cat.origins[8].base_stats == std::array<std::int32_t, 6>{10, 9, 10, 9, 7, 9}));
+    for (const auto& org : respec_cat.origins) {
+        std::int32_t sum = 0;
+        for (std::int32_t s : org.base_stats) {
+            sum += s;
+        }
+        assert(sum - 50 == org.base_level);
+        assert(!org.name_en.empty());
+        assert(!org.name_ru.empty());
+    }
+
+    // Exact Bloodborne HP / Stamina / Level-up cost curves:
+    assert(BbRespec::ComputeBaseMaxHp(30, respec_cat.hp_graph) == 1100);
+    assert(BbRespec::ComputeBaseMaxHp(50, respec_cat.hp_graph) == 1500);
+    assert(BbRespec::ComputeBaseMaxHp(99, respec_cat.hp_graph) == 1900);
+    assert(BbRespec::ComputeBaseMaxStamina(40) == 160);
+    assert(BbRespec::ComputeBaseMaxStamina(99) == 170);
+    assert(BbRespec::CostToLevelUp(4, respec_cat.level_cost) == 724);
+    assert(BbRespec::CostToLevelUp(120, respec_cat.level_cost) == 92115);
+    assert(BbRespec::EchoDeltaBetweenLevels(120, 10, respec_cat.level_cost) ==
+           -BbRespec::EchoDeltaBetweenLevels(10, 120, respec_cat.level_cost));
+    assert(BbRespec::EchoDeltaBetweenLevels(120, 10, respec_cat.level_cost) > 3'000'000);
+
+    // Validation for Respec plans (FreeEdit sandbox vs HonestEchoes economy):
+    // (a) Stat below new Origin's base is always rejected.
+    const auto bad_below_min = BbRespec::EvaluatePlan(
+        respec_cat, BbRespec::Mode::FreeEdit, 120, 0, 5, {50, 20, 10, 50, 20, 20}); // Military Vet STR min=14
+    assert(!bad_below_min.valid);
+    // (b) FreeEdit allows unrestricted BL 544 (all 99) or BL 4 Origin switch with 0 Echoes cost.
+    const auto ok_all99 = BbRespec::EvaluatePlan(
+        respec_cat, BbRespec::Mode::FreeEdit, 4, 0, 7, {99, 99, 99, 99, 99, 99});
+    assert(ok_all99.valid && ok_all99.new_level == 544 && ok_all99.echo_delta == 0);
+    // (c) HonestEchoes allows same-BL Origin switch at 0 Echoes cost, exact refund on drop, blocks unpaid raise, allows paid raise.
+    const auto ok_switch = BbRespec::EvaluatePlan(
+        respec_cat, BbRespec::Mode::HonestEchoes, 120, 0, 7, {50, 20, 20, 15, 5, 60}); // sum=170 => BL 120
+    assert(ok_switch.valid && ok_switch.new_level == 120 && ok_switch.echo_delta == 0);
+    const auto ok_refund = BbRespec::EvaluatePlan(
+        respec_cat, BbRespec::Mode::HonestEchoes, 120, 0, 0, respec_cat.origins[0].base_stats);
+    assert(ok_refund.valid && ok_refund.new_level == 10 &&
+           ok_refund.echo_delta == BbRespec::EchoDeltaBetweenLevels(120, 10, respec_cat.level_cost));
+    const auto bad_poor = BbRespec::EvaluatePlan(
+        respec_cat, BbRespec::Mode::HonestEchoes, 10, 100, 0, {12, 10, 12, 10, 9, 8});
+    assert(!bad_poor.valid);
+    const auto ok_paid = BbRespec::EvaluatePlan(
+        respec_cat, BbRespec::Mode::HonestEchoes, 10, 1000, 0, {12, 10, 12, 10, 9, 8});
+    assert(ok_paid.valid && ok_paid.new_level == 11 &&
+           ok_paid.echo_delta == -BbRespec::CostToLevelUp(10, respec_cat.level_cost));
+
+    std::printf("Respec: 9/9 Origins, exact HP/Stamina/Echoes curves, and anti-exploit checks PASS\n");
+}
+
+void TestCheatsPureSafety() {
+    BbCheats::ToggleState t{};
+    assert(!t.AnyActive());
+    assert(BbCheats::ComputeDesiredChrFlags(t) == 0u);
+    t.god_mode = true;
+    t.no_damage = true;
+    t.inf_stamina = true;
+    t.inf_consumables = true;
+    assert(t.AnyActive());
+    const auto mask = BbCheats::ComputeDesiredChrFlags(t);
+    assert((mask & BbCheats::Vma::ChrFlagNoDead) != 0u);
+    assert((mask & BbCheats::Vma::ChrFlagNoDamage) != 0u);
+    assert((mask & BbCheats::Vma::ChrFlagNoHit) == 0u);
+    assert((mask & BbCheats::Vma::ChrFlagNoStamina) != 0u);
+    assert((mask & BbCheats::Vma::ChrFlagNoGoodsConsume) != 0u);
+
+    // Friendly NPCs (6), Host (19), Co-op Guest (20), Invader (21) must NEVER be targeted by Kill Nearby.
+    assert(!BbCheats::IsHostileEnemyTeam(6));
+    assert(!BbCheats::IsHostileEnemyTeam(19));
+    assert(!BbCheats::IsHostileEnemyTeam(20));
+    assert(!BbCheats::IsHostileEnemyTeam(21));
+    assert(BbCheats::IsHostileEnemyTeam(23));
+    assert(BbCheats::IsHostileEnemyTeam(24));
+    assert(BbCheats::IsHostileEnemyTeam(25));
+
+    // Flight & NoMapHit toggles + ChrFlagNoMove + 3D camera-directed velocity math (Normal / Fast / Slow).
+    BbCheats::ToggleState ft{};
+    ft.no_map_hit = true;
+    assert(ft.AnyActive());
+    assert((BbCheats::ComputeDesiredChrFlags(ft) & BbCheats::Vma::ChrFlagNoMove) == 0u);
+    ft.fly = true;
+    assert((BbCheats::ComputeDesiredChrFlags(ft) & BbCheats::Vma::ChrFlagNoMove) != 0u);
+
+    const float fwd_up45[3] = {0.0f, 0.70710678f, 0.70710678f};
+    const float right_x[3]  = {1.0f, 0.0f, 0.0f};
+    float d[3]{};
+    // Normal forward along 45-degree pitch camera for 0.5s -> 4.0m total along fwd_up45
+    BbCheats::ComputeFlightDelta(fwd_up45, right_x, 1.0f, 0.0f, 0.0f, false, false, 0.5f, d);
+    assert(std::fabs(d[0]) < 1e-4f);
+    assert(std::fabs(d[1] - 4.0f * 0.70710678f) < 1e-3f);
+    assert(std::fabs(d[2] - 4.0f * 0.70710678f) < 1e-3f);
+    // Fast (Shift, 24 m/s) strafe right for 0.25s -> +6.0m on X
+    BbCheats::ComputeFlightDelta(fwd_up45, right_x, 0.0f, 1.0f, 0.0f, true, false, 0.25f, d);
+    assert(std::fabs(d[0] - 6.0f) < 1e-3f && std::fabs(d[1]) < 1e-4f && std::fabs(d[2]) < 1e-4f);
+    // Slow (Alt/Walk, 2.4 m/s) vertical up for 0.5s -> +1.2m on Y
+    BbCheats::ComputeFlightDelta(fwd_up45, right_x, 0.0f, 0.0f, 1.0f, false, true, 0.5f, d);
+    assert(std::fabs(d[0]) < 1e-4f && std::fabs(d[1] - 1.2f) < 1e-3f && std::fabs(d[2]) < 1e-4f);
+    // Diagonal input normalized (magnitude == 8.0 * 1.0 == 8.0m, not 8*sqrt(2))
+    const float fwd_z[3] = {0.0f, 0.0f, 1.0f};
+    BbCheats::ComputeFlightDelta(fwd_z, right_x, 1.0f, 1.0f, 0.0f, false, false, 1.0f, d);
+    const float diag_len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    assert(std::fabs(diag_len - 8.0f) < 1e-3f);
+
+    std::printf("Cheats: ChrDataModule bitmask, Flight 3D math, & friendly-NPC protection checks PASS\n");
 }
 
 } // namespace
 
 int main() {
     TestUtf8FoldingAndSearch();
+    TestCheatsPureSafety();
     TestRealGameAssetsIfPresent();
-    std::printf("PASS: BbItemSpawner UTF-8 search and verified catalog builder\n");
+    std::printf("PASS: BbItemSpawner, BbGemStudio, BbRespec, and BbCheats checks\n");
     return 0;
 }

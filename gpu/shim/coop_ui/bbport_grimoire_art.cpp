@@ -17,8 +17,9 @@ namespace {
 enum class AlphaMode : uint8_t {
     Opaque,
     LumaAlpha,
-    LumaBookLeft,   // Un-premultiplied luminance-alpha + smooth right-edge feather (64 px)
-    LumaRimBridge,  // Un-premultiplied luminance-alpha + smooth left/right end feather (28 px)
+    LumaBookLeft,         // Un-premultiplied luminance-alpha + smooth right-edge feather (64 px)
+    LumaRimBridge,        // Un-premultiplied luminance-alpha + smooth left/right end feather (28 px)
+    FeatheredRowSelected, // Keeps inner gold frame opaque; feathers outer 5px dark halo by luma
 };
 
 struct PieceSource {
@@ -43,7 +44,7 @@ constexpr PieceSource kSources[int(Piece::Count)] = {
     {"MENU_Common_00001", {626, 1230, 760, 1364}, AlphaMode::Opaque, 1.0f},
     {"MENU_Common_00001", {482, 1525, 955, 1615}, AlphaMode::LumaAlpha, 1.15f},
     // Ornaments, Glows & Parchment
-    {"MENU_Common_00003", {12, 14, 368, 46}, AlphaMode::LumaAlpha, 1.25f},
+    {"MENU_Common_00003", {12, 5, 367, 45}, AlphaMode::LumaAlpha, 1.25f},
     {"MENU_Common_00003", {304, 314, 404, 412}, AlphaMode::LumaAlpha, 1.15f},
     {"MENU_Common_00092", {8, 690, 130, 814}, AlphaMode::LumaAlpha, 1.25f},
     {"MENU_Common_00005", {0, 0, 588, 676}, AlphaMode::Opaque, 1.0f},
@@ -78,9 +79,45 @@ constexpr PieceSource kSources[int(Piece::Count)] = {
     {"MENU_Common_00091", {608, 60, 632, 84}, AlphaMode::LumaAlpha, 1.50f},  // Clean Metallic Ring (24x24)
     {"MENU_Common_00003", {30, 59, 448, 106}, AlphaMode::LumaAlpha, 1.30f},  // Gothic Filigree Arch (Compass)
     {"MENU_Common_00003", {198, 111, 209, 132}, AlphaMode::Opaque, 1.0f},    // Native HUD Chevron Arrow (11x21)
+    // God Menu Native (Grimoire) extended assets (pixel-verified from common.tpf.dcx)
+    {"MENU_Common_00001", {1156, 1228, 1958, 1326}, AlphaMode::FeatheredRowSelected, 1.0f},
+    {"MENU_Common_00001", {1564, 1549, 1872, 1559}, AlphaMode::Opaque, 1.0f},
+    {"MENU_Common_00003", {38, 59, 441, 106}, AlphaMode::LumaAlpha, 1.25f},
+    {"MENU_Common_00100", {640, 0, 720, 80}, AlphaMode::Opaque, 1.0f},       // [8,0] Chalice
+    {"MENU_Common_00100", {560, 160, 640, 240}, AlphaMode::Opaque, 1.0f},    // [7,2] Storage Chest
+    {"MENU_Common_00100", {480, 0, 560, 80}, AlphaMode::Opaque, 1.0f},       // [6,0] Blood Gem Emblem
+    {"MENU_Common_00100", {800, 160, 880, 240}, AlphaMode::Opaque, 1.0f},    // [10,2] Hunter Silhouette
+    {"MENU_Icon_00001",   {720, 320, 800, 400}, AlphaMode::Opaque, 1.0f},    // [9,4] Cursed Crimson Orb
+    {"MENU_Icon_00003",   {0, 240, 80, 320}, AlphaMode::Opaque, 1.0f},       // [0,3] 3D Radial Gem
+    {"MENU_Icon_00003",   {80, 240, 160, 320}, AlphaMode::Opaque, 1.0f},     // [1,3] 3D Triangle Gem
+    {"MENU_Icon_00003",   {160, 240, 240, 320}, AlphaMode::Opaque, 1.0f},    // [2,3] 3D Waning Gem
+    {"MENU_Icon_00003",   {240, 240, 320, 320}, AlphaMode::Opaque, 1.0f},    // [3,3] 3D Circular Gem
+    {"MENU_Icon_00003",   {400, 240, 480, 320}, AlphaMode::Opaque, 1.0f},    // [5,3] 3D Droplet Gem
+    {"MENU_Icon_06001",   {0, 0, 32, 32}, AlphaMode::Opaque, 1.0f},          // [0,0] Blood Level
+    {"MENU_Icon_06001",   {32, 0, 64, 32}, AlphaMode::Opaque, 1.0f},         // [1,0] Blood Echoes
+    {"MENU_Icon_06001",   {64, 0, 96, 32}, AlphaMode::Opaque, 1.0f},         // [2,0] Vitality (Red Heart)
+    {"MENU_Icon_06001",   {96, 0, 128, 32}, AlphaMode::Opaque, 1.0f},        // [3,0] Endurance (Green Drop)
+    {"MENU_Icon_06001",   {128, 0, 160, 32}, AlphaMode::Opaque, 1.0f},       // [4,0] Strength (Flexed Arm)
+    {"MENU_Icon_06001",   {160, 0, 192, 32}, AlphaMode::Opaque, 1.0f},       // [5,0] Skill (Open Hand)
+    {"MENU_Icon_06001",   {192, 0, 224, 32}, AlphaMode::Opaque, 1.0f},       // [6,0] Bloodtinge (Blood Burst)
+    {"MENU_Icon_06001",   {224, 0, 256, 32}, AlphaMode::Opaque, 1.0f},       // [7,0] Arcane (5-Point Star)
+    {"MENU_Icon_06001",   {256, 0, 288, 32}, AlphaMode::Opaque, 1.0f},       // [8,0] Max HP
+    {"MENU_Icon_06001",   {288, 0, 320, 32}, AlphaMode::Opaque, 1.0f},       // [9,0] Max Stamina
+    {"MENU_Icon_06001",   {352, 32, 384, 64}, AlphaMode::Opaque, 1.0f},      // [11,1] Insight Blue Eye
+};
+
+constexpr const char* kItemSheetNames[7] = {
+    "MENU_Icon_00001", // 0: Goods 0..143
+    "MENU_Icon_00002", // 1: Goods / Chalices 144..287
+    "MENU_Icon_00003", // 2: Goods / Gems 288..431
+    "MENU_Icon_01001", // 3: Weapons 1000..1071 (1024x512)
+    "MENU_Icon_02001", // 4: Armor 2000..2143
+    "MENU_Icon_02002", // 5: Armor 2144..2287
+    "MENU_Icon_04002", // 6: Caryll & Oath Runes 1144..1287
 };
 
 std::array<ImTextureData*, int(Piece::Count)> g_tex{};
+std::array<ImTextureData*, 7> g_item_sheets{};
 bool g_loaded = false;
 bool g_ready = false;
 float g_master_alpha = 1.0f;
@@ -94,6 +131,22 @@ ImU32 ApplyAlpha(ImU32 tint, float alpha) {
 void ApplyLumaAlpha(BbGameArt::Image& img, AlphaMode mode, float boost) {
     const int w = img.width;
     const int h = img.height;
+    if (mode == AlphaMode::FeatheredRowSelected) {
+        constexpr int kHalo = 5;
+        for (int y = 0; y < h; ++y) {
+            uint8_t* row = img.rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+            for (int x = 0; x < w; ++x) {
+                if (x >= kHalo && x < w - kHalo && y >= kHalo && y < h - kHalo) {
+                    continue;
+                }
+                uint8_t* px = row + static_cast<size_t>(x) * 4;
+                const uint8_t m = std::max({px[0], px[1], px[2]});
+                const float a = std::clamp((float(m) - 10.0f) * 3.2f, 0.0f, 210.0f);
+                px[3] = static_cast<uint8_t>(a);
+            }
+        }
+        return;
+    }
     for (int y = 0; y < h; ++y) {
         uint8_t* row = img.rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
         for (int x = 0; x < w; ++x) {
@@ -205,9 +258,22 @@ void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
         g_tex[i] = td;
         ++count;
     }
+    int sheets_ok = 0;
+    for (int s = 0; s < 7; ++s) {
+        auto img = common_tpf.Piece(kItemSheetNames[s]);
+        if (!img || img->width <= 0 || img->height <= 0) {
+            continue;
+        }
+        ImTextureData* td = IM_NEW(ImTextureData)();
+        td->Create(ImTextureFormat_RGBA32, img->width, img->height);
+        std::memcpy(td->GetPixels(), img->rgba.data(), img->rgba.size());
+        ImGui::RegisterUserTexture(td);
+        g_item_sheets[s] = td;
+        ++sheets_ok;
+    }
     g_ready = g_tex[int(Piece::BookHalf)] != nullptr && g_tex[int(Piece::RowSelected)] != nullptr;
-    std::printf("[GrimoireUI] Decoded %d/%d authentic Bloodborne UI textures from common.tpf.dcx\n",
-                count, int(Piece::Count));
+    std::printf("[GrimoireUI] Decoded %d/%d UI pieces + %d/7 item icon atlases from common.tpf.dcx\n",
+                count, int(Piece::Count), sheets_ok);
 }
 
 bool IsReady() {
@@ -384,6 +450,14 @@ void DrawOpenGrimoireCanvas(ImDrawList* draw, const GrimoireLayout& l, bool over
                   ImVec2(bp0.x + bridge_inset, bp1.y - rim_h),
                   ImVec2(bp1.x - bridge_inset, bp1.y), 0.94f);
     }
+
+    // 6. Authentic top-right glowing white Hunter's Mark watermark on the open grimoire.
+    if (Has(Piece::HunterMarkWhite)) {
+        const float mw = l.S(42.0f);
+        const float mh = l.S(66.0f);
+        const ImVec2 mp0(bp1.x - l.S(120.0f), bp0.y + l.S(26.0f));
+        DrawPiece(draw, Piece::HunterMarkWhite, mp0, ImVec2(mp0.x + mw, mp0.y + mh), 0.86f);
+    }
 }
 
 void DrawTitleUnderline(ImDrawList* draw, float x0, float x1, float y, float scale, float alpha) {
@@ -422,9 +496,9 @@ void DrawDivider(ImDrawList* draw, float x0, float x1, float y, float height, fl
     const float avail_w = x1 - x0;
     if (avail_w <= 2.0f) return;
     if (Has(Piece::DividerOrn)) {
-        // Preserve DividerOrn's exact native 356x32 (11.125:1) aspect ratio so the gothic scroll
+        // Preserve DividerOrn's exact native 355x40 aspect ratio so the gothic scroll
         // never stretches horizontally across wide columns.
-        constexpr float kNativeAspect = 356.0f / 32.0f;
+        constexpr float kNativeAspect = 355.0f / 40.0f;
         const float orn_w = std::min(avail_w, height * kNativeAspect);
         const float orn_h = orn_w / kNativeAspect;
         const float mid_x = (x0 + x1) * 0.5f;
@@ -435,6 +509,197 @@ void DrawDivider(ImDrawList* draw, float x0, float x1, float y, float height, fl
         const float mid_y = y + height * 0.5f;
         draw->AddLine(ImVec2(x0, mid_y), ImVec2(x1, mid_y), ColGold(0.35f * alpha), 1.0f);
     }
+}
+
+void DrawOrnateDivider(ImDrawList* draw, float x0, float x1, float cy, float scale, bool crown,
+                       float alpha) {
+    const float avail_w = x1 - x0;
+    if (avail_w <= 8.0f) {
+        return;
+    }
+    const Piece piece = crown ? Piece::CrownBar : Piece::DividerOrn;
+    if (!Has(piece)) {
+        draw->AddLine(ImVec2(x0, cy), ImVec2(x1, cy), ColGold(0.35f * alpha), std::max(1.0f, scale));
+        return;
+    }
+    const ImVec2 native = SizeOf(piece);
+    const float uni_scale = std::min(scale * 0.85f, (avail_w * 0.92f) / std::max(native.x, 1.0f));
+    const float ow = native.x * uni_scale;
+    const float oh = native.y * uni_scale;
+    const float cx = (x0 + x1) * 0.5f;
+    const float ox0 = cx - ow * 0.5f;
+    const float oy0 = cy - oh * 0.5f;
+    DrawPiece(draw, piece, ImVec2(ox0, oy0), ImVec2(ox0 + ow, oy0 + oh), alpha);
+
+    // Connect 1px silver wings strictly along the measured rail height (Crown=25/47, Divider=24/40).
+    const float rail_y = std::floor(oy0 + oh * (crown ? 0.532f : 0.600f)) + 0.5f;
+    const ImU32 line_col = ColRgba(154, 150, 142, int(165.0f * alpha));
+    const ImU32 fin_col = ColRgba(184, 178, 166, int(195.0f * alpha));
+    const float rx = 4.0f * scale;
+    const float ry = 3.0f * scale;
+    if (ox0 > x0 + 10.0f * scale) {
+        draw->AddLine(ImVec2(x0 + 6.0f * scale, rail_y), ImVec2(ox0 + 6.0f * scale, rail_y),
+                      line_col, std::max(1.0f, scale));
+        const float fx = x0 + 6.0f * scale;
+        draw->AddQuadFilled(ImVec2(fx - rx, rail_y), ImVec2(fx, rail_y - ry),
+                            ImVec2(fx + rx, rail_y), ImVec2(fx, rail_y + ry), fin_col);
+    }
+    if (ox0 + ow < x1 - 10.0f * scale) {
+        draw->AddLine(ImVec2(ox0 + ow - 6.0f * scale, rail_y), ImVec2(x1 - 6.0f * scale, rail_y),
+                      line_col, std::max(1.0f, scale));
+        const float fx = x1 - 6.0f * scale;
+        draw->AddQuadFilled(ImVec2(fx - rx, rail_y), ImVec2(fx, rail_y - ry),
+                            ImVec2(fx + rx, rail_y), ImVec2(fx, rail_y + ry), fin_col);
+    }
+}
+
+void DrawRowSelectedAligned(ImDrawList* draw, ImVec2 p0, ImVec2 p1, float scale, bool flare,
+                            bool crimson_flare, float alpha) {
+    const float halo = 5.0f * scale;
+    const ImVec2 hp0(p0.x - halo, p0.y - halo);
+    const ImVec2 hp1(p1.x + halo, p1.y + halo);
+    if (Has(Piece::RowSelectedFeathered)) {
+        DrawNineSlice(draw, Piece::RowSelectedFeathered, hp0, hp1, 16.0f, 14.0f * scale, alpha);
+    } else if (Has(Piece::RowSelected)) {
+        DrawNineSlice(draw, Piece::RowSelected, hp0, hp1, 16.0f, 14.0f * scale, alpha);
+    } else {
+        draw->AddRectFilled(p0, p1, ColRgba(26, 34, 52, int(225.0f * alpha)));
+        draw->AddRect(p0, p1, ColGold(0.95f * alpha), 0.0f, 0, std::max(1.5f, 1.8f * scale));
+    }
+    if (flare && Has(Piece::GoldFlare)) {
+        const float pad = 14.0f * scale;
+        const float fh = 22.0f * scale;
+        DrawPiece(draw, Piece::GoldFlare,
+                  ImVec2(p0.x - pad, p1.y - fh * 0.45f),
+                  ImVec2(p1.x + pad, p1.y + fh * 0.55f),
+                  0.88f * alpha,
+                  crimson_flare ? IM_COL32(255, 110, 110, 255) : IM_COL32_WHITE);
+    }
+}
+
+void DrawInsetPill(ImDrawList* draw, ImVec2 p0, ImVec2 p1, const char* label, bool highlighted,
+                   ImFont* font, float font_px, float scale, ImU32 text_col, bool dropdown) {
+    const ImU32 fill = highlighted ? ColRgba(24, 30, 44, 152) : ColRgba(16, 18, 22, 152);
+    const ImU32 rim = highlighted ? ColRgba(232, 212, 154, 180) : ColRgba(116, 110, 98, 132);
+    draw->AddRectFilled(p0, p1, fill);
+    draw->AddRect(p0, p1, rim, 0.0f, 0, std::max(1.0f, scale));
+
+    const ImU32 tcol = text_col != 0 ? text_col : (highlighted ? ColBright(1.0f) : ColPlain(0.95f));
+    const float h = p1.y - p0.y;
+    const float fr = FontRatio(scale);
+    ImGui::PushFont(font, font_px * fr);
+    if (dropdown) {
+        const float max_w = std::max(16.0f, (p1.x - p0.x) - 34.0f * scale);
+        const std::string fitted = FitText(label ? label : "", max_w);
+        const ImVec2 ts = ImGui::CalcTextSize(fitted.c_str());
+        draw->AddText(ImVec2(p0.x + 11.0f * scale, p0.y + (h - ts.y) * 0.5f), tcol, fitted.c_str());
+        const float cx = p1.x - 15.0f * scale;
+        const float cy = p0.y + h * 0.5f;
+        const float cw = 4.5f * scale;
+        const float ch = 3.5f * scale;
+        draw->AddTriangleFilled(ImVec2(cx - cw, cy - ch), ImVec2(cx + cw, cy - ch),
+                                ImVec2(cx, cy + ch), highlighted ? ColBright(0.95f) : ColGold(0.88f));
+    } else if (label && label[0] != '\0') {
+        const float max_w = std::max(12.0f, (p1.x - p0.x) - 8.0f * scale);
+        const std::string fitted = FitText(label, max_w);
+        const ImVec2 ts = ImGui::CalcTextSize(fitted.c_str());
+        draw->AddText(ImVec2(p0.x + (p1.x - p0.x - ts.x) * 0.5f, p0.y + (h - ts.y) * 0.5f), tcol,
+                      fitted.c_str());
+    }
+    ImGui::PopFont();
+}
+
+void DrawMetallicSlider(ImDrawList* draw, ImVec2 p0, float width, float frac, float scale) {
+    const float h = 10.0f * scale;
+    const float clamped = std::clamp(frac, 0.0f, 1.0f);
+    const ImVec2 p1(p0.x + width, p0.y + h);
+    draw->AddRectFilled(p0, p1, ColRgba(10, 11, 14, 212));
+    draw->AddRect(p0, p1, ColRgba(92, 86, 74, 180), 0.0f, 0, std::max(1.0f, scale));
+    const float inner_w = std::max(1.0f, width - 2.0f * scale);
+    const float fw = inner_w * clamped;
+    const ImVec2 fp0(p0.x + scale, p0.y + scale);
+    const ImVec2 fp1(fp0.x + fw, p1.y - scale);
+    if (fw >= 1.0f) {
+        if (Has(Piece::SliderBar)) {
+            // Crop UV horizontally to [0, clamped] instead of stretching [0, 1], keeping the
+            // engraved metallic bar stationary and unstretched as the diamond slides.
+            draw->AddImage(g_tex[int(Piece::SliderBar)]->GetTexRef(), fp0, fp1, ImVec2(0.0f, 0.0f),
+                           ImVec2(clamped, 1.0f), ApplyAlpha(IM_COL32_WHITE, 0.96f));
+        } else {
+            draw->AddRectFilled(fp0, fp1, ColGold(0.75f));
+        }
+    }
+    const float kx = fp0.x + fw;
+    const float ky = p0.y + h * 0.5f;
+    const float kw = 5.0f * scale;
+    const float kh = 6.0f * scale;
+    draw->AddQuadFilled(ImVec2(kx, ky - kh), ImVec2(kx + kw, ky), ImVec2(kx, ky + kh),
+                        ImVec2(kx - kw, ky), ColRgba(242, 224, 174, 255));
+    draw->AddQuad(ImVec2(kx, ky - kh), ImVec2(kx + kw, ky), ImVec2(kx, ky + kh),
+                  ImVec2(kx - kw, ky), ColRgba(60, 48, 28, 255), std::max(1.0f, scale));
+}
+
+bool GetItemIconUv(std::uint16_t icon_id, bool is_rune, ImTextureRef& tex_out, ImVec2& uv0_out,
+                   ImVec2& uv1_out) {
+    int sheet = -1;
+    int idx = -1;
+    if (is_rune) {
+        if (icon_id >= 1144u && icon_id < 1288u) {
+            sheet = 6;
+            idx = int(icon_id) - 1144;
+        }
+    } else if (icon_id < 144u) {
+        sheet = 0;
+        idx = int(icon_id);
+    } else if (icon_id < 288u) {
+        sheet = 1;
+        idx = int(icon_id) - 144;
+    } else if (icon_id < 432u) {
+        sheet = 2;
+        idx = int(icon_id) - 288;
+    } else if (icon_id >= 1000u && icon_id < 1072u) {
+        sheet = 3;
+        idx = int(icon_id) - 1000;
+    } else if (icon_id >= 2000u && icon_id < 2144u) {
+        sheet = 4;
+        idx = int(icon_id) - 2000;
+    } else if (icon_id >= 2144u && icon_id < 2288u) {
+        sheet = 5;
+        idx = int(icon_id) - 2144;
+    }
+    if (sheet < 0 || idx < 0 || !g_item_sheets[sheet]) {
+        return false;
+    }
+    ImTextureData* td = g_item_sheets[sheet];
+    const float tw = float(td->Width);
+    const float th = float(td->Height);
+    if (tw <= 0.0f || th <= 0.0f) {
+        return false;
+    }
+    const int col = idx % 12;
+    const int row = idx / 12;
+    const float x0 = float(col * 80) + 0.5f;
+    const float y0 = float(row * 80) + 0.5f;
+    const float x1 = float((col + 1) * 80) - 0.5f;
+    const float y1 = float((row + 1) * 80) - 0.5f;
+    if (x1 > tw || y1 > th) {
+        return false;
+    }
+    tex_out = td->GetTexRef();
+    uv0_out = ImVec2(x0 / tw, y0 / th);
+    uv1_out = ImVec2(x1 / tw, y1 / th);
+    return true;
+}
+
+bool DrawItemIcon(ImDrawList* draw, std::uint16_t icon_id, bool is_rune, ImVec2 p0, ImVec2 p1,
+                  float alpha) {
+    ImTextureRef tex{};
+    ImVec2 uv0{}, uv1{};
+    if (!GetItemIconUv(icon_id, is_rune, tex, uv0, uv1)) {
+        return false;
+    }
+    draw->AddImage(tex, p0, p1, uv0, uv1, ApplyAlpha(IM_COL32_WHITE, alpha));
+    return true;
 }
 
 void DrawMessengers(ImDrawList* draw, int count, float right_x, float top_y, float height, float alpha) {

@@ -222,6 +222,14 @@ int main() {
         BbSettings::Load();
         assert(s.control_type.load() == ct);
     }
+    assert(BbSettings::GetKeyBinding(BbSettings::KeyGodMenu) == "Insert");
+    BbSettings::SetKeyBinding(BbSettings::KeyGodMenu, "F1");
+    BbSettings::Save();
+    BbSettings::SetKeyBinding(BbSettings::KeyGodMenu, "Insert");
+    BbSettings::Load();
+    assert(BbSettings::GetKeyBinding(BbSettings::KeyGodMenu) == "F1");
+    BbSettings::SetKeyBinding(BbSettings::KeyGodMenu, "Insert");
+
     BbSettings::SetPadBinding(BbSettings::PadAttackR1, "y");
     BbSettings::SetPadBinding(BbSettings::PadPersonalEffects, "misc1");
     BbSettings::Save();
@@ -269,6 +277,46 @@ int main() {
     s.background_fps_limit = 30;
     BbSettings::Load();
     assert(s.background_fps_limit.load() == 0);
+
+    // God Menu visual theme (Native Grimoire default / Classic ImGui) round-trip.
+    assert(s.god_menu_theme.load() == BbSettings::GodMenuThemeNative);
+    s.god_menu_theme = BbSettings::GodMenuThemeClassic;
+    BbSettings::Save();
+    assert(Read(path).find("god_menu_theme=classic\n") != std::string::npos);
+    s.god_menu_theme = BbSettings::GodMenuThemeNative;
+    BbSettings::Load();
+    assert(s.god_menu_theme.load() == BbSettings::GodMenuThemeClassic);
+    s.god_menu_theme = BbSettings::GodMenuThemeNative;
+    BbSettings::Save();
+    assert(Read(path).find("god_menu_theme=native\n") != std::string::npos);
+
+    // Item Spawner view mode (Grid default / List) round-trip.
+    assert(s.spawner_view_mode.load() == BbSettings::SpawnerViewGrid);
+    s.spawner_view_mode = BbSettings::SpawnerViewList;
+    BbSettings::Save();
+    assert(Read(path).find("spawner_view_mode=list\n") != std::string::npos);
+    s.spawner_view_mode = BbSettings::SpawnerViewGrid;
+    BbSettings::Load();
+    assert(s.spawner_view_mode.load() == BbSettings::SpawnerViewList);
+    s.spawner_view_mode = BbSettings::SpawnerViewGrid;
+    BbSettings::Save();
+    assert(Read(path).find("spawner_view_mode=grid\n") != std::string::npos);
+
+    // Offline Cheats Fly hotkey persistence (default empty/None, bind F6, reload, clear).
+    assert(BbSettings::GetFlyHotkey().empty());
+    BbSettings::SetFlyHotkey("F6");
+    BbSettings::Save();
+    assert(Read(path).find("cheats.fly_hotkey=F6\n") != std::string::npos);
+    BbSettings::SetFlyHotkey("");
+    BbSettings::Load();
+    assert(BbSettings::GetFlyHotkey() == "F6");
+    BbSettings::SetFlyHotkey("None");
+    assert(BbSettings::GetFlyHotkey().empty());
+    BbSettings::Save();
+    assert(Read(path).find("cheats.fly_hotkey=None\n") != std::string::npos);
+    BbSettings::SetFlyHotkey("F7");
+    BbSettings::Load();
+    assert(BbSettings::GetFlyHotkey().empty());
 
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, and native CSOptionsData");

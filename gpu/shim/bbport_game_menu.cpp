@@ -275,6 +275,7 @@ const char* TranslateForCurrentGameLang(const char* en) {
         {"Debug", "Debug", "Depuración", "Debug", "Debug", "Debug", "Debug", "デバッグ", "디버그", "调试信息"},
         {"Additional Debug", "Debug détaillé", "Depuración detallada", "Erweitertes Debug", "Debug dettagliato", "Debug detalhado", "Szczegółowy debug", "詳細デバッグ", "상세 디버그", "详细调试信息"},
         {"Camera Follow Hotkey", "Raccourci suivi caméra", "Atajo seguimiento cámara", "Kamera-Folgemodus-Taste", "Tasto modalità telecamera", "Atalho modo de câmera", "Skrót trybu kamery", "カメラ追従切替キー", "카메라 추적 전환 키", "视角跟随切换热键"},
+        {"God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu", "God Menu"},
         {"Camera Follow Mode", "Suivi de la caméra", "Seguimiento de cámara", "Kamera-Folgemodus", "Inseguimento telecamera", "Seguimento da câmera", "Śledzenie kamery", "カメラ追従モード", "카메라 추적 모드", "视角跟随模式"},
         {"Loading Screen Tips Timer", "Minuteur d'astuces", "Temporizador de consejos", "Ladebildschirm-Tipps-Timer", "Timer consigli caricamento", "Timer de dicas na carga", "Timer wskazówek ładowania", "ロード画面ヒント表示時間", "로딩 화면 팁 타이머", "加载界面提示计时器"},
         {"Original (PS4)", "Original (PS4)", "Original (PS4)", "Original (PS4)", "Originale (PS4)", "Original (PS4)", "Oryginalny (PS4)", "オリジナル (PS4)", "오리지널 (PS4)", "原版惯性 (PS4)"},

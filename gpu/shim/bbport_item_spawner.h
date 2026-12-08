@@ -55,12 +55,14 @@ enum class Category : std::uint8_t {
 struct CatalogEntry {
     Category category = Category::Consumables;
     std::uint32_t raw_id = 0;        // Base Weapon ID, Armor ID, Goods ID, or GemGenParam ID
+    std::uint16_t icon_id = 0;       // Official GameParam iconId (indexes MENU_Icon_00001..04002)
     std::uint16_t max_stack = 1;     // EquipParamGoods maxNum (1 for non-stackables)
     std::uint8_t max_upgrade = 0;    // 0..10 for Weapons (verified in EquipParamWeapon)
     bool is_oath_rune = false;       // True for the 6 Covenant / Oath Caryll Runes
+    std::string badge;               // Compact matrix badge ("U"/"L" weapon variant, "Oath", "+20%", etc.)
     std::string name_en;
     std::string name_ru;
-    std::string desc_en;             // Effect summary for Caryll Runes
+    std::string desc_en;             // Official short description / Caryll Rune effect summary
     std::string desc_ru;
     std::string search_en;           // Lowercased UTF-8 search key (EN)
     std::string search_ru;           // Lowercased UTF-8 search key (RU)

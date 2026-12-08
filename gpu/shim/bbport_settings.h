@@ -66,6 +66,14 @@ inline constexpr const char* PingKeyNames[] = {"T", "V", "Z", "X", "B", "H", "N"
 inline constexpr int PingKeyCount = int(sizeof(PingKeyNames) / sizeof(PingKeyNames[0]));
 enum class MenuLanguage { English, Russian };
 inline constexpr int MenuLanguageCount = 2;
+enum GodMenuTheme : int { GodMenuThemeClassic = 0, GodMenuThemeNative = 1, GodMenuThemeCount = 2 };
+inline const char* GodMenuThemeKey(int theme) {
+    return theme == GodMenuThemeNative ? "native" : "classic";
+}
+enum SpawnerViewMode : int { SpawnerViewGrid = 0, SpawnerViewList = 1, SpawnerViewCount = 2 };
+inline const char* SpawnerViewModeKey(int mode) {
+    return mode == SpawnerViewList ? "list" : "grid";
+}
 inline const char* LanguageCode(MenuLanguage language) {
     return language == MenuLanguage::Russian ? "ru" : "en";
 }
@@ -133,6 +141,7 @@ enum KeyAction : int {
     KeyDebug,
     KeyAdditionalDebug,
     KeyCameraFollow,
+    KeyGodMenu,
     KeyActionCount
 };
 
@@ -269,6 +278,10 @@ struct Values {
     /// Chosen in the menu (or already in bbport.ini): only then is it saved, so the language
     /// the menu merely started with keeps following the launcher's (#134).
     std::atomic<bool> menu_language_chosen{false};
+    /// Visual theme for the God Menu overlay: Native (Open Grimoire Book, default) or Classic (ImGui).
+    std::atomic<int> god_menu_theme{GodMenuThemeNative};
+    /// Item Spawner catalog layout: Grid (Matrix icons, default) or List (rows + icons).
+    std::atomic<int> spawner_view_mode{SpawnerViewGrid};
     std::atomic<int> upscaler{UpscalerOff};
     std::atomic<int> aa_mode{AaDlaaCnn};
     std::atomic<bool> aa_mode_chosen{false};
@@ -528,6 +541,11 @@ bool ReloadExternalIfModified();
 /// In-game network bell password (up to 8 UTF-16/UTF-8 characters; CSOptionsData::password).
 std::string GetNetworkPassword();
 void SetNetworkPassword(const std::string& password);
+
+/// Optional offline Cheats Fly toggle hotkey (persisted in bbport.ini as cheats.fly_hotkey,
+/// empty = disabled; intentionally kept inside Cheats tab rather than System -> Controls).
+std::string GetFlyHotkey();
+void SetFlyHotkey(const std::string& value);
 
 /// Language code table (`jajp`..`zhcn`, matching scripts/patches.py GAME_LANGUAGES).
 inline constexpr int GameLanguageCount = 21;

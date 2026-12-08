@@ -61,6 +61,31 @@ enum class Piece : int {
     HudRingMetal,
     HudCompassArch,
     HudChevron,
+    // God Menu Native (Grimoire) extended assets from common.tpf.dcx
+    RowSelectedFeathered, // ROW_SELECTED with luminance-feathered 5px outer halo (flush alignment)
+    SliderBar,            // Engraved metallic slider bar (MENU_Common_00001)
+    CrownBar,             // Ornate crown filigree 403x47 (MENU_Common_00003, strictly 1:1 aspect)
+    IconChalice,          // [8,0] Chalice (MENU_Common_00100)
+    IconChest,            // [7,2] Storage Chest (MENU_Common_00100)
+    IconGemEmblem,        // [6,0] Blood Gem emblem (MENU_Common_00100)
+    IconHunterSilhouette, // [10,2] Hunter silhouette (MENU_Common_00100)
+    IconCheatsOrb,        // [9,4] Cursed crimson orb (MENU_Icon_00001)
+    GemRadial,            // [0,3] 3D Radial Blood Gem (MENU_Icon_00003)
+    GemTriangle,          // [1,3] 3D Triangle Blood Gem (MENU_Icon_00003)
+    GemWaning,            // [2,3] 3D Waning Blood Gem (MENU_Icon_00003)
+    GemCircular,          // [3,3] 3D Circular Blood Gem (MENU_Icon_00003)
+    GemDroplet,           // [5,3] 3D Droplet Blood Gem (MENU_Icon_00003)
+    StatBl,               // [0,0] Blood Level red Hunter's Mark (MENU_Icon_06001)
+    StatEchoes,           // [1,0] Blood Echoes crescent moon (MENU_Icon_06001)
+    StatVit,              // [2,0] Vitality red heart (MENU_Icon_06001)
+    StatEnd,              // [3,0] Endurance green droplet (MENU_Icon_06001)
+    StatStr,              // [4,0] Strength flexed arm (MENU_Icon_06001)
+    StatSkl,              // [5,0] Skill open hand (MENU_Icon_06001)
+    StatBlt,              // [6,0] Bloodtinge red starburst (MENU_Icon_06001)
+    StatArc,              // [7,0] Arcane 5-point star (MENU_Icon_06001)
+    StatHp,               // [8,0] Max HP red gem (MENU_Icon_06001)
+    StatStam,             // [9,0] Max Stamina green gem (MENU_Icon_06001)
+    StatInsight,          // [11,1] Insight blue eye (MENU_Icon_06001)
     Count
 };
 
@@ -144,6 +169,33 @@ void DrawRuledJournalBox(ImDrawList* draw, ImVec2 p0, ImVec2 p1, float line_step
 
 /// Draws Bloodborne's silver filigree section divider centered in [x0, x1].
 void DrawDivider(ImDrawList* draw, float x0, float x1, float y, float height, float alpha = 0.78f);
+
+/// Draws strictly 1:1 aspect-ratio DividerOrn or CrownBar centered in [x0, x1] at vertical center `cy`,
+/// extending crisp 1px silver wing lines + diamond finials symmetrically to x0 and x1.
+void DrawOrnateDivider(ImDrawList* draw, float x0, float x1, float cy, float scale,
+                       bool crown = false, float alpha = 0.88f);
+
+/// Draws RowSelectedFeathered expanded +5*scale outward so its bright gold rim sits pixel-flush
+/// with RowNormal siblings at [p0, p1], with zero dark halo cutout.
+void DrawRowSelectedAligned(ImDrawList* draw, ImVec2 p0, ImVec2 p1, float scale,
+                            bool flare = false, bool crimson_flare = false, float alpha = 1.0f);
+
+/// Draws a clean borderless-halo translucent inset pill safe to place inside a focused row.
+void DrawInsetPill(ImDrawList* draw, ImVec2 p0, ImVec2 p1, const char* label, bool highlighted,
+                   ImFont* font, float font_px, float scale, ImU32 text_col = 0,
+                   bool dropdown = false);
+
+/// Draws Bloodborne's engraved metallic SliderBar with warm gold diamond thumb.
+void DrawMetallicSlider(ImDrawList* draw, ImVec2 p0, float width, float frac, float scale);
+
+/// Resolves any GameParam item `icon_id` (Weapons, Armor, Goods, Chalices, Runes) onto one of the
+/// 7 decoded MENU_Icon_* atlases (zero bleed 0.5px UV inset). Returns false if atlas not loaded.
+bool GetItemIconUv(std::uint16_t icon_id, bool is_rune, ImTextureRef& tex_out, ImVec2& uv0_out,
+                   ImVec2& uv1_out);
+
+/// Draws any official Bloodborne item icon directly into [p0, p1].
+bool DrawItemIcon(ImDrawList* draw, std::uint16_t icon_id, bool is_rune, ImVec2 p0, ImVec2 p1,
+                  float alpha = 1.0f);
 
 /// Draws Bloodborne's authentic 1..5 Bath Messengers cluster right-aligned at (right_x, top_y).
 void DrawMessengers(ImDrawList* draw, int count, float right_x, float top_y, float height,

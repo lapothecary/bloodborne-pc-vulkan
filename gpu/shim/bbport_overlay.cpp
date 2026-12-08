@@ -36,6 +36,10 @@ extern "C" void runtime_wait_report(double frames);
 #include "bbport_frame_rate.h"
 #include "bbport_gem_studio.h"
 #include "bbport_item_spawner.h"
+#include "bbport_respec.h"
+#include "bbport_cheats.h"
+#include "coop_ui/bbport_god_menu_grimoire.h"
+#include "coop_ui/bbport_grimoire_art.h"
 #include "sdl_window.h"
 #include "cloth_exp/cloth_exp_registry.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
@@ -270,6 +274,13 @@ float log_max_frame_ms = 0.0f;
 
 float PixelDensity(SDL_WindowID id);
 
+void PlayOverlaySfx(BbUiSfx::Sound sound) {
+    if (BbSettings::Get().god_menu_theme.load(std::memory_order_relaxed) ==
+        BbSettings::GodMenuThemeNative) {
+        BbUiSfx::Play(sound);
+    }
+}
+
 void SetOpen(bool value) {
     if (value && BbCoopHud::LoadingCover()) {
         return;
@@ -277,7 +288,8 @@ void SetOpen(bool value) {
     if (menu_open.exchange(value) == value) {
         return;
     }
-    BbUiSfx::Play(value ? BbUiSfx::Sound::MenuOpen : BbUiSfx::Sound::MenuClose);
+    BbGodMenuGrimoire::OnOpenChanged(value);
+    PlayOverlaySfx(value ? BbUiSfx::Sound::MenuOpen : BbUiSfx::Sound::MenuClose);
     // The system cursor shows over the menu (window.cpp); ImGui learns where it is now, not at
     // the next motion: mouse motion is not passed on while the menu is closed.
     if (value) {
@@ -295,6 +307,7 @@ void SetOpen(bool value) {
     if (!value) {
         rebinding_action = -1;
         rebinding_is_pad = false;
+        BbCheats::SetCapturingFlyHotkey(false);
     }
     if (!value && dirty) {
         dirty = false;
@@ -589,6 +602,15 @@ void ToyPadSection() {
     }
 }
 
+// Compact pill button with clean vertical breathing room (avoids SmallButton's 0px vertical squeeze).
+bool CompactButton(const char* label) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(9.0f * base_scale, 3.5f * base_scale));
+    const bool pressed = ImGui::Button(label);
+    ImGui::PopStyleVar();
+    return pressed;
+}
+
 void DrawChaliceGlyphsTab() {
     const bool is_ru = BbSettings::Get().menu_language == BbSettings::MenuLanguage::Russian;
     const auto& catalog = BbChaliceOverlay::GetCatalog();
@@ -598,8 +620,10 @@ void DrawChaliceGlyphsTab() {
     if (server_active) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.20f, 0.12f, 0.85f));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.32f, 0.72f, 0.44f, 0.75f));
-        if (ImGui::BeginChild("##chalice_status_ok", ImVec2(0.0f, 36.0f * base_scale), true,
-                              ImGuiWindowFlags_NoScrollbar)) {
+        if (ImGui::BeginChild("##chalice_status_ok", ImVec2(0.0f, 38.0f * base_scale), true,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::SetCursorPosY(
+                std::max(0.0f, (ImGui::GetWindowHeight() - ImGui::GetTextLineHeight()) * 0.5f));
             ImGui::TextColored(
                 ImVec4(0.62f, 0.96f, 0.72f, 1.0f),
                 BbSettings::MenuText(
@@ -634,7 +658,7 @@ void DrawChaliceGlyphsTab() {
                     BbChaliceOverlay::detail::FormatSplitCode(queued).c_str());
         ImGui::PopStyleColor();
         ImGui::SameLine();
-        if (ImGui::SmallButton(BbSettings::MenuText("Clear##clear_ime", "Сброс##clear_ime"))) {
+        if (CompactButton(BbSettings::MenuText("Clear##clear_ime", "Сброс##clear_ime"))) {
             Frontend::WindowSDL::ClearQueuedTextInput();
         }
     }
@@ -697,7 +721,7 @@ void DrawChaliceGlyphsTab() {
         }
         char label[64];
         std::snprintf(label, sizeof(label), "%s##cat_%d", is_ru ? kCats[i].ru : kCats[i].en, i);
-        if (ImGui::SmallButton(label)) {
+        if (CompactButton(label)) {
             cat_idx = i;
         }
         if (selected) {
@@ -779,8 +803,8 @@ void DrawChaliceGlyphsTab() {
                                        ? BbSettings::MenuText("Insert Now", "Ввести сейчас")
                                        : BbSettings::MenuText("Send to Game", "Ввести в игру");
             const char* copy_lbl = BbSettings::MenuText("Copy", "Копир.");
-            const float send_w = ImGui::CalcTextSize(send_lbl).x + 18.0f * base_scale;
-            const float copy_w = ImGui::CalcTextSize(copy_lbl).x + 18.0f * base_scale;
+            const float send_w = ImGui::CalcTextSize(send_lbl).x + 22.0f * base_scale;
+            const float copy_w = ImGui::CalcTextSize(copy_lbl).x + 22.0f * base_scale;
             const float right_x = ImGui::GetWindowContentRegionMax().x - send_w - copy_w - 8.0f * base_scale;
             if (right_x > ImGui::GetCursorPosX()) {
                 ImGui::SameLine(right_x);
@@ -790,7 +814,7 @@ void DrawChaliceGlyphsTab() {
 
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.46f, 0.34f, 0.14f, 0.92f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.62f, 0.46f, 0.18f, 1.0f));
-            if (ImGui::SmallButton(send_lbl)) {
+            if (CompactButton(send_lbl)) {
                 const bool sent_now = Frontend::WindowSDL::SubmitOrQueueTextInput(g.glyph);
                 SDL_SetClipboardText(g.glyph.c_str());
                 ImGui::SetClipboardText(g.glyph.c_str());
@@ -812,7 +836,7 @@ void DrawChaliceGlyphsTab() {
             ImGui::PopStyleColor(2);
 
             ImGui::SameLine();
-            if (ImGui::SmallButton(copy_lbl)) {
+            if (CompactButton(copy_lbl)) {
                 SDL_SetClipboardText(g.glyph.c_str());
                 ImGui::SetClipboardText(g.glyph.c_str());
                 char toast[128];
@@ -868,7 +892,9 @@ void DrawItemSpawnerTab() {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.24f, 0.16f, 0.06f, 0.90f));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.84f, 0.62f, 0.24f, 0.85f));
         if (ImGui::BeginChild("##spawner_status_nohooks", ImVec2(0.0f, 38.0f * base_scale), true,
-                              ImGuiWindowFlags_NoScrollbar)) {
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::SetCursorPosY(
+                std::max(0.0f, (ImGui::GetWindowHeight() - ImGui::GetTextLineHeight()) * 0.5f));
             ImGui::TextColored(ImVec4(0.98f, 0.84f, 0.50f, 1.0f), "%s",
                                BbSettings::MenuText(
                                    "Native v1.09 spawn hooks are unavailable for this binary.",
@@ -892,8 +918,10 @@ void DrawItemSpawnerTab() {
     } else {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.20f, 0.12f, 0.85f));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.32f, 0.72f, 0.44f, 0.75f));
-        if (ImGui::BeginChild("##spawner_status_ok", ImVec2(0.0f, 36.0f * base_scale), true,
-                              ImGuiWindowFlags_NoScrollbar)) {
+        if (ImGui::BeginChild("##spawner_status_ok", ImVec2(0.0f, 38.0f * base_scale), true,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::SetCursorPosY(
+                std::max(0.0f, (ImGui::GetWindowHeight() - ImGui::GetTextLineHeight()) * 0.5f));
             ImGui::TextColored(
                 ImVec4(0.62f, 0.96f, 0.72f, 1.0f),
                 BbSettings::MenuText(
@@ -913,9 +941,9 @@ void DrawItemSpawnerTab() {
                        BbSettings::MenuText("Blood Echoes:", "Отголоски:"));
     auto echo_btn = [&](const char* lbl, int amt) {
         ImGui::SameLine();
-        if (ImGui::SmallButton(lbl)) {
+        if (CompactButton(lbl)) {
             if (BbItemSpawner::QueueAddEchoes(amt)) {
-                BbUiSfx::Play(BbUiSfx::Sound::Confirm);
+                PlayOverlaySfx(BbUiSfx::Sound::Confirm);
                 char toast[128];
                 std::snprintf(toast, sizeof(toast),
                               BbSettings::MenuText("Queued +%d Blood Echoes",
@@ -933,9 +961,9 @@ void DrawItemSpawnerTab() {
     ImGui::InputInt("##custom_echoes", &custom_echoes, 0, 0);
     custom_echoes = std::clamp(custom_echoes, 1, 999'999'999);
     ImGui::SameLine();
-    if (ImGui::SmallButton(BbSettings::MenuText("Add##add_echoes", "Выдать##add_echoes"))) {
+    if (CompactButton(BbSettings::MenuText("Add##add_echoes", "Выдать##add_echoes"))) {
         if (BbItemSpawner::QueueAddEchoes(custom_echoes)) {
-            BbUiSfx::Play(BbUiSfx::Sound::Confirm);
+            PlayOverlaySfx(BbUiSfx::Sound::Confirm);
             char toast[128];
             std::snprintf(toast, sizeof(toast),
                           BbSettings::MenuText("Queued +%d Blood Echoes",
@@ -954,17 +982,29 @@ void DrawItemSpawnerTab() {
         return;
     }
 
-    // 3. Instant EN/RU search bar.
+    // 3. Instant EN/RU search bar + [Grid] / [List] view switcher.
     static char search_buf[128]{};
     static int cat_idx = 0; // Default: Weapons
     static int weapon_upgrade = 0;
     static int spawn_qty = 10;
+    static std::uint32_t selected_raw_id = 0;
+    static int selected_cat_val = -1;
+
+    auto& settings = BbSettings::Get();
+    const bool is_grid_mode =
+        settings.spawner_view_mode.load(std::memory_order_relaxed) == BbSettings::SpawnerViewGrid;
 
     const char* clear_lbl = BbSettings::MenuText("Clear##spclr", "Очист.##spclr");
+    const char* grid_lbl = BbSettings::MenuText("Grid##spview_grid", "Сетка##spview_grid");
+    const char* list_lbl = BbSettings::MenuText("List##spview_list", "Список##spview_list");
+    const float sp_x = ImGui::GetStyle().ItemSpacing.x;
     const float clear_w = ImGui::CalcTextSize(clear_lbl, nullptr, true).x + 20.0f * base_scale;
-    ImGui::SetNextItemWidth(std::max(
-        140.0f * base_scale,
-        ImGui::GetContentRegionAvail().x - clear_w - ImGui::GetStyle().ItemSpacing.x));
+    const float grid_w = ImGui::CalcTextSize(grid_lbl, nullptr, true).x + 20.0f * base_scale;
+    const float list_w = ImGui::CalcTextSize(list_lbl, nullptr, true).x + 20.0f * base_scale;
+    const float right_ctrl_w = clear_w + grid_w + list_w + sp_x * 3.0f;
+
+    ImGui::SetNextItemWidth(std::max(120.0f * base_scale,
+                                     ImGui::GetContentRegionAvail().x - right_ctrl_w));
     ImGui::InputTextWithHint(
         "##spawner_search",
         BbSettings::MenuText("Search item, weapon, armor, chalice, rune (EN / RU)...",
@@ -973,6 +1013,36 @@ void DrawItemSpawnerTab() {
     ImGui::SameLine();
     if (ImGui::Button(clear_lbl, ImVec2(clear_w, 0.0f))) {
         search_buf[0] = '\0';
+    }
+    ImGui::SameLine();
+    if (is_grid_mode) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.56f, 0.42f, 0.18f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66f, 0.50f, 0.22f, 1.0f));
+    }
+    if (ImGui::Button(grid_lbl, ImVec2(grid_w, 0.0f))) {
+        if (!is_grid_mode) {
+            settings.spawner_view_mode.store(BbSettings::SpawnerViewGrid, std::memory_order_relaxed);
+            BbSettings::Save();
+            PlayOverlaySfx(BbUiSfx::Sound::Select);
+        }
+    }
+    if (is_grid_mode) {
+        ImGui::PopStyleColor(2);
+    }
+    ImGui::SameLine();
+    if (!is_grid_mode) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.56f, 0.42f, 0.18f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66f, 0.50f, 0.22f, 1.0f));
+    }
+    if (ImGui::Button(list_lbl, ImVec2(list_w, 0.0f))) {
+        if (is_grid_mode) {
+            settings.spawner_view_mode.store(BbSettings::SpawnerViewList, std::memory_order_relaxed);
+            BbSettings::Save();
+            PlayOverlaySfx(BbUiSfx::Sound::Select);
+        }
+    }
+    if (!is_grid_mode) {
+        ImGui::PopStyleColor(2);
     }
 
     // 4. Category filter bar.
@@ -1005,7 +1075,7 @@ void DrawItemSpawnerTab() {
         }
         char label[64];
         std::snprintf(label, sizeof(label), "%s##spcat_%d", is_ru ? kCats[i].ru : kCats[i].en, i);
-        if (ImGui::SmallButton(label)) {
+        if (CompactButton(label)) {
             cat_idx = i;
         }
         if (selected) {
@@ -1026,7 +1096,7 @@ void DrawItemSpawnerTab() {
             ImGui::SameLine();
             char lbl[24];
             std::snprintf(lbl, sizeof(lbl), "+%d##wlvl_%d", preset, preset);
-            if (ImGui::SmallButton(lbl)) {
+            if (CompactButton(lbl)) {
                 weapon_upgrade = preset;
             }
         }
@@ -1043,7 +1113,7 @@ void DrawItemSpawnerTab() {
             ImGui::SameLine();
             char lbl[24];
             std::snprintf(lbl, sizeof(lbl), "x%d##qty_%d", preset, preset);
-            if (ImGui::SmallButton(lbl)) {
+            if (CompactButton(lbl)) {
                 spawn_qty = preset;
             }
         }
@@ -1090,100 +1160,344 @@ void DrawItemSpawnerTab() {
                              "Показано %zu из %zu предм.  |  Излишки уходят в сундук Сна Охотника"),
         matches.size(), catalog.size());
 
-    // 7. Scrollable item list.
-    if (ImGui::BeginChild("##spawner_scroll", ImVec2(0.0f, 0.0f), true)) {
+    // Helper to trigger item spawn with toast feedback.
+    auto trigger_spawn = [&](const BbItemSpawner::CatalogEntry& e) {
+        const std::string& title = is_ru ? e.name_ru : e.name_en;
+        const std::uint8_t eff_upgrade =
+            e.category == BbItemSpawner::Category::Weapons
+                ? static_cast<std::uint8_t>(std::min<int>(weapon_upgrade, int(e.max_upgrade)))
+                : std::uint8_t(0);
+        const std::uint32_t eff_count =
+            (e.category == BbItemSpawner::Category::Consumables ||
+             e.category == BbItemSpawner::Category::Materials) &&
+                    e.max_stack > 1
+                ? static_cast<std::uint32_t>(spawn_qty)
+                : 1u;
+        if (BbItemSpawner::QueueSpawnItem(e.category, e.raw_id, eff_count, eff_upgrade, e.name_en,
+                                          e.name_ru)) {
+            PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+            char toast[256];
+            if (e.category == BbItemSpawner::Category::Weapons && eff_upgrade > 0) {
+                std::snprintf(toast, sizeof(toast),
+                              BbSettings::MenuText("Spawned %s +%u", "Выдано: %s +%u"),
+                              title.c_str(), static_cast<unsigned>(eff_upgrade));
+            } else if (eff_count > 1) {
+                std::snprintf(toast, sizeof(toast),
+                              BbSettings::MenuText("Spawned %s x%u", "Выдано: %s x%u"),
+                              title.c_str(), static_cast<unsigned>(eff_count));
+            } else {
+                std::snprintf(toast, sizeof(toast),
+                              BbSettings::MenuText("Spawned %s", "Выдано: %s"), title.c_str());
+            }
+            ShowToast(toast, 2.2f);
+        }
+    };
+
+    // Keep selected item synced with current filter results for Grid view.
+    std::size_t sel_match_pos = 0;
+    bool sel_found = false;
+    for (std::size_t m = 0; m < matches.size(); ++m) {
+        const auto& e = catalog[matches[m]];
+        if (e.raw_id == selected_raw_id && int(e.category) == selected_cat_val) {
+            sel_match_pos = m;
+            sel_found = true;
+            break;
+        }
+    }
+    if (!sel_found && !matches.empty()) {
+        const auto& first = catalog[matches[0]];
+        selected_raw_id = first.raw_id;
+        selected_cat_val = int(first.category);
+        sel_match_pos = 0;
+        sel_found = true;
+    }
+
+    // 7. Scrollable item view (Matrix Grid or List + Icons).
+    const float inspect_bar_h = (is_grid_mode && sel_found) ? (80.0f * base_scale) : 0.0f;
+    const float scroll_h =
+        is_grid_mode && sel_found
+            ? std::max(120.0f * base_scale,
+                       ImGui::GetContentRegionAvail().y - inspect_bar_h -
+                           ImGui::GetStyle().ItemSpacing.y)
+            : 0.0f;
+
+    if (ImGui::BeginChild("##spawner_scroll", ImVec2(0.0f, scroll_h), true)) {
         const char* spawn_lbl = BbSettings::MenuText("Spawn", "Выдать");
         const float btn_w = ImGui::CalcTextSize(spawn_lbl).x + 22.0f * base_scale;
 
-        for (std::size_t idx : matches) {
-            const auto& e = catalog[idx];
-            ImGui::PushID(int(idx));
-
-            const std::string& title = is_ru ? e.name_ru : e.name_en;
-            const std::string& desc  = is_ru ? e.desc_ru : e.desc_en;
-
-            const std::uint8_t eff_upgrade =
-                e.category == BbItemSpawner::Category::Weapons
-                    ? static_cast<std::uint8_t>(std::min<int>(weapon_upgrade, int(e.max_upgrade)))
-                    : std::uint8_t(0);
-            const std::uint32_t eff_count =
-                (e.category == BbItemSpawner::Category::Consumables ||
-                 e.category == BbItemSpawner::Category::Materials) &&
-                        e.max_stack > 1
-                    ? static_cast<std::uint32_t>(spawn_qty)
-                    : 1u;
-
-            ImGui::AlignTextToFramePadding();
-            if (e.category == BbItemSpawner::Category::Weapons && eff_upgrade > 0) {
-                ImGui::TextColored(ImVec4(0.96f, 0.93f, 0.86f, 1.0f), "%s +%u",
-                                   title.c_str(), static_cast<unsigned>(eff_upgrade));
-            } else {
-                ImGui::TextColored(ImVec4(0.96f, 0.93f, 0.86f, 1.0f), "%s", title.c_str());
-            }
-
-            // Compact inline tag (Oath rune / stack count / category when viewing All).
-            if (e.is_oath_rune) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.76f, 0.62f, 0.98f, 1.0f), "%s",
-                                   BbSettings::MenuText("[Oath]", "[Клятва]"));
-            } else if (eff_count > 1) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.68f, 0.78f, 0.90f, 1.0f), "x%u",
-                                   static_cast<unsigned>(eff_count));
-            } else if (e.category == BbItemSpawner::Category::Weapons && e.max_upgrade == 0) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("[+0]");
-            }
-
-            // Right-aligned Spawn button.
-            const float right_x = ImGui::GetWindowContentRegionMax().x - btn_w - 4.0f * base_scale;
-            if (right_x > ImGui::GetCursorPosX()) {
-                ImGui::SameLine(right_x);
-            } else {
-                ImGui::SameLine();
-            }
-
-            ImGui::BeginDisabled(!can_spawn);
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.46f, 0.34f, 0.14f, 0.92f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.62f, 0.46f, 0.18f, 1.0f));
-            if (ImGui::SmallButton(spawn_lbl)) {
-                if (BbItemSpawner::QueueSpawnItem(e.category, e.raw_id, eff_count, eff_upgrade,
-                                                  e.name_en, e.name_ru)) {
-                    BbUiSfx::Play(BbUiSfx::Sound::Confirm);
-                    char toast[256];
-                    if (e.category == BbItemSpawner::Category::Weapons && eff_upgrade > 0) {
-                        std::snprintf(toast, sizeof(toast),
-                                      BbSettings::MenuText("Spawned %s +%u", "Выдано: %s +%u"),
-                                      title.c_str(), static_cast<unsigned>(eff_upgrade));
-                    } else if (eff_count > 1) {
-                        std::snprintf(toast, sizeof(toast),
-                                      BbSettings::MenuText("Spawned %s x%u", "Выдано: %s x%u"),
-                                      title.c_str(), static_cast<unsigned>(eff_count));
-                    } else {
-                        std::snprintf(toast, sizeof(toast),
-                                      BbSettings::MenuText("Spawned %s", "Выдано: %s"),
-                                      title.c_str());
-                    }
-                    ShowToast(toast, 2.2f);
-                }
-            }
-            ImGui::PopStyleColor(2);
-            ImGui::EndDisabled();
-
-            if (!desc.empty()) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.72f, 0.76f, 0.80f, 1.0f));
-                ImGui::TextWrapped("  %s", desc.c_str());
-                ImGui::PopStyleColor();
-            }
-            ImGui::Separator();
-            ImGui::PopID();
-        }
         if (matches.empty()) {
             ImGui::TextDisabled("%s", BbSettings::MenuText(
                 "No items match your filter.", "По вашему запросу предметы не найдены."));
+        } else if (is_grid_mode) {
+            const float tile = 60.0f * base_scale;
+            const float pad = 6.0f * base_scale;
+            const float avail_w = ImGui::GetContentRegionAvail().x;
+            const int cols = std::max(3, int((avail_w + pad) / (tile + pad)));
+            const int total_rows = int((matches.size() + std::size_t(cols) - 1) / std::size_t(cols));
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+
+            ImGuiListClipper clipper;
+            clipper.Begin(total_rows, tile + pad);
+            while (clipper.Step()) {
+                for (int r = clipper.DisplayStart; r < clipper.DisplayEnd; ++r) {
+                    const float row_y = ImGui::GetCursorScreenPos().y;
+                    const float row_x0 = ImGui::GetCursorScreenPos().x;
+                    for (int c = 0; c < cols; ++c) {
+                        const std::size_t m_idx = std::size_t(r) * std::size_t(cols) + std::size_t(c);
+                        if (m_idx >= matches.size()) {
+                            break;
+                        }
+                        const std::size_t cat_entry_idx = matches[m_idx];
+                        const auto& e = catalog[cat_entry_idx];
+                        const bool is_sel = (m_idx == sel_match_pos);
+                        const bool is_rune = (e.category == BbItemSpawner::Category::Runes);
+
+                        const ImVec2 p0(row_x0 + float(c) * (tile + pad), row_y);
+                        const ImVec2 p1(p0.x + tile, p0.y + tile);
+                        ImGui::SetCursorScreenPos(p0);
+                        ImGui::PushID(int(cat_entry_idx));
+                        const bool clicked = ImGui::InvisibleButton("##tile", ImVec2(tile, tile));
+                        const bool hovered = ImGui::IsItemHovered();
+                        const bool dbl_click = hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                        ImGui::PopID();
+
+                        const ImU32 bg_col = is_sel
+                                                 ? IM_COL32(46, 38, 24, 245)
+                                                 : (hovered ? IM_COL32(36, 34, 30, 235)
+                                                            : IM_COL32(18, 20, 24, 225));
+                        const ImU32 brd_col = is_sel
+                                                  ? IM_COL32(236, 204, 128, 255)
+                                                  : (hovered ? IM_COL32(180, 152, 96, 220)
+                                                             : IM_COL32(66, 70, 78, 180));
+                        draw->AddRectFilled(p0, p1, bg_col, 4.0f * base_scale);
+                        draw->AddRect(p0, p1, brd_col, 4.0f * base_scale, 0,
+                                      is_sel ? 2.0f * base_scale : 1.0f);
+
+                        const float inset = 4.0f * base_scale;
+                        const bool drew_icon = BbGrimoireArt::DrawItemIcon(
+                            draw, e.icon_id, is_rune, ImVec2(p0.x + inset, p0.y + inset),
+                            ImVec2(p1.x - inset, p1.y - inset), 1.0f);
+                        if (!drew_icon) {
+                            const std::string& nm = is_ru ? e.name_ru : e.name_en;
+                            const char* fallback = nm.empty() ? "?" : nm.c_str();
+                            char abbr[4]{fallback[0], '\0', '\0', '\0'};
+                            const ImVec2 tsz = ImGui::CalcTextSize(abbr);
+                            draw->AddText(ImVec2(p0.x + (tile - tsz.x) * 0.5f,
+                                                 p0.y + (tile - tsz.y) * 0.5f),
+                                          IM_COL32(180, 174, 160, 220), abbr);
+                        }
+
+                        // Compact corner badge (Uncanny/Lost, Oath, Rune tier value).
+                        if (!e.badge.empty()) {
+                            const float bfont = std::max(10.0f, 11.0f * base_scale);
+                            const ImVec2 bsz =
+                                ImGui::GetFont()->CalcTextSizeA(bfont, FLT_MAX, 0.0f, e.badge.c_str());
+                            const float bx0 = p1.x - bsz.x - 5.0f * base_scale;
+                            const float by0 = p0.y + 2.0f * base_scale;
+                            draw->AddRectFilled(
+                                ImVec2(bx0 - 2.0f * base_scale, by0),
+                                ImVec2(p1.x - 2.0f * base_scale, by0 + bsz.y + 2.0f * base_scale),
+                                IM_COL32(10, 11, 14, 215), 2.0f * base_scale);
+                            const ImU32 bcol = e.is_oath_rune ? IM_COL32(138, 220, 216, 255)
+                                                              : IM_COL32(236, 206, 134, 255);
+                            draw->AddText(ImGui::GetFont(), bfont, ImVec2(bx0, by0 + 1.0f), bcol,
+                                          e.badge.c_str());
+                        }
+
+                        if (hovered) {
+                            const std::string& title = is_ru ? e.name_ru : e.name_en;
+                            const std::string& desc = is_ru ? e.desc_ru : e.desc_en;
+                            ImGui::BeginTooltip();
+                            ImGui::PushTextWrapPos(300.0f * base_scale);
+                            ImGui::TextColored(ImVec4(0.96f, 0.88f, 0.68f, 1.0f), "%s",
+                                               title.c_str());
+                            if (!desc.empty()) {
+                                ImGui::TextUnformatted(desc.c_str());
+                            }
+                            ImGui::TextDisabled("%s", BbSettings::MenuText(
+                                "Click: Select  |  Double-Click: Spawn",
+                                "Клик: выбрать  |  Двойной клик: выдать"));
+                            ImGui::PopTextWrapPos();
+                            ImGui::EndTooltip();
+                        }
+
+                        if (clicked) {
+                            selected_raw_id = e.raw_id;
+                            selected_cat_val = int(e.category);
+                            sel_match_pos = m_idx;
+                            PlayOverlaySfx(BbUiSfx::Sound::Select);
+                        }
+                        if (dbl_click && can_spawn) {
+                            trigger_spawn(e);
+                        }
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(row_x0, row_y + tile + pad));
+                    ImGui::Dummy(ImVec2(1.0f, 0.0f));
+                }
+            }
+            clipper.End();
+        } else {
+            // Classic List + Official Icons view.
+            const float icon_sz = 38.0f * base_scale;
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+            for (std::size_t idx : matches) {
+                const auto& e = catalog[idx];
+                ImGui::PushID(int(idx));
+
+                const std::string& title = is_ru ? e.name_ru : e.name_en;
+                const std::string& desc = is_ru ? e.desc_ru : e.desc_en;
+                const bool is_rune = (e.category == BbItemSpawner::Category::Runes);
+
+                const std::uint8_t eff_upgrade =
+                    e.category == BbItemSpawner::Category::Weapons
+                        ? static_cast<std::uint8_t>(std::min<int>(weapon_upgrade, int(e.max_upgrade)))
+                        : std::uint8_t(0);
+                const std::uint32_t eff_count =
+                    (e.category == BbItemSpawner::Category::Consumables ||
+                     e.category == BbItemSpawner::Category::Materials) &&
+                            e.max_stack > 1
+                        ? static_cast<std::uint32_t>(spawn_qty)
+                        : 1u;
+
+                const ImVec2 row_top = ImGui::GetCursorScreenPos();
+                const ImVec2 ip0 = row_top;
+                const ImVec2 ip1(ip0.x + icon_sz, ip0.y + icon_sz);
+                draw->AddRectFilled(ip0, ip1, IM_COL32(18, 20, 24, 225), 3.0f * base_scale);
+                draw->AddRect(ip0, ip1, IM_COL32(72, 76, 86, 180), 3.0f * base_scale);
+                BbGrimoireArt::DrawItemIcon(draw, e.icon_id, is_rune,
+                                            ImVec2(ip0.x + 2.0f * base_scale,
+                                                   ip0.y + 2.0f * base_scale),
+                                            ImVec2(ip1.x - 2.0f * base_scale,
+                                                   ip1.y - 2.0f * base_scale),
+                                            1.0f);
+
+                ImGui::SetCursorScreenPos(ImVec2(ip1.x + 8.0f * base_scale, row_top.y));
+                ImGui::BeginGroup();
+                ImGui::AlignTextToFramePadding();
+                if (e.category == BbItemSpawner::Category::Weapons && eff_upgrade > 0) {
+                    ImGui::TextColored(ImVec4(0.96f, 0.93f, 0.86f, 1.0f), "%s +%u",
+                                       title.c_str(), static_cast<unsigned>(eff_upgrade));
+                } else {
+                    ImGui::TextColored(ImVec4(0.96f, 0.93f, 0.86f, 1.0f), "%s", title.c_str());
+                }
+
+                if (e.is_oath_rune) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.56f, 0.88f, 0.86f, 1.0f), "%s",
+                                       BbSettings::MenuText("[Oath]", "[Клятва]"));
+                } else if (eff_count > 1) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.68f, 0.78f, 0.90f, 1.0f), "x%u",
+                                       static_cast<unsigned>(eff_count));
+                } else if (e.category == BbItemSpawner::Category::Weapons && e.max_upgrade == 0) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("[+0]");
+                }
+
+                const float right_x = ImGui::GetWindowContentRegionMax().x - btn_w - 4.0f * base_scale;
+                if (right_x > ImGui::GetCursorPosX()) {
+                    ImGui::SameLine(right_x);
+                } else {
+                    ImGui::SameLine();
+                }
+
+                ImGui::BeginDisabled(!can_spawn);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.46f, 0.34f, 0.14f, 0.92f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.62f, 0.46f, 0.18f, 1.0f));
+                if (CompactButton(spawn_lbl)) {
+                    trigger_spawn(e);
+                }
+                ImGui::PopStyleColor(2);
+                ImGui::EndDisabled();
+
+                if (!desc.empty()) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.72f, 0.76f, 0.80f, 1.0f));
+                    ImGui::TextWrapped("%s", desc.c_str());
+                    ImGui::PopStyleColor();
+                }
+                ImGui::EndGroup();
+
+                if (ImGui::GetCursorScreenPos().y < ip1.y + 2.0f * base_scale) {
+                    ImGui::SetCursorScreenPos(ImVec2(row_top.x, ip1.y + 2.0f * base_scale));
+                }
+                ImGui::Separator();
+                ImGui::PopID();
+            }
         }
     }
     ImGui::EndChild();
+
+    // 8. Selected-item inspection footer bar for Classic Matrix Grid mode.
+    if (is_grid_mode && sel_found) {
+        const auto& e = catalog[matches[sel_match_pos]];
+        const std::string& title = is_ru ? e.name_ru : e.name_en;
+        const std::string& desc = is_ru ? e.desc_ru : e.desc_en;
+        const bool is_rune = (e.category == BbItemSpawner::Category::Runes);
+        const std::uint8_t eff_upgrade =
+            e.category == BbItemSpawner::Category::Weapons
+                ? static_cast<std::uint8_t>(std::min<int>(weapon_upgrade, int(e.max_upgrade)))
+                : std::uint8_t(0);
+        const std::uint32_t eff_count =
+            (e.category == BbItemSpawner::Category::Consumables ||
+             e.category == BbItemSpawner::Category::Materials) &&
+                    e.max_stack > 1
+                ? static_cast<std::uint32_t>(spawn_qty)
+                : 1u;
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.11f, 0.14f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.56f, 0.45f, 0.24f, 0.80f));
+        if (ImGui::BeginChild("##spawner_grid_inspect", ImVec2(0.0f, inspect_bar_h), true,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+            const float big_icon = 60.0f * base_scale;
+            const ImVec2 p0 = ImGui::GetCursorScreenPos();
+            const ImVec2 p1(p0.x + big_icon, p0.y + big_icon);
+            draw->AddRectFilled(p0, p1, IM_COL32(18, 20, 24, 240), 4.0f * base_scale);
+            draw->AddRect(p0, p1, IM_COL32(170, 144, 92, 220), 4.0f * base_scale);
+            BbGrimoireArt::DrawItemIcon(draw, e.icon_id, is_rune,
+                                        ImVec2(p0.x + 3.0f * base_scale, p0.y + 3.0f * base_scale),
+                                        ImVec2(p1.x - 3.0f * base_scale, p1.y - 3.0f * base_scale),
+                                        1.0f);
+
+            const char* spawn_btn = BbSettings::MenuText("Spawn##grid_sp", "Выдать##grid_sp");
+            const float sp_btn_w = std::max(96.0f * base_scale,
+                                            ImGui::CalcTextSize(spawn_btn, nullptr, true).x +
+                                                28.0f * base_scale);
+            const float text_x = p1.x + 10.0f * base_scale;
+            const float btn_x = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - sp_btn_w -
+                                10.0f * base_scale;
+
+            ImGui::SetCursorScreenPos(ImVec2(text_x, p0.y + 2.0f * base_scale));
+            ImGui::PushTextWrapPos(std::max(text_x + 80.0f * base_scale, btn_x - 10.0f * base_scale));
+            if (e.category == BbItemSpawner::Category::Weapons && eff_upgrade > 0) {
+                ImGui::TextColored(ImVec4(0.98f, 0.90f, 0.68f, 1.0f), "%s +%u",
+                                   title.c_str(), static_cast<unsigned>(eff_upgrade));
+            } else if (eff_count > 1) {
+                ImGui::TextColored(ImVec4(0.98f, 0.90f, 0.68f, 1.0f), "%s  x%u",
+                                   title.c_str(), static_cast<unsigned>(eff_count));
+            } else {
+                ImGui::TextColored(ImVec4(0.98f, 0.90f, 0.68f, 1.0f), "%s", title.c_str());
+            }
+            if (!desc.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.76f, 0.78f, 0.82f, 1.0f));
+                ImGui::TextWrapped("%s", desc.c_str());
+                ImGui::PopStyleColor();
+            }
+            ImGui::PopTextWrapPos();
+
+            ImGui::SetCursorScreenPos(ImVec2(btn_x, p0.y + (big_icon - 34.0f * base_scale) * 0.5f));
+            ImGui::BeginDisabled(!can_spawn);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.52f, 0.38f, 0.16f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.68f, 0.50f, 0.20f, 1.0f));
+            if (ImGui::Button(spawn_btn, ImVec2(sp_btn_w, 34.0f * base_scale))) {
+                trigger_spawn(e);
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::EndDisabled();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    }
 }
 
 void DrawBloodGemsTab() {
@@ -1571,12 +1885,9 @@ void DrawBloodGemsTab() {
 
             const char* shape_str = is_ru ? kShapes[int(spec.shape)].ru : kShapes[int(spec.shape)].en;
             ImGui::TextColored(ImVec4(0.68f, 0.80f, 0.94f, 1.0f),
-                               BbSettings::MenuText("Rating %d  |  %s  |  ",
-                                                    "Рейтинг %d  |  %s  |  "),
+                               BbSettings::MenuText("Rating %d  |  %s",
+                                                    "Рейтинг %d  |  %s"),
                                resolved.rating, shape_str);
-            ImGui::SameLine(0.0f, 0.0f);
-            ImGui::TextColored(ImVec4(0.56f, 0.94f, 0.66f, 1.0f), "%s",
-                               BbSettings::MenuText("100% Legit", "100% Легальный"));
             ImGui::Separator();
 
             ImGui::TextColored(ImVec4(0.96f, 0.95f, 0.90f, 1.0f), "  + %s",
@@ -1608,7 +1919,7 @@ void DrawBloodGemsTab() {
             }
         }
         if (any_ok) {
-            BbUiSfx::Play(BbUiSfx::Sound::Confirm);
+            PlayOverlaySfx(BbUiSfx::Sound::Confirm);
             char toast[256];
             const std::string& gtitle = is_ru ? resolved.display_name_ru : resolved.display_name_en;
             if (n > 1) {
@@ -1652,94 +1963,573 @@ void DrawBloodGemsTab() {
     }
 }
 
-// The settings menu as in 0.3 and 0.4: one window (moved with the mouse, its place kept in
-// bbport.ini), sections one under the other, ImGui's own widgets and keyboard/gamepad navigation.
-void Menu() {
-    auto& s = BbSettings::Get();
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    // Where it was moved & sized last (bbport.ini menu_pos / menu_size / menu_scroll), kept on screen.
-    ImVec2 pos(viewport->WorkPos.x + 40.0f * base_scale, viewport->WorkPos.y + 40.0f * base_scale);
-    if (s.menu_x >= -0.45f && s.menu_y >= -0.45f) {
-        const float margin = 80.0f * base_scale;
-        pos.x = viewport->WorkPos.x +
-                std::clamp(s.menu_x * viewport->WorkSize.x, -margin * 2.0f,
-                           std::max(viewport->WorkSize.x - margin, 0.0f));
-        pos.y = viewport->WorkPos.y +
-                std::clamp(s.menu_y * viewport->WorkSize.y, 0.0f,
-                           std::max(viewport->WorkSize.y - margin, 0.0f));
+void DrawRespecTab() {
+    static long long last_poll_ns = 0;
+    const long long now_ns = SteadyNowNs();
+    if (now_ns - last_poll_ns > 120'000'000ll) {
+        last_poll_ns = now_ns;
+        BbRespec::RequestSnapshotRefresh();
     }
-    ImVec2 target_size(620.0f * base_scale,
-                       std::min(780.0f * base_scale, std::max(320.0f, viewport->WorkSize.y * 0.88f)));
-    if (s.menu_w > 0.0f && s.menu_h > 0.0f && viewport->WorkSize.x > 0.0f &&
-        viewport->WorkSize.y > 0.0f) {
-        target_size.x = std::clamp(s.menu_w * viewport->WorkSize.x, 360.0f * base_scale,
-                                   viewport->WorkSize.x);
-        target_size.y = std::clamp(s.menu_h * viewport->WorkSize.y, 220.0f * base_scale,
-                                   viewport->WorkSize.y);
-    }
-    ImGui::SetNextWindowPos(pos, ImGuiCond_Appearing);
-    ImGui::SetNextWindowSize(target_size, ImGuiCond_Appearing);
-    if (restore_scroll_frames > 0) {
-        ImGui::SetNextWindowScroll(
-            ImVec2(0.0f, std::max(0.0f, s.menu_scroll_y.load(std::memory_order_relaxed)) * base_scale));
-    }
-    bool keep_open = true;
-    if (!ImGui::Begin(
-            BbSettings::MenuText("Bloodborne - Graphics  (Insert / L3+R3)###bbport_settings",
-                                 "Bloodborne — настройки  (Insert / L3+R3)###bbport_settings"),
-            &keep_open, ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
+
+    const bool is_ru = (BbSettings::Get().menu_language == BbSettings::MenuLanguage::Russian);
+    const auto& catalog = BbRespec::GetCatalog();
+    const auto snap = BbRespec::GetSnapshot();
+
+    if (snap.online_blocked) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.10f, 0.10f, 0.75f));
+        ImGui::BeginChild("respec_online_warn", ImVec2(0, 46.0f * base_scale), true);
+        ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.58f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Respec is disabled while Online Co-op is active (Offline only).",
+                               "Респек отключён в сетевом коопе (только оффлайн)."));
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
         return;
     }
-    // Moved or resized: remembered immediately (auto-flushed to bbport.ini once mouse releases).
-    if (!ImGui::IsWindowAppearing() && viewport->WorkSize.x > 0.0f && viewport->WorkSize.y > 0.0f) {
-        const ImVec2 at = ImGui::GetWindowPos();
-        const float fx = (at.x - viewport->WorkPos.x) / viewport->WorkSize.x;
-        const float fy = (at.y - viewport->WorkPos.y) / viewport->WorkSize.y;
-        const float prev_x = s.menu_x.load(std::memory_order_relaxed);
-        const float prev_y = s.menu_y.load(std::memory_order_relaxed);
-        if ((prev_x < -0.45f && (std::abs(at.x - pos.x) >= 1.0f || std::abs(at.y - pos.y) >= 1.0f)) ||
-            (prev_x >= -0.45f && (std::abs(fx - prev_x) * viewport->WorkSize.x >= 1.0f ||
-                                  std::abs(fy - prev_y) * viewport->WorkSize.y >= 1.0f))) {
-            s.menu_x = fx;
-            s.menu_y = fy;
-            MarkDirty();
-        }
-        const ImVec2 cur_sz = ImGui::GetWindowSize();
-        const float fw = cur_sz.x / viewport->WorkSize.x;
-        const float fh = cur_sz.y / viewport->WorkSize.y;
-        const float prev_w = s.menu_w.load(std::memory_order_relaxed);
-        const float prev_h = s.menu_h.load(std::memory_order_relaxed);
-        if ((prev_w <= 0.0f && (std::abs(cur_sz.x - target_size.x) >= 2.0f ||
-                                std::abs(cur_sz.y - target_size.y) >= 2.0f)) ||
-            (prev_w > 0.0f && (std::abs(fw - prev_w) * viewport->WorkSize.x >= 2.0f ||
-                               std::abs(fh - prev_h) * viewport->WorkSize.y >= 2.0f))) {
-            s.menu_w = fw;
-            s.menu_h = fh;
-            MarkDirty();
-        }
-    }
-    // Always readable, even when the rest of the menu is in Russian.
-    static const char* languages[] = {"English", "Русский"};
-    int language = s.menu_language == BbSettings::MenuLanguage::Russian ? 1 : 0;
-    if (ImGui::Combo("Language", &language, languages, 2)) {
-        s.menu_language =
-            language == 1 ? BbSettings::MenuLanguage::Russian : BbSettings::MenuLanguage::English;
-        s.menu_language_chosen = true;
-        BbSettings::Save();
-    }
-    ImGui::Text(BbSettings::MenuText("%.0f FPS  (%.1f ms)", "%.0f FPS  (%.1f мс)"),
-                frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f, frame_ms_avg);
 
-    const bool select_chalice = chalice_tab_select_once.exchange(false, std::memory_order_relaxed);
-    bool settings_tab_active = false;
-    static int last_active_tab = -1;
-    int cur_active_tab = -1;
-    if (ImGui::BeginTabBar("##bbport_main_tabs")) {
-        if (ImGui::BeginTabItem(BbSettings::MenuText("Settings###tab_settings",
-                                                     "Настройки###tab_settings"))) {
-            cur_active_tab = 0;
-            settings_tab_active = true;
+    if (!snap.hooks_ready) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Respec requires Bloodborne v1.09 (eboot.bin mismatch).",
+                               "Респек требует Bloodborne v1.09 (несовпадение eboot.bin)."));
+        return;
+    }
+
+    if (!catalog.loaded || catalog.origins.size() < BbRespec::kOriginCount) {
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.38f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Could not load Origin tables from local gameparam.parambnd.dcx.",
+                               "Не удалось загрузить таблицу происхождений из gameparam.parambnd.dcx."));
+        return;
+    }
+
+    const bool can_edit = snap.in_world && !snap.online_blocked;
+    if (!snap.in_world) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.22f, 0.08f, 0.70f));
+        ImGui::BeginChild("respec_wait_world", ImVec2(0, 40.0f * base_scale), true);
+        ImGui::TextColored(ImVec4(1.0f, 0.86f, 0.48f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Load into a character first — Respec is disabled on Title and Loading screens.",
+                               "Сначала загрузите персонажа — Респек недоступен на титульном экране и загрузке."));
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+    }
+
+    // Draft editor state synced automatically whenever character loads or a commit finishes.
+    static bool draft_initialized = false;
+    static bool last_in_world = false;
+    static std::uint64_t synced_gen = ~0ull;
+    static std::uint8_t draft_origin = 0;
+    static std::array<std::int32_t, BbRespec::StatCount> draft_stats = {10, 10, 10, 10, 10, 10};
+    static int draft_mode = static_cast<int>(BbRespec::Mode::HonestEchoes);
+
+    auto sync_from_snapshot = [&]() {
+        draft_origin = snap.origin < catalog.origins.size() ? snap.origin : 0;
+        draft_stats = snap.stats;
+        draft_initialized = true;
+        synced_gen = snap.generation;
+    };
+
+    if (snap.in_world && (!draft_initialized || !last_in_world || snap.generation != synced_gen)) {
+        sync_from_snapshot();
+    }
+    last_in_world = snap.in_world;
+
+    // Live character header strip.
+    if (snap.in_world) {
+        const auto& cur_org = catalog.origins[snap.origin < catalog.origins.size() ? snap.origin : 0];
+        const std::string& cur_org_name = is_ru ? cur_org.name_ru : cur_org.name_en;
+        ImGui::TextColored(ImVec4(0.92f, 0.85f, 0.65f, 1.0f), "%s: %s  |  %s %d  |  %s: %d",
+                           BbSettings::MenuText("Current", "Текущий"), cur_org_name.c_str(),
+                           BbSettings::MenuText("BL", "Ур."), snap.level,
+                           BbSettings::MenuText("Echoes", "Отголоски"), snap.echoes);
+        ImGui::Spacing();
+    }
+
+    ImGui::BeginDisabled(!can_edit);
+
+    // 1. Mode selector: Honest (Echoes Refund / Cost) vs Free Edit (Unrestricted Sandbox).
+    ImGui::TextDisabled("%s", BbSettings::MenuText("Respec Mode", "Режим респека"));
+    ImGui::RadioButton(BbSettings::MenuText("Honest (Echoes Refund / Cost)",
+                                            "Честный (возврат / оплата отголосками)"),
+                       &draft_mode, static_cast<int>(BbRespec::Mode::HonestEchoes));
+    ImGui::SameLine();
+    ImGui::RadioButton(BbSettings::MenuText("Free Edit (Sandbox)",
+                                            "Свободный (бесплатно)"),
+                       &draft_mode, static_cast<int>(BbRespec::Mode::FreeEdit));
+
+    ImGui::Spacing();
+
+    // 2. Origin (Starting Class) switcher.
+    if (draft_origin >= catalog.origins.size()) {
+        draft_origin = 0;
+    }
+    const auto& sel_org = catalog.origins[draft_origin];
+    char origin_preview[160];
+    std::snprintf(origin_preview, sizeof(origin_preview), "%s (%s %d)",
+                  (is_ru ? sel_org.name_ru : sel_org.name_en).c_str(),
+                  BbSettings::MenuText("Base BL", "Баз. ур."), sel_org.base_level);
+
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::BeginCombo("##respec_origin", origin_preview)) {
+        for (std::size_t i = 0; i < catalog.origins.size(); ++i) {
+            const auto& o = catalog.origins[i];
+            char item_lbl[200];
+            std::snprintf(item_lbl, sizeof(item_lbl),
+                          "%s (BL %d: %d/%d/%d/%d/%d/%d)##org_%zu",
+                          (is_ru ? o.name_ru : o.name_en).c_str(), o.base_level,
+                          o.base_stats[0], o.base_stats[1], o.base_stats[2],
+                          o.base_stats[3], o.base_stats[4], o.base_stats[5], i);
+            const bool selected = (draft_origin == i);
+            if (ImGui::Selectable(item_lbl, selected)) {
+                draft_origin = static_cast<std::uint8_t>(i);
+                for (std::size_t s = 0; s < BbRespec::StatCount; ++s) {
+                    draft_stats[s] = std::max(draft_stats[s], o.base_stats[s]);
+                }
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    const std::string& org_desc = is_ru ? sel_org.desc_ru : sel_org.desc_en;
+    if (!org_desc.empty()) {
+        ImGui::TextDisabled("%s", org_desc.c_str());
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // 3. Attribute editors (VIT / END / STR / SKL / BLT / ARC).
+    static constexpr const char* kStatNamesEn[BbRespec::StatCount] = {
+        "Vitality", "Endurance", "Strength", "Skill", "Bloodtinge", "Arcane",
+    };
+    static constexpr const char* kStatNamesRu[BbRespec::StatCount] = {
+        "Живучесть", "Выносливость", "Сила", "Ловкость", "Оттенок крови", "Тайна",
+    };
+
+    const auto& cur_org_sel = catalog.origins[draft_origin];
+    const float label_col_w = 138.0f * base_scale;
+    const float btn_sm_w = 28.0f * base_scale;
+    const float btn_md_w = 34.0f * base_scale;
+    const float delta_col_w = 54.0f * base_scale;
+
+    for (std::size_t i = 0; i < BbRespec::StatCount; ++i) {
+        const int min_v = cur_org_sel.base_stats[i];
+        int val = std::clamp(draft_stats[i], min_v, BbRespec::kMaxStatValue);
+        draft_stats[i] = val;
+        const int diff = val - snap.stats[i];
+
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s", is_ru ? kStatNamesRu[i] : kStatNamesEn[i]);
+        ImGui::SameLine(label_col_w);
+        ImGui::TextDisabled("[%2d]", min_v);
+        ImGui::SameLine();
+
+        if (ImGui::Button("-10", ImVec2(btn_md_w, 0))) {
+            draft_stats[i] = std::max(min_v, val - 10);
+        }
+        ImGui::SameLine(0.0f, 3.0f * base_scale);
+        if (ImGui::Button("-", ImVec2(btn_sm_w, 0))) {
+            draft_stats[i] = std::max(min_v, val - 1);
+        }
+        ImGui::SameLine(0.0f, 4.0f * base_scale);
+
+        const float avail = ImGui::GetContentRegionAvail().x - btn_sm_w - btn_md_w - delta_col_w -
+                            18.0f * base_scale;
+        ImGui::SetNextItemWidth(std::max(80.0f * base_scale, avail));
+        if (ImGui::SliderInt("##stat", &draft_stats[i], min_v, BbRespec::kMaxStatValue)) {
+            draft_stats[i] = std::clamp(draft_stats[i], min_v, BbRespec::kMaxStatValue);
+        }
+
+        ImGui::SameLine(0.0f, 4.0f * base_scale);
+        if (ImGui::Button("+", ImVec2(btn_sm_w, 0))) {
+            draft_stats[i] = std::min(BbRespec::kMaxStatValue, val + 1);
+        }
+        ImGui::SameLine(0.0f, 3.0f * base_scale);
+        if (ImGui::Button("+10", ImVec2(btn_md_w, 0))) {
+            draft_stats[i] = std::min(BbRespec::kMaxStatValue, val + 10);
+        }
+        ImGui::SameLine(0.0f, 6.0f * base_scale);
+        if (diff > 0) {
+            ImGui::TextColored(ImVec4(0.55f, 0.96f, 0.65f, 1.0f), "(+%d)", diff);
+        } else if (diff < 0) {
+            ImGui::TextColored(ImVec4(1.0f, 0.76f, 0.42f, 1.0f), "(%d)", diff);
+        } else {
+            ImGui::TextDisabled("  -");
+        }
+        ImGui::PopID();
+    }
+
+    ImGui::Spacing();
+
+    // Quick helper buttons: Reset to Origin Base, Max All (99), & Revert.
+    if (ImGui::Button(BbSettings::MenuText("Reset to Origin Base##respec_base",
+                                           "Сбросить до базы класса##respec_base"))) {
+        draft_stats = cur_org_sel.base_stats;
+        PlayOverlaySfx(BbUiSfx::Sound::Select);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(BbSettings::MenuText("Max All (99)##respec_max99",
+                                           "Все по 99##respec_max99"))) {
+        draft_stats.fill(BbRespec::kMaxStatValue);
+        PlayOverlaySfx(BbUiSfx::Sound::Select);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(BbSettings::MenuText("Revert##respec_rev", "Отменить##respec_rev"))) {
+        sync_from_snapshot();
+        PlayOverlaySfx(BbUiSfx::Sound::Select);
+    }
+
+    ImGui::Spacing();
+
+    // 4. Live evaluation & preview card.
+    const auto mode_enum = static_cast<BbRespec::Mode>(draft_mode);
+    const auto plan = BbRespec::EvaluatePlan(catalog, mode_enum, snap.level, snap.echoes,
+                                             draft_origin, draft_stats);
+    const bool has_changes =
+        (draft_origin != snap.origin) || (draft_stats != snap.stats);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.11f, 0.11f, 0.14f, 0.85f));
+    ImGui::PushStyleColor(ImGuiCol_Border,
+                          plan.valid ? ImVec4(0.55f, 0.46f, 0.24f, 0.9f)
+                                     : ImVec4(0.65f, 0.28f, 0.28f, 0.9f));
+    ImGui::BeginChild("respec_preview", ImVec2(0, 96.0f * base_scale), true);
+    ImGui::TextColored(ImVec4(0.95f, 0.86f, 0.58f, 1.0f), "%s: %d -> %d    |    HP: %d -> %d    |    %s: %d -> %d",
+                       BbSettings::MenuText("Blood Level", "Уровень"), snap.level, plan.new_level,
+                       snap.base_max_hp, plan.preview_base_hp,
+                       BbSettings::MenuText("Stamina", "Выносл."),
+                       snap.base_max_stamina, plan.preview_base_stamina);
+
+    if (mode_enum == BbRespec::Mode::FreeEdit) {
+        ImGui::TextColored(ImVec4(0.58f, 0.96f, 0.68f, 1.0f), "%s",
+                           BbSettings::MenuText("Free Edit: 0 Blood Echoes spent or refunded.",
+                                                "Свободный режим: 0 отголосков (без трат и возврата)."));
+    } else {
+        if (plan.echo_delta > 0) {
+            ImGui::TextColored(ImVec4(0.58f, 0.96f, 0.68f, 1.0f),
+                               BbSettings::MenuText("Blood Echoes Refund: +%lld (exact level-up cost)",
+                                                    "Возврат отголосков крови: +%lld (точная стоимость уровней)"),
+                               static_cast<long long>(plan.echo_delta));
+        } else if (plan.echo_delta < 0) {
+            const bool can_afford = (-plan.echo_delta <= static_cast<std::int64_t>(snap.echoes));
+            ImGui::TextColored(can_afford ? ImVec4(1.0f, 0.84f, 0.46f, 1.0f)
+                                          : ImVec4(1.0f, 0.48f, 0.48f, 1.0f),
+                               BbSettings::MenuText("Blood Echoes Cost: -%lld (have %d)",
+                                                    "Стоимость в отголосках: -%lld (есть %d)"),
+                               static_cast<long long>(-plan.echo_delta), snap.echoes);
+        } else {
+            ImGui::TextColored(ImVec4(0.58f, 0.96f, 0.68f, 1.0f), "%s",
+                               BbSettings::MenuText("Same Blood Level: 0 Blood Echoes cost (free respec).",
+                                                    "Тот же уровень крови: 0 отголосков (бесплатный перенос статов)."));
+        }
+    }
+
+    if (!plan.valid && !plan.error_en.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.50f, 0.50f, 1.0f), "%s",
+                           (is_ru ? plan.error_ru : plan.error_en).c_str());
+    } else if (draft_origin != snap.origin) {
+        ImGui::TextColored(ImVec4(0.74f, 0.88f, 1.0f, 1.0f), "%s: %s -> %s",
+                           BbSettings::MenuText("Origin switch", "Смена класса"),
+                           (is_ru ? catalog.origins[snap.origin].name_ru
+                                  : catalog.origins[snap.origin].name_en).c_str(),
+                           (is_ru ? cur_org_sel.name_ru : cur_org_sel.name_en).c_str());
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor(2);
+
+    ImGui::Spacing();
+
+    // 5. Apply button.
+    ImGui::BeginDisabled(!plan.valid || !has_changes);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.46f, 0.34f, 0.14f, 0.95f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.64f, 0.48f, 0.18f, 1.0f));
+    if (ImGui::Button(BbSettings::MenuText("Apply Respec##apply_respec",
+                                           "Применить респек##apply_respec"),
+                      ImVec2(-1.0f, 34.0f * base_scale))) {
+        if (BbRespec::QueueApplyRespec(mode_enum, draft_origin, draft_stats)) {
+            PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+            ShowToast(BbSettings::MenuText("Respec applied!", "Респек применён!"), 2.5f);
+        }
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::EndDisabled();
+
+    ImGui::EndDisabled(); // !can_edit
+
+    const std::string& last_msg = is_ru ? snap.last_message_ru : snap.last_message_en;
+    if (!last_msg.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(
+            snap.last_error ? ImVec4(1.0f, 0.52f, 0.52f, 1.0f) : ImVec4(0.62f, 0.96f, 0.72f, 1.0f),
+            "%s", last_msg.c_str());
+    }
+}
+
+void DrawCheatsTab() {
+    static long long last_poll_ns = 0;
+    const long long now_ns = SteadyNowNs();
+    if (now_ns - last_poll_ns > 120'000'000ll) {
+        last_poll_ns = now_ns;
+        BbCheats::RequestStatusRefresh();
+    }
+
+    const bool is_ru = (BbSettings::Get().menu_language == BbSettings::MenuLanguage::Russian);
+    const auto status = BbCheats::GetStatus();
+
+    if (status.online_blocked) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.10f, 0.10f, 0.75f));
+        ImGui::BeginChild("cheats_online_warn", ImVec2(0, 46.0f * base_scale), true);
+        ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.58f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Cheats are locked and automatically reverted during Online Co-op.",
+                               "Читы заблокированы и автоматически сброшены во время сетевого коопа."));
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        return;
+    }
+
+    if (!status.hooks_ready) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Cheats require Bloodborne v1.09 (eboot.bin mismatch).",
+                               "Читы требуют Bloodborne v1.09 (несовпадение eboot.bin)."));
+        return;
+    }
+
+    const bool can_use = status.in_world && !status.online_blocked;
+    if (!status.in_world) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.22f, 0.08f, 0.70f));
+        ImGui::BeginChild("cheats_wait_world", ImVec2(0, 40.0f * base_scale), true);
+        ImGui::TextColored(ImVec4(1.0f, 0.86f, 0.48f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Load into a character first — Cheats activate only in-game (Offline only).",
+                               "Сначала загрузите персонажа — читы работают только в мире (только оффлайн)."));
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+    } else {
+        ImGui::TextDisabled("%s: %d / %d  |  %s: %d  |  %s: %d",
+                            BbSettings::MenuText("HP", "ОЗ"), status.current_hp, status.max_hp,
+                            BbSettings::MenuText("Insight", "Озарение"), status.current_insight,
+                            BbSettings::MenuText("Echoes", "Отголоски"), status.current_echoes);
+        ImGui::Spacing();
+    }
+
+    ImGui::BeginDisabled(!can_use);
+
+    BbCheats::ToggleState t = status.toggles;
+    bool changed = false;
+
+    ImGui::TextColored(ImVec4(0.92f, 0.82f, 0.55f, 1.0f), "%s",
+                       BbSettings::MenuText("Survivability", "Выживаемость"));
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("God Mode (Never Die — HP stops at 1)",
+                             "Бессмертие (God Mode — ОЗ не падает ниже 1)"),
+        &t.god_mode);
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Invincible (No Damage taken)",
+                             "Неуязвимость (0 входящего урона)"),
+        &t.no_damage);
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Untouchable (No Hit / No Stagger)",
+                             "Неосязаемость (удары не проходят и не сбивают)"),
+        &t.no_hit);
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextColored(ImVec4(0.92f, 0.82f, 0.55f, 1.0f), "%s",
+                       BbSettings::MenuText("Combat & Resources", "Бой и ресурсы"));
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("One-Shot Kill (Player hits kill instantly)",
+                             "Ваншот (любой удар игрока убивает врага)"),
+        &t.one_shot_kill);
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Infinite Stamina",
+                             "Бесконечная выносливость"),
+        &t.inf_stamina);
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Infinite Bullets & Consumables (Vials, Tools, Paper)",
+                             "Бесконечные пули и расходники (фляги, инструменты, бумага)"),
+        &t.inf_consumables);
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Freeze Blood Echoes (never decrease on spend/death)",
+                             "Заморозка отголосков крови (не тратятся и не теряются)"),
+        &t.freeze_echoes);
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextColored(ImVec4(0.92f, 0.82f, 0.55f, 1.0f), "%s",
+                       BbSettings::MenuText("Stealth & World AI", "Скрытность и ИИ врагов"));
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Stealth (Invisible & Silent to enemies)",
+                             "Невидимость и бесшумность (враги не видят и не слышат)"),
+        &t.stealth);
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Freeze Enemy AI",
+                             "Заморозить ИИ врагов"),
+        &t.freeze_ai);
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Disable Enemy Attacks",
+                             "Отключить атаки врагов"),
+        &t.no_enemy_attack);
+
+    // 3-item Flight & Noclip row: Fly ON/OFF | No Map Hit ON/OFF | Fly Hotkey
+    ImGui::Spacing();
+    {
+        bool cap_cleared = false;
+        BbCheats::PollFlyHotkeyCapture(cap_cleared);
+        changed |= ImGui::Checkbox(
+            BbSettings::MenuText("Fly##cl_fly", "Полёт##cl_fly"), &t.fly);
+        ImGui::SameLine();
+        changed |= ImGui::Checkbox(
+            BbSettings::MenuText("No Map Hit##cl_nomaphit", "Сквозь стены##cl_nomaphit"),
+            &t.no_map_hit);
+        ImGui::EndDisabled(); // Allow configuring/disabling Fly Hotkey even before entering world
+        ImGui::SameLine();
+        const bool capturing = BbCheats::IsCapturingFlyHotkey();
+        const std::string hk = BbSettings::GetFlyHotkey();
+        char hk_lbl[64];
+        if (capturing) {
+            std::snprintf(hk_lbl, sizeof(hk_lbl), "%s##cl_fly_hk",
+                          BbSettings::MenuText("Press key...", "Нажмите..."));
+        } else if (hk.empty()) {
+            std::snprintf(hk_lbl, sizeof(hk_lbl), "%s##cl_fly_hk",
+                          BbSettings::MenuText("Fly Key: Off", "Хоткей: Выкл"));
+        } else {
+            std::snprintf(hk_lbl, sizeof(hk_lbl), "%s: %s##cl_fly_hk",
+                          BbSettings::MenuText("Fly Key", "Хоткей"), hk.c_str());
+        }
+        if (CompactButton(hk_lbl)) {
+            if (capturing) {
+                BbCheats::SetCapturingFlyHotkey(false);
+            } else {
+                BbCheats::BeginFlyHotkeyCapture();
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                BbCheats::SetCapturingFlyHotkey(false);
+                BbSettings::SetFlyHotkey("");
+                BbSettings::Save();
+            }
+            ImGui::BeginTooltip();
+            ImGui::TextUnformatted(BbSettings::MenuText(
+                "WASD: Fly along camera | Shift: Fast | Alt/Walk: Slow | Space/Ctrl: Up/Down\n"
+                "LMB: Bind Fly toggle hotkey | RMB or Esc/Delete: Disable hotkey",
+                "WASD: Полёт по камере | Shift: Быстро | Alt/Шаг: Медленно | Space/Ctrl: Вверх/Вниз\n"
+                "ЛКМ: Назначить хоткей полёта | ПКМ или Esc/Delete: Отключить хоткей"));
+            ImGui::EndTooltip();
+        }
+        ImGui::BeginDisabled(!can_use);
+    }
+
+    if (changed) {
+        BbCheats::SetToggles(t);
+        PlayOverlaySfx(BbUiSfx::Sound::Select);
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Insight Editor (0..99).
+    static int insight_input = 0;
+    static bool insight_synced = false;
+    if (status.in_world && !insight_synced) {
+        insight_input = std::clamp(status.current_insight, 0, 99);
+        insight_synced = true;
+    } else if (!status.in_world) {
+        insight_synced = false;
+    }
+
+    ImGui::TextColored(ImVec4(0.92f, 0.82f, 0.55f, 1.0f), "%s",
+                       BbSettings::MenuText("Insight Editor (0 - 99)", "Озарение (0 - 99)"));
+    ImGui::SetNextItemWidth(200.0f * base_scale);
+    ImGui::SliderInt("##cheat_insight", &insight_input, 0, 99);
+    ImGui::SameLine();
+    if (ImGui::Button(BbSettings::MenuText("Apply##set_ins", "Задать##set_ins"))) {
+        if (BbCheats::QueueSetInsight(insight_input)) {
+            PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+        }
+    }
+    ImGui::SameLine();
+    for (int preset : {0, 15, 40, 99}) {
+        char plbl[24];
+        std::snprintf(plbl, sizeof(plbl), "%d##ins_%d", preset, preset);
+        if (ImGui::SmallButton(plbl)) {
+            insight_input = preset;
+            if (BbCheats::QueueSetInsight(preset)) {
+                PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+            }
+        }
+        if (preset != 99) {
+            ImGui::SameLine();
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Quick Actions.
+    ImGui::TextColored(ImVec4(0.92f, 0.82f, 0.55f, 1.0f), "%s",
+                       BbSettings::MenuText("Instant Actions", "Мгновенные действия"));
+    if (ImGui::Button(BbSettings::MenuText("Full Heal & Cure Status##cheat_heal",
+                                           "Полное лечение и снятие статусов##cheat_heal"))) {
+        if (BbCheats::QueueFullRecover()) {
+            PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+            ShowToast(BbSettings::MenuText("Fully healed!", "Полностью восстановлено!"), 2.0f);
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(BbSettings::MenuText("Kill Nearby Enemies (35m)##cheat_kill",
+                                           "Убить врагов рядом (35м)##cheat_kill"))) {
+        if (BbCheats::QueueKillNearbyEnemies(35.0f)) {
+            PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+        }
+    }
+    ImGui::TextDisabled("%s", BbSettings::MenuText(
+                                  "Kill Nearby targets hostile enemies only — friendly NPCs are untouched.",
+                                  "«Убить врагов рядом» бьёт только по враждебным мобам — мирные NPC в безопасности."));
+
+    ImGui::Spacing();
+
+    // Panic / Reset button.
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.45f, 0.14f, 0.14f, 0.90f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.62f, 0.20f, 0.20f, 1.0f));
+    if (ImGui::Button(BbSettings::MenuText("Disable All Cheats##cheat_reset",
+                                           "Отключить все читы##cheat_reset"),
+                      ImVec2(-1.0f, 30.0f * base_scale))) {
+        BbCheats::DisableAll();
+        PlayOverlaySfx(BbUiSfx::Sound::Select);
+        ShowToast(BbSettings::MenuText("All cheats disabled.", "Все читы отключены."), 2.0f);
+    }
+    ImGui::PopStyleColor(2);
+
+    ImGui::EndDisabled(); // !can_use
+
+    const std::string& last_msg = is_ru ? status.last_message_ru : status.last_message_en;
+    if (!last_msg.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(
+            status.last_error ? ImVec4(1.0f, 0.52f, 0.52f, 1.0f) : ImVec4(0.62f, 0.96f, 0.72f, 1.0f),
+            "%s", last_msg.c_str());
+    }
+}
+
+// Shared Settings tab body rendered by both Classic (ImGui) and Native (Grimoire) God Menu themes.
+void DrawSettingsTabBody(bool& keep_open) {
+    auto& s = BbSettings::Get();
             ToyPadSection();
 
             ImGui::SeparatorText(BbSettings::MenuText("Anti-Aliasing & Upscaler", "Сглаживание и апскейлер"));
@@ -2629,7 +3419,7 @@ void Menu() {
         if (ImGui::Checkbox(BbSettings::MenuText("Menu & Co-op UI Sounds", "Звуки меню и коопа"), &ui_sfx)) {
             Store(s.ui_sfx, ui_sfx, true);
             if (ui_sfx) {
-                BbUiSfx::Play(BbUiSfx::Sound::Select);
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
             }
         }
         Hint(BbSettings::MenuText(
@@ -2894,7 +3684,9 @@ void Menu() {
                 std::vector<std::string> down;
                 if (keys) {
                     for (int sc = 4; sc < std::min(num_keys, int(SDL_SCANCODE_COUNT)); ++sc) {
-                        if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_INSERT || !keys[sc]) continue;
+                        if (sc == SDL_SCANCODE_ESCAPE ||
+                            (sc == SDL_SCANCODE_INSERT && rebinding_action != BbSettings::KeyGodMenu) ||
+                            !keys[sc]) continue;
                         const char* raw_name = SDL_GetScancodeName(SDL_Scancode(sc));
                         if (!raw_name || !*raw_name) continue;
                         std::string name = raw_name;
@@ -3294,42 +4086,211 @@ void Menu() {
     }
     ImGui::TextDisabled("%s", BbSettings::MenuText("Settings are saved to bbport.ini",
                                              "Настройки сохраняются в bbport.ini"));
+}
 
-    // Restore saved scroll on open (2 frames so collapsed/expanded sections finish laying out),
-    // then track live scroll offset & debounced auto-save (`350 ms` after mouse/scroll settles):
+// God Menu dispatcher: renders either the Native (Open Grimoire Book) theme or Classic ImGui window.
+void Menu() {
+    auto& s = BbSettings::Get();
+    static int last_active_tab = -1;
+    static int pending_classic_tab = -1;
+    static bool was_native_theme = false;
+
+    const bool want_native =
+        (s.god_menu_theme.load(std::memory_order_relaxed) == BbSettings::GodMenuThemeNative) &&
+        BbGrimoireArt::IsReady();
+    if (want_native) {
+        if (!was_native_theme) {
+            if (last_active_tab >= 0) {
+                BbGodMenuGrimoire::SetActiveTab(last_active_tab);
+            }
+            BbGodMenuGrimoire::OnOpenChanged(true);
+            was_native_theme = true;
+        }
+        BbGodMenuGrimoire::Callbacks cb{};
+        cb.fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f;
+        cb.frame_ms = frame_ms_avg;
+        cb.coop_active = bbcoop_active();
+        cb.select_chalice_once = chalice_tab_select_once.exchange(false, std::memory_order_relaxed);
+        cb.close_menu = []() { SetOpen(false); };
+        cb.show_toast = [](const char* text, float dur) { ShowToast(text, dur); };
+        cb.draw_settings_tab = []() {
+            bool keep_open = true;
+            DrawSettingsTabBody(keep_open);
+            if (!keep_open) {
+                SetOpen(false);
+            }
+        };
+        cb.draw_chalices_tab = []() { DrawChaliceGlyphsTab(); };
+        cb.draw_coop_tab = []() { BbCoopHud::DrawSettingsSection(dirty); };
+        BbGodMenuGrimoire::Draw(cb);
+        last_active_tab = BbGodMenuGrimoire::GetActiveTab();
+        if (dirty && !ImGui::IsAnyMouseDown() && (SteadyNowNs() - last_dirty_ns) >= 350'000'000LL) {
+            dirty = false;
+            BbSettings::Save();
+        }
+        return;
+    }
+    if (was_native_theme) {
+        pending_classic_tab = BbGodMenuGrimoire::GetActiveTab();
+        was_native_theme = false;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    // Where it was moved & sized last (bbport.ini menu_pos / menu_size / menu_scroll), kept on screen.
+    ImVec2 pos(viewport->WorkPos.x + 40.0f * base_scale, viewport->WorkPos.y + 40.0f * base_scale);
+    if (s.menu_x >= -0.45f && s.menu_y >= -0.45f) {
+        const float margin = 80.0f * base_scale;
+        pos.x = viewport->WorkPos.x +
+                std::clamp(s.menu_x * viewport->WorkSize.x, -margin * 2.0f,
+                           std::max(viewport->WorkSize.x - margin, 0.0f));
+        pos.y = viewport->WorkPos.y +
+                std::clamp(s.menu_y * viewport->WorkSize.y, 0.0f,
+                           std::max(viewport->WorkSize.y - margin, 0.0f));
+    }
+    ImVec2 target_size(620.0f * base_scale,
+                       std::min(780.0f * base_scale, std::max(320.0f, viewport->WorkSize.y * 0.88f)));
+    if (s.menu_w > 0.0f && s.menu_h > 0.0f && viewport->WorkSize.x > 0.0f &&
+        viewport->WorkSize.y > 0.0f) {
+        target_size.x = std::clamp(s.menu_w * viewport->WorkSize.x, 360.0f * base_scale,
+                                   viewport->WorkSize.x);
+        target_size.y = std::clamp(s.menu_h * viewport->WorkSize.y, 220.0f * base_scale,
+                                   viewport->WorkSize.y);
+    }
+    ImGui::SetNextWindowPos(pos, ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(target_size, ImGuiCond_Appearing);
+    if (restore_scroll_frames > 0) {
+        ImGui::SetNextWindowScroll(
+            ImVec2(0.0f, std::max(0.0f, s.menu_scroll_y.load(std::memory_order_relaxed)) * base_scale));
+    }
+    bool keep_open = true;
+    const std::string god_key = BbSettings::GetKeyBinding(BbSettings::KeyGodMenu);
+    const std::string god_key_disp = god_key.empty() ? std::string("Insert") : god_key;
+    char title_buf[192];
+    std::snprintf(title_buf, sizeof(title_buf),
+                  BbSettings::MenuText("Bloodborne - God Menu  (%s / L3+R3)###bbport_settings",
+                                       "Bloodborne — God Menu  (%s / L3+R3)###bbport_settings"),
+                  god_key_disp.c_str());
+    if (!ImGui::Begin(title_buf, &keep_open, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+    // Moved or resized: remembered immediately (auto-flushed to bbport.ini once mouse releases).
+    if (!ImGui::IsWindowAppearing() && viewport->WorkSize.x > 0.0f && viewport->WorkSize.y > 0.0f) {
+        const ImVec2 at = ImGui::GetWindowPos();
+        const float fx = (at.x - viewport->WorkPos.x) / viewport->WorkSize.x;
+        const float fy = (at.y - viewport->WorkPos.y) / viewport->WorkSize.y;
+        const float prev_x = s.menu_x.load(std::memory_order_relaxed);
+        const float prev_y = s.menu_y.load(std::memory_order_relaxed);
+        if ((prev_x < -0.45f && (std::abs(at.x - pos.x) >= 1.0f || std::abs(at.y - pos.y) >= 1.0f)) ||
+            (prev_x >= -0.45f && (std::abs(fx - prev_x) * viewport->WorkSize.x >= 1.0f ||
+                                  std::abs(fy - prev_y) * viewport->WorkSize.y >= 1.0f))) {
+            s.menu_x = fx;
+            s.menu_y = fy;
+            MarkDirty();
+        }
+        const ImVec2 cur_sz = ImGui::GetWindowSize();
+        const float fw = cur_sz.x / viewport->WorkSize.x;
+        const float fh = cur_sz.y / viewport->WorkSize.y;
+        const float prev_w = s.menu_w.load(std::memory_order_relaxed);
+        const float prev_h = s.menu_h.load(std::memory_order_relaxed);
+        if ((prev_w <= 0.0f && (std::abs(cur_sz.x - target_size.x) >= 2.0f ||
+                                std::abs(cur_sz.y - target_size.y) >= 2.0f)) ||
+            (prev_w > 0.0f && (std::abs(fw - prev_w) * viewport->WorkSize.x >= 2.0f ||
+                               std::abs(fh - prev_h) * viewport->WorkSize.y >= 2.0f))) {
+            s.menu_w = fw;
+            s.menu_h = fh;
+            MarkDirty();
+        }
+    }
+    // Always readable, even when the rest of the menu is in Russian.
+    static const char* languages[] = {"English", "Русский"};
+    int language = s.menu_language == BbSettings::MenuLanguage::Russian ? 1 : 0;
+    if (ImGui::Combo("Language", &language, languages, 2)) {
+        s.menu_language =
+            language == 1 ? BbSettings::MenuLanguage::Russian : BbSettings::MenuLanguage::English;
+        s.menu_language_chosen = true;
+        BbSettings::Save();
+    }
+    {
+        static const char* themes_en[] = {"Classic (ImGui)", "Native (Grimoire)"};
+        static const char* themes_ru[] = {"Классический (ImGui)", "Нативный (Гримуар)"};
+        const char** theme_list =
+            (s.menu_language == BbSettings::MenuLanguage::Russian) ? themes_ru : themes_en;
+        int theme_idx =
+            (s.god_menu_theme.load(std::memory_order_relaxed) == BbSettings::GodMenuThemeNative) ? 1 : 0;
+        if (ImGui::Combo(BbSettings::MenuText("Menu Theme", "Стиль меню"), &theme_idx, theme_list, 2)) {
+            s.god_menu_theme = (theme_idx == 1) ? BbSettings::GodMenuThemeNative
+                                                : BbSettings::GodMenuThemeClassic;
+            BbSettings::Save();
+            PlayOverlaySfx(BbUiSfx::Sound::Select);
+        }
+    }
+    ImGui::Text(BbSettings::MenuText("%.0f FPS  (%.1f ms)", "%.0f FPS  (%.1f мс)"),
+                frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f, frame_ms_avg);
+
+    const bool select_chalice = chalice_tab_select_once.exchange(false, std::memory_order_relaxed);
+    const int force_tab = pending_classic_tab;
+    pending_classic_tab = -1;
+    auto tab_flag = [&](int idx, bool extra = false) -> ImGuiTabItemFlags {
+        return (extra || force_tab == idx) ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+    };
+    bool settings_tab_active = false;
+    int cur_active_tab = -1;
+    if (ImGui::BeginTabBar("##bbport_main_tabs")) {
+        if (ImGui::BeginTabItem(BbSettings::MenuText("Settings###tab_settings",
+                                                     "Настройки###tab_settings"),
+                                nullptr, tab_flag(0))) {
+            cur_active_tab = 0;
+            settings_tab_active = true;
+            DrawSettingsTabBody(keep_open);
             ImGui::EndTabItem();
         }
-        const ImGuiTabItemFlags chalice_flags =
-            select_chalice ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
         if (ImGui::BeginTabItem(BbSettings::MenuText("Chalice Glyphs###tab_chalice",
                                                      "Глифы Чаш###tab_chalice"),
-                                nullptr, chalice_flags)) {
+                                nullptr, tab_flag(1, select_chalice))) {
             cur_active_tab = 1;
             DrawChaliceGlyphsTab();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(BbSettings::MenuText("Item Spawner###tab_spawner",
-                                                     "Спавнер###tab_spawner"))) {
+                                                     "Спавнер###tab_spawner"),
+                                nullptr, tab_flag(2))) {
             cur_active_tab = 2;
             DrawItemSpawnerTab();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(BbSettings::MenuText("Blood Gems###tab_gems",
-                                                     "Самоцветы###tab_gems"))) {
+                                                     "Самоцветы###tab_gems"),
+                                nullptr, tab_flag(3))) {
             cur_active_tab = 3;
             DrawBloodGemsTab();
             ImGui::EndTabItem();
         }
-        if (bbcoop_active() &&
-            ImGui::BeginTabItem(BbSettings::MenuText("Co-op HUD###tab_coop", "Co-op HUD###tab_coop"))) {
+        if (ImGui::BeginTabItem(BbSettings::MenuText("Respec###tab_respec",
+                                                     "Респек###tab_respec"),
+                                nullptr, tab_flag(4))) {
             cur_active_tab = 4;
+            DrawRespecTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(BbSettings::MenuText("Cheats###tab_cheats",
+                                                     "Читы###tab_cheats"),
+                                nullptr, tab_flag(5))) {
+            cur_active_tab = 5;
+            DrawCheatsTab();
+            ImGui::EndTabItem();
+        }
+        if (bbcoop_active() &&
+            ImGui::BeginTabItem(BbSettings::MenuText("Co-op HUD###tab_coop", "Co-op HUD###tab_coop"),
+                                nullptr, tab_flag(6))) {
+            cur_active_tab = 6;
             BbCoopHud::DrawSettingsSection(dirty);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
     }
     if (cur_active_tab >= 0 && last_active_tab >= 0 && cur_active_tab != last_active_tab) {
-        BbUiSfx::Play(BbUiSfx::Sound::TabSwitch);
+        PlayOverlaySfx(BbUiSfx::Sound::TabSwitch);
     }
     if (cur_active_tab >= 0) {
         last_active_tab = cur_active_tab;
@@ -6699,7 +7660,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     info.Device = instance.GetDevice();
     info.QueueFamily = instance.GetGraphicsQueueFamilyIndex();
     info.Queue = instance.GetGraphicsQueue();
-    info.DescriptorPoolSize = 256;
+    info.DescriptorPoolSize = 512;
     info.MinImageCount = std::max(image_count, 2u);
     info.ImageCount = std::max(image_count, 2u);
     info.UseDynamicRendering = true;
@@ -6782,7 +7743,11 @@ bool IsTokenDownNow(const std::string& tok) {
     return keys && int(sc) < num_keys && keys[sc];
 }
 
-bool MatchesHotkeyBinding(int action, const SDL_Event& event) {
+bool MatchesHotkeyString(const std::string& raw, const SDL_Event& event) {
+    if (raw.empty() || raw == "None" || raw == "none" || raw == "Off" || raw == "off" ||
+        raw == "Unbound") {
+        return false;
+    }
     std::string ev_tok;
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
         const char* raw_name = SDL_GetScancodeName(event.key.scancode);
@@ -6804,9 +7769,6 @@ bool MatchesHotkeyBinding(int action, const SDL_Event& event) {
         }
     }
     if (ev_tok.empty()) return false;
-
-    const std::string raw = BbSettings::GetKeyBinding(action);
-    if (raw.empty() || raw == "None" || raw == "none" || raw == "Unbound") return false;
 
     auto trim = [](std::string s) {
         const auto a = s.find_first_not_of(" \t");
@@ -6868,9 +7830,30 @@ bool MatchesHotkeyBinding(int action, const SDL_Event& event) {
     return false;
 }
 
+bool MatchesHotkeyBinding(int action, const SDL_Event& event) {
+    return MatchesHotkeyString(BbSettings::GetKeyBinding(action), event);
+}
+
 bool TryHandleDebugHotkeys(const SDL_Event& event) {
     if (BbGameMenu::CapturesInput() || BbGameMenu::InCaptureCooldown()) {
         return false;
+    }
+    if (!menu_open.load(std::memory_order_relaxed) && !BbCheats::IsCapturingFlyHotkey()) {
+        const std::string fly_hk = BbSettings::GetFlyHotkey();
+        if (!fly_hk.empty() && MatchesHotkeyString(fly_hk, event)) {
+            bool now_on = false;
+            bool blocked = false;
+            BbCheats::ToggleFlyFromHotkey(now_on, blocked);
+            if (blocked) {
+                ShowToast(BbSettings::MenuText("Fly is Offline-only",
+                                               "Полёт доступен только в офлайне"));
+            } else {
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+                ShowToast(now_on ? BbSettings::MenuText("Fly: ON", "Полёт: ВКЛ")
+                                 : BbSettings::MenuText("Fly: OFF", "Полёт: ВЫКЛ"));
+            }
+            return true;
+        }
     }
     if (MatchesHotkeyBinding(BbSettings::KeyCameraFollow, event)) {
         auto& s = BbSettings::Get();
@@ -6965,12 +7948,17 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
-        if (is_open && rebinding_action >= 0) {
+        if (is_open && (rebinding_action >= 0 || BbCheats::IsCapturingFlyHotkey())) {
             return true;
         }
-        if (down && !event.key.repeat &&
-            (event.key.key == SDLK_INSERT || (is_open && event.key.key == SDLK_ESCAPE))) {
-            SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
+        const bool god_key_match =
+            down && !event.key.repeat &&
+            !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() &&
+            (BbSettings::GetKeyBinding(BbSettings::KeyGodMenu).empty()
+                 ? (event.key.key == SDLK_INSERT)
+                 : MatchesHotkeyBinding(BbSettings::KeyGodMenu, event));
+        if (god_key_match || (down && !event.key.repeat && is_open && event.key.key == SDLK_ESCAPE)) {
+            SetOpen(god_key_match ? !is_open : false);
             return true;
         }
         // While the modal text prompt (Team Code / Invite Name / Chalice Glyph) is active and the
@@ -7069,10 +8057,23 @@ bool HandleEvent(const SDL_Event& event) {
             if (button >= 0 && event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                 io.AddMouseButtonEvent(button, false);
             }
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() &&
+                !BbCoopHud::TakesEvents() &&
+                MatchesHotkeyBinding(BbSettings::KeyGodMenu, event)) {
+                SetOpen(true);
+                return true;
+            }
             if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && TryHandleDebugHotkeys(event)) {
                 return true;
             }
             return false;
+        }
+        if (is_open && rebinding_action < 0 && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+            !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() &&
+            MatchesHotkeyBinding(BbSettings::KeyGodMenu, event)) {
+            SetOpen(false);
+            return true;
         }
         if (is_open && rebinding_action >= 0) {
             if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
@@ -7299,6 +8300,11 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
 
     BbCoopHud::SyncFrame(base_scale, menu_open);
     BbCoopHud::PrepareTextures(menu_open, false);
+    if (menu_open) {
+        // Decode official Grimoire & 7 item-icon atlases once (used by Native Grimoire and
+        // Classic Item Spawner icon Grid/List views alike).
+        BbCoopHud::EnsureGrimoireArt();
+    }
 
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();

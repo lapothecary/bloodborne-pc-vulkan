@@ -43,6 +43,12 @@ bool HandleKeyDown(SDL_Keycode key, bool repeat, bool overlay_takes_events, bool
 /// Pre-NewFrame hook: lazily uploads Bloodborne menu art, gauges, map charts, and party portraits.
 void PrepareTextures(bool menu_open, bool quit_open);
 
+/// Lazily decodes Bloodborne's Open Grimoire UI textures & menu font (works in both Offline & Online).
+void EnsureGrimoireArt();
+
+/// Returns Bloodborne's authentic serif menu font (or fallback sans font before EnsureGrimoireArt()).
+ImFont* GrimoireFont();
+
 /// Inside ImGui::NewFrame(): draws all active co-op HUD layers and modal screens.
 void Draw(vk::Rect2D game, bool menu_open, bool quit_open);
 

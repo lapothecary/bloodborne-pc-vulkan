@@ -10,6 +10,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "sdl_window.h"
+#include "bbport_cheats.h"
 #include "bbport_cursor.h"
 #include "bbport_frame_rate.h"
 #include "bbport_game_menu.h"
@@ -95,6 +96,7 @@ extern "C" void bbgpu_filter_pad(uint32_t* buttons, const uint8_t* sticks) {
             filter(buttons, sticks);
         }
     }
+    BbCheats::FilterPadInput(buttons, sticks);
 }
 
 namespace Frontend {

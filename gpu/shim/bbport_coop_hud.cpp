@@ -43,6 +43,8 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
+
+extern "C" int runtime_file_host_path(const char* guest, char* out, std::size_t size);
 #include "vulkan/instance.h"
 
 #ifdef _WIN32
@@ -300,8 +302,16 @@ bool tried = false;
 
 std::vector<std::uint8_t> ReadGameFile(const char* relative) {
     std::vector<std::uint8_t> bytes;
-    char path[1024];
-    if (!bbcoop_game_file((std::string("dvdroot_ps4/") + relative).c_str(), path, sizeof(path))) {
+    char path[1024] = {};
+    bool resolved =
+        bbcoop_game_file((std::string("dvdroot_ps4/") + relative).c_str(), path, sizeof(path)) != 0;
+    if (!resolved || !path[0]) {
+        path[0] = '\0';
+        resolved = runtime_file_host_path((std::string("/app0/dvdroot_ps4/") + relative).c_str(),
+                                          path, sizeof(path)) == 0 &&
+                   path[0] != '\0';
+    }
+    if (!resolved) {
         return bytes;
     }
     if (FILE* f = std::fopen(path, "rb")) {
@@ -320,7 +330,14 @@ void Load() {
     if (tried) {
         return;
     }
-    tried = true;
+    // Retry lazily if /app0 isn't mounted yet; latch permanently once common.tpf.dcx is readable.
+    static auto last_attempt = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last_attempt.time_since_epoch().count() != 0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_attempt).count() < 500) {
+        return;
+    }
+    last_attempt = now;
     std::map<std::string, std::optional<BbGameArt::TpfFile>> files;
     int loaded = 0;
     for (int i = 0; i < PieceCount; ++i) {
@@ -366,6 +383,9 @@ void Load() {
     }
     std::printf("Overlay: the menus use %d of %d pieces of the game's menu art%s\n", loaded,
                 int(PieceCount), font ? " and its menu font" : " (the game's font did not load)");
+    if (loaded > 0 || BbGrimoireArt::IsReady()) {
+        tried = true;
+    }
     CoopArt::Load();
 }
 
@@ -6494,6 +6514,17 @@ void PrepareTextures(bool menu_open, bool quit_open) {
     if (Compass::shown && !menu_open && !quit_open && !Team::open && !Joining::open && !Map::open) {
         Compass::RefreshPortraits();
     }
+}
+
+void EnsureGrimoireArt() {
+    if (!initialized) {
+        return;
+    }
+    MenuArt::Load();
+}
+
+ImFont* GrimoireFont() {
+    return MenuArt::Font();
 }
 
 void Draw(vk::Rect2D game, bool menu_open, bool quit_open) {
