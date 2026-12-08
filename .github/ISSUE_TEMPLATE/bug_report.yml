@@ -1,0 +1,101 @@
+name: Bug Report / Сообщение о баге
+description: Report a crash, freeze, stutter, visual glitch, or gameplay bug / Сообщить о вылете, фризе, графическом или геймплейном баге
+title: "[BUG] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **No need to type your CPU, GPU, driver, OS, resolution, or game settings manually!**
+        Everything — including your hardware passport, build version, active settings, Crash Black-Box dumps (`crash-*.log`), stutter logs (`bb_hitch.log`), and missing shader recipes (`recipes/unknown_recipes.bbrc`) — is recorded automatically inside your **`logs/`** folder.
+
+        **Не нужно вручную вписывать процессор, видеокарту, драйвер, ОС и настройки игры!**
+        Всё это (плюс дампы крашей, логи статтеров и новые шейдерные рецепты) уже автоматически сохраняется в папке **`logs/`**.
+
+  - type: dropdown
+    id: bug_type
+    attributes:
+      label: What kind of bug is this? / Тип проблемы
+      options:
+        - Crash / Вылет (CTD or crash dialog)
+        - Freeze / Hang / Black screen / Зависание или чёрный экран
+        - Stutter / Micro-lag / FPS drop / Статтеры, микролаги или просадки FPS
+        - Visual / Graphics glitch / Графический баг (lighting, shadows, water, Bloom, DoF, AA, colors)
+        - Audio / Звук (missing, crackling, desync)
+        - Controls / Input / Camera / Управление, мышь, геймпад или камера
+        - UI / Menus / God Menu (Insert) / Launcher / Интерфейс, меню или лаунчер
+        - Multiplayer / Seamless Co-op / Онлайн и кооператив
+        - Startup / Launch failure / Не запускается
+        - Other / Другое
+    validations:
+      required: true
+
+  - type: dropdown
+    id: when_happens
+    attributes:
+      label: When does it appear? / Когда возникает проблема?
+      options:
+        - On startup / before Title Screen (При запуске / до главного меню)
+        - Main menu / Character Select / Loading screen (Главное меню / выбор персонажа / экран загрузки)
+        - During gameplay — reproducible every time (Во время игры — воспроизводится стабильно)
+        - During gameplay — random / after a long session (Во время игры — случайно / после долгой игры)
+        - Specific boss, attack, cutscene, or warp (Конкретный босс, атака, катсцена или телепорт)
+        - Opening menus / Insert / changing settings (При открытии меню / Insert / смене настроек)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: Reproducibility / Как часто повторяется?
+      options:
+        - Always (100% reproducible) / Всегда (100%)
+        - Often (most sessions) / Часто
+        - Sometimes / Randomly / Иногда или случайно
+        - Happened once / Случилось один раз
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: context
+    attributes:
+      label: Game mode & setup / Режим игры и условия
+      description: Check all that apply / Отметьте всё подходящее
+      options:
+        - label: Offline mode / Офлайн-режим
+        - label: Offline Chalice Glyphs enabled / Включены офлайн-глифы Чаш
+        - label: Yharnam Together Seamless Co-op (Online) / Онлайн кооп (Yharnam Together)
+        - label: Using third-party mods, custom patches, or ReShade / Стоят сторонние моды, патчи или ReShade
+        - label: Confirmed on the latest GitHub release / Проверено на последнем релизе
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description, location & steps / Суть проблемы, локация и шаги
+      description: |
+        Tell us **what happened**, **where** (location/boss/menu), and **how to reproduce it**.
+        If toggling any setting in `System` or `Insert` (e.g. `DoF`, `Bloom`, `Upscaler`, `Frame Gen`, `Cloth Physics`, `SSAO/SSGI`) changes or fixes it, please mention that too — it helps us pinpoint the exact root cause!
+      placeholder: |
+        Location / Boss: e.g. Rom's Moonside Lake / Laurence Phase 2 / Hunter's Dream
+        What happened: ...
+        Steps to reproduce: ...
+        Does changing any setting affect it?: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs_and_media
+    attributes:
+      label: Attach `logs/` folder (.zip) + Screenshots / Архив папки `logs/` (.zip) и скриншоты
+      description: |
+        1. Right-click the **`logs`** folder next to `Bloodborne.exe` / `play.sh` → **Compress to ZIP** → drag & drop **`logs.zip`** into the box below.
+           *(This gives us your full hardware/settings passport, crash black-box dumps, stutter traces, and any new shader recipes automatically.)*
+        2. If `logs.zip` is larger than GitHub's 25 MB upload limit (many old logs), zip just the latest `YYYYMMDD_HHMMSS.log`, any `crash-*.log`, `bb_hitch.log`, and `recipes/unknown_recipes.bbrc`.
+        3. For visual/UI bugs, also drag & drop a screenshot or short clip. *(Only if the game crashed **before** creating `logs/`, mention your OS, GPU, and release version here.)*
+
+        1. Нажмите ПКМ по папке **`logs`** рядом с `Bloodborne.exe` / `play.sh` → **Сжать в ZIP** → перетащите **`logs.zip`** сюда.
+        2. Если архив больше 25 МБ (из-за старых сессий), заархивируйте последний `YYYYMMDD_HHMMSS.log`, все `crash-*.log`, `bb_hitch.log` и `recipes/unknown_recipes.bbrc`.
+        3. Для визуальных багов приложите скриншот или короткое видео. *(Если игра упала ещё до создания папки `logs/`, укажите здесь ОС, видеокарту и версию релиза.)*
+      placeholder: Drag & drop logs.zip and screenshots/video here...
+    validations:
+      required: true

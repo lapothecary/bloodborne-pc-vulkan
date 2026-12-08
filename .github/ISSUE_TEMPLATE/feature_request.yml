@@ -1,0 +1,37 @@
+name: Feature Request / Предложение фичи
+description: Suggest a rendering feature, QoL option, God Menu tool, or launcher improvement / Предложить новую функцию или улучшение
+title: "[FEATURE] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category / Категория
+      options:
+        - Graphics & Rendering / Графика и рендер
+        - Performance, Upscaling & Frame Gen / Производительность, апскейлеры и Frame Gen
+        - Controls, Mouse & Camera / Управление, мышь и камера
+        - God Menu (Insert) & QoL / Меню на Insert и удобства
+        - Seamless Co-op & Chalices / Кооп и подземелья Чаш
+        - Launcher & Auto-Updater / Лаунчер и обновления
+        - Other / Другое
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Feature description / Описание идеи
+      description: Describe what you'd like to see added or improved / Опишите, что вы хотите добавить или улучшить
+      placeholder: Clear description of the feature or improvement...
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why it helps (optional) / Чем это поможет (опционально)
+      description: Explain the use case or problem it solves / Какую задачу или неудобство это решает?
+      placeholder: Optional context, examples, or mockups...
+    validations:
+      required: false
