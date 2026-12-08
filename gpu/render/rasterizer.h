@@ -1837,6 +1837,8 @@ private:
     /// steady_clock nanoseconds of the last submission (written by both pipeline stages).
     std::atomic<s64> last_flush_ns{0};
     mutable std::atomic<VAddr> mt_scene_depth_addr{0};
+    VideoCore::ImageId last_scene_depth_id{};
+    u64 last_scene_depth_uid{0};
     std::mutex fused_gamma_mutex;
     FusedGammaDisplay fused_gamma_display{};
 };

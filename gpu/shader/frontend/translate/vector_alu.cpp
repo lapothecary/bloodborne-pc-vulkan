@@ -2,6 +2,7 @@
 // VOP1/VOP2/VOP3/VOPC/VOP3P dispatch. Plain arithmetic is written here as the operation on
 // its sources (read in operand order) through the Vop* templates; instructions with more to
 // them are in vector_alu_ops.cpp.
+#include <limits>
 #include <type_traits>
 
 #include "shader/frontend/translate/translate.h"
@@ -166,6 +167,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_SUBREV_F32:
         return VopBinary<F32>(inst, [&](F32 a, F32 b) { return ir.FPSub(b, a); });
     case Opcode::V_MAC_LEGACY_F32:
+        return V_MAC_LEGACY_F32(inst);
     case Opcode::V_MAC_F32:
         return V_MAC_F32(inst);
     case Opcode::V_MUL_LEGACY_F32:
@@ -323,16 +325,25 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_EXP_F32:
         return VopUnary<F32>(inst, [&](F32 a) { return ir.FPExp2(a); });
     case Opcode::V_LOG_CLAMP_F32:
+        return VopUnary<F32>(inst, [&](F32 a) {
+            return ClampFiniteF32(ir.FPLog2(a), std::numeric_limits<float>::max());
+        });
     case Opcode::V_LOG_F32:
         return VopUnary<F32>(inst, [&](F32 a) { return ir.FPLog2(a); });
+    case Opcode::V_RCP_CLAMP_F32:
+        return VopUnary<F32>(inst, [&](F32 a) {
+            return ClampFiniteF32(ir.FPRecip(a), std::numeric_limits<float>::max());
+        });
     case Opcode::V_RCP_F32:
     case Opcode::V_RCP_IFLAG_F32:
-    case Opcode::V_RCP_CLAMP_F32:
         return VopUnary<F32>(inst, [&](F32 a) { return ir.FPRecip(a); });
     case Opcode::V_RCP_LEGACY_F32:
         return V_RCP_LEGACY_F32(inst);
-    case Opcode::V_RSQ_F32:
     case Opcode::V_RSQ_CLAMP_F32:
+        return VopUnary<F32>(inst, [&](F32 a) {
+            return ClampFiniteF32(ir.FPRecipSqrt(a), std::numeric_limits<float>::max());
+        });
+    case Opcode::V_RSQ_F32:
     case Opcode::V_RSQ_LEGACY_F32:
         return VopUnary<F32>(inst, [&](F32 a) { return ir.FPRecipSqrt(a); });
     case Opcode::V_SQRT_F32:
@@ -518,6 +529,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
 
     // VOP3a
     case Opcode::V_MAD_LEGACY_F32:
+        return V_MAD_LEGACY_F32(inst);
     case Opcode::V_MAD_F32:
         return VopTernary<F32>(
             inst, [&](F32 a, F32 b, F32 c) { return ir.FPAdd(ir.FPMul(a, b), c); });

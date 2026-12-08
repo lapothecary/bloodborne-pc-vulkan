@@ -258,13 +258,17 @@ bool IsOpt56Pack5ShaderHash(u64 pgm_hash) noexcept {
 
 bool IsOpt63GlowOptShaderHash(u64 pgm_hash) noexcept {
     switch (pgm_hash) {
-    // Post-Yebis GXGlowFilter optimization: 5-tap moment-matched 2D hex composite + k=7/8 dedup
-    case 0x000000008c08444cULL: // ps_8c08444c_blur13
+    // Post-Yebis GXGlowFilter bit-exact k=7/8 tap deduplication
     case 0x00000000a61e325dULL: // ps_a61e325d_glow_blur13
         return true;
     default:
         return false;
     }
+}
+
+bool IsOpt78ExactBlur13ShaderHash(u64 pgm_hash) noexcept {
+    // Restore exact 13-tap PS4 hex kernel in ps_8c08444c_blur13 (removes 5-tap opt63 diamond)
+    return pgm_hash == 0x000000008c08444cULL;
 }
 
 std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
@@ -283,7 +287,7 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
         if (fast_fp) {
             prefix = use_native_prefix
                          ? (has_native
-                                ? "opt77"
+                                ? (IsOpt78ExactBlur13ShaderHash(pgm_hash) ? "opt78" : "opt77")
                                 : (IsOpt63GlowOptShaderHash(pgm_hash)
                                        ? "opt63"
                                        : (IsOpt56Pack5ShaderHash(pgm_hash)
@@ -322,8 +326,10 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                                                                                                                     : "opt31")))))))))))))
                          : (ltb_patched ? "opt6_ltb2" : "opt6_nonat");
         } else {
-            prefix = (native_sh && has_native) ? "opt74_strict"
-                                               : (ltb_patched ? "opt3_ltb2" : "opt3_strict");
+            prefix = (native_sh && has_native)
+                         ? (IsOpt78ExactBlur13ShaderHash(pgm_hash) ? "opt78_strict"
+                                                                   : "opt74_strict")
+                         : (ltb_patched ? "opt3_ltb2" : "opt3_strict");
         }
     } else if (fast_fp) {
         prefix = ltb_patched ? "opt2_ltb2" : "opt2_r2";

@@ -310,7 +310,7 @@ void EmitContext::DefineBufferProperties() {
                 const Id uv_x = load_in1_comp(0u);
                 const Id uv_y = load_in1_comp(1u);
                 const Id tile_tag = load_in1_comp(2u);
-                const Id clamped_tag = OpFMax(F32[1], tile_tag, f32_zero_value);
+                const Id clamped_tag = OpNMax(F32[1], tile_tag, f32_zero_value);
                 const Id tile_v4 = OpConvertFToU(
                     U32[1], OpFAdd(F32[1], clamped_tag, Constant(F32[1], 0.5f)));
                 const Id is_batched = OpUGreaterThan(U1[1], tile_v4, u32_zero_value);

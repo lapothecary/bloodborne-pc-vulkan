@@ -55,10 +55,11 @@ BINARY_EXACT(FPMul32, OpFMul, ctx.F32[1])
 BINARY_EXACT(FPMul64, OpFMul, ctx.F64[1])
 BINARY_EXACT(FPDiv32, OpFDiv, ctx.F32[1])
 BINARY_EXACT(FPDiv64, OpFDiv, ctx.F64[1])
-BINARY(FPMax32, OpFMax, ctx.F32[1])
-BINARY(FPMax64, OpFMax, ctx.F64[1])
-BINARY(FPMin32, OpFMin, ctx.F32[1])
-BINARY(FPMin64, OpFMin, ctx.F64[1])
+// GCN v_max_f32 / v_min_f32 follow IEEE minNum/maxNum (return the non-NaN operand).
+BINARY(FPMax32, OpNMax, ctx.F32[1])
+BINARY(FPMax64, OpNMax, ctx.F64[1])
+BINARY(FPMin32, OpNMin, ctx.F32[1])
+BINARY(FPMin64, OpNMin, ctx.F64[1])
 BINARY(FPPow, OpPow, ctx.F32[1])
 BINARY(FPLdexp, OpLdexp, ctx.F32[1])
 
@@ -76,14 +77,14 @@ Id EmitFPMinTri32(EmitContext& ctx, Id a, Id b, Id c) {
     if (ctx.profile.supports_trinary_minmax) {
         return ctx.OpFMin3AMD(ctx.F32[1], a, b, c);
     }
-    return ctx.OpFMin(ctx.F32[1], a, ctx.OpFMin(ctx.F32[1], b, c));
+    return ctx.OpNMin(ctx.F32[1], a, ctx.OpNMin(ctx.F32[1], b, c));
 }
 
 Id EmitFPMaxTri32(EmitContext& ctx, Id a, Id b, Id c) {
     if (ctx.profile.supports_trinary_minmax) {
         return ctx.OpFMax3AMD(ctx.F32[1], a, b, c);
     }
-    return ctx.OpFMax(ctx.F32[1], a, ctx.OpFMax(ctx.F32[1], b, c));
+    return ctx.OpNMax(ctx.F32[1], a, ctx.OpNMax(ctx.F32[1], b, c));
 }
 
 /// med3(a, b, c) = max(min(a, b), min(max(a, b), c)).
@@ -91,8 +92,8 @@ Id EmitFPMedTri32(EmitContext& ctx, Id a, Id b, Id c) {
     if (ctx.profile.supports_trinary_minmax) {
         return ctx.OpFMid3AMD(ctx.F32[1], a, b, c);
     }
-    const Id upper{ctx.OpFMin(ctx.F32[1], ctx.OpFMax(ctx.F32[1], a, b), c)};
-    return ctx.OpFMax(ctx.F32[1], ctx.OpFMin(ctx.F32[1], a, b), upper);
+    const Id upper{ctx.OpNMin(ctx.F32[1], ctx.OpNMax(ctx.F32[1], a, b), c)};
+    return ctx.OpNMax(ctx.F32[1], ctx.OpNMin(ctx.F32[1], a, b), upper);
 }
 
 /// GCN sin/cos take revolutions.
@@ -115,21 +116,21 @@ Id EmitFPRecip64(EmitContext& ctx, Id value) {
 Id EmitFPSaturate32(EmitContext& ctx, Id value) {
     const Id zero{ctx.ConstF32(f32{0.0})};
     const Id one{ctx.ConstF32(f32{1.0})};
-    return ctx.OpFClamp(ctx.F32[1], value, zero, one);
+    return ctx.OpNMin(ctx.F32[1], ctx.OpNMax(ctx.F32[1], value, zero), one);
 }
 
 Id EmitFPSaturate64(EmitContext& ctx, Id value) {
     const Id zero{ctx.Constant(ctx.F64[1], f64{0.0})};
     const Id one{ctx.Constant(ctx.F64[1], f64{1.0})};
-    return ctx.OpFClamp(ctx.F64[1], value, zero, one);
+    return ctx.OpNMin(ctx.F64[1], ctx.OpNMax(ctx.F64[1], value, zero), one);
 }
 
 Id EmitFPClamp32(EmitContext& ctx, Id value, Id min_value, Id max_value) {
-    return ctx.OpFClamp(ctx.F32[1], value, min_value, max_value);
+    return ctx.OpNMin(ctx.F32[1], ctx.OpNMax(ctx.F32[1], value, min_value), max_value);
 }
 
 Id EmitFPClamp64(EmitContext& ctx, Id value, Id min_value, Id max_value) {
-    return ctx.OpFClamp(ctx.F64[1], value, min_value, max_value);
+    return ctx.OpNMin(ctx.F64[1], ctx.OpNMax(ctx.F64[1], value, min_value), max_value);
 }
 
 // frexp: the significand, or the exponent as a 32-bit integer.

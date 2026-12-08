@@ -13,6 +13,7 @@ namespace BbCheats {
 // Sealed Bloodborne v1.09 (CUSA03173) VMA layout verified directly from eboot.bin.
 namespace Vma {
 inline constexpr std::uint64_t GameDataManPtr    = 0x0553B130; // +0x08 -> PlayerGameData, +0x70 -> FullRecover
+inline constexpr std::uint64_t CurrentMapListPtr = 0x0553B148; // +0x20 index, +0x10 array (+0x18 count, +0x20 entries, stride 0xA0, +0x08 packed map)
 inline constexpr std::uint64_t MapItemManPtr     = 0x0553D6E0; // MapItemMan**
 inline constexpr std::uint64_t MapItemManVtable  = 0x0532D850; // Expected vtable of MapItemMan
 inline constexpr std::uint64_t WorldChrManPtr    = 0x0553E878; // +0x60 -> LocalPlayer, +0x20/+0x28 -> blocks
@@ -33,6 +34,8 @@ inline constexpr std::uint64_t GiveItems              = 0x017D89F0; // void(MapI
 inline constexpr std::uint64_t GetQuicksilverBullets  = 0x018F9D60; // s32(PlayerIns*)
 inline constexpr std::uint64_t GetBloodVials          = 0x018FA300; // s32(PlayerIns*)
 inline constexpr std::uint64_t SetHp                  = 0x01A0D470; // void(HpBlock*, s32, s32, s32, float)
+inline constexpr std::uint64_t IsEventFlag            = 0x01399BF0; // u8(void*, s32 flag_id) — EMEVD/ESD/WarpMenu/Lua
+inline constexpr std::uint32_t HuntersDreamPackedMap  = 0x15000000u; // m21_00_00_00
 
 // Verified ChrDataModule (+0x200 u16) per-character bitmask (from 0x1A5817B..0x1A582B1).
 inline constexpr std::uint16_t ChrFlagNoDead          = 0x0001u;
@@ -99,11 +102,12 @@ struct ToggleState {
     bool no_enemy_attack = false;     // Enemies move but will not attack
     bool fly = false;                 // 3D camera-directed Flight (NoGravity + NoMove)
     bool no_map_hit = false;          // Pass through walls/floors (native DisableMapHit)
+    bool unlock_all_lamps = false;    // Spoof all 44 Hunter's Dream headstone lamp flags (read-only, zero save mutation)
 
     bool AnyActive() const noexcept {
         return god_mode || no_damage || no_hit || inf_stamina || inf_consumables ||
                one_shot_kill || freeze_echoes || stealth || freeze_ai || no_enemy_attack ||
-               fly || no_map_hit;
+               fly || no_map_hit || unlock_all_lamps;
     }
 };
 
@@ -173,5 +177,9 @@ bool IsHostileEnemyTeam(std::int32_t team) noexcept;
 void ComputeFlightDelta(const float cam_fwd[3], const float cam_right[3], float move_fwd,
                         float move_right, float move_up, bool fast_mod, bool slow_mod, float dt,
                         float out_delta[3]) noexcept;
+
+// Returns true iff `flag_id` is one of Bloodborne's 44 playable Hunter's Dream lamp-lit flags
+// (1XXY78Z0, base game + Old Hunters DLC) or 5 headstone-active flags (12105030..12105034).
+bool IsUnlockableLampOrHeadstoneFlag(std::int32_t flag_id) noexcept;
 
 } // namespace BbCheats

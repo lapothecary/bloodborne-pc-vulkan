@@ -438,9 +438,14 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     }
     // bbport: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
     // main camera (shadow passes bind the same layout with the light's camera).
-    gbuffer_draw = camera_motion->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first;
-    if (gbuffer_draw) {
+    const bool is_gbuf_depth = std::popcount(key.mrt_mask) >= 5 && bool(db_desc.first);
+    if (is_gbuf_depth) {
         mt_scene_depth_addr.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
+        last_scene_depth_id = db_desc.first;
+        last_scene_depth_uid = texture_cache.GetImageUntouched(db_desc.first).image_uid;
+    }
+    gbuffer_draw = camera_motion->Enabled() && is_gbuf_depth;
+    if (gbuffer_draw) {
         const auto& vp = regs.viewports[0];
         camera_motion->OnGBufferPass(db_desc.first, vp.xscale < 0.0f ? -1.0f : 1.0f,
                                      vp.yscale < 0.0f ? -1.0f : 1.0f);

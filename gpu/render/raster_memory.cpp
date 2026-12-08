@@ -2015,7 +2015,7 @@ void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcess
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*this);
     }
-    if (native_postfx->Execute(args, upscaler.get())) {
+    if (native_postfx->Execute(args, upscaler.get(), last_scene_depth_id, last_scene_depth_uid)) {
         bound_graphics_pipeline = nullptr;
         bound_graphics_epoch = 0;
         bound_bucket_pipeline.fill(nullptr);

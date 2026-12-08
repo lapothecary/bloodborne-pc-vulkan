@@ -112,12 +112,22 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
     const auto components = ExportComponents(ir, inst, color_buffer.export_format, exp.en, true);
     // Hosts whose float to 8-bit unorm rounding is off get a bias.
     const bool unorm_fixup = NeedsUnormFixup(profile, color_buffer);
+    const bool is_float_rt = color_buffer.num_format == ::Gcn::NumberFormat::Float;
+    const bool is_r11g11b10 = is_float_rt && color_buffer.data_format == ::Gcn::DataFormat::Format10_11_11;
+    const bool is_r10g11b11 = is_float_rt && color_buffer.data_format == ::Gcn::DataFormat::Format11_11_10;
     for (u32 i = 0; i < 4; ++i) {
         const IR::F32 component = components[color_buffer.swizzle.Map(i)];
         if (component.IsEmpty()) {
             continue;
         }
         auto converted = ApplyWriteNumberConversion(ir, component, color_buffer.num_conversion);
+        if (is_r11g11b10 && i < 3) {
+            // R11G11B10F max finite values (65024 for 11-bit R/G, 64512 for 10-bit B) are lower
+            // than FP16 max (65504); clamp exports so Vulkan ROP never rounds to +Inf.
+            converted = ClampFiniteF32(converted, i == 2 ? 64512.0f : 65024.0f);
+        } else if (is_r10g11b11 && i < 3) {
+            converted = ClampFiniteF32(converted, i == 0 ? 64512.0f : 65024.0f);
+        }
         if (unorm_fixup) {
             converted = ir.FPSub(converted, ir.Imm32(1.f / 127500.f));
         }

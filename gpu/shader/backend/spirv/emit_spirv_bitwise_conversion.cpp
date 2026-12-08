@@ -193,7 +193,7 @@ Id EmitUnpackUfloat10_11_11(EmitContext& ctx, Id value) {
 Id EmitPackUnorm2_10_10_10(EmitContext& ctx, Id value) {
     const auto min{Vec4(ctx, 0.f, 0.f, 0.f, 0.f)};
     const auto max{Vec4(ctx, 1.f, 1.f, 1.f, 1.f)};
-    const auto clamped{ctx.OpFClamp(ctx.F32[4], value, min, max)};
+    const auto clamped{ctx.OpNMin(ctx.F32[4], ctx.OpNMax(ctx.F32[4], value, min), max)};
     const auto scale{Vec4(ctx, 1023.f, 1023.f, 1023.f, 3.f)};
     const auto scaled{ctx.OpFMul(ctx.F32[4], clamped, scale)};
     const auto as_uint{ctx.OpConvertFToU(ctx.U32[4], ctx.OpRoundEven(ctx.F32[4], scaled))};
@@ -210,7 +210,7 @@ Id EmitUnpackUnorm2_10_10_10(EmitContext& ctx, Id value) {
 Id EmitPackSnorm2_10_10_10(EmitContext& ctx, Id value) {
     const auto min{Vec4(ctx, -1.f, -1.f, -1.f, -1.f)};
     const auto max{Vec4(ctx, 1.f, 1.f, 1.f, 1.f)};
-    const auto clamped{ctx.OpFClamp(ctx.F32[4], value, min, max)};
+    const auto clamped{ctx.OpNMin(ctx.F32[4], ctx.OpNMax(ctx.F32[4], value, min), max)};
     const auto scale{Vec4(ctx, 511.f, 511.f, 511.f, 1.f)};
     const auto scaled{ctx.OpFMul(ctx.F32[4], clamped, scale)};
     const auto as_sint{ctx.OpConvertFToS(ctx.U32[4], ctx.OpRoundEven(ctx.F32[4], scaled))};

@@ -549,6 +549,8 @@ void ImGui_ImplVulkan_DrawCallback_SetSamplerCustom(const ImDrawList*, const ImD
 }
 */
 
+static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& textures);
+
 // Render function
 void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer command_buffer, VkPipeline pipeline)
 {
@@ -558,12 +560,10 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
     if (fb_width <= 0 || fb_height <= 0)
         return;
 
-    // Catch up with texture updates. Most of the times, the list will have 1 element with an OK status, aka nothing to do.
-    // (This almost always points to ImGui::GetPlatformIO().Textures[] but is part of ImDrawData to allow overriding or disabling texture updates).
+    // Catch up with texture updates. Batch multi-texture uploads (e.g. overlay art atlases) into
+    // one staging buffer + one vkQueueSubmit + one fence wait instead of 100+ vkQueueWaitIdle calls.
     if (draw_data->Textures != nullptr)
-        for (ImTextureData* tex : *draw_data->Textures)
-            if (tex->Status != ImTextureStatus_OK)
-                ImGui_ImplVulkan_UpdateTexture(tex);
+        ImGui_ImplVulkan_UpdateTexturesBatched(*draw_data->Textures);
 
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
@@ -930,6 +930,276 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
 
     if (tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames >= (int)bd->VulkanInitInfo.ImageCount)
         ImGui_ImplVulkan_DestroyTexture(tex);
+}
+
+static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& textures)
+{
+    ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
+    if (bd == nullptr || textures.Size == 0)
+        return;
+
+    struct PendingUpload
+    {
+        ImTextureData*  Tex;
+        int             X, Y, W, H;
+        VkDeviceSize    Pitch;
+        VkDeviceSize    Offset;
+        bool            WasWantCreate;
+    };
+
+    ImVector<PendingUpload> pending;
+    ImVector<ImTextureData*> destroys;
+    const VkDeviceSize align = IM_MAX(bd->NonCoherentAtomSize, (VkDeviceSize)16);
+    VkDeviceSize total_upload_size = 0;
+
+    for (ImTextureData* tex : textures)
+    {
+        if (tex == nullptr || tex->Status == ImTextureStatus_OK)
+            continue;
+        if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates)
+        {
+            PendingUpload item{};
+            item.Tex = tex;
+            item.WasWantCreate = (tex->Status == ImTextureStatus_WantCreate);
+            item.X = item.WasWantCreate ? 0 : tex->UpdateRect.x;
+            item.Y = item.WasWantCreate ? 0 : tex->UpdateRect.y;
+            item.W = item.WasWantCreate ? tex->Width : tex->UpdateRect.w;
+            item.H = item.WasWantCreate ? tex->Height : tex->UpdateRect.h;
+            item.Pitch = (VkDeviceSize)item.W * (VkDeviceSize)tex->BytesPerPixel;
+            item.Offset = total_upload_size;
+            total_upload_size += AlignBufferSize((VkDeviceSize)item.H * item.Pitch, align);
+            pending.push_back(item);
+        }
+        else if (tex->Status == ImTextureStatus_WantDestroy &&
+                 tex->UnusedFrames >= (int)bd->VulkanInitInfo.ImageCount)
+        {
+            destroys.push_back(tex);
+        }
+    }
+
+    if (pending.Size == 1)
+    {
+        ImGui_ImplVulkan_UpdateTexture(pending[0].Tex);
+    }
+    else if (pending.Size > 1 && total_upload_size > 0)
+    {
+        ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
+        VkResult err;
+
+        // 1. Create VkImage + VkImageView + VkDescriptorSet for every WantCreate texture.
+        for (const PendingUpload& item : pending)
+        {
+            ImTextureData* tex = item.Tex;
+            if (!item.WasWantCreate)
+                continue;
+            IM_ASSERT(tex->TexID == ImTextureID_Invalid && tex->BackendUserData == nullptr);
+            IM_ASSERT(tex->Format == ImTextureFormat_RGBA32);
+            ImGui_ImplVulkan_Texture* backend_tex = IM_NEW(ImGui_ImplVulkan_Texture)();
+
+            VkImageCreateInfo info = {};
+            info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            info.imageType = VK_IMAGE_TYPE_2D;
+            info.format = VK_FORMAT_R8G8B8A8_UNORM;
+            info.extent.width = tex->Width;
+            info.extent.height = tex->Height;
+            info.extent.depth = 1;
+            info.mipLevels = 1;
+            info.arrayLayers = 1;
+            info.samples = VK_SAMPLE_COUNT_1_BIT;
+            info.tiling = VK_IMAGE_TILING_OPTIMAL;
+            info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            err = vkCreateImage(v->Device, &info, v->Allocator, &backend_tex->Image);
+            check_vk_result(err);
+            VkMemoryRequirements req;
+            vkGetImageMemoryRequirements(v->Device, backend_tex->Image, &req);
+            VkMemoryAllocateInfo alloc_info = {};
+            alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            alloc_info.allocationSize = IM_MAX(v->MinAllocationSize, req.size);
+            alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.memoryTypeBits);
+            err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &backend_tex->Memory);
+            check_vk_result(err);
+            err = vkBindImageMemory(v->Device, backend_tex->Image, backend_tex->Memory, 0);
+            check_vk_result(err);
+
+            VkImageViewCreateInfo view_info = {};
+            view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            view_info.image = backend_tex->Image;
+            view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+            view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            view_info.subresourceRange.levelCount = 1;
+            view_info.subresourceRange.layerCount = 1;
+            err = vkCreateImageView(v->Device, &view_info, v->Allocator, &backend_tex->ImageView);
+            check_vk_result(err);
+
+            backend_tex->DescriptorSet = ImGui_ImplVulkan_AddTexture(backend_tex->ImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            tex->SetTexID((ImTextureID)backend_tex->DescriptorSet);
+            tex->BackendUserData = backend_tex;
+        }
+
+        // 2. Allocate ONE combined staging buffer for the entire batch.
+        VkBuffer upload_buffer = VK_NULL_HANDLE;
+        VkDeviceMemory upload_buffer_memory = VK_NULL_HANDLE;
+        total_upload_size = AlignBufferSize(total_upload_size, bd->NonCoherentAtomSize);
+        {
+            VkBufferCreateInfo buffer_info = {};
+            buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            buffer_info.size = total_upload_size;
+            buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            err = vkCreateBuffer(v->Device, &buffer_info, v->Allocator, &upload_buffer);
+            check_vk_result(err);
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(v->Device, upload_buffer, &req);
+            bd->BufferMemoryAlignment = (bd->BufferMemoryAlignment > req.alignment) ? bd->BufferMemoryAlignment : req.alignment;
+            VkMemoryAllocateInfo alloc_info = {};
+            alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            alloc_info.allocationSize = IM_MAX(v->MinAllocationSize, req.size);
+            alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, req.memoryTypeBits);
+            err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &upload_buffer_memory);
+            check_vk_result(err);
+            err = vkBindBufferMemory(v->Device, upload_buffer, upload_buffer_memory, 0);
+            check_vk_result(err);
+        }
+
+        // 3. Copy all texture pixel payloads into the single staging buffer and flush once.
+        {
+            char* map = nullptr;
+            err = vkMapMemory(v->Device, upload_buffer_memory, 0, total_upload_size, 0, (void**)&map);
+            check_vk_result(err);
+            for (const PendingUpload& item : pending)
+            {
+                char* dst = map + item.Offset;
+                for (int y = 0; y < item.H; y++)
+                    memcpy(dst + item.Pitch * y, item.Tex->GetPixelsAt(item.X, item.Y + y), (size_t)item.Pitch);
+            }
+            VkMappedMemoryRange range = {};
+            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = upload_buffer_memory;
+            range.size = VK_WHOLE_SIZE;
+            err = vkFlushMappedMemoryRanges(v->Device, 1, &range);
+            check_vk_result(err);
+            vkUnmapMemory(v->Device, upload_buffer_memory);
+        }
+
+        // 4. Record ALL copies & barriers in ONE command buffer, submit ONCE, wait on ONE fence.
+        err = vkResetCommandPool(v->Device, bd->TexCommandPool, 0);
+        check_vk_result(err);
+        VkCommandBufferBeginInfo begin_info = {};
+        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin_info.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        err = vkBeginCommandBuffer(bd->TexCommandBuffer, &begin_info);
+        check_vk_result(err);
+
+        ImVector<VkImageMemoryBarrier> pre_barriers;
+        ImVector<VkImageMemoryBarrier> post_barriers;
+        pre_barriers.resize(pending.Size);
+        post_barriers.resize(pending.Size);
+
+        for (int i = 0; i < pending.Size; ++i)
+        {
+            const PendingUpload& item = pending[i];
+            ImGui_ImplVulkan_Texture* backend_tex = (ImGui_ImplVulkan_Texture*)item.Tex->BackendUserData;
+
+            VkImageMemoryBarrier& pre = pre_barriers[i];
+            pre = {};
+            pre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            pre.srcAccessMask = item.WasWantCreate ? 0 : VK_ACCESS_SHADER_READ_BIT;
+            pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            pre.oldLayout = item.WasWantCreate ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            pre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            pre.image = backend_tex->Image;
+            pre.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            pre.subresourceRange.levelCount = 1;
+            pre.subresourceRange.layerCount = 1;
+
+            VkImageMemoryBarrier& post = post_barriers[i];
+            post = {};
+            post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            post.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post.image = backend_tex->Image;
+            post.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            post.subresourceRange.levelCount = 1;
+            post.subresourceRange.layerCount = 1;
+        }
+
+        VkBufferMemoryBarrier upload_barrier = {};
+        upload_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        upload_barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        upload_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        upload_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        upload_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        upload_barrier.buffer = upload_buffer;
+        upload_barrier.offset = 0;
+        upload_barrier.size = total_upload_size;
+
+        vkCmdPipelineBarrier(bd->TexCommandBuffer,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &upload_barrier,
+                             (uint32_t)pre_barriers.Size, pre_barriers.Data);
+
+        for (const PendingUpload& item : pending)
+        {
+            ImGui_ImplVulkan_Texture* backend_tex = (ImGui_ImplVulkan_Texture*)item.Tex->BackendUserData;
+            VkBufferImageCopy region = {};
+            region.bufferOffset = item.Offset;
+            region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            region.imageSubresource.layerCount = 1;
+            region.imageExtent.width = (uint32_t)item.W;
+            region.imageExtent.height = (uint32_t)item.H;
+            region.imageExtent.depth = 1;
+            region.imageOffset.x = item.X;
+            region.imageOffset.y = item.Y;
+            vkCmdCopyBufferToImage(bd->TexCommandBuffer, upload_buffer, backend_tex->Image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        }
+
+        vkCmdPipelineBarrier(bd->TexCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                             (uint32_t)post_barriers.Size, post_barriers.Data);
+
+        err = vkEndCommandBuffer(bd->TexCommandBuffer);
+        check_vk_result(err);
+
+        VkFence fence = VK_NULL_HANDLE;
+        VkFenceCreateInfo fence_info = {};
+        fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        err = vkCreateFence(v->Device, &fence_info, v->Allocator, &fence);
+        check_vk_result(err);
+
+        VkSubmitInfo end_info = {};
+        end_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        end_info.commandBufferCount = 1;
+        end_info.pCommandBuffers = &bd->TexCommandBuffer;
+        err = vkQueueSubmit(v->Queue, 1, &end_info, fence);
+        check_vk_result(err);
+
+        err = vkWaitForFences(v->Device, 1, &fence, VK_TRUE, UINT64_MAX);
+        check_vk_result(err);
+        vkDestroyFence(v->Device, fence, v->Allocator);
+        vkDestroyBuffer(v->Device, upload_buffer, v->Allocator);
+        vkFreeMemory(v->Device, upload_buffer_memory, v->Allocator);
+
+        for (const PendingUpload& item : pending)
+            item.Tex->SetStatus(ImTextureStatus_OK);
+    }
+
+    for (ImTextureData* tex : destroys)
+        ImGui_ImplVulkan_DestroyTexture(tex);
+}
+
+void ImGui_ImplVulkan_FlushPendingTextures()
+{
+    ImGui_ImplVulkan_UpdateTexturesBatched(ImGui::GetPlatformIO().Textures);
 }
 
 static void ImGui_ImplVulkan_CreateShaderModules(VkDevice device, const VkAllocationCallbacks* allocator)

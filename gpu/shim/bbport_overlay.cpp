@@ -2382,6 +2382,10 @@ void DrawCheatsTab() {
         BbSettings::MenuText("Disable Enemy Attacks",
                              "Отключить атаки врагов"),
         &t.no_enemy_attack);
+    changed |= ImGui::Checkbox(
+        BbSettings::MenuText("Unlock All Lamps / Portals (Hunter's Dream, incl. DLC)",
+                             "Открыть все лампы / порталы (Сон Охотника, вкл. DLC)"),
+        &t.unlock_all_lamps);
 
     // 3-item Flight & Noclip row: Fly ON/OFF | No Map Hit ON/OFF | Fly Hotkey
     ImGui::Spacing();
@@ -8230,6 +8234,16 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     if (std::getenv("BB_MENU_KEYS_FILE") && initialized) {
         std::scoped_lock lock{imgui_mutex};
         ScriptedKeys();
+    }
+    if (initialized) {
+        BbCoopHud::KickAsyncPreload();
+        if (BbCoopHud::HasReadyAsyncPreload()) {
+            std::scoped_lock lock{imgui_mutex};
+            if (BbCoopHud::CommitAsyncPreloadIfReady()) {
+                std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
+                ImGui_ImplVulkan_FlushPendingTextures();
+            }
+        }
     }
     if (!Visible()) {
         return;

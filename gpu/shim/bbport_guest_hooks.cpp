@@ -1806,9 +1806,50 @@ void PS4_SYSV_ABI CameraFollowEntryHook(u8* camera, u8* chr, float dt) {
     g_cam_follow_state.PreUpdate(camera, dt, mouse_look, mode);
 }
 
+std::atomic<bool> g_in_moonside_lake{false};
+
+inline bool IsReadableGuestRange(u64 addr, u64 size) noexcept {
+    if (addr < 0x10000ull || addr + size < addr) {
+        return false;
+    }
+    if (addr >= ImageBase && (addr - ImageBase) + size <= 0x5800000ull) {
+        return true;
+    }
+    return runtime_memory_is_mapped(addr, size) != 0;
+}
+
+u32 ReadCurrentPackedMapForHooks() noexcept {
+    constexpr u64 kCurrentMapListPtr = 0x0553B148ull;
+    constexpr u64 kMapEntryStride = 0xA0ull;
+    const u64 map_list = *reinterpret_cast<const volatile u64*>(ImageBase + kCurrentMapListPtr);
+    if (!IsReadableGuestRange(map_list, 0x28u)) {
+        return 0u;
+    }
+    const std::int32_t index = *reinterpret_cast<const volatile std::int32_t*>(map_list + 0x20u);
+    const u64 map_array = *reinterpret_cast<const volatile u64*>(map_list + 0x10u);
+    if (index < 0 || !IsReadableGuestRange(map_array, 0x28u)) {
+        return 0u;
+    }
+    const std::int32_t count = *reinterpret_cast<const volatile std::int32_t*>(map_array + 0x18u);
+    const u64 entries = *reinterpret_cast<const volatile u64*>(map_array + 0x20u);
+    if (index >= count || entries < 0x10000ull) {
+        return 0u;
+    }
+    const u64 entry_addr = entries + static_cast<u64>(index) * kMapEntryStride;
+    if (entry_addr < entries || !IsReadableGuestRange(entry_addr, 0x10u)) {
+        return 0u;
+    }
+    return *reinterpret_cast<const volatile u32*>(entry_addr + sizeof(u64));
+}
+
 void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_rebased, float* xmm_area) {
     if (xmm_area) {
         BbCrashBlackBox::UpdatePlayerPosition(xmm_area[0], xmm_area[1], xmm_area[2]);
+        // Moonside Lake (m32_00_00_00 = 0x20000000) sits at Y = -219.4 m (Upper Byrgenwerth >= +4.7 m).
+        // Short-circuit on Y >= -120 m so 99.9% of the game incurs zero pointer reads.
+        const bool in_moonside =
+            (xmm_area[1] < -120.0f) && (ReadCurrentPackedMapForHooks() == 0x20000000u);
+        g_in_moonside_lake.store(in_moonside, std::memory_order_relaxed);
         const float ladder_vis_off_y = g_ladder_smoother.CurrentOffsetY();
         if (ladder_vis_off_y != 0.0f) {
             xmm_area[1] += ladder_vis_off_y;
@@ -3383,6 +3424,9 @@ void ApplyGameEffects() {
 bool FreeCameraActive() {
     const u64 manager = free_camera_manager.load(std::memory_order_relaxed);
     return manager != 0 && *reinterpret_cast<const volatile u8*>(manager + 0xc4) == 1;
+}
+bool InMoonsideLake() noexcept {
+    return g_in_moonside_lake.load(std::memory_order_relaxed);
 }
 std::uint64_t CameraState() {
     return camera_state.load(std::memory_order_relaxed);

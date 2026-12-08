@@ -4,6 +4,7 @@
 // Resolution-Independent Chromatic Aberration + Optical Vignette + True-dt Auto-Exposure.
 
 #include "render/vk_native_postfx.h"
+#include "shim/bbport_guest_hooks.h"
 
 #include <algorithm>
 #include <array>
@@ -2465,7 +2466,8 @@ vk::Pipeline NativePostFx::GetOrCreateTonemapFusedHdrPipeline(vk::Format color_f
 }
 
 bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
-                           TemporalUpscaler* upscaler) {
+                           TemporalUpscaler* upscaler, VideoCore::ImageId live_scene_depth_id,
+                           u64 live_scene_depth_uid) {
     if (!EnsureInit()) {
         return false;
     }
@@ -2588,6 +2590,53 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 const auto& depth_view_obj = texture_cache.FindTexture(depth_id, depth_desc);
                 depth_view = *depth_view_obj.image_view;
                 has_depth = true;
+            }
+        }
+    }
+
+    // Rom's Moonside Lake (`m32_00_00_00`, Y < -120 m) has zero opaque seabed below the water
+    // plane: FromSoftware copies `Z_main` -> `viewBytes + 0xf48` at Pass 0x07 (eboot.bin 0x22a2811)
+    // BEFORE Water Pass 0x1b/0x1c (`GXFlver_WaterBumpTriInteraction_FwdSdw.ppo`, depth_write=1)
+    // writes exact 3D water depth into `Z_main`, leaving 3000 m skybox depth in `+0xf48`.
+    // Reading live `Z_main` directly on Moonside Lake gives DoF and Camera Motion Blur exact 3D
+    // water depth at zero extra copy cost while leaving all other maps 100% untouched.
+    if (has_depth && depth_id && live_scene_depth_id && BbGuestHooks::InMoonsideLake()) {
+        static const bool moonside_live_depth_enabled = [] {
+            const char* env = std::getenv("BB_MOONSIDE_WATER_DEPTH");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        if (moonside_live_depth_enabled) {
+            const auto& orig_depth = texture_cache.GetImageUntouched(depth_id);
+            auto* live_depth =
+                texture_cache.TryGetImage(live_scene_depth_id, live_scene_depth_uid);
+            if (live_depth && live_depth->info.props.is_depth &&
+                (live_depth->usage_flags & vk::ImageUsageFlagBits::eSampled) &&
+                live_depth->info.num_samples == 1u &&
+                live_depth->info.size.width == orig_depth.info.size.width &&
+                live_depth->info.size.height == orig_depth.info.size.height) {
+                const vk::Image handle = live_depth->GetImage();
+                const vk::Format fmt = live_depth->info.pixel_format;
+                if (!live_depth_view || live_depth_view_img != handle ||
+                    live_depth_view_uid != live_depth->image_uid || live_depth_view_fmt != fmt) {
+                    if (live_depth_view) {
+                        const vk::Device dev = instance.GetDevice();
+                        const vk::ImageView old_view = live_depth_view.release();
+                        scheduler.DeferOperation(
+                            [dev, old_view] { dev.destroyImageView(old_view); });
+                    }
+                    live_depth_view = Check<"create moonside live depth view">(
+                        instance.GetDevice().createImageViewUnique({
+                            .image = handle,
+                            .viewType = vk::ImageViewType::e2D,
+                            .format = fmt,
+                            .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
+                        }));
+                    live_depth_view_img = handle;
+                    live_depth_view_uid = live_depth->image_uid;
+                    live_depth_view_fmt = fmt;
+                }
+                depth_id = live_scene_depth_id;
+                depth_view = *live_depth_view;
             }
         }
     }

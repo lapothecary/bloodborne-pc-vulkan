@@ -46,6 +46,17 @@ void PrepareTextures(bool menu_open, bool quit_open);
 /// Lazily decodes Bloodborne's Open Grimoire UI textures & menu font (works in both Offline & Online).
 void EnsureGrimoireArt();
 
+/// Starts a low-priority background decode of common.tpf.dcx + menu art + font once startup
+/// finishes (2.5 s after init), adding 0 ms to boot or area loading.
+void KickAsyncPreload();
+
+/// Fast lock-free check: true once the background art decode is ready to commit on the Present thread.
+bool HasReadyAsyncPreload();
+
+/// Commits the pre-decoded menu/Grimoire art into ImGui textures (call under imgui_mutex).
+/// Returns true if new textures were registered and should be flushed to Vulkan.
+bool CommitAsyncPreloadIfReady();
+
 /// Returns Bloodborne's authentic serif menu font (or fallback sans font before EnsureGrimoireArt()).
 ImFont* GrimoireFont();
 

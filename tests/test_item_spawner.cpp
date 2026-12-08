@@ -380,7 +380,27 @@ void TestCheatsPureSafety() {
     const float diag_len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
     assert(std::fabs(diag_len - 8.0f) < 1e-3f);
 
-    std::printf("Cheats: ChrDataModule bitmask, Flight 3D math, & friendly-NPC protection checks PASS\n");
+    // Unlock All Lamps (Portals) filter: accepts all 44 playable lamps + 5 headstone flags, rejects non-lamp flags.
+    BbCheats::ToggleState lt{};
+    lt.unlock_all_lamps = true;
+    assert(lt.AnyActive());
+    assert(BbCheats::ComputeDesiredChrFlags(lt) == 0u);
+    for (std::int32_t hf = 12105030; hf <= 12105034; ++hf) {
+        assert(BbCheats::IsUnlockableLampOrHeadstoneFlag(hf));
+    }
+    assert(!BbCheats::IsUnlockableLampOrHeadstoneFlag(12105029));
+    assert(!BbCheats::IsUnlockableLampOrHeadstoneFlag(12105035));
+    // Sample lamps across all 5 Headstones (Yharnam, Frontier, Unseen, Nightmare, DLC):
+    for (std::int32_t lf : {12417810, 12417870, 12407810, 12207810, 12707810, 12807870,
+                            12507810, 12117810, 12607810, 13307810, 13407810, 13407870, 13607850}) {
+        assert(BbCheats::IsUnlockableLampOrHeadstoneFlag(lf));
+    }
+    // Reject non-lamp flags (quest/boss/blocked-lamp/warp-trigger/chalice):
+    for (std::int32_t bad : {-1, 0, 6899, 9801, 12417811, 12417820, 12417890, 12907810, 72102413}) {
+        assert(!BbCheats::IsUnlockableLampOrHeadstoneFlag(bad));
+    }
+
+    std::printf("Cheats: ChrDataModule bitmask, Flight 3D math, Lamp unlock filter, & friendly-NPC checks PASS\n");
 }
 
 } // namespace

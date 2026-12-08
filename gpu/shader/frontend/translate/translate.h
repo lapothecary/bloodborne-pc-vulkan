@@ -172,6 +172,7 @@ public:
     void V_MAX_F32(const GcnInst& inst, bool is_legacy = false);
     void V_BFM_B32(const GcnInst& inst);
     void V_MAC_F32(const GcnInst& inst);
+    void V_MAC_LEGACY_F32(const GcnInst& inst);
     void V_ADD_I32(const GcnInst& inst);
     void V_SUB_I32(const GcnInst& inst);
     void V_SUBREV_I32(const GcnInst& inst);
@@ -203,6 +204,7 @@ public:
     void V_CMP_CLASS_F32(const GcnInst& inst);
 
     // VOP3a
+    void V_MAD_LEGACY_F32(const GcnInst& inst);
     void V_MAD_I32_I24(const GcnInst& inst, bool is_signed = true);
     void V_CUBEID_F32(const GcnInst& inst);
     void V_CUBESC_F32(const GcnInst& inst);
@@ -297,6 +299,8 @@ private:
     void VopPacked(const GcnInst& inst, Op&& op);
     IR::U32 GetCarryIn(const GcnInst& inst);
     void SetCarryOut(const GcnInst& inst, const IR::U1& carry);
+    IR::F32 LegacyMulF32(const IR::F32& src0, const IR::F32& src1);
+    IR::F32 ClampFiniteF32(const IR::F32& value, float max_abs);
     IR::U32 VMovRelSHelper(u32 src_vgprno, const IR::U32 m0);
     void VMovRelDHelper(u32 dst_vgprno, const IR::U32 src_val, const IR::U32 m0);
 

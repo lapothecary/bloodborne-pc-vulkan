@@ -2,6 +2,9 @@
 // Vector ALU instructions with their own semantics: carries through VCC or an SGPR pair, legacy
 // float rules, 24-bit multiplies, F16 conversions with and without host F16, cube map
 // coordinates, relative VGPR addressing (M0), packing and mixed precision.
+#include <algorithm>
+#include <cmath>
+
 #include "shader/frontend/translate/translate.h"
 #include "shader/profile.h"
 
@@ -50,15 +53,34 @@ void Translator::V_MUL_F32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.FPMul(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1])));
 }
 
-/// Legacy multiply: 0 times anything (even Inf or NaN) is +0.
-void Translator::V_MUL_LEGACY_F32(const GcnInst& inst) {
-    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
+/// Legacy multiply helper: 0 times anything (even Inf or NaN) is +0.
+IR::F32 Translator::LegacyMulF32(const IR::F32& src0, const IR::F32& src1) {
     const IR::F32 zero{ir.Imm32(0.0f)};
     const IR::U1 src0_zero{ir.FPEqual(src0, zero)};
     const IR::U1 src1_zero{ir.FPEqual(src1, zero)};
     const IR::U1 either_zero{ir.LogicalOr(src0_zero, src1_zero)};
-    SetDst(inst.dst[0], IR::F32{ir.Select(either_zero, zero, ir.FPMul(src0, src1))});
+    return IR::F32{ir.Select(either_zero, zero, ir.FPMul(src0, src1))};
+}
+
+/// Clamps value to [-max_abs, +max_abs] using NaN-suppressing min/max around 0 so
+/// finite overflows and +-Inf saturate to +-max_abs while NaN flushes to +0.0f.
+IR::F32 Translator::ClampFiniteF32(const IR::F32& value, float max_abs) {
+    if (value.IsImmediate() && value.Type() == IR::Type::F32) {
+        const float v = value.F32();
+        if (std::isnan(v)) {
+            return ir.Imm32(0.0f);
+        }
+        return ir.Imm32(std::clamp(v, -max_abs, max_abs));
+    }
+    const IR::F32 zero{ir.Imm32(0.0f)};
+    const IR::F32 pos{ir.FPMin(ir.FPMax(value, zero), ir.Imm32(max_abs))};
+    const IR::F32 neg{ir.FPMax(ir.FPMin(value, zero), ir.Imm32(-max_abs))};
+    return IR::F32{ir.FPAdd(pos, neg)};
+}
+
+/// Legacy multiply: 0 times anything (even Inf or NaN) is +0.
+void Translator::V_MUL_LEGACY_F32(const GcnInst& inst) {
+    SetDst(inst.dst[0], LegacyMulF32(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1])));
 }
 
 void Translator::V_MUL_I32_I24(const GcnInst& inst, bool is_signed) {
@@ -106,6 +128,22 @@ void Translator::V_MAC_F32(const GcnInst& inst) {
     const auto src1 = GetSrc<IR::F32>(inst.src[1]);
     const auto dst = GetSrc<IR::F32>(inst.dst[0]);
     SetDst(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), dst));
+}
+
+/// D = legacy_mul(S0, S1) + D (0 * Inf/NaN = +0).
+void Translator::V_MAC_LEGACY_F32(const GcnInst& inst) {
+    const auto src0 = GetSrc<IR::F32>(inst.src[0]);
+    const auto src1 = GetSrc<IR::F32>(inst.src[1]);
+    const auto dst = GetSrc<IR::F32>(inst.dst[0]);
+    SetDst(inst.dst[0], ir.FPAdd(LegacyMulF32(src0, src1), dst));
+}
+
+/// D = legacy_mul(S0, S1) + S2 (0 * Inf/NaN = +0).
+void Translator::V_MAD_LEGACY_F32(const GcnInst& inst) {
+    const auto src0 = GetSrc<IR::F32>(inst.src[0]);
+    const auto src1 = GetSrc<IR::F32>(inst.src[1]);
+    const auto src2 = GetSrc<IR::F32>(inst.src[2]);
+    SetDst(inst.dst[0], ir.FPAdd(LegacyMulF32(src0, src1), src2));
 }
 
 void Translator::V_ADD_I32(const GcnInst& inst) {
@@ -192,8 +230,13 @@ void Translator::V_CVT_PKNORM_I16_F32(const GcnInst& inst) {
 }
 
 void Translator::V_CVT_PKRTZ_F16_F32(const GcnInst& inst) {
-    const IR::Value pair =
-        ir.CompositeConstruct(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1]));
+    // GCN V_CVT_PKRTZ_F16_F32 rounds toward zero, so finite values with |x| > 65504.0 saturate
+    // to +-65504.0 rather than overflowing to +-Inf under SPIR-V OpPackHalf2x16 (round-to-even).
+    // Clamping before Pack2x16 also stays intact when UnpackHalf2x16(PackHalf2x16) folds on EXP.
+    constexpr float kF16MaxFinite = 65504.0f;
+    const IR::F32 src0{ClampFiniteF32(GetSrc<IR::F32>(inst.src[0]), kF16MaxFinite)};
+    const IR::F32 src1{ClampFiniteF32(GetSrc<IR::F32>(inst.src[1]), kF16MaxFinite)};
+    const IR::Value pair = ir.CompositeConstruct(src0, src1);
     SetDst(inst.dst[0], ir.Pack2x16(::Gcn::NumberFormat::Float, pair));
 }
 
@@ -252,7 +295,7 @@ void Translator::V_RCP_LEGACY_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
     const auto result = ir.FPRecip(src0);
     const auto is_inf = ir.FPIsInf(result);
-    const auto raw = ir.ConvertFToU(32, result);
+    const auto raw = ir.BitCast<IR::U32>(IR::F32{result});
     const auto sign = ir.ShiftRightLogical(raw, ir.Imm32(31u));
     const auto negative = ir.INotEqual(sign, ir.Imm32(0u));
     const IR::F32 zero{ir.Select(negative, ir.Imm32(-0.0f), ir.Imm32(0.0f))};

@@ -236,12 +236,8 @@ ImU32 ColRgba(int r, int g, int b, int a) {
     return IM_COL32(r, g, b, ma);
 }
 
-void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
-    if (g_loaded) {
-        return;
-    }
-    g_loaded = true;
-    int count = 0;
+DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
+    DecodedBundle out{};
     for (int i = 0; i < int(Piece::Count); ++i) {
         const PieceSource& src = kSources[i];
         auto img = common_tpf.Piece(src.texture, src.rect);
@@ -250,6 +246,31 @@ void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
         }
         if (src.mode != AlphaMode::Opaque) {
             ApplyLumaAlpha(*img, src.mode, src.boost);
+        }
+        out.pieces[i] = std::move(img);
+        ++out.piece_count;
+    }
+    for (int s = 0; s < 7; ++s) {
+        auto img = common_tpf.Piece(kItemSheetNames[s]);
+        if (!img || img->width <= 0 || img->height <= 0) {
+            continue;
+        }
+        out.item_sheets[s] = std::move(img);
+        ++out.sheet_count;
+    }
+    return out;
+}
+
+void CommitDecoded(DecodedBundle&& bundle) {
+    if (g_loaded) {
+        return;
+    }
+    g_loaded = true;
+    int count = 0;
+    for (int i = 0; i < int(Piece::Count); ++i) {
+        auto& img = bundle.pieces[i];
+        if (!img || img->width <= 0 || img->height <= 0) {
+            continue;
         }
         ImTextureData* td = IM_NEW(ImTextureData)();
         td->Create(ImTextureFormat_RGBA32, img->width, img->height);
@@ -260,7 +281,7 @@ void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
     }
     int sheets_ok = 0;
     for (int s = 0; s < 7; ++s) {
-        auto img = common_tpf.Piece(kItemSheetNames[s]);
+        auto& img = bundle.item_sheets[s];
         if (!img || img->width <= 0 || img->height <= 0) {
             continue;
         }
@@ -274,6 +295,13 @@ void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
     g_ready = g_tex[int(Piece::BookHalf)] != nullptr && g_tex[int(Piece::RowSelected)] != nullptr;
     std::printf("[GrimoireUI] Decoded %d/%d UI pieces + %d/7 item icon atlases from common.tpf.dcx\n",
                 count, int(Piece::Count), sheets_ok);
+}
+
+void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
+    if (g_loaded) {
+        return;
+    }
+    CommitDecoded(DecodeFromCommonTpf(common_tpf));
 }
 
 bool IsReady() {

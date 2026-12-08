@@ -823,10 +823,13 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
          "Hostile NPCs remain passive and idle", "Враждебные NPC не начинают атаки", &desired.no_enemy_attack},
         {"frzai", "Freeze Enemy AI",              "Заморозить ИИ врагов",
          "Suspend enemy AI decision loops completely", "Полностью останавливает ИИ всех врагов", &desired.freeze_ai},
+        {"lamps", "Unlock All Lamps (Portals)",   "Открыть все лампы (порталы)",
+         "Show all 44 lamps (incl. DLC) at Hunter's Dream headstones without altering save",
+         "Показывает все 44 лампы (вкл. DLC) на надгробиях во Сне Охотника без порчи сейва", &desired.unlock_all_lamps},
     };
 
     float ry = y_top + 48.0f * s;
-    const float rrow_h = 66.0f * s;
+    const float rrow_h = 58.0f * s;
     for (const auto& r : right_rows) {
         const ImVec2 p0(rp_x0, ry), p1(rp_x1, ry + rrow_h);
         bool hov = false;
@@ -842,48 +845,48 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         } else {
             DrawNineSlice(draw, Piece::RowNormal, p0, p1, 14.0f, 10.0f * s, can_use ? 0.86f : 0.48f);
         }
-        const float lamp_sz = 40.0f * s;
+        const float lamp_sz = 36.0f * s;
         DrawPiece(draw, on ? Piece::IconLampLit : Piece::IconLampUnlit,
                   ImVec2(p0.x + 14.0f * s, p0.y + (rrow_h - lamp_sz) * 0.5f),
                   ImVec2(p0.x + 14.0f * s + lamp_sz, p0.y + (rrow_h + lamp_sz) * 0.5f),
                   can_use ? 0.98f : 0.45f);
         const float tx = p0.x + 14.0f * s + lamp_sz + 14.0f * s;
         const float max_tw = (p1.x - 104.0f * s) - tx;
-        DrawTextAt(draw, font, 18.5f, s, ImVec2(tx, p0.y + rrow_h * 0.35f),
+        DrawTextAt(draw, font, 17.8f, s, ImVec2(tx, p0.y + rrow_h * 0.34f),
                    !can_use ? ColDim(0.65f) : ((hov || on) ? ColBright() : ColPlain()),
                    T(r.title_en, r.title_ru), max_tw);
-        DrawTextAt(draw, font, 13.5f, s, ImVec2(tx, p0.y + rrow_h * 0.71f),
+        DrawTextAt(draw, font, 12.8f, s, ImVec2(tx, p0.y + rrow_h * 0.72f),
                    on ? ColPlain(0.76f) : ColDim(0.85f), T(r.desc_en, r.desc_ru), max_tw);
-        DrawInsetPill(draw, ImVec2(p1.x - 86.0f * s, p0.y + (rrow_h - 28.0f * s) * 0.5f),
-                      ImVec2(p1.x - 14.0f * s, p0.y + (rrow_h + 28.0f * s) * 0.5f),
-                      on ? T("ON", "ВКЛ") : T("OFF", "ВЫКЛ"), on, font, 14.5f, s,
+        DrawInsetPill(draw, ImVec2(p1.x - 86.0f * s, p0.y + (rrow_h - 26.0f * s) * 0.5f),
+                      ImVec2(p1.x - 14.0f * s, p0.y + (rrow_h + 26.0f * s) * 0.5f),
+                      on ? T("ON", "ВКЛ") : T("OFF", "ВЫКЛ"), on, font, 14.0f, s,
                       on ? ColOnlineDot() : ColDim());
-        ry += rrow_h + 8.0f * s;
+        ry += rrow_h + 6.0f * s;
     }
 
-    // Full-width 3-control Flight & Noclip card directly beneath Freeze Enemy AI:
+    // Full-width 3-control Flight & Noclip card directly beneath World Tools rows:
     //   [ Fly: ON/OFF ]  [ No Map Hit: ON/OFF ]  [ Fly Hotkey: Off / <Key> ]
     {
         bool cap_cleared = false;
         if (BbCheats::PollFlyHotkeyCapture(cap_cleared)) {
             BbUiSfx::Play(cap_cleared ? BbUiSfx::Sound::Cancel : BbUiSfx::Sound::Confirm);
         }
-        const float fly_h = 88.0f * s;
+        const float fly_h = 82.0f * s;
         const ImVec2 fp0(rp_x0, ry), fp1(rp_x1, ry + fly_h);
         const bool any_fly = desired.fly || desired.no_map_hit;
         DrawNineSlice(draw, Piece::RowNormal, fp0, fp1, 14.0f, 10.0f * s, can_use ? 0.88f : 0.52f);
 
-        const float flamp = 28.0f * s;
+        const float flamp = 26.0f * s;
         DrawPiece(draw, any_fly ? Piece::IconLampLit : Piece::IconLampUnlit,
-                  ImVec2(fp0.x + 14.0f * s, fp0.y + 8.0f * s),
-                  ImVec2(fp0.x + 14.0f * s + flamp, fp0.y + 8.0f * s + flamp),
+                  ImVec2(fp0.x + 14.0f * s, fp0.y + 7.0f * s),
+                  ImVec2(fp0.x + 14.0f * s + flamp, fp0.y + 7.0f * s + flamp),
                   can_use ? 0.98f : 0.45f);
         const float title_x = fp0.x + 14.0f * s + flamp + 10.0f * s;
-        const float hdr_y = fp0.y + 22.0f * s;
-        DrawTextAt(draw, font, 17.5f, s, ImVec2(title_x, hdr_y),
+        const float hdr_y = fp0.y + 20.0f * s;
+        DrawTextAt(draw, font, 17.0f, s, ImVec2(title_x, hdr_y),
                    !can_use ? ColDim(0.65f) : (any_fly ? ColBright() : ColPlain()),
                    T("Free Flight & Noclip", "Свободный полёт и Noclip"), 215.0f * s);
-        DrawTextAt(draw, font, 12.2f, s, ImVec2(fp1.x - 14.0f * s, hdr_y), ColDim(0.86f),
+        DrawTextAt(draw, font, 12.0f, s, ImVec2(fp1.x - 14.0f * s, hdr_y), ColDim(0.86f),
                    T("WASD: Fly  |  Shift: Fast  |  Alt: Slow  |  Space/Ctrl: Up/Dn",
                      "WASD: Полёт  |  Shift: Быстр.  |  Alt: Медл.  |  Space/Ctrl: Верх/Низ"),
                    fp1.x - (title_x + 210.0f * s) - 18.0f * s, true);
@@ -891,8 +894,8 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         const float pad_x = 14.0f * s;
         const float pgap = 8.0f * s;
         const float pill_w = (rp_w - pad_x * 2.0f - pgap * 2.0f) / 3.0f;
-        const float py0 = fp0.y + 44.0f * s;
-        const float py1 = fp0.y + 78.0f * s;
+        const float py0 = fp0.y + 40.0f * s;
+        const float py1 = fp0.y + 73.0f * s;
 
         // 1) Fly ON/OFF
         {
@@ -965,7 +968,7 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                           capturing ? ColGold() : (!hk.empty() ? ColBright() : ColDim()));
         }
 
-        ry += fly_h + 8.0f * s;
+        ry += fly_h + 6.0f * s;
     }
 
     if (toggles_changed) {
@@ -973,12 +976,12 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
     }
 
     // 1:1 unstretched ornate divider
-    ry += 14.0f * s;
+    ry += 10.0f * s;
     DrawOrnateDivider(draw, rp_x0, rp_x1, ry, s, false, 0.86f);
-    ry += 16.0f * s;
+    ry += 12.0f * s;
 
     // Insight Editor Card with Official MENU_Icon_06001 Insight Blue Eye!
-    const float ins_h = 74.0f * s;
+    const float ins_h = 68.0f * s;
     DrawRuledJournalBox(draw, ImVec2(rp_x0, ry), ImVec2(rp_x1, ry + ins_h), 0.0f);
     DrawNineSlice(draw, Piece::GothicCard, ImVec2(rp_x0, ry), ImVec2(rp_x1, ry + ins_h),
                   28.0f, 22.0f * s, 0.24f);
@@ -1008,13 +1011,13 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         DrawInsetPill(draw, bp0, bp1, T("Set Insight", "Задать"), bhov || can_use, font, 14.5f, s,
                       can_use ? ColBright() : ColDim(0.55f));
     }
-    ry += ins_h + 14.0f * s;
+    ry += ins_h + 10.0f * s;
 
     // Instant Actions: Full Heal & Cure + Kill Nearby Hostiles (35m)
     {
         const float gap = 14.0f * s;
         const float bw = (rp_w - gap) * 0.5f;
-        const float bh = 46.0f * s;
+        const float bh = 44.0f * s;
         bool h0 = false, h1 = false;
         const ImVec2 p0(rp_x0, ry), p1(rp_x0 + bw, ry + bh);
         if (HitBox("##gr_heal_cure", p0, p1, h0, can_use, BbUiSfx::Sound::Confirm)) {
@@ -1031,7 +1034,7 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         }
         DrawButtonVisual(draw, q0, q1, T("Kill Nearby Hostiles (35m)", "Убить врагов рядом (35м)"),
                          Piece::Count, false, h1, can_use, s, font, 16.5f, true);
-        ry += bh + 14.0f * s;
+        ry += bh + 10.0f * s;
     }
 
     // Crimson DISABLE ALL CHEATS Banner
@@ -1049,8 +1052,9 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         if (desired.freeze_ai) ++active_cnt;
         if (desired.fly) ++active_cnt;
         if (desired.no_map_hit) ++active_cnt;
+        if (desired.unlock_all_lamps) ++active_cnt;
 
-        const float dh = 48.0f * s;
+        const float dh = 46.0f * s;
         const ImVec2 dp0(rp_x0, ry), dp1(rp_x1, ry + dh);
         bool dhov = false;
         const bool any_on = active_cnt > 0;

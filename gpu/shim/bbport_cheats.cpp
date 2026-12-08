@@ -9,8 +9,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -27,6 +29,7 @@
 #include "../bbgpu.h"
 #include "bbport_camera_follow.h"
 #include "bbport_game_menu.h"
+#include "bbport_guest_code_hooks.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
 
@@ -72,8 +75,81 @@ std::atomic<bool> g_hooks_ready{false};
 std::atomic<bool> g_needs_tick{false};
 std::atomic<bool> g_want_refresh{false};
 std::atomic<bool> g_fly_active{false};
+std::atomic<bool> g_lamp_hook_ready{false};
+std::atomic<bool> g_unlock_all_lamps_live{false};
 std::atomic<bool> g_capturing_fly_hotkey{false};
 std::atomic<bool> g_capture_armed{false};
+
+// Skip flag consumed by Core::InstallGuestCodeHook trampoline on main-thread IsEventFlag calls.
+u8 g_skip_is_event_flag = 0u;
+
+// Sorted exact 44 playable lamp unlock flags from m21_00_00_00.emevd.dcx Events 12105020..12105024
+// across all 5 Hunter's Dream headstones (Yharnam, Frontier, Unseen, Nightmare, Old Hunters DLC).
+constexpr std::array<s32, 44> kPlayableLampFlags = {
+    12117810, // Abandoned Old Workshop
+    12207810, // Hemwick Charnel Lane
+    12207830, // Witch's Abode
+    12307810, // Old Yharnam
+    12307830, // Church of the Good Chalice
+    12307850, // Graveyard of the Darkbeast
+    12407810, // Cathedral Ward
+    12407830, // Grand Cathedral
+    12417810, // 1st Floor Sickroom
+    12417830, // Central Yharnam
+    12417850, // Great Bridge
+    12417870, // Tomb of Oedon
+    12427810, // Upper Cathedral Ward
+    12427830, // Lumenflower Gardens
+    12427850, // Altar of Despair
+    12507810, // Forsaken Castle Cainhurst
+    12507830, // Logarius' Seat
+    12507850, // Vileblood Queen's Chamber
+    12607810, // Nightmare of Mensis
+    12607830, // Mergo's Loft: Base
+    12607850, // Mergo's Loft: Middle
+    12607870, // Wet Nurse's Lunarium
+    12707810, // Forbidden Woods
+    12707830, // Forbidden Grave
+    12807810, // Yahar'gul, Unseen Village
+    12807830, // Yahar'gul Chapel
+    12807850, // Advent Plaza
+    12807870, // Hypogean Gaol
+    13207810, // Byrgenwerth
+    13207830, // Lecture Building
+    13207850, // Moonside Lake
+    13207870, // Lecture Building 2nd Floor
+    13307810, // Nightmare Frontier
+    13307830, // Amygdala's Chamber
+    13407810, // Hunter's Nightmare (DLC)
+    13407830, // Nightmare Church (DLC)
+    13407850, // Underground Corpse Pile (DLC)
+    13407870, // Grand Cathedral — Laurence (DLC)
+    13507810, // Research Hall (DLC)
+    13507830, // Lumenwood Garden (DLC)
+    13507850, // Astral Clocktower (DLC)
+    13607810, // Fishing Hamlet (DLC)
+    13607830, // Lighthouse Hut (DLC)
+    13607850, // Coast (DLC)
+};
+static_assert([]() constexpr {
+    for (std::size_t i = 1; i < kPlayableLampFlags.size(); ++i) {
+        if (kPlayableLampFlags[i - 1] >= kPlayableLampFlags[i]) {
+            return false;
+        }
+    }
+    return true;
+}(), "kPlayableLampFlags must be strictly sorted for std::binary_search");
+
+void BB_GAME_ABI OnIsEventFlag(u64, const Core::GuestRegisterSnapshot* regs) {
+    if (!regs || !g_unlock_all_lamps_live.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const s32 flag_id = static_cast<s32>(regs->rsi);
+    if (IsUnlockableLampOrHeadstoneFlag(flag_id)) {
+        const_cast<Core::GuestRegisterSnapshot*>(regs)->rax = 1u;
+        g_skip_is_event_flag = 1u;
+    }
+}
 
 // Live gamepad snapshot captured in FilterPadInput() while Fly is active.
 std::atomic<float> g_pad_fwd{0.0f};
@@ -242,6 +318,32 @@ bool SafeWrite(u64 addr, const T& val) noexcept {
 template <typename T>
 bool SafeWriteAt(u64 base, u64 offset, const T& val) noexcept {
     return base >= 0x10000ull && SafeWrite(base + offset, val);
+}
+
+u32 ReadCurrentPackedMap(u64 base) noexcept {
+    u64 map_list = 0;
+    if (!SafeRead(base + Vma::CurrentMapListPtr, map_list) || map_list < 0x10000ull) {
+        return 0u;
+    }
+    s32 index = -1;
+    u64 map_array = 0;
+    if (!SafeReadAt(map_list, 0x20u, index) || index < 0 ||
+        !SafeReadAt(map_list, 0x10u, map_array) || map_array < 0x10000ull) {
+        return 0u;
+    }
+    s32 count = 0;
+    u64 entries = 0;
+    if (!SafeReadAt(map_array, 0x18u, count) || index >= count ||
+        !SafeReadAt(map_array, 0x20u, entries) || entries < 0x10000ull) {
+        return 0u;
+    }
+    constexpr u64 kMapEntryStride = 0xA0u;
+    const u64 entry_off = static_cast<u64>(index) * kMapEntryStride;
+    if (entry_off > std::numeric_limits<u64>::max() - entries) {
+        return 0u;
+    }
+    u32 packed_map = 0u;
+    return SafeReadAt(entries + entry_off, sizeof(u64), packed_map) ? packed_map : 0u;
 }
 
 void SetLastMessage(std::string en, std::string ru, bool is_error) {
@@ -560,6 +662,7 @@ void RevertAll(u64 base, const LivePointers& lp) noexcept {
         g_owned_no_map_hit = false;
     }
     g_fly_active.store(false, std::memory_order_relaxed);
+    g_unlock_all_lamps_live.store(false, std::memory_order_release);
     g_last_fly_step = {};
     g_pad_fwd.store(0.0f, std::memory_order_relaxed);
     g_pad_right.store(0.0f, std::memory_order_relaxed);
@@ -793,6 +896,20 @@ void ComputeFlightDelta(const float cam_fwd[3], const float cam_right[3], float 
     out_delta[2] = vz * dist;
 }
 
+bool IsUnlockableLampOrHeadstoneFlag(s32 flag_id) noexcept {
+    if (flag_id >= 12105030 && flag_id <= 12105034) {
+        return true;
+    }
+    if (flag_id < kPlayableLampFlags.front() || flag_id > kPlayableLampFlags.back()) {
+        return false;
+    }
+    const s32 rem = flag_id % 10000;
+    if (rem < 7810 || rem > 7870 || (rem % 20) != 10) {
+        return false;
+    }
+    return std::binary_search(kPlayableLampFlags.begin(), kPlayableLampFlags.end(), flag_id);
+}
+
 // ---- Public runtime API ----
 
 void PatchImage(unsigned char* image, u64 size) {
@@ -807,9 +924,18 @@ void PatchImage(unsigned char* image, u64 size) {
     };
     g_refill_ready = check_r15(Vma::GiveItems) && check_r15(Vma::GetQuicksilverBullets) &&
                      check_r15(Vma::GetBloodVials);
+    bool lamp_hook_ok = false;
+    if (ok && check_r15(Vma::IsEventFlag)) {
+        lamp_hook_ok = Core::InstallGuestCodeHook(
+            image + Vma::IsEventFlag,
+            std::span<const u8>(kPrologueR15R14.data(), kPrologueR15R14.size()),
+            Vma::IsEventFlag, &OnIsEventFlag, &g_skip_is_event_flag);
+    }
+    g_lamp_hook_ready.store(lamp_hook_ok, std::memory_order_release);
     g_hooks_ready.store(ok, std::memory_order_release);
-    std::fprintf(stderr, "[bb-cheats] 1.09 hooks %s (base=0x%llx)\n",
+    std::fprintf(stderr, "[bb-cheats] 1.09 hooks %s (lamp_hook=%s, base=0x%llx)\n",
                  ok ? "verified" : "MISMATCH — disabled",
+                 lamp_hook_ok ? "ok" : "off",
                  static_cast<unsigned long long>(reinterpret_cast<u64>(image)));
 }
 
@@ -1057,6 +1183,13 @@ void TickOnGameThread() noexcept {
     SyncDbgBool(base, lp.dbg_ready, Vma::DbgAllNoAttack, DbgBitAllNoAttack,
                 desired.no_enemy_attack);
     SyncDbgBool(base, lp.dbg_ready, Vma::DbgAllNoUpdateAi, DbgBitAllNoUpdateAi, desired.freeze_ai);
+
+    // Read-only headstone lamp unlock: spoof the 44 lamp flags + 5 headstone flags ONLY while
+    // offline inside Hunter's Dream (m21_00_00_00), leaving save-file EventFlags completely untouched.
+    const bool unlock_lamps_now = desired.unlock_all_lamps &&
+                                  g_lamp_hook_ready.load(std::memory_order_relaxed) &&
+                                  (ReadCurrentPackedMap(base) == Vma::HuntersDreamPackedMap);
+    g_unlock_all_lamps_live.store(unlock_lamps_now, std::memory_order_release);
 
     // Freeze Blood Echoes: allow increases, prevent decreases.
     if (desired.freeze_echoes) {

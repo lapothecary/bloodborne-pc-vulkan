@@ -30,6 +30,8 @@ bool FreeCameraActive();
 /// when the effects are only set by the startup patches, BB_HOT_EFFECTS=0).
 void ApplyGameEffects();
 
+/// True when the local player is down on Rom's Moonside Lake arena (m32_00_00_00, Y < -120 m).
+bool InMoonsideLake() noexcept;
 /// Native mouse look (BB_NATIVE_MOUSE, on by default): whether the camera hook is in, and a turn
 /// (radians: pitch, yaw) for the camera's next update; false while the camera does not take the
 /// turns (lock-on, menus: the caller drives the stick instead).

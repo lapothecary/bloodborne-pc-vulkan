@@ -4,14 +4,13 @@
 // (via the already-inflated BbGameArt::TpfFile) — zero copyrighted assets are bundled in the repo.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 
+#include "../bbport_game_art.h"
 #include "imgui.h"
-
-namespace BbGameArt {
-class TpfFile;
-}
 
 namespace BbGrimoireArt {
 
@@ -121,6 +120,20 @@ float MasterAlpha();
 
 /// Alpha-aware RGBA color helper that automatically respects SetMasterAlpha().
 ImU32 ColRgba(int r, int g, int b, int a);
+
+/// Background-safe decoded RGBA payload for Open Grimoire UI pieces + 7 item icon atlases.
+struct DecodedBundle {
+    std::array<std::optional<BbGameArt::Image>, int(Piece::Count)> pieces;
+    std::array<std::optional<BbGameArt::Image>, 7> item_sheets;
+    int piece_count = 0;
+    int sheet_count = 0;
+};
+
+/// Pure CPU decode of all native Grimoire textures + 7 item icon atlases (safe on worker thread).
+DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf);
+
+/// Fast Present-thread commit of a pre-decoded bundle into ImGui textures (under imgui_mutex).
+void CommitDecoded(DecodedBundle&& bundle);
 
 /// Decodes and registers all native Grimoire textures once from an already-inflated common.tpf.dcx.
 void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf);

@@ -39,7 +39,11 @@ public:
     [[nodiscard]] static bool PostFxFusionEnabled() noexcept;
 
     /// Runs the native Vulkan post-process pipeline for a single frame (returns true if rendered).
-    bool Execute(const BbCp::DirectVk::NativePostProcessArgs& args, TemporalUpscaler* upscaler);
+    /// `live_scene_depth_id`/`live_scene_depth_uid` identify the live hardware `Z_main` depth buffer
+    /// (which includes Water Pass `0x1b`/`0x1c` depth writes, unlike FromSoftware's pre-water depth
+    /// copy `viewBytes + 0xf48` that leaves skybox depth on Rom's Moonside Lake water).
+    bool Execute(const BbCp::DirectVk::NativePostProcessArgs& args, TemporalUpscaler* upscaler,
+                 VideoCore::ImageId live_scene_depth_id = {}, u64 live_scene_depth_uid = 0u);
 
     /// Captures a half-res snapshot of the pre-VFX HDR scene right before the first GXFfx particle
     /// draw (after opaque deferred lighting, skybox, Sun/Moon, and forward geometry) so Fire Heat
@@ -231,6 +235,12 @@ private:
     std::mutex native_hdr_mutex;
     NativeHdrOutput pending_native_hdr{};
     bool logged_native_hdr = false;
+
+    // Cached depth-only (`eDepth`) sampled view of live `Z_main` for Rom's Moonside Lake DoF/MB.
+    vk::Image live_depth_view_img = VK_NULL_HANDLE;
+    u64 live_depth_view_uid = 0u;
+    vk::Format live_depth_view_fmt = vk::Format::eUndefined;
+    vk::UniqueImageView live_depth_view;
 };
 
 } // namespace Vulkan
