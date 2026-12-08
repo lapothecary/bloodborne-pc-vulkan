@@ -189,7 +189,10 @@ std::atomic<u64> pacer_epoch{1};
 
 int ComputeEffectiveRate() noexcept {
     const int fg_raw = live_limit.load(std::memory_order_relaxed);
-    const int fg_rate = fg_raw > 0 ? std::clamp(fg_raw, MinRate, MaxRate) : base_rate;
+    int fg_rate = fg_raw > 0 ? std::clamp(fg_raw, MinRate, MaxRate) : base_rate;
+    if (base_rate > 0 && fg_rate > base_rate) {
+        fg_rate = base_rate;
+    }
     const int bg_raw = background_limit.load(std::memory_order_relaxed);
     if (!window_focused.load(std::memory_order_relaxed) && bg_raw > 0) {
         const int bg_rate = std::clamp(bg_raw, MinRate, MaxRate);
@@ -3790,7 +3793,10 @@ void SetLimit(int fps) {
     if (!unlocked.load(std::memory_order_relaxed) || !live) {
         return;
     }
-    const int rate = fps > 0 ? std::clamp(fps, MinRate, MaxRate) : base_rate;
+    int rate = fps > 0 ? std::clamp(fps, MinRate, MaxRate) : base_rate;
+    if (base_rate > 0 && rate > base_rate) {
+        rate = base_rate;
+    }
     if (rate > 0) {
         std::printf("Frame rate: limit %d FPS (live)\n", rate);
     } else {

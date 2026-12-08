@@ -7,6 +7,7 @@
 #include "bbport_heap_sites.h"
 #include "bbport_toggles.h"
 #include "bbport_fx_init_clear.h"
+#include "bbport_gparam_lerp_fix.h"
 #include "bbport_effect_flags.h"
 #include "bbport_camera_follow.h"
 #include "bbport_ladder_smooth.h"
@@ -913,8 +914,9 @@ bool InstallJobSlotFix() {
 
 /// Yebis's blur-kernel sample parameters (GPUTexUtil_GetRecursiveSampleParameters, 0xbbc3e0): its
 /// first argument, the base sample count, must be at least 3 (an assertion the retail build has
-/// compiled out). Game data now and then gives 2; the function then runs on in a state that does
-/// not end (the guest stops submitting: a black screen), so the count is raised to 3 at the entry.
+/// compiled out). At >30 FPS, FromSoftware's integer GParam lerp bug truncated `NumBaseSamples = 3`
+/// down to `2` during 0.5 s zone blends; `InstallGParamIntLerpFix()` fixes the root cause, while
+/// this clamp stays as defense-in-depth for modded data or `BB_GPARAM_LERP_FIX=0`.
 /// BB_KERNEL_CLAMP=0: not installed.
 bool InstallKernelSampleClamp() {
     if (const char* env = std::getenv("BB_KERNEL_CLAMP"); env && env[0] == '0') {
@@ -942,6 +944,37 @@ bool InstallKernelSampleClamp() {
     }
     WriteJumpOverTrap(address, 0xe9, rel);
     return true;
+}
+
+/// Replaces all 9 integer and packed-RGBA8 GParam `pfnBlend` (vtable + 0x88) handlers with exact
+/// identity-preserving equivalents (see `bbport_gparam_lerp_fix.h`), preventing >30 FPS IEEE-754
+/// float32 truncation (`3 -> 2`) on Research Hall ColorGrading LUT IDs, MotionBlur NumBaseSamples,
+/// and all other integer GParam fields across the game.
+/// BB_GPARAM_LERP_FIX=0: not installed.
+int InstallGParamIntLerpFix() {
+    if (const char* env = std::getenv("BB_GPARAM_LERP_FIX"); env && env[0] == '0') {
+        return 0;
+    }
+    int installed = 0;
+    for (const auto& entry : BbGParamLerpFix::HookTable()) {
+        const u64 address = ImageBase + entry.offset;
+        if (std::memcmp(reinterpret_cast<const void*>(address),
+                        BbGParamLerpFix::ExpectedEntry.data(),
+                        BbGParamLerpFix::ExpectedEntry.size()) != 0) {
+            continue;
+        }
+        Emitter e;
+        e.Bytes({0xff, 0x25, 0x00, 0x00, 0x00, 0x00}); // jmp [rip]
+        e.U64(reinterpret_cast<u64>(entry.target));
+        const u64 stub = PlaceStub(e);
+        std::uint32_t rel = 0;
+        if (!stub || !Rel32To(address + 5, stub, rel)) {
+            continue;
+        }
+        WriteJumpOverTrap(address, 0xe9, rel);
+        ++installed;
+    }
+    return installed;
 }
 
 /// The free camera (the community patch "Restore Debug Camera", Lance McDonald's: hold Cross and
@@ -2918,6 +2951,8 @@ void Install(RangeCallback on_gpu_range_allocated) {
                     InstallFxInitClear() ? "on" : "off (BB_FX_INIT_CLEAR=0 or unmatched code)");
         std::printf("Guest hooks: blur-kernel sample count clamp %s\n",
                     InstallKernelSampleClamp() ? "on" : "not installed");
+        std::printf("Guest hooks: GParam integer lerp >30 FPS truncation fix %d/%zu\n",
+                    InstallGParamIntLerpFix(), BbGParamLerpFix::HookTable().size());
         std::printf("Guest hooks: game effects switched live %s\n",
                     InstallHotEffects()
                         ? (gx_direct_vk::EnabledV5Sub(gx_direct_vk::kV5Sub_NativePostFx)

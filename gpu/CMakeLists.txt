@@ -661,3 +661,7 @@ add_executable(item-spawner-test EXCLUDE_FROM_ALL ../tests/test_item_spawner.cpp
 target_include_directories(item-spawner-test PRIVATE .. . shim)
 target_compile_options(item-spawner-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_link_libraries(item-spawner-test PRIVATE bbgpu)
+
+add_executable(gparam-lerp-fix-test EXCLUDE_FROM_ALL ../tests/test_gparam_lerp_fix.cpp)
+target_include_directories(gparam-lerp-fix-test PRIVATE shim)
+target_compile_options(gparam-lerp-fix-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

@@ -402,12 +402,50 @@ bool ExecuteItemSpawn(u64 base, const LivePointers& lp, const SpawnRequest& req)
     GiveList list{};
     u32 owned_handle = 0;
 
-    if (req.category == Category::Weapons || req.category == Category::Armor) {
-        const u32 cat_bits = (req.category == Category::Weapons) ? kWeaponCategory : kArmorCategory;
-        const u32 item_id =
-            cat_bits | (req.raw_id + (req.category == Category::Weapons
-                                          ? static_cast<u32>(req.upgrade_level) * 100u
-                                          : 0u));
+    struct GemDropParamRef {
+        s32 id = -1;
+        u32 pad = 0;
+        u64 ptr = 0;
+    };
+    struct GemDropExtra {
+        s32 words[18];
+    };
+    using GenItemFn = u32*(BB_GAME_ABI*)(u32* out_handle, u64 sprj_gaitem,
+                                         const GemDropParamRef* mod,
+                                         const GemDropParamRef* dope,
+                                         const GemDropExtra* extra_buf, s32 gen_id);
+
+    if (req.category == Category::Weapons) {
+        const u32 wep_id = req.raw_id + static_cast<u32>(req.upgrade_level) * 100u;
+        const u32 item_id = kWeaponCategory | wep_id;
+        // Call Bloodborne's native WeaponGenParam generator (0x01A876D0) so spawned +1..+10
+        // weapons have their exact authentic Blood Gem slots unlocked (Normal/Uncanny/Lost).
+        // Raw MakeGaitem (0x01A86FF0) leaves all 5 SprjGaitemWepIns gem slots locked (0x80000000).
+        GemDropParamRef drop_mod{};
+        GemDropParamRef drop_dope{};
+        GemDropExtra extra{};
+        for (s32& w : extra.words) {
+            w = -1;
+        }
+        reinterpret_cast<GenItemFn>(base + Vma::GenerateWeapon)(
+            &owned_handle, lp.sprj_gaitem, &drop_mod, &drop_dope, &extra,
+            static_cast<s32>(wep_id));
+        if (ResolveGaitemObject(base, lp.sprj_gaitem, owned_handle) == 0) {
+            ReleaseGaitem(base, owned_handle);
+            owned_handle = 0;
+            // Fallback for rare weapons without a WeaponGenParam row.
+            using MakeFn = void(BB_GAME_ABI*)(u32* out_handle, u64 sprj_gaitem, const u32* item_id);
+            reinterpret_cast<MakeFn>(base + Vma::MakeGaitem)(&owned_handle, lp.sprj_gaitem,
+                                                             &item_id);
+            if (ResolveGaitemObject(base, lp.sprj_gaitem, owned_handle) == 0) {
+                ReleaseGaitem(base, owned_handle);
+                return false;
+            }
+        }
+        list.count = 1;
+        list.entries[0] = {owned_handle, item_id, 1, -1};
+    } else if (req.category == Category::Armor) {
+        const u32 item_id = kArmorCategory | req.raw_id;
         using MakeFn = void(BB_GAME_ABI*)(u32* out_handle, u64 sprj_gaitem, const u32* item_id);
         reinterpret_cast<MakeFn>(base + Vma::MakeGaitem)(&owned_handle, lp.sprj_gaitem, &item_id);
         if (ResolveGaitemObject(base, lp.sprj_gaitem, owned_handle) == 0) {
@@ -419,25 +457,13 @@ bool ExecuteItemSpawn(u64 base, const LivePointers& lp, const SpawnRequest& req)
     } else if (req.category == Category::Runes) {
         // Call Bloodborne's native Gem/Rune generator (0x01A88130) directly with GemGenParam ID
         // so the spawned Caryll Rune has its authentic shape, rank, icon, and effect IDs.
-        struct GemDropParamRef {
-            s32 id = -1;
-            u32 pad = 0;
-            u64 ptr = 0;
-        };
-        struct GemDropExtra {
-            s32 words[18];
-        };
         GemDropParamRef drop_mod{};
         GemDropParamRef drop_dope{};
         GemDropExtra extra{};
         for (s32& w : extra.words) {
             w = -1;
         }
-        using GenGemFn = u32*(BB_GAME_ABI*)(u32* out_handle, u64 sprj_gaitem,
-                                            const GemDropParamRef* mod,
-                                            const GemDropParamRef* dope,
-                                            const GemDropExtra* extra_buf, s32 gem_gen_id);
-        reinterpret_cast<GenGemFn>(base + Vma::GenerateGem)(
+        reinterpret_cast<GenItemFn>(base + Vma::GenerateGem)(
             &owned_handle, lp.sprj_gaitem, &drop_mod, &drop_dope, &extra,
             static_cast<s32>(req.raw_id));
         const u64 gem_obj = ResolveGaitemObject(base, lp.sprj_gaitem, owned_handle);
@@ -937,6 +963,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const bool ok =
         CheckPrologue(image, size, Vma::GiveItems, kPrologueR15R14) &&
         CheckPrologue(image, size, Vma::MakeGaitem, kPrologueR15R14) &&
+        CheckPrologue(image, size, Vma::GenerateWeapon, kPrologueR15R14) &&
         CheckPrologue(image, size, Vma::ReleaseGaitem, kPrologueR14Rbx) &&
         CheckPrologue(image, size, Vma::GenerateGem, kPrologueR15R14) &&
         CheckPrologue(image, size, Vma::AddSouls, kPrologueR14Rbx);

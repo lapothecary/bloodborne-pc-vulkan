@@ -27,6 +27,7 @@ inline constexpr std::uint64_t GlobalStatePtr    = 0x05556678; // GlobalState** 
 inline constexpr std::uint64_t GiveItems         = 0x017D89F0; // void(MapItemMan*, GiveList*)
 inline constexpr std::uint64_t AddSouls          = 0x018FC600; // void(PlayerIns*, s32, s32, bool)
 inline constexpr std::uint64_t MakeGaitem        = 0x01A86FF0; // void(u32* out, SprjGaitem*, const u32* item_id)
+inline constexpr std::uint64_t GenerateWeapon    = 0x01A876D0; // u32*(u32* out, SprjGaitem*, mod*, dope*, extra*, s32 wep_gen_id)
 inline constexpr std::uint64_t GenerateGem       = 0x01A88130; // u32*(u32* out, SprjGaitem*, mod*, dope*, extra*, s32 gen_id)
 inline constexpr std::uint64_t ReleaseGaitem     = 0x01A8BC00; // void(u32* handle)
 

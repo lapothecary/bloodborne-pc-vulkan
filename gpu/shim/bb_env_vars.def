@@ -233,6 +233,7 @@ BB_ENV(BB_GPU_TIMESTAMPS, TUNING, "=0: timestamps written by the CPU instead of 
 BB_ENV(BB_GPU_WRITES_IN_PLACE, TUNING, "=1: GPU-written buffers in place with write tracking, as before")
 BB_ENV(BB_GPU_WRITE_TWINS, TUNING, "=1: VRAM twins of GPU-written guest pages")
 BB_ENV(BB_GPU_WRITE_TWINS_MAX, TUNING, "=N: pages with at most N GPU-written ranges get twins (default 1024)")
+BB_ENV(BB_GPARAM_LERP_FIX, TUNING, "=0: without the GParam integer lerp >30 FPS truncation fix")
 BB_ENV(BB_GUEST_HOOKS, TUNING, "=0: no guest code hooks at all (aspect ratio, HUD, mouse, fixes)")
 BB_ENV(BB_GUEST_IN_PLACE, TUNING, "=1 / 0: zero-copy guest vertex/index buffer reads in place")
 BB_ENV(BB_GX_MODULES, TUNING, "=all / list: native C++20 GX engine module selection")
