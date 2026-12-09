@@ -1119,8 +1119,6 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
         pending_face.running_digest = MixU64(0x56534d5f46414345ULL, target.dim);
         pending_face.num_draws = 0u;
         pending_face.bound_ranges.clear();
-        pending_face.saved_initial_dirty = lp.pipe_dirty;
-        CaptureStageBChunks(regs, pending_face.saved_initial_chunks);
 
         if (has_pending_depth_clear) {
             if (pending_depth_clear_args.dst_va == db_addr) {
@@ -1510,9 +1508,9 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         const auto caller_db_extent = lp.last_db_extent;
         const auto caller_cb_uid = lp.last_cb_uid;
         const auto caller_db_uid = lp.last_db_uid;
-        const Gcn::RegDirty caller_dirty = lp.pipe_dirty;
+        const bool track_pipe_dirty = rasterizer.UseDrawPipe();
 
-        StageBChunks prev_emitted_chunks{};
+        const StageBChunks* prev_regs_chunks = &caller_chunks;
         bool any_emitted = false;
         std::array<BatchedLightStageOverride, Shader::MaxStageTypes> stage_ovrs{};
 
@@ -1525,13 +1523,13 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
             lp.last_cb_uid = d.cb_uid;
             lp.last_db_uid = d.db_uid;
 
-            if (!any_emitted) {
-                lp.pipe_dirty = pending_face.saved_initial_dirty;
-                MarkStageBDiffDirty(pending_face.saved_initial_chunks, d.regs_chunks,
-                                    lp.pipe_dirty);
-            } else {
-                lp.pipe_dirty.Clear();
-                MarkStageBDiffDirty(prev_emitted_chunks, d.regs_chunks, lp.pipe_dirty);
+            if (track_pipe_dirty) {
+                // Never clear `lp.pipe_dirty` here: `PostDraw` emits `NativeDraw` without syncing
+                // Stage B's `pipe_regs` or clearing `lp.pipe_dirty`, whereas a legacy `DrawPacket`
+                // syncs `pipe_regs` and clears `lp.pipe_dirty` itself. OR-ing the diff from
+                // `*prev_regs_chunks` preserves `{c : lp.regs[c] != pipe_regs[c]} <= lp.pipe_dirty`
+                // inductively across any mix of `NativeDraw` and legacy `DrawPacket` draws.
+                MarkStageBDiffDirty(*prev_regs_chunks, d.regs_chunks, lp.pipe_dirty);
             }
 
             for (u32 s = 0; s < d.num_stages; ++s) {
@@ -1552,7 +1550,7 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
             rasterizer.PostDraw(d.pipeline, nullptr, d.is_indexed, d.index_offset, nullptr,
                                 nullptr, &draw_ovr);
             BbStats::draws.fetch_add(1, std::memory_order_relaxed);
-            prev_emitted_chunks = d.regs_chunks;
+            prev_regs_chunks = &d.regs_chunks;
             any_emitted = true;
         }
 
@@ -1562,12 +1560,11 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         lp.last_db_extent = caller_db_extent;
         lp.last_cb_uid = caller_cb_uid;
         lp.last_db_uid = caller_db_uid;
-        if (any_emitted) {
-            lp.pipe_dirty.Clear();
-            lp.pipe_dirty.blocks |= caller_dirty.blocks;
-            MarkStageBDiffDirty(prev_emitted_chunks, caller_chunks, lp.pipe_dirty);
-        } else {
-            lp.pipe_dirty = caller_dirty;
+        if (track_pipe_dirty) {
+            if (any_emitted) {
+                MarkStageBDiffDirty(*prev_regs_chunks, caller_chunks, lp.pipe_dirty);
+            }
+            lp.pipe_dirty.MarkAllBatchStageBDirty();
         }
     }
 

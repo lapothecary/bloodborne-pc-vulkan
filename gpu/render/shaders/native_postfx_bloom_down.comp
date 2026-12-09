@@ -64,27 +64,22 @@ mediump vec3 PrefilterSample(mediump vec3 raw_rgb, float exp_scale) {
     if (ex <= 0.0) {
         return vec3(0.0);
     }
-    // 3. Exact Yebis2 hyperbolic RemapFactor soft-compression (eboot.bin 0xc2831f):
+    // 3. Exact Yebis2 hyperbolic RemapFactor soft-compression (eboot.bin 0xc2831f & ps_4eb5a42f):
     //    r2 = remap^2, k0 = 4/r2 - 2, k1 = 0.5*r2, gain = k1 * (ex + sqrt(ex*(k0 + ex) + 1) - 1).
-    //    Compresses bright bonfires/Moon (~3x at remap=0.5) while keeping subtle 0.06..0.30
-    //    atmospheric micro-bloom at ~85-95% full strength. Reduces identically to `ex` when remap=1.
+    //    Valid for all remap > 0 (including > 1.0 in cutscenes up to 6.00; note ex*(k0+ex)+1 >= 0
+    //    drops below 1.0 when remap > 1.0, so guard with max(..., 0.0), never 1.0).
+    //    Note: Yebis2 BloomLuminanceGamma (GPARAM 0x0fc) is NOT applied in Bright-Pass — PS4 applies
+    //    pow(avgRGB, 1/gamma) in DrawRectGPU_MadLumGammaTn after compositing the weighted mip sum
+    //    (see native_postfx_tonemap*.frag).
     float gain = ex;
-    const float remap = clamp(pc.remap_factor, 0.0, 2.0);
+    const float remap = clamp(pc.remap_factor, 0.0, 16.0);
     if (remap > 0.01 && abs(remap - 1.0) > 1e-3) {
         const float r2 = remap * remap;
         const float k0 = (4.0 / r2) - 2.0;
         const float k1 = 0.5 * r2;
-        gain = k1 * (ex + sqrt(max(ex * (k0 + ex) + 1.0, 1.0)) - 1.0);
+        gain = k1 * (ex + sqrt(max(ex * (k0 + ex) + 1.0, 0.0)) - 1.0);
     }
-    vec3 out_c = c * (gain / (lum + 2.38418579e-7));
-    // Optional Yebis2 BloomLuminanceGamma (GPARAM 0x0fc; 1.0 on all vanilla Bloodborne maps).
-    if (abs(pc.luma_gamma - 1.0) > 0.02) {
-        const float l = float(Luma(out_c));
-        if (l > 1e-5) {
-            const float nl = pow(l, clamp(pc.luma_gamma, 0.25, 4.0));
-            out_c *= (nl / l);
-        }
-    }
+    const vec3 out_c = c * (gain / (lum + 2.38418579e-7));
     return max(out_c, vec3(0.0));
 }
 

@@ -7,6 +7,8 @@
 // ============================================================================
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 
@@ -2189,6 +2191,36 @@ void GParamManager_ClearOverrideSlotTargetWithBlendTime(
 // Binds `fileKey` to `(groupId, subGroupId, slotIndex)` with interpolation duration
 // `blendTime`, creating the group/subGroup blend nodes if they do not exist.
 // ============================================================================
+static bool GParamEmptyBankSnapEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_GPARAM_EMPTY_SNAP");
+        if (!env || !*env) {
+            return true;
+        }
+        return !(env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
+
+static void GParamManager_MarkSubGroupTargetsDirtyForSnap(
+    GParamManager* pThis, uint32_t groupId, uint32_t subGroupId)
+{
+    auto* pTargetHead = static_cast<GParamKeyValueNode*>(pThis->m_activeOverrideMap398.m_pHeadNode08);
+    for (GParamKeyValueNode* pNode = pTargetHead->m_pNext; pNode != pTargetHead; pNode = pNode->m_pNext) {
+        auto* pTarget = static_cast<GParamActiveOverrideTarget*>(pNode->m_pVal18);
+        if (!pTarget->m_bActive28 || pTarget->m_groupId1C != groupId ||
+            pTarget->m_subGroupId20 != subGroupId) {
+            continue;
+        }
+        pTarget->m_bIsBlending09 = false;
+        pTarget->m_blendElapsed0C = 0.0f;
+        pTarget->m_blendDuration10 = 0.0f;
+        pTarget->m_bUseFixedBlendFactor14 = false;
+        pTarget->m_fixedBlendFactor18 = 0.0f;
+        pTarget->m_bDirty40 = true;
+    }
+}
+
 static void GParamManager_ResetAndBackupGroupTargets(GParamManager* pThis, uint32_t groupId) {
     auto* pTargetHead = static_cast<GParamKeyValueNode*>(pThis->m_activeOverrideMap398.m_pHeadNode08);
     for (GParamKeyValueNode* pNode = pTargetHead->m_pNext; pNode != pTargetHead; pNode = pNode->m_pNext) {
@@ -2258,30 +2290,60 @@ void GParamManager_SetOverrideSlotTargetWithBlendTime(
         }
 
         if (pSubNode != pSubHead) {
+            // Root-cause fix (Gehrman s21_00_0040 cut0090 & all 41 cutscene s*.gparam.dcx files):
+            // SceneGParamSlotCtrl (0x1d4fff0 -> 0x1d5058b) loops r15=0..4 and passes a hardcoded
+            // 0.5 s blendTime for ALL 5 slots with the SAME cutscene fileKey (even before
+            // UpdateAndStep has ever run, while brand-new entries like ToneMap 309 still hold
+            // hardcoded C++ constructor defaults such as Exposure=4.0). If slot 0 snaps to 0.0 s
+            // and slots 1..4 see slot 0 populated with the same fileKey, slots 1..4 must ALSO
+            // snap — only a DIFFERENT active fileKey (e.g. map sub-zone m35_00_0000 <-> m35_00_0100)
+            // or an already-running blend warrants keeping blendTime > 0.
+            bool hasOtherActiveOrBlendingSlot = false;
+            for (uint32_t s = 0; s < 17; ++s) {
+                const GParamBlendSlotState& other = pSubNode->m_slots[s];
+                if (other.m_targetFileKey != 0xFFFFFFFFFFFFFFFFULL &&
+                    (other.m_targetFileKey != fileKey || other.m_bInterpolating)) {
+                    hasOtherActiveOrBlendingSlot = true;
+                    break;
+                }
+            }
+            const bool snapEmptyBank =
+                (!hasOtherActiveOrBlendingSlot && blendTime > 0.0f && GParamEmptyBankSnapEnabled());
+            const float effectiveBlendTime = snapEmptyBank ? 0.0f : blendTime;
+
             GParamBlendSlotState& slot = pSubNode->m_slots[slotIndex];
             slot.m_targetFileKey = fileKey;
             slot.m_elapsedTime = 0.0f;
-            slot.m_blendDuration = blendTime;
-            if (blendTime > 0.0f) {
+            slot.m_blendDuration = effectiveBlendTime;
+            if (effectiveBlendTime > 0.0f) {
                 slot.m_bInterpolating = true;
                 GParamManager_ResetAndBackupGroupTargets(pThis, groupId);
             } else {
                 slot.m_bInterpolating = false;
+                if (snapEmptyBank) {
+                    GParamManager_MarkSubGroupTargetsDirtyForSnap(pThis, groupId, subGroupId);
+                }
             }
             pSubNode->m_bSlotEnabled[slotIndex] = 1;
             return;
         }
 
+        const bool snapEmptySub = (blendTime > 0.0f && GParamEmptyBankSnapEnabled());
+        const float effectiveSubBlend = snapEmptySub ? 0.0f : blendTime;
+
         GParamBlendSubGroupNode tempSub;
         sub_218a7a0(&tempSub.m_slots[0]);
         tempSub.m_slots[slotIndex].m_targetFileKey = fileKey;
         tempSub.m_slots[slotIndex].m_elapsedTime = 0.0f;
-        tempSub.m_slots[slotIndex].m_blendDuration = blendTime;
-        if (blendTime > 0.0f) {
+        tempSub.m_slots[slotIndex].m_blendDuration = effectiveSubBlend;
+        if (effectiveSubBlend > 0.0f) {
             tempSub.m_slots[slotIndex].m_bInterpolating = true;
             GParamManager_ResetAndBackupGroupTargets(pThis, groupId);
         } else {
             tempSub.m_slots[slotIndex].m_bInterpolating = false;
+            if (snapEmptySub) {
+                GParamManager_MarkSubGroupTargetsDirtyForSnap(pThis, groupId, subGroupId);
+            }
         }
         tempSub.m_bSlotEnabled[slotIndex] = 1;
 
@@ -2304,16 +2366,22 @@ void GParamManager_SetOverrideSlotTargetWithBlendTime(
     GParamHashTable tempSubMap;
     sub_218a630(&tempSubMap, &pDefAlloc);
 
+    const bool snapEmptyGroup = (blendTime > 0.0f && GParamEmptyBankSnapEnabled());
+    const float effectiveGroupBlend = snapEmptyGroup ? 0.0f : blendTime;
+
     GParamBlendSubGroupNode tempSub;
     sub_218a7a0(&tempSub.m_slots[0]);
     tempSub.m_slots[slotIndex].m_targetFileKey = fileKey;
     tempSub.m_slots[slotIndex].m_elapsedTime = 0.0f;
-    tempSub.m_slots[slotIndex].m_blendDuration = blendTime;
-    if (blendTime > 0.0f) {
+    tempSub.m_slots[slotIndex].m_blendDuration = effectiveGroupBlend;
+    if (effectiveGroupBlend > 0.0f) {
         tempSub.m_slots[slotIndex].m_bInterpolating = true;
         GParamManager_ResetAndBackupGroupTargets(pThis, groupId);
     } else {
         tempSub.m_slots[slotIndex].m_bInterpolating = false;
+        if (snapEmptyGroup) {
+            GParamManager_MarkSubGroupTargetsDirtyForSnap(pThis, groupId, subGroupId);
+        }
     }
     tempSub.m_bSlotEnabled[slotIndex] = 1;
 

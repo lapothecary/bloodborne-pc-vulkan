@@ -4,6 +4,7 @@
 // Resolution-Independent Chromatic Aberration + Optical Vignette + True-dt Auto-Exposure.
 
 #include "render/vk_native_postfx.h"
+#include "render/yebis_bloom_math.h"
 #include "shim/bbport_guest_hooks.h"
 
 #include <algorithm>
@@ -181,11 +182,12 @@ struct TonemapUbo {
     float scene_vig[4];    // x=inv_scene_lum_scale, y=vig_power, z=vig_tan_half_fov, w=aspect
     float color_corr[4];   // x=hue_rad, y=saturation, z=value_scale, w=contrast
     float ca_params[4];    // xy=lat_disp, zw=uni_disp
-    float bloom_params[4]; // x=bloom_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
+    float bloom_params[4]; // x=bloom_ps4_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
     u32 flags_misc[4];     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     float hdr_params[4];   // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
+    float bloom_extra[4];  // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, zw=0
 };
-static_assert(sizeof(TonemapUbo) == 112);
+static_assert(sizeof(TonemapUbo) == 128);
 
 constexpr u32 kShaderFlagLut3d = 1u << 0;
 constexpr u32 kShaderFlagAutoExp = 1u << 1;
@@ -2944,9 +2946,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             std::clamp(static_cast<int>(std::lround(fps_scale_raw * 16.0f)), 16, 255);
         const float fps_q4 = float(fps_q4_int) * 0.0625f;
         const float time_ratio =
-            (args.mb_time_ratio > 0.01f && args.mb_time_ratio <= 4.0f) ? args.mb_time_ratio : 0.5f;
+            (std::isfinite(args.mb_time_ratio) && args.mb_time_ratio >= 0.0f &&
+             args.mb_time_ratio <= 4.0f)
+                ? args.mb_time_ratio
+                : 0.5f;
         const float max_len_ndc =
-            (args.mb_max_len > 0.005f && args.mb_max_len <= 1.0f) ? args.mb_max_len : 0.06f;
+            (std::isfinite(args.mb_max_len) && args.mb_max_len >= 0.0f && args.mb_max_len <= 2.0f)
+                ? args.mb_max_len
+                : 0.06f;
         const float max_len_uv = max_len_ndc * 0.5f;
         const float vel_scale =
             (args.mb_vel_scale > 0.05f && args.mb_vel_scale <= 5.0f) ? args.mb_vel_scale : 1.0f;
@@ -2992,7 +2999,10 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             0.001f;
         const float sensor_h_m = ccd_diag_m / std::sqrt(aspect * aspect + 1.0f);
         const float focal_m = 0.5f * sensor_h_m / std::max(tan_half_fov, 0.05f);
-        const float fstop = std::clamp(args.dof_fstop > 0.5f ? args.dof_fstop : 5.6f, 0.7f, 64.0f);
+        const float fstop =
+            (std::isfinite(args.dof_fstop) && args.dof_fstop > 1e-3f)
+                ? std::clamp(args.dof_fstop, 0.1f, 128.0f)
+                : 5.6f;
         const float focus_dist =
             std::clamp(args.dof_focus_dist > 0.05f ? args.dof_focus_dist : 10.0f, 0.1f, 5000.0f);
         const float aperture_m = focal_m / fstop;
@@ -3201,7 +3211,11 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         heat_haze_on
             ? std::clamp(settings.fire_heat_haze_strength.load(std::memory_order_relaxed), 0.0f, 2.0f)
             : 0.0f;
-    const float manual_exp = (args.exposure > 1e-4f) ? args.exposure : 1.0f;
+    // Match Yebis2 SetToneMapParams (eboot.bin 0xbd4d56: exposure = max(exposure, FLT_MIN)):
+    // cutscenes (Gehrman s21_00_0040 shot 309, s21_00_0000, s24_00_0030, s28_00_0040) fade to pure
+    // black by driving manual ToneMapExposure to 0.0f — never substitute 1.0f for 0.0f!
+    const float manual_exp =
+        (std::isfinite(args.exposure) && args.exposure >= 0.0f) ? args.exposure : 1.0f;
 
     // Metering rect from GPARAM (width, height, offX, offY).
     const float mw = (args.meter_rect[0] > 0.05f && args.meter_rect[0] <= 1.0f) ? args.meter_rect[0]
@@ -3237,8 +3251,12 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         .log_lum_range = kLogLumRange,
         .middle_gray = (args.middle_gray > 1e-3f && args.middle_gray <= 2.0f) ? args.middle_gray
                                                                                : 0.18f,
-        .min_exposure = (args.min_exposure > 1e-3f) ? args.min_exposure : 0.05f,
-        .max_exposure = (args.max_exposure > 1e-3f) ? args.max_exposure : 16.0f,
+        .min_exposure = (std::isfinite(args.min_exposure) && args.min_exposure >= 1e-4f)
+                            ? args.min_exposure
+                            : 0.05f,
+        .max_exposure = (std::isfinite(args.max_exposure) && args.max_exposure >= 1e-4f)
+                            ? args.max_exposure
+                            : 16.0f,
         .manual_exposure = manual_exp,
         .dt_sec = std::clamp(args.delta_time_sec, 1e-4f, 0.25f),
         .bright_adapt_rate = bright_rate,
@@ -3277,10 +3295,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         std::clamp(settings.native_bloom_threshold.load(std::memory_order_relaxed), 0.25f, 4.00f);
     const float bloom_thr = std::clamp(args.bloom_threshold * bloom_thr_mult, 0.0f, 8.00f);
     const float bloom_knee = 0.0f;
-    const float bloom_luma_gam =
-        (args.bloom_luma_gamma > 0.1f && args.bloom_luma_gamma < 10.0f) ? args.bloom_luma_gamma
-                                                                        : 1.0f;
-    const float bloom_remap = std::clamp(args.bloom_remap, 0.0f, 5.0f);
+    const float bloom_inv_luma_gam = ComputeYebisInvBloomLuminanceGamma(args.bloom_luma_gamma);
+    const float bloom_remap = std::clamp(args.bloom_remap, 0.0f, kYebisBloomRemapMax);
     const float bloom_rad_scale =
         std::clamp(args.bloom_radius_scale > 0.05f ? args.bloom_radius_scale : 1.0f, 0.35f, 4.0f);
     const float bloom_disp =
@@ -3521,7 +3537,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                         .inv_scene_lum_scale = inv_lum_scale,
                         .threshold = bloom_thr,
                         .knee = bloom_knee,
-                        .luma_gamma = bloom_luma_gam,
+                        .luma_gamma = 1.0f,
                         .remap_factor = bloom_remap,
                         .flags = ((mip == 0u) ? 1u : 0u) | (auto_exp_on ? 2u : 0u) |
                                  ((mip == 0u && use_opaque_diff) ? 4u : 0u) |
@@ -4205,8 +4221,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const float yebis_bloom_gain =
         (0.035f * yebis_eff_levels * shape_bloom_scale) / std::max(bloom_pyramid_dc, 1e-3f);
     const float bloom_intensity =
-        bloom_on ? std::clamp(args.bloom_luminance * yebis_bloom_gain * bloom_int_scale, 0.0f, 8.0f)
-                 : 0.0f;
+        (bloom_on && bloom_int_scale > 1e-5f)
+            ? std::clamp(args.bloom_luminance * yebis_bloom_gain, 0.0f, 8.0f)
+            : 0.0f;
 
     TonemapUbo ubo{};
     ubo.tone_params[0] = manual_exp;
@@ -4247,6 +4264,10 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.hdr_params[2] =
         std::clamp(settings.hdr_color_preserve.load(std::memory_order_relaxed), 0.0f, 1.0f);
     ubo.hdr_params[3] = hdr_ya;
+    ubo.bloom_extra[0] = bloom_inv_luma_gam;
+    ubo.bloom_extra[1] = bloom_int_scale;
+    ubo.bloom_extra[2] = 0.0f;
+    ubo.bloom_extra[3] = 0.0f;
     const u64 ubo_offset = stream.Copy(&ubo, sizeof(ubo), 256);
 
     // Pass 1 & 2 (Compute, synchronous fallback when Async Compute Bloom did not run):

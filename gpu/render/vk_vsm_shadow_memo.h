@@ -146,8 +146,6 @@ private:
         u32 db_slice = 0;
         u64 running_digest = 0;
         Rasterizer::DirectClearDepthStencilArgs depth_clear_args{};
-        Gcn::RegDirty saved_initial_dirty{};
-        StageBChunks saved_initial_chunks{};
         u32 num_draws = 0;
         std::array<BufferedDraw, kMaxDrawsPerFace> draws{};
         std::vector<BoundRange> bound_ranges;

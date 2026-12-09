@@ -55,14 +55,14 @@ void main() {
     if (idx == 0u) {
         const bool auto_on = (pc.flags & 1u) != 0u;
         const bool reset = (pc.flags & 2u) != 0u || (exp_state.initialized == 0u);
-        const float min_exp = max(pc.min_exposure, 1e-3);
+        const float min_exp = max(pc.min_exposure, 1e-4);
         const float max_exp = max(pc.max_exposure, min_exp);
 
         if (!auto_on) {
-            const float manual = max(pc.manual_exposure, 1e-3);
+            const float manual = max(pc.manual_exposure, 0.0);
             exp_state.adapted_exposure = manual;
             exp_state.target_exposure = manual;
-            exp_state.adapted_luma = pc.middle_gray / manual;
+            exp_state.adapted_luma = pc.middle_gray / max(manual, 1e-4);
             exp_state.initialized = 1u;
             return;
         }

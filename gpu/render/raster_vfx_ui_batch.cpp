@@ -2389,7 +2389,6 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         auto& lp = *rasterizer.liverpool;
         StageBChunks saved_chunks{};
         CaptureStageBChunks(lp.regs, saved_chunks);
-        const Gcn::RegDirty saved_dirty = lp.pipe_dirty;
         const auto saved_cb_extent = lp.last_cb_extent;
         const auto saved_db_extent = lp.last_db_extent;
         const auto saved_cb_uid = lp.last_cb_uid;
@@ -2427,7 +2426,8 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
                              static_cast<u32>(offsetof(Gcn::Regs, enable_primitive_restart) / 4u),
                              lp.regs.enable_primitive_restart);
             stage_b_diff = ComputeStageBDiff(saved_chunks, cur_chunks);
-            lp.pipe_dirty = saved_dirty;
+            // Preserve live `lp.pipe_dirty` across `NativeDraw` (which leaves Stage B `pipe_regs`
+            // and `lp.pipe_dirty` untouched) while still staying exact on legacy `DrawPacket`.
             ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
         }
 
@@ -2451,10 +2451,6 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         lp.last_cb_uid = saved_cb_uid;
         lp.last_db_uid = saved_db_uid;
         if (track_pipe_dirty) {
-            lp.pipe_dirty.Clear();
-            lp.pipe_dirty.blocks |= saved_dirty.blocks;
-            lp.pipe_dirty.stage_b_mask[0] |= saved_dirty.stage_b_mask[0];
-            lp.pipe_dirty.stage_b_mask[1] |= saved_dirty.stage_b_mask[1];
             ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
             lp.pipe_dirty.MarkAllBatchStageBDirty();
         }

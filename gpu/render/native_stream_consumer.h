@@ -110,10 +110,11 @@ inline void InternStateIdsFromRegs(const Gcn::Regs& regs, u16& rs_id, u16& bs_id
         DirectStates::RasterStateDesc rs{};
         rs.primitive_setup = regs.reg_array[0xA204] & 0x0F7FE03Fu;
         rs.clip_control = regs.reg_array[0xA205] & 0x00393FFFu;
-        rs.slope_scale_depth_bias_bits = regs.reg_array[0xA2E1];
-        rs.depth_bias_clamp_bits = regs.reg_array[0xA2DF];
+        const bool front_bias = regs.polygon_control.enable_polygon_offset_front != 0u;
+        rs.slope_scale_depth_bias_bits = regs.reg_array[front_bias ? 0xA2E1u : 0xA2E3u];
+        rs.depth_bias_clamp_bits = regs.reg_array[0xA2DFu];
         float db = 0.0f;
-        std::memcpy(&db, &regs.reg_array[0xA2E0], sizeof(float));
+        std::memcpy(&db, &regs.reg_array[front_bias ? 0xA2E0u : 0xA2E2u], sizeof(float));
         db *= (1.0f / 16.0f);
         std::memcpy(&rs.depth_bias_bits, &db, sizeof(u32));
         rs.msaa_enable = static_cast<u8>(regs.reg_array[0xA292] & 1u);

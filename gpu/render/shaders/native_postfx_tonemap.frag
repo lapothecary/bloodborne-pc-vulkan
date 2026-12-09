@@ -32,6 +32,7 @@ layout(set = 0, binding = 4, std140) uniform PostFxParams {
     vec4 bloom_params;    // x=bloom_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
     uvec4 flags_misc;     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     vec4 hdr_params;      // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
+    vec4 bloom_extra;     // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, zw=reserved
 } u;
 
 layout(set = 0, binding = 5) uniform texture2D bloom_tex;
@@ -172,7 +173,8 @@ vec3 DecodeSrgb(vec3 encoded) {
 
 vec3 GradeToSrgb(vec3 tm_in, bool lut3d_on, bool true_black_on) {
     vec3 tm_cc = ApplyHueSatValContrast(tm_in, u.color_corr);
-    vec3 c = exp2(u.tone_params.y * log2(max(tm_cc, vec3(2.38418579e-07))));
+    vec3 c = mix(vec3(0.0), exp2(u.tone_params.y * log2(max(tm_cc, vec3(2.38418579e-07)))),
+                 greaterThan(tm_cc, vec3(0.0)));
     if (lut3d_on) {
         const vec3 lut_uv = fma(clamp(c, 0.0, 1.0), vec3(0.9375), vec3(0.03125));
         c = max(textureLod(sampler3D(lut3d_tex, linear_samp), lut_uv, 0.0).rgb, vec3(0.0));
@@ -206,7 +208,7 @@ vec3 EvalUnclippedYebis(vec3 x, uint tone_type) {
     } else {
         const float tone_factor = max(u.tone_params.z, 1e-3);
         const float filmic_c = clamp(u.tone_params.w, 0.0, 1.0);
-        const vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(6.10351562e-05), x));
+        const vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(0.0), x));
         const vec3 tm_base = fma(vec3(-filmic_c), ex, vec3(1.0));
         t_val = clamp((tm_base * tm_base) * (vec3(1.0) - ex), 0.0, 1.0);
     }
@@ -298,18 +300,27 @@ void main() {
         //   tm = (1 - filmic_contrast * ex)^2 * (1 - ex)
         const float tone_factor = max(u.tone_params.z, 1e-3);
         const float filmic_c = clamp(u.tone_params.w, 0.0, 1.0);
-        const vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(6.10351562e-05), hdr));
+        const vec3 ex = exp2((-1.44269502 * tone_factor) * max(vec3(0.0), hdr));
         const vec3 tm_base = fma(vec3(-filmic_c), ex, vec3(1.0));
         tm = clamp((tm_base * tm_base) * (vec3(1.0) - ex), 0.0, 1.0);
     }
 
-    // 4b. Exact PS4 Yebis2 Post-Tonemap Screen-Blend Bloom (ps_5e67d866.frag:62-63 /
+    // 4b. Exact PS4 Yebis2 Bloom Composite (DrawRectGPU_MadLumGammaTn, eboot.bin 0xc26ce0..0xc26f36
+    //     & PS_MadLumGammaTn) followed by Post-Tonemap Screen-Blend (ps_5e67d866.frag:62-63 /
     //     ps_5c02eaf8.frag:79-80) with C2 Cubic B-Spline upsample (zero blocky halo steps).
-    //     Applied AFTER Yebis2 tonemapping and BEFORE Color Correction & Gamma so subtle
-    //     atmospheric micro-bloom is never crushed by the sensitometric shadow toe.
     vec3 bloom_raw = vec3(0.0);
     if (bloom_on && u.bloom_params.x > 1e-5) {
-        bloom_raw = SampleBloomBicubic(uv) * (u.bloom_params.x * vig);
+        vec3 bloom_sum = SampleBloomBicubic(uv) * u.bloom_params.x;
+        const float inv_blm_gamma = u.bloom_extra.x;
+        if (abs(inv_blm_gamma - 1.0) > 1e-3) {
+            const float blm_lum = (bloom_sum.r + bloom_sum.g + bloom_sum.b) * 0.333333343;
+            if (blm_lum > 0.0) {
+                const float lum_c = min(blm_lum, 64000.0);
+                const float new_lum = exp2(log2(lum_c) * inv_blm_gamma);
+                bloom_sum *= (new_lum / (blm_lum + 2.38418579e-7));
+            }
+        }
+        bloom_raw = bloom_sum * (u.bloom_extra.y * vig);
         const vec3 blm = clamp(bloom_raw, 0.0, 1.0);
         tm = clamp(fma(-tm, blm, tm + blm), 0.0, 1.0);
     }
@@ -321,7 +332,8 @@ void main() {
     tm = ApplyHueSatValContrast(tm, u.color_corr);
 
     // 6. Gamma Encode (pow(tm, 1.0 / gamma) matching ps_5e67d866.frag; highp guards dark shadows).
-    vec3 c = exp2(u.tone_params.y * log2(max(tm, vec3(2.38418579e-07))));
+    vec3 c = mix(vec3(0.0), exp2(u.tone_params.y * log2(max(tm, vec3(2.38418579e-07)))),
+                 greaterThan(tm, vec3(0.0)));
 
     // 7. Original FromSoftware 16x16x16 Biome 3D LUT (fused from Part D1 / ps_ed4c7668_lut3d.frag).
     if (lut3d_on) {
@@ -349,7 +361,8 @@ void main() {
     const float n1 = IgnNoise(gl_FragCoord.xy, u.flags_misc.w);
     const float n2 = IgnNoise(gl_FragCoord.xy + vec2(17.0, 31.0), u.flags_misc.w + 1u);
     const float tri_dither = (n1 - n2) * (0.5 / 255.0);
-    const vec3 c_out = clamp(c + vec3(tri_dither), 0.0, 1.0);
+    const vec3 c_out = mix(vec3(0.0), clamp(c + vec3(tri_dither), 0.0, 1.0),
+                           greaterThan(c, vec3(0.0)));
 
     frag_color0 = vec4(bgra_export ? c_out.bgr : c_out, 1.0);
 

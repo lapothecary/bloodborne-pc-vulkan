@@ -21,6 +21,7 @@
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code.h"
 #include "bbport_item_spawner.h"
+#include "bbport_remo_seam.h"
 #include "bbport_respec.h"
 #include "bbport_cheats.h"
 #include "bbport_sections.h"
@@ -217,6 +218,7 @@ u64 pacer_next_deadline_ns = 0;
 u64 pacer_last_period_ns = 0;
 u64 pacer_seen_epoch = 0;
 std::uint32_t pacer_miss_streak = 0;
+u8 pacer_last_reset_273 = 0;
 
 u64 MonotonicNs() noexcept {
 #ifdef __linux__
@@ -575,6 +577,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         period_ns = ComputeFgSimPeriodNs(period_ns);
     }
     const u8 reset_273 = *reinterpret_cast<const u8*>(pacer + 0x273);
+    pacer_last_reset_273 = reset_273;
     const u64 epoch = pacer_epoch.load(std::memory_order_relaxed);
     bool did_wait = false;
 
@@ -582,9 +585,10 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
     // Reflex / AMD Anti-Lag 2) before our monotonic FPS-cap pacer. When GPU-bound or VSync-bound,
     // the driver sleeps just-in-time before GPU completion (cutting 1-2 queued frames); when
     // under-loaded at a cap, Reflex returns immediately (~10 us) and SleepUntilDeadlineImpl keeps
-    // sub-0.15 ms jitter untouched. Skipped during 500 Hz Fast Load bursts.
+    // sub-0.15 ms jitter untouched. Skipped during 500 Hz Fast Load bursts and unrendered cutscene
+    // pre-roll ticks (reset_273 != 0).
     Vulkan::LowLatency::EndSimulationFrame();
-    const bool ll_slept = Vulkan::LowLatency::Sleep(loading_burst);
+    const bool ll_slept = Vulkan::LowLatency::Sleep(loading_burst || reset_273 != 0);
     const u64 pace_now_ns = ll_slept ? MonotonicNs() : entry_ns;
 
     if (period_ns == 0 || reset_flag != 0 || reset_273 != 0 || pacer_prev_exit_ns == 0) {
@@ -671,8 +675,12 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     }
 #endif
     const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
+    const u8 skip_270 = *reinterpret_cast<const u8*>(pacer + 0x270);
+    const bool is_preroll_tick =
+        BbRemoSeam::IsCutscenePreRollTick(pacer_wait_hooked, pacer_last_reset_273, skip_270);
+    const bool fast_preroll = BbRemoSeam::FastPreRollEnabled();
     const float min_dt = pacer_wait_hooked ? MinSimDt : std::max(live->shortest, MinSimDt);
-    float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, min_dt, Frame30);
+    float dt = BbRemoSeam::EffectiveFrameDt(measured, min_dt, Frame30, is_preroll_tick, fast_preroll);
     if (!pacer_wait_hooked) {
         Vulkan::LowLatency::EndSimulationFrame();
         Vulkan::LowLatency::Sleep(false);
@@ -704,7 +712,10 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
         const float a = env && *env ? std::strtof(env, nullptr) : 0.0f;
         return a > 0.0f && a < 1.0f ? a : 0.0f;
     }();
-    if (smooth > 0.0f) {
+    double trace_debt_s = 0.0;
+    if (fast_preroll && is_preroll_tick) {
+        // Keep exact PS4 1/30 s pre-roll stepping without polluting dt smoothers or cap debt.
+    } else if (smooth > 0.0f) {
         static float smoothed = 0.0f;
         smoothed = smoothed > 0.0f ? smoothed + smooth * (dt - smoothed) : dt;
         dt = std::clamp(smoothed, min_dt, Frame30);
@@ -729,10 +740,9 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
             const float target_f =
                 sim_ns > 0ull ? static_cast<float>(double(sim_ns) * 1e-9) : live->shortest;
             const double target_d = double(target_f);
-            if (cur_ep == dt_stab_epoch && target_f == dt_stab_target &&
-                pacer_miss_streak < 2u &&
-                std::isfinite(measured) && measured > 0.0f &&
-                double(dt) >= target_d * 0.35 && double(dt) <= target_d * 1.85) {
+            if (BbRemoSeam::ShouldStabilizeCapDt(pacer_last_reset_273, cur_ep == dt_stab_epoch,
+                                                 target_f == dt_stab_target, pacer_miss_streak,
+                                                 measured, dt, target_d)) {
                 const double want = double(dt) + dt_debt_s;
                 double step = std::clamp(
                     target_d + (want - target_d) * 0.12, target_d * 0.88, target_d * 1.18);
@@ -751,6 +761,7 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
                 dt_stab_epoch = cur_ep;
                 dt_stab_target = target_f;
             }
+            trace_debt_s = dt_debt_s;
         }
     }
     {
@@ -778,7 +789,11 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     live->decay65 = static_cast<float>(std::pow(0.65, frames_d));
     live->slope_accel = frames;
     current_frames_per_30.store(frames, std::memory_order_relaxed);
-    sim_frame_seq.fetch_add(1, std::memory_order_relaxed);
+    const u64 seq_now = sim_frame_seq.fetch_add(1, std::memory_order_relaxed);
+    if (BbRemoSeam::TraceEnabled()) [[unlikely]] {
+        BbRemoSeam::MaybeLogFrame(image_base, seq_now, measured, dt, trace_debt_s,
+                                  pacer_last_reset_273, skip_270);
+    }
     live->decay60 = static_cast<float>(std::pow(0.6, frames_d));
     live->model_turn = model_turn_base * frames;
     live->dt_half = dt * 0.5f;

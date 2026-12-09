@@ -1551,7 +1551,6 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
     auto& lp = *rasterizer.liverpool;
     StageBChunks saved_chunks{};
     CaptureStageBChunks(lp.regs, saved_chunks);
-    const Gcn::RegDirty saved_dirty = lp.pipe_dirty;
     const auto saved_cb_extent = lp.last_cb_extent;
     const auto saved_db_extent = lp.last_db_extent;
     const auto saved_cb_uid = lp.last_cb_uid;
@@ -1583,6 +1582,7 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
         }
     };
     StageBChunks chunk_bufs[2];
+    const StageBChunks* prev_regs_chunks = &saved_chunks;
     u32 cur_chunk_idx = 0u;
     bool any_emitted = false;
     u32 emitted_groups = 0u;
@@ -1735,13 +1735,12 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
                                   static_cast<u32>(offsetof(Gcn::Regs, viewport_scissors) / 4u),
                                   &lp.regs.viewport_scissors[0], 2u);
             }
-            if (!any_emitted) {
-                lp.pipe_dirty = saved_dirty;
-                MarkStageBDiffDirty(saved_chunks, cur_chunks, lp.pipe_dirty);
-            } else {
-                lp.pipe_dirty.Clear();
-                MarkStageBDiffDirty(chunk_bufs[cur_chunk_idx ^ 1u], cur_chunks, lp.pipe_dirty);
-            }
+            // Never clear `lp.pipe_dirty` here: `NativeDraw` does not update Stage B's `pipe_regs`
+            // or clear `lp.pipe_dirty`, whereas a legacy `DrawPacket` syncs `pipe_regs` and clears
+            // `lp.pipe_dirty` itself. OR-ing the diff from `*prev_regs_chunks` preserves all
+            // accumulated `stage_b_mask`, `blocks`, `reset`, and deferred RS/DS dirty state.
+            MarkStageBDiffDirty(*prev_regs_chunks, cur_chunks, lp.pipe_dirty);
+            prev_regs_chunks = &cur_chunks;
         }
 
         const BatchedLightDrawOverride draw_ovr{
@@ -1766,11 +1765,7 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
     lp.last_db_uid = saved_db_uid;
     if (rasterizer.UseDrawPipe()) {
         if (any_emitted) {
-            lp.pipe_dirty.Clear();
-            lp.pipe_dirty.blocks |= saved_dirty.blocks;
-            MarkStageBDiffDirty(chunk_bufs[cur_chunk_idx ^ 1u], saved_chunks, lp.pipe_dirty);
-        } else {
-            lp.pipe_dirty = saved_dirty;
+            MarkStageBDiffDirty(*prev_regs_chunks, saved_chunks, lp.pipe_dirty);
         }
         lp.pipe_dirty.MarkAllBatchStageBDirty();
     }

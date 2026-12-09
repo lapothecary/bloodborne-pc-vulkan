@@ -665,3 +665,17 @@ target_link_libraries(item-spawner-test PRIVATE bbgpu)
 add_executable(gparam-lerp-fix-test EXCLUDE_FROM_ALL ../tests/test_gparam_lerp_fix.cpp)
 target_include_directories(gparam-lerp-fix-test PRIVATE shim)
 target_compile_options(gparam-lerp-fix-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+add_executable(remo-seam-test EXCLUDE_FROM_ALL ../tests/test_remo_seam.cpp)
+target_include_directories(remo-seam-test PRIVATE shim)
+target_compile_options(remo-seam-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+add_executable(yebis-bloom-math-test EXCLUDE_FROM_ALL ../tests/test_yebis_bloom_math.cpp)
+target_include_directories(yebis-bloom-math-test PRIVATE .)
+target_compile_options(yebis-bloom-math-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+add_executable(native-stream-batch-dirty-test EXCLUDE_FROM_ALL
+    ../tests/test_native_stream_batch_dirty.cpp ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(native-stream-batch-dirty-test PRIVATE .. . shim)
+target_compile_options(native-stream-batch-dirty-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_link_libraries(native-stream-batch-dirty-test PRIVATE bbgpu)
