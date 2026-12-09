@@ -295,7 +295,10 @@ static void copy_file_atomic(const char *src, const char *dst, int force) {
     struct stat sst, dst_st;
     if (stat(src,&sst)!=0 || !S_ISREG(sst.st_mode)) return;
     if (!force && stat(dst,&dst_st)==0 && S_ISREG(dst_st.st_mode) &&
-        dst_st.st_size==sst.st_size && dst_st.st_mtime>=sst.st_mtime) {
+        dst_st.st_size==sst.st_size &&
+        (dst_st.st_mtim.tv_sec>sst.st_mtim.tv_sec ||
+         (dst_st.st_mtim.tv_sec==sst.st_mtim.tv_sec &&
+          dst_st.st_mtim.tv_nsec>=sst.st_mtim.tv_nsec))) {
         return;
     }
     char tmp[1100];
@@ -315,9 +318,6 @@ static void copy_file_atomic(const char *src, const char *dst, int force) {
     if (fclose(out)!=0) ok=0;
     fclose(in);
     if (!ok) { unlink(tmp); return; }
-#ifdef _WIN32
-    unlink(dst);
-#endif
     if (rename(tmp,dst)!=0) unlink(tmp);
 }
 
@@ -348,11 +348,7 @@ static void *safepoint_worker(void *arg) {
     copy_dir_incremental(job->host,bdir,job->force_all);
     copy_dir_incremental(job->meta,bmeta,job->force_all);
     struct tm tm_buf;
-#ifdef _WIN32
-    localtime_s(&tm_buf,&job->stamp);
-#else
     localtime_r(&job->stamp,&tm_buf);
-#endif
     char ts[64]="unknown";
     strftime(ts,sizeof(ts),"%Y-%m-%d %H:%M:%S",&tm_buf);
     char json[256];
@@ -367,9 +363,6 @@ static void *safepoint_worker(void *arg) {
             int ok=fwrite(json,1,(size_t)jlen,fm)==(size_t)jlen && !fflush(fm);
             ok=!fclose(fm) && ok;
             if (ok) {
-#ifdef _WIN32
-                unlink(meta_json);
-#endif
                 if (rename(jtmp,meta_json)!=0) unlink(jtmp);
             } else {
                 unlink(jtmp);

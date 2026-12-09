@@ -1025,7 +1025,9 @@ void bb_win32_background_thread(void) {
 
 void bb_win32_critical_thread(int level) {
     SetThreadPriority(GetCurrentThread(),
-                      level >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL);
+                      level >= 3   ? THREAD_PRIORITY_TIME_CRITICAL
+                      : level >= 2 ? THREAD_PRIORITY_HIGHEST
+                                   : THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
 void bb_win32_pin_gpu_comm_core(void) {

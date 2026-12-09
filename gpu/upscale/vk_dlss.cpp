@@ -242,6 +242,7 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
         impl->Disable("NVIDIA's DLSS library is missing: choose it in the launcher (Upscaler)");
         return;
     }
+#ifndef _WIN32
     // Decode UTF-8 directly to wchar_t rather than path::wstring(): on POSIX the process stays in
     // the "C" locale, so path::wstring() fails on Cyrillic/CJK install directories and NGX's own
     // wcsrtombs() drops non-ASCII search paths altogether.
@@ -275,20 +276,11 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
                 i = text.size();
                 cp = 0xFFFDu;
             }
-#ifdef _WIN32
-            if (cp > 0xFFFFu) {
-                cp -= 0x10000u;
-                out.push_back(static_cast<wchar_t>(0xD800u + (cp >> 10)));
-                out.push_back(static_cast<wchar_t>(0xDC00u + (cp & 0x3FFu)));
-            } else {
-                out.push_back(static_cast<wchar_t>(cp));
-            }
-#else
             out.push_back(static_cast<wchar_t>(cp));
-#endif
         }
         return out;
     };
+#endif
     const auto path_to_wide = [&](const std::filesystem::path& p) -> std::wstring {
 #ifdef _WIN32
         return p.wstring();
@@ -296,12 +288,20 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
         return utf8_to_wide(p.string());
 #endif
     };
-    const auto is_ascii = [](const std::string& text) -> bool {
-        for (const unsigned char c : text) {
-            if (c >= 0x80) {
+    const auto is_ascii_path = [](const std::filesystem::path& p) -> bool {
+#ifdef _WIN32
+        for (const wchar_t c : p.wstring()) {
+            if (static_cast<unsigned>(c) >= 0x80u) {
                 return false;
             }
         }
+#else
+        for (const unsigned char c : p.string()) {
+            if (c >= 0x80u) {
+                return false;
+            }
+        }
+#endif
         return true;
     };
 #ifndef _WIN32
@@ -317,7 +317,7 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
     auto stage_ascii_runtime = [&](const std::filesystem::path& src_dir) -> std::filesystem::path {
         std::error_code ec;
         const auto stage = std::filesystem::temp_directory_path(ec) / "bbport-ngx-dlss";
-        if (ec || !is_ascii(stage.string())) {
+        if (ec || !is_ascii_path(stage)) {
             return {};
         }
         std::filesystem::create_directories(stage, ec);
@@ -342,15 +342,15 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
         return stage;
     };
     std::filesystem::path effective_ngx = ngx;
-    if (!is_ascii(ngx.string())) {
+    if (!is_ascii_path(ngx)) {
         if (const auto staged = stage_ascii_runtime(ngx); !staged.empty()) {
             effective_ngx = staged;
         }
     }
-    if (!is_ascii(data.string())) {
+    if (!is_ascii_path(data)) {
         std::error_code ec;
         const auto ascii_data = std::filesystem::temp_directory_path(ec) / "bbport-ngx-data";
-        if (!ec && is_ascii(ascii_data.string())) {
+        if (!ec && is_ascii_path(ascii_data)) {
             std::filesystem::create_directories(ascii_data, ec);
             if (!ec) {
                 data = ascii_data;

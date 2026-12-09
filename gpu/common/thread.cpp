@@ -39,12 +39,32 @@ std::string GetCurrentThreadName() {
 }
 
 void SetCurrentThreadPriority(ThreadPriority priority) {
+#ifdef _WIN32
+    switch (priority) {
+    case ThreadPriority::Low:
+        bb_win32_background_thread();
+        break;
+    case ThreadPriority::High:
+        bb_win32_critical_thread(1);
+        break;
+    case ThreadPriority::VeryHigh:
+        bb_win32_critical_thread(2);
+        break;
+    case ThreadPriority::Critical:
+        bb_win32_critical_thread(3);
+        break;
+    case ThreadPriority::Normal:
+    default:
+        break;
+    }
+#else
     // SCHED_OTHER has one static priority; the niceness of a thread is what can change, and
     // only downwards without privileges. Low priority work gets a higher nice value.
     if (priority == ThreadPriority::Low) {
         sched_param param{};
         pthread_setschedparam(pthread_self(), SCHED_OTHER, &param);
     }
+#endif
 }
 
 void SetCurrentThreadRealtime(std::chrono::nanoseconds) {}
