@@ -94,6 +94,21 @@ def gx_command_heap(env=os.environ):
 # 2560 MiB (the fallback of graphics_heap_writes below).
 GRAPHICS_HEAP_PATCH='Increased Graphics Heap Sizes'
 
+# Event scripts keep 1/30 s frame waits when legacy XML FPS++ patches are active (BB_FRAME_HOOKS=0):
+# 60/90/Uncap FPS++ overwrite 0x4D27284 (1/15) and 0x4D2728C (0.04), stretching scripted waits by
+# 1.2x so the Doll stands up early during her level-up kneel loop (#60). BB_EVENT_FRAMES_FIX=0 off.
+EVENT_FRAME_SITES=(0x04d27284,0x04d2728c)
+
+# GX per-draw range allocator (shader params, CPU-deformed vertices): PS4 gives it 160 MiB via
+# `mov dword [rbx+0x88], imm32` at GX_REGION_GUARD (size past the first 32 MiB). Ebrietas' trail
+# effect can fill 160 MiB and cause stale-pointer writes / WriteInvalid at 0x0 (#154, #227).
+# BB_GX_REGION_MB=160..416 (default 288; <=160 keeps PS4 default). When PS4 heap sizes are active,
+# GFX_GraphicsPrivate (GX_HEAP_GUARD) grows by the same delta.
+GX_REGION_GUARD=(0x1d9933d,10,'1927b84c46d6f004')
+GX_HEAP_GUARD=(0x4736dd8,8,'07f614ee209aa02b')
+GX_REGION_GAME,GX_REGION_DEFAULT,GX_REGION_MAX=160,288,416
+GX_HEAP_PS4=0x8ef00000
+
 
 def graphics_heaps(size, large_heaps):
     """Whether larger graphics heaps go in: a scene above 1080p (sized for it), or a texture pack
@@ -374,6 +389,31 @@ def graphics_heap_writes(elf, size, full=False):
     return writes
 
 
+def _site_matches(elf, guard):
+    offset,length,check=guard
+    raw=elf_read(elf,offset,length)
+    return raw is not None and hashlib.sha256(raw).hexdigest()[:16]==check
+
+
+def gx_region_writes(elf, heaps_written, env=os.environ):
+    """Enlarge Bloodborne's GX range allocator from 160 MiB to BB_GX_REGION_MB (default 288 MiB)
+    and grow GFX_GraphicsPrivate by the same delta when PS4 heap sizes are still in use."""
+    value=env.get('BB_GX_REGION_MB','').strip()
+    mib=int(value) if value.isdigit() else GX_REGION_DEFAULT
+    if mib<=GX_REGION_GAME:
+        return [], f"Patches: GX range allocator at PS4 default {GX_REGION_GAME} MiB (BB_GX_REGION_MB)"
+    mib=min(mib,GX_REGION_MAX)
+    if not _site_matches(elf,GX_REGION_GUARD) or (not heaps_written and not _site_matches(elf,GX_HEAP_GUARD)):
+        return [], None
+    offset,length,_=GX_REGION_GUARD
+    out=[(offset+length-4,struct.pack('<I',(mib-GX_REGION_GAME+128)<<20))]
+    if not heaps_written:
+        out.append((GX_HEAP_GUARD[0],struct.pack('<Q',GX_HEAP_PS4+((mib-GX_REGION_GAME)<<20))))
+    msg=(f'Patches: GX range allocator {mib} MiB (PS4 default {GX_REGION_GAME})'+
+         ('' if heaps_written else f', graphics heap {(GX_HEAP_PS4>>20)+mib-GX_REGION_GAME} MiB'))
+    return out, msg
+
+
 def eboot_segments(elf):
     phoff,=struct.unpack_from('<Q',elf,0x20)
     phentsize,phnum=struct.unpack_from('<HH',elf,0x36)
@@ -495,7 +535,8 @@ def _patches_stamp(a):
                  for rel in (*DEBUG_MENU_FONTS, *DEBUG_MENU_SHADERS))
     env_keys = (
         'BB_ONLINE', 'BB_SKIP_NETWORK_CHOICE', 'BB_INTEL_TONEMAP_FIX',
-        'BB_GX_COMMAND_HEAP', 'BB_FRAME_HOOKS', 'BB_HOT_EFFECTS',
+        'BB_GX_COMMAND_HEAP', 'BB_GX_REGION_MB', 'BB_EVENT_FRAMES_FIX',
+        'BB_FRAME_HOOKS', 'BB_HOT_EFFECTS',
         'BB_MONITOR_SIZE', 'BB_FIXED_PRESET_RES', 'BB_UPSCALER',
         'BB_UPSCALE_PRESET', 'PROCESSOR_IDENTIFIER',
     )
@@ -560,6 +601,13 @@ def compile_from_args(a):
     elf=(a.out/'eboot.elf').read_bytes()
     segments=eboot_segments(elf)
     writes=compile_patches(a.xml,names,a.app_version,segments)
+    if os.environ.get('BB_EVENT_FRAMES_FIX','1')!='0':
+        event_offsets={addr-EBOOT_BASE for addr in EVENT_FRAME_SITES}
+        before=len(writes)
+        writes=[(off,data) for off,data in writes if not (off in event_offsets and len(data)==4)]
+        if len(writes)<before:
+            msg='Patches: preserved 1/30 s EMEVD event frame waits (Doll kneel fix)'
+            print(msg); logs.append(msg)
     writes+=language_writes(read_settings(a.settings),elf)
     size=render_size(read_settings(a.settings),a.render_res) if a.render_res else None
     # The UI keeps the game's 1920x1080 coordinates even for a larger output: the port draws
@@ -569,11 +617,13 @@ def compile_from_args(a):
     if size:
         writes+=resolution_writes(a.xml,size,a.app_version,segments,ui)
     large=a.large_heaps=='1'
+    heaps_written=GRAPHICS_HEAP_PATCH in names
     # BB_PATCHES may name the heap patch already: its writes go in once.
-    if graphics_heaps(size,large) and GRAPHICS_HEAP_PATCH not in names:
+    if graphics_heaps(size,large) and not heaps_written:
         heaps=graphics_heap_writes(elf,size,full=large)
         if heaps:
             writes+=heaps
+            heaps_written=True
             msg = ('Patches: graphics heaps '+', '.join(
                 f'{struct.unpack("<Q",data)[0]>>20} MiB' for _,data in heaps)+
                 (' (texture pack)' if large else ' for the scene'))
@@ -581,6 +631,12 @@ def compile_from_args(a):
         else:
             writes+=compile_patches(a.xml,[GRAPHICS_HEAP_PATCH],a.app_version,segments)
             names.append(GRAPHICS_HEAP_PATCH)
+            heaps_written=True
+    gx_writes, gx_msg = gx_region_writes(elf, heaps_written)
+    if gx_writes:
+        writes+=gx_writes
+    if gx_msg:
+        print(gx_msg); logs.append(gx_msg)
     if size:
         msg = f'Patches: scene {size[0]}x{size[1]}; UI {ui[0]}x{ui[1]}'
         print(msg); logs.append(msg)

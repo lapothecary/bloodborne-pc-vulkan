@@ -917,6 +917,12 @@ void Translator::EmitFetch(const GcnInst& inst) {
         const IR::Attribute attribute{IR::Attribute::Param0 + attrib.semantic};
         IR::VectorReg dst{attrib.dest_vgpr};
         const auto buffer = attrib.GetSharp(info);
+        if (IsNullVertexInput(buffer)) {
+            for (u32 i = 0; i < 4; i++) {
+                ir.SetVectorReg(dst++, ir.Imm32(0.f));
+            }
+            continue;
+        }
         const auto values =
             ir.CompositeConstruct(ir.GetAttribute(attribute, 0), ir.GetAttribute(attribute, 1),
                                   ir.GetAttribute(attribute, 2), ir.GetAttribute(attribute, 3));

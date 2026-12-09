@@ -917,8 +917,69 @@ GraphicsPipeline::GraphicsPipeline(
     // Required without extended dynamic state 3 (it is all dynamic in practice).
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info{};
 
-    const vk::GraphicsPipelineCreateInfo pipeline_ci{
+    // Screen-space reflections (ps_6c2323c2_ssr_raymarch): shade 2x2 pixel blocks at >=6 MP (4K)
+    // and 2x1 at >=3 MP (1440p / 3440x1440) via VK_KHR_fragment_shading_rate (cuts SSR raymarch
+    // fragment load by 2x at 1440p and 4x at 4K; BB_SSR_SHADING_RATE=2x2|2x1|1x2|1x1|auto).
+    constexpr u64 kSsrRaymarchPsHash = 0x000000006c2323c2ull;
+    const auto* ps_stage = stages[u32(Shader::SwStage::Fragment)];
+    vk::Extent2D ssr_rate{1, 1};
+    if (ps_stage && ps_stage->pgm_hash == kSsrRaymarchPsHash &&
+        instance.IsPipelineShadingRateSupported()) {
+        const char* env = std::getenv("BB_SSR_SHADING_RATE");
+        const std::string_view text = (env && env[0]) ? std::string_view{env} : "auto";
+        if (text == "2x2") {
+            ssr_rate = vk::Extent2D{2, 2};
+        } else if (text == "2x1") {
+            ssr_rate = vk::Extent2D{2, 1};
+        } else if (text == "1x2") {
+            ssr_rate = vk::Extent2D{1, 2};
+        } else if (text == "auto") {
+            int rw = 0, rh = 0;
+            if (const char* scene = std::getenv("BB_RENDER_RES");
+                scene && std::sscanf(scene, "%dx%d", &rw, &rh) == 2 && rw > 0 && rh > 0) {
+                // use explicit upscaler render resolution
+            } else if (const char* iw = std::getenv("BB_INTERNAL_WIDTH"),
+                       * ih = std::getenv("BB_INTERNAL_HEIGHT");
+                       iw && ih && std::atoi(iw) > 0 && std::atoi(ih) > 0) {
+                rw = std::atoi(iw);
+                rh = std::atoi(ih);
+            } else if (const char* out = std::getenv("BB_OUTPUT_RES");
+                       out && std::sscanf(out, "%dx%d", &rw, &rh) == 2 && rw > 0 && rh > 0) {
+                // fallback to output resolution
+            } else {
+                rw = 1920;
+                rh = 1080;
+            }
+            const double pixels = double(rw) * double(rh);
+            ssr_rate = pixels >= 6.0e6   ? vk::Extent2D{2, 2}
+                       : pixels >= 3.0e6 ? vk::Extent2D{2, 1}
+                                         : vk::Extent2D{1, 1};
+        }
+    }
+    const bool use_coarse_vrs = (ssr_rate.width > 1 || ssr_rate.height > 1);
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    vk::PipelineFragmentShadingRateStateCreateInfoKHR shading_rate_ci{
         .pNext = &rendering_ci,
+        .fragmentSize = ssr_rate,
+        .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eKeep,
+                                  vk::FragmentShadingRateCombinerOpKHR::eKeep},
+    };
+    if (use_coarse_vrs) {
+        static std::atomic_flag logged_ssr_vrs = ATOMIC_FLAG_INIT;
+        if (!logged_ssr_vrs.test_and_set()) {
+            std::printf("Reflections (SSR): shading pass built with %ux%u VRS blocks "
+                        "(BB_SSR_SHADING_RATE=1x1 for full rate)\n",
+                        ssr_rate.width, ssr_rate.height);
+        }
+    }
+    const void* pipeline_pnext = use_coarse_vrs ? static_cast<const void*>(&shading_rate_ci)
+                                                : static_cast<const void*>(&rendering_ci);
+#else
+    const void* pipeline_pnext = &rendering_ci;
+#endif
+
+    const vk::GraphicsPipelineCreateInfo pipeline_ci{
+        .pNext = pipeline_pnext,
         .stageCount = static_cast<u32>(shaders.size()),
         .pStages = shaders.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input : nullptr,
@@ -1127,18 +1188,21 @@ void GraphicsPipeline::GetVertexInputs(
     const bool given = sharps.size() == fetch_shader->attributes.size();
     for (u32 index = 0; const auto& attrib : fetch_shader->attributes) {
         const auto step_rate = attrib.GetStepRate();
-        const auto buffer = given ? sharps[index] : attrib.GetSharp(vs_info);
+        const auto raw_buffer = given ? sharps[index] : attrib.GetSharp(vs_info);
         ++index;
+        const bool is_null = Shader::Gcn::IsNullVertexInput(raw_buffer);
+        const auto input_fmt = Shader::Gcn::GetVertexInputFormat(raw_buffer, is_null);
+        const auto buffer = is_null ? Gcn::Buffer{} : raw_buffer;
         // An impossible format is a V# read while the game rewrote it (seen with BBSC on,
         // 2026-10-14: data format 9 with number format 7): a float format for this draw instead
         // of ending the session.
-        vk::Format format = GcnToVk::TrySurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+        vk::Format format = GcnToVk::TrySurfaceFormat(input_fmt.data_format, input_fmt.num_format);
         if (format == vk::Format::eUndefined) {
             static std::atomic<u32> told{0};
             if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
                 LOG_WARNING(Render_Vulkan, "vertex attribute {} with data format {} and number "
                             "format {}: read as 32-bit floats", attrib.semantic,
-                            u32(buffer.GetDataFmt()), u32(buffer.GetNumberFmt()));
+                            u32(input_fmt.data_format), u32(input_fmt.num_format));
             }
             format = vk::Format::eR32G32B32A32Sfloat;
         }
@@ -1150,7 +1214,7 @@ void GraphicsPipeline::GetVertexInputs(
         });
         bindings.push_back(Binding{
             .binding = attrib.semantic,
-            .stride = buffer.GetStride(),
+            .stride = input_fmt.stride,
             .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
                                                            : vk::VertexInputRate::eInstance,
         });

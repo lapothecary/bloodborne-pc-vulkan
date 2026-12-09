@@ -1170,7 +1170,25 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
 }
 
 void TemporalUpscaler::ReleaseUpscalerResources() {
-    scheduler.Finish();
+    bool has_taa_history = false;
+    for (u32 i = 0; i < taa_history.size(); ++i) {
+        if (bool(taa_history[i]) || bool(taa_history_views[i])) {
+            has_taa_history = true;
+            break;
+        }
+    }
+    // Skip draining the GPU when creating upscaler resources for the very first time so the
+    // first world frame does not stall behind queued loading uploads.
+    const bool had_resources =
+        resources_ready || context != nullptr || bool(motion_view) || bool(output_view) ||
+        bool(opaque_view) || bool(reactive_view) || bool(fsr4_linear_view) ||
+        bool(motion_image) || bool(output_image) || bool(opaque_image) ||
+        bool(reactive_image) || bool(fsr4_linear_image) || has_taa_history ||
+        bool(live_color_view) || bool(live_depth_view) || bool(live_color_image) ||
+        bool(live_depth_image) || bool(extra_sharpen_view) || bool(extra_sharpen_image);
+    if (had_resources) {
+        scheduler.Finish();
+    }
     resources_ready = false;
     resources_fsr4 = false;
     resources_taa = false;
@@ -1207,7 +1225,11 @@ void TemporalUpscaler::ReleaseUpscalerResources() {
 }
 
 void TemporalUpscaler::ReleaseUiResources() {
-    scheduler.Finish();
+    const bool had_ui = !ui_views.empty() || bool(ui_view) || bool(ui_storage_view) ||
+                        bool(ui_depth_view) || bool(ui_image) || bool(ui_depth_image);
+    if (had_ui) {
+        scheduler.Finish();
+    }
     ui_views.clear();
     ui_view.reset();
     ui_storage_view.reset();
@@ -2419,8 +2441,11 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, u64 ps_hash, VideoCore::ImageId color
     if (ui_phase && !color && depth && depth != ui_depth && ui_color) {
         const auto& depth_image = texture_cache.GetImage(depth);
         const auto& ui_target = texture_cache.GetImage(ui_color);
-        if (depth_image.info.size.width == ui_target.info.size.width &&
-            depth_image.info.size.height == ui_target.info.size.height) {
+        const u32 dw = depth_image.info.size.width;
+        const u32 dh = depth_image.info.size.height;
+        const u32 uw = ui_target.info.size.width;
+        const u32 uh = ui_target.info.size.height;
+        if (dw + 8 > uw && uw + 8 > dw && dh + 8 > uh && uh + 8 > dh) {
             if (ui_in_place) {
                 ui_depth = depth;
                 return;
@@ -2528,7 +2553,13 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
     if (!new_color && !new_depth) {
         return;
     }
-    scheduler.Finish();
+    const bool replacing_existing =
+        (new_color && (bool(ui_image) || !ui_views.empty() || bool(ui_view) ||
+                       bool(ui_storage_view))) ||
+        (new_depth && (bool(ui_depth_image) || bool(ui_depth_view)));
+    if (replacing_existing) {
+        scheduler.Finish();
+    }
     const auto device = instance.GetDevice();
     const auto allocator = instance.GetAllocator();
     ui_width = w;

@@ -29,6 +29,9 @@ export __GL_SHADER_DISK_CACHE=${__GL_SHADER_DISK_CACHE:-1}
 export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}
 export __GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE:-10737418240}
 export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-4G}
+# Avoid implicit Vulkan layers that hide NVIDIA dGPUs on Ryzen laptops or crash amdvlk under Steam.
+export DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=${DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1:-1}
+export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=${DISABLE_VK_LAYER_VALVE_steam_fossilize_1:-1}
 mkdir -p "$BB_GPU_USER_DIR"
 # FSR 4.1.1 assets (tools/fsr4cap/build_assets.sh): next to run.sh or in the data directory.
 if [[ -z ${BB_FSR411_DIR:-} && ! -d fsr4_411 && -d $data/fsr4_411 ]]; then

@@ -38,16 +38,118 @@ static void test_vpad_attach(void) {
     test_vpad=id ? SDL_OpenJoystick(id) : NULL;
     printf("Runtime: test gamepad %s\n",test_vpad ? "attached" : SDL_GetError());
 }
-/* The chosen gamepad, else the first while it is not connected (checked again every second, it
- * is taken as soon as it connects); called under lock. */
+/* Multi-gamepad auto-follow (BB_PAD_FOLLOW=1 default, when BB_GAMEPAD does not pin a specific
+ * controller): every connected SDL gamepad is kept open and the game automatically follows
+ * whichever receives a button press or stick/trigger edge push (hysteresis: >20000 out, <8000 in,
+ * so a silent virtual "Xbox 360 Controller" left by DS4Windows/ViGEm/Steam in slot 0 never steals
+ * input from the real pad). When both the active pad and another fire at once (e.g. Steam virtual
+ * pad mirroring the real pad), the currently active pad stays. Called under lock. */
+#define PAD_SLOTS 8
+typedef struct { SDL_Gamepad *pad; SDL_JoystickID id; uint64_t held; uint32_t pushed; } PadSlot;
+static PadSlot pad_slots[PAD_SLOTS];
+static int pad_slot_count, pad_follow=-1;
+
+static uint64_t pad_slot_state(SDL_Gamepad *p, uint32_t was_pushed, uint32_t *pushed) {
+    uint64_t held=0;
+    for (int b=0; b<SDL_GAMEPAD_BUTTON_COUNT && b<64; ++b)
+        if (SDL_GetGamepadButton(p,(SDL_GamepadButton)b)) held|=1ull<<b;
+    uint32_t out=0;
+    for (int a=0; a<SDL_GAMEPAD_AXIS_COUNT && a<32; ++a) {
+        int v=SDL_GetGamepadAxis(p,(SDL_GamepadAxis)a);
+        if (v<0) v=-v;
+        if (v>20000 || (v>8000 && ((was_pushed>>a)&1u))) out|=1u<<a;
+    }
+    *pushed=out;
+    return held;
+}
+
+static void pad_close_slots(void) {
+    int closed_active=0;
+    for (int i=0; i<pad_slot_count; ++i) {
+        if (pad_slots[i].pad==gamepad) closed_active=1;
+        if (pad_slots[i].pad) SDL_CloseGamepad(pad_slots[i].pad);
+    }
+    pad_slot_count=0;
+    if (gamepad && !closed_active) SDL_CloseGamepad(gamepad);
+    gamepad=NULL;
+}
+
+static void pad_scan_slots(void) {
+    for (int i=0; i<pad_slot_count;) {
+        if (SDL_GamepadConnected(pad_slots[i].pad)) { ++i; continue; }
+        if (pad_slots[i].pad==gamepad) gamepad=NULL;
+        SDL_CloseGamepad(pad_slots[i].pad);
+        pad_slots[i]=pad_slots[--pad_slot_count];
+    }
+    int count=0, added=0;
+    SDL_JoystickID *ids=SDL_GetGamepads(&count);
+    for (int k=0; ids && k<count && pad_slot_count<PAD_SLOTS; ++k) {
+        int known=0;
+        for (int i=0; i<pad_slot_count && !known; ++i) known=(pad_slots[i].id==ids[k]);
+        if (known) continue;
+        SDL_Gamepad *p=SDL_OpenGamepad(ids[k]);
+        if (!p) continue;
+        PadSlot *s=&pad_slots[pad_slot_count++];
+        s->pad=p; s->id=ids[k];
+        s->held=pad_slot_state(p,0,&s->pushed); /* held at connection: not a press */
+        added=1;
+    }
+    if (added && pad_slot_count>1) {
+        /* Refresh baseline state of existing slots so already-held buttons/triggers on slot 0
+         * do not look like fresh presses on the first frame after a second pad connects. */
+        for (int i=0; i<pad_slot_count; ++i)
+            pad_slots[i].held=pad_slot_state(pad_slots[i].pad,pad_slots[i].pushed,&pad_slots[i].pushed);
+    }
+    SDL_free(ids);
+}
+
+/* The chosen gamepad (BB_GAMEPAD), or multi-gamepad auto-follow (BB_PAD_FOLLOW=1), else the first
+ * connected gamepad; called under lock. */
 static SDL_Gamepad *current_gamepad(void) {
     static int on_preferred; static uint64_t last_scan;
     if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
     if (sdl_ready<0) return NULL;
     test_vpad_attach();
-    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
+    if (pad_follow<0) { const char *e=bb_env("BB_PAD_FOLLOW"); pad_follow=!(e && e[0]=='0'); }
     const char *want=preferred_gamepad();
     const uint64_t now=now_us();
+
+    if (!want && pad_follow) {
+        if (!gamepad || !SDL_GamepadConnected(gamepad) || now-last_scan>500000) {
+            last_scan=now;
+            pad_scan_slots();
+            if (!gamepad && pad_slot_count>0) {
+                gamepad=pad_slots[0].pad;
+                cal_reset();
+                ++connected_count;
+                printf("Runtime: gamepad connected: %s\n",SDL_GetGamepadName(gamepad));
+                if (pad_slot_count>1)
+                    printf("Runtime: %d gamepads listed; following the one that receives input\n",pad_slot_count);
+            }
+        }
+        if (pad_slot_count>1) {
+            SDL_Gamepad *next=NULL;
+            int current_pressed=0;
+            for (int i=0; i<pad_slot_count; ++i) {
+                PadSlot *s=&pad_slots[i];
+                uint32_t pushed=0;
+                const uint64_t held=pad_slot_state(s->pad,s->pushed,&pushed);
+                const int pressed=(held & ~s->held) || (pushed & ~s->pushed);
+                s->held=held; s->pushed=pushed;
+                if (!pressed) continue;
+                if (s->pad==gamepad) current_pressed=1;
+                else if (!next) next=s->pad;
+            }
+            if (next && !current_pressed) {
+                printf("Runtime: gamepad switched to %s (active input)\n",SDL_GetGamepadName(next));
+                gamepad=next;
+                cal_reset();
+            }
+        }
+        return gamepad;
+    }
+
+    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
     if (!gamepad || (want && !on_preferred && now-last_scan>1000000)) {
         last_scan=now;
         int count=0, pick=-1;

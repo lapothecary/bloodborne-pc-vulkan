@@ -4,6 +4,7 @@
 // VGPRs, instancing, typed format), which become vertex input attributes on the host.
 #pragma once
 
+#include <cstdlib>
 #include <optional>
 #include <vector>
 
@@ -85,5 +86,38 @@ inline thread_local const FetchShaderData* fetch_shader_replay = nullptr;
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
 
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info);
+
+/// A V# without records (zeroed or empty) reads as zero through a valid float4 input instead of
+/// sending VK_FORMAT_UNDEFINED to Vulkan (which triggers NVIDIA WriteInvalid at 0x0 device loss).
+/// Set BB_NULL_VERTEX_INPUT=0 to keep the raw descriptor fields.
+inline bool IsNullVertexInput(const ::Gcn::Buffer& sharp, bool enabled) noexcept {
+    return enabled && !sharp;
+}
+
+inline bool IsNullVertexInput(const ::Gcn::Buffer& sharp) noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_NULL_VERTEX_INPUT");
+        return !value || value[0] != '0';
+    }();
+    return IsNullVertexInput(sharp, enabled);
+}
+
+struct VertexInputFormat {
+    ::Gcn::DataFormat data_format;
+    ::Gcn::NumberFormat num_format;
+    u32 stride;
+};
+
+/// Host vertex input format of an attribute: a null V# fetches float4 zeros from no buffer.
+inline VertexInputFormat GetVertexInputFormat(const ::Gcn::Buffer& sharp, bool is_null) noexcept {
+    if (is_null) {
+        return {::Gcn::DataFormat::Format32_32_32_32, ::Gcn::NumberFormat::Float, 0};
+    }
+    return {sharp.GetDataFmt(), sharp.GetNumberFmt(), sharp.GetStride()};
+}
+
+inline VertexInputFormat GetVertexInputFormat(const ::Gcn::Buffer& sharp) noexcept {
+    return GetVertexInputFormat(sharp, IsNullVertexInput(sharp));
+}
 
 } // namespace Shader::Gcn

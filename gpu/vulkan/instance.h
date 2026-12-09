@@ -258,6 +258,9 @@ public:
     bool IsAmdAntiLagSupported() const {
         return ext.amd_anti_lag;
     }
+    bool IsPipelineShadingRateSupported() const {
+        return ext.pipeline_shading_rate;
+    }
     bool IsAttachmentFeedbackLoopLayoutSupported() const {
         return ext.feedback_loop;
     }
@@ -432,7 +435,7 @@ private:
             workgroup_layout, view_2d_of_3d, image_view_min_lod, memory_budget, memory_priority,
             memory_fd, dma_buf, memory_host, compute_derivatives, mixed_float_dot, cooperative_matrix,
             float8, shader_clock, guest_uncached, hdr_metadata, nv_low_latency2, amd_anti_lag,
-            device_fault;
+            device_fault, pipeline_shading_rate;
     };
 
     vk::UniqueInstance instance;

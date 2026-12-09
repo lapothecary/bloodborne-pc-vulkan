@@ -3985,18 +3985,39 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         return false;
     }
 
+    // Skip draws whose vertex buffer table pointer is null (< 64 KiB) rather than fetching invalid
+    // low guest memory (reported at the post-Rom cutscene and normal play; BB_SKIP_NULL_VB_TABLE=0).
+    const auto* vs_info = sel.infos[static_cast<u32>(SwStage::Vertex)];
+    static const bool skip_null_vb_table = [] {
+        const char* value = std::getenv("BB_SKIP_NULL_VB_TABLE");
+        return !value || value[0] != '0';
+    }();
+    if (skip_null_vb_table && vs_info && sel.fetch_shader) {
+        for (const auto& attrib : sel.fetch_shader->attributes) {
+            if (!vs_info->UdPointerNull(attrib.sgpr_base)) {
+                continue;
+            }
+            static std::atomic<u32> reports{0};
+            if (!sel.worker && reports.fetch_add(1, std::memory_order_relaxed) < 5) {
+                std::printf("GPU: draw skipped: its vertex buffer table pointer is null\n");
+            }
+            return false;
+        }
+    }
     // Without dynamic vertex input the pipeline is specialized on the attribute formats
     // (strides stay dynamic state).
-    const auto* vs_info = sel.infos[static_cast<u32>(SwStage::Vertex)];
     if (vs_info && sel.fetch_shader && !instance.IsVertexInputDynamicState()) {
         u32 vertex_binding = 0;
         for (const auto& attrib : sel.fetch_shader->attributes) {
-            const auto& buffer = attrib.GetSharp(*vs_info);
+            const auto input_fmt = Shader::Gcn::GetVertexInputFormat(attrib.GetSharp(*vs_info));
             ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                        "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
                        MaxVertexBufferCount);
-            key.vertex_buffer_formats[vertex_binding++] =
-                GcnToVk::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+            vk::Format fmt = GcnToVk::TrySurfaceFormat(input_fmt.data_format, input_fmt.num_format);
+            if (fmt == vk::Format::eUndefined) {
+                fmt = vk::Format::eR32G32B32A32Sfloat;
+            }
+            key.vertex_buffer_formats[vertex_binding++] = fmt;
         }
     }
     return true;

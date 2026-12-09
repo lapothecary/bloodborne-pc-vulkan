@@ -190,7 +190,20 @@ void Swapchain::Create(u32 width_, u32 height_) {
         create_info.pNext = &latency_create_info;
     }
 #endif
-    swapchain = Check<"create swapchain">(device.createSwapchainKHR(create_info));
+    auto created = device.createSwapchainKHR(create_info);
+    if (created.result != vk::Result::eSuccess &&
+        (create_info.pNext != nullptr ||
+         create_info.imageSharingMode == vk::SharingMode::eConcurrent)) {
+        // Defensive fallback for hybrid-GPU laptops and drivers rejecting VK_NV_low_latency2
+        // swapchain pNext or concurrent queue-family sharing with ErrorOutOfDeviceMemory (#465).
+        std::printf("Swapchain: createSwapchainKHR failed (%s); retrying exclusive without pNext\n",
+                    vk::to_string(created.result).c_str());
+        create_info.pNext = nullptr;
+        create_info.imageSharingMode = vk::SharingMode::eExclusive;
+        create_info.queueFamilyIndexCount = 1u;
+        created = device.createSwapchainKHR(create_info);
+    }
+    swapchain = Check<"create swapchain">(created);
     if (old) {
         device.destroySwapchainKHR(old);
     }

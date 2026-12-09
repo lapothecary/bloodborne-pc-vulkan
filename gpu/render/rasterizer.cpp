@@ -4955,8 +4955,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 }
 
 void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline) {
-    // Single-target passes: the upscaler looks for the scene's and the UI's (UiComposition).
-    if (std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
+    // Single-target passes (and stencil-only UI mask draws with color writes off): the upscaler
+    // tracks the scene and UI targets so masked Scaleform icons test against the UI stencil depth.
+    const u32 draw_colors = std::popcount(pipeline->GetGraphicsKey().mrt_mask);
+    if (draw_colors == 1) {
         const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
         const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const u64 ps_hash = ps_stage ? ps_stage->pgm_hash : 0ull;
@@ -4970,6 +4972,18 @@ void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline) {
             if (upscaler->InUiPhase()) {
                 ui_pass_started = true;
             }
+        }
+    } else if (draw_colors == 0 && db_desc.first) {
+        if (upscaler->Enabled()) {
+            const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+            const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            const u64 ps_hash = ps_stage ? ps_stage->pgm_hash : 0ull;
+            const auto& viewport = Regs().viewports[0];
+            upscaler->OnDraw(vs_hash, ps_hash, VideoCore::ImageId{}, db_desc.first,
+                             UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
+            ui_pass_started = upscaler->InUiPhase();
+        } else {
+            ui_pass_started = false;
         }
     } else {
         ui_pass_started = false;

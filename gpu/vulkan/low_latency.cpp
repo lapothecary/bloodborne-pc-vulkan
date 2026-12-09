@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
 
@@ -37,6 +38,18 @@ std::atomic<u64> g_active_sim_id{0};
 std::atomic<u64> g_last_render_id{0};
 std::atomic<u64> g_amd_input_sent_id{0};
 std::atomic<u64> g_last_timings_poll_ns{0};
+
+// Smoothed frame-start interval (ms) for bounding Reflex sleep after transient hitches
+// (BB_REFLEX_CAP) and ring of submitted GPU timeline completions (BB_REFLEX_GPU_WAKE).
+struct FrameGpuWork {
+    u64 id = 0;
+    vk::Semaphore semaphore{};
+    u64 value = 0;
+};
+std::mutex g_gpu_work_mutex;
+std::array<FrameGpuWork, 64> g_gpu_work{};
+std::atomic<u64> g_last_frame_start_ns{0};
+std::atomic<u64> g_smoothed_frame_us{0};
 
 u64 NowNs() noexcept {
     return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -165,6 +178,12 @@ void Init(const Instance& instance) {
     g_last_render_id.store(0, std::memory_order_relaxed);
     g_amd_input_sent_id.store(0, std::memory_order_relaxed);
     g_last_timings_poll_ns.store(0, std::memory_order_relaxed);
+    g_last_frame_start_ns.store(0, std::memory_order_relaxed);
+    g_smoothed_frame_us.store(0, std::memory_order_relaxed);
+    {
+        std::scoped_lock lk{g_gpu_work_mutex};
+        g_gpu_work.fill(FrameGpuWork{});
+    }
     g_applied_mode.store(-1, std::memory_order_relaxed);
     BbStats::reflex_pc_latency_us.store(0, std::memory_order_relaxed);
     BbStats::low_latency_sleep_ns.store(0, std::memory_order_relaxed);
@@ -234,6 +253,12 @@ void Shutdown() {
     g_cooldown_until_ns.store(0, std::memory_order_relaxed);
     g_consecutive_timeouts.store(0, std::memory_order_relaxed);
     g_sleep_timeouts.store(0, std::memory_order_relaxed);
+    g_last_frame_start_ns.store(0, std::memory_order_relaxed);
+    g_smoothed_frame_us.store(0, std::memory_order_relaxed);
+    {
+        std::scoped_lock lk{g_gpu_work_mutex};
+        g_gpu_work.fill(FrameGpuWork{});
+    }
     BbStats::reflex_pc_latency_us.store(0, std::memory_order_relaxed);
 }
 
@@ -257,8 +282,13 @@ void DetachSwapchain() {
     std::unique_lock lock{g_swapchain_mutex};
     g_swapchain = vk::SwapchainKHR{};
     g_pending_sleep_val.store(0, std::memory_order_release);
+    g_pending_poll_ns.store(0, std::memory_order_relaxed);
     g_cooldown_until_ns.store(0, std::memory_order_relaxed);
     g_consecutive_timeouts.store(0, std::memory_order_relaxed);
+    {
+        std::scoped_lock lk{g_gpu_work_mutex};
+        g_gpu_work.fill(FrameGpuWork{});
+    }
 }
 
 void SyncModeIfChanged() {
@@ -310,16 +340,19 @@ bool Sleep(bool loading_burst) {
         }
 
         // Per VK_NV_low_latency2 spec, never call vkLatencySleepNV again until the previous
-        // signalSemaphore value has actually been reached. Also honor exponential backoff
-        // cooldown (0.5 s -> 2 s -> 5 s) on consecutive timeouts so a wedged Windows DXGI /
-        // Wayland Reflex cadence never causes rhythmic 130 ms stalls every 250 ms.
+        // signalSemaphore value has actually been reached. When a previous sleep woke early on
+        // GPU completion (BB_REFLEX_GPU_WAKE), g_pending_poll_ns is 0 so we check immediately with
+        // no cooldown penalty; on genuine driver timeouts we apply exponential backoff (0.5/2/5 s).
         const u64 now_ns = NowNs();
         if (const u64 pending_val = g_pending_sleep_val.load(std::memory_order_acquire);
             pending_val != 0) [[unlikely]] {
-            if (now_ns < g_pending_poll_ns.load(std::memory_order_relaxed)) {
+            const u64 poll_at = g_pending_poll_ns.load(std::memory_order_relaxed);
+            if (poll_at != 0 && now_ns < poll_at) {
                 return false;
             }
-            g_pending_poll_ns.store(now_ns + 250'000'000ull, std::memory_order_relaxed);
+            if (poll_at != 0) {
+                g_pending_poll_ns.store(now_ns + 250'000'000ull, std::memory_order_relaxed);
+            }
             std::shared_lock lock{g_swapchain_mutex};
             if (!g_device || !g_sleep_semaphore) {
                 return false;
@@ -329,6 +362,7 @@ bool Sleep(bool loading_burst) {
                 return false;
             }
             g_pending_sleep_val.store(0, std::memory_order_release);
+            g_pending_poll_ns.store(0, std::memory_order_relaxed);
         }
         if (now_ns < g_cooldown_until_ns.load(std::memory_order_relaxed)) [[unlikely]] {
             return false;
@@ -354,20 +388,88 @@ bool Sleep(bool loading_burst) {
             dev = g_device;
             sema = g_sleep_semaphore;
         }
-        // Wait outside g_swapchain_mutex so a concurrent swapchain resize can never deadlock.
-        // Cap wait to 20 ms (with minimumIntervalUs=0, healthy Reflex sleeps <= 1 GPU frame).
+        // Bound Reflex sleep by cap_factor * smoothed frame time (4..20 ms; BB_REFLEX_CAP=0 uses
+        // fixed 20 ms) and wake immediately once the GPU finishes the just-submitted frame
+        // (BB_REFLEX_GPU_WAKE=0 disables early GPU wake). Prevents 10-20 ms post-hitch oversleeps.
+        static const double cap_factor = [] {
+            const char* env = std::getenv("BB_REFLEX_CAP");
+            return env ? std::strtod(env, nullptr) : 2.0;
+        }();
+        static const bool gpu_wake = [] {
+            const char* env = std::getenv("BB_REFLEX_GPU_WAKE");
+            return !(env && env[0] == '0');
+        }();
+        u64 timeout_ns = 20'000'000ull;
+        const u64 smooth_us = g_smoothed_frame_us.load(std::memory_order_relaxed);
+        if (cap_factor > 0.0 && smooth_us > 0) {
+            const double capped_ms = std::clamp(cap_factor * (double(smooth_us) * 1e-3), 4.0, 20.0);
+            timeout_ns = static_cast<u64>(capped_ms * 1e6);
+        }
+        const u64 submitted_id = g_active_sim_id.load(std::memory_order_acquire);
         const u64 t0 = NowNs();
+        const u64 deadline_ns = t0 + timeout_ns;
         const vk::SemaphoreWaitInfo wait_info{
             .semaphoreCount = 1,
             .pSemaphores = &sema,
             .pValues = &wait_val,
         };
-        const vk::Result wait_res = dev.waitSemaphores(wait_info, 20'000'000ull);
+        vk::Result wait_res = vk::Result::eTimeout;
+        bool woke_by_gpu = false;
+        // Wait ONLY on our private Reflex semaphore (`sema`), never calling `vkWaitSemaphores` on
+        // `draw_scheduler`'s shared timeline semaphore: on NVIDIA Linux + Wayland explicit sync,
+        // concurrent `vkWaitSemaphores` waiters on the same `(SemSurf, wait_value)` collide in
+        // `nv_drm_semsurf_fence_wait_ioctl` (`_semsurfAddWaiter`) and can strand `bb:DrawRec`.
+        // Instead, poll GPU completion read-only via `getSemaphoreCounterValue` between 500 us
+        // slices whenever Reflex sleeps past 500 us.
+        while (true) {
+            const u64 cur_ns = NowNs();
+            if (cur_ns >= deadline_ns) {
+                wait_res = vk::Result::eTimeout;
+                break;
+            }
+            const u64 left_ns = deadline_ns - cur_ns;
+            const u64 slice_ns =
+                (gpu_wake && submitted_id != 0) ? std::min<u64>(left_ns, 500'000ull) : left_ns;
+            wait_res = dev.waitSemaphores(wait_info, slice_ns);
+            if (wait_res != vk::Result::eTimeout) {
+                break;
+            }
+            if (!gpu_wake || submitted_id == 0 || slice_ns >= left_ns) {
+                break;
+            }
+            FrameGpuWork work{};
+            {
+                std::scoped_lock lk{g_gpu_work_mutex};
+                const auto& entry = g_gpu_work[submitted_id % g_gpu_work.size()];
+                if (entry.id == submitted_id && entry.semaphore) {
+                    work = entry;
+                }
+            }
+            if (work.semaphore) {
+                const auto [gpu_res, gpu_val] = dev.getSemaphoreCounterValue(work.semaphore);
+                if (gpu_res == vk::Result::eSuccess && gpu_val >= work.value) {
+                    const auto [cnt_res, cur_val] = dev.getSemaphoreCounterValue(sema);
+                    if (cnt_res == vk::Result::eSuccess && cur_val >= wait_val) {
+                        wait_res = vk::Result::eSuccess;
+                    } else {
+                        woke_by_gpu = true;
+                    }
+                    break;
+                }
+            }
+        }
         const u64 t1 = NowNs();
         if (t1 > t0) {
             BbStats::low_latency_sleep_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
         }
-        if (wait_res == vk::Result::eTimeout) [[unlikely]] {
+        if (woke_by_gpu) {
+            // GPU already finished the submitted frame: wake immediately without penalty, while
+            // tracking wait_val so we do not issue another vkLatencySleepNV until Reflex signals it.
+            g_pending_sleep_val.store(wait_val, std::memory_order_release);
+            g_pending_poll_ns.store(0, std::memory_order_relaxed);
+            g_consecutive_timeouts.store(0, std::memory_order_relaxed);
+            g_cooldown_until_ns.store(0, std::memory_order_relaxed);
+        } else if (wait_res == vk::Result::eTimeout) [[unlikely]] {
             const u32 streak = g_consecutive_timeouts.fetch_add(1, std::memory_order_relaxed) + 1u;
             const u64 backoff_ns =
                 (streak <= 1u) ? 500'000'000ull : ((streak == 2u) ? 2'000'000'000ull : 5'000'000'000ull);
@@ -377,9 +479,10 @@ bool Sleep(bool loading_burst) {
             const u32 cnt = g_sleep_timeouts.fetch_add(1, std::memory_order_relaxed) + 1u;
             if (cnt <= 3u || (cnt & 31u) == 0u) {
                 std::printf(
-                    "[LowLatency] vkLatencySleepNV wait timed out after 20 ms (val=%llu, count=%u, "
+                    "[LowLatency] vkLatencySleepNV wait timed out after %.1f ms (val=%llu, count=%u, "
                     "backoff=%.1fs) — pausing Reflex sleep until swapchain recovers\n",
-                    static_cast<unsigned long long>(wait_val), cnt, double(backoff_ns) / 1e9);
+                    double(timeout_ns) / 1e6, static_cast<unsigned long long>(wait_val), cnt,
+                    double(backoff_ns) / 1e9);
                 std::fflush(stdout);
             }
         } else if (wait_res == vk::Result::eSuccess) {
@@ -423,7 +526,31 @@ bool Sleep(bool loading_burst) {
 }
 
 u64 BeginSimulationFrame() {
-    const u64 id = g_next_sim_id.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const u64 now_ns = NowNs();
+    const u64 prev_ns = g_last_frame_start_ns.exchange(now_ns, std::memory_order_relaxed);
+    if (prev_ns != 0 && now_ns > prev_ns) {
+        const u64 dt_us = (now_ns - prev_ns) / 1000ull;
+        if (dt_us >= 500ull && dt_us <= 100'000ull) {
+            const u64 prev_smooth = g_smoothed_frame_us.load(std::memory_order_relaxed);
+            // Clip sudden hitch outliers so a single slow frame never inflates the Reflex cap.
+            const u64 clipped =
+                prev_smooth ? std::min<u64>(dt_us, prev_smooth * 2u) : std::min<u64>(dt_us, 33'333u);
+            const u64 next_smooth =
+                prev_smooth ? (prev_smooth * 7ull + clipped) / 8ull : clipped;
+            g_smoothed_frame_us.store(next_smooth, std::memory_order_relaxed);
+        }
+    }
+    // Keep simulation presentIDs strictly ahead of any loading/menu-only render flips so
+    // AssignRenderPresentId() and RecordFrameGpuWork() stay 1:1 with g_active_sim_id.
+    const u64 min_id = g_last_render_id.load(std::memory_order_acquire) + 1;
+    u64 prev_sim = g_next_sim_id.load(std::memory_order_relaxed);
+    u64 id = 0;
+    while (true) {
+        id = std::max(prev_sim + 1, min_id);
+        if (g_next_sim_id.compare_exchange_weak(prev_sim, id, std::memory_order_acq_rel)) {
+            break;
+        }
+    }
     g_active_sim_id.store(id, std::memory_order_release);
 
     const int backend = g_backend.load(std::memory_order_acquire);
@@ -491,6 +618,18 @@ void MarkRenderSubmitEnd(u64 present_id) {
 #else
     (void)present_id;
 #endif
+}
+
+void RecordFrameGpuWork(u64 present_id, vk::Semaphore timeline_sema, u64 timeline_value) {
+    if (present_id == 0 || !timeline_sema) {
+        return;
+    }
+    std::scoped_lock lk{g_gpu_work_mutex};
+    g_gpu_work[present_id % g_gpu_work.size()] = FrameGpuWork{
+        .id = present_id,
+        .semaphore = timeline_sema,
+        .value = timeline_value,
+    };
 }
 
 void MarkPresentStart(u64 present_id) {

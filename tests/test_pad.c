@@ -25,6 +25,14 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
     return 0;
 }
 
+static uint16_t rumbled[2];
+static bool virtual_rumble(void *userdata, uint16_t low, uint16_t high) {
+    (void)userdata;
+    rumbled[0]=low;
+    rumbled[1]=high;
+    return true;
+}
+
 static void inject(const char *path, const char *tokens) {
     FILE *f=fopen(path,"w");
     assert(f);
@@ -102,6 +110,7 @@ int main(void) {
     desc.product_id=0x6189;
     desc.ntouchpads=1;
     desc.touchpads=&touch;
+    desc.Rumble=virtual_rumble;
     SDL_JoystickID id=SDL_AttachVirtualJoystick(&desc);
     assert(id!=0);
     SDL_Joystick *joystick=SDL_OpenJoystick(id);
@@ -134,9 +143,49 @@ int main(void) {
     assert(bindings[IN_CROSS].key_count>=2 && bindings[IN_CROSS].keys[0]==SDL_SCANCODE_X &&
            bindings[IN_CROSS].keys[1]==SDL_SCANCODE_SPACE);
     assert(bindings[IN_WALK].key_count==1 && bindings[IN_WALK].keys[0]==SDL_SCANCODE_LALT);
+    /* Vibration (#213): short visceral pulse stays alive for PAD_RUMBLE_MIN_US even if the game
+     * stops it immediately; on non-PS (Xbox/standard) pads a small-motor-only pulse also drives
+     * the large motor at half strength. */
+    {
+        const uint8_t hit[2]={200,100}, jolt[2]={0,200}, stop[2]={0,0};
+        assert(pad_vibration(1,hit)==0 && rumbled[0]==200*257 && rumbled[1]==100*257);
+        assert(pad_vibration(1,stop)==0 && rumbled[0]==200*257 && rumbled[1]==100*257);
+        usleep(PAD_RUMBLE_MIN_US+50000);
+        SDL_UpdateJoysticks();
+        assert(rumbled[0]==0 && rumbled[1]==0);
+        assert(pad_vibration(1,stop)==0 && rumbled[0]==0 && rumbled[1]==0);
+        assert(pad_vibration(1,jolt)==0 && rumbled[0]==(200*257)/2 && rumbled[1]==200*257);
+        usleep(PAD_RUMBLE_MIN_US+50000);
+        assert(pad_vibration(1,stop)==0 && rumbled[0]==0 && rumbled[1]==0);
+    }
+    /* Multi-gamepad auto-follow (BB_PAD_FOLLOW): a second connected pad takes over when pressed
+     * while the first pad stays silent (fixes virtual controllers stuck in slot 0). */
+    {
+        SDL_VirtualJoystickDesc desc2=desc;
+        desc2.name="bbport second controller";
+        desc2.ntouchpads=0;
+        desc2.touchpads=NULL;
+        SDL_JoystickID id2=SDL_AttachVirtualJoystick(&desc2);
+        assert(id2!=0);
+        SDL_Joystick *joy2=SDL_OpenJoystick(id2);
+        assert(joy2);
+        SDL_UpdateJoysticks();
+        SDL_UpdateGamepads();
+        /* Force rescan to discover pad 2, then press a button on pad 2 while pad 1 is idle. */
+        pad_scan_slots();
+        assert(pad_slot_count>=2 && SDL_GetGamepadID(gamepad)==id);
+        assert(SDL_SetJoystickVirtualButton(joy2,SDL_GAMEPAD_BUTTON_SOUTH,true));
+        SDL_UpdateJoysticks();
+        SDL_UpdateGamepads();
+        assert(pad_read_state(1,&data)==0);
+        assert(gamepad && SDL_GetGamepadID(gamepad)==id2);
+        assert(SDL_SetJoystickVirtualButton(joy2,SDL_GAMEPAD_BUTTON_SOUTH,false));
+        SDL_CloseJoystick(joy2);
+        pad_close_slots();
+        assert(SDL_DetachVirtualJoystick(id2));
+    }
     SDL_CloseJoystick(joystick);
-    if (gamepad) SDL_CloseGamepad(gamepad);
-    gamepad=NULL;
+    pad_close_slots();
     assert(SDL_DetachVirtualJoystick(id));
     SDL_Quit();
     unlink(path);
@@ -254,5 +303,50 @@ int main(void) {
         assert(filter_captured_mouse_buttons(0,1,&mask,&active)==0);
         assert(filter_captured_mouse_buttons(SDL_BUTTON_LMASK,1,&mask,&active)==SDL_BUTTON_LMASK);
     }
-    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad");
+    /* Keyboard WASD SOCD Last-Input Priority + straight-line 180-degree reversals (BB_KEY_SOCD). */
+    {
+        KeyStick ks={0};
+        uint8_t x=128, y=128;
+        uint64_t t=1000000;
+        /* Hold Left (A) until full deflection -> strictly left (x < 10, y == 128). */
+        for (int i=0;i<10;++i, t+=16000) key_stick(&ks,t,1,0,0,0,&x,&y);
+        assert(x<10 && y==128);
+        /* Press Right (D) while still holding Left (A): last-input wins AND reverses straight
+         * through center without perpendicular Y drift. */
+        for (int i=0;i<10;++i, t+=16000) {
+            x=128; y=128;
+            key_stick(&ks,t,1,1,0,0,&x,&y);
+            assert(y==128);
+        }
+        assert(x>245 && y==128);
+        /* Release Right (D) while Left (A) stays held: resumes Left cleanly with zero Y drift. */
+        for (int i=0;i<10;++i, t+=16000) {
+            x=128; y=128;
+            key_stick(&ks,t,1,0,0,0,&x,&y);
+            assert(y==128);
+        }
+        assert(x<10 && y==128);
+        /* Direct vertical 180-degree reversal W -> S: zero sideways X drift. */
+        memset(&ks,0,sizeof ks);
+        for (int i=0;i<10;++i, t+=16000) key_stick(&ks,t,0,0,1,0,&x,&y);
+        assert(x==128 && y<10);
+        for (int i=0;i<10;++i, t+=16000) {
+            x=128; y=128;
+            key_stick(&ks,t,0,0,0,1,&x,&y);
+            assert(x==128);
+        }
+        assert(x==128 && y>245);
+        /* Regular 90-degree turn (W -> D) still sweeps smoothly through the diagonal. */
+        memset(&ks,0,sizeof ks);
+        for (int i=0;i<10;++i, t+=16000) key_stick(&ks,t,0,0,1,0,&x,&y);
+        x=128; y=128;
+        key_stick(&ks,t,0,1,0,0,&x,&y); t+=16000;
+        key_stick(&ks,t,0,1,0,0,&x,&y);
+        assert(x>128 && y<128);
+        /* Exact same-frame press of opposing keys cancels cleanly to neutral. */
+        memset(&ks,0,sizeof ks);
+        x=128; y=128;
+        assert(key_stick(&ks,t,1,1,0,0,&x,&y)==0 && x==128 && y==128);
+    }
+    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad, WASD SOCD");
 }

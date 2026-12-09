@@ -253,15 +253,18 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
     for (size_t attr_idx = 0; attr_idx < fetch.attributes.size(); ++attr_idx) {
         const auto& attrib = fetch.attributes[attr_idx];
         const auto step_rate = attrib.GetStepRate();
-        const auto buffer =
+        const auto raw_buffer =
             has_pre_buffers ? pre_buffers[attr_idx] : attrib.GetSharp(vs);
+        const bool is_null = Shader::Gcn::IsNullVertexInput(raw_buffer);
+        const auto input_fmt = Shader::Gcn::GetVertexInputFormat(raw_buffer, is_null);
+        const auto buffer = is_null ? Gcn::Buffer{} : raw_buffer;
         // The V# may come from user data the guest is still writing: an unknown format leaves
         // the inputs to the GPU thread, which reads them once the draw is submitted (the
-        // assertion in SurfaceFormat stopped the process here).
+        // assertion in SurfaceFormat stopped the process here). Zeroed V#s use valid float4 zeros
+        // rather than passing VK_FORMAT_UNDEFINED to vkCmdSetVertexInputEXT (NVIDIA WriteInvalid).
         const vk::Format format =
-            GcnToVk::TrySurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
-        if (format == vk::Format::eUndefined &&
-            buffer.GetDataFmt() != Gcn::DataFormat::FormatInvalid) {
+            GcnToVk::TrySurfaceFormat(input_fmt.data_format, input_fmt.num_format);
+        if (format == vk::Format::eUndefined) {
             out.valid = false;
             return;
         }
@@ -273,7 +276,7 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
         });
         bindings.push_back({
             .binding = attrib.semantic,
-            .stride = buffer.GetStride(),
+            .stride = input_fmt.stride,
             .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
                                                            : vk::VertexInputRate::eInstance,
             .divisor = step_rate == InstanceIdType::OverStepRate0 ? regs.vgt_instance_step_rate_0

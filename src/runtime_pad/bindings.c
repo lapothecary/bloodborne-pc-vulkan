@@ -293,9 +293,16 @@ static int pad_value(SDL_Gamepad *g, int input) {
  * direction and slips into a run. Here the keys give a direction on the unit circle (a diagonal
  * is as long as one key), and the stick follows it as a real thumb does: its length ramps
  * (BB_KEY_RISE_MS 70, BB_KEY_FALL_MS 45) and its angle turns at BB_KEY_TURN_DPS (1100 degrees
- * a second) the short way round, so a reversal sweeps through the sides, not through a dead
- * centre. A stick almost at rest takes the new angle at once. */
-typedef struct { float angle, mag; uint64_t last_us; } KeyStick;
+ * a second). With BB_KEY_SOCD (default on), opposing keys use last-input priority (SOCD) so
+ * quick A<->D / W<->S overlaps never dead-stop, and direct 180-degree reversals cross straight
+ * through center rather than sweeping sideways off ledges. */
+typedef struct {
+    float angle, mag;
+    uint64_t last_us;
+    uint64_t press_seq;
+    uint64_t left_order, right_order, up_order, down_order;
+    uint8_t prev_left, prev_right, prev_up, prev_down;
+} KeyStick;
 static float key_tunable(const char *name, float def) {
     const char *env=bb_env(name);
     if (!env || !*env) return def;
@@ -304,11 +311,46 @@ static float key_tunable(const char *name, float def) {
 }
 static int key_stick(KeyStick *st, uint64_t now, int left, int right, int up, int down, uint8_t *x, uint8_t *y) {
     static float rise_ms, fall_ms, turn_dps;
+    static int socd=-1;
     if (rise_ms==0) {
         rise_ms=key_tunable("BB_KEY_RISE_MS",70.0f); fall_ms=key_tunable("BB_KEY_FALL_MS",45.0f);
         turn_dps=key_tunable("BB_KEY_TURN_DPS",1100.0f);
     }
-    const int tx=(right?1:0)-(left?1:0), ty=(down?1:0)-(up?1:0);
+    if (socd<0) socd=!bb_env_off("BB_KEY_SOCD");
+    const int l_press=left && !st->prev_left;
+    const int r_press=right && !st->prev_right;
+    const int u_press=up && !st->prev_up;
+    const int d_press=down && !st->prev_down;
+    if (l_press && r_press) {
+        const uint64_t seq=++st->press_seq;
+        st->left_order=seq; st->right_order=seq;
+    } else if (l_press) {
+        st->left_order=++st->press_seq;
+    } else if (r_press) {
+        st->right_order=++st->press_seq;
+    }
+    if (u_press && d_press) {
+        const uint64_t seq=++st->press_seq;
+        st->up_order=seq; st->down_order=seq;
+    } else if (u_press) {
+        st->up_order=++st->press_seq;
+    } else if (d_press) {
+        st->down_order=++st->press_seq;
+    }
+    st->prev_left=left ? 1 : 0; st->prev_right=right ? 1 : 0;
+    st->prev_up=up ? 1 : 0; st->prev_down=down ? 1 : 0;
+    int tx=0, ty=0;
+    if (socd) {
+        if (left && right) tx=st->right_order>st->left_order ? 1 : st->left_order>st->right_order ? -1 : 0;
+        else if (right) tx=1;
+        else if (left) tx=-1;
+        if (up && down) ty=st->down_order>st->up_order ? 1 : st->up_order>st->down_order ? -1 : 0;
+        else if (down) ty=1;
+        else if (up) ty=-1;
+    } else {
+        tx=(right?1:0)-(left?1:0);
+        ty=(down?1:0)-(up?1:0);
+    }
     float dt=st->last_us && now>st->last_us ? (float)(now-st->last_us)*1e-6f : 0.0f;
     st->last_us=now;
     if (dt>0.05f) dt=0.05f;
@@ -320,8 +362,15 @@ static int key_stick(KeyStick *st, uint64_t now, int left, int right, int up, in
             float diff=target-st->angle;
             while (diff>(float)M_PI) diff-=2.0f*(float)M_PI;
             while (diff<-(float)M_PI) diff+=2.0f*(float)M_PI;
-            const float step=turn_dps*(float)M_PI/180.0f*dt;
-            st->angle += diff>step ? step : diff<-step ? -step : diff;
+            if (socd && fabsf(fabsf(diff)-(float)M_PI)<0.15f) {
+                /* Direct 180-degree reversal: ramp straight through center along the target axis
+                 * instead of sweeping sideways around the unit circle. */
+                st->angle=target;
+                st->mag=0.0f;
+            } else {
+                const float step=turn_dps*(float)M_PI/180.0f*dt;
+                st->angle += diff>step ? step : diff<-step ? -step : diff;
+            }
         }
     }
     const float rate=target_mag>st->mag ? 1.0f/(rise_ms*1e-3f) : 1.0f/(fall_ms*1e-3f);

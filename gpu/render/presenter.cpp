@@ -519,6 +519,7 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     draw_scheduler.NoteFrameEndSubmission();
     draw_scheduler.Flush(info);
     LowLatency::MarkRenderSubmitEnd(frame->present_id);
+    LowLatency::RecordFrameGpuWork(frame->present_id, frame->ready_semaphore, frame->ready_tick);
     BbTimeline::Note(BbTimeline::PipeTask, 5, frame->ready_tick);
 
     // The command processor thread runs at most FramesAhead() guest frames ahead of the GPU: it

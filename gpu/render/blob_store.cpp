@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/blob_store.h"
 
+#include <cstdlib>
 #include <cstring>
 
 #include "common/elf_info.h"
@@ -38,10 +39,24 @@ void BlobStore::Open() {
     if (opened) {
         return;
     }
+    const char* env = std::getenv("BB_CACHE_META_MEMORY");
+    cache_meta_memory = !(env && env[0] == '0');
     dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
           Common::ElfInfo::Instance().GameSerial();
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+    if (cache_meta_memory) {
+        std::unique_lock lk{cache_mutex};
+        known_files.clear();
+        meta_cache.clear();
+        for (const auto& entry : std::filesystem::directory_iterator{dir, ec}) {
+            const auto& path = entry.path();
+            if (path.extension() == ".tmp") {
+                continue;
+            }
+            known_files.insert(path.filename().string());
+        }
+    }
     writer = std::jthread([this](std::stop_token stop) { Writer(stop); });
     opened = true;
 }
@@ -53,6 +68,11 @@ void BlobStore::Close() {
     writer.request_stop();
     cv.notify_all();
     writer.join();
+    {
+        std::unique_lock lk{cache_mutex};
+        known_files.clear();
+        meta_cache.clear();
+    }
     opened = false;
     LOG_INFO(Render, "Pipeline cache written");
 }
@@ -62,13 +82,32 @@ std::filesystem::path BlobStore::PathOf(BlobType type, const std::string& name) 
 }
 
 bool BlobStore::Save(BlobType type, const std::string& name, std::vector<u8>&& data) {
-    return opened && Queue(PathOf(type, name), {}, &data);
+    if (!opened) {
+        return false;
+    }
+    if (cache_meta_memory) {
+        std::string filename = name + Extension(type);
+        std::unique_lock lk{cache_mutex};
+        known_files.insert(filename);
+        if (type == BlobType::ShaderMeta) {
+            meta_cache[std::move(filename)] = data;
+        }
+    }
+    return Queue(PathOf(type, name), {}, &data);
 }
 
 bool BlobStore::Save(BlobType type, const std::string& name, std::vector<u32>&& data) {
-    return opened && Queue(PathOf(type, name),
-                           {reinterpret_cast<const u8*>(data.data()), data.size() * sizeof(u32)},
-                           nullptr);
+    if (!opened) {
+        return false;
+    }
+    if (cache_meta_memory) {
+        std::string filename = name + Extension(type);
+        std::unique_lock lk{cache_mutex};
+        known_files.insert(std::move(filename));
+    }
+    return Queue(PathOf(type, name),
+                 {reinterpret_cast<const u8*>(data.data()), data.size() * sizeof(u32)},
+                 nullptr);
 }
 
 bool BlobStore::Queue(std::filesystem::path path, std::span<const u8> bytes,
@@ -123,14 +162,42 @@ void BlobStore::LoadInto(BlobType type, const std::string& name, std::vector<T>&
     if (!opened) {
         return;
     }
+    std::string filename;
+    if (cache_meta_memory) {
+        filename = name + Extension(type);
+        std::shared_lock lk{cache_mutex};
+        if (type == BlobType::ShaderMeta) {
+            if (const auto it = meta_cache.find(filename); it != meta_cache.end()) {
+                const auto& cached = it->second;
+                data.resize(cached.size() / sizeof(T));
+                if (!data.empty()) {
+                    std::memcpy(data.data(), cached.data(), data.size() * sizeof(T));
+                }
+                return;
+            }
+        }
+        if (!known_files.contains(filename)) {
+            data.clear();
+            return;
+        }
+    }
     using namespace Common::FS;
-    const IOFile file{PathOf(type, name), FileAccessMode::Read};
+    const IOFile file{cache_meta_memory ? (dir / filename) : PathOf(type, name),
+                      FileAccessMode::Read};
     if (!file.IsOpen()) {
         data.clear();
         return;
     }
     data.resize(file.GetSize() / sizeof(T));
-    file.Read(data);
+    if (!data.empty()) {
+        file.Read(data);
+    }
+    if (cache_meta_memory && type == BlobType::ShaderMeta && !data.empty()) {
+        std::vector<u8> copy(data.size() * sizeof(T));
+        std::memcpy(copy.data(), data.data(), copy.size());
+        std::unique_lock lk{cache_mutex};
+        meta_cache.emplace(std::move(filename), std::move(copy));
+    }
 }
 
 void BlobStore::Load(BlobType type, const std::string& name, std::vector<u8>& data) {
@@ -165,6 +232,22 @@ void BlobStore::ListWarmUpFiles(std::vector<std::filesystem::path>& key_files,
     }
     const std::string key_ext = Extension(BlobType::PipelineKey);
     const std::string meta_ext = Extension(BlobType::ShaderMeta);
+    if (cache_meta_memory) {
+        std::shared_lock lk{cache_mutex};
+        key_files.reserve(known_files.size() / 3);
+        meta_files.reserve(known_files.size() / 3);
+        for (const auto& filename : known_files) {
+            if (filename.size() > key_ext.size() &&
+                filename.compare(filename.size() - key_ext.size(), key_ext.size(), key_ext) == 0) {
+                key_files.push_back(dir / filename);
+            } else if (filename.size() > meta_ext.size() &&
+                       filename.compare(filename.size() - meta_ext.size(), meta_ext.size(),
+                                        meta_ext) == 0) {
+                meta_files.push_back(dir / filename);
+            }
+        }
+        return;
+    }
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator{dir, ec}) {
         const auto ext = entry.path().extension();
@@ -193,6 +276,15 @@ bool BlobStore::LoadFile(const std::filesystem::path& path, std::vector<u8>& dat
 void BlobStore::Clear() {
     if (!opened) {
         return;
+    }
+    {
+        std::scoped_lock lk{mutex};
+        queue.clear();
+    }
+    {
+        std::unique_lock lk{cache_mutex};
+        known_files.clear();
+        meta_cache.clear();
     }
     std::error_code ec;
     u64 removed = 0;

@@ -250,7 +250,10 @@ struct StageSpecialization {
     }
 
     bool operator==(const StageSpecialization& other) const {
-        if (!Valid()) {
+        // Note: do NOT check `other.Valid()` — deserialized RecipeCatalog StageRecipes keep
+        // `info == nullptr` and are legitimately compared via `StageSpecCoversRecipe(m_spec, rec)`.
+        if (!Valid() || buffers.size() != other.buffers.size() ||
+            images.size() != other.images.size() || samplers.size() != other.samplers.size()) {
             return false;
         }
 
@@ -270,17 +273,15 @@ struct StageSpecialization {
             return false;
         }
 
-        // Without bindings the start bindings (which follow the other stages) do not matter.
-        if (bitset.none() && other.bitset.none()) {
+        // Engine-internal buffers (flat buffer, page table, fault buffer, clip planes) carry no
+        // guest sharp (not in `bitset`) yet still bind starting from `start`. Only skip the `start`
+        // check when the stage declares zero descriptor resources altogether.
+        if (bitset.none() && other.bitset.none() && buffers.empty() && images.empty() &&
+            samplers.empty() && fmasks.empty()) {
             return true;
         }
 
         if (start != other.start) {
-            return false;
-        }
-
-        if (buffers.size() != other.buffers.size() || images.size() != other.images.size() ||
-            samplers.size() != other.samplers.size()) {
             return false;
         }
 
@@ -402,8 +403,12 @@ struct StageSpecialization {
         const bool buffers_match_size = (buffers.size() == cur_info.buffers.size());
         const bool images_match_size = (images.size() == cur_info.images.size());
         const bool samplers_match_size = (samplers.size() == cur_info.samplers.size());
-        if (!bitset.none() && (!start_ok || !buffers_match_size || !images_match_size ||
-                               !samplers_match_size)) {
+        if (!buffers_match_size || !images_match_size || !samplers_match_size) {
+            return false;
+        }
+        const bool has_any_resources =
+            !buffers.empty() || !images.empty() || !samplers.empty() || !fmasks.empty();
+        if ((has_any_resources || !bitset.none()) && !start_ok) {
             return false;
         }
 
@@ -476,7 +481,7 @@ struct StageSpecialization {
             }
         }
 
-        if (bitset.none() && !cur_any_bit) {
+        if (bitset.none() && !cur_any_bit && !has_any_resources) {
             return true;
         }
         if (!start_ok || !buffers_match_size || !images_match_size || !samplers_match_size) {

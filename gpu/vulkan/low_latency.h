@@ -49,6 +49,10 @@ u64 AssignRenderPresentId();
 void MarkRenderSubmitStart(u64 present_id);
 void MarkRenderSubmitEnd(u64 present_id);
 
+/// Records the Vulkan timeline semaphore and completion tick of a submitted frame so Reflex
+/// Sleep() can wake immediately once the GPU finishes the just-submitted frame (BB_REFLEX_GPU_WAKE).
+void RecordFrameGpuWork(u64 present_id, vk::Semaphore timeline_sema, u64 timeline_value);
+
 /// Emits PRESENT_START / PRESENT_END markers (and AMD Anti-Lag 2 present stage) on bb:Present.
 void MarkPresentStart(u64 present_id);
 void MarkPresentEnd(u64 present_id);

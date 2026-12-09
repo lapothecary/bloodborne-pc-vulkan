@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -241,18 +242,130 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
         impl->Disable("NVIDIA's DLSS library is missing: choose it in the launcher (Upscaler)");
         return;
     }
+    // Decode UTF-8 directly to wchar_t rather than path::wstring(): on POSIX the process stays in
+    // the "C" locale, so path::wstring() fails on Cyrillic/CJK install directories and NGX's own
+    // wcsrtombs() drops non-ASCII search paths altogether.
+    const auto utf8_to_wide = [](const std::string& text) -> std::wstring {
+        std::wstring out;
+        out.reserve(text.size());
+        for (size_t i = 0; i < text.size();) {
+            const auto c = static_cast<unsigned char>(text[i]);
+            unsigned cp = c;
+            int extra = 0;
+            if (c < 0x80) {
+                cp = c;
+            } else if ((c & 0xE0) == 0xC0) {
+                cp = c & 0x1Fu;
+                extra = 1;
+            } else if ((c & 0xF0) == 0xE0) {
+                cp = c & 0x0Fu;
+                extra = 2;
+            } else if ((c & 0xF8) == 0xF0) {
+                cp = c & 0x07u;
+                extra = 3;
+            } else {
+                cp = 0xFFFDu;
+            }
+            if (i + static_cast<size_t>(extra) < text.size()) {
+                for (int k = 1; k <= extra; ++k) {
+                    cp = (cp << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3Fu);
+                }
+                i += static_cast<size_t>(extra) + 1;
+            } else {
+                i = text.size();
+                cp = 0xFFFDu;
+            }
+#ifdef _WIN32
+            if (cp > 0xFFFFu) {
+                cp -= 0x10000u;
+                out.push_back(static_cast<wchar_t>(0xD800u + (cp >> 10)));
+                out.push_back(static_cast<wchar_t>(0xDC00u + (cp & 0x3FFu)));
+            } else {
+                out.push_back(static_cast<wchar_t>(cp));
+            }
+#else
+            out.push_back(static_cast<wchar_t>(cp));
+#endif
+        }
+        return out;
+    };
+    const auto path_to_wide = [&](const std::filesystem::path& p) -> std::wstring {
+#ifdef _WIN32
+        return p.wstring();
+#else
+        return utf8_to_wide(p.string());
+#endif
+    };
+    const auto is_ascii = [](const std::string& text) -> bool {
+        for (const unsigned char c : text) {
+            if (c >= 0x80) {
+                return false;
+            }
+        }
+        return true;
+    };
+#ifndef _WIN32
+    // Allow NGX's internal wcsrtombs() to handle UTF-8 without touching LC_NUMERIC.
+    std::setlocale(LC_CTYPE, "");
+#endif
     // NGX writes its logs and model updates here: beside the saves and shader caches.
-    const auto data = UserDlssDirectory();
+    auto data = UserDlssDirectory();
     std::error_code error;
     std::filesystem::create_directories(data, error);
+    // If either the NGX data dir or runtime dir contains non-ASCII characters (Cyrillic/CJK),
+    // stage the DLSS runtime into an ASCII temp directory so NGX's wcsrtombs never fails.
+    auto stage_ascii_runtime = [&](const std::filesystem::path& src_dir) -> std::filesystem::path {
+        std::error_code ec;
+        const auto stage = std::filesystem::temp_directory_path(ec) / "bbport-ngx-dlss";
+        if (ec || !is_ascii(stage.string())) {
+            return {};
+        }
+        std::filesystem::create_directories(stage, ec);
+        if (ec) {
+            return {};
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(src_dir, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.find("nvngx_dlss") != std::string::npos ||
+                name.find("libnvidia-ngx-dlss") != std::string::npos) {
+                const auto dst = stage / entry.path().filename();
+                if (!std::filesystem::exists(dst, ec) ||
+                    std::filesystem::file_size(dst, ec) != entry.file_size(ec)) {
+                    std::filesystem::copy_file(
+                        entry.path(), dst, std::filesystem::copy_options::overwrite_existing, ec);
+                }
+            }
+        }
+        return stage;
+    };
+    std::filesystem::path effective_ngx = ngx;
+    if (!is_ascii(ngx.string())) {
+        if (const auto staged = stage_ascii_runtime(ngx); !staged.empty()) {
+            effective_ngx = staged;
+        }
+    }
+    if (!is_ascii(data.string())) {
+        std::error_code ec;
+        const auto ascii_data = std::filesystem::temp_directory_path(ec) / "bbport-ngx-data";
+        if (!ec && is_ascii(ascii_data.string())) {
+            std::filesystem::create_directories(ascii_data, ec);
+            if (!ec) {
+                data = ascii_data;
+            }
+        }
+    }
     std::printf("DLSS: NVIDIA's library from %s\n", BbSysInfo::RedactHomePath(ngx.string()).c_str());
     int32_t configured = 0;
+    const std::wstring data_wide = path_to_wide(data);
     if (impl->api->abi >= 2 && impl->api->ConfigureEx) {
         std::vector<std::wstring> search_dirs;
-        for (const auto& candidate : {UserDlssDirectory(), ExecutableDirectory()}) {
+        for (const auto& candidate : {effective_ngx, UserDlssDirectory(), ExecutableDirectory()}) {
             std::error_code ec;
-            if (std::filesystem::is_directory(candidate, ec)) {
-                const auto w = candidate.wstring();
+            if (!candidate.empty() && std::filesystem::is_directory(candidate, ec)) {
+                const auto w = path_to_wide(candidate);
                 if (std::ranges::find(search_dirs, w) == search_dirs.end()) {
                     search_dirs.push_back(w);
                 }
@@ -264,9 +377,10 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
             ptrs.push_back(d.c_str());
         }
         configured = impl->api->ConfigureEx(ptrs.data(), static_cast<uint32_t>(ptrs.size()),
-                                            data.wstring().c_str(), BridgeLog);
+                                            data_wide.c_str(), BridgeLog);
     } else {
-        configured = impl->api->Configure(ngx.wstring().c_str(), data.wstring().c_str(), BridgeLog);
+        configured =
+            impl->api->Configure(path_to_wide(effective_ngx).c_str(), data_wide.c_str(), BridgeLog);
     }
     if (!configured) {
         impl->Disable("bridge configuration failed");

@@ -311,6 +311,14 @@ void Display::RunPresenter(std::function<void()> work, bool only_if_idle) {
 void Display::PresentThread(std::stop_token stop) {
     Common::SetCurrentThreadName("bb:Present");
     BbThreads::PinToPresentCore();
+#ifdef _WIN32
+    // On Windows the present thread runs at Normal priority by default and can wake up to ~5 ms
+    // late behind worker threads; raise it unless BB_PRESENT_PRIORITY=0.
+    const char* prio_env = std::getenv("BB_PRESENT_PRIORITY");
+    if (!prio_env || prio_env[0] != '0') {
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+    }
+#endif
     while (true) {
         std::function<void()> work;
         {
@@ -398,9 +406,21 @@ void Display::DrawBlankFrame() {
 }
 
 void Display::VblankThread(std::stop_token stop) {
-    const std::chrono::nanoseconds vblank_period(1'000'000'000 / EmulatorSettings.GetVblankFrequency());
+    const u32 vblank_hz = EmulatorSettings.GetVblankFrequency();
+    const std::chrono::nanoseconds vblank_period(1'000'000'000 / vblank_hz);
     Common::SetCurrentThreadName("bb:Vblank");
+#ifdef _WIN32
+    const char* prio_env = std::getenv("BB_PRESENT_PRIORITY");
+    if (!prio_env || prio_env[0] != '0') {
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+    }
+#endif
     Common::AccurateTimer timer{vblank_period};
+    const bool allow_precise_vblank = [] {
+        const char* env = std::getenv("BB_PRECISE_VBLANK");
+        return !env || env[0] != '0';
+    }();
+    auto next_precise_tick = std::chrono::steady_clock::now();
 
     // A frame limit (EmulatorSettings::GetFrameLimit): a flip waits for its slot; slots advance
     // by one period (no drift) and never lag more than one behind. VblankThread spawns during
@@ -434,7 +454,18 @@ void Display::VblankThread(std::stop_token stop) {
             Flip(request);
         };
 
-        timer.Start();
+        const bool precise_ticks = allow_precise_vblank && !immediate_flips && vblank_hz <= 120u;
+        if (precise_ticks) {
+            const auto cur = std::chrono::steady_clock::now();
+            if (cur < next_precise_tick) {
+                Common::SleepUntil(next_precise_tick);
+            } else if (cur - next_precise_tick > vblank_period) {
+                next_precise_tick = cur; // no catch-up burst after a stall
+            }
+            next_precise_tick += vblank_period;
+        } else {
+            timer.Start();
+        }
         const auto tick_deadline = std::chrono::steady_clock::now() + vblank_period;
         const auto now = std::chrono::steady_clock::now();
         if ((!throttle_flips || now >= next_flip) &&
@@ -442,7 +473,7 @@ void Display::VblankThread(std::stop_token stop) {
             Request request;
             if (TakeRequest(request)) {
                 flip(request, now);
-            } else if (timer.GetTotalWait().count() < 0 && !port.is_open) {
+            } else if ((precise_ticks || timer.GetTotalWait().count() < 0) && !port.is_open) {
                 DrawBlankFrame(); // nothing opened the display yet
             }
         }
@@ -456,7 +487,9 @@ void Display::VblankThread(std::stop_token stop) {
             port.vblank_cv.notify_all();
         }
         if (!immediate_flips || port.flip_rate != 0) {
-            timer.End();
+            if (!precise_ticks) {
+                timer.End();
+            }
             continue;
         }
         // Until the next vblank: flips as they come.

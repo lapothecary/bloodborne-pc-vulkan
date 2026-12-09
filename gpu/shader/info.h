@@ -224,19 +224,34 @@ struct Info : InfoPersistent {
         return *reinterpret_cast<const T*>(&FlatUserData()[sharp_idx]);
     }
 
+    /// True when the descriptor table pointer in user data register `ptr_index` is null or lies in
+    /// the unmapped low 64 KiB of the guest address space (null + small offset).
+    static bool UdPointerNullDirect(std::span<const u32> ud, u32 ptr_index) noexcept {
+        if (ptr_index == IR::NumScalarRegs) {
+            return false;
+        }
+        if (ptr_index >= ud.size() || ud.size() - ptr_index < 2) {
+            return true;
+        }
+        u64 pointer = 0;
+        std::memcpy(&pointer, &ud[ptr_index], sizeof(pointer));
+        return (pointer & 0xFFFFFFFFFFFFULL) < 0x10000ULL;
+    }
+
+    bool UdPointerNull(u32 ptr_index) const noexcept {
+        return UdPointerNullDirect(UserData(), ptr_index);
+    }
+
     template <typename T>
     static T ReadUdRegDirect(std::span<const u32> ud, u32 ptr_index, u32 dword_offset) noexcept {
         T data{};
         const u32* base = ud.data();
         if (ptr_index != IR::NumScalarRegs) {
-            if (ptr_index >= ud.size() || ud.size() - ptr_index < 2) {
+            if (UdPointerNullDirect(ud, ptr_index)) {
                 return data;
             }
             std::memcpy(&base, &ud[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
-            if (!base) {
-                return data;
-            }
             if (guest_read_hook) [[unlikely]] {
                 guest_read_hook(base + dword_offset, sizeof(T));
             }

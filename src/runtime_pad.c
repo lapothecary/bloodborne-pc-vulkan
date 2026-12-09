@@ -120,7 +120,11 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
 }
 static ABI int32_t pad_close(int32_t handle) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    opened=0; return 0;
+    pthread_mutex_lock(&lock);
+    opened=0;
+    pad_close_slots();
+    pthread_mutex_unlock(&lock);
+    return 0;
 }
 /* Reverse engineering: hardware watchpoints on the game's memory (runtime_rewatch.c). */
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads);
@@ -174,12 +178,44 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
     pthread_mutex_unlock(&lock);
     return 0;
 }
+/* Short vibration pulses on Xbox/XInput pads (#213): visceral attacks are brief jolts the game
+ * stops 1-2 frames later, before XInput motors finish spinning up, and Xbox's small (high-freq)
+ * motor is much weaker than DualShock's. Keep any non-zero pulse alive for at least
+ * PAD_RUMBLE_MIN_US (early stops preserve the active values and let SDL's duration end them), and
+ * on Xbox-type pads mirror a small-motor-only pulse onto the large motor at half strength. */
+#define PAD_RUMBLE_MIN_US 150000u
+static uint16_t rumble_low, rumble_high;
+static uint64_t rumble_since;
+static int pad_is_xbox_type(SDL_Gamepad *g) {
+    if (!g) return 0;
+    const SDL_GamepadType t=SDL_GetGamepadType(g);
+    return t!=SDL_GAMEPAD_TYPE_PS3 && t!=SDL_GAMEPAD_TYPE_PS4 && t!=SDL_GAMEPAD_TYPE_PS5;
+}
 static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
     SDL_Gamepad *g=current_gamepad();
-    if (g) SDL_RumbleGamepad(g,(uint16_t)(param[0]*257),(uint16_t)(param[1]*257),1000);
+    uint16_t low=(uint16_t)(param[0]*257), high=(uint16_t)(param[1]*257);
+    if (pad_is_xbox_type(g) && !low && high) low=high/2;
+    uint32_t duration_ms=1000;
+    const uint64_t now=now_us();
+    if (low || high) {
+        if (!rumble_low && !rumble_high) rumble_since=now;
+        rumble_low=low; rumble_high=high;
+    } else if ((rumble_low || rumble_high) && now-rumble_since<PAD_RUMBLE_MIN_US) {
+        low=rumble_low; high=rumble_high;
+        duration_ms=(uint32_t)((rumble_since+PAD_RUMBLE_MIN_US-now+999)/1000);
+    } else {
+        rumble_low=rumble_high=0;
+    }
+    const bool ok=g && SDL_RumbleGamepad(g,low,high,duration_ms);
+    static int log_vib=-1;
+    if (log_vib<0) { const char *e=bb_env("BB_PAD_VIBRATION_LOG"); log_vib=e && e[0]=='1'; }
+    if (log_vib) {
+        printf("Pad vibration: req=(%u,%u) -> sent=(%u,%u) %u ms ok=%d\n",
+               param[0],param[1],low,high,duration_ms,ok ? 1 : 0);
+    }
     pthread_mutex_unlock(&lock);
     return 0;
 }

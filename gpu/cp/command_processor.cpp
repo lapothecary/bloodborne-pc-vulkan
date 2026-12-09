@@ -14,6 +14,14 @@
 #include <sys/resource.h>
 #ifndef _WIN32
 #include <sys/syscall.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 #include <csignal>
 #include <dlfcn.h>
@@ -1377,9 +1385,19 @@ void CommandProcessor::Run(std::stop_token stop) {
     BbSections::command_thread = true;
     BbThreads::PinToGpuCommCore();
     BbThreads::ApplyProcessThreadTopology();
+#ifdef _WIN32
+    HANDLE gpu_handle = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &gpu_handle,
+                        THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+        if (void* prev = BbStats::gpu_thread_handle.exchange(gpu_handle, std::memory_order_release)) {
+            CloseHandle(static_cast<HANDLE>(prev));
+        }
+    }
+#else
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
         BbStats::gpu_thread_clock.store(int(clock));
     }
+#endif
     thread_id = std::this_thread::get_id();
     thread_tid = u32(gettid());
 

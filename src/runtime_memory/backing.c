@@ -32,8 +32,21 @@ static int pool(void) {
         return 0;
     }
 #ifdef _WIN32
-    /* A pagefile-backed section (gpu/platform/win32/posix_memory.cpp). */
+    /* A pagefile-backed section (gpu/platform/win32/posix_memory.cpp). On tight pagefile / 16 GB
+     * Windows setups hitting ERROR_COMMITMENT_LIMIT, fall back from raised BB_DMEM_MB to the
+     * 5056 MiB PS4 retail pool (and trim extra backing if needed) instead of aborting startup. */
     pool_fd=bb_section_create(POOL_SIZE+FLEX_SPAN);
+    if (pool_fd<0 && errno==ENOMEM && GAME_POOL_SIZE>(UINT64_C(5056)*1024*1024)) {
+        fprintf(stderr,"Runtime: commit limit reached for %" PRIu64 " MiB pool; falling back to 5056 MiB PS4 retail pool\n",
+                (POOL_SIZE+FLEX_SPAN)>>20);
+        pool_game_override_bytes=UINT64_C(5056)*1024*1024;
+        pool_fd=bb_section_create(POOL_SIZE+FLEX_SPAN);
+    }
+    if (pool_fd<0 && errno==ENOMEM && extra_pool_bytes()>0) {
+        fprintf(stderr,"Runtime: commit limit still tight; trimming extra port pool to 0 MiB\n");
+        pool_extra_override_bytes=0;
+        pool_fd=bb_section_create(POOL_SIZE+FLEX_SPAN);
+    }
     if (pool_fd<0) return -1;
 #else
     pool_fd=memfd_create("bb-guest-memory", MFD_CLOEXEC|MFD_ALLOW_SEALING);

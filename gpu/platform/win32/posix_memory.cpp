@@ -192,10 +192,12 @@ int bb_section_create(unsigned long long size) {
     section.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
                                         DWORD(size >> 32), DWORD(size), nullptr);
     if (!section.handle) {
+        const DWORD err = GetLastError();
         std::fprintf(stderr,
-                     "Runtime: cannot create %llu MiB of guest memory (Windows error %lu): is the "
+                     "Runtime: cannot create %llu MiB of guest memory (Windows error %lu%s): is the "
                      "page file large enough?\n",
-                     (unsigned long long)(size >> 20), GetLastError());
+                     (unsigned long long)(size >> 20), err,
+                     err == ERROR_COMMITMENT_LIMIT ? " ERROR_COMMITMENT_LIMIT" : "");
         errno = ENOMEM;
         return -1;
     }

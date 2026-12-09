@@ -10,9 +10,12 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/types.h"
@@ -67,10 +70,14 @@ private:
 
     std::filesystem::path dir;
     bool opened = false;
+    bool cache_meta_memory = true;
     std::mutex mutex;
     std::condition_variable_any cv;
     std::deque<Write> queue;
     std::jthread writer;
+    mutable std::shared_mutex cache_mutex;
+    std::unordered_set<std::string> known_files;
+    std::unordered_map<std::string, std::vector<u8>> meta_cache;
 };
 
 } // namespace BbCache

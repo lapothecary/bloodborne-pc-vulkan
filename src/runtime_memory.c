@@ -22,8 +22,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 /* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB. BB_DMEM_MB raises it (the resolution
- * patches above 1080p need about 4 GiB more; run.sh sets it). */
+ * patches above 1080p need about 4 GiB more; run.sh sets it). On Windows systems that hit
+ * ERROR_COMMITMENT_LIMIT, runtime_memory_shrink_pool_to_retail() can fall back to 5056 MiB. */
+static uint64_t pool_game_override_bytes;
 static uint64_t game_pool_bytes(void) {
+    if (pool_game_override_bytes) return pool_game_override_bytes;
     static uint64_t size;
     if (!size) {
         const char *env = bb_env("BB_DMEM_MB");
@@ -36,7 +39,9 @@ static uint64_t game_pool_bytes(void) {
 /* bbport: direct memory past the game's size, for the port's own guest allocations
  * (runtime_extra_direct_map: the render resource cache's larger backing). The game neither sees
  * nor allocates it. BB_DMEM_EXTRA_MB (0..2048, default 1024). */
+static int64_t pool_extra_override_bytes = -1;
 static uint64_t extra_pool_bytes(void) {
+    if (pool_extra_override_bytes >= 0) return (uint64_t)pool_extra_override_bytes;
     static int64_t size=-1;
     if (size<0) {
         const char *env = bb_env("BB_DMEM_EXTRA_MB");

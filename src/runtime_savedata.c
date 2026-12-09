@@ -66,7 +66,7 @@ _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name sear
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
 static char title_id[16]="UNKNOWN";
-static struct { int used; char host[700], meta[700]; } slots[SLOTS];
+static struct { int used, writable; char host[700], meta[700], dir[36]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
@@ -234,8 +234,10 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
     slots[slot].used=1;
+    slots[slot].writable=(mode & MODE_RDONLY) ? 0 : 1;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
+    snprintf(slots[slot].dir,sizeof(slots[slot].dir),"%s",dir->data);
     memset(result,0,sizeof(*result));
     char point[32];
     snprintf(point,sizeof(point),"/savedata%d",slot&15);
@@ -271,13 +273,198 @@ static int slot_of(const MountPoint *point) {
     int slot=atoi(point->data+9);
     return slot>=0 && slot<SLOTS && slots[slot].used ? slot : -1;
 }
+/* Background incremental auto-safepoint backup on writable save unmounts (BB_SAVE_AUTO_BACKUP=0
+ * disables). Copies only changed files atomically via .bbtmp + rename into
+ * <user>/savedata_backups/auto_safepoint/<dir_name>/ so the game thread never stalls and a crash
+ * mid-backup never corrupts the previous safepoint. */
+typedef struct {
+    char host[700];
+    char meta[700];
+    char dir_name[36];
+    int force_all;
+    time_t stamp;
+} SafepointJob;
+
+static pthread_mutex_t safepoint_lock=PTHREAD_MUTEX_INITIALIZER;
+static int safepoint_in_flight;
+static int safepoint_session_done;
+static uint32_t safepoint_last_playtime;
+static time_t safepoint_last_time;
+
+static void copy_file_atomic(const char *src, const char *dst, int force) {
+    struct stat sst, dst_st;
+    if (stat(src,&sst)!=0 || !S_ISREG(sst.st_mode)) return;
+    if (!force && stat(dst,&dst_st)==0 && S_ISREG(dst_st.st_mode) &&
+        dst_st.st_size==sst.st_size && dst_st.st_mtime>=sst.st_mtime) {
+        return;
+    }
+    char tmp[1100];
+    snprintf(tmp,sizeof(tmp),"%s.bbtmp",dst);
+    FILE *in=fopen(src,"rb");
+    if (!in) return;
+    FILE *out=fopen(tmp,"wb");
+    if (!out) { fclose(in); return; }
+    unsigned char buf[65536];
+    int ok=1;
+    for (;;) {
+        size_t n=fread(buf,1,sizeof(buf),in);
+        if (n>0 && fwrite(buf,1,n,out)!=n) { ok=0; break; }
+        if (n<sizeof(buf)) { if (ferror(in)) ok=0; break; }
+    }
+    if (fflush(out)!=0) ok=0;
+    if (fclose(out)!=0) ok=0;
+    fclose(in);
+    if (!ok) { unlink(tmp); return; }
+#ifdef _WIN32
+    unlink(dst);
+#endif
+    if (rename(tmp,dst)!=0) unlink(tmp);
+}
+
+static void copy_dir_incremental(const char *src_dir, const char *dst_dir, int force) {
+    if (!src_dir || !*src_dir) return;
+    if (make_dirs(dst_dir)!=0) return;
+    DIR *d=opendir(src_dir);
+    if (!d) return;
+    for (struct dirent *e; (e=readdir(d));) {
+        if (e->d_name[0]=='.') continue;
+        size_t len=strlen(e->d_name);
+        if (len>6 && !strcmp(e->d_name+len-6,".bbtmp")) continue;
+        char sfile[1024], dfile[1024];
+        snprintf(sfile,sizeof(sfile),"%s/%s",src_dir,e->d_name);
+        snprintf(dfile,sizeof(dfile),"%s/%s",dst_dir,e->d_name);
+        copy_file_atomic(sfile,dfile,force);
+    }
+    closedir(d);
+}
+
+static void *safepoint_worker(void *arg) {
+    SafepointJob *job=(SafepointJob *)arg;
+    char root_dir[800], bdir[860], bmeta[880], meta_json[860];
+    snprintf(root_dir,sizeof(root_dir),"%s/savedata_backups/auto_safepoint",runtime_file_user_dir());
+    snprintf(bdir,sizeof(bdir),"%s/%s",root_dir,job->dir_name);
+    snprintf(bmeta,sizeof(bmeta),"%s/%s.sce_sys",root_dir,job->dir_name);
+    snprintf(meta_json,sizeof(meta_json),"%s/meta.json",root_dir);
+    copy_dir_incremental(job->host,bdir,job->force_all);
+    copy_dir_incremental(job->meta,bmeta,job->force_all);
+    struct tm tm_buf;
+#ifdef _WIN32
+    localtime_s(&tm_buf,&job->stamp);
+#else
+    localtime_r(&job->stamp,&tm_buf);
+#endif
+    char ts[64]="unknown";
+    strftime(ts,sizeof(ts),"%Y-%m-%d %H:%M:%S",&tm_buf);
+    char json[256];
+    int jlen=snprintf(json,sizeof(json),
+                      "{\n  \"name\": \"Engine Auto-Safepoint\",\n  \"backup_type\": \"safepoint\",\n  \"timestamp\": \"%s\"\n}\n",
+                      ts);
+    if (jlen>0 && (size_t)jlen<sizeof(json)) {
+        char jtmp[880];
+        snprintf(jtmp,sizeof(jtmp),"%s.bbtmp",meta_json);
+        FILE *fm=fopen(jtmp,"wb");
+        if (fm) {
+            int ok=fwrite(json,1,(size_t)jlen,fm)==(size_t)jlen && !fflush(fm);
+            ok=!fclose(fm) && ok;
+            if (ok) {
+#ifdef _WIN32
+                unlink(meta_json);
+#endif
+                if (rename(jtmp,meta_json)!=0) unlink(jtmp);
+            } else {
+                unlink(jtmp);
+            }
+        }
+    }
+    if (job->force_all || bb_env_on("BB_VERBOSE_RUNTIME")) {
+        printf("Runtime: auto safepoint backup updated in '%s'\n",bdir);
+    }
+    free(job);
+    pthread_mutex_lock(&safepoint_lock);
+    safepoint_in_flight=0;
+    pthread_mutex_unlock(&safepoint_lock);
+    return NULL;
+}
+
+static void maybe_schedule_safepoint(const char *host, const char *meta, const char *dir_name) {
+    if (!host || !*host || !dir_name || !*dir_name) return;
+    if (bb_env_off("BB_SAVE_AUTO_BACKUP")) return;
+    /* Only snapshot Bloodborne's main save container (userdata0010 present). */
+    char u10[760];
+    snprintf(u10,sizeof(u10),"%s/userdata0010",host);
+    struct stat st;
+    if (stat(u10,&st)!=0 || st.st_size<0x2000) return;
+    /* Sum character slot playtimes (stride 0x192 from 0x1080, playtime at +0x3C) to detect real
+     * progress without thrashing disk on rapid consecutive saves. */
+    uint32_t playtime=0;
+    FILE *f=fopen(u10,"rb");
+    if (f) {
+        for (int s=0;s<10;++s) {
+            uint32_t p=0;
+            if (fseek(f,0x1080+s*0x192+0x3C,SEEK_SET)==0 &&
+                fread(&p,sizeof(p),1,f)==1 && p>0 && p<10000000u) {
+                playtime+=p;
+            }
+        }
+        fclose(f);
+    }
+    const time_t now=time(NULL);
+    pthread_mutex_lock(&safepoint_lock);
+    if (safepoint_in_flight) { pthread_mutex_unlock(&safepoint_lock); return; }
+    if (safepoint_session_done &&
+        (now-safepoint_last_time)<180 &&
+        (!playtime || playtime<=safepoint_last_playtime+30u)) {
+        pthread_mutex_unlock(&safepoint_lock);
+        return;
+    }
+    SafepointJob *job=(SafepointJob *)calloc(1,sizeof(*job));
+    if (!job) { pthread_mutex_unlock(&safepoint_lock); return; }
+    snprintf(job->host,sizeof(job->host),"%s",host);
+    snprintf(job->meta,sizeof(job->meta),"%s",meta ? meta : "");
+    snprintf(job->dir_name,sizeof(job->dir_name),"%s",dir_name);
+    job->force_all=!safepoint_session_done;
+    job->stamp=now;
+    safepoint_in_flight=1;
+    safepoint_session_done=1;
+    safepoint_last_time=now;
+    if (playtime) safepoint_last_playtime=playtime;
+    pthread_mutex_unlock(&safepoint_lock);
+
+    pthread_attr_t attr;
+    pthread_t th;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th,&attr,safepoint_worker,job)!=0) {
+        free(job);
+        pthread_mutex_lock(&safepoint_lock);
+        safepoint_in_flight=0;
+        pthread_mutex_unlock(&safepoint_lock);
+    }
+    pthread_attr_destroy(&attr);
+}
+
 static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
+    char host_copy[700]="", meta_copy[700]="", dir_copy[36]="";
+    int was_writable=0;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    if (slot>=0) { runtime_file_unmount(point->data); slots[slot].used=0; }
+    if (slot>=0) {
+        was_writable=slots[slot].writable;
+        if (was_writable) {
+            snprintf(host_copy,sizeof(host_copy),"%s",slots[slot].host);
+            snprintf(meta_copy,sizeof(meta_copy),"%s",slots[slot].meta);
+            snprintf(dir_copy,sizeof(dir_copy),"%s",slots[slot].dir);
+        }
+        runtime_file_unmount(point->data);
+        slots[slot].used=0;
+        slots[slot].writable=0;
+    }
     pthread_mutex_unlock(&lock);
-    if (slot>=0) runtime_flight_record("SAVE_UMNT", point->data);
+    if (slot>=0) {
+        runtime_flight_record("SAVE_UMNT", point->data);
+        if (was_writable) maybe_schedule_safepoint(host_copy,meta_copy,dir_copy);
+    }
     return slot>=0 ? 0 : ERR_NOT_FOUND;
 }
 static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const void *buffer, uint64_t size) {

@@ -127,6 +127,21 @@ std::vector<const char*> Extensions(Frontend::WindowSystemType window_type,
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
                                   bool enable_crash_diagnostic) {
     LOG_INFO(Render_Vulkan, "Creating vulkan instance");
+    // Disable implicit layers known to break multi-GPU laptops and Steam launches before
+    // loading the Vulkan loader:
+    // - AMD Switchable Graphics layer hides discrete NVIDIA GPUs on Ryzen + RTX laptops.
+    // - Steam Fossilize pre-caching layer fails on custom pNext chains and crashes amdvlk64.dll.
+    const auto set_env_default = [](const char* name, const char* value) {
+        if (!std::getenv(name)) {
+#ifdef _WIN32
+            _putenv_s(name, value);
+#else
+            setenv(name, value, 0);
+#endif
+        }
+    };
+    set_env_default("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1");
+    set_env_default("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1");
 #ifdef _WIN32
     // Before the driver loads (it reads its profile then): NVIDIA cards kept low clocks.
     BbNvidiaProfile::Apply();

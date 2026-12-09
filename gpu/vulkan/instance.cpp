@@ -227,6 +227,10 @@ void Instance::CreateDevice() {
         ,
         vk::PhysicalDeviceFaultFeaturesEXT
 #endif
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+        ,
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR
+#endif
         >();
     features = query.get().features;
     const auto& vk11 = query.get<vk::PhysicalDeviceVulkan11Features>();
@@ -270,6 +274,18 @@ void Instance::CreateDevice() {
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
     ext.device_fault = query.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
                        enable(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+#endif
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    {
+        const char* ssr_vrs = std::getenv("BB_SSR_SHADING_RATE");
+        const bool vrs_disabled = ssr_vrs && std::string_view{ssr_vrs} == "1x1";
+        if (!vrs_disabled) {
+            ext.pipeline_shading_rate =
+                query.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+                    .pipelineFragmentShadingRate &&
+                enable(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        }
+    }
 #endif
     // The feedback loop layout only with its dynamic state.
     ext.feedback_loop = has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
@@ -521,6 +537,10 @@ void Instance::CreateDevice() {
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
     vk::PhysicalDeviceFaultFeaturesEXT device_fault_features{.deviceFault = true};
 #endif
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    vk::PhysicalDeviceFragmentShadingRateFeaturesKHR shading_rate_features{
+        .pipelineFragmentShadingRate = true};
+#endif
 
     vk::DeviceCreateInfo create_info{
         .queueCreateInfoCount = u32(queues.size()),
@@ -569,6 +589,9 @@ void Instance::CreateDevice() {
 #endif
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
     link_if(ext.device_fault, device_fault_features);
+#endif
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    link_if(ext.pipeline_shading_rate, shading_rate_features);
 #endif
 
     // DLSS (optional bridge library) needs its own device extensions on NVIDIA GPUs.
