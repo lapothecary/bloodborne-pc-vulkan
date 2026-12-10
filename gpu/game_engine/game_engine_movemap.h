@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// ============================================================================
+// Bloodborne Native CPU 1 Game Engine (C++20)
+// File: gpu/game_engine/game_engine_movemap.h
+//
+// Module 05 (`05_MoveMapAndWorldChr`):
+//   Stage 5 Batch 1 — 13 functions (3,646 B PS4 ASM):
+//     Havok hkCpuJobThreadPool lock-free atomic epoch barrier (9 functions, 1,550 B):
+//       0x0423810 (  98 B) HkCpuJobThreadPool_AddThread
+//       0x0423880 (  68 B) HkCpuJobThreadPool_RemoveThread
+//       0x04238d0 (  94 B) HkCpuJobThreadPool_ProcessWorkLoad
+//       0x0423930 (  94 B) HkCpuJobThreadPool_ProcessAllJobs
+//       0x04239a0 ( 110 B) HkCpuJobThreadPool_ProcessJobQueue
+//       0x0423a20 (  88 B) HkCpuJobThreadPool_WaitForCompletion
+//       0x04234b0 ( 261 B) HkCpuJobThreadPool_WorkerLoop
+//       0x0423610 ( 491 B) HkCpuJobThreadPool_Dtor
+//       0x0423b70 ( 246 B) HkCpuJobThreadPool_SetNumThreads
+//     hkbWorld + LuaEvent core dispatchers (4 functions, 1,824 B + 272 B):
+//       0x094c490 ( 518 B) HkbWorld_StepMultithreaded
+//       0x094be20 ( 299 B) HkbWorld_PreCharUpdate
+//       0x094d040 ( 744 B) HkbWorld_AddNextJobs
+//       0x0154a680 ( 263 B) LuaEvent_Update
+// ============================================================================
+#pragma once
+
+#include <cstdint>
+
+#include "common/types.h"
+
+namespace BbGameEngine {
+
+/// 1/64-frame sampled telemetry for `hkCpuJobThreadPool` + `hkbWorld` + `LuaEvent`.
+/// Zero static TLS (`+0 B PT_TLS`).
+struct Stage5XRaySnapshot {
+    // hkCpuJobThreadPool wave & barrier counters (across all Havok callers per frame)
+    std::uint64_t pool_waves = 0;
+    std::uint64_t pool_fast_waves = 0;
+    std::uint64_t pool_samples = 0;
+    std::uint64_t pool_dispatch_ns = 0;
+    std::uint64_t pool_wait_ns = 0;
+    std::uint64_t pool_worker_futex_wakes = 0;
+    std::uint64_t pool_main_futex_waits = 0;
+    std::uint32_t pool_workers = 0;
+
+    // hkbWorld::stepMultithreaded (0x094c490) 1/64-sampled breakdown
+    std::uint64_t hkb_samples = 0;
+    std::uint64_t hkb_pre_ns = 0;       // 0x094c6a0
+    std::uint64_t hkb_char_ns = 0;      // 0x094be20 loop
+    std::uint64_t hkb_add_ns = 0;       // 0x094d040 (wave 0..2 job push)
+    std::uint64_t hkb_post_ns = 0;      // 0x094d040 (final case 3 post-step)
+    std::uint64_t hkb_wave_disp_ns = 0; // vtbl[0x28] processAllJobs
+    std::uint64_t hkb_wave_main_ns = 0; // 0x0420880 main thread job processing
+    std::uint64_t hkb_wave_wait_ns = 0; // vtbl[0x40] waitForCompletion
+    std::uint64_t hkb_waves_tot = 0;
+    // hkbWorld Post (case 3 of 0x094d040) sub-phase breakdown
+    std::uint64_t hkb_post_ae30_ns = 0;
+    std::uint64_t hkb_post_cc20_ns = 0;
+    std::uint64_t hkb_post_b380_ns = 0;
+    std::uint64_t hkb_post_cdb0_ns = 0;
+    std::uint64_t hkb_post_lst_ns = 0;
+    // 0x009923e0 (inside 0x0094ae30) plugin probe + per-SceneModifier breakdown
+    std::uint64_t hkb_p992_cnt = 0;
+    std::uint64_t hkb_p992_ns = 0;
+    std::uint64_t hkb_p992_hot_vt = 0;
+    std::uint64_t hkb_sm_rag_ns = 0;
+    std::uint64_t hkb_sm_cc_l1_ns = 0;
+    std::uint64_t hkb_sm_cc_ph_ns = 0;
+    std::uint64_t hkb_sm_cc_l2_ns = 0;
+    std::uint64_t hkb_sm_foot_ns = 0;
+    std::uint64_t hkb_sm_hand_ns = 0;
+    std::uint64_t hkb_sm_dock_ns = 0;
+    std::uint64_t hkb_sm_cc_cnt = 0;
+    std::uint64_t hkb_sm_foot_cnt = 0;
+    std::uint64_t hkb_sm_cc_vt = 0;
+    std::uint64_t hkb_sm_phys_vt = 0;
+
+    // DLBinaryEvent (0x0207e780 / 0x0207e8f0) adaptive-spin telemetry
+    static constexpr std::size_t kMaxDlEvCallers = 4u;
+    struct DlEvCallerBucket {
+        std::uint64_t caller_vma = 0;
+        std::uint64_t waits = 0;
+        std::uint64_t ns = 0;
+    };
+    std::uint64_t dlev_main_waits = 0;
+    std::uint64_t dlev_main_fast = 0;
+    std::uint64_t dlev_main_spin = 0;
+    std::uint64_t dlev_main_cond = 0;
+    std::uint64_t dlev_main_ns = 0;
+    std::uint64_t dlev_wrk_spin = 0;
+    std::uint64_t dlev_wrk_cond = 0;
+    DlEvCallerBucket dlev_callers[kMaxDlEvCallers]{};
+
+    // DLTaskWorkerPool (0x02032200 / 0x02032370) Mode 2 cooperative main-thread drain
+    std::uint64_t dlpool_sync_flushes = 0;
+    std::uint64_t dlpool_q_sum = 0;
+    std::uint64_t dlpool_main_helped = 0;
+    std::uint64_t dlpool_wakes_sent = 0;
+
+    // LuaEvent (0x0154a680 -> 0x01312ff0) 1/64-sampled breakdown
+    std::uint64_t lua_samples = 0;
+    std::uint64_t lua_1312_ns = 0;      // 0x01312ff0
+    std::uint64_t lua_1339_ns = 0;      // 0x01339b50 inside 0x01312ff0
+    std::uint64_t lua_12f0_ns = 0;      // 0x012f0f90 inside 0x01312ff0
+    std::uint64_t lua_1322_ns = 0;      // 0x01322970 inside 0x01312ff0
+    std::uint64_t lua_13c6_ns = 0;      // 0x013c6360
+    std::uint64_t lua_free_ns = 0;      // deferred list free loop
+    std::uint64_t lua_13d3_ns = 0;      // 0x013d3030
+    std::uint64_t emevd_events = 0;     // 0x012ec380 calls per sampled frame
+    std::uint64_t emevd_groups = 0;     // cond groups evaluated per sampled frame
+    std::uint64_t emevd_hot_vt = 0;     // top cond-group vtable
+    std::uint64_t emevd_conds = 0;      // individual conditions evaluated per sampled frame
+    static constexpr std::size_t kMaxEmevdCondVts = 8u;
+    struct EmevdCondVtBucket {
+        std::uint64_t vt_vma = 0;
+        std::uint64_t count = 0;
+    };
+    std::uint64_t emevd_cond_hot_vt = 0; // hottest individual condition vtable
+    std::uint64_t eflag_hits = 0;       // EventFlagMan_GetFlag L1 block-cache hits
+    std::uint64_t eflag_total = 0;      // EventFlagMan_GetFlag total lookups on main thread
+    EmevdCondVtBucket emevd_cond_vts[kMaxEmevdCondVts]{};
+};
+
+/// Atomically reads & resets the Stage 5 X-Ray accumulators since the last snapshot.
+Stage5XRaySnapshot ConsumeStage5XRaySnapshot() noexcept;
+
+/// True when all 9 `hkCpuJobThreadPool` detours are active (bisection-safe guard so
+/// partial `BB_CPU1_EXP_MIN/MAX` ranges never mix fast-epoch and guest-semaphore sides).
+void SetHavokPoolFastSyncEligible(bool eligible) noexcept;
+
+extern "C" {
+
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_AddThread(void* pool) noexcept;
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_RemoveThread(void* pool) noexcept;
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_ProcessWorkLoad(void* pool, void* fn, void* arg) noexcept;
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_ProcessAllJobs(void* pool, void* queue, int job_type) noexcept;
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_ProcessJobQueue(void* pool, void* queue, int job_type) noexcept;
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_WaitForCompletion(void* pool) noexcept;
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_WorkerLoop(void* pool, int worker_idx, void* thread_mem) noexcept;
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_Dtor(void* pool) noexcept;
+void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_SetNumThreads(void* pool, int target_threads) noexcept;
+
+void PS4_SYSV_ABI GameEngine_HkbWorld_StepMultithreaded(void* world, void* job_queue, void* thread_pool,
+                                        float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbWorld_PreCharUpdate(void* char_info, void* character, void* world,
+                                    float dt) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_HkbWorld_AddNextJobs(void* world, void* job_queue) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbWorld_PostPlugins(void* world, void* char_infos, void* poses,
+                                  std::int32_t count, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbWorld_StepPluginList(void* char_map, void** items, std::int32_t count,
+                                     float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbSceneMod_Ragdoll(void* mod, void* char_map, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbSceneMod_CharCtrl(void* mod, void* char_map, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbSceneMod_FootIk(void* mod, void* char_map, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbSceneMod_HandIk(void* mod, void* char_map, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbSceneMod_HandIkFixup(void* mod, void* char_map, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkbSceneMod_Docking(void* mod, void* char_map, float dt) noexcept;
+std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Set(void* ev, std::uint8_t value) noexcept;
+std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Wait(void* ev, std::uint32_t timeout_ms) noexcept;
+void PS4_SYSV_ABI GameEngine_DLTaskWorkerPool_FlushAndWake(void* pool) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_DLTaskWorkerPool_PopAndExecuteOneTask(void* pool) noexcept;
+void PS4_SYSV_ABI GameEngine_LuaEvent_Update(float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_LuaEvent_Sub1312ff0(void* obj, void* step_arg) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdEvent_UpdateThunk(void* ev, void* step_arg) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdEvent_EvalCondGroups(void* cond_mgr, void* step_arg, void* ev) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdCondGroup_Eval(void* grp, void* step_arg, void* ev) noexcept;
+void* PS4_SYSV_ABI GameEngine_HkHardwareInfo_Create() noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdCond_EventFlag_Eval(void* cond, void* step_arg, void* ev) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_EventFlagMan_GetFlag(void* self_unused, std::int32_t flag_id) noexcept;
+
+} // extern "C"
+
+} // namespace BbGameEngine

@@ -43,6 +43,11 @@ extern "C" void runtime_wait_report(double frames);
 #include "sdl_window.h"
 #include "cloth_exp/cloth_exp_registry.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
+#include "game_engine/game_engine_gfx_loc.h"
+#include "game_engine/game_engine_havok.h"
+#include "game_engine/game_engine_menu.h"
+#include "game_engine/game_engine_movemap.h"
+#include "game_engine/game_engine_registry.h"
 
 namespace Vulkan {
 void StartSfxFireDump(u32 duration_ms = 5000u) noexcept;
@@ -6478,7 +6483,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         prev_tn[t] = cn;
                         if (dc > 0 && cyc_per_ms > 0.0) {
                             const double ms = (double(dc) / cyc_per_ms) / double(log_df);
-                            if (ms >= 0.02) {
+                            if (ms >= 0.005) {
                                 trows[tn++] = {t, ms, double(dn) / double(log_df)};
                             }
                         }
@@ -6487,7 +6492,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         std::sort(trows.begin(), trows.begin() + tn,
                                   [](const TfRow& a, const TfRow& b) { return a.ms > b.ms; });
                         log_out += "TaskFnXRay/f:";
-                        const std::size_t show = std::min<std::size_t>(tn, 10);
+                        const std::size_t show = std::min<std::size_t>(tn, 24);
                         for (std::size_t k = 0; k < show; ++k) {
                             const auto ti = trows[k].idx;
                             const auto gs = BbSections::main_xray.task_group_slot[ti];
@@ -6498,10 +6503,55 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                                      std::memory_order_acquire))
                                     ? BbSections::main_xray.names[static_cast<std::size_t>(gs)]
                                     : "?";
-                            AppendLogFmt(log_out, "%s %s@0x%llx %.2f (%.0f/f)", k ? " |" : "", gnm,
+                            AppendLogFmt(log_out, "%s %s@0x%llx %.3f (%.0f/f)", k ? " |" : "", gnm,
                                          static_cast<unsigned long long>(
                                              BbSections::main_xray.task_fn_off[ti]),
                                          trows[k].ms, trows[k].calls);
+                        }
+                        log_out += '\n';
+                    }
+                    // Per-TaskGroup ThreadSync (wall - cpu sleep) attribution on T0 (BB_MAIN_XRAY=1 only).
+                    static std::array<std::uint64_t, BbSections::MainXRay::MaxGroups> prev_sync_ns{};
+                    struct SwRow {
+                        std::size_t idx;
+                        double ms;
+                    };
+                    std::array<SwRow, BbSections::MainXRay::MaxGroups> swrows{};
+                    std::size_t swn = 0;
+                    double sw_tot = 0.0;
+                    const std::size_t gcnt = std::min<std::size_t>(
+                        BbSections::main_xray.group_count.load(std::memory_order_acquire),
+                        BbSections::MainXRay::MaxGroups);
+                    for (std::size_t g = 0; g < gcnt; ++g) {
+                        const std::uint64_t c =
+                            BbSections::main_xray.sync_wait_ns_t0[g].load(std::memory_order_relaxed);
+                        const std::uint64_t d =
+                            (mx_seeded && c >= prev_sync_ns[g]) ? (c - prev_sync_ns[g]) : 0ULL;
+                        prev_sync_ns[g] = c;
+                        if (d > 0) {
+                            const double ms = (double(d) * 1e-6) / double(log_df);
+                            sw_tot += ms;
+                            if (ms >= 0.002) {
+                                swrows[swn++] = {g, ms};
+                            }
+                        }
+                    }
+                    if (mx_seeded && (sw_tot >= 0.002 || h.main_sync_wait_ms >= 0.005f)) {
+                        std::sort(swrows.begin(), swrows.begin() + swn,
+                                  [](const SwRow& a, const SwRow& b) { return a.ms > b.ms; });
+                        const double outside_ms =
+                            std::max(0.0, double(h.main_sync_wait_ms) - sw_tot);
+                        AppendLogFmt(log_out,
+                                     "SyncWaitXRay/f [T0] (in_groups=%.3f ms, outside=%.3f ms, total=%.3f ms):",
+                                     sw_tot, outside_ms, double(h.main_sync_wait_ms));
+                        const std::size_t show_sw = std::min<std::size_t>(swn, 12);
+                        for (std::size_t k = 0; k < show_sw; ++k) {
+                            const auto gi = swrows[k].idx;
+                            const char* gnm =
+                                BbSections::main_xray.name_ready[gi].load(std::memory_order_acquire)
+                                    ? BbSections::main_xray.names[gi]
+                                    : "?";
+                            AppendLogFmt(log_out, "%s %s %.3f", k ? " |" : "", gnm, swrows[k].ms);
                         }
                         log_out += '\n';
                     }
@@ -6632,9 +6682,9 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 }
                 } // if (deep_enabled)
                 {
-                    static std::array<std::uint64_t, 6> prev_gp{};
-                    std::array<std::uint64_t, 6> dgp{};
-                    for (std::size_t i = 0; i < 6; ++i) {
+                    static std::array<std::uint64_t, 10> prev_gp{};
+                    std::array<std::uint64_t, 10> dgp{};
+                    for (std::size_t i = 0; i < 10; ++i) {
                         const std::uint64_t cur =
                             BbSections::main_xray.gxpool_stats[i].load(std::memory_order_relaxed);
                         dgp[i] = (mx_seeded && cur >= prev_gp[i]) ? (cur - prev_gp[i]) : 0ULL;
@@ -6647,10 +6697,13 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         AppendLogFmt(
                             log_out,
                             "GxPoolXRay/f (workers=%u, flushes=%.1f/f, wakes=%.1f/f): "
-                            "MainWork %.2f | MainSpin %.2f | WakeSem %.2f | WaitIdle %.2f\n",
+                            "MainWork %.2f | MainSpin %.2f (294=%.2f oth=%.2f last=c0:%.1f/c1:%.1f) | "
+                            "WakeSem %.2f | WaitIdle %.2f\n",
                             BbSections::main_xray.gxpool_workers.load(std::memory_order_relaxed),
                             double(dgp[4]) / double(log_df), double(dgp[5]) / double(log_df),
-                            to_ms(dgp[0]), to_ms(dgp[1]), to_ms(dgp[2]), to_ms(dgp[3]));
+                            to_ms(dgp[0]), to_ms(dgp[1]), to_ms(dgp[6]), to_ms(dgp[7]),
+                            double(dgp[8]) / double(log_df), double(dgp[9]) / double(log_df),
+                            to_ms(dgp[2]), to_ms(dgp[3]));
                     }
                     static std::array<std::uint64_t, BbSections::MainXRay::MaxParTasks> prev_ptot{};
                     static std::array<std::uint64_t, BbSections::MainXRay::MaxParTasks> prev_pt0{};
@@ -6729,10 +6782,244 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         AppendLogFmt(
                             log_out,
                             "AdhocOpt/f [%s, w=%u+%u]: CullAVX2=%.0f | SkinAVX2=%.0fb (IdSkip=%.0fb) | "
-                            "DequeFast=%.0f | RBLinear=%.0f | Tlsf294=%.0f\n",
+                            "DequeFast=%.0f | ExtraW=%.1f | RBLinear=%.0f | Tlsf294=%.0f\n",
                             cur_ao[0] ? "ON" : "OFF", act_w, ext_w,
                             double(dao[1]) * inv_f, double(dao[2]) * inv_f, double(dao[3]) * inv_f,
-                            double(dao[4]) * inv_f, double(dao[6]) * inv_f, double(dao[8]) * inv_f);
+                            double(dao[4]) * inv_f, double(dao[5]) * inv_f,
+                            double(dao[6]) * inv_f, double(dao[8]) * inv_f);
+                    }
+                }
+                if (BbSections::main_xray.deep_enabled.load(std::memory_order_relaxed) &&
+                    BbGameEngine::Enabled()) {
+                    const BbGameEngine::Stage2XRaySnapshot s2 = BbGameEngine::ConsumeStage2XRaySnapshot();
+                    if (s2.loc_samples > 0) {
+                        const double inv_l = 1.0 / double(s2.loc_samples);
+                        AppendLogFmt(
+                            log_out,
+                            "Stage2LocXRay/f (n=%llu): Q1=%.3f ms (%.0f/f bones=%.0f/%.0f "
+                            "eb0p=0x%llx rag[p=0x%llx ext=%.3f sync=%.3f]) | "
+                            "Q2=%.3f ms (%.0f/f) | Vtbls:",
+                            static_cast<unsigned long long>(s2.loc_samples),
+                            double(s2.loc_q1_ns) * 1e-6 * inv_l,
+                            double(s2.loc_q1_items) * inv_l,
+                            double(s2.loc_bones_dirty) * inv_l,
+                            double(s2.loc_bones_tot) * inv_l,
+                            static_cast<unsigned long long>(s2.loc_eb0_parent_vtbl),
+                            static_cast<unsigned long long>(s2.loc_rag_parent_vtbl),
+                            double(s2.loc_rag_ext_ns) * 1e-6 * inv_l,
+                            double(s2.loc_rag_sync_ns) * 1e-6 * inv_l,
+                            double(s2.loc_q2_ns) * 1e-6 * inv_l,
+                            double(s2.loc_q2_items) * inv_l);
+                        std::array<BbGameEngine::Stage2LocVtblBucket,
+                                   BbGameEngine::Stage2XRaySnapshot::kMaxLocVtbls>
+                            vts{};
+                        for (std::size_t i = 0; i < vts.size(); ++i) vts[i] = s2.loc_q1_vtbls[i];
+                        std::sort(vts.begin(), vts.end(), [](const auto& a, const auto& b) {
+                            return a.ns > b.ns;
+                        });
+                        for (std::size_t i = 0; i < vts.size() && vts[i].items > 0; ++i) {
+                            AppendLogFmt(log_out, "%s 0x%llx=%.3f(%.0f)", i ? " |" : "",
+                                         static_cast<unsigned long long>(vts[i].vtable),
+                                         double(vts[i].ns) * 1e-6 * inv_l,
+                                         double(vts[i].items) * inv_l);
+                        }
+                        log_out += '\n';
+                    }
+                    if (s2.gfx_samples > 0) {
+                        const double inv_g = 1.0 / double(s2.gfx_samples);
+                        const auto ms_g = [inv_g](std::uint64_t ns) {
+                            return double(ns) * 1e-6 * inv_g;
+                        };
+                        AppendLogFmt(
+                            log_out,
+                            "Stage2GfxXRay/f (n=%llu): Timer=%.3f | GParam=%.3f | Env10=%.3f | "
+                            "L22e0=%.3f(%.0f) | Le92a=%.3f(%.0f) | S222d=%.3f | Le720=%.3f(%.0f) | "
+                            "S226a=%.3f | DefQ=%.3f(sk=%.0f) | S1062=%.3f | S231c=%.3f | "
+                            "L1da2=%.3f(%.0f) | M2Lst=%.3f(%.0f) | M2_1f6e=%.3f | M2_vt40=%.3f(vt=0x%llx)\n",
+                            static_cast<unsigned long long>(s2.gfx_samples),
+                            ms_g(s2.gfx_timer_ns), ms_g(s2.gfx_gparam_ns), ms_g(s2.gfx_env10_ns),
+                            ms_g(s2.gfx_l22e0_ns), double(s2.gfx_l22e0_cnt) * inv_g,
+                            ms_g(s2.gfx_le92a_ns), double(s2.gfx_le92a_cnt) * inv_g,
+                            ms_g(s2.gfx_s222d_ns),
+                            ms_g(s2.gfx_le720_ns), double(s2.gfx_le720_cnt) * inv_g,
+                            ms_g(s2.gfx_s226a_ns),
+                            ms_g(s2.gfx_defq_ns), double(s2.gfx_defq_skips) * inv_g,
+                            ms_g(s2.gfx_sub1062_ns), ms_g(s2.gfx_sub231c_ns),
+                            ms_g(s2.gfx_list1da2_ns), double(s2.gfx_list1da2_cnt) * inv_g,
+                            ms_g(s2.gfx_m2_list_ns), double(s2.gfx_m2_list_cnt) * inv_g,
+                            ms_g(s2.gfx_m2_1f6e_ns), ms_g(s2.gfx_m2_vt40_ns),
+                            static_cast<unsigned long long>(s2.gfx_m2_vt40_vtable));
+                    }
+                    const BbGameEngine::Stage4ClothXRaySnapshot s4 =
+                        BbGameEngine::ConsumeStage4ClothXRaySnapshot();
+                    if (s4.samples > 0 || s4.hw_samples > 0) {
+                        const double inv_c = s4.samples > 0 ? (1.0 / double(s4.samples)) : 0.0;
+                        const double inv_hw = s4.hw_samples > 0 ? (1.0 / double(s4.hw_samples)) : 0.0;
+                        AppendLogFmt(
+                            log_out,
+                            "Stage4ClothXRay/f (n=%llu, ST=%llu MT=%llu): PreCM=%.3f | PostCM=%.3f | "
+                            "FinWait=%.3f || HwPre(n=%llu): s17fd=%.3f s1806=%.3f disp=%.3f "
+                            "s1e42=%.3f b5a2=%.3f b5b1=%.3f ms\n",
+                            static_cast<unsigned long long>(s4.samples),
+                            static_cast<unsigned long long>(s4.st_frames),
+                            static_cast<unsigned long long>(s4.mt_frames),
+                            double(s4.pre_ns) * 1e-6 * inv_c,
+                            double(s4.post_ns) * 1e-6 * inv_c,
+                            double(s4.wait_ns) * 1e-6 * inv_c,
+                            static_cast<unsigned long long>(s4.hw_samples),
+                            double(s4.hw_17fd_ns) * 1e-6 * inv_hw,
+                            double(s4.hw_1806_ns) * 1e-6 * inv_hw,
+                            double(s4.hw_disp_ns) * 1e-6 * inv_hw,
+                            double(s4.hw_1e42_ns) * 1e-6 * inv_hw,
+                            double(s4.hw_b5a2_ns) * 1e-6 * inv_hw,
+                            double(s4.hw_b5b1_ns) * 1e-6 * inv_hw);
+                    }
+                    const BbGameEngine::Stage5XRaySnapshot s5 =
+                        BbGameEngine::ConsumeStage5XRaySnapshot();
+                    if (s5.pool_waves > 0 && log_df > 0) {
+                        const double inv_f = 1.0 / double(log_df);
+                        const double inv_ps =
+                            s5.pool_samples > 0 ? (1.0 / double(s5.pool_samples)) : 0.0;
+                        const double waves_per_f = double(s5.pool_waves) * inv_f;
+                        AppendLogFmt(
+                            log_out,
+                            "Stage5HavokPoolXRay/f (w=%u, waves=%.1f/f, fast=%llu/%llu): "
+                            "Disp=%.3f | Wait=%.3f ms (wFutex=%.2f/f mFutex=%.2f/f)\n",
+                            s5.pool_workers, waves_per_f,
+                            static_cast<unsigned long long>(s5.pool_fast_waves),
+                            static_cast<unsigned long long>(s5.pool_waves),
+                            double(s5.pool_dispatch_ns) * 1e-6 * inv_ps * waves_per_f,
+                            double(s5.pool_wait_ns) * 1e-6 * inv_ps * waves_per_f,
+                            double(s5.pool_worker_futex_wakes) * inv_f,
+                            double(s5.pool_main_futex_waits) * inv_f);
+                    }
+                    if (s5.hkb_samples > 0 || s5.lua_samples > 0) {
+                        const double inv_h =
+                            s5.hkb_samples > 0 ? (1.0 / double(s5.hkb_samples)) : 0.0;
+                        const double inv_u =
+                            s5.lua_samples > 0 ? (1.0 / double(s5.lua_samples)) : 0.0;
+                        AppendLogFmt(
+                            log_out,
+                            "Stage5MoveMapXRay/f (hkb=%llu w=%.1f): Pre=%.3f | Chr=%.3f | "
+                            "Add=%.3f | Disp=%.3f | Main=%.3f | Wait=%.3f | Post=%.3f "
+                            "[ae30=%.3f(p992=%.3f n=%.0f vt=0x%llx) cc20=%.3f b380=%.3f "
+                            "cdb0=%.3f lst=%.3f] || Lua(n=%llu): s1312=%.3f [1339=%.3f "
+                            "12f0=%.3f(ev=%.0f grp=%.0f c=%.0f ef=%.0f/%.0f",
+                            static_cast<unsigned long long>(s5.hkb_samples),
+                            double(s5.hkb_waves_tot) * inv_h,
+                            double(s5.hkb_pre_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_char_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_add_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_wave_disp_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_wave_main_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_wave_wait_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_post_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_post_ae30_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_p992_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_p992_cnt) * inv_h,
+                            static_cast<unsigned long long>(s5.hkb_p992_hot_vt),
+                            double(s5.hkb_post_cc20_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_post_b380_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_post_cdb0_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_post_lst_ns) * 1e-6 * inv_h,
+                            static_cast<unsigned long long>(s5.lua_samples),
+                            double(s5.lua_1312_ns) * 1e-6 * inv_u,
+                            double(s5.lua_1339_ns) * 1e-6 * inv_u,
+                            double(s5.lua_12f0_ns) * 1e-6 * inv_u,
+                            double(s5.emevd_events) * inv_u,
+                            double(s5.emevd_groups) * inv_u,
+                            double(s5.emevd_conds) * inv_u,
+                            double(s5.eflag_hits) * inv_u,
+                            double(s5.eflag_total) * inv_u);
+                        std::array<BbGameEngine::Stage5XRaySnapshot::EmevdCondVtBucket,
+                                   BbGameEngine::Stage5XRaySnapshot::kMaxEmevdCondVts>
+                            ec_vts{};
+                        for (std::size_t i = 0; i < ec_vts.size(); ++i) {
+                            ec_vts[i] = s5.emevd_cond_vts[i];
+                        }
+                        std::sort(ec_vts.begin(), ec_vts.end(),
+                                  [](const auto& a, const auto& b) { return a.count > b.count; });
+                        if (ec_vts[0].count > 0) {
+                            log_out += " cvt=[";
+                            for (std::size_t i = 0; i < 4u && i < ec_vts.size() && ec_vts[i].count > 0; ++i) {
+                                AppendLogFmt(log_out, "%s0x%llx=%.0f", i ? " " : "",
+                                             static_cast<unsigned long long>(ec_vts[i].vt_vma),
+                                             double(ec_vts[i].count) * inv_u);
+                            }
+                            log_out += "]";
+                        } else {
+                            AppendLogFmt(log_out, " cvt=0x%llx",
+                                         static_cast<unsigned long long>(s5.emevd_cond_hot_vt));
+                        }
+                        AppendLogFmt(log_out, ") 1322=%.3f] | s13c6=%.3f\n",
+                                     double(s5.lua_1322_ns) * 1e-6 * inv_u,
+                                     double(s5.lua_13c6_ns) * 1e-6 * inv_u);
+                        const double inv_f_dl = log_df > 0 ? (1.0 / double(log_df)) : 0.0;
+                        std::array<BbGameEngine::Stage5XRaySnapshot::DlEvCallerBucket,
+                                   BbGameEngine::Stage5XRaySnapshot::kMaxDlEvCallers>
+                            dl_callers{};
+                        for (std::size_t i = 0; i < dl_callers.size(); ++i) {
+                            dl_callers[i] = s5.dlev_callers[i];
+                        }
+                        std::sort(dl_callers.begin(), dl_callers.end(),
+                                  [](const auto& a, const auto& b) { return a.ns > b.ns; });
+                        AppendLogFmt(
+                            log_out,
+                            "Stage5SmXRay/f: CC=%.3f[L1=%.3f Ph=%.3f L2=%.3f n=%.0f cc=0x%llx ph=0x%llx] | "
+                            "Rag=%.3f | Foot=%.3f(n=%.0f) | Hand=%.3f | Dock=%.3f || "
+                            "DlEv/f: mW=%.1f(fast=%.1f spin=%.1f cond=%.1f %.3f ms) wSpin=%.1f wCond=%.1f",
+                            double(s5.hkb_sm_cc_l1_ns + s5.hkb_sm_cc_ph_ns + s5.hkb_sm_cc_l2_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_sm_cc_l1_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_sm_cc_ph_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_sm_cc_l2_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_sm_cc_cnt) * inv_h,
+                            static_cast<unsigned long long>(s5.hkb_sm_cc_vt),
+                            static_cast<unsigned long long>(s5.hkb_sm_phys_vt),
+                            double(s5.hkb_sm_rag_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_sm_foot_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_sm_foot_cnt) * inv_h,
+                            double(s5.hkb_sm_hand_ns) * 1e-6 * inv_h,
+                            double(s5.hkb_sm_dock_ns) * 1e-6 * inv_h,
+                            double(s5.dlev_main_waits) * inv_f_dl,
+                            double(s5.dlev_main_fast) * inv_f_dl,
+                            double(s5.dlev_main_spin) * inv_f_dl,
+                            double(s5.dlev_main_cond) * inv_f_dl,
+                            double(s5.dlev_main_ns) * 1e-6 * inv_f_dl,
+                            double(s5.dlev_wrk_spin) * inv_f_dl,
+                            double(s5.dlev_wrk_cond) * inv_f_dl);
+                        for (std::size_t i = 0; i < dl_callers.size() && dl_callers[i].waits > 0; ++i) {
+                            AppendLogFmt(log_out, " [0x%llx=%.3f(%.1f)]",
+                                         static_cast<unsigned long long>(dl_callers[i].caller_vma),
+                                         double(dl_callers[i].ns) * 1e-6 * inv_f_dl,
+                                         double(dl_callers[i].waits) * inv_f_dl);
+                        }
+                        if (s5.dlpool_sync_flushes > 0) {
+                            AppendLogFmt(log_out, " | DlPool(fl=%.1f q=%.1f help=%.1f wk=%.1f)",
+                                         double(s5.dlpool_sync_flushes) * inv_f_dl,
+                                         double(s5.dlpool_q_sum) * inv_f_dl,
+                                         double(s5.dlpool_main_helped) * inv_f_dl,
+                                         double(s5.dlpool_wakes_sent) * inv_f_dl);
+                        }
+                        log_out += '\n';
+                    }
+                    const auto s3 = BbGameEngine::ConsumeStage3MenuXRaySnapshot();
+                    if (s3.samples > 0) {
+                        const double inv_m = 1.0 / double(s3.samples);
+                        AppendLogFmt(
+                            log_out,
+                            "Stage3MenuXRay/f (n=%llu): osk=%.3f | ctrl1baf=%.3f | act1cd9=%.3f | act16d8=%.3f | flt16dc=%.3f | misc=%.3f | sf1f62=%.3f[mtx=%.3f sync=%.3f push=%.3f mv=%.1f]\n",
+                            static_cast<unsigned long long>(s3.samples),
+                            double(s3.s2016_ns) * 1e-6 * inv_m,
+                            double(s3.s1baf_ns) * 1e-6 * inv_m,
+                            double(s3.s1cd9_ns) * 1e-6 * inv_m,
+                            double(s3.s16d8_ns) * 1e-6 * inv_m,
+                            double(s3.s16dc_ns) * 1e-6 * inv_m,
+                            double(s3.misc_ns) * 1e-6 * inv_m,
+                            double(s3.s1f62_ns) * 1e-6 * inv_m,
+                            double(s3.sf_mtx_ns) * 1e-6 * inv_m,
+                            double(s3.sf_sync_ns) * 1e-6 * inv_m,
+                            double(s3.sf_push_ns) * 1e-6 * inv_m,
+                            double(s3.sf_movies) * inv_m);
                     }
                 }
                 mx_seeded = true;

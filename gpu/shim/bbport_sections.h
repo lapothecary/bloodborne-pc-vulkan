@@ -212,6 +212,7 @@ struct MainXRay {
     static constexpr std::size_t NameCap = 40;
     alignas(64) std::array<std::atomic<std::uint64_t>, MaxGroups> cycles_t0{};
     alignas(64) std::array<std::atomic<std::uint64_t>, MaxGroups> cycles_wk{};
+    alignas(64) std::array<std::atomic<std::uint64_t>, MaxGroups> sync_wait_ns_t0{};
     std::array<std::atomic<std::uint8_t>, MaxGroups> name_ready{};
     char names[MaxGroups][NameCap]{};
     std::atomic<std::uint32_t> group_count{0};
@@ -255,8 +256,9 @@ struct MainXRay {
     std::atomic<std::uint32_t> pass_last_items{0};
 
     // GXWorkerTaskPool (`dantelion_gx/04_SceneRenderer/GXRenderThreadAndWorkerTaskPool.cpp`) X-Ray:
-    // 0: main_work, 1: main_spin, 2: wake_sem, 3: wait_idle, 4: flush_calls, 5: wake_calls
-    alignas(64) std::array<std::atomic<std::uint64_t>, 6> gxpool_stats{};
+    // 0: main_work, 1: main_spin, 2: wake_sem, 3: wait_idle, 4: flush_calls, 5: wake_calls,
+    // 6: main_spin_294, 7: main_spin_oth, 8: last_worker_c0, 9: last_worker_c1
+    alignas(64) std::array<std::atomic<std::uint64_t>, 10> gxpool_stats{};
     std::atomic<std::uint32_t> gxpool_workers{0};
     static constexpr std::size_t MaxParTasks = 64;
     alignas(64) std::array<std::atomic<std::uint64_t>, MaxParTasks> par_tot_cycles{};

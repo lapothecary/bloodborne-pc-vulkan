@@ -19,6 +19,7 @@
 extern "C" {
 uint8_t* sub_2ba2b10();
 void sub_20b55b0(const char* file, uint32_t line, const char* fmt, ...);
+__attribute__((visibility("hidden"))) bool GX_SYSV_ABI gx_worker_pool_submit_fast_c0(void* pool, void* task) noexcept;
 void (*g_bb_sub_2293060_record)(uint64_t fn_va, uint64_t cycles, uint32_t kind, uint32_t count) noexcept = nullptr;
 }
 
@@ -1465,8 +1466,10 @@ void sub_2295500(void* pSelf, void* pContext) {
                 *reinterpret_cast<uint32_t*>(pJob + 0x1c) = csmCascadeIdx;
             }
             uint8_t* pGlobal6c8 = *reinterpret_cast<uint8_t**>(GX_VMA(0x55406c8ULL));
-            uint8_t* pQueueOwner = *reinterpret_cast<uint8_t**>(pGlobal6c8 + 0x278);
-            sub_e47ab0(pQueueOwner + 0x18, pJob);
+            if (!gx_worker_pool_submit_fast_c0(pGlobal6c8 + 0x278, pJob)) {
+                uint8_t* pQueueOwner = *reinterpret_cast<uint8_t**>(pGlobal6c8 + 0x278);
+                sub_e47ab0(pQueueOwner + 0x18, pJob);
+            }
             if (pGlobal6c8[0x2e0] != 0) {
                 *reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c31ULL)) = 1;
             }

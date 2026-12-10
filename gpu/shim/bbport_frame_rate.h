@@ -47,6 +47,9 @@ std::uint64_t PacerEpoch() noexcept;
 bool PresentPacingEnabled() noexcept;
 /// Latest simulation frame delta in 30 FPS units (`dt * 30.0f`: 1.0 at 30 FPS, ~0.176 at 170 FPS).
 float CurrentFramesPer30() noexcept;
+/// Exact live frame delta time in seconds (`Live::dt`, used by `LIVE(dt)` redirects such as
+/// `0x1f77d4a`; returns `1/30 s` when frame-rate unlock is inactive).
+float LiveDt() noexcept;
 /// Monotonic simulation frame sequence counter (increments once per FrameStep).
 std::uint64_t FrameSeq() noexcept;
 /// Synchronizes cloth world timing & 30 Hz smooth wind seeds when `ClothExp_FD4HavokCloth_step` runs.
@@ -54,4 +57,7 @@ void NotifyClothWorldStep(float dt) noexcept;
 /// Queries current 30 Hz smooth wind seeds, cubic blend `[0..1]`, and `cloth_frames` for `ClothExp`.
 void GetClothWindSmoothParams(std::uint32_t& out_seed0, std::uint32_t& out_seed1,
                               float& out_smooth, float& out_frames) noexcept;
+/// Non-mutating peek: true if the upcoming `OnClothWorldStep(dt)` call will execute a
+/// Fixed-30 interpolated frame (zero Havok Cloth physics simulation, rigid interpolation only).
+bool WillClothFixed30InterpolateNext(float dt) noexcept;
 } // namespace BbFrameRate

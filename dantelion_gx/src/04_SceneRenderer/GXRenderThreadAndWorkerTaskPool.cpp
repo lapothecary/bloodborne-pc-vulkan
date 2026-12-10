@@ -30,6 +30,10 @@ void (*g_bb_gxpool_partask)(uint64_t fn_va, uint64_t cycles, uint32_t worker_id,
 
 __attribute__((visibility("hidden"))) GxAdhocOptCounters g_gx_adhoc_opt_counters{};
 
+__attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_auto_extra_workers(uint32_t n) noexcept {
+    g_gx_adhoc_opt_counters.auto_extra_workers.store((n > 6u) ? 6u : n, std::memory_order_relaxed);
+}
+
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_snapshot(uint64_t* out9) noexcept {
     if (!out9) {
         return;
@@ -135,17 +139,25 @@ struct GxPoolFastWake {
         const auto* shutdown_flag = reinterpret_cast<const volatile uint8_t*>(
             static_cast<const uint8_t*>(pool) + 0x30);
         uint32_t woken = 0;
-        // Pass 1: wake workers in [1..limit) that are currently parked/idle (acked_gen == wake_gen).
+        uint32_t futex_mask = 0u;
+        // Pass 1A: publish all `wake_gen` stores FIRST so spinning CCD-0 workers start
+        // executing in ~15 ns before any kernel FUTEX_WAKE syscall is issued for sleeping slots.
         for (uint32_t w = 1u; w < limit && (force_all || woken < wake_cnt); ++w) {
             auto& s = slots[w];
             const uint32_t wg = s.wake_gen.load(std::memory_order_acquire);
             if (force_all || s.acked_gen.load(std::memory_order_acquire) == wg) {
                 s.wake_gen.store(wg + 1u, std::memory_order_seq_cst);
                 if (s.sleeping.load(std::memory_order_seq_cst) != 0u) {
-                    __gx_sysv_notify_one_u32(&s.wake_gen);
+                    futex_mask |= (1u << w);
                 }
                 ++woken;
             }
+        }
+        // Pass 1B: wake any slots that were parked in kernel futex / WaitOnAddress.
+        while (futex_mask != 0u) {
+            const uint32_t w = static_cast<uint32_t>(__builtin_ctz(futex_mask));
+            futex_mask &= (futex_mask - 1u);
+            __gx_sysv_notify_one_u32(&slots[w].wake_gen);
         }
         // Pass 2 (defensive): if a worker incremented `idle_counter` slightly out of order, wait
         // briefly for an idle slot until `woken == wake_cnt` (abort cleanly on pool shutdown).
@@ -154,16 +166,22 @@ struct GxPoolFastWake {
             if (*shutdown_flag != 0) {
                 break;
             }
+            uint32_t p2_mask = 0u;
             for (uint32_t w = 1u; w < limit && woken < wake_cnt; ++w) {
                 auto& s = slots[w];
                 const uint32_t wg = s.wake_gen.load(std::memory_order_acquire);
                 if (s.acked_gen.load(std::memory_order_acquire) == wg) {
                     s.wake_gen.store(wg + 1u, std::memory_order_seq_cst);
                     if (s.sleeping.load(std::memory_order_seq_cst) != 0u) {
-                        __gx_sysv_notify_one_u32(&s.wake_gen);
+                        p2_mask |= (1u << w);
                     }
                     ++woken;
                 }
+            }
+            while (p2_mask != 0u) {
+                const uint32_t w = static_cast<uint32_t>(__builtin_ctz(p2_mask));
+                p2_mask &= (p2_mask - 1u);
+                __gx_sysv_notify_one_u32(&slots[w].wake_gen);
             }
             if (woken < wake_cnt) {
                 if (++spins > 2000000u) {
@@ -190,9 +208,12 @@ struct GxPoolFastWake {
         }
         auto& s = slots[worker_id];
         const uint32_t my_gen = s.local_gen;
-        // Fast path: spin ~60 us (3072 pauses) to bridge intra-frame parallel dispatches
-        // (skinning / frustum cull / draw prep) with ~15 ns wakeup latency and zero futex syscalls.
-        for (int sp = 0; sp < 3072; ++sp) {
+        // Fast path: CCD-0 workers (1..5) spin ~45 us (3072 pauses) to bridge all 7 intra-frame
+        // parallel dispatches with ~15 ns wakeup latency; CCD-1 extra workers (6..15, `0x294a400`
+        // only) spin ~15 us (1024 pauses) so they yield shared CCD-1 cores back to `bb:Resolve0`
+        // immediately after `0x294a400` finishes.
+        const int max_spins = (worker_id >= 6u) ? 1024 : 3072;
+        for (int sp = 0; sp < max_spins; ++sp) {
             const uint32_t cur_gen = s.wake_gen.load(std::memory_order_acquire);
             if (cur_gen != my_gen) {
                 s.local_gen = cur_gen;
@@ -228,6 +249,22 @@ inline bool IsTask294a400(const void* task) noexcept {
     }
     auto* cb_vtbl = *reinterpret_cast<void* const* const*>(cb);
     return cb_vtbl != nullptr && cb_vtbl[2] == reinterpret_cast<void*>(GX_VMA(0x294a400ULL));
+}
+
+inline bool IsTask23054f0(const void* task) noexcept {
+    if (task == nullptr) {
+        return false;
+    }
+    const auto* t = static_cast<const uint8_t*>(task);
+    if (*reinterpret_cast<const uint64_t*>(t + 0x00) != GX_VMA(0x535fbf0ULL)) {
+        return false;
+    }
+    void* cb = *reinterpret_cast<void* const*>(t + 0x08);
+    if (cb == nullptr) {
+        return false;
+    }
+    auto* cb_vtbl = *reinterpret_cast<void* const* const*>(cb);
+    return cb_vtbl != nullptr && cb_vtbl[2] == reinterpret_cast<void*>(GX_VMA(0x23054f0ULL));
 }
 
 // Track #2 Step 2 + Step 3: Native C++20 sidecar work-stealing deque pool replacing PS4's
@@ -443,6 +480,41 @@ struct GxFastDequePool {
         return deques[worker_id].count.load(std::memory_order_acquire);
     }
 
+    void* PeekFront(void* pool, uint32_t worker_id) noexcept {
+        if (worker_id >= kMaxWorkers || pool_ptr.load(std::memory_order_acquire) != pool) {
+            return nullptr;
+        }
+        auto& dq = deques[worker_id];
+        if (dq.count.load(std::memory_order_acquire) == 0u) {
+            return nullptr;
+        }
+        dq.Acquire();
+        void* res = (dq.tail != dq.head) ? dq.items[dq.head & kMask] : nullptr;
+        dq.Release();
+        return res;
+    }
+
+    uint32_t FindFullestVictim(void* pool, uint32_t self_id, uint32_t scan_limit,
+                               uint32_t min_count) const noexcept {
+        if (pool_ptr.load(std::memory_order_acquire) != pool) {
+            return kMaxWorkers;
+        }
+        const uint32_t n = (scan_limit < kMaxWorkers) ? scan_limit : kMaxWorkers;
+        uint32_t best_idx = kMaxWorkers;
+        uint32_t best_cnt = min_count;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (i == self_id) {
+                continue;
+            }
+            const uint32_t c = deques[i].count.load(std::memory_order_relaxed);
+            if (c >= best_cnt) {
+                best_cnt = c;
+                best_idx = i;
+            }
+        }
+        return best_idx;
+    }
+
     bool HasAny(void* pool, uint32_t wc) const noexcept {
         if (pool_ptr.load(std::memory_order_acquire) != pool) {
             return false;
@@ -464,6 +536,18 @@ std::atomic<uint8_t> g_gx_batch_allow_extra{0u};
 // Monotonic flush epoch incremented on every WakeWorkers/Flush so per-flush read-only caches
 // (such as `0x225bdd0`'s flattened RB-tree node table) are automatically invalidated with zero cost.
 std::atomic<uint64_t> g_gx_pool_flush_epoch{1ULL};
+// Last worker ID that transitioned to idle inside `GXWorkerThreadContext_ThreadMainLoop`
+// (zero-cost relaxed store for `GxPoolXRay` CCD-0 vs CCD-1 straggler attribution).
+std::atomic<uint32_t> g_gx_last_idle_worker{0u};
+// Adaptive CCD-1 extra-worker gate for `0x294a400` (`MOMainThread`-only):
+// Live A/B proved lightweight scenes (Hunter's Dream `128..157` items) regress +0.08..+0.14 ms
+// and 2.7x jitter when waking 6 sleeping CCD-1 workers across Infinity Fabric, whereas heavy
+// outdoor scenes (Central Yharnam `417..493` items) gain -0.42 ms. Hysteresis `200 / 240` items
+// keeps light/interior scenes 100% on local-L3 CCD-0 (`w=6`) and automatically engages `w=12`
+// for heavy scenes.
+uint32_t g_gx_294_batch_items = 0u;
+uint32_t g_gx_294_prev_items = 0u;
+bool g_gx_294_use_extra = false;
 
 struct GxRbTreeFlatCache {
     static constexpr uint32_t kMaxNodes = 2048u;
@@ -728,8 +812,74 @@ inline void ComputeWakePlan(
     if (wake_cnt > total_avail) {
         wake_cnt = total_avail;
     }
+
+    // Task-count-aware wake sizing on idle-to-active flushes:
+    // Never wake idle CCD-1 (or unneeded CCD-0) workers from futex when a flush has
+    // 0 tasks, 1 unsplittable task, or fewer queued chunks than available workers.
+    uint32_t final_max_w_id = max_w_id;
+    if (!active_now && wake_cnt != 0u) {
+        auto* wb = *reinterpret_cast<uint8_t**>(pool_base + 0x00);
+        uint32_t total_queued = 0u;
+        uint32_t max_nonempty_w = 0u;
+        uint32_t legacy_w0 = 0u;
+        for (uint32_t w = 0u; w < total_w; ++w) {
+            const uint32_t fc = g_gx_fast_deques.Count(pool_base, w);
+            const uint32_t lc =
+                (wb != nullptr)
+                    ? static_cast<uint32_t>(*reinterpret_cast<const volatile uint64_t*>(
+                          wb + static_cast<size_t>(w) * 0x530ULL + 0x38ULL))
+                    : 0u;
+            if (w == 0u) {
+                legacy_w0 = lc;
+            }
+            const uint32_t c = fc + lc;
+            total_queued += c;
+            if (c != 0u && w > max_nonempty_w) {
+                max_nonempty_w = w;
+            }
+        }
+
+        uint32_t needed = 0u;
+        if (total_queued == 0u) {
+            needed = 0u;
+        } else if (total_queued == 1u && max_nonempty_w == 0u) {
+            if (legacy_w0 != 0u) {
+                needed = wake_cnt;
+            } else {
+                void* front = g_gx_fast_deques.PeekFront(pool_base, 0u);
+                if (front != nullptr &&
+                    *reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(front)) ==
+                        GX_VMA(0x535fbf0ULL)) {
+                    const auto* tf = static_cast<const uint8_t*>(front);
+                    const int32_t span = *reinterpret_cast<const int32_t*>(tf + 0x14) -
+                                         *reinterpret_cast<const int32_t*>(tf + 0x10);
+                    int32_t grain = *reinterpret_cast<const int32_t*>(tf + 0x18);
+                    if (grain <= 0) {
+                        grain = 1;
+                    }
+                    if (span >= grain * 2) {
+                        const int32_t chunks = span / grain;
+                        needed = (chunks > 1) ? static_cast<uint32_t>(chunks - 1) : 0u;
+                    }
+                }
+            }
+        } else {
+            needed = (total_queued > 1u) ? (total_queued - 1u) : 0u;
+            if (max_nonempty_w > needed) {
+                needed = max_nonempty_w;
+            }
+        }
+
+        if (wake_cnt > needed) {
+            wake_cnt = needed;
+        }
+        if (wake_cnt <= 5u && max_nonempty_w < 6u && final_max_w_id > 6u) {
+            final_max_w_id = 6u;
+        }
+    }
+
     out_wake_cnt = wake_cnt;
-    out_max_worker_id = max_w_id;
+    out_max_worker_id = final_max_w_id;
 }
 
 } // namespace
@@ -889,6 +1039,22 @@ bool GXWorkerThreadContext_IsBusy(const void* self) {
     return *reinterpret_cast<const uint32_t*>(base + 0x528) != 2u;
 }
 
+// Executes a popped/stolen GXWorkerTaskPool task; non-`GXParallelForTask` (`0x535fbf0`)
+// tasks are recorded into `g_bb_gxpool_partask` by their `vtbl[0]` execute VMA so
+// `GxParTaskXRay/f` unmasks 100% of `MainWork` and `MainSpin oth=` tasks.
+[[gnu::always_inline]] inline void ExecuteGxPoolTask(void* task, uint32_t worker_id) noexcept {
+    auto* vtbl = *reinterpret_cast<FnVoidPtrU32**>(task);
+    auto* const rec = g_bb_gxpool_partask;
+    if (rec != nullptr &&
+        reinterpret_cast<uintptr_t>(vtbl) != GX_VMA(0x535fbf0ULL)) {
+        const uint64_t t0 = __rdtsc();
+        vtbl[0](task, worker_id);
+        rec(reinterpret_cast<uint64_t>(vtbl[0]), __rdtsc() - t0, worker_id, 1u);
+        return;
+    }
+    vtbl[0](task, worker_id);
+}
+
 // ============================================================================
 // [7] 0x21b9980 (242 B) - GXWorkerThreadContext_ExecuteOneTaskOrSteal
 // ============================================================================
@@ -948,8 +1114,7 @@ void GXWorkerThreadContext_ExecuteOneTaskOrSteal(void* self) {
         if (only_294a400) {
             gx_adhoc_opt::AddExtraWorkerTasks(1ULL);
         }
-        auto* vtbl = *reinterpret_cast<FnVoidPtrU32**>(task);
-        vtbl[0](task, self_id);
+        ExecuteGxPoolTask(task, self_id);
     }
 }
 
@@ -1001,15 +1166,13 @@ void GXWorkerThreadContext_ThreadMainLoop(void* self) {
                 if (only_294a400) {
                     gx_adhoc_opt::AddExtraWorkerTasks(1ULL);
                 }
-                auto* t_vtbl = *reinterpret_cast<FnVoidPtrU32**>(task);
-                t_vtbl[0](task, worker_id);
+                ExecuteGxPoolTask(task, worker_id);
             }
             if (!only_294a400) {
                 while (__atomic_load_n(reinterpret_cast<const uint64_t*>(base + 0x38),
                                        __ATOMIC_ACQUIRE) != 0 &&
                        reinterpret_cast<FnBoolPtrPtr>(GX_VMA(0xe47b60ULL))(own_deque, &task)) {
-                    auto* t_vtbl = *reinterpret_cast<FnVoidPtrU32**>(task);
-                    t_vtbl[0](task, worker_id);
+                    ExecuteGxPoolTask(task, worker_id);
                 }
             }
 
@@ -1035,8 +1198,7 @@ void GXWorkerThreadContext_ThreadMainLoop(void* self) {
                         if (only_294a400) {
                             gx_adhoc_opt::AddExtraWorkerTasks(1ULL);
                         }
-                        auto* t_vtbl = *reinterpret_cast<FnVoidPtrU32**>(stolen_task);
-                        t_vtbl[0](stolen_task, worker_id);
+                        ExecuteGxPoolTask(stolen_task, worker_id);
                         stole_work = true;
                         break;
                     }
@@ -1072,6 +1234,7 @@ void GXWorkerThreadContext_ThreadMainLoop(void* self) {
                 pool = *reinterpret_cast<uint8_t**>(base + 0x08);
             }
 
+            g_gx_last_idle_worker.store(worker_id, std::memory_order_relaxed);
             g_gx_fast_wake.MarkIdle(pool, worker_id);
             __atomic_fetch_add(reinterpret_cast<uint32_t*>(pool + 0x18), 1u, __ATOMIC_SEQ_CST);
             pool = *reinterpret_cast<uint8_t**>(base + 0x08);
@@ -1596,6 +1759,25 @@ void GXWorkStealingDeque_Dtor(void* self) {
     *reinterpret_cast<uint64_t*>(base + 0x00) = 0;
 }
 
+// Thread-safe lock-free CCD-0 round-robin fast-deque submitter for non-`0x294a400` internal
+// callers (e.g. `0x2295500` BVH/shadow culling listener dispatcher `0x22956b0`), eliminating
+// Worker-0 legacy double-mutex `0xe47ab0` serialization and `t0` skew.
+__attribute__((visibility("hidden"))) bool GX_SYSV_ABI gx_worker_pool_submit_fast_c0(
+    void* pool, void* task) noexcept {
+    if (pool == nullptr || task == nullptr) {
+        return false;
+    }
+    auto* base = static_cast<uint8_t*>(pool);
+    const uint32_t worker_cnt = *reinterpret_cast<const uint32_t*>(base + 0x08);
+    if (worker_cnt == 0u) {
+        return false;
+    }
+    const uint32_t primary_cnt = (worker_cnt > 6u) ? 6u : worker_cnt;
+    static std::atomic<uint32_t> s_c0_rr{0u};
+    const uint32_t w_idx = s_c0_rr.fetch_add(1u, std::memory_order_relaxed) % primary_cnt;
+    return g_gx_fast_deques.Push(pool, w_idx, task);
+}
+
 // ============================================================================
 // [21] 0x21b8af0 (63 B) - GXWorkerTaskPool_SubmitTaskToWorker
 // ============================================================================
@@ -1619,21 +1801,35 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
     if (*reinterpret_cast<uint8_t*>(base + 0x68) == 0 && worker_cnt > 1u && IsTask294a400(task)) {
         auto* t = static_cast<uint8_t*>(task);
         void* cb = *reinterpret_cast<void**>(t + 0x08);
-        if (worker_cnt > 6u) {
-            g_gx_batch_allow_extra.store(1u, std::memory_order_release);
-        }
         static uint32_t s_rr_294a400 = 0u;
         if (*reinterpret_cast<uint8_t*>(base + 0x31) == 0u) {
             s_rr_294a400 = 0u;
+            g_gx_294_batch_items = 0u;
+            if (g_gx_294_prev_items >= 240u) {
+                g_gx_294_use_extra = true;
+            } else if (g_gx_294_prev_items < 200u) {
+                g_gx_294_use_extra = false;
+            }
         }
         const int32_t orig_start = *reinterpret_cast<int32_t*>(t + 0x10);
         const int32_t orig_end = *reinterpret_cast<int32_t*>(t + 0x14);
         const int32_t orig_grain = *reinterpret_cast<int32_t*>(t + 0x18);
         const int32_t total_items = orig_end - orig_start;
+        if (total_items > 0) {
+            g_gx_294_batch_items += static_cast<uint32_t>(total_items);
+            if (g_gx_294_batch_items >= 240u) {
+                g_gx_294_use_extra = true;
+            }
+        }
+        const uint32_t eff_workers = (worker_cnt > 6u && !g_gx_294_use_extra) ? 6u : worker_cnt;
+        if (eff_workers > 6u) {
+            g_gx_batch_allow_extra.store(1u, std::memory_order_release);
+        }
 
-        // Keep proven 14/12/8 chunking: finer splits (e.g. 6/24/2) triple deferred
-        // GXDeviceContext submissions (Tasks 322 -> 903/f), regressing CPU 2/3 by +0.35 ms
-        // and risking exhaustion of the 1024 KiB deferred gx_cmd_heap under camera turns.
+        // Keep proven 14/12/8 chunking + full worker_cnt round-robin pre-distribution:
+        // live A/B (20261210_091149.log) proved 12/14/6 + CCD-0-only staging raised 0x294a400
+        // from 58c/4.75ms -> 70c/5.50ms via cross-CCD steal-lock contention while 0x294a400
+        // MainSpin was already only 0.04 ms.
         constexpr int32_t max_draw_chunk_items = 14;
         constexpr int32_t max_splits_per_chunk = 12;
         constexpr int32_t max_steal_grain = 8;
@@ -1680,7 +1876,7 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
             const int32_t rem = total_items - num_splits * base_len;
             for (int32_t s = 0; s < num_splits - 1 && slots_base != nullptr; ++s) {
                 const int32_t chunk_len = base_len + ((rem > s) ? 1 : 0);
-                const uint32_t w_idx = (s_rr_294a400++) % worker_cnt;
+                const uint32_t w_idx = (s_rr_294a400++) % eff_workers;
                 uint8_t* slot_ptr = slots_base + static_cast<size_t>(w_idx) * 0x60ULL;
                 auto* sub_task =
                     static_cast<uint8_t*>(GXInternalTaskPool_AllocateTaskNode(slot_ptr));
@@ -1704,7 +1900,7 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
         *reinterpret_cast<int32_t*>(t + 0x10) = cur;
         *reinterpret_cast<int32_t*>(t + 0x14) = orig_end;
         *reinterpret_cast<int32_t*>(t + 0x18) = tail_grain;
-        const uint32_t tail_w = (s_rr_294a400++) % worker_cnt;
+        const uint32_t tail_w = (s_rr_294a400++) % eff_workers;
         push_to_worker(tail_w, task);
         *reinterpret_cast<uint8_t*>(base + 0x31) = 1;
         return;
@@ -1791,6 +1987,10 @@ void GXWorkerTaskPool_WaitForIdleWorkers(void* self) {
     int32_t final_idle_read = *idle_counter;
     __asm__ volatile("" : : "r"(final_idle_read));
     *reinterpret_cast<uint8_t*>(base + 0x68) = 0;
+    if (g_gx_294_batch_items > 0u) {
+        g_gx_294_prev_items = g_gx_294_batch_items;
+        g_gx_294_batch_items = 0u;
+    }
     g_gx_batch_allow_extra.store(0u, std::memory_order_release);
     g_gx_pool_flush_epoch.fetch_add(1ULL, std::memory_order_relaxed);
     if (ev) ev(3u, __rdtsc() - t_wait0, worker_count);
@@ -1868,6 +2068,8 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
     }
     uint64_t work_cyc = 0;
     uint64_t spin_cyc = 0;
+    bool was_294_flush = false;
+    bool did_spin_wait = false;
 
     auto any_worker_queued = [&]() noexcept -> bool {
         const uint32_t wc = *reinterpret_cast<uint32_t*>(base + 0x08);
@@ -1907,6 +2109,7 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
             int32_t target_idle = static_cast<int32_t>(worker_count - 1u);
             bool restart_exec = false;
             while (target_idle > *idle_counter) {
+                did_spin_wait = true;
                 if (*reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c31ULL)) != 0) {
                     wake_pending_workers();
                     if (*reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c30ULL)) == 0) {
@@ -1933,6 +2136,7 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
                     auto* state_ptr = reinterpret_cast<volatile uint32_t*>(
                         workers_base + static_cast<size_t>(idx) * 0x530ULL + 0x528ULL);
                     while (*state_ptr != 2u) {
+                        did_spin_wait = true;
                         _mm_pause();
                     }
                 }
@@ -1943,6 +2147,14 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
         int32_t final_idle_read = *idle_counter;
         __asm__ volatile("" : : "r"(final_idle_read));
         *reinterpret_cast<uint8_t*>(base + 0x68) = 0;
+        if (g_gx_batch_allow_extra.load(std::memory_order_relaxed) != 0u ||
+            g_gx_294_batch_items > 0u) {
+            was_294_flush = true;
+        }
+        if (g_gx_294_batch_items > 0u) {
+            g_gx_294_prev_items = g_gx_294_batch_items;
+            g_gx_294_batch_items = 0u;
+        }
         g_gx_batch_allow_extra.store(0u, std::memory_order_release);
         g_gx_pool_flush_epoch.fetch_add(1ULL, std::memory_order_relaxed);
         if (*reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c32ULL)) == 0) {
@@ -1952,7 +2164,14 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
 
     if (ev) {
         if (work_cyc) ev(0u, work_cyc, 0u);
-        if (spin_cyc) ev(1u, spin_cyc, 0u);
+        if (spin_cyc) {
+            ev(1u, spin_cyc, 0u);
+            ev(was_294_flush ? 6u : 7u, spin_cyc, 0u);
+            if (did_spin_wait) {
+                const uint32_t last_w = g_gx_last_idle_worker.load(std::memory_order_relaxed);
+                ev(last_w >= 6u ? 9u : 8u, 1ULL, 0u);
+            }
+        }
     }
     *reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c30ULL)) = 1;
 }
@@ -2352,17 +2571,27 @@ bool GXParallelForTask_SplitAndDispatch(void* self, void* worker_pool) {
     }
 
     int32_t total_items = cur_end - cur_start;
-    int32_t max_chunks = total_items / grain;
     int32_t raw_worker_cnt = *reinterpret_cast<int32_t*>(pool + 0x08);
     // Only verified `0x294a400` tasks may be routed to extra PC workers (`worker_id >= 6`);
     // legacy callbacks (e.g. `0x225bdd0` with fixed 6-slot arrays) stay strictly on `0..5`.
     const bool allow_extra_task = IsTask294a400(task);
+    const bool is_sfx_draw_23054f0 = !allow_extra_task && IsTask23054f0(task);
+    // `0x23054f0` (SFX particle draw prep) has zero per-chunk setup overhead yet PS4 ships with
+    // `grain = 16` (`10c/161i` in Hunter's Dream -> 1 heavy fog/petal chunk stalls `MainSpin oth`
+    // for ~0.12 ms while `t0 = 0.01 ms`). Grain `4` + 4x splits balances all 6 CCD-0 cores cleanly
+    // without excessive deque chunk churn on heavy bonfire frames (`~342i`).
+    if (is_sfx_draw_23054f0 && grain > 4 && total_items >= 16) {
+        grain = 4;
+    }
+    int32_t max_chunks = total_items / grain;
     int32_t worker_cnt = (!allow_extra_task && raw_worker_cnt > 6) ? 6 : raw_worker_cnt;
     if (allow_extra_task && raw_worker_cnt > 6 && *reinterpret_cast<uint8_t*>(pool + 0x68) == 0) {
         g_gx_batch_allow_extra.store(1u, std::memory_order_release);
     }
     int32_t target_splits = worker_cnt;
-    if (worker_cnt > 1 && total_items >= worker_cnt * 4) {
+    if (is_sfx_draw_23054f0 && worker_cnt > 1 && total_items >= worker_cnt * 4) {
+        target_splits = worker_cnt * 4;
+    } else if (worker_cnt > 1 && total_items >= worker_cnt * 4) {
         // Emit 3 interleaved chunks per worker deque so dynamic work-stealing absorbs
         // heavy FLVER/G-Buffer stragglers (`max=1.66 ms`) and slashes MainSpin.
         target_splits = worker_cnt * 3;

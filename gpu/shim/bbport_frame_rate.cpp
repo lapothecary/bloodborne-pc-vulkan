@@ -3912,6 +3912,10 @@ float CurrentFramesPer30() noexcept {
     return (f > 0.0f && std::isfinite(f)) ? std::clamp(f, 0.05f, 1.5f) : 1.0f;
 }
 
+float LiveDt() noexcept {
+    return live ? live->dt : (1.0f / 30.0f);
+}
+
 std::uint64_t FrameSeq() noexcept {
     return sim_frame_seq.load(std::memory_order_relaxed);
 }
@@ -3936,5 +3940,20 @@ void GetClothWindSmoothParams(std::uint32_t& out_seed0, std::uint32_t& out_seed1
     out_seed1 = live->cloth_wind_seed1;
     out_smooth = ClothWindSeedEnabled() ? live->cloth_wind_smooth : 0.0f;
     out_frames = live->cloth_frames;
+}
+
+bool WillClothFixed30InterpolateNext(float dt) noexcept {
+    if (!cloth_fixed30_hooked || BbClothExp::IsNativeFpsMode()) {
+        return false;
+    }
+    if (!(dt > 0.0f && std::isfinite(dt))) {
+        return false;
+    }
+    double accum_copy = cloth_fixed_accum;
+    std::uint32_t streak_copy = cloth_steady_30_streak;
+    const float cdt = std::clamp(dt, MinSimDt, Frame30);
+    const auto tick =
+        BbClothInterp::ComputeClothFixed30Tick(accum_copy, streak_copy, cdt, Frame30);
+    return !tick.do_step;
 }
 } // namespace BbFrameRate

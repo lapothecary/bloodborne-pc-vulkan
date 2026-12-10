@@ -2246,8 +2246,30 @@ struct alignas(64) MxThreadSlot {
     s32 task_slot = -1;
     u64 t0 = 0;
     u64 task_entry_ptr = 0;
+    u64 wall_t0_ns = 0;
+    u64 cpu_t0_ns = 0;
 };
 std::array<MxThreadSlot, 32> g_mx_threads{};
+
+inline u64 MxMonotonicNs() noexcept {
+#if defined(__linux__)
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<u64>(ts.tv_sec) * 1'000'000'000ULL + static_cast<u64>(ts.tv_nsec);
+    }
+#endif
+    return 0ULL;
+}
+
+inline u64 MxThreadCpuNs() noexcept {
+#if defined(__linux__)
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        return static_cast<u64>(ts.tv_sec) * 1'000'000'000ULL + static_cast<u64>(ts.tv_nsec);
+    }
+#endif
+    return 0ULL;
+}
 
 constexpr std::size_t MxHashMask = 255;
 std::array<std::atomic<u32>, 256> g_mx_hash_id{};
@@ -2478,8 +2500,9 @@ u64 ResolveMainTaskFnOff(u64 task_entry_ptr, u64& out_obj) noexcept {
 void PS4_SYSV_ABI MainTaskGroupBeginHook(u32 group_id, u32 thread_idx, u64 task_entry_ptr) noexcept {
     auto& ts = g_mx_threads[thread_idx & 31u];
     const s32 slot = FindOrAllocMainGroupSlot(group_id);
+    const bool deep = BbSections::main_xray.deep_enabled.load(std::memory_order_relaxed);
     s32 tslot = -1;
-    if (BbSections::main_xray.deep_enabled.load(std::memory_order_relaxed) && slot >= 0) {
+    if (deep && slot >= 0) {
         u64 obj = 0;
         const u64 fn_off = ResolveMainTaskFnOff(task_entry_ptr, obj);
         if (fn_off != 0) {
@@ -2494,6 +2517,13 @@ void PS4_SYSV_ABI MainTaskGroupBeginHook(u32 group_id, u32 thread_idx, u64 task_
     ts.slot = slot;
     ts.task_slot = tslot;
     ts.task_entry_ptr = task_entry_ptr;
+    if (deep && thread_idx == 0 && slot >= 0) {
+        ts.wall_t0_ns = MxMonotonicNs();
+        ts.cpu_t0_ns = MxThreadCpuNs();
+    } else {
+        ts.wall_t0_ns = 0ULL;
+        ts.cpu_t0_ns = 0ULL;
+    }
     ts.t0 = (slot >= 0) ? __rdtsc() : 0ULL;
 }
 
@@ -2504,9 +2534,25 @@ void PS4_SYSV_ABI MainTaskGroupEndHook(u32 /*group_id*/, u32 thread_idx) noexcep
     if (slot >= 0) {
         const u64 dt = __rdtsc() - ts.t0;
         const u64 entry_ptr = ts.task_entry_ptr;
+        const u64 wall_t0 = ts.wall_t0_ns;
+        const u64 cpu_t0 = ts.cpu_t0_ns;
         ts.slot = -1;
         ts.task_slot = -1;
         ts.task_entry_ptr = 0;
+        ts.wall_t0_ns = 0ULL;
+        ts.cpu_t0_ns = 0ULL;
+        if (thread_idx == 0 && wall_t0 != 0ULL && cpu_t0 != 0ULL) {
+            const u64 wall_t1 = MxMonotonicNs();
+            const u64 cpu_t1 = MxThreadCpuNs();
+            if (wall_t1 >= wall_t0 && cpu_t1 >= cpu_t0) {
+                const u64 dwall = wall_t1 - wall_t0;
+                const u64 dcpu = cpu_t1 - cpu_t0;
+                if (dwall > dcpu && dwall < 100'000'000ULL) {
+                    BbSections::main_xray.sync_wait_ns_t0[static_cast<std::size_t>(slot)].fetch_add(
+                        dwall - dcpu, std::memory_order_relaxed);
+                }
+            }
+        }
         auto& arr = (thread_idx == 0) ? BbSections::main_xray.cycles_t0
                                       : BbSections::main_xray.cycles_wk;
         arr[static_cast<std::size_t>(slot)].fetch_add(dt, std::memory_order_relaxed);

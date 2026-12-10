@@ -33,11 +33,13 @@ struct GxAdhocOptCounters {
     Shard shards[kShards]{};
     alignas(64) std::atomic<uint32_t> active_workers{6u};
     std::atomic<uint32_t> extra_workers{0u};
+    std::atomic<uint32_t> auto_extra_workers{0u};
 };
 
 extern "C" {
 __attribute__((visibility("hidden"))) extern GxAdhocOptCounters g_gx_adhoc_opt_counters;
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_snapshot(uint64_t* out9) noexcept;
+__attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_auto_extra_workers(uint32_t n) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_host_cpu_threads() noexcept;
 }
 
@@ -97,28 +99,33 @@ inline bool Tlsf294Enabled() noexcept {
 }
 
 // Extra PC GXWorker threads beyond PS4's 6 workers.
-// NOTE: Static audit of `eboot.bin` proved three un-decompiled draw-replay sites index
-// fixed-size arrays via `pDefCtx + 0x20a0` (`worker_id`):
-//   - `0xe576da` (`[r14+0xa0]`, hardcoded 6 x 40 B at `0xe5839a`)
-//   - `0x22d2d22` (`[g_SceneMgr+0x6070]+0x448`, hardcoded 8 x 24 B at `0x22eb97b..0x22eb9cf`)
-//   - `0x2382fc1` (`[rcx+0x30]`, per-worker buffer table)
-// Therefore extra workers default to `0` (`6` total) until those 3 eboot arrays are replaced;
-// `BB_GX_EXTRA_WORKERS=N` remains available for explicit experimental testing.
+// Three PS4 eboot.bin draw-replay sites index fixed-size arrays via `pDefCtx + 0x20a0` (`worker_id`):
+//   - Site 1 `0xe58310` (`[r14+0xa0]`, expanded to 16 slots by `gpu/game_engine/`)
+//   - Site 2 `0x22d2d22` (`[g_SceneMgr+0x6070]+0x448`, expanded to 16 slots by `gpu/game_engine/`)
+//   - Site 3 `0x23824f0` (`[rcx+0x30]`, expanded to 16 slots by `gpu/game_engine/`)
+// When `gpu/game_engine/` Mode 2 activates all 3 sites, it publishes a core-count-aware
+// `auto_extra_workers` count (`0..6`) via `gx_adhoc_opt_set_auto_extra_workers()`; explicit
+// `BB_GX_EXTRA_WORKERS=N` always takes precedence (including `=0` to force 6 workers).
 inline uint32_t ExtraWorkerCount() noexcept {
-    static const uint32_t s_extra = []() noexcept -> uint32_t {
-        if (!DequeFastEnabled()) {
-            return 0u;
-        }
+    if (!DequeFastEnabled()) {
+        return 0u;
+    }
+    static const int32_t s_env_override = []() noexcept -> int32_t {
         if (const char* env = std::getenv("BB_GX_EXTRA_WORKERS"); env && env[0] != '\0') {
             const long v = std::strtol(env, nullptr, 10);
             if (v <= 0) {
-                return 0u;
+                return 0;
             }
-            return (v > 6) ? 6u : static_cast<uint32_t>(v);
+            return (v > 6) ? 6 : static_cast<int32_t>(v);
         }
-        return 0u;
+        return -1;
     }();
-    return s_extra;
+    if (s_env_override >= 0) {
+        return static_cast<uint32_t>(s_env_override);
+    }
+    const uint32_t auto_w =
+        g_gx_adhoc_opt_counters.auto_extra_workers.load(std::memory_order_relaxed);
+    return (auto_w > 6u) ? 6u : auto_w;
 }
 
 inline uint32_t ShardIndex() noexcept {

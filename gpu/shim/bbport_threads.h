@@ -864,10 +864,21 @@ inline void ApplyProcessThreadTopology() {
             target_mask = &topo.game_workers;
             target_nice = -10;
         } else if (starts_with(comm, "GXWorker")) {
-            target_mask = &topo.gx_workers;
+            // Keep stock GXWorker:1..5 on the game L3 domain (warm L3 with MOMainThread), and
+            // overflow extra PC workers (GXWorker:6..15) onto the secondary CCD worker pool so
+            // 10-12 GXWorkers + 4 HavokWorkers do not oversubscribe the 6 CCD0 game cores.
+            const bool is_extra_gx = (comm[8] == ':' && std::atoi(comm + 9) >= 6);
+            target_mask = (is_extra_gx && CPU_COUNT(&topo.gpu) >= 4) ? &topo.gpu : &topo.gx_workers;
             target_nice = -6;
-        } else if (starts_with(comm, "HavokWorker") ||
-                   starts_with(comm, "CSChrThread") ||
+        } else if (starts_with(comm, "HavokWorker")) {
+            // Keep the first 6 HavokWorkerThreads on CCD0 `game_workers` (same L3 as MOMainThread,
+            // 1:1 on the 6 physical CCD0 worker cores), and overflow extra PC workers (#7..#11 from
+            // BB_HAVOK_EXTRA_WORKERS) onto idle CCD1 `topo.gpu` cores to avoid CCD0 oversubscription.
+            static int havok_worker_seen = 0;
+            const int hk_slot = havok_worker_seen++;
+            target_mask = (hk_slot >= 6 && CPU_COUNT(&topo.gpu) >= 4) ? &topo.gpu : &topo.game_workers;
+            target_nice = -6;
+        } else if (starts_with(comm, "CSChrThread") ||
                    starts_with(comm, "CSClothThread") ||
                    starts_with(comm, "SpClothVertex") ||
                    starts_with(comm, "FD4JobWorker") ||
