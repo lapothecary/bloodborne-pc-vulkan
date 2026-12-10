@@ -294,16 +294,43 @@ static void fault(int sig, siginfo_t *info, void *context) {
 }
 static uintptr_t exe_base;
 #ifndef _WIN32
+static uintptr_t gpu_base;
 /* Watchdog: dump RIP and the rbp frame chain of every thread (guest offsets
  * when inside the image). Reads use process_vm_readv so bad frames cannot fault. */
 static void write_hex(char *out, uint64_t v) {
     const char digits[] = "0123456789abcdef";
     for (int i = 0; i < 16; ++i) out[i] = digits[(v >> (60 - i * 4)) & 15];
 }
+static void write_thread_comm(uint64_t tid) {
+    char path[64] = "/proc/self/task/";
+    size_t p = 16;
+    char digits[24];
+    int n = 0;
+    uint64_t v = tid;
+    do { digits[n++] = (char)('0' + (v % 10)); v /= 10; } while (v && n < 20);
+    while (n > 0) path[p++] = digits[--n];
+    const char *suf = "/comm";
+    while (*suf) path[p++] = *suf++;
+    path[p] = '\0';
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    char comm[32];
+    ssize_t r = read(fd, comm, sizeof(comm) - 1);
+    close(fd);
+    if (r <= 0) return;
+    while (r > 0 && (comm[r - 1] == '\n' || comm[r - 1] == '\r')) --r;
+    char out[96] = "  tid=0000000000000000 comm=";
+    write_hex(out + 6, tid);
+    size_t o = 28;
+    for (ssize_t i = 0; i < r && o + 2 < sizeof(out); ++i) out[o++] = comm[i];
+    out[o++] = '\n';
+    { ssize_t written_ = write(2, out, o); (void)written_; }
+}
 static void dump_frames(ucontext_t *uc) {
     char line[] = "  tid=0000000000000000 rip=0000000000000000 image-relative=0000000000000000 host-relative=0000000000000000\n";
     uintptr_t rip=(uintptr_t)uc->uc_mcontext.gregs[REG_RIP], rbp=(uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
     uint64_t tid=(uint64_t)gettid();
+    write_thread_comm(tid);
     /* First argument register: the lock address when a thread waits on a futex. */
     char arg[]="  tid=0000000000000000 rdi=0000000000000000\n";
     write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)uc->uc_mcontext.gregs[REG_RDI]);
@@ -341,15 +368,35 @@ static void dump_frames(ucontext_t *uc) {
             }
         }
         uintptr_t sp=(uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
-        for (int i=0;i<24;++i) {
+        const uintptr_t img_base = (uintptr_t)image;
+        for (int i=0;i<256;++i) {
             uint64_t word=0;
             struct iovec local={&word,sizeof(word)}, remote={(void *)(sp+8*(uintptr_t)i),sizeof(word)};
             if (process_vm_readv(getpid(),&local,1,&remote,1,0)!=(ssize_t)sizeof(word)) break;
-            char w[]="  tid=0000000000000000 stack+000=0000000000000000\n";
-            write_hex(w+6,tid);
-            w[29]=(char)('0'+(i*8)/100%10); w[30]=(char)('0'+(i*8)/10%10); w[31]=(char)('0'+(i*8)%10);
-            write_hex(w+33,word);
-            { ssize_t written_=write(2,w,sizeof(w)-1); (void)written_; }
+            if (i < 24) {
+                char w[]="  tid=0000000000000000 stack+000=0000000000000000\n";
+                write_hex(w+6,tid);
+                w[29]=(char)('0'+(i*8)/100%10); w[30]=(char)('0'+(i*8)/10%10); w[31]=(char)('0'+(i*8)%10);
+                write_hex(w+33,word);
+                { ssize_t written_=write(2,w,sizeof(w)-1); (void)written_; }
+            }
+            if (img_base && word >= img_base && word < img_base + 0x2c00000ull) {
+                char g[]="  tid=0000000000000000 guest-ret+0000=0000000000000000\n";
+                write_hex(g+6,tid);
+                const unsigned off = (unsigned)(i * 8);
+                g[33]=(char)('0'+off/1000%10); g[34]=(char)('0'+off/100%10);
+                g[35]=(char)('0'+off/10%10); g[36]=(char)('0'+off%10);
+                write_hex(g+38,word - img_base);
+                { ssize_t written_=write(2,g,sizeof(g)-1); (void)written_; }
+            } else if (gpu_base && word >= gpu_base && word < gpu_base + 0x1800000ull) {
+                char h[]="  tid=0000000000000000 bbgpu-ret+0000=0000000000000000\n";
+                write_hex(h+6,tid);
+                const unsigned off = (unsigned)(i * 8);
+                h[33]=(char)('0'+off/1000%10); h[34]=(char)('0'+off/100%10);
+                h[35]=(char)('0'+off/10%10); h[36]=(char)('0'+off%10);
+                write_hex(h+38,word - gpu_base);
+                { ssize_t written_=write(2,h,sizeof(h)-1); (void)written_; }
+            }
         }
     }
     for (int depth=0; depth<24; ++depth) {
@@ -585,6 +632,8 @@ int main(int argc, char **argv) {
     Dl_info self_info;
     if (dladdr((void *)main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
 #ifndef _WIN32
+    Dl_info gpu_info;
+    if (dladdr((void *)bbgpu_register_kernel,&gpu_info)) gpu_base=(uintptr_t)gpu_info.dli_fbase;
     struct sigaction dump = {0}; dump.sa_sigaction = thread_dump; dump.sa_flags = SA_SIGINFO|SA_RESTART;
     sigemptyset(&dump.sa_mask); sigaction(SIGUSR2, &dump, NULL);
     struct sigaction alarm_action = {0}; alarm_action.sa_sigaction = watchdog; alarm_action.sa_flags = SA_SIGINFO;

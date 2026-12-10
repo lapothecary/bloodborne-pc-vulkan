@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_button_prompts.h"
+#include "bbport_portrait_remaster.h"
 
 #include <algorithm>
 #include <atomic>
@@ -417,7 +418,7 @@ void Mouse(Canvas& c, std::string_view button) {
     const auto lit = [&](auto&& region) {
         c.Paint(Accent, [&](float x, float y) { return std::min(Cover(body(x, y) + stroke), region(x, y)); });
     };
-    if (core == "Left") {
+    if (core == "Left" || core == "LeftDrag") {
         lit([&](float x, float y) { return std::min(Cover(x - cx), Cover(y - split)); });
     } else if (core == "Right") {
         lit([&](float x, float y) { return std::min(Cover(cx - x), Cover(y - split)); });
@@ -443,7 +444,7 @@ void Mouse(Canvas& c, std::string_view button) {
         c.Paint(Accent, [&](float x, float yy) { return Cover(RoundRect(x, yy, cx - hw + 1, y, 6, 8, 4)); });
     }
     c.Paint(Frame, [&](float x, float y) { return Cover(std::abs(body(x, y) + stroke * 0.5f) - stroke * 0.5f); });
-    if (core == "Move") {
+    if (core == "Move" || core == "LeftDrag") {
         Text(c, "\xe2\x86\x90", 14, cy, 24, 22, Ink);
         Text(c, "\xe2\x86\x92", 114, cy, 24, 22, Ink);
     }
@@ -492,6 +493,7 @@ void Shoulder(Canvas& c, std::string_view label) {
 
 std::atomic<long long> controls_guide_until_ms{0};
 bool controls_guide_drawn = false;
+bool chrmake_preview_drawn = false;
 u32 controls_guide_gen = 0;
 
 long long NowMs() {
@@ -509,6 +511,24 @@ bool Draw(const IconDef& icon, Canvas& c) {
         }
         if (icon.name == std::string_view{"KG_R_U"}) {
             Key(c, "Del", 64, 64, 56, 48);
+            return true;
+        }
+    }
+    if (chrmake_preview_drawn && device == 2) {
+        if (icon.name == std::string_view{"KG_RS"}) {
+            Mouse(c, "LeftDrag");
+            return true;
+        }
+        if (icon.name == std::string_view{"KG_L2"}) {
+            Mouse(c, "Wheel Down");
+            return true;
+        }
+        if (icon.name == std::string_view{"KG_R2"}) {
+            Mouse(c, "Wheel Up");
+            return true;
+        }
+        if (icon.name == std::string_view{"KG_R3"}) {
+            Mouse(c, "Middle");
             return true;
         }
     }
@@ -649,8 +669,10 @@ bool Update(u32 generation, Set& out) {
         return false;
     }
     const bool want_guide = NowMs() < controls_guide_until_ms.load(std::memory_order_relaxed);
-    if (want_guide != controls_guide_drawn) {
+    const bool want_chrmake = BbPortraitRemaster::IsChrMakePreviewActive();
+    if (want_guide != controls_guide_drawn || want_chrmake != chrmake_preview_drawn) {
         controls_guide_drawn = want_guide;
+        chrmake_preview_drawn = want_chrmake;
         ++controls_guide_gen;
     }
     u32 now = runtime_pad_prompt_generation() + controls_guide_gen * 0x10000u;
@@ -680,8 +702,10 @@ bool Update(u32 generation, Set& out) {
     u64 vhash = 14695981039346656037ULL;
     vhash = fnv_mix(vhash, &device, sizeof(device));
     const u8 guide_b = controls_guide_drawn ? 1u : 0u;
+    const u8 chrmake_b = chrmake_preview_drawn ? 1u : 0u;
     const int mlook = runtime_pad_mouse_look();
     vhash = fnv_mix(vhash, &guide_b, sizeof(guide_b));
+    vhash = fnv_mix(vhash, &chrmake_b, sizeof(chrmake_b));
     vhash = fnv_mix(vhash, &mlook, sizeof(mlook));
     for (std::size_t i = 0; i < IconCount; ++i) {
         if (icon_hashes[i] == 0) {

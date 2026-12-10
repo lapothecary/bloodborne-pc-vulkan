@@ -16,7 +16,7 @@ int bbgpu_video_active(void) { return 0; }
 int bbgpu_video_skip(void) { return 0; }
 unsigned long long bbgpu_world_us(void) { return now_us(); }
 int runtime_memory_low_info(uintptr_t va, int *prot, uintptr_t *end) { (void)va; (void)prot; (void)end; return 0; }
-void bbgpu_filter_pad(uint32_t *buttons, const uint8_t *sticks) { (void)buttons; (void)sticks; }
+void bbgpu_filter_pad(uint32_t *buttons, uint8_t *sticks) { (void)buttons; (void)sticks; }
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) { (void)pad_buffer; (void)reads; }
 const BbCoopApi *runtime_coop_api(void) { return NULL; }
 uintptr_t runtime_libc_base;
@@ -219,10 +219,18 @@ int main(void) {
     }
     mouse_wheel_step(1000000,0,2);
     assert(wheel_phase[1]==1 && mouse_key_down(MOUSE_WHEEL_DOWN));
-    mouse_wheel_step(1070000,0,0);
+    mouse_wheel_step(1000000+WHEEL_PRESS_US+2000,0,0);
     assert(!mouse_key_down(MOUSE_WHEEL_DOWN));
-    mouse_wheel_step(1140000,0,0);
+    mouse_wheel_step(1000000+WHEEL_PRESS_US+WHEEL_GAP_US+4000,0,0);
     assert(mouse_key_down(MOUSE_WHEEL_DOWN) && wheel_pending[1]==0);
+    /* Settle previous pulse to idle, then test queue cap + opposite-direction instant cancel. */
+    mouse_wheel_step(1100000,0,0);
+    mouse_wheel_step(1150000,0,0);
+    assert(wheel_phase[1]==0);
+    mouse_wheel_step(2000000,0,10);
+    assert(wheel_phase[1]==1 && wheel_pending[1]==WHEEL_MAX_PENDING-1);
+    mouse_wheel_step(2005000,1,0);
+    assert(wheel_pending[1]==0 && mouse_key_down(MOUSE_WHEEL_UP));
     /* Primary slot wins over alt mouse slot (`E, Mouse 4` -> `'K'` `"E"`), and `Mouse 4` resolves to `"X1"`. */
     {
         char lbl[32]={0};
@@ -347,6 +355,27 @@ int main(void) {
         memset(&ks,0,sizeof ks);
         x=128; y=128;
         assert(key_stick(&ks,t,1,1,0,0,&x,&y)==0 && x==128 && y==128);
+    }
+    /* Keys typed during overlay / IME text-dialog capture must NEVER latch and fire after close. */
+    {
+        memset((void *)key_latch,0,sizeof(key_latch));
+        capture=1;
+        SDL_Event ev;
+        memset(&ev,0,sizeof(ev));
+        ev.type=SDL_EVENT_KEY_DOWN;
+        ev.key.scancode=SDL_SCANCODE_RETURN;
+        ev.key.repeat=false;
+        key_watch(NULL,&ev);
+        assert(key_latch[SDL_SCANCODE_RETURN]==0);
+        /* Even a key latched right before capture opened is flushed during capture. */
+        key_latch[SDL_SCANCODE_RETURN]=1;
+        PadData d;
+        sample_host(&d);
+        assert(key_latch[SDL_SCANCODE_RETURN]==0 && d.buttons==0);
+        capture=0;
+        key_watch(NULL,&ev);
+        assert(key_latch[SDL_SCANCODE_RETURN]==1);
+        memset((void *)key_latch,0,sizeof(key_latch));
     }
     puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad, WASD SOCD");
 }

@@ -41,6 +41,7 @@
 #include "bbport_game_menu.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_overlay.h"
+#include "bbport_portrait_remaster.h"
 #include "bbport_toggles.h"
 #include "common/types.h"
 
@@ -61,8 +62,20 @@ constexpr Addr CursorName = 0x4934044;
 constexpr Addr MenuFlow = 0x5580e38, InputBlock = 0x5562878, Region = 0x5128948;
 constexpr Addr MenuSound = 0x557fc60, CursorMoveSound = 0x49344e4;
 
+// SliderComponent (0x1b2c500 ctor, vtable 0x539a090) & ComponentSelectorPanel (vtable 0x539b600):
+// covers ALL sliders in Bloodborne — ChrMake Slider_0..N panels, RGB SliderR/G/B pickers,
+// and System Options / Brightness Widgets/Slider rows.
+constexpr Addr SliderUpdate = 0x1adc970;
+constexpr std::uint8_t SliderUpdateEntry[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+constexpr Addr SliderSetValueFn = 0x1adcaa0;
+constexpr Addr SliderAdjustSound = 0x493387b;
+constexpr Addr SelectorPanelUpdate = 0x1b7a750;
+constexpr std::uint8_t SelectorPanelUpdateEntry[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+constexpr Addr ChildContainerRemoveFn = 0x1acdf70;
+
 enum : std::uint32_t {
-    Up = 0x10, Right = 0x20, Down = 0x40, Left = 0x80, Circle = 0x2000, Cross = 0x4000,
+    Up = 0x10, Right = 0x20, Down = 0x40, Left = 0x80,
+    L2 = 0x100, R2 = 0x200, Circle = 0x2000, Cross = 0x4000,
 };
 
 /// List component fields.
@@ -70,6 +83,30 @@ enum : std::size_t {
     Listener = 0x30, Count = 0x70, Cursor = 0x74, CursorOverride = 0x78, PerLine = 0x7c,
     Lines = 0x80, LineScroll = 0x84, RootType = 0xc8, RootData = 0xd0, Scroll = 0x24c,
     Provider = 0x258, Wraps = 0x2b0,
+};
+
+/// BaseComponent / SliderComponent / ComponentSelectorPanel fields (verified in boot.bin 1.09).
+enum : std::size_t {
+    CompModalA = 0x10,
+    CompModalB = 0x40,
+    CompChildContainer = 0x48,
+    CompActiveChildren = 0x50,
+    CompActiveChildCount = 0x98,
+    CompRootValue = 0x100, // embedded Scaleform Value (0x60 bytes: +0x48 type, +0x50 data)
+
+    SliderBarValue = 0xa70,
+    SliderTextValue = 0xad0,
+    SliderLeftArrowValue = 0xb30,
+    SliderRightArrowValue = 0xb90,
+    SliderMin = 0xbf0,
+    SliderMax = 0xbf4,
+    SliderCur = 0xbf8,
+    SliderStep = 0xbfc,
+
+    PanelMode = 0xa70,
+    PanelCursor = 0xa74,
+    PanelItemsBegin = 0xa80,
+    PanelItemsEnd = 0xa88,
 };
 
 Addr At(Addr offset) {
@@ -163,10 +200,32 @@ public:
         const Addr data = Field<Addr>(bytes, 0x50);
         return data ? Get<Addr>(data + 0x88) : 0;
     }
+    /// Native display object from a Scaleform Value stored inside a guest component (read-only).
+    static Addr DisplayObjectAt(Addr value_addr) {
+        if (value_addr < 0x10000) {
+            return 0;
+        }
+        if ((Get<std::uint32_t>(value_addr + 0x48) & 0x8f) != 10) {
+            return 0;
+        }
+        const Addr data = Get<Addr>(value_addr + 0x50);
+        return data ? Get<Addr>(data + 0x88) : 0;
+    }
+
     /// Its child at `path` ("Cursor", "Widgets/Slider/LeftArrow").
     void Child(const char* path, Value& out) {
         using Fn = void(PS4_SYSV_ABI*)(void*, const void*, const char*, int);
         reinterpret_cast<Fn>(At(FindChildFn))(out.Raw(), bytes, path, 0);
+    }
+    /// Finds a child of an embedded Scaleform Value at guest address `parent_value_addr`.
+    static void ChildOf(Addr parent_value_addr, const char* path, Value& out) {
+        if (parent_value_addr < 0x10000) {
+            return;
+        }
+        using Fn = void(PS4_SYSV_ABI*)(void*, const void*, const char*, int);
+        reinterpret_cast<Fn>(At(FindChildFn))(out.Raw(),
+                                              reinterpret_cast<const void*>(parent_value_addr),
+                                              path, 0);
     }
     void SetVisible(bool visible) {
         const Addr vtable = Field<Addr>(bytes, 0);
@@ -337,6 +396,26 @@ public:
             }
         }
         return best;
+    }
+
+    /// Whether `(x, y)` lies over a System Options `Widgets/Slider` sub-widget of `slot`.
+    bool PointOnWidgetsSlider(std::uint64_t slot, float x, float y) {
+        if (!MakerReady()) {
+            return false;
+        }
+        Value item;
+        MakeItem(slot, item);
+        if (!item.DisplayObject()) {
+            return false;
+        }
+        const auto on = [&](const char* path, float grow) {
+            Value part;
+            item.Child(path, part);
+            const Addr object = part.DisplayObject();
+            return object && Shown(object) && Contains(object, x, y, nullptr, grow);
+        };
+        return on("Widgets/Slider/LeftArrow", 14.0f) || on("Widgets/Slider/RightArrow", 14.0f) ||
+               on("Widgets/Slider/Bar", 10.0f) || on("Widgets/Slider", 6.0f);
     }
 
     /// The button a click at (x, y) on item `slot` presses: a slider's arrow or a combo box's
@@ -543,6 +622,57 @@ std::atomic<std::int64_t> wheel_or_nav_ms{0};
 std::atomic<float> nav_anchor_x{0.0f}, nav_anchor_y{0.0f};
 std::atomic<bool> nav_hover_locked{false};
 
+// Character Creation 3D preview direct 1:1 mouse orbit, wheel zoom & middle-click camera reset.
+std::atomic<bool> preview_drag_active{false};
+std::atomic<std::uint8_t> preview_drag_btn{0};
+std::atomic<float> preview_drag_dist{0.0f};
+std::atomic<std::int64_t> last_item_hover_ms{0};
+
+// Native 1:1 LMB click & drag state for Bloodborne's SliderComponent (0x1adc970).
+std::atomic<bool> slider_hook_installed{false};
+std::atomic<std::uint8_t*> slider_drag_comp{nullptr};
+std::atomic<std::int64_t> slider_drag_seen_ms{0};
+float slider_drag_x1 = 0.0f;
+float slider_drag_x2 = 0.0f;
+std::atomic<std::uint8_t*> slider_arrow_comp{nullptr};
+std::atomic<int> slider_arrow_dir{0};
+std::atomic<std::int64_t> slider_arrow_next_ms{0};
+
+bool IsSliderDragActive() {
+    if (!left_held.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (!slider_drag_comp.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return (NowMs() - slider_drag_seen_ms.load(std::memory_order_relaxed)) < 150;
+}
+
+void ClearSliderDrag() {
+    slider_drag_comp.store(nullptr, std::memory_order_relaxed);
+    slider_drag_seen_ms.store(0, std::memory_order_relaxed);
+    slider_arrow_comp.store(nullptr, std::memory_order_relaxed);
+    slider_arrow_dir.store(0, std::memory_order_relaxed);
+}
+
+bool InChrMakePreviewArea(float sx, float sy) {
+    if (!BbPortraitRemaster::IsChrMakePreviewActive()) {
+        return false;
+    }
+    if (IsSliderDragActive()) {
+        return false;
+    }
+    // Never steal clicks or wheel while the pointer is over ANY active Scaleform menu list,
+    // Origin class selector, slider, preset grid, or scrollbar.
+    if (NowMs() - last_item_hover_ms.load(std::memory_order_relaxed) < 120) {
+        return false;
+    }
+    // Across all Character Creation layouts (Contract, Origin, Appearance, Skin Colour, Face
+    // Details, Scale Adjustment, RGB Picker), the left and middle UI columns stay within x < 1090
+    // and the 3D hero viewport sits on the right (x ~= 1090..1880).
+    return sx >= 1090.0f && sx <= 1880.0f && sy >= 40.0f && sy <= 1040.0f;
+}
+
 constexpr std::int64_t ClickLifeMs = 250;
 
 bool InputBlocked() {
@@ -721,6 +851,11 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
         BbGameMenu::InCaptureCooldown()) {
         return;
     }
+    // While dragging a native SliderComponent (e.g. Brightness / Camera Speed / Volume inside
+    // System Options), ignore list hover/clicks so vertical cursor drift never jumps rows.
+    if (IsSliderDragActive()) {
+        return;
+    }
 
     // Direct 0-latency mouse-wheel navigation for ALL vertical single-column lists (`lines > 1`),
     // both scrollable (`count > lines`: popups, inventory) and single-screen (`count <= lines`:
@@ -758,6 +893,24 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
     }
     const float x = pointer_x.load(std::memory_order_relaxed);
     const float y = pointer_y.load(std::memory_order_relaxed);
+    if (BbPortraitRemaster::IsChrMakePreviewActive()) {
+        std::uint64_t hover_slot = 0;
+        bool over_ui = (list.ItemAt(x, y, hover_slot) >= 0);
+        if (!over_ui) {
+            Rect root_bounds{};
+            const Addr root = list.Root();
+            // Only treat `list.Root()` as a UI panel guard when it is an actual left/center menu
+            // container (NOT a full-screen MovieClip like top-level Appearance that spans across
+            // the right-side 3D portrait box at x > 1240).
+            if (root && Shown(root) && Contains(root, x, y, &root_bounds) &&
+                root_bounds.x2 <= 1240.0f && (root_bounds.x2 - root_bounds.x1) <= 1150.0f) {
+                over_ui = true;
+            }
+        }
+        if (over_ui) {
+            last_item_hover_ms.store(NowMs(), std::memory_order_relaxed);
+        }
+    }
     bool just_opened = false;
     Seen& s = GetSeen(component, x, y, just_opened);
     const bool clicked = TakeClick();
@@ -791,6 +944,9 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
                 const float left_pad = over_item ? 2.0f : 12.0f;
                 const bool over_sb = x >= sb_rect.x1 - left_pad && x <= sb_rect.x2 + 18.0f &&
                                      y >= sb_rect.y1 - 12.0f && y <= sb_rect.y2 + 12.0f;
+                if (over_sb && BbPortraitRemaster::IsChrMakePreviewActive()) {
+                    last_item_hover_ms.store(NowMs(), std::memory_order_relaxed);
+                }
                 if (clicked && over_sb && click.exchange(false, std::memory_order_relaxed)) {
                     nav_hover_locked.store(false, std::memory_order_relaxed);
                     if (y < track_y1) {
@@ -886,8 +1042,12 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
         }
         nav_hover_locked.store(false, std::memory_order_relaxed);
     } else {
-        click.store(false, std::memory_order_relaxed);
         nav_hover_locked.store(false, std::memory_order_relaxed);
+    }
+    const bool on_widgets_slider = clicked && slider_hook_installed.load(std::memory_order_relaxed) &&
+                                   list.PointOnWidgetsSlider(slot, x, y);
+    if (clicked && !on_widgets_slider) {
+        click.store(false, std::memory_order_relaxed);
     }
     s.last_slot = slot;
     static const bool trace = std::getenv("BB_MENU_POINTER_FILE") != nullptr;
@@ -897,13 +1057,544 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
     }
     const bool ok = list.MoveTo(index, slot);
     last_post_hover_cursor.store(list.CursorIndex(), std::memory_order_relaxed);
-    if (ok && clicked && !is_companion_tab_bar) {
+    if (ok && clicked && !is_companion_tab_bar && !on_widgets_slider) {
         const std::uint32_t button = list.ClickButton(slot, x, y, ConfirmButton());
         presses.fetch_or(button, std::memory_order_relaxed);
         // A held click on a slider's arrow keeps moving it.
         if (button == Left || button == Right) {
             repeat_press.store(button, std::memory_order_relaxed);
         }
+    }
+}
+
+struct SliderGeometry {
+    float track_x1 = 0.0f, track_x2 = 0.0f; ///< exact 0%..100% thumb/fill travel endpoints (stage px)
+    float grab_x1 = 0.0f, grab_x2 = 0.0f;   ///< clickable track + ornate finial span (stage px)
+    float bar_y1 = 0.0f, bar_y2 = 0.0f;
+    Rect hit_rect{};
+    Rect left_arrow{};
+    Rect right_arrow{};
+    bool has_left_arrow = false;
+    bool has_right_arrow = false;
+};
+
+/// Queries an object's local bounds (in local pixels = twips / 20) and its 2x4 Scaleform world
+/// matrix (in twips).
+bool LocalBoundsAndMatrix(Addr object, float local_px[4], float m[8]) {
+    const Addr get_bounds = VirtualFunction(object, 0x1f0);
+    if (!get_bounds) {
+        return false;
+    }
+    alignas(16) const float identity[8] = {1, 0, 0, 0, 0, 1, 0, 0};
+    alignas(16) float local_twips[4] = {};
+    using BoundsFn = void(PS4_SYSV_ABI*)(float*, void*, const float*);
+    reinterpret_cast<BoundsFn>(get_bounds)(local_twips, reinterpret_cast<void*>(object), identity);
+    if (!(local_twips[2] > local_twips[0]) || !(local_twips[3] > local_twips[1])) {
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        local_px[i] = local_twips[i] / 20.0f;
+    }
+    m[0] = 1.0f; m[1] = 0.0f; m[2] = 0.0f; m[3] = 0.0f;
+    m[4] = 0.0f; m[5] = 1.0f; m[6] = 0.0f; m[7] = 0.0f;
+    using MatrixFn = void(PS4_SYSV_ABI*)(void*, float*);
+    reinterpret_cast<MatrixFn>(At(WorldMatrixFn))(reinterpret_cast<void*>(object), m);
+    return true;
+}
+
+/// Computes stage-space track & arrow hitboxes for all four Bloodborne slider `.gfx` assets
+/// (exact local coordinates verified from `CUSA03173/dvdroot_ps4/menu/*.gfx`):
+///  - `chrmake_multislider.gfx` (`Slider_0..6`): `Bar` local X `[0, 428.6]`, thumb center `[35.0, 394.4]`.
+///  - `slider.gfx` (single slider): `Bar` local X `[0, 499.1]`, thumb center `[39.0, 462.1]`.
+///  - `colorselect.gfx` (`SliderR/G/B`): masked fill shifts `local_x1 < 0`; visible track `[0, 255.0]`.
+///  - `optionsetting.gfx` (`Widgets/Slider`): masked fill shifts `local_x1 < 0`; visible track `[0, 305.0]`.
+bool ComputeSliderGeometry(const std::uint8_t* slider, SliderGeometry& g) {
+    const Addr base = reinterpret_cast<Addr>(slider);
+    const Addr root_obj = Value::DisplayObjectAt(base + CompRootValue);
+    const Addr bar_obj = Value::DisplayObjectAt(base + SliderBarValue);
+    const Addr left_obj = Value::DisplayObjectAt(base + SliderLeftArrowValue);
+    const Addr right_obj = Value::DisplayObjectAt(base + SliderRightArrowValue);
+    const bool visible = (bar_obj && Shown(bar_obj)) || (root_obj && Shown(root_obj));
+    if (!visible) {
+        return false;
+    }
+    Rect la{}, ra{}, bar_r{}, root_r{};
+    const bool has_la = left_obj && StageBounds(left_obj, la);
+    const bool has_ra = right_obj && StageBounds(right_obj, ra);
+    const bool has_bar = bar_obj && StageBounds(bar_obj, bar_r);
+    const bool has_root = root_obj && StageBounds(root_obj, root_r);
+
+    float local_px[4] = {};
+    float m[8] = {};
+    if (bar_obj && LocalBoundsAndMatrix(bar_obj, local_px, m)) {
+        const float lx1 = local_px[0];
+        const float lx2 = local_px[2];
+        const float lw = lx2 - lx1;
+        const float ly_mid = (local_px[1] + local_px[3]) * 0.5f;
+        const auto to_stage_x = [&](float lx) {
+            return m[0] * lx + m[1] * ly_mid + (m[3] / 20.0f);
+        };
+
+        float track_lx1 = lx1;
+        float track_lx2 = lx2;
+        float grab_lx1 = lx1;
+        float grab_lx2 = lx2;
+
+        if (lx1 < -1.0f && lx2 > 20.0f) {
+            // Masked sliding fill bar (`colorselect.gfx` RGB or `optionsetting.gfx` Options/Brightness):
+            // the moving fill extends left of `x = 0` under a mask spanning `[0, mask_w]`.
+            track_lx1 = 0.0f;
+            track_lx2 = (has_la && has_ra && lx2 > 290.0f) ? (lx2 - 2.75f) : lx2;
+            grab_lx1 = 0.0f;
+            grab_lx2 = lx2;
+        } else if (!has_la && !has_ra && lw > 120.0f) {
+            // Ornate finial + horizontal rail (`chrmake_multislider.gfx` or `slider.gfx`):
+            // inset past the ~36 px decorative finials to the exact frame 1..100 thumb centers.
+            if (lw >= 400.0f && lw <= 460.0f) {
+                track_lx1 = lx1 + 35.0f;
+                track_lx2 = lx1 + 394.4f;
+            } else if (lw > 460.0f && lw <= 540.0f) {
+                track_lx1 = lx1 + 39.0f;
+                track_lx2 = lx1 + 462.1f;
+            } else {
+                const float inset = std::min(lw * 0.08f, 38.0f);
+                track_lx1 = lx1 + inset;
+                track_lx2 = lx2 - inset;
+            }
+            grab_lx1 = lx1;
+            grab_lx2 = lx2;
+        }
+
+        const float sx1 = to_stage_x(track_lx1);
+        const float sx2 = to_stage_x(track_lx2);
+        const float gx1 = to_stage_x(grab_lx1);
+        const float gx2 = to_stage_x(grab_lx2);
+        g.track_x1 = std::min(sx1, sx2);
+        g.track_x2 = std::max(sx1, sx2);
+        g.grab_x1 = std::min(gx1, gx2);
+        g.grab_x2 = std::max(gx1, gx2);
+        if (!(g.track_x2 - g.track_x1 > 10.0f)) {
+            return false;
+        }
+    } else if (has_la && has_ra && (ra.x1 - la.x2) > 20.0f) {
+        g.track_x1 = g.grab_x1 = la.x2;
+        g.track_x2 = g.grab_x2 = ra.x1;
+    } else if (has_root && (root_r.x2 - root_r.x1) > 40.0f) {
+        g.track_x1 = g.grab_x1 = root_r.x1 + 20.0f;
+        g.track_x2 = g.grab_x2 = root_r.x2 - 20.0f;
+    } else {
+        return false;
+    }
+
+    float y1 = 1e9f, y2 = -1e9f;
+    if (has_bar) {
+        y1 = std::min(y1, bar_r.y1);
+        y2 = std::max(y2, bar_r.y2);
+    }
+    if (has_la) {
+        y1 = std::min(y1, la.y1);
+        y2 = std::max(y2, la.y2);
+    }
+    if (has_ra) {
+        y1 = std::min(y1, ra.y1);
+        y2 = std::max(y2, ra.y2);
+    }
+    if (!(y2 > y1)) {
+        if (!has_root) {
+            return false;
+        }
+        y1 = root_r.y1;
+        y2 = root_r.y2;
+    }
+    g.bar_y1 = y1;
+    g.bar_y2 = y2;
+    g.left_arrow = la;
+    g.right_arrow = ra;
+    g.has_left_arrow = has_la;
+    g.has_right_arrow = has_ra;
+
+    // Expand vertical hit band generously over the slider bar and its row label, bounded by the
+    // slider's own root clip when reasonable (ChrMake slider rows are ~65-80 px tall).
+    float row_y1 = y1 - 24.0f;
+    float row_y2 = y2 + 14.0f;
+    if (has_root && (root_r.y2 - root_r.y1) >= 16.0f && (root_r.y2 - root_r.y1) <= 115.0f) {
+        row_y1 = std::min(row_y1, root_r.y1);
+        row_y2 = std::max(row_y2, root_r.y2);
+    }
+    const float x1 = has_la ? std::min(g.grab_x1, la.x1) : g.grab_x1;
+    const float x2 = has_ra ? std::max(g.grab_x2, ra.x2) : g.grab_x2;
+    g.hit_rect = {x1 - 14.0f, row_y1, x2 + 14.0f, row_y2};
+    return true;
+}
+
+/// Calls Bloodborne's native `SliderComponent::SetValue` (`0x1adcaa0`): clamps, updates `Text_0`
+/// and `Bar` timeline frame, invokes the `+0xc20` change callback (live 3D FaceGen / RGB / Option
+/// update), and queues a rate-limited slider tick sound (`0x190`).
+void CallSliderSetValue(std::uint8_t* slider, int target_val, bool allow_sound) {
+    const int min_v = Field<std::int32_t>(slider, SliderMin);
+    const int max_v = Field<std::int32_t>(slider, SliderMax);
+    const int step = std::max(1, Field<std::int32_t>(slider, SliderStep));
+    if (max_v <= min_v) {
+        return;
+    }
+    int snapped =
+        min_v + static_cast<int>(std::lround(double(target_val - min_v) / double(step))) * step;
+    snapped = std::clamp(snapped, min_v, max_v);
+    if (snapped == Field<std::int32_t>(slider, SliderCur)) {
+        return;
+    }
+    static std::int64_t last_sound_ms = 0;
+    const std::int64_t now = NowMs();
+    std::int64_t sound_id = -1;
+    if (allow_sound && (now - last_sound_ms) >= 55) {
+        sound_id = 0x190;
+        last_sound_ms = now;
+    }
+    using Fn = void(PS4_SYSV_ABI*)(void*, int, int, std::int64_t, const char*);
+    reinterpret_cast<Fn>(At(SliderSetValueFn))(
+        slider, snapped, 1 /*fire_callback*/, sound_id,
+        reinterpret_cast<const char*>(At(SliderAdjustSound)));
+}
+
+int SliderValueFromX(const std::uint8_t* slider, float x, float x1, float x2) {
+    const int min_v = Field<std::int32_t>(slider, SliderMin);
+    const int max_v = Field<std::int32_t>(slider, SliderMax);
+    const float span = std::max(1.0f, x2 - x1);
+    const float t = std::clamp((x - x1) / span, 0.0f, 1.0f);
+    return min_v + static_cast<int>(std::lround(double(t) * double(max_v - min_v)));
+}
+
+/// Switches focus on a `ComponentSelectorPanel` (`0x1b7a750`: ChrMake multi-slider lists and RGB
+/// color pickers) to `new_idx`, replicating `0x1b7a869..0x1b7aa38` exactly.
+void SelectPanelItem(std::uint8_t* panel, Addr items_begin, int count, int new_idx) {
+    if (new_idx < 0 || new_idx >= count) {
+        return;
+    }
+    const int old_idx = Field<std::int32_t>(panel, PanelCursor);
+    if (new_idx == old_idx) {
+        return;
+    }
+    std::memcpy(panel + PanelCursor, &new_idx, sizeof(new_idx));
+
+    if (Field<std::int32_t>(panel, PanelMode) == 0) {
+        const Addr old_item =
+            (old_idx >= 0 && old_idx < count) ? Get<Addr>(items_begin + std::size_t(old_idx) * 8) : 0;
+        if (old_item) {
+            using RemoveFn = void(PS4_SYSV_ABI*)(void*, void*);
+            reinterpret_cast<RemoveFn>(At(ChildContainerRemoveFn))(
+                panel + CompChildContainer, reinterpret_cast<void*>(old_item));
+        }
+        const Addr new_item = Get<Addr>(items_begin + std::size_t(new_idx) * 8);
+        if (new_item) {
+            const Addr arr_base = reinterpret_cast<Addr>(panel + CompActiveChildren);
+            const std::size_t pad = (0ull - arr_base) & 7ull;
+            auto* slots = reinterpret_cast<Addr*>(arr_base + pad);
+            auto* active_count = reinterpret_cast<std::uint64_t*>(panel + CompActiveChildCount);
+            bool already = false;
+            for (std::uint64_t k = 0; k < *active_count && k < 8; ++k) {
+                if (slots[k] == new_item) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already && *active_count < 8) {
+                slots[*active_count] = new_item;
+                ++(*active_count);
+            }
+        }
+    }
+
+    const auto* cursor_name = reinterpret_cast<const char*>(At(CursorName));
+    for (int i = 0; i < count; ++i) {
+        const Addr item_addr = Get<Addr>(items_begin + std::size_t(i) * 8);
+        if (!item_addr) {
+            continue;
+        }
+        Value cursor;
+        Value::ChildOf(item_addr + CompRootValue, cursor_name, cursor);
+        cursor.SetVisible(i == new_idx);
+    }
+
+    auto* sound = reinterpret_cast<std::int32_t*>(At(MenuSound));
+    if (sound[1] <= 0) {
+        sound[0] = 0;
+        sound[1] = 0;
+        *reinterpret_cast<Addr*>(At(MenuSound) + 8) = At(CursorMoveSound);
+    }
+}
+
+/// Computes stage-space bounds for a child item of `ComponentSelectorPanel`.
+bool SelectorItemBounds(Addr item_addr, Rect& out) {
+    if (item_addr < 0x10000) {
+        return false;
+    }
+    const Addr root_obj = Value::DisplayObjectAt(item_addr + CompRootValue);
+    if (!root_obj || !Shown(root_obj)) {
+        return false;
+    }
+    Value cursor;
+    Value::ChildOf(item_addr + CompRootValue, reinterpret_cast<const char*>(At(CursorName)), cursor);
+    const Addr cur_obj = cursor.DisplayObject();
+    if (cur_obj && StageBounds(cur_obj, out) && (out.x2 - out.x1) > 20.0f &&
+        (out.y2 - out.y1) > 10.0f) {
+        return true;
+    }
+    return StageBounds(root_obj, out);
+}
+
+/// Pre-hook on `ComponentSelectorPanel::Update` (`0x1b7a750`): hover, click-to-focus (passing the
+/// click straight through to `OnSliderUpdate` on the same frame!), and mouse-wheel navigation for
+/// ChrMake multi-slider panels (`Slider_0..N`) and RGB color pickers (`SliderR/G/B`).
+void PS4_SYSV_ABI OnComponentSelectorUpdate(std::uint64_t,
+                                            const Core::GuestRegisterSnapshot* registers) {
+    auto* panel = reinterpret_cast<std::uint8_t*>(registers->rdi);
+    const auto* input = reinterpret_cast<const std::uint8_t*>(registers->rsi);
+    if (!panel || InputBlocked()) {
+        return;
+    }
+    list_focus_ms.store(NowMs(), std::memory_order_relaxed);
+    if (!input || !*input) {
+        return;
+    }
+    if (Field<Addr>(panel, CompModalA) != 0 || Field<Addr>(panel, CompModalB) != 0) {
+        return;
+    }
+    if (BbOverlay::CapturesInput() || BbGameMenu::CapturesInput() ||
+        BbGameMenu::InCaptureCooldown()) {
+        return;
+    }
+    const Addr items_begin = Field<Addr>(panel, PanelItemsBegin);
+    const Addr items_end = Field<Addr>(panel, PanelItemsEnd);
+    if (items_begin < 0x10000 || items_end <= items_begin || ((items_end - items_begin) & 7) != 0) {
+        return;
+    }
+    const int count = static_cast<int>((items_end - items_begin) / 8);
+    if (count <= 0 || count > 32) {
+        return;
+    }
+    const int cur = Field<std::int32_t>(panel, PanelCursor);
+
+    // Direct 0-latency mouse wheel steps up/down between sliders in the panel.
+    if (count > 1 && !IsSliderDragActive() && !BbGameMenu::DirectWheelScrollActive()) {
+        direct_list_wheel_ms.store(NowMs(), std::memory_order_relaxed);
+        if (const int w = wheel_steps.exchange(0, std::memory_order_relaxed); w != 0) {
+            const int next = std::clamp(cur - w, 0, count - 1);
+            SelectPanelItem(panel, items_begin, count, next);
+            wheel_or_nav_ms.store(NowMs(), std::memory_order_relaxed);
+            nav_anchor_x.store(pointer_x.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+            nav_anchor_y.store(pointer_y.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+            nav_hover_locked.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    if (!pointer_in.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const float x = pointer_x.load(std::memory_order_relaxed);
+    const float y = pointer_y.load(std::memory_order_relaxed);
+
+    Rect panel_bounds{1e9f, 1e9f, -1e9f, -1e9f};
+    bool have_any = false;
+    int hit_idx = -1;
+    float best_dy = 1e9f;
+    for (int i = 0; i < count; ++i) {
+        const Addr item_addr = Get<Addr>(items_begin + std::size_t(i) * 8);
+        Rect r{};
+        if (!SelectorItemBounds(item_addr, r)) {
+            continue;
+        }
+        panel_bounds = {std::min(panel_bounds.x1, r.x1), std::min(panel_bounds.y1, r.y1),
+                        std::max(panel_bounds.x2, r.x2), std::max(panel_bounds.y2, r.y2)};
+        have_any = true;
+        if (x >= r.x1 - 12.0f && x <= r.x2 + 12.0f && y >= r.y1 - 4.0f && y <= r.y2 + 4.0f) {
+            const float dy = std::fabs((r.y1 + r.y2) * 0.5f - y);
+            if (hit_idx < 0 || dy < best_dy) {
+                hit_idx = i;
+                best_dy = dy;
+            }
+        }
+    }
+    if (have_any && x >= panel_bounds.x1 - 18.0f && x <= panel_bounds.x2 + 18.0f &&
+        y >= panel_bounds.y1 - 14.0f && y <= panel_bounds.y2 + 14.0f) {
+        last_item_hover_ms.store(NowMs(), std::memory_order_relaxed);
+    }
+
+    // Never switch rows while the user is actively dragging a slider bar.
+    if (IsSliderDragActive()) {
+        return;
+    }
+
+    bool just_opened = false;
+    Seen& s = GetSeen(panel, x, y, just_opened);
+    const bool clicked = TakeClick();
+    if (just_opened) {
+        s.last_slot = hit_idx >= 0 ? static_cast<std::uint64_t>(hit_idx) : ~0ull;
+        if (!nav_hover_locked.load(std::memory_order_relaxed)) {
+            nav_anchor_x.store(x, std::memory_order_relaxed);
+            nav_anchor_y.store(y, std::memory_order_relaxed);
+        }
+    }
+    const float dx = x - s.x, dy = y - s.y;
+    const bool moved = !just_opened && (dx * dx + dy * dy) >= 3.0f * 3.0f;
+    if (moved) {
+        s.x = x;
+        s.y = y;
+    }
+
+    if (hit_idx < 0) {
+        return;
+    }
+    if (clicked) {
+        nav_hover_locked.store(false, std::memory_order_relaxed);
+        s.last_slot = static_cast<std::uint64_t>(hit_idx);
+        // Focus the clicked row NOW (leaving `click = true`) so `BaseComponent::Update` invokes
+        // this row's `SliderComponent::Update` immediately on the exact same frame!
+        SelectPanelItem(panel, items_begin, count, hit_idx);
+        return;
+    }
+    if (!moved || pad_steering.load(std::memory_order_relaxed)) {
+        if (pad_steering.load(std::memory_order_relaxed)) {
+            s.last_slot = static_cast<std::uint64_t>(hit_idx);
+        }
+        return;
+    }
+    if (nav_hover_locked.load(std::memory_order_relaxed)) {
+        const std::int64_t since_nav = NowMs() - wheel_or_nav_ms.load(std::memory_order_relaxed);
+        const float adx = x - nav_anchor_x.load(std::memory_order_relaxed);
+        const float ady = y - nav_anchor_y.load(std::memory_order_relaxed);
+        if (since_nav < 300 || (adx * adx + ady * ady) < 18.0f * 18.0f) {
+            s.last_slot = static_cast<std::uint64_t>(hit_idx);
+            return;
+        }
+    }
+    if (static_cast<std::uint64_t>(hit_idx) == s.last_slot && cur != hit_idx) {
+        const float adx = x - nav_anchor_x.load(std::memory_order_relaxed);
+        const float ady = y - nav_anchor_y.load(std::memory_order_relaxed);
+        const float req = nav_hover_locked.load(std::memory_order_relaxed) ? 45.0f : 15.0f;
+        if (adx * adx + ady * ady < req * req) {
+            return;
+        }
+    }
+    nav_hover_locked.store(false, std::memory_order_relaxed);
+    s.last_slot = static_cast<std::uint64_t>(hit_idx);
+    SelectPanelItem(panel, items_begin, count, hit_idx);
+}
+
+/// Pre-hook on `SliderComponent::Update` (`0x1adc970`): native 1:1 LMB click & smooth sticky drag
+/// plus arrow click/hold-repeat for ALL sliders in Bloodborne (ChrMake `Slider_0..N`, RGB
+/// `SliderR/G/B`, and System Options / Brightness `Widgets/Slider`).
+void PS4_SYSV_ABI OnSliderUpdate(std::uint64_t, const Core::GuestRegisterSnapshot* registers) {
+    auto* slider = reinterpret_cast<std::uint8_t*>(registers->rdi);
+    const auto* input = reinterpret_cast<const std::uint8_t*>(registers->rsi);
+    if (!slider || InputBlocked()) {
+        ClearSliderDrag();
+        return;
+    }
+    list_focus_ms.store(NowMs(), std::memory_order_relaxed);
+    if (!input || !*input) {
+        if (slider_drag_comp.load(std::memory_order_relaxed) == slider) {
+            ClearSliderDrag();
+        }
+        return;
+    }
+    if (BbOverlay::CapturesInput() || BbGameMenu::CapturesInput() ||
+        BbGameMenu::InCaptureCooldown()) {
+        ClearSliderDrag();
+        return;
+    }
+    if (!left_held.load(std::memory_order_relaxed)) {
+        if (slider_drag_comp.load(std::memory_order_relaxed) == slider) {
+            ClearSliderDrag();
+        }
+        if (slider_arrow_comp.load(std::memory_order_relaxed) == slider) {
+            slider_arrow_comp.store(nullptr, std::memory_order_relaxed);
+            slider_arrow_dir.store(0, std::memory_order_relaxed);
+        }
+    }
+    if (!pointer_in.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    SliderGeometry g{};
+    if (!ComputeSliderGeometry(slider, g)) {
+        return;
+    }
+    const float x = pointer_x.load(std::memory_order_relaxed);
+    const float y = pointer_y.load(std::memory_order_relaxed);
+    const std::int64_t now = NowMs();
+
+    const bool over_slider = x >= g.hit_rect.x1 && x <= g.hit_rect.x2 && y >= g.hit_rect.y1 &&
+                             y <= g.hit_rect.y2;
+    if (over_slider) {
+        last_item_hover_ms.store(now, std::memory_order_relaxed);
+    }
+
+    // Active sticky drag: track mouse X 1:1 even if the cursor drifts vertically or past 0%/100%.
+    if (slider_drag_comp.load(std::memory_order_relaxed) == slider &&
+        left_held.load(std::memory_order_relaxed)) {
+        click.store(false, std::memory_order_relaxed);
+        slider_drag_seen_ms.store(now, std::memory_order_relaxed);
+        slider_drag_x1 = g.track_x1;
+        slider_drag_x2 = g.track_x2;
+        last_item_hover_ms.store(now, std::memory_order_relaxed);
+        const int target = SliderValueFromX(slider, x, slider_drag_x1, slider_drag_x2);
+        CallSliderSetValue(slider, target, true);
+        return;
+    }
+
+    // Active arrow hold-repeat: holding LMB on `<` or `>` smoothly steps by +/-step.
+    if (slider_arrow_comp.load(std::memory_order_relaxed) == slider &&
+        slider_arrow_dir.load(std::memory_order_relaxed) != 0 &&
+        left_held.load(std::memory_order_relaxed)) {
+        if (now >= slider_arrow_next_ms.load(std::memory_order_relaxed)) {
+            const int cur = Field<std::int32_t>(slider, SliderCur);
+            const int step = std::max(1, Field<std::int32_t>(slider, SliderStep));
+            CallSliderSetValue(slider, cur + slider_arrow_dir.load(std::memory_order_relaxed) * step,
+                               true);
+            slider_arrow_next_ms.store(now + 50, std::memory_order_relaxed);
+        }
+        return;
+    }
+
+    const bool clicked = TakeClick();
+    if (!clicked || !over_slider) {
+        return;
+    }
+
+    const bool on_left = g.has_left_arrow && x >= g.left_arrow.x1 - 12.0f &&
+                         x <= g.left_arrow.x2 + 2.0f && y >= g.left_arrow.y1 - 8.0f &&
+                         y <= g.left_arrow.y2 + 8.0f;
+    const bool on_right = g.has_right_arrow && x >= g.right_arrow.x1 - 2.0f &&
+                          x <= g.right_arrow.x2 + 12.0f && y >= g.right_arrow.y1 - 8.0f &&
+                          y <= g.right_arrow.y2 + 8.0f;
+    if (on_left || on_right) {
+        if (!click.exchange(false, std::memory_order_relaxed)) {
+            return;
+        }
+        nav_hover_locked.store(false, std::memory_order_relaxed);
+        const int dir = on_left ? -1 : 1;
+        const int cur = Field<std::int32_t>(slider, SliderCur);
+        const int step = std::max(1, Field<std::int32_t>(slider, SliderStep));
+        CallSliderSetValue(slider, cur + dir * step, true);
+        slider_arrow_comp.store(slider, std::memory_order_relaxed);
+        slider_arrow_dir.store(dir, std::memory_order_relaxed);
+        slider_arrow_next_ms.store(now + 320, std::memory_order_relaxed);
+        return;
+    }
+
+    if (x >= g.grab_x1 - 4.0f && x <= g.grab_x2 + 4.0f) {
+        if (!click.exchange(false, std::memory_order_relaxed)) {
+            return;
+        }
+        nav_hover_locked.store(false, std::memory_order_relaxed);
+        slider_drag_x1 = g.track_x1;
+        slider_drag_x2 = g.track_x2;
+        slider_drag_comp.store(slider, std::memory_order_relaxed);
+        slider_drag_seen_ms.store(now, std::memory_order_relaxed);
+        const int target = SliderValueFromX(slider, x, slider_drag_x1, slider_drag_x2);
+        CallSliderSetValue(slider, target, true);
     }
 }
 
@@ -961,7 +1652,19 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
     switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION:
         if (!bbgpu_mouse_captured()) {
+            const float prev_x = pointer_x.load(std::memory_order_relaxed);
+            const float prev_y = pointer_y.load(std::memory_order_relaxed);
+            const bool had_ptr = pointer_in.load(std::memory_order_relaxed);
             SetPointer(window, event.motion.x, event.motion.y);
+            if (preview_drag_active.load(std::memory_order_relaxed) && had_ptr) {
+                const float dx_stage = pointer_x.load(std::memory_order_relaxed) - prev_x;
+                const float dy_stage = pointer_y.load(std::memory_order_relaxed) - prev_y;
+                preview_drag_dist.store(
+                    preview_drag_dist.load(std::memory_order_relaxed) +
+                        std::hypot(dx_stage, dy_stage),
+                    std::memory_order_relaxed);
+                BbPortraitRemaster::AddChrMakeMouseRotate(dx_stage, dy_stage);
+            }
         }
         return 0;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
@@ -986,16 +1689,55 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
     }
     const bool ours = !bbgpu_mouse_captured() && !BbOverlay::InputSuppressed() &&
                       !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() && InMenu();
-    if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
-        left_held.store(false, std::memory_order_relaxed);
-        repeat_press.store(0, std::memory_order_relaxed);
-        return ours ? 1 : 0;
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        bool consumed_preview = false;
+        if (preview_drag_active.load(std::memory_order_relaxed) &&
+            event.button.button == preview_drag_btn.load(std::memory_order_relaxed)) {
+            const float moved = preview_drag_dist.exchange(0.0f, std::memory_order_relaxed);
+            preview_drag_active.store(false, std::memory_order_relaxed);
+            preview_drag_btn.store(0, std::memory_order_relaxed);
+            if (event.button.button == SDL_BUTTON_MIDDLE && moved < 6.0f &&
+                BbPortraitRemaster::IsChrMakePreviewActive()) {
+                BbPortraitRemaster::RequestChrMakeCameraReset();
+            }
+            consumed_preview = true;
+        }
+        if (event.button.button == SDL_BUTTON_LEFT) {
+            left_held.store(false, std::memory_order_relaxed);
+            repeat_press.store(0, std::memory_order_relaxed);
+            ClearSliderDrag();
+            return (ours || consumed_preview) ? 1 : 0;
+        }
+        return (ours || consumed_preview) ? 1 : 0;
     }
     if (!ours) {
         return 0;
     }
     if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         SetPointer(window, event.button.x, event.button.y);
+        const float px = pointer_x.load(std::memory_order_relaxed);
+        const float py = pointer_y.load(std::memory_order_relaxed);
+        const bool chrmake_live = BbPortraitRemaster::IsChrMakePreviewActive();
+        const bool in_preview = InChrMakePreviewArea(px, py);
+
+        // Character Creation 3D preview clean PC-native mouse controls:
+        //   - LMB drag on preview (or MMB drag anywhere): direct 1:1 orbit (CSMenuAsmModelRend::Rotate)
+        //   - MMB click (no drag): reset camera (CSMenuAsmModelRend::ResetCamera, native R3)
+        //   - Wheel up/down on preview: instant 0-latency zoom in/out (CSMenuAsmModelRend::Zoom)
+        //   - RMB click anywhere: ALWAYS Return / Back (consistent across every menu in the game)
+        if (chrmake_live && event.button.button == SDL_BUTTON_MIDDLE) {
+            preview_drag_dist.store(0.0f, std::memory_order_relaxed);
+            preview_drag_btn.store(SDL_BUTTON_MIDDLE, std::memory_order_relaxed);
+            preview_drag_active.store(true, std::memory_order_relaxed);
+            return 1;
+        }
+        if (in_preview && event.button.button == SDL_BUTTON_LEFT) {
+            preview_drag_dist.store(0.0f, std::memory_order_relaxed);
+            preview_drag_btn.store(SDL_BUTTON_LEFT, std::memory_order_relaxed);
+            preview_drag_active.store(true, std::memory_order_relaxed);
+            return 1;
+        }
+
         if (event.button.button == SDL_BUTTON_LEFT) {
             left_held.store(true, std::memory_order_relaxed);
             click_ms.store(NowMs(), std::memory_order_relaxed);
@@ -1006,20 +1748,23 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
         }
         return 1;
     }
-    if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-        return 1;
-    }
     if (event.type == SDL_EVENT_MOUSE_WHEEL) {
         const float notches =
             event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y;
         if (notches != 0.0f) {
+            const float px = pointer_x.load(std::memory_order_relaxed);
+            const float py = pointer_y.load(std::memory_order_relaxed);
+            if (InChrMakePreviewArea(px, py)) {
+                BbPortraitRemaster::AddChrMakeMouseZoomNotches(notches);
+                return 1;
+            }
             const int step = notches > 0.0f ? 1 : -1;
             const int cur = wheel_steps.load(std::memory_order_relaxed);
             const int next = (cur != 0 && (cur > 0) != (step > 0)) ? step : std::clamp(cur + step, -6, 6);
             wheel_steps.store(next, std::memory_order_relaxed);
             wheel_or_nav_ms.store(NowMs(), std::memory_order_relaxed);
-            nav_anchor_x.store(pointer_x.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            nav_anchor_y.store(pointer_y.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            nav_anchor_x.store(px, std::memory_order_relaxed);
+            nav_anchor_y.store(py, std::memory_order_relaxed);
             nav_hover_locked.store(true, std::memory_order_relaxed);
         }
         return 1;
@@ -1069,7 +1814,7 @@ void ReadTestFile() {
 
 /// The pad state the game reads (pad thread): the pointer's presses, each held long enough for
 /// the game to see it, with a gap after.
-void OnPad(std::uint32_t* buttons, const std::uint8_t* sticks) {
+void OnPad(std::uint32_t* buttons, std::uint8_t* sticks) {
     const auto off_centre = [](std::uint8_t v) { return v < 64 || v > 192; };
     const bool raw_steering = (*buttons & (Up | Right | Down | Left)) || off_centre(sticks[0]) ||
                               off_centre(sticks[1]);
@@ -1087,8 +1832,18 @@ void OnPad(std::uint32_t* buttons, const std::uint8_t* sticks) {
         wheel_steps.store(0, std::memory_order_relaxed);
         repeat_press.store(0, std::memory_order_relaxed);
         pad_steering.store(false, std::memory_order_relaxed);
+        preview_drag_active.store(false, std::memory_order_relaxed);
+        preview_drag_dist.store(0.0f, std::memory_order_relaxed);
+        ClearSliderDrag();
+        BbPortraitRemaster::ClearChrMakeMouseInput();
         holding = 0;
         return;
+    }
+    if (!BbPortraitRemaster::IsChrMakePreviewActive()) {
+        preview_drag_active.store(false, std::memory_order_relaxed);
+        preview_drag_dist.store(0.0f, std::memory_order_relaxed);
+        ClearSliderDrag();
+        BbPortraitRemaster::ClearChrMakeMouseInput();
     }
     constexpr std::int64_t PressMs = 45, GapMs = 35, RepeatDelayMs = 400, RepeatMs = 120;
     if (holding && now >= until_ms) {
@@ -1141,10 +1896,17 @@ void Install() {
         std::printf("Menu pointer: the game's list update differs (another build): off\n");
         return;
     }
+    const bool slider_ok = Core::InstallGuestCodeHook(reinterpret_cast<void*>(At(SliderUpdate)),
+                                                      SliderUpdateEntry, 0, OnSliderUpdate);
+    const bool panel_ok = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(At(SelectorPanelUpdate)), SelectorPanelUpdateEntry, 0,
+        OnComponentSelectorUpdate);
+    slider_hook_installed.store(slider_ok, std::memory_order_relaxed);
     bbgpu_add_event_filter(OnEvent);
     bbgpu_add_pointer_query(PointerWanted);
     bbgpu_add_pad_filter(OnPad);
-    std::printf("Menu pointer: on (the mouse points and clicks in the game's menus)\n");
+    std::printf("Menu pointer: on (lists=1, sliders=%d, panels=%d)\n", slider_ok ? 1 : 0,
+                panel_ok ? 1 : 0);
 }
 
 int PostHoverCursor(const void* list, int fallback) {

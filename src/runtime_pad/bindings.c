@@ -215,19 +215,32 @@ static void load_bindings(void) {
     ensure_nav_key(IN_LEFT,SDL_SCANCODE_LEFT);
     ensure_nav_key(IN_RIGHT,SDL_SCANCODE_RIGHT);
 }
-/* The mouse while the window holds it: buttons, and the wheel as short presses (one per notch,
- * each held and released for a few frames so the game sees it). */
+/* The mouse while the window holds it: buttons, and the wheel as snappy short presses (one per
+ * notch, 22 ms press + 18 ms release = 40 ms/notch — 3x faster than 120 ms, still reliable at
+ * 30..360+ FPS, capped at 2 queued notches with instant opposite-direction cancel so quick-item
+ * cycling never trails behind in a long sluggish queue). */
 static SDL_MouseButtonFlags mouse_buttons;
 static int wheel_pending[2], wheel_phase[2]; /* [up, down]; phase: 0 idle, else press/release */
 static uint64_t wheel_until[2];
+enum { WHEEL_PRESS_US = 22000, WHEEL_GAP_US = 18000, WHEEL_MAX_PENDING = 2 };
 static void mouse_wheel_step(uint64_t now, int up, int down) {
-    wheel_pending[0]+=up; wheel_pending[1]+=down;
-    for (int i=0;i<2;++i) {
-        if (wheel_pending[i]>8) wheel_pending[i]=8;
-        if (wheel_phase[i] && now<wheel_until[i]) continue;
-        if (wheel_phase[i]==1) { wheel_phase[i]=2; wheel_until[i]=now+60000; } /* released */
-        else if (wheel_pending[i]>0) { --wheel_pending[i]; wheel_phase[i]=1; wheel_until[i]=now+60000; }
-        else wheel_phase[i]=0;
+    if (up > 0) wheel_pending[1] = 0;
+    if (down > 0) wheel_pending[0] = 0;
+    wheel_pending[0] += up;
+    wheel_pending[1] += down;
+    for (int i = 0; i < 2; ++i) {
+        if (wheel_pending[i] > WHEEL_MAX_PENDING) wheel_pending[i] = WHEEL_MAX_PENDING;
+        if (wheel_phase[i] && now < wheel_until[i]) continue;
+        if (wheel_phase[i] == 1) {
+            wheel_phase[i] = 2;
+            wheel_until[i] = now + WHEEL_GAP_US; /* released */
+        } else if (wheel_pending[i] > 0) {
+            --wheel_pending[i];
+            wheel_phase[i] = 1;
+            wheel_until[i] = now + WHEEL_PRESS_US;
+        } else {
+            wheel_phase[i] = 0;
+        }
     }
 }
 static int mouse_key_down(int code) {
@@ -244,6 +257,9 @@ static atomic_int steam_only_now;
 static bool key_watch(void *userdata, SDL_Event *e) {
     (void)userdata;
     if (atomic_load_explicit(&steam_only_now,memory_order_relaxed)) return true;
+    /* Never latch keys typed into overlays, God Menu, Co-op HUD, or IME text dialogs
+     * (otherwise Enter/Esc/letters fire into the game as phantom Cross/Circle once capture ends). */
+    if (bbgpu_overlay_captures_input()) return true;
     if (e->type==SDL_EVENT_KEY_DOWN && !e->key.repeat && (int)e->key.scancode<SDL_SCANCODE_COUNT)
         key_latch[e->key.scancode]=1;
     return true;

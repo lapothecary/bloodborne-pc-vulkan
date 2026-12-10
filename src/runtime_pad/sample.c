@@ -114,6 +114,7 @@ static void sample_host(PadData *d) {
     if (bbgpu_overlay_captures_input()) {
         filter_captured_mouse_buttons(raw_mouse,0,&mouse_capture_mask,&prev_mouse_active);
         memset(&map_hold,0,sizeof(map_hold));
+        memset((void *)key_latch,0,sizeof(key_latch));
         apply_mouse_look(d,0,0,d->timestamp,0);
         return;
     } /* menu open: neutral input */
@@ -407,6 +408,8 @@ static void sample(PadData *d) {
     /* Game modules (a menu pointer's presses) + optional Yharnam Together Seamless Co-op input. */
     uint8_t sticks[4]={d->left_x,d->left_y,d->right_x,d->right_y};
     bbgpu_filter_pad(&d->buttons,sticks);
+    if (d->buttons & BTN_L2) d->l2=255;
+    if (d->buttons & BTN_R2) d->r2=255;
     if (bbcoop_active()) {
         uint32_t auto_btn=0;
         uint8_t auto_sticks[4]={128,128,128,128};
