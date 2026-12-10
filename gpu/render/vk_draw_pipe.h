@@ -371,13 +371,21 @@ private:
                     WakeResolversIfSleeping();
                     for (u32 spins = 0; slot.state.load(std::memory_order_acquire) != SlotDone;
                          ++spins) {
-                        if ((spins & 63u) == 0) {
+                        // Wake often while the resolver is expected within microseconds, then
+                        // rarely: a preempted resolver still counts as sleeping, and a wake per
+                        // 64 spins became a 150k/s syscall storm during a starvation stall.
+                        if ((spins < 4096u) ? ((spins & 63u) == 0u) : ((spins & 1023u) == 0u)) {
                             WakeResolversIfSleeping();
                         }
-                        if (spins < 4096) {
+                        if (spins < 4096u) {
                             __builtin_ia32_pause();
-                        } else {
+                        } else if (spins < 16384u) {
                             std::this_thread::yield();
+                        } else {
+                            // Long wait (well over 1 ms; normal is < 0.1 ms): really block for
+                            // 100 us so the resolve worker gets this core (on Windows yield only
+                            // hands the CPU to threads queued on the same processor).
+                            Common::AccurateSleep(std::chrono::microseconds(100), nullptr, false);
                         }
                     }
                     if (w0) {

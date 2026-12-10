@@ -1024,10 +1024,12 @@ void bb_win32_background_thread(void) {
 }
 
 void bb_win32_critical_thread(int level) {
+    // Never THREAD_PRIORITY_TIME_CRITICAL: bb:Present waits (atomic wait = yield/Sleep(0) polling
+    // under MinGW libc++) on Stage B, which waits on bb:Resolve0 (ABOVE_NORMAL). A TIME_CRITICAL
+    // waiter on the shared 0xfc0 RHI pool starved Resolve0 until the Windows balance-set manager
+    // boosted it (~4 s): periodic 2.5-5.8 s freezes on 6-core / 2-CCX CPUs with an FPS cap (v1.2.7).
     SetThreadPriority(GetCurrentThread(),
-                      level >= 3   ? THREAD_PRIORITY_TIME_CRITICAL
-                      : level >= 2 ? THREAD_PRIORITY_HIGHEST
-                                   : THREAD_PRIORITY_ABOVE_NORMAL);
+                      level >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
 void bb_win32_pin_gpu_comm_core(void) {

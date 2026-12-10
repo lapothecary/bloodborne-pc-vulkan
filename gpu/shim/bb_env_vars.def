@@ -543,7 +543,7 @@ BB_ENV(BB_EFFECT_STEP_GATE, TUNING, "=0: off (default on): step particle emitter
 BB_ENV(BB_SSR_SHADING_RATE, TUNING, "=auto|2x2|2x1|1x2|1x1: VK_KHR_fragment_shading_rate block size for SSR raymarch pass (auto: 2x2 >=4K, 2x1 >=1440p)")
 BB_ENV(BB_REFLEX_GPU_WAKE, TUNING, "=0: off (default on): wake NVIDIA Reflex sleep early once the just-submitted frame's GPU work completes")
 BB_ENV(BB_REFLEX_CAP, TUNING, "=factor (default 2.0, 0=legacy 20 ms): bound Reflex sleep timeout by factor * smoothed frame time")
-BB_ENV(BB_PRESENT_PRIORITY, TUNING, "=0: off (default on): raise Windows Present/Vblank thread priority to reduce wake jitter")
+BB_ENV(BB_PRESENT_PRIORITY, TUNING, "=1: opt-in (default off): raise Windows Present/Vblank threads to HIGHEST (never TIME_CRITICAL)")
 BB_ENV(BB_PRECISE_VBLANK, TUNING, "=0: off (default on): use high-precision sleep grid for <=120 Hz vblank-paced modes")
 BB_ENV(BB_CACHE_META_MEMORY, TUNING, "=0: off (default on): keep shader cache .meta records and filename index in RAM during gameplay")
 BB_ENV(BB_KEY_SOCD, TUNING, "=0: off (default on): last-input priority (SOCD) and straight-line 180-degree reversals on keyboard WASD movement")

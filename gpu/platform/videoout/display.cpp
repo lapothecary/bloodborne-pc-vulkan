@@ -312,11 +312,12 @@ void Display::PresentThread(std::stop_token stop) {
     Common::SetCurrentThreadName("bb:Present");
     BbThreads::PinToPresentCore();
 #ifdef _WIN32
-    // On Windows the present thread runs at Normal priority by default and can wake up to ~5 ms
-    // late behind worker threads; raise it unless BB_PRESENT_PRIORITY=0.
+    // bb:Present already runs ABOVE_NORMAL (PinToPresentCore), equal to Stage B and the resolve
+    // workers it waits on. Raising it above them is a priority inversion (see
+    // bb_win32_critical_thread): opt-in only, BB_PRESENT_PRIORITY=1 (HIGHEST).
     const char* prio_env = std::getenv("BB_PRESENT_PRIORITY");
-    if (!prio_env || prio_env[0] != '0') {
-        Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+    if (prio_env && prio_env[0] == '1') {
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
     }
 #endif
     while (true) {
@@ -410,9 +411,11 @@ void Display::VblankThread(std::stop_token stop) {
     const std::chrono::nanoseconds vblank_period(1'000'000'000 / vblank_hz);
     Common::SetCurrentThreadName("bb:Vblank");
 #ifdef _WIN32
+    // Opt-in only (BB_PRESENT_PRIORITY=1): the 1 kHz vblank loop polls in sub-ms waits and must
+    // never outrank the RHI threads sharing its cores.
     const char* prio_env = std::getenv("BB_PRESENT_PRIORITY");
-    if (!prio_env || prio_env[0] != '0') {
-        Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+    if (prio_env && prio_env[0] == '1') {
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
     }
 #endif
     Common::AccurateTimer timer{vblank_period};
