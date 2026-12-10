@@ -53,6 +53,12 @@ BbGoldenEngine::CameraBridgeState g_camera_bridge{};
 // Partial BB_GX_SKIP bisection disabling any one of these cleanly disables CSM static caching
 // so passId=0x3d is never emitted without native sub_2295500's drawMask fixup.
 std::atomic<std::uint32_t> g_csm_static_hooks_installed{0u};
+// Bitmask tracking installation of the 6 cooperative dantelion_gx functions required for
+// >6 extra PC GXWorkers (Module 02 GXDevice_Initialize + Module 04 GXWorkerTaskPool/InternalTaskPool):
+//   bit 0 = 0x2194580, bit 1 = 0x21b7050, bit 2 = 0x21b7e10,
+//   bit 3 = 0x21b8140, bit 4 = 0x21b8710, bit 5 = 0x21b8af0.
+// If BB_GX_SKIP_* or BB_GX_MODULES disables any one of them, auto_gx_extra cleanly falls back to 0.
+std::atomic<std::uint32_t> g_gx_extra_workers_hooks_installed{0u};
 } // namespace
 
 extern "C" {
@@ -1125,6 +1131,7 @@ void PatchImage(unsigned char* image, u64 size) {
     std::size_t installed = 0;
     std::size_t redirected = 0;
     std::uint32_t csm_hooks_mask = 0u;
+    std::uint32_t extra_w_hooks_mask = 0u;
     for (std::size_t i = 0; i < kGXDecompiledFunctionCount; ++i) {
         const GXDecompiledFunctionEntry& e = kGXDecompiledFunctions[i];
         if (!ShouldInstallEntry(e, size, skip_min, skip_max, env_skip_mods, env_mods)) {
@@ -1181,10 +1188,23 @@ void PatchImage(unsigned char* image, u64 size) {
             csm_hooks_mask |= 0x04u;
         } else if (e.vma == 0x026b5f50ULL) {
             csm_hooks_mask |= 0x08u;
+        } else if (e.vma == 0x02194580ULL) {
+            extra_w_hooks_mask |= 0x01u;
+        } else if (e.vma == 0x021b7050ULL) {
+            extra_w_hooks_mask |= 0x02u;
+        } else if (e.vma == 0x021b7e10ULL) {
+            extra_w_hooks_mask |= 0x04u;
+        } else if (e.vma == 0x021b8140ULL) {
+            extra_w_hooks_mask |= 0x08u;
+        } else if (e.vma == 0x021b8710ULL) {
+            extra_w_hooks_mask |= 0x10u;
+        } else if (e.vma == 0x021b8af0ULL) {
+            extra_w_hooks_mask |= 0x20u;
         }
         ++installed;
     }
     g_csm_static_hooks_installed.store(csm_hooks_mask, std::memory_order_release);
+    g_gx_extra_workers_hooks_installed.store(extra_w_hooks_mask, std::memory_order_release);
 
     // Install thread-safe + quarantine-protected C++20 FixedBlockPool hooks (0x263b8b0..0x263bc40)
     // to eliminate >480 FPS (1000+ FPS) loading-screen races and late EoP fence free-list corruption.
@@ -1391,6 +1411,10 @@ bool ResolveGuestVma(std::uint64_t vma, HostSymbolMatch* out) noexcept {
         }
     }
     return false;
+}
+
+bool IsGxExtraWorkersReady() noexcept {
+    return (g_gx_extra_workers_hooks_installed.load(std::memory_order_acquire) & 0x3Fu) == 0x3Fu;
 }
 
 } // namespace BbGoldenEngine

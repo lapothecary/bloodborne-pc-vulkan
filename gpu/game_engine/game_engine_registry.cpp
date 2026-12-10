@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "../../dantelion_gx/include/gx_adhoc_opt.h"
+#include "bb_golden_engine.h"
 #include "bbport_guest_code_hooks.h"
 #include "game_engine/game_engine_adhoc_gx.h"
 #include "game_engine/game_engine_gfx_loc.h"
@@ -280,10 +281,11 @@ void RefreshLiveFlagsLocked(const char* env_mods) noexcept {
         (__atomic_load_n(&g_live_flag_page[86u], __ATOMIC_RELAXED) != 0u);
     SetScaleformRwLockEligible(all_sf_rw_active);
 
-    // Bisection-safe guard: only auto-enable extra GXWorkers (> 6) when Mode 2 AND all 3
-    // fixed-array expansion sites are active: Site 1 [4] (0x0e58310), Site 2 (0x22d2d22), Site 3 [5] (0x23824f0).
+    // Bisection-safe guard: only auto-enable extra GXWorkers (> 6) when Mode 2, all 6 cooperative
+    // dantelion_gx worker-pool hooks, AND all 3 eboot 16w expansion sites (0x0e58310, 0x22d2d22, 0x23824f0) are active.
     const bool all_gx_16w_active =
-        (mode == GameEngineMode::NativeOpt) && g_site2_expanded && (kEntryCount > 5u) &&
+        (mode == GameEngineMode::NativeOpt) && g_site2_expanded &&
+        BbGoldenEngine::IsGxExtraWorkersReady() && (kEntryCount > 5u) &&
         (__atomic_load_n(&g_live_flag_page[4u], __ATOMIC_RELAXED) != 0u) &&
         (__atomic_load_n(&g_live_flag_page[5u], __ATOMIC_RELAXED) != 0u);
     g_auto_gx_extra = all_gx_16w_active ? ComputeAutoGxExtraWorkers() : 0u;
