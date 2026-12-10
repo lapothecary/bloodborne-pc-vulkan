@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Alpha-aware studio anti-aliasing + optional interior RCAS compute shader for offscreen
+// SYSTEX_Menu_* character portraits, Character Creation previews, and Status views.
+//
+// Key properties:
+//   1. Edge metric combines premultiplied luminance and alpha silhouette coverage so BOTH interior
+//      shading edges AND dark-cloak/hair cutout silhouettes against alpha=0 are antialiased.
+//   2. Premultiplied 4-tap bilinear resampling eliminates dark fringes on bright collars/skin edges.
+//   3. Adaptive RCAS sharpening is strictly gated to opaque interior pixels (min alpha > 0.98) so
+//      it never rings along alpha cutout silhouettes.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Constants {
+    vec4 metrics; // 1/width, 1/height, width, height
+    vec4 params;  // x = mode (0=copy, 1=alpha-FXAA, 2=studio-HQ-AA), y = sharpness [0..1], z = subpix, w = edge_thresh
+};
+
+layout(binding = 0) uniform texture2D src_tex;
+layout(binding = 1, rgba8) uniform writeonly image2D dst_img;
+
+vec4 FetchClamped(ivec2 p, ivec2 size) {
+    return texelFetch(src_tex, clamp(p, ivec2(0), size - ivec2(1)), 0);
+}
+
+// Composite edge luminance: pure RGB luma inside opaque regions (alpha == 1), and strong clean
+// step contrast along silhouette boundaries even for pitch-black armor/hair over alpha == 0.
+float EdgeSignal(vec4 c) {
+    const float premul_luma = dot(c.rgb * c.a, vec3(0.299, 0.587, 0.114));
+    return premul_luma * 0.65 + c.a * 0.35;
+}
+
+// Premultiplied bilinear sample at normalized UV to avoid dark background bleed on alpha edges.
+vec4 SamplePremul(vec2 uv, ivec2 size) {
+    const vec2 f = uv * vec2(size) - 0.5;
+    const ivec2 p0 = ivec2(floor(f));
+    const vec2 w = fract(f);
+    const vec4 c00 = FetchClamped(p0, size);
+    const vec4 c10 = FetchClamped(p0 + ivec2(1, 0), size);
+    const vec4 c01 = FetchClamped(p0 + ivec2(0, 1), size);
+    const vec4 c11 = FetchClamped(p0 + ivec2(1, 1), size);
+    const vec4 pm00 = vec4(c00.rgb * c00.a, c00.a);
+    const vec4 pm10 = vec4(c10.rgb * c10.a, c10.a);
+    const vec4 pm01 = vec4(c01.rgb * c01.a, c01.a);
+    const vec4 pm11 = vec4(c11.rgb * c11.a, c11.a);
+    const vec4 pm = mix(mix(pm00, pm10, w.x), mix(pm01, pm11, w.x), w.y);
+    const vec3 rgb = (pm.a > 1e-4) ? clamp(pm.rgb / pm.a, 0.0, 1.0) : vec3(0.0);
+    return vec4(rgb, clamp(pm.a, 0.0, 1.0));
+}
+
+float SampleSignal(vec2 uv, ivec2 size) {
+    const vec2 f = uv * vec2(size) - 0.5;
+    const ivec2 p0 = ivec2(floor(f));
+    const vec2 w = fract(f);
+    const float s00 = EdgeSignal(FetchClamped(p0, size));
+    const float s10 = EdgeSignal(FetchClamped(p0 + ivec2(1, 0), size));
+    const float s01 = EdgeSignal(FetchClamped(p0 + ivec2(0, 1), size));
+    const float s11 = EdgeSignal(FetchClamped(p0 + ivec2(1, 1), size));
+    return mix(mix(s00, s10, w.x), mix(s01, s11, w.x), w.y);
+}
+
+// Lightweight AMD-style adaptive contrast sharpening (strictly for interior opaque pixels).
+vec3 ApplyInteriorRcas(vec3 center, vec3 n, vec3 s, vec3 w, vec3 e, float amount) {
+    const vec3 mn = min(center, min(min(n, s), min(w, e)));
+    const vec3 mx = max(center, max(max(n, s), max(w, e)));
+    const vec3 peak = max(mx, vec3(1e-4));
+    const vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / peak, 0.0, 1.0));
+    const vec3 wt = -amp * (amount * 0.22);
+    const vec3 denom = 1.0 + 4.0 * wt;
+    return clamp((center + (n + s + w + e) * wt) / max(denom, vec3(1e-4)), 0.0, 1.0);
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = ivec2(int(metrics.z), int(metrics.w));
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+
+    const vec4 rgbaM = FetchClamped(pixel, size);
+    const int mode = int(params.x + 0.5);
+    if (mode <= 0) {
+        imageStore(dst_img, pixel, rgbaM);
+        return;
+    }
+
+    const vec4 rgbaN = FetchClamped(pixel + ivec2(0, -1), size);
+    const vec4 rgbaS = FetchClamped(pixel + ivec2(0, 1), size);
+    const vec4 rgbaW = FetchClamped(pixel + ivec2(-1, 0), size);
+    const vec4 rgbaE = FetchClamped(pixel + ivec2(1, 0), size);
+
+    const float lumaM = EdgeSignal(rgbaM);
+    const float lumaN = EdgeSignal(rgbaN);
+    const float lumaS = EdgeSignal(rgbaS);
+    const float lumaW = EdgeSignal(rgbaW);
+    const float lumaE = EdgeSignal(rgbaE);
+
+    const float rangeMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    const float rangeMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    const float range = rangeMax - rangeMin;
+
+    const float edgeThresh = params.w;
+    const float edgeThreshMin = (mode >= 2) ? 0.020 : 0.040;
+    const float minAlpha5 = min(rgbaM.a, min(min(rgbaN.a, rgbaS.a), min(rgbaW.a, rgbaE.a)));
+
+    vec4 outColor = rgbaM;
+    if (range >= max(edgeThreshMin, rangeMax * edgeThresh)) {
+        const float lumaNW = EdgeSignal(FetchClamped(pixel + ivec2(-1, -1), size));
+        const float lumaNE = EdgeSignal(FetchClamped(pixel + ivec2(1, -1), size));
+        const float lumaSW = EdgeSignal(FetchClamped(pixel + ivec2(-1, 1), size));
+        const float lumaSE = EdgeSignal(FetchClamped(pixel + ivec2(1, 1), size));
+
+        const float lumaNS = lumaN + lumaS;
+        const float lumaWE = lumaW + lumaE;
+        const float subpixNSWE = lumaNS + lumaWE;
+        const float lumaNWSW = lumaNW + lumaSW;
+        const float lumaNESE = lumaNE + lumaSE;
+        const float lumaNWNE = lumaNW + lumaNE;
+        const float lumaSWSE = lumaSW + lumaSE;
+
+        const float subpixA = subpixNSWE * 2.0 + (lumaNWSW + lumaNESE);
+        const float subpixB = clamp(abs(subpixA * (1.0 / 12.0) - lumaM) / max(range, 1e-5), 0.0, 1.0);
+        const float subpixC = (-2.0 * subpixB + 3.0) * (subpixB * subpixB);
+        const float subpixF = subpixC * subpixC * params.z;
+
+        const float edgeHorz =
+            abs(-2.0 * lumaW + lumaNWSW) +
+            abs(-2.0 * lumaM + lumaNS) * 2.0 +
+            abs(-2.0 * lumaE + lumaNESE);
+        const float edgeVert =
+            abs(-2.0 * lumaN + lumaNWNE) +
+            abs(-2.0 * lumaM + lumaWE) * 2.0 +
+            abs(-2.0 * lumaS + lumaSWSE);
+        const bool horzSpan = (edgeHorz >= edgeVert);
+
+        const vec2 rcp = metrics.xy;
+        const vec2 uv = (vec2(pixel) + 0.5) * rcp;
+        float lengthSign = horzSpan ? rcp.y : rcp.x;
+        const float luma1 = horzSpan ? lumaN : lumaW;
+        const float luma2 = horzSpan ? lumaS : lumaE;
+        const float grad1 = abs(luma1 - lumaM);
+        const float grad2 = abs(luma2 - lumaM);
+        const bool pair1Steepest = (grad1 >= grad2);
+        const float gradScaled = 0.25 * max(grad1, grad2);
+
+        if (pair1Steepest) {
+            lengthSign = -lengthSign;
+        }
+        const float lumaLocalAvg = 0.5 * ((pair1Steepest ? luma1 : luma2) + lumaM);
+
+        vec2 posB = uv;
+        if (horzSpan) {
+            posB.y += lengthSign * 0.5;
+        } else {
+            posB.x += lengthSign * 0.5;
+        }
+
+        const vec2 offNP = horzSpan ? vec2(rcp.x, 0.0) : vec2(0.0, rcp.y);
+        const float kSteps[16] = float[16](
+            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 1.5,
+            2.0, 2.0, 2.0, 2.0, 4.0, 4.0, 8.0, 8.0
+        );
+        const int maxSteps = (mode >= 2) ? 16 : 12;
+
+        vec2 posN = posB - offNP;
+        vec2 posP = posB + offNP;
+        float lumaEndN = SampleSignal(posN, size) - lumaLocalAvg;
+        float lumaEndP = SampleSignal(posP, size) - lumaLocalAvg;
+        bool doneN = abs(lumaEndN) >= gradScaled;
+        bool doneP = abs(lumaEndP) >= gradScaled;
+
+        for (int i = 1; i < maxSteps; ++i) {
+            if (doneN && doneP) {
+                break;
+            }
+            const vec2 stepOff = offNP * kSteps[i];
+            if (!doneN) {
+                posN -= stepOff;
+                lumaEndN = SampleSignal(posN, size) - lumaLocalAvg;
+                doneN = abs(lumaEndN) >= gradScaled;
+            }
+            if (!doneP) {
+                posP += stepOff;
+                lumaEndP = SampleSignal(posP, size) - lumaLocalAvg;
+                doneP = abs(lumaEndP) >= gradScaled;
+            }
+        }
+
+        const float dstN = horzSpan ? (uv.x - posN.x) : (uv.y - posN.y);
+        const float dstP = horzSpan ? (posP.x - uv.x) : (posP.y - uv.y);
+        const bool dirN = (dstN < dstP);
+        const bool lumaMLTZero = (lumaM - lumaLocalAvg) < 0.0;
+        const bool goodSpan = dirN ? ((lumaEndN < 0.0) != lumaMLTZero)
+                                   : ((lumaEndP < 0.0) != lumaMLTZero);
+        const float spanLen = max(dstN + dstP, 1e-6);
+        const float pixelOff = (-min(dstN, dstP) / spanLen) + 0.5;
+        const float finalOff = max(goodSpan ? pixelOff : 0.0, subpixF);
+
+        vec2 finalUv = uv;
+        if (horzSpan) {
+            finalUv.y += finalOff * lengthSign;
+        } else {
+            finalUv.x += finalOff * lengthSign;
+        }
+        outColor = SamplePremul(finalUv, size);
+    }
+
+    if (params.y > 0.001 && minAlpha5 > 0.98) {
+        outColor.rgb = ApplyInteriorRcas(outColor.rgb, rgbaN.rgb, rgbaS.rgb, rgbaW.rgb, rgbaE.rgb,
+                                         params.y);
+    }
+
+    imageStore(dst_img, pixel, outColor);
+}

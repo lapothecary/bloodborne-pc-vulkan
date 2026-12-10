@@ -5,6 +5,7 @@
 #include "bbport_button_prompts.h"
 #include "cp/cp_diagnostics.h"
 #include "render/raster_internal.h"
+#include "render/vk_portrait_studio.h"
 #include "textures/direct_textures.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -1630,6 +1631,10 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
     if (vsharp.GetSize() == 864 && gbuffer_draw && !camera_motion->PassHasCamera() &&
         camera_motion->Enabled() && memory->ClampRangeSize(address, 864) == 864) {
         camera_motion->OnConstants(reinterpret_cast<const float*>(address)); // the main camera
+    } else if (vsharp.GetSize() == 864 && offscreen_gbuf_draw && portrait_studio &&
+               portrait_studio->NeedsChrMakeCameraConstants() &&
+               memory->ClampRangeSize(address, 864) == 864) {
+        portrait_studio->OnChrMakeCameraConstants(reinterpret_cast<const float*>(address));
     }
     if (FrameCapture::Active()) {
         const bool mapped = address != 0 && memory->IsValidGpuMapping(address, 0);
@@ -1879,6 +1884,19 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                             ring->ring == 0 ? constant_ring->Data(ring->offset)
                                             : worker_rings[ring->ring - 1]->Data(ring->offset);
                         camera_motion->OnConstants(reinterpret_cast<const float*>(ring_data));
+                    }
+                } else if (ring->size == 864 && offscreen_gbuf_draw && portrait_studio &&
+                           portrait_studio->NeedsChrMakeCameraConstants()) {
+                    if (ring->address != 0 && !buffer_cache.IsConstRamRange(ring->address, 864) &&
+                        memory->ClampRangeSize(ring->address, 864) == 864) {
+                        portrait_studio->OnChrMakeCameraConstants(
+                            reinterpret_cast<const float*>(ring->address));
+                    } else {
+                        const u8* ring_data =
+                            ring->ring == 0 ? constant_ring->Data(ring->offset)
+                                            : worker_rings[ring->ring - 1]->Data(ring->offset);
+                        portrait_studio->OnChrMakeCameraConstants(
+                            reinterpret_cast<const float*>(ring_data));
                     }
                 }
                 push_data.AddOffset(binding.buffer, 0);

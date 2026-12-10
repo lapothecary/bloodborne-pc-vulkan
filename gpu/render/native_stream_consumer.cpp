@@ -18,6 +18,7 @@
 #include "render/pipeline.h"
 #include "render/raster_internal.h"
 #include "render/vk_light_tile_batch.h"
+#include "render/vk_portrait_studio.h"
 #include "render/vk_vsm_blur_batcher.h"
 #include "textures/direct_textures.h"
 #include "upscale/vk_temporal_upscaler.h"
@@ -814,6 +815,22 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                                     r.camera_motion->OnConstants(
                                         reinterpret_cast<const float*>(ring_data));
                                 }
+                            } else if (cb.byte_size == 864u && r.offscreen_gbuf_draw &&
+                                       r.portrait_studio &&
+                                       r.portrait_studio->NeedsChrMakeCameraConstants()) {
+                                if (cb.gpu_va != 0 &&
+                                    !r.buffer_cache.IsConstRamRange(cb.gpu_va, 864u) &&
+                                    r.memory->ClampRangeSize(cb.gpu_va, 864u) == 864u) {
+                                    r.portrait_studio->OnChrMakeCameraConstants(
+                                        reinterpret_cast<const float*>(cb.gpu_va));
+                                } else {
+                                    const u8* ring_data =
+                                        cb.ring_id == 0u
+                                            ? r.constant_ring->Data(cb.ring_offset)
+                                            : r.worker_rings[cb.ring_id - 1u]->Data(cb.ring_offset);
+                                    r.portrait_studio->OnChrMakeCameraConstants(
+                                        reinterpret_cast<const float*>(ring_data));
+                                }
                             }
                             if (track_vs_motion &&
                                 (cb.flags & bb_native_stream::kNativeCbFlagStride16) != 0u) {
@@ -1194,9 +1211,12 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 vs_info.pgm_hash != 0x000000008747a367ULL &&
                 (num_indices > 6u || num_instances > 1u);
             r.draw_jitter = {};
-            if (jitter_eligible && r.upscaler->Enabled() && r.db_desc.first &&
-                r.db_desc.first == r.camera_motion->Depth()) {
-                r.draw_jitter = r.upscaler->Jitter();
+            if (jitter_eligible && r.db_desc.first) {
+                if (r.upscaler->Enabled() && r.db_desc.first == r.camera_motion->Depth()) {
+                    r.draw_jitter = r.upscaler->Jitter();
+                } else if (r.portrait_studio) {
+                    r.draw_jitter = r.portrait_studio->JitterForDepth(r.db_desc.first);
+                }
             }
 
             if (will_begin_pass || need_flush_barriers) [[unlikely]] {
@@ -1874,6 +1894,12 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                     const u8* ring_data = r.constant_ring->Data(rb.offset);
                                     r.camera_motion->OnConstants(
                                         reinterpret_cast<const float*>(ring_data));
+                                } else if (rb.size == 864u && r.offscreen_gbuf_draw &&
+                                           r.portrait_studio &&
+                                           r.portrait_studio->NeedsChrMakeCameraConstants()) {
+                                    const u8* ring_data = r.constant_ring->Data(rb.offset);
+                                    r.portrait_studio->OnChrMakeCameraConstants(
+                                        reinterpret_cast<const float*>(ring_data));
                                 }
                                 r.push_data.AddOffset(binding.buffer, 0u);
                                 r.buffer_infos.emplace_back(r.RingHandle(rb.ring), rb.offset,
@@ -1964,6 +1990,18 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                 } else {
                                     r.camera_motion->OnConstants(reinterpret_cast<const float*>(
                                         r.constant_ring->Data(ring_off)));
+                                }
+                            } else if (ring_sz == 864u && r.offscreen_gbuf_draw &&
+                                       r.portrait_studio &&
+                                       r.portrait_studio->NeedsChrMakeCameraConstants()) {
+                                if (!r.buffer_cache.IsConstRamRange(address, 864u) &&
+                                    r.memory->ClampRangeSize(address, 864u) == 864u) {
+                                    r.portrait_studio->OnChrMakeCameraConstants(
+                                        reinterpret_cast<const float*>(address));
+                                } else {
+                                    r.portrait_studio->OnChrMakeCameraConstants(
+                                        reinterpret_cast<const float*>(
+                                            r.constant_ring->Data(ring_off)));
                                 }
                             }
                             if (track_vs_motion && vsharp.Valid() && vsharp.GetStride() == 16u) {
@@ -2308,9 +2346,12 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     const bool jitter_eligible =
         vs_info.pgm_hash != 0x000000008747a367ULL && (num_indices > 6u || num_instances > 1u);
     r.draw_jitter = {};
-    if (jitter_eligible && r.upscaler->Enabled() && r.db_desc.first &&
-        r.db_desc.first == r.camera_motion->Depth()) {
-        r.draw_jitter = r.upscaler->Jitter();
+    if (jitter_eligible && r.db_desc.first) {
+        if (r.upscaler->Enabled() && r.db_desc.first == r.camera_motion->Depth()) {
+            r.draw_jitter = r.upscaler->Jitter();
+        } else if (r.portrait_studio) {
+            r.draw_jitter = r.portrait_studio->JitterForDepth(r.db_desc.first);
+        }
     }
 
     if (will_begin_pass || need_flush_barriers) [[unlikely]] {

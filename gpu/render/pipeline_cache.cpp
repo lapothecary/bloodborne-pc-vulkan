@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "bb_golden_engine.h"
+#include "bbport_portrait_remaster.h"
 #include "bbport_sections.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -3593,33 +3594,46 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
             async_started = async_skipped = async_waited = 0;
         }
     }
-    if (last_frame_draws < 64) {
+    if (last_frame_draws < 300) {
         return false;
+    }
+    // Never skip offscreen character portrait / preview color render targets (square Profile
+    // 128..384, ChrMakeGrid 128..256, ChrMakePreview 784..1344, portrait StatusBody/RankingBody
+    // 560x768..1120x1536, banner StatusFace 560x256..1120x512, FaceGen head/skin bakes, UI
+    // icons, cubemap faces). They are often rendered once or for a few frames, and dropping a
+    // single draw permanently leaves missing faces, missing hoods, or broken icons.
+    const auto& regs = *selection.regs;
+    if (regs.color_control.mode != Gcn::ColorControl::OperationMode::Disable) {
+        for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+            if (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) {
+                const u32 cb_w = regs.color_buffers[cb].Pitch();
+                const u32 cb_h = regs.color_buffers[cb].Height();
+                if ((cb_w <= 1120u && cb_h <= 1024u) || cb_w <= cb_h) {
+                    return false;
+                }
+            }
+        }
     }
     // A full-screen pass (one triangle or quad without depth testing: lighting, fog, post-processing)
     // waits for its pipeline: going without one for a frame left whole frames grey. So does a
-    // non-depth indirect draw (its size unknown here). 3D depth-tested geometry (including
-    // first-frame world spawn, depth-only shadow/prepass DrawIndirect, 6-index blood decals and hit
-    // sparks) may compile asynchronously without stalling the frame.
+    // non-depth indirect draw (its size unknown here).
     constexpr u32 FullScreenIndices = 12;
     const bool has_depth =
-        bool(selection.regs->depth_control.depth_enable) &&
-        (selection.regs->depth_buffer.DepthValid() || selection.regs->depth_buffer.StencilValid());
-    if (!has_depth && (indirect || (!selection.regs->depth_control.depth_enable &&
-                                    selection.regs->num_indices <= FullScreenIndices &&
-                                    !selection.regs->blend_control[0].enable))) {
+        bool(regs.depth_control.depth_enable) &&
+        (regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid());
+    if (!has_depth && (indirect || (!regs.depth_control.depth_enable &&
+                                    regs.num_indices <= FullScreenIndices &&
+                                    !regs.blend_control[0].enable))) {
         return false;
     }
-    if (has_depth) {
-        return true;
-    }
-    // A pass drawn every frame: its render target drawn to in each of the last frames. A one-time
-    // or short-burst render without depth (a face baked for a character, or a 1..4-frame Blood Paint
-    // RTT splatter burst onto character UV masks) compiles at once (< 1 ms with runtime_fast_opt)
-    // so baked atlases and Blood Paint splatters never miss a single draw; every-frame blended
-    // targets (such as HUD elements at streak >= 8) compile asynchronously.
+    // A pass drawn every frame: its render target drawn to in each of the last frames (the main
+    // 3D scene G-Buffer, shadow maps, persistent lighting/HUD targets). Any one-time or short-burst
+    // render (a FaceGen face/skin atlas baked once, Load Game portrait RTT, or a 1..4-frame Blood
+    // Paint UV splatter burst) targets a fresh render target (streak < 8) and compiles synchronously
+    // (< 1 ms with runtime_fast_opt) so one-shot renders never lose draws, while steady-state 3D
+    // gameplay targets (streak >= 8) still compile asynchronously with zero combat hitches.
     const u32 min_streak = 8u;
-    const u64 target = DrawTarget(*selection.regs);
+    const u64 target = DrawTarget(regs);
     const auto streak = target_streaks.find(target);
     return target != 0 && streak != target_streaks.end() && streak->second.frames >= min_streak;
 }

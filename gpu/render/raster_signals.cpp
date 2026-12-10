@@ -179,6 +179,7 @@ bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
             }
             return true;
         }
+        direct_buffers.OnGpuWrite(address, size);
     }
     if (!VideoCore::GuestInPlace()) {
         return false;

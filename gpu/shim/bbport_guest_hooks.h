@@ -29,6 +29,10 @@ bool FreeCameraActive();
 /// The game effects chosen in the settings take effect now (a no-op when nothing changed, or
 /// when the effects are only set by the startup patches, BB_HOT_EFFECTS=0).
 void ApplyGameEffects();
+/// Keeps Bloodborne's global FLVER LOD bias clamped to <= 0 on low-draw menu/load screens
+/// (Title, Load Game portraits, Character Creation) so positive model_lod (Low / Ultra Low)
+/// never forces close-up FaceGen/portrait models onto broken distant LOD 2 meshes.
+void SyncFrameModelLod(std::uint64_t frame_draws) noexcept;
 
 /// True when the local player is down on Rom's Moonside Lake arena (m32_00_00_00, Y < -120 m).
 bool InMoonsideLake() noexcept;

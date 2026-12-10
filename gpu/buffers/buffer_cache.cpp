@@ -25,6 +25,7 @@
 #include "buffers/direct_buffers.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
+#include "render/presenter.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "render/runtime.h"
@@ -791,7 +792,12 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
         // bbport (BB_GPU_WRITE_TWINS): bytes the GPU is still writing on the faulting page are
         // twinned instead of waited for (see TwinsEnabled).
-        if (is_write && TwinsEnabled()) {
+        // Skip twinning and download-window narrowing on low-draw menu/load screens (Title, Load
+        // Game, Character Creation) and for large GPU-written outputs (> 1024 bytes, such as
+        // FaceGen morphed face vertices) so one-shot CPU readbacks never observe stale/partial data.
+        const bool menu_or_load =
+            Vulkan::g_last_completed_frame_draws.load(std::memory_order_relaxed) < 300;
+        if (is_write && TwinsEnabled() && !menu_or_load) {
             const VAddr page_begin = Common::AlignDown(device_addr, BbMem::PageSize);
             const VAddr page_end = Common::AlignUp(device_addr + size, BbMem::PageSize);
             u64 tick = 0, gpu_bytes = 0;
@@ -828,14 +834,18 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         // bbport (BB_GPU_WRITE_TWINS): the window around the fault is downloaded only when the GPU has
         // done its writes there; else just the faulting page (the other pages stay GPU-modified
         // and protected), instead of waiting for GPU writes that have nothing to do with it.
+        // Keep the full 512 KiB Relaxed readback window on menu/load screens or whenever large
+        // (> 1024 B) GPU vertex outputs (FaceGen) reside in the window.
         VAddr download_start = window_start, download_end = window_end;
-        if (is_write && TwinsEnabled()) {
+        if (is_write && TwinsEnabled() && !menu_or_load) {
             u64 window_tick = 0;
+            u64 window_gpu_bytes = 0;
             gpu_modified_ranges.ForEachInRange(
                 window_start, window_end - window_start, [&](VAddr start, VAddr end) {
+                    window_gpu_bytes += end - start;
                     window_tick = std::max(window_tick, NewestGpuWrite(start, end - start));
                 });
-            if (window_tick != 0 && !scheduler.IsFree(window_tick)) {
+            if (window_tick != 0 && window_gpu_bytes <= 1024ull && !scheduler.IsFree(window_tick)) {
                 download_start = Common::AlignDown(device_addr, BbMem::PageSize);
                 download_end = Common::AlignUp(device_addr + size, BbMem::PageSize);
             }
@@ -3141,6 +3151,12 @@ void BufferCache::NoteAssetWrite(VAddr addr, u64 size) {
 
 void BufferCache::DisarmWatchedRange(VAddr addr, u64 size) {
     if (size == 0 || !WriteTracking() || !memory_tracker) {
+        return;
+    }
+    // Keep page write-traps armed during low-draw menu/load screens (Title, Load Game, Character
+    // Creation) so Relaxed (BB_READBACKS=1) write-fault readbacks remain 100% deterministic for
+    // FaceGen morphed vertex outputs; full zero-fault V7 disarm engages in gameplay (>= 300 draws).
+    if (Vulkan::g_last_completed_frame_draws.load(std::memory_order_relaxed) < 300ull) {
         return;
     }
     static const bool v7_disarm =

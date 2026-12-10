@@ -13,6 +13,7 @@
 #include "bbport_ladder_smooth.h"
 #include "bbport_frame_rate.h"
 #include "bbport_crash_blackbox.h"
+#include "bbport_portrait_remaster.h"
 #include "platform/gnm/gnm.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -341,6 +342,15 @@ void WriteHotCode(u64 address, const u8* bytes, std::size_t size, bool data) {
 // (counted below)
 extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 std::atomic<bool> hot_effects_installed{false};
+std::atomic<bool> asm_model_lod_site_ready{false};
+std::atomic<bool> menu_lod_clamp_active{true};
+
+// AdhocSprjAsmModelDrawItem (0x1d181c0) reads global model_lod [0x5587d20] at 0x1d1875f.
+// Assembled player/hunter parts with FaceGen faces/bare forearms break at distant LOD 2, so
+// clamp positive model_lod (> 0) to 0 at this site while keeping world/enemy LOD 1..2 intact.
+constexpr u64 AsmModelLodReadOff = 0x1d1875f;
+constexpr std::array<u8, 6> AsmModelLodReadOrig = {0x8b, 0x05, 0xbb, 0xf5, 0x86, 0x03};
+constexpr std::array<u8, 6> AsmModelLodReadZero = {0x31, 0xc0, 0x90, 0x90, 0x90, 0x90};
 
 void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
     auto& settings = BbSettings::Get();
@@ -349,8 +359,20 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
     // Note: static ELF segments under ImageBase are not tracked by runtime_memory_is_mapped().
     if (hot_effects_installed.load(std::memory_order_acquire)) {
         const std::int32_t want_lod = std::clamp(settings.model_lod.load(std::memory_order_relaxed), -2, 2);
+        const std::int32_t eff_lod =
+            menu_lod_clamp_active.load(std::memory_order_relaxed) ? std::min(want_lod, 0) : want_lod;
         auto* lod_ptr = reinterpret_cast<std::int32_t*>(ImageBase + 0x5587d20);
-        __atomic_store_n(lod_ptr, want_lod, __ATOMIC_RELAXED);
+        __atomic_store_n(lod_ptr, eff_lod, __ATOMIC_RELAXED);
+        if (asm_model_lod_site_ready.load(std::memory_order_acquire)) {
+            static int asm_lod_clamped = -1;
+            const int want_clamp = (want_lod > 0) ? 1 : 0;
+            if (force || asm_lod_clamped != want_clamp) {
+                asm_lod_clamped = want_clamp;
+                WriteHotCode(ImageBase + AsmModelLodReadOff,
+                             want_clamp ? AsmModelLodReadZero.data() : AsmModelLodReadOrig.data(),
+                             AsmModelLodReadOrig.size(), false);
+            }
+        }
     }
     // V5.1: Chromatic Aberration (0x229e990 + 0x21d5f80), DoF (0x21d5f80), and Bloom (0x21d5f80)
     // read BbSettings::Get().effects[...] natively in C++20. We also keep the mid-function
@@ -408,8 +430,20 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
             }
         }
         ++live_objects;
+        const u64 obj_ctx_flags =
+            !is_fresh ? *reinterpret_cast<const u64*>(object + 0x48) : 0ull;
+        const bool is_offscreen_studio =
+            !is_fresh && BbPortraitRemaster::IsStudioProfileSceneTargets(object);
+        (void)obj_ctx_flags;
         for (const auto& flag : hot_flags) {
             int want = settings.effects[flag.effect].load(std::memory_order_relaxed) ? 1 : 0;
+            if (is_offscreen_studio &&
+                (flag.effect == 3 || flag.effect == 4 || flag.effect == 5)) {
+                // Keep Load Game portrait studio SSAO (3), FXAA (4), and Dynamic Shadows (5)
+                // always enabled regardless of gameplay effect toggles. Character Creation and
+                // Status views intentionally reflect the player's live Graphics settings.
+                want = 1;
+            }
             if (flag.effect == 2 && want == 0) {
                 // Keep Bloodborne's lightweight Pass 0x2e object-velocity pass (+0x2969) active
                 // whenever temporal upscaling or Frame Generation is active so skinned characters,
@@ -642,6 +676,10 @@ bool InstallHotEffects() {
         if (std::memcmp(reinterpret_cast<const void*>(ImageBase + 0x1d41da6), lod_store_orig.data(),
                         lod_store_orig.size()) == 0) {
             WriteHotCode(ImageBase + 0x1d41da6, lod_store_nop.data(), lod_store_nop.size(), false);
+        }
+        if (std::memcmp(reinterpret_cast<const void*>(ImageBase + AsmModelLodReadOff),
+                        AsmModelLodReadOrig.data(), AsmModelLodReadOrig.size()) == 0) {
+            asm_model_lod_site_ready.store(true, std::memory_order_release);
         }
     }
     hot_effects_installed.store(true, std::memory_order_release);
@@ -3483,6 +3521,7 @@ void Install(RangeCallback on_gpu_range_allocated) {
         if (stub_page) {
             mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
         }
+        BbPortraitRemaster::Install(ImageBase);
         std::printf("Engine fixes: high frame rate play time %s, hit collector cap %s, save character id guard %s",
                     play_ok ? "on" : "off", hits_ok ? "on (fast native stub)" : "off", chara_ok ? "on" : "off");
         if (main_heap_mb_applied > 524ull) {
@@ -3500,6 +3539,25 @@ void Install(RangeCallback on_gpu_range_allocated) {
 }
 void ApplyGameEffects() {
     ApplyHotEffects(false);
+}
+
+void SyncFrameModelLod(std::uint64_t frame_draws) noexcept {
+    (void)frame_draws;
+    if (!hot_effects_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Only clamp Model LOD to High (<= 0) while a Load Game portrait (Profile00..09) is actively
+    // baking. Character Creation and Status previews intentionally reflect the player's live
+    // Model Detail setting from Insert -> Graphics!
+    const bool clamp_menu = BbPortraitRemaster::HasActiveProfileBake();
+    const std::int32_t want_lod =
+        std::clamp(BbSettings::Get().model_lod.load(std::memory_order_relaxed), -2, 2);
+    const std::int32_t eff_lod = clamp_menu ? std::min(want_lod, 0) : want_lod;
+    menu_lod_clamp_active.store(clamp_menu, std::memory_order_relaxed);
+    auto* lod_ptr = reinterpret_cast<std::int32_t*>(ImageBase + 0x5587d20);
+    if (__atomic_load_n(lod_ptr, __ATOMIC_RELAXED) != eff_lod) {
+        __atomic_store_n(lod_ptr, eff_lod, __ATOMIC_RELAXED);
+    }
 }
 
 bool FreeCameraActive() {

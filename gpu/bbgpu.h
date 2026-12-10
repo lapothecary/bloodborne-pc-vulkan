@@ -73,10 +73,10 @@ typedef int (*BbGpuPointerQuery)(void);
 void bbgpu_add_pointer_query(BbGpuPointerQuery query);
 int bbgpu_pointer_wanted(void);
 /* A module's changes to the pad state the game reads (runtime_pad.c, after the host's input and
- * the scripted one): the buttons (PS4 bits); the sticks (lx ly rx ry) as they are. Up to 4. */
-typedef void (*BbGpuPadFilter)(uint32_t *buttons, const uint8_t *sticks);
+ * the scripted one): the buttons (PS4 bits); the sticks (lx ly rx ry, writable). Up to 4. */
+typedef void (*BbGpuPadFilter)(uint32_t *buttons, uint8_t *sticks);
 void bbgpu_add_pad_filter(BbGpuPadFilter filter);
-void bbgpu_filter_pad(uint32_t *buttons, const uint8_t *sticks);
+void bbgpu_filter_pad(uint32_t *buttons, uint8_t *sticks);
 /* The shown frame's width / height (the display buffer's; the window letterboxes it). */
 float bbgpu_frame_aspect(void);
 /* A line of text over the game, near the bottom, until called with NULL (any thread). */

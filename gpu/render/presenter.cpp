@@ -16,6 +16,7 @@
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
 #include "bbport_game_menu.h"
+#include "bbport_guest_hooks.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
 #include "bbport_timeline.h"
@@ -498,8 +499,9 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
         const u64 frame_draws = cur_draws >= prev_flip_draws ? (cur_draws - prev_flip_draws) : 0ull;
         prev_flip_draws = cur_draws;
-        g_last_completed_frame_draws.store(std::max(prev_frame_draws, frame_draws),
-                                           std::memory_order_relaxed);
+        const u64 max_recent_draws = std::max(prev_frame_draws, frame_draws);
+        g_last_completed_frame_draws.store(max_recent_draws, std::memory_order_relaxed);
+        BbGuestHooks::SyncFrameModelLod(max_recent_draws);
         prev_frame_draws = frame_draws;
     }
     {
@@ -543,6 +545,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     // ends its submission, as any flip does: the guest may wait for work recorded before it.
     if (!present_thread) {
         g_last_completed_frame_draws.store(0, std::memory_order_relaxed);
+        BbGuestHooks::SyncFrameModelLod(0);
         if (rasterizer && rasterizer->GetUpscaler().GetFrameGeneration()) {
             rasterizer->GetUpscaler().GetFrameGeneration()->ResetHistory();
         }

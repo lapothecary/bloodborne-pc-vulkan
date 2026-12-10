@@ -2,9 +2,11 @@
 // bbport render: Rasterizer, render targets: special passes (fast clear elimination, resolve, depth
 // copies), target lookup, the render pass (BeginRendering) and the UI placement.
 
+#include "bbport_portrait_remaster.h"
 #include "render/direct_targets.h"
 #include "render/raster_internal.h"
 #include "render/vk_obj_vel_cull.h"
+#include "render/vk_portrait_studio.h"
 #include "textures/direct_textures.h"
 
 namespace Vulkan {
@@ -437,18 +439,54 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         prepared_pass.valid = (cur_gen == prepared_pass.generation);
     }
     // bbport: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
-    // main camera (shadow passes bind the same layout with the light's camera).
-    const bool is_gbuf_depth = std::popcount(key.mrt_mask) >= 5 && bool(db_desc.first);
+    // main camera (shadow passes bind the same layout with the light's camera). Exclude all
+    // offscreen SYSTEX_Menu_* character portrait / preview G-buffers (square Profile/ChrMakeGrid/
+    // ChrMakePreview up to 1344x1344, portrait StatusBody/RankingBody up to 1120x1536, banner
+    // StatusFace up to 1120x512) so they never hijack `camera_motion` depth or receive DLAA jitter.
+    const bool is_gbuf_depth = [&]() noexcept {
+        if (std::popcount(key.mrt_mask) < 5 || !bool(db_desc.first)) {
+            return false;
+        }
+        const auto& db_img = texture_cache.GetImageUntouched(db_desc.first);
+        return BbPortraitRemaster::IsMainSceneGBufferDim(db_img.info.size.width,
+                                                         db_img.info.size.height);
+    }();
     if (is_gbuf_depth) {
         mt_scene_depth_addr.store(regs.depth_buffer.DepthAddress(), std::memory_order_relaxed);
         last_scene_depth_id = db_desc.first;
         last_scene_depth_uid = texture_cache.GetImageUntouched(db_desc.first).image_uid;
     }
     gbuffer_draw = camera_motion->Enabled() && is_gbuf_depth;
+    offscreen_gbuf_draw = false;
     if (gbuffer_draw) {
         const auto& vp = regs.viewports[0];
         camera_motion->OnGBufferPass(db_desc.first, vp.xscale < 0.0f ? -1.0f : 1.0f,
                                      vp.yscale < 0.0f ? -1.0f : 1.0f);
+    } else if (!is_gbuf_depth && std::popcount(key.mrt_mask) >= 5 && bool(db_desc.first) &&
+               portrait_studio) {
+        const auto& db_img = texture_cache.GetImageUntouched(db_desc.first);
+        const u32 dw = db_img.info.size.width;
+        const u32 dh = db_img.info.size.height;
+        if (portrait_studio->NeedsOffscreenJitter(dw, dh)) {
+            if ((dw == 512u && dh == 512u) || (dw == 128u && dh == 128u)) {
+                portrait_studio->OnProfileGBufferDepth(db_desc.first, dw, dh);
+            } else {
+                const auto& vp = regs.viewports[0];
+                portrait_studio->OnChrMakeGBufferDepth(
+                    db_desc.first, dw, dh, vp.xscale < 0.0f ? -1.0f : 1.0f,
+                    vp.yscale < 0.0f ? -1.0f : 1.0f);
+                offscreen_gbuf_draw = true;
+            }
+        }
+    }
+    if (portrait_studio && cb_descs[0].first && BbPortraitRemaster::HasActiveProfileBake() &&
+        BbPortraitRemaster::HasRegisteredTargets()) {
+        const auto& cb0_img = texture_cache.GetImageUntouched(cb_descs[0].first);
+        BbPortraitRemaster::RegisteredOffscreenTarget prof_target{};
+        if (BbPortraitRemaster::LookupTargetByGpuAddr(cb0_img.info.guest_address, prof_target) &&
+            prof_target.kind == BbPortraitRemaster::TargetKind::Profile) {
+            portrait_studio->NoteProfileColorRender(cb_descs[0].first, prof_target);
+        }
     }
     if (upscaler->Enabled() && cb_descs[0].first) {
         upscaler->OnColorTarget(cb_descs[0].first);
@@ -523,6 +561,8 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     sig.raster_scaling = upscaler->RasterScaling();
     sig.upscaler_state = upscaler->RedirectState();
     sig.generation = texture_cache.RegistryGeneration();
+    sig.scene_generation = scene_targets ? scene_targets->Generation() : 0;
+    sig.ui_generation = upscaler ? upscaler->UiGeneration() : 0;
     std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
     sig.stencil_valid = regs.depth_buffer.StencilValid();
@@ -802,8 +842,14 @@ bool Rasterizer::InspectMtPassTargets(
             : vk::Format::eUndefined;
     out.rasterization_samples = GcnToVk::NumSamples(
         key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts());
-    out.is_gbuffer = (std::popcount(active_guest_cb_mask) >= 5 && want_depth);
+    out.is_gbuffer = (std::popcount(active_guest_cb_mask) >= 5 && want_depth &&
+                      BbPortraitRemaster::IsMainSceneGBufferDim(db_info.size.width,
+                                                                db_info.size.height));
     const VAddr db_addr = want_depth ? regs.depth_buffer.DepthAddress() : VAddr{0};
+    if (!out.is_gbuffer && want_depth && portrait_studio &&
+        portrait_studio->NeedsOffscreenJitter(db_info.size.width, db_info.size.height)) {
+        return fail(15, db_addr);
+    }
     if (out.is_gbuffer && db_addr != 0) {
         mt_scene_depth_addr.store(db_addr, std::memory_order_relaxed);
     }

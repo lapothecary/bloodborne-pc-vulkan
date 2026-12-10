@@ -14,6 +14,7 @@
 #include "core/memory.h"
 #include "layer/bblayer_write_traps.h"
 #include "render/direct_shaders.h"
+#include "render/presenter.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_vsm_shadow_memo.h"
@@ -1894,6 +1895,15 @@ std::pair<const Buffer*, u64> Manager::TryResolveWrite(VAddr addr, u64 size, boo
         }
     }
     if (hit_entry) {
+        // Never capture GPU writes to vertex buffers (bind_flags & 0x01, e.g. FaceGen morphed
+        // face/body vertices) or during low-draw menu/load screens (Title, Load Game, Character
+        // Creation) into private DirectBuffers VkBuffers: those buffers have no GPU->CPU readback
+        // path, so FaceGen's EzWorkPool CPU thread would read stale guest RAM. Returning null
+        // lets the caller retire the DirectBuffers entry and route the write through BufferCache.
+        if ((hit_entry->bind_flags & 0x01u) != 0u ||
+            Vulkan::g_last_completed_frame_draws.load(std::memory_order_relaxed) < 300ull) {
+            return {nullptr, 0};
+        }
         if (tex_cache &&
             !VerifyEntryNoTexOverlap(*tex_cache, hit_base, hit_entry->alloc_size,
                                      hit_entry->verified_no_tex_gen)) {

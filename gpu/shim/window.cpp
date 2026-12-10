@@ -78,7 +78,7 @@ extern "C" void bbgpu_add_pad_filter(BbGpuPadFilter filter) {
     AddTo(pad_filters, filter);
 }
 
-extern "C" void bbgpu_filter_pad(uint32_t* buttons, const uint8_t* sticks) {
+extern "C" void bbgpu_filter_pad(uint32_t* buttons, uint8_t* sticks) {
     // Fallback video skip if the host pad sample did not already stop an active video.
     if (buttons && bbgpu_video_active()) {
         static bool was_down = false;

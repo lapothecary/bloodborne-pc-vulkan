@@ -9,10 +9,12 @@
 #include <unordered_map>
 #include <chrono>
 #include "bbport_button_prompts.h"
+#include "bbport_portrait_remaster.h"
 #include "bbport_settings.h"
 #include <unordered_set>
 #include <mutex>
 #include "render/raster_internal.h"
+#include "render/vk_portrait_studio.h"
 #include "textures/direct_textures.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -26,8 +28,11 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const Gcn::Ima
     std::array<u64, 4> key;
     std::memcpy(key.data(), &sharp, sizeof(key));
     const u32 tq_bits =
-        static_cast<u32>(std::clamp(
-            BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3))
+        static_cast<u32>(BbPortraitRemaster::HasActiveProfileBake()
+                             ? 0
+                             : std::clamp(
+                                   BbSettings::Get().texture_quality.load(std::memory_order_relaxed),
+                                   0, 3))
         << 4;
     const u32 flags =
         u32(res.is_written) | (u32(res.is_depth) << 1) | (u32(res.is_array) << 2) | tq_bits;
@@ -75,8 +80,11 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::ResolveImageDescEntry(
     if (srv_uid != 0 && srv_gen8 != 0 && native_srv_cache &&
         !BbToggle::Disabled(BbToggle::ImageDescCache)) {
         const u32 tq_bits =
-            static_cast<u32>(std::clamp(
-                BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3))
+            static_cast<u32>(BbPortraitRemaster::HasActiveProfileBake()
+                                 ? 0
+                                 : std::clamp(BbSettings::Get().texture_quality.load(
+                                                  std::memory_order_relaxed),
+                                              0, 3))
             << 4;
         const u32 flags =
             u32(res.is_written) | (u32(res.is_depth) << 1) | (u32(res.is_array) << 2) | tq_bits;
@@ -249,6 +257,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper, const Gcn::Image* override_sharps,
                               bool bind_samplers) {
+    pending_portrait_sampler = VK_NULL_HANDLE;
     if (stage.images.empty()) {
         if (bind_samplers && !stage.samplers.empty()) {
             BB_SECTION(BindTextures);
@@ -933,6 +942,22 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     }
                 }
             }
+            if (!on_helper && !is_storage && !binding.force_general && !binding.is_target &&
+                stage.sw_stage == Shader::SwStage::Fragment && portrait_studio &&
+                BbPortraitRemaster::HasRegisteredTargets()) {
+                BbPortraitRemaster::RegisteredOffscreenTarget target{};
+                if (BbPortraitRemaster::LookupTargetByGpuAddr(image.info.guest_address, target)) {
+                    set_ok = false;
+                    if (const auto studio = portrait_studio->ProcessAndGetView(
+                            runtime, image, desc.view_info, target)) {
+                        image.usage.texture = 1u;
+                        image_infos.emplace_back(VK_NULL_HANDLE, studio.view,
+                                                 vk::ImageLayout::eShaderReadOnlyOptimal);
+                        pending_portrait_sampler = studio.sampler;
+                        continue;
+                    }
+                }
+            }
 
             // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
             // no resample to the native size (the native image is not touched).
@@ -1116,8 +1141,22 @@ void Rasterizer::BindNativeSamplers(const Shader::Info& stage, std::span<const u
                                     u32 ta_bc_base_addr, Shader::Backend::Bindings& binding,
                                     u32& write_index, u32& out_smp_fast, u32& out_smp_slow) {
     if (samplers.empty()) {
+        pending_portrait_sampler = VK_NULL_HANDLE;
         return;
     }
+    if (pending_portrait_sampler && samplers.size() == 1u) {
+        const vk::Sampler studio_smp = pending_portrait_sampler;
+        pending_portrait_sampler = VK_NULL_HANDLE;
+        image_infos.emplace_back(studio_smp, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+        set_writes[write_index++] = vk::WriteDescriptorSet{
+            .dstBinding = binding.unified++,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eSampler,
+            .pImageInfo = &image_infos.back(),
+        };
+        return;
+    }
+    pending_portrait_sampler = VK_NULL_HANDLE;
     Gcn::BorderColorBuffer bc_base{};
     bc_base.base_addr = ta_bc_base_addr;
     const u32 color_bias_bits = std::bit_cast<u32>(sampler_lod_bias);
@@ -1760,6 +1799,19 @@ void Rasterizer::BindDirectTextures(
 
     // Single-pass direct samplers (zero `UnpackAndCleanSampler` atomic seqlock on O(1) hit).
     if (stage_smp_cnt != 0u) {
+        if (pending_portrait_sampler && stage_smp_cnt == 1u) {
+            const vk::Sampler studio_smp = pending_portrait_sampler;
+            pending_portrait_sampler = VK_NULL_HANDLE;
+            image_infos.emplace_back(studio_smp, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            set_writes[write_index++] = vk::WriteDescriptorSet{
+                .dstBinding = binding.unified++,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eSampler,
+                .pImageInfo = &image_infos.back(),
+            };
+            return;
+        }
+        pending_portrait_sampler = VK_NULL_HANDLE;
         Gcn::BorderColorBuffer bc_base{};
         bc_base.base_addr = ta_bc_base_addr;
         const u32 color_bias_bits = std::bit_cast<u32>(sampler_lod_bias);
@@ -1954,8 +2006,22 @@ void Rasterizer::ForceAnisotropy(Gcn::Sampler& sharp, bool is_depth) const {
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index) {
     if (stage.samplers.empty()) {
+        pending_portrait_sampler = VK_NULL_HANDLE;
         return;
     }
+    if (pending_portrait_sampler && stage.samplers.size() == 1u) {
+        const vk::Sampler studio_smp = pending_portrait_sampler;
+        pending_portrait_sampler = VK_NULL_HANDLE;
+        image_infos.emplace_back(studio_smp, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+        set_writes[write_index++] = vk::WriteDescriptorSet{
+            .dstBinding = binding.unified++,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eSampler,
+            .pImageInfo = &image_infos.back(),
+        };
+        return;
+    }
+    pending_portrait_sampler = VK_NULL_HANDLE;
     const auto bc_base = Regs().ta_bc_base;
     const u32 color_bias_bits = std::bit_cast<u32>(sampler_lod_bias);
     const bool aniso_off = BbToggle::Disabled(BbToggle::ForcedAniso);

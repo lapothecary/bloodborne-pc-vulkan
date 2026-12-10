@@ -690,6 +690,8 @@ private:
         bool raster_scaling = false;
         u64 upscaler_state = 0;
         u64 generation = 0;
+        u64 scene_generation = 0;
+        u64 ui_generation = 0;
         u32 depth_control = 0;
         bool depth_valid = false;
         bool stencil_valid = false;
@@ -1055,6 +1057,7 @@ private:
     bool motion_draw = false;
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;
+    bool offscreen_gbuf_draw = false;
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
@@ -1794,6 +1797,8 @@ private:
     std::unique_ptr<class OcclusionQueries> occlusion;
     std::atomic<bool> guest_occlusion_seen{false};
     std::unique_ptr<class ButtonPrompts> prompts; ///< bbport: the key guide icons for the device in use
+    std::unique_ptr<class PortraitStudio> portrait_studio; ///< Alpha-aware AA, mipmaps, & studio post-process for SYSTEX_Menu_* offscreen views
+    vk::Sampler pending_portrait_sampler{}; ///< Single-draw trilinear mipmap sampler override for SYSTEX_Menu_* Scaleform quad
     std::unique_ptr<class AsyncComputeQueue> async_compute; ///< Sprint 1: dedicated hardware Async Compute Queue
     std::unique_ptr<class NativePostFx> native_postfx; ///< Remaster v2: native Vulkan 1.3 PostFX (A/B vs Yebis2)
     bool heat_haze_capture_armed = false; ///< Armed after GXLightComposite; captures pre-VFX HDR right before first GXFfx particle draw

@@ -348,6 +348,9 @@ bool TextureCache::DisarmWatchedRange(VAddr addr, size_t size, bool mark_dirty) 
     std::scoped_lock lock{mutex};
     if (!mark_dirty) {
         ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
+            if (!image.Overlaps(addr, size)) {
+                return;
+            }
             any_overlapped = true;
             if (False(image.flags & (ImageFlagBits::DirectImmutable | ImageFlagBits::SharedHotPage)) &&
                 image.IsTracked()) {

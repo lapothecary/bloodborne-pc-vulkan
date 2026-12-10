@@ -21,6 +21,7 @@
 #include "render/vk_obj_vel_cull.h"
 #include "render/vk_vfx_ui_batch.h"
 #include "render/vk_native_postfx.h"
+#include "render/vk_portrait_studio.h"
 #include "shader/backend/spirv/native_shaders.h"
 #include "shim/bbport_frame_rate.h"
 #include "shim/bbport_settings.h"
@@ -1223,6 +1224,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
     prompts = std::make_unique<ButtonPrompts>(instance, scheduler, buffer_cache);
+    portrait_studio = std::make_unique<PortraitStudio>(instance, scheduler, texture_cache);
     texture_cache.SetImageDeletedCallback([this](u64 uid) {
         if (vsm_blur_batcher && vsm_blur_batcher->HasInFlightAsync()) {
             vsm_blur_batcher->AcquireAsyncOnGraphics();
@@ -1232,6 +1234,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         }
         if (prompts) {
             prompts->OnImageDeleted(uid);
+        }
+        if (portrait_studio) {
+            portrait_studio->OnImageDeleted(uid);
         }
     });
     async_compute = std::make_unique<AsyncComputeQueue>(instance);
@@ -3209,6 +3214,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         buffer_cache.Preupload(budget);
         prompts->Update();
         prompts->Maintenance();
+        if (portrait_studio) {
+            portrait_studio->Maintenance(runtime);
+        }
         if (native_postfx) {
             native_postfx->ReleaseDisabledTargets();
         }
@@ -3216,24 +3224,34 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
-    if (camera_motion->Enabled() && regs.color_buffers[0] &&
-        FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
-        scene_started = false;
-        ui_pass_started = false;
-        DumpTracedInputs();
-        DumpPassImages('p');
-        upscaler->OnDisplayPassStart(regs.color_buffers[0].Address());
-        camera_motion->OnDisplayPass(cb_descs[0].first);
-        if (upscaler->OnFrameStart()) {
-            object_motion->InvalidateHistory();
-            camera_motion->InvalidateHistory();
+    if (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+        {
+            std::scoped_lock lock{fused_gamma_mutex};
+            fused_gamma_display = {};
         }
-        camera_motion->SetJitter(upscaler->Jitter());
-        object_motion->OnFrameStart();
-        NoteFrameStart();
-        static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
-        scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
-        scene_targets->debug = scene_debug_frame;
+        if (portrait_studio) {
+            portrait_studio->OnFrameEnd(runtime);
+        }
+        if (camera_motion->Enabled()) {
+            scene_started = false;
+            ui_pass_started = false;
+            DumpTracedInputs();
+            DumpPassImages('p');
+            upscaler->OnDisplayPassStart(regs.color_buffers[0].Address());
+            camera_motion->OnDisplayPass(cb_descs[0].first);
+            if (upscaler->OnFrameStart()) {
+                object_motion->InvalidateHistory();
+                camera_motion->InvalidateHistory();
+                begin_memo.valid = false;
+                last_begin_memo_hit = false;
+            }
+            camera_motion->SetJitter(upscaler->Jitter());
+            object_motion->OnFrameStart();
+            NoteFrameStart();
+            static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
+            scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
+            scene_targets->debug = scene_debug_frame;
+        }
     }
     // BB_SKIP_PS=hash[,hash...] (diagnostics): draws with these pixel shaders are left out.
     static const std::vector<u64> skipped_ps = [] {
@@ -5771,9 +5789,12 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
                            bool allow_dont_care) {
     // The upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
     draw_jitter = {};
-    if (jitter_eligible && upscaler->Enabled() && db_desc.first &&
-        db_desc.first == camera_motion->Depth()) {
-        draw_jitter = upscaler->Jitter();
+    if (jitter_eligible && db_desc.first) {
+        if (upscaler->Enabled() && db_desc.first == camera_motion->Depth()) {
+            draw_jitter = upscaler->Jitter();
+        } else if (portrait_studio) {
+            draw_jitter = portrait_studio->JitterForDepth(db_desc.first);
+        }
     }
     // A new render pass sets its viewports and scissors again, even when the state tracker has
     // them already: single frames were drawn with the 960x540 viewport of the passes before (the
@@ -6197,6 +6218,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     buffer_cache.NewPacket();
     FrameCapture::Poll();
     gbuffer_draw = false;
+    offscreen_gbuf_draw = false;
 
     scheduler.PopPendingOperations();
 

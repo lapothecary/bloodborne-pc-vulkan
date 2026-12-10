@@ -160,10 +160,12 @@ public:
         if (changed) {
             cpu_change_epoch.fetch_add(1, std::memory_order_acq_rel);
         }
-        UpdateWatch<false, false>();
-        if (changed && EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise) {
+        // Restore read permissions BEFORE write permissions so PageWatch never observes
+        // a transient write-only (PROT_WRITE without PROT_READ) page under BB_READBACKS=2.
+        if (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise) {
             UpdateWatch<false, true>();
         }
+        UpdateWatch<false, false>();
     }
 
     /// Calls `func(address, size)` for each run of pages of [address, address + size) modified
