@@ -158,6 +158,11 @@ bool SceneTargets::SetSize(SceneResolution::Size next) {
     if (next == size) return false;
     ResolveAll();
     scheduler.Finish();
+    for (const auto& [key, entry] : entries) {
+        if (auto* image = lookup(entry->source, entry->uid)) {
+            image->scene_proxy = false;
+        }
+    }
     entries.clear(); // no command buffer can still reference these images/views
     tracked.clear();
     ++generation;
@@ -533,13 +538,15 @@ vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
     resample_pipelines.emplace_back(key, std::move(pipeline));
     return result;
 }
-SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
+SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool discard_contents) {
     auto& original = *lookup(id, 0);
     const u64 key = Key(original.image_uid, level);
     // A draw has up to six targets, mostly the same as the previous draw's.
     for (const auto& [recent_key, recent_entry] : recent) {
         if (recent_entry && recent_key == key) {
-            if (!recent_entry->state.valid) Copy(*recent_entry, original, false);
+            if (!discard_contents && !recent_entry->state.valid) {
+                Copy(*recent_entry, original, false);
+            }
             return *recent_entry;
         }
     }
@@ -560,7 +567,9 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
         tracked.insert(original.image_uid);
     }
     recent[recent_next++ % recent.size()] = {key, entry.get()};
-    if (!entry->state.valid) Copy(*entry, original, false);
+    if (!discard_contents && !entry->state.valid) {
+        Copy(*entry, original, false);
+    }
     return *entry;
 }
 vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
@@ -579,9 +588,10 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
     return result;
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
-                                               const VideoCore::ImageViewInfo& info) {
+                                               const VideoCore::ImageViewInfo& info,
+                                               bool discard_contents) {
     auto& original = *lookup(id, 0);
-    auto& e = Get(id, info.range.base.level);
+    auto& e = Get(id, info.range.base.level, discard_contents);
     const bool depth = original.info.props.is_depth;
     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                               : vk::ImageLayout::eColorAttachmentOptimal;

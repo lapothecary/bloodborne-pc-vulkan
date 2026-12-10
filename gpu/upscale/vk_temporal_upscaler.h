@@ -101,6 +101,20 @@ public:
     PrePostInput ResolvePrePostInput(VideoCore::ImageId hdr_id, vk::ImageView default_hdr_view,
                                      VideoCore::ImageId depth_id, vk::ImageView default_depth_view);
 
+    struct ReducedAttachment {
+        vk::Image image{};
+        vk::ImageView view{};
+        vk::ImageLayout layout = vk::ImageLayout::eUndefined;
+        vk::Extent2D extent{};
+    };
+    /// True when `image` is actively rendered through a reduced-size SceneTargets proxy.
+    [[nodiscard]] bool IsReducedSceneTarget(const VideoCore::Image& image) const;
+    /// Acquires `id`'s reduced-size SceneTargets color attachment proxy for full-screen overwrite
+    /// (e.g. NativePostFX Tonemap when Upscaler is Off and output < startup render resolution).
+    ReducedAttachment AcquireReducedColorAttachment(VideoCore::ImageId id,
+                                                    const VideoCore::ImageViewInfo& info,
+                                                    bool discard_contents = false);
+
     struct PrePostHdrResult {
         bool executed = false;
         vk::Image image{};
@@ -134,6 +148,12 @@ public:
                u64(ui_color.index) << 8 | u64(ui_depth.index) << 36;
     }
 
+
+    /// Increments whenever off-screen UI targets (`ui_image`/`ui_depth_image`) are recreated or
+    /// released, invalidating any cached render-pass attachment views (`BeginMemo`).
+    [[nodiscard]] u64 UiGeneration() const noexcept {
+        return ui_generation;
+    }
 
     /// This frame's sub-pixel jitter in pixels (screen x right, y down); zero when off and after
     /// the upscale (post and UI are not jittered).
@@ -373,6 +393,7 @@ private:
     bool depth_blit = false;
     bool scaled_session = false;
     u32 ui_width = 0, ui_height = 0;
+    u64 ui_generation = 0;
     u32 render_width = 0, render_height = 0;
     vk::Format ui_format = vk::Format::eUndefined;
     vk::Format ui_depth_format = vk::Format::eUndefined;

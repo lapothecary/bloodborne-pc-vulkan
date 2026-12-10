@@ -2701,18 +2701,29 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     vk::Extent2D final_out_extent = out_extent;
     vk::ImageLayout depth_read_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     bool reduced_proxy = false;
-    if (wants_prepost_hdr) {
+    bool use_reduced_out_proxy = false;
+    const bool resolve_reduced_postfx =
+        !wants_prepost_hdr && upscaler && upscaler->IsReducedSceneTarget(hdr_image) &&
+        upscaler->IsReducedSceneTarget(out_image);
+    if (wants_prepost_hdr || resolve_reduced_postfx) {
         const auto prepost_in =
             upscaler->ResolvePrePostInput(hdr_id, src_hdr_view, depth_id, depth_view);
         if (prepost_in.color_image && prepost_in.color_view && prepost_in.render_extent.width > 0u &&
-            prepost_in.render_extent.height > 0u) {
+            prepost_in.render_extent.height > 0u &&
+            (wants_prepost_hdr || prepost_in.reduced_proxy)) {
             src_hdr_img = prepost_in.color_image;
             src_hdr_view = prepost_in.color_view;
             src_hdr_layout = prepost_in.color_layout;
             src_hdr_usage = prepost_in.color_usage;
             render_extent = prepost_in.render_extent;
-            post_aa_extent = prepost_in.output_extent;
-            final_out_extent = prepost_in.output_extent;
+            if (wants_prepost_hdr) {
+                post_aa_extent = prepost_in.output_extent;
+                final_out_extent = prepost_in.output_extent;
+            } else {
+                post_aa_extent = prepost_in.render_extent;
+                final_out_extent = prepost_in.render_extent;
+                use_reduced_out_proxy = true;
+            }
             reduced_proxy = prepost_in.reduced_proxy;
             if (reduced_proxy && prepost_in.depth_view) {
                 depth_view = prepost_in.depth_view;
@@ -4174,7 +4185,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                                     vk::PipelineStageFlagBits::eFragmentShader);
     }
 
-    // Prepare final output target (direct ui_image on upscaled/FG frames, or guest out_image).
+    // Prepare final output target (direct ui_image on upscaled/FG frames, reduced SceneTargets
+    // proxy when Upscaler is Off at a lower live output resolution, or native guest out_image).
     const bool use_ui_target = aa_res.executed && aa_res.use_ui_target && aa_res.ui_image &&
                                aa_res.ui_view;
     vk::ImageView final_out_view = *out_view_obj.image_view;
@@ -4186,10 +4198,23 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         if (VideoCore::True(out_image.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
             texture_cache.DemoteDirectImmutable(out_id);
         }
-        runtime.Transit(&out_image, vk::ImageLayout::eColorAttachmentOptimal,
-                        vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                        vk::AccessFlagBits2::eColorAttachmentWrite);
-        runtime.FlushBarriers();
+        bool bound_reduced_proxy = false;
+        if (use_reduced_out_proxy && upscaler) {
+            const auto out_proxy = upscaler->AcquireReducedColorAttachment(
+                out_id, out_desc.view_info, /*discard_contents=*/true);
+            if (out_proxy.view && out_proxy.extent == final_out_extent) {
+                final_out_view = out_proxy.view;
+                out_image.usage.render_target = 1u;
+                bound_reduced_proxy = true;
+            }
+        }
+        if (!bound_reduced_proxy) {
+            final_out_extent = out_extent;
+            runtime.Transit(&out_image, vk::ImageLayout::eColorAttachmentOptimal,
+                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                            vk::AccessFlagBits2::eColorAttachmentWrite);
+            runtime.FlushBarriers();
+        }
     }
 
     u32 shader_flags = 0u;

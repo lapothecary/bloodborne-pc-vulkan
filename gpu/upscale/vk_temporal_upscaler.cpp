@@ -430,6 +430,24 @@ bool TemporalUpscaler::ReducedScene(const VideoCore::Image& color) const {
     return scene_targets.Reduced() && scene_targets.EligibleScene(color);
 }
 
+bool TemporalUpscaler::IsReducedSceneTarget(const VideoCore::Image& image) const {
+    return ReducedScene(image);
+}
+
+TemporalUpscaler::ReducedAttachment TemporalUpscaler::AcquireReducedColorAttachment(
+    VideoCore::ImageId id, const VideoCore::ImageViewInfo& info, bool discard_contents) {
+    if (!id || !scene_targets.Reduced()) {
+        return {};
+    }
+    const auto& img = texture_cache.GetImage(id);
+    if (!scene_targets.EligibleScene(img)) {
+        return {};
+    }
+    const auto tgt = scene_targets.Attachment(id, info, discard_contents);
+    const auto sz = scene_targets.Size();
+    return {tgt.image, tgt.view, tgt.layout, vk::Extent2D{sz.width, sz.height}};
+}
+
 bool TemporalUpscaler::RasterScaling() const {
     return scene_targets.Reduced() && !done_this_frame;
 }
@@ -1228,7 +1246,11 @@ void TemporalUpscaler::ReleaseUiResources() {
     const bool had_ui = !ui_views.empty() || bool(ui_view) || bool(ui_storage_view) ||
                         bool(ui_depth_view) || bool(ui_image) || bool(ui_depth_image);
     if (had_ui) {
+        if (frame_generation) {
+            frame_generation->ResetHistory();
+        }
         scheduler.Finish();
+        ++ui_generation;
     }
     ui_views.clear();
     ui_view.reset();
@@ -2547,10 +2569,21 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, u64 ps_hash, VideoCore::ImageId color
 }
 
 void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::Format depth) {
-    const bool resized = w != ui_width || h != ui_height;
-    const bool new_color = !ui_image || resized || color != ui_format;
-    const bool new_depth = !ui_depth_image || resized || depth != ui_depth_format;
+    // Compare against the actual allocated Vulkan image extents, not `ui_width`/`ui_height`:
+    // zero-copy `ui_in_place` updates `ui_width`/`ui_height` to target size without reallocating
+    // off-screen `ui_image`/`ui_depth_image`, so a live switch (e.g. 5120x2880 -> 2560x1440 or
+    // 1920x1080 -> 2560x1440) could otherwise skip reallocation and either render into the top-left
+    // 25% of an oversized buffer or fault the GPU (NVRM Xid 31) past the end of an undersized one.
+    const bool color_size_mismatch =
+        !ui_image || ui_image.image_ci.extent.width != w || ui_image.image_ci.extent.height != h;
+    const bool depth_size_mismatch =
+        !ui_depth_image || ui_depth_image.image_ci.extent.width != w ||
+        ui_depth_image.image_ci.extent.height != h;
+    const bool new_color = color_size_mismatch || color != ui_format;
+    const bool new_depth = depth_size_mismatch || depth != ui_depth_format;
     if (!new_color && !new_depth) {
+        ui_width = w;
+        ui_height = h;
         return;
     }
     const bool replacing_existing =
@@ -2558,8 +2591,12 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
                        bool(ui_storage_view))) ||
         (new_depth && (bool(ui_depth_image) || bool(ui_depth_view)));
     if (replacing_existing) {
+        if (frame_generation) {
+            frame_generation->ResetHistory();
+        }
         scheduler.Finish();
     }
+    ++ui_generation;
     const auto device = instance.GetDevice();
     const auto allocator = instance.GetAllocator();
     ui_width = w;
@@ -2605,8 +2642,10 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
         }));
         ui_depth_format = depth;
     }
+    const u32 active_rw = u32(BbSettings::Get().active_render_width.load(std::memory_order_relaxed));
+    const u32 active_rh = u32(BbSettings::Get().active_render_height.load(std::memory_order_relaxed));
     std::printf("UI: native composition %ux%u (scene %ux%u), independent of FSR history\n",
-                w, h, render_width, render_height);
+                w, h, active_rw ? active_rw : render_width, active_rh ? active_rh : render_height);
 }
 
 void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
@@ -3541,7 +3580,9 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         return false;
     }
     if (!display.image || display.format != image.info.pixel_format ||
-        display.width != ui_width || display.height != ui_height) {
+        display.width != ui_width || display.height != ui_height ||
+        display.image.image_ci.extent.width != ui_width ||
+        display.image.image_ci.extent.height != ui_height) {
         const auto device = instance.GetDevice();
         scheduler.Finish();
         display.views.clear();
