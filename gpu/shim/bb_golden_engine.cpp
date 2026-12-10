@@ -867,7 +867,7 @@ namespace {
 using u8  = std::uint8_t;
 using u64 = std::uint64_t;
 
-// All 2,940 functions in libbb_gx_engine_native.a across Modules 01..07 have been verified 1-to-1 against eboot.bin (0 unsafe stubs remaining).
+// All 2,941 functions in libbb_gx_engine_native.a across Modules 01..07 have been verified 1-to-1 against eboot.bin (0 unsafe stubs remaining).
 bool IsUnsafeStubOrCaller(u64 /*vma*/) {
     return false;
 }

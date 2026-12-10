@@ -3220,18 +3220,18 @@ int main() {
     }
 
     // =========================================================================
-    // [TEST 16] Golden Fund Master Registry (kGXDecompiledFunctions[2940] &
+    // [TEST 16] Golden Fund Master Registry (kGXDecompiledFunctions[2941] &
     //           kGXEbootExternalImports) vs db/functions.json Verification
     // =========================================================================
     {
         int bad = 0;
         int cases = 0;
 
-        if (kGXDecompiledFunctionCount != 2940u) {
+        if (kGXDecompiledFunctionCount != 2941u) {
             ++bad;
         }
 
-        // 1. Verify all 2,940 function pointers are non-null, unique, and sorted without VMA overlap
+        // 1. Verify all 2,941 function pointers are non-null, unique, and sorted without VMA overlap
         uint64_t totalBytes = 0;
         std::vector<uintptr_t> fnAddrs;
         fnAddrs.reserve(kGXDecompiledFunctionCount);
@@ -3262,7 +3262,7 @@ int main() {
             ++bad;
         }
 
-        // 2. Parse db/functions.json and verify 100% match against all 2,940 carved functions
+        // 2. Parse db/functions.json and verify 100% match against all 2,941 carved functions
         FILE* fp = std::fopen("db/functions.json", "rb");
         if (!fp) fp = std::fopen("../db/functions.json", "rb");
         if (!fp) fp = std::fopen("../../db/functions.json", "rb");
@@ -3286,7 +3286,7 @@ int main() {
                 std::string mod;
             };
             std::vector<DbCarvedFn> dbCarved;
-            dbCarved.reserve(2940);
+            dbCarved.reserve(2941);
 
             size_t pos = 0;
             while (true) {
@@ -3356,7 +3356,7 @@ int main() {
                 }
                 ++regCallbacks;
             });
-        if (regReturned != 2940u || regCallbacks != 2940u) {
+        if (regReturned != 2941u || regCallbacks != 2941u) {
             ++bad;
         }
 
@@ -3373,7 +3373,7 @@ int main() {
             }
         }
 
-        std::printf("[TEST 16] Golden Fund Registry (2940 Functions = 1,040,700 B + %zu External Imports) vs db/functions.json: %d cases -> %d differ\n",
+        std::printf("[TEST 16] Golden Fund Registry (2941 Functions = 1,040,700 B + %zu External Imports) vs db/functions.json: %d cases -> %d differ\n",
                     kGXEbootExternalImportCount, cases, bad);
         total_failures += bad;
     }
@@ -3519,7 +3519,7 @@ int main() {
             }
         }
 
-        // 17F. Verify live eboot.bin entry-point detour installation across all 2,940 functions
+        // 17F. Verify live eboot.bin entry-point detour installation across all 2,941 functions
         {
             for (size_t i = 0; i < kGXDecompiledFunctionCount; ++i) {
                 ++cases;

@@ -1,7 +1,7 @@
 // ============================================================================
 // Bloodborne (CUSA03173 v1.09) — Golden Fund Decompiled Function Registry
 // File: include/gx_decomp_registry.h
-// Auto-generated master registry of all 2,940 decompiled CPU functions
+// Auto-generated master registry of all 2,941 decompiled CPU functions
 // across priority render modules 01_CoreGraphics2_GNM .. 07_SFX_ParticleGpuRenderer
 // (1,040,700 bytes of PS4 x86-64 machine code).
 // ============================================================================
@@ -11,7 +11,7 @@
 #include <cstdint>
 
 // ----------------------------------------------------------------------------
-// 1. extern "C" Symbol Bindings for All 2,940 Decompiled Functions
+// 1. extern "C" Symbol Bindings for All 2,941 Decompiled Functions
 // ----------------------------------------------------------------------------
 extern "C" {
 void gx_decomp_sym_0bb2600() __asm__("sub_bb2600");

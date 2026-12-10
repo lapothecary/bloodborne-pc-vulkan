@@ -4,7 +4,7 @@
 Builds dantelion_gx/build_win32/libbb_gx_engine_native.a (Windows x86_64 COFF archive).
 
 Why this two-stage Clang pipeline exists:
-1. All 2,940 decompiled C++20 functions in `dantelion_gx/` (102,597 LOC) and their 1,496
+1. All 2,941 decompiled C++20 functions in `dantelion_gx/` (102,597 LOC) and their 1,496
    vtable/function-pointer calls use the PS4 Orbis / System V AMD64 ABI (`rdi, rsi, rdx, rcx, r8, r9`,
    `xmm0..7`, `rax/rdx`, `xmm6..15` caller-saved, and LP64 Itanium C++ mangling where `uint64_t`/`size_t`
    mangles as `m`).

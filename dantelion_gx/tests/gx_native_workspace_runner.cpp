@@ -62,7 +62,7 @@ bool GXShaderLibrary_VerifyCpuBindingLayout(
 int main() {
     int failures = 0;
 
-    // 1. Verify all 2,940 decompiled CPU functions in kGXDecompiledFunctions
+    // 1. Verify all 2,941 decompiled CPU functions in kGXDecompiledFunctions
     uint64_t totalCodeBytes = 0;
     std::vector<uintptr_t> ptrs;
     ptrs.reserve(kGXDecompiledFunctionCount);
