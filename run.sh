@@ -511,6 +511,34 @@ elif [[ ${BB_ONLINE:-0} == 1 && -f scripts/online.py ]]; then
         export SHADPS4_HTTP_HOST_OVERRIDES_JSON
     fi
 fi
+# Self-healing online module (Offline Chalice 127.0.0.1, co-op, Seamless Hunt): a rolling distro
+# update (CachyOS/Arch protobuf 36.1 -> 36.2, abseil, ...) removed the exact SONAMEs the module was
+# linked against, so dlopen failed and the game fell back to offline ("Unable to connect").
+#  1. A newer dev build (build_gpu) whose deps all resolve replaces a stale deployed copy.
+#  2. The distro-versioned deps (protobuf, utf8_validity, abseil) are pinned next to the module;
+#     its RUNPATH starts with $ORIGIN, so later system updates can no longer break it.
+bb_heal_net_module() {
+    local mod=$1 dir name fresh
+    [[ -n $mod && -f $mod ]] && command -v ldd >/dev/null 2>&1 || return 0
+    mod=$(readlink -f "$mod"); dir=$(dirname "$mod"); name=$(basename "$mod")
+    fresh=$PWD/build_gpu/$name
+    if [[ -f $fresh && $(readlink -f "$fresh") != "$mod" && ( $fresh -nt $mod || -n $(ldd "$mod" 2>/dev/null | grep 'not found') ) ]] &&
+       [[ -z $(ldd "$fresh" 2>/dev/null | grep 'not found') ]]; then
+        cp -f "$fresh" "$mod" && echo "Online module: refreshed $name from build_gpu"
+    fi
+    local soname path
+    while read -r soname path; do
+        [[ -f $dir/$soname ]] || cp -fL "$path" "$dir/$soname" 2>/dev/null
+    done < <(ldd "$mod" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// && $1 ~ /^lib(protobuf|utf8_validity|absl_)/ {print $1, $3}')
+    local missing
+    missing=$(ldd "$mod" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
+    if [[ -n $missing ]]; then
+        echo "WARNING: online module $name cannot load (missing: $missing); rebuild it (bash build.sh) or reinstall the release" >&2
+    fi
+}
+if [[ ${BB_ONLINE:-0} == 1 ]]; then
+    bb_heal_net_module "${BB_NET_MODULE:-}"
+fi
 probe_args=("$out/boot-linked.bin" --content-profile "$out/content.bin" --patches "$out/patches.bin" --app0 "$game" --user "${BB_USER_DIR:-$data/user}" --timeout "${BB_TIMEOUT:-0}" "$@")
 if [[ -n ${mod_game:-} ]]; then
     "$probe" "${probe_args[@]}" &
