@@ -3368,7 +3368,10 @@ bool sub_22979b0(void* pSelf, const void* pInitDesc, void* pFactory) {
                 v -= 0x10u;
             }
             uint64_t scaled = static_cast<uint64_t>(v * 0xffu) * 0x88888889ULL;
-            pDitherPixels[k] = static_cast<uint8_t>(scaled >> 35);
+            // 4x4 R8 texel rows are 0x10 bytes apart (sysMemPitch = 0x10, 0x40-byte buffer):
+            // guest 0x229a430..0x229a4c6 stores row r at [pixels + r*0x10 + 0..3]. Packing the 16
+            // texels contiguously left rows 1..3 uninitialized (bald-patch hair dither).
+            pDitherPixels[(k >> 2) * 0x10u + (k & 3u)] = static_cast<uint8_t>(scaled >> 35);
         }
         uint8_t* pTexObj = selfBytes + 0x7720 + static_cast<size_t>(layer) * 0x60;
         void* texVtbl = *reinterpret_cast<void**>(pTexObj);
