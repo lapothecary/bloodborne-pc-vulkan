@@ -279,6 +279,10 @@ elif [[ -n ${scaled_output:-} ]]; then
     export BB_DMEM_MB=${BB_DMEM_MB:-9152}
     echo "Output ${scaled_output}: scene ${scaled_render}, direct memory ${BB_DMEM_MB} MiB (live_resolution=1: live changes)"
 fi
+# With BB_GUEST_HOOKS=0 nothing hooks the game, so the live ("hot") effects (chromatic aberration,
+# DoF, motion blur, SSAO, game AA, dynamic shadows, SSR, bloom) are never applied by the engine;
+# patches.py must then write them at start, otherwise the game's own defaults show (bisection runs).
+if [[ ${BB_GUEST_HOOKS:-1} == 0 ]]; then export BB_HOT_EFFECTS=0; fi
 "$PYTHON" scripts/patches.py --out "$out" --fps "$fps" --extra "${BB_PATCHES:-}" --settings "$BB_CONFIG" --game-dir "$game" --render-res "${BB_RENDER_RES:-}" --output-res "${BB_OUTPUT_RES:-}" \
     --patches-dir "${BB_PATCHES_DIR:-$data/patches}" --patches-config "${BB_PATCHES_CONFIG:-$data/patches.json}"
 if [[ -z ${BB_PC_MODEL:-} || ( ${BB_AUTO_NOHIZ:-1} != 0 && -z ${RADV_DEBUG:-} ) ]]; then
