@@ -220,8 +220,15 @@ int main() {
         fg_create.outputFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
         FfxVkPortableFrameGenerationContext* fg_ctx = nullptr;
-        assert(ffxVkPortableFrameGenerationContextCreate(&fg_dev, &fg_create, &fg_ctx) ==
-               FFX_VK_PORTABLE_OK);
+        const auto fg_res = ffxVkPortableFrameGenerationContextCreate(&fg_dev, &fg_create, &fg_ctx);
+        const bool is_software_cpu_gpu =
+            instance.GetPhysicalDevice().getProperties(d).deviceType == vk::PhysicalDeviceType::eCpu;
+        if (fg_res != FFX_VK_PORTABLE_OK && is_software_cpu_gpu) {
+            std::printf("Camera motion: FSR 3.1 4x GPU interpolation SKIP "
+                        "(software CPU Vulkan ICD lacks wave32/64 FG support, err=%d)\n",
+                        int(fg_res));
+        } else {
+        assert(fg_res == FFX_VK_PORTABLE_OK);
         assert(fg_ctx != nullptr);
 
         const vk::ImageUsageFlags fg_color_usage = vk::ImageUsageFlagBits::eStorage |
@@ -504,6 +511,7 @@ int main() {
         std::printf("Camera motion: FSR 3.1 4x multi-subframe GPU interpolation PASS "
                     "(cx=%.1f, %.1f, %.1f; 12f ring ok)\n",
                     centroids[0], centroids[1], centroids[2]);
+        }
     }
 
     // 11. Havok Cloth fixed-30 Hz sub-frame pose interpolation & monotonic hitch resilience
