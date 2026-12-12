@@ -50,8 +50,8 @@ layout(set = 0, binding = 11, std140) uniform DofUbo {
     vec4 far_params;  // x=farStart,  y=farEnd,  z=farCocUv,  w=posCocScale
     vec4 misc_params; // x=farCutoff, y=maxCocUv, z=aspect, w=dofScale
     uvec4 dims_flags; // x=half_w, y=half_h, z=full_w, w=full_h
-    uvec4 mode_flags; // x=flags (bit0=custom, bit1=nearCust, bit2=farCust), y=frame_index, z=0, w=0
-    vec4 depth_jitter; // xy=render-pixel jitter of depth_tex, zw=0
+    uvec4 mode_flags; // x=flags (bit0=custom, bit1=nearCust, bit2=farCust, bit3=autoFocus, bit4=trueDist), y=frame_index, z=0, w=0
+    vec4 depth_jitter; // xy=render-pixel jitter of depth_tex, z=dof_dist_scale (1.0=Original), w=dof_strength
 } dof_u;
 
 layout(push_constant) uniform FusedPostPush {
@@ -112,19 +112,41 @@ float LinearizeDepth(float d_raw) {
     return (n * f) / denom;
 }
 
-float ComputeSignedCoc(float linear_z) {
+float ResolveFocusDistance(float static_focus) {
+    if ((dof_u.mode_flags.x & 8u) == 0u) {
+        return static_focus;
+    }
+    const ivec2 dim = textureSize(sampler2D(depth_tex, linear_samp), 0);
+    const ivec2 dmax = max(dim - ivec2(1), ivec2(0));
+    const ivec2 c = dim / 2;
+    const ivec2 off = max(dim / 40, ivec2(1));
+    float z0 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c, ivec2(0), dmax), 0).r);
+    float z1 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c + ivec2(-off.x, 0), ivec2(0), dmax), 0).r);
+    float z2 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c + ivec2( off.x, 0), ivec2(0), dmax), 0).r);
+    float z3 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c + ivec2(0, -off.y), ivec2(0), dmax), 0).r);
+    float z4 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c + ivec2(0,  off.y), ivec2(0), dmax), 0).r);
+    float t;
+    t = min(z0, z1); z1 = max(z0, z1); z0 = t;
+    t = min(z2, z3); z3 = max(z2, z3); z2 = t;
+    t = min(z0, z2); z2 = max(z0, z2); z0 = t;
+    t = min(z1, z3); z3 = max(z1, z3); z1 = t;
+    t = min(z1, z4); z4 = max(z1, z4); z1 = t;
+    t = min(z1, z2); z2 = max(z1, z2); z1 = t;
+    return clamp(min(z2, z4), 0.5, 500.0);
+}
+
+float EvalSignedCocAtLinearZ(float linear_z, float focus, float phys_factor) {
     const uint flags = dof_u.mode_flags.x;
     const bool custom_on = (flags & 1u) != 0u;
     const bool near_cust = (flags & 2u) != 0u;
     const bool far_cust  = (flags & 4u) != 0u;
 
-    const float focus = max(dof_u.clip_phys.z, 0.05);
-    const float base_coc = dof_u.clip_phys.w * (linear_z - focus) / max(linear_z, 0.05);
+    const float base_coc = phys_factor * (linear_z - focus) / max(linear_z, 0.05);
 
     float coc = base_coc;
     if (custom_on) {
         if (!near_cust) {
-            coc = base_coc;
+            coc = far_cust ? min(base_coc, 0.0) : base_coc;
             if (coc < 0.0) {
                 coc *= dof_u.near_params.w;
             }
@@ -149,6 +171,31 @@ float ComputeSignedCoc(float linear_z) {
         }
     }
     return clamp(coc, -dof_u.misc_params.y, dof_u.misc_params.y);
+}
+
+float ComputeSignedCocFromRawDepth(float d_raw, float focus, float phys_factor) {
+    const uint flags = dof_u.mode_flags.x;
+    const float dist_scale = max(dof_u.depth_jitter.z, 0.05);
+    if ((flags & 1u) == 0u || (flags & 16u) != 0u) {
+        return EvalSignedCocAtLinearZ(LinearizeDepth(d_raw) / dist_scale, focus, phys_factor);
+    }
+    // Exact PS4 Yebis2 2048-entry raw-Z CustomDof LUT (`eboot.bin` GXYebisPostProcessDirector).
+    float d_eff = clamp(d_raw, 0.0, 1.0);
+    if (abs(dist_scale - 1.0) > 1e-4) {
+        const float n = dof_u.clip_phys.x;
+        const float f = dof_u.clip_phys.y;
+        const float z_eff = clamp(LinearizeDepth(d_eff) / dist_scale, n, f);
+        d_eff = clamp((f * (z_eff - n)) / max(z_eff * (f - n), 1e-5), 0.0, 1.0);
+    }
+    const float idx_f = d_eff * 2047.0;
+    const float i0 = floor(idx_f);
+    const float i1 = min(i0 + 1.0, 2047.0);
+    const float frac = idx_f - i0;
+    const float nd0 = (i0 > 2045.5) ? 1.0 : (i0 * (1.0 / 2047.0));
+    const float nd1 = (i1 > 2045.5) ? 1.0 : (i1 * (1.0 / 2047.0));
+    const float c0 = EvalSignedCocAtLinearZ(LinearizeDepth(nd0), focus, phys_factor);
+    const float c1 = EvalSignedCocAtLinearZ(LinearizeDepth(nd1), focus, phys_factor);
+    return mix(c0, c1, frac);
 }
 
 mediump vec3 EvalMotionBlur(vec2 sample_uv, ivec2 sample_px, bool use_uv_filter, bool mb_on) {
@@ -276,12 +323,16 @@ mediump vec3 EvalDofComposite(vec2 sample_uv, ivec2 sample_px, mediump vec3 shar
         (depth_dim.x < int(dof_u.dims_flags.z)) || (depth_dim.y < int(dof_u.dims_flags.w)) ||
         (dot(dof_u.depth_jitter.xy, dof_u.depth_jitter.xy) > 1e-6);
 
+    const float static_focus = max(dof_u.clip_phys.z, 0.05);
+    const float eff_focus = ResolveFocusDistance(static_focus);
+    const float eff_phys_factor = dof_u.clip_phys.w * (static_focus / max(eff_focus, 0.25));
+
     float full_coc;
     float coc_closest;
     float coc_max;
     if (!reduced_or_jittered) {
         const float d_raw = texelFetch(sampler2D(depth_tex, linear_samp), sample_px, 0).r;
-        full_coc = ComputeSignedCoc(LinearizeDepth(d_raw));
+        full_coc = ComputeSignedCocFromRawDepth(d_raw, eff_focus, eff_phys_factor);
         coc_closest = full_coc;
         coc_max = full_coc;
     } else {
@@ -299,10 +350,10 @@ mediump vec3 EvalDofComposite(vec2 sample_uv, ivec2 sample_px, mediump vec3 shar
         const float rd1 = texelFetch(sampler2D(depth_tex, linear_samp), d1, 0).r;
         const float rd2 = texelFetch(sampler2D(depth_tex, linear_samp), d2, 0).r;
         const float rd3 = texelFetch(sampler2D(depth_tex, linear_samp), d3, 0).r;
-        const float dc0 = ComputeSignedCoc(LinearizeDepth(rd0));
-        const float dc1 = ComputeSignedCoc(LinearizeDepth(rd1));
-        const float dc2 = ComputeSignedCoc(LinearizeDepth(rd2));
-        const float dc3 = ComputeSignedCoc(LinearizeDepth(rd3));
+        const float dc0 = ComputeSignedCocFromRawDepth(rd0, eff_focus, eff_phys_factor);
+        const float dc1 = ComputeSignedCocFromRawDepth(rd1, eff_focus, eff_phys_factor);
+        const float dc2 = ComputeSignedCocFromRawDepth(rd2, eff_focus, eff_phys_factor);
+        const float dc3 = ComputeSignedCocFromRawDepth(rd3, eff_focus, eff_phys_factor);
         full_coc = dc0 * dw0 + dc1 * dw1 + dc2 * dw2 + dc3 * dw3;
         coc_max = max(max(dc0, dc1), max(dc2, dc3));
         float d_min_raw = min(min(rd0, rd1), min(rd2, rd3));
@@ -322,10 +373,10 @@ mediump vec3 EvalDofComposite(vec2 sample_uv, ivec2 sample_px, mediump vec3 shar
             d_min_raw = min(d_min_raw, texelFetch(sampler2D(depth_tex, linear_samp), clamp(dc + ivec2(-1,  1), ivec2(0), depth_max), 0).r);
             d_min_raw = min(d_min_raw, texelFetch(sampler2D(depth_tex, linear_samp), clamp(dc + ivec2( 1,  1), ivec2(0), depth_max), 0).r);
         }
-        coc_closest = ComputeSignedCoc(LinearizeDepth(d_min_raw));
+        coc_closest = ComputeSignedCocFromRawDepth(d_min_raw, eff_focus, eff_phys_factor);
     }
 
-    if (full_coc > -0.00060 && full_coc < 0.00080 &&
+    if (full_coc > -0.00018 && full_coc < 0.00018 &&
         !(reduced_or_jittered && coc_max > 0.0014)) {
         const float near_bleed_probe = textureLod(sampler2D(bokeh_tex, linear_samp), sample_uv, 0.0).a;
         if (near_bleed_probe < 1e-4) {
@@ -355,10 +406,16 @@ mediump vec3 EvalDofComposite(vec2 sample_uv, ivec2 sample_px, mediump vec3 shar
     const float c2 = texelFetch(sampler2D(coc_tex, linear_samp), h2, 0).a;
     const float c3 = texelFetch(sampler2D(coc_tex, linear_samp), h3, 0).a;
 
-    const mediump float w0 = b0 * max(float(bk0.a), exp(-abs(c0 - full_coc) * 1800.0));
-    const mediump float w1 = b1 * max(float(bk1.a), exp(-abs(c1 - full_coc) * 1800.0));
-    const mediump float w2 = b2 * max(float(bk2.a), exp(-abs(c2 - full_coc) * 1800.0));
-    const mediump float w3 = b3 * max(float(bk3.a), exp(-abs(c3 - full_coc) * 1800.0));
+    const mediump float cov0 = exp(-abs(c0 - full_coc) * 1800.0);
+    const mediump float cov1 = exp(-abs(c1 - full_coc) * 1800.0);
+    const mediump float cov2 = exp(-abs(c2 - full_coc) * 1800.0);
+    const mediump float cov3 = exp(-abs(c3 - full_coc) * 1800.0);
+    const mediump float far_cov = b0 * cov0 + b1 * cov1 + b2 * cov2 + b3 * cov3;
+
+    const mediump float w0 = b0 * max(float(bk0.a), float(cov0));
+    const mediump float w1 = b1 * max(float(bk1.a), float(cov1));
+    const mediump float w2 = b2 * max(float(bk2.a), float(cov2));
+    const mediump float w3 = b3 * max(float(bk3.a), float(cov3));
     const mediump float w_sum = w0 + w1 + w2 + w3;
     const mediump vec4 bokeh = (w_sum > 1e-4)
         ? ((bk0 * w0 + bk1 * w1 + bk2 * w2 + bk3 * w3) / w_sum)
@@ -374,8 +431,9 @@ mediump vec3 EvalDofComposite(vec2 sample_uv, ivec2 sample_px, mediump vec3 shar
         full_coc = mix(full_coc, coc_closest, fg_snap);
     }
 
-    const mediump float far_blend = smoothstep(0.00080, 0.00205, max(full_coc, 0.0));
-    const mediump float near_self = smoothstep(0.00060, 0.00190, max(-full_coc, 0.0));
+    const mediump float far_blend =
+        smoothstep(0.00018, 0.00145, max(full_coc, 0.0)) * smoothstep(0.02, 0.25, far_cov);
+    const mediump float near_self = smoothstep(0.00018, 0.00135, max(-full_coc, 0.0));
     const mediump float blend = clamp(max(far_blend, max(near_self, bokeh.a)), 0.0, 1.0);
     return mix(sharp_rgb, max(bokeh.rgb, vec3(0.0)), blend);
 }

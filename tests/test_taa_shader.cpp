@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
                          float scene_depth=0.5f, float z_translation=0.f,
                          float jitter_x=0.f, bool edge=false, float depth_slope=0.f,
                          bool thin_edge=false, bool history_edge=false,
-                         bool thin_history=false) {
+                         bool thin_history=false, bool history_stripe=false) {
         auto* pixels = static_cast<float*>(ai.pMappedData);
         for (u32 image = 0; image < 4; ++image) {
             for (u32 p = 0; p < N; ++p) {
@@ -116,6 +116,8 @@ int main(int argc, char** argv) {
                 // A one-pixel line in front in the history only (missed by this jitter phase).
                 if (image==3 && thin_history && p%W!=X) c[3]=scene_depth;
                 if (image==3 && history_edge && p%W!=X) c[0]=c[1]=c[2]=0.25f;
+                // 2px bright stripe [0.25, history, history, 0.25] centered across X, X+1.
+                if (image==3 && history_stripe && (p%W!=X && p%W!=X+1)) c[0]=c[1]=c[2]=0.25f;
             }
         }
         // A dark neighbor and a bright neighbor make history clipping measurable.
@@ -178,33 +180,50 @@ int main(int argc, char** argv) {
         assert(std::abs(next[0]-expected)<0.001f);
         std::printf("TAA shader: %s PASS (%.3f)\n",label,half(result[0]));
     };
+    const auto tm_blend = [](float cur, float hist, float w) {
+        const float ct = cur / (1.0f + cur);
+        const float ht = hist / (1.0f + hist);
+        const float m = ct * (1.0f - w) + ht * w;
+        return m / std::max(1.0f - m, 1e-4f);
+    };
+    const float exp_stat = tm_blend(0.25f, 0.75f, 0.92f);
+    const float exp_move = tm_blend(0.25f, 0.75f, 0.74f);
+    const float exp_clip = tm_blend(0.25f, 0.30f, 0.92f);
+    const float w_half_edge = (0.92f - 0.18f * (0.5f / 3.0f) - 0.06f * 0.5f) * 0.5f;
+    const float exp_edge = tm_blend(0.25f, 0.75f, w_half_edge);
+    const float w_half_full = 0.92f - 0.18f * (0.5f / 3.0f) - 0.06f * 0.5f;
+    // Catmull-Rom at fx=0.5 on [0.25, 0.75, 0.75, 0.25] sharpens to 0.8125 (vs bilinear 0.75).
+    const float exp_cr_stripe = tm_blend(0.25f, 0.8125f, w_half_full);
+
     run("reset ignores poisoned history",1,0.75f,0.5f,0,1,0.25f,true);
     run("reset unjitters current color",1,0.75f,0.5f,0,1,0.625f,true,0.5f,0,0.5f);
-    run("temporal accumulation",0,0.75f,0.5f,0,1,0.74f);
-    run("motion reduces persistence",0,0.75f,0.5f,4,1,0.7075f);
-    run("neighborhood clipping",0,1,0.5f,0,0.3f,0.299f);
+    run("temporal accumulation",0,0.75f,0.5f,0,1,exp_stat);
+    run("motion reduces persistence",0,0.75f,0.5f,4,1,exp_move);
+    run("neighborhood clipping",0,1,0.5f,0,0.3f,exp_clip);
     // Foreground history over this surface without motion (an object that moved away, or a
     // thin one this jitter phase missed) is kept but clipped to the current neighbourhood.
-    run("static disocclusion is clipped",0,0.75f,0.25f,0,0.3f,0.299f);
+    run("static disocclusion is clipped",0,0.75f,0.25f,0,0.3f,exp_clip);
     run("moving disocclusion is rejected",0,0.75f,0.25f,2,1,0.25f);
     run("out-of-frame motion",0,0.75f,0.5f,50,1,0.25f);
     run("invalid history",0,0.75f,0.5f,0,1,0.25f,true);
-    run("far depth retains full precision",0,0.75f,0.99998f,0,1,0.74f,false,0.99998f);
+    run("far depth retains full precision",0,0.75f,0.99998f,0,1,exp_stat,false,0.99998f);
     run("far unrelated surface rejected",0,0.75f,0.9998f,2,1,0.25f,false,0.99998f);
-    run("camera translation preserves history",0,0.75f,0.75f,0,1,0.74f,false,0.5f,0.1f);
-    run("bilinear edge keeps matching tap",0,0.75f,0.5f,0.5f,1,
-        0.25f+0.5f*(0.98f-0.13f*0.5f/8.f)*0.5f,false,0.5f,0,0,true);
-    run("sky retains history",0,0.75f,1.f,0,1,0.74f,false,1.f);
+    run("camera translation preserves history",0,0.75f,0.75f,0,1,exp_stat,false,0.5f,0.1f);
+    run("bilinear edge keeps matching tap",0,0.75f,0.5f,0.5f,1,exp_edge,false,0.5f,0,0,true);
+    run("catmull-rom sharpens subpixel stripe",0,0.75f,0.5f,0.5f,1,exp_cr_stripe,
+        false,0.5f,0,0,false,0,false,false,false,true);
+    run("sky retains history",0,0.75f,1.f,0,1,exp_stat,false,1.f);
     run("sky rejects geometry",0,0.75f,0.99998f,0,1,0.25f,false,1.f);
-    run("sloping depth positive jitter",0,0.75f,0.99036f,0,1,0.746f,
+    // Unfiltered raw_current=0.25 stays crisp under +/-0.4 jitter instead of bilinear-blurring to 0.55.
+    run("sloping depth positive jitter",0,0.75f,0.99036f,0,1,exp_stat,
         false,0.99f,0,0.4f,false,0.0009f);
-    run("sloping depth negative jitter",0,0.75f,0.98964f,0,1,0.738f,
+    run("sloping depth negative jitter",0,0.75f,0.98964f,0,1,exp_stat,
         false,0.99f,0,-0.4f,false,0.0009f);
-    run("thin foreground retains history",0,0.75f,0.99f,0,1,0.74f,
+    run("thin foreground retains history",0,0.75f,0.99f,0,1,exp_stat,
         false,1.f,0,0,false,0,true);
-    run("thin line missed by this frame keeps history",0,0.75f,0.25f,0,1,0.74f,
+    run("thin line missed by this frame keeps history",0,0.75f,0.25f,0,1,exp_stat,
         false,0.5f,0,0,false,0,false,false,true);
-    run("tiny motion at large pixel coordinate",0,0.75f,0.5f,-0.00003f,1,0.739985f,
+    run("tiny motion at large pixel coordinate",0,0.75f,0.5f,-0.00003f,1,exp_stat,
         false,0.5f,0,0,false,0,false,true);
     std::array<vk::DescriptorSetLayoutBinding,2> sharpen_bindings{};
     for (u32 i=0;i<2;++i) sharpen_bindings[i]={.binding=i,

@@ -37,36 +37,41 @@ void main() {
     const vec4 center = textureLod(sampler2D(coc_tex, linear_samp), uv, 0.0);
     const float c_coc = center.a;
 
-    // 3x3 neighborhood near-field CoC dilation so blurry foreground smoothly feathers over sharp bg.
+    // 2-ring neighborhood near-field CoC dilation (8 inner + 8 outer taps) so thin foreground
+    // silhouettes never fall between sparse probes and feather smoothly over sharp background.
     float min_near = min(c_coc, 0.0);
-    const vec2 n_step = vec2(pc.max_coc_uv * 0.45 * pc.inv_aspect, pc.max_coc_uv * 0.45);
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            const vec2 nuv = clamp(uv + vec2(float(dx), float(dy)) * n_step, 0.0, 1.0);
-            const float nc = textureLod(sampler2D(coc_tex, linear_samp), nuv, 0.0).a;
-            min_near = min(min_near, nc);
-        }
+    const vec2 kDir8[8] = vec2[8](
+        vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+        vec2( 0.70710678,  0.70710678), vec2(-0.70710678,  0.70710678),
+        vec2( 0.70710678, -0.70710678), vec2(-0.70710678, -0.70710678)
+    );
+    const vec2 r_in  = vec2(pc.max_coc_uv * 0.35 * pc.inv_aspect, pc.max_coc_uv * 0.35);
+    const vec2 r_out = vec2(pc.max_coc_uv * 0.80 * pc.inv_aspect, pc.max_coc_uv * 0.80);
+    for (int i = 0; i < 8; ++i) {
+        const vec2 nuv0 = clamp(uv + kDir8[i] * r_in,  0.0, 1.0);
+        const vec2 nuv1 = clamp(uv + kDir8[i] * r_out, 0.0, 1.0);
+        min_near = min(min_near, textureLod(sampler2D(coc_tex, linear_samp), nuv0, 0.0).a);
+        min_near = min(min_near, textureLod(sampler2D(coc_tex, linear_samp), nuv1, 0.0).a);
     }
 
     const float gather_r = max(abs(c_coc), -min_near);
-    // Fast early-out for sharp in-focus / mid-ground pixels (< ~1.1 px @ 1440p): 0 bokeh taps.
-    if (gather_r < 0.00075) {
+    // Fast early-out for strictly in-focus pixels (exact PS4 FarDepthStart / NearDepthEnd): 0 bokeh taps.
+    if (gather_r < 0.00018) {
         imageStore(out_bokeh_img, ivec2(px), vec4(center.rgb, 0.0));
         return;
     }
 
-    // Adaptive Vogel-disk tap count: subtle midground blur uses 12-16 taps (silky smooth with IGN),
-    // while strong far/near bokeh keeps the full 24-tap optical disk.
-    const int kTaps = (gather_r < 0.0022) ? 12 : ((gather_r < 0.0045) ? 16 : 24);
-    const float kCosGolden = -0.7373688780783199; // cos(2.39996323)
-    const float kSinGolden =  0.6754902942615237; // sin(2.39996323)
-    // Static spatial IGN (no frame_index rotation): since DoF runs AFTER DLSS/FSR/TAA,
-    // per-frame angle rotation would flicker on static blurred backgrounds; spatial IGN
-    // eliminates ring banding with zero temporal vibration.
-    const float angle_off = IgnNoise(vec2(px), 0u) * 6.2831853;
-    const float inv_taps = 1.0 / float(kTaps);
-    vec2 dir = vec2(cos(angle_off), sin(angle_off));
+    // Equal-area concentric-ring optical disk bokeh:
+    // - 2 rings (6 + 12 = 18 taps) for subtle/medium blur
+    // - 3 rings (6 + 12 + 18 = 36 taps) for strong far/near bokeh
+    // Only a gentle sub-sector IGN jitter (+/-22.5% of sector width) is applied per ring,
+    // eliminating both concentric ring banding and the high-frequency speckle noise of
+    // fully randomized sparse Vogel spirals.
+    const bool use_3_rings = (gather_r >= 0.0032);
+    const int num_rings = use_3_rings ? 3 : 2;
+    const float inv_taps = use_3_rings ? (1.0 / 36.0) : (1.0 / 18.0);
+    const float ign = IgnNoise(vec2(px), 0u) - 0.5;
+    const float kTwoPi = 6.28318530718;
 
     const mediump vec3 center_rgb = center.rgb;
     mediump vec3 far_accum = vec3(0.0);
@@ -75,45 +80,57 @@ void main() {
     mediump float near_w = 0.0;
 
     // Anchor center pixel for far-field when pixel itself is blurred.
-    if (c_coc > 0.0006) {
-        far_accum = center_rgb * 0.65;
-        far_w = 0.65;
+    if (c_coc > 0.00015) {
+        far_accum = center_rgb * 0.75;
+        far_w = 0.75;
     }
 
-    for (int i = 0; i < kTaps; ++i) {
-        const float r_norm = sqrt((float(i) + 0.5) * inv_taps);
+    for (int ring = 0; ring < num_rings; ++ring) {
+        const int ring_taps = (ring + 1) * 6; // 6, 12, 18
+        const float r_norm = use_3_rings
+            ? ((ring == 0) ? 0.289 : ((ring == 1) ? 0.577 : 0.895))
+            : ((ring == 0) ? 0.408 : 0.835);
         const float r_uv = r_norm * gather_r;
-        const vec2 off = vec2(dir.x * pc.inv_aspect, dir.y) * r_uv;
-        dir = vec2(dir.x * kCosGolden - dir.y * kSinGolden,
-                   dir.x * kSinGolden + dir.y * kCosGolden);
-        const vec2 suv = clamp(uv + off, 0.0, 1.0);
-        const vec4 s = textureLod(sampler2D(coc_tex, linear_samp), suv, 0.0);
-        const mediump vec3 s_rgb = s.rgb;
-        const float s_coc = s.a;
+        const float step_ang = kTwoPi / float(ring_taps);
+        const float ring_stagger = (ring == 1) ? (0.5 * step_ang) : ((ring == 2) ? (0.25 * step_ang) : 0.0);
+        const float start_ang = ring_stagger + ign * (0.45 * step_ang);
+        const float c_step = cos(step_ang);
+        const float s_step = sin(step_ang);
+        vec2 dir = vec2(cos(start_ang), sin(start_ang));
 
-        // Soft optical aperture profile: gentle center-weighting for normal surfaces to avoid
-        // flat haze, while preserving full crisp circular disk energy on bright HDR highlights.
-        const mediump float s_luma = max(max(s_rgb.r, s_rgb.g), s_rgb.b);
-        const mediump float hdr_disk = clamp((s_luma - 1.2) * 0.5, 0.0, 1.0);
-        const mediump float aperture_w = mix(1.0 - 0.35 * float(r_norm * r_norm), 1.0, hdr_disk);
+        for (int i = 0; i < ring_taps; ++i) {
+            const vec2 off = vec2(dir.x * pc.inv_aspect, dir.y) * r_uv;
+            dir = vec2(dir.x * c_step - dir.y * s_step,
+                       dir.x * s_step + dir.y * c_step);
+            const vec2 suv = clamp(uv + off, 0.0, 1.0);
+            const vec4 s = textureLod(sampler2D(coc_tex, linear_samp), suv, 0.0);
+            const mediump vec3 s_rgb = s.rgb;
+            const float s_coc = s.a;
 
-        // 1. Far-field gather: only accept samples whose CoC reaches this pixel AND are not in front
-        //    of the center pixel (strictly prevents background halos leaking over sharp Hunter/trees).
-        if (c_coc > 0.0006 && s_coc > 0.0005) {
-            const float bg_guard = smoothstep(c_coc - 0.00055, c_coc + 0.00020, s_coc);
-            const float disk_cov = smoothstep(r_uv - 0.00045, r_uv + 0.00045, s_coc);
-            const mediump float w = bg_guard * disk_cov * aperture_w;
-            far_accum += s_rgb * w;
-            far_w += w;
-        }
+            // Soft optical aperture profile: gentle center-weighting for normal surfaces to avoid
+            // flat haze, while preserving full crisp circular disk energy on bright HDR highlights.
+            const mediump float s_luma = max(max(s_rgb.r, s_rgb.g), s_rgb.b);
+            const mediump float hdr_disk = clamp((s_luma - 1.2) * 0.5, 0.0, 1.0);
+            const mediump float aperture_w = mix(1.0 - 0.30 * float(r_norm * r_norm), 1.0, hdr_disk);
 
-        // 2. Near-field gather: blurry foreground samples bleed softly over sharp/far background.
-        if (s_coc < -0.0005) {
-            const float near_r = -s_coc;
-            const float disk_cov = smoothstep(r_uv - 0.00055, r_uv + 0.00055, near_r);
-            const mediump float nw = disk_cov * aperture_w;
-            near_accum += s_rgb * nw;
-            near_w += nw;
+            // 1. Far-field gather: only accept samples whose CoC reaches this pixel AND are not in front
+            //    of the center pixel (strictly prevents background halos leaking over sharp Hunter/trees).
+            if (c_coc > 0.00015 && s_coc > 0.00012) {
+                const float bg_guard = smoothstep(c_coc - 0.00045, c_coc + 0.00015, s_coc);
+                const float disk_cov = smoothstep(r_uv - 0.00035, r_uv + 0.00035, s_coc);
+                const mediump float w = bg_guard * disk_cov * aperture_w;
+                far_accum += s_rgb * w;
+                far_w += w;
+            }
+
+            // 2. Near-field gather: blurry foreground samples bleed softly over sharp/far background.
+            if (s_coc < -0.00015) {
+                const float near_r = -s_coc;
+                const float disk_cov = smoothstep(r_uv - 0.00035, r_uv + 0.00035, near_r);
+                const mediump float nw = disk_cov * aperture_w;
+                near_accum += s_rgb * nw;
+                near_w += nw;
+            }
         }
     }
 

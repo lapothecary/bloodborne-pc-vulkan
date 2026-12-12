@@ -82,6 +82,11 @@ public:
     /// Phase 1 (v1.2.4): Linear HDR temporal AA / upscaling before NativePostFX.
     /// True for DLAA/DLSS/FSR 3.1/FSR 4/TAA when BB_HDR_PREPOST_AA != 0 (false for SMAA/FXAA/Off).
     [[nodiscard]] bool WantsPrePostHdr() const noexcept;
+    /// True when post-tonemap SMAA T2x temporal AA is active (explicit SMAA T2x or TAA fallback
+    /// when output resolution exceeds startup render resolution).
+    [[nodiscard]] bool SmaaT2xWanted() const noexcept;
+    /// True when any post-tonemap LDR AA pass (SMAA 1x / SMAA T2x / FXAA 3.11) is active.
+    [[nodiscard]] bool PostLdrAaActive() const noexcept;
 
     struct PrePostInput {
         vk::Image color_image{};
@@ -349,6 +354,8 @@ private:
 
     bool enabled = false;
     bool failed = false;
+    bool taa_size_fallback = false; ///< TAA selected while render != output -> clean SMAA T2x fallback
+    bool taa_fallback_logged = false;
     /// An FSR 3 dispatch recorded on a recording thread failed; `failed` at the next frame.
     std::atomic<bool> dispatch_failed{false};
     u64 trigger_hash = 0x9a9cf8a9;

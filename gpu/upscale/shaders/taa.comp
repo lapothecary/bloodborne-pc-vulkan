@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Native-resolution TAA: unjitter, motion reprojection, depth rejection and neighborhood
-// clipping. History contains scene RGB and depth in alpha; HUD never enters the history.
+// Native-resolution TAA: unfiltered subpixel accumulation, depth-safe 12-tap Catmull-Rom bicubic
+// history reprojection, YCoCg variance clipping, tonemapped blending, and fast motion convergence.
+// History contains scene RGB and depth in alpha; HUD never enters the history.
 #version 450
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D color_tex;
@@ -13,7 +14,7 @@ layout(binding = 6, rgba16f) uniform writeonly image2D diagnostic_img;
 layout(push_constant) uniform Params {
     vec2 jitter;
     uint reset_history;
-    uint pad; // bits 0-7: diagnostic output (BB_TAA_DIAGNOSTICS); 8-12: A/B switches
+    uint pad; // bits 0-7: diagnostic output (BB_TAA_DIAGNOSTICS); 8-12: legacy A/B override bits
     vec4 proj;
     vec4 prev_proj;
     vec4 previous_z;
@@ -24,9 +25,21 @@ vec4 fetchLinear(sampler2D tex, vec2 position) {
     vec2 f = fract(position);
     ivec2 bound = textureSize(tex, 0) - 1;
     return mix(mix(texelFetch(tex, clamp(p, ivec2(0), bound), 0),
-                   texelFetch(tex, clamp(p + ivec2(1,0), ivec2(0), bound), 0), f.x),
-               mix(texelFetch(tex, clamp(p + ivec2(0,1), ivec2(0), bound), 0),
-                   texelFetch(tex, clamp(p + ivec2(1,1), ivec2(0), bound), 0), f.x), f.y);
+                   texelFetch(tex, clamp(p + ivec2(1, 0), ivec2(0), bound), 0), f.x),
+               mix(texelFetch(tex, clamp(p + ivec2(0, 1), ivec2(0), bound), 0),
+                   texelFetch(tex, clamp(p + ivec2(1, 1), ivec2(0), bound), 0), f.x), f.y);
+}
+
+// 1D Catmull-Rom cubic interpolation weights for fractional offset t in [0, 1] (sum == 1.0).
+vec4 catmullRomWeights(float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return vec4(
+        -0.5 * t + t2 - 0.5 * t3,
+         1.0 - 2.5 * t2 + 1.5 * t3,
+         0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3
+    );
 }
 
 // Compare depths in the SAME camera, with tolerance proportional to view distance.
@@ -45,10 +58,10 @@ float expectedPreviousDepth(float depth, vec2 source, ivec2 size) {
 // as Halton changes, even with a stationary camera. Use the smaller one-sided slope
 // to avoid extrapolating across a silhouette or a foreground/background discontinuity.
 float depthSlope(float depth, ivec2 source, ivec2 axis, ivec2 size) {
-    float left = depth - texelFetch(depth_tex, clamp(source - axis, ivec2(0), size-1), 0).r;
-    float right = texelFetch(depth_tex, clamp(source + axis, ivec2(0), size-1), 0).r - depth;
+    float left = depth - texelFetch(depth_tex, clamp(source - axis, ivec2(0), size - 1), 0).r;
+    float right = texelFetch(depth_tex, clamp(source + axis, ivec2(0), size - 1), 0).r - depth;
     float slope = abs(left) < abs(right) ? left : right;
-    return abs(slope) <= max(2e-7, abs(proj.z-depth)*0.1) ? slope : 0.0;
+    return abs(slope) <= max(2e-7, abs(proj.z - depth) * 0.1) ? slope : 0.0;
 }
 
 // Blending and neighbourhood statistics in a tonemapped space: a few very bright HDR pixels
@@ -62,14 +75,29 @@ vec3 toYCoCg(vec3 c) {
 }
 vec3 fromYCoCg(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
 
-// Moves `history` towards `center` until it is inside the box (clamping per channel instead
-// shifts its hue and changes with every jitter phase).
-vec3 clipToBox(vec3 history, vec3 center, vec3 lo, vec3 hi) {
+// Moves `history` towards the box center until it is inside [lo, hi] (per-channel clamping
+// shifts hue and flickers with jitter phase).
+vec3 clipToBox(vec3 history, vec3 lo, vec3 hi) {
+    vec3 center = 0.5 * (hi + lo);
     vec3 extent = max(0.5 * (hi - lo), vec3(1e-5));
-    vec3 offset = history - 0.5 * (hi + lo);
+    vec3 offset = history - center;
     vec3 units = abs(offset / extent);
     float m = max(units.x, max(units.y, units.z));
-    return m > 1.0 ? 0.5 * (hi + lo) + offset / m : history;
+    return m > 1.0 ? center + offset / m : history;
+}
+
+bool isTapSameSurface(float tap_depth, float cur_depth, float expected_depth,
+                      float threshold, float motion_len, uint variant) {
+    bool same = cur_depth >= 1.0
+        ? (tap_depth >= 1.0)
+        : (tap_depth < 1.0 && abs(tap_depth - expected_depth) <= threshold);
+    // When stationary, history in front of the current surface stays so thin railings/bars
+    // missed by one jitter phase do not blink; moving disocclusions are cleanly rejected.
+    if (!same && (variant & 16u) == 0u && motion_len < 1.0 &&
+        tap_depth < expected_depth && expected_depth < 1.0) {
+        same = true;
+    }
+    return same;
 }
 
 void main() {
@@ -77,144 +105,200 @@ void main() {
     ivec2 size = imageSize(result_img);
     if (any(greaterThanEqual(p, size))) return;
     const uint diag = pad & 0xffu, variant = pad >> 8;
+    const ivec2 bound = size - 1;
     vec2 current_pos = vec2(p) + jitter;
-    ivec2 color_source = clamp(ivec2(floor(current_pos + 0.5)), ivec2(0), size - 1);
-    ivec2 source = color_source;
-    // Neighbourhood of the current pixel: the RGB min/max box (history clamp), and for the
-    // optional techniques below its tonemapped YCoCg box, moments and a jitter-aware 3x3
-    // reconstruction (a Blackman-Harris fit, as in UE4).
+
+    // Raw unfiltered pixel for crisp subpixel temporal accumulation (eliminates the 2px triangle
+    // blur that fetchLinear(p + jitter) previously baked into stationary textures & pinstripes).
+    vec3 raw_current = texelFetch(color_tex, p, 0).rgb;
+    if (any(isnan(raw_current)) || any(isinf(raw_current))) raw_current = vec3(0.0);
+    // Unjittered bilinear fallback used only on reset or disocclusion (no valid history).
+    vec3 unjittered_current = fetchLinear(color_tex, current_pos).rgb;
+    if (any(isnan(unjittered_current)) || any(isinf(unjittered_current))) {
+        unjittered_current = raw_current;
+    }
+
+    // Symmetric 3x3 neighborhood around integer pixel p in tonemapped YCoCg space + RGB bounds.
     vec3 rgb_lo = vec3(1e9), rgb_hi = vec3(-1e9);
-    vec3 filtered = vec3(0.0), moment1 = vec3(0.0), moment2 = vec3(0.0);
+    vec3 moment1 = vec3(0.0), moment2 = vec3(0.0);
     vec3 lo = vec3(1e9), hi = vec3(-1e9);
-    float filter_weight = 0.0;
-    for (int y = -1; y <= 1; ++y)
+    for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
-            ivec2 q = clamp(color_source + ivec2(x,y), ivec2(0), size - 1);
+            ivec2 q = clamp(p + ivec2(x, y), ivec2(0), bound);
             vec3 c = texelFetch(color_tex, q, 0).rgb;
             if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
             rgb_lo = min(rgb_lo, c);
             rgb_hi = max(rgb_hi, c);
-            vec2 d = vec2(color_source + ivec2(x,y)) - current_pos;
-            float w = exp(-2.29 * dot(d, d));
-            vec3 t = tonemap(c);
-            filtered += t * w;
-            filter_weight += w;
-            vec3 s = toYCoCg(t);
+            vec3 s = toYCoCg(tonemap(c));
             moment1 += s;
             moment2 += s * s;
             lo = min(lo, s);
             hi = max(hi, s);
         }
-    vec3 current = (variant & 8u) != 0u ? untonemap(filtered / filter_weight)
-                                         : fetchLinear(color_tex, current_pos).rgb;
-    rgb_lo = min(rgb_lo, current);
-    rgb_hi = max(rgb_hi, current);
-    lo = min(lo, toYCoCg(tonemap(current)));
-    hi = max(hi, toYCoCg(tonemap(current)));
-    float depth = texelFetch(depth_tex, source, 0).r;
-    // Dilate foreground depth/motion, as temporal upscalers do. Thin geometry can
-    // alternate with background under jitter; a 3x3 nearest surface remains trackable.
-    for (int y = -1; y <= 1; ++y)
+    }
+
+    // Dilate foreground depth/motion across 3x3 so thin geometry remains trackable under jitter.
+    ivec2 depth_src = p;
+    float depth = texelFetch(depth_tex, p, 0).r;
+    for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
-            ivec2 candidate = clamp(color_source+ivec2(x,y),ivec2(0),size-1);
-            float candidate_depth = texelFetch(depth_tex,candidate,0).r;
+            ivec2 candidate = clamp(p + ivec2(x, y), ivec2(0), bound);
+            float candidate_depth = texelFetch(depth_tex, candidate, 0).r;
             if (candidate_depth < depth) {
                 depth = candidate_depth;
-                source = candidate;
+                depth_src = candidate;
             }
         }
-    if (depth < 1.0) {
-        vec2 slope = vec2(depthSlope(depth,source,ivec2(1,0),size),
-                          depthSlope(depth,source,ivec2(0,1),size));
-        depth = clamp(depth + dot(current_pos-vec2(source),slope),0.0,1.0-1e-7);
     }
-    vec3 result = current;
+    if (depth < 1.0) {
+        vec2 slope = vec2(depthSlope(depth, depth_src, ivec2(1, 0), size),
+                          depthSlope(depth, depth_src, ivec2(0, 1), size));
+        depth = clamp(depth + dot(current_pos - vec2(depth_src), slope), 0.0, 1.0 - 1e-7);
+    }
+
+    vec3 result = unjittered_current;
     float history_weight = 0.0;
-    vec3 diagnostic_history = current;
-    vec3 diagnostic_sample = current;
-    vec3 diagnostic_direct = current;
+    vec3 diagnostic_history = unjittered_current;
+    vec3 diagnostic_sample = unjittered_current;
+    vec3 diagnostic_direct = unjittered_current;
     float diagnostic_displacement = 0.0;
+
     // Do not sample undefined history on reset, including the first dispatch after resizing.
-    if (reset_history == 0) {
-        vec2 motion = texelFetch(motion_tex, source, 0).rg;
+    if (reset_history == 0u) {
+        vec2 motion = texelFetch(motion_tex, depth_src, 0).rg;
         vec2 previous_pos = vec2(p) + motion;
-        if (diag != 0) {
-            diagnostic_direct = texelFetch(history_tex,p,0).rgb;
-            diagnostic_displacement = length(previous_pos-vec2(p));
+        float motion_len = length(motion);
+        if (diag != 0u) {
+            diagnostic_direct = texelFetch(history_tex, p, 0).rgb;
+            diagnostic_displacement = length(previous_pos - vec2(p));
         }
         if (!any(isnan(motion)) && !any(isinf(motion)) &&
-            all(greaterThanEqual(previous_pos, vec2(0))) &&
-            all(lessThanEqual(previous_pos, vec2(size - 1)))) {
+            all(greaterThanEqual(previous_pos, vec2(0.0))) &&
+            all(lessThanEqual(previous_pos, vec2(bound)))) {
             float expected_depth = expectedPreviousDepth(depth, current_pos, size);
-            // Validate each bilinear tap separately: interpolating foreground/background
-            // depth invents a surface and causes history rejection along thin edges.
-            // Separate the integer pixel from the subpixel motion before interpolation.
-            // Adding tiny motion to a large coordinate first loses fractional precision.
+            // Separate integer pixel from subpixel motion to preserve fractional precision
+            // at large coordinates.
             vec2 integer_motion = floor(motion);
             ivec2 base = p + ivec2(integer_motion);
             vec2 fraction = motion - integer_motion;
-            vec3 history_rgb = vec3(0.0);
-            float coverage = 0.0;
             float threshold = max(2e-7, abs(prev_proj.z - expected_depth) * 0.02);
-            for (int y = 0; y < 2; ++y)
-                for (int x = 0; x < 2; ++x) {
-                    vec4 tap = texelFetch(history_tex,
-                        clamp(base + ivec2(x,y), ivec2(0), size - 1), 0);
-                    float w = (x == 0 ? 1.0 - fraction.x : fraction.x) *
-                              (y == 0 ? 1.0 - fraction.y : fraction.y);
-                    bool same_surface = depth >= 1.0 ? tap.a >= 1.0 :
-                        tap.a < 1.0 && abs(tap.a - expected_depth) <= threshold;
-                    // When nothing moves, history in front of the current surface stays:
-                    // a thin surface (railing, window bars) that this jitter phase missed
-                    // otherwise blinks with the jitter sequence (static-camera flicker p99.9
-                    // -45%, 2026-10-03). An object that moved away is bounded by the colour clip
-                    // below, as in TAA without depth rejection. Variant bit 16: the old rule.
-                    if (!same_surface && (variant & 16u) == 0u && length(motion) < 1.0 &&
-                        tap.a < expected_depth && expected_depth < 1.0)
-                        same_surface = true;
-                    if (same_surface && !any(isnan(tap)) && !any(isinf(tap))) {
-                        history_rgb += tap.rgb * w;
-                        coverage += w;
-                    }
-                }
-            // Conservatively discard newly revealed surfaces. RGB clipping handles animated
-            // objects lacking object vectors, transparent effects and lighting changes.
+
+            vec4 t00 = texelFetch(history_tex, clamp(base + ivec2(0, 0), ivec2(0), bound), 0);
+            vec4 t10 = texelFetch(history_tex, clamp(base + ivec2(1, 0), ivec2(0), bound), 0);
+            vec4 t01 = texelFetch(history_tex, clamp(base + ivec2(0, 1), ivec2(0), bound), 0);
+            vec4 t11 = texelFetch(history_tex, clamp(base + ivec2(1, 1), ivec2(0), bound), 0);
+
+            bool v00 = isTapSameSurface(t00.a, depth, expected_depth, threshold, motion_len, variant) &&
+                       !any(isnan(t00)) && !any(isinf(t00));
+            bool v10 = isTapSameSurface(t10.a, depth, expected_depth, threshold, motion_len, variant) &&
+                       !any(isnan(t10)) && !any(isinf(t10));
+            bool v01 = isTapSameSurface(t01.a, depth, expected_depth, threshold, motion_len, variant) &&
+                       !any(isnan(t01)) && !any(isinf(t01));
+            bool v11 = isTapSameSurface(t11.a, depth, expected_depth, threshold, motion_len, variant) &&
+                       !any(isnan(t11)) && !any(isinf(t11));
+
+            float w00 = (1.0 - fraction.x) * (1.0 - fraction.y);
+            float w10 = fraction.x * (1.0 - fraction.y);
+            float w01 = (1.0 - fraction.x) * fraction.y;
+            float w11 = fraction.x * fraction.y;
+
+            vec3 history_bilin = vec3(0.0);
+            float coverage = 0.0;
+            if (v00) { history_bilin += t00.rgb * w00; coverage += w00; }
+            if (v10) { history_bilin += t10.rgb * w10; coverage += w10; }
+            if (v01) { history_bilin += t01.rgb * w01; coverage += w01; }
+            if (v11) { history_bilin += t11.rgb * w11; coverage += w11; }
+
             if (expected_depth >= 0.0 && coverage > 0.01) {
-                diagnostic_sample = history_rgb / coverage;
-                float moving = clamp(length(motion) / 8.0, 0.0, 1.0);
-                vec3 clipped;
-                if ((variant & 2u) != 0u) {
-                    // Clip towards the box centre in tonemapped YCoCg (no hue shift), within
-                    // mean +- gamma * sigma with variance clipping (Salvi).
+                vec3 sampled_history = history_bilin / coverage;
+
+                // Depth-safe 12-tap Catmull-Rom bicubic history resampling when all 4 inner taps
+                // belong to the same surface and motion is subpixel: preserves crisp stone/fabric
+                // detail during camera panning/running instead of compounding bilinear blur.
+                if (v00 && v10 && v01 && v11 && (variant & 8u) == 0u &&
+                    dot(fraction, fraction) > 1e-6) {
+                    vec4 wx = catmullRomWeights(fraction.x);
+                    vec4 wy = catmullRomWeights(fraction.y);
+
+                    vec4 tm10 = texelFetch(history_tex, clamp(base + ivec2(-1, 0), ivec2(0), bound), 0);
+                    vec4 tm11 = texelFetch(history_tex, clamp(base + ivec2(-1, 1), ivec2(0), bound), 0);
+                    vec4 tp20 = texelFetch(history_tex, clamp(base + ivec2( 2, 0), ivec2(0), bound), 0);
+                    vec4 tp21 = texelFetch(history_tex, clamp(base + ivec2( 2, 1), ivec2(0), bound), 0);
+                    vec4 t0m1 = texelFetch(history_tex, clamp(base + ivec2( 0,-1), ivec2(0), bound), 0);
+                    vec4 t1m1 = texelFetch(history_tex, clamp(base + ivec2( 1,-1), ivec2(0), bound), 0);
+                    vec4 t0p2 = texelFetch(history_tex, clamp(base + ivec2( 0, 2), ivec2(0), bound), 0);
+                    vec4 t1p2 = texelFetch(history_tex, clamp(base + ivec2( 1, 2), ivec2(0), bound), 0);
+
+                    // Guard every outer negative-lobe tap against depth silhouettes by falling back
+                    // to the nearest validated inner tap on depth discontinuities.
+                    vec3 cm10 = (isTapSameSurface(tm10.a, depth, expected_depth, threshold, motion_len, variant) && !any(isnan(tm10)) && !any(isinf(tm10))) ? tm10.rgb : t00.rgb;
+                    vec3 cm11 = (isTapSameSurface(tm11.a, depth, expected_depth, threshold, motion_len, variant) && !any(isnan(tm11)) && !any(isinf(tm11))) ? tm11.rgb : t01.rgb;
+                    vec3 cp20 = (isTapSameSurface(tp20.a, depth, expected_depth, threshold, motion_len, variant) && !any(isnan(tp20)) && !any(isinf(tp20))) ? tp20.rgb : t10.rgb;
+                    vec3 cp21 = (isTapSameSurface(tp21.a, depth, expected_depth, threshold, motion_len, variant) && !any(isnan(tp21)) && !any(isinf(tp21))) ? tp21.rgb : t11.rgb;
+                    vec3 c0m1 = (isTapSameSurface(t0m1.a, depth, expected_depth, threshold, motion_len, variant) && !any(isnan(t0m1)) && !any(isinf(t0m1))) ? t0m1.rgb : t00.rgb;
+                    vec3 c1m1 = (isTapSameSurface(t1m1.a, depth, expected_depth, threshold, motion_len, variant) && !any(isnan(t1m1)) && !any(isinf(t1m1))) ? t1m1.rgb : t10.rgb;
+                    vec3 c0p2 = (isTapSameSurface(t0p2.a, depth, expected_depth, threshold, motion_len, variant) && !any(isnan(t0p2)) && !any(isinf(t0p2))) ? t0p2.rgb : t01.rgb;
+                    vec3 c1p2 = (isTapSameSurface(t1p2.a, depth, expected_depth, threshold, motion_len, variant) && !any(isnan(t1p2)) && !any(isinf(t1p2))) ? t1p2.rgb : t11.rgb;
+
+                    vec3 cr_sum =
+                        (cm10 * wx.x + t00.rgb * wx.y + t10.rgb * wx.z + cp20 * wx.w) * wy.y +
+                        (cm11 * wx.x + t01.rgb * wx.y + t11.rgb * wx.z + cp21 * wx.w) * wy.z +
+                        (c0m1 * wx.y + c1m1 * wx.z) * wy.x +
+                        (c0p2 * wx.y + c1p2 * wx.z) * wy.w;
+                    float w_corners = (wx.x + wx.w) * (wy.x + wy.w);
+                    sampled_history = max(cr_sum / max(1.0 - w_corners, 1e-4), vec3(0.0));
+                }
+
+                diagnostic_sample = sampled_history;
+
+                // Fast-converging velocity & subpixel-blur-aware persistence:
+                // - 0.92 at rest (zero static shimmer, ~4x faster settle than legacy 0.98)
+                // - drops quickly to 0.74 at 3+ px/frame motion (-0.06 when resampling at half-pixel)
+                //   so moving stone/cloth stays crisp without a 0.5 s post-stop sharpening lag.
+                float moving = clamp(motion_len / 3.0, 0.0, 1.0);
+                float subpx_blur = 0.5 * (4.0 * fraction.x * (1.0 - fraction.x) +
+                                          4.0 * fraction.y * (1.0 - fraction.y));
+                float base_weight = mix(0.92, 0.74, moving) -
+                                    0.06 * subpx_blur * step(0.05, motion_len);
+                float weight = clamp(base_weight, 0.68, 0.92) * coverage;
+                history_weight = weight;
+
+                // Default-ON YCoCg variance clipping (Salvi) + tonemapped Karis blending:
+                // preserves thin dark twigs/fences by always keeping cur_ycocg inside the box
+                // while aggressively clipping ghosting trails on moving cloth and panning cameras.
+                vec3 cur_tm = tonemap(raw_current);
+                vec3 hist_tm = tonemap(sampled_history);
+                vec3 clipped_tm;
+                if ((variant & 2u) == 0u) {
+                    vec3 cur_ycocg = toYCoCg(cur_tm);
                     vec3 box_lo = lo, box_hi = hi;
-                    if ((variant & 4u) != 0u) {
+                    if ((variant & 4u) == 0u) {
                         vec3 mean = moment1 / 9.0;
                         vec3 sigma = sqrt(max(moment2 / 9.0 - mean * mean, vec3(0.0)));
-                        float gamma = mix(1.25, 0.9, moving);
-                        box_lo = max(lo, mean - gamma * sigma);
-                        box_hi = min(hi, mean + gamma * sigma);
+                        float gamma = mix(1.5, 0.95, moving);
+                        box_lo = min(max(lo, mean - gamma * sigma), cur_ycocg);
+                        box_hi = max(min(hi, mean + gamma * sigma), cur_ycocg);
                     }
-                    clipped = untonemap(fromYCoCg(clipToBox(toYCoCg(tonemap(diagnostic_sample)),
-                                                            vec3(0.0), box_lo, box_hi)));
+                    clipped_tm = fromYCoCg(clipToBox(toYCoCg(hist_tm), box_lo, box_hi));
                 } else {
-                    clipped = clamp(diagnostic_sample, rgb_lo, rgb_hi);
+                    clipped_tm = tonemap(clamp(sampled_history, rgb_lo, rgb_hi));
                 }
-                diagnostic_history = clipped;
-                // Reliable history suppresses subpixel shimmer even on distant geometry.
-                float weight = mix(0.98, 0.85, moving) * coverage;
-                history_weight = weight;
-                // Tonemapped blending: a few very bright HDR samples otherwise dominate.
-                result = (variant & 1u) != 0u
-                             ? untonemap(mix(tonemap(current), tonemap(clipped), weight))
-                             : mix(current, clipped, weight);
+                diagnostic_history = untonemap(clipped_tm);
+
+                result = (variant & 1u) == 0u
+                             ? untonemap(mix(cur_tm, clipped_tm, weight))
+                             : mix(raw_current, diagnostic_history, weight);
             }
         }
     }
+
     // Optional diagnostic alpha; normal output remains opaque.
-    vec3 output_color = diag == 2 ? current : diag == 3 ? diagnostic_history : result;
-    imageStore(result_img, p, vec4(output_color, diag != 0 ? history_weight : 1.0));
+    vec3 output_color = diag == 2u ? raw_current : diag == 3u ? diagnostic_history : result;
+    imageStore(result_img, p, vec4(output_color, diag != 0u ? history_weight : 1.0));
     imageStore(next_history, p, vec4(result, depth));
-    if (diag != 0) imageStore(diagnostic_img,p,
-        vec4(diag == 2 ? diagnostic_direct : diagnostic_history,
-             diag == 2 ? diagnostic_displacement : history_weight));
+    if (diag != 0u) {
+        imageStore(diagnostic_img, p,
+                   vec4(diag == 2u ? diagnostic_direct : diagnostic_history,
+                        diag == 2u ? diagnostic_displacement : history_weight));
+    }
 }

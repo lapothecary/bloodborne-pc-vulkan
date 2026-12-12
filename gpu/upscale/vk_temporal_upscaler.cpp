@@ -297,7 +297,7 @@ TemporalUpscaler::~TemporalUpscaler() {
 bool TemporalUpscaler::Active() const {
     // Toggle 1 << 24 switches it off at run time (A/B); history restarts after.
     const int up = BbSettings::EffectiveUpscaler();
-    return enabled && !failed &&
+    return enabled && !failed && !taa_size_fallback &&
            (up == BbSettings::UpscalerFsr3 ||
             BbSettings::IsFsr4(up) ||
             up == BbSettings::UpscalerTaa ||
@@ -487,17 +487,11 @@ bool TemporalUpscaler::OnFrameStart() {
     // model at the applied preset while the menu saves the requested one for run.sh.
     const int preset = BbSettings::RenderPreset();
     const int upscaler = BbSettings::EffectiveUpscaler();
+    const int aa_mode = settings.aa_mode.load(std::memory_order_relaxed);
     if (applied_preset != preset || upscaler == BbSettings::UpscalerOff) failed = false;
     if (dispatch_failed.exchange(false, std::memory_order_relaxed)) {
         failed = true;
     }
-    const bool active = Active();
-    const int aa_mode = settings.aa_mode.load(std::memory_order_relaxed);
-    const bool smaa_t2x_active =
-        !active && settings.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff &&
-        aa_mode == BbSettings::AaSmaaT2x;
-    const bool jitter_on =
-        (active || smaa_t2x_active) && settings.jitter && !BbToggle::Disabled(1u << 25);
     const int dlss_preset = [&] {
         const int p = settings.dlss_preset.load();
         if (settings.upscaler.load() == BbSettings::UpscalerOff) {
@@ -526,7 +520,40 @@ bool TemporalUpscaler::OnFrameStart() {
         failed = false;
         fsr4_failed = false;
         dlss_failed = false;
+        taa_size_fallback = false;
+        taa_fallback_logged = false;
     }
+    if (applied_upscaler != upscaler || applied_aa_mode != aa_mode) {
+        taa_size_fallback = false;
+        taa_fallback_logged = false;
+    }
+    // Native TAA requires render == output (1:1). When the player raises Output Resolution above
+    // the startup render size (or sets BB_RENDER_RES != output), fall back cleanly to SMAA T2x
+    // instead of shutting AA off completely.
+    if (upscaler == BbSettings::UpscalerTaa && scaled_session) {
+        const auto base = scene_targets.BaseSize();
+        const bool exceeds_base =
+            base.width > 0 && base.height > 0 &&
+            (target_width > base.width || target_height > base.height ||
+             (BbSettings::FixedRenderSession() &&
+              (base.width != target_width || base.height != target_height)));
+        if (exceeds_base) {
+            taa_size_fallback = true;
+            if (!taa_fallback_logged) {
+                taa_fallback_logged = true;
+                std::printf("TAA: output %ux%u exceeds startup render size %ux%u — falling back to "
+                            "SMAA T2x (restart at %ux%u for native TAA)\n",
+                            target_width, target_height, base.width, base.height,
+                            target_width, target_height);
+            }
+        }
+    }
+    const bool active = Active();
+    const bool smaa_t2x_active =
+        !active && settings.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff &&
+        (aa_mode == BbSettings::AaSmaaT2x || (aa_mode == BbSettings::AaTaa && taa_size_fallback));
+    const bool jitter_on =
+        (active || smaa_t2x_active) && settings.jitter && !BbToggle::Disabled(1u << 25);
     // The game's camera and HUD markers follow the output's aspect ratio (bbport_guest_hooks).
     if (const float aspect = enabled ? float(target_width) / float(target_height) : 16.0f / 9.0f;
         aspect != applied_aspect) {
@@ -628,8 +655,10 @@ bool TemporalUpscaler::OnFrameStart() {
         fg_motion_image = VideoCore::HostImage{};
         fg_motion_w = fg_motion_h = 0;
     }
-    if (!active && !fg_wanted_now && !display_redirect && ui_in_place_streak >= 60u &&
-        (ui_image || ui_depth_image) && instance.IsLowVramDevice()) {
+    if (UiComposition::ShouldReleaseLowVramUi(active, fg_wanted_now, display_redirect,
+                                              ui_in_place_streak,
+                                              bool(ui_image) || bool(ui_depth_image),
+                                              instance.IsLowVramDevice())) {
         // Reclaim Title-Screen off-screen UI targets (~16-20 MiB on 16:10/non-16:9 displays) once
         // gameplay has settled into zero-copy in-place UI composition on <= 4.5 GiB GPUs.
         ReleaseUiResources();
@@ -1272,7 +1301,12 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     const bool use_fsr4 = UseFsr4() || UseDlss();
     const bool use_taa = BbSettings::EffectiveUpscaler() == BbSettings::UpscalerTaa;
     if (use_taa && (w != ow || h != oh)) {
-        std::printf("TAA: remove BB_RENDER_RES to use native-resolution TAA\n");
+        taa_size_fallback = true;
+        if (!taa_fallback_logged) {
+            taa_fallback_logged = true;
+            std::printf("TAA: render %ux%u != output %ux%u — falling back to SMAA T2x\n",
+                        w, h, ow, oh);
+        }
         return false;
     }
     if (resources_ready && w == width && h == height && ow == out_width && oh == out_height &&
@@ -1651,10 +1685,8 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
     } params{jitter, reset ? 1u : 0u, std::getenv("BB_TAA_DIAGNOSTICS") ?
                  u32(std::clamp(std::atoi(std::getenv("BB_TAA_DIAGNOSTICS")),1,3)) : 0u,
              camera_motion.TaaDepthParameters()};
-    // Optional techniques for A/B in one run (BB_TOGGLE_FILE bits 51-54): tonemapped blending,
-    // YCoCg clipping, variance clipping, 3x3 reconstruction. Measured in game on 2026-10-02
-    // (static and panning camera, interleaved captures): none improved stability beyond run
-    // noise; YCoCg clipping and the reconstruction made it worse. Default: all off.
+    // Default-ON modern TAA (Catmull-Rom bicubic history, YCoCg variance clipping, tonemapped
+    // blending); BB_TOGGLE_FILE bits 51-54 remain available to disable individual stages for A/B.
     params.pad |= (BbToggle::Disabled(BbToggle::TaaTonemapBlend) ? 1u << 8 : 0u) |
                   (BbToggle::Disabled(BbToggle::TaaClip) ? 2u << 8 : 0u) |
                   (BbToggle::Disabled(BbToggle::TaaVariance) ? 4u << 8 : 0u) |
@@ -2300,7 +2332,11 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 float TemporalUpscaler::SceneMipBias() const {
     if (!Active() || BbToggle::Disabled(BbToggle::SceneMipBias)) return 0.0f;
     const int up = BbSettings::EffectiveUpscaler();
-    if (up == BbSettings::UpscalerTaa) return 0.0f;
+    if (up == BbSettings::UpscalerTaa) {
+        const float raw = BbSettings::Get().upscaler_mip_bias.load(std::memory_order_relaxed);
+        return BbSettings::IsUpscalerMipBiasAuto(raw) ? -0.35f
+                                                      : BbSettings::QuantizeUpscalerMipBias(raw);
+    }
     const float render = float(BbSettings::Get().active_render_width.load());
     const float output = float(Scaled() ? target_width : 1920u);
     if (render <= 0.0f) return 0.0f;
@@ -2340,7 +2376,17 @@ void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
 
 bool TemporalUpscaler::SmaaWanted() const {
     const int aa = BbSettings::Get().aa_mode.load(std::memory_order_relaxed);
-    return (aa == BbSettings::AaSmaa || aa == BbSettings::AaSmaaT2x) &&
+    const bool is_smaa = (aa == BbSettings::AaSmaa || aa == BbSettings::AaSmaaT2x);
+    const bool is_taa_fallback = (aa == BbSettings::AaTaa && taa_size_fallback);
+    return (is_smaa || is_taa_fallback) && !Active() && camera_motion.Ready();
+}
+
+bool TemporalUpscaler::SmaaT2xWanted() const noexcept {
+    const int aa = BbSettings::Get().aa_mode.load(std::memory_order_relaxed);
+    const bool is_t2x =
+        (aa == BbSettings::AaSmaaT2x) || (aa == BbSettings::AaTaa && taa_size_fallback);
+    return is_t2x &&
+           BbSettings::Get().upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff &&
            !Active() && camera_motion.Ready();
 }
 
@@ -2355,6 +2401,10 @@ bool TemporalUpscaler::PostLdrAaWanted() const {
     return SmaaWanted() || FxaaWanted();
 }
 
+bool TemporalUpscaler::PostLdrAaActive() const noexcept {
+    return PostLdrAaWanted();
+}
+
 vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
     auto& color = texture_cache.GetImage(color_id);
     // Gamma-space RGBA8 (luma edges want it so), sampled through its own UNORM format.
@@ -2366,9 +2416,10 @@ vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
         smaa = std::make_unique<Smaa>(instance, scheduler);
     }
     const bool is_fxaa = FxaaWanted();
+    const int aa_now = BbSettings::Get().aa_mode.load(std::memory_order_relaxed);
     const bool temporal =
         !is_fxaa &&
-        BbSettings::Get().aa_mode.load(std::memory_order_relaxed) == BbSettings::AaSmaaT2x &&
+        (aa_now == BbSettings::AaSmaaT2x || (aa_now == BbSettings::AaTaa && taa_size_fallback)) &&
         bool(camera_motion.Depth());
     scheduler.EndRendering();
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Aa_Upscaler);
@@ -2574,23 +2625,28 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
     // off-screen `ui_image`/`ui_depth_image`, so a live switch (e.g. 5120x2880 -> 2560x1440 or
     // 1920x1080 -> 2560x1440) could otherwise skip reallocation and either render into the top-left
     // 25% of an oversized buffer or fault the GPU (NVRM Xid 31) past the end of an undersized one.
-    const bool color_size_mismatch =
-        !ui_image || ui_image.image_ci.extent.width != w || ui_image.image_ci.extent.height != h;
-    const bool depth_size_mismatch =
-        !ui_depth_image || ui_depth_image.image_ci.extent.width != w ||
-        ui_depth_image.image_ci.extent.height != h;
-    const bool new_color = color_size_mismatch || color != ui_format;
-    const bool new_depth = depth_size_mismatch || depth != ui_depth_format;
-    if (!new_color && !new_depth) {
+    const UiComposition::UiResourceState state{
+        .has_color_image = bool(ui_image),
+        .color_extent_w = ui_image ? ui_image.image_ci.extent.width : 0u,
+        .color_extent_h = ui_image ? ui_image.image_ci.extent.height : 0u,
+        .color_format = static_cast<int32_t>(ui_format),
+        .has_color_views = !ui_views.empty() || bool(ui_view) || bool(ui_storage_view),
+        .has_depth_image = bool(ui_depth_image),
+        .depth_extent_w = ui_depth_image ? ui_depth_image.image_ci.extent.width : 0u,
+        .depth_extent_h = ui_depth_image ? ui_depth_image.image_ci.extent.height : 0u,
+        .depth_format = static_cast<int32_t>(ui_depth_format),
+        .has_depth_view = bool(ui_depth_view),
+    };
+    const auto decision = UiComposition::DecideUiResources(
+        state, w, h, static_cast<int32_t>(color), static_cast<int32_t>(depth));
+    const bool new_color = decision.recreate_color;
+    const bool new_depth = decision.recreate_depth;
+    if (!decision.bump_generation) {
         ui_width = w;
         ui_height = h;
         return;
     }
-    const bool replacing_existing =
-        (new_color && (bool(ui_image) || !ui_views.empty() || bool(ui_view) ||
-                       bool(ui_storage_view))) ||
-        (new_depth && (bool(ui_depth_image) || bool(ui_depth_view)));
-    if (replacing_existing) {
+    if (decision.needs_sync_finish) {
         if (frame_generation) {
             frame_generation->ResetHistory();
         }
@@ -2721,9 +2777,10 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
 void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId depth_id) {
     const auto& color = texture_cache.GetImage(color_id);
     const bool smaa_active = !hdr_prepost_done && color_id == ldr_target && PostLdrAaWanted();
+    const int aa_now = BbSettings::Get().aa_mode.load(std::memory_order_relaxed);
     const bool smaa_temporal =
         smaa_active &&
-        BbSettings::Get().aa_mode.load(std::memory_order_relaxed) == BbSettings::AaSmaaT2x;
+        (aa_now == BbSettings::AaSmaaT2x || (aa_now == BbSettings::AaTaa && taa_size_fallback));
     const bool proxy_scene = camera_motion.Depth() && scene_targets.Reduced() &&
                              scene_targets.EligibleScene(color);
     const auto edges = UiComposition::ScreenEdges(target_width, target_height);

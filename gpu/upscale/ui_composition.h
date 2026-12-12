@@ -61,4 +61,59 @@ inline uint32_t EdgeParam(float edge_x, float edge_y, bool y_down) {
     return std::max(2u, q(edge_x, 65535.0f) << 16 | q(edge_y, 32767.0f) << 1) | (y_down ? 1u : 0u);
 }
 
+// Snapshot of the actual allocated off-screen UI Vulkan resources.
+// Intentionally omits cached ui_width/ui_height fields: zero-copy `ui_in_place` updates cached
+// target dimensions without reallocating off-screen images, so recreation decisions MUST compare
+// against actual allocated extents.
+struct UiResourceState {
+    bool has_color_image = false;
+    uint32_t color_extent_w = 0;
+    uint32_t color_extent_h = 0;
+    int32_t color_format = 0;
+    bool has_color_views = false;
+
+    bool has_depth_image = false;
+    uint32_t depth_extent_w = 0;
+    uint32_t depth_extent_h = 0;
+    int32_t depth_format = 0;
+    bool has_depth_view = false;
+};
+
+struct UiResourceDecision {
+    bool recreate_color = false;
+    bool recreate_depth = false;
+    bool needs_sync_finish = false;
+    bool bump_generation = false;
+};
+
+constexpr UiResourceDecision DecideUiResources(const UiResourceState& cur, uint32_t req_w,
+                                               uint32_t req_h, int32_t req_color_fmt,
+                                               int32_t req_depth_fmt) {
+    const bool color_size_mismatch =
+        !cur.has_color_image || cur.color_extent_w != req_w || cur.color_extent_h != req_h;
+    const bool depth_size_mismatch =
+        !cur.has_depth_image || cur.depth_extent_w != req_w || cur.depth_extent_h != req_h;
+    const bool new_color = color_size_mismatch || req_color_fmt != cur.color_format;
+    const bool new_depth = depth_size_mismatch || req_depth_fmt != cur.depth_format;
+    if (!new_color && !new_depth) {
+        return {};
+    }
+    const bool replacing_existing =
+        (new_color && (cur.has_color_image || cur.has_color_views)) ||
+        (new_depth && (cur.has_depth_image || cur.has_depth_view));
+    return UiResourceDecision{
+        .recreate_color = new_color,
+        .recreate_depth = new_depth,
+        .needs_sync_finish = replacing_existing,
+        .bump_generation = true,
+    };
+}
+
+constexpr bool ShouldReleaseLowVramUi(bool active_upscaler, bool fg_wanted, bool display_redirect,
+                                      uint32_t in_place_streak, bool has_any_ui_image,
+                                      bool is_low_vram) {
+    return !active_upscaler && !fg_wanted && !display_redirect && in_place_streak >= 60u &&
+           has_any_ui_image && is_low_vram;
+}
+
 } // namespace Vulkan::UiComposition

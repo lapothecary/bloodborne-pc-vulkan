@@ -17,8 +17,8 @@ layout(set = 0, binding = 4, std140) uniform DofUbo {
     vec4 far_params;  // x=farStart,  y=farEnd,  z=farCocUv,  w=posCocScale
     vec4 misc_params; // x=farCutoff, y=maxCocUv, z=aspect, w=dofScale
     uvec4 dims_flags; // x=half_w, y=half_h, z=full_w, w=full_h
-    uvec4 mode_flags; // x=flags (bit0=custom, bit1=nearCust, bit2=farCust), y=frame_index, z=0, w=0
-    vec4 depth_jitter; // xy=render-pixel jitter of depth_tex, zw=0
+    uvec4 mode_flags; // x=flags (bit0=custom, bit1=nearCust, bit2=farCust, bit3=autoFocus, bit4=trueDist), y=frame_index, z=0, w=0
+    vec4 depth_jitter; // xy=render-pixel jitter of depth_tex, z=dof_dist_scale (1.0=Original), w=dof_strength
 } u;
 
 float LinearizeDepth(float d_raw) {
@@ -28,19 +28,45 @@ float LinearizeDepth(float d_raw) {
     return (n * f) / denom;
 }
 
-float ComputeSignedCoc(float linear_z) {
+float ResolveFocusDistance(float static_focus) {
+    if ((u.mode_flags.x & 8u) == 0u) {
+        return static_focus;
+    }
+    const ivec2 dim = textureSize(sampler2D(depth_tex, linear_samp), 0);
+    const ivec2 dmax = max(dim - ivec2(1), ivec2(0));
+    const ivec2 c = dim / 2;
+    const ivec2 off = max(dim / 40, ivec2(1));
+    float z0 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c, ivec2(0), dmax), 0).r);
+    float z1 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c + ivec2(-off.x, 0), ivec2(0), dmax), 0).r);
+    float z2 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c + ivec2( off.x, 0), ivec2(0), dmax), 0).r);
+    float z3 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c + ivec2(0, -off.y), ivec2(0), dmax), 0).r);
+    float z4 = LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), clamp(c + ivec2(0,  off.y), ivec2(0), dmax), 0).r);
+    // 5-element median (branchless sorting network) so thin gaps or sky leaks do not jump focus.
+    float t;
+    t = min(z0, z1); z1 = max(z0, z1); z0 = t;
+    t = min(z2, z3); z3 = max(z2, z3); z2 = t;
+    t = min(z0, z2); z2 = max(z0, z2); z0 = t;
+    t = min(z1, z3); z3 = max(z1, z3); z1 = t;
+    t = min(z1, z4); z4 = max(z1, z4); z1 = t;
+    t = min(z1, z2); z2 = max(z1, z2); z1 = t;
+    const float med = min(z2, z4);
+    return clamp(med, 0.5, 500.0);
+}
+
+float EvalSignedCocAtLinearZ(float linear_z, float focus, float phys_factor) {
     const uint flags = u.mode_flags.x;
     const bool custom_on = (flags & 1u) != 0u;
     const bool near_cust = (flags & 2u) != 0u;
     const bool far_cust  = (flags & 4u) != 0u;
 
-    const float focus = max(u.clip_phys.z, 0.05);
-    const float base_coc = u.clip_phys.w * (linear_z - focus) / max(linear_z, 0.05);
+    const float base_coc = phys_factor * (linear_z - focus) / max(linear_z, 0.05);
 
     float coc = base_coc;
     if (custom_on) {
         if (!near_cust) {
-            coc = base_coc;
+            // When custom far curve is active, prevent physical base_coc > 0 from creating a
+            // focus-band discontinuity before farStart (focus < z <= farStart stays in-focus).
+            coc = far_cust ? min(base_coc, 0.0) : base_coc;
             if (coc < 0.0) {
                 coc *= u.near_params.w;
             }
@@ -65,6 +91,36 @@ float ComputeSignedCoc(float linear_z) {
         }
     }
     return clamp(coc, -u.misc_params.y, u.misc_params.y);
+}
+
+float ComputeSignedCocFromRawDepth(float d_raw, float focus, float phys_factor) {
+    const uint flags = u.mode_flags.x;
+    const float dist_scale = max(u.depth_jitter.z, 0.05);
+    // Pure physical thin-lens DoF OR True Distance mode (bit 4): evaluate directly on continuous linear Z.
+    if ((flags & 1u) == 0u || (flags & 16u) != 0u) {
+        return EvalSignedCocAtLinearZ(LinearizeDepth(d_raw) / dist_scale, focus, phys_factor);
+    }
+    // Exact PS4 Yebis2 2048-entry raw-Z CustomDof LUT (`eboot.bin` GXYebisPostProcessDirector:
+    // normDepth = (i > 0x7fd) ? 1.0 : i / 2047.0; texel-center UV = d * (2047/2048) + 0.5/2048).
+    // On maps with FarStart >= 50m (Central Yharnam 100..200m, Hemwick, Cainhurst, DLC, etc.)
+    // and nearZ=0.05/farZ=3000, i=2045 (50.4m) -> i=2046 (clamped to farZ -> 100% CoC) produces
+    // Bloodborne's iconic 50..99m cathedral atmospheric DoF.
+    float d_eff = clamp(d_raw, 0.0, 1.0);
+    if (abs(dist_scale - 1.0) > 1e-4) {
+        const float n = u.clip_phys.x;
+        const float f = u.clip_phys.y;
+        const float z_eff = clamp(LinearizeDepth(d_eff) / dist_scale, n, f);
+        d_eff = clamp((f * (z_eff - n)) / max(z_eff * (f - n), 1e-5), 0.0, 1.0);
+    }
+    const float idx_f = d_eff * 2047.0;
+    const float i0 = floor(idx_f);
+    const float i1 = min(i0 + 1.0, 2047.0);
+    const float frac = idx_f - i0;
+    const float nd0 = (i0 > 2045.5) ? 1.0 : (i0 * (1.0 / 2047.0));
+    const float nd1 = (i1 > 2045.5) ? 1.0 : (i1 * (1.0 / 2047.0));
+    const float c0 = EvalSignedCocAtLinearZ(LinearizeDepth(nd0), focus, phys_factor);
+    const float c1 = EvalSignedCocAtLinearZ(LinearizeDepth(nd1), focus, phys_factor);
+    return mix(c0, c1, frac);
 }
 
 float KarisWeight(vec3 c) {
@@ -101,10 +157,14 @@ void main() {
     const ivec2 dp01 = clamp(ivec2((vec2(p01) + 0.5) * depth_scale + u.depth_jitter.xy), ivec2(0), depth_max);
     const ivec2 dp11 = clamp(ivec2((vec2(p11) + 0.5) * depth_scale + u.depth_jitter.xy), ivec2(0), depth_max);
 
-    const float coc00 = ComputeSignedCoc(LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), dp00, 0).r));
-    const float coc10 = ComputeSignedCoc(LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), dp10, 0).r));
-    const float coc01 = ComputeSignedCoc(LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), dp01, 0).r));
-    const float coc11 = ComputeSignedCoc(LinearizeDepth(texelFetch(sampler2D(depth_tex, linear_samp), dp11, 0).r));
+    const float static_focus = max(u.clip_phys.z, 0.05);
+    const float eff_focus = ResolveFocusDistance(static_focus);
+    const float eff_phys_factor = u.clip_phys.w * (static_focus / max(eff_focus, 0.25));
+
+    const float coc00 = ComputeSignedCocFromRawDepth(texelFetch(sampler2D(depth_tex, linear_samp), dp00, 0).r, eff_focus, eff_phys_factor);
+    const float coc10 = ComputeSignedCocFromRawDepth(texelFetch(sampler2D(depth_tex, linear_samp), dp10, 0).r, eff_focus, eff_phys_factor);
+    const float coc01 = ComputeSignedCocFromRawDepth(texelFetch(sampler2D(depth_tex, linear_samp), dp01, 0).r, eff_focus, eff_phys_factor);
+    const float coc11 = ComputeSignedCocFromRawDepth(texelFetch(sampler2D(depth_tex, linear_samp), dp11, 0).r, eff_focus, eff_phys_factor);
 
     // Depth/CoC-consistent 2x2 downsample:
     // - Pick foreground-safe reference CoC (strongest negative near-field, otherwise smallest

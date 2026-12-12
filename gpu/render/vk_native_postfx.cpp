@@ -2650,12 +2650,16 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const int aa_mode_now = settings.aa_mode.load(std::memory_order_relaxed);
     const bool upscaler_off_now =
         (settings.upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerOff);
-    const bool smaa_t2x_wanted = !wants_prepost_hdr && upscaler_off_now &&
-                                 (aa_mode_now == BbSettings::AaSmaaT2x);
+    const bool smaa_t2x_wanted =
+        !wants_prepost_hdr &&
+        ((upscaler && upscaler->SmaaT2xWanted()) ||
+         (upscaler_off_now && aa_mode_now == BbSettings::AaSmaaT2x));
     const bool post_ldr_aa_wanted =
-        !wants_prepost_hdr && upscaler_off_now &&
-        (aa_mode_now == BbSettings::AaFxaa || aa_mode_now == BbSettings::AaSmaa ||
-         aa_mode_now == BbSettings::AaSmaaT2x);
+        !wants_prepost_hdr &&
+        ((upscaler && upscaler->PostLdrAaActive()) ||
+         (upscaler_off_now &&
+          (aa_mode_now == BbSettings::AaFxaa || aa_mode_now == BbSettings::AaSmaa ||
+           aa_mode_now == BbSettings::AaSmaaT2x)));
     const bool obj_moved = (args.flags & BbCp::DirectVk::kNativePostFlagObjMoved) != 0u;
     bool has_vel = false;
     VideoCore::ImageId vel_id{};
@@ -3014,21 +3018,29 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             (std::isfinite(args.dof_fstop) && args.dof_fstop > 1e-3f)
                 ? std::clamp(args.dof_fstop, 0.1f, 128.0f)
                 : 5.6f;
-        const float focus_dist =
-            std::clamp(args.dof_focus_dist > 0.05f ? args.dof_focus_dist : 10.0f, 0.1f, 5000.0f);
-        const float aperture_m = focal_m / fstop;
         const float dof_str =
-            std::clamp(settings.native_dof_strength.load(std::memory_order_relaxed), 0.25f, 3.0f);
+            std::clamp(settings.native_dof_strength.load(std::memory_order_relaxed), 0.0f, 3.0f);
+        const float dof_dist =
+            std::clamp(settings.native_dof_distance.load(std::memory_order_relaxed), 0.25f, 3.0f);
+        const int dof_style =
+            std::clamp(settings.native_dof_mode.load(std::memory_order_relaxed), 0, 1);
+        const bool dof_true_dist = (dof_style == 1);
+        const float focus_dist = std::clamp(
+            args.dof_focus_dist > 0.05f ? args.dof_focus_dist : 10.0f, 0.1f, 5000.0f);
+        const float aperture_m = focal_m / fstop;
         // Signed CoC in screen-height UV radius (0.5 * diameter / sensor_h_m -> radius).
         const float phys_coc_factor =
             0.5f * dof_str * (aperture_m * focal_m) /
             (std::max(focus_dist - focal_m, 0.05f) * std::max(sensor_h_m, 1e-4f));
 
-        // Verified from live Hunter's Dream GPARAM (`far=10..50: 0.30 * 0.02 = 0.0060`) & pixel-gradient
-        // A/B measurement vs Yebis2 (`Tree 12-18m`, `Far pillars 50m+`):
-        // CustomDof `CocSize * CocScale` is CoC DIAMETER in screen-height UV; scaling by 0.38
-        // compensates for half-res 2x2 pre-filter + optical disk FWHM -> exact 1:1 Yebis2 blur width
-        // (~3.3 px radius @ 1440p on 50m+ pillars) while keeping mid-ground trees razor-sharp.
+        // Verified across all Bloodborne map GPARAMs (`m21`: 10..50m 0.30*0.016=0.0048,
+        // `m24` Central Yharnam: 100..200m 0.06*0.09=0.0054, `m22`: 50..200m 0.04*0.07=0.0028),
+        // PS4 Yebis2 2048-entry raw-Z LUT (`GXYebisPostProcessDirectorAndLutCompute.cpp:3579`,
+        // `eboot.bin 0xbe39e0`). NOTE: `0.38f` CoC->screen-UV scale is EMPIRICAL (A/B screenshots
+        // vs PS4, Central Yharnam balcony), NOT yet extracted from eboot. Exact Yebis2 blur-radius
+        // conversion is still unverified (candidate: `0xbff2a8`, uses dofScale `+0x154`, pi/8 =
+        // DofAdaptiveApertureBaseFov/2, `0x12c`, `0x158`). Pass raw GPARAM distances unmodified
+        // and pass `dof_dist` in `depth_jitter[2]` so user adjustments scale both LUT and ranges.
         const float near_start = std::max(args.dof_near_start, 0.0f);
         const float near_end = std::max(args.dof_near_end, near_start + 1e-3f);
         const float near_coc_uv = 0.38f * std::max(args.dof_near_coc_size, 0.0f) * dof_str;
@@ -3040,12 +3052,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         const float far_scale = std::clamp(args.dof_far_coc_scale, 0.0f, 2.0f);
 
         const float dof_scale = std::clamp(args.dof_scale > 0.01f ? args.dof_scale : 0.5f, 0.05f, 0.5f);
-        dof_max_coc_uv = std::clamp(0.026f * (dof_scale / 0.5f) * std::max(dof_str, 1.0f), 0.008f, 0.042f);
+        dof_max_coc_uv = std::clamp(0.028f * (dof_scale / 0.5f) * std::max(dof_str, 1.0f), 0.010f, 0.048f);
 
         u32 dof_mode = 0u;
         if ((args.flags & BbCp::DirectVk::kNativePostFlagDofCustom) != 0u) dof_mode |= 1u;
         if ((args.flags & BbCp::DirectVk::kNativePostFlagDofNearCust) != 0u) dof_mode |= 2u;
         if ((args.flags & BbCp::DirectVk::kNativePostFlagDofFarCust) != 0u) dof_mode |= 4u;
+        if ((args.flags & BbCp::DirectVk::kNativePostFlagDofAutoFocus) != 0u) dof_mode |= 8u;
+        if (dof_true_dist) dof_mode |= 16u;
 
         DofUbo dof_ubo{};
         dof_ubo.clip_phys[0] = std::max(args.dof_view_near_z, 0.01f);
@@ -3074,13 +3088,15 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         dof_ubo.mode_flags[3] = 0u;
         dof_ubo.depth_jitter[0] = aa_res.executed ? frame_depth_jitter[0] : 0.0f;
         dof_ubo.depth_jitter[1] = aa_res.executed ? frame_depth_jitter[1] : 0.0f;
-        dof_ubo.depth_jitter[2] = 0.0f;
-        dof_ubo.depth_jitter[3] = 0.0f;
+        dof_ubo.depth_jitter[2] = dof_dist;
+        dof_ubo.depth_jitter[3] = dof_str;
         dof_ubo_offset = stream.Copy(&dof_ubo, sizeof(dof_ubo), 256);
     } else if (fuse_postfx) {
         DofUbo zero_dof{};
         zero_dof.clip_phys[0] = std::max(args.dof_view_near_z, 0.01f);
         zero_dof.clip_phys[1] = std::max(args.dof_view_far_z, zero_dof.clip_phys[0] + 1.0f);
+        zero_dof.depth_jitter[2] = 1.0f;
+        zero_dof.depth_jitter[3] = 1.0f;
         dof_ubo_offset = stream.Copy(&zero_dof, sizeof(zero_dof), 256);
     }
 

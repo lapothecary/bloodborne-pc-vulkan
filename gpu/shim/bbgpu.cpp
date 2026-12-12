@@ -510,11 +510,13 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbFrameRate::PatchImage(image, size);
     BbGoldenEngine::PatchImage(image, size);
     BbClothExp::PatchImage(image, size);
+    // Install BbCheats before BbGameEngine so BbCheats' IsEventFlag (0x01399bf0) hook chains cleanly
+    // into BbGameEngine's Mode-0 fallback trampoline while Mode 1/2 uses ShouldSpoofEventFlag natively.
+    BbCheats::PatchImage(image, size);
     BbGameEngine::PatchImage(image, size);
     BbFastLoad::PatchImage(image, size);
     BbItemSpawner::PatchImage(image, size);
     BbRespec::PatchImage(image, size);
-    BbCheats::PatchImage(image, size);
     BbCrashBlackBox::RecordEventFmt("BOOT", "Guest image patched (base=%p, size=0x%llx)",
                                     static_cast<void*>(image), static_cast<unsigned long long>(size));
 }

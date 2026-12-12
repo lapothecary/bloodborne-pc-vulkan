@@ -31,6 +31,7 @@
 #endif
 
 #include "game_engine/game_engine_runtime.h"
+#include "shim/bbport_cheats.h"
 
 namespace BbGameEngine {
 
@@ -1748,6 +1749,9 @@ void PS4_SYSV_ABI GameEngine_EmevdCondGroup_Eval(void* grp_ptr, void* step_arg, 
 // zero static TLS (`+0 B PT_TLS`) and zero stale-pointer risk.
 // ============================================================================
 std::uint8_t PS4_SYSV_ABI GameEngine_EventFlagMan_GetFlag(void* /*self_unused*/, std::int32_t flag_id) noexcept {
+    if (BbCheats::ShouldSpoofEventFlag(flag_id)) [[unlikely]] {
+        return 1u;
+    }
     auto* mgr = *GuestPtr<std::uint8_t*>(0x0553b100ULL);
     if (!mgr) {
         ResolveFn<void (PS4_SYSV_ABI*)(const void*, int, const void*, const void*)>(0x020b55b0ULL)(

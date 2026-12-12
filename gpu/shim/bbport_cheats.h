@@ -182,4 +182,9 @@ void ComputeFlightDelta(const float cam_fwd[3], const float cam_right[3], float 
 // (1XXY78Z0, base game + Old Hunters DLC) or 5 headstone-active flags (12105030..12105034).
 bool IsUnlockableLampOrHeadstoneFlag(std::int32_t flag_id) noexcept;
 
+// Fast-path query called directly by GameEngine_EventFlagMan_GetFlag (0x01399bf0) when the
+// Native CPU 1 Game Engine owns EventFlagMan::GetFlag. Returns true only while Unlock All Lamps
+// is live offline inside Hunter's Dream and `flag_id` is one of the spoofed lamp/headstone flags.
+bool ShouldSpoofEventFlag(std::int32_t flag_id) noexcept;
+
 } // namespace BbCheats

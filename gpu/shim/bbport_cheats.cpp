@@ -910,6 +910,13 @@ bool IsUnlockableLampOrHeadstoneFlag(s32 flag_id) noexcept {
     return std::binary_search(kPlayableLampFlags.begin(), kPlayableLampFlags.end(), flag_id);
 }
 
+bool ShouldSpoofEventFlag(std::int32_t flag_id) noexcept {
+    if (!g_unlock_all_lamps_live.load(std::memory_order_relaxed)) [[likely]] {
+        return false;
+    }
+    return IsUnlockableLampOrHeadstoneFlag(flag_id);
+}
+
 // ---- Public runtime API ----
 
 void PatchImage(unsigned char* image, u64 size) {
