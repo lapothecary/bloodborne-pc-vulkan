@@ -101,6 +101,26 @@
       toast_safe_reset: "Graphics settings reset to safe defaults",
       toast_need_game: "Please select your Bloodborne v1.09 folder (eboot.bin) first",
       toast_bake_done: "All shaders pre-compiled!",
+      thd_account_title: "The Hunter's Dream Account",
+      thd_not_signed_in: "Not signed in — Discord sign-in required to play on thehuntersdream.com",
+      thd_signed_in_as: "Signed in as",
+      thd_waiting: "Waiting for Discord approval in browser...",
+      thd_starting: "Requesting device code from server...",
+      thd_btn_signin: "Sign in with Discord",
+      thd_btn_signout: "Sign out",
+      thd_btn_cancel: "Cancel",
+      thd_code_label: "Device Code:",
+      thd_btn_copy_code: "Copy Code",
+      thd_btn_open_link: "Open Page",
+      thd_code_hint: "Approve this code in your browser with Discord — the launcher will sign in automatically.",
+      thd_server_title: "Server Address",
+      thd_server_sub: "Leave empty for default (https://thehuntersdream.com)",
+      thd_btn_check: "Test",
+      thd_checking: "Checking server connection...",
+      toast_thd_signed_in: "Signed in to The Hunter's Dream",
+      toast_thd_signed_out: "Signed out of The Hunter's Dream",
+      toast_thd_code_copied: "Device code copied",
+      toast_need_thd_signin: "Please sign in with Discord for The Hunter's Dream first",
     },
     ru: {
       nav_home: "Главная",
@@ -203,6 +223,26 @@
       toast_safe_reset: "Настройки графики сброшены в безопасный режим",
       toast_need_game: "Сначала укажите папку с дампом Bloodborne v1.09 (eboot.bin)",
       toast_bake_done: "Все шейдеры скомпилированы!",
+      thd_account_title: "Аккаунт The Hunter's Dream",
+      thd_not_signed_in: "Вход не выполнен — для игры на thehuntersdream.com нужен вход через Discord",
+      thd_signed_in_as: "Выполнен вход:",
+      thd_waiting: "Ожидание подтверждения в браузере (Discord)...",
+      thd_starting: "Запрос кода подтверждения у сервера...",
+      thd_btn_signin: "Войти через Discord",
+      thd_btn_signout: "Выйти",
+      thd_btn_cancel: "Отмена",
+      thd_code_label: "Код устройства:",
+      thd_btn_copy_code: "Скопировать код",
+      thd_btn_open_link: "Открыть страницу",
+      thd_code_hint: "Введите этот код на открывшейся странице Discord — лаунчер завершит вход автоматически.",
+      thd_server_title: "Адрес сервера",
+      thd_server_sub: "Оставьте пустым для сервера по умолчанию (https://thehuntersdream.com)",
+      thd_btn_check: "Проверить",
+      thd_checking: "Проверка связи с сервером...",
+      toast_thd_signed_in: "Вход в The Hunter's Dream выполнен",
+      toast_thd_signed_out: "Выход из The Hunter's Dream выполнен",
+      toast_thd_code_copied: "Код скопирован в буфер обмена",
+      toast_need_thd_signin: "Сначала войдите через Discord для The Hunter's Dream",
     }
   };
 
@@ -582,6 +622,106 @@
     if (!silent) playSfx("tab");
   }
 
+  let thdPollTimer = null;
+  let thdWasSigningIn = false;
+
+  function renderThdState(thd) {
+    if (!thd) return;
+    const dot = document.getElementById("thd-auth-dot");
+    const status = document.getElementById("thd-auth-status");
+    const btn = document.getElementById("btn-thd-auth");
+    const codeBox = document.getElementById("thd-code-box");
+    const codeVal = document.getElementById("thd-code-val");
+    const srvInp = document.getElementById("inp-thd-server");
+    const chkBtn = document.getElementById("btn-thd-check");
+    const chkStatus = document.getElementById("thd-check-status");
+
+    const signedIn = !!thd.signedIn;
+    const signingIn = !!thd.signingIn;
+    const userCode = thd.userCode || "";
+    const err = thd.error || "";
+
+    if (dot) dot.classList.toggle("running", signedIn);
+    if (status) {
+      status.classList.remove("warn-note", "thd-ok-note");
+      if (signingIn) {
+        status.textContent = userCode ? tr("thd_waiting") : tr("thd_starting");
+      } else if (signedIn) {
+        status.textContent = `${tr("thd_signed_in_as")} ${thd.onlineId || ""}`;
+        status.classList.add("thd-ok-note");
+      } else if (err) {
+        status.textContent = err;
+        status.classList.add("warn-note");
+      } else {
+        status.textContent = tr("thd_not_signed_in");
+      }
+    }
+    if (btn) {
+      btn.disabled = false;
+      if (signingIn) {
+        btn.textContent = tr("thd_btn_cancel");
+        btn.classList.add("danger");
+        btn.classList.remove("accent");
+      } else if (signedIn) {
+        btn.textContent = tr("thd_btn_signout");
+        btn.classList.add("danger");
+        btn.classList.remove("accent");
+      } else {
+        btn.textContent = tr("thd_btn_signin");
+        btn.classList.remove("danger");
+        btn.classList.add("accent");
+      }
+    }
+    if (codeBox && codeVal) {
+      const showCode = signingIn && !!userCode;
+      codeBox.classList.toggle("hidden", !showCode);
+      if (showCode) codeVal.textContent = userCode;
+    }
+    if (srvInp && document.activeElement !== srvInp) {
+      srvInp.value = thd.server || "";
+    }
+    if (chkBtn) chkBtn.disabled = !!thd.checking;
+    if (chkStatus) {
+      chkStatus.classList.remove("warn-note", "thd-ok-note");
+      if (thd.checking) {
+        chkStatus.textContent = tr("thd_checking");
+      } else if (thd.checkDone) {
+        chkStatus.textContent = thd.checkDetail || tr("thd_server_sub");
+        chkStatus.classList.add(thd.checkOk ? "thd-ok-note" : "warn-note");
+      } else {
+        chkStatus.textContent = tr("thd_server_sub");
+      }
+    }
+
+    if (signingIn || thd.checking) {
+      ensureThdPolling();
+    } else if (thdPollTimer) {
+      clearInterval(thdPollTimer);
+      thdPollTimer = null;
+    }
+  }
+
+  function ensureThdPolling() {
+    if (thdPollTimer) return;
+    thdPollTimer = setInterval(async () => {
+      try {
+        const thd = await window.bbInvoke("thdPoll", {});
+        state.thd = thd;
+        const finishedSignIn = thdWasSigningIn && !thd.signingIn;
+        thdWasSigningIn = !!thd.signingIn;
+        renderThdState(thd);
+        if (finishedSignIn && thd.signedIn) {
+          playSfx("select");
+          showToast(`${tr("toast_thd_signed_in")}: ${thd.onlineId || ""}`);
+          state = await window.bbInvoke("getState", {});
+          renderState();
+        } else if (finishedSignIn && thd.error) {
+          playSfx("cancel");
+        }
+      } catch (_) {}
+    }, 500);
+  }
+
   function applyTranslations() {
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       el.textContent = tr(el.dataset.i18n);
@@ -602,7 +742,7 @@
 
   function renderState() {
     applyTranslations();
-    document.getElementById("ver-badge").textContent = state.version || "v1.2.7";
+    document.getElementById("ver-badge").textContent = state.version || "v1.2.8";
     document.getElementById("hero-title").textContent = state.gameValid ? tr("hero_ready") : tr("hero_setup");
 
     // Show First-Time Setup Wizard automatically if game folder is not valid & not skipped
@@ -737,6 +877,13 @@
       }
       const glowChk = document.getElementById("chk-coop-no-glow");
       if (glowChk) glowChk.checked = state.coopNoPhantomGlow !== false;
+    }
+
+    // The Hunter's Dream Panel inside Online tab
+    const thdPanel = document.getElementById("thd-panel");
+    if (thdPanel) {
+      thdPanel.classList.toggle("hidden", poolKey !== "dream");
+      renderThdState(state.thd || {});
     }
 
     const totalShaders = Math.max(1, state.shaderTotal || 5761);
@@ -1235,6 +1382,88 @@
       });
     }
 
+    // The Hunter's Dream Auth & Server controls
+    const btnThdAuth = document.getElementById("btn-thd-auth");
+    if (btnThdAuth) {
+      btnThdAuth.addEventListener("click", async () => {
+        const thd = state.thd || {};
+        if (thd.signingIn) {
+          playSfx("cancel");
+          state.thd = await window.bbInvoke("thdCancelSignIn", {});
+          thdWasSigningIn = false;
+          renderThdState(state.thd);
+          return;
+        }
+        if (thd.signedIn) {
+          playSfx("cancel");
+          state = await window.bbInvoke("thdSignOut", {});
+          thdWasSigningIn = false;
+          renderState();
+          showToast(tr("toast_thd_signed_out"));
+          return;
+        }
+        playSfx("click");
+        thdWasSigningIn = true;
+        state.thd = await window.bbInvoke("thdSignIn", {});
+        renderThdState(state.thd);
+      });
+    }
+    const btnThdCopyCode = document.getElementById("btn-thd-copy-code");
+    if (btnThdCopyCode) {
+      btnThdCopyCode.addEventListener("click", async () => {
+        const code = (state.thd && state.thd.userCode) || "";
+        if (!code) return;
+        playSfx("click");
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(code);
+          } else {
+            const ta = document.createElement("textarea");
+            ta.value = code;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            document.body.removeChild(ta);
+          }
+          showToast(`${tr("toast_thd_code_copied")}: ${code}`);
+        } catch (_) {
+          showToast(code);
+        }
+      });
+    }
+    const btnThdOpenLink = document.getElementById("btn-thd-open-link");
+    if (btnThdOpenLink) {
+      btnThdOpenLink.addEventListener("click", async () => {
+        const url = (state.thd && state.thd.verifyUrl) || "https://thehuntersdream.com/link";
+        playSfx("click");
+        await window.bbInvoke("openUrl", { url });
+      });
+    }
+    let thdSrvTimer = null;
+    const inpThdServer = document.getElementById("inp-thd-server");
+    if (inpThdServer) {
+      const saveThdSrv = async () => {
+        state = await window.bbInvoke("setThdSettings", { thdServer: inpThdServer.value.trim() });
+        renderState();
+      };
+      inpThdServer.addEventListener("change", saveThdSrv);
+      inpThdServer.addEventListener("input", () => {
+        clearTimeout(thdSrvTimer);
+        thdSrvTimer = setTimeout(saveThdSrv, 300);
+      });
+    }
+    const btnThdCheck = document.getElementById("btn-thd-check");
+    if (btnThdCheck) {
+      btnThdCheck.addEventListener("click", async () => {
+        playSfx("click");
+        if (inpThdServer) {
+          state = await window.bbInvoke("setThdSettings", { thdServer: inpThdServer.value.trim() });
+        }
+        state.thd = await window.bbInvoke("thdCheck", {});
+        renderThdState(state.thd);
+      });
+    }
+
     document.getElementById("dd-bgm-trigger").addEventListener("click", (e) => {
       e.stopPropagation();
       playSfx("click");
@@ -1258,6 +1487,12 @@
       if (!state.gameValid) {
         playSfx("cancel");
         showToast(tr("toast_need_game"));
+        return;
+      }
+      if ((state.onlinePool || "offline") === "dream" && !(state.thd && state.thd.signedIn)) {
+        playSfx("cancel");
+        switchTab("online");
+        showToast(tr("toast_need_thd_signin"));
         return;
       }
       launching = true;

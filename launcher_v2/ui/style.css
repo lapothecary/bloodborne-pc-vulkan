@@ -898,6 +898,46 @@ html, body {
   font-size: 13px;
   line-height: 1;
 }
+
+/* The Hunter's Dream Discord Device-Code Panel */
+.thd-code-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: rgba(10, 12, 16, 0.72);
+  border: 1px solid rgba(196, 174, 128, 0.38);
+  border-radius: 3px;
+}
+.thd-code-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.thd-code-val {
+  flex: 1;
+  min-width: 110px;
+  padding: 4px 10px;
+  background: rgba(18, 21, 28, 0.92);
+  border: 1px solid var(--slate-line);
+  border-radius: 3px;
+  color: #f0d79a;
+  font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.thd-server-input {
+  width: 230px;
+  font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  font-size: 12.5px;
+}
+.thd-ok-note {
+  color: #6fd998 !important;
+}
 .coop-ip-chips {
   display: flex;
   flex-wrap: wrap;

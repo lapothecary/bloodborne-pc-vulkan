@@ -26,9 +26,10 @@ static void cal_load(void) {
     if (loaded) return;
     loaded=1;
     const char *v=bb_env("BB_PAD_CENTER_CAL"); cal_enabled=!(v && *v=='0');
-    /* Inner/outer dead zone, as shadPS4's analog_deadzone: [inner, outer] maps linearly to the
-     * full deflection, so an axis with a reduced travel (outer below 127) reaches full. */
-    v=bb_env("BB_PAD_DEADZONE"); pad_deadzone=v && *v ? atoi(v) : 5;
+    /* Radial inner/outer dead zone (default 2..127, matching shadPS4's analog_deadzone):
+     * r in [inner, outer] maps linearly to the full unit-circle deflection, clamping squircle /
+     * square diagonals (DualSense, Xbox, Hall-effect pads) back onto r <= 1.0. */
+    v=bb_env("BB_PAD_DEADZONE"); pad_deadzone=v && *v ? atoi(v) : 2;
     if (pad_deadzone<0) pad_deadzone=0; else if (pad_deadzone>126) pad_deadzone=126;
     v=bb_env("BB_PAD_DEADZONE_OUTER"); pad_deadzone_outer=v && *v ? atoi(v) : 127;
     if (pad_deadzone_outer<=pad_deadzone) pad_deadzone_outer=pad_deadzone<127 ? pad_deadzone+1 : 127;
@@ -101,22 +102,44 @@ static void cal_sample(const int16_t raw[4]) {
     } else cal_quiet_count=0;
     for (int i=0;i<4;++i) cal_prev[i]=raw[i];
 }
-/* One stick axis in the PS4 0..255 scale. The neutral is subtracted and the axis' own travel
- * (cal_travel) is read as -128..127, so a full push reaches full deflection in both directions
- * whatever part of SDL's range the pad uses; the inner/outer dead zone (BB_PAD_DEADZONE /
- * BB_PAD_DEADZONE_OUTER) then maps that travel to the full deflection, as shadPS4 does. */
-static uint8_t stick_axis(int axis,int16_t raw) {
-    const int d=raw-cal_center[axis];
-    const int travel=cal_travel(axis,d>=0 ? 1 : 0);
-    int v=travel>0 ? (int)((long long)d*128/travel) : 0;
-    if (v>127) v=127; else if (v<-128) v=-128;
-    const int mag=abs(v);
-    if (mag<=pad_deadzone || pad_deadzone>=pad_deadzone_outer) v=0;
-    else {
-        int scaled=(int)(128.0*(mag-pad_deadzone)/(float)(pad_deadzone_outer-pad_deadzone));
-        if (scaled>128) scaled=128;
-        v = v>=0 ? scaled : -scaled;
+/* Convert a signed deflection in [-127.5, +127.5] to the PS4 0..255 stick byte. Bloodborne
+ * decodes each axis via (byte / 255.0f) * 2.0f - 1.0f (true center at 127.5), so exact zero
+ * outputs the PS4 neutral byte 128 while non-zero rounds symmetrically around 127.5 (+1 -> 255,
+ * -1 -> 0, and opposite diagonals yield identical float magnitudes). */
+static uint8_t stick_byte_from_signed(double v) {
+    if (v==0.0) return 128;
+    const long b=lround(127.5+v);
+    return (uint8_t)(b<0 ? 0 : b>255 ? 255 : b);
+}
+/* One 2D stick pair in the PS4 0..255 scale. Each axis first subtracts its neutral and scales by
+ * its own travel (cal_travel) into -128..128 so biased clones still reach full deflection in both
+ * directions. Dead zone and outer saturation (BB_PAD_DEADZONE / BB_PAD_DEADZONE_OUTER) are then
+ * applied radially on r = hypot(fx, fy) and clamped onto the unit circle (r <= 127.5):
+ * - Eliminates axial cross-deadzone snapping and cardinal slowdown.
+ * - Normalizes DualSense / Xbox / Hall-effect squircle and square diagonals (r = 1.15..1.41)
+ *   back onto r <= 1.0 so diagonals never outrun cardinals inside Bloodborne's 37% radial
+ *   camera deadzone (eboot.bin 0x1fdcc90 -> 0xf95ef0). */
+static void stick_pair(int axis_x,int axis_y,int16_t raw_x,int16_t raw_y,
+                       uint8_t *out_x,uint8_t *out_y) {
+    const int dx=raw_x-cal_center[axis_x];
+    const int dy=raw_y-cal_center[axis_y];
+    const int tx=cal_travel(axis_x,dx>=0 ? 1 : 0);
+    const int ty=cal_travel(axis_y,dy>=0 ? 1 : 0);
+    double fx=tx>0 ? (double)dx*128.0/(double)tx : 0.0;
+    double fy=ty>0 ? (double)dy*128.0/(double)ty : 0.0;
+    if (fx>128.0) fx=128.0; else if (fx<-128.0) fx=-128.0;
+    if (fy>128.0) fy=128.0; else if (fy<-128.0) fy=-128.0;
+    const double r=hypot(fx,fy);
+    const double inner=(double)pad_deadzone;
+    const double outer=(double)pad_deadzone_outer;
+    if (r<=inner || inner>=outer) {
+        *out_x=128;
+        *out_y=128;
+        return;
     }
-    int x=v+128;
-    return (uint8_t)(x<0 ? 0 : x>255 ? 255 : x);
+    double norm=(r-inner)/(outer-inner);
+    if (norm>1.0) norm=1.0;
+    const double scale=(127.5*norm)/r;
+    *out_x=stick_byte_from_signed(fx*scale);
+    *out_y=stick_byte_from_signed(fy*scale);
 }

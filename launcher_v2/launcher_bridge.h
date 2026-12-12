@@ -49,6 +49,18 @@ struct UpdateProgress {
     std::string error;
 };
 
+struct ThdAuthProgress {
+    bool signing_in = false;
+    bool cancelled = false;
+    bool checking = false;
+    bool check_done = false;
+    bool check_ok = false;
+    std::string check_detail;
+    std::string verify_url;
+    std::string user_code;
+    std::string error;
+};
+
 class LauncherBridge {
 public:
     explicit LauncherBridge(LauncherContext ctx);
@@ -83,6 +95,7 @@ private:
     std::string BuildModsJson() const;
     std::string BuildBakeJson() const;
     std::string BuildUpdateJson() const;
+    std::string BuildThdJson() const;
     std::string BuildCoopServerJson() const;
     std::filesystem::path FindCoopServerBinary() const;
     std::filesystem::path StageCoopServerData(const std::filesystem::path& server_dir,
@@ -93,11 +106,16 @@ private:
     bool ClearShaderCache() const;
     bool ResetGraphicsSafeMode() const;
     bool OpenSystemFolder(const std::string& which) const;
+    bool OpenExternalUrl(const std::string& url) const;
     bool LaunchGameProcess() const;
     void StartShaderBake();
     void CancelShaderBake();
     void StartUpdateCheck();
     void StartUpdateApply();
+    void StartThdSignIn();
+    void CancelThdSignIn();
+    void SignOutThd();
+    void StartThdCheck();
 
     LauncherContext ctx_;
     std::function<std::string(const std::string&)> folder_picker_;
@@ -110,6 +128,12 @@ private:
     mutable std::mutex upd_mu_;
     UpdateProgress upd_{};
     std::thread upd_thread_;
+
+    mutable std::mutex thd_mu_;
+    ThdAuthProgress thd_{};
+    std::atomic<int> thd_pid_{-1};
+    std::thread thd_thread_;
+    std::thread thd_check_thread_;
 
     mutable std::mutex recipe_mu_;
     mutable bool recipe_cache_valid_ = false;

@@ -292,8 +292,13 @@ def main():
     sub.add_parser('check')
     thd = sub.add_parser('thd-overrides')
     thd.add_argument('--user', required=True)
-    sub.add_parser('thd-check')
-    sub.add_parser('thd-signin')
+    thd_check_p = sub.add_parser('thd-check')
+    thd_check_p.add_argument('--server', default='')
+    thd_check_p.add_argument('--machine', action='store_true')
+    thd_signin_p = sub.add_parser('thd-signin')
+    thd_signin_p.add_argument('--server', default='')
+    thd_signin_p.add_argument('--device', default='')
+    thd_signin_p.add_argument('--machine', action='store_true')
     sub.add_parser('bbsc-local')
     a = parser.parse_args()
     server = os.environ.get('BB_SHADNET_SERVER') or SHADNET_SERVER
@@ -305,14 +310,39 @@ def main():
         print(base)
         return
     if a.command == 'thd-check':
-        for name, address, ok, detail in check_thd(os.environ.get('BB_COMMUNITY_SERVER')):
+        thd_srv = a.server or os.environ.get('BB_COMMUNITY_SERVER')
+        res = check_thd(thd_srv)
+        if a.machine:
+            all_ok = all(ok for _, _, ok, _ in res)
+            detail = '; '.join(
+                f'{name} ({address}): {"ok" if ok else (d or "unreachable")}'
+                for name, address, ok, d in res
+            )
+            print(json.dumps({'ok': all_ok, 'detail': detail}), flush=True)
+            return
+        for name, address, ok, detail in res:
             print(f'{name}: {address}: {"reachable" if ok else "not reachable"} {detail}'.rstrip())
         return
     if a.command == 'thd-signin':
+        thd_srv = a.server or os.environ.get('BB_COMMUNITY_SERVER')
+        dev = a.device or ('bbport on Windows' if os.name == 'nt' else 'bbport on Linux')
+        if a.machine:
+            try:
+                name, token = thd_sign_in(
+                    thd_srv,
+                    lambda page, code: print(f'THD_CODE\t{page}\t{code}', flush=True),
+                    device=dev,
+                )
+            except ValueError as error:
+                print(f'THD_ERR\t{error}', flush=True)
+                sys.exit(1)
+            print(f'THD_OK\t{name}\t{token}', flush=True)
+            return
         try:
-            name, token = thd_sign_in(os.environ.get('BB_COMMUNITY_SERVER'),
+            name, token = thd_sign_in(thd_srv,
                                       lambda page, code: print(f'Open {page} and enter {code}',
-                                                               file=sys.stderr, flush=True))
+                                                               file=sys.stderr, flush=True),
+                                      device=dev)
         except ValueError as error:
             sys.exit(f'The Hunter\'s Dream sign-in: {error}')
         print(name)

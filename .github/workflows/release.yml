@@ -230,23 +230,23 @@ jobs:
 
       - name: Prepare Release Notes from docs/release_notes.json
         run: |
-          TAG="${GITHUB_REF_NAME:-v1.2.7}"
+          TAG="${GITHUB_REF_NAME:-v1.2.8}"
           python3 -c '
           import json, os
-          tag = os.environ.get("TAG", "v1.2.7")
+          tag = os.environ.get("TAG", "v1.2.8")
           notes = json.load(open("docs/release_notes.json", encoding="utf-8"))
           entry = notes.get(tag) or {"body": f"## Bloodborne PC Vulkan {tag} (Windows & Linux)\n"}
           with open("release_body.md", "w", encoding="utf-8") as f:
               f.write(entry["body"])
           '
         env:
-          TAG: ${{ github.ref_name || 'v1.2.7' }}
+          TAG: ${{ github.ref_name || 'v1.2.8' }}
 
       - name: Create or Update GitHub Release (Linux x86_64)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name || 'v1.2.7' }}
-          name: "Bloodborne PC Vulkan ${{ github.ref_name || 'v1.2.7' }}"
+          tag_name: ${{ github.ref_name || 'v1.2.8' }}
+          name: "Bloodborne PC Vulkan ${{ github.ref_name || 'v1.2.8' }}"
           body_path: release_body.md
           files: |
             bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz
@@ -398,7 +398,7 @@ jobs:
       - name: Upload Windows x86_64 Asset to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name || 'v1.2.7' }}
+          tag_name: ${{ github.ref_name || 'v1.2.8' }}
           files: |
             bloodborne-pc-vulkan-windows-x86_64-prebuilt.zip
             bloodborne-pc-vulkan-windows-x86_64-prebuilt.zip.sha256

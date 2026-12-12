@@ -89,7 +89,7 @@
             <button id="btn-lang" class="rail-mini" data-i18n-aria="lang_title" aria-label="Language">EN</button>
             <div class="rail-tooltip" role="tooltip" data-i18n="lang_title">Language</div>
           </div>
-          <span id="ver-badge" class="rail-ver">v1.2.7</span>
+          <span id="ver-badge" class="rail-ver">v1.2.8</span>
         </div>
       </aside>
 
@@ -294,6 +294,48 @@
                 <span class="coop-hk"><kbd>M</kbd> <span data-i18n="coop_hk_map">World Map</span></span>
                 <span class="coop-hk"><kbd>T</kbd> <span data-i18n="coop_hk_ping">Ping</span></span>
                 <span class="coop-hk"><kbd>F7</kbd> <span data-i18n="coop_hk_freecam">Free Cam</span></span>
+              </div>
+            </div>
+
+            <!-- The Hunter's Dream Community Server Panel -->
+            <div id="thd-panel" class="coop-panel hidden">
+              <div class="bb-setting-row column-row">
+                <div class="row-top-line">
+                  <div>
+                    <div class="row-title coop-srv-head">
+                      <span id="thd-auth-dot" class="status-dot"></span>
+                      <span data-i18n="thd_account_title">The Hunter's Dream Account</span>
+                    </div>
+                    <div id="thd-auth-status" class="row-sub" data-i18n="thd_not_signed_in">Not signed in — Discord sign-in required to play on thehuntersdream.com</div>
+                  </div>
+                  <div class="btn-group">
+                    <button type="button" id="btn-thd-auth" class="bb-btn-secondary accent" data-i18n="thd_btn_signin">Sign in with Discord</button>
+                  </div>
+                </div>
+
+                <!-- Device-Code Verification Bar (shown while waiting for browser approval) -->
+                <div id="thd-code-box" class="thd-code-box hidden">
+                  <div class="thd-code-row">
+                    <span class="coop-lan-label" data-i18n="thd_code_label">Device Code:</span>
+                    <code id="thd-code-val" class="thd-code-val">--------</code>
+                    <button type="button" id="btn-thd-copy-code" class="bb-btn-mini" data-i18n="thd_btn_copy_code">Copy Code</button>
+                    <button type="button" id="btn-thd-open-link" class="bb-btn-mini" data-i18n="thd_btn_open_link">Open Page</button>
+                  </div>
+                  <div id="thd-code-hint" class="row-sub" data-i18n="thd_code_hint">Approve this code in your browser with Discord — the launcher will sign in automatically.</div>
+                </div>
+              </div>
+
+              <div class="bb-setting-row column-row">
+                <div class="row-top-line">
+                  <div>
+                    <div class="row-title" data-i18n="thd_server_title">Server Address</div>
+                    <div id="thd-check-status" class="row-sub" data-i18n="thd_server_sub">Leave empty for default (https://thehuntersdream.com)</div>
+                  </div>
+                  <div class="btn-group">
+                    <input id="inp-thd-server" class="bb-text-input thd-server-input" type="text" placeholder="https://thehuntersdream.com" maxlength="160" autocomplete="off" spellcheck="false" />
+                    <button type="button" id="btn-thd-check" class="bb-btn-secondary" data-i18n="thd_btn_check">Test</button>
+                  </div>
+                </div>
               </div>
             </div>
 

@@ -800,15 +800,17 @@ bool InstallJobAllocationProbe() {
 // set up with are replaced. BB_RENDER_RESOURCE_CACHE_MB=160: the game's cache as it is.
 extern "C" int runtime_extra_direct_map(uint64_t size, uint64_t alignment, void** out);
 void PS4_SYSV_ABI ResourceCacheBacking(u64, const Core::GuestRegisterSnapshot* r) {
-    constexpr u64 native_bytes = 160ull << 20;
-    if ((JobProbeWord(r->r14 + 0x54) & 0xffffffffu) != native_bytes || !r->rax) return;
+    constexpr u64 native_min_bytes = 160ull << 20;
+    constexpr u64 native_max_bytes = 416ull << 20;
+    const u64 cur_bytes = JobProbeWord(r->r14 + 0x54) & 0xffffffffu;
+    if (cur_bytes < native_min_bytes || cur_bytes > native_max_bytes || !r->rax) return;
     static const std::uint32_t requested_bytes = [] {
         const char* env = std::getenv("BB_RENDER_RESOURCE_CACHE_MB");
         const long mb = env ? std::strtol(env, nullptr, 10) : 1024;
         return std::uint32_t(std::clamp(mb, 160l, 1024l)) << 20;
     }();
     std::uint32_t bytes = requested_bytes;
-    if (bytes == native_bytes) return;
+    if (bytes <= cur_bytes) return;
     void* block = nullptr;
     int error = runtime_extra_direct_map(bytes, 64ull << 10, &block);
     if ((error || !block) && bytes > (512u << 20)) {
@@ -818,14 +820,14 @@ void PS4_SYSV_ABI ResourceCacheBacking(u64, const Core::GuestRegisterSnapshot* r
     }
     if (error || !block) {
         std::printf("Render resource cache: no port memory for %u MiB (error %#x): the game's "
-                    "160 MiB\n", bytes >> 20, unsigned(error));
+                    "%u MiB\n", bytes >> 20, unsigned(error), unsigned(cur_bytes >> 20));
         return;
     }
     // The creation record can be a stack object: not necessarily in the runtime's map.
     std::memcpy(reinterpret_cast<void*>(r->r14 + 0x54), &bytes, sizeof(bytes));
     const_cast<Core::GuestRegisterSnapshot*>(r)->rax = reinterpret_cast<u64>(block);
-    std::printf("Render resource cache: %u MiB in the port's memory at %p (the game's 160 MiB "
-                "stays allocated)\n", bytes >> 20, block);
+    std::printf("Render resource cache: %u MiB in the port's memory at %p (the game's %u MiB "
+                "stays allocated)\n", bytes >> 20, block, unsigned(cur_bytes >> 20));
 }
 
 bool InstallResourceCacheSize() {

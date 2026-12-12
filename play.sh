@@ -128,6 +128,12 @@ if [[ -z ${BB_ONLINE:-} ]]; then
         dream|huntersdream)
             export BB_ONLINE=1
             export BB_NET_BACKEND=thd
+            _thd_id="$(ini_val thd_online_id "")"
+            _thd_tok="$(ini_val thd_token "")"
+            _thd_srv="$(ini_val thd_server "")"
+            [[ -n "$_thd_id"  && -z ${BB_THD_ONLINE_ID:-}    ]] && export BB_THD_ONLINE_ID="$_thd_id"
+            [[ -n "$_thd_tok" && -z ${BB_THD_TOKEN:-}        ]] && export BB_THD_TOKEN="$_thd_tok"
+            [[ -n "$_thd_srv" && -z ${BB_COMMUNITY_SERVER:-} ]] && export BB_COMMUNITY_SERVER="$_thd_srv"
             unset BB_BBSC
             ;;
         *)

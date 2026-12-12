@@ -572,8 +572,11 @@ LauncherBridge::LauncherBridge(LauncherContext ctx) : ctx_(std::move(ctx)) {}
 
 LauncherBridge::~LauncherBridge() {
     CancelShaderBake();
+    CancelThdSignIn();
     if (bake_thread_.joinable()) bake_thread_.join();
     if (upd_thread_.joinable()) upd_thread_.join();
+    if (thd_thread_.joinable()) thd_thread_.join();
+    if (thd_check_thread_.joinable()) thd_check_thread_.join();
 }
 
 bool LauncherBridge::IsValidGameDir(const fs::path& p) const {
@@ -831,11 +834,11 @@ ShaderRecipeStats LauncherBridge::ReadRecipeCatalogStats() const {
 std::string LauncherBridge::ReadVersionTag() const {
     const fs::path vf = ctx_.package_dir / ".bbport-version.json";
     std::ifstream f(vf);
-    if (!f) return "v1.2.7";
+    if (!f) return "v1.2.8";
     std::stringstream ss;
     ss << f.rdbuf();
     std::string tag = ExtractJsonField(ss.str(), "tag");
-    return tag.empty() ? "v1.2.7" : tag;
+    return tag.empty() ? "v1.2.8" : tag;
 }
 
 std::string LauncherBridge::BuildModsJson() const {
@@ -916,6 +919,24 @@ bool LauncherBridge::OpenSystemFolder(const std::string& which) const {
     ShellExecuteW(nullptr, L"open", target.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
     SpawnDetached({"xdg-open", target.string()}, ctx_.package_dir);
+#endif
+    return true;
+}
+
+bool LauncherBridge::OpenExternalUrl(const std::string& url) const {
+    const std::string trimmed = Trim(url);
+    if (trimmed.rfind("https://", 0) != 0 && trimmed.rfind("http://", 0) != 0) {
+        return false;
+    }
+    for (unsigned char c : trimmed) {
+        if (c < 0x21 || c == 0x7f || c == '"' || c == '\'' || c == '<' || c == '>') {
+            return false;
+        }
+    }
+#ifdef _WIN32
+    ShellExecuteW(nullptr, L"open", Utf8ToWide(trimmed).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+    SpawnDetached({"xdg-open", trimmed}, ctx_.package_dir);
 #endif
     return true;
 }
@@ -1198,6 +1219,223 @@ std::string LauncherBridge::BuildUpdateJson() const {
     return os.str();
 }
 
+namespace {
+
+std::string SanitizeThdServerUrl(const std::string& raw) {
+    std::string out;
+    for (unsigned char c : Trim(raw)) {
+        if (std::isalnum(c) || c == '.' || c == '-' || c == ':' || c == '/' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    while (!out.empty() && out.back() == '/') out.pop_back();
+    if (out.size() > 160) out.resize(160);
+    return out;
+}
+
+std::vector<std::string> BuildOnlinePyCommand(const fs::path& pkg_dir,
+                                              const std::vector<std::string>& extra_args) {
+    auto to_utf8 = [](const fs::path& p) -> std::string {
+        auto u8 = p.u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    };
+    const fs::path script = pkg_dir / "scripts" / "online.py";
+    std::vector<std::string> cmd;
+#ifdef _WIN32
+    std::error_code ec;
+    fs::path runner = pkg_dir / "bin" / "bb-helper.exe";
+    if (!fs::is_regular_file(runner, ec)) runner = pkg_dir / "Bloodborne.exe";
+    if (fs::is_regular_file(runner, ec)) {
+        cmd = {to_utf8(runner), "--run-script", to_utf8(script)};
+    } else {
+        cmd = {"python", to_utf8(script)};
+    }
+#else
+    cmd = {"python3", to_utf8(script)};
+#endif
+    for (const auto& a : extra_args) cmd.push_back(a);
+    return cmd;
+}
+
+}  // namespace
+
+void LauncherBridge::StartThdSignIn() {
+    {
+        std::lock_guard<std::mutex> lk(thd_mu_);
+        if (thd_.signing_in) return;
+        thd_.signing_in = true;
+        thd_.cancelled = false;
+        thd_.verify_url.clear();
+        thd_.user_code.clear();
+        thd_.error.clear();
+    }
+    if (thd_thread_.joinable()) thd_thread_.join();
+
+    const fs::path pkg_dir = ctx_.package_dir;
+    const std::string server = SanitizeThdServerUrl(ReadIniValue("thd_server", ""));
+
+    thd_thread_ = std::thread([this, pkg_dir, server]() {
+        std::error_code ec;
+        if (!fs::is_regular_file(pkg_dir / "scripts" / "online.py", ec)) {
+            std::lock_guard<std::mutex> lk(thd_mu_);
+            thd_.signing_in = false;
+            thd_.error = "scripts/online.py not found";
+            return;
+        }
+        std::vector<std::string> args = {"thd-signin", "--machine"};
+        if (!server.empty()) {
+            args.push_back("--server");
+            args.push_back(server);
+        }
+        const auto cmd = BuildOnlinePyCommand(pkg_dir, args);
+        bool got_ok = false;
+        std::string last_err;
+        const int rc = RunProcessStreaming(
+            cmd, pkg_dir, &thd_pid_, [this, &got_ok, &last_err](const std::string& line) {
+                if (line.rfind("THD_CODE\t", 0) == 0) {
+                    const size_t t1 = line.find('\t');
+                    const size_t t2 = (t1 != std::string::npos) ? line.find('\t', t1 + 1) : std::string::npos;
+                    if (t1 != std::string::npos && t2 != std::string::npos) {
+                        const std::string url = Trim(line.substr(t1 + 1, t2 - t1 - 1));
+                        const std::string code = Trim(line.substr(t2 + 1));
+                        {
+                            std::lock_guard<std::mutex> lk(thd_mu_);
+                            thd_.verify_url = url;
+                            thd_.user_code = code;
+                        }
+                        if (!url.empty()) {
+                            OpenExternalUrl(url);
+                        }
+                    }
+                } else if (line.rfind("THD_OK\t", 0) == 0) {
+                    const size_t t1 = line.find('\t');
+                    const size_t t2 = (t1 != std::string::npos) ? line.find('\t', t1 + 1) : std::string::npos;
+                    if (t1 != std::string::npos && t2 != std::string::npos) {
+                        const std::string online_id = Trim(line.substr(t1 + 1, t2 - t1 - 1));
+                        const std::string token = Trim(line.substr(t2 + 1));
+                        if (!online_id.empty() && !token.empty()) {
+                            WriteIniValue("thd_online_id", online_id);
+                            WriteIniValue("thd_token", token);
+                            got_ok = true;
+                        }
+                    }
+                } else if (line.rfind("THD_ERR\t", 0) == 0) {
+                    last_err = Trim(line.substr(8));
+                }
+            });
+
+        std::lock_guard<std::mutex> lk(thd_mu_);
+        thd_.signing_in = false;
+        thd_.verify_url.clear();
+        thd_.user_code.clear();
+        if (thd_.cancelled) {
+            thd_.error.clear();
+        } else if (!got_ok) {
+            if (!last_err.empty()) {
+                thd_.error = last_err;
+            } else if (rc != 0) {
+                thd_.error = "Sign-in failed (exit code " + std::to_string(rc) + ")";
+            } else {
+                thd_.error = "No token returned by server";
+            }
+        } else {
+            thd_.error.clear();
+        }
+    });
+}
+
+void LauncherBridge::CancelThdSignIn() {
+    const int pid = thd_pid_.load();
+    {
+        std::lock_guard<std::mutex> lk(thd_mu_);
+        if (thd_.signing_in) {
+            thd_.cancelled = true;
+            thd_.verify_url.clear();
+            thd_.user_code.clear();
+        }
+    }
+    if (pid > 0) {
+#ifdef _WIN32
+        if (HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid))) {
+            TerminateProcess(hp, 1);
+            CloseHandle(hp);
+        }
+#else
+        kill(static_cast<pid_t>(pid), SIGTERM);
+#endif
+    }
+}
+
+void LauncherBridge::SignOutThd() {
+    CancelThdSignIn();
+    WriteIniValue("thd_online_id", "");
+    WriteIniValue("thd_token", "");
+    std::lock_guard<std::mutex> lk(thd_mu_);
+    thd_.error.clear();
+    thd_.verify_url.clear();
+    thd_.user_code.clear();
+}
+
+void LauncherBridge::StartThdCheck() {
+    {
+        std::lock_guard<std::mutex> lk(thd_mu_);
+        if (thd_.checking) return;
+        thd_.checking = true;
+        thd_.check_done = false;
+        thd_.check_ok = false;
+        thd_.check_detail.clear();
+    }
+    if (thd_check_thread_.joinable()) thd_check_thread_.join();
+
+    const fs::path pkg_dir = ctx_.package_dir;
+    const std::string server = SanitizeThdServerUrl(ReadIniValue("thd_server", ""));
+
+    thd_check_thread_ = std::thread([this, pkg_dir, server]() {
+        std::vector<std::string> args = {"thd-check", "--machine"};
+        if (!server.empty()) {
+            args.push_back("--server");
+            args.push_back(server);
+        }
+        const auto cmd = BuildOnlinePyCommand(pkg_dir, args);
+        std::string last_json;
+        const int rc = RunProcessStreaming(
+            cmd, pkg_dir, nullptr, [&last_json](const std::string& line) {
+                if (!line.empty() && line.front() == '{') last_json = line;
+            });
+        std::lock_guard<std::mutex> lk(thd_mu_);
+        thd_.checking = false;
+        thd_.check_done = true;
+        if (rc == 0 && !last_json.empty()) {
+            thd_.check_ok = (ExtractJsonField(last_json, "ok") == "true");
+            thd_.check_detail = ExtractJsonField(last_json, "detail");
+        } else {
+            thd_.check_ok = false;
+            thd_.check_detail = "Connection check failed";
+        }
+    });
+}
+
+std::string LauncherBridge::BuildThdJson() const {
+    const std::string thd_id = ReadIniValue("thd_online_id", "");
+    const std::string thd_tok = ReadIniValue("thd_token", "");
+    const std::string thd_srv = SanitizeThdServerUrl(ReadIniValue("thd_server", ""));
+    const bool signed_in = !thd_id.empty() && !thd_tok.empty();
+    std::lock_guard<std::mutex> lk(thd_mu_);
+    std::ostringstream os;
+    os << "{\"signedIn\":" << (signed_in ? "true" : "false")
+       << ",\"onlineId\":\"" << JsonEscape(signed_in ? thd_id : "") << "\""
+       << ",\"server\":\"" << JsonEscape(thd_srv) << "\""
+       << ",\"signingIn\":" << (thd_.signing_in ? "true" : "false")
+       << ",\"verifyUrl\":\"" << JsonEscape(thd_.verify_url) << "\""
+       << ",\"userCode\":\"" << JsonEscape(thd_.user_code) << "\""
+       << ",\"error\":\"" << JsonEscape(thd_.error) << "\""
+       << ",\"checking\":" << (thd_.checking ? "true" : "false")
+       << ",\"checkDone\":" << (thd_.check_done ? "true" : "false")
+       << ",\"checkOk\":" << (thd_.check_ok ? "true" : "false")
+       << ",\"checkDetail\":\"" << JsonEscape(thd_.check_detail) << "\"}";
+    return os.str();
+}
+
 fs::path LauncherBridge::FindCoopServerBinary() const {
     std::error_code ec;
 #ifdef _WIN32
@@ -1466,6 +1704,7 @@ std::string LauncherBridge::BuildStateJson() const {
        << "\"coopHostIps\":" << host_ips_json.str() << ","
        << "\"coopServerAvailable\":" << (coop_srv_avail ? "true" : "false") << ","
        << "\"coopServerRunning\":" << (coop_srv_running ? "true" : "false") << ","
+       << "\"thd\":" << BuildThdJson() << ","
        << "\"mods\":" << BuildModsJson()
        << "}";
     return os.str();
@@ -1591,6 +1830,35 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
     }
     if (action == "getCoopStatus") {
         return BuildCoopServerJson();
+    }
+    if (action == "setThdSettings") {
+        if (HasJsonKey(payload, "thdServer")) {
+            WriteIniValue("thd_server", SanitizeThdServerUrl(ExtractJsonField(payload, "thdServer")));
+        }
+        return BuildStateJson();
+    }
+    if (action == "thdSignIn") {
+        StartThdSignIn();
+        return BuildThdJson();
+    }
+    if (action == "thdPoll") {
+        return BuildThdJson();
+    }
+    if (action == "thdCancelSignIn") {
+        CancelThdSignIn();
+        return BuildThdJson();
+    }
+    if (action == "thdSignOut") {
+        SignOutThd();
+        return BuildStateJson();
+    }
+    if (action == "thdCheck") {
+        StartThdCheck();
+        return BuildThdJson();
+    }
+    if (action == "openUrl") {
+        const bool ok = OpenExternalUrl(ExtractJsonField(payload, "url"));
+        return ok ? "{\"ok\":true}" : "{\"ok\":false}";
     }
     if (action == "pickGameFolder") {
         if (folder_picker_) {

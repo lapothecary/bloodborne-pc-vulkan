@@ -144,9 +144,8 @@ static void sample_host(PadData *d) {
         for (int i=0;i<4;++i) raw[i]=(int16_t)SDL_GetGamepadAxis(g,stick_axes[i]);
         cal_load();
         cal_sample(raw);
-        uint8_t *axis_out[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
-        for (int i=0;i<4;++i)
-            *axis_out[i]=stick_axis(i,raw[i]); /* center 0 until the neutral is known */
+        stick_pair(0,1,raw[0],raw[1],&d->left_x,&d->left_y);   /* center 0 until the neutral is known */
+        stick_pair(2,3,raw[2],raw[3],&d->right_x,&d->right_y);
         if (SDL_GetNumGamepadTouchpads(g)>0) {
             const int fingers=SDL_GetNumGamepadTouchpadFingers(g,0);
             for (int finger=0;finger<fingers && d->touch_count<2;++finger) {

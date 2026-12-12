@@ -28,7 +28,7 @@ import urllib.request
 import zipfile
 
 GITHUB_REPO = "lapothecary/bloodborne-pc-vulkan"
-USER_AGENT = "BloodbornePCVulkan-Updater/1.2.7"
+USER_AGENT = "BloodbornePCVulkan-Updater/1.2.8"
 VERSION_STATE_FILE = ".bbport-version.json"
 
 LINUX_ARCHIVE = "bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz"
@@ -757,7 +757,7 @@ if __name__ == "__main__":
             pass
         return ""
 
-    tag_val = os.environ.get("GITHUB_REF_NAME") or _git_out(["git", "describe", "--tags", "--abbrev=0"]) or "v1.2.7"
+    tag_val = os.environ.get("GITHUB_REF_NAME") or _git_out(["git", "describe", "--tags", "--abbrev=0"]) or "v1.2.8"
     sha_val = os.environ.get("GITHUB_SHA") or _git_out(["git", "rev-parse", "--short", "HEAD"]) or ""
     if args.write_version:
         write_build_manifest(

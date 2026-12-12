@@ -150,6 +150,20 @@ static_assert(offsetof(CSEzOffscreenRendLayout, tex_repo_entry) == 0x08);
 static_assert(offsetof(CSEzOffscreenRendLayout, scene_rend) == 0x48);
 static_assert(offsetof(CSEzOffscreenRendLayout, enabled) == 0x58);
 
+struct HkxAnimPlayerLayout {
+    std::uint8_t  pad00[0xe4];
+    std::uint8_t  paused;        // +0xe4: native HkxAnimPlayer::Step pause flag (0x1836d82 -> local_dt = 0)
+};
+static_assert(offsetof(HkxAnimPlayerLayout, paused) == 0xe4);
+
+struct FrameStepInfoLayout {
+    std::uint8_t  pad00[0x08];
+    float         dt;            // +0x08: frame delta time read by CSMenuModelRend::Update (0x1daa5e5/67d/6e8)
+    std::uint8_t  pad0c[0x34];
+};
+static_assert(offsetof(FrameStepInfoLayout, dt) == 0x08);
+static_assert(sizeof(FrameStepInfoLayout) == 0x40);
+
 struct CSMenuModelRendLayout {
     std::uint8_t  pad00[0x50];
     std::int32_t  step;          // +0x50 (6 = Wait_Play, 7 = Finish_Play)
@@ -166,7 +180,9 @@ struct CSMenuModelRendLayout {
     std::uint8_t  freeze_flag;   // +0x663: detaches offscreen RT in Step_WaitPlay without freeing ChrAsmModel
     std::uint8_t  pad664[0x14];
     std::uint64_t chr_asm_model; // +0x678: ChrAsmModelLayout*
-    std::uint8_t  pad680[0x170];
+    std::uint8_t  pad680[0x120];
+    std::uint64_t hkx_anim_player; // +0x7a0: HkxAnimPlayerLayout* (0x1daa589)
+    std::uint8_t  pad7a8[0x48];
     std::int32_t  wait_frames;   // +0x7f0: decremented per frame in Step_InitPlay (0x1dac277)
 };
 static_assert(offsetof(CSMenuModelRendLayout, step) == 0x50);
@@ -178,6 +194,7 @@ static_assert(offsetof(CSMenuModelRendLayout, close_flag) == 0x661);
 static_assert(offsetof(CSMenuModelRendLayout, ready_flag) == 0x662);
 static_assert(offsetof(CSMenuModelRendLayout, freeze_flag) == 0x663);
 static_assert(offsetof(CSMenuModelRendLayout, chr_asm_model) == 0x678);
+static_assert(offsetof(CSMenuModelRendLayout, hkx_anim_player) == 0x7a0);
 static_assert(offsetof(CSMenuModelRendLayout, wait_frames) == 0x7f0);
 
 // Sealed CSMenuAsmModelRend camera state (+0x800..+0x898; verified at 0x1db2780, 0x1db2990, 0x1db2d00).

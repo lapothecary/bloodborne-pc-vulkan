@@ -192,8 +192,10 @@ void GX_SYSV_ABI BbGoldenEngine_UpgradeResourceCache(void** io_cueHeap, std::uin
     if (!io_cueHeap || !*io_cueHeap || !io_cueHeapByteSize) {
         return;
     }
-    constexpr std::uint32_t kNativeBytes = 160u << 20;
-    if (*io_cueHeapByteSize != kNativeBytes) {
+    constexpr std::uint32_t kNativeMinBytes = 160u << 20;
+    constexpr std::uint32_t kNativeMaxBytes = 416u << 20;
+    const std::uint32_t cur_bytes = *io_cueHeapByteSize;
+    if (cur_bytes < kNativeMinBytes || cur_bytes > kNativeMaxBytes) {
         return;
     }
     static const std::uint32_t requested_bytes = [] {
@@ -202,7 +204,7 @@ void GX_SYSV_ABI BbGoldenEngine_UpgradeResourceCache(void** io_cueHeap, std::uin
         return static_cast<std::uint32_t>(std::clamp(mb, 160l, 1024l)) << 20;
     }();
     std::uint32_t bytes = requested_bytes;
-    if (bytes == kNativeBytes) {
+    if (bytes <= cur_bytes) {
         return;
     }
     void* block = nullptr;
@@ -214,8 +216,8 @@ void GX_SYSV_ABI BbGoldenEngine_UpgradeResourceCache(void** io_cueHeap, std::uin
         error = runtime_extra_direct_map(bytes, 64ull << 10, &block);
     }
     if (error || !block) {
-        std::printf("[bb_vulkan] Golden Engine C++20: no port memory for %u MiB resource cache (err=%#x), using 160 MiB\n",
-                    bytes >> 20, static_cast<unsigned>(error));
+        std::printf("[bb_vulkan] Golden Engine C++20: no port memory for %u MiB resource cache (err=%#x), using %u MiB\n",
+                    bytes >> 20, static_cast<unsigned>(error), cur_bytes >> 20);
         return;
     }
     *io_cueHeapByteSize = bytes;

@@ -532,6 +532,12 @@ def _load_saved_launcher_and_ini(env, data):
         elif pool in ('dream', 'huntersdream'):
             env['BB_ONLINE'] = '1'
             env['BB_NET_BACKEND'] = 'thd'
+            if ini.get('thd_online_id'):
+                setdefault(env, 'BB_THD_ONLINE_ID', ini['thd_online_id'])
+            if ini.get('thd_token'):
+                setdefault(env, 'BB_THD_TOKEN', ini['thd_token'])
+            if ini.get('thd_server'):
+                setdefault(env, 'BB_COMMUNITY_SERVER', ini['thd_server'])
             env.pop('BB_BBSC', None)
 
     skip_net = ini.get('skip_network_choice')

@@ -377,5 +377,54 @@ int main(void) {
         assert(key_latch[SDL_SCANCODE_RETURN]==1);
         memset((void *)key_latch,0,sizeof(key_latch));
     }
-    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad, WASD SOCD");
+    /* Radial stick calibration & unit-circle normalization (DualSense / Xbox squircle fix). */
+    {
+        memset(cal_center,0,sizeof cal_center);
+        memset(cal_base,0,sizeof cal_base);
+        pad_deadzone=2;
+        pad_deadzone_outer=127;
+        uint8_t sx=0, sy=0;
+        /* Exact center and small noise inside inner radial deadzone -> neutral (128, 128). */
+        stick_pair(2,3,0,0,&sx,&sy);
+        assert(sx==128 && sy==128);
+        stick_pair(2,3,380,-300,&sx,&sy); /* r = 1.89 <= 2 */
+        assert(sx==128 && sy==128);
+        /* Full cardinal deflections reach exact 255 / 0 on the active axis and 128 on the orthogonal. */
+        stick_pair(2,3,32767,0,&sx,&sy);
+        assert(sx==255 && sy==128);
+        stick_pair(2,3,-32768,0,&sx,&sy);
+        assert(sx==0 && sy==128);
+        stick_pair(2,3,0,32767,&sx,&sy);
+        assert(sx==128 && sy==255);
+        stick_pair(2,3,0,-32768,&sx,&sy);
+        assert(sx==128 && sy==0);
+        /* DualSense squircle (27000, 27000) and square corner (32767, 32767) both clamp cleanly
+         * onto the unit circle (~218 / ~37, NOT 232 or 255) with exact +/- symmetry. */
+        stick_pair(2,3,27000,27000,&sx,&sy);
+        assert(sx==218 && sy==218);
+        stick_pair(2,3,32767,32767,&sx,&sy);
+        assert(sx==218 && sy==218);
+        stick_pair(2,3,-32768,-32768,&sx,&sy);
+        assert(sx==37 && sy==37);
+        /* Circular 50% push: cardinal and 45-deg diagonal produce matching radial magnitude. */
+        stick_pair(2,3,16384,0,&sx,&sy);
+        const double r_card=fabs((sx/255.0)*2.0-1.0);
+        stick_pair(2,3,11585,11585,&sx,&sy);
+        const double fx_d=(sx/255.0)*2.0-1.0, fy_d=(sy/255.0)*2.0-1.0;
+        const double r_diag=hypot(fx_d,fy_d);
+        assert(fabs(r_card-r_diag)<0.01);
+        /* Near-cardinal slight tilt (20000, 1200 -> y=4.7) passes smoothly without axial snapping. */
+        stick_pair(2,3,20000,1200,&sx,&sy);
+        assert(sx>200 && sy>130);
+        /* Biased Switch-style clone (neutral at +16384, travel 16384) still reaches full +/- range. */
+        cal_center[2]=16384; cal_center[3]=16384;
+        cal_base[2]=16384; cal_base[3]=16384;
+        stick_pair(2,3,32767,16384,&sx,&sy);
+        assert(sx==255 && sy==128);
+        stick_pair(2,3,0,16384,&sx,&sy);
+        assert(sx==0 && sy==128);
+        memset(cal_center,0,sizeof cal_center);
+        memset(cal_base,0,sizeof cal_base);
+    }
+    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad, WASD SOCD, radial stick");
 }

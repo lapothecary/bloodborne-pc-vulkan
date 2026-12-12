@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <immintrin.h>
 #include "gx_direct_vulkan.h"
 
 namespace Dantelion2::CoreGraphics2::Gnm {
@@ -223,6 +224,91 @@ static bool GpuHeapHasPendingDeferredFrees(const void* gpu_heap) noexcept {
            __atomic_load_n(reinterpret_cast<void* const*>(base + 0xb0), __ATOMIC_ACQUIRE) != nullptr;
 }
 
+static inline uint64_t GpuHeapFreeBytes(const void* gpu_heap) noexcept {
+    if (!gpu_heap) {
+        return 0ull;
+    }
+    const auto* base = static_cast<const uint8_t*>(gpu_heap);
+    return __atomic_load_n(reinterpret_cast<const uint64_t*>(base + 0xd0), __ATOMIC_RELAXED);
+}
+
+// Short exhaustion cooldown (~2 ms @ 4 GHz) when reclaim probes yield zero freed bytes.
+// Prevents 10 concurrent GX workers from hammering the global heap mutex and SwitchToThread()
+// thousands of times per frame when live/unsubmitted allocations hold the heap full.
+static uint64_t g_gpu_heap_exhaust_until_tsc = 0ull;
+
+template <typename TryAllocFn>
+static GpuRangeNode* RetryGpuHeapAllocWithBackoff(
+    void* gpu_heap,
+    void* fence_ctx,
+    TryAllocFn&& try_alloc) noexcept
+{
+    constexpr uint64_t kExhaustCooldownCycles = 8000000ull; // ~2 ms @ 4 GHz
+    constexpr uint32_t kMaxRetryRounds = 16u;
+    constexpr uint32_t kMaxDryRounds = 4u;
+    constexpr uint32_t kYieldsPerRound = 16u;
+
+    const uint64_t now_tsc = __rdtsc();
+    const uint64_t until_tsc = __atomic_load_n(&g_gpu_heap_exhaust_until_tsc, __ATOMIC_RELAXED);
+    if (until_tsc != 0ull && now_tsc < until_tsc) {
+        return nullptr;
+    }
+
+    using ReclaimFn = void (*)(void*, void*);
+    using YieldFn = void (*)();
+    auto reclaim = reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL));
+    auto yieldThread = reinterpret_cast<YieldFn>(GX_VMA(0x0207f970ULL));
+
+    // Always try one immediate reclaim + alloc (original PS4 behavior, zero yields).
+    uint64_t prev_free = GpuHeapFreeBytes(gpu_heap);
+    reclaim(gpu_heap, fence_ctx);
+    GpuRangeNode* node = try_alloc();
+    if (node) {
+        if (until_tsc != 0ull) {
+            __atomic_store_n(&g_gpu_heap_exhaust_until_tsc, 0ull, __ATOMIC_RELAXED);
+        }
+        return node;
+    }
+    if (!GpuHeapHasPendingDeferredFrees(gpu_heap)) {
+        __atomic_store_n(&g_gpu_heap_exhaust_until_tsc, __rdtsc() + kExhaustCooldownCycles, __ATOMIC_RELAXED);
+        return nullptr;
+    }
+
+    uint64_t cur_free = GpuHeapFreeBytes(gpu_heap);
+    uint32_t dry_rounds = (cur_free > prev_free) ? 0u : 1u;
+    prev_free = cur_free;
+
+    for (uint32_t round = 0; round < kMaxRetryRounds; ++round) {
+        for (uint32_t y = 0; y < kYieldsPerRound; ++y) {
+            yieldThread();
+        }
+        reclaim(gpu_heap, fence_ctx);
+        node = try_alloc();
+        if (node) {
+            if (__atomic_load_n(&g_gpu_heap_exhaust_until_tsc, __ATOMIC_RELAXED) != 0ull) {
+                __atomic_store_n(&g_gpu_heap_exhaust_until_tsc, 0ull, __ATOMIC_RELAXED);
+            }
+            return node;
+        }
+        if (!GpuHeapHasPendingDeferredFrees(gpu_heap)) {
+            break;
+        }
+        cur_free = GpuHeapFreeBytes(gpu_heap);
+        if (cur_free > prev_free) {
+            prev_free = cur_free;
+            dry_rounds = 0u;
+        } else {
+            ++dry_rounds;
+            if (dry_rounds >= kMaxDryRounds) {
+                break;
+            }
+        }
+    }
+
+    __atomic_store_n(&g_gpu_heap_exhaust_until_tsc, __rdtsc() + kExhaustCooldownCycles, __ATOMIC_RELAXED);
+    return nullptr;
+}
+
 // ----------------------------------------------------------------------------
 // VMA: 0x26addc0 (Size: 393 bytes)
 // Suballocates `size` bytes (<= 64 KB) from `StagingPool64K` (`ctx + 0xb3e0`),
@@ -273,28 +359,13 @@ uint8_t* StagingPool_Suballocate64K(StagingPool64K* pool, void* fence_ctx, uint6
     }
 
     using Alloc64KFn = GpuRangeNode* (*)(GpuRangeAllocator*, uint64_t);
-    using ReclaimFn = void (*)(GpuRangeAllocator*, void*);
-    using YieldFn = void (*)();
     auto alloc64k = reinterpret_cast<Alloc64KFn>(GX_VMA(0x026a9d50ULL));
-    auto reclaim = reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL));
-    auto yieldThread = reinterpret_cast<YieldFn>(GX_VMA(0x0207f970ULL));
     GpuRangeNode* chunk = alloc64k(pool->gpu_heap, 0x10000ull);
     if (!chunk) {
-        for (uint32_t round = 0; round < 64u; ++round) {
-            reclaim(pool->gpu_heap, fence_ctx);
-            chunk = alloc64k(pool->gpu_heap, 0x10000ull);
-            if (chunk) {
-                break;
-            }
-            if (!GpuHeapHasPendingDeferredFrees(pool->gpu_heap)) {
-                break;
-            }
-            // Yield between reclaim probes so concurrent workers do not thrash
-            // the heap mutex while bb:DrawRec completes in-flight EoP labels.
-            for (uint32_t y = 0; y < 64u; ++y) {
-                yieldThread();
-            }
-        }
+        chunk = RetryGpuHeapAllocWithBackoff(
+            pool->gpu_heap,
+            fence_ctx,
+            [&]() noexcept -> GpuRangeNode* { return alloc64k(pool->gpu_heap, 0x10000ull); });
         if (!chunk) {
             return nullptr;
         }
@@ -610,20 +681,13 @@ void GpuUtil_ScatterGatherCopy(
     if (!ctrl_node) {
         void* fence_ptr = gfxc;
         void* inner_heap = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(dyn_heap) + 0x08);
-        using ReclaimFn = void (*)(void*, void*);
-        auto reclaim = reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL));
-        auto yieldThread = reinterpret_cast<void (*)()>(GX_VMA(0x0207f970ULL));
-        for (uint32_t round = 0; round < 64u; ++round) {
-            reclaim(inner_heap, &fence_ptr);
-            heap_vtbl = *reinterpret_cast<void***>(dyn_heap);
-            ctrl_node = reinterpret_cast<HeapAllocFn>(heap_vtbl[3])(dyn_heap, ctrl_bytes, 4ull);
-            if (ctrl_node || !GpuHeapHasPendingDeferredFrees(inner_heap)) {
-                break;
-            }
-            for (uint32_t y = 0; y < 64u; ++y) {
-                yieldThread();
-            }
-        }
+        ctrl_node = RetryGpuHeapAllocWithBackoff(
+            inner_heap,
+            &fence_ptr,
+            [&]() noexcept -> GpuRangeNode* {
+                heap_vtbl = *reinterpret_cast<void***>(dyn_heap);
+                return reinterpret_cast<HeapAllocFn>(heap_vtbl[3])(dyn_heap, ctrl_bytes, 4ull);
+            });
         if (!ctrl_node) {
             return;
         }
@@ -1231,7 +1295,6 @@ int32_t MapDynamicBuffer_B_Impl(
 
     using HeapAllocFn = GpuRangeNode* (*)(void*, uint64_t, uint64_t);
     using HeapFreeFn = void (*)(void*, void*, GpuRangeNode*);
-    using ReclaimFn = void (*)(void*, void*);
     using GetBufGpuVaFn = uint64_t (*)(void*);
 
     auto** heap_vtbl = *reinterpret_cast<void***>(dyn_heap);
@@ -1239,22 +1302,13 @@ int32_t MapDynamicBuffer_B_Impl(
     if (!node) {
         void* fence_ptr = gfxc;
         void* inner_heap = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(dyn_heap) + 0x08);
-        auto reclaim = reinterpret_cast<ReclaimFn>(GX_VMA(0x026aa860ULL));
-        auto yieldThread = reinterpret_cast<void (*)()>(GX_VMA(0x0207f970ULL));
-        for (uint32_t round = 0; round < 64u; ++round) {
-            reclaim(inner_heap, &fence_ptr);
-            heap_vtbl = *reinterpret_cast<void***>(dyn_heap);
-            node = reinterpret_cast<HeapAllocFn>(heap_vtbl[3])(dyn_heap, byte_size, 0x10ull);
-            if (node) {
-                break;
-            }
-            if (!GpuHeapHasPendingDeferredFrees(inner_heap)) {
-                break;
-            }
-            for (uint32_t y = 0; y < 64u; ++y) {
-                yieldThread();
-            }
-        }
+        node = RetryGpuHeapAllocWithBackoff(
+            inner_heap,
+            &fence_ptr,
+            [&]() noexcept -> GpuRangeNode* {
+                heap_vtbl = *reinterpret_cast<void***>(dyn_heap);
+                return reinterpret_cast<HeapAllocFn>(heap_vtbl[3])(dyn_heap, byte_size, 0x10ull);
+            });
         if (!node) {
             return 9;
         }

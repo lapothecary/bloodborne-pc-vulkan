@@ -30,10 +30,10 @@
  * from its neutral's magnitude and is refined by the largest push seen per direction, so both
  * directions reach full deflection even when the two travels differ by a few percent (that
  * difference is what makes one direction run and the other only walk). A genuine pad keeps the
- * plain -32768..32767 -> -128..127 read. The stick is then converted as shadPS4 does, with an
- * inner/outer dead zone (BB_PAD_DEADZONE, default 5; BB_PAD_DEADZONE_OUTER, default 127) mapping
- * the axis' travel up to full deflection. BB_PAD_CENTER=lx,ly,rx,ry overrides the neutral,
- * BB_PAD_CENTER_CAL=0 disables the measurement. */
+ * plain -32768..32767 -> -128..128 read. Each stick pair is then processed radially with an
+ * inner/outer dead zone (BB_PAD_DEADZONE, default 2; BB_PAD_DEADZONE_OUTER, default 127) and
+ * clamped onto the unit circle so squircle/square diagonals never outrun cardinals.
+ * BB_PAD_CENTER=lx,ly,rx,ry overrides the neutral, BB_PAD_CENTER_CAL=0 disables the measurement. */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "../gpu/shim/bb_env.h"

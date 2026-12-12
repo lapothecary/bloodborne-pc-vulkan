@@ -100,13 +100,14 @@ GRAPHICS_HEAP_PATCH='Increased Graphics Heap Sizes'
 EVENT_FRAME_SITES=(0x04d27284,0x04d2728c)
 
 # GX per-draw range allocator (shader params, CPU-deformed vertices): PS4 gives it 160 MiB via
-# `mov dword [rbx+0x88], imm32` at GX_REGION_GUARD (size past the first 32 MiB). Ebrietas' trail
-# effect can fill 160 MiB and cause stale-pointer writes / WriteInvalid at 0x0 (#154, #227).
-# BB_GX_REGION_MB=160..416 (default 288; <=160 keeps PS4 default). When PS4 heap sizes are active,
-# GFX_GraphicsPrivate (GX_HEAP_GUARD) grows by the same delta.
+# `mov dword [rbx+0x88], imm32` at GX_REGION_GUARD (size past the first 32 MiB).
+# Default stays at PS4's 160 MiB so we do not waste an extra 128 MiB inside the game's own
+# garlicAllocator; BbGoldenEngine_UpgradeResourceCache / ResourceCacheBacking upgrades the live
+# cache to 1024 MiB in port extra direct memory (BB_RENDER_RESOURCE_CACHE_MB).
+# BB_GX_REGION_MB=160..416 (default 160; >160 enlarges the in-game region as an explicit override).
 GX_REGION_GUARD=(0x1d9933d,10,'1927b84c46d6f004')
 GX_HEAP_GUARD=(0x4736dd8,8,'07f614ee209aa02b')
-GX_REGION_GAME,GX_REGION_DEFAULT,GX_REGION_MAX=160,288,416
+GX_REGION_GAME,GX_REGION_DEFAULT,GX_REGION_MAX=160,160,416
 GX_HEAP_PS4=0x8ef00000
 
 
@@ -396,8 +397,8 @@ def _site_matches(elf, guard):
 
 
 def gx_region_writes(elf, heaps_written, env=os.environ):
-    """Enlarge Bloodborne's GX range allocator from 160 MiB to BB_GX_REGION_MB (default 288 MiB)
-    and grow GFX_GraphicsPrivate by the same delta when PS4 heap sizes are still in use."""
+    """Optionally enlarge Bloodborne's in-game GX range allocator from 160 MiB to BB_GX_REGION_MB
+    (default 160 MiB, since the runtime cache upgrader expands it to 1024 MiB in extra direct memory)."""
     value=env.get('BB_GX_REGION_MB','').strip()
     mib=int(value) if value.isdigit() else GX_REGION_DEFAULT
     if mib<=GX_REGION_GAME:

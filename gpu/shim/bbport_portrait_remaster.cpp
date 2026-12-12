@@ -48,6 +48,12 @@ std::atomic<u64> g_image_base{0};
 std::atomic<u32> g_active_profile_bakes{0};
 std::array<std::atomic<u32>, 10> g_profile_bake_gen{};
 std::array<std::atomic<bool>, 10> g_profile_ssaa_complete{};
+std::array<std::atomic<u64>, 10> g_profile_renderers{};
+// Zero-TLS pool of FrameStepInfo copies with dt=0.0f used by OnMenuModelRendUpdate for
+// TargetKind::Profile so idle skeleton/facial animations stay frozen at exact t=0.0f across
+// variable FaceGen wait times and all 16 Halton SSAA frames (0 B PT_TLS).
+alignas(16) std::array<FrameStepInfoLayout, 4> g_zero_dt_step_pool{};
+std::atomic<u32> g_zero_dt_step_cursor{0};
 std::atomic<s64> g_chrmake_active_ms{0};
 std::atomic<s64> g_chrmake_rot_dx_fp{0};     // 1/10000 stage-px fixed-point accumulator
 std::atomic<s64> g_chrmake_rot_dy_fp{0};
@@ -130,7 +136,7 @@ u32 g_registry_cursor = 0;
 //   - [+0x568..+0x658] (241 B): FaceGen morph/hair/skin/eye/makeup (240 B) + gender (1 B)
 //   - (skips [+0x659..+0x65c] 4 B: uninitialized trailing struct padding)
 constexpr u32 kPortraitCacheMagic = 0x43504242u; // 'BBPC'
-constexpr u32 kPortraitCacheVersion = 2u;
+constexpr u32 kPortraitCacheVersion = 3u; // v3: frozen t=0.0f statue pose + FXAA-off 16x Halton SSAA
 constexpr std::size_t kPortraitCacheMaxFiles = 64u;
 constexpr u32 kProfileEquipHeaderOffset = 0x4b0u;
 constexpr u32 kProfileEquipHeaderBytes = 0x1cu;  // 28 B
@@ -222,6 +228,15 @@ void PrunePortraitCacheDir(const std::filesystem::path& dir) noexcept {
             continue;
         }
         if (de.path().extension() == ".bbp") {
+            // Reclaim stale older-version .bbp cache files immediately on upgrade.
+            std::ifstream probe(de.path(), std::ios::binary);
+            PortraitCacheFileHeader hdr{};
+            if (probe && probe.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) &&
+                hdr.magic == kPortraitCacheMagic && hdr.version < kPortraitCacheVersion) {
+                probe.close();
+                std::filesystem::remove(de.path(), ec);
+                continue;
+            }
             files.push_back({de.path(), de.last_write_time(ec)});
         }
     }
@@ -634,6 +649,10 @@ void PS4_SYSV_ABI OnMenuModelRendCtor(u64, const Core::GuestRegisterSnapshot* re
         }
     }
 
+    if (kind == TargetKind::Profile && slot_index < g_profile_renderers.size()) {
+        g_profile_renderers[slot_index].store(r->rdi, std::memory_order_release);
+    }
+
     if (kind != TargetKind::Unknown) {
         std::lock_guard<std::mutex> lk(g_registry_mutex);
         auto& entry = GetOrCreateRegistryByNameLocked(name_buf);
@@ -655,6 +674,47 @@ void PS4_SYSV_ABI OnMenuModelRendCtor(u64, const Core::GuestRegisterSnapshot* re
             std::printf("PortraitRemaster: %s %ux%u -> %ux%u\n", name_buf, orig_w, orig_h, new_w,
                         new_h);
         }
+    }
+}
+
+// Hook 1b: CSMenuModelRend::Update (0x1daa530)
+//   rdi = CSMenuModelRend* self, rsi = const FrameStepInfoLayout* step_info (dt at +0x08)
+// For Load Game static portraits (TargetKind::Profile) ONLY, freezes the Havok idle skeleton
+// (native HkxAnimPlayer::paused +0xe4 = 1, checked at 0x1836d82) and substitutes a dt = 0.0f
+// FrameStepInfo copy so:
+//   1. Different FaceGen completion latencies across Profile00..09 never capture different phases
+//      of the Hunter's breathing/head-sway cycle (eliminating random left/right pixel offsets).
+//   2. All 16 Halton(2, 3) sub-pixel SSAA frames photograph an identical rigid statue at t = 0.0f
+//      (eliminating horizontal motion-blur smearing when a slot bakes mid-sway).
+void PS4_SYSV_ABI OnMenuModelRendUpdate(u64, const Core::GuestRegisterSnapshot* reg_in) {
+    if (!g_fix_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const u64 self = reg_in->rdi;
+    bool is_profile = false;
+    for (const auto& slot_ptr : g_profile_renderers) {
+        if (slot_ptr.load(std::memory_order_acquire) == self && self != 0ull) {
+            is_profile = true;
+            break;
+        }
+    }
+    if (!is_profile) {
+        return;
+    }
+    u64 hkx_player = 0;
+    if (SafeReadU64(self + offsetof(CSMenuModelRendLayout, hkx_anim_player), hkx_player) &&
+        IsGuestReadable(hkx_player, sizeof(HkxAnimPlayerLayout))) {
+        *reinterpret_cast<u8*>(hkx_player + offsetof(HkxAnimPlayerLayout, paused)) = 1u;
+    }
+    const u64 step_addr = reg_in->rsi;
+    if (IsGuestReadable(step_addr, sizeof(FrameStepInfoLayout))) {
+        auto& copy = g_zero_dt_step_pool[g_zero_dt_step_cursor.fetch_add(1u,
+                                                                         std::memory_order_relaxed) &
+                                         3u];
+        std::memcpy(&copy, reinterpret_cast<const void*>(step_addr), sizeof(FrameStepInfoLayout));
+        copy.dt = 0.0f;
+        const_cast<Core::GuestRegisterSnapshot*>(reg_in)->rsi =
+            reinterpret_cast<u64>(&copy);
     }
 }
 
@@ -935,15 +995,19 @@ void PS4_SYSV_ABI OnOffscreenSceneTargetsReady(u64 image_base,
     const bool has_ssao_target = BbEffectFlags::SsaoEnabled(
         {reinterpret_cast<const std::uint8_t*>(obj), 0x29a0ull}, true);
     if (kind == TargetKind::Profile && g_remaster_enabled.load(std::memory_order_relaxed)) {
-        // Load Game studio portrait: always maximum studio lighting/SSAO/AA quality.
+        // Load Game studio portrait: always maximum studio lighting/SSAO/shadows. Disable Yebis2
+        // post-process FXAA blur when 16x Halton SSAA is active so all 16 sub-pixel samples keep
+        // crisp eyelashes/skin/fabric detail without FXAA softening or per-jitter edge shifts.
+        const u8 studio_fxaa = g_ssaa_enabled.load(std::memory_order_relaxed) ? u8(0) : u8(1);
         __atomic_store_n(reinterpret_cast<u8*>(obj + 0x2968), u8(has_ssao_target ? 1 : 0),
                          __ATOMIC_RELAXED);
-        __atomic_store_n(reinterpret_cast<u8*>(obj + 0x296a), u8(1), __ATOMIC_RELAXED);
+        __atomic_store_n(reinterpret_cast<u8*>(obj + 0x296a), studio_fxaa, __ATOMIC_RELAXED);
         __atomic_store_n(reinterpret_cast<u8*>(obj + 0x296e), u8(1), __ATOMIC_RELAXED);
         if (g_studio_fx_logged_count.fetch_add(1, std::memory_order_relaxed) == 0u) {
             std::printf("PortraitRemaster: LoadGame studio SceneTargets active (ctx=0x%llx, "
-                        "FXAA=1, SSAO=%d, DynShadow=1)\n",
-                        static_cast<unsigned long long>(ctx_flags), has_ssao_target ? 1 : 0);
+                        "FXAA=%u, SSAO=%d, DynShadow=1)\n",
+                        static_cast<unsigned long long>(ctx_flags), studio_fxaa,
+                        has_ssao_target ? 1 : 0);
         }
     } else {
         // Character Creation / Status live preview: strictly follow player's Graphics settings!
@@ -1480,6 +1544,7 @@ void Install(u64 image_base) noexcept {
     // Verified exact entry bytes from decrypted PS4 CUSA03173 1.09 eboot.bin.
     constexpr std::array<u8, 6> kOffscreenCtorEntry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
     constexpr std::array<u8, 6> kCtorEntry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+    constexpr std::array<u8, 6> kUpdateEntry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
     constexpr std::array<u8, 6> kInitPlayEntry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56};
     constexpr std::array<u8, 6> kWaitPlayEntry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
     constexpr std::array<u8, 7> kPostInitCode{0xc7, 0x40, 0x68, 0x02, 0x00, 0x00, 0x00};
@@ -1497,6 +1562,9 @@ void Install(u64 image_base) noexcept {
     const bool ctor_ok = Core::InstallGuestCodeHook(
         reinterpret_cast<void*>(image_base + Vma::CSMenuModelRend_Ctor), kCtorEntry, 0,
         OnMenuModelRendCtor);
+    const bool update_ok = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(image_base + Vma::CSMenuModelRend_Update), kUpdateEntry, 0,
+        OnMenuModelRendUpdate);
     const bool init_ok = Core::InstallGuestCodeHook(
         reinterpret_cast<void*>(image_base + Vma::CSMenuModelRend_Step_InitPl), kInitPlayEntry, 0,
         OnMenuModelRendStepInitPlay);
@@ -1526,19 +1594,20 @@ void Install(u64 image_base) noexcept {
     }
 
     std::printf(
-        "Portrait & ChrMake remaster: facegen_sync=%s (init=%d wait=%d, wallclock+drain), "
+        "Portrait & ChrMake remaster: facegen_sync=%s (init=%d wait=%d pose_freeze=%d, wallclock+drain), "
         "res_ssaa=%s (off=%d ctor=%d sf_uv=%d sf_gnm=%d), "
-        "studio_vs_live=%s (ssao_mask=%d post_init=%d), disk_cache=%s (hook=%d), "
+        "studio_vs_live=%s (ssao_mask=%d post_init=%d), disk_cache=%s (v%u hook=%d), "
         "chrmake_1to1_cam=%s\n",
         (g_fix_enabled.load() && init_ok && wait_ok) ? "on" : "off", init_ok ? 1 : 0,
-        wait_ok ? 1 : 0,
+        wait_ok ? 1 : 0, update_ok ? 1 : 0,
         (g_remaster_enabled.load() && ctor_ok && sf_uv_ok)
             ? "on (Profile 512 16xSSAA, Preview 1344 DLAA/TAA, Status 2x)"
             : "off",
         off_ok ? 1 : 0, ctor_ok ? 1 : 0, sf_uv_ok ? 1 : 0, sf_gnm_ok ? 1 : 0,
         (ssao_ok && post_init_ok) ? "on (LoadGame=Studio, ChrMake/Status=LiveSettings)" : "off",
         ssao_ok ? 1 : 0, post_init_ok ? 1 : 0,
-        (PortraitCacheEnabled() && cache_hook_ok) ? "on" : "off", cache_hook_ok ? 1 : 0,
+        (PortraitCacheEnabled() && cache_hook_ok) ? "on" : "off", kPortraitCacheVersion,
+        cache_hook_ok ? 1 : 0,
         chrmake_cam_ok ? "on" : "off");
 }
 
