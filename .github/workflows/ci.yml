@@ -110,6 +110,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_PREFIX_PATH="/opt/bb-deps" \
             -DCMAKE_SHARED_LINKER_FLAGS="-L/opt/bb-deps/lib -L/opt/bb-deps/lib/x86_64-linux-gnu" \
+            -DCMAKE_EXE_LINKER_FLAGS="-L/opt/bb-deps/lib -L/opt/bb-deps/lib/x86_64-linux-gnu" \
             -DVulkan_INCLUDE_DIR="/opt/bb-deps/include" \
             -DVMA_INCLUDE_DIR="/opt/bb-deps/include/vma" \
             -DBB_PORTABLE_ISA=ON -DBB_LTO=OFF -DBB_PGO=off -DBB_NET=ON
