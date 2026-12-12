@@ -2234,9 +2234,13 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.
-    thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
-                            Shader::MaxStageTypes>
-        rings;
+    using RingsArray = std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
+                                  Shader::MaxStageTypes>;
+    thread_local std::unique_ptr<RingsArray> rings_ptr;
+    if (!rings_ptr) [[unlikely]] {
+        rings_ptr = std::make_unique<RingsArray>();
+    }
+    auto& rings = *rings_ptr;
     std::array<u8, Shader::MaxStageTypes> stage_ud_flags{};
     u32 num_stages = 0;
     bool resolve = false; // constants left to a resolve worker
@@ -2433,7 +2437,12 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);
     const bool fast_native_post_skip =
         n1_native_post && FastNonCeRamSkip() && !BbCeStats::Enabled();
-    thread_local boost::container::static_vector<Gcn::Buffer, Shader::NUM_BUFFERS> vsharps;
+    using VSharpVec = boost::container::static_vector<Gcn::Buffer, Shader::NUM_BUFFERS>;
+    thread_local std::unique_ptr<VSharpVec> vsharps_ptr;
+    if (!vsharps_ptr) [[unlikely]] {
+        vsharps_ptr = std::make_unique<VSharpVec>();
+    }
+    auto& vsharps = *vsharps_ptr;
     vsharps.clear();
     const boost::container::static_vector<Gcn::Buffer, Shader::NUM_BUFFERS>* active_vsharps =
         &vsharps;

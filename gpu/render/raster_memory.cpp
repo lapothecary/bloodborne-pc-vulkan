@@ -818,7 +818,12 @@ void Rasterizer::DirectFillBuffer(VAddr dst, u32 num_bytes, u32 value) {
         constexpr u64 MaxClearTail = 512_KB;
         constexpr u32 kVec4Bits = 128u;
         const u32 equiv_groups = u32((num_bytes + 2047u) / 2048u);
-        thread_local boost::container::static_vector<VideoCore::ImageInfo, 8> clear_templates;
+        using ClearTemplateVec = boost::container::static_vector<VideoCore::ImageInfo, 8>;
+        thread_local std::unique_ptr<ClearTemplateVec> clear_templates_ptr;
+        if (!clear_templates_ptr) [[unlikely]] {
+            clear_templates_ptr = std::make_unique<ClearTemplateVec>();
+        }
+        auto& clear_templates = *clear_templates_ptr;
         s32 slice_layer = -1;
         auto image_id = texture_cache.FindImageFromRange(dst, num_bytes, false, MaxClearTail);
         if (image_id) {
@@ -935,7 +940,12 @@ void Rasterizer::DirectClearColorImage(const DirectClearColorArgs& args) {
     constexpr u64 MaxClearTail = 512_KB;
     const u32 bytes_per_elem = std::max(args.num_bits / 8u, 1u);
     const u32 equiv_groups = u32((args.byte_size + 128u * bytes_per_elem - 1u) / (128u * bytes_per_elem));
-    thread_local boost::container::static_vector<VideoCore::ImageInfo, 8> clear_templates;
+    using ClearTemplateVec = boost::container::static_vector<VideoCore::ImageInfo, 8>;
+    thread_local std::unique_ptr<ClearTemplateVec> clear_templates_ptr;
+    if (!clear_templates_ptr) [[unlikely]] {
+        clear_templates_ptr = std::make_unique<ClearTemplateVec>();
+    }
+    auto& clear_templates = *clear_templates_ptr;
 
     s32 slice_layer = -1;
     auto image_id = texture_cache.FindImageFromRange(args.dst_va, args.byte_size, false, MaxClearTail);

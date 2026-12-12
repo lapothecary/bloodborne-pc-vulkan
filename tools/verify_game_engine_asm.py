@@ -13,13 +13,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-ROOT = Path("/home/kekw3/Documents/BloodBorne/bb_vulkan")
+ROOT = Path(__file__).resolve().parent.parent
 BOOT_BIN = ROOT / "out/boot.bin"
 BOOT_BIAS = 0x741668
 ENGINE_DIR = ROOT / "gpu/game_engine"
 REGISTRY_CPP = ENGINE_DIR / "game_engine_registry.cpp"
 FRAME_RATE_CPP = ROOT / "gpu/shim/bbport_frame_rate.cpp"
-LIBBBGPU = ROOT / "build_gpu/libbbgpu.so"
+LIBBBGPU = (ROOT / "build_gpu/libbbgpu.so") if (ROOT / "build_gpu/libbbgpu.so").exists() else (ROOT / "out/gpu/libbbgpu.so")
 
 # Entries that intentionally mirror a bbport_frame_rate.cpp LIVE(...) redirect in C++20.
 FRAME_RATE_OVERLAP_ALLOWLIST = {

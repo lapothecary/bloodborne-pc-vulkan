@@ -1519,7 +1519,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             NoteLayerMiss(device_addr, size, is_written);
         }
     }
-    thread_local std::array<InPlaceMemo, 256> in_place_reads{};
+    thread_local std::unique_ptr<std::array<InPlaceMemo, 256>> in_place_reads_ptr;
+    if (!in_place_reads_ptr) [[unlikely]] {
+        in_place_reads_ptr = std::make_unique<std::array<InPlaceMemo, 256>>();
+    }
+    auto& in_place_reads = *in_place_reads_ptr;
     const u64 memo_first = device_addr >> block_shift;
     const u64 memo_last = (device_addr + size - 1) >> block_shift;
     auto& read_memo = in_place_reads[memo_first & (in_place_reads.size() - 1)];
@@ -2217,7 +2221,11 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
     // bbport: the blocks were all resident the last time and nothing changed since: no interval
     // lookup (it ran for every buffer binding).
-    thread_local std::array<ResidencyMemo, 256> resident_memo{};
+    thread_local std::unique_ptr<std::array<ResidencyMemo, 256>> resident_memo_ptr;
+    if (!resident_memo_ptr) [[unlikely]] {
+        resident_memo_ptr = std::make_unique<std::array<ResidencyMemo, 256>>();
+    }
+    auto& resident_memo = *resident_memo_ptr;
     auto& memo = resident_memo[first_block & (resident_memo.size() - 1)];
     if (memo.first == first_block && memo.last == last_block &&
         memo.generation == ResidencyGeneration()) {
@@ -2592,7 +2600,11 @@ void BufferCache::NoteUse(VAddr address, u64 size) {
         u64 size = 0;
         u32 second = ~0u;
     };
-    thread_local std::array<Noted, 256> noted{};
+    thread_local std::unique_ptr<std::array<Noted, 256>> noted_ptr;
+    if (!noted_ptr) [[unlikely]] {
+        noted_ptr = std::make_unique<std::array<Noted, 256>>();
+    }
+    auto& noted = *noted_ptr;
     auto& memo = noted[((address >> 12) ^ (size * 0x9E3779B97F4A7C15ull >> 40)) & 255];
     if (memo.address == address && memo.size == size && memo.second == now) {
         return;
@@ -4122,7 +4134,11 @@ bool BufferCache::IsInPlace(VAddr addr, u64 size) const {
     }
     const u64 first = addr >> block_shift, last = (addr + size - 1) >> block_shift;
     // bbport: asked for every binding; the answer holds while the residency is unchanged.
-    thread_local std::array<ResidencyMemo, 256> in_place_memo{};
+    thread_local std::unique_ptr<std::array<ResidencyMemo, 256>> in_place_memo_ptr;
+    if (!in_place_memo_ptr) [[unlikely]] {
+        in_place_memo_ptr = std::make_unique<std::array<ResidencyMemo, 256>>();
+    }
+    auto& in_place_memo = *in_place_memo_ptr;
     auto& memo = in_place_memo[first & (in_place_memo.size() - 1)];
     const u64 generation = ResidencyGeneration();
     if (memo.first != first || memo.last != last || memo.generation != generation) {

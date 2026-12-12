@@ -5,12 +5,14 @@
 #include "cp/cp_diagnostics.h"
 
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -139,7 +141,7 @@ struct Frame {
 std::uint32_t trace_index = ~0u;
 std::atomic<int> trace_left{0};
 constexpr int MaxDepth = 64;
-thread_local Frame frames[MaxDepth];
+thread_local std::unique_ptr<std::array<Frame, MaxDepth>> frames_ptr;
 thread_local int depth = 0;
 
 std::atomic<u64> anomalies{0};
@@ -321,7 +323,10 @@ extern "C" void PS4_SYSV_ABI BbGnmEnter(std::uint32_t index, u64 cb, u64* slot) 
         overflow.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    Frame& f = frames[depth++];
+    if (!frames_ptr) [[unlikely]] {
+        frames_ptr = std::make_unique<std::array<Frame, MaxDepth>>();
+    }
+    Frame& f = (*frames_ptr)[depth++];
     // A traced function that is not a command buffer method: no write pointer to note.
     f = {index, cb, Table[index].cb_method ? *reinterpret_cast<const u64*>(cb + 0x10) : 0, *slot, {}};
     if (index == trace_index) {
@@ -333,7 +338,7 @@ extern "C" void PS4_SYSV_ABI BbGnmEnter(std::uint32_t index, u64 cb, u64* slot) 
 }
 
 extern "C" u64 PS4_SYSV_ABI BbGnmLeave() {
-    const Frame f = frames[--depth];
+    const Frame f = (*frames_ptr)[--depth];
     const bool cb_method = Table[f.index].cb_method;
     if (f.index == trace_index && trace_left.fetch_sub(1, std::memory_order_relaxed) > 0) {
         const u64 after = cb_method ? *reinterpret_cast<const u64*>(f.cb + 0x10) : f.before;

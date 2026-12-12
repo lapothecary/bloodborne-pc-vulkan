@@ -381,7 +381,12 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
         return RejectClear(4, cs.dim_x, target.base_address, target.GetSize());
     }
     constexpr u64 MaxClearTail = 512_KB;
-    thread_local boost::container::static_vector<VideoCore::ImageInfo, 8> clear_templates;
+    using ClearTemplateVec = boost::container::static_vector<VideoCore::ImageInfo, 8>;
+    thread_local std::unique_ptr<ClearTemplateVec> clear_templates_ptr;
+    if (!clear_templates_ptr) [[unlikely]] {
+        clear_templates_ptr = std::make_unique<ClearTemplateVec>();
+    }
+    auto& clear_templates = *clear_templates_ptr;
     s32 slice_layer = -1;
     auto image_id = texture_cache.FindImageFromRange(target.base_address, target.GetSize(),
                                                      false, MaxClearTail);

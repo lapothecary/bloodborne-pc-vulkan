@@ -255,7 +255,11 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
             u32 frame = 0;
             bool written = false;
         };
-        thread_local std::array<TriedMemo, 256> tried{};
+        thread_local std::unique_ptr<std::array<TriedMemo, 256>> tried_ptr;
+        if (!tried_ptr) [[unlikely]] {
+            tried_ptr = std::make_unique<std::array<TriedMemo, 256>>();
+        }
+        auto& tried = *tried_ptr;
         auto& t = tried[(first ^ (end << 7)) & (tried.size() - 1)];
         const u32 frame = static_cast<u32>(BbStats::frame_number.load(std::memory_order_relaxed));
         const bool skip = t.first == first && t.end == end && t.generation == layer_generation &&

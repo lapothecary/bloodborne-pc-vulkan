@@ -6,6 +6,15 @@ int32_t *runtime_errno(void) { return &guest_errno; }
 int32_t runtime_guest_errno(int e) { return e; }
 /* Reads into guest memory tell the GPU side (runtime_memory.c); nothing to tell here. */
 void runtime_memory_note_write(uintptr_t address, uint64_t size) { (void)address; (void)size; }
+void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) { (void)address; (void)size; }
+void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) { (void)address; (void)size; }
+void runtime_remote_configure(const char *app0) { (void)app0; }
+int runtime_remote_fetch(const char *host) { (void)host; return 0; }
+int runtime_remote_size(const char *host, int64_t *size) { (void)host; (void)size; return 0; }
+const BbCoopApi *runtime_coop_api(void) { return NULL; }
+int runtime_patch_optionsetting_gfx(const uint8_t *src, size_t size, uint8_t **out_buf, size_t *out_size) {
+    (void)src; (void)size; (void)out_buf; (void)out_size; return 0;
+}
 uintptr_t runtime_lookup(const RuntimeExport *table,size_t n,const char *name) {
     for (size_t i=0;i<n;++i) if (!strcmp(table[i].name,name)) return (uintptr_t)table[i].function;
     return 0;

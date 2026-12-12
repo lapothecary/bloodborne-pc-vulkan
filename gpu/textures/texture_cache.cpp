@@ -869,7 +869,11 @@ vk::Sampler TextureCache::GetSampler(const Gcn::Sampler& raw_sampler,
         vk::Sampler handle{};
     };
     static constexpr size_t kMemoSize = 256;
-    thread_local std::array<SamplerMemo, kMemoSize> tls_memo{};
+    thread_local std::unique_ptr<std::array<SamplerMemo, kMemoSize>> tls_memo_ptr;
+    if (!tls_memo_ptr) [[unlikely]] {
+        tls_memo_ptr = std::make_unique<std::array<SamplerMemo, kMemoSize>>();
+    }
+    auto& tls_memo = *tls_memo_ptr;
     const u32 depth_flag = u32(is_depth);
     const u32 bias_bits = std::bit_cast<u32>(extra_lod_bias);
     u64 raw[2];
