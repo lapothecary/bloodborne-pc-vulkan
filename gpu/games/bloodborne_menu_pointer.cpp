@@ -888,7 +888,7 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
         }
     }
 
-    if (!pointer_in.load(std::memory_order_relaxed)) {
+    if (!pointer_in.load(std::memory_order_relaxed) || !bbgpu_menu_cursor_active()) {
         return;
     }
     const float x = pointer_x.load(std::memory_order_relaxed);
@@ -1108,12 +1108,8 @@ bool LocalBoundsAndMatrix(Addr object, float local_px[4], float m[8]) {
 ///  - `slider.gfx` (single slider): `Bar` local X `[0, 499.1]`, thumb center `[39.0, 462.1]`.
 ///  - `colorselect.gfx` (`SliderR/G/B`): masked fill shifts `local_x1 < 0`; visible track `[0, 255.0]`.
 ///  - `optionsetting.gfx` (`Widgets/Slider`): masked fill shifts `local_x1 < 0`; visible track `[0, 305.0]`.
-bool ComputeSliderGeometry(const std::uint8_t* slider, SliderGeometry& g) {
-    const Addr base = reinterpret_cast<Addr>(slider);
-    const Addr root_obj = Value::DisplayObjectAt(base + CompRootValue);
-    const Addr bar_obj = Value::DisplayObjectAt(base + SliderBarValue);
-    const Addr left_obj = Value::DisplayObjectAt(base + SliderLeftArrowValue);
-    const Addr right_obj = Value::DisplayObjectAt(base + SliderRightArrowValue);
+bool ComputeSliderGeometryFromObjects(Addr root_obj, Addr bar_obj, Addr left_obj, Addr right_obj,
+                                      SliderGeometry& g) {
     const bool visible = (bar_obj && Shown(bar_obj)) || (root_obj && Shown(root_obj));
     if (!visible) {
         return false;
@@ -1225,6 +1221,15 @@ bool ComputeSliderGeometry(const std::uint8_t* slider, SliderGeometry& g) {
     const float x2 = has_ra ? std::max(g.grab_x2, ra.x2) : g.grab_x2;
     g.hit_rect = {x1 - 14.0f, row_y1, x2 + 14.0f, row_y2};
     return true;
+}
+
+bool ComputeSliderGeometry(const std::uint8_t* slider, SliderGeometry& g) {
+    const Addr base = reinterpret_cast<Addr>(slider);
+    return ComputeSliderGeometryFromObjects(
+        Value::DisplayObjectAt(base + CompRootValue),
+        Value::DisplayObjectAt(base + SliderBarValue),
+        Value::DisplayObjectAt(base + SliderLeftArrowValue),
+        Value::DisplayObjectAt(base + SliderRightArrowValue), g);
 }
 
 /// Calls Bloodborne's native `SliderComponent::SetValue` (`0x1adcaa0`): clamps, updates `Text_0`
@@ -1389,7 +1394,7 @@ void PS4_SYSV_ABI OnComponentSelectorUpdate(std::uint64_t,
         }
     }
 
-    if (!pointer_in.load(std::memory_order_relaxed)) {
+    if (!pointer_in.load(std::memory_order_relaxed) || !bbgpu_menu_cursor_active()) {
         return;
     }
     const float x = pointer_x.load(std::memory_order_relaxed);
@@ -1513,7 +1518,7 @@ void PS4_SYSV_ABI OnSliderUpdate(std::uint64_t, const Core::GuestRegisterSnapsho
             slider_arrow_dir.store(0, std::memory_order_relaxed);
         }
     }
-    if (!pointer_in.load(std::memory_order_relaxed)) {
+    if (!pointer_in.load(std::memory_order_relaxed) || !bbgpu_menu_cursor_active()) {
         return;
     }
 
@@ -1652,6 +1657,10 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
     switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION:
         if (!bbgpu_mouse_captured()) {
+            if (!bbgpu_menu_cursor_active()) {
+                pointer_in.store(false, std::memory_order_relaxed);
+                return 0;
+            }
             const float prev_x = pointer_x.load(std::memory_order_relaxed);
             const float prev_y = pointer_y.load(std::memory_order_relaxed);
             const bool had_ptr = pointer_in.load(std::memory_order_relaxed);
@@ -1687,7 +1696,8 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
         }
         return 1;
     }
-    const bool ours = !bbgpu_mouse_captured() && !BbOverlay::InputSuppressed() &&
+    const bool ours = !bbgpu_mouse_captured() && bbgpu_menu_cursor_active() != 0 &&
+                      !BbOverlay::InputSuppressed() &&
                       !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() && InMenu();
     if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
         bool consumed_preview = false;
@@ -1842,7 +1852,6 @@ void OnPad(std::uint32_t* buttons, std::uint8_t* sticks) {
     if (!BbPortraitRemaster::IsChrMakePreviewActive()) {
         preview_drag_active.store(false, std::memory_order_relaxed);
         preview_drag_dist.store(0.0f, std::memory_order_relaxed);
-        ClearSliderDrag();
         BbPortraitRemaster::ClearChrMakeMouseInput();
     }
     constexpr std::int64_t PressMs = 45, GapMs = 35, RepeatDelayMs = 400, RepeatMs = 120;
@@ -1928,7 +1937,7 @@ float PointerY() {
 }
 
 bool PointerActive() {
-    return pointer_in.load(std::memory_order_relaxed);
+    return pointer_in.load(std::memory_order_relaxed) && bbgpu_menu_cursor_active() != 0;
 }
 
 bool LeftMouseHeld() {
@@ -1972,6 +1981,123 @@ bool MoveListCursor(void* list_component, int target_index) {
     last_updated_list.store(comp, std::memory_order_relaxed);
     last_post_hover_cursor.store(list.CursorIndex(), std::memory_order_relaxed);
     return ok;
+}
+
+int StepCustomOptionSlider(void* slider_key, const void* root_mc, const void* bar_mc,
+                           const void* left_mc, const void* right_mc, int cur_val, int min_val,
+                           int max_val, bool is_focused) {
+    if (!slider_key || !At(0) || max_val <= min_val) {
+        return -1;
+    }
+    auto* key = static_cast<std::uint8_t*>(slider_key);
+    const bool dragging_me = (slider_drag_comp.load(std::memory_order_relaxed) == key);
+    const bool arrow_me = (slider_arrow_comp.load(std::memory_order_relaxed) == key);
+    if (!is_focused && !dragging_me && !arrow_me) {
+        return -1;
+    }
+    if (BbOverlay::CapturesInput() || BbGameMenu::CapturesInput() ||
+        BbGameMenu::InCaptureCooldown()) {
+        if (dragging_me) {
+            ClearSliderDrag();
+        }
+        return -1;
+    }
+    if (!left_held.load(std::memory_order_relaxed)) {
+        if (dragging_me) {
+            ClearSliderDrag();
+        }
+        if (arrow_me) {
+            slider_arrow_comp.store(nullptr, std::memory_order_relaxed);
+            slider_arrow_dir.store(0, std::memory_order_relaxed);
+        }
+    }
+    if (!pointer_in.load(std::memory_order_relaxed) || !bbgpu_menu_cursor_active()) {
+        return -1;
+    }
+
+    SliderGeometry g{};
+    if (!ComputeSliderGeometryFromObjects(
+            Value::DisplayObjectAt(reinterpret_cast<Addr>(root_mc)),
+            Value::DisplayObjectAt(reinterpret_cast<Addr>(bar_mc)),
+            Value::DisplayObjectAt(reinterpret_cast<Addr>(left_mc)),
+            Value::DisplayObjectAt(reinterpret_cast<Addr>(right_mc)), g)) {
+        return -1;
+    }
+
+    const float x = pointer_x.load(std::memory_order_relaxed);
+    const float y = pointer_y.load(std::memory_order_relaxed);
+    const std::int64_t now = NowMs();
+    const bool over_slider = x >= g.hit_rect.x1 && x <= g.hit_rect.x2 && y >= g.hit_rect.y1 &&
+                             y <= g.hit_rect.y2;
+    if (over_slider) {
+        last_item_hover_ms.store(now, std::memory_order_relaxed);
+    }
+
+    auto value_from_x = [&](float px, float x1, float x2) {
+        const float span = std::max(x2 - x1, 1.0f);
+        const float t = std::clamp((px - x1) / span, 0.0f, 1.0f);
+        return std::clamp(min_val + static_cast<int>(std::lround(t * float(max_val - min_val))),
+                          min_val, max_val);
+    };
+
+    // Active sticky drag: track mouse X 1:1 even if the cursor drifts vertically or past 0%/100%.
+    if (slider_drag_comp.load(std::memory_order_relaxed) == key &&
+        left_held.load(std::memory_order_relaxed)) {
+        click.store(false, std::memory_order_relaxed);
+        slider_drag_seen_ms.store(now, std::memory_order_relaxed);
+        slider_drag_x1 = g.track_x1;
+        slider_drag_x2 = g.track_x2;
+        last_item_hover_ms.store(now, std::memory_order_relaxed);
+        return value_from_x(x, slider_drag_x1, slider_drag_x2);
+    }
+
+    // Active arrow hold-repeat: holding LMB on `<` or `>` steps smoothly.
+    if (slider_arrow_comp.load(std::memory_order_relaxed) == key &&
+        slider_arrow_dir.load(std::memory_order_relaxed) != 0 &&
+        left_held.load(std::memory_order_relaxed)) {
+        if (now >= slider_arrow_next_ms.load(std::memory_order_relaxed)) {
+            slider_arrow_next_ms.store(now + 50, std::memory_order_relaxed);
+            return std::clamp(cur_val + slider_arrow_dir.load(std::memory_order_relaxed), min_val,
+                              max_val);
+        }
+        return -1;
+    }
+
+    const bool clicked = TakeClick();
+    if (!clicked || !over_slider) {
+        return -1;
+    }
+
+    const bool on_left = g.has_left_arrow && x >= g.left_arrow.x1 - 12.0f &&
+                         x <= g.left_arrow.x2 + 2.0f && y >= g.left_arrow.y1 - 8.0f &&
+                         y <= g.left_arrow.y2 + 8.0f;
+    const bool on_right = g.has_right_arrow && x >= g.right_arrow.x1 - 2.0f &&
+                          x <= g.right_arrow.x2 + 12.0f && y >= g.right_arrow.y1 - 8.0f &&
+                          y <= g.right_arrow.y2 + 8.0f;
+    if (on_left || on_right) {
+        if (!click.exchange(false, std::memory_order_relaxed)) {
+            return -1;
+        }
+        nav_hover_locked.store(false, std::memory_order_relaxed);
+        const int dir = on_left ? -1 : 1;
+        slider_arrow_comp.store(key, std::memory_order_relaxed);
+        slider_arrow_dir.store(dir, std::memory_order_relaxed);
+        slider_arrow_next_ms.store(now + 320, std::memory_order_relaxed);
+        return std::clamp(cur_val + dir, min_val, max_val);
+    }
+
+    if (x >= g.grab_x1 - 4.0f && x <= g.grab_x2 + 4.0f) {
+        if (!click.exchange(false, std::memory_order_relaxed)) {
+            return -1;
+        }
+        nav_hover_locked.store(false, std::memory_order_relaxed);
+        slider_drag_x1 = g.track_x1;
+        slider_drag_x2 = g.track_x2;
+        slider_drag_comp.store(key, std::memory_order_relaxed);
+        slider_drag_seen_ms.store(now, std::memory_order_relaxed);
+        return value_from_x(x, slider_drag_x1, slider_drag_x2);
+    }
+    return -1;
 }
 
 } // namespace BbMenuPointer

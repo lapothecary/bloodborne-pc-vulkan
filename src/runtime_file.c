@@ -686,7 +686,7 @@ static int menu_layout_file(const char *guest,int host) {
     if (is_option) {
         static int told_opt;
         if (!__atomic_exchange_n(&told_opt,1,__ATOMIC_RELAXED))
-            printf("Runtime: %s: expanded System (7 rows) & Controls/Display/Effects (11 rows + gothic ScrollBarV) to [32..1048]\n",guest);
+            printf("Runtime: %s: expanded System (9 rows) & Controls/KeyBindings/Display/Effects (11 rows + gothic ScrollBarV) to [32..1048]\n",guest);
     } else {
         static int told_title;
         if (!__atomic_exchange_n(&told_title,1,__ATOMIC_RELAXED))

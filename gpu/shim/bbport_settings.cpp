@@ -389,8 +389,9 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.native_postfx = i != 0;
         v.native_postfx_tuning_chosen = true;
     } else if (key == "native_postfx_tuning") {
-        float bi = 1.00f, bt = 1.00f, mb = 1.00f, df = 1.00f;
-        if (std::sscanf(value.c_str(), "%f,%f,%f,%f", &bi, &bt, &mb, &df) == 4) {
+        float bi = 1.00f, bt = 1.00f, mb = 1.00f, df = 1.00f, dd = 1.00f;
+        const int parsed = std::sscanf(value.c_str(), "%f,%f,%f,%f,%f", &bi, &bt, &mb, &df, &dd);
+        if (parsed >= 4) {
             // Migrate legacy pre-tonemap v1.2.5 default pair (0.250, 2.50) to exact 1.00x parity.
             if (std::abs(bi - 0.25f) < 0.005f && std::abs(bt - 2.50f) < 0.02f) {
                 bi = 1.00f;
@@ -399,9 +400,13 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             v.native_bloom_intensity = Clamp(bi, 0.0f, 2.00f);
             v.native_bloom_threshold = Clamp(bt, 0.25f, 4.00f);
             v.native_mb_obj_boost = Clamp(mb, 0.25f, 4.00f);
-            v.native_dof_strength = Clamp(df, 0.25f, 3.00f);
+            v.native_dof_strength = Clamp(df, 0.00f, 3.00f);
+            v.native_dof_distance = (parsed >= 5) ? Clamp(dd, 0.25f, 3.00f) : 1.00f;
             v.native_postfx_tuning_chosen = true;
         }
+    } else if (key == "native_dof_mode") {
+        v.native_dof_mode = std::clamp(i, 0, 1);
+        v.native_postfx_tuning_chosen = true;
     } else if (key == "native_mb_debug_vis") {
         v.native_mb_debug_vis = i != 0;
         v.native_postfx_tuning_chosen = true;
@@ -690,6 +695,14 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         } else {
             v.control_type = ControlAuto;
         }
+    } else if (key == "menu_mouse_cursor") {
+        if (value == "on" || value == "true" || value == "1") {
+            v.menu_mouse_cursor = MenuCursorOn;
+        } else if (value == "off" || value == "false" || value == "0" || value == "2") {
+            v.menu_mouse_cursor = MenuCursorOff;
+        } else {
+            v.menu_mouse_cursor = MenuCursorAuto;
+        }
     } else if (key == "game_voice_language") {
         v.game_voice_language = ParseGameLanguageCode(value, GameVoiceLanguageCount);
         v.native_chosen_mask.fetch_or(Values::NativeGameVoiceLanguage, std::memory_order_relaxed);
@@ -955,6 +968,11 @@ const char* ControlTypeName(int mode) {
 const char* ButtonPromptsName(int mode) {
     static constexpr const char* names[ControlTypeCount] = {"auto", "keyboard", "playstation", "xbox"};
     return names[std::clamp(mode, 0, ControlTypeCount - 1)];
+}
+
+const char* MenuMouseCursorName(int mode) {
+    static constexpr const char* names[MenuCursorCount] = {"auto", "on", "off"};
+    return names[std::clamp(mode, 0, MenuCursorCount - 1)];
 }
 
 std::string GetNetworkPassword() {
@@ -1632,17 +1650,22 @@ void Save() {
                                fixed(v.xpbd_damping.load(), 3));
     }
     if (v.native_postfx_tuning_chosen.load() || !v.native_postfx.load() ||
-        v.native_mb_debug_vis.load()) {
+        v.native_mb_debug_vis.load() || v.native_dof_mode.load() != 0) {
         put("native_postfx", flag(v.native_postfx.load()));
         put("native_postfx_tuning",
             fixed(v.native_bloom_intensity.load(), 3) + "," +
                 fixed(v.native_bloom_threshold.load(), 2) + "," +
                 fixed(v.native_mb_obj_boost.load(), 2) + "," +
-                fixed(v.native_dof_strength.load(), 2));
+                fixed(v.native_dof_strength.load(), 2) + "," +
+                fixed(v.native_dof_distance.load(), 2));
+        if (v.native_dof_mode.load() != 0) {
+            put("native_dof_mode", std::to_string(std::clamp(v.native_dof_mode.load(), 0, 1)));
+        }
         put("native_mb_debug_vis", flag(v.native_mb_debug_vis.load()));
     }
     put("control_type", ControlTypeName(v.control_type.load()));
     put("button_prompts", ButtonPromptsName(v.control_type.load()));
+    put("menu_mouse_cursor", MenuMouseCursorName(v.menu_mouse_cursor.load()));
     put("compass", flag(v.compass.load()));
     put("compass_position", CompassPositionNames[std::clamp(v.compass_position.load(), 0, CompassPositionCount - 1)]);
     put("bloodstains", flag(v.bloodstains.load()));

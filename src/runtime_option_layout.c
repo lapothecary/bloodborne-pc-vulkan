@@ -1,12 +1,12 @@
 /* Full-height 1920x1080 layout builder and gothic ScrollBarV styler for `/menu/optionsetting.gfx`.
  *
- * Expands both the root `System` menu (`OptionSetting_Top_74`, 7 items -> 7 slots, zero scrolling)
+ * Expands both the root `System` menu (`OptionSetting_Top_74`, up to 9 items -> 9 slots, zero scrolling)
  * and the custom PC option pages (`_Option_ItemList_71` / `ControllSetting`, used by `Controls`,
- * `Display`, and `Effects`, 6 -> 11 OptionRow slots + `Item_11_0` Defaults) to a unified
+ * `Key Bindings`, `Display`, and `Effects`, 6 -> 11 OptionRow slots + `Item_11_0` Defaults) to a unified
  * `[32 .. 1048]` vertical envelope on the 1920x1080 Scaleform stage so top/bottom ornate crowns
- * never jump between `System` and submenus, `Display` (11) & `Effects` (11) fit on a single screen
- * without scrolling, and `Controls` (35) gets 11 visible rows + a full-height gothic bronze/gold
- * scrollbar crowned with FromSoftware's 30-frame pulsing golden arrows (`Sprite 64`). */
+ * never jump between `System` and submenus, `Controls` (11), `Display` (11) & `Effects` (11) fit on a
+ * single screen without scrolling, and `Key Bindings` (17/30) gets 11 visible rows + a full-height
+ * gothic bronze/gold scrollbar crowned with FromSoftware's 30-frame pulsing golden arrows (`Sprite 64`). */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -490,22 +490,23 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
         cur=nxt; cur_sz=nxt_sz;
     }
 
-    /* 2. Rebuild `top_frame` (145): standard compact envelope stage_y = [151.70 .. 893.65]
-     *    matching Environment / Brightness / Network (frame145_y = stage_y + 105.55). */
+    /* 2. Rebuild `top_frame` (145): expanded envelope stage_y = [151.70 .. 953.65]
+     *    accommodating up to 9 root System rows (Controls, Key Bindings, Environment, Display,
+     *    Effects, Team, Map, Network, Exit Game) cleanly without scrolling. */
     {
         ByteBuf ft={0};
         uint8_t m11[11], m5[5];
         static const uint8_t cx_334[6]={0x69,0x00,0x40,0x10,0x03,0x34};
         static const uint8_t cx_198[6]={0x69,0x00,0x40,0x10,0x01,0x98};
-        pack_mat_st11(m11,65536,85197,-1260,6431);         /* sy=1.30, stage_y=216.0 */
+        pack_mat_st11(m11,65536,93061,-1260,6431);         /* sy=1.42, stage_y=216.0 */
         emit_place(&ft,1,tf_smoke,m11,11,cx_334,6,NULL,0,0);
         pack_mat_t16(m5,248,5145);                         /* top crown: stage_y=151.70 */
         emit_place(&ft,11,tf_crown,m5,5,NULL,0,NULL,8,0);
-        pack_mat_st11(m11,65536,-65536,248,19984);         /* bot crown: stage_y=893.65 */
+        pack_mat_st11(m11,65536,-65536,248,21184);         /* bot crown: stage_y=953.65 */
         emit_place(&ft,17,tf_crown,m11,11,NULL,0,NULL,8,0);
         pack_mat_t16(m5,-2449,6805);                       /* top rule: stage_y=234.70 */
         emit_place(&ft,23,tf_rule,m5,5,cx_198,6,NULL,8,0);
-        pack_mat_t16(m5,-2449,17179);                      /* bot rule: stage_y=753.40 */
+        pack_mat_t16(m5,-2449,18379);                      /* bot rule: stage_y=813.40 */
         emit_place(&ft,27,tf_rule,m5,5,cx_198,6,NULL,8,0);
         emit_show_frame(&ft);
         emit_end_tag(&ft);
@@ -595,21 +596,22 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
         cur=nxt; cur_sz=nxt_sz;
     }
 
-    /* 5. Rebuild `top_sp` (150, `System` root menu): 7 tight native rows (`68.5 px` step vs vanilla `67.65 px`)
-     *    inside the compact [151.70 .. 893.65] frame, zero scrollbar! */
+    /* 5. Rebuild `top_sp` (150, `System` root menu): 9 native rows (`60.0 px` step)
+     *    inside the [151.70 .. 953.65] frame, zero scrollbar even with Key Bindings + Co-op! */
     {
-        static const char *const kTopNames[7]={
-            "Item_0_0","Item_1_0","Item_2_0","Item_3_0","Item_4_0","Item_5_0","Item_6_0"
+        static const char *const kTopNames[9]={
+            "Item_0_0","Item_1_0","Item_2_0","Item_3_0","Item_4_0",
+            "Item_5_0","Item_6_0","Item_7_0","Item_8_0"
         };
-        AnimChild kids[10];
+        AnimChild kids[12];
         size_t nk=0;
         kids[nk++]=(AnimChild){3,  top_frame, 0,0,0, 506,  -8200, NULL,        0};
-        for (int k=0;k<7;++k) {
+        for (int k=0;k<9;++k) {
             const unsigned d=(unsigned)(31+k*4);
-            const int ty=-1689 + k*1370; /* stage_y = 220.0 + k * 68.50 (Text_0 at +50.7) */
+            const int ty=-1769 + k*1200; /* stage_y = 216.0 + k * 60.0 (Text_0 at +50.7) */
             kids[nk++]=(AnimChild){d, top_row, 0,0,0, 1481, ty, kTopNames[k], 0};
         }
-        kids[nk++]=(AnimChild){66, statusbar, 0,0,0, 5716,  4706, "StatusBar", 0};
+        kids[nk++]=(AnimChild){66, statusbar, 0,0,0, 5716,  5906, "StatusBar", 0};
         kids[nk++]=(AnimChild){69, top_title, 0,0,0, 927,  -2015, NULL,        8};
 
         ByteBuf sp={0};

@@ -19,11 +19,26 @@
 #include "bbport_toggles.h"
 
 
+extern "C" int runtime_pad_prompt_device(void);
+
 namespace {
 std::array<std::atomic<BbGpuEventFilter>, 4> event_filters{};
 std::atomic<Frontend::WindowSDL*> g_active_window{nullptr};
+std::atomic<bool> g_menu_cursor_active{false};
 std::mutex g_queued_ime_mutex;
 std::string g_queued_ime_text;
+
+bool IsGamepadInputActive() {
+    const int ctrl = BbSettings::Get().control_type.load(std::memory_order_relaxed);
+    if (BbSettings::IsGamepadControlType(ctrl)) {
+        return true;
+    }
+    if (ctrl == BbSettings::ControlAuto) {
+        const int dev = runtime_pad_prompt_device();
+        return dev == 0 || dev == 1;
+    }
+    return false;
+}
 
 bool FilteredByModule(const SDL_Event* event, SDL_Window* window) {
     for (const auto& slot : event_filters) {
@@ -35,6 +50,10 @@ bool FilteredByModule(const SDL_Event* event, SDL_Window* window) {
     return false;
 }
 } // namespace
+
+extern "C" int bbgpu_menu_cursor_active(void) {
+    return g_menu_cursor_active.load(std::memory_order_relaxed) ? 1 : 0;
+}
 
 extern "C" void bbgpu_add_event_filter(BbGpuEventFilter filter) {
     for (auto& slot : event_filters) {
@@ -451,11 +470,50 @@ bool WindowSDL::PollEvents() {
                 refreshed_pointer = true;
             }
         }
-        if (event.type == SDL_EVENT_MOUSE_MOTION ||
-            event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
-            event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
-            event.type == SDL_EVENT_MOUSE_WHEEL) {
-            last_mouse_motion_ms = SDL_GetTicks();
+        const int cursor_mode =
+            std::clamp(BbSettings::Get().menu_mouse_cursor.load(std::memory_order_relaxed),
+                       0, BbSettings::MenuCursorCount - 1);
+        const bool overlay_or_text_now = BbOverlay::CapturesInput() || text_active;
+        const bool captured_now = mouse_captured.load(std::memory_order_relaxed);
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+            (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
+             std::abs(int(event.gaxis.value)) > 8000)) {
+            auto_cursor_awake = false;
+            auto_wake_accum = 0.0f;
+        } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
+            if (!captured_now && !overlay_or_text_now) {
+                if (cursor_mode == BbSettings::MenuCursorAuto && !auto_cursor_awake) {
+                    auto_wake_accum += std::hypot(event.motion.xrel, event.motion.yrel);
+                    if (auto_wake_accum >= 5.0f) {
+                        auto_cursor_awake = true;
+                        auto_wake_accum = 0.0f;
+                        last_mouse_motion_ms = SDL_GetTicks();
+                    }
+                } else if (cursor_mode != BbSettings::MenuCursorOff) {
+                    last_mouse_motion_ms = SDL_GetTicks();
+                }
+            } else {
+                last_mouse_motion_ms = SDL_GetTicks();
+            }
+        } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                   event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+                   event.type == SDL_EVENT_MOUSE_WHEEL) {
+            if (!captured_now && !overlay_or_text_now &&
+                cursor_mode == BbSettings::MenuCursorAuto) {
+                auto_cursor_awake = true;
+                auto_wake_accum = 0.0f;
+            }
+            if (cursor_mode != BbSettings::MenuCursorOff || overlay_or_text_now) {
+                last_mouse_motion_ms = SDL_GetTicks();
+            }
+        }
+        if (pointer && !overlay_or_text_now && !captured_now) {
+            const bool active_now =
+                cursor_mode == BbSettings::MenuCursorOn ||
+                (cursor_mode == BbSettings::MenuCursorAuto && auto_cursor_awake);
+            g_menu_cursor_active.store(active_now, std::memory_order_relaxed);
+        } else {
+            g_menu_cursor_active.store(false, std::memory_order_relaxed);
         }
         if (FilteredByModule(&event, window)) {
             continue;
@@ -696,14 +754,43 @@ bool WindowSDL::PollEvents() {
     }
     // The game's pointer menus: the mouse goes, and comes back when they close (after LMB/RMB
     // from the closing click is released so the click tail never fires R1/L1 in-world).
+    const int cursor_mode =
+        std::clamp(BbSettings::Get().menu_mouse_cursor.load(std::memory_order_relaxed),
+                   0, BbSettings::MenuCursorCount - 1);
+    const bool entering_pointer = pointer && !pointer_shown;
+    const bool leaving_text = was_text_active && !text_active;
+    was_text_active = text_active;
+    if (entering_pointer || (leaving_text && pointer)) {
+        if (cursor_mode == BbSettings::MenuCursorOff ||
+            (cursor_mode == BbSettings::MenuCursorAuto && IsGamepadInputActive())) {
+            auto_cursor_awake = false;
+            auto_wake_accum = 0.0f;
+        } else {
+            auto_cursor_awake = true;
+            auto_wake_accum = 0.0f;
+        }
+    }
+    if (!captures && released_for_overlay && pointer &&
+        (cursor_mode == BbSettings::MenuCursorOff ||
+         (cursor_mode == BbSettings::MenuCursorAuto && IsGamepadInputActive()))) {
+        auto_cursor_awake = false;
+        auto_wake_accum = 0.0f;
+    }
     if (pointer && mouse_captured.load(std::memory_order_relaxed)) {
         CaptureMouse(false);
         released_for_pointer = true;
-        // Always the same place: the window's middle (not wherever the camera mouse was left).
-        int ww = 0, wh = 0;
-        SDL_GetWindowSize(window, &ww, &wh);
-        SDL_WarpMouseInWindow(window, float(ww) * 0.5f, float(wh) * 0.5f);
-        last_mouse_motion_ms = SDL_GetTicks();
+        const bool show_on_enter =
+            cursor_mode == BbSettings::MenuCursorOn ||
+            (cursor_mode == BbSettings::MenuCursorAuto && auto_cursor_awake);
+        if (show_on_enter) {
+            // Always center using the actual current window dimensions (never a stale cached size).
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(window, &ww, &wh);
+            if (ww > 0 && wh > 0) {
+                SDL_WarpMouseInWindow(window, float(ww) * 0.5f, float(wh) * 0.5f);
+            }
+            last_mouse_motion_ms = SDL_GetTicks();
+        }
     } else if (!pointer && released_for_pointer) {
         if ((SDL_GetMouseState(nullptr, nullptr) & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK)) == 0) {
             released_for_pointer = false;
@@ -789,17 +876,26 @@ void WindowSDL::ApplyWindowMode(int mode, s32 target_w, s32 target_h) {
                 BbSettings::WindowModeName(mode), int(win_w), int(win_h), w, h);
 }
 
-// Issue #3: the OS cursor over the game. Hidden in fullscreen, and in a window after 3 s without
-// moving the mouse; always shown while the settings menu or a game's pointer menu is open.
+// Issue #3 / #16: the OS cursor over the game. Always shown in the Insert overlay / text prompt;
+// inside game menus obeys `menu_mouse_cursor` (Auto: hidden on gamepad until >5 px mouse motion,
+// On: always shown, Off: always hidden); in gameplay hidden in fullscreen or after 3 s idle.
 void WindowSDL::UpdateCursor() {
     const bool fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0 ||
                             applied_window_mode == BbSettings::WindowModeBorderless;
-    // Keep the cursor visible the entire time a game menu (`pointer_shown`) or settings overlay is
-    // open (`InMenu()` immediately clears `pointer_shown` on the exact frame the menu closes).
+    const bool overlay_or_text = BbOverlay::CapturesInput() || text_active;
+    const bool captured = mouse_captured.load(std::memory_order_relaxed);
+    const int cursor_mode =
+        std::clamp(BbSettings::Get().menu_mouse_cursor.load(std::memory_order_relaxed),
+                   0, BbSettings::MenuCursorCount - 1);
+    const bool menu_cursor_vis =
+        pointer_shown && (cursor_mode == BbSettings::MenuCursorOn ||
+                          (cursor_mode == BbSettings::MenuCursorAuto && auto_cursor_awake));
+    g_menu_cursor_active.store(menu_cursor_vis && !overlay_or_text && !captured,
+                               std::memory_order_relaxed);
     const u64 idle = SDL_GetTicks() - last_mouse_motion_ms;
-    const bool hide = !BbOverlay::CapturesInput() &&
-                      (mouse_captured.load(std::memory_order_relaxed) ||
-                       (!pointer_shown && (fullscreen || idle > 3000)));
+    const bool hide = !overlay_or_text &&
+                      (captured ||
+                       (pointer_shown ? !menu_cursor_vis : (fullscreen || idle > 3000)));
     if (hide != cursor_hidden) {
         cursor_hidden = hide;
         hide ? SDL_HideCursor() : SDL_ShowCursor();

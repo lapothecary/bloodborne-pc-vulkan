@@ -3474,6 +3474,26 @@ void DrawSettingsTabBody(bool& keep_open) {
             "Клавиатура и мышь: фиксирует КиМ-подсказки и настройки клавиш. "
             "Геймпад (PlayStation / Xbox): фиксирует иконки геймпада, освобождает мышь и позволяет переназначать кнопки геймпада на лету."));
 
+        const char* menu_cursor_modes[] = {
+            BbSettings::MenuText("Auto (Hide on Gamepad)", "Авто (скрывать на геймпаде)"),
+            BbSettings::MenuText("On (Always Show)", "Вкл (всегда показывать)"),
+            BbSettings::MenuText("Off (Disable in Game Menus)", "Выкл (скрыть в меню игры)")};
+        int cursor_mode = std::clamp(s.menu_mouse_cursor.load(std::memory_order_relaxed),
+                                     0, BbSettings::MenuCursorCount - 1);
+        ImGui::SetNextItemWidth(250.0f * base_scale);
+        if (ImGui::Combo(BbSettings::MenuText("Menu mouse cursor", "Курсор мыши в меню"),
+                         &cursor_mode, menu_cursor_modes, BbSettings::MenuCursorCount)) {
+            Store(s.menu_mouse_cursor, cursor_mode, true);
+            BbSettings::Save();
+        }
+        Hint(BbSettings::MenuText(
+            "Auto: hides the cursor in game menus when using a controller and wakes it on real mouse motion (>5 px). "
+            "On: always shows and centers the cursor when opening game menus. "
+            "Off: disables the mouse cursor and hover in all game menus (this Insert overlay still shows the cursor).",
+            "Авто: скрывает курсор в игровых меню при игре с геймпада и пробуждает его при движении мыши (>5 px). "
+            "Вкл: всегда показывает и центрирует курсор при открытии меню. "
+            "Выкл: полностью отключает курсор и наведение во всех игровых меню (в этом меню Insert курсор работает всегда)."));
+
         // Show live connected SDL3 gamepad status
         std::string connected_pad_name;
         if (SDL_WasInit(SDL_INIT_GAMEPAD)) {
@@ -4026,12 +4046,42 @@ void DrawSettingsTabBody(bool& keep_open) {
                 s.native_postfx_tuning_chosen = true;
                 MarkDirty();
             }
+            int dof_mode = std::clamp(s.native_dof_mode.load(std::memory_order_relaxed), 0, 1);
+            const char* dof_modes[] = {
+                BbSettings::MenuText("Default (Original 2048-LUT)",
+                                     "По умолчанию (оригинальная 2048-LUT)"),
+                BbSettings::MenuText("True Distance (Linear GPARAM)",
+                                     "Честная дистанция (линейный GPARAM)"),
+            };
+            if (ImGui::Combo(
+                    BbSettings::MenuText("Depth of Field Mode",
+                                         "Режим глубины резкости (DoF)"),
+                    &dof_mode, dof_modes, 2)) {
+                s.native_dof_mode.store(std::clamp(dof_mode, 0, 1), std::memory_order_relaxed);
+                s.native_postfx_tuning_chosen = true;
+                MarkDirty();
+            }
+            Hint(BbSettings::MenuText(
+                "Default reproduces the exact PS4 2048-LUT depth curve (50..99 m in Central Yharnam). "
+                "True Distance uses FromSoftware's exact linear GPARAM meters (100..200 m Yharnam, 300..600 m Cainhurst) so mid-ground architecture stays crisp in 1440p/4K.",
+                "По умолчанию — точная кривая PS4 2048-LUT (50..99 м в Центральном Ярнаме). "
+                "Честная дистанция — реальные метры GPARAM без квантования PS4 (100..200 м Ярнам, 300..600 м Кейнхерст): средние здания остаются чёткими в 1440p/4K."));
             float dof_str = s.native_dof_strength.load(std::memory_order_relaxed);
             if (ImGui::SliderFloat(
-                    BbSettings::MenuText("Depth of Field Strength",
-                                         "Сила глубины резкости (DoF)"),
-                    &dof_str, 0.25f, 3.00f, "%.2fx")) {
-                s.native_dof_strength.store(std::clamp(dof_str, 0.25f, 3.00f),
+                    BbSettings::MenuText("Depth of Field Strength (1.00 = Original)",
+                                         "Сила глубины резкости DoF (1.00 = оригинал)"),
+                    &dof_str, 0.00f, 3.00f, "%.2fx")) {
+                s.native_dof_strength.store(std::clamp(dof_str, 0.00f, 3.00f),
+                                            std::memory_order_relaxed);
+                s.native_postfx_tuning_chosen = true;
+                MarkDirty();
+            }
+            float dof_dist = s.native_dof_distance.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat(
+                    BbSettings::MenuText("Depth of Field Distance (1.00 = Original)",
+                                         "Дистанция начала DoF (1.00 = оригинал)"),
+                    &dof_dist, 0.25f, 3.00f, "%.2fx")) {
+                s.native_dof_distance.store(std::clamp(dof_dist, 0.25f, 3.00f),
                                             std::memory_order_relaxed);
                 s.native_postfx_tuning_chosen = true;
                 MarkDirty();

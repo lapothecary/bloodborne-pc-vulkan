@@ -44,6 +44,9 @@ int bbgpu_overlay_captures_input(void);
  * bbport.ini keeps the window from taking it. */
 void bbgpu_mouse_take(double *dx, double *dy, int *wheel_up, int *wheel_down);
 int bbgpu_mouse_captured(void);
+/* 1 while the OS mouse cursor is actively visible/interactive inside a game menu (false when
+ * MenuMouseCursor == Off or while auto-hidden on gamepad input; Insert overlay unaffected). */
+int bbgpu_menu_cursor_active(void);
 /* Asks the window to take the mouse (relative mode, as a click in the game does); the window
  * thread does it. */
 void bbgpu_mouse_capture(void);

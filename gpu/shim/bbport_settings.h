@@ -174,6 +174,15 @@ inline bool IsGamepadControlType(int mode) {
     return mode == ControlGamepadPS || mode == ControlGamepadXbox;
 }
 
+/// Mouse cursor visibility & interaction inside in-game menus (Insert God Menu always shows cursor).
+enum MenuMouseCursorMode : int {
+    MenuCursorAuto = 0, ///< Hide on gamepad input; wake on >5 px mouse movement
+    MenuCursorOn = 1,   ///< Always show and center mouse cursor in game menus
+    MenuCursorOff = 2,  ///< Never show or interact with mouse cursor in game menus
+    MenuCursorCount = 3
+};
+const char* MenuMouseCursorName(int mode);
+
 /// Configurable gamepad button bindings (stored in bbport.ini as pad.<name>=..., reloaded live
 /// in src/runtime_pad.c without restarting).
 enum PadAction : int {
@@ -349,6 +358,8 @@ struct Values {
     std::atomic<const char*> dlss_problem{nullptr};
     /// Control input mode & prompt style: 0 = Auto, 1 = Keyboard & Mouse, 2 = Gamepad (PS), 3 = Gamepad (Xbox).
     std::atomic<int> control_type{ControlAuto};
+    /// Mouse cursor behavior inside in-game menus: 0 = Auto, 1 = On, 2 = Off.
+    std::atomic<int> menu_mouse_cursor{MenuCursorAuto};
     /// Mouse camera controls (live-reloaded in src/runtime_pad.c).
     std::atomic<bool> mouse_look{true};
     std::atomic<bool> mouse_invert_y{false};
@@ -435,6 +446,10 @@ struct Values {
     std::atomic<float> native_bloom_threshold{1.00f};
     std::atomic<float> native_mb_obj_boost{1.00f};
     std::atomic<float> native_dof_strength{1.00f};
+    std::atomic<float> native_dof_distance{1.00f};
+    /// NativePostFX DoF distance mode (Insert menu, persisted as `native_dof_mode`):
+    /// 0 = Default (PS4 2048-LUT), 1 = True Distance (linear GPARAM meters without 50m clamp).
+    std::atomic<int> native_dof_mode{0};
     std::atomic<bool> native_mb_debug_vis{false};
     /// Camera Motion Blur (world/background blur on camera turn, FPS-normalized):
     /// 0 = Off, 1 = Low, 2 = Default (PS4 30-FPS parity), 3 = High.

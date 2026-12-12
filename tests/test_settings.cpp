@@ -318,6 +318,24 @@ int main() {
     BbSettings::Load();
     assert(BbSettings::GetFlyHotkey().empty());
 
+    // Menu mouse cursor mode persistence (default Auto, save/load On and Off).
+    assert(s.menu_mouse_cursor.load() == BbSettings::MenuCursorAuto);
+    s.menu_mouse_cursor = BbSettings::MenuCursorOff;
+    BbSettings::Save();
+    assert(Read(path).find("menu_mouse_cursor=off\n") != std::string::npos);
+    s.menu_mouse_cursor = BbSettings::MenuCursorOn;
+    BbSettings::Load();
+    assert(s.menu_mouse_cursor.load() == BbSettings::MenuCursorOff);
+    s.menu_mouse_cursor = BbSettings::MenuCursorOn;
+    BbSettings::Save();
+    assert(Read(path).find("menu_mouse_cursor=on\n") != std::string::npos);
+    s.menu_mouse_cursor = BbSettings::MenuCursorAuto;
+    BbSettings::Load();
+    assert(s.menu_mouse_cursor.load() == BbSettings::MenuCursorOn);
+    s.menu_mouse_cursor = BbSettings::MenuCursorAuto;
+    BbSettings::Save();
+    assert(Read(path).find("menu_mouse_cursor=auto\n") != std::string::npos);
+
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, and native CSOptionsData");
 }

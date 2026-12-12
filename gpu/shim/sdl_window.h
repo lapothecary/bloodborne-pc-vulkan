@@ -75,6 +75,9 @@ private:
     u64 capture_settle_ms{}; ///< mouse motion before this (SDL_GetTicks) is not looking around
     bool pointer_shown{};        ///< a game module's pointer menu is open (bbgpu_pointer_wanted)
     bool released_for_pointer{}; ///< the mouse was let go for it: taken back after
+    bool auto_cursor_awake{true}; ///< in MenuCursorAuto: woken by >5px mouse move, slept by gamepad
+    float auto_wake_accum{0.0f};  ///< accumulated mouse travel (px) while auto-cursor sleeps
+    bool was_text_active{false};  ///< previous poll's text_active (for post-IME cursor hide)
     void CaptureMouse(bool capture);
     std::mutex mouse_mutex;
     double mouse_dx{}, mouse_dy{};
