@@ -38,7 +38,7 @@ int main() {
     color[3] = 0;
     assert(!BbFxInit::Plan(captured, color));
     assert(!BbFxInit::Plan(std::span{captured}.first(6), black));
-    for (const auto [index, mask] : std::array<std::pair<unsigned, std::uint32_t>, 9>{
+    for (const auto& [index, mask] : std::array<std::pair<unsigned, std::uint32_t>, 9>{
              {{3, 1}, {4, 1u << 13}, {4, 1u << 14}, {4, 1u << 28}, {4, 1u << 31},
               {4, 1u << 11}, {5, 1u << 12}, {5, 1u << 15}, {7, 1}}}) {
         auto target = captured;
