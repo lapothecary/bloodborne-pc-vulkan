@@ -20,6 +20,7 @@ extern "C" {
 uint8_t* sub_2ba2b10();
 void sub_20b55b0(const char* file, uint32_t line, const char* fmt, ...);
 __attribute__((visibility("hidden"))) bool GX_SYSV_ABI gx_worker_pool_submit_fast_c0(void* pool, void* task) noexcept;
+__attribute__((visibility("hidden"))) uint32_t GX_SYSV_ABI gx_worker_pool_current_slot() noexcept;
 void (*g_bb_sub_2293060_record)(uint64_t fn_va, uint64_t cycles, uint32_t kind, uint32_t count) noexcept = nullptr;
 }
 
@@ -43,8 +44,29 @@ struct alignas(64) CsmVisitAccum {
     uint64_t dynCount;
 };
 
+static constexpr uint32_t kMaxBvhSubtreesPerJob  = 8u;
+static constexpr uint32_t kMaxBvhLeafHostsPerJob = 8u;
+static constexpr uint32_t kMaxBvhSplitJobs       = 12u;
+static constexpr uint32_t kMaxFlatSplitJobs      = 6u;
+static constexpr uint32_t kMaxBvhSplitGroups     = 32u;
+
+struct alignas(64) BvhSplitGroup {
+    uint32_t inUse;
+    uint32_t remaining;
+    uint32_t jobCount;
+    uint32_t filterMode;
+    uint32_t cascadeIdx;
+    uint32_t hasCsmSig;
+    uint64_t staticXor;
+    uint64_t staticCount;
+    uint64_t skipCount;
+    uint64_t dynCount;
+    void*    instMgrs[kMaxBvhSplitJobs];
+};
+
 __attribute__((visibility("hidden"))) constinit CsmSceneFilterState g_csm_scene_filter = {};
-__attribute__((visibility("hidden"))) constinit CsmVisitAccum g_csm_visit_accum[4] = {};
+__attribute__((visibility("hidden"))) constinit CsmVisitAccum g_csm_worker_accum[16] = {};
+__attribute__((visibility("hidden"))) constinit BvhSplitGroup g_bvh_split_groups[kMaxBvhSplitGroups] = {};
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_built_static_sig[4] = {};
 __attribute__((visibility("hidden"))) constinit uint32_t g_csm_static_hash_mismatch[4] = {};
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_stat_static_skipped = 0ULL;
@@ -91,10 +113,10 @@ static inline uint64_t hashMem64(uint64_t seed, const void* ptr, size_t numQword
     for (size_t i = 0; i < numQwords; ++i) {
         uint64_t w = 0ULL;
         std::memcpy(&w, p + i * 8u, 8u);
-        h ^= mix64(w + 0x9e3779b97f4a7c15ULL * (i + 1u));
-        h = (h << 13) | (h >> 51);
+        h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 29;
     }
-    return h;
+    return mix64(h);
 }
 
 static inline bool resolveStaticCategoryMasks(uint64_t& mapLo, uint64_t& mapHi,
@@ -387,31 +409,71 @@ static inline uint32_t csmShadowVtblSlot(uint32_t filterMode, uint32_t cascadeId
 
 template <uint32_t FilterMode, uint32_t CascadeIdx>
 static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
+    // 1. Exact frustum test BEFORE classifyCsmCasterNode (mirrors sub_0ec6380 0x0ec638d..0x0ec63ba):
+    //    rejects out-of-frustum <Obj props in ~5 ns before walking GXModelIns & hashing 3x4 matrices,
+    //    and eliminates a duplicate frustum check when emitting kept dynamic nodes.
+    auto* visBytes = static_cast<uint8_t*>(pVisitor);
+    const bool frustumActive =
+        (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableFrustumCull)) == 0u);
+    int32_t visResult = 2;
+    if (frustumActive && *reinterpret_cast<const int32_t*>(visBytes + 0x24) <= 0) {
+        auto* nodeVtbl = *reinterpret_cast<void** const*>(pNode);
+        void* pBounds = reinterpret_cast<void* (GX_SYSV_ABI *)(void*)>(nodeVtbl[0x28 / 8])(pNode);
+        void* pFrustum = *reinterpret_cast<void* const*>(visBytes + 0x18);
+        auto* frVtbl = *reinterpret_cast<void** const*>(pFrustum);
+        visResult = reinterpret_cast<int32_t (GX_SYSV_ABI *)(void*, void*)>(
+            frVtbl[0x10 / 8])(pFrustum, pBounds);
+        if (visResult == 0) {
+            return;
+        }
+    }
+
     const uint32_t curFrame = __atomic_load_n(&g_csm_static_frame, __ATOMIC_RELAXED);
     const CsmNodeClass cls = classifyCsmCasterNode(pNode, curFrame);
+    const uint32_t slot = gx_worker_pool_current_slot();
+    CsmVisitAccum& acc = g_csm_worker_accum[slot];
 
     if constexpr (FilterMode == gx_csm::kCsmFilterStaticOnly) {
         if (!cls.inStaticSet) {
-            return; // Skip dynamic Chr/Obj/etc. BEFORE frustum test & Draw()
+            return;
         }
-        __atomic_fetch_xor(&g_csm_visit_accum[CascadeIdx].staticXor, cls.sigHash, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_csm_visit_accum[CascadeIdx].staticCount, 1ULL, __ATOMIC_RELAXED);
+        acc.staticXor ^= cls.sigHash;
+        acc.staticCount += 1ULL;
     } else if constexpr (FilterMode == gx_csm::kCsmFilterDynamicOnly) {
         if (cls.inStaticSet) {
-            __atomic_fetch_xor(&g_csm_visit_accum[CascadeIdx].staticXor, cls.sigHash, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_csm_visit_accum[CascadeIdx].staticCount, 1ULL, __ATOMIC_RELAXED);
+            acc.staticXor ^= cls.sigHash;
+            acc.staticCount += 1ULL;
         }
         if (cls.skipDraw) {
-            __atomic_fetch_add(&g_csm_visit_accum[CascadeIdx].skipCount, 1ULL, __ATOMIC_RELAXED);
-            return; // Skip cached static MapPiece / stationary rigid Obj BEFORE frustum test & Draw()
+            acc.skipCount += 1ULL;
+            return;
         }
-        __atomic_fetch_add(&g_csm_visit_accum[CascadeIdx].dynCount, 1ULL, __ATOMIC_RELAXED);
+        acc.dynCount += 1ULL;
     } else if constexpr (FilterMode == gx_csm::kCsmFilterDynamicOverlay) {
         if (cls.skipDraw) {
-            return; // Already baked into static live_csm_atlas during Pass A
+            return;
         }
     }
-    reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(GX_VMA(gx_csm::kVmaFnImmediateVisitNode))(pVisitor, pNode);
+
+    // 2. Direct emission matching sub_0ec6380 tail (0x0ec63bc..0x0ec641d) — zero duplicate frustum test.
+    auto* passCtx = *reinterpret_cast<uint8_t**>(visBytes + 0x80);
+    if (frustumActive) {
+        *reinterpret_cast<int32_t*>(passCtx + 0x490) = visResult;
+    }
+    auto* visVtbl = *reinterpret_cast<void** const*>(visBytes);
+    if (reinterpret_cast<uint8_t (GX_SYSV_ABI *)(void*)>(visVtbl[0x30 / 8])(pVisitor) != 0u) {
+        void* pOcc = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(pNode) + 0x68);
+        if (pOcc != nullptr &&
+            reinterpret_cast<uint8_t (GX_SYSV_ABI *)(void*)>(
+                GX_VMA(gx_csm::kVmaFnOcclusionTest))(pOcc) == 0u) {
+            return;
+        }
+    }
+    if (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableDrawEmit)) != 0u) {
+        return;
+    }
+    auto* nodeVtbl = *reinterpret_cast<void** const*>(pNode);
+    reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(nodeVtbl[0x10 / 8])(pNode, passCtx);
 }
 
 template <uint32_t FilterMode, uint32_t CascadeIdx>
@@ -544,6 +606,880 @@ static void filterCsmVisitorJobList(void* pVisitor, uint32_t filterMode, uint32_
     commitCsmStaticSignature(filterMode, cascadeIdx, staticXor, staticCount, skipCount, dynCount);
 }
 
+static inline uint8_t allocBvhSplitGroup(uint32_t jobCount, uint32_t filterMode,
+                                         uint32_t cascadeIdx, bool hasCsmSig) noexcept {
+    if (jobCount <= 1u || jobCount > kMaxBvhSplitJobs) {
+        return 0xFFu;
+    }
+    for (uint32_t i = 0u; i < kMaxBvhSplitGroups; ++i) {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&g_bvh_split_groups[i].inUse, &expected, 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            BvhSplitGroup& g = g_bvh_split_groups[i];
+            g.remaining = jobCount;
+            g.jobCount = jobCount;
+            g.filterMode = filterMode;
+            g.cascadeIdx = cascadeIdx;
+            g.hasCsmSig = hasCsmSig ? 1u : 0u;
+            g.staticXor = 0ULL;
+            g.staticCount = 0ULL;
+            g.skipCount = 0ULL;
+            g.dynCount = 0ULL;
+            for (uint32_t j = 0u; j < kMaxBvhSplitJobs; ++j) {
+                g.instMgrs[j] = nullptr;
+            }
+            return static_cast<uint8_t>(i);
+        }
+    }
+    return 0xFFu;
+}
+
+static inline void accumBvhSplitGroupCsmStats(uint8_t groupIdx, const CsmVisitAccum& local) noexcept {
+    if (groupIdx >= kMaxBvhSplitGroups) {
+        return;
+    }
+    BvhSplitGroup& g = g_bvh_split_groups[groupIdx];
+    __atomic_fetch_xor(&g.staticXor, local.staticXor, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g.staticCount, local.staticCount, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g.skipCount, local.skipCount, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g.dynCount, local.dynCount, __ATOMIC_RELAXED);
+}
+
+static inline void destroyAndFreeInstancingManager(void* pInstMgr) noexcept {
+    if (pInstMgr == nullptr) {
+        return;
+    }
+    void* pHeap = *reinterpret_cast<void**>(GX_VMA(gx_csm::kVmaPtrGlobalHeap5540680));
+    void* vtbl = *reinterpret_cast<void**>(pInstMgr);
+    reinterpret_cast<void (GX_SYSV_ABI *)(void*)>(
+        *reinterpret_cast<void**>(vtbl))(pInstMgr);
+    void* heapVtbl = *reinterpret_cast<void**>(pHeap);
+    reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(
+        *reinterpret_cast<void**>(static_cast<uint8_t*>(heapVtbl) + 0x70))(pHeap, pInstMgr);
+}
+
+// Sealed InstancingManager RB-tree node (0x38 B, g_heap_5540670) & bucket vector (0x28 B, g_heap_5540688)
+// verified against sub_2259b80 / sub_2259df0 / sub_225a220 / sub_225c1d0.
+struct InstBucketVec {
+    uint64_t header00;  // +0x00
+    void**   begin;     // +0x08
+    void**   end;       // +0x10
+    void**   cap;       // +0x18
+    void*    alloc;     // +0x20
+};
+static_assert(offsetof(InstBucketVec, begin) == 0x08);
+static_assert(offsetof(InstBucketVec, end)   == 0x10);
+static_assert(offsetof(InstBucketVec, cap)   == 0x18);
+static_assert(offsetof(InstBucketVec, alloc) == 0x20);
+static_assert(sizeof(InstBucketVec) == 0x28);
+
+struct InstRbNode {
+    InstRbNode*    left;    // +0x00
+    InstRbNode*    parent;  // +0x08
+    InstRbNode*    right;   // +0x10
+    uint8_t        color;   // +0x18 (0=RED, 1=BLACK)
+    uint8_t        is_nil;  // +0x19 (1=sentinel)
+    uint8_t        pad1a[6];// +0x1a..+0x1f
+    uint64_t       key_hi;  // +0x20 (unsigned compare)
+    int16_t        key_lo;  // +0x28 (signed compare)
+    uint8_t        pad2a[6];// +0x2a..+0x2f
+    InstBucketVec* vec;     // +0x30
+};
+static_assert(offsetof(InstRbNode, is_nil) == 0x19);
+static_assert(offsetof(InstRbNode, key_hi) == 0x20);
+static_assert(offsetof(InstRbNode, key_lo) == 0x28);
+static_assert(offsetof(InstRbNode, vec)    == 0x30);
+static_assert(sizeof(InstRbNode) == 0x38);
+
+static inline void freeGuestHeapBlock(void* pHeap, void* ptr) noexcept {
+    if (pHeap != nullptr && ptr != nullptr) {
+        void* vtbl = *reinterpret_cast<void**>(pHeap);
+        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(
+            *reinterpret_cast<void**>(static_cast<uint8_t*>(vtbl) + 0x70))(pHeap, ptr);
+    }
+}
+
+static inline void* allocGuestHeapBlock(void* pHeap, uint64_t bytes, uint64_t align) noexcept {
+    void* vtbl = *reinterpret_cast<void**>(pHeap);
+    return reinterpret_cast<void* (GX_SYSV_ABI *)(void*, uint64_t, uint64_t)>(
+        *reinterpret_cast<void**>(static_cast<uint8_t*>(vtbl) + 0x58))(pHeap, bytes, align);
+}
+
+// Zero-copy node-stealing replacement for PS4 `sub_225a220` (`InstancingManager::MergeFrom`):
+// steals non-colliding RB-tree nodes & bucket vectors directly into `dst` via `sub_225c1d0`
+// (zero heap alloc/copy/free on global mutexed heaps 0x5540670/0x5540688), and appends
+// colliding bucket vectors directly via memcpy.
+static void mergeInstancingManagersZeroCopy(void* dstInst, void* srcInst) noexcept {
+    auto* dstBytes = static_cast<uint8_t*>(dstInst);
+    auto* srcBytes = static_cast<uint8_t*>(srcInst);
+    const uint64_t srcSize = *reinterpret_cast<const uint64_t*>(srcBytes + gx_csm::kInstMgrTreeSizeOffset);
+    if (srcSize == 0ULL) {
+        return;
+    }
+    void* dstHeap = *reinterpret_cast<void**>(dstBytes + 0x20);
+    void* srcHeap = *reinterpret_cast<void**>(srcBytes + 0x20);
+    constexpr uint32_t kMaxStealNodes = 512u;
+    if (dstHeap == nullptr || dstHeap != srcHeap || srcSize > kMaxStealNodes) {
+        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(
+            GX_VMA(gx_csm::kVmaFnInstMgrMerge))(dstInst, srcInst);
+        return;
+    }
+
+    auto* srcHead = *reinterpret_cast<InstRbNode**>(srcBytes + 0x10);
+    auto* dstHead = *reinterpret_cast<InstRbNode**>(dstBytes + 0x10);
+
+    // Flatten src RB-tree in-order before unlinking any node.
+    InstRbNode* nodes[kMaxStealNodes];
+    uint32_t nodeCount = 0u;
+    InstRbNode* cur = srcHead->left;
+    while (cur != srcHead && cur != nullptr && cur->is_nil == 0u && nodeCount < kMaxStealNodes) {
+        nodes[nodeCount++] = cur;
+        if (cur->right->is_nil == 0u) {
+            cur = cur->right;
+            while (cur->left->is_nil == 0u) {
+                cur = cur->left;
+            }
+        } else {
+            InstRbNode* p = cur->parent;
+            while (p->is_nil == 0u && cur == p->right) {
+                cur = p;
+                p = p->parent;
+            }
+            cur = p;
+        }
+    }
+    if (nodeCount != srcSize) {
+        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(
+            GX_VMA(gx_csm::kVmaFnInstMgrMerge))(dstInst, srcInst);
+        return;
+    }
+
+    // Empty src tree immediately so all stolen nodes are exclusively owned by dst or freed below.
+    srcHead->left = srcHead;
+    srcHead->parent = srcHead;
+    srcHead->right = srcHead;
+    *reinterpret_cast<uint64_t*>(srcBytes + gx_csm::kInstMgrTreeSizeOffset) = 0ULL;
+
+    void* pVecHeap = *reinterpret_cast<void**>(GX_VMA(gx_csm::kVmaPtrGlobalHeap5540688));
+    auto insertNodeFn = reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*, const void*, void*)>(
+        GX_VMA(gx_csm::kVmaFnInstMgrInsertNode));
+
+    for (uint32_t i = 0u; i < nodeCount; ++i) {
+        InstRbNode* sn = nodes[i];
+        const uint64_t kHi = sn->key_hi;
+        const int16_t kLo = sn->key_lo;
+
+        // Exact lower_bound lookup in dst matching sub_225a395..0x225a3fd.
+        InstRbNode* x = dstHead->parent;
+        InstRbNode* found = nullptr;
+        while (x != nullptr && x->is_nil == 0u) {
+            if (kHi < x->key_hi || (kHi == x->key_hi && kLo < x->key_lo)) {
+                x = x->left;
+            } else if (kHi > x->key_hi || kLo > x->key_lo) {
+                x = x->right;
+            } else {
+                found = x;
+                break;
+            }
+        }
+
+        if (found == nullptr) {
+            // Zero-copy steal: relink sn + sn->vec directly into dst's RB-tree!
+            sn->left = dstHead;
+            sn->parent = dstHead;
+            sn->right = dstHead;
+            sn->color = 0u;
+            sn->is_nil = 0u;
+            alignas(16) uint8_t outPair[32];
+            insertNodeFn(outPair, dstBytes + 0x08, &sn->key_hi, sn);
+            continue;
+        }
+
+        // Colliding bucket key: append sn->vec pointers into found->vec and free sn.
+        InstBucketVec* srcVec = sn->vec;
+        InstBucketVec* dstVec = found->vec;
+        if (srcVec != nullptr) {
+            if (dstVec == nullptr) {
+                found->vec = srcVec;
+                srcVec = nullptr;
+            } else {
+                const size_t nSrc =
+                    (srcVec->end > srcVec->begin) ? static_cast<size_t>(srcVec->end - srcVec->begin) : 0u;
+                if (nSrc > 0u) {
+                    const size_t nDst =
+                        (dstVec->end > dstVec->begin) ? static_cast<size_t>(dstVec->end - dstVec->begin) : 0u;
+                    const size_t capDst =
+                        (dstVec->cap > dstVec->begin) ? static_cast<size_t>(dstVec->cap - dstVec->begin) : 0u;
+                    if (nDst == 0u && dstVec->alloc == srcVec->alloc) {
+                        void** oldBegin = dstVec->begin;
+                        void** oldEnd = dstVec->end;
+                        void** oldCap = dstVec->cap;
+                        dstVec->begin = srcVec->begin;
+                        dstVec->end = srcVec->end;
+                        dstVec->cap = srcVec->cap;
+                        srcVec->begin = oldBegin;
+                        srcVec->end = oldEnd;
+                        srcVec->cap = oldCap;
+                    } else if (nDst + nSrc <= capDst) {
+                        std::memcpy(dstVec->end, srcVec->begin, nSrc * sizeof(void*));
+                        dstVec->end += nSrc;
+                    } else {
+                        size_t newCap = capDst * 2u;
+                        if (newCap < nDst + nSrc) {
+                            newCap = nDst + nSrc;
+                        }
+                        auto** newBuf = static_cast<void**>(
+                            allocGuestHeapBlock(dstVec->alloc, newCap * sizeof(void*), 8u));
+                        if (newBuf != nullptr) {
+                            if (nDst > 0u) {
+                                std::memcpy(newBuf, dstVec->begin, nDst * sizeof(void*));
+                            }
+                            std::memcpy(newBuf + nDst, srcVec->begin, nSrc * sizeof(void*));
+                            freeGuestHeapBlock(dstVec->alloc, dstVec->begin);
+                            dstVec->begin = newBuf;
+                            dstVec->end = newBuf + nDst + nSrc;
+                            dstVec->cap = newBuf + newCap;
+                        }
+                    }
+                }
+                freeGuestHeapBlock(srcVec->alloc, srcVec->begin);
+                freeGuestHeapBlock(pVecHeap, srcVec);
+            }
+        }
+        freeGuestHeapBlock(srcHeap, sn);
+    }
+}
+
+// Called on every worker in a split listener group right before EndRenderContext (sub_22d5480).
+// Collects each worker's private InstancingManager ([subPassCtx+0x858]) so the final worker
+// merges all smaller RB-trees into the largest one via zero-copy node stealing and flushes
+// sub_225b3a0 ONCE (zero instancing fragmentation, zero redundant GXCmdQueues).
+static void* finishBvhSplitGroupJob(uint8_t groupIdx, uint8_t jobSlot, void* myInstMgr) noexcept {
+    if (groupIdx >= kMaxBvhSplitGroups) {
+        return myInstMgr;
+    }
+    BvhSplitGroup& g = g_bvh_split_groups[groupIdx];
+    if (jobSlot < kMaxBvhSplitJobs) {
+        g.instMgrs[jobSlot] = myInstMgr;
+    } else if (myInstMgr != nullptr) {
+        destroyAndFreeInstancingManager(myInstMgr);
+    }
+    if (__atomic_sub_fetch(&g.remaining, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return nullptr;
+    }
+
+    const uint32_t count = g.jobCount;
+    const bool doCsmSig = (g.hasCsmSig != 0u);
+    const uint32_t mode = g.filterMode;
+    const uint32_t cidx = g.cascadeIdx;
+    const uint64_t sx = __atomic_load_n(&g.staticXor, __ATOMIC_RELAXED);
+    const uint64_t sc = __atomic_load_n(&g.staticCount, __ATOMIC_RELAXED);
+    const uint64_t sk = __atomic_load_n(&g.skipCount, __ATOMIC_RELAXED);
+    const uint64_t dc = __atomic_load_n(&g.dynCount, __ATOMIC_RELAXED);
+    void* localInsts[kMaxBvhSplitJobs];
+    for (uint32_t i = 0u; i < count && i < kMaxBvhSplitJobs; ++i) {
+        localInsts[i] = g.instMgrs[i];
+        g.instMgrs[i] = nullptr;
+    }
+    __atomic_store_n(&g.inUse, 0u, __ATOMIC_RELEASE);
+
+    if (doCsmSig) {
+        commitCsmStaticSignature(mode, cidx, sx, sc, sk, dc);
+    }
+
+    uint32_t bestIdx = count;
+    uint64_t bestSize = 0ULL;
+    for (uint32_t i = 0u; i < count && i < kMaxBvhSplitJobs; ++i) {
+        if (localInsts[i] != nullptr) {
+            const uint64_t sz = *reinterpret_cast<const uint64_t*>(
+                static_cast<const uint8_t*>(localInsts[i]) + gx_csm::kInstMgrTreeSizeOffset);
+            if (bestIdx == count || sz > bestSize) {
+                bestIdx = i;
+                bestSize = sz;
+            }
+        }
+    }
+    if (bestIdx >= count) {
+        return nullptr;
+    }
+    void* dstInst = localInsts[bestIdx];
+    for (uint32_t i = 0u; i < count && i < kMaxBvhSplitJobs; ++i) {
+        if (i == bestIdx || localInsts[i] == nullptr) {
+            continue;
+        }
+        void* srcInst = localInsts[i];
+        const uint64_t sz = *reinterpret_cast<const uint64_t*>(
+            static_cast<const uint8_t*>(srcInst) + gx_csm::kInstMgrTreeSizeOffset);
+        if (sz > 0ULL) {
+            mergeInstancingManagersZeroCopy(dstInst, srcInst);
+        }
+        destroyAndFreeInstancingManager(srcInst);
+    }
+    if (bestSize == 0ULL) {
+        destroyAndFreeInstancingManager(dstInst);
+        return nullptr;
+    }
+    return dstInst;
+}
+
+// ============================================================================
+// Native Parallel BVH Subtree & FlatListener Range Splitting (0x2295500/0x22956b0)
+// Eliminates the PS4 single-threaded BVH straggler (`MainSpin oth = 0.80 ms`)
+// in prop-dense interiors (Iosefka's Clinic, Lecture Building) and outdoor vistas
+// by expanding the top 1..12 BVH levels on MOMainThread (read-only frustum/mask
+// pruning) and distributing visible subtrees across GXWorker:0..5.
+// ============================================================================
+
+enum DeferredJobKind : uint8_t {
+    kJobKindFullListener = 0u,
+    kJobKindBvhBatch     = 1u,
+    kJobKindFlatRange    = 2u,
+    kJobKindBvhLeafRange = 3u,
+};
+
+struct DeferredListenerJob {
+    uint64_t vtbl;                                  // +0x00: GX_VMA(0x5361010ULL)
+    void*    pTarget;                               // +0x08: listener (kind 0 / 2)
+    void*    pClonedCtx;                            // +0x10: cloned ImmediateSceneVisitor
+    uint32_t csmFilterMode;                         // +0x18
+    uint32_t csmCascadeIdx;                         // +0x1c
+    uint8_t  jobKind;                               // +0x20: DeferredJobKind
+    uint8_t  splitGroupIdx;                         // +0x21: 0xFF or 0..31
+    uint8_t  subtreeCount;                          // +0x22: for kJobKindBvhBatch
+    uint8_t  leafHostCount;                         // +0x23: for kJobKindBvhBatch
+    uint32_t rangeStart;                            // +0x24: for kJobKindFlatRange / LeafRange
+    uint32_t rangeEnd;                              // +0x28: for kJobKindFlatRange / LeafRange
+    uint8_t  splitJobSlot;                          // +0x2c: 0..7 slot in BvhSplitGroup
+    uint8_t  pad2d[3];                              // +0x2d..+0x2f
+    void*    pExtraTarget;                          // +0x30: SceneBvhListener+0x50
+    void*    subtrees[kMaxBvhSubtreesPerJob];       // +0x38..+0x67
+    void*    leafHosts[kMaxBvhLeafHostsPerJob];     // +0x68..+0x97
+};
+
+static inline bool bvhNodePassesReadOnlyFilters(const uint8_t* node, uint64_t visMask,
+                                                bool occEnabled, const uint8_t* visBytes) noexcept {
+    if (node == nullptr) {
+        return false;
+    }
+    if (node[gx_csm::kBvhHasChildrenOffset] == 0u &&
+        *reinterpret_cast<void* const*>(node + gx_csm::kBvhLeavesEndOffset) ==
+            *reinterpret_cast<void* const*>(node + gx_csm::kBvhLeavesBeginOffset)) {
+        return false;
+    }
+    if ((*reinterpret_cast<const uint32_t*>(node + gx_csm::kBvhSubtreeMaskOffset) &
+         static_cast<uint32_t>(visMask)) == 0u) {
+        return false;
+    }
+    if ((*reinterpret_cast<const uint32_t*>(node + gx_csm::kBvhSubtreeMaskOffset + 4u) &
+         static_cast<uint32_t>(visMask >> 32)) == 0u) {
+        return false;
+    }
+    if (occEnabled) {
+        const uint8_t* occ = *reinterpret_cast<const uint8_t* const*>(node + gx_csm::kBvhOccOffset);
+        if (occ != nullptr) {
+            const int32_t occFrame = *reinterpret_cast<const int32_t*>(occ + 0x4c);
+            const uint8_t* mgr = *reinterpret_cast<const uint8_t* const*>(occ + 0x18);
+            if (occFrame <= *reinterpret_cast<const int32_t*>(mgr + 0x178) &&
+                *reinterpret_cast<const int32_t*>(occ + 0x88) < 3) {
+                return false;
+            }
+        }
+    }
+    if (*reinterpret_cast<const int32_t*>(visBytes + 0x24) <= 0) {
+        void* pFrustum = *reinterpret_cast<void* const*>(visBytes + 0x18);
+        if (pFrustum != nullptr) {
+            auto* frVtbl = *reinterpret_cast<void** const*>(pFrustum);
+            const int32_t vis = reinterpret_cast<int32_t (GX_SYSV_ABI *)(void*, const void*)>(
+                frVtbl[0x10 / 8])(pFrustum, node + gx_csm::kBvhSubtreeAabbOffset);
+            if (vis == 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Visits a slice `[rangeStart .. rangeEnd)` of a BvhTreeA / BvhTreeB node's own leaves
+// `[+0x28 .. +0x30)` (mirrors 0x227e3a7..0x227e445).
+static void visitBvhOwnLeavesRange(uint8_t* node, uint8_t* visitor,
+                                   uint32_t rangeStart, uint32_t rangeEnd) {
+    void** leafBegin = *reinterpret_cast<void***>(node + gx_csm::kBvhLeavesBeginOffset);
+    void** leafEnd = *reinterpret_cast<void***>(node + gx_csm::kBvhLeavesEndOffset);
+    if (leafBegin >= leafEnd) {
+        return;
+    }
+    const uint32_t count = static_cast<uint32_t>(leafEnd - leafBegin);
+    const uint32_t stop = (rangeEnd < count) ? rangeEnd : count;
+    if (rangeStart >= stop) {
+        return;
+    }
+    const uint64_t visMask = *reinterpret_cast<const uint64_t*>(visitor + 0x08);
+    if ((*reinterpret_cast<const uint32_t*>(node + gx_csm::kBvhLeafMaskOffset) &
+         static_cast<uint32_t>(visMask)) == 0u ||
+        (*reinterpret_cast<const uint32_t*>(node + gx_csm::kBvhLeafMaskOffset + 4u) &
+         static_cast<uint32_t>(visMask >> 32)) == 0u) {
+        return;
+    }
+    auto* visVtbl = *reinterpret_cast<void** const*>(visitor);
+    if (reinterpret_cast<uint8_t (GX_SYSV_ABI *)(void*, const void*)>(visVtbl[0x20 / 8])(
+            visitor, node + gx_csm::kBvhLeafAabbOffset) == 0u) {
+        return;
+    }
+    for (uint32_t i = rangeStart; i < stop; ++i) {
+        uint8_t** pEntry = *reinterpret_cast<uint8_t***>(leafBegin + i);
+        uint8_t* entity = *pEntry;
+        const uint64_t m = *reinterpret_cast<const uint64_t*>(entity + 0x20) & visMask;
+        if (static_cast<uint32_t>(m) != 0u && static_cast<uint32_t>(m >> 32) != 0u) {
+            visVtbl = *reinterpret_cast<void** const*>(visitor);
+            reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(visVtbl[0x58 / 8])(
+                visitor, entity);
+        }
+    }
+    visVtbl = *reinterpret_cast<void** const*>(visitor);
+    reinterpret_cast<void (GX_SYSV_ABI *)(void*)>(visVtbl[0x28 / 8])(visitor);
+}
+
+static inline void visitBvhOwnLeaves(uint8_t* node, uint8_t* visitor) {
+    visitBvhOwnLeavesRange(node, visitor, 0u, 0xFFFFFFFFu);
+}
+
+// Fast zero-alloc, zero-PushAabb/PopAabb native C++20 BVH subtree traverser for
+// `ImmediateSceneVisitor` (`0x52e9f50`). Replaces raw PS4 `sub_227e230` (579 B) +
+// `sub_0ee0280`/`sub_0ee04c0` (heap std::vector<AABB> push/pop on every octree node) +
+// `sub_0ec6380` (159 B) + `sub_0ee0500` + `sub_2283800` (27 B).
+struct FastBvhTraverseCtx {
+    uint8_t* visBytes;
+    uint8_t* passCtx;
+    void*    pFrustum;
+    int32_t  (GX_SYSV_ABI *frustumTestFn)(void*, const void*);
+    uint64_t visMask;
+    uintptr_t bvhAVtbl;
+    uint32_t csmFilterMode;
+    uint32_t csmCascadeIdx;
+    uint32_t curFrame;
+    uint32_t workerSlot;
+    bool     occEnabled;
+    bool     disableFrustum;
+    bool     disableDrawEmit;
+    bool     xrayOn;
+    GxAdhocOptCounters::XRayRecordFn xrayFn;
+    uint64_t cycEmitTotal;
+    uintptr_t imgBase;
+};
+
+static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* entity,
+                                            bool insideFrustum) noexcept {
+    int32_t visResult = 2;
+    if (!tc.disableFrustum) {
+        if (!insideFrustum && tc.frustumTestFn != nullptr) {
+            auto* entVtbl = *reinterpret_cast<void** const*>(entity);
+            const void* aabb =
+                reinterpret_cast<const void* (GX_SYSV_ABI *)(void*)>(entVtbl[0x28 / 8])(entity);
+            visResult = tc.frustumTestFn(tc.pFrustum, aabb);
+            if (visResult == 0) {
+                return;
+            }
+        }
+    }
+
+    if (tc.csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
+        tc.csmFilterMode <= gx_csm::kCsmFilterDynamicOverlay &&
+        tc.csmCascadeIdx < 4u) {
+        const CsmNodeClass cls = classifyCsmCasterNode(entity, tc.curFrame);
+        CsmVisitAccum& acc = g_csm_worker_accum[tc.workerSlot];
+        if (tc.csmFilterMode == gx_csm::kCsmFilterStaticOnly) {
+            if (!cls.inStaticSet) {
+                return;
+            }
+            acc.staticXor ^= cls.sigHash;
+            acc.staticCount += 1ULL;
+        } else if (tc.csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            if (cls.inStaticSet) {
+                acc.staticXor ^= cls.sigHash;
+                acc.staticCount += 1ULL;
+            }
+            if (cls.skipDraw) {
+                acc.skipCount += 1ULL;
+                return;
+            }
+            acc.dynCount += 1ULL;
+        } else {
+            if (cls.skipDraw) {
+                return;
+            }
+        }
+    }
+
+    if (!tc.disableFrustum) {
+        *reinterpret_cast<int32_t*>(tc.passCtx + 0x490) = visResult;
+    }
+
+    if (tc.occEnabled) {
+        // Inlined sub_2283800 (27 B): culled iff (occ->frame <= mgr->178 && occ->visCount <= 1).
+        const uint8_t* pOcc = *reinterpret_cast<const uint8_t* const*>(entity + 0x68);
+        if (pOcc != nullptr) {
+            const uint8_t* occMgr = *reinterpret_cast<const uint8_t* const*>(pOcc);
+            if (*reinterpret_cast<const int32_t*>(pOcc + 0x80) <=
+                    *reinterpret_cast<const int32_t*>(occMgr + 0x178) &&
+                *reinterpret_cast<const int32_t*>(pOcc + 0x40) <= 1) {
+                return;
+            }
+        }
+    }
+
+    if (tc.disableDrawEmit) {
+        return;
+    }
+
+    auto* entVtbl = *reinterpret_cast<void** const*>(entity);
+    void* emitFn = entVtbl[0x10 / 8];
+    if (tc.xrayOn) [[unlikely]] {
+        const uint64_t te0 = gx_adhoc_opt::ReadTsc();
+        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(emitFn)(entity, tc.passCtx);
+        const uint64_t te1 = gx_adhoc_opt::ReadTsc();
+        if (te1 >= te0) {
+            const uint64_t dt = te1 - te0;
+            tc.cycEmitTotal += dt;
+            const uintptr_t fnAddr = reinterpret_cast<uintptr_t>(emitFn);
+            const uint64_t fnOff =
+                (tc.imgBase != 0u && fnAddr >= tc.imgBase && (fnAddr - tc.imgBase) < 0x08000000ULL)
+                    ? static_cast<uint64_t>(fnAddr - tc.imgBase)
+                    : (static_cast<uint64_t>(fnAddr) & 0x00FFFFFFFFFFFFFFULL);
+            tc.xrayFn((0xF4ULL << 56u) | fnOff, dt << 3u);
+        }
+    } else {
+        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(emitFn)(entity, tc.passCtx);
+    }
+}
+
+static inline void visitBvhNodeLeavesFast(FastBvhTraverseCtx& tc, uint8_t* node,
+                                          bool parentInside, uint32_t rangeStart,
+                                          uint32_t rangeEnd) noexcept {
+    void** leafBegin = *reinterpret_cast<void***>(node + gx_csm::kBvhLeavesBeginOffset);
+    void** leafEnd = *reinterpret_cast<void***>(node + gx_csm::kBvhLeavesEndOffset);
+    if (leafBegin >= leafEnd) {
+        return;
+    }
+    const uint32_t count = static_cast<uint32_t>(leafEnd - leafBegin);
+    const uint32_t stop = (rangeEnd < count) ? rangeEnd : count;
+    if (rangeStart >= stop) {
+        return;
+    }
+    if ((*reinterpret_cast<const uint32_t*>(node + gx_csm::kBvhLeafMaskOffset) &
+         static_cast<uint32_t>(tc.visMask)) == 0u ||
+        (*reinterpret_cast<const uint32_t*>(node + gx_csm::kBvhLeafMaskOffset + 4u) &
+         static_cast<uint32_t>(tc.visMask >> 32)) == 0u) {
+        return;
+    }
+    bool leafInside = parentInside;
+    if (!leafInside && tc.frustumTestFn != nullptr) {
+        const int32_t lvis = tc.frustumTestFn(tc.pFrustum, node + gx_csm::kBvhLeafAabbOffset);
+        if (lvis == 0) {
+            return;
+        }
+        if (lvis == 2) {
+            leafInside = true;
+        }
+    }
+    for (uint32_t i = rangeStart; i < stop; ++i) {
+        uint8_t** pEntry = *reinterpret_cast<uint8_t***>(leafBegin + i);
+        uint8_t* entity = *pEntry;
+        const uint64_t m = *reinterpret_cast<const uint64_t*>(entity + 0x20) & tc.visMask;
+        if (static_cast<uint32_t>(m) != 0u && static_cast<uint32_t>(m >> 32) != 0u) {
+            visitImmediateEntityFast(tc, entity, leafInside);
+        }
+    }
+}
+
+static void traverseBvhTreeAFast(FastBvhTraverseCtx& tc, uint8_t* node, bool parentInside) noexcept {
+    if (node[gx_csm::kBvhHasChildrenOffset] == 0u &&
+        *reinterpret_cast<void* const*>(node + gx_csm::kBvhLeavesEndOffset) ==
+            *reinterpret_cast<void* const*>(node + gx_csm::kBvhLeavesBeginOffset)) {
+        return;
+    }
+    if ((*reinterpret_cast<const uint32_t*>(node + gx_csm::kBvhSubtreeMaskOffset) &
+         static_cast<uint32_t>(tc.visMask)) == 0u ||
+        (*reinterpret_cast<const uint32_t*>(node + gx_csm::kBvhSubtreeMaskOffset + 4u) &
+         static_cast<uint32_t>(tc.visMask >> 32)) == 0u) {
+        return;
+    }
+    if (tc.occEnabled) {
+        const uint8_t* occ = *reinterpret_cast<const uint8_t* const*>(node + gx_csm::kBvhOccOffset);
+        if (occ != nullptr) {
+            const uint8_t* mgr = *reinterpret_cast<const uint8_t* const*>(occ + 0x18);
+            if (*reinterpret_cast<const int32_t*>(occ + 0x4c) <=
+                    *reinterpret_cast<const int32_t*>(mgr + 0x178) &&
+                *reinterpret_cast<const int32_t*>(occ + 0x88) < 3) {
+                return;
+            }
+        }
+    }
+    bool nodeInside = parentInside;
+    if (!nodeInside && tc.frustumTestFn != nullptr) {
+        const int32_t vis = tc.frustumTestFn(tc.pFrustum, node + gx_csm::kBvhSubtreeAabbOffset);
+        if (vis == 0) {
+            return;
+        }
+        if (vis == 2) {
+            nodeInside = true;
+        }
+    }
+
+    void** chBegin = *reinterpret_cast<void***>(node + gx_csm::kBvhChildrenBeginOffset);
+    void** chEnd = *reinterpret_cast<void***>(node + gx_csm::kBvhChildrenEndOffset);
+    for (void** cp = chBegin; cp < chEnd; ++cp) {
+        uint8_t* ch = static_cast<uint8_t*>(*cp);
+        if (*reinterpret_cast<const uintptr_t*>(ch) == tc.bvhAVtbl) {
+            traverseBvhTreeAFast(tc, ch, nodeInside);
+        } else {
+            const int32_t savedInside = *reinterpret_cast<const int32_t*>(tc.visBytes + 0x24);
+            *reinterpret_cast<int32_t*>(tc.visBytes + 0x24) = nodeInside ? 1 : 0;
+            auto* chVtbl = *reinterpret_cast<void** const*>(ch);
+            reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(chVtbl[0x30 / 8])(ch, tc.visBytes);
+            *reinterpret_cast<int32_t*>(tc.visBytes + 0x24) = savedInside;
+        }
+    }
+
+    visitBvhNodeLeavesFast(tc, node, nodeInside, 0u, 0xFFFFFFFFu);
+}
+
+static inline FastBvhTraverseCtx makeFastBvhTraverseCtx(uint8_t* visBytes, uint32_t csmFilterMode,
+                                                        uint32_t csmCascadeIdx, uint32_t workerSlot,
+                                                        bool xrayOn,
+                                                        GxAdhocOptCounters::XRayRecordFn xrayFn) noexcept {
+    FastBvhTraverseCtx tc{};
+    tc.visBytes = visBytes;
+    tc.passCtx = *reinterpret_cast<uint8_t**>(visBytes + 0x80);
+    tc.pFrustum = *reinterpret_cast<void**>(visBytes + 0x18);
+    if (tc.pFrustum != nullptr) {
+        auto* frVtbl = *reinterpret_cast<void** const*>(tc.pFrustum);
+        tc.frustumTestFn =
+            reinterpret_cast<int32_t (GX_SYSV_ABI *)(void*, const void*)>(frVtbl[0x10 / 8]);
+    }
+    tc.visMask = *reinterpret_cast<const uint64_t*>(visBytes + 0x08);
+    tc.bvhAVtbl = GX_VMA(gx_csm::kVmaVtblBvhTreeA);
+    tc.csmFilterMode = csmFilterMode;
+    tc.csmCascadeIdx = csmCascadeIdx;
+    tc.curFrame = (csmFilterMode != gx_csm::kCsmFilterFull)
+        ? __atomic_load_n(&g_csm_static_frame, __ATOMIC_RELAXED)
+        : 0u;
+    tc.workerSlot = workerSlot;
+    auto* visVtbl = *reinterpret_cast<void** const*>(visBytes);
+    tc.occEnabled =
+        (reinterpret_cast<uint8_t (GX_SYSV_ABI *)(void*)>(visVtbl[0x30 / 8])(visBytes) != 0u);
+    tc.disableFrustum =
+        (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableFrustumCull)) != 0u);
+    tc.disableDrawEmit =
+        (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableDrawEmit)) != 0u);
+    tc.xrayOn = xrayOn && (xrayFn != nullptr);
+    tc.xrayFn = xrayFn;
+    tc.cycEmitTotal = 0ULL;
+    tc.imgBase = GX_VMA(0ULL);
+    return tc;
+}
+
+static void executeBvhLeafRangeWithCsmFilter(const DeferredListenerJob* job, void* pVisitor,
+                                             bool xrayOn, GxAdhocOptCounters::XRayRecordFn xrayFn) {
+    const uint32_t csmFilterMode = job->csmFilterMode;
+    const uint32_t csmCascadeIdx = job->csmCascadeIdx;
+    const bool filterBvh =
+        (csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
+         csmFilterMode <= gx_csm::kCsmFilterDynamicOverlay &&
+         csmCascadeIdx < 4u && pVisitor != nullptr);
+    const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
+    const bool isImmediate =
+        (pVisitor != nullptr && origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
+    const bool hookImmediate = filterBvh && isImmediate;
+    const uint32_t workerSlot = gx_worker_pool_current_slot();
+
+    if (hookImmediate) {
+        initCsmShadowVtablesOnce();
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+            csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            g_csm_worker_accum[workerSlot] = {};
+        }
+        const uint32_t slot = csmShadowVtblSlot(csmFilterMode, csmCascadeIdx);
+        *reinterpret_cast<const void**>(pVisitor) = &g_csm_shadow_vtbl[slot][0];
+    }
+
+    auto* visBytes = static_cast<uint8_t*>(pVisitor);
+    visBytes[0x13] = 1u;
+    if (isImmediate) {
+        FastBvhTraverseCtx tc = makeFastBvhTraverseCtx(visBytes, csmFilterMode, csmCascadeIdx,
+                                                       workerSlot, xrayOn, xrayFn);
+        const bool startInside = (*reinterpret_cast<const int32_t*>(visBytes + 0x24) > 0);
+        const uint64_t tb0 = tc.xrayOn ? gx_adhoc_opt::ReadTsc() : 0ULL;
+        if (job->pTarget != nullptr) {
+            visitBvhNodeLeavesFast(tc, static_cast<uint8_t*>(job->pTarget), startInside,
+                                   job->rangeStart, job->rangeEnd);
+        }
+        if (job->pExtraTarget != nullptr) {
+            visitImmediateEntityFast(tc, static_cast<uint8_t*>(job->pExtraTarget) + 0x10, startInside);
+        }
+        if (tc.xrayOn) [[unlikely]] {
+            const uint64_t tb1 = gx_adhoc_opt::ReadTsc();
+            if (tb1 >= tb0) {
+                const uint64_t tot = tb1 - tb0;
+                const uint64_t treeOnly = (tot > tc.cycEmitTotal) ? (tot - tc.cycEmitTotal) : 0ULL;
+                if (treeOnly > 0ULL) {
+                    tc.xrayFn((0x05ULL << 56u) | 0x227e001ULL, treeOnly << 3u);
+                }
+            }
+        }
+    } else {
+        if (job->pTarget != nullptr) {
+            visitBvhOwnLeavesRange(static_cast<uint8_t*>(job->pTarget), visBytes,
+                                   job->rangeStart, job->rangeEnd);
+        }
+        if (job->pExtraTarget != nullptr) {
+            auto* visVtbl = *reinterpret_cast<void** const*>(pVisitor);
+            reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(visVtbl[0x58 / 8])(
+                pVisitor, static_cast<uint8_t*>(job->pExtraTarget) + 0x10);
+        }
+    }
+
+    if (hookImmediate) {
+        *reinterpret_cast<uintptr_t*>(pVisitor) = origVtbl;
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+            csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            const CsmVisitAccum local = g_csm_worker_accum[workerSlot];
+            if (job->splitGroupIdx < kMaxBvhSplitGroups) {
+                accumBvhSplitGroupCsmStats(job->splitGroupIdx, local);
+            } else {
+                commitCsmStaticSignature(csmFilterMode, csmCascadeIdx, local.staticXor,
+                                         local.staticCount, local.skipCount, local.dynCount);
+            }
+        }
+    } else if (filterBvh && origVtbl == GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor)) {
+        filterCsmVisitorJobList(pVisitor, csmFilterMode, csmCascadeIdx);
+    }
+}
+
+static void executeBvhBatchWithCsmFilter(const DeferredListenerJob* job, void* pVisitor,
+                                         bool xrayOn, GxAdhocOptCounters::XRayRecordFn xrayFn) {
+    const uint32_t csmFilterMode = job->csmFilterMode;
+    const uint32_t csmCascadeIdx = job->csmCascadeIdx;
+    const bool filterBvh =
+        (csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
+         csmFilterMode <= gx_csm::kCsmFilterDynamicOverlay &&
+         csmCascadeIdx < 4u && pVisitor != nullptr);
+    const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
+    const bool isImmediate =
+        (pVisitor != nullptr && origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
+    const bool hookImmediate = filterBvh && isImmediate;
+    const uint32_t workerSlot = gx_worker_pool_current_slot();
+
+    if (hookImmediate) {
+        initCsmShadowVtablesOnce();
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+            csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            g_csm_worker_accum[workerSlot] = {};
+        }
+        const uint32_t slot = csmShadowVtblSlot(csmFilterMode, csmCascadeIdx);
+        *reinterpret_cast<const void**>(pVisitor) = &g_csm_shadow_vtbl[slot][0];
+    }
+
+    auto* visBytes = static_cast<uint8_t*>(pVisitor);
+    visBytes[0x13] = 1u;
+
+    if (isImmediate) {
+        FastBvhTraverseCtx tc = makeFastBvhTraverseCtx(visBytes, csmFilterMode, csmCascadeIdx,
+                                                       workerSlot, xrayOn, xrayFn);
+        const bool startInside = (*reinterpret_cast<const int32_t*>(visBytes + 0x24) > 0);
+        const uint64_t tb0 = tc.xrayOn ? gx_adhoc_opt::ReadTsc() : 0ULL;
+        for (uint32_t i = 0u; i < job->subtreeCount; ++i) {
+            uint8_t* st = static_cast<uint8_t*>(job->subtrees[i]);
+            if (st != nullptr) {
+                if (*reinterpret_cast<const uintptr_t*>(st) == tc.bvhAVtbl) {
+                    traverseBvhTreeAFast(tc, st, startInside);
+                } else {
+                    auto* stVtbl = *reinterpret_cast<void** const*>(st);
+                    reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(stVtbl[0x30 / 8])(st, pVisitor);
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < job->leafHostCount; ++i) {
+            uint8_t* lh = static_cast<uint8_t*>(job->leafHosts[i]);
+            if (lh != nullptr) {
+                visitBvhNodeLeavesFast(tc, lh, startInside, 0u, 0xFFFFFFFFu);
+            }
+        }
+        if (job->pExtraTarget != nullptr) {
+            visitImmediateEntityFast(tc, static_cast<uint8_t*>(job->pExtraTarget) + 0x10, startInside);
+        }
+        if (tc.xrayOn) [[unlikely]] {
+            const uint64_t tb1 = gx_adhoc_opt::ReadTsc();
+            if (tb1 >= tb0) {
+                const uint64_t tot = tb1 - tb0;
+                const uint64_t treeOnly = (tot > tc.cycEmitTotal) ? (tot - tc.cycEmitTotal) : 0ULL;
+                if (treeOnly > 0ULL) {
+                    tc.xrayFn((0x05ULL << 56u) | 0x227e001ULL, treeOnly << 3u);
+                }
+            }
+        }
+    } else {
+        for (uint32_t i = 0u; i < job->subtreeCount; ++i) {
+            void* st = job->subtrees[i];
+            if (st != nullptr) {
+                auto* stVtbl = *reinterpret_cast<void** const*>(st);
+                reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(stVtbl[0x30 / 8])(st, pVisitor);
+            }
+        }
+        for (uint32_t i = 0u; i < job->leafHostCount; ++i) {
+            void* lh = job->leafHosts[i];
+            if (lh != nullptr) {
+                visitBvhOwnLeaves(static_cast<uint8_t*>(lh), visBytes);
+            }
+        }
+        if (job->pExtraTarget != nullptr) {
+            auto* visVtbl = *reinterpret_cast<void** const*>(pVisitor);
+            reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(visVtbl[0x58 / 8])(
+                pVisitor, static_cast<uint8_t*>(job->pExtraTarget) + 0x10);
+        }
+    }
+
+    if (hookImmediate) {
+        *reinterpret_cast<uintptr_t*>(pVisitor) = origVtbl;
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+            csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            const CsmVisitAccum local = g_csm_worker_accum[workerSlot];
+            if (job->splitGroupIdx < kMaxBvhSplitGroups) {
+                accumBvhSplitGroupCsmStats(job->splitGroupIdx, local);
+            } else {
+                commitCsmStaticSignature(csmFilterMode, csmCascadeIdx, local.staticXor,
+                                         local.staticCount, local.skipCount, local.dynCount);
+            }
+        }
+    } else if (filterBvh && origVtbl == GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor)) {
+        filterCsmVisitorJobList(pVisitor, csmFilterMode, csmCascadeIdx);
+    }
+}
+
+static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisitor) {
+    auto* lisBytes = static_cast<uint8_t*>(job->pTarget);
+    auto* visBytes = static_cast<uint8_t*>(pVisitor);
+    const uint64_t visMask = *reinterpret_cast<const uint64_t*>(visBytes + 0x08);
+    if ((*reinterpret_cast<const uint32_t*>(lisBytes + gx_csm::kFlatListenerDrawMaskOffset) &
+         static_cast<uint32_t>(visMask)) == 0u ||
+        (*reinterpret_cast<const uint32_t*>(lisBytes + gx_csm::kFlatListenerDrawMaskOffset + 4u) &
+         static_cast<uint32_t>(visMask >> 32)) == 0u) {
+        return;
+    }
+    visBytes[0x13] = 0u;
+    void** base = *reinterpret_cast<void***>(lisBytes + gx_csm::kFlatListenerBeginOffset);
+    void** endPtr = *reinterpret_cast<void***>(lisBytes + gx_csm::kFlatListenerEndOffset);
+    const uint32_t curCount = (endPtr > base) ? static_cast<uint32_t>(endPtr - base) : 0u;
+    const uint32_t stop = (job->rangeEnd < curCount) ? job->rangeEnd : curCount;
+    for (uint32_t i = job->rangeStart; i < stop; ++i) {
+        uint8_t* ent = static_cast<uint8_t*>(base[i]);
+        const uint64_t m = *reinterpret_cast<const uint64_t*>(ent + 0x20) & visMask;
+        if (static_cast<uint32_t>(m) != 0u && static_cast<uint32_t>(m >> 32) != 0u) {
+            auto* eVtbl = *reinterpret_cast<void** const*>(ent);
+            reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(eVtbl[0x18 / 8])(ent, pVisitor);
+        }
+    }
+}
+
 static void invokeBvhListenerWithCsmFilter(void* pListener, void* pVisitor,
                                            uint32_t csmFilterMode, uint32_t csmCascadeIdx) {
     const bool filterBvh =
@@ -555,31 +1491,47 @@ static void invokeBvhListenerWithCsmFilter(void* pListener, void* pVisitor,
     const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
     const bool hookImmediate =
         filterBvh && (origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
+    const uint32_t workerSlot = gx_worker_pool_current_slot();
+    const bool nestedParPossible =
+        (*reinterpret_cast<const uint8_t*>(GX_VMA(0x513ad1bULL)) == 0u);
 
     if (hookImmediate) {
         initCsmShadowVtablesOnce();
         if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
             csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
-            __atomic_store_n(&g_csm_visit_accum[csmCascadeIdx].staticXor, 0ULL, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_csm_visit_accum[csmCascadeIdx].staticCount, 0ULL, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_csm_visit_accum[csmCascadeIdx].skipCount, 0ULL, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_csm_visit_accum[csmCascadeIdx].dynCount, 0ULL, __ATOMIC_RELAXED);
+            if (nestedParPossible) {
+                for (uint32_t s = 0u; s < 16u; ++s) {
+                    g_csm_worker_accum[s] = {};
+                }
+            } else {
+                g_csm_worker_accum[workerSlot] = {};
+            }
         }
         const uint32_t slot = csmShadowVtblSlot(csmFilterMode, csmCascadeIdx);
         *reinterpret_cast<const void**>(pVisitor) = &g_csm_shadow_vtbl[slot][0];
     }
 
     void* lisVtbl = *reinterpret_cast<void**>(pListener);
-    (*reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(lisVtbl) + 0x10))(pListener, pVisitor);
+    (*reinterpret_cast<void (GX_SYSV_ABI **)(void*, void*)>(static_cast<uint8_t*>(lisVtbl) + 0x10))(pListener, pVisitor);
 
     if (hookImmediate) {
         *reinterpret_cast<uintptr_t*>(pVisitor) = origVtbl;
         if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
             csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
-            const uint64_t sx = __atomic_load_n(&g_csm_visit_accum[csmCascadeIdx].staticXor, __ATOMIC_RELAXED);
-            const uint64_t sc = __atomic_load_n(&g_csm_visit_accum[csmCascadeIdx].staticCount, __ATOMIC_RELAXED);
-            const uint64_t sk = __atomic_load_n(&g_csm_visit_accum[csmCascadeIdx].skipCount, __ATOMIC_RELAXED);
-            const uint64_t dc = __atomic_load_n(&g_csm_visit_accum[csmCascadeIdx].dynCount, __ATOMIC_RELAXED);
+            uint64_t sx = 0ULL, sc = 0ULL, sk = 0ULL, dc = 0ULL;
+            if (nestedParPossible) {
+                for (uint32_t s = 0u; s < 16u; ++s) {
+                    sx ^= g_csm_worker_accum[s].staticXor;
+                    sc += g_csm_worker_accum[s].staticCount;
+                    sk += g_csm_worker_accum[s].skipCount;
+                    dc += g_csm_worker_accum[s].dynCount;
+                }
+            } else {
+                sx = g_csm_worker_accum[workerSlot].staticXor;
+                sc = g_csm_worker_accum[workerSlot].staticCount;
+                sk = g_csm_worker_accum[workerSlot].skipCount;
+                dc = g_csm_worker_accum[workerSlot].dynCount;
+            }
             commitCsmStaticSignature(csmFilterMode, csmCascadeIdx, sx, sc, sk, dc);
         }
     } else if (filterBvh && origVtbl == GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor)) {
@@ -1349,38 +2301,106 @@ void sub_22956b0(void* pSelf) {
     void* pHeap688 = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
     uint32_t csmFilterMode = gx_csm::kCsmFilterFull;
     uint32_t csmCascadeIdx = 0u;
+    uint8_t jobKind = kJobKindFullListener;
+    uint8_t splitGroupIdx = 0xFFu;
+    uint8_t splitJobSlot = 0xFFu;
     // Guard against partial BB_GX_SKIP bisection skipping 0x2295500 (guest allocates 0x18-byte job
-    // without +0x18/+0x1c filter fields) while 0x22956b0 stays native.
+    // without +0x18..+0x97 extended fields) while 0x22956b0 stays native.
     if (__atomic_load_n(&g_csm_sub2295500_active, __ATOMIC_ACQUIRE) != 0u) {
-        csmFilterMode = *reinterpret_cast<const uint32_t*>(selfBytes + 0x18);
-        csmCascadeIdx = *reinterpret_cast<const uint32_t*>(selfBytes + 0x1c);
+        const auto* job = reinterpret_cast<const DeferredListenerJob*>(selfBytes);
+        csmFilterMode = job->csmFilterMode;
+        csmCascadeIdx = job->csmCascadeIdx;
+        jobKind = job->jobKind;
+        splitGroupIdx = job->splitGroupIdx;
+        splitJobSlot = job->splitJobSlot;
     }
+
+    const auto xray_fn = gx_adhoc_opt::XRayRecorder();
+    const bool xray_on = (xray_fn != nullptr) && gx_adhoc_opt::ShouldSampleXRay1of8();
 
     void* pCtx10 = *reinterpret_cast<void**>(selfBytes + 0x10);
     void* vtbl10 = *reinterpret_cast<void**>(pCtx10);
-    (*reinterpret_cast<void (**)(void*)>(static_cast<uint8_t*>(vtbl10) + 0x78))(pCtx10);
+    const uint64_t t0 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
+    (*reinterpret_cast<void (GX_SYSV_ABI **)(void*)>(static_cast<uint8_t*>(vtbl10) + 0x78))(pCtx10);
+    const uint64_t t1 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
 
-    void* pTarget08 = *reinterpret_cast<void**>(selfBytes + 0x08);
     void* pArg10 = *reinterpret_cast<void**>(selfBytes + 0x10);
-    invokeBvhListenerWithCsmFilter(pTarget08, pArg10, csmFilterMode, csmCascadeIdx);
+    uint64_t xray_visit_tag = (0x05ULL << 56u) | 0x2295002ULL;
+    if (jobKind == kJobKindBvhBatch) {
+        xray_visit_tag = (0x05ULL << 56u) | 0x2295100ULL;
+        executeBvhBatchWithCsmFilter(reinterpret_cast<const DeferredListenerJob*>(selfBytes),
+                                     pArg10, xray_on, xray_fn);
+    } else if (jobKind == kJobKindBvhLeafRange) {
+        xray_visit_tag = (0x05ULL << 56u) | 0x2295101ULL;
+        executeBvhLeafRangeWithCsmFilter(reinterpret_cast<const DeferredListenerJob*>(selfBytes),
+                                         pArg10, xray_on, xray_fn);
+    } else if (jobKind == kJobKindFlatRange) {
+        xray_visit_tag = (0x05ULL << 56u) | 0x2295102ULL;
+        executeFlatListenerRange(reinterpret_cast<const DeferredListenerJob*>(selfBytes), pArg10);
+    } else {
+        void* pTarget08 = *reinterpret_cast<void**>(selfBytes + 0x08);
+        if (xray_on && pTarget08 != nullptr) [[unlikely]] {
+            const uintptr_t vt_addr = *reinterpret_cast<const uintptr_t*>(pTarget08);
+            const uintptr_t img_base = GX_VMA(0ULL);
+            const uint64_t vt_off =
+                (img_base != 0u && vt_addr >= img_base && (vt_addr - img_base) < 0x08000000ULL)
+                    ? static_cast<uint64_t>(vt_addr - img_base)
+                    : (static_cast<uint64_t>(vt_addr) & 0x00FFFFFFFFFFFFFFULL);
+            xray_visit_tag = (0xF3ULL << 56u) | vt_off;
+        }
+        invokeBvhListenerWithCsmFilter(pTarget08, pArg10, csmFilterMode, csmCascadeIdx);
+    }
+    const uint64_t t2 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
 
     pCtx10 = *reinterpret_cast<void**>(selfBytes + 0x10);
     vtbl10 = *reinterpret_cast<void**>(pCtx10);
-    (*reinterpret_cast<void (**)(void*)>(static_cast<uint8_t*>(vtbl10) + 0x80))(pCtx10);
+    (*reinterpret_cast<void (GX_SYSV_ABI **)(void*)>(static_cast<uint8_t*>(vtbl10) + 0x80))(pCtx10);
+    const uint64_t t3 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
 
     pCtx10 = *reinterpret_cast<void**>(selfBytes + 0x10);
+    if (splitGroupIdx < kMaxBvhSplitGroups) {
+        void* myInstMgr = nullptr;
+        uint8_t* subPassCtx = nullptr;
+        if (pCtx10 != nullptr) {
+            subPassCtx = *reinterpret_cast<uint8_t**>(
+                static_cast<uint8_t*>(pCtx10) + gx_csm::kVisitorOwnedPassCtxOffset);
+            if (subPassCtx != nullptr &&
+                *reinterpret_cast<uint64_t*>(subPassCtx + gx_csm::kPassCtxParentRefOffset) == 0ULL) {
+                myInstMgr = *reinterpret_cast<void**>(subPassCtx + gx_csm::kPassCtxInstMgrOffset);
+                *reinterpret_cast<void**>(subPassCtx + gx_csm::kPassCtxInstMgrOffset) = nullptr;
+            }
+        }
+        void* mergedInstMgr = finishBvhSplitGroupJob(splitGroupIdx, splitJobSlot, myInstMgr);
+        if (mergedInstMgr != nullptr) {
+            if (subPassCtx != nullptr &&
+                *reinterpret_cast<uint64_t*>(subPassCtx + gx_csm::kPassCtxParentRefOffset) == 0ULL) {
+                *reinterpret_cast<void**>(subPassCtx + gx_csm::kPassCtxInstMgrOffset) = mergedInstMgr;
+            } else {
+                destroyAndFreeInstancingManager(mergedInstMgr);
+            }
+        }
+    }
+    const uint64_t t4 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
     if (pCtx10 != nullptr) {
         vtbl10 = *reinterpret_cast<void**>(pCtx10);
-        (*reinterpret_cast<void (**)(void*)>(vtbl10))(pCtx10);
+        (*reinterpret_cast<void (GX_SYSV_ABI **)(void*)>(vtbl10))(pCtx10);
         void* heapVtbl = *reinterpret_cast<void**>(pHeap688);
-        (*reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(heapVtbl) + 0x70))(pHeap688, pCtx10);
+        (*reinterpret_cast<void (GX_SYSV_ABI **)(void*, void*)>(static_cast<uint8_t*>(heapVtbl) + 0x70))(pHeap688, pCtx10);
         *reinterpret_cast<void**>(selfBytes + 0x10) = nullptr;
+    }
+    if (xray_on) [[unlikely]] {
+        const uint64_t t5 = gx_adhoc_opt::ReadTsc();
+        if (t1 >= t0) xray_fn((0x05ULL << 56u) | 0x2295001ULL, (t1 - t0) << 3u);
+        if (t2 >= t1) xray_fn(xray_visit_tag, (t2 - t1) << 3u);
+        if (t3 >= t2) xray_fn((0x05ULL << 56u) | 0x2295003ULL, (t3 - t2) << 3u);
+        if (t4 >= t3) xray_fn((0x05ULL << 56u) | 0x2295004ULL, (t4 - t3) << 3u);
+        if (t5 >= t4) xray_fn((0x05ULL << 56u) | 0x2295005ULL, (t5 - t4) << 3u);
     }
 
     void* pFreeHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
     *reinterpret_cast<uint64_t*>(selfBytes) = GX_VMA(0x5361010ULL);
     void* freeVtbl = *reinterpret_cast<void**>(pFreeHeap);
-    (*reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(freeVtbl) + 0x70))(pFreeHeap, selfBytes);
+    (*reinterpret_cast<void (GX_SYSV_ABI **)(void*, void*)>(static_cast<uint8_t*>(freeVtbl) + 0x70))(pFreeHeap, selfBytes);
 }
 
 // ============================================================================
@@ -1412,14 +2432,27 @@ void sub_2295500(void* pSelf, void* pContext) {
         }
     }
 
+    const bool bvhSplitOn = gx_adhoc_opt::BvhSplitEnabled();
+    auto submitDeferredJob = [](DeferredListenerJob* job) noexcept {
+        uint8_t* pGlobal6c8 = *reinterpret_cast<uint8_t**>(GX_VMA(0x55406c8ULL));
+        if (!gx_worker_pool_submit_fast_c0(pGlobal6c8 + 0x278, job)) {
+            uint8_t* pQueueOwner = *reinterpret_cast<uint8_t**>(pGlobal6c8 + 0x278);
+            sub_e47ab0(pQueueOwner + 0x18, job);
+        }
+        if (pGlobal6c8[0x2e0] != 0) {
+            *reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c31ULL)) = 1;
+        }
+        pGlobal6c8[0x2a9] = 1;
+    };
+
     uint8_t* selfBytes = static_cast<uint8_t*>(pSelf);
     void** pCur = *reinterpret_cast<void***>(selfBytes + 0x18);
     void** pEnd = *reinterpret_cast<void***>(selfBytes + 0x20);
     while (pCur != pEnd) {
         void* pListener = *pCur;
-        const bool isBvhListener =
-            (pListener != nullptr) &&
-            (*reinterpret_cast<uintptr_t*>(pListener) == GX_VMA(gx_csm::kVmaVtblSceneBvhListener));
+        const uintptr_t lisVtbl = pListener ? *reinterpret_cast<const uintptr_t*>(pListener) : 0ULL;
+        const bool isBvhListener = (lisVtbl == GX_VMA(gx_csm::kVmaVtblSceneBvhListener));
+        const bool isFlatListener = (lisVtbl == GX_VMA(gx_csm::kVmaVtblFlatListener));
         // StaticOnly pass builds the immutable MapPiece static CSM quadrant: skip dynamic flat
         // lists (Listener2) and SFX listeners completely.
         if (csmFilterMode == gx_csm::kCsmFilterStaticOnly && !isBvhListener) {
@@ -1427,7 +2460,7 @@ void sub_2295500(void* pSelf, void* pContext) {
             continue;
         }
         void* ctxVtbl = *reinterpret_cast<void**>(pContext);
-        uint8_t mode = (*reinterpret_cast<uint8_t (**)(void*)>(static_cast<uint8_t*>(ctxVtbl) + 0x48))(pContext);
+        uint8_t mode = (*reinterpret_cast<uint8_t (GX_SYSV_ABI **)(void*)>(static_cast<uint8_t*>(ctxVtbl) + 0x48))(pContext);
         if (mode == 1 && *reinterpret_cast<uint8_t*>(GX_VMA(0x513ad19ULL)) != 0 && *reinterpret_cast<uint8_t*>(GX_VMA(0x513ad1bULL)) != 0) {
             if (csmFilterMode == gx_csm::kCsmFilterStaticOnly) {
                 // Execute Pass A (StaticOnly) synchronously using the exact same cloned-visitor
@@ -1435,45 +2468,462 @@ void sub_2295500(void* pSelf, void* pContext) {
                 // Pass B (DynamicOverlay, passId=0x3d) calls sub_eac680 for the same cascade.
                 void* pHeap688 = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
                 ctxVtbl = *reinterpret_cast<void**>(pContext);
-                void* pClonedCtx = (*reinterpret_cast<void* (**)(void*, void*)>(
+                void* pClonedCtx = (*reinterpret_cast<void* (GX_SYSV_ABI **)(void*, void*)>(
                     static_cast<uint8_t*>(ctxVtbl) + 0x70))(pContext, pHeap688);
                 if (pClonedCtx != nullptr) {
                     void* clonedVtbl = *reinterpret_cast<void**>(pClonedCtx);
-                    (*reinterpret_cast<void (**)(void*)>(static_cast<uint8_t*>(clonedVtbl) + 0x78))(pClonedCtx);
+                    (*reinterpret_cast<void (GX_SYSV_ABI **)(void*)>(static_cast<uint8_t*>(clonedVtbl) + 0x78))(pClonedCtx);
                     invokeBvhListenerWithCsmFilter(pListener, pClonedCtx, csmFilterMode, csmCascadeIdx);
                     clonedVtbl = *reinterpret_cast<void**>(pClonedCtx);
-                    (*reinterpret_cast<void (**)(void*)>(static_cast<uint8_t*>(clonedVtbl) + 0x80))(pClonedCtx);
+                    (*reinterpret_cast<void (GX_SYSV_ABI **)(void*)>(static_cast<uint8_t*>(clonedVtbl) + 0x80))(pClonedCtx);
                     clonedVtbl = *reinterpret_cast<void**>(pClonedCtx);
-                    (*reinterpret_cast<void (**)(void*)>(clonedVtbl))(pClonedCtx);
+                    (*reinterpret_cast<void (GX_SYSV_ABI **)(void*)>(clonedVtbl))(pClonedCtx);
                     void* heapVtbl = *reinterpret_cast<void**>(pHeap688);
-                    (*reinterpret_cast<void (**)(void*, void*)>(static_cast<uint8_t*>(heapVtbl) + 0x70))(pHeap688, pClonedCtx);
+                    (*reinterpret_cast<void (GX_SYSV_ABI **)(void*, void*)>(static_cast<uint8_t*>(heapVtbl) + 0x70))(pHeap688, pClonedCtx);
                 }
                 ++pCur;
                 continue;
             }
-            void* pHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
-            void* heapVtbl = *reinterpret_cast<void**>(pHeap);
-            uint8_t* pJob = static_cast<uint8_t*>(
-                (*reinterpret_cast<void* (**)(void*, uint64_t, uint64_t)>(static_cast<uint8_t*>(heapVtbl) + 0x58))(pHeap, 0x20, 8));
-            if (pJob != nullptr) {
-                *reinterpret_cast<uint64_t*>(pJob + 0x00) = GX_VMA(0x5361010ULL);
-                *reinterpret_cast<void**>(pJob + 0x08) = pListener;
-                void* pCloneHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
-                ctxVtbl = *reinterpret_cast<void**>(pContext);
-                *reinterpret_cast<void**>(pJob + 0x10) =
-                    (*reinterpret_cast<void* (**)(void*, void*)>(static_cast<uint8_t*>(ctxVtbl) + 0x70))(pContext, pCloneHeap);
-                *reinterpret_cast<uint32_t*>(pJob + 0x18) = csmFilterMode;
-                *reinterpret_cast<uint32_t*>(pJob + 0x1c) = csmCascadeIdx;
+
+            const bool isImmediateVisitor =
+                (pContext != nullptr &&
+                 *reinterpret_cast<const uintptr_t*>(pContext) ==
+                     GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
+            bool dispatched = false;
+
+            // 1. Parallel SceneBvhListener subtree splitting (eliminates single-thread BVH straggler)
+            if (bvhSplitOn && isBvhListener && isImmediateVisitor) {
+                auto* lisBytes = static_cast<uint8_t*>(pListener);
+                auto* visBytes = static_cast<uint8_t*>(pContext);
+                void* pRoot = *reinterpret_cast<void**>(lisBytes + gx_csm::kBvhListenerRootOffset);
+                void* pExtra = *reinterpret_cast<void**>(lisBytes + gx_csm::kBvhListenerExtraOffset);
+                const uint64_t visMask = *reinterpret_cast<const uint64_t*>(visBytes + 0x08);
+                const bool occEnabled =
+                    ((*reinterpret_cast<uint8_t (GX_SYSV_ABI **)(void*)>(
+                          static_cast<uint8_t*>(ctxVtbl) + 0x30))(pContext) != 0u);
+                const uintptr_t bvhAVtbl = GX_VMA(gx_csm::kVmaVtblBvhTreeA);
+                const uintptr_t bvhBVtbl = GX_VMA(gx_csm::kVmaVtblBvhTreeB);
+                const uint32_t maxJobs = (csmFilterMode == gx_csm::kCsmFilterFull) ? kMaxBvhSplitJobs : 8u;
+
+                constexpr uint32_t kFrontierCap = 64u;
+                void* frontier[kFrontierCap];
+                uint32_t frontierCount = 0u;
+                void* leafHosts[kFrontierCap];
+                uint32_t leafHostCount = 0u;
+                bool recognizedRoot = false;
+
+                if (pRoot != nullptr) {
+                    const uintptr_t rVtbl = *reinterpret_cast<const uintptr_t*>(pRoot);
+                    if (rVtbl == bvhBVtbl) {
+                        recognizedRoot = true;
+                        auto* rb = static_cast<uint8_t*>(pRoot);
+                        void* pChildTree = *reinterpret_cast<void**>(rb + gx_csm::kBvhTreeBChildTreeOffset);
+                        if (pChildTree != nullptr) {
+                            frontier[frontierCount++] = pChildTree;
+                        }
+                        if (bvhNodePassesReadOnlyFilters(rb, visMask, occEnabled, visBytes) &&
+                            *reinterpret_cast<void**>(rb + gx_csm::kBvhLeavesEndOffset) !=
+                                *reinterpret_cast<void**>(rb + gx_csm::kBvhLeavesBeginOffset)) {
+                            leafHosts[leafHostCount++] = pRoot;
+                        }
+                    } else if (rVtbl == bvhAVtbl) {
+                        recognizedRoot = true;
+                        frontier[frontierCount++] = pRoot;
+                    }
+                }
+
+                if (recognizedRoot) {
+                    // Bloodborne's Yharnam octree splits down to 3 entities (0x513ad2c=3), so indoor
+                    // rooms (Iosefka's Clinic, Lecture Building) sit 4..8 levels deep inside a single
+                    // outer octant. Descend up to 12 BFS waves until the frontier reaches ~48 visible
+                    // subtrees so LPT scheduling spreads dense room subtrees evenly across 12 workers.
+                    const uint32_t targetFrontier = (maxJobs >= 10u) ? 48u : (maxJobs * 3u);
+                    for (uint32_t wave = 0u; wave < 12u && frontierCount > 0u && frontierCount < targetFrontier; ++wave) {
+                        void* nextFrontier[kFrontierCap];
+                        uint32_t nextCount = 0u;
+                        bool expandedAny = false;
+                        for (uint32_t i = 0u; i < frontierCount; ++i) {
+                            auto* nb = static_cast<uint8_t*>(frontier[i]);
+                            if (*reinterpret_cast<const uintptr_t*>(nb) != bvhAVtbl) {
+                                if (nextCount < kFrontierCap) {
+                                    nextFrontier[nextCount++] = nb;
+                                }
+                                continue;
+                            }
+                            if (!bvhNodePassesReadOnlyFilters(nb, visMask, occEnabled, visBytes)) {
+                                continue; // Pruned by mask, occlusion, or frustum
+                            }
+                            void** chBegin = *reinterpret_cast<void***>(nb + gx_csm::kBvhChildrenBeginOffset);
+                            void** chEnd = *reinterpret_cast<void***>(nb + gx_csm::kBvhChildrenEndOffset);
+                            const uint32_t chCount =
+                                (chEnd > chBegin) ? static_cast<uint32_t>(chEnd - chBegin) : 0u;
+                            const bool hasLeaves =
+                                (*reinterpret_cast<void**>(nb + gx_csm::kBvhLeavesEndOffset) !=
+                                 *reinterpret_cast<void**>(nb + gx_csm::kBvhLeavesBeginOffset)) &&
+                                ((*reinterpret_cast<const uint32_t*>(nb + gx_csm::kBvhLeafMaskOffset) &
+                                  static_cast<uint32_t>(visMask)) != 0u) &&
+                                ((*reinterpret_cast<const uint32_t*>(nb + gx_csm::kBvhLeafMaskOffset + 4u) &
+                                  static_cast<uint32_t>(visMask >> 32)) != 0u);
+                            const uint32_t rem = frontierCount - 1u - i;
+                            if (chCount > 0u && nextCount + chCount + rem <= kFrontierCap &&
+                                (!hasLeaves || leafHostCount < kFrontierCap)) {
+                                if (hasLeaves) {
+                                    leafHosts[leafHostCount++] = nb;
+                                }
+                                for (uint32_t c = 0u; c < chCount; ++c) {
+                                    void* ch = chBegin[c];
+                                    if (ch == nullptr) {
+                                        continue;
+                                    }
+                                    if (*reinterpret_cast<const uintptr_t*>(ch) == bvhAVtbl &&
+                                        !bvhNodePassesReadOnlyFilters(static_cast<const uint8_t*>(ch),
+                                                                      visMask, occEnabled, visBytes)) {
+                                        continue;
+                                    }
+                                    nextFrontier[nextCount++] = ch;
+                                }
+                                expandedAny = true;
+                            } else if (chCount == 0u && hasLeaves && leafHostCount < kFrontierCap) {
+                                leafHosts[leafHostCount++] = nb;
+                                expandedAny = true;
+                            } else if (nextCount < kFrontierCap) {
+                                nextFrontier[nextCount++] = nb;
+                            }
+                        }
+                        frontierCount = nextCount;
+                        for (uint32_t i = 0u; i < nextCount; ++i) {
+                            frontier[i] = nextFrontier[i];
+                        }
+                        if (!expandedAny) {
+                            break;
+                        }
+                    }
+
+                    // Special case: if expansion reduced to 0 subtrees and a single huge leafHost
+                    // (e.g., an indoor room whose props sit in one BVH leaf node >= 32 entities),
+                    // split that leaf node's `[+0x28 .. +0x30)` array by range across up to 6 workers.
+                    if (frontierCount == 0u && leafHostCount == 1u) {
+                        auto* lh = static_cast<uint8_t*>(leafHosts[0]);
+                        void** lb = *reinterpret_cast<void***>(lh + gx_csm::kBvhLeavesBeginOffset);
+                        void** le = *reinterpret_cast<void***>(lh + gx_csm::kBvhLeavesEndOffset);
+                        const uint32_t lcnt = (le > lb) ? static_cast<uint32_t>(le - lb) : 0u;
+                        if (lcnt >= 32u) {
+                            uint32_t numJobs = (lcnt + 15u) / 16u;
+                            if (numJobs > 6u) {
+                                numJobs = 6u;
+                            }
+                            const uint32_t chunk = (lcnt + numJobs - 1u) / numJobs;
+                            const uint32_t actualJobs = (lcnt + chunk - 1u) / chunk;
+                            const bool hasCsmSig =
+                                (csmFilterMode == gx_csm::kCsmFilterDynamicOnly && csmCascadeIdx < 4u);
+                            uint8_t splitGroupIdx = 0xFFu;
+                            bool groupOk = true;
+                            if (actualJobs > 1u) {
+                                splitGroupIdx = allocBvhSplitGroup(actualJobs, csmFilterMode, csmCascadeIdx, hasCsmSig);
+                                if (hasCsmSig && splitGroupIdx >= kMaxBvhSplitGroups) {
+                                    groupOk = false;
+                                }
+                            }
+                            if (groupOk) {
+                                void* pHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
+                                void* heapVtbl = *reinterpret_cast<void**>(pHeap);
+                                auto allocFn = *reinterpret_cast<void* (GX_SYSV_ABI **)(void*, uint64_t, uint64_t)>(
+                                    static_cast<uint8_t*>(heapVtbl) + 0x58);
+                                auto cloneFn = *reinterpret_cast<void* (GX_SYSV_ABI **)(void*, void*)>(
+                                    static_cast<uint8_t*>(ctxVtbl) + 0x70);
+                                DeferredListenerJob* jobs[6] = {};
+                                uint32_t created = 0u;
+                                bool allOk = true;
+                                for (uint32_t start = 0u; start < lcnt; start += chunk) {
+                                    const uint32_t stop = (start + chunk < lcnt) ? (start + chunk) : lcnt;
+                                    auto* job = static_cast<DeferredListenerJob*>(
+                                        allocFn(pHeap, sizeof(DeferredListenerJob), 8));
+                                    if (job == nullptr) {
+                                        allOk = false;
+                                        break;
+                                    }
+                                    std::memset(job, 0, sizeof(DeferredListenerJob));
+                                    job->vtbl = GX_VMA(0x5361010ULL);
+                                    job->pTarget = lh;
+                                    job->csmFilterMode = csmFilterMode;
+                                    job->csmCascadeIdx = csmCascadeIdx;
+                                    job->jobKind = kJobKindBvhLeafRange;
+                                    job->splitGroupIdx = splitGroupIdx;
+                                    job->splitJobSlot = static_cast<uint8_t>(created);
+                                    job->rangeStart = start;
+                                    job->rangeEnd = stop;
+                                    jobs[created++] = job;
+                                }
+                                if (allOk && created == actualJobs) {
+                                    jobs[0]->pExtraTarget = pExtra;
+                                    for (uint32_t j = 0u; j < created; ++j) {
+                                        jobs[j]->pClonedCtx = cloneFn(pContext, pHeap);
+                                        submitDeferredJob(jobs[j]);
+                                    }
+                                    dispatched = true;
+                                } else {
+                                    auto freeFn = *reinterpret_cast<void (GX_SYSV_ABI **)(void*, void*)>(
+                                        static_cast<uint8_t*>(heapVtbl) + 0x70);
+                                    for (uint32_t j = 0u; j < created; ++j) {
+                                        if (jobs[j] != nullptr) {
+                                            freeFn(pHeap, jobs[j]);
+                                        }
+                                    }
+                                    if (splitGroupIdx < kMaxBvhSplitGroups) {
+                                        __atomic_store_n(&g_bvh_split_groups[splitGroupIdx].inUse, 0u, __ATOMIC_RELEASE);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!dispatched && frontierCount == 0u && leafHostCount == 0u && pExtra == nullptr) {
+                        if (csmFilterMode == gx_csm::kCsmFilterDynamicOnly && csmCascadeIdx < 4u) {
+                            commitCsmStaticSignature(csmFilterMode, csmCascadeIdx, 0ULL, 0ULL, 0ULL, 0ULL);
+                        }
+                        dispatched = true;
+                    } else if (!dispatched) {
+                        const uint32_t totalUnits = frontierCount + leafHostCount;
+                        uint32_t numJobs = (frontierCount >= 2u) ? frontierCount : ((totalUnits >= 2u) ? totalUnits : 1u);
+                        if (numJobs > maxJobs) {
+                            numJobs = maxJobs;
+                        }
+                        const uint32_t minJobsForSubtrees =
+                            (frontierCount + kMaxBvhSubtreesPerJob - 1u) / kMaxBvhSubtreesPerJob;
+                        const uint32_t minJobsForLeaves =
+                            (leafHostCount + kMaxBvhLeafHostsPerJob - 1u) / kMaxBvhLeafHostsPerJob;
+                        if (numJobs < minJobsForSubtrees) {
+                            numJobs = minJobsForSubtrees;
+                        }
+                        if (numJobs < minJobsForLeaves) {
+                            numJobs = minJobsForLeaves;
+                        }
+                        if (numJobs <= maxJobs) {
+                            const bool hasCsmSig =
+                                (csmFilterMode == gx_csm::kCsmFilterDynamicOnly && csmCascadeIdx < 4u);
+                            uint8_t splitGroupIdx = 0xFFu;
+                            bool groupOk = true;
+                            if (numJobs > 1u) {
+                                splitGroupIdx = allocBvhSplitGroup(numJobs, csmFilterMode, csmCascadeIdx, hasCsmSig);
+                                if (hasCsmSig && splitGroupIdx >= kMaxBvhSplitGroups) {
+                                    groupOk = false;
+                                }
+                            }
+                            if (groupOk) {
+                                void* pHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
+                                void* heapVtbl = *reinterpret_cast<void**>(pHeap);
+                                auto allocFn = *reinterpret_cast<void* (GX_SYSV_ABI **)(void*, uint64_t, uint64_t)>(
+                                    static_cast<uint8_t*>(heapVtbl) + 0x58);
+                                auto cloneFn = *reinterpret_cast<void* (GX_SYSV_ABI **)(void*, void*)>(
+                                    static_cast<uint8_t*>(ctxVtbl) + 0x70);
+
+                                DeferredListenerJob* jobs[kMaxBvhSplitJobs] = {};
+                                bool allAllocated = true;
+                                for (uint32_t j = 0u; j < numJobs; ++j) {
+                                    auto* job = static_cast<DeferredListenerJob*>(
+                                        allocFn(pHeap, sizeof(DeferredListenerJob), 8));
+                                    if (job == nullptr) {
+                                        allAllocated = false;
+                                        break;
+                                    }
+                                    std::memset(job, 0, sizeof(DeferredListenerJob));
+                                    job->vtbl = GX_VMA(0x5361010ULL);
+                                    job->pTarget = pListener;
+                                    job->csmFilterMode = csmFilterMode;
+                                    job->csmCascadeIdx = csmCascadeIdx;
+                                    job->jobKind = kJobKindBvhBatch;
+                                    job->splitGroupIdx = splitGroupIdx;
+                                    job->splitJobSlot = static_cast<uint8_t>(j);
+                                    jobs[j] = job;
+                                }
+                                if (allAllocated) {
+                                    // LPT weighted bin-packing: estimate each subtree/leafHost weight
+                                    // from its immediate children & leaf count so dense rooms never
+                                    // stack onto one straggler worker (`MainSpin oth`).
+                                    uint32_t jobLoad[kMaxBvhSplitJobs] = {};
+                                    struct WeightedItem {
+                                        void* ptr;
+                                        uint32_t w;
+                                    };
+                                    WeightedItem fItems[kFrontierCap];
+                                    for (uint32_t i = 0u; i < frontierCount; ++i) {
+                                        auto* nb = static_cast<uint8_t*>(frontier[i]);
+                                        uint32_t w = 2u;
+                                        if (*reinterpret_cast<const uintptr_t*>(nb) == bvhAVtbl) {
+                                            void** cb = *reinterpret_cast<void***>(nb + gx_csm::kBvhChildrenBeginOffset);
+                                            void** ce = *reinterpret_cast<void***>(nb + gx_csm::kBvhChildrenEndOffset);
+                                            void** lb = *reinterpret_cast<void***>(nb + gx_csm::kBvhLeavesBeginOffset);
+                                            void** le = *reinterpret_cast<void***>(nb + gx_csm::kBvhLeavesEndOffset);
+                                            const uint32_t cc = (ce > cb) ? static_cast<uint32_t>(ce - cb) : 0u;
+                                            const uint32_t lc = (le > lb) ? static_cast<uint32_t>(le - lb) : 0u;
+                                            w = cc * 4u + lc + 1u;
+                                        }
+                                        fItems[i] = {frontier[i], w};
+                                    }
+                                    // Insertion-sort descending by weight (N <= 64).
+                                    for (uint32_t i = 1u; i < frontierCount; ++i) {
+                                        const WeightedItem key = fItems[i];
+                                        uint32_t j = i;
+                                        while (j > 0u && fItems[j - 1u].w < key.w) {
+                                            fItems[j] = fItems[j - 1u];
+                                            --j;
+                                        }
+                                        fItems[j] = key;
+                                    }
+                                    for (uint32_t i = 0u; i < frontierCount; ++i) {
+                                        uint32_t best = 0u;
+                                        uint32_t bestLoad = 0xFFFFFFFFu;
+                                        for (uint32_t j = 0u; j < numJobs; ++j) {
+                                            if (jobs[j]->subtreeCount < kMaxBvhSubtreesPerJob &&
+                                                jobLoad[j] < bestLoad) {
+                                                bestLoad = jobLoad[j];
+                                                best = j;
+                                            }
+                                        }
+                                        jobs[best]->subtrees[jobs[best]->subtreeCount++] = fItems[i].ptr;
+                                        jobLoad[best] += fItems[i].w;
+                                    }
+                                    for (uint32_t i = 0u; i < leafHostCount; ++i) {
+                                        auto* nb = static_cast<uint8_t*>(leafHosts[i]);
+                                        void** lb = *reinterpret_cast<void***>(nb + gx_csm::kBvhLeavesBeginOffset);
+                                        void** le = *reinterpret_cast<void***>(nb + gx_csm::kBvhLeavesEndOffset);
+                                        const uint32_t lw = (le > lb) ? static_cast<uint32_t>(le - lb) + 1u : 1u;
+                                        uint32_t best = 0u;
+                                        uint32_t bestLoad = 0xFFFFFFFFu;
+                                        for (uint32_t j = 0u; j < numJobs; ++j) {
+                                            if (jobs[j]->leafHostCount < kMaxBvhLeafHostsPerJob &&
+                                                jobLoad[j] < bestLoad) {
+                                                bestLoad = jobLoad[j];
+                                                best = j;
+                                            }
+                                        }
+                                        jobs[best]->leafHosts[jobs[best]->leafHostCount++] = leafHosts[i];
+                                        jobLoad[best] += lw;
+                                    }
+                                    jobs[0]->pExtraTarget = pExtra;
+                                    for (uint32_t j = 0u; j < numJobs; ++j) {
+                                        jobs[j]->pClonedCtx = cloneFn(pContext, pHeap);
+                                        submitDeferredJob(jobs[j]);
+                                    }
+                                    dispatched = true;
+                                } else {
+                                    // Extremely rare OOM: clean up partial allocations and fall back.
+                                    auto freeFn = *reinterpret_cast<void (GX_SYSV_ABI **)(void*, void*)>(
+                                        static_cast<uint8_t*>(heapVtbl) + 0x70);
+                                    for (uint32_t j = 0u; j < numJobs; ++j) {
+                                        if (jobs[j] != nullptr) {
+                                            freeFn(pHeap, jobs[j]);
+                                        }
+                                    }
+                                    if (splitGroupIdx < kMaxBvhSplitGroups) {
+                                        __atomic_store_n(&g_bvh_split_groups[splitGroupIdx].inUse, 0u, __ATOMIC_RELEASE);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            uint8_t* pGlobal6c8 = *reinterpret_cast<uint8_t**>(GX_VMA(0x55406c8ULL));
-            if (!gx_worker_pool_submit_fast_c0(pGlobal6c8 + 0x278, pJob)) {
-                uint8_t* pQueueOwner = *reinterpret_cast<uint8_t**>(pGlobal6c8 + 0x278);
-                sub_e47ab0(pQueueOwner + 0x18, pJob);
+
+            // 2. Parallel FlatListener range splitting (skip masked/empty; split >= 48 entities)
+            if (!dispatched && bvhSplitOn && isFlatListener && isImmediateVisitor) {
+                auto* lisBytes = static_cast<uint8_t*>(pListener);
+                auto* visBytes = static_cast<uint8_t*>(pContext);
+                const uint64_t visMask = *reinterpret_cast<const uint64_t*>(visBytes + 0x08);
+                if ((*reinterpret_cast<const uint32_t*>(lisBytes + gx_csm::kFlatListenerDrawMaskOffset) &
+                     static_cast<uint32_t>(visMask)) == 0u ||
+                    (*reinterpret_cast<const uint32_t*>(lisBytes + gx_csm::kFlatListenerDrawMaskOffset + 4u) &
+                     static_cast<uint32_t>(visMask >> 32)) == 0u) {
+                    dispatched = true; // DrawMask rejects entire FlatListener
+                } else {
+                    void** base = *reinterpret_cast<void***>(lisBytes + gx_csm::kFlatListenerBeginOffset);
+                    void** endPtr = *reinterpret_cast<void***>(lisBytes + gx_csm::kFlatListenerEndOffset);
+                    const uint32_t count = (endPtr > base) ? static_cast<uint32_t>(endPtr - base) : 0u;
+                    if (count == 0u) {
+                        dispatched = true;
+                    } else if (count >= 24u) {
+                        uint32_t numJobs = (count + 15u) / 16u;
+                        if (numJobs > kMaxFlatSplitJobs) {
+                            numJobs = kMaxFlatSplitJobs;
+                        }
+                        const uint32_t chunk = (count + numJobs - 1u) / numJobs;
+                        uint32_t actualJobs = (count + chunk - 1u) / chunk;
+                        uint8_t splitGroupIdx = (actualJobs > 1u)
+                            ? allocBvhSplitGroup(actualJobs, csmFilterMode, csmCascadeIdx, false)
+                            : 0xFFu;
+                        void* pHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
+                        void* heapVtbl = *reinterpret_cast<void**>(pHeap);
+                        auto allocFn = *reinterpret_cast<void* (GX_SYSV_ABI **)(void*, uint64_t, uint64_t)>(
+                            static_cast<uint8_t*>(heapVtbl) + 0x58);
+                        auto cloneFn = *reinterpret_cast<void* (GX_SYSV_ABI **)(void*, void*)>(
+                            static_cast<uint8_t*>(ctxVtbl) + 0x70);
+                        DeferredListenerJob* jobs[kMaxFlatSplitJobs] = {};
+                        uint32_t created = 0u;
+                        bool allOk = true;
+                        for (uint32_t start = 0u; start < count; start += chunk) {
+                            const uint32_t stop = (start + chunk < count) ? (start + chunk) : count;
+                            auto* job = static_cast<DeferredListenerJob*>(
+                                allocFn(pHeap, sizeof(DeferredListenerJob), 8));
+                            if (job == nullptr) {
+                                allOk = false;
+                                break;
+                            }
+                            std::memset(job, 0, sizeof(DeferredListenerJob));
+                            job->vtbl = GX_VMA(0x5361010ULL);
+                            job->pTarget = pListener;
+                            job->csmFilterMode = csmFilterMode;
+                            job->csmCascadeIdx = csmCascadeIdx;
+                            job->jobKind = kJobKindFlatRange;
+                            job->splitGroupIdx = splitGroupIdx;
+                            job->splitJobSlot = static_cast<uint8_t>(created);
+                            job->rangeStart = start;
+                            job->rangeEnd = stop;
+                            jobs[created++] = job;
+                        }
+                        if (allOk && created == actualJobs) {
+                            for (uint32_t j = 0u; j < created; ++j) {
+                                jobs[j]->pClonedCtx = cloneFn(pContext, pHeap);
+                                submitDeferredJob(jobs[j]);
+                            }
+                            dispatched = true;
+                        } else {
+                            auto freeFn = *reinterpret_cast<void (GX_SYSV_ABI **)(void*, void*)>(
+                                static_cast<uint8_t*>(heapVtbl) + 0x70);
+                            for (uint32_t j = 0u; j < created; ++j) {
+                                if (jobs[j] != nullptr) {
+                                    freeFn(pHeap, jobs[j]);
+                                }
+                            }
+                            if (splitGroupIdx < kMaxBvhSplitGroups) {
+                                __atomic_store_n(&g_bvh_split_groups[splitGroupIdx].inUse, 0u, __ATOMIC_RELEASE);
+                            }
+                        }
+                    }
+                }
             }
-            if (pGlobal6c8[0x2e0] != 0) {
-                *reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c31ULL)) = 1;
+
+            // 3. Stock unsplit listener job fallback
+            if (!dispatched) {
+                void* pHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
+                void* heapVtbl = *reinterpret_cast<void**>(pHeap);
+                auto* job = static_cast<DeferredListenerJob*>(
+                    (*reinterpret_cast<void* (GX_SYSV_ABI **)(void*, uint64_t, uint64_t)>(
+                        static_cast<uint8_t*>(heapVtbl) + 0x58))(pHeap, sizeof(DeferredListenerJob), 8));
+                if (job != nullptr) {
+                    std::memset(job, 0, sizeof(DeferredListenerJob));
+                    job->vtbl = GX_VMA(0x5361010ULL);
+                    job->pTarget = pListener;
+                    void* pCloneHeap = *reinterpret_cast<void**>(GX_VMA(0x5540688ULL));
+                    ctxVtbl = *reinterpret_cast<void**>(pContext);
+                    job->pClonedCtx = (*reinterpret_cast<void* (GX_SYSV_ABI **)(void*, void*)>(
+                        static_cast<uint8_t*>(ctxVtbl) + 0x70))(pContext, pCloneHeap);
+                    job->csmFilterMode = csmFilterMode;
+                    job->csmCascadeIdx = csmCascadeIdx;
+                    job->jobKind = kJobKindFullListener;
+                    job->splitGroupIdx = 0xFFu;
+                    submitDeferredJob(job);
+                }
             }
-            pGlobal6c8[0x2a9] = 1;
         } else {
             invokeBvhListenerWithCsmFilter(pListener, pContext, csmFilterMode, csmCascadeIdx);
         }

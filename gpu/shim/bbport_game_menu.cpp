@@ -361,20 +361,6 @@ enum class ControlsRowKind {
     CameraAdjust,
     LoadingTipsTimer,
 };
-constexpr int CameraDistanceSteps[] = {75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150};
-constexpr int CameraDistanceStepCount = int(sizeof(CameraDistanceSteps) / sizeof(CameraDistanceSteps[0]));
-int NearestCameraDistanceIndex(int pct) {
-    int best = 0;
-    int best_diff = std::abs(CameraDistanceSteps[0] - pct);
-    for (int i = 1; i < CameraDistanceStepCount; ++i) {
-        const int diff = std::abs(CameraDistanceSteps[i] - pct);
-        if (diff < best_diff) {
-            best = i;
-            best_diff = diff;
-        }
-    }
-    return best;
-}
 struct ControlsRowDesc {
     ControlsRowKind kind = ControlsRowKind::ControlType;
     int bind_idx = -1;
@@ -442,11 +428,12 @@ bool IsControlsBindable(ControlsRowKind k) {
 }
 bool IsControlsSlider(ControlsRowKind k) {
     return k == ControlsRowKind::MouseSpeed || k == ControlsRowKind::Vibration ||
-           k == ControlsRowKind::CameraSens || k == ControlsRowKind::CameraFov;
+           k == ControlsRowKind::CameraSens || k == ControlsRowKind::CameraFov ||
+           k == ControlsRowKind::CameraDistance;
 }
 bool IsControlsSelectChoice(ControlsRowKind k) {
     return k == ControlsRowKind::ControlType || k == ControlsRowKind::MenuMouseCursor ||
-           k == ControlsRowKind::CameraDistance || k == ControlsRowKind::CameraFollow ||
+           k == ControlsRowKind::CameraFollow ||
            k == ControlsRowKind::CameraX || k == ControlsRowKind::CameraY ||
            k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
            k == ControlsRowKind::LoadingTipsTimer;
@@ -548,8 +535,11 @@ int applied[FieldCount]; // what Poll applied last
 std::atomic<bool> values_valid{false};
 constexpr float SharpnessStep = 0.2f; // the game's slider: 0..10 -> 0.0 .. 2.0
 constexpr int SharpnessSteps = 11;
-constexpr float MouseSensStep = 0.2f; // 0 off, 1..10 -> 0.2 .. 2.0
-constexpr int MouseSensSteps = 11;
+// 0..10 -> 0.20x .. 2.00x (5 = 1.00x default); 0 is minimum usable speed, never camera lock.
+constexpr float MouseSensTable[] = {
+    0.20f, 0.35f, 0.50f, 0.65f, 0.80f, 1.00f, 1.20f, 1.40f, 1.60f, 1.80f, 2.00f,
+};
+constexpr int MouseSensSteps = int(sizeof(MouseSensTable) / sizeof(MouseSensTable[0]));
 constexpr int LodValues[] = {-2, 0, 1, 2};
 /// The resolution row's values: the outputs of the aspect ratio it shows (value i: entry i). Set
 /// when the page is built and when another aspect ratio is chosen on it (RefreshOutputRow, the
@@ -1489,19 +1479,24 @@ void PlayMenuStepSound() {
 }
 
 int CurrentMouseSpeedStep() {
-    const auto& s = BbSettings::Get();
-    return s.mouse_look
-               ? std::clamp(int(std::lround(s.mouse_sensitivity / MouseSensStep)), 1, MouseSensSteps - 1)
-               : 0;
+    const float sens = BbSettings::Get().mouse_sensitivity.load(std::memory_order_relaxed);
+    int best = 0;
+    float best_diff = std::fabs(sens - MouseSensTable[0]);
+    for (int i = 1; i < MouseSensSteps; ++i) {
+        const float diff = std::fabs(sens - MouseSensTable[i]);
+        if (diff < best_diff) {
+            best_diff = diff;
+            best = i;
+        }
+    }
+    return best;
 }
 
 void SetMouseSpeedStep(int step) {
     auto& s = BbSettings::Get();
     step = std::clamp(step, 0, MouseSensSteps - 1);
-    s.mouse_look = step != 0;
-    if (step != 0) {
-        s.mouse_sensitivity = step * MouseSensStep;
-    }
+    s.mouse_look = true;
+    s.mouse_sensitivity = MouseSensTable[step];
     BbSettings::Save();
 }
 
@@ -1575,8 +1570,8 @@ void RefreshSlotTexts(int slot) {
     if (desc.kind == ControlsRowKind::MouseSpeed) {
         SetDynamic(name_id, "Mouse Speed", "Чувствит. мыши");
         SetDynamic(help_id,
-                   "Mouse camera sensitivity (Left/Right): 0 mouse look off, 5 default (1.0x), 10 fast (2.0x)",
-                   "Чувствительность камеры мыши (Влево/Вправо): 0 выкл, 5 обычная (1.0x), 10 быстрая (2.0x)");
+                   "Mouse camera sensitivity (Left/Right): 0 slow (0.2x), 5 default (1.0x), 10 fast (2.0x)",
+                   "Чувствительность камеры мыши (Влево/Вправо): 0 медленно (0.2x), 5 обычная (1.0x), 10 быстрая (2.0x)");
         const int step = CurrentMouseSpeedStep();
         const std::string txt = fmt::format("{}", step);
         SetDynamic(val_id, txt.c_str(), txt.c_str());
@@ -1614,10 +1609,10 @@ void RefreshSlotTexts(int slot) {
                                  : (16.0f / 9.0f);
         const int hfov = int(std::lround(BbCameraFollow::EffectiveHorizontalFovDegrees(float(fov), aspect)));
         const std::string en_help = fmt::format(
-            "Vertical FOV: {} deg ({} deg horiz., default 43). Live; cutscenes & Monocular unaffected",
+            "Vertical FOV: {} deg ({} deg horiz., default 45). Live; cutscenes & Monocular unaffected",
             fov, hfov);
         const std::string ru_help = fmt::format(
-            "Вертикальный FOV: {} град. ({} гориз., станд. 43). На лету; катсцены и монокль не затронуты",
+            "Вертикальный FOV: {} град. ({} гориз., станд. 45). На лету; катсцены и монокль не затронуты",
             fov, hfov);
         SetDynamic(help_id, en_help.c_str(), ru_help.c_str());
         const std::string txt = fmt::format("{}", fov);
@@ -1627,19 +1622,18 @@ void RefreshSlotTexts(int slot) {
 
     if (desc.kind == ControlsRowKind::CameraDistance) {
         SetDynamic(name_id, "Camera Distance", "Дальность камеры");
-        SetDynamic(help_id,
-                   "Follow-camera arm distance (default 100%). Zooms out without wide-angle distortion; preserves lock-on range",
-                   "Дистанция камеры от персонажа (станд. 100%). Отдаляет без искажения линзы и сохраняет дальность захвата");
         const int pct = std::clamp(BbSettings::Get().camera_distance.load(std::memory_order_relaxed),
                                    BbSettings::Values::CameraDistanceMin,
                                    BbSettings::Values::CameraDistanceMax);
-        const std::string en = pct == BbSettings::Values::CameraDistanceDefault
-                                   ? "100% (Default)"
-                                   : fmt::format("{}%", pct);
-        const std::string ru = pct == BbSettings::Values::CameraDistanceDefault
-                                   ? "100% (Станд.)"
-                                   : fmt::format("{}%", pct);
-        SetDynamic(val_id, en.c_str(), ru.c_str());
+        const std::string en_help = fmt::format(
+            "Follow-camera arm distance: {}% (default 100%, range 25..250%). Zooms without wide-angle distortion",
+            pct);
+        const std::string ru_help = fmt::format(
+            "Дистанция камеры: {}% (станд. 100%, диапазон 25..250%). Отдаляет без искажения линзы",
+            pct);
+        SetDynamic(help_id, en_help.c_str(), ru_help.c_str());
+        const std::string txt = fmt::format("{}%", pct);
+        SetDynamic(val_id, txt.c_str(), txt.c_str());
         return;
     }
 
@@ -1709,6 +1703,10 @@ int GetItemSliderValue(ControlsRowKind kind) {
         return std::clamp(BbSettings::Get().camera_fov.load(std::memory_order_relaxed),
                           BbSettings::Values::CameraFovMin, BbSettings::Values::CameraFovMax);
     }
+    if (kind == ControlsRowKind::CameraDistance) {
+        return std::clamp(BbSettings::Get().camera_distance.load(std::memory_order_relaxed),
+                          BbSettings::Values::CameraDistanceMin, BbSettings::Values::CameraDistanceMax);
+    }
     return -1;
 }
 
@@ -1716,6 +1714,11 @@ void GetItemSliderRange(ControlsRowKind kind, int& out_min, int& out_max) {
     if (kind == ControlsRowKind::CameraFov) {
         out_min = BbSettings::Values::CameraFovMin;
         out_max = BbSettings::Values::CameraFovMax;
+        return;
+    }
+    if (kind == ControlsRowKind::CameraDistance) {
+        out_min = BbSettings::Values::CameraDistanceMin;
+        out_max = BbSettings::Values::CameraDistanceMax;
         return;
     }
     out_min = 0;
@@ -1887,18 +1890,6 @@ void BuildControlsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_
         out_selected_idx = std::clamp(
             BbSettings::Get().menu_mouse_cursor.load(std::memory_order_relaxed),
             0, BbSettings::MenuCursorCount - 1);
-    } else if (desc.kind == ControlsRowKind::CameraDistance) {
-        for (int i = 0; i < CameraDistanceStepCount; ++i) {
-            const int pct = CameraDistanceSteps[i];
-            if (pct == BbSettings::Values::CameraDistanceDefault) {
-                add_choice("100% (Default)", "100% (Станд.)");
-            } else {
-                const std::string txt = fmt::format("{}%", pct);
-                add_choice(txt.c_str(), txt.c_str());
-            }
-        }
-        out_selected_idx = NearestCameraDistanceIndex(
-            BbSettings::Get().camera_distance.load(std::memory_order_relaxed));
     } else if (desc.kind == ControlsRowKind::CameraFollow) {
         add_choice("Original (PS4)", "Оригинал (PS4)");
         add_choice("Balanced", "Баланс");
@@ -2266,14 +2257,6 @@ void ApplyControlsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateSlotRowDisplay(row, slot);
         return;
     }
-    if (desc.kind == ControlsRowKind::CameraDistance) {
-        const int idx = std::clamp(choice_idx, 0, CameraDistanceStepCount - 1);
-        BbSettings::Get().camera_distance.store(CameraDistanceSteps[idx], std::memory_order_relaxed);
-        BbSettings::Save();
-        RefreshSlotTexts(slot);
-        UpdateSlotRowDisplay(row, slot);
-        return;
-    }
     if (desc.kind == ControlsRowKind::CameraFollow) {
         const int m = std::clamp(choice_idx, 0, BbSettings::CameraFollowCount - 1);
         BbSettings::Get().camera_follow_mode.store(m, std::memory_order_relaxed);
@@ -2377,13 +2360,19 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
             changed = true;
         }
     } else if (desc.kind == ControlsRowKind::CameraDistance) {
+        is_slider = true;
         auto& s = BbSettings::Get();
-        const int cur_idx = NearestCameraDistanceIndex(s.camera_distance.load(std::memory_order_relaxed));
-        int next_idx = cur_idx + delta;
-        next_idx = wrap ? (next_idx + CameraDistanceStepCount) % CameraDistanceStepCount
-                        : std::clamp(next_idx, 0, CameraDistanceStepCount - 1);
-        if (next_idx != cur_idx) {
-            s.camera_distance.store(CameraDistanceSteps[next_idx], std::memory_order_relaxed);
+        const int cur = std::clamp(s.camera_distance.load(std::memory_order_relaxed),
+                                   BbSettings::Values::CameraDistanceMin,
+                                   BbSettings::Values::CameraDistanceMax);
+        const int span = BbSettings::Values::CameraDistanceMax - BbSettings::Values::CameraDistanceMin + 1;
+        int next = cur + delta;
+        next = wrap ? (BbSettings::Values::CameraDistanceMin +
+                       ((next - BbSettings::Values::CameraDistanceMin + span) % span))
+                    : std::clamp(next, BbSettings::Values::CameraDistanceMin,
+                                 BbSettings::Values::CameraDistanceMax);
+        if (next != cur) {
+            s.camera_distance.store(next, std::memory_order_relaxed);
             BbSettings::Save();
             changed = true;
         }
@@ -2436,7 +2425,8 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
     } else {
         RefreshSlotTexts(slot);
         UpdateSlotRowDisplay(row, slot);
-        if (desc.kind == ControlsRowKind::CameraFov && active_controls_page) {
+        if ((desc.kind == ControlsRowKind::CameraFov || desc.kind == ControlsRowKind::CameraDistance) &&
+            active_controls_page) {
             Game<void (PS4_SYSV_ABI*)(void*)>(UpdatePageHelpBar)(active_controls_page);
         }
     }
@@ -4451,7 +4441,7 @@ void ResetDisplayPageToDefaults() {
     s.output_res_auto = true;
     disp_upscaler_choice = DispUpOff;
     disp_upscale_preset = BbSettings::NativeAA;
-    disp_aa_mode = s.dlss_supported.load() ? AaDlaaCnn : AaSmaaT2x;
+    disp_aa_mode = AaFxaa;
     MarkDisplayHeavyDirty();
     CommitDebouncedDisplaySettings(s, true);
     s.output_res_auto = true;
@@ -4480,6 +4470,8 @@ void ResetDisplayPageToDefaults() {
     s.cloth_exp_chosen = true;
     s.low_latency = BbSettings::LowLatencyOn;
     s.frame_generation = BbSettings::FrameGenOff;
+    s.native_dof_mode = 0;
+    s.native_postfx_tuning_chosen = true;
     if (s.vsync_mode.load() != BbSettings::VsyncFast) {
         s.vsync_mode = BbSettings::VsyncFast;
         s.vsync_mode_chosen = true;
@@ -4491,9 +4483,19 @@ void ResetDisplayPageToDefaults() {
 }
 
 void ResetEffectsPageToDefaults() {
+    auto& s = BbSettings::Get();
     for (int i = 0; i < TotalEffectsItems; ++i) {
         SetEffectsItemActive(i, EffectsItems[i].default_on, false);
     }
+    s.native_postfx = true;
+    s.native_bloom_intensity = 1.00f;
+    s.native_bloom_threshold = 1.00f;
+    s.native_mb_obj_boost = 1.00f;
+    s.native_dof_strength = 1.00f;
+    s.native_dof_distance = 1.00f;
+    s.native_dof_mode = 0;
+    s.native_mb_debug_vis = false;
+    s.native_postfx_tuning_chosen = true;
     BbGuestHooks::ApplyGameEffects();
     BbSettings::Save();
     BbSysInfo::LogSettingsIfChanged();
@@ -4785,14 +4787,16 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             if (is_focused && in != 0 && capturing_action.load(std::memory_order_relaxed) < 0 && !InCaptureCooldown()) {
                 const int step = HorizontalMenuStep(in);
                 if (step != 0) {
-                    StepSlotSetting(row, slot, step < 0 ? -1 : 1, false);
+                    const int delta = (desc.kind == ControlsRowKind::CameraDistance)
+                                          ? (step < 0 ? -5 : 5)
+                                          : (step < 0 ? -1 : 1);
+                    StepSlotSetting(row, slot, delta, false);
                 }
             }
             return 0;
         }
         if (desc.kind == ControlsRowKind::ControlType ||
             desc.kind == ControlsRowKind::MenuMouseCursor ||
-            desc.kind == ControlsRowKind::CameraDistance ||
             desc.kind == ControlsRowKind::CameraFollow) {
             // Multi-choice row (Control Type / Menu Mouse Cursor / Camera Follow Mode): supports native pop-up dropdown (Confirm) and quick Left/Right step.
             SyncSlotSliderWidget(row, slot, is_focused);

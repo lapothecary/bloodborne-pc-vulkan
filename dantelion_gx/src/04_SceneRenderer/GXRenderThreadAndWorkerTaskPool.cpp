@@ -17,6 +17,7 @@
 //   5. GXRenderThread ("GXRenderThread") & Sorted Run Merger (0x21b6be0 .. 0x21b6420)
 // ============================================================================
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -32,6 +33,11 @@ __attribute__((visibility("hidden"))) GxAdhocOptCounters g_gx_adhoc_opt_counters
 
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_auto_extra_workers(uint32_t n) noexcept {
     g_gx_adhoc_opt_counters.auto_extra_workers.store((n > 6u) ? 6u : n, std::memory_order_relaxed);
+}
+
+__attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_xray_recorder(
+    GxAdhocOptCounters::XRayRecordFn fn) noexcept {
+    g_gx_adhoc_opt_counters.xray_record_fn.store(fn, std::memory_order_release);
 }
 
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_snapshot(uint64_t* out9) noexcept {
@@ -635,9 +641,278 @@ struct GxRbTreeFlatCache {
 
 GxRbTreeFlatCache g_gx_rbtree_flat_cache{};
 
-// Track #2 Step 4A: Native C++20 replacement for `0x225bdd0` eliminating FromSoftware's O(N^2)
-// RB-tree walk from `begin()` on every iteration inside `0x225a750`. Passes `(&node_ptr, ctx, 0)`
-// so `0x225a750` exits its walk loop in 0 iterations (O(1)) while running 100% original payload.
+// Dual-lane SSE4.2 hardware CRC32C 64-bit hash (x86-64-v3 baseline, zero lookup tables, ~28x
+// faster than PS4's byte-by-byte CRC64 loop `0xe48060`). Downstream `0x225d410` never reads the
+// temporary grouping hashes at `entry+0x40..0x58` (proven by `count==1` fast path skipping them).
+[[gnu::always_inline]] inline uint64_t FastHash64Crc(const void* data, size_t bytes) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h0 = 0ULL;
+    uint64_t h1 = 0x9e3779b97f4a7c15ULL;
+    size_t off = 0u;
+    for (; off + 16u <= bytes; off += 16u) {
+        uint64_t q0 = 0ULL;
+        uint64_t q1 = 0ULL;
+        std::memcpy(&q0, p + off, 8u);
+        std::memcpy(&q1, p + off + 8u, 8u);
+        h0 = _mm_crc32_u64(h0, q0);
+        h1 = _mm_crc32_u64(h1, q1);
+    }
+    if (off + 8u <= bytes) {
+        uint64_t q = 0ULL;
+        std::memcpy(&q, p + off, 8u);
+        h0 = _mm_crc32_u64(h0, q);
+    }
+    const uint64_t lo = _mm_crc32_u64(h0, h1);
+    const uint64_t hi = _mm_crc32_u64(h1, h0);
+    return (hi << 32) | (lo & 0xFFFFFFFFULL);
+}
+
+struct InstBatchSortRec {
+    uint64_t k0;
+    uint64_t h40;
+    uint64_t h48;
+    uint64_t h50;
+    uint64_t h58;
+    uint8_t* entry;
+};
+
+[[gnu::always_inline]] inline bool InstBatchKeyLess(const InstBatchSortRec& a,
+                                                    const InstBatchSortRec& b) noexcept {
+    if (a.k0 != b.k0) return a.k0 < b.k0;
+    if (a.h40 != b.h40) return a.h40 < b.h40;
+    if (a.h48 != b.h48) return a.h48 < b.h48;
+    if (a.h50 != b.h50) return a.h50 < b.h50;
+    return a.h58 < b.h58;
+}
+
+[[gnu::always_inline]] inline bool InstBatchKeyEqual(const InstBatchSortRec& a,
+                                                     const InstBatchSortRec& b) noexcept {
+    return a.k0 == b.k0 && a.h40 == b.h40 && a.h48 == b.h48 && a.h50 == b.h50 && a.h58 == b.h58;
+}
+
+// Native C++20 replacement for `0x225a750` (3,143 B) eliminating per-frame heap-allocated `std::map`
+// RB-tree (`0x225e310`), per-group heap `std::vector`s (`0x225c860`), heap compatibility checks,
+// recursive RB-tree frees (`0x225d100`), and byte-at-a-time CRC64 (`0xe48060`) on instanced props.
+inline void ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx) noexcept {
+    using FnPushCb = void (GX_SYSV_ABI *)(void*, void*, void*, uint32_t);
+    using FnAllocPkt = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
+    using FnAllocStaging = uint8_t* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t);
+
+    auto* fn_228e7a0 = reinterpret_cast<FnPushCb>(GX_VMA(0x228e7a0ULL));
+    auto* fn_2289bb0 = reinterpret_cast<FnAllocPkt>(GX_VMA(0x2289bb0ULL));
+    auto* fn_e45560 = reinterpret_cast<FnAllocStaging>(GX_VMA(0xe45560ULL));
+
+    auto* bucket = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(rb_node) + 0x30);
+    auto** vec_begin = *reinterpret_cast<uint8_t***>(bucket + 0x08);
+    auto** vec_end = *reinterpret_cast<uint8_t***>(bucket + 0x10);
+    if (vec_end <= vec_begin) {
+        return;
+    }
+    const size_t count = static_cast<size_t>(vec_end - vec_begin);
+
+    // Exact count == 1 fast path (mirrors 0x225a7ee..0x225a86e)
+    if (count == 1u) {
+        uint8_t* entry = vec_begin[0];
+        const int32_t group_id = static_cast<int32_t>(*reinterpret_cast<const int16_t*>(entry + 0x18));
+        uint8_t* inst_ptr = *reinterpret_cast<uint8_t**>(entry + 0x68);
+        const uint32_t sort_key = *reinterpret_cast<const uint32_t*>(inst_ptr + 0x50);
+        rbx[0x400] = 1u;
+        rbx[0x401] = 1u;
+        rbx[0x403] = 0u;
+        *reinterpret_cast<int32_t*>(rbx + 0x118) = group_id;
+        *reinterpret_cast<uint32_t*>(rbx + 0x11c) = sort_key;
+        fn_228e7a0(rbx, reinterpret_cast<void*>(GX_VMA(0x225c7a0ULL)), entry, 0u);
+        rbx[0x400] = 0u;
+        rbx[0x403] = 0u;
+        rbx[0x402] = 0u;
+        if (rbx[0x401] == 0u) {
+            fn_2289bb0(*reinterpret_cast<void**>(rbx + 0x450), 0xffu, 0u, 4u);
+        }
+        *reinterpret_cast<uint32_t*>(rbx + 0x11c) = 0u;
+        return;
+    }
+
+    // Safety fallback for extreme (>256 same-bucket) counts -> stock 0x225a750
+    static constexpr size_t kMaxStackInst = 256u;
+    if (count > kMaxStackInst) {
+        void* fake_root = rb_node;
+        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*, int32_t)>(GX_VMA(0x225a750ULL))(
+            &fake_root, rbx, 0);
+        return;
+    }
+
+    InstBatchSortRec recs[kMaxStackInst];
+    const void* prev_p28 = nullptr;
+    const void* prev_p30 = nullptr;
+    const void* prev_p38 = nullptr;
+    uint64_t prev_h48 = 0ULL;
+    uint64_t prev_h50 = 0ULL;
+    uint64_t prev_h58 = 0ULL;
+    bool all_same = true;
+
+    for (size_t i = 0u; i < count; ++i) {
+        uint8_t* entry = vec_begin[i];
+        const uint64_t h40 = FastHash64Crc(entry, 0x20u);
+        *reinterpret_cast<uint64_t*>(entry + 0x40) = h40;
+
+        uint64_t h48 = *reinterpret_cast<const uint64_t*>(entry + 0x48);
+        if (const void* p28 = *reinterpret_cast<void* const*>(entry + 0x28)) {
+            if (p28 == prev_p28) {
+                h48 = prev_h48;
+            } else {
+                h48 = FastHash64Crc(p28, 0xb0u);
+                prev_p28 = p28;
+                prev_h48 = h48;
+            }
+            *reinterpret_cast<uint64_t*>(entry + 0x48) = h48;
+        }
+
+        uint64_t h50 = *reinterpret_cast<const uint64_t*>(entry + 0x50);
+        if (const void* p30 = *reinterpret_cast<void* const*>(entry + 0x30)) {
+            if (p30 == prev_p30) {
+                h50 = prev_h50;
+            } else {
+                h50 = FastHash64Crc(p30, 0x30u);
+                prev_p30 = p30;
+                prev_h50 = h50;
+            }
+            *reinterpret_cast<uint64_t*>(entry + 0x50) = h50;
+        }
+
+        uint64_t h58 = *reinterpret_cast<const uint64_t*>(entry + 0x58);
+        if (const void* p38 = *reinterpret_cast<void* const*>(entry + 0x38)) {
+            if (p38 == prev_p38) {
+                h58 = prev_h58;
+            } else {
+                h58 = FastHash64Crc(p38, 0x80u);
+                prev_p38 = p38;
+                prev_h58 = h58;
+            }
+            *reinterpret_cast<uint64_t*>(entry + 0x58) = h58;
+        }
+
+        recs[i] = {
+            *reinterpret_cast<const uint64_t*>(entry),
+            h40,
+            h48,
+            h50,
+            h58,
+            entry,
+        };
+        if (i != 0u && all_same && !InstBatchKeyEqual(recs[0], recs[i])) {
+            all_same = false;
+        }
+    }
+
+    if (!all_same) {
+        std::sort(recs, recs + count, InstBatchKeyLess);
+    }
+
+    const int32_t mode_513acc8 = *reinterpret_cast<const int32_t*>(GX_VMA(0x513acc8ULL));
+    const uint32_t dist_cfg = *reinterpret_cast<const uint32_t*>(GX_VMA(0x513acccULL));
+    const uint8_t flag_56c3e68 = (*reinterpret_cast<const uint8_t*>(GX_VMA(0x56c3e68ULL)) != 0u) ? 1u : 0u;
+    void* const cb_225d020 = reinterpret_cast<void*>(GX_VMA(0x225d020ULL));
+
+    size_t g_start = 0u;
+    while (g_start < count) {
+        size_t g_end = g_start + 1u;
+        if (all_same) {
+            g_end = count;
+        } else {
+            while (g_end < count && InstBatchKeyEqual(recs[g_start], recs[g_end])) {
+                ++g_end;
+            }
+        }
+
+        const size_t g_cnt = g_end - g_start;
+        uint8_t* first_entry = recs[g_start].entry;
+        const uint32_t alloc_sz = static_cast<uint32_t>(g_cnt * 8u + 0x68u);
+        uint8_t* out_pkt =
+            fn_e45560(*reinterpret_cast<uint8_t**>(rbx + 0x450) + 0x38, alloc_sz, 0x10u);
+
+        std::memcpy(out_pkt, first_entry, 0x60u);
+        *reinterpret_cast<uint32_t*>(out_pkt + 0x60) = static_cast<uint32_t>(g_cnt);
+        auto** out_insts = reinterpret_cast<uint8_t**>(out_pkt + 0x68);
+        for (size_t k = 0u; k < g_cnt; ++k) {
+            out_insts[k] = *reinterpret_cast<uint8_t**>(recs[g_start + k].entry + 0x68);
+        }
+
+        // Exact ascending signed-int32 sort on `*(int32_t*)(inst + 0x50)` (mirrors 0x225c940)
+        if (g_cnt <= 16u) {
+            for (size_t i = 1u; i < g_cnt; ++i) {
+                uint8_t* cur = out_insts[i];
+                const int32_t cur_k = *reinterpret_cast<const int32_t*>(cur + 0x50);
+                size_t j = i;
+                while (j > 0u &&
+                       cur_k < *reinterpret_cast<const int32_t*>(out_insts[j - 1u] + 0x50)) {
+                    out_insts[j] = out_insts[j - 1u];
+                    --j;
+                }
+                out_insts[j] = cur;
+            }
+        } else {
+            std::sort(out_insts, out_insts + g_cnt, [](const uint8_t* a, const uint8_t* b) noexcept {
+                return *reinterpret_cast<const int32_t*>(a + 0x50) <
+                       *reinterpret_cast<const int32_t*>(b + 0x50);
+            });
+        }
+
+        uint32_t dist_mode = 0u;
+        uint8_t r8_flag = 0u;
+        if (mode_513acc8 == 2) {
+            if (out_pkt[0x1b] == 4u) {
+                dist_mode = dist_cfg;
+                r8_flag = flag_56c3e68;
+            }
+        } else if (mode_513acc8 == 1) {
+            const uint8_t* p0 = *reinterpret_cast<const uint8_t* const*>(out_pkt);
+            if ((p0[0x248] & 4u) != 0u) {
+                dist_mode = dist_cfg;
+                r8_flag = flag_56c3e68;
+            }
+        }
+
+        uint32_t sort_key = 0x7fffffffu;
+        if (dist_mode == 0u) {
+            // Since out_insts is already sorted ascending by *(int32_t*)(inst + 0x50), min is out_insts[0]!
+            const int32_t first_k = *reinterpret_cast<const int32_t*>(out_insts[0] + 0x50);
+            sort_key = static_cast<uint32_t>((first_k < 0x7fffffff) ? first_k : 0x7fffffff);
+        } else if (dist_mode == 1u) {
+            uint32_t sum = 0u;
+            for (size_t k = 0u; k < g_cnt; ++k) {
+                sum += *reinterpret_cast<const uint32_t*>(out_insts[k] + 0x50);
+            }
+            sort_key = sum / static_cast<uint32_t>(g_cnt);
+        } else if (dist_mode == 2u) {
+            // Sorted ascending -> max is out_insts[g_cnt - 1], clamped >= 0 (matches initial esi=0)
+            const int32_t last_k = *reinterpret_cast<const int32_t*>(out_insts[g_cnt - 1u] + 0x50);
+            sort_key = static_cast<uint32_t>((last_k > 0) ? last_k : 0);
+        }
+
+        int32_t group_id = static_cast<int32_t>(*reinterpret_cast<const int16_t*>(out_pkt + 0x18));
+        if (group_id == 4 && r8_flag != 0u) {
+            group_id += 1;
+        }
+        rbx[0x400] = 1u;
+        rbx[0x401] = 1u;
+        rbx[0x403] = 0u;
+        *reinterpret_cast<int32_t*>(rbx + 0x118) = group_id;
+        *reinterpret_cast<uint32_t*>(rbx + 0x11c) = sort_key;
+        fn_228e7a0(rbx, cb_225d020, out_pkt, 0u);
+        rbx[0x400] = 0u;
+        rbx[0x403] = 0u;
+        rbx[0x402] = 0u;
+        if (rbx[0x401] == 0u) {
+            fn_2289bb0(*reinterpret_cast<void**>(rbx + 0x450), 0xffu, 0u, 4u);
+        }
+        *reinterpret_cast<uint32_t*>(rbx + 0x11c) = 0u;
+
+        g_start = g_end;
+    }
+}
+
+// Track #2 Step 4A + Batch 2: Native C++20 replacement for `0x225bdd0` + `0x225a750`,
+// eliminating FromSoftware's O(N^2) RB-tree seek, byte-by-byte CRC64, and per-frame heap RB-trees.
 inline void ExecuteParTask225bdd0Linear(void* cb, const int32_t* range, uint32_t worker_id) noexcept {
     auto* r15 = static_cast<uint8_t*>(cb);
     const int32_t start = range[0];
@@ -671,7 +946,7 @@ inline void ExecuteParTask225bdd0Linear(void* cb, const int32_t* range, uint32_t
     *reinterpret_cast<uint32_t*>(local_ctx + 0x110) = field10;
     *reinterpret_cast<uint32_t*>(local_ctx + 0x114) = field14;
 
-    auto* fn_225a750 = reinterpret_cast<void (*)(void*, void*, int32_t)>(GX_VMA(0x225a750ULL));
+    auto* fn_225a750 = reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*, int32_t)>(GX_VMA(0x225a750ULL));
     auto* owner = *reinterpret_cast<uint8_t**>(r15 + 0x08);
     void* tree_root = *reinterpret_cast<void**>(owner + 0x10);
 
@@ -683,8 +958,7 @@ inline void ExecuteParTask225bdd0Linear(void* cb, const int32_t* range, uint32_t
     if (flat_nodes != nullptr) {
         for (int32_t idx = start; idx < end; ++idx) {
             if (idx >= 0 && static_cast<uint32_t>(idx) < flat_cnt) {
-                void* fake_root = flat_nodes[idx];
-                fn_225a750(&fake_root, local_ctx, 0);
+                ExecuteInstancedBucketFast(flat_nodes[idx], local_ctx);
                 ++linear_hits;
             } else {
                 fn_225a750(tree_root, local_ctx, idx);
@@ -701,8 +975,7 @@ inline void ExecuteParTask225bdd0Linear(void* cb, const int32_t* range, uint32_t
         }
         for (int32_t idx = start; idx < end; ++idx) {
             if (cur != head && cur != nullptr) {
-                void* fake_root = cur;
-                fn_225a750(&fake_root, local_ctx, 0);
+                ExecuteInstancedBucketFast(cur, local_ctx);
                 cur = GxRbTreeFlatCache::RbNext(cur);
                 ++linear_hits;
             } else {
@@ -1776,6 +2049,19 @@ __attribute__((visibility("hidden"))) bool GX_SYSV_ABI gx_worker_pool_submit_fas
     static std::atomic<uint32_t> s_c0_rr{0u};
     const uint32_t w_idx = s_c0_rr.fetch_add(1u, std::memory_order_relaxed) % primary_cnt;
     return g_gx_fast_deques.Push(pool, w_idx, task);
+}
+
+// Returns the current GX worker thread's slot index (`0..15`, 0 on MOMainThread / fallback).
+// Uses guest TLS `0x53e4658` (+0 B static PT_TLS), safe on Linux ELF and Windows COFF64.
+__attribute__((visibility("hidden"))) uint32_t GX_SYSV_ABI gx_worker_pool_current_slot() noexcept {
+    uint8_t* fs_base = gx_read_fs_base();
+    auto* cur_worker = *reinterpret_cast<uint8_t* const*>(
+        fs_base + static_cast<uint64_t>(gx_guest_tls_offset(0x53e4658ULL)));
+    if (cur_worker == nullptr) {
+        return 0u;
+    }
+    const uint32_t wid = *reinterpret_cast<const uint32_t*>(cur_worker + 0xa0);
+    return (wid < 16u) ? wid : 0u;
 }
 
 // ============================================================================

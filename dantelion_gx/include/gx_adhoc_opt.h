@@ -34,12 +34,17 @@ struct GxAdhocOptCounters {
     alignas(64) std::atomic<uint32_t> active_workers{6u};
     std::atomic<uint32_t> extra_workers{0u};
     std::atomic<uint32_t> auto_extra_workers{0u};
+    using XRayRecordFn = void (GX_SYSV_ABI*)(uint64_t tag, uint64_t cycles) noexcept;
+    std::atomic<XRayRecordFn> xray_record_fn{nullptr};
+    std::atomic<uint32_t> xray_sample_counter{0u};
 };
 
 extern "C" {
 __attribute__((visibility("hidden"))) extern GxAdhocOptCounters g_gx_adhoc_opt_counters;
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_snapshot(uint64_t* out9) noexcept;
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_auto_extra_workers(uint32_t n) noexcept;
+__attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_xray_recorder(
+    GxAdhocOptCounters::XRayRecordFn fn) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_host_cpu_threads() noexcept;
 }
 
@@ -90,6 +95,20 @@ inline bool Tlsf294Enabled() noexcept {
             return false;
         }
         const char* env = std::getenv("BB_ADHOC_TLSF");
+        if (env && env[0] == '0') {
+            return false;
+        }
+        return true;
+    }();
+    return s_enabled;
+}
+
+inline bool BvhSplitEnabled() noexcept {
+    static const bool s_enabled = []() noexcept -> bool {
+        if (!Enabled()) {
+            return false;
+        }
+        const char* env = std::getenv("BB_ADHOC_BVH_SPLIT");
         if (env && env[0] == '0') {
             return false;
         }
@@ -167,6 +186,18 @@ inline void AddRbTreeLinearIters(uint64_t n = 1ULL) noexcept {
 inline void AddTlsf294Hits(uint64_t n = 1ULL) noexcept {
     g_gx_adhoc_opt_counters.shards[ShardIndex()].tlsf_294_hits.fetch_add(
         n, std::memory_order_relaxed);
+}
+
+inline GxAdhocOptCounters::XRayRecordFn XRayRecorder() noexcept {
+    return g_gx_adhoc_opt_counters.xray_record_fn.load(std::memory_order_relaxed);
+}
+
+inline bool ShouldSampleXRay1of8() noexcept {
+    return (g_gx_adhoc_opt_counters.xray_sample_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) == 0u;
+}
+
+inline uint64_t ReadTsc() noexcept {
+    return __builtin_ia32_rdtsc();
 }
 
 } // namespace gx_adhoc_opt

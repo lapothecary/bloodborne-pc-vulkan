@@ -287,7 +287,7 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
-    if (resources_ready) scheduler.Finish();
+    if (resources_ready || extra_sharpen_image || extra_sharpen_ldr_image) scheduler.Finish();
     if (context) {
         scheduler.Finish();
         ffxVkPortableUpscaleContextDestroy(context);
@@ -644,10 +644,36 @@ bool TemporalUpscaler::OnFrameStart() {
     const bool fg_wanted_now = frame_generation && frame_generation->Wanted();
     if (!active && (context || resources_ready || motion_image || output_image || opaque_image ||
                     reactive_image || fsr4_linear_image || taa_history[0] || live_color_image ||
-                    live_depth_image || extra_sharpen_image)) {
+                    live_depth_image)) {
         // Reclaim ~70-95 MiB of FSR 3 / DLSS / TAA context & intermediate VRAM immediately when
         // upscaling is switched Off instead of holding it for the rest of the session.
         ReleaseUpscalerResources();
+    }
+    {
+        const auto& sharpen_s = BbSettings::Get();
+        const float sharp_val = sharpen_s.sharpness.load(std::memory_order_relaxed);
+        const bool sharp_on = sharpen_s.sharpen.load(std::memory_order_relaxed) && sharp_val > 0.0f;
+        const bool need_extra_copy = sharp_on && (!active || UseDlss() || sharp_val > 1.0f);
+        if (!need_extra_copy && (extra_sharpen_image || extra_sharpen_ldr_image)) {
+            scheduler.DeferOperation([img = std::move(extra_sharpen_image),
+                                      view = std::move(extra_sharpen_view),
+                                      ldr_img = std::move(extra_sharpen_ldr_image),
+                                      ldr_view = std::move(extra_sharpen_ldr_view)]() mutable {
+                view.reset();
+                img.Destroy();
+                ldr_view.reset();
+                ldr_img.Destroy();
+            });
+            extra_sharpen_width = extra_sharpen_height = 0;
+            extra_sharpen_ldr_width = extra_sharpen_ldr_height = 0;
+        } else if (active && extra_sharpen_ldr_image) {
+            scheduler.DeferOperation([ldr_img = std::move(extra_sharpen_ldr_image),
+                                      ldr_view = std::move(extra_sharpen_ldr_view)]() mutable {
+                ldr_view.reset();
+                ldr_img.Destroy();
+            });
+            extra_sharpen_ldr_width = extra_sharpen_ldr_height = 0;
+        }
     }
     if (!fg_wanted_now && fg_motion_image) {
         scheduler.Finish();
@@ -1232,7 +1258,7 @@ void TemporalUpscaler::ReleaseUpscalerResources() {
         bool(motion_image) || bool(output_image) || bool(opaque_image) ||
         bool(reactive_image) || bool(fsr4_linear_image) || has_taa_history ||
         bool(live_color_view) || bool(live_depth_view) || bool(live_color_image) ||
-        bool(live_depth_image) || bool(extra_sharpen_view) || bool(extra_sharpen_image);
+        bool(live_depth_image);
     if (had_resources) {
         scheduler.Finish();
     }
@@ -1263,9 +1289,6 @@ void TemporalUpscaler::ReleaseUpscalerResources() {
     live_depth_image = VideoCore::HostImage{};
     live_input_w = live_input_h = 0;
     live_color_fmt = live_depth_fmt = vk::Format::eUndefined;
-    extra_sharpen_view.reset();
-    extra_sharpen_image = VideoCore::HostImage{};
-    extra_sharpen_width = extra_sharpen_height = 0;
     width = height = out_width = out_height = 0;
     opaque_valid = false;
     reset = true;
@@ -1737,11 +1760,18 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
     taa_next = 1 - taa_next;
 }
 
-void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h) {
+void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h, bool full_strength) {
     const auto& settings = BbSettings::Get();
-    const float extra = std::clamp(settings.sharpness.load(), 0.0f, 2.0f) - 1.0f;
-    if (!settings.sharpen || extra <= 0.0f || UseDlss()) {
+    const float strength = std::clamp(settings.sharpness.load(), 0.0f, 2.0f);
+    // NGX DLSS 2.5.1+ removed internal sharpening, so DLSS/DLAA uses the full 0..2 range here
+    // just like TAA and pre-UI LDR RCAS (`full_strength`). FSR 3/4 runs internal RCAS up to 1.0,
+    // so only the excess above 1.0 is added here.
+    const float amount = (full_strength || UseDlss()) ? strength : (strength - 1.0f);
+    if (!settings.sharpen || amount <= 0.0f) {
         return;
+    }
+    if (!taa_sharpen_pipeline) {
+        CreatePipelines();
     }
     const auto device = instance.GetDevice();
     if (extra_sharpen_width != w || extra_sharpen_height != h) {
@@ -1770,7 +1800,7 @@ void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h) {
         extra_sharpen_width = w;
         extra_sharpen_height = h;
     }
-    vk::ImageView target_view = *output_view;
+    vk::ImageView target_view = ldr ? vk::ImageView{} : *output_view;
     if (ldr) {
         if (!ui_storage_view) {
             // The UI image's own format may be sRGB; FSR 3 writes it through a UNORM view too.
@@ -1782,9 +1812,12 @@ void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h) {
         }
         target_view = *ui_storage_view;
     }
+    if (!target_view) {
+        return;
+    }
     // bbport: the commands are recorded through the scheduler (a recording thread for FSR 3).
-    scheduler.RecordCrumb({.name = "TAA extra sharpen"}, [target, copy = vk::Image(extra_sharpen_image),
-                      copy_view = *extra_sharpen_view, target_view, extra, w, h,
+    scheduler.RecordCrumb({.name = "AMD RCAS sharpen"}, [target, copy = vk::Image(extra_sharpen_image),
+                      copy_view = *extra_sharpen_view, target_view, amount, w, h,
                       pipeline = ldr ? *taa_sharpen_ldr_pipeline : *taa_sharpen_pipeline,
                       layout = *taa_sharpen_pipeline_layout](vk::CommandBuffer cmdbuf) {
         const auto image_barrier = [&](vk::Image image, vk::ImageLayout old_layout,
@@ -1828,13 +1861,133 @@ void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h) {
                 .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[i]};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
-        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(extra), &extra);
+        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(amount), &amount);
         cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
         image_barrier(target, vk::ImageLayout::eGeneral,
                       vk::PipelineStageFlagBits2::eComputeShader,
                       vk::AccessFlagBits2::eShaderStorageWrite, all, rw);
     });
     scheduler.BumpDescriptorStateEpoch();
+}
+
+vk::Image TemporalUpscaler::RunLdrRcas(vk::Image src_img, vk::ImageLayout src_layout, u32 w,
+                                       u32 h) {
+    const auto& settings = BbSettings::Get();
+    const float amount = std::clamp(settings.sharpness.load(std::memory_order_relaxed), 0.0f, 2.0f);
+    if (!settings.sharpen.load(std::memory_order_relaxed) || amount <= 0.0f || w == 0 || h == 0) {
+        return {};
+    }
+    if (!taa_sharpen_ldr_pipeline) {
+        CreatePipelines();
+    }
+    const auto device = instance.GetDevice();
+    if (extra_sharpen_width != w || extra_sharpen_height != h) {
+        scheduler.DeferOperation([image = std::move(extra_sharpen_image),
+                                  view = std::move(extra_sharpen_view)]() mutable {
+            view.reset();
+            image.Destroy();
+        });
+        extra_sharpen_image = VideoCore::HostImage(device, instance.GetAllocator());
+        extra_sharpen_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR32G32B32A32Sfloat,
+            .extent = {w, h, 1},
+            .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        extra_sharpen_view = Check(device.createImageViewUnique({
+            .image = vk::Image(extra_sharpen_image), .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR32G32B32A32Sfloat,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        extra_sharpen_width = w;
+        extra_sharpen_height = h;
+    }
+    if (extra_sharpen_ldr_width != w || extra_sharpen_ldr_height != h) {
+        scheduler.DeferOperation([image = std::move(extra_sharpen_ldr_image),
+                                  view = std::move(extra_sharpen_ldr_view)]() mutable {
+            view.reset();
+            image.Destroy();
+        });
+        extra_sharpen_ldr_image = VideoCore::HostImage(device, instance.GetAllocator());
+        extra_sharpen_ldr_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .extent = {w, h, 1},
+            .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        extra_sharpen_ldr_view = Check(device.createImageViewUnique({
+            .image = vk::Image(extra_sharpen_ldr_image), .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        extra_sharpen_ldr_width = w;
+        extra_sharpen_ldr_height = h;
+    }
+    scheduler.RecordCrumb({.name = "AMD RCAS pre-UI LDR"},
+                          [src_img, src_layout, copy = vk::Image(extra_sharpen_image),
+                           copy_view = *extra_sharpen_view,
+                           dst = vk::Image(extra_sharpen_ldr_image),
+                           dst_view = *extra_sharpen_ldr_view, amount, w, h,
+                           pipeline = *taa_sharpen_ldr_pipeline,
+                           layout = *taa_sharpen_pipeline_layout](vk::CommandBuffer cmdbuf) {
+        const auto image_barrier = [&](vk::Image image, vk::ImageLayout old_layout,
+                                       vk::ImageLayout new_layout, vk::PipelineStageFlags2 src,
+                                       vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_st,
+                                       vk::AccessFlags2 dst_access) {
+            const vk::ImageMemoryBarrier2 b{
+                .srcStageMask = src, .srcAccessMask = src_access,
+                .dstStageMask = dst_st, .dstAccessMask = dst_access,
+                .oldLayout = old_layout, .newLayout = new_layout,
+                .image = image, .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+        };
+        constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
+        constexpr auto rw = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+        if (src_layout == vk::ImageLayout::eGeneral) {
+            image_barrier(src_img, vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral, all, rw,
+                          vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
+        }
+        image_barrier(copy, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, all, rw,
+                      vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
+        const vk::ImageBlit region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .srcOffsets = std::array{vk::Offset3D{}, vk::Offset3D{s32(w), s32(h), 1}},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstOffsets = std::array{vk::Offset3D{}, vk::Offset3D{s32(w), s32(h), 1}},
+        };
+        cmdbuf.blitImage(src_img, src_layout, copy, vk::ImageLayout::eGeneral, region,
+                         vk::Filter::eNearest);
+        image_barrier(copy, vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral,
+                      vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite,
+                      vk::PipelineStageFlagBits2::eComputeShader,
+                      vk::AccessFlagBits2::eShaderStorageRead);
+        image_barrier(dst, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, all, rw,
+                      vk::PipelineStageFlagBits2::eComputeShader,
+                      vk::AccessFlagBits2::eShaderStorageWrite);
+        const std::array<vk::DescriptorImageInfo, 2> infos{{
+            {.imageView = copy_view, .imageLayout = vk::ImageLayout::eGeneral},
+            {.imageView = dst_view, .imageLayout = vk::ImageLayout::eGeneral}}};
+        std::array<vk::WriteDescriptorSet, 2> writes{};
+        for (u32 i = 0; i < writes.size(); ++i)
+            writes[i] = {.dstBinding = i, .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[i]};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(amount), &amount);
+        cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        image_barrier(dst, vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral,
+                      vk::PipelineStageFlagBits2::eComputeShader,
+                      vk::AccessFlagBits2::eShaderStorageWrite,
+                      vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead);
+    });
+    scheduler.BumpDescriptorStateEpoch();
+    return vk::Image(extra_sharpen_ldr_image);
 }
 
 void TemporalUpscaler::OnBlendedSceneDraw() {
@@ -2418,6 +2571,73 @@ bool TemporalUpscaler::PostLdrAaActive() const noexcept {
     return PostLdrAaWanted();
 }
 
+bool TemporalUpscaler::SharpenLdrWanted() const noexcept {
+    const auto& s = BbSettings::Get();
+    if (!s.sharpen.load(std::memory_order_relaxed) ||
+        s.sharpness.load(std::memory_order_relaxed) <= 0.0f) {
+        return false;
+    }
+    if (Active() || hdr_prepost_done) {
+        return false;
+    }
+    // Under True Native HDR10 (hdr == 3) without a temporal upscaler, Presenter::EncodePass
+    // sharpens the pre-HUD HDR scene from pre_hud_sdr_tex so HUD masking stays bit-exact.
+    if (s.native_postfx.load(std::memory_order_relaxed) &&
+        s.hdr_swapchain_active.load(std::memory_order_relaxed) &&
+        s.hdr_native.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return camera_motion.Ready();
+}
+
+void TemporalUpscaler::ApplyPreUiPostLdr(VideoCore::ImageId color_id) {
+    const bool do_aa = PostLdrAaWanted();
+    const bool do_rcas = SharpenLdrWanted();
+    if (!do_aa && !do_rcas) {
+        return;
+    }
+    vk::Image smoothed{};
+    if (do_aa) {
+        smoothed = RunSmaa(color_id);
+    }
+    auto& image = texture_cache.GetImage(color_id);
+    const u32 w = image.info.size.width;
+    const u32 h = image.info.size.height;
+    vk::Image copy_src = smoothed;
+    if (do_rcas && image.info.pixel_format == vk::Format::eR8G8B8A8Unorm) {
+        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Aa_Upscaler);
+        vk::Image src_img = smoothed ? smoothed : image.GetImage();
+        vk::ImageLayout src_layout = vk::ImageLayout::eGeneral;
+        if (!smoothed) {
+            scheduler.EndRendering();
+            runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
+                            vk::PipelineStageFlagBits2::eBlit,
+                            vk::AccessFlagBits2::eTransferRead);
+            runtime.FlushBarriers();
+            src_layout = vk::ImageLayout::eTransferSrcOptimal;
+        }
+        if (const vk::Image sharpened = RunLdrRcas(src_img, src_layout, w, h)) {
+            copy_src = sharpened;
+        }
+    }
+    if (copy_src) {
+        runtime.Transit(&image, vk::ImageLayout::eTransferDstOptimal,
+                        vk::PipelineStageFlagBits2::eCopy,
+                        vk::AccessFlagBits2::eTransferWrite);
+        runtime.FlushBarriers();
+        const vk::ImageCopy region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .extent = {w, h, 1},
+        };
+        scheduler.Record([copy_src, target = image.GetImage(), region](vk::CommandBuffer cmd) {
+            cmd.copyImage(copy_src, vk::ImageLayout::eGeneral, target,
+                          vk::ImageLayout::eTransferDstOptimal, region);
+        });
+    }
+    GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ui_ScaleformHud);
+}
+
 vk::Image TemporalUpscaler::RunSmaa(VideoCore::ImageId color_id, bool proxy) {
     auto& color = texture_cache.GetImage(color_id);
     // Gamma-space RGBA8 (luma edges want it so), sampled through its own UNORM format.
@@ -2563,25 +2783,8 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, u64 ps_hash, VideoCore::ImageId color
         return;
     }
     if (!Scaled() && !fg_wanted && (vs_hash == ui_trigger_vs || UiComposition::MovieShader(vs_hash))) {
-        if (!smaa_done && ldr_target && (!color || color == ldr_target) && PostLdrAaWanted()) {
-            if (const vk::Image smoothed = RunSmaa(ldr_target)) {
-                auto& image = texture_cache.GetImage(ldr_target);
-                runtime.Transit(&image, vk::ImageLayout::eTransferDstOptimal,
-                                vk::PipelineStageFlagBits2::eCopy,
-                                vk::AccessFlagBits2::eTransferWrite);
-                runtime.FlushBarriers();
-                const vk::ImageCopy region{
-                    .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                    .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                    .extent = {image.info.size.width, image.info.size.height, 1},
-                };
-                scheduler.Record([smoothed, target = image.GetImage(),
-                                  region](vk::CommandBuffer cmd) {
-                    cmd.copyImage(smoothed, vk::ImageLayout::eGeneral, target,
-                                  vk::ImageLayout::eTransferDstOptimal, region);
-                });
-            }
-            GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ui_ScaleformHud);
+        if (!smaa_done && ldr_target && (!color || color == ldr_target)) {
+            ApplyPreUiPostLdr(ldr_target);
         }
         smaa_done = true;
         done_this_frame = true;
@@ -2779,6 +2982,9 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
 void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId depth_id) {
     const auto& color = texture_cache.GetImage(color_id);
     const bool smaa_active = !hdr_prepost_done && color_id == ldr_target && PostLdrAaWanted();
+    const bool sharpen_active = !hdr_prepost_done && color_id == ldr_target &&
+                                color.info.pixel_format == vk::Format::eR8G8B8A8Unorm &&
+                                SharpenLdrWanted();
     const int aa_now = BbSettings::Get().aa_mode.load(std::memory_order_relaxed);
     const bool smaa_temporal =
         smaa_active &&
@@ -2798,7 +3004,11 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     // 1:1 color blit while still scaling Scaleform's 1920x1080 viewport/scissor to output size.
     if (color.info.size.width == target_width && color.info.size.height == target_height &&
         depth_matches && !smaa_active && !proxy_scene && !screen_only && !fg_wanted) {
-        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ui_ScaleformHud);
+        if (sharpen_active) {
+            ApplyPreUiPostLdr(color_id);
+        } else {
+            GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ui_ScaleformHud);
+        }
         if (!hdr_prepost_done) {
             reset = true;
         }
@@ -2904,6 +3114,11 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
         barrier.newLayout = vk::ImageLayout::eGeneral;
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
     });
+    if (sharpen_active) {
+        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Aa_Upscaler);
+        ExtraSharpen(vk::Image(ui_image), true, ui_width, ui_height, /*full_strength=*/true);
+        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Ui_ScaleformHud);
+    }
     if (!hdr_prepost_done && !(smaa_temporal && smoothed)) {
         reset = true; // returning to 3D must not reuse history from before a menu/loading screen
     }
@@ -3814,23 +4029,8 @@ void TemporalUpscaler::OnDisplayPassStart(VAddr address) {
             }
         }
     } else if (finish_without_ui && !Scaled() && !FrameGenWanted() && !smaa_done && ldr_target &&
-               PostLdrAaWanted()) {
-        if (const vk::Image smoothed = RunSmaa(ldr_target)) {
-            auto& image = texture_cache.GetImage(ldr_target);
-            runtime.Transit(&image, vk::ImageLayout::eTransferDstOptimal,
-                            vk::PipelineStageFlagBits2::eCopy,
-                            vk::AccessFlagBits2::eTransferWrite);
-            runtime.FlushBarriers();
-            const vk::ImageCopy region{
-                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .extent = {image.info.size.width, image.info.size.height, 1},
-            };
-            scheduler.Record([smoothed, target = image.GetImage(), region](vk::CommandBuffer cmd) {
-                cmd.copyImage(smoothed, vk::ImageLayout::eGeneral, target,
-                              vk::ImageLayout::eTransferDstOptimal, region);
-            });
-        }
+               (PostLdrAaWanted() || SharpenLdrWanted())) {
+        ApplyPreUiPostLdr(ldr_target);
         smaa_done = true;
         done_this_frame = true;
     }

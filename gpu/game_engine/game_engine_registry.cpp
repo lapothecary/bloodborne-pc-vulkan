@@ -64,6 +64,16 @@ const GameEngineEntry kEntriesStorage[] = {
     {0x228c920ULL,  498u, reinterpret_cast<void*>(&GameEngine_GXDrawBucketMap_EnsureKey),   "GXDrawBucketMap_EnsureKey",   "01_AdhocAndGxPool", true},
     {0x228cf20ULL,  176u, reinterpret_cast<void*>(&GameEngine_GXSceneQueue_FlushDeferredFree),"GXSceneQueue_FlushDeferredFree","01_AdhocAndGxPool", true},
     {0x228c310ULL,  286u, reinterpret_cast<void*>(&GameEngine_GXDrawBucketMap_ClearFrame),  "GXDrawBucketMap_ClearFrame",  "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 3 — 3 functions, 3,895 B)
+    {0x225d020ULL,  210u, reinterpret_cast<void*>(&GameEngine_InstancedDraw_Emit),          "InstancedDraw_Emit",          "01_AdhocAndGxPool", true},
+    {0x225d410ULL, 3569u, reinterpret_cast<void*>(&GameEngine_InstancedDraw_SortAndEmit),   "InstancedDraw_SortAndEmit",   "01_AdhocAndGxPool", true},
+    {0x22d1990ULL,  116u, reinterpret_cast<void*>(&GameEngine_GXCmdQueueSub_ExecCmd),       "GXCmdQueueSub_ExecCmd",       "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 5 — 5 functions, 5,464 B)
+    {0x22e7140ULL,  764u, reinterpret_cast<void*>(&GameEngine_LightBank_Lookup),            "LightBank_Lookup",            "01_AdhocAndGxPool", true},
+    {0x22d9ea0ULL,  732u, reinterpret_cast<void*>(&GameEngine_FogBank_Lookup),              "FogBank_Lookup",              "01_AdhocAndGxPool", true},
+    {0x221eaa0ULL,  732u, reinterpret_cast<void*>(&GameEngine_EnvBankA_Lookup),             "EnvBankA_Lookup",             "01_AdhocAndGxPool", true},
+    {0x2236c40ULL,  732u, reinterpret_cast<void*>(&GameEngine_EnvBankB_Lookup),             "EnvBankB_Lookup",             "01_AdhocAndGxPool", true},
+    {0x2254a10ULL, 2504u, reinterpret_cast<void*>(&GameEngine_InstancedDraw_RecordPass),    "InstancedDraw_RecordPass",    "01_AdhocAndGxPool", true},
     // Module 02: GraphicsStep & LocationStep (Stage 2 Batch 1 — 12 functions, 3,098 B)
     {0x1d3ebb0ULL,   73u, reinterpret_cast<void*>(&GameEngine_LocationStep_StepUpdate),     "LocationStep_StepUpdate",     "02_GraphicsAndLocation", true},
     {0x1d3d610ULL,  291u, reinterpret_cast<void*>(&GameEngine_LocQueue_Pop),                "LocQueue_Pop",                "02_GraphicsAndLocation", true},
@@ -156,6 +166,50 @@ const GameEngineEntry kEntriesStorage[] = {
     {0x1f58670ULL,  677u, reinterpret_cast<void*>(&GameEngine_Scaleform_MovieDtor),                  "Scaleform_MovieDtor",                  "03_MenuAndMisc", true},
     {0x1f62ae0ULL,  557u, reinterpret_cast<void*>(&GameEngine_Scaleform_CreateMovie),                "Scaleform_CreateMovie",                "03_MenuAndMisc", true},
     {0x1f62d10ULL,  273u, reinterpret_cast<void*>(&GameEngine_Scaleform_DestroyMovie),               "Scaleform_DestroyMovie",               "03_MenuAndMisc", true},
+    // Module 05: MoveMapStep (EMEVD Top-3 Condition Evaluators + WorldChrMan_FindEntityById — 5 funcs, 1,286 B)
+    {0x12ec5a0ULL,  191u, reinterpret_cast<void*>(&GameEngine_EmevdEvent_EvalCondGroupById),         "EmevdEvent_EvalCondGroupById",         "05_MoveMapAndWorldChr", true},
+    {0x13c97a0ULL,  395u, reinterpret_cast<void*>(&GameEngine_WorldChrMan_FindEntityById),           "WorldChrMan_FindEntityById",           "05_MoveMapAndWorldChr", true},
+    {0x17a5320ULL,  356u, reinterpret_cast<void*>(&GameEngine_EmevdCond_CondGroup_Eval),             "EmevdCond_CondGroup_Eval",             "05_MoveMapAndWorldChr", true},
+    {0x17a3be0ULL,  112u, reinterpret_cast<void*>(&GameEngine_EmevdCond_EntityState_Eval),           "EmevdCond_EntityState_Eval",           "05_MoveMapAndWorldChr", true},
+    {0x179c840ULL,  232u, reinterpret_cast<void*>(&GameEngine_EmevdCond_ChrAction_Eval),             "EmevdCond_ChrAction_Eval",             "05_MoveMapAndWorldChr", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 6 — Tiled Deferred Local Lights, 4 funcs, 10,133 B)
+    // Note: 0x0ea4290 starts with a RIP-relative lea (non-relocatable 5 B prologue); called directly
+    // from LocalLight_DrawTileRect (0x22b4660), so detour_guest_entry=false.
+    {0x0ea4290ULL,   46u, reinterpret_cast<void*>(&GameEngine_TileLightGrid_Ctor),                   "TileLightGrid_Ctor",                   "01_AdhocAndGxPool", false},
+    {0x0ea4360ULL,  161u, reinterpret_cast<void*>(&GameEngine_TileLightGrid_Dtor),                   "TileLightGrid_Dtor",                   "01_AdhocAndGxPool", true},
+    {0x0ea4410ULL, 4634u, reinterpret_cast<void*>(&GameEngine_TileLightGrid_BuildFrustumTiles),      "TileLightGrid_BuildFrustumTiles",      "01_AdhocAndGxPool", true},
+    {0x22b4660ULL, 5292u, reinterpret_cast<void*>(&GameEngine_LocalLight_DrawTileRect),              "LocalLight_DrawTileRect",              "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 7 — EnvProbe zero-ldiv, ModelDraw CBs & SFX dispatch, 4 funcs, 6,588 B)
+    {0x0e2e460ULL,  548u, reinterpret_cast<void*>(&GameEngine_EnvProbeMap_Lookup),                   "EnvProbeMap_Lookup",                   "01_AdhocAndGxPool", true},
+    {0x2253970ULL, 4131u, reinterpret_cast<void*>(&GameEngine_ModelDraw_UpdateEnvAndLightingCBs),    "ModelDraw_UpdateEnvAndLightingCBs",    "01_AdhocAndGxPool", true},
+    {0x0f16a90ULL,  950u, reinterpret_cast<void*>(&GameEngine_SfxDrawCtx_Init),                      "SfxDrawCtx_Init",                      "01_AdhocAndGxPool", true},
+    {0x0f1cc90ULL,  959u, reinterpret_cast<void*>(&GameEngine_SfxDraw_Dispatch),                     "SfxDraw_Dispatch",                     "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 8 — Single Instanced Emit, PassState Prep & 4 Tile-Light Draw Templates, 6 funcs, 10,816 B)
+    {0x225c7a0ULL,  179u, reinterpret_cast<void*>(&GameEngine_InstancedDraw_EmitSingle),             "InstancedDraw_EmitSingle",             "01_AdhocAndGxPool", true},
+    {0x22d1600ULL,  497u, reinterpret_cast<void*>(&GameEngine_GXCmdQueue_PreparePassState),          "GXCmdQueue_PreparePassState",          "01_AdhocAndGxPool", true},
+    {0x22bc720ULL, 2535u, reinterpret_cast<void*>(&GameEngine_TileLight_DrawBucketA),                "TileLight_DrawBucketA",                "01_AdhocAndGxPool", true},
+    {0x22bd110ULL, 2535u, reinterpret_cast<void*>(&GameEngine_TileLight_DrawBucketB),                "TileLight_DrawBucketB",                "01_AdhocAndGxPool", true},
+    {0x22bdb00ULL, 2535u, reinterpret_cast<void*>(&GameEngine_TileLight_DrawBucketC),                "TileLight_DrawBucketC",                "01_AdhocAndGxPool", true},
+    {0x22be4f0ULL, 2535u, reinterpret_cast<void*>(&GameEngine_TileLight_DrawBucketD),                "TileLight_DrawBucketD",                "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 9 — SFX Renderer Dispatch & Param Eval, 2 funcs, 544 B + Instancing Dead-CB Elision)
+    {0x28ba4b0ULL,  228u, reinterpret_cast<void*>(&GameEngine_SfxRenderer_Draw),                     "SfxRenderer_Draw",                     "01_AdhocAndGxPool", true},
+    {0x28bc5f0ULL,  316u, reinterpret_cast<void*>(&GameEngine_SfxRenderer_DrawEvalParams),           "SfxRenderer_DrawEvalParams",           "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 10 — Material_Bind & AnimParams, 3 funcs, 530 B + Zero-Alloc Native BVH Traverser)
+    // Note: 0x0edfb60 has a short `js` at byte +4 (non-relocatable 5 B prologue); inlined into 0x0eddff0/0x0e571d0.
+    {0x0edfb60ULL,   85u, reinterpret_cast<void*>(&GameEngine_Material_EvalAnimParamSlot),           "Material_EvalAnimParamSlot",           "01_AdhocAndGxPool", false},
+    {0x0eddff0ULL,   90u, reinterpret_cast<void*>(&GameEngine_Material_UpdateAnimParams),            "Material_UpdateAnimParams",            "01_AdhocAndGxPool", true},
+    {0x0e571d0ULL,  355u, reinterpret_cast<void*>(&GameEngine_Material_Bind),                        "Material_Bind",                        "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 11 — WorldModelNode EmitToPass & Material Tex/Shader Binders, 4 funcs, 4,271 B)
+    {0x01d213b0ULL, 484u, reinterpret_cast<void*>(&GameEngine_WorldModelNode_EmitToPass),            "WorldModelNode_EmitToPass",            "01_AdhocAndGxPool", true},
+    {0x0e557f0ULL, 1134u, reinterpret_cast<void*>(&GameEngine_Material_BindTexturesOvr),             "Material_BindTexturesOvr",             "01_AdhocAndGxPool", true},
+    {0x0e553b0ULL, 1086u, reinterpret_cast<void*>(&GameEngine_Material_BindTextures),                "Material_BindTextures",                "01_AdhocAndGxPool", true},
+    {0x0e573d0ULL, 1567u, reinterpret_cast<void*>(&GameEngine_Material_BindShadersAndStates),        "Material_BindShadersAndStates",        "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 12 — Scene Submission Core: Zero-Div GXCmdStream, PushOp3 & InstancingManager, 5 funcs, 1,489 B)
+    {0x00e45620ULL,   34u, reinterpret_cast<void*>(&GameEngine_GXLinearBuf_Avail),                   "GXLinearBuf_Avail",                    "01_AdhocAndGxPool", true},
+    {0x00e45560ULL,  190u, reinterpret_cast<void*>(&GameEngine_GXLinearBuf_Alloc),                   "GXLinearBuf_Alloc",                    "01_AdhocAndGxPool", true},
+    {0x02289bb0ULL,  234u, reinterpret_cast<void*>(&GameEngine_GXCmdStream_AllocCmd),                "GXCmdStream_AllocCmd",                 "01_AdhocAndGxPool", true},
+    {0x0228e6a0ULL,  253u, reinterpret_cast<void*>(&GameEngine_GXCmdQueue_PushOp3),                  "GXCmdQueue_PushOp3",                   "01_AdhocAndGxPool", true},
+    {0x02259f10ULL,  778u, reinterpret_cast<void*>(&GameEngine_InstancingManager_AddInstance),       "InstancingManager_AddInstance",        "01_AdhocAndGxPool", true},
 };
 constexpr std::size_t kEntryCount = sizeof(kEntriesStorage) / sizeof(kEntriesStorage[0]);
 static_assert(kEntryCount <= kMaxEntries, "Live flag page holds up to 1,024 1-byte atomic flags");
@@ -258,38 +312,44 @@ void RefreshLiveFlagsLocked(const char* env_mods) noexcept {
         const u8 val = (master && g_entry_installed[i] && in_range && mod_ok) ? 1u : 0u;
         __atomic_store_n(&g_live_flag_page[i], val, __ATOMIC_RELEASE);
     }
-    // Bisection-safe guard: only enable lock-free Havok epoch sync when all 9
-    // hkCpuJobThreadPool lifecycle/barrier hooks [42..50] are simultaneously active.
-    constexpr std::size_t kHkPoolFirst = 42u;
-    constexpr std::size_t kHkPoolLast  = 50u;
-    bool all_hk_pool_active = (mode == GameEngineMode::NativeOpt) && (kEntryCount > kHkPoolLast);
-    for (std::size_t i = kHkPoolFirst; all_hk_pool_active && i <= kHkPoolLast; ++i) {
-        if (__atomic_load_n(&g_live_flag_page[i], __ATOMIC_RELAXED) == 0u) {
-            all_hk_pool_active = false;
+    auto is_vma_active = [](std::uint64_t vma) noexcept -> bool {
+        for (std::size_t i = 0; i < kEntryCount; ++i) {
+            if (kEntriesStorage[i].vma == vma) {
+                return __atomic_load_n(&g_live_flag_page[i], __ATOMIC_RELAXED) != 0u;
+            }
         }
-    }
+        return false;
+    };
+
+    // Bisection-safe guard: only enable lock-free Havok epoch sync when all 9
+    // hkCpuJobThreadPool lifecycle/barrier hooks are simultaneously active (VMA lookup).
+    const bool all_hk_pool_active =
+        (mode == GameEngineMode::NativeOpt) &&
+        is_vma_active(0x0423810ULL) && is_vma_active(0x0423880ULL) &&
+        is_vma_active(0x04238d0ULL) && is_vma_active(0x0423930ULL) &&
+        is_vma_active(0x04239a0ULL) && is_vma_active(0x0423a20ULL) &&
+        is_vma_active(0x04234b0ULL) && is_vma_active(0x0423610ULL) &&
+        is_vma_active(0x0423b70ULL);
     SetHavokPoolFastSyncEligible(all_hk_pool_active);
 
     // Bisection-safe guard: only enable Mode 2 Scaleform RW-lock when all 5
-    // `kVmaSfMutex` (`0x5594200`) runtime holders (`[76]` + `[83..86]`) are active.
+    // `kVmaSfMutex` (`0x5594200`) runtime holders are active (VMA lookup).
     const bool all_sf_rw_active =
-        (mode == GameEngineMode::NativeOpt) && (kEntryCount > 86u) &&
-        (__atomic_load_n(&g_live_flag_page[76u], __ATOMIC_RELAXED) != 0u) &&
-        (__atomic_load_n(&g_live_flag_page[83u], __ATOMIC_RELAXED) != 0u) &&
-        (__atomic_load_n(&g_live_flag_page[84u], __ATOMIC_RELAXED) != 0u) &&
-        (__atomic_load_n(&g_live_flag_page[85u], __ATOMIC_RELAXED) != 0u) &&
-        (__atomic_load_n(&g_live_flag_page[86u], __ATOMIC_RELAXED) != 0u);
+        (mode == GameEngineMode::NativeOpt) &&
+        is_vma_active(0x1f62e30ULL) && is_vma_active(0x1f59150ULL) &&
+        is_vma_active(0x1f58670ULL) && is_vma_active(0x1f62ae0ULL) &&
+        is_vma_active(0x1f62d10ULL);
     SetScaleformRwLockEligible(all_sf_rw_active);
 
     // Bisection-safe guard: only auto-enable extra GXWorkers (> 6) when Mode 2, all 6 cooperative
     // dantelion_gx worker-pool hooks, AND all 3 eboot 16w expansion sites (0x0e58310, 0x22d2d22, 0x23824f0) are active.
     const bool all_gx_16w_active =
         (mode == GameEngineMode::NativeOpt) && g_site2_expanded &&
-        BbGoldenEngine::IsGxExtraWorkersReady() && (kEntryCount > 5u) &&
-        (__atomic_load_n(&g_live_flag_page[4u], __ATOMIC_RELAXED) != 0u) &&
-        (__atomic_load_n(&g_live_flag_page[5u], __ATOMIC_RELAXED) != 0u);
+        BbGoldenEngine::IsGxExtraWorkersReady() &&
+        is_vma_active(0x0e58310ULL) && is_vma_active(0x23824f0ULL);
     g_auto_gx_extra = all_gx_16w_active ? ComputeAutoGxExtraWorkers() : 0u;
     gx_adhoc_opt_set_auto_extra_workers(g_auto_gx_extra);
+    gx_adhoc_opt_set_xray_recorder(Cmd294XRayEnabled() ? &GameEngine_RecordXRaySample : nullptr);
 }
 
 void EmitJmpAbs(u8*& dst, std::uintptr_t target) noexcept {

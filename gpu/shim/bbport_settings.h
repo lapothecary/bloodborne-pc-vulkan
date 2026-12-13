@@ -94,7 +94,7 @@ inline constexpr Effect Effects[] = {
     {"effect_dof", "Depth of field (DoF)", "Глубина резкости (DoF)", true},
     {"effect_motion_blur", "Motion blur", "Размытие в движении", true},
     {"effect_ssao", "Ambient occlusion (SSAO)", "Затенение SSAO", true},
-    {"effect_game_aa", "Game's own anti-aliasing", "Собственное сглаживание игры", false},
+    {"effect_game_aa", "Game's own anti-aliasing", "Собственное сглаживание игры", true},
     {"effect_dynamic_shadows", "Shadows from dynamic lights", "Тени от динамических источников", true},
     {"effect_ssr", "Screen-space reflections (not in original game)", "Отражения SSR (не было в игре)", true},
     {"effect_bloom", "Bloom", "Свечение (Bloom)", true},
@@ -292,7 +292,7 @@ struct Values {
     /// Item Spawner catalog layout: Grid (Matrix icons, default) or List (rows + icons).
     std::atomic<int> spawner_view_mode{SpawnerViewGrid};
     std::atomic<int> upscaler{UpscalerOff};
-    std::atomic<int> aa_mode{AaDlaaCnn};
+    std::atomic<int> aa_mode{AaFxaa};
     std::atomic<bool> aa_mode_chosen{false};
     std::atomic<int> preset{NativeAA};
     std::atomic<bool> sharpen{true};
@@ -366,16 +366,16 @@ struct Values {
     std::atomic<float> mouse_sensitivity{1.0f};
     /// Camera follow physics mode: 0 = Original (PS4), 1 = Balanced (default), 2 = Locked (Rigid 1:1).
     std::atomic<int> camera_follow_mode{CameraFollowBalanced};
-    /// Live gameplay follow-camera vertical FOV in degrees (30..90; default 43 = PS4 original).
+    /// Live gameplay follow-camera vertical FOV in degrees (30..90; default 45; PS4 base 43).
     /// Boss-arena +5 deg widenings are preserved additively; cutscenes & Monocular stay untouched.
-    static constexpr int CameraFovDefault = 43;
+    static constexpr int CameraFovDefault = 45;
     static constexpr int CameraFovMin = 30;
     static constexpr int CameraFovMax = 90;
     std::atomic<int> camera_fov{CameraFovDefault};
-    /// Live gameplay follow-camera arm distance in percent (75..150; default 100 = PS4 original).
+    /// Live gameplay follow-camera arm distance in percent (25..250; default 100 = PS4 original).
     static constexpr int CameraDistanceDefault = 100;
-    static constexpr int CameraDistanceMin = 75;
-    static constexpr int CameraDistanceMax = 150;
+    static constexpr int CameraDistanceMin = 25;
+    static constexpr int CameraDistanceMax = 250;
     std::atomic<int> camera_distance{CameraDistanceDefault};
     /// Keep original 5-second minimum reading timer for item tips on loading screens (false = instant close).
     std::atomic<bool> loading_tips_timer{false};

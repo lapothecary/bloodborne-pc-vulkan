@@ -1708,6 +1708,9 @@ void PS4_SYSV_ABI GameEngine_EmevdCondGroup_Eval(void* grp_ptr, void* step_arg, 
     const bool opt = NativeOptActive();
     const bool sample = g_s5_xray.lua_sample_active;
     const std::uintptr_t vt_eflag_cond = ResolveVma(0x0532cbf0ULL);
+    const std::uintptr_t vt_cgroup_cond = ResolveVma(0x0532ca70ULL);
+    const std::uintptr_t vt_estate_cond = ResolveVma(0x0532c970ULL);
+    const std::uintptr_t vt_cact_cond = ResolveVma(0x0532c470ULL);
     std::uint64_t cond_cnt = 0ULL;
     std::uint64_t hot_vt = 0ULL;
     using CondTickFn = void (PS4_SYSV_ABI*)(void*, void*, void*);
@@ -1723,8 +1726,18 @@ void PS4_SYSV_ABI GameEngine_EmevdCondGroup_Eval(void* grp_ptr, void* step_arg, 
                 RecordEmevdCondVt(vt_off);
             }
         }
-        if (opt && vt == vt_eflag_cond) {
-            GameEngine_EmevdCond_EventFlag_Eval(c, step_arg, ev);
+        if (opt) {
+            if (vt == vt_eflag_cond) {
+                GameEngine_EmevdCond_EventFlag_Eval(c, step_arg, ev);
+            } else if (vt == vt_cgroup_cond) {
+                GameEngine_EmevdCond_CondGroup_Eval(c, step_arg, ev);
+            } else if (vt == vt_estate_cond) {
+                GameEngine_EmevdCond_EntityState_Eval(c, step_arg, ev);
+            } else if (vt == vt_cact_cond) {
+                GameEngine_EmevdCond_ChrAction_Eval(c, step_arg, ev);
+            } else {
+                reinterpret_cast<CondTickFn>(cvtbl[0x10 / 8])(c, step_arg, ev);
+            }
         } else {
             reinterpret_cast<CondTickFn>(cvtbl[0x10 / 8])(c, step_arg, ev);
         }
@@ -1890,6 +1903,298 @@ void PS4_SYSV_ABI GameEngine_EmevdCond_EventFlag_Eval(void* cond_ptr, void* /*st
             : ResolveFn<std::uint8_t (PS4_SYSV_ABI*)(void*, std::int32_t)>(0x01399bf0ULL)(flag_host, flag_id);
     const std::uint8_t eq = (static_cast<std::uint32_t>(val) == expected) ? 1u : 0u;
     cond[0x10] = static_cast<std::uint8_t>((cond[0x10] & 0xfeu) | eq);
+}
+
+// ============================================================================
+// [91] 0x012ec5a0 (191 B) — EmevdEvent_EvalCondGroupById
+// ============================================================================
+std::int32_t PS4_SYSV_ABI GameEngine_EmevdEvent_EvalCondGroupById(void* grp_list_hdr,
+                                                                  std::int8_t group_id) noexcept {
+    auto* hdr = static_cast<std::uint8_t*>(grp_list_hdr);
+    auto* node = *reinterpret_cast<std::uint8_t**>(hdr);
+    while (node != nullptr && static_cast<std::int8_t>(node[0x08]) != group_id) {
+        node = *reinterpret_cast<std::uint8_t**>(node + 0x18);
+    }
+
+    std::int32_t res = 1;
+    if (node != nullptr) {
+        auto* c = *reinterpret_cast<const std::uint8_t* const*>(node + 0x10);
+        if (group_id < 0) {
+            if (c == nullptr) {
+                return 1;
+            }
+            res = 0;
+            while (c != nullptr) {
+                const std::uint8_t f18 = c[0x18];
+                const bool ok = ((f18 & 1u) == 0u) ? ((c[0x10] & 1u) != 0u) : ((f18 & 2u) != 0u);
+                if (ok) {
+                    res = 1;
+                    break;
+                }
+                c = *reinterpret_cast<const std::uint8_t* const*>(c + 0x08);
+            }
+        } else {
+            while (c != nullptr) {
+                const std::uint8_t f18 = c[0x18];
+                const bool ok = ((f18 & 1u) == 0u) ? ((c[0x10] & 1u) != 0u) : ((f18 & 2u) != 0u);
+                if (!ok) {
+                    res = 0;
+                    break;
+                }
+                c = *reinterpret_cast<const std::uint8_t* const*>(c + 0x08);
+            }
+        }
+    }
+
+    if (group_id == 0) {
+        const std::int32_t cur = *reinterpret_cast<const std::int32_t*>(hdr + 0x18);
+        const std::int32_t lim = *reinterpret_cast<const std::int32_t*>(hdr + 0x1c);
+        if (cur <= lim) {
+            res = 2;
+        }
+    }
+    return res;
+}
+
+// ============================================================================
+// [92] 0x013c97a0 (395 B) — WorldChrMan_FindEntityById
+// ============================================================================
+void* PS4_SYSV_ABI GameEngine_WorldChrMan_FindEntityById(std::int32_t entity_id,
+                                                         std::int32_t /*unused_esi*/,
+                                                         std::int32_t* out_err) noexcept {
+    auto** const world_slot = GuestPtr<std::uint8_t*>(0x0553e878ULL);
+    std::uint8_t* world = *world_slot;
+    if (world == nullptr || entity_id < 0) {
+        if (out_err != nullptr) {
+            *out_err = -1;
+        }
+        return nullptr;
+    }
+
+    const std::uint32_t rel = static_cast<std::uint32_t>(entity_id - 0x2710);
+    if (rel >= 0x1000u) {
+        using LookupHandleFn = std::int32_t(PS4_SYSV_ABI*)(void*, std::int32_t);
+        const std::int32_t h = ResolveFn<LookupHandleFn>(0x0191a440ULL)(world, entity_id);
+        if (h >= 0) {
+            const std::int32_t bank = (h >> 14) & 0x3F;
+            const std::int32_t idx = h & 0x3FFF;
+            void* found = nullptr;
+            if (bank < *reinterpret_cast<const std::int32_t*>(world + 0x20)) {
+                auto* banks = *reinterpret_cast<const std::uint8_t* const*>(world + 0x28);
+                const std::uint8_t* b = banks + static_cast<std::size_t>(bank) * 0x160u;
+                if (idx < *reinterpret_cast<const std::int32_t*>(b + 0xb8)) {
+                    auto* arr = *reinterpret_cast<const std::uint8_t* const*>(b + 0xc0);
+                    found = *reinterpret_cast<void* const*>(arr + static_cast<std::size_t>(idx) * 0x38u);
+                }
+            } else {
+                auto* meta = *reinterpret_cast<const std::uint8_t* const*>(world + 0x08);
+                if (bank == *reinterpret_cast<const std::int32_t*>(meta + 0x18) &&
+                    idx < *reinterpret_cast<const std::int32_t*>(world + 0x30)) {
+                    auto* arr = *reinterpret_cast<const std::uint8_t* const*>(world + 0x38);
+                    found = *reinterpret_cast<void* const*>(arr + static_cast<std::size_t>(idx) * 0x38u);
+                }
+            }
+            if (found != nullptr) {
+                return found;
+            }
+        }
+    }
+
+    void* res = nullptr;
+    if (entity_id == 0x2710) {
+        world = *world_slot;
+        if (world == nullptr) {
+            ResolveFn<void (PS4_SYSV_ABI*)(const void*, int, const void*, const void*)>(0x020b55b0ULL)(
+                GuestPtr<void>(0x0493b369ULL), 0xb1,
+                GuestPtr<void>(0x0493b3bdULL),
+                GuestPtr<void>(0x0493b26bULL));
+            world = *world_slot;
+        }
+        res = *reinterpret_cast<void**>(world + 0x60);
+    }
+
+    if (entity_id >= 0x2711) {
+        world = *world_slot;
+        if (world == nullptr) {
+            ResolveFn<void (PS4_SYSV_ABI*)(const void*, int, const void*, const void*)>(0x020b55b0ULL)(
+                GuestPtr<void>(0x0493b369ULL), 0xb1,
+                GuestPtr<void>(0x0493b3bdULL),
+                GuestPtr<void>(0x0493b26bULL));
+            world = *world_slot;
+        }
+        const std::int32_t count = *reinterpret_cast<const std::int32_t*>(world + 0x30);
+        res = nullptr;
+        if (count > 0) {
+            const std::int32_t target_idx = entity_id - 0x2711;
+            auto* arr = *reinterpret_cast<const std::uint8_t* const*>(world + 0x38);
+            for (std::int32_t i = 0; i < count; ++i) {
+                auto* ent = *reinterpret_cast<std::uint8_t* const*>(arr + static_cast<std::size_t>(i) * 0x38u);
+                if (ent != nullptr && *reinterpret_cast<const std::int32_t*>(ent + 0x3b8) == target_idx) {
+                    res = ent;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (res == nullptr && out_err != nullptr) {
+        *out_err = -1;
+    }
+    return res;
+}
+
+// ============================================================================
+// [93] 0x017a5320 (356 B) — EmevdCond_CondGroup_Eval (vtable 0x532ca70 +0x10)
+// ============================================================================
+void PS4_SYSV_ABI GameEngine_EmevdCond_CondGroup_Eval(void* cond_ptr, void* /*step_arg*/,
+                                                      void* ev_ptr) noexcept {
+    auto* cond = static_cast<std::uint8_t*>(cond_ptr);
+    auto* ev = static_cast<std::uint8_t*>(ev_ptr);
+    const std::int32_t target_gid = *reinterpret_cast<const std::int32_t*>(cond + 0x2c);
+
+    std::int32_t eval_res = 1;
+    if (target_gid != 0) {
+        eval_res = GameEngine_EmevdEvent_EvalCondGroupById(ev + 0x30, static_cast<std::int8_t>(target_gid));
+    } else {
+        auto* main_grp = *reinterpret_cast<const std::uint8_t* const*>(ev + 0x40);
+        if (main_grp != nullptr) {
+            auto* c = *reinterpret_cast<const std::uint8_t* const*>(main_grp + 0x10);
+            if (static_cast<std::int8_t>(main_grp[0x08]) < 0) {
+                if (c != nullptr) {
+                    eval_res = 0;
+                    while (c != nullptr) {
+                        const std::uint8_t f18 = c[0x18];
+                        const bool ok = ((f18 & 1u) == 0u) ? ((c[0x10] & 1u) != 0u) : ((f18 & 2u) != 0u);
+                        if (ok) {
+                            eval_res = 1;
+                            break;
+                        }
+                        c = *reinterpret_cast<const std::uint8_t* const*>(c + 0x08);
+                    }
+                }
+            } else {
+                while (c != nullptr) {
+                    const std::uint8_t f18 = c[0x18];
+                    const bool ok = ((f18 & 1u) == 0u) ? ((c[0x10] & 1u) != 0u) : ((f18 & 2u) != 0u);
+                    if (!ok) {
+                        eval_res = 0;
+                        break;
+                    }
+                    c = *reinterpret_cast<const std::uint8_t* const*>(c + 0x08);
+                }
+            }
+        }
+        const std::int32_t cur = *reinterpret_cast<const std::int32_t*>(ev + 0x48);
+        const std::int32_t lim = *reinterpret_cast<const std::int32_t*>(ev + 0x4c);
+        if (cur <= lim) {
+            eval_res = 2;
+        }
+    }
+
+    std::uint8_t cur_bit = (eval_res > 0) ? 1u : 0u;
+    const std::uint32_t mode = cond[0x28];
+    if (cond[0x2b] != 0u) {
+        if (mode >= 1u && mode <= 3u) {
+            cond[0x2a] = cur_bit;
+        }
+        cond[0x2b] = 0u;
+    }
+
+    switch (mode) {
+    case 0u: {
+        const std::uint8_t x = static_cast<std::uint8_t>(cur_bit ^ cond[0x29]);
+        cond[0x10] = static_cast<std::uint8_t>(((cond[0x10] & 0xFEu) | x) ^ 1u);
+        break;
+    }
+    case 1u: {
+        const std::uint8_t exp = cond[0x29];
+        const std::uint8_t prev = cond[0x2a];
+        const std::uint8_t eq_cur = (exp == cur_bit) ? 1u : 0u;
+        const std::uint8_t ne_prev = (exp != prev) ? 1u : 0u;
+        const std::uint8_t next_prev = (exp != prev) ? prev : cur_bit;
+        cond[0x10] = static_cast<std::uint8_t>((cond[0x10] & 0xFEu) | (eq_cur & ne_prev));
+        cond[0x2a] = next_prev;
+        break;
+    }
+    case 2u: {
+        const std::uint8_t exp = cond[0x29];
+        const std::uint8_t eq_cur = (exp == cur_bit) ? 1u : 0u;
+        const std::uint8_t ne_prev = (exp != cond[0x2a]) ? 1u : 0u;
+        cond[0x10] = static_cast<std::uint8_t>((cond[0x10] & 0xFEu) | (eq_cur & ne_prev));
+        cond[0x2a] = cur_bit;
+        break;
+    }
+    case 3u: {
+        const std::uint8_t chg = static_cast<std::uint8_t>(cond[0x2a] ^ cur_bit);
+        cond[0x10] = static_cast<std::uint8_t>((cond[0x10] & 0xFEu) | chg);
+        cond[0x2a] = cur_bit;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+// ============================================================================
+// [94] 0x017a3be0 (112 B) — EmevdCond_EntityState_Eval (vtable 0x532c970 +0x10)
+// ============================================================================
+void PS4_SYSV_ABI GameEngine_EmevdCond_EntityState_Eval(void* cond_ptr, void* /*step_arg*/,
+                                                        void* /*ev*/) noexcept {
+    auto* cond = static_cast<std::uint8_t*>(cond_ptr);
+    const bool opt = NativeOptActive();
+    if (!opt && *GuestPtr<void*>(0x0553b0c8ULL) == nullptr) {
+        ResolveFn<void (PS4_SYSV_ABI*)(const void*, int, const void*, const void*)>(0x020b55b0ULL)(
+            GuestPtr<void>(0x0493b369ULL), 0xb1,
+            GuestPtr<void>(0x0493b3bdULL),
+            GuestPtr<void>(0x0493b1d1ULL));
+    }
+    const std::int32_t entity_id = *reinterpret_cast<const std::int32_t*>(cond + 0x28);
+    const std::int32_t expected = static_cast<std::int32_t>(*reinterpret_cast<const std::int8_t*>(cond + 0x2c));
+    auto* ent = static_cast<const std::uint8_t*>(
+        GameEngine_WorldChrMan_FindEntityById(entity_id, 0, nullptr));
+    const std::uint8_t eq =
+        (ent != nullptr && *reinterpret_cast<const std::int32_t*>(ent + 0x78) == expected) ? 1u : 0u;
+    cond[0x10] = static_cast<std::uint8_t>((cond[0x10] & 0xFEu) | eq);
+}
+
+// ============================================================================
+// [95] 0x0179c840 (232 B) — EmevdCond_ChrAction_Eval (vtable 0x532c470 +0x10)
+// ============================================================================
+void PS4_SYSV_ABI GameEngine_EmevdCond_ChrAction_Eval(void* cond_ptr, void* /*step_arg*/,
+                                                      void* /*ev*/) noexcept {
+    auto* cond = static_cast<std::uint8_t*>(cond_ptr);
+    const std::int32_t entity_id = *reinterpret_cast<const std::int32_t*>(cond + 0x2c);
+    auto* ent = static_cast<std::uint8_t*>(
+        GameEngine_WorldChrMan_FindEntityById(entity_id, 0, nullptr));
+    if (ent == nullptr) {
+        return;
+    }
+    using GetSubObjFn = std::uint8_t*(PS4_SYSV_ABI*)(void*);
+    auto* ent_vtbl = *reinterpret_cast<void** const*>(ent);
+    std::uint8_t* sub = reinterpret_cast<GetSubObjFn>(ent_vtbl[0x160 / 8])(ent);
+
+    std::uint8_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+    if (sub != nullptr) {
+        auto* pB0 = *reinterpret_cast<const std::uint8_t* const*>(sub + 0xb0);
+        if (pB0 != nullptr) {
+            auto* p560 = *reinterpret_cast<const std::uint8_t* const*>(pB0 + 0x560);
+            const std::uint32_t st = *reinterpret_cast<const std::uint32_t*>(p560 + 0xc4);
+            b2 = (st == 1u) ? 1u : 0u;
+            b3 = (st == 3u) ? 1u : 0u;
+            b1 = (st == 2u) ? 1u : 0u;
+            b0 = (st != 1u && st != 2u && st != 3u) ? 1u : 0u;
+        }
+    }
+
+    std::uint8_t bit = 0u;
+    switch (cond[0x28]) {
+    case 0u: bit = b0; break;
+    case 1u: bit = b1; break;
+    case 2u: bit = b2; break;
+    case 3u: bit = b3; break;
+    default: return;
+    }
+    cond[0x10] = static_cast<std::uint8_t>((cond[0x10] & 0xFEu) | bit);
 }
 
 // ============================================================================

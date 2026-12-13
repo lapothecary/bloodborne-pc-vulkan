@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
+#include "gx_adhoc_opt.h"
 #include "gx_direct_vulkan.h"
 
 namespace {
@@ -2568,10 +2569,19 @@ after_skinning_bind:
         *reinterpret_cast<uint64_t*>(cmdWrapper + 0x1688) = 0x08ULL;
 
         auto* gnmCmd = *reinterpret_cast<uint8_t**>(cmdWrapper + 0x08);
+        const auto xray_fn = gx_adhoc_opt::XRayRecorder();
+        const bool xray_draw = (xray_fn != nullptr) && gx_adhoc_opt::ShouldSampleXRay1of8();
+        const uint64_t t_draw0 = xray_draw ? gx_adhoc_opt::ReadTsc() : 0ULL;
         if (instanceCount == 1u) {
             sub_2169780(gnmCmd, gnmCmd + 0xb730, indexCount, startIndex, sharedBaseVertex);
         } else {
             sub_2169900(gnmCmd, gnmCmd + 0xb730, indexCount, instanceCount, startIndex, sharedBaseVertex);
+        }
+        if (xray_draw) [[unlikely]] {
+            const uint64_t t_draw1 = gx_adhoc_opt::ReadTsc();
+            if (t_draw1 >= t_draw0) {
+                xray_fn((0x05ULL << 56u) | 0x2169900ULL, (t_draw1 - t_draw0) << 3u);
+            }
         }
     }
 }
@@ -2864,6 +2874,11 @@ uint32_t sub_21cfb30(
     bool multiPassMode = multiPassNoInstFlag && (passCount > 1u);
     void* activeMaterial = nullptr;
     uint32_t activeSubMatId = 0xFFFFFFFFu;
+    const auto xray_fn = gx_adhoc_opt::XRayRecorder();
+    const bool xray_on = (xray_fn != nullptr) && gx_adhoc_opt::ShouldSampleXRay1of8();
+    uint64_t cyc_mat_bind = 0ULL;
+    uint64_t cyc_pass_hook = 0ULL;
+    uint64_t cyc_submit = 0ULL;
 
     for (int32_t meshIdx = 0; meshIdx < meshEntryCount; ++meshIdx) {
         uint8_t* meshTable = *reinterpret_cast<uint8_t**>(model + 0xa8);
@@ -2917,8 +2932,25 @@ uint32_t sub_21cfb30(
             }
 
             auto* matVt = *reinterpret_cast<void***>(resolvedMat);
-            if (reinterpret_cast<uint8_t(*)(void*, uint32_t, void*)>(
-                    matVt[0x10 / 8])(resolvedMat, subMatId, ctx) == 0u)
+            void* const matBindFn = matVt[0x10 / 8];
+            const uint64_t t_mb0 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
+            const uint8_t mb_ok = reinterpret_cast<uint8_t(*)(void*, uint32_t, void*)>(
+                matBindFn)(resolvedMat, subMatId, ctx);
+            if (xray_on) [[unlikely]] {
+                const uint64_t t_mb1 = gx_adhoc_opt::ReadTsc();
+                if (t_mb1 >= t_mb0) {
+                    const uint64_t dt_mb = t_mb1 - t_mb0;
+                    cyc_mat_bind += dt_mb;
+                    const uintptr_t fn_addr = reinterpret_cast<uintptr_t>(matBindFn);
+                    const uintptr_t img_base = GX_VMA(0ULL);
+                    const uint64_t fn_off =
+                        (img_base != 0u && fn_addr >= img_base && (fn_addr - img_base) < 0x08000000ULL)
+                            ? static_cast<uint64_t>(fn_addr - img_base)
+                            : (static_cast<uint64_t>(fn_addr) & 0x00FFFFFFFFFFFFFFULL);
+                    xray_fn((0xF1ULL << 56u) | fn_off, dt_mb << 3u);
+                }
+            }
+            if (mb_ok == 0u)
             {
                 activeMaterial = nullptr;
                 continue;
@@ -2990,6 +3022,7 @@ uint32_t sub_21cfb30(
 
                 void* passHook = *reinterpret_cast<void**>(passDesc + 0x10);
                 if (passHook != nullptr) {
+                    const uint64_t t_ph0 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
                     if (callPreHookPerPass != 0u) {
                         auto* vt = *reinterpret_cast<void***>(passHook);
                         reinterpret_cast<void(*)(void*, void*, uint32_t)>(vt[0x10 / 8])(passHook, ctx, p);
@@ -2999,6 +3032,10 @@ uint32_t sub_21cfb30(
                     uint16_t mIdx = *reinterpret_cast<uint16_t*>(meshEntry + 0x00);
                     reinterpret_cast<void(*)(void*, void*, uint32_t, void*)>(
                         vt[0x18 / 8])(passHook, ctx, mIdx, resolvedMat);
+                    if (xray_on) [[unlikely]] {
+                        const uint64_t t_ph1 = gx_adhoc_opt::ReadTsc();
+                        if (t_ph1 >= t_ph0) cyc_pass_hook += (t_ph1 - t_ph0);
+                    }
                 }
 
                 bool doSubmitSingle = false;
@@ -3014,13 +3051,23 @@ uint32_t sub_21cfb30(
                 }
 
                 if (doSubmitSingle) {
+                    const uint64_t t_s0 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
                     sub_21d0640(model, ctx, meshEntry, resolvedMat, passDesc, 1u);
+                    if (xray_on) [[unlikely]] {
+                        const uint64_t t_s1 = gx_adhoc_opt::ReadTsc();
+                        if (t_s1 >= t_s0) cyc_submit += (t_s1 - t_s0);
+                    }
                 }
             }
         }
 
         if (passCount >= 2u && *reinterpret_cast<uint32_t*>(ctx + 0x108) != 0u && g_GlobalMeshPassFlag_5540dd5 == 0u) {
+            const uint64_t t_s0 = xray_on ? gx_adhoc_opt::ReadTsc() : 0ULL;
             sub_21d0640(model, ctx, meshEntry, resolvedMat, passArray[0], passCount);
+            if (xray_on) [[unlikely]] {
+                const uint64_t t_s1 = gx_adhoc_opt::ReadTsc();
+                if (t_s1 >= t_s0) cyc_submit += (t_s1 - t_s0);
+            }
         }
 
         modeFlag = *reinterpret_cast<uint32_t*>(ctx + 0x108);
@@ -3042,6 +3089,11 @@ uint32_t sub_21cfb30(
         }
         auto* actVt = *reinterpret_cast<void***>(activeMaterial);
         reinterpret_cast<void(*)(void*, void*)>(actVt[0x20 / 8])(activeMaterial, ctx);
+    }
+    if (xray_on) [[unlikely]] {
+        if (cyc_mat_bind)  xray_fn((0x05ULL << 56u) | 0x21cf001ULL, cyc_mat_bind << 3u);
+        if (cyc_pass_hook) xray_fn((0x05ULL << 56u) | 0x21cf002ULL, cyc_pass_hook << 3u);
+        if (cyc_submit)    xray_fn((0x05ULL << 56u) | 0x21d0640ULL, cyc_submit << 3u);
     }
 
     return 0u;

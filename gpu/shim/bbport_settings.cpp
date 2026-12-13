@@ -1341,8 +1341,8 @@ void Load() {
             v.aa_mode = AaTaa;
             v.upscaler = UpscalerOff;
         } else if (v.upscaler.load() == UpscalerOff) {
-            v.aa_mode = AaDlaaCnn;
-            v.effects[4] = false;
+            v.aa_mode = AaFxaa;
+            v.effects[4] = true;
         } else {
             v.aa_mode = AaOff;
         }
@@ -1640,9 +1640,7 @@ void Save() {
     }
     put("menu_sec_controls", flag(v.menu_sec_controls.load()));
     put("menu_sec_developer", flag(v.menu_sec_developer.load()));
-    if (!v.menu_sec_toypad.load()) {
-        put("menu_sec_toypad", flag(v.menu_sec_toypad.load()));
-    }
+    put("menu_sec_toypad", flag(v.menu_sec_toypad.load()));
     if (v.cloth_exp_chosen.load() || v.cloth_exp_mode.load() != 0) {
         const char* cm_str = "off";
         switch (std::clamp(v.cloth_exp_mode.load(), 0, 3)) {
@@ -1669,9 +1667,7 @@ void Save() {
                 fixed(v.native_mb_obj_boost.load(), 2) + "," +
                 fixed(v.native_dof_strength.load(), 2) + "," +
                 fixed(v.native_dof_distance.load(), 2));
-        if (v.native_dof_mode.load() != 0) {
-            put("native_dof_mode", std::to_string(std::clamp(v.native_dof_mode.load(), 0, 1)));
-        }
+        put("native_dof_mode", std::to_string(std::clamp(v.native_dof_mode.load(), 0, 1)));
         put("native_mb_debug_vis", flag(v.native_mb_debug_vis.load()));
     }
     put("control_type", ControlTypeName(v.control_type.load()));

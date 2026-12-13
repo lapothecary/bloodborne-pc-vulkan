@@ -195,6 +195,28 @@ vec3 Rcas(vec3 e) {
 }
 #endif
 
+#ifdef NATIVE_HDR_INPUT
+// Perceptual-space RCAS strictly on the UI-free `pre_hud_sdr_tex` (used only for Native HDR10
+// without a temporal upscaler; full 0..2 range matching taa_sharpen.comp, never touches HUD).
+vec3 RcasPerceptualPreHud(vec3 e) {
+    const float amount = clamp(settings.sharpen, 0.0, 2.0);
+    const vec2 texel_size = 1.0 / vec2(textureSize(pre_hud_sdr_tex, 0));
+    const vec3 b = clamp(texture(pre_hud_sdr_tex, uv + vec2(0.0, -texel_size.y)).rgb, 0.0, 1.0);
+    const vec3 d = clamp(texture(pre_hud_sdr_tex, uv + vec2(-texel_size.x, 0.0)).rgb, 0.0, 1.0);
+    const vec3 f = clamp(texture(pre_hud_sdr_tex, uv + vec2(texel_size.x, 0.0)).rgb, 0.0, 1.0);
+    const vec3 h = clamp(texture(pre_hud_sdr_tex, uv + vec2(0.0, texel_size.y)).rgb, 0.0, 1.0);
+    const vec3 mn4 = min(min(b, d), min(f, h));
+    const vec3 mx4 = max(max(b, d), max(f, h));
+    const vec3 hit_min = mn4 / max(4.0 * mx4, 1e-4);
+    const vec3 hit_max = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -1e-4);
+    const vec3 lobe_rgb = max(-hit_min, hit_max);
+    const float lobe = max(-0.1875, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) *
+                       min(amount, 1.0);
+    const vec3 rcas1 = clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+    return clamp(mix(e, rcas1, max(amount, 1.0)), 0.0, 1.0);
+}
+#endif
+
 void main() {
     vec4 texel = texture(source, uv);
 #ifdef FUSE_GAMMA_LUT
@@ -215,11 +237,11 @@ void main() {
         const float max_diff = max(hud_diff.r, max(hud_diff.g, hud_diff.b));
         const float ui_mask = smoothstep(1.5 / 255.0, 6.0 / 255.0, max_diff);
 
-        vec3 post_sharp_srgb = post_hud_srgb;
+        // Sharpen strictly from pre_hud_sdr_tex onto hdr_scene; Scaleform HUD stays untouched.
         if (settings.sharpen > 0.0) {
-            post_sharp_srgb = RcasPerceptual(post_hud_srgb);
-            const float l_orig = max(dot(post_hud_srgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
-            const float l_sharp = max(dot(post_sharp_srgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+            const vec3 pre_sharp_srgb = RcasPerceptualPreHud(pre_hud_srgb);
+            const float l_orig = max(dot(pre_hud_srgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+            const float l_sharp = max(dot(pre_sharp_srgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
             const float rcas_gain = clamp(pow(l_sharp / l_orig, 2.2), 0.5, 2.0);
             const float m_hdr_rcas = max(hdr_scene.r, max(hdr_scene.g, hdr_scene.b));
             hdr_scene *= mix(rcas_gain, 1.0, smoothstep(1.5, 4.5, m_hdr_rcas));
@@ -227,7 +249,7 @@ void main() {
 
         // Apply Bloodborne's 1D Display Gamma LUT (in-game Brightness slider) to HUD and midtones
         // without clipping > 1.0 FP16 HDR highlights.
-        const vec3 post_lut_srgb = ApplyGammaLut(post_sharp_srgb);
+        const vec3 post_lut_srgb = ApplyGammaLut(post_hud_srgb);
         const vec3 hud_lin = (settings.srgb_input != 0u) ? Decode(post_lut_srgb) : post_lut_srgb;
 
         const vec3 pre_lut_srgb = ApplyGammaLut(pre_hud_srgb);
@@ -287,12 +309,12 @@ void main() {
         const float max_diff = max(hud_diff.r, max(hud_diff.g, hud_diff.b));
         const float ui_mask = smoothstep(1.5 / 255.0, 6.0 / 255.0, max_diff);
 
-        vec3 hud_lin = post_lin;
+        const vec3 hud_lin = post_lin;
         if (settings.sharpen > 0.0) {
-            hud_lin = Rcas(clamp(post_lin, 0.0, 1.0));
-            const float l_orig = max(dot(post_lin, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
-            const float l_sharp = max(dot(hud_lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-            const float rcas_gain = clamp(l_sharp / l_orig, 0.5, 2.0);
+            const vec3 pre_sharp_srgb = RcasPerceptualPreHud(pre_hud_srgb);
+            const float l_orig = max(dot(pre_hud_srgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+            const float l_sharp = max(dot(pre_sharp_srgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+            const float rcas_gain = clamp(pow(l_sharp / l_orig, 2.2), 0.5, 2.0);
             const float m_hdr_rcas = max(hdr_scene.r, max(hdr_scene.g, hdr_scene.b));
             hdr_scene *= mix(rcas_gain, 1.0, smoothstep(1.5, 4.5, m_hdr_rcas));
         }

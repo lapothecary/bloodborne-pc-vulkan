@@ -312,6 +312,13 @@ private:
     [[nodiscard]] bool FxaaWanted() const;
     /// Any post-tonemap LDR AA pass (SMAA 1x / SMAA T2x / native FXAA 3.11) wanted this frame.
     [[nodiscard]] bool PostLdrAaWanted() const;
+    /// True when pre-UI LDR AMD FidelityFX RCAS should sharpen the 3D scene target (Upscaler Off).
+    [[nodiscard]] bool SharpenLdrWanted() const noexcept;
+    /// Runs pre-UI post-LDR AA (FXAA/SMAA) and/or AMD FidelityFX RCAS on guest `ldr_target`.
+    void ApplyPreUiPostLdr(VideoCore::ImageId color);
+    /// Runs AMD FidelityFX RCAS (`taa_sharpen_ldr_pipeline`, FSR_RCAS_DENOISE=1) on an LDR 3D
+    /// scene image, returning `extra_sharpen_ldr_image` in GENERAL layout ready for transfer copy.
+    vk::Image RunLdrRcas(vk::Image src_img, vk::ImageLayout src_layout, u32 w, u32 h);
     /// Runs SMAA 1x / SMAA T2x / native FXAA 3.11 on `color` (or its `scene_targets` proxy) and
     /// returns the smoothed image in GENERAL layout (null if it could not run).
     vk::Image RunSmaa(VideoCore::ImageId color, bool proxy = false);
@@ -336,9 +343,11 @@ private:
                     u32 w, u32 h, u32 ow, u32 oh, float frame_ms);
     void RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth,
                    bool has_reactive = false);
-    /// Sharpness above 1 for FSR 3/4 (their RCAS stops at 1): one more RCAS pass over the target
-    /// (output_image, or the 8-bit UI image with ldr) in General layout after the upscaler.
-    void ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h);
+    /// AMD FidelityFX RCAS (`taa_sharpen.comp`, FSR_RCAS_DENOISE=1) on `target` (`output_image`
+    /// when !ldr, `ui_image` when ldr) in General layout. With `full_strength` (or DLSS/DLAA which
+    /// has no internal sharpening) applies the full 0..2 menu range; otherwise adds the 1..2
+    /// portion past FSR's 1.0 maximum.
+    void ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h, bool full_strength = false);
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -493,10 +502,14 @@ private:
     /// marks blended effects (fsr4_reactive.comp). Recorded after FSR 4 into `cmdbuf`.
     void RecordFsr4Reactive(vk::CommandBuffer cmdbuf, vk::ImageView color, u32 w, u32 h, u32 ow,
                             u32 oh);
-    // ExtraSharpen: a copy of the upscaled frame (RCAS reads neighbours) and the target views.
+    // ExtraSharpen / RunLdrRcas: RGBA32F input copy (RCAS reads neighbours), optional RGBA8Unorm
+    // output for guest ldr_target copies, and ui_image UNORM storage view.
     VideoCore::HostImage extra_sharpen_image;
     vk::UniqueImageView extra_sharpen_view;
     u32 extra_sharpen_width = 0, extra_sharpen_height = 0;
+    VideoCore::HostImage extra_sharpen_ldr_image;
+    vk::UniqueImageView extra_sharpen_ldr_view;
+    u32 extra_sharpen_ldr_width = 0, extra_sharpen_ldr_height = 0;
     vk::UniqueImageView ui_storage_view;
     // Live preset resampling in scaled_session when the chosen preset differs from startup BB_RENDER_RES.
     VideoCore::HostImage live_color_image;

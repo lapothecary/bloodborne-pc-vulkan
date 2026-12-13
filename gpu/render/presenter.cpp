@@ -399,10 +399,12 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
                           ? u32(fused.needs_srgb_decode)
                           : u32(attribute.attrib.pixel_format ==
                                 BbVideoOut::PixelFormat::A2R10G10B10Srgb),
-        // Sharpening without an upscaler, or with DLSS/DLAA (NGX DLSS 2.5.1+ removed internal sharpening).
-        .sharpen = (BbSettings::EffectiveUpscaler() == BbSettings::UpscalerOff ||
-                    BbSettings::EffectiveUpscaler() == BbSettings::UpscalerDlss) &&
-                           bb_settings.sharpen
+        // SDR and Temporal-Upscaled HDR10 sharpening runs strictly pre-UI via AMD FidelityFX RCAS
+        // (taa_sharpen.comp, FSR_RCAS_DENOISE=1, 0..2). Only Native HDR10 (hdr == 3) without a
+        // temporal upscaler sharpens here — strictly from pre_hud_sdr_tex onto hdr_scene (never HUD).
+        .sharpen = (hdr_mode == 3u &&
+                    BbSettings::EffectiveUpscaler() == BbSettings::UpscalerOff &&
+                    bb_settings.sharpen)
                        ? std::clamp(bb_settings.sharpness.load(), 0.0f, 2.0f)
                        : 0.0f,
         .hdr_peak_nits = hdr_peak_nits,

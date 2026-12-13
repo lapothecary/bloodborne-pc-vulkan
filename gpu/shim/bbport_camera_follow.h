@@ -48,8 +48,8 @@ inline constexpr int kDefaultFovDeg = 43;
 inline constexpr int kMinFovDeg = 30;
 inline constexpr int kMaxFovDeg = 90;
 inline constexpr int kDefaultDistancePct = 100;
-inline constexpr int kMinDistancePct = 75;
-inline constexpr int kMaxDistancePct = 150;
+inline constexpr int kMinDistancePct = 25;
+inline constexpr int kMaxDistancePct = 250;
 
 /// Computes the live target vertical FOV (radians) for ChrExFollowCam::Update @ 0x143af5e.
 /// Returns `base_fov_rad` bit-for-bit unchanged when `user_fov_deg == 43`, and preserves
@@ -77,7 +77,7 @@ inline float ComputeTargetDistance(float base_dist_m, int user_dist_pct) noexcep
         return base_dist_m;
     }
     const float scale = static_cast<float>(clamped_pct) * 0.01f;
-    return std::clamp(base_dist_m * scale, 1.0f, 15.0f);
+    return std::clamp(base_dist_m * scale, 0.5f, 25.0f);
 }
 
 /// Exact effective horizontal FOV (degrees) for a given vertical FOV (degrees) and display aspect,

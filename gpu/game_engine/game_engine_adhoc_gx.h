@@ -18,15 +18,51 @@
 //     - 0x228c920 (  498 B) GXDrawBucketMap_EnsureKey (case 0xF8 mutex -> lock-free L1 bitmap)
 //     - 0x228cf20 (  176 B) GXSceneQueue_FlushDeferredFree
 //     - 0x228c310 (  286 B) GXDrawBucketMap_ClearFrame (resets L1 bitmap)
+//   Batch 3 (3 functions, 3,895 B ASM — zero-alloc instanced draw + inline subclass ExecCmd):
+//     - 0x225d020 (  210 B) InstancedDraw_Emit (eliminates TLSF scratch alloc/free)
+//     - 0x225d410 (3,569 B) InstancedDraw_SortAndEmit (eliminates per-draw std::map RB-tree)
+//     - 0x22d1990 (  116 B) GXCmdQueueSub_ExecCmd (retail subclass vtbl[+0x28], inlined in 0x0ec7470)
+//   Batch 5 (5 functions, 5,464 B ASM — 4 inline Park-Miller bank lookups + instanced draw record):
+//     - 0x22e7140 (  764 B) LightBank_Lookup (eliminates 2-4x libc ldiv per instance/draw)
+//     - 0x22d9ea0 (  732 B) FogBank_Lookup
+//     - 0x221eaa0 (  732 B) EnvBankA_Lookup
+//     - 0x2236c40 (  732 B) EnvBankB_Lookup
+//     - 0x2254a10 (2,504 B) InstancedDraw_RecordPass (stack inst/bone buffers + sub-phase X-Ray)
+//   Batch 6 (4 functions, 10,133 B ASM — zero-alloc fused tiled local lights):
+//     - 0x0ea4290 (   46 B) TileLightGrid_Ctor
+//     - 0x0ea4360 (  161 B) TileLightGrid_Dtor
+//     - 0x0ea4410 (4,634 B) TileLightGrid_BuildFrustumTiles (stack frustum planes, BAC-CAB math)
+//     - 0x22b4660 (5,292 B) LocalLight_DrawTileRect (fused zero-heap-alloc tile loop + empty skip)
+//   Batch 7 (4 functions, 6,588 B ASM — EnvProbe zero-ldiv + ModelDraw env/lighting CBs + SFX dispatch):
+//     - 0x0e2e460 (  548 B) EnvProbeMap_Lookup (eliminates 1-3x libc ldiv per instance/model)
+//     - 0x2253970 (4,131 B) ModelDraw_UpdateEnvAndLightingCBs (eliminates duplicate LightBank lookups)
+//     - 0x0f16a90 (  950 B) SfxDrawCtx_Init (eliminates overlapping memset/pre-zero)
+//     - 0x0f1cc90 (  959 B) SfxDraw_Dispatch (live X-Ray of SFX renderer vtbl[+0x10] target VMA)
 // ============================================================================
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
 #include "common/types.h"
 
 namespace BbGameEngine {
+
+struct Cmd294XRayRow {
+    std::uint64_t tag = 0;
+    std::uint64_t cycles = 0;
+    std::uint64_t calls = 0;
+};
+
+struct Cmd294XRaySnapshot {
+    static constexpr std::size_t kMaxRows = 256u;
+    std::array<Cmd294XRayRow, kMaxRows> rows{};
+    std::size_t count = 0;
+};
+
+Cmd294XRaySnapshot ConsumeCmd294XRaySnapshot() noexcept;
+bool Cmd294XRayEnabled() noexcept;
 
 extern "C" {
 
@@ -49,6 +85,74 @@ void PS4_SYSV_ABI GameEngine_GXDrawBucketMap_EnsureKey(u8* mgr, std::uint32_t so
                                                     u8* render_ctx) noexcept;
 void PS4_SYSV_ABI GameEngine_GXSceneQueue_FlushDeferredFree(u8* mgr) noexcept;
 std::uint8_t PS4_SYSV_ABI GameEngine_GXDrawBucketMap_ClearFrame(u8* mgr) noexcept;
+
+void PS4_SYSV_ABI GameEngine_InstancedDraw_Emit(u8* render_ctx, u8* pkt) noexcept;
+void PS4_SYSV_ABI GameEngine_InstancedDraw_SortAndEmit(u8* render_ctx, u8* pkt,
+                                                       void** scratch_out) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_GXCmdQueueSub_ExecCmd(u8* self, u8* render_ctx,
+                                                           std::uint32_t op, const void* payload,
+                                                           std::size_t payload_len) noexcept;
+void* PS4_SYSV_ABI GameEngine_LightBank_Lookup(u8* host, const std::uint32_t* key_pair) noexcept;
+void* PS4_SYSV_ABI GameEngine_FogBank_Lookup(u8* host, const std::uint32_t* key_pair) noexcept;
+void* PS4_SYSV_ABI GameEngine_EnvBankA_Lookup(u8* host, const std::uint32_t* key_pair) noexcept;
+void* PS4_SYSV_ABI GameEngine_EnvBankB_Lookup(u8* host, const std::uint32_t* key_pair) noexcept;
+void PS4_SYSV_ABI GameEngine_InstancedDraw_RecordPass(u8* render_ctx, u8* model_res, void* arg_rdx,
+                                                      void** items, std::uint32_t count,
+                                                      u8* param) noexcept;
+void PS4_SYSV_ABI GameEngine_TileLightGrid_Ctor(u8* self, void* alloc) noexcept;
+void PS4_SYSV_ABI GameEngine_TileLightGrid_Dtor(u8* self) noexcept;
+void PS4_SYSV_ABI GameEngine_TileLightGrid_BuildFrustumTiles(u8* self, void** lights,
+                                                             std::uint32_t light_count, u8* cam,
+                                                             const std::uint32_t* tile_size,
+                                                             const std::int32_t* rect) noexcept;
+void PS4_SYSV_ABI GameEngine_LocalLight_DrawTileRect(u8* pass_ctx, u8* job_desc) noexcept;
+void PS4_SYSV_ABI GameEngine_RecordXRaySample(std::uint64_t tag, std::uint64_t cycles) noexcept;
+void* PS4_SYSV_ABI GameEngine_EnvProbeMap_Lookup(u8* map_obj, const std::uint64_t* key_ptr) noexcept;
+void PS4_SYSV_ABI GameEngine_ModelDraw_UpdateEnvAndLightingCBs(std::uint32_t inst_idx, u8* draw_obj,
+                                                               u8* render_ctx, u8* pass_state,
+                                                               u8* item, u8* param,
+                                                               std::uint32_t arg6,
+                                                               u8* out_inst_row,
+                                                               u8* out_bone_dst) noexcept;
+void PS4_SYSV_ABI GameEngine_SfxDrawCtx_Init(u8* self, void* cmd_ctx, void* gnm_ctx,
+                                             void* ctx_slot, void* r13_e8,
+                                             void* sfx_renderer) noexcept;
+void PS4_SYSV_ABI GameEngine_SfxDraw_Dispatch(u8* pass_ctx, u8* sfx_renderer, u8* pkt) noexcept;
+void PS4_SYSV_ABI GameEngine_InstancedDraw_EmitSingle(u8* render_ctx, u8* pkt) noexcept;
+void PS4_SYSV_ABI GameEngine_GXCmdQueue_PreparePassState(u8* self, u8* render_ctx, u8* state_cache,
+                                                         std::uint32_t sort_key,
+                                                         std::uint8_t skip_flag) noexcept;
+void PS4_SYSV_ABI GameEngine_TileLight_DrawBucketA(u8* light_mgr, u8* pass_ctx, void* light_vec,
+                                                   void** ps_table) noexcept;
+void PS4_SYSV_ABI GameEngine_TileLight_DrawBucketB(u8* light_mgr, u8* pass_ctx, void* light_vec,
+                                                   void** ps_table) noexcept;
+void PS4_SYSV_ABI GameEngine_TileLight_DrawBucketC(u8* light_mgr, u8* pass_ctx, void* light_vec,
+                                                   void** ps_table) noexcept;
+void PS4_SYSV_ABI GameEngine_TileLight_DrawBucketD(u8* light_mgr, u8* pass_ctx, void* light_vec,
+                                                   void** ps_table) noexcept;
+void PS4_SYSV_ABI GameEngine_SfxRenderer_Draw(u8* self, u8* sfx_ctx, u8* draw_item,
+                                              void* user_data) noexcept;
+void PS4_SYSV_ABI GameEngine_SfxRenderer_DrawEvalParams(u8* sub_obj, u8* sfx_ctx) noexcept;
+void PS4_SYSV_ABI GameEngine_Material_EvalAnimParamSlot(u8* slot, u8* draw_ctx) noexcept;
+void PS4_SYSV_ABI GameEngine_Material_UpdateAnimParams(u8* anim_holder, u8* draw_ctx) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_Material_Bind(u8* mat, std::uint32_t sub_mat_id,
+                                                   u8* draw_ctx) noexcept;
+void PS4_SYSV_ABI GameEngine_WorldModelNode_EmitToPass(u8* entity, u8* pass_ctx) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_Material_BindTexturesOvr(u8* tex_list, u8* draw_ctx,
+                                                              u8* ovr) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_Material_BindTextures(u8* tex_list, u8* draw_ctx) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_Material_BindShadersAndStates(u8* mat, void* ctx10,
+                                                                   std::uint32_t sub_mat_id,
+                                                                   u8* draw_ctx) noexcept;
+std::size_t PS4_SYSV_ABI GameEngine_GXLinearBuf_Avail(const u8* buf, std::uint32_t align) noexcept;
+u8* PS4_SYSV_ABI GameEngine_GXLinearBuf_Alloc(u8* buf, std::size_t bytes,
+                                              std::uint32_t align) noexcept;
+u8* PS4_SYSV_ABI GameEngine_GXCmdStream_AllocCmd(u8* stream, std::uint32_t op,
+                                                 std::uint32_t payload_bytes,
+                                                 std::size_t align) noexcept;
+void PS4_SYSV_ABI GameEngine_GXCmdQueue_PushOp3(u8* pass_ctx, void* obj,
+                                                const void* arg16) noexcept;
+void PS4_SYSV_ABI GameEngine_InstancingManager_AddInstance(u8* inst_mgr, void* item_ptr) noexcept;
 
 } // extern "C"
 

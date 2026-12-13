@@ -192,14 +192,48 @@ constexpr uint64_t kVmaVtblMapClusterB           = 0x053a0940ULL; // categoryMas
 constexpr uint64_t kVmaVtblModelIns              = 0x053a2ac0ULL; // 0x540 B drawable in DispEntity+0x88 list
 constexpr uint64_t kVmaVtblModelMatArray         = 0x053a0eb0ULL; // 0x68 B 3x4 matrix array at ModelIns+0x460
 constexpr uint64_t kVmaVtblSceneBvhListener      = 0x05360d20ULL;
+constexpr uint64_t kVmaVtblFlatListener          = 0x05360d80ULL; // +0x18..+0x20 entity ptrs, +0x38/+0x3c drawMask
+constexpr uint64_t kVmaVtblBvhTreeA              = 0x05360de0ULL; // +0x30 = sub_227e230 (children +0x50..+0x58, leaves +0x28..+0x30)
+constexpr uint64_t kVmaVtblBvhTreeB              = 0x05360e40ULL; // +0x30 = sub_2280ce0 (childTree +0x110, leaves +0x28..+0x30)
 constexpr uint64_t kVmaVtblJobListSceneVisitor   = 0x052e9e60ULL; // 0xc0 B (sub_ec5450, [0x513ad1c] != 0)
 constexpr uint64_t kVmaVtblImmediateSceneVisitor = 0x052e9f50ULL; // 0x90 B (sub_ec60e0, retail [0x513ad1c] == 0)
 constexpr uint64_t kVmaFnImmediateVisitNode      = 0x00ec6380ULL; // vtbl 0x52e9f50[+0x58]
 constexpr uint64_t kVmaFnImmediateSubClone       = 0x00ec6420ULL; // vtbl 0x52e9f50[+0x68]
+constexpr uint64_t kVmaFnInstMgrMerge            = 0x0225a220ULL; // InstancingManager::MergeFrom(dst, src) (1,314 B)
+constexpr uint64_t kVmaFnInstMgrInsertNode       = 0x0225c1d0ULL; // InstancingManager RB-tree insert existing 0x38 B node
+constexpr uint64_t kVmaFnOcclusionTest           = 0x02283800ULL; // OcclusionProxy::IsVisible (27 B)
+constexpr uint64_t kVmaDebugDisableFrustumCull   = 0x054b0874ULL; // byte checked in sub_0ec6380
+constexpr uint64_t kVmaDebugDisableDrawEmit      = 0x054b0875ULL; // byte checked in sub_0ec6380
 constexpr uint64_t kVmaPtrDrawCategoryMasks      = 0x053bef20ULL;
 constexpr uint64_t kVmaPtrStageRendSingleton     = 0x05540298ULL;
+constexpr uint64_t kVmaPtrGlobalHeap5540680      = 0x05540680ULL; // Heap freeing InstancingManager in sub_22d5480
+constexpr uint64_t kVmaPtrGlobalHeap5540688      = 0x05540688ULL; // Heap freeing InstBucketVec in sub_2259df0
 
 constexpr size_t kImmediateVisitorVtblSlots = 17u; // +0x00 .. +0x80 inclusive
+
+// Sealed ImmediateSceneVisitor / SubPassCtx / InstancingManager offsets (0x0ec6320, 0x22d5480, 0x2259b80):
+constexpr size_t kVisitorOwnedPassCtxOffset      = 0x88u; // Cloned subPassCtx* destroyed in 0x0ec6320
+constexpr size_t kPassCtxParentRefOffset         = 0x840u; // Non-zero skips sub_225b3a0 flush in 0x22d557a
+constexpr size_t kPassCtxInstMgrOffset           = 0x858u; // Private InstancingManager* flushed in 0x22d5584
+constexpr size_t kInstMgrTreeSizeOffset          = 0x18u; // uint64_t RB-tree bucket count (0x2259bf0 / 0x225b3c4)
+
+// Sealed BvhTreeA (0x5360de0) / BvhTreeB (0x5360e40) / FlatListener (0x5360d80) field offsets:
+constexpr size_t kBvhListenerRootOffset         = 0x48u;
+constexpr size_t kBvhListenerExtraOffset        = 0x50u;
+constexpr size_t kBvhOccOffset                  = 0x18u;
+constexpr size_t kBvhLeavesBeginOffset          = 0x28u;
+constexpr size_t kBvhLeavesEndOffset            = 0x30u;
+constexpr size_t kBvhChildrenBeginOffset        = 0x50u;
+constexpr size_t kBvhChildrenEndOffset          = 0x58u;
+constexpr size_t kBvhLeafAabbOffset             = 0x90u;
+constexpr size_t kBvhSubtreeAabbOffset          = 0xb0u;
+constexpr size_t kBvhLeafMaskOffset             = 0xe0u;
+constexpr size_t kBvhSubtreeMaskOffset          = 0xe8u;
+constexpr size_t kBvhHasChildrenOffset          = 0xf4u;
+constexpr size_t kBvhTreeBChildTreeOffset       = 0x110u;
+constexpr size_t kFlatListenerBeginOffset       = 0x18u;
+constexpr size_t kFlatListenerEndOffset         = 0x20u;
+constexpr size_t kFlatListenerDrawMaskOffset    = 0x38u;
 
 constexpr size_t kModelDispDrawMaskOffset       = 0x20u;
 constexpr size_t kModelDispAabbOffset           = 0x40u;

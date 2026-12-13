@@ -14,9 +14,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <immintrin.h>
+#include <vector>
 
 #include "game_engine/game_engine_runtime.h"
 
@@ -153,6 +156,11 @@ using FreeFn = void(PS4_SYSV_ABI*)(void* alloc, void* ptr);
     return reinterpret_cast<AllocAlignedFn>(vtbl[0x58 / 8])(alloc, bytes, align);
 }
 
+[[gnu::always_inline]] inline void CallFree(void* alloc, void* ptr) noexcept {
+    auto* vtbl = *reinterpret_cast<void** const*>(alloc);
+    reinterpret_cast<FreeFn>(vtbl[0x70 / 8])(alloc, ptr);
+}
+
 [[gnu::always_inline]] inline std::uint8_t ExecCmdInline(u8* self, u8* render_ctx,
                                                          std::uint32_t op,
                                                          const void* payload) noexcept {
@@ -204,7 +212,754 @@ using FreeFn = void(PS4_SYSV_ABI*)(void* alloc, void* ptr);
     }
 }
 
+struct Cmd294Slot {
+    std::atomic<std::uint64_t> tag{0ULL};
+    std::atomic<std::uint64_t> cycles{0ULL};
+    std::atomic<std::uint64_t> calls{0ULL};
+};
+
+alignas(64) std::array<Cmd294Slot, Cmd294XRaySnapshot::kMaxRows> g_cmd294_slots{};
+std::atomic<std::uint32_t> g_cmd294_seed{0u};
+
+inline std::uint64_t MakeCmd294Tag(std::uint64_t kind_hi, const void* fn_ptr) noexcept {
+    const auto addr = reinterpret_cast<std::uintptr_t>(fn_ptr);
+    const std::uintptr_t base = g_ge_image_base;
+    const std::uint64_t off =
+        (base != 0u && addr >= base && (addr - base) < 0x08000000ULL)
+            ? static_cast<std::uint64_t>(addr - base)
+            : (static_cast<std::uint64_t>(addr) & 0x00FFFFFFFFFFFFFFULL);
+    return (kind_hi << 56u) | off;
+}
+
+inline void RecordCmd294SampleRaw(std::uint64_t tag, std::uint64_t est_cyc,
+                                    std::uint64_t est_calls) noexcept {
+    constexpr std::size_t kTableSlots = Cmd294XRaySnapshot::kMaxRows - 1u; // last slot reserved for overflow
+    std::size_t h = static_cast<std::size_t>((tag ^ (tag >> 13u) ^ (tag >> 29u)) % kTableSlots);
+    for (std::size_t probe = 0; probe < 32u; ++probe) {
+        auto& s = g_cmd294_slots[(h + probe) % kTableSlots];
+        std::uint64_t cur = s.tag.load(std::memory_order_relaxed);
+        if (cur == tag) {
+            s.cycles.fetch_add(est_cyc, std::memory_order_relaxed);
+            s.calls.fetch_add(est_calls, std::memory_order_relaxed);
+            return;
+        }
+        if (cur == 0ULL) {
+            if (s.tag.compare_exchange_strong(cur, tag, std::memory_order_relaxed)) {
+                s.cycles.fetch_add(est_cyc, std::memory_order_relaxed);
+                s.calls.fetch_add(est_calls, std::memory_order_relaxed);
+                return;
+            }
+            if (cur == tag) {
+                s.cycles.fetch_add(est_cyc, std::memory_order_relaxed);
+                s.calls.fetch_add(est_calls, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    auto& ov = g_cmd294_slots[kTableSlots];
+    ov.tag.store(0xFFULL << 56u, std::memory_order_relaxed);
+    ov.cycles.fetch_add(est_cyc, std::memory_order_relaxed);
+    ov.calls.fetch_add(est_calls, std::memory_order_relaxed);
+}
+
+inline void RecordCmd294Sample(std::uint64_t tag, std::uint64_t dt_cycles) noexcept {
+    RecordCmd294SampleRaw(tag, dt_cycles << 3u, 8ULL);
+}
+
+[[gnu::always_inline]] inline std::uint8_t ExecCmdSubInline(u8* self, u8* render_ctx,
+                                                            std::uint32_t op,
+                                                            const void* payload) noexcept {
+    if (op == 8u) {
+        return 1u;
+    }
+    if (op == 7u) {
+        using UnpackCamFn = void(PS4_SYSV_ABI*)(const void*, void*);
+        using BuildFrustumFn = void(PS4_SYSV_ABI*)(void*, void*);
+        void* cam_dst = render_ctx + 0x1150;
+        void* frustum_dst = render_ctx + 0x11e0;
+        ResolveFn<UnpackCamFn>(0x0ec6e80ULL)(payload, cam_dst);
+        ResolveFn<BuildFrustumFn>(0x2291c30ULL)(frustum_dst, cam_dst);
+        *reinterpret_cast<void**>(render_ctx + 0x3f0) = frustum_dst;
+        return 1u;
+    }
+    if (op == 6u) {
+        using Op6Fn = void(PS4_SYSV_ABI*)(u8*, const void*);
+        ResolveFn<Op6Fn>(0x22d46b0ULL)(render_ctx, payload);
+        return 1u;
+    }
+    return ExecCmdInline(self, render_ctx, op & 0xFFu, payload);
+}
+
+[[gnu::always_inline]] inline std::uint8_t ExecCmdInlineSampled(u8* self, u8* render_ctx,
+                                                                std::uint32_t op,
+                                                                const void* payload,
+                                                                bool is_sub) noexcept {
+    if (op == 1u || (is_sub && op == 8u)) {
+        return is_sub ? ExecCmdSubInline(self, render_ctx, op, payload)
+                      : ExecCmdInline(self, render_ctx, op, payload);
+    }
+    std::uint64_t tag = 0ULL;
+    const auto* p8 = static_cast<const u8*>(payload);
+    if (op == 2u) {
+        tag = 0x02ULL << 56u;
+    } else if (op == 3u) {
+        void* obj = *reinterpret_cast<void* const*>(p8);
+        auto* vtbl = *reinterpret_cast<void** const*>(obj);
+        tag = MakeCmd294Tag(0x03ULL, vtbl[0]);
+    } else if (op == 4u) {
+        void* fn = *reinterpret_cast<void* const*>(p8);
+        tag = MakeCmd294Tag(0x04ULL, fn);
+    } else if (is_sub && op == 6u) {
+        tag = 0x06ULL << 56u;
+    } else if (is_sub && op == 7u) {
+        tag = 0x07ULL << 56u;
+    } else if (op == 0xF8u) {
+        tag = 0xF8ULL << 56u;
+    } else {
+        return 0u;
+    }
+    const std::uint64_t t0 = __rdtsc();
+    const std::uint8_t r = is_sub ? ExecCmdSubInline(self, render_ctx, op, payload)
+                                  : ExecCmdInline(self, render_ctx, op, payload);
+    const std::uint64_t t1 = __rdtsc();
+    if (t1 >= t0) {
+        RecordCmd294Sample(tag, t1 - t0);
+    }
+    return r;
+}
+
+// Compile-time static template for `sub_225d410` 0x1b0-byte instanced draw parameter block
+// (`[rbp - 0x1e0 .. rbp - 0x31]`), verified byte-for-byte against eboot.bin 0x225dc18..0x225de64.
+struct alignas(16) InstDrawParamBlock {
+    u8 bytes[0x1b0];
+};
+
+inline void PutU32(u8* dst, std::size_t off, std::uint32_t v) noexcept {
+    std::memcpy(dst + off, &v, sizeof(v));
+}
+
+inline const InstDrawParamBlock& GetInstDrawParamTemplate() noexcept {
+    static const InstDrawParamBlock kTmpl = []() noexcept {
+        InstDrawParamBlock b{};
+        constexpr std::uint32_t kOne = 0x3f800000u;
+        constexpr std::uint32_t kNeg100 = 0xc2c80000u;
+        constexpr std::uint32_t kPos100 = 0x42c80000u;
+        constexpr std::uint32_t kAll1 = 0xFFFFFFFFu;
+        PutU32(b.bytes, 0x010, kOne); PutU32(b.bytes, 0x014, kOne);
+        PutU32(b.bytes, 0x020, kOne); PutU32(b.bytes, 0x024, kOne);
+        PutU32(b.bytes, 0x030, kOne); PutU32(b.bytes, 0x034, kOne);
+        PutU32(b.bytes, 0x040, kOne); PutU32(b.bytes, 0x044, kOne);
+        PutU32(b.bytes, 0x060, kOne); PutU32(b.bytes, 0x064, kOne);
+        PutU32(b.bytes, 0x068, kOne); PutU32(b.bytes, 0x06c, kOne);
+        PutU32(b.bytes, 0x070, kAll1); PutU32(b.bytes, 0x074, kAll1);
+        PutU32(b.bytes, 0x098, kNeg100); PutU32(b.bytes, 0x09c, kNeg100); PutU32(b.bytes, 0x0a0, kNeg100);
+        PutU32(b.bytes, 0x0a4, kPos100); PutU32(b.bytes, 0x0a8, kPos100); PutU32(b.bytes, 0x0ac, kPos100);
+        b.bytes[0x0b0] = 0xFFu;
+        PutU32(b.bytes, 0x0d4, kAll1);
+        PutU32(b.bytes, 0x0dc, kAll1);
+        PutU32(b.bytes, 0x0e0, kAll1); PutU32(b.bytes, 0x0e4, kAll1);
+        PutU32(b.bytes, 0x0e8, kAll1); PutU32(b.bytes, 0x0ec, kAll1);
+        PutU32(b.bytes, 0x0f0, kOne); PutU32(b.bytes, 0x0f4, kOne);
+        PutU32(b.bytes, 0x0f8, kOne); PutU32(b.bytes, 0x0fc, kOne);
+        PutU32(b.bytes, 0x160, kOne); PutU32(b.bytes, 0x164, kOne);
+        return b;
+    }();
+    return kTmpl;
+}
+
+// Exact inline Dinkumware Park-Miller hash + nested std::unordered_map<u32, std::unordered_map<u32, T*>>
+// lookup replacing PS4's 2..4x PLT libc `ldiv(k ^ 0xdeadbeef, 127773)` calls per instance/draw.
+[[gnu::always_inline]] inline std::uint64_t DinkumwareHashU32(std::uint32_t key) noexcept {
+    const std::uint64_t x = static_cast<std::uint64_t>(key) ^ 0xdeadbeefULL;
+    const std::int64_t q = static_cast<std::int64_t>(x / 127773ULL);
+    const std::int64_t r = static_cast<std::int64_t>(x - static_cast<std::uint64_t>(q) * 127773ULL);
+    const std::int64_t d = r * 16807LL - q * 2836LL;
+    return (d >= 0) ? static_cast<std::uint64_t>(d)
+                    : static_cast<std::uint64_t>(d + 0x7fffffffffffffffLL);
+}
+
+[[gnu::always_inline]] inline u8* DinkumwareBucketFind(const u8* map_base, std::uint32_t key) noexcept {
+    const std::uint64_t mask = *reinterpret_cast<const std::uint64_t*>(map_base + 0x40);
+    const std::uint64_t maxidx = *reinterpret_cast<const std::uint64_t*>(map_base + 0x48);
+    std::uint64_t b = DinkumwareHashU32(key) & mask;
+    if (b >= maxidx) {
+        b += ~(mask >> 1u);
+    }
+    const u8* const head = *reinterpret_cast<const u8* const*>(map_base + 0x00);
+    const u8* const vec = *reinterpret_cast<const u8* const*>(map_base + 0x20);
+    const std::size_t off = static_cast<std::size_t>(b) * 48u;
+    const u8* node = *reinterpret_cast<const u8* const*>(vec + off + 0x10);
+    if (node == head) {
+        return nullptr;
+    }
+    const u8* const last = *reinterpret_cast<const u8* const*>(vec + off + 0x28);
+    const u8* const end_node = *reinterpret_cast<const u8* const*>(last);
+    while (node != end_node) {
+        const std::uint32_t nk = *reinterpret_cast<const std::uint32_t*>(node + 0x10);
+        if (nk < key) {
+            node = *reinterpret_cast<const u8* const*>(node);
+            continue;
+        }
+        if (nk == key) {
+            return *reinterpret_cast<u8* const*>(node + 0x18);
+        }
+        break;
+    }
+    return nullptr;
+}
+
+template <std::size_t kOuterOff, std::size_t kFallbackOff>
+[[gnu::always_inline]] inline void* NestedBankLookupImpl(u8* host,
+                                                         const std::uint32_t* key_pair) noexcept {
+    std::uint32_t k0 = key_pair[0];
+    std::uint32_t k1 = key_pair[1];
+    if (k0 == 0xFFFFFFFFu && k1 == 0xFFFFFFFFu) {
+        k0 = 1u;
+        k1 = 0u;
+    }
+    const u8* const outer_map = host + kOuterOff;
+    if (const u8* inner = DinkumwareBucketFind(outer_map, k0)) {
+        if (void* val = DinkumwareBucketFind(inner + 0x08, k1)) {
+            return val;
+        }
+    }
+    if (k0 != 1u || k1 != 0u) {
+        if (const u8* def_inner = DinkumwareBucketFind(outer_map, 1u)) {
+            if (void* val = DinkumwareBucketFind(def_inner + 0x08, 0u)) {
+                return val;
+            }
+        }
+    }
+    return host + kFallbackOff;
+}
+
+[[gnu::always_inline]] inline void MarkGnmResourceUsage(u8* res, std::uint64_t bits) noexcept {
+    if (res == nullptr) {
+        return;
+    }
+    const std::uint64_t cur = *reinterpret_cast<const std::uint32_t*>(res + 0x44);
+    if ((cur & bits) != bits) {
+        __atomic_fetch_or(reinterpret_cast<std::uint64_t*>(res + 0x44), bits, __ATOMIC_RELAXED);
+    }
+}
+
+// Inline Park-Miller hash + Dinkumware bucket find for uint64_t keys (`0x00e2e460`, zero ldiv).
+[[gnu::always_inline]] constexpr std::uint64_t DinkumwareHashU64(std::uint64_t key) noexcept {
+    const std::uint64_t x = (key & 0x7fffffffffffffffULL) ^ 0xdeadbeefULL;
+    const std::int64_t q = static_cast<std::int64_t>(x / 127773ULL);
+    const std::int64_t r = static_cast<std::int64_t>(x - static_cast<std::uint64_t>(q) * 127773ULL);
+    const std::int64_t d = r * 16807LL - q * 2836LL;
+    return (d >= 0) ? static_cast<std::uint64_t>(d)
+                    : static_cast<std::uint64_t>(d + 0x7fffffffffffffffLL);
+}
+
+[[gnu::always_inline]] inline const u8* DinkumwareBucketFindU64Node(const u8* map_base,
+                                                                    std::uint64_t key,
+                                                                    std::uint64_t h) noexcept {
+    const std::uint64_t mask = *reinterpret_cast<const std::uint64_t*>(map_base + 0x40);
+    const std::uint64_t maxidx = *reinterpret_cast<const std::uint64_t*>(map_base + 0x48);
+    std::uint64_t b = h & mask;
+    if (b >= maxidx) {
+        b += ~(mask >> 1u);
+    }
+    const u8* const head = *reinterpret_cast<const u8* const*>(map_base + 0x00);
+    const u8* const vec = *reinterpret_cast<const u8* const*>(map_base + 0x20);
+    const std::size_t off = static_cast<std::size_t>(b) * 48u;
+    const u8* node = *reinterpret_cast<const u8* const*>(vec + off + 0x10);
+    if (node == head) {
+        return nullptr;
+    }
+    const u8* const last = *reinterpret_cast<const u8* const*>(vec + off + 0x28);
+    const u8* const end_node = *reinterpret_cast<const u8* const*>(last);
+    while (node != end_node) {
+        const std::uint64_t nk = *reinterpret_cast<const std::uint64_t*>(node + 0x10);
+        if (nk < key) {
+            node = *reinterpret_cast<const u8* const*>(node);
+            continue;
+        }
+        if (nk == key) {
+            return node;
+        }
+        break;
+    }
+    return nullptr;
+}
+
+[[gnu::always_inline]] inline void* EnvProbeMapLookupImpl(const u8* map_obj,
+                                                          std::uint64_t key) noexcept {
+    constexpr std::uint64_t kHashDefault1 = DinkumwareHashU64(0x0000000100000001ULL);
+    constexpr std::uint64_t kHashDefault2 = DinkumwareHashU64(0xffffffffffffffffULL);
+    const u8* const map_base = map_obj + 0x10;
+    if (const u8* n = DinkumwareBucketFindU64Node(map_base, key, DinkumwareHashU64(key))) {
+        return *reinterpret_cast<void* const*>(n + 0x18);
+    }
+    if (const u8* n = DinkumwareBucketFindU64Node(map_base, 0x0000000100000001ULL, kHashDefault1)) {
+        return *reinterpret_cast<void* const*>(n + 0x18);
+    }
+    if (const u8* n = DinkumwareBucketFindU64Node(map_base, 0xffffffffffffffffULL, kHashDefault2)) {
+        return *reinterpret_cast<void* const*>(n + 0x18);
+    }
+    const u8* const head = *reinterpret_cast<const u8* const*>(map_base);
+    return *reinterpret_cast<void* const*>(head + 0x18);
+}
+
+// ============================================================================
+// Batch 6 Helpers — Tiled Deferred Local Lights (`0x0ea4290/360/410`, `0x22b4660`)
+// ============================================================================
+struct DlPtrVec {
+    std::uint64_t pad00;  // +0x00
+    void** begin;         // +0x08
+    void** end;           // +0x10
+    void** cap;           // +0x18
+    void* alloc;          // +0x20
+};
+static_assert(sizeof(DlPtrVec) == 0x28u);
+
+struct TileLightGrid {
+    std::uint64_t vtbl;      // +0x00
+    void* elem_alloc;        // +0x08
+    void* grid_alloc;        // +0x10
+    std::uint64_t tile_cnt;  // +0x18
+    DlPtrVec* tiles;         // +0x20
+    std::uint32_t cols;      // +0x28
+    std::uint32_t pad2c;     // +0x2c
+};
+static_assert(sizeof(TileLightGrid) == 0x30u);
+
+struct FrustumPlaneSet {
+    std::uint64_t vtbl;        // +0x00 (ResolveVma(0x52ea1f0) + 0x10)
+    void* alloc;               // +0x08
+    std::uint64_t plane_count; // +0x10
+    __m128* planes;            // +0x18
+};
+static_assert(sizeof(FrustumPlaneSet) == 0x20u);
+
+template <std::size_t kInlineCap>
+struct SmallPtrVec {
+    DlPtrVec vec;
+    void* storage[kInlineCap];
+
+    void Init(void* alloc) noexcept {
+        vec.pad00 = 0ULL;
+        vec.begin = storage;
+        vec.end = storage;
+        vec.cap = storage + kInlineCap;
+        vec.alloc = alloc;
+    }
+
+    [[gnu::always_inline]] void Reset() noexcept {
+        vec.end = vec.begin;
+    }
+
+    [[gnu::always_inline]] bool Empty() const noexcept {
+        return vec.begin == vec.end;
+    }
+
+    [[gnu::always_inline]] void Push(void* p) noexcept {
+        if (vec.end == vec.cap) [[unlikely]] {
+            Grow();
+        }
+        *vec.end++ = p;
+    }
+
+    void Grow() noexcept {
+        const std::size_t cur = static_cast<std::size_t>(vec.end - vec.begin);
+        const std::size_t next = (cur < kInlineCap) ? (kInlineCap * 2u) : (cur * 2u);
+        auto** nbuf = static_cast<void**>(CallAllocAligned(vec.alloc, next * sizeof(void*), 8u));
+        if (cur > 0u) {
+            std::memcpy(nbuf, vec.begin, cur * sizeof(void*));
+        }
+        if (vec.begin != storage && vec.begin != nullptr) {
+            CallFree(vec.alloc, vec.begin);
+        }
+        vec.begin = nbuf;
+        vec.end = nbuf + cur;
+        vec.cap = nbuf + next;
+    }
+
+    void Destroy() noexcept {
+        if (vec.begin != storage && vec.begin != nullptr) {
+            CallFree(vec.alloc, vec.begin);
+        }
+        vec.begin = nullptr;
+        vec.end = nullptr;
+        vec.cap = nullptr;
+    }
+};
+
+[[gnu::always_inline]] inline void DlPtrVecPush(DlPtrVec& v, void* item) noexcept {
+    if (v.end == v.cap) [[unlikely]] {
+        const std::size_t cur = static_cast<std::size_t>(v.end - v.begin);
+        std::size_t next = cur + (cur >> 1u);
+        if (next < cur + 1u) {
+            next = cur + 1u;
+        }
+        if (next < 4u) {
+            next = 4u;
+        }
+        auto** nbuf = static_cast<void**>(CallAllocAligned(v.alloc, next * sizeof(void*), 8u));
+        if (cur > 0u && v.begin != nullptr) {
+            std::memcpy(nbuf, v.begin, cur * sizeof(void*));
+        }
+        if (v.begin != nullptr) {
+            CallFree(v.alloc, v.begin);
+        }
+        v.begin = nbuf;
+        v.end = nbuf + cur;
+        v.cap = nbuf + next;
+    }
+    *v.end++ = item;
+}
+
+[[gnu::always_inline]] inline __m128 MakeNormalizedPlane(float nx, float ny, float nz) noexcept {
+    const float len_sq = nx * nx + ny * ny + nz * nz;
+    if (len_sq > 0.0f) [[likely]] {
+        const float inv = 1.0f / std::sqrt(len_sq);
+        return _mm_setr_ps(nx * inv, ny * inv, nz * inv, 0.0f);
+    }
+    return _mm_setzero_ps();
+}
+
+// Exact BAC-CAB diagonal tile bevel plane matching sub_0ea4410 lines 616..850:
+//   n = normalize(cross(r, cross((sx, sy, 0), r))) = normalize(d * dot(r,r) - r * dot(r,d))
+[[gnu::always_inline]] inline __m128 MakeCornerBevelPlane(float rx, float ry, float sx,
+                                                          float sy) noexcept {
+    const float rr = rx * rx + ry * ry + 1.0f;
+    const float rd = sx * rx + sy * ry;
+    return MakeNormalizedPlane(sx * rr - rx * rd, sy * rr - ry * rd, -rd);
+}
+
+// Compute exact transpose(inv(M)) for a 4x4 row-major matrix M (matches sub_22b4660 L26..L165).
+[[gnu::always_inline]] inline void InvertMatrix4x4Transpose(const float* m,
+                                                            __m128 out[4]) noexcept {
+    const float m00 = m[0], m01 = m[1], m02 = m[2], m03 = m[3];
+    const float m10 = m[4], m11 = m[5], m12 = m[6], m13 = m[7];
+    const float m20 = m[8], m21 = m[9], m22 = m[10], m23 = m[11];
+    const float m30 = m[12], m31 = m[13], m32 = m[14], m33 = m[15];
+
+    const float s0 = m00 * m11 - m10 * m01;
+    const float s1 = m00 * m12 - m10 * m02;
+    const float s2 = m00 * m13 - m10 * m03;
+    const float s3 = m01 * m12 - m11 * m02;
+    const float s4 = m01 * m13 - m11 * m03;
+    const float s5 = m02 * m13 - m12 * m03;
+
+    const float c5 = m22 * m33 - m32 * m23;
+    const float c4 = m21 * m33 - m31 * m23;
+    const float c3 = m21 * m32 - m31 * m22;
+    const float c2 = m20 * m33 - m30 * m23;
+    const float c1 = m20 * m32 - m30 * m22;
+    const float c0 = m20 * m31 - m30 * m21;
+
+    const float det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+    const float inv_det = 1.0f / det;
+
+    // inv(M) rows are i0..i3; transpose(inv(M)) stores inv(M)'s columns as out[0..3].
+    const float i00 = ( m11 * c5 - m12 * c4 + m13 * c3) * inv_det;
+    const float i01 = (-m01 * c5 + m02 * c4 - m03 * c3) * inv_det;
+    const float i02 = ( m31 * s5 - m32 * s4 + m33 * s3) * inv_det;
+    const float i03 = (-m21 * s5 + m22 * s4 - m23 * s3) * inv_det;
+
+    const float i10 = (-m10 * c5 + m12 * c2 - m13 * c1) * inv_det;
+    const float i11 = ( m00 * c5 - m02 * c2 + m03 * c1) * inv_det;
+    const float i12 = (-m30 * s5 + m32 * s2 - m33 * s1) * inv_det;
+    const float i13 = ( m20 * s5 - m22 * s2 + m23 * s1) * inv_det;
+
+    const float i20 = ( m10 * c4 - m11 * c2 + m13 * c0) * inv_det;
+    const float i21 = (-m00 * c4 + m01 * c2 - m03 * c0) * inv_det;
+    const float i22 = ( m30 * s4 - m31 * s2 + m33 * s0) * inv_det;
+    const float i23 = (-m20 * s4 + m21 * s2 - m23 * s0) * inv_det;
+
+    const float i30 = (-m10 * c3 + m11 * c1 - m12 * c0) * inv_det;
+    const float i31 = ( m00 * c3 - m01 * c1 + m02 * c0) * inv_det;
+    const float i32 = (-m30 * s3 + m31 * s1 - m32 * s0) * inv_det;
+    const float i33 = ( m20 * s3 - m21 * s1 + m22 * s0) * inv_det;
+
+    out[0] = _mm_setr_ps(i00, i10, i20, i30);
+    out[1] = _mm_setr_ps(i01, i11, i21, i31);
+    out[2] = _mm_setr_ps(i02, i12, i22, i32);
+    out[3] = _mm_setr_ps(i03, i13, i23, i33);
+}
+
+struct TileFrustumParams {
+    std::uint32_t proj_type;
+    std::int32_t full_w;
+    std::int32_t full_h;
+    float tan_top;
+    float tan_left;
+    float tan_right;
+    float x_span;
+    float y_span;
+    float inv_full_w;
+    float inv_full_h;
+};
+
+[[gnu::always_inline]] inline void ComputeTileFrustumParams(u8* cam,
+                                                            TileFrustumParams& p) noexcept {
+    p.proj_type = *reinterpret_cast<const std::uint32_t*>(cam + 0x70);
+    const std::int32_t pad = *reinterpret_cast<const std::int32_t*>(cam + 0x78);
+    p.full_w = *reinterpret_cast<const std::int32_t*>(cam + 0x7c) + pad * 2;
+    p.full_h = *reinterpret_cast<const std::int32_t*>(cam + 0x80) + pad * 2;
+    p.inv_full_w = 1.0f / static_cast<float>(static_cast<std::uint32_t>(p.full_w));
+    p.inv_full_h = 1.0f / static_cast<float>(static_cast<std::uint32_t>(p.full_h));
+
+    if (p.proj_type >= 2u) {
+        float out_top = 0.0f, out_bot = 0.0f, out_left = 0.0f, out_right = 0.0f;
+        using TileTanFn = void(PS4_SYSV_ABI*)(u8*, float*, float*, float*, float*);
+        ResolveFn<TileTanFn>(0x21aa950ULL)(cam, &out_top, &out_bot, &out_left, &out_right);
+        p.tan_top = out_top;
+        p.tan_left = out_left;
+        p.tan_right = out_right;
+        p.x_span = out_top - out_bot;
+        p.y_span = out_right - out_left;
+    } else {
+        const float fov_y = *reinterpret_cast<const float*>(cam + 0x50);
+        const float tan_y = std::tan(fov_y * 0.5f);
+        float aspect = *reinterpret_cast<const float*>(cam + 0x64);
+        if (aspect == 0.0f) {
+            const std::uint32_t w = *reinterpret_cast<const std::uint32_t*>(cam + 0x5c);
+            const std::uint32_t h = *reinterpret_cast<const std::uint32_t*>(cam + 0x60);
+            aspect = static_cast<float>(w) / static_cast<float>(h);
+        }
+        const float tan_x = tan_y * aspect;
+        p.tan_top = tan_y;
+        p.tan_left = -tan_x;
+        p.tan_right = tan_x;
+        p.x_span = tan_x * 2.0f;
+        p.y_span = tan_y * 2.0f;
+    }
+}
+
+[[gnu::always_inline]] inline void BuildRowPlanes(const TileFrustumParams& p, std::int32_t y0,
+                                                  std::int32_t y1, float& y_top, float& y_bot,
+                                                  __m128 planes[8]) noexcept {
+    y_top = p.tan_top - (p.y_span * static_cast<float>(y0)) * p.inv_full_h;
+    y_bot = p.tan_top - (p.y_span * static_cast<float>(y1)) * p.inv_full_h;
+    const float dx = p.tan_right - p.tan_left;
+    // cross((L, yT, 1), (R, yT, 1)) = (0, R - L, -(R - L) * yT)
+    planes[0] = MakeNormalizedPlane(0.0f, dx, -dx * y_top);
+    // cross((R, yB, 1), (L, yB, 1)) = (0, L - R, (R - L) * yB)
+    planes[1] = MakeNormalizedPlane(0.0f, -dx, dx * y_bot);
+}
+
+[[gnu::always_inline]] inline void BuildTilePlanes(const TileFrustumParams& p, std::int32_t x0,
+                                                   std::int32_t x1, float y_top, float y_bot,
+                                                   __m128 planes[8]) noexcept {
+    const float x_left = p.tan_left + (p.x_span * static_cast<float>(x0)) * p.inv_full_w;
+    const float x_right = p.tan_left + (p.x_span * static_cast<float>(x1)) * p.inv_full_w;
+    const float dy = y_top - y_bot;
+    // Plane 2: cross((xR, yT, 1), (xR, yB, 1)) = (yT - yB, 0, xR * (yB - yT))
+    planes[2] = MakeNormalizedPlane(dy, 0.0f, -dy * x_right);
+    // Plane 3: cross((xL, yB, 1), (xL, yT, 1)) = (yB - yT, 0, xL * (yT - yB))
+    planes[3] = MakeNormalizedPlane(-dy, 0.0f, dy * x_left);
+    // Planes 4..7: 4 corner diagonal bevel planes (exact BAC-CAB identity)
+    planes[4] = MakeCornerBevelPlane(x_left, y_top, -1.0f, 1.0f);
+    planes[5] = MakeCornerBevelPlane(x_right, y_top, 1.0f, 1.0f);
+    planes[6] = MakeCornerBevelPlane(x_left, y_bot, -1.0f, -1.0f);
+    planes[7] = MakeCornerBevelPlane(x_right, y_bot, 1.0f, -1.0f);
+}
+
+// Fast instanced-row filler for instances i >= 1 in hardware-instanced batches (`0x2254a10`).
+// Proved from `0x0e4cf80` + full eboot scan: when `inst_buf != nullptr` and `g_GlobalMeshPassFlag_5540dd5 == 0`,
+// `sub_21cfb30` only ever invokes `preHook(ctx, 0)`, so `fwd_res`, `sh_res[1..N-1]`, and `obj_res[1..N-1]`
+// are never bound or read. Eliding those 3x(N-1) dead UpdateSubresource uploads, fwd_cb zero-fills,
+// obj_cb 656B copies, and repeated 4x4 matrix inversions produces bit-identical `out_inst_row` & `out_bone_dst`.
+[[gnu::always_inline]] inline void FillInstancedRowFast(
+    std::uint32_t inst_idx, u8* draw_obj, u8* render_ctx, u8* pass_state, u8* item, u8* param,
+    u8* out_inst_row, u8* out_bone_dst, __m128 inv_t[4], bool& inv_t_ready) noexcept {
+    u8* const light_mgr = *GuestPtr<u8*>(0x5540dd8ULL);
+    u8* const env_mgr = *reinterpret_cast<u8**>(light_mgr + 0x6070);
+    u8* const item_env = *reinterpret_cast<u8**>(item + 0xe0);
+    u8* const d30 = *reinterpret_cast<u8**>(draw_obj + 0x30);
+
+    const std::uint32_t param_mode = *reinterpret_cast<const std::uint32_t*>(param);
+    if (param_mode <= 6u && ((0x71u >> param_mode) & 1u) != 0u) {
+        alignas(16) __m128 sh[3];
+        __m128 vec50 = _mm_set1_ps(1.0f);
+        float val40 = 1.0f;
+
+        if (env_mgr[0x1330] != 0u) {
+            sh[0] = _mm_load_ps(reinterpret_cast<const float*>(env_mgr + 0x170));
+            sh[1] = _mm_load_ps(reinterpret_cast<const float*>(env_mgr + 0x180));
+            sh[2] = _mm_load_ps(reinterpret_cast<const float*>(env_mgr + 0x190));
+        } else {
+            u8* const bank_host = *reinterpret_cast<u8**>(light_mgr + 0x5880);
+            const auto* k_a = reinterpret_cast<const std::uint32_t*>(item_env + 0x108);
+            const auto* k_b = reinterpret_cast<const std::uint32_t*>(item_env + 0x110);
+            const float blend_t = *reinterpret_cast<const float*>(item_env + 0x118);
+
+            u8* cached_a = nullptr;
+            u8* cached_b = nullptr;
+            if (d30 != nullptr && d30[0x170] != 0u) {
+                sh[0] = _mm_loadu_ps(reinterpret_cast<const float*>(d30 + 0x130));
+                sh[1] = _mm_loadu_ps(reinterpret_cast<const float*>(d30 + 0x140));
+                sh[2] = _mm_loadu_ps(reinterpret_cast<const float*>(d30 + 0x150));
+                vec50 = _mm_set1_ps(*reinterpret_cast<const float*>(d30 + 0x16c));
+            } else {
+                cached_a = static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_a));
+                cached_b = static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_b));
+                const __m128 vt = _mm_set1_ps(blend_t);
+                const __m128 a0 = _mm_load_ps(reinterpret_cast<const float*>(cached_a + 0x250));
+                const __m128 a1 = _mm_load_ps(reinterpret_cast<const float*>(cached_a + 0x260));
+                const __m128 a2 = _mm_load_ps(reinterpret_cast<const float*>(cached_a + 0x270));
+                const __m128 b0 = _mm_load_ps(reinterpret_cast<const float*>(cached_b + 0x250));
+                const __m128 b1 = _mm_load_ps(reinterpret_cast<const float*>(cached_b + 0x260));
+                const __m128 b2 = _mm_load_ps(reinterpret_cast<const float*>(cached_b + 0x270));
+                sh[0] = _mm_add_ps(a0, _mm_mul_ps(vt, _mm_sub_ps(b0, a0)));
+                sh[1] = _mm_add_ps(a1, _mm_mul_ps(vt, _mm_sub_ps(b1, a1)));
+                sh[2] = _mm_add_ps(a2, _mm_mul_ps(vt, _mm_sub_ps(b2, a2)));
+            }
+
+            constexpr float kEps = 1.1920928955078125e-7f;
+            if (blend_t <= kEps) {
+                u8* p = cached_a ? cached_a
+                                 : static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_a));
+                val40 = *reinterpret_cast<const float*>(p + 0x280);
+            } else if (blend_t >= 1.0f) {
+                u8* p = cached_b ? cached_b
+                                 : static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_b));
+                val40 = *reinterpret_cast<const float*>(p + 0x280);
+            } else {
+                u8* pa = cached_a ? cached_a
+                                  : static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_a));
+                u8* pb = cached_b ? cached_b
+                                  : static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_b));
+                const float fa = *reinterpret_cast<const float*>(pa + 0x280);
+                const float fb = *reinterpret_cast<const float*>(pb + 0x280);
+                val40 = fa + blend_t * (fb - fa);
+            }
+        }
+
+        _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x90), sh[0]);
+        _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0xa0), sh[1]);
+        _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0xb0), sh[2]);
+        const __m128 ones = _mm_set1_ps(1.0f);
+        const __m128 neg_ones = _mm_set1_ps(-1.0f);
+        const __m128 c0 = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(val40), _mm_add_ps(vec50, neg_ones)), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0xc0), c0);
+    }
+
+    if (d30 != nullptr) {
+        if (d30[0xd1] != 0u) {
+            u8* p178 = *reinterpret_cast<u8**>(param + 0x178);
+            if (p178[0x256] != 0u || p178[0x24c] != 0u) {
+                draw_obj[0x48] = 1u;
+            }
+            *reinterpret_cast<void**>(draw_obj + 0x40) = nullptr;
+        } else {
+            pass_state[0xf4] = 1u;
+            draw_obj[0x48] = 0u;
+            *reinterpret_cast<void**>(draw_obj + 0x40) = d30 + 0x98;
+        }
+    }
+
+    __m128 vec430 = _mm_setzero_ps();
+    if ((item_env[0xa4] & 2u) != 0u) {
+        if (!inv_t_ready) {
+            InvertMatrix4x4Transpose(reinterpret_cast<const float*>(render_ctx + 0x90), inv_t);
+            inv_t_ready = true;
+        }
+        const __m128 v = _mm_loadu_ps(reinterpret_cast<const float*>(item_env + 0xf0));
+        const __m128 vx = _mm_shuffle_ps(v, v, 0x00);
+        const __m128 vy = _mm_shuffle_ps(v, v, 0x55);
+        const __m128 vz = _mm_shuffle_ps(v, v, 0xaa);
+        const __m128 vw = _mm_shuffle_ps(v, v, 0xff);
+        vec430 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, inv_t[0]), _mm_mul_ps(vy, inv_t[1])),
+                            _mm_add_ps(_mm_mul_ps(vz, inv_t[2]), _mm_mul_ps(vw, inv_t[3])));
+    }
+
+    u8* const skin = *reinterpret_cast<u8**>(item + 0x08);
+    const float* skin_mat = nullptr;
+    if (skin != nullptr) {
+        u8* owner = *reinterpret_cast<u8**>(skin + 0xb0);
+        if (owner[0x200] != 0u) {
+            const std::int64_t slot = *reinterpret_cast<const std::int32_t*>(skin + 0x98);
+            skin_mat = *reinterpret_cast<const float* const*>(skin + slot * 8 + 0x20);
+        }
+    }
+    if (skin_mat != nullptr) {
+        std::memcpy(out_inst_row + 0x00, skin_mat, 0x30u);
+        if (out_bone_dst != nullptr) {
+            *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x50) =
+                inst_idx * (*reinterpret_cast<const std::uint32_t*>(skin + 0xa0));
+        } else {
+            *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x50) = 0u;
+        }
+    } else {
+        _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x00), _mm_setr_ps(1.0f, 0.0f, 0.0f, 0.0f));
+        _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x10), _mm_setr_ps(0.0f, 1.0f, 0.0f, 0.0f));
+        _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x20), _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f));
+        *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x50) = inst_idx;
+    }
+    _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x40), vec430);
+    if (d30 != nullptr) {
+        if (d30[0xd1] != 0u || d30[0xd0] != 0u) {
+            _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x30),
+                          _mm_setr_ps(1.0f, 1.0f, 0.0f, 0.0f));
+        } else {
+            std::memcpy(out_inst_row + 0x30, d30 + 0xc0, 0x10u);
+        }
+    }
+    std::memcpy(out_inst_row + 0x70, item_env + 0xe0, 0x10u);
+    std::memcpy(out_inst_row + 0x80, item_env + 0x14c, 0x10u);
+
+    const std::uint32_t st1c = *reinterpret_cast<const std::uint32_t*>(pass_state + 0x1c);
+    if ((st1c - 0x0fu) <= 1u) {
+        if (light_mgr[0x5940] != 0u) {
+            const std::uint64_t k = *reinterpret_cast<const std::uint64_t*>(item_env + 0x100);
+            const std::uint32_t lo = static_cast<std::uint32_t>(k);
+            const std::uint32_t hi = static_cast<std::uint32_t>(k >> 32u);
+            u8* tbl = *reinterpret_cast<u8**>(light_mgr + static_cast<std::size_t>(lo) * 8u + 0x58a0);
+            *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x60) =
+                *reinterpret_cast<const std::uint32_t*>(tbl + static_cast<std::size_t>(hi) * 48u + 0x04);
+        } else {
+            u8* host = *reinterpret_cast<u8**>(light_mgr + 0x5880);
+            u8* probe_map = *reinterpret_cast<u8**>(host + 0x978);
+            const std::uint64_t pkey = *reinterpret_cast<const std::uint64_t*>(item_env + 0x108);
+            u8* probe = static_cast<u8*>(EnvProbeMapLookupImpl(probe_map, pkey));
+            *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x60) =
+                *reinterpret_cast<const std::uint32_t*>(probe + 0x08);
+        }
+    } else {
+        *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x60) = 0u;
+    }
+
+    if (out_bone_dst != nullptr && skin != nullptr) {
+        const std::size_t nbytes =
+            static_cast<std::size_t>(*reinterpret_cast<const std::uint32_t*>(skin + 0xa0)) * 48u;
+        if (nbytes > 0u && skin_mat != nullptr) {
+            std::memcpy(out_bone_dst, skin_mat, nbytes);
+        }
+    }
+}
+
 } // namespace
+
+bool Cmd294XRayEnabled() noexcept {
+    static const bool s_xray_log = []() noexcept -> bool {
+        const char* cx = std::getenv("BB_CPU1_XRAY");
+        return cx && cx[0] != '\0' && cx[0] != '0';
+    }();
+    return s_xray_log || DeepXRayEnabled();
+}
+
+Cmd294XRaySnapshot ConsumeCmd294XRaySnapshot() noexcept {
+    Cmd294XRaySnapshot snap{};
+    for (std::size_t i = 0; i < Cmd294XRaySnapshot::kMaxRows; ++i) {
+        const std::uint64_t tag = g_cmd294_slots[i].tag.load(std::memory_order_relaxed);
+        if (tag == 0ULL) {
+            continue;
+        }
+        const std::uint64_t cyc = g_cmd294_slots[i].cycles.exchange(0ULL, std::memory_order_relaxed);
+        const std::uint64_t cnt = g_cmd294_slots[i].calls.exchange(0ULL, std::memory_order_relaxed);
+        if (cyc > 0ULL || cnt > 0ULL) {
+            snap.rows[snap.count++] = {tag, cyc, cnt};
+        }
+    }
+    std::sort(snap.rows.begin(), snap.rows.begin() + static_cast<std::ptrdiff_t>(snap.count),
+              [](const Cmd294XRayRow& a, const Cmd294XRayRow& b) { return a.cycles > b.cycles; });
+    return snap;
+}
 
 extern "C" {
 
@@ -212,6 +967,7 @@ extern "C" {
 // [1] 0x0ec4ec0 (474 B) — ScenePass_Execute (100% of AdhocDraw `Pass2293060`)
 // ============================================================================
 void PS4_SYSV_ABI GameEngine_ScenePass_Execute(u8* self, void** pp_ctx, std::uint32_t arg2) noexcept {
+    g_cmd294_seed.fetch_add(1u, std::memory_order_relaxed);
     ScenePassParams params{};
     params.field00 = *reinterpret_cast<void**>(self + 0x38);
     params.field08 = *reinterpret_cast<void**>(self + 0x48);
@@ -305,8 +1061,16 @@ void PS4_SYSV_ABI GameEngine_GXCmdQueue_ReplayRange(u8* self, u8* render_ctx, st
     const auto cached_prep = reinterpret_cast<PrepItemFn>(cached_vtbl[0x30 / 8]);
     const auto cached_exec = reinterpret_cast<ExecCmdFn>(cached_vtbl[0x28 / 8]);
     const auto* const cached_items = *reinterpret_cast<const GXCmdQueueItem* const*>(self + 0x08);
-    const bool direct_base_exec =
-        opt && (reinterpret_cast<std::uintptr_t>(cached_exec) == ResolveVma(0x0ec7c90ULL));
+    const auto exec_vma = reinterpret_cast<std::uintptr_t>(cached_exec);
+    const bool direct_base_exec = opt && (exec_vma == ResolveVma(0x0ec7c90ULL));
+    const bool direct_sub_exec = opt && (exec_vma == ResolveVma(0x22d1990ULL));
+    const bool direct_exec = direct_base_exec || direct_sub_exec;
+    const bool fast_prep_22d1600 =
+        opt && (reinterpret_cast<std::uintptr_t>(cached_prep) == ResolveVma(0x22d1600ULL));
+    const bool xray_on = direct_exec && Cmd294XRayEnabled();
+    const std::uint32_t sample_seed = xray_on ? g_cmd294_seed.load(std::memory_order_relaxed) : 0u;
+    const bool sample_call = xray_on && (((start ^ sample_seed) & 7u) == 0u);
+    const std::uint64_t call_t0 = sample_call ? __rdtsc() : 0ULL;
 
     if (has_flag1) {
         for (std::uint32_t idx = start; idx < limit; ++idx) {
@@ -316,11 +1080,27 @@ void PS4_SYSV_ABI GameEngine_GXCmdQueue_ReplayRange(u8* self, u8* render_ctx, st
             if (item.flag11 == 0u && !has_flag2) {
                 continue;
             }
+            const bool sample = xray_on && (((idx ^ sample_seed) & 7u) == 0u);
             const u8* p = item.stream;
-            const auto prep_fn =
-                opt ? cached_prep
-                    : reinterpret_cast<PrepItemFn>((*reinterpret_cast<void** const*>(self))[0x30 / 8]);
-            prep_fn(self, render_ctx, replay_state, item.sort_key, item.flag11);
+            const bool need_prep =
+                !fast_prep_22d1600 ||
+                (item.flag11 == 0u &&
+                 (item.sort_key & 0xFFFF0000u) != static_cast<std::uint32_t>(replay_state[0]));
+            if (need_prep) {
+                const auto prep_fn =
+                    opt ? cached_prep
+                        : reinterpret_cast<PrepItemFn>((*reinterpret_cast<void** const*>(self))[0x30 / 8]);
+                if (sample) {
+                    const std::uint64_t t0 = __rdtsc();
+                    prep_fn(self, render_ctx, replay_state, item.sort_key, item.flag11);
+                    const std::uint64_t t1 = __rdtsc();
+                    if (t1 >= t0) {
+                        RecordCmd294Sample(0x01ULL << 56u, t1 - t0);
+                    }
+                } else {
+                    prep_fn(self, render_ctx, replay_state, item.sort_key, item.flag11);
+                }
+            }
 
             const std::uint32_t sk = item.sort_key;
             *reinterpret_cast<std::uint32_t*>(render_ctx + 0x110) = sk >> 28u;
@@ -342,8 +1122,14 @@ void PS4_SYSV_ABI GameEngine_GXCmdQueue_ReplayRange(u8* self, u8* render_ctx, st
                 const std::size_t payload_len =
                     (static_cast<std::size_t>(pkt_len) - 4u) - pad;
                 const void* payload = (payload_len != 0u) ? (p + 4u + pad) : nullptr;
-                if (direct_base_exec) {
-                    ExecCmdInline(self, render_ctx, op, payload);
+                if (direct_exec) {
+                    if (sample) {
+                        ExecCmdInlineSampled(self, render_ctx, op, payload, direct_sub_exec);
+                    } else if (direct_sub_exec) {
+                        ExecCmdSubInline(self, render_ctx, op, payload);
+                    } else {
+                        ExecCmdInline(self, render_ctx, op, payload);
+                    }
                 } else {
                     const auto exec_fn =
                         opt ? cached_exec
@@ -365,11 +1151,26 @@ void PS4_SYSV_ABI GameEngine_GXCmdQueue_ReplayRange(u8* self, u8* render_ctx, st
             if (item.flag11 != 0u) {
                 continue;
             }
+            const bool sample = xray_on && (((idx ^ sample_seed) & 7u) == 0u);
             const u8* p = item.stream;
-            const auto prep_fn =
-                opt ? cached_prep
-                    : reinterpret_cast<PrepItemFn>((*reinterpret_cast<void** const*>(self))[0x30 / 8]);
-            prep_fn(self, render_ctx, replay_state, item.sort_key, 0u);
+            const bool need_prep =
+                !fast_prep_22d1600 ||
+                ((item.sort_key & 0xFFFF0000u) != static_cast<std::uint32_t>(replay_state[0]));
+            if (need_prep) {
+                const auto prep_fn =
+                    opt ? cached_prep
+                        : reinterpret_cast<PrepItemFn>((*reinterpret_cast<void** const*>(self))[0x30 / 8]);
+                if (sample) {
+                    const std::uint64_t t0 = __rdtsc();
+                    prep_fn(self, render_ctx, replay_state, item.sort_key, 0u);
+                    const std::uint64_t t1 = __rdtsc();
+                    if (t1 >= t0) {
+                        RecordCmd294Sample(0x01ULL << 56u, t1 - t0);
+                    }
+                } else {
+                    prep_fn(self, render_ctx, replay_state, item.sort_key, 0u);
+                }
+            }
 
             const std::uint32_t sk = item.sort_key;
             *reinterpret_cast<std::uint32_t*>(render_ctx + 0x110) = sk >> 28u;
@@ -391,8 +1192,14 @@ void PS4_SYSV_ABI GameEngine_GXCmdQueue_ReplayRange(u8* self, u8* render_ctx, st
                 const std::size_t payload_len =
                     (static_cast<std::size_t>(pkt_len) - 4u) - pad;
                 const void* payload = (payload_len != 0u) ? (p + 4u + pad) : nullptr;
-                if (direct_base_exec) {
-                    ExecCmdInline(self, render_ctx, op, payload);
+                if (direct_exec) {
+                    if (sample) {
+                        ExecCmdInlineSampled(self, render_ctx, op, payload, direct_sub_exec);
+                    } else if (direct_sub_exec) {
+                        ExecCmdSubInline(self, render_ctx, op, payload);
+                    } else {
+                        ExecCmdInline(self, render_ctx, op, payload);
+                    }
                 } else {
                     const auto exec_fn =
                         opt ? cached_exec
@@ -402,6 +1209,12 @@ void PS4_SYSV_ABI GameEngine_GXCmdQueue_ReplayRange(u8* self, u8* render_ctx, st
                 }
                 p += pkt_len;
             }
+        }
+    }
+    if (sample_call) {
+        const std::uint64_t call_t1 = __rdtsc();
+        if (call_t1 >= call_t0) {
+            RecordCmd294Sample(0xFEULL << 56u, call_t1 - call_t0);
         }
     }
 }
@@ -975,6 +1788,3092 @@ std::uint8_t PS4_SYSV_ABI GameEngine_GXDrawBucketMap_ClearFrame(u8* mgr) noexcep
         ClearF8FastBitmapLocked(mgr, head);
     }
     return 1u;
+}
+
+// ============================================================================
+// [13] 0x225d020 (210 B) — InstancedDraw_Emit (op 4 callback for instanced draws)
+// Eliminates the per-draw TLSF scratch array alloc+zero+free around sub_225d410.
+// ============================================================================
+void PS4_SYSV_ABI GameEngine_InstancedDraw_Emit(u8* render_ctx, u8* pkt) noexcept {
+    GameEngine_InstancedDraw_SortAndEmit(render_ctx, pkt, nullptr);
+}
+
+// ============================================================================
+// [14] 0x225d410 (3,569 B) — InstancedDraw_SortAndEmit
+// Eliminates per-draw heap std::map<uint16_t, std::vector<uint32_t>> RB-tree
+// construction/teardown and virtual GetHeapProperties checks on EVERY instanced
+// draw replay inside 0x294a400 (even when count == 1 or mat[+0xd0] != 0).
+// ============================================================================
+void PS4_SYSV_ABI GameEngine_InstancedDraw_SortAndEmit(u8* render_ctx, u8* pkt,
+                                                       void** /*scratch_out*/) noexcept {
+    const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(pkt + 0x60);
+    if (count == 0u) {
+        return;
+    }
+
+    auto** const items = reinterpret_cast<void**>(pkt + 0x68);
+    auto* const first_item = static_cast<u8*>(items[0]);
+    auto* const first_mat =
+        *reinterpret_cast<u8* const*>(*reinterpret_cast<u8* const*>(first_item + 0x10) + 0x30);
+
+    InstDrawParamBlock param = GetInstDrawParamTemplate();
+    const std::int32_t fld00 = static_cast<std::int32_t>(*reinterpret_cast<const std::int8_t*>(pkt + 0x1a));
+    const std::uint32_t fld04 = static_cast<std::uint32_t>(pkt[0x1b]);
+    void* const pkt_p00 = *reinterpret_cast<void* const*>(pkt + 0x00);
+    void* const pkt_p08 = *reinterpret_cast<void* const*>(pkt + 0x08);
+    void* const pkt_p10 = *reinterpret_cast<void* const*>(pkt + 0x10);
+    void* const pkt_p20 = *reinterpret_cast<void* const*>(pkt + 0x20);
+    const std::uint8_t is_skinned = pkt[0x1c];
+
+    std::memcpy(param.bytes + 0x000, &fld00, sizeof(fld00));
+    std::memcpy(param.bytes + 0x004, &fld04, sizeof(fld04));
+    std::memcpy(param.bytes + 0x170, &pkt_p08, sizeof(pkt_p08));
+    std::memcpy(param.bytes + 0x178, &pkt_p00, sizeof(pkt_p00));
+    std::memcpy(param.bytes + 0x180, &first_mat, sizeof(first_mat));
+    std::memcpy(param.bytes + 0x198, &pkt_p10, sizeof(pkt_p10));
+    param.bytes[0x1a8] = is_skinned;
+
+    using EmitDrawFn = void(PS4_SYSV_ABI*)(u8*, void*, void*, void**, std::uint32_t, void*);
+    const auto emit_fn = ResolveFn<EmitDrawFn>(0x2254a10ULL);
+
+    if (count == 1u) {
+        emit_fn(render_ctx, pkt_p00, pkt_p20, items, 1u, param.bytes);
+        return;
+    }
+
+    std::uint32_t raw_limit = 1024u;
+    if (is_skinned != 0u) {
+        const auto* mesh_info = *reinterpret_cast<const u8* const*>(first_item + 0x08);
+        const std::uint32_t bone_cnt = *reinterpret_cast<const std::uint32_t*>(mesh_info + 0xa0);
+        raw_limit = (bone_cnt != 0u) ? (1024u / bone_cnt) : 128u;
+    }
+    const std::uint32_t chunk_max =
+        (raw_limit == 0u) ? 1u : ((raw_limit <= 128u) ? raw_limit : 128u);
+
+    auto emit_chunks = [&](void** ptr, std::uint32_t n) noexcept {
+        for (std::uint32_t off = 0u; off < n; off += chunk_max) {
+            const std::uint32_t take = ((n - off) < chunk_max) ? (n - off) : chunk_max;
+            emit_fn(render_ctx, pkt_p00, pkt_p20, ptr + off, take, param.bytes);
+        }
+    };
+
+    if (first_mat[0xd0] != 0u) {
+        emit_chunks(items, count);
+        return;
+    }
+
+    const std::uint16_t k0 = *reinterpret_cast<const std::uint16_t*>(first_mat + 0xd2);
+    bool all_same = true;
+    for (std::uint32_t i = 1u; i < count; ++i) {
+        const auto* it = static_cast<const u8*>(items[i]);
+        const auto* mat =
+            *reinterpret_cast<const u8* const*>(*reinterpret_cast<const u8* const*>(it + 0x10) + 0x30);
+        if (*reinterpret_cast<const std::uint16_t*>(mat + 0xd2) != k0) {
+            all_same = false;
+            break;
+        }
+    }
+    if (all_same) {
+        emit_chunks(items, count);
+        return;
+    }
+
+    struct KeyIdx {
+        std::uint16_t key;
+        std::uint16_t pad;
+        std::uint32_t idx;
+    };
+    constexpr std::uint32_t kStackCap = 256u;
+    KeyIdx stack_keys[kStackCap];
+    void* stack_ptrs[kStackCap];
+    std::vector<KeyIdx> heap_keys;
+    std::vector<void*> heap_ptrs;
+    KeyIdx* keys = stack_keys;
+    void** sorted_ptrs = stack_ptrs;
+    if (count > kStackCap) {
+        heap_keys.resize(count);
+        heap_ptrs.resize(count);
+        keys = heap_keys.data();
+        sorted_ptrs = heap_ptrs.data();
+    }
+
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        const auto* it = static_cast<const u8*>(items[i]);
+        const auto* mat =
+            *reinterpret_cast<const u8* const*>(*reinterpret_cast<const u8* const*>(it + 0x10) + 0x30);
+        keys[i] = {*reinterpret_cast<const std::uint16_t*>(mat + 0xd2), 0u, i};
+    }
+
+    // Stable sort by uint16_t key ascending (mirrors std::map<int, std::vector<int>>).
+    if (count <= 32u) {
+        for (std::uint32_t i = 1u; i < count; ++i) {
+            const KeyIdx cur = keys[i];
+            std::uint32_t j = i;
+            while (j > 0u && keys[j - 1u].key > cur.key) {
+                keys[j] = keys[j - 1u];
+                --j;
+            }
+            keys[j] = cur;
+        }
+    } else {
+        std::stable_sort(keys, keys + count,
+                         [](const KeyIdx& a, const KeyIdx& b) noexcept { return a.key < b.key; });
+    }
+
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        sorted_ptrs[i] = items[keys[i].idx];
+    }
+
+    std::uint32_t run_start = 0u;
+    while (run_start < count) {
+        const std::uint16_t run_key = keys[run_start].key;
+        std::uint32_t run_end = run_start + 1u;
+        while (run_end < count && keys[run_end].key == run_key) {
+            ++run_end;
+        }
+        emit_chunks(sorted_ptrs + run_start, run_end - run_start);
+        run_start = run_end;
+    }
+}
+
+// ============================================================================
+// [15] 0x22d1990 (116 B) — GXCmdQueueSub_ExecCmd (retail subclass vtbl[+0x28])
+// Handles op 8 (noop), op 7 (frustum+cam), op 6 (sub_22d46b0), else delegates
+// to base ExecCmdInline (0x0ec7c90). Inlined directly inside 0x0ec7470.
+// ============================================================================
+std::uint8_t PS4_SYSV_ABI GameEngine_GXCmdQueueSub_ExecCmd(u8* self, u8* render_ctx,
+                                                           std::uint32_t op, const void* payload,
+                                                           std::size_t /*payload_len*/) noexcept {
+    return ExecCmdSubInline(self, render_ctx, op, payload);
+}
+
+// ============================================================================
+// [16..19] 0x22e7140 / 0x22d9ea0 / 0x221eaa0 / 0x2236c40 (2,960 B total)
+// Inline Park-Miller hash nested bank lookups (0 PLT libc ldiv calls).
+// ============================================================================
+void* PS4_SYSV_ABI GameEngine_LightBank_Lookup(u8* host, const std::uint32_t* key_pair) noexcept {
+    return NestedBankLookupImpl<0x318u, 0x670u>(host, key_pair);
+}
+
+void* PS4_SYSV_ABI GameEngine_FogBank_Lookup(u8* host, const std::uint32_t* key_pair) noexcept {
+    return NestedBankLookupImpl<0x010u, 0x180u>(host, key_pair);
+}
+
+void* PS4_SYSV_ABI GameEngine_EnvBankA_Lookup(u8* host, const std::uint32_t* key_pair) noexcept {
+    return NestedBankLookupImpl<0x010u, 0x1c8u>(host, key_pair);
+}
+
+void* PS4_SYSV_ABI GameEngine_EnvBankB_Lookup(u8* host, const std::uint32_t* key_pair) noexcept {
+    return NestedBankLookupImpl<0x010u, 0x128u>(host, key_pair);
+}
+
+// ============================================================================
+// [20] 0x2254a10 (2,504 B) — InstancedDraw_RecordPass
+// Zero-alloc stack staging for <= 39 static/low-bone instanced batches +
+// 1/8-sampled sub-phase X-Ray inside Cmd294XRay.
+// ============================================================================
+void PS4_SYSV_ABI GameEngine_InstancedDraw_RecordPass(u8* render_ctx, u8* model_res, void* arg_rdx,
+                                                      void** items, std::uint32_t count,
+                                                      u8* param) noexcept {
+    auto* const gx_state = *GuestPtr<u8*>(0x5540dd8ULL);
+    const bool batch_enabled = (gx_state[0x78bf] != 0u) && (param[0x1a8] != 0u);
+    const bool opt = NativeOptActive();
+    const bool sample =
+        opt && Cmd294XRayEnabled() &&
+        (((reinterpret_cast<std::uintptr_t>(items) >> 4u) ^
+          g_cmd294_seed.load(std::memory_order_relaxed)) &
+         7u) == 0u;
+
+    alignas(16) u8 draw_obj[0x400];
+    using InitDrawObjFn = void(PS4_SYSV_ABI*)(void*, void*, void*, void*);
+    using SetupEnvFn = void(PS4_SYSV_ABI*)(void*, void*, void*);
+    using FillInstFn = void(PS4_SYSV_ABI*)(std::uint32_t, void*, void*, void*, void*, void*,
+                                           std::uint32_t, void*, void*);
+    using UpdateSubFn = void(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, std::uint32_t,
+                                            const void*, std::uint32_t, std::uint32_t);
+    using BindBoneCbFn = void(PS4_SYSV_ABI*)(void*, void*);
+    using FinalizeEnvFn = void(PS4_SYSV_ABI*)(void*);
+    using DispatchMeshFn = std::uint32_t(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, void**,
+                                                        std::uint8_t);
+
+    std::uint64_t t0 = sample ? __rdtsc() : 0ULL;
+    ResolveFn<InitDrawObjFn>(0x224c940ULL)(draw_obj, render_ctx + 0x720, render_ctx + 0x440, arg_rdx);
+    if (sample) {
+        const std::uint64_t t1 = __rdtsc();
+        if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x224c940ULL, t1 - t0);
+    }
+
+    *reinterpret_cast<std::uint64_t*>(draw_obj + 0x1a0) = 0ULL;
+    *reinterpret_cast<std::uint32_t*>(draw_obj + 0x018) =
+        *reinterpret_cast<const std::uint32_t*>(param + 0x170);
+
+    if (sample) t0 = __rdtsc();
+    ResolveFn<SetupEnvFn>(0x2251f10ULL)(render_ctx, draw_obj, param);
+    if (sample) {
+        const std::uint64_t t1 = __rdtsc();
+        if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x2251f10ULL, t1 - t0);
+    }
+
+    if (count >= 2u && !batch_enabled) {
+        *reinterpret_cast<std::uint64_t*>(draw_obj + 0x030) = 0xFFFFFFFFFFFFFFFFULL;
+        *reinterpret_cast<std::uint64_t*>(draw_obj + 0x038) = 0xFFFFFFFFFFFFFFFFULL;
+    }
+
+    constexpr std::size_t kStackInstCap = 8192u;
+    constexpr std::size_t kStackBoneCap = 8192u;
+    alignas(16) u8 stack_inst_buf[kStackInstCap];
+    alignas(16) u8 stack_bone_buf[kStackBoneCap];
+
+    std::uint32_t bones_per_inst = 0u;
+    u8* inst_buf = nullptr;
+    u8* bone_buf = nullptr;
+    bool heap_allocated = false;
+    void* worker_alloc = nullptr;
+
+    if (count > 1u && batch_enabled) {
+        const auto* first_item = static_cast<const u8*>(items[0]);
+        const auto* mesh_info = *reinterpret_cast<const u8* const*>(first_item + 0x08);
+        bones_per_inst = *reinterpret_cast<const std::uint32_t*>(mesh_info + 0xa0);
+        if (bones_per_inst * count <= 1024u) {
+            const std::size_t inst_bytes = static_cast<std::size_t>(count) * 0xd0u;
+            const std::size_t bone_bytes =
+                static_cast<std::size_t>(bones_per_inst) * static_cast<std::size_t>(count) * 48u;
+            if (opt && inst_bytes <= kStackInstCap && bone_bytes <= kStackBoneCap) {
+                inst_buf = stack_inst_buf;
+                bone_buf = (bone_bytes > 0u) ? stack_bone_buf : nullptr;
+            } else {
+                u8* cur_worker = *GuestTlsSlot<u8*>(0x53e4658ULL);
+                worker_alloc = cur_worker + 0xc8;
+                inst_buf = static_cast<u8*>(CallAllocAligned(worker_alloc, inst_bytes, 16u));
+                bone_buf = static_cast<u8*>(CallAllocAligned(worker_alloc, bone_bytes, 16u));
+                heap_allocated = true;
+            }
+        }
+    }
+
+    const auto fill_inst_fn = ResolveFn<FillInstFn>(0x2253970ULL);
+    const auto update_sub_fn = ResolveFn<UpdateSubFn>(0x2168a20ULL);
+
+    if (count > 0u) {
+        std::uint64_t fill_cyc = 0ULL;
+        std::uint64_t upd_cyc = 0ULL;
+        if (inst_buf != nullptr) {
+            const bool elide_dead_inst_cbs =
+                opt && (*GuestPtr<const std::uint8_t>(0x5540dd5ULL) == 0u);
+            alignas(16) __m128 batch_inv_t[4];
+            bool batch_inv_t_ready = false;
+            std::uint32_t bone_off = 0u;
+            u8* dst_inst = inst_buf;
+            for (std::uint32_t i = 0u; i < count; ++i) {
+                u8* dst_bone =
+                    (bone_buf != nullptr) ? (bone_buf + static_cast<std::size_t>(bone_off) * 48u)
+                                          : nullptr;
+                auto* item = static_cast<u8*>(items[i]);
+                u8* p10 = *reinterpret_cast<u8**>(item + 0x10);
+                if (sample) t0 = __rdtsc();
+                if (elide_dead_inst_cbs && i > 0u) {
+                    FillInstancedRowFast(i, p10, render_ctx, draw_obj, item, param, dst_inst,
+                                         dst_bone, batch_inv_t, batch_inv_t_ready);
+                } else {
+                    const std::int64_t rem = reinterpret_cast<std::int64_t>(p10) % 100000LL;
+                    const std::uint32_t seed = static_cast<std::uint32_t>(rem >= 0 ? rem : -rem);
+                    fill_inst_fn(i, p10, render_ctx, draw_obj, item, param, seed, dst_inst, dst_bone);
+                }
+                if (sample) {
+                    const std::uint64_t t1 = __rdtsc();
+                    if (t1 >= t0) fill_cyc += (t1 - t0);
+                }
+                bone_off += bones_per_inst;
+                dst_inst += 0xd0u;
+            }
+        } else {
+            auto* const cb_table = *reinterpret_cast<u8* const*>(gx_state + 0x6070);
+            alignas(16) u8 single_inst_buf[0xd0];
+            std::uint32_t bone_off = 0u;
+            for (std::uint32_t i = 0u; i < count; ++i) {
+                u8* dst_bone =
+                    (bone_buf != nullptr) ? (bone_buf + static_cast<std::size_t>(bone_off) * 48u)
+                                          : nullptr;
+                auto* item = static_cast<u8*>(items[i]);
+                void* p10 = *reinterpret_cast<void**>(item + 0x10);
+                const std::int64_t rem = reinterpret_cast<std::int64_t>(p10) % 100000LL;
+                const std::uint32_t seed = static_cast<std::uint32_t>(rem >= 0 ? rem : -rem);
+                if (sample) t0 = __rdtsc();
+                fill_inst_fn(i, p10, render_ctx, draw_obj, item, param, seed, single_inst_buf, dst_bone);
+                if (sample) {
+                    const std::uint64_t t1 = __rdtsc();
+                    if (t1 >= t0) fill_cyc += (t1 - t0);
+                }
+                u8* gctx = **reinterpret_cast<u8***>(draw_obj + 0x08);
+                u8* gnm = *reinterpret_cast<u8**>(gctx + 0x08);
+                void* cb_res = *reinterpret_cast<void**>(cb_table + static_cast<std::size_t>(i) * 8u + 0xed0u);
+                if (sample) t0 = __rdtsc();
+                update_sub_fn(gnm, gnm + 0xb730, cb_res, 0u, 0u, single_inst_buf, 0u, 0u);
+                if (sample) {
+                    const std::uint64_t t1 = __rdtsc();
+                    if (t1 >= t0) upd_cyc += (t1 - t0);
+                }
+                bone_off += bones_per_inst;
+            }
+        }
+        if (sample && fill_cyc > 0ULL) {
+            RecordCmd294Sample((0x05ULL << 56u) | 0x2253970ULL, fill_cyc);
+        }
+        if (sample && upd_cyc > 0ULL) {
+            RecordCmd294Sample((0x05ULL << 56u) | 0x2168a20ULL, upd_cyc);
+        }
+    }
+
+    if (inst_buf != nullptr) {
+        auto* const cb_table = *reinterpret_cast<u8* const*>(gx_state + 0x6070);
+        const std::size_t islot =
+            (count < 3u) ? 0u : ((count < 5u) ? 1u : ((count < 17u) ? 2u : ((count <= 64u) ? 3u : 4u)));
+        u8* const inst_cb = *reinterpret_cast<u8**>(cb_table + islot * 8u + 0x360u);
+
+        u8* gctx = **reinterpret_cast<u8***>(draw_obj + 0x08);
+        *reinterpret_cast<u8**>(gctx + 0x6a0) = inst_cb;
+        if (*reinterpret_cast<std::uint32_t*>(gctx + 0x6f0) > 4u) {
+            *reinterpret_cast<std::uint32_t*>(gctx + 0x6f0) = 4u;
+        }
+        if (*reinterpret_cast<std::uint32_t*>(gctx + 0x6f4) < 5u) {
+            *reinterpret_cast<std::uint32_t*>(gctx + 0x6f4) = 5u;
+        }
+        u8* gnm = *reinterpret_cast<u8**>(gctx + 0x08);
+        *reinterpret_cast<std::uint64_t*>(gnm + 0x78) |= 0x100000ULL;
+        MarkGnmResourceUsage(inst_cb, 0x10010ULL);
+        *reinterpret_cast<u8**>(gnm + 0xc168) = inst_cb;
+
+        gctx = **reinterpret_cast<u8***>(draw_obj + 0x08);
+        *reinterpret_cast<u8**>(gctx + 0x988) = inst_cb;
+        if (*reinterpret_cast<std::uint32_t*>(gctx + 0x9d8) > 4u) {
+            *reinterpret_cast<std::uint32_t*>(gctx + 0x9d8) = 4u;
+        }
+        if (*reinterpret_cast<std::uint32_t*>(gctx + 0x9dc) < 5u) {
+            *reinterpret_cast<std::uint32_t*>(gctx + 0x9dc) = 5u;
+        }
+        gnm = *reinterpret_cast<u8**>(gctx + 0x08);
+        *reinterpret_cast<std::uint64_t*>(gnm + 0x1978) |= 0x100000ULL;
+        MarkGnmResourceUsage(inst_cb, 0x100010ULL);
+        *reinterpret_cast<u8**>(gnm + 0xd548) = inst_cb;
+
+        gctx = **reinterpret_cast<u8***>(draw_obj + 0x08);
+        gnm = *reinterpret_cast<u8**>(gctx + 0x08);
+        if (sample) t0 = __rdtsc();
+        update_sub_fn(gnm, gnm + 0xb730, inst_cb, 0u, 0u, inst_buf, 0u, 0u);
+        if (sample) {
+            const std::uint64_t t1 = __rdtsc();
+            if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x2168a20ULL, t1 - t0);
+        }
+        *reinterpret_cast<u8**>(draw_obj + 0x1d0) = inst_cb;
+
+        if (bone_buf != nullptr) {
+            if (*GuestPtr<const std::uint8_t>(0x513ae7eULL) != 0u) {
+                const std::uint32_t tot_bones = bones_per_inst * count;
+                u8* bone_cb = nullptr;
+                if (tot_bones <= 1024u) {
+                    const std::size_t bslot =
+                        (tot_bones < 3u)     ? 0u
+                        : (tot_bones < 5u)   ? 1u
+                        : (tot_bones < 17u)  ? 2u
+                        : (tot_bones < 65u)  ? 3u
+                        : (tot_bones < 129u) ? 4u
+                        : (tot_bones < 257u) ? 5u
+                        : (tot_bones < 513u) ? 6u
+                                             : 7u;
+                    bone_cb = *reinterpret_cast<u8**>(cb_table + bslot * 8u + 0x388u);
+                }
+                *reinterpret_cast<u8**>(draw_obj + 0x1c8) = bone_cb;
+                ResolveFn<BindBoneCbFn>(0x224d880ULL)(draw_obj, bone_cb);
+                gctx = **reinterpret_cast<u8***>(draw_obj + 0x08);
+                *reinterpret_cast<u8**>(gctx + 0x6a8) = bone_cb;
+                if (*reinterpret_cast<std::uint32_t*>(gctx + 0x6f0) > 5u) {
+                    *reinterpret_cast<std::uint32_t*>(gctx + 0x6f0) = 5u;
+                }
+                if (*reinterpret_cast<std::uint32_t*>(gctx + 0x6f4) < 6u) {
+                    *reinterpret_cast<std::uint32_t*>(gctx + 0x6f4) = 6u;
+                }
+                gnm = *reinterpret_cast<u8**>(gctx + 0x08);
+                *reinterpret_cast<std::uint64_t*>(gnm + 0x78) |= 0x200000ULL;
+                MarkGnmResourceUsage(bone_cb, 0x10020ULL);
+                *reinterpret_cast<u8**>(gnm + 0xc170) = bone_cb;
+                gctx = **reinterpret_cast<u8***>(draw_obj + 0x08);
+                gnm = *reinterpret_cast<u8**>(gctx + 0x08);
+                update_sub_fn(gnm, gnm + 0xb730, bone_cb, 0u, 0u, bone_buf, 0u, 0u);
+            } else if (*GuestPtr<const std::uint8_t>(0x513ae7dULL) != 0u) {
+                const std::size_t sslot =
+                    (count < 3u) ? 0u : ((count < 5u) ? 1u : ((count <= 16u) ? 2u : ((count <= 64u) ? 3u : 4u)));
+                u8* const bone_res = *reinterpret_cast<u8**>(cb_table + sslot * 8u + 0x3c8u);
+                u8* const bone_srv = *reinterpret_cast<u8**>(cb_table + sslot * 8u + 0x3f0u);
+                gctx = **reinterpret_cast<u8***>(draw_obj + 0x08);
+                *reinterpret_cast<u8**>(gctx + 0x4b8) = bone_srv;
+                if (*reinterpret_cast<std::uint32_t*>(gctx + 0x678) > 3u) {
+                    *reinterpret_cast<std::uint32_t*>(gctx + 0x678) = 3u;
+                }
+                if (*reinterpret_cast<std::uint32_t*>(gctx + 0x67c) < 4u) {
+                    *reinterpret_cast<std::uint32_t*>(gctx + 0x67c) = 4u;
+                }
+                gnm = *reinterpret_cast<u8**>(gctx + 0x08);
+                *reinterpret_cast<std::uint64_t*>(gnm + 0x68) |= 0x8ULL;
+                *reinterpret_cast<u8**>(gnm + 0xbd60) = bone_srv;
+                gctx = **reinterpret_cast<u8***>(draw_obj + 0x08);
+                gnm = *reinterpret_cast<u8**>(gctx + 0x08);
+                update_sub_fn(gnm, gnm + 0xb730, bone_res, 0u, 0u, bone_buf, 0u, 0u);
+            }
+        }
+
+        if (heap_allocated && worker_alloc != nullptr) {
+            auto* alloc_vtbl = *reinterpret_cast<void** const*>(worker_alloc);
+            auto free_fn = reinterpret_cast<FreeFn>(alloc_vtbl[0x70 / 8]);
+            free_fn(worker_alloc, inst_buf);
+            free_fn(worker_alloc, bone_buf);
+        }
+
+        auto& f178 = *reinterpret_cast<std::uint32_t*>(draw_obj + 0x178);
+        f178 |= (gx_state[0x78c1] != 0u) ? 0x300u : 0x100u;
+    } else if (*GuestPtr<const std::uint8_t>(0x5540dd5ULL) != 0u) {
+        auto& f178 = *reinterpret_cast<std::uint32_t*>(draw_obj + 0x178);
+        f178 |= (gx_state[0x78c1] != 0u) ? 0x300u : 0x100u;
+    }
+
+    if (sample) t0 = __rdtsc();
+    ResolveFn<FinalizeEnvFn>(0x224d020ULL)(draw_obj);
+    if (sample) {
+        const std::uint64_t t1 = __rdtsc();
+        if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x224d020ULL, t1 - t0);
+    }
+
+    if (model_res[0x2cc] != 0u) {
+        const std::uint32_t max_lod = *reinterpret_cast<const std::uint32_t*>(model_res + 0x204);
+        auto& cur_lod = *reinterpret_cast<std::uint32_t*>(draw_obj + 0x018);
+        if (max_lod <= cur_lod) {
+            cur_lod = max_lod - 1u;
+        }
+        if (sample) t0 = __rdtsc();
+        ResolveFn<DispatchMeshFn>(0x21cfb30ULL)(model_res, model_res + 0x210, draw_obj, count, items, 0u);
+        if (sample) {
+            const std::uint64_t t1 = __rdtsc();
+            if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x21cfb30ULL, t1 - t0);
+        }
+    }
+
+    if (!opt) {
+        ResolveFn<FinalizeEnvFn>(0x0e588a0ULL)(draw_obj);
+    }
+}
+
+// ============================================================================
+// Batch 6 — Tiled Deferred Local Lights (`0x0ea4290`, `0x0ea4360`, `0x0ea4410`, `0x22b4660`)
+// ============================================================================
+
+void PS4_SYSV_ABI GameEngine_RecordXRaySample(std::uint64_t tag, std::uint64_t cycles) noexcept {
+    // Callers from dantelion_gx already scale 1/8-sampled cycles by << 3.
+    RecordCmd294SampleRaw(tag, cycles, 8ULL);
+}
+
+// [20] 0x0ea4290 (46 B) — TileLightGrid_Ctor
+void PS4_SYSV_ABI GameEngine_TileLightGrid_Ctor(u8* self, void* alloc) noexcept {
+    auto* g = reinterpret_cast<TileLightGrid*>(self);
+    g->vtbl = ResolveVma(0x52e9360ULL) + 0x10ULL;
+    g->elem_alloc = alloc;
+    g->grid_alloc = alloc;
+    g->tile_cnt = 0ULL;
+    g->tiles = nullptr;
+    g->cols = 0u;
+}
+
+// [21] 0x0ea4360 (161 B) — TileLightGrid_Dtor
+void PS4_SYSV_ABI GameEngine_TileLightGrid_Dtor(u8* self) noexcept {
+    auto* g = reinterpret_cast<TileLightGrid*>(self);
+    g->vtbl = ResolveVma(0x52e9360ULL) + 0x10ULL;
+    if (g->tiles != nullptr) {
+        const std::int32_t n = static_cast<std::int32_t>(g->tile_cnt);
+        for (std::int32_t i = n - 1; i >= 0; --i) {
+            DlPtrVec& v = g->tiles[i];
+            if (v.begin != nullptr) {
+                CallFree(v.alloc, v.begin);
+                v.cap = nullptr;
+                v.end = nullptr;
+                v.begin = nullptr;
+            }
+        }
+        CallFree(g->grid_alloc, g->tiles);
+        g->tiles = nullptr;
+        g->tile_cnt = 0ULL;
+    }
+}
+
+// [22] 0x0ea4410 (4,634 B) — TileLightGrid_BuildFrustumTiles
+void PS4_SYSV_ABI GameEngine_TileLightGrid_BuildFrustumTiles(u8* self, void** lights,
+                                                             std::uint32_t light_count, u8* cam,
+                                                             const std::uint32_t* tile_size,
+                                                             const std::int32_t* rect) noexcept {
+    auto* g = reinterpret_cast<TileLightGrid*>(self);
+    void* elem_alloc = g->elem_alloc;
+
+    TileFrustumParams fp{};
+    ComputeTileFrustumParams(cam, fp);
+
+    const std::int32_t rx0 = rect[0];
+    const std::int32_t ry0 = rect[1];
+    const std::int32_t rx1 = (rect[2] != 0) ? rect[2] : fp.full_w;
+    const std::int32_t ry1 = (rect[3] != 0) ? rect[3] : fp.full_h;
+
+    const std::uint32_t tw = tile_size[0];
+    const std::uint32_t th = tile_size[1];
+    const std::uint32_t cols = (static_cast<std::uint32_t>(fp.full_w) + tw - 1u) / tw;
+    const std::uint32_t rows = (static_cast<std::uint32_t>(fp.full_h) + th - 1u) / th;
+    const std::uint32_t total_tiles = cols * rows;
+
+    g->cols = cols;
+    auto* tiles = static_cast<DlPtrVec*>(
+        CallAllocAligned(g->grid_alloc, static_cast<std::size_t>(total_tiles) * sizeof(DlPtrVec), 8u));
+    g->tiles = tiles;
+    if (tiles != nullptr) {
+        if (!NativeOptActive()) {
+            using GetHeapPropsFn = void(PS4_SYSV_ABI*)(void*, void*, std::uint32_t);
+            auto* vtbl = *reinterpret_cast<void** const*>(elem_alloc);
+            auto get_props = reinterpret_cast<GetHeapPropsFn>(vtbl[0x20 / 8]);
+            alignas(8) u8 props[0x28]{};
+            for (std::uint32_t i = 0u; i < total_tiles; ++i) {
+                get_props(props, elem_alloc, 0u);
+                tiles[i].begin = nullptr;
+                tiles[i].end = nullptr;
+                tiles[i].cap = nullptr;
+                tiles[i].alloc = elem_alloc;
+            }
+        } else {
+            // Mode 2: skip 240x redundant GetHeapProperties vcalls on the same allocator.
+            for (std::uint32_t i = 0u; i < total_tiles; ++i) {
+                tiles[i].begin = nullptr;
+                tiles[i].end = nullptr;
+                tiles[i].cap = nullptr;
+                tiles[i].alloc = elem_alloc;
+            }
+        }
+        g->tile_cnt = static_cast<std::uint64_t>(total_tiles);
+    }
+
+    if (ry0 >= ry1) {
+        return;
+    }
+
+    SmallPtrVec<256u> row_lights;
+    row_lights.Init(elem_alloc);
+    alignas(16) __m128 planes[8]{};
+    const std::uint64_t frustum_vtbl = ResolveVma(0x52ea1f0ULL) + 0x10ULL;
+    using LightCullFn = std::uint32_t(PS4_SYSV_ABI*)(void* light, void* frustum);
+
+    const std::int32_t itw = static_cast<std::int32_t>(tw);
+    const std::int32_t ith = static_cast<std::int32_t>(th);
+
+    for (std::int32_t y = ry0; y < ry1; y += ith) {
+        float y_top = 0.0f, y_bot = 0.0f;
+        BuildRowPlanes(fp, y, y + ith, y_top, y_bot, planes);
+        FrustumPlaneSet row_frustum{frustum_vtbl, elem_alloc, 2ULL, planes};
+
+        row_lights.Reset();
+        if (light_count > 0u) {
+            if (fp.proj_type >= 2u) {
+                for (std::uint32_t i = 0u; i < light_count; ++i) {
+                    row_lights.Push(lights[i]);
+                }
+            } else {
+                for (std::uint32_t i = 0u; i < light_count; ++i) {
+                    void* l = lights[i];
+                    auto* lvt = *reinterpret_cast<void** const*>(l);
+                    if (reinterpret_cast<LightCullFn>(lvt[0])(l, &row_frustum) != 0u) {
+                        row_lights.Push(l);
+                    }
+                }
+            }
+        }
+        if (row_lights.Empty() || rx0 >= rx1) {
+            continue;
+        }
+
+        const std::int32_t ty = y / ith;
+        const std::int32_t tx0 = rx0 / itw;
+        std::int32_t tile_idx = ty * static_cast<std::int32_t>(cols) + tx0;
+        for (std::int32_t x = rx0; x < rx1; x += itw, ++tile_idx) {
+            BuildTilePlanes(fp, x, x + itw, y_top, y_bot, planes);
+            FrustumPlaneSet tile_frustum{frustum_vtbl, elem_alloc, 8ULL, planes};
+            DlPtrVec& dst = g->tiles[tile_idx];
+            for (void** cur = row_lights.vec.begin; cur != row_lights.vec.end; ++cur) {
+                void* l = *cur;
+                if (fp.proj_type >= 2u) {
+                    DlPtrVecPush(dst, l);
+                } else {
+                    auto* lvt = *reinterpret_cast<void** const*>(l);
+                    if (reinterpret_cast<LightCullFn>(lvt[0])(l, &tile_frustum) != 0u) {
+                        DlPtrVecPush(dst, l);
+                    }
+                }
+            }
+        }
+    }
+
+    row_lights.Destroy();
+}
+
+// [23] 0x22b4660 (5,292 B) — LocalLight_DrawTileRect
+void PS4_SYSV_ABI GameEngine_LocalLight_DrawTileRect(u8* pass_ctx, u8* job_desc) noexcept {
+    const bool opt = NativeOptActive();
+    const bool xray = Cmd294XRayEnabled();
+
+    u8* light_mgr = *GuestPtr<u8*>(0x5540dd8ULL);
+    void** lights = *reinterpret_cast<void***>(job_desc + 0x00);
+    const std::uint32_t light_count = *reinterpret_cast<const std::uint32_t*>(job_desc + 0x08);
+    std::int32_t rect[4];
+    std::memcpy(rect, job_desc + 0x0c, sizeof(rect));
+    const std::uint32_t pass_mode = *reinterpret_cast<const std::uint32_t*>(job_desc + 0x1c);
+
+    u8* cmd_ctx = *reinterpret_cast<u8**>(pass_ctx + 0x430);
+    u8* tex_holder = *reinterpret_cast<u8**>(light_mgr + 0x6078);
+    u8* cam = *reinterpret_cast<u8**>(pass_ctx + 0x3f8);
+
+    const std::int32_t pad = *reinterpret_cast<const std::int32_t*>(cam + 0x78);
+    const std::int32_t full_w = *reinterpret_cast<const std::int32_t*>(cam + 0x7c) + pad * 2;
+    const std::int32_t full_h = *reinterpret_cast<const std::int32_t*>(cam + 0x80) + pad * 2;
+
+    // Build 13-float4 (208 B) tiled lighting constant buffer (sub_22b4660 L26..L213).
+    alignas(16) __m128 cb[13];
+    InvertMatrix4x4Transpose(reinterpret_cast<const float*>(pass_ctx + 0x50), &cb[0]);
+
+    // Transpose first 3 columns of view/world matrix at pass_ctx + 0x10..0x40.
+    {
+        const __m128 r0 = _mm_loadu_ps(reinterpret_cast<const float*>(pass_ctx + 0x10));
+        const __m128 r1 = _mm_loadu_ps(reinterpret_cast<const float*>(pass_ctx + 0x20));
+        const __m128 r2 = _mm_loadu_ps(reinterpret_cast<const float*>(pass_ctx + 0x30));
+        const __m128 r3 = _mm_loadu_ps(reinterpret_cast<const float*>(pass_ctx + 0x40));
+        const __m128 t0 = _mm_movelh_ps(r0, r1);
+        const __m128 t1 = _mm_movehl_ps(r1, r0);
+        const __m128 t2 = _mm_movelh_ps(r2, r3);
+        const __m128 t3 = _mm_movehl_ps(r3, r2);
+        cb[4] = _mm_shuffle_ps(t0, t2, 0x88);
+        cb[5] = _mm_shuffle_ps(t0, t2, 0xdd);
+        cb[6] = _mm_shuffle_ps(t1, t3, 0x88);
+    }
+
+    const float fw = static_cast<float>(static_cast<std::uint32_t>(full_w));
+    const float fh = static_cast<float>(static_cast<std::uint32_t>(full_h));
+    cb[7] = _mm_setr_ps(fw, fh, 1.0f / fw, 1.0f / fh);
+
+    // Transpose 4x4 matrix at pass_ctx + 0xd0..0x100.
+    {
+        const __m128 r0 = _mm_loadu_ps(reinterpret_cast<const float*>(pass_ctx + 0xd0));
+        const __m128 r1 = _mm_loadu_ps(reinterpret_cast<const float*>(pass_ctx + 0xe0));
+        const __m128 r2 = _mm_loadu_ps(reinterpret_cast<const float*>(pass_ctx + 0xf0));
+        const __m128 r3 = _mm_loadu_ps(reinterpret_cast<const float*>(pass_ctx + 0x100));
+        const __m128 t0 = _mm_movelh_ps(r0, r1);
+        const __m128 t1 = _mm_movehl_ps(r1, r0);
+        const __m128 t2 = _mm_movelh_ps(r2, r3);
+        const __m128 t3 = _mm_movehl_ps(r3, r2);
+        cb[8] = _mm_shuffle_ps(t0, t2, 0x88);
+        cb[9] = _mm_shuffle_ps(t0, t2, 0xdd);
+        cb[10] = _mm_shuffle_ps(t1, t3, 0x88);
+        cb[11] = _mm_shuffle_ps(t1, t3, 0xdd);
+    }
+
+    cb[12] = _mm_setr_ps(*reinterpret_cast<const float*>(light_mgr + 0x7670), 0.0f, 0.0f, 0.0f);
+
+    // Upload CB & bind to PS slot 0 (sub_22b4660 L214..L265).
+    using UpdateSubresFn = void(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, std::uint32_t,
+                                               const void*, std::uint32_t, std::uint32_t);
+    u8* cb_res = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(light_mgr + 0x6678));
+    if (cb_res != nullptr) {
+        u8* gnm_ctx = *reinterpret_cast<u8**>(cmd_ctx + 0x08);
+        ResolveFn<UpdateSubresFn>(0x2168a20ULL)(gnm_ctx, gnm_ctx + 0xb730, cb_res, 0u, 0u, cb, 0u,
+                                                0u);
+        cb_res = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(light_mgr + 0x6678));
+    }
+    *reinterpret_cast<u8**>(cmd_ctx + 0x968) = cb_res;
+    *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9d8) = 0u;
+    if (*reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9dc) < 1u) {
+        *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9dc) = 1u;
+    }
+    {
+        u8* gnm_ctx = *reinterpret_cast<u8**>(cmd_ctx + 0x08);
+        *reinterpret_cast<std::uint64_t*>(gnm_ctx + 0x1978) |= 0x10000ULL;
+        MarkGnmResourceUsage(cb_res, 0x100001ULL);
+        *reinterpret_cast<u8**>(gnm_ctx + 0xd528) = cb_res;
+    }
+
+    // Bind default depth/rasterizer states & call sub_22b01a0 (L266..L280).
+    u8* gx_dev = *GuestPtr<u8*>(0x55406c8ULL);
+    u8* state_tbl = *reinterpret_cast<u8**>(gx_dev + 0x250);
+    {
+        void* ds = *reinterpret_cast<void**>(state_tbl + 0x1d0);
+        void* rs = *reinterpret_cast<void**>(state_tbl + 0x208);
+        *reinterpret_cast<void**>(cmd_ctx + 0x210) = ds;
+        cmd_ctx[0x218] = 0xFFu;
+        u8* gnm_ctx = *reinterpret_cast<u8**>(cmd_ctx + 0x08);
+        *reinterpret_cast<void**>(gnm_ctx + 0xbc08) = ds;
+        gnm_ctx[0xbcb4] = 0xFFu;
+        *reinterpret_cast<void**>(cmd_ctx + 0x258) = rs;
+        *reinterpret_cast<void**>(gnm_ctx + 0xb970) = rs;
+        using SetupLightsStateFn = void(PS4_SYSV_ABI*)(void*, void*);
+        ResolveFn<SetupLightsStateFn>(0x22b01a0ULL)(rs, cmd_ctx);
+    }
+
+    // Push depth-stencil stack, save scissors, push rasterizer stack (L281..L326).
+    {
+        u8* cc = *reinterpret_cast<u8**>(pass_ctx + 0x430);
+        const std::size_t ds_idx = cc[0x2091];
+        *reinterpret_cast<void**>(cc + ds_idx * 16u + 0x1f10) = *reinterpret_cast<void**>(cc + 0x210);
+        cc[ds_idx * 16u + 0x1f18] = cc[0x218];
+        cc[0x2091] = static_cast<u8>(ds_idx + 1u);
+    }
+
+    const std::uint32_t saved_sc_cnt = *reinterpret_cast<const std::uint32_t*>(cmd_ctx + 0x18c);
+    alignas(16) u8 saved_scissors[0x100]{};
+    const std::size_t saved_sc_bytes = static_cast<std::size_t>(saved_sc_cnt) << 4u;
+    if (saved_sc_bytes > 0u) {
+        std::memcpy(saved_scissors, cmd_ctx + 0x190,
+                    std::min<std::size_t>(saved_sc_bytes, sizeof(saved_scissors)));
+    }
+
+    {
+        u8* cc = *reinterpret_cast<u8**>(pass_ctx + 0x430);
+        const std::size_t rs_idx = cc[0x2090];
+        *reinterpret_cast<void**>(cc + rs_idx * 8u + 0x1ed0) = *reinterpret_cast<void**>(cc + 0x258);
+        cc[0x2090] = static_cast<u8>(rs_idx + 1u);
+    }
+
+    {
+        void* rs220 = *reinterpret_cast<void**>(*reinterpret_cast<u8**>(gx_dev + 0x250) + 0x220);
+        *reinterpret_cast<void**>(cmd_ctx + 0x258) = rs220;
+        u8* gnm_ctx = *reinterpret_cast<u8**>(cmd_ctx + 0x08);
+        *reinterpret_cast<void**>(gnm_ctx + 0xb970) = rs220;
+
+        void* srv688 = *reinterpret_cast<void**>(tex_holder + 0x688);
+        *reinterpret_cast<void**>(cmd_ctx + 0x798) = srv688;
+        std::uint32_t& min_s = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x960);
+        if (min_s > 2u) min_s = 2u;
+        std::uint32_t& max_s = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x964);
+        if (max_s < 3u) max_s = 3u;
+        gnm_ctx[0x1968] |= 4u;
+        *reinterpret_cast<void**>(gnm_ctx + 0xd138) = srv688;
+    }
+
+    // Worker scratch allocator from guest TLS [0x53e4658] + 0xc8.
+    u8* tls_owner = *GuestTlsSlot<u8*>(0x53e4658ULL);
+    void* scratch_alloc = tls_owner + 0xc8;
+
+    std::uint32_t tile_size[2];
+    std::memcpy(tile_size, light_mgr + 0x78a8, 8u);
+    const std::int32_t itw = static_cast<std::int32_t>(tile_size[0]);
+    const std::int32_t ith = static_cast<std::int32_t>(tile_size[1]);
+
+    using MarkScissorFn = void(PS4_SYSV_ABI*)(void*, std::uint32_t);
+    using DrawBucketFn = void(PS4_SYSV_ABI*)(u8* mgr, u8* pctx, DlPtrVec* vec, u8* shader_desc);
+    const auto fn_mark_sc = ResolveFn<MarkScissorFn>(0x26d3360ULL);
+    const auto fn_draw_a = ResolveFn<DrawBucketFn>(0x22bc720ULL);
+    const auto fn_draw_b = ResolveFn<DrawBucketFn>(0x22bd110ULL);
+    const auto fn_draw_c = ResolveFn<DrawBucketFn>(0x22bdb00ULL);
+    const auto fn_draw_d = ResolveFn<DrawBucketFn>(0x22be4f0ULL);
+
+    std::uint64_t cyc_cull = 0ULL;
+    std::uint64_t cyc_draw_a = 0ULL;
+    std::uint64_t cyc_draw_b = 0ULL;
+    std::uint64_t cyc_draw_c = 0ULL;
+    std::uint64_t cyc_draw_d = 0ULL;
+
+    auto dispatch_tile_buckets = [&](std::int32_t x, std::int32_t y, SmallPtrVec<64u> b[7]) noexcept {
+        std::int32_t sc[4] = {
+            x,
+            y,
+            (x + itw <= full_w) ? (x + itw) : full_w,
+            (y + ith <= full_h) ? (y + ith) : full_h,
+        };
+        std::uint32_t& sc_cnt = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x18c);
+        if (sc_cnt <= 1u) sc_cnt = 1u;
+        std::memcpy(cmd_ctx + 0x190, sc, 16u);
+        u8* gnm_ctx = *reinterpret_cast<u8**>(cmd_ctx + 0x08);
+        fn_mark_sc(gnm_ctx + 0xb528, 1u);
+        *reinterpret_cast<std::uint32_t*>(gnm_ctx + 0xbbfc) = 1u;
+        std::memcpy(gnm_ctx + 0xbaf8, sc, 16u);
+
+        auto call_a = [&](DlPtrVec& v, std::size_t off) noexcept {
+            if (opt && v.begin == v.end) return;
+            const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+            fn_draw_a(light_mgr, pass_ctx, &v, light_mgr + off);
+            if (xray) cyc_draw_a += (__rdtsc() - t0);
+        };
+        auto call_b = [&](DlPtrVec& v, std::size_t off) noexcept {
+            if (opt && v.begin == v.end) return;
+            const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+            fn_draw_b(light_mgr, pass_ctx, &v, light_mgr + off);
+            if (xray) cyc_draw_b += (__rdtsc() - t0);
+        };
+        auto call_c = [&](DlPtrVec& v, std::size_t off) noexcept {
+            if (opt && v.begin == v.end) return;
+            const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+            fn_draw_c(light_mgr, pass_ctx, &v, light_mgr + off);
+            if (xray) cyc_draw_c += (__rdtsc() - t0);
+        };
+        auto call_d = [&](DlPtrVec& v, std::size_t off) noexcept {
+            if (opt && v.begin == v.end) return;
+            const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+            fn_draw_d(light_mgr, pass_ctx, &v, light_mgr + off);
+            if (xray) cyc_draw_d += (__rdtsc() - t0);
+        };
+
+        if (pass_mode == 2u) {
+            const bool m2 = (job_desc[0x20] != 0u);
+            call_a(b[0].vec, m2 ? 0x6330u : 0x6230u);
+            call_b(b[1].vec, m2 ? 0x6390u : 0x6290u);
+            call_a(b[4].vec, m2 ? 0x63b0u : 0x62b0u);
+            call_b(b[5].vec, m2 ? 0x6410u : 0x6310u);
+            call_c(b[2].vec, m2 ? 0x64b0u : 0x6470u);
+            call_c(b[3].vec, m2 ? 0x64d0u : 0x6490u);
+            call_d(b[6].vec, m2 ? 0x6510u : 0x64f0u);
+        } else {
+            const bool p15b0 = (*reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x15b0) != 0u);
+            call_a(b[0].vec, p15b0 ? 0x6130u : 0x60b0u);
+            call_b(b[1].vec, p15b0 ? 0x6190u : 0x6110u);
+            if (!p15b0) {
+                call_a(b[4].vec, 0x61b0u);
+                call_b(b[5].vec, 0x6210u);
+            }
+            call_c(b[2].vec, 0x6430u);
+            call_c(b[3].vec, 0x6450u);
+        }
+    };
+
+    auto classify_light = [](void* l, SmallPtrVec<64u> b[7]) noexcept {
+        const std::uint32_t t = *reinterpret_cast<const std::uint32_t*>(static_cast<const u8*>(l) + 0x14) - 0x65u;
+        switch (t) {
+        case 0u: b[0].Push(l); break; // 0x65
+        case 1u: b[1].Push(l); break; // 0x66
+        case 2u:
+        case 7u: b[2].Push(l); break; // 0x67, 0x6c
+        case 3u:
+        case 8u: b[3].Push(l); break; // 0x68, 0x6d
+        case 4u: b[6].Push(l); break; // 0x69
+        case 5u: b[4].Push(l); break; // 0x6a
+        case 6u: b[5].Push(l); break; // 0x6b
+        default: break;
+        }
+    };
+
+    SmallPtrVec<64u> buckets[7];
+    for (auto& bk : buckets) {
+        bk.Init(scratch_alloc);
+    }
+
+    if (opt) {
+        // Mode 2: 100% zero-heap-alloc fused tile frustum cull + bucket dispatch.
+        // Eliminates the 240-tile full-screen grid alloc/free, 240x GetHeapProperties vcalls,
+        // per-row/per-tile FrustumPlaneSet heap allocs, and 7 TLSF bucket vector allocs.
+        if (rect[1] < rect[3] && rect[0] < rect[2] && light_count > 0u) {
+            TileFrustumParams fp{};
+            ComputeTileFrustumParams(cam, fp);
+            SmallPtrVec<256u> row_lights;
+            row_lights.Init(scratch_alloc);
+            alignas(16) __m128 planes[8]{};
+            const std::uint64_t frustum_vtbl = ResolveVma(0x52ea1f0ULL) + 0x10ULL;
+            using LightCullFn = std::uint32_t(PS4_SYSV_ABI*)(void*, void*);
+
+            for (std::int32_t y = rect[1]; y < rect[3]; y += ith) {
+                const std::uint64_t tc0 = xray ? __rdtsc() : 0ULL;
+                float y_top = 0.0f, y_bot = 0.0f;
+                BuildRowPlanes(fp, y, y + ith, y_top, y_bot, planes);
+                FrustumPlaneSet row_frustum{frustum_vtbl, scratch_alloc, 2ULL, planes};
+                row_lights.Reset();
+                if (fp.proj_type >= 2u) {
+                    for (std::uint32_t i = 0u; i < light_count; ++i) {
+                        row_lights.Push(lights[i]);
+                    }
+                } else {
+                    for (std::uint32_t i = 0u; i < light_count; ++i) {
+                        void* l = lights[i];
+                        auto* lvt = *reinterpret_cast<void** const*>(l);
+                        if (reinterpret_cast<LightCullFn>(lvt[0])(l, &row_frustum) != 0u) {
+                            row_lights.Push(l);
+                        }
+                    }
+                }
+                if (xray) cyc_cull += (__rdtsc() - tc0);
+                if (row_lights.Empty()) {
+                    continue;
+                }
+
+                for (std::int32_t x = rect[0]; x < rect[2]; x += itw) {
+                    const std::uint64_t tt0 = xray ? __rdtsc() : 0ULL;
+                    BuildTilePlanes(fp, x, x + itw, y_top, y_bot, planes);
+                    FrustumPlaneSet tile_frustum{frustum_vtbl, scratch_alloc, 8ULL, planes};
+                    for (auto& bk : buckets) bk.Reset();
+                    bool any_light = false;
+                    for (void** cur = row_lights.vec.begin; cur != row_lights.vec.end; ++cur) {
+                        void* l = *cur;
+                        bool hit = (fp.proj_type >= 2u);
+                        if (!hit) {
+                            auto* lvt = *reinterpret_cast<void** const*>(l);
+                            hit = (reinterpret_cast<LightCullFn>(lvt[0])(l, &tile_frustum) != 0u);
+                        }
+                        if (hit) {
+                            any_light = true;
+                            classify_light(l, buckets);
+                        }
+                    }
+                    if (xray) cyc_cull += (__rdtsc() - tt0);
+                    if (any_light) {
+                        dispatch_tile_buckets(x, y, buckets);
+                    }
+                }
+            }
+            row_lights.Destroy();
+        }
+    } else {
+        // Mode 1: exact 1:1 PS4 path via TileLightGrid (0x0ea4290 -> 0x0ea4410 -> 0x0ea4360).
+        alignas(16) TileLightGrid grid{};
+        GameEngine_TileLightGrid_Ctor(reinterpret_cast<u8*>(&grid), scratch_alloc);
+        const std::uint64_t tc0 = xray ? __rdtsc() : 0ULL;
+        GameEngine_TileLightGrid_BuildFrustumTiles(reinterpret_cast<u8*>(&grid), lights,
+                                                   light_count, cam, tile_size, rect);
+        if (xray) cyc_cull += (__rdtsc() - tc0);
+        if (rect[1] < rect[3]) {
+            std::int32_t ty = rect[1] / ith;
+            for (std::int32_t y = rect[1]; y < rect[3]; y += ith, ++ty) {
+                if (rect[0] >= rect[2]) continue;
+                std::int32_t tx = rect[0] / itw;
+                for (std::int32_t x = rect[0]; x < rect[2]; x += itw, ++tx) {
+                    const DlPtrVec& tv = grid.tiles[ty * static_cast<std::int32_t>(grid.cols) + tx];
+                    if (tv.begin == tv.end) continue;
+                    for (auto& bk : buckets) bk.Reset();
+                    for (void** cur = tv.begin; cur != tv.end; ++cur) {
+                        classify_light(*cur, buckets);
+                    }
+                    dispatch_tile_buckets(x, y, buckets);
+                }
+            }
+        }
+        GameEngine_TileLightGrid_Dtor(reinterpret_cast<u8*>(&grid));
+    }
+
+    for (auto& bk : buckets) {
+        bk.Destroy();
+    }
+
+    if (xray) [[unlikely]] {
+        if (cyc_cull)   RecordCmd294SampleRaw((0x05ULL << 56u) | 0x0ea4410ULL, cyc_cull, 1ULL);
+        if (cyc_draw_a) RecordCmd294SampleRaw((0x05ULL << 56u) | 0x22bc720ULL, cyc_draw_a, 1ULL);
+        if (cyc_draw_b) RecordCmd294SampleRaw((0x05ULL << 56u) | 0x22bd110ULL, cyc_draw_b, 1ULL);
+        if (cyc_draw_c) RecordCmd294SampleRaw((0x05ULL << 56u) | 0x22bdb00ULL, cyc_draw_c, 1ULL);
+        if (cyc_draw_d) RecordCmd294SampleRaw((0x05ULL << 56u) | 0x22be4f0ULL, cyc_draw_d, 1ULL);
+    }
+
+    // Restore scissors, rasterizer stack, and depth-stencil stack (L1013..L1058).
+    {
+        std::uint32_t& sc_cnt = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x18c);
+        if (sc_cnt <= saved_sc_cnt) sc_cnt = saved_sc_cnt;
+        if (saved_sc_bytes > 0u) {
+            std::memcpy(cmd_ctx + 0x190, saved_scissors,
+                        std::min<std::size_t>(saved_sc_bytes, sizeof(saved_scissors)));
+        }
+        u8* gnm_ctx = *reinterpret_cast<u8**>(cmd_ctx + 0x08);
+        fn_mark_sc(gnm_ctx + 0xb528, saved_sc_cnt);
+        *reinterpret_cast<std::uint32_t*>(gnm_ctx + 0xbbfc) = saved_sc_cnt;
+        if (saved_sc_cnt != 0u) {
+            std::memcpy(gnm_ctx + 0xbaf8, saved_scissors,
+                        std::min<std::size_t>(saved_sc_bytes, sizeof(saved_scissors)));
+        }
+    }
+    {
+        u8* cc = *reinterpret_cast<u8**>(pass_ctx + 0x430);
+        const u8 rs_idx = static_cast<u8>(cc[0x2090] - 1u);
+        cc[0x2090] = rs_idx;
+        void* rs = *reinterpret_cast<void**>(cc + static_cast<std::size_t>(rs_idx) * 8u + 0x1ed0);
+        *reinterpret_cast<void**>(cc + 0x258) = rs;
+        u8* gnm_ctx = *reinterpret_cast<u8**>(cc + 0x08);
+        *reinterpret_cast<void**>(gnm_ctx + 0xb970) = rs;
+    }
+    {
+        u8* cc = *reinterpret_cast<u8**>(pass_ctx + 0x430);
+        const u8 ds_idx = static_cast<u8>(cc[0x2091] - 1u);
+        cc[0x2091] = ds_idx;
+        const std::size_t off = static_cast<std::size_t>(ds_idx) * 16u;
+        void* ds = *reinterpret_cast<void**>(cc + off + 0x1f10);
+        const u8 sr = cc[off + 0x1f18];
+        *reinterpret_cast<void**>(cc + 0x210) = ds;
+        cc[0x218] = sr;
+        u8* gnm_ctx = *reinterpret_cast<u8**>(cc + 0x08);
+        *reinterpret_cast<void**>(gnm_ctx + 0xbc08) = ds;
+        gnm_ctx[0xbcb4] = sr;
+    }
+}
+
+// ============================================================================
+// Batch 7 — EnvProbeMap (`0x0e2e460`), ModelDraw Env/Lighting (`0x2253970`),
+//           SFX Draw Context Init (`0x0f16a90`) & Dispatch (`0x0f1cc90`)
+// ============================================================================
+
+// [24] 0x0e2e460 (548 B) — EnvProbeMap_Lookup (zero-ldiv Dinkumware u64 hash lookup)
+void* PS4_SYSV_ABI GameEngine_EnvProbeMap_Lookup(u8* map_obj, const std::uint64_t* key_ptr) noexcept {
+    return EnvProbeMapLookupImpl(map_obj, *key_ptr);
+}
+
+// [25] 0x2253970 (4,131 B) — ModelDraw_UpdateEnvAndLightingCBs
+void PS4_SYSV_ABI GameEngine_ModelDraw_UpdateEnvAndLightingCBs(std::uint32_t inst_idx, u8* draw_obj,
+                                                               u8* render_ctx, u8* pass_state,
+                                                               u8* item, u8* param,
+                                                               std::uint32_t arg6,
+                                                               u8* out_inst_row,
+                                                               u8* out_bone_dst) noexcept {
+    const bool opt = NativeOptActive();
+    const bool xray =
+        Cmd294XRayEnabled() &&
+        (((inst_idx ^ g_cmd294_seed.load(std::memory_order_relaxed)) & 7u) == 0u);
+    std::uint64_t cyc_upd = 0ULL;
+    const std::uint64_t t_start = xray ? __rdtsc() : 0ULL;
+
+    u8* cmd_ctx = *reinterpret_cast<u8**>(render_ctx + 0x440);
+    u8* light_mgr = *GuestPtr<u8*>(0x5540dd8ULL);
+    u8* env_mgr = *reinterpret_cast<u8**>(light_mgr + 0x6070);
+    u8* item_env = *reinterpret_cast<u8**>(item + 0xe0);
+
+    using UpdateSubresFn = void(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, std::uint32_t,
+                                               const void*, std::uint32_t, std::uint32_t);
+    const auto fn_update = ResolveFn<UpdateSubresFn>(0x2168a20ULL);
+    auto timed_update = [&](void* gnm_ctx, void* cb_res, const void* src) noexcept {
+        const std::uint64_t tu0 = xray ? __rdtsc() : 0ULL;
+        fn_update(gnm_ctx, static_cast<u8*>(gnm_ctx) + 0xb730, cb_res, 0u, 0u, src, 0u, 0u);
+        if (xray) cyc_upd += (__rdtsc() - tu0);
+    };
+
+    const std::uint32_t param_mode = *reinterpret_cast<const std::uint32_t*>(param);
+    if (param_mode <= 6u && ((0x71u >> param_mode) & 1u) != 0u) {
+        alignas(16) __m128 sh[3];
+        __m128 vec50 = _mm_set1_ps(1.0f);
+        float val40 = 1.0f;
+
+        u8* d30 = *reinterpret_cast<u8**>(draw_obj + 0x30);
+        if (env_mgr[0x1330] != 0u) {
+            sh[0] = _mm_load_ps(reinterpret_cast<const float*>(env_mgr + 0x170));
+            sh[1] = _mm_load_ps(reinterpret_cast<const float*>(env_mgr + 0x180));
+            sh[2] = _mm_load_ps(reinterpret_cast<const float*>(env_mgr + 0x190));
+        } else {
+            u8* bank_host = *reinterpret_cast<u8**>(light_mgr + 0x5880);
+            const auto* k_a = reinterpret_cast<const std::uint32_t*>(item_env + 0x108);
+            const auto* k_b = reinterpret_cast<const std::uint32_t*>(item_env + 0x110);
+            const float blend_t = *reinterpret_cast<const float*>(item_env + 0x118);
+
+            u8* cached_a = nullptr;
+            u8* cached_b = nullptr;
+            if (d30 != nullptr && d30[0x170] != 0u) {
+                sh[0] = _mm_loadu_ps(reinterpret_cast<const float*>(d30 + 0x130));
+                sh[1] = _mm_loadu_ps(reinterpret_cast<const float*>(d30 + 0x140));
+                sh[2] = _mm_loadu_ps(reinterpret_cast<const float*>(d30 + 0x150));
+                vec50 = _mm_set1_ps(*reinterpret_cast<const float*>(d30 + 0x16c));
+            } else {
+                cached_a = static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_a));
+                cached_b = static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_b));
+                const __m128 vt = _mm_set1_ps(blend_t);
+                const __m128 a0 = _mm_load_ps(reinterpret_cast<const float*>(cached_a + 0x250));
+                const __m128 a1 = _mm_load_ps(reinterpret_cast<const float*>(cached_a + 0x260));
+                const __m128 a2 = _mm_load_ps(reinterpret_cast<const float*>(cached_a + 0x270));
+                const __m128 b0 = _mm_load_ps(reinterpret_cast<const float*>(cached_b + 0x250));
+                const __m128 b1 = _mm_load_ps(reinterpret_cast<const float*>(cached_b + 0x260));
+                const __m128 b2 = _mm_load_ps(reinterpret_cast<const float*>(cached_b + 0x270));
+                sh[0] = _mm_add_ps(a0, _mm_mul_ps(vt, _mm_sub_ps(b0, a0)));
+                sh[1] = _mm_add_ps(a1, _mm_mul_ps(vt, _mm_sub_ps(b1, a1)));
+                sh[2] = _mm_add_ps(a2, _mm_mul_ps(vt, _mm_sub_ps(b2, a2)));
+            }
+
+            // Mode 2 reuses cached_a/cached_b instead of re-hashing both nested maps a second time.
+            constexpr float kEps = 1.1920928955078125e-7f; // 0x4929ab4
+            if (blend_t <= kEps) {
+                u8* p = (opt && cached_a) ? cached_a
+                                          : static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_a));
+                val40 = *reinterpret_cast<const float*>(p + 0x280);
+            } else if (blend_t >= 1.0f) {
+                u8* p = (opt && cached_b) ? cached_b
+                                          : static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_b));
+                val40 = *reinterpret_cast<const float*>(p + 0x280);
+            } else {
+                u8* pa = (opt && cached_a) ? cached_a
+                                           : static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_a));
+                u8* pb = (opt && cached_b) ? cached_b
+                                           : static_cast<u8*>(NestedBankLookupImpl<0x318u, 0x670u>(bank_host, k_b));
+                const float fa = *reinterpret_cast<const float*>(pa + 0x280);
+                const float fb = *reinterpret_cast<const float*>(pb + 0x280);
+                val40 = fa + blend_t * (fb - fa);
+            }
+        }
+
+        // Check if any material on param+0x178 needs forward local light CB (L179..L472).
+        bool needs_fwd_lights = false;
+        u8* mat_owner = *reinterpret_cast<u8**>(param + 0x178);
+        if (mat_owner != nullptr) {
+            const std::size_t mat_cnt =
+                static_cast<std::size_t>(*reinterpret_cast<const u8* const*>(mat_owner + 0x228) -
+                                         *reinterpret_cast<const u8* const*>(mat_owner + 0x220)) >>
+                3u;
+            u8* mat_resolver = mat_owner + 0x210;
+            using GetMatFn = u8*(PS4_SYSV_ABI*)(void*, std::uint32_t);
+            for (std::uint32_t mi = 0u; mi < static_cast<std::uint32_t>(mat_cnt); ++mi) {
+                auto* rvt = *reinterpret_cast<void** const*>(mat_resolver);
+                u8* m = reinterpret_cast<GetMatFn>(rvt[0x18 / 8])(mat_resolver, mi);
+                if (m[0x2f] != 0u) {
+                    needs_fwd_lights = true;
+                    break;
+                }
+            }
+        }
+
+        alignas(32) u8 fwd_cb[0x110]{};
+        if (needs_fwd_lights) {
+            alignas(16) struct FwdFilter {
+                std::uint64_t vtbl;
+                std::uint64_t pad08;
+                __m128 sphere;
+            } filt{};
+            filt.vtbl = ResolveVma(0x53623d0ULL) + 0x10ULL;
+            u8* cam = *reinterpret_cast<u8**>(render_ctx + 0x3f8);
+            const __m128 cam_pos = _mm_load_ps(reinterpret_cast<const float*>(cam + 0x30));
+            const __m128 xyz_mask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+            filt.sphere = _mm_or_ps(_mm_and_ps(cam_pos, xyz_mask), _mm_setr_ps(0.0f, 0.0f, 0.0f, 1000.0f));
+
+            alignas(16) u8 collector[0x50]{};
+            std::uint64_t coll_flag = 0x0000000100000001ULL;
+            void* sys_heap = *GuestPtr<void*>(0x5540688ULL);
+            using CollCtorFn = void(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, std::uint32_t, void*);
+            using CollDtorFn = void(PS4_SYSV_ABI*)(void*);
+            ResolveFn<CollCtorFn>(0x0ea5ad0ULL)(collector, sys_heap, &filt, 4u, 0xFFFFFFFFu, &coll_flag);
+
+            u8* light_list = *reinterpret_cast<u8**>(light_mgr + 0x5870);
+            auto** lb = *reinterpret_cast<u8***>(light_list + 0x18);
+            auto** le = *reinterpret_cast<u8***>(light_list + 0x20);
+            const std::uint32_t cmask = *reinterpret_cast<const std::uint32_t*>(collector + 0x08);
+            using CollVisitFn = std::uint8_t(PS4_SYSV_ABI*)(void*, u8*);
+            for (; lb != le; ++lb) {
+                u8* l = *lb;
+                if (l[0xb2] != 0u && l[0xb0] != 0u &&
+                    (*reinterpret_cast<const std::uint32_t*>(l + 0xa0) & cmask) != 0u) {
+                    auto* cvt = *reinterpret_cast<void** const*>(collector);
+                    if (reinterpret_cast<CollVisitFn>(cvt[0x20 / 8])(collector, l) == 0u) {
+                        break;
+                    }
+                }
+            }
+
+            auto** picked_b = *reinterpret_cast<void***>(collector + 0x28);
+            auto** picked_e = *reinterpret_cast<void***>(collector + 0x30);
+            const std::uint32_t picked_n = static_cast<std::uint32_t>(picked_e - picked_b);
+            *reinterpret_cast<std::uint32_t*>(fwd_cb + 0x00) = picked_n;
+
+            using PackLightFn = void(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, float);
+            const auto fn_pack = ResolveFn<PackLightFn>(0x0ea0610ULL);
+            alignas(16) u8 packed[0xc0]{};
+            u8* dst_slot = fwd_cb + 0x10;
+            for (void** cur = picked_b; cur != picked_e; ++cur, dst_slot += 0x40) {
+                fn_pack(packed, *cur, render_ctx, 1u, 1.0f);
+                std::memcpy(dst_slot + 0x00, packed + 0x20, 16u);
+                std::memcpy(dst_slot + 0x10, packed + 0x30, 16u);
+                std::memcpy(dst_slot + 0x20, packed + 0x40, 16u);
+                const float f0 = *reinterpret_cast<const float*>(packed + 0x90);
+                const float f1 = *reinterpret_cast<const float*>(packed + 0x94);
+                const __m128 fv = _mm_setr_ps(f0, f1, 0.0f, 0.0f);
+                _mm_store_ps(reinterpret_cast<float*>(dst_slot + 0x30), fv);
+            }
+
+            u8* fwd_res = *reinterpret_cast<u8**>(env_mgr + 0x2a8);
+            u8* gnm_ctx = *reinterpret_cast<u8**>(cmd_ctx + 0x08);
+            timed_update(gnm_ctx, fwd_res, fwd_cb);
+            *reinterpret_cast<u8**>(cmd_ctx + 0x9c8) = fwd_res;
+            std::uint32_t& min_c = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9d8);
+            if (min_c > 0xcu) min_c = 0xcu;
+            std::uint32_t& max_c = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9dc);
+            if (max_c < 0xdu) max_c = 0xdu;
+            *reinterpret_cast<std::uint64_t*>(gnm_ctx + 0x1978) |= 0x10000000ULL;
+            MarkGnmResourceUsage(fwd_res, 0x101000ULL);
+            *reinterpret_cast<u8**>(gnm_ctx + 0xd588) = fwd_res;
+
+            ResolveFn<CollDtorFn>(0x0ea5bc0ULL)(collector);
+        } else {
+            u8* fwd_res = *reinterpret_cast<u8**>(env_mgr + 0x2a8);
+            u8* gnm_ctx = *reinterpret_cast<u8**>(cmd_ctx + 0x08);
+            timed_update(gnm_ctx, fwd_res, fwd_cb);
+            *reinterpret_cast<u8**>(cmd_ctx + 0x9c8) = fwd_res;
+            std::uint32_t& min_c = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9d8);
+            if (min_c > 0xcu) min_c = 0xcu;
+            std::uint32_t& max_c = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9dc);
+            if (max_c < 0xdu) max_c = 0xdu;
+            *reinterpret_cast<std::uint64_t*>(gnm_ctx + 0x1978) |= 0x10000000ULL;
+            MarkGnmResourceUsage(fwd_res, 0x101000ULL);
+            *reinterpret_cast<u8**>(gnm_ctx + 0xd588) = fwd_res;
+        }
+
+        // Upload SH CB (rbx + inst_idx*8 + 0x6d0) & fill out_inst_row +0x90..+0xc0 (L473..L508).
+        void* sh_res = *reinterpret_cast<void**>(env_mgr + static_cast<std::size_t>(inst_idx) * 8u + 0x6d0);
+        timed_update(*reinterpret_cast<void**>(cmd_ctx + 0x08), sh_res, sh);
+        if (out_inst_row != nullptr) {
+            _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x90), sh[0]);
+            _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0xa0), sh[1]);
+            _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0xb0), sh[2]);
+            const __m128 ones = _mm_set1_ps(1.0f);
+            const __m128 neg_ones = _mm_set1_ps(-1.0f);
+            const __m128 c0 = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(val40), _mm_add_ps(vec50, neg_ones)), ones);
+            _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0xc0), c0);
+        }
+    }
+
+    // Material override flag on draw_obj + 0x30 (L511..L538).
+    if (u8* d30 = *reinterpret_cast<u8**>(draw_obj + 0x30)) {
+        if (d30[0xd1] != 0u) {
+            u8* p178 = *reinterpret_cast<u8**>(param + 0x178);
+            if (p178[0x256] != 0u || p178[0x24c] != 0u) {
+                draw_obj[0x48] = 1u;
+            }
+            *reinterpret_cast<void**>(draw_obj + 0x40) = nullptr;
+        } else {
+            pass_state[0xf4] = 1u;
+            draw_obj[0x48] = 0u;
+            *reinterpret_cast<void**>(draw_obj + 0x40) = d30 + 0x98;
+        }
+    }
+
+    // Build 0x290-byte per-instance object CB (L539..L801).
+    alignas(32) u8 obj_cb[0x290];
+    std::memset(obj_cb + 0x260, 0, 0x30u);
+    std::memcpy(obj_cb + 0x00, item + 0x80, 0x60u);
+    std::memcpy(obj_cb + 0x60, item_env + 0x50, 0x10u);
+    std::memcpy(obj_cb + 0x70, render_ctx + 0x1a90, 0x10u);
+
+    if (u8* p180 = *reinterpret_cast<u8**>(param + 0x180)) {
+        if (p180[0x3b0] != 0u) {
+            std::memcpy(obj_cb + 0x80, p180 + 0x1f0, 0x1c0u);
+        }
+        if (p180[0x3c0] != 0u) {
+            u8* sub3b8 = *reinterpret_cast<u8**>(p180 + 0x3b8);
+            if (sub3b8 != nullptr) {
+                alignas(32) u8 tmp48[0x30]{};
+                using FillSubFn = void(PS4_SYSV_ABI*)(void*, void*, void*);
+                auto* svt = *reinterpret_cast<void** const*>(sub3b8);
+                reinterpret_cast<FillSubFn>(svt[0x08 / 8])(tmp48, sub3b8,
+                                                           *reinterpret_cast<void**>(render_ctx + 0x3f8));
+                std::memcpy(obj_cb + 0x260, tmp48, 0x30u);
+                using GetPtrFn = void*(PS4_SYSV_ABI*)(void*);
+                p180 = *reinterpret_cast<u8**>(param + 0x180);
+                sub3b8 = *reinterpret_cast<u8**>(p180 + 0x3b8);
+                void* p_val = sub3b8 ? reinterpret_cast<GetPtrFn>((*reinterpret_cast<void** const*>(sub3b8))[0])(sub3b8) : nullptr;
+                *reinterpret_cast<void**>(pass_state + 0x1a8) = p_val;
+            } else {
+                std::memset(obj_cb + 0x260, 0, 0x30u);
+                *reinterpret_cast<void**>(pass_state + 0x1a8) = nullptr;
+            }
+            pass_state[0xf5] = 1u;
+        }
+    }
+
+    *reinterpret_cast<std::uint32_t*>(obj_cb + 0x240) = arg6;
+
+    __m128 vec430 = _mm_setzero_ps();
+    if ((item_env[0xa4] & 2u) != 0u) {
+        alignas(16) __m128 inv_t[4];
+        InvertMatrix4x4Transpose(reinterpret_cast<const float*>(render_ctx + 0x90), inv_t);
+        const __m128 v = _mm_loadu_ps(reinterpret_cast<const float*>(item_env + 0xf0));
+        const __m128 vx = _mm_shuffle_ps(v, v, 0x00);
+        const __m128 vy = _mm_shuffle_ps(v, v, 0x55);
+        const __m128 vz = _mm_shuffle_ps(v, v, 0xaa);
+        const __m128 vw = _mm_shuffle_ps(v, v, 0xff);
+        vec430 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, inv_t[0]), _mm_mul_ps(vy, inv_t[1])),
+                            _mm_add_ps(_mm_mul_ps(vz, inv_t[2]), _mm_mul_ps(vw, inv_t[3])));
+    }
+    _mm_store_ps(reinterpret_cast<float*>(obj_cb + 0x250), vec430);
+
+    void* obj_res = *reinterpret_cast<void**>(env_mgr + static_cast<std::size_t>(inst_idx) * 8u + 0xad0);
+    timed_update(*reinterpret_cast<void**>(cmd_ctx + 0x08), obj_res, obj_cb);
+
+    // Fill out_inst_row (+0x00..+0x8f) & copy bone palette to out_bone_dst (L802..L910).
+    if (out_inst_row != nullptr) {
+        u8* skin = *reinterpret_cast<u8**>(item + 0x08);
+        const float* skin_mat = nullptr;
+        if (skin != nullptr) {
+            u8* owner = *reinterpret_cast<u8**>(skin + 0xb0);
+            if (owner[0x200] != 0u) {
+                const std::int64_t slot = *reinterpret_cast<const std::int32_t*>(skin + 0x98);
+                skin_mat = *reinterpret_cast<const float* const*>(skin + slot * 8 + 0x20);
+            }
+        }
+        if (skin_mat != nullptr) {
+            std::memcpy(out_inst_row + 0x00, skin_mat, 0x30u);
+            if (out_bone_dst != nullptr) {
+                *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x50) =
+                    inst_idx * (*reinterpret_cast<const std::uint32_t*>(skin + 0xa0));
+            } else {
+                *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x50) = 0u;
+            }
+        } else {
+            _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x00), _mm_setr_ps(1.0f, 0.0f, 0.0f, 0.0f));
+            _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x10), _mm_setr_ps(0.0f, 1.0f, 0.0f, 0.0f));
+            _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x20), _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f));
+            *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x50) = inst_idx;
+        }
+        _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x40), vec430);
+        if (u8* d30 = *reinterpret_cast<u8**>(draw_obj + 0x30)) {
+            if (d30[0xd1] != 0u || d30[0xd0] != 0u) {
+                _mm_storeu_ps(reinterpret_cast<float*>(out_inst_row + 0x30),
+                              _mm_setr_ps(1.0f, 1.0f, 0.0f, 0.0f));
+            } else {
+                std::memcpy(out_inst_row + 0x30, d30 + 0xc0, 0x10u);
+            }
+        }
+        std::memcpy(out_inst_row + 0x70, item_env + 0xe0, 0x10u);
+        std::memcpy(out_inst_row + 0x80, item_env + 0x14c, 0x10u);
+
+        const std::uint32_t st1c = *reinterpret_cast<const std::uint32_t*>(pass_state + 0x1c);
+        if ((st1c - 0x0fu) <= 1u) {
+            if (light_mgr[0x5940] != 0u) {
+                const std::uint64_t k = *reinterpret_cast<const std::uint64_t*>(item_env + 0x100);
+                const std::uint32_t lo = static_cast<std::uint32_t>(k);
+                const std::uint32_t hi = static_cast<std::uint32_t>(k >> 32u);
+                u8* tbl = *reinterpret_cast<u8**>(light_mgr + static_cast<std::size_t>(lo) * 8u + 0x58a0);
+                *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x60) =
+                    *reinterpret_cast<const std::uint32_t*>(tbl + static_cast<std::size_t>(hi) * 48u + 0x04);
+            } else {
+                u8* host = *reinterpret_cast<u8**>(light_mgr + 0x5880);
+                u8* probe_map = *reinterpret_cast<u8**>(host + 0x978);
+                const std::uint64_t pkey = *reinterpret_cast<const std::uint64_t*>(item_env + 0x108);
+                u8* probe = static_cast<u8*>(EnvProbeMapLookupImpl(probe_map, pkey));
+                *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x60) =
+                    *reinterpret_cast<const std::uint32_t*>(probe + 0x08);
+            }
+        } else {
+            *reinterpret_cast<std::uint32_t*>(out_inst_row + 0x60) = 0u;
+        }
+    }
+
+    if (out_bone_dst != nullptr) {
+        u8* skin = *reinterpret_cast<u8**>(item + 0x08);
+        u8* owner = *reinterpret_cast<u8**>(skin + 0xb0);
+        const void* src = nullptr;
+        if (owner[0x200] != 0u) {
+            const std::int64_t slot = *reinterpret_cast<const std::int32_t*>(skin + 0x98);
+            src = *reinterpret_cast<const void* const*>(skin + slot * 8 + 0x20);
+        }
+        const std::size_t nbytes =
+            static_cast<std::size_t>(*reinterpret_cast<const std::uint32_t*>(skin + 0xa0)) * 48u;
+        if (nbytes > 0u && src != nullptr) {
+            std::memcpy(out_bone_dst, src, nbytes);
+        }
+    }
+
+    if (xray) [[unlikely]] {
+        const std::uint64_t tot = __rdtsc() - t_start;
+        if (cyc_upd > 0ULL) RecordCmd294Sample((0x05ULL << 56u) | 0x2253002ULL, cyc_upd);
+        if (tot > cyc_upd) RecordCmd294Sample((0x05ULL << 56u) | 0x2253001ULL, tot - cyc_upd);
+    }
+}
+
+// [26] 0x0f16a90 (950 B) — SfxDrawCtx_Init
+void PS4_SYSV_ABI GameEngine_SfxDrawCtx_Init(u8* self, void* cmd_ctx, void* gnm_ctx,
+                                             void* ctx_slot, void* r13_e8,
+                                             void* sfx_renderer) noexcept {
+    using BaseCtorFn = void(PS4_SYSV_ABI*)(void*, void*, void*);
+    ResolveFn<BaseCtorFn>(0x2b7f6e0ULL)(self, gnm_ctx, ctx_slot);
+
+    *reinterpret_cast<std::uint64_t*>(self + 0x00) = ResolveVma(0x52eb790ULL) + 0x10ULL;
+    *reinterpret_cast<void**>(self + 0xf8) = cmd_ctx;
+    *reinterpret_cast<std::uint32_t*>(self + 0x8a0) = 0u;
+    self[0x8f8] = 0u;
+    std::memset(self + 0x100, 0, 0x28u);
+    *reinterpret_cast<std::uint64_t*>(self + 0x8fc) = 0x461c40003f800000ULL;
+    _mm_storeu_ps(reinterpret_cast<float*>(self + 0x910), _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f));
+    *reinterpret_cast<std::uint32_t*>(self + 0x930) = 0u;
+    *reinterpret_cast<std::uint32_t*>(self + 0x934) = 0xFFFFFFFFu;
+    *reinterpret_cast<std::uint32_t*>(self + 0x938) = 0u;
+    *reinterpret_cast<std::uint32_t*>(self + 0x93c) = 0xFFFFFFFFu;
+    *reinterpret_cast<std::uint32_t*>(self + 0x940) = 0u;
+    *reinterpret_cast<std::uint32_t*>(self + 0x944) = 0xFFFFFFFFu;
+    self[0x948] = 0u;
+    *reinterpret_cast<std::uint32_t*>(self + 0x968) = 1u;
+    *reinterpret_cast<std::uint32_t*>(self + 0x96c) = 1u;
+    *reinterpret_cast<void**>(self + 0x970) = sfx_renderer;
+    std::memset(self + 0x978, 0, 0x20u);
+    *reinterpret_cast<std::uint32_t*>(self + 0x9a0) = 8u;
+    *reinterpret_cast<std::uint64_t*>(self + 0x9a8) = 0ULL;
+    *reinterpret_cast<std::uint32_t*>(self + 0x9b0) = 0xFFFFFFFFu;
+    *reinterpret_cast<void**>(self + 0x128) = r13_e8;
+
+    if (sfx_renderer != nullptr) {
+        // Single non-overlapping zero of [0x130 .. 0x8f8) (eliminates PS4's 3x overlapping zeroes).
+        std::memset(self + 0x130, 0, 0x7c8u);
+        const __m128 ones = _mm_set1_ps(1.0f);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x4f0), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x500), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x510), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x520), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x5c0), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x5e0), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x5f0), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x600), ones);
+        _mm_storeu_ps(reinterpret_cast<float*>(self + 0x620), ones);
+        *reinterpret_cast<std::uint64_t*>(self + 0x950) = ~0ULL;
+        *reinterpret_cast<std::uint64_t*>(self + 0x958) = ~0ULL;
+        *reinterpret_cast<std::uint64_t*>(self + 0x960) = ~0ULL;
+        *reinterpret_cast<std::uint64_t*>(self + 0x998) = 0ULL;
+        self[0x9a4] = 0u;
+        self[0x9a5] = 0u;
+        self[0x9b4] = 0u;
+        self[0x9b5] = 0u;
+        *reinterpret_cast<std::uint32_t*>(self + 0x434) = 0x38d1b717u;
+        *reinterpret_cast<std::uint32_t*>(self + 0x438) = 0x7f7fffffu;
+        *reinterpret_cast<std::uint32_t*>(self + 0x43c) = 0x38d1b717u;
+        *reinterpret_cast<std::uint32_t*>(self + 0x2b4) = 0x38d1b717u;
+        *reinterpret_cast<std::uint32_t*>(self + 0x2b8) = 0x7f7fffffu;
+        *reinterpret_cast<std::uint32_t*>(self + 0x2bc) = 0x38d1b717u;
+    } else {
+        std::memset(self + 0x950, 0, 0x18u);
+    }
+}
+
+// [27] 0x0f1cc90 (959 B) — SfxDraw_Dispatch
+void PS4_SYSV_ABI GameEngine_SfxDraw_Dispatch(u8* pass_ctx, u8* sfx_renderer, u8* pkt) noexcept {
+    if (*reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x114) == 0x36u) {
+        return;
+    }
+    u8* sfx_mgr = *reinterpret_cast<u8**>(pkt + 0x10);
+    if (sfx_mgr == nullptr) {
+        return;
+    }
+
+    using GetCtxTypeFn = std::uint32_t(PS4_SYSV_ABI*)(void*);
+    const std::uint32_t ctx_type =
+        ResolveFn<GetCtxTypeFn>(0x216a7c0ULL)(*reinterpret_cast<void**>(pass_ctx + 0x438));
+    u8* cmd_ctx = *reinterpret_cast<u8**>(pass_ctx + 0x430);
+
+    std::int32_t worker_idx = 0;
+    std::uint8_t is_imm = 0u;
+    void* ctx_slot = nullptr;
+    if (ctx_type != 0u) {
+        worker_idx = *reinterpret_cast<const std::int32_t*>(cmd_ctx + 0x2098);
+        std::int64_t clamped = 0;
+        if (worker_idx >= 0) {
+            const std::int32_t max_w = *reinterpret_cast<const std::int32_t*>(sfx_mgr + 0xe0);
+            clamped = (max_w > worker_idx) ? worker_idx : max_w;
+        }
+        auto** slots = *reinterpret_cast<void***>(sfx_mgr + 0xd8);
+        ctx_slot = slots[clamped];
+        is_imm = 0u;
+    } else {
+        ctx_slot = *reinterpret_cast<void**>(sfx_mgr + 0xd0);
+        worker_idx = 0;
+        is_imm = 1u;
+    }
+
+    u8* cam = *reinterpret_cast<u8**>(pass_ctx + 0x3f8);
+    alignas(16) u8 cam_mat[0x40];
+    std::memcpy(cam_mat, cam, 0x40u);
+
+    alignas(16) u8 sfx_ctx[0xa00];
+    GameEngine_SfxDrawCtx_Init(sfx_ctx, cmd_ctx, *reinterpret_cast<void**>(cmd_ctx + 0x08),
+                               ctx_slot, *reinterpret_cast<void**>(sfx_mgr + 0xe8), sfx_renderer);
+
+    *reinterpret_cast<void**>(sfx_ctx + 0x9a8) = sfx_mgr;
+    sfx_ctx[0x9a5] = (*reinterpret_cast<const std::uint32_t*>(pkt + 0x50) == 2u) ? 1u : 0u;
+    *reinterpret_cast<std::uint64_t*>(sfx_ctx + 0x968) = *reinterpret_cast<const std::uint64_t*>(pkt + 0x40);
+    *reinterpret_cast<void**>(sfx_ctx + 0x998) = *reinterpret_cast<void**>(pass_ctx + 0x3f8);
+    sfx_ctx[0x9b5] = sfx_mgr[0x5cc];
+    *reinterpret_cast<std::uint64_t*>(sfx_ctx + 0x100) = *reinterpret_cast<const std::uint64_t*>(sfx_mgr + 0xf0);
+    *reinterpret_cast<std::uint64_t*>(sfx_ctx + 0x108) = *reinterpret_cast<const std::uint64_t*>(sfx_mgr + 0xf8);
+    *reinterpret_cast<std::uint64_t*>(sfx_ctx + 0x110) = *reinterpret_cast<const std::uint64_t*>(sfx_mgr + 0x100);
+    *reinterpret_cast<std::uint64_t*>(sfx_ctx + 0x120) = *reinterpret_cast<const std::uint64_t*>(sfx_mgr + 0x110);
+    *reinterpret_cast<std::uint64_t*>(sfx_ctx + 0x118) = *reinterpret_cast<const std::uint64_t*>(sfx_mgr + 0x108);
+
+    using SetPassFn = void(PS4_SYSV_ABI*)(void*, std::uint32_t, std::uint32_t);
+    using SetMatsFn = void(PS4_SYSV_ABI*)(void*, const void*, const void*, const void*);
+    using SetProjFn = void(PS4_SYSV_ABI*)(void*, const void*);
+    ResolveFn<SetPassFn>(0x0f16e80ULL)(sfx_ctx, *reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x118),
+                                       *reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x114));
+    ResolveFn<SetMatsFn>(0x0f16ee0ULL)(sfx_ctx, cam_mat, pass_ctx + 0x10, pass_ctx + 0x50);
+    ResolveFn<SetProjFn>(0x0f17070ULL)(sfx_ctx, pass_ctx + 0x90);
+
+    cam = *reinterpret_cast<u8**>(pass_ctx + 0x3f8);
+    *reinterpret_cast<float*>(sfx_ctx + 0x8fc) = *reinterpret_cast<const float*>(cam + 0x54);
+    *reinterpret_cast<float*>(sfx_ctx + 0x900) = *reinterpret_cast<const float*>(cam + 0x58);
+    std::memcpy(sfx_ctx + 0x910, cam + 0x30, 0x10u);
+
+    using GetInfoFn = u8*(PS4_SYSV_ABI*)(void*);
+    {
+        auto* rvt = *reinterpret_cast<void** const*>(sfx_renderer);
+        u8* info = reinterpret_cast<GetInfoFn>(rvt[0x50 / 8])(sfx_renderer);
+        const float x = *reinterpret_cast<const float*>(info + 0x2c);
+        const float y = *reinterpret_cast<const float*>(info + 0x3c);
+        const float z = *reinterpret_cast<const float*>(info + 0x4c);
+        _mm_storeu_ps(reinterpret_cast<float*>(sfx_ctx + 0x920), _mm_setr_ps(x, y, z, 0.0f));
+    }
+
+    if (u8* p20 = *reinterpret_cast<u8**>(pkt + 0x20)) {
+        if (void* p48 = *reinterpret_cast<void**>(p20 + 0x48)) {
+            *reinterpret_cast<void**>(sfx_ctx + 0x980) = p48;
+            *reinterpret_cast<void**>(sfx_ctx + 0x8d0) = p48;
+        }
+    }
+    u8* p28 = *reinterpret_cast<u8**>(pkt + 0x28);
+    if (p28 != nullptr) {
+        if (void* p48 = *reinterpret_cast<void**>(p28 + 0x48)) {
+            *reinterpret_cast<void**>(sfx_ctx + 0x978) = p48;
+        }
+    }
+    if (void* p48 = *reinterpret_cast<void**>(pkt + 0x48)) {
+        *reinterpret_cast<void**>(sfx_ctx + 0x8f0) = p48;
+    }
+    *reinterpret_cast<void**>(sfx_ctx + 0x8d8) = p28;
+    *reinterpret_cast<void**>(sfx_ctx + 0x8e0) = *reinterpret_cast<void**>(pkt + 0x30);
+    *reinterpret_cast<void**>(sfx_ctx + 0x8e8) = *reinterpret_cast<void**>(pkt + 0x38);
+
+    void* draw_item = *reinterpret_cast<void**>(pkt + 0x00);
+    const std::int32_t kind_id = *reinterpret_cast<const std::int32_t*>(pkt + 0x08);
+    {
+        auto* rvt = *reinterpret_cast<void** const*>(sfx_renderer);
+        u8* info = reinterpret_cast<GetInfoFn>(rvt[0x50 / 8])(sfx_renderer);
+        u8* p58 = *reinterpret_cast<u8**>(info + 0x58);
+        if (u8* p40 = *reinterpret_cast<u8**>(p58 + 0x40)) {
+            std::memcpy(sfx_ctx + 0x950, p40 + 0x18, 0x18u);
+            *reinterpret_cast<std::uint32_t*>(sfx_ctx + 0x9b0) =
+                *reinterpret_cast<const std::uint32_t*>(p40 + 0x30);
+        }
+    }
+
+    *reinterpret_cast<void**>(pkt + 0x58) = *reinterpret_cast<void**>(pkt + 0x10);
+    *reinterpret_cast<void**>(pkt + 0x60) = pass_ctx;
+    const std::uint32_t pkt_0c = *reinterpret_cast<const std::uint32_t*>(pkt + 0x0c);
+    *reinterpret_cast<std::uint32_t*>(pkt + 0x68) = pkt_0c;
+    *reinterpret_cast<std::int32_t*>(pkt + 0x6c) = worker_idx;
+    pkt[0x70] = is_imm;
+    *reinterpret_cast<void**>(sfx_ctx + 0x10) = pkt + 0x58;
+
+    std::uint32_t pass_kind = 0u;
+    if (kind_id == 0x1e) {
+        pass_kind = 0u;
+    } else if (kind_id == 0x1f) {
+        pass_kind = 1u;
+        *reinterpret_cast<std::uint32_t*>(sfx_ctx + 0x18) = 1u;
+        *reinterpret_cast<std::uint32_t*>(sfx_ctx + 0x1c) = pkt_0c;
+    } else if (kind_id == 0x28) {
+        pass_kind = 5u;
+        *reinterpret_cast<std::uint32_t*>(sfx_ctx + 0x18) = 5u;
+        *reinterpret_cast<std::uint32_t*>(sfx_ctx + 0x1c) = 1u;
+    } else {
+        pass_kind = 3u;
+        *reinterpret_cast<std::uint32_t*>(sfx_ctx + 0x18) = 3u;
+        *reinterpret_cast<std::uint32_t*>(sfx_ctx + 0x1c) = pkt_0c;
+    }
+
+    *reinterpret_cast<std::uint32_t*>(sfx_renderer + 0x08) = pass_kind;
+    auto* rvt = *reinterpret_cast<void** const*>(sfx_renderer);
+    void* draw_fn = rvt[0x10 / 8];
+    using SfxRenderFn = void(PS4_SYSV_ABI*)(void*, void*, void*, void*);
+    const bool xray = Cmd294XRayEnabled();
+    const std::uint64_t ts0 = xray ? __rdtsc() : 0ULL;
+    reinterpret_cast<SfxRenderFn>(draw_fn)(sfx_renderer, sfx_ctx, draw_item,
+                                           *reinterpret_cast<void**>(sfx_ctx + 0x10));
+    if (xray) [[unlikely]] {
+        const std::uint64_t ts1 = __rdtsc();
+        if (ts1 >= ts0) {
+            RecordCmd294SampleRaw(MakeCmd294Tag(0xF0ULL, draw_fn), ts1 - ts0, 1ULL);
+        }
+    }
+
+    using SfxCtxDtorFn = void(PS4_SYSV_ABI*)(void*);
+    ResolveFn<SfxCtxDtorFn>(0x0f16e70ULL)(sfx_ctx);
+}
+
+// ============================================================================
+// Batch 8 — InstancedDraw_EmitSingle (`0x225c7a0`), GXCmdQueue_PreparePassState
+//           (`0x22d1600`), and 4 Tile-Light Bucket Templates (`0x22bc720`,
+//           `0x22bd110`, `0x22bdb00`, `0x22be4f0` — 10,816 B ASM total)
+// ============================================================================
+
+// [28] 0x225c7a0 (179 B) — InstancedDraw_EmitSingle
+void PS4_SYSV_ABI GameEngine_InstancedDraw_EmitSingle(u8* render_ctx, u8* pkt) noexcept {
+    alignas(32) u8 local_pkt[0x70];
+    std::memcpy(local_pkt, pkt, 0x60u);
+    *reinterpret_cast<std::uint32_t*>(local_pkt + 0x60) = 1u;
+    *reinterpret_cast<std::uint32_t*>(local_pkt + 0x64) = 0u;
+    void* single_ptr = *reinterpret_cast<void**>(pkt + 0x68);
+    *reinterpret_cast<void**>(local_pkt + 0x68) = single_ptr;
+    GameEngine_InstancedDraw_SortAndEmit(render_ctx, local_pkt,
+                                         reinterpret_cast<void**>(local_pkt + 0x68));
+}
+
+// [29] 0x22d1600 (497 B) — GXCmdQueue_PreparePassState
+void PS4_SYSV_ABI GameEngine_GXCmdQueue_PreparePassState(u8* self, u8* render_ctx, u8* state_cache,
+                                                         std::uint32_t sort_key,
+                                                         std::uint8_t skip_flag) noexcept {
+    if (skip_flag != 0u) {
+        return;
+    }
+    const std::uint32_t key_hi = sort_key & 0xFFFF0000u;
+    if (*reinterpret_cast<const std::uint32_t*>(state_cache) == key_hi) {
+        return;
+    }
+
+    // Dinkumware RB-tree floor lookup: find entry with largest key <= key_hi (0x22d164d..0x22d16eb).
+    u8* map_owner = *reinterpret_cast<u8**>(self + 0x20);
+    const u8* const head = *reinterpret_cast<const u8* const*>(map_owner + 0x138);
+    const u8* lb = head;
+    const u8* node = *reinterpret_cast<const u8* const*>(head + 0x08);
+    while (node[0x19] == 0u) {
+        if (*reinterpret_cast<const std::uint32_t*>(node + 0x20) < key_hi) {
+            node = *reinterpret_cast<const u8* const*>(node + 0x10);
+        } else {
+            lb = node;
+            node = *reinterpret_cast<const u8* const*>(node + 0x00);
+        }
+    }
+
+    const u8* chosen = lb;
+    if (lb == head || *reinterpret_cast<const std::uint32_t*>(lb + 0x20) != key_hi) {
+        // Step back one in-order predecessor; return if already at begin() (`head->left`).
+        if (lb == *reinterpret_cast<const u8* const*>(head + 0x00)) {
+            return;
+        }
+        if (lb[0x19] != 0u) {
+            chosen = *reinterpret_cast<const u8* const*>(lb + 0x10); // head->right = rightmost
+        } else {
+            const u8* left = *reinterpret_cast<const u8* const*>(lb + 0x00);
+            if (left[0x19] == 0u) {
+                const u8* cur = left;
+                const u8* r = *reinterpret_cast<const u8* const*>(cur + 0x10);
+                while (r[0x19] == 0u) {
+                    cur = r;
+                    r = *reinterpret_cast<const u8* const*>(cur + 0x10);
+                }
+                chosen = cur;
+            } else {
+                const u8* cur = lb;
+                const u8* par = *reinterpret_cast<const u8* const*>(cur + 0x08);
+                while (par[0x19] == 0u && cur == *reinterpret_cast<const u8* const*>(par + 0x00)) {
+                    cur = par;
+                    par = *reinterpret_cast<const u8* const*>(cur + 0x08);
+                }
+                if (cur[0x19] == 0u) {
+                    chosen = par;
+                } else {
+                    chosen = cur;
+                }
+            }
+        }
+    }
+
+    void* pass_obj = *reinterpret_cast<void* const*>(chosen + 0x28);
+    if (pass_obj == nullptr) {
+        return;
+    }
+
+    if (*reinterpret_cast<void**>(state_cache + 0x10) != pass_obj) {
+        const bool xray =
+            Cmd294XRayEnabled() &&
+            ((((key_hi >> 16u) ^ g_cmd294_seed.load(std::memory_order_relaxed)) & 7u) == 0u);
+        u8* cmd_ctx = *reinterpret_cast<u8**>(render_ctx + 0x430);
+        if (cmd_ctx[0x2093] != 0u) {
+            const std::uint64_t tr0 = xray ? __rdtsc() : 0ULL;
+            u8* gnm = *reinterpret_cast<u8**>(render_ctx + 0x438);
+            alignas(32) u8 zeros[0x48]{};
+            using DecompFn = void(PS4_SYSV_ABI*)(void*, void*, const void*);
+            using Flush2Fn = void(PS4_SYSV_ABI*)(void*, void*);
+            using Reset1Fn = void(PS4_SYSV_ABI*)(void*);
+            ResolveFn<DecompFn>(0x26d3070ULL)(gnm + 0xb558, gnm, zeros);
+            ResolveFn<Flush2Fn>(0x26b9850ULL)(gnm + 0xb478, gnm + 0x10);
+            ResolveFn<Flush2Fn>(0x26cd190ULL)(gnm + 0x50, gnm);
+            ResolveFn<Reset1Fn>(0x26af700ULL)(gnm + 0x10);
+            ResolveFn<Reset1Fn>(0x26bba10ULL)(gnm + 0xb518);
+            ResolveFn<Reset1Fn>(0x26d3300ULL)(gnm + 0xb528);
+            ResolveFn<Reset1Fn>(0x26d2d20ULL)(gnm + 0xb558);
+            std::memset(gnm + 0xb730, 0, 0x23a8u);
+            if (xray) [[unlikely]] {
+                const std::uint64_t tr1 = __rdtsc();
+                if (tr1 >= tr0) RecordCmd294Sample((0x05ULL << 56u) | 0x22d1001ULL, tr1 - tr0);
+            }
+        }
+        const std::uint64_t ta0 = xray ? __rdtsc() : 0ULL;
+        using ApplyPassFn = void(PS4_SYSV_ABI*)(void*, void*);
+        auto* rvt = *reinterpret_cast<void** const*>(render_ctx);
+        void* apply_fn = rvt[0x10 / 8];
+        reinterpret_cast<ApplyPassFn>(apply_fn)(render_ctx, pass_obj);
+        if (xray) [[unlikely]] {
+            const std::uint64_t ta1 = __rdtsc();
+            if (ta1 >= ta0) RecordCmd294Sample(MakeCmd294Tag(0xF2ULL, apply_fn), ta1 - ta0);
+        }
+        *reinterpret_cast<void**>(state_cache + 0x10) = pass_obj;
+    }
+    *reinterpret_cast<std::uint32_t*>(state_cache) = key_hi;
+}
+
+} // extern "C"
+
+namespace {
+
+template <std::uint32_t kBatchCap, std::size_t kDepthOff, std::uintptr_t kPackCtxVtblVma>
+[[gnu::always_inline]] inline void TileLightDrawBucketImpl(u8* light_mgr, u8* pass_ctx,
+                                                           const DlPtrVec* light_vec,
+                                                           void** ps_table) noexcept {
+    void** cur = light_vec->begin;
+    void** const end = light_vec->end;
+    if (cur == end) {
+        return;
+    }
+
+    const bool opt = NativeOptActive();
+    u8* const orig_cmd_ctx = *reinterpret_cast<u8**>(pass_ctx + 0x430);
+    u8* const env_6078 = *reinterpret_cast<u8**>(light_mgr + 0x6078);
+    void** const ds_65d0_ptr = reinterpret_cast<void**>(light_mgr + 0x65d0);
+
+    using PackLightVtFn = void(PS4_SYSV_ABI*)(void*, void*);
+    using UpdateSubFn = void(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, std::uint32_t,
+                                            const void*, std::uint32_t, std::uint32_t);
+    using DrawQuadFn = void(PS4_SYSV_ABI*)(void*, void*, std::uint32_t, std::uint32_t);
+    const auto fn_update = ResolveFn<UpdateSubFn>(0x2168a20ULL);
+    const auto fn_draw = ResolveFn<DrawQuadFn>(0x21696c0ULL);
+
+    const float* const proj_r2 = reinterpret_cast<const float*>(pass_ctx + 0x70);
+    const float* const proj_r3 = reinterpret_cast<const float*>(pass_ctx + 0x80);
+    auto project_ndc_z = [&](float z) noexcept -> float {
+        const float nz = z * proj_r2[2] + proj_r3[2];
+        const float nw = z * proj_r2[3] + proj_r3[3];
+        if (nz > 0.0f && nw > 0.0f) {
+            const float q = nz / nw;
+            return (q < 1.0f) ? q : 1.0f;
+        }
+        return 0.0f;
+    };
+
+    auto draw_tile_quad = [&](u8* draw_ctx) noexcept {
+        void* vb = *reinterpret_cast<void**>(env_6078 + 0x9a0);
+        *reinterpret_cast<void**>(draw_ctx + 0x280) = vb;
+        *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x380) = 0x18u;
+        *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x400) = 0u;
+        u8* dgnm = *reinterpret_cast<u8**>(draw_ctx + 0x08);
+        *reinterpret_cast<std::uint32_t*>(dgnm + 0x25f0) |= 1u;
+        *reinterpret_cast<void**>(dgnm + 0xb750) = vb;
+        *reinterpret_cast<std::uint32_t*>(dgnm + 0xb850) = 0x18u;
+        *reinterpret_cast<std::uint32_t*>(dgnm + 0xb8d0) = 0u;
+        *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x268) = 5u;
+        *reinterpret_cast<std::uint32_t*>(dgnm + 0xb738) = 5u;
+        std::memset(draw_ctx + 0x1670, 0, 0xb8u);
+        *reinterpret_cast<std::uint64_t*>(draw_ctx + 0x1680) = 0x0eULL;
+        *reinterpret_cast<std::uint64_t*>(draw_ctx + 0x1688) = 0x08ULL;
+        fn_draw(dgnm, dgnm + 0xb730, 4u, 0u);
+    };
+
+    alignas(32) u8 cb1_buf[0x6c0];
+    alignas(32) u8 cb2_buf[0xc0];
+    void* batch[kBatchCap];
+
+    struct LightPackCtx {
+        std::uint64_t vtbl;        // +0x00
+        u8* cmd_ctx;               // +0x08
+        void** cb1_holder;         // +0x10
+        u8* cb1_buf;               // +0x18
+        void** cb2_holder;         // +0x20
+        u8* cb2_buf;               // +0x28
+        std::uint32_t f30;         // +0x30
+        std::uint32_t f34;         // +0x34
+        std::uint32_t f38;         // +0x38
+        std::uint32_t pad3c;       // +0x3c
+    };
+
+    while (cur != end) {
+        u8* first = static_cast<u8*>(*cur++);
+        batch[0] = first;
+        float min_z = *reinterpret_cast<const float*>(first + kDepthOff);
+        float max_z = *reinterpret_cast<const float*>(first + kDepthOff + 4u);
+        std::uint32_t cnt = 1u;
+        while (cur != end && cnt < kBatchCap) {
+            u8* l = static_cast<u8*>(*cur++);
+            const float z0 = *reinterpret_cast<const float*>(l + kDepthOff);
+            const float z1 = *reinterpret_cast<const float*>(l + kDepthOff + 4u);
+            if (z0 < min_z) min_z = z0;
+            if (z1 > max_z) max_z = z1;
+            batch[cnt++] = l;
+        }
+
+        const std::size_t bidx = static_cast<std::size_t>(cnt - 1u);
+        void** cb1_holder = *reinterpret_cast<void***>(light_mgr + bidx * 8u + 0x6618);
+        void** cb2_holder = *reinterpret_cast<void***>(light_mgr + bidx * 8u + 0x6688);
+
+        if (opt) {
+            // Mode 2: zero only the bytes read by the cnt-light CB (up to 12x less memset on 1-light tiles).
+            std::size_t z1 = 0x6c0u;
+            if (cb1_holder != nullptr && *cb1_holder != nullptr) {
+                const std::size_t csz =
+                    *reinterpret_cast<const std::uint32_t*>(static_cast<const u8*>(*cb1_holder) + 0x2c);
+                const std::size_t need = std::max<std::size_t>(csz, static_cast<std::size_t>(cnt) * 0x90u);
+                if (need < z1) z1 = need;
+            }
+            std::size_t z2 = 0xc0u;
+            if (cb2_holder != nullptr && *cb2_holder != nullptr) {
+                const std::size_t csz =
+                    *reinterpret_cast<const std::uint32_t*>(static_cast<const u8*>(*cb2_holder) + 0x2c);
+                const std::size_t need = std::max<std::size_t>(csz, static_cast<std::size_t>(cnt) * 0x10u);
+                if (need < z2) z2 = need;
+            }
+            std::memset(cb1_buf, 0, z1);
+            std::memset(cb2_buf, 0, z2);
+        } else {
+            std::memset(cb1_buf, 0, 0x6c0u);
+            std::memset(cb2_buf, 0, 0xc0u);
+        }
+
+        LightPackCtx pctx{};
+        pctx.vtbl = ResolveVma(kPackCtxVtblVma);
+        pctx.cmd_ctx = orig_cmd_ctx;
+        pctx.cb1_holder = cb1_holder;
+        pctx.cb1_buf = cb1_buf;
+        pctx.cb2_holder = cb2_holder;
+        pctx.cb2_buf = cb2_buf;
+        pctx.f30 = 0u;
+        pctx.f34 = 7u;
+        pctx.f38 = 0u;
+
+        for (std::uint32_t i = 0u; i < cnt; ++i) {
+            void* l = batch[i];
+            auto* lvt = *reinterpret_cast<void** const*>(l);
+            reinterpret_cast<PackLightVtFn>(lvt[0x10 / 8])(l, &pctx);
+        }
+
+        // Upload & bind PS CB slot 1 (`cb1`).
+        {
+            u8* cc = pctx.cmd_ctx;
+            void** h1 = pctx.cb1_holder;
+            if (pctx.cb1_buf != nullptr && *h1 != nullptr) {
+                u8* g = *reinterpret_cast<u8**>(cc + 0x08);
+                fn_update(g, g + 0xb730, *h1, 0u, 0u, pctx.cb1_buf, 0u, 0u);
+                cc = pctx.cmd_ctx;
+                h1 = pctx.cb1_holder;
+            }
+            void* cb1_res = *h1;
+            *reinterpret_cast<void**>(cc + 0x970) = cb1_res;
+            std::uint32_t& min_c = *reinterpret_cast<std::uint32_t*>(cc + 0x9d8);
+            if (min_c != 0u) min_c = 1u;
+            std::uint32_t& max_c = *reinterpret_cast<std::uint32_t*>(cc + 0x9dc);
+            if (max_c <= 2u) max_c = 2u;
+            u8* g = *reinterpret_cast<u8**>(cc + 0x08);
+            *reinterpret_cast<std::uint64_t*>(g + 0x1978) |= 0x20000ULL;
+            MarkGnmResourceUsage(static_cast<u8*>(cb1_res), 0x100002ULL);
+            *reinterpret_cast<void**>(g + 0xd530) = cb1_res;
+        }
+
+        // Upload & bind PS CB slot 2 (`cb2`).
+        {
+            u8* cc = pctx.cmd_ctx;
+            if (pctx.cb2_buf != nullptr) {
+                void* r2 = *pctx.cb2_holder;
+                if (r2 != nullptr) {
+                    u8* g = *reinterpret_cast<u8**>(cc + 0x08);
+                    fn_update(g, g + 0xb730, r2, 0u, 0u, pctx.cb2_buf, 0u, 0u);
+                    cc = pctx.cmd_ctx;
+                }
+            }
+            void* cb2_res = *pctx.cb2_holder;
+            *reinterpret_cast<void**>(cc + 0x978) = cb2_res;
+            std::uint32_t& min_c = *reinterpret_cast<std::uint32_t*>(cc + 0x9d8);
+            if (min_c >= 2u) min_c = 2u;
+            std::uint32_t& max_c = *reinterpret_cast<std::uint32_t*>(cc + 0x9dc);
+            if (max_c <= 3u) max_c = 3u;
+            u8* g = *reinterpret_cast<u8**>(cc + 0x08);
+            *reinterpret_cast<std::uint64_t*>(g + 0x1978) |= 0x40000ULL;
+            MarkGnmResourceUsage(static_cast<u8*>(cb2_res), 0x100004ULL);
+            *reinterpret_cast<void**>(g + 0xd538) = cb2_res;
+        }
+
+        // Bind InputLayout + VS on orig_cmd_ctx.
+        {
+            u8* og = *reinterpret_cast<u8**>(orig_cmd_ctx + 0x08);
+            void* il = *reinterpret_cast<void**>(light_mgr + 0x60a8);
+            void* vs = *reinterpret_cast<void**>(light_mgr + 0x60a0);
+            *reinterpret_cast<void**>(orig_cmd_ctx + 0x260) = il;
+            *reinterpret_cast<void**>(og + 0xb730) = il;
+            *reinterpret_cast<void**>(orig_cmd_ctx + 0x780) = vs;
+            *reinterpret_cast<void**>(og + 0xc1b8) = vs;
+        }
+
+        const float ndc_min = project_ndc_z(min_z);
+        const float ndc_max = project_ndc_z(max_z);
+
+        auto bind_vs_z_cb = [&](float z_val) noexcept {
+            alignas(16) float z_cb[4] = {z_val, 0.0f, 0.0f, 0.0f};
+            void** h = *reinterpret_cast<void***>(light_mgr + 0x6680);
+            void* z_res = *h;
+            u8* og = *reinterpret_cast<u8**>(orig_cmd_ctx + 0x08);
+            if (z_res != nullptr) {
+                fn_update(og, og + 0xb730, z_res, 0u, 0u, z_cb, 0u, 0u);
+                z_res = **reinterpret_cast<void***>(light_mgr + 0x6680);
+                og = *reinterpret_cast<u8**>(orig_cmd_ctx + 0x08);
+            }
+            *reinterpret_cast<void**>(orig_cmd_ctx + 0x6a0) = z_res;
+            std::uint32_t& min_c = *reinterpret_cast<std::uint32_t*>(orig_cmd_ctx + 0x6f0);
+            if (min_c >= 4u) min_c = 4u;
+            std::uint32_t& max_c = *reinterpret_cast<std::uint32_t*>(orig_cmd_ctx + 0x6f4);
+            if (max_c <= 5u) max_c = 5u;
+            *reinterpret_cast<std::uint64_t*>(og + 0x78) |= 0x100000ULL;
+            MarkGnmResourceUsage(static_cast<u8*>(z_res), 0x10010ULL);
+            *reinterpret_cast<void**>(og + 0xc168) = z_res;
+        };
+
+        if (light_mgr[0x6098] == 0u) {
+            // Fast 1-pass Hardware Depth Bounds Test path.
+            void* ds = nullptr;
+            if (*GuestPtr<u8>(0x513ae88ULL) != 0u) {
+                ds = *ds_65d0_ptr;
+            } else {
+                u8* gx_dev = *GuestPtr<u8*>(0x55406c8ULL);
+                u8* ds_tbl = *reinterpret_cast<u8**>(gx_dev + 0x250);
+                ds = *reinterpret_cast<void**>(ds_tbl + 0x1d8);
+            }
+            *reinterpret_cast<void**>(orig_cmd_ctx + 0x210) = ds;
+            orig_cmd_ctx[0x218] = 0xFFu;
+            u8* og = *reinterpret_cast<u8**>(orig_cmd_ctx + 0x08);
+            *reinterpret_cast<void**>(og + 0xbc08) = ds;
+            og[0xbcb4] = 0xFFu;
+            *reinterpret_cast<float*>(og + 0xbca8) = ndc_min;
+            *reinterpret_cast<float*>(og + 0xbcac) = ndc_max;
+        } else {
+            // 2-pass stencil depth-bounds fallback.
+            u8* og = *reinterpret_cast<u8**>(orig_cmd_ctx + 0x08);
+            *reinterpret_cast<void**>(orig_cmd_ctx + 0xa68) = nullptr;
+            *reinterpret_cast<void**>(og + 0xd598) = nullptr;
+            void* ds0 = *reinterpret_cast<void**>(light_mgr + 0x65c0);
+            *reinterpret_cast<void**>(orig_cmd_ctx + 0x210) = ds0;
+            orig_cmd_ctx[0x218] = 1u;
+            *reinterpret_cast<void**>(og + 0xbc08) = ds0;
+            og[0xbcb4] = 1u;
+            bind_vs_z_cb(ndc_max);
+            draw_tile_quad(*reinterpret_cast<u8**>(pass_ctx + 0x440));
+            void* ds1 = *reinterpret_cast<void**>(light_mgr + 0x65c8);
+            *reinterpret_cast<void**>(orig_cmd_ctx + 0x210) = ds1;
+            orig_cmd_ctx[0x218] = 1u;
+            og = *reinterpret_cast<u8**>(orig_cmd_ctx + 0x08);
+            *reinterpret_cast<void**>(og + 0xbc08) = ds1;
+            og[0xbcb4] = 1u;
+        }
+
+        // Bind count-matched lighting PS, upload z_min VS CB, and draw lit tile quad.
+        {
+            void* ps = ps_table[bidx];
+            u8* og = *reinterpret_cast<u8**>(orig_cmd_ctx + 0x08);
+            *reinterpret_cast<void**>(orig_cmd_ctx + 0xa68) = ps;
+            *reinterpret_cast<void**>(og + 0xd598) = ps;
+            bind_vs_z_cb(ndc_min);
+            draw_tile_quad(*reinterpret_cast<u8**>(pass_ctx + 0x440));
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+// [30] 0x22bc720 (2,535 B) — TileLight_DrawBucketA (Point/Area, batch=12, z_off=0x08, vtbl=0x53610a0)
+void PS4_SYSV_ABI GameEngine_TileLight_DrawBucketA(u8* light_mgr, u8* pass_ctx, void* light_vec,
+                                                   void** ps_table) noexcept {
+    TileLightDrawBucketImpl<12u, 0x08u, 0x53610a0ULL>(
+        light_mgr, pass_ctx, static_cast<const DlPtrVec*>(light_vec), ps_table);
+}
+
+// [31] 0x22bd110 (2,535 B) — TileLight_DrawBucketB (Spot, batch=4, z_off=0x08, vtbl=0x53610d0)
+void PS4_SYSV_ABI GameEngine_TileLight_DrawBucketB(u8* light_mgr, u8* pass_ctx, void* light_vec,
+                                                   void** ps_table) noexcept {
+    TileLightDrawBucketImpl<4u, 0x08u, 0x53610d0ULL>(
+        light_mgr, pass_ctx, static_cast<const DlPtrVec*>(light_vec), ps_table);
+}
+
+// [32] 0x22bdb00 (2,535 B) — TileLight_DrawBucketC (Shadowed Point, batch=4, z_off=0x18, vtbl=0x5361040)
+void PS4_SYSV_ABI GameEngine_TileLight_DrawBucketC(u8* light_mgr, u8* pass_ctx, void* light_vec,
+                                                   void** ps_table) noexcept {
+    TileLightDrawBucketImpl<4u, 0x18u, 0x5361040ULL>(
+        light_mgr, pass_ctx, static_cast<const DlPtrVec*>(light_vec), ps_table);
+}
+
+// [33] 0x22be4f0 (2,535 B) — TileLight_DrawBucketD (Shadowed Spot, batch=4, z_off=0x08, vtbl=0x5361070)
+void PS4_SYSV_ABI GameEngine_TileLight_DrawBucketD(u8* light_mgr, u8* pass_ctx, void* light_vec,
+                                                   void** ps_table) noexcept {
+    TileLightDrawBucketImpl<4u, 0x08u, 0x5361070ULL>(
+        light_mgr, pass_ctx, static_cast<const DlPtrVec*>(light_vec), ps_table);
+}
+
+// ============================================================================
+// Batch 9 — SFX Renderer Dispatch (`0x28ba4b0`) & Param Eval Draw (`0x28bc5f0`)
+// ============================================================================
+
+// [35] 0x28bc5f0 (316 B) — SfxRenderer_DrawEvalParams
+void PS4_SYSV_ABI GameEngine_SfxRenderer_DrawEvalParams(u8* sub_obj, u8* sfx_ctx) noexcept {
+    void* draw_target = *reinterpret_cast<void**>(sub_obj + 0x28);
+    if (draw_target == nullptr) {
+        return;
+    }
+
+    const bool opt = NativeOptActive();
+    const bool xray =
+        Cmd294XRayEnabled() &&
+        ((((reinterpret_cast<std::uintptr_t>(sub_obj) >> 4u) ^
+           g_cmd294_seed.load(std::memory_order_relaxed)) &
+          7u) == 0u);
+
+    // Inline TLS DLScratchAlloc mark (0x207d5b0) so we avoid 2 guest TLS calls while
+    // preserving exact rewind semantics if draw_target->vtbl[+0x20] also touches scratch.
+    using ScratchMarkFn = void*(PS4_SYSV_ABI*)();
+    using ScratchAllocFn = void*(PS4_SYSV_ABI*)(void*, std::size_t);
+    using ScratchRewindFn = void(PS4_SYSV_ABI*)(void*);
+
+    u8* scratch_tls = opt ? *GuestTlsSlot<u8*>(0x53e4568ULL) : nullptr;
+    void* scratch_mark = nullptr;
+    if (scratch_tls != nullptr) {
+        scratch_mark = *reinterpret_cast<void**>(scratch_tls + 0x10);
+    } else {
+        scratch_mark = ResolveFn<ScratchMarkFn>(0x207d5b0ULL)();
+    }
+
+    u8* param_desc = *reinterpret_cast<u8**>(sub_obj + 0x38);
+    const std::uint32_t param_cnt = *reinterpret_cast<const std::uint32_t*>(param_desc + 0x08);
+    alignas(16) std::uint32_t stack_params[256];
+    void* param_buf = nullptr;
+
+    if (param_cnt != 0u) {
+        u8* p30 = *reinterpret_cast<u8**>(sub_obj + 0x30);
+        u8* p58 = *reinterpret_cast<u8**>(p30 + 0x58);
+        u8* curve_src = *reinterpret_cast<u8**>(p58 + 0x48);
+        void* p48 = nullptr;
+        void* p50 = nullptr;
+        std::uint32_t c_cnt = 0u;
+        if (curve_src != nullptr) {
+            // Inlined 0x2851f40 / 0x2851f50 / 0x2851f30 getters.
+            p48 = *reinterpret_cast<void**>(curve_src + 0x08);
+            p50 = *reinterpret_cast<void**>(curve_src + 0x10);
+            c_cnt = *reinterpret_cast<const std::uint32_t*>(curve_src + 0x18);
+        }
+
+        if (opt && param_cnt <= 256u) {
+            param_buf = stack_params;
+        } else {
+            struct ScratchGuard {
+                std::uint64_t vtbl;
+                void* mark;
+            } guard{ResolveVma(0x52b49e0ULL) + 0x10ULL, scratch_mark};
+            param_buf = ResolveFn<ScratchAllocFn>(0x207d4b0ULL)(
+                &guard, static_cast<std::size_t>(param_cnt) * 4u);
+        }
+
+        using EvalParamsFn = void(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, void*, void*,
+                                                 std::uint32_t);
+        const std::uint64_t te0 = xray ? __rdtsc() : 0ULL;
+        ResolveFn<EvalParamsFn>(0x28799a0ULL)(
+            param_buf, *reinterpret_cast<void**>(param_desc + 0x10),
+            *reinterpret_cast<void**>(param_desc + 0x18), param_cnt, p48, p50, c_cnt);
+        if (xray) [[unlikely]] {
+            const std::uint64_t te1 = __rdtsc();
+            if (te1 >= te0) RecordCmd294Sample((0x05ULL << 56u) | 0x28799a0ULL, te1 - te0);
+        }
+    }
+
+    auto* dvt = *reinterpret_cast<void** const*>(draw_target);
+    void* inner_draw_fn = dvt[0x20 / 8];
+    using InnerDrawFn = void(PS4_SYSV_ABI*)(void*, void*, void*, void*);
+    const std::uint64_t td0 = xray ? __rdtsc() : 0ULL;
+    reinterpret_cast<InnerDrawFn>(inner_draw_fn)(draw_target, sfx_ctx, sub_obj + 0x30, param_buf);
+    if (xray) [[unlikely]] {
+        const std::uint64_t td1 = __rdtsc();
+        if (td1 >= td0) RecordCmd294Sample(MakeCmd294Tag(0xF0ULL, inner_draw_fn), td1 - td0);
+    }
+
+    if (scratch_tls != nullptr) {
+        if (*reinterpret_cast<void**>(scratch_tls + 0x10) > scratch_mark) {
+            *reinterpret_cast<void**>(scratch_tls + 0x10) = scratch_mark;
+        }
+    } else {
+        ResolveFn<ScratchRewindFn>(0x207d5f0ULL)(scratch_mark);
+    }
+}
+
+// [34] 0x28ba4b0 (228 B) — SfxRenderer_Draw
+void PS4_SYSV_ABI GameEngine_SfxRenderer_Draw(u8* self, u8* sfx_ctx, u8* draw_item,
+                                              void* /*user_data*/) noexcept {
+    u8* sub_obj = *reinterpret_cast<u8**>(self + 0x10);
+    if (sub_obj == nullptr) {
+        return;
+    }
+    if (*reinterpret_cast<const std::uint32_t*>(sfx_ctx + 0x18) !=
+        *reinterpret_cast<const std::uint32_t*>(self + 0x18)) {
+        *reinterpret_cast<void**>(sfx_ctx + 0x08) = self;
+        GameEngine_SfxRenderer_DrawEvalParams(sub_obj, sfx_ctx);
+        return;
+    }
+    if (draw_item == nullptr) {
+        return;
+    }
+    const std::uint32_t mode = *reinterpret_cast<const std::uint32_t*>(draw_item + 0x00);
+    u8* payload = draw_item + 0x10;
+    if (mode == 4u) {
+        void* p0 = *reinterpret_cast<void**>(payload);
+        if (p0 == nullptr) return;
+        void* p1 = *reinterpret_cast<void**>(draw_item + 0x18);
+        if (p1 == nullptr) return;
+        void* p2 = *reinterpret_cast<void**>(draw_item + 0x20);
+        if (p2 == nullptr) return;
+        void* p3 = *reinterpret_cast<void**>(draw_item + 0x28);
+        if (p3 == nullptr) return;
+        float f30 = *reinterpret_cast<const float*>(draw_item + 0x30);
+        const std::uint32_t flag38 = draw_item[0x38];
+        using SfxMode4Fn = std::uint8_t(PS4_SYSV_ABI*)(void*, void*, void*, void*, void*, float*,
+                                                       std::uint32_t);
+        if (ResolveFn<SfxMode4Fn>(0x28bb200ULL)(sub_obj, p0, p1, p2, p3, &f30, flag38) != 0u) {
+            *reinterpret_cast<std::uint32_t*>(self + 0x08) =
+                *reinterpret_cast<const std::uint32_t*>(draw_item + 0x34);
+        }
+    } else if (mode == 2u) {
+        using SfxMode2Fn = void(PS4_SYSV_ABI*)(void*, void*);
+        ResolveFn<SfxMode2Fn>(0x28bc730ULL)(sub_obj, payload);
+    } else if (mode == 0u) {
+        using SfxMode0Fn = void(PS4_SYSV_ABI*)(void*, void*);
+        ResolveFn<SfxMode0Fn>(0x28bb9c0ULL)(sub_obj, payload);
+    } else {
+        using SfxFallbackFn = void(PS4_SYSV_ABI*)(void*, std::uint32_t, void*);
+        auto* svt = *reinterpret_cast<void** const*>(self);
+        reinterpret_cast<SfxFallbackFn>(svt[0x38 / 8])(self, mode, payload);
+    }
+}
+
+// ============================================================================
+// Batch 10 — Material_Bind (`0x0e571d0`), AnimParams (`0x0eddff0` / `0x0edfb60`)
+// ============================================================================
+
+// [36] 0x0edfb60 (85 B) — Material_EvalAnimParamSlot
+void PS4_SYSV_ABI GameEngine_Material_EvalAnimParamSlot(u8* slot, u8* draw_ctx) noexcept {
+    const std::int32_t idx = *reinterpret_cast<const std::int32_t*>(slot + 0x00);
+    if (idx < 0) {
+        return;
+    }
+    const float cur_t = *reinterpret_cast<const float*>(draw_ctx + 0x48);
+    const float prev_t = *reinterpret_cast<const float*>(slot + 0x10);
+    const float scale = *reinterpret_cast<const float*>(draw_ctx + 0xf0);
+    const float acc = (cur_t - prev_t) * scale + *reinterpret_cast<const float*>(slot + 0x0c);
+    *reinterpret_cast<float*>(slot + 0x0c) = acc;
+    *reinterpret_cast<float*>(slot + 0x10) = cur_t;
+    if (static_cast<std::uint32_t>(idx) > 0x13u) {
+        return;
+    }
+    const float u = acc * *reinterpret_cast<const float*>(slot + 0x04);
+    const float v = acc * *reinterpret_cast<const float*>(slot + 0x08);
+    std::uint32_t u_bits = 0u, v_bits = 0u;
+    std::memcpy(&u_bits, &u, 4u);
+    std::memcpy(&v_bits, &v, 4u);
+    *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x4c) |= (1u << static_cast<std::uint32_t>(idx));
+    *reinterpret_cast<std::uint64_t*>(draw_ctx + static_cast<std::size_t>(idx) * 8u + 0x50) =
+        (static_cast<std::uint64_t>(v_bits) << 32u) | static_cast<std::uint64_t>(u_bits);
+}
+
+// [37] 0x0eddff0 (90 B) — Material_UpdateAnimParams (O(popcount) __builtin_ctz bitmask loop)
+void PS4_SYSV_ABI GameEngine_Material_UpdateAnimParams(u8* anim_holder, u8* draw_ctx) noexcept {
+    std::uint32_t mask = *reinterpret_cast<const std::uint32_t*>(anim_holder + 0x104) & 0xFFFFu;
+    u8* const slots = anim_holder + 0x108;
+    while (mask != 0u) {
+        const std::uint32_t bit = static_cast<std::uint32_t>(__builtin_ctz(mask));
+        mask &= (mask - 1u);
+        GameEngine_Material_EvalAnimParamSlot(slots + static_cast<std::size_t>(bit) * 0x14u,
+                                              draw_ctx);
+    }
+}
+
+// [38] 0x0e571d0 (355 B) — Material_Bind (`mat@0x0e571d0` = 0.66..0.74 ms, 568..700 calls/f)
+std::uint8_t PS4_SYSV_ABI GameEngine_Material_Bind(u8* mat, std::uint32_t sub_mat_id,
+                                                   u8* draw_ctx) noexcept {
+    if (*reinterpret_cast<void* const*>(mat + 0x80) == nullptr) {
+        return 0u;
+    }
+
+    const bool xray =
+        Cmd294XRayEnabled() &&
+        ((((reinterpret_cast<std::uintptr_t>(mat) >> 5u) ^
+           g_cmd294_seed.load(std::memory_order_relaxed)) &
+          7u) == 0u);
+
+    void* const ctx10 = *reinterpret_cast<void**>(draw_ctx + 0x10);
+    const std::uint32_t m1b0 = *reinterpret_cast<const std::uint32_t*>(mat + 0x1b0);
+    std::uint32_t tess = 0u;
+    if (m1b0 == 1u) {
+        tess = (mat[0x1b4] == 0u) ? 1u : 2u;
+    } else if (m1b0 == 2u) {
+        tess = (mat[0x1b4] == 0u) ? 3u : 4u;
+    }
+
+    const std::uint8_t f178 = static_cast<std::uint8_t>((draw_ctx[0x178] >> 4u) & 1u);
+    const std::uint32_t pass_kind = *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x1c);
+    bool suppress_tess = false;
+    if (mat[0x26] != 0u) {
+        if (pass_kind == 1u || pass_kind == 0x13u) {
+            suppress_tess = true;
+        } else {
+            suppress_tess = (*reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x18) != 0u) ||
+                            (f178 != 0u);
+        }
+    } else {
+        if (pass_kind <= 0x13u && ((0x80052u >> pass_kind) & 1u) != 0u) {
+            suppress_tess = true;
+        } else {
+            suppress_tess = (*reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x18) != 0u) ||
+                            (f178 != 0u);
+        }
+    }
+
+    const std::uint32_t resolved_tess = (tess != 0u && !suppress_tess) ? tess : 0u;
+    *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x20) = resolved_tess;
+
+    bool run_tex_bind = true;
+    if (resolved_tess != 2u && resolved_tess != 4u && pass_kind <= 6u &&
+        ((0x54u >> pass_kind) & 1u) != 0u) {
+        using GetMatInfoFn = u8*(PS4_SYSV_ABI*)(void*);
+        auto* mvt = *reinterpret_cast<void** const*>(mat);
+        u8* info = reinterpret_cast<GetMatInfoFn>(mvt[0x38 / 8])(mat);
+        if (info != nullptr && *reinterpret_cast<const std::uint32_t*>(info + 0x8c) == 0u) {
+            const std::int8_t b2b1 = static_cast<std::int8_t>(draw_ctx[0x2b1]);
+            if ((b2b1 != 0 && (b2b1 != -1 || draw_ctx[0x2b0] != 0u)) ||
+                (*reinterpret_cast<const float*>(draw_ctx + 0x2fc) >= 1.0f)) {
+                run_tex_bind = false;
+            }
+        }
+    }
+
+    if (run_tex_bind) {
+        GameEngine_Material_UpdateAnimParams(mat + 0xe0, draw_ctx);
+        u8* const ovr = *reinterpret_cast<u8**>(draw_ctx + 0x198);
+        const std::uint64_t tt0 = xray ? __rdtsc() : 0ULL;
+        if (ovr != nullptr) {
+            GameEngine_Material_BindTexturesOvr(mat + 0xb0, draw_ctx, ovr);
+            if (xray) [[unlikely]] {
+                const std::uint64_t tt1 = __rdtsc();
+                if (tt1 >= tt0) RecordCmd294Sample((0x05ULL << 56u) | 0x0e557f0ULL, tt1 - tt0);
+            }
+        } else {
+            GameEngine_Material_BindTextures(mat + 0xb0, draw_ctx);
+            if (xray) [[unlikely]] {
+                const std::uint64_t tt1 = __rdtsc();
+                if (tt1 >= tt0) RecordCmd294Sample((0x05ULL << 56u) | 0x0e553b0ULL, tt1 - tt0);
+            }
+        }
+    }
+
+    const std::uint64_t ts0 = xray ? __rdtsc() : 0ULL;
+    const std::uint8_t ok =
+        GameEngine_Material_BindShadersAndStates(mat, ctx10, sub_mat_id, draw_ctx);
+    if (xray) [[unlikely]] {
+        const std::uint64_t ts1 = __rdtsc();
+        if (ts1 >= ts0) RecordCmd294Sample((0x05ULL << 56u) | 0x0e573d0ULL, ts1 - ts0);
+    }
+    return ok;
+}
+
+} // extern "C"
+
+// ============================================================================
+// Batch 11 — WorldModelNode_EmitToPass (`0x01d213b0`), Material Texture Binders
+// (`0x0e557f0` / `0x0e553b0`), & Material Shader/State Binder (`0x0e573d0`)
+// ============================================================================
+
+namespace {
+
+[[gnu::always_inline]] inline void SetGnmStageSrDirty1(u8* dirty_pair, std::uint32_t slot) noexcept {
+    if (slot < 64u) {
+        *reinterpret_cast<std::uint64_t*>(dirty_pair) |= (1ULL << slot);
+    } else if (slot < 128u) {
+        *reinterpret_cast<std::uint64_t*>(dirty_pair + 8u) |= (1ULL << (slot - 64u));
+    }
+}
+
+[[gnu::always_inline]] inline bool FlverMaterialHasActiveAnimParam(const u8* fm) noexcept {
+    u8* const* cur = *reinterpret_cast<u8* const* const*>(fm + 0xb8);
+    u8* const* const end = *reinterpret_cast<u8* const* const*>(fm + 0xc0);
+    using AnimCheckFn = std::uint8_t(PS4_SYSV_ABI*)(void*);
+    for (; cur != end; ++cur) {
+        u8* p = *cur;
+        auto* pvt = *reinterpret_cast<void** const*>(p);
+        if (reinterpret_cast<AnimCheckFn>(pvt[0x40 / 8])(p) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <bool kHasOverride>
+[[gnu::always_inline]] inline std::uint8_t MaterialBindTexturesImpl(u8* tex_list, u8* draw_ctx,
+                                                                    u8* ovr) noexcept {
+    u8* const cmd_ctx = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(draw_ctx + 0x08));
+    u8* const base0 = *reinterpret_cast<u8**>(tex_list + 0x08);
+    u8* const end0 = *reinterpret_cast<u8**>(tex_list + 0x10);
+    const std::int32_t count = static_cast<std::int32_t>((end0 - base0) / 0x38);
+
+    alignas(16) float uv_cb[25][4]{};
+    bool any_gs_bound = false;
+
+    if (count > 0) {
+        using GetTexOvrFn = u8*(PS4_SYSV_ABI*)(void*, std::uint32_t);
+        using GetTexObjFn = u8*(PS4_SYSV_ABI*)(void*);
+        using GetSrvFn = void*(PS4_SYSV_ABI*)(void*);
+
+        for (std::int32_t i = 0; i < count; ++i) {
+            u8* const base = *reinterpret_cast<u8**>(tex_list + 0x08);
+            u8* const entry = base + static_cast<std::size_t>(i) * 0x38u;
+            const std::int32_t slot = *reinterpret_cast<const std::int32_t*>(entry + 0x00);
+
+            u8* tex_wrap = nullptr;
+            if constexpr (kHasOverride) {
+                const std::uint32_t ovr_key = *reinterpret_cast<const std::uint32_t*>(entry + 0x28);
+                auto* ovt = *reinterpret_cast<void** const*>(ovr);
+                tex_wrap = reinterpret_cast<GetTexOvrFn>(ovt[0x18 / 8])(ovr, ovr_key);
+                if (tex_wrap == nullptr) {
+                    u8* const cur_entry =
+                        *reinterpret_cast<u8**>(tex_list + 0x08) + static_cast<std::size_t>(i) * 0x38u;
+                    u8* slot_obj = *reinterpret_cast<u8**>(cur_entry + 0x08);
+                    auto* svt = *reinterpret_cast<void** const*>(slot_obj);
+                    tex_wrap = reinterpret_cast<GetTexObjFn>(svt[0x18 / 8])(slot_obj);
+                }
+            } else {
+                u8* slot_obj = *reinterpret_cast<u8**>(entry + 0x08);
+                auto* svt = *reinterpret_cast<void** const*>(slot_obj);
+                tex_wrap = reinterpret_cast<GetTexObjFn>(svt[0x18 / 8])(slot_obj);
+            }
+
+            const std::uint32_t tex_type = *reinterpret_cast<const std::uint32_t*>(
+                *reinterpret_cast<u8**>(tex_list + 0x08) + static_cast<std::size_t>(i) * 0x38u + 0x10u);
+            if (tex_type == 8u && draw_ctx[0xf4] != 0u) {
+                continue;
+            }
+
+            auto* wvt = *reinterpret_cast<void** const*>(tex_wrap);
+            void* const srv = reinterpret_cast<GetSrvFn>(wvt[0x18 / 8])(tex_wrap);
+
+            const std::uint32_t uslot = static_cast<std::uint32_t>(slot);
+            const std::uint32_t uslot_end = uslot + 1u;
+
+            // Bind PS SRV slot (inlined 0x21692e0 DSSetShaderResourcesDirtyMask for count=1).
+            *reinterpret_cast<void**>(cmd_ctx + static_cast<std::size_t>(uslot) * 8u + 0x788u) = srv;
+            auto& ps_lo = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x960u);
+            if (ps_lo >= uslot) ps_lo = uslot;
+            auto& ps_hi = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x964u);
+            if (ps_hi <= uslot_end) ps_hi = uslot_end;
+            u8* const gnm = *reinterpret_cast<u8**>(cmd_ctx + 0x08u);
+            SetGnmStageSrDirty1(gnm + 0x1968u, uslot);
+            *reinterpret_cast<void**>(gnm + static_cast<std::size_t>(uslot) * 8u + 0xd128u) = srv;
+
+            // Optionally bind GS/DS SRV slot (inlined 0x2168f60 GSSetShaderResourcesDirtyMask).
+            if (tex_type == 0xbu || (draw_ctx[0xf5] != 0u && tex_type == 5u) ||
+                ((entry[0x34] & 4u) != 0u)) {
+                *reinterpret_cast<void**>(cmd_ctx + static_cast<std::size_t>(uslot) * 8u + 0xd58u) =
+                    srv;
+                auto& gs_lo = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0xf30u);
+                if (gs_lo >= uslot) gs_lo = uslot;
+                auto& gs_hi = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0xf34u);
+                if (gs_hi < uslot_end) gs_hi = uslot_end;
+                u8* const gnm2 = *reinterpret_cast<u8**>(cmd_ctx + 0x08u);
+                SetGnmStageSrDirty1(gnm2 + 0xce8u, uslot);
+                *reinterpret_cast<void**>(gnm2 + static_cast<std::size_t>(uslot) * 8u + 0xc738u) =
+                    srv;
+                any_gs_bound = true;
+            }
+
+            if ((*reinterpret_cast<const std::int32_t*>(draw_ctx + 0x28u) >= 0 && slot < 0x19) ||
+                entry[0x2c] != 0u) {
+                const float sx = *reinterpret_cast<const float*>(entry + 0x14u);
+                const float sy = *reinterpret_cast<const float*>(entry + 0x18u);
+                float off_u = (1.0f - sx) * 0.5f;
+                float off_v = (1.0f - sy) * 0.5f;
+                const std::uint32_t anim_mask =
+                    *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x4cu);
+                if (((anim_mask >> (uslot & 31u)) & 1u) != 0u) {
+                    off_u += *reinterpret_cast<const float*>(
+                        draw_ctx + static_cast<std::size_t>(uslot) * 8u + 0x50u);
+                    off_v += *reinterpret_cast<const float*>(
+                        draw_ctx + static_cast<std::size_t>(uslot) * 8u + 0x54u);
+                }
+                std::int32_t uv_idx = *reinterpret_cast<const std::int32_t*>(entry + 0x30u);
+                if (uv_idx == -1) {
+                    uv_idx = slot;
+                }
+                if (static_cast<std::uint32_t>(uv_idx) <= 0x18u) {
+                    uv_cb[uv_idx][0] = sx;
+                    uv_cb[uv_idx][1] = sy;
+                    uv_cb[uv_idx][2] = off_u;
+                    uv_cb[uv_idx][3] = off_v;
+                }
+            }
+        }
+    }
+
+    const std::int32_t cb_slot0 = *reinterpret_cast<const std::int32_t*>(draw_ctx + 0x28u);
+    if (cb_slot0 >= 0) {
+        using GetUvCbFn = u8*(PS4_SYSV_ABI*)(void*, std::int32_t);
+        auto* dvt = *reinterpret_cast<void** const*>(draw_ctx);
+        u8* const cb_res = reinterpret_cast<GetUvCbFn>(dvt[0x18 / 8])(draw_ctx, cb_slot0);
+
+        using UpdateSubresFn = void(PS4_SYSV_ABI*)(void*, void*, void*, std::uint32_t, std::uint32_t,
+                                                   const void*, std::uint32_t, std::uint32_t);
+        u8* const gnm_u = *reinterpret_cast<u8**>(cmd_ctx + 0x08u);
+        ResolveFn<UpdateSubresFn>(0x2168a20ULL)(gnm_u, gnm_u + 0xb730u, cb_res, 0u, 0u, uv_cb, 0u,
+                                                0u);
+
+        const std::uint32_t ps_cb =
+            static_cast<std::uint32_t>(*reinterpret_cast<const std::int32_t*>(draw_ctx + 0x28u));
+        *reinterpret_cast<u8**>(cmd_ctx + static_cast<std::size_t>(ps_cb) * 8u + 0x968u) = cb_res;
+        auto& cb_lo = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9d8u);
+        if (cb_lo >= ps_cb) cb_lo = ps_cb;
+        auto& cb_hi = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0x9dcu);
+        if (cb_hi < ps_cb + 1u) cb_hi = ps_cb + 1u;
+
+        // Inlined 0x2169370 DSSetConstantBuffersDirtyMask for count=1.
+        u8* const gnm_ps = *reinterpret_cast<u8**>(cmd_ctx + 0x08u);
+        *reinterpret_cast<std::uint64_t*>(gnm_ps + 0x1978u) |= (1ULL << ((ps_cb + 0x10u) & 63u));
+        MarkGnmResourceUsage(cb_res, (1ULL << (ps_cb & 63u)) | 0x100000ULL);
+        *reinterpret_cast<u8**>(gnm_ps + static_cast<std::size_t>(ps_cb) * 8u + 0xd528u) = cb_res;
+
+        if (any_gs_bound) {
+            const std::uint32_t gs_cb =
+                static_cast<std::uint32_t>(*reinterpret_cast<const std::int32_t*>(draw_ctx + 0x28u));
+            *reinterpret_cast<u8**>(cmd_ctx + static_cast<std::size_t>(gs_cb) * 8u + 0xf38u) =
+                cb_res;
+            auto& gcb_lo = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0xfa8u);
+            if (gcb_lo >= gs_cb) gcb_lo = gs_cb;
+            auto& gcb_hi = *reinterpret_cast<std::uint32_t*>(cmd_ctx + 0xfacu);
+            if (gcb_hi < gs_cb + 1u) gcb_hi = gs_cb + 1u;
+
+            // Inlined 0x2168ff0 GSSetConstantBuffersDirtyMask for count=1.
+            u8* const gnm_gs = *reinterpret_cast<u8**>(cmd_ctx + 0x08u);
+            *reinterpret_cast<std::uint64_t*>(gnm_gs + 0xcf8u) |= (1ULL << ((gs_cb + 0x10u) & 63u));
+            MarkGnmResourceUsage(cb_res, (1ULL << (gs_cb & 63u)) | 0x40000ULL);
+            *reinterpret_cast<u8**>(gnm_gs + static_cast<std::size_t>(gs_cb) * 8u + 0xcb38u) =
+                cb_res;
+        }
+    }
+
+    return 1u;
+}
+
+} // namespace
+
+extern "C" {
+
+// [39] 0x01d213b0 (484 B) — WorldModelNode_EmitToPass (`emit@0x01d213b0` = 1.06 ms, 1,037 calls/f)
+void PS4_SYSV_ABI GameEngine_WorldModelNode_EmitToPass(u8* entity, u8* pass_ctx) noexcept {
+    if ((entity[0x210] & 0x7u) != 0x7u) {
+        return;
+    }
+
+    u8** const p_mgr = GuestPtr<u8*>(0x5540298ULL);
+    auto get_group_mgr = [p_mgr]() noexcept -> u8* {
+        u8* mgr = *p_mgr;
+        if (mgr == nullptr) [[unlikely]] {
+            using AssertFn =
+                void(PS4_SYSV_ABI*)(const char*, std::uint32_t, const char*, const char*);
+            ResolveFn<AssertFn>(0x20b55b0ULL)(
+                GuestPtr<const char>(0x493b369ULL), 0xb1u,
+                GuestPtr<const char>(0x493b3bdULL), GuestPtr<const char>(0x493b1e1ULL));
+            mgr = *p_mgr;
+        }
+        return mgr;
+    };
+
+    const u8* dg_lo = nullptr;
+    const u8* dg_hi = nullptr;
+    u8* cached_mgr = nullptr;
+    if (const u8* p70 = *reinterpret_cast<const u8* const*>(entity + 0x70)) {
+        dg_lo = p70 + 0x08;
+        dg_hi = p70 + 0x18;
+    } else {
+        cached_mgr = get_group_mgr();
+        if (const u8* m10 = *reinterpret_cast<const u8* const*>(cached_mgr + 0x10)) {
+            dg_lo = m10 + 0x4e0;
+            dg_hi = m10 + 0x4f0;
+        } else {
+            const u8* def_dg = GuestPtr<const u8>(0x553e970ULL);
+            dg_lo = def_dg;
+            dg_hi = def_dg + 0x10;
+        }
+    }
+
+    // SSE2 256-bit DrawGroup mask test (replaces 25 scalar shift/cmp/vpextrq instructions).
+    const u8* const ref_dg = GuestPtr<const u8>(0x553e950ULL);
+    const __m128i m_lo = _mm_and_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(dg_lo)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(entity + 0x224)));
+    if (_mm_movemask_epi8(
+            _mm_cmpeq_epi32(m_lo, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ref_dg)))) ==
+        0xFFFF) {
+        const __m128i m_hi = _mm_and_si128(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(dg_hi)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(entity + 0x234)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(
+                m_hi, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ref_dg + 0x10)))) ==
+            0xFFFF) {
+            return;
+        }
+    }
+
+    // SSE2 128-bit DispGroup mask test.
+    if (cached_mgr == nullptr) {
+        cached_mgr = get_group_mgr();
+    }
+    const u8* disp_ptr = nullptr;
+    if (const u8* m10 = *reinterpret_cast<const u8* const*>(cached_mgr + 0x10)) {
+        disp_ptr = m10 + 0x500;
+    } else {
+        disp_ptr = GuestPtr<const u8>(0x553e940ULL);
+    }
+    const __m128i d_and = _mm_and_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(disp_ptr)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(entity + 0x214)));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(
+            d_and,
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(GuestPtr<const u8>(0x553e930ULL))))) ==
+        0xFFFF) {
+        return;
+    }
+
+    const bool xray =
+        Cmd294XRayEnabled() &&
+        ((((reinterpret_cast<std::uintptr_t>(entity) >> 5u) ^
+           g_cmd294_seed.load(std::memory_order_relaxed)) &
+          7u) == 0u);
+
+    using EmitItemFn = void(PS4_SYSV_ABI*)(void* item, void* pass_ctx, void* entity);
+    u8* head = *reinterpret_cast<u8**>(entity + 0x88);
+    u8* node = *reinterpret_cast<u8**>(head);
+    while (node != head) {
+        u8* const item = *reinterpret_cast<u8**>(node + 0x10);
+        if (item != nullptr) {
+            auto* ivt = *reinterpret_cast<void** const*>(item);
+            void* const fn = ivt[0x60 / 8];
+            if (xray) [[unlikely]] {
+                const std::uint64_t t0 = __rdtsc();
+                reinterpret_cast<EmitItemFn>(fn)(item, pass_ctx, entity);
+                const std::uint64_t t1 = __rdtsc();
+                if (t1 >= t0) RecordCmd294Sample(MakeCmd294Tag(0xF5ULL, fn), t1 - t0);
+            } else {
+                reinterpret_cast<EmitItemFn>(fn)(item, pass_ctx, entity);
+            }
+            head = *reinterpret_cast<u8**>(entity + 0x88);
+        }
+        node = *reinterpret_cast<u8**>(node);
+    }
+}
+
+// [40] 0x0e557f0 (1,134 B) — Material_BindTexturesOvr
+std::uint8_t PS4_SYSV_ABI GameEngine_Material_BindTexturesOvr(u8* tex_list, u8* draw_ctx,
+                                                              u8* ovr) noexcept {
+    return MaterialBindTexturesImpl<true>(tex_list, draw_ctx, ovr);
+}
+
+// [41] 0x0e553b0 (1,086 B) — Material_BindTextures
+std::uint8_t PS4_SYSV_ABI GameEngine_Material_BindTextures(u8* tex_list, u8* draw_ctx) noexcept {
+    return MaterialBindTexturesImpl<false>(tex_list, draw_ctx, nullptr);
+}
+
+// [42] 0x0e573d0 (1,567 B) — Material_BindShadersAndStates (`in@0xe573d0` = 0.34..0.46 ms, 551..626 calls/f)
+std::uint8_t PS4_SYSV_ABI GameEngine_Material_BindShadersAndStates(u8* mat, void* ctx10,
+                                                                   std::uint32_t sub_mat_id,
+                                                                   u8* draw_ctx) noexcept {
+    const bool xray =
+        Cmd294XRayEnabled() &&
+        ((((reinterpret_cast<std::uintptr_t>(mat) >> 5u) ^
+           g_cmd294_seed.load(std::memory_order_relaxed)) &
+          7u) == 0u);
+
+    using GetMatInfoFn = u8*(PS4_SYSV_ABI*)(void*);
+    auto* mvt0 = *reinterpret_cast<void** const*>(mat);
+    u8* const mat_info = reinterpret_cast<GetMatInfoFn>(mvt0[0x38 / 8])(mat);
+    const std::uint32_t info_8c =
+        (mat_info != nullptr) ? *reinterpret_cast<const std::uint32_t*>(mat_info + 0x8c) : 0u;
+
+    bool fade = false;
+    const std::int8_t b2b1 = static_cast<std::int8_t>(draw_ctx[0x2b1]);
+    if (b2b1 == 0 || (b2b1 == -1 && draw_ctx[0x2b0] == 0u)) {
+        // Exact match to `vucomiss 1.0f, [r15+0x2fc]; jbe false` (true iff 1.0f > f).
+        fade = (1.0f > *reinterpret_cast<const float*>(draw_ctx + 0x2fc));
+    }
+
+    const bool has_info_8c = (info_8c != 0u);
+    const bool g_5122740_zero = (*GuestPtr<const u8>(0x5122740ULL) == 0u);
+    const std::uint32_t pass_kind = *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x1c);
+    const std::uint32_t draw_flags = *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x1d8);
+
+    const bool is_pass_246 = (pass_kind == 2u || pass_kind == 4u || pass_kind == 6u);
+    const bool bump_cond = (fade || has_info_8c) && is_pass_246;
+    std::uint32_t arg7_base = (g_5122740_zero || has_info_8c) ? 1u : (fade ? 1u : 0u);
+    if ((draw_flags & 0x8000u) != 0u || bump_cond) {
+        arg7_base = 0u;
+    }
+
+    const std::uint32_t pass_variant = pass_kind + (bump_cond ? 1u : 0u);
+    *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x100) = pass_variant;
+
+    const std::uint32_t resolved_tess = *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x20);
+    const std::uint32_t f178 = *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x178);
+    std::uint32_t want_inst = (f178 >> 8u) & 1u;
+    const std::uint32_t arg7 =
+        (pass_variant > 9u && pass_variant < 16u && (draw_flags & 0x4000u) != 0u) ? 2u : arg7_base;
+
+    if (resolved_tess != 0u && want_inst != 0u && (f178 & 0x200u) == 0u) {
+        want_inst = 0u;
+    }
+    const std::uint32_t arg8 = ((f178 & 0x40u) == 0u) ? 1u : 0u;
+
+    struct ShaderPermOut {
+        void* p00;
+        void* p08;
+        void* p10;
+        void* p18;
+        void* p20;
+        std::uint32_t u28;
+        std::uint32_t u2c;
+    };
+    static_assert(sizeof(ShaderPermOut) == 0x30u);
+
+    using GetShaderPermFn = void(PS4_SYSV_ABI*)(ShaderPermOut*, void*, std::uint32_t, std::uint32_t,
+                                                std::uint32_t, void*, std::uint32_t, std::uint32_t,
+                                                std::uint32_t);
+    ShaderPermOut perm{};
+    {
+        void* const smgr = *reinterpret_cast<void**>(mat + 0x80);
+        auto* svt = *reinterpret_cast<void** const*>(smgr);
+        void* const pfn = svt[0x18 / 8];
+        const std::uint64_t tp0 = xray ? __rdtsc() : 0ULL;
+        reinterpret_cast<GetShaderPermFn>(pfn)(&perm, smgr, sub_mat_id, pass_variant, resolved_tess,
+                                               mat, arg7, arg8, want_inst);
+        if (xray) [[unlikely]] {
+            const std::uint64_t tp1 = __rdtsc();
+            if (tp1 >= tp0) RecordCmd294Sample(MakeCmd294Tag(0xF6ULL, pfn), tp1 - tp0);
+        }
+    }
+
+    if ((perm.p00 == nullptr || perm.p08 == nullptr) && want_inst != 0u) {
+        void* const smgr = *reinterpret_cast<void**>(mat + 0x80);
+        auto* svt = *reinterpret_cast<void** const*>(smgr);
+        void* const pfn = svt[0x18 / 8];
+        const std::uint32_t pv_retry = *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x100);
+        const std::uint64_t tp0 = xray ? __rdtsc() : 0ULL;
+        reinterpret_cast<GetShaderPermFn>(pfn)(&perm, smgr, sub_mat_id, pv_retry, resolved_tess,
+                                               mat, arg7, arg8, 0u);
+        if (xray) [[unlikely]] {
+            const std::uint64_t tp1 = __rdtsc();
+            if (tp1 >= tp0) RecordCmd294Sample(MakeCmd294Tag(0xF6ULL, pfn), tp1 - tp0);
+        }
+        want_inst = 0u;
+    }
+
+    if (perm.p00 == nullptr || perm.p08 == nullptr) {
+        return 0u;
+    }
+
+    *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x100) = perm.u28;
+    *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x104) = perm.u2c;
+    *reinterpret_cast<std::uint32_t*>(draw_ctx + 0x108) = want_inst & 1u;
+
+    {
+        u8* const cc = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(draw_ctx + 0x08));
+        using BindShaderProgFn = void(PS4_SYSV_ABI*)(void*, void*);
+        const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+        ResolveFn<BindShaderProgFn>(0x292f510ULL)(&perm, cc);
+        if (xray) [[unlikely]] {
+            const std::uint64_t t1 = __rdtsc();
+            if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x292f510ULL, t1 - t0);
+        }
+    }
+
+    u8* const state_blk = *reinterpret_cast<u8**>(draw_ctx + 0xf8);
+    if (u8* const flver_mat = *reinterpret_cast<u8**>(mat + 0x88)) {
+        const auto get_mat_name = [mat]() noexcept -> const void* {
+            return (*reinterpret_cast<const std::uint64_t*>(mat + 0x58) >= 8u)
+                       ? *reinterpret_cast<const void* const*>(mat + 0x40)
+                       : static_cast<const void*>(mat + 0x40);
+        };
+
+        // Inlined 0x21c5860 GXFlverMaterialParamOverride_InitLookupContext (26 B).
+        struct ParamLookupCtx {
+            void* p00;
+            const void* p08;
+        };
+        u8* const ctx1c0 = *reinterpret_cast<u8**>(draw_ctx + 0x1c0);
+        ParamLookupCtx lctx{ctx1c0 ? *reinterpret_cast<void**>(ctx1c0 + 0x08) : nullptr,
+                            get_mat_name()};
+        *reinterpret_cast<void**>(draw_ctx + 0x1e0) = &lctx;
+
+        using GetDrawCtx50Fn = void*(PS4_SYSV_ABI*)(void*);
+        auto* dvt = *reinterpret_cast<void** const*>(draw_ctx);
+        void* const dctx50 = reinterpret_cast<GetDrawCtx50Fn>(dvt[0x50 / 8])(draw_ctx);
+
+        {
+            using BindFlverParamsFn = void(PS4_SYSV_ABI*)(void*, void*, void*);
+            const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+            ResolveFn<BindFlverParamsFn>(0x21c3f60ULL)(flver_mat, state_blk, dctx50);
+            if (xray) [[unlikely]] {
+                const std::uint64_t t1 = __rdtsc();
+                if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x21c3f60ULL, t1 - t0);
+            }
+        }
+
+        u8* mat_cb_obj = nullptr;
+        if (*reinterpret_cast<void* const*>(mat + 0x98) != nullptr) {
+            u8* const cc = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(draw_ctx + 0x08));
+            const std::uint32_t slot_idx = *reinterpret_cast<const std::uint32_t*>(cc + 0x20a0);
+            mat_cb_obj = *reinterpret_cast<u8**>(mat + 0xa0) +
+                         static_cast<std::size_t>(slot_idx) * 40u;
+        }
+
+        if (mat_cb_obj == nullptr) {
+            u8* const light_mgr = *GuestPtr<u8*>(0x5540dd8ULL);
+            u8* const def_cb = *reinterpret_cast<u8**>(
+                *reinterpret_cast<u8**>(light_mgr + 0x6070) + 0x258);
+            u8* const cc = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(draw_ctx + 0x08));
+            *reinterpret_cast<u8**>(cc + 0x978) = def_cb;
+            auto& cb_lo = *reinterpret_cast<std::uint32_t*>(cc + 0x9d8);
+            if (cb_lo >= 2u) cb_lo = 2u;
+            auto& cb_hi = *reinterpret_cast<std::uint32_t*>(cc + 0x9dc);
+            if (cb_hi < 3u) cb_hi = 3u;
+            // Inlined 0x2169370 DSSetConstantBuffersDirtyMask(gnm, ..., slot=2, count=1).
+            u8* const gnm = *reinterpret_cast<u8**>(cc + 0x08);
+            *reinterpret_cast<std::uint64_t*>(gnm + 0x1978) |= (1ULL << 18u);
+            MarkGnmResourceUsage(def_cb, (1ULL << 2u) | 0x100000ULL);
+            *reinterpret_cast<u8**>(gnm + 0xd538) = def_cb;
+        } else {
+            if (void* const p188 = *reinterpret_cast<void**>(draw_ctx + 0x188)) {
+                auto* dvt2 = *reinterpret_cast<void** const*>(draw_ctx);
+                void* const d50 = reinterpret_cast<GetDrawCtx50Fn>(dvt2[0x50 / 8])(draw_ctx);
+                using SubEdb160Fn = void(PS4_SYSV_ABI*)(void*, void*, void*, void*, const void*,
+                                                        void*);
+                const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+                ResolveFn<SubEdb160Fn>(0x0edb160ULL)(p188, mat_cb_obj, ctx10, d50, get_mat_name(),
+                                                     *reinterpret_cast<void**>(mat + 0x88));
+                if (xray) [[unlikely]] {
+                    const std::uint64_t t1 = __rdtsc();
+                    if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x0edb160ULL, t1 - t0);
+                }
+            }
+            {
+                using SubEdca60Fn = void(PS4_SYSV_ABI*)(void*, void*, void*, const void*);
+                const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+                ResolveFn<SubEdca60Fn>(0x0edca60ULL)(
+                    mat + 0xe0, mat_cb_obj, *reinterpret_cast<void**>(draw_ctx + 0x1c0),
+                    get_mat_name());
+                if (xray) [[unlikely]] {
+                    const std::uint64_t t1 = __rdtsc();
+                    if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x0edca60ULL, t1 - t0);
+                }
+            }
+            if (mat[0x1d] != 0u) {
+                const std::uint32_t f170 = *reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x170);
+                const std::uint32_t v =
+                    ((f170 & 0x100u) != 0u && (f170 & 0x400u) == 0u) ? 1u : 0u;
+                // Inlined 0x0e4b0a0(mat_cb_obj, 8, 0, v).
+                if (u8* const buf = *reinterpret_cast<u8**>(mat_cb_obj + 0x08)) {
+                    *reinterpret_cast<std::uint32_t*>(buf + 0x80) = v;
+                }
+            }
+            auto* mvt1 = *reinterpret_cast<void** const*>(mat);
+            if (u8* const mi2 = reinterpret_cast<GetMatInfoFn>(mvt1[0x38 / 8])(mat)) {
+                const std::uint32_t no_anim = FlverMaterialHasActiveAnimParam(mi2) ? 0u : 1u;
+                // Inlined 0x0e4b0a0(mat_cb_obj, 0, 0, no_anim).
+                if (u8* const buf = *reinterpret_cast<u8**>(mat_cb_obj + 0x08)) {
+                    *reinterpret_cast<std::uint32_t*>(buf + 0x00) = no_anim;
+                }
+            }
+            {
+                u8* const cc = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(draw_ctx + 0x08));
+                using SubE4b0c0Fn = void(PS4_SYSV_ABI*)(void*, void*, std::uint32_t, std::uint32_t,
+                                                        std::uint32_t);
+                const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+                ResolveFn<SubE4b0c0Fn>(0x0e4b0c0ULL)(mat_cb_obj, cc, 2u, 2u, 2u);
+                if (xray) [[unlikely]] {
+                    const std::uint64_t t1 = __rdtsc();
+                    if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x0e4b0c0ULL, t1 - t0);
+                }
+            }
+        }
+
+        {
+            u8* const cc = *reinterpret_cast<u8**>(*reinterpret_cast<void**>(draw_ctx + 0x08));
+            using SubEddd20Fn = void(PS4_SYSV_ABI*)(void*, void*, void*);
+            const std::uint64_t t0 = xray ? __rdtsc() : 0ULL;
+            ResolveFn<SubEddd20Fn>(0x0eddd20ULL)(mat + 0xe0, cc, draw_ctx);
+            if (xray) [[unlikely]] {
+                const std::uint64_t t1 = __rdtsc();
+                if (t1 >= t0) RecordCmd294Sample((0x05ULL << 56u) | 0x0eddd20ULL, t1 - t0);
+            }
+        }
+    }
+
+    // Blend/depth state selection (inlined 0x229cab0, 75 B).
+    if ((mat[0x18] & 0x8du) == 0u ||
+        (*reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x1d8) & 0x20400u) != 0u) {
+        const u8* const fm = *reinterpret_cast<const u8* const*>(mat + 0x88);
+        const bool use_alt = (draw_ctx[0x174] == 0u) || (fm != nullptr && fm[0x91] != 0u);
+        u8* const gx_dev = *GuestPtr<u8*>(0x55406c8ULL);
+        u8* const state_tbl = *reinterpret_cast<u8**>(gx_dev + 0x250);
+        *reinterpret_cast<void**>(state_blk + 0x20) =
+            *reinterpret_cast<void**>(state_tbl + (use_alt ? 0x1d8 : 0x1d0));
+        state_blk[0x30] |= 0x2u;
+    } else {
+        u8* const light_mgr = *GuestPtr<u8*>(0x5540dd8ULL);
+        *reinterpret_cast<void**>(state_blk + 0x20) =
+            *reinterpret_cast<void**>(light_mgr + ((mat[0x1c] != 0u) ? 0x65a0 : 0x6598));
+        state_blk[0x30] |= 0x2u;
+        const u8* const fm = *reinterpret_cast<const u8* const*>(mat + 0x88);
+        std::uint8_t flags =
+            ((draw_ctx[0x178] & 4u) != 0u && (fm == nullptr || fm[0x90] == 0u)) ? 1u : 0u;
+        if (*reinterpret_cast<const std::uint32_t*>(draw_ctx + 0x1c) == 0xfu) {
+            flags |= 8u;
+        }
+        if (mat[0x29] != 0u) {
+            flags |= 4u;
+        } else if (mat[0x25] != 0u) {
+            flags |= 2u;
+        }
+        state_blk[0x28] = flags;
+    }
+
+    // Recompute material classification bitfield at mat + 0x18 (inlined 0x21c4200/0x21c4250/0x0edf990).
+    std::uint32_t cls = 1u;
+    if (u8* const fm = *reinterpret_cast<u8**>(mat + 0x88)) {
+        if (mat[0xe0] != 0u) {
+            cls = 8u;
+        } else if (FlverMaterialHasActiveAnimParam(fm)) {
+            cls = 2u;
+        } else if (fm[0x148] != 0u) {
+            cls = 0x40u;
+        } else if (fm[0xa7] != 0u) {
+            cls = 0x80u;
+        } else if (*reinterpret_cast<const std::uint32_t*>(fm + 0x8c) != 0u) {
+            cls = 4u;
+        }
+    }
+    if (*reinterpret_cast<const std::uint32_t*>(mat + 0x18) != cls) {
+        *reinterpret_cast<std::uint32_t*>(mat + 0x18) = cls;
+        if (u8* const p78 = *reinterpret_cast<u8**>(mat + 0x78)) {
+            using NotifyClsFn = void(PS4_SYSV_ABI*)(void*);
+            auto* nvt = *reinterpret_cast<void** const*>(p78);
+            reinterpret_cast<NotifyClsFn>(nvt[0x10 / 8])(p78);
+        }
+    }
+    return 1u;
+}
+
+// ============================================================================
+// Batch 12 — Scene Submission Core: GXLinearBuf (`0x00e45620`/`0x00e45560`),
+// Zero-Div GXCmdStream_AllocCmd (`0x02289bb0`), GXCmdQueue_PushOp3 (`0x0228e6a0`),
+// & InstancingManager_AddInstance (`0x02259f10`)
+// ============================================================================
+
+// [43] 0x00e45620 (34 B) — GXLinearBuf_Avail
+std::size_t PS4_SYSV_ABI GameEngine_GXLinearBuf_Avail(const u8* buf,
+                                                      std::uint32_t align) noexcept {
+    const std::uintptr_t end = *reinterpret_cast<const std::uintptr_t*>(buf + 0x20);
+    const std::uintptr_t cur = *reinterpret_cast<const std::uintptr_t*>(buf + 0x28);
+    const std::uintptr_t a = static_cast<std::uintptr_t>(align);
+    const std::uintptr_t aligned = (cur + a - 1u) & (~a + 1u);
+    const std::int32_t diff = static_cast<std::int32_t>(end - aligned);
+    return (diff < 0) ? 0u : static_cast<std::size_t>(diff);
+}
+
+// [44] 0x00e45560 (190 B) — GXLinearBuf_Alloc
+u8* PS4_SYSV_ABI GameEngine_GXLinearBuf_Alloc(u8* buf, std::size_t bytes,
+                                              std::uint32_t align) noexcept {
+    const std::uintptr_t end = *reinterpret_cast<const std::uintptr_t*>(buf + 0x20);
+    std::uintptr_t cur = *reinterpret_cast<const std::uintptr_t*>(buf + 0x28);
+    const std::uintptr_t a = static_cast<std::uintptr_t>(align);
+    const std::uintptr_t neg_a = ~a + 1u;
+    const std::uintptr_t aligned0 = (cur + a - 1u) & neg_a;
+    const std::int32_t diff = static_cast<std::int32_t>(end - aligned0);
+    const std::size_t avail = (diff < 0) ? 0u : static_cast<std::size_t>(diff);
+
+    if (avail < bytes) [[unlikely]] {
+        const std::size_t chunk_sz =
+            std::max<std::size_t>(*reinterpret_cast<const std::uint32_t*>(buf + 0x08), bytes);
+        const std::size_t chunk_al =
+            std::max<std::size_t>(*reinterpret_cast<const std::uint32_t*>(buf + 0x0c), a);
+        void* const alloc = *reinterpret_cast<void**>(buf + 0x00);
+        u8* const chunk = static_cast<u8*>(CallAllocAligned(alloc, chunk_sz, chunk_al));
+        *reinterpret_cast<u8**>(buf + 0x18) = chunk;
+        if (chunk == nullptr) [[unlikely]] {
+            *reinterpret_cast<std::uint64_t*>(buf + 0x28) = 0ULL;
+            *reinterpret_cast<std::uint64_t*>(buf + 0x20) = 0ULL;
+            return nullptr;
+        }
+        *reinterpret_cast<std::uint32_t*>(buf + 0x10) += 1u;
+        cur = reinterpret_cast<std::uintptr_t>(chunk);
+        *reinterpret_cast<std::uintptr_t*>(buf + 0x20) = cur + chunk_sz;
+        *reinterpret_cast<std::uintptr_t*>(buf + 0x28) = cur;
+    } else if (cur == 0u) [[unlikely]] {
+        return nullptr;
+    }
+
+    const std::uintptr_t res = (cur + a - 1u) & neg_a;
+    *reinterpret_cast<std::uintptr_t*>(buf + 0x28) = res + bytes;
+    *reinterpret_cast<std::uint32_t*>(buf + 0x14) += 1u;
+    return reinterpret_cast<u8*>(res);
+}
+
+// [45] 0x02289bb0 (234 B) — GXCmdStream_AllocCmd (zero hardware `div` for power-of-2 align)
+u8* PS4_SYSV_ABI GameEngine_GXCmdStream_AllocCmd(u8* stream, std::uint32_t op,
+                                                 std::uint32_t payload_bytes,
+                                                 std::size_t align) noexcept {
+    const std::size_t aligned_len = static_cast<std::size_t>((payload_bytes + 7u) & 0xFFFFFFFCu);
+    u8* const lin_buf = stream + 0x08;
+    u8** chain_link = nullptr;
+
+    if (*reinterpret_cast<void* const*>(stream + 0x20) != nullptr) [[likely]] {
+        const std::size_t avail = GameEngine_GXLinearBuf_Avail(lin_buf, 4u);
+        const std::size_t need = align + aligned_len + 8u;
+        if (avail < need) [[unlikely]] {
+            u8* const jmp_pkt = GameEngine_GXLinearBuf_Alloc(lin_buf, 0xcu, 4u);
+            jmp_pkt[0] = 0xFEu;
+            *reinterpret_cast<std::uint16_t*>(jmp_pkt + 2) = 0xcu;
+            const std::uintptr_t rem4 = (reinterpret_cast<std::uintptr_t>(jmp_pkt) + 4u) & 3u;
+            const std::uint8_t pad4 = rem4 ? static_cast<std::uint8_t>(4u - rem4) : 0u;
+            jmp_pkt[1] = pad4;
+            chain_link = reinterpret_cast<u8**>(jmp_pkt + 4u + pad4);
+            *chain_link = nullptr;
+        }
+    }
+
+    const std::size_t pkt_bytes = align + aligned_len - 4u;
+    u8* const pkt = GameEngine_GXLinearBuf_Alloc(lin_buf, pkt_bytes, 4u);
+    pkt[0] = static_cast<std::uint8_t>(op);
+    *reinterpret_cast<std::uint16_t*>(pkt + 2) = static_cast<std::uint16_t>(pkt_bytes);
+
+    const std::uintptr_t p4 = reinterpret_cast<std::uintptr_t>(pkt) + 4u;
+    std::size_t rem = 0u;
+    if ((align & (align - 1u)) == 0u) [[likely]] {
+        rem = p4 & (align - 1u);
+    } else {
+        rem = p4 % align;
+    }
+    pkt[1] = rem ? static_cast<std::uint8_t>(align - rem) : 0u;
+
+    if (chain_link != nullptr) [[unlikely]] {
+        *chain_link = pkt;
+    }
+    return pkt;
+}
+
+// [46] 0x0228e6a0 (253 B) — GXCmdQueue_PushOp3 (direct AllocCmd + 63/64 inline PushItem)
+void PS4_SYSV_ABI GameEngine_GXCmdQueue_PushOp3(u8* pass_ctx, void* obj,
+                                                const void* arg16) noexcept {
+    u8* const q = *reinterpret_cast<u8**>(pass_ctx + 0x450);
+    u8* const pkt = GameEngine_GXCmdStream_AllocCmd(q, 3u, 0x18u, 4u);
+    u8* dst = nullptr;
+
+    if (pkt != nullptr) [[likely]] {
+        if (pass_ctx[0x401] != 0u) {
+            const std::uint32_t sk =
+                (*reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x110) << 28u) |
+                ((*reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x114) & 0x3Fu) << 22u) |
+                ((*reinterpret_cast<const std::uint32_t*>(pass_ctx + 0x118) & 0x3Fu) << 16u) |
+                static_cast<std::uint32_t>(
+                    *reinterpret_cast<const std::uint16_t*>(pass_ctx + 0x11c));
+            const std::uint8_t f11 = pass_ctx[0x403];
+            const std::uint8_t f10 = (f11 != 0u) ? 0u : (pass_ctx[0x402] != 0u ? 1u : 0u);
+
+            u8* const q2 = *reinterpret_cast<u8**>(pass_ctx + 0x450);
+            const std::uint32_t cnt = *reinterpret_cast<const std::uint32_t*>(q2 + 0x7c);
+            const std::uint32_t cap = *reinterpret_cast<const std::uint32_t*>(q2 + 0x78);
+            if (cnt < cap) [[likely]] {
+                auto* const arr = *reinterpret_cast<GXCmdQueueItem**>(q2 + 0x70);
+                arr[cnt].sort_key = sk;
+                arr[cnt].stream = pkt;
+                arr[cnt].flag10 = f10;
+                arr[cnt].flag11 = f11;
+                *reinterpret_cast<std::uint32_t*>(q2 + 0x7c) = cnt + 1u;
+            } else {
+                GXCmdQueueItem qitem{};
+                qitem.sort_key = sk;
+                qitem.stream = pkt;
+                qitem.flag10 = f10;
+                qitem.flag11 = f11;
+                using PushItemFn = void(PS4_SYSV_ABI*)(void*, const void*);
+                ResolveFn<PushItemFn>(0x2289ca0ULL)(q2, &qitem);
+            }
+            pass_ctx[0x401] = 0u;
+        }
+        dst = pkt + 4u + pkt[1];
+    }
+
+    *reinterpret_cast<void**>(dst + 0x00) = obj;
+    std::memcpy(dst + 0x08, arg16, 16u);
+}
+
+// [47] 0x02259f10 (778 B) — InstancingManager_AddInstance (zero GetHeapProps + inline push_back)
+void PS4_SYSV_ABI GameEngine_InstancingManager_AddInstance(u8* inst_mgr, void* item_ptr) noexcept {
+    if (item_ptr == nullptr) [[unlikely]] {
+        return;
+    }
+
+    const std::uint64_t key_ptr = *reinterpret_cast<const std::uint64_t*>(item_ptr);
+    const std::int16_t key_sub =
+        *reinterpret_cast<const std::int16_t*>(static_cast<const u8*>(item_ptr) + 0x18);
+
+    u8* const head = *reinterpret_cast<u8**>(inst_mgr + 0x10);
+    u8* node = *reinterpret_cast<u8**>(head + 0x08);
+    u8* lb = head;
+    while (node[0x19] == 0u) {
+        const std::uint64_t nk = *reinterpret_cast<const std::uint64_t*>(node + 0x20);
+        const std::int16_t ns = *reinterpret_cast<const std::int16_t*>(node + 0x28);
+        if (nk < key_ptr || (nk == key_ptr && ns < key_sub)) {
+            node = *reinterpret_cast<u8**>(node + 0x10);
+        } else {
+            lb = node;
+            node = *reinterpret_cast<u8**>(node + 0x00);
+        }
+    }
+
+    if (lb != head) {
+        const std::uint64_t lk = *reinterpret_cast<const std::uint64_t*>(lb + 0x20);
+        const std::int16_t ls = *reinterpret_cast<const std::int16_t*>(lb + 0x28);
+        if (key_ptr > lk || (key_ptr == lk && key_sub >= ls)) {
+            u8* const bucket = *reinterpret_cast<u8**>(lb + 0x30);
+            void** const end_p = *reinterpret_cast<void***>(bucket + 0x10);
+            void** const cap_p = *reinterpret_cast<void***>(bucket + 0x18);
+            if (end_p < cap_p) [[likely]] {
+                *end_p = item_ptr;
+                *reinterpret_cast<void***>(bucket + 0x10) = end_p + 1;
+            } else {
+                using PushBackFn = void(PS4_SYSV_ABI*)(void*, void**);
+                void* tmp = item_ptr;
+                ResolveFn<PushBackFn>(0x225c0f0ULL)(bucket, &tmp);
+            }
+            return;
+        }
+    }
+
+    // New bucket for (key_ptr, key_sub): preserve exact 3-object FromSoftware TLSF ownership.
+    void* const heap = *GuestPtr<void*>(0x5540688ULL);
+    u8* const bucket = static_cast<u8*>(CallAllocAligned(heap, 0x28u, 8u));
+    if (bucket != nullptr) [[likely]] {
+        if (!NativeOptActive()) {
+            using GetHeapPropsFn = void(PS4_SYSV_ABI*)(void*, void*, std::uint32_t);
+            auto* hvt = *reinterpret_cast<void** const*>(heap);
+            alignas(8) u8 props[0x28]{};
+            reinterpret_cast<GetHeapPropsFn>(hvt[0x20 / 8])(props, heap, 0u);
+        }
+        void** const arr = static_cast<void**>(CallAllocAligned(heap, 0x20u, 8u));
+        arr[0] = item_ptr;
+        *reinterpret_cast<void***>(bucket + 0x08) = arr;
+        *reinterpret_cast<void***>(bucket + 0x10) = arr + 1;
+        *reinterpret_cast<void***>(bucket + 0x18) = arr + 4;
+        *reinterpret_cast<void**>(bucket + 0x20) = heap;
+    }
+
+    void* const tree_alloc = *reinterpret_cast<void**>(inst_mgr + 0x20);
+    u8* const rb = static_cast<u8*>(CallAllocAligned(tree_alloc, 0x38u, 8u));
+    *reinterpret_cast<u8**>(rb + 0x00) = head;
+    *reinterpret_cast<u8**>(rb + 0x08) = head;
+    *reinterpret_cast<u8**>(rb + 0x10) = head;
+    rb[0x18] = 0u;
+    rb[0x19] = 0u;
+    *reinterpret_cast<std::uint64_t*>(rb + 0x20) = key_ptr;
+    *reinterpret_cast<std::int16_t*>(rb + 0x28) = key_sub;
+    *reinterpret_cast<u8**>(rb + 0x30) = bucket;
+
+    alignas(8) u8 insert_out[16]{};
+    using RbInsertFn = void(PS4_SYSV_ABI*)(void*, void*, const void*, void*);
+    ResolveFn<RbInsertFn>(0x225c1d0ULL)(insert_out, inst_mgr + 0x08, rb + 0x20, rb);
 }
 
 } // extern "C"

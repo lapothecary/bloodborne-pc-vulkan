@@ -360,8 +360,11 @@ int main() {
     BbSettings::Load();
     assert(s.camera_fov.load() == BbSettings::Values::CameraFovMax);
     assert(s.camera_distance.load() == 135);
+    setenv("BB_CAMERA_DISTANCE", "3.50", 1);
+    BbSettings::Load();
+    assert(s.camera_distance.load() == BbSettings::Values::CameraDistanceMax);
     setenv("BB_CAMERA_FOV", "10", 1);
-    setenv("BB_CAMERA_DISTANCE", "0.50", 1);
+    setenv("BB_CAMERA_DISTANCE", "0.10", 1);
     BbSettings::Load();
     assert(s.camera_fov.load() == BbSettings::Values::CameraFovMin);
     assert(s.camera_distance.load() == BbSettings::Values::CameraDistanceMin);
@@ -387,7 +390,8 @@ int main() {
     assert(BbCameraFollow::ComputeTargetDistance(4.0f, 100) == 4.0f);
     assert(std::fabs(BbCameraFollow::ComputeTargetDistance(4.0f, 125) - 5.0f) < 1e-5f);
     assert(std::fabs(BbCameraFollow::ComputeTargetDistance(6.0f, 125) - 7.5f) < 1e-5f);
-    assert(std::fabs(BbCameraFollow::ComputeTargetDistance(4.0f, 75) - 3.0f) < 1e-5f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetDistance(4.0f, 25) - 1.0f) < 1e-5f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetDistance(4.0f, 250) - 10.0f) < 1e-5f);
 
     const float hfov_16_9 = BbCameraFollow::EffectiveHorizontalFovDegrees(43.0f, 16.0f / 9.0f);
     const float hfov_16_10 = BbCameraFollow::EffectiveHorizontalFovDegrees(43.0f, 16.0f / 10.0f);
@@ -397,6 +401,18 @@ int main() {
     assert(std::fabs(hfov_16_10 - hfov_16_9) < 1e-4f); // Vert+ preserves horizontal FOV on narrow displays
     assert(std::fabs(hfov_21_9 - 85.174f) < 0.05f);
     assert(std::fabs(hfov_59_16_9 - 90.332f) < 0.05f);
+
+    // Switching native_dof_mode back from 1 (True Distance) to 0 (Default) must overwrite bbport.ini.
+    s.native_dof_mode = 1;
+    s.native_postfx_tuning_chosen = true;
+    BbSettings::Save();
+    assert(Read(path).find("native_dof_mode=1\n") != std::string::npos);
+    s.native_dof_mode = 0;
+    BbSettings::Save();
+    assert(Read(path).find("native_dof_mode=0\n") != std::string::npos);
+    s.native_dof_mode = 1;
+    BbSettings::Load();
+    assert(s.native_dof_mode.load() == 0);
 
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");

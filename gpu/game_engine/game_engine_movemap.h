@@ -166,6 +166,12 @@ void PS4_SYSV_ABI GameEngine_EmevdCondGroup_Eval(void* grp, void* step_arg, void
 void* PS4_SYSV_ABI GameEngine_HkHardwareInfo_Create() noexcept;
 void PS4_SYSV_ABI GameEngine_EmevdCond_EventFlag_Eval(void* cond, void* step_arg, void* ev) noexcept;
 std::uint8_t PS4_SYSV_ABI GameEngine_EventFlagMan_GetFlag(void* self_unused, std::int32_t flag_id) noexcept;
+std::int32_t PS4_SYSV_ABI GameEngine_EmevdEvent_EvalCondGroupById(void* grp_list_hdr, std::int8_t group_id) noexcept;
+void* PS4_SYSV_ABI GameEngine_WorldChrMan_FindEntityById(std::int32_t entity_id, std::int32_t unused_esi,
+                                                         std::int32_t* out_err) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdCond_CondGroup_Eval(void* cond, void* step_arg, void* ev) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdCond_EntityState_Eval(void* cond, void* step_arg, void* ev) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdCond_ChrAction_Eval(void* cond, void* step_arg, void* ev) noexcept;
 
 } // extern "C"
 

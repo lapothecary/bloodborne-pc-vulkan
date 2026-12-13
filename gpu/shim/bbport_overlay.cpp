@@ -44,6 +44,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "sdl_window.h"
 #include "cloth_exp/cloth_exp_registry.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
+#include "game_engine/game_engine_adhoc_gx.h"
 #include "game_engine/game_engine_gfx_loc.h"
 #include "game_engine/game_engine_havok.h"
 #include "game_engine/game_engine_menu.h"
@@ -3501,6 +3502,18 @@ void DrawSettingsTabBody(bool& keep_open) {
             "Вкл: всегда показывает и центрирует курсор при открытии меню. "
             "Выкл: полностью отключает курсор и наведение во всех игровых меню (в этом меню Insert курсор работает всегда)."));
 
+        bool tips_timer = s.loading_tips_timer.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(BbSettings::MenuText("Loading screen tips timer (12s)",
+                                                 "Таймер подсказок загрузки (12 сек)"),
+                            &tips_timer)) {
+            s.loading_tips_timer.store(tips_timer, std::memory_order_relaxed);
+            BbFastLoad::SyncLoadingTipsTimer(tips_timer);
+            BbSettings::Save();
+        }
+        Hint(BbSettings::MenuText(
+            "Keep the original 12-second minimum loading screen timer to read item lore tips (Off = instant close when loaded).",
+            "Оставить оригинальный 12-секундный таймер для чтения описаний на экране загрузки (Выкл = мгновенный вход после загрузки)."));
+
         // Show live connected SDL3 gamepad status
         std::string connected_pad_name;
         if (SDL_WasInit(SDL_INIT_GAMEPAD)) {
@@ -3561,9 +3574,9 @@ void DrawSettingsTabBody(bool& keep_open) {
             std::snprintf(
                 fov_hint, sizeof(fov_hint),
                 BbSettings::MenuText(
-                    "Vertical FOV (default 43 deg = 70 deg horiz. at 16:9). Current horizontal FOV: %d deg. "
+                    "Vertical FOV (default 45 deg = 73 deg horiz. at 16:9). Current horizontal FOV: %d deg. "
                     "Applied live without restarting; cutscenes and Monocular stay untouched.",
-                    "Вертикальный FOV (по умолч. 43 град. = 70 град. гориз. при 16:9). Текущий горизонтальный FOV: %d град. "
+                    "Вертикальный FOV (по умолч. 45 град. = 73 град. гориз. при 16:9). Текущий горизонтальный FOV: %d град. "
                     "Применяется на лету без перезапуска; катсцены и монокль не затронуты."),
                 hfov);
             Hint(fov_hint);
@@ -6873,6 +6886,61 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                                          r.tot_ms, r.t0_ms, r.max_ms, r.calls, r.items);
                         }
                         log_out += '\n';
+                    }
+                    if (mx_seeded && log_df > 0 && cyc_per_ms > 0.0 && BbGameEngine::Enabled()) {
+                        const BbGameEngine::Cmd294XRaySnapshot c294 =
+                            BbGameEngine::ConsumeCmd294XRaySnapshot();
+                        if (c294.count > 0) {
+                            log_out += "Cmd294XRay/f:";
+                            const std::size_t show294 = std::min<std::size_t>(c294.count, 44u);
+                            for (std::size_t k = 0; k < show294; ++k) {
+                                const auto& r = c294.rows[k];
+                                const double ms = (double(r.cycles) / cyc_per_ms) / double(log_df);
+                                const double cnt = double(r.calls) / double(log_df);
+                                const std::uint32_t kind = static_cast<std::uint32_t>(r.tag >> 56u);
+                                const std::uint64_t off = r.tag & 0x00FFFFFFFFFFFFFFULL;
+                                if (kind == 0xFEu) {
+                                    AppendLogFmt(log_out, "%s replay=%.2f(%.0fc)", k ? " |" : "", ms, cnt);
+                                } else if (kind == 0xFFu) {
+                                    AppendLogFmt(log_out, "%s ovfl=%.2f(%.0fc)", k ? " |" : "", ms, cnt);
+                                } else if (kind == 0x01u) {
+                                    AppendLogFmt(log_out, "%s prep=%.2f(%.0fc)", k ? " |" : "", ms, cnt);
+                                } else if (kind == 0x02u || kind == 0x06u || kind == 0x07u) {
+                                    AppendLogFmt(log_out, "%s op%u=%.2f(%.0fc)", k ? " |" : "", kind, ms, cnt);
+                                } else if (kind == 0x05u) {
+                                    AppendLogFmt(log_out, "%s in@0x%llx=%.2f(%.0fc)", k ? " |" : "",
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                } else if (kind == 0xF0u) {
+                                    AppendLogFmt(log_out, "%s sfx@0x%llx=%.2f(%.0fc)", k ? " |" : "",
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                } else if (kind == 0xF1u) {
+                                    AppendLogFmt(log_out, "%s mat@0x%llx=%.2f(%.0fc)", k ? " |" : "",
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                } else if (kind == 0xF2u) {
+                                    AppendLogFmt(log_out, "%s pass@0x%llx=%.2f(%.0fc)", k ? " |" : "",
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                } else if (kind == 0xF3u) {
+                                    AppendLogFmt(log_out, "%s lis@0x%llx=%.2f(%.0fc)", k ? " |" : "",
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                } else if (kind == 0xF4u) {
+                                    AppendLogFmt(log_out, "%s emit@0x%llx=%.2f(%.0fc)", k ? " |" : "",
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                } else if (kind == 0xF5u) {
+                                    AppendLogFmt(log_out, "%s item@0x%llx=%.2f(%.0fc)", k ? " |" : "",
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                } else if (kind == 0xF6u) {
+                                    AppendLogFmt(log_out, "%s perm@0x%llx=%.2f(%.0fc)", k ? " |" : "",
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                } else if (kind == 0xF8u) {
+                                    AppendLogFmt(log_out, "%s opF8=%.2f(%.0fc)", k ? " |" : "", ms, cnt);
+                                } else {
+                                    AppendLogFmt(log_out, "%s op%u@0x%llx=%.2f(%.0fc)",
+                                                 k ? " |" : "", kind,
+                                                 static_cast<unsigned long long>(off), ms, cnt);
+                                }
+                            }
+                            log_out += '\n';
+                        }
                     }
                     static std::array<std::uint64_t, 9> prev_ao{};
                     std::array<std::uint64_t, 9> cur_ao{};

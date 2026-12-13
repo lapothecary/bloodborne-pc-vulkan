@@ -336,7 +336,7 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
     if (size<16 || memcmp(src,"GFX",3)) return 0;
     const size_t rect=(5+4*(src[8]>>3)+7)/8, first=8+rect+4;
     unsigned code; size_t body,len,next;
-    long top_sp=-1, ctrl_sp=-1, lang_sp=-1, env_sp=-1, sb_cid=-1, arrow_cid=-1;
+    long top_sp=-1, ctrl_sp=-1, lang_sp=-1, env_sp=-1, sb_cid=-1, arrow_cid=-1, slider_text_cid=-1;
     for (size_t at=first; opt_swf_tag(src,at,size,&code,&body,&len,&next) && code; at=next) {
         if (code==76 && len>=2) {
             size_t p=body+2;
@@ -352,6 +352,7 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
             }
         } else if (code==39 && len>=4) {
             size_t inner,ilen,inext; unsigned c;
+            int has_right_arrow=0; long sp_text0=-1;
             for (size_t t=body+4; opt_swf_tag(src,t,next,&c,&inner,&ilen,&inext) && c; t=inext) {
                 if ((c==26 || c==70) && ilen>=5 && (src[inner]&0x02) && !(c==70 && (src[inner+1]&0x08))) {
                     const char *nm=opt_place_name(src+inner,c,ilen);
@@ -359,10 +360,16 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
                     if (nm && co+2<=ilen) {
                         const unsigned cid=(unsigned)src[inner+co] | ((unsigned)src[inner+co+1]<<8);
                         if (sb_cid<0 && !strcmp(nm,"ScrollBarV")) sb_cid=(long)cid;
-                        else if (arrow_cid<0 && !strcmp(nm,"RightArrow")) arrow_cid=(long)cid;
+                        else if (!strcmp(nm,"RightArrow")) {
+                            if (arrow_cid<0) arrow_cid=(long)cid;
+                            has_right_arrow=1;
+                        } else if (!strcmp(nm,"Text_0")) {
+                            sp_text0=(long)cid;
+                        }
                     }
                 }
             }
+            if (has_right_arrow && sp_text0>=0 && slider_text_cid<0) slider_text_cid=sp_text0;
         }
     }
     if (top_sp<0 || ctrl_sp<0 || lang_sp<0 || env_sp<0 || sb_cid<0 || arrow_cid<0) return 0;
@@ -684,6 +691,25 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
         free(sp.data); free(cur);
         if (!ok) return 0;
         cur=nxt; cur_sz=nxt_sz;
+    }
+
+    /* 7. Widen `Widgets/Slider/Text_0` (DefineEditText 63) in-place from 36.9 px (2 digits max)
+     *    to 55.9 px (same center x = 16.45 px inside the 56.3 px value box) and disable WordWrap /
+     *    Multiline so 3-digit values like Camera Distance `100..250` never clip the third digit. */
+    if (slider_text_cid>=0) {
+        static const uint8_t kOrigRect[7]={0x5f,0xd8,0x57,0x5f,0x61,0x37,0x80}; /* [-40..698, -40..623] */
+        static const uint8_t kWideRect[7]={0x5f,0x1a,0x6f,0x1f,0x61,0x37,0x80}; /* [-230..888, -40..623] */
+        const size_t cur_rect=(5+4*(cur[8]>>3)+7)/8, cur_first=8+cur_rect+4;
+        for (size_t at=cur_first; opt_swf_tag(cur,at,cur_sz,&code,&body,&len,&next) && code; at=next) {
+            if (code==37 && len>=11) {
+                const unsigned cid=(unsigned)cur[body] | ((unsigned)cur[body+1]<<8);
+                if ((long)cid==slider_text_cid && !memcmp(cur+body+2,kOrigRect,7)) {
+                    memcpy(cur+body+2,kWideRect,7);
+                    cur[body+9] &= (uint8_t)~0x60u; /* clear WordWrap (0x40) | Multiline (0x20) */
+                    break;
+                }
+            }
+        }
     }
 
     *out_buf=cur;
