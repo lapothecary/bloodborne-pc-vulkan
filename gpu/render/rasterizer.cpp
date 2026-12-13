@@ -2997,10 +2997,25 @@ bool Rasterizer::ConsumeFusedGammaDisplay(VAddr display_addr, FusedGammaDisplay&
     if (!fused_gamma_display.valid || fused_gamma_display.display_addr != display_addr) {
         return false;
     }
-    const u64 cur_ui_gen = upscaler ? upscaler->UiGeneration() : 0ull;
-    const u64 cur_reg_gen = texture_cache.RegistryGeneration();
-    if (fused_gamma_display.ui_generation != cur_ui_gen ||
-        fused_gamma_display.registry_generation != cur_reg_gen) {
+    // Validate only the actual backing resources of this fused pass (NOT global
+    // `texture_cache.RegistryGeneration()`, which bumps inside FlipTask -> OnSubmit() whenever
+    // unrelated streamed world textures are created/freed, which would otherwise discard the
+    // fused pass and cause Presenter to show the unwritten black DisplayBuffer).
+    if (fused_gamma_display.src_from_upscaler) {
+        const u64 cur_ui_gen = upscaler ? upscaler->UiGeneration() : 0ull;
+        if (fused_gamma_display.ui_generation != cur_ui_gen) {
+            fused_gamma_display = {};
+            return false;
+        }
+    } else if (fused_gamma_display.src_image_id &&
+               !texture_cache.TryGetImage(fused_gamma_display.src_image_id,
+                                          fused_gamma_display.src_image_uid)) {
+        fused_gamma_display = {};
+        return false;
+    }
+    if (fused_gamma_display.lut1d_image_id &&
+        !texture_cache.TryGetImage(fused_gamma_display.lut1d_image_id,
+                                   fused_gamma_display.lut1d_image_uid)) {
         fused_gamma_display = {};
         return false;
     }
@@ -4242,12 +4257,26 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 vk::Format src_fmt{};
                 vk::ComponentMapping src_map{};
                 bool has_src_params = false;
-                if (upscaler->Enabled() && upscaler->IsDisplayRedirected()) {
+                const bool src_from_upscaler = upscaler->Enabled() && upscaler->IsDisplayRedirected();
+                if (src_from_upscaler) {
                     src_ext = upscaler->UiExtent();
                     has_src_params = upscaler->LastSampledViewParams(src_fmt, src_map);
                 } else {
                     const auto& cb_img = texture_cache.GetImage(cb_descs[0].first);
                     src_ext = vk::Extent2D{cb_img.info.size.width, cb_img.info.size.height};
+                }
+                VideoCore::ImageId sampled_ids[2]{};
+                u64 sampled_uids[2]{};
+                u32 sampled_found = 0u;
+                for (const auto bid : bound_images) {
+                    if (!bid || bid == cb_descs[0].first || bid == db_desc.first) {
+                        continue;
+                    }
+                    sampled_ids[sampled_found] = bid;
+                    sampled_uids[sampled_found] = texture_cache.GetImageUntouched(bid).image_uid;
+                    if (++sampled_found == 2u) {
+                        break;
+                    }
                 }
                 {
                     std::scoped_lock lock{fused_gamma_mutex};
@@ -4261,8 +4290,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         .has_src_view_params = has_src_params,
                         .lut1d_view = image_infos[1].imageView,
                         .lut1d_layout = image_infos[1].imageLayout,
+                        .src_image_id = src_from_upscaler ? VideoCore::ImageId{} : sampled_ids[0],
+                        .src_image_uid = src_from_upscaler ? 0ull : sampled_uids[0],
+                        .lut1d_image_id = sampled_ids[1],
+                        .lut1d_image_uid = sampled_uids[1],
                         .ui_generation = upscaler ? upscaler->UiGeneration() : 0ull,
-                        .registry_generation = texture_cache.RegistryGeneration(),
+                        .src_from_upscaler = src_from_upscaler,
                         // When cb0 is Unorm, ps_38d65b32 stored sRGB-encoded LUT bytes directly and
                         // Presenter's B8G8R8A8Srgb view HW-decoded sRGB->Linear; replicate that in EncodePass.
                         .needs_srgb_decode = (cb_nfmt == Gcn::NumberFormat::Unorm),
