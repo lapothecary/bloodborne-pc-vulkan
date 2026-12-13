@@ -306,11 +306,9 @@ bool TemporalUpscaler::Active() const {
 }
 
 bool TemporalUpscaler::ReactiveOn() const {
-    // FSR 4 takes no reactive mask itself: the mask blends its output afterwards
-    // (RecordFsr4Reactive).
-    // DLSS takes no reactive mask.
-    return BbSettings::Get().reactive && !BbToggle::Disabled(1u << 27) && !UseDlss() &&
-           BbSettings::EffectiveUpscaler() != BbSettings::UpscalerTaa;
+    // FSR 4 takes no reactive mask itself (blended afterwards by RecordFsr4Reactive).
+    // DLSS takes no reactive mask. FSR 3.1 and native TAA/TAAU consume reactive_view directly.
+    return BbSettings::Get().reactive && !BbToggle::Disabled(1u << 27) && !UseDlss();
 }
 
 void TemporalUpscaler::RecordFsr4Reactive(vk::CommandBuffer cmdbuf, vk::ImageView color, u32 w,
@@ -453,8 +451,8 @@ bool TemporalUpscaler::RasterScaling() const {
 }
 
 bool TemporalUpscaler::OnFrameStart() {
-    // bbport: BB_PRESET_FILE=<file> holding "preset [output [upscaler [aspect]]]" numbers, read about
-    // once a second: switches them like the menu does (scripted tests of live changes).
+    // bbport: BB_PRESET_FILE=<file> holding "preset [output [upscaler [aspect [aa_mode]]]]"
+    // numbers, read about once a second: switches them like the menu does (scripted live tests).
     static const char* preset_file = std::getenv("BB_PRESET_FILE");
     if (preset_file && ++preset_file_frames % 64 == 0) {
         if (FILE* f = std::fopen(preset_file, "r")) {
@@ -462,13 +460,15 @@ bool TemporalUpscaler::OnFrameStart() {
             int output = -1;
             int provider = -1;
             int aspect = -1;
-            const int fields = std::fscanf(f, "%d %d %d %d", &value, &output, &provider, &aspect);
+            int aa_req = -1;
+            const int fields =
+                std::fscanf(f, "%d %d %d %d %d", &value, &output, &provider, &aspect, &aa_req);
             if (fields >= 1 && value >= 0 &&
                 value < BbSettings::PresetCount) {
                 BbSettings::Get().preset.store(value);
             }
             // A fourth number: the aspect ratio (BbSettings::Aspect), before the output's number.
-            if (fields == 4 && aspect >= 0 && aspect < BbSettings::AspectCount) {
+            if (fields >= 4 && aspect >= 0 && aspect < BbSettings::AspectCount) {
                 BbSettings::Get().aspect.store(aspect);
             }
             // The output: its number in the current aspect ratio's list.
@@ -478,6 +478,9 @@ bool TemporalUpscaler::OnFrameStart() {
             }
             if (fields >= 3 && provider >= 0 && provider < BbSettings::UpscalerCount) {
                 BbSettings::Get().upscaler.store(provider);
+            }
+            if (fields >= 5 && aa_req >= 0 && aa_req < BbSettings::AaCount) {
+                BbSettings::Get().aa_mode.store(aa_req);
             }
             std::fclose(f);
         }
@@ -527,24 +530,21 @@ bool TemporalUpscaler::OnFrameStart() {
         taa_size_fallback = false;
         taa_fallback_logged = false;
     }
-    // Native TAA requires render == output (1:1). When the player raises Output Resolution above
-    // the startup render size (or sets BB_RENDER_RES != output), fall back cleanly to SMAA T2x
-    // instead of shutting AA off completely.
+    // Native TAA/TAAU supports both 1:1 native AA (w == ow && h == oh) and temporal upsampling
+    // (w <= ow && h <= oh, e.g. live 1440p -> 4K/5K or BB_RENDER_RES < output). Only fall back to
+    // SMAA T2x if a fixed-render session ever forces downsampling (render > output).
     if (upscaler == BbSettings::UpscalerTaa && scaled_session) {
         const auto base = scene_targets.BaseSize();
-        const bool exceeds_base =
-            base.width > 0 && base.height > 0 &&
-            (target_width > base.width || target_height > base.height ||
-             (BbSettings::FixedRenderSession() &&
-              (base.width != target_width || base.height != target_height)));
-        if (exceeds_base) {
+        const bool downsampling_fixed =
+            base.width > 0 && base.height > 0 && BbSettings::FixedRenderSession() &&
+            (base.width > target_width || base.height > target_height);
+        if (downsampling_fixed) {
             taa_size_fallback = true;
             if (!taa_fallback_logged) {
                 taa_fallback_logged = true;
-                std::printf("TAA: output %ux%u exceeds startup render size %ux%u — falling back to "
-                            "SMAA T2x (restart at %ux%u for native TAA)\n",
-                            target_width, target_height, base.width, base.height,
-                            target_width, target_height);
+                std::printf("TAA: fixed render %ux%u exceeds output %ux%u — falling back to "
+                            "SMAA T2x\n",
+                            base.width, base.height, target_width, target_height);
             }
         }
     }
@@ -1067,7 +1067,7 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
     if (eff_up == BbSettings::UpscalerTaa || UseFsr4() || UseDlss()) {
         const auto cmdbuf = scheduler.CommandBuffer();
         if (eff_up == BbSettings::UpscalerTaa) {
-            RecordTaa(cmdbuf, input_color_view, input_depth_view);
+            RecordTaa(cmdbuf, input_color_view, input_depth_view, has_reactive);
             dispatched = true;
         } else if (UseDlss()) {
             fsr4_linear_frame = false;
@@ -1300,11 +1300,11 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     // DLSS, like FSR 4, has its own context: no portable FSR 3 context is made.
     const bool use_fsr4 = UseFsr4() || UseDlss();
     const bool use_taa = BbSettings::EffectiveUpscaler() == BbSettings::UpscalerTaa;
-    if (use_taa && (w != ow || h != oh)) {
+    if (use_taa && (w > ow || h > oh)) {
         taa_size_fallback = true;
         if (!taa_fallback_logged) {
             taa_fallback_logged = true;
-            std::printf("TAA: render %ux%u != output %ux%u — falling back to SMAA T2x\n",
+            std::printf("TAA: render %ux%u exceeds output %ux%u — falling back to SMAA T2x\n",
                         w, h, ow, oh);
         }
         return false;
@@ -1482,7 +1482,9 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     resources_fsr4 = use_fsr4;
     resources_taa = use_taa;
     if (use_taa) {
-        std::printf("TAA: context %ux%u -> %ux%u (%s), no FSR model\n", w, h, ow, oh,
+        const bool taau = (w < ow || h < oh);
+        std::printf("%s: context %ux%u -> %ux%u (%s), no FSR model\n",
+                    taau ? "TAAU" : "TAA", w, h, ow, oh,
                     hdr ? "HDR scene color" : "tonemapped frame");
         return true;
     }
@@ -1612,11 +1614,12 @@ void TemporalUpscaler::CreatePipelines() {
         fsr4_reactive_pipeline = compute(FSR4_REACTIVE_COMP, *fsr4_reactive_pipeline_layout);
     }
     {
-        std::array<vk::DescriptorSetLayoutBinding, 7> bindings{};
+        std::array<vk::DescriptorSetLayoutBinding, 8> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
+            const bool is_sampler = (i < 4 || i == 7);
             bindings[i] = {.binding = i,
-                .descriptorType = i < 4 ? vk::DescriptorType::eCombinedImageSampler
-                                        : vk::DescriptorType::eStorageImage,
+                .descriptorType = is_sampler ? vk::DescriptorType::eCombinedImageSampler
+                                             : vk::DescriptorType::eStorageImage,
                 .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute};
         }
         taa_desc_layout = Check(device.createDescriptorSetLayoutUnique({
@@ -1637,7 +1640,7 @@ void TemporalUpscaler::CreatePipelines() {
 }
 
 void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
-                                vk::ImageView depth) {
+                                vk::ImageView depth, bool has_reactive) {
     // Make scene writes and the last storage-image history writes visible to sampled reads.
     const vk::MemoryBarrier2 inputs{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -1665,17 +1668,20 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
     }
     cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(barriers.size()),
                              .pImageMemoryBarriers = barriers.data()});
-    const std::array<vk::ImageView, 7> views{
+    const bool use_reactive = has_reactive && bool(reactive_view);
+    const std::array<vk::ImageView, 8> views{
         color, depth, *motion_view, *taa_history_views[1 - taa_next],
-        *output_view, *taa_history_views[taa_next], *opaque_view};
-    std::array<vk::DescriptorImageInfo, 7> infos{};
-    std::array<vk::WriteDescriptorSet, 7> writes{};
+        *output_view, *taa_history_views[taa_next], *opaque_view,
+        use_reactive ? *reactive_view : color};
+    std::array<vk::DescriptorImageInfo, 8> infos{};
+    std::array<vk::WriteDescriptorSet, 8> writes{};
     for (u32 i = 0; i < infos.size(); ++i) {
-        infos[i] = {.sampler = i < 4 ? *taa_sampler : vk::Sampler{},
+        const bool is_sampler = (i < 4 || i == 7);
+        infos[i] = {.sampler = is_sampler ? *taa_sampler : vk::Sampler{},
                     .imageView = views[i], .imageLayout = vk::ImageLayout::eGeneral};
         writes[i] = {.dstBinding = i, .descriptorCount = 1,
-            .descriptorType = i < 4 ? vk::DescriptorType::eCombinedImageSampler
-                                    : vk::DescriptorType::eStorageImage,
+            .descriptorType = is_sampler ? vk::DescriptorType::eCombinedImageSampler
+                                         : vk::DescriptorType::eStorageImage,
             .pImageInfo = &infos[i]};
     }
     struct Params {
@@ -1691,7 +1697,8 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
                   (BbToggle::Disabled(BbToggle::TaaClip) ? 2u << 8 : 0u) |
                   (BbToggle::Disabled(BbToggle::TaaVariance) ? 4u << 8 : 0u) |
                   (BbToggle::Disabled(BbToggle::TaaFilter) ? 8u << 8 : 0u) |
-                  (BbToggle::Disabled(BbToggle::TaaKeepNearerHistory) ? 16u << 8 : 0u);
+                  (BbToggle::Disabled(BbToggle::TaaKeepNearerHistory) ? 16u << 8 : 0u) |
+                  (use_reactive ? 1u << 16 : 0u);
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *taa_pipeline);
     if (params.pad & 0xffu) {
         static u32 diagnostic_frames = 0;
@@ -2110,7 +2117,7 @@ void TemporalUpscaler::Run() {
 
     bool dispatched = false;
     if (BbSettings::EffectiveUpscaler() == BbSettings::UpscalerTaa) {
-        RecordTaa(cmdbuf, input_color_view, input_depth_view);
+        RecordTaa(cmdbuf, input_color_view, input_depth_view, has_reactive);
         dispatched = true;
     } else if (UseFsr4()) {
         dispatched = RecordFsr4(cmdbuf, {input_color, input_color_view, w, h},
@@ -2333,9 +2340,15 @@ float TemporalUpscaler::SceneMipBias() const {
     if (!Active() || BbToggle::Disabled(BbToggle::SceneMipBias)) return 0.0f;
     const int up = BbSettings::EffectiveUpscaler();
     if (up == BbSettings::UpscalerTaa) {
+        const float render = float(BbSettings::Get().active_render_width.load());
+        const float output = float(Scaled() ? target_width : 1920u);
+        const float base =
+            (render > 0.0f && render < output) ? std::log2(render / output) : 0.0f;
         const float raw = BbSettings::Get().upscaler_mip_bias.load(std::memory_order_relaxed);
-        return BbSettings::IsUpscalerMipBiasAuto(raw) ? -0.35f
-                                                      : BbSettings::QuantizeUpscalerMipBias(raw);
+        const float extra = BbSettings::IsUpscalerMipBiasAuto(raw)
+                                ? -0.35f
+                                : BbSettings::QuantizeUpscalerMipBias(raw);
+        return std::max(-2.0f, base + extra);
     }
     const float render = float(BbSettings::Get().active_render_width.load());
     const float output = float(Scaled() ? target_width : 1920u);
@@ -2484,21 +2497,10 @@ namespace {
 /// must include these so glowing lights/torches/spells are interpolated as 3D scene, not
 /// treated as static HUD (which caused double images).
 constexpr bool IsPostSceneNonHud(u64 ps_hash) noexcept {
-    // FromSoftware post-Yebis GXGlowFilter passes (sub_e5bb70)
-    if (ps_hash == 0x57f3b8c2ull || ps_hash == 0x8c08444cull || ps_hash == 0xf7229091ull ||
-        ps_hash == 0xa61e325dull) {
-        return true;
-    }
-    // Guest fullscreen AA passes (FXAA / FXAA3 / FXAA3HQ / DLAA)
-    if (ps_hash == 0xda1faca9ull || ps_hash == 0x894de4ceull || ps_hash == 0x309a6f67ull ||
-        ps_hash == 0x6c5edb96ull) {
-        return true;
-    }
-    // Fullscreen post-tonemap Yebis copy / post-fade passes
-    if (ps_hash == 0x86e96401ull || ps_hash == 0x8650418full || ps_hash == 0xa291c498ull) {
-        return true;
-    }
-    return false;
+    // FromSoftware post-Yebis GXGlowFilter passes (sub_e5bb70), guest FXAA/DLAA,
+    // and fullscreen post-tonemap Yebis copy / combine passes.
+    return Shader::Ids::IsGlowFilterPs(ps_hash) || Shader::Ids::IsGuestAaPs(ps_hash) ||
+           Shader::Ids::IsPostTonemapCopyPs(ps_hash);
 }
 
 } // namespace
@@ -3315,7 +3317,7 @@ void TemporalUpscaler::RunScaled() {
                 vk::ImageLayout::eGeneral, all, rw);
         bool ok4 = true;
         if (BbSettings::EffectiveUpscaler() == BbSettings::UpscalerTaa) {
-            RecordTaa(cmdbuf, color_view, depth_view);
+            RecordTaa(cmdbuf, color_view, depth_view, ReactiveOn() && mask_ready);
         } else if (UseDlss()) {
             fsr4_linear_frame = false;
             ok4 = RecordDlss(cmdbuf,
@@ -3583,8 +3585,12 @@ void TemporalUpscaler::RunScaled() {
 
 vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>& views,
                                        vk::Format format, vk::ComponentMapping mapping) {
+    // Self-validate against image recreation: never return a view belonging to a previous image.
+    if (!views.empty() && views.front().image != image) {
+        views.clear();
+    }
     for (const auto& entry : views) {
-        if (entry.format == format && entry.mapping == mapping) {
+        if (entry.image == image && entry.format == format && entry.mapping == mapping) {
             return *entry.view;
         }
     }
@@ -3600,7 +3606,7 @@ vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>&
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
     }));
     const vk::ImageView handle = *view;
-    views.push_back({format, mapping, std::move(view)});
+    views.push_back({image, format, mapping, std::move(view)});
     return handle;
 }
 
@@ -3637,7 +3643,7 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         return false;
     }
     if (!display.image || display.format != image.info.pixel_format ||
-        display.width != ui_width || display.height != ui_height ||
+        display.ui_generation != ui_generation ||
         display.image.image_ci.extent.width != ui_width ||
         display.image.image_ci.extent.height != ui_height) {
         const auto device = instance.GetDevice();
@@ -3647,6 +3653,7 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         display.format = image.info.pixel_format;
         display.width = ui_width;
         display.height = ui_height;
+        display.ui_generation = ui_generation;
         display.image = VideoCore::HostImage(device, instance.GetAllocator());
         display.image.Create(vk::ImageCreateInfo{
             .flags = vk::ImageCreateFlagBits::eMutableFormat,
@@ -3848,10 +3855,12 @@ void TemporalUpscaler::SetNativeObjectVelocity(vk::ImageView view, vk::ImageLayo
 bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
     std::scoped_lock lock{display_mutex};
     const auto it = displays.find(address);
-    if (it == displays.end() || !it->second.valid) {
+    if (it == displays.end() || !it->second.valid || !it->second.image ||
+        it->second.ui_generation != ui_generation) {
         return false;
     }
-    display = {vk::Image(it->second.image), it->second.format, it->second.width, it->second.height};
+    const auto& ext = it->second.image.image_ci.extent;
+    display = {vk::Image(it->second.image), it->second.format, ext.width, ext.height};
     if (PresentDumpDue()) {
         DumpPresented(display.image, display.width, display.height, display.format);
     }

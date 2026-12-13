@@ -229,19 +229,11 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
     // mirror as volatile blocks, refreshed for every binding that reads them. Not for a range the
     // GPU writes: copying its bytes back after the draw would also put back stale copies of what
     // the CPU (a frame ahead) wrote there meanwhile (exploding vertices).
-    // Experiment bit 8 of BB_TOGGLE_FILE (diagnostics, while the game runs): reads bound in place
-    // even where a VRAM copy is (a stale copy then shows by going away; nothing is moved).
-    if (BbToggle::Experiment(8) && !is_written && resolution.kind == Kind::Mirror) {
-        if (const auto in_place = LayerInPlace(address, size, true)) {
-            return in_place;
-        }
-    }
     if (is_written && !force_writes_in_place) {
         NoteGpuWrite(address, size);
     }
     const bool vram_allowed =
-        !(is_written && (force_writes_in_place || !LayerGpuWriteToVram(address, size))) &&
-                              !BbToggle::Experiment(8);
+        !(is_written && (force_writes_in_place || !LayerGpuWriteToVram(address, size)));
     // Not for image uploads (may_promote false): the image is the GPU's copy of that data, read
     // once per upload, and the arena did not move it either. (Loaded data mostly gets its mirror
     // when loaded, ProcessPendingAssets: this alone did not shrink the mirrors.)
@@ -301,8 +293,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
         }
         if (!skip && (unknown.empty() || (!is_written && end - first >= VolatileMinBlocks &&
                                 unknown.size() <= VolatileMaxBlocks && LayerVolatileAllowed() &&
-                                !gpu_write_pending_blocks.Overlaps(first, end) &&
-                                !BbToggle::Experiment(16)))) {
+                                !gpu_write_pending_blocks.Overlaps(first, end)))) {
             for (const u64 block : watch) {
                 layer_watched.Add({block, block + 1});
             }
@@ -381,13 +372,6 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
         BbStats::bound_vram_bytes.fetch_add(size, std::memory_order_relaxed);
         NoteDirectUse(address, size); // stale copies yield first (LayerYieldToImages)
         if (layer_volatile.Overlaps(first, end)) {
-            // Experiment bit 16 (diagnostics, while the game runs): no refreshes, the range read
-            // in place instead.
-            if (BbToggle::Experiment(16) && !is_written) {
-                if (const auto in_place = LayerInPlace(address, size, true)) {
-                    return in_place;
-                }
-            }
             LayerRefreshVolatile(address, size);
         }
         if (!is_written && LayerVerifyOn()) {

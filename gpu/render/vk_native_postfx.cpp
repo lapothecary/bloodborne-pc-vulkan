@@ -1276,6 +1276,12 @@ bool NativePostFx::EnsureInit() {
     return true;
 }
 
+namespace {
+inline bool ExtentMatches(const VideoCore::HostImage& img, u32 w, u32 h) noexcept {
+    return bool(img) && img.image_ci.extent.width == w && img.image_ci.extent.height == h;
+}
+} // namespace
+
 bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
     // Half-res base (1280x720 @ 1440p, 8 mips down to 1/256 screen = 10x5) on standard GPUs so
     // every Jimenez 13-tap downsample step is an exact overlapping 2x pass while covering all 7
@@ -1297,8 +1303,9 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
         (div == 2u) ? ((hdr_w > 1280u || hdr_h > 720u) ? 8u : 7u)
                     : ((hdr_w > 1280u || hdr_h > 720u) ? 7u : 6u);
     const u32 target_mips = std::clamp(desired_mips, 2u, std::min(max_valid_mips, kMaxBloomMips));
-    if (bloom_pyramid && bloom_base_w == base_w && bloom_base_h == base_h &&
-        bloom_mip_count == target_mips && bloom_half_res == (div == 2u)) {
+    if (ExtentMatches(bloom_pyramid, base_w, base_h) &&
+        bloom_pyramid.image_ci.mipLevels == target_mips && bloom_mip_count == target_mips &&
+        bloom_half_res == (div == 2u)) {
         return true;
     }
 
@@ -1355,8 +1362,7 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
 bool NativePostFx::EnsureOpaqueHdrTarget(u32 hdr_w, u32 hdr_h) {
     const u32 half_w = std::max(hdr_w / 2u, 16u);
     const u32 half_h = std::max(hdr_h / 2u, 16u);
-    if (opaque_hdr_half && opaque_hdr_view && opaque_hdr_extent.width == half_w &&
-        opaque_hdr_extent.height == half_h) {
+    if (ExtentMatches(opaque_hdr_half, half_w, half_h) && opaque_hdr_view) {
         return true;
     }
 
@@ -1520,9 +1526,10 @@ bool NativePostFx::EnsureSsgiTargets(u32 hdr_w, u32 hdr_h) {
     const u32 half_h = std::max(hdr_h / 2u, 16u);
     const u32 qtr_w = std::max(half_w / 2u, 8u);
     const u32 qtr_h = std::max(half_h / 2u, 8u);
-    if (ssgi_rad_mip0 && ssgi_rad_mip1 && ssgi_raw_img && ssgi_denoise_img &&
-        ssgi_half_extent.width == half_w && ssgi_half_extent.height == half_h &&
-        ssgi_quarter_extent.width == qtr_w && ssgi_quarter_extent.height == qtr_h) {
+    if (ExtentMatches(ssgi_rad_mip0, half_w, half_h) &&
+        ExtentMatches(ssgi_rad_mip1, qtr_w, qtr_h) &&
+        ExtentMatches(ssgi_raw_img, half_w, half_h) &&
+        ExtentMatches(ssgi_denoise_img, half_w, half_h)) {
         return true;
     }
 
@@ -1994,12 +2001,9 @@ bool NativePostFx::EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h, bool need_full_
     const u32 vel_h = std::max(hdr_h / 2u, 16u);
     const u32 tile_w = (vel_w + 15u) / 16u;
     const u32 tile_h = (vel_h + 15u) / 16u;
-    const bool half_ok = mb_vel_img && mb_tile_max_img && mb_vel_extent.width == vel_w &&
-                         mb_vel_extent.height == vel_h && mb_tile_extent.width == tile_w &&
-                         mb_tile_extent.height == tile_h;
-    const bool full_ok =
-        !need_full_color ||
-        (mb_color_img && mb_color_extent.width == hdr_w && mb_color_extent.height == hdr_h);
+    const bool half_ok = ExtentMatches(mb_vel_img, vel_w, vel_h) &&
+                         ExtentMatches(mb_tile_max_img, tile_w, tile_h);
+    const bool full_ok = !need_full_color || ExtentMatches(mb_color_img, hdr_w, hdr_h);
     if (half_ok && full_ok) {
         return true;
     }
@@ -2081,11 +2085,9 @@ bool NativePostFx::EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h, bool need_full_
 bool NativePostFx::EnsureDofTargets(u32 hdr_w, u32 hdr_h, bool need_full_color) {
     const u32 half_w = std::max(hdr_w / 2u, 16u);
     const u32 half_h = std::max(hdr_h / 2u, 16u);
-    const bool half_ok = dof_coc_img && dof_bokeh_img && dof_half_extent.width == half_w &&
-                         dof_half_extent.height == half_h;
-    const bool full_ok =
-        !need_full_color ||
-        (dof_color_img && dof_full_extent.width == hdr_w && dof_full_extent.height == hdr_h);
+    const bool half_ok = ExtentMatches(dof_coc_img, half_w, half_h) &&
+                         ExtentMatches(dof_bokeh_img, half_w, half_h);
+    const bool full_ok = !need_full_color || ExtentMatches(dof_color_img, hdr_w, hdr_h);
     if (half_ok && full_ok) {
         return true;
     }
@@ -2261,8 +2263,8 @@ bool NativePostFx::EnsureNativeHdrTargets(u32 out_w, u32 out_h) {
     if (out_w < 64u || out_h < 64u) {
         return false;
     }
-    if (native_hdr_img && native_hdr_view && pre_hud_sdr_img && pre_hud_sdr_view &&
-        native_hdr_extent.width == out_w && native_hdr_extent.height == out_h) {
+    if (ExtentMatches(native_hdr_img, out_w, out_h) && native_hdr_view &&
+        ExtentMatches(pre_hud_sdr_img, out_w, out_h) && pre_hud_sdr_view) {
         return true;
     }
 

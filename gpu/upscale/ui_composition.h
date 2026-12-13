@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include "../shader/bb_shader_ids.h"
 
 namespace Vulkan::UiComposition {
 
@@ -26,7 +27,9 @@ inline bool NativeViewport(float width, float height) {
 // Scaleform draws, including the first stencil/movie pass. A native-size viewport
 // alone also matches every fullscreen post pass when guest targets stay at 1080p.
 constexpr bool MovieShader(uint64_t hash) {
-    return hash == 0x34e8a281 || hash == 0x81d336ce || hash == 0x09957251 ||
+    return hash == Shader::Ids::kVsGxSimple.hash ||
+           hash == Shader::Ids::kVsUiScaleformA.hash ||
+           hash == Shader::Ids::kVsUiScaleformB.hash ||
            hash == 0x24042a9b || hash == 0xa400228b ||
            // The title menu while it animates (its highlight): without these its frames were
            // shown at the game's 1080p between output-size ones, a flicker (BB_UI_TRACE=1).

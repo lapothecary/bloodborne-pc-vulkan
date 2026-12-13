@@ -22,6 +22,7 @@
 #include "render/vk_vfx_ui_batch.h"
 #include "render/vk_native_postfx.h"
 #include "render/vk_portrait_studio.h"
+#include "shader/bb_shader_ids.h"
 #include "shader/backend/spirv/native_shaders.h"
 #include "shim/bbport_frame_rate.h"
 #include "shim/bbport_settings.h"
@@ -1517,11 +1518,11 @@ static u32 ClassifyMicroShadowLimit(const Gcn::Regs& regs, const GraphicsPipelin
         return 0u;
     }
     const auto& vs_stage = pipeline->GetStage(Shader::SwStage::Vertex);
-    if (vs_stage.pgm_hash == 0x0b0acf50ull) {
+    if (vs_stage.pgm_hash == Shader::Ids::kVsScreenSpaceQuad.hash) {
         return 0u; // Never cull fullscreen VSM blur / copy quads
     }
     const auto& key = pipeline->GetGraphicsKey();
-    const bool is_legacy_shadow_vs = (vs_stage.pgm_hash == 0x167daba6ull);
+    const bool is_legacy_shadow_vs = (vs_stage.pgm_hash == Shader::Ids::kVsLegacyShadow.hash);
     const bool is_depth_only_shadow =
         (key.mrt_mask == 0u) && regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
     const bool is_vsm_2ch_shadow =
@@ -1699,7 +1700,7 @@ Rasterizer::MtOcclusionDecision Rasterizer::EvaluateGBufferOcclusionMt(
     const auto& vs_stage = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const u64 vs_hash = vs_stage.pgm_hash;
-    const bool is_inst_gbuf_vs = (vs_hash == 0x6a833138ull || vs_hash == 0xecbef4c7ull);
+    const bool is_inst_gbuf_vs = Shader::Ids::IsInstancedGbufVs(vs_hash);
     bool is_skeleton = false;
     bool has_model_cb = false;
     u32 model_base_matrix_idx = 0;
@@ -2293,7 +2294,7 @@ bool Rasterizer::EvalNativeSceneOcclusion(const GraphicsPipeline* pipeline, VAdd
     const u64 vs_hash = vs_stage.pgm_hash;
     const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const u64 ps_hash = ps_stage ? ps_stage->pgm_hash : 0ull;
-    const bool is_inst_gbuf_vs = (vs_hash == 0x6a833138ull || vs_hash == 0xecbef4c7ull);
+    const bool is_inst_gbuf_vs = Shader::Ids::IsInstancedGbufVs(vs_hash);
     bool need_cam = (culler.cam_updated_frame.load(std::memory_order_relaxed) != frame_tag);
     bool has_model_cb = false;
     u32 model_base_matrix_idx = 0u;
@@ -2653,7 +2654,7 @@ bool Rasterizer::TryCullSceneOcclusionStageA(const GraphicsPipeline* pipeline,
         return false;
     }
 
-    const bool is_inst_gbuf_vs = (vs_hash == 0x6a833138ull || vs_hash == 0xecbef4c7ull);
+    const bool is_inst_gbuf_vs = Shader::Ids::IsInstancedGbufVs(vs_hash);
     bool is_skeleton = false;
     bool has_model_cb = false;
     u32 model_base_matrix_idx = 0;
@@ -2786,9 +2787,7 @@ bool Rasterizer::TryCullSceneOcclusionStageA(const GraphicsPipeline* pipeline,
     // `inst_cb_ptr` are hot in L1 so Stage B never re-walks `vs_info.buffers` (~0.15-0.20 ms saved).
     {
         const bool is_cutout_ps =
-            (ps_stage && ps_stage->has_discard) || ps_hash == 0x1c3953c6ull ||
-            ps_hash == 0x70bb42afull || ps_hash == 0xdbeccd9cull || ps_hash == 0x2140da2bull ||
-            ps_hash == 0x998b035eull || ps_hash == 0xa89e01e9ull || ps_hash == 0x0f54e5f9ull;
+            (ps_stage && ps_stage->has_discard) || Shader::Ids::IsAlphaTestGbufPs(ps_hash);
         if (is_cutout_ps) {
             out_gbuf_bucket = 3u;
         } else {
@@ -2996,6 +2995,13 @@ bool Rasterizer::TryCullSceneOcclusionStageA(const GraphicsPipeline* pipeline,
 bool Rasterizer::ConsumeFusedGammaDisplay(VAddr display_addr, FusedGammaDisplay& out) noexcept {
     std::scoped_lock lock{fused_gamma_mutex};
     if (!fused_gamma_display.valid || fused_gamma_display.display_addr != display_addr) {
+        return false;
+    }
+    const u64 cur_ui_gen = upscaler ? upscaler->UiGeneration() : 0ull;
+    const u64 cur_reg_gen = texture_cache.RegistryGeneration();
+    if (fused_gamma_display.ui_generation != cur_ui_gen ||
+        fused_gamma_display.registry_generation != cur_reg_gen) {
+        fused_gamma_display = {};
         return false;
     }
     out = fused_gamma_display;
@@ -3276,7 +3282,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             return false;
         }
         const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
-        if (vs.pgm_hash != 0x89cda9e4ull) {
+        if (vs.pgm_hash != Shader::Ids::kVsDummyIndirect.hash) {
             return false;
         }
         const auto& key = pipeline->GetGraphicsKey();
@@ -3373,7 +3379,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
 
             const bool is_inst_gbuf_vs =
-                (vs_hash == 0x6a833138ull || vs_hash == 0xecbef4c7ull);
+                Shader::Ids::IsInstancedGbufVs(vs_hash);
             bool is_skeleton = false;
             bool has_model_cb = false;
             u32 model_base_matrix_idx = 0;
@@ -4255,6 +4261,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         .has_src_view_params = has_src_params,
                         .lut1d_view = image_infos[1].imageView,
                         .lut1d_layout = image_infos[1].imageLayout,
+                        .ui_generation = upscaler ? upscaler->UiGeneration() : 0ull,
+                        .registry_generation = texture_cache.RegistryGeneration(),
                         // When cb0 is Unorm, ps_38d65b32 stored sRGB-encoded LUT bytes directly and
                         // Presenter's B8G8R8A8Srgb view HW-decoded sRGB->Linear; replicate that in EncodePass.
                         .needs_srgb_decode = (cb_nfmt == Gcn::NumberFormat::Unorm),
@@ -4516,9 +4524,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             SceneOcclusionCuller::IsSafeOpaqueGBufferDraw(regs, gkey.mrt_mask, expected_mrt_mask)) {
             const u64 ps_h = ps_info_sort ? ps_info_sort->pgm_hash : 0ull;
             const bool is_cutout_ps =
-                (ps_info_sort && ps_info_sort->has_discard) || ps_h == 0x1c3953c6ull ||
-                ps_h == 0x70bb42afull || ps_h == 0xdbeccd9cull || ps_h == 0x2140da2bull ||
-                ps_h == 0x998b035eull || ps_h == 0xa89e01e9ull || ps_h == 0x0f54e5f9ull;
+                (ps_info_sort && ps_info_sort->has_discard) ||
+                Shader::Ids::IsAlphaTestGbufPs(ps_h);
             if (stage_a_gbuf_bucket < Scheduler::kNumReorderBuckets) [[likely]] {
                 gbuf_reorder_bucket = stage_a_gbuf_bucket;
             } else if (is_cutout_ps) {
@@ -4528,7 +4535,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 if (!gbuf_sort_palette_ptr && scene_occlusion_culler &&
                     scene_occlusion_culler->pub_cam_valid.load(std::memory_order_relaxed)) {
                     const u64 vs_h = vs_info.pgm_hash;
-                    const bool is_inst = (vs_h == 0x6a833138ull || vs_h == 0xecbef4c7ull);
+                    const bool is_inst = Shader::Ids::IsInstancedGbufVs(vs_h);
                     VAddr cue_base = 0;
                     VAddr cue_end = 0;
                     VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
@@ -5310,22 +5317,22 @@ u8 Rasterizer::ComputeFullscreenOverwriteMask(const GraphicsPipeline* pipeline,
     };
     VsKind vs_kind = VsKind::None;
     switch (vs.pgm_hash) {
-    case 0x89cda9e4ull:
+    case Shader::Ids::kVsDummyIndirect.hash:
         vs_kind = VsKind::Procedural89cda9e4;
         break;
-    case 0x0b0acf50ull:
-    case 0x061fbbf6ull:
+    case Shader::Ids::kVsScreenSpaceQuad.hash:
+    case Shader::Ids::kVsScreenSpaceShadow.hash:
         vs_kind = VsKind::PassThroughXYZW;
         break;
-    case 0x637500e0ull:
+    case Shader::Ids::kVsLightShaft.hash:
         vs_kind = VsKind::PassThroughXYZ1;
         break;
-    case 0x8747a367ull:
+    case Shader::Ids::kVsLightAcc.hash:
         vs_kind = VsKind::PassThroughXYCb0Z_W;
         break;
-    case 0x7d668276ull:
-    case 0x1ea5a07eull:
-    case 0xd3ca03f3ull:
+    case Shader::Ids::kVsYebisScaleA.hash:
+    case Shader::Ids::kVsYebisScaleB.hash:
+    case Shader::Ids::kVsYebisScaleC.hash:
         vs_kind = VsKind::YebisCb20_21ScaleXY;
         break;
     default:
@@ -6017,7 +6024,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (!has_color && !has_depth_stencil &&
             pipeline->GetStages()[u32(Shader::SwStage::Fragment)] == nullptr) {
             const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
-            if (vs.pgm_hash == 0x89cda9e4ull && !vs.uses_dma &&
+            if (vs.pgm_hash == Shader::Ids::kVsDummyIndirect.hash && !vs.uses_dma &&
                 !std::ranges::any_of(vs.buffers, [](const auto& b) { return b.is_written; }) &&
                 !std::ranges::any_of(vs.images, [](const auto& i) { return i.is_written; })) {
                 return;
@@ -6227,7 +6234,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
     const auto mark = [&] {
-        GpuProfiler::HudMarkPass(&scheduler, cs.pgm_hash == 0x9a9cf8a9ull
+        GpuProfiler::HudMarkPass(&scheduler, cs.pgm_hash == Shader::Ids::kCsFfxSim.hash
                                                  ? BbStats::GpuSub_Post_BloomGlare
                                                  : BbStats::GpuSub_Comp_ParticlesCs);
         if (auto* profiler = GpuProfiler::Get()) {
@@ -6627,24 +6634,22 @@ namespace {
 u8 ClassifyHudRenderSubPass(u64 vs_hash, u64 ps_hash, u32 width, u32 height, u32 num_mrts,
                             bool has_depth, bool in_ui_phase) noexcept {
     // 10. Explicit Scaleform UI & Present shaders first (always UI regardless of phase)
-    if (ps_hash == 0x38d65b32ull) {
+    if (ps_hash == Shader::Ids::kPsDisplayGammaLut1d.hash) {
         return BbStats::GpuSub_Ui_RcasPresent;
     }
-    if (vs_hash == 0x34e8a281ull ||
+    if (vs_hash == Shader::Ids::kVsGxSimple.hash ||
         ps_hash == 0xbabda34dull || ps_hash == 0xcfa96da9ull || ps_hash == 0x4baeaa00ull ||
         UiComposition::MovieShader(vs_hash)) {
         return BbStats::GpuSub_Ui_ScaleformHud;
     }
     // 9. Anti-Aliasing (in-game DLAA / FXAA / FXAA3 / FXAA3HQ passes — may run after RunPrePostHdr
     // already entered ui_phase so Tonemap could target ui_image directly)
-    if (ps_hash == 0xda1faca9ull || ps_hash == 0x894de4ceull || ps_hash == 0x309a6f67ull ||
-        ps_hash == 0x6c5edb96ull) {
+    if (Shader::Ids::IsGuestAaPs(ps_hash)) {
         return BbStats::GpuSub_Aa_Upscaler;
     }
     // 8c. Post-Yebis FromSoftware GXGlowFilter passes (sub_e5bb70: runs right after NativePostFX,
     // when RunPrePostHdr has already set ui_phase=true — classify before the generic ui_phase catch-all)
-    if (ps_hash == 0x57f3b8c2ull || ps_hash == 0x8c08444cull || ps_hash == 0xf7229091ull ||
-        ps_hash == 0xa61e325dull) {
+    if (Shader::Ids::IsGlowFilterPs(ps_hash)) {
         return BbStats::GpuSub_Post_BloomGlare;
     }
     if (in_ui_phase) {
@@ -6652,16 +6657,15 @@ u8 ClassifyHudRenderSubPass(u64 vs_hash, u64 ps_hash, u32 width, u32 height, u32
     }
     // 2. G-Buffer (5/6/7-MRT deferred geometry & foliage)
     if (num_mrts >= 4) {
-        if (ps_hash == 0x1c3953c6ull || ps_hash == 0x998b035eull || ps_hash == 0xca7226ecull ||
-            ps_hash == 0xe21e283aull || ps_hash == 0x2140da2bull || ps_hash == 0xa89e01e9ull ||
-            ps_hash == 0x70bb42afull || ps_hash == 0xdbeccd9cull || ps_hash == 0x2390c887ull ||
-            ps_hash == 0xb9bb200eull) {
+        if (Shader::Ids::IsAlphaTestGbufPs(ps_hash) ||
+            ps_hash == 0xca7226ecull || ps_hash == 0xe21e283aull ||
+            ps_hash == 0x2390c887ull || ps_hash == 0xb9bb200eull) {
             return BbStats::GpuSub_GBuf_FoliageAndCloth;
         }
         return BbStats::GpuSub_GBuf_WorldAndChr;
     }
     // 5. Water / Reflections (SSR raymarching, Hi-Z depth downsample, mip blur & IBL combine)
-    if (ps_hash == 0x6c2323c2ull) {
+    if (ps_hash == Shader::Ids::kPsSsr.hash) {
         return BbStats::GpuSub_Ssr_Raymarch;
     }
     if (ps_hash == 0x6320bb24ull || ps_hash == 0xe820ee9dull || ps_hash == 0x01ae5388ull) {

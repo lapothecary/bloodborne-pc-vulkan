@@ -51,7 +51,7 @@ bool WriteVerify() {
 
 bool ConstantsInPlace() {
     static const bool on = EnvFlag("BB_CONSTANTS_IN_PLACE");
-    return GuestInPlace() && on != BbToggle::Experiment(1);
+    return GuestInPlace() && on;
 }
 
 } // namespace VideoCore

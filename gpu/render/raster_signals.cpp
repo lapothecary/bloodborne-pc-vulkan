@@ -222,8 +222,7 @@ bool Rasterizer::OcclusionTranslated() {
         const char* env = std::getenv("BB_OCCLUSION_QUERIES");
         return !(env && env[0] == '0');
     }();
-    // Experiment bit 4 of BB_TOGGLE_FILE: the fixed sequence while the game runs (A/B).
-    return enabled && VideoCore::GuestInPlace() && !BbToggle::Experiment(4);
+    return enabled && VideoCore::GuestInPlace();
 }
 
 bool Rasterizer::OcclusionEvent(VAddr address, u32 pairs) {

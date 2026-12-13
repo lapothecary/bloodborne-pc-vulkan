@@ -27,8 +27,8 @@ int main(int argc, char** argv) {
     Scheduler scheduler(instance);
     // Odd dimensions and a pixel beyond 2000 exercise bounds and subpixel precision.
     constexpr u32 W = 2049, H = 7, N = W * H, X = 2010, center = 3 * W + X;
-    std::array<TestImage, 7> images;
-    std::array<vk::UniqueImageView, 7> views;
+    std::array<TestImage, 8> images;
+    std::array<vk::UniqueImageView, 8> views;
     for (u32 i = 0; i < images.size(); ++i) {
         const auto format = i != 4 && i != 6 ? vk::Format::eR32G32B32A32Sfloat
                                   : vk::Format::eR16G16B16A16Sfloat;
@@ -42,10 +42,11 @@ int main(int argc, char** argv) {
             .viewType = vk::ImageViewType::e2D, .format = format,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor,0,1,0,1}},nullptr,d).value;
     }
-    std::array<vk::DescriptorSetLayoutBinding,7> bindings{};
+    std::array<vk::DescriptorSetLayoutBinding,8> bindings{};
     for (u32 i = 0; i < bindings.size(); ++i) {
+        const bool is_sampler = (i < 4 || i == 7);
         bindings[i] = {.binding=i,
-            .descriptorType=i<4 ? vk::DescriptorType::eCombinedImageSampler : vk::DescriptorType::eStorageImage,
+            .descriptorType=is_sampler ? vk::DescriptorType::eCombinedImageSampler : vk::DescriptorType::eStorageImage,
             .descriptorCount=1,.stageFlags=vk::ShaderStageFlagBits::eCompute};
     }
     auto descriptors = device.createDescriptorSetLayoutUnique({
@@ -76,7 +77,7 @@ int main(int argc, char** argv) {
         .addressModeW=vk::SamplerAddressMode::eClampToEdge},nullptr,d).value;
     VkBuffer staging{}; VmaAllocation allocation{}; VmaAllocationInfo ai{};
     const VkBufferCreateInfo bi{.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size=N*16*4, .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        .size=N*16*5, .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     const VmaAllocationCreateInfo ac{.flags=VMA_ALLOCATION_CREATE_MAPPED_BIT |
         VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, .usage=VMA_MEMORY_USAGE_AUTO,
         .requiredFlags=VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
@@ -99,11 +100,16 @@ int main(int argc, char** argv) {
                          float scene_depth=0.5f, float z_translation=0.f,
                          float jitter_x=0.f, bool edge=false, float depth_slope=0.f,
                          bool thin_edge=false, bool history_edge=false,
-                         bool thin_history=false, bool history_stripe=false) {
+                         bool thin_history=false, bool history_stripe=false,
+                         float reactive_val=0.f, bool use_reactive=false) {
         auto* pixels = static_cast<float*>(ai.pMappedData);
-        for (u32 image = 0; image < 4; ++image) {
+        for (u32 image = 0; image < 5; ++image) {
             for (u32 p = 0; p < N; ++p) {
                 float* c=pixels+image*N*4+p*4;
+                if (image == 4) {
+                    c[0]=c[1]=c[2]=c[3]=(p==center ? reactive_val : 0.f);
+                    continue;
+                }
                 c[0]=c[1]=c[2]=image==0 ? (p==center ? 0.25f : high) :
                     image==1 ? scene_depth : image==2 ? 0.f : history;
                 c[3]=image==3 ? history_depth : 1.f;
@@ -123,26 +129,32 @@ int main(int argc, char** argv) {
         // A dark neighbor and a bright neighbor make history clipping measurable.
         pixels[(center-1)*4]=pixels[(center-1)*4+1]=pixels[(center-1)*4+2]=0.f;
         const auto cmd=scheduler.CommandBuffer();
-        std::array<vk::ImageMemoryBarrier2,7> transitions{};
-        for (u32 i=0;i<7;++i) {
+        std::array<vk::ImageMemoryBarrier2,8> transitions{};
+        for (u32 i=0;i<8;++i) {
             transitions[i]={.srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,
                 .srcAccessMask=vk::AccessFlagBits2::eNone,.dstStageMask=vk::PipelineStageFlagBits2::eAllCommands,
                 .dstAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
                 .oldLayout=vk::ImageLayout::eUndefined,.newLayout=vk::ImageLayout::eGeneral,
                 .image=vk::Image(images[i]),.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}};
         }
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount=7,.pImageMemoryBarriers=transitions.data()},d);
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount=8,.pImageMemoryBarriers=transitions.data()},d);
         for (u32 i=0;i<4;++i) {
             const vk::BufferImageCopy region{.bufferOffset=i*N*16,
                 .imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},.imageExtent={W,H,1}};
             cmd.copyBufferToImage(staging,vk::Image(images[i]),vk::ImageLayout::eGeneral,region,d);
         }
+        {
+            const vk::BufferImageCopy rreg{.bufferOffset=4*N*16,
+                .imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},.imageExtent={W,H,1}};
+            cmd.copyBufferToImage(staging,vk::Image(images[7]),vk::ImageLayout::eGeneral,rreg,d);
+        }
         barrier(cmd,vk::PipelineStageFlagBits2::eTransfer,vk::AccessFlagBits2::eTransferWrite,
                 vk::PipelineStageFlagBits2::eComputeShader,vk::AccessFlagBits2::eShaderRead);
-        std::array<vk::DescriptorImageInfo,7> infos{};
-        std::array<vk::WriteDescriptorSet,7> writes{};
-        for (u32 i=0;i<7;++i) {
-            infos[i]={.sampler=i<4 ? *sampler : vk::Sampler{}, .imageView=*views[i],
+        std::array<vk::DescriptorImageInfo,8> infos{};
+        std::array<vk::WriteDescriptorSet,8> writes{};
+        for (u32 i=0;i<8;++i) {
+            const bool is_sampler = (i < 4 || i == 7);
+            infos[i]={.sampler=is_sampler ? *sampler : vk::Sampler{}, .imageView=*views[i],
                 .imageLayout=vk::ImageLayout::eGeneral};
             writes[i]={.dstBinding=i,.descriptorCount=1,.descriptorType=bindings[i].descriptorType,
                 .pImageInfo=&infos[i]};
@@ -150,7 +162,7 @@ int main(int argc, char** argv) {
         struct Params {
             float x,y;u32 reset,pad;
             std::array<float,4> proj,prev_proj,previous_z;
-        } params{jitter_x,0,reset,0,{1,1,1,-0.05f},{1,1,1,-0.05f},
+        } params{jitter_x,0,reset,use_reactive ? (1u << 16) : 0u,{1,1,1,-0.05f},{1,1,1,-0.05f},
                  {0,0,1,z_translation}};
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*pipeline,d);
         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,*layout,0,writes,d);
@@ -225,6 +237,14 @@ int main(int argc, char** argv) {
         false,0.5f,0,0,false,0,false,false,true);
     run("tiny motion at large pixel coordinate",0,0.75f,0.5f,-0.00003f,1,exp_stat,
         false,0.5f,0,0,false,0,false,true);
+    // Step 9a: reactive mask sheds history on static particles/sparks while leaving non-reactive pixels untouched.
+    const float exp_reactive = tm_blend(0.25f, 0.75f, 0.92f * (1.0f - 0.85f * 0.9f));
+    run("reactive mask off ignores mask tex",0,0.75f,0.5f,0,1,exp_stat,
+        false,0.5f,0,0,false,0,false,false,false,false,0.9f,false);
+    run("reactive mask zero keeps persistence",0,0.75f,0.5f,0,1,exp_stat,
+        false,0.5f,0,0,false,0,false,false,false,false,0.0f,true);
+    run("reactive mask sheds VFX spark ghosting",0,0.75f,0.5f,0,1,exp_reactive,
+        false,0.5f,0,0,false,0,false,false,false,false,0.9f,true);
     std::array<vk::DescriptorSetLayoutBinding,2> sharpen_bindings{};
     for (u32 i=0;i<2;++i) sharpen_bindings[i]={.binding=i,
         .descriptorType=vk::DescriptorType::eStorageImage,.descriptorCount=1,
@@ -309,4 +329,176 @@ int main(int argc, char** argv) {
     sharpen("flat HDR",1,8,true);
     sharpen("HDR detail",1,8,false);
     vmaDestroyBuffer(instance.GetAllocator(),staging,allocation);
+
+    // ---- Step 6b: TAAU 2x Temporal Upsampling GPU verification (32x16 -> 64x32) ----
+    {
+        constexpr u32 SW = 32, SH = 16, SN = SW * SH;
+        constexpr u32 OW = 64, OH = 32, ON = OW * OH;
+        std::array<TestImage, 7> u_img;
+        std::array<vk::UniqueImageView, 7> u_view;
+        for (u32 i = 0; i < u_img.size(); ++i) {
+            const bool is_src = (i < 3); // color, depth, motion at render size (SW x SH)
+            const u32 iw = is_src ? SW : OW;
+            const u32 ih = is_src ? SH : OH;
+            const auto fmt = (i != 4 && i != 6) ? vk::Format::eR32G32B32A32Sfloat
+                                                : vk::Format::eR16G16B16A16Sfloat;
+            u_img[i] = TestImage(device, instance.GetAllocator());
+            u_img[i].Create({.imageType = vk::ImageType::e2D, .format = fmt,
+                .extent = {iw, ih, 1}, .mipLevels = 1, .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                         vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst});
+            u_view[i] = device.createImageViewUnique({.image = vk::Image(u_img[i]),
+                .viewType = vk::ImageViewType::e2D, .format = fmt,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}, nullptr, d).value;
+        }
+        VkBuffer u_staging{}; VmaAllocation u_alloc{}; VmaAllocationInfo u_ai{};
+        const VkBufferCreateInfo ubi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = ON * 16 * 5,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        assert(vmaCreateBuffer(instance.GetAllocator(), &ubi, &ac, &u_staging, &u_alloc, &u_ai) == VK_SUCCESS);
+
+        auto run_taau = [&](const std::vector<float>& src_col, const std::vector<float>& src_dep,
+                            const std::vector<float>& src_mot, const std::vector<float>& hist_in,
+                            float jx, float jy, u32 reset_flag,
+                            std::vector<float>& out_hist, std::vector<float>& out_rgb) {
+            auto* dst = static_cast<float*>(u_ai.pMappedData);
+            std::memcpy(dst, src_col.data(), SN * 16);
+            std::memcpy(dst + ON * 4, src_dep.data(), SN * 16);
+            std::memcpy(dst + ON * 8, src_mot.data(), SN * 16);
+            std::memcpy(dst + ON * 12, hist_in.data(), ON * 16);
+
+            const auto cmd = scheduler.CommandBuffer();
+            for (u32 i = 0; i < 7; ++i) {
+                const vk::ImageMemoryBarrier2 tb{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderRead |
+                                     vk::AccessFlagBits2::eShaderWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral,
+                    .image = vk::Image(u_img[i]),
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &tb}, d);
+            }
+            for (u32 i = 0; i < 4; ++i) {
+                const u32 iw = i < 3 ? SW : OW;
+                const u32 ih = i < 3 ? SH : OH;
+                const vk::BufferImageCopy cp{.bufferOffset = u64(i) * ON * 16,
+                    .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .imageExtent = {iw, ih, 1}};
+                cmd.copyBufferToImage(u_staging, vk::Image(u_img[i]), vk::ImageLayout::eGeneral, cp, d);
+            }
+            barrier(cmd, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderSampledRead);
+            std::array<vk::DescriptorImageInfo, 8> u_infos{};
+            std::array<vk::WriteDescriptorSet, 8> u_writes{};
+            for (u32 i = 0; i < 8; ++i) {
+                const bool is_sampler = (i < 4 || i == 7);
+                const u32 view_idx = (i == 7) ? 0u : i;
+                u_infos[i] = {.sampler = is_sampler ? *sampler : vk::Sampler{},
+                    .imageView = *u_view[view_idx], .imageLayout = vk::ImageLayout::eGeneral};
+                u_writes[i] = {.dstBinding = i, .descriptorCount = 1,
+                    .descriptorType = is_sampler ? vk::DescriptorType::eCombinedImageSampler
+                                                 : vk::DescriptorType::eStorageImage,
+                    .pImageInfo = &u_infos[i]};
+            }
+            struct {
+                float jitter[2];
+                u32 reset, pad;
+                float proj[4], prev_proj[4], previous_z[4];
+            } p{{jx, jy}, reset_flag, 0u, {1, 1, 1, -0.05f}, {1, 1, 1, -0.05f}, {0, 0, 1, 0}};
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline, d);
+            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *layout, 0, u_writes, d);
+            cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(p), &p, d);
+            cmd.dispatch((OW + 7) / 8, (OH + 7) / 8, 1, d);
+            barrier(cmd, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderStorageWrite,
+                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+            const vk::BufferImageCopy hc{.bufferOffset = ON * 16 * 4,
+                .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .imageExtent = {OW, OH, 1}};
+            cmd.copyImageToBuffer(vk::Image(u_img[5]), vk::ImageLayout::eGeneral, u_staging, hc, d);
+            barrier(cmd, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+                    vk::PipelineStageFlagBits2::eHost, vk::AccessFlagBits2::eHostRead);
+            scheduler.Finish();
+
+            out_hist.resize(ON * 4);
+            std::memcpy(out_hist.data(), static_cast<const float*>(u_ai.pMappedData) + ON * 16, ON * 16);
+            out_rgb.resize(ON);
+            for (u32 k = 0; k < ON; ++k) out_rgb[k] = out_hist[k * 4];
+        };
+
+        std::vector<float> src_col(SN * 4, 0.0f), src_dep(SN * 4, 0.5f), src_mot(SN * 4, 0.0f);
+        std::vector<float> hist(ON * 4, 0.0f), out_rgb;
+
+        // 1. TAAU 2x reset Blackman-Harris edge reconstruction (no NaN, no ringing).
+        for (u32 y = 0; y < SH; ++y) {
+            for (u32 x = 0; x < SW; ++x) {
+                const float v = (x >= 16) ? 0.9f : 0.1f;
+                const u32 idx = (y * SW + x) * 4;
+                src_col[idx] = src_col[idx + 1] = src_col[idx + 2] = v;
+                src_col[idx + 3] = 1.0f;
+            }
+        }
+        run_taau(src_col, src_dep, src_mot, hist, 0.0f, 0.0f, 1u, hist, out_rgb);
+        for (u32 k = 0; k < ON; ++k) {
+            assert(std::isfinite(out_rgb[k]) && out_rgb[k] >= 0.095f && out_rgb[k] <= 0.905f);
+        }
+        const float left_flat = out_rgb[16 * OW + 10];
+        const float right_flat = out_rgb[16 * OW + 50];
+        assert(std::abs(left_flat - 0.1f) < 0.01f && std::abs(right_flat - 0.9f) < 0.01f);
+        std::printf("TAAU 2x: reset Blackman-Harris edge PASS (L=%.3f R=%.3f)\n", left_flat, right_flat);
+
+        // 2. TAAU 2x subpixel super-resolution across jittered frames on a half-source-pixel edge
+        //    at output x = 31 (uv.x = 31/64 = 15.5/32).
+        const std::array<std::array<float, 2>, 4> jitters{{
+            {-0.25f, -0.25f}, {+0.25f, -0.25f}, {-0.25f, +0.25f}, {+0.25f, +0.25f}}};
+        for (u32 frame = 0; frame < 8; ++frame) {
+            const float jx = jitters[frame % 4][0];
+            const float jy = jitters[frame % 4][1];
+            for (u32 y = 0; y < SH; ++y) {
+                for (u32 x = 0; x < SW; ++x) {
+                    const float uv_x = (float(x) + 0.5f - jx) / float(SW);
+                    const float v = (uv_x >= 31.0f / 64.0f) ? 0.9f : 0.1f;
+                    const u32 idx = (y * SW + x) * 4;
+                    src_col[idx] = src_col[idx + 1] = src_col[idx + 2] = v;
+                    src_col[idx + 3] = 1.0f;
+                }
+            }
+            run_taau(src_col, src_dep, src_mot, hist, jx, jy, frame == 0 ? 1u : 0u, hist, out_rgb);
+        }
+        const float ox30 = out_rgb[16 * OW + 30];
+        const float ox31 = out_rgb[16 * OW + 31];
+        assert(ox30 < 0.40f && ox31 > ox30 + 0.25f && ox31 > 0.60f);
+        std::printf("TAAU 2x: subpixel super-resolution edge PASS (ox30=%.3f -> ox31=%.3f)\n", ox30, ox31);
+
+        // 3. TAAU 2x motion scaling: 1.0 source px motion = 2.0 output px history reprojection.
+        std::fill(src_col.begin(), src_col.end(), 0.2f);
+        std::fill(src_mot.begin(), src_mot.end(), 0.0f);
+        for (u32 k = 0; k < SN; ++k) {
+            src_col[k * 4 + 3] = 1.0f;
+            src_mot[k * 4] = 1.0f; // +1.0 src px -> +2.0 output px
+        }
+        for (u32 y = 0; y < OH; ++y) {
+            for (u32 x = 0; x < OW; ++x) {
+                const u32 idx = (y * OW + x) * 4;
+                const float hv = (x == 34) ? 0.85f : 0.2f;
+                hist[idx] = hist[idx + 1] = hist[idx + 2] = hv;
+                hist[idx + 3] = 0.5f;
+            }
+        }
+        // Set source neighborhood bright enough so variance clip preserves 0.85 at ox = 32 -> hist(34).
+        for (u32 y = 0; y < SH; ++y) {
+            for (u32 x = 15; x <= 17; ++x) {
+                const u32 idx = (y * SW + x) * 4;
+                src_col[idx] = src_col[idx + 1] = src_col[idx + 2] = (x == 16) ? 0.85f : 0.2f;
+            }
+        }
+        run_taau(src_col, src_dep, src_mot, hist, 0.0f, 0.0f, 0u, hist, out_rgb);
+        const float reproj = out_rgb[16 * OW + 32];
+        assert(reproj > 0.65f);
+        std::printf("TAAU 2x: scaled motion reprojection PASS (ox32<-hist34 = %.3f)\n", reproj);
+
+        vmaDestroyBuffer(instance.GetAllocator(), u_staging, u_alloc);
+    }
 }

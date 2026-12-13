@@ -99,10 +99,6 @@ enum : std::uint64_t {
 inline bool Disabled(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) & bit) != 0;
 }
-/// A temporary experiment switched on by bit `bit` of the second number in BB_TOGGLE_FILE.
-inline bool Experiment(std::uint64_t bit) {
-    return (__atomic_load_n(&runtime_experiment_bits, __ATOMIC_RELAXED) & bit) != 0;
-}
 } // namespace BbToggle
 
 namespace BbStats {

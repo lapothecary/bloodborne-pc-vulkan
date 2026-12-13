@@ -688,3 +688,7 @@ add_executable(native-stream-batch-dirty-test EXCLUDE_FROM_ALL
 target_include_directories(native-stream-batch-dirty-test PRIVATE .. . shim)
 target_compile_options(native-stream-batch-dirty-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_link_libraries(native-stream-batch-dirty-test PRIVATE bbgpu)
+
+add_executable(shader-ids-test EXCLUDE_FROM_ALL ../tests/test_shader_ids.cpp)
+target_include_directories(shader-ids-test PRIVATE .)
+target_compile_options(shader-ids-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

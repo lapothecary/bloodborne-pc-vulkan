@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "shader/bb_shader_ids.h"
 #include "vulkan/vk_common.h"
 #include "upscale/vk_dlss.h"
 #include "upscale/vk_fsr4.h"
@@ -333,7 +334,8 @@ private:
     /// Records FSR 4 into output_image; on a permanent failure FSR 3 takes over.
     bool RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image color, Fsr4Upscaler::Image depth,
                     u32 w, u32 h, u32 ow, u32 oh, float frame_ms);
-    void RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth);
+    void RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth,
+                   bool has_reactive = false);
     /// Sharpness above 1 for FSR 3/4 (their RCAS stops at 1): one more RCAS pass over the target
     /// (output_image, or the 8-bit UI image with ldr) in General layout after the upscaler.
     void ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h);
@@ -378,7 +380,7 @@ private:
     u32 out_width = 0, out_height = 0;     ///< output size of the context
     bool context_hdr = true;
     u32 target_width = 1920, target_height = 1080; ///< output size of scaled presets
-    u64 ui_trigger_vs = 0x34e8a281;
+    u64 ui_trigger_vs = Shader::Ids::kVsGxSimple.hash;
     VideoCore::ImageId ldr_target{};
     VideoCore::ImageId ui_color{}, ui_depth{};
     bool ui_phase = false;         ///< from the upscale to the next display pass
@@ -406,6 +408,7 @@ private:
     vk::Format ui_depth_format = vk::Format::eUndefined;
     /// Views of the port's images in the formats/swizzles the game's views use.
     struct MirrorView {
+        vk::Image image{};
         vk::Format format;
         vk::ComponentMapping mapping;
         vk::UniqueImageView view;
@@ -418,6 +421,7 @@ private:
         std::vector<MirrorView> views;
         vk::Format format{};
         u32 width = 0, height = 0;
+        u64 ui_generation = 0;
         bool valid = false;
     };
     std::mutex display_mutex;

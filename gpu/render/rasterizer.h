@@ -238,6 +238,8 @@ public:
         bool has_src_view_params = false;
         vk::ImageView lut1d_view{};
         vk::ImageLayout lut1d_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        u64 ui_generation = 0;
+        u64 registry_generation = 0;
         bool needs_srgb_decode = false;
         bool valid = false;
     };

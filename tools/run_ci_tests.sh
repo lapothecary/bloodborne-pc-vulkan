@@ -53,11 +53,9 @@ GPU_TESTS=(
     remo-seam-test
     yebis-bloom-math-test
     native-stream-batch-dirty-test
+    ui-resources-test
+    shader-ids-test
 )
-# Include ui-resources-test automatically once defined in gpu/CMakeLists.txt.
-if grep -q "ui-resources-test" "$BUILD_GPU/build.ninja" 2>/dev/null; then
-    GPU_TESTS+=(ui-resources-test)
-fi
 
 echo "[ci-tests] Building ${#GPU_TESTS[@]} GPU unit tests..."
 "$NINJA_BIN" -C "$BUILD_GPU" "${GPU_TESTS[@]}"
@@ -135,5 +133,8 @@ fi
 
 echo "[ci-tests] Running verify_game_engine_asm.py..."
 python3 "$ROOT/tools/verify_game_engine_asm.py"
+
+echo "[ci-tests] Running soak_live_switch.py --dry-run..."
+python3 "$ROOT/tools/soak_live_switch.py" --dry-run
 
 echo "[ci-tests] ALL UNIT TESTS & BINARY GUARDS PASSED!"

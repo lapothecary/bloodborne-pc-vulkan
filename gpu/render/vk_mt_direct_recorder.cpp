@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/vk_mt_direct_recorder.h"
+#include "shader/bb_shader_ids.h"
 
 #include <algorithm>
 #include <bit>
@@ -2644,17 +2645,18 @@ struct MtDecodedPkt {
     DirectShaders::Snapshot direct_snap;
     if (DirectShaders::TryLookup(vs_base, direct_snap, /*is_worker=*/true) &&
         direct_snap.cpu_immutable != 0) {
-        return direct_snap.shader_hash == 0x89cda9e4ull;
+        return direct_snap.shader_hash == Shader::Ids::kVsDummyIndirect.hash;
     }
     const auto* bin = Gcn::DirectBinaryInfo(reinterpret_cast<const u32*>(vs_base));
-    return bin && bin->shader_hash == 0x89cda9e4ull;
+    return bin && bin->shader_hash == Shader::Ids::kVsDummyIndirect.hash;
 }
 
 [[nodiscard]] bool IsAttachmentlessDummyIndirectDraw(const Gcn::Regs& regs,
                                                      const GraphicsPipeline* pso,
                                                      const Shader::Info* vs_st,
                                                      const Shader::Info* ps_st) noexcept {
-    if (!pso || !vs_st || ps_st != nullptr || vs_st->pgm_hash != 0x89cda9e4ull || vs_st->uses_dma) {
+    if (!pso || !vs_st || ps_st != nullptr ||
+        vs_st->pgm_hash != Shader::Ids::kVsDummyIndirect.hash || vs_st->uses_dma) {
         return false;
     }
     const auto& key = pso->GetGraphicsKey();

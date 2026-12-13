@@ -490,7 +490,7 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const Gcn::ComputePro
         const char* env = std::getenv("BB_COPY_HLE_MERGE");
         return !(env && env[0] == '0');
     }();
-    const bool merge_groups = merge_env && !BbToggle::Experiment(64);
+    const bool merge_groups = merge_env;
     if (merge_groups) {
         std::stable_sort(copies.begin(), copies.end(),
                          [](const vk::BufferCopy& a, const vk::BufferCopy& b) {
@@ -635,7 +635,7 @@ bool ExecuteShaderHLE(const Shader::Info& info, const Gcn::Regs& regs,
         static const bool native_env = [copy_shader] {
             const char* env = std::getenv("BB_COPY_SHADER_NATIVE");
             const bool native = !env || env[0] != '0';
-            const bool translated = VideoCore::GuestInPlace() && native != BbToggle::Experiment(2);
+            const bool translated = VideoCore::GuestInPlace() && native;
             std::printf("GPU: buffer copy shader %llx: %s%s (BB_COPY_SHADER_NATIVE=0: HLE)\n",
                         (unsigned long long)copy_shader,
                         translated ? "original translated shader" : "HLE",
@@ -643,7 +643,7 @@ bool ExecuteShaderHLE(const Shader::Info& info, const Gcn::Regs& regs,
                             ? ", paged writes through to guest memory" : "");
             return native;
         }();
-        if (VideoCore::GuestInPlace() && native_env != BbToggle::Experiment(2)) {
+        if (VideoCore::GuestInPlace() && native_env) {
             return false;
         }
         // Its destinations stay in the game's memory, as when it runs as itself (see

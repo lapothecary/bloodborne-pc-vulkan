@@ -397,14 +397,22 @@ void Store(std::atomic<T>& target, T value, bool changed) {
     }
 }
 
-void Checkbox(const char* label, std::atomic<bool>& value) {
-    bool v = value;
-    Store(value, v, ImGui::Checkbox(label, &v));
+bool Checkbox(const char* label, std::atomic<bool>& value) {
+    bool v = value.load();
+    if (ImGui::Checkbox(label, &v)) {
+        Store(value, v, true);
+        return true;
+    }
+    return false;
 }
 
-void Slider(const char* label, std::atomic<float>& value, float lo, float hi) {
-    float v = value;
-    Store(value, v, ImGui::SliderFloat(label, &v, lo, hi, "%.2f"));
+bool Slider(const char* label, std::atomic<float>& value, float lo, float hi) {
+    float v = value.load();
+    if (ImGui::SliderFloat(label, &v, lo, hi, "%.2f")) {
+        Store(value, v, true);
+        return true;
+    }
+    return false;
 }
 
 void Hint(const char* text) {
@@ -2683,9 +2691,7 @@ void DrawSettingsTabBody(bool& keep_open) {
             "Проверка при гостинге: сеть FSR 4 нормирует цвет по экспозиции и по ней решает, "
             "когда отбросить прошлые кадры. Меняются сразу, без перезапуска."));
     }
-    const int eff_up = BbSettings::EffectiveUpscaler();
     const bool upscaler_on = s.upscaler != BbSettings::UpscalerOff && s.upscaler != BbSettings::UpscalerTaa;
-    const bool taa = eff_up == BbSettings::UpscalerTaa;
     ImGui::BeginDisabled(!upscaler_on);
     int preset = s.preset.load();
     char preset_label[64];
@@ -2827,7 +2833,6 @@ void DrawSettingsTabBody(bool& keep_open) {
         "кадров больше деталей. Без него получается только сглаживание по истории."));
 
     ImGui::SeparatorText(BbSettings::MenuText("Reactive mask", "Маска реактивности"));
-    ImGui::BeginDisabled(taa);
     Checkbox(BbSettings::MenuText("Enable mask", "Включить маску"), s.reactive);
     Hint(BbSettings::IsFsr4(s.upscaler)
              ? BbSettings::MenuText(
@@ -2853,7 +2858,6 @@ void DrawSettingsTabBody(bool& keep_open) {
                         &show_mask)) {
         s.debug_view = show_mask ? BbSettings::DebugReactive : BbSettings::DebugNone;
     }
-    ImGui::EndDisabled();
     ImGui::EndDisabled();
     Checkbox(BbSettings::MenuText("Character motion vectors", "Векторы движения персонажей"),
              s.object_motion);
@@ -3167,9 +3171,11 @@ void DrawSettingsTabBody(bool& keep_open) {
         "grading with a smooth toe curve and subtle blood/gold vibrance boost.",
         "Убирает серую пелену (~1.1% подъём чёрного под LCD 2015 года) после цветокоррекции "
         "3D LUT с мягкой S-кривой контраста и подчёркиванием оттенков крови и огня."));
-    Checkbox(BbSettings::MenuText("Native HDR10 Output (Rec.2020 ST.2084 PQ)",
-                                  "Настоящий HDR10 вывод (Rec.2020 ST.2084 PQ)"),
-             s.hdr_output);
+    if (Checkbox(BbSettings::MenuText("Native HDR10 Output (Rec.2020 ST.2084 PQ)",
+                                      "Настоящий HDR10 вывод (Rec.2020 ST.2084 PQ)"),
+                 s.hdr_output)) {
+        s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
+    }
     Hint(BbSettings::MenuText(
         "Switches the Vulkan swapchain live to 10-bit HDR10 (ST.2084 PQ) with BT.2390 highlight "
         "roll-off for torches, bonfires, and moonlight. Requires HDR enabled in OS display settings.",

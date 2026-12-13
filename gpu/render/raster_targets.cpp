@@ -1511,8 +1511,7 @@ void Rasterizer::UiEdgeStretch(const GraphicsPipeline* pipeline) {
         return;
     }
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    // Experiment bit 32 (BB_TOGGLE_FILE, while the game runs): big textures stretched too.
-    if (ps && !ps->images.empty() && !BbToggle::Experiment(32)) {
+    if (ps && !ps->images.empty()) {
         const auto texture = ps->images[0].GetSharp(*ps);
         if (u32(texture.width) + 1 >= 2048 || u32(texture.height) + 1 >= 2048) {
             return;
