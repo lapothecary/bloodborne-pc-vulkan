@@ -37,8 +37,57 @@ enum Mode : int {
 };
 
 inline constexpr std::uint64_t kUpdateEntryVma = 0x143ac60ull;
+inline constexpr std::uint64_t kDistTargetSiteVma = 0x143ae6cull;
+inline constexpr std::uint64_t kFovTargetSiteVma = 0x143af5eull;
 inline constexpr std::uint64_t kPivotSiteVma = 0x143ba73ull;
 inline constexpr std::uint64_t kPivotResumeVma = 0x143bab1ull; // kPivotSiteVma + 62
+
+inline constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+inline constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+inline constexpr int kDefaultFovDeg = 43;
+inline constexpr int kMinFovDeg = 30;
+inline constexpr int kMaxFovDeg = 90;
+inline constexpr int kDefaultDistancePct = 100;
+inline constexpr int kMinDistancePct = 75;
+inline constexpr int kMaxDistancePct = 150;
+
+/// Computes the live target vertical FOV (radians) for ChrExFollowCam::Update @ 0x143af5e.
+/// Returns `base_fov_rad` bit-for-bit unchanged when `user_fov_deg == 43`, and preserves
+/// per-arena boss widenings (e.g. 43 -> 48 deg) additively without fisheye runaway.
+inline float ComputeTargetFovRad(float base_fov_rad, int user_fov_deg) noexcept {
+    if (!std::isfinite(base_fov_rad) || base_fov_rad <= 0.05f) {
+        return base_fov_rad;
+    }
+    const int clamped_deg = std::clamp(user_fov_deg, kMinFovDeg, kMaxFovDeg);
+    if (clamped_deg == kDefaultFovDeg) {
+        return base_fov_rad;
+    }
+    const float delta_rad = static_cast<float>(clamped_deg - kDefaultFovDeg) * kDegToRad;
+    return std::clamp(base_fov_rad + delta_rad, 20.0f * kDegToRad, 110.0f * kDegToRad);
+}
+
+/// Computes the live target camera arm length (meters) for ChrExFollowCam::Update @ 0x143ae6c.
+/// Returns `base_dist_m` bit-for-bit unchanged when `user_dist_pct == 100`.
+inline float ComputeTargetDistance(float base_dist_m, int user_dist_pct) noexcept {
+    if (!std::isfinite(base_dist_m) || base_dist_m <= 0.1f) {
+        return base_dist_m;
+    }
+    const int clamped_pct = std::clamp(user_dist_pct, kMinDistancePct, kMaxDistancePct);
+    if (clamped_pct == kDefaultDistancePct) {
+        return base_dist_m;
+    }
+    const float scale = static_cast<float>(clamped_pct) * 0.01f;
+    return std::clamp(base_dist_m * scale, 1.0f, 15.0f);
+}
+
+/// Exact effective horizontal FOV (degrees) for a given vertical FOV (degrees) and display aspect,
+/// accounting for Bloodborne's Vert+ widening on displays narrower than 16:9 and Hor+ on ultrawide.
+inline float EffectiveHorizontalFovDegrees(float vertical_fov_deg, float aspect) noexcept {
+    const float safe_v = std::clamp(vertical_fov_deg, 10.0f, 150.0f);
+    const float eff_aspect =
+        (std::isfinite(aspect) && aspect > (16.0f / 9.0f)) ? aspect : (16.0f / 9.0f);
+    return 2.0f * std::atan(std::tan(safe_v * 0.5f * kDegToRad) * eff_aspect) * kRadToDeg;
+}
 
 // Sealed layout of Bloodborne's ChrExFollowCam (verified from 0x143a3e0..0x143f0a0).
 struct ChrExFollowCamLayout {

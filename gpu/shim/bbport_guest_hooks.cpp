@@ -1779,6 +1779,10 @@ bool InstallStickProbe() {
 /// by that much each update (does writing the angle turn it?).
 constexpr u64 CameraUpdate = 0x143ac60;
 constexpr unsigned char CameraUpdateCode[6] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+constexpr u64 CameraDistTargetSite = BbCameraFollow::kDistTargetSiteVma;
+constexpr unsigned char CameraDistTargetCode[9] = {0xc4, 0xc1, 0x7a, 0x10, 0x95, 0x88, 0x01, 0x00, 0x00};
+constexpr u64 CameraFovTargetSite = BbCameraFollow::kFovTargetSiteVma;
+constexpr unsigned char CameraFovTargetCode[6] = {0xc4, 0xc1, 0x7a, 0x10, 0x55, 0x50};
 constexpr u64 CameraPivotSite = BbCameraFollow::kPivotSiteVma;
 constexpr u64 CameraPivotResume = BbCameraFollow::kPivotResumeVma;
 constexpr unsigned char CameraPivotCode[9] = {0xc4, 0xc1, 0x78, 0x29, 0x85, 0x90, 0x00, 0x00, 0x00};
@@ -1930,6 +1934,111 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
     }
     const int mode = BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed);
     g_cam_follow_state.ComputePivot(camera, prev_pivot_rebased, xmm_area, mode);
+}
+
+void PS4_SYSV_ABI CameraDistanceTargetHook(u8* raw_cam, float* xmm_area) {
+    if (!raw_cam || !xmm_area) {
+        return;
+    }
+    const int dist_pct = BbSettings::Get().camera_distance.load(std::memory_order_relaxed);
+    if (dist_pct == BbSettings::Values::CameraDistanceDefault) {
+        return;
+    }
+    const float target_dist = BbCameraFollow::ComputeTargetDistance(xmm_area[4], dist_pct);
+    xmm_area[4] = target_dist;
+    auto* cam = reinterpret_cast<BbCameraFollow::ChrExFollowCamLayout*>(raw_cam);
+    if (cam->reset_cut_flag != 0) {
+        cam->arm_length_target = target_dist;
+        cam->arm_length_cur = target_dist;
+    }
+}
+
+void PS4_SYSV_ABI CameraFovTargetHook(u8* raw_cam, float* xmm_area) {
+    if (!raw_cam || !xmm_area) {
+        return;
+    }
+    const int fov_deg = BbSettings::Get().camera_fov.load(std::memory_order_relaxed);
+    if (fov_deg == BbSettings::Values::CameraFovDefault) {
+        return;
+    }
+    const float target_fov_rad = BbCameraFollow::ComputeTargetFovRad(xmm_area[4], fov_deg);
+    xmm_area[4] = target_fov_rad;
+    auto* cam = reinterpret_cast<BbCameraFollow::ChrExFollowCamLayout*>(raw_cam);
+    if (cam->reset_cut_flag != 0) {
+        cam->fov_rad = target_fov_rad;
+    }
+}
+
+bool InstallCameraFovAndDistanceHooks() {
+    const u64 dist_addr = ImageBase + CameraDistTargetSite;
+    const u64 fov_addr = ImageBase + CameraFovTargetSite;
+    if (std::memcmp(reinterpret_cast<const void*>(dist_addr), CameraDistTargetCode,
+                    sizeof(CameraDistTargetCode)) != 0 ||
+        std::memcmp(reinterpret_cast<const void*>(fov_addr), CameraFovTargetCode,
+                    sizeof(CameraFovTargetCode)) != 0) {
+        return false;
+    }
+
+    // 1. Live LockCamParam target arm distance hook at 0x143ae6c (before blend into +0x188).
+    Emitter e_dist;
+    e_dist.SaveVolatile();
+    e_dist.SaveXmm();
+    e_dist.Bytes({0x4c, 0x89, 0xef}); // mov rdi, r13 (ChrExFollowCam*)
+    e_dist.Bytes({0x48, 0x89, 0xe6}); // mov rsi, rsp (SaveXmm area: [4] = xmm1.x)
+    e_dist.CallAbs(reinterpret_cast<const void*>(&CameraDistanceTargetHook));
+    e_dist.RestoreXmm();
+    e_dist.RestoreVolatile();
+    for (const u8 b : CameraDistTargetCode) {
+        e_dist.Bytes({b});
+    }
+    e_dist.JmpAbs(dist_addr + sizeof(CameraDistTargetCode));
+
+    // 2. Live LockCamParam target vertical FOV hook at 0x143af5e (after [38,48] clamp, before blend into +0x50).
+    Emitter e_fov;
+    e_fov.SaveVolatile();
+    e_fov.SaveXmm();
+    e_fov.Bytes({0x4c, 0x89, 0xef}); // mov rdi, r13 (ChrExFollowCam*)
+    e_fov.Bytes({0x48, 0x89, 0xe6}); // mov rsi, rsp (SaveXmm area: [4] = xmm1.x)
+    e_fov.CallAbs(reinterpret_cast<const void*>(&CameraFovTargetHook));
+    e_fov.RestoreXmm();
+    e_fov.RestoreVolatile();
+    for (const u8 b : CameraFovTargetCode) {
+        e_fov.Bytes({b});
+    }
+    e_fov.JmpAbs(fov_addr + sizeof(CameraFovTargetCode));
+
+    const u64 dist_stub = PlaceStub(e_dist);
+    const u64 fov_stub = PlaceStub(e_fov);
+    std::uint32_t dist_rel = 0;
+    std::uint32_t fov_rel = 0;
+    if (!dist_stub || !fov_stub ||
+        !Rel32To(dist_addr + 5, dist_stub, dist_rel) ||
+        !Rel32To(fov_addr + 5, fov_stub, fov_rel)) {
+        return false;
+    }
+
+    const long page_size = sysconf(_SC_PAGESIZE);
+    {
+        void* page = reinterpret_cast<void*>(dist_addr & ~u64(page_size - 1));
+        const std::size_t span = (dist_addr + sizeof(CameraDistTargetCode)) - reinterpret_cast<u64>(page);
+        mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC);
+        reinterpret_cast<u8*>(dist_addr)[0] = 0xcc;
+        for (std::size_t i = 5; i < sizeof(CameraDistTargetCode); ++i) {
+            reinterpret_cast<u8*>(dist_addr)[i] = 0x90;
+        }
+        mprotect(page, span, Core::GuestCodeProtection());
+        WriteJumpOverTrap(dist_addr, 0xe9, dist_rel);
+    }
+    {
+        void* page = reinterpret_cast<void*>(fov_addr & ~u64(page_size - 1));
+        const std::size_t span = (fov_addr + sizeof(CameraFovTargetCode)) - reinterpret_cast<u64>(page);
+        mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC);
+        reinterpret_cast<u8*>(fov_addr)[0] = 0xcc;
+        reinterpret_cast<u8*>(fov_addr)[5] = 0x90;
+        mprotect(page, span, Core::GuestCodeProtection());
+        WriteJumpOverTrap(fov_addr, 0xe9, fov_rel);
+    }
+    return true;
 }
 
 bool InstallCameraFollowHooks() {
@@ -3069,6 +3178,11 @@ void Install(RangeCallback on_gpu_range_allocated) {
             const char* env = std::getenv("BB_RE_CAMERA");
             return env && env[0] == '1';
         }();
+        const bool cam_fov_dist_ok = InstallCameraFovAndDistanceHooks();
+        std::printf("Guest hooks: live camera FOV & distance %s (FOV %d deg, distance %d%%)\n",
+                    cam_fov_dist_ok ? "on (30..90 deg / 75..150%, no restart)" : "off",
+                    BbSettings::Get().camera_fov.load(std::memory_order_relaxed),
+                    BbSettings::Get().camera_distance.load(std::memory_order_relaxed));
         const bool cam_follow_ok = InstallCameraFollowHooks();
         std::printf("Guest hooks: 3-mode camera follow physics %s (default mode: %s)\n",
                     cam_follow_ok ? "on (Original PS4 / Balanced / Locked 1:1)"

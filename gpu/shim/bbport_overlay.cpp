@@ -29,6 +29,7 @@ extern "C" void runtime_wait_report(double frames);
 #include <SDL3/SDL.h>
 #include "../bbcoop_api.h"
 #include "bbport_chalice_catalog.h"
+#include "bbport_camera_follow.h"
 #include "bbport_coop_hud.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_hooks.h"
@@ -3538,6 +3539,56 @@ void DrawSettingsTabBody(bool& keep_open) {
                                   0, BbSettings::CameraFollowCount - 1);
         const bool is_ru = s.menu_language == BbSettings::MenuLanguage::Russian;
 
+        auto draw_camera_view_sliders = [&]() {
+            int fov = std::clamp(s.camera_fov.load(std::memory_order_relaxed),
+                                 BbSettings::Values::CameraFovMin, BbSettings::Values::CameraFovMax);
+            const char* fov_fmt =
+                (fov == BbSettings::Values::CameraFovDefault)
+                    ? BbSettings::MenuText("%d deg (Default)", "%d град. (Станд.)")
+                    : BbSettings::MenuText("%d deg", "%d град.");
+            const bool fov_changed = ImGui::SliderInt(
+                BbSettings::MenuText("Camera field of view", "Угол обзора (FOV)"),
+                &fov, BbSettings::Values::CameraFovMin, BbSettings::Values::CameraFovMax, fov_fmt);
+            if (fov_changed) {
+                Store(s.camera_fov, fov, true);
+            }
+            const auto out = BbSettings::CurrentOutput();
+            const float aspect = (out.width > 0 && out.height > 0)
+                                     ? (float(out.width) / float(out.height))
+                                     : (16.0f / 9.0f);
+            const int hfov = int(std::lround(BbCameraFollow::EffectiveHorizontalFovDegrees(float(fov), aspect)));
+            char fov_hint[224];
+            std::snprintf(
+                fov_hint, sizeof(fov_hint),
+                BbSettings::MenuText(
+                    "Vertical FOV (default 43 deg = 70 deg horiz. at 16:9). Current horizontal FOV: %d deg. "
+                    "Applied live without restarting; cutscenes and Monocular stay untouched.",
+                    "Вертикальный FOV (по умолч. 43 град. = 70 град. гориз. при 16:9). Текущий горизонтальный FOV: %d град. "
+                    "Применяется на лету без перезапуска; катсцены и монокль не затронуты."),
+                hfov);
+            Hint(fov_hint);
+
+            int dist = std::clamp(s.camera_distance.load(std::memory_order_relaxed),
+                                  BbSettings::Values::CameraDistanceMin,
+                                  BbSettings::Values::CameraDistanceMax);
+            const char* dist_fmt =
+                (dist == BbSettings::Values::CameraDistanceDefault)
+                    ? BbSettings::MenuText("%d%% (Default)", "%d%% (Станд.)")
+                    : "%d%%";
+            const bool dist_changed = ImGui::SliderInt(
+                BbSettings::MenuText("Camera distance", "Дальность камеры"),
+                &dist, BbSettings::Values::CameraDistanceMin,
+                BbSettings::Values::CameraDistanceMax, dist_fmt);
+            if (dist_changed) {
+                Store(s.camera_distance, dist, true);
+            }
+            Hint(BbSettings::MenuText(
+                "Follow-camera arm distance (default 100%). Pulls the camera further back without wide-angle distortion "
+                "while preserving wall collision, boss-room framing, and full lock-on range.",
+                "Дистанция камеры от персонажа (по умолч. 100%). Отдаляет камеру без искажения линзы, "
+                "сохраняя коллизию со стенами, ракурсы на боссах и полную дальность захвата."));
+        };
+
         if (is_pad_mode) {
             ImGui::TextWrapped("%s", BbSettings::MenuText(
                 "Left Stick: Move  |  Right Stick: Camera  |  Overlay: L3 + R3 (or Insert)\n"
@@ -3545,6 +3596,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                 "Левый стик: Движение  |  Правый стик: Камера  |  Оверлей: L3 + R3 (или Insert)\n"
                 "Нажми на действие ниже и нажми кнопку или курок (L2/R2) на геймпаде для переназначения на лету."));
             ImGui::Spacing();
+            draw_camera_view_sliders();
             if (ImGui::Combo(BbSettings::MenuText("Camera follow mode", "Следование камеры"), &cam_mode,
                              cam_modes, BbSettings::CameraFollowCount)) {
                 Store(s.camera_follow_mode, cam_mode, true);
@@ -3698,6 +3750,7 @@ void DrawSettingsTabBody(bool& keep_open) {
             ImGui::BeginDisabled(!s.mouse_look);
             Slider(BbSettings::MenuText("Mouse sensitivity", "Чувствительность мыши"), s.mouse_sensitivity, 0.10f, 4.00f);
             ImGui::EndDisabled();
+            draw_camera_view_sliders();
             if (ImGui::Combo(BbSettings::MenuText("Camera follow mode", "Следование камеры"), &cam_mode,
                              cam_modes, BbSettings::CameraFollowCount)) {
                 Store(s.camera_follow_mode, cam_mode, true);

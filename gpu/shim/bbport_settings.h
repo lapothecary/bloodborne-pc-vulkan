@@ -366,6 +366,17 @@ struct Values {
     std::atomic<float> mouse_sensitivity{1.0f};
     /// Camera follow physics mode: 0 = Original (PS4), 1 = Balanced (default), 2 = Locked (Rigid 1:1).
     std::atomic<int> camera_follow_mode{CameraFollowBalanced};
+    /// Live gameplay follow-camera vertical FOV in degrees (30..90; default 43 = PS4 original).
+    /// Boss-arena +5 deg widenings are preserved additively; cutscenes & Monocular stay untouched.
+    static constexpr int CameraFovDefault = 43;
+    static constexpr int CameraFovMin = 30;
+    static constexpr int CameraFovMax = 90;
+    std::atomic<int> camera_fov{CameraFovDefault};
+    /// Live gameplay follow-camera arm distance in percent (75..150; default 100 = PS4 original).
+    static constexpr int CameraDistanceDefault = 100;
+    static constexpr int CameraDistanceMin = 75;
+    static constexpr int CameraDistanceMax = 150;
+    std::atomic<int> camera_distance{CameraDistanceDefault};
     /// Keep original 5-second minimum reading timer for item tips on loading screens (false = instant close).
     std::atomic<bool> loading_tips_timer{false};
     /// DLSS model preset: 11 = DLSS 4 Transformer (Preset K), 0 = DLSS 3 CNN Default.

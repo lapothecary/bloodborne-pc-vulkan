@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport_settings.cpp: the menu saves its keys into bbport.ini and keeps the launcher's (controls).
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -8,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include "gpu/shim/bbport_camera_follow.h"
 #include "gpu/shim/bbport_settings.h"
 
 namespace BbFrameRate {
@@ -336,6 +338,66 @@ int main() {
     BbSettings::Save();
     assert(Read(path).find("menu_mouse_cursor=auto\n") != std::string::npos);
 
+    // Live camera FOV & distance persistence, clamping, aliases, env overrides, and math parity.
+    assert(s.camera_fov.load() == BbSettings::Values::CameraFovDefault);
+    assert(s.camera_distance.load() == BbSettings::Values::CameraDistanceDefault);
+    s.camera_fov = 60;
+    s.camera_distance = 125;
+    BbSettings::Save();
+    {
+        const std::string cam_ini = Read(path);
+        assert(cam_ini.find("camera_fov=60\n") != std::string::npos);
+        assert(cam_ini.find("camera_distance=125\n") != std::string::npos);
+    }
+    s.camera_fov = 43;
+    s.camera_distance = 100;
+    BbSettings::Load();
+    assert(s.camera_fov.load() == 60 && s.camera_distance.load() == 125);
+
+    // Aliases & bounds clamping via env overrides (BB_CAMERA_FOV / BB_CAMERA_DISTANCE).
+    setenv("BB_CAMERA_FOV", "120", 1);
+    setenv("BB_CAMERA_DISTANCE", "1.35", 1);
+    BbSettings::Load();
+    assert(s.camera_fov.load() == BbSettings::Values::CameraFovMax);
+    assert(s.camera_distance.load() == 135);
+    setenv("BB_CAMERA_FOV", "10", 1);
+    setenv("BB_CAMERA_DISTANCE", "0.50", 1);
+    BbSettings::Load();
+    assert(s.camera_fov.load() == BbSettings::Values::CameraFovMin);
+    assert(s.camera_distance.load() == BbSettings::Values::CameraDistanceMin);
+    unsetenv("BB_CAMERA_FOV");
+    unsetenv("BB_CAMERA_DISTANCE");
+    s.camera_fov = BbSettings::Values::CameraFovDefault;
+    s.camera_distance = BbSettings::Values::CameraDistanceDefault;
+    BbSettings::Save();
+
+    // Pure ChrExFollowCam FOV & distance math: bit-exact at defaults, boss +5 deg preserved,
+    // full [30..90] range unlocked, and exact Vert+/Hor+ horizontal FOV calculation.
+    const float rad43 = 43.0f * BbCameraFollow::kDegToRad;
+    const float rad48 = 48.0f * BbCameraFollow::kDegToRad;
+    assert(BbCameraFollow::ComputeTargetFovRad(rad43, 43) == rad43);
+    assert(BbCameraFollow::ComputeTargetFovRad(rad48, 43) == rad48);
+    assert(std::fabs(BbCameraFollow::ComputeTargetFovRad(rad43, 30) * BbCameraFollow::kRadToDeg - 30.0f) < 1e-4f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetFovRad(rad48, 30) * BbCameraFollow::kRadToDeg - 35.0f) < 1e-4f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetFovRad(rad43, 60) * BbCameraFollow::kRadToDeg - 60.0f) < 1e-4f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetFovRad(rad48, 60) * BbCameraFollow::kRadToDeg - 65.0f) < 1e-4f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetFovRad(rad43, 90) * BbCameraFollow::kRadToDeg - 90.0f) < 1e-4f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetFovRad(rad48, 90) * BbCameraFollow::kRadToDeg - 95.0f) < 1e-4f);
+
+    assert(BbCameraFollow::ComputeTargetDistance(4.0f, 100) == 4.0f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetDistance(4.0f, 125) - 5.0f) < 1e-5f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetDistance(6.0f, 125) - 7.5f) < 1e-5f);
+    assert(std::fabs(BbCameraFollow::ComputeTargetDistance(4.0f, 75) - 3.0f) < 1e-5f);
+
+    const float hfov_16_9 = BbCameraFollow::EffectiveHorizontalFovDegrees(43.0f, 16.0f / 9.0f);
+    const float hfov_16_10 = BbCameraFollow::EffectiveHorizontalFovDegrees(43.0f, 16.0f / 10.0f);
+    const float hfov_21_9 = BbCameraFollow::EffectiveHorizontalFovDegrees(43.0f, 21.0f / 9.0f);
+    const float hfov_59_16_9 = BbCameraFollow::EffectiveHorizontalFovDegrees(59.0f, 16.0f / 9.0f);
+    assert(std::fabs(hfov_16_9 - 70.006f) < 0.05f);
+    assert(std::fabs(hfov_16_10 - hfov_16_9) < 1e-4f); // Vert+ preserves horizontal FOV on narrow displays
+    assert(std::fabs(hfov_21_9 - 85.174f) < 0.05f);
+    assert(std::fabs(hfov_59_16_9 - 90.332f) < 0.05f);
+
     unlink(path);
-    std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, and native CSOptionsData");
+    std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");
 }

@@ -486,6 +486,16 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         } else if (value == "locked" || value == "rigid" || value == "2") {
             v.camera_follow_mode = CameraFollowLocked;
         }
+    } else if (key == "camera_fov" || key == "fov") {
+        if (std::isfinite(f) && f >= 1.0f) {
+            v.camera_fov = std::clamp(int(std::lround(f)), Values::CameraFovMin, Values::CameraFovMax);
+        }
+    } else if (key == "camera_distance" || key == "camera_distance_scale") {
+        if (std::isfinite(f) && f > 0.0f) {
+            const int pct = (f <= 4.0f) ? int(std::lround(f * 100.0f)) : int(std::lround(f));
+            v.camera_distance =
+                std::clamp(pct, Values::CameraDistanceMin, Values::CameraDistanceMax);
+        }
     } else if (key == "loading_tips_timer") {
         v.loading_tips_timer = i != 0;
     } else if (key == "dlss_preset") {
@@ -1274,6 +1284,7 @@ void Load() {
         {"BB_FIRE_HEAT_HAZE", "fire_heat_haze"},
         {"BB_MOTION_BLUR_CAMERA", "motion_blur_camera"},
         {"BB_MOTION_BLUR_OBJECT", "motion_blur_object"}, {"BB_CAMERA_FOLLOW", "camera_follow_mode"},
+        {"BB_CAMERA_FOV", "camera_fov"},                 {"BB_CAMERA_DISTANCE", "camera_distance"},
         {"BB_TEXTURE_QUALITY", "texture_quality"},       {"BB_SHADOW_QUALITY", "shadow_quality"},
         {"BB_LOW_LATENCY", "low_latency"},
         {"BB_UPSCALER_MIP_BIAS", "upscaler_mip_bias"},
@@ -1679,6 +1690,9 @@ void Save() {
     put("mouse_invert_y", flag(v.mouse_invert_y));
     put("mouse_sensitivity", fixed(v.mouse_sensitivity, 2));
     put("camera_follow_mode", CameraFollowModeName(v.camera_follow_mode.load()));
+    put("camera_fov", std::to_string(std::clamp(v.camera_fov.load(), Values::CameraFovMin, Values::CameraFovMax)));
+    put("camera_distance",
+        std::to_string(std::clamp(v.camera_distance.load(), Values::CameraDistanceMin, Values::CameraDistanceMax)));
     put("loading_tips_timer", flag(v.loading_tips_timer));
     put("dlss_preset", std::to_string(v.dlss_preset.load()));
     {
