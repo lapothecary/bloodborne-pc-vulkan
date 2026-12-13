@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "common/assert.h"
+#include "cp/cp_reg_inline.h"
 #include "gcn/regs.h"
 #include "render/direct_states.h"
 #include "render/native_stream_consumer.h"
@@ -255,11 +256,73 @@ void TestInternStateIdsBackFaceDepthBiasParity() {
     ASSERT(std::fabs(crs_back->depth_bias_clamp - 0.05f) < 1e-6f);
 }
 
+void TestDeferredDirectStateMarksBatchDirty() {
+    Gcn::Regs regs{};
+    regs.SetDefaults();
+    Gcn::RegDirty dirty{};
+    dirty.track_all_blocks = false;
+    BbCp::CommandProcessor::DirectStateTrack ds_track{};
+
+    // 1. Apply an initial Scaleform DepthStencil state (stencil_enable=1, zpass=Keep).
+    Vulkan::DirectStates::DepthStencilStateDesc ds_a{};
+    ds_a.depth_control = 0x1u;     // stencil_enable = 1 (context 0x200 -> chunk 64 = mask[1] bit 0)
+    ds_a.stencil_control = 0x0001u; // context 0x10B -> chunk 33 = mask[0] bit 33 (deferred!)
+    ds_a.stencil_op_control = 0x00FFFF00u;
+    const u16 id_a = Vulkan::DirectStates::InternDepthStencilStateDesc(ds_a);
+    ASSERT(id_a != 0u);
+
+    bool pso_chg = false, dyn_chg = false, pso_ns_chg = false;
+    BbCp::ApplyDirectStateIdsFastInline(regs, &dirty, false, 2u, id_a, pso_chg, dyn_chg, pso_ns_chg,
+                                        &ds_track);
+    ASSERT((dirty.batch_stage_b_mask[1] & 1ULL) != 0ULL);        // 0xA200 (depth_control)
+    ASSERT((dirty.batch_stage_b_mask[0] & (1ULL << 33)) != 0ULL); // 0xA10B (stencil_control)
+    ASSERT(dirty.ds_chunks_deferred);
+
+    // 2. Clear batcher dirty bits (as VfxUiBatcher does on opening a batch) and switch to a
+    // second DS state that ONLY modifies deferred `stencil_control` (0xA10B, e.g. Incr vs Decr).
+    dirty.Clear();
+    dirty.ClearBatchStageBDirty();
+    dirty.ds_chunks_deferred = false;
+
+    Vulkan::DirectStates::DepthStencilStateDesc ds_b = ds_a;
+    ds_b.stencil_control = 0x0003u; // only deferred 0xA10B changed!
+    const u16 id_b = Vulkan::DirectStates::InternDepthStencilStateDesc(ds_b);
+    ASSERT(id_b != 0u && id_b != id_a);
+
+    BbCp::ApplyDirectStateIdsFastInline(regs, &dirty, false, 2u, id_b, pso_chg, dyn_chg, pso_ns_chg,
+                                        &ds_track);
+    ASSERT((dirty.batch_stage_b_mask[0] & (1ULL << 33)) != 0ULL);
+    ASSERT((dirty.stage_b_mask[0] & (1ULL << 33)) == 0ULL); // Stage-B sync stays deferred
+    ASSERT(dirty.ds_chunks_deferred);
+
+    // 3. Same for deferred RasterState `scissor_enable` (0xA292 -> chunk 82 = mask[1] bit 18).
+    Vulkan::DirectStates::RasterStateDesc rs_a{};
+    rs_a.scissor_enable = 0u;
+    const u16 rs_id_a = Vulkan::DirectStates::InternRasterStateDesc(rs_a);
+    Vulkan::DirectStates::RasterStateDesc rs_b = rs_a;
+    rs_b.scissor_enable = 1u;
+    const u16 rs_id_b = Vulkan::DirectStates::InternRasterStateDesc(rs_b);
+    ASSERT(rs_id_a != 0u && rs_id_b != 0u && rs_id_a != rs_id_b);
+
+    BbCp::ApplyDirectStateIdsFastInline(regs, &dirty, false, 0u, rs_id_a, pso_chg, dyn_chg,
+                                        pso_ns_chg, &ds_track);
+    dirty.Clear();
+    dirty.ClearBatchStageBDirty();
+    dirty.rs_chunks_deferred = false;
+
+    BbCp::ApplyDirectStateIdsFastInline(regs, &dirty, false, 0u, rs_id_b, pso_chg, dyn_chg,
+                                        pso_ns_chg, &ds_track);
+    ASSERT((dirty.batch_stage_b_mask[1] & (1ULL << (82u - 64u))) != 0ULL);
+    ASSERT((dirty.stage_b_mask[1] & (1ULL << (82u - 64u))) == 0ULL);
+    ASSERT(dirty.rs_chunks_deferred);
+}
+
 } // namespace
 
 int main() {
     TestBatcherInductiveDirtyAcrossNativeAndLegacy();
     TestInternStateIdsBackFaceDepthBiasParity();
+    TestDeferredDirectStateMarksBatchDirty();
     std::printf("native-stream-batch-dirty-test: PASS\n");
     return 0;
 }

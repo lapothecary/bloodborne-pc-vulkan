@@ -2555,8 +2555,8 @@ bool Rasterizer::TryCullSceneOcclusionStageA(const GraphicsPipeline* pipeline,
         (occlusion && occlusion->Events() != 0)) {
         return false;
     }
-    if (!culler.stage_a_occ_cull || liverpool->pipe_dirty.reset || FrameCapture::Active() ||
-        BbCeStats::Enabled()) [[unlikely]] {
+    if (!culler.stage_a_occ_cull || (UseDrawPipe() && liverpool->pipe_dirty.reset) ||
+        FrameCapture::Active() || BbCeStats::Enabled()) [[unlikely]] {
         out_handoff = kOccStageBFallback;
         return false;
     }

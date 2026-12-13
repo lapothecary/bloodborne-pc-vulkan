@@ -581,7 +581,7 @@ bool ObjectVelocityCuller::TryCullDraw(Rasterizer& rasterizer, const GraphicsPip
         return false;
     }
     if (!Enabled() || !rasterizer.OnStageA() || FrameCapture::Active() || BbCeStats::Enabled() ||
-        rasterizer.liverpool->pipe_dirty.reset) {
+        (rasterizer.UseDrawPipe() && rasterizer.liverpool->pipe_dirty.reset)) {
         return false;
     }
 

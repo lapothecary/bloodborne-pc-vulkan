@@ -2452,8 +2452,8 @@ void VfxUiBatcher::Flush(Rasterizer& rasterizer) {
         lp.last_db_uid = saved_db_uid;
         if (track_pipe_dirty) {
             ApplyStageBDiffDirty(stage_b_diff, lp.pipe_dirty);
-            lp.pipe_dirty.MarkAllBatchStageBDirty();
         }
+        lp.pipe_dirty.MarkAllBatchStageBDirty();
 
         const u64 total_saved =
             stat_ffx_draws_saved + stat_ui_draws_saved + stat_eq_draws_saved;

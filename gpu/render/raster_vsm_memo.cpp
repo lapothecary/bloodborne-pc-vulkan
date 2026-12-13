@@ -1564,8 +1564,8 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
             if (any_emitted) {
                 MarkStageBDiffDirty(*prev_regs_chunks, caller_chunks, lp.pipe_dirty);
             }
-            lp.pipe_dirty.MarkAllBatchStageBDirty();
         }
+        lp.pipe_dirty.MarkAllBatchStageBDirty();
     }
 
     if (force_miss || pending_face.unmemoizable) {

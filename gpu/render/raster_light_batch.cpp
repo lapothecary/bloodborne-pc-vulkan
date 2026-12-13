@@ -688,7 +688,8 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         return !(env && env[0] == '0');
     }();
     if (guest_in_place || pipe_verify || !draw_desc_on || FrameCapture::Active() ||
-        BbCeStats::Enabled() || rasterizer.liverpool->pipe_dirty.reset) {
+        BbCeStats::Enabled() ||
+        (rasterizer.UseDrawPipe() && rasterizer.liverpool->pipe_dirty.reset)) {
         return false;
     }
     const auto& vs = *vs_ptr;
@@ -1767,8 +1768,8 @@ void LightTileBatcher::Flush(Rasterizer& rasterizer) {
         if (any_emitted) {
             MarkStageBDiffDirty(*prev_regs_chunks, saved_chunks, lp.pipe_dirty);
         }
-        lp.pipe_dirty.MarkAllBatchStageBDirty();
     }
+    lp.pipe_dirty.MarkAllBatchStageBDirty();
     last_group_idx = 0u;
 
     if (!first_active_logged && pending_tiles >= 16u && any_emitted) {

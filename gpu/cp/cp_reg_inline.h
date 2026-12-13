@@ -208,6 +208,10 @@ InvalidateDirectStateOnContextSpan(CommandProcessor::DirectStateTrack& ds, u32 c
             regs.reg_array[dst_reg] = val;
             if (!defer_stage_b || track_all) {
                 MarkRegInline(dirty, dst_reg, 1u);
+            } else if (dirty) {
+                // Keep Stage-B delta sync deferred while still notifying Stage-A batchers
+                // (VfxUiBatcher / LightTileBatcher) of stencil_control / scissor_enable / bias changes.
+                dirty->MarkBatchOnly(dst_reg, 1u);
             }
             dyn_chg = true;
             if (affects_pso) {

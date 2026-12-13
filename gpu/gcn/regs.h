@@ -277,6 +277,30 @@ struct RegDirty {
         batch_stage_b_mask[0] = ~0ULL;
         batch_stage_b_mask[1] = ~0ULL;
     }
+    /// Marks only `batch_stage_b_mask` (leaving Stage-B `stage_b_mask` deferred for DirectStates).
+    [[gnu::always_inline]] void MarkBatchOnly(u32 word, u32 count) noexcept {
+        if (count == 0 || word >= Regs::NumRegs) {
+            return;
+        }
+        const u32 end = std::min(word + count, Regs::NumRegs);
+        if (end > 0xA000u && word < 0xA390u) {
+            const u32 lo = (std::max(word, 0xA000u) - 0xA000u) >> 3;
+            const u32 hi = (std::min(end, 0xA390u) - 1u - 0xA000u) >> 3;
+            SetStageBBitRange(batch_stage_b_mask, lo, hi);
+            if (!track_all_blocks) [[likely]] {
+                batch_stage_b_mask[0] &= ~kStageBStageAOnlyMask0;
+            }
+        } else if (end > 0xC038u && word < 0xC258u) {
+            if (end > 0xC038u && word < 0xC040u) {
+                batch_stage_b_mask[1] |= (1ULL << (114u - 64u));
+            }
+            if (end > 0xC240u && word < 0xC258u) {
+                const u32 lo = 115u + ((std::max(word, 0xC240u) - 0xC240u) >> 3);
+                const u32 hi = 115u + ((std::min(end, 0xC258u) - 1u - 0xC240u) >> 3);
+                SetStageBBitRange(batch_stage_b_mask, lo, hi);
+            }
+        }
+    }
 
     static constexpr u32 StageBChunkWordOffset(u32 bit) noexcept {
         if (bit < 114u) {

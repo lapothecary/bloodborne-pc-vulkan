@@ -291,8 +291,12 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         if (direct_ring && !work.waiting_at) {
             const bool has_rast = (rasterizer != nullptr);
             const bool need_checksum = has_rast && rasterizer->GetDrawPreparation().Enabled();
+            // Track `pipe_dirty.batch_stage_b_mask` in both DrawPipe and UnifiedPipe so
+            // VfxUiBatcher / LightTileBatcher observe stencil, scissor, blend, and target changes.
             RegDirty* const dirty_ptr =
-                (has_rast && rasterizer->UseDrawPipe()) ? &pipe_dirty : nullptr;
+                (has_rast && (rasterizer->UseDrawPipe() || rasterizer->UseUnifiedPipe()))
+                    ? &pipe_dirty
+                    : nullptr;
             const bool fast_inline_reg =
                 !need_checksum && (!dirty_ptr || !dirty_ptr->track_all_blocks);
             const bool host_markers = has_rast && rasterizer->HostMarkersEnabled();
@@ -987,11 +991,16 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
     const bool retry = work.waiting_at == packet;
     if (!retry) {
         const bool need_checksum = rasterizer && rasterizer->GetDrawPreparation().Enabled();
-        const bool need_dirty = rasterizer && rasterizer->UseDrawPipe();
+        const bool use_draw_pipe = rasterizer && rasterizer->UseDrawPipe();
+        const bool need_dirty = use_draw_pipe || (rasterizer && rasterizer->UseUnifiedPipe());
         const bool handled_completely = ApplyGraphicsRegisterPacket(
             regs, packet, gfx_reg_checksum, need_dirty ? &pipe_dirty : nullptr, need_checksum,
             &pso_sig_epoch, &dyn_reg_epoch, &pso_non_shader_epoch, stage_ud_epoch.data(),
             &flat_invalidation_epoch, &direct_state);
+        // UnifiedPipe has no Stage-B pipe_regs shadow; never leave DrawPipe's reset flag sticky.
+        if (need_dirty && !use_draw_pipe) {
+            pipe_dirty.reset = false;
+        }
         if (handled_completely) {
             return Step::Next;
         }
