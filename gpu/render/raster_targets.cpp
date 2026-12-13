@@ -1217,8 +1217,13 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
     const bool stencil_write =
         has_stencil && !storage && (regs.WritesStencil() || is_stencil_clear);
     const bool readonly_depth = !storage && !stencil_write;
-    const auto layout = storage ? (has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
-                                               : vk::ImageLayout::eDepthAttachmentOptimal)
+    // Keep `eDepthReadOnlyStencilAttachmentOptimal` strictly for passes that simultaneously sample
+    // the depth aspect as an SRV (`image.binding.is_bound`). When depth is not sampled (e.g.
+    // Scaleform HUD stencil clears/masks), use standard `eDepthStencilAttachmentOptimal` so AMD
+    // proprietary Windows drivers (`amdvlk`) avoid split-aspect HTILE stencil/clear hazards.
+    const auto layout = (storage || (stencil_write && !image.binding.is_bound))
+                            ? (has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                           : vk::ImageLayout::eDepthAttachmentOptimal)
                         : stencil_write ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
                                         : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
     const auto dst_stage =

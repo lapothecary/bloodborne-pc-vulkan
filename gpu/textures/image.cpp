@@ -91,7 +91,8 @@ vk::DeviceSize DedicatedFrom() {
     return bytes;
 }
 
-constexpr vk::AccessFlags2 WriteAccess = vk::AccessFlagBits2::eTransferWrite |
+constexpr vk::AccessFlags2 WriteAccess = vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                                         vk::AccessFlagBits2::eTransferWrite |
                                          vk::AccessFlagBits2::eShaderWrite |
                                          vk::AccessFlagBits2::eMemoryWrite;
 

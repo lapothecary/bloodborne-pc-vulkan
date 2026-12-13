@@ -888,14 +888,24 @@ GraphicsPipeline::GraphicsPipeline(
         return samples ? GcnToVk::NumSamples(samples, instance.GetColorSampleCounts())
                        : vk::SampleCountFlagBits::e1;
     });
+    const vk::SampleCountFlagBits depth_vk_samples =
+        GcnToVk::NumSamples(key.depth_samples, instance.GetDepthSampleCounts());
+    const vk::SampleCountFlagBits pipe_vk_samples = GcnToVk::NumSamples(
+        key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts());
+    bool has_mixed_samples = (depth_vk_samples != pipe_vk_samples);
+    for (u32 i = 0; i < key.num_color_attachments && !has_mixed_samples; ++i) {
+        if (color_samples[i] != pipe_vk_samples) {
+            has_mixed_samples = true;
+        }
+    }
     const vk::AttachmentSampleCountInfoAMD mixed_samples{
         .colorAttachmentCount = key.num_color_attachments,
-        .pColorAttachmentSamples = color_samples.data(),
-        .depthStencilAttachmentSamples =
-            GcnToVk::NumSamples(key.depth_samples, instance.GetDepthSampleCounts()),
+        .pColorAttachmentSamples = key.num_color_attachments ? color_samples.data() : nullptr,
+        .depthStencilAttachmentSamples = depth_vk_samples,
     };
     const vk::PipelineRenderingCreateInfo rendering_ci{
-        .pNext = instance.IsMixedDepthSamplesSupported() ? &mixed_samples : nullptr,
+        .pNext = (instance.IsMixedDepthSamplesSupported() && has_mixed_samples) ? &mixed_samples
+                                                                                : nullptr,
         .colorAttachmentCount = key.num_color_attachments,
         .pColorAttachmentFormats = color_formats.data(),
         .depthAttachmentFormat = key.z_format != Gcn::DepthBuffer::ZFormat::Invalid
@@ -991,8 +1001,7 @@ GraphicsPipeline::GraphicsPipeline(
         .pViewportState = &viewport_info,
         .pRasterizationState = &raster_chain.get(),
         .pMultisampleState = &sdata.multisampling,
-        .pDepthStencilState =
-            !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
+        .pDepthStencilState = &depth_stencil_info,
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = pipeline_layout,
