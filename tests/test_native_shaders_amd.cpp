@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "render/dynamic_state.h"
 #include "shader/backend/spirv/native_shaders.h"
 #include "shader/backend/spirv/spirv_opt.h"
 
@@ -520,6 +521,57 @@ int main() {
         assert(IsNativeShaderModule(kHandle));
         NoteNativeShaderModule(kHandle, false);
         assert(!IsNativeShaderModule(kHandle));
+    }
+
+    // 9. DynamicState::Invalidate() must re-emit all 5 stencil commands (Enable, Op, Ref,
+    // WriteMask, CompareMask) when stencil_test turns back on with IDENTICAL values to before
+    // an internal graphics pipeline bind (NativePostFx::Execute / ExecuteHalfResSsgi) even
+    // across an intervening stencil_test=false draw (refs #18).
+    {
+        Vulkan::DynamicState ds;
+        ds.Invalidate();
+        const Vulkan::StencilOps equal_ops{
+            .fail_op = vk::StencilOp::eKeep,
+            .pass_op = vk::StencilOp::eKeep,
+            .depth_fail_op = vk::StencilOp::eKeep,
+            .compare_op = vk::CompareOp::eEqual,
+        };
+        ds.SetStencilTestEnabled(true);
+        ds.SetStencilOps(equal_ops, equal_ops);
+        ds.SetStencilReferences(1u, 1u);
+        ds.SetStencilWriteMasks(0xFFu, 0xFFu);
+        ds.SetStencilCompareMasks(0xFFu, 0xFFu);
+        u32 emitted = 0u;
+        ds.CommitWith(true, true, true, [&](auto&&) { ++emitted; });
+        assert(emitted >= 5u);
+        assert(!ds.AnyDirty());
+
+        // Identical draw without Invalidate emits nothing.
+        emitted = 0u;
+        ds.CommitWith(true, true, true, [&](auto&&) { ++emitted; });
+        assert(emitted == 0u);
+
+        // Internal graphics pipeline bind (e.g. NativePostFx Tonemap) invalidates dynamic state.
+        ds.Invalidate();
+
+        // Intervening non-stenciled UI draw commits non-deferred states and keeps StencilParameters
+        // deferred.
+        ds.SetStencilTestEnabled(false);
+        emitted = 0u;
+        ds.CommitWith(true, true, true, [&](auto&&) { ++emitted; });
+        assert(emitted > 0u);
+
+        // Subsequent Scaleform stenciled draw with the EXACT same ops/ref/masks as pre-PostFX
+        // must re-emit all 5 stencil dynamic state commands (Enable + Op + Ref + Write + Compare).
+        ds.SetStencilTestEnabled(true);
+        ds.SetStencilOps(equal_ops, equal_ops);
+        ds.SetStencilReferences(1u, 1u);
+        ds.SetStencilWriteMasks(0xFFu, 0xFFu);
+        ds.SetStencilCompareMasks(0xFFu, 0xFFu);
+        emitted = 0u;
+        ds.CommitWith(true, true, true, [&](auto&&) { ++emitted; });
+        assert(emitted == 5u);
+        assert(!ds.AnyDirty());
     }
 
     std::printf("native-shaders-amd-test: PASS\n");

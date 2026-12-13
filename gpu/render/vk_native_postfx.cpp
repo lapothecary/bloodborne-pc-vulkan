@@ -1994,6 +1994,9 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
 
     scheduler.BumpDescriptorStateEpoch();
     scheduler.BumpPushConstantsEpoch();
+    // Binding `up_pipe` (only Viewport/Scissor dynamic) disturbs all other graphics dynamic
+    // states (depth/stencil/cull/blend/colorWriteMask) per Vulkan 1.3 spec Section 10.1.
+    scheduler.GetDynamicState().Invalidate();
 }
 
 bool NativePostFx::EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h, bool need_full_color) {
@@ -4622,6 +4625,12 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     }
     scheduler.BumpDescriptorStateEpoch();
     scheduler.BumpPushConstantsEpoch();
+    // Binding `active_tm_pipe` (only Viewport/Scissor dynamic) disturbs all other graphics
+    // dynamic states (including stencilTestEnable/stencilOp/stencilRef/compareMask/writeMask)
+    // in the same command buffer per Vulkan 1.3 spec Section 10.1 — on AMD (amdvlk), skipping
+    // Invalidate() left hardware DB_STENCILREFMASK clobbered to 0 when no async-bloom Flush()
+    // ran (Off/FXAA/SMAA), making Scaleform HUD icon stencil masks always-pass (refs #18).
+    scheduler.GetDynamicState().Invalidate();
     return true;
 }
 

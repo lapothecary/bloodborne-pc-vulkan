@@ -4963,6 +4963,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         cb0_img, state.color_attachments[0].image_view,
                         ps_imgs[0], ps_imgs[1], ps_imgs[2], ps_imgs[3], ps_imgs[5],
                         buffer_infos[ssbo2_slot], d1_dw, proxy_img, proxy_w, proxy_h);
+                    bound_graphics_pipeline = nullptr;
+                    bound_graphics_epoch = 0;
+                    bound_bucket_pipeline.fill(nullptr);
+                    bound_bucket_epoch.fill(0);
                 }
             }
             if (s.native_postfx.load(std::memory_order_relaxed) &&
