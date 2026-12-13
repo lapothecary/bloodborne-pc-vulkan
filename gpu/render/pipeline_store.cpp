@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -271,6 +272,24 @@ bool IsOpt78ExactBlur13ShaderHash(u64 pgm_hash) noexcept {
     return pgm_hash == 0x000000008c08444cULL;
 }
 
+bool IsOpt79AmdNativeVsShaderHash(u64 pgm_hash) noexcept {
+    switch (pgm_hash) {
+    // Issue #18: Fix ExtractFirstConsecutiveBufSlot on AMD (needs_buffer_offsets == false) so
+    // all 7 native VS shaders using kBufSlot/kFirstBufSlot activate and regenerate any stale
+    // cached raw-GCN opt77 SPIR-V blobs automatically.
+    case 0x000000008747a367ULL: // vs_8747a367_light_acc
+    case 0x0000000024042a9bULL: // vs_24042a9b_scaleform_texgen
+    case 0x000000003deaa573ULL: // vs_3deaa573_gbuf_skin4
+    case 0x00000000ddbe557eULL: // vs_ddbe557e_gbuf_foliage_skin4
+    case 0x00000000803b9d24ULL: // vs_803b9d24_gbuf_foliage_uv2
+    case 0x00000000b10c4f55ULL: // vs_b10c4f55_gbuf_foliage_dual_skin4
+    case 0x00000000e859b6d9ULL: // vs_e859b6d9_gbuf_foliage_inst_uv2
+        return true;
+    default:
+        return false;
+    }
+}
+
 std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
     const bool hw_interp = Shader::Backend::SPIRV::HwInterpEnabled();
     const bool fast_fp = Shader::Backend::SPIRV::FastFpEnabled();
@@ -287,7 +306,10 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
         if (fast_fp) {
             prefix = use_native_prefix
                          ? (has_native
-                                ? (IsOpt78ExactBlur13ShaderHash(pgm_hash) ? "opt78" : "opt77")
+                                ? (IsOpt79AmdNativeVsShaderHash(pgm_hash)
+                                       ? "opt79"
+                                       : (IsOpt78ExactBlur13ShaderHash(pgm_hash) ? "opt78"
+                                                                                 : "opt77"))
                                 : (IsOpt63GlowOptShaderHash(pgm_hash)
                                        ? "opt63"
                                        : (IsOpt56Pack5ShaderHash(pgm_hash)
@@ -327,12 +349,18 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                          : (ltb_patched ? "opt6_ltb2" : "opt6_nonat");
         } else {
             prefix = (native_sh && has_native)
-                         ? (IsOpt78ExactBlur13ShaderHash(pgm_hash) ? "opt78_strict"
-                                                                   : "opt74_strict")
+                         ? (IsOpt79AmdNativeVsShaderHash(pgm_hash)
+                                ? "opt79_strict"
+                                : (IsOpt78ExactBlur13ShaderHash(pgm_hash) ? "opt78_strict"
+                                                                          : "opt74_strict"))
                          : (ltb_patched ? "opt3_ltb2" : "opt3_strict");
         }
     } else if (fast_fp) {
-        prefix = ltb_patched ? "opt2_ltb2" : "opt2_r2";
+        prefix = (native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash))
+                     ? "opt2_r3"
+                     : (ltb_patched ? "opt2_ltb2" : "opt2_r2");
+    } else if (native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash)) {
+        prefix = "opt1_r2";
     } else if (ltb_patched) {
         prefix = "opt1_ltb2";
     }
@@ -1030,6 +1058,10 @@ void PipelineCache::WarmUp() {
                     if (result != vk::Result::eSuccess) {
                         throw Serialization::CorruptData{"cached SPIR-V rejected by the driver"};
                     }
+                    Shader::Backend::SPIRV::NoteNativeShaderModule(
+                        static_cast<u64>(
+                            reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
+                        Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
                     if (upgraded_from_raw) {
                         PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);
                         driver_cache_dirty.store(true, std::memory_order_relaxed);
@@ -1415,6 +1447,10 @@ void PipelineCache::WarmUp() {
                     if (res != vk::Result::eSuccess) {
                         continue;
                     }
+                    Shader::Backend::SPIRV::NoteNativeShaderModule(
+                        static_cast<u64>(
+                            reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
+                        Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
                     if (upgraded) {
                         PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);
                         driver_cache_dirty.store(true, std::memory_order_relaxed);

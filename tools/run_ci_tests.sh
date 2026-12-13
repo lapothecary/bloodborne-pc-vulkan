@@ -55,6 +55,7 @@ GPU_TESTS=(
     native-stream-batch-dirty-test
     ui-resources-test
     shader-ids-test
+    native-shaders-amd-test
 )
 
 echo "[ci-tests] Building ${#GPU_TESTS[@]} GPU unit tests..."

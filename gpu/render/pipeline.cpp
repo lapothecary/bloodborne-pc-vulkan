@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include "render/scheduler.h"
 #include "shader/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader/backend/spirv/emit_spirv_quad_rect.h"
+#include "shader/backend/spirv/native_shaders.h"
 #include "shader/info.h"
 #include "shader/resource.h"
 #include "render/pipeline_cache.h"
@@ -742,6 +744,13 @@ GraphicsPipeline::GraphicsPipeline(
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
+    const vk::ShaderModule vs_mod = modules.size() > u32(Shader::SwStage::Vertex)
+                                        ? modules[u32(Shader::SwStage::Vertex)]
+                                        : vk::ShaderModule{};
+    vs_native_replaced =
+        static_cast<bool>(vs_mod) &&
+        Shader::Backend::SPIRV::IsNativeShaderModule(
+            static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(vs_mod))));
     RebuildNativeStreamMeta();
     const auto debug_name = GetDebugString();
     CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name);

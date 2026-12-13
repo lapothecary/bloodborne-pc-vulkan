@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -225,6 +227,7 @@ constexpr u32 kDecoSample = 17u;
 constexpr u32 kDecoLocation = 30u;
 constexpr u32 kDecoBinding = 33u;
 constexpr u32 kDecoDescriptorSet = 34u;
+constexpr u32 kDecoExplicitInterpAMD = 4999u;
 constexpr u32 kDecoPerVertexKHR = 5285u;
 
 // Interpolation flag bits
@@ -586,7 +589,7 @@ bool ExtractInterfaceSig(std::span<const u32> spv, SpvInterfaceSig& sig) {
                     var_interp[target] |= kInterpCentroid;
                 } else if (deco == kDecoSample) {
                     var_interp[target] |= kInterpSample;
-                } else if (deco == kDecoPerVertexKHR) {
+                } else if (deco == kDecoPerVertexKHR || deco == kDecoExplicitInterpAMD) {
                     var_per_vertex[target] = 1u;
                 } else if (deco == kDecoBinding && wc >= 4) {
                     var_has_binding[target] = 1u;
@@ -847,7 +850,7 @@ constexpr size_t ExpectedVsConsecutiveBufs(u64 pgm_hash) noexcept {
 }
 
 s32 ExtractFirstConsecutiveBufSlot(std::span<const u32> spv, size_t expected_count) {
-    if (expected_count == 0u || spv.size() < 5 || spv[0] != kSpirvMagic) {
+    if (expected_count == 0u || expected_count > 40u || spv.size() < 5 || spv[0] != kSpirvMagic) {
         return -1;
     }
     const u32 bound = spv[3];
@@ -857,8 +860,10 @@ s32 ExtractFirstConsecutiveBufSlot(std::span<const u32> spv, size_t expected_cou
     std::vector<u8> is_u32_type(bound, 0u);
     std::vector<u32> const_u32_val(bound, 0xFFFFFFFFu);
     u32 push_data_id = 0xFFFFFFFFu;
-    std::array<u32, 8> slots{};
-    size_t slot_count = 0u;
+    u64 buf_off_mask = 0ull;
+    u64 ssbo_mask = 0ull;
+    bool buf_off_invalid = false;
+    bool ssbo_invalid = false;
     bool in_func = false;
 
     for (size_t pos = 5; pos < spv.size();) {
@@ -875,19 +880,42 @@ s32 ExtractFirstConsecutiveBufSlot(std::span<const u32> spv, size_t expected_cou
             if (op == kOpName && wc >= 3) {
                 const char* s = reinterpret_cast<const char*>(&w[2]);
                 const size_t max_chars = (wc - 2u) * 4u;
-                if (std::memchr(s, '\0', max_chars) != nullptr && s[0] == 'b' && s[1] == 'u' &&
-                    s[2] == 'f' && s[3] >= '0' && s[3] <= '9') {
-                    u32 val = 0u;
-                    size_t p = 3u;
-                    while (s[p] >= '0' && s[p] <= '9' && val < 40u) {
-                        val = val * 10u + static_cast<u32>(s[p] - '0');
-                        ++p;
-                    }
-                    if (val < 40u && std::strcmp(s + p, "_off") == 0) {
-                        if (slot_count >= slots.size()) {
-                            return -1;
+                if (std::memchr(s, '\0', max_chars) != nullptr) {
+                    if (s[0] == 'b' && s[1] == 'u' && s[2] == 'f' && s[3] >= '0' && s[3] <= '9') {
+                        u32 val = 0u;
+                        size_t p = 3u;
+                        while (s[p] >= '0' && s[p] <= '9') {
+                            val = (val < 100u) ? (val * 10u + static_cast<u32>(s[p] - '0')) : 100u;
+                            ++p;
                         }
-                        slots[slot_count++] = val;
+                        if (std::strcmp(s + p, "_off") == 0) {
+                            if (val >= 40u || (buf_off_mask & (1ull << val)) != 0ull) {
+                                buf_off_invalid = true;
+                            } else {
+                                buf_off_mask |= (1ull << val);
+                            }
+                        }
+                    } else if (s[0] == 's' && s[1] == 's' && s[2] == 'b' && s[3] == 'o' &&
+                               s[4] == '_' && s[5] >= '0' && s[5] <= '9') {
+                        // On GPUs with minStorageBufferOffsetAlignment == 4 (all AMD GPUs),
+                        // `profile.needs_buffer_offsets` is false so `DefineBufferProperties()`
+                        // emits zero `buf{N}_off` names. `DefineBuffers()` still unconditionally
+                        // emits `ssbo_{N + 1}` for every Guest SSBO (post-incrementing
+                        // `binding.buffer++` before calling `DefineBuffer()`), with aliased
+                        // element-type views sharing the same name.
+                        u32 val = 0u;
+                        size_t p = 5u;
+                        while (s[p] >= '0' && s[p] <= '9') {
+                            val = (val < 100u) ? (val * 10u + static_cast<u32>(s[p] - '0')) : 100u;
+                            ++p;
+                        }
+                        if (s[p] == '\0') {
+                            if (val == 0u || val > 40u) {
+                                ssbo_invalid = true;
+                            } else {
+                                ssbo_mask |= (1ull << (val - 1u));
+                            }
+                        }
                     }
                 }
             } else if (op == kOpTypeInt && wc == 4 && w[1] < bound && w[2] == 32u) {
@@ -911,15 +939,23 @@ s32 ExtractFirstConsecutiveBufSlot(std::span<const u32> spv, size_t expected_cou
         }
         pos += wc;
     }
-    if (slot_count != expected_count || slots[0] + expected_count > 40u) {
+    const bool has_buf_off = (buf_off_mask != 0ull || buf_off_invalid);
+    if ((has_buf_off && buf_off_invalid) || (!has_buf_off && ssbo_invalid)) {
         return -1;
     }
-    for (size_t i = 1u; i < expected_count; ++i) {
-        if (slots[i] != slots[0] + static_cast<u32>(i)) {
-            return -1;
-        }
+    const u64 active_mask = has_buf_off ? buf_off_mask : ssbo_mask;
+    if (active_mask == 0ull || static_cast<size_t>(std::popcount(active_mask)) != expected_count) {
+        return -1;
     }
-    return static_cast<s32>(slots[0]);
+    const u32 first = static_cast<u32>(std::countr_zero(active_mask));
+    if (first + expected_count > 40u) {
+        return -1;
+    }
+    const u64 expected_mask = ((1ull << expected_count) - 1ull) << first;
+    if (active_mask != expected_mask) {
+        return -1;
+    }
+    return static_cast<s32>(first);
 }
 
 bool SpecializeConstantId0(std::vector<u32>& spv, u32 value) {
@@ -1234,6 +1270,39 @@ bool TryReplaceWithNativeShader(u64 pgm_hash, const std::vector<u32>& ref_spv,
     }
 
     return false;
+}
+
+bool IsNativeShaderSpirv(std::span<const u32> spv) noexcept {
+    constexpr u32 kKhronosGlslangGeneratorId = 8u;
+    return spv.size() >= 5u && spv[0] == kSpirvMagic &&
+           (spv[2] >> 16) == kKhronosGlslangGeneratorId;
+}
+
+namespace {
+
+std::mutex g_native_module_mutex;
+std::unordered_set<u64> g_native_shader_modules;
+
+} // namespace
+
+void NoteNativeShaderModule(u64 vk_module_handle, bool is_native) noexcept {
+    if (vk_module_handle == 0ull) {
+        return;
+    }
+    std::scoped_lock lk{g_native_module_mutex};
+    if (is_native) {
+        g_native_shader_modules.insert(vk_module_handle);
+    } else {
+        g_native_shader_modules.erase(vk_module_handle);
+    }
+}
+
+bool IsNativeShaderModule(u64 vk_module_handle) noexcept {
+    if (vk_module_handle == 0ull) {
+        return false;
+    }
+    std::scoped_lock lk{g_native_module_mutex};
+    return g_native_shader_modules.contains(vk_module_handle);
 }
 
 bool IsSpvPatchedLightAccPsHash(u64 pgm_hash) noexcept {

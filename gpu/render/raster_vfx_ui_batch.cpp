@@ -1236,8 +1236,10 @@ bool VfxUiBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeline* 
     }
 
     const Gcn::PrimitiveType prim = regs.primitive_type;
-    const bool native_sf2404 = Shader::Backend::SPIRV::NativeShadersEnabled() &&
-                               !Shader::Backend::SPIRV::NativeShadersCustomRange();
+    // Require the actual compiled VS permutation to be native-replaced (`vs_24042a9b.vert`);
+    // packing `-float(quad_idx + 1)` into `vs_in_attr1.w` for a raw GCN VS causes every batched
+    // quad to sample Quad 0's transform/UV matrix (e.g. unmasked HUD icon sheet on AMD).
+    const bool native_sf2404 = pipeline->IsVsNativeReplaced();
     const u64 ps_hash = ps_stage ? ps_stage->pgm_hash : 0ULL;
 
     Mode cand_mode = Mode::None;

@@ -692,3 +692,9 @@ target_link_libraries(native-stream-batch-dirty-test PRIVATE bbgpu)
 add_executable(shader-ids-test EXCLUDE_FROM_ALL ../tests/test_shader_ids.cpp)
 target_include_directories(shader-ids-test PRIVATE .)
 target_compile_options(shader-ids-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+add_executable(native-shaders-amd-test EXCLUDE_FROM_ALL
+    ../tests/test_native_shaders_amd.cpp ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(native-shaders-amd-test PRIVATE .. . shim)
+target_compile_options(native-shaders-amd-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_link_libraries(native-shaders-amd-test PRIVATE bbgpu)

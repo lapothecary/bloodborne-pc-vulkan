@@ -2,6 +2,7 @@
 // Block 5, Step 5.4: Native Vulkan 1.3 GLSL -> SPIR-V shader replacement registry.
 #pragma once
 
+#include <span>
 #include <vector>
 
 #include "common/types.h"
@@ -23,6 +24,16 @@ namespace Shader::Backend::SPIRV {
 /// descriptor bindings if needed, and writes the native SPIR-V into `out_spv`.
 [[nodiscard]] bool TryReplaceWithNativeShader(u64 pgm_hash, const std::vector<u32>& ref_spv,
                                               std::vector<u32>& out_spv);
+
+/// Returns true if `spv` was produced by a native Vulkan 1.3 GLSL shader replacement (compiled
+/// with Khronos glslang, generator tool ID 8, preserved across `spirv-opt`) rather than Sirit's
+/// GCN->SPIR-V translator (generator tool ID 0).
+[[nodiscard]] bool IsNativeShaderSpirv(std::span<const u32> spv) noexcept;
+
+/// Records whether a created `VkShaderModule` handle holds native-replaced SPIR-V so graphics
+/// pipelines can verify exact per-permutation VS replacement before enabling batcher encodings.
+void NoteNativeShaderModule(u64 vk_module_handle, bool is_native) noexcept;
+[[nodiscard]] bool IsNativeShaderModule(u64 vk_module_handle) noexcept;
 
 /// Returns true for the 50 manifest-verified non-native local-light `Filter\GXLightAcc_*.ppo`
 /// shaders (`DSpotLightShadowed1..4`, `DPointLightShadowed3..4`, `DLineLight1..4`, `PointLight*`,

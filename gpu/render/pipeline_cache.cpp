@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csetjmp>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +48,7 @@
 #include "render/shader_capture.h"
 #include "render/vk_draw_prep.h"
 #include "shader/backend/spirv/emit_spirv.h"
+#include "shader/backend/spirv/native_shaders.h"
 #include "shader/backend/spirv/spirv_opt.h"
 #include "shader/info.h"
 #include "shader/runtime_info.h"
@@ -4107,6 +4109,9 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
                                               &deferred_heavy);
         DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
         const vk::ShaderModule module = CompileSPV(spv, instance.GetDevice());
+        Shader::Backend::SPIRV::NoteNativeShaderModule(
+            static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(module))),
+            Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
         if (out_opt_spv) {
             if (!deferred_heavy) {
                 *out_opt_spv = std::move(spv);
@@ -4123,6 +4128,9 @@ vk::ShaderModule PipelineCache::CompileModuleRaw(Shader::Pools& use_pools, Shade
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     const vk::ShaderModule module = CompileSPV(spv, instance.GetDevice());
+    Shader::Backend::SPIRV::NoteNativeShaderModule(
+        static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(module))),
+        Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
     if (out_raw_spv) {
         *out_raw_spv = std::move(spv);
     } else {

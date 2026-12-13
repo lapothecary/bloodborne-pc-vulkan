@@ -673,8 +673,7 @@ bool LightTileBatcher::TryBatchDraw(Rasterizer& rasterizer, const GraphicsPipeli
         }
     }
     if (!Enabled() || !rasterizer.OnStageA() || !rasterizer.constant_ring ||
-        BbToggle::Disabled(BbToggle::ConstantRing) ||
-        !Shader::Backend::SPIRV::NativeShadersEnabled() ||
+        BbToggle::Disabled(BbToggle::ConstantRing) || !pipeline->IsVsNativeReplaced() ||
         Shader::Backend::SPIRV::NativeShadersCustomRange()) {
         return false;
     }
