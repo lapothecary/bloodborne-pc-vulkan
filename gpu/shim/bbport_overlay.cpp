@@ -6665,6 +6665,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         static std::uint64_t prev_pres_pace_ns = 0;
         static std::uint64_t prev_swap_acq_ns = 0;
         static std::uint64_t prev_swap_pres_ns = 0;
+        static std::uint64_t prev_ll_sleep_ns = 0;
         static std::uint64_t prev_mouse_ev = 0;
         static std::uint64_t prev_mouse_polls = 0;
         static std::uint64_t prev_mouse_zero = 0;
@@ -6678,6 +6679,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             prev_pres_pace_ns = BbStats::present_pace_sleep_ns.load(std::memory_order_relaxed);
             prev_swap_acq_ns = BbStats::swapchain_acquire_wait_ns.load(std::memory_order_relaxed);
             prev_swap_pres_ns = BbStats::swapchain_present_wait_ns.load(std::memory_order_relaxed);
+            prev_ll_sleep_ns = BbStats::low_latency_sleep_ns.load(std::memory_order_relaxed);
             prev_mouse_ev = BbStats::mouse_raw_events.load(std::memory_order_relaxed);
             prev_mouse_polls = BbStats::mouse_active_polls.load(std::memory_order_relaxed);
             prev_mouse_zero = BbStats::mouse_zero_polls_moving.load(std::memory_order_relaxed);
@@ -7511,12 +7513,11 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 const double ev_per_poll =
                     d_m_polls > 0 ? (double(d_m_ev) / double(d_m_polls)) : 0.0;
 
-                static std::uint64_t prev_ll_sleep_ns = 0;
                 const std::uint64_t cur_ll_sleep_ns =
                     BbStats::low_latency_sleep_ns.load(std::memory_order_relaxed);
                 const double ll_sleep_ms =
-                    (cnt > 0 && cur_ll_sleep_ns >= prev_ll_sleep_ns)
-                        ? (double(cur_ll_sleep_ns - prev_ll_sleep_ns) / 1e6 / double(cnt))
+                    (log_df > 0 && cur_ll_sleep_ns >= prev_ll_sleep_ns)
+                        ? (double(cur_ll_sleep_ns - prev_ll_sleep_ns) / (double(log_df) * 1e6))
                         : 0.0;
                 prev_ll_sleep_ns = cur_ll_sleep_ns;
                 const double pc_lat_ms =

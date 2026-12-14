@@ -123,7 +123,14 @@ void Swapchain::QuerySurface() {
         image_count = std::max(image_count, 5u);
     }
 #else
-    if (BbSettings::EffectiveFrameGen() != BbSettings::FrameGenOff && !instance.IsLowVramDevice()) {
+    if ((BbSettings::EffectiveFrameGen() != BbSettings::FrameGenOff ||
+         present_mode == vk::PresentModeKHR::eFifo ||
+         present_mode == vk::PresentModeKHR::eFifoRelaxed) &&
+        !instance.IsLowVramDevice()) {
+        // On Windows DXGI Flip Model (especially AMD Adrenalin where Mailbox is unsupported and
+        // falls back to FIFO), 3 swapchain images can starve vkAcquireNextImageKHR when DWM holds
+        // one buffer in composition alongside scanout + queued blit. 4 images matches DXGI
+        // MaxFrameLatency=3 (1 front + 3 back) without oversubscribing the flip queue.
         image_count = std::max(image_count, 4u);
     }
 #endif
@@ -311,18 +318,31 @@ void Swapchain::UpdateHdrMetadata(float peak_nits, float paper_white) {
 
 bool Swapchain::AcquireNextImage() {
     const vk::Device device = instance.GetDevice();
+    // On Linux (Wayland Mailbox), wait on acquire_fence so present_ready[image_index] is never
+    // rebound while the WSI thread is still waiting on it (VUID-vkQueueSubmit-pSignalSemaphores-00067
+    // circular deadlock on shared graphics queue). On Windows, passing a fence to
+    // vkAcquireNextImageKHR and blocking synchronously on vkWaitForFences stalls AMD WDDM/DXGI
+    // for 8-16 ms (~1 full GPU frame) across 60/90/120 FPS FIFO and Immediate; rely on
+    // acquired[frame_index] + PendingAcquireTick/PendingImageTick instead (override via
+    // BB_ACQUIRE_FENCE=0/1).
+    static const bool use_acquire_fence = [] {
+        if (const char* env = std::getenv("BB_ACQUIRE_FENCE"); env && env[0] != '\0') {
+            return env[0] != '0';
+        }
+#ifdef __linux__
+        return true;
+#else
+        return false;
+#endif
+    }();
+    const vk::Fence fence = use_acquire_fence ? acquire_fence : vk::Fence{};
     const vk::Result result = device.acquireNextImageKHR(
-        swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], acquire_fence,
-        &image_index);
+        swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], fence, &image_index);
     switch (result) {
     case vk::Result::eSuccess: {
-        // Wait for the presentation engine to finish any prior vkQueuePresentKHR on image_index
-        // (including its wait on present_ready[image_index]) before vkQueueSubmit re-signals
-        // present_ready[image_index] (VUID-vkQueueSubmit-pSignalSemaphores-00067). On Linux
-        // Wayland Mailbox, skipping this allows a rapid back-to-back present to rebind
-        // present_ready[image_index] while the WSI thread is still waiting on it, creating a
-        // circular deadlock on the shared graphics queue channel. Waiting on the dedicated present
-        // thread also keeps unsignaled WSI acquires from head-of-line stalling draw_scheduler.
+        if (!use_acquire_fence) {
+            break;
+        }
         u32 waited_sec = 0;
         for (;;) {
             const vk::Result wait_res =
@@ -350,7 +370,8 @@ bool Swapchain::AcquireNextImage() {
     case vk::Result::eSuboptimalKHR:
         // VK_SUBOPTIMAL_KHR still acquired an image and queued a signal on acquire_fence and
         // acquired[frame_index]; drain acquire_fence before DestroyResources tears them down.
-        if (device.waitForFences(acquire_fence, vk::True, 200'000'000ull) == vk::Result::eSuccess) {
+        if (use_acquire_fence &&
+            device.waitForFences(acquire_fence, vk::True, 200'000'000ull) == vk::Result::eSuccess) {
             (void)device.resetFences(acquire_fence);
         }
         needs_recreation = true;

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <shared_mutex>
 
+#include "bbport_frame_rate.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "common/logging/log.h"
@@ -46,15 +47,19 @@ struct FrameGpuWork {
     vk::Semaphore semaphore{};
     u64 value = 0;
 };
+struct FrameSimStart {
+    u64 id = 0;
+    u64 start_ns = 0;
+};
 std::mutex g_gpu_work_mutex;
 std::array<FrameGpuWork, 64> g_gpu_work{};
+std::mutex g_sim_start_mutex;
+std::array<FrameSimStart, 64> g_sim_starts{};
 std::atomic<u64> g_last_frame_start_ns{0};
 std::atomic<u64> g_smoothed_frame_us{0};
 
 u64 NowNs() noexcept {
-    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-                   .count());
+    return BbFrameRate::NowMonotonicNs();
 }
 
 void ApplyModeLocked(int mode) {
@@ -184,6 +189,10 @@ void Init(const Instance& instance) {
         std::scoped_lock lk{g_gpu_work_mutex};
         g_gpu_work.fill(FrameGpuWork{});
     }
+    {
+        std::scoped_lock lk{g_sim_start_mutex};
+        g_sim_starts.fill(FrameSimStart{});
+    }
     g_applied_mode.store(-1, std::memory_order_relaxed);
     BbStats::reflex_pc_latency_us.store(0, std::memory_order_relaxed);
     BbStats::low_latency_sleep_ns.store(0, std::memory_order_relaxed);
@@ -259,6 +268,10 @@ void Shutdown() {
         std::scoped_lock lk{g_gpu_work_mutex};
         g_gpu_work.fill(FrameGpuWork{});
     }
+    {
+        std::scoped_lock lk{g_sim_start_mutex};
+        g_sim_starts.fill(FrameSimStart{});
+    }
     BbStats::reflex_pc_latency_us.store(0, std::memory_order_relaxed);
 }
 
@@ -288,6 +301,10 @@ void DetachSwapchain() {
     {
         std::scoped_lock lk{g_gpu_work_mutex};
         g_gpu_work.fill(FrameGpuWork{});
+    }
+    {
+        std::scoped_lock lk{g_sim_start_mutex};
+        g_sim_starts.fill(FrameSimStart{});
     }
 }
 
@@ -552,6 +569,10 @@ u64 BeginSimulationFrame() {
         }
     }
     g_active_sim_id.store(id, std::memory_order_release);
+    {
+        std::scoped_lock lk{g_sim_start_mutex};
+        g_sim_starts[id % g_sim_starts.size()] = FrameSimStart{.id = id, .start_ns = now_ns};
+    }
 
     const int backend = g_backend.load(std::memory_order_acquire);
     if (backend == BbSettings::LowLatencyBackendNone) {
@@ -602,6 +623,15 @@ u64 AssignRenderPresentId() {
             return next;
         }
     }
+}
+
+u64 LookupFrameStartNs(u64 present_id) noexcept {
+    if (present_id == 0) {
+        return 0ull;
+    }
+    std::scoped_lock lk{g_sim_start_mutex};
+    const auto& entry = g_sim_starts[present_id % g_sim_starts.size()];
+    return (entry.id == present_id) ? entry.start_ns : 0ull;
 }
 
 void MarkRenderSubmitStart(u64 present_id) {

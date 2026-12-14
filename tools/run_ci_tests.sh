@@ -56,6 +56,7 @@ GPU_TESTS=(
     ui-resources-test
     shader-ids-test
     native-shaders-amd-test
+    present-pacing-test
 )
 
 echo "[ci-tests] Building ${#GPU_TESTS[@]} GPU unit tests..."

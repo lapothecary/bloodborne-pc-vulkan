@@ -278,12 +278,17 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
 
     const vk::Format format = instance.GetSupportedFormat(info.pixel_format, format_features);
     const vk::ImageType vk_type = VulkanType(info.type);
+    // Block-compressed images request eStorage alongside eExtendedUsage only so uncompressed
+    // texel views can compute-clear them; AMD drivers reject eStorage in getImageFormatProperties2
+    // on compressed formats like Bc6HUfloatBlock (which are never multisampled anyway).
+    const vk::ImageUsageFlags query_usage =
+        info.props.is_block ? (usage_flags & ~vk::ImageUsageFlagBits::eStorage) : usage_flags;
     const auto properties = instance.GetPhysicalDevice().getImageFormatProperties2(
         vk::PhysicalDeviceImageFormatInfo2{
             .format = format,
             .type = vk_type,
             .tiling = vk::ImageTiling::eOptimal,
-            .usage = usage_flags,
+            .usage = query_usage,
             .flags = create_flags,
         });
     if (properties.result == vk::Result::eErrorFormatNotSupported) {

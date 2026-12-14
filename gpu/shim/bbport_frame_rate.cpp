@@ -530,8 +530,12 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                     static_cast<unsigned long long>(cur_imgs - prev_hitch_imgs),
                     double(cur_img_b - prev_hitch_img_bytes) / (1024.0 * 1024.0),
                     double(cur_buf_b - prev_hitch_buf_bytes) / (1024.0 * 1024.0),
-                    static_cast<unsigned long long>(cur_rdbk - prev_hitch_rdbk),
-                    static_cast<unsigned long long>(cur_faults - prev_hitch_faults),
+                    static_cast<unsigned long long>(cur_rdbk >= prev_hitch_rdbk
+                                                        ? (cur_rdbk - prev_hitch_rdbk)
+                                                        : 0ull),
+                    static_cast<unsigned long long>(cur_faults >= prev_hitch_faults
+                                                        ? (cur_faults - prev_hitch_faults)
+                                                        : 0ull),
                     double(cur_gpu_w - prev_hitch_gpu_wait_ns) / 1e6,
                     double(cur_acq_w - prev_hitch_acq_ns) / 1e6,
                     double(cur_pres_w - prev_hitch_pres_ns) / 1e6,

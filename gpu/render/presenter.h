@@ -47,7 +47,8 @@ struct Frame {
     vk::Fence present_done{};
     vk::Semaphore ready_semaphore{};
     u64 ready_tick = 0;
-    u64 present_id = 0; ///< monotonic low-latency frame ID (Reflex / Anti-Lag 2)
+    u64 present_id = 0;   ///< monotonic low-latency frame ID (Reflex / Anti-Lag 2)
+    u64 sim_start_ns = 0; ///< monotonic simulation-start timestamp (for p98 present pacing)
     bool is_hdr = false;
     u8 id = 0;
     /// Frame generation: interpolated frames before this one, encoded identically (shown first).

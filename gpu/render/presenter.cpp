@@ -28,6 +28,7 @@
 #include "textures/texture_cache.h"
 #include "upscale/vk_frame_generation.h"
 #include "upscale/vk_temporal_upscaler.h"
+#include "render/present_pacing.h"
 #include "render/rasterizer.h"
 #include "render/shader_hle.h"
 #include "render/vk_gpu_profiler.h"
@@ -517,6 +518,7 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
     frame->present_id = LowLatency::AssignRenderPresentId();
+    frame->sim_start_ns = LowLatency::LookupFrameStartNs(frame->present_id);
     SubmitInfo info{};
     info.present_id = frame->present_id;
     LowLatency::MarkRenderSubmitStart(frame->present_id);
@@ -978,16 +980,17 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         return false;
     }
     const u64 enter_ns = BbFrameRate::NowMonotonicNs();
-    static u64 pres_deadline_ns = 0;
-    static u64 pres_last_period_ns = 0;
+    static PresentPacing::Pacer pacer{};
     static u64 pres_seen_epoch = 0;
     static u64 prev_rec_end_ns = 0;
     static u64 prev_pres_end_ns = 0;
     static u64 prev_flush_ns = 0;
     static u64 prev_pres_call_ns = 0;
+    PresentPacing::Selection pacing{};
     bool pres_paced = false;
     u64 active_period_ns = 0;
     u64 wsub_ns = 0, wren_ns = 0, pace_ns = 0, pace_over_ns = 0, cushion_before_ns = 0;
+    u64 paced_wake_ns = 0;
     u32 queued_before = 0;
     const bool pace_slot = !blank && (fg_slot_period_ns > 0 || (last && !source));
     if (pace_slot) {
@@ -998,15 +1001,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
         }
 #endif
-        const u64 period_ns =
-            (fg_slot_period_ns > 0)
-                ? fg_slot_period_ns
-                : ((BbFrameRate::PresentPacingEnabled() && !BbFastLoad::IsLoadingBurstActive())
-                       ? BbFrameRate::TargetPeriodNs()
-                       : 0ull);
         const auto pmode = swapchain.GetPresentMode();
         const bool is_fifo =
             pmode == vk::PresentModeKHR::eFifo || pmode == vk::PresentModeKHR::eFifoRelaxed;
+        const bool loading_burst = BbFastLoad::IsLoadingBurstActive();
         if (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) {
             // Under VSync FIFO with Frame Generation, wait for the GPU pair to finish before
             // presenting the interpolated frame so the half-frame sleep starts at true completion.
@@ -1015,8 +1013,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             }
             WaitRendered(frame);
         }
-        if (period_ns > 0 && !is_fifo) {
-            active_period_ns = period_ns;
+        pacing = PresentPacing::SelectMode(
+            is_fifo, BbFrameRate::TargetPeriodNs(), BbSettings::MonitorRefreshHz(),
+            fg_slot_period_ns, BbFrameRate::PresentPacingEnabled(), loading_burst);
+        if (pacing.mode != PresentPacing::Mode::Off && pacing.period_ns > 0ull) {
+            active_period_ns = pacing.period_ns;
             pres_paced = true;
             const u64 ws_t0 = BbFrameRate::NowMonotonicNs();
             if (wait_gpu_done) {
@@ -1029,63 +1030,12 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                 const u64 ready_done_ns = BbFrameRate::NowMonotonicNs();
                 wren_ns = ready_done_ns > wr_t0 ? (ready_done_ns - wr_t0) : 0ull;
             }
-            const u64 ready_ns = BbFrameRate::NowMonotonicNs();
-            const u64 epoch = BbFrameRate::PacerEpoch();
-            const u64 target_cushion_ns = std::min<u64>(period_ns / 2ull, 2'400'000ull);
-            queued_before = BbVideoOut::QueuedPresentCount();
-            const bool period_changed =
-                pres_last_period_ns == 0 ||
-                (fg_slot_period_ns == 0
-                     ? (period_ns != pres_last_period_ns)
-                     : (std::max(period_ns, pres_last_period_ns) -
-                            std::min(period_ns, pres_last_period_ns) >
-                        period_ns / 5ull));
-            if (pres_deadline_ns == 0 || epoch != pres_seen_epoch || period_changed) {
-                pres_seen_epoch = epoch;
-                pres_last_period_ns = period_ns;
-                // Prime with half target cushion so normal camera-turn GPU swings do not break lock.
-                pres_deadline_ns = ready_ns + (target_cushion_ns / 2ull);
-            } else {
-                pres_last_period_ns = period_ns;
-                // Smooth queue drain: having 1 frame queued in present_work is normal under
-                // FramesAhead=1, so trim ~3% normally (0.969x) or ~5% (0.95x) when the present
-                // cushion has grown past target_cushion_ns after an external compositor stall,
-                // draining backlog smoothly in ~10 frames without visible cadence sawtooth.
-                const bool high_cush = (pres_deadline_ns > ready_ns + target_cushion_ns);
-                const u64 step_ns =
-                    (queued_before >= 2u)
-                        ? (period_ns - (period_ns / 10ull))
-                        : ((queued_before == 1u && fg_slot_period_ns == 0)
-                               ? (period_ns - (period_ns / (high_cush ? 20ull : 32ull)))
-                               : period_ns);
-                pres_deadline_ns += step_ns;
-                if (ready_ns >= pres_deadline_ns) {
-                    pres_deadline_ns = ready_ns;
-                } else {
-                    if (pres_deadline_ns > ready_ns + period_ns) {
-                        pres_deadline_ns = ready_ns + period_ns;
-                    }
-                    const u64 cushion_ns = pres_deadline_ns - ready_ns;
-                    cushion_before_ns = cushion_ns;
-                    if (cushion_ns > target_cushion_ns && fg_slot_period_ns == 0) {
-                        const u64 pull =
-                            std::min<u64>((cushion_ns - target_cushion_ns) / 64ull, 15'000ull);
-                        pres_deadline_ns -= pull;
-                    }
-                    BbFrameRate::SleepUntilMonotonicNs(pres_deadline_ns, 1);
-                    const u64 after_ns = BbFrameRate::NowMonotonicNs();
-                    if (after_ns > ready_ns) {
-                        pace_ns = after_ns - ready_ns;
-                        BbStats::present_pace_sleep_ns.fetch_add(
-                            pace_ns, std::memory_order_relaxed);
-                    }
-                    if (after_ns > pres_deadline_ns) {
-                        pace_over_ns = after_ns - pres_deadline_ns;
-                    }
-                }
-            }
         }
     }
+    // Acquire the swapchain image BEFORE sleeping for the present grid: any transient WSI/DWM
+    // acquire wait is absorbed into the pacing budget instead of stacking on top of `pace_ns`
+    // (which otherwise produced `pace + acq = 2x` double-period spikes), and a failed acquire
+    // skips the frame cleanly without touching pacer state.
     const u64 acq_t0 = BbFrameRate::NowMonotonicNs();
     // Ensure the previous present_scheduler submit waiting on acquired[frame_index] has finished
     // before vkAcquireNextImageKHR re-signals it (VUID-vkAcquireNextImageKHR-semaphore-01779).
@@ -1115,6 +1065,34 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     const u64 acq_ns = acq_t1 > acq_t0 ? (acq_t1 - acq_t0) : 0ull;
     if (acq_ns > 0) {
         BbStats::swapchain_acquire_wait_ns.fetch_add(acq_ns, std::memory_order_relaxed);
+    }
+    if (pres_paced) {
+        const u64 ready_ns = acq_t1;
+        const u64 epoch = BbFrameRate::PacerEpoch();
+        if (epoch != pres_seen_epoch) {
+            pres_seen_epoch = epoch;
+            pacer.Reset();
+        }
+        queued_before = BbVideoOut::QueuedPresentCount();
+        const u64 sim_start_ns = (fg_slot_period_ns == 0ull) ? frame->sim_start_ns : 0ull;
+        const u64 show_ns = pacer.ComputeTarget(sim_start_ns, ready_ns, pacing.mode,
+                                                pacing.period_ns, queued_before);
+        if (show_ns > ready_ns) {
+            cushion_before_ns = show_ns - ready_ns;
+            BbFrameRate::SleepUntilMonotonicNs(show_ns, 1);
+            const u64 after_ns = BbFrameRate::NowMonotonicNs();
+            if (after_ns > ready_ns) {
+                pace_ns = after_ns - ready_ns;
+                BbStats::present_pace_sleep_ns.fetch_add(pace_ns, std::memory_order_relaxed);
+            }
+            if (after_ns > show_ns) {
+                pace_over_ns = after_ns - show_ns;
+            }
+            paced_wake_ns = after_ns;
+        } else {
+            paced_wake_ns = ready_ns;
+        }
+        pacer.NoteShown(paced_wake_ns);
     }
 
     const vk::Extent2D extent = swapchain.GetExtent();
@@ -1149,6 +1127,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     RecordPresent(cmdbuf, blank ? nullptr : frame, swapchain.Image(), extent, source);
     const u64 rec_t1 = BbFrameRate::NowMonotonicNs();
     const u64 rec_ns = rec_t1 > rec_t0 ? (rec_t1 - rec_t0) : 0ull;
+    if (pres_paced && rec_ns > 1'500'000ull) {
+        pacer.NoteShown(rec_t1);
+    }
 
     // Re-anchor pres_deadline_ns if sleep overslept or acquire/record stalled so the next frame
     // never fires 0.2..0.4 ms later as an unpaced micro-frame.
@@ -1161,10 +1142,6 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         prev_pres_draws = cur_draws;
         pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
 
-        const u64 slip_limit_ns = std::min<u64>(1'500'000ull, active_period_ns / 4ull);
-        if (rec_t1 > pres_deadline_ns + slip_limit_ns) {
-            pres_deadline_ns = rec_t1;
-        }
         if (prev_rec_end_ns != 0 && rec_t1 > prev_rec_end_ns && pres_draws_ema >= 80.0) {
             const u64 dt_ns = rec_t1 - prev_rec_end_ns;
             if (pres_dt_ema_ns <= 0.0) {

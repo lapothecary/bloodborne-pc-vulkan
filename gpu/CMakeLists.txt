@@ -698,3 +698,7 @@ add_executable(native-shaders-amd-test EXCLUDE_FROM_ALL
 target_include_directories(native-shaders-amd-test PRIVATE .. . shim)
 target_compile_options(native-shaders-amd-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_link_libraries(native-shaders-amd-test PRIVATE bbgpu)
+
+add_executable(present-pacing-test EXCLUDE_FROM_ALL ../tests/test_present_pacing.cpp)
+target_include_directories(present-pacing-test PRIVATE .)
+target_compile_options(present-pacing-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

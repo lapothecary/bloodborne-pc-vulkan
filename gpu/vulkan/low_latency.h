@@ -45,6 +45,10 @@ u64 BeginSimulationFrame();
 /// bb:GpuComm (Presenter::PrepareFrame).
 u64 AssignRenderPresentId();
 
+/// Looks up the monotonic simulation-start timestamp (BbFrameRate::NowMonotonicNs) recorded for
+/// `present_id` by BeginSimulationFrame(), or 0 if not found / synthetic flip.
+u64 LookupFrameStartNs(u64 present_id) noexcept;
+
 /// Emits RENDERSUBMIT_START / RENDERSUBMIT_END markers on bb:GpuComm.
 void MarkRenderSubmitStart(u64 present_id);
 void MarkRenderSubmitEnd(u64 present_id);

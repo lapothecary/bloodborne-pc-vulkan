@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <vector>
+
+#include "render/present_pacing.h"
+
+namespace {
+
+using Vulkan::PresentPacing::Mode;
+using Vulkan::PresentPacing::Pacer;
+using Vulkan::PresentPacing::SelectMode;
+
+constexpr std::uint64_t Ms(double ms) {
+    return static_cast<std::uint64_t>(ms * 1'000'000.0 + 0.5);
+}
+
+// Deterministic 3-image Vulkan FIFO swapchain simulator (1 scanout + up to 2 queued).
+// Returns the timestamp at which vkAcquireNextImageKHR unblocks for the next present.
+struct FifoRingSim {
+    double vblank_ms = 0.0;
+    std::deque<double> queued_vblanks{}; // VBlank release timestamps of in-flight images
+
+    double NextVblankAfter(double t_ms) const {
+        const double k = std::ceil(t_ms / vblank_ms);
+        return std::max(k, 1.0) * vblank_ms;
+    }
+
+    double AcquireAndPresent(double submit_ms, double& out_acq_wait_ms) {
+        // Retire any images already scanned out before submit_ms.
+        while (!queued_vblanks.empty() && queued_vblanks.front() <= submit_ms) {
+            queued_vblanks.pop_front();
+        }
+        double acq_done = submit_ms;
+        // With 3 swapchain images: 1 scanning out + 1 queued is free; >=2 queued blocks Acquire
+        // until the oldest queued image scans out on VBlank.
+        if (queued_vblanks.size() >= 2) {
+            acq_done = queued_vblanks.front();
+            queued_vblanks.pop_front();
+        }
+        out_acq_wait_ms = acq_done - submit_ms;
+        // Schedule this present on the next VBlank strictly after both acq_done and any prior queued VBlank.
+        const double prev_vb = queued_vblanks.empty() ? 0.0 : queued_vblanks.back();
+        const double my_vb = std::max(NextVblankAfter(acq_done), prev_vb + vblank_ms);
+        queued_vblanks.push_back(my_vb);
+        return acq_done;
+    }
+};
+
+void TestModeSelection() {
+    // 1. Mailbox / Immediate capped -> FullCap; uncapped -> Off.
+    {
+        auto s = SelectMode(/*is_fifo=*/false, Ms(5.882), 170, 0, true, false);
+        assert(s.mode == Mode::FullCap && s.period_ns == Ms(5.882));
+        s = SelectMode(/*is_fifo=*/false, 0, 170, 0, true, false);
+        assert(s.mode == Mode::Off);
+    }
+    // 2. FIFO capped strictly below display Hz (90@120, 60@120, 117@120 VRR, 140@144 VRR) -> FullCap!
+    {
+        assert(SelectMode(true, Ms(11.111), 120, 0, true, false).mode == Mode::FullCap);
+        assert(SelectMode(true, Ms(16.667), 120, 0, true, false).mode == Mode::FullCap);
+        assert(SelectMode(true, Ms(1000.0 / 117.0), 120, 0, true, false).mode == Mode::FullCap);
+        assert(SelectMode(true, Ms(1000.0 / 140.0), 144, 0, true, false).mode == Mode::FullCap);
+        assert(SelectMode(true, Ms(1000.0 / 58.0), 60, 0, true, false).mode == Mode::FullCap);
+    }
+    // 3. FIFO at/above display Hz or uncapped -> FifoAtRefresh (anti-burst without VBlank beat).
+    {
+        auto s120 = SelectMode(true, Ms(1000.0 / 120.0), 120, 0, true, false);
+        assert(s120.mode == Mode::FifoAtRefresh && s120.period_ns == 1'000'000'000ull / 120ull);
+        auto s60 = SelectMode(true, Ms(1000.0 / 60.0), 60, 0, true, false);
+        assert(s60.mode == Mode::FifoAtRefresh && s60.period_ns == 1'000'000'000ull / 60ull);
+        auto s_uncap = SelectMode(true, 0, 120, 0, true, false);
+        assert(s_uncap.mode == Mode::FifoAtRefresh && s_uncap.period_ns == 1'000'000'000ull / 120ull);
+    }
+    // 4. Loading burst, BB_PRESENT_PACE=0, and FIFO Frame Generation -> Off (preserve existing FG).
+    {
+        assert(SelectMode(false, Ms(8.333), 120, 0, true, true).mode == Mode::Off);
+        assert(SelectMode(true, Ms(11.111), 120, 0, false, false).mode == Mode::Off);
+        assert(SelectMode(true, Ms(8.333), 120, Ms(4.167), true, false).mode == Mode::Off);
+        assert(SelectMode(false, Ms(8.333), 120, Ms(4.167), true, false).mode == Mode::FullCap);
+    }
+}
+
+void TestBobBongo90FpsOn120HzFifo() {
+    // Reproduces BobBongo's CapFrameX scenario: AMD Windows fallback to 3-image 120 Hz FIFO,
+    // 90 FPS cap (11.111 ms), older 6-core CPU where frame done_ms swings wildly (6.0..10.4 ms).
+    const std::uint64_t period_ns = 1'000'000'000ull / 90ull;
+    const auto sel = SelectMode(true, period_ns, 120, 0, true, false);
+    assert(sel.mode == Mode::FullCap);
+
+    Pacer pacer;
+    FifoRingSim fifo{1000.0 / 120.0};
+    double prev_pres = 0.0;
+    double max_acq_wait = 0.0;
+    std::vector<double> dts;
+    for (int i = 0; i < 300; ++i) {
+        const std::uint64_t sim_start = static_cast<std::uint64_t>(i) * period_ns;
+        // Heavy 4.4 ms CPU/GPU jitter + multi-stage pipeline offset (12.0..16.4 ms end-to-end).
+        const double jitter_ms = 12.0 + double((i * 37) % 45) * 0.1;
+        const std::uint64_t ready_ns = sim_start + Ms(jitter_ms);
+        const std::uint64_t show_ns =
+            pacer.ComputeTarget(sim_start, ready_ns, sel.mode, sel.period_ns, 0);
+        pacer.NoteShown(show_ns);
+
+        double acq_wait = 0.0;
+        const double pres_ms = fifo.AcquireAndPresent(double(show_ns) / 1e6, acq_wait);
+        max_acq_wait = std::max(max_acq_wait, acq_wait);
+        if (i >= 120) { // After p98 warmup window
+            dts.push_back(pres_ms - prev_pres);
+        }
+        prev_pres = pres_ms;
+    }
+    double sum = 0.0, min_dt = 1e9, max_dt = 0.0;
+    for (double dt : dts) {
+        sum += dt;
+        min_dt = std::min(min_dt, dt);
+        max_dt = std::max(max_dt, dt);
+    }
+    const double mean = sum / double(dts.size());
+    double var = 0.0;
+    for (double dt : dts) {
+        var += (dt - mean) * (dt - mean);
+    }
+    const double stddev = std::sqrt(var / double(dts.size()));
+    assert(max_acq_wait < 0.05);       // 3-image FIFO never stalls in vkAcquireNextImageKHR!
+    assert(std::fabs(mean - 11.111) < 0.05);
+    assert(stddev < 0.15);             // Razor-flat laser line (vs 4..10 ms sawtooth!)
+    assert(min_dt > 10.6 && max_dt < 11.6);
+}
+
+void TestFifoAtRefresh11988HzAnd5994Hz() {
+    // 1) 120 FPS cap on fractional 119.88 Hz FIFO: must stay locked at 119.88 Hz (zero beat/halving),
+    //    AND eliminate 0.7 ms burst presents after CPU spikes.
+    {
+        const auto sel = SelectMode(true, 1'000'000'000ull / 120ull, 120, 0, true, false);
+        assert(sel.mode == Mode::FifoAtRefresh);
+
+        Pacer pacer;
+        FifoRingSim fifo{1000.0 / 119.88};
+        double sim_t = 0.0;
+        double prev_pres = 0.0;
+        double min_dt = 1e9;
+        double max_dt = 0.0;
+        int steady_frames = 0;
+        for (int i = 0; i < 360; ++i) {
+            // Steady 120 Hz arrival with occasional 13 ms CPU hitch followed by immediate ready frame.
+            const bool is_hitch = (i == 150 || i == 250);
+            const bool after_hitch = (i == 151 || i == 251);
+            const double step = is_hitch ? 13.0 : (after_hitch ? 0.8 : (1000.0 / 120.0));
+            sim_t += step;
+            const std::uint64_t ready_ns = Ms(sim_t);
+            const std::uint64_t show_ns = pacer.ComputeTarget(
+                0, ready_ns, sel.mode, sel.period_ns, after_hitch ? 1u : 0u);
+            double acq_wait = 0.0;
+            const double pres_ms = fifo.AcquireAndPresent(double(show_ns) / 1e6, acq_wait);
+            pacer.NoteShown(Ms(pres_ms));
+            if (i >= 10) {
+                const double dt = pres_ms - prev_pres;
+                min_dt = std::min(min_dt, dt);
+                if (!is_hitch) {
+                    max_dt = std::max(max_dt, dt);
+                }
+                ++steady_frames;
+            }
+            prev_pres = pres_ms;
+        }
+        // No 0.7..2 ms burst even right after a 13 ms hitch, and zero 16.67 ms (60 Hz) VBlank beat!
+        assert(min_dt >= 7.5);
+        assert(max_dt <= 11.0);
+        const double avg_fps = double(steady_frames) * 1000.0 / prev_pres;
+        assert(avg_fps >= 115.0);
+    }
+
+    // 2) 60 FPS cap on fractional 59.94 Hz FIFO: must stay locked at 59.94 Hz (never drop to 30 Hz!).
+    {
+        const auto sel = SelectMode(true, 1'000'000'000ull / 60ull, 60, 0, true, false);
+        assert(sel.mode == Mode::FifoAtRefresh);
+
+        Pacer pacer;
+        FifoRingSim fifo{1000.0 / 59.94};
+        double sim_t = 0.0;
+        double prev_pres = 0.0;
+        double min_dt = 1e9;
+        double max_dt = 0.0;
+        for (int i = 0; i < 300; ++i) {
+            sim_t += 1000.0 / 60.0;
+            const std::uint64_t show_ns =
+                pacer.ComputeTarget(0, Ms(sim_t), sel.mode, sel.period_ns, 0);
+            double acq_wait = 0.0;
+            const double pres_ms = fifo.AcquireAndPresent(double(show_ns) / 1e6, acq_wait);
+            pacer.NoteShown(Ms(pres_ms));
+            if (i >= 5) {
+                const double dt = pres_ms - prev_pres;
+                min_dt = std::min(min_dt, dt);
+                max_dt = std::max(max_dt, dt);
+            }
+            prev_pres = pres_ms;
+        }
+        assert(min_dt >= 15.1 && max_dt <= 17.5); // Never drops a VBlank to 33.3 ms!
+    }
+}
+
+void TestPipelined170HzMailboxAndHitchRecovery() {
+    // High-refresh pipelined renderer (e.g. 170 Hz RTX 4090): period = 5.882 ms, while end-to-end
+    // pipeline latency done_ms = 9.0..11.2 ms (~1.7x period!). Verifies p50-anchored p98 lead
+    // stays active (doesn't clamp to 0) and recovers from a 35 ms hitch without micro-frame bursts.
+    const std::uint64_t period_ns = 1'000'000'000ull / 170ull;
+    Pacer pacer;
+    std::uint64_t prev_shown_ns = 0;
+    double prev_shown = 0.0;
+    double min_post_hitch_dt = 1e9;
+    std::vector<double> steady_dts;
+    for (int i = 0; i < 240; ++i) {
+        const std::uint64_t sim_start = static_cast<std::uint64_t>(i) * period_ns;
+        const bool hitch = (i == 160);
+        const double done_ms = hitch ? 35.0 : (9.2 + double((i * 19) % 18) * 0.1);
+        // Single bb:Present thread enters frame i no earlier than when frame i-1 finished presenting.
+        const std::uint64_t ready_ns = std::max(sim_start + Ms(done_ms), prev_shown_ns);
+        const std::uint64_t show_ns =
+            pacer.ComputeTarget(sim_start, ready_ns, Mode::FullCap, period_ns, 0);
+        pacer.NoteShown(show_ns);
+        prev_shown_ns = show_ns;
+        const double shown_ms = double(show_ns) / 1e6;
+        if (i >= 120 && i < 160) {
+            steady_dts.push_back(shown_ms - prev_shown);
+        }
+        if (i > 160 && i <= 175) {
+            min_post_hitch_dt = std::min(min_post_hitch_dt, shown_ms - prev_shown);
+        }
+        prev_shown = shown_ms;
+    }
+    assert(pacer.CurrentLeadNs() > Ms(10.0)); // Pipelined lead tracked properly (> 1 period!)
+    double mean = 0.0;
+    for (double dt : steady_dts) {
+        mean += dt;
+        assert(std::fabs(dt - (1000.0 / 170.0)) < 0.08);
+    }
+    mean /= double(steady_dts.size());
+    assert(std::fabs(mean - (1000.0 / 170.0)) < 0.02); // Zero clock creep!
+    // Post-hitch recovery never emits a 1..3 ms rubberband micro-frame!
+    assert(min_post_hitch_dt >= 5.5);
+}
+
+void TestBacklogDrainAndReset() {
+    const std::uint64_t period_ns = 1'000'000'000ull / 60ull;
+    Pacer pacer;
+    const std::uint64_t s0 = Ms(100.0);
+    const std::uint64_t r0 = s0 + Ms(8.0);
+    const std::uint64_t t0 = pacer.ComputeTarget(s0, r0, Mode::FullCap, period_ns, 0);
+    pacer.NoteShown(t0);
+
+    // When queued_before >= 2, pacer drains faster (period - period/8) and caps hold <= budget/2.
+    const std::uint64_t r1 = t0 + Ms(1.0);
+    const std::uint64_t t1 = pacer.ComputeTarget(s0 + period_ns, r1, Mode::FullCap, period_ns, 2);
+    assert(t1 - r1 <= (period_ns - Pacer::kHeadroomNs) / 2ull + 1000ull);
+
+    // Reset clears stale lead cleanly (e.g. exiting loading screen or changing FPS cap).
+    pacer.Reset();
+    assert(pacer.CurrentLeadNs() == 0ull);
+}
+
+// AcquireNextImage runs BEFORE ComputeTarget/SleepUntil: a transient 3..5 ms WSI/DWM acquire
+// wait is absorbed into the pacing budget instead of stacking `pace + acq = 2x period`.
+void TestAcquireBeforeSleepAbsorbsWsiWait() {
+    const std::uint64_t period_ns = 1'000'000'000ull / 90ull; // 11.111 ms
+    Pacer pacer;
+    std::uint64_t prev_shown_ns = 0;
+    double worst_dt_ms = 0.0;
+    for (int i = 0; i < 200; ++i) {
+        const std::uint64_t sim_start = Ms(100.0) + std::uint64_t(i) * period_ns;
+        // Normal GPU ready at +7.5 ms; on frames 140 and 160 WSI acquire adds +4.5 ms wait
+        // (well inside the 11.11 ms lead budget) before ComputeTarget runs.
+        const double gpu_done_ms = 7.5 + (i % 5) * 0.2;
+        const double acq_ms = (i == 140 || i == 160) ? 4.5 : 0.25;
+        const std::uint64_t ready_ns =
+            std::max(sim_start + Ms(gpu_done_ms + acq_ms), prev_shown_ns + Ms(0.25));
+        const std::uint64_t show_ns =
+            pacer.ComputeTarget(sim_start, ready_ns, Mode::FullCap, period_ns, 0);
+        const std::uint64_t shown_ns = std::max(show_ns, ready_ns);
+        pacer.NoteShown(shown_ns);
+        if (i >= 120) {
+            const double dt_ms = double(shown_ns - prev_shown_ns) / 1e6;
+            worst_dt_ms = std::max(worst_dt_ms, dt_ms);
+        }
+        prev_shown_ns = shown_ns;
+    }
+    // Even on the +4.5 ms acquire-stall frames, total dt stays well below 1.35x (no 2x stacking!).
+    assert(worst_dt_ms < 14.5);
+}
+
+} // namespace
+
+int main() {
+    TestModeSelection();
+    TestBobBongo90FpsOn120HzFifo();
+    TestFifoAtRefresh11988HzAnd5994Hz();
+    TestPipelined170HzMailboxAndHitchRecovery();
+    TestBacklogDrainAndReset();
+    TestAcquireBeforeSleepAbsorbsWsiWait();
+    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-safe/backlog): PASS\n");
+    return 0;
+}
