@@ -101,6 +101,9 @@ public:
     vk::DriverId GetDriverID() const {
         return driver_id;
     }
+    const char* GetDeviceName() const noexcept {
+        return properties.deviceName.data();
+    }
     u32 ApiVersion() const {
         return properties.apiVersion;
     }
@@ -260,6 +263,9 @@ public:
     }
     bool IsPipelineShadingRateSupported() const {
         return ext.pipeline_shading_rate;
+    }
+    bool IsPresentTimingSupported() const {
+        return ext.present_timing;
     }
     bool IsAttachmentFeedbackLoopLayoutSupported() const {
         return ext.feedback_loop;
@@ -435,7 +441,7 @@ private:
             workgroup_layout, view_2d_of_3d, image_view_min_lod, memory_budget, memory_priority,
             memory_fd, dma_buf, memory_host, compute_derivatives, mixed_float_dot, cooperative_matrix,
             float8, shader_clock, guest_uncached, hdr_metadata, nv_low_latency2, amd_anti_lag,
-            device_fault, pipeline_shading_rate;
+            device_fault, pipeline_shading_rate, present_timing;
     };
 
     vk::UniqueInstance instance;

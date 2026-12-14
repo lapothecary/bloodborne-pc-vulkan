@@ -200,7 +200,7 @@ inline std::atomic<std::uint64_t> present_wait_ns{0};
 /// V7.3: Hardware GPU execution vs intra-frame submission bubble vs inter-frame wait nanoseconds
 /// (zero-RenderPass-break submission-boundary Vulkan timestamp queries, collected 7 frames behind).
 inline std::atomic<std::uint64_t> hw_gpu_busy_ns{0}, hw_gpu_gap_ns{0}, hw_gpu_inter_gap_ns{0},
-    hw_gpu_frames{0};
+    hw_gpu_frames{0}, last_hw_gpu_busy_ns{0};
 /// Sprint 1: Hardware Async Compute Queue telemetry (overlapped VSM Blur & NativePostFX Bloom).
 inline std::atomic<std::uint64_t> async_compute_submits{0}, async_compute_busy_ns{0},
     async_compute_vsm_waves{0}, async_compute_bloom_waves{0};

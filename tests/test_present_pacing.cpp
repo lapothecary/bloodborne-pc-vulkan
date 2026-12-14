@@ -419,6 +419,37 @@ void TestPostBlitOrderPreventsQueueInversion() {
     assert(fixed_trapped == 0 && fixed_max_ms < 0.01);
 }
 
+// Reproduces VK_EXT_present_timing Mailbox capture #3773..#3777: after a single 2.5 ms spike at
+// 170 Hz (5.882 ms) with queued_before == 0, recovery must stay gentle (>= 5.82 ms, never racing
+// at 5.69 ms / 175.5 FPS into VBlank) while still converging back to sim_start + lead.
+void TestGentleRecoveryAvoidsMailboxOverrun() {
+    const std::uint64_t period_ns = 1'000'000'000ull / 170ull; // 5.882 ms
+    Pacer pacer;
+    std::uint64_t prev_shown_ns = 0;
+    double min_recovery_dt_ms = 1e9;
+    std::uint64_t phase_err_after_60_ns = 0;
+    for (int i = 0; i < 260; ++i) {
+        const std::uint64_t sim_start = Ms(100.0) + std::uint64_t(i) * period_ns;
+        const double done_ms = (i == 150) ? 11.7 : 9.2; // Single +2.5 ms Stage-B / CSM rebuild
+        const std::uint64_t ready_ns = std::max(sim_start + Ms(done_ms), prev_shown_ns + Ms(0.1));
+        const std::uint64_t show_ns =
+            pacer.ComputeTarget(sim_start, ready_ns, Mode::FullCap, period_ns, 0);
+        pacer.NoteShown(show_ns);
+        if (i > 150 && i <= 180) {
+            min_recovery_dt_ms =
+                std::min(min_recovery_dt_ms, double(show_ns - prev_shown_ns) / 1e6);
+        }
+        if (i == 215) {
+            const std::uint64_t ideal_ns = sim_start + pacer.CurrentLeadNs();
+            phase_err_after_60_ns =
+                (show_ns > ideal_ns) ? (show_ns - ideal_ns) : (ideal_ns - show_ns);
+        }
+        prev_shown_ns = show_ns;
+    }
+    assert(min_recovery_dt_ms >= 5.82);             // Never races at 5.69 ms (175.5 FPS)!
+    assert(phase_err_after_60_ns < Ms(0.15));       // Still converges smoothly within ~0.35 s!
+}
+
 } // namespace
 
 int main() {
@@ -430,6 +461,7 @@ int main() {
     TestAcquireBeforeSleepAbsorbsWsiWait();
     TestLateStartLookupNeverStretchesInterval();
     TestPostBlitOrderPreventsQueueInversion();
-    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-safe/post-blit/backlog): PASS\n");
+    TestGentleRecoveryAvoidsMailboxOverrun();
+    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-safe/post-blit/gentle-rec/backlog): PASS\n");
     return 0;
 }

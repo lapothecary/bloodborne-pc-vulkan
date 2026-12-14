@@ -232,6 +232,15 @@ void Instance::CreateDevice() {
         ,
         vk::PhysicalDeviceFragmentShadingRateFeaturesKHR
 #endif
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+        ,
+        vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR,
+        vk::PhysicalDevicePresentId2FeaturesKHR,
+        vk::PhysicalDevicePresentTimingFeaturesEXT
+#endif
         >();
     features = query.get().features;
     const auto& vk11 = query.get<vk::PhysicalDeviceVulkan11Features>();
@@ -285,6 +294,34 @@ void Instance::CreateDevice() {
                 query.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
                     .pipelineFragmentShadingRate &&
                 enable(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        }
+    }
+#endif
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    {
+        const char* pt_env = std::getenv("BB_PRESENT_TIMING");
+        const bool pt_enabled = !(pt_env && pt_env[0] == '0');
+        const auto& sm1_feat = query.get<vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR>();
+        const auto& pid2_feat = query.get<vk::PhysicalDevicePresentId2FeaturesKHR>();
+        const auto& pt_feat = query.get<vk::PhysicalDevicePresentTimingFeaturesEXT>();
+        if (pt_enabled && sm1_feat.swapchainMaintenance1 && pid2_feat.presentId2 &&
+            pt_feat.presentTiming &&
+            has(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&
+            has(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+            has(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) &&
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfaceCapabilities2KHR) {
+            enable(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+            enable(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+            enable(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+#ifdef VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME
+            if (has(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+                enable(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+            }
+#endif
+            ext.present_timing = true;
         }
     }
 #endif
@@ -542,6 +579,15 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceFragmentShadingRateFeaturesKHR shading_rate_features{
         .pipelineFragmentShadingRate = true};
 #endif
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR swapchain_maint1_features{
+        .swapchainMaintenance1 = true};
+    vk::PhysicalDevicePresentId2FeaturesKHR present_id2_features{.presentId2 = true};
+    vk::PhysicalDevicePresentTimingFeaturesEXT present_timing_features{.presentTiming = true};
+#endif
 
     vk::DeviceCreateInfo create_info{
         .queueCreateInfoCount = u32(queues.size()),
@@ -593,6 +639,14 @@ void Instance::CreateDevice() {
 #endif
 #ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
     link_if(ext.pipeline_shading_rate, shading_rate_features);
+#endif
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    link_if(ext.present_timing, swapchain_maint1_features);
+    link_if(ext.present_timing, present_id2_features);
+    link_if(ext.present_timing, present_timing_features);
 #endif
 
     // DLSS (optional bridge library) needs its own device extensions on NVIDIA GPUs.
@@ -684,6 +738,23 @@ void Instance::CreateDevice() {
     require(ext.device_fault,
             reinterpret_cast<const void*>(dispatch.vkGetDeviceFaultInfoEXT),
             VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+#endif
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    require(ext.present_timing,
+            reinterpret_cast<const void*>(dispatch.vkSetSwapchainPresentTimingQueueSizeEXT),
+            VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+    require(ext.present_timing,
+            reinterpret_cast<const void*>(dispatch.vkGetSwapchainTimingPropertiesEXT),
+            VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+    require(ext.present_timing,
+            reinterpret_cast<const void*>(dispatch.vkGetSwapchainTimeDomainPropertiesEXT),
+            VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+    require(ext.present_timing,
+            reinterpret_cast<const void*>(dispatch.vkGetPastPresentationTimingEXT),
+            VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
 #endif
     ASSERT_MSG(dispatch.vkCmdPushDescriptorSetKHR,
                "the driver does not resolve vkCmdPushDescriptorSetKHR (VK_KHR_push_descriptor)");

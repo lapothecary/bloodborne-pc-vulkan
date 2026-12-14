@@ -99,6 +99,12 @@ std::vector<const char*> Extensions(Frontend::WindowSystemType window_type,
     extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+#if defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
+    extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+#endif
+#if defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    extensions.push_back(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+#endif
     std::erase_if(extensions, [&](const char* name) {
         const bool present = Has(available, name, &vk::ExtensionProperties::extensionName);
         if (!present) {

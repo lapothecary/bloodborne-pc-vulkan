@@ -4,6 +4,7 @@
 // minimised (0x0) window keeps the old one until it is back.
 #pragma once
 
+#include <span>
 #include <vector>
 
 #include "common/types.h"
@@ -17,6 +18,15 @@ namespace Vulkan {
 
 class Instance;
 
+struct PresentTimingSample {
+    u64 present_id = 0;
+    u64 queue_end_ns = 0;       ///< VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT
+    u64 dequeued_ns = 0;        ///< VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT
+    u64 first_pixel_out_ns = 0; ///< VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT
+    u64 first_pixel_vis_ns = 0; ///< VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT
+    bool same_clock_as_host = false;
+};
+
 class Swapchain {
 public:
     Swapchain(const Instance& instance, const Frontend::WindowSDL& window);
@@ -29,7 +39,21 @@ public:
     /// Acquires the next image; false when the swapchain has to be recreated first.
     bool AcquireNextImage();
     /// Presents the acquired image; false when the swapchain has to be recreated.
-    bool Present();
+    /// When `request_timing` is true and VK_EXT_present_timing is active on this swapchain,
+    /// attaches a unique monotonic present ID (written to `*out_timing_present_id`) and passive
+    /// stage-feedback query to vkQueuePresentKHR.
+    bool Present(u64* out_timing_present_id = nullptr, bool request_timing = false);
+    /// Drains completed VK_EXT_present_timing hardware stage reports (non-blocking, zero heap alloc).
+    u32 DrainPresentTimings(std::span<PresentTimingSample> out);
+    bool HasPresentTiming() const noexcept {
+        return present_timing_active;
+    }
+    u64 HardwareRefreshDurationNs() const noexcept {
+        return pt_refresh_duration_ns;
+    }
+    u32 PresentTimingStageMask() const noexcept {
+        return pt_stage_queries;
+    }
 
     /// Switches the images to HDR10 (PQ) or back, when the surface supports it.
     void SetHDR(bool hdr);
@@ -126,6 +150,13 @@ private:
     std::vector<vk::Semaphore> present_ready; ///< per swapchain image
     std::vector<u64> image_submit_ticks;      ///< present_scheduler tick signaling present_ready[img]
     vk::Fence acquire_fence{};                ///< ensures WSI finished prior present before reuse
+    bool present_timing_active = false;
+    bool pt_same_clock_as_host = false;
+    u32 pt_stage_queries = 0;
+    u64 pt_time_domain_id = 0;
+    u64 pt_refresh_duration_ns = 0;
+    u64 pt_next_present_id = 0;
+    int pt_time_domain = -1;
     u32 width = 0;
     u32 height = 0;
     u32 image_count = 0;

@@ -15,6 +15,7 @@
 
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
+#include "bbport_frame_trace.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_overlay.h"
@@ -130,6 +131,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
 }
 
 Presenter::~Presenter() {
+    BbFrameTrace::Shutdown();
     draw_scheduler.Finish();
     present_scheduler.Finish();
     splash.DestroyImmediate();
@@ -1206,15 +1208,18 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     }
 
     const u64 ll_present_id = (!blank && last) ? frame->present_id : 0ull;
+    u64 pres_t0 = fl_t1;
     u64 pres_t1 = fl_t1;
     u64 pres_ns = 0;
+    u64 timing_pid = 0;
+    const bool req_timing = !blank && BbFrameTrace::ShouldRequestPresentTiming();
     {
-        const u64 pres_t0 = BbFrameRate::NowMonotonicNs();
+        pres_t0 = BbFrameRate::NowMonotonicNs();
         std::scoped_lock lock{Scheduler::submit_mutex};
         if (ll_present_id != 0) {
             LowLatency::MarkPresentStart(ll_present_id);
         }
-        const bool ok = swapchain.Present();
+        const bool ok = swapchain.Present(&timing_pid, req_timing);
         if (ll_present_id != 0) {
             LowLatency::MarkPresentEnd(ll_present_id);
         }
@@ -1237,6 +1242,80 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         pacer.NoteShown(pres_t1);
     }
     BbOverlay::NotePresent(pres_t1);
+
+    if (!blank) {
+        if (BbFrameTrace::ShouldDrainPresentTiming() && swapchain.HasPresentTiming()) {
+            std::array<PresentTimingSample, 32> pt_samples{};
+            const u32 n_pt = swapchain.DrainPresentTimings(pt_samples);
+            if (n_pt > 0) {
+                BbFrameTrace::OnPresentTimingsDrained(std::span{pt_samples.data(), n_pt});
+            }
+        }
+        static u64 prev_trace_draws = 0;
+        const u64 cur_trace_draws = BbStats::draws.load(std::memory_order_relaxed);
+        const u32 trace_draws =
+            u32(cur_trace_draws >= prev_trace_draws ? (cur_trace_draws - prev_trace_draws) : 0ull);
+        prev_trace_draws = cur_trace_draws;
+
+        const u64 trace_wait_q_ns =
+            (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
+                ? (enter_ns - prev_pres_end_ns)
+                : 0ull;
+        const u64 trace_dt_ns =
+            (prev_pres_end_ns != 0 && pres_t1 > prev_pres_end_ns)
+                ? (pres_t1 - prev_pres_end_ns)
+                : 0ull;
+        BbFrameTrace::FrameRecord tr{};
+        tr.present_ts_ns = pres_t1;
+        tr.present_call_ns = pres_t0;
+        tr.timing_present_id = timing_pid;
+        tr.frame_number = u32(BbStats::frame_number.load(std::memory_order_relaxed));
+        tr.draws = trace_draws;
+        tr.queued_presents = queued_before;
+        tr.pres_dt_ms = float(double(trace_dt_ns) / 1e6);
+        tr.pres_api_ms = float(double(pres_ns) / 1e6);
+        tr.wait_q_ms = float(double(trace_wait_q_ns) / 1e6);
+        tr.acq_ms = float(double(acq_ns) / 1e6);
+        tr.rec_ms = float(double(rec_ns) / 1e6);
+        tr.w_sub_ms = float(double(wsub_ns) / 1e6);
+        tr.flush_ms = float(double(flush_ns) / 1e6);
+        tr.w_gpu_ms = float(double(wren_ns) / 1e6);
+        tr.pace_ms = float(double(pace_ns) / 1e6);
+        tr.pace_over_ms = float(double(pace_over_ns) / 1e6);
+        tr.main_ms = float(double(BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+        tr.gnm_ms = float(double(BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+        tr.sb_ms = float(double(BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+        tr.gpu_busy_ms = float(double(BbStats::last_hw_gpu_busy_ns.load(std::memory_order_relaxed)) / 1e6);
+
+        static BbFrameTrace::Meta cached_meta{};
+        static bool meta_init = false;
+        static vk::PresentModeKHR meta_pmode = vk::PresentModeKHR::eFifo;
+        static const char* meta_ll_ptr = nullptr;
+        if (!meta_init) {
+            meta_init = true;
+            cached_meta.gpu_name = instance.GetDeviceName();
+            cached_meta.driver_info = vk::to_string(instance.GetDriverID());
+            cached_meta.post_blit_pace = post_blit_pace;
+        }
+        const auto cur_pmode = swapchain.GetPresentMode();
+        if (cur_pmode != meta_pmode || cached_meta.present_mode.empty()) {
+            meta_pmode = cur_pmode;
+            cached_meta.present_mode = vk::to_string(cur_pmode);
+        }
+        const char* ll_lbl = LowLatency::StatusLabel();
+        if (ll_lbl != meta_ll_ptr || cached_meta.low_latency.empty()) {
+            meta_ll_ptr = ll_lbl;
+            cached_meta.low_latency = ll_lbl ? ll_lbl : "None";
+        }
+        cached_meta.width = extent.width;
+        cached_meta.height = extent.height;
+        cached_meta.display_hz = BbSettings::MonitorRefreshHz();
+        cached_meta.hw_refresh_ns = swapchain.HardwareRefreshDurationNs();
+        cached_meta.fps_cap = BbFrameRate::EffectiveLimit();
+        cached_meta.present_timing_active = swapchain.HasPresentTiming();
+        cached_meta.present_timing_stages = swapchain.PresentTimingStageMask();
+        BbFrameTrace::OnFramePresented(tr, cached_meta, BbOverlay::MenuOpen());
+    }
 
     if (pres_paced) {
         static u64 prev_pres_draws = 0;

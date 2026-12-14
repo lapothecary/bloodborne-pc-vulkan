@@ -6,6 +6,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "bbport_settings.h"
 #include "core/emulator_settings.h"
@@ -193,6 +199,43 @@ void Swapchain::Create(u32 width_, u32 height_) {
         .clipped = true,
         .oldSwapchain = old,
     };
+    present_timing_active = false;
+    pt_same_clock_as_host = false;
+    pt_stage_queries = 0;
+    pt_time_domain_id = 0;
+    pt_refresh_duration_ns = 0;
+    pt_time_domain = -1;
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    bool want_present_timing = false;
+    if (instance.IsPresentTimingSupported() &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfaceCapabilities2KHR) {
+        VkPresentTimingSurfaceCapabilitiesEXT pt_caps{};
+        pt_caps.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT;
+        VkSurfaceCapabilitiesPresentId2KHR id2_caps{};
+        id2_caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR;
+        id2_caps.pNext = &pt_caps;
+        VkSurfaceCapabilities2KHR surf_caps2{};
+        surf_caps2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+        surf_caps2.pNext = &id2_caps;
+        VkPhysicalDeviceSurfaceInfo2KHR surf_info{};
+        surf_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+        surf_info.surface = static_cast<VkSurfaceKHR>(surface);
+        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfaceCapabilities2KHR(
+                static_cast<VkPhysicalDevice>(instance.GetPhysicalDevice()), &surf_info,
+                &surf_caps2) == VK_SUCCESS &&
+            id2_caps.presentId2Supported && pt_caps.presentTimingSupported &&
+            pt_caps.presentStageQueries != 0) {
+            want_present_timing = true;
+            pt_stage_queries = pt_caps.presentStageQueries;
+            create_info.flags |= vk::SwapchainCreateFlagsKHR(
+                VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR |
+                VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT);
+        }
+    }
+#endif
 #ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
     if (instance.IsLowLatency2Supported()) {
         create_info.pNext = &latency_create_info;
@@ -201,20 +244,102 @@ void Swapchain::Create(u32 width_, u32 height_) {
     auto created = device.createSwapchainKHR(create_info);
     if (created.result != vk::Result::eSuccess &&
         (create_info.pNext != nullptr ||
-         create_info.imageSharingMode == vk::SharingMode::eConcurrent)) {
+         create_info.imageSharingMode == vk::SharingMode::eConcurrent ||
+         bool(create_info.flags))) {
         // Defensive fallback for hybrid-GPU laptops and drivers rejecting VK_NV_low_latency2
-        // swapchain pNext or concurrent queue-family sharing with ErrorOutOfDeviceMemory (#465).
-        std::printf("Swapchain: createSwapchainKHR failed (%s); retrying exclusive without pNext\n",
+        // swapchain pNext, VK_EXT_present_timing flags, or concurrent queue-family sharing (#465).
+        std::printf("Swapchain: createSwapchainKHR failed (%s); retrying exclusive without pNext/flags\n",
                     vk::to_string(created.result).c_str());
         create_info.pNext = nullptr;
+        create_info.flags = {};
         create_info.imageSharingMode = vk::SharingMode::eExclusive;
         create_info.queueFamilyIndexCount = 1u;
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+        want_present_timing = false;
+        pt_stage_queries = 0;
+#endif
         created = device.createSwapchainKHR(create_info);
     }
     swapchain = Check<"create swapchain">(created);
     if (old) {
         device.destroySwapchainKHR(old);
     }
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    if (want_present_timing &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkSetSwapchainPresentTimingQueueSizeEXT &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSwapchainTimeDomainPropertiesEXT &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSwapchainTimingPropertiesEXT &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingEXT) {
+        const VkDevice vk_dev = static_cast<VkDevice>(device);
+        const VkSwapchainKHR vk_sc = static_cast<VkSwapchainKHR>(swapchain);
+        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkSetSwapchainPresentTimingQueueSizeEXT(vk_dev, vk_sc,
+                                                                                  64u) ==
+            VK_SUCCESS) {
+            std::array<VkTimeDomainKHR, 16> domains{};
+            std::array<uint64_t, 16> domain_ids{};
+            VkSwapchainTimeDomainPropertiesEXT td_props{};
+            td_props.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT;
+            td_props.timeDomainCount = u32(domains.size());
+            td_props.pTimeDomains = domains.data();
+            td_props.pTimeDomainIds = domain_ids.data();
+            uint64_t td_counter = 0;
+            const VkResult td_res =
+                VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSwapchainTimeDomainPropertiesEXT(
+                    vk_dev, vk_sc, &td_props, &td_counter);
+            if ((td_res == VK_SUCCESS || td_res == VK_INCOMPLETE) && td_props.timeDomainCount > 0) {
+                const u32 n_td = std::min<u32>(td_props.timeDomainCount, u32(domains.size()));
+                u32 best = 0;
+                auto rank_domain = [](VkTimeDomainKHR d) -> int {
+#ifdef _WIN32
+                    if (d == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) return 100;
+#else
+                    if (d == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) return 100;
+                    if (d == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR) return 80;
+#endif
+                    if (d == VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT) return 60;
+                    if (d == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT) return 50;
+                    return 10;
+                };
+                for (u32 i = 1; i < n_td; ++i) {
+                    if (rank_domain(domains[i]) > rank_domain(domains[best])) {
+                        best = i;
+                    }
+                }
+                pt_time_domain = int(domains[best]);
+                pt_time_domain_id = domain_ids[best];
+#ifdef _WIN32
+                pt_same_clock_as_host =
+                    (domains[best] == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR);
+#else
+                pt_same_clock_as_host = (domains[best] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR);
+#endif
+                VkSwapchainTimingPropertiesEXT t_props{};
+                t_props.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT;
+                uint64_t t_counter = 0;
+                if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSwapchainTimingPropertiesEXT(
+                        vk_dev, vk_sc, &t_props, &t_counter) == VK_SUCCESS) {
+                    pt_refresh_duration_ns = t_props.refreshDuration;
+                }
+                present_timing_active = true;
+                pt_next_present_id = 0;
+                const double refresh_ms = double(pt_refresh_duration_ns) / 1e6;
+                const double refresh_hz =
+                    pt_refresh_duration_ns > 0 ? (1e9 / double(pt_refresh_duration_ns)) : 0.0;
+                std::printf(
+                    "Swapchain: VK_EXT_present_timing ready (stages=0x%x, refresh=%.3f ms / %.2f Hz, "
+                    "domain=%d, host_clock=%d)\n",
+                    pt_stage_queries, refresh_ms, refresh_hz, pt_time_domain,
+                    pt_same_clock_as_host ? 1 : 0);
+            }
+        }
+    }
+#endif
     LowLatency::AttachSwapchain(swapchain);
     if (use_hdr && instance.IsHdrMetadataSupported()) {
         const auto& s = BbSettings::Get();
@@ -387,15 +512,65 @@ bool Swapchain::AcquireNextImage() {
     return !needs_recreation;
 }
 
-bool Swapchain::Present() {
-    const vk::PresentInfoKHR info{
+bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
+    if (out_timing_present_id) {
+        *out_timing_present_id = 0;
+    }
+    vk::PresentInfoKHR info{
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],
         .swapchainCount = 1,
         .pSwapchains = &swapchain,
         .pImageIndices = &image_index,
     };
-    const vk::Result result = instance.GetPresentQueue().presentKHR(info);
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    u64 timing_pid = 0;
+    VkPresentId2KHR pid2{};
+    VkPresentTimingInfoEXT timing_entry{};
+    VkPresentTimingsInfoEXT timings_info{};
+    if (request_timing && present_timing_active && pt_stage_queries != 0) {
+        timing_pid = ++pt_next_present_id;
+        pid2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+        pid2.swapchainCount = 1;
+        pid2.pPresentIds = &timing_pid;
+
+        timing_entry.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
+        timing_entry.flags = 0;
+        timing_entry.targetTime = 0;
+        timing_entry.timeDomainId = pt_time_domain_id;
+        timing_entry.presentStageQueries = pt_stage_queries;
+        timing_entry.targetTimeDomainPresentStage = 0;
+
+        timings_info.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
+        timings_info.pNext = &pid2;
+        timings_info.swapchainCount = 1;
+        timings_info.pTimingInfos = &timing_entry;
+
+        info.pNext = &timings_info;
+    }
+#else
+    (void)request_timing;
+#endif
+    vk::Result result = instance.GetPresentQueue().presentKHR(info);
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    if (result == vk::Result(VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) && info.pNext != nullptr) {
+        // Queue filled transiently (e.g. compositor pause): retry without timing metadata so we
+        // never abort presentation.
+        info.pNext = nullptr;
+        timing_pid = 0;
+        result = instance.GetPresentQueue().presentKHR(info);
+    }
+    if (out_timing_present_id && timing_pid != 0 &&
+        (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)) {
+        *out_timing_present_id = timing_pid;
+    }
+#endif
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else {
@@ -403,6 +578,94 @@ bool Swapchain::Present() {
     }
     frame_index = (frame_index + 1) % u32(acquired.size());
     return !needs_recreation;
+}
+
+u32 Swapchain::DrainPresentTimings(std::span<PresentTimingSample> out) {
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
+    defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
+    defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
+    defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+    if (!present_timing_active || !swapchain || out.empty() ||
+        !VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingEXT) {
+        return 0;
+    }
+    constexpr u32 kMaxBatch = 32;
+    constexpr u32 kMaxStages = 4;
+    const u32 batch_cap = std::min<u32>(u32(out.size()), kMaxBatch);
+    std::array<VkPresentStageTimeEXT, kMaxBatch * kMaxStages> stage_buf{};
+    std::array<VkPastPresentationTimingEXT, kMaxBatch> reports{};
+    for (u32 i = 0; i < batch_cap; ++i) {
+        reports[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+        reports[i].presentStageCount = kMaxStages;
+        reports[i].pPresentStages = &stage_buf[i * kMaxStages];
+    }
+    VkPastPresentationTimingInfoEXT query_info{};
+    query_info.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT;
+    query_info.flags = 0;
+    query_info.swapchain = static_cast<VkSwapchainKHR>(swapchain);
+
+    VkPastPresentationTimingPropertiesEXT props{};
+    props.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT;
+    props.presentationTimingCount = batch_cap;
+    props.pPresentationTimings = reports.data();
+
+    const VkResult res = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingEXT(
+        static_cast<VkDevice>(instance.GetDevice()), &query_info, &props);
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        return 0;
+    }
+    auto to_ns = [](uint64_t raw, VkTimeDomainKHR domain) -> u64 {
+        if (raw == 0) {
+            return 0;
+        }
+#ifdef _WIN32
+        if (domain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
+            static const double tick_to_ns = [] {
+                LARGE_INTEGER freq{};
+                QueryPerformanceFrequency(&freq);
+                return freq.QuadPart > 0 ? (1e9 / double(freq.QuadPart)) : 1.0;
+            }();
+            return static_cast<u64>(double(raw) * tick_to_ns);
+        }
+#else
+        (void)domain;
+#endif
+        return raw;
+    };
+    const u32 count = std::min<u32>(props.presentationTimingCount, batch_cap);
+    for (u32 i = 0; i < count; ++i) {
+        const auto& r = reports[i];
+        PresentTimingSample s{};
+        s.present_id = r.presentId;
+#ifdef _WIN32
+        s.same_clock_as_host = (r.timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR);
+#else
+        s.same_clock_as_host = (r.timeDomain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR);
+#endif
+        const u32 ns = std::min<u32>(r.presentStageCount, kMaxStages);
+        for (u32 j = 0; j < ns; ++j) {
+            const auto& st = r.pPresentStages[j];
+            const u64 t_ns = to_ns(st.time, r.timeDomain);
+            if (st.stage & VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) {
+                s.queue_end_ns = t_ns;
+            }
+            if (st.stage & VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT) {
+                s.dequeued_ns = t_ns;
+            }
+            if (st.stage & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT) {
+                s.first_pixel_out_ns = t_ns;
+            }
+            if (st.stage & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT) {
+                s.first_pixel_vis_ns = t_ns;
+            }
+        }
+        out[i] = s;
+    }
+    return count;
+#else
+    (void)out;
+    return 0;
+#endif
 }
 
 } // namespace Vulkan

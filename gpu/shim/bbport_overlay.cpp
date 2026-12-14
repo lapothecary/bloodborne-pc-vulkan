@@ -36,6 +36,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "bbport_guest_hooks.h"
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
+#include "bbport_frame_trace.h"
 #include "bbport_gem_studio.h"
 #include "bbport_item_spawner.h"
 #include "bbport_respec.h"
@@ -4133,6 +4134,62 @@ void DrawSettingsTabBody(bool& keep_open) {
         ImGui::SameLine();
         if (ImGui::SmallButton(BbSettings::MenuText("Reset Avg", "Сбросить Avg"))) {
             reset_hud_avg.store(true, std::memory_order_relaxed);
+        }
+    }
+    {
+        const auto tr = BbFrameTrace::GetUiStatus();
+        if (tr.state == BbFrameTrace::State::Idle) {
+            if (ImGui::Button(BbSettings::MenuText("Capture 30s Frametime Trace (.json)",
+                                                   "Записать 30с трейс фреймтайма (.json)"))) {
+                BbFrameTrace::ArmFromMenu(30.0f);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "%s",
+                    BbSettings::MenuText(
+                        "Arms a 30-second per-frame JSON capture (starts 0.5s after you close "
+                        "Insert). Records MsBetweenPresents, hardware VK_EXT_present_timing "
+                        "scanout DisplayChange (when supported), GPU busy, and every internal "
+                        "engine stage into logs/frametime_*.json.",
+                        "Запускает 30-секундную покадровую запись в JSON (стартует через 0.5с "
+                        "после закрытия Insert). Пишет MsBetweenPresents, аппаратный вывод "
+                        "VK_EXT_present_timing (если поддерживается), загрузку GPU и все "
+                        "внутренние этапы движка в logs/frametime_*.json."));
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled(
+                tr.hw_present_timing
+                    ? BbSettings::MenuText("[VK_EXT_present_timing HW ON]",
+                                           "[VK_EXT_present_timing HW ВКЛ]")
+                    : BbSettings::MenuText("[CPU/GPU stages]", "[Этапы CPU/GPU]"));
+        } else if (tr.state == BbFrameTrace::State::ArmedWaitClose ||
+                   tr.state == BbFrameTrace::State::Gracing) {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s",
+                BbSettings::MenuText("Trace armed (30s): close Insert menu & play...",
+                                     "Запись готова (30с): закрой Insert и беги..."));
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Cancel", "Отмена"))) {
+                BbFrameTrace::StopEarly();
+            }
+        } else {
+            ImGui::TextColored(
+                ImVec4(0.45f, 0.95f, 0.55f, 1.0f),
+                BbSettings::MenuText("Recording trace: %.1f / %.0f s (%u frames)",
+                                     "Запись трейса: %.1f / %.0f с (%u кадров)"),
+                tr.elapsed_sec, tr.target_sec, tr.frames_recorded);
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Stop & Save", "Стоп и сохранить"))) {
+                BbFrameTrace::StopEarly();
+            }
+        }
+        if (!tr.last_saved_file.empty()) {
+            ImGui::TextDisabled("%s: %s",
+                                BbSettings::MenuText("Last trace", "Последний трейс"),
+                                tr.last_saved_file.c_str());
+            if (!tr.last_summary.empty()) {
+                ImGui::TextWrapped("%s", tr.last_summary.c_str());
+            }
         }
     }
 

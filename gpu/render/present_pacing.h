@@ -16,7 +16,8 @@
 //   2. Per-frame CPU/GPU jitter under a cap (especially on older 6-core CPUs): tracks rolling p98
 //      of pipelined end-to-end latency (ready_ns - sim_start_ns) anchored around p50 so multi-stage
 //      pipelines (where done_ns can exceed 1 frame period) smooth cleanly without clamping to 0,
-//      combined with period - period/32 anti-burst recovery after hitches.
+//      combined with gentle period - period/128 zero-backlog recovery after hitches (preventing
+//      post-spike catch-up racing above refresh rate that drops Mailbox frames or dents 90 FPS).
 #pragma once
 
 #include <algorithm>
@@ -177,11 +178,18 @@ public:
 
         std::uint64_t spaced_ns = ready_ns;
         if (has_last_shown_) {
-            std::uint64_t min_step_ns = period_ns - (period_ns / 32ull);
+            // When there is no queued present backlog (queued_before == 0), recover post-spike
+            // phase drift gently (-0.78%: 5.836 ms @ 170 Hz, 11.024 ms @ 90 Hz, 16.536 ms @ 60 Hz)
+            // instead of -3.125% (5.698 ms = 175.5 FPS on 170 Hz!), which overtook VBlank and
+            // caused Mailbox frame drops verified via VK_EXT_present_timing. Keep faster drain
+            // strictly when a real present-queue backlog exists (queued_before >= 1).
+            std::uint64_t min_step_ns = period_ns - (period_ns / 128ull);
             if (queued_before >= 2u) {
                 min_step_ns = period_ns - (period_ns / 8ull);
-            } else if (queued_before == 1u && sim_start_ns == 0ull) {
-                min_step_ns = period_ns - (period_ns / 20ull);
+            } else if (queued_before == 1u) {
+                min_step_ns =
+                    (sim_start_ns == 0ull) ? (period_ns - (period_ns / 20ull))
+                                           : (period_ns - (period_ns / 32ull));
             }
             spaced_ns = last_shown_ns_ + min_step_ns;
         }

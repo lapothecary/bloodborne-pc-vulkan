@@ -217,6 +217,7 @@ bool GpuProfiler::TryCollectHudSlice(u32 s) {
             hud_prev_end_stamp = cursor;
             hud_has_prev_end = true;
             BbStats::hw_gpu_busy_ns.fetch_add(static_cast<u64>(busy_ns), std::memory_order_relaxed);
+            BbStats::last_hw_gpu_busy_ns.store(static_cast<u64>(busy_ns), std::memory_order_relaxed);
             BbStats::hw_gpu_gap_ns.fetch_add(static_cast<u64>(gap_ns), std::memory_order_relaxed);
             BbStats::hw_gpu_inter_gap_ns.fetch_add(static_cast<u64>(inter_gap_ns),
                                                    std::memory_order_relaxed);
