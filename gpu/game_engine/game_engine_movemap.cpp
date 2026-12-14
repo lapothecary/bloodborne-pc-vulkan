@@ -30,6 +30,7 @@
 #include <time.h>
 #endif
 
+#include "common/atomic_wait.h"
 #include "game_engine/game_engine_runtime.h"
 #include "shim/bbport_cheats.h"
 
@@ -487,7 +488,7 @@ inline void DispatchWorkers(std::uint8_t* pool, void* fn, void* arg) noexcept {
         sync->dispatch_gen.fetch_add(1ULL, std::memory_order_release);
         sync->wake_seq.fetch_add(1u, std::memory_order_seq_cst);
         if (sync->sleeping_workers.load(std::memory_order_seq_cst) > 0) {
-            sync->wake_seq.notify_all();
+            Common::AtomicNotifyAll(sync->wake_seq);
             g_s5_xray.pool_worker_futex_wakes.fetch_add(1ULL, std::memory_order_relaxed);
         }
     } else {
@@ -535,7 +536,7 @@ inline void WaitForWorkersCompletion(std::uint8_t* pool) noexcept {
                         g_s5_xray.pool_main_futex_waits.fetch_add(1ULL, std::memory_order_relaxed);
                     }
                     while (rem != 0) {
-                        sync->remaining.wait(rem, std::memory_order_acquire);
+                        Common::AtomicWait(sync->remaining, rem, std::memory_order_acquire);
                         rem = sync->remaining.load(std::memory_order_acquire);
                     }
                     sync->main_sleeping.fetch_sub(1, std::memory_order_release);
@@ -610,7 +611,7 @@ inline bool FastWorkerWait(FastPoolSync* sync, int worker_idx, std::uint64_t& my
             (sync->dispatch_gen.load(std::memory_order_acquire) != my_gen) ||
             (seq != last_wake);
         if (!woke_early) {
-            sync->wake_seq.wait(seq, std::memory_order_acquire);
+            Common::AtomicWait(sync->wake_seq, seq, std::memory_order_acquire);
         }
         last_wake = sync->wake_seq.load(std::memory_order_relaxed);
         sync->sleeping_workers.fetch_sub(1, std::memory_order_release);
@@ -620,7 +621,7 @@ inline bool FastWorkerWait(FastPoolSync* sync, int worker_idx, std::uint64_t& my
 [[gnu::always_inline]] inline void FastWorkerDone(FastPoolSync* sync) noexcept {
     if (sync->remaining.fetch_sub(1, std::memory_order_seq_cst) == 1) {
         if (sync->main_sleeping.load(std::memory_order_seq_cst) > 0) {
-            sync->remaining.notify_all();
+            Common::AtomicNotifyAll(sync->remaining);
         }
     }
 }
@@ -647,7 +648,7 @@ inline void StopSingleWorker(std::uint8_t* pool, FastPoolSync* sync, std::int32_
     reinterpret_cast<std::atomic<std::uint8_t>*>(w + 0x20)->store(1u, std::memory_order_release);
     if (sync && sync->use_fast) {
         sync->wake_seq.fetch_add(1u, std::memory_order_seq_cst);
-        sync->wake_seq.notify_all();
+        Common::AtomicNotifyAll(sync->wake_seq);
     } else {
         ResolveFn<SemaReleaseFn>(0x0044ac60ULL)(w + 0x28, 1);
     }
@@ -888,7 +889,7 @@ void PS4_SYSV_ABI GameEngine_HkCpuJobThreadPool_Dtor(void* pool_ptr) noexcept {
                     ->store(1u, std::memory_order_release);
             }
             sync->wake_seq.fetch_add(1u, std::memory_order_seq_cst);
-            sync->wake_seq.notify_all();
+            Common::AtomicNotifyAll(sync->wake_seq);
         } else {
             auto fn_rel = ResolveFn<SemaReleaseFn>(0x0044ac60ULL);
             for (std::int32_t i = 0; i < num_threads; ++i) {

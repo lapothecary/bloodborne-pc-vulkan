@@ -27,6 +27,7 @@
 #endif
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -108,6 +109,15 @@ void bb_win32_pin_present_core(void);
 void bb_win32_pin_gpu_domain(void);
 void bb_win32_pin_helper_domain(void);
 void bb_win32_apply_thread_topology(void);
+/// Kernel futex primitives backed by Win32 WaitOnAddress / WakeByAddress* (replaces MinGW
+/// libc++ std::atomic::wait polling loops) and OS thread yield (SwitchToThread).
+void bb_win32_wait_u32(const void* addr, uint32_t expected);
+void bb_win32_wake_one_u32(void* addr);
+void bb_win32_wake_all_u32(void* addr);
+void bb_win32_wait_u64(const void* addr, uint64_t expected);
+void bb_win32_wake_one_u64(void* addr);
+void bb_win32_wake_all_u64(void* addr);
+void bb_win32_yield_thread(void);
 /// Captures up to 24 unwound stack frames of `tid` into `out` (module basenames + RVA, no PII).
 size_t bb_win32_format_thread_stack(unsigned tid, char* out, size_t cap);
 

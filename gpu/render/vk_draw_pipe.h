@@ -27,6 +27,7 @@
 #include <x86intrin.h>
 
 #include "common/assert.h"
+#include "common/atomic_wait.h"
 #include "common/thread.h"
 #include "common/types.h"
 
@@ -48,12 +49,12 @@ public:
             worker.request_stop();
         }
         resolve_wake.fetch_add(1, std::memory_order_seq_cst);
-        resolve_wake.notify_all();
+        Common::AtomicNotifyAll(resolve_wake);
         resolvers.clear(); // joined before the ring goes
         thread.request_stop();
         published.fetch_add(0, std::memory_order_seq_cst);
         wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        Common::AtomicNotifyOne(wake);
     }
 
     /// True on the draw recording thread.
@@ -114,14 +115,14 @@ public:
             resolve_wake.fetch_add(1, std::memory_order_release);
             BbSections::resolve_wakes.fetch_add(1, std::memory_order_relaxed);
             if (num_resolvers == 1) {
-                resolve_wake.notify_one();
+                Common::AtomicNotifyOne(resolve_wake);
             } else {
-                resolve_wake.notify_all();
+                Common::AtomicNotifyAll(resolve_wake);
             }
         }
         if (sleeping.load(std::memory_order_relaxed)) [[unlikely]] {
             wake.fetch_add(1, std::memory_order_release);
-            wake.notify_one();
+            Common::AtomicNotifyOne(wake);
         }
     }
 
@@ -129,7 +130,7 @@ public:
         if (num_resolvers != 0 && resolvers_sleeping.load(std::memory_order_acquire)) [[unlikely]] {
             resolve_wake.fetch_add(1, std::memory_order_release);
             BbSections::resolve_wakes.fetch_add(1, std::memory_order_relaxed);
-            resolve_wake.notify_all();
+            Common::AtomicNotifyAll(resolve_wake);
         }
     }
 
@@ -348,7 +349,7 @@ private:
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&
                             !stop.stop_requested()) {
-                            wake.wait(seen, std::memory_order_seq_cst);
+                            Common::AtomicWait(wake, seen, std::memory_order_seq_cst);
                         }
                         sleeping.store(false, std::memory_order_relaxed);
                     }
@@ -448,7 +449,7 @@ private:
                         resolvers_sleeping.fetch_add(1, std::memory_order_seq_cst);
                         if (q_idx >= resolve_published.load(std::memory_order_seq_cst) &&
                             !stop.stop_requested()) {
-                            resolve_wake.wait(seen, std::memory_order_seq_cst);
+                            Common::AtomicWait(resolve_wake, seen, std::memory_order_seq_cst);
                         }
                         resolvers_sleeping.fetch_sub(1, std::memory_order_relaxed);
                     }

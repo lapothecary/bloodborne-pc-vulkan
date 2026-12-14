@@ -6,6 +6,7 @@
 
 #include <atomic>
 
+#include "common/atomic_wait.h"
 #include "common/types.h"
 
 namespace Common {
@@ -19,7 +20,7 @@ public:
         while (!state.compare_exchange_weak(expected, Writer, std::memory_order_acquire,
                                             std::memory_order_relaxed)) {
             if (expected != 0) {
-                state.wait(expected, std::memory_order_relaxed);
+                Common::AtomicWait(state, expected, std::memory_order_relaxed);
             }
             expected = 0;
         }
@@ -33,14 +34,14 @@ public:
 
     void unlock() {
         state.store(0, std::memory_order_release);
-        state.notify_all();
+        Common::AtomicNotifyAll(state);
     }
 
     void lock_shared() {
         u32 current = state.load(std::memory_order_relaxed);
         for (;;) {
             if (current & Writer) {
-                state.wait(current, std::memory_order_relaxed);
+                Common::AtomicWait(state, current, std::memory_order_relaxed);
                 current = state.load(std::memory_order_relaxed);
             } else if (state.compare_exchange_weak(current, current + 1, std::memory_order_acquire,
                                                    std::memory_order_relaxed)) {
@@ -62,7 +63,7 @@ public:
 
     void unlock_shared() {
         if (state.fetch_sub(1, std::memory_order_release) == 1) {
-            state.notify_all(); // a writer may wait for the last reader
+            Common::AtomicNotifyAll(state); // a writer may wait for the last reader
         }
     }
 

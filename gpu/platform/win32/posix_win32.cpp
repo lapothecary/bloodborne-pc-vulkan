@@ -638,7 +638,7 @@ const Win32TopologyMasks& GetWin32Topology() {
             if (domains[game_dom].phys_count >= 8) {
                 res.game_main = carve_pool(in_game_dom, 2, 0, true);
             } else if (domains[game_dom].phys_count >= 6) {
-                res.game_main = carve_pool(in_game_dom, 1, 1, true);
+                res.game_main = carve_pool(in_game_dom, 1, 0, true);
             }
 
             DWORD_PTR rhi_crit = 0;
@@ -713,7 +713,9 @@ const Win32TopologyMasks& GetWin32Topology() {
                     rhi_crit = (p_phys >= 10) ? carve_pool(is_p_core, 3, 0, true)
                                               : carve_pool(is_p_core, 2, 1, true);
                 } else if (p_phys >= 6) {
-                    res.game_main = carve_pool(is_p_core, 1, 1, true);
+                    // Strictly disjoint P-core for main: sharing Core 2 with gx_workers/rhi_crit
+                    // lets Windows bounce main onto Core 2 while Core 1 sits idle, starving workers.
+                    res.game_main = carve_pool(is_p_core, 1, 0, true);
                 } else {
                     res.game_main = p_mask;
                 }
@@ -748,10 +750,12 @@ const Win32TopologyMasks& GetWin32Topology() {
                     res.game_main = carve_pool(any_core, 2, 0, true);
                     rhi_crit = carve_pool(any_core, 3, 0, true);
                 } else if (cores.size() >= 8) {
-                    res.game_main = carve_pool(any_core, 1, 1, true);
+                    res.game_main = carve_pool(any_core, 1, 0, true);
                     rhi_crit = carve_pool(any_core, 2, 1, true);
                 } else {
-                    res.game_main = carve_pool(any_core, 1, 1, true);
+                    // Strictly disjoint core for main on 6-7 core CPUs (e.g. i5-8400 6c/6t):
+                    // avoids main overlapping gx_workers/rhi_crit on Core 2 while Core 1 sits idle.
+                    res.game_main = carve_pool(any_core, 1, 0, true);
                 }
                 for (size_t i = 0; i < cores.size(); ++i) {
                     if (!core_used[i]) {
@@ -991,6 +995,34 @@ bool RaiseProcessPriority() {
     return cpu;
 }
 [[maybe_unused]] const bool process_priority = RaiseProcessPriority();
+
+// Eagerly resolve Win8+ WaitOnAddress / WakeByAddress* at startup (safe even from fault handlers,
+// no loader lock at wait time). Replaces MinGW libc++ std::atomic::wait yield/Sleep(0) polling.
+using Win32WaitOnAddressFn = BOOL(WINAPI*)(volatile VOID*, PVOID, SIZE_T, DWORD);
+using Win32WakeByAddressFn = VOID(WINAPI*)(PVOID);
+struct Win32WaitAddrApi {
+    Win32WaitOnAddressFn wait = nullptr;
+    Win32WakeByAddressFn wake_one = nullptr;
+    Win32WakeByAddressFn wake_all = nullptr;
+    bool ready = false;
+};
+const Win32WaitAddrApi g_wait_addr_api = [] {
+    Win32WaitAddrApi r{};
+    HMODULE mod = LoadLibraryA("api-ms-win-core-synch-l1-2-0.dll");
+    if (!mod) {
+        mod = GetModuleHandleA("kernelbase.dll");
+    }
+    if (mod) {
+        r.wait = reinterpret_cast<Win32WaitOnAddressFn>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "WaitOnAddress")));
+        r.wake_one = reinterpret_cast<Win32WakeByAddressFn>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "WakeByAddressSingle")));
+        r.wake_all = reinterpret_cast<Win32WakeByAddressFn>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "WakeByAddressAll")));
+        r.ready = (r.wait != nullptr && r.wake_one != nullptr && r.wake_all != nullptr);
+    }
+    return r;
+}();
 }
 
 extern "C" {
@@ -1104,6 +1136,86 @@ void bb_win32_apply_thread_topology(void) {
             CloseHandle(h);
         }
     }
+}
+
+void bb_win32_wait_u32(const void* addr, uint32_t expected) {
+    if (!addr) {
+        return;
+    }
+    if (g_wait_addr_api.ready) {
+        auto* p = static_cast<const uint32_t*>(addr);
+        while (__atomic_load_n(p, __ATOMIC_ACQUIRE) == expected) {
+            uint32_t cmp = expected;
+            g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t), INFINITE);
+        }
+        return;
+    }
+    reinterpret_cast<const std::atomic<uint32_t>*>(addr)->wait(expected,
+                                                               std::memory_order_acquire);
+}
+
+void bb_win32_wake_one_u32(void* addr) {
+    if (!addr) {
+        return;
+    }
+    if (g_wait_addr_api.ready) {
+        g_wait_addr_api.wake_one(addr);
+        return;
+    }
+    reinterpret_cast<std::atomic<uint32_t>*>(addr)->notify_one();
+}
+
+void bb_win32_wake_all_u32(void* addr) {
+    if (!addr) {
+        return;
+    }
+    if (g_wait_addr_api.ready) {
+        g_wait_addr_api.wake_all(addr);
+        return;
+    }
+    reinterpret_cast<std::atomic<uint32_t>*>(addr)->notify_all();
+}
+
+void bb_win32_wait_u64(const void* addr, uint64_t expected) {
+    if (!addr) {
+        return;
+    }
+    if (g_wait_addr_api.ready) {
+        auto* p = static_cast<const uint64_t*>(addr);
+        while (__atomic_load_n(p, __ATOMIC_ACQUIRE) == expected) {
+            uint64_t cmp = expected;
+            g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint64_t), INFINITE);
+        }
+        return;
+    }
+    reinterpret_cast<const std::atomic<uint64_t>*>(addr)->wait(expected,
+                                                               std::memory_order_acquire);
+}
+
+void bb_win32_wake_one_u64(void* addr) {
+    if (!addr) {
+        return;
+    }
+    if (g_wait_addr_api.ready) {
+        g_wait_addr_api.wake_one(addr);
+        return;
+    }
+    reinterpret_cast<std::atomic<uint64_t>*>(addr)->notify_one();
+}
+
+void bb_win32_wake_all_u64(void* addr) {
+    if (!addr) {
+        return;
+    }
+    if (g_wait_addr_api.ready) {
+        g_wait_addr_api.wake_all(addr);
+        return;
+    }
+    reinterpret_cast<std::atomic<uint64_t>*>(addr)->notify_all();
+}
+
+void bb_win32_yield_thread(void) {
+    SwitchToThread();
 }
 
 int backtrace(void** buffer, int size) {

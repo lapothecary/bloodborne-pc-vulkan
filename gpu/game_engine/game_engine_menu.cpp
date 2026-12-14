@@ -130,6 +130,7 @@ public:
             ++writer_depth_;
             return;
         }
+        std::uint32_t spins = 0u;
         for (;;) {
             std::int32_t cur = state_.load(std::memory_order_acquire);
             if ((cur & kWriterBit) == 0) {
@@ -139,7 +140,11 @@ public:
                     return;
                 }
             } else {
-                _mm_pause();
+                if (++spins >= 1024u && (spins & 63u) == 0u) {
+                    std::this_thread::yield();
+                } else {
+                    _mm_pause();
+                }
             }
         }
     }
@@ -165,8 +170,13 @@ public:
         }
         writer_mtx_.lock();
         state_.fetch_or(kWriterBit, std::memory_order_acq_rel);
+        std::uint32_t spins = 0u;
         while ((state_.load(std::memory_order_acquire) & ~kWriterBit) != 0) {
-            _mm_pause();
+            if (++spins >= 1024u && (spins & 63u) == 0u) {
+                std::this_thread::yield();
+            } else {
+                _mm_pause();
+            }
         }
         writer_tid_.store(self, std::memory_order_relaxed);
         writer_depth_ = 1u;

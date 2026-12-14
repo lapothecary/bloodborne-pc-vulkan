@@ -36,6 +36,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#if !defined(_WIN32)
+#include <sched.h>
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -105,12 +108,27 @@ void GX_SYSV_ABI __gx_sysv_wait_u32(const void* addr, std::uint32_t expected) no
     static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) &&
                   alignof(std::atomic<std::uint32_t>) == alignof(std::uint32_t));
     if (!addr) return;
+#if defined(_WIN32)
+    bb_win32_wait_u32(addr, expected);
+#else
     reinterpret_cast<const std::atomic<std::uint32_t>*>(addr)->wait(
         expected, std::memory_order_acquire);
+#endif
 }
 void GX_SYSV_ABI __gx_sysv_notify_one_u32(void* addr) noexcept {
     if (!addr) return;
+#if defined(_WIN32)
+    bb_win32_wake_one_u32(addr);
+#else
     reinterpret_cast<std::atomic<std::uint32_t>*>(addr)->notify_one();
+#endif
+}
+void GX_SYSV_ABI __gx_sysv_yield() noexcept {
+#if defined(_WIN32)
+    bb_win32_yield_thread();
+#else
+    ::sched_yield();
+#endif
 }
 
 void runtime_memory_note_write(std::uint64_t address, std::uint64_t size);

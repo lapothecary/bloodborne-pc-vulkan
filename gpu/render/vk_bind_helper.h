@@ -12,6 +12,7 @@
 #include <x86intrin.h>
 
 #include "bbport_threads.h"
+#include "common/atomic_wait.h"
 #include "common/thread.h"
 #include "common/types.h"
 
@@ -31,7 +32,7 @@ public:
         if (thread.joinable()) {
             thread.request_stop();
             posted.fetch_add(1, std::memory_order_seq_cst);
-            posted.notify_one();
+            Common::AtomicNotifyOne(posted);
         }
     }
 
@@ -56,7 +57,7 @@ public:
         active = true;
         posted.fetch_add(1, std::memory_order_seq_cst);
         if (sleeping.load(std::memory_order_seq_cst)) {
-            posted.notify_one();
+            Common::AtomicNotifyOne(posted);
         }
     }
 
@@ -68,8 +69,13 @@ public:
         const u64 target = posted.load(std::memory_order_relaxed);
         if (done.load(std::memory_order_acquire) != target) {
             const u64 start = __rdtsc();
+            u32 spins = 0;
             while (done.load(std::memory_order_acquire) != target) {
-                __builtin_ia32_pause();
+                if (++spins >= 1024u && (spins & 63u) == 0u) {
+                    std::this_thread::yield();
+                } else {
+                    __builtin_ia32_pause();
+                }
             }
             wait_cycles += __rdtsc() - start;
         }
@@ -96,7 +102,7 @@ private:
                 __builtin_ia32_pause();
                 if (!(spins & 255) && (__rdtsc() - spin_start) >= kSpinBudgetCycles) {
                     sleeping.store(true, std::memory_order_seq_cst);
-                    posted.wait(seen, std::memory_order_seq_cst);
+                    Common::AtomicWait(posted, seen, std::memory_order_seq_cst);
                     sleeping.store(false, std::memory_order_relaxed);
                 }
                 now = posted.load(std::memory_order_acquire);

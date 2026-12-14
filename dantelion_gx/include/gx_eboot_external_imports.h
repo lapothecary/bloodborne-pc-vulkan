@@ -24029,6 +24029,7 @@ __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_OnDispatchCall(u
 __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_UpgradeResourceCache(void**, uint32_t*) {}
 __attribute__((weak, visibility("hidden"))) void __gx_sysv_wait_u32(const void*, uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void __gx_sysv_notify_one_u32(void*) noexcept {}
+__attribute__((weak, visibility("hidden"))) void __gx_sysv_yield() noexcept {}
 #endif
 } // extern "C"
 #endif // GX_DISABLE_WEAK_EXTERNAL_IMPORTS

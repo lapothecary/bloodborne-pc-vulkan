@@ -6,6 +6,7 @@
 
 #include <atomic>
 
+#include "common/atomic_wait.h"
 #include "common/types.h"
 
 namespace BbMem {
@@ -25,7 +26,7 @@ public:
     }
     void unlock() noexcept {
         if (state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
-            state.notify_one();
+            Common::AtomicNotifyOne(state);
         }
     }
 
@@ -41,7 +42,7 @@ private:
         }
         // 2: locked with sleepers (the unlocker wakes one).
         while (state.exchange(2, std::memory_order_acquire) != 0) {
-            state.wait(2, std::memory_order_relaxed);
+            Common::AtomicWait(state, 2u, std::memory_order_relaxed);
         }
     }
 

@@ -24,6 +24,7 @@
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "common/assert.h"
+#include "common/atomic_wait.h"
 #include "common/unique_function.h"
 #include "render/dynamic_state.h"
 #include "render/gfx_push_state_tracker.h"
@@ -342,7 +343,7 @@ public:
     void WaitSubmitted(u64 tick) {
         u64 submitted = submitted_tick.load(std::memory_order_acquire);
         while (submitted < tick) {
-            submitted_tick.wait(submitted, std::memory_order_acquire);
+            Common::AtomicWait(submitted_tick, submitted, std::memory_order_acquire);
             submitted = submitted_tick.load(std::memory_order_acquire);
         }
     }
