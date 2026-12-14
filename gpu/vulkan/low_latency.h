@@ -28,7 +28,13 @@ void AttachSwapchain(vk::SwapchainKHR swapchain);
 void DetachSwapchain();
 
 /// Applies live mode changes from BbSettings::Get().low_latency (fast atomic check).
+/// For AMD Anti-Lag 2, mid-frame calls are deferred to SyncModeAtFrameBoundary() on bb:Present so
+/// toggling Anti-Lag 2 in menus never calls vkAntiLagUpdateAMD mid-present (avoids 190 ms stalls).
 void SyncModeIfChanged();
+
+/// Applies pending Low Latency mode changes cleanly at the swapchain frame boundary on bb:Present
+/// (immediately after vkQueuePresentKHR finishes, with zero in-flight present calls).
+void SyncModeAtFrameBoundary();
 
 /// Marks the end of the previous simulation frame on MOMainThread (before pacer/latency sleep).
 void EndSimulationFrame();
@@ -37,9 +43,10 @@ void EndSimulationFrame();
 /// Returns true if a driver low-latency call was executed (caller should refresh monotonic clock).
 bool Sleep(bool loading_burst);
 
-/// Starts a new simulation frame and emits SIMULATION_START + INPUT_SAMPLE markers.
+/// Starts a new simulation frame and emits SIMULATION_START + INPUT_SAMPLE markers (and the single
+/// per-frame AMD Anti-Lag 2 INPUT stage immediately after FPS-cap sleep, before input polling).
 /// Returns the monotonically increasing present ID (>= 1) for this simulation frame.
-u64 BeginSimulationFrame();
+u64 BeginSimulationFrame(bool loading_burst = false);
 
 /// Assigns a strictly monotonically increasing present ID (>= 1) for a frame being prepared on
 /// bb:GpuComm (Presenter::PrepareFrame).
@@ -70,7 +77,15 @@ bool IsNvReflexActive() noexcept;
 /// True when either NVIDIA Reflex or AMD Anti-Lag 2 is supported on the active device.
 bool IsSupported() noexcept;
 
-/// Resolves the effective low-latency mode (enforces NVIDIA Reflex On when DLSS-G is active).
+/// True when AMD Anti-Lag 2 is configured On by the user but automatically paused because an FPS
+/// cap is active (override with BB_AMD_ANTILAG_CAPPED=1).
+bool IsAmdCappedAutoPaused() noexcept;
+
+/// True when AMD Anti-Lag 2 is temporarily or session-paused by the >=50 ms stall watchdog.
+bool IsAmdWatchdogPaused() noexcept;
+
+/// Resolves the effective low-latency mode (enforces NVIDIA Reflex On when DLSS-G is active, and
+/// auto-pauses AMD Anti-Lag 2 when an FPS cap is active unless BB_AMD_ANTILAG_CAPPED=1).
 int EffectiveMode(int backend, int raw_mode) noexcept;
 
 /// Human-readable active status string for logs/HUD (e.g. "NVIDIA Reflex (On + Boost)").

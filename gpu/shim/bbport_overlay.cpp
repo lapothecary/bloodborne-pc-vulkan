@@ -3169,6 +3169,17 @@ void DrawSettingsTabBody(bool& keep_open) {
                 Vulkan::LowLatency::SyncModeIfChanged();
                 BbSysInfo::LogSettingsIfChanged();
             }
+            if (ll != 0) {
+                if (Vulkan::LowLatency::IsAmdWatchdogPaused()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Paused: driver stall)",
+                                                                   "(Пауза: задержка драйвера)"));
+                } else if (Vulkan::LowLatency::IsAmdCappedAutoPaused()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-Off while FPS capped)",
+                                                                   "(Авто-выкл при лимите FPS)"));
+                }
+            }
         } else {
             ImGui::BeginDisabled(true);
             const char* unavail = BbSettings::MenuText("Unavailable", "Недоступно");
@@ -3565,6 +3576,26 @@ void DrawSettingsTabBody(bool& keep_open) {
             s.fps_limit_auto = false;
             Store(s.fps_limit, custom_fps, true);
             BbFrameRate::SetLimit(custom_fps);
+        }
+        if (!fg_ui && mon_hz >= 90) {
+            // Surface clean integer divisors of the active display refresh rate (e.g. 60 / 120 on
+            // 120 Hz, 72 / 144 on 144 Hz) so non-VRR players avoid 3:2 / 4:3 scanout judder.
+            std::string divs;
+            for (int d = 4; d >= 1; --d) {
+                if ((mon_hz % d) == 0) {
+                    const int hz_div = mon_hz / d;
+                    if (hz_div >= 60) {
+                        if (!divs.empty()) divs += " / ";
+                        divs += std::to_string(hz_div);
+                    }
+                }
+            }
+            if (!divs.empty()) {
+                ImGui::TextDisabled(
+                    BbSettings::MenuText("Smooth non-VRR caps for %d Hz: %s FPS",
+                                         "Плавные лимиты без VRR для %d Гц: %s FPS"),
+                    mon_hz, divs.c_str());
+            }
         }
         {
             static const int bg_steps[] = {0, 15, 30, 60, 72, 75, 90, 100, 120, 144, 165, 170, 180, 200, 240, 280, 300, 360, 480};
@@ -6101,6 +6132,9 @@ void UpdateHudBreakdown(HudBreakdown& h) {
     }
 
     const auto effective_fps_cap = []() noexcept -> int {
+        if (BbFrameRate::Unlocked()) {
+            return BbFrameRate::EffectiveLimit();
+        }
         if (const int live = BbFrameRate::EffectiveLimit(); live > 0) {
             return live;
         }
@@ -7590,7 +7624,13 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                                ? "Reflex+Boost"
                                : (ll_m == BbSettings::LowLatencyOn ? "Reflex" : "Reflex(Off)"))
                         : (ll_b == BbSettings::LowLatencyBackendAmdAntiLag
-                               ? (ll_m != BbSettings::LowLatencyOff ? "AntiLag2" : "AntiLag2(Off)")
+                               ? (ll_m != BbSettings::LowLatencyOff
+                                      ? "AntiLag2"
+                                      : (Vulkan::LowLatency::IsAmdWatchdogPaused()
+                                             ? "AntiLag2(Paused)"
+                                             : (Vulkan::LowLatency::IsAmdCappedAutoPaused()
+                                                    ? "AntiLag2(CapOff)"
+                                                    : "AntiLag2(Off)")))
                                : "None");
 
                 AppendLogFmt(

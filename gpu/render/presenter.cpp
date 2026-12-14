@@ -1256,6 +1256,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             return false;
         }
     }
+    // Apply pending Low Latency mode transitions (e.g. AMD Anti-Lag 2 On/Off, FPS-cap auto-pause,
+    // or stall-watchdog cooldown) strictly at the swapchain frame boundary after vkQueuePresentKHR.
+    LowLatency::SyncModeAtFrameBoundary();
     if (post_blit_pace && pres_paced && pres_ns > 1'500'000ull) {
         // Re-anchor if vkQueuePresentKHR itself blocked (e.g. FIFO VBlank stall) so the next
         // paced slot does not fire early.

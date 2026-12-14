@@ -183,8 +183,9 @@ std::uint32_t ClothSkipMask() noexcept {
 }
 
 void UpdateClothNativeTiming(float cdt, bool update_t5_pulse) noexcept;
-int base_rate = 0;               /// the launched mode's rate (0 = truly uncapped)
+int base_rate = 0;               /// hard ceiling from BB_FPS mode (0 = BB_FPS=uncap)
 std::atomic<int> live_limit{0};
+std::atomic<bool> live_limit_set{false};
 std::atomic<int> background_limit{30};
 std::atomic<bool> window_focused{true};
 std::atomic<u64> pacer_epoch{1};
@@ -662,7 +663,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
     pacer_prev_exit_ns = exit_ns;
     pacer_prev_exit_cpu_ns = have_exit_cpu ? exit_cpu_ns : 0ull;
     pacer_prev_exit_tsc = exit_tsc;
-    Vulkan::LowLatency::BeginSimulationFrame();
+    Vulkan::LowLatency::BeginSimulationFrame(loading_burst || reset_273 != 0);
     return cur_us;
 }
 
@@ -3716,15 +3717,18 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     live = new (data) Live{};
     std::memcpy(&model_turn_base, image + 0x4928dfc, sizeof(model_turn_base));
     live->model_turn = model_turn_base;
-    // The mode's rate and BB_FPS_LIMIT (the launcher's frame rate limit): the game's pacer waits for
-    // it itself, before the frame's simulation (lower latency than holding finished frames back at
-    // the present). When uncapped (rate == 0), live->shortest is 0.0f (truly unlimited).
-    int rate = is_uncapped ? 0 : std::clamp(mode, MinRate, MaxRate);
-    if (const char* limit = std::getenv("BB_FPS_LIMIT"); limit && std::atoi(limit) > 0) {
-        const int lim = std::clamp(std::atoi(limit), MinRate, MaxRate);
-        rate = rate > 0 ? std::min(rate, lim) : lim;
+    // base_rate holds ONLY the hard ceiling from BB_FPS (0 when BB_FPS=uncap). BB_FPS_LIMIT is
+    // the initial user limit (from bbport.ini / launcher) and seeds live_limit if SetLimit() was
+    // not already called by BbSettings::Load(), so raising the FPS cap live in-game (e.g. 60 ->
+    // 90 -> Uncapped) is never clamped back down to the startup BB_FPS_LIMIT value.
+    base_rate = is_uncapped ? 0 : std::clamp(mode, MinRate, MaxRate);
+    if (!live_limit_set.load(std::memory_order_relaxed)) {
+        if (const char* limit = std::getenv("BB_FPS_LIMIT"); limit && std::atoi(limit) > 0) {
+            live_limit.store(std::clamp(std::atoi(limit), MinRate, MaxRate),
+                             std::memory_order_relaxed);
+            live_limit_set.store(true, std::memory_order_relaxed);
+        }
     }
-    base_rate = rate;
     const int eff_rate = ComputeEffectiveRate();
     live->shortest = eff_rate > 0 ? (1.0f / float(eff_rate)) : ShortestFrame;
     // The core first: without all three the game keeps its own frame rate.
@@ -3812,6 +3816,7 @@ bool Unlocked() {
 }
 void SetLimit(int fps) {
     live_limit.store(fps > 0 ? std::clamp(fps, MinRate, MaxRate) : 0, std::memory_order_relaxed);
+    live_limit_set.store(true, std::memory_order_relaxed);
     SyncLiveShortest();
     if (!unlocked.load(std::memory_order_relaxed) || !live) {
         return;

@@ -37,8 +37,61 @@ std::atomic<u32> g_sleep_timeouts{0};
 std::atomic<u64> g_next_sim_id{0};
 std::atomic<u64> g_active_sim_id{0};
 std::atomic<u64> g_last_render_id{0};
-std::atomic<u64> g_amd_input_sent_id{0};
+std::atomic<u64> g_amd_last_present_id{0};
+std::array<std::atomic<u64>, 64> g_amd_input_ids{};
+std::atomic<u32> g_amd_stall_count{0};
+std::atomic<u64> g_amd_cooldown_until_ns{0};
+std::atomic<bool> g_amd_session_disabled{false};
 std::atomic<u64> g_last_timings_poll_ns{0};
+
+constexpr u64 kAmdStallWatchdogNs = 50'000'000ull; // 50 ms driver stall watchdog threshold
+
+u64 NowNs() noexcept {
+    return BbFrameRate::NowMonotonicNs();
+}
+
+bool AmdAllowWhenCapped() noexcept {
+    static const bool allow = [] {
+        const char* env = std::getenv("BB_AMD_ANTILAG_CAPPED");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    return allow;
+}
+
+bool AmdWatchdogPausedNow(u64 now_ns) noexcept {
+    if (g_amd_session_disabled.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const u64 until_ns = g_amd_cooldown_until_ns.load(std::memory_order_acquire);
+    return until_ns != 0 && now_ns < until_ns;
+}
+
+void ResetAmdTracking() noexcept {
+    g_amd_last_present_id.store(0, std::memory_order_relaxed);
+    for (auto& slot : g_amd_input_ids) {
+        slot.store(0, std::memory_order_relaxed);
+    }
+}
+
+void TripAmdWatchdog(u64 stall_ns, const char* stage, u64 frame_id) noexcept {
+    const u32 cnt = g_amd_stall_count.fetch_add(1, std::memory_order_relaxed) + 1u;
+    const u64 now_ns = NowNs();
+    const char* action = "5s cooldown";
+    if (cnt >= 3u) {
+        g_amd_session_disabled.store(true, std::memory_order_release);
+        action = "disabled for session";
+    } else if (cnt == 2u) {
+        g_amd_cooldown_until_ns.store(now_ns + 30'000'000'000ull, std::memory_order_release);
+        action = "30s cooldown";
+    } else {
+        g_amd_cooldown_until_ns.store(now_ns + 5'000'000'000ull, std::memory_order_release);
+    }
+    std::printf(
+        "[LowLatency] AMD Anti-Lag 2 stalled for %.1f ms (stage=%s, id=%llu, count=%u) — %s\n",
+        double(stall_ns) / 1e6, stage ? stage : "?", static_cast<unsigned long long>(frame_id),
+        cnt, action);
+    std::fflush(stdout);
+}
 
 // Smoothed frame-start interval (ms) for bounding Reflex sleep after transient hitches
 // (BB_REFLEX_CAP) and ring of submitted GPU timeline completions (BB_REFLEX_GPU_WAKE).
@@ -57,10 +110,6 @@ std::mutex g_sim_start_mutex;
 std::array<FrameSimStart, 64> g_sim_starts{};
 std::atomic<u64> g_last_frame_start_ns{0};
 std::atomic<u64> g_smoothed_frame_us{0};
-
-u64 NowNs() noexcept {
-    return BbFrameRate::NowMonotonicNs();
-}
 
 void ApplyModeLocked(int mode) {
     const int backend = g_backend.load(std::memory_order_acquire);
@@ -106,7 +155,8 @@ void ApplyModeLocked(int mode) {
 #ifdef VK_AMD_ANTI_LAG_EXTENSION_NAME
     if (backend == BbSettings::LowLatencyBackendAmdAntiLag) {
         const bool enable = (mode != BbSettings::LowLatencyOff);
-        if (!enable) {
+        const int prev = g_applied_mode.exchange(mode, std::memory_order_acq_rel);
+        if (!enable && prev != BbSettings::LowLatencyOff) {
             const vk::AntiLagDataAMD data{
                 .mode = vk::AntiLagModeAMD::eOff,
                 .maxFPS = 0u,
@@ -114,9 +164,15 @@ void ApplyModeLocked(int mode) {
             };
             g_device.antiLagUpdateAMD(data);
         }
-        const int prev = g_applied_mode.exchange(mode, std::memory_order_acq_rel);
         if (prev != mode) {
-            std::printf("Low Latency: AMD Anti-Lag 2 -> %s\n", enable ? "On" : "Off");
+            ResetAmdTracking();
+            if (!enable && IsAmdWatchdogPaused()) {
+                std::printf("Low Latency: AMD Anti-Lag 2 -> Off (watchdog pause)\n");
+            } else if (!enable && IsAmdCappedAutoPaused()) {
+                std::printf("Low Latency: AMD Anti-Lag 2 -> Off (auto-paused while FPS capped)\n");
+            } else {
+                std::printf("Low Latency: AMD Anti-Lag 2 -> %s\n", enable ? "On" : "Off");
+            }
             std::fflush(stdout);
         }
         return;
@@ -160,11 +216,39 @@ int EffectiveMode(int backend, int raw_mode) noexcept {
         BbSettings::IsDlssFrameGen(BbSettings::EffectiveFrameGen())) {
         return BbSettings::LowLatencyOn;
     }
-    if (backend == BbSettings::LowLatencyBackendAmdAntiLag &&
-        clamped == BbSettings::LowLatencyBoost) {
+    if (backend == BbSettings::LowLatencyBackendAmdAntiLag) {
+        if (clamped == BbSettings::LowLatencyOff) {
+            return BbSettings::LowLatencyOff;
+        }
+        if (AmdWatchdogPausedNow(NowNs())) {
+            return BbSettings::LowLatencyOff;
+        }
+        // Under an active FPS cap, BbFrameRate + PresentPacer + dedicated present queue already
+        // hold the frame queue at 0..1; AMD Anti-Lag 2 sleeps ~0.0..0.4 ms while risking 200 ms
+        // driver timeouts on dual-queue present. Auto-pause while capped unless explicitly forced.
+        if (!AmdAllowWhenCapped() && BbFrameRate::EffectiveLimit() > 0) {
+            return BbSettings::LowLatencyOff;
+        }
         return BbSettings::LowLatencyOn;
     }
     return clamped;
+}
+
+bool IsAmdCappedAutoPaused() noexcept {
+    if (g_backend.load(std::memory_order_relaxed) != BbSettings::LowLatencyBackendAmdAntiLag) {
+        return false;
+    }
+    if (BbSettings::Get().low_latency.load(std::memory_order_relaxed) == BbSettings::LowLatencyOff) {
+        return false;
+    }
+    return !AmdAllowWhenCapped() && BbFrameRate::EffectiveLimit() > 0;
+}
+
+bool IsAmdWatchdogPaused() noexcept {
+    if (g_backend.load(std::memory_order_relaxed) != BbSettings::LowLatencyBackendAmdAntiLag) {
+        return false;
+    }
+    return AmdWatchdogPausedNow(NowNs());
 }
 
 void Init(const Instance& instance) {
@@ -181,7 +265,10 @@ void Init(const Instance& instance) {
     g_next_sim_id.store(0, std::memory_order_relaxed);
     g_active_sim_id.store(0, std::memory_order_relaxed);
     g_last_render_id.store(0, std::memory_order_relaxed);
-    g_amd_input_sent_id.store(0, std::memory_order_relaxed);
+    ResetAmdTracking();
+    g_amd_stall_count.store(0, std::memory_order_relaxed);
+    g_amd_cooldown_until_ns.store(0, std::memory_order_relaxed);
+    g_amd_session_disabled.store(false, std::memory_order_relaxed);
     g_last_timings_poll_ns.store(0, std::memory_order_relaxed);
     g_last_frame_start_ns.store(0, std::memory_order_relaxed);
     g_smoothed_frame_us.store(0, std::memory_order_relaxed);
@@ -309,6 +396,29 @@ void DetachSwapchain() {
 }
 
 void SyncModeIfChanged() {
+    const int backend = g_backend.load(std::memory_order_acquire);
+    if (backend == BbSettings::LowLatencyBackendNone) {
+        return;
+    }
+    // AMD Anti-Lag 2 mode switches MUST happen strictly at the swapchain frame boundary on
+    // bb:Present (SyncModeAtFrameBoundary) after vkQueuePresentKHR returns; calling
+    // vkAntiLagUpdateAMD(eOff) mid-frame from overlay/menu threads stalls the next Present ~190 ms.
+    if (backend == BbSettings::LowLatencyBackendAmdAntiLag) {
+        return;
+    }
+    const int want =
+        EffectiveMode(backend, BbSettings::Get().low_latency.load(std::memory_order_relaxed));
+    if (want == g_applied_mode.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock lock{g_swapchain_mutex};
+    ApplyModeLocked(want);
+    if (want == BbSettings::LowLatencyOff) {
+        BbStats::reflex_pc_latency_us.store(0, std::memory_order_relaxed);
+    }
+}
+
+void SyncModeAtFrameBoundary() {
     const int backend = g_backend.load(std::memory_order_acquire);
     if (backend == BbSettings::LowLatencyBackendNone) {
         return;
@@ -512,37 +622,17 @@ bool Sleep(bool loading_burst) {
 
 #ifdef VK_AMD_ANTI_LAG_EXTENSION_NAME
     if (backend == BbSettings::LowLatencyBackendAmdAntiLag) {
-        const u64 next_id = g_next_sim_id.load(std::memory_order_relaxed) + 1;
-        const u64 t0 = NowNs();
-        {
-            std::shared_lock lock{g_swapchain_mutex};
-            if (!g_device) {
-                return false;
-            }
-            const vk::AntiLagPresentationInfoAMD pres_info{
-                .stage = vk::AntiLagStageAMD::eInput,
-                .frameIndex = next_id,
-            };
-            const vk::AntiLagDataAMD data{
-                .mode = vk::AntiLagModeAMD::eOn,
-                .maxFPS = 0u,
-                .pPresentationInfo = &pres_info,
-            };
-            g_device.antiLagUpdateAMD(data);
-        }
-        g_amd_input_sent_id.store(next_id, std::memory_order_relaxed);
-        const u64 t1 = NowNs();
-        if (t1 > t0) {
-            BbStats::low_latency_sleep_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
-        }
-        return true;
+        // AMD Anti-Lag 2 emits its single per-frame VK_ANTI_LAG_STAGE_INPUT_AMD call inside
+        // BeginSimulationFrame() immediately AFTER our FPS-cap sleep (right before input polling,
+        // matching VK_AMD_anti_lag spec), avoiding fake cap-sleep latency and duplicate INPUT calls.
+        return false;
     }
 #endif
 
     return false;
 }
 
-u64 BeginSimulationFrame() {
+u64 BeginSimulationFrame(bool loading_burst) {
     const u64 now_ns = NowNs();
     const u64 prev_ns = g_last_frame_start_ns.exchange(now_ns, std::memory_order_relaxed);
     if (prev_ns != 0 && now_ns > prev_ns) {
@@ -588,24 +678,39 @@ u64 BeginSimulationFrame() {
 #endif
 
 #ifdef VK_AMD_ANTI_LAG_EXTENSION_NAME
-    if (backend == BbSettings::LowLatencyBackendAmdAntiLag) {
-        const int mode = EffectiveMode(
-            backend, BbSettings::Get().low_latency.load(std::memory_order_relaxed));
-        if (mode != BbSettings::LowLatencyOff &&
-            g_amd_input_sent_id.load(std::memory_order_relaxed) != id) {
-            std::shared_lock lock{g_swapchain_mutex};
-            if (g_device) {
-                const vk::AntiLagPresentationInfoAMD pres_info{
-                    .stage = vk::AntiLagStageAMD::eInput,
-                    .frameIndex = id,
-                };
-                const vk::AntiLagDataAMD data{
-                    .mode = vk::AntiLagModeAMD::eOn,
-                    .maxFPS = 0u,
-                    .pPresentationInfo = &pres_info,
-                };
-                g_device.antiLagUpdateAMD(data);
-                g_amd_input_sent_id.store(id, std::memory_order_relaxed);
+    if (backend == BbSettings::LowLatencyBackendAmdAntiLag && !loading_burst) {
+        if (g_applied_mode.load(std::memory_order_acquire) != BbSettings::LowLatencyOff &&
+            EffectiveMode(backend, BbSettings::Get().low_latency.load(std::memory_order_relaxed)) !=
+                BbSettings::LowLatencyOff) {
+            const u64 t0 = NowNs();
+            bool called = false;
+            {
+                std::shared_lock lock{g_swapchain_mutex};
+                if (g_device &&
+                    g_applied_mode.load(std::memory_order_acquire) != BbSettings::LowLatencyOff) {
+                    const vk::AntiLagPresentationInfoAMD pres_info{
+                        .stage = vk::AntiLagStageAMD::eInput,
+                        .frameIndex = id,
+                    };
+                    const vk::AntiLagDataAMD data{
+                        .mode = vk::AntiLagModeAMD::eOn,
+                        .maxFPS = 0u,
+                        .pPresentationInfo = &pres_info,
+                    };
+                    g_device.antiLagUpdateAMD(data);
+                    called = true;
+                }
+            }
+            if (called) {
+                g_amd_input_ids[id % g_amd_input_ids.size()].store(id, std::memory_order_release);
+                const u64 t1 = NowNs();
+                if (t1 > t0) {
+                    const u64 dt_ns = t1 - t0;
+                    BbStats::low_latency_sleep_ns.fetch_add(dt_ns, std::memory_order_relaxed);
+                    if (dt_ns >= kAmdStallWatchdogNs) [[unlikely]] {
+                        TripAmdWatchdog(dt_ns, "INPUT", id);
+                    }
+                }
             }
         }
     }
@@ -679,21 +784,38 @@ void MarkPresentStart(u64 present_id) {
 #endif
 #ifdef VK_AMD_ANTI_LAG_EXTENSION_NAME
     if (backend == BbSettings::LowLatencyBackendAmdAntiLag) {
-        const int mode = EffectiveMode(
-            backend, BbSettings::Get().low_latency.load(std::memory_order_relaxed));
-        if (mode != BbSettings::LowLatencyOff) {
-            std::shared_lock lock{g_swapchain_mutex};
-            if (g_device) {
-                const vk::AntiLagPresentationInfoAMD pres_info{
-                    .stage = vk::AntiLagStageAMD::ePresent,
-                    .frameIndex = present_id,
-                };
-                const vk::AntiLagDataAMD data{
-                    .mode = vk::AntiLagModeAMD::eOn,
-                    .maxFPS = 0u,
-                    .pPresentationInfo = &pres_info,
-                };
-                g_device.antiLagUpdateAMD(data);
+        // Only emit PRESENT for frameIndex values that received a matching INPUT stage and are
+        // strictly monotonic (never feed unpaired synthetic/loading flip IDs into AMD Anti-Lag 2).
+        if (g_applied_mode.load(std::memory_order_acquire) != BbSettings::LowLatencyOff &&
+            !AmdWatchdogPausedNow(NowNs()) &&
+            present_id > g_amd_last_present_id.load(std::memory_order_relaxed) &&
+            g_amd_input_ids[present_id % g_amd_input_ids.size()].load(std::memory_order_acquire) ==
+                present_id) {
+            const u64 t0 = NowNs();
+            bool called = false;
+            {
+                std::shared_lock lock{g_swapchain_mutex};
+                if (g_device &&
+                    g_applied_mode.load(std::memory_order_acquire) != BbSettings::LowLatencyOff) {
+                    const vk::AntiLagPresentationInfoAMD pres_info{
+                        .stage = vk::AntiLagStageAMD::ePresent,
+                        .frameIndex = present_id,
+                    };
+                    const vk::AntiLagDataAMD data{
+                        .mode = vk::AntiLagModeAMD::eOn,
+                        .maxFPS = 0u,
+                        .pPresentationInfo = &pres_info,
+                    };
+                    g_device.antiLagUpdateAMD(data);
+                    called = true;
+                }
+            }
+            if (called) {
+                g_amd_last_present_id.store(present_id, std::memory_order_relaxed);
+                const u64 t1 = NowNs();
+                if (t1 > t0 && (t1 - t0) >= kAmdStallWatchdogNs) [[unlikely]] {
+                    TripAmdWatchdog(t1 - t0, "PRESENT", present_id);
+                }
             }
         }
     }
@@ -787,7 +909,16 @@ const char* StatusLabel() noexcept {
         if (mode == BbSettings::LowLatencyOn) return "NVIDIA Reflex (On)";
         return "NVIDIA Reflex (Off)";
     }
-    return mode != BbSettings::LowLatencyOff ? "AMD Anti-Lag 2 (On)" : "AMD Anti-Lag 2 (Off)";
+    if (mode != BbSettings::LowLatencyOff) {
+        return "AMD Anti-Lag 2 (On)";
+    }
+    if (IsAmdWatchdogPaused()) {
+        return "AMD Anti-Lag 2 (Paused: Watchdog)";
+    }
+    if (IsAmdCappedAutoPaused()) {
+        return "AMD Anti-Lag 2 (Auto-Off: FPS Cap)";
+    }
+    return "AMD Anti-Lag 2 (Off)";
 }
 
 } // namespace Vulkan::LowLatency

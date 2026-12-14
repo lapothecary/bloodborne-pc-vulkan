@@ -50,22 +50,38 @@ struct VblankAnchor {
     bool active = false;
 };
 
+/// Returns true when `vb` is an active, fresh hardware VBlank anchor and `period_ns` matches an
+/// integer divisor >= 2x of `vb.refresh_ns` (e.g. 60@120, 60@180, 72@144, 30@60 Hz). Writes the
+/// integer divisor to `out_divisor`. Non-multiples (90@120 Hz) and 1x (FifoAtRefresh) return false.
+inline bool MatchVblankDivisor(std::uint64_t ref_ns, std::uint64_t period_ns,
+                               const VblankAnchor& vb, double& out_divisor) noexcept {
+    if (!vb.active || vb.refresh_ns == 0ull || vb.last_vblank_ns == 0ull || period_ns == 0ull) {
+        return false;
+    }
+    const std::uint64_t age_ns =
+        (ref_ns >= vb.last_vblank_ns) ? (ref_ns - vb.last_vblank_ns) : (vb.last_vblank_ns - ref_ns);
+    if (age_ns > 150'000'000ull) {
+        return false;
+    }
+    const double r = static_cast<double>(vb.refresh_ns);
+    const double k = std::round(static_cast<double>(period_ns) / r);
+    if (k < 2.0 || std::fabs(static_cast<double>(period_ns) - k * r) >= r * 0.02 * k) {
+        return false;
+    }
+    out_divisor = k;
+    return true;
+}
+
 /// Snaps `target_ns` onto the nearest safe post-VBlank phase when `period_ns` is an integer
 /// multiple >= 2x of `vb.refresh_ns`. Never returns < `ready_ns` or > `ready_ns + max_hold_ns`.
 inline std::uint64_t SnapTargetToVblankPhase(std::uint64_t target_ns, std::uint64_t ready_ns,
                                              std::uint64_t period_ns, std::uint64_t max_hold_ns,
                                              const VblankAnchor& vb) noexcept {
-    if (!vb.active || vb.refresh_ns == 0ull || vb.last_vblank_ns == 0ull ||
-        target_ns < vb.last_vblank_ns || (target_ns - vb.last_vblank_ns) > 150'000'000ull) {
+    double k = 0.0;
+    if (target_ns < vb.last_vblank_ns || !MatchVblankDivisor(target_ns, period_ns, vb, k)) {
         return target_ns;
     }
     const double r = static_cast<double>(vb.refresh_ns);
-    const double k = std::round(static_cast<double>(period_ns) / r);
-    // Only lock integer divisors >= 2x (60@120, 60@180, 30@60, 72@144, etc.). Non-multiples
-    // (90@120 Hz) and 1x (Mode::FifoAtRefresh) must stay untouched.
-    if (k < 2.0 || std::fabs(static_cast<double>(period_ns) - k * r) >= r * 0.02 * k) {
-        return target_ns;
-    }
     const double frac = std::clamp(vb.phase_frac, 0.05, 0.50);
     const double phase0 = static_cast<double>(vb.last_vblank_ns) + r * frac;
     const double m = std::round((static_cast<double>(target_ns) - phase0) / r);
@@ -141,6 +157,8 @@ public:
         has_lead_ = false;
         last_shown_ns_ = 0;
         has_last_shown_ = false;
+        vblank_slot_ns_ = 0;
+        has_vblank_slot_ = false;
         last_mode_ = Mode::Off;
         last_period_ns_ = 0;
     }
@@ -182,7 +200,91 @@ public:
             return std::max(ready_ns, capped_ns);
         }
 
-        // Mode::FullCap
+        // Mode::FullCap — rigid hardware VBlank phase grid for integer-divisor non-VRR FIFO caps
+        // (e.g. 60@120/180/240 Hz, 72@144 Hz, 30@60 Hz). Runs a single controller:
+        //   next_slot = prev_slot + k * refresh_ns (re-anchored to hardware VBlank + phase_frac)
+        // completely independent of queue-depth drain heuristics (`queued_before == 1..2`), which
+        // previously fought VBlank snapping in a 14.59 <-> 18.75 ms (8.3 <-> 25 ms DC) ping-pong.
+        double vblank_divisor = 0.0;
+        if (vblank && MatchVblankDivisor(ready_ns, period_ns, *vblank, vblank_divisor)) {
+            const double r = static_cast<double>(vblank->refresh_ns);
+            const double frac = std::clamp(vblank->phase_frac, 0.05, 0.50);
+            const double phase0 = static_cast<double>(vblank->last_vblank_ns) + r * frac;
+            const std::uint64_t cliff_ns = static_cast<std::uint64_t>(r * 0.55);
+
+            auto snap_ready_to_phase = [&](std::uint64_t t_ns, std::uint64_t& out_slot_ns) noexcept {
+                const double m = std::floor((static_cast<double>(t_ns) - phase0) / r);
+                const double s_d = phase0 + m * r;
+                if (s_d <= 0.0) {
+                    out_slot_ns = t_ns;
+                    return t_ns;
+                }
+                const std::uint64_t s0 = static_cast<std::uint64_t>(std::llround(s_d));
+                if (t_ns >= s0 && (t_ns - s0) < cliff_ns) {
+                    // Safely between +phase_frac and +80% of refresh: present now and anchor the
+                    // grid to this refresh's +phase_frac so the next frame lands on +k refreshes.
+                    out_slot_ns = s0;
+                    return t_ns;
+                }
+                const std::uint64_t s1 =
+                    static_cast<std::uint64_t>(std::llround(phase0 + (m + 1.0) * r));
+                out_slot_ns = s1;
+                return std::max(t_ns, s1);
+            };
+
+            // If vkQueuePresentKHR itself blocked a full refresh past our previous grid slot (e.g.
+            // swapchain stall / alt-tab), re-anchor the grid from the post-stall completion time.
+            if (has_vblank_slot_ && has_last_shown_ &&
+                last_shown_ns_ > vblank_slot_ns_ + vblank->refresh_ns) {
+                const double m = std::round((static_cast<double>(last_shown_ns_) - phase0) / r);
+                const double anchored_d = phase0 + m * r;
+                if (anchored_d > 0.0) {
+                    vblank_slot_ns_ = static_cast<std::uint64_t>(std::llround(anchored_d));
+                }
+            }
+
+            if (!has_vblank_slot_) {
+                std::uint64_t slot_ns = ready_ns;
+                const std::uint64_t target_ns = snap_ready_to_phase(ready_ns, slot_ns);
+                vblank_slot_ns_ = slot_ns;
+                has_vblank_slot_ = true;
+                return target_ns;
+            }
+
+            // Steady-state rigid grid: advance by k refreshes (or k - 1 once strictly on runaway
+            // backlog queued_before >= 3, e.g. 60.00 Hz sim feeding a 59.94 Hz / 119.88 Hz panel).
+            const double step_refreshes =
+                (queued_before >= 3u && vblank_divisor >= 2.0) ? (vblank_divisor - 1.0)
+                                                               : vblank_divisor;
+            const double raw_next_d = static_cast<double>(vblank_slot_ns_) + step_refreshes * r;
+            const double m_next = std::round((raw_next_d - phase0) / r);
+            const std::uint64_t next_slot_ns =
+                (phase0 + m_next * r > 0.0)
+                    ? static_cast<std::uint64_t>(std::llround(phase0 + m_next * r))
+                    : ready_ns;
+
+            if (ready_ns <= next_slot_ns) {
+                const std::uint64_t max_grid_hold_ns =
+                    std::min<std::uint64_t>(
+                        kMaxSingleHoldNs,
+                        static_cast<std::uint64_t>(std::llround(vblank_divisor * r)) +
+                            (vblank->refresh_ns / 2ull));
+                if (next_slot_ns - ready_ns <= max_grid_hold_ns) {
+                    vblank_slot_ns_ = next_slot_ns;
+                    return next_slot_ns;
+                }
+            }
+
+            // Frame arrived late (past next_slot_ns, e.g. heavy GPU spike): present cleanly on the
+            // current/next safe VBlank window and resume the rigid grid from that refresh slot.
+            std::uint64_t late_slot_ns = ready_ns;
+            const std::uint64_t target_ns = snap_ready_to_phase(ready_ns, late_slot_ns);
+            vblank_slot_ns_ = late_slot_ns;
+            return target_ns;
+        }
+        has_vblank_slot_ = false;
+
+        // Mode::FullCap (non-VBlank-locked: Mailbox, Immediate, VRR, or non-divisor FIFO like 90@120)
         const std::uint64_t headroom_ns = std::min<std::uint64_t>(kHeadroomNs, period_ns / 16ull);
         const std::uint64_t budget_ns =
             std::min<std::uint64_t>(
@@ -263,14 +365,6 @@ public:
             desired_ns = std::min(desired_ns, std::max(ready_ns, last_shown_ns_ + period_ns));
         }
         desired_ns = std::max(ready_ns, desired_ns);
-        if (vblank && vblank->active && queued_before < 2u) {
-            // Allow a bounded one-time phase shift (<= refresh/2) off a VBlank cliff so integer
-            // divisor FIFO caps (60@120/180/240 Hz) lock cleanly at +25% post-VBlank.
-            const std::uint64_t vblank_hold_ns =
-                std::min<std::uint64_t>(kMaxSingleHoldNs, max_hold_ns + (vblank->refresh_ns / 2ull));
-            desired_ns =
-                SnapTargetToVblankPhase(desired_ns, ready_ns, period_ns, vblank_hold_ns, *vblank);
-        }
         return desired_ns;
     }
 
@@ -293,6 +387,8 @@ private:
     bool has_lead_ = false;
     std::uint64_t last_shown_ns_ = 0;
     bool has_last_shown_ = false;
+    std::uint64_t vblank_slot_ns_ = 0;
+    bool has_vblank_slot_ = false;
     Mode last_mode_ = Mode::Off;
     std::uint64_t last_period_ns_ = 0;
 };

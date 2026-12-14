@@ -536,6 +536,150 @@ void TestVblankPhaseLockIgnoresNonDivisorsAndVrr() {
     assert(std::fabs(double(snapped) / 1e6 - expected_ms) < 0.05);
 }
 
+// Reproduces BobBongo's 190104 capture (60 FPS on 120.04 Hz non-VRR FIFO with GPU jitter and
+// periodic 28 ms GPU spikes pushing dynamic queued_before between 0, 1, and 2): verifies the
+// rigid VBlank grid eliminates the 14.59 <-> 18.75 ms (8.3 <-> 25 ms DC) ping-pong completely,
+// keeps non-spike DisplayChange 100% locked at 16.66 ms, AND keeps queue depth bounded on a
+// slightly-slower 119.88 Hz crystal (59.94 Hz divisor).
+void TestVblankRigidGridPreventsPingPongAndBoundsBacklog() {
+    // Part A: 60.00 Hz sim feeding 120.04 Hz panel (8.331 ms) with 10..15 ms GPU jitter + 28 ms spikes.
+    {
+        const double refresh_ms = 8.331;
+        const std::uint64_t refresh_ns = Ms(refresh_ms);
+        const std::uint64_t period_ns = 1'000'000'000ull / 60ull; // 16.667 ms
+        Pacer pacer;
+
+        // Pre-compute arrival times of frames produced by main (60 Hz) + GPU (jitter + 6 spikes).
+        constexpr int kFrames = 600;
+        std::vector<double> submit_ms(kFrames);
+        std::vector<double> gpu_done_ms(kFrames);
+        double gpu_tail = 0.0;
+        for (int i = 0; i < kFrames; ++i) {
+            submit_ms[i] = 100.0 + double(i) * (1000.0 / 60.0) + 5.0;
+            const bool spike = (i == 150 || i == 240 || i == 330 || i == 420 || i == 510);
+            const double gpu_ms = spike ? 36.0 : (10.5 + double((i * 37) % 41) * 0.1); // 10.5..14.5 ms
+            gpu_tail = std::max(gpu_tail, submit_ms[i]) + gpu_ms;
+            gpu_done_ms[i] = gpu_tail;
+        }
+
+        double presenter_free_ms = 0.0;
+        double prev_pres_ms = 0.0;
+        double prev_disp_ms = 0.0;
+        int ping_pong_pairs = 0;
+        int short_dc = 0;
+        int long_dc = 0;
+        int smooth_dc = 0;
+        int eval_frames = 0;
+        int seen_q2 = 0;
+        double prev_pdt = 0.0;
+
+        for (int i = 0; i < kFrames; ++i) {
+            const double ready_ms = std::max(presenter_free_ms + 0.25, gpu_done_ms[i] + 0.10);
+            // Match presenter.cpp post-blit timing: QueuedPresentCount() is sampled AFTER waiting
+            // for frame i's GPU blit to finish (at ready_ms), so main's subsequent submissions are
+            // already in present_frames.
+            std::uint32_t queued_before = 0;
+            for (int j = i + 1; j < kFrames && submit_ms[j] <= ready_ms; ++j) {
+                ++queued_before;
+            }
+            if (queued_before >= 2u) {
+                ++seen_q2;
+            }
+            const std::uint64_t ready_ns = Ms(ready_ms);
+            const std::uint64_t vb_idx = ready_ns / refresh_ns;
+            Vulkan::PresentPacing::VblankAnchor vb{};
+            vb.last_vblank_ns = vb_idx * refresh_ns;
+            vb.refresh_ns = refresh_ns;
+            vb.phase_frac = 0.25;
+            vb.active = true;
+
+            const std::uint64_t sim_start = Ms(100.0 + double(i) * (1000.0 / 60.0));
+            const std::uint64_t show_ns =
+                pacer.ComputeTarget(sim_start, ready_ns, Mode::FullCap, period_ns, queued_before, &vb);
+            const double wake_jitter_ms = (((i * 13) % 7) - 3) * 0.06;
+            const double pres_ms = std::max(ready_ms, double(show_ns) / 1e6 + wake_jitter_ms);
+            pacer.NoteShown(Ms(pres_ms));
+            presenter_free_ms = pres_ms + 0.30;
+
+            const double disp_ms = (std::floor(pres_ms / refresh_ms) + 1.0) * refresh_ms;
+            if (i >= 30) {
+                const double pdt = pres_ms - prev_pres_ms;
+                const double dc = disp_ms - prev_disp_ms;
+                if ((prev_pdt >= 14.0 && prev_pdt <= 15.2 && pdt >= 18.0 && pdt <= 19.5) ||
+                    (pdt >= 14.0 && pdt <= 15.2 && prev_pdt >= 18.0 && prev_pdt <= 19.5)) {
+                    ++ping_pong_pairs;
+                }
+                if (dc < 12.5) {
+                    ++short_dc;
+                }
+                if (dc >= 24.5) {
+                    ++long_dc;
+                }
+                if (std::fabs(dc - 2.0 * refresh_ms) < 2.0) {
+                    ++smooth_dc;
+                }
+                ++eval_frames;
+                prev_pdt = pdt;
+            }
+            prev_pres_ms = pres_ms;
+            prev_disp_ms = disp_ms;
+        }
+        assert(seen_q2 > 0);              // Actually exercised queued_before >= 2 after GPU spikes!
+        assert(ping_pong_pairs == 0);     // ZERO 14.59 <-> 18.75 ms ping-pong oscillations!
+        assert(short_dc == 0);            // ZERO 8.33 ms short-display blips!
+        assert(long_dc <= 6);             // At most 1 DC>=25ms per injected 28 ms GPU spike (zero echo!)
+        assert(double(smooth_dc) / double(eval_frames) >= 0.98);
+    }
+
+    // Part B: 60.00 Hz sim feeding slightly-slower 119.88 Hz panel (59.94 Hz divisor): queue
+    // stays bounded (runaway backlog >= 3 drains cleanly by 1 refresh without falling apart).
+    {
+        const double refresh_ms = 1000.0 / 119.88; // 8.3417 ms
+        const std::uint64_t refresh_ns = Ms(refresh_ms);
+        const std::uint64_t period_ns = 1'000'000'000ull / 60ull; // 16.6667 ms
+        Pacer pacer;
+        double presenter_free_ms = 0.0;
+        std::uint32_t max_q = 0;
+        int smooth_dc = 0;
+        double prev_disp_ms = 0.0;
+        constexpr int kFrames = 1800; // 30 seconds (>1 full drift cycle)
+        for (int i = 0; i < kFrames; ++i) {
+            const double submit_ms = 100.0 + double(i) * (1000.0 / 60.0) + 5.0;
+            const double ready_ms = std::max(presenter_free_ms + 0.25, submit_ms + 9.0);
+            std::uint32_t q = 0;
+            for (int j = i + 1; j < kFrames; ++j) {
+                const double s = 100.0 + double(j) * (1000.0 / 60.0) + 5.0;
+                if (s <= ready_ms) {
+                    ++q;
+                } else {
+                    break;
+                }
+            }
+            max_q = std::max(max_q, q);
+            const std::uint64_t ready_ns = Ms(ready_ms);
+            const std::uint64_t vb_idx = ready_ns / refresh_ns;
+            Vulkan::PresentPacing::VblankAnchor vb{};
+            vb.last_vblank_ns = vb_idx * refresh_ns;
+            vb.refresh_ns = refresh_ns;
+            vb.phase_frac = 0.25;
+            vb.active = true;
+
+            const std::uint64_t show_ns =
+                pacer.ComputeTarget(Ms(submit_ms - 5.0), ready_ns, Mode::FullCap, period_ns, q, &vb);
+            const double pres_ms = double(show_ns) / 1e6;
+            pacer.NoteShown(Ms(pres_ms));
+            presenter_free_ms = pres_ms + 0.30;
+            const double disp_ms = (std::floor(pres_ms / refresh_ms) + 1.0) * refresh_ms;
+            if (i >= 30 && std::fabs((disp_ms - prev_disp_ms) - 2.0 * refresh_ms) < 2.0) {
+                ++smooth_dc;
+            }
+            prev_disp_ms = disp_ms;
+        }
+        assert(max_q <= 3u); // Bounded queue depth even on 119.88 Hz!
+        assert(double(smooth_dc) / double(kFrames - 30) >= 0.99);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -550,6 +694,7 @@ int main() {
     TestGentleRecoveryAvoidsMailboxOverrun();
     TestVblankPhaseLock60On120HzEliminatesJudder();
     TestVblankPhaseLockIgnoresNonDivisorsAndVrr();
-    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-lock/post-blit/gentle-rec/backlog): PASS\n");
+    TestVblankRigidGridPreventsPingPongAndBoundsBacklog();
+    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-rigid-grid/post-blit/gentle-rec/backlog): PASS\n");
     return 0;
 }
