@@ -28,7 +28,7 @@ import urllib.request
 import zipfile
 
 GITHUB_REPO = "lapothecary/bloodborne-pc-vulkan"
-USER_AGENT = "BloodbornePCVulkan-Updater/1.2.8"
+USER_AGENT = "BloodbornePCVulkan-Updater/1.2.9"
 VERSION_STATE_FILE = ".bbport-version.json"
 
 LINUX_ARCHIVE = "bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz"
@@ -218,6 +218,19 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
                         archive_sha256 = digest.split(":", 1)[1].strip().lower()
         except urllib.error.URLError as exc:
             if not archive_sha256:
+                other_manifest = LINUX_MANIFEST if is_windows else WINDOWS_MANIFEST
+                try:
+                    other_raw = _http_get_bytes(f"{base_dl}/{other_manifest}{bust}", timeout=6.0)
+                    if json.loads(other_raw.decode("utf-8", errors="replace")).get("tag"):
+                        plat = "Windows" if is_windows else "Linux"
+                        return {
+                            "ok": False,
+                            "up_to_date": False,
+                            "local_short_hash": local_fp,
+                            "error": f"{plat} release build is still uploading on GitHub — retry in a few minutes.",
+                        }
+                except Exception:
+                    pass
                 return {
                     "ok": False,
                     "up_to_date": False,
