@@ -23,6 +23,7 @@
 #include "bbport_portrait_remaster.h"
 #include "bbport_sections.h"
 #include "bbport_settings.h"
+#include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "buffers/buffer_cache.h"
 #include "buffers/direct_buffers.h"
@@ -283,6 +284,9 @@ public:
 
 private:
     void Run() {
+        Common::SetCurrentThreadName("bb:PsoCompile");
+        BbThreads::PinToHelperDomain();
+        BbThreads::MakeBackground();
         for (;;) {
             std::function<void()> job;
             {

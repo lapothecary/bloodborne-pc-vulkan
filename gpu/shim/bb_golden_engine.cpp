@@ -130,6 +130,66 @@ void GX_SYSV_ABI __gx_sysv_yield() noexcept {
     ::sched_yield();
 #endif
 }
+void GX_SYSV_ABI __gx_sysv_gx_wait_diag(std::uint32_t phase, std::uint32_t info,
+                                        std::uint64_t wall_cyc) noexcept {
+    static std::uint64_t s_t0_ns = 0ULL;
+    static std::uint32_t s_site = 0u;
+#if defined(_WIN32)
+    static std::uint64_t s_self_cyc0 = 0ULL;
+    static std::uint64_t s_w_cyc0[16]{};
+    static std::uint32_t s_w_tids[16]{};
+    static std::uint32_t s_w_cnt = 0u;
+#endif
+    if (phase == 0u) {
+        s_t0_ns = BbFrameRate::NowMonotonicNs();
+        s_site = info;
+#if defined(_WIN32)
+        bb_win32_snapshot_gx_worker_cycles(&s_self_cyc0, s_w_cyc0, s_w_tids, &s_w_cnt);
+#endif
+        return;
+    }
+    const std::uint64_t t1_ns = BbFrameRate::NowMonotonicNs();
+    const std::uint64_t diag_ns = (s_t0_ns != 0ULL && t1_ns > s_t0_ns) ? (t1_ns - s_t0_ns) : 0ULL;
+    if (diag_ns < 8'000'000ULL) {
+        return;
+    }
+    static constexpr const char* kSiteNames[] = {
+        "Unknown", "SignalPass2", "DequeLock", "RbCacheLock",
+        "WaitIdle", "WaitIdleState", "FlushIdle", "FlushState"
+    };
+    const std::uint32_t site = (info >> 16u) & 0xFFFFu;
+    const std::uint32_t extra = info & 0xFFFFu;
+    const char* site_name =
+        (site < sizeof(kSiteNames) / sizeof(kSiteNames[0])) ? kSiteNames[site] : kSiteNames[0];
+    const std::uint32_t fnum = BbStats::frame_number.load(std::memory_order_relaxed);
+#if defined(_WIN32)
+    std::uint64_t self_cyc1 = 0ULL;
+    std::uint64_t w_cyc1[16]{};
+    std::uint32_t w_tids1[16]{};
+    std::uint32_t w_cnt1 = 0u;
+    bb_win32_snapshot_gx_worker_cycles(&self_cyc1, w_cyc1, w_tids1, &w_cnt1);
+    const std::uint32_t n = std::min(s_w_cnt, w_cnt1);
+    char wbuf[512];
+    int pos = 0;
+    for (std::uint32_t i = 0u; i < n && pos < static_cast<int>(sizeof(wbuf) - 32); ++i) {
+        const std::uint64_t dc = (w_cyc1[i] >= s_w_cyc0[i]) ? (w_cyc1[i] - s_w_cyc0[i]) : 0ULL;
+        pos += std::snprintf(wbuf + pos, sizeof(wbuf) - static_cast<std::size_t>(pos),
+                             "%sw%u(+%.1fM)", i ? " " : "", i, double(dc) * 1e-6);
+    }
+    wbuf[pos] = '\0';
+    const std::uint64_t self_dc = (self_cyc1 >= s_self_cyc0) ? (self_cyc1 - s_self_cyc0) : 0ULL;
+    BbStats::LogHitch(
+        "[BB-HITCH][GX-WAIT] frame=%u site=%s(%u) info=%u diag_dt=%.2f ms (tot_Mcyc=%.1f "
+        "main_dMcyc=%.1f) workers=[%s]\n",
+        fnum, site_name, site ? site : s_site, extra, double(diag_ns) * 1e-6,
+        double(wall_cyc) * 1e-6, double(self_dc) * 1e-6, wbuf);
+#else
+    BbStats::LogHitch(
+        "[BB-HITCH][GX-WAIT] frame=%u site=%s(%u) info=%u diag_dt=%.2f ms (tot_Mcyc=%.1f)\n",
+        fnum, site_name, site ? site : s_site, extra, double(diag_ns) * 1e-6,
+        double(wall_cyc) * 1e-6);
+#endif
+}
 
 void runtime_memory_note_write(std::uint64_t address, std::uint64_t size);
 int runtime_extra_direct_map(std::uint64_t size, std::uint64_t alignment, void** out);

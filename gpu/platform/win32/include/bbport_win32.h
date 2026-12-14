@@ -118,6 +118,10 @@ void bb_win32_wait_u64(const void* addr, uint64_t expected);
 void bb_win32_wake_one_u64(void* addr);
 void bb_win32_wake_all_u64(void* addr);
 void bb_win32_yield_thread(void);
+/// Snapshots QueryThreadCycleTime for the calling thread and all registered GXWorker threads
+/// (used strictly on >2 ms -> >10 ms GX barrier stall diagnostics; zero calls on normal frames).
+void bb_win32_snapshot_gx_worker_cycles(uint64_t* out_self_cyc, uint64_t out_worker_cyc[16],
+                                        uint32_t out_worker_tids[16], uint32_t* out_count);
 /// Captures up to 24 unwound stack frames of `tid` into `out` (module basenames + RVA, no PII).
 size_t bb_win32_format_thread_stack(unsigned tid, char* out, size_t cap);
 

@@ -638,7 +638,7 @@ const Win32TopologyMasks& GetWin32Topology() {
             if (domains[game_dom].phys_count >= 8) {
                 res.game_main = carve_pool(in_game_dom, 2, 0, true);
             } else if (domains[game_dom].phys_count >= 6) {
-                res.game_main = carve_pool(in_game_dom, 1, 0, true);
+                res.game_main = carve_pool(in_game_dom, 1, 1, true);
             }
 
             DWORD_PTR rhi_crit = 0;
@@ -713,9 +713,7 @@ const Win32TopologyMasks& GetWin32Topology() {
                     rhi_crit = (p_phys >= 10) ? carve_pool(is_p_core, 3, 0, true)
                                               : carve_pool(is_p_core, 2, 1, true);
                 } else if (p_phys >= 6) {
-                    // Strictly disjoint P-core for main: sharing Core 2 with gx_workers/rhi_crit
-                    // lets Windows bounce main onto Core 2 while Core 1 sits idle, starving workers.
-                    res.game_main = carve_pool(is_p_core, 1, 0, true);
+                    res.game_main = carve_pool(is_p_core, 1, 1, true);
                 } else {
                     res.game_main = p_mask;
                 }
@@ -750,12 +748,10 @@ const Win32TopologyMasks& GetWin32Topology() {
                     res.game_main = carve_pool(any_core, 2, 0, true);
                     rhi_crit = carve_pool(any_core, 3, 0, true);
                 } else if (cores.size() >= 8) {
-                    res.game_main = carve_pool(any_core, 1, 0, true);
+                    res.game_main = carve_pool(any_core, 1, 1, true);
                     rhi_crit = carve_pool(any_core, 2, 1, true);
                 } else {
-                    // Strictly disjoint core for main on 6-7 core CPUs (e.g. i5-8400 6c/6t):
-                    // avoids main overlapping gx_workers/rhi_crit on Core 2 while Core 1 sits idle.
-                    res.game_main = carve_pool(any_core, 1, 0, true);
+                    res.game_main = carve_pool(any_core, 1, 1, true);
                 }
                 for (size_t i = 0; i < cores.size(); ++i) {
                     if (!core_used[i]) {
@@ -793,17 +789,48 @@ const Win32TopologyMasks& GetWin32Topology() {
     return topo;
 }
 
+HANDLE g_gx_worker_handles[16]{};
+DWORD g_gx_worker_tids[16]{};
+std::atomic<uint32_t> g_gx_worker_count{0u};
+SRWLOCK g_gx_reg_lock = SRWLOCK_INIT;
+
+void RegisterWin32GxWorkerHandle() {
+    const DWORD tid = GetCurrentThreadId();
+    AcquireSRWLockExclusive(&g_gx_reg_lock);
+    const uint32_t cur = g_gx_worker_count.load(std::memory_order_relaxed);
+    bool exists = false;
+    for (uint32_t i = 0; i < cur; ++i) {
+        if (g_gx_worker_tids[i] == tid) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists && cur < 16u) {
+        HANDLE dup = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &dup,
+                            THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+            g_gx_worker_handles[cur] = dup;
+            g_gx_worker_tids[cur] = tid;
+            g_gx_worker_count.store(cur + 1u, std::memory_order_release);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_gx_reg_lock);
+}
+
 void ApplyWin32ThreadTopologyByName(const char* name) {
     if (!name || !*name) {
-        return;
-    }
-    const auto& topo = GetWin32Topology();
-    if (topo.game_main == 0) {
         return;
     }
     const auto starts_with = [](const char* s, const char* p) {
         return std::strncmp(s, p, std::strlen(p)) == 0;
     };
+    if (starts_with(name, "GXWorker")) {
+        RegisterWin32GxWorkerHandle();
+    }
+    const auto& topo = GetWin32Topology();
+    if (topo.game_main == 0) {
+        return;
+    }
     static const bool fast_load_res = [] {
         const char* env = bb_env("BB_FAST_LOAD");
         return !env || !*env || !(env[0] == '0' && env[1] == '\0');
@@ -1216,6 +1243,31 @@ void bb_win32_wake_all_u64(void* addr) {
 
 void bb_win32_yield_thread(void) {
     SwitchToThread();
+}
+
+void bb_win32_snapshot_gx_worker_cycles(uint64_t* out_self_cyc, uint64_t out_worker_cyc[16],
+                                        uint32_t out_worker_tids[16], uint32_t* out_count) {
+    ULONG64 self_c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &self_c);
+    if (out_self_cyc) {
+        *out_self_cyc = static_cast<uint64_t>(self_c);
+    }
+    const uint32_t n = std::min<uint32_t>(g_gx_worker_count.load(std::memory_order_acquire), 16u);
+    if (out_count) {
+        *out_count = n;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        ULONG64 wc = 0;
+        if (g_gx_worker_handles[i]) {
+            QueryThreadCycleTime(g_gx_worker_handles[i], &wc);
+        }
+        if (out_worker_cyc) {
+            out_worker_cyc[i] = static_cast<uint64_t>(wc);
+        }
+        if (out_worker_tids) {
+            out_worker_tids[i] = static_cast<uint32_t>(g_gx_worker_tids[i]);
+        }
+    }
 }
 
 int backtrace(void** buffer, int size) {

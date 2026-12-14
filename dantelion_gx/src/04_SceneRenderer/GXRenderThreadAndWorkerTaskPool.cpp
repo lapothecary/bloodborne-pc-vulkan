@@ -85,24 +85,54 @@ using FnPtrPtr = void* (*)(void*);
 using FnVoidPtrInt = void (*)(void*, int32_t);
 using FnIntPtrU32 = int32_t (*)(void*, uint32_t);
 
-// Adaptive spin backoff for GXWorkerPool barriers and short spinlocks:
-// Keeps the fast path (~15-20 us, 1024 pauses) 100% user-space with zero syscall overhead, then
-// yields the OS core (`SwitchToThread` on Windows / `sched_yield` on Linux) every 64 pauses so a
-// preempted GXWorker on 6-core or hybrid P+E Windows CPUs is never starved for 50-85 ms inside
-// `AdhocDraw` (`0x1d92030`).
-static inline void GxSpinBackoff(uint32_t& spins) noexcept {
-    if (spins < 1024u) {
+// Adaptive RDTSC-gated spin backoff for GXWorkerTaskPool barriers and short spinlocks:
+// - Fast path (< 4096 pauses, ~40-60 us): pure _mm_pause(), zero RDTSC and zero syscalls.
+// - Medium path (< ~2 ms / 6M TSC ticks): stays in user space so normal 0.2-1.5 ms GXWorker
+//   batches on 6-core CPUs never call SwitchToThread() and hand main's core to background apps.
+// - Stall path (>= ~2 ms): arms >10 ms GX-WAIT cycle-count diagnostics on main-thread barriers
+//   (site_id != 0) and yields every 64 pauses so a genuinely preempted worker is never starved.
+struct GxSpinState {
+    uint32_t spins = 0u;
+    uint32_t diag_armed = 0u;
+    uint64_t t0_cyc = 0ULL;
+
+    inline void Step(uint32_t site_id = 0u) noexcept {
         ++spins;
-        _mm_pause();
-    } else {
+        if (spins < 4096u) {
+            _mm_pause();
+            return;
+        }
+        if (t0_cyc == 0ULL) {
+            t0_cyc = __rdtsc();
+            _mm_pause();
+            return;
+        }
+        if (diag_armed == 0u) {
+            if ((spins & 255u) == 0u && (__rdtsc() - t0_cyc) >= 6'000'000ULL) {
+                diag_armed = 1u;
+                if (site_id != 0u) {
+                    __gx_sysv_gx_wait_diag(0u, site_id, 0ULL);
+                }
+                __gx_sysv_yield();
+                return;
+            }
+            _mm_pause();
+            return;
+        }
         if ((spins & 63u) == 0u) {
             __gx_sysv_yield();
         } else {
             _mm_pause();
         }
-        ++spins;
     }
-}
+
+    inline void Finish(uint32_t site_id, uint32_t extra_info = 0u) noexcept {
+        if (diag_armed != 0u && site_id != 0u) {
+            const uint64_t elapsed_cyc = __rdtsc() - t0_cyc;
+            __gx_sysv_gx_wait_diag(1u, (site_id << 16u) | (extra_info & 0xFFFFu), elapsed_cyc);
+        }
+    }
+};
 
 // Per-worker 15ns user-space spin-then-futex wake coordinator for GXWorkerTaskPool.
 // Each worker `w` (1..MaxWorkers-1) has its own private `wake_gen` + `acked_gen` + `sleeping`
@@ -186,7 +216,7 @@ struct GxPoolFastWake {
         }
         // Pass 2 (defensive): if a worker incremented `idle_counter` slightly out of order, wait
         // briefly for an idle slot until `woken == wake_cnt` (abort cleanly on pool shutdown).
-        uint32_t spins = 0;
+        GxSpinState spin_st{};
         while (!force_all && woken < wake_cnt) {
             if (*shutdown_flag != 0) {
                 break;
@@ -209,7 +239,7 @@ struct GxPoolFastWake {
                 __gx_sysv_notify_one_u32(&slots[w].wake_gen);
             }
             if (woken < wake_cnt) {
-                if (spins > 200000u) {
+                if (spin_st.spins > 200000u) {
                     // Fallback safety: force-wake remaining slots so Main can never deadlock.
                     for (uint32_t w = 1u; w < limit && woken < wake_cnt; ++w) {
                         auto& s = slots[w];
@@ -220,9 +250,10 @@ struct GxPoolFastWake {
                     }
                     break;
                 }
-                GxSpinBackoff(spins);
+                spin_st.Step(1u);
             }
         }
+        spin_st.Finish(1u, wake_cnt - woken);
     }
 
     void Wait(void* pool, uint32_t worker_id, void* wake_sem) noexcept {
@@ -309,10 +340,10 @@ struct GxFastDequePool {
         void* items[kCap]{};
 
         void Acquire() noexcept {
-            uint32_t spins = 0u;
+            GxSpinState spin_st{};
             while (lock.exchange(1u, std::memory_order_acquire) != 0u) {
                 while (lock.load(std::memory_order_relaxed) != 0u) {
-                    GxSpinBackoff(spins);
+                    spin_st.Step(0u);
                 }
             }
         }
@@ -630,10 +661,10 @@ struct GxRbTreeFlatCache {
             out_count = 0u;
             return nullptr;
         }
-        uint32_t lock_spins = 0u;
+        GxSpinState lock_spin{};
         while (build_lock.exchange(1u, std::memory_order_acquire) != 0u) {
             while (build_lock.load(std::memory_order_relaxed) != 0u) {
-                GxSpinBackoff(lock_spins);
+                lock_spin.Step(0u);
             }
         }
         if (ready_epoch.load(std::memory_order_relaxed) == epoch) {
@@ -2238,7 +2269,7 @@ void GXWorkerTaskPool_WaitForIdleWorkers(void* self) {
 
     if (worker_count != 0) {
         int32_t target_idle = static_cast<int32_t>(worker_count - 1);
-        uint32_t wait_spins = 0u;
+        GxSpinState wait_spin{};
         while (target_idle > *idle_counter) {
             if (*reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c31ULL)) != 0) {
                 *reinterpret_cast<uint64_t*>(base + 0x10) = *reinterpret_cast<uint64_t*>(base + 0x70);
@@ -2272,12 +2303,14 @@ void GXWorkerTaskPool_WaitForIdleWorkers(void* self) {
 
                 if (*reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c30ULL)) == 0) {
                     *reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c32ULL)) = 1;
+                    wait_spin.Finish(4u, static_cast<uint32_t>(*idle_counter));
                     if (ev) ev(3u, __rdtsc() - t_wait0, worker_count);
                     return;
                 }
             }
-            GxSpinBackoff(wait_spins);
+            wait_spin.Step(4u);
         }
+        wait_spin.Finish(4u, static_cast<uint32_t>(target_idle));
 
         uint32_t total_w = *reinterpret_cast<uint32_t*>(base + 0x08);
         if (total_w >= 2u) {
@@ -2285,10 +2318,11 @@ void GXWorkerTaskPool_WaitForIdleWorkers(void* self) {
             for (uint32_t idx = 1; idx < total_w; ++idx) {
                 auto* state_ptr = reinterpret_cast<volatile uint32_t*>(
                     workers_base + static_cast<size_t>(idx) * 0x530ULL + 0x528ULL);
-                uint32_t state_spins = 0u;
+                GxSpinState state_spin{};
                 while (*state_ptr != 2u) {
-                    GxSpinBackoff(state_spins);
+                    state_spin.Step(5u);
                 }
+                state_spin.Finish(5u, idx);
             }
         }
     }
@@ -2417,7 +2451,7 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
             const uint64_t ts0 = ev ? __rdtsc() : 0ULL;
             int32_t target_idle = static_cast<int32_t>(worker_count - 1u);
             bool restart_exec = false;
-            uint32_t idle_spins = 0u;
+            GxSpinState idle_spin{};
             while (target_idle > *idle_counter) {
                 did_spin_wait = true;
                 if (*reinterpret_cast<uint8_t*>(GX_VMA(0x56a6c31ULL)) != 0) {
@@ -2432,8 +2466,9 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
                     restart_exec = true;
                     break;
                 }
-                GxSpinBackoff(idle_spins);
+                idle_spin.Step(6u);
             }
+            idle_spin.Finish(6u, static_cast<uint32_t>(*idle_counter));
             if (restart_exec) {
                 if (ev) spin_cyc += (__rdtsc() - ts0);
                 continue;
@@ -2445,11 +2480,12 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
                 for (uint32_t idx = 1; idx < total_w; ++idx) {
                     auto* state_ptr = reinterpret_cast<volatile uint32_t*>(
                         workers_base + static_cast<size_t>(idx) * 0x530ULL + 0x528ULL);
-                    uint32_t state_spins = 0u;
+                    GxSpinState state_spin{};
                     while (*state_ptr != 2u) {
                         did_spin_wait = true;
-                        GxSpinBackoff(state_spins);
+                        state_spin.Step(7u);
                     }
+                    state_spin.Finish(7u, idx);
                 }
             }
             if (ev) spin_cyc += (__rdtsc() - ts0);
@@ -2547,9 +2583,9 @@ void GXWorkerTaskPool_ShutdownAndDestroy(void* self) {
     if (worker_count >= 2u) {
         int32_t expected_idle = static_cast<int32_t>(worker_count - 1u);
         auto* idle_ptr = reinterpret_cast<volatile int32_t*>(base + 0x18);
-        uint32_t sd_spins = 0u;
+        GxSpinState sd_spin{};
         while (expected_idle > *idle_ptr) {
-            GxSpinBackoff(sd_spins);
+            sd_spin.Step(0u);
         }
         void* wake_sem = *reinterpret_cast<void**>(base + 0x20);
         g_gx_fast_wake.Signal(base, wake_sem, *reinterpret_cast<uint32_t*>(base + 0x08) - 1u, true);
@@ -2744,9 +2780,9 @@ bool GXWorkerTaskPool_Initialize(void* self, const void* init_desc, const uint64
 
     int32_t expected_idle = static_cast<int32_t>(*reinterpret_cast<uint32_t*>(base + 0x08) - 1u);
     auto* idle_ptr = reinterpret_cast<volatile int32_t*>(base + 0x18);
-    uint32_t init_spins = 0u;
+    GxSpinState init_spin{};
     while (expected_idle > *idle_ptr) {
-        GxSpinBackoff(init_spins);
+        init_spin.Step(0u);
     }
 
     if (*reinterpret_cast<uint32_t*>(base + 0x08) >= 2u) {
