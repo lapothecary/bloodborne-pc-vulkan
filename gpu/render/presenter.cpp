@@ -986,8 +986,34 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     static u64 prev_pres_end_ns = 0;
     static u64 prev_flush_ns = 0;
     static u64 prev_pres_call_ns = 0;
+    // BB_PRESENT_POST_BLIT=1 (default): submit the present blit immediately after AcquireNextImage
+    // (right behind frame N's last draw submission, BEFORE waiting on GPU completion or sleeping in
+    // PresentPacer) so frame N+1 can never jump ahead of frame N's blit on the shared graphics
+    // queue, then wait for the blit timeline tick before pacing and vkQueuePresentKHR (0 ms work
+    // left after wake). BB_PRESENT_POST_BLIT=0 restores the legacy pre-blit pacing order for A/B.
+    static const bool post_blit_pace = [] {
+        const char* env = std::getenv("BB_PRESENT_POST_BLIT");
+        return !(env && env[0] == '0');
+    }();
+    // BB_PRESENT_GPU_WAIT=0/1: on uncapped frames, wait for the present blit to finish on GPU
+    // before vkQueuePresentKHR. Defaults to ON on AMD's Windows proprietary driver (which otherwise
+    // busy-polls CPU inside vkQueuePresentKHR until the blit completes) and OFF elsewhere so
+    // uncapped throughput stays completely unthrottled.
+    static const bool uncapped_gpu_wait = [&] {
+        const char* env = std::getenv("BB_PRESENT_GPU_WAIT");
+        if (env && env[0] != '\0') {
+            return env[0] != '0';
+        }
+#ifdef _WIN32
+        return instance.GetDriverID() == vk::DriverId::eAmdProprietary;
+#else
+        return false;
+#endif
+    }();
+
     PresentPacing::Selection pacing{};
     bool pres_paced = false;
+    bool is_fifo = false;
     u64 active_period_ns = 0;
     u64 wsub_ns = 0, wren_ns = 0, pace_ns = 0, pace_over_ns = 0, cushion_before_ns = 0;
     u64 paced_wake_ns = 0;
@@ -1002,25 +1028,27 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         }
 #endif
         const auto pmode = swapchain.GetPresentMode();
-        const bool is_fifo =
+        is_fifo =
             pmode == vk::PresentModeKHR::eFifo || pmode == vk::PresentModeKHR::eFifoRelaxed;
         const bool loading_burst = BbFastLoad::IsLoadingBurstActive();
-        if (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) {
-            // Under VSync FIFO with Frame Generation, wait for the GPU pair to finish before
-            // presenting the interpolated frame so the half-frame sleep starts at true completion.
-            if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
-                draw_scheduler.WaitSubmitted(frame->ready_tick);
-            }
-            WaitRendered(frame);
-        }
         pacing = PresentPacing::SelectMode(
             is_fifo, BbFrameRate::TargetPeriodNs(), BbSettings::MonitorRefreshHz(),
             fg_slot_period_ns, BbFrameRate::PresentPacingEnabled(), loading_burst);
         if (pacing.mode != PresentPacing::Mode::Off && pacing.period_ns > 0ull) {
             active_period_ns = pacing.period_ns;
             pres_paced = true;
-            const u64 ws_t0 = BbFrameRate::NowMonotonicNs();
-            if (wait_gpu_done) {
+        }
+        if (!post_blit_pace) {
+            if (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) {
+                // Under VSync FIFO with Frame Generation, wait for the GPU pair to finish before
+                // presenting the interpolated frame so the half-frame sleep starts at true completion.
+                if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
+                    draw_scheduler.WaitSubmitted(frame->ready_tick);
+                }
+                WaitRendered(frame);
+            }
+            if (pres_paced && wait_gpu_done) {
+                const u64 ws_t0 = BbFrameRate::NowMonotonicNs();
                 if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
                     draw_scheduler.WaitSubmitted(frame->ready_tick);
                 }
@@ -1032,10 +1060,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             }
         }
     }
-    // Acquire the swapchain image BEFORE sleeping for the present grid: any transient WSI/DWM
-    // acquire wait is absorbed into the pacing budget instead of stacking on top of `pace_ns`
-    // (which otherwise produced `pace + acq = 2x` double-period spikes), and a failed acquire
-    // skips the frame cleanly without touching pacer state.
+    // Acquire the swapchain image BEFORE sleeping for the present grid (and in post-blit mode,
+    // immediately before recording & submitting the present blit so frame N's blit enters the
+    // graphics queue right behind frame N's draw work). A failed acquire skips cleanly without
+    // touching pacer state or resetting frame->present_done.
     const u64 acq_t0 = BbFrameRate::NowMonotonicNs();
     // Ensure the previous present_scheduler submit waiting on acquired[frame_index] has finished
     // before vkAcquireNextImageKHR re-signals it (VUID-vkAcquireNextImageKHR-semaphore-01779).
@@ -1066,8 +1094,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     if (acq_ns > 0) {
         BbStats::swapchain_acquire_wait_ns.fetch_add(acq_ns, std::memory_order_relaxed);
     }
-    if (pres_paced) {
-        const u64 ready_ns = acq_t1;
+    const auto run_pacer = [&](u64 ready_ns) {
         const u64 epoch = BbFrameRate::PacerEpoch();
         if (epoch != pres_seen_epoch) {
             pres_seen_epoch = epoch;
@@ -1093,6 +1120,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             paced_wake_ns = ready_ns;
         }
         pacer.NoteShown(paced_wake_ns);
+    };
+    if (!post_blit_pace && pres_paced) {
+        run_pacer(acq_t1);
     }
 
     const vk::Extent2D extent = swapchain.GetExtent();
@@ -1127,71 +1157,19 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     RecordPresent(cmdbuf, blank ? nullptr : frame, swapchain.Image(), extent, source);
     const u64 rec_t1 = BbFrameRate::NowMonotonicNs();
     const u64 rec_ns = rec_t1 > rec_t0 ? (rec_t1 - rec_t0) : 0ull;
-    if (pres_paced && rec_ns > 1'500'000ull) {
+    if (!post_blit_pace && pres_paced && rec_ns > 1'500'000ull) {
         pacer.NoteShown(rec_t1);
-    }
-
-    // Re-anchor pres_deadline_ns if sleep overslept or acquire/record stalled so the next frame
-    // never fires 0.2..0.4 ms later as an unpaced micro-frame.
-    if (pres_paced) {
-        static u64 prev_pres_draws = 0;
-        static double pres_draws_ema = 0.0;
-        static double pres_dt_ema_ns = 0.0;
-        const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
-        const u64 delta_draws = cur_draws >= prev_pres_draws ? (cur_draws - prev_pres_draws) : 0ull;
-        prev_pres_draws = cur_draws;
-        pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
-
-        if (prev_rec_end_ns != 0 && rec_t1 > prev_rec_end_ns && pres_draws_ema >= 80.0) {
-            const u64 dt_ns = rec_t1 - prev_rec_end_ns;
-            if (pres_dt_ema_ns <= 0.0) {
-                pres_dt_ema_ns = double(std::clamp<u64>(dt_ns, active_period_ns, 50'000'000ull));
-            }
-            const u64 base_period_ns =
-                std::max<u64>(active_period_ns, static_cast<u64>(pres_dt_ema_ns));
-            const u64 hi_thresh_ns = std::max<u64>(9'500'000ull, (base_period_ns * 16ull) / 10ull);
-            const u64 lo_thresh_ns = (active_period_ns * 6ull) / 10ull;
-            if (dt_ns < 2'000'000'000ull && (dt_ns >= hi_thresh_ns || dt_ns <= lo_thresh_ns)) [[unlikely]] {
-                const u64 wait_q_ns =
-                    (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
-                        ? (enter_ns - prev_pres_end_ns)
-                        : 0ull;
-                const u64 nvml_ns = BbStats::last_nvml_poll_ns.load(std::memory_order_relaxed);
-                const u64 nvml_dur_ns = BbStats::last_nvml_poll_dur_ns.load(std::memory_order_relaxed);
-                const long long nvml_age_ms =
-                    (nvml_ns != 0 && rec_t1 >= nvml_ns)
-                        ? static_cast<long long>((rec_t1 - nvml_ns) / 1'000'000ull)
-                        : -1ll;
-                const u64 main_dt_ns = BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed);
-                const u64 gnm_dt_ns = BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed);
-                const u64 sb_dt_ns = BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed);
-                BbStats::LogHitch(
-                    "[BB-HITCH][PRESENT] frame=%u dt=%.2f ms (prev_flush=%.2f prev_pres=%.2f "
-                    "wait_q=%.2f | w_sub=%.2f w_ren=%.2f pace=%.2f [over=+%.2f] acq=%.2f "
-                    "rec=%.2f | q=%u cush=%.2f | pipe[main=%.2f gnm=%.2f sb=%.2f] "
-                    "nvml=%lldms[%.2fms])\n",
-                    BbStats::frame_number.load(std::memory_order_relaxed), double(dt_ns) / 1e6,
-                    double(prev_flush_ns) / 1e6, double(prev_pres_call_ns) / 1e6,
-                    double(wait_q_ns) / 1e6, double(wsub_ns) / 1e6, double(wren_ns) / 1e6,
-                    double(pace_ns) / 1e6, double(pace_over_ns) / 1e6, double(acq_ns) / 1e6,
-                    double(rec_ns) / 1e6, queued_before, double(cushion_before_ns) / 1e6,
-                    double(main_dt_ns) / 1e6, double(gnm_dt_ns) / 1e6, double(sb_dt_ns) / 1e6,
-                    nvml_age_ms, double(nvml_dur_ns) / 1e6);
-            }
-            if (dt_ns < 200'000'000ull) {
-                const double clamped_dt =
-                    double(std::clamp<u64>(dt_ns, active_period_ns, 50'000'000ull));
-                pres_dt_ema_ns = pres_dt_ema_ns * 0.94 + clamped_dt * 0.06;
-            }
-        }
-        prev_rec_end_ns = rec_t1;
     }
 
     // The frame's submission goes out from a recording thread (BB_ASYNC_SUBMIT); the present
     // one, waiting for it on the same queue, must not get there first.
-    const u64 fl_t0 = BbFrameRate::NowMonotonicNs();
+    const u64 ws_post_t0 = BbFrameRate::NowMonotonicNs();
     if (!blank && frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
         draw_scheduler.WaitSubmitted(frame->ready_tick);
+    }
+    const u64 fl_t0 = BbFrameRate::NowMonotonicNs();
+    if (post_blit_pace) {
+        wsub_ns = fl_t0 > ws_post_t0 ? (fl_t0 - ws_post_t0) : 0ull;
     }
     const u64 pres_tick = present_scheduler.CurrentTick();
     SubmitInfo info{};
@@ -1207,10 +1185,31 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     present_scheduler.Flush(info);
     swapchain.NotePresentSubmitted(pres_tick);
     const u64 fl_t1 = BbFrameRate::NowMonotonicNs();
-    prev_flush_ns = fl_t1 > fl_t0 ? (fl_t1 - fl_t0) : 0ull;
+    const u64 flush_ns = fl_t1 > fl_t0 ? (fl_t1 - fl_t0) : 0ull;
+
+    if (post_blit_pace) {
+        // Wait for frame N's render + present blit to finish on GPU BEFORE sleeping in PresentPacer
+        // and calling vkQueuePresentKHR. Uses present_scheduler's private timeline semaphore directly
+        // (zero draw_scheduler SemSurf contention and zero pollution of CPU2 tick_wait_ns).
+        const bool need_blit_wait =
+            !blank && (pres_paced || (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) ||
+                       uncapped_gpu_wait);
+        u64 ready_done_ns = fl_t1;
+        if (need_blit_wait) {
+            present_scheduler.GetWorkSemaphore()->Wait(pres_tick);
+            ready_done_ns = BbFrameRate::NowMonotonicNs();
+            wren_ns = ready_done_ns > fl_t1 ? (ready_done_ns - fl_t1) : 0ull;
+        }
+        if (pres_paced) {
+            run_pacer(ready_done_ns);
+        }
+    }
+
     const u64 ll_present_id = (!blank && last) ? frame->present_id : 0ull;
+    u64 pres_t1 = fl_t1;
+    u64 pres_ns = 0;
     {
-        const u64 pres_t0 = fl_t1;
+        const u64 pres_t0 = BbFrameRate::NowMonotonicNs();
         std::scoped_lock lock{Scheduler::submit_mutex};
         if (ll_present_id != 0) {
             LowLatency::MarkPresentStart(ll_present_id);
@@ -1219,18 +1218,87 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         if (ll_present_id != 0) {
             LowLatency::MarkPresentEnd(ll_present_id);
         }
-        const u64 pres_t1 = BbFrameRate::NowMonotonicNs();
-        const u64 pres_ns = pres_t1 > pres_t0 ? (pres_t1 - pres_t0) : 0ull;
-        prev_pres_call_ns = pres_ns;
-        prev_pres_end_ns = pres_t1;
+        pres_t1 = BbFrameRate::NowMonotonicNs();
+        pres_ns = pres_t1 > pres_t0 ? (pres_t1 - pres_t0) : 0ull;
         if (pres_ns > 0) {
             BbStats::swapchain_present_wait_ns.fetch_add(pres_ns, std::memory_order_relaxed);
         }
         if (!ok) {
+            prev_flush_ns = flush_ns;
+            prev_pres_call_ns = pres_ns;
+            prev_pres_end_ns = pres_t1;
             swapchain.Recreate(width, height);
             return false;
         }
     }
+    if (post_blit_pace && pres_paced && pres_ns > 1'500'000ull) {
+        // Re-anchor if vkQueuePresentKHR itself blocked (e.g. FIFO VBlank stall) so the next
+        // paced slot does not fire early.
+        pacer.NoteShown(pres_t1);
+    }
+    BbOverlay::NotePresent(pres_t1);
+
+    if (pres_paced) {
+        static u64 prev_pres_draws = 0;
+        static double pres_draws_ema = 0.0;
+        static double pres_dt_ema_ns = 0.0;
+        const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
+        const u64 delta_draws = cur_draws >= prev_pres_draws ? (cur_draws - prev_pres_draws) : 0ull;
+        prev_pres_draws = cur_draws;
+        pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
+
+        const u64 anchor_now_ns = post_blit_pace ? pres_t1 : rec_t1;
+        const u64 anchor_prev_ns = post_blit_pace ? prev_pres_end_ns : prev_rec_end_ns;
+        if (anchor_prev_ns != 0 && anchor_now_ns > anchor_prev_ns && pres_draws_ema >= 80.0) {
+            const u64 dt_ns = anchor_now_ns - anchor_prev_ns;
+            if (pres_dt_ema_ns <= 0.0) {
+                pres_dt_ema_ns = double(std::clamp<u64>(dt_ns, active_period_ns, 50'000'000ull));
+            }
+            const u64 base_period_ns =
+                std::max<u64>(active_period_ns, static_cast<u64>(pres_dt_ema_ns));
+            const u64 hi_thresh_ns = std::max<u64>(9'500'000ull, (base_period_ns * 16ull) / 10ull);
+            const u64 lo_thresh_ns = (active_period_ns * 6ull) / 10ull;
+            if (dt_ns < 2'000'000'000ull && (dt_ns >= hi_thresh_ns || dt_ns <= lo_thresh_ns)) [[unlikely]] {
+                const u64 wait_q_ns =
+                    (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
+                        ? (enter_ns - prev_pres_end_ns)
+                        : 0ull;
+                const u64 nvml_ns = BbStats::last_nvml_poll_ns.load(std::memory_order_relaxed);
+                const u64 nvml_dur_ns = BbStats::last_nvml_poll_dur_ns.load(std::memory_order_relaxed);
+                const long long nvml_age_ms =
+                    (nvml_ns != 0 && anchor_now_ns >= nvml_ns)
+                        ? static_cast<long long>((anchor_now_ns - nvml_ns) / 1'000'000ull)
+                        : -1ll;
+                const u64 main_dt_ns = BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed);
+                const u64 gnm_dt_ns = BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed);
+                const u64 sb_dt_ns = BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed);
+                const u64 log_flush_ns = post_blit_pace ? flush_ns : prev_flush_ns;
+                const u64 log_pres_ns = post_blit_pace ? pres_ns : prev_pres_call_ns;
+                BbStats::LogHitch(
+                    "[BB-HITCH][PRESENT] frame=%u dt=%.2f ms (%s=%.2f %s=%.2f "
+                    "wait_q=%.2f | w_sub=%.2f w_ren=%.2f pace=%.2f [over=+%.2f] acq=%.2f "
+                    "rec=%.2f | q=%u cush=%.2f | pipe[main=%.2f gnm=%.2f sb=%.2f] "
+                    "nvml=%lldms[%.2fms])\n",
+                    BbStats::frame_number.load(std::memory_order_relaxed), double(dt_ns) / 1e6,
+                    post_blit_pace ? "flush" : "prev_flush", double(log_flush_ns) / 1e6,
+                    post_blit_pace ? "pres" : "prev_pres", double(log_pres_ns) / 1e6,
+                    double(wait_q_ns) / 1e6, double(wsub_ns) / 1e6, double(wren_ns) / 1e6,
+                    double(pace_ns) / 1e6, double(pace_over_ns) / 1e6, double(acq_ns) / 1e6,
+                    double(rec_ns) / 1e6, queued_before, double(cushion_before_ns) / 1e6,
+                    double(main_dt_ns) / 1e6, double(gnm_dt_ns) / 1e6, double(sb_dt_ns) / 1e6,
+                    nvml_age_ms, double(nvml_dur_ns) / 1e6);
+            }
+            if (dt_ns < 200'000'000ull) {
+                const double clamped_dt =
+                    double(std::clamp<u64>(dt_ns, active_period_ns, 50'000'000ull));
+                pres_dt_ema_ns = pres_dt_ema_ns * 0.94 + clamped_dt * 0.06;
+            }
+        }
+        prev_rec_end_ns = rec_t1;
+    }
+    prev_flush_ns = flush_ns;
+    prev_pres_call_ns = pres_ns;
+    prev_pres_end_ns = pres_t1;
     if (ll_present_id != 0) {
         LowLatency::PollTimingsIfDue();
     }

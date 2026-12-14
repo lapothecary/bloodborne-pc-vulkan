@@ -270,8 +270,9 @@ bool ShaderCompilePillActiveNow() {
     return PollShaderCompilePill(now_ns, done, total, alpha);
 }
 
-// Present rate for the FPS counter.
-std::chrono::steady_clock::time_point last_present{};
+// Present rate for the FPS counter (recorded right after vkQueuePresentKHR via NotePresent).
+std::uint64_t last_present_ts_ns = 0;
+float last_present_ms = 0.0f;
 float frame_ms_avg = 0.0f;
 double present_ms_sum_accum = 0.0;
 double present_ms_sq_sum_accum = 0.0;
@@ -8846,28 +8847,24 @@ bool InputSuppressed() {
     return false;
 }
 
-void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, vk::Rect2D game) {
-    if (game.extent.width == 0 || game.extent.height == 0) {
-        game = vk::Rect2D{{0, 0}, extent};
-    }
-
-    // Present interval for the FPS readout (measured also while nothing is drawn).
-    const auto now = std::chrono::steady_clock::now();
-    const float ms = std::chrono::duration<float, std::milli>(now - last_present).count();
-    last_present = now;
-    if (ms > 0.0f && ms < 1000.0f) {
-        frame_ms_avg = frame_ms_avg == 0.0f ? ms : frame_ms_avg * 0.95f + ms * 0.05f;
-        present_ms_sum_accum += double(ms);
-        present_ms_sq_sum_accum += double(ms) * double(ms);
-        ++present_ms_count_accum;
-        if (log_frame_ms_cnt < log_frame_ms_buf.size()) {
-            log_frame_ms_buf[log_frame_ms_cnt++] = ms;
-        }
-        if (ms > log_max_frame_ms) {
-            log_max_frame_ms = ms;
+void NotePresent(u64 present_ns) {
+    if (last_present_ts_ns != 0 && present_ns > last_present_ts_ns) {
+        const float ms = float(double(present_ns - last_present_ts_ns) / 1e6);
+        last_present_ms = ms;
+        if (ms > 0.0f && ms < 1000.0f) {
+            frame_ms_avg = frame_ms_avg == 0.0f ? ms : frame_ms_avg * 0.95f + ms * 0.05f;
+            present_ms_sum_accum += double(ms);
+            present_ms_sq_sum_accum += double(ms) * double(ms);
+            ++present_ms_count_accum;
+            if (log_frame_ms_cnt < log_frame_ms_buf.size()) {
+                log_frame_ms_buf[log_frame_ms_cnt++] = ms;
+            }
+            if (ms > log_max_frame_ms) {
+                log_max_frame_ms = ms;
+            }
         }
     }
-    UpdateHudBreakdown(g_hud);
+    last_present_ts_ns = present_ns;
     // BB_FPS_PRINT=1: the present rate every 5 s on stdout, without the cost of BB_FRAME_STATS
     // (its timers are in the draw path): to measure as players run the game.
     static const bool fps_print = [] {
@@ -8875,16 +8872,28 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
         return env && env[0] == '1';
     }();
     if (fps_print) {
-        static auto window_start = now;
+        static u64 window_start_ns = present_ns;
         static std::uint64_t presents = 0;
         ++presents;
-        if (const double s = std::chrono::duration<double>(now - window_start).count(); s >= 5.0) {
-            std::printf("Present rate: %.1f FPS over %.1f s\n", presents / s, s);
-            std::fflush(stdout);
-            window_start = now;
-            presents = 0;
+        if (present_ns > window_start_ns) {
+            const double s = double(present_ns - window_start_ns) / 1e9;
+            if (s >= 5.0) {
+                std::printf("Present rate: %.1f FPS over %.1f s\n", double(presents) / s, s);
+                std::fflush(stdout);
+                window_start_ns = present_ns;
+                presents = 0;
+            }
         }
     }
+}
+
+void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, vk::Rect2D game) {
+    if (game.extent.width == 0 || game.extent.height == 0) {
+        game = vk::Rect2D{{0, 0}, extent};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const float ms = last_present_ms;
+    UpdateHudBreakdown(g_hud);
     if (std::getenv("BB_MENU_KEYS_FILE") && initialized) {
         std::scoped_lock lock{imgui_mutex};
         ScriptedKeys();

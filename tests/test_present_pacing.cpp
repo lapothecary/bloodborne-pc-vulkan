@@ -317,6 +317,108 @@ void TestLateStartLookupNeverStretchesInterval() {
     assert(worst_dt_ms <= (double(period_ns) / 1e6) + 0.01);
 }
 
+// Single shared graphics-queue model (matches Instance::GetGraphicsQueue() == GetPresentQueue()):
+// compares legacy pre-blit sleep (sleep 5..8 ms before submitting the 0.05 ms blit, allowing
+// frame N+1's 8..11 ms 3D render to enter the queue ahead of frame N's blit -> 15..25 ms
+// MsUntilDisplayed / missed VBlanks!) vs post-blit order (submit blit immediately -> wait
+// blit completion -> sleep -> vkQueuePresentKHR with 0 ms GPU work remaining).
+void TestPostBlitOrderPreventsQueueInversion() {
+    const std::uint64_t period_ns = 1'000'000'000ull / 90ull; // 11.111 ms @ 120 Hz FIFO
+    const double period_ms = double(period_ns) / 1e6;
+    const double blit_ms = 0.05;
+
+    auto run_sim = [&](bool post_blit) {
+        Pacer pacer;
+        double gpu_queue_tail_ms = 0.0;
+        double prev_present_ms = 0.0;
+        int trapped_blits = 0;
+        double max_post_present_gpu_ms = 0.0;
+
+        // Pre-compute CPU2 draw submission timestamps for all frames: CPU1+CPU2 finishes frame i
+        // at sim_start + 5.5 ms (typical 7.5 ms GPU, with periodic 13.5 ms GPU spikes that push
+        // p98 lead to ~19.2 ms, so normal frames sleep ~5-6 ms in PresentPacer -> waking AFTER
+        // frame i+1's draw submission at sim_start + 16.6 ms!).
+        std::vector<double> draw_submit_ms(220);
+        std::vector<double> draw_gpu_ms(220);
+        for (int i = 0; i < 220; ++i) {
+            draw_submit_ms[i] = 100.0 + double(i) * period_ms + 5.5;
+            draw_gpu_ms[i] = ((i % 25) == 10) ? 13.5 : (7.0 + double((i * 17) % 10) * 0.15);
+        }
+        int next_draw_idx = 0;
+        auto flush_draws_up_to = [&](double t_ms) {
+            while (next_draw_idx < 220 && draw_submit_ms[next_draw_idx] <= t_ms) {
+                const double start = std::max(gpu_queue_tail_ms, draw_submit_ms[next_draw_idx]);
+                gpu_queue_tail_ms = start + draw_gpu_ms[next_draw_idx];
+                ++next_draw_idx;
+            }
+        };
+
+        std::vector<double> frame_render_done_ms(220, 0.0);
+        // Track exact completion time of each draw submission independently.
+        {
+            double q = 0.0;
+            for (int i = 0; i < 220; ++i) {
+                q = std::max(q, draw_submit_ms[i]) + draw_gpu_ms[i];
+                frame_render_done_ms[i] = q;
+            }
+        }
+
+        for (int i = 0; i < 200; ++i) {
+            const std::uint64_t sim_start_ns = Ms(100.0 + double(i) * period_ms);
+            const double enter_ms = std::max(draw_submit_ms[i], prev_present_ms);
+
+            if (!post_blit) {
+                // Legacy: wait for frame i render -> sleep 5..8 ms -> submit blit -> Present.
+                const double render_done_ms = std::max(enter_ms, frame_render_done_ms[i]);
+                const std::uint64_t ready_ns = Ms(render_done_ms);
+                const std::uint64_t show_ns =
+                    pacer.ComputeTarget(sim_start_ns, ready_ns, Mode::FullCap, period_ns, 0);
+                const double wake_ms = double(std::max(show_ns, ready_ns)) / 1e6;
+                pacer.NoteShown(Ms(wake_ms));
+
+                // Any frame N+1 draws submitted during render wait or pacer sleep entered queue ahead!
+                flush_draws_up_to(wake_ms);
+                const double blit_done_ms = std::max(gpu_queue_tail_ms, wake_ms) + blit_ms;
+                gpu_queue_tail_ms = blit_done_ms;
+                const double post_present_gpu_ms = std::max(0.0, blit_done_ms - wake_ms);
+                if (i >= 60) {
+                    max_post_present_gpu_ms = std::max(max_post_present_gpu_ms, post_present_gpu_ms);
+                    if (post_present_gpu_ms > 2.0) {
+                        ++trapped_blits;
+                    }
+                }
+                prev_present_ms = wake_ms;
+            } else {
+                // Post-blit: submit blit immediately (+0.15 ms after enter) -> wait blit done ->
+                // sleep -> Present with 0 ms GPU work remaining!
+                const double submit_blit_ms = enter_ms + 0.15;
+                flush_draws_up_to(submit_blit_ms);
+                const double blit_done_ms = std::max(gpu_queue_tail_ms, submit_blit_ms) + blit_ms;
+                gpu_queue_tail_ms = blit_done_ms;
+                const std::uint64_t ready_ns = Ms(blit_done_ms);
+                const std::uint64_t show_ns =
+                    pacer.ComputeTarget(sim_start_ns, ready_ns, Mode::FullCap, period_ns, 0);
+                const double wake_ms = double(std::max(show_ns, ready_ns)) / 1e6;
+                pacer.NoteShown(Ms(wake_ms));
+                const double post_present_gpu_ms = std::max(0.0, blit_done_ms - wake_ms);
+                if (i >= 60) {
+                    max_post_present_gpu_ms = std::max(max_post_present_gpu_ms, post_present_gpu_ms);
+                    if (post_present_gpu_ms > 2.0) {
+                        ++trapped_blits;
+                    }
+                }
+                prev_present_ms = wake_ms;
+            }
+        }
+        return std::pair{trapped_blits, max_post_present_gpu_ms};
+    };
+
+    const auto [legacy_trapped, legacy_max_ms] = run_sim(/*post_blit=*/false);
+    const auto [fixed_trapped, fixed_max_ms] = run_sim(/*post_blit=*/true);
+    assert(legacy_trapped > 50 && legacy_max_ms > 5.0);
+    assert(fixed_trapped == 0 && fixed_max_ms < 0.01);
+}
+
 } // namespace
 
 int main() {
@@ -327,6 +429,7 @@ int main() {
     TestBacklogDrainAndReset();
     TestAcquireBeforeSleepAbsorbsWsiWait();
     TestLateStartLookupNeverStretchesInterval();
-    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-safe/backlog): PASS\n");
+    TestPostBlitOrderPreventsQueueInversion();
+    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-safe/post-blit/backlog): PASS\n");
     return 0;
 }
