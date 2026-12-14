@@ -535,6 +535,7 @@ static void pack_matrix15(uint8_t out[5],int tx,int ty) {
     out[4]=(uint8_t)v;
 }
 int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out_buf,size_t *out_size);
+int runtime_generate_lamp_list_gfx(const uint8_t *src,size_t size,int rows,uint8_t **out_buf,size_t *out_size);
 /* Appends 6th & 7th row slots (`Item_5_0`, `Item_6_0`) to `Top.CommandList` in `title*.gfx`
  * so all 7 online Title Menu items (`Continue`, `Load Game`, `New Game`, `Multiplayer`,
  * `System`, `Switch to Offline`, `Exit Game`) render simultaneously without scrolling
@@ -649,6 +650,83 @@ static int has_suffix_nocase(const char *s,size_t n,const char *suf) {
     const size_t k=strlen(suf);
     return n>=k && !strcasecmp(s+n-k,suf);
 }
+/* Virtual dynamic-height Lamp CommandList layouts: `/menu/bblamplist<1..9>.gfx` synthesized
+ * in-memory from the real `/menu/commandlist.gfx` (zero files written to dvdroot_ps4). */
+static int lamp_list_virtual_rows(const char *guest) {
+    if (!guest) return 0;
+    const size_t n=strlen(guest);
+    /* Match suffix "/menu/bblamplistX.gfx" (21 bytes) case-insensitively. */
+    if (n<21) return 0;
+    const char *p=guest+n-21;
+    if (strncasecmp(p,"/menu/bblamplist",16)!=0) return 0;
+    if (p[16]<'1' || p[16]>'9') return 0;
+    if (strcasecmp(p+17,".gfx")!=0) return 0;
+    return p[16]-'0';
+}
+static int lamp_list_base_path(const char *guest,char *out,size_t size) {
+    const size_t n=strlen(guest);
+    if (n<21) return ENOENT;
+    char base_guest[1024];
+    const size_t prefix=n-15; /* keeps ".../menu/" */
+    if (prefix+16>=sizeof(base_guest)) return ENAMETOOLONG;
+    memcpy(base_guest,guest,prefix);
+    memcpy(base_guest+prefix,"commandlist.gfx",16);
+    const int e=translate(base_guest,out,size);
+    if (e) return e;
+    if (access(out,F_OK)!=0 && !fix_case(out)) return ENOENT;
+    return runtime_remote_fetch(out);
+}
+typedef struct { uint8_t *data; size_t size; } LampGfxCache;
+static LampGfxCache lamp_gfx_cache[10];
+static pthread_mutex_t lamp_gfx_lock=PTHREAD_MUTEX_INITIALIZER;
+static int get_lamp_list_gfx(const char *guest,int rows,const uint8_t **out_data,size_t *out_size) {
+    if (rows<1 || rows>9) return 0;
+    pthread_mutex_lock(&lamp_gfx_lock);
+    if (lamp_gfx_cache[rows].data) {
+        *out_data=lamp_gfx_cache[rows].data;
+        *out_size=lamp_gfx_cache[rows].size;
+        pthread_mutex_unlock(&lamp_gfx_lock);
+        return 1;
+    }
+    char host_path[1024];
+    if (lamp_list_base_path(guest,host_path,sizeof(host_path))!=0) {
+        pthread_mutex_unlock(&lamp_gfx_lock);
+        return 0;
+    }
+    int fd=open(host_path,O_RDONLY);
+    if (fd<0) { pthread_mutex_unlock(&lamp_gfx_lock); return 0; }
+    struct stat s;
+    if (fstat(fd,&s) || s.st_size<=0 || s.st_size>(4<<20)) {
+        close(fd); pthread_mutex_unlock(&lamp_gfx_lock); return 0;
+    }
+    uint8_t *src=malloc((size_t)s.st_size);
+    if (!src || pread(fd,src,(size_t)s.st_size,0)!=s.st_size) {
+        free(src); close(fd); pthread_mutex_unlock(&lamp_gfx_lock); return 0;
+    }
+    close(fd);
+    uint8_t *gen=NULL; size_t gen_sz=0;
+    const int ok=runtime_generate_lamp_list_gfx(src,(size_t)s.st_size,rows,&gen,&gen_sz);
+    free(src);
+    if (!ok || !gen || !gen_sz) {
+        free(gen); pthread_mutex_unlock(&lamp_gfx_lock); return 0;
+    }
+    lamp_gfx_cache[rows].data=gen;
+    lamp_gfx_cache[rows].size=gen_sz;
+    *out_data=gen;
+    *out_size=gen_sz;
+    pthread_mutex_unlock(&lamp_gfx_lock);
+    return 1;
+}
+static int open_lamp_list_memfd(const char *guest,int rows) {
+    const uint8_t *buf=NULL; size_t sz=0;
+    if (!get_lamp_list_gfx(guest,rows,&buf,&sz)) return -1;
+    int mfd=memfd_create("bblamplist.gfx",MFD_CLOEXEC);
+    if (mfd<0 || write(mfd,buf,sz)!=(ssize_t)sz || lseek(mfd,0,SEEK_SET)) {
+        if (mfd>=0) close(mfd);
+        return -1;
+    }
+    return mfd;
+}
 /* The host file for `guest`: a fixed copy (a memfd) for the option/title layouts, else `host`. */
 static int menu_layout_file(const char *guest,int host) {
     if (bb_env_off("BB_GAME_MENU")) return host;
@@ -713,7 +791,11 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     snprintf(current,sizeof(current),"%s",path);
     if (save_path(guest)) current_copy(current,sizeof(current),0);
     int host;
-    if (save_path(guest) && (flags&3)) {
+    const int lamp_rows=(!(flags&3) && game_path(guest)) ? lamp_list_virtual_rows(guest) : 0;
+    if (lamp_rows>0) {
+        host=open_lamp_list_memfd(guest,lamp_rows);
+        if (host<0) errno=ENOENT;
+    } else if (save_path(guest) && (flags&3)) {
         host=open_for_commit(path,current,flags,mode,&commit,&temp);
         if (host<0) { errno=-host; host=-1; }
     } else {
@@ -725,7 +807,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
             snprintf(path,sizeof(path),"%s",current); // the directory listing below uses it
         }
     }
-    if (host>=0 && !(flags&3) && game_path(guest)) host=menu_layout_file(guest,host);
+    if (host>=0 && !lamp_rows && !(flags&3) && game_path(guest)) host=menu_layout_file(guest,host);
     if (host>=0 && save_path(guest)) note_save_slot(path);
     if (save_trace() && save_path(guest))
         printf("Save trace: open(%s, flags 0x%x) -> host %d%s%s\n",guest,flags,host,temp ? ", copy " : "",temp ? temp : "");
@@ -900,10 +982,19 @@ static int64_t do_fstat(int fd,GuestStat *out) {
 }
 static int64_t do_stat(const char *guest,GuestStat *out) {
     char path[1024]; struct stat s;
+    if (!out) return -EFAULT;
+    const int lamp_rows=game_path(guest) ? lamp_list_virtual_rows(guest) : 0;
+    if (lamp_rows>0) {
+        const uint8_t *buf=NULL; size_t sz=0;
+        if (lamp_list_base_path(guest,path,sizeof(path))!=0 || stat(path,&s)!=0 ||
+            !get_lamp_list_gfx(guest,lamp_rows,&buf,&sz)) return -ENOENT;
+        convert_stat(&s,out);
+        out->size=(int64_t)sz;
+        return 0;
+    }
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
     if (save_path(guest)) current_copy(path,sizeof(path),0);
-    if (!out) return -EFAULT;
     int r=stat(path,&s) ? -errno : 0;
     if (r==-ENOENT && !save_path(guest) && fix_case(path)) r=stat(path,&s) ? -errno : 0;
     if (save_trace() && save_path(guest)) printf("Save trace: stat(%s) -> %d, %lld bytes\n",guest,r,r ? -1LL : (long long)s.st_size);
@@ -987,6 +1078,9 @@ static int64_t do_fsync(int fd) {
 }
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
+    if (game_path(guest) && lamp_list_virtual_rows(guest)>0) {
+        return lamp_list_base_path(guest,path,sizeof(path))==0 ? 0 : -ENOENT;
+    }
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
     if (save_path(guest)) current_copy(path,sizeof(path),0);

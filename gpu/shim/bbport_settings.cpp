@@ -498,6 +498,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "loading_tips_timer") {
         v.loading_tips_timer = i != 0;
+    } else if (key == "lamp_bonfire_mode" || key == "rest_at_lamps") {
+        v.lamp_bonfire_mode = i != 0;
     } else if (key == "dlss_preset") {
         v.dlss_preset = (i == 0 || i == 5 || i == 6 || (i >= 10 && i <= 13)) ? i : 11;
     } else if (key == "upscaler_mip_bias" || key == "dlss_mip_offset" || key == "dlss_mip_bias") {
@@ -1285,6 +1287,7 @@ void Load() {
         {"BB_MOTION_BLUR_CAMERA", "motion_blur_camera"},
         {"BB_MOTION_BLUR_OBJECT", "motion_blur_object"}, {"BB_CAMERA_FOLLOW", "camera_follow_mode"},
         {"BB_CAMERA_FOV", "camera_fov"},                 {"BB_CAMERA_DISTANCE", "camera_distance"},
+        {"BB_LAMP_BONFIRE", "lamp_bonfire_mode"},
         {"BB_TEXTURE_QUALITY", "texture_quality"},       {"BB_SHADOW_QUALITY", "shadow_quality"},
         {"BB_LOW_LATENCY", "low_latency"},
         {"BB_UPSCALER_MIP_BIAS", "upscaler_mip_bias"},
@@ -1690,6 +1693,7 @@ void Save() {
     put("camera_distance",
         std::to_string(std::clamp(v.camera_distance.load(), Values::CameraDistanceMin, Values::CameraDistanceMax)));
     put("loading_tips_timer", flag(v.loading_tips_timer));
+    put("lamp_bonfire_mode", flag(v.lamp_bonfire_mode));
     put("dlss_preset", std::to_string(v.dlss_preset.load()));
     {
         const float mb = v.upscaler_mip_bias.load();

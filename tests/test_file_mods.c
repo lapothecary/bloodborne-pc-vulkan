@@ -15,6 +15,9 @@ const BbCoopApi *runtime_coop_api(void) { return NULL; }
 int runtime_patch_optionsetting_gfx(const uint8_t *src, size_t size, uint8_t **out_buf, size_t *out_size) {
     (void)src; (void)size; (void)out_buf; (void)out_size; return 0;
 }
+int runtime_generate_lamp_list_gfx(const uint8_t *src, size_t size, int rows, uint8_t **out_buf, size_t *out_size) {
+    (void)src; (void)size; (void)rows; (void)out_buf; (void)out_size; return 0;
+}
 uintptr_t runtime_lookup(const RuntimeExport *table,size_t n,const char *name) {
     for (size_t i=0;i<n;++i) if (!strcmp(table[i].name,name)) return (uintptr_t)table[i].function;
     return 0;

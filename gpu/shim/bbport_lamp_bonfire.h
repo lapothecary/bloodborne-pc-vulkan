@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Sealed Bloodborne v1.09 (CUSA03173) engine schema for the optional built-in
+// "Rest at Lamps (Bonfire Mode)" feature (OFF by default, zero game-file edits).
+//
+// Every VMA, struct offset, TalkESD command ID, Goods ID, FMG 30 text ID, and
+// 44-lamp Bonfire/EventFlag mapping below was extracted statically from
+// eboot.bin (file_offset = vma + 0x4000) and CUSA03173 dvdroot_ps4 archives
+// (common.emevd.dcx, m21/m24/m29 talkesdbnd/emevd, menu/item msgbnd).
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace BbLampBonfire {
+
+// ============================================================================
+// 1. Verified Bloodborne v1.09 (CUSA03173) eboot.bin VMAs & Offsets
+// ============================================================================
+namespace Vma {
+
+// Core singletons (pointer-to-singleton globals in .bss)
+inline constexpr std::uint64_t SprjEmkSystemPtr      = 0x0553B0C0; // SprjEmkSystem* (+0x00 active, +0x08 pending, +0x18 RestartRecord list, +0x48 EMEVD RB-tree)
+inline constexpr std::uint64_t EventFlagManPtr       = 0x0553B100; // CSFD4EventFlag* (passed as rdi to SetEventFlag)
+inline constexpr std::uint64_t GameDataManPtr        = 0x0553B130; // +0x08 -> PlayerGameData*, +0x70 -> RequestFullRecover
+inline constexpr std::uint64_t CurrentMapListPtr     = 0x0553B148; // +0x20 active idx, +0x10 list (+0x20 entries, stride 0xA0, +0x08 packed map)
+inline constexpr std::uint64_t WorldObjManPtr        = 0x0553B168; // +0x20 block_cnt, +0x28 blocks (stride 0x1F8; +0xC8 obj_cnt, +0xD0 objs stride 0x2E0)
+inline constexpr std::uint64_t WorldChrTaskManPtr    = 0x0553E870; // ChrTaskMan* written by WorldChrMan::Update (+0x240 = 5) during native bonfire reset
+inline constexpr std::uint64_t WorldChrManPtr        = 0x0553E878; // +0x60 -> LocalPlayer, +0x20 block_cnt, +0x28 blocks (stride 0x160; +0xB8 cnt, +0xC0 entries stride 0x38), +0xA6C bonfire_reset_state
+inline constexpr std::uint64_t WorldDecalManPtr      = 0x0553E928; // WorldDecalMan* (+0x10 block_cnt, +0x18 blocks array, stride 0x6E40)
+inline constexpr std::uint64_t EnemyInsVtable        = 0x0538EBC0; // EnemyIns vtable (+0xB0=0x18BD0F0, +0x160=[+0x3B8] AiIns, +0x168=[+0x3C8] NpcParamHolder, +0x1A8->0, +0x3E0=0x18E75A0)
+inline constexpr std::uint64_t GlobalStatePtr        = 0x05556678; // +0x08 warp req u8, +0x0C dest packed map, +0x10 dest bonfire_id
+inline constexpr std::uint64_t NowLoadingOpenFlag    = 0x0556286B; // u8: 1 while NowLoading screen open, 0 closed (from bbport_fast_load.h)
+inline constexpr std::uint64_t MenuManPtr            = 0x05562878; // SprjMenuMan* (+0x804 loading state: 0=off, 1=open, 2=shown, 3=closing)
+inline constexpr std::uint64_t MenuSystemPtr         = 0x05580E38; // Active Scaleform dialog host (+0xA88 dlg_ptr, +0xB18 dlg_id)
+inline constexpr std::uint64_t TalkListSsoStr0       = 0x0557F2C0; // Global SSO string 0 copied into TalkListEntry +0x20
+inline constexpr std::uint64_t TalkListSsoStr1       = 0x0557F330; // Global SSO string 1 copied into TalkListEntry +0x28
+inline constexpr std::uint64_t TalkListSsoStr2       = 0x0557F3A0; // Global SSO string 2 copied into TalkListEntry +0x30
+
+// Core engine functions (PS4 SysV ABI)
+inline constexpr std::uint64_t IsEventFlag           = 0x01399BF0; // u8(void* unused_or_mgr, s32 flag_id)
+inline constexpr std::uint64_t SetEventFlag          = 0x013CFCC0; // void(void* event_flag_man, s32 flag_id, u8 value)
+inline constexpr std::uint64_t GetEventFlagRange     = 0x013CFD80; // u32(void* event_flag_man, s32 base_flag, s32 bit_count)
+inline constexpr std::uint64_t FindObjByEntityId     = 0x013C99E0; // void*(s32 entity_id) -> ObjIns*
+inline constexpr std::uint64_t CreateOneShotSfx      = 0x01319E10; // void(void* unused, s32 eid, s32 dmy, s32 sfx_id) — EMEVD 2006[03]
+inline constexpr std::uint64_t SetObjectHitEnable    = 0x013CA580; // u8(s32 entity_id, s32 enable) — EMEVD 2005[3] Havok collision toggle
+inline constexpr std::uint64_t SetObjectModelEnable  = 0x013CABD0; // u8(s32 entity_id, s32 enable) — EMEVD 2005[3] model visibility toggle
+inline constexpr std::uint64_t WarpByReturnPoint     = 0x013CDF30; // void(s32 return_point_id) -> EMEVD 2003[49]: ReturnPointParam lookup -> GlobalState +0x0C/+0x1538/+0x153C -> TriggerStageWarp
+inline constexpr std::uint64_t TriggerStageWarp      = 0x013CDE30; // u8() -> triggers native map reload + storage refill + full heal
+inline constexpr std::uint64_t OpenGenericDialog     = 0x016BEBF0; // void(void* generic_dlg_data, s32 dialog_type) -> Scaleform YES/NO dialog (CMD 1:17)
+inline constexpr std::uint64_t RequestFullRecover    = 0x01337550; // void() -> sets *(GameDataMan + 0x70) = 1 (triggers PlayerIns::FullRecover 0x18FD460 on stage load)
+inline constexpr std::uint64_t PlayerFullRecover     = 0x018FD460; // void(void* local_player) -> full HP, Stamina, Regain, status & debuff cure (works live!)
+inline constexpr std::uint64_t ClearBloodBullets     = 0x014DBB70; // void() -> clears temporary Blood Bullets (0x40000385) before refill (0x19398D9)
+inline constexpr std::uint64_t StorageAutoRefill     = 0x014DACE0; // void() -> refills Blood Vials, Quicksilver Bullets & auto-replenish Goods from Storage Box (+0x5B0) (0x19398DE)
+inline constexpr std::uint64_t ForcePlayAnimation    = 0x013CBDD0; // void(s32 entity_id, s32 anim_id, s32 loop_flag, s32 wait_flag)
+inline constexpr std::uint64_t ForcePlayAnimLoop     = 0x013CBFD0; // void(s32 entity_id, s32 anim_id, s32 unk0, s32 loop_bit) — EMEVD 2003[18], bypasses forced-anim lock
+inline constexpr std::uint64_t ChrResetAnimation     = 0x013370F0; // void(void* unused, s32 entity_id) — sends L"Idle_wild" to ChrBehaviorModule
+inline constexpr std::uint64_t ObjRestoreObject      = 0x015A11C0; // void(void* obj_ins) — EMEVD 2005[2] RestoreObject: restores HP, clears broken flags, frees debris, rebuilds intact mesh/Havok
+inline constexpr std::uint64_t ChrInsSetDisable      = 0x018C6390; // void(void* chr_ins, u8 disable) — sets [chr+0x18]->[+0x20] bit 0, syncs Havok, clears blood/SFX
+inline constexpr std::uint64_t EnemyInsRespawn       = 0x018E7900; // u8(void* enemy_ins, const float pos[4], const float rot[4], u8 reset_anim) — EnemyIns::vtable[+0x4B8] fallback
+inline constexpr std::uint64_t RequestBonfireReset   = 0x01919900; // void(void* world_chr_man) — sets WorldChrMan +0xA6C = 1 (native 5-stage Dark Souls bonfire reset: MSB enemy recreate + SprjEmkSystem rest_behavior=1 restart + SprjEventFlagMan::OnRest)
+inline constexpr std::uint64_t ChrWetClearBlood      = 0x01A52CC0; // void(void* chr_wet_aspect_mod) — destroys all temporary blood/wetness overlay nodes on [chr+0x2A8]
+inline constexpr std::uint64_t WorldDecalBlockClear  = 0x01A833E0; // void(void* decal_block) — unlinks & clears all floor/wall blood decals in a 0x6E40-stride WorldDecalMan block
+inline constexpr std::uint64_t WorldDropManPtr       = 0x0553D6E0; // Global corpse/drop list manager dereferenced by ChrIns::Respawn (0x018CC080)
+inline constexpr std::uint64_t WorldChrBonfireOff    = 0x0A6C;     // s32 state inside WorldChrMan: 0=idle, 1=quiesce&recreate -> 3=EMEVD restart -> 4 -> 5=unfreeze -> 0
+
+// Inventory & Storage queries (verified from TalkESD F47 @ 0x203EA69)
+inline constexpr std::uint64_t EquipInvGetItemCount  = 0x014D9310; // s32(void* equip_inv_data, u32 category_bits, s32 item_id)
+inline constexpr std::uint64_t EquipRepoFindItemIdx  = 0x014D9E80; // s32(void* repo_inv_data, u32 category_bits, s32 item_id)
+inline constexpr std::uint64_t CategoryBitsTable     = 0x049250E0; // u32[4] = {0x0, 0x10000000, 0x20000000, 0x40000000}
+
+// TalkESD interpreter & native Scaleform menu dispatch (ZERO m21-only dependencies)
+inline constexpr std::uint64_t TalkEnvVtable         = 0x0535AAE0; // EzStateTalkEnv vtable
+inline constexpr std::uint64_t TalkEnvExecCommand    = 0x0203FFD0; // void(EzStateTalkEnv* rdi, EzStateEvent* rsi) — Bank-1 switch (0..87)
+inline constexpr std::uint64_t TalkEnvCmdJumpTable   = 0x020442E0; // int32[88] relative jump table
+inline constexpr std::uint64_t TalkEnvEvalFunc       = 0x0203AD60; // void(EzStateTalkEnv* rdi, EzStateVal* out, EzStateCall* call) — F0..F62
+inline constexpr std::uint64_t TalkEnvFuncJumpTable  = 0x0203F3B4; // int32[63] relative jump table
+
+// Native Scaleform menu factory helpers invoked inside TalkEnvExecCommand
+inline constexpr std::uint64_t GetActiveMenuMask     = 0x0176B7E0; // u32() — non-zero bitmask when modal/talk menus are active
+inline constexpr std::uint64_t IsMenuSystemReady     = 0x0176BFE0; // u8() — true when MenuSystemPtr (+0xA88/+0xB18) is valid
+inline constexpr std::uint64_t TalkListPushEntry     = 0x01775720; // u8(void* menu_man_plus_eb0, const TalkListEntry*)
+inline constexpr std::uint64_t LoadLocalizedString   = 0x01AE8CC0; // void(DlBasicString* out, s32 fmg_id, s32 text_id)
+inline constexpr std::uint64_t OpenModalMenuCommon   = 0x01C4A520; // MenuHandle*(MenuHandle* out, const GuestStdFunction* fn1, const GuestStdFunction* fn2)
+inline constexpr std::uint64_t OpenTalkListMenu      = 0x01C4A6D0; // MenuHandle*(MenuHandle* out) — opens default 5-slot commandlist.gfx (CMD 1:10)
+inline constexpr std::uint64_t OpenTalkListMenuSized = 0x01C4A7B0; // MenuHandle*(MenuHandle* out) — auto-picks TalkChoice1/2/3 (1..3 items) or commandlist.gfx (4+ items)
+inline constexpr std::uint64_t OpenWarpMenuInternal  = 0x01C4A8E0; // MenuHandle*(MenuHandle* out, void* menu_man_eb0, const DlBasicString* title, const char16_t* tag)
+inline constexpr std::uint64_t ClearTalkListNotify   = 0x0207B720; // Called after clearing [MenuMan + 0xEB8] TalkListData (CMD 1:20)
+inline constexpr std::uint64_t WarpMenuTagUtf16      = 0x049B486C; // L"WarpMenu" (UTF-16LE literal in .rodata)
+inline constexpr std::uint64_t DlBasicStringEmptyPtr = 0x049D85F0; // Empty DLBasicString header ptr used by OpenTalkListMenu (0x1C4A6F0)
+inline constexpr std::uint64_t DlDefaultAllocatorPtr = 0x05540670; // Global DLAllocator* singleton used by OpenTalkListMenu (0x1C4A6FB)
+
+// Verified std::function functor vtables & factory VMAs for OpenModalMenuCommon (0x01C4A520)
+// (extracted directly from TalkEnvExecCommand CMD 1:23/30/31/48/74/75/87 in eboot.bin v1.09).
+inline constexpr std::uint64_t ModalFnPtrCreateVtbl  = 0x053495C0; // Invokes fn_ptr(out_shared_ptr, MenuSystem+0x48)
+inline constexpr std::uint64_t ModalFnPtrFallbackVtbl = 0x0533AED0; // Invokes fallback_fn_ptr() if MenuSystem not ready
+inline constexpr std::uint64_t ModalGemCreateVtbl    = 0x053494D0; // Payload u32: 0=BloodGem (gemequip), 1=MemoryAltar (bodygemequip)
+inline constexpr std::uint64_t ModalGemFallbackVtbl  = 0x05349480; // Payload u32: 0=BloodGem, 1=MemoryAltar
+
+inline constexpr std::uint64_t FactoryLevelUp        = 0x01BB7F60; // CMD 1:31 levelup.gfx (Doll)
+inline constexpr std::uint64_t FallbackLevelUp       = 0x01698550;
+inline constexpr std::uint64_t FactoryFortifyWeapon  = 0x01BB9780; // CMD 1:23 weaponreinforce.gfx
+inline constexpr std::uint64_t FallbackFortifyWeapon = 0x0173C340;
+inline constexpr std::uint64_t FactoryRepairWeapons  = 0x01BB9D00; // CMD 1:48 weaponrepair.gfx
+inline constexpr std::uint64_t FallbackRepairWeapons = 0x01732B10;
+inline constexpr std::uint64_t FactoryArcaneHaze     = 0x01BBA090; // CMD 1:87 hazeextract.gfx (no fallback functor)
+inline constexpr std::uint64_t FactoryStorage        = 0x01BBA4F0; // CMD 1:30 depository.gfx
+inline constexpr std::uint64_t FallbackStorage       = 0x0171F510;
+
+// Verified struct field offsets
+inline constexpr std::uint64_t GlobalStateLoadingOff = 0x08;       // u8 != 0 while loading screen active
+inline constexpr std::uint64_t GlobalStateDestMapOff = 0x0C;       // u32 packed map ((area<<24)|(block<<16))
+inline constexpr std::uint64_t GlobalStateModeOff    = 0x1538;     // u32 ReturnPointParam mode (1 or 2)
+inline constexpr std::uint64_t GlobalStateSpawnOff   = 0x153C;     // u64 (arrival_anim_id<<32) | spawn_entity_id
+
+inline constexpr std::uint64_t GenericDlgTextIdOff   = 0x00;       // s32 FMG 30 text ID inside *(MenuMan + 0xD08)
+inline constexpr std::uint64_t GenericDlgOpenFlagOff = 0x10;       // u8 pending/open flag
+inline constexpr std::uint64_t GenericDlgResultOff   = 0x18;       // s32 button result (1=YES, 2=NO; read by F22 @ 0x203BB2A)
+
+inline constexpr std::uint64_t PgdPtrOff             = 0x08;       // GameDataMan +0x08 -> PlayerGameData*
+inline constexpr std::uint64_t PgdInsightOff         = 0x84;       // s32 current Insight
+inline constexpr std::uint64_t PgdEchoesOff          = 0x94;       // s32 current Blood Echoes
+inline constexpr std::uint64_t PgdEquipGameDataOff   = 0x1D0;      // EquipGameData embedded block
+inline constexpr std::uint64_t PgdInventoryDataOff   = 0x328;      // EquipInventoryData embedded block (arg0 of 0x14D9310)
+inline constexpr std::uint64_t PgdRepositoryPtrOff   = 0x5B0;      // Storage Box EquipInventoryData* (arg0 of 0x14D9E80)
+
+inline constexpr std::uint64_t MenuManWarpResultOff  = 0x228;      // s32 (1 == confirmed warp; from 0x13333E0)
+inline constexpr std::uint64_t MenuManLoadingStateOff = 0x804;     // u32 (0=off, 1=opening, 2=shown, 3=closing; from bbport_fast_load.h)
+inline constexpr std::uint64_t MenuManTalkListOff    = 0xEB0;      // TalkList holder passed to TalkListPushEntry & OpenWarpMenuInternal
+inline constexpr std::uint64_t MenuManTalkListPtrOff = 0xEB8;      // TalkListData* vector container (cleared by CMD 1:20)
+inline constexpr std::uint64_t MenuManTalkResultOff  = 0xEC0;      // s32 selected TalkList slot (-1/0 = cancelled; from F23 @ 0x203BB5D)
+inline constexpr std::uint64_t MenuManTalkEntityOff  = 0xEC8;      // s32 active TalkEntity ID (-1 default)
+inline constexpr std::uint64_t MenuManBossGaugeOff   = 0x165C;     // s32 active boss ChrIns handle (3 slots, stride 0x14; from SetBossGauge 0x1336C80)
+inline constexpr std::uint64_t MenuSysActiveDlgOff   = 0xA88;      // u64 active dialog ptr matched against MenuHandle::dlg_ptr
+inline constexpr std::uint64_t MenuSysActiveIdOff    = 0xB18;      // u64 active dialog instance id matched against MenuHandle::dlg_id
+
+inline constexpr std::uint32_t ActiveMenuBlockMask   = 0xEFFFFB33u; // Tested by CMD 1:10 & CMD 1:41 before opening TalkList/WarpMenu
+inline constexpr std::uint32_t AnyTalkMenuOpenMask   = 0x7FFFF77Fu; // Tested by F59 (0x203F1E6)
+inline constexpr std::int32_t  WarpTitleFmgId        = 0xC9;        // 201 (SP_OneLineHelp)
+inline constexpr std::int32_t  WarpTitleTextId       = 0x3AD68;     // "Select location to awaken in."
+inline constexpr std::int32_t  MoonPhaseFlagBase     = 0x2648;      // 3-bit range queried by AddTalkListData for lamp thumbnail phase
+
+inline constexpr std::uint32_t PackedMapHuntersDream = 0x15000000u; // m21_00_00_00
+inline constexpr std::uint32_t PackedMapChaliceArea  = 0x1D000000u; // m29_xx_xx_xx (area == 29)
+inline constexpr std::uint32_t CategoryGoodsBits     = 0x40000000u; // CategoryBitsTable[3] = Goods
+inline constexpr std::int32_t  LocalPlayerEntityId   = 10000;       // 0x2710
+
+} // namespace Vma
+
+// ============================================================================
+// 2. Verified TalkESD Bank-1 Command IDs & Condition Function IDs
+// ============================================================================
+namespace TalkCmd {
+inline constexpr std::int32_t ShowTalkList          = 10; // commandlist.gfx (0x204047F)
+inline constexpr std::int32_t SetEventFlag          = 11; // SetEventFlag(flag, val) (0x20405A0 -> 0x13CFCC0)
+inline constexpr std::int32_t OpenGenericDialog     = 17; // Info / confirm / missing-tool dialog (0x2040724)
+inline constexpr std::int32_t CloseGenericDialog    = 18; // Force-close generic dialog
+inline constexpr std::int32_t AddTalkListData       = 19; // AddTalkListData(slot, fmg30_id, req_flag) (0x204077E)
+inline constexpr std::int32_t ClearTalkListData     = 20; // ClearTalkListData() (0x2040812)
+inline constexpr std::int32_t OpenWeaponUpgrade     = 23; // weaponupgrade.gfx Fortify (0x2040905)
+inline constexpr std::int32_t OpenRepository        = 30; // depository.gfx Storage (0x2040A76)
+inline constexpr std::int32_t OpenLevelUp           = 31; // levelup.gfx Channel Blood Echoes (0x2040B4E)
+inline constexpr std::int32_t OpenWarpMenu          = 41; // warpmenu.gfx Travel (0x2040E12)
+inline constexpr std::int32_t OpenRepair            = 48; // weaponupgrade.gfx Repair (0x2041105)
+inline constexpr std::int32_t OpenGemEquip          = 74; // gemequip.gfx Blood Gem Fortification (0x20418F1)
+inline constexpr std::int32_t OpenBodyGemEquip      = 75; // bodygemequip.gfx Memory Altar Caryll Runes (0x20419F7)
+inline constexpr std::int32_t OpenArcaneHaze        = 87; // Arcane Haze Extraction (0x2042121)
+} // namespace TalkCmd
+
+namespace TalkFunc {
+inline constexpr std::int32_t GetEventFlag          = 15; // 0x203B810 -> IsEventFlag(0x1399BF0)
+inline constexpr std::int32_t GetTalkListResult     = 23; // 0x203BB4B -> *(MenuMan + 0xEC0)
+inline constexpr std::int32_t IsGoodsOwned          = 47; // 0x203C354 -> EquipInvGetItemCount(0x14D9310)
+inline constexpr std::int32_t IsMenuOpen            = 59; // 0x203C75D
+} // namespace TalkFunc
+
+// ============================================================================
+// 3. Verified Goods IDs, Progression Flags & Player Animations (c0000)
+// ============================================================================
+namespace GoodsId {
+inline constexpr std::int32_t GestureSitDown        = 821;  // "Sit Down" gesture (EquipParamGoods)
+inline constexpr std::int32_t QuicksilverBullet     = 900;  // 0x40000384
+inline constexpr std::int32_t BloodVial             = 1000; // 0x400003E8
+inline constexpr std::int32_t BoldHuntersMark       = 1400;
+inline constexpr std::int32_t WorkshopHazeExtractor = 4102; // Unlocks Arcane Haze Extraction
+inline constexpr std::int32_t BloodGemWorkshopTool  = 4103; // Unlocks Blood Gem Fortification
+inline constexpr std::int32_t RuneWorkshopTool      = 4104; // Unlocks Memory Altar (Caryll Runes)
+} // namespace GoodsId
+
+namespace ProgFlag {
+// Verified from m21_00_00_00.emevd.dcx EV 12100110:
+// Set permanently once the Hunter has ever reached >= 1 Insight and awakened the Plain Doll.
+// Exact progression gate for Level Up:
+//   (current_insight >= 1) || IsEventFlag(DollAwakenedGlobal) || IsEventFlag(DollAwakenedDream)
+inline constexpr std::int32_t FirstDreamVisit       = 9401;     // If ON, EV 7200 warps to 2102962
+inline constexpr std::int32_t DollAwakenedGlobal    = 9404;     // Set when Insight >= 1 in m21 EV 12100110
+inline constexpr std::int32_t DollAwakenedDream     = 12100105; // Mirror flag set alongside 9404
+
+// Mirrored workshop tool flags in m21 (canonical check is GoodsId via EquipInvGetItemCount):
+inline constexpr std::int32_t BloodGemToolSeen      = 72100200;
+inline constexpr std::int32_t HazeExtractorSeen     = 72100201;
+inline constexpr std::int32_t RuneToolSeen          = 72100202;
+} // namespace ProgFlag
+
+namespace AnimId {
+// Verified from common.emevd.dcx EV 7100 / EV 7200 and m21_00_00_00.emevd.dcx EV 12100112:
+inline constexpr std::int32_t LightLampFirst        = 101170; // 0x18B32 (EV 7100: original unlit lamp awakening)
+inline constexpr std::int32_t ReturnToDreamKneel    = 101160; // EV 7200: kneeling/touching lit lamp + silver mist dissolve
+inline constexpr std::int32_t WarpKneelDissolve     = 101160; // Alias for EV 7200 warp departure animation
+inline constexpr std::int32_t RestKneelLoopStart    = 101270; // EV 12100112: Hunter raises glowing hand (1.833s)
+inline constexpr std::int32_t RestKneelLoopHold     = 101271; // c0000.hks Event101271: Calm settled holding-hand loop (2.167s)
+inline constexpr std::int32_t RestKneelStandUp      = 101272; // EV 12100112: Smooth lower-hand / stand-up (1.333s)
+inline constexpr std::int32_t RestKneelAltStart     = 101280; // EV 12100112: Alternate kneel pose
+inline constexpr std::int32_t RestKneelAltStandUp   = 101282; // EV 12100112: Smooth stand-up from 101280
+} // namespace AnimId
+
+namespace SfxId {
+inline constexpr std::int32_t LampWarpWisps         = 100320; // Vanilla EV 7200 rising silver light wisps (dmy=100)
+inline constexpr std::int32_t LampWarpDummyPoly     = 100;
+} // namespace SfxId
+
+// ============================================================================
+// 4. Verified Localized Native FMG 30 IDs (menu.msgbnd.dcx — All 15 Languages)
+// ============================================================================
+namespace Fmg30 {
+inline constexpr std::int32_t LightLamp             = 70011000; // "Light lamp"
+inline constexpr std::int32_t ReturnToHuntersDream  = 70011001; // "Return to the Hunter's Dream"
+inline constexpr std::int32_t ReturnToDreamConfirm  = 10010713; // "Return to the Hunter's Dream?"
+inline constexpr std::int32_t HuntersDream          = 70002100; // "Hunter's Dream"
+inline constexpr std::int32_t ChannelBloodEchoes    = 15000100; // "Channel Blood Echoes"
+inline constexpr std::int32_t Workshop              = 70000001; // "Workshop"
+inline constexpr std::int32_t FortifyWeapon         = 15000110; // "Fortify Weapon"
+inline constexpr std::int32_t BloodGemFortification = 15000111; // "Blood Gem Fortification"
+inline constexpr std::int32_t RepairWeapons         = 15000120; // "Repair Weapons"
+inline constexpr std::int32_t ArcaneHaze            = 10011050; // "Arcane Haze"
+inline constexpr std::int32_t MemoryAltar           = 70000008; // "Memory Altar"
+inline constexpr std::int32_t Storage               = 70000000; // "Storage"
+inline constexpr std::int32_t Leave                 = 15000005; // "Leave"
+inline constexpr std::int32_t MissingWorkshopTool   = 10011070; // "The workshop tool required for this task is missing."
+inline constexpr std::int32_t NoPlaceToAwaken       = 10011100; // "No place to awaken."
+inline constexpr std::int32_t AwakenPrompt          = 10011110; // "Awaken at a selected location in Yharnam."
+inline constexpr std::int32_t AwakeningHeadstone    = 70010110; // "Awakening Headstone" (compact localized Travel label)
+
+// Custom synthetic FMG 30 IDs intercepted in MsgLookup (0x00F6F340) for port-added lamp menu items.
+inline constexpr std::int32_t CustomBack            = 79990001; // "Back" / "Назад"
+
+// 5 Hunter's Dream Headstones (used as Travel sub-categories)
+inline constexpr std::array<std::int32_t, 5> HeadstoneNames = {
+    70010100, // 0: Yharnam Headstone
+    70010101, // 1: Frontier Headstone
+    70010102, // 2: Unseen Headstone
+    70010103, // 3: Nightmare Headstone
+    70010104, // 4: Hunter's Nightmare Headstone (Old Hunters DLC)
+};
+} // namespace Fmg30
+
+// ============================================================================
+// 5. Complete Verified 44-Lamp Table (Base Game + Old Hunters DLC)
+// ============================================================================
+// Every overworld lamp ESD obeys the exact mathematical invariants (verified 44/44 from m21 EV 12107000):
+//   unlock_flag      = 10007810 + map_id * 10000 + lamp_idx * 20
+//   trigger_flag     = 70000100 + map_id * 10000 + lamp_idx   (lit lamp interact -> EV 7200)
+//   first_light_flag = 70000200 + map_id * 10000 + lamp_idx   (unlit lamp interact -> EV 7100)
+//   bonfire_id       = map_id * 10000 + 2950 + lamp_idx       (warp spawn point ID for 2003[49] / WarpNextStage_Bonfire)
+struct LampEntry {
+    std::uint8_t  headstone;   // 0..4 (index into Fmg30::HeadstoneNames)
+    std::uint8_t  slot;        // TalkList slot within headstone
+    std::uint16_t map_id;      // 3-digit area*10 + block (e.g. 241 = m24_01)
+    std::uint8_t  lamp_idx;    // 0..3 lamp index within map_id
+    std::int32_t  fmg30_id;    // Localized lamp name in menu.msgbnd FMG 30
+    std::int32_t  unlock_flag; // Permanent EventFlag set when lamp is lit
+    std::int32_t  trig_flag;   // Trigger EventFlag set by lit-lamp ESD -> EV 7200
+    std::int32_t  bonfire_id;  // Native WarpNextStage_Bonfire spawn destination ID (XXY295Z)
+    std::int32_t  dream_dest;  // Corresponding Hunter's Dream arrival bonfire ID (2102950..2102953)
+};
+
+inline constexpr std::int32_t kDreamFirstVisitBonfireId = 2102962;
+inline constexpr std::int32_t kDreamDefaultBonfireId    = 2102950;
+
+inline constexpr std::array<LampEntry, 44> kLamps = {{
+    // Headstone 0: Yharnam Headstone (12 lamps)
+    {0,  1, 241, 0, 70002410, 12417810, 72410100, 2412950, 2102950}, // 1st Floor Sickroom
+    {0,  2, 241, 1, 70002411, 12417830, 72410101, 2412951, 2102950}, // Central Yharnam
+    {0,  3, 241, 2, 70002412, 12417850, 72410102, 2412952, 2102950}, // Great Bridge
+    {0,  4, 241, 3, 70002413, 12417870, 72410103, 2412953, 2102950}, // Tomb of Oedon
+    {0,  5, 240, 0, 70002400, 12407810, 72400100, 2402950, 2102950}, // Cathedral Ward
+    {0,  6, 240, 1, 70002401, 12407830, 72400101, 2402951, 2102950}, // Grand Cathedral
+    {0,  7, 242, 0, 70002420, 12427810, 72420100, 2422950, 2102950}, // Upper Cathedral Ward
+    {0,  8, 242, 2, 70002422, 12427850, 72420102, 2422952, 2102950}, // Lumenflower Gardens
+    {0,  9, 242, 1, 70002421, 12427830, 72420101, 2422951, 2102950}, // Altar of Despair
+    {0, 10, 230, 0, 70002300, 12307810, 72300100, 2302950, 2102950}, // Old Yharnam
+    {0, 11, 230, 1, 70002301, 12307830, 72300101, 2302951, 2102950}, // Church of the Good Chalice
+    {0, 12, 230, 2, 70002302, 12307850, 72300102, 2302952, 2102950}, // Graveyard of the Darkbeast
+
+    // Headstone 1: Frontier Headstone (6 lamps)
+    {1,  1, 220, 0, 70002200, 12207810, 72200100, 2202950, 2102951}, // Hemwick Charnel Lane
+    {1,  2, 220, 1, 70002201, 12207830, 72200101, 2202951, 2102951}, // Witch's Abode
+    {1,  3, 270, 0, 70002700, 12707810, 72700100, 2702950, 2102951}, // Forbidden Woods
+    {1,  4, 270, 1, 70002701, 12707830, 72700101, 2702951, 2102951}, // Forbidden Grave
+    {1,  5, 320, 0, 70003200, 13207810, 73200100, 3202950, 2102951}, // Byrgenwerth
+    {1,  6, 320, 2, 70003202, 13207850, 73200102, 3202952, 2102951}, // Moonside Lake
+
+    // Headstone 2: Unseen Headstone (8 lamps)
+    {2,  1, 280, 0, 70002800, 12807810, 72800100, 2802950, 2102952}, // Yahar'gul, Unseen Village
+    {2,  2, 280, 1, 70002801, 12807830, 72800101, 2802951, 2102952}, // Advent Plaza
+    {2,  3, 280, 2, 70002802, 12807850, 72800102, 2802952, 2102952}, // Hypogean Gaol
+    {2,  4, 250, 0, 70002500, 12507810, 72500100, 2502950, 2102952}, // Forsaken Castle Cainhurst
+    {2,  5, 250, 2, 70002502, 12507850, 72500102, 2502952, 2102952}, // Logarius' Seat
+    {2,  6, 250, 1, 70002501, 12507830, 72500101, 2502951, 2102952}, // Vileblood Queen's Chamber
+    {2,  7, 211, 0, 70002110, 12117810, 72110100, 2112950, 2102952}, // Abandoned Old Workshop
+    {2,  8, 280, 3, 70002803, 12807870, 72800103, 2802953, 2102953}, // Yahar'gul Chapel
+
+    // Headstone 3: Nightmare Headstone (8 lamps)
+    {3,  1, 320, 1, 70003201, 13207830, 73200101, 3202951, 2102953}, // Lecture Building
+    {3,  2, 320, 3, 70003203, 13207870, 73200103, 3202953, 2102953}, // Lecture Building 2nd Floor
+    {3,  3, 330, 0, 70003300, 13307810, 73300100, 3302950, 2102953}, // Nightmare Frontier
+    {3,  4, 330, 1, 70003301, 13307830, 73300101, 3302951, 2102953}, // Amygdala's Chamber
+    {3,  5, 260, 0, 70002600, 12607810, 72600100, 2602950, 2102953}, // Nightmare of Mensis
+    {3,  6, 260, 2, 70002602, 12607850, 72600102, 2602952, 2102953}, // Mergo's Loft: Middle
+    {3,  7, 260, 1, 70002601, 12607830, 72600101, 2602951, 2102953}, // Wet Nurse's Lunarium
+    {3,  8, 260, 3, 70002603, 12607870, 72600103, 2602953, 2102953}, // Mergo's Loft: Base
+
+    // Headstone 4: Hunter's Nightmare Headstone (Old Hunters DLC, 10 lamps)
+    {4,  9, 340, 0, 70003400, 13407810, 73400100, 3402950, 2102953}, // Hunter's Nightmare
+    {4, 10, 340, 1, 70003401, 13407830, 73400101, 3402951, 2102953}, // Nightmare Church
+    {4, 11, 340, 2, 70003402, 13407850, 73400102, 3402952, 2102953}, // Underground Corpse Pile
+    {4, 12, 340, 3, 70003403, 13407870, 73400103, 3402953, 2102953}, // Nightmare Grand Cathedral
+    {4, 13, 350, 0, 70003500, 13507810, 73500100, 3502950, 2102953}, // Research Hall
+    {4, 14, 350, 1, 70003501, 13507830, 73500101, 3502951, 2102953}, // Lumenwood Garden
+    {4, 15, 350, 2, 70003502, 13507850, 73500102, 3502952, 2102953}, // Astral Clocktower
+    {4, 16, 360, 0, 70003600, 13607810, 73600100, 3602950, 2102953}, // Fishing Hamlet
+    {4, 17, 360, 1, 70003601, 13607830, 73600101, 3602951, 2102953}, // Lighthouse Hut
+    {4, 18, 360, 2, 70003602, 13607850, 73600102, 3602952, 2102953}, // Coast
+}};
+
+// ============================================================================
+// 6. Compile-Time Formula Verification & Pure Lookup Helpers
+// ============================================================================
+constexpr bool VerifyAllLampInvariants() noexcept {
+    for (std::size_t i = 0; i < kLamps.size(); ++i) {
+        const auto& l = kLamps[i];
+        const std::int32_t m = static_cast<std::int32_t>(l.map_id);
+        const std::int32_t idx = static_cast<std::int32_t>(l.lamp_idx);
+        if (l.headstone >= Fmg30::HeadstoneNames.size()) return false;
+        if (l.unlock_flag != 10007810 + m * 10000 + idx * 20) return false;
+        if (l.trig_flag != 70000100 + m * 10000 + idx) return false;
+        if (l.bonfire_id != m * 10000 + 2950 + idx) return false;
+        for (std::size_t j = i + 1; j < kLamps.size(); ++j) {
+            if (kLamps[j].trig_flag == l.trig_flag) return false;
+            if (kLamps[j].unlock_flag == l.unlock_flag) return false;
+            if (kLamps[j].bonfire_id == l.bonfire_id) return false;
+        }
+    }
+    return true;
+}
+static_assert(VerifyAllLampInvariants(), "kLamps table invariant mismatch");
+
+constexpr const LampEntry* FindLampByTriggerFlag(std::int32_t flag_id) noexcept {
+    for (const auto& l : kLamps) {
+        if (l.trig_flag == flag_id) return &l;
+    }
+    return nullptr;
+}
+
+constexpr const LampEntry* FindLampByBonfireId(std::int32_t bonfire_id) noexcept {
+    for (const auto& l : kLamps) {
+        if (l.bonfire_id == bonfire_id) return &l;
+    }
+    return nullptr;
+}
+
+// Chalice Dungeon lamps (t290110..t290119.esd in m29_00_00_00):
+// Uses identical ESD formula with map_id = 290:
+//   trigger_flag    = 72900100..72900109
+//   return_point_id = 2902950..2902959 (verified in ReturnPointParam.param)
+constexpr bool IsChaliceLampTriggerFlag(std::int32_t flag_id) noexcept {
+    return flag_id >= 72900100 && flag_id <= 72900109;
+}
+
+constexpr std::int32_t ChaliceReturnPointIdFromTrigger(std::int32_t flag_id) noexcept {
+    return 2902950 + (flag_id - 72900100);
+}
+
+// Returns true iff flag_id is ANY already-lit lamp trigger (overworld or Chalice).
+// Never matches unlit first-light flags (70000200 + map_id * 10000 + idx).
+constexpr bool IsAnyLitLampTriggerFlag(std::int32_t flag_id) noexcept {
+    return FindLampByTriggerFlag(flag_id) != nullptr || IsChaliceLampTriggerFlag(flag_id);
+}
+
+// ============================================================================
+// 7. Verified Native Menu Struct Layouts (eboot.bin v1.09)
+// ============================================================================
+// Exact 64-byte POD pushed via TalkListPushEntry (0x1775720) — matches CMD(1:19).
+struct alignas(8) TalkListEntry {
+    std::int32_t fmg_id      = -1;   // +0x00 FMG 30 localized text ID
+    std::int32_t slot_id     = -1;   // +0x04 Returned in MenuMan +0xEC0 on confirm
+    std::int32_t unk_08      = 0;    // +0x08
+    std::int32_t unk_0c      = 0;    // +0x0C
+    std::int32_t unk_10      = 0;    // +0x10
+    std::int32_t param_14    = 1000; // +0x14 (0x3E8)
+    std::int32_t param_18    = 500;  // +0x18 (0x1F4)
+    std::int32_t unk_1c      = 0;    // +0x1C
+    const void*  sso_ptr_0   = nullptr; // +0x20 resolved ptr from 0x557F2C0
+    const void*  sso_ptr_1   = nullptr; // +0x28 resolved ptr from 0x557F330
+    const void*  sso_ptr_2   = nullptr; // +0x30 resolved ptr from 0x557F3A0
+    std::int32_t warp_tex_id = 0;    // +0x38 ((fmg_id % 10000) * 10 + moon_phase_variant)
+    std::int32_t pad_3c      = 0;    // +0x3C
+};
+static_assert(sizeof(TalkListEntry) == 0x40, "TalkListEntry must be 64 bytes");
+
+// Exact 24-byte dialog handle returned by OpenTalkListMenu / OpenWarpMenuInternal.
+struct alignas(8) MenuHandle {
+    std::uint64_t unk_00  = 0; // +0x00
+    std::uint64_t dlg_ptr = 0; // +0x08 matched against [MenuSystem + 0xA88]
+    std::uint64_t dlg_id  = 0; // +0x10 matched against [MenuSystem + 0xB18]
+};
+static_assert(sizeof(MenuHandle) == 0x18, "MenuHandle must be 24 bytes");
+
+// Exact 64-byte DLBasicString constructed by LoadLocalizedString (0x1AE8CC0).
+struct alignas(8) DlBasicString {
+    const void*   c_str_ptr = nullptr; // +0x00
+    std::uint64_t pad_08    = 0;       // +0x08
+    union {
+        char16_t inline_buf[8];
+        void*    heap_ptr;
+    } storage{};                       // +0x10
+    std::uint64_t length    = 0;       // +0x20
+    std::uint64_t capacity  = 7;       // +0x28 (>= 8 => heap_ptr allocated via allocator)
+    void*         allocator = nullptr; // +0x30 DLAllocator* (free via vtbl[+0x70])
+    std::uint8_t  flag      = 1;       // +0x38
+    std::uint8_t  pad_39[7]{};         // +0x39
+};
+static_assert(sizeof(DlBasicString) == 0x40, "DlBasicString must be 64 bytes");
+
+// Computes Bloodborne's exact warpmenu.gfx preview thumbnail ID from moon phase range 0x2648.
+constexpr std::int32_t ComputeWarpTexId(std::int32_t fmg30_id, std::uint32_t moon_bits) noexcept {
+    std::int32_t variant = 0;
+    if (moon_bits == 7u) {
+        variant = 3;
+    } else if (moon_bits == 6u) {
+        variant = 2;
+    } else if (moon_bits == 4u) {
+        variant = 1;
+    }
+    return (fmg30_id % 10000) * 10 + variant;
+}
+
+// ============================================================================
+// 8. Runtime Lifecycle API (Implemented in bbport_lamp_bonfire.cpp)
+// ============================================================================
+void PatchImage(unsigned char* image, std::uint64_t size);
+bool NeedsTick() noexcept;
+void TickOnGameThread() noexcept;
+bool IsSessionActive() noexcept;
+
+// Returns [0.0, 1.0] fullscreen black fade alpha for smooth Lies-of-P-style seamless rest
+// without unloading map audio. Drawn in BbOverlay::Render when > 0.
+float GetFadeAlpha() noexcept;
+
+// Called from BbGameMenu's existing MsgLookup (0x00F6F340) hook:
+//  - Before lookup_original (original_text == nullptr): resolves synthetic Custom* IDs.
+//  - After lookup_original (original_text != nullptr): relabels lit-lamp world prompt
+//    ("Return to the Hunter's Dream" -> "Rest at lamp") outside our lamp menu & Dream.
+const char16_t* OverrideLampPromptText(std::uint32_t text_id, const char16_t* original_text,
+                                       bool is_russian) noexcept;
+
+} // namespace BbLampBonfire

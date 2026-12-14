@@ -7,6 +7,7 @@
 #include "bbport_item_spawner.h"
 #include "bbport_respec.h"
 #include "bbport_cheats.h"
+#include "bbport_lamp_bonfire.h"
 #include "bb_golden_engine.h"
 #include "cloth_exp/cloth_exp_registry.h"
 #include "game_engine/game_engine_registry.h"
@@ -517,6 +518,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbFastLoad::PatchImage(image, size);
     BbItemSpawner::PatchImage(image, size);
     BbRespec::PatchImage(image, size);
+    BbLampBonfire::PatchImage(image, size);
     BbCrashBlackBox::RecordEventFmt("BOOT", "Guest image patched (base=%p, size=0x%llx)",
                                     static_cast<void*>(image), static_cast<unsigned long long>(size));
 }

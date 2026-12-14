@@ -32,6 +32,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "bbport_camera_follow.h"
 #include "bbport_coop_hud.h"
 #include "bbport_game_menu.h"
+#include "bbport_lamp_bonfire.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
@@ -3513,6 +3514,17 @@ void DrawSettingsTabBody(bool& keep_open) {
         Hint(BbSettings::MenuText(
             "Keep the original 12-second minimum loading screen timer to read item lore tips (Off = instant close when loaded).",
             "Оставить оригинальный 12-секундный таймер для чтения описаний на экране загрузки (Выкл = мгновенный вход после загрузки)."));
+
+        bool lamp_bonfire = s.lamp_bonfire_mode.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(BbSettings::MenuText("Rest at Lamps (Experimental Bonfire Mode)",
+                                                 "Отдых у фонарей (экспериментальный режим костра)"),
+                            &lamp_bonfire)) {
+            s.lamp_bonfire_mode.store(lamp_bonfire, std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        Hint(BbSettings::MenuText(
+            "Seamless rest & area refresh at lit lamps, travel between headstones, Level Up, Workshop & Memory Altar (off by default; unlit lamps stay vanilla; auto-disabled in Hunter's Dream & co-op).",
+            "Бесшовный отдых и рефреш локации у зажжённых фонарей, телепорт, прокачка, мастерская и Алтарь памяти (выкл. по умолчанию; незажжённые фонари без изменений; автоотключение во Сне Охотника и в коопе)."));
 
         // Show live connected SDL3 gamepad status
         std::string connected_pad_name;
@@ -8602,7 +8614,8 @@ void ShowToast(const char* text, float duration_sec) {
 
 bool Visible() {
     const bool coop = initialized && BbCoopHud::UpdateVisible();
-    return initialized && (menu_open || prompt_active || banner_active ||
+    const bool lamp_fade = BbLampBonfire::GetFadeAlpha() > 0.001f;
+    return initialized && (menu_open || prompt_active || banner_active || lamp_fade ||
                            ToastActiveNow() || ShaderCompilePillActiveNow() ||
                            BbSettings::Get().show_fps || coop);
 }
@@ -8873,6 +8886,11 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
                           1.0f * base_scale);
             draw->AddText(text_pos, IM_COL32(236, 236, 238, int(255.0f * pill_alpha)), text_buf);
         }
+    }
+    if (const float lamp_fade = BbLampBonfire::GetFadeAlpha(); lamp_fade > 0.001f) {
+        const int a = std::clamp(static_cast<int>(lamp_fade * 255.0f + 0.5f), 0, 255);
+        ImGui::GetForegroundDrawList()->AddRectFilled({0.0f, 0.0f}, io.DisplaySize,
+                                                      IM_COL32(0, 0, 0, a));
     }
     ImGui::Render();
     BbCoopHud::Draw3dMap(cmdbuf);

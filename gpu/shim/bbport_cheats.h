@@ -187,4 +187,7 @@ bool IsUnlockableLampOrHeadstoneFlag(std::int32_t flag_id) noexcept;
 // is live offline inside Hunter's Dream and `flag_id` is one of the spoofed lamp/headstone flags.
 bool ShouldSpoofEventFlag(std::int32_t flag_id) noexcept;
 
+// Returns true when offline Unlock All Lamps cheat toggle is enabled (for Rest-at-Lamps Travel).
+bool IsUnlockAllLampsRequested() noexcept;
+
 } // namespace BbCheats

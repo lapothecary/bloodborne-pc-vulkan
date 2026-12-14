@@ -377,8 +377,11 @@ struct Values {
     static constexpr int CameraDistanceMin = 25;
     static constexpr int CameraDistanceMax = 250;
     std::atomic<int> camera_distance{CameraDistanceDefault};
-    /// Keep original 5-second minimum reading timer for item tips on loading screens (false = instant close).
+    /// Keep original 12-second minimum reading timer for item tips on loading screens (false = instant close).
     std::atomic<bool> loading_tips_timer{false};
+    /// Optional built-in Rest at Lamps ("Bonfire Mode"): lit lamps refresh area, refill from storage,
+    /// and open a native Bloodborne travel/workshop menu (false = vanilla PS4 behavior, default Off).
+    std::atomic<bool> lamp_bonfire_mode{false};
     /// DLSS model preset: 11 = DLSS 4 Transformer (Preset K), 0 = DLSS 3 CNN Default.
     std::atomic<int> dlss_preset{11};
     /// Extra negative G-buffer texture LOD bias under temporal upscaling (DLSS / FSR).
@@ -401,7 +404,7 @@ struct Values {
     std::atomic<int> fps_limit{0};
     std::atomic<bool> fps_limit_auto{true};
     /// Persistent background FPS limit when unfocused/minimized (0 = Off / follow fps_limit, or 15..5000).
-    std::atomic<int> background_fps_limit{0};
+    std::atomic<int> background_fps_limit{30};
     /// Swapchain VSync mode: 0 = Fast (Mailbox), 1 = On (Fifo), 2 = Off (Immediate).
     std::atomic<int> vsync_mode{VsyncFast};
     std::atomic<bool> vsync_mode_chosen{false};

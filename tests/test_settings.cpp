@@ -10,6 +10,7 @@
 #include <string_view>
 #include <unistd.h>
 #include "gpu/shim/bbport_camera_follow.h"
+#include "gpu/shim/bbport_lamp_bonfire.h"
 #include "gpu/shim/bbport_settings.h"
 
 namespace BbFrameRate {
@@ -264,7 +265,8 @@ int main() {
     assert(std::abs(s.hdr_paper_white.load() - 260.0f) < 1e-3f);
     assert(std::abs(s.hdr_color_preserve.load() - 0.65f) < 1e-3f);
 
-    // 15 FPS general mode and Background FPS limit persistence round-trip.
+    // 15 FPS general mode and Background FPS limit (default 30) persistence round-trip.
+    assert(s.background_fps_limit.load() == 30);
     s.fps_limit_auto = false;
     s.fps_limit = 15;
     s.background_fps_limit = 15;
@@ -413,6 +415,24 @@ int main() {
     s.native_dof_mode = 1;
     BbSettings::Load();
     assert(s.native_dof_mode.load() == 0);
+
+    // Rest at Lamps (Bonfire Mode): default OFF, round-trips cleanly, and lamp/Chalice lookup invariants hold.
+    assert(s.lamp_bonfire_mode.load() == false);
+    s.lamp_bonfire_mode = true;
+    BbSettings::Save();
+    assert(Read(path).find("lamp_bonfire_mode=1\n") != std::string::npos);
+    s.lamp_bonfire_mode = false;
+    BbSettings::Load();
+    assert(s.lamp_bonfire_mode.load() == true);
+    s.lamp_bonfire_mode = false;
+    BbSettings::Save();
+    assert(Read(path).find("lamp_bonfire_mode=0\n") != std::string::npos);
+    assert(BbLampBonfire::FindLampByTriggerFlag(72410101) != nullptr &&
+           BbLampBonfire::FindLampByTriggerFlag(72410101)->bonfire_id == 2412951);
+    assert(BbLampBonfire::IsAnyLitLampTriggerFlag(72900100));
+    assert(!BbLampBonfire::IsAnyLitLampTriggerFlag(72410201)); // unlit first-light flag must never match
+    assert(BbLampBonfire::ComputeWarpTexId(70002411, 0u) == 24110);
+    assert(BbLampBonfire::ComputeWarpTexId(70002411, 7u) == 24113);
 
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");

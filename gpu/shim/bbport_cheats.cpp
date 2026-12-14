@@ -917,6 +917,14 @@ bool ShouldSpoofEventFlag(std::int32_t flag_id) noexcept {
     return IsUnlockableLampOrHeadstoneFlag(flag_id);
 }
 
+bool IsUnlockAllLampsRequested() noexcept {
+    if (IsOnlineBlocked()) {
+        return false;
+    }
+    std::scoped_lock lock{g_mutex};
+    return g_desired.unlock_all_lamps;
+}
+
 // ---- Public runtime API ----
 
 void PatchImage(unsigned char* image, u64 size) {

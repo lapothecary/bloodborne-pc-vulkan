@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "common/types.h"
 #include "bbport_game_menu.h"
+#include "bbport_lamp_bonfire.h"
 #include "../bbcoop_api.h"
 #include "bbport_fast_load.h"
 #include "bbport_trade_menu.h"
@@ -4452,8 +4453,8 @@ void ResetDisplayPageToDefaults() {
     const int target_fps = (mon_hz >= 30) ? mon_hz : 0;
     s.fps_limit = target_fps;
     BbFrameRate::SetLimit(target_fps);
-    s.background_fps_limit = 0;
-    BbFrameRate::SetBackgroundLimit(0);
+    s.background_fps_limit = 30;
+    BbFrameRate::SetBackgroundLimit(30);
     SetSharpnessStep(4, false);
     s.texture_quality = 0;
     s.texture_quality_chosen = false;
@@ -4944,6 +4945,10 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
             }
         }
     }
+    if (const char16_t* lamp_custom =
+            BbLampBonfire::OverrideLampPromptText(id, nullptr, RussianTexts())) {
+        return lamp_custom;
+    }
     const char16_t* text = lookup_original(repository, table, category, id);
     // BB_MSG_TRACE=1 (diagnostics): the game's text lookups per 2 s by category, with an example
     // id and caller and its text (which menu is on screen, issue #255).
@@ -5017,6 +5022,10 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
             const auto& entry = texts[switch_online_help - IdBase];
             return (game_language == GameLanguage::Russian ? entry.russian : entry.english).c_str();
         }
+    }
+    if (const char16_t* lamp_prompt =
+            BbLampBonfire::OverrideLampPromptText(id, text, RussianTexts())) {
+        return lamp_prompt;
     }
     return text;
 }

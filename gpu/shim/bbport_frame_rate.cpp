@@ -24,6 +24,7 @@
 #include "bbport_remo_seam.h"
 #include "bbport_respec.h"
 #include "bbport_cheats.h"
+#include "bbport_lamp_bonfire.h"
 #include "bbport_sections.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -184,7 +185,7 @@ std::uint32_t ClothSkipMask() noexcept {
 void UpdateClothNativeTiming(float cdt, bool update_t5_pulse) noexcept;
 int base_rate = 0;               /// the launched mode's rate (0 = truly uncapped)
 std::atomic<int> live_limit{0};
-std::atomic<int> background_limit{0};
+std::atomic<int> background_limit{30};
 std::atomic<bool> window_focused{true};
 std::atomic<u64> pacer_epoch{1};
 
@@ -822,6 +823,9 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     }
     if (BbCheats::NeedsTick()) {
         BbCheats::TickOnGameThread();
+    }
+    if (BbLampBonfire::NeedsTick()) {
+        BbLampBonfire::TickOnGameThread();
     }
 }
 

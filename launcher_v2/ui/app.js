@@ -19,6 +19,8 @@
       builtin_coop_title: "Yharnam Together (Seamless Co-op)",
       builtin_coop_sub: "Seamless co-op with shared bosses, live HUD, 3D map & local/LAN server hosting",
       builtin_coop_disabled: "Disabled while The Hunter's Dream server is active",
+      builtin_lamp_title: "Rest at Lamps (Experimental Bonfire Mode)",
+      builtin_lamp_sub: "Seamless rest & area refresh at lit lamps, travel, Level Up, Workshop & Memory Altar (auto-disabled in co-op)",
       pool_offline: "Offline",
       pool_local_chalice: "Offline Chalice Glyphs (Built-in Server)",
       pool_yharnam_together: "Yharnam Together (Seamless Co-op)",
@@ -141,6 +143,8 @@
       builtin_coop_title: "Yharnam Together (Бесшовный кооператив)",
       builtin_coop_sub: "Бесшовный кооператив с общими боссами, HUD, 3D-картой и локальным/LAN-сервером",
       builtin_coop_disabled: "Отключено, пока активен сервер The Hunter's Dream",
+      builtin_lamp_title: "Отдых у фонарей (экспериментальный режим костра)",
+      builtin_lamp_sub: "Бесшовный отдых и рефреш локации у фонарей, телепорт, прокачка, мастерская и Алтарь памяти (автовыкл. в коопе)",
       pool_offline: "Офлайн",
       pool_local_chalice: "Офлайн-глифы Чаш (встроенный сервер)",
       pool_yharnam_together: "Yharnam Together (Бесшовный кооператив)",
@@ -795,6 +799,10 @@
         ? tr("builtin_coop_disabled")
         : tr("builtin_coop_sub");
     }
+    const lampChk = document.getElementById("chk-builtin-lamp");
+    if (lampChk) {
+      lampChk.checked = Boolean(state.lampBonfireMode);
+    }
 
     // Yharnam Together Co-op Panel inside Online tab
     const coopPanel = document.getElementById("coop-panel");
@@ -1269,6 +1277,15 @@
         playSfx("select");
         const nextPool = builtinCoopChk.checked ? "yharnam_together" : "offline";
         state = await window.bbInvoke("setOnline", { onlinePool: nextPool });
+        renderState();
+      });
+    }
+
+    const builtinLampChk = document.getElementById("chk-builtin-lamp");
+    if (builtinLampChk) {
+      builtinLampChk.addEventListener("change", async () => {
+        playSfx("select");
+        state = await window.bbInvoke("setLampBonfire", { enabled: builtinLampChk.checked });
         renderState();
       });
     }

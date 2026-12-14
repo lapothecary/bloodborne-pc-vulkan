@@ -716,3 +716,159 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
     *out_size=cur_sz;
     return 1;
 }
+
+/* Generates a dynamically-sized, vertically-centered, zero-scrollbar variant of
+ * `/menu/commandlist.gfx` with exactly `rows` item slots (`Item_0_0 .. Item_{rows-1}_0`,
+ * `rows` in `1..9`) for Bloodborne PC Vulkan's optional Rest-at-Lamps menus (`BbLampList1..9`).
+ * Keeps commandlist.gfx's authentic full-screen translucent backdrop, gothic filigree frame,
+ * divider rule, StatusBar, and 19-frame FadeIn/Loop/FadeOut curve while omitting `ScrollBarV`. */
+int runtime_generate_lamp_list_gfx(const uint8_t *src,size_t size,int rows,
+                                   uint8_t **out_buf,size_t *out_size) {
+    if (!src || !out_buf || !out_size || rows<1 || rows>9 || size<16 || memcmp(src,"GFX",3))
+        return 0;
+
+    const size_t rect=(5+4*(src[8]>>3)+7)/8, first=8+rect+4;
+    unsigned code; size_t body,len,next;
+
+    /* 1. Discover character IDs dynamically so all regions/builds work without hardcoded IDs. */
+    long itemlist_cid=-1;
+    for (size_t at=first; opt_swf_tag(src,at,size,&code,&body,&len,&next) && code; at=next) {
+        if (code!=26 || len<5 || !(src[body]&0x02)) continue;
+        const char *nm=opt_place_name(src+body,code,len);
+        if (nm && !strcmp(nm,"ItemList")) {
+            itemlist_cid=(long)((unsigned)src[body+3] | ((unsigned)src[body+4]<<8));
+            break;
+        }
+    }
+    if (itemlist_cid<0) return 0;
+
+    long bg_dim_cid=-1, bg_frame_cid=-1, statusbar_cid=-1, item_row_cid=-1;
+    for (size_t at=first; opt_swf_tag(src,at,size,&code,&body,&len,&next) && code; at=next) {
+        if (code!=39 || len<4) continue;
+        const long sid=(long)((unsigned)src[body] | ((unsigned)src[body+1]<<8));
+        if (sid!=itemlist_cid) continue;
+        size_t ib,il,in; unsigned ic;
+        for (size_t t=body+4; opt_swf_tag(src,t,next,&ic,&ib,&il,&in) && ic && ic!=1; t=in) {
+            if (ic!=26 || il<5 || !(src[ib]&0x02)) continue;
+            const unsigned depth=(unsigned)src[ib+1] | ((unsigned)src[ib+2]<<8);
+            const long cid=(long)((unsigned)src[ib+3] | ((unsigned)src[ib+4]<<8));
+            const char *nm=opt_place_name(src+ib,ic,il);
+            if (depth==1) bg_dim_cid=cid;
+            else if (depth==3) bg_frame_cid=cid;
+            else if (nm && !strcmp(nm,"StatusBar")) statusbar_cid=cid;
+            else if (nm && !strcmp(nm,"Item_0_0")) item_row_cid=cid;
+        }
+        break;
+    }
+    if (bg_dim_cid<0 || bg_frame_cid<0 || statusbar_cid<0 || item_row_cid<0) return 0;
+
+    long panel_cid=-1, filigree_cid=-1, divider_cid=-1;
+    for (size_t at=first; opt_swf_tag(src,at,size,&code,&body,&len,&next) && code; at=next) {
+        if (code!=39 || len<4) continue;
+        const long sid=(long)((unsigned)src[body] | ((unsigned)src[body+1]<<8));
+        if (sid!=bg_frame_cid) continue;
+        size_t ib,il,in; unsigned ic;
+        for (size_t t=body+4; opt_swf_tag(src,t,next,&ic,&ib,&il,&in) && ic && ic!=1; t=in) {
+            if ((ic!=26 && ic!=70) || il<6 || !(src[ib]&0x02)) continue;
+            const size_t off=(ic==70 ? 2u : 1u);
+            const unsigned depth=(unsigned)src[ib+off] | ((unsigned)src[ib+off+1]<<8);
+            const long cid=(long)((unsigned)src[ib+off+2] | ((unsigned)src[ib+off+3]<<8));
+            if (depth==1) panel_cid=cid;
+            else if (depth==11) filigree_cid=cid;
+            else if (depth==23) divider_cid=cid;
+        }
+        break;
+    }
+    if (panel_cid<0 || filigree_cid<0 || divider_cid<0) return 0;
+
+    uint8_t *cur=malloc(size);
+    if (!cur) return 0;
+    memcpy(cur,src,size);
+    size_t cur_sz=size;
+    uint8_t *nxt=NULL; size_t nxt_sz=0;
+
+    const int step=1486;
+    const int delta=(rows-5)*step;
+    const int root_tx=14738;
+    const int root_ty=5349 - delta/2;
+
+    /* 2. Rebuild gothic frame sprite (`bg_frame_cid`) scaled cleanly to `rows` slots. */
+    {
+        static const uint8_t cx_panel[6]={0x69,0x00,0x40,0x10,0x03,0x34};
+        static const uint8_t cx_div[6]  ={0x69,0x00,0x40,0x10,0x01,0x98};
+        const double sy=(9318.0+(double)delta)/9318.0;
+        const int sy_fp=(int)(sy*65536.0+0.5);
+        const int panel_ty=(int)(298.0+125.0*sy+0.5);
+        ByteBuf ft={0};
+        uint8_t m5[5], m11[11];
+        pack_mat_st11(m11,65536,sy_fp,-833,panel_ty);
+        if (!emit_place(&ft,1,(int)panel_cid,m11,11,cx_panel,6,NULL,0,0)) { free(ft.data); free(cur); return 0; }
+        pack_mat_t16(m5,0,-220);
+        if (!emit_place(&ft,11,(int)filigree_cid,m5,5,NULL,0,NULL,8,0)) { free(ft.data); free(cur); return 0; }
+        pack_mat_st11(m11,65536,-65536,0,10109+delta);
+        if (!emit_place(&ft,17,(int)filigree_cid,m11,11,NULL,0,NULL,8,0)) { free(ft.data); free(cur); return 0; }
+        pack_mat_t16(m5,-1362,8205+delta);
+        if (!emit_place(&ft,23,(int)divider_cid,m5,5,cx_div,6,NULL,8,0)) { free(ft.data); free(cur); return 0; }
+        if (!emit_show_frame(&ft) || !emit_end_tag(&ft)) { free(ft.data); free(cur); return 0; }
+        const int ok=replace_define_sprite(cur,cur_sz,(unsigned)bg_frame_cid,1,ft.data,ft.len,&nxt,&nxt_sz);
+        free(ft.data); free(cur);
+        if (!ok) return 0;
+        cur=nxt; cur_sz=nxt_sz;
+    }
+
+    /* 3. Rebuild 19-frame `ItemList` sprite with exact `rows` slots, full-screen dim anchored
+     *    at `(-root_tx, -root_ty)`, shifted `StatusBar`, and NO `ScrollBarV`. */
+    {
+        static const char *const kItemNames[9]={
+            "Item_0_0","Item_1_0","Item_2_0","Item_3_0","Item_4_0",
+            "Item_5_0","Item_6_0","Item_7_0","Item_8_0"
+        };
+        AnimChild kids[11];
+        size_t nk=0;
+        kids[nk++]=(AnimChild){3,  (int)bg_frame_cid,  0,0,0, -217, 698,        NULL,        0};
+        kids[nk++]=(AnimChild){27, (int)statusbar_cid, 0,0,0, 2159, 8906+delta, "StatusBar", 0};
+        for (int i=0;i<rows;++i) {
+            kids[nk++]=(AnimChild){(unsigned)(29+9*i),(int)item_row_cid,0,0,0,1761,2141+i*step,kItemNames[i],0};
+        }
+        ByteBuf sp={0};
+        if (!build_19frame_menu_sprite((unsigned)bg_dim_cid,-root_tx,-root_ty,kids,nk,&sp)) {
+            free(sp.data); free(cur); return 0;
+        }
+        const int ok=replace_define_sprite(cur,cur_sz,(unsigned)itemlist_cid,19,sp.data,sp.len,&nxt,&nxt_sz);
+        free(sp.data); free(cur);
+        if (!ok) return 0;
+        cur=nxt; cur_sz=nxt_sz;
+    }
+
+    /* 4. Re-center root `PlaceObject2 (ItemList)` vertically on the 1920x1080 stage. */
+    {
+        const size_t cur_rect=(5+4*(cur[8]>>3)+7)/8, cur_first=8+cur_rect+4;
+        ByteBuf out={0};
+        int replaced=0;
+        for (size_t at=cur_first; opt_swf_tag(cur,at,cur_sz,&code,&body,&len,&next) && code; at=next) {
+            if (code==26 && len>=5 && (cur[body]&0x02)) {
+                const char *nm=opt_place_name(cur+body,code,len);
+                if (nm && !strcmp(nm,"ItemList")) {
+                    uint8_t m5[5];
+                    pack_mat_t16(m5,root_tx,root_ty);
+                    if (!bb_put(&out,cur,at) ||
+                        !emit_place(&out,1,(int)itemlist_cid,m5,5,NULL,0,"ItemList",0,0) ||
+                        !bb_put(&out,cur+next,cur_sz-next)) {
+                        free(out.data); free(cur); return 0;
+                    }
+                    out.data[4]=(uint8_t)(out.len&0xff);
+                    out.data[5]=(uint8_t)((out.len>>8)&0xff);
+                    out.data[6]=(uint8_t)((out.len>>16)&0xff);
+                    out.data[7]=(uint8_t)((out.len>>24)&0xff);
+                    replaced=1;
+                    break;
+                }
+            }
+        }
+        free(cur);
+        if (!replaced) { free(out.data); return 0; }
+        *out_buf=out.data;
+        *out_size=out.len;
+        return 1;
+    }
+}
