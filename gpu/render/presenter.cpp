@@ -30,6 +30,7 @@
 #include "upscale/vk_frame_generation.h"
 #include "upscale/vk_temporal_upscaler.h"
 #include "render/present_pacing.h"
+#include "render/win32_vblank_watch.h"
 #include "render/rasterizer.h"
 #include "render/shader_hle.h"
 #include "render/vk_gpu_profiler.h"
@@ -106,7 +107,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     : window{window_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      cp{cp_}, draw_scheduler{instance, true}, present_scheduler{instance},
+      cp{cp_}, draw_scheduler{instance, true}, present_scheduler{instance, false, true},
       swapchain{instance, window}, splash{instance, present_scheduler, swapchain},
       runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, cp)},
@@ -131,6 +132,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
 }
 
 Presenter::~Presenter() {
+    vblank_watch.Stop();
     BbFrameTrace::Shutdown();
     draw_scheduler.Finish();
     present_scheduler.Finish();
@@ -986,6 +988,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     static u64 pres_seen_epoch = 0;
     static u64 prev_rec_end_ns = 0;
     static u64 prev_pres_end_ns = 0;
+    static const bool vblank_lock_enabled = [] {
+        const char* env = std::getenv("BB_PRESENT_VBLANK_LOCK");
+        return !(env && env[0] == '0');
+    }();
     static u64 prev_flush_ns = 0;
     static u64 prev_pres_call_ns = 0;
     // BB_PRESENT_POST_BLIT=1 (default): submit the present blit immediately after AcquireNextImage
@@ -1104,8 +1110,16 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         }
         queued_before = BbVideoOut::QueuedPresentCount();
         const u64 sim_start_ns = (fg_slot_period_ns == 0ull) ? frame->sim_start_ns : 0ull;
-        const u64 show_ns = pacer.ComputeTarget(sim_start_ns, ready_ns, pacing.mode,
-                                                pacing.period_ns, queued_before);
+        const bool allow_vb_lock =
+            vblank_lock_enabled && is_fifo && fg_slot_period_ns == 0ull &&
+            pacing.mode == PresentPacing::Mode::FullCap;
+        if (allow_vb_lock) {
+            vblank_watch.Start(window.GetWindowInfo().render_surface);
+        }
+        const auto vb_anchor = vblank_watch.Snapshot(allow_vb_lock);
+        const u64 show_ns = pacer.ComputeTarget(
+            sim_start_ns, ready_ns, pacing.mode, pacing.period_ns, queued_before,
+            vb_anchor.active ? &vb_anchor : nullptr);
         if (show_ns > ready_ns) {
             cushion_before_ns = show_ns - ready_ns;
             BbFrameRate::SleepUntilMonotonicNs(show_ns, 1);
@@ -1215,7 +1229,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     const bool req_timing = !blank && BbFrameTrace::ShouldRequestPresentTiming();
     {
         pres_t0 = BbFrameRate::NowMonotonicNs();
-        std::scoped_lock lock{Scheduler::submit_mutex};
+        std::unique_lock<std::mutex> lock;
+        if (swapchain.PresentUsesGraphicsQueue()) {
+            lock = std::unique_lock<std::mutex>{Scheduler::submit_mutex};
+        }
         if (ll_present_id != 0) {
             LowLatency::MarkPresentStart(ll_present_id);
         }
@@ -1232,6 +1249,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             prev_flush_ns = flush_ns;
             prev_pres_call_ns = pres_ns;
             prev_pres_end_ns = pres_t1;
+            if (!lock.owns_lock()) {
+                lock = std::unique_lock<std::mutex>{Scheduler::submit_mutex};
+            }
             swapchain.Recreate(width, height);
             return false;
         }

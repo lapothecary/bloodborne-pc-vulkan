@@ -450,6 +450,92 @@ void TestGentleRecoveryAvoidsMailboxOverrun() {
     assert(phase_err_after_60_ns < Ms(0.15));       // Still converges smoothly within ~0.35 s!
 }
 
+// Reproduces BobBongo's 175516 capture (60 FPS on a 120 Hz non-VRR FIFO monitor): starting on
+// the 120 Hz VBlank cliff (+95% of an 8.333 ms refresh) with +/-0.6 ms presentation jitter causes
+// constant 8.33/25.00 ms 3:1 judder without VBlank phase locking, whereas locking to +25% after
+// D3DKMT VBlank eliminates 100% of VBlank-edge crossings (0 judder frames, flat 16.67 ms DC).
+void TestVblankPhaseLock60On120HzEliminatesJudder() {
+    const double refresh_ms = 1000.0 / 120.0; // 8.3333 ms
+    const std::uint64_t refresh_ns = static_cast<std::uint64_t>(refresh_ms * 1e6 + 0.5);
+    const std::uint64_t period_ns = 1'000'000'000ull / 60ull; // 16.6667 ms
+
+    auto run_sim = [&](bool use_vblank_lock) {
+        Pacer pacer;
+        double prev_disp_ms = 0.0;
+        int judder_frames = 0;
+        // Start sim_start at a phase that lands ready_ns + lead right on the 120 Hz VBlank cliff
+        // (99.6 ms -> 0.4 ms before VBlank at 100.0 ms!).
+        for (int i = 0; i < 240; ++i) {
+            const std::uint64_t sim_start = Ms(90.0) + std::uint64_t(i) * period_ns;
+            const double gpu_ms = 9.0 + double((i * 29) % 13) * 0.1; // 9.0..10.2 ms
+            const std::uint64_t ready_ns = sim_start + Ms(gpu_ms);
+            // Latest hardware VBlank strictly <= ready_ns on a 120 Hz grid starting at t=0.
+            const std::uint64_t vb_idx = ready_ns / refresh_ns;
+            Vulkan::PresentPacing::VblankAnchor vb{};
+            vb.last_vblank_ns = vb_idx * refresh_ns;
+            vb.refresh_ns = refresh_ns;
+            vb.phase_frac = 0.25;
+            vb.active = use_vblank_lock;
+
+            const std::uint64_t show_ns = pacer.ComputeTarget(
+                sim_start, ready_ns, Mode::FullCap, period_ns, 0, use_vblank_lock ? &vb : nullptr);
+            // Simulate +/-0.45 ms OS/DWM wake jitter around show_ns.
+            const double wake_jitter_ms = (((i * 17) % 9) - 4) * 0.11;
+            const double pres_ms = double(show_ns) / 1e6 + wake_jitter_ms;
+            pacer.NoteShown(Ms(pres_ms));
+
+            // Hardware 120 Hz scanout: snaps to the next multiple of refresh_ms strictly > pres_ms.
+            const double disp_ms = (std::floor(pres_ms / refresh_ms) + 1.0) * refresh_ms;
+            if (i >= 125) {
+                const double dc_ms = disp_ms - prev_disp_ms;
+                if (dc_ms > 20.0 || dc_ms < 12.0) {
+                    ++judder_frames;
+                }
+            }
+            prev_disp_ms = disp_ms;
+        }
+        return judder_frames;
+    };
+
+    const int unlocked_judder = run_sim(/*use_vblank_lock=*/false);
+    const int locked_judder = run_sim(/*use_vblank_lock=*/true);
+    assert(unlocked_judder >= 20);
+    assert(locked_judder == 0);
+}
+
+// Verifies SnapTargetToVblankPhase leaves non-divisors (90@120 Hz), 1x refresh (120@120 Hz),
+// VRR/inactive anchors, and stale VBlank timestamps (>150 ms old) completely untouched.
+void TestVblankPhaseLockIgnoresNonDivisorsAndVrr() {
+    const std::uint64_t r120 = 1'000'000'000ull / 120ull; // 8.333 ms
+    Vulkan::PresentPacing::VblankAnchor vb{};
+    vb.last_vblank_ns = Ms(100.0);
+    vb.refresh_ns = r120;
+    vb.phase_frac = 0.25;
+    vb.active = true;
+
+    const std::uint64_t target = Ms(107.8); // Near VBlank cliff
+    const std::uint64_t ready = Ms(104.0);
+    // 1. 90@120 Hz (non-integer divisor 1.333x): untouched!
+    assert(Vulkan::PresentPacing::SnapTargetToVblankPhase(
+               target, ready, 1'000'000'000ull / 90ull, Ms(10.0), vb) == target);
+    // 2. 120@120 Hz (1x refresh): untouched!
+    assert(Vulkan::PresentPacing::SnapTargetToVblankPhase(target, ready, r120, Ms(8.0), vb) ==
+           target);
+    // 3. VRR / inactive: untouched!
+    vb.active = false;
+    assert(Vulkan::PresentPacing::SnapTargetToVblankPhase(
+               target, ready, 1'000'000'000ull / 60ull, Ms(14.0), vb) == target);
+    // 4. Stale VBlank (>150 ms old): untouched!
+    vb.active = true;
+    assert(Vulkan::PresentPacing::SnapTargetToVblankPhase(
+               Ms(300.0), Ms(296.0), 1'000'000'000ull / 60ull, Ms(14.0), vb) == Ms(300.0));
+    // 5. 60@120 Hz (exact 2x divisor): snaps cleanly to +25% post-VBlank (~110.42 ms)!
+    const std::uint64_t snapped = Vulkan::PresentPacing::SnapTargetToVblankPhase(
+        target, ready, 1'000'000'000ull / 60ull, Ms(14.0), vb);
+    const double expected_ms = 100.0 + (1000.0 / 120.0) * 1.25; // 110.417 ms
+    assert(std::fabs(double(snapped) / 1e6 - expected_ms) < 0.05);
+}
+
 } // namespace
 
 int main() {
@@ -462,6 +548,8 @@ int main() {
     TestLateStartLookupNeverStretchesInterval();
     TestPostBlitOrderPreventsQueueInversion();
     TestGentleRecoveryAvoidsMailboxOverrun();
-    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-safe/post-blit/gentle-rec/backlog): PASS\n");
+    TestVblankPhaseLock60On120HzEliminatesJudder();
+    TestVblankPhaseLockIgnoresNonDivisorsAndVrr();
+    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-lock/post-blit/gentle-rec/backlog): PASS\n");
     return 0;
 }

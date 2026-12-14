@@ -404,19 +404,49 @@ void Instance::CreateDevice() {
     ext.shader_clock = enable(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     subgroup_clock = query.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderSubgroupClock;
 
-    // Queues: the first graphics family; a compute family without graphics for readbacks
-    // and dedicated hardware Async Compute overlap (queue 0 = readback, queue 1 = async compute
-    // when queueCount >= 2; shared via mutex when the compute family exposes only 1 queue).
+    // Queues: the first graphics family (2 queues when >= 2 available on non-NVIDIA GPUs or
+    // BB_PRESENT_OWN_QUEUE=1 so present_scheduler + vkQueuePresentKHR never queue behind
+    // draw[N+1] on queue 0); a compute family without graphics for readbacks, dedicated hardware
+    // Async Compute overlap, and (when graphics_family has only 1 queue) an optional dedicated
+    // present queue candidate verified for surface support by Swapchain.
     const auto families = physical_device.getQueueFamilyProperties();
+    {
+        std::string qsummary;
+        for (u32 fi = 0; fi < u32(families.size()); ++fi) {
+            const auto fl = families[fi].queueFlags;
+            std::string bits;
+            if (fl & vk::QueueFlagBits::eGraphics) bits += 'G';
+            if (fl & vk::QueueFlagBits::eCompute) bits += 'C';
+            if (fl & vk::QueueFlagBits::eTransfer) bits += 'T';
+            if (fl & vk::QueueFlagBits::eSparseBinding) bits += 'S';
+            if (fi > 0) qsummary += ' ';
+            qsummary += fmt::format("{}({} x{})", fi, bits.empty() ? "-" : bits,
+                                    families[fi].queueCount);
+        }
+        std::printf("Queue families: %s\n", qsummary.c_str());
+    }
     const auto graphics = std::ranges::find_if(families, [](const auto& family) {
         return bool(family.queueFlags & vk::QueueFlagBits::eGraphics);
     });
     ASSERT_MSG(graphics != families.end(), "the GPU has no graphics queue");
     graphics_family = u32(graphics - families.begin());
-    static constexpr std::array<float, 2> queue_priorities{1.0f, 1.0f};
+    present_family = graphics_family;
+    const bool want_own_present_queue = [&] {
+        if (const char* env = std::getenv("BB_PRESENT_OWN_QUEUE"); env && env[0] != '\0') {
+            return env[0] != '0';
+        }
+        // Separate present queue keeps draw[N+1] from stalling vkQueuePresentKHR on AMD/Intel
+        // Windows WDDM; keep shared by default on NVIDIA where a 2nd graphics queue can cost FPS
+        // on Optimus/mobile drivers (opt-in via BB_PRESENT_OWN_QUEUE=1).
+        return properties.vendorID != 0x10de;
+    }();
+    const u32 gfx_queues_created =
+        (want_own_present_queue && graphics->queueCount >= 2u) ? 2u : 1u;
+    present_queue_dedicated_gfx = (gfx_queues_created >= 2u);
+    static constexpr std::array<float, 4> queue_priorities{1.0f, 1.0f, 1.0f, 1.0f};
     std::vector<vk::DeviceQueueCreateInfo> queues{{
         .queueFamilyIndex = graphics_family,
-        .queueCount = 1,
+        .queueCount = gfx_queues_created,
         .pQueuePriorities = queue_priorities.data(),
     }};
     const bool want_readback = [] {
@@ -427,16 +457,23 @@ void Instance::CreateDevice() {
         const char* env = std::getenv("BB_ASYNC_COMPUTE");
         return !env || env[0] != '0';
     }();
+    const bool want_compute_present_candidate =
+        want_own_present_queue && !present_queue_dedicated_gfx;
     u32 compute_queues_created = 0;
-    if (want_readback || want_async_compute) {
+    u32 compute_family_idx = NoFamily;
+    if (want_readback || want_async_compute || want_compute_present_candidate) {
         const auto compute = std::ranges::find_if(families, [](const auto& family) {
             return !(family.queueFlags & vk::QueueFlagBits::eGraphics) &&
                    (family.queueFlags & vk::QueueFlagBits::eCompute) && family.queueCount > 0;
         });
         if (compute != families.end()) {
             const u32 comp_family = u32(compute - families.begin());
-            const u32 wanted = (want_readback ? 1u : 0u) + (want_async_compute ? 1u : 0u);
-            compute_queues_created = std::min<u32>(wanted, compute->queueCount);
+            compute_family_idx = comp_family;
+            const u32 wanted = (want_readback ? 1u : 0u) + (want_async_compute ? 1u : 0u) +
+                               (want_compute_present_candidate ? 1u : 0u);
+            compute_queues_created =
+                std::min<u32>(std::min<u32>(wanted, u32(queue_priorities.size())),
+                              compute->queueCount);
             if (want_readback) {
                 readback_family = comp_family;
             }
@@ -762,6 +799,13 @@ void Instance::CreateDevice() {
         dlss->Initialize(*instance, physical_device, *device);
     }
     graphics_queue = device->getQueue(graphics_family, 0);
+    if (present_queue_dedicated_gfx) {
+        present_queue = device->getQueue(graphics_family, 1);
+        std::printf("Present queue: family %u queue 1 (dedicated graphics, BB_PRESENT_OWN_QUEUE=0 to share)\n",
+                    graphics_family);
+    } else {
+        present_queue = graphics_queue;
+    }
     if (readback_family != NoFamily) {
         readback_queue = device->getQueue(readback_family, 0);
         LOG_INFO(Render_Vulkan, "Readback queue: family {}", readback_family);
@@ -774,6 +818,23 @@ void Instance::CreateDevice() {
         std::printf("Async compute queue: family %u queue %u (%s, BB_ASYNC_COMPUTE=0 to disable)\n",
                     async_compute_family, queue_idx,
                     async_compute_shared_with_readback ? "shared-mutex" : "dedicated");
+    }
+    if (want_compute_present_candidate && compute_family_idx != NoFamily &&
+        compute_queues_created >= 1u) {
+        const u32 base_comp_used = (readback_family != NoFamily ? 1u : 0u) +
+                                   (async_compute_family != NoFamily ? 1u : 0u);
+        present_candidate_family = compute_family_idx;
+        if (compute_queues_created > base_comp_used) {
+            present_candidate_queue = device->getQueue(compute_family_idx, base_comp_used);
+            present_candidate_shared_with_readback = false;
+        } else if (readback_family != NoFamily) {
+            // Share queue 0 with FastReadback (0/f in steady gameplay, never submits draw[N+1])
+            // under shared_compute_queue_mutex so vkQueuePresentKHR stays off graphics_queue.
+            present_candidate_queue = readback_queue;
+            present_candidate_shared_with_readback = true;
+        } else {
+            present_candidate_family = NoFamily;
+        }
     }
 }
 

@@ -496,7 +496,7 @@ if (WIN32)
     target_compile_definitions(bb-probe PRIVATE BB_HOST_BUILDING)
     target_include_directories(bb-probe PRIVATE .. ../src)
     target_compile_options(bb-probe PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>)
-    target_link_libraries(bb-probe PRIVATE bbgpu "${BB_GX_ENGINE_ARCHIVE}" bbgpu bbatrac9 pthread ws2_32 bcrypt dbghelp winmm ole32 onecore
+    target_link_libraries(bb-probe PRIVATE bbgpu "${BB_GX_ENGINE_ARCHIVE}" bbgpu bbatrac9 pthread ws2_32 bcrypt dbghelp winmm ole32 onecore gdi32 user32
         ${Vulkan_LIBRARIES})
     # Plain -l names in the packages' CMake files (Zydis: Zycore) are found in the sysroot.
     foreach(root ${CMAKE_FIND_ROOT_PATH})

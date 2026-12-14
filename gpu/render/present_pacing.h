@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -37,6 +38,56 @@ struct Selection {
     Mode mode = Mode::Off;
     std::uint64_t period_ns = 0;
 };
+
+/// Optional hardware VBlank phase anchor (populated on Windows non-VRR FIFO via
+/// D3DKMTWaitForVerticalBlankEvent). When `active` and `period_ns` is an integer multiple >= 2x of
+/// `refresh_ns` (e.g. 60@120 Hz, 60@180 Hz, 60@240 Hz), snaps paced FullCap targets to `phase_frac`
+/// (default +25%) after VBlank so normal jitter never crosses a VBlank edge into 8.3/25 ms judder.
+struct VblankAnchor {
+    std::uint64_t last_vblank_ns = 0; ///< Monotonic timestamp of the latest hardware VBlank
+    std::uint64_t refresh_ns = 0;     ///< Smoothed hardware VBlank interval (ns), 0 if unknown/VRR
+    double phase_frac = 0.25;         ///< Target phase within refresh interval (0.25 = +25% post-VBlank)
+    bool active = false;
+};
+
+/// Snaps `target_ns` onto the nearest safe post-VBlank phase when `period_ns` is an integer
+/// multiple >= 2x of `vb.refresh_ns`. Never returns < `ready_ns` or > `ready_ns + max_hold_ns`.
+inline std::uint64_t SnapTargetToVblankPhase(std::uint64_t target_ns, std::uint64_t ready_ns,
+                                             std::uint64_t period_ns, std::uint64_t max_hold_ns,
+                                             const VblankAnchor& vb) noexcept {
+    if (!vb.active || vb.refresh_ns == 0ull || vb.last_vblank_ns == 0ull ||
+        target_ns < vb.last_vblank_ns || (target_ns - vb.last_vblank_ns) > 150'000'000ull) {
+        return target_ns;
+    }
+    const double r = static_cast<double>(vb.refresh_ns);
+    const double k = std::round(static_cast<double>(period_ns) / r);
+    // Only lock integer divisors >= 2x (60@120, 60@180, 30@60, 72@144, etc.). Non-multiples
+    // (90@120 Hz) and 1x (Mode::FifoAtRefresh) must stay untouched.
+    if (k < 2.0 || std::fabs(static_cast<double>(period_ns) - k * r) >= r * 0.02 * k) {
+        return target_ns;
+    }
+    const double frac = std::clamp(vb.phase_frac, 0.05, 0.50);
+    const double phase0 = static_cast<double>(vb.last_vblank_ns) + r * frac;
+    const double m = std::round((static_cast<double>(target_ns) - phase0) / r);
+    const double snapped_d = phase0 + m * r;
+    if (snapped_d <= 0.0) {
+        return target_ns;
+    }
+    std::uint64_t snapped_ns = static_cast<std::uint64_t>(snapped_d);
+    if (snapped_ns < ready_ns) {
+        // Ready already passed the target +25% slot: if still safely before the next VBlank
+        // cliff (< +80% of refresh), present immediately at ready_ns; only step to the next
+        // +25% slot if ready_ns landed right on the VBlank cliff (>= +80%).
+        const std::uint64_t late_ns = ready_ns - snapped_ns;
+        const std::uint64_t cliff_ns = static_cast<std::uint64_t>(r * 0.55);
+        if (late_ns < cliff_ns) {
+            return ready_ns;
+        }
+        snapped_ns += vb.refresh_ns;
+    }
+    const std::uint64_t cap_ns = ready_ns + max_hold_ns;
+    return std::max(ready_ns, std::min(snapped_ns, cap_ns));
+}
 
 /// Selects the active present-pacing mode and base period (ns) for a swapchain present slot.
 inline constexpr Selection SelectMode(bool is_fifo, std::uint64_t target_period_ns, int display_hz,
@@ -95,9 +146,10 @@ public:
     }
 
     /// Computes the earliest monotonic timestamp (ns) at which the ready frame should proceed to
-    /// swapchain acquire & present. Always returns >= `ready_ns`.
+    /// swapchain present. Always returns >= `ready_ns`.
     std::uint64_t ComputeTarget(std::uint64_t sim_start_ns, std::uint64_t ready_ns, Mode mode,
-                                std::uint64_t period_ns, std::uint32_t queued_before) noexcept {
+                                std::uint64_t period_ns, std::uint32_t queued_before,
+                                const VblankAnchor* vblank = nullptr) noexcept {
         if (mode == Mode::Off || period_ns == 0ull) {
             return ready_ns;
         }
@@ -210,7 +262,16 @@ public:
         if (has_last_shown_) {
             desired_ns = std::min(desired_ns, std::max(ready_ns, last_shown_ns_ + period_ns));
         }
-        return std::max(ready_ns, desired_ns);
+        desired_ns = std::max(ready_ns, desired_ns);
+        if (vblank && vblank->active && queued_before < 2u) {
+            // Allow a bounded one-time phase shift (<= refresh/2) off a VBlank cliff so integer
+            // divisor FIFO caps (60@120/180/240 Hz) lock cleanly at +25% post-VBlank.
+            const std::uint64_t vblank_hold_ns =
+                std::min<std::uint64_t>(kMaxSingleHoldNs, max_hold_ns + (vblank->refresh_ns / 2ull));
+            desired_ns =
+                SnapTargetToVblankPhase(desired_ns, ready_ns, period_ns, vblank_hold_ns, *vblank);
+        }
+        return desired_ns;
     }
 
     /// Records the actual monotonic time at which the paced slot completed (post-sleep in FullCap,

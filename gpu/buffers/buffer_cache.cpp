@@ -248,7 +248,7 @@ public:
     explicit FastReadback(const Vulkan::Instance& instance)
         : device{instance.GetDevice()}, queue{instance.GetReadbackQueue()},
           allocator{instance.GetAllocator()},
-          shared_queue_mutex{instance.IsAsyncComputeSharedWithReadback()
+          shared_queue_mutex{instance.IsReadbackQueueShared()
                                  ? &instance.GetSharedComputeQueueMutex()
                                  : nullptr} {
         if (!queue) {

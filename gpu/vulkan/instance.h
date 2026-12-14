@@ -57,19 +57,37 @@ public:
         active_world_bc_pool.fetch_xor(1u, std::memory_order_relaxed);
     }
 
-    // Queues. Presenting goes through the graphics queue.
+    // Queues. Presenting uses a dedicated queue when available on non-NVIDIA GPUs (or
+    // BB_PRESENT_OWN_QUEUE=1): graphics_family queue 1 when queueCount >= 2, else an eligible
+    // compute-family queue verified for surface support by Swapchain.
     static constexpr u32 NoFamily = ~0u;
     u32 GetGraphicsQueueFamilyIndex() const {
         return graphics_family;
     }
     u32 GetPresentQueueFamilyIndex() const {
-        return graphics_family;
+        return present_family;
     }
     vk::Queue GetGraphicsQueue() const {
         return graphics_queue;
     }
     vk::Queue GetPresentQueue() const {
-        return graphics_queue;
+        return present_queue;
+    }
+    /// True when graphics_family exposed >= 2 queues and queue 1 is reserved for present_scheduler
+    /// + vkQueuePresentKHR (zero mutex contention with draw_scheduler, zero cross-family sharing).
+    bool HasDedicatedPresentGraphicsQueue() const noexcept {
+        return present_queue_dedicated_gfx;
+    }
+    /// Optional non-graphics queue (e.g. compute family) reserved for vkQueuePresentKHR when
+    /// graphics_family exposes only 1 queue. Swapchain checks getSurfaceSupportKHR before use.
+    vk::Queue GetPresentCandidateQueue() const noexcept {
+        return present_candidate_queue;
+    }
+    u32 GetPresentCandidateFamilyIndex() const noexcept {
+        return present_candidate_family;
+    }
+    bool IsPresentCandidateSharedWithReadback() const noexcept {
+        return present_candidate_shared_with_readback;
     }
     /// A queue of a compute family without graphics (null when there is none or with
     /// BB_READBACK_QUEUE=0), for reading back finished GPU writes without waiting behind frames.
@@ -89,6 +107,9 @@ public:
     }
     bool IsAsyncComputeSharedWithReadback() const noexcept {
         return async_compute_shared_with_readback;
+    }
+    bool IsReadbackQueueShared() const noexcept {
+        return async_compute_shared_with_readback || present_candidate_shared_with_readback;
     }
     std::mutex& GetSharedComputeQueueMutex() const noexcept {
         return shared_compute_queue_mutex;
@@ -452,11 +473,17 @@ private:
     std::array<VmaPool, 2> world_bc_pools{};
     mutable std::atomic<u32> active_world_bc_pool{0};
     vk::Queue graphics_queue;
+    vk::Queue present_queue;
+    vk::Queue present_candidate_queue;
     vk::Queue readback_queue;
     vk::Queue async_compute_queue;
     u32 graphics_family = 0;
+    u32 present_family = 0;
+    u32 present_candidate_family = NoFamily;
     u32 readback_family = NoFamily;
     u32 async_compute_family = NoFamily;
+    bool present_queue_dedicated_gfx = false;
+    bool present_candidate_shared_with_readback = false;
     bool async_compute_shared_with_readback = false;
     mutable std::mutex shared_compute_queue_mutex;
 

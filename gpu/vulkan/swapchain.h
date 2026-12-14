@@ -4,6 +4,7 @@
 // minimised (0x0) window keeps the old one until it is back.
 #pragma once
 
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -126,6 +127,12 @@ public:
         }
     }
 
+    /// True when Swapchain::Present() submits to the shared draw graphics queue (caller must
+    /// hold Scheduler::submit_mutex around Present()). False when using a dedicated present queue.
+    bool PresentUsesGraphicsQueue() const noexcept {
+        return active_present_uses_graphics_queue;
+    }
+
 private:
     void ChooseFormat();
     void ChoosePresentMode();
@@ -150,6 +157,10 @@ private:
     std::vector<vk::Semaphore> present_ready; ///< per swapchain image
     std::vector<u64> image_submit_ticks;      ///< present_scheduler tick signaling present_ready[img]
     vk::Fence acquire_fence{};                ///< ensures WSI finished prior present before reuse
+    vk::Queue active_present_queue{};
+    u32 active_present_family = 0;
+    bool active_present_uses_graphics_queue = true;
+    std::mutex* active_present_shared_mutex = nullptr;
     bool present_timing_active = false;
     bool pt_same_clock_as_host = false;
     u32 pt_stage_queries = 0;

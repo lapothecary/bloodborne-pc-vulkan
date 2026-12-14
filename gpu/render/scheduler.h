@@ -126,7 +126,10 @@ using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 class Scheduler {
 public:
     /// `threaded_recording`: commands passed to Record() are recorded by recording threads.
-    explicit Scheduler(const Instance& instance, bool threaded_recording = false);
+    /// `use_present_queue`: submits to `instance.GetPresentQueue()` when a dedicated graphics
+    /// present queue is available (bypassing `Scheduler::submit_mutex`).
+    explicit Scheduler(const Instance& instance, bool threaded_recording = false,
+                       bool use_present_queue = false);
     ~Scheduler();
 
     /// Submits what was recorded (it signals the current tick, with `info`'s waits and
@@ -779,6 +782,8 @@ private:
 
 private:
     const Instance& instance;
+    vk::Queue submit_queue;
+    bool uses_dedicated_present_queue = false;
     u32 crumb_stream = 0; ///< GPU breadcrumbs (vk_breadcrumbs.h)
     Semaphore work_semaphore;
     struct ReorderBucket {

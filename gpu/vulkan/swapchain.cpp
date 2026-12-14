@@ -171,8 +171,32 @@ void Swapchain::Create(u32 width_, u32 height_) {
     LowLatency::DetachSwapchain();
     DestroyResources();
     const vk::Device device = instance.GetDevice();
-    const std::array families = {instance.GetGraphicsQueueFamilyIndex(),
-                                 instance.GetPresentQueueFamilyIndex()};
+    active_present_queue = instance.GetGraphicsQueue();
+    active_present_family = instance.GetGraphicsQueueFamilyIndex();
+    active_present_uses_graphics_queue = true;
+    active_present_shared_mutex = nullptr;
+    const char* present_queue_tag = "shared-gfx";
+    if (instance.HasDedicatedPresentGraphicsQueue()) {
+        active_present_queue = instance.GetPresentQueue();
+        active_present_family = instance.GetGraphicsQueueFamilyIndex();
+        active_present_uses_graphics_queue = false;
+        present_queue_tag = "own-gfx-q1";
+    } else if (instance.GetPresentCandidateQueue() &&
+               instance.GetPresentCandidateFamilyIndex() != Instance::NoFamily) {
+        const auto [sup_res, supported] = instance.GetPhysicalDevice().getSurfaceSupportKHR(
+            instance.GetPresentCandidateFamilyIndex(), surface);
+        if (sup_res == vk::Result::eSuccess && supported == vk::True) {
+            active_present_queue = instance.GetPresentCandidateQueue();
+            active_present_family = instance.GetPresentCandidateFamilyIndex();
+            active_present_uses_graphics_queue = false;
+            active_present_shared_mutex = instance.IsPresentCandidateSharedWithReadback()
+                                              ? &instance.GetSharedComputeQueueMutex()
+                                              : nullptr;
+            present_queue_tag =
+                active_present_shared_mutex ? "own-comp-shared-rb" : "own-comp";
+        }
+    }
+    const std::array families = {instance.GetGraphicsQueueFamilyIndex(), active_present_family};
     const bool exclusive = families[0] == families[1];
     const auto format = use_hdr ? HdrFormat : sdr_format;
     const vk::SwapchainKHR old = swapchain;
@@ -254,6 +278,15 @@ void Swapchain::Create(u32 width_, u32 height_) {
         create_info.flags = {};
         create_info.imageSharingMode = vk::SharingMode::eExclusive;
         create_info.queueFamilyIndexCount = 1u;
+        if (!exclusive) {
+            // Fell back from concurrent cross-family sharing to exclusive graphics-family images:
+            // present must stay on graphics_queue under Scheduler::submit_mutex.
+            active_present_queue = instance.GetGraphicsQueue();
+            active_present_family = instance.GetGraphicsQueueFamilyIndex();
+            active_present_uses_graphics_queue = true;
+            active_present_shared_mutex = nullptr;
+            present_queue_tag = "shared-gfx-fb";
+        }
 #if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
     defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
     defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
@@ -350,9 +383,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
     images = Check<"get swapchain images">(device.getSwapchainImagesKHR(swapchain));
     const u32 requested_images = image_count;
     image_count = u32(images.size());
-    std::printf("Swapchain: %ux%u, %s, %u images (requested %u), HDR=%d\n", extent.width,
-                extent.height, vk::to_string(present_mode).c_str(), image_count, requested_images,
-                use_hdr ? 1 : 0);
+    std::printf("Swapchain: %ux%u, %s, %u images (requested %u), HDR=%d, presentQ=fam%u(%s)\n",
+                extent.width, extent.height, vk::to_string(present_mode).c_str(), image_count,
+                requested_images, use_hdr ? 1 : 0, active_present_family, present_queue_tag);
     views.resize(image_count);
     const u32 acquire_count = std::max(image_count, 8u);
     acquired.resize(acquire_count);
@@ -554,7 +587,16 @@ bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
 #else
     (void)request_timing;
 #endif
-    vk::Result result = instance.GetPresentQueue().presentKHR(info);
+    const vk::Queue pres_q =
+        active_present_queue ? active_present_queue : instance.GetPresentQueue();
+    auto submit_present = [&]() -> vk::Result {
+        if (active_present_shared_mutex) {
+            std::scoped_lock lk{*active_present_shared_mutex};
+            return pres_q.presentKHR(info);
+        }
+        return pres_q.presentKHR(info);
+    };
+    vk::Result result = submit_present();
 #if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
     defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
     defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
@@ -564,7 +606,7 @@ bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
         // never abort presentation.
         info.pNext = nullptr;
         timing_pid = 0;
-        result = instance.GetPresentQueue().presentKHR(info);
+        result = submit_present();
     }
     if (out_timing_present_id && timing_pid != 0 &&
         (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)) {

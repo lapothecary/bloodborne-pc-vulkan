@@ -16,6 +16,7 @@
 #include "platform/videoout/videoout.h"
 #include "render/present_passes.h"
 #include "render/splash_screen.h"
+#include "render/win32_vblank_watch.h"
 #include "vulkan/instance.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
@@ -129,6 +130,7 @@ private:
     std::unique_ptr<Rasterizer> rasterizer;
     VideoCore::TextureCache& texture_cache;
     EncodePass encode_pass;
+    Win32VblankWatch vblank_watch;
     std::atomic<float> gamma{1.0f};
     std::atomic<bool> hdr{false};
     std::atomic<bool> guest_hdr{false};
