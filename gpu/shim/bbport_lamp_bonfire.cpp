@@ -79,17 +79,17 @@ constexpr s32 Travel         = 1;
 constexpr s32 LevelUp        = 2;
 constexpr s32 Workshop       = 3;
 constexpr s32 MemoryAltar    = 4;
-constexpr s32 ReturnToDream  = 5;
+constexpr s32 Storage        = 5;
+constexpr s32 ReturnToDream  = 6;
 constexpr s32 Leave          = 99;
 } // namespace MainSlot
 
-// Workshop submenu TalkList slot IDs (Fortify, Repair, Blood Gems, Arcane Haze, Storage; max 5 rows).
+// Workshop submenu TalkList slot IDs (Fortify, Repair, Blood Gems, Arcane Haze; max 5 rows w/ Back).
 namespace WorkshopSlot {
 constexpr s32 Fortify        = 20;
 constexpr s32 Repair         = 21;
 constexpr s32 BloodGem       = 22;
 constexpr s32 ArcaneHaze     = 24;
-constexpr s32 Storage        = 25;
 constexpr s32 Back           = 99;
 } // namespace WorkshopSlot
 
@@ -180,6 +180,7 @@ using ChrSetDisableFn        = void (BB_GAME_ABI*)(void*, u8);
 using EnemyRespawnFn         = u8 (BB_GAME_ABI*)(void*, const float*, const float*, u8);
 using RequestBonfireResetFn  = void (BB_GAME_ABI*)(void*);
 using ChrWetClearBloodFn     = void (BB_GAME_ABI*)(void*);
+using PaintTargetClearFn     = void (BB_GAME_ABI*)(void*, u32);
 using WorldDecalBlockClearFn = void (BB_GAME_ABI*)(void*);
 using PtrFromPtrGuestFn      = u64 (BB_GAME_ABI*)(void*);
 using GetActiveMenuMaskFn    = u32 (BB_GAME_ABI*)();
@@ -201,6 +202,7 @@ struct SeamlessResetReport {
     int  traps           = 0;
     int  decal_blocks    = 0;
     bool hunter_blood    = false;
+    int  paint_targets   = 0;
     int  boss_protected  = 0;
     bool native_pending  = false;
     bool native_done     = false;
@@ -249,6 +251,8 @@ MenuHandle       g_menu_handle{};
 bool             g_menu_seen_open = false;
 Clock::time_point g_phase_start{};
 SeamlessResetReport g_reset_report{};
+bool             g_paint_rate_boosted = false;
+s32              g_saved_paint_rate = 1;
 std::array<DisabledEnemySlot, 512> g_disabled_enemy_slots{};
 std::size_t      g_disabled_enemy_count = 0;
 
@@ -727,33 +731,122 @@ void ResetRegularEnemiesInPlace(u64 base, EnemyResetStats& st) noexcept {
     }
 }
 
-bool ClearLocalPlayerBlood(u64 base) noexcept {
+void BoostPaintDecalDrainRate(u64 base) noexcept {
+    if (base == 0 || g_paint_rate_boosted) {
+        return;
+    }
+    s32 cur = 0;
+    if (SafeRead(base + Vma::PaintDecalPerFramePtr, cur) && cur >= 1 && cur < 16) {
+        g_saved_paint_rate = cur;
+        const s32 boosted = 16;
+        if (SafeWrite(base + Vma::PaintDecalPerFramePtr, boosted)) {
+            g_paint_rate_boosted = true;
+        }
+    }
+}
+
+void RestorePaintDecalDrainRate(u64 base) noexcept {
+    if (!g_paint_rate_boosted) {
+        return;
+    }
+    if (base != 0) {
+        SafeWrite(base + Vma::PaintDecalPerFramePtr, g_saved_paint_rate);
+    }
+    g_paint_rate_boosted = false;
+}
+
+bool ClearLocalPlayerBlood(u64 base, int& out_paint_targets) noexcept {
+    out_paint_targets = 0;
     u64 world_chr_man = 0;
     u64 local_player = 0;
+    if (!SafeRead(base + Vma::WorldChrManPtr, world_chr_man) || world_chr_man < 0x10000ull ||
+        !SafeReadAt(world_chr_man, 0x60u, local_player) || local_player < 0x10000ull) {
+        return false;
+    }
+
+    // 1. Clear temporary wetness/blood overlay nodes linked on ChrIns +0x2A8 via
+    //    ChrWetAspectModule::ClearBlood (0x01A52CC0).
+    bool wet_cleared = false;
     u64 modules = 0;
     u64 wet_mod = 0;
-    if (!SafeRead(base + Vma::WorldChrManPtr, world_chr_man) || world_chr_man < 0x10000ull ||
-        !SafeReadAt(world_chr_man, 0x60u, local_player) || local_player < 0x10000ull ||
-        !SafeReadAt(local_player, 0x3B0u, modules) || modules < 0x10000ull ||
-        !SafeReadAt(modules, 0xB0u, wet_mod) || wet_mod < 0x10000ull) {
-        return false;
+    if (SafeReadAt(local_player, 0x3B0u, modules) && modules >= 0x10000ull &&
+        SafeReadAt(modules, 0xB0u, wet_mod) && wet_mod >= 0x10000ull) {
+        u8 pending_flags = 0;
+        if (SafeReadAt(wet_mod, 0x26u, pending_flags) && (pending_flags & 0x01u) != 0u) {
+            const u8 cleared = static_cast<u8>(pending_flags & ~0x01u);
+            SafeWriteAt(wet_mod, 0x26u, cleared);
+        }
+        u64 owner_chr = 0;
+        if (SafeReadAt(wet_mod, 0x08u, owner_chr) && owner_chr == local_player) {
+            auto clear_fn = reinterpret_cast<ChrWetClearBloodFn>(base + Vma::ChrWetClearBlood);
+            clear_fn(reinterpret_cast<void*>(wet_mod));
+            wet_cleared = true;
+        }
     }
-    // Clear any pending blood-splash matrix queued at wet_mod +0x26 bit 0.
-    u8 pending_flags = 0;
-    if (SafeReadAt(wet_mod, 0x26u, pending_flags) && (pending_flags & 0x01u) != 0u) {
-        const u8 cleared = static_cast<u8>(pending_flags & ~0x01u);
-        SafeWriteAt(wet_mod, 0x26u, cleared);
+
+    // 2. Clear Bloodborne's persistent UV-space blood splatters (GXPaintDecalTarget) on the
+    //    Hunter's primary ChrModelIns (+0x48) AND all 24 EquipModelHolder slots (+0x4D0:
+    //    hat/head, face, hair, coat/chest, gloves, boots, right/left trick weapons).
+    //    Exact same call path as EnemyIns::Respawn (0x018E7BBC) and EquipModelHolder (0x01C9DC2C):
+    //      GXFlverModel* flver = [model + 0x10]
+    //      GXPaintDecalTarget* pt = [flver + 0x480]
+    //      GXPaintDecalTarget::Clear(pt, 0xFFFF)
+    std::array<u64, 32> paint_targets{};
+    std::size_t paint_count = 0;
+    auto collect_model_paint_target = [&](u64 model_ins) noexcept {
+        if (model_ins < 0x10000ull || paint_count >= paint_targets.size()) {
+            return;
+        }
+        u64 flver = 0;
+        u64 pt = 0;
+        u64 mgr = 0;
+        u64 q_begin = 0;
+        u64 q_end = 0;
+        if (!SafeReadAt(model_ins, 0x10u, flver) || flver < 0x10000ull ||
+            !SafeReadAt(flver, 0x480u, pt) || pt < 0x10000ull ||
+            !SafeReadAt(pt, 0x18u, mgr) || mgr < 0x10000ull ||
+            !SafeReadAt(mgr, 0x20u, q_begin) || !SafeReadAt(mgr, 0x28u, q_end)) {
+            return;
+        }
+        for (std::size_t i = 0; i < paint_count; ++i) {
+            if (paint_targets[i] == pt) {
+                return;
+            }
+        }
+        paint_targets[paint_count++] = pt;
+    };
+
+    u64 primary_model = 0;
+    if (SafeReadAt(local_player, 0x48u, primary_model)) {
+        collect_model_paint_target(primary_model);
     }
-    // Verify wet_mod +0x08 points back to local_player before invoking native clear.
-    u64 owner_chr = 0;
-    if (!SafeReadAt(wet_mod, 0x08u, owner_chr) || owner_chr != local_player) {
-        return false;
+    u64 equip_holder = 0;
+    if (SafeReadAt(local_player, Vma::PlayerEquipHolderOff, equip_holder) &&
+        equip_holder >= 0x10000ull) {
+        u64 holder_primary = 0;
+        if (SafeReadAt(equip_holder, 0x08u, holder_primary)) {
+            collect_model_paint_target(holder_primary);
+        }
+        for (std::size_t slot = 0; slot < Vma::PlayerEquipSlotCount; ++slot) {
+            u64 slot_model = 0;
+            if (SafeReadAt(equip_holder, 0x28u + slot * sizeof(u64), slot_model)) {
+                collect_model_paint_target(slot_model);
+            }
+        }
     }
-    // Native ChrWetAspectModule::ClearBlood (0x01A52CC0): frees all temporary blood/wetness
-    // overlay nodes linked on ChrIns +0x2A8 (same loop used by ChrIns::SetDisable 0x018C6390).
-    auto clear_fn = reinterpret_cast<ChrWetClearBloodFn>(base + Vma::ChrWetClearBlood);
-    clear_fn(reinterpret_cast<void*>(wet_mod));
-    return true;
+
+    if (paint_count > 0) {
+        // Temporarily bump g_GXPaintDecalCountPerFrame (default=1 -> 16) while the black screen
+        // is up so every Hunter armor/face/weapon paint-clear executes in 1-2 frames behind black.
+        BoostPaintDecalDrainRate(base);
+        auto clear_paint_fn = reinterpret_cast<PaintTargetClearFn>(base + Vma::PaintTargetClear);
+        for (std::size_t i = 0; i < paint_count; ++i) {
+            clear_paint_fn(reinterpret_cast<void*>(paint_targets[i]), 0xFFFFu);
+        }
+        out_paint_targets = static_cast<int>(paint_count);
+    }
+
+    return wet_cleared || paint_count > 0;
 }
 
 int ClearAllWorldDecals(u64 base) noexcept {
@@ -1305,7 +1398,7 @@ void ExecuteSeamlessAreaReset(u64 base) noexcept {
     g_reset_report = {};
     g_reset_report.started = Clock::now();
     ExecuteLiveRecoverAndRefill(base);
-    g_reset_report.hunter_blood  = ClearLocalPlayerBlood(base);
+    g_reset_report.hunter_blood  = ClearLocalPlayerBlood(base, g_reset_report.paint_targets);
     g_reset_report.decal_blocks  = ClearAllWorldDecals(base);
     g_reset_report.destructibles = ResetBrokenDestructiblesInPlace(base);
     g_reset_report.traps         = ResetRepeatableEmevdTrapObjects(base);
@@ -1323,9 +1416,10 @@ void ExecuteSeamlessAreaReset(u64 base) noexcept {
     g_reset_report.native_done = true;
     std::fprintf(stderr,
                  "[bb-lamp] Fallback in-place area reset: destructibles=%d, traps=%d, decals=%d, "
-                 "hunter_blood=%d, enemies=%d (alive=%d, revived=%d)\n",
+                 "hunter_blood=%d (paint=%d), enemies=%d (alive=%d, revived=%d)\n",
                  g_reset_report.destructibles, g_reset_report.traps, g_reset_report.decal_blocks,
-                 g_reset_report.hunter_blood ? 1 : 0, st.alive + st.revived, st.alive, st.revived);
+                 g_reset_report.hunter_blood ? 1 : 0, g_reset_report.paint_targets,
+                 st.alive + st.revived, st.alive, st.revived);
 }
 
 float SmoothCosine01(double t) noexcept {
@@ -1962,6 +2056,7 @@ void TransitionTo(Phase next) noexcept {
 }
 
 void AbortToIdle(u64 base, bool stand_up) noexcept {
+    RestorePaintDecalDrainRate(base);
     g_pending_fade_in = false;
     g_fade_in_active = false;
     g_fade_alpha.store(0.0f, std::memory_order_release);
@@ -1996,6 +2091,7 @@ void ExecuteWarpToReturnPoint(u64 base, s32 return_point_id) noexcept {
                  return_point_id, ReadCurrentPackedMap(base), pos[0], pos[1], pos[2]);
     g_pending_fade_in = false;
     g_fade_in_active = false;
+    RestorePaintDecalDrainRate(base);
     ReleaseLocalPlayerRestLock(base);
     ClearTalkList(base);
     g_kneeling_started = false;
@@ -2107,11 +2203,11 @@ void BB_GAME_ABI OnSetEventFlag(u64, const Core::GuestRegisterSnapshot* regs) {
     CaptureLocalPlayerPose(base, lamp_obj_eid);
     g_menu_handle = {};
     TransitionTo(Phase::SeamlessFadeOut);
-    // Grant frame-0 full invulnerability (NoDead|NoDamage|NoHit|NoMove|NoAttack) and immediately
-    // cure Poison / Rapid Poison / Frenzy / Beasthood + restore HP/Stamina the instant Rest is
-    // pressed so no incoming hit or DoT tick can hurt or stagger the Hunter during fade-out.
+    // Grant frame-0 full invulnerability (NoDead|NoDamage|NoHit|NoMove|NoAttack) the instant Rest
+    // is pressed so no incoming hit or DoT tick can kill, hurt, or stagger the Hunter during the
+    // 1.1s fade-out; defer HP/Stamina/status/vials restoration until the screen is 100% black inside
+    // Phase::SeamlessHoldBlack -> ExecuteSeamlessAreaReset -> ExecuteLiveRecoverAndRefill.
     ApplyLocalPlayerRestLock(base);
-    ExecuteImmediateRecoverAndCure(base);
 
     float pos[3]{};
     ReadLocalPlayerPos(base, pos);
@@ -2158,6 +2254,14 @@ bool NeedsTick() noexcept {
 
 bool IsSessionActive() noexcept {
     return g_session_active.load(std::memory_order_relaxed);
+}
+
+void AbortSessionForExternalWarp() noexcept {
+    if (g_phase == Phase::Idle) {
+        return;
+    }
+    const u64 base = g_image_base.load(std::memory_order_acquire);
+    AbortToIdle(base, false);
 }
 
 float GetFadeAlpha() noexcept {
@@ -2283,16 +2387,18 @@ void TickOnGameThread() noexcept {
                 g_reset_report.native_done = true;
                 std::fprintf(stderr,
                              "[bb-lamp] Native bonfire reset done in %lld ms (state=%d): "
-                             "destructibles=%d, traps=%d, decal_blocks=%d, hunter_blood=%d, "
+                             "destructibles=%d, traps=%d, decal_blocks=%d, hunter_blood=%d (paint=%d), "
                              "boss_protected=%d, kept_disabled=%d\n",
                              static_cast<long long>(reset_ms), state,
                              g_reset_report.destructibles, g_reset_report.traps,
                              g_reset_report.decal_blocks, g_reset_report.hunter_blood ? 1 : 0,
+                             g_reset_report.paint_targets,
                              g_reset_report.boss_protected, kept_disabled);
             }
         }
         if (g_hold_actions_done && elapsed_ms >= static_cast<long long>(kHoldBlackMs) &&
             (!g_reset_report.native_pending || g_reset_report.native_done)) {
+            RestorePaintDecalDrainRate(base);
             g_pending_fade_in = true;
             TransitionTo(Phase::OpenMainMenu);
         }
@@ -2328,6 +2434,8 @@ void TickOnGameThread() noexcept {
             PushTalkListEntry(base, MainSlot::MemoryAltar, Fmg30::MemoryAltar, 0);
             ++rows;
         }
+        PushTalkListEntry(base, MainSlot::Storage, Fmg30::Storage, 0);
+        ++rows;
         PushTalkListEntry(base, MainSlot::ReturnToDream, Fmg30::ReturnToHuntersDream, 0);
         ++rows;
         PushTalkListEntry(base, MainSlot::Leave, Fmg30::Leave, 0);
@@ -2384,6 +2492,10 @@ void TickOnGameThread() noexcept {
             g_pending_modal_kind = ModalMenuKind::MemoryAltar;
             g_modal_return_phase = Phase::OpenMainMenu;
             TransitionTo(Phase::OpenModalMenu);
+        } else if (choice == MainSlot::Storage) {
+            g_pending_modal_kind = ModalMenuKind::Storage;
+            g_modal_return_phase = Phase::OpenMainMenu;
+            TransitionTo(Phase::OpenModalMenu);
         } else if (choice == MainSlot::ReturnToDream) {
             const bool first_visit = QueryEventFlag(base, ProgFlag::FirstDreamVisit);
             g_pending_warp_dest = first_visit ? kDreamFirstVisitBonfireId : g_active_dream_dest;
@@ -2421,8 +2533,6 @@ void TickOnGameThread() noexcept {
             PushTalkListEntry(base, WorkshopSlot::ArcaneHaze, Fmg30::ArcaneHaze, 0);
             ++rows;
         }
-        PushTalkListEntry(base, WorkshopSlot::Storage, Fmg30::Storage, 0);
-        ++rows;
         PushTalkListEntry(base, WorkshopSlot::Back, Fmg30::CustomBack, 0);
         ++rows;
         if (!OpenCommandListDialog(base, rows, g_menu_handle)) {
@@ -2458,7 +2568,6 @@ void TickOnGameThread() noexcept {
         case WorkshopSlot::Repair:      modal = ModalMenuKind::RepairWeapons; break;
         case WorkshopSlot::BloodGem:    modal = ModalMenuKind::BloodGemEquip; break;
         case WorkshopSlot::ArcaneHaze:  modal = ModalMenuKind::ArcaneHaze; break;
-        case WorkshopSlot::Storage:     modal = ModalMenuKind::Storage; break;
         default: break;
         }
         if (modal != ModalMenuKind::None) {

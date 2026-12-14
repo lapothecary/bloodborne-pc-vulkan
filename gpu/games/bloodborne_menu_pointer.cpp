@@ -727,6 +727,7 @@ struct Seen {
     float x = 0.0f, y = 0.0f;
     std::int64_t ms = 0;
     std::uint64_t last_slot = ~0ull;
+    int last_cursor = -1;
 };
 Seen seen[32];
 unsigned seen_next = 0;
@@ -740,13 +741,14 @@ Seen& GetSeen(const std::uint8_t* list, float x, float y, bool& just_opened) {
                 s.x = x;
                 s.y = y;
                 s.last_slot = ~0ull;
+                s.last_cursor = -1;
             }
             s.ms = now;
             return s;
         }
     }
     Seen& s = seen[seen_next++ % 32];
-    s = {list, x, y, now, ~0ull};
+    s = {list, x, y, now, ~0ull, -1};
     just_opened = true;
     return s;
 }
@@ -978,15 +980,28 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
         return;
     }
 
+    const int cur_cursor = list.CursorIndex();
     if (just_opened) {
         std::uint64_t init_slot = ~0ull;
         if (list.ItemAt(x, y, init_slot) >= 0) {
             s.last_slot = init_slot;
         }
+        s.last_cursor = cur_cursor;
         if (!nav_hover_locked.load(std::memory_order_relaxed)) {
             nav_anchor_x.store(x, std::memory_order_relaxed);
             nav_anchor_y.store(y, std::memory_order_relaxed);
         }
+    } else if (s.last_cursor >= 0 && cur_cursor != s.last_cursor) {
+        // The game's own input (e.g. D-pad or Left Stick on Title/Options/ChrMake) moved the
+        // list cursor externally: latch the micro-jitter anchor without blocking intentional mouse
+        // sweeps or freezing hover when WASD/Left Stick is held in menus that ignore the stick.
+        s.last_cursor = cur_cursor;
+        wheel_or_nav_ms.store(NowMs(), std::memory_order_relaxed);
+        nav_anchor_x.store(x, std::memory_order_relaxed);
+        nav_anchor_y.store(y, std::memory_order_relaxed);
+        nav_hover_locked.store(true, std::memory_order_relaxed);
+    } else {
+        s.last_cursor = cur_cursor;
     }
 
     const float dx = x - s.x, dy = y - s.y;
@@ -1056,7 +1071,9 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
                     index, list.CursorIndex(), clicked ? " click" : "");
     }
     const bool ok = list.MoveTo(index, slot);
-    last_post_hover_cursor.store(list.CursorIndex(), std::memory_order_relaxed);
+    const int after_cursor = list.CursorIndex();
+    s.last_cursor = after_cursor;
+    last_post_hover_cursor.store(after_cursor, std::memory_order_relaxed);
     if (ok && clicked && !is_companion_tab_bar && !on_widgets_slider) {
         const std::uint32_t button = list.ClickButton(slot, x, y, ConfirmButton());
         presses.fetch_or(button, std::memory_order_relaxed);
@@ -1436,10 +1453,19 @@ void PS4_SYSV_ABI OnComponentSelectorUpdate(std::uint64_t,
     const bool clicked = TakeClick();
     if (just_opened) {
         s.last_slot = hit_idx >= 0 ? static_cast<std::uint64_t>(hit_idx) : ~0ull;
+        s.last_cursor = cur;
         if (!nav_hover_locked.load(std::memory_order_relaxed)) {
             nav_anchor_x.store(x, std::memory_order_relaxed);
             nav_anchor_y.store(y, std::memory_order_relaxed);
         }
+    } else if (s.last_cursor >= 0 && cur != s.last_cursor) {
+        s.last_cursor = cur;
+        wheel_or_nav_ms.store(NowMs(), std::memory_order_relaxed);
+        nav_anchor_x.store(x, std::memory_order_relaxed);
+        nav_anchor_y.store(y, std::memory_order_relaxed);
+        nav_hover_locked.store(true, std::memory_order_relaxed);
+    } else {
+        s.last_cursor = cur;
     }
     const float dx = x - s.x, dy = y - s.y;
     const bool moved = !just_opened && (dx * dx + dy * dy) >= 3.0f * 3.0f;
@@ -1454,6 +1480,7 @@ void PS4_SYSV_ABI OnComponentSelectorUpdate(std::uint64_t,
     if (clicked) {
         nav_hover_locked.store(false, std::memory_order_relaxed);
         s.last_slot = static_cast<std::uint64_t>(hit_idx);
+        s.last_cursor = hit_idx;
         // Focus the clicked row NOW (leaving `click = true`) so `BaseComponent::Update` invokes
         // this row's `SliderComponent::Update` immediately on the exact same frame!
         SelectPanelItem(panel, items_begin, count, hit_idx);
@@ -1484,6 +1511,7 @@ void PS4_SYSV_ABI OnComponentSelectorUpdate(std::uint64_t,
     }
     nav_hover_locked.store(false, std::memory_order_relaxed);
     s.last_slot = static_cast<std::uint64_t>(hit_idx);
+    s.last_cursor = hit_idx;
     SelectPanelItem(panel, items_begin, count, hit_idx);
 }
 
@@ -1824,10 +1852,14 @@ void ReadTestFile() {
 
 /// The pad state the game reads (pad thread): the pointer's presses, each held long enough for
 /// the game to see it, with a gap after.
-void OnPad(std::uint32_t* buttons, std::uint8_t* sticks) {
-    const auto off_centre = [](std::uint8_t v) { return v < 64 || v > 192; };
-    const bool raw_steering = (*buttons & (Up | Right | Down | Left)) || off_centre(sticks[0]) ||
-                              off_centre(sticks[1]);
+void OnPad(std::uint32_t* buttons, std::uint8_t* /*sticks*/) {
+    // Only D-pad buttons steer Bloodborne's Scaleform menu lists. Left Stick (WASD on keyboard)
+    // is character locomotion in in-game menus (Inventory/Equipment/Lamp CommandList) and does
+    // NOT navigate those lists — treating Left Stick as `pad_steering` froze mouse hover across
+    // every menu whenever W/A/S/D was held. Menus that DO react to Left Stick (Title/Options)
+    // are still micro-jitter guarded automatically via external cursor-change detection in
+    // `OnListUpdate` / `OnComponentSelectorUpdate`.
+    const bool raw_steering = (*buttons & (Up | Right | Down | Left)) != 0;
     ReadTestFile();
     static std::uint32_t holding = 0;
     static std::int64_t until_ms = 0, repeat_ms = 0;

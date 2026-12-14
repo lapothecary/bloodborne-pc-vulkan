@@ -120,6 +120,8 @@ struct Status {
     std::int32_t current_echoes = 0;
     std::int32_t current_hp = 0;
     std::int32_t max_hp = 0;
+    std::uint64_t unlocked_lamp_mask = 0; // Bit i = real save-file lit state of BbLampBonfire::kLamps[i]
+    std::uint32_t current_packed_map = 0; // Packed ((area<<24)|(block<<16)) of active map
     std::string last_message_en;
     std::string last_message_ru;
     bool last_error = false;
@@ -161,10 +163,17 @@ void DisableAll();
 bool QueueSetInsight(std::int32_t target_insight);
 bool QueueFullRecover();
 bool QueueKillNearbyEnemies(float radius_meters = 35.0f);
+// Queues an immediate native loading-screen warp to Hunter's Dream (2102950) or any of the 44
+// playable overworld/DLC lamps (BbLampBonfire::kLamps[i].bonfire_id). Offline-only; skips
+// departure animation, cancels Fly/NoMapHit/active lamp session, and triggers full recover/refill.
+bool QueueWarpToLamp(std::int32_t bonfire_id);
 
 Status GetStatus();
 
 // ---- Pure helpers exposed for unit testing ----
+
+// Returns true iff `bonfire_id` is Hunter's Dream (2102950) or one of the 44 verified lamp IDs.
+bool IsValidWarpDestinationId(std::int32_t bonfire_id) noexcept;
 
 // Computes the exact ChrDataModule (+0x200) bitmask requested by `t`.
 std::uint16_t ComputeDesiredChrFlags(const ToggleState& t) noexcept;

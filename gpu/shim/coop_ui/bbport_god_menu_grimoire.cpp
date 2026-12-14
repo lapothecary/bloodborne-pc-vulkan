@@ -16,6 +16,7 @@
 #include "../bbport_coop_hud.h"
 #include "../bbport_gem_studio.h"
 #include "../bbport_item_spawner.h"
+#include "../bbport_lamp_bonfire.h"
 #include "../bbport_respec.h"
 #include "../bbport_settings.h"
 #include "../bbport_ui_sfx.h"
@@ -54,9 +55,10 @@ enum TabId : int {
     TabItems    = 2,
     TabGems     = 3,
     TabRespec   = 4,
-    TabCheats   = 5,
-    TabCoop     = 6,
-    TabCount    = 7,
+    TabTravel   = 5,
+    TabCheats   = 6,
+    TabCoop     = 7,
+    TabCount    = 8,
 };
 
 struct State {
@@ -71,6 +73,11 @@ struct State {
     std::array<std::int32_t, BbRespec::StatCount> respec_stats = {10, 10, 10, 10, 10, 10};
     bool respec_initialized = false;
     std::uint64_t respec_synced_gen = 0;
+
+    // Travel tab state
+    int travel_headstone = -1; // -1 = All, 0..4 = Headstone
+    bool travel_lit_only = false;
+    char travel_search[128] = {};
 
     // Cheats tab state
     int insight_slider = 0;
@@ -722,6 +729,351 @@ void DrawRespecNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
 
 // =============================================================================
 // TAB 5: CHEATS (Native 2-Page Spread — Lit/Unlit Lantern Toggles!)
+// =============================================================================
+// TAB 5: TRAVEL (Instant Loading-Screen Warp to Hunter's Dream & All 44 Lamps)
+// =============================================================================
+void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, float y_top,
+                      float y_bot, const Callbacks& cb) {
+    const float s = l.scale;
+    const bool is_ru = (BbSettings::Get().menu_language == BbSettings::MenuLanguage::Russian);
+    BbCheats::RequestStatusRefresh();
+    const BbCheats::Status st = BbCheats::GetStatus();
+    const bool can_warp = st.hooks_ready && st.in_world && !st.online_blocked;
+
+    const float lp_x0 = l.left_x0, lp_x1 = l.left_x1;
+    const float rp_x0 = l.right_x0, rp_x1 = l.right_x1, rp_w = rp_x1 - rp_x0;
+
+    auto trigger_warp = [&](std::int32_t bonfire_id, const char* name_en, const char* name_ru) {
+        if (!can_warp) {
+            return;
+        }
+        if (BbCheats::QueueWarpToLamp(bonfire_id)) {
+            BbUiSfx::Play(BbUiSfx::Sound::Confirm);
+            if (cb.show_toast) {
+                char toast[192];
+                std::snprintf(toast, sizeof(toast),
+                              T("Warping to %s...", "Перемещение: %s..."),
+                              is_ru ? name_ru : name_en);
+                cb.show_toast(toast, 2.5f);
+            }
+            if (cb.close_menu) {
+                cb.close_menu();
+            }
+        }
+    };
+
+    // Count lit lamps per headstone from genuine save-file EventFlags.
+    int total_lit = 0;
+    std::array<int, 5> hs_lit{};
+    std::array<int, 5> hs_total{};
+    for (std::size_t i = 0; i < BbLampBonfire::kLamps.size(); ++i) {
+        const std::size_t hs = BbLampBonfire::kLamps[i].headstone;
+        if (hs < hs_total.size()) {
+            ++hs_total[hs];
+            if ((st.unlocked_lamp_mask & (1ull << i)) != 0ull) {
+                ++hs_lit[hs];
+                ++total_lit;
+            }
+        }
+    }
+
+    // ---- LEFT PAGE: EMERGENCY HUNTER'S DREAM + HEADSTONE CATEGORIES ----
+    const char* badge = st.online_blocked
+                            ? T("BLOCKED IN ONLINE CO-OP", "ОТКЛЮЧЕНО В ОНЛАЙНЕ")
+                            : (!st.in_world ? T("LOAD A SAVE TO ENABLE", "ЗАГРУЗИТЕ СОХРАНЕНИЕ")
+                                            : T("INSTANT WARP - OFFLINE", "МГНОВЕННЫЙ ПЕРЕХОД"));
+    DrawSectionHeader(draw, font, lp_x0, lp_x1, y_top + 10.0f * s, s,
+                      T("Awakening Headstones", "Надгробия пробуждения"), badge,
+                      can_warp ? ColOnlineDot() : ColCrimson());
+
+    float y = y_top + 48.0f * s;
+
+    // 1-Click Emergency Return to Hunter's Dream Card
+    {
+        const float dream_h = 74.0f * s;
+        const ImVec2 dp0(lp_x0, y), dp1(lp_x1, y + dream_h);
+        bool hov_d = false;
+        if (HitBox("##gr_travel_dream", dp0, dp1, hov_d, can_warp, BbUiSfx::Sound::Confirm)) {
+            trigger_warp(BbLampBonfire::kDreamDefaultBonfireId, "Hunter's Dream", "Сон Охотника");
+        }
+        if (hov_d) {
+            DrawRowSelectedAligned(draw, dp0, dp1, s, true);
+        } else {
+            DrawNineSlice(draw, Piece::RowNormal, dp0, dp1, 14.0f, 10.0f * s, can_warp ? 0.94f : 0.48f);
+            draw->AddRect(ImVec2(dp0.x + 1.0f, dp0.y + 1.0f), ImVec2(dp1.x - 1.0f, dp1.y - 1.0f),
+                          ColRgba(218, 192, 136, can_warp ? 132 : 45), 0.0f, 0, 1.0f);
+        }
+        const float ic_sz = 44.0f * s;
+        DrawPiece(draw, Piece::IconHuntersMark,
+                  ImVec2(dp0.x + 14.0f * s, dp0.y + (dream_h - ic_sz) * 0.5f),
+                  ImVec2(dp0.x + 14.0f * s + ic_sz, dp0.y + (dream_h + ic_sz) * 0.5f),
+                  can_warp ? 0.98f : 0.45f);
+        const float tx = dp0.x + 14.0f * s + ic_sz + 14.0f * s;
+        const float max_tw = (dp1.x - 118.0f * s) - tx;
+        DrawTextAt(draw, font, 20.0f, s, ImVec2(tx, dp0.y + dream_h * 0.34f),
+                   can_warp ? (hov_d ? ColBright() : ColGold()) : ColDim(0.65f),
+                   T("Hunter's Dream", "Сон Охотника"), max_tw);
+        DrawTextAt(draw, font, 13.5f, s, ImVec2(tx, dp0.y + dream_h * 0.70f),
+                   ColDim(0.92f),
+                   T("Instant 1-click escape (unstuck / safe hub)",
+                     "Аварийный выход в 1 клик (если застряли)"), max_tw);
+        DrawInsetPill(draw, ImVec2(dp1.x - 104.0f * s, dp0.y + (dream_h - 32.0f * s) * 0.5f),
+                      ImVec2(dp1.x - 14.0f * s, dp0.y + (dream_h + 32.0f * s) * 0.5f),
+                      T("Warp", "Перейти"), hov_d, font, 15.0f, s,
+                      can_warp ? ColGold() : ColDim());
+        y += dream_h + 14.0f * s;
+    }
+
+    DrawOrnateDivider(draw, lp_x0, lp_x1, y, s, 0.55f);
+    y += 14.0f * s;
+
+    // 6 Headstone Filter Rows: All (44) + 5 Awakening Headstones
+    struct HsRow {
+        int id;
+        const char* en;
+        const char* ru;
+        int lit;
+        int total;
+    };
+    const std::array<HsRow, 6> hs_rows = {{
+        {-1, "All Lamps", "Все лампы", total_lit, int(BbLampBonfire::kLamps.size())},
+        {0,  BbLampBonfire::kHeadstones[0].name_en, BbLampBonfire::kHeadstones[0].name_ru, hs_lit[0], hs_total[0]},
+        {1,  BbLampBonfire::kHeadstones[1].name_en, BbLampBonfire::kHeadstones[1].name_ru, hs_lit[1], hs_total[1]},
+        {2,  BbLampBonfire::kHeadstones[2].name_en, BbLampBonfire::kHeadstones[2].name_ru, hs_lit[2], hs_total[2]},
+        {3,  BbLampBonfire::kHeadstones[3].name_en, BbLampBonfire::kHeadstones[3].name_ru, hs_lit[3], hs_total[3]},
+        {4,  BbLampBonfire::kHeadstones[4].name_en, BbLampBonfire::kHeadstones[4].name_ru, hs_lit[4], hs_total[4]},
+    }};
+
+    const float hs_h = 52.0f * s;
+    const float hs_gap = 7.0f * s;
+    for (const auto& r : hs_rows) {
+        const ImVec2 p0(lp_x0, y), p1(lp_x1, y + hs_h);
+        const bool active = (g.travel_headstone == r.id);
+        bool hov = false;
+        char hid[32];
+        std::snprintf(hid, sizeof(hid), "##gr_tr_hs_%d", r.id + 1);
+        if (HitBox(hid, p0, p1, hov)) {
+            g.travel_headstone = r.id;
+        }
+        if (active) {
+            DrawRowSelectedAligned(draw, p0, p1, s, true);
+        } else if (hov) {
+            DrawRowSelectedAligned(draw, p0, p1, s, false, false, 0.72f);
+        } else {
+            DrawNineSlice(draw, Piece::RowNormal, p0, p1, 14.0f, 10.0f * s, 0.84f);
+        }
+        const float ic_sz = 30.0f * s;
+        DrawPiece(draw, (r.lit > 0) ? Piece::IconLampLit : Piece::IconLampUnlit,
+                  ImVec2(p0.x + 12.0f * s, p0.y + (hs_h - ic_sz) * 0.5f),
+                  ImVec2(p0.x + 12.0f * s + ic_sz, p0.y + (hs_h + ic_sz) * 0.5f),
+                  (active || hov) ? 1.0f : 0.86f);
+        const float tx = p0.x + 12.0f * s + ic_sz + 12.0f * s;
+        const float max_tw = (p1.x - 94.0f * s) - tx;
+        DrawTextAt(draw, font, 17.5f, s, ImVec2(tx, p0.y + hs_h * 0.5f),
+                   active ? ColBright() : (hov ? ColPlain() : ColPlain(0.88f)),
+                   T(r.en, r.ru), max_tw);
+        char cnt[24];
+        if (st.in_world) {
+            std::snprintf(cnt, sizeof(cnt), "%d / %d", r.lit, r.total);
+        } else {
+            std::snprintf(cnt, sizeof(cnt), "%d", r.total);
+        }
+        DrawInsetPill(draw, ImVec2(p1.x - 82.0f * s, p0.y + (hs_h - 26.0f * s) * 0.5f),
+                      ImVec2(p1.x - 12.0f * s, p0.y + (hs_h + 26.0f * s) * 0.5f),
+                      cnt, active, font, 14.0f, s,
+                      (r.lit > 0 && st.in_world) ? ColOnlineDot() : ColDim());
+        y += hs_h + hs_gap;
+    }
+
+    y += 8.0f * s;
+    // Lit-only filter toggle row
+    {
+        const float row_h = 52.0f * s;
+        const ImVec2 p0(lp_x0, y), p1(lp_x1, y + row_h);
+        bool hov = false;
+        if (HitBox("##gr_tr_lit_only", p0, p1, hov)) {
+            g.travel_lit_only = !g.travel_lit_only;
+        }
+        if (hov) {
+            DrawRowSelectedAligned(draw, p0, p1, s, false);
+        } else {
+            DrawNineSlice(draw, Piece::RowNormal, p0, p1, 14.0f, 10.0f * s, 0.84f);
+        }
+        const float tx = p0.x + 16.0f * s;
+        const float max_tw = (p1.x - 102.0f * s) - tx;
+        DrawTextAt(draw, font, 17.0f, s, ImVec2(tx, p0.y + row_h * 0.36f),
+                   (hov || g.travel_lit_only) ? ColBright() : ColPlain(),
+                   T("Show Lit Lamps Only", "Только открытые лампы"), max_tw);
+        DrawTextAt(draw, font, 13.0f, s, ImVec2(tx, p0.y + row_h * 0.72f),
+                   ColDim(0.88f),
+                   T("OFF = all 44 lamps accessible (even unlit)", "ВЫКЛ = доступны все 44 лампы (вкл. неоткрытые)"), max_tw);
+        DrawInsetPill(draw, ImVec2(p1.x - 86.0f * s, p0.y + (row_h - 26.0f * s) * 0.5f),
+                      ImVec2(p1.x - 12.0f * s, p0.y + (row_h + 26.0f * s) * 0.5f),
+                      g.travel_lit_only ? T("ON", "ВКЛ") : T("OFF", "ВЫКЛ"), g.travel_lit_only,
+                      font, 14.0f, s, g.travel_lit_only ? ColOnlineDot() : ColDim());
+        y += row_h + 10.0f * s;
+    }
+
+    if (y + 24.0f * s <= y_bot) {
+        DrawTextAt(draw, font, 13.5f, s, ImVec2(lp_x0 + 4.0f * s, y + 10.0f * s), ColDim(0.86f),
+                   T("Skips departure animation, disables Fly/Noclip, and fully heals on arrival.",
+                     "Сразу экран загрузки без анимации; сбрасывает Fly/Noclip и лечит при прибытии."),
+                   (lp_x1 - lp_x0) - 8.0f * s);
+    }
+
+    // ---- RIGHT PAGE: SEARCH + SCROLLABLE LAMP LIST ----
+    const char* right_title =
+        (g.travel_headstone >= 0 && g.travel_headstone < int(BbLampBonfire::kHeadstones.size()))
+            ? T(BbLampBonfire::kHeadstones[std::size_t(g.travel_headstone)].name_en,
+                BbLampBonfire::kHeadstones[std::size_t(g.travel_headstone)].name_ru)
+            : T("All Locations (Base + DLC)", "Все локации (Основа + DLC)");
+    DrawSectionHeader(draw, font, rp_x0, rp_x1, y_top + 10.0f * s, s, right_title);
+
+    float ry = y_top + 48.0f * s;
+
+    // Search input + Clear pill
+    const float bar_h = 36.0f * s;
+    const float clear_w = 84.0f * s;
+    const float search_w = std::max(140.0f * s, rp_w - clear_w - 8.0f * s);
+    {
+        ImGui::SetCursorScreenPos(ImVec2(rp_x0, ry));
+        ScopedGrimoireStyle st_in(s);
+        ImGui::PushFont(font, 16.0f * FontRatio(s));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * s, 7.0f * s));
+        ImGui::SetNextItemWidth(search_w);
+        ImGui::InputTextWithHint(
+            "##gr_travel_search",
+            T("Search lamp or area (EN / RU)...", "Поиск лампы или локации (EN / RU)..."),
+            g.travel_search, sizeof(g.travel_search));
+        ImGui::PopStyleVar();
+        ImGui::PopFont();
+    }
+    {
+        const ImVec2 cp0(rp_x0 + search_w + 8.0f * s, ry);
+        const ImVec2 cp1(rp_x1, ry + bar_h);
+        bool hov_c = false;
+        if (HitBox("##gr_travel_clr", cp0, cp1, hov_c)) {
+            g.travel_search[0] = '\0';
+        }
+        DrawInsetPill(draw, cp0, cp1, T("Clear", "Сброс"), hov_c, font, 14.5f, s);
+    }
+    ry += bar_h + 12.0f * s;
+
+    // Build filtered lamp indices
+    const std::string folded_q = BbItemSpawner::FoldUtf8Lower(g.travel_search);
+    std::vector<std::size_t> matches;
+    matches.reserve(BbLampBonfire::kLamps.size());
+    for (std::size_t i = 0; i < BbLampBonfire::kLamps.size(); ++i) {
+        const auto& lmp = BbLampBonfire::kLamps[i];
+        if (g.travel_headstone >= 0 && int(lmp.headstone) != g.travel_headstone) {
+            continue;
+        }
+        const bool is_lit = (st.unlocked_lamp_mask & (1ull << i)) != 0ull;
+        if (g.travel_lit_only && !is_lit) {
+            continue;
+        }
+        if (!folded_q.empty()) {
+            const std::string en_f = BbItemSpawner::FoldUtf8Lower(lmp.name_en);
+            const std::string ru_f = BbItemSpawner::FoldUtf8Lower(lmp.name_ru);
+            const auto& hs = BbLampBonfire::kHeadstones[lmp.headstone];
+            const std::string hsen_f = BbItemSpawner::FoldUtf8Lower(hs.name_en);
+            const std::string hsru_f = BbItemSpawner::FoldUtf8Lower(hs.name_ru);
+            if (en_f.find(folded_q) == std::string::npos &&
+                ru_f.find(folded_q) == std::string::npos &&
+                hsen_f.find(folded_q) == std::string::npos &&
+                hsru_f.find(folded_q) == std::string::npos) {
+                continue;
+            }
+        }
+        matches.push_back(i);
+    }
+
+    // Scrollable lamp container on right page
+    const ImVec2 lp0(rp_x0, ry), lp1(rp_x1, y_bot);
+    DrawRuledJournalBox(draw, lp0, lp1, 0.0f);
+    DrawNineSlice(draw, Piece::GothicCard, lp0, lp1, 24.0f, 18.0f * s, 0.22f);
+
+    const float pad = 10.0f * s;
+    ImGui::SetCursorScreenPos(ImVec2(lp0.x + pad, lp0.y + pad));
+    {
+        ScopedGrimoireStyle st_sc(s);
+        if (ImGui::BeginChild("##gr_travel_list",
+                              ImVec2((lp1.x - lp0.x) - 2.0f * pad, (lp1.y - lp0.y) - 2.0f * pad),
+                              ImGuiChildFlags_None, ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
+            ImDrawList* cdraw = ImGui::GetWindowDrawList();
+            const float avail_w = std::max(120.0f, ImGui::GetContentRegionAvail().x - 4.0f * s);
+            const float row_h = 54.0f * s;
+            const float row_gap = 6.0f * s;
+
+            if (matches.empty()) {
+                const ImVec2 org = ImGui::GetCursorScreenPos();
+                DrawTextAt(cdraw, font, 17.0f, s, ImVec2(org.x + 12.0f * s, org.y + 24.0f * s),
+                           ColDim(),
+                           T("No lamps match your filter.", "По фильтру лампы не найдены."));
+            } else {
+                for (std::size_t mi = 0; mi < matches.size(); ++mi) {
+                    const std::size_t idx = matches[mi];
+                    const auto& lmp = BbLampBonfire::kLamps[idx];
+                    const bool is_lit = (st.unlocked_lamp_mask & (1ull << idx)) != 0ull;
+                    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                    const ImVec2 p1(p0.x + avail_w, p0.y + row_h);
+
+                    char bid[48];
+                    std::snprintf(bid, sizeof(bid), "##gr_lamp_row_%zu", idx);
+                    const bool clicked = ImGui::InvisibleButton(bid, ImVec2(avail_w, row_h));
+                    const bool hov = ImGui::IsItemHovered();
+                    const ImGuiID iid = ImGui::GetItemID();
+                    if (hov && iid != g.last_hovered_id) {
+                        g.last_hovered_id = iid;
+                        BbUiSfx::Play(BbUiSfx::Sound::Hover);
+                    }
+                    if (clicked && can_warp) {
+                        trigger_warp(lmp.bonfire_id, lmp.name_en, lmp.name_ru);
+                    }
+
+                    if (hov && can_warp) {
+                        DrawRowSelectedAligned(cdraw, p0, p1, s, false);
+                    } else {
+                        DrawNineSlice(cdraw, Piece::RowNormal, p0, p1, 12.0f, 9.0f * s,
+                                      can_warp ? (is_lit ? 0.88f : 0.72f) : 0.45f);
+                    }
+
+                    const float ic_sz = 34.0f * s;
+                    DrawPiece(cdraw, is_lit ? Piece::IconLampLit : Piece::IconLampUnlit,
+                              ImVec2(p0.x + 10.0f * s, p0.y + (row_h - ic_sz) * 0.5f),
+                              ImVec2(p0.x + 10.0f * s + ic_sz, p0.y + (row_h + ic_sz) * 0.5f),
+                              can_warp ? (is_lit ? 1.0f : 0.72f) : 0.42f);
+
+                    const float tx = p0.x + 10.0f * s + ic_sz + 12.0f * s;
+                    const float max_tw = (p1.x - 110.0f * s) - tx;
+                    const bool show_sub = (g.travel_headstone < 0);
+                    DrawTextAt(cdraw, font, 17.5f, s,
+                               ImVec2(tx, p0.y + row_h * (show_sub ? 0.35f : 0.50f)),
+                               !can_warp ? ColDim(0.65f) : (hov ? ColBright() : (is_lit ? ColPlain() : ColPlain(0.78f))),
+                               T(lmp.name_en, lmp.name_ru), max_tw);
+                    if (show_sub) {
+                        const auto& hs = BbLampBonfire::kHeadstones[lmp.headstone];
+                        DrawTextAt(cdraw, font, 13.0f, s, ImVec2(tx, p0.y + row_h * 0.72f),
+                                   ColDim(0.84f), T(hs.name_en, hs.name_ru), max_tw);
+                    }
+
+                    DrawInsetPill(cdraw,
+                                  ImVec2(p1.x - 98.0f * s, p0.y + (row_h - 28.0f * s) * 0.5f),
+                                  ImVec2(p1.x - 10.0f * s, p0.y + (row_h + 28.0f * s) * 0.5f),
+                                  T("Warp", "Перейти"), hov && can_warp, font, 14.0f, s,
+                                  can_warp ? (hov ? ColBright() : (is_lit ? ColGold() : ColPlain(0.78f)))
+                                           : ColDim());
+
+                    ImGui::Dummy(ImVec2(0.0f, row_gap));
+                }
+            }
+        }
+        ImGui::EndChild();
+    }
+}
+
+// =============================================================================
+// TAB 6: CHEATS (Native Bloodborne Illuminated Lanterns & Action Buttons)
 // =============================================================================
 void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, float y_top,
                       float y_bot, const Callbacks& cb) {
@@ -2560,6 +2912,7 @@ void Draw(const Callbacks& cb) {
             {TabItems,    Piece::IconChest,            "Items",     "Предметы"},
             {TabGems,     Piece::IconGemEmblem,        "Gems",      "Самоцветы"},
             {TabRespec,   Piece::IconHunterSilhouette, "Respec",    "Респек"},
+            {TabTravel,   Piece::IconLampLit,          "Travel",    "Перемещение"},
             {TabCheats,   Piece::IconCheatsOrb,        "Cheats",    "Читы"},
         };
         if (cb.coop_active) {
@@ -2619,6 +2972,9 @@ void Draw(const Callbacks& cb) {
         switch (g.active_tab) {
         case TabRespec:
             DrawRespecNative(draw, l, font, content_y0, content_y1, cb);
+            break;
+        case TabTravel:
+            DrawTravelNative(draw, l, font, content_y0, content_y1, cb);
             break;
         case TabCheats:
             DrawCheatsNative(draw, l, font, content_y0, content_y1, cb);

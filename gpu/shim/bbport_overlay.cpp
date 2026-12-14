@@ -2287,6 +2287,166 @@ void DrawRespecTab() {
     }
 }
 
+void DrawTravelTab() {
+    const bool is_ru = (BbSettings::Get().menu_language == BbSettings::MenuLanguage::Russian);
+    if (ImGui::IsWindowAppearing() || (ImGui::GetFrameCount() % 15) == 0) {
+        BbCheats::RequestStatusRefresh();
+    }
+    const auto status = BbCheats::GetStatus();
+    const bool can_warp = status.hooks_ready && status.in_world && !status.online_blocked;
+
+    if (status.online_blocked) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Fast Travel is disabled during Online Co-op.",
+                               "Быстрое перемещение отключено во время сетевого коопа."));
+        ImGui::Separator();
+    } else if (!status.hooks_ready) {
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.45f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Fast Travel requires Bloodborne v1.09 (eboot.bin mismatch).",
+                               "Быстрое перемещение требует Bloodborne v1.09 (несовпадение eboot.bin)."));
+        ImGui::Separator();
+    } else if (!status.in_world) {
+        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.48f, 1.0f), "%s",
+                           BbSettings::MenuText(
+                               "Load into a character first — Travel activates in-game (Offline only).",
+                               "Сначала загрузите персонажа — перемещение работает только в игре (офлайн)."));
+        ImGui::Separator();
+    } else {
+        ImGui::TextDisabled("%s", BbSettings::MenuText(
+            "Instant loading-screen warp to any lamp (no animation). Auto-disables Fly/Noclip & heals on arrival.",
+            "Мгновенный переход к любой лампе через экран загрузки (без анимации). Сбрасывает Fly/Noclip и лечит."));
+    }
+
+    auto trigger_warp = [&](std::int32_t bonfire_id, const char* name_en, const char* name_ru) {
+        if (!can_warp) {
+            return;
+        }
+        if (BbCheats::QueueWarpToLamp(bonfire_id)) {
+            PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+            char toast[192];
+            std::snprintf(toast, sizeof(toast),
+                          BbSettings::MenuText("Warping to %s...", "Перемещение: %s..."),
+                          is_ru ? name_ru : name_en);
+            ShowToast(toast, 2.5f);
+            SetOpen(false);
+        }
+    };
+
+    ImGui::BeginDisabled(!can_warp);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.32f, 0.25f, 0.14f, 0.92f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.48f, 0.38f, 0.20f, 1.0f));
+    if (ImGui::Button(BbSettings::MenuText(
+                          "Warp to Hunter's Dream (Instant Escape)##tr_dream",
+                          "В Сон Охотника (аварийный выход)##tr_dream"),
+                      ImVec2(-1.0f, 32.0f * base_scale))) {
+        trigger_warp(BbLampBonfire::kDreamDefaultBonfireId, "Hunter's Dream", "Сон Охотника");
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+
+    // Headstone filter & Search
+    static int selected_hs = -1; // -1 = All, 0..4 = Headstone
+    static bool lit_only = false;
+    static char search_buf[128] = {};
+
+    const char* hs_all_lbl = BbSettings::MenuText("All Lamps (44)", "Все лампы (44)");
+    const char* cur_hs_lbl =
+        (selected_hs >= 0 && selected_hs < int(BbLampBonfire::kHeadstones.size()))
+            ? BbSettings::MenuText(BbLampBonfire::kHeadstones[std::size_t(selected_hs)].name_en,
+                                   BbLampBonfire::kHeadstones[std::size_t(selected_hs)].name_ru)
+            : hs_all_lbl;
+    ImGui::SetNextItemWidth(250.0f * base_scale);
+    if (ImGui::BeginCombo("##tr_headstone", cur_hs_lbl)) {
+        if (ImGui::Selectable(hs_all_lbl, selected_hs == -1)) {
+            selected_hs = -1;
+            PlayOverlaySfx(BbUiSfx::Sound::Select);
+        }
+        for (int h = 0; h < int(BbLampBonfire::kHeadstones.size()); ++h) {
+            const auto& hs = BbLampBonfire::kHeadstones[std::size_t(h)];
+            if (ImGui::Selectable(BbSettings::MenuText(hs.name_en, hs.name_ru), selected_hs == h)) {
+                selected_hs = h;
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox(BbSettings::MenuText("Lit Only##tr_lit", "Только открытые##tr_lit"), &lit_only)) {
+        PlayOverlaySfx(BbUiSfx::Sound::Select);
+    }
+
+    ImGui::SetNextItemWidth(-70.0f * base_scale);
+    ImGui::InputTextWithHint("##tr_search",
+                             BbSettings::MenuText("Search lamp or area (EN / RU)...",
+                                                  "Поиск лампы или локации (EN / RU)..."),
+                             search_buf, sizeof(search_buf));
+    ImGui::SameLine();
+    if (ImGui::Button(BbSettings::MenuText("Clear##tr_clr", "Сброс##tr_clr"), ImVec2(-1.0f, 0.0f))) {
+        search_buf[0] = '\0';
+    }
+
+    ImGui::Spacing();
+    const std::string folded_q = BbItemSpawner::FoldUtf8Lower(search_buf);
+
+    ImGui::BeginDisabled(!can_warp);
+    if (ImGui::BeginChild("##tr_lamp_scroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+        int shown = 0;
+        for (std::size_t i = 0; i < BbLampBonfire::kLamps.size(); ++i) {
+            const auto& lmp = BbLampBonfire::kLamps[i];
+            if (selected_hs >= 0 && int(lmp.headstone) != selected_hs) {
+                continue;
+            }
+            const bool is_lit = (status.unlocked_lamp_mask & (1ull << i)) != 0ull;
+            if (lit_only && !is_lit) {
+                continue;
+            }
+            if (!folded_q.empty()) {
+                const std::string en_f = BbItemSpawner::FoldUtf8Lower(lmp.name_en);
+                const std::string ru_f = BbItemSpawner::FoldUtf8Lower(lmp.name_ru);
+                const auto& hs = BbLampBonfire::kHeadstones[lmp.headstone];
+                const std::string hsen_f = BbItemSpawner::FoldUtf8Lower(hs.name_en);
+                const std::string hsru_f = BbItemSpawner::FoldUtf8Lower(hs.name_ru);
+                if (en_f.find(folded_q) == std::string::npos &&
+                    ru_f.find(folded_q) == std::string::npos &&
+                    hsen_f.find(folded_q) == std::string::npos &&
+                    hsru_f.find(folded_q) == std::string::npos) {
+                    continue;
+                }
+            }
+            ++shown;
+            ImGui::PushID(int(i));
+            if (ImGui::Button(BbSettings::MenuText("Warp", "Перейти"), ImVec2(78.0f * base_scale, 0.0f))) {
+                trigger_warp(lmp.bonfire_id, lmp.name_en, lmp.name_ru);
+            }
+            ImGui::SameLine();
+            if (status.in_world) {
+                ImGui::TextColored(
+                    is_lit ? ImVec4(0.55f, 0.94f, 0.65f, 1.0f) : ImVec4(0.56f, 0.56f, 0.60f, 1.0f),
+                    "%s", is_lit ? BbSettings::MenuText("[Lit]  ", "[Откр.]")
+                                 : BbSettings::MenuText("[Unlit]", "[Закр.]"));
+                ImGui::SameLine();
+            }
+            ImGui::TextUnformatted(BbSettings::MenuText(lmp.name_en, lmp.name_ru));
+            if (selected_hs < 0) {
+                const auto& hs = BbLampBonfire::kHeadstones[lmp.headstone];
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%s)", BbSettings::MenuText(hs.short_en, hs.short_ru));
+            }
+            ImGui::PopID();
+        }
+        if (shown == 0) {
+            ImGui::TextDisabled("%s", BbSettings::MenuText("No lamps match your filter.",
+                                                           "По фильтру лампы не найдены."));
+        }
+    }
+    ImGui::EndChild();
+    ImGui::EndDisabled();
+}
+
 void DrawCheatsTab() {
     static long long last_poll_ns = 0;
     const long long now_ns = SteadyNowNs();
@@ -4416,17 +4576,24 @@ void Menu() {
             DrawRespecTab();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(BbSettings::MenuText("Cheats###tab_cheats",
-                                                     "Читы###tab_cheats"),
+        if (ImGui::BeginTabItem(BbSettings::MenuText("Travel###tab_travel",
+                                                     "Перемещение###tab_travel"),
                                 nullptr, tab_flag(5))) {
             cur_active_tab = 5;
+            DrawTravelTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(BbSettings::MenuText("Cheats###tab_cheats",
+                                                     "Читы###tab_cheats"),
+                                nullptr, tab_flag(6))) {
+            cur_active_tab = 6;
             DrawCheatsTab();
             ImGui::EndTabItem();
         }
         if (bbcoop_active() &&
             ImGui::BeginTabItem(BbSettings::MenuText("Co-op HUD###tab_coop", "Co-op HUD###tab_coop"),
-                                nullptr, tab_flag(6))) {
-            cur_active_tab = 6;
+                                nullptr, tab_flag(7))) {
+            cur_active_tab = 7;
             BbCoopHud::DrawSettingsSection(dirty);
             ImGui::EndTabItem();
         }

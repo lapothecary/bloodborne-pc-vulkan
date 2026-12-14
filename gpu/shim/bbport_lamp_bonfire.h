@@ -60,9 +60,13 @@ inline constexpr std::uint64_t ChrInsSetDisable      = 0x018C6390; // void(void*
 inline constexpr std::uint64_t EnemyInsRespawn       = 0x018E7900; // u8(void* enemy_ins, const float pos[4], const float rot[4], u8 reset_anim) — EnemyIns::vtable[+0x4B8] fallback
 inline constexpr std::uint64_t RequestBonfireReset   = 0x01919900; // void(void* world_chr_man) — sets WorldChrMan +0xA6C = 1 (native 5-stage Dark Souls bonfire reset: MSB enemy recreate + SprjEmkSystem rest_behavior=1 restart + SprjEventFlagMan::OnRest)
 inline constexpr std::uint64_t ChrWetClearBlood      = 0x01A52CC0; // void(void* chr_wet_aspect_mod) — destroys all temporary blood/wetness overlay nodes on [chr+0x2A8]
+inline constexpr std::uint64_t PaintTargetClear      = 0x022106E0; // void(void* gx_paint_decal_target, u32 layer_mask) — enqueues cmdType=2 Clear on GXDecalManager (0xFFFF = all 16 blood/mud/ash layers)
+inline constexpr std::uint64_t PaintDecalPerFramePtr = 0x0513ACBC; // s32 g_GXPaintDecalCountPerFrame (default=1, read by GXDecalManager::ExecutePaintDecalPass 0x0220B278)
 inline constexpr std::uint64_t WorldDecalBlockClear  = 0x01A833E0; // void(void* decal_block) — unlinks & clears all floor/wall blood decals in a 0x6E40-stride WorldDecalMan block
 inline constexpr std::uint64_t WorldDropManPtr       = 0x0553D6E0; // Global corpse/drop list manager dereferenced by ChrIns::Respawn (0x018CC080)
 inline constexpr std::uint64_t WorldChrBonfireOff    = 0x0A6C;     // s32 state inside WorldChrMan: 0=idle, 1=quiesce&recreate -> 3=EMEVD restart -> 4 -> 5=unfreeze -> 0
+inline constexpr std::uint64_t PlayerEquipHolderOff  = 0x04D0;     // EquipModelHolder* on PlayerIns (0x018F4228/0x018F8745): +0x08 primary ChrModelIns*, +0x28..+0xE0 24 attire/face/weapon slots
+inline constexpr std::size_t   PlayerEquipSlotCount  = 24;         // Verified from EquipModelHolder::UpdateModels (0x01C9CD20) & PlayerIns::UpdateModel (0x018F8864)
 
 // Inventory & Storage queries (verified from TalkESD F47 @ 0x203EA69)
 inline constexpr std::uint64_t EquipInvGetItemCount  = 0x014D9310; // s32(void* equip_inv_data, u32 category_bits, s32 item_id)
@@ -254,6 +258,22 @@ inline constexpr std::array<std::int32_t, 5> HeadstoneNames = {
 };
 } // namespace Fmg30
 
+struct HeadstoneInfo {
+    std::int32_t fmg30_id;
+    const char*  name_en;
+    const char*  name_ru;
+    const char*  short_en;
+    const char*  short_ru;
+};
+
+inline constexpr std::array<HeadstoneInfo, 5> kHeadstones = {{
+    {70010100, "Yharnam Headstone",           "Ярнамский Надгробный Камень",         "Yharnam",    "Ярнам"},
+    {70010101, "Frontier Headstone",          "Граничный Надгробный Камень",         "Frontier",   "Граница"},
+    {70010102, "Unseen Headstone",            "Невидимый Надгробный Камень",         "Unseen",     "Невидимый"},
+    {70010103, "Nightmare Headstone",         "Кошмарный Надгробный Камень",         "Nightmare",  "Кошмар"},
+    {70010104, "Hunter's Nightmare Headstone","Кошмарный Надгробный Камень охотника","DLC",        "DLC"},
+}};
+
 // ============================================================================
 // 5. Complete Verified 44-Lamp Table (Base Game + Old Hunters DLC)
 // ============================================================================
@@ -262,8 +282,9 @@ inline constexpr std::array<std::int32_t, 5> HeadstoneNames = {
 //   trigger_flag     = 70000100 + map_id * 10000 + lamp_idx   (lit lamp interact -> EV 7200)
 //   first_light_flag = 70000200 + map_id * 10000 + lamp_idx   (unlit lamp interact -> EV 7100)
 //   bonfire_id       = map_id * 10000 + 2950 + lamp_idx       (warp spawn point ID for 2003[49] / WarpNextStage_Bonfire)
+// Official EN & RU names extracted directly from dvdroot_ps4/msg/{engus,rusru}/menu.msgbnd.dcx FMG 30.
 struct LampEntry {
-    std::uint8_t  headstone;   // 0..4 (index into Fmg30::HeadstoneNames)
+    std::uint8_t  headstone;   // 0..4 (index into Fmg30::HeadstoneNames / kHeadstones)
     std::uint8_t  slot;        // TalkList slot within headstone
     std::uint16_t map_id;      // 3-digit area*10 + block (e.g. 241 = m24_01)
     std::uint8_t  lamp_idx;    // 0..3 lamp index within map_id
@@ -272,6 +293,8 @@ struct LampEntry {
     std::int32_t  trig_flag;   // Trigger EventFlag set by lit-lamp ESD -> EV 7200
     std::int32_t  bonfire_id;  // Native WarpNextStage_Bonfire spawn destination ID (XXY295Z)
     std::int32_t  dream_dest;  // Corresponding Hunter's Dream arrival bonfire ID (2102950..2102953)
+    const char*   name_en;     // Official English lamp name (FMG 30)
+    const char*   name_ru;     // Official Russian lamp name (FMG 30)
 };
 
 inline constexpr std::int32_t kDreamFirstVisitBonfireId = 2102962;
@@ -279,58 +302,58 @@ inline constexpr std::int32_t kDreamDefaultBonfireId    = 2102950;
 
 inline constexpr std::array<LampEntry, 44> kLamps = {{
     // Headstone 0: Yharnam Headstone (12 lamps)
-    {0,  1, 241, 0, 70002410, 12417810, 72410100, 2412950, 2102950}, // 1st Floor Sickroom
-    {0,  2, 241, 1, 70002411, 12417830, 72410101, 2412951, 2102950}, // Central Yharnam
-    {0,  3, 241, 2, 70002412, 12417850, 72410102, 2412952, 2102950}, // Great Bridge
-    {0,  4, 241, 3, 70002413, 12417870, 72410103, 2412953, 2102950}, // Tomb of Oedon
-    {0,  5, 240, 0, 70002400, 12407810, 72400100, 2402950, 2102950}, // Cathedral Ward
-    {0,  6, 240, 1, 70002401, 12407830, 72400101, 2402951, 2102950}, // Grand Cathedral
-    {0,  7, 242, 0, 70002420, 12427810, 72420100, 2422950, 2102950}, // Upper Cathedral Ward
-    {0,  8, 242, 2, 70002422, 12427850, 72420102, 2422952, 2102950}, // Lumenflower Gardens
-    {0,  9, 242, 1, 70002421, 12427830, 72420101, 2422951, 2102950}, // Altar of Despair
-    {0, 10, 230, 0, 70002300, 12307810, 72300100, 2302950, 2102950}, // Old Yharnam
-    {0, 11, 230, 1, 70002301, 12307830, 72300101, 2302951, 2102950}, // Church of the Good Chalice
-    {0, 12, 230, 2, 70002302, 12307850, 72300102, 2302952, 2102950}, // Graveyard of the Darkbeast
+    {0,  1, 241, 0, 70002410, 12417810, 72410100, 2412950, 2102950, "1st Floor Sickroom",        "Палата на 1-м этаже"},
+    {0,  2, 241, 1, 70002411, 12417830, 72410101, 2412951, 2102950, "Central Yharnam",           "Центральный Ярнам"},
+    {0,  3, 241, 2, 70002412, 12417850, 72410102, 2412952, 2102950, "Great Bridge",              "Большой мост"},
+    {0,  4, 241, 3, 70002413, 12417870, 72410103, 2412953, 2102950, "Tomb of Oedon",             "Гробница Идон"},
+    {0,  5, 240, 0, 70002400, 12407810, 72400100, 2402950, 2102950, "Cathedral Ward",            "Соборный округ"},
+    {0,  6, 240, 1, 70002401, 12407830, 72400101, 2402951, 2102950, "Grand Cathedral",           "Главный собор"},
+    {0,  7, 242, 0, 70002420, 12427810, 72420100, 2422950, 2102950, "Upper Cathedral Ward",      "Верхний Соборный округ"},
+    {0,  8, 242, 2, 70002422, 12427850, 72420102, 2422952, 2102950, "Lumenflower Gardens",       "Сады светящихся цветов"},
+    {0,  9, 242, 1, 70002421, 12427830, 72420101, 2422951, 2102950, "Altar of Despair",          "Алтарь Отчаяния"},
+    {0, 10, 230, 0, 70002300, 12307810, 72300100, 2302950, 2102950, "Old Yharnam",               "Старый Ярнам"},
+    {0, 11, 230, 1, 70002301, 12307830, 72300101, 2302951, 2102950, "Church of the Good Chalice","Церковь Доброй чаши"},
+    {0, 12, 230, 2, 70002302, 12307850, 72300102, 2302952, 2102950, "Graveyard of the Darkbeast","Кладбище Черного чудовища"},
 
     // Headstone 1: Frontier Headstone (6 lamps)
-    {1,  1, 220, 0, 70002200, 12207810, 72200100, 2202950, 2102951}, // Hemwick Charnel Lane
-    {1,  2, 220, 1, 70002201, 12207830, 72200101, 2202951, 2102951}, // Witch's Abode
-    {1,  3, 270, 0, 70002700, 12707810, 72700100, 2702950, 2102951}, // Forbidden Woods
-    {1,  4, 270, 1, 70002701, 12707830, 72700101, 2702951, 2102951}, // Forbidden Grave
-    {1,  5, 320, 0, 70003200, 13207810, 73200100, 3202950, 2102951}, // Byrgenwerth
-    {1,  6, 320, 2, 70003202, 13207850, 73200102, 3202952, 2102951}, // Moonside Lake
+    {1,  1, 220, 0, 70002200, 12207810, 72200100, 2202950, 2102951, "Hemwick Charnel Lane",      "Молельный переулок Хемвик"},
+    {1,  2, 220, 1, 70002201, 12207830, 72200101, 2202951, 2102951, "Witch's Abode",             "Обитель ведьмы"},
+    {1,  3, 270, 0, 70002700, 12707810, 72700100, 2702950, 2102951, "Forbidden Woods",           "Запретный лес"},
+    {1,  4, 270, 1, 70002701, 12707830, 72700101, 2702951, 2102951, "Forbidden Grave",           "Запретная могила"},
+    {1,  5, 320, 0, 70003200, 13207810, 73200100, 3202950, 2102951, "Byrgenwerth",               "Бюргенверт"},
+    {1,  6, 320, 2, 70003202, 13207850, 73200102, 3202952, 2102951, "Moonside Lake",             "Озеро лунного отражения"},
 
     // Headstone 2: Unseen Headstone (8 lamps)
-    {2,  1, 280, 0, 70002800, 12807810, 72800100, 2802950, 2102952}, // Yahar'gul, Unseen Village
-    {2,  2, 280, 1, 70002801, 12807830, 72800101, 2802951, 2102952}, // Advent Plaza
-    {2,  3, 280, 2, 70002802, 12807850, 72800102, 2802952, 2102952}, // Hypogean Gaol
-    {2,  4, 250, 0, 70002500, 12507810, 72500100, 2502950, 2102952}, // Forsaken Castle Cainhurst
-    {2,  5, 250, 2, 70002502, 12507850, 72500102, 2502952, 2102952}, // Logarius' Seat
-    {2,  6, 250, 1, 70002501, 12507830, 72500101, 2502951, 2102952}, // Vileblood Queen's Chamber
-    {2,  7, 211, 0, 70002110, 12117810, 72110100, 2112950, 2102952}, // Abandoned Old Workshop
-    {2,  8, 280, 3, 70002803, 12807870, 72800103, 2802953, 2102953}, // Yahar'gul Chapel
+    {2,  1, 280, 0, 70002800, 12807810, 72800100, 2802950, 2102952, "Yahar'gul, Unseen Village", "Яаарг'ул, духовная деревня"},
+    {2,  2, 280, 1, 70002801, 12807830, 72800101, 2802951, 2102952, "Advent Plaza",              "Площадь Пришествия"},
+    {2,  3, 280, 2, 70002802, 12807850, 72800102, 2802952, 2102952, "Hypogean Gaol",             "Подземная тюрьма"},
+    {2,  4, 250, 0, 70002500, 12507810, 72500100, 2502950, 2102952, "Forsaken Castle Cainhurst", "Покинутый замок Кейнхёрст"},
+    {2,  5, 250, 2, 70002502, 12507850, 72500102, 2502952, 2102952, "Logarius' Seat",            "Место Логариуса"},
+    {2,  6, 250, 1, 70002501, 12507830, 72500101, 2502951, 2102952, "Vileblood Queen's Chamber", "Зал Королевы Нечистокровных"},
+    {2,  7, 211, 0, 70002110, 12117810, 72110100, 2112950, 2102952, "Abandoned Old Workshop",    "Старая заброшенная мастерская"},
+    {2,  8, 280, 3, 70002803, 12807870, 72800103, 2802953, 2102953, "Yahar'gul Chapel",          "Часовня Яаар'гул"},
 
     // Headstone 3: Nightmare Headstone (8 lamps)
-    {3,  1, 320, 1, 70003201, 13207830, 73200101, 3202951, 2102953}, // Lecture Building
-    {3,  2, 320, 3, 70003203, 13207870, 73200103, 3202953, 2102953}, // Lecture Building 2nd Floor
-    {3,  3, 330, 0, 70003300, 13307810, 73300100, 3302950, 2102953}, // Nightmare Frontier
-    {3,  4, 330, 1, 70003301, 13307830, 73300101, 3302951, 2102953}, // Amygdala's Chamber
-    {3,  5, 260, 0, 70002600, 12607810, 72600100, 2602950, 2102953}, // Nightmare of Mensis
-    {3,  6, 260, 2, 70002602, 12607850, 72600102, 2602952, 2102953}, // Mergo's Loft: Middle
-    {3,  7, 260, 1, 70002601, 12607830, 72600101, 2602951, 2102953}, // Wet Nurse's Lunarium
-    {3,  8, 260, 3, 70002603, 12607870, 72600103, 2602953, 2102953}, // Mergo's Loft: Base
+    {3,  1, 320, 1, 70003201, 13207830, 73200101, 3202951, 2102953, "Lecture Building",          "Лекционный корпус"},
+    {3,  2, 320, 3, 70003203, 13207870, 73200103, 3202953, 2102953, "Lecture Building 2nd Floor","Лекционный корпус, 2-ой этаж"},
+    {3,  3, 330, 0, 70003300, 13307810, 73300100, 3302950, 2102953, "Nightmare Frontier",        "Граница кошмара"},
+    {3,  4, 330, 1, 70003301, 13307830, 73300101, 3302951, 2102953, "Amygdala's Chamber",        "Зал Амигдалы"},
+    {3,  5, 260, 0, 70002600, 12607810, 72600100, 2602950, 2102953, "Nightmare of Mensis",       "Кошмар Менсиса"},
+    {3,  6, 260, 2, 70002602, 12607850, 72600102, 2602952, 2102953, "Mergo's Loft: Middle",      "Хоры Мерго: Средний ур-нь"},
+    {3,  7, 260, 1, 70002601, 12607830, 72600101, 2602951, 2102953, "Wet Nurse's Lunarium",      "Лунарий Кормилицы Мерго"},
+    {3,  8, 260, 3, 70002603, 12607870, 72600103, 2602953, 2102953, "Mergo's Loft: Base",        "Хоры Мерго: Нижний ур-нь"},
 
     // Headstone 4: Hunter's Nightmare Headstone (Old Hunters DLC, 10 lamps)
-    {4,  9, 340, 0, 70003400, 13407810, 73400100, 3402950, 2102953}, // Hunter's Nightmare
-    {4, 10, 340, 1, 70003401, 13407830, 73400101, 3402951, 2102953}, // Nightmare Church
-    {4, 11, 340, 2, 70003402, 13407850, 73400102, 3402952, 2102953}, // Underground Corpse Pile
-    {4, 12, 340, 3, 70003403, 13407870, 73400103, 3402953, 2102953}, // Nightmare Grand Cathedral
-    {4, 13, 350, 0, 70003500, 13507810, 73500100, 3502950, 2102953}, // Research Hall
-    {4, 14, 350, 1, 70003501, 13507830, 73500101, 3502951, 2102953}, // Lumenwood Garden
-    {4, 15, 350, 2, 70003502, 13507850, 73500102, 3502952, 2102953}, // Astral Clocktower
-    {4, 16, 360, 0, 70003600, 13607810, 73600100, 3602950, 2102953}, // Fishing Hamlet
-    {4, 17, 360, 1, 70003601, 13607830, 73600101, 3602951, 2102953}, // Lighthouse Hut
-    {4, 18, 360, 2, 70003602, 13607850, 73600102, 3602952, 2102953}, // Coast
+    {4,  9, 340, 0, 70003400, 13407810, 73400100, 3402950, 2102953, "Hunter's Nightmare",        "Кошмар охотника"},
+    {4, 10, 340, 1, 70003401, 13407830, 73400101, 3402951, 2102953, "Nightmare Church",          "Церковь кошмара"},
+    {4, 11, 340, 2, 70003402, 13407850, 73400102, 3402952, 2102953, "Underground Corpse Pile",   "Подземная куча трупов"},
+    {4, 12, 340, 3, 70003403, 13407870, 73400103, 3402953, 2102953, "Nightmare Grand Cathedral", "Главный собор кошмара"},
+    {4, 13, 350, 0, 70003500, 13507810, 73500100, 3502950, 2102953, "Research Hall",             "Зал исследований"},
+    {4, 14, 350, 1, 70003501, 13507830, 73500101, 3502951, 2102953, "Lumenwood Garden",          "Сад светящегося дерева"},
+    {4, 15, 350, 2, 70003502, 13507850, 73500102, 3502952, 2102953, "Astral Clocktower",         "Астральная часовая башня"},
+    {4, 16, 360, 0, 70003600, 13607810, 73600100, 3602950, 2102953, "Fishing Hamlet",            "Рыбацкая деревня"},
+    {4, 17, 360, 1, 70003601, 13607830, 73600101, 3602951, 2102953, "Lighthouse Hut",            "Хижина рядом с маяком"},
+    {4, 18, 360, 2, 70003602, 13607850, 73600102, 3602952, 2102953, "Coast",                     "Побережье"},
 }};
 
 // ============================================================================
@@ -452,6 +475,8 @@ void PatchImage(unsigned char* image, std::uint64_t size);
 bool NeedsTick() noexcept;
 void TickOnGameThread() noexcept;
 bool IsSessionActive() noexcept;
+// Cleanly aborts any active Rest-at-Lamps session on the game thread before an external instant warp.
+void AbortSessionForExternalWarp() noexcept;
 
 // Returns [0.0, 1.0] fullscreen black fade alpha for smooth Lies-of-P-style seamless rest
 // without unloading map audio. Drawn in BbOverlay::Render when > 0.

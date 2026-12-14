@@ -30,6 +30,7 @@
 #include "bbport_camera_follow.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_code_hooks.h"
+#include "bbport_lamp_bonfire.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
 
@@ -163,6 +164,7 @@ ToggleState g_desired{};
 std::optional<s32> g_pending_insight;
 bool g_pending_full_recover = false;
 float g_pending_kill_radius = 0.0f;
+std::optional<s32> g_pending_warp_bonfire;
 
 // Game-thread tracking state so we revert ONLY bits/bytes that BbCheats actually set.
 u64 g_last_chr_data = 0;
@@ -810,12 +812,89 @@ void ExecuteKillNearbyEnemies(u64 base, const LivePointers& lp, float radius_m) 
 void UpdateNeedsTickFlagLocked() noexcept {
     const bool keep_ticking =
         g_desired.AnyActive() || g_pending_insight.has_value() || g_pending_full_recover ||
-        g_pending_kill_radius > 0.0f || g_owned_chr_flags != 0 || g_owned_dbg_bits != 0 ||
+        g_pending_kill_radius > 0.0f || g_pending_warp_bonfire.has_value() ||
+        g_owned_chr_flags != 0 || g_owned_dbg_bits != 0 ||
         g_owned_no_gravity || g_owned_no_map_hit || g_frozen_echoes.has_value();
     g_needs_tick.store(keep_ticking, std::memory_order_release);
 }
 
-void PublishStatus(const LivePointers& lp, const ToggleState& effective, bool online_blocked) noexcept {
+std::uint64_t QueryRealUnlockedLampMask(u64 base) noexcept {
+    if (base == 0) {
+        return 0ull;
+    }
+    using IsEventFlagFn = u8(BB_GAME_ABI*)(void*, s32);
+    auto is_flag_fn = reinterpret_cast<IsEventFlagFn>(base + Vma::IsEventFlag);
+    // Bypass Unlock All Lamps spoofing briefly on the main thread so the Travel UI always
+    // reflects the save file's genuine lit/unlit lamp status.
+    const bool prev_spoof = g_unlock_all_lamps_live.exchange(false, std::memory_order_acq_rel);
+    std::uint64_t mask = 0ull;
+    for (std::size_t i = 0; i < BbLampBonfire::kLamps.size(); ++i) {
+        if (is_flag_fn(nullptr, BbLampBonfire::kLamps[i].unlock_flag) != 0u) {
+            mask |= (1ull << i);
+        }
+    }
+    if (prev_spoof) {
+        g_unlock_all_lamps_live.store(true, std::memory_order_release);
+    }
+    return mask;
+}
+
+void ExecuteInstantWarpToLamp(u64 base, const LivePointers& lp, s32 bonfire_id) noexcept {
+    if (base == 0 || !lp.in_world || !IsValidWarpDestinationId(bonfire_id)) {
+        return;
+    }
+    // Cancel any active Rest-at-Lamps session cleanly before starting a stage reload.
+    BbLampBonfire::AbortSessionForExternalWarp();
+
+    // Disable Flight & No Map Hit so the Hunter lands cleanly on the floor at the target lamp.
+    {
+        std::scoped_lock lock{g_mutex};
+        g_desired.fly = false;
+        g_desired.no_map_hit = false;
+    }
+    SyncNoGravityFlag(lp.local_player, false);
+    SyncNoMapHitFlag(lp.chr_ctrl, false);
+    g_fly_active.store(false, std::memory_order_relaxed);
+    g_last_fly_step = {};
+
+    using IsEventFlagFn       = u8(BB_GAME_ABI*)(void*, s32);
+    using VoidGuestFn         = void(BB_GAME_ABI*)();
+    using WarpByReturnPointFn = void(BB_GAME_ABI*)(s32);
+
+    s32 dest_id = bonfire_id;
+    const char* name_en = "Hunter's Dream";
+    const char* name_ru = "Сон Охотника";
+    if (bonfire_id == BbLampBonfire::kDreamDefaultBonfireId) {
+        auto is_flag_fn = reinterpret_cast<IsEventFlagFn>(base + Vma::IsEventFlag);
+        if (is_flag_fn(nullptr, BbLampBonfire::ProgFlag::FirstDreamVisit) != 0u) {
+            dest_id = BbLampBonfire::kDreamFirstVisitBonfireId;
+        }
+    } else if (const auto* lamp = BbLampBonfire::FindLampByBonfireId(bonfire_id)) {
+        name_en = lamp->name_en;
+        name_ru = lamp->name_ru;
+    }
+
+    // Native pre-warp recover & storage auto-refill (same sequence as common EV 7200 / headstones).
+    auto req_recover = reinterpret_cast<VoidGuestFn>(base + BbLampBonfire::Vma::RequestFullRecover);
+    req_recover();
+    auto clear_blood_bullets = reinterpret_cast<VoidGuestFn>(base + BbLampBonfire::Vma::ClearBloodBullets);
+    clear_blood_bullets();
+    auto refill_storage = reinterpret_cast<VoidGuestFn>(base + BbLampBonfire::Vma::StorageAutoRefill);
+    refill_storage();
+
+    std::fprintf(stderr, "[bb-travel] Instant warp -> bonfire_id=%d (dest=%d, %s)\n",
+                 bonfire_id, dest_id, name_en);
+    auto warp_fn = reinterpret_cast<WarpByReturnPointFn>(base + BbLampBonfire::Vma::WarpByReturnPoint);
+    warp_fn(dest_id);
+
+    char en[128], ru[128];
+    std::snprintf(en, sizeof(en), "Warping to %s...", name_en);
+    std::snprintf(ru, sizeof(ru), "Перемещение: %s...", name_ru);
+    SetLastMessage(en, ru, false);
+}
+
+void PublishStatus(u64 base, const LivePointers& lp, const ToggleState& effective,
+                   bool online_blocked) noexcept {
     Status next{};
     {
         std::scoped_lock lock{g_status_mutex};
@@ -832,6 +911,8 @@ void PublishStatus(const LivePointers& lp, const ToggleState& effective, bool on
         (void)SafeReadAt(lp.player_game_data, Vma::PgdEchoesOff, next.current_echoes);
         (void)SafeReadAt(lp.chr_data, Vma::ChrHpOff, next.current_hp);
         (void)SafeReadAt(lp.chr_data, Vma::ChrMaxHpOff, next.max_hp);
+        next.current_packed_map = ReadCurrentPackedMap(base);
+        next.unlocked_lamp_mask = QueryRealUnlockedLampMask(base);
     }
     std::scoped_lock lock{g_status_mutex};
     g_status = std::move(next);
@@ -894,6 +975,11 @@ void ComputeFlightDelta(const float cam_fwd[3], const float cam_right[3], float 
     out_delta[0] = vx * dist;
     out_delta[1] = vy * dist;
     out_delta[2] = vz * dist;
+}
+
+bool IsValidWarpDestinationId(s32 bonfire_id) noexcept {
+    return bonfire_id == BbLampBonfire::kDreamDefaultBonfireId ||
+           BbLampBonfire::FindLampByBonfireId(bonfire_id) != nullptr;
 }
 
 bool IsUnlockableLampOrHeadstoneFlag(s32 flag_id) noexcept {
@@ -1132,6 +1218,7 @@ void TickOnGameThread() noexcept {
     std::optional<s32> req_insight;
     bool req_recover = false;
     float req_kill_radius = 0.0f;
+    std::optional<s32> req_warp_bonfire;
 
     {
         std::scoped_lock lock{g_mutex};
@@ -1145,6 +1232,7 @@ void TickOnGameThread() noexcept {
             g_pending_insight.reset();
             g_pending_full_recover = false;
             g_pending_kill_radius = 0.0f;
+            g_pending_warp_bonfire.reset();
         }
         desired = g_desired;
         req_insight = g_pending_insight;
@@ -1153,6 +1241,8 @@ void TickOnGameThread() noexcept {
         g_pending_full_recover = false;
         req_kill_radius = g_pending_kill_radius;
         g_pending_kill_radius = 0.0f;
+        req_warp_bonfire = g_pending_warp_bonfire;
+        g_pending_warp_bonfire.reset();
     }
 
     if (online_blocked || !lp.in_world) {
@@ -1162,7 +1252,7 @@ void TickOnGameThread() noexcept {
             UpdateNeedsTickFlagLocked();
         }
         if (g_want_refresh.exchange(false, std::memory_order_acq_rel) || online_blocked) {
-            PublishStatus(lp, ToggleState{}, online_blocked);
+            PublishStatus(base, lp, ToggleState{}, online_blocked);
         }
         return;
     }
@@ -1249,14 +1339,20 @@ void TickOnGameThread() noexcept {
         ExecuteKillNearbyEnemies(base, lp, req_kill_radius);
     }
 
+    if (req_warp_bonfire.has_value()) {
+        ExecuteInstantWarpToLamp(base, lp, *req_warp_bonfire);
+        desired.fly = false;
+        desired.no_map_hit = false;
+    }
+
     {
         std::scoped_lock lock{g_mutex};
         UpdateNeedsTickFlagLocked();
     }
 
     if (g_want_refresh.exchange(false, std::memory_order_acq_rel) || req_insight.has_value() ||
-        req_recover || req_kill_radius > 0.0f) {
-        PublishStatus(lp, desired, false);
+        req_recover || req_kill_radius > 0.0f || req_warp_bonfire.has_value()) {
+        PublishStatus(base, lp, desired, false);
     }
 }
 
@@ -1282,6 +1378,7 @@ void DisableAll() {
         g_pending_insight.reset();
         g_pending_full_recover = false;
         g_pending_kill_radius = 0.0f;
+        g_pending_warp_bonfire.reset();
         g_needs_tick.store(true, std::memory_order_release);
     }
     g_want_refresh.store(true, std::memory_order_release);
@@ -1328,6 +1425,24 @@ bool QueueKillNearbyEnemies(float radius_meters) {
     {
         std::scoped_lock lock{g_mutex};
         g_pending_kill_radius = std::clamp(radius_meters, 5.0f, 100.0f);
+        g_needs_tick.store(true, std::memory_order_release);
+    }
+    g_want_refresh.store(true, std::memory_order_release);
+    return true;
+}
+
+bool QueueWarpToLamp(s32 bonfire_id) {
+    if (IsOnlineBlocked()) {
+        SetLastMessage("Fast Travel is disabled while Online Co-op is active.",
+                       "Быстрое перемещение отключено во время сетевого коопа.", true);
+        return false;
+    }
+    if (!IsValidWarpDestinationId(bonfire_id)) {
+        return false;
+    }
+    {
+        std::scoped_lock lock{g_mutex};
+        g_pending_warp_bonfire = bonfire_id;
         g_needs_tick.store(true, std::memory_order_release);
     }
     g_want_refresh.store(true, std::memory_order_release);
