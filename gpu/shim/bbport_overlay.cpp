@@ -2572,8 +2572,17 @@ void DrawCheatsTab() {
             BbSettings::MenuText("Fly##cl_fly", "Полёт##cl_fly"), &t.fly);
         ImGui::SameLine();
         changed |= ImGui::Checkbox(
-            BbSettings::MenuText("No Map Hit##cl_nomaphit", "Сквозь стены##cl_nomaphit"),
+            BbSettings::MenuText("No Map Hit (Fly)##cl_nomaphit", "Сквозь стены (полёт)##cl_nomaphit"),
             &t.no_map_hit);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::BeginTooltip();
+            ImGui::TextUnformatted(BbSettings::MenuText(
+                "Pass through walls & floors ONLY while Flight is ON.\n"
+                "Automatically restores solid floor/wall collision the instant Flight turns OFF.",
+                "Прохождение сквозь стены и пол работает ТОЛЬКО во время полёта.\n"
+                "При выключении полёта коллизия сразу восстанавливается."));
+            ImGui::EndTooltip();
+        }
         ImGui::EndDisabled(); // Allow configuring/disabling Fly Hotkey even before entering world
         ImGui::SameLine();
         const bool capturing = BbCheats::IsCapturingFlyHotkey();

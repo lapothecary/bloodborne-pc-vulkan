@@ -1225,7 +1225,7 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         }
         const float fly_h = 82.0f * s;
         const ImVec2 fp0(rp_x0, ry), fp1(rp_x1, ry + fly_h);
-        const bool any_fly = desired.fly || desired.no_map_hit;
+        const bool any_fly = desired.fly;
         DrawNineSlice(draw, Piece::RowNormal, fp0, fp1, 14.0f, 10.0f * s, can_use ? 0.88f : 0.52f);
 
         const float flamp = 26.0f * s;
@@ -1264,7 +1264,7 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                           !can_use ? ColDim(0.55f) : (desired.fly ? ColOnlineDot() : (hov ? ColBright() : ColPlain())));
         }
 
-        // 2) No Map Hit ON/OFF
+        // 2) No Map Hit ON/OFF (strictly active while Fly is ON)
         {
             const ImVec2 b0(fp0.x + pad_x + (pill_w + pgap), py0), b1(b0.x + pill_w, py1);
             bool hov = false;
@@ -1272,12 +1272,26 @@ void DrawCheatsNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                 desired.no_map_hit = !desired.no_map_hit;
                 toggles_changed = true;
             }
+            if (hov) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(
+                    T("Pass through walls & floors ONLY while Flight is ON.\n"
+                      "Automatically restores solid collision when Flight turns OFF.",
+                      "Прохождение сквозь стены и пол работает ТОЛЬКО во время полёта.\n"
+                      "При выключении полёта коллизия сразу восстанавливается."));
+                ImGui::EndTooltip();
+            }
+            const bool noclip_live = BbCheats::ShouldEnableNoMapHit(desired);
+            const char* st_txt = noclip_live        ? T("ON", "ВКЛ")
+                                 : desired.no_map_hit ? T("FLY", "ПОЛЁТ")
+                                                      : T("OFF", "ВЫКЛ");
             char lbl[48];
-            std::snprintf(lbl, sizeof(lbl), "%s: %s", T("No Map Hit", "Сквозь стены"),
-                          desired.no_map_hit ? T("ON", "ВКЛ") : T("OFF", "ВЫКЛ"));
-            DrawInsetPill(draw, b0, b1, lbl, desired.no_map_hit || hov, font, 14.0f, s,
-                          !can_use ? ColDim(0.55f)
-                                   : (desired.no_map_hit ? ColOnlineDot() : (hov ? ColBright() : ColPlain())));
+            std::snprintf(lbl, sizeof(lbl), "%s: %s", T("No Map Hit", "Сквозь стены"), st_txt);
+            const ImU32 col = !can_use            ? ColDim(0.55f)
+                              : noclip_live       ? ColOnlineDot()
+                              : desired.no_map_hit ? ColGold()
+                                                  : (hov ? ColBright() : ColPlain());
+            DrawInsetPill(draw, b0, b1, lbl, desired.no_map_hit || hov, font, 14.0f, s, col);
         }
 
         // 3) Fly Hotkey (click to bind, right-click or Esc/Del to disable)

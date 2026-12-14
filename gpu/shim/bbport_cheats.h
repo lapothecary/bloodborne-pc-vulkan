@@ -101,7 +101,7 @@ struct ToggleState {
     bool freeze_ai = false;           // Pause enemy AI updates
     bool no_enemy_attack = false;     // Enemies move but will not attack
     bool fly = false;                 // 3D camera-directed Flight (NoGravity + NoMove)
-    bool no_map_hit = false;          // Pass through walls/floors (native DisableMapHit)
+    bool no_map_hit = false;          // Pass through walls/floors while flying (native DisableMapHit, gated on fly)
     bool unlock_all_lamps = false;    // Spoof all 44 Hunter's Dream headstone lamp flags (read-only, zero save mutation)
 
     bool AnyActive() const noexcept {
@@ -177,6 +177,10 @@ bool IsValidWarpDestinationId(std::int32_t bonfire_id) noexcept;
 
 // Computes the exact ChrDataModule (+0x200) bitmask requested by `t`.
 std::uint16_t ComputeDesiredChrFlags(const ToggleState& t) noexcept;
+
+// Returns true iff native DisableMapHit (No Map Hit / noclip) should be active in-engine.
+// Strictly gated on Flight so disabling Fly never leaves the player falling through floors.
+bool ShouldEnableNoMapHit(const ToggleState& t) noexcept;
 
 // Returns true iff `team` belongs to hostile enemies / bosses (23..25) and never friendly NPCs (6).
 bool IsHostileEnemyTeam(std::int32_t team) noexcept;

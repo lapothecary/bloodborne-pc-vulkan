@@ -352,13 +352,21 @@ void TestCheatsPureSafety() {
     assert(BbCheats::IsHostileEnemyTeam(24));
     assert(BbCheats::IsHostileEnemyTeam(25));
 
-    // Flight & NoMapHit toggles + ChrFlagNoMove + 3D camera-directed velocity math (Normal / Fast / Slow).
+    // Flight & NoMapHit toggles + ChrFlagNoMove + fly-gated NoMapHit + 3D camera-directed velocity math.
     BbCheats::ToggleState ft{};
+    assert(!BbCheats::ShouldEnableNoMapHit(ft));
     ft.no_map_hit = true;
     assert(ft.AnyActive());
+    assert(!BbCheats::ShouldEnableNoMapHit(ft)); // Strictly OFF while Flight is OFF (never fall through floors)
     assert((BbCheats::ComputeDesiredChrFlags(ft) & BbCheats::Vma::ChrFlagNoMove) == 0u);
     ft.fly = true;
+    assert(BbCheats::ShouldEnableNoMapHit(ft));  // Active only when BOTH Fly and NoMapHit are ON
     assert((BbCheats::ComputeDesiredChrFlags(ft) & BbCheats::Vma::ChrFlagNoMove) != 0u);
+    ft.no_map_hit = false;
+    assert(!BbCheats::ShouldEnableNoMapHit(ft)); // Fly ON + NoMapHit OFF -> normal solid collision
+    ft.no_map_hit = true;
+    ft.fly = false;
+    assert(!BbCheats::ShouldEnableNoMapHit(ft)); // Turning Fly OFF immediately disables NoMapHit
 
     const float fwd_up45[3] = {0.0f, 0.70710678f, 0.70710678f};
     const float right_x[3]  = {1.0f, 0.0f, 0.0f};

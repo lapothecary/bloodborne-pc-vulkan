@@ -651,17 +651,17 @@ void RevertAll(u64 base, const LivePointers& lp) noexcept {
         g_last_chr_data = 0;
         g_owned_chr_flags = 0;
     }
-    if (lp.in_world && lp.local_player >= 0x10000ull) {
-        SyncNoGravityFlag(lp.local_player, false);
-    } else {
-        g_last_player_ins = 0;
-        g_owned_no_gravity = false;
-    }
     if (lp.in_world && lp.chr_ctrl >= 0x10000ull) {
         SyncNoMapHitFlag(lp.chr_ctrl, false);
     } else {
         g_last_chr_ctrl = 0;
         g_owned_no_map_hit = false;
+    }
+    if (lp.in_world && lp.local_player >= 0x10000ull) {
+        SyncNoGravityFlag(lp.local_player, false);
+    } else {
+        g_last_player_ins = 0;
+        g_owned_no_gravity = false;
     }
     g_fly_active.store(false, std::memory_order_relaxed);
     g_unlock_all_lamps_live.store(false, std::memory_order_release);
@@ -852,8 +852,8 @@ void ExecuteInstantWarpToLamp(u64 base, const LivePointers& lp, s32 bonfire_id) 
         g_desired.fly = false;
         g_desired.no_map_hit = false;
     }
-    SyncNoGravityFlag(lp.local_player, false);
     SyncNoMapHitFlag(lp.chr_ctrl, false);
+    SyncNoGravityFlag(lp.local_player, false);
     g_fly_active.store(false, std::memory_order_relaxed);
     g_last_fly_step = {};
 
@@ -931,6 +931,10 @@ u16 ComputeDesiredChrFlags(const ToggleState& t) noexcept {
     if (t.inf_stamina)     mask |= Vma::ChrFlagNoStamina;
     if (t.inf_consumables) mask |= Vma::ChrFlagNoGoodsConsume;
     return mask;
+}
+
+bool ShouldEnableNoMapHit(const ToggleState& t) noexcept {
+    return t.fly && t.no_map_hit;
 }
 
 bool IsHostileEnemyTeam(s32 team) noexcept {
@@ -1260,9 +1264,11 @@ void TickOnGameThread() noexcept {
     // Apply per-character ChrDataModule (+0x200) flags to LocalPlayer ONLY.
     SyncChrFlags(lp.chr_data, ComputeDesiredChrFlags(desired));
 
-    // Apply native NoGravity (+0x1E1 bit 6) and DisableMapHit ([+0x58]+0x114 bit 4).
+    // Apply native DisableMapHit ([+0x58]+0x114 bit 4) strictly while flying, and always
+    // restore solid map collision BEFORE re-enabling gravity so turning Fly OFF never
+    // leaves the player falling through floors into the void.
+    SyncNoMapHitFlag(lp.chr_ctrl, ShouldEnableNoMapHit(desired));
     SyncNoGravityFlag(lp.local_player, desired.fly);
-    SyncNoMapHitFlag(lp.chr_ctrl, desired.no_map_hit);
     g_fly_active.store(desired.fly, std::memory_order_relaxed);
     if (desired.fly) {
         StepFlightMovement(lp);
