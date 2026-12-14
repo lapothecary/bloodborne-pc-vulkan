@@ -195,6 +195,13 @@ public:
 
         const std::uint64_t max_hold_ns = (queued_before >= 2u) ? (budget_ns / 2ull) : budget_ns;
         desired_ns = std::min(desired_ns, ready_ns + max_hold_ns);
+        // The pacer itself must never stretch a present interval past one period: when the
+        // frame-start lookup lands one pipeline stage late (present_id resolved to the next sim
+        // frame) or the game thread hitched, `sim_start + lead` overshoots and used to hold the
+        // frame a full extra budget (`pace = period - headroom`, dt = 2x period).
+        if (has_last_shown_) {
+            desired_ns = std::min(desired_ns, std::max(ready_ns, last_shown_ns_ + period_ns));
+        }
         return std::max(ready_ns, desired_ns);
     }
 

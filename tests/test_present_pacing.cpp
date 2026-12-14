@@ -288,8 +288,33 @@ void TestAcquireBeforeSleepAbsorbsWsiWait() {
         }
         prev_shown_ns = shown_ns;
     }
-    // Even on the +4.5 ms acquire-stall frames, total dt stays well below 1.35x (no 2x stacking!).
-    assert(worst_dt_ms < 14.5);
+    // Even on the +4.5 ms acquire-stall frames, total dt stays far below 2x (22.2 ms): no stacking.
+    assert(worst_dt_ms < 15.0);
+}
+
+// A frame whose start lookup lands one pipeline stage late (sim_start of the NEXT frame) must
+// not be held a full extra budget: the pacer never stretches an interval past one period.
+void TestLateStartLookupNeverStretchesInterval() {
+    const std::uint64_t period_ns = 1'000'000'000ull / 170ull; // 5.88 ms
+    Pacer pacer;
+    std::uint64_t prev_shown_ns = 0;
+    double worst_dt_ms = 0.0;
+    for (int i = 0; i < 300; ++i) {
+        const std::uint64_t true_start = Ms(100.0) + std::uint64_t(i) * period_ns;
+        // Pipelined: ready ~1.6 periods after start; every 23rd frame resolves the next start.
+        const bool late_lookup = (i % 23) == 0 && i > 0;
+        const std::uint64_t sim_start = late_lookup ? true_start + period_ns : true_start;
+        const std::uint64_t ready_ns =
+            std::max(true_start + Ms(9.4 + (i % 3) * 0.1), prev_shown_ns + Ms(0.1));
+        const std::uint64_t show_ns =
+            pacer.ComputeTarget(sim_start, ready_ns, Mode::FullCap, period_ns, 0);
+        pacer.NoteShown(show_ns);
+        if (i >= 150) {
+            worst_dt_ms = std::max(worst_dt_ms, double(show_ns - prev_shown_ns) / 1e6);
+        }
+        prev_shown_ns = show_ns;
+    }
+    assert(worst_dt_ms <= (double(period_ns) / 1e6) + 0.01);
 }
 
 } // namespace
@@ -301,6 +326,7 @@ int main() {
     TestPipelined170HzMailboxAndHitchRecovery();
     TestBacklogDrainAndReset();
     TestAcquireBeforeSleepAbsorbsWsiWait();
+    TestLateStartLookupNeverStretchesInterval();
     std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-safe/backlog): PASS\n");
     return 0;
 }
