@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "common/assert.h"
 #include "common/types.h"
 #include "bbport_game_menu.h"
 #include "bbport_lamp_bonfire.h"
@@ -5151,13 +5152,11 @@ void* PS4_SYSV_ABI SwitchOfflineFactory(void* out, void* /*arg*/) {
 
 void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
     BbGameMenu::FlushPendingSaves();
+    bb_mark_clean_shutdown();
     std::printf("Game menu: Exit Game selected by user\n");
     std::fflush(stdout);
     std::fflush(stderr);
     *static_cast<u64*>(out) = 0;
-    SDL_Event quit{};
-    quit.type = SDL_EVENT_QUIT;
-    SDL_PushEvent(&quit);
     std::_Exit(0);
     return out;
 }

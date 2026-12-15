@@ -81,6 +81,10 @@ bool IsSupported() noexcept;
 /// cap is active (override with BB_AMD_ANTILAG_CAPPED=1).
 bool IsAmdCappedAutoPaused() noexcept;
 
+/// True when AMD Anti-Lag 2 is configured On by the user but automatically paused because Frame
+/// Generation (e.g. FSR 3.1 FG) is emitting multiple interpolated presents per simulation frame.
+bool IsAmdFrameGenAutoPaused() noexcept;
+
 /// True when AMD Anti-Lag 2 is temporarily or session-paused by the >=50 ms stall watchdog.
 bool IsAmdWatchdogPaused() noexcept;
 

@@ -11,6 +11,9 @@
 /// Stops the port; noreturn in practice (assert.cpp).
 BB_HOST_EXPORT void assert_fail_impl();
 [[noreturn]] BB_HOST_EXPORT void unreachable_impl();
+/// Marks intentional user-initiated process exit so background worker threads tearing down
+/// alongside ExitProcess/_Exit do not emit spurious logs/crash-assert.log reports.
+BB_HOST_EXPORT void bb_mark_clean_shutdown() noexcept;
 
 #define ASSERT(cond)                                                                               \
     do {                                                                                           \

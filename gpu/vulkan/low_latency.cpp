@@ -168,6 +168,8 @@ void ApplyModeLocked(int mode) {
             ResetAmdTracking();
             if (!enable && IsAmdWatchdogPaused()) {
                 std::printf("Low Latency: AMD Anti-Lag 2 -> Off (watchdog pause)\n");
+            } else if (!enable && IsAmdFrameGenAutoPaused()) {
+                std::printf("Low Latency: AMD Anti-Lag 2 -> Off (auto-paused while Frame Generation active)\n");
             } else if (!enable && IsAmdCappedAutoPaused()) {
                 std::printf("Low Latency: AMD Anti-Lag 2 -> Off (auto-paused while FPS capped)\n");
             } else {
@@ -223,6 +225,13 @@ int EffectiveMode(int backend, int raw_mode) noexcept {
         if (AmdWatchdogPausedNow(NowNs())) {
             return BbSettings::LowLatencyOff;
         }
+        // Under Frame Generation (e.g. FSR 3.1 FG), multiple interpolated presents are emitted per
+        // simulation frame, breaking VK_AMD_anti_lag's 1:1 INPUT->PRESENT contract and triggering
+        // ~199 ms driver stalls on INPUT (observed on RX 9070 XT). Auto-pause while FG is active.
+        if (BbSettings::Get().frame_generation.load(std::memory_order_relaxed) !=
+            BbSettings::FrameGenOff) {
+            return BbSettings::LowLatencyOff;
+        }
         // Under an active FPS cap, BbFrameRate + PresentPacer + dedicated present queue already
         // hold the frame queue at 0..1; AMD Anti-Lag 2 sleeps ~0.0..0.4 ms while risking 200 ms
         // driver timeouts on dual-queue present. Auto-pause while capped unless explicitly forced.
@@ -232,6 +241,17 @@ int EffectiveMode(int backend, int raw_mode) noexcept {
         return BbSettings::LowLatencyOn;
     }
     return clamped;
+}
+
+bool IsAmdFrameGenAutoPaused() noexcept {
+    if (g_backend.load(std::memory_order_relaxed) != BbSettings::LowLatencyBackendAmdAntiLag) {
+        return false;
+    }
+    if (BbSettings::Get().low_latency.load(std::memory_order_relaxed) == BbSettings::LowLatencyOff) {
+        return false;
+    }
+    return BbSettings::Get().frame_generation.load(std::memory_order_relaxed) !=
+           BbSettings::FrameGenOff;
 }
 
 bool IsAmdCappedAutoPaused() noexcept {
@@ -914,6 +934,9 @@ const char* StatusLabel() noexcept {
     }
     if (IsAmdWatchdogPaused()) {
         return "AMD Anti-Lag 2 (Paused: Watchdog)";
+    }
+    if (IsAmdFrameGenAutoPaused()) {
+        return "AMD Anti-Lag 2 (Auto-Off: Frame Gen)";
     }
     if (IsAmdCappedAutoPaused()) {
         return "AMD Anti-Lag 2 (Auto-Off: FPS Cap)";

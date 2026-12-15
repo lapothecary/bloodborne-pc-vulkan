@@ -1439,8 +1439,13 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             }
             const u64 base_period_ns =
                 std::max<u64>(active_period_ns, static_cast<u64>(pres_dt_ema_ns));
-            const u64 hi_thresh_ns = std::max<u64>(9'500'000ull, (base_period_ns * 16ull) / 10ull);
-            const u64 lo_thresh_ns = (active_period_ns * 6ull) / 10ull;
+            // Keep tight 1.6x / 0.6x pacing checks whenever an FPS cap / VBlank pace grid is active,
+            // while raising the uncapped threshold so normal 10-12 ms frames at 150-175+ FPS do not
+            // flood bb_hitch.log on bb:Present with thousands of disk writes.
+            const u64 hi_thresh_ns =
+                pres_paced ? std::max<u64>(9'500'000ull, (base_period_ns * 16ull) / 10ull)
+                           : std::max<u64>(16'500'000ull, (base_period_ns * 22ull) / 10ull);
+            const u64 lo_thresh_ns = pres_paced ? ((active_period_ns * 6ull) / 10ull) : 0ull;
             if (dt_ns < 2'000'000'000ull && (dt_ns >= hi_thresh_ns || dt_ns <= lo_thresh_ns)) [[unlikely]] {
                 const u64 wait_q_ns =
                     (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)

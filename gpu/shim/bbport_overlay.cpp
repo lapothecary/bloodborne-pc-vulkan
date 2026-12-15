@@ -3174,6 +3174,10 @@ void DrawSettingsTabBody(bool& keep_open) {
                     ImGui::SameLine();
                     ImGui::TextDisabled("%s", BbSettings::MenuText("(Paused: driver stall)",
                                                                    "(Пауза: задержка драйвера)"));
+                } else if (Vulkan::LowLatency::IsAmdFrameGenAutoPaused()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-Off while Frame Gen active)",
+                                                                   "(Авто-выкл при генерации кадров)"));
                 } else if (Vulkan::LowLatency::IsAmdCappedAutoPaused()) {
                     ImGui::SameLine();
                     ImGui::TextDisabled("%s", BbSettings::MenuText("(Auto-Off while FPS capped)",
@@ -7739,9 +7743,11 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                                       ? "AntiLag2"
                                       : (Vulkan::LowLatency::IsAmdWatchdogPaused()
                                              ? "AntiLag2(Paused)"
-                                             : (Vulkan::LowLatency::IsAmdCappedAutoPaused()
-                                                    ? "AntiLag2(CapOff)"
-                                                    : "AntiLag2(Off)")))
+                                             : (Vulkan::LowLatency::IsAmdFrameGenAutoPaused()
+                                                    ? "AntiLag2(FGOff)"
+                                                    : (Vulkan::LowLatency::IsAmdCappedAutoPaused()
+                                                           ? "AntiLag2(CapOff)"
+                                                           : "AntiLag2(Off)"))))
                                : "None");
 
                 AppendLogFmt(

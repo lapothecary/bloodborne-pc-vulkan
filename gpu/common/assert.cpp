@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: GPU-side check failures stop the port with exit code 23.
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -19,12 +20,18 @@ extern "C" __attribute__((weak)) volatile int runtime_restarting; // absent in t
 #endif
 
 bool g_bb_assert_throws = false;
+static std::atomic<bool> g_bb_clean_shutdown{false};
+
+void bb_mark_clean_shutdown() noexcept {
+    g_bb_clean_shutdown.store(true, std::memory_order_release);
+}
 
 void assert_fail_impl() {
     if (g_bb_assert_throws) {
         throw std::runtime_error("assertion failed");
     }
-    if (&runtime_restarting && runtime_restarting) {
+    if (g_bb_clean_shutdown.load(std::memory_order_acquire) ||
+        (&runtime_restarting && runtime_restarting)) {
         for (;;) {
             pause();
         }

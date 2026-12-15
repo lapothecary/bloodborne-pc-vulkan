@@ -456,6 +456,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         while (window->PollEvents()) {
             window->WaitEvents(4);
         }
+        bb_mark_clean_shutdown();
         bbcoop_window_closing();
         LOG_INFO(Frontend, "Window closed by user");
         std::fflush(stdout);
