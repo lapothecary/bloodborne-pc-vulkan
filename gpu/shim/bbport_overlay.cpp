@@ -7524,6 +7524,65 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 c2_seeded = true;
             }
             {
+                const BbClothExp::XpbdTelemetrySnapshot xpbd =
+                    BbClothExp::Xpbd_ConsumeTelemetrySnapshot();
+                if (xpbd.sim_calls > 0 && log_df > 0) {
+                    const double inv_f = 1.0 / double(log_df);
+                    const double inv_c = 1.0 / double(xpbd.sim_calls);
+                    const double aero_skip_pct =
+                        xpbd.aero_substeps > 0
+                            ? (100.0 * double(xpbd.aero_skipped) / double(xpbd.aero_substeps))
+                            : 0.0;
+                    const double ccd_skip_pct =
+                        xpbd.ccd_substeps > 0
+                            ? (100.0 * double(xpbd.ccd_skipped) / double(xpbd.ccd_substeps))
+                            : 0.0;
+                    std::uint64_t tot_links = 0;
+                    for (int b = 0; b < 6; ++b) {
+                        tot_links += xpbd.stretch_hist[b];
+                    }
+                    const char* p99_bucket = "<=2%";
+                    double over15_pct = 0.0;
+                    if (tot_links > 0) {
+                        static constexpr const char* kBuckets[6] = {
+                            "<=2%", "<=5%", "<=15%", "<=50%", "<=100%", ">100%"};
+                        const std::uint64_t p99_target = (tot_links * 99u + 99u) / 100u;
+                        std::uint64_t acc = 0;
+                        for (int b = 0; b < 6; ++b) {
+                            acc += xpbd.stretch_hist[b];
+                            if (acc >= p99_target) {
+                                p99_bucket = kBuckets[b];
+                                break;
+                            }
+                        }
+                        over15_pct = 100.0 *
+                                     double(xpbd.stretch_hist[3] + xpbd.stretch_hist[4] +
+                                            xpbd.stretch_hist[5]) /
+                                     double(tot_links);
+                    }
+                    AppendLogFmt(
+                        log_out,
+                        "ClothXPBD/f: calls=%.1f (re=%llu lod=%.1f) | sub=%.2f | sim=%.3f ms (%.1f us/call) | "
+                        "free_str: p99%s >15%%=%.2f%% max=%.1f%%(p=%u,L=%.0fmm) | "
+                        "res_pen=%.2fmm(gt20=%llu) | aero_skip=%.0f%% | ccd_skip=%.0f%%\n",
+                        double(xpbd.sim_calls) * inv_f,
+                        static_cast<unsigned long long>(xpbd.reinit_calls),
+                        double(xpbd.lod_throttled_calls) * inv_f,
+                        double(xpbd.substeps_total) * inv_c,
+                        double(xpbd.sim_ns_total) * 1e-6 * inv_f,
+                        double(xpbd.sim_ns_total) * 1e-3 * inv_c,
+                        p99_bucket,
+                        over15_pct,
+                        xpbd.free_max_stretch_pct,
+                        xpbd.worst_stretch_npart,
+                        xpbd.worst_stretch_rest_mm,
+                        xpbd.post_res_pen_mm,
+                        static_cast<unsigned long long>(xpbd.post_res_pen_gt20_verts),
+                        aero_skip_pct,
+                        ccd_skip_pct);
+                }
+            }
+            {
                 const std::uint32_t cnt = log_frame_ms_cnt;
                 log_frame_ms_cnt = 0;
                 float min_ms = 0.0f, p50_ms = 0.0f, p95_ms = 0.0f, p99_ms = 0.0f, max_ms = 0.0f;

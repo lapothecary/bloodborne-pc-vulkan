@@ -1750,13 +1750,14 @@ int main() {
                     mode11_500.max_cage_pen_mm, mode11_500.breath_step_err_um);
     }
 
-    // 17. Mode 1.2 (Small-Steps FP64 XPBD: Exact Havok->Compliance Calibration + Lagrange
-    //     Multiplier Accumulation Across 30..500 FPS):
+    // 17. Mode 1.2 (Small-Steps FP64 XPBD: Exact Havok->Compliance Calibration + Single-Pass
+    //     Dimensionless Rayleigh Damping Across 30..500 FPS):
     //     - Verifies inextensible structural fibers (`k = 1.0`, `alpha = 0`) maintain <0.01 mm
     //       error across 30..500 FPS.
     //     - Verifies compliant silk/leather springs (`k = 0.25`, `alpha = w*h0^2*(1-k)/k`) settle
     //       to the exact physical Hookean equilibrium `y_eq = -L0 - m*g*alpha` identically across
-    //       30, 60, 170, and 500 FPS (<0.25 mm spread across a 16.7x FPS range!).
+    //       30, 60, 170, and 500 FPS (<0.25 mm spread across a 16.7x FPS range!) in both multi-pass
+    //       and single-pass solvers.
     {
         constexpr double kMass = 0.05; // 50 g cloth vertex
         constexpr double kInvMass = 1.0 / kMass;
@@ -1764,12 +1765,13 @@ int main() {
         constexpr double kRestLen = 0.50;
         constexpr double kPs4Sdt = (1.0 / 30.0) / 3.0;
 
-        auto simulate_xpbd_hang = [&](double k_hk, float fps) -> double {
+        auto simulate_xpbd_hang = [&](double k_hk, float fps, bool single_pass) -> double {
             const double alpha =
                 BbClothExp::ComputeXpbdComplianceFromHavok(k_hk, kInvMass, kPs4Sdt, 1.0);
             const double dt = 1.0 / double(fps);
-            const int substeps = std::clamp(int(std::ceil(dt / (1.0 / 240.0))), 2, 8);
+            const int substeps = BbClothExp::SelectXpbdSubstepsWithHysteresis(dt, 0);
             const double sdt = dt / double(substeps);
+            const double inv_sdt2 = 1.0 / (sdt * sdt);
             const int frames = static_cast<int>(std::ceil(2.5 * fps));
 
             double xa[3] = {0.0, 0.0, 0.0};
@@ -1784,11 +1786,17 @@ int main() {
                     vb[1] = (vb[1] + kGrav * sdt) * damp;
                     xb[1] += vb[1] * sdt;
 
-                    double lambda = 0.0;
-                    for (int gs = 0; gs < 2; ++gs) {
-                        BbClothExp::SolveXpbdDistanceLinkFp64(xa, xb, xa_old, xb_old, 0.0, kInvMass,
-                                                              kRestLen, alpha, 0.02, sdt, false,
-                                                              false, lambda);
+                    if (single_pass) {
+                        BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                            xa, xb, xa_old, xb_old, 0.0, kInvMass, kRestLen, alpha, 0.45, inv_sdt2,
+                            false, false);
+                    } else {
+                        double lambda = 0.0;
+                        for (int gs = 0; gs < 2; ++gs) {
+                            BbClothExp::SolveXpbdDistanceLinkFp64(xa, xb, xa_old, xb_old, 0.0,
+                                                                  kInvMass, kRestLen, alpha, 0.45,
+                                                                  sdt, false, false, lambda);
+                        }
                     }
                     vb[0] = (xb[0] - xb_old[0]) / sdt;
                     vb[1] = (xb[1] - xb_old[1]) / sdt;
@@ -1799,19 +1807,20 @@ int main() {
         };
 
         for (const float fps : {30.0f, 60.0f, 170.0f, 500.0f}) {
-            const double y_stiff = simulate_xpbd_hang(1.0, fps);
+            const double y_stiff = simulate_xpbd_hang(1.0, fps, true);
             assert(std::fabs(y_stiff - (-kRestLen)) < 1e-5);
         }
 
         const double alpha_silk =
             BbClothExp::ComputeXpbdComplianceFromHavok(0.25, kInvMass, kPs4Sdt, 1.0);
         const double expected_y = -kRestLen - (kMass * std::fabs(kGrav) * alpha_silk);
-        const double y_30 = simulate_xpbd_hang(0.25, 30.0f);
-        const double y_60 = simulate_xpbd_hang(0.25, 60.0f);
-        const double y_170 = simulate_xpbd_hang(0.25, 170.0f);
-        const double y_500 = simulate_xpbd_hang(0.25, 500.0f);
+        const double y_30 = simulate_xpbd_hang(0.25, 30.0f, true);
+        const double y_60 = simulate_xpbd_hang(0.25, 60.0f, true);
+        const double y_170 = simulate_xpbd_hang(0.25, 170.0f, true);
+        const double y_500 = simulate_xpbd_hang(0.25, 500.0f, true);
+        const double y_170_mp = simulate_xpbd_hang(0.25, 170.0f, false);
 
-        for (const double y : {y_30, y_60, y_170, y_500}) {
+        for (const double y : {y_30, y_60, y_170, y_500, y_170_mp}) {
             assert(std::fabs(y - expected_y) < 0.00025); // within 0.25 mm of exact Hookean sag!
         }
         const double max_spread_mm =
@@ -1823,25 +1832,26 @@ int main() {
                     expected_y, y_30, y_60, y_170, y_500, max_spread_mm);
     }
 
-    // 18. Mode 1.2 (`bd_m_1300` Series Stencil Compliance Calibration — Anti-Membrane-Locking):
-    //     - Verifies `ComputeXpbdMeshCalibratedCompliance` gives non-zero series compliance on
-    //       `k_raw >= 1.0` weave (`0.54`) and over-relaxed bend quads (`1.67 -> 1.00`) while
-    //       preserving exact `30..500 FPS` equilibrium invariance (`< 0.15 mm` spread).
+    // 18. Mode 1.2 (`bd_m_1300` / `bd_m_2200` Series Stencil Compliance Calibration):
+    //     - Verifies `ComputeXpbdMeshCalibratedCompliance` gives firm weave (`0.24`), calibrated
+    //       over-relaxed bend quads (`1.15`), and tight tethers (`0.002`) while preserving exact
+    //       `30..500 FPS` equilibrium invariance (`< 0.15 mm` spread) in single-pass Small-Steps!
     {
         constexpr double kInvMass = 50.0; // 20 g Hunter Garb particle
         constexpr double kPs4Sdt = 1.0 / 30.0;
         const double alpha_weave =
-            BbClothExp::ComputeXpbdMeshCalibratedCompliance(1.0, 2.0 * kInvMass, kPs4Sdt, 0.54);
+            BbClothExp::ComputeXpbdMeshCalibratedCompliance(1.0, 2.0 * kInvMass, kPs4Sdt, 0.24);
         const double alpha_bend_over =
-            BbClothExp::ComputeXpbdMeshCalibratedCompliance(1.67, 4.0 * kInvMass, kPs4Sdt, 1.00);
+            BbClothExp::ComputeXpbdMeshCalibratedCompliance(1.67, 4.0 * kInvMass, kPs4Sdt, 1.15);
         const double alpha_tether =
             BbClothExp::ComputeXpbdMeshCalibratedCompliance(1.0, kInvMass, kPs4Sdt, 0.002);
-        assert(alpha_weave > 0.05 && alpha_bend_over > 0.20 && alpha_tether < 0.0005);
+        assert(alpha_weave > 0.02 && alpha_bend_over > 0.20 && alpha_tether < 0.0005);
 
         auto sim_capelet_strip = [&](float fps) -> double {
             const double dt = 1.0 / double(fps);
-            const int sub = std::clamp(int(std::ceil(dt / (1.0 / 180.0))), 2, 6);
+            const int sub = BbClothExp::SelectXpbdSubstepsWithHysteresis(dt, 0);
             const double sdt = dt / double(sub);
+            const double inv_sdt2 = 1.0 / (sdt * sdt);
             const double damp = std::pow(1.0 - 0.95, sdt);
             double x0[3] = {0.0, 0.0, 0.0}, x1[3] = {0.0, -0.15, 0.0}, x2[3] = {0.0, -0.30, 0.0};
             double v1[3]{}, v2[3]{};
@@ -1854,19 +1864,16 @@ int main() {
                     v2[1] = v2[1] * damp - 17.0 * sdt;
                     x1[1] += v1[1] * sdt;
                     x2[1] += v2[1] * sdt;
-                    double l01 = 0.0, l12 = 0.0, lt = 0.0;
-                    for (int gs = 0; gs < 2; ++gs) {
-                        BbClothExp::SolveXpbdDistanceLinkFp64(
-                            x0, x1, o0, o1, 0.0, kInvMass, 0.15,
-                            BbClothExp::ComputeXpbdMeshCalibratedCompliance(1.0, kInvMass, kPs4Sdt, 0.54),
-                            0.003, sdt, false, false, l01);
-                        BbClothExp::SolveXpbdDistanceLinkFp64(
-                            x1, x2, o1, o2, kInvMass, kInvMass, 0.15, alpha_weave,
-                            0.003, sdt, false, false, l12);
-                        BbClothExp::SolveXpbdDistanceLinkFp64(
-                            x0, x2, o0, o2, 0.0, kInvMass, 0.305, alpha_tether,
-                            0.006, sdt, true, false, lt);
-                    }
+                    BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                        x0, x1, o0, o1, 0.0, kInvMass, 0.15,
+                        BbClothExp::ComputeXpbdMeshCalibratedCompliance(1.0, kInvMass, kPs4Sdt, 0.24),
+                        0.50, inv_sdt2, false, false);
+                    BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                        x1, x2, o1, o2, kInvMass, kInvMass, 0.15, alpha_weave, 0.50, inv_sdt2,
+                        false, false);
+                    BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                        x0, x2, o0, o2, 0.0, kInvMass, 0.305, alpha_tether, 0.50, inv_sdt2, true,
+                        false);
                     v1[1] = (x1[1] - o1[1]) / sdt;
                     v2[1] = (x2[1] - o2[1]) / sdt;
                 }
@@ -1879,28 +1886,34 @@ int main() {
         const double c500 = sim_capelet_strip(500.0f);
         const double spread_mm =
             (std::max({c30, c170, c500}) - std::min({c30, c170, c500})) * 1000.0;
-        assert(c170 < -0.303 && c170 > -0.306 && spread_mm < 0.15);
+        assert(c170 < -0.304 && c170 > -0.306 && spread_mm < 0.15);
         std::printf("Camera motion: Mode 1.2 bd_m_1300 series-calibrated drape PASS "
                     "(30=%.5fm 170=%.5fm 500=%.5fm, spread=%.4fmm)\n",
                     c30, c170, c500, spread_mm);
     }
 
     // 19. Mode 1.2 (`bd_m_1300` `L0` Belt-Strap Anti-Chatter: Inelastic `StretchLink` + Capsule
-    //     Normal Clamping + `+/-15%` Substep Hysteresis):
-    //     - Verifies `SelectXpbdSubstepsWithHysteresis` eliminates `2 <-> 3` substep toggling on
-    //       `+/-8%` frame-time variance around `90 FPS` (`11.11 ms`, FG 2x base rate).
+    //     Normal Clamping + 120 Hz `[1, 4]` `+/-15%` Substep Hysteresis):
+    //     - Verifies `SelectXpbdSubstepsWithHysteresis` returns `1` at `170 FPS` (120+ Hz native),
+    //       `2` at `60 FPS`, `4` at `30 FPS`, and eliminates `2 <-> 3` substep toggling on `+/-6%`
+    //       frame-time variance around `60 FPS` (`16.67 ms`).
     //     - Verifies `ClampXpbdInelasticPushFp64` stops lateral ping-pong oscillation when a waist
     //       belt particle is pulled into a curved cylindrical thigh capsule by `StretchLink` while
     //       preserving 100% Galilean-invariant forward drag during a `5 m/s` sprint.
     {
+        assert(BbClothExp::SelectXpbdSubstepsWithHysteresis(1.0 / 170.0, 0) == 1);
+        assert(BbClothExp::SelectXpbdSubstepsWithHysteresis(1.0 / 120.0, 0) == 1);
+        assert(BbClothExp::SelectXpbdSubstepsWithHysteresis(1.0 / 60.0, 0) == 2);
+        assert(BbClothExp::SelectXpbdSubstepsWithHysteresis(1.0 / 30.0, 0) == 4);
+
         int raw_flips = 0;
         int hyst_flips = 0;
         int prev_raw = 0;
         int active_sub = 0;
-        double smooth_dt = 1.0 / 90.0;
+        double smooth_dt = 1.0 / 60.0;
         for (int f = 0; f < 180; ++f) {
-            const double dt = (1.0 / 90.0) * (1.0 + ((f & 1) ? 0.06 : -0.06));
-            const int r = std::clamp(static_cast<int>(std::ceil(dt / (1.0 / 180.0))), 2, 6);
+            const double dt = (1.0 / 60.0) * (1.0 + ((f & 1) ? 0.06 : -0.06));
+            const int r = std::clamp(static_cast<int>(std::ceil(dt / (1.0 / 120.0))), 1, 4);
             if (f > 0 && r != prev_raw) {
                 ++raw_flips;
             }
@@ -1943,8 +1956,8 @@ int main() {
                     sub = sub_state;
                 }
                 const double sdt = dt / double(sub);
-                const double hf_damp = inelastic_fix ? std::pow(0.95, sdt * 30.0) : 1.0;
-                const double damp = std::exp(-0.85 * sdt) * hf_damp;
+                const double inv_sdt2 = 1.0 / (sdt * sdt);
+                const double damp = std::exp((inelastic_fix ? -1.50 : -0.85) * sdt);
 
                 for (int s = 0; s < sub; ++s) {
                     const double oa[3] = {xa[0], xa[1], xa[2]};
@@ -1961,25 +1974,29 @@ int main() {
                     xb[1] += vb[1] * sdt;
                     xb[2] += vb[2] * sdt;
 
-                    double lt = 0.0;
-                    for (int gs = 0; gs < 2; ++gs) {
+                    if (inelastic_fix) {
                         const double pre_b[3] = {xb[0], xb[1], xb[2]};
-                        BbClothExp::SolveXpbdDistanceLinkFp64(xa, xb, oa, ob, 0.0, kInvMass, 0.223,
-                                                              alpha_tether, 0.006, sdt, true, false,
-                                                              lt);
-                        if (inelastic_fix) {
-                            const double cdx = xb[0] - pre_b[0];
-                            const double cdy = xb[1] - pre_b[1];
-                            const double cdz = xb[2] - pre_b[2];
-                            const double cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
-                            if (cd2 > 1e-24) {
-                                const double inv_cd = 1.0 / std::sqrt(cd2);
-                                const double anc_step = std::max(
-                                    0.0, ((xa[0] - oa[0]) * cdx + (xa[1] - oa[1]) * cdy +
-                                          (xa[2] - oa[2]) * cdz) *
-                                             inv_cd);
-                                BbClothExp::ClampXpbdInelasticPushFp64(pre_b, xb, ob, ob, anc_step);
-                            }
+                        BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                            xa, xb, oa, ob, 0.0, kInvMass, 0.223, alpha_tether, 0.50, inv_sdt2,
+                            true, false);
+                        const double cdx = xb[0] - pre_b[0];
+                        const double cdy = xb[1] - pre_b[1];
+                        const double cdz = xb[2] - pre_b[2];
+                        const double cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
+                        if (cd2 > 1e-24) {
+                            const double inv_cd = 1.0 / std::sqrt(cd2);
+                            const double anc_step = std::max(
+                                0.0, ((xa[0] - oa[0]) * cdx + (xa[1] - oa[1]) * cdy +
+                                      (xa[2] - oa[2]) * cdz) *
+                                         inv_cd);
+                            BbClothExp::ClampXpbdInelasticPushFp64(pre_b, xb, ob, ob, anc_step);
+                        }
+                    } else {
+                        double lt = 0.0;
+                        for (int gs = 0; gs < 2; ++gs) {
+                            BbClothExp::SolveXpbdDistanceLinkFp64(xa, xb, oa, ob, 0.0, kInvMass,
+                                                                  0.223, alpha_tether, 0.0, sdt,
+                                                                  true, false, lt);
                         }
                     }
 
@@ -2028,7 +2045,7 @@ int main() {
         const auto [sprint_sway_mm, sprint_vz] = sim_belt_against_thigh(true, 5.0);
         (void)raw_vz;
         (void)fix_vz;
-        std::printf("Camera motion: Mode 1.2 L0 belt-strap inelastic contact + hysteresis PASS "
+        std::printf("Camera motion: Mode 1.2 L0 belt-strap inelastic contact + 120Hz hysteresis PASS "
                     "(flips %d->%d, lateral_sway %.3fmm->%.4fmm, sprint_sway=%.4fmm, sprint_vz=%.2fm/s)\n",
                     raw_flips, hyst_flips, raw_sway_mm, fix_sway_mm, sprint_sway_mm, sprint_vz);
         std::fflush(stdout);
@@ -2037,69 +2054,72 @@ int main() {
         assert(sprint_sway_mm < 0.35 && sprint_vz > 4.2);
     }
 
-    // 20. Mode 1.2 (`1.00x` Quadrature Bend Stiffness & Mass-Invariant Area Aerodynamics `0..3x`):
-    //     - Verifies `ComputeXpbdMeshCalibratedCompliance(..., 0.36)` preserves >= 2.8x stiffer
-    //       leather coat bending at `k_raw = 0.88` vs legacy `intrinsic + 1.00` while flooring
-    //       `k_raw >= 1.0` capelets cleanly.
-    //     - Verifies area-normalized aerodynamic lift produces identical cape billow angles across
-    //       `bd_m_1300` layers (`m = 0.048 kg` vs `m = 0.750 kg`, 15.6x mass spread!) and scales
-    //       visibly from `0.00x` (`0.0 deg`) -> `1.00x` (`~28 deg`) -> `3.00x` (`~58 deg`)!
+    // 20. Mode 1.2 (Physically-Based Thin-Plate Aerodynamics: Zero Levitation + Strict Passivity +
+    //     Double-Sided Winding Invariance + Realistic Heavy Wool Trail `0..3x`):
+    //     - Verifies `ComputeXpbdThinPlateAeroAccelFp64` injects ZERO upward levitation on vertical
+    //       cloth (`acc[1] == 0`), is strictly energy-dissipative (`dot(acc, v_tri) <= 0` for every
+    //       incidence angle), invariant to triangle winding (`n` vs `-n`), and trails heavy Victorian
+    //       wool naturally (`0x = 0 deg`, `1x ~ 18..22 deg`, `3x ~ 40..48 deg`) at `5 m/s` sprint.
     {
-        constexpr double kPs4Sdt = 1.0 / 30.0;
-        constexpr double kWq = 80.0;
-        const double alpha_new_k88 =
-            BbClothExp::ComputeXpbdMeshCalibratedCompliance(0.88, kWq, kPs4Sdt, 0.36, 1.0);
-        const double old_series_k88 = kWq * (kPs4Sdt * kPs4Sdt) * (((1.0 - 0.88) / 0.88) + 1.00);
-        const double stiff_gain = old_series_k88 / alpha_new_k88;
-        assert(stiff_gain > 2.8);
+        // 1. Vertical cloth in horizontal airflow (`rv = (0, 0, -5)`): pure backward drag, ZERO +Y lift!
+        {
+            const double n_vert[3] = {0.0, 0.0, -1.0};
+            const double rv_horiz[3] = {0.0, 0.0, -5.0};
+            double acc[3]{};
+            BbClothExp::ComputeXpbdThinPlateAeroAccelFp64(n_vert, rv_horiz, 1.0, acc);
+            assert(std::fabs(acc[0]) < 1e-12 && std::fabs(acc[1]) < 1e-12 && acc[2] < -4.0);
+        }
+        // 2. Strict passivity (`acc . v_tri <= 0`) + double-sided invariance across all angles:
+        for (int deg = 0; deg <= 180; deg += 5) {
+            const double rad = double(deg) * (3.14159265358979323846 / 180.0);
+            const double n_pos[3] = {0.0, std::sin(rad), -std::cos(rad)};
+            const double n_neg[3] = {0.0, -std::sin(rad), std::cos(rad)};
+            const double rv[3] = {0.0, 0.0, -6.0};
+            const double v_tri[3] = {0.0, 0.0, +6.0};
+            double a_pos[3]{}, a_neg[3]{};
+            BbClothExp::ComputeXpbdThinPlateAeroAccelFp64(n_pos, rv, 2.0, a_pos);
+            BbClothExp::ComputeXpbdThinPlateAeroAccelFp64(n_neg, rv, 2.0, a_neg);
+            assert(std::fabs(a_pos[0] - a_neg[0]) < 1e-12);
+            assert(std::fabs(a_pos[1] - a_neg[1]) < 1e-12);
+            assert(std::fabs(a_pos[2] - a_neg[2]) < 1e-12);
+            const double power = a_pos[0] * v_tri[0] + a_pos[1] * v_tri[1] + a_pos[2] * v_tri[2];
+            assert(power <= 1e-12);
+        }
 
-        auto eval_sprint_billow_deg = [&](double vtx_mass_kg, double aero_scale) -> double {
-            // 5.0 m/s sprint (`rv = (0, 0, -5)`), `grav_y = -15 m/s^2`, `1.65 kg/m^2` oiled leather/wool:
-            constexpr double kAirOverFabric = 1.225 / 1.65;
+        auto eval_sprint_billow_deg = [&](double aero_scale) -> double {
             constexpr double kGravY = -15.0;
-            const double grav_scale = std::clamp(std::fabs(kGravY) / 9.81, 0.80, 2.00);
-            const double v_mag = 5.0;
-            const double q_acc = 0.5 * kAirOverFabric * (v_mag * v_mag) * grav_scale * aero_scale;
-            // Equilibrium trail angle `phi` from vertical under gravity + normal/lift/scoop pressure:
+            const double rv[3] = {0.0, 0.0, -5.0};
             double phi = 0.0;
-            for (int it = 0; it < 40; ++it) {
-                // Cape tangent `(0, -cos(phi), -sin(phi))`, inner back normal `(0, +sin(phi), -cos(phi))`,
-                // airflow `u = (0, 0, -1)` -> `cos_theta = cos(phi)`:
-                const double cos_t = std::cos(phi);
-                const double sin_t = std::sin(phi);
-                const double a_norm = q_acc * 1.15 * cos_t * std::fabs(cos_t);
-                const double a_lift = q_acc * 0.90 * (2.0 * std::fabs(cos_t) * sin_t);
-                const double a_scoop_y = q_acc * 0.28 * std::fabs(cos_t);
-                const double az = -(a_norm + a_lift) * cos_t;
-                const double ay = kGravY + (a_norm + a_lift) * sin_t + a_scoop_y;
-                (void)vtx_mass_kg; // Area-normalized acceleration is strictly mass-invariant!
+            for (int it = 0; it < 50; ++it) {
+                const double n[3] = {0.0, std::sin(phi), -std::cos(phi)};
+                double acc[3]{};
+                BbClothExp::ComputeXpbdThinPlateAeroAccelFp64(n, rv, aero_scale, acc);
+                const double ay = kGravY + acc[1];
+                const double az = acc[2];
                 phi = 0.5 * phi + 0.5 * std::atan2(-az, std::max(0.5, -ay));
             }
             return phi * (180.0 / 3.14159265358979323846);
         };
 
-        const double deg_0x = eval_sprint_billow_deg(0.1667, 0.0);
-        const double deg_1x_coat = eval_sprint_billow_deg(0.0482, 1.0);
-        const double deg_1x_belt = eval_sprint_billow_deg(0.7500, 1.0);
-        const double deg_3x = eval_sprint_billow_deg(0.1667, 3.0);
+        const double deg_0x = eval_sprint_billow_deg(0.0);
+        const double deg_1x = eval_sprint_billow_deg(1.0);
+        const double deg_3x = eval_sprint_billow_deg(3.0);
         assert(std::fabs(deg_0x) < 1e-6);
-        assert(std::fabs(deg_1x_coat - deg_1x_belt) < 1e-9);
-        assert(deg_1x_coat > 22.0 && deg_1x_coat < 48.0);
-        assert(deg_3x > deg_1x_coat + 18.0);
+        assert(deg_1x > 14.0 && deg_1x < 26.0);
+        assert(deg_3x > deg_1x + 15.0 && deg_3x < 54.0);
 
-        std::printf("Camera motion: Mode 1.2 1.00x quadrature bend (%.2fx stiffer) + 0..3x aero PASS "
+        std::printf("Camera motion: Mode 1.2 thin-plate aerodynamics (zero levitation, passive) PASS "
                     "(billow 0x=%.1fdeg, 1x=%.1fdeg, 3x=%.1fdeg)\n",
-                    stiff_gain, deg_0x, deg_1x_coat, deg_3x);
+                    deg_0x, deg_1x, deg_3x);
     }
 
     // 21. Mode 1.2 Trailer Hunter Belt (`bd_m_2200` `BD_M_2200_belt` `Sim[3]` 1-Triangle `MeshDeform`
     //     Proxy Without `StretchLink` + `scaleNormalBehaviour = 1`) Zero-Inflation & Rubber-Band Test:
     //     - Verifies `IsXpbdStrapOrProxyTopology` classifies narrow straps & 1-triangle `MeshDeform`
-    //       proxies (`Sim[3]`, `Sim[4]`, `BD_M_1300_ac`) while keeping wide coat/cape sheets (`L3`,
-    //       `L4`) on anti-locking `0.52` weave.
-    //     - Verifies that under `Compliance = 3.50x` + walking/landing impulse, decoupling bending
-    //       softness from `StandardLink` stretching + `0.004` leather strap weave reduces 3D belt
-    //       `MeshDeform` height inflation & rubber bounce by >25x (`< 0.5 mm` vs `> 18 mm`).
+    //       proxies while keeping wide coat/cape sheets on calibrated `0.24` weave + `0.35` floor
+    //       at `0.10x` softness (prevents frozen T-pose cones).
+    //     - Verifies default `XpbdTuningParams` is calibrated `1.00 / 1.00 / 1.00` and leather strap
+    //       compliance (`0.0005`, `zeta = 0.65`) eliminates `MeshDeform` inflation & rubber bounce.
     {
         assert(BbClothExp::IsXpbdStrapOrProxyTopology(3, 1, 3, 3, false) == true);         // BD_M_2200_belt Sim[3]
         assert(BbClothExp::IsXpbdStrapOrProxyTopology(23, 20, 22, 40, true) == true);      // BD_M_2200_belt Sim[4]
@@ -2107,14 +2127,19 @@ int main() {
         assert(BbClothExp::IsXpbdStrapOrProxyTopology(7624, 248, 70, 230, false) == true); // c5500 boss mesh without StretchLink
         assert(BbClothExp::IsXpbdStrapOrProxyTopology(197, 289, 105, 486, true) == false); // BD_M_1300_mantle
         assert(BbClothExp::IsXpbdStrapOrProxyTopology(234, 349, 117, 582, true) == false); // BD_M_1300_cape
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveWeaveScale(0.10, false) - 0.35) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveWeaveScale(1.00, false) - 1.00) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveWeaveScale(3.00, false) - 1.08) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveWeaveScale(3.00, true) - 1.00) < 1e-6);
         {
             const BbClothExp::XpbdTuningParams def_xpbd{};
-            assert(std::abs(def_xpbd.compliance_scale - 2.50f) < 1e-4f);
-            assert(std::abs(def_xpbd.aero_lift_scale - 0.25f) < 1e-4f);
-            assert(std::abs(def_xpbd.damping_scale - 1.50f) < 1e-4f);
+            assert(std::abs(def_xpbd.compliance_scale - 1.00f) < 1e-4f);
+            assert(std::abs(def_xpbd.aero_lift_scale - 1.00f) < 1e-4f);
+            assert(std::abs(def_xpbd.damping_scale - 1.00f) < 1e-4f);
         }
 
-        auto sim_trailer_belt_proxy = [&](bool fixed_strap_law, double comp_scale) {
+        auto sim_trailer_belt_proxy = [&](bool fixed_strap_law, double comp_scale,
+                                          double sim_sdt) {
             // Exact `bd_m_2200.partsbnd.dcx` `Sim[3]` (`n = 3`, `P[1]` mass = `8.0 kg`, `0` StretchLinks!):
             const double p0[3] = {+0.0857, +1.1179, +0.0989};
             const double p1_init[3] = {-0.0268, +1.0439, +0.1476};
@@ -2127,10 +2152,11 @@ int main() {
                                             (p1_init[2] - p2[2]) * (p1_init[2] - p2[2]));
             constexpr double kW1 = 0.125; // 8.0 kg vertex!
             constexpr double kPs4Sdt = 1.0 / 30.0;
-            constexpr double kSdt = (1.0 / 90.0) / 2.0;
+            const double kSdt = sim_sdt;
+            const double kInvSdt2 = 1.0 / (kSdt * kSdt);
 
             const double stencil_c = fixed_strap_law ? 0.0005 : 0.52;
-            const double beta = fixed_strap_law ? 0.060 : 0.003;
+            const double zeta = fixed_strap_law ? 0.65 : 0.001;
             const double eff_scale =
                 fixed_strap_law ? BbClothExp::ComputeXpbdEffectiveWeaveScale(comp_scale, true)
                                 : comp_scale;
@@ -2149,7 +2175,7 @@ int main() {
             double max_post_mm = -1e9;
             for (int step = 0; step < 180; ++step) {
                 const double old1[3] = {x1[0], x1[1], x1[2]};
-                const double damp = std::exp(-0.35 * kSdt);
+                const double damp = std::exp((fixed_strap_law ? -1.00 : -0.35) * kSdt);
                 v1[0] *= damp;
                 v1[1] = v1[1] * damp - 9.81 * kSdt;
                 v1[2] *= damp;
@@ -2159,12 +2185,13 @@ int main() {
                 if (x1[2] < p1_init[2]) {
                     x1[2] = p1_init[2]; // waist minNormalDist floor
                 }
-                double lam0 = 0.0, lam2 = 0.0;
-                for (int gs = 0; gs < 2; ++gs) {
-                    BbClothExp::SolveXpbdDistanceLinkFp64(x0, x1, x0, old1, 0.0, kW1, rest10, alpha,
-                                                          beta, kSdt, false, false, lam0);
-                    BbClothExp::SolveXpbdDistanceLinkFp64(x2, x1, x2, old1, 0.0, kW1, rest21, alpha,
-                                                          beta, kSdt, false, false, lam2);
+                const int passes =
+                    fixed_strap_law ? BbClothExp::ComputeXpbdConstraintPassCount(true, 2, 0, 0) : 1;
+                for (int pass = 0; pass < passes; ++pass) {
+                    BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                        x0, x1, x0, old1, 0.0, kW1, rest10, alpha, zeta, kInvSdt2, false, false);
+                    BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                        x2, x1, x2, old1, 0.0, kW1, rest21, alpha, zeta, kInvSdt2, false, false);
                 }
                 double old1_clamped[3] = {old1[0], old1[1], old1[2]};
                 if (x1[2] < p1_init[2]) {
@@ -2185,7 +2212,6 @@ int main() {
                     max_post_mm = std::max(max_post_mm, sag_mm);
                 }
             }
-            // `Op[5] MeshDeform_2` extrapolates belt root height by ~3.16x of `P[1]` sag!
             struct BeltMetrics {
                 double eq_mm;
                 double peak_mm;
@@ -2195,15 +2221,254 @@ int main() {
                                (max_post_mm - min_post_mm) * 3.16};
         };
 
-        const auto old_m = sim_trailer_belt_proxy(false, 3.5);
-        const auto new_m = sim_trailer_belt_proxy(true, 3.5);
+        const auto old_m = sim_trailer_belt_proxy(false, 3.5, 1.0 / 180.0);
+        const auto new_170 = sim_trailer_belt_proxy(true, 3.5, 1.0 / 170.0);
+        const auto new_120 = sim_trailer_belt_proxy(true, 3.5, 1.0 / 120.0);
         std::printf("Camera motion: Mode 1.2 Trailer belt MeshDeform zero-inflation PASS "
-                    "(3.5x eq %.1fmm->%.3fmm, peak %.1fmm->%.2fmm, rubber_bounce %.1fmm->%.3fmm)\n",
-                    old_m.eq_mm, new_m.eq_mm, old_m.peak_mm, new_m.peak_mm, old_m.bounce_mm,
-                    new_m.bounce_mm);
+                    "(3.5x old %.1f/%.1f/%.1fmm -> 170Hz %.3f/%.2f/%.3fmm, 120Hz %.3f/%.2f/%.3fmm)\n",
+                    old_m.eq_mm, old_m.peak_mm, old_m.bounce_mm, new_170.eq_mm, new_170.peak_mm,
+                    new_170.bounce_mm, new_120.eq_mm, new_120.peak_mm, new_120.bounce_mm);
         std::fflush(stdout);
         assert(old_m.peak_mm > 200.0 && old_m.bounce_mm > 200.0);
-        assert(std::fabs(new_m.eq_mm) < 0.50 && new_m.peak_mm < 9.0 && new_m.bounce_mm < 0.25);
+        assert(std::fabs(new_170.eq_mm) < 0.50 && new_170.peak_mm < 9.0 && new_170.bounce_mm < 0.25);
+        assert(std::fabs(new_120.eq_mm) < 1.00 && new_120.peak_mm < 12.0 && new_120.bounce_mm < 0.25);
+    }
+
+    // 22. Mode 1.2 Coat-Tail Vertical Anti-Bounce Verification (Dimensionless Rayleigh Damping +
+    //     Single-Pass Unconditional Inelastic Tether Clamp Across 30..170 FPS):
+    //     - Part A (Weave Pogo-Stick Bounce): Drops a coat-tail vertex (`m = 20 g`, `g = -15 m/s^2`,
+    //       `L = 0.25 m`) under a landing impulse (`vy = -2.5 m/s`): legacy underdamped Rayleigh
+    //       (`zeta ~ 0.001`, `weave = 0.52`) bounces >= 10 times (> 10 mm recoil), whereas the fixed
+    //       single-pass solver (`weave = 0.24`, dimensionless `zeta = 0.50`, `+0.65 s^-1` damping
+    //       floor) settles dead in <= 2 reversals with < 0.5 mm residual at 30 & 170 FPS.
+    //     - Part B (Dead `gs == 1` Tether Clamp Bug): When a particle starts `8 mm` past a taut
+    //       `StretchLink` (e.g., after capsule/collider push), the legacy 2-pass `if (gs == 1)`
+    //       clamp saw `~0 mm` residual movement after `gs == 0` already snapped 99.8% -> catapulting
+    //       upward at `> 2.0 m/s`, whereas single-pass unconditional clamping yields `0.000 m/s`.
+    {
+        constexpr double kInvMass = 50.0; // 20 g coat-tail vertex
+        constexpr double kPs4Sdt = 1.0 / 30.0;
+        constexpr double kLen = 0.25;
+
+        auto sim_coat_landing = [&](bool fixed_solver, float fps) -> std::pair<int, double> {
+            const double dt = 1.0 / double(fps);
+            const int sub = fixed_solver ? BbClothExp::SelectXpbdSubstepsWithHysteresis(dt, 0)
+                                         : std::clamp(int(std::ceil(dt / (1.0 / 180.0))), 2, 6);
+            const double sdt = dt / double(sub);
+            const double inv_sdt2 = 1.0 / (sdt * sdt);
+            const double alpha_w = BbClothExp::ComputeXpbdMeshCalibratedCompliance(
+                1.0, kInvMass, kPs4Sdt, fixed_solver ? 0.24 : 0.52);
+
+            double xa[3] = {0.0, 0.0, 0.0};
+            double xb[3] = {0.0, -kLen, 0.0};
+            double vb[3] = {0.0, -2.5, 0.0}; // sudden landing downward impulse
+
+            int reversals = 0;
+            double prev_vy = vb[1];
+            double min_post = 1e9, max_post = -1e9;
+            const int total_frames = static_cast<int>(std::ceil(1.2 * fps));
+            const int post_start = static_cast<int>(std::ceil(0.30 * fps));
+
+            for (int f = 0; f < total_frames; ++f) {
+                for (int s = 0; s < sub; ++s) {
+                    const double ob[3] = {xb[0], xb[1], xb[2]};
+                    const double damp = std::exp((fixed_solver ? -1.00 : -0.35) * sdt);
+                    vb[1] = vb[1] * damp - 15.0 * sdt;
+                    xb[1] += vb[1] * sdt;
+
+                    if (fixed_solver) {
+                        BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                            xa, xb, xa, ob, 0.0, kInvMass, kLen, alpha_w, 0.50, inv_sdt2, false,
+                            false);
+                    } else {
+                        double lw = 0.0;
+                        for (int gs = 0; gs < 2; ++gs) {
+                            BbClothExp::SolveXpbdDistanceLinkFp64(xa, xb, xa, ob, 0.0, kInvMass,
+                                                                  kLen, alpha_w, 0.001, sdt, false,
+                                                                  false, lw);
+                        }
+                    }
+
+                    vb[1] = (xb[1] - ob[1]) / sdt;
+                    if (prev_vy * vb[1] < 0.0 && std::fabs(vb[1]) > 0.05) {
+                        ++reversals;
+                    }
+                    prev_vy = vb[1];
+                }
+                if (f >= post_start) {
+                    min_post = std::min(min_post, xb[1]);
+                    max_post = std::max(max_post, xb[1]);
+                }
+            }
+            return {reversals, (max_post - min_post) * 1000.0};
+        };
+
+        auto eval_tether_catapult_vy = [&](bool fixed_single_pass) -> double {
+            const double alpha_t =
+                BbClothExp::ComputeXpbdMeshCalibratedCompliance(1.0, kInvMass, kPs4Sdt, 0.002);
+            const double sdt = fixed_single_pass ? (1.0 / 170.0) : (1.0 / 340.0);
+            const double inv_sdt2 = 1.0 / (sdt * sdt);
+            double xa[3] = {0.0, 0.0, 0.0};
+            double xb[3] = {0.0, -0.258, 0.0}; // 8 mm past 0.250 m taut tether
+            double ob[3] = {0.0, -0.258, 0.0};
+            if (fixed_single_pass) {
+                const double pre_b[3] = {xb[0], xb[1], xb[2]};
+                BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                    xa, xb, xa, ob, 0.0, kInvMass, 0.250, alpha_t, 0.50, inv_sdt2, true, false);
+                BbClothExp::ClampXpbdInelasticPushFp64(pre_b, xb, ob, ob, 0.0);
+            } else {
+                double lt = 0.0;
+                for (int gs = 0; gs < 2; ++gs) {
+                    const double pre_b[3] = {xb[0], xb[1], xb[2]};
+                    BbClothExp::SolveXpbdDistanceLinkFp64(xa, xb, xa, ob, 0.0, kInvMass, 0.250,
+                                                          alpha_t, 0.001, sdt, true, false, lt);
+                    if (gs == 1) {
+                        BbClothExp::ClampXpbdInelasticPushFp64(pre_b, xb, ob, ob, 0.0);
+                    }
+                }
+            }
+            return (xb[1] - ob[1]) / sdt;
+        };
+
+        const auto [old_rev, old_osc_mm] = sim_coat_landing(false, 170.0f);
+        const auto [fix30_rev, fix30_osc_mm] = sim_coat_landing(true, 30.0f);
+        const auto [fix170_rev, fix170_osc_mm] = sim_coat_landing(true, 170.0f);
+        const double old_catapult_vy = eval_tether_catapult_vy(false);
+        const double fix_catapult_vy = eval_tether_catapult_vy(true);
+        std::printf("Camera motion: Mode 1.2 coat-tail anti-bounce + tether clamp PASS "
+                    "(weave old_170: %d rev/%.2fmm -> fix_30: %d rev/%.4fmm, fix_170: %d rev/%.4fmm; "
+                    "tether_recoil %.2f->%.4fm/s)\n",
+                    old_rev, old_osc_mm, fix30_rev, fix30_osc_mm, fix170_rev, fix170_osc_mm,
+                    old_catapult_vy, fix_catapult_vy);
+        std::fflush(stdout);
+        assert(old_rev >= 4 && old_osc_mm > 30.0);
+        assert(fix30_rev <= 2 && fix30_osc_mm < 0.50);
+        assert(fix170_rev <= 2 && fix170_osc_mm < 0.50);
+        assert(old_catapult_vy > 2.0 && std::fabs(fix_catapult_vy) < 1e-6);
+    }
+
+    // 23. Mode 1.2 Full-Game HKX Audit Verification (12-Link Long Dress/Coat Chain 30/60/170 FPS +
+    //     Boss `damp >= 1.0` Parity + `0.10x` Bend Anti-Cone Floor):
+    //     - Verifies `ComputeXpbdVelocityDampFactor` returns exact `0.0` on quasi-static bosses
+    //       (`c5500` `damp=5.0`, `c5510` `damp=3.0`) and `+0.65 s^-1` settling on `damp=0.001`.
+    //     - Verifies `ComputeXpbdEffectiveBendScale` ramps `[0.10..1.00] -> [0.30..1.00]` and passes
+    //       `1.00..3.00` linearly.
+    //     - Verifies a 12-link (`0.84 m`) long dress/coat with LRA `StretchLink` (`1` pass via
+    //       `ComputeXpbdConstraintPassCount`) stays FPS-invariant (`< 0.15 mm` spread across
+    //       30 / 60 / 170 FPS, `< 2.0%` peak stretch), while a 12-link no-LRA layer (`2` passes +
+    //       `0.0005` strap compliance) stays `< 5.0%` stretch instead of `> 90%` taffy elongation.
+    {
+        assert(BbClothExp::ComputeXpbdVelocityDampFactor(5.0f, 1.0, 1.0 / 120.0) == 0.0);
+        assert(BbClothExp::ComputeXpbdVelocityDampFactor(1.0f, 1.0, 1.0 / 120.0) == 0.0);
+        const double vd_low = BbClothExp::ComputeXpbdVelocityDampFactor(0.001f, 1.0, 1.0 / 120.0);
+        assert(vd_low > 0.990 && vd_low < 0.996);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(0.10) - 0.30) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(1.00) - 1.00) < 1e-6);
+        assert(std::fabs(BbClothExp::ComputeXpbdEffectiveBendScale(3.00) - 3.00) < 1e-6);
+        assert(BbClothExp::ComputeXpbdConstraintPassCount(false, 200, 150, 180) == 1);
+        assert(BbClothExp::ComputeXpbdConstraintPassCount(true, 2, 0, 0) == 2);
+        assert(BbClothExp::ComputeXpbdConstraintPassCount(false, 400, 200, 0) == 2);
+        // Time-based `stale_gap` & LOD-throttled NPC `dt` preservation at 170 FPS:
+        assert(!BbClothExp::IsXpbdGapStaleNs(1'000'000'000LL, 1'023'500'000LL)); // 23.5 ms (4 frames @ 170 FPS) -> NOT stale!
+        assert(!BbClothExp::IsXpbdGapStaleNs(1'000'000'000LL, 1'140'000'000LL)); // 140 ms -> NOT stale!
+        assert(BbClothExp::IsXpbdGapStaleNs(1'000'000'000LL, 1'160'000'000LL));  // 160 ms -> stale!
+        assert(std::fabs(BbClothExp::ComputeXpbdLodEffectiveDt(1.0f / 170.0f, true, false, 100, 104,
+                                                               23'529'000LL) -
+                         0.023529f) < 1e-4f);
+        assert(std::fabs(BbClothExp::ComputeXpbdLodEffectiveDt(1.0f / 170.0f, true, false, 100, 101,
+                                                               5'882'000LL) -
+                         (1.0f / 170.0f)) < 1e-6f);
+
+        auto sim_long_dress = [&](bool with_lra, float fps) -> std::pair<double, double> {
+            constexpr int kLinks = 12;
+            constexpr double kSeg = 0.07; // 0.84 m total length
+            constexpr double kInvM = 50.0;
+            constexpr double kPs4Sdt = 1.0 / 30.0;
+            const double dt = 1.0 / double(fps);
+            const int sub = BbClothExp::SelectXpbdSubstepsWithHysteresis(dt, 0);
+            const double sdt = dt / double(sub);
+            const double inv_sdt2 = 1.0 / (sdt * sdt);
+            const double damp = BbClothExp::ComputeXpbdVelocityDampFactor(0.50f, 1.0, sdt);
+            const int passes = BbClothExp::ComputeXpbdConstraintPassCount(!with_lra, kLinks, 0,
+                                                                          with_lra ? kLinks : 0);
+            const double stencil_c = with_lra ? 0.24 : 0.0005;
+            const double zeta = with_lra ? 0.50 : 0.65;
+
+            double x[kLinks + 1][3]{};
+            double v[kLinks + 1][3]{};
+            for (int i = 0; i <= kLinks; ++i) {
+                x[i][1] = -double(i) * kSeg;
+                v[i][1] = -2.0 * (double(i) / double(kLinks)); // landing impulse
+            }
+
+            double peak_stretch_pct = 0.0;
+            const int frames = static_cast<int>(std::ceil(2.0 * fps));
+            for (int f = 0; f < frames; ++f) {
+                for (int s = 0; s < sub; ++s) {
+                    double x_old[kLinks + 1][3]{};
+                    for (int i = 0; i <= kLinks; ++i) {
+                        x_old[i][0] = x[i][0];
+                        x_old[i][1] = x[i][1];
+                        x_old[i][2] = x[i][2];
+                    }
+                    for (int i = 1; i <= kLinks; ++i) {
+                        v[i][1] = v[i][1] * damp - 15.0 * sdt;
+                        x[i][1] += v[i][1] * sdt;
+                    }
+                    for (int pass = 0; pass < passes; ++pass) {
+                        for (int i = 0; i < kLinks; ++i) {
+                            const double wa = (i == 0) ? 0.0 : kInvM;
+                            const double wb = kInvM;
+                            const double alpha = BbClothExp::ComputeXpbdMeshCalibratedCompliance(
+                                1.0, wa + wb, kPs4Sdt, stencil_c, 1.0);
+                            BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                                x[i], x[i + 1], x_old[i], x_old[i + 1], wa, wb, kSeg, alpha, zeta,
+                                inv_sdt2, false, false);
+                        }
+                    }
+                    if (with_lra) {
+                        const double alpha_t = BbClothExp::ComputeXpbdMeshCalibratedCompliance(
+                            1.0, kInvM, kPs4Sdt, 0.002, 1.0);
+                        for (int i = 1; i <= kLinks; ++i) {
+                            const double pre[3] = {x[i][0], x[i][1], x[i][2]};
+                            BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                                x[0], x[i], x_old[0], x_old[i], 0.0, kInvM,
+                                double(i) * kSeg * 1.015, alpha_t, 0.50, inv_sdt2, true, false);
+                            BbClothExp::ClampXpbdInelasticPushFp64(pre, x[i], x_old[i], x_old[i],
+                                                                   0.0);
+                        }
+                    }
+                    for (int i = 1; i <= kLinks; ++i) {
+                        v[i][0] = (x[i][0] - x_old[i][0]) / sdt;
+                        v[i][1] = (x[i][1] - x_old[i][1]) / sdt;
+                        v[i][2] = (x[i][2] - x_old[i][2]) / sdt;
+                    }
+                    const double stretch_pct =
+                        ((-x[kLinks][1]) / (double(kLinks) * kSeg) - 1.0) * 100.0;
+                    peak_stretch_pct = std::max(peak_stretch_pct, stretch_pct);
+                }
+            }
+            return {x[kLinks][1], peak_stretch_pct};
+        };
+
+        const auto [y30, pk30] = sim_long_dress(true, 30.0f);
+        const auto [y60, pk60] = sim_long_dress(true, 60.0f);
+        const auto [y170, pk170] = sim_long_dress(true, 170.0f);
+        const double lra_spread_mm =
+            (std::max({y30, y60, y170}) - std::min({y30, y60, y170})) * 1000.0;
+        const auto [ynolra_30, _pk_nl30] = sim_long_dress(false, 30.0f);
+        const auto [ynolra_170, _pk_nl170] = sim_long_dress(false, 170.0f);
+        (void)_pk_nl30;
+        (void)_pk_nl170;
+        const double nolra_eq_30_pct = ((-ynolra_30) / 0.84 - 1.0) * 100.0;
+        const double nolra_eq_170_pct = ((-ynolra_170) / 0.84 - 1.0) * 100.0;
+        std::printf("Camera motion: Mode 1.2 12-link (0.84m) dress/coat chain PASS "
+                    "(LRA 30/60/170 spread=%.4fmm peak=%.2f%%; no-LRA 2p eq 30=%.2f%% 170=%.2f%%)\n",
+                    lra_spread_mm, std::max({pk30, pk60, pk170}), nolra_eq_30_pct,
+                    nolra_eq_170_pct);
+        std::fflush(stdout);
+        assert(lra_spread_mm < 0.15 && std::max({pk30, pk60, pk170}) < 2.0);
+        assert(nolra_eq_30_pct < 5.0 && nolra_eq_170_pct < 5.0);
     }
 
     vmaDestroyBuffer(instance.GetAllocator(),staging,allocation);

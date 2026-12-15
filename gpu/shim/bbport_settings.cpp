@@ -380,6 +380,13 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "xpbd_tuning") {
         float c = 1.0f, a = 1.0f, d = 1.0f;
         if (std::sscanf(value.c_str(), "%f,%f,%f", &c, &a, &d) == 3) {
+            // Migrate legacy pre-overhaul default triple (2.50, 0.25, 1.50) to calibrated 1.00x parity.
+            if (std::abs(c - 2.50f) < 0.01f && std::abs(a - 0.25f) < 0.01f &&
+                std::abs(d - 1.50f) < 0.01f) {
+                c = 1.00f;
+                a = 1.00f;
+                d = 1.00f;
+            }
             v.xpbd_compliance = Clamp(c, 0.10f, 4.0f);
             v.xpbd_aero = Clamp(a, 0.0f, 3.0f);
             v.xpbd_damping = Clamp(d, 0.15f, 3.0f);

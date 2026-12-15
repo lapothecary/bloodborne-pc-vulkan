@@ -140,10 +140,10 @@ int main() {
         assert(s.vsync_mode == vm && s.vsync_mode_chosen);
     }
 
-    // Default hidden XPBD tuning values (2.50x compliance, 0.25x aero lift, 1.50x damping) before user edits.
-    assert(std::abs(s.xpbd_compliance.load() - 2.50f) < 1e-3f &&
-           std::abs(s.xpbd_aero.load() - 0.25f) < 1e-3f &&
-           std::abs(s.xpbd_damping.load() - 1.50f) < 1e-3f);
+    // Default hidden XPBD tuning values (calibrated 1.00x / 1.00x / 1.00x) before user edits.
+    assert(std::abs(s.xpbd_compliance.load() - 1.00f) < 1e-3f &&
+           std::abs(s.xpbd_aero.load() - 1.00f) < 1e-3f &&
+           std::abs(s.xpbd_damping.load() - 1.00f) < 1e-3f);
 
     // Insert menu geometry, scroll, collapsible sections, cloth engine mode & XPBD/PostFX sliders round-trip.
     s.menu_x = 0.685f;

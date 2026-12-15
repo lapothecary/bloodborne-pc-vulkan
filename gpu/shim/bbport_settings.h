@@ -319,9 +319,9 @@ struct Values {
     std::atomic<bool> cloth_exp_chosen{false};
     std::atomic<int> cloth_exp_min{0};
     std::atomic<int> cloth_exp_max{39};
-    std::atomic<float> xpbd_compliance{2.50f};
-    std::atomic<float> xpbd_aero{0.25f};
-    std::atomic<float> xpbd_damping{1.50f};
+    std::atomic<float> xpbd_compliance{1.00f};
+    std::atomic<float> xpbd_aero{1.00f};
+    std::atomic<float> xpbd_damping{1.00f};
     std::atomic<bool> xpbd_tuning_chosen{false};
     std::atomic<bool> native_postfx_tuning_chosen{false};
     // FSR 4 checks (menu): the provider's auto exposure, the jitter sign it is given.

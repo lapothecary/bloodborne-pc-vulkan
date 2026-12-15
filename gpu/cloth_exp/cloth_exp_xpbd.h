@@ -3,17 +3,19 @@
 // Bloodborne Experimental Native Cloth & Wind Engine (C++20)
 // File: gpu/cloth_exp/cloth_exp_xpbd.h
 //
-// Mode 1.2: Next-Gen Small-Steps FP64 XPBD Cloth Solver (Native Any-FPS)
+// Mode 1.2: Small-Steps FP64 XPBD Cloth Solver (Native Any-FPS)
 //   - Character-anchor-centered FP64 positions & explicit FP64 velocities
-//   - Exact binary compilation of all PS4 Havok scalar + 16-wide Mx SoA
-//     constraint sets (`StandardLink`, `StretchLink`, `CompressibleLink`,
-//     `BendLink`, `BendStiffness`, `LocalRange`) into compliant XPBD
-//     constraints (`alpha = (w_a + w_b) * h0^2 * (1 - k) / k`) with Lagrange
-//     multiplier `lambda` accumulation and Rayleigh fiber damping
-//   - Per-triangle 3D fluid-cloth aerodynamic lift, normal pressure cushion,
-//     and trailing-edge billow during sprints, quicksteps, rolls, and strikes
-//   - Analytical swept Sphere / Plane / Capsule / Tapered-Capsule CCD in FP64
-//     with Coulomb contact friction + local-space convex/landscape fallback.
+//   - Binary compilation of PS4 Havok scalar + 16-wide Mx SoA constraint sets
+//     (`StandardLink`, `StretchLink`, `CompressibleLink`, `BendLink`,
+//     `BendStiffness`, `LocalRange`) into compliant XPBD constraints with
+//     dimensionless critical-ratio Rayleigh fiber damping
+//   - Single-pass Small-Steps XPBD (`120 Hz` `[1..4]` substeps with hysteresis;
+//     `2` passes strictly for micro-straps & rare no-LRA layers)
+//   - Passive double-sided thin-plate triangle aerodynamics (drag + perpendicular
+//     lift, O(1) idle early-out) with independent authentic `SprjWind`
+//   - Hybrid collision: analytical FP64 midpoint swept anti-tunneling guard +
+//     local-space Havok `collideParticles` (`0x0774260`) + per-collider AABB/mask
+//     inelastic normal velocity clamping.
 // ============================================================================
 #pragma once
 
@@ -26,14 +28,37 @@
 namespace BbClothExp {
 
 struct XpbdTuningParams {
-    float compliance_scale = 2.50f; // Curated natural drape default (1.0 = raw .hkx; >1 softer bend)
-    float aero_lift_scale = 0.25f;  // Curated restrained air cushion (avoids cape ballooning)
-    float damping_scale = 1.50f;    // Curated heavier gothic wool/leather settling inertia
+    float compliance_scale = 1.00f; // Calibrated natural heavy wool/leather default (1.00x)
+    float aero_lift_scale = 1.00f;  // Calibrated physical thin-plate air drag & perpendicular lift
+    float damping_scale = 1.00f;    // Calibrated critical-ratio fiber & velocity settling inertia
+};
+
+/// Lightweight periodic quality & performance snapshot consumed by the 16-second perf logger.
+struct XpbdTelemetrySnapshot {
+    std::uint64_t sim_calls = 0;
+    std::uint64_t reinit_calls = 0;
+    std::uint64_t lod_throttled_calls = 0;
+    std::uint64_t substeps_total = 0;
+    std::uint64_t sim_ns_total = 0;
+    std::uint64_t aero_substeps = 0;
+    std::uint64_t aero_skipped = 0;
+    std::uint64_t ccd_substeps = 0;
+    std::uint64_t ccd_skipped = 0;
+    // Free-cloth tensile stretch histogram (`both-ends-hard` skin-pinned links excluded):
+    // [0]: <=2%, [1]: 2..5%, [2]: 5..15%, [3]: 15..50%, [4]: 50..100%, [5]: >100%
+    std::uint64_t stretch_hist[6]{};
+    double free_max_stretch_pct = 0.0;
+    std::uint32_t worst_stretch_npart = 0;
+    double worst_stretch_rest_mm = 0.0;
+    // True post-solve residual skin penetration (measured AFTER all constraint & LocalRange passes):
+    double post_res_pen_mm = 0.0;
+    std::uint64_t post_res_pen_gt20_verts = 0;
 };
 
 XpbdTuningParams Xpbd_GetTuning() noexcept;
 void Xpbd_SetTuning(const XpbdTuningParams& params) noexcept;
 void Xpbd_ResetTuningDefaults() noexcept;
+XpbdTelemetrySnapshot Xpbd_ConsumeTelemetrySnapshot() noexcept;
 
 /// Analytical conversion from Havok's authored per-PS4-substep normalized PBD stiffness
 /// `k_unit` in `(0, 1]` at reference substep `ps4_sdt` to physical XPBD compliance `alpha` (m/N):
@@ -74,11 +99,13 @@ inline double ComputeXpbdMeshCalibratedCompliance(double k_raw, double w_sum,
 }
 
 /// Single bilateral/unilateral 2-particle XPBD distance constraint step in FP64 with Lagrange
-/// multiplier `io_lambda` accumulation and optional Rayleigh velocity damping along the fiber.
+/// multiplier `io_lambda` accumulation and dimensionless critical-ratio Rayleigh fiber damping
+/// (`rayleigh_zeta` in `[0, 1]`: `c = 2 * zeta * sqrt(K * m_eff)` => `gamma = 2 * zeta * sqrt(alpha_tilde / w_sum)`).
+/// Strictly mass-invariant, stiffness-invariant, and frame-rate-invariant.
 /// Exposed inline for deterministic offline unit verification in `camera-motion-test`.
 inline void SolveXpbdDistanceLinkFp64(double* x_a, double* x_b, const double* x_old_a,
                                       const double* x_old_b, double w_a, double w_b,
-                                      double target_len, double alpha, double rayleigh_beta,
+                                      double target_len, double alpha, double rayleigh_zeta,
                                       double sdt, bool unilateral_max, bool unilateral_min,
                                       double& io_lambda) noexcept {
     const double w_sum = w_a + w_b;
@@ -107,8 +134,8 @@ inline void SolveXpbdDistanceLinkFp64(double* x_a, double* x_b, const double* x_
     const double nz = dz * inv_len;
 
     const double alpha_tilde = alpha / (sdt * sdt);
-    const double gamma = (alpha_tilde > 0.0 && rayleigh_beta > 0.0)
-                             ? (alpha_tilde * rayleigh_beta * sdt)
+    const double gamma = (alpha_tilde > 0.0 && rayleigh_zeta > 0.0)
+                             ? (2.0 * rayleigh_zeta * std::sqrt(alpha_tilde / w_sum))
                              : 0.0;
     double vel_term = 0.0;
     if (gamma > 0.0 && x_old_a != nullptr && x_old_b != nullptr) {
@@ -147,6 +174,123 @@ inline void SolveXpbdDistanceLinkFp64(double* x_a, double* x_b, const double* x_
     }
 }
 
+/// Fast single-pass Small-Steps XPBD distance solver (`gs_passes == 1`, `lambda == 0` on entry)
+/// with dimensionless critical-ratio Rayleigh damping (`gamma = 2 * zeta * sqrt(alpha_tilde / w_sum)`).
+/// Avoids all Lagrange-multiplier memory traffic (Macklin et al. 2019 Small-Steps theorem).
+inline void SolveXpbdDistanceLinkSinglePassFp64(double* x_a, double* x_b, const double* x_old_a,
+                                                const double* x_old_b, double w_a, double w_b,
+                                                double target_len, double alpha,
+                                                double rayleigh_zeta, double inv_sdt2,
+                                                bool unilateral_max,
+                                                bool unilateral_min) noexcept {
+    const double w_sum = w_a + w_b;
+    if (!(w_sum > 1e-12)) {
+        return;
+    }
+    const double dx = x_b[0] - x_a[0];
+    const double dy = x_b[1] - x_a[1];
+    const double dz = x_b[2] - x_a[2];
+    const double len2 = dx * dx + dy * dy + dz * dz;
+    if (!(len2 > 1e-18)) {
+        return;
+    }
+    const double len = std::sqrt(len2);
+    const double C = len - target_len;
+    if ((unilateral_max && !(C > 0.0)) || (unilateral_min && !(C < 0.0))) {
+        return;
+    }
+
+    const double inv_len = 1.0 / len;
+    const double nx = dx * inv_len;
+    const double ny = dy * inv_len;
+    const double nz = dz * inv_len;
+
+    const double alpha_tilde = alpha * inv_sdt2;
+    const double gamma = (alpha_tilde > 0.0 && rayleigh_zeta > 0.0)
+                             ? (2.0 * rayleigh_zeta * std::sqrt(alpha_tilde / w_sum))
+                             : 0.0;
+    double vel_term = 0.0;
+    if (gamma > 0.0) {
+        const double rel_disp_n = ((x_b[0] - x_old_b[0]) - (x_a[0] - x_old_a[0])) * nx +
+                                  ((x_b[1] - x_old_b[1]) - (x_a[1] - x_old_a[1])) * ny +
+                                  ((x_b[2] - x_old_b[2]) - (x_a[2] - x_old_a[2])) * nz;
+        vel_term = gamma * rel_disp_n;
+    }
+
+    const double denom = (1.0 + gamma) * w_sum + alpha_tilde;
+    if (!(denom > 1e-18)) {
+        return;
+    }
+    double d_lambda = -(C + vel_term) / denom;
+    if (unilateral_max && d_lambda > 0.0) {
+        return;
+    }
+    if (unilateral_min && d_lambda < 0.0) {
+        return;
+    }
+
+    if (w_a > 0.0) {
+        const double sa = -w_a * d_lambda;
+        x_a[0] += sa * nx;
+        x_a[1] += sa * ny;
+        x_a[2] += sa * nz;
+    }
+    if (w_b > 0.0) {
+        const double sb = w_b * d_lambda;
+        x_b[0] += sb * nx;
+        x_b[1] += sb * ny;
+        x_b[2] += sb * nz;
+    }
+}
+
+/// Physically-based thin-plate fluid-cloth aerodynamic acceleration (m/s^2) on a triangle with
+/// unit normal `n` and relative air velocity `rv = v_air - v_tri`:
+///   - Normal pressure drag: `a_drag = 0.5 * (rho / sigma) * C_d * |rv|^2 * cos(theta) * |cos(theta)| * n`
+///     (strictly dissipative, slows swings and smoothly trails capes behind sprinting characters).
+///   - True airfoil lift perpendicular to `rv`:
+///     `l_perp = n - (n . u) * u`, `a_lift = 0.5 * (rho / sigma) * C_l * |rv|^2 * cos(theta) * l_perp`
+///     (strictly satisfies `a_lift . rv == 0`, so it can never inject energy or levitate vertical cloth).
+inline void ComputeXpbdThinPlateAeroAccelFp64(const double n[3], const double rv[3],
+                                              double aero_scale, double out_acc[3]) noexcept {
+    out_acc[0] = 0.0;
+    out_acc[1] = 0.0;
+    out_acc[2] = 0.0;
+    const double v2_rel = rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2];
+    if (!(aero_scale > 1e-4) || !(v2_rel > 0.04)) { // < 0.20 m/s idle deadband
+        return;
+    }
+    const double v_mag_raw = std::sqrt(v2_rel);
+    const double v_mag = (v_mag_raw > 10.0) ? 10.0 : v_mag_raw;
+    const double inv_vmag = 1.0 / v_mag_raw;
+    const double ux = rv[0] * inv_vmag;
+    const double uy = rv[1] * inv_vmag;
+    const double uz = rv[2] * inv_vmag;
+
+    const double cos_theta = ux * n[0] + uy * n[1] + uz * n[2];
+    const double abs_cos = std::fabs(cos_theta);
+    if (!(abs_cos > 1e-5)) {
+        return;
+    }
+
+    // Physical air density (`1.225 kg/m^3`) over heavy Victorian oiled-leather/wool coat areal
+    // density (`2.40 kg/m^2`), with strictly dissipative drag & zero-work perpendicular lift:
+    constexpr double kAirOverFabricDensity = 1.225 / 2.40; // 0.5104 m^-1
+    constexpr double kDragCoeff = 0.85;
+    constexpr double kLiftCoeff = 0.35;
+    const double q_accel = 0.5 * kAirOverFabricDensity * (v_mag * v_mag) * aero_scale;
+
+    const double a_drag = q_accel * kDragCoeff * cos_theta * abs_cos;
+    const double lift_fac = q_accel * kLiftCoeff * cos_theta;
+    // Perpendicular lift vector `l_perp = n - cos_theta * u` (`l_perp . u == 0`, `|l_perp| == sin(theta)`):
+    const double lx = n[0] - cos_theta * ux;
+    const double ly = n[1] - cos_theta * uy;
+    const double lz = n[2] - cos_theta * uz;
+
+    out_acc[0] = a_drag * n[0] + lift_fac * lx;
+    out_acc[1] = a_drag * n[1] + lift_fac * ly;
+    out_acc[2] = a_drag * n[2] + lift_fac * lz;
+}
+
 /// Clamps artificial normal recoil velocity (`e = 0` Galilean-invariant inelastic contact /
 /// unilateral tether law) in FP64:
 /// When a unilateral constraint or collider pushes `x` from `pre_x` to `post_x` along
@@ -182,15 +326,15 @@ inline void ClampXpbdInelasticPushFp64(const double pre_x[3], const double post_
     }
 }
 
-/// Selects Small-Steps XPBD substep count in `[1, 6]` (`target_sdt = 1/180 s`) with `+/-15%`
-/// deadband hysteresis around `prev_substeps` so minor frame-time variance (e.g. 85-95 FPS FG base
-/// rate or 170-185 FPS native) never toggles substeps from frame to frame. At >180 FPS native
-/// (`smooth_dt <= 5.556 ms`), 1 substep already runs finer than the 180 Hz Small-Steps target.
+/// Selects Small-Steps XPBD substep count in `[1, 4]` (`target_sdt = 1/120 s` = `8.333 ms`) with
+/// `+/-15%` deadband hysteresis around `prev_substeps` so minor frame-time variance (e.g. 60/85/90/120
+/// FPS) never toggles substeps from frame to frame. At >=120 FPS native (`smooth_dt <= 8.333 ms`,
+/// including 144/165/170/240 Hz), 1 substep already runs at or finer than the 120 Hz Small-Steps target.
 inline int SelectXpbdSubstepsWithHysteresis(double smooth_dt, int prev_substeps) noexcept {
-    constexpr double kTargetSdt = 1.0 / 180.0; // 5.556 ms
+    constexpr double kTargetSdt = 1.0 / 120.0; // 8.333 ms
     const int raw_cld = static_cast<int>(std::ceil(smooth_dt / kTargetSdt));
-    const int raw_sub = (raw_cld < 1) ? 1 : ((raw_cld > 6) ? 6 : raw_cld);
-    if (prev_substeps < 1 || prev_substeps > 6) {
+    const int raw_sub = (raw_cld < 1) ? 1 : ((raw_cld > 4) ? 4 : raw_cld);
+    if (prev_substeps < 1 || prev_substeps > 4) {
         return raw_sub;
     }
     const double upper_dt = static_cast<double>(prev_substeps) * kTargetSdt * 1.15;
@@ -228,21 +372,88 @@ inline bool IsXpbdStrapOrProxyTopology(std::int32_t n_part, std::int32_t n_tris,
 }
 
 /// Maps `XPBD Fabric Softness (Compliance)` (`compliance_scale`) onto in-plane `StandardLink`
-/// fiber compliance (while `BendStiffness` & `BendLink` `bendMin` receive the full
-/// `max(0.05, compliance_scale)`):
-///   - Real cloth/leather softness (e.g. relaxing a T-pose shoulder capelet onto the arms) is
-///     dihedral bending suppleness, NOT rubber-band stretching of fabric length/width!
+/// fiber compliance:
 ///   - Narrow belts/straps/proxies (`is_strap_or_proxy == true`) never soften `StandardLink` above
 ///     `1.0`, eliminating belt size growth & rubber-banding at high `Compliance`.
-///   - Wide garment sheets allow at most a mild `12%` shear cushion above `1.0` while honoring `< 1`
-///     stiffening in full.
+///   - Wide garment sheets floor in-plane stiffening at `0.35` (preventing curved-shell membrane
+///     locking at `0.10x`) and allow at most a small `4%` shear cushion above `1.0`.
 inline double ComputeXpbdEffectiveWeaveScale(double compliance_scale,
                                              bool is_strap_or_proxy) noexcept {
     const double c = (compliance_scale > 0.05) ? compliance_scale : 0.05;
     if (is_strap_or_proxy) {
         return (c < 1.0) ? c : 1.0;
     }
-    return (c <= 1.0) ? c : (1.0 + 0.12 * (c - 1.0));
+    if (c <= 1.0) {
+        return (c < 0.35) ? 0.35 : c;
+    }
+    return 1.0 + 0.04 * (c - 1.0);
+}
+
+/// Maps `XPBD Fabric Softness (Compliance)` (`compliance_scale`) onto bending compliance:
+///   - At `1.00x`: exact calibrated `1.00` drape parity.
+///   - Below `1.00x` (`0.10..1.00`): smoothly ramps down to a `0.30` firm-leather floor so
+///     shoulder capelets stay supple instead of freezing into rigid T-pose cones at `0.10x`.
+///   - Above `1.00x` (`1.00..3.00`): linear softening for flowing silk/capes.
+inline double ComputeXpbdEffectiveBendScale(double compliance_scale) noexcept {
+    if (compliance_scale < 1.0) {
+        const double t = (compliance_scale - 0.10) / 0.90;
+        return 0.30 + 0.70 * ((t > 0.0) ? t : 0.0);
+    }
+    return compliance_scale;
+}
+
+/// Converts Havok's authored `globalDampingPerSecond` (`damp_cfg`) into a per-substep velocity
+/// retention factor in `[0, 1]`:
+///   - `damp_cfg >= 1.0f` (e.g., quasi-static boss meshes `c5500` `damp=5.0` / `c5510` `damp=3.0`)
+///     returns `0.0` (exact Havok `0x076fb90` parity).
+///   - `damp_cfg < 1.0f` adds a `+0.65 s^-1` continuous-time settling floor so low-damping layers
+///     (`damp = 0.001` on `269 / 1511` game layers) settle cleanly without ringing.
+inline double ComputeXpbdVelocityDampFactor(float damp_cfg, double damp_scale,
+                                            double sdt) noexcept {
+    if (damp_cfg >= 1.0f) {
+        return 0.0;
+    }
+    const double authored_rate =
+        (damp_cfg > 0.0f) ? (-std::log(1.0 - static_cast<double>(damp_cfg))) : 0.0;
+    const double base_rate = authored_rate + 0.65;
+    return std::exp(-base_rate * damp_scale * sdt);
+}
+
+/// Selects Gauss-Seidel constraint pass count for `dist_constraints` & `bend_quads`:
+///   - Normal garments with LRA `StretchLink` tethers (`96.9%` of game layers): `1` pass
+///     (Small-Steps XPBD; 1-hop LRA bounds global stretch in O(1) passes across 30..170 FPS).
+///   - Micro-straps/belt proxies (`is_strap_or_proxy && n_dist <= 48 && n_bend <= 16`, e.g.
+///     `bd_m_2200` `Sim[3]` V-link belt) or rare layers without `StretchLink` (`n_tether == 0`):
+///     `2` passes for tight V-link/chain convergence at negligible CPU cost.
+inline int ComputeXpbdConstraintPassCount(bool is_strap_or_proxy, std::size_t n_dist,
+                                          std::size_t n_bend, std::size_t n_tether) noexcept {
+    if (n_tether == 0u || (is_strap_or_proxy && n_dist <= 48u && n_bend <= 16u)) {
+        return 2;
+    }
+    return 1;
+}
+
+/// Determines whether an XPBD cloth instance was truly culled/paused (`elapsed_ns > 150 ms`)
+/// rather than simply distance-LOD throttled at high FPS (e.g., an NPC updated every 4th frame at
+/// 170 FPS = `23.5 ms`, which would falsely reset velocities under a hardcoded `> 2 frames` gate).
+inline bool IsXpbdGapStaleNs(std::int64_t last_sim_ns, std::int64_t now_ns) noexcept {
+    return (last_sim_ns > 0 && now_ns > last_sim_ns && (now_ns - last_sim_ns) > 150'000'000LL);
+}
+
+/// Computes effective step `dt` for an instance that may have been distance-LOD throttled across
+/// multiple world frames (`wseq > prev_wseq + 1` while `!stale_gap`): if the engine passed a single
+/// render-frame `dt` instead of the elapsed wall time between LOD updates, uses `max(dt, elapsed)`
+/// clamped to `[0.00025, 0.10]` s so pin/collider velocities stay accurate without wooden resets.
+inline float ComputeXpbdLodEffectiveDt(float dt, bool initialized, bool stale_gap,
+                                       std::uint64_t prev_wseq, std::uint64_t cur_wseq,
+                                       std::int64_t elapsed_ns) noexcept {
+    if (initialized && !stale_gap && prev_wseq != 0u && cur_wseq > prev_wseq + 1u &&
+        elapsed_ns > 0) {
+        const float elapsed_s = static_cast<float>(static_cast<double>(elapsed_ns) * 1e-9);
+        const float eff = (elapsed_s > dt) ? elapsed_s : dt;
+        return (eff < 0.00025f) ? 0.00025f : ((eff > 0.10f) ? 0.10f : eff);
+    }
+    return dt;
 }
 
 /// Records pinned-vertex `hclMoveParticlesOperator` targets in exact FP64 for Mode 1.2.
