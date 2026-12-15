@@ -701,13 +701,8 @@ const Win32TopologyMasks& GetWin32Topology() {
 
             if (p_phys >= 4 && e_mask != 0) {
                 // CASE 2: Single-L3 Hybrid P-Core + E-Core (Intel 12th-15th Gen).
-                // Main + critical Vulkan RHI threads stay strictly on P-cores (2-core failover for
-                // main avoiding CPU 0; dedicated 2-3 P-core RHI pool when >= 8P). Barrier-synced
-                // GxParTask workers (`gx_workers`) also stay on P-cores whenever >= 6P cores exist
-                // (>= 10 remaining P-threads on 6P+4E i7-13620H / 6P+8E i5-13600K) so short 0.05 ms
-                // culling/skinning tasks never land on slow E-cores and stall MainSpin for 7-12 ms.
-                // Bursty background `game_workers` still overflow onto E-cores; Helpers/IO/Audio
-                // stay on E-cores.
+                // Main + critical RHI stay on P-cores; on <= 7P CPUs allow game/GX workers to
+                // overflow onto E-cores so 5 P-cores do not oversubscribe and stall ThreadSync.
                 auto is_p_core = [&](const PhysCore& c) { return c.eff_class == max_eff; };
                 DWORD_PTR rhi_crit = 0;
                 if (p_phys >= 8) {
@@ -737,7 +732,7 @@ const Win32TopologyMasks& GetWin32Topology() {
                 res.vk_recorder = rhi_crit;
                 res.present = rhi_crit;
                 res.game_workers = p_remaining | e_mask;
-                res.gx_workers = (p_phys >= 6) ? p_remaining : (p_remaining | e_mask);
+                res.gx_workers = (p_phys >= 8) ? p_remaining : (p_remaining | e_mask);
                 res.helper = e_mask;
             } else {
                 // CASE 3: Single-L3 Homogeneous CPU with >= 6 Physical Cores

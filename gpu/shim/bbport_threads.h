@@ -549,11 +549,8 @@ inline const TopologyMasks& GetTopology() {
             if (is_hybrid) {
                 // =============================================================================
                 // CASE 2: Single-L3 Hybrid P-Core + E-Core CPU (Intel 12th-15th Gen).
-                // - MOMainThread gets a 2-P-core failover pool (avoiding CPU 0).
-                // - Critical RHI threads stay strictly on P-cores (dedicated 2-3 P-core pool when >= 8P).
-                // - Barrier-synced GX workers (`gx_workers`) stay strictly on P-cores whenever >= 6P
-                //   cores exist (>= 10 remaining P-threads) to prevent 7-12 ms E-core straggler stalls
-                //   in MainSpin; bursty `game_workers` may overflow onto E-cores; IO/FMOD stay on E.
+                // Main + critical RHI stay on P-cores; on <= 7P CPUs allow game/GX workers to
+                // overflow onto E-cores so 5 P-cores do not oversubscribe and stall ThreadSync.
                 // =============================================================================
                 cpu_set_t p_remaining = p_cores;
                 if (p_phys_cores >= 8) {
@@ -589,7 +586,7 @@ inline const TopologyMasks& GetTopology() {
                 CPU_OR(&p_plus_e, &p_remaining, &e_cores);
                 result.gpu = p_remaining;
                 result.game_workers = p_plus_e;
-                result.gx_workers = (p_phys_cores >= 6) ? p_remaining : p_plus_e;
+                result.gx_workers = (p_phys_cores >= 8) ? p_remaining : p_plus_e;
                 result.helper = e_cores;
             } else if (total_phys_cores >= 6) {
                 // =============================================================================
