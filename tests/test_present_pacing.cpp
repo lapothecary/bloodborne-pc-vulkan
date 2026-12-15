@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "render/present_pacing.h"
+#include "shim/bbport_frame_trace_png.h"
 
 namespace {
 
@@ -1018,6 +1019,79 @@ void TestReflexIdleGpuSleepGuardAndReportValidation() {
     assert(!ValidateNvLatencyReport(1'000'000ull, 0ull, 1'025'000ull, 1'020'000ull, 0ull, pc_us));
     assert(!ValidateNvLatencyReport(1'000'000ull, 0ull, 1'008'000ull, 1'260'000ull, 0ull, pc_us));
     assert(!ValidateNvLatencyReport(0ull, 0ull, 1'008'000ull, 1'020'000ull, 0ull, pc_us));
+
+    // NGX/DLSS quirk: corrupted gpuRenderEndTimeUs >> presentEndTimeUs + 60 ms must fall back
+    // cleanly to presentEndTimeUs instead of showing bogus 130-240 ms PC latency on the HUD.
+    assert(ValidateNvLatencyReport(1'000'000ull, 1'000'100ull, 1'005'000ull, 1'205'000ull,
+                                   1'016'500ull, pc_us));
+    assert(pc_us == 16'500ull);
+}
+
+// Reproduces the 240 Hz GPU-bound RTX 3080 Mailbox period-2 oscillator (frametime_20261216_004236):
+// with cap_at_refresh (Cap 240 on 240 Hz -> period_ns = 4.167 ms) and GPU taking 6.2 ms (> period),
+// once backlog queued_before >= 1 builds up, Pacer must NEVER clip hold to budget/2 (~1.95 ms)
+// or release frames faster than 1 display refresh (4.167 ms), preventing 2.4 <-> 11.5 ms ping-pong.
+void TestMailbox240HzGpuBoundNoPeriod2Oscillation() {
+    const std::uint64_t period_ns = 1'000'000'000ull / 240ull; // 4.1667 ms
+    Pacer pacer;
+    const std::uint64_t t0 = Ms(100.0);
+    std::uint64_t prev_shown_ns = pacer.ComputeTarget(
+        t0, t0 + Ms(6.20), Mode::FullCap, period_ns, 0u, nullptr, /*cap_at_refresh=*/true);
+    pacer.NoteShown(prev_shown_ns);
+
+    // Simulate a transient 11.5 ms acquire stall leaving an already-finished next frame ready
+    // 2.2 ms after prev_shown with queued_before == 4 and cap_at_refresh == true.
+    for (int i = 0; i < 120; ++i) {
+        const std::uint64_t sim_start = prev_shown_ns - Ms(15.0);
+        const bool burst_ready = (i % 2 == 0);
+        const std::uint64_t ready_ns = prev_shown_ns + Ms(burst_ready ? 2.20 : 6.20);
+        const std::uint64_t show_ns = pacer.ComputeTarget(
+            sim_start, ready_ns, Mode::FullCap, period_ns, /*queued_before=*/4u, nullptr,
+            /*cap_at_refresh=*/true);
+        const double dt_ms = double(show_ns - prev_shown_ns) / 1e6;
+        assert(dt_ms >= double(period_ns) / 1e6 - 0.01); // Strictly >= 4.167 ms, never 2.2 ms!
+        pacer.NoteShown(show_ns);
+        prev_shown_ns = show_ns;
+    }
+}
+
+void TestFrametimePngChartRender() {
+    BbFrameTracePng::ChartInput ci{};
+    ci.timestamp_iso = "2026-12-16T00:42:36";
+    ci.gpu_name = "NVIDIA GeForce RTX 3080";
+    ci.cpu_name = "AMD Ryzen 9 5950X 16-Core Processor";
+    ci.present_mode = "Mailbox";
+    ci.upscaler_label = "Off + RCAS";
+    ci.low_latency = "Reflex On";
+    ci.location = "Central Yharnam - Iosefka's Clinic [m24_01]";
+    ci.width = 2560;
+    ci.height = 1440;
+    ci.display_hz = 240;
+    ci.fps_cap = 240;
+    ci.duration_s = 30.0;
+    ci.gpu_p50_ms = 5.95;
+    ci.until_disp_p50_ms = 5.10;
+    ci.pres_stats = {6.0, 6.0, 6.3, 6.8, 12.4, 98.6, 1.1, 0.2, 0.1, 0.0, 120, 0};
+    ci.disp_stats = {6.0, 6.0, 6.4, 7.0, 12.5, 98.2, 1.3, 0.3, 0.2, 0.0, 120, 0};
+    for (int i = 0; i < 120; ++i) {
+        ci.time_s.push_back(double(i) * 0.25);
+        ci.pres_ms.push_back((i == 60) ? 12.4 : 6.0);
+        ci.gpu_busy_ms.push_back(5.6);
+    }
+
+    std::vector<std::uint8_t> png;
+    assert(BbFrameTracePng::RenderFrametimePngBytes(ci, png));
+    assert(png.size() > 2048);
+    // Verify PNG signature, IHDR 1600x812, and trailing IEND chunk.
+    static constexpr std::uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    assert(std::memcmp(png.data(), kSig, 8) == 0);
+    assert(std::memcmp(png.data() + 12, "IHDR", 4) == 0);
+    const std::uint32_t w = (std::uint32_t(png[16]) << 24) | (std::uint32_t(png[17]) << 16) |
+                            (std::uint32_t(png[18]) << 8) | std::uint32_t(png[19]);
+    const std::uint32_t h = (std::uint32_t(png[20]) << 24) | (std::uint32_t(png[21]) << 16) |
+                            (std::uint32_t(png[22]) << 8) | std::uint32_t(png[23]);
+    assert(w == 1600u && h == 812u);
+    assert(std::memcmp(png.data() + png.size() - 8, "IEND", 4) == 0);
 }
 
 } // namespace
@@ -1038,6 +1112,8 @@ int main() {
     TestVblankRigidGridPreventsPingPongAndBoundsBacklog();
     TestMailboxCliffNudgeClearsVblankEdgeAndIgnoresSpikes();
     TestReflexIdleGpuSleepGuardAndReportValidation();
-    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/post-blit/gentle-rec/backlog): PASS\n");
+    TestMailbox240HzGpuBoundNoPeriod2Oscillation();
+    TestFrametimePngChartRender();
+    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart): PASS\n");
     return 0;
 }

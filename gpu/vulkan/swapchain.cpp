@@ -130,13 +130,14 @@ void Swapchain::QuerySurface() {
     }
 #else
     if ((BbSettings::EffectiveFrameGen() != BbSettings::FrameGenOff ||
+         present_mode == vk::PresentModeKHR::eMailbox ||
          present_mode == vk::PresentModeKHR::eFifo ||
          present_mode == vk::PresentModeKHR::eFifoRelaxed) &&
         !instance.IsLowVramDevice()) {
-        // On Windows DXGI Flip Model (especially AMD Adrenalin where Mailbox is unsupported and
-        // falls back to FIFO), 3 swapchain images can starve vkAcquireNextImageKHR when DWM holds
-        // one buffer in composition alongside scanout + queued blit. 4 images matches DXGI
-        // MaxFrameLatency=3 (1 front + 3 back) without oversubscribing the flip queue.
+        // On Windows DXGI Flip Model (both Mailbox and FIFO), 3 swapchain images can starve
+        // vkAcquireNextImageKHR for 4-12 ms when DWM/scanout holds a front buffer alongside a
+        // queued present (especially under high-refresh Mailbox or VK_EXT_present_timing).
+        // 4 images matches DXGI MaxFrameLatency=3 (1 front + 3 back) without oversubscribing.
         image_count = std::max(image_count, 4u);
     }
 #endif

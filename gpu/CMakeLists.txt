@@ -700,5 +700,6 @@ target_compile_options(native-shaders-amd-test PRIVATE -UNDEBUG -Wall -Wextra -W
 target_link_libraries(native-shaders-amd-test PRIVATE bbgpu)
 
 add_executable(present-pacing-test EXCLUDE_FROM_ALL ../tests/test_present_pacing.cpp)
-target_include_directories(present-pacing-test PRIVATE .)
+target_include_directories(present-pacing-test PRIVATE . shim)
+target_link_libraries(present-pacing-test PRIVATE ZLIB::ZLIB)
 target_compile_options(present-pacing-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

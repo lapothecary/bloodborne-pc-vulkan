@@ -1886,6 +1886,18 @@ void PS4_SYSV_ABI CameraFollowEntryHook(u8* camera, u8* chr, float dt) {
 }
 
 std::atomic<bool> g_in_moonside_lake{false};
+std::atomic<u32> g_loc_packed_map{0u};
+std::atomic<float> g_loc_px{0.0f};
+std::atomic<float> g_loc_py{0.0f};
+std::atomic<float> g_loc_pz{0.0f};
+std::atomic<bool> g_loc_has_pos{false};
+std::atomic<u64> g_loc_last_ms{0ull};
+
+inline u64 SteadyNowMsLoc() noexcept {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
 
 inline bool IsReadableGuestRange(u64 addr, u64 size) noexcept {
     if (addr < 0x10000ull || addr + size < addr) {
@@ -1921,6 +1933,36 @@ u32 ReadCurrentPackedMapForHooks() noexcept {
     return *reinterpret_cast<const volatile u32*>(entry_addr + sizeof(u64));
 }
 
+bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z) noexcept {
+    constexpr u64 kWorldChrManPtr = 0x0553E878ull;
+    const u64 chr_man = *reinterpret_cast<const volatile u64*>(ImageBase + kWorldChrManPtr);
+    if (!IsReadableGuestRange(chr_man, 0x68u)) {
+        return false;
+    }
+    const u64 player = *reinterpret_cast<const volatile u64*>(chr_man + 0x60u);
+    if (!IsReadableGuestRange(player, 0x3B8u)) {
+        return false;
+    }
+    const u64 modules = *reinterpret_cast<const volatile u64*>(player + 0x3B0u);
+    if (!IsReadableGuestRange(modules, 0x70u)) {
+        return false;
+    }
+    const u64 physics = *reinterpret_cast<const volatile u64*>(modules + 0x68u);
+    if (!IsReadableGuestRange(physics, 0x1ECu)) {
+        return false;
+    }
+    const float x = *reinterpret_cast<const volatile float*>(physics + 0x1E0u);
+    const float y = *reinterpret_cast<const volatile float*>(physics + 0x1E4u);
+    const float z = *reinterpret_cast<const volatile float*>(physics + 0x1E8u);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return false;
+    }
+    out_x = x;
+    out_y = y;
+    out_z = z;
+    return true;
+}
+
 void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_rebased, float* xmm_area) {
     if (xmm_area) {
         BbCrashBlackBox::UpdatePlayerPosition(xmm_area[0], xmm_area[1], xmm_area[2]);
@@ -1929,6 +1971,22 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
         const bool in_moonside =
             (xmm_area[1] < -120.0f) && (ReadCurrentPackedMapForHooks() == 0x20000000u);
         g_in_moonside_lake.store(in_moonside, std::memory_order_relaxed);
+        static u32 loc_tick_div = 0;
+        if ((loc_tick_div++ & 15u) == 0u ||
+            g_loc_packed_map.load(std::memory_order_relaxed) == 0u) {
+            const u32 packed = ReadCurrentPackedMapForHooks();
+            g_loc_packed_map.store(packed, std::memory_order_relaxed);
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            if (packed != 0u && ReadLocalPlayerPhysicsPosForHooks(px, py, pz)) {
+                g_loc_px.store(px, std::memory_order_relaxed);
+                g_loc_py.store(py, std::memory_order_relaxed);
+                g_loc_pz.store(pz, std::memory_order_relaxed);
+                g_loc_has_pos.store(true, std::memory_order_relaxed);
+            } else {
+                g_loc_has_pos.store(false, std::memory_order_relaxed);
+            }
+            g_loc_last_ms.store(SteadyNowMsLoc(), std::memory_order_relaxed);
+        }
         const float ladder_vis_off_y = g_ladder_smoother.CurrentOffsetY();
         if (ladder_vis_off_y != 0.0f) {
             xmm_area[1] += ladder_vis_off_y;
@@ -3660,7 +3718,14 @@ void ApplyGameEffects() {
 }
 
 void SyncFrameModelLod(std::uint64_t frame_draws) noexcept {
-    (void)frame_draws;
+    // Clear stale world location if returning to Title / Menu screens (no camera ticks).
+    if (frame_draws < 40ull && g_loc_packed_map.load(std::memory_order_relaxed) != 0u) {
+        const u64 last_ms = g_loc_last_ms.load(std::memory_order_relaxed);
+        if (last_ms == 0ull || SteadyNowMsLoc() - last_ms > 1500ull) {
+            g_loc_packed_map.store(0u, std::memory_order_relaxed);
+            g_loc_has_pos.store(false, std::memory_order_relaxed);
+        }
+    }
     if (!hot_effects_installed.load(std::memory_order_acquire)) {
         return;
     }
@@ -3684,6 +3749,144 @@ bool FreeCameraActive() {
 }
 bool InMoonsideLake() noexcept {
     return g_in_moonside_lake.load(std::memory_order_relaxed);
+}
+
+std::string FormatLocationLabel(std::uint32_t packed_map, bool has_pos, float px, float py,
+                                float pz, bool in_moonside_lake) {
+    if (packed_map == 0u) {
+        return "Title / Menu";
+    }
+    const u32 area = (packed_map >> 24) & 0xFFu;
+    const u32 block = (packed_map >> 16) & 0xFFu;
+    const u32 map_key = packed_map & 0xFFFF0000u;
+    char code[16]{};
+    std::snprintf(code, sizeof(code), "m%02u_%02u", area, block);
+    if (area == 29u) {
+        return std::string("Chalice Dungeon [") + code + "]";
+    }
+    if (map_key == 0x20000000u && in_moonside_lake) {
+        return std::string("Moonside Lake [") + code + "]";
+    }
+
+    struct AreaEntry {
+        u32 key;
+        const char* name;
+    };
+    static constexpr std::array<AreaEntry, 16> kAreas{{
+        {0x15000000u, "Hunter's Dream"},
+        {0x15010000u, "Abandoned Old Workshop"},
+        {0x16000000u, "Hemwick Charnel Lane"},
+        {0x17000000u, "Old Yharnam"},
+        {0x18000000u, "Cathedral Ward"},
+        {0x18010000u, "Central Yharnam"},
+        {0x18020000u, "Upper Cathedral Ward"},
+        {0x19000000u, "Forsaken Cainhurst Castle"},
+        {0x1A000000u, "Nightmare of Mensis"},
+        {0x1B000000u, "Forbidden Woods"},
+        {0x1C000000u, "Yahar'gul, Unseen Village"},
+        {0x20000000u, "Byrgenwerth"},
+        {0x21000000u, "Nightmare Frontier"},
+        {0x22000000u, "Hunter's Nightmare"},
+        {0x23000000u, "Research Hall"},
+        {0x24000000u, "Fishing Hamlet"},
+    }};
+    const char* area_name = nullptr;
+    for (const auto& a : kAreas) {
+        if (a.key == map_key) {
+            area_name = a.name;
+            break;
+        }
+    }
+    if (!area_name) {
+        return std::string(code);
+    }
+
+    // Nearest lamp/landmark sub-zone from verified v1.09 MSB coordinates (bloodborne_lamp_points.h).
+    struct LampRef {
+        u32 key;
+        float x, y, z;
+        const char* sub;
+    };
+    static constexpr std::array<LampRef, 44> kSubZones{{
+        {0x16000000u, -172.0f, -22.05f, 485.5f, nullptr},
+        {0x16000000u, -336.3f, 2.5f, 733.0f, "Witch's Abode"},
+        {0x17000000u, 126.4f, -65.25f, 36.0f, nullptr},
+        {0x17000000u, -139.98f, -126.75f, 57.36f, "Church of the Good Chalice"},
+        {0x17000000u, 115.25f, -120.8f, -66.5f, "Graveyard of the Darkbeast"},
+        {0x18000000u, 17.58f, -9.5f, 102.65f, nullptr},
+        {0x18000000u, 67.85f, 35.71f, 339.75f, "Grand Cathedral"},
+        {0x18010000u, -199.74f, -50.76f, 179.42f, "Iosefka's Clinic"},
+        {0x18010000u, -195.6f, -40.53f, 220.33f, "Iosefka's Clinic"},
+        {0x18010000u, -193.4f, -28.65f, 68.5f, nullptr},
+        {0x18010000u, -124.8f, -26.88f, 64.3f, "Great Bridge"},
+        {0x18010000u, -36.85f, -40.75f, 84.3f, "Tomb of Oedon"},
+        {0x18020000u, -24.64f, 40.79f, 250.26f, nullptr},
+        {0x18020000u, 45.28f, 51.39f, 300.37f, "Lumenflower Gardens"},
+        {0x18020000u, 114.86f, 4.43f, 425.02f, "Altar of Despair"},
+        {0x19000000u, -4.55f, 33.87f, -187.96f, nullptr},
+        {0x19000000u, 47.83f, 111.87f, -350.42f, "Logarius' Seat"},
+        {0x19000000u, 122.45f, 129.2f, -454.97f, "Vileblood Queen's Chamber"},
+        {0x1A000000u, -56.79f, 974.05f, 18.92f, nullptr},
+        {0x1A000000u, 84.58f, 986.69f, -0.37f, "Mergo's Loft: Base"},
+        {0x1A000000u, 136.69f, 1061.26f, -14.86f, "Mergo's Loft: Middle"},
+        {0x1A000000u, 140.72f, 1124.31f, -37.98f, "Wet Nurse's Lunarium"},
+        {0x1B000000u, -190.12f, -76.30f, 252.22f, nullptr},
+        {0x1B000000u, -334.92f, -186.54f, 479.0f, "Forbidden Grave"},
+        {0x1C000000u, 257.4f, -51.41f, 69.9f, nullptr},
+        {0x1C000000u, 260.44f, -88.04f, -55.59f, "Yahar'gul Chapel"},
+        {0x1C000000u, 219.64f, -97.7f, -78.88f, "Hypogean Gaol"},
+        {0x1C000000u, 418.8f, -123.66f, -253.4f, "Advent Plaza"},
+        {0x20000000u, -400.47f, -180.84f, 414.6f, nullptr},
+        {0x20000000u, -472.37f, -185.25f, 594.9f, "Lecture Building"},
+        {0x20000000u, -444.22f, -177.25f, 514.19f, "Lecture Building 2F"},
+        {0x20000000u, -508.98f, -271.24f, 371.03f, "Moonside Lake"},
+        {0x21000000u, 0.35f, 1500.0f, 0.0f, nullptr},
+        {0x21000000u, -104.65f, 1462.3f, -42.65f, "Amygdala's Chamber"},
+        {0x22000000u, -481.68f, 1490.49f, -497.73f, nullptr},
+        {0x22000000u, -434.08f, 1503.18f, -594.52f, "Nightmare Church"},
+        {0x22000000u, -406.81f, 1503.79f, -743.0f, "Underground Corpse Pile"},
+        {0x22000000u, -433.09f, 1535.71f, -261.57f, "Nightmare Grand Cathedral"},
+        {0x23000000u, -318.67f, 1553.02f, -824.22f, nullptr},
+        {0x23000000u, -432.15f, 1592.89f, -824.37f, "Lumenwood Garden"},
+        {0x23000000u, -454.88f, 1595.57f, -824.44f, "Astral Clocktower"},
+        {0x24000000u, -619.2f, 1594.66f, -817.2f, nullptr},
+        {0x24000000u, -645.2f, 1614.6f, -867.2f, "Lighthouse Hut"},
+        {0x24000000u, -695.2f, 1577.28f, -943.2f, "Coast"},
+    }};
+
+    const char* sub_name = nullptr;
+    if (has_pos) {
+        float best_d2 = 1e30f;
+        for (const auto& r : kSubZones) {
+            if (r.key != map_key) continue;
+            const float dx = px - r.x;
+            const float dy = (py - r.y) * 1.5f; // Weight vertical floor separation slightly higher.
+            const float dz = pz - r.z;
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                sub_name = r.sub;
+            }
+        }
+    }
+
+    if (sub_name) {
+        // Standalone sub-areas (e.g. Lecture Building, Moonside Lake) don't need Byrgenwerth prefix.
+        if (map_key == 0x20000000u) {
+            return std::string(sub_name) + " [" + code + "]";
+        }
+        return std::string(area_name) + " - " + sub_name + " [" + code + "]";
+    }
+    return std::string(area_name) + " [" + code + "]";
+}
+
+std::string CurrentLocationLabel() {
+    const u32 packed = g_loc_packed_map.load(std::memory_order_relaxed);
+    const bool has_pos = g_loc_has_pos.load(std::memory_order_relaxed);
+    const float px = g_loc_px.load(std::memory_order_relaxed);
+    const float py = g_loc_py.load(std::memory_order_relaxed);
+    const float pz = g_loc_pz.load(std::memory_order_relaxed);
+    return FormatLocationLabel(packed, has_pos, px, py, pz, InMoonsideLake());
 }
 std::uint64_t CameraState() {
     return camera_state.load(std::memory_order_relaxed);

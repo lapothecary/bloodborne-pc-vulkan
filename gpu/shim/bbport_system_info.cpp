@@ -275,6 +275,11 @@ int SampleLinuxCpuClockMhz(int logical_cpus) noexcept {
 
 } // namespace
 
+std::string CpuBrandString() {
+    static const std::string cached = ReadCpuBrandString();
+    return cached;
+}
+
 std::string RedactHomePath(std::string_view path) {
     if (path.empty()) {
         return {};

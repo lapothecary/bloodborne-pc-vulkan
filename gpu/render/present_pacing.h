@@ -409,21 +409,23 @@ public:
 
         std::uint64_t spaced_ns = ready_ns;
         if (has_last_shown_) {
-            // When there is no queued present backlog (queued_before == 0):
-            // - If cap_at_refresh (Mailbox/Immediate capped at display Hz, e.g. 170@170 Hz), never
-            //   pace faster than exact period_ns: even -0.78% (5.836 ms = 171.35 FPS) or p98 lead
-            //   decay crawls across the VBlank boundary for 60+ frames and triggers multi-frame
-            //   Mailbox drop chatter (verified via VK_EXT_present_timing #1023..#1084).
-            // - Otherwise (cap strictly below display Hz), recover gently at -0.78% (period/128).
-            // Keep faster drain strictly when a real present-queue backlog exists (queued_before >= 1).
+            // When cap_at_refresh is active (Mailbox/Immediate capped at display Hz, e.g. 170@170
+            // or 240@240 Hz), NEVER pace faster than one full display refresh (period_ns) — even
+            // when a queued backlog exists (queued_before >= 1): presenting 2 frames inside a single
+            // VBlank on Mailbox guarantees a dropped frame and starves Windows DXGI AcquireNextImage
+            // into a locked 2-frame ping-pong oscillator (2.5 ms <-> 11.5 ms, 7% <2ms).
+            // When capped strictly below display Hz (!cap_at_refresh), keep gentle -0.78% recovery
+            // at Q==0 and faster backlog draining at Q>=1.
             std::uint64_t min_step_ns =
                 cap_at_refresh ? (period_ns + nudge_ns) : (period_ns - (period_ns / 128ull));
-            if (queued_before >= 2u) {
-                min_step_ns = period_ns - (period_ns / 8ull);
-            } else if (queued_before == 1u) {
-                min_step_ns =
-                    (sim_start_ns == 0ull) ? (period_ns - (period_ns / 20ull))
-                                           : (period_ns - (period_ns / 32ull));
+            if (!cap_at_refresh) {
+                if (queued_before >= 2u) {
+                    min_step_ns = period_ns - (period_ns / 8ull);
+                } else if (queued_before == 1u) {
+                    min_step_ns =
+                        (sim_start_ns == 0ull) ? (period_ns - (period_ns / 20ull))
+                                               : (period_ns - (period_ns / 32ull));
+                }
             }
             spaced_ns = last_shown_ns_ + min_step_ns;
         }
@@ -435,14 +437,11 @@ public:
             desired_ns = spaced_ns;
         }
 
-        // On cap_at_refresh with zero backlog, allow holding up to exact period_ns + nudge_ns
-        // (still strictly bounded by last_shown_ns_ + period_ns + nudge_ns below) so fast GPU
-        // frames (wgpu = 0.05..0.35 ms) do not clip at period_ns - headroom_ns and drift early
-        // into the VBlank cliff.
-        const std::uint64_t hold_base_ns =
-            (cap_at_refresh && queued_before == 0u) ? period_ns : budget_ns;
+        // On cap_at_refresh, always allow holding up to exact period_ns + nudge_ns (never clipping
+        // down to budget_ns/2 = 1.95 ms at 240 Hz!) so Mailbox never emits sub-VBlank burst frames.
+        const std::uint64_t hold_base_ns = cap_at_refresh ? period_ns : budget_ns;
         const std::uint64_t max_hold_ns =
-            (queued_before >= 2u)
+            (!cap_at_refresh && queued_before >= 2u)
                 ? (budget_ns / 2ull)
                 : std::min<std::uint64_t>(hold_base_ns + nudge_ns, kMaxSingleHoldNs);
         desired_ns = std::min(desired_ns, ready_ns + max_hold_ns);
@@ -667,8 +666,9 @@ private:
     return completed_gpu_tick >= latest_gpu_tick;
 }
 
-/// Pure validation helper for VK_NV_low_latency2 frame reports: rejects incomplete or non-monotonic
-/// stage timestamps (e.g. unpaired async submissions) and computes valid end-to-end PC latency.
+/// Pure validation helper for VK_NV_low_latency2 frame reports: rejects incomplete, stale, or
+/// non-monotonic stage timestamps (including corrupted NGX/DLSS gpuRenderEndTimeUs outliers)
+/// and computes valid end-to-end PC latency.
 [[nodiscard]] constexpr bool ValidateNvLatencyReport(std::uint64_t sim_start_us,
                                                      std::uint64_t input_sample_us,
                                                      std::uint64_t render_submit_start_us,
@@ -676,8 +676,20 @@ private:
                                                      std::uint64_t present_end_us,
                                                      std::uint64_t& out_pc_latency_us) noexcept {
     const std::uint64_t start_us = sim_start_us != 0ull ? sim_start_us : input_sample_us;
-    const std::uint64_t end_us = gpu_render_end_us != 0ull ? gpu_render_end_us : present_end_us;
-    if (start_us == 0ull || end_us <= start_us) {
+    if (start_us == 0ull) {
+        return false;
+    }
+    // Under NGX DLSS multi-submit frames, NVIDIA drivers can occasionally report a stale or
+    // mismatched gpuRenderEndTimeUs > 60 ms past presentEndTimeUs (130-240 ms HUD artifact).
+    // Prefer gpuRenderEndTimeUs when plausible, otherwise fall back cleanly to presentEndTimeUs.
+    std::uint64_t end_us = 0ull;
+    if (gpu_render_end_us != 0ull && present_end_us != 0ull) {
+        end_us = (gpu_render_end_us <= present_end_us + 60'000ull) ? gpu_render_end_us
+                                                                   : present_end_us;
+    } else {
+        end_us = gpu_render_end_us != 0ull ? gpu_render_end_us : present_end_us;
+    }
+    if (end_us <= start_us) {
         return false;
     }
     if (render_submit_start_us != 0ull &&

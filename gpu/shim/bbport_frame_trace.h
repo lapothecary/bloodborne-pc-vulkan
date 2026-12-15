@@ -33,9 +33,12 @@ enum class State : int {
 
 struct Meta {
     std::string gpu_name;
+    std::string cpu_name;
     std::string driver_info;
     std::string present_mode;
+    std::string upscaler_label;
     std::string low_latency;
+    std::string location;
     u32 width = 0;
     u32 height = 0;
     int display_hz = 0;

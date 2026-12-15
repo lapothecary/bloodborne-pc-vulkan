@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace BbGuestHooks {
 /// [address, address + size) of GPU memory the game has just handed out again: its old contents
@@ -36,6 +37,11 @@ void SyncFrameModelLod(std::uint64_t frame_draws) noexcept;
 
 /// True when the local player is down on Rom's Moonside Lake arena (m32_00_00_00, Y < -120 m).
 bool InMoonsideLake() noexcept;
+/// Formats an in-game location string from packed map ID (mAA_BB_00_00) and player world XYZ.
+std::string FormatLocationLabel(std::uint32_t packed_map, bool has_pos, float px, float py,
+                                float pz, bool in_moonside_lake);
+/// Thread-safe snapshot of the player's current in-game area/sub-zone (or "Title / Menu").
+std::string CurrentLocationLabel();
 /// Native mouse look (BB_NATIVE_MOUSE, on by default): whether the camera hook is in, and a turn
 /// (radians: pitch, yaw) for the camera's next update; false while the camera does not take the
 /// turns (lock-on, menus: the caller drives the stick instead).

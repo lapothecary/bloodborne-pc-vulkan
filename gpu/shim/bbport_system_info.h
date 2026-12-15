@@ -27,6 +27,9 @@ std::string RedactHomePath(std::string_view path);
 /// Logs a compact, privacy-safe 4-line System/OS/CPU/RAM/Settings passport once per process.
 void LogSystemPassport();
 
+/// Returns the cached cleaned CPU brand string from CPUID (e.g. "AMD Ryzen 9 5950X 16-Core Processor").
+std::string CpuBrandString();
+
 /// Returns the exact active AA/upscaler profile label (e.g. "DLSS 4.5 M + RCAS", "DLAA 3 CNN", "Off").
 std::string FormatActiveUpscalerLabel();
 

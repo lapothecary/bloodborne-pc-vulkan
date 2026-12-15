@@ -1439,7 +1439,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                                                                       : s.first_pixel_vis_ns;
                         const auto reason =
                             cliff_detector.ConsumeTimingSample(s.present_id, disp_ns, active_period_ns);
-                        if (reason != PresentPacing::MailboxCliffDetector::Reason::None) {
+                        if (reason != PresentPacing::MailboxCliffDetector::Reason::None &&
+                            queued_before == 0u) {
                             const u64 step_ns =
                                 active_period_ns /
                                 PresentPacing::MailboxCliffDetector::kNudgeStepDivisor;

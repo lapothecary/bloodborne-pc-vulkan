@@ -921,22 +921,35 @@ void PollTimingsIfDue() {
     if (info.timingCount == 0) {
         return;
     }
-    // Average the most recent valid completed frames (up to 16) for stable telemetry.
-    u64 sum_us = 0;
-    u32 count = 0;
+    // Take the median of the freshest valid completed frames (up to 16, sorted by presentID
+    // descending) so stale ring entries or isolated NGX/DLSS outliers cannot poison HUD telemetry.
     const u32 n = std::min<u32>(info.timingCount, u32(reports.size()));
-    for (u32 i = n; i > 0 && count < 16u; --i) {
-        const auto& r = reports[i - 1];
+    std::array<u32, 64> order{};
+    for (u32 i = 0; i < n; ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.begin() + n, [&](u32 a, u32 b) {
+        return reports[a].presentID > reports[b].presentID;
+    });
+    const u64 newest_pid = g_last_render_id.load(std::memory_order_relaxed);
+    std::array<u64, 16> valid_us{};
+    u32 count = 0;
+    for (u32 idx = 0; idx < n && count < valid_us.size(); ++idx) {
+        const auto& r = reports[order[idx]];
+        if (newest_pid > 128ull && r.presentID != 0ull && r.presentID + 128ull < newest_pid) {
+            continue;
+        }
         u64 pc_us = 0;
         if (ValidateNvLatencyReport(r.simStartTimeUs, r.inputSampleTimeUs,
                                     r.renderSubmitStartTimeUs, r.gpuRenderEndTimeUs,
                                     r.presentEndTimeUs, pc_us)) {
-            sum_us += pc_us;
-            ++count;
+            valid_us[count++] = pc_us;
         }
     }
     if (count > 0) {
-        BbStats::reflex_pc_latency_us.store(u32(sum_us / count), std::memory_order_relaxed);
+        std::sort(valid_us.begin(), valid_us.begin() + count);
+        const u64 median_us = valid_us[count / 2u];
+        BbStats::reflex_pc_latency_us.store(u32(median_us), std::memory_order_relaxed);
     }
 #endif
 }

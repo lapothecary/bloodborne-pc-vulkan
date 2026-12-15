@@ -16,8 +16,11 @@
 #include <vector>
 
 #include "bbport_frame_rate.h"
+#include "bbport_frame_trace_png.h"
+#include "bbport_guest_hooks.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
+#include "bbport_system_info.h"
 #include "common/path_util.h"
 
 namespace BbFrameTrace {
@@ -150,6 +153,7 @@ u64 g_grace_start_ns = 0;
 u64 g_record_start_ns = 0;
 u32 g_drain_frames_left = 0;
 Meta g_active_meta{};
+std::string g_start_location;
 std::vector<StoredFrame> g_frames;
 std::unordered_map<u64, u32> g_pid_to_index;
 
@@ -299,9 +303,12 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
     std::fprintf(fp, "  \"Format\": \"bb_vulkan_frame_trace_v1\",\n");
     std::fprintf(fp, "  \"Info\": {\n");
     std::fprintf(fp, "    \"CreationDate\": \"%s\",\n", stamp_iso.c_str());
+    std::fprintf(fp, "    \"Location\": \"%s\",\n", JsonEscape(meta.location).c_str());
     std::fprintf(fp, "    \"GPU\": \"%s\",\n", JsonEscape(meta.gpu_name).c_str());
+    std::fprintf(fp, "    \"CPU\": \"%s\",\n", JsonEscape(meta.cpu_name).c_str());
     std::fprintf(fp, "    \"Driver\": \"%s\",\n", JsonEscape(meta.driver_info).c_str());
     std::fprintf(fp, "    \"PresentMode\": \"%s\",\n", JsonEscape(meta.present_mode).c_str());
+    std::fprintf(fp, "    \"Upscaler\": \"%s\",\n", JsonEscape(meta.upscaler_label).c_str());
     std::fprintf(fp, "    \"Resolution\": \"%ux%u\",\n", meta.width, meta.height);
     std::fprintf(fp, "    \"RefreshHz\": %d,\n", meta.display_hz);
     std::fprintf(fp, "    \"HwRefreshMs\": %.3f,\n", double(meta.hw_refresh_ns) / 1e6);
@@ -387,6 +394,57 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
     std::fprintf(fp, "  }\n}\n");
     std::fclose(fp);
 
+    // Generate companion CapFrameX-style PNG chart on this same background writer thread.
+    const std::string png_filename = "frametime_" + stamp_file + ".png";
+    const std::filesystem::path png_path = log_dir / png_filename;
+    bool png_ok = false;
+    {
+        auto to_png_stats = [](const SeriesStats& s) {
+            BbFrameTracePng::Stats out{};
+            out.avg = s.avg;
+            out.p50 = s.p50;
+            out.p95 = s.p95;
+            out.p99 = s.p99;
+            out.max_v = s.max_v;
+            out.lt2_pct = s.lt2_pct;
+            out.lt4_pct = s.lt4_pct;
+            out.lt8_pct = s.lt8_pct;
+            out.lt12_pct = s.lt12_pct;
+            out.gt12_pct = s.gt12_pct;
+            out.count = s.count;
+            out.over_20 = s.over_20;
+            return out;
+        };
+        BbFrameTracePng::ChartInput ci{};
+        ci.timestamp_iso = stamp_iso;
+        ci.gpu_name = meta.gpu_name;
+        ci.cpu_name = meta.cpu_name;
+        ci.present_mode = meta.present_mode;
+        ci.upscaler_label = meta.upscaler_label;
+        ci.low_latency = meta.low_latency;
+        ci.location = meta.location;
+        ci.width = meta.width;
+        ci.height = meta.height;
+        ci.display_hz = meta.display_hz;
+        ci.fps_cap = meta.fps_cap;
+        ci.duration_s = duration_s;
+        ci.pres_stats = to_png_stats(st_bp);
+        ci.disp_stats = to_png_stats(st_dc);
+        ci.gpu_p50_ms = st_gpu.p50;
+        ci.until_disp_p50_ms = st_ud.p50;
+        ci.time_s.reserve(frames.size());
+        ci.pres_ms.reserve(frames.size());
+        ci.gpu_busy_ms.reserve(frames.size());
+        for (const auto& sf : frames) {
+            ci.time_s.push_back(sf.rec.present_ts_ns >= t0_ns
+                                    ? double(sf.rec.present_ts_ns - t0_ns) / 1e9
+                                    : 0.0);
+            ci.pres_ms.push_back(double(sf.rec.pres_dt_ms));
+            ci.gpu_busy_ms.push_back(double(sf.rec.gpu_busy_ms));
+        }
+        png_ok = BbFrameTracePng::WriteFrametimePngFile(ci, png_path.string());
+    }
+
     char sum_buf[512]{};
     if (st_dc.count > 0) {
         std::snprintf(
@@ -404,11 +462,14 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
             st_bp.lt2_pct, st_bp.lt4_pct, st_bp.gt12_pct, st_gpu.p50);
     }
 
-    std::printf("[FrameTrace] Saved %s\n", full_path.string().c_str());
-    std::printf("[FrameTrace] %s\n", sum_buf);
+    std::printf("[FrameTrace] Saved %s%s\n", full_path.string().c_str(),
+                png_ok ? (" + " + png_filename).c_str() : "");
+    std::printf("[FrameTrace] %s%s%s\n",
+                meta.location.empty() ? "" : ("Loc: " + meta.location + " | ").c_str(),
+                sum_buf, "");
     std::fflush(stdout);
 
-    const std::string display_path = display_dir + "/" + filename;
+    const std::string display_path = display_dir + "/" + filename + (png_ok ? " (+ .png)" : "");
     {
         std::scoped_lock lk{g_status_mutex};
         g_last_saved_file = display_path;
@@ -428,6 +489,21 @@ void FinalizeAndLaunchWriter() {
     g_stop_requested.store(false, std::memory_order_relaxed);
     std::vector<StoredFrame> out_frames = std::move(g_frames);
     Meta out_meta = g_active_meta;
+    if (out_meta.cpu_name.empty()) {
+        out_meta.cpu_name = BbSysInfo::CpuBrandString();
+    }
+    if (out_meta.upscaler_label.empty()) {
+        out_meta.upscaler_label = BbSysInfo::FormatActiveUpscalerLabel();
+    }
+    const std::string end_loc = BbGuestHooks::CurrentLocationLabel();
+    if (g_start_location.empty()) {
+        out_meta.location = end_loc;
+    } else if (end_loc.empty() || end_loc == g_start_location) {
+        out_meta.location = g_start_location;
+    } else {
+        out_meta.location = g_start_location + " -> " + end_loc;
+    }
+    g_start_location.clear();
     g_frames.clear();
     g_pid_to_index.clear();
     if (out_frames.size() < 2) {
@@ -509,6 +585,7 @@ void OnFramePresented(const FrameRecord& rec, const Meta& meta, bool menu_open) 
                 g_pid_to_index.reserve(12000);
                 g_record_start_ns = rec.present_ts_ns;
                 g_active_meta = meta;
+                g_start_location = BbGuestHooks::CurrentLocationLabel();
                 g_state.store(int(State::Recording), std::memory_order_release);
                 std::printf("[FrameTrace] Auto-recording %.0fs trace (BB_TRACE_FRAMES)...\n",
                             double(g_env_auto_sec));
@@ -542,6 +619,7 @@ void OnFramePresented(const FrameRecord& rec, const Meta& meta, bool menu_open) 
             g_pid_to_index.reserve(12000);
             g_record_start_ns = rec.present_ts_ns;
             g_active_meta = meta;
+            g_start_location = BbGuestHooks::CurrentLocationLabel();
             g_frames_recorded.store(0, std::memory_order_relaxed);
             g_elapsed_sec.store(0.0f, std::memory_order_relaxed);
             g_state.store(int(State::Recording), std::memory_order_release);
