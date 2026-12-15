@@ -52,12 +52,14 @@ struct FifoRingSim {
 };
 
 void TestModeSelection() {
-    // 1. Mailbox / Immediate capped -> FullCap; uncapped -> Off.
+    // 1. Mailbox / Immediate capped -> FullCap (cap_at_refresh iff within +/-2% of display_hz); uncapped -> Off.
     {
         auto s = SelectMode(/*is_fifo=*/false, Ms(5.882), 170, 0, true, false);
-        assert(s.mode == Mode::FullCap && s.period_ns == Ms(5.882));
+        assert(s.mode == Mode::FullCap && s.period_ns == Ms(5.882) && s.cap_at_refresh);
+        auto s_below = SelectMode(/*is_fifo=*/false, Ms(1000.0 / 165.0), 170, 0, true, false);
+        assert(s_below.mode == Mode::FullCap && !s_below.cap_at_refresh);
         s = SelectMode(/*is_fifo=*/false, 0, 170, 0, true, false);
-        assert(s.mode == Mode::Off);
+        assert(s.mode == Mode::Off && !s.cap_at_refresh);
     }
     // 2. FIFO capped strictly below display Hz (90@120, 60@120, 117@120 VRR, 140@144 VRR) -> FullCap!
     {
@@ -450,6 +452,54 @@ void TestGentleRecoveryAvoidsMailboxOverrun() {
     assert(phase_err_after_60_ns < Ms(0.15));       // Still converges smoothly within ~0.35 s!
 }
 
+// Reproduces VK_EXT_present_timing 170 Hz Mailbox trace #1021..#1085: after a +3.3 ms Stage-B
+// spike at 170.00 Hz on a 170.01 Hz display, cap_at_refresh keeps zero-backlog pacing strictly
+// >= period_ns (5.882 ms) even while p98 lead decays, preventing the 60-frame 5.836 ms crawl
+// across VBlank that caused 10 consecutive Mailbox frame drops (dc=0 -> 11.77 ms).
+void TestMailboxAtRefreshAvoidsVblankChatterAfterSpike() {
+    const std::uint64_t period_ns = 1'000'000'000ull / 170ull; // 5.882353 ms
+    const double refresh_ms = 5.882014;                        // Measured 170.0098 Hz panel
+    const auto sel = SelectMode(/*is_fifo=*/false, period_ns, 170, 0, true, false);
+    assert(sel.mode == Mode::FullCap && sel.cap_at_refresh);
+
+    auto run_sim = [&](bool use_at_refresh) {
+        Pacer pacer;
+        std::uint64_t prev_shown_ns = 0;
+        double prev_disp_ms = -1.0;
+        int mailbox_drops = 0;
+        int double_refreshes = 0;
+        // Start comfortably centered mid-refresh (+3.0 ms after VBlank) so steady state has 0 drops.
+        for (int i = 0; i < 320; ++i) {
+            const std::uint64_t sim_start = Ms(100.0) + std::uint64_t(i) * period_ns;
+            const bool spike = (i == 150);
+            const double done_ms = spike ? 12.6 : (9.2 + double((i * 17) % 5) * 0.08);
+            const std::uint64_t ready_ns = std::max(sim_start + Ms(done_ms), prev_shown_ns + Ms(0.1));
+            const std::uint64_t show_ns = pacer.ComputeTarget(
+                sim_start, ready_ns, Mode::FullCap, period_ns, 0, nullptr, use_at_refresh);
+            const double wake_jitter_ms = (((i * 19) % 7) - 3) * 0.03;
+            const double pres_ms = std::max(double(ready_ns) / 1e6, double(show_ns) / 1e6 + wake_jitter_ms);
+            pacer.NoteShown(Ms(pres_ms));
+            prev_shown_ns = Ms(pres_ms);
+
+            const double disp_ms = (std::floor(pres_ms / refresh_ms) + 1.0) * refresh_ms;
+            if (i > 152 && i < 290) {
+                if (std::fabs(disp_ms - prev_disp_ms) < 1.0) {
+                    ++mailbox_drops;
+                } else if (disp_ms - prev_disp_ms > 8.0) {
+                    ++double_refreshes;
+                }
+            }
+            prev_disp_ms = disp_ms;
+        }
+        return std::pair{mailbox_drops, double_refreshes};
+    };
+
+    const auto [legacy_drops, legacy_dbl] = run_sim(/*use_at_refresh=*/false);
+    const auto [fixed_drops, fixed_dbl] = run_sim(/*use_at_refresh=*/true);
+    assert(legacy_drops >= 1);
+    assert(fixed_drops == 0 && fixed_dbl == 0);
+}
+
 // Reproduces BobBongo's 175516 capture (60 FPS on a 120 Hz non-VRR FIFO monitor): starting on
 // the 120 Hz VBlank cliff (+95% of an 8.333 ms refresh) with +/-0.6 ms presentation jitter causes
 // constant 8.33/25.00 ms 3:1 judder without VBlank phase locking, whereas locking to +25% after
@@ -680,6 +730,168 @@ void TestVblankRigidGridPreventsPingPongAndBoundsBacklog() {
     }
 }
 
+// Reproduces VK_EXT_present_timing 170 Hz Mailbox trace #847..#1543 (070631.json): a single spike
+// shifts Present's absolute phase directly onto the 170.010 Hz VBlank cliff; at 0.34 us/frame
+// crystal drift, presents hover on the cliff for hundreds of frames without feedback. With
+// MailboxCliffDetector + 6-frame +period/12 lockstep phase nudge (+0.50*period), Present steps
+// cleanly to mid-refresh with zero >1.25x spikes, zero oscillation, and zero false triggers on
+// isolated CPU/GPU spikes (like #2447).
+void TestMailboxCliffNudgeClearsVblankEdgeAndIgnoresSpikes() {
+    const std::uint64_t period_ns = 1'000'000'000ull / 170ull; // 5.882353 ms
+    const double refresh_ms = 5.882014;                        // 170.0098 Hz panel
+
+    auto run_sim = [&](bool enable_nudge, bool omit_dropped_reports) {
+        Pacer pacer;
+        Vulkan::PresentPacing::MailboxCliffDetector detector;
+        std::uint64_t main_deadline_ns = Ms(100.0);
+        std::uint64_t main_nudge_rem_ns = 0;
+        std::uint64_t main_nudge_step_ns = 0;
+        std::uint64_t prev_shown_ns = 0;
+        double prev_disp_ms = -1.0;
+        int drops = 0;
+        int doubles = 0;
+        int nudges = 0;
+        double max_post_spike_dt = 0.0;
+
+        struct PendingReport {
+            std::uint64_t pid = 0;
+            std::uint64_t disp_ns = 0;
+            bool dropped = false;
+        };
+        std::deque<PendingReport> timing_pipe;
+
+        // Pick an initial phase centered at +3.0 ms mid-refresh, then inject a spike at i=150
+        // whose duration moves Present directly onto the VBlank cliff (~0.00 ms mod refresh_ms).
+        for (int i = 0; i < 820; ++i) {
+            if (i > 0) {
+                main_deadline_ns += period_ns;
+                if (main_nudge_rem_ns > 0ull) {
+                    const std::uint64_t take = std::min(main_nudge_rem_ns, main_nudge_step_ns);
+                    main_deadline_ns += take;
+                    main_nudge_rem_ns -= take;
+                }
+            }
+            const std::uint64_t sim_start = main_deadline_ns;
+            double done_ms = 2.6 + double((i * 17) % 5) * 0.06;
+            if (i == 150) {
+                // Compute exact offset needed to place i=150 right on the VBlank cliff!
+                const double base_pres_ms = double(prev_shown_ns + period_ns) / 1e6;
+                const double mod = std::fmod(base_pres_ms, refresh_ms);
+                const double to_cliff_ms = refresh_ms - mod;
+                done_ms = (double(prev_shown_ns + period_ns - sim_start) / 1e6) + to_cliff_ms;
+            }
+            const std::uint64_t ready_ns = std::max(sim_start + Ms(done_ms), prev_shown_ns + Ms(0.1));
+            const std::uint64_t show_ns = pacer.ComputeTarget(
+                sim_start, ready_ns, Mode::FullCap, period_ns, 0, nullptr, /*cap_at_refresh=*/true);
+            // +/-0.06 ms OS wake jitter across the VBlank cliff triggers repeated drops/doubles.
+            const double wake_jitter_ms = (((i * 23) % 7) - 3) * 0.02;
+            const double pres_ms = std::max(double(ready_ns) / 1e6, double(show_ns) / 1e6 + wake_jitter_ms);
+            const std::uint64_t pres_ns = Ms(pres_ms);
+            const std::uint64_t dt_ns = (prev_shown_ns != 0 && pres_ns > prev_shown_ns)
+                                            ? (pres_ns - prev_shown_ns)
+                                            : period_ns;
+            pacer.NoteShown(pres_ns);
+            if (i > 151) {
+                max_post_spike_dt = std::max(max_post_spike_dt, double(dt_ns) / 1e6);
+            }
+            prev_shown_ns = pres_ns;
+
+            const std::uint64_t pid = std::uint64_t(i + 1);
+            detector.NotePresented(pid, dt_ns);
+
+            const double disp_ms = (std::floor(pres_ms / refresh_ms) + 1.0) * refresh_ms;
+            const bool is_drop = (prev_disp_ms > 0.0 && std::fabs(disp_ms - prev_disp_ms) < 1.0);
+            const bool is_dbl = (prev_disp_ms > 0.0 && (disp_ms - prev_disp_ms) > 8.0);
+            if (i >= 152) {
+                if (is_drop) {
+                    ++drops;
+                } else if (is_dbl) {
+                    ++doubles;
+                }
+            }
+            // In Mailbox, if frame i lands in the same refresh as i-1, frame i-1 was overwritten.
+            if (is_drop && !timing_pipe.empty()) {
+                timing_pipe.back().dropped = true;
+                timing_pipe.back().disp_ns = 0;
+            }
+            timing_pipe.push_back(PendingReport{pid, Ms(disp_ms), false});
+            prev_disp_ms = disp_ms;
+
+            // Simulate 2-frame asynchronous VK_EXT_present_timing delivery.
+            while (timing_pipe.size() > 2u) {
+                const auto rep = timing_pipe.front();
+                timing_pipe.pop_front();
+                if (rep.dropped && omit_dropped_reports) {
+                    continue;
+                }
+                const auto reason = detector.ConsumeTimingSample(rep.pid, rep.disp_ns, period_ns);
+                if (enable_nudge &&
+                    reason != Vulkan::PresentPacing::MailboxCliffDetector::Reason::None) {
+                    const std::uint64_t step_ns =
+                        period_ns / Vulkan::PresentPacing::MailboxCliffDetector::kNudgeStepDivisor;
+                    const std::uint32_t nf =
+                        Vulkan::PresentPacing::MailboxCliffDetector::kNudgeFrames;
+                    pacer.TriggerPhaseNudge(nf, step_ns);
+                    main_nudge_step_ns = step_ns;
+                    main_nudge_rem_ns = step_ns * nf;
+                    ++nudges;
+                }
+            }
+        }
+        return std::tuple{drops, doubles, nudges, max_post_spike_dt};
+    };
+
+    const auto [base_drops, base_dbl, base_nudges, base_max_dt] =
+        run_sim(/*enable_nudge=*/false, /*omit_dropped_reports=*/false);
+    const auto [zero_drops, zero_dbl, zero_nudges, zero_max_dt] =
+        run_sim(/*enable_nudge=*/true, /*omit_dropped_reports=*/false);
+    const auto [omit_drops, omit_dbl, omit_nudges, omit_max_dt] =
+        run_sim(/*enable_nudge=*/true, /*omit_dropped_reports=*/true);
+    (void)base_nudges;
+    (void)base_max_dt;
+
+    assert(base_drops + base_dbl >= 12);         // Cliff chatter clearly reproduced!
+    assert(zero_nudges == 1 && omit_nudges == 1); // Single clean nudge, zero double-nudge!
+    assert(zero_drops + zero_dbl <= 4);          // Only the initial 1..2 frames before report arrives!
+    assert(omit_drops + omit_dbl <= 4);          // Works identically when driver omits dropped pids!
+    assert(zero_max_dt < 6.60 && omit_max_dt < 6.60); // Smooth +0.49 ms/frame: zero >1.25x spikes!
+
+    // Part B: isolated CPU/GPU spike (like #2447: bp = 8.62 ms, dc = 11.67 ms, then clean frames)
+    // must NOT trigger a false-positive phase nudge.
+    {
+        Vulkan::PresentPacing::MailboxCliffDetector det;
+        std::uint64_t disp_ns = Ms(100.0);
+        int false_nudges = 0;
+        for (std::uint64_t pid = 1; pid <= 60; ++pid) {
+            const bool spike = (pid == 30);
+            const std::uint64_t dt_ns = spike ? Ms(8.62) : period_ns;
+            det.NotePresented(pid, dt_ns);
+            disp_ns += spike ? (2ull * period_ns) : period_ns;
+            if (det.ConsumeTimingSample(pid, disp_ns, period_ns) !=
+                Vulkan::PresentPacing::MailboxCliffDetector::Reason::None) {
+                ++false_nudges;
+            }
+        }
+        assert(false_nudges == 0);
+    }
+
+    // Part C: on cap_at_refresh with fast GPU frames (wgpu = 0.12 ms after previous present),
+    // max_hold_ns must allow holding the full period_ns (never clipping at period_ns - headroom_ns
+    // = 5.514 ms and drifting early into the VBlank cliff).
+    {
+        Pacer pacer;
+        const std::uint64_t sim0 = Ms(100.0);
+        const std::uint64_t prev_shown = pacer.ComputeTarget(
+            sim0, sim0 + Ms(2.0), Mode::FullCap, period_ns, 0, nullptr, /*cap_at_refresh=*/true);
+        pacer.NoteShown(prev_shown);
+        const std::uint64_t fast_ready = prev_shown + Ms(0.12);
+        const std::uint64_t show = pacer.ComputeTarget(
+            sim0 + period_ns, fast_ready, Mode::FullCap, period_ns, 0, nullptr,
+            /*cap_at_refresh=*/true);
+        assert(show == prev_shown + period_ns);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -692,9 +904,11 @@ int main() {
     TestLateStartLookupNeverStretchesInterval();
     TestPostBlitOrderPreventsQueueInversion();
     TestGentleRecoveryAvoidsMailboxOverrun();
+    TestMailboxAtRefreshAvoidsVblankChatterAfterSpike();
     TestVblankPhaseLock60On120HzEliminatesJudder();
     TestVblankPhaseLockIgnoresNonDivisorsAndVrr();
     TestVblankRigidGridPreventsPingPongAndBoundsBacklog();
-    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-rigid-grid/post-blit/gentle-rec/backlog): PASS\n");
+    TestMailboxCliffNudgeClearsVblankEdgeAndIgnoresSpikes();
+    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-rigid-grid/cliff-nudge/post-blit/gentle-rec/backlog): PASS\n");
     return 0;
 }

@@ -72,6 +72,7 @@ __attribute__((visibility("hidden"))) constinit uint32_t g_csm_static_hash_misma
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_stat_static_skipped = 0ULL;
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_stat_dyn_kept = 0ULL;
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_stat_static_built = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_stat_static_built_total = 0ULL;
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_map_mask_lo = 0ULL;
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_map_mask_hi = 0ULL;
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_cached_obj_mask_lo = 0ULL;
@@ -536,6 +537,7 @@ static inline void commitCsmStaticSignature(uint32_t filterMode, uint32_t cascad
     if (filterMode == gx_csm::kCsmFilterStaticOnly) {
         __atomic_store_n(&g_csm_built_static_sig[cascadeIdx], sig, __ATOMIC_RELEASE);
         __atomic_fetch_add(&g_csm_stat_static_built, staticCount, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_csm_stat_static_built_total, staticCount, __ATOMIC_RELAXED);
     } else if (filterMode == gx_csm::kCsmFilterDynamicOnly) {
         const uint64_t builtSig =
             __atomic_load_n(&g_csm_built_static_sig[cascadeIdx], __ATOMIC_ACQUIRE);
@@ -2276,6 +2278,10 @@ __attribute__((visibility("hidden"))) void bb_gx_read_csm_static_filter_stats(ui
     if (outStaticBuilt) {
         *outStaticBuilt = __atomic_exchange_n(&g_csm_stat_static_built, 0ULL, __ATOMIC_RELAXED);
     }
+}
+
+__attribute__((visibility("hidden"))) uint64_t bb_gx_peek_csm_static_built_total() noexcept {
+    return __atomic_load_n(&g_csm_stat_static_built_total, __ATOMIC_RELAXED);
 }
 
 __attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noexcept {

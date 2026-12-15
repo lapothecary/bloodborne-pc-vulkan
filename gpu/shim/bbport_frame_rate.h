@@ -41,6 +41,12 @@ void SleepUntilMonotonicNs(std::uint64_t deadline_ns, int timer_slot = 0) noexce
 std::uint64_t TargetPeriodNs() noexcept;
 /// Increments whenever SetLimit() changes the frame rate target.
 std::uint64_t PacerEpoch() noexcept;
+/// Requests a smooth multi-frame phase shift (+`step_ns` per frame up to `total_ns`) on the main
+/// simulation deadline pacer so `MainThread` and `bb:Present` move off a Mailbox VBlank cliff in
+/// lockstep without accumulating present-queue backlog.
+void RequestPhaseNudgeNs(std::uint64_t total_ns, std::uint64_t step_ns) noexcept;
+/// Cancels any pending simulation phase nudge (called on epoch change / swapchain recreate).
+void ClearPhaseNudge() noexcept;
 /// Controlled by BB_PRESENT_PACE (default 1): paces vkQueuePresentKHR delivery on bb:Present
 /// when capped in Mailbox/Immediate so variable render durations (2.4..4.8 ms) do not cause
 /// early burst presents (172-175 FPS) or 2.5 ms phase jitter.

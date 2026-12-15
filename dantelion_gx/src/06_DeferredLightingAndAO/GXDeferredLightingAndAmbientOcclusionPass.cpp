@@ -245,8 +245,26 @@ struct CsmStaticCacheSlot {
     bool                      initialized;
     uint32_t                  rrBuildIdx;
     bool                      cascadeValid[4];
+    bool                      hasValidAtlas[4];
+    uint8_t                   deferCount[4];
     gx_csm::GXCsmCameraParams cachedCam[4];
 };
+
+static inline bool csmDeferFallbackEnabled() noexcept {
+    static uint8_t s_init = 0u;
+    static uint8_t s_enabled = 1u;
+    if (__atomic_load_n(&s_init, __ATOMIC_ACQUIRE) == 0u) {
+        uint8_t val = 1u;
+        if (const char* env = std::getenv("BB_CSM_DEFER_FALLBACK")) {
+            if (env[0] == '0' && env[1] == '\0') {
+                val = 0u;
+            }
+        }
+        s_enabled = val;
+        __atomic_store_n(&s_init, 1u, __ATOMIC_RELEASE);
+    }
+    return s_enabled != 0u;
+}
 
 __attribute__((visibility("hidden"))) constinit CsmStaticCacheSlot g_csm_static_slots[4] = {};
 
@@ -262,10 +280,11 @@ __attribute__((visibility("hidden"))) constinit CsmStaticTelemetry g_csm_static_
 
 static inline void invalidateAllCsmStaticSlots() noexcept {
     for (auto& s : g_csm_static_slots) {
-        s.cascadeValid[0] = false;
-        s.cascadeValid[1] = false;
-        s.cascadeValid[2] = false;
-        s.cascadeValid[3] = false;
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            s.cascadeValid[c] = false;
+            s.hasValidAtlas[c] = false;
+            s.deferCount[c] = 0u;
+        }
         s.initialized = false;
     }
     bb_gx_reset_csm_static_tracker();
@@ -381,9 +400,11 @@ static bool isLiveFrustumInsideCached(const gx_csm::GXCsmCameraParams* live,
     return true;
 }
 
-/// Expands a sliced cascade camera slightly so camera rotation & modest walking stay inside the
-/// cached static shadow frustum for many consecutive frames without noticeable texel-density loss.
-static void padCascadeCameraForStaticCache(gx_csm::GXCsmCameraParams* cam, int sq) noexcept {
+/// Expands a far cascade camera (c2/c3 only; c0/c1 stay unpadded live every frame) so camera
+/// rotation and running stay inside the cached static shadow frustum ~2.5-3x longer without
+/// noticeable texel-density loss on distant shadows.
+static void padCascadeCameraForStaticCache(gx_csm::GXCsmCameraParams* cam, int sq,
+                                           uint32_t cascadeIdx) noexcept {
     if (!cam) {
         return;
     }
@@ -391,9 +412,12 @@ static void padCascadeCameraForStaticCache(gx_csm::GXCsmCameraParams* cam, int s
     if (!normalizeVec3(cam->camToWorld[2], fwd)) {
         return;
     }
-    const float fovScale = (sq >= 3) ? 1.11f : 1.09f;
-    const float backFrac = 0.06f;
-    const float farFrac  = 0.07f;
+    const bool isFar3 = (cascadeIdx >= 3u);
+    const float fovScale  = isFar3 ? ((sq >= 3) ? 1.28f : 1.24f)
+                                   : ((sq >= 3) ? 1.22f : 1.18f);
+    const float backFrac  = isFar3 ? 0.16f : 0.12f;
+    const float farFrac   = isFar3 ? 0.18f : 0.14f;
+    const float nearScale = isFar3 ? 0.80f : 0.85f;
 
     const float origNear = cam->nearZ;
     const float origFar  = cam->farZ;
@@ -404,11 +428,11 @@ static void padCascadeCameraForStaticCache(gx_csm::GXCsmCameraParams* cam, int s
     cam->camToWorld[3][1] -= fwd[1] * backShift;
     cam->camToWorld[3][2] -= fwd[2] * backShift;
 
-    const float paddedNear = origNear * 0.92f;
+    const float paddedNear = origNear * nearScale;
     cam->nearZ = (paddedNear > 0.05f) ? paddedNear : 0.05f;
     cam->farZ  = origFar + backShift + farFrac * span;
     const float paddedFov = cam->fovY * fovScale;
-    cam->fovY  = (paddedFov < 2.25f) ? paddedFov : 2.25f;
+    cam->fovY  = (paddedFov < 2.35f) ? paddedFov : 2.35f;
 }
 
 } // namespace
@@ -2178,7 +2202,7 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
         const bool hasDrawGroup = readActiveMapDrawGroup(curDrawGroup);
         const float lightCos = normalizedCos3(lightDirArr, slot->lightDir);
 
-        bool globalInvalidate =
+        const bool invalOther =
             !slot->initialized ||
             oldAtlasW != csm->atlasWidth ||
             oldAtlasH != csm->atlasHeight ||
@@ -2187,24 +2211,43 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
             slot->depthTarget != pCsmDepthTarget ||
             slot->depthTex != pCsmDepthTex ||
             slot->shadowQuality != sq ||
-            lightCos < 0.99995f ||
-            std::fabs(csm->fadeDistance - slot->fadeDistance) > 0.5f ||
-            (hasDrawGroup && (!slot->hasDrawGroup ||
-                              std::memcmp(curDrawGroup, slot->drawGroup, 32) != 0));
-        if (!globalInvalidate) {
+            lightCos < 0.99995f;
+        const bool invalDrawGroup =
+            hasDrawGroup && (!slot->hasDrawGroup ||
+                             std::memcmp(curDrawGroup, slot->drawGroup, 32) != 0);
+        bool invalSplits = std::fabs(csm->fadeDistance - slot->fadeDistance) > 0.5f;
+        if (!invalSplits) {
             for (uint32_t i = 0; i < 4; ++i) {
                 if (std::fabs(curSplits[i] - slot->splits[i]) > 0.05f) {
-                    globalInvalidate = true;
+                    invalSplits = true;
                     break;
                 }
             }
         }
+        const bool globalInvalidate = invalOther || invalDrawGroup || invalSplits;
+        uint32_t invalReasonBits = 0u;
+        if (globalInvalidate) {
+            invalReasonBits |= 0x01u;
+            if (invalDrawGroup) {
+                invalReasonBits |= 0x02u;
+            }
+            if (invalSplits) {
+                invalReasonBits |= 0x04u;
+            }
+            if (invalOther) {
+                invalReasonBits |= 0x08u;
+            }
+        }
 
         if (globalInvalidate) {
-            slot->cascadeValid[0] = false;
-            slot->cascadeValid[1] = false;
-            slot->cascadeValid[2] = false;
-            slot->cascadeValid[3] = false;
+            const bool hardInvalidate = invalOther || invalSplits;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                slot->cascadeValid[i] = false;
+                if (hardInvalidate) {
+                    slot->hasValidAtlas[i] = false;
+                    slot->deferCount[i] = 0u;
+                }
+            }
             slot->depthTarget = pCsmDepthTarget;
             slot->depthTex = pCsmDepthTex;
             slot->atlasW = csm->atlasWidth;
@@ -2245,44 +2288,88 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
             if (slot->cascadeValid[c] &&
                 isLiveFrustumInsideCached(&liveCam[c], &slot->cachedCam[c])) {
                 hitMask |= (1u << c);
+                slot->deferCount[c] = 0u;
             } else {
                 slot->cascadeValid[c] = false;
                 dirtyMask |= (1u << c);
             }
         }
 
-        // Staggered max-1-build-per-frame invariant over cached far cascades (2 & 3): avoids
-        // passId=0x3d collision and prevents multi-cascade frame-time spikes on transitions.
+        // Staggered max-1-build-per-frame invariant over cached far cascades (2 & 3):
+        // prioritize any cascade deferred on the previous frame so deferral never exceeds 1 frame;
+        // otherwise prioritize closer cascade c2 when both c2 and c3 exit simultaneously.
         int buildCascade = -1;
         if (dirtyMask != 0u) {
-            for (uint32_t step = 0; step < 2u; ++step) {
-                const uint32_t cand = 2u + ((slot->rrBuildIdx + step) & 1u);
-                if ((dirtyMask & (1u << cand)) != 0u) {
-                    buildCascade = static_cast<int>(cand);
-                    slot->rrBuildIdx = (cand & 1u) ^ 1u;
+            for (uint32_t c = 2u; c < 4u; ++c) {
+                if ((dirtyMask & (1u << c)) != 0u && slot->deferCount[c] > 0u) {
+                    buildCascade = static_cast<int>(c);
+                    slot->rrBuildIdx = (c & 1u) ^ 1u;
                     break;
+                }
+            }
+            if (buildCascade < 0) {
+                if ((dirtyMask & 0x0Cu) == 0x0Cu) {
+                    buildCascade = 2;
+                    slot->rrBuildIdx = 1u;
+                } else {
+                    for (uint32_t step = 0; step < 2u; ++step) {
+                        const uint32_t cand = 2u + ((slot->rrBuildIdx + step) & 1u);
+                        if ((dirtyMask & (1u << cand)) != 0u) {
+                            buildCascade = static_cast<int>(cand);
+                            slot->rrBuildIdx = (cand & 1u) ^ 1u;
+                            break;
+                        }
+                    }
                 }
             }
         }
 
-        const uint32_t dynMask     = (hitMask | (buildCascade >= 2 ? (1u << static_cast<uint32_t>(buildCascade)) : 0u)) & 0x0Cu;
-        const uint32_t clearMask   = ((~hitMask) & 0x0Fu) | 0x03u;
-        const uint32_t packedMasks = clearMask | (dynMask << 4);
+        // Phase 4B: When BOTH c2 and c3 miss on a soft transition (pan/walk/drawGroup toggle) and
+        // the non-build cascade still has a populated static quadrant within 10 m of the camera,
+        // defer its static rebuild by strictly 1 frame (keeping dynamic Chr/Obj overlay live every
+        // frame using the matched cachedCam matrix) instead of running kCsmFilterFull on the same
+        // frame as buildCascade (eliminates ~149 double-cascade spikes per 30 s, 0 extra VRAM).
+        const bool deferEnabled = csmDeferFallbackEnabled();
+        uint32_t deferredHitMask = 0u;
+        if (deferEnabled && (dirtyMask & 0x0Cu) == 0x0Cu && buildCascade >= 2) {
+            const uint32_t other = (buildCascade == 2) ? 3u : 2u;
+            if (slot->hasValidAtlas[other] && slot->deferCount[other] == 0u) {
+                const float ddx = liveCam[other].camToWorld[3][0] - slot->cachedCam[other].camToWorld[3][0];
+                const float ddy = liveCam[other].camToWorld[3][1] - slot->cachedCam[other].camToWorld[3][1];
+                const float ddz = liveCam[other].camToWorld[3][2] - slot->cachedCam[other].camToWorld[3][2];
+                const float camDistSq = ddx * ddx + ddy * ddy + ddz * ddz;
+                if (std::isfinite(camDistSq) && camDistSq < 100.0f) {
+                    deferredHitMask |= (1u << other);
+                    slot->deferCount[other] = 1u;
+                }
+            }
+        }
+
+        const uint32_t keepStaticMask = hitMask | deferredHitMask;
+        const uint32_t dynMask        = (keepStaticMask | (buildCascade >= 2 ? (1u << static_cast<uint32_t>(buildCascade)) : 0u)) & 0x0Cu;
+        const uint32_t clearMask      = ((~keepStaticMask) & 0x0Fu) | 0x03u;
+        const uint32_t packedMasks    = clearMask | (dynMask << 4);
+
+        const uint64_t staticBuiltBefore = bb_gx_peek_csm_static_built_total();
+        uint32_t buildsThisFrame = 0u;
+        uint32_t fallbacksThisFrame = 0u;
 
         for (uint32_t c = 0; c < 4; ++c) {
             if (c < 2u) {
                 runCsmPass(c + 1u, c, &liveCam[c], gx_csm::kCsmFilterFull,
                            (c == 0u) ? pCsmDepthTarget : nullptr,
                            (c == 0u) ? packedMasks : 0u, false);
-            } else if ((hitMask & (1u << c)) != 0u) {
+            } else if ((keepStaticMask & (1u << c)) != 0u) {
                 // Static quadrant `c` stays untouched in-place inside live_csm_atlas (ZERO copy!);
                 // dynamic Chr/Obj casters render into the 2048x2048 CsmDynamicAtlas.
                 runCsmPass(c + 1u, c, &slot->cachedCam[c], gx_csm::kCsmFilterDynamicOnly,
                            nullptr, 0u, true);
-                ++g_csm_static_telemetry.hits[c];
+                if ((hitMask & (1u << c)) != 0u) {
+                    ++g_csm_static_telemetry.hits[c];
+                }
             } else if (static_cast<int>(c) == buildCascade) {
                 slot->cachedCam[c] = liveCam[c];
-                padCascadeCameraForStaticCache(&slot->cachedCam[c], sq);
+                padCascadeCameraForStaticCache(&slot->cachedCam[c], sq, c);
                 // Pass A (synchronous BVH traversal in sub_2295500): render immutable MapPieces
                 // directly into cleared quadrant `c` of live_csm_atlas (ZERO snapshot copy!).
                 runCsmPass(c + 1u, c, &slot->cachedCam[c], gx_csm::kCsmFilterStaticOnly,
@@ -2292,13 +2379,32 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
                 runCsmPass(0x3du, c, &slot->cachedCam[c], gx_csm::kCsmFilterDynamicOverlay,
                            nullptr, 0u, true);
                 slot->cascadeValid[c] = true;
+                slot->hasValidAtlas[c] = true;
+                slot->deferCount[c] = 0u;
                 ++g_csm_static_telemetry.builds;
+                ++buildsThisFrame;
             } else {
                 runCsmPass(c + 1u, c, &liveCam[c], gx_csm::kCsmFilterFull,
                            nullptr, 0u, false);
+                slot->hasValidAtlas[c] = false;
+                slot->deferCount[c] = 0u;
                 ++g_csm_static_telemetry.fullFallbacks;
+                ++fallbacksThisFrame;
             }
         }
+
+        const uint64_t staticBuiltAfter = bb_gx_peek_csm_static_built_total();
+        const uint32_t staticNodesBuilt =
+            (staticBuiltAfter >= staticBuiltBefore)
+                ? static_cast<uint32_t>(staticBuiltAfter - staticBuiltBefore)
+                : 0u;
+        const uint32_t packedEvents =
+            (buildsThisFrame & 0x0Fu) |
+            ((fallbacksThisFrame & 0x0Fu) << 4) |
+            ((invalReasonBits & 0x0Fu) << 8) |
+            ((dirtyMask & 0x0Fu) << 12) |
+            ((hitMask & 0x0Fu) << 16);
+        gx_direct_vk::NoteCsmFrame(packedEvents, staticNodesBuilt);
 
         ++g_csm_static_telemetry.frames;
         if (g_csm_static_telemetry.frames >= 900ULL) {

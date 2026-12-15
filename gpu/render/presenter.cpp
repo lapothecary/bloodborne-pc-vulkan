@@ -985,6 +985,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     }
     const u64 enter_ns = BbFrameRate::NowMonotonicNs();
     static PresentPacing::Pacer pacer{};
+    static PresentPacing::MailboxCliffDetector cliff_detector{};
+    static bool prev_cliff_watch = false;
     static u64 pres_seen_epoch = 0;
     static u64 prev_rec_end_ns = 0;
     static u64 prev_pres_end_ns = 0;
@@ -1107,6 +1109,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         if (epoch != pres_seen_epoch) {
             pres_seen_epoch = epoch;
             pacer.Reset();
+            cliff_detector.Reset();
+            BbFrameRate::ClearPhaseNudge();
         }
         queued_before = BbVideoOut::QueuedPresentCount();
         const u64 sim_start_ns = (fg_slot_period_ns == 0ull) ? frame->sim_start_ns : 0ull;
@@ -1119,7 +1123,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         const auto vb_anchor = vblank_watch.Snapshot(allow_vb_lock);
         const u64 show_ns = pacer.ComputeTarget(
             sim_start_ns, ready_ns, pacing.mode, pacing.period_ns, queued_before,
-            vb_anchor.active ? &vb_anchor : nullptr);
+            vb_anchor.active ? &vb_anchor : nullptr, pacing.cap_at_refresh);
         if (show_ns > ready_ns) {
             cushion_before_ns = show_ns - ready_ns;
             BbFrameRate::SleepUntilMonotonicNs(show_ns, 1);
@@ -1226,7 +1230,17 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     u64 pres_t1 = fl_t1;
     u64 pres_ns = 0;
     u64 timing_pid = 0;
-    const bool req_timing = !blank && BbFrameTrace::ShouldRequestPresentTiming();
+    const bool want_cliff_watch =
+        !blank && vblank_lock_enabled && pres_paced && pacing.cap_at_refresh && !is_fifo &&
+        fg_slot_period_ns == 0ull && swapchain.HasPresentTiming();
+    if (prev_cliff_watch && !want_cliff_watch) {
+        cliff_detector.Reset();
+        pacer.ClearPhaseNudge();
+        BbFrameRate::ClearPhaseNudge();
+    }
+    prev_cliff_watch = want_cliff_watch;
+    const bool req_timing =
+        !blank && (BbFrameTrace::ShouldRequestPresentTiming() || want_cliff_watch);
     {
         pres_t0 = BbFrameRate::NowMonotonicNs();
         std::unique_lock<std::mutex> lock;
@@ -1249,6 +1263,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             prev_flush_ns = flush_ns;
             prev_pres_call_ns = pres_ns;
             prev_pres_end_ns = pres_t1;
+            cliff_detector.Reset();
+            pacer.ClearPhaseNudge();
+            BbFrameRate::ClearPhaseNudge();
             if (!lock.owns_lock()) {
                 lock = std::unique_lock<std::mutex>{Scheduler::submit_mutex};
             }
@@ -1267,26 +1284,70 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     BbOverlay::NotePresent(pres_t1);
 
     if (!blank) {
-        if (BbFrameTrace::ShouldDrainPresentTiming() && swapchain.HasPresentTiming()) {
+        const u64 trace_dt_ns =
+            (prev_pres_end_ns != 0 && pres_t1 > prev_pres_end_ns)
+                ? (pres_t1 - prev_pres_end_ns)
+                : 0ull;
+        if (want_cliff_watch && timing_pid != 0) {
+            cliff_detector.NotePresented(timing_pid, trace_dt_ns);
+        }
+        const bool drain_trace = BbFrameTrace::ShouldDrainPresentTiming();
+        if ((drain_trace || want_cliff_watch) && swapchain.HasPresentTiming()) {
             std::array<PresentTimingSample, 32> pt_samples{};
             const u32 n_pt = swapchain.DrainPresentTimings(pt_samples);
             if (n_pt > 0) {
-                BbFrameTrace::OnPresentTimingsDrained(std::span{pt_samples.data(), n_pt});
+                if (drain_trace) {
+                    BbFrameTrace::OnPresentTimingsDrained(std::span{pt_samples.data(), n_pt});
+                }
+                if (want_cliff_watch) {
+                    for (u32 i = 0; i < n_pt; ++i) {
+                        const auto& s = pt_samples[i];
+                        const u64 disp_ns = s.first_pixel_out_ns != 0 ? s.first_pixel_out_ns
+                                                                      : s.first_pixel_vis_ns;
+                        const auto reason =
+                            cliff_detector.ConsumeTimingSample(s.present_id, disp_ns, active_period_ns);
+                        if (reason != PresentPacing::MailboxCliffDetector::Reason::None) {
+                            const u64 step_ns =
+                                active_period_ns /
+                                PresentPacing::MailboxCliffDetector::kNudgeStepDivisor;
+                            const u32 n_frames = PresentPacing::MailboxCliffDetector::kNudgeFrames;
+                            if (step_ns > 0ull) {
+                                pacer.TriggerPhaseNudge(n_frames, step_ns);
+                                BbFrameRate::RequestPhaseNudgeNs(step_ns * u64(n_frames), step_ns);
+                                std::printf(
+                                    "[PresentPacing] Mailbox VBlank cliff (%s, pid=%llu): "
+                                    "nudging phase +%.2f ms over %u frames\n",
+                                    reason == PresentPacing::MailboxCliffDetector::Reason::MailboxDrop
+                                        ? "drop"
+                                        : "2x-scanout",
+                                    static_cast<unsigned long long>(s.present_id),
+                                    double(step_ns * u64(n_frames)) / 1e6, n_frames);
+                            }
+                        }
+                    }
+                }
             }
         }
         static u64 prev_trace_draws = 0;
-        const u64 cur_trace_draws = BbStats::draws.load(std::memory_order_relaxed);
-        const u32 trace_draws =
-            u32(cur_trace_draws >= prev_trace_draws ? (cur_trace_draws - prev_trace_draws) : 0ull);
-        prev_trace_draws = cur_trace_draws;
+        static u64 prev_trace_csm_b = 0, prev_trace_csm_f = 0, prev_trace_csm_i = 0;
+        static u64 prev_trace_csm_dg = 0, prev_trace_csm_sp = 0, prev_trace_csm_n = 0;
+        auto sample_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u32 {
+            const u64 cur = atom.load(std::memory_order_relaxed);
+            const u32 d = u32(cur >= prev ? (cur - prev) : 0ull);
+            prev = cur;
+            return d;
+        };
+        const u32 trace_draws = sample_delta(BbStats::draws, prev_trace_draws);
+        const u32 trace_csm_b = sample_delta(BbStats::csm_static_builds, prev_trace_csm_b);
+        const u32 trace_csm_f = sample_delta(BbStats::csm_full_fallbacks, prev_trace_csm_f);
+        const u32 trace_csm_i = sample_delta(BbStats::csm_global_invals, prev_trace_csm_i);
+        const u32 trace_csm_dg = sample_delta(BbStats::csm_inval_drawgroup, prev_trace_csm_dg);
+        const u32 trace_csm_sp = sample_delta(BbStats::csm_inval_splits, prev_trace_csm_sp);
+        const u32 trace_csm_n = sample_delta(BbStats::csm_static_nodes_built, prev_trace_csm_n);
 
         const u64 trace_wait_q_ns =
             (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
                 ? (enter_ns - prev_pres_end_ns)
-                : 0ull;
-        const u64 trace_dt_ns =
-            (prev_pres_end_ns != 0 && pres_t1 > prev_pres_end_ns)
-                ? (pres_t1 - prev_pres_end_ns)
                 : 0ull;
         BbFrameTrace::FrameRecord tr{};
         tr.present_ts_ns = pres_t1;
@@ -1295,6 +1356,12 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         tr.frame_number = u32(BbStats::frame_number.load(std::memory_order_relaxed));
         tr.draws = trace_draws;
         tr.queued_presents = queued_before;
+        tr.csm_builds = trace_csm_b;
+        tr.csm_fallbacks = trace_csm_f;
+        tr.csm_invals = trace_csm_i;
+        tr.csm_inval_dg = trace_csm_dg;
+        tr.csm_inval_splits = trace_csm_sp;
+        tr.csm_static_nodes = trace_csm_n;
         tr.pres_dt_ms = float(double(trace_dt_ns) / 1e6);
         tr.pres_api_ms = float(double(pres_ns) / 1e6);
         tr.wait_q_ms = float(double(trace_wait_q_ns) / 1e6);
@@ -1342,11 +1409,25 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
 
     if (pres_paced) {
         static u64 prev_pres_draws = 0;
+        static u64 prev_pres_csm_b = 0, prev_pres_csm_f = 0, prev_pres_csm_i = 0;
+        static u64 prev_pres_csm_dg = 0, prev_pres_csm_sp = 0, prev_pres_csm_n = 0;
         static double pres_draws_ema = 0.0;
         static double pres_dt_ema_ns = 0.0;
         const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
         const u64 delta_draws = cur_draws >= prev_pres_draws ? (cur_draws - prev_pres_draws) : 0ull;
         prev_pres_draws = cur_draws;
+        auto pres_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u64 {
+            const u64 cur = atom.load(std::memory_order_relaxed);
+            const u64 d = (cur >= prev) ? (cur - prev) : 0ull;
+            prev = cur;
+            return d;
+        };
+        const u64 d_csm_b = pres_delta(BbStats::csm_static_builds, prev_pres_csm_b);
+        const u64 d_csm_f = pres_delta(BbStats::csm_full_fallbacks, prev_pres_csm_f);
+        const u64 d_csm_i = pres_delta(BbStats::csm_global_invals, prev_pres_csm_i);
+        const u64 d_csm_dg = pres_delta(BbStats::csm_inval_drawgroup, prev_pres_csm_dg);
+        const u64 d_csm_sp = pres_delta(BbStats::csm_inval_splits, prev_pres_csm_sp);
+        const u64 d_csm_n = pres_delta(BbStats::csm_static_nodes_built, prev_pres_csm_n);
         pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
 
         const u64 anchor_now_ns = post_blit_pace ? pres_t1 : rec_t1;
@@ -1376,11 +1457,22 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                 const u64 sb_dt_ns = BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed);
                 const u64 log_flush_ns = post_blit_pace ? flush_ns : prev_flush_ns;
                 const u64 log_pres_ns = post_blit_pace ? pres_ns : prev_pres_call_ns;
+                char csm_buf[96]{};
+                if (d_csm_b || d_csm_f || d_csm_i) {
+                    std::snprintf(csm_buf, sizeof(csm_buf),
+                                  " csm[B%llu F%llu I%llu(dg=%llu,sp=%llu) n=%llu]",
+                                  static_cast<unsigned long long>(d_csm_b),
+                                  static_cast<unsigned long long>(d_csm_f),
+                                  static_cast<unsigned long long>(d_csm_i),
+                                  static_cast<unsigned long long>(d_csm_dg),
+                                  static_cast<unsigned long long>(d_csm_sp),
+                                  static_cast<unsigned long long>(d_csm_n));
+                }
                 BbStats::LogHitch(
                     "[BB-HITCH][PRESENT] frame=%u dt=%.2f ms (%s=%.2f %s=%.2f "
                     "wait_q=%.2f | w_sub=%.2f w_ren=%.2f pace=%.2f [over=+%.2f] acq=%.2f "
                     "rec=%.2f | q=%u cush=%.2f | pipe[main=%.2f gnm=%.2f sb=%.2f] "
-                    "nvml=%lldms[%.2fms])\n",
+                    "nvml=%lldms[%.2fms]%s)\n",
                     BbStats::frame_number.load(std::memory_order_relaxed), double(dt_ns) / 1e6,
                     post_blit_pace ? "flush" : "prev_flush", double(log_flush_ns) / 1e6,
                     post_blit_pace ? "pres" : "prev_pres", double(log_pres_ns) / 1e6,
@@ -1388,7 +1480,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                     double(pace_ns) / 1e6, double(pace_over_ns) / 1e6, double(acq_ns) / 1e6,
                     double(rec_ns) / 1e6, queued_before, double(cushion_before_ns) / 1e6,
                     double(main_dt_ns) / 1e6, double(gnm_dt_ns) / 1e6, double(sb_dt_ns) / 1e6,
-                    nvml_age_ms, double(nvml_dur_ns) / 1e6);
+                    nvml_age_ms, double(nvml_dur_ns) / 1e6, csm_buf);
             }
             if (dt_ns < 200'000'000ull) {
                 const double clamped_dt =

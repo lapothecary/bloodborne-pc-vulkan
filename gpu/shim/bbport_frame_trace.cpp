@@ -264,6 +264,16 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
     const SeriesStats st_qend = ComputeStats(qend_vals, false);
     const SeriesStats st_q2d = ComputeStats(q2d_vals, false);
     const SeriesStats st_gpu = ComputeStats(gpubusy_vals, false);
+    u64 tot_csm_builds = 0, tot_csm_fallbacks = 0, tot_csm_invals = 0;
+    u64 tot_csm_inval_dg = 0, tot_csm_inval_splits = 0, tot_csm_nodes = 0;
+    for (const auto& f : frames) {
+        tot_csm_builds += f.rec.csm_builds;
+        tot_csm_fallbacks += f.rec.csm_fallbacks;
+        tot_csm_invals += f.rec.csm_invals;
+        tot_csm_inval_dg += f.rec.csm_inval_dg;
+        tot_csm_inval_splits += f.rec.csm_inval_splits;
+        tot_csm_nodes += f.rec.csm_static_nodes;
+    }
 
     std::FILE* fp = std::fopen(full_path.string().c_str(), "wb");
     if (!fp) {
@@ -311,7 +321,17 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
     write_stats("MsUntilDisplayed", st_ud, true);
     write_stats("MsUntilQueueEnd", st_qend, true);
     write_stats("MsQueueEndToDisplay", st_q2d, true);
-    write_stats("GpuBusy", st_gpu, false);
+    write_stats("GpuBusy", st_gpu, true);
+    std::fprintf(
+        fp,
+        "    \"CsmTelemetry\": {\"builds\": %llu, \"fallbacks\": %llu, \"invals\": %llu, "
+        "\"inval_drawgroup\": %llu, \"inval_splits\": %llu, \"static_nodes\": %llu}\n",
+        static_cast<unsigned long long>(tot_csm_builds),
+        static_cast<unsigned long long>(tot_csm_fallbacks),
+        static_cast<unsigned long long>(tot_csm_invals),
+        static_cast<unsigned long long>(tot_csm_inval_dg),
+        static_cast<unsigned long long>(tot_csm_inval_splits),
+        static_cast<unsigned long long>(tot_csm_nodes));
     std::fprintf(fp, "  },\n");
 
     std::fprintf(fp, "  \"CaptureData\": {\n");
@@ -357,7 +377,13 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
     write_farr("GnmMs", [&](std::size_t i) { return double(frames[i].rec.gnm_ms); }, "%.3f", true);
     write_farr("StageBMs", [&](std::size_t i) { return double(frames[i].rec.sb_ms); }, "%.3f", true);
     write_uarr("QueuedPresents", [&](std::size_t i) { return frames[i].rec.queued_presents; }, true);
-    write_uarr("Draws", [&](std::size_t i) { return frames[i].rec.draws; }, false);
+    write_uarr("Draws", [&](std::size_t i) { return frames[i].rec.draws; }, true);
+    write_uarr("CsmBuilds", [&](std::size_t i) { return frames[i].rec.csm_builds; }, true);
+    write_uarr("CsmFallbacks", [&](std::size_t i) { return frames[i].rec.csm_fallbacks; }, true);
+    write_uarr("CsmInvals", [&](std::size_t i) { return frames[i].rec.csm_invals; }, true);
+    write_uarr("CsmInvalDrawGroup", [&](std::size_t i) { return frames[i].rec.csm_inval_dg; }, true);
+    write_uarr("CsmInvalSplits", [&](std::size_t i) { return frames[i].rec.csm_inval_splits; }, true);
+    write_uarr("CsmStaticNodes", [&](std::size_t i) { return frames[i].rec.csm_static_nodes; }, false);
     std::fprintf(fp, "  }\n}\n");
     std::fclose(fp);
 

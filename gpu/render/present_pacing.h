@@ -37,6 +37,11 @@ enum class Mode : std::uint8_t {
 struct Selection {
     Mode mode = Mode::Off;
     std::uint64_t period_ns = 0;
+    /// True on non-FIFO swapchains (Mailbox/Immediate) when the active FPS cap matches the display
+    /// refresh rate within +/-2% (e.g. 170@170 Hz, 144@144 Hz, 120@120 Hz). Keeps zero-backlog
+    /// recovery strictly >= period_ns so post-spike catch-up and lead decay never crawl above
+    /// refresh rate into multi-frame Mailbox VBlank drop chatter.
+    bool cap_at_refresh = false;
 };
 
 /// Optional hardware VBlank phase anchor (populated on Windows non-VRR FIFO via
@@ -121,8 +126,18 @@ inline constexpr Selection SelectMode(bool is_fifo, std::uint64_t target_period_
         return {Mode::Off, 0ull};
     }
     if (!is_fifo) {
-        return (target_period_ns > 0ull) ? Selection{Mode::FullCap, target_period_ns}
-                                         : Selection{Mode::Off, 0ull};
+        if (target_period_ns == 0ull) {
+            return {Mode::Off, 0ull, false};
+        }
+        const std::uint64_t vblank_ns =
+            (display_hz > 0) ? (1'000'000'000ull / static_cast<std::uint64_t>(display_hz)) : 0ull;
+        const std::uint64_t diff_ns =
+            (vblank_ns > 0ull)
+                ? (target_period_ns > vblank_ns ? target_period_ns - vblank_ns
+                                                : vblank_ns - target_period_ns)
+                : ~0ull;
+        const bool at_refresh = (vblank_ns > 0ull) && (diff_ns <= (vblank_ns / 50ull));
+        return {Mode::FullCap, target_period_ns, at_refresh};
     }
     // FIFO / FIFO_RELAXED:
     const std::uint64_t vblank_ns =
@@ -159,15 +174,38 @@ public:
         has_last_shown_ = false;
         vblank_slot_ns_ = 0;
         has_vblank_slot_ = false;
+        nudge_frames_left_ = 0;
+        nudge_step_ns_ = 0;
         last_mode_ = Mode::Off;
         last_period_ns_ = 0;
+    }
+
+    /// Arms a smooth multi-frame phase shift (+`step_ns` per frame for `frames` frames) used on
+    /// `cap_at_refresh` Mailbox/Immediate swapchains to step off a hardware VBlank cliff into the
+    /// center of the safe scanout window without creating a frame-time spike.
+    void TriggerPhaseNudge(std::uint32_t frames, std::uint64_t step_ns) noexcept {
+        if (frames == 0u || step_ns == 0ull) {
+            return;
+        }
+        nudge_frames_left_ = frames;
+        nudge_step_ns_ = step_ns;
+    }
+
+    void ClearPhaseNudge() noexcept {
+        nudge_frames_left_ = 0;
+        nudge_step_ns_ = 0;
+    }
+
+    std::uint32_t PhaseNudgeFramesLeft() const noexcept {
+        return nudge_frames_left_;
     }
 
     /// Computes the earliest monotonic timestamp (ns) at which the ready frame should proceed to
     /// swapchain present. Always returns >= `ready_ns`.
     std::uint64_t ComputeTarget(std::uint64_t sim_start_ns, std::uint64_t ready_ns, Mode mode,
                                 std::uint64_t period_ns, std::uint32_t queued_before,
-                                const VblankAnchor* vblank = nullptr) noexcept {
+                                const VblankAnchor* vblank = nullptr,
+                                bool cap_at_refresh = false) noexcept {
         if (mode == Mode::Off || period_ns == 0ull) {
             return ready_ns;
         }
@@ -330,14 +368,29 @@ public:
             }
         }
 
+        std::uint64_t nudge_ns = 0ull;
+        if (cap_at_refresh && queued_before == 0u && nudge_frames_left_ > 0u && nudge_step_ns_ > 0ull) {
+            nudge_ns = std::min<std::uint64_t>(nudge_step_ns_, period_ns / 6ull);
+            --nudge_frames_left_;
+            if (nudge_frames_left_ == 0u) {
+                nudge_step_ns_ = 0ull;
+            }
+        } else if (!cap_at_refresh || queued_before >= 2u) {
+            nudge_frames_left_ = 0u;
+            nudge_step_ns_ = 0ull;
+        }
+
         std::uint64_t spaced_ns = ready_ns;
         if (has_last_shown_) {
-            // When there is no queued present backlog (queued_before == 0), recover post-spike
-            // phase drift gently (-0.78%: 5.836 ms @ 170 Hz, 11.024 ms @ 90 Hz, 16.536 ms @ 60 Hz)
-            // instead of -3.125% (5.698 ms = 175.5 FPS on 170 Hz!), which overtook VBlank and
-            // caused Mailbox frame drops verified via VK_EXT_present_timing. Keep faster drain
-            // strictly when a real present-queue backlog exists (queued_before >= 1).
-            std::uint64_t min_step_ns = period_ns - (period_ns / 128ull);
+            // When there is no queued present backlog (queued_before == 0):
+            // - If cap_at_refresh (Mailbox/Immediate capped at display Hz, e.g. 170@170 Hz), never
+            //   pace faster than exact period_ns: even -0.78% (5.836 ms = 171.35 FPS) or p98 lead
+            //   decay crawls across the VBlank boundary for 60+ frames and triggers multi-frame
+            //   Mailbox drop chatter (verified via VK_EXT_present_timing #1023..#1084).
+            // - Otherwise (cap strictly below display Hz), recover gently at -0.78% (period/128).
+            // Keep faster drain strictly when a real present-queue backlog exists (queued_before >= 1).
+            std::uint64_t min_step_ns =
+                cap_at_refresh ? (period_ns + nudge_ns) : (period_ns - (period_ns / 128ull));
             if (queued_before >= 2u) {
                 min_step_ns = period_ns - (period_ns / 8ull);
             } else if (queued_before == 1u) {
@@ -355,14 +408,24 @@ public:
             desired_ns = spaced_ns;
         }
 
-        const std::uint64_t max_hold_ns = (queued_before >= 2u) ? (budget_ns / 2ull) : budget_ns;
+        // On cap_at_refresh with zero backlog, allow holding up to exact period_ns + nudge_ns
+        // (still strictly bounded by last_shown_ns_ + period_ns + nudge_ns below) so fast GPU
+        // frames (wgpu = 0.05..0.35 ms) do not clip at period_ns - headroom_ns and drift early
+        // into the VBlank cliff.
+        const std::uint64_t hold_base_ns =
+            (cap_at_refresh && queued_before == 0u) ? period_ns : budget_ns;
+        const std::uint64_t max_hold_ns =
+            (queued_before >= 2u)
+                ? (budget_ns / 2ull)
+                : std::min<std::uint64_t>(hold_base_ns + nudge_ns, kMaxSingleHoldNs);
         desired_ns = std::min(desired_ns, ready_ns + max_hold_ns);
-        // The pacer itself must never stretch a present interval past one period: when the
-        // frame-start lookup lands one pipeline stage late (present_id resolved to the next sim
-        // frame) or the game thread hitched, `sim_start + lead` overshoots and used to hold the
-        // frame a full extra budget (`pace = period - headroom`, dt = 2x period).
+        // The pacer itself must never stretch a present interval past one period (plus any active
+        // VBlank-cliff phase nudge step): when the frame-start lookup lands one pipeline stage late
+        // (present_id resolved to the next sim frame) or the game thread hitched, `sim_start + lead`
+        // overshoots and used to hold the frame a full extra budget (`pace = period - headroom`).
         if (has_last_shown_) {
-            desired_ns = std::min(desired_ns, std::max(ready_ns, last_shown_ns_ + period_ns));
+            desired_ns =
+                std::min(desired_ns, std::max(ready_ns, last_shown_ns_ + period_ns + nudge_ns));
         }
         desired_ns = std::max(ready_ns, desired_ns);
         return desired_ns;
@@ -389,8 +452,169 @@ private:
     bool has_last_shown_ = false;
     std::uint64_t vblank_slot_ns_ = 0;
     bool has_vblank_slot_ = false;
+    std::uint32_t nudge_frames_left_ = 0;
+    std::uint64_t nudge_step_ns_ = 0;
     Mode last_mode_ = Mode::Off;
     std::uint64_t last_period_ns_ = 0;
+};
+
+/// Pure, zero-Vulkan detector for Mailbox/Immediate `cap_at_refresh` VBlank-cliff crossings using
+/// hardware scanout timestamps (`VK_EXT_present_timing`).
+///
+/// When a random CPU/GPU spike shifts `vkQueuePresentKHR`'s absolute phase onto the monitor's
+/// VBlank edge (e.g. 170.000 Hz cap on a 170.010 Hz panel), crystal drift is only ~0.34 us/frame,
+/// so presents can straddle the cliff for hundreds of frames (repeated Mailbox frame drops and
+/// 2x display intervals). Detecting either:
+///   - a dropped Mailbox frame (`display_ns == 0` or skipped `present_id`) while recent presents
+///     were steady (`0.85..1.20x period`), OR
+///   - a double-refresh scanout (`dc > 1.50x period`) while BOTH `pid` and `pid - 1` had steady
+///     presents (`<= 1.20x period`, filtering out real CPU/GPU spikes),
+/// triggers a single smooth +0.50*period phase shift (6 frames x +period/12) into the center of
+/// the safe VBlank window, with strict `present_id` + frame cooldown to make oscillation impossible.
+class MailboxCliffDetector {
+public:
+    static constexpr std::uint32_t kNudgeFrames = 6u;
+    static constexpr std::uint64_t kNudgeStepDivisor = 12ull; // 6 * (period / 12) = +0.50 * period
+    static constexpr std::uint64_t kPostNudgeMarginPids = 8ull;
+    static constexpr std::uint32_t kMinCooldownFrames = 30u;
+
+    enum class Reason : std::uint8_t {
+        None = 0,
+        MailboxDrop = 1,
+        SteadyDoubleRefresh = 2,
+    };
+
+    void Reset() noexcept {
+        for (auto& e : ring_) {
+            e = Entry{};
+        }
+        ring_next_ = 0;
+        last_submitted_pid_ = 0;
+        last_disp_pid_ = 0;
+        last_disp_ns_ = 0;
+        cooldown_until_pid_ = 0;
+        cooldown_frames_left_ = 0;
+    }
+
+    void NotePresented(std::uint64_t present_id, std::uint64_t pres_dt_ns) noexcept {
+        if (present_id == 0ull) {
+            return;
+        }
+        if (last_submitted_pid_ != 0ull && present_id <= last_submitted_pid_) {
+            // Swapchain recreated (present_id restarted from 1).
+            Reset();
+        }
+        last_submitted_pid_ = present_id;
+        if (cooldown_frames_left_ > 0u) {
+            --cooldown_frames_left_;
+        }
+        ring_[ring_next_] = Entry{present_id, pres_dt_ns};
+        ring_next_ = (ring_next_ + 1u) % kRingSize;
+    }
+
+    Reason ConsumeTimingSample(std::uint64_t present_id, std::uint64_t display_ns,
+                               std::uint64_t period_ns) noexcept {
+        if (present_id == 0ull || period_ns == 0ull) {
+            return Reason::None;
+        }
+        const bool in_cooldown =
+            (cooldown_frames_left_ > 0u) || (present_id <= cooldown_until_pid_);
+
+        auto is_steady = [&](std::uint64_t pid) noexcept -> bool {
+            const std::uint64_t dt = LookupDt(pid);
+            if (dt == 0ull) {
+                return false;
+            }
+            const std::uint64_t lo = (period_ns * 85ull) / 100ull;
+            const std::uint64_t hi = (period_ns * 120ull) / 100ull;
+            return dt >= lo && dt <= hi;
+        };
+
+        auto arm_cooldown = [&]() noexcept {
+            const std::uint64_t base_pid = std::max(last_submitted_pid_, present_id);
+            cooldown_until_pid_ = base_pid + kNudgeFrames + kPostNudgeMarginPids;
+            cooldown_frames_left_ = kMinCooldownFrames;
+        };
+
+        // Case 1a: Driver returned a timing record with no scanout timestamp (Mailbox overwrite).
+        if (display_ns == 0ull) {
+            if (!in_cooldown && is_steady(present_id) && is_steady(present_id - 1ull)) {
+                arm_cooldown();
+                return Reason::MailboxDrop;
+            }
+            return Reason::None;
+        }
+
+        // Displayed frame with a valid hardware scanout timestamp.
+        Reason triggered = Reason::None;
+        if (last_disp_pid_ != 0ull && present_id > last_disp_pid_) {
+            // Case 1b: One or more tracked presents between last_disp_pid_ and present_id were
+            // dropped/omitted by Mailbox while pacing was steady.
+            if (!in_cooldown && present_id > last_disp_pid_ + 1ull &&
+                present_id - last_disp_pid_ <= 4ull) {
+                bool all_steady = is_steady(last_disp_pid_) && is_steady(present_id);
+                for (std::uint64_t mid = last_disp_pid_ + 1ull; all_steady && mid < present_id;
+                     ++mid) {
+                    if (!is_steady(mid)) {
+                        all_steady = false;
+                    }
+                }
+                if (all_steady) {
+                    triggered = Reason::MailboxDrop;
+                }
+            }
+
+            // Case 2: Consecutive displayed frames spanned >= 1.5x refresh while both presents
+            // (current and previous) were steady on-time frames (excludes real CPU/GPU spikes).
+            if (triggered == Reason::None && !in_cooldown && present_id == last_disp_pid_ + 1ull &&
+                display_ns > last_disp_ns_) {
+                const std::uint64_t dc_ns = display_ns - last_disp_ns_;
+                const std::uint64_t dbl_lo = (period_ns * 150ull) / 100ull;
+                const std::uint64_t dbl_hi = period_ns * 4ull;
+                if (dc_ns >= dbl_lo && dc_ns <= dbl_hi && is_steady(present_id) &&
+                    is_steady(present_id - 1ull)) {
+                    triggered = Reason::SteadyDoubleRefresh;
+                }
+            }
+        }
+
+        if (present_id >= last_disp_pid_) {
+            last_disp_pid_ = present_id;
+            last_disp_ns_ = display_ns;
+        }
+        if (triggered != Reason::None) {
+            arm_cooldown();
+        }
+        return triggered;
+    }
+
+private:
+    struct Entry {
+        std::uint64_t pid = 0;
+        std::uint64_t pres_dt_ns = 0;
+    };
+
+    static constexpr std::size_t kRingSize = 16;
+
+    std::uint64_t LookupDt(std::uint64_t pid) const noexcept {
+        if (pid == 0ull) {
+            return 0ull;
+        }
+        for (const auto& e : ring_) {
+            if (e.pid == pid) {
+                return e.pres_dt_ns;
+            }
+        }
+        return 0ull;
+    }
+
+    std::array<Entry, kRingSize> ring_{};
+    std::size_t ring_next_ = 0;
+    std::uint64_t last_submitted_pid_ = 0;
+    std::uint64_t last_disp_pid_ = 0;
+    std::uint64_t last_disp_ns_ = 0;
+    std::uint64_t cooldown_until_pid_ = 0;
+    std::uint32_t cooldown_frames_left_ = 0;
 };
 
 } // namespace Vulkan::PresentPacing

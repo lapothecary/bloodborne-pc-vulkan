@@ -111,6 +111,36 @@ def summarize(trace: dict, top_n: int = 10) -> None:
     # Top worst frames with full stage diagnosis for bb_trace
     raw_bp = cd.get("MsBetweenPresents", [])
     if trace["kind"] == "bb_trace" and len(raw_bp) > 2:
+        csm_b = cd.get("CsmBuilds", [])
+        csm_f = cd.get("CsmFallbacks", [])
+        csm_i = cd.get("CsmInvals", [])
+        csm_dg = cd.get("CsmInvalDrawGroup", [])
+        csm_sp = cd.get("CsmInvalSplits", [])
+        csm_n = cd.get("CsmStaticNodes", [])
+        has_csm = bool(csm_b or csm_f or csm_i)
+        if has_csm:
+            tot_b = sum(int(x) for x in csm_b)
+            tot_f = sum(int(x) for x in csm_f)
+            tot_i = sum(int(x) for x in csm_i)
+            tot_dg = sum(int(x) for x in csm_dg)
+            tot_sp = sum(int(x) for x in csm_sp)
+            tot_n = sum(int(x) for x in csm_n)
+            p50_bp = pct(bp, 50) if bp else 5.88
+            spike_idxs = [i for i in range(1, len(raw_bp)) if raw_bp[i] > max(p50_bp * 1.25, p50_bp + 1.5)]
+            def csm_near(idx: int) -> bool:
+                for k in range(max(0, idx - 2), min(len(raw_bp), idx + 1)):
+                    if ((k < len(csm_b) and csm_b[k] > 0) or
+                        (k < len(csm_f) and csm_f[k] > 0) or
+                        (k < len(csm_i) and csm_i[k] > 0)):
+                        return True
+                return False
+            attr = sum(1 for idx in spike_idxs if csm_near(idx))
+            print(
+                f"  CSM Static Telemetry     : builds={tot_b} fallbacks={tot_f} invals={tot_i} "
+                f"(drawGroup={tot_dg}, splits={tot_sp}) static_nodes={tot_n} | "
+                f"spikes(>1.25x): {attr}/{len(spike_idxs)} had CSM build/fallback in [i-2..i]"
+            )
+
         ranked = sorted(range(1, len(raw_bp)), key=lambda i: raw_bp[i], reverse=True)[:top_n]
         print(f"  Top {len(ranked)} worst MsBetweenPresents frames (stage breakdown):")
         for i in ranked:
@@ -119,6 +149,22 @@ def summarize(trace: dict, top_n: int = 10) -> None:
                 return float(arr[i]) if i < len(arr) else 0.0
             fnum = int(cd.get("FrameNumber", [0] * (i + 1))[i])
             ts = g("TimeInSeconds")
+            csm_tag = ""
+            if has_csm:
+                # Report frame i and immediate prior frame [i-1] (pipelined main->present offset)
+                bi, fi, ii = int(g("CsmBuilds")), int(g("CsmFallbacks")), int(g("CsmInvals"))
+                dgi, spi, ni = int(g("CsmInvalDrawGroup")), int(g("CsmInvalSplits")), int(g("CsmStaticNodes"))
+                if (bi or fi or ii) == 0 and i > 0:
+                    prev_b = int(csm_b[i - 1]) if i - 1 < len(csm_b) else 0
+                    prev_f = int(csm_f[i - 1]) if i - 1 < len(csm_f) else 0
+                    prev_i = int(csm_i[i - 1]) if i - 1 < len(csm_i) else 0
+                    if prev_b or prev_f or prev_i:
+                        prev_dg = int(csm_dg[i - 1]) if i - 1 < len(csm_dg) else 0
+                        prev_sp = int(csm_sp[i - 1]) if i - 1 < len(csm_sp) else 0
+                        prev_n = int(csm_n[i - 1]) if i - 1 < len(csm_n) else 0
+                        csm_tag = f" csm[-1]=B{prev_b}/F{prev_f}/I{prev_i}(dg={prev_dg},sp={prev_sp},n={prev_n})"
+                if not csm_tag and (bi or fi or ii):
+                    csm_tag = f" csm=B{bi}/F{fi}/I{ii}(dg={dgi},sp={spi},n={ni})"
             print(
                 f"    #{i:4d} f={fnum:6d} t={ts:5.2f}s | bp={g('MsBetweenPresents'):6.2f} dc={g('MsBetweenDisplayChange'):5.2f} "
                 f"ud={g('MsUntilDisplayed'):5.2f} qend={g('MsUntilQueueEnd'):4.2f} | "
@@ -126,7 +172,7 @@ def summarize(trace: dict, top_n: int = 10) -> None:
                 f"w_sub={g('WaitSubMs'):4.2f} fl={g('FlushMs'):4.2f} w_gpu={g('WaitGpuMs'):5.2f} "
                 f"pace={g('PaceMs'):5.2f}(+{g('PaceOverMs'):.2f}) pres={g('MsInPresentAPI'):4.2f} | "
                 f"main={g('MainMs'):5.2f} gnm={g('GnmMs'):5.2f} sb={g('StageBMs'):5.2f} "
-                f"gpu={g('GpuBusy'):4.2f} q={int(g('QueuedPresents'))} dr={int(g('Draws'))}"
+                f"gpu={g('GpuBusy'):4.2f} q={int(g('QueuedPresents'))} dr={int(g('Draws'))}{csm_tag}"
             )
 
 

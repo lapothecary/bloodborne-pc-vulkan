@@ -84,6 +84,8 @@ GX_HOST_IMPORT int bb_direct_vk_shadow_quality() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_csm_cadence_allowed() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_csm_static_cache_allowed() noexcept;
 GX_HOST_IMPORT void bb_direct_vk_log_csm_static_stats(const uint64_t* stats12) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_note_csm_frame(uint32_t packed_events,
+                                                uint32_t static_nodes_built) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_motion_blur_scales(float* out_time_scale,
                                                         float* out_obj_vel_scale,
                                                         float* out_max_len_scale,
@@ -554,6 +556,12 @@ inline bool CsmStaticCacheAllowed() noexcept {
 inline void LogCsmStaticStats(const uint64_t stats12[12]) noexcept {
     if (bb_direct_vk_log_csm_static_stats && stats12) {
         bb_direct_vk_log_csm_static_stats(stats12);
+    }
+}
+
+inline void NoteCsmFrame(uint32_t packed_events, uint32_t static_nodes_built) noexcept {
+    if (bb_direct_vk_note_csm_frame) {
+        bb_direct_vk_note_csm_frame(packed_events, static_nodes_built);
     }
 }
 

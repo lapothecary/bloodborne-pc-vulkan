@@ -189,6 +189,8 @@ std::atomic<bool> live_limit_set{false};
 std::atomic<int> background_limit{30};
 std::atomic<bool> window_focused{true};
 std::atomic<u64> pacer_epoch{1};
+std::atomic<u64> pacer_phase_nudge_rem_ns{0};
+std::atomic<u64> pacer_phase_nudge_step_ns{0};
 
 int ComputeEffectiveRate() noexcept {
     const int fg_raw = live_limit.load(std::memory_order_relaxed);
@@ -206,6 +208,7 @@ int ComputeEffectiveRate() noexcept {
 
 void SyncLiveShortest() noexcept {
     pacer_epoch.fetch_add(1, std::memory_order_relaxed);
+    pacer_phase_nudge_rem_ns.store(0ull, std::memory_order_release);
     if (!unlocked.load(std::memory_order_relaxed) || !live) {
         return;
     }
@@ -380,6 +383,8 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
     static u64 prev_hitch_imgs = 0, prev_hitch_img_bytes = 0, prev_hitch_buf_bytes = 0;
     static u64 prev_hitch_rdbk = 0, prev_hitch_faults = 0, prev_hitch_gpu_wait_ns = 0;
     static u64 prev_hitch_gnm_wait_ns = 0, prev_hitch_acq_ns = 0, prev_hitch_pres_ns = 0;
+    static u64 prev_hitch_csm_b = 0, prev_hitch_csm_f = 0, prev_hitch_csm_i = 0;
+    static u64 prev_hitch_csm_dg = 0, prev_hitch_csm_sp = 0, prev_hitch_csm_n = 0;
     static std::array<u64, BbSections::MainXRay::MaxGroups> prev_hitch_mx_t0{};
     const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
     const u64 frame_draws = (cur_draws >= prev_pacer_draws) ? (cur_draws - prev_pacer_draws) : 0ull;
@@ -407,6 +412,12 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         const u64 cur_gnm_w = BbStats::gnm_frame_wait_ns.load(std::memory_order_relaxed);
         const u64 cur_acq_w = BbStats::swapchain_acquire_wait_ns.load(std::memory_order_relaxed);
         const u64 cur_pres_w = BbStats::swapchain_present_wait_ns.load(std::memory_order_relaxed);
+        const u64 cur_csm_b = BbStats::csm_static_builds.load(std::memory_order_relaxed);
+        const u64 cur_csm_f = BbStats::csm_full_fallbacks.load(std::memory_order_relaxed);
+        const u64 cur_csm_i = BbStats::csm_global_invals.load(std::memory_order_relaxed);
+        const u64 cur_csm_dg = BbStats::csm_inval_drawgroup.load(std::memory_order_relaxed);
+        const u64 cur_csm_sp = BbStats::csm_inval_splits.load(std::memory_order_relaxed);
+        const u64 cur_csm_n = BbStats::csm_static_nodes_built.load(std::memory_order_relaxed);
 
         const float cap_s = live ? live->shortest : 0.0f;
         const u64 raw_cap_period_ns =
@@ -515,11 +526,28 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                         }
                     }
                 }
+                const u64 d_csm_b = (cur_csm_b >= prev_hitch_csm_b) ? (cur_csm_b - prev_hitch_csm_b) : 0ull;
+                const u64 d_csm_f = (cur_csm_f >= prev_hitch_csm_f) ? (cur_csm_f - prev_hitch_csm_f) : 0ull;
+                const u64 d_csm_i = (cur_csm_i >= prev_hitch_csm_i) ? (cur_csm_i - prev_hitch_csm_i) : 0ull;
+                const u64 d_csm_dg = (cur_csm_dg >= prev_hitch_csm_dg) ? (cur_csm_dg - prev_hitch_csm_dg) : 0ull;
+                const u64 d_csm_sp = (cur_csm_sp >= prev_hitch_csm_sp) ? (cur_csm_sp - prev_hitch_csm_sp) : 0ull;
+                const u64 d_csm_n = (cur_csm_n >= prev_hitch_csm_n) ? (cur_csm_n - prev_hitch_csm_n) : 0ull;
+                char csm_buf[96]{};
+                if (d_csm_b || d_csm_f || d_csm_i) {
+                    std::snprintf(csm_buf, sizeof(csm_buf),
+                                  " csm=B%llu/F%llu/I%llu(dg=%llu,sp=%llu,n=%llu)",
+                                  static_cast<unsigned long long>(d_csm_b),
+                                  static_cast<unsigned long long>(d_csm_f),
+                                  static_cast<unsigned long long>(d_csm_i),
+                                  static_cast<unsigned long long>(d_csm_dg),
+                                  static_cast<unsigned long long>(d_csm_sp),
+                                  static_cast<unsigned long long>(d_csm_n));
+                }
                 BbStats::LogHitch(
                     "[BB-HITCH][FRAME] frame=%u wall=%.2f ms (main_cpu=%.2f ms, main_wait=%.2f ms, "
                     "gnm_wait=%.2f ms | spv=%.2f ms [%llu], pso=%.2f ms [%llu], pso_bg=%llu | "
                     "tex=%llu [%.2f MiB], buf=%.2f MiB, rdbk=%llu, faults=%llu, gpu_wait=%.2f ms, "
-                    "acq=%.2f ms, pres=%.2f ms | draws=%llu%s)\n",
+                    "acq=%.2f ms, pres=%.2f ms | draws=%llu%s%s)\n",
                     BbStats::frame_number.load(std::memory_order_relaxed), double(wall_ns) / 1e6,
                     double(cpu_ns) / 1e6, double(wait_ns) / 1e6,
                     double(cur_gnm_w - prev_hitch_gnm_wait_ns) / 1e6,
@@ -540,7 +568,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                     double(cur_gpu_w - prev_hitch_gpu_wait_ns) / 1e6,
                     double(cur_acq_w - prev_hitch_acq_ns) / 1e6,
                     double(cur_pres_w - prev_hitch_pres_ns) / 1e6,
-                    static_cast<unsigned long long>(frame_draws), top_buf);
+                    static_cast<unsigned long long>(frame_draws), csm_buf, top_buf);
             }
             if (wall_ns < 200'000'000ull) {
                 hitch_ema_wall_ns = (hitch_ema_wall_ns == 0.0)
@@ -565,6 +593,12 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         prev_hitch_gnm_wait_ns = cur_gnm_w;
         prev_hitch_acq_ns = cur_acq_w;
         prev_hitch_pres_ns = cur_pres_w;
+        prev_hitch_csm_b = cur_csm_b;
+        prev_hitch_csm_f = cur_csm_f;
+        prev_hitch_csm_i = cur_csm_i;
+        prev_hitch_csm_dg = cur_csm_dg;
+        prev_hitch_csm_sp = cur_csm_sp;
+        prev_hitch_csm_n = cur_csm_n;
     }
 
     const bool bg_throttled = IsBackgroundThrottled();
@@ -602,13 +636,32 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         pacer_last_period_ns = period_ns;
         pacer_next_deadline_ns = pace_now_ns;
         pacer_miss_streak = 0;
+        pacer_phase_nudge_rem_ns.store(0ull, std::memory_order_release);
     } else {
         if (epoch != pacer_seen_epoch || period_ns != pacer_last_period_ns) {
             pacer_seen_epoch = epoch;
             pacer_last_period_ns = period_ns;
             pacer_next_deadline_ns = pacer_prev_exit_ns + period_ns;
+            pacer_phase_nudge_rem_ns.store(0ull, std::memory_order_release);
         } else {
             pacer_next_deadline_ns += period_ns;
+            if (!loading_burst && !bg_throttled) {
+                u64 rem = pacer_phase_nudge_rem_ns.load(std::memory_order_acquire);
+                if (rem > 0ull) {
+                    const u64 step_cfg = pacer_phase_nudge_step_ns.load(std::memory_order_relaxed);
+                    const u64 cap_step = std::min<u64>(
+                        step_cfg > 0ull ? step_cfg : (period_ns / 12ull), period_ns / 6ull);
+                    while (rem > 0ull) {
+                        const u64 take = std::min<u64>(rem, cap_step);
+                        if (pacer_phase_nudge_rem_ns.compare_exchange_weak(
+                                rem, rem - take, std::memory_order_acq_rel,
+                                std::memory_order_relaxed)) {
+                            pacer_next_deadline_ns += take;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         // Allow only subtle sub-ms phase-locked catch-up debt (<= 0.5 ms or 1/8 period) so tiny
         // timer jitter recovers smoothly without creating 2.2 ms rubberband micro-frames after a
@@ -3910,6 +3963,18 @@ std::uint64_t TargetPeriodNs() noexcept {
 
 std::uint64_t PacerEpoch() noexcept {
     return pacer_epoch.load(std::memory_order_relaxed);
+}
+
+void RequestPhaseNudgeNs(std::uint64_t total_ns, std::uint64_t step_ns) noexcept {
+    if (total_ns == 0ull || step_ns == 0ull) {
+        return;
+    }
+    pacer_phase_nudge_step_ns.store(step_ns, std::memory_order_relaxed);
+    pacer_phase_nudge_rem_ns.store(total_ns, std::memory_order_release);
+}
+
+void ClearPhaseNudge() noexcept {
+    pacer_phase_nudge_rem_ns.store(0ull, std::memory_order_release);
 }
 
 bool PresentPacingEnabled() noexcept {

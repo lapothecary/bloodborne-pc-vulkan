@@ -308,6 +308,13 @@ inline std::atomic<std::uint64_t> present_pace_sleep_ns{0};
 inline std::atomic<std::uint64_t> swapchain_acquire_wait_ns{0};
 inline std::atomic<std::uint64_t> swapchain_present_wait_ns{0};
 inline std::atomic<std::uint64_t> last_nvml_poll_ns{0};
+/// Per-frame monotonic far-CSM static shadow cache telemetry (Phase 4A spike attribution).
+inline std::atomic<std::uint64_t> csm_static_builds{0};
+inline std::atomic<std::uint64_t> csm_full_fallbacks{0};
+inline std::atomic<std::uint64_t> csm_global_invals{0};
+inline std::atomic<std::uint64_t> csm_inval_drawgroup{0};
+inline std::atomic<std::uint64_t> csm_inval_splits{0};
+inline std::atomic<std::uint64_t> csm_static_nodes_built{0};
 inline std::atomic<std::uint64_t> last_nvml_poll_dur_ns{0};
 inline std::atomic<std::uint64_t> last_main_frame_dt_ns{0};
 inline std::atomic<std::uint64_t> last_gnm_flip_dt_ns{0};

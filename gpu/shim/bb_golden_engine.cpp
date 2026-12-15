@@ -370,6 +370,31 @@ void GX_SYSV_ABI bb_direct_vk_log_csm_static_stats(const std::uint64_t* stats12)
     std::fflush(stderr);
 }
 
+void GX_SYSV_ABI bb_direct_vk_note_csm_frame(std::uint32_t packed_events,
+                                             std::uint32_t static_nodes_built) noexcept {
+    const std::uint32_t builds = packed_events & 0x0Fu;
+    const std::uint32_t fallbacks = (packed_events >> 4) & 0x0Fu;
+    const std::uint32_t inval_bits = (packed_events >> 8) & 0x0Fu;
+    if (builds > 0u) {
+        BbStats::csm_static_builds.fetch_add(builds, std::memory_order_relaxed);
+    }
+    if (fallbacks > 0u) {
+        BbStats::csm_full_fallbacks.fetch_add(fallbacks, std::memory_order_relaxed);
+    }
+    if ((inval_bits & 0x01u) != 0u) {
+        BbStats::csm_global_invals.fetch_add(1ull, std::memory_order_relaxed);
+        if ((inval_bits & 0x02u) != 0u) {
+            BbStats::csm_inval_drawgroup.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        if ((inval_bits & 0x04u) != 0u) {
+            BbStats::csm_inval_splits.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
+    if (static_nodes_built > 0u) {
+        BbStats::csm_static_nodes_built.fetch_add(static_nodes_built, std::memory_order_relaxed);
+    }
+}
+
 std::uint32_t GX_SYSV_ABI bb_direct_vk_motion_blur_scales(float* out_time_scale,
                                                           float* out_obj_vel_scale,
                                                           float* out_max_len_scale,

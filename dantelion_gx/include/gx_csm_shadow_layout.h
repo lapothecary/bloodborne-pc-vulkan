@@ -292,6 +292,8 @@ __attribute__((visibility("hidden"))) void bb_gx_end_csm_scene_filter() noexcept
 __attribute__((visibility("hidden"))) bool bb_gx_consume_csm_static_hash_mismatch(uint32_t cascadeIdx) noexcept;
 // Accumulates & fetches telemetry counters for [CSM-Static] periodic logging.
 __attribute__((visibility("hidden"))) void bb_gx_read_csm_static_filter_stats(uint64_t* outStaticSkipped, uint64_t* outDynKept, uint64_t* outStaticBuilt) noexcept;
+// Non-destructive monotonic counter of static MapPiece nodes built in CSM StaticOnly passes.
+__attribute__((visibility("hidden"))) uint64_t bb_gx_peek_csm_static_built_total() noexcept;
 // Advances per-frame monotonic counter & resets rigid-Obj transform motion tracker on area/light change.
 __attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noexcept;
 __attribute__((visibility("hidden"))) void bb_gx_reset_csm_static_tracker() noexcept;

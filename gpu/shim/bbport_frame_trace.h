@@ -53,6 +53,12 @@ struct FrameRecord {
     u32 frame_number = 0;
     u32 draws = 0;
     u32 queued_presents = 0;
+    u32 csm_builds = 0;
+    u32 csm_fallbacks = 0;
+    u32 csm_invals = 0;
+    u32 csm_inval_dg = 0;
+    u32 csm_inval_splits = 0;
+    u32 csm_static_nodes = 0;
     float pres_dt_ms = 0.0f;     ///< MsBetweenPresents
     float pres_api_ms = 0.0f;    ///< MsInPresentAPI (submit_mutex + vkQueuePresentKHR)
     float wait_q_ms = 0.0f;
