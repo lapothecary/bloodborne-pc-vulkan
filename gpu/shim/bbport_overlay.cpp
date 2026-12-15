@@ -7594,6 +7594,45 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         aero_skip_pct,
                         ccd_skip_pct);
                 }
+                const BbClothExp::HavokBaselineTelemetrySnapshot havok =
+                    BbClothExp::Xpbd_ConsumeHavokBaselineSnapshot();
+                if (havok.sampled_steps > 0 && log_df > 0) {
+                    std::uint64_t h_tot = 0;
+                    for (int b = 0; b < 6; ++b) {
+                        h_tot += havok.stretch_hist[b];
+                    }
+                    const char* h_p99 = "<=2%";
+                    double h_over15 = 0.0;
+                    if (h_tot > 0) {
+                        static constexpr const char* kHBuckets[6] = {
+                            "<=2%", "<=5%", "<=15%", "<=50%", "<=100%", ">100%"};
+                        const std::uint64_t target = (h_tot * 99u + 99u) / 100u;
+                        std::uint64_t acc = 0;
+                        for (int b = 0; b < 6; ++b) {
+                            acc += havok.stretch_hist[b];
+                            if (acc >= target) {
+                                h_p99 = kHBuckets[b];
+                                break;
+                            }
+                        }
+                        h_over15 = 100.0 *
+                                   double(havok.stretch_hist[3] + havok.stretch_hist[4] +
+                                          havok.stretch_hist[5]) /
+                                   double(h_tot);
+                    }
+                    AppendLogFmt(
+                        log_out,
+                        "ClothHavok/f: sampled=%llu | free_str: p99%s >15%%=%.2f%% "
+                        "max=%.1f%%(%c,%s,p=%u,L=%.0fmm)\n",
+                        static_cast<unsigned long long>(havok.sampled_steps),
+                        h_p99,
+                        h_over15,
+                        havok.free_max_stretch_pct,
+                        havok.worst_stretch_is_tether ? 'T' : 'D',
+                        havok.worst_stretch_has_pin ? "PF" : "FF",
+                        havok.worst_stretch_npart,
+                        havok.worst_stretch_rest_mm);
+                }
             }
             {
                 const std::uint32_t cnt = log_frame_ms_cnt;

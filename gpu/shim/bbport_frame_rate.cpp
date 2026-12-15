@@ -2920,6 +2920,9 @@ int PS4_SYSV_ABI WrappedClothSimulate(u8* op, u8* ctx, float dt) noexcept {
             }
             ret = orig_sim(op, ctx, step_dt);
         }
+        if (!reset && (fseq & 15u) == 0u) {
+            BbClothExp::Xpbd_SampleHavokBaselineStretch(op, sim, cur);
+        }
 
         std::memcpy(st->raw_curr.data(), cur, std::size_t(n) * 16u);
         std::memcpy(st->raw_prev.data(), prev, std::size_t(n) * 16u);

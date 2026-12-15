@@ -2485,5 +2485,315 @@ int main() {
         assert(std::fabs(alpha_c2630 - alpha_c2632) < 1e-9);
     }
 
+    // 24. Mode 1.2 full 2D curved cloak mesh system test (`6x6 = 36` particles, `50` triangles,
+    //     structural weave + LRA tethers + thin-plate aerodynamics + moving hip sphere collider
+    //     + `LocalRange` skin floor + inelastic clamp) across 30 / 60 / 170 FPS sprint & stop:
+    {
+        struct MeshRunRes {
+            double sprint_trail_z = 0.0;
+            double settled_hem_y = 0.0;
+            double settled_max_v = 0.0;
+            double peak_stretch_pct = 0.0;
+            double settled_stretch_pct = 0.0;
+            double post4g_pen_mm = 0.0;
+        };
+        auto run_2d_cloak_mesh = [](double fps) -> MeshRunRes {
+            constexpr int kRows = 6;
+            constexpr int kCols = 6;
+            constexpr int kN = kRows * kCols;
+            constexpr double kDx = 0.07;
+            constexpr double kDy = 0.10;
+            constexpr double kInvM = 25.0; // ~40 g/vtx
+            constexpr double kPs4Sdt = (1.0 / 30.0) / 2.0;
+
+            struct Edge {
+                int a, b;
+                double rest, alpha;
+                bool uni_max;
+            };
+            std::vector<Edge> weave;
+            std::vector<Edge> tethers;
+            std::vector<std::array<int, 3>> tris;
+
+            auto idx = [](int r, int c) { return r * kCols + c; };
+            double rest_x[kN][3]{};
+            for (int r = 0; r < kRows; ++r) {
+                for (int c = 0; c < kCols; ++c) {
+                    const int id = idx(r, c);
+                    const double u = (double(c) - 2.5) * kDx;
+                    rest_x[id][0] = u;
+                    rest_x[id][1] = -double(r) * kDy;
+                    rest_x[id][2] = 0.05 + 0.04 * (1.0 - (u * u) / 0.08);
+                }
+            }
+            auto add_weave = [&](int a, int b) {
+                const double wa = (a < kCols) ? 0.0 : kInvM;
+                const double wb = (b < kCols) ? 0.0 : kInvM;
+                if (wa + wb <= 0.0) return;
+                const double d = std::hypot(
+                    rest_x[b][0] - rest_x[a][0],
+                    std::hypot(rest_x[b][1] - rest_x[a][1], rest_x[b][2] - rest_x[a][2]));
+                const double alpha = BbClothExp::ComputeXpbdMeshCalibratedCompliance(
+                    1.0, wa + wb, kPs4Sdt, 0.24 / 2.0, 1.0);
+                weave.push_back({a, b, d, alpha, false});
+            };
+            for (int r = 0; r < kRows; ++r) {
+                for (int c = 0; c < kCols; ++c) {
+                    if (c + 1 < kCols) add_weave(idx(r, c), idx(r, c + 1));
+                    if (r + 1 < kRows) add_weave(idx(r, c), idx(r + 1, c));
+                    if (r + 1 < kRows && c + 1 < kCols) {
+                        add_weave(idx(r, c), idx(r + 1, c + 1));
+                        tris.push_back({idx(r, c), idx(r + 1, c), idx(r + 1, c + 1)});
+                        tris.push_back({idx(r, c), idx(r + 1, c + 1), idx(r, c + 1)});
+                    }
+                    if (r > 0) {
+                        const int anc = idx(0, c);
+                        const int p = idx(r, c);
+                        const double d = std::hypot(
+                            rest_x[p][0] - rest_x[anc][0],
+                            std::hypot(rest_x[p][1] - rest_x[anc][1],
+                                       rest_x[p][2] - rest_x[anc][2]));
+                        const double alpha_t = BbClothExp::ComputeXpbdMeshCalibratedCompliance(
+                            1.0, kInvM, kPs4Sdt, 0.002, 1.0);
+                        tethers.push_back({anc, p, d * 1.01, alpha_t, true});
+                    }
+                }
+            }
+            double vtx_area[kN]{};
+            for (const auto& t : tris) {
+                const double e1x = rest_x[t[1]][0] - rest_x[t[0]][0];
+                const double e1y = rest_x[t[1]][1] - rest_x[t[0]][1];
+                const double e1z = rest_x[t[1]][2] - rest_x[t[0]][2];
+                const double e2x = rest_x[t[2]][0] - rest_x[t[0]][0];
+                const double e2y = rest_x[t[2]][1] - rest_x[t[0]][1];
+                const double e2z = rest_x[t[2]][2] - rest_x[t[0]][2];
+                const double cx = e1y * e2z - e1z * e2y;
+                const double cy = e1z * e2x - e1x * e2z;
+                const double cz = e1x * e2y - e1y * e2x;
+                const double a3 = 0.5 * std::sqrt(cx * cx + cy * cy + cz * cz) / 3.0;
+                vtx_area[t[0]] += a3;
+                vtx_area[t[1]] += a3;
+                vtx_area[t[2]] += a3;
+            }
+
+            double x[kN][3]{};
+            double v[kN][3]{};
+            for (int i = 0; i < kN; ++i) {
+                x[i][0] = rest_x[i][0];
+                x[i][1] = rest_x[i][1];
+                x[i][2] = rest_x[i][2];
+            }
+
+            const double dt = 1.0 / fps;
+            const int sub = BbClothExp::SelectXpbdSubstepsWithHysteresis(dt, 0);
+            const double sdt = dt / double(sub);
+            const double inv_sdt2 = 1.0 / (sdt * sdt);
+            const double vdamp = BbClothExp::ComputeXpbdVelocityDampFactor(0.90f, 1.0, sdt);
+
+            double body_z = 0.0;
+            const int total_frames = static_cast<int>(std::llround(1.6 * fps));
+            const int sprint_frames = static_cast<int>(std::llround(0.6 * fps));
+            MeshRunRes res{};
+
+            for (int f = 0; f < total_frames; ++f) {
+                const double t_now = double(f) * dt;
+                // Realistic 0.10 s acceleration ramp to 4.5 m/s sprint, then sudden stop at 0.60 s:
+                const double vz_body = (f < sprint_frames)
+                                           ? (-4.5 * std::min(1.0, t_now / 0.10))
+                                           : 0.0;
+                const double body_z_prev = body_z;
+                body_z += vz_body * dt;
+
+                for (int s = 0; s < sub; ++s) {
+                    const double frac = double(s + 1) / double(sub);
+                    const double bz = body_z_prev + (body_z - body_z_prev) * frac;
+
+                    // 4c. Thin-plate triangle aerodynamics across all 50 triangles:
+                    double aero_dv[kN][3]{};
+                    for (const auto& t : tris) {
+                        const double rv[3] = {
+                            -(v[t[0]][0] + v[t[1]][0] + v[t[2]][0]) / 3.0,
+                            -(v[t[0]][1] + v[t[1]][1] + v[t[2]][1]) / 3.0,
+                            -(v[t[0]][2] + v[t[1]][2] + v[t[2]][2]) / 3.0,
+                        };
+                        const double e1x = x[t[1]][0] - x[t[0]][0];
+                        const double e1y = x[t[1]][1] - x[t[0]][1];
+                        const double e1z = x[t[1]][2] - x[t[0]][2];
+                        const double e2x = x[t[2]][0] - x[t[0]][0];
+                        const double e2y = x[t[2]][1] - x[t[0]][1];
+                        const double e2z = x[t[2]][2] - x[t[0]][2];
+                        const double cx = e1y * e2z - e1z * e2y;
+                        const double cy = e1z * e2x - e1x * e2z;
+                        const double cz = e1x * e2y - e1y * e2x;
+                        const double cl = std::sqrt(cx * cx + cy * cy + cz * cz);
+                        if (!(cl > 1e-9)) continue;
+                        const double nrm[3] = {cx / cl, cy / cl, cz / cl};
+                        double acc[3]{};
+                        BbClothExp::ComputeXpbdThinPlateAeroAccelFp64(nrm, rv, 1.0, acc);
+                        const double a3 = (0.5 * cl) / 3.0;
+                        for (int k = 0; k < 3; ++k) {
+                            if (t[k] >= kCols) {
+                                aero_dv[t[k]][0] += acc[0] * sdt * a3;
+                                aero_dv[t[k]][1] += acc[1] * sdt * a3;
+                                aero_dv[t[k]][2] += acc[2] * sdt * a3;
+                            }
+                        }
+                    }
+                    for (int i = kCols; i < kN; ++i) {
+                        const double inv_a = 1.0 / std::max(vtx_area[i], 1e-4);
+                        v[i][0] += aero_dv[i][0] * inv_a;
+                        v[i][1] += aero_dv[i][1] * inv_a;
+                        v[i][2] += aero_dv[i][2] * inv_a;
+                    }
+
+                    // 4d. Save x_old, move top-row pins, predict free vertices:
+                    double x_old[kN][3]{};
+                    for (int i = 0; i < kN; ++i) {
+                        x_old[i][0] = x[i][0];
+                        x_old[i][1] = x[i][1];
+                        x_old[i][2] = x[i][2];
+                        if (i < kCols) {
+                            x[i][2] = rest_x[i][2] + bz;
+                        } else {
+                            v[i][0] *= vdamp;
+                            v[i][1] = v[i][1] * vdamp - 15.0 * sdt;
+                            v[i][2] *= vdamp;
+                            x[i][0] += v[i][0] * sdt;
+                            x[i][1] += v[i][1] * sdt;
+                            x[i][2] += v[i][2] * sdt;
+                        }
+                    }
+
+                    // 4e. Weave + LRA tether solve with inelastic clamp:
+                    for (const Edge& e : weave) {
+                        const double wa = (e.a < kCols) ? 0.0 : kInvM;
+                        const double wb = (e.b < kCols) ? 0.0 : kInvM;
+                        BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                            x[e.a], x[e.b], x_old[e.a], x_old[e.b], wa, wb, e.rest, e.alpha, 0.50,
+                            inv_sdt2, e.uni_max, false);
+                    }
+                    for (const Edge& e : tethers) {
+                        const double pre[3] = {x[e.b][0], x[e.b][1], x[e.b][2]};
+                        BbClothExp::SolveXpbdDistanceLinkSinglePassFp64(
+                            x[e.a], x[e.b], x_old[e.a], x_old[e.b], 0.0, kInvM, e.rest, e.alpha,
+                            0.50, inv_sdt2, true, false);
+                        const double cdx = x[e.b][0] - pre[0];
+                        const double cdy = x[e.b][1] - pre[1];
+                        const double cdz = x[e.b][2] - pre[2];
+                        const double cd = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+                        if (cd > 1e-12) {
+                            const double drv =
+                                std::max(0.0, ((x[e.a][2] - x_old[e.a][2]) * cdz) / cd);
+                            BbClothExp::ClampXpbdInelasticPushFp64(pre, x[e.b], x_old[e.b],
+                                                                   x_old[e.b], drv);
+                        }
+                    }
+
+                    // 4f. Moving hip sphere collider (`center = (0, -0.25, bz - 0.06)`, `r = 0.14`):
+                    const double sc[3] = {0.0, -0.25, bz - 0.06};
+                    constexpr double kSr = 0.14;
+                    for (int i = kCols; i < kN; ++i) {
+                        const double dx = x[i][0] - sc[0];
+                        const double dy = x[i][1] - sc[1];
+                        const double dz = x[i][2] - sc[2];
+                        const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (d < kSr && d > 1e-9) {
+                            const double pre[3] = {x[i][0], x[i][1], x[i][2]};
+                            const double push = kSr - d;
+                            const double nx = dx / d, ny = dy / d, nz = dz / d;
+                            x[i][0] += nx * push;
+                            x[i][1] += ny * push;
+                            x[i][2] += nz * push;
+                            const double drv = std::max(0.0, (vz_body * sdt) * nz);
+                            BbClothExp::ClampXpbdInelasticPushFp64(pre, x[i], x_old[i], x_old[i],
+                                                                   drv);
+                        }
+                    }
+
+                    // 4g. Hard `LocalRange` back-skin floor (`z >= bz + 0.02`):
+                    const double floor_z = bz + 0.02;
+                    for (int i = kCols; i < kN; ++i) {
+                        if (x[i][2] < floor_z) {
+                            const double pre[3] = {x[i][0], x[i][1], x[i][2]};
+                            x[i][2] = floor_z;
+                            const double drv = std::max(0.0, vz_body * sdt);
+                            BbClothExp::ClampXpbdInelasticPushFp64(pre, x[i], x_old[i], x_old[i],
+                                                                   drv);
+                        }
+                        res.post4g_pen_mm =
+                            std::max(res.post4g_pen_mm, (floor_z - x[i][2]) * 1000.0);
+                    }
+
+                    // 4i. Explicit velocity update + free-link stretch audit:
+                    for (int i = kCols; i < kN; ++i) {
+                        v[i][0] = (x[i][0] - x_old[i][0]) / sdt;
+                        v[i][1] = (x[i][1] - x_old[i][1]) / sdt;
+                        v[i][2] = (x[i][2] - x_old[i][2]) / sdt;
+                    }
+                    for (const Edge& e : weave) {
+                        const double d = std::hypot(
+                            x[e.b][0] - x[e.a][0],
+                            std::hypot(x[e.b][1] - x[e.a][1], x[e.b][2] - x[e.a][2]));
+                        res.peak_stretch_pct =
+                            std::max(res.peak_stretch_pct, (d / e.rest - 1.0) * 100.0);
+                    }
+                }
+                if (f == sprint_frames - 1) {
+                    double avg_z = 0.0;
+                    for (int c = 0; c < kCols; ++c) avg_z += x[idx(kRows - 1, c)][2] - body_z;
+                    res.sprint_trail_z = avg_z / double(kCols);
+                }
+            }
+            double avg_y = 0.0;
+            for (int c = 0; c < kCols; ++c) avg_y += x[idx(kRows - 1, c)][1];
+            res.settled_hem_y = avg_y / double(kCols);
+            for (int i = kCols; i < kN; ++i) {
+                res.settled_max_v = std::max(
+                    res.settled_max_v,
+                    std::sqrt(v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]));
+            }
+            for (const Edge& e : weave) {
+                const double d = std::hypot(
+                    x[e.b][0] - x[e.a][0],
+                    std::hypot(x[e.b][1] - x[e.a][1], x[e.b][2] - x[e.a][2]));
+                res.settled_stretch_pct =
+                    std::max(res.settled_stretch_pct, (d / e.rest - 1.0) * 100.0);
+            }
+            return res;
+        };
+
+        const MeshRunRes m30 = run_2d_cloak_mesh(30.0);
+        const MeshRunRes m60 = run_2d_cloak_mesh(60.0);
+        const MeshRunRes m170 = run_2d_cloak_mesh(170.0);
+        const double trail_spread_mm =
+            (std::max({m30.sprint_trail_z, m60.sprint_trail_z, m170.sprint_trail_z}) -
+             std::min({m30.sprint_trail_z, m60.sprint_trail_z, m170.sprint_trail_z})) *
+            1000.0;
+        const double hem_spread_mm =
+            (std::max({m30.settled_hem_y, m60.settled_hem_y, m170.settled_hem_y}) -
+             std::min({m30.settled_hem_y, m60.settled_hem_y, m170.settled_hem_y})) *
+            1000.0;
+        const double peak_str =
+            std::max({m30.peak_stretch_pct, m60.peak_stretch_pct, m170.peak_stretch_pct});
+        const double settled_str =
+            std::max({m30.settled_stretch_pct, m60.settled_stretch_pct, m170.settled_stretch_pct});
+        const double max_pen =
+            std::max({m30.post4g_pen_mm, m60.post4g_pen_mm, m170.post4g_pen_mm});
+        const double max_settle_v =
+            std::max({m30.settled_max_v, m60.settled_max_v, m170.settled_max_v});
+        std::printf("Camera motion: Mode 1.2 2D 36-vtx 50-tri cloak system test PASS "
+                    "(sprint trail=%.1f/%.1f/%.1fmm spread=%.2fmm; hem spread=%.3fmm; "
+                    "peak_str=%.2f%% settled_str=%.2f%%; post4g_pen=%.3fmm; settle_v=%.4fm/s)\n",
+                    m30.sprint_trail_z * 1000.0, m60.sprint_trail_z * 1000.0,
+                    m170.sprint_trail_z * 1000.0, trail_spread_mm, hem_spread_mm, peak_str,
+                    settled_str, max_pen, max_settle_v);
+        std::fflush(stdout);
+        assert(m170.sprint_trail_z > 0.14 && trail_spread_mm < 25.0);
+        assert(hem_spread_mm < 1.0);
+        assert(peak_str < 40.0 && settled_str < 2.0);
+        assert(max_pen <= 1e-6);
+        assert(max_settle_v < 0.10);
+    }
+
     vmaDestroyBuffer(instance.GetAllocator(),staging,allocation);
 }

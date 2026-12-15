@@ -95,6 +95,10 @@ struct XpbdTelemetryAccum {
     std::atomic<std::uint64_t> pre4g_pen_gt20_verts{0};
     std::atomic<std::uint64_t> post_res_pen_um{0};
     std::atomic<std::uint64_t> post_res_pen_gt20_verts{0};
+    // Apples-to-apples Mode 0 / Mode 1 Havok baseline stretch accumulators:
+    std::atomic<std::uint64_t> havok_sampled_steps{0};
+    std::atomic<std::uint64_t> havok_stretch_hist[6]{};
+    std::atomic<std::uint64_t> havok_max_stretch_packed{0};
 };
 
 XpbdTelemetryAccum g_xpbd_telemetry{};
@@ -1462,7 +1466,7 @@ void PrepareXpbdLocalRangesForFrame(XpbdInstanceState& st, u8* ctx, bool reinit)
 /// character-local FP64 targets interpolated synchronously to `frac_cur`:
 ///   - When `include_outer_envelope == true` (pre-XPBD): applies continuous-time relaxation on soft
 ///     outer `maxDist` / `maxNormalDist` AND hard `1.0` on hard cages (`stiffness >= 0.999`) and
-///     inner `minNormalDist`, with Galilean-invariant driver-velocity inelastic clamping.
+///     inner `minNormalDist`, with driver-velocity-aware inelastic clamping.
 ///   - When `include_outer_envelope == false` (post-collider anti-clip guard): enforces ONLY the
 ///     hard `minNormalDist` skin floor (and `stiffness >= 0.999` hard torso cages).
 void SolveXpbdLocalRangesFp64(XpbdInstanceState& st, double frac_cur, int xpbd_substeps,
@@ -2868,6 +2872,327 @@ XpbdTelemetrySnapshot Xpbd_ConsumeTelemetrySnapshot() noexcept {
         0.001;
     snap.post_res_pen_gt20_verts =
         g_xpbd_telemetry.post_res_pen_gt20_verts.exchange(0, std::memory_order_relaxed);
+    return snap;
+}
+
+void Xpbd_SampleHavokBaselineStretch(const u8* op, const u8* sim,
+                                     const float* cur_pos_f) noexcept {
+    if (!op || !sim || !cur_pos_f || g_cloth_image_base == 0u) {
+        return;
+    }
+    const u8* sim_data = *reinterpret_cast<const u8* const*>(sim + 0x10);
+    const std::int32_t n_part = *reinterpret_cast<const std::int32_t*>(sim + 0x20);
+    if (!sim_data || n_part <= 0 || n_part > 16384) {
+        return;
+    }
+
+    // Stack-allocated pin & hard-pin masks for all normal meshes (<= 4096 particles -> 0 heap alloc,
+    // 0 PT_TLS!). Identical `both-ends-hard` definition to `CompileXpbdTopologyLocked`.
+    constexpr std::int32_t kStackCap = 4096;
+    std::uint8_t stack_pin[kStackCap];
+    std::uint8_t stack_hard[kStackCap];
+    std::vector<std::uint8_t> heap_pin;
+    std::vector<std::uint8_t> heap_hard;
+    std::uint8_t* pin_mask = stack_pin;
+    std::uint8_t* hard_pin = stack_hard;
+    if (n_part > kStackCap) {
+        heap_pin.assign(static_cast<std::size_t>(n_part), 0u);
+        heap_hard.assign(static_cast<std::size_t>(n_part), 0u);
+        pin_mask = heap_pin.data();
+        hard_pin = heap_hard.data();
+    } else {
+        std::memset(stack_pin, 0, static_cast<std::size_t>(n_part));
+        std::memset(stack_hard, 0, static_cast<std::size_t>(n_part));
+    }
+
+    const u8* pdata = *reinterpret_cast<const u8* const*>(sim_data + 0x38);
+    if (pdata != nullptr) {
+        for (std::int32_t i = 0; i < n_part; ++i) {
+            const float inv_m = *reinterpret_cast<const float*>(pdata + (std::size_t(i) << 4) + 4u);
+            if (!(inv_m > 1e-8f)) {
+                pin_mask[i] = 1u;
+                hard_pin[i] = 1u;
+            }
+        }
+    }
+    const std::int32_t n_fixed = *reinterpret_cast<const std::int32_t*>(sim_data + 0x50);
+    const std::uint16_t* fixed_ids = *reinterpret_cast<const std::uint16_t* const*>(sim_data + 0x48);
+    if (fixed_ids != nullptr && n_fixed > 0) {
+        for (std::int32_t k = 0; k < n_fixed; ++k) {
+            const std::uint16_t pid = fixed_ids[k];
+            if (pid < n_part) {
+                pin_mask[pid] = 1u;
+                hard_pin[pid] = 1u;
+            }
+        }
+    }
+
+    const std::int32_t n_csets = *reinterpret_cast<const std::int32_t*>(sim_data + 0xc0);
+    u8* const* csets = *reinterpret_cast<u8* const* const*>(sim_data + 0xb8);
+    if (!csets || n_csets <= 0 || n_csets > 64) {
+        return;
+    }
+
+    std::uint8_t exec_active[64]{};
+    const std::int32_t n_execs = *reinterpret_cast<const std::int32_t*>(op + 0x30);
+    const std::int32_t* exec_arr = *reinterpret_cast<const std::int32_t* const*>(op + 0x28);
+    if (n_execs > 0 && exec_arr != nullptr) {
+        for (std::int32_t k = 0; k < n_execs; ++k) {
+            const std::int32_t eid = exec_arr[k];
+            if (eid >= 0 && eid < n_csets) {
+                exec_active[eid] = 1u;
+            }
+        }
+    } else {
+        std::memset(exec_active, 1, static_cast<std::size_t>(n_csets));
+    }
+
+    const std::uintptr_t vma_local_range = ResolveVma(0x06fb220ULL);
+    const std::uintptr_t vma_stretch = ResolveVma(0x071ac50ULL);
+    const std::uintptr_t vma_stretch_mx = ResolveVma(0x0720dc0ULL);
+    const std::uintptr_t vma_std = ResolveVma(0x07422b0ULL);
+    const std::uintptr_t vma_std_mx = ResolveVma(0x07420c0ULL);
+    const std::uintptr_t vma_bend_link = ResolveVma(0x07464d0ULL);
+    const std::uintptr_t vma_bend_link_mx = ResolveVma(0x072b2d0ULL);
+    const std::uintptr_t vma_comp_link = ResolveVma(0x07308c0ULL);
+
+    // Pass 1: mark `LocalRange` hard-pinned vertices (`stiffness >= 0.99 && max_dist < 5 mm`).
+    for (std::int32_t ci = 0; ci < n_csets; ++ci) {
+        if (exec_active[ci] == 0u || !csets[ci]) {
+            continue;
+        }
+        const u8* cset = csets[ci];
+        void* const* vtbl = *reinterpret_cast<void* const* const*>(cset);
+        if (!vtbl || reinterpret_cast<std::uintptr_t>(vtbl[0x50 / 8]) != vma_local_range) {
+            continue;
+        }
+        const float stiff = *reinterpret_cast<const float*>(cset + 0x34);
+        if (!(stiff >= 0.99f)) {
+            continue;
+        }
+        const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+        const u8* entries = *reinterpret_cast<const u8* const*>(cset + 0x20);
+        if (!entries || cnt <= 0) {
+            continue;
+        }
+        for (std::int32_t i = 0; i < cnt; ++i) {
+            const u8* e = entries + std::size_t(i) * 0x10u;
+            const std::uint16_t pid = *reinterpret_cast<const std::uint16_t*>(e + 0x00);
+            const float max_d = *reinterpret_cast<const float*>(e + 0x04);
+            if (pid < n_part && max_d < 0.005f) {
+                hard_pin[pid] = 1u;
+            }
+        }
+    }
+
+    // Pass 2: evaluate all tensile free-cloth links identically to `SampleXpbdFreeStretch`.
+    XpbdStretchSample sample{};
+    double max_ratio = 0.0;
+    auto eval_link = [&](std::uint16_t pa, std::uint16_t pb, float rest_f, bool is_tether) noexcept {
+        if (pa >= n_part || pb >= n_part || !(rest_f >= 0.010f && rest_f < 20.0f)) {
+            return;
+        }
+        if (is_tether ? (pin_mask[pb] != 0u) : (pin_mask[pa] != 0u && pin_mask[pb] != 0u)) {
+            return;
+        }
+        if (hard_pin[pa] != 0u && hard_pin[pb] != 0u) {
+            return;
+        }
+        const float* a = &cur_pos_f[std::size_t(pa) * 4u];
+        const float* b = &cur_pos_f[std::size_t(pb) * 4u];
+        const double dx = double(b[0]) - double(a[0]);
+        const double dy = double(b[1]) - double(a[1]);
+        const double dz = double(b[2]) - double(a[2]);
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        const double target = double(rest_f);
+        double pct = 0.0;
+        if (d2 > target * target) {
+            const double stretch = std::sqrt(d2) / target - 1.0;
+            pct = stretch * 100.0;
+            if (stretch > max_ratio) {
+                max_ratio = stretch;
+                sample.rest_m = target;
+                sample.is_tether = is_tether;
+                sample.has_pin = (pin_mask[pa] != 0u || pin_mask[pb] != 0u);
+            }
+        }
+        ++sample.total_links;
+        if (pct <= 2.0) {
+            ++sample.hist[0];
+        } else if (pct <= 5.0) {
+            ++sample.hist[1];
+        } else if (pct <= 15.0) {
+            ++sample.hist[2];
+        } else if (pct <= 50.0) {
+            ++sample.hist[3];
+        } else if (pct <= 100.0) {
+            ++sample.hist[4];
+        } else {
+            ++sample.hist[5];
+        }
+    };
+
+    for (std::int32_t ci = 0; ci < n_csets; ++ci) {
+        if (exec_active[ci] == 0u || !csets[ci]) {
+            continue;
+        }
+        const u8* cset = csets[ci];
+        void* const* vtbl = *reinterpret_cast<void* const* const*>(cset);
+        if (!vtbl) {
+            continue;
+        }
+        const auto fn_addr = reinterpret_cast<std::uintptr_t>(vtbl[0x50 / 8]);
+        if (fn_addr == vma_std) {
+            const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* link = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t i = 0; i < cnt; ++i, link += 0x0cu) {
+                eval_link(*reinterpret_cast<const std::uint16_t*>(link + 0x00),
+                          *reinterpret_cast<const std::uint16_t*>(link + 0x02),
+                          *reinterpret_cast<const float*>(link + 0x04), false);
+            }
+        } else if (fn_addr == vma_std_mx) {
+            const std::int32_t n_b = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* b_ptr = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t b = 0; b < n_b; ++b, b_ptr += 0x100u) {
+                const auto* rests = reinterpret_cast<const float*>(b_ptr + 0x00);
+                const auto* s_a = reinterpret_cast<const float*>(b_ptr + 0x40);
+                const auto* s_b = reinterpret_cast<const float*>(b_ptr + 0x80);
+                const auto* p_a = reinterpret_cast<const std::uint16_t*>(b_ptr + 0xc0);
+                const auto* p_b = reinterpret_cast<const std::uint16_t*>(b_ptr + 0xe0);
+                for (int lane = 0; lane < 16; ++lane) {
+                    if (double(s_a[lane]) - double(s_b[lane]) > 1e-6) {
+                        eval_link(p_a[lane], p_b[lane], rests[lane], false);
+                    }
+                }
+            }
+            const std::int32_t n_s = *reinterpret_cast<const std::int32_t*>(cset + 0x38);
+            const u8* s_ptr = *reinterpret_cast<const u8* const*>(cset + 0x30);
+            for (std::int32_t i = 0; i < n_s; ++i, s_ptr += 0x10u) {
+                if (double(*reinterpret_cast<const float*>(s_ptr + 0x04)) -
+                        double(*reinterpret_cast<const float*>(s_ptr + 0x08)) >
+                    1e-6) {
+                    eval_link(*reinterpret_cast<const std::uint16_t*>(s_ptr + 0x0c),
+                              *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x0e),
+                              *reinterpret_cast<const float*>(s_ptr + 0x00), false);
+                }
+            }
+        } else if (fn_addr == vma_stretch) {
+            const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* link = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t i = 0; i < cnt; ++i, link += 0x0cu) {
+                if (*reinterpret_cast<const float*>(link + 0x08) > 1e-6f) {
+                    eval_link(*reinterpret_cast<const std::uint16_t*>(link + 0x00),
+                              *reinterpret_cast<const std::uint16_t*>(link + 0x02),
+                              *reinterpret_cast<const float*>(link + 0x04), true);
+                }
+            }
+        } else if (fn_addr == vma_stretch_mx) {
+            const std::int32_t n_b = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* b_ptr = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t b = 0; b < n_b; ++b, b_ptr += 0xc0u) {
+                const auto* rests = reinterpret_cast<const float*>(b_ptr + 0x00);
+                const auto* stiffs = reinterpret_cast<const float*>(b_ptr + 0x40);
+                const auto* p_a = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x80);
+                const auto* p_b = reinterpret_cast<const std::uint16_t*>(b_ptr + 0xa0);
+                for (int lane = 0; lane < 16; ++lane) {
+                    if (stiffs[lane] > 1e-6f) {
+                        eval_link(p_a[lane], p_b[lane], rests[lane], true);
+                    }
+                }
+            }
+            const std::int32_t n_s = *reinterpret_cast<const std::int32_t*>(cset + 0x38);
+            const u8* s_ptr = *reinterpret_cast<const u8* const*>(cset + 0x30);
+            if (s_ptr != nullptr && n_s > 0) {
+                for (std::int32_t i = 0; i < n_s; ++i) {
+                    const u8* cur_s = s_ptr + std::size_t(i) * 0x10u;
+                    const float rest = *reinterpret_cast<const float*>(cur_s + 0x00);
+                    const float stiff = *reinterpret_cast<const float*>(cur_s + 0x04);
+                    const std::uint32_t pa32 = *reinterpret_cast<const std::uint32_t*>(cur_s + 0x08);
+                    const std::uint32_t pb32 = *reinterpret_cast<const std::uint32_t*>(cur_s + 0x0c);
+                    if (pa32 >= static_cast<std::uint32_t>(n_part) ||
+                        pb32 >= static_cast<std::uint32_t>(n_part) ||
+                        !(stiff > 1e-6f && stiff <= 1.05f) || !(rest >= 0.0f && rest < 20.0f)) {
+                        break;
+                    }
+                    eval_link(static_cast<std::uint16_t>(pa32), static_cast<std::uint16_t>(pb32),
+                              rest, true);
+                }
+            }
+        } else if (fn_addr == vma_bend_link) {
+            const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* link = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t i = 0; i < cnt; ++i, link += 0x14u) {
+                if (*reinterpret_cast<const float*>(link + 0x10) > 1e-6f) {
+                    eval_link(*reinterpret_cast<const std::uint16_t*>(link + 0x00),
+                              *reinterpret_cast<const std::uint16_t*>(link + 0x02),
+                              *reinterpret_cast<const float*>(link + 0x08), false);
+                }
+            }
+        } else if (fn_addr == vma_bend_link_mx) {
+            const std::int32_t n_b = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* b_ptr = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t b = 0; b < n_b; ++b, b_ptr += 0x1c0u) {
+                const auto* s_maxs = reinterpret_cast<const float*>(b_ptr + 0x40);
+                const auto* s_stiffs = reinterpret_cast<const float*>(b_ptr + 0x80);
+                const auto* p_a = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x180);
+                const auto* p_b = reinterpret_cast<const std::uint16_t*>(b_ptr + 0x1a0);
+                for (int lane = 0; lane < 16; ++lane) {
+                    if (s_stiffs[lane] > 1e-6f) {
+                        eval_link(p_a[lane], p_b[lane], s_maxs[lane], false);
+                    }
+                }
+            }
+            const std::int32_t n_s = *reinterpret_cast<const std::int32_t*>(cset + 0x38);
+            const u8* s_ptr = *reinterpret_cast<const u8* const*>(cset + 0x30);
+            for (std::int32_t i = 0; i < n_s; ++i, s_ptr += 0x1cu) {
+                if (*reinterpret_cast<const float*>(s_ptr + 0x08) > 1e-6f) {
+                    eval_link(*reinterpret_cast<const std::uint16_t*>(s_ptr + 0x18),
+                              *reinterpret_cast<const std::uint16_t*>(s_ptr + 0x1a),
+                              *reinterpret_cast<const float*>(s_ptr + 0x04), false);
+                }
+            }
+        } else if (fn_addr == vma_comp_link) {
+            const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
+            const u8* link = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            for (std::int32_t i = 0; i < cnt; ++i, link += 0x10u) {
+                if (*reinterpret_cast<const float*>(link + 0x0c) > 1e-6f) {
+                    eval_link(*reinterpret_cast<const std::uint16_t*>(link + 0x00),
+                              *reinterpret_cast<const std::uint16_t*>(link + 0x02),
+                              *reinterpret_cast<const float*>(link + 0x04), false);
+                }
+            }
+        }
+    }
+
+    sample.max_pct = max_ratio * 100.0;
+    g_xpbd_telemetry.havok_sampled_steps.fetch_add(1u, std::memory_order_relaxed);
+    for (int b = 0; b < 6; ++b) {
+        if (sample.hist[b] > 0) {
+            g_xpbd_telemetry.havok_stretch_hist[b].fetch_add(sample.hist[b],
+                                                             std::memory_order_relaxed);
+        }
+    }
+    if (sample.max_pct > 0.0) {
+        AtomicFetchMax(g_xpbd_telemetry.havok_max_stretch_packed,
+                       PackXpbdStretchSample(sample, n_part));
+    }
+}
+
+HavokBaselineTelemetrySnapshot Xpbd_ConsumeHavokBaselineSnapshot() noexcept {
+    HavokBaselineTelemetrySnapshot snap{};
+    snap.sampled_steps =
+        g_xpbd_telemetry.havok_sampled_steps.exchange(0, std::memory_order_relaxed);
+    for (int b = 0; b < 6; ++b) {
+        snap.stretch_hist[b] =
+            g_xpbd_telemetry.havok_stretch_hist[b].exchange(0, std::memory_order_relaxed);
+    }
+    const std::uint64_t sp =
+        g_xpbd_telemetry.havok_max_stretch_packed.exchange(0, std::memory_order_relaxed);
+    snap.free_max_stretch_pct = static_cast<double>(sp >> 32u) * 0.001;
+    snap.worst_stretch_is_tether = ((sp >> 31u) & 1u) != 0u;
+    snap.worst_stretch_has_pin = ((sp >> 30u) & 1u) != 0u;
+    snap.worst_stretch_npart = static_cast<std::uint32_t>((sp >> 16u) & 0x3fffu);
+    snap.worst_stretch_rest_mm = static_cast<double>(sp & 0xffffu) * 0.1;
     return snap;
 }
 

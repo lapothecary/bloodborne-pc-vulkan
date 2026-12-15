@@ -69,10 +69,25 @@ struct XpbdTelemetrySnapshot {
     std::uint64_t post_res_pen_gt20_verts = 0;
 };
 
+/// Apples-to-apples Mode 0 / Mode 1 original Havok Cloth baseline stretch snapshot using the
+/// identical link filter (`L >= 10 mm`, `both-ends-hard` excluded) as `XpbdTelemetrySnapshot`.
+struct HavokBaselineTelemetrySnapshot {
+    std::uint64_t sampled_steps = 0;
+    std::uint64_t stretch_hist[6]{};
+    double free_max_stretch_pct = 0.0;
+    std::uint32_t worst_stretch_npart = 0;
+    double worst_stretch_rest_mm = 0.0;
+    bool worst_stretch_is_tether = false;
+    bool worst_stretch_has_pin = false;
+};
+
 XpbdTuningParams Xpbd_GetTuning() noexcept;
 void Xpbd_SetTuning(const XpbdTuningParams& params) noexcept;
 void Xpbd_ResetTuningDefaults() noexcept;
 XpbdTelemetrySnapshot Xpbd_ConsumeTelemetrySnapshot() noexcept;
+void Xpbd_SampleHavokBaselineStretch(const u8* op, const u8* sim,
+                                     const float* cur_pos_f) noexcept;
+HavokBaselineTelemetrySnapshot Xpbd_ConsumeHavokBaselineSnapshot() noexcept;
 
 /// Analytical conversion from Havok's authored per-PS4-substep normalized PBD stiffness
 /// `k_unit` in `(0, 1]` at reference substep `ps4_sdt` to physical XPBD compliance `alpha` (m/N):
@@ -305,7 +320,7 @@ inline void ComputeXpbdThinPlateAeroAccelFp64(const double n[3], const double rv
     out_acc[2] = a_drag * n[2] + lift_fac * lz;
 }
 
-/// Clamps artificial normal recoil velocity (`e = 0` Galilean-invariant inelastic contact /
+/// Clamps artificial normal recoil velocity (`e = 0` driver-velocity-aware inelastic contact /
 /// unilateral tether law) in FP64:
 /// When a unilateral constraint or collider pushes `x` from `pre_x` to `post_x` along
 /// `u = (post_x - pre_x) / |post_x - pre_x|`, ensures `(post_x - io_old_x) . u` never exceeds
