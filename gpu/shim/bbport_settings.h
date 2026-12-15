@@ -314,8 +314,8 @@ struct Values {
     std::atomic<bool> menu_sec_controls{true};
     std::atomic<bool> menu_sec_developer{false};
     std::atomic<bool> menu_sec_toypad{true};
-    /// Experimental Cloth Engine mode & XPBD sliders persisted from Insert -> Developer Debug.
-    std::atomic<int> cloth_exp_mode{0};
+    /// Native Cloth Engine mode & XPBD sliders (default: 3 = Mode 1.2 XPBD Enhanced Solver).
+    std::atomic<int> cloth_exp_mode{3};
     std::atomic<bool> cloth_exp_chosen{false};
     std::atomic<int> cloth_exp_min{0};
     std::atomic<int> cloth_exp_max{39};

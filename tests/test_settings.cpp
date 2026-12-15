@@ -140,7 +140,8 @@ int main() {
         assert(s.vsync_mode == vm && s.vsync_mode_chosen);
     }
 
-    // Default hidden XPBD tuning values (calibrated 1.00x / 1.00x / 1.00x) before user edits.
+    // Default cloth engine mode (3 = Mode 1.2 XPBD Enhanced Solver) and calibrated 1.00x XPBD tuning before user edits.
+    assert(s.cloth_exp_mode.load() == 3);
     assert(std::abs(s.xpbd_compliance.load() - 1.00f) < 1e-3f &&
            std::abs(s.xpbd_aero.load() - 1.00f) < 1e-3f &&
            std::abs(s.xpbd_damping.load() - 1.00f) < 1e-3f);
@@ -186,6 +187,15 @@ int main() {
            std::abs(s.xpbd_damping.load() - 1.15f) < 1e-3f);
     assert(std::abs(s.native_bloom_intensity.load() - 0.215f) < 1e-3f &&
            std::abs(s.native_dof_strength.load() - 1.35f) < 1e-2f);
+
+    // Explicit Classic (off = 0) cloth override must persist across Save() -> Load() instead of reverting to default XPBD (3).
+    s.cloth_exp_mode = 0;
+    s.cloth_exp_chosen = true;
+    BbSettings::Save();
+    s.cloth_exp_mode = 3;
+    s.cloth_exp_chosen = false;
+    BbSettings::Load();
+    assert(s.cloth_exp_mode.load() == 0 && s.cloth_exp_chosen.load());
 
     // Upscaler Mip Bias: Auto default, manual quantization to 0.25 steps, +0.0 normalization, and round-trip.
     assert(BbSettings::IsUpscalerMipBiasAuto(s.upscaler_mip_bias.load()));

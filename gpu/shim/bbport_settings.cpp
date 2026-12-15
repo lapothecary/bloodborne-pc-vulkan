@@ -1651,7 +1651,7 @@ void Save() {
     put("menu_sec_controls", flag(v.menu_sec_controls.load()));
     put("menu_sec_developer", flag(v.menu_sec_developer.load()));
     put("menu_sec_toypad", flag(v.menu_sec_toypad.load()));
-    if (v.cloth_exp_chosen.load() || v.cloth_exp_mode.load() != 0) {
+    if (v.cloth_exp_chosen.load() || v.cloth_exp_mode.load() != 3) {
         const char* cm_str = "off";
         switch (std::clamp(v.cloth_exp_mode.load(), 0, 3)) {
         case 1: cm_str = "1"; break;

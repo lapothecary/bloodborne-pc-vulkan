@@ -103,7 +103,7 @@ static_assert(kEntryCount <= 256u, "Live flag page holds up to 256 1-byte atomic
 std::mutex g_state_mutex;
 volatile u8* g_live_flag_page = nullptr; // 4 KiB RW page adjacent to RX trampoline pages
 bool g_entry_installed[kEntryCount]{};
-std::atomic<ClothExpMode> g_mode{ClothExpMode::Off};
+std::atomic<ClothExpMode> g_mode{ClothExpMode::XpbdEnhanced};
 std::atomic<int> g_range_min{0};
 std::atomic<int> g_range_max{static_cast<int>(kEntryCount) - 1};
 std::atomic<std::size_t> g_installed_count{0};
@@ -134,10 +134,10 @@ const char* ModeDisplayName(ClothExpMode m) noexcept {
     case ClothExpMode::LocalFp64:
         return "Mode 1.1 (Havok Local-Space FP64, Native FPS)";
     case ClothExpMode::XpbdEnhanced:
-        return "Mode 1.2 (XPBD Enhanced, Native FPS)";
+        return "Mode 1.2 (XPBD Enhanced, Native FPS, Default)";
     case ClothExpMode::Off:
     default:
-        return "OFF (Default Fixed-30 Interp)";
+        return "OFF (Classic Fixed-30 Interp)";
     }
 }
 
@@ -411,7 +411,7 @@ void SyncFromSettings() noexcept {
     g_range_min.store(min_idx, std::memory_order_relaxed);
     g_range_max.store(max_idx, std::memory_order_relaxed);
 
-    ClothExpMode target_mode = ClothExpMode::Off;
+    ClothExpMode target_mode = ClothExpMode::XpbdEnhanced;
     if (env_exp && *env_exp) {
         target_mode = ParseEnvMode(env_exp);
     } else {

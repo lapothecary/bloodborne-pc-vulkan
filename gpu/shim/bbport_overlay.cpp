@@ -4236,16 +4236,16 @@ void DrawSettingsTabBody(bool& keep_open) {
         ImGui::Indent(12.0f);
         {
             const char* mode_labels_en[4] = {
-                "Off (Default Fixed-30 Interp)",
+                "Off (Classic Fixed-30 Interp)",
                 "Mode 1: Havok C++20 1:1 (Fixed-30)",
                 "Mode 1.1: Havok Local-Space FP64 (Native Any-FPS)",
-                "Mode 1.2: XPBD Enhanced Solver (Native Any-FPS)",
+                "Mode 1.2: XPBD Enhanced Solver (Default, Native Any-FPS)",
             };
             const char* mode_labels_ru[4] = {
-                "Выкл (Эталон Fixed-30 с интерполяцией)",
+                "Выкл (Классический Fixed-30 с интерполяцией)",
                 "Режим 1: Havok C++20 1:1 (Fixed-30)",
                 "Режим 1.1: Havok Local-Space FP64 (Нативный FPS)",
-                "Режим 1.2: Новый солвер XPBD (Нативный FPS)",
+                "Режим 1.2: Солвер XPBD (По умолчанию, нативный FPS)",
             };
             const bool is_ru = (std::strcmp(BbSettings::MenuText("en", "ru"), "ru") == 0);
             const char* const* mode_labels = is_ru ? mode_labels_ru : mode_labels_en;
@@ -4334,12 +4334,12 @@ void DrawSettingsTabBody(bool& keep_open) {
                 }
             }
             Hint(BbSettings::MenuText(
-                "Live cloth physics switcher (zero restart): Off = default Fixed-30 + rigid pose interpolation; "
-                "Mode 1 = 1:1 C++20 Havok + Wind; Mode 1.1 = Character-Local FP64 Havok (Native Any-FPS); "
-                "Mode 1.2 = Next-Gen Small-Steps FP64 XPBD with 3D triangle aerodynamics & swept capsule CCD.",
-                "Живое переключение физики ткани без перезапуска: Выкл = эталонный Fixed-30; "
-                "Режим 1 = чистый C++20 Havok 1:1; Режим 1.1 = локальный FP64 Havok на нативном FPS; "
-                "Режим 1.2 = новый Small-Steps FP64 XPBD с 3D-аэродинамикой треугольников и swept-коллизиями капсул."));
+                "Live cloth physics switcher (zero restart): Mode 1.2 (default) = Small-Steps FP64 XPBD with "
+                "3D triangle aerodynamics & swept capsule CCD; Mode 1.1 = Character-Local FP64 Havok (Native Any-FPS); "
+                "Mode 1 = 1:1 C++20 Havok + Wind; Off = classic Fixed-30 + rigid pose interpolation.",
+                "Живое переключение физики ткани без перезапуска: Режим 1.2 (по умолчанию) = Small-Steps FP64 XPBD "
+                "с 3D-аэродинамикой и swept-коллизиями капсул; Режим 1.1 = локальный FP64 Havok (нативный FPS); "
+                "Режим 1 = чистый C++20 Havok 1:1; Выкл = классический Fixed-30."));
             ImGui::Spacing();
         }
         {

@@ -2945,7 +2945,7 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
     }
 
     if (item_idx == DispItemClothPhysics) {
-        add_choice("Default", "Стандарт");
+        add_choice("Classic", "Классическая");
         add_choice("Native Smooth", "Плавная (любой FPS)");
         add_choice("Enhanced (XPBD)", "Улучшенная (XPBD)");
         const auto cur_mode = BbClothExp::GetMode();
@@ -3275,15 +3275,15 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemClothPhysics) {
         SetDynamic(name_id, "Cloth Physics", "Физика ткани");
         SetDynamic(help_id,
-                   "Cloth simulation engine: Default, Native Smooth (any-FPS), or Enhanced XPBD (softer natural drape, applies live)",
-                   "Движок физики ткани: Стандарт, Плавная (любой FPS) или Улучшенная XPBD (мягче складки и драпировка, мгновенно)");
+                   "Cloth simulation engine: Enhanced XPBD (default, native any-FPS drape), Native Smooth, or Classic (applies live)",
+                   "Движок физики ткани: Улучшенная XPBD (по умолчанию, любой FPS), Плавная или Классическая (мгновенно)");
         const auto cur_mode = BbClothExp::GetMode();
         if (cur_mode == BbClothExp::ClothExpMode::XpbdEnhanced) {
             SetDynamic(val_id, "Enhanced (XPBD)", "Улучшенная (XPBD)");
         } else if (cur_mode == BbClothExp::ClothExpMode::LocalFp64) {
             SetDynamic(val_id, "Native Smooth", "Плавная (любой FPS)");
         } else {
-            SetDynamic(val_id, "Default", "Стандарт");
+            SetDynamic(val_id, "Classic", "Классическая");
         }
     }
 }
@@ -4466,8 +4466,8 @@ void ResetDisplayPageToDefaults() {
     applied[ModelLod] = 0;
     BbGuestHooks::ApplyGameEffects();
     s.ui_upscale = true;
-    BbClothExp::SetMode(BbClothExp::ClothExpMode::Off);
-    s.cloth_exp_mode = static_cast<int>(BbClothExp::ClothExpMode::Off);
+    BbClothExp::SetMode(BbClothExp::ClothExpMode::XpbdEnhanced);
+    s.cloth_exp_mode = static_cast<int>(BbClothExp::ClothExpMode::XpbdEnhanced);
     s.cloth_exp_chosen = true;
     s.low_latency = BbSettings::LowLatencyOn;
     s.frame_generation = BbSettings::FrameGenOff;

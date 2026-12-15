@@ -29,8 +29,8 @@ struct ClothExpEntry {
 };
 
 /// Installs non-destructive Zydis trampolines + live-switchable dispatch stubs across all
-/// registered experimental cloth/wind functions. Default state is OFF unless `BB_CLOTH_EXP` or
-/// `bbport.ini` (`cloth_exp_mode`) selects a mode.
+/// registered native cloth/wind functions. Default state is Mode 1.2 XPBD (`XpbdEnhanced`) unless
+/// `BB_CLOTH_EXP` or `bbport.ini` (`cloth_exp_mode`) selects another mode.
 void PatchImage(unsigned char* image, std::uint64_t size) noexcept;
 
 /// Re-applies persisted `bbport.ini` cloth mode, range, and XPBD tuning after `BbSettings::Load()`

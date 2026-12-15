@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (101)
+## Settings (109)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -19,12 +19,17 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_AUTO_RENDER_RES` | =1: render resolution picked from the measured frame rate |
 | `BB_BBSC` | =1: seamless co-op (BBSC), the launcher's co-op switch |
 | `BB_BBSC_LOCAL_SERVER` | =1 / auto (default) / 0: the BBSC game server on this PC (scripts/bbsc_gameserver) |
+| `BB_BG_FPS_LIMIT` | =N (0=off, 15..5000): background FPS limit when unfocused or minimized |
 | `BB_BOOT_SPLASH` | =0: disable official sce_sys/pic1.png PS4 boot splash screen |
 | `BB_BUTTON_PROMPTS` | =0: the game's PlayStation button icons always |
+| `BB_CAMERA_DISTANCE` | =25..250: live gameplay camera arm distance in percent (default 100) |
+| `BB_CAMERA_FOLLOW` | =original/balanced/locked: gameplay camera follow physics mode |
+| `BB_CAMERA_FOV` | =30..90: live gameplay vertical field of view in degrees (default 43) |
 | `BB_COMMUNITY_SERVER` | URL of the online pool server (default: the community server) |
 | `BB_CONFIG` | =path: the controls file (default bbport.ini) |
 | `BB_CONTACT_SHADOWS` | =1 / 0: contact micro-shadows & 12-tap Vogel PCF |
 | `BB_CONTENT_SKU` | =full / ...: the content profile run.py prepares |
+| `BB_COOP_MODE` | =host / join: Yharnam Together co-op session role override |
 | `BB_CURSOR` | =0: the system's mouse cursor instead of the port's |
 | `BB_DECK_DESKTOP_INPUT` | =1: keep keyboard and mouse on a Steam Deck in game mode |
 | `BB_DISPLAY` | =N: the monitor to open the window on |
@@ -63,10 +68,12 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_KEY_FALL_MS` | =N (default 45): keyboard stick release time |
 | `BB_KEY_RISE_MS` | =N (default 70): keyboard stick rise time |
 | `BB_KEY_TURN_DPS` | =N (default 1100): keyboard stick turn speed in degrees a second |
+| `BB_LAMP_BONFIRE` | =0 / 1: Rest at Lamps (Bonfire Mode) — lit lamps refresh area, refill from storage, and open native travel/workshop menu (default 0) |
 | `BB_LANGUAGE` | =N: the game's language, PS4 number (1 English, 8 Russian; the launcher's) |
 | `BB_LARGE_HEAPS` | =1 / 0: larger graphics heaps for texture packs on / off (default: detected) |
 | `BB_LAYER_MEMORY` | =1 / 0: the layer's memory module (default on non-AMD GPUs) |
 | `BB_LOW_LATENCY` | =off / on / boost: NVIDIA Reflex / AMD Anti-Lag (the menu's) |
+| `BB_MAIN_HEAP_MB` | =N: Bloodborne MAIN heap (Heap#4097) size in MiB (default 768, 0=stock PS4 524, range 524-960) |
 | `BB_MENU_LANGUAGE` | =ru / en / ...: the port's menu language (default: the launcher's, else the system's) |
 | `BB_MENU_POINTER` | =0: no mouse pointer in the game's menus |
 | `BB_MODS_ENABLED` | =0: no mods |
@@ -76,12 +83,13 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_MOUSE_DEADZONE` | =N (default 16 of 127): mouse look dead zone |
 | `BB_NATIVE_MOUSE` | =0: mouse look through the right stick instead of the camera hook |
 | `BB_NATIVE_POSTFX` | =1 / 0: Native Vulkan 1.3 PostFX base renderer (default 1; set 0 for legacy Yebis2 A/B debug) |
-| `BB_NET_BACKEND` | =thd: The Hunter's Dream online pool (the launcher's online pool) |
+| `BB_NET_BACKEND` | =thd / local_chalice / yharnam_together: online backend |
 | `BB_OBJECT_MOTION` | =0 / 1: motion vectors of moving objects (the menu's) |
 | `BB_ONLINE` | =1: online play (the launcher's) |
 | `BB_P2P_PORT` | =N: the UDP port for P2P online traffic (default 3658, 0: any) |
-| `BB_PAD_DEADZONE` | =N (default 5): stick inner dead zone |
-| `BB_PAD_DEADZONE_OUTER` | =N (default 127): stick outer limit |
+| `BB_PAD_DEADZONE` | =N (default 2): stick radial inner dead zone |
+| `BB_PAD_DEADZONE_OUTER` | =N (default 127): stick radial outer limit |
+| `BB_PAD_FOLLOW` | =0: off (default on): open all connected gamepads and automatically follow whichever receives input |
 | `BB_PAD_MOTION` | =0 / 1: motion sensor emulation (over bbport.ini pad_motion) |
 | `BB_PATCHES` | =name,...: extra patches by name (patches.py) |
 | `BB_PCSS_SHADOWS` | =1: PCSS contact-hardening soft shadows for 4K CSM and point-light VSM |
@@ -115,13 +123,16 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 | `BB_WINDOW_MODE` | =fullscreen / borderless / windowed: startup window mode |
 
-## Tuning (296)
+## Tuning (338)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
 | Variable | What it does |
 |---|---|
+| `BB_ACQUIRE_FENCE` | =0/1: override synchronous vkWaitForFences on vkAcquireNextImageKHR (default 1 on Linux Wayland, 0 on Windows) |
 | `BB_ADB` | path of adb for BB_APP0_ADB (default: adb) |
+| `BB_ADHOC_OPT` | =0: disable Track #2 CPU-1 AdhocDraw optimizations (AVX2 Frustum/Skin, FastDeque, TLSF; default 1) |
+| `BB_AMD_ANTILAG_CAPPED` | =1: opt-in (default off): allow AMD Anti-Lag 2 while an FPS cap is active (auto-paused under FPS cap by default) |
 | `BB_ANTI_LAG` | =1: AMD Anti-Lag 2 through Mesa's layer (measured ~0 gain, #289) |
 | `BB_APP0_ADB` | =serial: the game's files fetched from a phone over adb on first open |
 | `BB_ASYNC_COMPUTE` | =0: disable dedicated hardware Async Compute Queue overlap (default 1 when a compute-only queue family exists) |
@@ -131,13 +142,20 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ASYNC_VSM_BLUR` | =0: disable Async Compute VSM cubemap blur overlap behind G-Buffer (default 1) |
 | `BB_AUDIO` | =none: no audio device (headless runs) |
 | `BB_AUDIO_GAIN` | =f: master audio gain multiplier 0..8 (default 1.0) |
+| `BB_AUTO_BAKE` | =1 / 0: background shader auto-baker (default 1) |
 | `BB_AUTO_NOHIZ` | =0 (run.sh): no automatic RADV_DEBUG=nohiz on the GPUs that need it |
 | `BB_AVPLAYER_ASYNC_READY` | =1: movie StateReady on the controller thread, as before (crashed at 200+ FPS) |
 | `BB_BDA_DEDICATED_MB` | =N: buffers with GPU addresses get dedicated memory from N MiB |
 | `BB_BILATERAL_COMPUTE` | =0: disable Pack #3 Compute + LDS 12-tap bilateral shadow blur (ps_11ffdfb5; default 1) |
 | `BB_BIND_MEMO` | =0: every resource binding takes the full path (no memo) |
+| `BB_BLOOM_HALF_RES` | =0: disable half-resolution bloom pyramid start in NativePostFX (default 1) |
 | `BB_BREADCRUMBS` | =0: no GPU breadcrumbs (what the GPU was drawing at a hang) |
+| `BB_CACHE_META_MEMORY` | =0: off (default on): keep shader cache .meta records and filename index in RAM during gameplay |
+| `BB_CAMERA_FOLLOW_HOOK` | =0: disable 3-mode camera follow smoothing hook (Original PS4 / Balanced / Locked; default 1) |
 | `BB_CAP_DT_STABILIZE` | =0: disable debt-conserving simulation dt stabilization around active FPS cap (default 1) |
+| `BB_CHALICE_DB` | =path: override path to data/chalice_glyphs.json for the built-in Chalice Server |
+| `BB_CHALICE_PORT` | =N: explicit 127.0.0.1 TCP port for the built-in Chalice Server (default: ephemeral free port) |
+| `BB_CHALICE_USER` | =name: local offline hunter Online ID for the built-in Chalice Server (default OfflineHunter) |
 | `BB_CHUNK_TEXTURES` | =0: texture data copied instead of read in place from guest memory chunks |
 | `BB_CHUNK_UPLOADS` | =0: uploads through CPU staging instead of binding guest memory in place |
 | `BB_CLOTH_DAMP` | =value: Havok Cloth high-FPS PBD micro-jitter damping retention per 1/30 s (default 0.94; 1.0 disables) |
@@ -155,19 +173,25 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CONSTANT_RING_MB` | =N: size of the constant ring in MiB |
 | `BB_CONSTRAM_GPU_WAIT` | =0: a constant RAM dump does not wait for queued draws reading it (DoF artifacts #44) |
 | `BB_CONSTRAM_PIPE` | =0: a constant RAM dump waits for all queued draws |
+| `BB_COOP_EVENTS_DIR` | =path: cached patched boss event directory for Yharnam Together co-op |
 | `BB_COPY_DEST_GAP` | =bytes: merge gap of copy shader destinations (default 256) |
 | `BB_COPY_DEST_PRECISE` | =0: the whole bound destination of a copy shader counts as written |
 | `BB_COPY_FILTER_GATE` | =1 with BB_COPY_SKIP_SAME: the copy filter off while the draw recording thread is over 92% busy |
 | `BB_COPY_GPU_BUFFERS` | =0: command buffers decoded from guest memory instead of a copy per submission |
+| `BB_COPY_HLE` | =0: disable Pack #6 1:1 SampleColor1 hardware DMA copy HLE (ps_86e96401; default 1) |
+| `BB_COPY_HLE_DEFER` | =0: disable deferred HLE buffer copy batching until first consumer (default 1) |
+| `BB_COPY_HLE_MERGE` | =0: disable adjacent buffer copy-shader range merging & small-block streaming (default 1) |
 | `BB_COPY_MERGE_KB` | =N: copy shader ranges closer than N KiB merged (default 64) |
 | `BB_COPY_PAGED_RANGES` | =0: copy shader ranges whole instead of by page |
 | `BB_COPY_SHADER_NATIVE` | =0: the copy shader's list read on the CPU |
 | `BB_COPY_SKIP_SAME` | =0: off (default on): of the game's copy shader calls only the copies that change their destinations run (checked on thread bb:CopyFilter) |
 | `BB_COPY_THREADS` | =N (0-16): threads for large guest memory copies |
 | `BB_CORE_RESERVE` | =0 / 1: keep the game's threads off a reserved core (Linux, SMT CPUs with 6+ cores) |
+| `BB_CPU2_OPT` | =0: disable Stage-A CPU-2 optimizations (SmpL1 / PassSkip / CullSkip / PsoFast; default 1) |
 | `BB_CSM_BIAS_CLAMP` | =float (default 0.01): depth bias clamp for CSM shadow atlas passes |
 | `BB_CSM_CADENCE` | =0 / 1 / 2 / 3: far directional CSM Cascade 2 & 3 temporal cadence (0 off, 1 adaptive default, 2 2-phase, 3 4-phase) |
 | `BB_CSM_CONST_BIAS` | =float (default 100.0): minimum constant depth bias floor (D32_SFLOAT ULPs) for CSM shadow atlas passes |
+| `BB_CSM_DEFER_FALLBACK` | =0 / 1: defer simultaneous second far-CSM cascade rebuild by 1 frame on soft transitions instead of running kCsmFilterFull in the same frame (default 1) |
 | `BB_CSM_SLOPE_BIAS` | =float (default 4.0, 0: raw gparam 0.005): minimum slope-scaled depth bias floor for CSM shadow atlas passes |
 | `BB_CSM_STATIC_CACHE` | =0 / 1: split static/dynamic 4-cascade directional CSM shadow caching (default 1; auto-disabled on low-VRAM GPUs) |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
@@ -180,8 +204,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DIRECT_SHADER_BIND` | =1 / 0: compact DirectVulkan shader bind packets in libSceGnmDriver (default follows BB_DIRECT_VULKAN) |
 | `BB_DIRECT_VULKAN` | =1 / 0: master toggle for Direct Vulkan RHI packets & fast paths (0 = legacy PM4 fallback) |
 | `BB_DISABLE_HTTPS` | =1: the game's HTTPS requests go out as plain HTTP (online) |
+| `BB_DONT_CARE_OFF` | =1: disable G2.2 LOAD_OP_DONT_CARE for full-screen overwriting passes (default 0) |
 | `BB_DRAW_BUNDLE` | =1 / 0: opt-in fuse per-draw DirectVk state + draw packets into Op::DrawBundle (default 0) |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
+| `BB_EFFECT_STEP_GATE` | =0: off (default on): step particle emitter lifetimes on 1/30 s intervals above 30 FPS (fixes Ebrietas particle overflow) |
+| `BB_EVENT_FRAMES_FIX` | =0: off (default on): keep EMEVD scripted frame waits at 1/30 s above 30 FPS (fixes Doll level-up kneel) |
 | `BB_FAST_LOAD` | =0 / 1: host SIMD zlib .dcx decompression, 500 Hz loading-screen pacer, P-core loader affinity, and async save fsync (default 1) |
 | `BB_FAST_WRITER_FAULTS` | =1: fast path for guest write faults (off: a device loss on a GTX 1050) |
 | `BB_FAULT_WINDOW` | =KiB: window unprotected around a guest write fault (default 256) |
@@ -201,6 +228,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FSR4_LINEAR` | =0: FSR 4 gets the encoded frame as before |
 | `BB_FSR4_OPT` | =0: FSR 4 v07 passes without the optimized set (opt/) |
 | `BB_FX_INIT_CLEAR` | =0: the effect buffers' initialization clears through the game's path |
+| `BB_GAME_ENGINE` | =0/1/2: Native C++20 CPU 1 Game Engine mode (2=NativeOpt [default], 1=1:1 PS4 parity, 0=off/stock eboot.bin) |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
 | `BB_GBUF_SORT` | =1 / 0: coarse 4-bucket front-to-back G-Buffer draw reordering (default 0: opt-in, breaks coplanar ground blood decals) |
 | `BB_GC_BUDGET_MB` | =N: texture cache budget in MiB, as on integrated GPUs |
@@ -208,6 +236,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GC_LIVE_BUDGET` | =0: texture cache marks from the startup budget instead of the driver's current one |
 | `BB_GC_PRESSURE_IDLE_SECONDS` | =N (default 5): the same under memory pressure |
 | `BB_GC_SMALL_MARKS` | =P,C: pressure and critical marks in percent on small cards |
+| `BB_GPARAM_EMPTY_SNAP` | =0: without instant-snapping empty GParam banks (restores 0.5 s blend from defaults) |
+| `BB_GPARAM_LERP_FIX` | =0: without the GParam integer lerp >30 FPS truncation fix |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
 | `BB_GPU_LABELS` | =1 / 0: GPU-written labels on / off (default off on AMD GFX8) |
@@ -225,8 +255,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GUEST_VRAM` | =1 (experiment): direct memory in VRAM mapped through the PCI BAR |
 | `BB_GUEST_VRAM_RANGES` | =lo-hi,...: physical ranges for BB_GUEST_VRAM (default: the graphics heaps) |
 | `BB_GX_COMMAND_HEAP` | =0: without the larger GX command heap patch (patches.py) |
+| `BB_GX_EXTRA_WORKERS` | =0..6: Override extra PC GXWorker threads beyond PS4 6 (auto-sized by core count in BB_GAME_ENGINE=2: <=12t->0, 13..19t->2, 20..27t->4, >=28t->6) |
 | `BB_GX_MODULES` | =all / list: native C++20 GX engine module selection |
 | `BB_GX_QUERY_GUARD` | =0: without the GX query creation guard |
+| `BB_GX_REGION_MB` | =160..416 (default 160): Bloodborne in-game GX range allocator size in MiB (runtime upgrades cache to 1024 MiB via BB_RENDER_RESOURCE_CACHE_MB) |
 | `BB_GX_WORKERS_GPU_CCD` | =1: pin GXWorker threads to the secondary GPU L3 domain on Multi-CCD CPUs |
 | `BB_HDR_PAPER_WHITE` | =N (default 240): HDR10 SDR paper white luminance in nits (80..600) |
 | `BB_HDR_PEAK_NITS` | =N (default 800): Peak HDR10 highlight luminance in nits (300..4000) |
@@ -269,6 +301,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_JOB_SLOT_FIX` | =0: without the render job slot leak fix |
 | `BB_KEEP_DECOMPRESS_DRAWS` | =1: the game's depth decompress passes are drawn |
 | `BB_KERNEL_CLAMP` | =0: without the effect kernel clamp fix |
+| `BB_KEY_SOCD` | =0: off (default on): last-input priority (SOCD) and straight-line 180-degree reversals on keyboard WASD movement |
 | `BB_KIT_RESTORE` | =0: the online kit's code changes are not restored |
 | `BB_LADDER_SMOOTH` | =0: disable visual ladder climb/slide Y-smoothing (default 1) |
 | `BB_LADDER_TRACE` | =1: print per-frame ladder visual smoothing trace to stdout (default 0) |
@@ -286,6 +319,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_LAYER_VOLATILE_IN_PASS` | =0: volatile blocks refreshed in render passes too, as before |
 | `BB_LAYER_WATCH` | =0: blocks with unannounced bytes get no watched VRAM copy |
 | `BB_LAYER_WRITE_TRAPS` | =0: no write traps on layer blocks |
+| `BB_LIGHTSHAFT_HLE` | =0: disable Pack #6 Half-Res FP16 Graphics Light-Shaft HLE (ps_e55e45eb Pass 2; default 1) |
 | `BB_LIGHT_GRID_HOOK` | =0: without the light grid hook |
 | `BB_LIGHT_GRID_OPT` | =1 / 0: light grid optimization on / off, over the setting (tests) |
 | `BB_LIGHT_TILE_BATCH` | =0: disable Stage-A local-light tile quad batcher and allow MT compilation (default 1) |
@@ -312,6 +346,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_NET_MODULE` | =path: the online module to load (default gpu/libbbnet20.so beside bb-probe) |
 | `BB_NP_COUNTRY` | =code: the online user's country (default us) |
 | `BB_NP_LANGUAGE` | =code: the online user's language (default en) |
+| `BB_NULL_VERTEX_INPUT` | =0: off (default on): bind zeroed vertex buffer descriptors as valid float4 zeros instead of VK_FORMAT_UNDEFINED |
 | `BB_NVIDIA_EGL` | =0: the launcher leaves the EGL vendor files as they are (#107) |
 | `BB_NVIDIA_LIB_DIR` | =dir: extra folder with NVIDIA's libraries for the package |
 | `BB_NVIDIA_MAILBOX` | set: keep Mailbox presentation on NVIDIA Windows instead of FIFO |
@@ -337,35 +372,50 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PM4_RECOVER` | =0: a command buffer the game rewrote while read stops decoding, as before |
 | `BB_PM4_REPAIR` | =0: corrupt submitted command buffers decoded as they are |
 | `BB_PM4_WAIT_US` | =N (default 20000): command processor wait timeout in microseconds |
+| `BB_POSTFX_FUSION` | =0: disable 3-in-1 NativePostFX Pass Fusion (MotionBlur + DoF + Tonemap; default 1) |
+| `BB_PRECISE_VBLANK` | =0: off (default on): use high-precision sleep grid for <=120 Hz vblank-paced modes |
 | `BB_PRELOAD_BACKGROUND` | =0: cached pipelines loaded before the game starts instead of in the background |
 | `BB_PREP_WORKERS` | =N (0-16): draw preparation threads |
+| `BB_PRESENT_GPU_WAIT` | =0/1: wait for present blit GPU completion before vkQueuePresentKHR on uncapped frames (default 1 on AMD Windows proprietary driver, 0 elsewhere) |
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
-| `BB_PRESENT_PACE` | =0: disable phase-locked output present pacing on bb:Present when capped in Mailbox/Immediate (default 1) |
+| `BB_PRESENT_OWN_QUEUE` | =0/1: use a dedicated Vulkan present queue off graphics queue 0 so draw[N+1] cannot stall vkQueuePresentKHR (default 1 on AMD/Intel, 0 on NVIDIA) |
+| `BB_PRESENT_PACE` | =0: disable pipelined p98 / VBlank-safe output present pacing on bb:Present (default 1) |
+| `BB_PRESENT_POST_BLIT` | =0: legacy pre-blit pacing order (sleep before blit submit); default 1 submits present blit immediately before GPU wait and pacing sleep |
+| `BB_PRESENT_PRIORITY` | =1: opt-in (default off): raise Windows Present/Vblank threads to HIGHEST (never TIME_CRITICAL) |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
+| `BB_PRESENT_TIMING` | =0: disable VK_EXT_present_timing hardware scanout timestamp feedback on supported GPUs (default 1) |
+| `BB_PRESENT_VBLANK_LOCK` | =0: disable Windows D3DKMTWaitForVerticalBlankEvent FIFO phase lock for integer-divisor FPS caps on non-VRR monitors (default 1) |
 | `BB_PREUPLOAD` | =0 / 1 / 2: background upload of guest GPU memory |
 | `BB_PRIVATE_GUEST_MEMORY` | =1 / 0: zero-bloat private CoW guest memory mapping |
 | `BB_PROMOTE_MB_PER_FRAME` | =N (0 none; default 32 on cards up to 4 GiB, else 256): VRAM copies per frame |
 | `BB_READBACKS` | =0 / 1 / 2: GPU readbacks off / relaxed (default) / precise |
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
+| `BB_REFLEX_CAP` | =factor (default 2.0, 0=legacy 20 ms): bound Reflex sleep timeout by factor * smoothed frame time |
+| `BB_REFLEX_GPU_WAKE` | =0: off (default on): wake NVIDIA Reflex sleep early once the just-submitted frame's GPU work completes |
 | `BB_REGS_FULL_RESET` | set: the whole register file reset, as before |
+| `BB_REMO_PREROLL_FAST` | =0: disable PS4-parity 1/30 s stepping during unrendered cutscene pre-roll ticks (default 1) |
 | `BB_RENDER_RESOURCE_CACHE_MB` | =N (160: the game's own): the game's render resource cache size |
 | `BB_REPAIRED_DRAWS` | =1: repaired command buffers still draw |
 | `BB_REPAIRED_WAIT_MS` | =N (default 500): waits of repaired command buffers give up after this |
 | `BB_RESOLVE_WORKERS` | =N (0-4): threads that check and copy draw resources (stage 2) |
 | `BB_RING_DEDUP` | =0: off (default on): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
+| `BB_SAVE_AUTO_BACKUP` | =0: off (default on): background throttled auto_safepoint save backups under user/savedata_backups/auto_safepoint |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
+| `BB_SFX_EMIT_FIX` | =0: disable high-FPS FXNode emitter interval floor and State-5 infinite-child deadlock guard (default 1) |
 | `BB_SHADER_FAST_FP` | =1 / 0: fast floating-point & safe-rsq SPIR-V pass |
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
 | `BB_SKEL_OCCLUSION_CULL` | =1 / 0: hardware occlusion query culling for distant (>=6m) skinned character/enemy meshes (default 1) |
 | `BB_SKIP_EMPTY_DRAWS` | =1 (experiment): draws that write nothing are left out |
 | `BB_SKIP_NOOP_DRAWS` | =1: draws without effect left out (#352, no gain measured) |
+| `BB_SKIP_NULL_VB_TABLE` | =0: off (default on): skip draws whose vertex buffer table pointer is null (< 64 KiB) |
 | `BB_SOUND_HACK` | =0: saves left untouched (no sound settings fix) |
 | `BB_SPEC_MATCH` | =0: shader specializations always built and compared |
 | `BB_SPIRV_OPT` | =1 / 0: in-process SPIR-V optimizer and shader replacements |
+| `BB_SSR_SHADING_RATE` | =auto/2x2/2x1/1x2/1x1: VK_KHR_fragment_shading_rate block size for SSR raymarch pass (auto: 2x2 >=4K, 2x1 >=1440p) |
 | `BB_SSR_SPD` | =0: disable Phase 2 Vulkan Compute SPD (LDS) for SSR glossy mip pyramid (default 1) |
 | `BB_STAGE_A_OCC_CULL` | =0 / 1: Stage-A G-Buffer hardware occlusion skip before PostDraw (default 0: run on Stage B idle core with 0 ms Stage-A overhead; opt-in 1) |
 | `BB_STAGE_PRIORITY` | =0 (default) / 1 / 2: draw stage thread priority off / above normal / highest |
@@ -418,7 +468,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_WINDOW_POLL_DELAY` | =1: fall back to legacy 2 ms SDL_Delay window polling instead of event-driven SDL_WaitEventTimeout (default 0) |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (316)
+## Diagnostics (329)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -450,7 +500,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_CE_STATS` | =1: what the constant engine's dumps feed |
 | `BB_CE_WAIT_LOG` | set: constant engine waits that were not satisfied |
 | `BB_CE_WATCH` | =hex address: constant RAM dumps and WRITE_DATA packets over that address |
-| `BB_CLOTH_EXP` | =0/1/1.1/1.2: Experimental C++20 Cloth & Wind Engine mode at boot (0=off [default], 1=Havok 1:1, 1.1=Local-Space FP64 Native FPS, 1.2=XPBD; also live-switchable in Insert) |
+| `BB_CHALICE_DEBUG` | =1: verbose request/response logging for the built-in Chalice Server |
+| `BB_CLOTH_EXP` | =0/1/1.1/1.2: Native C++20 Cloth & Wind Engine mode at boot (1.2=XPBD [default], 0=classic Fixed-30, 1=Havok 1:1, 1.1=Local-Space FP64 Native FPS; also live-switchable in System -> Display / Insert) |
 | `BB_CLOTH_EXP_MAX` | =idx: last active function index for gpu/cloth_exp/ bisection (default N-1) |
 | `BB_CLOTH_EXP_MIN` | =idx: first active function index for gpu/cloth_exp/ bisection (default 0) |
 | `BB_CLOTH_EXP_MODULES` | =mod,...: module prefix filter for gpu/cloth_exp/ bisection (default all) |
@@ -462,6 +513,10 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_CONSTRAM_WAIT_LOG` | set: constant RAM dumps that waited for the GPU, sampled |
 | `BB_COPY_SHADER_TRACE` | set: the copy shader's buffers every 2 s |
 | `BB_COPY_WHERE` | =1: the copy shader's sources and destinations per frame, VRAM or in place (log lines) |
+| `BB_CPU1_EXP` | =0/1/2: Legacy alias for BB_GAME_ENGINE |
+| `BB_CPU1_EXP_MAX` | =idx: Legacy alias for BB_GAME_ENGINE_MAX |
+| `BB_CPU1_EXP_MIN` | =idx: Legacy alias for BB_GAME_ENGINE_MIN |
+| `BB_CPU1_EXP_MODULES` | =mod,...: Legacy alias for BB_GAME_ENGINE_MODULES |
 | `BB_CSV_LOG` | =1: write per-frame .frames.csv and .readbacks.csv logs |
 | `BB_CULL_LOG` | =1: log [BB-CULL] occlusion culling stats every 600 frames instead of once |
 | `BB_DCB_STATS` | =1: structure of the graphics command buffers |
@@ -534,6 +589,9 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_FSR4_STATS` | =1: driver statistics of every FSR 4 pass (fsr4-bench --stats) |
 | `BB_FUSE_GAMMA_PASS` | =0: disable Pack #2 Pass Fusion of ps_38d65b32 display gamma LUT into Presenter EncodePass |
 | `BB_GAME_ASSERT_STOP` | =1: the game's known harmless asserts stop it, as before |
+| `BB_GAME_ENGINE_MAX` | =idx: last active function index for gpu/game_engine/ bisection (default N-1) |
+| `BB_GAME_ENGINE_MIN` | =idx: first active function index for gpu/game_engine/ bisection (default 0) |
+| `BB_GAME_ENGINE_MODULES` | =mod,...: module prefix filter for gpu/game_engine/ bisection (default all) |
 | `BB_GAME_HUGE` | =0 (tests): no huge pages for the game's image |
 | `BB_GAME_MENU_TRACE` | =1: how often the game asks for the port's menu texts |
 | `BB_GAME_PROFILE` | =none: no game profile (hooks, fixes), the plain runtime |
@@ -558,6 +616,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GX_SKIP_MAX` | =N: upper bound for native GX draw skip bisection |
 | `BB_GX_SKIP_MIN` | =N: lower bound for native GX draw skip bisection |
 | `BB_GX_SKIP_MODS` | =03,04,05,06,07: optional module filter restricting BB_GX_SKIP_MIN..MAX so core 01/02 stay intact |
+| `BB_HAVOK_EXTRA_WORKERS` | =0..2: Extra PC Havok worker threads beyond PS4 5 (default 0; max 7 workers / 8 total threads = hkpMultithreadedSimulation 8-slot cap) |
 | `BB_HEAP_DUMP` | =addr,...: those guest objects and the ones they point to |
 | `BB_HEAP_FIND` | =hex value: once, 60 s in, where the game's data holds that value |
 | `BB_HEAP_HOOKS` | =0 (bisecting): the heap's ranges not reported |
@@ -612,6 +671,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_NATIVE_STREAM_MASK` | =0xFF: Stage 5 NativeStream sub-feature bitmask (0x01 BeginRP, 0x02 SrvFast, 0x04 SmpFast, 0x08 DynDelta, 0x10 BatchOvr, 0x20 ReuseVB, 0x40 RawPm4Intern, 0x80 SteadyPassMemo; default 0xFF) |
 | `BB_NATIVE_STREAM_SHADOW` | =1: Stage 5 shadow parity & specSkip verification audit (default 0) |
 | `BB_NATIVE_VK_MASK` | =hex: Native Vulkan resource bitmask (bit 0 = N1 buffers, bit 1 = N2 textures) |
+| `BB_NET_GEN` | network module generation selector (legacy compatibility) |
 | `BB_NGX_LOG` | =1 / 2: NVIDIA NGX log into the port's (2: verbose) |
 | `BB_NULL_GPU` | =1: no GPU work at all (tests) |
 | `BB_OBJECT_MOTION_ALL` | =1: the old broad object motion selection (A/B) |
@@ -626,6 +686,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_PAD_REPLAY` | =file: plays a BB_PAD_RECORD recording |
 | `BB_PAD_TAP_TEST` | =ms: the right stick fully right for that long (#325) |
 | `BB_PAD_TRACE` | =1 / 2: gamepad buttons and touches as read (2: every sample) |
+| `BB_PAD_VIBRATION_LOG` | =1: log each controller rumble request (large/small motor) and SDL result |
 | `BB_PAGED_COPY_CROSSING` | =0 (tests): copy programs paged for size alone are not paged |
 | `BB_PAGED_VERIFY` | =1: verify every block a paged binding reads |
 | `BB_PARTIAL_TRACE` | set: partial image refreshes |
@@ -642,13 +703,14 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_POOL_WATCH` | =1: watch of the game's pool corruption (#32) |
 | `BB_PRESENT_DUMP_COUNT` | =N: BB_PRESENT_DUMP_TRIGGER saves N consecutive frames |
 | `BB_PRESENT_DUMP_TRIGGER` | =file: creating it saves the presented frame with the UI |
-| `BB_PRESET_FILE` | =file: 'preset [output [upscaler [aspect]]]' read about once a second (scripted tests) |
+| `BB_PRESET_FILE` | =file: 'preset [output [upscaler [aspect [aa_mode]]]]' read about once a second (scripted tests) |
 | `BB_PRODUCER_CHECK` | =1: command producer checks (the launcher's crash diagnostics) |
 | `BB_PROMPT_TRACE` | =1: key guide icon textures found for button prompts |
 | `BB_READBACK_LOG` | =path: the newest GPU-written bindings behind readbacks |
 | `BB_READ_SAMPLE` | =spec: sampling of which guest memory the CPU reads |
 | `BB_RECORDER_TRACE` | =1: most frequent command buffer callers every 2000 calls |
 | `BB_REGS_CHECK` | set: registers compared with the defaults after a reset |
+| `BB_REMO_TRACE` | =1: log per-frame cutscene (SprjRemo/Fade/ToneMap/pacer) state transitions to stdout |
 | `BB_RESIDENCY_MIX` | =1 / 2: bindings per kind every 2 s |
 | `BB_RESIDENCY_REPORT` | =file: when it appears, blocks bound in place and why they have no VRAM copy |
 | `BB_RESIDENCY_VRAM_LIMIT_MB` | =N (tests): pretend VRAM ends at N MiB |
@@ -707,6 +769,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_TRACE_CB` | =hash: how that shader's constant buffers were bound |
 | `BB_TRACE_CB_LIST` | =hash,...: BB_TRACE_CB for several shaders |
 | `BB_TRACE_CB_RANGE` | =lo-hi: constant buffer bindings over that range |
+| `BB_TRACE_FRAMES` | =N (seconds, 5..120): auto-record a per-frame JSON frametime trace into logs/frametime_*.json once gameplay starts |
 | `BB_TRACE_GPU_INPUTS` | =vs hash: the traced draw's buffer ranges, dumped at the display pass |
 | `BB_TRACE_PIPELINE` | =vs hash: that draw's pipeline handle and push data |
 | `BB_TRACE_SEMA` | set: blocking semaphore waits (deadlocks) |
