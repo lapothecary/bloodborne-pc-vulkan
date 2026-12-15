@@ -7560,11 +7560,17 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                                             xpbd.stretch_hist[5]) /
                                      double(tot_links);
                     }
+                    const double pre4f_over15_pct =
+                        xpbd.pre4f_links_total > 0
+                            ? (100.0 * double(xpbd.pre4f_links_over15) /
+                               double(xpbd.pre4f_links_total))
+                            : 0.0;
                     AppendLogFmt(
                         log_out,
                         "ClothXPBD/f: calls=%.1f (re=%llu lod=%.1f) | sub=%.2f | sim=%.3f ms (%.1f us/call) | "
-                        "free_str: p99%s >15%%=%.2f%% max=%.1f%%(p=%u,L=%.0fmm) | "
-                        "res_pen=%.2fmm(gt20=%llu) | aero_skip=%.0f%% | ccd_skip=%.0f%%\n",
+                        "free_str: p99%s >15%%=%.2f%%(pre4f=%.2f%%) max=%.1f%%(%c,%s,p=%u,L=%.0fmm|pre4f=%.1f%%) "
+                        "wake=%.1f%%(p=%u) | pen: pre4g=%.1fmm(gt20=%llu) res=%.2fmm | "
+                        "aero_skip=%.0f%% | ccd_skip=%.0f%%\n",
                         double(xpbd.sim_calls) * inv_f,
                         static_cast<unsigned long long>(xpbd.reinit_calls),
                         double(xpbd.lod_throttled_calls) * inv_f,
@@ -7573,11 +7579,18 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         double(xpbd.sim_ns_total) * 1e-3 * inv_c,
                         p99_bucket,
                         over15_pct,
+                        pre4f_over15_pct,
                         xpbd.free_max_stretch_pct,
+                        xpbd.worst_stretch_is_tether ? 'T' : 'D',
+                        xpbd.worst_stretch_has_pin ? "PF" : "FF",
                         xpbd.worst_stretch_npart,
                         xpbd.worst_stretch_rest_mm,
+                        xpbd.pre4f_max_stretch_pct,
+                        xpbd.wake_max_stretch_pct,
+                        xpbd.wake_stretch_npart,
+                        xpbd.pre4g_pen_mm,
+                        static_cast<unsigned long long>(xpbd.pre4g_pen_gt20_verts),
                         xpbd.post_res_pen_mm,
-                        static_cast<unsigned long long>(xpbd.post_res_pen_gt20_verts),
                         aero_skip_pct,
                         ccd_skip_pct);
                 }

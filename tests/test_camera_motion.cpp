@@ -2469,6 +2469,20 @@ int main() {
         std::fflush(stdout);
         assert(lra_spread_mm < 0.15 && std::max({pk30, pk60, pk170}) < 2.0);
         assert(nolra_eq_30_pct < 5.0 && nolra_eq_170_pct < 5.0);
+
+        // Distant LOD-throttled NPCs (e.g. 2-frame LOD at 170 Hz = 11.76 ms / 85 Hz) use the
+        // 60 Hz substep target so they keep 1 substep without burning 2x CPU on background cloth:
+        assert(BbClothExp::SelectXpbdSubstepsWithHysteresis(1.0 / 85.0, 0, 1.0 / 60.0) == 1);
+        assert(BbClothExp::SelectXpbdSubstepsWithHysteresis(1.0 / 60.0, 1, 1.0 / 60.0) == 1);
+        assert(BbClothExp::SelectXpbdSubstepsWithHysteresis(1.0 / 42.5, 1, 1.0 / 60.0) == 2);
+        assert(BbClothExp::SelectXpbdSubstepsWithHysteresis(1.0 / 30.0, 2, 1.0 / 60.0) == 2);
+        // CompressibleLink `cset_reps` parity: `c2630` (ps4_sub=1, reps=4) matches `c2632`
+        // (ps4_sub=2, reps=1) identically when dividing `weave_stencil` by `cset_reps`:
+        const double alpha_c2630 = BbClothExp::ComputeXpbdMeshCalibratedCompliance(
+            1.0, 99.6, 1.0 / 30.0, 0.24 / 4.0, 1.0);
+        const double alpha_c2632 = BbClothExp::ComputeXpbdMeshCalibratedCompliance(
+            1.0, 99.6, 1.0 / 60.0, 0.24 / 1.0, 1.0);
+        assert(std::fabs(alpha_c2630 - alpha_c2632) < 1e-9);
     }
 
     vmaDestroyBuffer(instance.GetAllocator(),staging,allocation);

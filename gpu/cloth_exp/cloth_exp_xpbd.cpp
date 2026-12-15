@@ -78,10 +78,21 @@ struct XpbdTelemetryAccum {
     std::atomic<std::uint64_t> ccd_substeps{0};
     std::atomic<std::uint64_t> ccd_skipped{0};
     std::atomic<std::uint64_t> stretch_hist[6]{};
-    // Packed steady-state peak free-cloth stretch: upper 32 bits = permille of % (0.001%),
-    // lower 32 bits = (n_part << 16) | rest_len_tenth_mm (lock-free atomic max).
+    // Pre-collision (`after 4e`, before `4f/4g`) steady stretch comparison:
+    std::atomic<std::uint64_t> pre4f_links_total{0};
+    std::atomic<std::uint64_t> pre4f_links_over15{0};
+    std::atomic<std::uint64_t> pre4f_max_stretch_permille{0};
+    // Packed peak free-cloth stretch (lock-free atomic max):
+    //   bits 63..32: stretch_pct * 1000 (0.001% precision)
+    //   bit  31:     is_tether (0 = dist, 1 = tether)
+    //   bit  30:     has_pin_end (1 = PF, 0 = FF)
+    //   bits 29..16: n_part (clamped <= 16383)
+    //   bits 15..0:  rest_len in tenths of mm (rest_m * 10000)
     std::atomic<std::uint64_t> free_max_stretch_packed{0};
-    // Post-solve residual skin penetration (measured AFTER all constraint & step-4g passes):
+    std::atomic<std::uint64_t> wake_max_stretch_packed{0};
+    // Pre-4g (`LocalRange` minNormalDist push) & post-4g residual skin penetration:
+    std::atomic<std::uint64_t> pre4g_pen_um{0};
+    std::atomic<std::uint64_t> pre4g_pen_gt20_verts{0};
     std::atomic<std::uint64_t> post_res_pen_um{0};
     std::atomic<std::uint64_t> post_res_pen_gt20_verts{0};
 };
@@ -189,6 +200,7 @@ struct XpbdInstanceState {
     bool is_strap_or_proxy = false;
     std::uint64_t last_world_seq = 0;
     std::int64_t last_sim_ns = 0;
+    std::uint32_t steady_frames = 0;
 
     double anchor_w[3]{0.0, 0.0, 0.0};
     double ps4_sdt = 1.0 / 30.0;
@@ -867,6 +879,8 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim) {
             //   +0x00 u16 pA, +0x02 u16 pB, +0x04 restLen (max), +0x08 compLen (min), +0x0c stiff
             const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
             const u8* link = *reinterpret_cast<const u8* const*>(cset + 0x20);
+            const double comp_stencil =
+                weave_stencil / static_cast<double>(std::max(1, cset_reps));
             for (std::int32_t i = 0; i < cnt; ++i, link += 0x10u) {
                 const std::uint16_t pa = *reinterpret_cast<const std::uint16_t*>(link + 0x00);
                 const std::uint16_t pb = *reinterpret_cast<const std::uint16_t*>(link + 0x02);
@@ -885,7 +899,7 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim) {
                 const double k_raw =
                     fold_multi_exec(double(stiff) * w_sum * elastic_game_base, cset_reps);
                 const double alpha = ComputeXpbdMeshCalibratedCompliance(
-                    k_raw, w_sum, ps4_sdt, weave_stencil, 1.0);
+                    k_raw, w_sum, ps4_sdt, comp_stencil, 1.0);
                 st.dist_constraints.push_back(XpbdDistConstraint{
                     .p_a = pa,
                     .p_b = pb,
@@ -1453,7 +1467,8 @@ void PrepareXpbdLocalRangesForFrame(XpbdInstanceState& st, u8* ctx, bool reinit)
 ///     hard `minNormalDist` skin floor (and `stiffness >= 0.999` hard torso cages).
 void SolveXpbdLocalRangesFp64(XpbdInstanceState& st, double frac_cur, int xpbd_substeps,
                               double sdt, bool include_outer_envelope,
-                              double* io_max_skin_pen_m = nullptr) noexcept {
+                              double* io_max_skin_pen_m = nullptr,
+                              std::uint64_t* io_pen_gt20_verts = nullptr) noexcept {
     if (st.local_ranges.empty()) {
         return;
     }
@@ -1601,6 +1616,9 @@ void SolveXpbdLocalRangesFp64(XpbdInstanceState& st, double frac_cur, int xpbd_s
                     const double push = min_nd - n_dist;
                     if (io_max_skin_pen_m != nullptr && push > *io_max_skin_pen_m) {
                         *io_max_skin_pen_m = push;
+                    }
+                    if (io_pen_gt20_verts != nullptr && push > 0.020) {
+                        ++(*io_pen_gt20_verts);
                     }
                     p[0] += wn[0] * push;
                     p[1] += wn[1] * push;
@@ -2005,7 +2023,8 @@ void SyncXpbdAnchorAndStateLocked(XpbdInstanceState& st, u8* ctx, float* cur_pos
     const double adz = new_anchor_w[2] - st.anchor_w[2];
     const bool teleported = (adx * adx + ady * ady + adz * adz) > XpbdConfig::kTeleportDist2;
 
-    const bool did_reinit = !st.initialized || teleported || stale_gap || st.mode_resumed;
+    const bool hard_reset = !st.initialized || teleported || stale_gap;
+    const bool did_reinit = hard_reset || st.mode_resumed;
     if (did_reinit) {
         st.anchor_w[0] = new_anchor_w[0];
         st.anchor_w[1] = new_anchor_w[1];
@@ -2038,7 +2057,11 @@ void SyncXpbdAnchorAndStateLocked(XpbdInstanceState& st, u8* ctx, float* cur_pos
         }
         st.initialized = true;
         st.mode_resumed = false;
+        st.steady_frames = 0;
     } else {
+        if (st.steady_frames < 0xffffu) {
+            ++st.steady_frames;
+        }
         for (std::int32_t i = 0; i < n_part; ++i) {
             const std::size_t i3 = std::size_t(i) * 3u;
             st.x_loc[i3 + 0u] -= adx;
@@ -2064,11 +2087,11 @@ void SyncXpbdAnchorAndStateLocked(XpbdInstanceState& st, u8* ctx, float* cur_pos
 
     PrepareXpbdLocalRangesForFrame(st, ctx, did_reinit);
 
-    // When a cloth spawns, teleports, or wakes from LOD culling (`did_reinit == true`), Havok's
-    // free-particle `cur_pos_f` may still sit at the old culled spot (meters away from the live
-    // character!). Snap any stale free vertex cleanly onto its live `LocalRange` reference pose.
-    // Cap `snap_r` at `0.45 m` because several layers author huge sentinel `max_dist` values
-    // (`c2630`: `3.0 m`, `bd_m_2200` `p=272` `LR #2`: `1e6 m`)!
+    // When a cloth spawns, teleports, or wakes from >150 ms LOD culling (`hard_reset == true`),
+    // Havok's free-particle `cur_pos_f` sits at the old culled spot (causing `wake = 522-677%`
+    // transients when vertices lag 0.25-0.45 m behind). Reset all `LocalRange` free vertices
+    // directly onto the live skinned reference pose (`lr.cur_ref_p`) matching Havok's own reset.
+    // On live A/B `mode_resumed` (`!hard_reset`), keep the live pose with a `<= 0.45 m` sanity snap.
     if (did_reinit) {
         for (const XpbdLocalRangeSet& lr : st.local_ranges) {
             if (!lr.cur_valid) {
@@ -2084,16 +2107,19 @@ void SyncXpbdAnchorAndStateLocked(XpbdInstanceState& st, u8* ctx, float* cur_pos
                 const std::size_t p3 = std::size_t(e.p_idx) * 3u;
                 const std::size_t i3 = i * 3u;
                 const double* rp = &lr.cur_ref_p[i3];
-                const double dx = st.x_loc[p3 + 0u] - rp[0];
-                const double dy = st.x_loc[p3 + 1u] - rp[1];
-                const double dz = st.x_loc[p3 + 2u] - rp[2];
-                const double snap_r = std::clamp(double(e.max_dist) + 0.10, 0.25, 0.45);
-                bool need_snap = (dx * dx + dy * dy + dz * dz > snap_r * snap_r);
-                if (!need_snap && has_normals) {
-                    const double* wn = &lr.cur_wn[i3];
-                    const double n_dist = dx * wn[0] + dy * wn[1] + dz * wn[2];
-                    if (n_dist < double(e.min_normal_dist) - 0.15) {
-                        need_snap = true;
+                bool need_snap = hard_reset;
+                if (!need_snap) {
+                    const double dx = st.x_loc[p3 + 0u] - rp[0];
+                    const double dy = st.x_loc[p3 + 1u] - rp[1];
+                    const double dz = st.x_loc[p3 + 2u] - rp[2];
+                    const double snap_r = std::clamp(double(e.max_dist) + 0.10, 0.25, 0.45);
+                    need_snap = (dx * dx + dy * dy + dz * dz > snap_r * snap_r);
+                    if (!need_snap && has_normals) {
+                        const double* wn = &lr.cur_wn[i3];
+                        const double n_dist = dx * wn[0] + dy * wn[1] + dz * wn[2];
+                        if (n_dist < double(e.min_normal_dist) - 0.15) {
+                            need_snap = true;
+                        }
                     }
                 }
                 if (need_snap) {
@@ -2676,16 +2702,33 @@ void FinalizeXpbdFrameWriteback(XpbdInstanceState& st, u8* op, u8* sim, u8* sim_
     }
 }
 
-/// Samples tensile elongation distribution & peak free-cloth stretch (`both-ends-hard` links
-/// tagged with `flags & 4u` and micro-seams `< 10 mm` excluded) plus TRUE post-solve residual
-/// skin penetration AFTER all constraint & `LocalRange` passes have completed.
-void SampleXpbdPostSolveQuality(const XpbdInstanceState& st, std::int32_t n_part,
-                                std::uint64_t out_hist[6], double& out_max_pct,
-                                double& out_rest_m, double& out_res_pen_m,
-                                std::uint64_t& out_res_pen_gt20) noexcept {
+struct XpbdStretchSample {
+    std::uint64_t hist[6]{};
+    std::uint64_t total_links = 0;
+    std::uint64_t over15_links = 0;
+    double max_pct = 0.0;
+    double rest_m = 0.0;
+    bool is_tether = false;
+    bool has_pin = false;
+};
+
+inline std::uint64_t PackXpbdStretchSample(const XpbdStretchSample& s,
+                                           std::int32_t n_part) noexcept {
+    const auto st_x1000 = static_cast<std::uint64_t>(std::min(s.max_pct * 1000.0, 4.0e9));
+    const auto tether_bit = s.is_tether ? (1ULL << 31u) : 0ULL;
+    const auto pin_bit = s.has_pin ? (1ULL << 30u) : 0ULL;
+    const auto np_clamped = static_cast<std::uint64_t>(std::clamp(n_part, 0, 16383));
+    const auto rest_tenth_mm =
+        static_cast<std::uint64_t>(std::clamp(s.rest_m * 10000.0, 0.0, 65535.0));
+    return (st_x1000 << 32u) | tether_bit | pin_bit | (np_clamped << 16u) | rest_tenth_mm;
+}
+
+/// Evaluates free-cloth tensile stretch (`both-ends-hard` links tagged with `flags & 4u` and
+/// micro-seams `< 10 mm` excluded) for both pre-collision (`after 4e`) and post-solve (`after 4g`).
+void SampleXpbdFreeStretch(const XpbdInstanceState& st, XpbdStretchSample& out) noexcept {
+    out = XpbdStretchSample{};
     double max_ratio = 0.0;
-    double best_rest = 0.0;
-    auto check_list = [&](const std::vector<XpbdDistConstraint>& list) {
+    auto check_list = [&](const std::vector<XpbdDistConstraint>& list, bool is_tether) {
         for (const XpbdDistConstraint& dc : list) {
             if ((dc.flags & 6u) != 0u || !(dc.target_len >= 0.010)) {
                 continue; // skip uni_min (2) and both-ends-hard (4)
@@ -2702,28 +2745,42 @@ void SampleXpbdPostSolveQuality(const XpbdInstanceState& st, std::int32_t n_part
                 pct = stretch * 100.0;
                 if (stretch > max_ratio) {
                     max_ratio = stretch;
-                    best_rest = dc.target_len;
+                    out.rest_m = dc.target_len;
+                    out.is_tether = is_tether;
+                    out.has_pin =
+                        (st.pin_mask[dc.p_a] != 0u || st.pin_mask[dc.p_b] != 0u);
                 }
             }
+            ++out.total_links;
             if (pct <= 2.0) {
-                ++out_hist[0];
+                ++out.hist[0];
             } else if (pct <= 5.0) {
-                ++out_hist[1];
+                ++out.hist[1];
             } else if (pct <= 15.0) {
-                ++out_hist[2];
+                ++out.hist[2];
             } else if (pct <= 50.0) {
-                ++out_hist[3];
+                ++out.hist[3];
+                ++out.over15_links;
             } else if (pct <= 100.0) {
-                ++out_hist[4];
+                ++out.hist[4];
+                ++out.over15_links;
             } else {
-                ++out_hist[5];
+                ++out.hist[5];
+                ++out.over15_links;
             }
         }
     };
-    check_list(st.dist_constraints);
-    check_list(st.tether_constraints);
-    out_max_pct = max_ratio * 100.0;
-    out_rest_m = best_rest;
+    check_list(st.dist_constraints, false);
+    check_list(st.tether_constraints, true);
+    out.max_pct = max_ratio * 100.0;
+}
+
+/// Samples tensile elongation distribution & peak free-cloth stretch plus TRUE post-solve residual
+/// skin penetration AFTER all constraint & `LocalRange` passes have completed.
+void SampleXpbdPostSolveQuality(const XpbdInstanceState& st, std::int32_t n_part,
+                                XpbdStretchSample& out_stretch, double& out_res_pen_m,
+                                std::uint64_t& out_res_pen_gt20) noexcept {
+    SampleXpbdFreeStretch(st, out_stretch);
 
     // Measure TRUE post-solve residual skin penetration across all `LocalRange` sets AFTER `4g`:
     double max_pen = 0.0;
@@ -2780,11 +2837,31 @@ XpbdTelemetrySnapshot Xpbd_ConsumeTelemetrySnapshot() noexcept {
         snap.stretch_hist[b] =
             g_xpbd_telemetry.stretch_hist[b].exchange(0, std::memory_order_relaxed);
     }
+    snap.pre4f_links_total =
+        g_xpbd_telemetry.pre4f_links_total.exchange(0, std::memory_order_relaxed);
+    snap.pre4f_links_over15 =
+        g_xpbd_telemetry.pre4f_links_over15.exchange(0, std::memory_order_relaxed);
+    snap.pre4f_max_stretch_pct =
+        static_cast<double>(
+            g_xpbd_telemetry.pre4f_max_stretch_permille.exchange(0, std::memory_order_relaxed)) *
+        0.001;
     const std::uint64_t sp =
         g_xpbd_telemetry.free_max_stretch_packed.exchange(0, std::memory_order_relaxed);
     snap.free_max_stretch_pct = static_cast<double>(sp >> 32u) * 0.001;
-    snap.worst_stretch_npart = static_cast<std::uint32_t>((sp >> 16u) & 0xffffu);
+    snap.worst_stretch_is_tether = ((sp >> 31u) & 1u) != 0u;
+    snap.worst_stretch_has_pin = ((sp >> 30u) & 1u) != 0u;
+    snap.worst_stretch_npart = static_cast<std::uint32_t>((sp >> 16u) & 0x3fffu);
     snap.worst_stretch_rest_mm = static_cast<double>(sp & 0xffffu) * 0.1;
+    const std::uint64_t wp =
+        g_xpbd_telemetry.wake_max_stretch_packed.exchange(0, std::memory_order_relaxed);
+    snap.wake_max_stretch_pct = static_cast<double>(wp >> 32u) * 0.001;
+    snap.wake_stretch_npart = static_cast<std::uint32_t>((wp >> 16u) & 0x3fffu);
+    snap.pre4g_pen_mm =
+        static_cast<double>(
+            g_xpbd_telemetry.pre4g_pen_um.exchange(0, std::memory_order_relaxed)) *
+        0.001;
+    snap.pre4g_pen_gt20_verts =
+        g_xpbd_telemetry.pre4g_pen_gt20_verts.exchange(0, std::memory_order_relaxed);
     snap.post_res_pen_mm =
         static_cast<double>(
             g_xpbd_telemetry.post_res_pen_um.exchange(0, std::memory_order_relaxed)) *
@@ -3053,10 +3130,13 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
     const std::int32_t total_col_count = UpdateXpbdCollidersForFrameLocked(
         *st, sim, sim_data, ctx, eff_dt, teleported || stale_gap, n_inst_col, has_landscape);
 
-    // Phase 3: Small-Steps XPBD substep selection (`120 Hz` `[1, 4]` with +/-15% hysteresis):
+    // Phase 3: Small-Steps XPBD substep selection (`120 Hz` `[1, 4]` for active player/nearby
+    // cloths, `60 Hz` `[1, 4]` for distance-LOD throttled distant NPCs updated every 2-3 frames):
     const double ema_alpha = std::clamp(static_cast<double>(eff_dt) / (1.0 / 30.0), 0.05, 1.0);
     st->smooth_dt += (static_cast<double>(eff_dt) - st->smooth_dt) * ema_alpha;
-    st->active_substeps = SelectXpbdSubstepsWithHysteresis(st->smooth_dt, st->active_substeps);
+    const double substep_target_sdt = lod_throttled ? (1.0 / 60.0) : (1.0 / 120.0);
+    st->active_substeps = SelectXpbdSubstepsWithHysteresis(st->smooth_dt, st->active_substeps,
+                                                           substep_target_sdt);
     const int xpbd_substeps = st->active_substeps;
 
     const double sdt_d = static_cast<double>(eff_dt) / static_cast<double>(xpbd_substeps);
@@ -3094,6 +3174,13 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
 
     std::uint64_t aero_ran_cnt = 0;
     std::uint64_t ccd_ran_cnt = 0;
+    const bool sample_steady = (!did_reinit && st->steady_frames >= 16u && (wseq & 15u) == 0u);
+    const bool sample_wake = (!did_reinit && st->steady_frames >= 1u && st->steady_frames < 16u &&
+                              (st->steady_frames == 1u || (wseq & 15u) == 0u));
+    XpbdStretchSample pre4f_sample{};
+    bool has_pre4f_sample = false;
+    double pre4g_pen_m = 0.0;
+    std::uint64_t pre4g_gt20 = 0;
 
     // Phase 4: Small-Steps XPBD simulation loop:
     for (int s = 0; s < xpbd_substeps; ++s) {
@@ -3198,6 +3285,11 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
         SolveXpbdConstraintsSubstep(*st, frac_cur, xpbd_substeps, sdt_d, inv_sdt2, bend_comp_scale,
                                     weave_comp_scale, zeta_scale, bend_zeta);
 
+        if (sample_steady && s == xpbd_substeps - 1) {
+            SampleXpbdFreeStretch(*st, pre4f_sample);
+            has_pre4f_sample = true;
+        }
+
         // 4f. Swept anti-tunneling + local-space Havok `collideParticles` + inelastic clamp:
         bool ccd_ran = false;
         ResolveXpbdCollisionsSubstep(*st, op, ctx, sim, sim_data, cur_pos_f, prev_pos_f,
@@ -3209,8 +3301,11 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
         }
 
         // 4g. Hard `minNormalDist` skin anti-clip floor ONLY (never re-yank outer `maxDist`):
+        const bool track_pre4g = (sample_steady && s == xpbd_substeps - 1);
         SolveXpbdLocalRangesFp64(*st, frac_cur, xpbd_substeps, sdt_d,
-                                 /*include_outer_envelope=*/false, nullptr);
+                                 /*include_outer_envelope=*/false,
+                                 track_pre4g ? &pre4g_pen_m : nullptr,
+                                 track_pre4g ? &pre4g_gt20 : nullptr);
 
         // 4i. Update explicit FP64 particle velocities & peak speed for idle aero early-out:
         const double inv_sdt = 1.0 / sdt_d;
@@ -3249,32 +3344,44 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
         st->max_free_speed2 = max_v2;
     }
 
-    // Sample post-solve free-cloth stretch histogram + true residual skin penetration BEFORE
-    // `FinalizeXpbdFrameWriteback` swaps `LocalRange` caches (1 in 16 steady frames -> ~0 us):
-    if (!did_reinit && (wseq & 15u) == 0u) {
-        std::uint64_t local_hist[6]{};
-        double stretch_pct = 0.0;
-        double rest_m = 0.0;
+    // Sample post-solve free-cloth stretch histogram (`steady` vs `wake`, `pre4f` vs `post`) +
+    // pre-4g & post-4g skin penetration BEFORE `FinalizeXpbdFrameWriteback` swaps `LocalRange`:
+    if (sample_steady) {
+        if (has_pre4f_sample) {
+            if (pre4f_sample.total_links > 0) {
+                g_xpbd_telemetry.pre4f_links_total.fetch_add(pre4f_sample.total_links,
+                                                             std::memory_order_relaxed);
+            }
+            if (pre4f_sample.over15_links > 0) {
+                g_xpbd_telemetry.pre4f_links_over15.fetch_add(pre4f_sample.over15_links,
+                                                              std::memory_order_relaxed);
+            }
+            if (pre4f_sample.max_pct > 0.0) {
+                AtomicFetchMax(
+                    g_xpbd_telemetry.pre4f_max_stretch_permille,
+                    static_cast<std::uint64_t>(std::min(pre4f_sample.max_pct * 1000.0, 4.0e9)));
+            }
+        }
+        XpbdStretchSample post_sample{};
         double res_pen_m = 0.0;
         std::uint64_t res_pen_gt20 = 0;
-        SampleXpbdPostSolveQuality(*st, n_part, local_hist, stretch_pct, rest_m, res_pen_m,
-                                   res_pen_gt20);
+        SampleXpbdPostSolveQuality(*st, n_part, post_sample, res_pen_m, res_pen_gt20);
         for (int b = 0; b < 6; ++b) {
-            if (local_hist[b] > 0) {
-                g_xpbd_telemetry.stretch_hist[b].fetch_add(local_hist[b],
+            if (post_sample.hist[b] > 0) {
+                g_xpbd_telemetry.stretch_hist[b].fetch_add(post_sample.hist[b],
                                                            std::memory_order_relaxed);
             }
         }
-        if (stretch_pct > 0.0) {
-            const auto st_x1000 =
-                static_cast<std::uint64_t>(std::min(stretch_pct * 1000.0, 4.0e9));
-            const auto rest_tenth_mm =
-                static_cast<std::uint64_t>(std::clamp(rest_m * 10000.0, 0.0, 65535.0));
-            const auto np_clamped =
-                static_cast<std::uint64_t>(std::clamp(n_part, 0, 65535));
-            const std::uint64_t packed =
-                (st_x1000 << 32u) | (np_clamped << 16u) | rest_tenth_mm;
-            AtomicFetchMax(g_xpbd_telemetry.free_max_stretch_packed, packed);
+        if (post_sample.max_pct > 0.0) {
+            AtomicFetchMax(g_xpbd_telemetry.free_max_stretch_packed,
+                           PackXpbdStretchSample(post_sample, n_part));
+        }
+        if (pre4g_pen_m > 0.0) {
+            AtomicFetchMax(g_xpbd_telemetry.pre4g_pen_um,
+                           static_cast<std::uint64_t>(std::min(pre4g_pen_m * 1e6, 4.0e9)));
+        }
+        if (pre4g_gt20 > 0) {
+            g_xpbd_telemetry.pre4g_pen_gt20_verts.fetch_add(pre4g_gt20, std::memory_order_relaxed);
         }
         if (res_pen_m > 0.0) {
             AtomicFetchMax(g_xpbd_telemetry.post_res_pen_um,
@@ -3283,6 +3390,13 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
         if (res_pen_gt20 > 0) {
             g_xpbd_telemetry.post_res_pen_gt20_verts.fetch_add(res_pen_gt20,
                                                                std::memory_order_relaxed);
+        }
+    } else if (sample_wake) {
+        XpbdStretchSample wake_sample{};
+        SampleXpbdFreeStretch(*st, wake_sample);
+        if (wake_sample.max_pct > 0.0) {
+            AtomicFetchMax(g_xpbd_telemetry.wake_max_stretch_packed,
+                           PackXpbdStretchSample(wake_sample, n_part));
         }
     }
 

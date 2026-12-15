@@ -44,13 +44,27 @@ struct XpbdTelemetrySnapshot {
     std::uint64_t aero_skipped = 0;
     std::uint64_t ccd_substeps = 0;
     std::uint64_t ccd_skipped = 0;
-    // Free-cloth tensile stretch histogram (`both-ends-hard` skin-pinned links excluded):
+    // Free-cloth tensile stretch histogram on steady instances (`steady_frames >= 16`,
+    // `both-ends-hard` skin-pinned links excluded):
     // [0]: <=2%, [1]: 2..5%, [2]: 5..15%, [3]: 15..50%, [4]: 50..100%, [5]: >100%
     std::uint64_t stretch_hist[6]{};
+    // Pre-collision (`after 4e`, before `4f/4g`) steady stretch comparison to isolate constraint
+    // stretch from collision/LocalRange push separation:
+    std::uint64_t pre4f_links_total = 0;
+    std::uint64_t pre4f_links_over15 = 0;
+    double pre4f_max_stretch_pct = 0.0;
+    // Steady-state (`steady_frames >= 16`) worst free link after `4f/4g`:
     double free_max_stretch_pct = 0.0;
     std::uint32_t worst_stretch_npart = 0;
     double worst_stretch_rest_mm = 0.0;
-    // True post-solve residual skin penetration (measured AFTER all constraint & LocalRange passes):
+    bool worst_stretch_is_tether = false;
+    bool worst_stretch_has_pin = false;
+    // Post-reinit wake transient (`1 <= steady_frames < 16`) peak free stretch:
+    double wake_max_stretch_pct = 0.0;
+    std::uint32_t wake_stretch_npart = 0;
+    // Pre-4g (`LocalRange` minNormalDist push magnitude) & post-4g residual skin penetration:
+    double pre4g_pen_mm = 0.0;
+    std::uint64_t pre4g_pen_gt20_verts = 0;
     double post_res_pen_mm = 0.0;
     std::uint64_t post_res_pen_gt20_verts = 0;
 };
@@ -326,19 +340,21 @@ inline void ClampXpbdInelasticPushFp64(const double pre_x[3], const double post_
     }
 }
 
-/// Selects Small-Steps XPBD substep count in `[1, 4]` (`target_sdt = 1/120 s` = `8.333 ms`) with
-/// `+/-15%` deadband hysteresis around `prev_substeps` so minor frame-time variance (e.g. 60/85/90/120
-/// FPS) never toggles substeps from frame to frame. At >=120 FPS native (`smooth_dt <= 8.333 ms`,
-/// including 144/165/170/240 Hz), 1 substep already runs at or finer than the 120 Hz Small-Steps target.
-inline int SelectXpbdSubstepsWithHysteresis(double smooth_dt, int prev_substeps) noexcept {
-    constexpr double kTargetSdt = 1.0 / 120.0; // 8.333 ms
-    const int raw_cld = static_cast<int>(std::ceil(smooth_dt / kTargetSdt));
+/// Selects Small-Steps XPBD substep count in `[1, 4]` for `target_sdt` (default `1/120 s` =
+/// `8.333 ms` for active player/nearby cloth; `1/60 s` = `16.667 ms` for distance-LOD throttled
+/// distant NPCs) with `+/-15%` deadband hysteresis around `prev_substeps` so minor frame-time
+/// variance never toggles substeps from frame to frame. At >=120 FPS native (`smooth_dt <= 8.333 ms`),
+/// 1 substep already runs at or finer than the 120 Hz Small-Steps target.
+inline int SelectXpbdSubstepsWithHysteresis(double smooth_dt, int prev_substeps,
+                                            double target_sdt = 1.0 / 120.0) noexcept {
+    const double t_sdt = (target_sdt > 1e-4) ? target_sdt : (1.0 / 120.0);
+    const int raw_cld = static_cast<int>(std::ceil(smooth_dt / t_sdt));
     const int raw_sub = (raw_cld < 1) ? 1 : ((raw_cld > 4) ? 4 : raw_cld);
     if (prev_substeps < 1 || prev_substeps > 4) {
         return raw_sub;
     }
-    const double upper_dt = static_cast<double>(prev_substeps) * kTargetSdt * 1.15;
-    const double lower_dt = static_cast<double>(prev_substeps - 1) * kTargetSdt * 0.85;
+    const double upper_dt = static_cast<double>(prev_substeps) * t_sdt * 1.15;
+    const double lower_dt = static_cast<double>(prev_substeps - 1) * t_sdt * 0.85;
     if (smooth_dt > upper_dt || (prev_substeps > 1 && smooth_dt < lower_dt)) {
         return raw_sub;
     }
