@@ -174,6 +174,8 @@ public:
         has_last_shown_ = false;
         vblank_slot_ns_ = 0;
         has_vblank_slot_ = false;
+        vblank_q2_streak_ = 0;
+        vblank_drain_cooldown_ = 0;
         nudge_frames_left_ = 0;
         nudge_step_ns_ = 0;
         last_mode_ = Mode::Off;
@@ -289,11 +291,34 @@ public:
                 return target_ns;
             }
 
-            // Steady-state rigid grid: advance by k refreshes (or k - 1 once strictly on runaway
-            // backlog queued_before >= 3, e.g. 60.00 Hz sim feeding a 59.94 Hz / 119.88 Hz panel).
-            const double step_refreshes =
-                (queued_before >= 3u && vblank_divisor >= 2.0) ? (vblank_divisor - 1.0)
-                                                               : vblank_divisor;
+            // Steady-state rigid grid: advance by k refreshes. Drain by 1 refresh (k - 1) ONLY:
+            //   1) immediately on runaway backlog (queued_before >= 3), OR
+            //   2) once with hysteresis (8 consecutive frames at queued_before >= 2, then 24-frame
+            //      cooldown) so a queue parked at depth 2 after a cap switch or loading screen
+            //      settles smoothly to depth 1 (~16.7 ms lower input lag and more blit headroom
+            //      before draw[N+1] while preserving 1 frame of GPU clock-drop cushion and zero
+            //      14.5 <-> 18.7 ms ping-pong).
+            if (vblank_drain_cooldown_ > 0u) {
+                --vblank_drain_cooldown_;
+            }
+            if (queued_before >= 2u) {
+                if (vblank_q2_streak_ < 100u) {
+                    ++vblank_q2_streak_;
+                }
+            } else {
+                vblank_q2_streak_ = 0u;
+            }
+            const bool drain_runaway = (queued_before >= 3u && vblank_divisor >= 2.0);
+            const bool drain_parked_q2 = (queued_before >= 2u && vblank_divisor >= 2.0 &&
+                                          vblank_q2_streak_ >= 8u && vblank_drain_cooldown_ == 0u);
+            double step_refreshes = vblank_divisor;
+            if (drain_runaway || drain_parked_q2) {
+                step_refreshes = vblank_divisor - 1.0;
+                if (drain_parked_q2) {
+                    vblank_q2_streak_ = 0u;
+                    vblank_drain_cooldown_ = 24u;
+                }
+            }
             const double raw_next_d = static_cast<double>(vblank_slot_ns_) + step_refreshes * r;
             const double m_next = std::round((raw_next_d - phase0) / r);
             const std::uint64_t next_slot_ns =
@@ -321,6 +346,8 @@ public:
             return target_ns;
         }
         has_vblank_slot_ = false;
+        vblank_q2_streak_ = 0;
+        vblank_drain_cooldown_ = 0;
 
         // Mode::FullCap (non-VBlank-locked: Mailbox, Immediate, VRR, or non-divisor FIFO like 90@120)
         const std::uint64_t headroom_ns = std::min<std::uint64_t>(kHeadroomNs, period_ns / 16ull);
@@ -452,6 +479,8 @@ private:
     bool has_last_shown_ = false;
     std::uint64_t vblank_slot_ns_ = 0;
     bool has_vblank_slot_ = false;
+    std::uint32_t vblank_q2_streak_ = 0;
+    std::uint32_t vblank_drain_cooldown_ = 0;
     std::uint32_t nudge_frames_left_ = 0;
     std::uint64_t nudge_step_ns_ = 0;
     Mode last_mode_ = Mode::Off;

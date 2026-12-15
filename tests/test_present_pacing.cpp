@@ -728,6 +728,68 @@ void TestVblankRigidGridPreventsPingPongAndBoundsBacklog() {
         assert(max_q <= 3u); // Bounded queue depth even on 119.88 Hz!
         assert(double(smooth_dc) / double(kFrames - 30) >= 0.99);
     }
+
+    // Part C: parked-at-q2 repro (BobBongo 055023.json: switching 120 -> 60 FPS on 120.04 Hz
+    // leaves 2 frames buffered ahead of bb:Present). Hysteresis drain settles q = 2 -> 1 cleanly
+    // within ~60 frames (~16.7 ms lower latency), keeps 1 frame of cushion (never drains q = 1 -> 0),
+    // and produces 100% locked 16.66 ms DisplayChange with zero ping-pong afterward.
+    {
+        const double refresh_ms = 8.331;
+        const std::uint64_t refresh_ns = Ms(refresh_ms);
+        const std::uint64_t period_ns = 1'000'000'000ull / 60ull; // 16.6667 ms
+        Pacer pacer;
+        // Start bb:Present 2 full frames (~33.3 ms) behind submit_ms so initial queued_before == 2.
+        double presenter_free_ms = 133.5;
+        double prev_disp_ms = 0.0;
+        int steady_q1_or_less = 0;
+        int steady_smooth_dc = 0;
+        int steady_short_dc = 0;
+        constexpr int kFrames = 400;
+        for (int i = 0; i < kFrames; ++i) {
+            const double submit_ms = 100.0 + double(i) * (1000.0 / 60.0) + 5.0;
+            const double ready_ms = std::max(presenter_free_ms + 0.25, submit_ms + 11.5);
+            std::uint32_t q = 0;
+            for (int j = i + 1; j < kFrames; ++j) {
+                const double s = 100.0 + double(j) * (1000.0 / 60.0) + 5.0;
+                if (s <= ready_ms) {
+                    ++q;
+                } else {
+                    break;
+                }
+            }
+            const std::uint64_t ready_ns = Ms(ready_ms);
+            const std::uint64_t vb_idx = ready_ns / refresh_ns;
+            Vulkan::PresentPacing::VblankAnchor vb{};
+            vb.last_vblank_ns = vb_idx * refresh_ns;
+            vb.refresh_ns = refresh_ns;
+            vb.phase_frac = 0.25;
+            vb.active = true;
+
+            const std::uint64_t show_ns =
+                pacer.ComputeTarget(Ms(submit_ms - 5.0), ready_ns, Mode::FullCap, period_ns, q, &vb);
+            const double pres_ms = std::max(ready_ms, double(show_ns) / 1e6);
+            pacer.NoteShown(Ms(pres_ms));
+            presenter_free_ms = pres_ms + 0.30;
+
+            const double disp_ms = (std::floor(pres_ms / refresh_ms) + 1.0) * refresh_ms;
+            if (i >= 80) {
+                if (q <= 1u) {
+                    ++steady_q1_or_less;
+                }
+                const double dc = disp_ms - prev_disp_ms;
+                if (std::fabs(dc - 2.0 * refresh_ms) < 1.0) {
+                    ++steady_smooth_dc;
+                }
+                if (dc < 12.5) {
+                    ++steady_short_dc;
+                }
+            }
+            prev_disp_ms = disp_ms;
+        }
+        assert(steady_q1_or_less == kFrames - 80); // Settled cleanly from q=2 down to q<=1!
+        assert(steady_short_dc == 0);              // Zero post-settle short-DC / ping-pong!
+        assert(steady_smooth_dc == kFrames - 80);  // 100% locked 16.66 ms DisplayChange!
+    }
 }
 
 // Reproduces VK_EXT_present_timing 170 Hz Mailbox trace #847..#1543 (070631.json): a single spike
