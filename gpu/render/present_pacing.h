@@ -652,4 +652,44 @@ private:
     std::uint32_t cooldown_frames_left_ = 0;
 };
 
+/// Pure decision helper: returns true when NVIDIA Reflex vkLatencySleepNV should be skipped
+/// because the GPU has already finished the latest submitted render frame and no unpresented
+/// frames are queued (prevents CPU-bound / parity oversleep bubbles and frametime sawtoothing).
+[[nodiscard]] constexpr bool ShouldSkipNvSleepForIdleGpu(bool gpu_wake_enabled, bool fg_active,
+                                                         std::uint32_t queued_presents,
+                                                         bool has_latest_gpu_work,
+                                                         std::uint64_t completed_gpu_tick,
+                                                         std::uint64_t latest_gpu_tick) noexcept {
+    if (!gpu_wake_enabled || fg_active || queued_presents > 0u || !has_latest_gpu_work ||
+        latest_gpu_tick == 0ull) {
+        return false;
+    }
+    return completed_gpu_tick >= latest_gpu_tick;
+}
+
+/// Pure validation helper for VK_NV_low_latency2 frame reports: rejects incomplete or non-monotonic
+/// stage timestamps (e.g. unpaired async submissions) and computes valid end-to-end PC latency.
+[[nodiscard]] constexpr bool ValidateNvLatencyReport(std::uint64_t sim_start_us,
+                                                     std::uint64_t input_sample_us,
+                                                     std::uint64_t render_submit_start_us,
+                                                     std::uint64_t gpu_render_end_us,
+                                                     std::uint64_t present_end_us,
+                                                     std::uint64_t& out_pc_latency_us) noexcept {
+    const std::uint64_t start_us = sim_start_us != 0ull ? sim_start_us : input_sample_us;
+    const std::uint64_t end_us = gpu_render_end_us != 0ull ? gpu_render_end_us : present_end_us;
+    if (start_us == 0ull || end_us <= start_us) {
+        return false;
+    }
+    if (render_submit_start_us != 0ull &&
+        (render_submit_start_us < start_us || end_us < render_submit_start_us)) {
+        return false;
+    }
+    const std::uint64_t delta_us = end_us - start_us;
+    if (delta_us >= 250'000ull) {
+        return false;
+    }
+    out_pc_latency_us = delta_us;
+    return true;
+}
+
 } // namespace Vulkan::PresentPacing

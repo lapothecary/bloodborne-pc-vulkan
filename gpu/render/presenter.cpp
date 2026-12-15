@@ -659,10 +659,9 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     frame->sim_start_ns = LowLatency::LookupFrameStartNs(frame->present_id);
     SubmitInfo info{};
     info.present_id = frame->present_id;
-    LowLatency::MarkRenderSubmitStart(frame->present_id);
+    info.mark_render_submit = true;
     draw_scheduler.NoteFrameEndSubmission();
     draw_scheduler.Flush(info);
-    LowLatency::MarkRenderSubmitEnd(frame->present_id);
     LowLatency::RecordFrameGpuWork(frame->present_id, frame->ready_semaphore, frame->ready_tick);
     BbTimeline::Note(BbTimeline::PipeTask, 5, frame->ready_tick);
 

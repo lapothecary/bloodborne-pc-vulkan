@@ -687,7 +687,10 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
     const u64 exit_tsc = (did_wait || ll_slept) ? __rdtsc() : entry_tsc;
     bool have_exit_cpu = have_entry_cpu;
     const u64 exit_cpu_ns = (did_wait || ll_slept) ? ThreadCpuNs(have_exit_cpu) : entry_cpu_ns;
-    const u64 sleep_ns = exit_ns > entry_ns ? (exit_ns - entry_ns) : 0ull;
+    // Keep FPS-cap pacer sleep strictly separate from driver Low Latency sleep (Reflex / Anti-Lag 2,
+    // already measured in BbStats::low_latency_sleep_ns) so Reflex sleep never shows up as
+    // FpsCapSleep or misclassifies Bottleneck as VSync Cap when running below the FPS cap.
+    const u64 cap_sleep_ns = (did_wait && exit_ns > pace_now_ns) ? (exit_ns - pace_now_ns) : 0ull;
     if (did_wait && exit_ns > pacer_next_deadline_ns + 500'000ull) {
         const u64 over_ns = exit_ns - pacer_next_deadline_ns;
         if (window_focused.load(std::memory_order_relaxed) && !loading_burst &&
@@ -698,13 +701,13 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                 "[BB-HITCH][PACER_SLEEP] frame=%u target=%.2f ms actual=%.2f ms over=+%.2f ms "
                 "(draws=%llu)\n",
                 BbStats::frame_number.load(std::memory_order_relaxed),
-                double(target_sleep_ns) / 1e6, double(sleep_ns) / 1e6, double(over_ns) / 1e6,
+                double(target_sleep_ns) / 1e6, double(cap_sleep_ns) / 1e6, double(over_ns) / 1e6,
                 static_cast<unsigned long long>(frame_draws));
         }
         pacer_next_deadline_ns = exit_ns;
     }
-    if (sleep_ns < 500'000'000ull) {
-        BbStats::pacer_sleep_ns.fetch_add(sleep_ns, std::memory_order_relaxed);
+    if (cap_sleep_ns < 500'000'000ull) {
+        BbStats::pacer_sleep_ns.fetch_add(cap_sleep_ns, std::memory_order_relaxed);
         BbStats::pacer_frames.fetch_add(1, std::memory_order_relaxed);
     }
 

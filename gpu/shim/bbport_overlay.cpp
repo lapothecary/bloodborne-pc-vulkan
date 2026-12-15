@@ -4768,6 +4768,7 @@ struct HudSampleSlot {
     double c1_havok_ms = 0.0;
     double c1_misc_ms = 0.0;
     double fps_cap_sleep_ms = 0.0;
+    double ll_sleep_ms = 0.0;
     double main_sync_wait_ms = 0.0;
     double a_pm4_pipe_ms = 0.0;
     double a_ring_ms = 0.0;
@@ -4847,6 +4848,7 @@ struct HudSlidingWindow {
             sum.c1_havok_ms += s.c1_havok_ms;
             sum.c1_misc_ms += s.c1_misc_ms;
             sum.fps_cap_sleep_ms += s.fps_cap_sleep_ms;
+            sum.ll_sleep_ms += s.ll_sleep_ms;
             sum.main_sync_wait_ms += s.main_sync_wait_ms;
             sum.a_pm4_pipe_ms += s.a_pm4_pipe_ms;
             sum.a_ring_ms += s.a_ring_ms;
@@ -4942,6 +4944,7 @@ struct HudBreakdown {
     float c1_havok_ms = 0.0f, avg_c1_havok_ms = 0.0f;
     float c1_misc_ms = 0.0f, avg_c1_misc_ms = 0.0f;
     float fps_cap_sleep_ms = 0.0f, avg_fps_cap_sleep_ms = 0.0f;
+    float ll_sleep_ms = 0.0f, avg_ll_sleep_ms = 0.0f;
     float main_sync_wait_ms = 0.0f, avg_main_sync_wait_ms = 0.0f;
     // Stage 2: Stage A (bb:GpuComm / DirectVk RHI)
     float a_total_ms = 0.0f, avg_a_total_ms = 0.0f;
@@ -5665,6 +5668,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
     static std::uint64_t last_idle_ns = 0, last_gnm_wait_ns = 0;
     static std::uint64_t last_main_cpu_ns = 0, last_main_cpu_frames = 0;
     static std::uint64_t last_pacer_sleep_ns = 0, last_pacer_frames = 0, last_main_sync_wait_ns = 0;
+    static std::uint64_t last_ll_sleep_ns = 0;
     static std::uint64_t last_present_ns = 0, last_sync_rec_ns = 0, last_host_copy_ns = 0;
     static std::uint64_t last_pipe_drains = 0, last_pipe_drain_cyc = 0, last_pipe_busy_cyc = 0;
     static std::uint64_t last_pipe_pkts = 0, last_pipe_tasks = 0, last_res_pkts = 0,
@@ -5704,6 +5708,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         last_pacer_sleep_ns = BbStats::pacer_sleep_ns.load(std::memory_order_relaxed);
         last_pacer_frames = BbStats::pacer_frames.load(std::memory_order_relaxed);
         last_main_sync_wait_ns = BbStats::main_sync_wait_ns.load(std::memory_order_relaxed);
+        last_ll_sleep_ns = BbStats::low_latency_sleep_ns.load(std::memory_order_relaxed);
         last_present_ns = BbStats::present_wait_ns.load(std::memory_order_relaxed);
         last_sync_rec_ns = BbStats::sync_recording_ns.load(std::memory_order_relaxed) +
                            BbStats::tick_wait_ns.load(std::memory_order_relaxed);
@@ -5783,6 +5788,8 @@ void UpdateHudBreakdown(HudBreakdown& h) {
     const std::uint64_t cur_pacer_frames = BbStats::pacer_frames.load(std::memory_order_relaxed);
     const std::uint64_t cur_main_sync_wait_ns =
         BbStats::main_sync_wait_ns.load(std::memory_order_relaxed);
+    const std::uint64_t cur_ll_sleep_ns =
+        BbStats::low_latency_sleep_ns.load(std::memory_order_relaxed);
     const std::uint64_t cur_present_ns = BbStats::present_wait_ns.load(std::memory_order_relaxed);
     const std::uint64_t cur_sync_rec_ns = BbStats::sync_recording_ns.load(std::memory_order_relaxed) +
                                           BbStats::tick_wait_ns.load(std::memory_order_relaxed);
@@ -5953,10 +5960,12 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         const float max_non_cpu_ms = std::max(0.0f, h.frame_ms - h.game_cpu_work_ms);
         h.gnm_wait_ms = std::min(raw_gnm_wait_ms, max_non_cpu_ms);
         h.fps_cap_sleep_ms = 0.0f;
+        h.ll_sleep_ms = 0.0f;
     } else {
         h.game_cpu_work_ms = h.idle_a_ms;
         h.gnm_wait_ms = std::min(raw_gnm_wait_ms, h.frame_ms);
         h.fps_cap_sleep_ms = 0.0f;
+        h.ll_sleep_ms = 0.0f;
     }
 
     const float a_decode_ms = cyc_to_ms(dca[BbSections::ADecode]);
@@ -6167,8 +6176,13 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         const float measured_pacer_sleep_ms =
             float(double(safe_delta(cur_pacer_sleep_ns, last_pacer_sleep_ns)) * 1e-6 /
                   double(d_pacer_frames));
+        const float measured_ll_sleep_ms =
+            float(double(safe_delta(cur_ll_sleep_ns, last_ll_sleep_ns)) * 1e-6 /
+                  double(d_pacer_frames));
         h.fps_cap_sleep_ms =
             fps_cap > 0 ? std::clamp(measured_pacer_sleep_ms, 0.0f, max_non_cpu_ms) : 0.0f;
+        h.ll_sleep_ms = std::clamp(measured_ll_sleep_ms, 0.0f,
+                                   std::max(0.0f, max_non_cpu_ms - h.fps_cap_sleep_ms));
         const float raw_sync_wait_ms =
             d_main_cpu_frames > 0
                 ? float(double(safe_delta(cur_main_sync_wait_ns, last_main_sync_wait_ns)) * 1e-6 /
@@ -6176,15 +6190,21 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                 : 0.0f;
         h.main_sync_wait_ms = std::clamp(
             raw_sync_wait_ms - h.gnm_wait_ms, 0.0f,
-            std::max(0.0f, max_non_cpu_ms - h.fps_cap_sleep_ms));
+            std::max(0.0f, max_non_cpu_ms - h.fps_cap_sleep_ms - h.ll_sleep_ms));
     } else if (fps_cap > 0 && d_main_cpu_frames > 0) {
         const float max_pipeline_ms = std::max(
             {h.game_cpu_work_ms + h.gnm_wait_ms, h.a_total_ms, h.b_total_ms, h.hw_gpu_busy_ms});
         const float max_sleep_ms =
             std::max(0.0f, h.frame_ms - h.game_cpu_work_ms - h.gnm_wait_ms);
-        h.fps_cap_sleep_ms = std::clamp(h.frame_ms - max_pipeline_ms, 0.0f, max_sleep_ms);
+        const float measured_ll_sleep_ms =
+            float(double(safe_delta(cur_ll_sleep_ns, last_ll_sleep_ns)) * 1e-6 /
+                  double(d_main_cpu_frames));
+        h.ll_sleep_ms = std::clamp(measured_ll_sleep_ms, 0.0f, max_sleep_ms);
+        h.fps_cap_sleep_ms = std::clamp(h.frame_ms - max_pipeline_ms - h.ll_sleep_ms, 0.0f,
+                                        std::max(0.0f, max_sleep_ms - h.ll_sleep_ms));
         h.main_sync_wait_ms = 0.0f;
     } else {
+        h.ll_sleep_ms = 0.0f;
         h.main_sync_wait_ms = 0.0f;
     }
 
@@ -6240,6 +6260,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         s.c1_havok_ms = double(h.c1_havok_ms) * f_weight;
         s.c1_misc_ms = double(h.c1_misc_ms) * f_weight;
         s.fps_cap_sleep_ms = double(h.fps_cap_sleep_ms) * f_weight;
+        s.ll_sleep_ms = double(h.ll_sleep_ms) * f_weight;
         s.main_sync_wait_ms = double(h.main_sync_wait_ms) * f_weight;
         s.a_pm4_pipe_ms = double(h.a_pm4_pipe_ms) * f_weight;
         s.a_ring_ms = double(h.a_ring_ms) * f_weight;
@@ -6323,6 +6344,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         h.avg_c1_havok_ms = float(win.sum.c1_havok_ms * inv_af);
         h.avg_c1_misc_ms = float(win.sum.c1_misc_ms * inv_af);
         h.avg_fps_cap_sleep_ms = float(win.sum.fps_cap_sleep_ms * inv_af);
+        h.avg_ll_sleep_ms = float(win.sum.ll_sleep_ms * inv_af);
         h.avg_main_sync_wait_ms = float(win.sum.main_sync_wait_ms * inv_af);
         h.avg_a_pm4_pipe_ms = float(win.sum.a_pm4_pipe_ms * inv_af);
         h.avg_a_ring_ms = float(win.sum.a_ring_ms * inv_af);
@@ -6381,6 +6403,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         h.avg_gnm_wait_ms = h.gnm_wait_ms;
         h.avg_game_cpu_work_ms = h.game_cpu_work_ms;
         h.avg_fps_cap_sleep_ms = h.fps_cap_sleep_ms;
+        h.avg_ll_sleep_ms = h.ll_sleep_ms;
         h.avg_main_sync_wait_ms = h.main_sync_wait_ms;
         h.avg_a_pm4_pipe_ms = h.a_pm4_pipe_ms;
         h.avg_a_ring_ms = h.a_ring_ms;
@@ -6530,6 +6553,9 @@ void UpdateHudBreakdown(HudBreakdown& h) {
     if (d_pacer_frames > 0) {
         last_pacer_sleep_ns = cur_pacer_sleep_ns;
         last_pacer_frames = cur_pacer_frames;
+        last_ll_sleep_ns = cur_ll_sleep_ns;
+    } else if (d_main_cpu_frames > 0) {
+        last_ll_sleep_ns = cur_ll_sleep_ns;
     }
     last_present_ns = cur_present_ns;
     last_sync_rec_ns = cur_sync_rec_ns;
@@ -6663,7 +6689,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             "%s"
             "Counts/f: Draws %.0f (Avg %.0f) | Disp %.0f (Avg %.0f) | Subm %.1f (Avg %.1f) | PipeDrains %.1f | Faults/s %.1f | NativeVkBuf %.1f%% | NativeVkTex %.1f%% | NativeStream %.1f%% | DescSaved %.1f%% | DontCare %llu/%llu\n"
             "DirectShaders: reg %llu | manifest %llu/%u | stageA_hits %llu | worker_hits %llu\n"
-            "CPU 1. Game Engine: Work %.2f ms (Avg %.2f) | ThreadSync %.2f ms (Avg %.2f) | FpsCapSleep %.2f ms (Avg %.2f) | GnmWait %.2f ms (Avg %.2f)\n"
+            "CPU 1. Game Engine: Work %.2f ms (Avg %.2f) | ThreadSync %.2f ms (Avg %.2f) | FpsCapSleep %.2f ms (Avg %.2f) | LLSleep %.2f ms (Avg %.2f) | GnmWait %.2f ms (Avg %.2f)\n"
             "%s: Total %.2f ms (Avg %.2f) -> [%s %.2f | %s %.2f | %s %.2f | %s %.2f | %s %.2f]\n"
             "%s: Total %.2f ms (Avg %.2f) -> [3a.Buffers %.2f | 3b.Tex+Desc %.2f | 3c.Pass+Draw+Disp %.2f | 3d.Tasks %.2f | %s %.2f]\n"
             "PipeXRay/f: Pkts %.0f (Tasks %.0f, Resolve %.0f / %.2f ms, ResWakes %.0f, B_WaitRes %.2f ms) | FastPSO %.1f%% (full %.0f/f, Sig %.2f Flat %.2f Match %.2f) | A_Cull[Tot %.2f Micro %.2f Vsm %.2f Light %.2f Vel %.2f Vfx %.2f] | B_Sub[Unpack %.2f DrawMisc %.2f (OccSort %.2f DrawEmit %.2f) BindBuf %.2f VtxIdx %.2f BindTex %.2f PipeBind %.2f PrepSt %.2f BeginRP %.2f EmitVtx %.2f DynSt %.2f Kick %.2f Mot %.2f]\n"
@@ -6697,7 +6723,8 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             static_cast<unsigned long long>(shd.stage_a_direct_hits),
             static_cast<unsigned long long>(shd.worker_direct_hits),
             h.game_cpu_work_ms, h.avg_game_cpu_work_ms, h.main_sync_wait_ms, h.avg_main_sync_wait_ms,
-            h.fps_cap_sleep_ms, h.avg_fps_cap_sleep_ms, h.gnm_wait_ms, h.avg_gnm_wait_ms,
+            h.fps_cap_sleep_ms, h.avg_fps_cap_sleep_ms, h.ll_sleep_ms, h.avg_ll_sleep_ms,
+            h.gnm_wait_ms, h.avg_gnm_wait_ms,
             h.a_pipelined_breakdown
                 ? (ns_on ? "CPU 2. Native Stream (Cull & Pack)" : "CPU 2. Stage A (DirectVk RHI)")
                 : (ns_on ? "CPU 2. Native Vulkan (Unified)" : "CPU 2. DirectVk RHI (Unified)"),
@@ -9498,6 +9525,22 @@ void NotePresent(u64 present_ns) {
     }
 }
 
+// ImGui_ImplVulkan_RenderDrawData only touches the Vulkan graphics queue (vkQueueSubmit) when
+// draw_data->Textures contains a texture with Status != ImTextureStatus_OK (font/atlas upload).
+// Skipping Scheduler::submit_mutex on steady-state frames prevents 8-10 ms RecordPresent stalls
+// against draw_scheduler's vkQueueSubmit on shared graphics+present queues (Windows NVIDIA).
+[[nodiscard]] bool ImGuiNeedsQueueSubmit(const ImDrawData* draw_data) noexcept {
+    if (!draw_data || !draw_data->Textures) {
+        return false;
+    }
+    for (const ImTextureData* tex : *draw_data->Textures) {
+        if (tex && tex->Status != ImTextureStatus_OK) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, vk::Rect2D game) {
     if (game.extent.width == 0 || game.extent.height == 0) {
         game = vk::Rect2D{{0, 0}, extent};
@@ -9798,9 +9841,12 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
         .pColorAttachments = &attachment,
     });
     {
-        // Font atlas uploads submit to the graphics queue themselves.
-        std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
-        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
+        ImDrawData* draw_data = ImGui::GetDrawData();
+        std::unique_lock<std::mutex> submit_lock;
+        if (ImGuiNeedsQueueSubmit(draw_data)) {
+            submit_lock = std::unique_lock<std::mutex>{Vulkan::Scheduler::submit_mutex};
+        }
+        ImGui_ImplVulkan_RenderDrawData(draw_data, cmdbuf);
     }
     cmdbuf.endRendering();
 }
@@ -9967,8 +10013,12 @@ void RenderBootBake(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D e
         .pColorAttachments = &attachment,
     });
     {
-        std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
-        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
+        ImDrawData* draw_data = ImGui::GetDrawData();
+        std::unique_lock<std::mutex> submit_lock;
+        if (ImGuiNeedsQueueSubmit(draw_data)) {
+            submit_lock = std::unique_lock<std::mutex>{Vulkan::Scheduler::submit_mutex};
+        }
+        ImGui_ImplVulkan_RenderDrawData(draw_data, cmdbuf);
     }
     cmdbuf.endRendering();
 }

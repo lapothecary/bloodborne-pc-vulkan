@@ -985,6 +985,41 @@ void TestMailboxCliffNudgeClearsVblankEdgeAndIgnoresSpikes() {
     }
 }
 
+void TestReflexIdleGpuSleepGuardAndReportValidation() {
+    using Vulkan::PresentPacing::ShouldSkipNvSleepForIdleGpu;
+    using Vulkan::PresentPacing::ValidateNvLatencyReport;
+
+    // CPU-bound / parity with Q == 0 and GPU already finished latest submitted frame -> skip sleep.
+    assert(ShouldSkipNvSleepForIdleGpu(/*gpu_wake=*/true, /*fg=*/false, /*q=*/0u, /*has_work=*/true,
+                                       /*completed=*/42ull, /*latest=*/42ull));
+    assert(ShouldSkipNvSleepForIdleGpu(true, false, 0u, true, 45ull, 42ull));
+
+    // GPU still busy on latest submitted frame -> must NOT skip Reflex sleep (keeps latency low).
+    assert(!ShouldSkipNvSleepForIdleGpu(true, false, 0u, true, 41ull, 42ull));
+    // Queued unpresented frame waiting (Q >= 1) -> must NOT skip Reflex sleep.
+    assert(!ShouldSkipNvSleepForIdleGpu(true, false, 1u, true, 42ull, 42ull));
+    // Frame Generation active -> keep Reflex pacing intact.
+    assert(!ShouldSkipNvSleepForIdleGpu(true, true, 0u, true, 42ull, 42ull));
+    // User explicitly disabled BB_REFLEX_GPU_WAKE=0 -> never skip.
+    assert(!ShouldSkipNvSleepForIdleGpu(false, false, 0u, true, 42ull, 42ull));
+    // No GPU work recorded yet -> never skip.
+    assert(!ShouldSkipNvSleepForIdleGpu(true, false, 0u, false, 0ull, 0ull));
+    assert(!ShouldSkipNvSleepForIdleGpu(true, false, 0u, true, 10ull, 0ull));
+
+    // Valid monotonic VK_NV_low_latency2 frame report: simStart <= renderSubmitStart <= gpuRenderEnd.
+    std::uint64_t pc_us = 0;
+    assert(ValidateNvLatencyReport(1'000'000ull, 1'000'100ull, 1'008'000ull, 1'022'500ull,
+                                   1'023'000ull, pc_us));
+    assert(pc_us == 22'500ull);
+
+    // Reject unpaired / out-of-order async submit markers (renderSubmitStart before simStart or
+    // after gpuRenderEnd) and absurd >=250 ms spikes.
+    assert(!ValidateNvLatencyReport(1'000'000ull, 0ull, 999'500ull, 1'020'000ull, 0ull, pc_us));
+    assert(!ValidateNvLatencyReport(1'000'000ull, 0ull, 1'025'000ull, 1'020'000ull, 0ull, pc_us));
+    assert(!ValidateNvLatencyReport(1'000'000ull, 0ull, 1'008'000ull, 1'260'000ull, 0ull, pc_us));
+    assert(!ValidateNvLatencyReport(0ull, 0ull, 1'008'000ull, 1'020'000ull, 0ull, pc_us));
+}
+
 } // namespace
 
 int main() {
@@ -1002,6 +1037,7 @@ int main() {
     TestVblankPhaseLockIgnoresNonDivisorsAndVrr();
     TestVblankRigidGridPreventsPingPongAndBoundsBacklog();
     TestMailboxCliffNudgeClearsVblankEdgeAndIgnoresSpikes();
-    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-rigid-grid/cliff-nudge/post-blit/gentle-rec/backlog): PASS\n");
+    TestReflexIdleGpuSleepGuardAndReportValidation();
+    std::printf("Present pacing (FIFO/Mailbox/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/post-blit/gentle-rec/backlog): PASS\n");
     return 0;
 }

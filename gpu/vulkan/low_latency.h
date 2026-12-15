@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "common/types.h"
+#include "render/present_pacing.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -91,6 +92,9 @@ bool IsAmdWatchdogPaused() noexcept;
 /// Resolves the effective low-latency mode (enforces NVIDIA Reflex On when DLSS-G is active, and
 /// auto-pauses AMD Anti-Lag 2 when an FPS cap is active unless BB_AMD_ANTILAG_CAPPED=1).
 int EffectiveMode(int backend, int raw_mode) noexcept;
+
+using Vulkan::PresentPacing::ShouldSkipNvSleepForIdleGpu;
+using Vulkan::PresentPacing::ValidateNvLatencyReport;
 
 /// Human-readable active status string for logs/HUD (e.g. "NVIDIA Reflex (On + Boost)").
 const char* StatusLabel() noexcept;

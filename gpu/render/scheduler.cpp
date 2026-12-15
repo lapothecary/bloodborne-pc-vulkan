@@ -22,6 +22,7 @@
 #include "common/thread.h"
 #include "render/vk_gpu_profiler.h"
 #include "vulkan/instance.h"
+#include "vulkan/low_latency.h"
 
 namespace Vulkan {
 
@@ -1173,7 +1174,14 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
     for (auto& operation : info.before_submit) {
         operation();
     }
+    const bool mark_ll_render = info.mark_render_submit && info.present_id != 0;
+    if (mark_ll_render) {
+        LowLatency::MarkRenderSubmitStart(info.present_id);
+    }
     const vk::Result result = submit_queue.submit(submit, info.fence);
+    if (mark_ll_render) {
+        LowLatency::MarkRenderSubmitEnd(info.present_id);
+    }
     if (result == vk::Result::eErrorDeviceLost) {
         Breadcrumbs::ReportDeviceLost("submit");
     }
