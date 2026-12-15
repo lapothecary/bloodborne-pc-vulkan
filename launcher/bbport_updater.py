@@ -28,7 +28,7 @@ import urllib.request
 import zipfile
 
 GITHUB_REPO = "lapothecary/bloodborne-pc-vulkan"
-USER_AGENT = "BloodbornePCVulkan-Updater/1.2.9"
+USER_AGENT = "BloodbornePCVulkan-Updater/1.3.0"
 VERSION_STATE_FILE = ".bbport-version.json"
 
 LINUX_ARCHIVE = "bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz"
@@ -42,7 +42,7 @@ LINUX_CORE_FILES = (
     "out/gpu/libbbnet20.so",
     "out/bb-vulkan",
     "out/bb-launcher",
-    "launcher_v2/ui/app.js",
+    "launcher/ui/app.js",
     "data/shader_recipes.bbrc",
 )
 WINDOWS_CORE_FILES = (
@@ -51,7 +51,7 @@ WINDOWS_CORE_FILES = (
     "online/bbcoop.dll",
     "online/bbnet20.dll",
     "Launcher.exe",
-    "launcher_v2/ui/app.js",
+    "launcher/ui/app.js",
     "data/shader_recipes.bbrc",
 )
 
@@ -65,6 +65,35 @@ PROTECTED_NAMES = {
     "patches.json",
     ".update_tmp",
 }
+
+# Obsolete files removed from non-git release installs during 1-click self-updates
+# (only removed when absent from the incoming staged package).
+WINDOWS_OBSOLETE_FILES = (
+    "play.bat",
+    "run.py",
+    "LICENSE",
+    "NVIDIA-DLSS-LICENSE.txt",
+    "README-Windows.txt",
+    "scripts/env_vars.py",
+    "scripts/launch_prep.py",
+    "launcher/bloodborne.ico",
+)
+LINUX_OBSOLETE_FILES = (
+    "run.sh",
+    "run.py",
+    "scripts/package_release.sh",
+    "scripts/diagnose_boot.gdb",
+    "scripts/env_vars.py",
+    "launcher/bloodborne.ico",
+)
+# Obsolete directories (dir_rel, required_replacement_rel) removed from non-git release installs
+# strictly when absent from the incoming staged package AND the replacement path is present.
+OBSOLETE_DIRS = (
+    ("launcher_v2", "launcher/ui/index.html"),
+    ("tools", "scripts/party_boss_events.py"),
+    ("fsr4_shaders", "data/fsr4_shaders"),
+    ("licenses", "data/licenses"),
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -330,6 +359,8 @@ def _build_windows_apply_ps_script(
     relaunch_exe: Path,
     relaunch_args: list[str],
     wait_pids: list[int],
+    obsolete_files: list[str] | None = None,
+    obsolete_dirs: list[tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
     """Builds a UTF-16LE base64 PowerShell updater script that never uses cmd.exe/tasklist/find.
 
@@ -343,10 +374,16 @@ def _build_windows_apply_ps_script(
     port_s = str(port_dir).rstrip("\\/")
     tmp_s = str(tmp_root).rstrip("\\/")
     patches_s = str(port_dir / "out" / "patches.bin")
+    launch_env_s = str(port_dir / "out" / "launch_env.txt")
     log_s = str(port_dir / "logs" / "updater.log")
     exe_s = str(relaunch_exe)
     pids_literal = ", ".join(str(int(p)) for p in wait_pids if int(p) > 0)
     args_literal = ", ".join(_ps_quote(a) for a in relaunch_args)
+    obs_literal = ", ".join(_ps_quote(rel.replace("/", "\\")) for rel in (obsolete_files or []))
+    obs_dirs_literal = ", ".join(
+        f"@({_ps_quote(d.replace('/', chr(92)))}, {_ps_quote(rep.replace('/', chr(92)))})"
+        for d, rep in (obsolete_dirs or [])
+    )
 
     ps_script = (
         "$ErrorActionPreference = 'Continue'\n"
@@ -354,10 +391,13 @@ def _build_windows_apply_ps_script(
         f"$portDir = {_ps_quote(port_s)}\n"
         f"$tmpRoot = {_ps_quote(tmp_s)}\n"
         f"$patchesBin = {_ps_quote(patches_s)}\n"
+        f"$launchEnvTxt = {_ps_quote(launch_env_s)}\n"
         f"$logPath = {_ps_quote(log_s)}\n"
         f"$relaunchExe = {_ps_quote(exe_s)}\n"
         f"$relaunchArgs = @({args_literal})\n"
         f"$waitPids = @({pids_literal})\n"
+        f"$obsoleteFiles = @({obs_literal})\n"
+        f"$obsoleteDirs = @({obs_dirs_literal})\n"
         "function Write-UpdLog([string]$msg) {\n"
         "    try {\n"
         "        $up = $env:USERPROFILE\n"
@@ -410,6 +450,22 @@ def _build_windows_apply_ps_script(
         "    }\n"
         "}\n"
         "if (Test-Path -LiteralPath $patchesBin) { Remove-Item -LiteralPath $patchesBin -Force -ErrorAction SilentlyContinue }\n"
+        "if (Test-Path -LiteralPath $launchEnvTxt) { Remove-Item -LiteralPath $launchEnvTxt -Force -ErrorAction SilentlyContinue }\n"
+        "if (-not (Test-Path -LiteralPath (Join-Path $portDir '.git'))) {\n"
+        "    foreach ($obsRel in $obsoleteFiles) {\n"
+        "        $obsPath = Join-Path $portDir $obsRel\n"
+        "        if (Test-Path -LiteralPath $obsPath -PathType Leaf) {\n"
+        "            Remove-Item -LiteralPath $obsPath -Force -ErrorAction SilentlyContinue\n"
+        "        }\n"
+        "    }\n"
+        "    foreach ($pair in $obsoleteDirs) {\n"
+        "        $obsDir = Join-Path $portDir $pair[0]\n"
+        "        $repPath = Join-Path $portDir $pair[1]\n"
+        "        if ((Test-Path -LiteralPath $obsDir -PathType Container) -and (Test-Path -LiteralPath $repPath)) {\n"
+        "            Remove-Item -LiteralPath $obsDir -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
         "for ($try = 0; $try -lt 5; $try++) {\n"
         "    if (-not (Test-Path -LiteralPath $tmpRoot)) { break }\n"
         "    Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue\n"
@@ -598,6 +654,16 @@ def download_and_apply_update(
             else:
                 relaunch_args = ["--launcher"]
 
+            obsolete_win = (
+                [rel for rel in WINDOWS_OBSOLETE_FILES if not (staged / rel).exists()]
+                if not (port_dir / ".git").exists()
+                else []
+            )
+            obsolete_dirs_win = (
+                [(d, rep) for d, rep in OBSOLETE_DIRS if not (staged / d).exists() and (staged / rep).exists()]
+                if not (port_dir / ".git").exists()
+                else []
+            )
             _, encoded_cmd = _build_windows_apply_ps_script(
                 staged=staged,
                 port_dir=port_dir,
@@ -605,6 +671,8 @@ def download_and_apply_update(
                 relaunch_exe=relaunch_exe,
                 relaunch_args=relaunch_args,
                 wait_pids=wait_pids,
+                obsolete_files=obsolete_win,
+                obsolete_dirs=obsolete_dirs_win,
             )
             sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
             ps_full = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
@@ -644,6 +712,7 @@ def download_and_apply_update(
             "bb-probe",
             "probe",
             "bb-gpu-capabilities",
+            "bb-coop-server",
         }
         for src_item in staged.rglob("*"):
             rel = src_item.relative_to(staged)
@@ -666,6 +735,25 @@ def download_and_apply_update(
                 if src_item.name in exec_names:
                     tmp_dst.chmod(tmp_dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                 os.replace(tmp_dst, dst_item)
+
+        # Clean up obsolete files and merged folders from older release layouts (never touch git dev checkouts).
+        if not (port_dir / ".git").exists():
+            for rel in LINUX_OBSOLETE_FILES:
+                if (staged / rel).exists():
+                    continue
+                if rel == "run.sh" and not (port_dir / "scripts" / "run.sh").is_file():
+                    continue
+                obs = port_dir / rel
+                if obs.is_file() or obs.is_symlink():
+                    obs.unlink(missing_ok=True)
+            for dir_rel, rep_rel in OBSOLETE_DIRS:
+                if (staged / dir_rel).exists():
+                    continue
+                if not (port_dir / rep_rel).exists():
+                    continue
+                obs_dir = port_dir / dir_rel
+                if obs_dir.is_dir() and not obs_dir.is_symlink():
+                    shutil.rmtree(obs_dir, ignore_errors=True)
 
         # Invalidate cached binary patch table and launch manifest so updated scripts apply cleanly.
         (port_dir / "out" / "patches.bin").unlink(missing_ok=True)
@@ -762,15 +850,16 @@ if __name__ == "__main__":
         sys.exit(0 if res.get("ok") else 1)
 
     def _git_out(cmd: list[str]) -> str:
-        try:
-            r = subprocess.run(cmd, cwd=str(Path(args.stage_root)), capture_output=True, text=True, timeout=3)
-            if r.returncode == 0:
-                return r.stdout.strip()
-        except Exception:
-            pass
+        for cwd_opt in (str(Path(args.stage_root)), None):
+            try:
+                r = subprocess.run(cmd, cwd=cwd_opt, capture_output=True, text=True, timeout=3)
+                if r.returncode == 0 and r.stdout.strip():
+                    return r.stdout.strip()
+            except Exception:
+                pass
         return ""
 
-    tag_val = os.environ.get("GITHUB_REF_NAME") or _git_out(["git", "describe", "--tags", "--abbrev=0"]) or "v1.2.8"
+    tag_val = os.environ.get("GITHUB_REF_NAME") or _git_out(["git", "describe", "--tags", "--abbrev=0"]) or "v1.3.0"
     sha_val = os.environ.get("GITHUB_SHA") or _git_out(["git", "rev-parse", "--short", "HEAD"]) or ""
     if args.write_version:
         write_build_manifest(

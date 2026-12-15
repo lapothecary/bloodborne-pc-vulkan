@@ -683,8 +683,10 @@ def run(extra_args=(), env=None, on_line=None, prepare_only=False):
         # The FSR 4 v07 set the package brings, and the FSR 4.1.1 set in the data folder (the
         # launcher copies a built one there), as run.sh looks them up: the game runs in the data
         # folder, which BB_DATA_DIR may move away from the package.
-        if (PACKAGE_DIR / 'fsr4_shaders').is_dir():
-            setdefault(env, 'BB_FSR4_DIR', str(PACKAGE_DIR / 'fsr4_shaders'))
+        for fsr4_cand in (PACKAGE_DIR / 'data' / 'fsr4_shaders', PACKAGE_DIR / 'fsr4_shaders'):
+            if fsr4_cand.is_dir():
+                setdefault(env, 'BB_FSR4_DIR', str(fsr4_cand))
+                break
         if (data / 'fsr4_411').is_dir():
             setdefault(env, 'BB_FSR411_DIR', str(data / 'fsr4_411'))
     log(f'Log: {logs / f"{stamp}.log"}')

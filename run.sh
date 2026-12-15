@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd -- "$(dirname -- "$0")"
+_BB_SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+_BB_RUN_SH_REL="run.sh"
+if [[ "$(basename -- "$_BB_SCRIPT_DIR")" == "scripts" && -f "$_BB_SCRIPT_DIR/../play.sh" ]]; then
+    cd -- "$_BB_SCRIPT_DIR/.."
+    _BB_RUN_SH_REL="scripts/run.sh"
+else
+    cd -- "$_BB_SCRIPT_DIR"
+fi
 if [[ ${1:-} == --software ]]; then
     shift
     if [[ -z ${VK_DRIVER_FILES:-} ]]; then
@@ -33,7 +40,14 @@ export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-4G}
 export DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=${DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1:-1}
 export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=${DISABLE_VK_LAYER_VALVE_steam_fossilize_1:-1}
 mkdir -p "$BB_GPU_USER_DIR"
-# FSR 4.1.1 assets (tools/fsr4cap/build_assets.sh): next to run.sh or in the data directory.
+# FSR 4 v07 and 4.1.1 assets: support both clean release data/fsr4_shaders and dev-repo fsr4_shaders.
+if [[ -z ${BB_FSR4_DIR:-} ]]; then
+    if [[ -d data/fsr4_shaders ]]; then
+        export BB_FSR4_DIR="$PWD/data/fsr4_shaders"
+    elif [[ -d fsr4_shaders ]]; then
+        export BB_FSR4_DIR="$PWD/fsr4_shaders"
+    fi
+fi
 if [[ -z ${BB_FSR411_DIR:-} && ! -d fsr4_411 && -d $data/fsr4_411 ]]; then
     export BB_FSR411_DIR=$data/fsr4_411
 fi
@@ -64,7 +78,7 @@ EOF
 fi
 if [[ -z ${BB_PREBUILT:-} && -z ${BB_IN_NIX_SHELL:-} ]] && ! { command -v pkg-config >/dev/null && pkg-config --exists vulkan sdl3; } && command -v nix-shell >/dev/null; then
     args=''; if (( $# )); then args=$(printf '%q ' "$@"); fi
-    exec env BB_IN_NIX_SHELL=1 nix-shell shell.nix --run "bash run.sh $args"
+    exec env BB_IN_NIX_SHELL=1 nix-shell shell.nix --run "bash $_BB_RUN_SH_REL $args"
 fi
 # BB_SAVE_LOG=1 (launcher: "Save the log and statistics to a file"): this run's output and its
 # per-frame statistics also go to $data/logs/<time>.log, .frames.csv and .readbacks.csv.
@@ -142,7 +156,7 @@ if [[ -z ${BB_GAME_DIR:-} ]]; then
             [[ -d $_sub ]] || continue
             _bn=${_sub##*/}
             case $_bn in
-                .*|out|bin|logs|user|patches|scripts|gpu|mods|launcher|launcher_v2|data|fsr4_shaders|dantelion_gx|third_party|build_gpu|build_win32_gpu) continue ;;
+                .*|out|bin|logs|user|patches|scripts|gpu|mods|launcher|launcher_v2|data|fsr4_shaders|licenses|server|online|tools|dantelion_gx|third_party|build_gpu|build_win32_gpu) continue ;;
             esac
             if [[ -f $_sub/eboot.bin ]]; then
                 BB_GAME_DIR=$(realpath "$_sub")

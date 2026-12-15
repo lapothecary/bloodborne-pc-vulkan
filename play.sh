@@ -72,7 +72,7 @@ if [[ -z ${BB_GAME_DIR:-} ]]; then
             [[ -d "$_sub" ]] || continue
             _bn="$(basename -- "$_sub")"
             case "$_bn" in
-                .*|out|bin|logs|user|patches|scripts|gpu|mods|launcher|launcher_v2|data|fsr4_shaders|dantelion_gx|third_party|build_gpu|build_win32_gpu) continue ;;
+                .*|out|bin|logs|user|patches|scripts|gpu|mods|launcher|launcher_v2|data|fsr4_shaders|licenses|server|online|tools|dantelion_gx|third_party|build_gpu|build_win32_gpu) continue ;;
             esac
             if [[ -f "$_sub/eboot.bin" ]]; then
                 export BB_GAME_DIR="$(realpath "$_sub")"
@@ -143,5 +143,7 @@ fi
 export BB_SKIP_NETWORK_CHOICE="${BB_SKIP_NETWORK_CHOICE:-$(ini_val skip_network_choice 1)}"
 export BB_LANGUAGE="${BB_LANGUAGE:-$(ini_val language 1)}"
 
+if [[ -f ./scripts/run.sh ]]; then
+    exec bash ./scripts/run.sh "$@"
+fi
 exec bash ./run.sh "$@"
-# Release v1.1.1

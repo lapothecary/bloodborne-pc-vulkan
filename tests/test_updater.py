@@ -221,6 +221,111 @@ class UpdaterTests(unittest.TestCase):
             self.assertGreaterEqual(len(events), 4)
             self.assertEqual(events[-1][0], 100)
 
+    def test_linux_update_cleans_obsolete_files_and_protects_git_checkout(self):
+        new_files = {
+            "play.sh": b"#!/usr/bin/env bash\n",
+            "launcher.sh": b"#!/usr/bin/env bash\n",
+            "scripts/run.sh": b"#!/usr/bin/env bash\n",
+            "scripts/party_boss_events.py": b"# boss patcher\n",
+            "launcher/ui/index.html": b"<html></html>",
+            "launcher/ui/app.js": b"// ui",
+            "data/fsr4_shaders/model.spv": b"spv",
+            "data/licenses/LICENSE": b"gpl",
+            "out/gpu/libbbgpu.so": b"new-so",
+            "out/server/bb-coop-server": b"srv-bin",
+        }
+        arc_bytes, arc_sha = _make_tar_gz(new_files)
+        manifest = {
+            "tag": "v1.3.0",
+            "commit": "1234567",
+            "archive_name": bbport_updater.LINUX_ARCHIVE,
+            "archive_sha256": arc_sha,
+            "archive_size": len(arc_bytes),
+            "core_files": {
+                "out/gpu/libbbgpu.so": hashlib.sha256(b"new-so").hexdigest(),
+                "launcher/ui/app.js": hashlib.sha256(b"// ui").hexdigest(),
+            },
+        }
+        info = dict(
+            manifest,
+            ok=True,
+            up_to_date=False,
+            archive_url=f"https://github.com/{bbport_updater.GITHUB_REPO}/releases/download/v1.3.0/{bbport_updater.LINUX_ARCHIVE}",
+        )
+
+        def fake_urlopen(req, timeout=30.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "linux-manifest.json" in url:
+                return _FakeResp(json.dumps(manifest).encode("utf-8"))
+            return _FakeResp(arc_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            rel_dir = Path(td) / "release"
+            (rel_dir / "scripts").mkdir(parents=True)
+            (rel_dir / "launcher").mkdir(parents=True)
+            for rel in bbport_updater.LINUX_OBSOLETE_FILES:
+                p = rel_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"old")
+            for dir_rel, _ in bbport_updater.OBSOLETE_DIRS:
+                d = rel_dir / dir_rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "legacy.txt").write_bytes(b"old-dir")
+            (rel_dir / "bbport.ini").write_text("keep=1\n", encoding="utf-8")
+
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                res = bbport_updater.download_and_apply_update(rel_dir, info, is_windows=False)
+
+            self.assertTrue(res["ok"], res)
+            self.assertTrue((rel_dir / "scripts" / "run.sh").is_file())
+            self.assertTrue((rel_dir / "launcher" / "ui" / "index.html").is_file())
+            self.assertEqual((rel_dir / "bbport.ini").read_text(encoding="utf-8"), "keep=1\n")
+            for rel in bbport_updater.LINUX_OBSOLETE_FILES:
+                self.assertFalse((rel_dir / rel).exists(), f"Obsolete file should be removed: {rel}")
+            for dir_rel, _ in bbport_updater.OBSOLETE_DIRS:
+                self.assertFalse((rel_dir / dir_rel).exists(), f"Obsolete dir should be removed: {dir_rel}")
+            self.assertTrue((rel_dir / "out" / "server" / "bb-coop-server").stat().st_mode & 0o111)
+
+            dev_dir = Path(td) / "git_dev"
+            (dev_dir / ".git").mkdir(parents=True)
+            (dev_dir / "run.sh").write_text("dev-run-sh", encoding="utf-8")
+            (dev_dir / "run.py").write_text("dev-run-py", encoding="utf-8")
+            (dev_dir / "launcher_v2").mkdir(parents=True)
+            (dev_dir / "launcher_v2" / "main.cpp").write_text("// dev", encoding="utf-8")
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                res2 = bbport_updater.download_and_apply_update(dev_dir, info, is_windows=False)
+            self.assertTrue(res2["ok"], res2)
+            self.assertTrue((dev_dir / "run.sh").is_file())
+            self.assertTrue((dev_dir / "run.py").is_file())
+            self.assertTrue((dev_dir / "launcher_v2" / "main.cpp").is_file())
+
+    def test_windows_powershell_script_includes_obsolete_cleanup(self):
+        staged = Path(r"C:\Games\Bloodborne [Release]\.update_tmp\extracted")
+        port_dir = Path(r"C:\Games\Bloodborne [Release]")
+        tmp_root = Path(r"C:\Games\Bloodborne [Release]\.update_tmp")
+        relaunch_exe = Path(r"C:\Games\Bloodborne [Release]\Launcher.exe")
+        ps, _ = bbport_updater._build_windows_apply_ps_script(
+            staged=staged,
+            port_dir=port_dir,
+            tmp_root=tmp_root,
+            relaunch_exe=relaunch_exe,
+            relaunch_args=[],
+            wait_pids=[1001],
+            obsolete_files=list(bbport_updater.WINDOWS_OBSOLETE_FILES),
+            obsolete_dirs=list(bbport_updater.OBSOLETE_DIRS),
+        )
+        self.assertIn("play.bat", ps)
+        self.assertIn("run.py", ps)
+        self.assertIn("README-Windows.txt", ps)
+        self.assertIn("NVIDIA-DLSS-LICENSE.txt", ps)
+        self.assertIn(r"scripts\env_vars.py", ps)
+        self.assertIn("launch_env.txt", ps)
+        self.assertIn("launcher_v2", ps)
+        self.assertIn(r"launcher\ui\index.html", ps)
+        self.assertIn("PathType Leaf", ps)
+        self.assertIn("PathType Container", ps)
+        self.assertIn(".git", ps)
+
 
 if __name__ == "__main__":
     unittest.main()

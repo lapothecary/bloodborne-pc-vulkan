@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -24,7 +25,14 @@ namespace {
 
 std::string AssetDir() {
     const char* dir = std::getenv("BB_FSR4_DIR");
-    return dir && dir[0] ? dir : "fsr4_shaders";
+    if (dir && dir[0]) {
+        return dir;
+    }
+    std::error_code ec;
+    if (std::filesystem::is_directory("data/fsr4_shaders", ec)) {
+        return "data/fsr4_shaders";
+    }
+    return "fsr4_shaders";
 }
 
 bool ReadFile(const std::string& path, std::vector<u8>& data) {

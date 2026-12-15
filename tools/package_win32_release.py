@@ -149,7 +149,7 @@ def main() -> None:
         nupkg_path = root / "dist_win" / "webview2.nupkg"
         wv2_url = "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40"
         print(f"=== Downloading Microsoft.Web.WebView2 SDK ({wv2_url}) ===", flush=True)
-        req = urllib.request.Request(wv2_url, headers={"User-Agent": "BloodbornePCVulkan-CI/1.2.8"})
+        req = urllib.request.Request(wv2_url, headers={"User-Agent": "BloodbornePCVulkan-CI/1.3.0"})
         with urllib.request.urlopen(req, timeout=60) as resp:
             nupkg_path.write_bytes(resp.read())
         with zipfile.ZipFile(nupkg_path, "r") as zf:
@@ -174,40 +174,51 @@ def main() -> None:
         emit_error(f"Native C++20 executables missing: Launcher={built_launcher_exe.is_file()}, Bloodborne={built_starter_exe.is_file()}")
         sys.exit(1)
 
-    # 3. Assemble staging directory
+    # 3. Assemble clean staging directory (7 tidy folders + 4 root files)
     stage = root / "dist_win" / "bloodborne-pc-vulkan-windows"
     if stage.exists():
         shutil.rmtree(stage)
     (stage / "bin").mkdir(parents=True, exist_ok=True)
+    (stage / "data").mkdir(parents=True, exist_ok=True)
     (stage / "launcher").mkdir(parents=True, exist_ok=True)
-    (stage / "launcher_v2").mkdir(parents=True, exist_ok=True)
     (stage / "scripts" / "bbsc_gameserver").mkdir(parents=True, exist_ok=True)
 
     # Keep frozen Python helper + _internal tucked neatly inside bin/ (spotless root!)
     shutil.copytree(bb_helper_dir, stage / "bin", dirs_exist_ok=True)
     shutil.copy2(built_launcher_exe, stage / "Launcher.exe")
     shutil.copy2(built_starter_exe, stage / "Bloodborne.exe")
-    shutil.copytree(root / "launcher_v2" / "ui", stage / "launcher_v2" / "ui", dirs_exist_ok=True)
-    for fname in ("play.bat", "run.py", "LICENSE"):
-        src = root / fname
-        if src.is_file():
-            shutil.copy2(src, stage / fname)
+    # Unify launcher UI + updater + icon under one clean launcher/ folder (no launcher_v2/ split).
+    shutil.copytree(root / "launcher_v2" / "ui", stage / "launcher" / "ui", dirs_exist_ok=True)
+
+    # Keep legal notices tidy under data/licenses/ instead of cluttering the root directory.
+    licenses_dir = stage / "data" / "licenses"
+    licenses_dir.mkdir(parents=True, exist_ok=True)
+    if (root / "LICENSE").is_file():
+        shutil.copy2(root / "LICENSE", licenses_dir / "LICENSE")
+    dlss_bridge_lic = root / "gpu" / "dlss_bridge" / "LICENSE.txt"
+    if dlss_bridge_lic.is_file():
+        shutil.copy2(dlss_bridge_lic, licenses_dir / "DLSS-BRIDGE-LICENSE.txt")
+
     if (root / "launcher" / "bbport_updater.py").is_file():
         shutil.copy2(root / "launcher" / "bbport_updater.py", stage / "launcher" / "bbport_updater.py")
     readme_win = root / "packaging" / "windows" / "README-Windows.txt"
     if readme_win.is_file():
-        shutil.copy2(readme_win, stage / "README-Windows.txt")
-    for icon_name in ("bloodborne.ico", "bloodborne.png"):
-        src = root / "launcher" / icon_name
-        if src.is_file():
-            shutil.copy2(src, stage / "launcher" / icon_name)
+        shutil.copy2(readme_win, stage / "README.txt")
+    # Only bloodborne.png is read at runtime by WebView2 UI; .ico is already embedded in .exe resources.
+    launcher_png = root / "launcher" / "bloodborne.png"
+    if launcher_png.is_file():
+        shutil.copy2(launcher_png, stage / "launcher" / "bloodborne.png")
 
+    # Skip dev-only / Linux-only scripts when staging Windows releases; place party_boss_events.py in scripts/
+    # (coop_setup.py natively probes scripts/party_boss_events.py so no tools/ folder is needed).
+    skip_win_scripts = {"env_vars.py", "launch_prep.py"}
     for py_file in (root / "scripts").glob("*.py"):
+        if py_file.name in skip_win_scripts:
+            continue
         shutil.copy2(py_file, stage / "scripts" / py_file.name)
     boss_patcher = root / "tools" / "party_boss_events.py"
     if boss_patcher.is_file():
-        (stage / "tools").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(boss_patcher, stage / "tools" / "party_boss_events.py")
+        shutil.copy2(boss_patcher, stage / "scripts" / "party_boss_events.py")
     bbsc_dir = root / "scripts" / "bbsc_gameserver"
     if bbsc_dir.is_dir():
         for item in bbsc_dir.iterdir():
@@ -216,10 +227,10 @@ def main() -> None:
 
     if (root / "patches").is_dir():
         shutil.copytree(root / "patches", stage / "patches", dirs_exist_ok=True)
-    if (root / "fsr4_shaders").is_dir():
-        shutil.copytree(root / "fsr4_shaders", stage / "fsr4_shaders", dirs_exist_ok=True)
     if (root / "data").is_dir():
         shutil.copytree(root / "data", stage / "data", dirs_exist_ok=True)
+    if (root / "fsr4_shaders").is_dir():
+        shutil.copytree(root / "fsr4_shaders", stage / "data" / "fsr4_shaders", dirs_exist_ok=True)
 
     # 4. Copy & strip native Bloodborne.exe engine and bb-gpu-capabilities.exe + collect MSYS2 CLANG64 DLLs
     build_gpu = root / "build_win32_gpu"
@@ -456,14 +467,14 @@ def main() -> None:
     shutil.copy2(ngx_dlssg_dll, stage / "bin" / "nvngx_dlssg.dll")
     dlss_lic = dlss_sdk_dir / "LICENSE.txt"
     if dlss_lic.is_file():
-        shutil.copy2(dlss_lic, stage / "NVIDIA-DLSS-LICENSE.txt")
+        shutil.copy2(dlss_lic, licenses_dir / "NVIDIA-DLSS-LICENSE.txt")
     print("=== Bundled NVIDIA DLSS 4.5 / DLSS-G Bridge: bin/bbport_dlss.dll + bin/nvngx_dlss.dll + bin/nvngx_dlssg.dll ===", flush=True)
 
     # 5. Write .bbport-version.json, create zip archive + sha256 + windows-manifest.json
     sys.path.insert(0, str(root / "launcher"))
     import bbport_updater
 
-    tag_name = os.environ.get("GITHUB_REF_NAME") or "v1.2.8"
+    tag_name = os.environ.get("GITHUB_REF_NAME") or "v1.3.0"
     git_sha = os.environ.get("GITHUB_SHA") or ""
     bbport_updater.write_build_manifest(
         archive_path=Path(""),

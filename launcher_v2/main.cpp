@@ -63,6 +63,11 @@ bb_launcher::LauncherContext ResolveContext(const char* argv0) {
     fs::path probe = exe_dir;
     for (int i = 0; i < 4; ++i) {
         std::error_code ec;
+        if (fs::is_regular_file(probe / "launcher" / "ui" / "index.html", ec)) {
+            ctx.package_dir = probe;
+            ctx.ui_dir = probe / "launcher" / "ui";
+            break;
+        }
         if (fs::is_regular_file(probe / "launcher_v2" / "ui" / "index.html", ec)) {
             ctx.package_dir = probe;
             ctx.ui_dir = probe / "launcher_v2" / "ui";
@@ -79,7 +84,12 @@ bb_launcher::LauncherContext ResolveContext(const char* argv0) {
 
     if (ctx.package_dir.empty()) {
         ctx.package_dir = fs::current_path();
-        ctx.ui_dir = ctx.package_dir / "launcher_v2" / "ui";
+        std::error_code ec;
+        if (fs::is_regular_file(ctx.package_dir / "launcher" / "ui" / "index.html", ec)) {
+            ctx.ui_dir = ctx.package_dir / "launcher" / "ui";
+        } else {
+            ctx.ui_dir = ctx.package_dir / "launcher_v2" / "ui";
+        }
     }
     ctx.icon_png_path = ctx.package_dir / "launcher" / "bloodborne.png";
     return ctx;
