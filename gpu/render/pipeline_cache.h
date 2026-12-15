@@ -252,6 +252,15 @@ public:
     /// Full-game multi-threaded shader & PSO pre-baker ("0% -> 100%" from dvdroot_ps4/shader/*.shaderbnd.dcx).
     int BakeAllGameShaders(const std::filesystem::path& game_dir);
 
+    /// True while startup full boot-splash precompilation is scheduled or still running.
+    [[nodiscard]] bool IsBootBakePending() const noexcept {
+        return boot_bake_pending.load(std::memory_order_acquire);
+    }
+    /// True once startup `WarmUp()` (and optional boot pre-bake) has completed.
+    [[nodiscard]] bool IsPrewarmDone() const noexcept {
+        return prewarm_done.load(std::memory_order_acquire);
+    }
+
     /// Lock-free status line for stall diagnostics while async startup WarmUp() is still running.
     std::string DescribePrewarmStatus() const;
     /// OS thread ID of `bb:PsoPrewarm` while active (0 once prewarm finishes).
@@ -289,6 +298,17 @@ private:
     void NoteDriverPipelineCacheDirty();
     void SaveProfile();
     void DropPreloaded();
+    bool HasValidBootBakeStamp() const;
+    void SaveBootBakeStamp() const;
+    bool ShouldRunBootBake(std::filesystem::path& out_game_dir) const;
+    int BakeAllGameShadersImpl(const std::filesystem::path& game_dir, bool close_store,
+                               bool report_boot_ui);
+#ifndef _WIN32
+    /// Spawns a short-lived multi-arena `--bake-shaders` helper process on Linux (bypassing
+    /// the guest-runtime `mallopt(M_ARENA_MAX, 1)` single-arena glibc lock for ~25-30x faster
+    /// 24-thread SPIRV-Tools compilation and zero parent brk heap bloat).
+    bool RunLinuxChildBootBake(const std::filesystem::path& game_dir);
+#endif
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -385,6 +405,8 @@ private:
     u32 last_driver_cache_save_sec = 0;
     std::atomic<bool> prewarm_done{false};
     std::atomic<bool> prewarm_cancel{false};
+    std::atomic<bool> boot_bake_pending{false};
+    std::filesystem::path boot_bake_game_dir;
     std::atomic<u32> prewarm_phase{0};
     std::atomic<u32> prewarm_done_items{0};
     std::atomic<u32> prewarm_total_items{0};

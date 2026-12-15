@@ -138,9 +138,13 @@ enum KeyAction : int {
     KeyLookDown,
     KeyLookLeft,
     KeyLookRight,
+    KeyReleaseMouse,
+    KeyCoopMenu,
+    KeyFpsLimit30,
+    KeyCameraFollow,
+    KeyFreeCamera,
     KeyDebug,
     KeyAdditionalDebug,
-    KeyCameraFollow,
     KeyGodMenu,
     KeyActionCount
 };
@@ -479,7 +483,7 @@ struct Values {
         NativeBgmVolume         = 1u << 0,
         NativeSeVolume          = 1u << 1,
         NativeVoiceVolume       = 1u << 2,
-        NativeBloodExpression   = 1u << 3,
+        NativeDisplayHud        = 1u << 3,
         NativeSubtitles         = 1u << 4,
         NativeGameBrightness    = 1u << 5,
         NativeCameraSpeed       = 1u << 6,
@@ -499,8 +503,8 @@ struct Values {
     std::atomic<int> bgm_volume{7};           ///< 0..10 (CSOptionsData::music_volume, default 7)
     std::atomic<int> se_volume{7};            ///< 0..10 (CSOptionsData::se_volume, default 7)
     std::atomic<int> voice_volume{7};         ///< 0..10 (CSOptionsData::voice_volume, default 7)
-    std::atomic<bool> blood_expression{true}; ///< On/Off (CSOptionsData::blood_expression, default 1)
-    std::atomic<bool> subtitles{true};        ///< On/Off (CSOptionsData::subtitles, default 1)
+    std::atomic<bool> display_hud{true};      ///< On/Off (CSOptionsData::hud_display +0x09, default 1)
+    std::atomic<bool> subtitles{true};        ///< On/Off (CSOptionsData::subtitles +0x08, default 1)
     std::atomic<int> game_brightness{5};      ///< 0..10 (CSOptionsData::brightness, default 5)
     std::atomic<int> camera_speed{5};         ///< 0..10 (CSOptionsData::camera_speed, default 5)
     std::atomic<int> pad_vibration{10};       ///< 0..10 (CSOptionsData::pad_vibration, default 10)
@@ -555,6 +559,10 @@ void ConfigureVramDefaults(std::uint64_t vram_bytes);
 /// Startup-patched scene dimensions cannot change until run.sh prepares a new image.
 bool FixedRenderSession();
 int EffectiveUpscaler();
+/// Whether Bloodborne's guest AA (Yebis2 AA / Pass 0x34/9 sub_e58c50) should execute.
+/// Disabled whenever a temporal upscaler (DLSS/DLAA/FSR/TAA) is active or when NativePostFX
+/// replaces guest FXAA with single-pass native Vulkan FXAA 3.11.
+bool GuestGameAaWanted() noexcept;
 int EffectiveFrameGen();
 int FrameGenMultiplier(int mode);
 bool IsDlssFrameGen(int mode);

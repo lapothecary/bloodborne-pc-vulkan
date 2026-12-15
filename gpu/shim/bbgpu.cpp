@@ -692,7 +692,9 @@ extern "C" int bbgpu_bake_shaders(const char* game_dir_cstr, const char* user_di
     }
     BbSettings::Load();
     BbClothExp::SyncFromSettings();
-    const std::string serial = ReadSerialFromSfo(game_dir);
+    const char* env_serial = std::getenv("BB_BAKE_SERIAL");
+    const std::string serial =
+        (env_serial && *env_serial) ? std::string{env_serial} : ReadSerialFromSfo(game_dir);
     Game::Select(serial.c_str());
     Common::ElfInfo::Instance().Set(serial, "Bloodborne", 0x04508001u, 0);
     Core::Signals::Instance();

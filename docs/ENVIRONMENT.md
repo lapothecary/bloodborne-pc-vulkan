@@ -21,6 +21,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_BBSC_LOCAL_SERVER` | =1 / auto (default) / 0: the BBSC game server on this PC (scripts/bbsc_gameserver) |
 | `BB_BG_FPS_LIMIT` | =N (0=off, 15..5000): background FPS limit when unfocused or minimized |
 | `BB_BOOT_SPLASH` | =0: disable official sce_sys/pic1.png PS4 boot splash screen |
+| `BB_BOOT_BAKE` | =0: skip blocking shader precompilation on the Bloodborne boot logo when cache is cold/outdated |
 | `BB_BUTTON_PROMPTS` | =0: the game's PlayStation button icons always |
 | `BB_CAMERA_DISTANCE` | =25..250: live gameplay camera arm distance in percent (default 100) |
 | `BB_CAMERA_FOLLOW` | =original/balanced/locked: gameplay camera follow physics mode |

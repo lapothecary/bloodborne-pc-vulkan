@@ -221,27 +221,28 @@ inline constexpr std::size_t kPageSettings     = 0xeb0; // Inline OptionPageSett
 /// Decompiled `CSOptionsData` (`0x80` bytes stored verbatim at `SPRJ0005/userdata0010 + 0x04..+0x83`
 /// after `u32 version = 0x1a` at `+0x00`, and pointed to by `(*0x553b130) + 0x48`).
 /// Verified instruction-for-instruction against `InitDefaults` (`0x14eeaa4`), `Deserialize` (`0x14ef0b0`),
-/// `CommitPageToOptions` (`0x14ef550`), and `CopyOptionsToPage` (`0x14ef730`).
+/// `CommitPageToOptions` (`0x14ef550`), `CopyOptionsToPage` (`0x14ef730`), and the debug-menu
+/// field registrar (`0x14ef870`).
 struct CSOptionsData {
-    u8 camera_speed        = 5;  // +0x00: Game.Option.Control.RotSpeed (0..10, default 5)
-    u8 pad_vibration       = 10; // +0x01: Game.Option.Control.Rumble (0..10, default 10)
-    u8 brightness          = 5;  // +0x02: Game.Option.Disp.Brightness (0..10, default 5)
-    u8 sound_type          = 2;  // +0x03: Game.Option.Sound.SoundType (0..2, default 2)
-    u8 music_volume        = 7;  // +0x04: Game.Option.Sound.MusicVol (0..10, default 7; read live at 0x17f4e83)
-    u8 se_volume           = 7;  // +0x05: Game.Option.Sound.SeVol (0..10, default 7)
-    u8 voice_volume        = 7;  // +0x06: Game.Option.Sound.VoiceVol (0..10, default 7)
-    u8 hud_display         = 1;  // +0x07: internal HUD flag (default 1, untouched by menu)
-    u8 blood_expression    = 1;  // +0x08: Game.Option.Disp.Blood (0 = Off, 1 = On; default 1)
-    u8 subtitles           = 1;  // +0x09: Game.Option.Disp.Subtitle (0 = Off, 1 = On; default 1)
-    u8 camera_left_right   = 1;  // +0x0a: Camera X-Axis (ID 113000, game_settings[0x9], read at 0x18205a0; 1 = Normal, 0 = Inverted)
-    u8 camera_up_down      = 1;  // +0x0b: Camera Y-Axis (ID 113001, game_settings[0xa], read at 0x1820610; 1 = Normal, 0 = Inverted)
-    u8 auto_target         = 0;  // +0x0c: Auto-Target Switch (0 = Off, 1 = On; default 0)
-    u8 camera_auto_adjust  = 1;  // +0x0d: Camera Wall Auto-Adjust (0 = Off, 1 = On; default 1)
-    u8 unk_0e              = 0;  // +0x0e
-    u8 unk_0f              = 0;  // +0x0f
-    u8 network_region      = 0;  // +0x10: Matching Regions (0 = Local, 1 = Worldwide; default 0)
+    u8 camera_speed        = 5;  // +0x00: Camera Speed (0..10, default 5)
+    u8 pad_vibration       = 10; // +0x01: Pad Vibration (0..10, default 10)
+    u8 brightness          = 5;  // +0x02: Brightness (0..10, default 5)
+    u8 sound_type          = 2;  // +0x03: Sound Type (0..2, default 2)
+    u8 music_volume        = 7;  // +0x04: BGM Volume (0..10, default 7; read live at 0x17f4e83)
+    u8 se_volume           = 7;  // +0x05: SE Volume (0..10, default 7)
+    u8 voice_volume        = 7;  // +0x06: Voice Volume (0..10, default 7)
+    u8 blood_lv            = 1;  // +0x07: Blood Lv (0..2, default 1; omitted from OptionPageSettings)
+    u8 subtitles           = 1;  // +0x08: Caption Visible / Subtitles (111001; 0 = Off, 1 = On; default 1)
+    u8 hud_display         = 1;  // +0x09: FE Visible / Display HUD (111002; 0 = Off, 1 = On; default 1)
+    u8 camera_left_right   = 1;  // +0x0a: Camera Axis Side / X-Axis (113000, game_settings[0x9], read at 0x18205a0; 1 = Normal, 0 = Inverted)
+    u8 camera_up_down      = 1;  // +0x0b: Camera Axis Inverse / Y-Axis (113001, game_settings[0xa], read at 0x1820610; 1 = Normal, 0 = Inverted)
+    u8 auto_target         = 0;  // +0x0c: LockOn Auto Switch (0 = Off, 1 = On; default 0)
+    u8 camera_auto_adjust  = 1;  // +0x0d: Auto avoidance wall (0 = Off, 1 = On; default 1)
+    u8 unk_0e              = 0;  // +0x0e: Enable Rank Register
+    u8 unk_0f              = 0;  // +0x0f: Rank Register Profile Idx
+    u8 network_region      = 0;  // +0x10: Allow Global Matching / Matching Regions (0 = Local, 1 = Worldwide; default 0)
     u8 player_name_display = 1;  // +0x11: Player Name Display (0 = Character Name, 1 = Online ID; default 1)
-    u8 unk_12              = 0;  // +0x12
+    u8 unk_12              = 0;  // +0x12: Unlocked DLC Flag
     u8 unk_13              = 0;  // +0x13: cleared to 0 on Deserialize
     u8 pad_14[4]           = {}; // +0x14..+0x17
     s32 text_language      = -1; // +0x18: Text language index in GAME_LANGUAGES (0..20, or -1 = system default)
@@ -251,7 +252,9 @@ struct CSOptionsData {
 };
 static_assert(sizeof(CSOptionsData) == 0x80);
 static_assert(offsetof(CSOptionsData, music_volume) == 0x04);
-static_assert(offsetof(CSOptionsData, blood_expression) == 0x08);
+static_assert(offsetof(CSOptionsData, blood_lv) == 0x07);
+static_assert(offsetof(CSOptionsData, subtitles) == 0x08);
+static_assert(offsetof(CSOptionsData, hud_display) == 0x09);
 static_assert(offsetof(CSOptionsData, camera_left_right) == 0x0a);
 static_assert(offsetof(CSOptionsData, camera_up_down) == 0x0b);
 static_assert(offsetof(CSOptionsData, camera_auto_adjust) == 0x0d);
@@ -262,7 +265,7 @@ static_assert(offsetof(CSOptionsData, voice_language) == 0x1c);
 static_assert(offsetof(CSOptionsData, password) == 0x20);
 
 /// Working-copy layout inside `OptionPage + 0xeb0` (`OptionPageSettings`, mapped by `0x14ef550` / `0x14ef730`).
-/// Note that `CSOptionsData::hud_display` (`+0x07`) is omitted here, shifting `+0x08..+0x1c` down by 1 / 4 bytes!
+/// Note that `CSOptionsData::blood_lv` (`+0x07`) is omitted here, shifting `+0x08..+0x1c` down by 1 / 4 bytes!
 namespace OptionPageSettingsLayout {
 inline constexpr std::size_t kCameraSpeed       = 0x00; // u8 -> CSOptionsData + 0x00
 inline constexpr std::size_t kPadVibration      = 0x01; // u8 -> CSOptionsData + 0x01
@@ -271,8 +274,8 @@ inline constexpr std::size_t kSoundType         = 0x03; // u8 -> CSOptionsData +
 inline constexpr std::size_t kMusicVolume       = 0x04; // u8 -> CSOptionsData + 0x04
 inline constexpr std::size_t kSeVolume          = 0x05; // u8 -> CSOptionsData + 0x05
 inline constexpr std::size_t kVoiceVolume       = 0x06; // u8 -> CSOptionsData + 0x06
-inline constexpr std::size_t kBloodExpression   = 0x07; // u8 -> CSOptionsData + 0x08
-inline constexpr std::size_t kSubtitles         = 0x08; // u8 -> CSOptionsData + 0x09
+inline constexpr std::size_t kSubtitles         = 0x07; // u8 -> CSOptionsData + 0x08 (Caption Visible)
+inline constexpr std::size_t kHudDisplay        = 0x08; // u8 -> CSOptionsData + 0x09 (FE Visible / Display HUD)
 inline constexpr std::size_t kCameraUpDown      = 0x09; // u8 -> CSOptionsData + 0x0a
 inline constexpr std::size_t kCameraLeftRight   = 0x0a; // u8 -> CSOptionsData + 0x0b
 inline constexpr std::size_t kAutoTarget        = 0x0b; // u8 -> CSOptionsData + 0x0c

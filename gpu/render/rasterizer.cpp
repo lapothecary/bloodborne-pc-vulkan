@@ -4152,7 +4152,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         break;
                     }
                 }
-                if (src_id) {
+                if (src_id && !(upscaler && upscaler->Enabled() &&
+                                (upscaler->RedirectsSampled(src_id) ||
+                                 upscaler->IsUiColorRedirected(cb_descs[0].first)))) {
                     const PreparedStage* ps_prep =
                         draw_prepared ? FindPreparedStage(*cp_ps) : nullptr;
                     const Gcn::Image src_tsharp =

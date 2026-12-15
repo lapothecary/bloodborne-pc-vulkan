@@ -129,6 +129,140 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     last_hdr_meta_peak = BbSettings::Get().hdr_peak_nits.load(std::memory_order_relaxed);
     last_hdr_meta_paper = BbSettings::Get().hdr_paper_white.load(std::memory_order_relaxed);
     BbOverlay::Init(instance, swapchain.GetActiveFormat(), frame_count);
+    if (rasterizer->GetPipelineCache().IsBootBakePending()) {
+        RunBootBakeSplashLoop();
+    }
+}
+
+void Presenter::RunBootBakeSplashLoop() {
+    auto& pcache = rasterizer->GetPipelineCache();
+    const auto t_start = std::chrono::steady_clock::now();
+    std::printf("[bb_vulkan] Boot-Splash Precompilation started (holding Bloodborne logo until "
+                "100%% ready)\n");
+    std::fflush(stdout);
+
+    auto render_one_frame = [&](float fade_alpha) {
+        const u32 width = u32(window.GetWidth());
+        const u32 height = u32(window.GetHeight());
+        if (width == 0 || height == 0) {
+            return;
+        }
+        if (width != swapchain.GetWidth() || height != swapchain.GetHeight() ||
+            !swapchain.IsPresentable() || swapchain.NeedsRecreation()) {
+            std::scoped_lock lock{Scheduler::submit_mutex};
+            swapchain.Recreate(width, height);
+            if (!swapchain.IsPresentable()) {
+                return;
+            }
+        }
+        if (const u64 acquire_tick = swapchain.PendingAcquireTick(); acquire_tick != 0) {
+            present_scheduler.Wait(acquire_tick);
+        }
+        if (!swapchain.AcquireNextImage()) {
+            if (!swapchain.IsPresentable()) {
+                return;
+            }
+            {
+                std::scoped_lock lock{Scheduler::submit_mutex};
+                swapchain.Recreate(width, height);
+            }
+            if (!swapchain.IsPresentable() || !swapchain.AcquireNextImage()) {
+                return;
+            }
+        }
+        if (const u64 image_tick = swapchain.PendingImageTick(); image_tick != 0) {
+            present_scheduler.Wait(image_tick);
+        }
+        const auto cmdbuf = present_scheduler.CommandBuffer();
+        const vk::Image target = swapchain.Image();
+        const vk::Extent2D extent = swapchain.GetExtent();
+        const vk::ImageMemoryBarrier2 to_transfer{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .image = target,
+            .subresourceRange = ColorRange,
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_transfer});
+
+        splash.RecordBlit(cmdbuf, target, extent);
+
+        const bool draw_ui = fade_alpha > 0.001f;
+        const vk::ImageMemoryBarrier2 after_transfer{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = draw_ui ? vk::PipelineStageFlagBits2::eColorAttachmentOutput
+                                    : vk::PipelineStageFlagBits2::eNone,
+            .dstAccessMask = draw_ui ? (vk::AccessFlagBits2::eColorAttachmentRead |
+                                        vk::AccessFlagBits2::eColorAttachmentWrite)
+                                     : vk::AccessFlagBits2::eNone,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = draw_ui ? vk::ImageLayout::eColorAttachmentOptimal
+                                 : vk::ImageLayout::ePresentSrcKHR,
+            .image = target,
+            .subresourceRange = ColorRange,
+        };
+        cmdbuf.pipelineBarrier2(
+            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &after_transfer});
+
+        if (draw_ui) {
+            BbOverlay::RenderBootBake(cmdbuf, swapchain.ImageView(), extent, fade_alpha);
+            const vk::ImageMemoryBarrier2 to_present{
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = vk::ImageLayout::ePresentSrcKHR,
+                .image = target,
+                .subresourceRange = ColorRange,
+            };
+            cmdbuf.pipelineBarrier2(
+                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_present});
+        }
+
+        const u64 pres_tick = present_scheduler.CurrentTick();
+        SubmitInfo info{};
+        info.AddWait(swapchain.GetImageAcquiredSemaphore());
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
+        present_scheduler.Flush(info);
+        swapchain.NotePresentSubmitted(pres_tick);
+        {
+            std::scoped_lock lock{Scheduler::submit_mutex};
+            if (!swapchain.Present()) {
+                swapchain.Recreate(width, height);
+            }
+        }
+    };
+
+    while (!pcache.IsPrewarmDone()) {
+        const float elapsed =
+            std::chrono::duration<float>(std::chrono::steady_clock::now() - t_start).count();
+        const float fade_in = std::clamp(elapsed / 0.20f, 0.0f, 1.0f);
+        render_one_frame(fade_in);
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    // Smooth ~220 ms fade-out of the progress bar back into the pure Bloodborne logo before
+    // releasing into eboot.bin boot (finishing on a clean pure-logo frame).
+    const auto t_fade = std::chrono::steady_clock::now();
+    constexpr float kFadeOutSec = 0.22f;
+    for (;;) {
+        const float f_elapsed =
+            std::chrono::duration<float>(std::chrono::steady_clock::now() - t_fade).count();
+        const float alpha = std::clamp(1.0f - f_elapsed / kFadeOutSec, 0.0f, 1.0f);
+        render_one_frame(alpha);
+        if (alpha <= 0.001f) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    const double total_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    std::printf("[bb_vulkan] Boot-Splash Precompilation COMPLETE in %.2f s — entering game\n",
+                total_s);
+    std::fflush(stdout);
 }
 
 Presenter::~Presenter() {

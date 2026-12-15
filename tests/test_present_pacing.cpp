@@ -952,6 +952,37 @@ void TestMailboxCliffNudgeClearsVblankEdgeAndIgnoresSpikes() {
             /*cap_at_refresh=*/true);
         assert(show == prev_shown + period_ns);
     }
+
+    // Part D: composited surfaces (e.g. Borderless Windowed on Wayland) where VK_EXT_present_timing
+    // reports `display_ns == 0` on every frame (or after switching out of direct scanout) must NEVER
+    // trigger false-positive MailboxDrop nudges.
+    {
+        Vulkan::PresentPacing::MailboxCliffDetector det;
+        int false_nudges = 0;
+        for (std::uint64_t pid = 1; pid <= 200; ++pid) {
+            det.NotePresented(pid, period_ns);
+            if (det.ConsumeTimingSample(pid, 0ull, period_ns) !=
+                Vulkan::PresentPacing::MailboxCliffDetector::Reason::None) {
+                ++false_nudges;
+            }
+        }
+        assert(false_nudges == 0);
+
+        // Fullscreen direct scanout (valid disp_ns) -> Alt-Tab / Borderless composited (disp_ns == 0
+        // for 100 frames) -> return to Fullscreen direct scanout: zero false nudges.
+        det.Reset();
+        std::uint64_t disp_ns = Ms(500.0);
+        for (std::uint64_t pid = 1; pid <= 160; ++pid) {
+            det.NotePresented(pid, period_ns);
+            const bool composited = (pid > 30 && pid <= 130);
+            disp_ns += period_ns;
+            if (det.ConsumeTimingSample(pid, composited ? 0ull : disp_ns, period_ns) !=
+                Vulkan::PresentPacing::MailboxCliffDetector::Reason::None) {
+                ++false_nudges;
+            }
+        }
+        assert(false_nudges == 0);
+    }
 }
 
 } // namespace

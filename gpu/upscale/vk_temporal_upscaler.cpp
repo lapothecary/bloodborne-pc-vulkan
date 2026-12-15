@@ -1229,6 +1229,7 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
         ui_color = out_id;
         ui_depth = camera_motion.Depth();
         mt_ui_color_id.store(out_id.index, std::memory_order_relaxed);
+        mt_redirected_sampled_id.store(out_id.index, std::memory_order_relaxed);
         result.use_ui_target = true;
         result.ui_image = vk::Image(ui_image);
         result.ui_view = Mirror(vk::Image(ui_image), ui_views, out_format, {});
@@ -2717,10 +2718,10 @@ namespace {
 /// must include these so glowing lights/torches/spells are interpolated as 3D scene, not
 /// treated as static HUD (which caused double images).
 constexpr bool IsPostSceneNonHud(u64 ps_hash) noexcept {
-    // FromSoftware post-Yebis GXGlowFilter passes (sub_e5bb70), guest FXAA/DLAA,
-    // and fullscreen post-tonemap Yebis copy / combine passes.
-    return Shader::Ids::IsGlowFilterPs(ps_hash) || Shader::Ids::IsGuestAaPs(ps_hash) ||
-           Shader::Ids::IsPostTonemapCopyPs(ps_hash);
+    // FromSoftware post-Yebis GXGlowFilter passes (sub_e5bb70), color-paraffin filters
+    // (sub_e5a010), guest FXAA/DLAA, and fullscreen post-tonemap Yebis copy / combine passes.
+    return Shader::Ids::IsGlowFilterPs(ps_hash) || Shader::Ids::IsPostTonemapFilterPs(ps_hash) ||
+           Shader::Ids::IsGuestAaPs(ps_hash) || Shader::Ids::IsPostTonemapCopyPs(ps_hash);
 }
 
 } // namespace
@@ -3018,6 +3019,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
         ui_color = color_id;
         ui_depth = depth_id;
         mt_ui_color_id.store(color_id.index, std::memory_order_relaxed);
+        mt_redirected_sampled_id.store(0u, std::memory_order_relaxed);
         return;
     }
 
@@ -3226,6 +3228,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     ui_color = color_id;
     ui_depth = depth_id;
     mt_ui_color_id.store(color_id.index, std::memory_order_relaxed);
+    mt_redirected_sampled_id.store(color_id.index, std::memory_order_relaxed);
 }
 
 void TemporalUpscaler::EnsureFgMotionResources(u32 w, u32 h) {
@@ -3703,6 +3706,7 @@ void TemporalUpscaler::RunScaled() {
             ui_color = ldr_target;
             ui_depth = camera_motion.Depth();
             mt_ui_color_id.store(ldr_target.index, std::memory_order_relaxed);
+            mt_redirected_sampled_id.store(ldr_target.index, std::memory_order_relaxed);
         }
         return;
     }
@@ -3795,6 +3799,7 @@ void TemporalUpscaler::RunScaled() {
         ui_color = ldr_target;
         ui_depth = camera_motion.Depth();
         mt_ui_color_id.store(ldr_target.index, std::memory_order_relaxed);
+        mt_redirected_sampled_id.store(ldr_target.index, std::memory_order_relaxed);
     }
 }
 
@@ -3840,6 +3845,27 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
                 frame_generation->CaptureHudless(vk::Image(ui_image));
             }
         }
+        // If a post-Yebis pass previously sampled ui_image during ui_phase, complete shader reads
+        // before binding ui_image as a color target again (WAR hazard) and force a fresh write->read
+        // barrier before the next RedirectSampled (including the final Display pass).
+        if (ui_read_barrier) {
+            ui_read_barrier = false;
+            scheduler.EndRendering();
+            const vk::ImageMemoryBarrier2 war{
+                .srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
+                                vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = vk::Image(ui_image),
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            scheduler.Record([war](vk::CommandBuffer cmd) {
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &war});
+            });
+        }
         target = {Mirror(vk::Image(ui_image), ui_views, view_info.format, {}),
                   vk::ImageLayout::eGeneral, ui_width, ui_height, true};
         return true;
@@ -3848,7 +3874,8 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
     const VAddr address = image.info.guest_address;
     if (!FrameCapture::IsDisplayBuffer(address)) {
         display_redirect = false;
-        mt_redirected_sampled_id.store(0u, std::memory_order_relaxed);
+        mt_redirected_sampled_id.store((ui_phase && !ui_in_place) ? ui_color.index : 0u,
+                                       std::memory_order_relaxed);
         return false;
     }
     std::scoped_lock lock{display_mutex};
@@ -3927,7 +3954,7 @@ bool TemporalUpscaler::IsUiColorAddress(VAddr address) const {
 bool TemporalUpscaler::RedirectSampled(VideoCore::ImageId image,
                                        const VideoCore::ImageViewInfo& info, vk::ImageView& view,
                                        vk::ImageLayout& layout) {
-    if (!display_redirect || display_in_place || image != ui_color) {
+    if (!RedirectsSampled(image)) {
         return false;
     }
     if (!ui_read_barrier) {
@@ -3947,9 +3974,11 @@ bool TemporalUpscaler::RedirectSampled(VideoCore::ImageId image,
             cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
         });
     }
-    last_sampled_format = info.format;
-    last_sampled_mapping = info.mapping;
-    has_last_sampled_view = true;
+    if (display_redirect) {
+        last_sampled_format = info.format;
+        last_sampled_mapping = info.mapping;
+        has_last_sampled_view = true;
+    }
     view = Mirror(vk::Image(ui_image), ui_views, info.format, info.mapping);
     layout = vk::ImageLayout::eGeneral;
     return true;

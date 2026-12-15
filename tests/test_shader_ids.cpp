@@ -78,6 +78,9 @@ int main() {
     assert(IsGlowFilterPs(kPsEmissiveToGlow.hash));
     assert(IsGuestAaPs(kPsFxaa3Hq.hash));
     assert(IsPostTonemapCopyPs(kPsLightCmbAlbedo.hash));
+    assert(IsPostTonemapFilterPs(kPsRadiationColorParaffin.hash));
+    assert(IsPostTonemapFilterPs(kPsLineColorParaffinOverlay.hash));
+    assert(!IsPostTonemapFilterPs(kPsDisplayGammaLut1d.hash));
 
     // 3. Cross-check every `in_manifest == true` entry against shaders_manifest.json.
     const std::string manifest = LoadManifestText();

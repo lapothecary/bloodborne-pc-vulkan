@@ -1,11 +1,11 @@
 /* Full-height 1920x1080 layout builder and gothic ScrollBarV styler for `/menu/optionsetting.gfx`.
  *
- * Expands both the root `System` menu (`OptionSetting_Top_74`, up to 9 items -> 9 slots, zero scrolling)
+ * Expands both the root `System` menu (`OptionSetting_Top_74`, up to 10 items -> 10 slots, zero scrolling)
  * and the custom PC option pages (`_Option_ItemList_71` / `ControllSetting`, used by `Controls`,
- * `Key Bindings`, `Display`, and `Effects`, 6 -> 11 OptionRow slots + `Item_11_0` Defaults) to a unified
+ * `Key Bindings`, `Display`, `Graphics`, and `Effects`, 6 -> 11 OptionRow slots + `Item_11_0` Defaults) to a unified
  * `[32 .. 1048]` vertical envelope on the 1920x1080 Scaleform stage so top/bottom ornate crowns
- * never jump between `System` and submenus, `Controls` (11), `Display` (11) & `Effects` (11) fit on a
- * single screen without scrolling, and `Key Bindings` (17/30) gets 11 visible rows + a full-height
+ * never jump between `System` and submenus, `Display` (7) & `Graphics` (11) fit on a
+ * single screen without scrolling, and `Key Bindings` gets 11 visible rows + a full-height
  * gothic bronze/gold scrollbar crowned with FromSoftware's 30-frame pulsing golden arrows (`Sprite 64`). */
 #include <stdint.h>
 #include <stdlib.h>
@@ -378,7 +378,7 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
     int bg_dim=-1, ctrl_frame=-1, statusbar=-1, opt_row=-1, def_row=-1, ctrl_title=-1;
     int top_frame=-1, top_row=-1, top_title=-1;
     int lang_frame=-1, lang_notice=-1, lang_title=-1;
-    int env_frame=-1, env_lbl1=-1, env_lbl2=-1, env_title=-1;
+    int env_frame=-1, env_title=-1;
     for (size_t at=first; opt_swf_tag(src,at,size,&code,&body,&len,&next) && code; at=next) {
         if (code!=39 || len<4) continue;
         const unsigned sid=(unsigned)src[body] | ((unsigned)src[body+1]<<8);
@@ -406,8 +406,6 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
                 else if (!nm && d>80) lang_title=(int)cid;
             } else {
                 if (d==3) env_frame=(int)cid;
-                else if (nm && !strcmp(nm,"StaticText_111010")) env_lbl1=(int)cid;
-                else if (nm && !strcmp(nm,"StaticText_111011")) env_lbl2=(int)cid;
                 else if (!nm && d>110) env_title=(int)cid;
             }
         }
@@ -415,12 +413,12 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
     if (bg_dim<0 || ctrl_frame<0 || statusbar<0 || opt_row<0 || def_row<0 || ctrl_title<0 ||
         top_frame<0 || top_row<0 || top_title<0 ||
         lang_frame<0 || lang_notice<0 || lang_title<0 ||
-        env_frame<0 || env_lbl1<0 || env_lbl2<0 || env_title<0) return 0;
+        env_frame<0 || env_title<0) return 0;
 
     int cf_smoke=-1, cf_grad=-1, cf_top_t=-1, cf_bot_t=-1, cf_pillar=-1, cf_crown=-1;
     int tf_smoke=-1, tf_crown=-1, tf_rule=-1;
     int lf_grad=-1;
-    int ef_smoke=-1, ef_grad=-1, ef_top_t=-1, ef_mid_t=-1, ef_bot_t=-1, ef_pillar=-1, ef_crown=-1;
+    int ef_smoke=-1, ef_grad=-1, ef_top_t=-1, ef_bot_t=-1, ef_pillar=-1, ef_crown=-1;
     for (size_t at=first; opt_swf_tag(src,at,size,&code,&body,&len,&next) && code; at=next) {
         if (code!=39 || len<4) continue;
         const int sid=(int)((unsigned)src[body] | ((unsigned)src[body+1]<<8));
@@ -447,7 +445,6 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
                 if (d==1) ef_smoke=cid;
                 else if (d==11) ef_grad=cid;
                 else if (d==17) ef_top_t=cid;
-                else if (d==25) ef_mid_t=cid;
                 else if (d==31) ef_bot_t=cid;
                 else if (d==47) ef_pillar=cid;
                 else if (d==51) ef_crown=cid;
@@ -456,7 +453,7 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
     }
     if (cf_smoke<0 || cf_grad<0 || cf_top_t<0 || cf_bot_t<0 || cf_pillar<0 || cf_crown<0 ||
         tf_smoke<0 || tf_crown<0 || tf_rule<0 || lf_grad<0 ||
-        ef_smoke<0 || ef_grad<0 || ef_top_t<0 || ef_mid_t<0 || ef_bot_t<0 || ef_pillar<0 || ef_crown<0)
+        ef_smoke<0 || ef_grad<0 || ef_top_t<0 || ef_bot_t<0 || ef_pillar<0 || ef_crown<0)
         return 0;
 
     uint8_t *cur=NULL,*nxt=NULL; size_t cur_sz=0,nxt_sz=0;
@@ -498,8 +495,8 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
     }
 
     /* 2. Rebuild `top_frame` (145): expanded envelope stage_y = [151.70 .. 953.65]
-     *    accommodating up to 9 root System rows (Controls, Key Bindings, Environment, Display,
-     *    Effects, Team, Map, Network, Exit Game) cleanly without scrolling. */
+     *    accommodating up to 10 root System rows (Controls, Key Bindings, Environment, Display,
+     *    Graphics, Effects, Team, Map, Network, Exit Game) cleanly without scrolling. */
     {
         ByteBuf ft={0};
         uint8_t m11[11], m5[5];
@@ -603,19 +600,19 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
         cur=nxt; cur_sz=nxt_sz;
     }
 
-    /* 5. Rebuild `top_sp` (150, `System` root menu): 9 native rows (`60.0 px` step)
-     *    inside the [151.70 .. 953.65] frame, zero scrollbar even with Key Bindings + Co-op! */
+    /* 5. Rebuild `top_sp` (150, `System` root menu): 10 native rows (`55.0 px` step)
+     *    inside the [151.70 .. 953.65] frame, zero scrollbar even with Key Bindings + Graphics + Co-op! */
     {
-        static const char *const kTopNames[9]={
+        static const char *const kTopNames[10]={
             "Item_0_0","Item_1_0","Item_2_0","Item_3_0","Item_4_0",
-            "Item_5_0","Item_6_0","Item_7_0","Item_8_0"
+            "Item_5_0","Item_6_0","Item_7_0","Item_8_0","Item_9_0"
         };
-        AnimChild kids[12];
+        AnimChild kids[13];
         size_t nk=0;
         kids[nk++]=(AnimChild){3,  top_frame, 0,0,0, 506,  -8200, NULL,        0};
-        for (int k=0;k<9;++k) {
-            const unsigned d=(unsigned)(31+k*4);
-            const int ty=-1769 + k*1200; /* stage_y = 216.0 + k * 60.0 (Text_0 at +50.7) */
+        for (int k=0;k<10;++k) {
+            const unsigned d=(unsigned)(31+k*3);
+            const int ty=-1969 + k*1100; /* stage_y = 206.0 + k * 55.0 (Text_0 at +50.7) */
             kids[nk++]=(AnimChild){d, top_row, 0,0,0, 1481, ty, kTopNames[k], 0};
         }
         kids[nk++]=(AnimChild){66, statusbar, 0,0,0, 5716,  5906, "StatusBar", 0};
@@ -631,35 +628,31 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
         cur=nxt; cur_sz=nxt_sz;
     }
 
-    /* 6. Rebuild `env_frame` (34) + `env_sp` (107, `Environment`): expand the Sound sub-panel
-     *    cleanly by +700 twips (+35 px) so all 4 Sound rows (Music, Sound Effects, Voice, Audio
-     *    Output at 51 px uniform spacing) sit strictly inside the dark smoked panel & center
-     *    vertical pillar, above the bottom divider (y=8496), with Defaults centered cleanly at
-     *    y=9800 (65 px below divider, 64 px above bottom rule). */
+    /* 6. Rebuild `env_frame` (34) + `env_sp` (107, renamed `Audio` / `Звук`): clean single-section
+     *    4-row Audio panel (Music, Sound Effects, Voice, Audio Output at 64 px uniform spacing;
+     *    Subtitles and Display HUD now live in System -> Display), with a single continuous center
+     *    vertical pillar, smoked backdrop tightly framed above the divider (y=7440), and Defaults
+     *    (`Item_4_0`) centered cleanly at y=9220 above the lower rule (y=11084). */
     {
         ByteBuf ft={0};
         uint8_t m11[11], m5[5];
         pack_mat_t16(m5,-10622,-1291);
         emit_place(&ft,1,ef_smoke,m5,5,cx_2cc,6,NULL,0,0);
-        pack_mat_t16(m5,-5384,27);
-        emit_place(&ft,11,ef_grad,m5,5,cx_2cc,6,NULL,8,0);
-        pack_mat_st11(m11,-65536,-65536,5776,7915);          /* bottom backdrop extended +35 px */
+        pack_mat_st11(m11,65536,58470,-5384,27);              /* left backdrop (frame_y=27..6440) */
+        emit_place(&ft,11,ef_grad,m11,11,cx_2cc,6,NULL,8,0);
+        pack_mat_st11(m11,-65536,-58470,5776,6440);           /* right mirrored backdrop (frame_y=27..6440) */
         emit_place(&ft,14,ef_grad,m11,11,cx_2cc,6,NULL,8,0);
-        pack_mat_t16(m5,0,-380);
+        pack_mat_t16(m5,0,-380);                              /* top rule (env_sp y=600) */
         emit_place(&ft,17,ef_top_t,m5,5,cx_134,6,NULL,8,0);
-        pack_mat_t16(m5,0,2617);                             /* Display/Sound divider (y=3597) */
-        emit_place(&ft,25,ef_mid_t,m5,5,cx_0cc,6,NULL,8,0);
-        pack_mat_t16(m5,0,7516);                             /* Sound/Defaults divider (y=8496) */
+        pack_mat_t16(m5,0,6460);                              /* Audio/Defaults divider (env_sp y=7440) */
         emit_place(&ft,31,ef_bot_t,m5,5,cx_0cc,6,NULL,8,0);
-        pack_mat_st11(m11,65536,-65536,0,10104);             /* lower frame rule (y=11084) */
+        pack_mat_st11(m11,65536,-65536,0,10104);              /* lower frame rule (env_sp y=11084) */
         emit_place(&ft,39,ef_bot_t,m11,11,cx_134,6,NULL,8,0);
-        pack_mat_st11(m11,65536,16777,122,300);              /* Display center pillar (sy=0.256) */
+        pack_mat_st11(m11,65536,41965,122,300);               /* single center pillar (sy=0.640, frame_y=300..6140) */
         emit_place(&ft,47,ef_pillar,m11,11,cx_0cc,6,NULL,8,0);
-        pack_mat_st11(m11,65536,32113,122,3000);             /* Sound center pillar (sy=0.490, 4 rows) */
-        emit_place(&ft,49,ef_pillar,m11,11,cx_0cc,6,NULL,8,0);
-        pack_mat_t16(m5,-4466,-2040);
+        pack_mat_t16(m5,-4466,-2040);                         /* top crown */
         emit_place(&ft,51,ef_crown,m5,5,NULL,0,NULL,8,0);
-        pack_mat_st11(m11,65536,-65536,-4466,12759);
+        pack_mat_st11(m11,65536,-65536,-4466,12759);          /* bottom crown */
         emit_place(&ft,57,ef_crown,m11,11,NULL,0,NULL,8,0);
         emit_show_frame(&ft);
         emit_end_tag(&ft);
@@ -669,22 +662,18 @@ int runtime_patch_optionsetting_gfx(const uint8_t *src,size_t size,uint8_t **out
         cur=nxt; cur_sz=nxt_sz;
     }
     {
-        const AnimChild kids[12]={
-            {3,   env_frame, 0,0,0,   8937,  980, NULL,                0},
-            {61,  statusbar, 0,0,0,   9568, 6661, "StatusBar",         0},
-            {100, opt_row,   0,0,0,   1840, 1539, "Item_0_0",          0},
-            {95,  opt_row,   0,0,0,   1840, 2591, "Item_1_0",          0},
-            {90,  opt_row,   0,0,0,   1840, 4135, "Item_2_0",          0},
-            {85,  opt_row,   0,0,0,   1840, 5155, "Item_3_0",          0},
-            {80,  opt_row,   0,0,0,   1840, 6175, "Item_4_0",          0},
-            {75,  opt_row,   0,0,0,   1840, 7195, "Item_5_0",          0},
-            {64,  def_row,   0,0,0,  10800, 9800, "Item_6_0",          0},
-            {116, env_lbl1,  0,0,0,    618, 1318, "StaticText_111010", 0},
-            {117, env_lbl2,  0,0,0,    618, 4040, "StaticText_111011", 0},
-            {118, env_title, 0,0,0,   4626,  -21, NULL,                8},
+        const AnimChild kids[8]={
+            {3,   env_frame, 0,0,0,   8937,  980, NULL,        0},
+            {61,  statusbar, 0,0,0,   9568, 6661, "StatusBar", 0},
+            {100, opt_row,   0,0,0,   1840, 2000, "Item_0_0",  0},
+            {95,  opt_row,   0,0,0,   1840, 3280, "Item_1_0",  0},
+            {90,  opt_row,   0,0,0,   1840, 4560, "Item_2_0",  0},
+            {85,  opt_row,   0,0,0,   1840, 5840, "Item_3_0",  0},
+            {64,  def_row,   0,0,0,  10800, 9220, "Item_4_0",  0},
+            {118, env_title, 0,0,0,   4626,  -21, NULL,        8},
         };
         ByteBuf sp={0};
-        if (!build_19frame_menu_sprite((unsigned)bg_dim,-10045,-4094,kids,12,&sp)) {
+        if (!build_19frame_menu_sprite((unsigned)bg_dim,-10045,-4094,kids,8,&sp)) {
             free(sp.data); free(cur); return 0;
         }
         const int ok=replace_define_sprite(cur,cur_sz,(unsigned)env_sp,19,sp.data,sp.len,&nxt,&nxt_sz);

@@ -99,6 +99,20 @@ inline constexpr ShaderId kPsSample13GlowKernel{
     0xa61e325dull, Stage::Fragment, "Sample13WeightforGlowKernel.ppo",
     "GXGlowFilter 13-tap kernel PS", true};
 
+// Post-Yebis color-paraffin filter passes (Pass 0x34/0x0a, sub_e5a010)
+inline constexpr ShaderId kPsLineColorParaffinOverlay{
+    0x31d97e63ull, Stage::Fragment, "LineColorParaffinOverrayPS.ppo",
+    "Post-Yebis linear color paraffin overlay PS", true};
+inline constexpr ShaderId kPsLineColorParaffin{
+    0x5d38bb03ull, Stage::Fragment, "LineColorParaffinPS.ppo",
+    "Post-Yebis linear color paraffin PS", true};
+inline constexpr ShaderId kPsRadiationColorParaffinOverlay{
+    0x97e01a6full, Stage::Fragment, "RadiationColorParaffinOverrayPS.ppo",
+    "Post-Yebis radial color paraffin overlay PS", true};
+inline constexpr ShaderId kPsRadiationColorParaffin{
+    0xa1eeb6a2ull, Stage::Fragment, "RadiationColorParaffinPS.ppo",
+    "Post-Yebis radial color paraffin PS", true};
+
 // Guest built-in anti-aliasing passes
 inline constexpr ShaderId kPsDlaa{
     0xda1faca9ull, Stage::Fragment, "DLAA.ppo",
@@ -141,13 +155,15 @@ inline constexpr ShaderId kCsFfxSim{
     0x9a9cf8a9ull, Stage::Compute, "ffx_particle_sim_cs",
     "FFX GPU particle simulation compute shader", false};
 
-inline constexpr std::array<ShaderId, 34> kAllKnownShaders{{
+inline constexpr std::array<ShaderId, 38> kAllKnownShaders{{
     kVsDummyIndirect,     kVsLightAcc,           kVsGxSimple,          kVsUiScaleformA,
     kVsUiScaleformB,      kVsScreenSpaceQuad,    kVsScreenSpaceShadow, kVsLightShaft,
     kVsLegacyShadow,      kVsInstancedGbufA,     kVsInstancedGbufB,    kVsYebisScaleA,
     kVsYebisScaleB,       kVsYebisScaleC,        kPsDisplayGammaLut1d, kPsSsr,
     kPsLightCmbAlbedo,    kPsCompositeShadowMask, kPsSampleColor1,     kPsEmissiveToGlow,
-    kPsSample13Glow,      kPsPointSampleColor1,  kPsSample13GlowKernel, kPsDlaa,
+    kPsSample13Glow,      kPsPointSampleColor1,  kPsSample13GlowKernel,
+    kPsLineColorParaffinOverlay, kPsLineColorParaffin,
+    kPsRadiationColorParaffinOverlay, kPsRadiationColorParaffin, kPsDlaa,
     kPsFxaa,              kPsFxaa3,              kPsFxaa3Hq,           kPsAlphaTestGbuf0,
     kPsAlphaTestGbuf1,    kPsAlphaTestGbuf2,     kPsAlphaTestGbuf3,    kPsAlphaTestGbuf4,
     kPsAlphaTestGbuf5,    kPsAlphaTestGbuf6,
@@ -181,6 +197,12 @@ inline constexpr std::array<ShaderId, 34> kAllKnownShaders{{
 [[nodiscard]] constexpr bool IsPostTonemapCopyPs(std::uint64_t hash) noexcept {
     return hash == kPsSampleColor1.hash || hash == kPsLightCmbAlbedo.hash ||
            hash == kPsCompositeShadowMask.hash;
+}
+
+[[nodiscard]] constexpr bool IsPostTonemapFilterPs(std::uint64_t hash) noexcept {
+    return hash == kPsLineColorParaffinOverlay.hash || hash == kPsLineColorParaffin.hash ||
+           hash == kPsRadiationColorParaffinOverlay.hash ||
+           hash == kPsRadiationColorParaffin.hash;
 }
 
 } // namespace Shader::Ids

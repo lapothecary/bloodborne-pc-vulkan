@@ -309,6 +309,9 @@ void GX_SYSV_ABI BbGoldenEngine_UpgradeResourceCache(void** io_cueHeap, std::uin
 // Module V5.1: Native C++20 PC PostFX, Resolution/LightGrid & Heap Controls
 // ============================================================================
 int GX_SYSV_ABI bb_direct_vk_is_effect_enabled(std::uint32_t effect_index) noexcept {
+    if (effect_index == 4u) {
+        return BbSettings::GuestGameAaWanted() ? 1 : 0;
+    }
     if (effect_index < static_cast<std::uint32_t>(BbSettings::EffectCount)) {
         return BbSettings::Get().effects[effect_index].load(std::memory_order_relaxed) ? 1 : 0;
     }

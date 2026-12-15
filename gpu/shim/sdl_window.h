@@ -41,6 +41,8 @@ public:
     /// immediately (returns true); otherwise queues a one-shot pre-fill for the next BeginTextInput
     /// (returns false).
     static bool SubmitOrQueueTextInput(const std::string& value);
+    static bool ConfirmTextInput();
+    static bool CancelTextInput();
     static std::string QueuedTextInput();
     static void ClearQueuedTextInput();
     /// Mouse look (bbgpu_mouse_take): motion and wheel notches since the last call, reset.

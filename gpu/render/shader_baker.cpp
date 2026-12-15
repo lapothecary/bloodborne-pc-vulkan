@@ -24,8 +24,10 @@
 #include <vector>
 #include <zlib.h>
 
+#include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/path_util.h"
+#include "core/emulator_settings.h"
 #include "core/signals.h"
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
@@ -46,9 +48,15 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
+#include <csignal>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
 #endif
 
 namespace Vulkan {
@@ -1430,13 +1438,190 @@ void ScanEmbeddedEbootShaders(const std::filesystem::path& game_dir,
     }
 }
 
+bool ResolveBootBakeGameDir(std::filesystem::path& out_dir) {
+    static constexpr const char* kEnvVars[] = {"BB_GAME_DIR", "BB_SHADER_GAME_DIR"};
+    std::error_code ec;
+    for (const char* ev : kEnvVars) {
+        const char* val = std::getenv(ev);
+        if (!val || !*val) {
+            continue;
+        }
+        const std::filesystem::path raw{
+            std::u8string_view(reinterpret_cast<const char8_t*>(val))};
+        std::filesystem::path base_dir;
+        std::filesystem::path patch_root;
+        ResolveGameAndPatchRoots(raw, base_dir, patch_root);
+        if (std::filesystem::is_directory(base_dir / "dvdroot_ps4" / "shader", ec)) {
+            out_dir = raw;
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
+bool PipelineCache::ShouldRunBootBake(std::filesystem::path& out_game_dir) const {
+    if (const char* env = std::getenv("BB_BOOT_BAKE"); env && env[0] == '0') {
+        return false;
+    }
+    if (!EmulatorSettings.IsPipelineCacheEnabled()) {
+        return false;
+    }
+    const bool diagnostic_run =
+        Shader::Backend::SPIRV::NativeShadersCustomRange() ||
+        !Shader::Backend::SPIRV::NativeShadersEnabled() ||
+        (std::getenv("BB_GX_SKIP_MIN") != nullptr && std::getenv("BB_GX_SKIP_MIN")[0] != '\0') ||
+        (std::getenv("BB_GX_SKIP_MAX") != nullptr && std::getenv("BB_GX_SKIP_MAX")[0] != '\0') ||
+        (std::getenv("BB_EXPORT_RECIPES") != nullptr && std::getenv("BB_EXPORT_RECIPES")[0] == '1');
+    if (diagnostic_run) {
+        return false;
+    }
+    if (!ResolveBootBakeGameDir(out_game_dir)) {
+        return false;
+    }
+    return !HasValidBootBakeStamp();
+}
+
 int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
-    const auto t_start = std::chrono::steady_clock::now();
     // Wait for async WarmUp() to finish so `program_cache` and `graphics_pipelines` are complete
     // before scanning/compiling, preventing duplicate work and unsynchronized concurrent writes.
     EnsurePrewarmDone();
+    const char* ui_env = std::getenv("BB_BAKE_BOOTUI");
+    const bool report_ui = (ui_env && ui_env[0] == '1');
+    return BakeAllGameShadersImpl(game_dir, /*close_store=*/true, /*report_boot_ui=*/report_ui);
+}
+
+#ifndef _WIN32
+bool PipelineCache::RunLinuxChildBootBake(const std::filesystem::path& game_dir) {
+    char exe_buf[4096]{};
+    const ssize_t exe_len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (exe_len <= 0) {
+        return false;
+    }
+    exe_buf[exe_len] = '\0';
+
+    const std::string exe_path{exe_buf};
+    const std::string game_arg = game_dir.string();
+    const std::string user_arg = Common::FS::GetUserPath(Common::FS::PathType::UserDir).string();
+    const std::string serial{Common::ElfInfo::Instance().GameSerial()};
+    if (game_arg.empty() || user_arg.empty()) {
+        return false;
+    }
+
+    // Build child argv & envp BEFORE fork() so the post-fork child stays 100% async-signal-safe.
+    std::vector<std::string> env_storage;
+    if (environ) {
+        for (char** ep = environ; *ep; ++ep) {
+            std::string_view entry{*ep};
+            if (entry.starts_with("BB_BAKE_BOOTUI=") || entry.starts_with("BB_BAKE_SERIAL=") ||
+                entry.starts_with("MANGOHUD=")) {
+                continue;
+            }
+            env_storage.emplace_back(entry);
+        }
+    }
+    env_storage.emplace_back("BB_BAKE_BOOTUI=1");
+    if (!serial.empty()) {
+        env_storage.emplace_back("BB_BAKE_SERIAL=" + serial);
+    }
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) {
+        envp.push_back(s.data());
+    }
+    envp.push_back(nullptr);
+
+    std::string a0 = exe_path;
+    std::string a1 = "--bake-shaders";
+    std::string a2 = game_arg;
+    std::string a3 = user_arg;
+    char* const argv[] = {a0.data(), a1.data(), a2.data(), a3.data(), nullptr};
+
+    // Close parent BlobStore before the child populates fresh cache files so WarmUp() re-scans.
+    BbCache::BlobStore::Instance().Close();
+
+    int pipefd[2]{-1, -1};
+    if (::pipe(pipefd) != 0) {
+        return false;
+    }
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        cpu_set_t all_cpus;
+        CPU_ZERO(&all_cpus);
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            CPU_SET(cpu, &all_cpus);
+        }
+        ::sched_setaffinity(0, sizeof(all_cpus), &all_cpus);
+        ::setpriority(PRIO_PROCESS, 0, 0);
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::close(pipefd[1]);
+        ::execve(exe_path.c_str(), argv, envp.data());
+        ::_exit(127);
+    }
+
+    ::close(pipefd[1]);
+    FILE* fp = ::fdopen(pipefd[0], "r");
+    if (!fp) {
+        ::close(pipefd[0]);
+        ::kill(pid, SIGTERM);
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        return false;
+    }
+
+    char line[512];
+    while (std::fgets(line, sizeof(line), fp) != nullptr) {
+        if (prewarm_cancel.load(std::memory_order_acquire)) {
+            ::kill(pid, SIGTERM);
+            break;
+        }
+        u32 ph = 0, pct = 0, done = 0, total = 0;
+        if (std::sscanf(line, "[BB-BAKE] UI phase=%u pct=%u done=%u total=%u", &ph, &pct, &done,
+                        &total) == 4) {
+            // Map child 0..100% into 0..94% so parent WarmUp smoothly sweeps 94..100%.
+            const u32 scaled = std::min(94u, (pct * 94u) / 100u);
+            BbStats::boot_bake_phase.store(ph, std::memory_order_release);
+            BbStats::boot_bake_done.store(done, std::memory_order_relaxed);
+            BbStats::boot_bake_total.store(total, std::memory_order_relaxed);
+            u32 prev = BbStats::boot_bake_pct.load(std::memory_order_relaxed);
+            while (scaled > prev && !BbStats::boot_bake_pct.compare_exchange_weak(
+                                        prev, scaled, std::memory_order_relaxed)) {
+            }
+        } else if (std::strncmp(line, "[BB-BAKE] START", 15) == 0 ||
+                   std::strncmp(line, "[BB-BAKE] DONE", 14) == 0 ||
+                   std::strncmp(line, "[BB-BAKE] ERROR", 15) == 0) {
+            std::fputs(line, stdout);
+            std::fflush(stdout);
+        }
+    }
+    std::fclose(fp);
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return false;
+    }
+    BbStats::boot_bake_phase.store(0u, std::memory_order_release);
+    BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+    BbStats::boot_bake_total.store(0u, std::memory_order_relaxed);
+    return true;
+}
+#endif
+
+int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir, bool close_store,
+                                          bool report_boot_ui) {
+    const auto t_start = std::chrono::steady_clock::now();
     std::filesystem::path base_dir;
     std::filesystem::path patch_root;
     ResolveGameAndPatchRoots(game_dir, base_dir, patch_root);
@@ -1552,6 +1737,27 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
         return 1;
     }
 
+    // Unlock full multi-core CPU affinity for shader baker workers (parent MOMainThread may be
+    // pinned to a 1-2 core critical mask by BbThreads::ApplyProcessThreadTopology()).
+#ifdef _WIN32
+    {
+        DWORD_PTR proc_mask = 0, sys_mask = 0;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+            SetThreadAffinityMask(GetCurrentThread(), proc_mask);
+        }
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    }
+#else
+    {
+        cpu_set_t all_cpus;
+        CPU_ZERO(&all_cpus);
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            CPU_SET(cpu, &all_cpus);
+        }
+        ::sched_setaffinity(0, sizeof(all_cpus), &all_cpus);
+    }
+#endif
+
     const u32 num_threads = std::clamp(std::thread::hardware_concurrency(), 2u, 24u);
     const auto gpu_props = instance.GetPhysicalDevice().getProperties();
     std::printf("[BB-BAKE] START total=%zu (cs=%zu ps=%zu vs=%zu pairs=%zu) threads=%u gpu=\"%s\"\n",
@@ -1568,8 +1774,72 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
     std::mutex commit_mutex;
     std::mutex print_mutex;
 
+    const char* ui_stdout_env = std::getenv("BB_BAKE_BOOTUI");
+    const bool emit_boot_ui_stdout = report_boot_ui && ui_stdout_env && ui_stdout_env[0] == '1';
+    std::atomic<u64> last_ui_emit_ns{0};
+    const auto emit_boot_ui_line = [&](bool force) {
+        if (!emit_boot_ui_stdout) {
+            return;
+        }
+        const u64 now_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        if (!force) {
+            const u64 prev_ns = last_ui_emit_ns.load(std::memory_order_relaxed);
+            if (now_ns > prev_ns && (now_ns - prev_ns) < 25'000'000ULL) {
+                return;
+            }
+        }
+        last_ui_emit_ns.store(now_ns, std::memory_order_relaxed);
+        std::scoped_lock lk{print_mutex};
+        std::printf("[BB-BAKE] UI phase=%u pct=%u done=%u total=%u\n",
+                    BbStats::boot_bake_phase.load(std::memory_order_relaxed),
+                    BbStats::boot_bake_pct.load(std::memory_order_relaxed),
+                    BbStats::boot_bake_done.load(std::memory_order_relaxed),
+                    BbStats::boot_bake_total.load(std::memory_order_relaxed));
+        std::fflush(stdout);
+    };
+
+    const auto set_boot_pct = [&](u32 pct, bool force_emit = false) {
+        if (!report_boot_ui) {
+            return;
+        }
+        pct = std::min(pct, 100u);
+        u32 prev = BbStats::boot_bake_pct.load(std::memory_order_relaxed);
+        while (pct > prev && !BbStats::boot_bake_pct.compare_exchange_weak(
+                                 prev, pct, std::memory_order_relaxed)) {
+        }
+        emit_boot_ui_line(force_emit);
+    };
+
+    // Determine how many base shaders are missing so incremental updates allocate smooth UI weight.
+    size_t missing_base_shaders = 0;
+    for (const auto& s : cs_list) missing_base_shaders += program_cache.contains(s.hash) ? 0u : 1u;
+    for (const auto& s : ps_list) missing_base_shaders += program_cache.contains(s.hash) ? 0u : 1u;
+    for (const auto& s : vs_list) missing_base_shaders += program_cache.contains(s.hash) ? 0u : 1u;
+
+    const u32 phase1_start_pct =
+        report_boot_ui ? BbStats::boot_bake_pct.load(std::memory_order_relaxed) : 0u;
+    const u32 phase1_end_pct =
+        (missing_base_shaders > 0) ? std::max(phase1_start_pct, 36u) : phase1_start_pct;
+    if (report_boot_ui && missing_base_shaders > 0) {
+        BbStats::boot_bake_phase.store(1u, std::memory_order_release);
+        BbStats::boot_bake_total.store(static_cast<u32>(total_shaders), std::memory_order_relaxed);
+        BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+        emit_boot_ui_line(true);
+    }
+
     const auto report_progress = [&](const char* phase_name, bool force = false) {
         const size_t cur = done_count.load(std::memory_order_relaxed);
+        if (report_boot_ui && missing_base_shaders > 0 && phase1_end_pct > phase1_start_pct) {
+            BbStats::boot_bake_done.store(static_cast<u32>(cur), std::memory_order_relaxed);
+            const u32 ui_pct =
+                phase1_start_pct +
+                static_cast<u32>((cur * (phase1_end_pct - phase1_start_pct)) /
+                                 std::max<size_t>(1, total_shaders));
+            set_boot_pct(ui_pct);
+        }
         const u32 pct =
             total_shaders > 0
                 ? static_cast<u32>(std::min<size_t>(100, (cur * 100) / total_shaders))
@@ -1600,6 +1870,9 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
             Shader::Pools local_pools;
             auto env = std::make_unique<SyntheticStageEnv>();
             for (;;) {
+                if (prewarm_cancel.load(std::memory_order_relaxed)) {
+                    break;
+                }
                 const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= list.size()) {
                     break;
@@ -1716,7 +1989,9 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
 
                     {
                         std::scoped_lock lk{commit_mutex};
-                        if (!program_cache.contains(sh.hash)) {
+                        Program* committed_prog = nullptr;
+                        if (auto existing_it = program_cache.find(sh.hash);
+                            existing_it == program_cache.end()) {
                             auto new_prog = std::make_unique<Program>();
                             new_prog->info = std::move(info);
                             new_prog->info.user_data = {};
@@ -1754,15 +2029,21 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
                                 }
                             }
                             new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
+                            committed_prog = new_prog.get();
                             program_cache.emplace(sh.hash, std::move(new_prog));
+                            DirectShaders::NoteProgramCreated(sh.hash, committed_prog);
                             spv_built.fetch_add(1, std::memory_order_relaxed);
                         } else {
+                            committed_prog = existing_it->second.get();
                             instance.GetDevice().destroyShaderModule(mod);
                             if (mod1) {
                                 instance.GetDevice().destroyShaderModule(mod1);
                             }
                         }
-                        if (built_cs && !compute_pipelines.contains(cs_key)) {
+                        if (built_cs && committed_prog && !compute_pipelines.contains(cs_key)) {
+                            // Rebind from moved-from stack `info` to permanent `committed_prog->info`.
+                            built_cs->SetStageInfo(static_cast<u32>(SwStage::Compute),
+                                                   &committed_prog->info);
                             PipelineStore::SaveCompute(cs_key, cs_sdata, false);
                             compute_pipelines.emplace(cs_key, std::move(built_cs));
                             cs_pso_built.fetch_add(1, std::memory_order_relaxed);
@@ -1871,17 +2152,54 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
                 return a.rec->perm_idx < b.rec->perm_idx;
             });
 
-            if (!perm_jobs.empty()) {
+            if (!perm_jobs.empty() && !prewarm_cancel.load(std::memory_order_relaxed)) {
                 report_progress("recipe_perms", true);
+                const u32 phase2_start_pct =
+                    report_boot_ui ? BbStats::boot_bake_pct.load(std::memory_order_relaxed) : 0u;
+                const u32 phase2_end_pct =
+                    std::max(phase2_start_pct, (missing_base_shaders > 0) ? 56u : 30u);
+                std::atomic<size_t> perm_done_cnt{0};
+                if (report_boot_ui) {
+                    BbStats::boot_bake_phase.store(2u, std::memory_order_release);
+                    BbStats::boot_bake_total.store(static_cast<u32>(perm_jobs.size()),
+                                                   std::memory_order_relaxed);
+                    BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+                    emit_boot_ui_line(true);
+                }
                 std::atomic<size_t> next_job{0};
                 auto perm_worker = [&] {
                     Shader::Pools local_pools;
                     auto env = std::make_unique<SyntheticStageEnv>();
                     for (;;) {
+                        if (prewarm_cancel.load(std::memory_order_relaxed)) {
+                            break;
+                        }
                         const size_t jidx = next_job.fetch_add(1, std::memory_order_relaxed);
                         if (jidx >= perm_jobs.size()) {
                             break;
                         }
+                        struct PermTickGuard {
+                            std::atomic<size_t>& done_cnt;
+                            size_t total;
+                            u32 start_pct;
+                            u32 end_pct;
+                            bool report;
+                            decltype(set_boot_pct)& set_pct;
+                            ~PermTickGuard() {
+                                const size_t cur =
+                                    done_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+                                if (report) {
+                                    BbStats::boot_bake_done.store(static_cast<u32>(cur),
+                                                                  std::memory_order_relaxed);
+                                    if (end_pct > start_pct) {
+                                        set_pct(start_pct +
+                                                static_cast<u32>((cur * (end_pct - start_pct)) /
+                                                                 std::max<size_t>(1, total)));
+                                    }
+                                }
+                            }
+                        } perm_tick{perm_done_cnt, perm_jobs.size(), phase2_start_pct,
+                                    phase2_end_pct, report_boot_ui, set_boot_pct};
                         const auto& job = perm_jobs[jidx];
                         const auto& sh = *job.sh;
                         const auto& rec = *job.rec;
@@ -1953,7 +2271,9 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
                                                           actual_idx, false);
                             new_prog->AddPermut(mod, std::move(built_spec));
                             new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
+                            Program* raw_ptr = new_prog.get();
                             program_cache.emplace(rec.pgm_hash, std::move(new_prog));
+                            DirectShaders::NoteProgramCreated(rec.pgm_hash, raw_ptr);
                             if (actual_ph != rec.perm_hash) {
                                 perm_hash_remap[rec.perm_hash] = actual_ph;
                             }
@@ -2014,15 +2334,51 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
         }
     }
 
+    const size_t total_pso_steps =
+        (instance.IsVertexInputDynamicState() ? pass_pairs.size() : 0u) +
+        (instance.IsVertexInputDynamicState() ? RecipeCatalog::Get().GetGraphicsPsoRecipes().size()
+                                              : 0u) +
+        RecipeCatalog::Get().GetComputePsoRecipes().size();
+    const u32 phase3_start_pct =
+        report_boot_ui ? BbStats::boot_bake_pct.load(std::memory_order_relaxed) : 0u;
+    const u32 phase3_end_pct = std::max(phase3_start_pct, 96u);
+    std::atomic<size_t> pso_steps_done{0};
+    if (report_boot_ui && total_pso_steps > 0) {
+        BbStats::boot_bake_phase.store(3u, std::memory_order_release);
+        BbStats::boot_bake_total.store(static_cast<u32>(total_pso_steps),
+                                       std::memory_order_relaxed);
+        BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+        emit_boot_ui_line(true);
+    }
+    const auto note_pso_step = [&] {
+        const size_t cur = pso_steps_done.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (report_boot_ui) {
+            BbStats::boot_bake_done.store(static_cast<u32>(cur), std::memory_order_relaxed);
+            if (phase3_end_pct > phase3_start_pct) {
+                set_boot_pct(phase3_start_pct +
+                             static_cast<u32>((cur * (phase3_end_pct - phase3_start_pct)) /
+                                              std::max<size_t>(1, total_pso_steps)));
+            }
+        }
+    };
+
     // Phase 4: Pre-warm driver VkPipelineCache with paired VS+PS GraphicsPipelines for core/decal/VFX passes.
-    if (instance.IsVertexInputDynamicState() && !pass_pairs.empty()) {
+    if (instance.IsVertexInputDynamicState() && !pass_pairs.empty() &&
+        !prewarm_cancel.load(std::memory_order_relaxed)) {
         std::atomic<size_t> next_pair{0};
         auto pso_worker = [&] {
             for (;;) {
+                if (prewarm_cancel.load(std::memory_order_relaxed)) {
+                    break;
+                }
                 const size_t idx = next_pair.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= pass_pairs.size()) {
                     break;
                 }
+                struct StepGuard {
+                    decltype(note_pso_step)& fn;
+                    ~StepGuard() { fn(); }
+                } step_guard{note_pso_step};
                 const auto& pair_entry = pass_pairs[idx];
                 const u64 v_hash = pair_entry.v_hash;
                 const u64 p_hash = pair_entry.p_hash;
@@ -2144,10 +2500,17 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
             std::atomic<size_t> next_rec{0};
             auto recipe_pso_worker = [&] {
                 for (;;) {
+                    if (prewarm_cancel.load(std::memory_order_relaxed)) {
+                        break;
+                    }
                     const size_t ridx = next_rec.fetch_add(1, std::memory_order_relaxed);
                     if (ridx >= pso_recipes.size()) {
                         break;
                     }
+                    struct StepGuard {
+                        decltype(note_pso_step)& fn;
+                        ~StepGuard() { fn(); }
+                    } step_guard{note_pso_step};
                     const auto& rec = pso_recipes[ridx];
                     GraphicsPipelineKey key = rec.key;
                     for (auto& sh_h : key.stage_hashes) {
@@ -2242,10 +2605,17 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
             std::atomic<size_t> next_cs{0};
             auto recipe_cs_worker = [&] {
                 for (;;) {
+                    if (prewarm_cancel.load(std::memory_order_relaxed)) {
+                        break;
+                    }
                     const size_t cidx = next_cs.fetch_add(1, std::memory_order_relaxed);
                     if (cidx >= cs_recipes.size()) {
                         break;
                     }
+                    struct StepGuard {
+                        decltype(note_pso_step)& fn;
+                        ~StepGuard() { fn(); }
+                    } step_guard{note_pso_step};
                     ComputePipelineKey key = cs_recipes[cidx].key;
                     if (const auto rm = perm_hash_remap.find(key.value);
                         rm != perm_hash_remap.end()) {
@@ -2291,9 +2661,21 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
     }
 
     report_progress("saving", true);
+    if (report_boot_ui) {
+        BbStats::boot_bake_phase.store(4u, std::memory_order_release);
+        BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+        BbStats::boot_bake_total.store(0u, std::memory_order_relaxed);
+        set_boot_pct(98u, true);
+    }
     SaveProfile();
     SaveDriverPipelineCache();
-    BbCache::BlobStore::Instance().Close();
+    if (!prewarm_cancel.load(std::memory_order_relaxed)) {
+        SaveBootBakeStamp();
+    }
+    set_boot_pct(100u, true);
+    if (close_store) {
+        BbCache::BlobStore::Instance().Close();
+    }
 
     const double elapsed_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();

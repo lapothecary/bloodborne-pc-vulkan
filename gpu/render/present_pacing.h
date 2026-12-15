@@ -492,14 +492,17 @@ private:
 ///
 /// When a random CPU/GPU spike shifts `vkQueuePresentKHR`'s absolute phase onto the monitor's
 /// VBlank edge (e.g. 170.000 Hz cap on a 170.010 Hz panel), crystal drift is only ~0.34 us/frame,
-/// so presents can straddle the cliff for hundreds of frames (repeated Mailbox frame drops and
-/// 2x display intervals). Detecting either:
-///   - a dropped Mailbox frame (`display_ns == 0` or skipped `present_id`) while recent presents
-///     were steady (`0.85..1.20x period`), OR
+/// Detecting either:
+///   - a dropped Mailbox frame (`display_ns == 0` or skipped `present_id`, confirmed when the next
+///     valid hardware scanout `display_ns > 0` arrives with `present_id > last_disp_pid_ + 1`)
+///     while recent presents were steady (`0.85..1.20x period`), OR
 ///   - a double-refresh scanout (`dc > 1.50x period`) while BOTH `pid` and `pid - 1` had steady
 ///     presents (`<= 1.20x period`, filtering out real CPU/GPU spikes),
 /// triggers a single smooth +0.50*period phase shift (6 frames x +period/12) into the center of
 /// the safe VBlank window, with strict `present_id` + frame cooldown to make oscillation impossible.
+/// Composited surfaces (e.g. Borderless Windowed on Wayland) that report `display_ns == 0` for
+/// every frame never produce a false-positive drop because valid scanout timestamps are required
+/// before and after the gap.
 class MailboxCliffDetector {
 public:
     static constexpr std::uint32_t kNudgeFrames = 6u;
@@ -565,12 +568,15 @@ public:
             cooldown_frames_left_ = kMinCooldownFrames;
         };
 
-        // Case 1a: Driver returned a timing record with no scanout timestamp (Mailbox overwrite).
+        // Ignore records without a hardware scanout timestamp (`display_ns == 0`):
+        // - On composited/Borderless surfaces (e.g. NVIDIA Wayland `stages=0x5` without direct
+        //   scanout), the driver reports `QUEUE_OPERATIONS_END` with `first_pixel_* == 0` on
+        //   every frame; treating `display_ns == 0` alone as a Mailbox drop fired a bogus +2.94 ms
+        //   phase nudge every 30 frames (locking 170 Hz cap down to ~166-167 FPS with 0.20 ms jitter).
+        // - For a genuine isolated Mailbox overwrite during direct scanout, leaving `last_disp_pid_`
+        //   unchanged causes Case 1b below to detect the exact `present_id` gap as soon as the
+        //   immediately following displayed frame (`display_ns > 0`) arrives 1 frame later.
         if (display_ns == 0ull) {
-            if (!in_cooldown && is_steady(present_id) && is_steady(present_id - 1ull)) {
-                arm_cooldown();
-                return Reason::MailboxDrop;
-            }
             return Reason::None;
         }
 

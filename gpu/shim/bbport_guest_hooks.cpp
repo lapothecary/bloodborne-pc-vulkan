@@ -436,7 +436,9 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
             !is_fresh && BbPortraitRemaster::IsStudioProfileSceneTargets(object);
         (void)obj_ctx_flags;
         for (const auto& flag : hot_flags) {
-            int want = settings.effects[flag.effect].load(std::memory_order_relaxed) ? 1 : 0;
+            int want = (flag.effect == 4)
+                           ? (BbSettings::GuestGameAaWanted() ? 1 : 0)
+                           : (settings.effects[flag.effect].load(std::memory_order_relaxed) ? 1 : 0);
             if (is_offscreen_studio &&
                 (flag.effect == 3 || flag.effect == 4 || flag.effect == 5)) {
                 // Keep Load Game portrait studio SSAO (3), FXAA (4), and Dynamic Shadows (5)

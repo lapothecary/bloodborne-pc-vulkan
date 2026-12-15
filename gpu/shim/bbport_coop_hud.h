@@ -6,11 +6,11 @@
 // Offline and Offline Chalice Glyphs modes.
 #pragma once
 
+#include <string_view>
 #include <SDL3/SDL.h>
 #include "common/types.h"
+#include "imgui.h"
 #include "vulkan/vk_common.h"
-
-struct ImFont;
 
 namespace Vulkan {
 class Instance;
@@ -35,16 +35,30 @@ bool TakesEvents();
 /// True while the Team Joining loading cover is up (keeps Insert menu closed during team load).
 bool LoadingCover();
 
-/// Handles co-op hotkeys (Ping key, F7 Free Camera, F2 Team Lobby, M World Map).
+/// Handles co-op hotkeys (Ping key, Free Camera, Team Lobby, M World Map).
 /// Returns true if the event was consumed by co-op HUD.
 bool HandleKeyDown(SDL_Keycode key, bool repeat, bool overlay_takes_events, bool prompt_active,
-                   bool (*close_insert_menu)());
+                   bool match_coop_menu, bool match_free_cam, bool (*close_insert_menu)());
 
 /// Pre-NewFrame hook: lazily uploads Bloodborne menu art, gauges, map charts, and party portraits.
 void PrepareTextures(bool menu_open, bool quit_open);
 
 /// Lazily decodes Bloodborne's Open Grimoire UI textures & menu font (works in both Offline & Online).
 void EnsureGrimoireArt();
+
+/// Lightweight boot-splash decode (~25 ms, called only on cold boot-bake): decodes only
+/// Bloodborne's official serif font (`font.gfx`) and forged crimson gauge (`MENU_Common_00091`).
+void EnsureBootArt();
+
+/// Draws Bloodborne's authentic 3-slice forged gauge track (`MENU_Common_00091`) + crimson HP fill
+/// with caller-supplied SDR/HDR10-aware tints. Returns false when gauge art is not loaded.
+bool DrawGameGaugeBar(ImDrawList* draw, ImVec2 b0, float width, float height, float fill,
+                      ImU32 frame_tint, ImU32 fill_tint);
+
+/// Draws a decoded native PS4 key-guide icon (`KG_Cancel`, `KG_OK`, `KG_L3`, etc.) into
+/// `[p0, p0 + {size, size}]`. Returns false if MenuArt has not decoded it yet.
+bool DrawKeyGuideIcon(ImDrawList* draw, std::string_view kg_name, ImVec2 p0, float size,
+                      ImU32 tint = IM_COL32_WHITE);
 
 /// Starts a low-priority background decode of common.tpf.dcx + menu art + font once startup
 /// finishes (2.5 s after init), adding 0 ms to boot or area loading.

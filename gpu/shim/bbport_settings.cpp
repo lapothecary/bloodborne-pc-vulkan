@@ -134,18 +134,34 @@ constexpr KeyActionDef kKeyDefs[KeyActionCount] = {
      "Rotate camera right using keyboard (Right Stick Right)",
      "Поворот камеры вправо с клавиатуры (Правый стик вправо)",
      "L"},
-    {"hotkey.debug", "Debug", "Дебаг",
-     "Show or hide compact performance debug overlay (default: F8)",
-     "Показать или скрыть обычный оверлей дебага (по умолч.: F8)",
-     "F8"},
-    {"hotkey.additional_debug", "Additional Debug", "Доп. дебаг",
-     "Open or switch to detailed CPU & GPU breakdown (default: F9)",
-     "Открыть или переключить на подробный дебаг CPU и GPU (по умолч.: F9)",
-     "F9"},
-    {"hotkey.camera_follow", "Camera Follow Hotkey", "Хоткей режима камеры",
+    {"hotkey.release_mouse", "Release Mouse Cursor", "Освободить курсор",
+     "Release or recapture the mouse cursor (default: F1)",
+     "Освободить или вернуть курсор мыши в окно игры (по умолч.: F1)",
+     "F1"},
+    {"hotkey.coop_menu", "Multiplayer / Co-op Menu", "Меню мультиплеера",
+     "Open or close the Yharnam Together co-op menu (default: F2)",
+     "Открыть или закрыть меню кооператива (по умолч.: F2)",
+     "F2"},
+    {"hotkey.fps_limit_30", "30 FPS Toggle (Cutscenes)", "Лимит 30 FPS (катсцены)",
+     "Toggle 30 FPS cap for cutscene-safe playback (default: F3)",
+     "Переключить лимит 30 FPS для проблемных катсцен (по умолч.: F3)",
+     "F3"},
+    {"hotkey.camera_follow", "Camera Follow Mode", "Режим слежения камеры",
      "Cycle camera follow mode: Original (PS4) / Balanced / Locked (1:1) (default: F4)",
-     "Переключить режим слежения камеры: Оригинал (PS4) / Баланс / Жёсткий (1:1) (по умолч.: F4)",
+     "Переключить следование камеры: Оригинал (PS4) / Баланс / Жёсткий (1:1) (по умолч.: F4)",
      "F4"},
+    {"hotkey.free_camera", "Free Camera", "Свободная камера",
+     "Toggle Free Camera when enabled in Effects / Co-op (default: F7)",
+     "Переключить свободную камеру, если она включена (по умолч.: F7)",
+     "F7"},
+    {"hotkey.debug", "Debug Overlay", "Дебаг-оверлей",
+     "Show or hide compact performance overlay (default: F8)",
+     "Показать или скрыть компактный оверлей FPS и нагрузки (по умолч.: F8)",
+     "F8"},
+    {"hotkey.additional_debug", "Detailed Debug Overlay", "Подробный дебаг",
+     "Open or switch to detailed CPU & GPU breakdown (default: F9)",
+     "Открыть или переключить подробный дебаг CPU и GPU (по умолч.: F9)",
+     "F9"},
     {"hotkey.god_menu", "God Menu", "God Menu",
      "Open or close the PC port overlay & God Menu (default: Insert)",
      "Открыть или закрыть меню настроек и God Menu (по умолч.: Insert)",
@@ -664,9 +680,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "voice_volume") {
         v.voice_volume = std::clamp(i, 0, 10);
         v.native_chosen_mask.fetch_or(Values::NativeVoiceVolume, std::memory_order_relaxed);
+    } else if (key == "display_hud") {
+        v.display_hud = (value != "0" && value != "false" && value != "off");
+        v.native_chosen_mask.fetch_or(Values::NativeDisplayHud, std::memory_order_relaxed);
     } else if (key == "blood_expression") {
-        v.blood_expression = (value != "0" && value != "false" && value != "off");
-        v.native_chosen_mask.fetch_or(Values::NativeBloodExpression, std::memory_order_relaxed);
+        // Legacy misnamed key from earlier builds (previously mirrored CSOptionsData +0x08);
+        // ignore so first launch adopts the true userdata0010 subtitles / hud_display flags.
     } else if (key == "subtitles") {
         v.subtitles = (value != "0" && value != "false" && value != "off");
         v.native_chosen_mask.fetch_or(Values::NativeSubtitles, std::memory_order_relaxed);
@@ -1574,6 +1593,23 @@ int EffectiveUpscaler() {
     return UpscalerOff;
 }
 
+bool GuestGameAaWanted() noexcept {
+    const auto& v = Get();
+    if (!v.effects[4].load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (EffectiveUpscaler() != UpscalerOff) {
+        return false;
+    }
+    if (v.aa_mode.load(std::memory_order_relaxed) != AaFxaa) {
+        return false;
+    }
+    if (v.native_postfx.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return true;
+}
+
 int RenderPreset() {
     const auto& v = Get();
     const int up = v.upscaler.load(std::memory_order_relaxed);
@@ -1754,7 +1790,7 @@ void Save() {
     if (nmask & Values::NativeBgmVolume) put("bgm_volume", std::to_string(std::clamp(v.bgm_volume.load(), 0, 10)));
     if (nmask & Values::NativeSeVolume) put("se_volume", std::to_string(std::clamp(v.se_volume.load(), 0, 10)));
     if (nmask & Values::NativeVoiceVolume) put("voice_volume", std::to_string(std::clamp(v.voice_volume.load(), 0, 10)));
-    if (nmask & Values::NativeBloodExpression) put("blood_expression", flag(v.blood_expression.load()));
+    if (nmask & Values::NativeDisplayHud) put("display_hud", flag(v.display_hud.load()));
     if (nmask & Values::NativeSubtitles) put("subtitles", flag(v.subtitles.load()));
     if (nmask & Values::NativeGameBrightness) put("game_brightness", std::to_string(std::clamp(v.game_brightness.load(), 0, 10)));
     if (nmask & Values::NativeCameraSpeed) put("camera_speed", std::to_string(std::clamp(v.camera_speed.load(), 0, 10)));

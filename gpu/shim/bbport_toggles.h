@@ -368,6 +368,14 @@ inline void LogHitch(const char* fmt, ...) {
 /// Startup PSO/shader prewarm telemetry (`WarmUp` on `bb:PsoPrewarm`).
 inline std::atomic<bool> shader_prewarm_active{false};
 inline std::atomic<std::uint32_t> shader_prewarm_done{0}, shader_prewarm_total{0};
+/// Blocking boot-splash shader precompilation telemetry (Lies-of-P-style full pre-bake on the
+/// Bloodborne logo before entering the title menu whenever the shader/PSO cache is cold or stale).
+/// Phase codes: 0 = loading/rebuilding cache, 1 = shaders, 2 = shader variants, 3 = graphics
+/// pipelines, 4 = saving cache.
+inline std::atomic<bool> boot_bake_active{false};
+inline std::atomic<std::uint32_t> boot_bake_phase{0};
+inline std::atomic<std::uint32_t> boot_bake_done{0}, boot_bake_total{0};
+inline std::atomic<std::uint32_t> boot_bake_pct{0};
 /// Polite invisible background shader auto-baker telemetry (Title Screen / gameplay).
 inline std::atomic<bool> shader_autobake_active{false};
 inline std::atomic<std::uint32_t> shader_autobake_done{0}, shader_autobake_total{0};

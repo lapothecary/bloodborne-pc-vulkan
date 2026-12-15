@@ -1220,7 +1220,9 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
 void CommandProcessor::StallWatch(std::stop_token stop) {
     Common::SetCurrentThreadName("bb:StallWatch");
     BbThreads::PinToHelperDomain();
-    BbThreads::ApplyProcessThreadTopology();
+    if (!BbStats::boot_bake_active.load(std::memory_order_acquire)) {
+        BbThreads::ApplyProcessThreadTopology();
+    }
     using Clock = std::chrono::steady_clock;
     constexpr auto QueueStallLimit = std::chrono::seconds(5);
     constexpr auto GuestIdleLimit = std::chrono::seconds(15);
@@ -1229,7 +1231,9 @@ void CommandProcessor::StallWatch(std::stop_token stop) {
     bool reported = false;
     while (!stop.stop_requested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        BbThreads::ApplyProcessThreadTopology();
+        if (!BbStats::boot_bake_active.load(std::memory_order_acquire)) {
+            BbThreads::ApplyProcessThreadTopology();
+        }
         u64 submitted, decoded, pending;
         {
             std::scoped_lock lock{submit_mutex};

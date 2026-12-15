@@ -212,12 +212,18 @@ public:
     bool RedirectDepth(VideoCore::ImageId depth, Target& target);
     /// Whether `address` is the UI's colour target (the one RedirectColor redirects).
     [[nodiscard]] bool IsUiColorAddress(VAddr address) const;
-    /// A sampled image replaced by the upscaled frame (the display pass).
+    /// A sampled image replaced by the upscaled frame (post-Yebis passes during ui_phase and the
+    /// final display pass).
     bool RedirectSampled(VideoCore::ImageId image, const VideoCore::ImageViewInfo& info,
                          vk::ImageView& view, vk::ImageLayout& layout);
     /// Whether RedirectSampled would replace `image` (it may record a barrier then).
     [[nodiscard]] bool RedirectsSampled(VideoCore::ImageId image) const {
-        return display_redirect && !display_in_place && image == ui_color;
+        return image == ui_color &&
+               ((display_redirect && !display_in_place) || (ui_phase && !ui_in_place));
+    }
+    /// Whether `image` is currently being redirected to offscreen `ui_image` as color target.
+    [[nodiscard]] bool IsUiColorRedirected(VideoCore::ImageId image) const noexcept {
+        return ui_phase && !ui_in_place && image == ui_color;
     }
     /// Exact view format & component swizzle last used by RedirectSampled on `ui_image`,
     /// so Presenter::EncodeInterpolated matches PassFusion's fused Gamma 1D LUT pass identically.

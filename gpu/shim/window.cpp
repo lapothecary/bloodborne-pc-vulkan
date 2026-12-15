@@ -17,6 +17,7 @@
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
+#include "bbport_ui_sfx.h"
 
 
 extern "C" int runtime_pad_prompt_device(void);
@@ -337,6 +338,48 @@ bool WindowSDL::SubmitOrQueueTextInput(const std::string& value) {
     return false;
 }
 
+bool WindowSDL::ConfirmTextInput() {
+    if (WindowSDL* win = g_active_window.load(std::memory_order_acquire)) {
+        bool closed = false;
+        {
+            std::scoped_lock lock{win->text_mutex};
+            if (win->text_active || win->text_requested.load(std::memory_order_relaxed)) {
+                win->text_state = 1; // confirmed
+                win->text_active = false;
+                win->text_requested.store(false, std::memory_order_relaxed);
+                win->text_stop_requested.store(true, std::memory_order_release);
+                closed = true;
+            }
+        }
+        if (closed) {
+            BbOverlay::SetTextPrompt(false, "", "");
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WindowSDL::CancelTextInput() {
+    if (WindowSDL* win = g_active_window.load(std::memory_order_acquire)) {
+        bool closed = false;
+        {
+            std::scoped_lock lock{win->text_mutex};
+            if (win->text_active || win->text_requested.load(std::memory_order_relaxed)) {
+                win->text_state = 2; // cancelled
+                win->text_active = false;
+                win->text_requested.store(false, std::memory_order_relaxed);
+                win->text_stop_requested.store(true, std::memory_order_release);
+                closed = true;
+            }
+        }
+        if (closed) {
+            BbOverlay::SetTextPrompt(false, "", "");
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string WindowSDL::QueuedTextInput() {
     std::scoped_lock qlock{g_queued_ime_mutex};
     return g_queued_ime_text;
@@ -567,9 +610,11 @@ bool WindowSDL::PollEvents() {
                     text.erase(cut);
                 } else if (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER ||
                            event.key.key == SDLK_ESCAPE) {
-                    text_state = event.key.key == SDLK_ESCAPE ? 2 : 1;
+                    const bool is_esc = event.key.key == SDLK_ESCAPE;
+                    text_state = is_esc ? 2 : 1;
                     text_active = false;
                     SDL_StopTextInput(window);
+                    BbUiSfx::Play(is_esc ? BbUiSfx::Sound::Cancel : BbUiSfx::Sound::Confirm);
                 }
             } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                 const u8 btn = event.gbutton.button;
@@ -577,10 +622,12 @@ bool WindowSDL::PollEvents() {
                     text_state = 1; // Confirm
                     text_active = false;
                     SDL_StopTextInput(window);
+                    BbUiSfx::Play(BbUiSfx::Sound::Confirm);
                 } else if (btn == SDL_GAMEPAD_BUTTON_EAST) {
                     text_state = 2; // Cancel
                     text_active = false;
                     SDL_StopTextInput(window);
+                    BbUiSfx::Play(BbUiSfx::Sound::Cancel);
                 } else if (btn == SDL_GAMEPAD_BUTTON_WEST && !text.empty()) {
                     size_t cut = text.size() - 1;
                     while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
@@ -591,6 +638,7 @@ bool WindowSDL::PollEvents() {
                 text_state = 2; // RMB cancels modal text prompt cleanly
                 text_active = false;
                 SDL_StopTextInput(window);
+                BbUiSfx::Play(BbUiSfx::Sound::Cancel);
             }
             UpdateTextTitle();
             continue;
@@ -619,8 +667,9 @@ bool WindowSDL::PollEvents() {
             BbSettings::Save();
             continue;
         }
-        // F3: the frame rate limit 30 on and off (the cinematic of Laurence hangs above 30 FPS).
-        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F3) {
+        // 30 FPS toggle (default F3, rebindable in Key Bindings; cutscene-safe cap).
+        if (!BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() &&
+            BbOverlay::MatchesHotkey(BbSettings::KeyFpsLimit30, event)) {
             const int next_limit = BbFrameRate::Limit() == 30 ? 0 : 30;
             BbFrameRate::SetLimit(next_limit);
             char msg[128];
@@ -642,11 +691,20 @@ bool WindowSDL::PollEvents() {
             BbOverlay::ShowToast(msg);
             continue;
         }
-        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F1 &&
+        // Release / recapture mouse cursor (default F1, rebindable in Key Bindings).
+        if (!BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() &&
+            BbOverlay::MatchesHotkey(BbSettings::KeyReleaseMouse, event) &&
             (mouse_captured.load(std::memory_order_relaxed) || mouse_grabbed || mouse_user_released)) {
             mouse_user_released = !mouse_user_released;
             if (mouse_user_released) {
                 CaptureMouse(false);
+                BbOverlay::ShowToast(
+                    BbSettings::MenuText("Mouse Cursor Released (click to return)",
+                                         "Курсор освобождён (клик — вернуть)"),
+                    1.6f);
+            } else {
+                BbOverlay::ShowToast(
+                    BbSettings::MenuText("Mouse Cursor Captured", "Курсор захвачен"), 1.3f);
             }
             continue;
         }

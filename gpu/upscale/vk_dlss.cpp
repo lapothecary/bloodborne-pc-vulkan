@@ -548,7 +548,9 @@ bool Dlss::CreateFeature(vk::CommandBuffer command, const FeatureDesc& desc) {
     std::printf("Upscaler: DLSS feature %ux%u -> %ux%u (quality %d, preset %d %s)\n",
                 desc.input_width, desc.input_height, desc.output_width, desc.output_height,
                 desc.quality, feature.preset,
-                feature.preset >= 10 ? "DLSS 4 Transformer" : "DLSS 3 CNN");
+                feature.preset >= 12   ? "DLSS 4.5 Transformer"
+                : feature.preset >= 10 ? "DLSS 4 Transformer"
+                                       : "DLSS 3 CNN");
     return true;
 }
 

@@ -715,6 +715,149 @@ void PipelineCache::SaveProfile() {
     Store().Save(BbCache::BlobType::ShaderProfile, "profile", std::move(data));
 }
 
+namespace {
+
+constexpr u32 BootBakeStampMagic = 0x42424B53u; // "BBKS"
+constexpr u32 BootBakeStampVersion = 1u;
+constexpr u32 BootBakeMinPrograms = 5500u;
+
+struct BootBakeStamp {
+    u32 magic = BootBakeStampMagic;
+    u32 stamp_version = BootBakeStampVersion;
+    std::array<u32, 4> cache_versions{};
+    u32 vendor_id = 0;
+    u32 device_id = 0;
+    u8 pipeline_cache_uuid[VK_UUID_SIZE]{};
+    u64 driver_cache_name_hash = 0;
+    u32 recipe_stages = 0;
+    u32 recipe_gfx_psos = 0;
+    u32 recipe_cs_psos = 0;
+    u32 baked_programs = 0;
+    u32 baked_gfx_psos = 0;
+    u32 reserved = 0;
+    u64 recipe_catalog_size = 0;
+};
+static_assert(std::is_trivially_copyable_v<BootBakeStamp>);
+
+u64 HashAsciiFnv1a(const char* s) noexcept {
+    u64 h = 14695981039346656037ULL;
+    for (; s && *s; ++s) {
+        h ^= static_cast<u8>(*s);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+u64 RecipeCatalogFileSize() noexcept {
+    const auto& p = RecipeCatalog::Get().CatalogPath();
+    if (p.empty()) {
+        return 0;
+    }
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(p, ec);
+    return ec ? 0u : static_cast<u64>(sz);
+}
+
+BootBakeStamp BuildExpectedBootBakeStamp(const Instance& instance, u32 baked_programs,
+                                         u32 baked_gfx_psos) {
+    const auto props = instance.GetPhysicalDevice().getProperties();
+    const auto& cat = RecipeCatalog::Get();
+    BootBakeStamp stamp{};
+    stamp.cache_versions = CacheVersions;
+    stamp.vendor_id = props.vendorID;
+    stamp.device_id = props.deviceID;
+    std::memcpy(stamp.pipeline_cache_uuid, props.pipelineCacheUUID.data(), VK_UUID_SIZE);
+    stamp.driver_cache_name_hash = HashAsciiFnv1a(DriverCacheBlobName());
+    stamp.recipe_stages = static_cast<u32>(cat.GetStageRecipes().size());
+    stamp.recipe_gfx_psos = static_cast<u32>(cat.GetGraphicsPsoRecipes().size());
+    stamp.recipe_cs_psos = static_cast<u32>(cat.GetComputePsoRecipes().size());
+    stamp.baked_programs = baked_programs;
+    stamp.baked_gfx_psos = baked_gfx_psos;
+    stamp.recipe_catalog_size = RecipeCatalogFileSize();
+    return stamp;
+}
+
+} // namespace
+
+bool PipelineCache::HasValidBootBakeStamp() const {
+    Store().Open();
+    if (!Store().IsOpened()) {
+        return false;
+    }
+    RecipeCatalog::Get().Initialize();
+
+    // 1. Verify persisted profile header & Shader::Profile match this build/device.
+    std::vector<u8> prof_blob;
+    Store().Load(BbCache::BlobType::ShaderProfile, "profile", prof_blob);
+    if (prof_blob.size() != HeaderSize + sizeof(Shader::Profile) ||
+        std::memcmp(prof_blob.data(), CacheVersions.data(), HeaderSize) != 0) {
+        return false;
+    }
+    Shader::Profile cached_prof{};
+    std::memcpy(&cached_prof, prof_blob.data() + HeaderSize, sizeof(cached_prof));
+    if (!(cached_prof == profile)) {
+        return false;
+    }
+
+    // 2. Verify driver VkPipelineCache exists and its UUID matches the current GPU driver.
+    std::vector<u8> drv_blob;
+    Store().Load(BbCache::BlobType::ShaderProfile, DriverCacheBlobName(), drv_blob);
+    if (drv_blob.size() < sizeof(VkPipelineCacheHeaderVersionOne)) {
+        return false;
+    }
+    VkPipelineCacheHeaderVersionOne hdr{};
+    std::memcpy(&hdr, drv_blob.data(), sizeof(hdr));
+    const auto props = instance.GetPhysicalDevice().getProperties();
+    const bool drv_ok =
+        hdr.headerSize >= sizeof(VkPipelineCacheHeaderVersionOne) &&
+        hdr.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+        hdr.vendorID == props.vendorID &&
+        hdr.deviceID == props.deviceID &&
+        std::memcmp(hdr.pipelineCacheUUID, props.pipelineCacheUUID.data(), VK_UUID_SIZE) == 0;
+    if (!drv_ok) {
+        return false;
+    }
+
+    // 3. Verify BootBakeStamp matches current GPU/driver, cache versions, and shipped recipes.
+    std::vector<u8> stamp_blob;
+    Store().Load(BbCache::BlobType::ShaderProfile, "boot_bake_stamp", stamp_blob);
+    if (stamp_blob.size() != sizeof(BootBakeStamp)) {
+        return false;
+    }
+    BootBakeStamp on_disk{};
+    std::memcpy(&on_disk, stamp_blob.data(), sizeof(on_disk));
+    const BootBakeStamp expected = BuildExpectedBootBakeStamp(instance, 0u, 0u);
+    return on_disk.magic == expected.magic &&
+           on_disk.stamp_version == expected.stamp_version &&
+           on_disk.cache_versions == expected.cache_versions &&
+           on_disk.vendor_id == expected.vendor_id &&
+           on_disk.device_id == expected.device_id &&
+           std::memcmp(on_disk.pipeline_cache_uuid, expected.pipeline_cache_uuid, VK_UUID_SIZE) ==
+               0 &&
+           on_disk.driver_cache_name_hash == expected.driver_cache_name_hash &&
+           on_disk.recipe_stages == expected.recipe_stages &&
+           on_disk.recipe_gfx_psos == expected.recipe_gfx_psos &&
+           on_disk.recipe_cs_psos == expected.recipe_cs_psos &&
+           on_disk.recipe_catalog_size == expected.recipe_catalog_size &&
+           on_disk.baked_programs >= BootBakeMinPrograms;
+}
+
+void PipelineCache::SaveBootBakeStamp() const {
+    if (!Store().IsOpened()) {
+        return;
+    }
+    size_t gfx_count = 0;
+    {
+        std::shared_lock gr_lk{graphics_pipelines_mutex};
+        gfx_count = graphics_pipelines.size();
+    }
+    const BootBakeStamp stamp = BuildExpectedBootBakeStamp(
+        instance, static_cast<u32>(program_cache.size()), static_cast<u32>(gfx_count));
+    std::vector<u8> bytes(sizeof(stamp));
+    std::memcpy(bytes.data(), &stamp, sizeof(stamp));
+    Store().Save(BbCache::BlobType::ShaderProfile, "boot_bake_stamp", std::move(bytes));
+}
+
 void PipelineCache::DropPreloaded() {
     // Modules of a damaged entry may sit in programs that later lookups would reuse: nothing
     // preloaded is kept.
@@ -1278,7 +1421,29 @@ void PipelineCache::WarmUp() {
                 return;
             }
             prewarm_done_items.fetch_add(1, std::memory_order_relaxed);
-            BbStats::shader_prewarm_done.fetch_add(1, std::memory_order_relaxed);
+            const u32 pw_done =
+                BbStats::shader_prewarm_done.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (boot_bake_pending.load(std::memory_order_relaxed)) {
+                const u32 pw_tot = BbStats::shader_prewarm_total.load(std::memory_order_relaxed);
+                BbStats::boot_bake_done.store(pw_done, std::memory_order_relaxed);
+                BbStats::boot_bake_total.store(pw_tot, std::memory_order_relaxed);
+                if (pw_tot > 0u) {
+                    const u32 cur_pct = BbStats::boot_bake_pct.load(std::memory_order_relaxed);
+                    u32 pct = cur_pct;
+                    if (cur_pct >= 85u) {
+                        // Post-child-bake WarmUp reload: smoothly sweep 94% -> 99%.
+                        pct = 94u + static_cast<u32>((u64(pw_done) * 5u) / pw_tot);
+                        pct = std::min(pct, 99u);
+                    } else {
+                        const u32 cap = had_driver_cache ? 12u : 82u;
+                        pct = std::min(cap, static_cast<u32>((u64(pw_done) * cap) / pw_tot));
+                    }
+                    u32 prev = cur_pct;
+                    while (pct > prev && !BbStats::boot_bake_pct.compare_exchange_weak(
+                                             prev, pct, std::memory_order_relaxed)) {
+                    }
+                }
+            }
         }
     };
 
@@ -1514,6 +1679,7 @@ void PipelineCache::WarmUp() {
 
     prewarm_phase.store(6u, std::memory_order_release);
     if ((!had_driver_cache || driver_cache_dirty.load(std::memory_order_relaxed)) &&
+        !boot_bake_pending.load(std::memory_order_relaxed) &&
         (total_items > 0 || !program_cache.empty())) {
         const char* sync_env = std::getenv("BB_PREWARM_SYNC");
         const char* exp_env = std::getenv("BB_EXPORT_RECIPES");

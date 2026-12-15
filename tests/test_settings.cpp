@@ -80,7 +80,7 @@ int main() {
     s.bgm_volume = 0;
     s.se_volume = 4;
     s.voice_volume = 9;
-    s.blood_expression = false;
+    s.display_hud = false;
     s.subtitles = true;
     s.game_brightness = 6;
     s.camera_speed = 8;
@@ -100,6 +100,8 @@ int main() {
 
     const std::string saved_native = Read(path);
     assert(saved_native.find("bgm_volume=0\n") != std::string::npos);
+    assert(saved_native.find("display_hud=0\n") != std::string::npos);
+    assert(saved_native.find("subtitles=1\n") != std::string::npos);
     assert(saved_native.find("network_region=worldwide\n") != std::string::npos);
     assert(saved_native.find("player_name_display=character\n") != std::string::npos);
     assert(saved_native.find("network_password=hunt1234\n") != std::string::npos);
@@ -109,7 +111,7 @@ int main() {
     s.bgm_volume = 5;
     BbSettings::Load();
     assert(s.bgm_volume == 0 && s.se_volume == 4 && s.voice_volume == 9);
-    assert(!s.blood_expression && s.subtitles && s.game_brightness == 6);
+    assert(!s.display_hud && s.subtitles && s.game_brightness == 6);
     assert(s.camera_speed == 8 && s.pad_vibration == 3 && s.camera_invert_x && !s.camera_invert_y);
     assert(s.auto_target && !s.camera_auto_adjust);
     assert(s.network_region == 1 && s.player_name_display == 0);

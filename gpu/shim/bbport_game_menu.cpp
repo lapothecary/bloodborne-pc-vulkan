@@ -120,10 +120,12 @@ struct Layout {
     u32 title, subtitle; ///< StaticText ids in the layout (0: none)
     std::size_t rows;
 };
-constexpr Layout ControlsLayout{0x4934065, 113020, 0, 11}; // "ControllSetting" (expanded to 11 rows)
+constexpr Layout ControlsLayout{0x4934065, 113020, 0, 11}; // "ControllSetting" (11 rows + Item_11_0 Defaults)
 constexpr u32 TextName = 0xc8, TextHelp = 0xc9; // SP_menu text / SP_one-line help
 constexpr u32 ControlsItem = 110000;            // "Controls" in the System menu: Keybinds follow it
-constexpr u32 ScreenSoundItem = 110001;         // "Screen/Sound" in the System menu: Display/Effects follow it
+constexpr u32 ScreenSoundItem = 110001;         // Native "Environment" in System -> renamed "Audio" ("Звук"); Display/Graphics/Effects follow it
+constexpr u32 EnvironmentPageTitle = 111020;    // StaticText_111020 inside env_sp -> renamed "Audio" ("Звук")
+constexpr u32 EnvironmentPageHelp = 111000;     // Native "Change environment." help string
 constexpr u32 TitleNewGameItem = 401303;        // "New Game" / "Новая игра" on the Title Screen
 constexpr u32 TitleLogInItem = 401306;          // 0x61f9a: native "Log In" item on Offline Title Screen
 constexpr u64 AddTitleMenuItem = 0x1b4c9a0;     // (menu, pair, factory_fn, arg): adds Continue/Load/NewGame/System
@@ -221,6 +223,7 @@ const char* TranslateForCurrentGameLang(const char* en) {
     };
     static constexpr Entry Table[] = {
         {"Display", "Affichage", "Pantalla", "Anzeige", "Schermo", "Tela", "Ekran", "ディスプレイ", "디스플레이", "显示"},
+        {"Graphics", "Graphismes", "Gráficos", "Grafik", "Grafica", "Gráficos", "Grafika", "グラフィック", "그래픽", "图形"},
         {"Effects", "Effets", "Efectos", "Effekte", "Effetti", "Efeitos", "Efekty", "エフェクト", "효과", "特效"},
         {"Aspect Ratio", "Format d'image", "Relación de aspecto", "Seitenverhältnis", "Rapporto d'aspetto", "Proporção de tela", "Proporcje ekranu", "アスペクト比", "화면 비율", "宽高比"},
         {"Resolution", "Résolution", "Resolución", "Auflösung", "Risoluzione", "Resolução", "Rozdzielczość", "解像度", "해상도", "分辨率"},
@@ -445,8 +448,9 @@ bool IsControlsInlineToggle(ControlsRowKind k) {
            k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
            k == ControlsRowKind::LoadingTipsTimer;
 }
-constexpr int DisplaySlotCount = 11; ///< 11 visible rows per screen in Display
+constexpr int DisplaySlotCount = 11; ///< 11 visible rows shared by Display (13, scrollable) and Graphics (11, 0 scroll)
 enum DisplayItem : int {
+    // System -> Display (13 screen/output/HUD items, scrolls smoothly via PortScrollBarV):
     DispItemAspect = 0,
     DispItemResolution,
     DispItemWindowMode,
@@ -454,6 +458,13 @@ enum DisplayItem : int {
     DispItemBackgroundFps,
     DispItemVsync,
     DispItemLowLatency,
+    DispItemHdr10,
+    DispItemHdrPaperWhite,
+    DispItemTrueBlack,
+    DispItemDisplayHud,
+    DispItemSubtitles,
+    DispItemPerfHud,
+    // System -> Graphics (11 rendering/quality items, 0 scroll on native ControllSetting):
     DispItemAntiAliasing,
     DispItemUpscaler,
     DispItemUpscalerMode,
@@ -467,9 +478,26 @@ enum DisplayItem : int {
     DispItemClothPhysics,
     TotalDisplayItems
 };
-constexpr int MaxDisplayScroll = TotalDisplayItems - DisplaySlotCount;
-constexpr int EffectsSlotCount = 11; ///< all 11 Effects settings fit on a single screen (0 scroll)
-constexpr int TotalEffectsItems = 16;
+constexpr int DisplayPageItemCount = DispItemAntiAliasing; // 13 items (0..12)
+constexpr int GraphicsPageFirstItem = DispItemAntiAliasing; // 13
+constexpr int GraphicsPageItemCount = TotalDisplayItems - GraphicsPageFirstItem; // 11 items (13..23)
+constexpr int kHdrPaperWhiteSteps[] = {100, 140, 180, 200, 220, 250, 280, 320, 360, 400, 450, 500};
+constexpr int kHdrPaperWhiteCount = int(sizeof(kHdrPaperWhiteSteps) / sizeof(kHdrPaperWhiteSteps[0]));
+bool active_display_is_graphics = false; ///< false = System->Display (13), true = System->Graphics (11)
+int ActiveDisplayItemCount() {
+    return active_display_is_graphics ? GraphicsPageItemCount : DisplayPageItemCount;
+}
+int ActiveDisplaySlotCount() {
+    return DisplaySlotCount;
+}
+int ActiveDisplayFirstItem() {
+    return active_display_is_graphics ? GraphicsPageFirstItem : 0;
+}
+int ActiveDisplayMaxScroll() {
+    return std::max(0, ActiveDisplayItemCount() - ActiveDisplaySlotCount());
+}
+constexpr int EffectsSlotCount = 11; ///< 11 visible rows per screen in Effects
+constexpr int TotalEffectsItems = 14;
 constexpr int MaxEffectsScroll = TotalEffectsItems - EffectsSlotCount;
 constexpr int MaxChoicesPerSlot = 24;
 constexpr int DefaultResetSentinel = -999;
@@ -639,6 +667,8 @@ std::vector<Page> pages;
 
 std::vector<Row> controls_rows;
 std::vector<Row> env_audio_rows;
+u32 audio_page_name = 0;
+u32 audio_page_help = 0;
 u32 exit_game_name = 0;
 u32 exit_game_help = 0;
 u32 switch_offline_name = 0;
@@ -667,6 +697,9 @@ bool IsCoopOnlineBackend() noexcept {
 }
 
 void DefineTexts() {
+    audio_page_name = AddText("Audio", "Звук");
+    audio_page_help = AddText("Adjust music, sound effects, voice volume, and 3D audio output.",
+                              "Настроить громкость музыки, эффектов, голоса и режим 3D-звука.");
     exit_game_name = AddText("Exit Game", "Выйти из игры");
     exit_game_help = AddText("Exit Bloodborne and return to desktop.",
                              "Выйти из Bloodborne на рабочий стол.");
@@ -705,11 +738,10 @@ void DefineTexts() {
             {f, AddText(en, ru), AddText(help_en, help_ru), std::move(choices), kind});
     };
 
-    // Scrollable 9-item Display page (Aspect Ratio, Resolution, FPS Limit, Anti-Aliasing,
-    // Upscaler, Upscaler Mode, Sharpness, Anisotropic Filtering, Model Detail):
-    page("Display", "Изображение",
-         "Resolution, FPS limit, Anti-Aliasing (DLAA/TAA/FXAA), Upscaler (DLSS 4/FSR) & Filtering",
-         "Разрешение, лимит FPS, сглаживание (DLAA/TAA/FXAA), апскейлер (DLSS 4/FSR) и фильтрация",
+    // Page 0: System -> Display (13 screen/output/HUD items, scrolls smoothly via PortScrollBarV).
+    page("Display", "Экран",
+         "Resolution, window mode, FPS limits, VSync, Low Latency, HDR10, HUD, Subtitles & Perf Overlay",
+         "Разрешение, режим экрана, лимиты FPS, VSync, Low Latency, HDR10, HUD, субтитры и счётчик FPS",
          ControlsLayout);
     for (int slot = 0; slot < DisplaySlotCount; ++slot) {
         pages.back().rows.push_back(
@@ -720,9 +752,10 @@ void DefineTexts() {
              Kind::Select});
     }
 
+    // Page 1: System -> Effects (14 post-processing & Vulkan 1.3 visual effects).
     page("Effects", "Эффекты",
-         "Visual effects & Vulkan 1.3 Remaster Enhancements (all 11 switch live in-game)",
-         "Визуальные эффекты и улучшения ремастера Vulkan 1.3 (все 11 меняются на лету)",
+         "Visual effects & Vulkan 1.3 Remaster Enhancements (switch live in-game)",
+         "Визуальные эффекты и улучшения ремастера Vulkan 1.3 (меняются на лету)",
          ControlsLayout);
     for (int slot = 0; slot < EffectsSlotCount; ++slot) {
         pages.back().rows.push_back(
@@ -738,6 +771,20 @@ void DefineTexts() {
          "Customize keyboard, mouse, or gamepad bindings (follows Control Type / active controller)",
          "Настройка клавиш клавиатуры, мыши или кнопок геймпада (по типу управления)",
          ControlsLayout);
+
+    // Page 3: System -> Graphics (11 rendering/quality items, 0 scroll via ControllSetting layout).
+    page("Graphics", "Графика",
+         "Anti-Aliasing, Upscaler (DLSS/FSR/XeSS), Sharpness, Frame Gen, Textures, Shadows, LOD & Cloth",
+         "Сглаживание, апскейлер (DLSS/FSR/XeSS), резкость, генерация кадров, текстуры, тени, LOD и ткань",
+         ControlsLayout);
+    for (int slot = 0; slot < GraphicsPageItemCount; ++slot) {
+        pages.back().rows.push_back(
+            {Field(FirstDisplaySlot + slot),
+             DisplaySlotName + u32(slot),
+             DisplaySlotHelp + u32(slot),
+             {DisplaySlotVal + u32(slot), DisplaySlotVal + u32(slot)},
+             Kind::Select});
+    }
 
     // Controls (11 settings) and Key Bindings (30 KB+M or 17 Gamepad bindings) share the 11-slot
     // ControlsLayout row pool cleanly (only one page can be open at a time).
@@ -912,7 +959,7 @@ void AddRows(void* page, const std::vector<Row>& rows) {
 }
 
 std::atomic<int> building_page{-1}; // while the game builds one of our pages (its menu thread)
-void InitDisplayPage(void* page);
+void InitDisplayOrGraphicsPage(void* page, bool is_graphics);
 void InitEffectsPage(void* page);
 void InitKeyBindingsPage(void* page);
 
@@ -920,11 +967,13 @@ void InitKeyBindingsPage(void* page);
 template <int P>
 void PS4_SYSV_ABI Rows(void* page, void*) {
     if constexpr (P == 0) {
-        InitDisplayPage(page);
+        InitDisplayOrGraphicsPage(page, false);
     } else if constexpr (P == 1) {
         InitEffectsPage(page);
     } else if constexpr (P == 2) {
         InitKeyBindingsPage(page);
+    } else if constexpr (P == 3) {
+        InitDisplayOrGraphicsPage(page, true);
     } else {
         LoadValues();
         AddRows(page, pages[P].rows);
@@ -1282,6 +1331,7 @@ void ClearActiveCustomPages() {
     active_controls_page = nullptr;
     active_controls_is_keybinds = false;
     active_display_page = nullptr;
+    active_display_is_graphics = false;
     active_effects_page = nullptr;
     in_controls_page.store(false, std::memory_order_relaxed);
     BbPrompts::SetControlsGuideActive(false);
@@ -2052,7 +2102,7 @@ bool FlushNativeOptionsDiskSync(bool wait_if_busy) {
 
 constexpr u32 kAllNonLangNativeBits =
     BbSettings::Values::NativeBgmVolume | BbSettings::Values::NativeSeVolume |
-    BbSettings::Values::NativeVoiceVolume | BbSettings::Values::NativeBloodExpression |
+    BbSettings::Values::NativeVoiceVolume | BbSettings::Values::NativeDisplayHud |
     BbSettings::Values::NativeSubtitles | BbSettings::Values::NativeGameBrightness |
     BbSettings::Values::NativeCameraSpeed | BbSettings::Values::NativePadVibration |
     BbSettings::Values::NativeCameraInvertX | BbSettings::Values::NativeCameraInvertY |
@@ -2095,8 +2145,8 @@ void ReconcileNativeOptionsOnLoad(BbMenuEngine::CSOptionsData* opt) {
     sync_u8(BbSettings::Values::NativeBgmVolume, s.bgm_volume, opt->music_volume, 0, 10);
     sync_u8(BbSettings::Values::NativeSeVolume, s.se_volume, opt->se_volume, 0, 10);
     sync_u8(BbSettings::Values::NativeVoiceVolume, s.voice_volume, opt->voice_volume, 0, 10);
-    sync_bool(BbSettings::Values::NativeBloodExpression, s.blood_expression, opt->blood_expression, false);
     sync_bool(BbSettings::Values::NativeSubtitles, s.subtitles, opt->subtitles, false);
+    sync_bool(BbSettings::Values::NativeDisplayHud, s.display_hud, opt->hud_display, false);
     sync_u8(BbSettings::Values::NativeGameBrightness, s.game_brightness, opt->brightness, 0, 10);
     sync_u8(BbSettings::Values::NativeCameraSpeed, s.camera_speed, opt->camera_speed, 0, 10);
     sync_u8(BbSettings::Values::NativePadVibration, s.pad_vibration, opt->pad_vibration, 0, 10);
@@ -2162,8 +2212,8 @@ void ApplySettingsToLiveNativeOptions(BbMenuEngine::CSOptionsData* opt) {
     opt->music_volume = u8(std::clamp(s.bgm_volume.load(), 0, 10));
     opt->se_volume = u8(std::clamp(s.se_volume.load(), 0, 10));
     opt->voice_volume = u8(std::clamp(s.voice_volume.load(), 0, 10));
-    opt->blood_expression = s.blood_expression.load() ? 1 : 0;
     opt->subtitles = s.subtitles.load() ? 1 : 0;
+    opt->hud_display = s.display_hud.load() ? 1 : 0;
     opt->brightness = u8(std::clamp(s.game_brightness.load(), 0, 10));
     opt->camera_speed = u8(std::clamp(s.camera_speed.load(), 0, 10));
     opt->pad_vibration = u8(std::clamp(s.pad_vibration.load(), 0, 10));
@@ -2200,8 +2250,8 @@ void CaptureNativeOptionsFromGame(const BbMenuEngine::CSOptionsData& opt,
     s.bgm_volume.store(std::clamp(int(opt.music_volume), 0, 10), std::memory_order_relaxed);
     s.se_volume.store(std::clamp(int(opt.se_volume), 0, 10), std::memory_order_relaxed);
     s.voice_volume.store(std::clamp(int(opt.voice_volume), 0, 10), std::memory_order_relaxed);
-    s.blood_expression.store(opt.blood_expression != 0, std::memory_order_relaxed);
     s.subtitles.store(opt.subtitles != 0, std::memory_order_relaxed);
+    s.display_hud.store(opt.hud_display != 0, std::memory_order_relaxed);
     s.game_brightness.store(std::clamp(int(opt.brightness), 0, 10), std::memory_order_relaxed);
     s.camera_speed.store(std::clamp(int(opt.camera_speed), 0, 10), std::memory_order_relaxed);
     s.pad_vibration.store(std::clamp(int(opt.pad_vibration), 0, 10), std::memory_order_relaxed);
@@ -2535,11 +2585,72 @@ int GetDisplayItemSliderValue(int item_idx) {
     return -1;
 }
 
+int ResolveDisplayItem(int slot) {
+    const int base = ActiveDisplayFirstItem();
+    const int cnt = ActiveDisplayItemCount();
+    return base + std::clamp(display_scroll + slot, 0, cnt - 1);
+}
+
+bool CurrentDisplayHudEnabled() {
+    if (const auto* opt = ActiveSystemOptions()) {
+        return opt->hud_display != 0;
+    }
+    return BbSettings::Get().display_hud.load(std::memory_order_relaxed);
+}
+
+bool CurrentSubtitlesEnabled() {
+    if (const auto* opt = ActiveSystemOptions()) {
+        return opt->subtitles != 0;
+    }
+    return BbSettings::Get().subtitles.load(std::memory_order_relaxed);
+}
+
+void SetNativeDisplayHud(bool want_on, bool save_now) {
+    auto& s = BbSettings::Get();
+    auto* opt = ActiveSystemOptions();
+    const bool prev_setting = s.display_hud.load(std::memory_order_relaxed);
+    const bool prev_opt = opt ? (opt->hud_display != 0) : prev_setting;
+    s.display_hud.store(want_on, std::memory_order_relaxed);
+    s.native_chosen_mask.fetch_or(BbSettings::Values::NativeDisplayHud, std::memory_order_relaxed);
+    if (opt) {
+        opt->hud_display = want_on ? 1 : 0;
+    }
+    if (save_now && (prev_setting != want_on || prev_opt != want_on)) {
+        BbSettings::Save();
+        if (opt) {
+            QueueNativeOptionsDiskSync(*opt);
+            RequestNativeSaveFlag();
+        }
+    }
+}
+
+void SetNativeSubtitles(bool want_on, bool save_now) {
+    auto& s = BbSettings::Get();
+    auto* opt = ActiveSystemOptions();
+    const bool prev_setting = s.subtitles.load(std::memory_order_relaxed);
+    const bool prev_opt = opt ? (opt->subtitles != 0) : prev_setting;
+    s.subtitles.store(want_on, std::memory_order_relaxed);
+    s.native_chosen_mask.fetch_or(BbSettings::Values::NativeSubtitles, std::memory_order_relaxed);
+    if (opt) {
+        opt->subtitles = want_on ? 1 : 0;
+    }
+    if (save_now && (prev_setting != want_on || prev_opt != want_on)) {
+        BbSettings::Save();
+        if (opt) {
+            QueueNativeOptionsDiskSync(*opt);
+            RequestNativeSaveFlag();
+        }
+    }
+}
+
 void SyncDisplaySlotSliderWidget(u8* row, int slot, bool is_focused,
                                  int* out_mouse_target = nullptr) {
-    const int item_idx = std::clamp(display_scroll + slot, 0, TotalDisplayItems - 1);
+    const int item_idx = ResolveDisplayItem(slot);
     const char16_t* combo_text =
-        (item_idx == DispItemUiUpscale) ? TextOf(DisplaySlotVal + u32(slot)) : nullptr;
+        (item_idx == DispItemUiUpscale || item_idx == DispItemHdr10 || item_idx == DispItemTrueBlack ||
+         item_idx == DispItemDisplayHud || item_idx == DispItemSubtitles)
+            ? TextOf(DisplaySlotVal + u32(slot))
+            : nullptr;
     SyncPageSlotSliderWidget(active_display_page, row, slot, GetDisplayItemSliderValue(item_idx), is_focused,
                              combo_text, out_mouse_target);
 }
@@ -2660,11 +2771,20 @@ void UpscalerChoiceLabels(DisplayUpscalerChoice c, const char*& out_en, const ch
     }
 }
 
+bool IsDispUpscalerDlss(DisplayUpscalerChoice c) noexcept {
+    return c == DispUpDlss4 || c == DispUpDlss45M || c == DispUpDlss45L || c == DispUpDlss3;
+}
+
 void UpscalerModeLabels(int preset, const char*& out_en, const char*& out_ru) {
     switch (std::clamp(preset, int(BbSettings::NativeAA), int(BbSettings::UltraPerformance))) {
     case BbSettings::NativeAA:
-        out_en = "Native 100% (DLAA)";
-        out_ru = "Натив 100% (DLAA)";
+        if (IsDispUpscalerDlss(disp_upscaler_choice)) {
+            out_en = "Native 100% (DLAA)";
+            out_ru = "Натив 100% (DLAA)";
+        } else {
+            out_en = "Native AA (100%)";
+            out_ru = "Натив AA (100%)";
+        }
         break;
     case BbSettings::Quality:
         out_en = "Quality (67% Scale)";
@@ -2705,7 +2825,7 @@ std::vector<int> BuildFrameGenModes(const BbSettings::Values& s) {
 void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_selected_idx) {
     out_choices.clear();
     out_selected_idx = 0;
-    const int item_idx = std::clamp(display_scroll + slot, 0, TotalDisplayItems - 1);
+    const int item_idx = ResolveDisplayItem(slot);
     const u32 base_id = DisplaySlotChoices + u32(slot * MaxChoicesPerSlot);
     const auto& s = BbSettings::Get();
     auto add_choice = [&](const char* en, const char* ru) {
@@ -2836,6 +2956,64 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
 
+    if (item_idx == DispItemHdr10) {
+        add_choice("Off", "Выкл");
+        add_choice("On", "Вкл");
+        out_selected_idx = s.hdr_output.load() ? 1 : 0;
+        return;
+    }
+
+    if (item_idx == DispItemHdrPaperWhite) {
+        const float cur = s.hdr_paper_white.load(std::memory_order_relaxed);
+        int best = 4; // 220 nits default
+        float best_diff = 1e9f;
+        for (int i = 0; i < kHdrPaperWhiteCount; ++i) {
+            const std::string en = fmt::format("{} nits", kHdrPaperWhiteSteps[i]);
+            const std::string ru = fmt::format("{} нит", kHdrPaperWhiteSteps[i]);
+            add_choice(en.c_str(), ru.c_str());
+            const float diff = std::abs(float(kHdrPaperWhiteSteps[i]) - cur);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best = i;
+            }
+        }
+        out_selected_idx = best;
+        return;
+    }
+
+    if (item_idx == DispItemTrueBlack) {
+        add_choice("Off", "Выкл");
+        add_choice("On", "Вкл");
+        out_selected_idx = s.true_black_hdr.load() ? 1 : 0;
+        return;
+    }
+
+    if (item_idx == DispItemDisplayHud) {
+        add_choice("Off", "Выкл");
+        add_choice("On", "Вкл");
+        out_selected_idx = CurrentDisplayHudEnabled() ? 1 : 0;
+        return;
+    }
+
+    if (item_idx == DispItemSubtitles) {
+        add_choice("Off", "Выкл");
+        add_choice("On", "Вкл");
+        out_selected_idx = CurrentSubtitlesEnabled() ? 1 : 0;
+        return;
+    }
+
+    if (item_idx == DispItemPerfHud) {
+        add_choice("Off", "Выкл");
+        add_choice("Compact (F8)", "Компактный (F8)");
+        add_choice("Detailed (F9)", "Подробный (F9)");
+        if (!s.show_fps.load()) {
+            out_selected_idx = 0;
+        } else {
+            out_selected_idx = s.show_additional_debug.load() ? 2 : 1;
+        }
+        return;
+    }
+
     if (item_idx == DispItemAntiAliasing) {
         std::vector<int> modes = {AaOff, AaFxaa, AaSmaa, AaSmaaT2x, AaTaa};
         add_choice("Off", "Выкл");
@@ -2957,7 +3135,7 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
 }
 
 void RefreshDisplaySlotTexts(int slot) {
-    const int item_idx = std::clamp(display_scroll + slot, 0, TotalDisplayItems - 1);
+    const int item_idx = ResolveDisplayItem(slot);
     const u32 name_id = DisplaySlotName + u32(slot);
     const u32 help_id = DisplaySlotHelp + u32(slot);
     const u32 val_id = DisplaySlotVal + u32(slot);
@@ -3113,11 +3291,76 @@ void RefreshDisplaySlotTexts(int slot) {
         return;
     }
 
+    if (item_idx == DispItemHdr10) {
+        SetDynamic(name_id, "Native HDR10 (PQ)", "Настоящий HDR10 (PQ)");
+        SetDynamic(help_id,
+                   "10-bit Rec.2020 ST.2084 PQ HDR output with highlight expansion (enable HDR in OS)",
+                   "10-битный вывод HDR10 (Rec.2020 PQ) с расширением яркости огня и луны (включи HDR в ОС)");
+        SetDynamic(val_id, s.hdr_output.load() ? "On" : "Off", s.hdr_output.load() ? "Вкл" : "Выкл");
+        return;
+    }
+
+    if (item_idx == DispItemHdrPaperWhite) {
+        SetDynamic(name_id, "HDR Brightness (UI)", "Яркость HDR (UI)");
+        SetDynamic(help_id,
+                   "HDR10 SDR/UI paper-white brightness in nits (only affects Native HDR10 output)",
+                   "Базовая яркость HDR10 и интерфейса в нитах (действует при включённом HDR10)");
+        const int nits = int(std::lround(s.hdr_paper_white.load(std::memory_order_relaxed)));
+        const std::string en = fmt::format("{} nits", nits);
+        const std::string ru = fmt::format("{} нит", nits);
+        SetDynamic(val_id, en.c_str(), ru.c_str());
+        return;
+    }
+
+    if (item_idx == DispItemTrueBlack) {
+        SetDynamic(name_id, "True Black & Vibrance", "Глубокий чёрный и сочность");
+        SetDynamic(help_id,
+                   "Removes 2015 PS4 LCD grey black-floor haze after 3D LUT + subtle vibrance",
+                   "Убирает серую пелену старых LCD 2015 года после 3D LUT и добавляет сочность");
+        SetDynamic(val_id, s.true_black_hdr.load() ? "On" : "Off", s.true_black_hdr.load() ? "Вкл" : "Выкл");
+        return;
+    }
+
+    if (item_idx == DispItemDisplayHud) {
+        const bool on = CurrentDisplayHudEnabled();
+        SetDynamic(name_id, "Display HUD", "Отобр. инф. панель");
+        SetDynamic(help_id,
+                   "Turn the in-game HUD ON/OFF (health, stamina, equipped items, Blood Echoes)",
+                   "Вкл./выкл. игровую информационную панель (HP, выносливость, предметы, отголоски крови)");
+        SetDynamic(val_id, on ? "On" : "Off", on ? "Вкл" : "Выкл");
+        return;
+    }
+
+    if (item_idx == DispItemSubtitles) {
+        const bool on = CurrentSubtitlesEnabled();
+        SetDynamic(name_id, "Subtitles", "Субтитры");
+        SetDynamic(help_id,
+                   "Turn dialogue subtitles ON/OFF",
+                   "Вкл./выкл. субтитры в диалогах");
+        SetDynamic(val_id, on ? "On" : "Off", on ? "Вкл" : "Выкл");
+        return;
+    }
+
+    if (item_idx == DispItemPerfHud) {
+        SetDynamic(name_id, "Performance Overlay", "Счётчик FPS / мониторинг");
+        SetDynamic(help_id,
+                   "Show live FPS and CPU/GPU performance overlay in the corner (hotkeys: F8 / F9)",
+                   "Показать счётчик FPS и нагрузку CPU/GPU в углу экрана (горячие клавиши: F8 / F9)");
+        if (!s.show_fps.load()) {
+            SetDynamic(val_id, "Off", "Выкл");
+        } else if (s.show_additional_debug.load()) {
+            SetDynamic(val_id, "Detailed (F9)", "Подробный (F9)");
+        } else {
+            SetDynamic(val_id, "Compact (F8)", "Компактный (F8)");
+        }
+        return;
+    }
+
     if (item_idx == DispItemAntiAliasing) {
         SetDynamic(name_id, "Anti-Aliasing", "Сглаживание");
         SetDynamic(help_id,
                    "Anti-Aliasing mode when Upscaler is Off (Off / FXAA / SMAA 1x / SMAA T2x / TAA / DLAA 4 / DLAA 3)",
-                   "Режим сглаживания (Выкл / FXAA / SMAA 1x / SMAA T2x / TAA / DLAA 4 Трансформер / DLAA 3 CNN)");
+                   "Сглаживание при выключенном апскейлере (Выкл / FXAA / SMAA 1x / SMAA T2x / TAA / DLAA 4 / DLAA 3)");
         if (disp_aa_mode == AaOff) {
             SetDynamic(val_id, "Off", "Выкл");
         } else if (disp_aa_mode == AaFxaa) {
@@ -3139,8 +3382,8 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemUpscaler) {
         SetDynamic(name_id, "Upscaler", "Апскейлер");
         SetDynamic(help_id,
-                   "Super-resolution upscaler (Off = Native 100%; DLSS 4.5 Preset M/L, DLSS 4 Preset K, FSR 3.1)",
-                   "Апскейлер (Выкл = Натив 100%; DLSS 4.5 Preset M/L, DLSS 4 Preset K, FSR 3.1)");
+                   "Super-resolution upscaler (Off = Native 100%; DLSS 4.5/4/3.7, FSR 3.1 / FSR 4)",
+                   "Апскейлер (Выкл = Натив 100%; DLSS 4.5/4/3.7, FSR 3.1 / FSR 4)");
         const char *en = nullptr, *ru = nullptr;
         UpscalerChoiceLabels(disp_upscaler_choice, en, ru);
         SetDynamic(val_id, en, ru);
@@ -3150,8 +3393,12 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemUpscalerMode) {
         SetDynamic(name_id, "Upscaler Mode", "Режим апскейлера");
         SetDynamic(help_id,
-                   "3D render scale when Upscaler is active: Native 100% (DLAA), Quality (67%), Balanced (58%), Performance (50%), Ultra Perf. (33%)",
-                   "Масштаб 3D-рендера: Натив 100% (DLAA), Качество (67%), Баланс (58%), Производ. (50%), Ультра (33%)");
+                   IsDispUpscalerDlss(disp_upscaler_choice)
+                       ? "3D render scale: Native 100% (DLAA), Quality (67%), Balanced (58%), Performance (50%), Ultra Perf. (33%)"
+                       : "3D render scale: Native AA (100%), Quality (67%), Balanced (58%), Performance (50%), Ultra Perf. (33%)",
+                   IsDispUpscalerDlss(disp_upscaler_choice)
+                       ? "Масштаб 3D-рендера: Натив 100% (DLAA), Качество (67%), Баланс (58%), Производ. (50%), Ультра (33%)"
+                       : "Масштаб 3D-рендера: Натив AA (100%), Качество (67%), Баланс (58%), Производ. (50%), Ультра (33%)");
         const char *p_en = nullptr, *p_ru = nullptr;
         UpscalerModeLabels(disp_upscale_preset, p_en, p_ru);
         SetDynamic(val_id, p_en, p_ru);
@@ -3291,7 +3538,7 @@ void RefreshDisplaySlotTexts(int slot) {
 
 void UpdateDisplaySlotRowDisplay(u8* row, int slot) {
     if (!row) return;
-    const int item_idx = std::clamp(display_scroll + slot, 0, TotalDisplayItems - 1);
+    const int item_idx = ResolveDisplayItem(slot);
     if (item_idx == DispItemSharpness) {
         const std::vector<u32> single = {DisplaySlotVal + u32(slot), DisplaySlotVal + u32(slot)};
         PopulateSelectRowChoices(row, FirstDisplaySlot + slot, single, 0);
@@ -3306,54 +3553,57 @@ void UpdateDisplaySlotRowDisplay(u8* row, int slot) {
 }
 
 void RefreshDisplayPage() {
-    display_scroll = std::clamp(display_scroll, 0, MaxDisplayScroll);
-    for (int slot = 0; slot < DisplaySlotCount; ++slot) {
+    const int slot_cnt = ActiveDisplaySlotCount();
+    display_scroll = std::clamp(display_scroll, 0, ActiveDisplayMaxScroll());
+    for (int slot = 0; slot < slot_cnt; ++slot) {
         RefreshDisplaySlotTexts(slot);
     }
-    if (!ValidateActivePageRows(active_display_page, DisplaySlotCount, &values[FirstDisplaySlot],
+    if (!ValidateActivePageRows(active_display_page, slot_cnt, &values[FirstDisplaySlot],
                                 display_slot_rows)) {
         return;
     }
     u8* const rows_begin = *reinterpret_cast<u8**>(active_display_page + 0xe58);
-    for (int slot = 0; slot < DisplaySlotCount; ++slot) {
+    for (int slot = 0; slot < slot_cnt; ++slot) {
         u8* const entry = rows_begin + slot * 0x90;
         *reinterpret_cast<const char16_t**>(entry + 0x00) = TextOf(DisplaySlotName + u32(slot));
         *reinterpret_cast<const char16_t**>(entry + 0x40) = TextOf(DisplaySlotHelp + u32(slot));
     }
     Game<void (PS4_SYSV_ABI*)(void*)>(ListDraw)(active_display_page + 0xa70);
     Game<void (PS4_SYSV_ABI*)(void*)>(UpdatePageHelpBar)(active_display_page);
-    for (int slot = 0; slot < DisplaySlotCount; ++slot) {
+    for (int slot = 0; slot < slot_cnt; ++slot) {
         UpdateDisplaySlotRowDisplay(display_slot_rows[slot], slot);
     }
     BbMenuEngine::SyncPortScrollBar(
         active_display_page + BbMenuEngine::OptionPageLayout::kRootMovieClip, image_base,
-        display_scroll, DisplaySlotCount, TotalDisplayItems);
+        display_scroll, slot_cnt, ActiveDisplayItemCount());
 }
 
-void InitDisplayPage(void* page) {
+void InitDisplayOrGraphicsPage(void* page, bool is_graphics) {
     ClearActiveCustomPages();
     active_display_page = static_cast<u8*>(page);
+    active_display_is_graphics = is_graphics;
     display_scroll = 0;
     display_wrapped_from_top = false;
     LoadValues();
-    for (int slot = 0; slot < DisplaySlotCount; ++slot) {
+    const int slot_cnt = ActiveDisplaySlotCount();
+    for (int slot = 0; slot < slot_cnt; ++slot) {
         RefreshDisplaySlotTexts(slot);
     }
-    AddRows(page, pages[0].rows);
-    if (ValidateActivePageRows(active_display_page, DisplaySlotCount, &values[FirstDisplaySlot],
+    AddRows(page, pages[is_graphics ? 3 : 0].rows);
+    if (ValidateActivePageRows(active_display_page, slot_cnt, &values[FirstDisplaySlot],
                                display_slot_rows)) {
-        for (int slot = 0; slot < DisplaySlotCount; ++slot) {
+        for (int slot = 0; slot < slot_cnt; ++slot) {
             UpdateDisplaySlotRowDisplay(display_slot_rows[slot], slot);
         }
     }
     BbMenuEngine::SyncPortScrollBar(
         active_display_page + BbMenuEngine::OptionPageLayout::kRootMovieClip, image_base,
-        display_scroll, DisplaySlotCount, TotalDisplayItems);
+        display_scroll, slot_cnt, ActiveDisplayItemCount());
 }
 
 void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
     auto& s = BbSettings::Get();
-    const int item_idx = std::clamp(display_scroll + slot, 0, TotalDisplayItems - 1);
+    const int item_idx = ResolveDisplayItem(slot);
 
     if (item_idx == DispItemAspect) {
         const int new_aspect = std::clamp(choice_idx, 0, BbSettings::AspectCount - 1);
@@ -3471,6 +3721,75 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
                 BbSysInfo::LogSettingsIfChanged();
             }
         }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemHdr10) {
+        const bool want_hdr = (choice_idx != 0);
+        if (s.hdr_output.load() != want_hdr) {
+            s.hdr_output = want_hdr;
+            s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemHdrPaperWhite) {
+        const int idx = std::clamp(choice_idx, 0, kHdrPaperWhiteCount - 1);
+        const float nits = float(kHdrPaperWhiteSteps[idx]);
+        if (std::abs(s.hdr_paper_white.load(std::memory_order_relaxed) - nits) > 0.5f) {
+            s.hdr_paper_white.store(nits, std::memory_order_relaxed);
+            s.hdr_paper_white_chosen.store(true, std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemTrueBlack) {
+        const bool want_tb = (choice_idx != 0);
+        if (s.true_black_hdr.load() != want_tb) {
+            s.true_black_hdr = want_tb;
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemDisplayHud) {
+        SetNativeDisplayHud(choice_idx != 0, true);
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemSubtitles) {
+        SetNativeSubtitles(choice_idx != 0, true);
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemPerfHud) {
+        const int mode = std::clamp(choice_idx, 0, 2);
+        if (mode == 0) {
+            s.show_fps = false;
+        } else if (mode == 1) {
+            s.show_fps = true;
+            s.show_additional_debug = false;
+        } else {
+            s.show_fps = true;
+            s.show_additional_debug = true;
+        }
+        BbSettings::Save();
         RefreshDisplaySlotTexts(slot);
         UpdateDisplaySlotRowDisplay(row, slot);
         return;
@@ -3626,7 +3945,7 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
 }
 
 void StepDisplaySlotSetting(u8* row, int slot, int delta, bool wrap) {
-    const int item_idx = std::clamp(display_scroll + slot, 0, TotalDisplayItems - 1);
+    const int item_idx = ResolveDisplayItem(slot);
     if (item_idx == DispItemSharpness) {
         const int cur = CurrentSharpnessStep();
         int step = cur + delta;
@@ -3692,12 +4011,6 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
     {"High-Precision Ultra SSR", "Высокоточный Ultra SSR",
      "Vulkan 1.3 Remaster: 2x SSR ray step density (1.5 px/step) + 30 Hz dynamic environment cubemap",
      "Ремастер Vulkan 1.3: 2x плотность лучей SSR (1.5 пикс/шаг) и обновление карты окружения 30 Гц", true},
-    {"True Black & Vibrance", "Глубокий чёрный и сочность",
-     "Vulkan 1.3 Remaster: removes 2015 PS4 LCD grey black-floor haze after 3D LUT + subtle vibrance",
-     "Ремастер Vulkan 1.3: убирает серую пелену старых LCD 2015 года после 3D LUT и добавляет сочность", true},
-    {"Native HDR10 (PQ)", "Настоящий HDR10 (PQ)",
-     "Vulkan 1.3 Remaster: 10-bit Rec.2020 ST.2084 PQ HDR output with highlight expansion (enable HDR in OS)",
-     "Ремастер Vulkan 1.3: 10-битный вывод HDR10 (Rec.2020 PQ) с расширением яркости огня и луны (включи HDR в ОС)", false},
     {"PCSS Soft Shadows", "Мягкие тени PCSS",
      "Vulkan 1.3 Remaster: physical contact-hardening soft shadows for 4K sun/moon CSM and torch/lantern VSM",
      "Ремастер Vulkan 1.3: физически мягкие тени PCSS (чёткие у основания, мягкие вдали) для луны, факелов и костров", true},
@@ -3732,11 +4045,9 @@ bool GetEffectsItemActive(int item_idx) {
     case 8: return s.ssao_quality.load();
     case 9: return s.contact_shadows.load();
     case 10: return s.ssr_quality.load();
-    case 11: return s.true_black_hdr.load();
-    case 12: return s.hdr_output.load();
-    case 13: return s.pcss_shadows.load();
-    case 14: return s.ssgi_enabled.load();
-    case 15: return s.fire_heat_haze.load();
+    case 11: return s.pcss_shadows.load();
+    case 12: return s.ssgi_enabled.load();
+    case 13: return s.fire_heat_haze.load();
     default: return false;
     }
 }
@@ -3771,16 +4082,9 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
         case 8: s.ssao_quality = active; break;
         case 9: s.contact_shadows = active; break;
         case 10: s.ssr_quality = active; break;
-        case 11: s.true_black_hdr = active; break;
-        case 12:
-            if (s.hdr_output.load() != active) {
-                s.hdr_output = active;
-                s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
-            }
-            break;
-        case 13: s.pcss_shadows = active; break;
-        case 14: s.ssgi_enabled = active; break;
-        case 15: s.fire_heat_haze = active; break;
+        case 11: s.pcss_shadows = active; break;
+        case 12: s.ssgi_enabled = active; break;
+        case 13: s.fire_heat_haze = active; break;
         default: break;
         }
     }
@@ -4167,9 +4471,30 @@ ControlsContentFn environment_content_original = nullptr;
 
 void PS4_SYSV_ABI EnvironmentContentHook(void* page, u8* game_settings) {
     ClearActiveCustomPages();
-    environment_content_original(page, game_settings);
     if (!values_valid) {
         LoadValues();
+    }
+    // Pure System -> Audio page: Music (111003), Sound Effects (111004), Voice (111005), Audio Output.
+    // Subtitles and Display HUD now live in System -> Display.
+    using SliderFn = void (PS4_SYSV_ABI*)(void*, void*, u8*, const u8*);
+    const u8 default_vol = 10; // matches OptionPageSettings::InitDefaults (0x1c8af20)
+    struct AudioSliderSpec {
+        std::size_t offset;
+        u32 name_id;
+        u32 help_id;
+    };
+    static constexpr AudioSliderSpec kAudioSliders[3] = {
+        {BbMenuEngine::OptionPageSettingsLayout::kMusicVolume, 111003, 111103},
+        {BbMenuEngine::OptionPageSettingsLayout::kSeVolume,    111004, 111104},
+        {BbMenuEngine::OptionPageSettingsLayout::kVoiceVolume, 111005, 111105},
+    };
+    if (game_settings) {
+        for (const auto& sp : kAudioSliders) {
+            alignas(16) u8 pair[2 * TextSize] = {};
+            MakeTexts(pair, sp.name_id, sp.help_id);
+            Game<SliderFn>(SliderRow)(page, pair, game_settings + sp.offset, &default_vol);
+            DestroyTexts(pair);
+        }
     }
     const int cur_mode = std::clamp(BbSettings::Get().audio_mode.load(std::memory_order_relaxed), 0,
                                     BbSettings::AudioModeCount - 1);
@@ -4414,11 +4739,12 @@ void SyncAllControlsSliders(int new_sel) {
 }
 
 void SyncAllDisplaySliders(int new_sel) {
-    if (!ValidateActivePageRows(active_display_page, DisplaySlotCount, &values[FirstDisplaySlot],
+    const int slot_cnt = ActiveDisplaySlotCount();
+    if (!ValidateActivePageRows(active_display_page, slot_cnt, &values[FirstDisplaySlot],
                                 display_slot_rows)) {
         return;
     }
-    for (int slot = 0; slot < DisplaySlotCount; ++slot) {
+    for (int slot = 0; slot < slot_cnt; ++slot) {
         SyncDisplaySlotSliderWidget(display_slot_rows[slot], slot, slot == new_sel);
     }
 }
@@ -4435,49 +4761,74 @@ void SyncAllEffectsSliders(int new_sel) {
 
 void ResetDisplayPageToDefaults() {
     auto& s = BbSettings::Get();
-    disp_aspect = BbSettings::AspectAuto;
-    menu_outputs = BbSettings::Outputs(disp_aspect);
-    disp_output_idx =
-        MenuOutputIndex(disp_aspect, BbSettings::NearestOutput(disp_aspect, BbSettings::Monitor()));
-    s.output_res = BbSettings::PackSize(MenuOutput(disp_aspect, disp_output_idx));
-    s.output_res_auto = true;
-    disp_upscaler_choice = DispUpOff;
-    disp_upscale_preset = BbSettings::NativeAA;
-    disp_aa_mode = AaFxaa;
-    MarkDisplayHeavyDirty();
-    CommitDebouncedDisplaySettings(s, true);
-    s.output_res_auto = true;
-    s.window_mode = BbSettings::WindowModeBorderless;
-    s.window_mode_chosen = true;
-    s.fps_limit_auto = true;
-    const int mon_hz = BbSettings::MonitorRefreshHz();
-    const int target_fps = (mon_hz >= 30) ? mon_hz : 0;
-    s.fps_limit = target_fps;
-    BbFrameRate::SetLimit(target_fps);
-    s.background_fps_limit = 30;
-    BbFrameRate::SetBackgroundLimit(30);
-    SetSharpnessStep(4, false);
-    s.texture_quality = 0;
-    s.texture_quality_chosen = false;
-    s.shadow_quality = 2;
-    s.shadow_quality_chosen = false;
-    s.anisotropic = 16;
-    s.model_lod = -2;
-    values[ModelLod] = 0;
-    applied[ModelLod] = 0;
-    BbGuestHooks::ApplyGameEffects();
-    s.ui_upscale = true;
-    BbClothExp::SetMode(BbClothExp::ClothExpMode::XpbdEnhanced);
-    s.cloth_exp_mode = static_cast<int>(BbClothExp::ClothExpMode::XpbdEnhanced);
-    s.cloth_exp_chosen = true;
-    s.low_latency = BbSettings::LowLatencyOn;
-    s.frame_generation = BbSettings::FrameGenOff;
-    s.native_dof_mode = 0;
-    s.native_postfx_tuning_chosen = true;
-    if (s.vsync_mode.load() != BbSettings::VsyncFast) {
-        s.vsync_mode = BbSettings::VsyncFast;
-        s.vsync_mode_chosen = true;
-        s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
+    if (!active_display_is_graphics) {
+        // System -> Display defaults (screen/output settings only; keeps Graphics untouched).
+        disp_aspect = BbSettings::AspectAuto;
+        menu_outputs = BbSettings::Outputs(disp_aspect);
+        disp_output_idx =
+            MenuOutputIndex(disp_aspect, BbSettings::NearestOutput(disp_aspect, BbSettings::Monitor()));
+        s.output_res = BbSettings::PackSize(MenuOutput(disp_aspect, disp_output_idx));
+        s.output_res_auto = true;
+        MarkDisplayHeavyDirty();
+        CommitDebouncedDisplaySettings(s, true);
+        s.output_res_auto = true;
+        s.window_mode = BbSettings::WindowModeBorderless;
+        s.window_mode_chosen = true;
+        s.fps_limit_auto = true;
+        const int mon_hz = BbSettings::MonitorRefreshHz();
+        const int target_fps = (mon_hz >= 30) ? mon_hz : 0;
+        s.fps_limit = target_fps;
+        BbFrameRate::SetLimit(target_fps);
+        s.background_fps_limit = 30;
+        BbFrameRate::SetBackgroundLimit(30);
+        s.low_latency = BbSettings::LowLatencyOn;
+        Vulkan::LowLatency::SyncModeIfChanged();
+        bool need_swapchain = false;
+        if (s.vsync_mode.load() != BbSettings::VsyncFast) {
+            s.vsync_mode = BbSettings::VsyncFast;
+            s.vsync_mode_chosen = true;
+            need_swapchain = true;
+        }
+        if (s.hdr_output.load()) {
+            s.hdr_output = false;
+            need_swapchain = true;
+        }
+        s.hdr_paper_white.store(220.0f, std::memory_order_relaxed);
+        s.hdr_paper_white_chosen.store(false, std::memory_order_relaxed);
+        s.true_black_hdr = true;
+        SetNativeDisplayHud(true, false);
+        SetNativeSubtitles(true, false);
+        if (auto* opt = ActiveSystemOptions()) {
+            QueueNativeOptionsDiskSync(*opt);
+            RequestNativeSaveFlag();
+        }
+        s.show_fps = false;
+        s.show_additional_debug = false;
+        if (need_swapchain) {
+            s.swapchain_generation.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        // System -> Graphics defaults (rendering/quality settings only; keeps Display untouched).
+        disp_upscaler_choice = DispUpOff;
+        disp_upscale_preset = BbSettings::NativeAA;
+        disp_aa_mode = AaFxaa;
+        MarkDisplayHeavyDirty();
+        CommitDebouncedDisplaySettings(s, true);
+        SetSharpnessStep(4, false);
+        s.frame_generation = BbSettings::FrameGenOff;
+        s.texture_quality = 0;
+        s.texture_quality_chosen = false;
+        s.shadow_quality = 2;
+        s.shadow_quality_chosen = false;
+        s.anisotropic = 16;
+        s.model_lod = -2;
+        values[ModelLod] = 0;
+        applied[ModelLod] = 0;
+        BbGuestHooks::ApplyGameEffects();
+        s.ui_upscale = true;
+        BbClothExp::SetMode(BbClothExp::ClothExpMode::XpbdEnhanced);
+        s.cloth_exp_mode = static_cast<int>(BbClothExp::ClothExpMode::XpbdEnhanced);
+        s.cloth_exp_chosen = true;
     }
     BbSettings::Save();
     BbSysInfo::LogSettingsIfChanged();
@@ -4546,7 +4897,7 @@ OptionsPageResetDefaultsFn options_page_reset_defaults_original = nullptr;
 
 void PS4_SYSV_ABI OptionsPageResetDefaultsHook(u8* page) {
     if (page == active_display_page &&
-        ValidateActivePageRows(page, DisplaySlotCount, &values[FirstDisplaySlot], display_slot_rows)) {
+        ValidateActivePageRows(page, ActiveDisplaySlotCount(), &values[FirstDisplaySlot], display_slot_rows)) {
         ResetDisplayPageToDefaults();
         return;
     }
@@ -4601,13 +4952,15 @@ void PS4_SYSV_ABI OptionsPageNavigateHook(u8* page, u8* input, float frame_time)
     in_controls_page.store(false, std::memory_order_relaxed);
     BbPrompts::SetControlsGuideActive(false);
     if (page == active_display_page) {
-        if (!ValidateActivePageRows(page, DisplaySlotCount, &values[FirstDisplaySlot], display_slot_rows)) {
+        const int slot_cnt = ActiveDisplaySlotCount();
+        if (!ValidateActivePageRows(page, slot_cnt, &values[FirstDisplaySlot], display_slot_rows)) {
             active_display_page = nullptr;
             for (int i = 0; i < DisplaySlotCount; ++i) display_slot_rows[i] = nullptr;
         } else {
-            HandleScrollablePageNavigate(page, input, frame_time, DisplaySlotCount, MaxDisplayScroll,
+            HandleScrollablePageNavigate(page, input, frame_time, slot_cnt, ActiveDisplayMaxScroll(),
                                          display_scroll, display_wrapped_from_top, &values[FirstDisplaySlot],
-                                         display_slot_rows, TotalDisplayItems, &RefreshDisplayPage, &SyncAllDisplaySliders);
+                                         display_slot_rows, ActiveDisplayItemCount(), &RefreshDisplayPage,
+                                         &SyncAllDisplaySliders);
             return;
         }
     }
@@ -4651,7 +5004,7 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             ResetDisplayPageToDefaults();
             return 0;
         }
-        const int item_idx = std::clamp(display_scroll + slot, 0, TotalDisplayItems - 1);
+        const int item_idx = ResolveDisplayItem(slot);
         const u8 in = u8(a1);
         const bool is_focused = (slot == GetSelectedDisplayRow());
         if (item_idx == DispItemSharpness) {
@@ -4671,8 +5024,9 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return 0;
         }
-        if (item_idx == DispItemUiUpscale) {
-            // 2-choice toggle row (UI & Icons Upscale): uses <| Off / On |> ComboBox arrows.
+        if (item_idx == DispItemUiUpscale || item_idx == DispItemDisplayHud ||
+            item_idx == DispItemSubtitles) {
+            // 2-choice toggle rows: use inline <| Off / On |> ComboBox arrows (Left/Right or Confirm).
             SyncDisplaySlotSliderWidget(row, slot, is_focused);
             if (is_focused && in != 0) {
                 const int step = HorizontalMenuStep(in);
@@ -5000,17 +5354,27 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
     }
     if (category == TextName &&
         (id == ControlsItem || id == ScreenSoundItem || id == TitleNewGameItem) && text) {
-        if (id == ControlsItem) {
-            controls_item_text = text;
-        }
-        if (id == ScreenSoundItem) {
-            screen_sound_text = text;
-        }
         bool cyrillic = false;
         for (const char16_t* c = text; *c; ++c) {
             cyrillic = cyrillic || (*c >= 0x400 && *c < 0x500);
         }
         game_language = cyrillic ? GameLanguage::Russian : GameLanguage::English;
+        if (id == ControlsItem) {
+            controls_item_text = text;
+        }
+        if (id == ScreenSoundItem) {
+            const char16_t* audio_txt = (audio_page_name >= IdBase) ? TextOf(audio_page_name) : text;
+            screen_sound_text = audio_txt;
+            return audio_txt;
+        }
+    }
+    // Rename native "Environment" ("Экран/звук") page title & help strings to "Audio" ("Звук").
+    if (category == TextName && id == EnvironmentPageTitle && audio_page_name >= IdBase) {
+        return TextOf(audio_page_name);
+    }
+    if (category == TextHelp && (id == ScreenSoundItem || id == EnvironmentPageHelp) &&
+        audio_page_help >= IdBase) {
+        return TextOf(audio_page_help);
     }
     // Relabel native "Log In" (0x61f9a) on the Offline Title Menu to "Switch to Online" when a
     // co-op backend is active so it mirrors our "Switch to Offline" toggle cleanly.
@@ -5079,11 +5443,11 @@ void* PS4_SYSV_ABI AddHook(void* menu, void* pair, void* function, void* out) {
     if (controls_item && item_text == controls_item && pages.size() > 2) {
         AddItem(menu, pages[2].name, pages[2].help, factories[2]);
     }
-    // Place Display (pages[0]) and Effects (pages[1]) directly under Environment / Screen & Sound (110001).
+    // Place Display (pages[0]), Graphics (pages[3]), and Effects (pages[1]) directly under Environment (110001).
     if (screen_sound && item_text == screen_sound) {
-        for (std::size_t i = 0; i < pages.size() && i < 2; ++i) {
-            AddItem(menu, pages[i].name, pages[i].help, factories[i]);
-        }
+        if (pages.size() > 0) AddItem(menu, pages[0].name, pages[0].help, factories[0]);
+        if (pages.size() > 3) AddItem(menu, pages[3].name, pages[3].help, factories[3]);
+        if (pages.size() > 1) AddItem(menu, pages[1].name, pages[1].help, factories[1]);
         if (bbcoop_active()) {
             bbcoop_lobby lobby;
             if (!BbGameMenu::IsOfflineMode() && bbcoop_lobby_view(&lobby)) {

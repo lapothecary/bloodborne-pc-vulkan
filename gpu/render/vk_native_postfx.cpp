@@ -4208,6 +4208,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
 
     // Prepare final output target (direct ui_image on upscaled/FG frames, reduced SceneTargets
     // proxy when Upscaler is Off at a lower live output resolution, or native guest out_image).
+    // Tonemap overwrites 100% of out_id (or ui_image on its behalf), so clear any stale guest
+    // CMASK fast-clear state on out_id before downstream passes bind it.
+    texture_cache.TouchMeta(col_buf.CmaskAddress(), out_view_obj.info.range.base.layer, false);
     const bool use_ui_target = aa_res.executed && aa_res.use_ui_target && aa_res.ui_image &&
                                aa_res.ui_view;
     vk::ImageView final_out_view = *out_view_obj.image_view;

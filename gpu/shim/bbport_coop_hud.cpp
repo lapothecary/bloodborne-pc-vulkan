@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -318,6 +319,7 @@ std::optional<Piece> KeyIcon(std::string_view texture) {
 ImTextureData* textures[PieceCount] = {};
 
 ImFont* font = nullptr; // the game's menu font
+bool font_tried = false;
 bool tried = false;
 
 std::vector<std::uint8_t> ReadGameFile(const char* relative) {
@@ -332,6 +334,27 @@ std::vector<std::uint8_t> ReadGameFile(const char* relative) {
                    path[0] != '\0';
     }
     if (!resolved) {
+        static constexpr const char* kEnvDirs[] = {"BB_GAME_DIR", "BB_SHADER_GAME_DIR"};
+        std::error_code ec;
+        for (const char* ev : kEnvDirs) {
+            const char* val = std::getenv(ev);
+            if (!val || !*val) {
+                continue;
+            }
+            const std::filesystem::path cand =
+                std::filesystem::path{std::u8string_view(reinterpret_cast<const char8_t*>(val))} /
+                "dvdroot_ps4" / relative;
+            if (std::filesystem::is_regular_file(cand, ec)) {
+                const std::string s = cand.string();
+                if (s.size() < sizeof(path)) {
+                    std::memcpy(path, s.c_str(), s.size() + 1);
+                    resolved = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!resolved) {
         return bytes;
     }
     if (FILE* f = std::fopen(path, "rb")) {
@@ -342,6 +365,54 @@ std::vector<std::uint8_t> ReadGameFile(const char* relative) {
         std::fclose(f);
     }
     return bytes;
+}
+
+std::optional<std::vector<std::uint8_t>> DecodeGameFontTtf() {
+    static constexpr const char* kFontPaths[] = {
+        "menu/engus/font.gfx",
+        "menu/rusru/font.gfx",
+        "menu/enggb/font.gfx",
+        "menu/jpnjp/font.gfx",
+    };
+    for (const char* rel : kFontPaths) {
+        auto raw = ReadGameFile(rel);
+        if (raw.empty()) {
+            continue;
+        }
+        if (auto ttf = BbGameArt::TtfFromGfxFont(raw); ttf && !ttf->empty()) {
+            return ttf;
+        }
+    }
+    return std::nullopt;
+}
+
+void RegisterGameFontTtf(const std::vector<std::uint8_t>& ttf_bytes) {
+    if (font != nullptr || ttf_bytes.empty()) {
+        return;
+    }
+    void* data = IM_ALLOC(ttf_bytes.size());
+    std::memcpy(data, ttf_bytes.data(), ttf_bytes.size());
+    ImFontConfig config;
+    config.FontDataOwnedByAtlas = true;
+    font = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data, int(ttf_bytes.size()), 21.0f, &config);
+    // Any symbol absent from the game's font falls back seamlessly to DejaVuSans.
+    ImFontConfig merge;
+    merge.MergeMode = true;
+    merge.FontDataOwnedByAtlas = false;
+    if (fallback_ttf_data && fallback_ttf_bytes > 0) {
+        ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(fallback_ttf_data),
+                                                   fallback_ttf_bytes, 21.0f, &merge);
+    }
+}
+
+void EnsureFontOnly() {
+    if (font != nullptr || font_tried) {
+        return;
+    }
+    font_tried = true;
+    if (auto ttf = DecodeGameFontTtf()) {
+        RegisterGameFontTtf(*ttf);
+    }
 }
 
 bool HasMountedGameFile(const char* relative) {
@@ -390,7 +461,9 @@ DecodedAssets DecodeAssets() {
     if (const auto it = files.find("menu/common.tpf.dcx"); it != files.end() && it->second) {
         out.grimoire = BbGrimoireArt::DecodeFromCommonTpf(*it->second);
     }
-    out.font_ttf = BbGameArt::TtfFromGfxFont(ReadGameFile("menu/engus/font.gfx"));
+    if (font == nullptr) {
+        out.font_ttf = DecodeGameFontTtf();
+    }
     out.coop_atlas = CoopArt::Decode();
     return out;
 }
@@ -415,20 +488,8 @@ void CommitDecoded(DecodedAssets&& assets) {
         BbGrimoireArt::CommitDecoded(std::move(*assets.grimoire));
     }
     if (assets.font_ttf && !assets.font_ttf->empty()) {
-        void* data = IM_ALLOC(assets.font_ttf->size());
-        std::memcpy(data, assets.font_ttf->data(), assets.font_ttf->size());
-        ImFontConfig config;
-        config.FontDataOwnedByAtlas = true;
-        font = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data, int(assets.font_ttf->size()),
-                                                          21.0f, &config);
-        // What the game's font lacks (the Russian menu's letters, ×) comes from the serif.
-        ImFontConfig merge;
-        merge.MergeMode = true;
-        merge.FontDataOwnedByAtlas = false;
-        if (fallback_ttf_data && fallback_ttf_bytes > 0) {
-            ImGui::GetIO().Fonts->AddFontFromMemoryTTF(
-                const_cast<unsigned char*>(fallback_ttf_data), fallback_ttf_bytes, 21.0f, &merge);
-        }
+        font_tried = true;
+        RegisterGameFontTtf(*assets.font_ttf);
     }
     std::printf("Overlay: the menus use %d of %d pieces of the game's menu art%s\n", loaded,
                 int(PieceCount), font ? " and its menu font" : " (the game's font did not load)");
@@ -3440,21 +3501,13 @@ void LoadGauge() {
     }
     gauge_tried = true;
     LoadIcons();
-    char path[1024];
-    if (!bbcoop_game_file("dvdroot_ps4/menu/common.tpf.dcx", path, sizeof(path))) {
+    std::vector<std::uint8_t> file = MenuArt::ReadGameFile("menu/common.tpf.dcx");
+    if (file.empty()) {
         return;
-    }
-    std::vector<std::uint8_t> file;
-    if (FILE* f = std::fopen(path, "rb")) {
-        std::uint8_t chunk[65536];
-        for (size_t n; (n = std::fread(chunk, 1, sizeof(chunk), f)) > 0;) {
-            file.insert(file.end(), chunk, chunk + n);
-        }
-        std::fclose(f);
     }
     const auto art = BbGameArt::LoadGaugeArt(file);
     if (!art) {
-        std::printf("Overlay: the game's HP bar art was not found in %s; drawing its own\n", path);
+        std::printf("Overlay: the game's HP bar art was not found in common.tpf.dcx; drawing its own\n");
         return;
     }
     gauge = IM_NEW(ImTextureData)();
@@ -3465,18 +3518,23 @@ void LoadGauge() {
                 art->height);
 }
 
+/// A part of the gauge art drawn into [p0, p1] with explicit tint (supports SDR & HDR10 PQ).
+void GaugePartTinted(ImDrawList* draw, ImVec2 p0, ImVec2 p1, float sx0, float sy0, float sx1,
+                     float sy1, ImU32 tint) {
+    const float w = float(gauge->Width), h = float(gauge->Height);
+    draw->AddImage(gauge->GetTexRef(), p0, p1, ImVec2(sx0 / w, sy0 / h), ImVec2(sx1 / w, sy1 / h),
+                   tint);
+}
+
 /// A part of the gauge art drawn into [p0, p1].
 void GaugePart(ImDrawList* draw, ImVec2 p0, ImVec2 p1, float sx0, float sy0, float sx1, float sy1,
                float alpha) {
-    const float w = float(gauge->Width), h = float(gauge->Height);
-    draw->AddImage(gauge->GetTexRef(), p0, p1, ImVec2(sx0 / w, sy0 / h), ImVec2(sx1 / w, sy1 / h),
-                   ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha)));
+    GaugePartTinted(draw, p0, p1, sx0, sy0, sx1, sy1,
+                    ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha)));
 }
 
-/// The game's HP bar at `b0`, `width` wide, `fill` of it red: its framed track (end caps kept,
-/// the middle stretched) and the red fill cut where the HP ends, as the game's own bar shrinks.
-/// False when the game's art is not loaded.
-bool GameHpBar(ImDrawList* draw, ImVec2 b0, float width, float height, float fill, float alpha) {
+bool GameHpBarTinted(ImDrawList* draw, ImVec2 b0, float width, float height, float fill,
+                     ImU32 frame_tint, ImU32 fill_tint) {
     if (gauge == nullptr) {
         return false;
     }
@@ -3486,13 +3544,14 @@ bool GameHpBar(ImDrawList* draw, ImVec2 b0, float width, float height, float fil
     const float s = height / float(GaugeFrame.y1 - GaugeFrame.y0), cap = GaugeFrameCap * s;
     const float x1 = b0.x + width, y1 = b0.y + height;
     const float fy0 = float(GaugeFrame.y0), fy1 = float(GaugeFrame.y1);
-    GaugePart(draw, b0, ImVec2(b0.x + cap, y1), float(GaugeFrame.x0), fy0,
-              float(GaugeFrame.x0 + GaugeFrameCap), fy1, alpha);
-    GaugePart(draw, ImVec2(b0.x + cap, b0.y), ImVec2(x1 - cap, y1),
-              float(GaugeFrame.x0 + GaugeFrameCap), fy0, float(GaugeFrame.x1 - GaugeFrameCap),
-              fy1, alpha);
-    GaugePart(draw, ImVec2(x1 - cap, b0.y), ImVec2(x1, y1), float(GaugeFrame.x1 - GaugeFrameCap),
-              fy0, float(GaugeFrame.x1), fy1, alpha);
+    GaugePartTinted(draw, b0, ImVec2(b0.x + cap, y1), float(GaugeFrame.x0), fy0,
+                    float(GaugeFrame.x0 + GaugeFrameCap), fy1, frame_tint);
+    GaugePartTinted(draw, ImVec2(b0.x + cap, b0.y), ImVec2(x1 - cap, y1),
+                    float(GaugeFrame.x0 + GaugeFrameCap), fy0, float(GaugeFrame.x1 - GaugeFrameCap),
+                    fy1, frame_tint);
+    GaugePartTinted(draw, ImVec2(x1 - cap, b0.y), ImVec2(x1, y1),
+                    float(GaugeFrame.x1 - GaugeFrameCap), fy0, float(GaugeFrame.x1), fy1,
+                    frame_tint);
     // The fill sits inside the track as in the game's HUD: 6 px in from its left end, 4 from its
     // right, centred top to bottom.
     const float fill_h = float(GaugeFill.y1 - GaugeFill.y0) * s;
@@ -3500,12 +3559,20 @@ bool GameHpBar(ImDrawList* draw, ImVec2 b0, float width, float height, float fil
     const float top = b0.y + (height - fill_h) * 0.5f;
     if (fill > 0.0f) {
         const float cut = std::clamp(fill, 0.0f, 1.0f);
-        GaugePart(draw, ImVec2(left, top), ImVec2(left + (right - left) * cut, top + fill_h),
-                  float(GaugeFill.x0), float(GaugeFill.y0),
-                  float(GaugeFill.x0) + float(GaugeFill.x1 - GaugeFill.x0) * cut,
-                  float(GaugeFill.y1), alpha);
+        GaugePartTinted(draw, ImVec2(left, top), ImVec2(left + (right - left) * cut, top + fill_h),
+                        float(GaugeFill.x0), float(GaugeFill.y0),
+                        float(GaugeFill.x0) + float(GaugeFill.x1 - GaugeFill.x0) * cut,
+                        float(GaugeFill.y1), fill_tint);
     }
     return true;
+}
+
+/// The game's HP bar at `b0`, `width` wide, `fill` of it red: its framed track (end caps kept,
+/// the middle stretched) and the red fill cut where the HP ends, as the game's own bar shrinks.
+/// False when the game's art is not loaded.
+bool GameHpBar(ImDrawList* draw, ImVec2 b0, float width, float height, float fill, float alpha) {
+    const ImU32 tint = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha));
+    return GameHpBarTinted(draw, b0, width, height, fill, tint, tint);
 }
 
 ImU32 Rgba(float r, float g, float b, float a) {
@@ -6642,7 +6709,7 @@ bool LoadingCover() {
 }
 
 bool HandleKeyDown(SDL_Keycode key, bool repeat, bool overlay_takes_events, bool prompt_active,
-                   bool (*close_insert_menu)()) {
+                   bool match_coop_menu, bool match_free_cam, bool (*close_insert_menu)()) {
     if (!initialized || !bbcoop_active() || repeat || prompt_active) {
         return false;
     }
@@ -6654,11 +6721,11 @@ bool HandleKeyDown(SDL_Keycode key, bool repeat, bool overlay_takes_events, bool
             return false;
         }
     }
-    if (!overlay_takes_events && key == SDLK_F7 && s.free_camera.load(std::memory_order_relaxed)) {
+    if (!overlay_takes_events && match_free_cam && s.free_camera.load(std::memory_order_relaxed)) {
         bbcoop_free_camera_toggle();
         return true;
     }
-    if (key == SDLK_F2) {
+    if (match_coop_menu) {
         if (BbGameMenu::IsOfflineMode() || BbGameMenu::IsTitleCharCreateActive()) {
             return false;
         }
@@ -6706,6 +6773,40 @@ void EnsureGrimoireArt() {
         return;
     }
     MenuArt::Load();
+}
+
+void EnsureBootArt() {
+    if (!initialized) {
+        return;
+    }
+    MenuArt::EnsureFontOnly();
+    Party::LoadGauge();
+}
+
+bool DrawGameGaugeBar(ImDrawList* draw, ImVec2 b0, float width, float height, float fill,
+                      ImU32 frame_tint, ImU32 fill_tint) {
+    if (!initialized) {
+        return false;
+    }
+    return Party::GameHpBarTinted(draw, b0, width, height, fill, frame_tint, fill_tint);
+}
+
+bool DrawKeyGuideIcon(ImDrawList* draw, std::string_view kg_name, ImVec2 p0, float size,
+                      ImU32 tint) {
+    if (!initialized) {
+        return false;
+    }
+    const auto piece = MenuArt::KeyIcon(kg_name);
+    if (!piece) {
+        return false;
+    }
+    ImTextureData* tex = MenuArt::textures[*piece];
+    if (!tex) {
+        return false;
+    }
+    draw->AddImage(tex->GetTexRef(), p0, ImVec2(p0.x + size, p0.y + size), ImVec2(0, 0),
+                   ImVec2(1, 1), tint);
+    return true;
 }
 
 void KickAsyncPreload() {

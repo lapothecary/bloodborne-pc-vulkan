@@ -18,6 +18,14 @@
 #include <thread>
 #include <unordered_set>
 #include <unistd.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sched.h>
+#endif
 
 #include "bb_golden_engine.h"
 #include "bbport_portrait_remaster.h"
@@ -645,6 +653,16 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     const bool sync_prewarm =
         (sync_prewarm_env && sync_prewarm_env[0] == '1') ||
         (export_env && export_env[0] == '1');
+    const bool run_boot_bake =
+        auto_bake && !sync_prewarm && ShouldRunBootBake(boot_bake_game_dir);
+    if (run_boot_bake) {
+        boot_bake_pending.store(true, std::memory_order_release);
+        BbStats::boot_bake_phase.store(0u, std::memory_order_relaxed);
+        BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+        BbStats::boot_bake_total.store(0u, std::memory_order_relaxed);
+        BbStats::boot_bake_pct.store(0u, std::memory_order_relaxed);
+        BbStats::boot_bake_active.store(true, std::memory_order_release);
+    }
     if (sync_prewarm) {
         WarmUp();
         prewarm_phase.store(8u, std::memory_order_release);
@@ -655,16 +673,59 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     } else {
         // Overlap V4.2 disk/driver PSO prewarm (~0.4-0.8 s) with `eboot.bin` CPU/IO boot (~1.31 s):
         // finishes before the first Vulkan draw call while cutting boot-to-menu time!
-        prewarm_thread = std::thread([this, auto_bake]() {
+        // When `run_boot_bake` is true (cold/outdated cache or new shipped recipes), `Presenter`
+        // holds on the Bloodborne boot logo with a live progress bar while this thread runs both
+        // `WarmUp()` and the full multi-threaded `BakeAllGameShadersImpl()` before releasing into
+        // the title menu.
+        prewarm_thread = std::thread([this, auto_bake, run_boot_bake]() {
             Common::SetCurrentThreadName("bb:PsoPrewarm");
             prewarm_tid.store(u32(gettid()), std::memory_order_release);
-            WarmUp();
-            if (auto_bake && !prewarm_cancel.load(std::memory_order_acquire)) {
-                prewarm_phase.store(7u, std::memory_order_release);
-                prewarm_done_items.store(0u, std::memory_order_relaxed);
-                prewarm_total_items.store(0u, std::memory_order_relaxed);
-                StartBackgroundAutoBake();
+            // Unlock full multi-core affinity (inheriting MOMainThread's 1-2 core pin would
+            // starve WarmUp/boot-bake across all 24 worker threads).
+#ifdef _WIN32
+            {
+                DWORD_PTR proc_mask = 0, sys_mask = 0;
+                if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) &&
+                    proc_mask != 0) {
+                    SetThreadAffinityMask(GetCurrentThread(), proc_mask);
+                }
             }
+#else
+            {
+                cpu_set_t all_cpus;
+                CPU_ZERO(&all_cpus);
+                for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+                    CPU_SET(cpu, &all_cpus);
+                }
+                ::sched_setaffinity(0, sizeof(all_cpus), &all_cpus);
+            }
+#endif
+            if (run_boot_bake) {
+                bool child_baked = false;
+#ifndef _WIN32
+                if (!prewarm_cancel.load(std::memory_order_acquire)) {
+                    child_baked = RunLinuxChildBootBake(boot_bake_game_dir);
+                }
+#endif
+                WarmUp();
+                if (!child_baked && !prewarm_cancel.load(std::memory_order_acquire)) {
+                    prewarm_phase.store(7u, std::memory_order_release);
+                    BakeAllGameShadersImpl(boot_bake_game_dir, /*close_store=*/false,
+                                           /*report_boot_ui=*/true);
+                } else {
+                    BbStats::boot_bake_pct.store(100u, std::memory_order_release);
+                }
+            } else {
+                WarmUp();
+                if (auto_bake && !prewarm_cancel.load(std::memory_order_acquire)) {
+                    prewarm_phase.store(7u, std::memory_order_release);
+                    prewarm_done_items.store(0u, std::memory_order_relaxed);
+                    prewarm_total_items.store(0u, std::memory_order_relaxed);
+                    StartBackgroundAutoBake();
+                }
+            }
+            BbStats::boot_bake_active.store(false, std::memory_order_release);
+            boot_bake_pending.store(false, std::memory_order_release);
             prewarm_tid.store(0u, std::memory_order_release);
             prewarm_phase.store(8u, std::memory_order_release);
             prewarm_done.store(true, std::memory_order_release);

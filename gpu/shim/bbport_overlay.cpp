@@ -100,6 +100,7 @@ extern "C" const unsigned char bb_font_ttf[];
 extern "C" const unsigned char bb_font_ttf_end[];
 
 extern "C" void runtime_restart(void); // bb-probe (probe.c)
+extern "C" int runtime_pad_prompt_device(void);
 
 namespace BbOverlay {
 
@@ -135,6 +136,8 @@ float base_scale = 1.0f;
 // is open. In fullscreen the window title that showed it is not visible (issues #17, #19).
 std::mutex prompt_mutex;
 std::atomic<bool> prompt_active{false};
+std::atomic<bool> prompt_sync_mouse{false};
+int prompt_hovered_btn = -1;
 std::atomic<bool> chalice_tab_select_once{false};
 /// A module's line over the game (bbgpu_overlay_banner: BBSC's "joining the host" during its
 /// loads, where the game itself shows a black screen).
@@ -2772,6 +2775,7 @@ void DrawSettingsTabBody(bool& keep_open) {
             ImGui::BeginDisabled(!supported);
             if (ImGui::Selectable(upscalers[i], i == upscaler)) {
                 Store(s.upscaler, i, true);
+                BbGuestHooks::ApplyGameEffects();
             }
             ImGui::EndDisabled();
             if (!supported) {
@@ -4354,6 +4358,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                     &npfx)) {
                 s.native_postfx_tuning_chosen = true;
                 Store(s.native_postfx, npfx, true);
+                BbGuestHooks::ApplyGameEffects();
             }
         }
         Hint(BbSettings::MenuText(
@@ -8367,6 +8372,81 @@ void FpsCounter() {
     ImGui::End();
 }
 
+// Converts an SDR sRGB color + alpha to the active swapchain color space (sRGB or HDR10 PQ).
+ImU32 SwapchainCol32(u8 r, u8 g, u8 b, float alpha) {
+    const float af = std::clamp(alpha, 0.0f, 1.0f);
+    const auto& cfg = BbSettings::Get();
+    if (!cfg.hdr_swapchain_active.load(std::memory_order_relaxed)) {
+        return IM_COL32(r, g, b, static_cast<int>(af * 255.0f + 0.5f));
+    }
+    const float pw = std::clamp(cfg.hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+    auto srgb_to_lin = [](float x) -> float {
+        x = std::clamp(x, 0.0f, 1.0f);
+        return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
+    };
+    auto nits_to_pq = [](float nits) -> float {
+        const float y = std::clamp(nits / 10000.0f, 0.0f, 1.0f);
+        constexpr float m1 = 0.1593017578125f;
+        constexpr float m2 = 78.84375f;
+        constexpr float c1 = 0.8359375f;
+        constexpr float c2 = 18.8515625f;
+        constexpr float c3 = 18.6875f;
+        const float ym1 = std::pow(y, m1);
+        return std::pow((c1 + c2 * ym1) / (1.0f + c3 * ym1), m2);
+    };
+    const float lr = srgb_to_lin(float(r) / 255.0f);
+    const float lg = srgb_to_lin(float(g) / 255.0f);
+    const float lb = srgb_to_lin(float(b) / 255.0f);
+    const float r2020 = std::max(0.0f, 0.6274039f * lr + 0.3292830f * lg + 0.0433131f * lb);
+    const float g2020 = std::max(0.0f, 0.0690973f * lr + 0.9195404f * lg + 0.0113623f * lb);
+    const float b2020 = std::max(0.0f, 0.0163914f * lr + 0.0880133f * lg + 0.8955953f * lb);
+    return IM_COL32(static_cast<int>(std::clamp(nits_to_pq(r2020 * pw), 0.0f, 1.0f) * 255.0f + 0.5f),
+                    static_cast<int>(std::clamp(nits_to_pq(g2020 * pw), 0.0f, 1.0f) * 255.0f + 0.5f),
+                    static_cast<int>(std::clamp(nits_to_pq(b2020 * pw), 0.0f, 1.0f) * 255.0f + 0.5f),
+                    static_cast<int>(af * 255.0f + 0.5f));
+}
+
+void DrawSerifShadowText(ImDrawList* draw, ImFont* font, float px, ImVec2 pos, ImU32 col,
+                         const char* text, float shadow_alpha = 0.85f, float shadow_off = 1.8f) {
+    draw->AddText(font, px, ImVec2(pos.x + shadow_off, pos.y + shadow_off),
+                  SwapchainCol32(0, 0, 0, shadow_alpha), text);
+    draw->AddText(font, px, pos, col, text);
+}
+
+std::size_t CountUtf8Codepoints(const std::string& s) {
+    std::size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0u) != 0x80u) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+enum class PromptInputDevice { Kbm, PlayStation, Xbox };
+
+PromptInputDevice ActivePromptInputDevice() {
+    const int ctype = BbSettings::Get().control_type.load(std::memory_order_relaxed);
+    if (ctype == BbSettings::ControlKeyboardMouse) {
+        return PromptInputDevice::Kbm;
+    }
+    if (ctype == BbSettings::ControlGamepadPS) {
+        return PromptInputDevice::PlayStation;
+    }
+    if (ctype == BbSettings::ControlGamepadXbox) {
+        return PromptInputDevice::Xbox;
+    }
+    // ControlAuto: 0 = PlayStation, 1 = Xbox, 2/-1 = Keyboard & Mouse.
+    const int dev = runtime_pad_prompt_device();
+    if (dev == 0) {
+        return PromptInputDevice::PlayStation;
+    }
+    if (dev == 1) {
+        return PromptInputDevice::Xbox;
+    }
+    return PromptInputDevice::Kbm;
+}
+
 void TextPrompt() {
     std::string title, text;
     {
@@ -8378,33 +8458,316 @@ void TextPrompt() {
         title.find("Glyph") != std::string::npos || title.find("glyph") != std::string::npos ||
         title.find("\xD0\xB3\xD0\xBB\xD0\xB8\xD1\x84") != std::string::npos ||
         title.find("\xD0\x93\xD0\xBB\xD0\xB8\xD1\x84") != std::string::npos;
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
-                                   viewport->WorkPos.y + viewport->WorkSize.y * 0.5f),
-                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.95f);
-    ImGui::Begin("##textprompt", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-                     ImGuiWindowFlags_NoFocusOnAppearing);
-    // Always stay strictly above fullscreen co-op / team lobby windows.
-    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
-    ImGui::TextUnformatted(title.c_str());
-    ImGui::Separator();
-    ImGui::SetWindowFontScale(1.35f);
-    ImGui::TextColored(ImVec4(0.96f, 0.84f, 0.52f, 1.0f), "%s_", text.c_str());
-    ImGui::SetWindowFontScale(1.0f);
-    ImGui::Separator();
-    if (is_glyph_prompt) {
-        ImGui::TextUnformatted(BbSettings::MenuText(
-            "Type or Ctrl+V  |  Enter = OK  |  Esc / RMB = Cancel  |  Insert = Glyph Catalog  (Pad: A / B / L3+R3)",
-            "Ввод или Ctrl+V  |  Enter = OK  |  Esc / ПКМ = Отмена  |  Insert = Каталог глифов  (Геймпад: Крест / Круг / L3+R3)"));
-    } else {
-        ImGui::TextUnformatted(BbSettings::MenuText(
-            "Type or Ctrl+V  |  Enter = OK  |  Esc / RMB = Cancel  (Pad: Cross = OK / Circle = Cancel)",
-            "Ввод или Ctrl+V  |  Enter = OK  |  Esc / ПКМ = Отмена  (Геймпад: Крест = OK / Круг = Отмена)"));
+
+    auto* draw = ImGui::GetForegroundDrawList();
+    const ImGuiIO& io = ImGui::GetIO();
+
+    const float W = io.DisplaySize.x;
+    const float H = io.DisplaySize.y;
+    const float s = std::clamp(std::min(W / 1920.0f, H / 1080.0f), 0.65f, 2.5f);
+    ImFont* font = BbCoopHud::GrimoireFont();
+    if (!font) {
+        font = ImGui::GetFont();
     }
-    ImGui::End();
+    BbGrimoireArt::SetMasterAlpha(1.0f);
+    const bool has_art = BbGrimoireArt::IsReady();
+    const PromptInputDevice device = ActivePromptInputDevice();
+
+    // Soft full-screen FromSoft modal dim behind the dialog.
+    draw->AddRectFilled({0.0f, 0.0f}, {W, H}, SwapchainCol32(6, 5, 5, 0.62f));
+
+    // Compact FromSoft confirmation-modal proportions (proportional to ChrMake/menu text).
+    const float mw = std::min(W - 36.0f * s, (is_glyph_prompt ? 572.0f : 520.0f) * s);
+    const float mh = 236.0f * s;
+    const float cx = W * 0.5f;
+    const float cy = H * 0.5f;
+    const float x0 = std::floor(cx - mw * 0.5f);
+    const float y0 = std::floor(cy - mh * 0.5f);
+    const float x1 = x0 + mw;
+    const float y1 = y0 + mh;
+
+    // Soft outer drop shadow.
+    draw->AddRectFilled({x0 - 8.0f * s, y0 - 4.0f * s}, {x1 + 8.0f * s, y1 + 10.0f * s},
+                        SwapchainCol32(0, 0, 0, 0.52f), 8.0f * s);
+
+    // Dark weathered parchment backdrop + GothicCard 9-slice carved Victorian frame.
+    if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::ParchDark)) {
+        BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::ParchDark,
+                                 {x0 + 6.0f * s, y0 + 6.0f * s}, {x1 - 6.0f * s, y1 - 6.0f * s},
+                                 0.95f, SwapchainCol32(48, 42, 36, 1.0f));
+    }
+    draw->AddRectFilled({x0 + 7.0f * s, y0 + 7.0f * s}, {x1 - 7.0f * s, y1 - 7.0f * s},
+                        SwapchainCol32(10, 9, 8, has_art ? 0.58f : 0.94f));
+    if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::GothicCard)) {
+        BbGrimoireArt::DrawNineSlice(draw, BbGrimoireArt::Piece::GothicCard, {x0, y0}, {x1, y1},
+                                     34.0f, 26.0f * s, 0.94f, SwapchainCol32(238, 226, 202, 1.0f));
+    } else {
+        draw->AddRect({x0, y0}, {x1, y1}, SwapchainCol32(176, 152, 104, 0.85f), 4.0f * s, 0,
+                      1.2f * s);
+    }
+
+    // Top ornate divider + dialog title (with Chalice emblem for glyph prompts).
+    if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::DividerOrn)) {
+        BbGrimoireArt::DrawOrnateDivider(draw, x0 + 28.0f * s, x1 - 28.0f * s, y0 + 25.0f * s,
+                                         s * 0.82f, false, 0.80f);
+    }
+    const float title_px = 21.0f * s;
+    const std::string display_title =
+        title.empty() ? std::string(BbSettings::MenuText("Enter text", "Введите текст")) : title;
+    const ImVec2 title_sz = font->CalcTextSizeA(title_px, FLT_MAX, 0.0f, display_title.c_str());
+    float title_cx = cx;
+    if (is_glyph_prompt && has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::IconChalice)) {
+        const float ic = 30.0f * s;
+        BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::IconChalice,
+                                 {x0 + 30.0f * s, y0 + 38.0f * s},
+                                 {x0 + 30.0f * s + ic, y0 + 38.0f * s + ic}, 0.95f,
+                                 SwapchainCol32(242, 232, 210, 1.0f));
+        title_cx += 10.0f * s;
+    }
+    DrawSerifShadowText(draw, font, title_px,
+                        {std::floor(title_cx - title_sz.x * 0.5f),
+                         std::floor(y0 + 53.0f * s - title_sz.y * 0.5f)},
+                        SwapchainCol32(242, 232, 210, 0.98f), display_title.c_str(), 0.86f,
+                        1.5f * s);
+
+    // Input field using Bloodborne's canonical PS4 selection bar (soft 2px glowing gold bloom).
+    const float ix0 = x0 + 30.0f * s;
+    const float ix1 = x1 - 30.0f * s;
+    const float iy0 = y0 + 82.0f * s;
+    const float iy1 = y0 + 128.0f * s;
+    if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::RowSelectedFeathered)) {
+        BbGrimoireArt::DrawRowSelectedAligned(draw, {ix0, iy0}, {ix1, iy1}, s * 0.85f, true, false,
+                                              0.98f);
+    } else {
+        draw->AddRectFilled({ix0, iy0}, {ix1, iy1}, SwapchainCol32(22, 24, 30, 0.95f), 3.0f * s);
+        draw->AddRect({ix0, iy0}, {ix1, iy1}, SwapchainCol32(218, 192, 134, 0.95f), 3.0f * s, 0,
+                      1.8f * s);
+    }
+
+    // Typed text (clipped cleanly inside the field) + smooth blinking gold caret + char counter.
+    const float inp_px = 22.0f * s;
+    const float cnt_px = 13.5f * s;
+    const std::size_t cp_count = CountUtf8Codepoints(text);
+    char cnt_buf[32];
+    if (is_glyph_prompt) {
+        std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu / 8", cp_count);
+    } else {
+        std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu / 16", cp_count);
+    }
+    const ImVec2 cnt_sz = font->CalcTextSizeA(cnt_px, FLT_MAX, 0.0f, cnt_buf);
+    const float text_x = ix0 + 16.0f * s;
+    const float text_max_x = ix1 - cnt_sz.x - 24.0f * s;
+    const ImVec2 val_sz = font->CalcTextSizeA(inp_px, FLT_MAX, 0.0f, text.c_str());
+    const float text_y = std::floor((iy0 + iy1 - std::max(val_sz.y, inp_px)) * 0.5f);
+    const float scroll_x = std::max(0.0f, val_sz.x - std::max(32.0f * s, text_max_x - text_x));
+
+    draw->PushClipRect({text_x - 2.0f * s, iy0 + 3.0f * s}, {text_max_x + 4.0f * s, iy1 - 3.0f * s},
+                       true);
+    DrawSerifShadowText(draw, font, inp_px, {std::floor(text_x - scroll_x), text_y},
+                        SwapchainCol32(248, 236, 206, 1.0f), text.c_str(), 0.88f, 1.5f * s);
+    const double blink_t = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    const float caret_a = 0.35f + 0.65f * float(0.5 + 0.5 * std::cos(blink_t * 6.2));
+    const float caret_x = std::floor(text_x - scroll_x + val_sz.x + 2.5f * s);
+    draw->AddRectFilled({caret_x, iy0 + 11.0f * s},
+                        {caret_x + std::max(1.8f, 2.0f * s), iy1 - 11.0f * s},
+                        SwapchainCol32(240, 208, 134, caret_a));
+    draw->PopClipRect();
+
+    DrawSerifShadowText(draw, font, cnt_px,
+                        {std::floor(ix1 - 14.0f * s - cnt_sz.x),
+                         std::floor((iy0 + iy1 - cnt_sz.y) * 0.5f)},
+                        SwapchainCol32(178, 166, 144, 0.82f), cnt_buf, 0.75f, 1.2f * s);
+
+    // Subtle device-aware hint line underneath the input bar.
+    const char* hint = nullptr;
+    if (is_glyph_prompt) {
+        hint = BbSettings::MenuText("8-character glyph or Ctrl+V to paste",
+                                    "8-символьный глиф или Ctrl+V для вставки");
+    } else if (device == PromptInputDevice::Kbm) {
+        hint = BbSettings::MenuText("Type or Ctrl+V to paste", "Ввод с клавиатуры или Ctrl+V");
+    } else {
+        hint = BbSettings::MenuText("Type on keyboard or Ctrl+V to paste",
+                                    "Ввод с клавиатуры или Ctrl+V");
+    }
+    const float hint_px = 13.5f * s;
+    const ImVec2 hint_sz = font->CalcTextSizeA(hint_px, FLT_MAX, 0.0f, hint);
+    DrawSerifShadowText(draw, font, hint_px,
+                        {std::floor(cx - hint_sz.x * 0.5f), std::floor(iy1 + 10.0f * s)},
+                        SwapchainCol32(170, 160, 142, 0.80f), hint, 0.72f, 1.2f * s);
+
+    // Bottom curled title rule + clickable native Bloodborne action buttons.
+    const float rule_y = y1 - 68.0f * s;
+    if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::TitleRuleCurl)) {
+        BbGrimoireArt::DrawTitleUnderline(draw, x0 + 30.0f * s, x1 - 30.0f * s, rule_y, s * 0.85f,
+                                          0.84f);
+    } else {
+        draw->AddLine({x0 + 30.0f * s, rule_y}, {x1 - 30.0f * s, rule_y},
+                      SwapchainCol32(172, 152, 112, 0.55f), 1.0f);
+    }
+
+    struct PromptBtn {
+        const char* kg_tex;   // PlayStation texture name in common.tpf.dcx
+        const char* xbox_lbl; // Xbox badge glyph
+        const char* kbm_key;  // Keyboard micro-keycap badge
+        const char* label;
+        int action; // 0 = confirm, 1 = cancel, 2 = catalog
+    };
+    const PromptBtn glyph_btns[3] = {
+        {"KG_Cancel", "A", "Enter", BbSettings::MenuText("Confirm", "Принять"), 0},
+        {"KG_OK", "B", "Esc", BbSettings::MenuText("Cancel", "Отмена"), 1},
+        {"KG_L3", "LS", "Ins", BbSettings::MenuText("Catalog", "Каталог"), 2},
+    };
+    const PromptBtn name_btns[2] = {
+        {"KG_Cancel", "A", "Enter", BbSettings::MenuText("Confirm", "Подтвердить"), 0},
+        {"KG_OK", "B", "Esc", BbSettings::MenuText("Cancel", "Отмена"), 1},
+    };
+    const PromptBtn* btns = is_glyph_prompt ? glyph_btns : name_btns;
+    const int btn_cnt = is_glyph_prompt ? 3 : 2;
+    const float bw = (is_glyph_prompt ? 166.0f : 204.0f) * s;
+    const float bh = 36.0f * s;
+    const float gap = (is_glyph_prompt ? 12.0f : 16.0f) * s;
+    const float btn_y0 = y1 - 54.0f * s;
+    const float btn_y1 = btn_y0 + bh;
+    const float btn_px = 16.5f * s;
+    const float bx_start = std::floor(cx - (float(btn_cnt) * bw + float(btn_cnt - 1) * gap) * 0.5f);
+    const ImU32 white_tint = SwapchainCol32(255, 255, 255, 0.96f);
+
+    // Hit-test live mouse hover across buttons so clicking and hover-highlight work naturally.
+    const ImVec2 mpos = io.MousePos;
+    const bool mouse_valid = (mpos.x > -1000.0f && mpos.y > -1000.0f);
+    int cur_hover = -1;
+    if (mouse_valid && mpos.y >= btn_y0 && mpos.y <= btn_y1) {
+        for (int i = 0; i < btn_cnt; ++i) {
+            const float bx = bx_start + float(i) * (bw + gap);
+            if (mpos.x >= bx && mpos.x <= bx + bw) {
+                cur_hover = i;
+                break;
+            }
+        }
+    }
+    if (cur_hover != prompt_hovered_btn) {
+        if (cur_hover >= 0) {
+            PlayOverlaySfx(BbUiSfx::Sound::Hover);
+        }
+        prompt_hovered_btn = cur_hover;
+    }
+
+    int triggered_action = -1;
+    const bool lmb_clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const bool lmb_held = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    const int highlighted = cur_hover >= 0 ? cur_hover : 0;
+
+    for (int i = 0; i < btn_cnt; ++i) {
+        const float bx = bx_start + float(i) * (bw + gap);
+        const ImVec2 bp0{bx, btn_y0};
+        const ImVec2 bp1{bx + bw, btn_y1};
+        const bool is_sel = (i == highlighted);
+        const bool is_pressed = (i == cur_hover) && lmb_held;
+
+        if (is_sel) {
+            if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::RowSelectedFeathered)) {
+                BbGrimoireArt::DrawRowSelectedAligned(draw, bp0, bp1, s * 0.85f, true, is_pressed,
+                                                      0.98f);
+            } else {
+                draw->AddRectFilled(bp0, bp1,
+                                    SwapchainCol32(is_pressed ? 44 : 30, is_pressed ? 48 : 34,
+                                                   is_pressed ? 60 : 44, 0.94f),
+                                    3.0f * s);
+                draw->AddRect(bp0, bp1, SwapchainCol32(216, 190, 132, 0.94f), 3.0f * s, 0,
+                              1.4f * s);
+            }
+        } else {
+            if (has_art && BbGrimoireArt::Has(BbGrimoireArt::Piece::RowNormal)) {
+                BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::RowNormal, bp0, bp1, 0.92f,
+                                         SwapchainCol32(236, 228, 214, 1.0f));
+            } else {
+                draw->AddRectFilled(bp0, bp1, SwapchainCol32(22, 20, 18, 0.88f), 3.0f * s);
+                draw->AddRect(bp0, bp1, SwapchainCol32(126, 114, 92, 0.55f), 3.0f * s, 0, 1.0f);
+            }
+        }
+
+        const ImVec2 lbl_sz = font->CalcTextSizeA(btn_px, FLT_MAX, 0.0f, btns[i].label);
+        const ImU32 lbl_col = is_sel ? SwapchainCol32(248, 238, 214, 0.98f)
+                                     : SwapchainCol32(204, 196, 180, 0.90f);
+
+        if (device == PromptInputDevice::Kbm) {
+            // Keyboard + Mouse: clean serif label + subtle forged dark keycap pill (NO gamepad icons).
+            const float cap_px = 12.5f * s;
+            const ImVec2 cap_sz = font->CalcTextSizeA(cap_px, FLT_MAX, 0.0f, btns[i].kbm_key);
+            const float cap_pad_x = 6.5f * s;
+            const float cap_w = cap_sz.x + cap_pad_x * 2.0f;
+            const float cap_h = 20.0f * s;
+            const float gap_c = 8.0f * s;
+            const float total_w = lbl_sz.x + gap_c + cap_w;
+            const float tx = std::floor(bx + (bw - total_w) * 0.5f);
+            const float ty = std::floor(btn_y0 + (bh - lbl_sz.y) * 0.5f);
+            DrawSerifShadowText(draw, font, btn_px, {tx, ty}, lbl_col, btns[i].label, 0.84f,
+                                1.2f * s);
+            const float cx0 = std::floor(tx + lbl_sz.x + gap_c);
+            const float cy0 = std::floor(btn_y0 + (bh - cap_h) * 0.5f);
+            draw->AddRectFilled({cx0, cy0}, {cx0 + cap_w, cy0 + cap_h},
+                                SwapchainCol32(14, 13, 12, 0.72f), 3.0f * s);
+            draw->AddRect({cx0, cy0}, {cx0 + cap_w, cy0 + cap_h},
+                          is_sel ? SwapchainCol32(206, 180, 126, 0.62f)
+                                 : SwapchainCol32(146, 134, 112, 0.42f),
+                          3.0f * s, 0, 1.0f);
+            DrawSerifShadowText(draw, font, cap_px,
+                                {std::floor(cx0 + (cap_w - cap_sz.x) * 0.5f),
+                                 std::floor(cy0 + (cap_h - cap_sz.y) * 0.5f)},
+                                is_sel ? SwapchainCol32(226, 206, 162, 0.92f)
+                                       : SwapchainCol32(174, 164, 146, 0.80f),
+                                btns[i].kbm_key, 0.70f, 1.0f * s);
+        } else if (device == PromptInputDevice::PlayStation) {
+            // PlayStation controller: authentic common.tpf.dcx button glyph + clean label.
+            const float ic_s = 19.0f * s;
+            const float content_w = (has_art ? (ic_s + 7.0f * s) : 0.0f) + lbl_sz.x;
+            float tx = std::floor(bx + (bw - content_w) * 0.5f);
+            if (has_art && BbCoopHud::DrawKeyGuideIcon(draw, btns[i].kg_tex,
+                                                       {tx, std::floor(btn_y0 + (bh - ic_s) * 0.5f)},
+                                                       ic_s, white_tint)) {
+                tx += ic_s + 7.0f * s;
+            } else {
+                tx = std::floor(bx + (bw - lbl_sz.x) * 0.5f);
+            }
+            DrawSerifShadowText(draw, font, btn_px, {tx, std::floor(btn_y0 + (bh - lbl_sz.y) * 0.5f)},
+                                lbl_col, btns[i].label, 0.84f, 1.2f * s);
+        } else {
+            // Xbox controller: crisp circular A / B / LS badge + clean label (no PS4 or KBM clutter).
+            const float r = 9.5f * s;
+            const float gap_b = 7.0f * s;
+            const float total_w = r * 2.0f + gap_b + lbl_sz.x;
+            const float lx = std::floor(bx + (bw - total_w) * 0.5f);
+            const ImVec2 bc{lx + r, std::floor(btn_y0 + bh * 0.5f)};
+            const ImU32 ring_col = btns[i].action == 0   ? SwapchainCol32(104, 192, 114, 0.90f)
+                                   : btns[i].action == 1 ? SwapchainCol32(214, 96, 86, 0.90f)
+                                                         : SwapchainCol32(198, 184, 148, 0.85f);
+            draw->AddCircleFilled(bc, r, SwapchainCol32(16, 16, 16, 0.85f), 20);
+            draw->AddCircle(bc, r, ring_col, 20, 1.4f * s);
+            const float bpx = 12.0f * s;
+            const ImVec2 bsz = font->CalcTextSizeA(bpx, FLT_MAX, 0.0f, btns[i].xbox_lbl);
+            draw->AddText(font, bpx, {std::floor(bc.x - bsz.x * 0.5f), std::floor(bc.y - bsz.y * 0.5f)},
+                          ring_col, btns[i].xbox_lbl);
+            DrawSerifShadowText(draw, font, btn_px,
+                                {lx + r * 2.0f + gap_b, std::floor(btn_y0 + (bh - lbl_sz.y) * 0.5f)},
+                                lbl_col, btns[i].label, 0.84f, 1.2f * s);
+        }
+
+        if (i == cur_hover && lmb_clicked) {
+            triggered_action = btns[i].action;
+        }
+    }
+
+    if (triggered_action == 0) {
+        PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+        Frontend::WindowSDL::ConfirmTextInput();
+    } else if (triggered_action == 1) {
+        PlayOverlaySfx(BbUiSfx::Sound::Cancel);
+        Frontend::WindowSDL::CancelTextInput();
+    } else if (triggered_action == 2) {
+        SetOpen(true); // plays MenuOpen with reverb and auto-selects Chalices tab
+    }
 }
 
 /// BB_MENU_KEYS_FILE=<file> (scripted tests): tokens toggle up down left right enter back l1 r1,
@@ -8468,7 +8831,11 @@ void SetTextPrompt(bool active, const std::string& prompt, const std::string& te
         prompt_title = prompt;
         prompt_text = text;
     }
-    prompt_active = active;
+    const bool was_active = prompt_active.exchange(active, std::memory_order_acq_rel);
+    if (active && !was_active) {
+        prompt_sync_mouse.store(true, std::memory_order_release);
+        PlayOverlaySfx(BbUiSfx::Sound::MenuOpen);
+    }
 }
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
@@ -8775,9 +9142,17 @@ bool TryHandleDebugHotkeys(const SDL_Event& event) {
     return false;
 }
 
+bool MatchesHotkey(int action, const SDL_Event& event) {
+    return MatchesHotkeyBinding(action, event);
+}
+
 bool HandleEvent(const SDL_Event& event) {
+    if (BbStats::boot_bake_active.load(std::memory_order_acquire)) {
+        return false;
+    }
     const bool coop_takes = BbCoopHud::TakesEvents();
-    if (!menu_open.load(std::memory_order_relaxed) && !coop_takes) {
+    const bool prompt_open = prompt_active.load(std::memory_order_relaxed);
+    if (!menu_open.load(std::memory_order_relaxed) && !coop_takes && !prompt_open) {
         switch (event.type) {
         case SDL_EVENT_KEY_DOWN:
             if (event.key.repeat) {
@@ -8843,13 +9218,15 @@ bool HandleEvent(const SDL_Event& event) {
             !BbCoopHud::TakesEvents() && TryHandleDebugHotkeys(event)) {
             return true;
         }
-        if (down && BbCoopHud::HandleKeyDown(
-                        event.key.key, event.key.repeat, takes_events,
-                        prompt_on,
-                        []() -> bool {
-                            SetOpen(false);
-                            return true;
-                        })) {
+        if (down && !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown() &&
+            BbCoopHud::HandleKeyDown(
+                event.key.key, event.key.repeat, takes_events, prompt_on,
+                MatchesHotkeyBinding(BbSettings::KeyCoopMenu, event),
+                MatchesHotkeyBinding(BbSettings::KeyFreeCamera, event),
+                []() -> bool {
+                    SetOpen(false);
+                    return true;
+                })) {
             return true;
         }
         if (!takes_events) {
@@ -8909,7 +9286,7 @@ bool HandleEvent(const SDL_Event& event) {
         return true;
     }
     case SDL_EVENT_MOUSE_MOTION: {
-        if (!takes_events) {
+        if (!takes_events && !(prompt_on && !is_open)) {
             return false;
         }
         const float density = PixelDensity(event.motion.windowID);
@@ -8919,6 +9296,12 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
         if (prompt_on && !is_open) {
+            if (event.button.button == SDL_BUTTON_LEFT) {
+                const float density = PixelDensity(event.button.windowID);
+                io.AddMousePosEvent(event.button.x * density, event.button.y * density);
+                io.AddMouseButtonEvent(0, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                return true;
+            }
             return false;
         }
         const int button = event.button.button == SDL_BUTTON_LEFT    ? 0
@@ -8938,6 +9321,19 @@ bool HandleEvent(const SDL_Event& event) {
             }
             if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && TryHandleDebugHotkeys(event)) {
                 return true;
+            }
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                !BbGameMenu::CapturesInput() && !BbGameMenu::InCaptureCooldown()) {
+                const bool match_coop = MatchesHotkeyBinding(BbSettings::KeyCoopMenu, event);
+                const bool match_fc = MatchesHotkeyBinding(BbSettings::KeyFreeCamera, event);
+                if ((match_coop || match_fc) &&
+                    BbCoopHud::HandleKeyDown(SDLK_UNKNOWN, false, takes_events, prompt_on,
+                                             match_coop, match_fc, []() -> bool {
+                                                 SetOpen(false);
+                                                 return true;
+                                             })) {
+                    return true;
+                }
             }
             return false;
         }
@@ -9018,7 +9414,8 @@ bool MenuOpen() {
 
 bool CapturesInput() {
     // The text dialog too: keys typed into it (Backspace is the touchpad) stay out of the game.
-    return menu_open || prompt_active || BbCoopHud::TakesEvents();
+    return BbStats::boot_bake_active.load(std::memory_order_acquire) || menu_open ||
+           prompt_active || BbCoopHud::TakesEvents();
 }
 
 bool InputSuppressed() {
@@ -9191,10 +9588,26 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
 
     BbCoopHud::SyncFrame(base_scale, menu_open);
     BbCoopHud::PrepareTextures(menu_open, false);
-    if (menu_open) {
-        // Decode official Grimoire & 7 item-icon atlases once (used by Native Grimoire and
-        // Classic Item Spawner icon Grid/List views alike).
+    const bool toast_active = toast_until_ns.load(std::memory_order_acquire) > 0;
+    const bool compile_pill_needed =
+        compile_pill.showing || compile_pill.fade_until_ns > 0 ||
+        BbStats::shader_prewarm_active.load(std::memory_order_relaxed) ||
+        BbStats::shader_autobake_active.load(std::memory_order_relaxed);
+    if (menu_open || prompt_active || banner_active || toast_active || compile_pill_needed) {
+        // Decode official Grimoire, native dialog/toast art, & 7 item-icon atlases once (used by
+        // Native Grimoire, TextPrompt character-name/glyph modals, toasts/banners, and Item Spawner).
         BbCoopHud::EnsureGrimoireArt();
+    }
+
+    if (prompt_active.load(std::memory_order_relaxed) && !menu_open &&
+        prompt_sync_mouse.exchange(false, std::memory_order_acq_rel)) {
+        prompt_hovered_btn = -1;
+        if (SDL_Window* window = SDL_GetMouseFocus()) {
+            float mx = 0.0f, my = 0.0f;
+            SDL_GetMouseState(&mx, &my);
+            const float density = PixelDensity(SDL_GetWindowID(window));
+            io.AddMousePosEvent(mx * density, my * density);
+        }
     }
 
     ImGui_ImplVulkan_NewFrame();
@@ -9215,12 +9628,36 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
             std::scoped_lock banner_lock{banner_mutex};
             text = banner_text;
         }
-        const ImVec2 size = ImGui::CalcTextSize(text.c_str());
         auto* draw = ImGui::GetForegroundDrawList();
-        const ImVec2 at{(io.DisplaySize.x - size.x) * 0.5f, io.DisplaySize.y * 0.82f};
-        draw->AddRectFilled({at.x - 24.0f, at.y - 12.0f}, {at.x + size.x + 24.0f, at.y + size.y + 12.0f},
-                            IM_COL32(0, 0, 0, 170), 6.0f);
-        draw->AddText(at, IM_COL32(230, 220, 200, 255), text.c_str());
+        ImFont* ui_font = BbCoopHud::GrimoireFont();
+        if (!ui_font) {
+            ui_font = ImGui::GetFont();
+        }
+        const float px = 19.0f * base_scale;
+        const ImVec2 size = ui_font->CalcTextSizeA(px, FLT_MAX, 0.0f, text.c_str());
+        const float pad_x = 24.0f * base_scale;
+        const float pad_y = 11.0f * base_scale;
+        const ImVec2 at{std::floor((io.DisplaySize.x - size.x) * 0.5f),
+                        std::floor(io.DisplaySize.y * 0.82f)};
+        const ImVec2 p0{at.x - pad_x, at.y - pad_y};
+        const ImVec2 p1{at.x + size.x + pad_x, at.y + size.y + pad_y};
+        BbGrimoireArt::SetMasterAlpha(1.0f);
+        if (BbGrimoireArt::IsReady() && BbGrimoireArt::Has(BbGrimoireArt::Piece::RowNormal)) {
+            BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::RowNormal, p0, p1, 0.90f,
+                                     SwapchainCol32(215, 204, 186, 1.0f));
+            if (BbGrimoireArt::Has(BbGrimoireArt::Piece::TitleRuleCurl)) {
+                BbGrimoireArt::DrawTitleUnderline(draw, p0.x + 14.0f * base_scale,
+                                                  p1.x - 14.0f * base_scale, p1.y + 1.0f,
+                                                  base_scale, 0.72f);
+            }
+        } else {
+            draw->AddRectFilled(p0, p1, SwapchainCol32(10, 9, 8, 0.78f), 4.0f * base_scale);
+            draw->AddRect(p0, p1, SwapchainCol32(158, 138, 96, 0.55f), 4.0f * base_scale, 0,
+                          1.0f * base_scale);
+        }
+        DrawSerifShadowText(draw, ui_font, px, {at.x, std::floor(at.y + 2.0f * base_scale)},
+                            SwapchainCol32(240, 230, 208, 0.98f), text.c_str(), 0.85f,
+                            1.6f * base_scale);
     }
     if (const long long until = toast_until_ns.load(std::memory_order_acquire); until > 0) {
         const long long now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -9234,17 +9671,52 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
                 text = toast_text;
             }
             const float alpha = std::clamp(rem_sec / 0.45f, 0.0f, 1.0f);
-            const ImVec2 size = ImGui::CalcTextSize(text.c_str());
             auto* draw = ImGui::GetForegroundDrawList();
-            const float pad_x = 22.0f * base_scale;
+            ImFont* ui_font = BbCoopHud::GrimoireFont();
+            if (!ui_font) {
+                ui_font = ImGui::GetFont();
+            }
+            const float px = 19.0f * base_scale;
+            const ImVec2 size = ui_font->CalcTextSizeA(px, FLT_MAX, 0.0f, text.c_str());
+            const float pad_x = 24.0f * base_scale;
             const float pad_y = 11.0f * base_scale;
-            const ImVec2 at{(io.DisplaySize.x - size.x) * 0.5f, io.DisplaySize.y * 0.075f};
+            const ImVec2 at{std::floor((io.DisplaySize.x - size.x) * 0.5f),
+                            std::floor(io.DisplaySize.y * 0.070f)};
             const ImVec2 p0{at.x - pad_x, at.y - pad_y};
             const ImVec2 p1{at.x + size.x + pad_x, at.y + size.y + pad_y};
-            draw->AddRectFilled(p0, p1, IM_COL32(14, 12, 10, int(215.0f * alpha)), 7.0f * base_scale);
-            draw->AddRect(p0, p1, IM_COL32(184, 152, 92, int(210.0f * alpha)), 7.0f * base_scale, 0,
-                          1.5f * base_scale);
-            draw->AddText(at, IM_COL32(238, 228, 206, int(255.0f * alpha)), text.c_str());
+            BbGrimoireArt::SetMasterAlpha(alpha);
+            if (BbGrimoireArt::IsReady() && BbGrimoireArt::Has(BbGrimoireArt::Piece::RowNormal)) {
+                BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::RowNormal, p0, p1, 0.90f,
+                                         SwapchainCol32(214, 202, 182, 1.0f));
+                if (BbGrimoireArt::Has(BbGrimoireArt::Piece::GoldFlare)) {
+                    BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::GoldFlare,
+                                             {p0.x + 12.0f * base_scale, p0.y - 4.0f * base_scale},
+                                             {p1.x - 12.0f * base_scale, p1.y + 4.0f * base_scale},
+                                             0.24f, SwapchainCol32(242, 208, 134, 1.0f));
+                }
+                if (BbGrimoireArt::Has(BbGrimoireArt::Piece::DividerOrn)) {
+                    BbGrimoireArt::DrawOrnateDivider(draw, p0.x + 12.0f * base_scale,
+                                                     p1.x - 12.0f * base_scale,
+                                                     p0.y - 1.5f * base_scale, base_scale * 0.82f,
+                                                     false, 0.62f);
+                }
+                if (BbGrimoireArt::Has(BbGrimoireArt::Piece::TitleRuleCurl)) {
+                    BbGrimoireArt::DrawTitleUnderline(draw, p0.x + 18.0f * base_scale,
+                                                      p1.x - 18.0f * base_scale, p1.y + 1.0f,
+                                                      base_scale, 0.75f);
+                }
+            } else {
+                draw->AddRectFilled(p0, p1, SwapchainCol32(14, 12, 10, 0.85f * alpha),
+                                    4.0f * base_scale);
+                draw->AddRect(p0, p1, SwapchainCol32(184, 152, 92, 0.82f * alpha),
+                              4.0f * base_scale, 0, 1.2f * base_scale);
+            }
+            BbGrimoireArt::SetMasterAlpha(1.0f);
+            // Optical vertical centering: counterbalances font.gfx descender padding and the top
+            // DividerOrn filigree so capital-heavy toast text sits visually dead-center.
+            DrawSerifShadowText(draw, ui_font, px, {at.x, std::floor(at.y + 3.0f * base_scale)},
+                                SwapchainCol32(242, 232, 210, alpha), text.c_str(), 0.85f * alpha,
+                                1.6f * base_scale);
         } else {
             toast_until_ns.store(0, std::memory_order_relaxed);
         }
@@ -9258,33 +9730,51 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
         if (PollShaderCompilePill(now_ns, pill_done, pill_total, pill_alpha) &&
             pill_alpha > 0.01f && pill_total > 0u) {
             const char* label =
-                BbSettings::MenuText("Compiling shaders", "Компиляция шейдеров");
-            char text_buf[128];
-            std::snprintf(text_buf, sizeof(text_buf), "%s %u / %u", label, pill_done, pill_total);
-            char stable_buf[128];
-            std::snprintf(stable_buf, sizeof(stable_buf), "%s %u / %u", label, pill_total,
-                          pill_total);
-            for (char* p = stable_buf; *p; ++p) {
-                if (*p >= '0' && *p <= '9') {
-                    *p = '0';
-                }
-            }
-            const ImVec2 text_size = ImGui::CalcTextSize(text_buf);
-            const ImVec2 stable_size = ImGui::CalcTextSize(stable_buf);
-            const float pad_x = 13.0f * base_scale;
-            const float pad_y = 8.0f * base_scale;
-            const float margin = 16.0f * base_scale;
-            const float box_w = std::max(text_size.x, stable_size.x) + pad_x * 2.0f;
-            const float box_h = text_size.y + pad_y * 2.0f;
-            const ImVec2 p0{margin, io.DisplaySize.y - margin - box_h};
-            const ImVec2 p1{p0.x + box_w, p0.y + box_h};
-            const ImVec2 text_pos{p0.x + pad_x, p0.y + pad_y};
-            const float rounding = 6.0f * base_scale;
+                BbSettings::MenuText("Compiling shaders...", "Компиляция шейдеров...");
             auto* draw = ImGui::GetForegroundDrawList();
-            draw->AddRectFilled(p0, p1, IM_COL32(12, 12, 14, int(204.0f * pill_alpha)), rounding);
-            draw->AddRect(p0, p1, IM_COL32(142, 142, 148, int(118.0f * pill_alpha)), rounding, 0,
-                          1.0f * base_scale);
-            draw->AddText(text_pos, IM_COL32(236, 236, 238, int(255.0f * pill_alpha)), text_buf);
+            ImFont* ui_font = BbCoopHud::GrimoireFont();
+            if (!ui_font) {
+                ui_font = ImGui::GetFont();
+            }
+            const float px = 18.0f * base_scale;
+            const ImVec2 text_size = ui_font->CalcTextSizeA(px, FLT_MAX, 0.0f, label);
+            const bool has_mark =
+                BbGrimoireArt::IsReady() &&
+                BbGrimoireArt::Has(BbGrimoireArt::Piece::HunterMarkWhite);
+            const float mark_w = has_mark ? 18.0f * base_scale : 0.0f;
+            const float mark_gap = has_mark ? 9.0f * base_scale : 0.0f;
+            const float pad_x = 15.0f * base_scale;
+            const float pad_y = 9.0f * base_scale;
+            const float margin = 20.0f * base_scale;
+            const float box_w = pad_x * 2.0f + mark_w + mark_gap + text_size.x;
+            const float box_h = std::max(text_size.y + pad_y * 2.0f, 38.0f * base_scale);
+            const ImVec2 p0{margin, std::floor(io.DisplaySize.y - margin - box_h)};
+            const ImVec2 p1{std::floor(p0.x + box_w), std::floor(p0.y + box_h)};
+
+            BbGrimoireArt::SetMasterAlpha(pill_alpha);
+            if (BbGrimoireArt::IsReady() && BbGrimoireArt::Has(BbGrimoireArt::Piece::RowNormal)) {
+                BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::RowNormal, p0, p1, 0.84f,
+                                         SwapchainCol32(204, 194, 178, 1.0f));
+            } else {
+                draw->AddRectFilled(p0, p1, SwapchainCol32(12, 11, 10, 0.82f * pill_alpha),
+                                    4.0f * base_scale);
+                draw->AddRect(p0, p1, SwapchainCol32(150, 134, 100, 0.50f * pill_alpha),
+                              4.0f * base_scale, 0, 1.0f * base_scale);
+            }
+            if (has_mark) {
+                const float mark_h = 26.0f * base_scale;
+                const float my = std::floor(p0.y + (box_h - mark_h) * 0.5f);
+                BbGrimoireArt::DrawPiece(draw, BbGrimoireArt::Piece::HunterMarkWhite,
+                                         {p0.x + pad_x, my},
+                                         {p0.x + pad_x + mark_w, my + mark_h}, 0.88f,
+                                         SwapchainCol32(232, 210, 160, 1.0f));
+            }
+            BbGrimoireArt::SetMasterAlpha(1.0f);
+            DrawSerifShadowText(draw, ui_font, px,
+                                {std::floor(p0.x + pad_x + mark_w + mark_gap),
+                                 std::floor(p0.y + (box_h - text_size.y) * 0.5f + 1.5f * base_scale)},
+                                SwapchainCol32(234, 226, 208, 0.94f * pill_alpha), label,
+                                0.80f * pill_alpha, 1.4f * base_scale);
         }
     }
     if (const float lamp_fade = BbLampBonfire::GetFadeAlpha(); lamp_fade > 0.001f) {
@@ -9309,6 +9799,174 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     });
     {
         // Font atlas uploads submit to the graphics queue themselves.
+        std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
+    }
+    cmdbuf.endRendering();
+}
+
+void RenderBootBake(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
+                    float fade_alpha) {
+    if (!initialized || extent.width == 0 || extent.height == 0 || fade_alpha <= 0.001f) {
+        return;
+    }
+    std::scoped_lock lock{imgui_mutex};
+    if (!initialized) {
+        return;
+    }
+
+    // Lazily decode only Bloodborne's official serif font (`font.gfx`) and forged crimson gauge
+    // (`MENU_Common_00091`) once (~25 ms, zero cost on warm launches).
+    BbCoopHud::EnsureBootArt();
+
+    static auto last_tick = std::chrono::steady_clock::now();
+    static float smooth_pct = 0.0f;
+    const auto now = std::chrono::steady_clock::now();
+    const float dt =
+        std::clamp(std::chrono::duration<float>(now - last_tick).count(), 0.001f, 0.1f);
+    last_tick = now;
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(float(extent.width), float(extent.height));
+    io.DeltaTime = dt;
+    const float scale = std::max(float(extent.height) / 1080.0f, 0.75f);
+    if (std::abs(scale - base_scale) > 0.01f) {
+        ImGuiStyle& style = ImGui::GetStyle();
+        style.ScaleAllSizes(scale / base_scale);
+        style.FontScaleMain = scale;
+        base_scale = scale;
+    }
+
+    const u32 phase = BbStats::boot_bake_phase.load(std::memory_order_acquire);
+    const u32 raw_pct = std::min(BbStats::boot_bake_pct.load(std::memory_order_relaxed), 100u);
+    const float target_pct = static_cast<float>(raw_pct);
+    if (target_pct >= 100.0f) {
+        smooth_pct = 100.0f;
+    } else if (target_pct > smooth_pct) {
+        smooth_pct =
+            std::min(target_pct, smooth_pct + std::max(14.0f * dt,
+                                                       (target_pct - smooth_pct) *
+                                                           std::min(1.0f, dt * 11.0f)));
+    }
+    const float frac = std::clamp(smooth_pct * 0.01f, 0.0f, 1.0f);
+
+    const char* phase_label = nullptr;
+    switch (phase) {
+    case 0:
+        phase_label = BbSettings::MenuText("Loading shader cache...", "Загрузка кэша шейдеров...");
+        break;
+    case 1:
+        phase_label = BbSettings::MenuText("Compiling shaders...", "Компиляция шейдеров...");
+        break;
+    case 2:
+        phase_label = BbSettings::MenuText("Compiling shader variants...",
+                                           "Компиляция вариантов шейдеров...");
+        break;
+    case 3:
+        phase_label = BbSettings::MenuText("Building graphics pipelines...",
+                                           "Сборка графических пайплайнов...");
+        break;
+    default:
+        phase_label = BbSettings::MenuText("Saving shader cache...", "Сохранение кэша шейдеров...");
+        break;
+    }
+
+    char pct_buf[16];
+    std::snprintf(pct_buf, sizeof(pct_buf), "%u%%", raw_pct);
+
+    ImGui_ImplVulkan_NewFrame();
+    ImGui::NewFrame();
+    {
+        auto* draw = ImGui::GetForegroundDrawList();
+        ImFont* ui_font = BbCoopHud::GrimoireFont();
+        if (!ui_font) {
+            ui_font = ImGui::GetFont();
+        }
+        const float W = io.DisplaySize.x;
+        const float H = io.DisplaySize.y;
+
+        // Soft bottom atmospheric vignette so text stays razor-sharp over the Hunter art
+        // with zero box border or clutter.
+        const ImU32 vig_top = SwapchainCol32(0, 0, 0, 0.0f);
+        const ImU32 vig_bot = SwapchainCol32(0, 0, 0, 0.80f * fade_alpha);
+        draw->AddRectFilledMultiColor({0.0f, H * 0.72f}, {W, H}, vig_top, vig_top, vig_bot,
+                                      vig_bot);
+
+        const float bar_w = std::min(W * 0.44f, 780.0f * scale);
+        const float bar_h = 22.0f * scale;
+        const float bar_x0 = std::floor((W - bar_w) * 0.5f);
+        const float bar_x1 = bar_x0 + bar_w;
+        const float bar_y0 = std::floor(H * 0.845f);
+        const float bar_y1 = bar_y0 + bar_h;
+
+        // Minimalist phase label (left) and clean percentage only (right) in official game serif.
+        const float label_px = 24.0f * scale;
+        const float pct_px = 26.0f * scale;
+        const ImVec2 label_sz = ui_font->CalcTextSizeA(label_px, FLT_MAX, 0.0f, phase_label);
+        const ImVec2 pct_sz = ui_font->CalcTextSizeA(pct_px, FLT_MAX, 0.0f, pct_buf);
+        const float label_y = std::floor(bar_y0 - label_sz.y - 8.0f * scale);
+        const float pct_y = std::floor(bar_y0 - pct_sz.y - 7.0f * scale);
+
+        DrawSerifShadowText(draw, ui_font, label_px, {bar_x0 + 4.0f * scale, label_y},
+                            SwapchainCol32(238, 229, 210, 0.96f * fade_alpha), phase_label,
+                            0.88f * fade_alpha, 2.0f * scale);
+        DrawSerifShadowText(draw, ui_font, pct_px, {bar_x1 - 4.0f * scale - pct_sz.x, pct_y},
+                            SwapchainCol32(226, 204, 152, 0.98f * fade_alpha), pct_buf,
+                            0.88f * fade_alpha, 2.0f * scale);
+
+        // Authentic Bloodborne forged crimson HP gauge (`MENU_Common_00091`: 3-slice forged frame
+        // + Old Blood Crimson fill), with clean fallback if `common.tpf.dcx` is absent.
+        const ImU32 frame_tint = SwapchainCol32(242, 232, 214, 0.98f * fade_alpha);
+        const ImU32 fill_tint = SwapchainCol32(255, 224, 220, 0.98f * fade_alpha);
+        const bool drew_native = BbCoopHud::DrawGameGaugeBar(
+            draw, {bar_x0, bar_y0}, bar_w, bar_h, frac, frame_tint, fill_tint);
+        if (!drew_native) {
+            const float rounding = 3.0f * scale;
+            draw->AddRectFilled({bar_x0, bar_y0}, {bar_x1, bar_y1},
+                                SwapchainCol32(18, 14, 14, 0.94f * fade_alpha), rounding);
+            if (frac > 0.002f) {
+                const float fill_x1 = std::min(bar_x0 + std::max(bar_w * frac, bar_h), bar_x1);
+                draw->AddRectFilledMultiColor(
+                    {bar_x0 + 3.0f * scale, bar_y0 + 3.0f * scale},
+                    {fill_x1 - 3.0f * scale, bar_y1 - 3.0f * scale},
+                    SwapchainCol32(124, 20, 20, 0.98f * fade_alpha),
+                    SwapchainCol32(198, 44, 38, 1.0f * fade_alpha),
+                    SwapchainCol32(174, 34, 30, 1.0f * fade_alpha),
+                    SwapchainCol32(104, 16, 16, 0.98f * fade_alpha));
+            }
+            draw->AddRect({bar_x0, bar_y0}, {bar_x1, bar_y1},
+                          SwapchainCol32(146, 134, 114, 0.80f * fade_alpha), rounding, 0,
+                          1.2f * scale);
+        }
+
+        // Subtle warm crimson glint right at the leading edge of the fill.
+        if (frac > 0.01f && frac < 0.995f) {
+            const float inner_l = bar_x0 + 7.0f * scale;
+            const float inner_r = bar_x1 - 5.0f * scale;
+            const float tip_x = inner_l + (inner_r - inner_l) * frac;
+            const float tip_y = (bar_y0 + bar_y1) * 0.5f;
+            const float gr = 12.0f * scale;
+            draw->AddCircleFilled({tip_x, tip_y}, gr,
+                                  SwapchainCol32(238, 108, 92, 0.22f * fade_alpha), 20);
+            draw->AddCircleFilled({tip_x, tip_y}, gr * 0.45f,
+                                  SwapchainCol32(255, 194, 168, 0.32f * fade_alpha), 16);
+        }
+    }
+    ImGui::Render();
+
+    const vk::RenderingAttachmentInfo attachment{
+        .imageView = view,
+        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        .loadOp = vk::AttachmentLoadOp::eLoad,
+        .storeOp = vk::AttachmentStoreOp::eStore,
+    };
+    cmdbuf.beginRendering(vk::RenderingInfo{
+        .renderArea = {{0, 0}, extent},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &attachment,
+    });
+    {
         std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
     }

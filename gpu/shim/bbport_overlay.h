@@ -25,6 +25,8 @@ void SetSwapchainFormat(vk::Format format);
 
 /// Window thread, for every SDL event: true when the menu consumed it.
 bool HandleEvent(const SDL_Event& event);
+/// Matches an SDL key/mouse-down event against a rebindable BbSettings::KeyAction binding.
+bool MatchesHotkey(int action, const SDL_Event& event);
 /// Turns SDL text input on while the menu edits a value (window thread, once per poll).
 void UpdateTextInput(SDL_Window* window);
 
@@ -42,6 +44,11 @@ void NotePresent(u64 present_ns);
 /// Present thread: draws into `view` (layout ColorAttachmentOptimal).
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
             vk::Rect2D game = {});
+
+/// Boot-splash thread (before eboot.bin boots): draws ONLY the Lies-of-P-style shader
+/// precompilation progress bar over the Bloodborne boot logo (`fade_alpha` in [0, 1]).
+void RenderBootBake(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
+                    float fade_alpha = 1.0f);
 
 /// The menu or the text dialog is open: the game's input is held neutral.
 bool CapturesInput();

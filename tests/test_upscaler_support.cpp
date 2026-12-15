@@ -114,6 +114,34 @@ int main() {
     assert(NearestOutput(Aspect4x3, {2560, 1080}) == (OutputSize{1440, 1080}));
     SetMonitor(1024, 768);
     assert(ResolvedAspect(AspectAuto) == Aspect4x3);
+
+    // Guest AA (Yebis2 / Pass 0x34/9 sub_e58c50) must NEVER execute when a temporal upscaler
+    // (DLSS/DLAA/FSR/TAA) is active or when NativePostFX replaces guest FXAA with Vulkan FXAA 3.11.
+    s.dlss_supported = true;
+    s.effects[4] = true;
+    s.aa_mode = AaFxaa;
+    s.upscaler = UpscalerDlss;
+    s.native_postfx = true;
+    assert(!GuestGameAaWanted());
+    s.native_postfx = false;
+    assert(!GuestGameAaWanted()); // Still off while DLSS is active!
+    s.upscaler = UpscalerFsr3;
+    assert(!GuestGameAaWanted()); // Still off while FSR 3.1 is active!
+    s.upscaler = UpscalerOff;
+    s.aa_mode = AaDlaa;
+    assert(!GuestGameAaWanted()); // Still off while DLAA is active!
+    s.aa_mode = AaTaa;
+    assert(!GuestGameAaWanted()); // Still off while TAA is active!
+    s.aa_mode = AaSmaa;
+    assert(!GuestGameAaWanted()); // Still off while SMAA is active!
+    s.aa_mode = AaFxaa;
+    s.native_postfx = true;
+    assert(!GuestGameAaWanted()); // NativePostFX uses single-pass Vulkan FXAA 3.11 (no double FXAA)
+    s.native_postfx = false;
+    assert(GuestGameAaWanted());  // Legacy Yebis2 + FXAA + Upscaler Off => guest FXAA active
+    s.effects[4] = false;
+    assert(!GuestGameAaWanted());
+
     std::remove(path);
-    std::puts("Upscaler support: saved choices and FSR 3.1 fallback PASS");
+    std::puts("Upscaler support: saved choices, guest AA gating, and FSR 3.1 fallback PASS");
 }

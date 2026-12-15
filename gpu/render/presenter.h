@@ -115,6 +115,10 @@ private:
     /// second slot of a pair after the first slot already waited for `frame->ready_tick`.
     bool PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_slot_period_ns = 0,
                       bool wait_gpu_done = true);
+    /// Lies-of-P-style blocking boot-splash loop: renders the Bloodborne logo + live shader
+    /// precompilation progress bar at ~60 Hz until `PipelineCache` finishes baking, then smoothly
+    /// fades the bar out before letting `eboot.bin` start.
+    void RunBootBakeSplashLoop();
 
     Frontend::WindowSDL& window;
     Instance instance;
