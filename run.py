@@ -40,7 +40,7 @@ def script(name, *args):
         argv = sys.argv
         sys.argv = [str(path), *map(str, args)]
         try:
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 runpy.run_path(str(path), run_name='__main__')
         except SystemExit as stop:
             if stop.code not in (None, 0):
@@ -50,7 +50,7 @@ def script(name, *args):
         text = out.getvalue()
     else:
         done = subprocess.run([sys.executable, str(path), *map(str, args)], stdout=subprocess.PIPE,
-                              text=True, encoding='utf-8')
+                              stderr=subprocess.STDOUT, text=True, encoding='utf-8')
         text = done.stdout
         if done.returncode != 0:
             raise RuntimeError(f'{name} failed ({done.returncode}): {text.strip()}')
@@ -583,12 +583,15 @@ def _prompt_game_dir_once(data, ini_path):
             "Bloodborne PC Vulkan",
             "Please select your Bloodborne game folder (the folder containing eboot.bin, e.g. CUSA03173 or game)."
         )
-        chosen = filedialog.askdirectory(title="Select Bloodborne folder (containing eboot.bin)")
+        chosen = filedialog.askdirectory(
+            title="Select Bloodborne folder (containing eboot.bin)",
+            initialdir=str(PACKAGE_DIR),
+        )
         root.destroy()
         if not chosen:
             return ''
         p = Path(chosen)
-        cands = [p, p.parent, p / 'CUSA03173', p / 'CUSA00900', p / 'CUSA00207', p / 'CUSA01363', p / 'game']
+        cands = [p, p.parent, p / 'uroot', p / 'app0', p / 'CUSA03173', p / 'CUSA00900', p / 'CUSA00207', p / 'CUSA01363', p / 'game']
         for cand in cands:
             if (cand / 'eboot.bin').is_file():
                 resolved = str(cand.resolve())

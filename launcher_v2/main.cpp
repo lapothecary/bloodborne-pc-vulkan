@@ -180,7 +180,7 @@ std::string WideToUtf8(const wchar_t* ws) {
     return out;
 }
 
-std::string PickFolderWin32(HWND owner, const std::string& title) {
+std::string PickFolderWin32(HWND owner, const std::string& title, const fs::path& initial_dir) {
     IFileOpenDialog* dlg = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&dlg))) || !dlg) {
@@ -191,6 +191,17 @@ std::string PickFolderWin32(HWND owner, const std::string& title) {
     dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     const std::wstring wtitle = Utf8ToWide(title);
     if (!wtitle.empty()) dlg->SetTitle(wtitle.c_str());
+
+    std::error_code ec;
+    if (!initial_dir.empty() && fs::is_directory(initial_dir, ec)) {
+        IShellItem* init_item = nullptr;
+        const std::wstring wdir = fs::weakly_canonical(initial_dir, ec).wstring();
+        const std::wstring& use_dir = wdir.empty() ? initial_dir.wstring() : wdir;
+        if (SUCCEEDED(SHCreateItemFromParsingName(use_dir.c_str(), nullptr, IID_PPV_ARGS(&init_item))) && init_item) {
+            dlg->SetFolder(init_item);
+            init_item->Release();
+        }
+    }
 
     std::string chosen;
     if (SUCCEEDED(dlg->Show(owner))) {
@@ -364,8 +375,9 @@ int RunWindowsWebView(bb_launcher::LauncherContext ctx) {
     WinAppState app;
     app.hwnd = hwnd;
     app.bridge = std::make_unique<bb_launcher::LauncherBridge>(ctx);
-    app.bridge->SetFolderPicker([hwnd](const std::string& title) {
-        return PickFolderWin32(hwnd, title);
+    const fs::path win_pkg_dir = ctx.package_dir;
+    app.bridge->SetFolderPicker([hwnd, win_pkg_dir](const std::string& title) {
+        return PickFolderWin32(hwnd, title, win_pkg_dir);
     });
     g_win_app = &app;
 
@@ -668,8 +680,7 @@ int RunLinuxPickGameDirOnce(bb_launcher::LauncherContext ctx, int argc, char** a
     std::error_code ec;
     fs::path start = bridge.ResolveGameDir();
     if (start.empty() || !fs::is_directory(start, ec)) {
-        start = ctx.package_dir.parent_path();
-        if (start.empty() || !fs::is_directory(start, ec)) start = ctx.package_dir;
+        start = ctx.package_dir;
     }
 
     const std::string chosen = PickLinuxFolderNative(
@@ -739,8 +750,7 @@ int RunLinuxWebView(bb_launcher::LauncherContext ctx, int argc, char** argv) {
         std::error_code picker_ec;
         fs::path start = bridge_ptr ? bridge_ptr->ResolveGameDir() : fs::path{};
         if (start.empty() || !fs::is_directory(start, picker_ec)) {
-            start = pkg_dir.parent_path();
-            if (start.empty() || !fs::is_directory(start, picker_ec)) start = pkg_dir;
+            start = pkg_dir;
         }
         return PickLinuxFolderNative(GTK_WINDOW(window), title, start);
     });

@@ -597,9 +597,9 @@ fs::path LauncherBridge::NormalizePickedGameDir(const fs::path& raw) const {
     if (p.has_parent_path() && IsValidGameDir(p.parent_path())) {
         return p.parent_path();
     }
-    // User selected a parent folder containing CUSA* / game (e.g. /mnt/SSD2/testBB)
+    // User selected a parent folder containing CUSA* / game / uroot (e.g. /mnt/SSD2/testBB)
     static const char* const kKnownNames[] = {
-        "CUSA03173", "CUSA00900", "CUSA00207", "CUSA01363", "game"
+        "CUSA03173", "CUSA00900", "CUSA00207", "CUSA01363", "game", "uroot", "app0"
     };
     for (const char* name : kKnownNames) {
         fs::path c = p / name;
@@ -634,13 +634,14 @@ fs::path LauncherBridge::ResolveGameDir() const {
     }
 
     static const char* const kKnownNames[] = {
-        "CUSA03173", "CUSA00900", "CUSA00207", "CUSA01363", "game"
+        "CUSA03173", "CUSA00900", "CUSA00207", "CUSA01363", "game", "uroot", "app0"
     };
     auto is_ignored_dir = [](const std::string& fn) {
         return fn.empty() || fn[0] == '.' || fn == "out" || fn == "bin" || fn == "logs" ||
                fn == "user" || fn == "patches" || fn == "scripts" || fn == "gpu" ||
                fn == "mods" || fn == "launcher" || fn == "launcher_v2" || fn == "data" ||
-               fn == "fsr4_shaders" || fn == "dantelion_gx" || fn == "third_party" ||
+               fn == "fsr4_shaders" || fn == "licenses" || fn == "server" || fn == "online" ||
+               fn == "tools" || fn == "dantelion_gx" || fn == "third_party" ||
                fn == "build_gpu" || fn == "build_win32_gpu";
     };
 

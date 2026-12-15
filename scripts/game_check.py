@@ -47,7 +47,7 @@ def _unwrap_game_root(folder):
         if (folder / 'eboot.bin').is_file() or (folder / 'sce_sys/param.sfo').is_file():
             return folder
         entries = [e for e in folder.iterdir() if e.is_dir() and not e.name.startswith('.')]
-        for sub in ('app0', *SUPPORTED_TITLES, 'game'):
+        for sub in ('app0', 'uroot', *SUPPORTED_TITLES, 'game'):
             for entry in entries:
                 if entry.name.casefold() == sub.casefold():
                     if (entry / 'eboot.bin').is_file() or (entry / 'sce_sys/param.sfo').is_file():
