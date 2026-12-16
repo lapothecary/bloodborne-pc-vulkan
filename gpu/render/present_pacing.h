@@ -810,4 +810,29 @@ private:
     bool tripped_ = false;
 };
 
+/// Computes the Presenter intermediate Frame pool size (`Presenter::frames`).
+///
+/// Bounding the pool to `frames_ahead + 1` (default `2` for `BB_FRAMES_AHEAD=1`: 1 frame actively
+/// inside `bb:Present` plus at most 1 queued ahead on GPU) structurally keeps `QueuedPresents <= 1`.
+/// Previously allocating `max(swapchain_images + 2, 5)` (= 6 frames on 4-image Windows Mailbox)
+/// allowed a single post-load hitch to fill 5 already-rendered frames into `Display::present_work`
+/// (`q = 5`), adding ~35-40 ms of dead queue latency (`Reflex PC = 56.9 ms`, stalling CPU 1 in
+/// `GnmWait` so Reflex slept 0 ms) and feeding a self-sustaining `4.18 <-> 12.8 ms` DXGI
+/// `vkAcquireNextImageKHR` period-2 sawtooth with GPU `InterWait` bubbles on GPU-bound high-refresh
+/// displays (e.g. 120 FPS under 240 Hz Cap).
+///
+/// When `frames_ahead == 0` (explicit unbounded benchmark mode), preserves `max(swapchain + 2, 5)`.
+/// Explicit `env_override > 0` (`BB_PRESENT_FRAMES`) overrides the pool size (clamped to [2, 8]).
+inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchain_images,
+                                                          std::uint32_t frames_ahead,
+                                                          int env_override) noexcept {
+    if (env_override > 0) {
+        return static_cast<std::uint32_t>(std::clamp(env_override, 2, 8));
+    }
+    if (frames_ahead > 0u) {
+        return std::clamp<std::uint32_t>(frames_ahead + 1u, 2u, 8u);
+    }
+    return std::max<std::uint32_t>(swapchain_images + 2u, 5u);
+}
+
 } // namespace Vulkan::PresentPacing

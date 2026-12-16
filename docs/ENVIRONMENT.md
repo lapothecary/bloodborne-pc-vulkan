@@ -380,6 +380,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PRESENT_GPU_WAIT` | =0/1: wait for present blit GPU completion before vkQueuePresentKHR on uncapped frames (default 1 on AMD Windows proprietary driver, 0 elsewhere) |
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
 | `BB_PRESENT_OWN_QUEUE` | =0/1: use a dedicated Vulkan present queue off graphics queue 0 so draw[N+1] cannot stall vkQueuePresentKHR (default 1 on AMD/Intel, 0 on NVIDIA) |
+| `BB_PRESENT_FRAMES` | =N (2..8): override Presenter intermediate Frame pool size (default `frames_ahead + 1 = 2` when `BB_FRAMES_AHEAD > 0`, else `max(swapchain + 2, 5)`) |
 | `BB_PRESENT_PACE` | =0: disable pipelined p98 / VBlank-safe output present pacing on bb:Present (default 1) |
 | `BB_PRESENT_POST_BLIT` | =0: legacy pre-blit pacing order (sleep before blit submit); default 1 submits present blit immediately before GPU wait and pacing sleep |
 | `BB_PRESENT_PRIORITY` | =1: opt-in (default off): raise Windows Present/Vblank threads to HIGHEST (never TIME_CRITICAL) |

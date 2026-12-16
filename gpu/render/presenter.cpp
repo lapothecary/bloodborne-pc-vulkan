@@ -13,6 +13,7 @@
 
 #include <vk_mem_alloc.h>
 
+#include "bbport_coop_hud.h"
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
 #include "bbport_frame_trace.h"
@@ -116,7 +117,14 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
       encode_pass{instance.GetDevice(), swapchain.GetSurfaceFormat().format} {
     const vk::Device device = instance.GetDevice();
     const u32 count = swapchain.GetImageCount();
-    const u32 frame_count = std::max(count + 2u, 5u);
+    const u32 ahead = FramesAhead();
+    const int env_frames = [] {
+        const char* env = std::getenv("BB_PRESENT_FRAMES");
+        return (env && env[0] != '\0') ? std::atoi(env) : 0;
+    }();
+    const u32 frame_count = PresentPacing::ComputePresenterFrameCount(count, ahead, env_frames);
+    std::printf("Presenter: %u frame slots (frames_ahead=%u, swapchain=%u)\n", frame_count, ahead,
+                count);
     frames.resize(frame_count);
     for (u32 i = 0; i < frame_count; ++i) {
         frames[i].id = u8(i);
@@ -129,7 +137,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     BbSettings::Get().hdr_swapchain_active.store(initial_hdr, std::memory_order_relaxed);
     last_hdr_meta_peak = BbSettings::Get().hdr_peak_nits.load(std::memory_order_relaxed);
     last_hdr_meta_paper = BbSettings::Get().hdr_paper_white.load(std::memory_order_relaxed);
-    BbOverlay::Init(instance, swapchain.GetActiveFormat(), frame_count);
+    BbOverlay::Init(instance, swapchain.GetActiveFormat(), std::max(count, frame_count));
     BbSettings::StartExternalWatcher();
     if (rasterizer->GetPipelineCache().IsBootBakePending()) {
         RunBootBakeSplashLoop();
@@ -1765,6 +1773,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     }
     if (last) {
         BbGameMenu::Poll();
+        // Kick background Grimoire/overlay art decoding (~2.5s after boot once common.tpf.dcx is
+        // mounted) even when the FPS HUD is hidden, eliminating the ~380 ms one-time RecordPresent
+        // stall on first Insert press (single atomic fast-path check once kicked).
+        BbCoopHud::KickAsyncPreload();
     }
     return true;
 }

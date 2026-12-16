@@ -46,6 +46,7 @@
 #include "bbport_party_layout.h"
 #include "bbport_settings.h"
 #include "bbport_ui_sfx.h"
+#include "common/thread.h"
 #include "coop_ui/bbport_grimoire_art.h"
 #include "coop_ui/bbport_grimoire_lobby.h"
 #include "imgui.h"
@@ -551,6 +552,8 @@ void KickAsyncPreload() {
     }
     p.state.store(1, std::memory_order_release);
     p.worker = std::thread([] {
+        Common::SetCurrentThreadName("bb:ArtPreload");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
 #ifdef __linux__
         (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
 #endif

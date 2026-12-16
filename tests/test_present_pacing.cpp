@@ -1318,6 +1318,144 @@ void TestHitchLogV2ClassifierRingAndAsyncRotation() {
     }
 }
 
+void TestPresenterFramePoolCapPreventsGpuBoundSawtooth() {
+    using Vulkan::PresentPacing::ComputePresenterFrameCount;
+
+    // 1. Pure sizing contract across default, multi-ahead, unbounded, and env-override modes.
+    assert(ComputePresenterFrameCount(4u, 1u, 0) == 2u);
+    assert(ComputePresenterFrameCount(3u, 1u, 0) == 2u);
+    assert(ComputePresenterFrameCount(4u, 2u, 0) == 3u);
+    assert(ComputePresenterFrameCount(4u, 0u, 0) == 6u);
+    assert(ComputePresenterFrameCount(3u, 0u, 0) == 5u);
+    assert(ComputePresenterFrameCount(4u, 1u, 1) == 2u);
+    assert(ComputePresenterFrameCount(4u, 1u, 4) == 4u);
+    assert(ComputePresenterFrameCount(4u, 1u, 99) == 8u);
+
+    // 2. Reproduces Windows RTX 3080 240 Hz Mailbox Cap=240 GPU-bound (~6.75 ms) after a single
+    //    25 ms post-loading hitch: pool=6 saturates q=5 (40+ ms queue latency & DXGI acquire
+    //    period-2 sawtooth 4.18 <-> 12.8 ms), while pool=2 bounds q<=1 (>=98% <2ms, 0 acquire
+    //    stalls, <16 ms latency).
+    auto simulate = [](std::uint32_t pool_size) {
+        const std::uint64_t cap_ns = 1'000'000'000ull / 240ull; // 4.167 ms (240 Hz VBlank)
+        const std::uint64_t gpu_ns = Ms(6.75);
+        const std::uint64_t blit_ns = Ms(0.08);
+        struct QueuedFrame {
+            std::uint64_t sim_start_ns = 0;
+            std::uint64_t gpu_done_ns = 0;
+        };
+        std::deque<QueuedFrame> present_q;
+        std::deque<std::uint64_t> dxgi_in_flight; // 4-image DXGI Mailbox swapchain
+        Pacer pacer;
+        std::uint64_t gpu_free_ns = 0;
+        std::uint64_t pres_now_ns = 0;
+        std::uint64_t prev_pres_ns = 0;
+        std::uint64_t prev_dt_ns = 0;
+        std::uint32_t max_q = 0;
+        std::uint32_t acq_stalls = 0;
+        std::uint32_t smooth_lt2 = 0;
+        std::uint32_t measured = 0;
+        double sum_lat_ms = 0.0;
+
+        auto fill_pool = [&](std::uint64_t now_ns) {
+            // Stage B submits frames up to pool_size - 1 queued behind the active present frame.
+            while (present_q.size() + 1u < pool_size) {
+                const std::uint64_t start_ns = std::max(now_ns, gpu_free_ns);
+                gpu_free_ns = start_ns + gpu_ns;
+                present_q.push_back(QueuedFrame{now_ns, gpu_free_ns});
+            }
+        };
+
+        fill_pool(0ull);
+        for (int i = 0; i < 300; ++i) {
+            if (present_q.empty()) {
+                fill_pool(pres_now_ns);
+            }
+            const QueuedFrame f = present_q.front();
+            present_q.pop_front();
+            const std::uint32_t q_after_pop = static_cast<std::uint32_t>(present_q.size());
+            if (i >= 30) {
+                max_q = std::max(max_q, q_after_pop);
+            }
+
+            // Inject a single 25 ms post-load present stall at frame 10.
+            if (i == 10) {
+                pres_now_ns += Ms(25.0);
+                fill_pool(pres_now_ns);
+            }
+
+            // AcquireNextImage on 4-image DXGI swapchain.
+            while (!dxgi_in_flight.empty() && dxgi_in_flight.front() <= pres_now_ns) {
+                dxgi_in_flight.pop_front();
+            }
+            std::uint64_t acq_ns = 0;
+            if (dxgi_in_flight.size() >= 3u) {
+                const std::uint64_t wake_ns = dxgi_in_flight.front();
+                dxgi_in_flight.pop_front();
+                if (wake_ns > pres_now_ns) {
+                    acq_ns = wake_ns - pres_now_ns;
+                    pres_now_ns = wake_ns;
+                }
+            }
+            if (i >= 30 && acq_ns >= Ms(2.0)) {
+                ++acq_stalls;
+            }
+
+            // Post-blit GPU wait (frame render + 0.08 ms blit).
+            const std::uint64_t blit_done_ns = std::max(pres_now_ns, f.gpu_done_ns) + blit_ns;
+            pres_now_ns = blit_done_ns;
+
+            // PresentPacer on Cap 240 (cap_at_refresh = true).
+            const std::uint64_t show_ns = pacer.ComputeTarget(
+                f.sim_start_ns, pres_now_ns, Mode::FullCap, cap_ns, q_after_pop, nullptr, true);
+            pres_now_ns = show_ns;
+            pacer.NoteShown(pres_now_ns);
+
+            // On Windows NVIDIA DXGI layered Mailbox sharing fam0, the presented image retires on
+            // the next 240 Hz VBlank after any already-queued shared-gfx work ahead of it drains.
+            const std::uint64_t gpu_barrier_ns = std::max(pres_now_ns, gpu_free_ns);
+            const std::uint64_t next_vblank_ns = ((gpu_barrier_ns / cap_ns) + 1ull) * cap_ns;
+            const std::uint64_t retire_at =
+                dxgi_in_flight.empty()
+                    ? next_vblank_ns
+                    : std::max(next_vblank_ns, dxgi_in_flight.back() + cap_ns);
+            dxgi_in_flight.push_back(retire_at);
+
+            if (prev_pres_ns != 0) {
+                const std::uint64_t dt_ns = pres_now_ns - prev_pres_ns;
+                if (i >= 30) {
+                    const std::uint64_t delta_ns =
+                        dt_ns > prev_dt_ns ? (dt_ns - prev_dt_ns) : (prev_dt_ns - dt_ns);
+                    if (delta_ns < Ms(2.0)) {
+                        ++smooth_lt2;
+                    }
+                    ++measured;
+                    sum_lat_ms += double(pres_now_ns - f.sim_start_ns) / 1e6;
+                }
+                prev_dt_ns = dt_ns;
+            }
+            prev_pres_ns = pres_now_ns;
+
+            // ReleaseFrame wakes Stage B immediately after vkQueuePresentKHR.
+            fill_pool(pres_now_ns);
+        }
+        return std::tuple{max_q, acq_stalls, 100.0 * double(smooth_lt2) / double(measured),
+                          sum_lat_ms / double(measured)};
+    };
+
+    const auto [old_q, old_acq, old_sm, old_lat] = simulate(6u);
+    const auto [new_q, new_acq, new_sm, new_lat] =
+        simulate(ComputePresenterFrameCount(4u, 1u, 0));
+
+    assert(old_q >= 4u);        // Old 6-slot pool stays pinned at deep backlog
+    assert(old_acq >= 20u);     // Old pool triggers repeated DXGI acquire stalls
+    assert(old_lat >= 30.0);    // Old pool bloats queue latency >30 ms
+
+    assert(new_q <= 1u);        // New 2-slot pool structurally caps QueuedPresents <= 1
+    assert(new_acq == 0u);      // Zero DXGI acquire stalls
+    assert(new_sm >= 98.0);     // >=98% consecutive frames within <2ms
+    assert(new_lat + 20.0 < old_lat); // Cuts end-to-end latency by >20 ms
+}
+
 } // namespace
 
 int main() {
@@ -1340,6 +1478,7 @@ int main() {
     TestFrametimePngChartRender();
     TestCliffWatchGateAndPresentTimingStallGuard();
     TestHitchLogV2ClassifierRingAndAsyncRotation();
-    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2): PASS\n");
+    TestPresenterFramePoolCapPreventsGpuBoundSawtooth();
+    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2/frame-pool-cap): PASS\n");
     return 0;
 }
