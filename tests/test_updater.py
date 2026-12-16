@@ -185,6 +185,12 @@ class UpdaterTests(unittest.TestCase):
         self.assertIn("Remove-Item Env:_MEIPASS2", decoded)
         self.assertIn("& 'robocopy.exe' @rcArgs", decoded)
         self.assertIn("Remove-Item -LiteralPath $tmpRoot -Recurse -Force", decoded)
+        # Waits for any still-running engine process launched from the install before copying,
+        # and logs the result of the locked-file fallback copy.
+        self.assertIn("$portPrefix = $portDir.TrimEnd", decoded)
+        self.assertIn("Waiting for running game processes to exit", decoded)
+        self.assertLess(decoded.find("$gameDeadline"), decoded.find("& 'robocopy.exe' @rcArgs"))
+        self.assertIn("Fallback copy FAILED for", decoded)
 
     def test_progress_cb_two_arg_contract(self):
         with tempfile.TemporaryDirectory() as td:
