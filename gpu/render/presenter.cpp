@@ -123,8 +123,19 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
         return (env && env[0] != '\0') ? std::atoi(env) : 0;
     }();
     const u32 frame_count = PresentPacing::ComputePresenterFrameCount(count, ahead, env_frames);
-    std::printf("Presenter: %u frame slots (frames_ahead=%u, swapchain=%u)\n", frame_count, ahead,
-                count);
+    const bool shared_gfx_present =
+        !instance.HasDedicatedPresentGraphicsQueue() || swapchain.PresentUsesGraphicsQueue();
+    strict_present_order = [&] {
+        if (!shared_gfx_present) {
+            return false;
+        }
+        if (const char* env = std::getenv("BB_PRESENT_STRICT_ORDER"); env && env[0] != '\0') {
+            return env[0] != '0';
+        }
+        return true;
+    }();
+    std::printf("Presenter: %u frame slots (frames_ahead=%u, swapchain=%u, strict_order=%d)\n",
+                frame_count, ahead, count, strict_present_order ? 1 : 0);
     frames.resize(frame_count);
     for (u32 i = 0; i < frame_count; ++i) {
         frames[i].id = u8(i);
@@ -276,6 +287,7 @@ void Presenter::RunBootBakeSplashLoop() {
 }
 
 Presenter::~Presenter() {
+    draw_scheduler.DisablePresentOrderGate();
     BbSettings::StopExternalWatcher();
     vblank_watch.Stop();
     BbFrameTrace::Shutdown();
@@ -412,6 +424,10 @@ Frame* Presenter::GetRenderFrame() {
 void Presenter::ReleaseFrame(Frame* frame) {
     if (frame == &blank_frame) {
         return;
+    }
+    if (frame->blit_order_seq != 0) {
+        draw_scheduler.NotifyPresentBlitSubmitted(frame->blit_order_seq);
+        frame->blit_order_seq = 0;
     }
     {
         std::scoped_lock lock{free_mutex};
@@ -673,6 +689,14 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     info.mark_render_submit = true;
     draw_scheduler.NoteFrameEndSubmission();
     draw_scheduler.Flush(info);
+    if (strict_present_order && !BbFastLoad::IsLoadingBurstActive() &&
+        BbFrameRate::CleanPacerEnabled() && BbFrameRate::Unlocked()) {
+        const u64 seq = ++next_blit_order_seq;
+        frame->blit_order_seq = seq;
+        draw_scheduler.SetRequiredPresentOrderSeq(seq);
+    } else {
+        frame->blit_order_seq = 0;
+    }
     LowLatency::RecordFrameGpuWork(frame->present_id, frame->ready_semaphore, frame->ready_tick);
     BbTimeline::Note(BbTimeline::PipeTask, 5, frame->ready_tick);
 
@@ -1363,6 +1387,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
     swapchain.NotePresentSubmitted(pres_tick);
+    if (!blank && frame->blit_order_seq != 0) {
+        draw_scheduler.NotifyPresentBlitSubmitted(frame->blit_order_seq);
+        frame->blit_order_seq = 0;
+    }
     const u64 fl_t1 = BbFrameRate::NowMonotonicNs();
     const u64 flush_ns = fl_t1 > fl_t0 ? (fl_t1 - fl_t0) : 0ull;
 
@@ -1583,11 +1611,12 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                 "Linux";
 #endif
             std::snprintf(sess_hdr, sizeof(sess_hdr),
-                          "%s | %s (%s) | %s | %ux%u @ %dHz %s | Cap=%d | %s", os_name,
-                          cached_meta.gpu_name.c_str(), cached_meta.driver_info.c_str(),
+                          "%s | %s (%s) | %s | %ux%u @ %dHz %s (%s, strict=%d) | Cap=%d | %s",
+                          os_name, cached_meta.gpu_name.c_str(), cached_meta.driver_info.c_str(),
                           BbSysInfo::CpuBrandString().c_str(), extent.width, extent.height,
                           BbSettings::MonitorRefreshHz(),
-                          vk::to_string(swapchain.GetPresentMode()).c_str(), cap_v,
+                          vk::to_string(swapchain.GetPresentMode()).c_str(),
+                          swapchain.PresentQueueTag(), strict_present_order ? 1 : 0, cap_v,
                           BbSysInfo::FormatActiveUpscalerLabel().c_str());
             BbHitchLog::ConfigureSession(sess_hdr);
         }
@@ -1601,6 +1630,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             meta_ll_ptr = ll_lbl;
             cached_meta.low_latency = ll_lbl ? ll_lbl : "None";
         }
+        cached_meta.present_queue_tag = swapchain.PresentQueueTag();
+        cached_meta.swapchain_images = swapchain.GetImageCount();
+        cached_meta.strict_present_order = strict_present_order;
         cached_meta.width = extent.width;
         cached_meta.height = extent.height;
         cached_meta.display_hz = BbSettings::MonitorRefreshHz();
@@ -1736,6 +1768,50 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                                       static_cast<unsigned long long>(d_csm_sp),
                                       static_cast<unsigned long long>(d_csm_n));
                     }
+                    char bg_buf[96]{};
+                    {
+                        const int sys_c = BbStats::sensor_sys_cpu_pct.load(std::memory_order_relaxed);
+                        const int proc_c = BbStats::sensor_proc_cpu_pct.load(std::memory_order_relaxed);
+                        const int drv_g = BbStats::sensor_gpu_drv_util_pct.load(std::memory_order_relaxed);
+                        const u32 vp_mb = BbStats::sensor_vram_proc_mb.load(std::memory_order_relaxed);
+                        const u32 vs_mb = BbStats::sensor_vram_sys_mb.load(std::memory_order_relaxed);
+                        const u32 rp_mb = BbStats::sensor_ram_proc_mb.load(std::memory_order_relaxed);
+                        const u32 rs_mb = BbStats::sensor_ram_sys_mb.load(std::memory_order_relaxed);
+                        int bpos = 0;
+                        auto add_bg = [&](const char* fmt_s, auto... args) {
+                            if (bpos == 0) {
+                                bpos += std::snprintf(bg_buf, sizeof(bg_buf), " bg[");
+                            } else if (bpos < int(sizeof(bg_buf)) - 2) {
+                                bg_buf[bpos++] = ' ';
+                                bg_buf[bpos] = '\0';
+                            }
+                            if (bpos < int(sizeof(bg_buf)) - 2) {
+                                bpos += std::snprintf(bg_buf + bpos,
+                                                      sizeof(bg_buf) - std::size_t(bpos), fmt_s,
+                                                      args...);
+                            }
+                        };
+                        if (sys_c >= 0 && proc_c >= 0) {
+                            add_bg("cpu=%d%%(s%d%%)", std::max(0, sys_c - proc_c), sys_c);
+                        } else if (sys_c >= 0) {
+                            add_bg("scpu=%d%%", sys_c);
+                        }
+                        if (drv_g >= 0) {
+                            add_bg("sgpu=%d%%", drv_g);
+                        }
+                        if (vp_mb > 0 && vs_mb > 0) {
+                            const double bg_v = double(vs_mb > vp_mb ? (vs_mb - vp_mb) : 0u) / 1024.0;
+                            add_bg("vram=%.1fG", bg_v);
+                        }
+                        if (rp_mb > 0 && rs_mb > 0) {
+                            const double bg_r = double(rs_mb > rp_mb ? (rs_mb - rp_mb) : 0u) / 1024.0;
+                            add_bg("ram=%.1fG", bg_r);
+                        }
+                        if (bpos > 0 && bpos < int(sizeof(bg_buf)) - 1) {
+                            bg_buf[bpos++] = ']';
+                            bg_buf[bpos] = '\0';
+                        }
+                    }
                     char prev_buf[64]{};
                     pres_dt_ring.Format(prev_buf, sizeof(prev_buf));
                     BbStats::LogHitch(
@@ -1743,7 +1819,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                         "(%s=%.2f %s=%.2f wait_q=%.2f | w_sub=%.2f w_ren=%.2f gpu_busy=%.2f "
                         "pace=%.2f [over=+%.2f] acq=%.2f rec=%.2f | q=%u cush=%.2f | "
                         "gc=%llu pso_in=%llu tex=%llu[%.1fM] | pipe[main=%.2f gnm=%.2f sb=%.2f] "
-                        "nvml=%lldms[%.2fms]%s)\n",
+                        "nvml=%lldms[%.2fms]%s%s)\n",
                         BbHitchLog::CauseName(cause), fnum, pm.dt_ms, loc.c_str(), prev_buf,
                         post_blit_pace ? "flush" : "prev_flush", pm.flush_ms,
                         post_blit_pace ? "pres" : "prev_pres", pm.pres_ms, pm.wait_q_ms,
@@ -1752,7 +1828,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                         static_cast<unsigned long long>(d_gc_freed),
                         static_cast<unsigned long long>(pso_inflight),
                         static_cast<unsigned long long>(d_imgs), d_img_mib, pm.main_ms, pm.gnm_ms,
-                        pm.sb_ms, nvml_age_ms, double(nvml_dur_ns) / 1e6, csm_buf);
+                        pm.sb_ms, nvml_age_ms, double(nvml_dur_ns) / 1e6, bg_buf, csm_buf);
                 }
                 pres_dt_ring.Push(float(double(dt_ns) / 1e6));
                 if (dt_ns < 200'000'000ull) {

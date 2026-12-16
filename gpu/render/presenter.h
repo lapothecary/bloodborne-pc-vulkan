@@ -48,8 +48,9 @@ struct Frame {
     vk::Fence present_done{};
     vk::Semaphore ready_semaphore{};
     u64 ready_tick = 0;
-    u64 present_id = 0;   ///< monotonic low-latency frame ID (Reflex / Anti-Lag 2)
-    u64 sim_start_ns = 0; ///< monotonic simulation-start timestamp (for p98 present pacing)
+    u64 present_id = 0;     ///< monotonic low-latency frame ID (Reflex / Anti-Lag 2)
+    u64 sim_start_ns = 0;   ///< monotonic simulation-start timestamp (for p98 present pacing)
+    u64 blit_order_seq = 0; ///< shared-gfx strict `Draw(N) -> Blit(N) -> Draw(N+1)` gate sequence
     bool is_hdr = false;
     u8 id = 0;
     /// Frame generation: interpolated frames before this one, encoded identically (shown first).
@@ -146,6 +147,8 @@ private:
     std::mutex free_mutex;
     std::condition_variable free_cv;
     std::deque<u64> recent_frame_ticks; ///< BB_FRAMES_AHEAD bound (PrepareFrame)
+    bool strict_present_order = false;  ///< BB_PRESENT_STRICT_ORDER (shared graphics queue only)
+    u64 next_blit_order_seq = 0;        ///< PrepareFrame monotonic blit-ordering sequence
 
     /// Written by the present thread, read by the command processor thread.
     std::atomic<float> expected_ratio{16.0f / 9.0f};

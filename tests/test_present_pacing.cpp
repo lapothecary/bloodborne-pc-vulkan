@@ -7,6 +7,8 @@
 #include <deque>
 #include <fstream>
 #include <sstream>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 #include "render/present_pacing.h"
@@ -1064,6 +1066,7 @@ void TestFrametimePngChartRender() {
     ci.gpu_name = "NVIDIA GeForce RTX 3080";
     ci.cpu_name = "AMD Ryzen 9 5950X 16-Core Processor";
     ci.present_mode = "Mailbox";
+    ci.present_queue_tag = "shared-gfx";
     ci.upscaler_label = "Off + RCAS";
     ci.low_latency = "Reflex On";
     ci.location = "Central Yharnam - Iosefka's Clinic [m24_01]";
@@ -1074,18 +1077,48 @@ void TestFrametimePngChartRender() {
     ci.duration_s = 30.0;
     ci.gpu_p50_ms = 5.95;
     ci.until_disp_p50_ms = 5.10;
-    ci.pres_stats = {6.0, 6.0, 6.3, 6.8, 12.4, 98.6, 1.1, 0.2, 0.1, 0.0, 120, 0};
-    ci.disp_stats = {6.0, 6.0, 6.4, 7.0, 12.5, 98.2, 1.3, 0.3, 0.2, 0.0, 120, 0};
+    ci.bg_cpu_pct = 3.0;
+    ci.sys_cpu_pct = 18.0;
+    ci.bg_gpu_pct = 11.0;
+    ci.gpu_drv_util_pct = 98.0;
+    ci.bg_vram_gb = 1.85;
+    ci.vram_sys_gb = 5.70;
+    ci.vram_total_gb = 10.00;
+    ci.bg_ram_gb = 11.40;
+    ci.ram_sys_gb = 16.50;
+    ci.ram_total_gb = 63.90;
+    ci.pres_stats = {6.0, 6.0, 6.3, 6.8, 12.4, 98.6, 1.1, 0.2, 0.1, 0.0, 120, 0, 0, 6.4};
+    ci.disp_stats = {6.0, 6.0, 6.4, 7.0, 12.5, 98.2, 1.3, 0.3, 0.2, 0.0, 120, 0, 0, 6.5};
     for (int i = 0; i < 120; ++i) {
         ci.time_s.push_back(double(i) * 0.25);
         ci.pres_ms.push_back((i == 60) ? 12.4 : 6.0);
         ci.gpu_busy_ms.push_back(5.6);
     }
 
+    // Verify 4-tier smoothness verdict classification & single-hitch demotion guard.
+    {
+        using BbFrameTracePng::ClassifySmoothness;
+        using BbFrameTracePng::SmoothnessTier;
+        BbFrameTracePng::Stats st = ci.pres_stats;
+        assert(ClassifySmoothness(st).tier == SmoothnessTier::Smooth);
+        st.max_diff_ms = 32.0; // Single severe 32 ms freeze demotes 98.6% Smooth -> Slight Stuttering
+        assert(ClassifySmoothness(st).tier == SmoothnessTier::SlightStuttering);
+        st.max_diff_ms = 8.0;
+        st.gt12_pct = 0.30; // >=0.25% >12ms spikes also demotes Smooth -> Slight Stuttering
+        assert(ClassifySmoothness(st).tier == SmoothnessTier::SlightStuttering);
+        st.gt12_pct = 0.0;
+        st.lt2_pct = 91.4;
+        assert(ClassifySmoothness(st).tier == SmoothnessTier::SlightStuttering);
+        st.lt2_pct = 74.2;
+        assert(ClassifySmoothness(st).tier == SmoothnessTier::Stuttering);
+        st.lt2_pct = 35.84;
+        assert(ClassifySmoothness(st).tier == SmoothnessTier::HeavyStuttering);
+    }
+
     std::vector<std::uint8_t> png;
     assert(BbFrameTracePng::RenderFrametimePngBytes(ci, png));
     assert(png.size() > 2048);
-    // Verify PNG signature, IHDR 1600x812, and trailing IEND chunk.
+    // Verify PNG signature, IHDR 1600x834, and trailing IEND chunk.
     static constexpr std::uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     assert(std::memcmp(png.data(), kSig, 8) == 0);
     assert(std::memcmp(png.data() + 12, "IHDR", 4) == 0);
@@ -1093,8 +1126,18 @@ void TestFrametimePngChartRender() {
                             (std::uint32_t(png[18]) << 8) | std::uint32_t(png[19]);
     const std::uint32_t h = (std::uint32_t(png[20]) << 24) | (std::uint32_t(png[21]) << 16) |
                             (std::uint32_t(png[22]) << 8) | std::uint32_t(png[23]);
-    assert(w == 1600u && h == 812u);
+    assert(w == std::uint32_t(BbFrameTracePng::kCanvasWidth) &&
+           h == std::uint32_t(BbFrameTracePng::kCanvasHeight));
     assert(std::memcmp(png.data() + png.size() - 8, "IEND", 4) == 0);
+
+    // Also render Heavy Stuttering + elevated background load variant to ensure clean formatting.
+    ci.pres_stats.lt2_pct = 35.84;
+    ci.pres_stats.diff_gt12_count = 8;
+    ci.bg_cpu_pct = 42.0;
+    ci.bg_gpu_pct = 28.0;
+    std::vector<std::uint8_t> png_heavy;
+    assert(BbFrameTracePng::RenderFrametimePngBytes(ci, png_heavy));
+    assert(png_heavy.size() > 2048);
 }
 
 void TestCliffWatchGateAndPresentTimingStallGuard() {
@@ -1456,6 +1499,177 @@ void TestPresenterFramePoolCapPreventsGpuBoundSawtooth() {
     assert(new_lat + 20.0 < old_lat); // Cuts end-to-end latency by >20 ms
 }
 
+// Regression test for NVIDIA `fam0(shared-gfx)` blit-vs-next-draw queue inversion (`223235.json`):
+// Even with `QueuedPresents <= 1` (2-slot Presenter pool), if `bb:DrawRec` submits `Draw(N+1)` onto
+// the shared graphics queue BEFORE `bb:Present` finishes `AcquireNextImage + RecordPresent` and
+// submits `Blit(N)` (0.07 ms), `fam0` executes `[Draw(N) -> Draw(N+1) -> Blit(N)]`. That causes
+// `F_N` to stall for two frames and `F_{N+1}` to finish immediately (`wgpu ~ 0.3 ms`), firing
+// `<5 ms` bursts into Windows NVIDIA's DXGI layered swapchain and locking into a `4.17 / 4.17 /
+// 11.5 ms` sawtooth (`<2ms: 35.8%`). Enforcing `SharedQueueBlitOrderGate` (`Draw(N) -> Blit(N) ->
+// Draw(N+1)`) eliminates all inversions, absorbs transient Acquire jitter inside `F_N`'s GPU render
+// window with 0 ms GPU bubble, and restores >=98% `<2ms` smoothness.
+void TestSharedQueueBlitOrderGateAndAntiInversionSawtooth() {
+    using namespace Vulkan::PresentPacing;
+
+    // 1. Unit-test SharedQueueBlitOrderGate concurrency, bypass, timeout, and teardown Disable().
+    {
+        SharedQueueBlitOrderGate gate{};
+        assert(gate.WaitUntilSubmitted(0));                  // seq 0: lock-free fast path
+        assert(gate.WaitUntilSubmitted(5, /*bypass=*/true)); // loading-burst bypass
+        assert(!gate.WaitUntilSubmitted(1, false, 5));       // bounded safety timeout
+
+        std::atomic<std::uint64_t> draw_order_violations{0};
+        std::atomic<std::uint64_t> blits_submitted{0};
+        std::thread present_thr([&] {
+            for (std::uint64_t seq = 1; seq <= 40; ++seq) {
+                std::this_thread::sleep_for(std::chrono::microseconds(150));
+                blits_submitted.store(seq, std::memory_order_release);
+                gate.NotifyBlitSubmitted(seq);
+            }
+        });
+        for (std::uint64_t seq = 1; seq <= 40; ++seq) {
+            gate.SetRequiredSeq(seq);
+            const bool ok = gate.WaitUntilSubmitted(seq, false, 100);
+            assert(ok);
+            if (blits_submitted.load(std::memory_order_acquire) < seq) {
+                draw_order_violations.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        present_thr.join();
+        assert(draw_order_violations.load() == 0);
+        assert(gate.CompletedSeq() == 40);
+
+        // Disable() immediately unblocks a waiting submitter (Presenter::~Presenter teardown safety).
+        std::thread teardown_thr([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            gate.Disable();
+        });
+        assert(gate.WaitUntilSubmitted(999, false, 200));
+        teardown_thr.join();
+    }
+
+    // 2. Discrete-event simulation of NVIDIA RTX 3080 `fam0(shared-gfx)` + 4-image DXGI layered
+    //    swapchain at Cap 240 (4.167 ms), GPU render = 5.85 ms, Blit = 0.07 ms, 2 Frame slots.
+    auto simulate_fam0 = [](bool strict_blit_order) {
+        constexpr std::uint64_t kCapNs = 4'166'667ull; // 240 Hz
+        constexpr std::uint64_t kGpuDrawNs = Ms(5.85);
+        constexpr std::uint64_t kBlitNs = Ms(0.07);
+        constexpr std::uint64_t kBaseAcqNs = Ms(0.25);
+        constexpr std::uint64_t kRecNs = Ms(0.08);
+        constexpr std::uint64_t kStageBPrepNs = Ms(1.80); // CPU prep time for F_{N+2} after Release
+
+        Pacer pacer{};
+        std::uint64_t fam0_tail_ns = kGpuDrawNs; // F_0 draw finishes at 5.85 ms
+        std::uint64_t cur_draw_done_ns = kGpuDrawNs;
+        // F_1's draw is submitted by Stage B during F_0's GPU run (2-slot pool).
+        std::uint64_t next_draw_ready_ns = Ms(0.20);
+        std::uint64_t pres_now_ns = 0;
+        std::uint64_t prev_pres_ns = 0;
+        std::uint64_t prev_dt_ns = 0;
+        std::uint64_t prev_prev_dt_ns = 0;
+        std::uint32_t inversions = 0;
+        std::uint32_t dxgi_stalls = 0;
+        std::uint32_t smooth_lt2 = 0;
+        std::uint32_t measured = 0;
+        std::uint64_t total_gpu_bubble_ns = 0;
+
+        for (int f = 0; f < 160; ++f) {
+            // Transient Windows DWM/WSI 3.5 ms Acquire jitter at frames 15, 65, 115.
+            std::uint64_t acq_ns = kBaseAcqNs;
+            if (f == 15 || f == 65 || f == 115) {
+                acq_ns = Ms(3.5);
+            }
+            // Windows NVIDIA DXGI layered backpressure: presenting <5 ms bursts triggers a 4.8 ms
+            // Acquire/Present stall on the following frame (observed in 94-96% of stalls in 223235).
+            if (prev_dt_ns > 0 &&
+                (prev_dt_ns < Ms(5.0) || (prev_prev_dt_ns > 0 && prev_prev_dt_ns < Ms(5.0)))) {
+                acq_ns = std::max(acq_ns, Ms(4.8));
+                if (f >= 25) {
+                    ++dxgi_stalls;
+                }
+            }
+
+            const std::uint64_t blit_submit_ns = pres_now_ns + acq_ns + kRecNs;
+
+            std::uint64_t blit_done_ns = 0;
+            std::uint64_t next_draw_done_ns = 0;
+
+            if (!strict_blit_order && next_draw_ready_ns < blit_submit_ns) {
+                // Queue inversion: Draw(N+1) lands on fam0 BEFORE Blit(N)!
+                // Blit(N) waits behind Draw(N+1), so F_N stalls ~11.8 ms while Draw(N+1) is
+                // already 100% finished on GPU when F_N presents -> F_{N+1} fires a 4.17 ms burst!
+                if (f >= 25) {
+                    ++inversions;
+                }
+                const std::uint64_t d_start = std::max(next_draw_ready_ns, fam0_tail_ns);
+                next_draw_done_ns = d_start + kGpuDrawNs;
+                fam0_tail_ns = next_draw_done_ns;
+
+                const std::uint64_t b_start = std::max(blit_submit_ns, fam0_tail_ns);
+                blit_done_ns = b_start + kBlitNs;
+                fam0_tail_ns = blit_done_ns;
+            } else {
+                // Strict order: Blit(N) lands right behind Draw(N), THEN Draw(N+1) submits!
+                const std::uint64_t b_start = std::max(blit_submit_ns, cur_draw_done_ns);
+                if (f >= 25 && b_start > cur_draw_done_ns) {
+                    total_gpu_bubble_ns += (b_start - cur_draw_done_ns);
+                }
+                blit_done_ns = b_start + kBlitNs;
+                fam0_tail_ns = std::max(fam0_tail_ns, blit_done_ns);
+
+                const std::uint64_t d_submit =
+                    std::max(next_draw_ready_ns, blit_submit_ns + Ms(0.01));
+                const std::uint64_t d_start = std::max(d_submit, fam0_tail_ns);
+                next_draw_done_ns = d_start + kGpuDrawNs;
+                fam0_tail_ns = next_draw_done_ns;
+            }
+
+            // bb:Present waits for Blit(N) completion, then runs PresentPacer (Cap 240).
+            const std::uint64_t ready_ns = std::max(blit_submit_ns, blit_done_ns);
+            const std::uint64_t show_ns =
+                pacer.ComputeTarget(0, ready_ns, Mode::FullCap, kCapNs, 1u, nullptr, true);
+            pacer.NoteShown(show_ns);
+            pres_now_ns = show_ns;
+
+            // ReleaseFrame frees the 2nd Frame slot -> Stage B finishes preparing F_{N+2} in 1.8 ms
+            // (so on a normal 0.33 ms Acquire it arrives after Blit(N+1), while on a >=2 ms Acquire
+            // or DXGI stall it arrives BEFORE Blit(N+1) and triggers an inversion without the gate!).
+            next_draw_ready_ns = pres_now_ns + kStageBPrepNs;
+
+            if (prev_pres_ns != 0) {
+                const std::uint64_t dt_ns = pres_now_ns - prev_pres_ns;
+                if (f >= 25) {
+                    const std::uint64_t delta_ns =
+                        dt_ns > prev_dt_ns ? (dt_ns - prev_dt_ns) : (prev_dt_ns - dt_ns);
+                    if (delta_ns < Ms(2.0)) {
+                        ++smooth_lt2;
+                    }
+                    ++measured;
+                }
+                prev_prev_dt_ns = prev_dt_ns;
+                prev_dt_ns = dt_ns;
+            }
+            prev_pres_ns = pres_now_ns;
+            cur_draw_done_ns = next_draw_done_ns;
+        }
+        return std::tuple{inversions, dxgi_stalls, 100.0 * double(smooth_lt2) / double(measured),
+                          double(total_gpu_bubble_ns) / 1e6};
+    };
+
+    const auto [old_inv, old_stalls, old_sm, old_bub] = simulate_fam0(false);
+    const auto [new_inv, new_stalls, new_sm, new_bub] = simulate_fam0(true);
+    (void)old_bub;
+
+    assert(old_inv >= 30u);    // Unordered shared-gfx locks into repeated Draw(N+1) inversions
+    assert(old_stalls >= 30u); // 4.17 ms bursts sustain continuous DXGI backpressure stalls
+    assert(old_sm < 60.0);     // Locks into severe sawtooth (<60% <2ms)
+
+    assert(new_inv == 0u);     // Zero shared-queue blit inversions
+    assert(new_stalls == 0u);  // Zero DXGI <5 ms burst backpressure stalls
+    assert(new_sm >= 99.0);    // 99-100% smooth (<2ms) even across 3.5 ms DWM Acquire blips!
+    assert(new_bub < 0.01);    // 0.00 ms GPU idle bubble (3.5 ms Acquire absorbed inside 5.85 ms GPU!)
+}
+
 } // namespace
 
 int main() {
@@ -1479,6 +1693,7 @@ int main() {
     TestCliffWatchGateAndPresentTimingStallGuard();
     TestHitchLogV2ClassifierRingAndAsyncRotation();
     TestPresenterFramePoolCapPreventsGpuBoundSawtooth();
-    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2/frame-pool-cap): PASS\n");
+    TestSharedQueueBlitOrderGateAndAntiInversionSawtooth();
+    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2/frame-pool-cap/strict-blit-order): PASS\n");
     return 0;
 }

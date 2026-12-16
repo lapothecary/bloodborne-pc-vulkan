@@ -198,6 +198,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
                 active_present_shared_mutex ? "own-comp-shared-rb" : "own-comp";
         }
     }
+    active_present_queue_tag = present_queue_tag;
     const std::array families = {instance.GetGraphicsQueueFamilyIndex(), active_present_family};
     const bool exclusive = families[0] == families[1];
     const auto format = use_hdr ? HdrFormat : sdr_format;

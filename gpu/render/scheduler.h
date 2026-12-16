@@ -28,6 +28,7 @@
 #include "common/unique_function.h"
 #include "render/dynamic_state.h"
 #include "render/gfx_push_state_tracker.h"
+#include "render/present_pacing.h"
 #include "render/record_chunk.h"
 #include "render/vk_breadcrumbs.h"
 #include "vulkan/command_pool.h"
@@ -561,6 +562,17 @@ public:
     /// Waits for any deferred BB_FRAMES_AHEAD tick.
     void WaitPendingFrame();
 
+    /// Shared-graphics-queue strict `Draw(N) -> Blit(N) -> Draw(N+1)` ordering gate.
+    void SetRequiredPresentOrderSeq(u64 seq) noexcept {
+        present_order_gate.SetRequiredSeq(seq);
+    }
+    void NotifyPresentBlitSubmitted(u64 seq) noexcept {
+        present_order_gate.NotifyBlitSubmitted(seq);
+    }
+    void DisablePresentOrderGate() noexcept {
+        present_order_gate.Disable();
+    }
+
     /// Whether a render pass with exactly this state is open.
     /// A render pass instance is open in the command stream.
     [[nodiscard]] bool IsRendering() const noexcept {
@@ -915,6 +927,7 @@ private:
     std::shared_ptr<std::atomic<u64>> deferred_signals_done =
         std::make_shared<std::atomic<u64>>(0);
     std::atomic<u64> pending_frame_wait_tick{0};
+    PresentPacing::SharedQueueBlitOrderGate present_order_gate{};
 };
 
 } // namespace Vulkan

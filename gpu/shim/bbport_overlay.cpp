@@ -5441,7 +5441,8 @@ private:
             if (now >= next_sensor_poll) {
                 do_sensors = true;
                 const bool hud_or_menu =
-                    Visible() || BbSettings::Get().show_fps.load(std::memory_order_relaxed);
+                    Visible() || BbSettings::Get().show_fps.load(std::memory_order_relaxed) ||
+                    BbFrameTrace::ShouldRequestPresentTiming();
                 const int poll_ms = hud_or_menu ? 1500 : 5000;
                 next_sensor_poll = now + std::chrono::milliseconds(poll_ms);
             }
@@ -5473,6 +5474,27 @@ private:
                 sensors.sys_cpu_pct = sys_tmp.sys_cpu_pct;
                 sensors.cpu_clock_mhz = sys_tmp.cpu_clock_mhz;
                 sensors.cpu_temp_c = sys_tmp.cpu_temp_c;
+                auto to_mb = [](float gb) noexcept -> std::uint32_t {
+                    return gb > 0.001f ? static_cast<std::uint32_t>(gb * 1024.0f + 0.5f) : 0u;
+                };
+                BbStats::sensor_proc_cpu_pct.store(sys_tmp.proc_cpu_pct, std::memory_order_relaxed);
+                BbStats::sensor_sys_cpu_pct.store(sys_tmp.sys_cpu_pct, std::memory_order_relaxed);
+                BbStats::sensor_gpu_drv_util_pct.store(tmp.gpu_drv_util_pct,
+                                                       std::memory_order_relaxed);
+                BbStats::sensor_vram_proc_mb.store(to_mb(tmp.vram_proc_gb),
+                                                   std::memory_order_relaxed);
+                BbStats::sensor_vram_sys_mb.store(to_mb(tmp.vram_used_gb),
+                                                  std::memory_order_relaxed);
+                BbStats::sensor_vram_total_mb.store(to_mb(tmp.vram_total_gb),
+                                                    std::memory_order_relaxed);
+                BbStats::sensor_ram_proc_mb.store(sys_tmp.has_ram ? to_mb(sys_tmp.ram_proc_gb) : 0u,
+                                                  std::memory_order_relaxed);
+                BbStats::sensor_ram_sys_mb.store(
+                    sys_tmp.has_ram ? to_mb(sys_tmp.ram_sys_used_gb) : 0u,
+                    std::memory_order_relaxed);
+                BbStats::sensor_ram_total_mb.store(
+                    sys_tmp.has_ram ? to_mb(sys_tmp.ram_sys_total_gb) : 0u,
+                    std::memory_order_relaxed);
             }
 
             if (do_hud_file) {

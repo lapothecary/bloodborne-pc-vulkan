@@ -32,13 +32,53 @@ struct Stats {
     double gt12_pct = 0.0;
     std::uint32_t count = 0;
     std::uint32_t over_20 = 0;
+    std::uint32_t diff_gt12_count = 0;
+    double max_diff_ms = 0.0;
 };
+
+enum class SmoothnessTier : std::uint8_t {
+    Smooth = 0,
+    SlightStuttering = 1,
+    Stuttering = 2,
+    HeavyStuttering = 3,
+};
+
+struct SmoothnessVerdict {
+    SmoothnessTier tier = SmoothnessTier::Smooth;
+    const char* label = "Smooth";
+};
+
+/// 4-tier frame-pacing verdict for the PNG summary badge:
+///   >= 95% (<2ms) -> Smooth (demoted to Slight Stuttering if a severe >=25 ms hitch delta or
+///                    >=0.25% >12 ms spikes occurred so single big freezes don't read as green Smooth)
+///   85%..95%      -> Slight Stuttering
+///   65%..85%      -> Stuttering
+///   < 65%         -> Heavy Stuttering
+inline constexpr SmoothnessVerdict ClassifySmoothness(const Stats& s) noexcept {
+    if (s.lt2_pct < 65.0) {
+        return {SmoothnessTier::HeavyStuttering, "Heavy Stuttering"};
+    }
+    if (s.lt2_pct < 85.0) {
+        return {SmoothnessTier::Stuttering, "Stuttering"};
+    }
+    if (s.lt2_pct < 95.0) {
+        return {SmoothnessTier::SlightStuttering, "Slight Stuttering"};
+    }
+    if (s.max_diff_ms >= 25.0 || s.gt12_pct >= 0.25) {
+        return {SmoothnessTier::SlightStuttering, "Slight Stuttering"};
+    }
+    return {SmoothnessTier::Smooth, "Smooth"};
+}
+
+inline constexpr int kCanvasWidth = 1600;
+inline constexpr int kCanvasHeight = 834;
 
 struct ChartInput {
     std::string timestamp_iso;
     std::string gpu_name;
     std::string cpu_name;
     std::string present_mode;
+    std::string present_queue_tag;
     std::string upscaler_label;
     std::string low_latency;
     std::string location;
@@ -52,6 +92,18 @@ struct ChartInput {
     Stats disp_stats{};
     double gpu_p50_ms = 0.0;
     double until_disp_p50_ms = 0.0;
+
+    // Privacy-safe aggregate background (other apps) vs system resource averages (-1 = unavailable).
+    double bg_cpu_pct = -1.0;
+    double sys_cpu_pct = -1.0;
+    double bg_gpu_pct = -1.0;
+    double gpu_drv_util_pct = -1.0;
+    double bg_vram_gb = -1.0;
+    double vram_sys_gb = 0.0;
+    double vram_total_gb = 0.0;
+    double bg_ram_gb = -1.0;
+    double ram_sys_gb = 0.0;
+    double ram_total_gb = 0.0;
 
     // Parallel per-frame arrays (same length >= 2).
     std::vector<double> time_s;
@@ -78,6 +130,7 @@ inline constexpr Color kLineCap{0x94, 0xA3, 0xB8};
 inline constexpr Color kClipRed{0xDC, 0x26, 0x26};
 inline constexpr Color kGoodGreen{0x16, 0x8A, 0x3E};
 inline constexpr Color kWarnAmber{0xC9, 0x70, 0x06};
+inline constexpr Color kStutterOrange{0xD9, 0x5B, 0x12};
 
 // Exact CapFrameX 5-bucket consecutive-delta palette.
 inline constexpr std::array<Color, 5> kBucketColors{{
@@ -392,17 +445,17 @@ inline bool RenderFrametimePngBytes(const ChartInput& in, std::vector<std::uint8
     const auto& f_reg = BbFrameTracePngFont::kRegular14;
     const auto& f_bold = BbFrameTracePngFont::kBold18;
 
-    constexpr int kW = 1600;
-    constexpr int kH = 812;
+    constexpr int kW = kCanvasWidth;
+    constexpr int kH = kCanvasHeight;
     Canvas c(kW, kH, kBgCanvas);
 
     // =========================================================================
-    // 1. Header Card (Title, Location, Hardware/Mode, Summary Metrics)
+    // 1. Header Card (Title, Location, Hardware/Mode, BG Load, Summary Metrics)
     // =========================================================================
-    c.FillRect(24, 14, kW - 24, 104, kCardFill);
-    c.DrawRectBorder(24, 14, kW - 24, 104, kCardBorder);
+    c.FillRect(24, 14, kW - 24, 126, kCardFill);
+    c.DrawRectBorder(24, 14, kW - 24, 126, kCardBorder);
 
-    c.DrawText(f_bold, 40, 22, "Bloodborne PC Vulkan  -  Frametime Analysis", kTextPrimary);
+    c.DrawText(f_bold, 40, 21, "Bloodborne PC Vulkan  -  Frametime Analysis", kTextPrimary);
 
     std::string right_hdr;
     if (!in.location.empty()) {
@@ -415,57 +468,136 @@ inline bool RenderFrametimePngBytes(const ChartInput& in, std::vector<std::uint8
     if (!right_hdr.empty()) {
         const std::string fit = Ellipsize(f_reg, right_hdr, 840);
         const int rw = Canvas::MeasureText(f_reg, fit);
-        c.DrawText(f_reg, kW - 40 - rw, 26, fit, kTextMuted);
+        c.DrawText(f_reg, kW - 40 - rw, 25, fit, kTextMuted);
     }
 
-    char hw_buf[384]{};
+    char hw_buf[448]{};
     const std::string cap_str = in.fps_cap > 0 ? ("Cap " + std::to_string(in.fps_cap)) : "Uncapped";
+    std::string pmode_str = in.present_mode.empty() ? "Present" : in.present_mode;
+    if (!in.present_queue_tag.empty()) {
+        pmode_str += " (" + in.present_queue_tag + ")";
+    }
     std::snprintf(
         hw_buf, sizeof(hw_buf), "%s  |  %s  |  %ux%u @ %dHz %s  |  %s  |  %s  |  %s",
         in.gpu_name.empty() ? "GPU" : in.gpu_name.c_str(),
         in.cpu_name.empty() ? "CPU" : ShortenHwName(in.cpu_name, 38).c_str(),
-        in.width, in.height, in.display_hz,
-        in.present_mode.empty() ? "Present" : in.present_mode.c_str(),
-        cap_str.c_str(),
+        in.width, in.height, in.display_hz, pmode_str.c_str(), cap_str.c_str(),
         in.upscaler_label.empty() ? "Native" : in.upscaler_label.c_str(),
         in.low_latency.empty() ? "LL Off" : in.low_latency.c_str());
-    c.DrawText(f_reg, 40, 52, Ellipsize(f_reg, hw_buf, kW - 80), kTextMuted);
+    c.DrawText(f_reg, 40, 49, Ellipsize(f_reg, hw_buf, kW - 80), kTextMuted);
+
+    // Privacy-safe aggregate background (other apps) load row (zero foreign process names).
+    std::string bg_line = "BG Load (other apps): ";
+    int bg_parts = 0;
+    auto append_bg = [&](const char* part) {
+        if (bg_parts++ > 0) bg_line += "   |   ";
+        bg_line += part;
+    };
+    char bg_tmp[96]{};
+    if (in.bg_cpu_pct >= 0.0) {
+        if (in.sys_cpu_pct >= 0.0) {
+            std::snprintf(bg_tmp, sizeof(bg_tmp), "CPU %.0f%% (Sys %.0f%%)", in.bg_cpu_pct,
+                          in.sys_cpu_pct);
+        } else {
+            std::snprintf(bg_tmp, sizeof(bg_tmp), "CPU %.0f%%", in.bg_cpu_pct);
+        }
+        append_bg(bg_tmp);
+    } else if (in.sys_cpu_pct >= 0.0) {
+        std::snprintf(bg_tmp, sizeof(bg_tmp), "Sys CPU %.0f%%", in.sys_cpu_pct);
+        append_bg(bg_tmp);
+    }
+    if (in.bg_gpu_pct >= 0.0 && in.gpu_drv_util_pct >= 0.0) {
+        std::snprintf(bg_tmp, sizeof(bg_tmp), "GPU ~%.0f%% (Sys %.0f%%)", in.bg_gpu_pct,
+                      in.gpu_drv_util_pct);
+        append_bg(bg_tmp);
+    } else if (in.gpu_drv_util_pct >= 0.0) {
+        std::snprintf(bg_tmp, sizeof(bg_tmp), "Sys GPU %.0f%%", in.gpu_drv_util_pct);
+        append_bg(bg_tmp);
+    }
+    if (in.bg_vram_gb >= 0.0) {
+        if (in.vram_total_gb > 0.1) {
+            std::snprintf(bg_tmp, sizeof(bg_tmp), "VRAM %.1f GB (Sys %.1f/%.1f GB)", in.bg_vram_gb,
+                          in.vram_sys_gb, in.vram_total_gb);
+        } else {
+            std::snprintf(bg_tmp, sizeof(bg_tmp), "VRAM %.1f GB", in.bg_vram_gb);
+        }
+        append_bg(bg_tmp);
+    } else if (in.vram_total_gb > 0.1 && in.vram_sys_gb > 0.01) {
+        std::snprintf(bg_tmp, sizeof(bg_tmp), "Sys VRAM %.1f/%.1f GB", in.vram_sys_gb,
+                      in.vram_total_gb);
+        append_bg(bg_tmp);
+    }
+    if (in.bg_ram_gb >= 0.0) {
+        if (in.ram_total_gb > 0.1) {
+            std::snprintf(bg_tmp, sizeof(bg_tmp), "RAM %.1f GB (Sys %.1f/%.1f GB)", in.bg_ram_gb,
+                          in.ram_sys_gb, in.ram_total_gb);
+        } else {
+            std::snprintf(bg_tmp, sizeof(bg_tmp), "RAM %.1f GB", in.bg_ram_gb);
+        }
+        append_bg(bg_tmp);
+    } else if (in.ram_total_gb > 0.1 && in.ram_sys_gb > 0.01) {
+        std::snprintf(bg_tmp, sizeof(bg_tmp), "Sys RAM %.1f/%.1f GB", in.ram_sys_gb,
+                      in.ram_total_gb);
+        append_bg(bg_tmp);
+    }
+    if (bg_parts == 0) {
+        bg_line += "sensors unavailable";
+    }
+    const bool bg_elevated =
+        (in.bg_cpu_pct >= 25.0) || (in.bg_gpu_pct >= 20.0) ||
+        (in.vram_total_gb > 0.1 && (in.vram_sys_gb / in.vram_total_gb) >= 0.92);
+    c.DrawText(f_reg, 40, 72, Ellipsize(f_reg, bg_line, kW - 80),
+               bg_elevated ? kWarnAmber : kTextMuted);
+
+    const SmoothnessVerdict verdict = ClassifySmoothness(in.pres_stats);
+    Color badge_col = kGoodGreen;
+    switch (verdict.tier) {
+    case SmoothnessTier::Smooth:
+        badge_col = kGoodGreen;
+        break;
+    case SmoothnessTier::SlightStuttering:
+        badge_col = kWarnAmber;
+        break;
+    case SmoothnessTier::Stuttering:
+        badge_col = kStutterOrange;
+        break;
+    case SmoothnessTier::HeavyStuttering:
+        badge_col = kClipRed;
+        break;
+    }
+    char badge[80]{};
+    std::snprintf(badge, sizeof(badge), "%s (<2ms: %.2f%%)", verdict.label, in.pres_stats.lt2_pct);
+    const int bw = Canvas::MeasureText(f_reg, badge);
+    const int badge_x0 = kW - 56 - bw;
+    c.FillRect(badge_x0, 95, kW - 36, 119, Color{0xF0, 0xF3, 0xF7});
+    c.DrawRectBorder(badge_x0, 95, kW - 36, 119, badge_col);
+    c.DrawText(f_reg, kW - 46 - bw, 100, badge, badge_col);
 
     const double avg_fps = in.pres_stats.avg > 0.01 ? (1000.0 / in.pres_stats.avg) : 0.0;
-    char m_left[320]{};
+    char m_left[360]{};
     if (in.gpu_p50_ms > 0.01) {
         std::snprintf(
             m_left, sizeof(m_left),
-            "Avg %.1f FPS (%.2f ms)   |   p50 %.2f ms   |   p95 %.2f ms   |   p99 %.2f ms   |   "
-            "max %.2f ms   |   GPU p50 %.2f ms   |   >20ms: %u   |   %zu frames (%.1fs)",
+            "Avg %.1f FPS (%.2f ms)  |  p50 %.2f ms  |  p95 %.2f ms  |  p99 %.2f ms  |  "
+            "max %.2f ms  |  GPU p50 %.2f ms  |  Spikes(>12ms): %u  |  %zu frames (%.1fs)",
             avg_fps, in.pres_stats.avg, in.pres_stats.p50, in.pres_stats.p95, in.pres_stats.p99,
-            in.pres_stats.max_v, in.gpu_p50_ms, in.pres_stats.over_20, in.pres_ms.size(),
+            in.pres_stats.max_v, in.gpu_p50_ms, in.pres_stats.diff_gt12_count, in.pres_ms.size(),
             in.duration_s);
     } else {
         std::snprintf(
             m_left, sizeof(m_left),
-            "Avg %.1f FPS (%.2f ms)   |   p50 %.2f ms   |   p95 %.2f ms   |   p99 %.2f ms   |   "
-            "max %.2f ms   |   >20ms: %u   |   %zu frames (%.1fs)",
+            "Avg %.1f FPS (%.2f ms)  |  p50 %.2f ms  |  p95 %.2f ms  |  p99 %.2f ms  |  "
+            "max %.2f ms  |  Spikes(>12ms): %u  |  %zu frames (%.1fs)",
             avg_fps, in.pres_stats.avg, in.pres_stats.p50, in.pres_stats.p95, in.pres_stats.p99,
-            in.pres_stats.max_v, in.pres_stats.over_20, in.pres_ms.size(), in.duration_s);
+            in.pres_stats.max_v, in.pres_stats.diff_gt12_count, in.pres_ms.size(), in.duration_s);
     }
-    c.DrawText(f_reg, 40, 77, m_left, kTextPrimary);
-
-    char badge[64]{};
-    std::snprintf(badge, sizeof(badge), "Smooth (<2ms): %.2f%%", in.pres_stats.lt2_pct);
-    const Color badge_col = in.pres_stats.lt2_pct >= 95.0
-                                ? kGoodGreen
-                                : (in.pres_stats.lt2_pct >= 80.0 ? kWarnAmber : kClipRed);
-    const int bw = Canvas::MeasureText(f_reg, badge);
-    c.FillRect(kW - 56 - bw, 73, kW - 36, 97, Color{0xF0, 0xF3, 0xF7});
-    c.DrawRectBorder(kW - 56 - bw, 73, kW - 36, 97, badge_col);
-    c.DrawText(f_reg, kW - 46 - bw, 78, badge, badge_col);
+    c.DrawText(f_reg, 40, 100, Ellipsize(f_reg, m_left, std::max(200, badge_x0 - 54)), kTextPrimary);
 
     // =========================================================================
     // 2. Top Card: Present Frametime [ms] & GPU Busy [ms] Time-Series Plot
     // =========================================================================
-    constexpr int kTopY0 = 116;
-    constexpr int kTopY1 = 500;
+    constexpr int kTopY0 = 138;
+    constexpr int kTopY1 = 522;
     c.FillRect(24, kTopY0, kW - 24, kTopY1, kCardFill);
     c.DrawRectBorder(24, kTopY0, kW - 24, kTopY1, kCardBorder);
 
@@ -614,7 +746,7 @@ inline bool RenderFrametimePngBytes(const ChartInput& in, std::vector<std::uint8
     // =========================================================================
     // 3. Bottom Card: CapFrameX Consecutive Frametime Delta Buckets
     // =========================================================================
-    constexpr int kBotY0 = 514;
+    constexpr int kBotY0 = 536;
     constexpr int kBotY1 = kH - 16;
     c.FillRect(24, kBotY0, kW - 24, kBotY1, kCardFill);
     c.DrawRectBorder(24, kBotY0, kW - 24, kBotY1, kCardBorder);

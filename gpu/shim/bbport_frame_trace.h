@@ -36,17 +36,33 @@ struct Meta {
     std::string cpu_name;
     std::string driver_info;
     std::string present_mode;
+    std::string present_queue_tag;
     std::string upscaler_label;
     std::string low_latency;
     std::string location;
     u32 width = 0;
     u32 height = 0;
+    u32 swapchain_images = 0;
     int display_hz = 0;
     u64 hw_refresh_ns = 0;
     int fps_cap = 0;
     bool post_blit_pace = true;
+    bool strict_present_order = false;
     bool present_timing_active = false;
     u32 present_timing_stages = 0;
+    // Privacy-safe aggregate system vs process resource averages over the capture (-1 = n/a).
+    float sys_cpu_pct = -1.0f;
+    float proc_cpu_pct = -1.0f;
+    float bg_cpu_pct = -1.0f;
+    float gpu_drv_util_pct = -1.0f;
+    float vram_proc_gb = 0.0f;
+    float vram_sys_gb = 0.0f;
+    float vram_total_gb = 0.0f;
+    float bg_vram_gb = -1.0f;
+    float ram_proc_gb = 0.0f;
+    float ram_sys_gb = 0.0f;
+    float ram_total_gb = 0.0f;
+    float bg_ram_gb = -1.0f;
 };
 
 struct FrameRecord {

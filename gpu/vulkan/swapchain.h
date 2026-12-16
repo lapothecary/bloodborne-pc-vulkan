@@ -133,6 +133,9 @@ public:
     bool PresentUsesGraphicsQueue() const noexcept {
         return active_present_uses_graphics_queue;
     }
+    const char* PresentQueueTag() const noexcept {
+        return active_present_queue_tag;
+    }
 
 private:
     void ChooseFormat();
@@ -161,6 +164,7 @@ private:
     vk::Queue active_present_queue{};
     u32 active_present_family = 0;
     bool active_present_uses_graphics_queue = true;
+    const char* active_present_queue_tag = "shared-gfx";
     std::mutex* active_present_shared_mutex = nullptr;
     bool present_timing_active = false;
     bool pt_same_clock_as_host = false;

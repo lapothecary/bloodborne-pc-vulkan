@@ -318,6 +318,12 @@ inline std::atomic<std::uint64_t> csm_inval_drawgroup{0};
 inline std::atomic<std::uint64_t> csm_inval_splits{0};
 inline std::atomic<std::uint64_t> csm_static_nodes_built{0};
 inline std::atomic<std::uint64_t> last_nvml_poll_dur_ns{0};
+/// Cached privacy-safe aggregate system vs process resource sensors (updated asynchronously by
+/// bb:Telemetry; zero process enumeration, zero hot-path overhead for bb_hitch.log & FrameTrace).
+inline std::atomic<int> sensor_proc_cpu_pct{-1}, sensor_sys_cpu_pct{-1};
+inline std::atomic<int> sensor_gpu_drv_util_pct{-1};
+inline std::atomic<std::uint32_t> sensor_vram_proc_mb{0}, sensor_vram_sys_mb{0}, sensor_vram_total_mb{0};
+inline std::atomic<std::uint32_t> sensor_ram_proc_mb{0}, sensor_ram_sys_mb{0}, sensor_ram_total_mb{0};
 inline std::atomic<std::uint64_t> last_main_frame_dt_ns{0};
 inline std::atomic<std::uint64_t> last_gnm_flip_dt_ns{0};
 inline std::atomic<std::uint64_t> last_stageb_flip_dt_ns{0};

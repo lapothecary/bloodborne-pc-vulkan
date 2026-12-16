@@ -1217,6 +1217,10 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         SubmitAsync(info);
         return;
     }
+    if (const u64 req_present_seq = present_order_gate.RequiredSeq(); req_present_seq != 0) {
+        present_order_gate.WaitUntilSubmitted(
+            req_present_seq, BbStats::loading_burst.load(std::memory_order_relaxed));
+    }
     std::unique_lock<std::mutex> lk;
     if (!uses_dedicated_present_queue) {
         lk = std::unique_lock<std::mutex>{submit_mutex};
@@ -1330,28 +1334,34 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
     info.AddSignal(work_semaphore.Handle(), tick);
     // Goes out once the commands handed over before it are recorded (an ordered task: in order
     // with the other submissions and after the copies and signals queued before it).
-    RecordOrdered([this, submitted = batch, info = std::move(info), tick]() mutable {
-        BbCopy::WaitAsync();
-        std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
-        u32 count = 0;
-        for (const auto cmdbuf : submitted->segments) {
-            if (cmdbuf) {
-                cmdbufs[count++] = cmdbuf;
+    const u64 req_present_seq = present_order_gate.RequiredSeq();
+    RecordOrdered(
+        [this, submitted = batch, info = std::move(info), tick, req_present_seq]() mutable {
+            BbCopy::WaitAsync();
+            if (req_present_seq != 0) {
+                present_order_gate.WaitUntilSubmitted(
+                    req_present_seq, BbStats::loading_burst.load(std::memory_order_relaxed));
             }
-        }
-        {
-            std::unique_lock<std::mutex> lk;
-    if (!uses_dedicated_present_queue) {
-        lk = std::unique_lock<std::mutex>{submit_mutex};
-    }
-            QueueSubmit({cmdbufs.data(), count}, info);
-        }
-        BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
-        submitted_tick.store(tick, std::memory_order_release);
-        Common::AtomicNotifyAll(submitted_tick);
-        std::scoped_lock lk{recorder_mutex};
-        free_batches.push_back(submitted);
-    });
+            std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
+            u32 count = 0;
+            for (const auto cmdbuf : submitted->segments) {
+                if (cmdbuf) {
+                    cmdbufs[count++] = cmdbuf;
+                }
+            }
+            {
+                std::unique_lock<std::mutex> lk;
+                if (!uses_dedicated_present_queue) {
+                    lk = std::unique_lock<std::mutex>{submit_mutex};
+                }
+                QueueSubmit({cmdbufs.data(), count}, info);
+            }
+            BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
+            submitted_tick.store(tick, std::memory_order_release);
+            Common::AtomicNotifyAll(submitted_tick);
+            std::scoped_lock lk{recorder_mutex};
+            free_batches.push_back(submitted);
+        });
     KickRecording(true);
     AllocateWorkerCommandBuffers();
     CarryResume(false);

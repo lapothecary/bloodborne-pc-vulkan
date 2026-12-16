@@ -383,6 +383,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PRESENT_FRAMES` | =N (2..8): override Presenter intermediate Frame pool size (default `frames_ahead + 1 = 2` when `BB_FRAMES_AHEAD > 0`, else `max(swapchain + 2, 5)`) |
 | `BB_PRESENT_PACE` | =0: disable pipelined p98 / VBlank-safe output present pacing on bb:Present (default 1) |
 | `BB_PRESENT_POST_BLIT` | =0: legacy pre-blit pacing order (sleep before blit submit); default 1 submits present blit immediately before GPU wait and pacing sleep |
+| `BB_PRESENT_STRICT_ORDER` | =0: disable strict `Draw(N) -> Blit(N) -> Draw(N+1)` queue ordering gate on shared graphics/present queues (default 1 on `shared-gfx`, 0 on dedicated present queues) |
 | `BB_PRESENT_PRIORITY` | =1: opt-in (default off): raise Windows Present/Vblank threads to HIGHEST (never TIME_CRITICAL) |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
 | `BB_PRESENT_TIMING` | =0: disable VK_EXT_present_timing hardware scanout timestamp feedback on supported GPUs (default 1) |

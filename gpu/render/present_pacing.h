@@ -22,9 +22,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace Vulkan::PresentPacing {
 
@@ -834,5 +838,101 @@ inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchai
     }
     return std::max<std::uint32_t>(swapchain_images + 2u, 5u);
 }
+
+/// Strict `Draw(N) -> Blit(N) -> Draw(N+1) -> Blit(N+1)` queue-ordering gate for GPUs whose
+/// swapchain present blit shares the draw graphics queue (e.g. NVIDIA `fam0(shared-gfx)`).
+///
+/// Without this gate, while `bb:Present` finishes `vkQueuePresentKHR(N-1)` + `AcquireNextImage` +
+/// `RecordPresent(N)` (~0.4-0.5 ms), `Stage B` + `bb:DrawRec` frequently submit `Draw(N+1)` onto
+/// `fam0` AHEAD of `Blit(N)` (0.07 ms). `fam0` then runs `[Draw(N) -> Draw(N+1) -> Blit(N)]`, so
+/// `N` waits for two full frames and `N+1` finishes immediately (`wgpu ~ 0.3 ms`), firing
+/// back-to-back `4.17 ms` bursts into Windows NVIDIA's DXGI layered swapchain and locking into a
+/// self-sustaining `4.17 / 4.17 / 11.5 ms` `Acquire`/`Present` sawtooth.
+///
+/// Proof of zero deadlock:
+///   - Frame `N`'s own draw batches capture `required_seq <= N - 1` BEFORE `PrepareFrame(N)`
+///     advances `required_seq = N` (after `draw_scheduler.Flush()`).
+///   - `bb:Present` for Frame `N` waits only on `draw_scheduler.WaitSubmitted(F_N.ready_tick)`
+///     (which belongs strictly to `seq <= N - 1`, never blocked by `seq == N`), submits `Blit(N)`,
+///     and immediately notifies `completed_seq = N` (with `ReleaseFrame` and `Disable()` as safety
+///     nets for skipped frames and shutdown).
+///   - `Stage B` never blocks on this gate; only `bb:DrawRec` waits right before `vkQueueSubmit`
+///     of `F_{N+1}`'s first batch, leaving `~5+ ms` of GPU overlap headroom on `F_N` (0 ms bubble)
+///     and completely absorbing transient `AcquireNextImage` jitter inside `F_N`'s GPU render time.
+class SharedQueueBlitOrderGate {
+public:
+    static constexpr std::uint32_t kDefaultTimeoutMs = 20u;
+
+    void Reset() noexcept {
+        required_seq_.store(0, std::memory_order_relaxed);
+        completed_seq_.store(0, std::memory_order_relaxed);
+        disabled_.store(false, std::memory_order_relaxed);
+    }
+
+    /// Producer thread (Stage B): advances the blit sequence that subsequent draw batches must
+    /// wait for before submitting onto the shared graphics queue. Call strictly AFTER flushing
+    /// Frame N's final submission so Frame N itself captures `<= N - 1`.
+    void SetRequiredSeq(std::uint64_t seq) noexcept {
+        std::uint64_t prev = required_seq_.load(std::memory_order_relaxed);
+        while (seq > prev && !required_seq_.compare_exchange_weak(
+                                 prev, seq, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    }
+
+    [[nodiscard]] std::uint64_t RequiredSeq() const noexcept {
+        return required_seq_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::uint64_t CompletedSeq() const noexcept {
+        return completed_seq_.load(std::memory_order_acquire);
+    }
+
+    /// Present thread (`bb:Present`): called immediately after `present_scheduler.Flush()` submits
+    /// Frame N's blit onto the shared queue (and in `ReleaseFrame` when a frame is skipped).
+    void NotifyBlitSubmitted(std::uint64_t seq) noexcept {
+        if (seq == 0ull) {
+            return;
+        }
+        std::uint64_t prev = completed_seq_.load(std::memory_order_relaxed);
+        while (seq > prev && !completed_seq_.compare_exchange_weak(
+                                 prev, seq, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+        if (seq > prev) {
+            std::scoped_lock lk{mutex_};
+            cv_.notify_all();
+        }
+    }
+
+    /// Teardown hook (called at the very top of `Presenter::~Presenter` before `Finish()`).
+    void Disable() noexcept {
+        disabled_.store(true, std::memory_order_release);
+        std::scoped_lock lk{mutex_};
+        cv_.notify_all();
+    }
+
+    /// Recording/submit thread (`bb:DrawRec`): waits outside `submit_mutex` until Frame `req_seq`'s
+    /// present blit has been submitted onto the shared queue. Returns true if satisfied cleanly,
+    /// false if released by the safety timeout.
+    bool WaitUntilSubmitted(std::uint64_t req_seq, bool bypass = false,
+                            std::uint32_t timeout_ms = kDefaultTimeoutMs) noexcept {
+        if (req_seq == 0ull || bypass ||
+            completed_seq_.load(std::memory_order_acquire) >= req_seq ||
+            disabled_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::unique_lock lk{mutex_};
+        return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+            return completed_seq_.load(std::memory_order_acquire) >= req_seq ||
+                   disabled_.load(std::memory_order_acquire);
+        });
+    }
+
+private:
+    std::atomic<std::uint64_t> required_seq_{0};
+    std::atomic<std::uint64_t> completed_seq_{0};
+    std::atomic<bool> disabled_{false};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+};
 
 } // namespace Vulkan::PresentPacing

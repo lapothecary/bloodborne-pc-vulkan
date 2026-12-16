@@ -21,6 +21,7 @@
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
 #include "bbport_system_info.h"
+#include "bbport_toggles.h"
 #include "common/path_util.h"
 
 namespace BbFrameTrace {
@@ -49,7 +50,9 @@ struct SeriesStats {
     double lt8_pct = 0.0;
     double lt12_pct = 0.0;
     double gt12_pct = 0.0;
+    double max_diff_ms = 0.0;
     u32 count = 0;
+    u32 diff_gt12_count = 0;
     u32 over_20 = 0;
     u32 over_25 = 0;
     u32 over_33 = 0;
@@ -91,8 +94,10 @@ SeriesStats ComputeStats(const std::vector<double>& vals, bool compute_diffs) {
 
     if (compute_diffs && vals.size() > 1) {
         u32 b2 = 0, b4 = 0, b8 = 0, b12 = 0, bgt = 0;
+        double max_d = 0.0;
         for (std::size_t i = 1; i < vals.size(); ++i) {
             const double d = std::fabs(vals[i] - vals[i - 1]);
+            if (d > max_d) max_d = d;
             if (d < 2.0) ++b2;
             else if (d < 4.0) ++b4;
             else if (d < 8.0) ++b8;
@@ -105,6 +110,8 @@ SeriesStats ComputeStats(const std::vector<double>& vals, bool compute_diffs) {
         s.lt8_pct = double(b8) * inv;
         s.lt12_pct = double(b12) * inv;
         s.gt12_pct = double(bgt) * inv;
+        s.diff_gt12_count = bgt;
+        s.max_diff_ms = max_d;
     }
     return s;
 }
@@ -156,6 +163,99 @@ Meta g_active_meta{};
 std::string g_start_location;
 std::vector<StoredFrame> g_frames;
 std::unordered_map<u64, u32> g_pid_to_index;
+
+// Present-thread accumulator for privacy-safe aggregate system/background resource sensors
+// (reads cached lock-free BbStats::sensor_* atomics updated asynchronously by bb:Telemetry).
+struct BgLoadAccum {
+    double sum_sys_cpu = 0.0, sum_proc_cpu = 0.0, sum_bg_cpu = 0.0;
+    u32 n_sys_cpu = 0, n_bg_cpu = 0;
+    double sum_gpu_drv = 0.0;
+    u32 n_gpu_drv = 0;
+    double sum_vram_proc_mb = 0.0, sum_vram_sys_mb = 0.0, sum_vram_tot_mb = 0.0, sum_bg_vram_mb = 0.0;
+    u32 n_vram = 0, n_bg_vram = 0;
+    double sum_ram_proc_mb = 0.0, sum_ram_sys_mb = 0.0, sum_ram_tot_mb = 0.0, sum_bg_ram_mb = 0.0;
+    u32 n_ram = 0, n_bg_ram = 0;
+
+    void Reset() noexcept {
+        *this = BgLoadAccum{};
+    }
+
+    void Sample() noexcept {
+        const int sys_c = BbStats::sensor_sys_cpu_pct.load(std::memory_order_relaxed);
+        const int proc_c = BbStats::sensor_proc_cpu_pct.load(std::memory_order_relaxed);
+        if (sys_c >= 0) {
+            sum_sys_cpu += double(sys_c);
+            ++n_sys_cpu;
+            if (proc_c >= 0) {
+                sum_proc_cpu += double(proc_c);
+                sum_bg_cpu += double(std::max(0, sys_c - proc_c));
+                ++n_bg_cpu;
+            }
+        }
+        const int gpu_u = BbStats::sensor_gpu_drv_util_pct.load(std::memory_order_relaxed);
+        if (gpu_u >= 0) {
+            sum_gpu_drv += double(gpu_u);
+            ++n_gpu_drv;
+        }
+        const u32 vp = BbStats::sensor_vram_proc_mb.load(std::memory_order_relaxed);
+        const u32 vs = BbStats::sensor_vram_sys_mb.load(std::memory_order_relaxed);
+        const u32 vt = BbStats::sensor_vram_total_mb.load(std::memory_order_relaxed);
+        if (vs > 0 || vt > 0) {
+            sum_vram_proc_mb += double(vp);
+            sum_vram_sys_mb += double(vs);
+            sum_vram_tot_mb += double(vt);
+            ++n_vram;
+            if (vp > 0 && vs > 0) {
+                sum_bg_vram_mb += double(vs > vp ? (vs - vp) : 0u);
+                ++n_bg_vram;
+            }
+        }
+        const u32 rp = BbStats::sensor_ram_proc_mb.load(std::memory_order_relaxed);
+        const u32 rs = BbStats::sensor_ram_sys_mb.load(std::memory_order_relaxed);
+        const u32 rt = BbStats::sensor_ram_total_mb.load(std::memory_order_relaxed);
+        if (rs > 0 && rt > 0) {
+            sum_ram_proc_mb += double(rp);
+            sum_ram_sys_mb += double(rs);
+            sum_ram_tot_mb += double(rt);
+            ++n_ram;
+            if (rp > 0) {
+                sum_bg_ram_mb += double(rs > rp ? (rs - rp) : 0u);
+                ++n_bg_ram;
+            }
+        }
+    }
+
+    void ApplyTo(Meta& m) const noexcept {
+        constexpr double kInv1024 = 1.0 / 1024.0;
+        if (n_sys_cpu > 0) {
+            m.sys_cpu_pct = float(sum_sys_cpu / double(n_sys_cpu));
+        }
+        if (n_bg_cpu > 0) {
+            m.proc_cpu_pct = float(sum_proc_cpu / double(n_bg_cpu));
+            m.bg_cpu_pct = float(sum_bg_cpu / double(n_bg_cpu));
+        }
+        if (n_gpu_drv > 0) {
+            m.gpu_drv_util_pct = float(sum_gpu_drv / double(n_gpu_drv));
+        }
+        if (n_vram > 0) {
+            m.vram_proc_gb = float((sum_vram_proc_mb / double(n_vram)) * kInv1024);
+            m.vram_sys_gb = float((sum_vram_sys_mb / double(n_vram)) * kInv1024);
+            m.vram_total_gb = float((sum_vram_tot_mb / double(n_vram)) * kInv1024);
+        }
+        if (n_bg_vram > 0) {
+            m.bg_vram_gb = float((sum_bg_vram_mb / double(n_bg_vram)) * kInv1024);
+        }
+        if (n_ram > 0) {
+            m.ram_proc_gb = float((sum_ram_proc_mb / double(n_ram)) * kInv1024);
+            m.ram_sys_gb = float((sum_ram_sys_mb / double(n_ram)) * kInv1024);
+            m.ram_total_gb = float((sum_ram_tot_mb / double(n_ram)) * kInv1024);
+        }
+        if (n_bg_ram > 0) {
+            m.bg_ram_gb = float((sum_bg_ram_mb / double(n_bg_ram)) * kInv1024);
+        }
+    }
+};
+BgLoadAccum g_bg_accum{};
 
 // Auto-capture via BB_TRACE_FRAMES=<sec> (starts once gameplay draws >= 80 for 3 seconds).
 bool g_env_checked = false;
@@ -292,12 +392,21 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
             "    \"%s\": {\"count\": %u, \"avg\": %.3f, \"p50\": %.3f, \"p95\": %.3f, "
             "\"p99\": %.3f, \"p99_9\": %.3f, \"max\": %.3f, \"sd\": %.3f, "
             "\"diff_lt2_pct\": %.2f, \"diff_lt4_pct\": %.2f, \"diff_lt8_pct\": %.2f, "
-            "\"diff_lt12_pct\": %.2f, \"diff_gt12_pct\": %.2f, "
-            "\"over_20ms\": %u, \"over_25ms\": %u, \"over_33ms\": %u}%s\n",
+            "\"diff_lt12_pct\": %.2f, \"diff_gt12_pct\": %.2f, \"diff_gt12_count\": %u, "
+            "\"max_diff_ms\": %.3f, \"over_20ms\": %u, \"over_25ms\": %u, \"over_33ms\": %u}%s\n",
             key, s.count, s.avg, s.p50, s.p95, s.p99, s.p99_9, s.max_v, s.sd, s.lt2_pct,
-            s.lt4_pct, s.lt8_pct, s.lt12_pct, s.gt12_pct, s.over_20, s.over_25, s.over_33,
-            comma ? "," : "");
+            s.lt4_pct, s.lt8_pct, s.lt12_pct, s.gt12_pct, s.diff_gt12_count, s.max_diff_ms,
+            s.over_20, s.over_25, s.over_33, comma ? "," : "");
     };
+
+    const double game_gpu_pct =
+        (st_gpu.count > 0 && st_bp.avg > 0.01)
+            ? std::clamp(100.0 * st_gpu.avg / st_bp.avg, 0.0, 100.0)
+            : -1.0;
+    const double bg_gpu_pct =
+        (meta.gpu_drv_util_pct >= 0.0f && game_gpu_pct >= 0.0)
+            ? std::max(0.0, double(meta.gpu_drv_util_pct) - game_gpu_pct)
+            : -1.0;
 
     std::fprintf(fp, "{\n");
     std::fprintf(fp, "  \"Format\": \"bb_vulkan_frame_trace_v1\",\n");
@@ -308,6 +417,8 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
     std::fprintf(fp, "    \"CPU\": \"%s\",\n", JsonEscape(meta.cpu_name).c_str());
     std::fprintf(fp, "    \"Driver\": \"%s\",\n", JsonEscape(meta.driver_info).c_str());
     std::fprintf(fp, "    \"PresentMode\": \"%s\",\n", JsonEscape(meta.present_mode).c_str());
+    std::fprintf(fp, "    \"PresentQueue\": \"%s\",\n", JsonEscape(meta.present_queue_tag).c_str());
+    std::fprintf(fp, "    \"SwapchainImages\": %u,\n", meta.swapchain_images);
     std::fprintf(fp, "    \"Upscaler\": \"%s\",\n", JsonEscape(meta.upscaler_label).c_str());
     std::fprintf(fp, "    \"Resolution\": \"%ux%u\",\n", meta.width, meta.height);
     std::fprintf(fp, "    \"RefreshHz\": %d,\n", meta.display_hz);
@@ -315,8 +426,23 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
     std::fprintf(fp, "    \"FpsCap\": %d,\n", meta.fps_cap);
     std::fprintf(fp, "    \"LowLatency\": \"%s\",\n", JsonEscape(meta.low_latency).c_str());
     std::fprintf(fp, "    \"PostBlitPace\": %d,\n", meta.post_blit_pace ? 1 : 0);
+    std::fprintf(fp, "    \"StrictPresentOrder\": %d,\n", meta.strict_present_order ? 1 : 0);
     std::fprintf(fp, "    \"PresentTimingActive\": %d,\n", meta.present_timing_active ? 1 : 0);
     std::fprintf(fp, "    \"PresentTimingStages\": \"0x%x\",\n", meta.present_timing_stages);
+    std::fprintf(fp, "    \"SysCpuPct\": %.1f,\n", double(meta.sys_cpu_pct));
+    std::fprintf(fp, "    \"ProcCpuPct\": %.1f,\n", double(meta.proc_cpu_pct));
+    std::fprintf(fp, "    \"BgCpuPct\": %.1f,\n", double(meta.bg_cpu_pct));
+    std::fprintf(fp, "    \"GpuDrvUtilPct\": %.1f,\n", double(meta.gpu_drv_util_pct));
+    std::fprintf(fp, "    \"GameGpuPct\": %.1f,\n", game_gpu_pct);
+    std::fprintf(fp, "    \"BgGpuPct\": %.1f,\n", bg_gpu_pct);
+    std::fprintf(fp, "    \"VramProcGb\": %.2f,\n", double(meta.vram_proc_gb));
+    std::fprintf(fp, "    \"VramSysGb\": %.2f,\n", double(meta.vram_sys_gb));
+    std::fprintf(fp, "    \"VramTotalGb\": %.2f,\n", double(meta.vram_total_gb));
+    std::fprintf(fp, "    \"BgVramGb\": %.2f,\n", double(meta.bg_vram_gb));
+    std::fprintf(fp, "    \"RamProcGb\": %.2f,\n", double(meta.ram_proc_gb));
+    std::fprintf(fp, "    \"RamSysGb\": %.2f,\n", double(meta.ram_sys_gb));
+    std::fprintf(fp, "    \"RamTotalGb\": %.2f,\n", double(meta.ram_total_gb));
+    std::fprintf(fp, "    \"BgRamGb\": %.2f,\n", double(meta.bg_ram_gb));
     std::fprintf(fp, "    \"DurationSec\": %.3f,\n", duration_s);
     std::fprintf(fp, "    \"FrameCount\": %zu,\n", frames.size());
     std::fprintf(fp, "    \"HwDisplayTimingCount\": %u\n", hw_disp_count);
@@ -413,6 +539,8 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
             out.gt12_pct = s.gt12_pct;
             out.count = s.count;
             out.over_20 = s.over_20;
+            out.diff_gt12_count = s.diff_gt12_count;
+            out.max_diff_ms = s.max_diff_ms;
             return out;
         };
         BbFrameTracePng::ChartInput ci{};
@@ -420,6 +548,7 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
         ci.gpu_name = meta.gpu_name;
         ci.cpu_name = meta.cpu_name;
         ci.present_mode = meta.present_mode;
+        ci.present_queue_tag = meta.present_queue_tag;
         ci.upscaler_label = meta.upscaler_label;
         ci.low_latency = meta.low_latency;
         ci.location = meta.location;
@@ -432,6 +561,16 @@ void WriteJsonTrace(std::vector<StoredFrame> frames, Meta meta) {
         ci.disp_stats = to_png_stats(st_dc);
         ci.gpu_p50_ms = st_gpu.p50;
         ci.until_disp_p50_ms = st_ud.p50;
+        ci.bg_cpu_pct = double(meta.bg_cpu_pct);
+        ci.sys_cpu_pct = double(meta.sys_cpu_pct);
+        ci.bg_gpu_pct = bg_gpu_pct;
+        ci.gpu_drv_util_pct = double(meta.gpu_drv_util_pct);
+        ci.bg_vram_gb = double(meta.bg_vram_gb);
+        ci.vram_sys_gb = double(meta.vram_sys_gb);
+        ci.vram_total_gb = double(meta.vram_total_gb);
+        ci.bg_ram_gb = double(meta.bg_ram_gb);
+        ci.ram_sys_gb = double(meta.ram_sys_gb);
+        ci.ram_total_gb = double(meta.ram_total_gb);
         ci.time_s.reserve(frames.size());
         ci.pres_ms.reserve(frames.size());
         ci.gpu_busy_ms.reserve(frames.size());
@@ -489,6 +628,8 @@ void FinalizeAndLaunchWriter() {
     g_stop_requested.store(false, std::memory_order_relaxed);
     std::vector<StoredFrame> out_frames = std::move(g_frames);
     Meta out_meta = g_active_meta;
+    g_bg_accum.ApplyTo(out_meta);
+    g_bg_accum.Reset();
     if (out_meta.cpu_name.empty()) {
         out_meta.cpu_name = BbSysInfo::CpuBrandString();
     }
@@ -583,6 +724,7 @@ void OnFramePresented(const FrameRecord& rec, const Meta& meta, bool menu_open) 
                 g_frames.reserve(12000);
                 g_pid_to_index.clear();
                 g_pid_to_index.reserve(12000);
+                g_bg_accum.Reset();
                 g_record_start_ns = rec.present_ts_ns;
                 g_active_meta = meta;
                 g_start_location = BbGuestHooks::CurrentLocationLabel();
@@ -617,6 +759,7 @@ void OnFramePresented(const FrameRecord& rec, const Meta& meta, bool menu_open) 
             g_frames.reserve(12000);
             g_pid_to_index.clear();
             g_pid_to_index.reserve(12000);
+            g_bg_accum.Reset();
             g_record_start_ns = rec.present_ts_ns;
             g_active_meta = meta;
             g_start_location = BbGuestHooks::CurrentLocationLabel();
@@ -642,6 +785,7 @@ void OnFramePresented(const FrameRecord& rec, const Meta& meta, bool menu_open) 
     StoredFrame sf{};
     sf.rec = rec;
     g_frames.push_back(sf);
+    g_bg_accum.Sample();
     if (rec.timing_present_id != 0) {
         g_pid_to_index[rec.timing_present_id] = idx;
     }
