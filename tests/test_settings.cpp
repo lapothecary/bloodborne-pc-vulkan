@@ -644,6 +644,126 @@ int main() {
         const std::size_t n_dead = BbLampBonfire::ExtractBossEntityIdsFromEmevdBuffers(
             views.data(), 2u, nullptr, 0u, dead_boss_ids.data(), dead_boss_ids.size());
         assert(n_dead == 4u);
+
+        // 2b. Boss-linked minions (Pass 3):
+        //   - Chalice Rom (m29 EV 12901690 + EV 12906912): Rom's spiders MUST be protected.
+        //   - Bell Maiden spiders (m29 EV 12901272): Bell Maiden is NOT a boss -> spiders MUST NOT be protected!
+        //   - Story Hemwick Witch Mad Ones (m22 EV 12201800 + EV 12201803 via boss death flag 12201800): MUST be protected.
+        //   - One Reborn Bell Maidens (2004[4] Kill inside boss death event): MUST be protected.
+        //   - Repeatable rb==1 kill event watching a boss flag: MUST NOT match (rb != 0).
+        const auto m29_rom_buf = build_evd({
+            // Boss death event EV 12901690 (arg0 = boss_eid, arg12 = boss_flag)
+            {12901690u, 0u,
+             {
+                 {4u, 0u, {0, 0, 1}},
+                 {2007u, 2u, {1}},
+                 {2003u, 2u, {0, 1}},
+             },
+             {
+                 {0u, 4u, 0u, 4u},
+                 {2u, 0u, 12u, 4u},
+             }},
+            // Rom spider minion kill event EV 12906912 (rb=0: arg0 = boss_eid, arg4 = spider_eid)
+            {12906912u, 0u,
+             {
+                 {4u, 0u, {1, 0, 1}},
+                 {2004u, 5u, {0, 0}},
+                 {2004u, 4u, {0, 0}},
+             },
+             {
+                 {0u, 4u, 0u, 4u},
+                 {1u, 0u, 4u, 4u},
+                 {2u, 0u, 4u, 4u},
+             }},
+            // Non-boss Bell Maiden spider event EV 12901272 (rb=0: arg0 = summoner_eid, arg8 = red_spider_eid)
+            {12901272u, 0u,
+             {
+                 {4u, 0u, {2, 0, 1}},
+                 {2004u, 4u, {0, 1}},
+             },
+             {
+                 {0u, 4u, 0u, 4u},
+                 {1u, 0u, 8u, 4u},
+             }},
+            // Repeatable rb==1 event (must be ignored by Pass 3!)
+            {12905147u, 1u,
+             {
+                 {3u, 0u, {256, 0}},
+                 {2004u, 4u, {0, 1}},
+             },
+             {
+                 {0u, 4u, 4u, 4u},
+                 {1u, 0u, 0u, 4u},
+             }},
+        });
+        const auto rom_submap_buf = build_evd({
+            {0u, 0u,
+             {
+                 // Rom boss (eid=2900100, flag=12901800)
+                 {2000u, 0u, {0, 12901690, 2900100, 0, 0, 12901800}},
+                 // 3 Rom boss spiders (2900110..2900112)
+                 {2000u, 0u, {0, 12906912, 2900100, 2900110, 12905520}},
+                 {2000u, 0u, {1, 12906912, 2900100, 2900111, 12905520}},
+                 {2000u, 0u, {2, 12906912, 2900100, 2900112, 12905520}},
+                 // Regular Bell Maiden (2900500, NOT a boss!) summoning 2 level spiders (2900510..2900511)
+                 {2000u, 0u, {0, 12901272, 2900500, 0, 2900510}},
+                 {2000u, 0u, {1, 12901272, 2900500, 0, 2900511}},
+                 // Repeatable rb==1 regular mob referencing flag 12901800
+                 {2000u, 0u, {0, 12905147, 2900600, 12901800}},
+             },
+             {}},
+        });
+        const auto story_minions_buf = build_evd({
+            // Hemwick Witches EV 12201800 (sets own ev_id flag 12201800 on completion)
+            {12201800u, 0u,
+             {
+                 {4u, 0u, {1, 2200800, 1}},
+                 {2007u, 2u, {1}},
+             },
+             {}},
+            // Hemwick Mad Ones EV 12201803 (rb=0, triggered by flag 12201800)
+            {12201803u, 0u,
+             {
+                 {3u, 0u, {256, 12201800}},
+                 {2004u, 4u, {2200810, 0}},
+                 {2004u, 4u, {2200811, 0}},
+             },
+             {}},
+            // One Reborn EV 12801800 (kills Bell Maidens directly inside boss death event)
+            {12801800u, 0u,
+             {
+                 {4u, 0u, {0, 2800800, 1}},
+                 {2007u, 2u, {1}},
+                 {2004u, 4u, {2800520, 0}},
+             },
+             {}},
+        });
+        const std::array<BbLampBonfire::EmevdBufferView, 3> minion_views = {{
+            {m29_rom_buf.data(), m29_rom_buf.size()},
+            {rom_submap_buf.data(), rom_submap_buf.size()},
+            {story_minions_buf.data(), story_minions_buf.size()},
+        }};
+        std::array<std::int32_t, 64> rom_ids{};
+        const std::size_t n_rom = BbLampBonfire::ExtractBossEntityIdsFromEmevdBuffers(
+            minion_views.data(), minion_views.size(), nullptr, 0u, rom_ids.data(), rom_ids.size());
+        auto has_rom_id = [&](std::int32_t id) {
+            return std::find(rom_ids.begin(), rom_ids.begin() + static_cast<std::ptrdiff_t>(n_rom), id) !=
+                   rom_ids.begin() + static_cast<std::ptrdiff_t>(n_rom);
+        };
+        assert(n_rom == 9u);
+        assert(has_rom_id(2900100)); // Chalice Rom
+        assert(has_rom_id(2900110)); // Rom spider 1
+        assert(has_rom_id(2900111)); // Rom spider 2
+        assert(has_rom_id(2900112)); // Rom spider 3
+        assert(has_rom_id(2200800)); // Witch of Hemwick
+        assert(has_rom_id(2200810)); // Hemwick Mad One 1
+        assert(has_rom_id(2200811)); // Hemwick Mad One 2
+        assert(has_rom_id(2800800)); // The One Reborn
+        assert(has_rom_id(2800520)); // One Reborn Bell Maiden
+        assert(!has_rom_id(2900500)); // Non-boss Bell Maiden must still respawn!
+        assert(!has_rom_id(2900510)); // Non-boss Bell Maiden spider 1 must still respawn!
+        assert(!has_rom_id(2900511)); // Non-boss Bell Maiden spider 2 must still respawn!
+        assert(!has_rom_id(2900600)); // Repeatable rb==1 mob must still respawn!
     }
 
     // 3. Per-instance NpcParam override: boss sharing NpcParam 10127000 with a regular mob gets

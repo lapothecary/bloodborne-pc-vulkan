@@ -521,13 +521,19 @@ struct EmevdArgInstanceView {
 };
 
 // Scans loaded Bloodborne 64-bit EVD\0 buffers (and optional live SprjEmkSystem arg instances)
-// to extract every boss entity_id referenced by:
-//   (1) 2003[11] EnableBossHealthBar (arg offset +4), or
-//   (2) 4[0] IfCharacterDead (arg offset +4) inside an event that displays a boss kill banner
-//       (2007[2] with banner_id 1=PREY SLAUGHTERED, 2=NIGHTMARE SLAIN, or 3=YOU HUNTED).
-// Resolves parameterized cross-file calls from EV 0 / EV 50 (e.g. m29_xx_xx_xx.emevd EV 0 ->
-// m29.emevd EV 12906806 / 12906795 / 12901690 / 12901588) so bosses remain protected even
-// after they have been killed and their runtime event instances have exited.
+// to extract every boss AND boss-linked minion entity_id in the loaded map/Chalice:
+//   Pass 1 identifies boss events via `2003[11]` (EnableBossHealthBar) and `2007[2]` (banner_id
+//   1=PREY SLAUGHTERED, 2=NIGHTMARE SLAIN, 3=YOU HUNTED — excluding lever banner 15), harvesting
+//   boss entity IDs (`2003[11]`, `4[0]`, `2004[4]` inside boss death events), boss death flags
+//   (`ev_id` and `2003[2](flag, 1)`), and parameterized call slots.
+//   Pass 2 resolves parameterized cross-file calls from EV 0 / EV 50 (`2000[0]`/`2000[6]`) plus
+//   any active runtime arg instances so bosses stay detected after death.
+//   Pass 3 identifies `rb == 0` boss-linked minion kill events (`2004[4] Kill(minion, ...)`) gated
+//   by a primary boss entity ID (`4[0]`/`4[2]`/`4[14]`) or boss death flag (`3[0]`/`1003[1,2,101]`)
+//   — e.g. Chalice Rom's 30 spiders (`m29 EV 12906912`), Story Rom's 30 spiders (`m32 EV 13204050`),
+//   Hemwick Mad Ones (`m22 EV 12201803`), and Chalice boss adds (`m29 EV 12904027/12904862/12904866`)
+//   — while strictly excluding non-boss summoners such as Bell Maiden spiders (`m29 EV 12901272`)
+//   and regular level spiders/mobs.
 inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* buffers,
                                                         std::size_t buffer_count,
                                                         const EmevdArgInstanceView* extra_args,
@@ -569,7 +575,7 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
     };
 
     std::size_t out_count = 0;
-    auto push_boss_eid = [&](std::int32_t eid) noexcept {
+    auto push_out_eid = [&](std::int32_t eid) noexcept {
         if (eid <= 0 || eid == Vma::LocalPlayerEntityId || out_count >= max_out) {
             return;
         }
@@ -581,32 +587,70 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
         out_ids[out_count++] = eid;
     };
 
-    struct BossParamSlot {
-        std::uint32_t ev_id   = 0;
-        std::uint32_t src_off = 0;
-    };
-    std::array<BossParamSlot, 256> param_slots{};
-    std::size_t param_slot_count = 0;
-    auto push_param_slot = [&](std::uint32_t ev_id, std::uint32_t src_off) noexcept {
-        if (param_slot_count >= param_slots.size()) {
+    std::array<std::int32_t, 128> boss_flags{};
+    std::size_t boss_flag_count = 0;
+    auto push_boss_flag = [&](std::int32_t fl) noexcept {
+        if (fl < 10000000 || boss_flag_count >= boss_flags.size()) {
             return;
         }
-        for (std::size_t i = 0; i < param_slot_count; ++i) {
-            if (param_slots[i].ev_id == ev_id && param_slots[i].src_off == src_off) {
+        for (std::size_t i = 0; i < boss_flag_count; ++i) {
+            if (boss_flags[i] == fl) {
                 return;
             }
         }
-        param_slots[param_slot_count++] = {ev_id, src_off};
+        boss_flags[boss_flag_count++] = fl;
+    };
+    auto is_boss_flag = [&](std::int32_t fl) noexcept -> bool {
+        if (fl < 10000000) {
+            return false;
+        }
+        for (std::size_t i = 0; i < boss_flag_count; ++i) {
+            if (boss_flags[i] == fl) {
+                return true;
+            }
+        }
+        return false;
     };
 
-    // Pass 1: identify all boss events (2003[11] or 2007[2](1..3)), harvest direct entity IDs,
-    // and collect parameterized boss entity_id slots for cross-file resolution.
-    for (std::size_t f = 0; f < buffer_count; ++f) {
-        const std::uint8_t* buf = buffers[f].data;
-        const std::size_t buf_len = buffers[f].size;
-        std::uint32_t magic = 0;
-        std::uint32_t file_sz_hdr = 0;
-        std::uint64_t ev_cnt = 0, ev_off = 0, ins_off = 0, param_off = 0, arg_off = 0;
+    struct EvParamSlot {
+        std::uint32_t ev_id   = 0;
+        std::uint32_t src_off = 0;
+    };
+    std::array<EvParamSlot, 256> boss_param_slots{};
+    std::size_t boss_param_slot_count = 0;
+    auto push_boss_param = [&](std::uint32_t ev_id, std::uint32_t src_off) noexcept {
+        if (boss_param_slot_count >= boss_param_slots.size()) {
+            return;
+        }
+        for (std::size_t i = 0; i < boss_param_slot_count; ++i) {
+            if (boss_param_slots[i].ev_id == ev_id && boss_param_slots[i].src_off == src_off) {
+                return;
+            }
+        }
+        boss_param_slots[boss_param_slot_count++] = {ev_id, src_off};
+    };
+
+    std::array<EvParamSlot, 128> flag_param_slots{};
+    std::size_t flag_param_slot_count = 0;
+    auto push_flag_param = [&](std::uint32_t ev_id, std::uint32_t src_off) noexcept {
+        if (flag_param_slot_count >= flag_param_slots.size()) {
+            return;
+        }
+        for (std::size_t i = 0; i < flag_param_slot_count; ++i) {
+            if (flag_param_slots[i].ev_id == ev_id && flag_param_slots[i].src_off == src_off) {
+                return;
+            }
+        }
+        flag_param_slots[flag_param_slot_count++] = {ev_id, src_off};
+    };
+
+    auto parse_evd_header = [&](const EmevdBufferView& v, std::size_t& file_sz,
+                                std::uint64_t& ev_cnt, std::uint64_t& ev_off,
+                                std::uint64_t& ins_off, std::uint64_t& param_off,
+                                std::uint64_t& arg_off) noexcept -> bool {
+        const std::uint8_t* buf = v.data;
+        const std::size_t buf_len = v.size;
+        std::uint32_t magic = 0, file_sz_hdr = 0;
         if (!read_u32(buf, buf_len, 0x00u, magic) || magic != 0x00445645u ||
             !read_u32(buf, buf_len, 0x0Cu, file_sz_hdr) || file_sz_hdr < 0x90u ||
             file_sz_hdr > buf_len ||
@@ -615,9 +659,21 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
             !read_u64(buf, file_sz_hdr, 0x28u, ins_off) ||
             !read_u64(buf, file_sz_hdr, 0x58u, param_off) ||
             !read_u64(buf, file_sz_hdr, 0x78u, arg_off)) {
+            return false;
+        }
+        file_sz = file_sz_hdr;
+        return true;
+    };
+
+    // Pass 1: identify all boss events (2003[11] or 2007[2](1..3)), harvest direct entity IDs
+    // and boss death flags, and collect parameterized slots for cross-file resolution.
+    for (std::size_t f = 0; f < buffer_count; ++f) {
+        std::size_t file_sz = 0;
+        std::uint64_t ev_cnt = 0, ev_off = 0, ins_off = 0, param_off = 0, arg_off = 0;
+        if (!parse_evd_header(buffers[f], file_sz, ev_cnt, ev_off, ins_off, param_off, arg_off)) {
             continue;
         }
-        const std::size_t file_sz = file_sz_hdr;
+        const std::uint8_t* buf = buffers[f].data;
 
         for (std::uint64_t e = 0; e < ev_cnt; ++e) {
             const std::size_t eo = static_cast<std::size_t>(ev_off + e * 0x30u);
@@ -664,6 +720,222 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                 continue;
             }
 
+            // FromSoft automatically sets an rb==0 event's own ID as a completion flag when it
+            // ends (e.g. m22 EV 12201800 -> flag 12201800, m32 EV 13201800).
+            if (has_prey_banner && ev_id >= 10000000ull && ev_id <= 0x7FFFFFFFull) {
+                push_boss_flag(static_cast<std::int32_t>(ev_id));
+            }
+
+            for (std::uint64_t j = 0; j < icnt; ++j) {
+                const std::size_t io = static_cast<std::size_t>(ins_off + iboff + j * 0x20u);
+                if (io + 0x20u > file_sz) {
+                    break;
+                }
+                std::uint32_t bank = 0, iid = 0;
+                std::uint64_t asz = 0, aoff = 0;
+                if (!read_u32(buf, file_sz, io + 0x00u, bank) ||
+                    !read_u32(buf, file_sz, io + 0x04u, iid) ||
+                    !read_u64(buf, file_sz, io + 0x08u, asz) ||
+                    !read_u64(buf, file_sz, io + 0x10u, aoff) ||
+                    aoff == ~0ull) {
+                    continue;
+                }
+
+                // Boss entity IDs: 2003[11] (arg+4), 4[0] (arg+4), and 2004[4] Kill (arg+0) inside
+                // boss death events (covers One Reborn Bell Maidens, Living Failures, etc.).
+                std::size_t ent_arg_off = ~std::size_t(0);
+                if (bank == 2003u && iid == 11u) {
+                    ent_arg_off = 4u;
+                } else if (has_prey_banner && bank == 4u && iid == 0u) {
+                    ent_arg_off = 4u;
+                } else if (has_prey_banner && bank == 2004u && iid == 4u) {
+                    ent_arg_off = 0u;
+                }
+                if (ent_arg_off != ~std::size_t(0) &&
+                    asz >= ent_arg_off + 4u && arg_off + aoff + ent_arg_off + 4u <= file_sz) {
+                    std::int32_t eid = 0;
+                    if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + ent_arg_off), eid) &&
+                        eid > 0) {
+                        push_out_eid(eid);
+                    } else if (eid == 0 && pcnt > 0 && pcnt <= 256u) {
+                        for (std::uint64_t p = 0; p < pcnt; ++p) {
+                            const std::size_t po = static_cast<std::size_t>(param_off + pboff + p * 0x20u);
+                            if (po + 0x20u > file_sz) {
+                                break;
+                            }
+                            std::uint64_t p_ins = 0, p_tgt = 0, p_src = 0;
+                            std::uint32_t p_len = 0;
+                            if (read_u64(buf, file_sz, po + 0x00u, p_ins) && p_ins == j &&
+                                read_u64(buf, file_sz, po + 0x08u, p_tgt) && p_tgt == ent_arg_off &&
+                                read_u64(buf, file_sz, po + 0x10u, p_src) && p_src <= 252u &&
+                                read_u32(buf, file_sz, po + 0x18u, p_len) && p_len == 4u) {
+                                push_boss_param(static_cast<std::uint32_t>(ev_id),
+                                                static_cast<std::uint32_t>(p_src));
+                            }
+                        }
+                    }
+                }
+
+                // Boss death flags: 2003[2] SetEventFlag(flag, 1) inside has_prey_banner events.
+                if (has_prey_banner && bank == 2003u && iid == 2u &&
+                    asz >= 8u && arg_off + aoff + 8u <= file_sz) {
+                    std::int32_t fl = 0, val = 0;
+                    if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + 0u), fl) &&
+                        read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + 4u), val) &&
+                        val == 1) {
+                        if (fl >= 10000000) {
+                            push_boss_flag(fl);
+                        } else if (fl == 0 && pcnt > 0 && pcnt <= 256u) {
+                            for (std::uint64_t p = 0; p < pcnt; ++p) {
+                                const std::size_t po = static_cast<std::size_t>(param_off + pboff + p * 0x20u);
+                                if (po + 0x20u > file_sz) {
+                                    break;
+                                }
+                                std::uint64_t p_ins = 0, p_tgt = 0, p_src = 0;
+                                std::uint32_t p_len = 0;
+                                if (read_u64(buf, file_sz, po + 0x00u, p_ins) && p_ins == j &&
+                                    read_u64(buf, file_sz, po + 0x08u, p_tgt) && p_tgt == 0u &&
+                                    read_u64(buf, file_sz, po + 0x10u, p_src) && p_src <= 252u &&
+                                    read_u32(buf, file_sz, po + 0x18u, p_len) && p_len == 4u) {
+                                    push_flag_param(static_cast<std::uint32_t>(ev_id),
+                                                    static_cast<std::uint32_t>(p_src));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2a & 2b: resolve parameterized boss EIDs and boss death flags from EV 0 / EV 50
+    // across all loaded EVD\0 buffers plus any dynamically-launched runtime arg instances.
+    if (boss_param_slot_count > 0 || flag_param_slot_count > 0) {
+        auto resolve_boss_call_args = [&](std::uint32_t target_ev_id, const std::uint8_t* call_args,
+                                          std::size_t call_arg_len) noexcept {
+            for (std::size_t s = 0; s < boss_param_slot_count; ++s) {
+                if (boss_param_slots[s].ev_id == target_ev_id &&
+                    boss_param_slots[s].src_off + 4u <= call_arg_len) {
+                    std::int32_t eid = 0;
+                    if (read_s32(call_args, call_arg_len, boss_param_slots[s].src_off, eid)) {
+                        push_out_eid(eid);
+                    }
+                }
+            }
+            for (std::size_t s = 0; s < flag_param_slot_count; ++s) {
+                if (flag_param_slots[s].ev_id == target_ev_id &&
+                    flag_param_slots[s].src_off + 4u <= call_arg_len) {
+                    std::int32_t fl = 0;
+                    if (read_s32(call_args, call_arg_len, flag_param_slots[s].src_off, fl)) {
+                        push_boss_flag(fl);
+                    }
+                }
+            }
+        };
+
+        for (std::size_t f = 0; f < buffer_count; ++f) {
+            std::size_t file_sz = 0;
+            std::uint64_t ev_cnt = 0, ev_off = 0, ins_off = 0, param_off = 0, arg_off = 0;
+            if (!parse_evd_header(buffers[f], file_sz, ev_cnt, ev_off, ins_off, param_off, arg_off)) {
+                continue;
+            }
+            const std::uint8_t* buf = buffers[f].data;
+            for (std::uint64_t e = 0; e < ev_cnt; ++e) {
+                const std::size_t eo = static_cast<std::size_t>(ev_off + e * 0x30u);
+                if (eo + 0x30u > file_sz) {
+                    break;
+                }
+                std::uint64_t ev_id = 0, icnt = 0, iboff = 0;
+                if (!read_u64(buf, file_sz, eo + 0x00u, ev_id) || (ev_id != 0u && ev_id != 50u) ||
+                    !read_u64(buf, file_sz, eo + 0x08u, icnt) ||
+                    !read_u64(buf, file_sz, eo + 0x10u, iboff) ||
+                    icnt == 0 || icnt > 4096u) {
+                    continue;
+                }
+                for (std::uint64_t j = 0; j < icnt; ++j) {
+                    const std::size_t io = static_cast<std::size_t>(ins_off + iboff + j * 0x20u);
+                    if (io + 0x20u > file_sz) {
+                        break;
+                    }
+                    std::uint32_t bank = 0, iid = 0;
+                    std::uint64_t asz = 0, aoff = 0;
+                    if (!read_u32(buf, file_sz, io + 0x00u, bank) || bank != 2000u ||
+                        !read_u32(buf, file_sz, io + 0x04u, iid) || (iid != 0u && iid != 6u) ||
+                        !read_u64(buf, file_sz, io + 0x08u, asz) || asz < 12u ||
+                        !read_u64(buf, file_sz, io + 0x10u, aoff) || aoff == ~0ull ||
+                        arg_off + aoff + asz > file_sz) {
+                        continue;
+                    }
+                    const std::size_t ab_off = static_cast<std::size_t>(arg_off + aoff);
+                    std::uint32_t target_ev_id = 0;
+                    if (read_u32(buf, file_sz, ab_off + 4u, target_ev_id)) {
+                        resolve_boss_call_args(target_ev_id, buf + ab_off + 8u,
+                                               static_cast<std::size_t>(asz - 8u));
+                    }
+                }
+            }
+        }
+
+        if (extra_args) {
+            for (std::size_t ai = 0; ai < extra_arg_count; ++ai) {
+                const auto& inst = extra_args[ai];
+                if (inst.arg_data && inst.arg_size >= 4u) {
+                    resolve_boss_call_args(inst.ev_id, inst.arg_data, inst.arg_size);
+                }
+            }
+        }
+    }
+
+    // Snapshot primary boss count before Pass 3 so minion matching ONLY triggers on true primary
+    // bosses (never transitively on non-boss summoners such as Bell Maidens in m29 EV 12901272).
+    const std::size_t primary_boss_count = out_count;
+    if (primary_boss_count == 0 && boss_flag_count == 0) {
+        return out_count;
+    }
+    auto is_primary_boss = [&](std::int32_t eid) noexcept -> bool {
+        if (eid <= 0) {
+            return false;
+        }
+        for (std::size_t i = 0; i < primary_boss_count; ++i) {
+            if (out_ids[i] == eid) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Pass 3: identify rb == 0 non-boss events executing `2004[4] Kill(minion, ...)` gated by a
+    // primary boss entity ID (`4[0]`/`4[2]`/`4[14]`) or boss death flag (`3[0]`/`1003[1,2,101]`).
+    // Covers Rom's 30 spider minions (Chalice m29 EV 12906912 & Story m32 EV 13204050), Hemwick
+    // Witch Mad Ones (m22 EV 12201803), and Chalice boss adds (m29 EV 12904027/12904862/12904866)
+    // while keeping non-boss level spiders and Bell Maiden spiders (m29 EV 12901272) respawning.
+    for (std::size_t f = 0; f < buffer_count; ++f) {
+        std::size_t file_sz = 0;
+        std::uint64_t ev_cnt = 0, ev_off = 0, ins_off = 0, param_off = 0, arg_off = 0;
+        if (!parse_evd_header(buffers[f], file_sz, ev_cnt, ev_off, ins_off, param_off, arg_off)) {
+            continue;
+        }
+        const std::uint8_t* buf = buffers[f].data;
+
+        for (std::uint64_t e = 0; e < ev_cnt; ++e) {
+            const std::size_t eo = static_cast<std::size_t>(ev_off + e * 0x30u);
+            if (eo + 0x30u > file_sz) {
+                break;
+            }
+            std::uint64_t ev_id = 0, icnt = 0, iboff = 0, pcnt = 0, pboff = 0;
+            std::uint32_t rb = 0;
+            if (!read_u64(buf, file_sz, eo + 0x00u, ev_id) ||
+                !read_u64(buf, file_sz, eo + 0x08u, icnt) ||
+                !read_u64(buf, file_sz, eo + 0x10u, iboff) ||
+                !read_u64(buf, file_sz, eo + 0x18u, pcnt) ||
+                !read_u64(buf, file_sz, eo + 0x20u, pboff) ||
+                !read_u32(buf, file_sz, eo + 0x28u, rb) ||
+                rb != 0u || icnt == 0 || icnt > 4096u) {
+                continue;
+            }
+
+            bool has_boss_marker = false;
+            bool has_kill = false;
             for (std::uint64_t j = 0; j < icnt; ++j) {
                 const std::size_t io = static_cast<std::size_t>(ins_off + iboff + j * 0x20u);
                 if (io + 0x20u > file_sz) {
@@ -675,77 +947,73 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                     !read_u32(buf, file_sz, io + 0x04u, iid)) {
                     continue;
                 }
-                const bool is_boss_eid_ins =
-                    (bank == 2003u && iid == 11u) ||
-                    (has_prey_banner && bank == 4u && iid == 0u);
-                if (!is_boss_eid_ins) {
-                    continue;
-                }
-                if (!read_u64(buf, file_sz, io + 0x08u, asz) ||
-                    !read_u64(buf, file_sz, io + 0x10u, aoff) ||
-                    asz < 8u || aoff == ~0ull || arg_off + aoff + 8u > file_sz) {
-                    continue;
-                }
-                std::int32_t eid = 0;
-                if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + 4u), eid) &&
-                    eid > 0) {
-                    push_boss_eid(eid);
-                } else if (eid == 0 && pcnt > 0 && pcnt <= 256u) {
-                    for (std::uint64_t p = 0; p < pcnt; ++p) {
-                        const std::size_t po = static_cast<std::size_t>(param_off + pboff + p * 0x20u);
-                        if (po + 0x20u > file_sz) {
-                            break;
-                        }
-                        std::uint64_t p_ins = 0, p_tgt = 0, p_src = 0;
-                        std::uint32_t p_len = 0;
-                        if (read_u64(buf, file_sz, po + 0x00u, p_ins) && p_ins == j &&
-                            read_u64(buf, file_sz, po + 0x08u, p_tgt) && p_tgt == 4u &&
-                            read_u64(buf, file_sz, po + 0x10u, p_src) && p_src <= 252u &&
-                            read_u32(buf, file_sz, po + 0x18u, p_len) && p_len == 4u) {
-                            push_param_slot(static_cast<std::uint32_t>(ev_id),
-                                            static_cast<std::uint32_t>(p_src));
-                        }
+                if (bank == 2003u && iid == 11u) {
+                    has_boss_marker = true;
+                } else if (bank == 2007u && iid == 2u &&
+                           read_u64(buf, file_sz, io + 0x08u, asz) &&
+                           read_u64(buf, file_sz, io + 0x10u, aoff) &&
+                           asz >= 4u && aoff != ~0ull && arg_off + aoff + 4u <= file_sz) {
+                    std::int32_t banner_id = 0;
+                    if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff), banner_id) &&
+                        banner_id >= 1 && banner_id <= 3) {
+                        has_boss_marker = true;
                     }
+                } else if (bank == 2004u && iid == 4u) {
+                    has_kill = true;
                 }
             }
-        }
-    }
-
-    if (param_slot_count == 0) {
-        return out_count;
-    }
-
-    // Pass 2a: resolve parameterized boss event invocations from EV 0 / EV 50 across all loaded
-    // EVD\0 buffers (covers cross-file Chalice calls even after the boss is already dead and its
-    // runtime event instance has exited).
-    for (std::size_t f = 0; f < buffer_count; ++f) {
-        const std::uint8_t* buf = buffers[f].data;
-        const std::size_t buf_len = buffers[f].size;
-        std::uint32_t magic = 0, file_sz_hdr = 0;
-        std::uint64_t ev_cnt = 0, ev_off = 0, ins_off = 0, arg_off = 0;
-        if (!read_u32(buf, buf_len, 0x00u, magic) || magic != 0x00445645u ||
-            !read_u32(buf, buf_len, 0x0Cu, file_sz_hdr) || file_sz_hdr < 0x90u ||
-            file_sz_hdr > buf_len ||
-            !read_u64(buf, file_sz_hdr, 0x10u, ev_cnt) || ev_cnt == 0 || ev_cnt > 4096u ||
-            !read_u64(buf, file_sz_hdr, 0x18u, ev_off) ||
-            !read_u64(buf, file_sz_hdr, 0x28u, ins_off) ||
-            !read_u64(buf, file_sz_hdr, 0x78u, arg_off)) {
-            continue;
-        }
-        const std::size_t file_sz = file_sz_hdr;
-
-        for (std::uint64_t e = 0; e < ev_cnt; ++e) {
-            const std::size_t eo = static_cast<std::size_t>(ev_off + e * 0x30u);
-            if (eo + 0x30u > file_sz) {
-                break;
-            }
-            std::uint64_t ev_id = 0, icnt = 0, iboff = 0;
-            if (!read_u64(buf, file_sz, eo + 0x00u, ev_id) || (ev_id != 0u && ev_id != 50u) ||
-                !read_u64(buf, file_sz, eo + 0x08u, icnt) ||
-                !read_u64(buf, file_sz, eo + 0x10u, iboff) ||
-                icnt == 0 || icnt > 4096u) {
+            if (has_boss_marker || !has_kill) {
                 continue;
             }
+
+            bool lit_trigger_matched = false;
+            std::array<std::uint32_t, 8> trig_eid_params{};
+            std::size_t trig_eid_param_cnt = 0;
+            std::array<std::uint32_t, 8> trig_flag_params{};
+            std::size_t trig_flag_param_cnt = 0;
+            std::array<std::int32_t, 32> kill_lit_eids{};
+            std::size_t kill_lit_cnt = 0;
+            std::array<std::uint32_t, 16> kill_eid_params{};
+            std::size_t kill_eid_param_cnt = 0;
+
+            auto push_u32_uniq = [](auto& arr, std::size_t& cnt, std::uint32_t v) noexcept {
+                if (cnt >= arr.size()) return;
+                for (std::size_t k = 0; k < cnt; ++k) {
+                    if (arr[k] == v) return;
+                }
+                arr[cnt++] = v;
+            };
+            auto push_s32_uniq = [](auto& arr, std::size_t& cnt, std::int32_t v) noexcept {
+                if (v <= 0 || v == Vma::LocalPlayerEntityId || cnt >= arr.size()) return;
+                for (std::size_t k = 0; k < cnt; ++k) {
+                    if (arr[k] == v) return;
+                }
+                arr[cnt++] = v;
+            };
+            auto collect_param_srcs = [&](std::uint64_t ins_idx, std::uint64_t tgt_off,
+                                          auto& dst_arr, std::size_t& dst_cnt) noexcept -> bool {
+                bool found = false;
+                if (pcnt == 0 || pcnt > 256u) {
+                    return false;
+                }
+                for (std::uint64_t p = 0; p < pcnt; ++p) {
+                    const std::size_t po = static_cast<std::size_t>(param_off + pboff + p * 0x20u);
+                    if (po + 0x20u > file_sz) {
+                        break;
+                    }
+                    std::uint64_t p_ins = 0, p_tgt = 0, p_src = 0;
+                    std::uint32_t p_len = 0;
+                    if (read_u64(buf, file_sz, po + 0x00u, p_ins) && p_ins == ins_idx &&
+                        read_u64(buf, file_sz, po + 0x08u, p_tgt) && p_tgt == tgt_off &&
+                        read_u64(buf, file_sz, po + 0x10u, p_src) && p_src <= 252u &&
+                        read_u32(buf, file_sz, po + 0x18u, p_len) && p_len == 4u) {
+                        push_u32_uniq(dst_arr, dst_cnt, static_cast<std::uint32_t>(p_src));
+                        found = true;
+                    }
+                }
+                return found;
+            };
+
             for (std::uint64_t j = 0; j < icnt; ++j) {
                 const std::size_t io = static_cast<std::size_t>(ins_off + iboff + j * 0x20u);
                 if (io + 0x20u > file_sz) {
@@ -753,44 +1021,151 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                 }
                 std::uint32_t bank = 0, iid = 0;
                 std::uint64_t asz = 0, aoff = 0;
-                if (!read_u32(buf, file_sz, io + 0x00u, bank) || bank != 2000u ||
-                    !read_u32(buf, file_sz, io + 0x04u, iid) || (iid != 0u && iid != 6u) ||
-                    !read_u64(buf, file_sz, io + 0x08u, asz) || asz < 12u ||
-                    !read_u64(buf, file_sz, io + 0x10u, aoff) || aoff == ~0ull ||
-                    arg_off + aoff + asz > file_sz) {
+                if (!read_u32(buf, file_sz, io + 0x00u, bank) ||
+                    !read_u32(buf, file_sz, io + 0x04u, iid) ||
+                    !read_u64(buf, file_sz, io + 0x08u, asz) ||
+                    !read_u64(buf, file_sz, io + 0x10u, aoff) ||
+                    aoff == ~0ull) {
                     continue;
                 }
-                const std::size_t ab_off = static_cast<std::size_t>(arg_off + aoff);
-                std::uint32_t target_ev_id = 0;
-                if (!read_u32(buf, file_sz, ab_off + 4u, target_ev_id)) {
-                    continue;
-                }
-                for (std::size_t s = 0; s < param_slot_count; ++s) {
-                    if (param_slots[s].ev_id == target_ev_id &&
-                        8u + param_slots[s].src_off + 4u <= asz) {
-                        std::int32_t eid = 0;
-                        if (read_s32(buf, file_sz, ab_off + 8u + param_slots[s].src_off, eid)) {
-                            push_boss_eid(eid);
+                if (bank == 4u && (iid == 0u || iid == 2u || iid == 14u) &&
+                    asz >= 8u && arg_off + aoff + 8u <= file_sz) {
+                    if (!collect_param_srcs(j, 4u, trig_eid_params, trig_eid_param_cnt)) {
+                        std::int32_t teid = 0;
+                        if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + 4u), teid) &&
+                            is_primary_boss(teid)) {
+                            lit_trigger_matched = true;
+                        }
+                    }
+                } else if (((bank == 3u && iid == 0u) ||
+                            (bank == 1003u && (iid == 1u || iid == 2u || iid == 101u))) &&
+                           asz >= 8u && arg_off + aoff + 8u <= file_sz) {
+                    if (!collect_param_srcs(j, 4u, trig_flag_params, trig_flag_param_cnt)) {
+                        std::int32_t tfl = 0;
+                        if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + 4u), tfl) &&
+                            is_boss_flag(tfl)) {
+                            lit_trigger_matched = true;
+                        }
+                    }
+                } else if (bank == 2004u && iid == 4u &&
+                           asz >= 4u && arg_off + aoff + 4u <= file_sz) {
+                    if (!collect_param_srcs(j, 0u, kill_eid_params, kill_eid_param_cnt)) {
+                        std::int32_t keid = 0;
+                        if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + 0u), keid)) {
+                            push_s32_uniq(kill_lit_eids, kill_lit_cnt, keid);
                         }
                     }
                 }
             }
-        }
-    }
 
-    // Pass 2b: resolve any dynamically-launched runtime arg instances (active events / mods).
-    if (extra_args) {
-        for (std::size_t ai = 0; ai < extra_arg_count; ++ai) {
-            const auto& inst = extra_args[ai];
-            if (!inst.arg_data || inst.arg_size < 4u) {
+            if (kill_lit_cnt == 0 && kill_eid_param_cnt == 0) {
                 continue;
             }
-            for (std::size_t s = 0; s < param_slot_count; ++s) {
-                if (param_slots[s].ev_id == inst.ev_id &&
-                    param_slots[s].src_off + 4u <= inst.arg_size) {
-                    std::int32_t eid = 0;
-                    if (read_s32(inst.arg_data, inst.arg_size, param_slots[s].src_off, eid)) {
-                        push_boss_eid(eid);
+            if (!lit_trigger_matched && trig_eid_param_cnt == 0 && trig_flag_param_cnt == 0) {
+                continue;
+            }
+
+            if (lit_trigger_matched && kill_lit_cnt > 0) {
+                for (std::size_t k = 0; k < kill_lit_cnt; ++k) {
+                    push_out_eid(kill_lit_eids[k]);
+                }
+            }
+            if (kill_eid_param_cnt == 0 && lit_trigger_matched) {
+                continue;
+            }
+
+            const std::uint32_t minion_ev_id = static_cast<std::uint32_t>(ev_id);
+            auto resolve_minion_call = [&](const std::uint8_t* call_args,
+                                           std::size_t call_arg_len) noexcept {
+                bool matched = lit_trigger_matched;
+                if (!matched) {
+                    for (std::size_t k = 0; k < trig_eid_param_cnt; ++k) {
+                        std::int32_t teid = 0;
+                        if (trig_eid_params[k] + 4u <= call_arg_len &&
+                            read_s32(call_args, call_arg_len, trig_eid_params[k], teid) &&
+                            is_primary_boss(teid)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) {
+                    for (std::size_t k = 0; k < trig_flag_param_cnt; ++k) {
+                        std::int32_t tfl = 0;
+                        if (trig_flag_params[k] + 4u <= call_arg_len &&
+                            read_s32(call_args, call_arg_len, trig_flag_params[k], tfl) &&
+                            is_boss_flag(tfl)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) {
+                    return;
+                }
+                for (std::size_t k = 0; k < kill_lit_cnt; ++k) {
+                    push_out_eid(kill_lit_eids[k]);
+                }
+                for (std::size_t k = 0; k < kill_eid_param_cnt; ++k) {
+                    std::int32_t keid = 0;
+                    if (kill_eid_params[k] + 4u <= call_arg_len &&
+                        read_s32(call_args, call_arg_len, kill_eid_params[k], keid)) {
+                        push_out_eid(keid);
+                    }
+                }
+            };
+
+            for (std::size_t cf = 0; cf < buffer_count; ++cf) {
+                std::size_t c_file_sz = 0;
+                std::uint64_t c_ev_cnt = 0, c_ev_off = 0, c_ins_off = 0, c_param_off = 0, c_arg_off = 0;
+                if (!parse_evd_header(buffers[cf], c_file_sz, c_ev_cnt, c_ev_off, c_ins_off,
+                                      c_param_off, c_arg_off)) {
+                    continue;
+                }
+                const std::uint8_t* cbuf = buffers[cf].data;
+                for (std::uint64_t ce = 0; ce < c_ev_cnt; ++ce) {
+                    const std::size_t ceo = static_cast<std::size_t>(c_ev_off + ce * 0x30u);
+                    if (ceo + 0x30u > c_file_sz) {
+                        break;
+                    }
+                    std::uint64_t c_ev_id = 0, c_icnt = 0, c_iboff = 0;
+                    if (!read_u64(cbuf, c_file_sz, ceo + 0x00u, c_ev_id) ||
+                        (c_ev_id != 0u && c_ev_id != 50u) ||
+                        !read_u64(cbuf, c_file_sz, ceo + 0x08u, c_icnt) ||
+                        !read_u64(cbuf, c_file_sz, ceo + 0x10u, c_iboff) ||
+                        c_icnt == 0 || c_icnt > 4096u) {
+                        continue;
+                    }
+                    for (std::uint64_t cj = 0; cj < c_icnt; ++cj) {
+                        const std::size_t cio = static_cast<std::size_t>(c_ins_off + c_iboff + cj * 0x20u);
+                        if (cio + 0x20u > c_file_sz) {
+                            break;
+                        }
+                        std::uint32_t cbank = 0, ciid = 0;
+                        std::uint64_t casz = 0, caoff = 0;
+                        if (!read_u32(cbuf, c_file_sz, cio + 0x00u, cbank) || cbank != 2000u ||
+                            !read_u32(cbuf, c_file_sz, cio + 0x04u, ciid) || (ciid != 0u && ciid != 6u) ||
+                            !read_u64(cbuf, c_file_sz, cio + 0x08u, casz) || casz < 12u ||
+                            !read_u64(cbuf, c_file_sz, cio + 0x10u, caoff) || caoff == ~0ull ||
+                            c_arg_off + caoff + casz > c_file_sz) {
+                            continue;
+                        }
+                        const std::size_t cab_off = static_cast<std::size_t>(c_arg_off + caoff);
+                        std::uint32_t target_ev_id = 0;
+                        if (read_u32(cbuf, c_file_sz, cab_off + 4u, target_ev_id) &&
+                            target_ev_id == minion_ev_id) {
+                            resolve_minion_call(cbuf + cab_off + 8u,
+                                                static_cast<std::size_t>(casz - 8u));
+                        }
+                    }
+                }
+            }
+
+            if (extra_args) {
+                for (std::size_t ai = 0; ai < extra_arg_count; ++ai) {
+                    const auto& inst = extra_args[ai];
+                    if (inst.ev_id == minion_ev_id && inst.arg_data && inst.arg_size >= 4u) {
+                        resolve_minion_call(inst.arg_data, inst.arg_size);
                     }
                 }
             }

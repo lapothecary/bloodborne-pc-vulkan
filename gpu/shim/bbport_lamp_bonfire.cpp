@@ -256,7 +256,7 @@ bool             g_paint_rate_boosted = false;
 s32              g_saved_paint_rate = 1;
 std::array<DisabledEnemySlot, 512> g_disabled_enemy_slots{};
 std::size_t      g_disabled_enemy_count = 0;
-std::array<PerInstanceNpcParamOverride, 128> g_boss_param_overrides{};
+std::array<PerInstanceNpcParamOverride, 256> g_boss_param_overrides{};
 std::size_t      g_boss_param_override_count = 0;
 
 // ---- Safe guest memory helpers ----
