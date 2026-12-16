@@ -628,7 +628,7 @@ private:
         std::uint64_t pres_dt_ns = 0;
     };
 
-    static constexpr std::size_t kRingSize = 16;
+    static constexpr std::size_t kRingSize = 32;
 
     std::uint64_t LookupDt(std::uint64_t pid) const noexcept {
         if (pid == 0ull) {
@@ -703,5 +703,111 @@ private:
     out_pc_latency_us = delta_us;
     return true;
 }
+
+/// Gates Mailbox `cap_at_refresh` VBlank-cliff hardware timing (`VK_EXT_present_timing`) so it
+/// only activates when the game is genuinely paced near the monitor refresh cap (`queued == 0`
+/// and either actively sleeping in PresentPacer or delivering frames within 1.25x of `period_ns`).
+/// Avoids 24/7 per-frame present-timing queries while GPU-bound well below refresh (e.g. 130 FPS
+/// on a 240 Hz monitor).
+class CliffWatchGate {
+public:
+    static constexpr std::uint32_t kArmFrames = 8u;
+    static constexpr std::uint32_t kDisarmMisses = 8u;
+
+    void Reset() noexcept {
+        near_cap_streak_ = 0;
+        miss_streak_ = 0;
+        active_ = false;
+    }
+
+    bool Update(bool eligible, std::uint32_t queued_before, std::uint64_t pace_ns,
+                std::uint64_t frame_dt_ns, std::uint64_t period_ns) noexcept {
+        if (!eligible || period_ns == 0ull) {
+            Reset();
+            return false;
+        }
+        const std::uint64_t near_hi = (period_ns * 125ull) / 100ull;
+        const bool near_cap =
+            (queued_before == 0u) &&
+            (pace_ns > 0ull || (frame_dt_ns > 0ull && frame_dt_ns <= near_hi));
+        if (near_cap) {
+            miss_streak_ = 0;
+            if (near_cap_streak_ < kArmFrames) {
+                ++near_cap_streak_;
+            }
+            if (near_cap_streak_ >= kArmFrames) {
+                active_ = true;
+            }
+        } else {
+            near_cap_streak_ = 0;
+            if (active_) {
+                ++miss_streak_;
+                if (miss_streak_ >= kDisarmMisses) {
+                    active_ = false;
+                    miss_streak_ = 0;
+                }
+            }
+        }
+        return active_;
+    }
+
+    [[nodiscard]] bool Active() const noexcept {
+        return active_;
+    }
+
+private:
+    std::uint32_t near_cap_streak_ = 0;
+    std::uint32_t miss_streak_ = 0;
+    bool active_ = false;
+};
+
+/// Leaky-bucket stall watchdog for `vkGetPastPresentationTimingEXT()`.
+/// Truly non-blocking drivers return in 5-50 us; drivers that serialize against DXGI/GPU
+/// completion stall 5-12 ms per call, backing up all present frames (`q = 5`) and inflating
+/// Reflex PC latency to ~50 ms. Trips permanently for the session after sustained >=1.5 ms
+/// stalls while ignoring isolated one-off OS preemptions.
+class PresentTimingStallGuard {
+public:
+    static constexpr std::uint64_t kStallThresholdNs = 1'500'000ull;       // 1.5 ms
+    static constexpr std::uint64_t kSevereStallThresholdNs = 4'000'000ull; // 4.0 ms
+    static constexpr std::uint64_t kFastCallNs = 500'000ull;               // 0.5 ms
+    static constexpr std::uint32_t kTripStrikes = 6u;
+
+    void Reset() noexcept {
+        strikes_ = 0;
+        tripped_ = false;
+    }
+
+    /// Records the measured wall-clock duration of one `vkGetPastPresentationTimingEXT` call.
+    /// Returns true strictly on the call that newly trips the guard.
+    bool RecordCall(std::uint64_t duration_ns) noexcept {
+        if (tripped_) {
+            return false;
+        }
+        if (duration_ns >= kSevereStallThresholdNs) {
+            strikes_ += 3u;
+        } else if (duration_ns >= kStallThresholdNs) {
+            strikes_ += 2u;
+        } else if (duration_ns <= kFastCallNs && strikes_ > 0u) {
+            --strikes_;
+        }
+        if (strikes_ >= kTripStrikes) {
+            tripped_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool Tripped() const noexcept {
+        return tripped_;
+    }
+    [[nodiscard]] std::uint32_t Strikes() const noexcept {
+        return strikes_;
+    }
+
+private:
+    std::uint32_t strikes_ = 0;
+    bool tripped_ = false;
+};
 
 } // namespace Vulkan::PresentPacing

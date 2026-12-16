@@ -574,6 +574,12 @@ bool ResolutionNeedsRestart();
 void Save();
 /// Reloads bbport.ini if modified externally (e.g. live from the Launcher while the game is running).
 bool ReloadExternalIfModified();
+/// Starts/stops the low-frequency background watcher that stats bbport.ini off the Present thread.
+void StartExternalWatcher();
+void StopExternalWatcher();
+/// Lock-free check (single relaxed atomic load on steady frames) for whether the background watcher
+/// observed an external modification to bbport.ini.
+[[nodiscard]] bool ConsumeExternalIniDirty() noexcept;
 
 /// In-game network bell password (up to 8 UTF-16/UTF-8 characters; CSOptionsData::password).
 std::string GetNetworkPassword();

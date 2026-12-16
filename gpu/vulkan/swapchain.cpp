@@ -13,6 +13,7 @@
 #include <windows.h>
 #endif
 
+#include "bbport_frame_rate.h"
 #include "bbport_settings.h"
 #include "core/emulator_settings.h"
 #include "render/vk_breadcrumbs.h"
@@ -235,7 +236,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
     defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
     defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
     bool want_present_timing = false;
-    if (instance.IsPresentTimingSupported() &&
+    if (!pt_stall_guard.Tripped() && instance.IsPresentTimingSupported() &&
         VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfaceCapabilities2KHR) {
         VkPresentTimingSurfaceCapabilitiesEXT pt_caps{};
         pt_caps.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT;
@@ -565,7 +566,8 @@ bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
     VkPresentId2KHR pid2{};
     VkPresentTimingInfoEXT timing_entry{};
     VkPresentTimingsInfoEXT timings_info{};
-    if (request_timing && present_timing_active && pt_stage_queries != 0) {
+    if (request_timing && present_timing_active && !pt_stall_guard.Tripped() &&
+        pt_stage_queries != 0) {
         timing_pid = ++pt_next_present_id;
         pid2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
         pid2.swapchainCount = 1;
@@ -628,10 +630,14 @@ u32 Swapchain::DrainPresentTimings(std::span<PresentTimingSample> out) {
     defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
     defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
     defined(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
-    if (!present_timing_active || !swapchain || out.empty() ||
+    if (!present_timing_active || pt_stall_guard.Tripped() || !swapchain || out.empty() ||
         !VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingEXT) {
         return 0;
     }
+    static const bool stall_guard_enabled = [] {
+        const char* env = std::getenv("BB_PRESENT_TIMING_GUARD");
+        return !(env && env[0] == '0');
+    }();
     constexpr u32 kMaxBatch = 32;
     constexpr u32 kMaxStages = 4;
     const u32 batch_cap = std::min<u32>(u32(out.size()), kMaxBatch);
@@ -644,7 +650,9 @@ u32 Swapchain::DrainPresentTimings(std::span<PresentTimingSample> out) {
     }
     VkPastPresentationTimingInfoEXT query_info{};
     query_info.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT;
-    query_info.flags = 0;
+    // Allow partial results so the driver never blocks waiting for later pipeline stages to finish
+    // before returning already-available records (keep in-order delivery for cliff detection).
+    query_info.flags = VK_PAST_PRESENTATION_TIMING_ALLOW_PARTIAL_RESULTS_BIT_EXT;
     query_info.swapchain = static_cast<VkSwapchainKHR>(swapchain);
 
     VkPastPresentationTimingPropertiesEXT props{};
@@ -652,8 +660,19 @@ u32 Swapchain::DrainPresentTimings(std::span<PresentTimingSample> out) {
     props.presentationTimingCount = batch_cap;
     props.pPresentationTimings = reports.data();
 
+    const u64 pt_t0 = BbFrameRate::NowMonotonicNs();
     const VkResult res = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingEXT(
         static_cast<VkDevice>(instance.GetDevice()), &query_info, &props);
+    const u64 pt_t1 = BbFrameRate::NowMonotonicNs();
+    const u64 pt_dur_ns = pt_t1 > pt_t0 ? (pt_t1 - pt_t0) : 0ull;
+    if (stall_guard_enabled && pt_stall_guard.RecordCall(pt_dur_ns)) {
+        present_timing_active = false;
+        std::printf(
+            "[PresentTiming] vkGetPastPresentationTimingEXT stalled (%.2f ms) — disabling "
+            "hardware timing polling to protect frametime & latency (BB_PRESENT_TIMING_GUARD=0 to force)\n",
+            double(pt_dur_ns) / 1e6);
+        std::fflush(stdout);
+    }
     if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
         return 0;
     }

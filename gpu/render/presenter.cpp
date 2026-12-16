@@ -129,6 +129,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     last_hdr_meta_peak = BbSettings::Get().hdr_peak_nits.load(std::memory_order_relaxed);
     last_hdr_meta_paper = BbSettings::Get().hdr_paper_white.load(std::memory_order_relaxed);
     BbOverlay::Init(instance, swapchain.GetActiveFormat(), frame_count);
+    BbSettings::StartExternalWatcher();
     if (rasterizer->GetPipelineCache().IsBootBakePending()) {
         RunBootBakeSplashLoop();
     }
@@ -266,6 +267,7 @@ void Presenter::RunBootBakeSplashLoop() {
 }
 
 Presenter::~Presenter() {
+    BbSettings::StopExternalWatcher();
     vblank_watch.Stop();
     BbFrameTrace::Shutdown();
     draw_scheduler.Finish();
@@ -908,7 +910,8 @@ void Presenter::RecordPresent(vk::CommandBuffer cmdbuf, const Frame* frame, vk::
     }
 
     // The port's menu and FPS counter over the frame, at display resolution.
-    BbGameMenu::Poll();
+    // BbGameMenu::Poll() runs post-PresentKHR (after ReleaseFrame) so menu polling / INI saves
+    // never delay present_scheduler.Flush() on the shared graphics queue.
     const bool overlay = BbOverlay::Visible();
     const vk::ImageMemoryBarrier2 after_transfer{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
@@ -1009,8 +1012,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
     static const bool only_interp = std::getenv("BB_FRAME_GEN_ONLY") != nullptr;
     if (only_interp && has_fg) {
         frame->interp_count = 0;
-        PresentImage(frame, frame->interp_images[0], true, 0, true);
-        release();
+        bool released = false;
+        PresentImage(frame, frame->interp_images[0], true, 0, true, !is_reusing_frame, &released);
+        if (!released) {
+            release();
+        }
         return;
     }
     if (has_fg) {
@@ -1055,16 +1061,23 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
                 }
             }
         }
-        PresentImage(frame, {}, true, slot_ns, /*wait_gpu_done=*/!any_interp_shown);
-        release();
+        bool released = false;
+        PresentImage(frame, {}, true, slot_ns, /*wait_gpu_done=*/!any_interp_shown,
+                     !is_reusing_frame, &released);
+        if (!released) {
+            release();
+        }
         return;
     }
-    PresentImage(frame, {}, true, 0, true);
-    release();
+    bool released = false;
+    PresentImage(frame, {}, true, 0, true, !is_reusing_frame, &released);
+    if (!released) {
+        release();
+    }
 }
 
 bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_slot_period_ns,
-                             bool wait_gpu_done) {
+                             bool wait_gpu_done, bool release_after_present, bool* released_out) {
     const u32 width = u32(window.GetWidth());
     const u32 height = u32(window.GetHeight());
     // Nothing to present to while the window is minimised (a 0x0 surface, issue #31).
@@ -1119,7 +1132,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     const u64 enter_ns = BbFrameRate::NowMonotonicNs();
     static PresentPacing::Pacer pacer{};
     static PresentPacing::MailboxCliffDetector cliff_detector{};
+    static PresentPacing::CliffWatchGate cliff_gate{};
     static bool prev_cliff_watch = false;
+    static u32 pt_drain_counter = 0;
     static u64 pres_seen_epoch = 0;
     static u64 prev_rec_end_ns = 0;
     static u64 prev_pres_end_ns = 0;
@@ -1243,6 +1258,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             pres_seen_epoch = epoch;
             pacer.Reset();
             cliff_detector.Reset();
+            cliff_gate.Reset();
+            pt_drain_counter = 0;
             BbFrameRate::ClearPhaseNudge();
         }
         queued_before = BbVideoOut::QueuedPresentCount();
@@ -1363,17 +1380,20 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     u64 pres_t1 = fl_t1;
     u64 pres_ns = 0;
     u64 timing_pid = 0;
-    const bool want_cliff_watch =
+    const bool cliff_eligible =
         !blank && vblank_lock_enabled && pres_paced && pacing.cap_at_refresh && !is_fifo &&
         fg_slot_period_ns == 0ull && swapchain.HasPresentTiming();
+    const bool want_cliff_watch = cliff_eligible && cliff_gate.Active();
     if (prev_cliff_watch && !want_cliff_watch) {
         cliff_detector.Reset();
         pacer.ClearPhaseNudge();
         BbFrameRate::ClearPhaseNudge();
+        pt_drain_counter = 0;
     }
     prev_cliff_watch = want_cliff_watch;
+    const bool trace_req_timing = BbFrameTrace::ShouldRequestPresentTiming();
     const bool req_timing =
-        !blank && (BbFrameTrace::ShouldRequestPresentTiming() || want_cliff_watch);
+        !blank && swapchain.HasPresentTiming() && (trace_req_timing || want_cliff_watch);
     {
         pres_t0 = BbFrameRate::NowMonotonicNs();
         std::unique_lock<std::mutex> lock;
@@ -1397,6 +1417,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             prev_pres_call_ns = pres_ns;
             prev_pres_end_ns = pres_t1;
             cliff_detector.Reset();
+            cliff_gate.Reset();
+            pt_drain_counter = 0;
             pacer.ClearPhaseNudge();
             BbFrameRate::ClearPhaseNudge();
             if (!lock.owns_lock()) {
@@ -1404,6 +1426,15 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             }
             swapchain.Recreate(width, height);
             return false;
+        }
+    }
+    // Release the Frame slot back to Stage B immediately after vkQueuePresentKHR (its present_done
+    // fence was already queued in present_scheduler.Flush, so GetRenderFrame's WaitFence guarantees
+    // GPU safety). None of the post-present telemetry, trace, or menu polling below touches `frame`.
+    if (release_after_present && last) {
+        ReleaseFrame(frame);
+        if (released_out) {
+            *released_out = true;
         }
     }
     // Apply pending Low Latency mode transitions (e.g. AMD Anti-Lag 2 On/Off, FPS-cap auto-pause,
@@ -1421,46 +1452,60 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             (prev_pres_end_ns != 0 && pres_t1 > prev_pres_end_ns)
                 ? (pres_t1 - prev_pres_end_ns)
                 : 0ull;
+        cliff_gate.Update(cliff_eligible, queued_before, pace_ns, trace_dt_ns, active_period_ns);
         if (want_cliff_watch && timing_pid != 0) {
             cliff_detector.NotePresented(timing_pid, trace_dt_ns);
         }
         const bool drain_trace = BbFrameTrace::ShouldDrainPresentTiming();
+        const bool trace_draining_end = drain_trace && !trace_req_timing;
         if ((drain_trace || want_cliff_watch) && swapchain.HasPresentTiming()) {
-            std::array<PresentTimingSample, 32> pt_samples{};
-            const u32 n_pt = swapchain.DrainPresentTimings(pt_samples);
-            if (n_pt > 0) {
-                if (drain_trace) {
-                    BbFrameTrace::OnPresentTimingsDrained(std::span{pt_samples.data(), n_pt});
-                }
-                if (want_cliff_watch) {
-                    for (u32 i = 0; i < n_pt; ++i) {
-                        const auto& s = pt_samples[i];
-                        const u64 disp_ns = s.first_pixel_out_ns != 0 ? s.first_pixel_out_ns
-                                                                      : s.first_pixel_vis_ns;
-                        const auto reason =
-                            cliff_detector.ConsumeTimingSample(s.present_id, disp_ns, active_period_ns);
-                        if (reason != PresentPacing::MailboxCliffDetector::Reason::None &&
-                            queued_before == 0u) {
-                            const u64 step_ns =
-                                active_period_ns /
-                                PresentPacing::MailboxCliffDetector::kNudgeStepDivisor;
-                            const u32 n_frames = PresentPacing::MailboxCliffDetector::kNudgeFrames;
-                            if (step_ns > 0ull) {
-                                pacer.TriggerPhaseNudge(n_frames, step_ns);
-                                BbFrameRate::RequestPhaseNudgeNs(step_ns * u64(n_frames), step_ns);
-                                std::printf(
-                                    "[PresentPacing] Mailbox VBlank cliff (%s, pid=%llu): "
-                                    "nudging phase +%.2f ms over %u frames\n",
-                                    reason == PresentPacing::MailboxCliffDetector::Reason::MailboxDrop
-                                        ? "drop"
-                                        : "2x-scanout",
-                                    static_cast<unsigned long long>(s.present_id),
-                                    double(step_ns * u64(n_frames)) / 1e6, n_frames);
+            // The swapchain present-timing queue holds 64 entries: batch drains (every 8 frames
+            // for cliff watch, every 16 frames for 30s trace recording, every frame during the final
+            // 8-frame trace drain tail) to cut driver query traffic 8x-16x without losing samples.
+            const u32 drain_stride = trace_draining_end ? 1u : (want_cliff_watch ? 8u : 16u);
+            if (++pt_drain_counter >= drain_stride) {
+                pt_drain_counter = 0;
+                std::array<PresentTimingSample, 32> pt_samples{};
+                const u32 n_pt = swapchain.DrainPresentTimings(pt_samples);
+                if (n_pt > 0) {
+                    if (drain_trace) {
+                        BbFrameTrace::OnPresentTimingsDrained(std::span{pt_samples.data(), n_pt});
+                    }
+                    if (want_cliff_watch) {
+                        for (u32 i = 0; i < n_pt; ++i) {
+                            const auto& s = pt_samples[i];
+                            const u64 disp_ns = s.first_pixel_out_ns != 0 ? s.first_pixel_out_ns
+                                                                          : s.first_pixel_vis_ns;
+                            const auto reason = cliff_detector.ConsumeTimingSample(
+                                s.present_id, disp_ns, active_period_ns);
+                            if (reason != PresentPacing::MailboxCliffDetector::Reason::None &&
+                                queued_before == 0u) {
+                                const u64 step_ns =
+                                    active_period_ns /
+                                    PresentPacing::MailboxCliffDetector::kNudgeStepDivisor;
+                                const u32 n_frames =
+                                    PresentPacing::MailboxCliffDetector::kNudgeFrames;
+                                if (step_ns > 0ull) {
+                                    pacer.TriggerPhaseNudge(n_frames, step_ns);
+                                    BbFrameRate::RequestPhaseNudgeNs(step_ns * u64(n_frames),
+                                                                     step_ns);
+                                    std::printf(
+                                        "[PresentPacing] Mailbox VBlank cliff (%s, pid=%llu): "
+                                        "nudging phase +%.2f ms over %u frames\n",
+                                        reason == PresentPacing::MailboxCliffDetector::Reason::
+                                                      MailboxDrop
+                                            ? "drop"
+                                            : "2x-scanout",
+                                        static_cast<unsigned long long>(s.present_id),
+                                        double(step_ns * u64(n_frames)) / 1e6, n_frames);
+                                }
                             }
                         }
                     }
                 }
             }
+        } else {
+            pt_drain_counter = 0;
         }
         static u64 prev_trace_draws = 0;
         static u64 prev_trace_csm_b = 0, prev_trace_csm_f = 0, prev_trace_csm_i = 0;
@@ -1634,6 +1679,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     prev_pres_end_ns = pres_t1;
     if (ll_present_id != 0) {
         LowLatency::PollTimingsIfDue();
+    }
+    if (last) {
+        BbGameMenu::Poll();
     }
     return true;
 }

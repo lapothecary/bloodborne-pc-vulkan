@@ -5,6 +5,8 @@
 #include <cmath>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -262,6 +265,11 @@ std::string network_password_str;
 std::mutex fly_hotkey_mutex;
 std::string fly_hotkey_str;
 std::atomic<long long> last_known_ini_mtime_ns{0};
+std::atomic<bool> external_ini_dirty{false};
+std::mutex external_watcher_mutex;
+std::condition_variable external_watcher_cv;
+bool external_watcher_stop = false;
+std::thread external_watcher_thread;
 
 constexpr const char* kGameLanguages[GameLanguageCount] = {
     "jajp", "engb", "frfr", "itit", "dede", "eses", "esar", "ptbr", "enus", "nlnl", "plpl",
@@ -1868,6 +1876,7 @@ void Save() {
         std::printf("Settings: cannot write %s\n", Path());
     } else {
         last_known_ini_mtime_ns.store(CurrentIniMtimeNs(Path()), std::memory_order_relaxed);
+        external_ini_dirty.store(false, std::memory_order_relaxed);
         if (runtime_pad_reload_bindings) {
             runtime_pad_reload_bindings();
         }
@@ -1877,6 +1886,7 @@ void Save() {
 bool ReloadExternalIfModified() {
     const long long mtime = CurrentIniMtimeNs(Path());
     if (mtime == 0 || mtime == last_known_ini_mtime_ns.load(std::memory_order_relaxed)) {
+        external_ini_dirty.store(false, std::memory_order_relaxed);
         return false;
     }
     FILE* file = std::fopen(Path(), "r");
@@ -1901,12 +1911,58 @@ bool ReloadExternalIfModified() {
     }
     std::fclose(file);
     last_known_ini_mtime_ns.store(mtime, std::memory_order_relaxed);
+    external_ini_dirty.store(false, std::memory_order_relaxed);
     BbFrameRate::SetLimit(v.fps_limit.load());
     BbFrameRate::SetBackgroundLimit(v.background_fps_limit.load());
     if (runtime_pad_reload_bindings) {
         runtime_pad_reload_bindings();
     }
     return true;
+}
+
+void StartExternalWatcher() {
+    std::scoped_lock lk{external_watcher_mutex};
+    if (external_watcher_thread.joinable()) {
+        return;
+    }
+    external_watcher_stop = false;
+    const std::string ini_path{Path()};
+    external_watcher_thread = std::thread([ini_path] {
+        std::unique_lock lock{external_watcher_mutex};
+        while (!external_watcher_stop) {
+            external_watcher_cv.wait_for(lock, std::chrono::milliseconds(500),
+                                         [] { return external_watcher_stop; });
+            if (external_watcher_stop) {
+                break;
+            }
+            lock.unlock();
+            const long long mtime = CurrentIniMtimeNs(ini_path.c_str());
+            if (mtime != 0 && mtime != last_known_ini_mtime_ns.load(std::memory_order_relaxed)) {
+                external_ini_dirty.store(true, std::memory_order_release);
+            }
+            lock.lock();
+        }
+    });
+}
+
+void StopExternalWatcher() {
+    std::thread to_join;
+    {
+        std::scoped_lock lk{external_watcher_mutex};
+        external_watcher_stop = true;
+        to_join = std::move(external_watcher_thread);
+    }
+    external_watcher_cv.notify_all();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
+bool ConsumeExternalIniDirty() noexcept {
+    if (!external_ini_dirty.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return external_ini_dirty.exchange(false, std::memory_order_acq_rel);
 }
 
 float PresetScale(int preset) {

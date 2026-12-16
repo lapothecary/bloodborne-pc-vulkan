@@ -385,6 +385,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PRESENT_PRIORITY` | =1: opt-in (default off): raise Windows Present/Vblank threads to HIGHEST (never TIME_CRITICAL) |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
 | `BB_PRESENT_TIMING` | =0: disable VK_EXT_present_timing hardware scanout timestamp feedback on supported GPUs (default 1) |
+| `BB_PRESENT_TIMING_GUARD` | =0: disable automatic stall watchdog for blocking vkGetPastPresentationTimingEXT driver calls (default 1) |
 | `BB_PRESENT_VBLANK_LOCK` | =0: disable Windows D3DKMTWaitForVerticalBlankEvent FIFO phase lock for integer-divisor FPS caps on non-VRR monitors (default 1) |
 | `BB_PREUPLOAD` | =0 / 1 / 2: background upload of guest GPU memory |
 | `BB_PRIVATE_GUEST_MEMORY` | =1 / 0: zero-bloat private CoW guest memory mapping |

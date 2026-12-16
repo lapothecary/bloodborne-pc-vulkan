@@ -2020,7 +2020,6 @@ BbMenuEngine::CSOptionsData pending_native_options{};
 std::atomic<bool> native_options_dirty{false};
 std::atomic<long long> native_options_dirty_ms{0};
 std::atomic<bool> native_options_bootstrapped{false};
-std::atomic<long long> last_external_ini_poll_ms{0};
 
 BbMenuEngine::CSOptionsData* ActiveSystemOptions() {
     if (!image_base) return nullptr;
@@ -5958,8 +5957,7 @@ void Poll() {
         }
     }
 
-    if (now_ms - last_external_ini_poll_ms.load(std::memory_order_relaxed) >= 400) {
-        last_external_ini_poll_ms.store(now_ms, std::memory_order_relaxed);
+    if (BbSettings::ConsumeExternalIniDirty()) [[unlikely]] {
         if (BbSettings::ReloadExternalIfModified()) {
             BbGuestHooks::ApplyGameEffects();
             if (auto* opt = ActiveSystemOptions()) {

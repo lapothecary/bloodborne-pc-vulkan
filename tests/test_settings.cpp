@@ -446,6 +446,14 @@ int main() {
     assert(BbLampBonfire::ComputeWarpTexId(70002411, 0u) == 24110);
     assert(BbLampBonfire::ComputeWarpTexId(70002411, 7u) == 24113);
 
+    // Background INI watcher lifecycle: starts cleanly, stays quiet on unchanged file, stops cleanly.
+    assert(!BbSettings::ConsumeExternalIniDirty());
+    BbSettings::StartExternalWatcher();
+    BbSettings::StartExternalWatcher(); // idempotent
+    assert(!BbSettings::ConsumeExternalIniDirty());
+    BbSettings::StopExternalWatcher();
+    BbSettings::StopExternalWatcher(); // idempotent
+
     unlink(path);
     std::puts("PASS: settings save keeps other keys, menu position, menu language, controls, HDR10, camera FOV/distance, and native CSOptionsData");
 }

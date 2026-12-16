@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "render/present_pacing.h"
 #include "vulkan/vk_common.h"
 
 namespace Frontend {
@@ -47,7 +48,7 @@ public:
     /// Drains completed VK_EXT_present_timing hardware stage reports (non-blocking, zero heap alloc).
     u32 DrainPresentTimings(std::span<PresentTimingSample> out);
     bool HasPresentTiming() const noexcept {
-        return present_timing_active;
+        return present_timing_active && !pt_stall_guard.Tripped();
     }
     u64 HardwareRefreshDurationNs() const noexcept {
         return pt_refresh_duration_ns;
@@ -163,6 +164,7 @@ private:
     std::mutex* active_present_shared_mutex = nullptr;
     bool present_timing_active = false;
     bool pt_same_clock_as_host = false;
+    PresentPacing::PresentTimingStallGuard pt_stall_guard{};
     u32 pt_stage_queries = 0;
     u64 pt_time_domain_id = 0;
     u64 pt_refresh_duration_ns = 0;

@@ -678,10 +678,20 @@ void OnPresentTimingsDrained(std::span<const Vulkan::PresentTimingSample> sample
             continue;
         }
         auto& sf = g_frames[it->second];
-        sf.hw_queue_end_ns = s.queue_end_ns;
-        sf.hw_dequeued_ns = s.dequeued_ns;
-        sf.hw_display_ns = s.first_pixel_out_ns != 0 ? s.first_pixel_out_ns : s.first_pixel_vis_ns;
-        sf.hw_same_clock = s.same_clock_as_host;
+        if (s.queue_end_ns != 0) {
+            sf.hw_queue_end_ns = s.queue_end_ns;
+        }
+        if (s.dequeued_ns != 0) {
+            sf.hw_dequeued_ns = s.dequeued_ns;
+        }
+        const u64 disp_ns =
+            s.first_pixel_out_ns != 0 ? s.first_pixel_out_ns : s.first_pixel_vis_ns;
+        if (disp_ns != 0) {
+            sf.hw_display_ns = disp_ns;
+        }
+        if (s.same_clock_as_host) {
+            sf.hw_same_clock = true;
+        }
         sf.has_hw_timing =
             (sf.hw_display_ns != 0 || sf.hw_queue_end_ns != 0 || sf.hw_dequeued_ns != 0);
     }

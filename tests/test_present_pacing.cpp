@@ -1094,6 +1094,61 @@ void TestFrametimePngChartRender() {
     assert(std::memcmp(png.data() + png.size() - 8, "IEND", 4) == 0);
 }
 
+void TestCliffWatchGateAndPresentTimingStallGuard() {
+    // 1. CliffWatchGate: GPU-bound 130 FPS on 240 Hz Cap 240 must NEVER arm per-frame timing queries.
+    Vulkan::PresentPacing::CliffWatchGate gate{};
+    constexpr std::uint64_t p240_ns = 4'166'667ull;
+    for (int f = 0; f < 64; ++f) {
+        assert(!gate.Update(/*eligible=*/true, /*queued_before=*/0u, /*pace_ns=*/0ull,
+                            /*frame_dt_ns=*/7'600'000ull, p240_ns));
+        assert(!gate.Active());
+    }
+    // Genuinely cap-paced at 170 Hz (queued == 0, pace_ns > 0) arms after kArmFrames.
+    constexpr std::uint64_t p170_ns = 5'882'353ull;
+    for (std::uint32_t f = 0; f + 1u < Vulkan::PresentPacing::CliffWatchGate::kArmFrames; ++f) {
+        assert(!gate.Update(true, 0u, 3'500'000ull, p170_ns, p170_ns));
+    }
+    assert(gate.Update(true, 0u, 3'500'000ull, p170_ns, p170_ns));
+    assert(gate.Active());
+    // Single transient spike does NOT disarm, but sustained GPU-bound drop disarms cleanly.
+    assert(gate.Update(true, 1u, 0ull, 8'500'000ull, p170_ns));
+    for (std::uint32_t f = 1; f < Vulkan::PresentPacing::CliffWatchGate::kDisarmMisses; ++f) {
+        gate.Update(true, 1u, 0ull, 8'500'000ull, p170_ns);
+    }
+    assert(!gate.Active());
+
+    // 2. PresentTimingStallGuard: ignores isolated one-off OS preemptions, trips rapidly on
+    //    blocking Windows NVIDIA DXGI vkGetPastPresentationTimingEXT calls (continuous or 50/50).
+    Vulkan::PresentPacing::PresentTimingStallGuard guard{};
+    assert(!guard.RecordCall(6'500'000ull)); // one-off OS preemption (+3 strikes)
+    assert(!guard.Tripped());
+    for (int i = 0; i < 4; ++i) {
+        assert(!guard.RecordCall(20'000ull)); // fast calls decay strikes back to 0
+    }
+    assert(guard.Strikes() == 0u && !guard.Tripped());
+
+    // Continuous severe stalls (~7 ms): trips on 2nd call.
+    assert(!guard.RecordCall(7'000'000ull));
+    assert(guard.RecordCall(7'200'000ull));
+    assert(guard.Tripped());
+    assert(!guard.RecordCall(7'200'000ull)); // already tripped: only reports true on transition
+
+    // Alternating 50/50 stalls (7 ms / 0.03 ms): leaky bucket still trips within <= 5 calls.
+    guard.Reset();
+    bool tripped = false;
+    for (int i = 0; i < 6 && !tripped; ++i) {
+        tripped = guard.RecordCall((i % 2 == 0) ? 7'000'000ull : 30'000ull);
+    }
+    assert(tripped && guard.Tripped());
+
+    // Moderate >= 1.5 ms continuous stalls: trips on 3rd call.
+    guard.Reset();
+    assert(!guard.RecordCall(2'000'000ull));
+    assert(!guard.RecordCall(2'000'000ull));
+    assert(guard.RecordCall(2'000'000ull));
+    assert(guard.Tripped());
+}
+
 } // namespace
 
 int main() {
@@ -1114,6 +1169,7 @@ int main() {
     TestReflexIdleGpuSleepGuardAndReportValidation();
     TestMailbox240HzGpuBoundNoPeriod2Oscillation();
     TestFrametimePngChartRender();
-    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart): PASS\n");
+    TestCliffWatchGateAndPresentTimingStallGuard();
+    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard): PASS\n");
     return 0;
 }
