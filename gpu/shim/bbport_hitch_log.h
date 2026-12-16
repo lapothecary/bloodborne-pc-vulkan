@@ -259,7 +259,8 @@ struct RecentDtRing {
 inline void FormatLocalTimeMs(char (&out)[16]) noexcept {
     using namespace std::chrono;
     const auto now = system_clock::now();
-    const auto ms = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
+    const auto raw_ms = duration_cast<milliseconds>(now.time_since_epoch()).count();
+    const unsigned ms = static_cast<unsigned>(((raw_ms % 1000) + 1000) % 1000);
     const std::time_t tt = system_clock::to_time_t(now);
     std::tm tm_local{};
 #ifdef _WIN32
@@ -267,8 +268,10 @@ inline void FormatLocalTimeMs(char (&out)[16]) noexcept {
 #else
     localtime_r(&tt, &tm_local);
 #endif
-    std::snprintf(out, sizeof(out), "%02d:%02d:%02d.%03d", tm_local.tm_hour, tm_local.tm_min,
-                  tm_local.tm_sec, static_cast<int>(ms.count()));
+    const unsigned h = static_cast<unsigned>(std::clamp(tm_local.tm_hour, 0, 23));
+    const unsigned m = static_cast<unsigned>(std::clamp(tm_local.tm_min, 0, 59));
+    const unsigned s = static_cast<unsigned>(std::clamp(tm_local.tm_sec, 0, 60));
+    std::snprintf(out, sizeof(out), "%02u:%02u:%02u.%03u", h, m, s, ms);
 }
 
 inline void FormatLocalDateTime(char (&out)[32]) noexcept {
@@ -281,9 +284,9 @@ inline void FormatLocalDateTime(char (&out)[32]) noexcept {
 #else
     localtime_r(&tt, &tm_local);
 #endif
-    std::snprintf(out, sizeof(out), "%04d-%02d-%02d %02d:%02d:%02d", tm_local.tm_year + 1900,
-                  tm_local.tm_mon + 1, tm_local.tm_mday, tm_local.tm_hour, tm_local.tm_min,
-                  tm_local.tm_sec);
+    if (std::strftime(out, sizeof(out), "%Y-%m-%d %H:%M:%S", &tm_local) == 0) {
+        std::snprintf(out, sizeof(out), "1970-01-01 00:00:00");
+    }
 }
 
 namespace Detail {
