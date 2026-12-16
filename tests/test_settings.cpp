@@ -763,7 +763,99 @@ int main() {
         assert(!has_rom_id(2900500)); // Non-boss Bell Maiden must still respawn!
         assert(!has_rom_id(2900510)); // Non-boss Bell Maiden spider 1 must still respawn!
         assert(!has_rom_id(2900511)); // Non-boss Bell Maiden spider 2 must still respawn!
-        assert(!has_rom_id(2900600)); // Repeatable rb==1 mob must still respawn!
+        assert(!has_rom_id(2900600)); // Repeatable rb==1 flag-only mob must still respawn!
+
+        // 2c. Celestial Emissary (m24_02 EV 12421700 2004[5] Disable + EV 12424770 rb==1 Kill),
+        //     Shadows of Yharnam snakes (m27_00 EV 12704830 rb==1 Kill), and NIGHTMARE SLAIN
+        //     banner 17 (Micolash m26_00 EV 12601800 / Moon Presence / Orphan of Kos) while
+        //     keeping non-boss area Emissaries, banner 16 messages, and non-boss rb==1 summoners
+        //     respawning normally.
+        const auto emissary_shadows_buf = build_evd({
+            // Celestial Emissary EV 12421700: disables 2 adds + 1 spawner via 2004[5](eid, 0)
+            {12421700u, 0u,
+             {
+                 {2004u, 5u, {2420810, 0}},
+                 {2004u, 5u, {2420711, 0}},
+                 {2004u, 5u, {2420712, 0}},
+                 {2004u, 5u, {2420750, 0}},
+                 {4u, 0u, {0, 2420811, 1}},
+                 {2007u, 2u, {1}},
+             },
+             {}},
+            // Celestial Emissary EV 12424770 (rb=1): kills parameterized add (arg+4) when 2420811 dies
+            {12424770u, 1u,
+             {
+                 {4u, 0u, {1, 2420811, 1}},
+                 {2004u, 4u, {0, 1}},
+             },
+             {{1u, 0u, 4u, 4u}}},
+            // Shadows of Yharnam boss death EV 12701800 + rb=1 snake-kill EV 12704830
+            {12701800u, 0u,
+             {
+                 {4u, 0u, {1, 2700800, 1}},
+                 {2007u, 2u, {1}},
+             },
+             {}},
+            {12704830u, 1u,
+             {
+                 {4u, 2u, {1, 2700800, 5, 0}},
+                 {2004u, 4u, {0, 0}},
+             },
+             {{1u, 0u, 0u, 4u}}},
+            // Micolash EV 12601800 using NIGHTMARE SLAIN banner 17 + 2004[5](eid, 0)
+            {12601800u, 0u,
+             {
+                 {2004u, 5u, {2600800, 0}},
+                 {2004u, 5u, {2600801, 0}},
+                 {4u, 0u, {0, 2600800, 1}},
+                 {2007u, 2u, {17}},
+             },
+             {}},
+            // Non-boss banner 16 area message event: must NOT mark 2420714 as a boss!
+            {12405259u, 1u,
+             {
+                 {4u, 0u, {0, 2420714, 1}},
+                 {2007u, 2u, {16}},
+             },
+             {}},
+            // Non-boss rb=1 summoner kill (m29 EV 12906500): summoner 2900516 is NOT a boss!
+            {12906500u, 1u,
+             {
+                 {4u, 0u, {0, 0, 1}},
+                 {2004u, 4u, {0, 1}},
+             },
+             {{0u, 4u, 4u, 4u}, {1u, 0u, 0u, 4u}}},
+            // EV 0 calls
+            {0u, 0u,
+             {
+                 {2000u, 0u, {0, 12424770, 2423713, 2420713}}, // Add caught strictly via rb==1 Kill
+                 {2000u, 0u, {0, 12704830, 2700803}},          // Shadows snake caught via rb==1 Kill
+                 {2000u, 0u, {0, 12906500, 2900517, 2900516}}, // Non-boss summoner add (must NOT match)
+             },
+             {}},
+        });
+        const BbLampBonfire::EmevdBufferView emi_view{emissary_shadows_buf.data(),
+                                                      emissary_shadows_buf.size()};
+        std::array<std::int32_t, 64> emi_ids{};
+        const std::size_t n_emi = BbLampBonfire::ExtractBossEntityIdsFromEmevdBuffers(
+            &emi_view, 1u, nullptr, 0u, emi_ids.data(), emi_ids.size());
+        auto has_emi_id = [&](std::int32_t id) {
+            return std::find(emi_ids.begin(), emi_ids.begin() + static_cast<std::ptrdiff_t>(n_emi), id) !=
+                   emi_ids.begin() + static_cast<std::ptrdiff_t>(n_emi);
+        };
+        assert(has_emi_id(2420810));  // Celestial Emissary phase 1
+        assert(has_emi_id(2420811));  // Celestial Emissary phase 2
+        assert(has_emi_id(2420711));  // Emissary add via 2004[5](0)
+        assert(has_emi_id(2420712));  // Emissary add via 2004[5](0)
+        assert(has_emi_id(2420750));  // Emissary spawner via 2004[5](0)
+        assert(has_emi_id(2420713));  // Emissary add via rb==1 EV 12424770
+        assert(has_emi_id(2700800));  // Shadow of Yharnam
+        assert(has_emi_id(2700803));  // Shadow summoned snake via rb==1 EV 12704830
+        assert(has_emi_id(2600800));  // Micolash via NIGHTMARE SLAIN banner 17
+        assert(has_emi_id(2600801));  // Micolash copy via banner 17 + 2004[5](0)
+        assert(!has_emi_id(2420714)); // Non-boss banner 16 / area Emissary must still respawn!
+        assert(!has_emi_id(2900516)); // Non-boss summoner must still respawn!
+        assert(!has_emi_id(2900517)); // Non-boss summoner add must still respawn!
     }
 
     // 3. Per-instance NpcParam override: boss sharing NpcParam 10127000 with a regular mob gets

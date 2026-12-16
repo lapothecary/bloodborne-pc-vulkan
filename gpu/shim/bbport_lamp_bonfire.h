@@ -522,18 +522,28 @@ struct EmevdArgInstanceView {
 
 // Scans loaded Bloodborne 64-bit EVD\0 buffers (and optional live SprjEmkSystem arg instances)
 // to extract every boss AND boss-linked minion entity_id in the loaded map/Chalice:
-//   Pass 1 identifies boss events via `2003[11]` (EnableBossHealthBar) and `2007[2]` (banner_id
-//   1=PREY SLAUGHTERED, 2=NIGHTMARE SLAIN, 3=YOU HUNTED — excluding lever banner 15), harvesting
-//   boss entity IDs (`2003[11]`, `4[0]`, `2004[4]` inside boss death events), boss death flags
-//   (`ev_id` and `2003[2](flag, 1)`), and parameterized call slots.
+//   Pass 1 identifies boss events via `2003[11]` (EnableBossHealthBar) and `2007[2]` boss death
+//   banners (1=PREY SLAUGHTERED, 2..3, 17=NIGHTMARE SLAIN [Micolash/Moon Presence/Orphan of Kos],
+//   excluding lever banner 15 & area message 16), harvesting boss & boss-add entity IDs (`2003[11]`,
+//   `4[0]`, `2004[4]` Kill, and `2004[5](eid, 0)` DisableCharacter inside boss death events — covers
+//   Celestial Emissary adds `m24_02 EV 12421700`, One Reborn Bell Maidens, Living Failures, Micolash
+//   copies, etc.), boss death flags (`ev_id` and `2003[2](flag, 1)`), and parameterized call slots.
 //   Pass 2 resolves parameterized cross-file calls from EV 0 / EV 50 (`2000[0]`/`2000[6]`) plus
 //   any active runtime arg instances so bosses stay detected after death.
-//   Pass 3 identifies `rb == 0` boss-linked minion kill events (`2004[4] Kill(minion, ...)`) gated
-//   by a primary boss entity ID (`4[0]`/`4[2]`/`4[14]`) or boss death flag (`3[0]`/`1003[1,2,101]`)
-//   — e.g. Chalice Rom's 30 spiders (`m29 EV 12906912`), Story Rom's 30 spiders (`m32 EV 13204050`),
-//   Hemwick Mad Ones (`m22 EV 12201803`), and Chalice boss adds (`m29 EV 12904027/12904862/12904866`)
-//   — while strictly excluding non-boss summoners such as Bell Maiden spiders (`m29 EV 12901272`)
-//   and regular level spiders/mobs.
+//   Pass 3 identifies non-boss events executing `2004[4] Kill(minion, ...)`:
+//     - `rb == 0`: gated by a primary boss entity ID (`4[0]`/`4[2]`/`4[14]`) OR boss death flag
+//       (`3[0]`/`1003[1,2,101]`) — e.g. Rom's 30 spiders (`m29 EV 12906912`, `m32 EV 13204050`),
+//       Hemwick Mad Ones (`m22 EV 12201803`), and Chalice boss adds (`m29 EV 12904027/4862/4866`).
+//     - `rb == 1`: gated strictly by a primary boss entity ID (`4[0]`/`4[2]`/`4[14]`) — e.g.
+//       Celestial Emissary's 7 adds (`m24_02 EV 12424770`, `IfCharacterDead(2420811)`) and Shadows
+//       of Yharnam's 7 summoned snakes (`m27_00 EV 12704830`), which otherwise respawn on rest and
+//       instantly die on frame 1 when the restarted script kills them.
+//   Strictly excludes non-boss summoners (`m29 EV 12901272`/`12906500`), flag-only `rb == 1` mobs
+//   (`m29 EV 12905147`), and regular level mobs (e.g. non-boss Upper Cathedral Ward Emissaries).
+constexpr bool IsBossDeathBannerId(std::int32_t banner_id) noexcept {
+    return (banner_id >= 1 && banner_id <= 3) || banner_id == 17;
+}
+
 inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* buffers,
                                                         std::size_t buffer_count,
                                                         const EmevdArgInstanceView* extra_args,
@@ -711,7 +721,7 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                            asz >= 4u && aoff != ~0ull && arg_off + aoff + 4u <= file_sz) {
                     std::int32_t banner_id = 0;
                     if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff), banner_id) &&
-                        banner_id >= 1 && banner_id <= 3) {
+                        IsBossDeathBannerId(banner_id)) {
                         has_prey_banner = true;
                     }
                 }
@@ -741,8 +751,10 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                     continue;
                 }
 
-                // Boss entity IDs: 2003[11] (arg+4), 4[0] (arg+4), and 2004[4] Kill (arg+0) inside
-                // boss death events (covers One Reborn Bell Maidens, Living Failures, etc.).
+                // Boss & boss-add entity IDs inside boss events: 2003[11] (arg+4), 4[0] (arg+4),
+                // 2004[4] Kill (arg+0), and 2004[5] DisableCharacter(eid, 0) (arg+0) inside boss
+                // death events (covers Celestial Emissary adds in m24_02 EV 12421700, One Reborn
+                // Bell Maidens, Living Failures, Micolash copies, and Chalice bosses).
                 std::size_t ent_arg_off = ~std::size_t(0);
                 if (bank == 2003u && iid == 11u) {
                     ent_arg_off = 4u;
@@ -750,6 +762,14 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                     ent_arg_off = 4u;
                 } else if (has_prey_banner && bank == 2004u && iid == 4u) {
                     ent_arg_off = 0u;
+                } else if (has_prey_banner && bank == 2004u && iid == 5u &&
+                           asz >= 8u && arg_off + aoff + 8u <= file_sz) {
+                    std::int32_t disable_state = -1;
+                    if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + 4u),
+                                 disable_state) &&
+                        disable_state == 0) {
+                        ent_arg_off = 0u;
+                    }
                 }
                 if (ent_arg_off != ~std::size_t(0) &&
                     asz >= ent_arg_off + 4u && arg_off + aoff + ent_arg_off + 4u <= file_sz) {
@@ -904,11 +924,13 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
         return false;
     };
 
-    // Pass 3: identify rb == 0 non-boss events executing `2004[4] Kill(minion, ...)` gated by a
-    // primary boss entity ID (`4[0]`/`4[2]`/`4[14]`) or boss death flag (`3[0]`/`1003[1,2,101]`).
-    // Covers Rom's 30 spider minions (Chalice m29 EV 12906912 & Story m32 EV 13204050), Hemwick
-    // Witch Mad Ones (m22 EV 12201803), and Chalice boss adds (m29 EV 12904027/12904862/12904866)
-    // while keeping non-boss level spiders and Bell Maiden spiders (m29 EV 12901272) respawning.
+    // Pass 3: identify non-boss events executing `2004[4] Kill(minion, ...)`:
+    //   - `rb == 0`: gated by primary boss entity ID (`4[0]`/`4[2]`/`4[14]`) OR boss death flag
+    //     (`3[0]`/`1003[1,2,101]`) — covers Rom's 30 spiders, Hemwick Mad Ones, Chalice boss adds.
+    //   - `rb == 1`: gated strictly by primary boss entity ID (`4[0]`/`4[2]`/`4[14]`) — covers
+    //     Celestial Emissary adds (`m24_02 EV 12424770`) and Shadows of Yharnam snakes (`m27_00
+    //     EV 12704830`) while still excluding flag-only repeatable scripts (`m29 EV 12905147`) and
+    //     non-boss summoners (`m29 EV 12901272`/`12906500`).
     for (std::size_t f = 0; f < buffer_count; ++f) {
         std::size_t file_sz = 0;
         std::uint64_t ev_cnt = 0, ev_off = 0, ins_off = 0, param_off = 0, arg_off = 0;
@@ -930,7 +952,7 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                 !read_u64(buf, file_sz, eo + 0x18u, pcnt) ||
                 !read_u64(buf, file_sz, eo + 0x20u, pboff) ||
                 !read_u32(buf, file_sz, eo + 0x28u, rb) ||
-                rb != 0u || icnt == 0 || icnt > 4096u) {
+                rb > 1u || icnt == 0 || icnt > 4096u) {
                 continue;
             }
 
@@ -955,7 +977,7 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                            asz >= 4u && aoff != ~0ull && arg_off + aoff + 4u <= file_sz) {
                     std::int32_t banner_id = 0;
                     if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff), banner_id) &&
-                        banner_id >= 1 && banner_id <= 3) {
+                        IsBossDeathBannerId(banner_id)) {
                         has_boss_marker = true;
                     }
                 } else if (bank == 2004u && iid == 4u) {
@@ -965,6 +987,7 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
             if (has_boss_marker || !has_kill) {
                 continue;
             }
+            const bool allow_flag_gate = (rb == 0u);
 
             bool lit_trigger_matched = false;
             std::array<std::uint32_t, 8> trig_eid_params{};
@@ -1037,7 +1060,8 @@ inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* b
                             lit_trigger_matched = true;
                         }
                     }
-                } else if (((bank == 3u && iid == 0u) ||
+                } else if (allow_flag_gate &&
+                           ((bank == 3u && iid == 0u) ||
                             (bank == 1003u && (iid == 1u || iid == 2u || iid == 101u))) &&
                            asz >= 8u && arg_off + aoff + 8u <= file_sz) {
                     if (!collect_param_srcs(j, 4u, trig_flag_params, trig_flag_param_cnt)) {
