@@ -5,6 +5,7 @@
 #include "bbport_lamp_bonfire.h"
 #include "../bbcoop_api.h"
 #include "bbport_fast_load.h"
+#include "bbport_hitch_log.h"
 #include "bbport_trade_menu.h"
 #include "coop_ui/bbport_grimoire_lobby.h"
 
@@ -5516,6 +5517,7 @@ void* PS4_SYSV_ABI SwitchOfflineFactory(void* out, void* /*arg*/) {
 void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
     BbGameMenu::FlushPendingSaves();
     bb_mark_clean_shutdown();
+    BbHitchLog::FlushAndSummarize();
     std::printf("Game menu: Exit Game selected by user\n");
     std::fflush(stdout);
     std::fflush(stderr);

@@ -20,6 +20,7 @@
 #include "bbport_guest_hooks.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
+#include "bbport_system_info.h"
 #include "bbport_timeline.h"
 #include "bbport_toggles.h"
 #include "core/emulator_settings.h"
@@ -1565,6 +1566,22 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             cached_meta.gpu_name = instance.GetDeviceName();
             cached_meta.driver_info = vk::to_string(instance.GetDriverID());
             cached_meta.post_blit_pace = post_blit_pace;
+            char sess_hdr[384];
+            const int cap_v = BbFrameRate::EffectiveLimit();
+            const char* os_name =
+#ifdef _WIN32
+                "Windows";
+#else
+                "Linux";
+#endif
+            std::snprintf(sess_hdr, sizeof(sess_hdr),
+                          "%s | %s (%s) | %s | %ux%u @ %dHz %s | Cap=%d | %s", os_name,
+                          cached_meta.gpu_name.c_str(), cached_meta.driver_info.c_str(),
+                          BbSysInfo::CpuBrandString().c_str(), extent.width, extent.height,
+                          BbSettings::MonitorRefreshHz(),
+                          vk::to_string(swapchain.GetPresentMode()).c_str(), cap_v,
+                          BbSysInfo::FormatActiveUpscalerLabel().c_str());
+            BbHitchLog::ConfigureSession(sess_hdr);
         }
         const auto cur_pmode = swapchain.GetPresentMode();
         if (cur_pmode != meta_pmode || cached_meta.present_mode.empty()) {
@@ -1586,10 +1603,13 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         BbFrameTrace::OnFramePresented(tr, cached_meta, BbOverlay::MenuOpen());
     }
 
-    if (pres_paced) {
+    if (!blank) {
         static u64 prev_pres_draws = 0;
         static u64 prev_pres_csm_b = 0, prev_pres_csm_f = 0, prev_pres_csm_i = 0;
         static u64 prev_pres_csm_dg = 0, prev_pres_csm_sp = 0, prev_pres_csm_n = 0;
+        static u64 prev_pres_pso_cnt = 0, prev_pres_spv_cnt = 0, prev_pres_gc_freed = 0;
+        static u64 prev_pres_imgs = 0, prev_pres_img_b = 0;
+        static BbHitchLog::RecentDtRing pres_dt_ring{};
         static double pres_draws_ema = 0.0;
         static double pres_dt_ema_ns = 0.0;
         const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
@@ -1607,69 +1627,132 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         const u64 d_csm_dg = pres_delta(BbStats::csm_inval_drawgroup, prev_pres_csm_dg);
         const u64 d_csm_sp = pres_delta(BbStats::csm_inval_splits, prev_pres_csm_sp);
         const u64 d_csm_n = pres_delta(BbStats::csm_static_nodes_built, prev_pres_csm_n);
+        const u64 d_pso_cnt = pres_delta(BbStats::hitch_pso_sync_count, prev_pres_pso_cnt);
+        const u64 d_spv_cnt = pres_delta(BbStats::hitch_spv_sync_count, prev_pres_spv_cnt);
+        const u64 d_gc_freed = pres_delta(BbStats::gc_freed_images, prev_pres_gc_freed);
+        const u64 d_imgs = pres_delta(BbStats::images_registered, prev_pres_imgs);
+        const u64 d_img_b = pres_delta(BbStats::image_upload_bytes, prev_pres_img_b);
         pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
 
+        const bool is_focused = BbStats::window_focused.load(std::memory_order_relaxed);
+        const bool is_loading = BbStats::loading_burst.load(std::memory_order_relaxed);
         const u64 anchor_now_ns = post_blit_pace ? pres_t1 : rec_t1;
         const u64 anchor_prev_ns = post_blit_pace ? prev_pres_end_ns : prev_rec_end_ns;
         if (anchor_prev_ns != 0 && anchor_now_ns > anchor_prev_ns && pres_draws_ema >= 80.0) {
             const u64 dt_ns = anchor_now_ns - anchor_prev_ns;
-            if (pres_dt_ema_ns <= 0.0) {
-                pres_dt_ema_ns = double(std::clamp<u64>(dt_ns, active_period_ns, 50'000'000ull));
-            }
-            const u64 base_period_ns =
-                std::max<u64>(active_period_ns, static_cast<u64>(pres_dt_ema_ns));
-            // Keep tight 1.6x / 0.6x pacing checks whenever an FPS cap / VBlank pace grid is active,
-            // while raising the uncapped threshold so normal 10-12 ms frames at 150-175+ FPS do not
-            // flood bb_hitch.log on bb:Present with thousands of disk writes.
-            const u64 hi_thresh_ns =
-                pres_paced ? std::max<u64>(9'500'000ull, (base_period_ns * 16ull) / 10ull)
-                           : std::max<u64>(16'500'000ull, (base_period_ns * 22ull) / 10ull);
-            const u64 lo_thresh_ns = pres_paced ? ((active_period_ns * 6ull) / 10ull) : 0ull;
-            if (dt_ns < 2'000'000'000ull && (dt_ns >= hi_thresh_ns || dt_ns <= lo_thresh_ns)) [[unlikely]] {
-                const u64 wait_q_ns =
-                    (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
-                        ? (enter_ns - prev_pres_end_ns)
-                        : 0ull;
-                const u64 nvml_ns = BbStats::last_nvml_poll_ns.load(std::memory_order_relaxed);
-                const u64 nvml_dur_ns = BbStats::last_nvml_poll_dur_ns.load(std::memory_order_relaxed);
-                const long long nvml_age_ms =
-                    (nvml_ns != 0 && anchor_now_ns >= nvml_ns)
-                        ? static_cast<long long>((anchor_now_ns - nvml_ns) / 1'000'000ull)
-                        : -1ll;
-                const u64 main_dt_ns = BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed);
-                const u64 gnm_dt_ns = BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed);
-                const u64 sb_dt_ns = BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed);
-                const u64 log_flush_ns = post_blit_pace ? flush_ns : prev_flush_ns;
-                const u64 log_pres_ns = post_blit_pace ? pres_ns : prev_pres_call_ns;
-                char csm_buf[96]{};
-                if (d_csm_b || d_csm_f || d_csm_i) {
-                    std::snprintf(csm_buf, sizeof(csm_buf),
-                                  " csm[B%llu F%llu I%llu(dg=%llu,sp=%llu) n=%llu]",
-                                  static_cast<unsigned long long>(d_csm_b),
-                                  static_cast<unsigned long long>(d_csm_f),
-                                  static_cast<unsigned long long>(d_csm_i),
-                                  static_cast<unsigned long long>(d_csm_dg),
-                                  static_cast<unsigned long long>(d_csm_sp),
-                                  static_cast<unsigned long long>(d_csm_n));
+            if (!is_focused || is_loading) {
+                if (dt_ns >= 25'000'000ull && dt_ns < 2'000'000'000ull) {
+                    BbHitchLog::RecordIgnoredNonGameplay();
                 }
-                BbStats::LogHitch(
-                    "[BB-HITCH][PRESENT] frame=%u dt=%.2f ms (%s=%.2f %s=%.2f "
-                    "wait_q=%.2f | w_sub=%.2f w_ren=%.2f pace=%.2f [over=+%.2f] acq=%.2f "
-                    "rec=%.2f | q=%u cush=%.2f | pipe[main=%.2f gnm=%.2f sb=%.2f] "
-                    "nvml=%lldms[%.2fms]%s)\n",
-                    BbStats::frame_number.load(std::memory_order_relaxed), double(dt_ns) / 1e6,
-                    post_blit_pace ? "flush" : "prev_flush", double(log_flush_ns) / 1e6,
-                    post_blit_pace ? "pres" : "prev_pres", double(log_pres_ns) / 1e6,
-                    double(wait_q_ns) / 1e6, double(wsub_ns) / 1e6, double(wren_ns) / 1e6,
-                    double(pace_ns) / 1e6, double(pace_over_ns) / 1e6, double(acq_ns) / 1e6,
-                    double(rec_ns) / 1e6, queued_before, double(cushion_before_ns) / 1e6,
-                    double(main_dt_ns) / 1e6, double(gnm_dt_ns) / 1e6, double(sb_dt_ns) / 1e6,
-                    nvml_age_ms, double(nvml_dur_ns) / 1e6, csm_buf);
-            }
-            if (dt_ns < 200'000'000ull) {
-                const double clamped_dt =
-                    double(std::clamp<u64>(dt_ns, active_period_ns, 50'000'000ull));
-                pres_dt_ema_ns = pres_dt_ema_ns * 0.94 + clamped_dt * 0.06;
+                pres_dt_ring.Reset();
+            } else {
+                if (pres_dt_ema_ns <= 0.0) {
+                    const u64 init_floor = active_period_ns > 0 ? active_period_ns : 4'000'000ull;
+                    pres_dt_ema_ns = double(std::clamp<u64>(dt_ns, init_floor, 50'000'000ull));
+                }
+                const u64 base_period_ns =
+                    std::max<u64>(active_period_ns, static_cast<u64>(pres_dt_ema_ns));
+                // Keep tight 1.6x / 0.6x pacing checks whenever an FPS cap / VBlank pace grid is active,
+                // while raising the uncapped threshold so normal 10-12 ms frames at 150-175+ FPS do not
+                // flood bb_hitch.log on bb:Present.
+                const u64 hi_thresh_ns =
+                    pres_paced ? std::max<u64>(9'500'000ull, (base_period_ns * 16ull) / 10ull)
+                               : std::max<u64>(20'000'000ull, (base_period_ns * 25ull) / 10ull);
+                const u64 lo_thresh_ns = pres_paced ? ((active_period_ns * 6ull) / 10ull) : 0ull;
+                if (dt_ns < 2'000'000'000ull && (dt_ns >= hi_thresh_ns || dt_ns <= lo_thresh_ns))
+                    [[unlikely]] {
+                    const u64 wait_q_ns =
+                        (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
+                            ? (enter_ns - prev_pres_end_ns)
+                            : 0ull;
+                    const u64 nvml_ns = BbStats::last_nvml_poll_ns.load(std::memory_order_relaxed);
+                    const u64 nvml_dur_ns =
+                        BbStats::last_nvml_poll_dur_ns.load(std::memory_order_relaxed);
+                    const long long nvml_age_ms =
+                        (nvml_ns != 0 && anchor_now_ns >= nvml_ns)
+                            ? static_cast<long long>((anchor_now_ns - nvml_ns) / 1'000'000ull)
+                            : -1ll;
+                    const u64 main_dt_ns =
+                        BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed);
+                    const u64 gnm_dt_ns =
+                        BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed);
+                    const u64 sb_dt_ns =
+                        BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed);
+                    const u64 log_flush_ns = post_blit_pace ? flush_ns : prev_flush_ns;
+                    const u64 log_pres_ns = post_blit_pace ? pres_ns : prev_pres_call_ns;
+                    const double gpu_busy_ms =
+                        double(BbStats::last_hw_gpu_busy_ns.load(std::memory_order_relaxed)) / 1e6;
+                    const u32 pso_sub =
+                        BbStats::shader_async_submitted.load(std::memory_order_relaxed);
+                    const u32 pso_cmp =
+                        BbStats::shader_async_completed.load(std::memory_order_relaxed);
+                    const u64 pso_inflight = (pso_sub > pso_cmp) ? u64(pso_sub - pso_cmp) : 0ull;
+                    const double d_img_mib = double(d_img_b) / (1024.0 * 1024.0);
+
+                    BbHitchLog::PresentHitchMetrics pm{};
+                    pm.dt_ms = double(dt_ns) / 1e6;
+                    pm.wait_q_ms = double(wait_q_ns) / 1e6;
+                    pm.w_sub_ms = double(wsub_ns) / 1e6;
+                    pm.w_ren_ms = double(wren_ns) / 1e6;
+                    pm.pace_ms = double(pace_ns) / 1e6;
+                    pm.pace_over_ms = double(pace_over_ns) / 1e6;
+                    pm.acq_ms = double(acq_ns) / 1e6;
+                    pm.pres_ms = double(log_pres_ns) / 1e6;
+                    pm.rec_ms = double(rec_ns) / 1e6;
+                    pm.flush_ms = double(log_flush_ns) / 1e6;
+                    pm.main_ms = double(main_dt_ns) / 1e6;
+                    pm.gnm_ms = double(gnm_dt_ns) / 1e6;
+                    pm.sb_ms = double(sb_dt_ns) / 1e6;
+                    pm.gpu_busy_ms = gpu_busy_ms;
+                    pm.pso_cnt = d_pso_cnt;
+                    pm.spv_cnt = d_spv_cnt;
+                    pm.gc_freed = d_gc_freed;
+                    pm.tex_cnt = d_imgs;
+                    pm.tex_mib = d_img_mib;
+                    pm.csm_fallbacks = d_csm_f;
+                    pm.focused = is_focused;
+                    pm.loading = is_loading;
+                    const auto cause = BbHitchLog::ClassifyPresentHitch(pm);
+                    const std::string loc = BbGuestHooks::CurrentLocationLabel();
+                    const u32 fnum = BbStats::frame_number.load(std::memory_order_relaxed);
+                    BbHitchLog::RecordGameplayHitch(cause, pm.dt_ms, fnum, loc.c_str());
+
+                    char csm_buf[96]{};
+                    if (d_csm_b || d_csm_f || d_csm_i) {
+                        std::snprintf(csm_buf, sizeof(csm_buf),
+                                      " csm[B%llu F%llu I%llu(dg=%llu,sp=%llu) n=%llu]",
+                                      static_cast<unsigned long long>(d_csm_b),
+                                      static_cast<unsigned long long>(d_csm_f),
+                                      static_cast<unsigned long long>(d_csm_i),
+                                      static_cast<unsigned long long>(d_csm_dg),
+                                      static_cast<unsigned long long>(d_csm_sp),
+                                      static_cast<unsigned long long>(d_csm_n));
+                    }
+                    char prev_buf[64]{};
+                    pres_dt_ring.Format(prev_buf, sizeof(prev_buf));
+                    BbStats::LogHitch(
+                        "[BB-HITCH][PRESENT] cause=%s frame=%u dt=%.2f ms loc=\"%s\"%s "
+                        "(%s=%.2f %s=%.2f wait_q=%.2f | w_sub=%.2f w_ren=%.2f gpu_busy=%.2f "
+                        "pace=%.2f [over=+%.2f] acq=%.2f rec=%.2f | q=%u cush=%.2f | "
+                        "gc=%llu pso_in=%llu tex=%llu[%.1fM] | pipe[main=%.2f gnm=%.2f sb=%.2f] "
+                        "nvml=%lldms[%.2fms]%s)\n",
+                        BbHitchLog::CauseName(cause), fnum, pm.dt_ms, loc.c_str(), prev_buf,
+                        post_blit_pace ? "flush" : "prev_flush", pm.flush_ms,
+                        post_blit_pace ? "pres" : "prev_pres", pm.pres_ms, pm.wait_q_ms,
+                        pm.w_sub_ms, pm.w_ren_ms, gpu_busy_ms, pm.pace_ms, pm.pace_over_ms,
+                        pm.acq_ms, pm.rec_ms, queued_before, double(cushion_before_ns) / 1e6,
+                        static_cast<unsigned long long>(d_gc_freed),
+                        static_cast<unsigned long long>(pso_inflight),
+                        static_cast<unsigned long long>(d_imgs), d_img_mib, pm.main_ms, pm.gnm_ms,
+                        pm.sb_ms, nvml_age_ms, double(nvml_dur_ns) / 1e6, csm_buf);
+                }
+                pres_dt_ring.Push(float(double(dt_ns) / 1e6));
+                if (dt_ns < 200'000'000ull) {
+                    const u64 clamp_lo = active_period_ns > 0 ? active_period_ns : 1'000'000ull;
+                    const double clamped_dt =
+                        double(std::clamp<u64>(dt_ns, clamp_lo, 50'000'000ull));
+                    pres_dt_ema_ns = pres_dt_ema_ns * 0.94 + clamped_dt * 0.06;
+                }
             }
         }
         prev_rec_end_ns = rec_t1;

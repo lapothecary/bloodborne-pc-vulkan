@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 #include "render/present_pacing.h"
 #include "shim/bbport_frame_trace_png.h"
+#include "shim/bbport_hitch_log.h"
 
 namespace {
 
@@ -1149,6 +1152,172 @@ void TestCliffWatchGateAndPresentTimingStallGuard() {
     assert(guard.Tripped());
 }
 
+void TestHitchLogV2ClassifierRingAndAsyncRotation() {
+    using namespace BbHitchLog;
+
+    // 1. Frame hitch classifier deterministic priority checks.
+    {
+        FrameHitchMetrics m{};
+        m.wall_ms = 45.0;
+        m.focused = false;
+        assert(ClassifyFrameHitch(m) == HitchCause::Unfocused);
+        m.focused = true;
+        m.loading = true;
+        assert(ClassifyFrameHitch(m) == HitchCause::Loading);
+        m.loading = false;
+
+        m.pso_cnt = 1;
+        m.pso_ms = 14.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::PsoSync);
+        m.pso_cnt = 0;
+        m.pso_ms = 0.0;
+
+        m.spv_cnt = 1;
+        m.spv_ms = 9.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::SpvSync);
+        m.spv_cnt = 0;
+        m.spv_ms = 0.0;
+
+        m.gc_freed = 24;
+        assert(ClassifyFrameHitch(m) == HitchCause::VramGc);
+        m.gc_freed = 0;
+
+        m.acq_ms = 18.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::WsiAcquire);
+        m.acq_ms = 0.0;
+
+        m.pres_ms = 20.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::PresentStall);
+        m.pres_ms = 0.0;
+
+        m.rdbk = 3;
+        m.gpu_wait_ms = 8.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::Readback);
+        m.rdbk = 0;
+
+        m.gpu_wait_ms = 22.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::GpuSpike);
+        m.gpu_wait_ms = 0.0;
+
+        m.tex_cnt = 12;
+        m.tex_mib = 18.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::TexStream);
+        m.tex_cnt = 0;
+        m.tex_mib = 0.0;
+
+        m.csm_fallbacks = 1;
+        m.main_cpu_ms = 12.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::CsmRebuild);
+        m.csm_fallbacks = 0;
+        m.main_cpu_ms = 0.0;
+
+        m.gnm_wait_ms = 18.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::GxWait);
+        m.gnm_wait_ms = 0.0;
+
+        m.main_cpu_ms = 30.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::CpuGame);
+        m.main_cpu_ms = 5.0;
+        m.main_wait_ms = 35.0;
+        assert(ClassifyFrameHitch(m) == HitchCause::OsPreempt);
+    }
+
+    // 2. Present hitch classifier checks.
+    {
+        PresentHitchMetrics p{};
+        p.dt_ms = 36.0;
+        p.pso_cnt = 1;
+        assert(ClassifyPresentHitch(p) == HitchCause::PsoSync);
+        p.pso_cnt = 0;
+        p.pres_ms = 15.0;
+        assert(ClassifyPresentHitch(p) == HitchCause::PresentStall);
+        p.pres_ms = 0.0;
+        p.acq_ms = 14.0;
+        assert(ClassifyPresentHitch(p) == HitchCause::WsiAcquire);
+        p.acq_ms = 0.0;
+        p.pace_over_ms = 10.0;
+        assert(ClassifyPresentHitch(p) == HitchCause::OsPreempt);
+        p.pace_over_ms = 0.0;
+        p.w_ren_ms = 16.0;
+        assert(ClassifyPresentHitch(p) == HitchCause::GpuSpike);
+        p.w_ren_ms = 0.0;
+        p.wait_q_ms = 24.0;
+        p.main_ms = 28.0;
+        assert(ClassifyPresentHitch(p) == HitchCause::CpuGame);
+    }
+
+    // 3. RecentDtRing oldest->newest wrap-around formatting.
+    {
+        RecentDtRing ring{};
+        char buf[64]{};
+        ring.Format(buf, sizeof(buf));
+        assert(buf[0] == '\0');
+        ring.Push(10.0f);
+        ring.Push(11.1f);
+        ring.Push(11.2f);
+        ring.Push(11.3f);
+        ring.Push(11.4f); // overwrites 10.0
+        ring.Format(buf, sizeof(buf));
+        assert(std::string(buf) == " prev=[11.1,11.2,11.3,11.4]");
+    }
+
+    // 4. Async writer, timestamps, frame deduplication, summary, and bb_hitch.prev.log rotation.
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() / "bb_hitch_v2_unit_test";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        auto read_all = [](const fs::path& p) {
+            std::ifstream f(p);
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            return ss.str();
+        };
+
+        SetLogDirForTest(tmp_dir.string(), /*echo_stdout=*/false);
+        ConfigureSession("Linux | TestGPU | TestCPU | 2560x1440 @ 170Hz Mailbox | Cap=170 | FXAA");
+        // Paired [FRAME] + [PRESENT] on frame 42 should deduplicate to 1 gameplay hitch,
+        // upgrading Unknown -> PsoSync and preserving the larger 48.5 ms worst duration.
+        RecordGameplayHitch(HitchCause::Unknown, 44.0, 42u, "Cathedral Ward [m24_00]");
+        RecordGameplayHitch(HitchCause::PsoSync, 48.5, 42u, "Cathedral Ward [m24_00]");
+        RecordGameplayHitch(HitchCause::TexStream, 29.2, 99u, "Central Yharnam [m24_01]");
+        RecordIgnoredNonGameplay();
+        const char l1[] = "[BB-HITCH][PSO-SYNC] frame=42 18.00 ms key=0x1\n";
+        const char l2[] = "[BB-HITCH][GX-WAIT] frame=99 site=test(1) diag_dt=14.00 ms\n";
+        LogLine(l1, sizeof(l1) - 1);
+        LogLine(l2, sizeof(l2) - 1);
+        FlushAndSummarize();
+
+        const std::string s1 = read_all(tmp_dir / "bb_hitch.log");
+        assert(s1.find("=== BB-HITCH session start (") != std::string::npos);
+        assert(s1.find("TestGPU") != std::string::npos);
+        assert(s1.find("] [BB-HITCH][PSO-SYNC] frame=42") != std::string::npos);
+        assert(s1.find("=== BB-HITCH session summary ===") != std::string::npos);
+        assert(s1.find("Gameplay hitches: 2 (PSO_SYNC=1, TEX_STREAM=1)") != std::string::npos);
+        assert(s1.find("Ignored (loading/unfocused): 1") != std::string::npos);
+        assert(s1.find("pso_sync=1 spv_sync=0 gx_wait=1") != std::string::npos);
+        assert(s1.find("Worst gameplay hitch: 48.50 ms [cause=PSO_SYNC] frame=42 loc=\"Cathedral Ward [m24_00]\"") !=
+               std::string::npos);
+
+        // Second session must rotate bb_hitch.log -> bb_hitch.prev.log cleanly.
+        ResetForTest();
+        SetLogDirForTest(tmp_dir.string(), /*echo_stdout=*/false);
+        ConfigureSession("Linux | Session2");
+        FlushAndSummarize();
+
+        assert(fs::exists(tmp_dir / "bb_hitch.prev.log"));
+        const std::string prev_s = read_all(tmp_dir / "bb_hitch.prev.log");
+        const std::string s2 = read_all(tmp_dir / "bb_hitch.log");
+        assert(prev_s.find("Worst gameplay hitch: 48.50 ms") != std::string::npos);
+        assert(s2.find("Session2") != std::string::npos);
+        assert(s2.find("Gameplay hitches: 0 |") != std::string::npos);
+
+        ResetForTest();
+        fs::remove_all(tmp_dir, ec);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1170,6 +1339,7 @@ int main() {
     TestMailbox240HzGpuBoundNoPeriod2Oscillation();
     TestFrametimePngChartRender();
     TestCliffWatchGateAndPresentTimingStallGuard();
-    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard): PASS\n");
+    TestHitchLogV2ClassifierRingAndAsyncRotation();
+    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2): PASS\n");
     return 0;
 }

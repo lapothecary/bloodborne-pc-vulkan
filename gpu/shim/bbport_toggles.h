@@ -101,6 +101,8 @@ inline bool Disabled(std::uint64_t bit) {
 }
 } // namespace BbToggle
 
+#include "bbport_hitch_log.h"
+
 namespace BbStats {
 /// Guest writes caught by page protection, and pages currently left unprotected as hot.
 inline std::atomic<std::uint64_t> tracker_faults{0};
@@ -328,9 +330,11 @@ inline std::atomic<std::uint32_t> frame_number{0};
 inline std::atomic<std::uint32_t> guest_frame_number{1};
 inline std::atomic<std::uint64_t> preupload_bytes{0};
 /// [BB-HITCH] Real-time first-hit / shader / PSO / asset hitch telemetry (0 ns overhead on normal frames).
+/// Delegates to BbHitchLog's async ring-buffer writer (never blocks hot threads on disk flush).
 inline std::atomic<std::uint64_t> hitch_spv_sync_ns{0}, hitch_spv_sync_count{0};
 inline std::atomic<std::uint64_t> hitch_pso_sync_ns{0}, hitch_pso_sync_count{0};
 inline std::atomic<std::uint64_t> hitch_pso_async_count{0};
+inline std::atomic<bool> window_focused{true}, loading_burst{false};
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((format(printf, 1, 2)))
 #endif
@@ -344,26 +348,7 @@ inline void LogHitch(const char* fmt, ...) {
         return;
     }
     const size_t len = static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) : sizeof(buf) - 1;
-    std::fwrite(buf, 1, len, stdout);
-    std::fflush(stdout);
-    static std::mutex file_mtx;
-    static std::FILE* hitch_fp = nullptr;
-    static bool hitch_init_tried = false;
-    std::scoped_lock lk{file_mtx};
-    if (!hitch_init_tried) {
-        hitch_init_tried = true;
-        std::error_code ec;
-        std::filesystem::create_directories("logs", ec);
-        hitch_fp = std::fopen("logs/bb_hitch.log", "a");
-        if (hitch_fp) {
-            std::fprintf(hitch_fp, "=== BB-HITCH session start ===\n");
-            std::fflush(hitch_fp);
-        }
-    }
-    if (hitch_fp) {
-        std::fwrite(buf, 1, len, hitch_fp);
-        std::fflush(hitch_fp);
-    }
+    BbHitchLog::LogLine(buf, len);
 }
 /// Startup PSO/shader prewarm telemetry (`WarmUp` on `bb:PsoPrewarm`).
 inline std::atomic<bool> shader_prewarm_active{false};

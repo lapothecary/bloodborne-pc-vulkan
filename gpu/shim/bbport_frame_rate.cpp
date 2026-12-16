@@ -20,6 +20,7 @@
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code.h"
+#include "bbport_guest_hooks.h"
 #include "bbport_item_spawner.h"
 #include "bbport_remo_seam.h"
 #include "bbport_respec.h"
@@ -397,11 +398,14 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
     static u64 prev_hitch_gnm_wait_ns = 0, prev_hitch_acq_ns = 0, prev_hitch_pres_ns = 0;
     static u64 prev_hitch_csm_b = 0, prev_hitch_csm_f = 0, prev_hitch_csm_i = 0;
     static u64 prev_hitch_csm_dg = 0, prev_hitch_csm_sp = 0, prev_hitch_csm_n = 0;
+    static u64 prev_hitch_gc_freed = 0;
+    static BbHitchLog::RecentDtRing frame_dt_ring{};
     static std::array<u64, BbSections::MainXRay::MaxGroups> prev_hitch_mx_t0{};
     const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
     const u64 frame_draws = (cur_draws >= prev_pacer_draws) ? (cur_draws - prev_pacer_draws) : 0ull;
     prev_pacer_draws = cur_draws;
     const bool loading_burst = BbFastLoad::UpdateFrameAndCheckBurst(entry_ns, frame_draws);
+    BbStats::loading_burst.store(loading_burst, std::memory_order_relaxed);
     if (was_loading_burst && !loading_burst) {
         pacer_epoch.fetch_add(1, std::memory_order_relaxed);
     }
@@ -430,6 +434,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         const u64 cur_csm_dg = BbStats::csm_inval_drawgroup.load(std::memory_order_relaxed);
         const u64 cur_csm_sp = BbStats::csm_inval_splits.load(std::memory_order_relaxed);
         const u64 cur_csm_n = BbStats::csm_static_nodes_built.load(std::memory_order_relaxed);
+        const u64 cur_gc_freed = BbStats::gc_freed_images.load(std::memory_order_relaxed);
 
         const float cap_s = live ? live->shortest : 0.0f;
         const u64 raw_cap_period_ns =
@@ -555,38 +560,106 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                                   static_cast<unsigned long long>(d_csm_sp),
                                   static_cast<unsigned long long>(d_csm_n));
                 }
+                const u64 d_gc_freed =
+                    (cur_gc_freed >= prev_hitch_gc_freed) ? (cur_gc_freed - prev_hitch_gc_freed) : 0ull;
+                const u32 pso_sub = BbStats::shader_async_submitted.load(std::memory_order_relaxed);
+                const u32 pso_cmp = BbStats::shader_async_completed.load(std::memory_order_relaxed);
+                const u64 pso_inflight = (pso_sub > pso_cmp) ? u64(pso_sub - pso_cmp) : 0ull;
+                const double gpu_busy_ms =
+                    double(BbStats::last_hw_gpu_busy_ns.load(std::memory_order_relaxed)) / 1e6;
+                const u64 d_imgs = (cur_imgs >= prev_hitch_imgs) ? (cur_imgs - prev_hitch_imgs) : 0ull;
+                const double d_img_mib =
+                    (cur_img_b >= prev_hitch_img_bytes)
+                        ? (double(cur_img_b - prev_hitch_img_bytes) / (1024.0 * 1024.0))
+                        : 0.0;
+                const double d_buf_mib =
+                    (cur_buf_b >= prev_hitch_buf_bytes)
+                        ? (double(cur_buf_b - prev_hitch_buf_bytes) / (1024.0 * 1024.0))
+                        : 0.0;
+                const u64 d_rdbk = (cur_rdbk >= prev_hitch_rdbk) ? (cur_rdbk - prev_hitch_rdbk) : 0ull;
+                const u64 d_faults =
+                    (cur_faults >= prev_hitch_faults) ? (cur_faults - prev_hitch_faults) : 0ull;
+                const double d_spv_ms =
+                    (cur_spv_ns >= prev_hitch_spv_ns) ? (double(cur_spv_ns - prev_hitch_spv_ns) / 1e6) : 0.0;
+                const double d_pso_ms =
+                    (cur_pso_ns >= prev_hitch_pso_ns) ? (double(cur_pso_ns - prev_hitch_pso_ns) / 1e6) : 0.0;
+                const double d_gnm_ms =
+                    (cur_gnm_w >= prev_hitch_gnm_wait_ns)
+                        ? (double(cur_gnm_w - prev_hitch_gnm_wait_ns) / 1e6)
+                        : 0.0;
+                const double d_gpu_w_ms =
+                    (cur_gpu_w >= prev_hitch_gpu_wait_ns)
+                        ? (double(cur_gpu_w - prev_hitch_gpu_wait_ns) / 1e6)
+                        : 0.0;
+                const double d_acq_ms =
+                    (cur_acq_w >= prev_hitch_acq_ns) ? (double(cur_acq_w - prev_hitch_acq_ns) / 1e6) : 0.0;
+                const double d_pres_ms =
+                    (cur_pres_w >= prev_hitch_pres_ns) ? (double(cur_pres_w - prev_hitch_pres_ns) / 1e6) : 0.0;
+
+                BbHitchLog::FrameHitchMetrics fm{};
+                fm.wall_ms = double(wall_ns) / 1e6;
+                fm.main_cpu_ms = double(cpu_ns) / 1e6;
+                fm.main_wait_ms = double(wait_ns) / 1e6;
+                fm.gnm_wait_ms = d_gnm_ms;
+                fm.spv_ms = d_spv_ms;
+                fm.pso_ms = d_pso_ms;
+                fm.gpu_wait_ms = d_gpu_w_ms;
+                fm.gpu_busy_ms = gpu_busy_ms;
+                fm.acq_ms = d_acq_ms;
+                fm.pres_ms = d_pres_ms;
+                fm.spv_cnt = delta_spv_cnt;
+                fm.pso_cnt = delta_pso_cnt;
+                fm.pso_inflight = pso_inflight;
+                fm.gc_freed = d_gc_freed;
+                fm.tex_cnt = d_imgs;
+                fm.tex_mib = d_img_mib;
+                fm.rdbk = d_rdbk;
+                fm.csm_fallbacks = d_csm_f;
+                fm.csm_builds = d_csm_b;
+                fm.focused = is_focused;
+                fm.loading = loading_burst;
+                const auto cause = BbHitchLog::ClassifyFrameHitch(fm);
+                const std::string loc = BbGuestHooks::CurrentLocationLabel();
+                const u32 fnum = BbStats::frame_number.load(std::memory_order_relaxed);
+                BbHitchLog::RecordGameplayHitch(cause, fm.wall_ms, fnum, loc.c_str());
+
+                char prev_buf[64]{};
+                frame_dt_ring.Format(prev_buf, sizeof(prev_buf));
                 BbStats::LogHitch(
-                    "[BB-HITCH][FRAME] frame=%u wall=%.2f ms (main_cpu=%.2f ms, main_wait=%.2f ms, "
-                    "gnm_wait=%.2f ms | spv=%.2f ms [%llu], pso=%.2f ms [%llu], pso_bg=%llu | "
-                    "tex=%llu [%.2f MiB], buf=%.2f MiB, rdbk=%llu, faults=%llu, gpu_wait=%.2f ms, "
-                    "acq=%.2f ms, pres=%.2f ms | draws=%llu%s%s)\n",
-                    BbStats::frame_number.load(std::memory_order_relaxed), double(wall_ns) / 1e6,
-                    double(cpu_ns) / 1e6, double(wait_ns) / 1e6,
-                    double(cur_gnm_w - prev_hitch_gnm_wait_ns) / 1e6,
-                    double(cur_spv_ns - prev_hitch_spv_ns) / 1e6,
-                    static_cast<unsigned long long>(delta_spv_cnt),
-                    double(cur_pso_ns - prev_hitch_pso_ns) / 1e6,
+                    "[BB-HITCH][FRAME] cause=%s frame=%u wall=%.2f ms loc=\"%s\"%s "
+                    "(main_cpu=%.2f ms, main_wait=%.2f ms, gnm_wait=%.2f ms, gpu_busy=%.2f ms | "
+                    "spv=%.2f ms [%llu], pso=%.2f ms [%llu], pso_bg=%llu[in=%llu] | "
+                    "tex=%llu [%.2f MiB], buf=%.2f MiB, gc=%llu, rdbk=%llu, faults=%llu, "
+                    "gpu_wait=%.2f ms, acq=%.2f ms, pres=%.2f ms | draws=%llu%s%s)\n",
+                    BbHitchLog::CauseName(cause), fnum, fm.wall_ms, loc.c_str(), prev_buf,
+                    fm.main_cpu_ms, fm.main_wait_ms, d_gnm_ms, gpu_busy_ms, d_spv_ms,
+                    static_cast<unsigned long long>(delta_spv_cnt), d_pso_ms,
                     static_cast<unsigned long long>(delta_pso_cnt),
-                    static_cast<unsigned long long>(cur_pso_bg - prev_hitch_pso_bg),
-                    static_cast<unsigned long long>(cur_imgs - prev_hitch_imgs),
-                    double(cur_img_b - prev_hitch_img_bytes) / (1024.0 * 1024.0),
-                    double(cur_buf_b - prev_hitch_buf_bytes) / (1024.0 * 1024.0),
-                    static_cast<unsigned long long>(cur_rdbk >= prev_hitch_rdbk
-                                                        ? (cur_rdbk - prev_hitch_rdbk)
+                    static_cast<unsigned long long>(cur_pso_bg >= prev_hitch_pso_bg
+                                                        ? (cur_pso_bg - prev_hitch_pso_bg)
                                                         : 0ull),
-                    static_cast<unsigned long long>(cur_faults >= prev_hitch_faults
-                                                        ? (cur_faults - prev_hitch_faults)
-                                                        : 0ull),
-                    double(cur_gpu_w - prev_hitch_gpu_wait_ns) / 1e6,
-                    double(cur_acq_w - prev_hitch_acq_ns) / 1e6,
-                    double(cur_pres_w - prev_hitch_pres_ns) / 1e6,
+                    static_cast<unsigned long long>(pso_inflight),
+                    static_cast<unsigned long long>(d_imgs), d_img_mib, d_buf_mib,
+                    static_cast<unsigned long long>(d_gc_freed),
+                    static_cast<unsigned long long>(d_rdbk),
+                    static_cast<unsigned long long>(d_faults), d_gpu_w_ms, d_acq_ms, d_pres_ms,
                     static_cast<unsigned long long>(frame_draws), csm_buf, top_buf);
             }
+            frame_dt_ring.Push(float(double(wall_ns) / 1e6));
             if (wall_ns < 200'000'000ull) {
                 hitch_ema_wall_ns = (hitch_ema_wall_ns == 0.0)
                                         ? double(wall_ns)
                                         : (hitch_ema_wall_ns * 0.96 + double(wall_ns) * 0.04);
             }
+        } else if ((!is_focused || loading_burst) && frame_draws >= 100 && pacer_prev_exit_ns != 0 &&
+                   entry_ns >= pacer_prev_exit_ns) {
+            const u64 wall_ns = entry_ns - pacer_prev_exit_ns;
+            const u64 adaptive_thresh_ns =
+                std::max<u64>(min_hitch_ns, static_cast<u64>(hitch_ema_wall_ns * 2.25));
+            if (wall_ns >= adaptive_thresh_ns && wall_ns < 5'000'000'000ull) {
+                BbHitchLog::RecordIgnoredNonGameplay();
+            }
+            frame_dt_ring.Reset();
         }
         for (std::size_t g = 0; g < mx_cnt; ++g) {
             prev_hitch_mx_t0[g] = BbSections::main_xray.cycles_t0[g].load(std::memory_order_relaxed);
@@ -611,6 +684,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         prev_hitch_csm_dg = cur_csm_dg;
         prev_hitch_csm_sp = cur_csm_sp;
         prev_hitch_csm_n = cur_csm_n;
+        prev_hitch_gc_freed = cur_gc_freed;
     }
 
     const bool bg_throttled = IsBackgroundThrottled();
@@ -3958,6 +4032,7 @@ int BackgroundLimit() noexcept {
     return background_limit.load(std::memory_order_relaxed);
 }
 void SetWindowFocused(bool focused) noexcept {
+    BbStats::window_focused.store(focused, std::memory_order_relaxed);
     const bool prev = window_focused.exchange(focused, std::memory_order_relaxed);
     if (prev == focused) {
         return;
