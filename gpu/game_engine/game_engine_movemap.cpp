@@ -1754,13 +1754,14 @@ void PS4_SYSV_ABI GameEngine_EmevdCondGroup_Eval(void* grp_ptr, void* step_arg, 
 // ============================================================================
 // [82] 0x01399bf0 (247 B) — EventFlagMan::GetFlag
 //
-// Mode 1: exact 1:1 Dinkumware std::map Red-Black tree lookup + MSB bit test.
-// Mode 2 (MOMainThread fast-path): replaces hardware `div` (`divisor == 1000`)
-// with exact Barrett multiply-shift (`(id * 0x10624dd3) >> 38`) and caches
-// non-null `FlagBlock` base pointers in a 512-entry direct-mapped L1 table
-// keyed by `(sentinel, root, map_size, flat_base, divisor, block_id)`, turning
-// ~1,500+ RB-tree pointer-chases/frame inside EMEVD into 4-cycle L1 hits with
-// zero static TLS (`+0 B PT_TLS`) and zero stale-pointer risk.
+// Exact 1:1 Dinkumware std::map Red-Black tree lookup + MSB bit test with
+// exact Barrett multiply-shift for `divisor == 1000`. Intentionally performs
+// NO cross-call `block_id -> block_base` pointer caching: Bloodborne rebinds
+// `m29` Chalice Altar blocks (`0x013b89b0` `SelectChaliceAltar`) and `kind == 2`
+// external blocks (`0x013bb590`, `0x013bc3a0`, `0x013b6540`) via `erase(key)` +
+// `insert(key, new_val)`, leaving `(sentinel, root, map_size, flat_base, divisor)`
+// unchanged so any block-pointer cache leaks completed Chalice Altar #1 flags
+// onto freshly created Chalice Altar #2+ dungeons.
 // ============================================================================
 std::uint8_t PS4_SYSV_ABI GameEngine_EventFlagMan_GetFlag(void* /*self_unused*/, std::int32_t flag_id) noexcept {
     if (BbCheats::ShouldSpoofEventFlag(flag_id)) [[unlikely]] {
@@ -1774,114 +1775,10 @@ std::uint8_t PS4_SYSV_ABI GameEngine_EventFlagMan_GetFlag(void* /*self_unused*/,
             GuestPtr<void>(0x0493b19aULL));
         mgr = *GuestPtr<std::uint8_t*>(0x0553b100ULL);
     }
-    if (flag_id < 0) {
-        return 0u;
+    if (g_s5_xray.lua_sample_active) [[unlikely]] {
+        g_s5_xray.eflag_total.fetch_add(1ULL, std::memory_order_relaxed);
     }
-
-    const std::uint32_t uflag   = static_cast<std::uint32_t>(flag_id);
-    const std::uint32_t divisor = *reinterpret_cast<const std::uint32_t*>(mgr + 0x1c);
-    std::uint32_t block_id = 0u;
-    std::uint32_t rem = 0u;
-    if (divisor == 1000u) {
-        // Exact for all 0 <= uflag < 2^31: floor(uflag / 1000).
-        block_id = static_cast<std::uint32_t>((static_cast<std::uint64_t>(uflag) * 0x10624dd3ULL) >> 38);
-        rem = uflag - block_id * 1000u;
-    } else {
-        block_id = uflag / divisor;
-        rem = uflag - block_id * divisor;
-    }
-
-    auto* sentinel = *reinterpret_cast<const std::uint8_t* const*>(mgr + 0x38);
-    const auto* root = *reinterpret_cast<const std::uint8_t* const*>(sentinel + 0x08);
-    const std::uint8_t* block_base = nullptr;
-
-    const bool opt = NativeOptActive();
-    const std::uint64_t main_tid = g_main_thread_id_bits.load(std::memory_order_relaxed);
-    const bool use_cache = opt && (main_tid != 0ULL) && (CurrentThreadIdBits() == main_tid);
-
-    struct alignas(32) EFlagCacheEntry {
-        const std::uint8_t* sentinel;
-        const std::uint8_t* root;
-        const std::uint8_t* flat_base;
-        const std::uint8_t* block_base;
-        std::uint64_t map_size;
-        std::uint32_t block_id;
-        std::uint32_t divisor;
-    };
-    static constexpr std::size_t kCacheSize = 512u;
-    static EFlagCacheEntry g_eflag_cache[kCacheSize]{};
-
-    const std::uint8_t* flat_base = *reinterpret_cast<const std::uint8_t* const*>(mgr + 0x28);
-    const std::uint64_t map_size  = *reinterpret_cast<const std::uint64_t*>(mgr + 0x40);
-    std::size_t cache_slot = 0u;
-
-    if (use_cache) {
-        cache_slot = static_cast<std::size_t>((block_id * 2654435761u) >> 23) & (kCacheSize - 1u);
-        const auto& e = g_eflag_cache[cache_slot];
-        if (e.block_base != nullptr && e.block_id == block_id && e.sentinel == sentinel &&
-            e.root == root && e.map_size == map_size && e.flat_base == flat_base &&
-            e.divisor == divisor) {
-            block_base = e.block_base;
-            if (g_s5_xray.lua_sample_active) {
-                g_s5_xray.eflag_hits.fetch_add(1ULL, std::memory_order_relaxed);
-                g_s5_xray.eflag_total.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-        }
-    }
-
-    if (!block_base) {
-        const std::uint8_t* lb = sentinel;
-        const std::uint8_t* cur = root;
-        while (cur[0x19] == 0u) {
-            if (*reinterpret_cast<const std::uint32_t*>(cur + 0x20) < block_id) {
-                cur = *reinterpret_cast<const std::uint8_t* const*>(cur + 0x10);
-            } else {
-                lb = cur;
-                cur = *reinterpret_cast<const std::uint8_t* const*>(cur + 0x00);
-            }
-        }
-        if (lb == sentinel || *reinterpret_cast<const std::uint32_t*>(lb + 0x20) > block_id) {
-            if (use_cache && g_s5_xray.lua_sample_active) {
-                g_s5_xray.eflag_total.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-            return 0u;
-        }
-        const std::uint32_t kind = *reinterpret_cast<const std::uint32_t*>(lb + 0x28);
-        if (kind == 2u) {
-            block_base = *reinterpret_cast<const std::uint8_t* const*>(lb + 0x30);
-        } else if (kind == 1u) {
-            const std::uint32_t stride = *reinterpret_cast<const std::uint32_t*>(mgr + 0x20);
-            const std::uint32_t bidx   = *reinterpret_cast<const std::uint32_t*>(lb + 0x30);
-            block_base = flat_base + static_cast<std::uint64_t>(stride * bidx);
-        } else {
-            if (use_cache && g_s5_xray.lua_sample_active) {
-                g_s5_xray.eflag_total.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-            return 0u;
-        }
-        if (use_cache) {
-            if (g_s5_xray.lua_sample_active) {
-                g_s5_xray.eflag_total.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-            if (block_base != nullptr) {
-                auto& e = g_eflag_cache[cache_slot];
-                e.sentinel   = sentinel;
-                e.root       = root;
-                e.flat_base  = flat_base;
-                e.block_base = block_base;
-                e.map_size   = map_size;
-                e.block_id   = block_id;
-                e.divisor    = divisor;
-            }
-        }
-    }
-
-    if (!block_base) {
-        return 0u;
-    }
-    const std::uint8_t byte_val = block_base[rem >> 3];
-    const std::uint32_t bit_idx = (~rem) & 7u;
-    return static_cast<std::uint8_t>((byte_val >> bit_idx) & 1u);
+    return EventFlagManLookupFlag(mgr, flag_id);
 }
 
 // ============================================================================

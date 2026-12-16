@@ -12,6 +12,7 @@
 #include <string_view>
 #include <unistd.h>
 #include <vector>
+#include "gpu/game_engine/game_engine_movemap.h"
 #include "gpu/shim/bbport_camera_follow.h"
 #include "gpu/shim/bbport_lamp_bonfire.h"
 #include "gpu/shim/bbport_settings.h"
@@ -683,6 +684,105 @@ int main() {
         // Restore original row pointer.
         boss_holder.row = reinterpret_cast<std::uint8_t*>(ov.orig_row_addr);
         assert(boss_holder.row == shared_row.data());
+    }
+
+    // 4. EventFlagMan::GetFlag (`EventFlagManLookupFlag`) Chalice Ritual Altar remap regression:
+    //    Reproduces `EventFlagMan::SelectChaliceAltar (0x013b89b0)` erasing & re-inserting
+    //    `block_id = 12907` (Chalice lamps `12907810..12907930`) with a new flat block index while
+    //    leaving `(sentinel, root, map_size, flat_base, divisor)` unchanged, plus `kind == 2`
+    //    dynamic external-pointer remaps (`0x013bb590`/`0x013bc3a0`).
+    {
+        struct alignas(8) FakeRbNode {
+            FakeRbNode* left = nullptr;    // +0x00
+            FakeRbNode* parent = nullptr;  // +0x08 (for sentinel: root)
+            FakeRbNode* right = nullptr;   // +0x10
+            std::uint8_t color = 0;        // +0x18
+            std::uint8_t is_nil = 0;       // +0x19
+            std::uint8_t pad0[6]{};        // +0x1A..0x1F
+            std::uint32_t key = 0;         // +0x20 (block_id)
+            std::uint32_t pad1 = 0;        // +0x24
+            std::uint32_t kind = 0;        // +0x28 (1 = flat_base + stride*bidx, 2 = external ptr)
+            std::uint32_t pad2 = 0;        // +0x2C
+            std::uint64_t val = 0;         // +0x30 (bidx or external uint8_t*)
+        };
+        static_assert(offsetof(FakeRbNode, is_nil) == 0x19);
+        static_assert(offsetof(FakeRbNode, key) == 0x20);
+        static_assert(offsetof(FakeRbNode, kind) == 0x28);
+        static_assert(offsetof(FakeRbNode, val) == 0x30);
+
+        constexpr std::uint32_t kStride = 128u;
+        std::array<std::uint8_t, kStride * 4u> flat_blocks{};
+        std::array<std::uint8_t, kStride> ext_a{};
+        std::array<std::uint8_t, kStride> ext_b{};
+
+        auto set_bit = [](std::uint8_t* block, std::uint32_t rem) {
+            block[rem >> 3] |= static_cast<std::uint8_t>(1u << ((~rem) & 7u));
+        };
+        // Altar 1 (bidx=1): completed Central Pthumeru (all 7 lamps lit).
+        const std::int32_t kChaliceLamps[7] = {
+            12907810, 12907830, 12907850, 12907870, 12907890, 12907910, 12907930};
+        for (std::int32_t fl : kChaliceLamps) {
+            set_bit(flat_blocks.data() + kStride * 1u, static_cast<std::uint32_t>(fl % 1000));
+        }
+        // Altar 2 (bidx=2): freshly created Lower Pthumeru (0 lamps lit yet).
+        // Dynamic kind==2 block `19907`: flag 19907042 set ONLY in ext_a, clear in ext_b.
+        set_bit(ext_a.data(), 42u);
+        // High flag block `94605` (bidx=3): flag 94605001 set (Barrett div1000 verification).
+        set_bit(flat_blocks.data() + kStride * 3u, 1u);
+
+        FakeRbNode sentinel{};
+        sentinel.left = sentinel.parent = sentinel.right = &sentinel;
+        sentinel.is_nil = 1u;
+
+        // Balanced 3-node tree: root = 19907, left = 12907, right = 94605.
+        FakeRbNode n_left{&sentinel, nullptr, &sentinel, 0u, 0u, {}, 12907u, 0u, 1u, 0u, 1u};
+        FakeRbNode n_right{&sentinel, nullptr, &sentinel, 0u, 0u, {}, 94605u, 0u, 1u, 0u, 3u};
+        FakeRbNode n_root{&n_left, &sentinel, &n_right, 1u, 0u, {}, 19907u, 0u, 2u, 0u,
+                          reinterpret_cast<std::uint64_t>(ext_a.data())};
+        n_left.parent = &n_root;
+        n_right.parent = &n_root;
+        sentinel.parent = &n_root;
+
+        alignas(8) std::array<std::uint8_t, 0x48> fake_mgr{};
+        const std::uint32_t divisor = 1000u;
+        const std::uint8_t* flat_ptr = flat_blocks.data();
+        const FakeRbNode* sent_ptr = &sentinel;
+        const std::uint64_t map_size = 3u;
+        std::memcpy(fake_mgr.data() + 0x1C, &divisor, 4u);
+        std::memcpy(fake_mgr.data() + 0x20, &kStride, 4u);
+        std::memcpy(fake_mgr.data() + 0x28, &flat_ptr, 8u);
+        std::memcpy(fake_mgr.data() + 0x38, &sent_ptr, 8u);
+        std::memcpy(fake_mgr.data() + 0x40, &map_size, 8u);
+
+        // 1) Altar 1 bound -> all 7 Central Pthumeru lamps read as 1.
+        for (std::int32_t fl : kChaliceLamps) {
+            assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), fl) == 1u);
+        }
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 12907811) == 0u);
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 19907042) == 1u);
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 94605001) == 1u);
+
+        // 2) Switch to Altar 2 (same sentinel, root, map_size, flat_base, divisor!):
+        //    Previously g_eflag_cache returned stale Altar 1 flags!
+        n_left.val = 2u;
+        for (std::int32_t fl : kChaliceLamps) {
+            assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), fl) == 0u);
+        }
+        // Switch back to Altar 1 -> immediately 1 again.
+        n_left.val = 1u;
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 12907810) == 1u);
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 12907930) == 1u);
+
+        // 3) Dynamic kind==2 external pointer swap with identical tree header -> immediately reflects ext_b.
+        n_root.val = reinterpret_cast<std::uint64_t>(ext_b.data());
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 19907042) == 0u);
+        n_root.val = 0u; // null external pointer -> safe 0
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 19907042) == 0u);
+
+        // 4) Negative / missing block / null manager guards.
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), -1) == 0u);
+        assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 12908000) == 0u);
+        assert(BbGameEngine::EventFlagManLookupFlag(nullptr, 12907810) == 0u);
     }
 
     // Background INI watcher lifecycle: starts cleanly, stays quiet on unchanged file, stops cleanly.

@@ -24,6 +24,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 #include "common/types.h"
 
@@ -126,6 +127,89 @@ Stage5XRaySnapshot ConsumeStage5XRaySnapshot() noexcept;
 /// True when all 9 `hkCpuJobThreadPool` detours are active (bisection-safe guard so
 /// partial `BB_CPU1_EXP_MIN/MAX` ranges never mix fast-epoch and guest-semaphore sides).
 void SetHavokPoolFastSyncEligible(bool eligible) noexcept;
+
+/// Exact 1:1 Dinkumware `std::map` Red-Black tree lookup + MSB bit test for
+/// `SprjEventFlagMan::GetFlag` (`0x01399bf0`).
+///
+/// Uses exact Barrett multiply-shift for `divisor == 1000` (`0 <= uflag < 2^31`)
+/// and NEVER caches `block_id -> block_base` pointers across calls: Bloodborne
+/// dynamically remaps `m29` Chalice Altar blocks (`0x013b89b0` `SelectChaliceAltar`:
+/// `12900..12909`, `72900..72909`, `92900..92909`) and `kind == 2` dynamic map
+/// blocks (`0x013bb590`, `0x013bc3a0`, `0x013b6540`) via `std::map::erase(key)`
+/// + `std::map::insert(key, new_entry)`, which leaves `(sentinel, root, map_size,
+/// flat_base, divisor)` unchanged and would serve stale altar/map flag pointers
+/// from any pointer cache.
+inline std::uint8_t EventFlagManLookupFlag(const std::uint8_t* mgr, std::int32_t flag_id) noexcept {
+    if (!mgr || flag_id < 0) {
+        return 0u;
+    }
+
+    auto load_u32 = [](const std::uint8_t* p) noexcept -> std::uint32_t {
+        std::uint32_t v = 0u;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    };
+    auto load_ptr = [](const std::uint8_t* p) noexcept -> const std::uint8_t* {
+        const std::uint8_t* v = nullptr;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    };
+
+    const std::uint32_t uflag   = static_cast<std::uint32_t>(flag_id);
+    const std::uint32_t divisor = load_u32(mgr + 0x1c);
+    if (divisor == 0u) {
+        return 0u;
+    }
+
+    std::uint32_t block_id = 0u;
+    std::uint32_t rem = 0u;
+    if (divisor == 1000u) {
+        // Exact for all 0 <= uflag < 2^31: floor(uflag / 1000).
+        block_id = static_cast<std::uint32_t>((static_cast<std::uint64_t>(uflag) * 0x10624dd3ULL) >> 38);
+        rem = uflag - block_id * 1000u;
+    } else {
+        block_id = uflag / divisor;
+        rem = uflag - block_id * divisor;
+    }
+
+    const auto* sentinel = load_ptr(mgr + 0x38);
+    if (!sentinel) {
+        return 0u;
+    }
+    const auto* lb  = sentinel;
+    const auto* cur = load_ptr(sentinel + 0x08);
+    while (cur[0x19] == 0u) {
+        if (load_u32(cur + 0x20) < block_id) {
+            cur = load_ptr(cur + 0x10);
+        } else {
+            lb  = cur;
+            cur = load_ptr(cur + 0x00);
+        }
+    }
+    if (lb == sentinel || load_u32(lb + 0x20) > block_id) {
+        return 0u;
+    }
+
+    const std::uint8_t* block_base = nullptr;
+    const std::uint32_t kind = load_u32(lb + 0x28);
+    if (kind == 2u) {
+        block_base = load_ptr(lb + 0x30);
+    } else if (kind == 1u) {
+        const std::uint32_t stride = load_u32(mgr + 0x20);
+        const auto* flat_base      = load_ptr(mgr + 0x28);
+        const std::uint32_t bidx   = load_u32(lb + 0x30);
+        block_base = flat_base + static_cast<std::uint64_t>(stride * bidx);
+    } else {
+        return 0u;
+    }
+    if (!block_base) {
+        return 0u;
+    }
+
+    const std::uint8_t byte_val = block_base[rem >> 3];
+    const std::uint32_t bit_idx = (~rem) & 7u;
+    return static_cast<std::uint8_t>((byte_val >> bit_idx) & 1u);
+}
 
 extern "C" {
 
