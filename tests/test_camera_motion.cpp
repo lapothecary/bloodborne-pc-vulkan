@@ -8,6 +8,7 @@
 #include <cstring>
 #include "vulkan/instance.h"
 #include "render/scheduler.h"
+#include "shim/bbport_camera_follow.h"
 #include "shim/bbport_cloth_interp.h"
 #include "cloth_exp/cloth_exp_local_fp64.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
@@ -2793,6 +2794,49 @@ int main() {
         assert(peak_str < 40.0 && settled_str < 2.0);
         assert(max_pen <= 1e-6);
         assert(max_settle_v < 0.10);
+    }
+
+    // Test 25: ChrExFollowCam high-FPS gamepad sensitivity & diagonal fast-turn parity (refs #15).
+    // Verifies PreUpdate NEVER clobbers +0x234 (option_speed_rate = Camera Sensitivity 0..10),
+    // scales +0x23c (direct_pitch_rate = 0.06/frame @ 30 FPS) via DtLerp30 so diagonal fast-turn
+    // pitch ease matches PS4 30 FPS at 90/170 FPS, and scales +0x1a8 (pitch_restore_lerp) via DtKeep30.
+    {
+        BbCameraFollow::ChrExFollowCamLayout cam{};
+        cam.option_speed_rate = 0.90f; // Camera Sensitivity = 9/10
+        cam.direct_pitch_angle = 1.0472f;
+        cam.direct_pitch_rate = 0.06f;
+        cam.pitch_restore_lerp = 0.30f;
+        cam.chase_rate_y = 0.03f;
+        cam.lock_chase_rate_xz = 0.40f;
+        cam.lock_chase_rate_y = 0.30f;
+        cam.lock_chase_rate = 0.30f;
+        cam.lock_offset_ease = 0.30f;
+
+        BbCameraFollow::RuntimeState state{};
+        auto* raw = reinterpret_cast<std::uint8_t*>(&cam);
+
+        // At 170 FPS: option_speed_rate (+0x234) and direct_pitch_angle (+0x238) remain untouched.
+        state.PreUpdate(raw, 1.0f / 170.0f, true, BbCameraFollow::ModeBalanced);
+        assert(std::fabs(cam.option_speed_rate - 0.90f) < 1e-6f);
+        assert(std::fabs(cam.direct_pitch_angle - 1.0472f) < 1e-6f);
+
+        // Verify exact 33.33 ms PS4 equivalence across 30 / 90 / 180 FPS for direct_pitch_rate (+0x23c)
+        // and pitch_restore_lerp (+0x1a8 KEEP factor).
+        for (int fps : {30, 90, 180}) {
+            const float dt = 1.0f / float(fps);
+            state.PreUpdate(raw, dt, true, BbCameraFollow::ModeBalanced);
+            assert(std::fabs(cam.option_speed_rate - 0.90f) < 1e-6f);
+            const int frames_per_ps4_tick = fps / 30;
+            float pitch = 0.0f;
+            float diff_keep = 1.0f;
+            for (int k = 0; k < frames_per_ps4_tick; ++k) {
+                pitch += (1.0f - pitch) * cam.direct_pitch_rate;
+                diff_keep *= cam.pitch_restore_lerp;
+            }
+            assert(std::fabs(pitch - 0.06f) < 1e-4f);
+            assert(std::fabs(diff_keep - 0.30f) < 1e-4f);
+        }
+        std::puts("Camera motion: ChrExFollowCam high-FPS sensitivity & diagonal fast-turn parity PASS");
     }
 
     vmaDestroyBuffer(instance.GetAllocator(),staging,allocation);

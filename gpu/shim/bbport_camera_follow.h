@@ -128,18 +128,27 @@ struct ChrExFollowCamLayout {
     float pivot_lerp_cur;             // +0x198: active 3D pivot lerp factor (PS4 default 0.10f @ 30 FPS)
     float pivot_lerp_target;          // +0x19c: normal 3D pivot lerp target (PS4 default 0.10f @ 30 FPS)
     float pivot_lerp_collision;       // +0x1a0: obstacle pull-in pivot lerp (PS4 default 0.25f @ 30 FPS)
-    float eye_shift_follow_ratio;     // +0x1a4: +0xe0 translation follow ratio (PS4 default 0.30f, 0x143bc79)
-    float pitch_restore_lerp;         // +0x1a8: passive pitch restore lerp (PS4 default 0.10f @ 30 FPS, 0x143cef0)
-    float lock_lerp_cur;              // +0x1ac: secondary lock lerp current (PS4 default 0.10f @ 30 FPS)
-    float lock_lerp_target;           // +0x1b0: secondary lock lerp target (PS4 default 0.10f @ 30 FPS)
-    float lock_lerp_collision;        // +0x1b4: secondary lock collision lerp (PS4 default 0.25f @ 30 FPS)
-    std::uint8_t pad_1b8[0x0c];
-    float tether_dist_lerp;           // +0x1c4: radial arm-distance lerp (1.0f = exact desired_dist, 0x143e964)
-    std::uint8_t pad_1c8[0x6c];
-    float screen_offset_lerp_sqrt;    // +0x234: squared at 0x143afaa (PS4 default 0.50f -> 0.25f @ 30 FPS)
-    std::uint8_t pad_238[0x29];
-    std::uint8_t is_locked_on;        // +0x261: 0 = free follow, != 0 = locked onto target (0x143acb1)
-    std::uint8_t pad_262[0xce];
+    float eye_shift_follow_ratio;     // +0x1a4: TargetTransChaseRate — fraction of delta_pivot (PS4 0.30f, 0x143bc79; already FPS-invariant!)
+    float pitch_restore_lerp;         // +0x1a8: TargetRotXChaseRate — passive pitch return KEEP factor (PS4 0.30f/0.10f @ 30 FPS, 0x143cef0)
+    float lock_lerp_cur;              // +0x1ac: TargetChaseRateXZ current (PS4 default 0.10f @ 30 FPS)
+    float lock_lerp_target;           // +0x1b0: TargetChaseRateXZForNormal (PS4 default 0.10f @ 30 FPS)
+    float lock_lerp_collision;        // +0x1b4: TargetChaseRateXZForEscapeWall (PS4 default 0.25f @ 30 FPS)
+    float chase_rate_y;               // +0x1b8: TargetChaseRateY — vertical eye chase lerp (PS4 default 0.03f @ 30 FPS)
+    std::uint8_t pad_1bc[0x08];
+    float tether_dist_lerp;           // +0x1c4: TargetChaseDistRate — radial arm-distance lerp (1.0f = exact desired_dist, 0x143e964)
+    float lock_chase_rate_xz;         // +0x1c8: TargetChaseRateAtLockXZ (PS4 default 0.40f/0.30f @ 30 FPS)
+    float lock_chase_rate_y;          // +0x1cc: TargetChaseRateAtLockY (PS4 default 0.30f @ 30 FPS)
+    std::uint8_t pad_1d0[0x64];
+    float option_speed_rate;          // +0x234: OptionRotSpeedRate = CSOptionsData.camera_speed/10.0f (0x143692c), squared at 0x143afaa — NEVER overwrite!
+    float direct_pitch_angle;         // +0x238: DirectPitchAng — fast-turn cone half-angle (60 deg = 1.0472 rad, 0x143a643/0x143aa41)
+    float direct_pitch_rate;          // +0x23c: DirectPitchRate — fast-turn diagonal pitch ease (PS4 default 0.06f @ 30 FPS, 0x143f97e/0x143fa9f)
+    float lock_chase_rate;            // +0x240: LockRotChaseRate — lock-on angle chase lerp (PS4 default 0.30f/0.10f @ 30 FPS)
+    std::uint8_t pad_244[0x1c];
+    std::uint8_t lock_on;             // +0x260: 1 while locked onto target
+    std::uint8_t is_locked_on;        // +0x261: alternate LockCamParam flag (0x143acb1)
+    std::uint8_t pad_262[0x26];
+    float lock_offset_ease;           // +0x288: lock-on stick view-offset ease (PS4 default 0.30f @ 30 FPS)
+    std::uint8_t pad_28c[0xa4];
     float param_blend_lerp;           // +0x330: LockCamParam transition lerp (PS4 default 0.05f @ 30 FPS)
 };
 
@@ -169,15 +178,30 @@ static_assert(offsetof(ChrExFollowCamLayout, pitch_restore_lerp) == 0x1a8);
 static_assert(offsetof(ChrExFollowCamLayout, lock_lerp_cur) == 0x1ac);
 static_assert(offsetof(ChrExFollowCamLayout, lock_lerp_target) == 0x1b0);
 static_assert(offsetof(ChrExFollowCamLayout, lock_lerp_collision) == 0x1b4);
+static_assert(offsetof(ChrExFollowCamLayout, chase_rate_y) == 0x1b8);
 static_assert(offsetof(ChrExFollowCamLayout, tether_dist_lerp) == 0x1c4);
-static_assert(offsetof(ChrExFollowCamLayout, screen_offset_lerp_sqrt) == 0x234);
+static_assert(offsetof(ChrExFollowCamLayout, lock_chase_rate_xz) == 0x1c8);
+static_assert(offsetof(ChrExFollowCamLayout, lock_chase_rate_y) == 0x1cc);
+static_assert(offsetof(ChrExFollowCamLayout, option_speed_rate) == 0x234);
+static_assert(offsetof(ChrExFollowCamLayout, direct_pitch_angle) == 0x238);
+static_assert(offsetof(ChrExFollowCamLayout, direct_pitch_rate) == 0x23c);
+static_assert(offsetof(ChrExFollowCamLayout, lock_chase_rate) == 0x240);
+static_assert(offsetof(ChrExFollowCamLayout, lock_on) == 0x260);
 static_assert(offsetof(ChrExFollowCamLayout, is_locked_on) == 0x261);
+static_assert(offsetof(ChrExFollowCamLayout, lock_offset_ease) == 0x288);
 static_assert(offsetof(ChrExFollowCamLayout, param_blend_lerp) == 0x330);
 
 /// Exact continuous equivalent of a per-30-FPS-frame lerp factor `alpha30` over `dt` seconds.
 inline float DtLerp30(float alpha30, float dt) noexcept {
     const float clamped = std::clamp(alpha30, 0.0f, 0.9999f);
     return 1.0f - std::pow(1.0f - clamped, dt * 30.0f);
+}
+
+/// Exact continuous equivalent of a per-30-FPS-frame retention (keep) factor `keep30` over `dt` seconds.
+/// Used by ChrExFollowCam pitch return (+0x1a8 @ 0x143cef0: `pitch = ref + wrap(pitch - ref) * keep`).
+inline float DtKeep30(float keep30, float dt) noexcept {
+    const float clamped = std::clamp(keep30, 1e-4f, 1.0f);
+    return std::pow(clamped, dt * 30.0f);
 }
 
 /// FMath::VInterpTo (RVA 0x021dd370) in Bloodborne meter units (1e-10 m^2 = 0.01 mm threshold).
@@ -275,6 +299,16 @@ struct RuntimeState {
     float last_boosted_arm_target = 0.0f;
     float log_accum_sec = 0.0f;
 
+    // Original 30-FPS per-frame rates captured once per ChrExFollowCam instance (defaults match
+    // gameplay SprjChrExFollowCam ctor 0x143a820) so high-FPS dt normalization preserves exact PS4 feel.
+    float base_pitch_chase_rate = 0.30f;
+    float base_chase_rate_y = 0.03f;
+    float base_lock_chase_rate_xz = 0.40f;
+    float base_lock_chase_rate_y = 0.30f;
+    float base_direct_pitch_rate = 0.06f;
+    float base_lock_chase_rate = 0.30f;
+    float base_lock_offset_ease = 0.30f;
+
     void ResetSpringState() noexcept {
         filtered_origin_vel[0] = 0.0f;
         filtered_origin_vel[1] = 0.0f;
@@ -355,21 +389,39 @@ struct RuntimeState {
             last_cam = cam;
             has_prev_origin_offset = false;
             ResetSpringState();
+            const auto capture_rate = [](float cur, float fallback) noexcept {
+                return (std::isfinite(cur) && cur > 0.001f && cur < 0.999f) ? cur : fallback;
+            };
+            base_pitch_chase_rate = capture_rate(cam->pitch_restore_lerp, 0.30f);
+            base_chase_rate_y = capture_rate(cam->chase_rate_y, 0.03f);
+            base_lock_chase_rate_xz = capture_rate(cam->lock_chase_rate_xz, 0.40f);
+            base_lock_chase_rate_y = capture_rate(cam->lock_chase_rate_y, 0.30f);
+            base_direct_pitch_rate = capture_rate(cam->direct_pitch_rate, 0.06f);
+            base_lock_chase_rate = capture_rate(cam->lock_chase_rate, 0.30f);
+            base_lock_offset_ease = capture_rate(cam->lock_offset_ease, 0.30f);
         }
 
         const float lerp_05 = DtLerp30(0.05f, dt);
         const float lerp_10 = DtLerp30(0.10f, dt);
         const float lerp_25 = DtLerp30(0.25f, dt);
 
-        // LockCamParam & screen-space framing transitions run at exact PS4 real-time speed.
+        // LockCamParam transitions & per-frame camera chase rates run at exact PS4 real-time speed.
+        // Note: +0x234 (option_speed_rate) is CSOptionsData.camera_speed/10.0f (0x143692c), squared
+        // at 0x143afaa to interpolate stick turn speeds (+0x204/+0x208/+0x21c/+0x220) — NEVER touch it.
         cam->param_blend_lerp = lerp_05;
-        cam->screen_offset_lerp_sqrt = std::sqrt(lerp_25);
+        cam->direct_pitch_rate = DtLerp30(base_direct_pitch_rate, dt);
+        cam->chase_rate_y = DtLerp30(base_chase_rate_y, dt);
+        cam->lock_chase_rate_xz = DtLerp30(base_lock_chase_rate_xz, dt);
+        cam->lock_chase_rate_y = DtLerp30(base_lock_chase_rate_y, dt);
+        cam->lock_chase_rate = DtLerp30(base_lock_chase_rate, dt);
+        cam->lock_offset_ease = DtLerp30(base_lock_offset_ease, dt);
 
         cam->pivot_lerp_target = lerp_10;
         cam->pivot_lerp_collision = lerp_25;
         cam->lock_lerp_target = lerp_10;
         cam->lock_lerp_collision = lerp_25;
-        cam->pitch_restore_lerp = lerp_10;
+        // +0x1a8 (0x143cef0) is a retention/keep factor: diff_next = diff * (+0x1a8).
+        cam->pitch_restore_lerp = DtKeep30(base_pitch_chase_rate, dt);
         if (last_mode != mode || cam->reset_cut_flag != 0 || cam->pivot_lerp_cur > lerp_25 * 1.2f) {
             cam->pivot_lerp_cur = lerp_10;
             cam->lock_lerp_cur = lerp_10;
@@ -388,8 +440,10 @@ struct RuntimeState {
         // Prevent passive pitch bobbing on frames between mouse reports:
         // At 0x143bc79..0x143bcb5, eye_shift_origin (+0xe0) translates by
         // (eye_shift_follow_ratio + (1 - eye_shift_follow_ratio) * [r13 + 0x154]) * delta_pivot.
-        // With mouse_look_enabled == true, setting +0x1a4 = 1.0f translates +0xe0 1:1 with +0xd0
-        // on every frame, so 0x143c6af never tilts camera pitch during movement.
+        // Keep eye translation ratio (+0x1a4 TargetTransChaseRate @ 0x143bc79) at 1.0f for mouse
+        // look and at PS4's exact 0.30f for gamepad: 0x143bca8 multiplies lerp(+0x1a4, 1.0, +0x154)
+        // by delta_pivot (already a per-frame displacement, NOT a per-frame exponential lerp), so
+        // 0.30f sums to 30% of pivot travel over 1 s identically at 30, 90, and 170 FPS.
         cam->eye_shift_follow_ratio = mouse_look_enabled ? 1.0f : 0.30f;
 
         // Keep radial arm-distance lerp (+0x1c4 @ 0x143e964) and eye-rigidity (+0x130 @ 0x143e7e6)
