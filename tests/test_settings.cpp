@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport_settings.cpp: the menu saves its keys into bbport.ini and keeps the launcher's (controls).
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <vector>
 #include "gpu/shim/bbport_camera_follow.h"
 #include "gpu/shim/bbport_lamp_bonfire.h"
 #include "gpu/shim/bbport_settings.h"
@@ -452,6 +455,235 @@ int main() {
     static_assert(BbLampBonfire::Vma::FallbackFortifyWeapon == 0x01732B10ULL);
     static_assert(BbLampBonfire::Vma::FactoryRepairWeapons == 0x01BB9780ULL);
     static_assert(BbLampBonfire::Vma::FallbackRepairWeapons == 0x0173C340ULL);
+
+    // Chalice & Story boss bonfire-reset protection:
+    // 1. Chalice bosses with npcType==0 & isSkipBonfireReset==0 (Watchers 10304090, Brainsucker 10127000,
+    //    Watchdog 305000, Keeper 10306000) MUST be protected when identified by EMEVD, while regular mobs
+    //    sharing the exact same NpcParam ID MUST continue respawning normally.
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(10304090, 0, 23, 23, false, true));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(10127000, 0, 25, 25, false, true));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(305000, 0, 23, 23, false, true));
+    static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(10127000, 0, 25, 25, false, false));
+    static_assert(!BbLampBonfire::ShouldProtectEnemyFromBonfireReset(10304000, 0, 23, 23, false, false));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(205000, 1, 23, 23, false, false));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(304090, 0, 23, 23, true, false));
+    static_assert(BbLampBonfire::ShouldProtectEnemyFromBonfireReset(118000, 0, 23, 23, false, false));
+
+    // 2. EMEVD boss entity_id extractor: build synthetic 64-bit EVD\0 buffers mirroring split-file
+    //    Chalice Dungeons (m29.emevd + m29_01_19_34.emevd EV 0) and Story/DLC direct boss events.
+    {
+        struct EvdIns {
+            std::uint32_t bank;
+            std::uint32_t iid;
+            std::vector<std::int32_t> args;
+        };
+        struct EvdParam {
+            std::uint64_t ins_idx;
+            std::uint64_t tgt_off;
+            std::uint64_t src_off;
+            std::uint32_t len;
+        };
+        struct EvdEvent {
+            std::uint64_t ev_id;
+            std::uint32_t rb;
+            std::vector<EvdIns> ins;
+            std::vector<EvdParam> params;
+        };
+        auto build_evd = [](const std::vector<EvdEvent>& events) -> std::vector<std::uint8_t> {
+            std::size_t total_ins = 0, total_params = 0, total_args = 0;
+            for (const auto& ev : events) {
+                total_ins += ev.ins.size();
+                total_params += ev.params.size();
+                for (const auto& i : ev.ins) {
+                    total_args += i.args.size() * 4u;
+                }
+            }
+            const std::uint64_t ev_off = 0x90u;
+            const std::uint64_t ins_off = ev_off + events.size() * 0x30u;
+            const std::uint64_t param_off = ins_off + total_ins * 0x20u;
+            const std::uint64_t arg_off = param_off + total_params * 0x20u;
+            const std::uint32_t file_sz = static_cast<std::uint32_t>(arg_off + total_args);
+            std::vector<std::uint8_t> buf(file_sz, 0u);
+            auto put_u32 = [&](std::size_t o, std::uint32_t v) { std::memcpy(&buf[o], &v, 4); };
+            auto put_u64 = [&](std::size_t o, std::uint64_t v) { std::memcpy(&buf[o], &v, 8); };
+            put_u32(0x00u, 0x00445645u); // "EVD\0"
+            put_u32(0x0Cu, file_sz);
+            put_u64(0x10u, events.size());
+            put_u64(0x18u, ev_off);
+            put_u64(0x20u, total_ins);
+            put_u64(0x28u, ins_off);
+            put_u64(0x50u, total_params);
+            put_u64(0x58u, param_off);
+            put_u64(0x70u, total_args);
+            put_u64(0x78u, arg_off);
+
+            std::uint64_t cur_ins_byte = 0, cur_param_byte = 0, cur_arg_byte = 0;
+            for (std::size_t e = 0; e < events.size(); ++e) {
+                const auto& ev = events[e];
+                const std::size_t eo = static_cast<std::size_t>(ev_off + e * 0x30u);
+                put_u64(eo + 0x00u, ev.ev_id);
+                put_u64(eo + 0x08u, ev.ins.size());
+                put_u64(eo + 0x10u, cur_ins_byte);
+                put_u64(eo + 0x18u, ev.params.size());
+                put_u64(eo + 0x20u, cur_param_byte);
+                put_u32(eo + 0x28u, ev.rb);
+                for (const auto& ins : ev.ins) {
+                    const std::size_t io = static_cast<std::size_t>(ins_off + cur_ins_byte);
+                    const std::uint64_t asz = ins.args.size() * 4u;
+                    put_u32(io + 0x00u, ins.bank);
+                    put_u32(io + 0x04u, ins.iid);
+                    put_u64(io + 0x08u, asz);
+                    put_u64(io + 0x10u, asz > 0 ? cur_arg_byte : ~0ull);
+                    if (asz > 0) {
+                        std::memcpy(&buf[arg_off + cur_arg_byte], ins.args.data(), asz);
+                        cur_arg_byte += asz;
+                    }
+                    cur_ins_byte += 0x20u;
+                }
+                for (const auto& p : ev.params) {
+                    const std::size_t po = static_cast<std::size_t>(param_off + cur_param_byte);
+                    put_u64(po + 0x00u, p.ins_idx);
+                    put_u64(po + 0x08u, p.tgt_off);
+                    put_u64(po + 0x10u, p.src_off);
+                    put_u32(po + 0x18u, p.len);
+                    cur_param_byte += 0x20u;
+                }
+            }
+            return buf;
+        };
+
+        // Split-file m29.emevd: Watchers 3x boss bar (12906795), single boss death (12901690),
+        // and lever banner 15 (12900192, must NOT trigger boss detection).
+        const auto m29_buf = build_evd({
+            {12906795u, 0u,
+             {
+                 {2003u, 11u, {1, 0, 0, 304001}},
+                 {2003u, 11u, {1, 0, 1, 304002}},
+                 {2003u, 11u, {1, 0, 2, 304003}},
+             },
+             {
+                 {0u, 4u, 0u, 4u},
+                 {1u, 4u, 20u, 4u},
+                 {2u, 4u, 24u, 4u},
+             }},
+            {12901690u, 0u,
+             {
+                 {4u, 0u, {255, 0, 1}},
+                 {2007u, 2u, {1}}, // PREY SLAUGHTERED
+             },
+             {
+                 {0u, 4u, 0u, 4u},
+             }},
+            {12900192u, 0u,
+             {
+                 {4u, 0u, {0, 0, 1}},
+                 {2007u, 2u, {15}}, // Lever pulled banner (NOT a boss kill banner!)
+             },
+             {
+                 {0u, 4u, 0u, 4u},
+             }},
+        });
+        // Split-file Chalice submap m29_01_19_34.emevd EV 0 calling m29 templates.
+        const auto submap_buf = build_evd({
+            {0u, 0u,
+             {
+                 {2000u, 0u, {0, 12906795, 2900100, 304001, 12901800, 12905500, 12905520, 2900110, 2900120}},
+                 {2000u, 0u, {1, 12901690, 2900451, 2901002, 2903024, 12901801}},
+                 {2000u, 0u, {0, 12900192, 2901800}},
+                 {2000u, 0u, {0, 12900260, 2900200}},
+             },
+             {}},
+        });
+        // Single-file Story/DLC map with direct 2003[11], direct 2007[2](2) NIGHTMARE SLAIN + 4[0],
+        // and local player 10000 (which must be excluded).
+        const auto story_buf = build_evd({
+            {12410800u, 0u,
+             {
+                 {2003u, 11u, {1, 2410800, 0, 200000}},
+             },
+             {}},
+            {13600800u, 0u,
+             {
+                 {4u, 0u, {0, 3600800, 1}},
+                 {4u, 0u, {0, 10000, 0}},
+                 {2007u, 2u, {2}}, // NIGHTMARE SLAIN
+             },
+             {}},
+        });
+
+        const std::array<BbLampBonfire::EmevdBufferView, 3> views = {{
+            {m29_buf.data(), m29_buf.size()},
+            {submap_buf.data(), submap_buf.size()},
+            {story_buf.data(), story_buf.size()},
+        }};
+        const std::int32_t dyn_args[1] = {2900477};
+        const BbLampBonfire::EmevdArgInstanceView extra = {
+            12901690u, reinterpret_cast<const std::uint8_t*>(dyn_args), sizeof(dyn_args)};
+        std::array<std::int32_t, 32> boss_ids{};
+        const std::size_t n_boss = BbLampBonfire::ExtractBossEntityIdsFromEmevdBuffers(
+            views.data(), views.size(), &extra, 1u, boss_ids.data(), boss_ids.size());
+        auto has_id = [&](std::int32_t id) {
+            return std::find(boss_ids.begin(), boss_ids.begin() + static_cast<std::ptrdiff_t>(n_boss), id) !=
+                   boss_ids.begin() + static_cast<std::ptrdiff_t>(n_boss);
+        };
+        assert(n_boss == 7u);
+        assert(has_id(2900100));
+        assert(has_id(2900110));
+        assert(has_id(2900120));
+        assert(has_id(2900451));
+        assert(has_id(2410800));
+        assert(has_id(3600800));
+        assert(has_id(2900477));
+        assert(!has_id(2901800)); // lever banner 15 must NOT match
+        assert(!has_id(2900200)); // regular mob must NOT match
+        assert(!has_id(10000));   // local player must NOT match
+
+        // Verify boss detection works with ZERO live extra_args (boss already dead & event exited).
+        std::array<std::int32_t, 32> dead_boss_ids{};
+        const std::size_t n_dead = BbLampBonfire::ExtractBossEntityIdsFromEmevdBuffers(
+            views.data(), 2u, nullptr, 0u, dead_boss_ids.data(), dead_boss_ids.size());
+        assert(n_dead == 4u);
+    }
+
+    // 3. Per-instance NpcParam override: boss sharing NpcParam 10127000 with a regular mob gets
+    //    isSkipBonfireReset ONLY on its own cloned row while the shared row stays untouched.
+    {
+        alignas(16) std::array<std::uint8_t, BbLampBonfire::Vma::NpcParamRowSize> shared_row{};
+        for (std::size_t i = 0; i < shared_row.size(); ++i) {
+            shared_row[i] = static_cast<std::uint8_t>((i * 7u) & 0xFFu);
+        }
+        shared_row[BbLampBonfire::Vma::NpcParamTypeOff] = 0u;
+        shared_row[BbLampBonfire::Vma::NpcParamTeamOff] = 25u;
+        const std::uint32_t orig_flags = 0x00A55A01u; // bit 25 (0x02000000) is OFF
+        std::memcpy(&shared_row[BbLampBonfire::Vma::NpcParamBonfireFlagsOff], &orig_flags, 4u);
+
+        struct FakeNpcHolder {
+            std::int32_t id = 10127000;
+            std::uint32_t pad = 0;
+            std::uint8_t* row = nullptr;
+        };
+        FakeNpcHolder boss_holder{10127000, 0, shared_row.data()};
+        FakeNpcHolder mob_holder{10127000, 0, shared_row.data()};
+
+        BbLampBonfire::PerInstanceNpcParamOverride ov{};
+        ov.npc_holder_addr = reinterpret_cast<std::uint64_t>(&boss_holder);
+        ov.orig_row_addr = reinterpret_cast<std::uint64_t>(boss_holder.row);
+        ov.PrepareClonedRowFrom(boss_holder.row);
+        boss_holder.row = ov.cloned_row.data();
+
+        std::uint32_t boss_flags = 0, mob_flags = 0;
+        std::memcpy(&boss_flags, &boss_holder.row[BbLampBonfire::Vma::NpcParamBonfireFlagsOff], 4u);
+        std::memcpy(&mob_flags, &mob_holder.row[BbLampBonfire::Vma::NpcParamBonfireFlagsOff], 4u);
+        assert((boss_flags & BbLampBonfire::Vma::NpcParamSkipBonfireResetBit) != 0u);
+        assert((boss_flags & ~BbLampBonfire::Vma::NpcParamSkipBonfireResetBit) == orig_flags);
+        assert(mob_flags == orig_flags); // shared row & regular mob untouched!
+        assert(boss_holder.row[BbLampBonfire::Vma::NpcParamTypeOff] == 0u);
+        assert(boss_holder.row[BbLampBonfire::Vma::NpcParamTeamOff] == 25u);
+
+        // Restore original row pointer.
+        boss_holder.row = reinterpret_cast<std::uint8_t*>(ov.orig_row_addr);
+        assert(boss_holder.row == shared_row.data());
+    }
 
     // Background INI watcher lifecycle: starts cleanly, stays quiet on unchanged file, stops cleanly.
     assert(!BbSettings::ConsumeExternalIniDirty());

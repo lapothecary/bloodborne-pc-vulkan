@@ -149,6 +149,21 @@ inline constexpr std::uint32_t PackedMapChaliceArea  = 0x1D000000u; // m29_xx_xx
 inline constexpr std::uint32_t CategoryGoodsBits     = 0x40000000u; // CategoryBitsTable[3] = Goods
 inline constexpr std::int32_t  LocalPlayerEntityId   = 10000;       // 0x2710
 
+// NpcParam & MSB Enemy Part layout (verified from gameparam.parambnd.dcx & eboot.bin 0x0190D515..0x0190D64C,
+// 0x018D0C6D, 0x018DAD0A, 0x018DAE25, 0x0190E32D, 0x0190E450, 0x0190E57D, 0x01915449)
+inline constexpr std::size_t   NpcParamRowSize             = 0x184u;      // 388-byte NpcParam row stride (6,064 rows)
+inline constexpr std::uint64_t NpcParamTypeOff             = 0x12Eu;      // u8 npcType (0=Normal, 1=Boss, 2=Special/Talk NPC)
+inline constexpr std::uint64_t NpcParamTeamOff             = 0x12Fu;      // u8 teamType (23..25 = hostile enemies)
+inline constexpr std::uint64_t NpcParamBonfireFlagsOff     = 0x145u;      // u32 flags; bit 25 = isSkipBonfireReset
+inline constexpr std::uint32_t NpcParamSkipBonfireResetBit = 0x02000000u; // Checked at all 7 WorldChrMan/ResetEnemySet sites
+inline constexpr std::uint64_t WorldChrBlockMapPtrOff      = 0x08u;       // WorldChrMan block +0x08 -> MapBlock*
+inline constexpr std::uint64_t MapBlockMsbResOff           = 0x38u;       // MapBlock +0x38 -> MsbRes*
+inline constexpr std::uint64_t MsbResHeaderOff             = 0x88u;       // MsbRes +0x88 -> u32 version header
+inline constexpr std::uint64_t MsbResEnemyPartCntOff       = 0x298u;      // s32 MSB enemy part count (1:1 with block enemy slots)
+inline constexpr std::uint64_t MsbResEnemyPartsOff         = 0x2A0u;      // u64* MSB enemy part pointer table
+inline constexpr std::uint64_t MsbPartEntityDataOffV3      = 0xB0u;       // MSB ver >= 3 Part +0xB0 -> EntityData* (+0x00 s32 entity_id)
+inline constexpr std::uint64_t MsbPartEntityDataOffV2      = 0x68u;       // MSB ver < 3  Part +0x68 -> EntityData* (+0x00 s32 entity_id)
+
 } // namespace Vma
 
 // ============================================================================
@@ -467,6 +482,351 @@ constexpr std::int32_t ComputeWarpTexId(std::int32_t fmg30_id, std::uint32_t moo
     }
     return (fmg30_id % 10000) * 10 + variant;
 }
+
+// ============================================================================
+// 7b. Boss & NPC Bonfire-Reset Protection Helpers (Host-Testable Pure Logic)
+// ============================================================================
+// Protects all bosses (active boss gauge, EMEVD-referenced story/DLC/Chalice bosses including
+// the 105 Chalice boss NpcParams that have npcType == 0 & isSkipBonfireReset == 0 such as
+// Merciless Watchers, Watchdog, Keeper, and Brainsucker), special/talk NPCs, Wandering Madness,
+// and dummy/human NPCs from native ResetEnemySet / fallback respawn.
+constexpr bool ShouldProtectEnemyFromBonfireReset(std::int32_t npc_param_id,
+                                                  std::uint8_t npc_type,
+                                                  std::uint8_t npc_team,
+                                                  std::int32_t chr_team,
+                                                  bool is_active_boss,
+                                                  bool is_emevd_boss = false) noexcept {
+    if (is_active_boss || is_emevd_boss || npc_type != 0u) {
+        return true;
+    }
+    const bool is_hostile_team =
+        (npc_team >= 23u && npc_team <= 25u) && (chr_team >= 23 && chr_team <= 25);
+    const bool is_wandering_madness =
+        (npc_param_id >= 118000 && npc_param_id <= 119999) || npc_param_id == 330099;
+    const bool is_dummy_or_human_npc =
+        npc_param_id < 10000 || (npc_param_id >= 900000 && npc_param_id < 1000000);
+    const bool is_orphan_spirit = (npc_param_id == 455000);
+    return !is_hostile_team || is_wandering_madness || is_dummy_or_human_npc || is_orphan_spirit;
+}
+
+struct EmevdBufferView {
+    const std::uint8_t* data = nullptr;
+    std::size_t         size = 0;
+};
+
+struct EmevdArgInstanceView {
+    std::uint32_t       ev_id    = 0;
+    const std::uint8_t* arg_data = nullptr;
+    std::size_t         arg_size = 0;
+};
+
+// Scans loaded Bloodborne 64-bit EVD\0 buffers (and optional live SprjEmkSystem arg instances)
+// to extract every boss entity_id referenced by:
+//   (1) 2003[11] EnableBossHealthBar (arg offset +4), or
+//   (2) 4[0] IfCharacterDead (arg offset +4) inside an event that displays a boss kill banner
+//       (2007[2] with banner_id 1=PREY SLAUGHTERED, 2=NIGHTMARE SLAIN, or 3=YOU HUNTED).
+// Resolves parameterized cross-file calls from EV 0 / EV 50 (e.g. m29_xx_xx_xx.emevd EV 0 ->
+// m29.emevd EV 12906806 / 12906795 / 12901690 / 12901588) so bosses remain protected even
+// after they have been killed and their runtime event instances have exited.
+inline std::size_t ExtractBossEntityIdsFromEmevdBuffers(const EmevdBufferView* buffers,
+                                                        std::size_t buffer_count,
+                                                        const EmevdArgInstanceView* extra_args,
+                                                        std::size_t extra_arg_count,
+                                                        std::int32_t* out_ids,
+                                                        std::size_t max_out) noexcept {
+    if (!buffers || buffer_count == 0 || !out_ids || max_out == 0) {
+        return 0;
+    }
+
+    auto read_u32 = [](const std::uint8_t* p, std::size_t len, std::size_t off,
+                       std::uint32_t& out) noexcept -> bool {
+        if (!p || off + 4u > len) {
+            return false;
+        }
+        out = static_cast<std::uint32_t>(p[off + 0u]) |
+              (static_cast<std::uint32_t>(p[off + 1u]) << 8u) |
+              (static_cast<std::uint32_t>(p[off + 2u]) << 16u) |
+              (static_cast<std::uint32_t>(p[off + 3u]) << 24u);
+        return true;
+    };
+    auto read_s32 = [&](const std::uint8_t* p, std::size_t len, std::size_t off,
+                        std::int32_t& out) noexcept -> bool {
+        std::uint32_t u = 0;
+        if (!read_u32(p, len, off, u)) {
+            return false;
+        }
+        out = static_cast<std::int32_t>(u);
+        return true;
+    };
+    auto read_u64 = [&](const std::uint8_t* p, std::size_t len, std::size_t off,
+                        std::uint64_t& out) noexcept -> bool {
+        std::uint32_t lo = 0, hi = 0;
+        if (!read_u32(p, len, off, lo) || !read_u32(p, len, off + 4u, hi)) {
+            return false;
+        }
+        out = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32u);
+        return true;
+    };
+
+    std::size_t out_count = 0;
+    auto push_boss_eid = [&](std::int32_t eid) noexcept {
+        if (eid <= 0 || eid == Vma::LocalPlayerEntityId || out_count >= max_out) {
+            return;
+        }
+        for (std::size_t i = 0; i < out_count; ++i) {
+            if (out_ids[i] == eid) {
+                return;
+            }
+        }
+        out_ids[out_count++] = eid;
+    };
+
+    struct BossParamSlot {
+        std::uint32_t ev_id   = 0;
+        std::uint32_t src_off = 0;
+    };
+    std::array<BossParamSlot, 256> param_slots{};
+    std::size_t param_slot_count = 0;
+    auto push_param_slot = [&](std::uint32_t ev_id, std::uint32_t src_off) noexcept {
+        if (param_slot_count >= param_slots.size()) {
+            return;
+        }
+        for (std::size_t i = 0; i < param_slot_count; ++i) {
+            if (param_slots[i].ev_id == ev_id && param_slots[i].src_off == src_off) {
+                return;
+            }
+        }
+        param_slots[param_slot_count++] = {ev_id, src_off};
+    };
+
+    // Pass 1: identify all boss events (2003[11] or 2007[2](1..3)), harvest direct entity IDs,
+    // and collect parameterized boss entity_id slots for cross-file resolution.
+    for (std::size_t f = 0; f < buffer_count; ++f) {
+        const std::uint8_t* buf = buffers[f].data;
+        const std::size_t buf_len = buffers[f].size;
+        std::uint32_t magic = 0;
+        std::uint32_t file_sz_hdr = 0;
+        std::uint64_t ev_cnt = 0, ev_off = 0, ins_off = 0, param_off = 0, arg_off = 0;
+        if (!read_u32(buf, buf_len, 0x00u, magic) || magic != 0x00445645u ||
+            !read_u32(buf, buf_len, 0x0Cu, file_sz_hdr) || file_sz_hdr < 0x90u ||
+            file_sz_hdr > buf_len ||
+            !read_u64(buf, file_sz_hdr, 0x10u, ev_cnt) || ev_cnt == 0 || ev_cnt > 4096u ||
+            !read_u64(buf, file_sz_hdr, 0x18u, ev_off) ||
+            !read_u64(buf, file_sz_hdr, 0x28u, ins_off) ||
+            !read_u64(buf, file_sz_hdr, 0x58u, param_off) ||
+            !read_u64(buf, file_sz_hdr, 0x78u, arg_off)) {
+            continue;
+        }
+        const std::size_t file_sz = file_sz_hdr;
+
+        for (std::uint64_t e = 0; e < ev_cnt; ++e) {
+            const std::size_t eo = static_cast<std::size_t>(ev_off + e * 0x30u);
+            if (eo + 0x30u > file_sz) {
+                break;
+            }
+            std::uint64_t ev_id = 0, icnt = 0, iboff = 0, pcnt = 0, pboff = 0;
+            if (!read_u64(buf, file_sz, eo + 0x00u, ev_id) ||
+                !read_u64(buf, file_sz, eo + 0x08u, icnt) ||
+                !read_u64(buf, file_sz, eo + 0x10u, iboff) ||
+                !read_u64(buf, file_sz, eo + 0x18u, pcnt) ||
+                !read_u64(buf, file_sz, eo + 0x20u, pboff) ||
+                icnt == 0 || icnt > 4096u) {
+                continue;
+            }
+
+            bool has_bar = false;
+            bool has_prey_banner = false;
+            for (std::uint64_t j = 0; j < icnt; ++j) {
+                const std::size_t io = static_cast<std::size_t>(ins_off + iboff + j * 0x20u);
+                if (io + 0x20u > file_sz) {
+                    break;
+                }
+                std::uint32_t bank = 0, iid = 0;
+                std::uint64_t asz = 0, aoff = 0;
+                if (!read_u32(buf, file_sz, io + 0x00u, bank) ||
+                    !read_u32(buf, file_sz, io + 0x04u, iid)) {
+                    continue;
+                }
+                if (bank == 2003u && iid == 11u) {
+                    has_bar = true;
+                } else if (bank == 2007u && iid == 2u &&
+                           read_u64(buf, file_sz, io + 0x08u, asz) &&
+                           read_u64(buf, file_sz, io + 0x10u, aoff) &&
+                           asz >= 4u && aoff != ~0ull && arg_off + aoff + 4u <= file_sz) {
+                    std::int32_t banner_id = 0;
+                    if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff), banner_id) &&
+                        banner_id >= 1 && banner_id <= 3) {
+                        has_prey_banner = true;
+                    }
+                }
+            }
+            if (!has_bar && !has_prey_banner) {
+                continue;
+            }
+
+            for (std::uint64_t j = 0; j < icnt; ++j) {
+                const std::size_t io = static_cast<std::size_t>(ins_off + iboff + j * 0x20u);
+                if (io + 0x20u > file_sz) {
+                    break;
+                }
+                std::uint32_t bank = 0, iid = 0;
+                std::uint64_t asz = 0, aoff = 0;
+                if (!read_u32(buf, file_sz, io + 0x00u, bank) ||
+                    !read_u32(buf, file_sz, io + 0x04u, iid)) {
+                    continue;
+                }
+                const bool is_boss_eid_ins =
+                    (bank == 2003u && iid == 11u) ||
+                    (has_prey_banner && bank == 4u && iid == 0u);
+                if (!is_boss_eid_ins) {
+                    continue;
+                }
+                if (!read_u64(buf, file_sz, io + 0x08u, asz) ||
+                    !read_u64(buf, file_sz, io + 0x10u, aoff) ||
+                    asz < 8u || aoff == ~0ull || arg_off + aoff + 8u > file_sz) {
+                    continue;
+                }
+                std::int32_t eid = 0;
+                if (read_s32(buf, file_sz, static_cast<std::size_t>(arg_off + aoff + 4u), eid) &&
+                    eid > 0) {
+                    push_boss_eid(eid);
+                } else if (eid == 0 && pcnt > 0 && pcnt <= 256u) {
+                    for (std::uint64_t p = 0; p < pcnt; ++p) {
+                        const std::size_t po = static_cast<std::size_t>(param_off + pboff + p * 0x20u);
+                        if (po + 0x20u > file_sz) {
+                            break;
+                        }
+                        std::uint64_t p_ins = 0, p_tgt = 0, p_src = 0;
+                        std::uint32_t p_len = 0;
+                        if (read_u64(buf, file_sz, po + 0x00u, p_ins) && p_ins == j &&
+                            read_u64(buf, file_sz, po + 0x08u, p_tgt) && p_tgt == 4u &&
+                            read_u64(buf, file_sz, po + 0x10u, p_src) && p_src <= 252u &&
+                            read_u32(buf, file_sz, po + 0x18u, p_len) && p_len == 4u) {
+                            push_param_slot(static_cast<std::uint32_t>(ev_id),
+                                            static_cast<std::uint32_t>(p_src));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (param_slot_count == 0) {
+        return out_count;
+    }
+
+    // Pass 2a: resolve parameterized boss event invocations from EV 0 / EV 50 across all loaded
+    // EVD\0 buffers (covers cross-file Chalice calls even after the boss is already dead and its
+    // runtime event instance has exited).
+    for (std::size_t f = 0; f < buffer_count; ++f) {
+        const std::uint8_t* buf = buffers[f].data;
+        const std::size_t buf_len = buffers[f].size;
+        std::uint32_t magic = 0, file_sz_hdr = 0;
+        std::uint64_t ev_cnt = 0, ev_off = 0, ins_off = 0, arg_off = 0;
+        if (!read_u32(buf, buf_len, 0x00u, magic) || magic != 0x00445645u ||
+            !read_u32(buf, buf_len, 0x0Cu, file_sz_hdr) || file_sz_hdr < 0x90u ||
+            file_sz_hdr > buf_len ||
+            !read_u64(buf, file_sz_hdr, 0x10u, ev_cnt) || ev_cnt == 0 || ev_cnt > 4096u ||
+            !read_u64(buf, file_sz_hdr, 0x18u, ev_off) ||
+            !read_u64(buf, file_sz_hdr, 0x28u, ins_off) ||
+            !read_u64(buf, file_sz_hdr, 0x78u, arg_off)) {
+            continue;
+        }
+        const std::size_t file_sz = file_sz_hdr;
+
+        for (std::uint64_t e = 0; e < ev_cnt; ++e) {
+            const std::size_t eo = static_cast<std::size_t>(ev_off + e * 0x30u);
+            if (eo + 0x30u > file_sz) {
+                break;
+            }
+            std::uint64_t ev_id = 0, icnt = 0, iboff = 0;
+            if (!read_u64(buf, file_sz, eo + 0x00u, ev_id) || (ev_id != 0u && ev_id != 50u) ||
+                !read_u64(buf, file_sz, eo + 0x08u, icnt) ||
+                !read_u64(buf, file_sz, eo + 0x10u, iboff) ||
+                icnt == 0 || icnt > 4096u) {
+                continue;
+            }
+            for (std::uint64_t j = 0; j < icnt; ++j) {
+                const std::size_t io = static_cast<std::size_t>(ins_off + iboff + j * 0x20u);
+                if (io + 0x20u > file_sz) {
+                    break;
+                }
+                std::uint32_t bank = 0, iid = 0;
+                std::uint64_t asz = 0, aoff = 0;
+                if (!read_u32(buf, file_sz, io + 0x00u, bank) || bank != 2000u ||
+                    !read_u32(buf, file_sz, io + 0x04u, iid) || (iid != 0u && iid != 6u) ||
+                    !read_u64(buf, file_sz, io + 0x08u, asz) || asz < 12u ||
+                    !read_u64(buf, file_sz, io + 0x10u, aoff) || aoff == ~0ull ||
+                    arg_off + aoff + asz > file_sz) {
+                    continue;
+                }
+                const std::size_t ab_off = static_cast<std::size_t>(arg_off + aoff);
+                std::uint32_t target_ev_id = 0;
+                if (!read_u32(buf, file_sz, ab_off + 4u, target_ev_id)) {
+                    continue;
+                }
+                for (std::size_t s = 0; s < param_slot_count; ++s) {
+                    if (param_slots[s].ev_id == target_ev_id &&
+                        8u + param_slots[s].src_off + 4u <= asz) {
+                        std::int32_t eid = 0;
+                        if (read_s32(buf, file_sz, ab_off + 8u + param_slots[s].src_off, eid)) {
+                            push_boss_eid(eid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2b: resolve any dynamically-launched runtime arg instances (active events / mods).
+    if (extra_args) {
+        for (std::size_t ai = 0; ai < extra_arg_count; ++ai) {
+            const auto& inst = extra_args[ai];
+            if (!inst.arg_data || inst.arg_size < 4u) {
+                continue;
+            }
+            for (std::size_t s = 0; s < param_slot_count; ++s) {
+                if (param_slots[s].ev_id == inst.ev_id &&
+                    param_slots[s].src_off + 4u <= inst.arg_size) {
+                    std::int32_t eid = 0;
+                    if (read_s32(inst.arg_data, inst.arg_size, param_slots[s].src_off, eid)) {
+                        push_boss_eid(eid);
+                    }
+                }
+            }
+        }
+    }
+
+    return out_count;
+}
+
+// Per-instance NpcParam row override used strictly during the ~50 ms native bonfire reset window
+// so bosses that share an NpcParam row with regular respawning mobs (e.g. Chalice Brainsucker
+// 10127000, Merciless Watchers 304000/10304000, Maneater Boar 313000) get isSkipBonfireReset
+// per EnemyIns without mutating the shared SoloParamRepository NpcParam table.
+struct alignas(16) PerInstanceNpcParamOverride {
+    std::uint64_t npc_holder_addr = 0; // EnemyIns->npc_holder ([EnemyIns + 0x3C8])
+    std::uint64_t orig_row_addr   = 0; // Original shared NpcParam* ([npc_holder + 0x08])
+    alignas(16) std::array<std::uint8_t, Vma::NpcParamRowSize> cloned_row{};
+
+    void PrepareClonedRowFrom(const std::uint8_t* orig_row) noexcept {
+        for (std::size_t i = 0; i < Vma::NpcParamRowSize; ++i) {
+            cloned_row[i] = orig_row[i];
+        }
+        const std::size_t off = static_cast<std::size_t>(Vma::NpcParamBonfireFlagsOff);
+        std::uint32_t flags = static_cast<std::uint32_t>(cloned_row[off + 0u]) |
+                              (static_cast<std::uint32_t>(cloned_row[off + 1u]) << 8u) |
+                              (static_cast<std::uint32_t>(cloned_row[off + 2u]) << 16u) |
+                              (static_cast<std::uint32_t>(cloned_row[off + 3u]) << 24u);
+        flags |= Vma::NpcParamSkipBonfireResetBit;
+        cloned_row[off + 0u] = static_cast<std::uint8_t>(flags & 0xFFu);
+        cloned_row[off + 1u] = static_cast<std::uint8_t>((flags >> 8u) & 0xFFu);
+        cloned_row[off + 2u] = static_cast<std::uint8_t>((flags >> 16u) & 0xFFu);
+        cloned_row[off + 3u] = static_cast<std::uint8_t>((flags >> 24u) & 0xFFu);
+    }
+};
+static_assert(Vma::NpcParamBonfireFlagsOff + sizeof(std::uint32_t) <= Vma::NpcParamRowSize,
+              "NpcParam isSkipBonfireReset flags must fit within NpcParamRowSize");
 
 // ============================================================================
 // 8. Runtime Lifecycle API (Implemented in bbport_lamp_bonfire.cpp)

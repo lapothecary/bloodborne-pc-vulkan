@@ -203,6 +203,7 @@ struct SeamlessResetReport {
     int  decal_blocks    = 0;
     bool hunter_blood    = false;
     int  paint_targets   = 0;
+    int  emevd_boss_eids = 0;
     int  boss_protected  = 0;
     bool native_pending  = false;
     bool native_done     = false;
@@ -255,6 +256,8 @@ bool             g_paint_rate_boosted = false;
 s32              g_saved_paint_rate = 1;
 std::array<DisabledEnemySlot, 512> g_disabled_enemy_slots{};
 std::size_t      g_disabled_enemy_count = 0;
+std::array<PerInstanceNpcParamOverride, 128> g_boss_param_overrides{};
+std::size_t      g_boss_param_override_count = 0;
 
 // ---- Safe guest memory helpers ----
 
@@ -347,10 +350,6 @@ bool IsNowLoadingActive(u64 base) noexcept {
                (have_flag && open_flag != 0u && load_state != 3u);
     }
     return have_flag && open_flag != 0u;
-}
-
-bool IsNowLoadingFullyCleared(u64 base) noexcept {
-    return !IsNowLoadingActive(base);
 }
 
 void RequestRecoverAndRefill(u64 base) noexcept {
@@ -529,6 +528,10 @@ struct EnemyResetStats {
     int skip_chain = 0;
 };
 
+void CollectLoadedEmevdBossEntityIds(u64 base, std::array<s32, 256>& out_ids,
+                                     std::size_t& out_count) noexcept;
+s32 ReadWorldChrSlotEntityId(u64 block, s32 slot_idx) noexcept;
+
 void ResetRegularEnemiesInPlace(u64 base, EnemyResetStats& st) noexcept {
     st = {};
 
@@ -547,6 +550,10 @@ void ResetRegularEnemiesInPlace(u64 base, EnemyResetStats& st) noexcept {
             SafeReadAt(menu_man, Vma::MenuManBossGaugeOff + s * 0x14u, boss_handles[s]);
         }
     }
+
+    std::array<s32, 256> emevd_boss_ids{};
+    std::size_t emevd_boss_count = 0;
+    CollectLoadedEmevdBossEntityIds(base, emevd_boss_ids, emevd_boss_count);
 
     s32 block_count = 0;
     u64 blocks = 0;
@@ -617,15 +624,18 @@ void ResetRegularEnemiesInPlace(u64 base, EnemyResetStats& st) noexcept {
                 ++st.skip_param;
                 continue;
             }
-            // npcType: 0 = regular enemy, 1 = Boss (274 rows), 2 = Special/Talk NPC (104 rows).
-            // Hostile enemy teams: 23..25 (6 = friendly NPCs, 20..21 = players, 26..29 = neutral/dummy).
-            const bool is_hostile_team =
-                (npc_team >= 23u && npc_team <= 25u) && (chr_team >= 23 && chr_team <= 25);
-            const bool is_wandering_madness =
-                (npc_param_id >= 118000 && npc_param_id <= 119999) || npc_param_id == 330099;
-            const bool is_dummy_or_human_npc =
-                npc_param_id < 10000 || (npc_param_id >= 900000 && npc_param_id < 1000000);
-            if (npc_type != 0u || !is_hostile_team || is_wandering_madness || is_dummy_or_human_npc) {
+            const s32 entity_id = ReadWorldChrSlotEntityId(block, i);
+            bool is_emevd_boss = false;
+            if (entity_id > 0) {
+                for (std::size_t k = 0; k < emevd_boss_count; ++k) {
+                    if (emevd_boss_ids[k] == entity_id) {
+                        is_emevd_boss = true;
+                        break;
+                    }
+                }
+            }
+            if (ShouldProtectEnemyFromBonfireReset(npc_param_id, npc_type, npc_team, chr_team,
+                                                   false, is_emevd_boss)) {
                 ++st.skip_param;
                 continue;
             }
@@ -901,29 +911,19 @@ bool ContainsS32(const std::array<s32, N>& arr, std::size_t count, s32 val) noex
     return false;
 }
 
-// Generic in-RAM scan of SprjEmkSystem's loaded EVD\0 buffers (RB-tree at +0x48, active events
-// at +0x00, RestartRecords at +0x18) to restore repeatable rest_behavior==1 trap objects (e.g.
-// Central Yharnam flaming boulder 2411220/2411221, Church Workshop boulder 2421300/2421301,
-// Old Hunters flaming boulder 3401401, Forbidden Woods / Research Hall / Fishing Hamlet traps)
-// BEFORE WorldChrMan +0xA6C restarts their rest_behavior==1 EMEVD scripts.
-// Strictly excludes any object referenced by rest_behavior==0 permanent events (doors/shortcuts/walls).
-int ResetRepeatableEmevdTrapObjects(u64 base) noexcept {
-    u64 emk_sys = 0;
-    if (!SafeRead(base + Vma::SprjEmkSystemPtr, emk_sys) || emk_sys < 0x10000ull) {
-        return 0;
-    }
+// Collects all loaded EVD\0 buffers from SprjEmkSystem's map RB-tree (+0x48).
+// Capacity 128 easily covers multi-layer Chalice Dungeons (up to ~40 modular room EMEVDs + m29 + common).
+std::size_t CollectLoadedEvdBuffers(u64 emk_sys, std::array<u64, 128>& out_caps,
+                                    std::array<u64, 128>& out_bufs,
+                                    std::array<u32, 128>& out_sizes) noexcept {
     u64 tree_hdr = 0;
-    if (!SafeReadAt(emk_sys, 0x48u, tree_hdr) || tree_hdr < 0x10000ull) {
+    if (emk_sys < 0x10000ull || !SafeReadAt(emk_sys, 0x48u, tree_hdr) || tree_hdr < 0x10000ull) {
         return 0;
     }
-
-    // Collect loaded EVD\0 buffer pointers from SprjEmkSystem's map RB-tree (+0x48).
-    std::array<u64, 32> evd_caps{};
-    std::array<u64, 32> evd_bufs{};
     std::size_t evd_count = 0;
     u64 node = 0;
     if (SafeReadAt(tree_hdr, 0x00u, node)) {
-        for (int step = 0; step < 64 && node != 0 && node != tree_hdr; ++step) {
+        for (int step = 0; step < 256 && node != 0 && node != tree_hdr; ++step) {
             u8 is_nil = 1;
             if (!SafeReadAt(node, 0x19u, is_nil) || is_nil != 0u) {
                 break;
@@ -931,11 +931,17 @@ int ResetRepeatableEmevdTrapObjects(u64 base) noexcept {
             u64 cap = 0;
             u64 buf = 0;
             u32 magic = 0;
+            u32 file_sz = 0;
             if (SafeReadAt(node, 0x28u, cap) && cap >= 0x10000ull &&
                 SafeReadAt(cap, 0x08u, buf) && buf >= 0x10000ull &&
-                SafeRead(buf, magic) && magic == 0x00445645u && evd_count < evd_caps.size()) {
-                evd_caps[evd_count] = cap;
-                evd_bufs[evd_count] = buf;
+                SafeRead(buf, magic) && magic == 0x00445645u &&
+                SafeReadAt(buf, 0x0Cu, file_sz) && file_sz >= 0x90u &&
+                file_sz <= 16u * 1024u * 1024u &&
+                runtime_memory_is_mapped(static_cast<std::uintptr_t>(buf), file_sz) &&
+                evd_count < out_caps.size()) {
+                out_caps[evd_count] = cap;
+                out_bufs[evd_count] = buf;
+                out_sizes[evd_count] = file_sz;
                 ++evd_count;
             }
             // In-order RB-tree successor (exact mirror of 0x012F15A2..0x012F15E5).
@@ -972,6 +978,129 @@ int ResetRepeatableEmevdTrapObjects(u64 base) noexcept {
             }
         }
     }
+    return evd_count;
+}
+
+// Reads the exact MSB entity_id for WorldChrMan block enemy slot `slot_idx`.
+// Exact mirror of map-load entity registration at 0x0190D515..0x0190D64C.
+s32 ReadWorldChrSlotEntityId(u64 block, s32 slot_idx) noexcept {
+    if (block < 0x10000ull || slot_idx < 0) {
+        return -1;
+    }
+    u64 map_block = 0;
+    u64 msb_res = 0;
+    s32 part_cnt = 0;
+    u64 parts = 0;
+    u64 msb_hdr = 0;
+    u32 msb_ver = 0;
+    if (!SafeReadAt(block, Vma::WorldChrBlockMapPtrOff, map_block) || map_block < 0x10000ull ||
+        !SafeReadAt(map_block, Vma::MapBlockMsbResOff, msb_res) || msb_res < 0x10000ull ||
+        !SafeReadAt(msb_res, Vma::MsbResEnemyPartCntOff, part_cnt) || slot_idx >= part_cnt ||
+        !SafeReadAt(msb_res, Vma::MsbResEnemyPartsOff, parts) || parts < 0x10000ull ||
+        !SafeReadAt(msb_res, Vma::MsbResHeaderOff, msb_hdr) || msb_hdr < 0x10000ull ||
+        !SafeRead(msb_hdr, msb_ver)) {
+        return -1;
+    }
+    u64 msb_part = 0;
+    if (!SafeRead(parts + static_cast<u64>(slot_idx) * sizeof(u64), msb_part) ||
+        msb_part < 0x10000ull) {
+        return -1;
+    }
+    const u64 ent_off = (msb_ver >= 3u) ? Vma::MsbPartEntityDataOffV3 : Vma::MsbPartEntityDataOffV2;
+    u64 ent_data = 0;
+    s32 entity_id = -1;
+    if (!SafeReadAt(msb_part, ent_off, ent_data) || ent_data < 0x10000ull ||
+        !SafeRead(ent_data, entity_id) || entity_id <= 0) {
+        return -1;
+    }
+    return entity_id;
+}
+
+void CollectLoadedEmevdBossEntityIds(u64 base, std::array<s32, 256>& out_ids,
+                                     std::size_t& out_count) noexcept {
+    out_count = 0;
+    u64 emk_sys = 0;
+    if (!SafeRead(base + Vma::SprjEmkSystemPtr, emk_sys) || emk_sys < 0x10000ull) {
+        return;
+    }
+    std::array<u64, 128> evd_caps{};
+    std::array<u64, 128> evd_bufs{};
+    std::array<u32, 128> evd_sizes{};
+    const std::size_t evd_count = CollectLoadedEvdBuffers(emk_sys, evd_caps, evd_bufs, evd_sizes);
+    if (evd_count == 0) {
+        return;
+    }
+
+    std::array<EmevdBufferView, 128> views{};
+    for (std::size_t i = 0; i < evd_count; ++i) {
+        views[i] = {reinterpret_cast<const u8*>(evd_bufs[i]), static_cast<std::size_t>(evd_sizes[i])};
+    }
+
+    std::array<EmevdArgInstanceView, 256> live_args{};
+    std::size_t live_arg_count = 0;
+    u64 active_ev = 0;
+    if (SafeReadAt(emk_sys, 0x00u, active_ev)) {
+        for (int step = 0; step < 512 && active_ev >= 0x10000ull; ++step) {
+            if (live_arg_count < live_args.size()) {
+                u32 ev_id = 0, asz = 0;
+                u64 abuf = 0;
+                if (SafeReadAt(active_ev, 0x28u, ev_id) &&
+                    SafeReadAt(active_ev, 0x90u, asz) &&
+                    SafeReadAt(active_ev, 0x98u, abuf) &&
+                    abuf >= 0x10000ull && asz >= 4u && asz <= 256u &&
+                    runtime_memory_is_mapped(static_cast<std::uintptr_t>(abuf), asz)) {
+                    live_args[live_arg_count++] = {ev_id, reinterpret_cast<const u8*>(abuf), asz};
+                }
+            }
+            u64 next = 0;
+            if (!SafeReadAt(active_ev, 0x70u, next)) {
+                break;
+            }
+            active_ev = next;
+        }
+    }
+
+    out_count = ExtractBossEntityIdsFromEmevdBuffers(
+        views.data(), evd_count, live_args.data(), live_arg_count,
+        out_ids.data(), out_ids.size());
+}
+
+void RestoreProtectedBossNpcParams() noexcept {
+    for (std::size_t k = 0; k < g_boss_param_override_count; ++k) {
+        const auto& ov = g_boss_param_overrides[k];
+        if (ov.npc_holder_addr < 0x10000ull || ov.orig_row_addr < 0x10000ull) {
+            continue;
+        }
+        const u64 cloned_addr = reinterpret_cast<u64>(ov.cloned_row.data());
+        u64 cur_row = 0;
+        // Only restore if npc_holder->row still points to our cloned row (guards against map unload).
+        if (SafeReadAt(ov.npc_holder_addr, 0x08u, cur_row) && cur_row == cloned_addr) {
+            SafeWriteAt(ov.npc_holder_addr, 0x08u, ov.orig_row_addr);
+        }
+    }
+    g_boss_param_override_count = 0;
+}
+
+// Generic in-RAM scan of SprjEmkSystem's loaded EVD\0 buffers (RB-tree at +0x48, active events
+// at +0x00, RestartRecords at +0x18) to restore repeatable rest_behavior==1 trap objects (e.g.
+// Central Yharnam flaming boulder 2411220/2411221, Church Workshop boulder 2421300/2421301,
+// Old Hunters flaming boulder 3401401, Forbidden Woods / Research Hall / Fishing Hamlet traps)
+// BEFORE WorldChrMan +0xA6C restarts their rest_behavior==1 EMEVD scripts.
+// Strictly excludes any object referenced by rest_behavior==0 permanent events (doors/shortcuts/walls).
+int ResetRepeatableEmevdTrapObjects(u64 base) noexcept {
+    u64 emk_sys = 0;
+    if (!SafeRead(base + Vma::SprjEmkSystemPtr, emk_sys) || emk_sys < 0x10000ull) {
+        return 0;
+    }
+    u64 tree_hdr = 0;
+    if (!SafeReadAt(emk_sys, 0x48u, tree_hdr) || tree_hdr < 0x10000ull) {
+        return 0;
+    }
+
+    std::array<u64, 128> evd_caps{};
+    std::array<u64, 128> evd_bufs{};
+    std::array<u32, 128> evd_sizes{};
+    const std::size_t evd_count = CollectLoadedEvdBuffers(emk_sys, evd_caps, evd_bufs, evd_sizes);
     if (evd_count == 0) {
         u64 first_node = 0, first_cap = 0, first_buf = 0;
         u8 first_nil = 0xFFu;
@@ -1216,24 +1345,12 @@ int ResetRepeatableEmevdTrapObjects(u64 base) noexcept {
     return restored_traps;
 }
 
-bool ShouldProtectEnemyFromBonfireReset(s32 npc_param_id, u8 npc_type, u8 npc_team, s32 chr_team,
-                                        bool is_active_boss) noexcept {
-    if (is_active_boss || npc_type != 0u) {
-        return true; // npcType 1 = Boss (all 22 missing-flag bosses incl. BSB/Paarl/Witches/Shadows), 2 = Special/Talk NPC
-    }
-    const bool is_hostile_team =
-        (npc_team >= 23u && npc_team <= 25u) && (chr_team >= 23 && chr_team <= 25);
-    const bool is_wandering_madness =
-        (npc_param_id >= 118000 && npc_param_id <= 119999) || npc_param_id == 330099;
-    const bool is_dummy_or_human_npc =
-        npc_param_id < 10000 || (npc_param_id >= 900000 && npc_param_id < 1000000);
-    const bool is_orphan_spirit = (npc_param_id == 455000);
-    return !is_hostile_team || is_wandering_madness || is_dummy_or_human_npc || is_orphan_spirit;
-}
-
-bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected) noexcept {
+bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected,
+                                         int& out_emevd_boss_eids) noexcept {
     out_boss_protected = 0;
+    out_emevd_boss_eids = 0;
     g_disabled_enemy_count = 0;
+    RestoreProtectedBossNpcParams();
 
     u64 world_chr_man = 0;
     u64 chr_task_man = 0;
@@ -1257,6 +1374,15 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected) noex
             SafeReadAt(menu_man, Vma::MenuManBossGaugeOff + s * 0x14u, boss_handles[s]);
         }
     }
+
+    // Collect every Story, DLC, and Chalice boss entity_id from loaded EMEVD buffers (including
+    // EV 0 calls into m29.emevd) so Chalice bosses with npcType==0 & isSkipBonfireReset==0
+    // (105 NpcParams: Watchers, Watchdog, Keeper, Brainsucker, etc.) are protected both before
+    // entering the boss room AND after death without mutating shared SoloParamRepository rows.
+    std::array<s32, 256> emevd_boss_ids{};
+    std::size_t emevd_boss_count = 0;
+    CollectLoadedEmevdBossEntityIds(base, emevd_boss_ids, emevd_boss_count);
+    out_emevd_boss_eids = static_cast<int>(emevd_boss_count);
 
     s32 block_count = 0;
     u64 blocks = 0;
@@ -1288,6 +1414,9 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected) noex
             const bool is_boss_gauge =
                 SafeReadAt(chr, 0x08u, handle) && handle != -1 &&
                 (handle == boss_handles[0] || handle == boss_handles[1] || handle == boss_handles[2]);
+            const s32 entity_id = ReadWorldChrSlotEntityId(block, i);
+            const bool is_emevd_boss =
+                entity_id > 0 && ContainsS32(emevd_boss_ids, emevd_boss_count, entity_id);
 
             u64 npc_holder = 0;
             s32 npc_param_id = -1;
@@ -1298,19 +1427,31 @@ bool PrepareAndRequestNativeBonfireReset(u64 base, int& out_boss_protected) noex
             if (SafeReadAt(chr, 0x3C8u, npc_holder) && npc_holder >= 0x10000ull &&
                 SafeReadAt(npc_holder, 0x00u, npc_param_id) &&
                 SafeReadAt(npc_holder, 0x08u, npc_param) && npc_param >= 0x10000ull &&
-                SafeReadAt(npc_param, 0x12Eu, npc_type) &&
-                SafeReadAt(npc_param, 0x12Fu, npc_team) &&
+                SafeReadAt(npc_param, Vma::NpcParamTypeOff, npc_type) &&
+                SafeReadAt(npc_param, Vma::NpcParamTeamOff, npc_team) &&
                 SafeReadAt(chr, 0x88u, chr_team)) {
                 if (ShouldProtectEnemyFromBonfireReset(npc_param_id, npc_type, npc_team, chr_team,
-                                                       is_boss_gauge)) {
-                    // Ensure FromSoftware's native isSkipBonfireReset bit (0x02000000 @ NpcParam +0x145)
-                    // is set on bosses/NPCs missing it (e.g. Blood-Starved Beast, Paarl, Witches, Shadows).
+                                                       is_boss_gauge, is_emevd_boss)) {
+                    // Apply FromSoftware's native isSkipBonfireReset bit (0x02000000 @ NpcParam +0x145)
+                    // strictly per-instance on [EnemyIns + 0x3C8]->row during the ~50 ms bonfire reset,
+                    // then restore the original row pointer in RestoreProtectedBossNpcParams().
+                    // Never mutates shared SoloParamRepository NpcParam rows (so regular Chalice mobs
+                    // sharing the same NpcParam ID as a boss continue to respawn normally).
                     u32 flags_145 = 0;
-                    if (SafeReadAt(npc_param, 0x145u, flags_145) &&
-                        (flags_145 & 0x02000000u) == 0u) {
-                        const u32 patched = flags_145 | 0x02000000u;
-                        SafeWriteAt(npc_param, 0x145u, patched);
-                        ++out_boss_protected;
+                    if (SafeReadAt(npc_param, Vma::NpcParamBonfireFlagsOff, flags_145) &&
+                        (flags_145 & Vma::NpcParamSkipBonfireResetBit) == 0u &&
+                        g_boss_param_override_count < g_boss_param_overrides.size() &&
+                        runtime_memory_is_mapped(static_cast<std::uintptr_t>(npc_param),
+                                                 Vma::NpcParamRowSize)) {
+                        auto& ov = g_boss_param_overrides[g_boss_param_override_count];
+                        ov.npc_holder_addr = npc_holder;
+                        ov.orig_row_addr = npc_param;
+                        ov.PrepareClonedRowFrom(reinterpret_cast<const u8*>(npc_param));
+                        const u64 cloned_addr = reinterpret_cast<u64>(ov.cloned_row.data());
+                        if (SafeWriteAt(npc_holder, 0x08u, cloned_addr)) {
+                            ++g_boss_param_override_count;
+                            ++out_boss_protected;
+                        }
                     }
                     continue;
                 }
@@ -1403,7 +1544,8 @@ void ExecuteSeamlessAreaReset(u64 base) noexcept {
     g_reset_report.destructibles = ResetBrokenDestructiblesInPlace(base);
     g_reset_report.traps         = ResetRepeatableEmevdTrapObjects(base);
 
-    if (PrepareAndRequestNativeBonfireReset(base, g_reset_report.boss_protected)) {
+    if (PrepareAndRequestNativeBonfireReset(base, g_reset_report.boss_protected,
+                                            g_reset_report.emevd_boss_eids)) {
         g_reset_report.native_pending = true;
         g_reset_report.native_done = false;
         return;
@@ -2056,6 +2198,7 @@ void TransitionTo(Phase next) noexcept {
 }
 
 void AbortToIdle(u64 base, bool stand_up) noexcept {
+    RestoreProtectedBossNpcParams();
     RestorePaintDecalDrainRate(base);
     g_pending_fade_in = false;
     g_fade_in_active = false;
@@ -2091,6 +2234,7 @@ void ExecuteWarpToReturnPoint(u64 base, s32 return_point_id) noexcept {
                  return_point_id, ReadCurrentPackedMap(base), pos[0], pos[1], pos[2]);
     g_pending_fade_in = false;
     g_fade_in_active = false;
+    RestoreProtectedBossNpcParams();
     RestorePaintDecalDrainRate(base);
     ReleaseLocalPlayerRestLock(base);
     ClearTalkList(base);
@@ -2380,6 +2524,7 @@ void TickOnGameThread() noexcept {
         if (g_hold_actions_done && g_reset_report.native_pending && !g_reset_report.native_done) {
             const s32 state = ReadNativeBonfireResetState(base);
             if (state == 0 || elapsed_ms >= 2500) {
+                RestoreProtectedBossNpcParams();
                 const int kept_disabled = RestorePreRestDisabledEnemies(base);
                 const auto reset_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                           Clock::now() - g_reset_report.started)
@@ -2388,11 +2533,11 @@ void TickOnGameThread() noexcept {
                 std::fprintf(stderr,
                              "[bb-lamp] Native bonfire reset done in %lld ms (state=%d): "
                              "destructibles=%d, traps=%d, decal_blocks=%d, hunter_blood=%d (paint=%d), "
-                             "boss_protected=%d, kept_disabled=%d\n",
+                             "emevd_boss_eids=%d, boss_protected=%d, kept_disabled=%d\n",
                              static_cast<long long>(reset_ms), state,
                              g_reset_report.destructibles, g_reset_report.traps,
                              g_reset_report.decal_blocks, g_reset_report.hunter_blood ? 1 : 0,
-                             g_reset_report.paint_targets,
+                             g_reset_report.paint_targets, g_reset_report.emevd_boss_eids,
                              g_reset_report.boss_protected, kept_disabled);
             }
         }
