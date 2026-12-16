@@ -115,7 +115,7 @@ protected:
     /// The descriptor set layout of the stages' resources (buffers, images, samplers per stage,
     /// in the bindings the backend assigned) and the pipeline layout.
     void CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
-                       const std::string& debug_name);
+                       const std::string& debug_name, bool allow_failure = false);
 
     /// The stages' shader names, for debug object names.
     [[nodiscard]] std::string GetDebugString() const;
@@ -159,10 +159,12 @@ public:
     };
 
     /// `preloading`: recreated from the pipeline cache (a driver rejection is corrupt data).
+    /// `allow_failure`: speculative pre-bake path (throws CorruptData instead of asserting).
     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
                     ComputePipelineKey compute_key, const Shader::Info& info,
-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
+                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
+                    bool allow_failure = false);
     ~ComputePipeline() override;
 
 private:
@@ -235,7 +237,7 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading);
+                     bool preloading, bool allow_failure = false);
     ~GraphicsPipeline() override;
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {

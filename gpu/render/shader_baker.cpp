@@ -1981,9 +1981,13 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             have_cs = compute_pipelines.contains(cs_key);
                         }
                         if (!have_cs) {
-                            built_cs = std::make_unique<ComputePipeline>(
-                                instance, scheduler, desc_heap, profile, *pipeline_cache, cs_key,
-                                info, mod, cs_sdata, false);
+                            try {
+                                built_cs = std::make_unique<ComputePipeline>(
+                                    instance, scheduler, desc_heap, profile, *pipeline_cache,
+                                    cs_key, info, mod, cs_sdata, false, /*allow_failure=*/true);
+                            } catch (const std::exception&) {
+                                built_cs.reset();
+                            }
                         }
                     }
 
@@ -2075,6 +2079,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
     // Phase 3.5: Pre-bake runtime shader permutations from RecipeCatalog (`data/shader_recipes.bbrc`).
     std::atomic<size_t> recipe_perm_built{0};
     std::atomic<size_t> recipe_pso_built{0};
+    std::atomic<size_t> pso_skipped{0};
     std::unordered_map<u64, u64> perm_hash_remap;
     {
         const auto& stage_recipes = RecipeCatalog::Get().GetStageRecipes();
@@ -2454,9 +2459,20 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 mods[static_cast<u32>(SwStage::Vertex)] = vp->modules[0].module;
 
                 GraphicsPipeline::SerializationSupport sdata{};
-                auto built = std::make_unique<GraphicsPipeline>(
-                    instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, rts,
-                    vp->modules[0].spec.fetch_shader_data, mods, sdata, false);
+                std::unique_ptr<GraphicsPipeline> built;
+                try {
+                    built = std::make_unique<GraphicsPipeline>(
+                        instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, rts,
+                        vp->modules[0].spec.fetch_shader_data, mods, sdata, false,
+                        /*allow_failure=*/true);
+                } catch (const std::exception& e) {
+                    if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
+                        std::printf("[BB-BAKE] Skipped speculative pair PSO (vs=%08llx ps=%08llx): %s\n",
+                                    static_cast<unsigned long long>(v_hash),
+                                    static_cast<unsigned long long>(p_hash), e.what());
+                    }
+                    continue;
+                }
                 const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
                 {
                     std::scoped_lock lk{commit_mutex};
@@ -2534,6 +2550,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     std::optional<Shader::Gcn::FetchShaderData> fetch_data{};
                     bool all_stages_ready = true;
                     bool has_any_stage = false;
+                    Shader::Backend::Bindings check_bnd{};
                     for (u32 s = 0; s < MaxShaderStages; ++s) {
                         const u64 sh_h = key.stage_hashes[s];
                         if (sh_h == 0) {
@@ -2547,6 +2564,11 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         }
                         const Program* p = it->second.first;
                         const size_t pidx = it->second.second;
+                        if (!(p->modules[pidx].spec.start == check_bnd)) {
+                            all_stages_ready = false;
+                            break;
+                        }
+                        p->info.AddBindings(check_bnd);
                         infos[s] = &p->info;
                         rts[s] = p->modules[pidx].spec.runtime_info;
                         mods[s] = p->modules[pidx].module;
@@ -2558,10 +2580,33 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         continue;
                     }
 
-                    GraphicsPipeline::SerializationSupport sdata = rec.sdata;
-                    auto built = std::make_unique<GraphicsPipeline>(
-                        instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, rts,
-                        fetch_data, mods, sdata, false);
+                    // Build fresh host-native sdata (never carry cross-vendor sdata blindly) and
+                    // skip any cross-vendor recipe rejected by the active GPU driver instead of
+                    // aborting the boot-splash precompilation bar.
+                    GraphicsPipeline::SerializationSupport sdata{};
+                    std::unique_ptr<GraphicsPipeline> built;
+                    try {
+                        built = std::make_unique<GraphicsPipeline>(
+                            instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos,
+                            rts, fetch_data, mods, sdata, false, /*allow_failure=*/true);
+                    } catch (const std::exception& e) {
+                        if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
+                            const u64 vs_h =
+                                infos[static_cast<u32>(SwStage::Vertex)]
+                                    ? infos[static_cast<u32>(SwStage::Vertex)]->pgm_hash
+                                    : 0ull;
+                            const u64 ps_h =
+                                infos[static_cast<u32>(SwStage::Fragment)]
+                                    ? infos[static_cast<u32>(SwStage::Fragment)]->pgm_hash
+                                    : 0ull;
+                            std::printf(
+                                "[BB-BAKE] Skipped driver-rejected recipe gfx PSO (vs=%08llx "
+                                "ps=%08llx): %s\n",
+                                static_cast<unsigned long long>(vs_h),
+                                static_cast<unsigned long long>(ps_h), e.what());
+                        }
+                        continue;
+                    }
                     const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
                     {
                         std::scoped_lock lk{commit_mutex};
@@ -2634,9 +2679,19 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     const Program* p = it->second.first;
                     const size_t pidx = it->second.second;
                     ComputePipeline::SerializationSupport cs_sdata{};
-                    auto built = std::make_unique<ComputePipeline>(
-                        instance, scheduler, desc_heap, profile, *pipeline_cache, key, p->info,
-                        p->modules[pidx].module, cs_sdata, false);
+                    std::unique_ptr<ComputePipeline> built;
+                    try {
+                        built = std::make_unique<ComputePipeline>(
+                            instance, scheduler, desc_heap, profile, *pipeline_cache, key, p->info,
+                            p->modules[pidx].module, cs_sdata, false, /*allow_failure=*/true);
+                    } catch (const std::exception& e) {
+                        if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
+                            std::printf(
+                                "[BB-BAKE] Skipped driver-rejected recipe cs PSO (cs=%08llx): %s\n",
+                                static_cast<unsigned long long>(p->info.pgm_hash), e.what());
+                        }
+                        continue;
+                    }
                     {
                         std::scoped_lock lk{commit_mutex};
                         if (!compute_pipelines.contains(key)) {
@@ -2682,10 +2737,10 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
     const double cache_mib = ComputeDirectorySizeMiB(cache_root);
     std::printf(
         "[BB-BAKE] DONE elapsed_s=%.2f programs=%zu spv_built=%zu spv_cached=%zu cs_pso=%zu "
-        "gfx_pso=%zu recipe_perms=%zu recipe_psos=%zu cache_mib=%.2f\n",
+        "gfx_pso=%zu recipe_perms=%zu recipe_psos=%zu skipped_psos=%zu cache_mib=%.2f\n",
         elapsed_s, program_cache.size(), spv_built.load(), spv_cached.load(),
         compute_pipelines.size(), graphics_pipelines.size(), recipe_perm_built.load(),
-        recipe_pso_built.load(), cache_mib);
+        recipe_pso_built.load(), pso_skipped.load(), cache_mib);
     std::fflush(stdout);
     return 0;
 }
@@ -3032,11 +3087,17 @@ void PipelineCache::StartBackgroundAutoBake() {
                         item->mod = mod;
 
                         if (sh.container_stage == 4) {
-                            item->has_cs = true;
                             item->cs_key.value = HashCombine(sh.hash, 0);
-                            item->built_cs = std::make_unique<ComputePipeline>(
-                                instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                item->cs_key, item->info, mod, item->cs_sdata, false);
+                            try {
+                                item->built_cs = std::make_unique<ComputePipeline>(
+                                    instance, scheduler, desc_heap, profile, *pipeline_cache,
+                                    item->cs_key, item->info, mod, item->cs_sdata, false,
+                                    /*allow_failure=*/true);
+                                item->has_cs = true;
+                            } catch (const std::exception&) {
+                                item->built_cs.reset();
+                                item->has_cs = false;
+                            }
                         }
 
                         if (!raw_spv.empty()) {
@@ -3139,12 +3200,18 @@ void PipelineCache::StartBackgroundAutoBake() {
                             if (rec.sw_stage == SwStage::Compute) {
                                 // Pre-warm the driver VkPipelineCache for heavy perm>=1 compute PSOs
                                 // on the idle worker thread so gameplay never stalls synchronously.
-                                item->has_cs = true;
                                 item->cs_key.value =
                                     HashCombine(rec.pgm_hash, static_cast<size_t>(rec.perm_idx));
-                                item->built_cs = std::make_unique<ComputePipeline>(
-                                    instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                    item->cs_key, item->info, item->mod, item->cs_sdata, false);
+                                try {
+                                    item->built_cs = std::make_unique<ComputePipeline>(
+                                        instance, scheduler, desc_heap, profile, *pipeline_cache,
+                                        item->cs_key, item->info, item->mod, item->cs_sdata, false,
+                                        /*allow_failure=*/true);
+                                    item->has_cs = true;
+                                } catch (const std::exception&) {
+                                    item->built_cs.reset();
+                                    item->has_cs = false;
+                                }
                             }
                         }
                     }

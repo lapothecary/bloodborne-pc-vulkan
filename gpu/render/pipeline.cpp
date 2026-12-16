@@ -103,7 +103,7 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
 Pipeline::~Pipeline() = default;
 
 void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
-                             const std::string& debug_name) {
+                             const std::string& debug_name, bool allow_failure) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
     for (const Shader::Info* stage : stages) {
@@ -188,6 +188,11 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     });
+    if (allow_failure && set_result != vk::Result::eSuccess) {
+        throw Serialization::CorruptData{
+            fmt::format("{} descriptor set layout rejected by driver: {}", kind,
+                        vk::to_string(set_result))};
+    }
     ASSERT_MSG(set_result == vk::Result::eSuccess, "Failed to create {} descriptor set layout: {}",
                kind, vk::to_string(set_result));
 
@@ -203,6 +208,10 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         .pushConstantRangeCount = 1U,
         .pPushConstantRanges = &push_constants,
     });
+    if (allow_failure && layout_result != vk::Result::eSuccess) {
+        throw Serialization::CorruptData{fmt::format("{} pipeline layout rejected by driver: {}",
+                                                     kind, vk::to_string(layout_result))};
+    }
     ASSERT_MSG(layout_result == vk::Result::eSuccess, "Failed to create {} pipeline layout: {}",
                kind, vk::to_string(layout_result));
     SetObjectName(device, *layout, "{} PipelineLayout {}", kind, debug_name);
@@ -593,11 +602,12 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
                                  const Shader::Info& info, vk::ShaderModule module,
-                                 SerializationSupport& sdata, bool preloading)
+                                 SerializationSupport& sdata, bool preloading, bool allow_failure)
     : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{compute_key_} {
     stages[u32(Shader::SwStage::Compute)] = &info;
     const auto debug_name = GetDebugString();
-    CreateLayouts(vk::ShaderStageFlagBits::eCompute, "Compute", debug_name);
+    CreateLayouts(vk::ShaderStageFlagBits::eCompute, "Compute", debug_name,
+                  preloading || allow_failure);
     const vk::ComputePipelineCreateInfo pipeline_ci{
         .stage =
             {
@@ -610,7 +620,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     };
     pipeline = CheckPipeline(instance.GetDevice().createComputePipelineUnique(pipeline_cache,
                                                                               pipeline_ci),
-                             preloading, "compute");
+                             preloading || allow_failure, "compute");
     SetObjectName(instance.GetDevice(), *pipeline, "Compute Pipeline {}", debug_name);
 }
 
@@ -739,7 +749,8 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    bool allow_failure)
     : Pipeline{instance, scheduler, desc_heap, profile, false}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
@@ -753,11 +764,15 @@ GraphicsPipeline::GraphicsPipeline(
             static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(vs_mod))));
     RebuildNativeStreamMeta();
     const auto debug_name = GetDebugString();
-    CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name);
+    CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name, preloading || allow_failure);
     const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
 
-    // Vertex input (static only without dynamic vertex input).
+    // Vertex input (static only without dynamic vertex input). Clear first so reused cross-vendor
+    // recipe sdata can never accumulate duplicate bindings/attributes.
     if (!preloading && !instance.IsVertexInputDynamicState()) {
+        sdata.vertex_attributes.clear();
+        sdata.vertex_bindings.clear();
+        sdata.divisors.clear();
         VertexInputs<Gcn::Buffer> guest_buffers;
         const auto& vs_info = runtime_infos[u32(Shader::SwStage::Vertex)].sw.vs;
         GetVertexInputs(sdata.vertex_attributes, sdata.vertex_bindings, sdata.divisors,
@@ -1016,7 +1031,7 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = pipeline_layout,
     };
     pipeline = CheckPipeline(device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci),
-                             preloading, "graphics");
+                             preloading || allow_failure, "graphics");
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_name);
 }
 
