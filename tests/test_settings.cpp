@@ -445,6 +445,13 @@ int main() {
     assert(!BbLampBonfire::IsAnyLitLampTriggerFlag(72410201)); // unlit first-light flag must never match
     assert(BbLampBonfire::ComputeWarpTexId(70002411, 0u) == 24110);
     assert(BbLampBonfire::ComputeWarpTexId(70002411, 7u) == 24113);
+    // Verified t210692.esd / eboot.bin modal factory mapping: CMD 1:48 = Fortify (WeaponUpgrade), CMD 1:23 = Repair.
+    static_assert(BbLampBonfire::TalkCmd::OpenWeaponUpgrade == 48);
+    static_assert(BbLampBonfire::TalkCmd::OpenRepair == 23);
+    static_assert(BbLampBonfire::Vma::FactoryFortifyWeapon == 0x01BB9D00ULL);
+    static_assert(BbLampBonfire::Vma::FallbackFortifyWeapon == 0x01732B10ULL);
+    static_assert(BbLampBonfire::Vma::FactoryRepairWeapons == 0x01BB9780ULL);
+    static_assert(BbLampBonfire::Vma::FallbackRepairWeapons == 0x0173C340ULL);
 
     // Background INI watcher lifecycle: starts cleanly, stays quiet on unchanged file, stops cleanly.
     assert(!BbSettings::ConsumeExternalIniDirty());

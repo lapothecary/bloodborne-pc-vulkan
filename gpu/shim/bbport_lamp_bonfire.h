@@ -101,14 +101,14 @@ inline constexpr std::uint64_t ModalFnPtrFallbackVtbl = 0x0533AED0; // Invokes f
 inline constexpr std::uint64_t ModalGemCreateVtbl    = 0x053494D0; // Payload u32: 0=BloodGem (gemequip), 1=MemoryAltar (bodygemequip)
 inline constexpr std::uint64_t ModalGemFallbackVtbl  = 0x05349480; // Payload u32: 0=BloodGem, 1=MemoryAltar
 
-inline constexpr std::uint64_t FactoryLevelUp        = 0x01BB7F60; // CMD 1:31 levelup.gfx (Doll)
+inline constexpr std::uint64_t FactoryLevelUp        = 0x01BB7F60; // CMD 1:31 LevelUp (t210600.esd)
 inline constexpr std::uint64_t FallbackLevelUp       = 0x01698550;
-inline constexpr std::uint64_t FactoryFortifyWeapon  = 0x01BB9780; // CMD 1:23 weaponreinforce.gfx
-inline constexpr std::uint64_t FallbackFortifyWeapon = 0x0173C340;
-inline constexpr std::uint64_t FactoryRepairWeapons  = 0x01BB9D00; // CMD 1:48 weaponrepair.gfx
-inline constexpr std::uint64_t FallbackRepairWeapons = 0x01732B10;
-inline constexpr std::uint64_t FactoryArcaneHaze     = 0x01BBA090; // CMD 1:87 hazeextract.gfx (no fallback functor)
-inline constexpr std::uint64_t FactoryStorage        = 0x01BBA4F0; // CMD 1:30 depository.gfx
+inline constexpr std::uint64_t FactoryFortifyWeapon  = 0x01BB9D00; // CMD 1:48 WeaponUpgrade (t210692.esd slot 1)
+inline constexpr std::uint64_t FallbackFortifyWeapon = 0x01732B10;
+inline constexpr std::uint64_t FactoryRepairWeapons  = 0x01BB9780; // CMD 1:23 inventory/Repair (t210692.esd slot 2)
+inline constexpr std::uint64_t FallbackRepairWeapons = 0x0173C340;
+inline constexpr std::uint64_t FactoryArcaneHaze     = 0x01BBA090; // CMD 1:87 inventory/ArcaneHaze (t210692.esd slot 4, no fallback)
+inline constexpr std::uint64_t FactoryStorage        = 0x01BBA4F0; // CMD 1:30 depository/Storage (t210693.esd)
 inline constexpr std::uint64_t FallbackStorage       = 0x0171F510;
 
 // Verified struct field offsets
@@ -161,11 +161,11 @@ inline constexpr std::int32_t OpenGenericDialog     = 17; // Info / confirm / mi
 inline constexpr std::int32_t CloseGenericDialog    = 18; // Force-close generic dialog
 inline constexpr std::int32_t AddTalkListData       = 19; // AddTalkListData(slot, fmg30_id, req_flag) (0x204077E)
 inline constexpr std::int32_t ClearTalkListData     = 20; // ClearTalkListData() (0x2040812)
-inline constexpr std::int32_t OpenWeaponUpgrade     = 23; // weaponupgrade.gfx Fortify (0x2040905)
-inline constexpr std::int32_t OpenRepository        = 30; // depository.gfx Storage (0x2040A76)
-inline constexpr std::int32_t OpenLevelUp           = 31; // levelup.gfx Channel Blood Echoes (0x2040B4E)
-inline constexpr std::int32_t OpenWarpMenu          = 41; // warpmenu.gfx Travel (0x2040E12)
-inline constexpr std::int32_t OpenRepair            = 48; // weaponupgrade.gfx Repair (0x2041105)
+inline constexpr std::int32_t OpenRepair            = 23; // inventory/Repair Weapons (t210692.esd slot 2, 0x2040905)
+inline constexpr std::int32_t OpenRepository        = 30; // depository.gfx Storage (t210693.esd, 0x2040A76)
+inline constexpr std::int32_t OpenLevelUp           = 31; // LevelUp Channel Blood Echoes (t210600.esd, 0x2040B4E)
+inline constexpr std::int32_t OpenWarpMenu          = 41; // WarpMenu Travel (0x2040E12)
+inline constexpr std::int32_t OpenWeaponUpgrade     = 48; // WeaponUpgrade Fortify Weapon (t210692.esd slot 1, 0x2041105)
 inline constexpr std::int32_t OpenGemEquip          = 74; // gemequip.gfx Blood Gem Fortification (0x20418F1)
 inline constexpr std::int32_t OpenBodyGemEquip      = 75; // bodygemequip.gfx Memory Altar Caryll Runes (0x20419F7)
 inline constexpr std::int32_t OpenArcaneHaze        = 87; // Arcane Haze Extraction (0x2042121)
