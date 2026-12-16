@@ -184,6 +184,40 @@ void TestCutscenePreRollFastStep() {
     assert(fast29_ticks == 29 && std::fabs(fast29_end - 29.0f) < 1e-4f);
 }
 
+void TestLowFpsSimSplit() {
+    constexpr std::uint64_t kFrame30Ns = 33'333'334ull;
+    // 30+ FPS, uncapped, disabled, or loading burst: untouched (subticks = 1).
+    for (std::uint64_t ns : {0ull, 5'882'353ull, 16'666'667ull, 33'333'333ull}) {
+        const auto s = BbRemoSeam::ComputeLowFpsSimSplit(ns, true, false);
+        assert(s.subticks_per_render == 1u && s.sim_period_ns == ns);
+    }
+    assert(BbRemoSeam::ComputeLowFpsSimSplit(66'666'667ull, false, false).subticks_per_render == 1u);
+    assert(BbRemoSeam::ComputeLowFpsSimSplit(66'666'667ull, true, true).subticks_per_render == 1u);
+
+    // Sub-30 FPS caps using real IEEE-754 float(1.0f / fps) conversion (catches +3.5 ns rounding
+    // where 1.0f/15.0f = 66,666,670 ns > 2 * 33,333,334 ns): exact 100% real-time simulation.
+    struct Case {
+        int fps;
+        std::uint32_t want_n;
+    };
+    for (const auto& tc : {Case{30, 1u}, Case{24, 2u}, Case{20, 2u}, Case{15, 2u}, Case{10, 3u}, Case{5, 6u}}) {
+        const float target_s = 1.0f / static_cast<float>(tc.fps);
+        const std::uint64_t render_ns =
+            static_cast<std::uint64_t>(std::llround(double(target_s) * 1'000'000'000.0));
+        const auto s = BbRemoSeam::ComputeLowFpsSimSplit(render_ns, true, false);
+        assert(s.subticks_per_render == tc.want_n);
+        assert(s.sim_period_ns <= kFrame30Ns + 100'000ull);
+        const std::uint64_t total_sim_ns = s.sim_period_ns * s.subticks_per_render;
+        assert(render_ns - total_sim_ns < tc.want_n); // Sub-nanosecond real-time conservation
+    }
+
+    // Spiral-of-death guard: skip intermediate sub-ticks only when CPU work <= 25 ms.
+    assert(!BbRemoSeam::ShouldSkipRenderSubtick(0u, 2u, 3'000'000ull));
+    assert(BbRemoSeam::ShouldSkipRenderSubtick(1u, 2u, 3'000'000ull));
+    assert(!BbRemoSeam::ShouldSkipRenderSubtick(1u, 2u, 26'000'000ull));
+    assert(!BbRemoSeam::ShouldSkipRenderSubtick(1u, 1u, 3'000'000ull));
+}
+
 } // namespace
 
 int main() {
@@ -192,6 +226,7 @@ int main() {
     TestGehrmanCut0090ExposureAcrossFps();
     TestPreRollCapDtStabilizerGuard();
     TestCutscenePreRollFastStep();
+    TestLowFpsSimSplit();
     std::printf("test_remo_seam: ALL PASSED\n");
     return 0;
 }

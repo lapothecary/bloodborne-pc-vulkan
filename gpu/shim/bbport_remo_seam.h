@@ -158,6 +158,39 @@ inline constexpr float kPs4StepSec      = 1.0f / 30.0f;  // 0x20348b3: 0x3d08888
     return std::clamp(std::isfinite(measured_s) ? measured_s : frame30_s, min_dt_s, frame30_s);
 }
 
+struct LowFpsSimSplit {
+    std::uint32_t subticks_per_render = 1u; ///< 1 for >= 30 FPS / uncapped; 2..6 for 5..29 FPS cap
+    std::uint64_t sim_period_ns = 0ull;     ///< render_period_ns / subticks_per_render (<= 1/30 s)
+};
+
+/// Decouples simulation cadence from sub-30 FPS display caps using Bloodborne's native
+/// SprjFlipper+0x270 -> SprjGraphics+0xB2 SkipRender gate so gameplay/menus stay 100% real-time.
+[[nodiscard]] constexpr LowFpsSimSplit ComputeLowFpsSimSplit(std::uint64_t render_period_ns,
+                                                             bool enabled,
+                                                             bool loading_burst) noexcept {
+    constexpr std::uint64_t kFrame30Ns = 33'333'334ull;
+    constexpr std::uint64_t kRoundTolNs = 100'000ull; // Absorbs float(1.0f / 15.0f) +3.5 ns rounding
+    constexpr std::uint32_t kMaxSubticks = 6u;        // Down to 5 FPS at full 30 Hz simulation
+    if (!enabled || loading_burst || render_period_ns <= kFrame30Ns + kRoundTolNs) {
+        return {1u, render_period_ns};
+    }
+    const std::uint64_t adj_ns = render_period_ns - kRoundTolNs;
+    const std::uint64_t raw_n = (adj_ns + kFrame30Ns - 1ull) / kFrame30Ns;
+    const std::uint32_t n =
+        raw_n > kMaxSubticks ? kMaxSubticks
+                             : (raw_n < 2ull ? 2u : static_cast<std::uint32_t>(raw_n));
+    return {n, render_period_ns / n};
+}
+
+/// Spiral-of-death guard: only skip rendering on intermediate sub-ticks when active simulation CPU
+/// work is fast enough (< 25 ms) to sustain >= 30 Hz simulation.
+[[nodiscard]] constexpr bool ShouldSkipRenderSubtick(std::uint32_t subtick_idx,
+                                                     std::uint32_t subticks_per_render,
+                                                     std::uint64_t prev_active_work_ns) noexcept {
+    constexpr std::uint64_t kMaxSimWorkNs = 25'000'000ull;
+    return subticks_per_render > 1u && subtick_idx != 0u && prev_active_work_ns <= kMaxSimWorkNs;
+}
+
 namespace Off {
 // SprjRemo
 inline constexpr std::size_t kSprjRemo_ManPtr           = 0x008; // SprjRemoMan*

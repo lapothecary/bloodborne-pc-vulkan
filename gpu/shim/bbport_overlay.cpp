@@ -3580,7 +3580,7 @@ void DrawSettingsTabBody(bool& keep_open) {
         if (ImGui::SliderInt(BbSettings::MenuText("Custom FPS (Ctrl+click to type)",
                                                   "Точный FPS (Ctrl+клик — ввести число)"),
                              &custom_fps, 0, 5000, custom_fps == 0 ? "Uncapped (Unlimited)" : "%d FPS")) {
-            if (custom_fps > 0 && custom_fps < 15) custom_fps = 15;
+            if (custom_fps > 0 && custom_fps < 5) custom_fps = 5;
             s.fps_limit_auto = false;
             Store(s.fps_limit, custom_fps, true);
             BbFrameRate::SetLimit(custom_fps);
@@ -6828,7 +6828,11 @@ void UpdateHudBreakdown(HudBreakdown& h) {
         }();
         static bool first_hud_logged = false;
         const double log_dt = std::chrono::duration<double>(now - last_log_print).count();
-        const bool hitch_trigger = (log_max_frame_ms >= 50.0f && log_dt >= 5.0);
+        const int eff_cap_hitch = BbFrameRate::EffectiveLimit();
+        const float cap_ms_hitch =
+            eff_cap_hitch > 0 ? (1000.0f / static_cast<float>(eff_cap_hitch)) : 0.0f;
+        const float hitch_thresh_ms = std::max(50.0f, cap_ms_hitch * 1.5f);
+        const bool hitch_trigger = (log_max_frame_ms >= hitch_thresh_ms && log_dt >= 5.0);
         const double target_dt = first_hud_logged ? hud_log_interval_sec : std::min(5.0, hud_log_interval_sec);
         if ((log_dt >= target_dt || hitch_trigger) && h.draws_pf >= 10.0f) {
             const float peak_hitch = log_max_frame_ms;

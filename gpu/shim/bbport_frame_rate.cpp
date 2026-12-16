@@ -78,7 +78,7 @@ constexpr float Frame30 = 1.0f / 30.0f;
 /// the pacer supports true uncapped frame rate (`ShortestFrame = 0.0f` when `fps_limit == 0`) or
 /// explicit targets up to `MaxRate = 5000` FPS, while clamping simulation `dt >= MinSimDt` so
 /// Havok physics never divides by zero on sub-millisecond frames.
-constexpr int MinRate = 15;
+constexpr int MinRate = 5;
 constexpr int MaxRate = 5000;
 constexpr float ShortestFrame = 0.0f;
 constexpr float MinSimDt = 1.0f / float(MaxRate);
@@ -224,6 +224,18 @@ u64 pacer_last_period_ns = 0;
 u64 pacer_seen_epoch = 0;
 std::uint32_t pacer_miss_streak = 0;
 u8 pacer_last_reset_273 = 0;
+std::uint32_t pacer_skip_subtick = 0;
+std::uint32_t pacer_last_subticks = 1;
+bool pacer_cur_skip_render = false;
+bool pacer_prev_skip_render = false;
+
+bool LowFpsSimSplitEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_LOW_FPS_SIM_SPLIT");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
 
 u64 MonotonicNs() noexcept {
 #ifdef __linux__
@@ -603,7 +615,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
 
     const bool bg_throttled = IsBackgroundThrottled();
     const float target_s = live ? live->shortest : 0.0f;
-    u64 period_ns =
+    u64 render_period_ns =
         (target_s > 0.0f && std::isfinite(target_s))
             ? static_cast<u64>(std::llround(double(target_s) * 1'000'000'000.0))
             : 0ull;
@@ -611,24 +623,46 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         // Advance the game's resource / Param / ChrAsm state machine at 500 Hz (2.0 ms/step)
         // during active .dcx loading screens instead of sleeping 11.7..16.6 ms per step.
         constexpr u64 kFastLoadPeriodNs = 2'000'000ull;
-        period_ns = (period_ns == 0ull) ? kFastLoadPeriodNs : std::min<u64>(period_ns, kFastLoadPeriodNs);
-    } else if (period_ns > 0ull && !bg_throttled &&
+        render_period_ns = (render_period_ns == 0ull)
+                               ? kFastLoadPeriodNs
+                               : std::min<u64>(render_period_ns, kFastLoadPeriodNs);
+    } else if (render_period_ns > 0ull && !bg_throttled &&
                BbStats::fg_active.load(std::memory_order_relaxed)) {
-        period_ns = ComputeFgSimPeriodNs(period_ns);
+        render_period_ns = ComputeFgSimPeriodNs(render_period_ns);
     }
     const u8 reset_273 = *reinterpret_cast<const u8*>(pacer + 0x273);
     pacer_last_reset_273 = reset_273;
     const u64 epoch = pacer_epoch.load(std::memory_order_relaxed);
+    const auto sim_split = BbRemoSeam::ComputeLowFpsSimSplit(
+        render_period_ns, LowFpsSimSplitEnabled(), loading_burst || reset_flag != 0 || reset_273 != 0);
+    const u64 period_ns = sim_split.sim_period_ns;
+    const u64 prev_active_work_ns =
+        (pacer_prev_exit_ns != 0 && entry_ns >= pacer_prev_exit_ns)
+            ? (entry_ns - pacer_prev_exit_ns)
+            : 0ull;
+    if (sim_split.subticks_per_render <= 1u || epoch != pacer_seen_epoch ||
+        sim_split.subticks_per_render != pacer_last_subticks || pacer_prev_exit_ns == 0) {
+        pacer_skip_subtick = 0u;
+        pacer_cur_skip_render = false;
+    } else {
+        pacer_skip_subtick = (pacer_skip_subtick + 1u) % sim_split.subticks_per_render;
+        pacer_cur_skip_render = BbRemoSeam::ShouldSkipRenderSubtick(
+            pacer_skip_subtick, sim_split.subticks_per_render, prev_active_work_ns);
+        if (!pacer_cur_skip_render) {
+            pacer_skip_subtick = 0u;
+        }
+    }
+    pacer_last_subticks = sim_split.subticks_per_render;
     bool did_wait = false;
 
-    // Close the previous simulation frame and perform driver-paced Low Latency sleep (NVIDIA
-    // Reflex / AMD Anti-Lag 2) before our monotonic FPS-cap pacer. When GPU-bound or VSync-bound,
-    // the driver sleeps just-in-time before GPU completion (cutting 1-2 queued frames); when
-    // under-loaded at a cap, Reflex returns immediately (~10 us) and SleepUntilDeadlineImpl keeps
-    // sub-0.15 ms jitter untouched. Skipped during 500 Hz Fast Load bursts and unrendered cutscene
-    // pre-roll ticks (reset_273 != 0).
-    Vulkan::LowLatency::EndSimulationFrame();
-    const bool ll_slept = Vulkan::LowLatency::Sleep(loading_burst || reset_273 != 0);
+    // Close the previous rendered simulation frame and perform driver-paced Low Latency sleep
+    // strictly on ticks that will actually render + Present (skipped on SkipRender sub-ticks,
+    // 500 Hz Fast Load bursts, and cutscene pre-roll ticks so Reflex / Anti-Lag 2 stay 1:1).
+    if (!pacer_prev_skip_render) {
+        Vulkan::LowLatency::EndSimulationFrame();
+    }
+    const bool ll_slept =
+        Vulkan::LowLatency::Sleep(loading_burst || reset_273 != 0 || pacer_cur_skip_render);
     const u64 pace_now_ns = ll_slept ? MonotonicNs() : entry_ns;
 
     if (period_ns == 0 || reset_flag != 0 || reset_273 != 0 || pacer_prev_exit_ns == 0) {
@@ -719,7 +753,10 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
     pacer_prev_exit_ns = exit_ns;
     pacer_prev_exit_cpu_ns = have_exit_cpu ? exit_cpu_ns : 0ull;
     pacer_prev_exit_tsc = exit_tsc;
-    Vulkan::LowLatency::BeginSimulationFrame(loading_burst || reset_273 != 0);
+    pacer_prev_skip_render = pacer_cur_skip_render;
+    if (!pacer_cur_skip_render) {
+        Vulkan::LowLatency::BeginSimulationFrame(loading_burst || reset_273 != 0);
+    }
     return cur_us;
 }
 
@@ -736,6 +773,11 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
         }
     }
 #endif
+    // Activate Bloodborne's native SprjFlipper+0x270 -> SprjGraphics+0xB2 SkipRender gate on
+    // intermediate sub-30 FPS simulation ticks (runs after 0x2034d8e, before 0x1d971e0).
+    if (pacer_cur_skip_render) {
+        *reinterpret_cast<u8*>(pacer + 0x270) = 1u;
+    }
     const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
     const u8 skip_270 = *reinterpret_cast<const u8*>(pacer + 0x270);
     const bool is_preroll_tick =
@@ -794,11 +836,14 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
             const u64 cur_ep = pacer_epoch.load(std::memory_order_relaxed);
             const u64 raw_ns = static_cast<u64>(
                 std::llround(double(live->shortest) * 1'000'000'000.0));
-            const u64 sim_ns =
+            const u64 fg_ns =
                 (raw_ns > 0ull && !IsBackgroundThrottled() &&
                  BbStats::fg_active.load(std::memory_order_relaxed))
                     ? ComputeFgSimPeriodNs(raw_ns)
                     : raw_ns;
+            const u64 sim_ns =
+                BbRemoSeam::ComputeLowFpsSimSplit(fg_ns, LowFpsSimSplitEnabled(), false)
+                    .sim_period_ns;
             const float target_f =
                 sim_ns > 0ull ? static_cast<float>(double(sim_ns) * 1e-9) : live->shortest;
             const double target_d = double(target_f);
