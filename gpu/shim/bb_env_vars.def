@@ -401,7 +401,7 @@ BB_ENV(BB_PACE_CATCHUP, TUNING, "=1: frame pacing catches up after a late frame"
 BB_ENV(BB_PRESENT_FRAMES, TUNING, "=N (2..8): override Presenter intermediate Frame pool size (default frames_ahead+1 = 2 when BB_FRAMES_AHEAD>0, else max(swapchain+2,5))")
 BB_ENV(BB_PRESENT_PACE, TUNING, "=0: disable pipelined p98 / VBlank-safe output present pacing on bb:Present (default 1)")
 BB_ENV(BB_PRESENT_POST_BLIT, TUNING, "=0: legacy pre-blit pacing order (sleep before blit submit); default 1 submits present blit immediately before GPU wait and pacing sleep")
-BB_ENV(BB_PRESENT_STRICT_ORDER, TUNING, "=0: disable strict Draw(N)->Blit(N)->Draw(N+1) queue ordering gate on shared graphics/present queues (default 1 on shared-gfx, 0 on dedicated present queues)")
+BB_ENV(BB_PRESENT_STRICT_ORDER, TUNING, "=0: disable strict Draw(N)->Blit(N)->Draw(N+1) queue ordering gate on graphics queue 0 (default 1 on all GPUs; vkQueuePresentKHR keeps dedicated queue 1 when available)")
 BB_ENV(BB_PRESENT_OWN_QUEUE, TUNING, "=0/1: use a dedicated Vulkan present queue off graphics queue 0 so draw[N+1] cannot stall vkQueuePresentKHR (default 1 on AMD/Intel, 0 on NVIDIA)")
 BB_ENV(BB_PRESENT_VBLANK_LOCK, TUNING, "=0: disable Windows D3DKMTWaitForVerticalBlankEvent FIFO phase lock for integer-divisor FPS caps on non-VRR monitors (default 1)")
 BB_ENV(BB_PRESENT_GPU_WAIT, TUNING, "=0/1: wait for present blit GPU completion before vkQueuePresentKHR on uncapped frames (default 1 on AMD Windows proprietary driver, 0 elsewhere)")

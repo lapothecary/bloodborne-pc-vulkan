@@ -839,26 +839,42 @@ inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchai
     return std::max<std::uint32_t>(swapchain_images + 2u, 5u);
 }
 
-/// Strict `Draw(N) -> Blit(N) -> Draw(N+1) -> Blit(N+1)` queue-ordering gate for GPUs whose
-/// swapchain present blit shares the draw graphics queue (e.g. NVIDIA `fam0(shared-gfx)`).
+/// Policy helper for `BB_PRESENT_STRICT_ORDER`: defaults to ON on all GPUs because
+/// `present_scheduler` submits its tiny (0.03-0.07 ms) present blit onto graphics queue 0 right
+/// behind `Draw(N)`, eliminating both shared-queue inversions (NVIDIA `fam0(shared-gfx)`) and
+/// single-GFX-pipe cross-queue WDDM preemption/starvation (AMD RDNA / Intel Arc `fam0 q0` vs `q1`),
+/// while `vkQueuePresentKHR` continues to run on dedicated `fam0 q1` (`own-gfx-q1`) when available.
+[[nodiscard]] inline bool ShouldUseStrictBlitOrder(const char* env_override) noexcept {
+    if (env_override && env_override[0] != '\0') {
+        return env_override[0] != '0';
+    }
+    return true;
+}
+
+/// Strict `Draw(N) -> Blit(N) -> Draw(N+1) -> Blit(N+1)` queue-ordering gate for `present_scheduler`
+/// blits sharing graphics queue 0 (`fam0 q0`) with `draw_scheduler`.
 ///
-/// Without this gate, while `bb:Present` finishes `vkQueuePresentKHR(N-1)` + `AcquireNextImage` +
-/// `RecordPresent(N)` (~0.4-0.5 ms), `Stage B` + `bb:DrawRec` frequently submit `Draw(N+1)` onto
-/// `fam0` AHEAD of `Blit(N)` (0.07 ms). `fam0` then runs `[Draw(N) -> Draw(N+1) -> Blit(N)]`, so
-/// `N` waits for two full frames and `N+1` finishes immediately (`wgpu ~ 0.3 ms`), firing
-/// back-to-back `4.17 ms` bursts into Windows NVIDIA's DXGI layered swapchain and locking into a
-/// self-sustaining `4.17 / 4.17 / 11.5 ms` `Acquire`/`Present` sawtooth.
+/// Without this gate (or when `Blit(N)` is submitted onto a second graphics queue `fam0 q1` sharing
+/// the same physical GFX engine on AMD/Intel Windows WDDM), while `bb:Present` finishes
+/// `vkQueuePresentKHR(N-1)` + `AcquireNextImage` + `RecordPresent(N)` (~0.4-0.5 ms), `Stage B` +
+/// `bb:DrawRec` submit `Draw(N+1)` onto `fam0 q0` AHEAD of `Blit(N)` (0.03-0.07 ms). The GPU then
+/// runs `[Draw(N) -> Draw(N+1) -> Blit(N)]` (or preempts/starves `q1` behind `q0` for 2-14+ ms),
+/// creating alternating early/late sawtooth frames (`3.3 <-> 8.5 ms` on RX 9070 XT or `4.17 / 4.17 /
+/// 11.5 ms` DXGI stalls on NVIDIA) despite flat `GpuBusy`.
 ///
 /// Proof of zero deadlock:
 ///   - Frame `N`'s own draw batches capture `required_seq <= N - 1` BEFORE `PrepareFrame(N)`
 ///     advances `required_seq = N` (after `draw_scheduler.Flush()`).
 ///   - `bb:Present` for Frame `N` waits only on `draw_scheduler.WaitSubmitted(F_N.ready_tick)`
-///     (which belongs strictly to `seq <= N - 1`, never blocked by `seq == N`), submits `Blit(N)`,
-///     and immediately notifies `completed_seq = N` (with `ReleaseFrame` and `Disable()` as safety
-///     nets for skipped frames and shutdown).
+///     (which belongs strictly to `seq <= N - 1`, never blocked by `seq == N`), submits `Blit(N)`
+///     on `fam0 q0`, and immediately notifies `completed_seq = N` (with `ReleaseFrame` and
+///     `Disable()` as safety nets for skipped frames and shutdown).
 ///   - `Stage B` never blocks on this gate; only `bb:DrawRec` waits right before `vkQueueSubmit`
 ///     of `F_{N+1}`'s first batch, leaving `~5+ ms` of GPU overlap headroom on `F_N` (0 ms bubble)
 ///     and completely absorbing transient `AcquireNextImage` jitter inside `F_N`'s GPU render time.
+///   - On GPUs with a dedicated present graphics queue (`fam0 q1`), `vkQueuePresentKHR` STILL runs
+///     on `fam0 q1` (zero `submit_mutex` contention and zero waiting behind `Draw(N+1)` during
+///     capped `PresentPacer` sleep), while `Blit(N)` executes on `fam0 q0` in hardware FIFO order.
 class SharedQueueBlitOrderGate {
 public:
     static constexpr std::uint32_t kDefaultTimeoutMs = 20u;

@@ -325,6 +325,13 @@ int GX_SYSV_ABI bb_direct_vk_shadow_quality() noexcept {
     return std::clamp(BbSettings::Get().shadow_quality.load(std::memory_order_relaxed), 0, 4);
 }
 
+float GX_SYSV_ABI bb_direct_vk_camera_distance_scale() noexcept {
+    const int pct = std::clamp(BbSettings::Get().camera_distance.load(std::memory_order_relaxed),
+                               BbSettings::Values::CameraDistanceMin,
+                               BbSettings::Values::CameraDistanceMax);
+    return std::max(1.0f, static_cast<float>(pct) * 0.01f);
+}
+
 int GX_SYSV_ABI bb_direct_vk_csm_cadence_allowed() noexcept {
     // Disable temporal far-cascade cadence below ~55 FPS so 30/40/45 FPS players never see
     // 100 ms moving-mob shadow blinking on Default/Low.

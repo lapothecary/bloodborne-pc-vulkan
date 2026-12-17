@@ -275,6 +275,74 @@ void main() {
                 }
             }
         }
+
+        // Smooth cascade-boundary blending: eliminates the sharp resolution cut line between
+        // adjacent CSM cascades (only evaluated for the ~10% of pixels inside the transition band,
+        // strictly guarded against quadrant bleed via margin edge_ok).
+        if (cascade < 3u && d < 0.9999) {
+            const float c_far  = (cascade == 0u) ? split0 : ((cascade == 1u) ? split1 : split2);
+            const float c_near = (cascade == 0u) ? 0.1    : ((cascade == 1u) ? split0 : split1);
+            const float band   = max(0.08 * c_far, min(0.20 * (c_far - c_near), 1.25));
+            if (band > 1e-3 && vz > (c_far - band)) {
+                const float blend_t = smoothstep(c_far - band, c_far, vz);
+                if (blend_t > 0.001) {
+                    const uint next_c = cascade + 1u;
+                    const uint n_base = b0 + ((next_c << 2u) + 4u) * 4u;
+                    const vec4 n0 = vec4(uintBitsToFloat(ssbo_1.data[n_base + 0u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 1u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 2u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 3u]));
+                    const vec4 n1 = vec4(uintBitsToFloat(ssbo_1.data[n_base + 4u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 5u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 6u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 7u]));
+                    const vec4 n2 = vec4(uintBitsToFloat(ssbo_1.data[n_base + 8u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 9u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 10u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 11u]));
+                    const vec4 n3 = vec4(uintBitsToFloat(ssbo_1.data[n_base + 12u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 13u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 14u]),
+                                         uintBitsToFloat(ssbo_1.data[n_base + 15u]));
+                    const float nsx = n0.x * in_x + (n0.y * in_y + (n0.z * d + n0.w));
+                    const float nsy = n1.x * in_x + (n1.y * in_y + (n1.z * d + n1.w));
+                    const float nsz = n2.x * in_x + (n2.y * in_y + (n2.z * d + n2.w));
+                    const float nsw = n3.x * in_x + (n3.y * in_y + (n3.z * d + n3.w));
+                    const float inv_nsw = 1.0 / nsw;
+                    const float nu = nsx * inv_nsw;
+                    const float nv = nsy * inv_nsw;
+                    const float ndref = nsz * inv_nsw;
+                    const vec2 nq_base = vec2(float(next_c & 1u) * 0.5, float(next_c >> 1u) * 0.5);
+                    const vec2 nq_min = nq_base + vec2(uv_pad);
+                    const vec2 nq_max = nq_base + vec2(0.5 - uv_pad);
+                    if (nu > nq_min.x && nu < nq_max.x && nv > nq_min.y && nv < nq_max.y &&
+                        ndref > 0.0 && ndref < 1.0) {
+                        const float nda = k74 * pcf_res_scale;
+                        const float ndb = k75 * pcf_res_scale;
+                        float ns0 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(nu + ndb, nv - nda, ndref), 0.0);
+                        float ns1 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(nu + nda, nv + ndb, ndref), 0.0);
+                        float ns2 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(nu - nda, nv - ndb, ndref), 0.0);
+                        float ns3 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(nu - ndb, nv + nda, ndref), 0.0);
+                        float next_pcf = (ns0 + ns1 + ns2 + ns3) * 0.25;
+                        if (pcss_shadows || enhanced_shadows) {
+                            const float n_rad = (next_c == 1u) ? (1.6 / 4096.0)
+                                              : ((next_c == 2u) ? (0.9 / 4096.0) : (0.5 / 4096.0));
+                            const mat2 rot_n = mat2(rot_ca, rot_sa, -rot_sa, rot_ca) * max(n_rad, 0.85 * csm_texel);
+                            float v_sum = next_pcf * 4.0;
+                            for (uint i = 0u; i < 4u; ++i) {
+                                vec2 puv = clamp(vec2(nu, nv) + rot_n * kVogel16[i * 2u], nq_min, nq_max);
+                                v_sum += textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(puv, ndref), 0.0);
+                            }
+                            next_pcf = v_sum * (1.0 / 8.0);
+                        }
+                        const float margin = min(min(nu - nq_min.x, nq_max.x - nu),
+                                                 min(nv - nq_min.y, nq_max.y - nv));
+                        const float edge_ok = smoothstep(0.0, 4.0 * csm_texel, margin);
+                        pcf_avg = mix(pcf_avg, next_pcf, blend_t * edge_ok);
+                    }
+                }
+            }
+        }
     }
 
     if (enhanced_shadows && d < 0.9999) {

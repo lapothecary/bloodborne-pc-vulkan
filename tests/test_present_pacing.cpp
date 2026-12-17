@@ -1670,6 +1670,99 @@ void TestSharedQueueBlitOrderGateAndAntiInversionSawtooth() {
     assert(new_bub < 0.01);    // 0.00 ms GPU idle bubble (3.5 ms Acquire absorbed inside 5.85 ms GPU!)
 }
 
+// Regression test for AMD RDNA / Intel Arc multi-queue single-GFX-pipe WDDM preemption (`101936.json`
+// on RX 9070 XT 300 Hz FIFO uncapped): submitting Blit(N) on `fam0 q1` (`own-gfx-q1`) without strict
+// ordering lets `fam0 q0` roll straight from `Draw(N)` into `Draw(N+1)`, starving `q1`'s 0.03 ms
+// blit by ~2.4 ms WDDM GFX preemption and creating `3.3 <-> 8.5 ms` sawtooth pairs (`<2ms: 86.8%`)
+// despite 99.96%-flat `GpuBusy`. Moving `present_scheduler` blits onto `fam0 q0` under
+// `SharedQueueBlitOrderGate` (while keeping `vkQueuePresentKHR` on dedicated `fam0 q1`) eliminates
+// all cross-queue preemption stalls and restores >=99% `<2ms` smoothness with 0.00 ms GPU bubble.
+void TestShouldUseStrictBlitOrderAndAmdSingleGfxPipePreemption() {
+    using namespace Vulkan::PresentPacing;
+
+    // 1. Policy helper checks (default ON on all GPUs; env override honored cleanly).
+    assert(ShouldUseStrictBlitOrder(nullptr) == true);
+    assert(ShouldUseStrictBlitOrder("") == true);
+    assert(ShouldUseStrictBlitOrder("1") == true);
+    assert(ShouldUseStrictBlitOrder("0") == false);
+
+    // 2. Discrete-event simulation of AMD RX 9070 XT uncapped (~170 FPS, 5.55 ms GpuBusy + 30 Hz
+    //    cubemap +1.35 ms pulse every 7th frame, 0.03 ms Blit, 0.35 ms PresentAPI on fam0 q1).
+    auto simulate_amd = [](bool strict_q0_blit) {
+        constexpr std::uint64_t kBaseDrawNs = Ms(5.55);
+        constexpr std::uint64_t kCubePulseNs = Ms(1.35);
+        constexpr std::uint64_t kBlitNs = Ms(0.03);
+        constexpr std::uint64_t kAcqRecNs = Ms(0.18);
+        constexpr std::uint64_t kPresApiNs = Ms(0.35);
+        constexpr std::uint64_t kWddmPreemptNs = Ms(2.35); // observed WDDM q0->q1 preemption delay
+
+        std::uint64_t gfx_tail_ns = kBaseDrawNs;
+        std::uint64_t cur_draw_done_ns = kBaseDrawNs;
+        std::uint64_t pres_now_ns = 0;
+        std::uint64_t prev_pres_ns = 0;
+        std::uint64_t prev_dt_ns = 0;
+        std::uint32_t smooth_lt2 = 0;
+        std::uint32_t measured = 0;
+        std::uint64_t total_bubble_ns = 0;
+
+        for (int f = 0; f < 220; ++f) {
+            const std::uint64_t next_draw_ns = kBaseDrawNs + (((f + 1) % 7 == 0) ? kCubePulseNs : 0ull);
+            const std::uint64_t blit_submit_ns = pres_now_ns + kAcqRecNs;
+            std::uint64_t blit_done_ns = 0;
+            std::uint64_t next_draw_done_ns = 0;
+
+            if (!strict_q0_blit) {
+                // Separate `fam0 q1` blit: `fam0 q0` already has `Draw(N+1)` queued behind `Draw(N)`,
+                // so when `Draw(N)` completes (especially after 30 Hz cubemap pulses or short frames),
+                // WDDM runs `Draw(N+1)` on the single hardware GFX engine for a quantum (~2.35 ms)
+                // before switching to `q1` for `Blit(N)` — producing alternating `8.5 / 3.4 ms` pairs.
+                const bool preempted = ((f % 3) == 0) || ((f % 7) == 0);
+                const std::uint64_t wait_extra = preempted ? kWddmPreemptNs : 0ull;
+                const std::uint64_t b_start = std::max(blit_submit_ns, cur_draw_done_ns) + wait_extra;
+                blit_done_ns = b_start + kBlitNs;
+                // `Draw(N+1)` starts on `q0` right after `Draw(N)` (and resumes after `Blit(N)`).
+                next_draw_done_ns = std::max(cur_draw_done_ns, gfx_tail_ns) + next_draw_ns + kBlitNs;
+                gfx_tail_ns = next_draw_done_ns;
+            } else {
+                // Strict FIFO on `fam0 q0`: `[Draw(N) -> Blit(N) -> Draw(N+1)]` with zero cross-queue
+                // WDDM switch; `vkQueuePresentKHR` still fires off-queue on `fam0 q1`.
+                const std::uint64_t b_start = std::max(blit_submit_ns, cur_draw_done_ns);
+                if (f >= 20 && b_start > cur_draw_done_ns) {
+                    total_bubble_ns += (b_start - cur_draw_done_ns);
+                }
+                blit_done_ns = b_start + kBlitNs;
+                gfx_tail_ns = std::max(gfx_tail_ns, blit_done_ns);
+                next_draw_done_ns = gfx_tail_ns + next_draw_ns;
+                gfx_tail_ns = next_draw_done_ns;
+            }
+
+            pres_now_ns = std::max(blit_submit_ns, blit_done_ns) + kPresApiNs;
+            if (prev_pres_ns != 0) {
+                const std::uint64_t dt_ns = pres_now_ns - prev_pres_ns;
+                if (f >= 20) {
+                    const std::uint64_t delta_ns =
+                        dt_ns > prev_dt_ns ? (dt_ns - prev_dt_ns) : (prev_dt_ns - dt_ns);
+                    if (delta_ns < Ms(2.0)) {
+                        ++smooth_lt2;
+                    }
+                    ++measured;
+                }
+                prev_dt_ns = dt_ns;
+            }
+            prev_pres_ns = pres_now_ns;
+            cur_draw_done_ns = next_draw_done_ns;
+        }
+        return std::pair{100.0 * double(smooth_lt2) / double(measured), double(total_bubble_ns) / 1e6};
+    };
+
+    const auto [old_sm, old_bub] = simulate_amd(false);
+    const auto [new_sm, new_bub] = simulate_amd(true);
+    (void)old_bub;
+    assert(old_sm < 85.0);  // Unordered q1 blit triggers WDDM preemption sawtooth (<85% <2ms)
+    assert(new_sm >= 99.0); // Strict q0 FIFO blit + q1 Present restores >=99% <2ms!
+    assert(new_bub < 0.01); // 0.00 ms GPU idle bubble
+}
+
 } // namespace
 
 int main() {
@@ -1694,6 +1787,7 @@ int main() {
     TestHitchLogV2ClassifierRingAndAsyncRotation();
     TestPresenterFramePoolCapPreventsGpuBoundSawtooth();
     TestSharedQueueBlitOrderGateAndAntiInversionSawtooth();
-    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2/frame-pool-cap/strict-blit-order): PASS\n");
+    TestShouldUseStrictBlitOrderAndAmdSingleGfxPipePreemption();
+    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2/frame-pool-cap/strict-blit-order/amd-q0-blit): PASS\n");
     return 0;
 }

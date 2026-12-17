@@ -801,7 +801,7 @@ void Instance::CreateDevice() {
     graphics_queue = device->getQueue(graphics_family, 0);
     if (present_queue_dedicated_gfx) {
         present_queue = device->getQueue(graphics_family, 1);
-        std::printf("Present queue: family %u queue 1 (dedicated graphics, BB_PRESENT_OWN_QUEUE=0 to share)\n",
+        std::printf("Present queue: family %u queue 1 (dedicated vkQueuePresentKHR; blits strict-ordered on q0, BB_PRESENT_OWN_QUEUE=0 to share)\n",
                     graphics_family);
     } else {
         present_queue = graphics_queue;

@@ -109,7 +109,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     : window{window_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      cp{cp_}, draw_scheduler{instance, true}, present_scheduler{instance, false, true},
+      cp{cp_}, draw_scheduler{instance, true}, present_scheduler{instance, false, false},
       swapchain{instance, window}, splash{instance, present_scheduler, swapchain},
       runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, cp)},
@@ -123,17 +123,13 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
         return (env && env[0] != '\0') ? std::atoi(env) : 0;
     }();
     const u32 frame_count = PresentPacing::ComputePresenterFrameCount(count, ahead, env_frames);
-    const bool shared_gfx_present =
-        !instance.HasDedicatedPresentGraphicsQueue() || swapchain.PresentUsesGraphicsQueue();
-    strict_present_order = [&] {
-        if (!shared_gfx_present) {
-            return false;
-        }
-        if (const char* env = std::getenv("BB_PRESENT_STRICT_ORDER"); env && env[0] != '\0') {
-            return env[0] != '0';
-        }
-        return true;
-    }();
+    // `present_scheduler` submits its tiny (0.03-0.07 ms) present blit onto graphics queue 0 right
+    // behind `Draw(N)` under `SharedQueueBlitOrderGate` (`Draw(N) -> Blit(N) -> Draw(N+1)`), while
+    // `swapchain.Present()` (`vkQueuePresentKHR`) stays on dedicated `fam0 q1` when available.
+    // This eliminates both shared-queue inversions (NVIDIA) and single-GFX-pipe WDDM preemption
+    // sawtooth between `fam0 q0` and `fam0 q1` (AMD RDNA / Intel Arc) with 0 ms GPU bubble.
+    strict_present_order =
+        PresentPacing::ShouldUseStrictBlitOrder(std::getenv("BB_PRESENT_STRICT_ORDER"));
     std::printf("Presenter: %u frame slots (frames_ahead=%u, swapchain=%u, strict_order=%d)\n",
                 frame_count, ahead, count, strict_present_order ? 1 : 0);
     frames.resize(frame_count);

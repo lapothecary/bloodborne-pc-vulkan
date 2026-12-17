@@ -2064,6 +2064,19 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
     const uint32_t oldAtlasH = csm->atlasHeight;
     sub_eac210(pCsmMgr, pShadowCfg);
 
+    // Expand PS4's tight 2.0 m Cascade 0 split on 4K/8K PC shadow maps (2048^2 / 4096^2 per cascade
+    // vs PS4's 1024^2) so the Hunter (~2.8-3.4 m from camera) and melee combat stay cleanly inside
+    // sharp Cascade 0 instead of straddling the Cascade 0 -> 1 seam across the character's back.
+    // Preserves larger authored splits (10-30 m) and keeps split1/split2 unchanged for Static CSM C2/C3.
+    if (sq >= 2 && csm->split1 > csm->split0 + 0.5f) {
+        const float baseTarget = (sq >= 4) ? 4.5f : ((sq == 3) ? 4.2f : 4.0f);
+        const float targetSplit0 = baseTarget * gx_direct_vk::GetCameraDistanceScale();
+        const float maxAllowed = std::min(csm->split1 * 0.65f, csm->split1 - 1.5f);
+        if (maxAllowed > csm->split0 && targetSplit0 > csm->split0) {
+            csm->split0 = std::min(targetSplit0, maxAllowed);
+        }
+    }
+
     if (*reinterpret_cast<uint64_t*>(viewBytes + 0x1430) != 0 &&
         *reinterpret_cast<uint64_t*>(viewBytes + 0x1430) != 0x2a2a2a2a2a2a2a2aULL) {
         const uint8_t* camBytes = static_cast<const uint8_t*>(pCamera);

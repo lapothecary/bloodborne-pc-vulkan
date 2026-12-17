@@ -81,6 +81,7 @@ GX_HOST_IMPORT void bb_direct_vk_retire_shader_range(const void* gpu_addr,
 // V5.1: Native C++20 PC PostFX, Resolution, Heap & Hardware Fix Controls
 GX_HOST_IMPORT int bb_direct_vk_is_effect_enabled(uint32_t effect_index) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_quality() noexcept;
+GX_HOST_IMPORT float bb_direct_vk_camera_distance_scale() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_csm_cadence_allowed() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_csm_static_cache_allowed() noexcept;
 GX_HOST_IMPORT void bb_direct_vk_log_csm_static_stats(const uint64_t* stats12) noexcept;
@@ -536,6 +537,13 @@ inline int GetShadowQuality() noexcept {
         return 2; // Default (4K CSM)
     }
     return bb_direct_vk_shadow_quality();
+}
+
+inline float GetCameraDistanceScale() noexcept {
+    if (!EnabledV5Sub(kV5Sub_NativePostFx) || !bb_direct_vk_camera_distance_scale) {
+        return 1.0f;
+    }
+    return bb_direct_vk_camera_distance_scale();
 }
 
 inline bool CsmCadenceAllowed() noexcept {
