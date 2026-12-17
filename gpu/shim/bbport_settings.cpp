@@ -2,6 +2,14 @@
 #include "bbport_settings.h"
 #include "bbport_frame_rate.h"
 #include "bbport_system_info.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress"
+#endif
+#include "../../dantelion_gx/include/gx_direct_vulkan.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include <cmath>
 
 #include <algorithm>
@@ -628,6 +636,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "ui_upscale") {
         v.ui_upscale = (value != "0" && value != "false" && value != "off");
+    } else if (key == "ui_interp") {
+        v.ui_interp = (value != "0" && value != "false" && value != "off");
     } else if (key == "ssao_quality") {
         v.ssao_quality = (value != "0" && value != "false" && value != "off");
     } else if (key == "contact_shadows") {
@@ -1310,6 +1320,7 @@ void Load() {
         {"BB_REACTIVE_THRESHOLD", "reactive_threshold"}, {"BB_REACTIVE_MAX", "reactive_max"},
         {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
         {"BB_FRAME_GEN", "frame_generation"},       {"BB_UI_UPSCALE", "ui_upscale"},
+        {"BB_UI_INTERP", "ui_interp"},
         {"BB_SSAO_QUALITY", "ssao_quality"},        {"BB_CONTACT_SHADOWS", "contact_shadows"},
         {"BB_SSR_QUALITY", "ssr_quality"},          {"BB_TRUE_BLACK_HDR", "true_black_hdr"},
         {"BB_HDR_OUTPUT", "hdr_output"},            {"BB_HDR_NATIVE", "hdr_native"},
@@ -1601,6 +1612,17 @@ int EffectiveUpscaler() {
     return UpscalerOff;
 }
 
+void SetNativePostFxPipelineAvailable(bool available) noexcept {
+    Get().native_postfx_pipeline_available.store(available, std::memory_order_relaxed);
+}
+
+bool NativePostFxActive() noexcept {
+    const auto& v = Get();
+    return v.native_postfx.load(std::memory_order_relaxed) &&
+           v.native_postfx_pipeline_available.load(std::memory_order_relaxed) &&
+           gx_direct_vk::EnabledV5Sub(gx_direct_vk::kV5Sub_NativePostFx);
+}
+
 bool GuestGameAaWanted() noexcept {
     const auto& v = Get();
     if (!v.effects[4].load(std::memory_order_relaxed)) {
@@ -1612,7 +1634,7 @@ bool GuestGameAaWanted() noexcept {
     if (v.aa_mode.load(std::memory_order_relaxed) != AaFxaa) {
         return false;
     }
-    if (v.native_postfx.load(std::memory_order_relaxed)) {
+    if (NativePostFxActive()) {
         return false;
     }
     return true;
@@ -1761,6 +1783,7 @@ void Save() {
     put("present_mode", PresentModeKey(v.vsync_mode.load()));
     put("low_latency", LowLatencyModeKey(v.low_latency.load()));
     put("ui_upscale", flag(v.ui_upscale.load()));
+    put("ui_interp", flag(v.ui_interp.load()));
     put("ssao_quality", flag(v.ssao_quality.load()));
     put("contact_shadows", flag(v.contact_shadows.load()));
     put("ssr_quality", flag(v.ssr_quality.load()));

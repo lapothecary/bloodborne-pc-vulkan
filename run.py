@@ -445,7 +445,7 @@ def _load_saved_launcher_and_ini(env, data):
             "effect_bloom=1\n"
             "ssao_quality=1\n"
             "contact_shadows=1\n"
-            "ssr_quality=1\n"
+            "ssr_quality=0\n"
             "true_black_hdr=1\n"
             "hdr_output=0\n"
             "pcss_shadows=1\n"

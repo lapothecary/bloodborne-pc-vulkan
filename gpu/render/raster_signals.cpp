@@ -118,12 +118,19 @@ bool Rasterizer::HasUnsubmittedSignals() {
 std::string Rasterizer::DescribeSignals() {
     auto* semaphore = scheduler.GetWorkSemaphore();
     semaphore->Refresh();
+    const u64 gpu_done = semaphore->KnownGpuTick();
+    const u64 submitted = scheduler.SubmittedTick();
     std::string out = fmt::format(
         "  GPU finished tick {}, recording {}, handed to the queue {}; draw pipe {} (backlog {} "
         "bytes); {} signals held by the recording thread\n",
-        semaphore->KnownGpuTick(), scheduler.CurrentTick(), scheduler.SubmittedTick(),
+        gpu_done, scheduler.CurrentTick(), submitted,
         DrawPipeIdle() ? "idle" : "busy", draw_pipe ? draw_pipe->Backlog() : 0,
         local_signal_count.load(std::memory_order_acquire));
+    if (gpu_done < submitted) {
+        // Under BB_HONEST_LABELS=0, gpu_signals may be empty during a GPU hang so GpuWatchdog
+        // never runs; surface VK_AMD_buffer_marker breadcrumbs directly from the stall report.
+        Breadcrumbs::ReportStuck("GPU stall report: submitted tick unfinished");
+    }
     std::scoped_lock lk{gpu_signals_mutex};
     out += fmt::format("  {} signals wait for the GPU", gpu_signals.size());
     if (!gpu_signals.empty()) {

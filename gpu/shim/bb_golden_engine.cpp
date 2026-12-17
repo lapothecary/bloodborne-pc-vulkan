@@ -130,6 +130,9 @@ void GX_SYSV_ABI __gx_sysv_yield() noexcept {
     ::sched_yield();
 #endif
 }
+std::uint64_t GX_SYSV_ABI __gx_sysv_monotonic_ns() noexcept {
+    return BbFrameRate::NowMonotonicNs();
+}
 void GX_SYSV_ABI __gx_sysv_gx_wait_diag(std::uint32_t phase, std::uint32_t info,
                                         std::uint64_t wall_cyc) noexcept {
     static std::uint64_t s_t0_ns = 0ULL;
@@ -447,7 +450,7 @@ extern "C" void GX_SYSV_ABI bb_direct_vk_note_vel_silhouette_mask() noexcept {
 }
 
 extern "C" int GX_SYSV_ABI bb_direct_vk_native_postfx_enabled() noexcept {
-    return BbSettings::Get().native_postfx.load(std::memory_order_relaxed) ? 1 : 0;
+    return BbSettings::NativePostFxActive() ? 1 : 0;
 }
 
 extern "C" float GX_SYSV_ABI bb_direct_vk_frame_dt_sec() noexcept {
@@ -1240,6 +1243,7 @@ void PatchImage(unsigned char* image, u64 size) {
     std::size_t redirected = 0;
     std::uint32_t csm_hooks_mask = 0u;
     std::uint32_t extra_w_hooks_mask = 0u;
+    bool native_postfx_hook_installed = false;
     for (std::size_t i = 0; i < kGXDecompiledFunctionCount; ++i) {
         const GXDecompiledFunctionEntry& e = kGXDecompiledFunctions[i];
         if (!ShouldInstallEntry(e, size, skip_min, skip_max, env_skip_mods, env_mods)) {
@@ -1308,11 +1312,16 @@ void PatchImage(unsigned char* image, u64 size) {
             extra_w_hooks_mask |= 0x10u;
         } else if (e.vma == 0x021b8af0ULL) {
             extra_w_hooks_mask |= 0x20u;
+        } else if (e.vma == 0x021d5f80ULL) {
+            native_postfx_hook_installed = true;
         }
         ++installed;
     }
     g_csm_static_hooks_installed.store(csm_hooks_mask, std::memory_order_release);
     g_gx_extra_workers_hooks_installed.store(extra_w_hooks_mask, std::memory_order_release);
+    BbSettings::SetNativePostFxPipelineAvailable(
+        native_postfx_hook_installed &&
+        gx_direct_vk::EnabledV5Sub(gx_direct_vk::kV5Sub_NativePostFx));
 
     // Install thread-safe + quarantine-protected C++20 FixedBlockPool hooks (0x263b8b0..0x263bc40)
     // to eliminate >480 FPS (1000+ FPS) loading-screen races and late EoP fence free-list corruption.

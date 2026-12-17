@@ -2,6 +2,7 @@
 #include "bbport_crash_blackbox.h"
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
+#include "bbport_ui_interp.h"
 #include "bbport_game_menu.h"
 #include "bbport_gnm_hooks.h"
 #include "bbport_item_spawner.h"
@@ -511,6 +512,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbGnmHooks::PatchImage(image, size);
     BbGameMenu::PatchImage(image, size);
     BbFrameRate::PatchImage(image, size);
+    BbUiInterp::PatchImage(image, size);
     BbGoldenEngine::PatchImage(image, size);
     BbClothExp::PatchImage(image, size);
     // Install BbCheats before BbGameEngine so BbCheats' IsEventFlag (0x01399bf0) hook chains cleanly

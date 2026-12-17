@@ -676,12 +676,6 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
                 viewBytes[0x2968] = gx_direct_vk::IsEffectEnabled(gx_direct_vk::kEffectSsao) ? 1u : 0u;
             }
         }
-        if ((ctxFlags & 0x10000u) != 0u && *reinterpret_cast<const uint64_t*>(viewBytes + 0x24f8) != 0ULL) {
-            const uint8_t wantSsr = gx_direct_vk::IsEffectEnabled(gx_direct_vk::kEffectReflections) ? 1u : 0u;
-            viewBytes[0x296f] = wantSsr;
-            viewBytes[0x2974] = wantSsr;
-            viewBytes[0x2977] = static_cast<uint8_t>(wantSsr ^ 1u);
-        }
     }
 
     // `velWrap` (`*(viewBytes + 0xcf8)`) is only consumed as a silhouette mask outside Yebis 2

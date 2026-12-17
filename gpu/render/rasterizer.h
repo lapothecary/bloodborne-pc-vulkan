@@ -36,6 +36,7 @@ class CommandProcessor;
 #include "render/native_cmd_stream.h"
 #include "render/native_stream_consumer.h"
 #include "render/scheduler.h"
+#include "render/vk_native_ssr.h"
 #include "textures/texture_cache.h"
 
 
@@ -1807,6 +1808,8 @@ private:
     vk::Sampler pending_portrait_sampler{}; ///< Single-draw trilinear mipmap sampler override for SYSTEX_Menu_* Scaleform quad
     std::unique_ptr<class AsyncComputeQueue> async_compute; ///< Sprint 1: dedicated hardware Async Compute Queue
     std::unique_ptr<class NativePostFx> native_postfx; ///< Remaster v2: native Vulkan 1.3 PostFX (A/B vs Yebis2)
+    std::unique_ptr<NativeSsr> native_ssr; ///< Native Vulkan 1.3 Compute Hi-Z SSR (pre-VFX current-frame)
+    NativeSsrInputs native_ssr_inputs{};   ///< G-Buffer/IBL views & cbSceneParam captured on ps_3fe9e964
     bool heat_haze_capture_armed = false; ///< Armed after GXLightComposite; captures pre-VFX HDR right before first GXFfx particle draw
     void MaybeCapturePreVfxHdr(const GraphicsPipeline* pipeline, const RenderState& state);
     std::unique_ptr<class VsmBlurBatcher> vsm_blur_batcher; ///< Pack #4 v2: Deferred Single-Wave Compute VSM blur batcher

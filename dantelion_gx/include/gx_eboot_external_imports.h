@@ -24031,6 +24031,7 @@ __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_UpgradeResourceC
 __attribute__((weak, visibility("hidden"))) void __gx_sysv_wait_u32(const void*, uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void __gx_sysv_notify_one_u32(void*) noexcept {}
 __attribute__((weak, visibility("hidden"))) void __gx_sysv_yield() noexcept {}
+__attribute__((weak, visibility("hidden"))) uint64_t __gx_sysv_monotonic_ns() noexcept { return 0ULL; }
 __attribute__((weak, visibility("hidden"))) void __gx_sysv_gx_wait_diag(uint32_t, uint32_t, uint64_t) noexcept {}
 #endif
 } // extern "C"

@@ -3261,6 +3261,16 @@ void DrawSettingsTabBody(bool& keep_open) {
         "2x/4x апскейл на видеокарте (билатеральный деблокинг 4x4, диагональная xBRZ и "
         "анизотропная реконструкция граней + векторный SDF-контур) для логотипа Bloodborne, "
         "иконок оружия/брони/предметов и атласов HUD."));
+    Checkbox(BbSettings::MenuText("Smooth High-FPS UI & HUD Bars",
+                                  "Плавные анимации UI и полосок HUD"),
+             s.ui_interp);
+    Hint(BbSettings::MenuText(
+        "Interpolates 30 FPS Scaleform menu transitions, cursor glows, and boss banners "
+        "(PREY SLAUGHTERED / NIGHTMARE SLAIN / YOU DIED) to full monitor refresh rate, and "
+        "keeps HP/Stamina/Boss yellow damage-drain bars FPS-invariant (auto-bypassed at <= 35 FPS).",
+        "Интерполирует 30 FPS анимации меню, свечения курсора и баннеров (PREY SLAUGHTERED / "
+        "NIGHTMARE SLAIN / YOU DIED) до полной частоты экрана и делает скорость полосок урона "
+        "HP/стамины/боссов независимой от FPS (автовыкл при <= 35 FPS)."));
     const char* lods[] = {BbSettings::MenuText("Highest (-2)", "Максимальная (-2)"),
                           BbSettings::MenuText("Default (0)", "Стандарт (0)"),
                           BbSettings::MenuText("Lower (1)", "Ниже (1)"),
@@ -3318,6 +3328,31 @@ void DrawSettingsTabBody(bool& keep_open) {
                 "Пообъектное размытие персонажей, оружия и плащей. Выключение также отключает CPU-проход Pass 0x2e."));
             continue;
         }
+        if (e == 6) {
+            const char* ssr_labels[3] = {
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("Standard (Half-Res Hi-Z)", "Стандарт (Half-Res Hi-Z)"),
+                BbSettings::MenuText("Ultra (Full-Res Hi-Z)", "Ультра (Full-Res Hi-Z)"),
+            };
+            const int cur = BbSettings::EffectiveSsrMode();
+            if (ImGui::BeginCombo(
+                    BbSettings::MenuText("SSR reflections (Vulkan 1.3)", "Отражения SSR (Vulkan 1.3)"),
+                    ssr_labels[cur])) {
+                for (int k = 0; k < 3; ++k) {
+                    if (ImGui::Selectable(ssr_labels[k], cur == k)) {
+                        BbSettings::SetSsrMode(k);
+                        BbSettings::Save();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            Hint(BbSettings::MenuText(
+                "Native Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor "
+                "(pre-VFX current-frame — zero blood/fire explosion bleed or PS4 binary hacks).",
+                "Нативные Vulkan 1.3 Compute Hi-Z отражения в лужах, крови, мокром камне и броне "
+                "(по текущему кадру до VFX — без засвета от крови/огня и без PS4-патчей)."));
+            continue;
+        }
         Checkbox(BbSettings::MenuText(effect.label, effect.label_ru), s.effects[e]);
         if (std::string_view(effect.key) == "debug_camera") {
             Hint(BbSettings::MenuText("Hold Cross and press L3 (keyboard: F + Left Ctrl).",
@@ -3348,14 +3383,6 @@ void DrawSettingsTabBody(bool& keep_open) {
         "raymarches 8 screen-space contact shadow steps along the exact sun/moon vector.",
         "Обновляет фильтрацию теней с 4 точек PS4 до 12-точечного диска Вогеля и трассирует "
         "8 шагов контактных микро-теней в экранном пространстве вдоль точного вектора солнца/луны."));
-    Checkbox(BbSettings::MenuText("High-Precision Ultra SSR (2x Ray Density & 30 Hz Cubemap)",
-                                  "Высокоточный Ultra SSR (2x плотность лучей и 30 Гц Cubemap)"),
-             s.ssr_quality);
-    Hint(BbSettings::MenuText(
-        "Doubles SSR raymarching step density (1.5 px/step vs 3.0 px/step) on wet streets and "
-        "puddles while keeping the 6-face dynamic environment cubemap updating at 30 Hz.",
-        "Удваивает плотность шагов трассировки лучей SSR (1.5 пикс/шаг вместо 3.0) на мокрой "
-        "брусчатке и лужах с динамическим обновлением 6-гранной карты окружения на 30 Гц."));
     Checkbox(BbSettings::MenuText("True Black / OLED Contrast De-Haze & Vibrance",
                                   "Глубокий чёрный (True Black / OLED), анти-дымка и сочность"),
              s.true_black_hdr);
@@ -6787,7 +6814,7 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             h.hw_gpu_cat_ms[4], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ssr_Raymarch], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ssr_HiZAndMips],
             h.hw_gpu_cat_ms[5], h.hw_gpu_subcat_ms[BbStats::GpuSub_Fwd_HairClothAlpha], h.hw_gpu_subcat_ms[BbStats::GpuSub_Fwd_SoftParticles],
             h.hw_gpu_cat_ms[6], h.hw_gpu_subcat_ms[BbStats::GpuSub_Comp_ParticlesCs], h.hw_gpu_subcat_ms[BbStats::GpuSub_Comp_CopiesAndHle],
-            s.native_postfx.load(std::memory_order_relaxed) ? "8.NativePostFX" : "8.Yebis2",
+            BbSettings::NativePostFxActive() ? "8.NativePostFX" : "8.Yebis2",
             h.hw_gpu_cat_ms[7], h.hw_gpu_subcat_ms[BbStats::GpuSub_Post_DoF], h.hw_gpu_subcat_ms[BbStats::GpuSub_Post_MotionBlur],
             h.hw_gpu_subcat_ms[BbStats::GpuSub_Post_BloomGlare], h.hw_gpu_subcat_ms[BbStats::GpuSub_Post_TonemapLut],
             h.hw_gpu_cat_ms[8], h.hw_gpu_subcat_ms[BbStats::GpuSub_Aa_Upscaler],
@@ -8342,7 +8369,7 @@ void FpsCounter() {
             "GPU 9. Anti-Aliasing / Upscaler",
             "GPU 10. Scaleform UI & Present",
         }};
-        const bool native_pfx_now = s.native_postfx.load(std::memory_order_relaxed);
+        const bool native_pfx_now = BbSettings::NativePostFxActive();
         for (std::size_t c = 0; c < BbStats::GpuCat_Count; ++c) {
             const char* pass_label =
                 (c == BbStats::GpuCat_PostFxYebis && !native_pfx_now)

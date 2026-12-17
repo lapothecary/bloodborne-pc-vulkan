@@ -10,6 +10,7 @@
 #include "render/scheduler.h"
 #include "shim/bbport_camera_follow.h"
 #include "shim/bbport_cloth_interp.h"
+#include "shim/bbport_portrait_remaster.h"
 #include "cloth_exp/cloth_exp_local_fp64.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
 #include "test_vk_image.h"
@@ -2837,6 +2838,96 @@ int main() {
             assert(std::fabs(diff_keep - 0.30f) < 1e-4f);
         }
         std::puts("Camera motion: ChrExFollowCam high-FPS sensitivity & diagonal fast-turn parity PASS");
+    }
+
+    // Test 26: Character Creation MMB-drag orbit-pivot panning math (CSMenuAsmModelRend::target +0x808)
+    {
+        BbPortraitRemaster::ChrMakeTargetPanInput pan{};
+        pan.target[0] = 0.0f; pan.target[1] = 1.0f; pan.target[2] = 0.0f;
+        pan.base_target[0] = 0.0f; pan.base_target[1] = 1.0f; pan.base_target[2] = 0.0f;
+        pan.cam_right[0] = 1.0f; pan.cam_right[1] = 0.0f; pan.cam_right[2] = 0.0f;
+        pan.cam_up[0] = 0.0f; pan.cam_up[1] = 1.0f; pan.cam_up[2] = 0.0f;
+        pan.dist = 2.4f;
+        pan.fov_y_rad = 0.70f;
+        pan.sensitivity = 1.0f;
+
+        // Dragging right (+dx) pulls the character right -> pivot moves left (-right).
+        pan.dx_stage = 100.0f;
+        pan.dy_stage = 0.0f;
+        const auto p_right = BbPortraitRemaster::ComputeChrMakeTargetPan(pan);
+        assert(p_right[0] < -0.10f && p_right[0] > -0.35f);
+        assert(std::fabs(p_right[1] - 1.0f) < 1e-6f);
+
+        // Dragging down (+dy) pulls the character down -> pivot moves up (+up).
+        pan.dx_stage = 0.0f;
+        pan.dy_stage = 100.0f;
+        const auto p_down = BbPortraitRemaster::ComputeChrMakeTargetPan(pan);
+        assert(std::fabs(p_down[0]) < 1e-6f);
+        assert(p_down[1] > 1.10f && p_down[1] < 1.35f);
+
+        // Zoomed-in close-up (dist = 0.6) scales pan step proportionally (4x finer than dist = 2.4).
+        pan.dist = 0.6f;
+        const auto p_close = BbPortraitRemaster::ComputeChrMakeTargetPan(pan);
+        const float dy_far = p_down[1] - 1.0f;
+        const float dy_close = p_close[1] - 1.0f;
+        assert(std::fabs(dy_far / dy_close - 4.0f) < 1e-4f);
+
+        // Huge drag clamps cleanly around factory base_target (never flies off into the void).
+        pan.dist = 2.4f;
+        pan.dx_stage = -100000.0f;
+        pan.dy_stage = -100000.0f;
+        const auto p_clamped = BbPortraitRemaster::ComputeChrMakeTargetPan(pan);
+        assert(std::fabs(p_clamped[0] - 1.25f) < 1e-5f);
+        assert(std::fabs(p_clamped[1] - (1.0f - 1.40f)) < 1e-5f);
+
+        // 2x expanded zoom-in & zoom-out range with exponential step scaling.
+        const float z_in = BbPortraitRemaster::ComputeChrMakeZoomDist(2.0f, 1.2f, 3.0f, +1.0f);
+        assert(std::fabs(z_in - 1.64f) < 1e-4f);
+        const float z_min = BbPortraitRemaster::ComputeChrMakeZoomDist(1.2f, 1.2f, 3.0f, +16.0f);
+        assert(std::fabs(z_min - 0.60f) < 1e-4f); // 2x closer than factory d_min=1.2
+        const float z_max = BbPortraitRemaster::ComputeChrMakeZoomDist(3.0f, 1.2f, 3.0f, -16.0f);
+        assert(std::fabs(z_max - 6.00f) < 1e-4f); // 2x farther than factory d_max=3.0
+        const float z_face_min = BbPortraitRemaster::ComputeChrMakeZoomDist(0.4f, 0.3f, 0.9f, +16.0f);
+        assert(std::fabs(z_face_min - 0.22f) < 1e-4f); // near-plane safety floor
+
+        // Native ChrMake KeyGuide prompt augmentation (FormatKeyGuideHtml 0x1adf0d0).
+        auto make_entry = [](const char16_t* icon, const char16_t* label) {
+            BbPortraitRemaster::KeyGuideEntryLayout e{};
+            e.icon.static_ptr = icon;
+            e.icon.cap = 7u;
+            e.icon.flag = 1u;
+            e.label.static_ptr = label;
+            e.label.cap = 7u;
+            e.label.flag = 1u;
+            return e;
+        };
+        BbPortraitRemaster::KeyGuideListLayout kg{};
+        kg.entries[0] = make_entry(u"<img src='KG_Cancel' vspace='-8'>", u"OK");
+        kg.entries[1] = make_entry(u"<img src='KG_OK' vspace='-8'>", u"Return");
+        kg.entries[2] = make_entry(u"<img src='KG_RS' vspace='-8'>", u"Rotate");
+        kg.entries[3] = make_entry(u"<img src='KG_L2' vspace='-8'><img src='KG_R2' vspace='-8'>", u"Zoom");
+        kg.count = 4u;
+        // Gamepad leaves entries untouched while still identifying ChrMake guide.
+        assert(BbPortraitRemaster::AugmentChrMakeKeyGuideList(kg, false, false));
+        assert(kg.count == 4u);
+        // KB+M appends Move (KG_LS) and Reset (KG_R3) with safe cap=7 SSO literals.
+        assert(BbPortraitRemaster::AugmentChrMakeKeyGuideList(kg, true, false));
+        assert(kg.count == 6u);
+        assert(BbPortraitRemaster::Utf16Contains(BbPortraitRemaster::KeyGuideStrData(kg.entries[4].icon), u"KG_LS"));
+        assert(BbPortraitRemaster::Utf16Contains(BbPortraitRemaster::KeyGuideStrData(kg.entries[4].label), u"Move"));
+        assert(kg.entries[4].icon.cap == 7u && kg.entries[4].label.cap == 7u);
+        assert(BbPortraitRemaster::Utf16Contains(BbPortraitRemaster::KeyGuideStrData(kg.entries[5].icon), u"KG_R3"));
+        assert(BbPortraitRemaster::Utf16Contains(BbPortraitRemaster::KeyGuideStrData(kg.entries[5].label), u"Reset"));
+        // Idempotent: calling again never duplicates Move or Reset.
+        assert(BbPortraitRemaster::AugmentChrMakeKeyGuideList(kg, true, false));
+        assert(kg.count == 6u);
+        // Non-ChrMake menu (no Rotate/Zoom) is untouched.
+        BbPortraitRemaster::KeyGuideListLayout non_chr{};
+        non_chr.entries[0] = make_entry(u"<img src='KG_Cancel' vspace='-8'>", u"OK");
+        non_chr.count = 1u;
+        assert(!BbPortraitRemaster::AugmentChrMakeKeyGuideList(non_chr, true, false));
+        assert(non_chr.count == 1u);
+        std::puts("Camera motion: ChrMake MMB orbit-pivot pan, 2x zoom & native KeyGuide PASS");
     }
 
     vmaDestroyBuffer(instance.GetAllocator(),staging,allocation);

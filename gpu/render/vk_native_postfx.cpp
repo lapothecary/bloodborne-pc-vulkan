@@ -349,7 +349,7 @@ NativePostFx::NativeHdrOutput NativePostFx::ConsumeNativeHdrOutput() {
 
 void NativePostFx::ReleaseDisabledTargets() {
     const auto& settings = BbSettings::Get();
-    const bool native_on = settings.native_postfx.load(std::memory_order_relaxed);
+    const bool native_on = BbSettings::NativePostFxActive();
     const bool bloom_enabled = native_on && settings.effects[7].load(std::memory_order_relaxed);
     const bool haze_enabled =
         bloom_enabled && settings.fire_heat_haze.load(std::memory_order_relaxed);

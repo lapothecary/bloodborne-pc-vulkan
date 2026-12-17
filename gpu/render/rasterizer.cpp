@@ -1239,10 +1239,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         if (portrait_studio) {
             portrait_studio->OnImageDeleted(uid);
         }
+        native_ssr_inputs.valid = false;
     });
     async_compute = std::make_unique<AsyncComputeQueue>(instance);
     native_postfx = std::make_unique<NativePostFx>(instance, scheduler, texture_cache,
                                                    buffer_cache, runtime, async_compute.get());
+    native_ssr = std::make_unique<NativeSsr>(instance, scheduler, runtime);
     vsm_blur_batcher = std::make_unique<VsmBlurBatcher>(instance, scheduler, runtime,
                                                         texture_cache, async_compute.get());
     bilateral_blur = std::make_unique<BilateralBlurCompute>(instance, scheduler, runtime,
@@ -3241,11 +3243,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (native_postfx) {
             native_postfx->ReleaseDisabledTargets();
         }
+        if (native_ssr) {
+            native_ssr->ReleaseDisabledTargets();
+        }
     }
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
     if (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+        native_ssr_inputs.valid = false;
         {
             std::scoped_lock lock{fused_gamma_mutex};
             fused_gamma_display = {};
@@ -3729,7 +3735,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // directly from depth + velWrap in `native_postfx_mb_vel.comp` and never reads this target.
     if (const auto* skip_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         skip_ps && skip_ps->pgm_hash == 0x00000000abf92450ULL) [[unlikely]] {
-        if (BbSettings::Get().native_postfx.load(std::memory_order_relaxed)) {
+        if (BbSettings::NativePostFxActive()) {
             return;
         }
     }
@@ -4916,13 +4922,49 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         runtime.CsmDynamicOverlayReady()) [[unlikely]] {
         DrawCsmDynamicOverlay(pipeline, state);
     }
+    if (ps_info_sort && ps_info_sort->pgm_hash == 0x000000003fe9e964ULL && native_ssr &&
+        BbSettings::EffectiveSsrMode() > 0 && state.num_color_attachments > 0u &&
+        cb_descs[0].first && ps_info_sort->buffers.size() >= 2u && buffer_infos.size() >= 2u) {
+        auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+        const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+        const bool is_main_scene =
+            (base_sz.width == 0u || base_sz.height == 0u) ||
+            SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
+                                             base_sz.width, base_sz.height);
+        if (is_main_scene) {
+            vk::ImageView ps_imgs[8]{};
+            u32 img_count = 0u;
+            for (u32 wi = 0u; wi < set_write_index; ++wi) {
+                const auto& w = set_writes[wi];
+                if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo &&
+                    img_count < 8u) {
+                    ps_imgs[img_count++] = w.pImageInfo->imageView;
+                }
+            }
+            if (img_count >= 6u) {
+                // ps_3fe9e964 (GXLightDeferredAO): ps_imgs[0..5] = gloss, depth, normal, spec,
+                // ao, env; buffer_infos[0] = ssbo_1 (cbSceneParam), buffer_infos[1] = ssbo_2 (ao_w).
+                native_ssr_inputs.gloss_view = ps_imgs[0];
+                native_ssr_inputs.depth_view = ps_imgs[1];
+                native_ssr_inputs.normal_view = ps_imgs[2];
+                native_ssr_inputs.spec_view = ps_imgs[3];
+                native_ssr_inputs.ao_view = ps_imgs[4];
+                native_ssr_inputs.env_view = ps_imgs[5];
+                native_ssr_inputs.ssbo1_info = buffer_infos[0];
+                native_ssr_inputs.ssbo2_info = buffer_infos[1];
+                native_ssr_inputs.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+                native_ssr_inputs.d1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
+                native_ssr_inputs.valid = true;
+            }
+        }
+    }
     if (ps_info_sort && ps_info_sort->pgm_hash == 0x0000000032e47788ULL && native_postfx &&
         state.num_color_attachments > 0u && cb_descs[0].first) {
         auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
-        // Only run SSGI and Fire Heat Haze capture on the main scene HDR target, never on
-        // half-resolution planar water reflection passes (`eboot.bin+0x22c5199`): running on
-        // both passes ping-ponged target extents and forced scheduler.Finish() + VkImage
-        // reallocation 2-4x every single frame near water (~6 ms Stage B stall!).
+        // Only run SSGI, Native SSR, and Fire Heat Haze capture on the main scene HDR target,
+        // never on half-resolution planar water reflection passes (`eboot.bin+0x22c5199`):
+        // running on both passes ping-ponged target extents and forced scheduler.Finish() +
+        // VkImage reallocation 2-4x every single frame near water (~6 ms Stage B stall!).
         const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
         const bool is_main_scene_hdr =
             (base_sz.width == 0u || base_sz.height == 0u) ||
@@ -4944,34 +4986,53 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
             }
             const auto& s = BbSettings::Get();
+            vk::ImageView comp_ps_imgs[6]{};
+            u32 comp_img_count = 0u;
+            for (u32 wi = 0u; wi < set_write_index; ++wi) {
+                const auto& w = set_writes[wi];
+                if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo &&
+                    comp_img_count < 6u) {
+                    comp_ps_imgs[comp_img_count++] = w.pImageInfo->imageView;
+                }
+            }
             if (s.ssgi_enabled.load(std::memory_order_relaxed) &&
                 state.color_attachments[0].image_view && ps_info_sort->buffers.size() >= 2u &&
-                buffer_infos.size() >= 2u) {
-                vk::ImageView ps_imgs[6]{};
-                u32 img_count = 0u;
-                for (u32 wi = 0u; wi < set_write_index; ++wi) {
-                    const auto& w = set_writes[wi];
-                    if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo &&
-                        img_count < 6u) {
-                        ps_imgs[img_count++] = w.pImageInfo->imageView;
+                buffer_infos.size() >= 2u && comp_img_count == 6u) {
+                // SwStage::Fragment (0) is bound before SwStage::Vertex (3):
+                // buffer_infos[0] = ps_32e47788 ssbo_1 (fog), buffer_infos[1] = ssbo_2 (invViewProj).
+                constexpr u32 ssbo2_slot = 1u;
+                const u32 d1_dw = static_cast<u32>(push_data.buf_offsets[ssbo2_slot]) >> 2u;
+                native_postfx->ExecuteHalfResSsgi(
+                    cb0_img, state.color_attachments[0].image_view,
+                    comp_ps_imgs[0], comp_ps_imgs[1], comp_ps_imgs[2], comp_ps_imgs[3],
+                    comp_ps_imgs[5], buffer_infos[ssbo2_slot], d1_dw, proxy_img, proxy_w, proxy_h);
+                bound_graphics_pipeline = nullptr;
+                bound_graphics_epoch = 0;
+                bound_bucket_pipeline.fill(nullptr);
+                bound_bucket_epoch.fill(0);
+                last_begin_memo_hit = false;
+                begin_memo.valid = false;
+            }
+            if (native_ssr && native_ssr_inputs.valid && state.color_attachments[0].image_view) {
+                const int ssr_mode = BbSettings::EffectiveSsrMode();
+                if (ssr_mode > 0) {
+                    if (comp_img_count >= 2u && comp_ps_imgs[1]) {
+                        native_ssr_inputs.depth_view = comp_ps_imgs[1];
                     }
-                }
-                if (img_count == 6u) {
-                    // SwStage::Fragment (0) is bound before SwStage::Vertex (3):
-                    // buffer_infos[0] = ps_32e47788 ssbo_1 (fog), buffer_infos[1] = ssbo_2 (invViewProj).
-                    constexpr u32 ssbo2_slot = 1u;
-                    const u32 d1_dw = static_cast<u32>(push_data.buf_offsets[ssbo2_slot]) >> 2u;
-                    native_postfx->ExecuteHalfResSsgi(
-                        cb0_img, state.color_attachments[0].image_view,
-                        ps_imgs[0], ps_imgs[1], ps_imgs[2], ps_imgs[3], ps_imgs[5],
-                        buffer_infos[ssbo2_slot], d1_dw, proxy_img, proxy_w, proxy_h);
+                    const bool spec_ao_on = s.ssao_quality.load(std::memory_order_relaxed);
+                    native_ssr->Execute(cb0_img, state.color_attachments[0].image_view,
+                                        native_ssr_inputs, ssr_mode, spec_ao_on,
+                                        proxy_img, proxy_w, proxy_h);
                     bound_graphics_pipeline = nullptr;
                     bound_graphics_epoch = 0;
                     bound_bucket_pipeline.fill(nullptr);
                     bound_bucket_epoch.fill(0);
+                    last_begin_memo_hit = false;
+                    begin_memo.valid = false;
                 }
+                native_ssr_inputs.valid = false;
             }
-            if (s.native_postfx.load(std::memory_order_relaxed) &&
+            if (BbSettings::NativePostFxActive() &&
                 s.fire_heat_haze.load(std::memory_order_relaxed)) {
                 native_postfx->InvalidateOpaqueHdr();
                 heat_haze_capture_armed = true;
@@ -5067,7 +5128,6 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
         u8 fx_mask = 0;
         if (settings.ssao_quality.load(std::memory_order_relaxed))    fx_mask |= 0x01u;
         if (sq >= 2 && settings.contact_shadows.load(std::memory_order_relaxed)) fx_mask |= 0x02u;
-        if (settings.ssr_quality.load(std::memory_order_relaxed))     fx_mask |= 0x04u;
         if (settings.true_black_hdr.load(std::memory_order_relaxed))  fx_mask |= 0x08u;
         if (sq >= 2 && settings.pcss_shadows.load(std::memory_order_relaxed))    fx_mask |= 0x10u;
         if (settings.ssgi_enabled.load(std::memory_order_relaxed))    fx_mask |= 0x20u;
@@ -5078,7 +5138,7 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
         const u8 mb_obj = static_cast<u8>(
             std::clamp(settings.motion_blur_object.load(std::memory_order_relaxed), 0, 3));
         const u8 mb_native_bit =
-            settings.native_postfx.load(std::memory_order_relaxed) ? 0x10u : 0x00u;
+            BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
         frame_mb_mask = static_cast<u8>((mb_cam & 0x3u) | ((mb_obj & 0x3u) << 2u) | mb_native_bit);
         const float mb_frames = std::clamp(BbFrameRate::CurrentFramesPer30(), 0.05f, 1.5f);
         const float mb_fps_scale = std::clamp(1.0f / mb_frames, 1.0f, 12.0f);

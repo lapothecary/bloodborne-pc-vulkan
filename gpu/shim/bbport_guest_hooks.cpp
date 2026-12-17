@@ -273,15 +273,11 @@ struct HotCode {
     int applied = -1;
 };
 /// Hot-patched code sites kept in sync with BbSettings::effects[] even when BB_GX_MODULES=none.
-/// SSR (effect 6) also pre-allocates its full-size targets (+0x24f8, +0x1078) in InstallHotEffects()
-/// so toggling SSR live never mismatches target dimensions, while 0x22c4fd3 (+0x2974 vs +0x2977)
-/// and 0x22c3d7d (+0x296f = 1 vs 0) ensure newly constructed SceneTargets start with SSR matching
-/// the setting even without C++20 06_DeferredLightingAndAO.
-std::array<HotCode, 5> hot_code = {{
+/// Screen-Space Reflections (effect 6) is now a 100% native Vulkan 1.3 Compute Hi-Z pass
+/// (`Vulkan::NativeSsr`) with zero PS4 binary patches in eboot.bin.
+std::array<HotCode, 3> hot_code = {{
     {0, 0x229faa8, {0xc7, 0x83, 0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90}, 12},
     {1, 0x21d7bbc, {0xe9, 0xdf, 0x00, 0x00, 0x00, 0x90}, 6},
-    {6, 0x22c4fd3, {0x74}, 1, /*patch_when_on=*/true},  // sub_22c39f0: write +0x2974 (SSR on) vs +0x2977
-    {6, 0x22c3d7d, {0x00}, 1, /*patch_when_on=*/false}, // sub_22c39f0: +0x296f = 0 when SSR off (retail 1)
     {7, 0x21d72f0, {0x31, 0xf6, 0x0f, 0x1f, 0x40, 0x00}, 6}, // "Disable Bloom"
 }};
 struct HotFlag {
@@ -473,55 +469,6 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
                 __atomic_store_n(const_cast<u8*>(byte), u8(want), __ATOMIC_RELAXED);
             }
         }
-        // Live Screen-Space Reflections (SSR, effect 6):
-        // The SSR target (+0x24f8) and full-size depth/normal target (+0x1078) are allocated
-        // at construction time by the startup patches in InstallHotEffects(). Per-frame SSR
-        // execution is gated on +0x296f and +0x2974 (vs non-SSR fallback +0x2977) on main
-        // scene contexts where (+0x48 & 0x10000) != 0 and *(u64*)(object + 0x24f8) != 0.
-        if (!is_fresh) {
-            const u32 ctx_flags = *reinterpret_cast<const u32*>(object + 0x48);
-            const u64 ssr_target = *reinterpret_cast<const u64*>(object + 0x24f8);
-            if ((ctx_flags & 0x10000u) != 0 && ssr_target != 0 &&
-                runtime_memory_is_mapped(ssr_target, 8)) {
-                const u8 want_ssr = settings.effects[6].load(std::memory_order_relaxed) ? 1 : 0;
-                const u8 want_fallback = u8(want_ssr ^ 1);
-                auto* b_296f = reinterpret_cast<volatile u8*>(object + 0x296f);
-                auto* b_2974 = reinterpret_cast<volatile u8*>(object + 0x2974);
-                auto* b_2977 = reinterpret_cast<volatile u8*>(object + 0x2977);
-                if (force || *b_296f != want_ssr) {
-                    __atomic_store_n(const_cast<u8*>(b_296f), want_ssr, __ATOMIC_RELAXED);
-                }
-                if (force || *b_2974 != want_ssr) {
-                    __atomic_store_n(const_cast<u8*>(b_2974), want_ssr, __ATOMIC_RELAXED);
-                }
-                if (force || *b_2977 != want_fallback) {
-                    __atomic_store_n(const_cast<u8*>(b_2977), want_fallback, __ATOMIC_RELAXED);
-                }
-            }
-        }
-    }
-    // Live High-Precision Ultra SSR step scale (0.5f = 1.5 px/step vs 2.0f = 3.0 px/step):
-    {
-        const bool want_ultra_ssr = settings.ssr_quality.load(std::memory_order_relaxed);
-        const float target_step_scale = want_ultra_ssr ? 0.5f : 2.0f;
-        static float applied_step_scale = -1.0f;
-        if (force || applied_step_scale != target_step_scale) {
-            applied_step_scale = target_step_scale;
-            WriteHotCode(ImageBase + 0x0063318,
-                         reinterpret_cast<const u8*>(&target_step_scale), sizeof(float), true);
-        }
-        if (hot_effects_installed.load(std::memory_order_acquire)) {
-            const u64 dd8 = *reinterpret_cast<const u64*>(ImageBase + 0x5540dd8);
-            if (dd8 && runtime_memory_is_mapped(dd8 + 0x6080, 8)) {
-                const u64 ssr_obj = *reinterpret_cast<const u64*>(dd8 + 0x6080);
-                if (ssr_obj && runtime_memory_is_mapped(ssr_obj + 0x2c, 4)) {
-                    auto* step_ptr = reinterpret_cast<volatile float*>(ssr_obj + 0x2c);
-                    if (*step_ptr != target_step_scale) {
-                        *const_cast<float*>(step_ptr) = target_step_scale;
-                    }
-                }
-            }
-        }
     }
     static const bool verbose_hooks = [] {
         const char* e = std::getenv("BB_VERBOSE_STATS");
@@ -651,24 +598,6 @@ bool InstallHotEffects() {
                 WriteJumpOverTrap(dtor_addr, 0xe9, dtor_rel);
             }
         }
-    }
-    // Pre-allocate full-size SSR targets (+0x24f8, +0x1078) and raymarcher constants at
-    // renderer construction time so SSR (effect 6) can be toggled live via +0x296f/+0x2974/+0x2977.
-    {
-        static constexpr std::array<u8, 2> ssr_alloc_nop = {0x90, 0x90};
-        static constexpr std::array<u8, 4> ssr_fullres_nop = {0x0f, 0x1f, 0x40, 0x00};
-        static constexpr std::array<u8, 4> ssr_const_min = {0x00, 0x00, 0xc8, 0xc2}; // -100.0f
-        static constexpr std::array<u8, 4> ssr_const_step = {0x00, 0x00, 0x80, 0x3f}; // 1.0f
-        static constexpr std::array<u8, 1> ssr_movaps_xmm0 = {0xd8};
-        static constexpr std::array<u8, 4> ssr_step_scale_val = {0x00, 0x00, 0x00, 0x40}; // 2.0f
-        static constexpr std::array<u8, 4> ssr_step_scale_rel = {0x33, 0x99, 0x1b, 0xff}; // -> 0x0063318
-        WriteHotCode(ImageBase + 0x22c3d2f, ssr_alloc_nop.data(), ssr_alloc_nop.size(), false);
-        WriteHotCode(ImageBase + 0x22c428d, ssr_fullres_nop.data(), ssr_fullres_nop.size(), false);
-        WriteHotCode(ImageBase + 0x4929c8c, ssr_const_min.data(), ssr_const_min.size(), true);
-        WriteHotCode(ImageBase + 0x4929c90, ssr_const_step.data(), ssr_const_step.size(), true);
-        WriteHotCode(ImageBase + 0x22b8d83, ssr_movaps_xmm0.data(), ssr_movaps_xmm0.size(), false);
-        WriteHotCode(ImageBase + 0x0063318, ssr_step_scale_val.data(), ssr_step_scale_val.size(), true);
-        WriteHotCode(ImageBase + 0x0ea99e1, ssr_step_scale_rel.data(), ssr_step_scale_rel.size(), false);
     }
     // Prevent sub_1d41d60's per-frame scene tick (0x1d41da6: mov [ImageBase+0x5587d20], eax) from
     // overwriting our live Model Detail (LOD) bias back to 0 every frame.

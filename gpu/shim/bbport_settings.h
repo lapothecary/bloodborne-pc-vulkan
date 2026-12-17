@@ -96,7 +96,7 @@ inline constexpr Effect Effects[] = {
     {"effect_ssao", "Ambient occlusion (SSAO)", "Затенение SSAO", true},
     {"effect_game_aa", "Game's own anti-aliasing", "Собственное сглаживание игры", true},
     {"effect_dynamic_shadows", "Shadows from dynamic lights", "Тени от динамических источников", true},
-    {"effect_ssr", "Screen-space reflections (not in original game)", "Отражения SSR (не было в игре)", true},
+    {"effect_ssr", "SSR reflections (Vulkan 1.3)", "Отражения SSR (Vulkan 1.3)", true},
     {"effect_bloom", "Bloom", "Свечение (Bloom)", true},
     {"skip_intro", "Skip startup intros", "Пропуск заставок при запуске", true},
     {"debug_camera", "Free camera (Cross + L3)", "Свободная камера (Cross + L3)", false},
@@ -421,12 +421,15 @@ struct Values {
     /// AI / SDF UI & Icon Super-Resolution (2x/4x + disk cache) for 1-mip 2D UI textures.
     /// GPU Super-Resolution (xBRZ + SDF 2x-4x) for HUD, icons, runes, and logos (0 ms runtime cost).
     std::atomic<bool> ui_upscale{true};
+    /// High-FPS smooth Scaleform GFx UI animation interpolation & FPS-invariant HUD HP/Stamina bars
+    /// (default On; toggled via Insert overlay or BB_UI_INTERP=0).
+    std::atomic<bool> ui_interp{true};
     /// Enhanced Multi-Scale GTAO / Low-Noise SSAO in ps_cbbca5dc.frag.
     std::atomic<bool> ssao_quality{true};
     /// Screen-Space Contact Micro-Shadows + 12-Tap Vogel Disk Soft PCF in ps_f55643de.frag.
     std::atomic<bool> contact_shadows{true};
-    /// High-Precision Ultra SSR (2x raymarch step density + dynamic 6-face env cubemap fallback).
-    std::atomic<bool> ssr_quality{true};
+    /// Native Vulkan 1.3 Compute Hi-Z SSR quality: false = Standard (half-res, default), true = Ultra (full-res).
+    std::atomic<bool> ssr_quality{false};
     /// True Black / OLED Contrast De-Haze & Vibrance in Yebis2 3D LUT pass (ps_ed4c7668_lut3d.frag).
     std::atomic<bool> true_black_hdr{true};
     /// Native 10-bit HDR10 (Rec.2020 ST.2084 PQ) Vulkan swapchain output with highlight expansion.
@@ -452,6 +455,9 @@ struct Values {
     std::atomic<bool> ssgi_enabled{false};
     /// Native Vulkan 1.3 Post-Process pipeline (default base renderer; legacy Yebis2 kept as hidden A/B debug).
     std::atomic<bool> native_postfx{true};
+    /// Runtime availability of the NativePostFX dispatch hook (0x21d5f80 in 04_SceneRenderer);
+    /// cleared by BbGoldenEngine::PatchImage() when 04_SceneRenderer / DirectVk V5 is skipped.
+    std::atomic<bool> native_postfx_pipeline_available{true};
     /// Convective heat-haze air refraction rising above blazing fires & torches (Native PostFX).
     std::atomic<bool> fire_heat_haze{true};
     std::atomic<float> fire_heat_haze_strength{1.00f};
@@ -559,6 +565,27 @@ void ConfigureVramDefaults(std::uint64_t vram_bytes);
 /// Startup-patched scene dimensions cannot change until run.sh prepares a new image.
 bool FixedRenderSession();
 int EffectiveUpscaler();
+/// True only when Native Vulkan PostFX is both enabled in settings and active at runtime
+/// (DirectVk V5 NativePostFX sub-feature enabled and 04_SceneRenderer dispatch hook installed).
+/// Returns false under legacy PM4 bisection (`BB_DIRECT_VULKAN=0` or skipped 04_SceneRenderer).
+bool NativePostFxActive() noexcept;
+void SetNativePostFxPipelineAvailable(bool available) noexcept;
+/// Native Vulkan 1.3 Compute Hi-Z SSR mode: 0 = Off, 1 = Standard (half-res), 2 = Ultra (full-res).
+inline int EffectiveSsrMode() noexcept {
+    const auto& s = Get();
+    if (!s.effects[6].load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    return s.ssr_quality.load(std::memory_order_relaxed) ? 2 : 1;
+}
+inline void SetSsrMode(int mode) noexcept {
+    auto& s = Get();
+    const int clamped = (mode <= 0) ? 0 : (mode >= 2 ? 2 : 1);
+    s.effects[6].store(clamped > 0, std::memory_order_relaxed);
+    if (clamped > 0) {
+        s.ssr_quality.store(clamped >= 2, std::memory_order_relaxed);
+    }
+}
 /// Whether Bloodborne's guest AA (Yebis2 AA / Pass 0x34/9 sub_e58c50) should execute.
 /// Disabled whenever a temporal upscaler (DLSS/DLAA/FSR/TAA) is active or when NativePostFX
 /// replaces guest FXAA with single-pass native Vulkan FXAA 3.11.

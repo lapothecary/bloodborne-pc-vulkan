@@ -35,6 +35,7 @@ __attribute__((visibility("hidden"))) extern uint8_t   g_gx_offline_tls_area[0x4
 GX_HOST_IMPORT void __gx_sysv_wait_u32(const void* addr, uint32_t expected) noexcept;
 GX_HOST_IMPORT void __gx_sysv_notify_one_u32(void* addr) noexcept;
 GX_HOST_IMPORT void __gx_sysv_yield() noexcept;
+GX_HOST_IMPORT uint64_t __gx_sysv_monotonic_ns() noexcept;
 GX_HOST_IMPORT void __gx_sysv_gx_wait_diag(uint32_t phase, uint32_t info, uint64_t wall_cyc) noexcept;
 #if !defined(GX_HOST_PROVIDES_CYG_PROFILE)
 __attribute__((weak, no_instrument_function)) void __cyg_profile_func_enter(void*, void*) noexcept {}

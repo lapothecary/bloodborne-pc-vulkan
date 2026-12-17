@@ -47,7 +47,6 @@ EFFECTS={
     'effect_ssao':('Disable SSAO',None),
     'effect_game_aa':('Disable AA',None),
     'effect_dynamic_shadows':('Disable Dynamic Light Shadows (perf increase)',None),
-    'effect_ssr':(None,'Enable Screen Space Reflections (READ NOTE)'),
     'effect_bloom':('Disable Bloom',None),
     'skip_intro':(None,'Skip Intro'),
     'debug_camera':(None,'Restore Debug Camera'),
@@ -189,9 +188,9 @@ def validate_patch_requirements(names, game):
 # they get no startup patch, the engine writes the same bytes from the settings (and again on
 # every change in the menu). BB_HOT_EFFECTS=0: the patches at start, as before.
 HOT_EFFECTS={'effect_chromatic_aberration','effect_dof','effect_motion_blur','effect_ssao',
-             'effect_game_aa','effect_dynamic_shadows','effect_ssr','effect_bloom'}
-# SSR target allocation (+0x24f8, +0x1078) and raymarcher constants are pre-applied by
-# InstallHotEffects() before renderer construction, and +0x296f/+0x2974/+0x2977 toggle SSR live.
+             'effect_game_aa','effect_dynamic_shadows','effect_bloom'}
+# Screen-Space Reflections (`effect_ssr`) is implemented natively in Vulkan 1.3 (`Vulkan::NativeSsr`)
+# with zero PS4 binary patches in eboot.bin.
 
 
 def anti_aliasing(settings):

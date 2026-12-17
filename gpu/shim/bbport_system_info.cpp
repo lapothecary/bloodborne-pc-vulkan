@@ -404,7 +404,7 @@ std::string BuildActiveSettingsLine() {
     const int tq = std::clamp(s.texture_quality.load(std::memory_order_relaxed), 0, 3);
     const int sq = std::clamp(s.shadow_quality.load(std::memory_order_relaxed), 0, 4);
     const int af = s.anisotropic.load(std::memory_order_relaxed);
-    const bool nat_pfx = s.native_postfx.load(std::memory_order_relaxed);
+    const bool nat_pfx = BbSettings::NativePostFxActive();
     const int dof_on = s.effects[1].load(std::memory_order_relaxed) ? 1 : 0;
     const int mb_cam = s.effects[2].load(std::memory_order_relaxed)
                            ? s.motion_blur_camera.load(std::memory_order_relaxed)
@@ -416,7 +416,8 @@ std::string BuildActiveSettingsLine() {
     const int haze_on = s.fire_heat_haze.load(std::memory_order_relaxed) ? 1 : 0;
     const int ca_on = s.effects[0].load(std::memory_order_relaxed) ? 1 : 0;
     const int ssao_on = s.effects[3].load(std::memory_order_relaxed) ? 1 : 0;
-    const int ssr_on = s.effects[6].load(std::memory_order_relaxed) ? 1 : 0;
+    const int ssr_mode = BbSettings::EffectiveSsrMode();
+    const char* ssr_str = (ssr_mode >= 2) ? "Ultra" : (ssr_mode == 1 ? "Standard" : "Off");
     const int ssgi_on = s.ssgi_enabled.load(std::memory_order_relaxed) ? 1 : 0;
     const int pcss_on = s.pcss_shadows.load(std::memory_order_relaxed) ? 1 : 0;
     const int hdr_on = s.hdr_output.load(std::memory_order_relaxed) ? 1 : 0;
@@ -430,10 +431,10 @@ std::string BuildActiveSettingsLine() {
         buf, sizeof(buf),
         "Active Settings: %dx%d -> %dx%d (%s, %s, %s, LL %s) | Up: %s (%s, P=%d, Jit=%d, FG=%s) | "
         "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d Haze=%d CA=%d) | "
-        "SSAO=%d SSR=%d SSGI=%d PCSS=%d HDR=%d TQ=%d SQ=%d AF=%dx Cloth=%s",
+        "SSAO=%d SSR=%s SSGI=%d PCSS=%d HDR=%d TQ=%d SQ=%d AF=%dx Cloth=%s",
         rw, rh, out.width, out.height, win_str, vsync_str, cap_str, ll_str, up_label.c_str(), preset_str,
         dlss_p, jitter_on, fg_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_on,
-        haze_on, ca_on, ssao_on, ssr_on, ssgi_on, pcss_on, hdr_on, tq, sq, af, cloth_str);
+        haze_on, ca_on, ssao_on, ssr_str, ssgi_on, pcss_on, hdr_on, tq, sq, af, cloth_str);
     return std::string(buf);
 }
 

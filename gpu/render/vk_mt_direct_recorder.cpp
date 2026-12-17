@@ -3285,7 +3285,6 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         u8 m = 0;
         if (settings.ssao_quality.load(std::memory_order_relaxed))    m |= 0x01u;
         if (sq >= 2 && settings.contact_shadows.load(std::memory_order_relaxed)) m |= 0x02u;
-        if (settings.ssr_quality.load(std::memory_order_relaxed))     m |= 0x04u;
         if (settings.true_black_hdr.load(std::memory_order_relaxed))  m |= 0x08u;
         if (sq >= 2 && settings.pcss_shadows.load(std::memory_order_relaxed))    m |= 0x10u;
         if (settings.ssgi_enabled.load(std::memory_order_relaxed))    m |= 0x20u;
@@ -3299,7 +3298,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         const u8 obj = static_cast<u8>(
             std::clamp(settings.motion_blur_object.load(std::memory_order_relaxed), 0, 3));
         const u8 native_bit =
-            settings.native_postfx.load(std::memory_order_relaxed) ? 0x10u : 0x00u;
+            BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
         return static_cast<u8>((cam & 0x3u) | ((obj & 0x3u) << 2u) | native_bit);
     }();
     const u8 mb_fps_q4 = []() noexcept -> u8 {

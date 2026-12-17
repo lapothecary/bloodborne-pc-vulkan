@@ -498,7 +498,7 @@ int ActiveDisplayMaxScroll() {
     return std::max(0, ActiveDisplayItemCount() - ActiveDisplaySlotCount());
 }
 constexpr int EffectsSlotCount = 11; ///< 11 visible rows per screen in Effects
-constexpr int TotalEffectsItems = 14;
+constexpr int TotalEffectsItems = 13;
 constexpr int MaxEffectsScroll = TotalEffectsItems - EffectsSlotCount;
 constexpr int MaxChoicesPerSlot = 24;
 constexpr int DefaultResetSentinel = -999;
@@ -3997,8 +3997,8 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Real-time shadows cast by lanterns, torches, bonfires, and gunfire",
      "Тени в реальном времени от фонарей, факелов, костров и выстрелов", true},
     {"SSR Reflections", "Отражения SSR",
-     "Hidden PS4 screen-space raymarched reflections on puddles, blood, and wet stone",
-     "Скрытая на PS4 трассировка экранных отражений в лужах, крови и мокром камне", true},
+     "Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor (Off / Standard / Ultra)",
+     "Нативные Vulkan 1.3 Hi-Z отражения в лужах, крови, мокром камне и броне (Выкл / Стандарт / Ультра)", true},
     {"Bloom", "Свечение (Bloom)",
      "Soft glow halo around lanterns, fire, moonlight, and arcane effects",
      "Мягкий ореол свечения вокруг фонарей, огня, луны и магии", true},
@@ -4008,9 +4008,6 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
     {"Contact Micro-Shadows", "Контактные микро-тени",
      "Vulkan 1.3 Remaster: 12-tap Golden-Angle Vogel soft PCF + 8-step screen-space contact shadows",
      "Ремастер Vulkan 1.3: мягкие тени (12-Tap Vogel PCF) и трассировка контактных микро-теней", true},
-    {"High-Precision Ultra SSR", "Высокоточный Ultra SSR",
-     "Vulkan 1.3 Remaster: 2x SSR ray step density (1.5 px/step) + 30 Hz dynamic environment cubemap",
-     "Ремастер Vulkan 1.3: 2x плотность лучей SSR (1.5 пикс/шаг) и обновление карты окружения 30 Гц", true},
     {"PCSS Soft Shadows", "Мягкие тени PCSS",
      "Vulkan 1.3 Remaster: physical contact-hardening soft shadows for 4K sun/moon CSM and torch/lantern VSM",
      "Ремастер Vulkan 1.3: физически мягкие тени PCSS (чёткие у основания, мягкие вдали) для луны, факелов и костров", true},
@@ -4029,7 +4026,7 @@ constexpr int EffectsItemToEffectIdx(int item_idx) {
     // 2 = Camera Motion Blur, 3 = Object Motion Blur (4-level Off/Low/Default/High)
     case 4: return 3; // effect_ssao
     case 5: return 5; // effect_dynamic_shadows (4 is effect_game_aa)
-    case 6: return 6; // effect_ssr
+    // 6 = SSR Reflections (3-level Off/Standard/Ultra via Native Vulkan 1.3 Compute Hi-Z SSR)
     case 7: return 7; // effect_bloom
     default: return -1;
     }
@@ -4042,12 +4039,12 @@ bool GetEffectsItemActive(int item_idx) {
     switch (item_idx) {
     case 2: return s.motion_blur_camera.load() > 0;
     case 3: return s.motion_blur_object.load() > 0;
+    case 6: return BbSettings::EffectiveSsrMode() > 0;
     case 8: return s.ssao_quality.load();
     case 9: return s.contact_shadows.load();
-    case 10: return s.ssr_quality.load();
-    case 11: return s.pcss_shadows.load();
-    case 12: return s.ssgi_enabled.load();
-    case 13: return s.fire_heat_haze.load();
+    case 10: return s.pcss_shadows.load();
+    case 11: return s.ssgi_enabled.load();
+    case 12: return s.fire_heat_haze.load();
     default: return false;
     }
 }
@@ -4059,6 +4056,13 @@ void SyncMotionBlurLegacyFlag() {
     values[FirstEffect + 2] = any_on ? 1 : 0;
     applied[FirstEffect + 2] = any_on ? 1 : 0;
     bytes[FirstEffect + 2] = u8(any_on ? 1 : 0);
+}
+
+void SyncSsrLegacyFlag() {
+    const bool on = BbSettings::EffectiveSsrMode() > 0;
+    values[FirstEffect + 6] = on ? 1 : 0;
+    applied[FirstEffect + 6] = on ? 1 : 0;
+    bytes[FirstEffect + 6] = u8(on ? 1 : 0);
 }
 
 void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
@@ -4079,12 +4083,15 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
             s.motion_blur_object = active ? 2 : 0; // Default when Reset to Defaults runs
             SyncMotionBlurLegacyFlag();
             break;
+        case 6:
+            BbSettings::SetSsrMode(active ? 1 : 0); // Standard when Reset to Defaults runs
+            SyncSsrLegacyFlag();
+            break;
         case 8: s.ssao_quality = active; break;
         case 9: s.contact_shadows = active; break;
-        case 10: s.ssr_quality = active; break;
-        case 11: s.pcss_shadows = active; break;
-        case 12: s.ssgi_enabled = active; break;
-        case 13: s.fire_heat_haze = active; break;
+        case 10: s.pcss_shadows = active; break;
+        case 11: s.ssgi_enabled = active; break;
+        case 12: s.fire_heat_haze = active; break;
         default: break;
         }
     }
@@ -4117,6 +4124,16 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_selected_idx = GetMotionBlurItemChoiceIdx(item_idx);
         return;
     }
+    if (item_idx == 6) {
+        SetDynamic(base_id + 0, "Off", "Выкл");
+        SetDynamic(base_id + 1, "Standard", "Стандарт");
+        SetDynamic(base_id + 2, "Ultra", "Ультра");
+        out_choices.push_back(base_id + 0);
+        out_choices.push_back(base_id + 1);
+        out_choices.push_back(base_id + 2);
+        out_selected_idx = BbSettings::EffectiveSsrMode();
+        return;
+    }
     SetDynamic(base_id + 0, "Off", "Выкл");
     SetDynamic(base_id + 1, "On", "Вкл");
     out_choices.push_back(base_id + 0);
@@ -4133,6 +4150,13 @@ void RefreshEffectsSlotTexts(int slot) {
         const int idx = GetMotionBlurItemChoiceIdx(item_idx);
         static constexpr const char* kEn[4] = {"Off", "Low", "Default", "High"};
         static constexpr const char* kRu[4] = {"Выкл", "Низкий", "Стандарт", "Высокий"};
+        SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
+        return;
+    }
+    if (item_idx == 6) {
+        const int idx = std::clamp(BbSettings::EffectiveSsrMode(), 0, 2);
+        static constexpr const char* kEn[3] = {"Off", "Standard", "Ultra"};
+        static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Ультра"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4217,6 +4241,18 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateEffectsSlotRowDisplay(row, slot);
         return;
     }
+    if (item_idx == 6) {
+        const int clamped = std::clamp(choice_idx, 0, 2);
+        if (clamped != BbSettings::EffectiveSsrMode()) {
+            BbSettings::SetSsrMode(clamped);
+            SyncSsrLegacyFlag();
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     const bool new_active = (choice_idx != 0);
     if (new_active != GetEffectsItemActive(item_idx)) {
         SetEffectsItemActive(item_idx, new_active);
@@ -4231,6 +4267,13 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
     if (item_idx == 2 || item_idx == 3) {
         const int cur = GetMotionBlurItemChoiceIdx(item_idx);
         const int next = (cur + (delta > 0 ? 1 : 3)) % 4;
+        PlayMenuStepSound();
+        ApplyEffectsSlotChoiceIndex(row, slot, next);
+        return;
+    }
+    if (item_idx == 6) {
+        const int cur = BbSettings::EffectiveSsrMode();
+        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;

@@ -13,6 +13,7 @@
 #include "vulkan/instance.h"
 #include "render/scheduler.h"
 #include "vulkan/shader_module.h"
+#include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
 namespace Vulkan {
 
@@ -46,8 +47,25 @@ s64 NowNs() {
 
 bool IndirectGuard::DrawEnabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("BB_INDIRECT_GUARD");
-        return v && v[0] == '1';
+        if (const char* v = std::getenv("BB_INDIRECT_GUARD"); v && v[0] != '\0') {
+            if (std::strcmp(v, "off") == 0 || std::strcmp(v, "none") == 0) {
+                return false;
+            }
+            if (v[0] == '1') {
+                return true;
+            }
+        }
+        // Auto-enable DrawIndirect validation when N1 NativeBuffers are disabled: legacy PM4
+        // BufferCache indirect buffers are not zero-initialized in VRAM and can carry garbage
+        // vertex/instance counts that hang the GPU on first 3D scene load (even when play.sh
+        // exports BB_INDIRECT_GUARD=0 for the default N1 path).
+        const bool legacy_pm4_buffers =
+            !gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);
+        if (legacy_pm4_buffers) {
+            std::printf("IndirectGuard: auto-enabled for DrawIndirect (N1_NativeBuffers=OFF; "
+                        "BB_INDIRECT_GUARD=off to force disable)\n");
+        }
+        return legacy_pm4_buffers;
     }();
     return enabled;
 }

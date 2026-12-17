@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -189,6 +190,50 @@ struct LowFpsSimSplit {
                                                      std::uint64_t prev_active_work_ns) noexcept {
     constexpr std::uint64_t kMaxSimWorkNs = 25'000'000ull;
     return subticks_per_render > 1u && subtick_idx != 0u && prev_active_work_ns <= kMaxSimWorkNs;
+}
+
+/// Returns true when SprjRemoMan has at least one active, visible, or pre-rolling Remo cutscene
+/// instance (`ins_count > 0` and `(remo_flags & 0x07) != 0`, matching `SprjRemoMan::StepUpdate`
+/// at `eboot.bin 0x1cfa670`).
+[[nodiscard]] constexpr bool IsRemoCutscenePlaying(std::uint64_t ins_count,
+                                                   std::uint8_t remo_flags) noexcept {
+    return ins_count > 0u && (remo_flags & 0x07u) != 0u;
+}
+
+/// Pure menu-pointer decision helper suppressing the OS cursor during pre-rendered AvPlayer
+/// movies (`sprj_opening.mp4`, `sprj_advertise.mp4`, `sprj_staffroll*.mp4`) and real-time
+/// `SprjRemo` cutscenes:
+/// - While an AvPlayer movie is active (`video_active`), no Scaleform menu is interactive over it.
+/// - While a real-time `Remo` cutscene is active (`remo_playing`), suppress title-state
+///   (`MenuFlow+0xb11 == 0`) and stale list-focus tails, while still allowing an active Scaleform
+///   menu/dialog (`menu_open`, e.g. Character Creation / blood contract mid-intro) to show the
+///   mouse pointer normally.
+[[nodiscard]] constexpr bool ShouldWantMenuPointer(bool title_state, bool menu_open,
+                                                   bool list_focus_recent, bool video_active,
+                                                   bool remo_playing) noexcept {
+    if (video_active) {
+        return false;
+    }
+    if (menu_open) {
+        return true;
+    }
+    if (remo_playing) {
+        return false;
+    }
+    return title_state || list_focus_recent;
+}
+
+inline std::atomic<bool>& ActiveRemoCutsceneFlag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+
+inline void SetRemoCutsceneActive(bool active) noexcept {
+    ActiveRemoCutsceneFlag().store(active, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline bool IsRemoCutsceneActive() noexcept {
+    return ActiveRemoCutsceneFlag().load(std::memory_order_relaxed);
 }
 
 namespace Off {

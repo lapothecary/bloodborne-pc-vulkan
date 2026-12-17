@@ -298,6 +298,23 @@ int main() {
     BbSettings::Load();
     assert(s.background_fps_limit.load() == 0);
 
+    // Native Vulkan 1.3 Compute Hi-Z SSR unified 3-level mode (Off / Standard / Ultra) round-trip.
+    assert(BbSettings::EffectiveSsrMode() == 1); // Default = Standard (half-res Hi-Z)
+    BbSettings::SetSsrMode(2);
+    assert(BbSettings::EffectiveSsrMode() == 2);
+    BbSettings::Save();
+    BbSettings::SetSsrMode(1);
+    BbSettings::Load();
+    assert(BbSettings::EffectiveSsrMode() == 2);
+    BbSettings::SetSsrMode(0);
+    assert(BbSettings::EffectiveSsrMode() == 0);
+    BbSettings::Save();
+    BbSettings::SetSsrMode(2);
+    BbSettings::Load();
+    assert(BbSettings::EffectiveSsrMode() == 0);
+    BbSettings::SetSsrMode(1);
+    BbSettings::Save();
+
     // God Menu visual theme (Native Grimoire default / Classic ImGui) round-trip.
     assert(s.god_menu_theme.load() == BbSettings::GodMenuThemeNative);
     s.god_menu_theme = BbSettings::GodMenuThemeClassic;
@@ -995,6 +1012,27 @@ int main() {
         assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), -1) == 0u);
         assert(BbGameEngine::EventFlagManLookupFlag(fake_mgr.data(), 12908000) == 0u);
         assert(BbGameEngine::EventFlagManLookupFlag(nullptr, 12907810) == 0u);
+    }
+
+    // NativePostFX runtime gate: when the 04_SceneRenderer dispatch hook is unavailable
+    // (e.g. BB_DIRECT_VULKAN=0 or BB_GX_SKIP_MODS=04 legacy PM4 fallback), NativePostFxActive()
+    // returns false and GuestGameAaWanted() re-enables guest Yebis2 FXAA cleanly.
+    {
+        s.effects[4] = true;
+        s.upscaler = BbSettings::UpscalerOff;
+        s.aa_mode = BbSettings::AaFxaa;
+        s.native_postfx = true;
+        BbSettings::SetNativePostFxPipelineAvailable(true);
+        assert(BbSettings::NativePostFxActive());
+        assert(!BbSettings::GuestGameAaWanted());
+
+        BbSettings::SetNativePostFxPipelineAvailable(false);
+        assert(!BbSettings::NativePostFxActive());
+        assert(BbSettings::GuestGameAaWanted());
+
+        BbSettings::SetNativePostFxPipelineAvailable(true);
+        assert(BbSettings::NativePostFxActive());
+        assert(!BbSettings::GuestGameAaWanted());
     }
 
     // Background INI watcher lifecycle: starts cleanly, stays quiet on unchanged file, stops cleanly.

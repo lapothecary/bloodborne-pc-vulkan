@@ -31,6 +31,7 @@
 
 #include "game_engine/game_engine_movemap.h"
 #include "game_engine/game_engine_runtime.h"
+#include "bbport_ui_interp.h"
 
 namespace BbGameEngine {
 
@@ -665,6 +666,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_MovieDtor(void* movie_disp) noexcept {
     }
 
     if (void* mv = *reinterpret_cast<void**>(self + 0x18)) {
+        BbUiInterp::OnMovieDestroyed(mv);
         auto fn_rel = ResolveFn<void (PS4_SYSV_ABI*)(void*)>(0x0001cfb0ULL);
         auto fn_a   = ResolveFn<void (PS4_SYSV_ABI*)(void*)>(0x0005a4b0ULL);
         fn_a(mv);

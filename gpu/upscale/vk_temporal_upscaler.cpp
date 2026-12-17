@@ -2561,7 +2561,7 @@ bool TemporalUpscaler::FxaaWanted() const {
     const auto& s = BbSettings::Get();
     const int aa = s.aa_mode.load(std::memory_order_relaxed);
     return aa == BbSettings::AaFxaa && !Active() &&
-           s.native_postfx.load(std::memory_order_relaxed) && camera_motion.Ready();
+           BbSettings::NativePostFxActive() && camera_motion.Ready();
 }
 
 bool TemporalUpscaler::PostLdrAaWanted() const {
@@ -2583,7 +2583,7 @@ bool TemporalUpscaler::SharpenLdrWanted() const noexcept {
     }
     // Under True Native HDR10 (hdr == 3) without a temporal upscaler, Presenter::EncodePass
     // sharpens the pre-HUD HDR scene from pre_hud_sdr_tex so HUD masking stays bit-exact.
-    if (s.native_postfx.load(std::memory_order_relaxed) &&
+    if (BbSettings::NativePostFxActive() &&
         s.hdr_swapchain_active.load(std::memory_order_relaxed) &&
         s.hdr_native.load(std::memory_order_relaxed)) {
         return false;

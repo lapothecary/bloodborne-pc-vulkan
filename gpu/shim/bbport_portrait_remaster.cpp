@@ -27,6 +27,7 @@
 #include <zlib.h>
 
 extern "C" int runtime_memory_is_mapped(std::uint64_t addr, std::uint64_t size);
+extern "C" int runtime_pad_prompt_device(void);
 
 namespace BbPortraitRemaster {
 namespace {
@@ -57,6 +58,8 @@ std::atomic<u32> g_zero_dt_step_cursor{0};
 std::atomic<s64> g_chrmake_active_ms{0};
 std::atomic<s64> g_chrmake_rot_dx_fp{0};     // 1/10000 stage-px fixed-point accumulator
 std::atomic<s64> g_chrmake_rot_dy_fp{0};
+std::atomic<s64> g_chrmake_pan_dx_fp{0};     // 1/10000 stage-px MMB orbit-pivot pan accumulator
+std::atomic<s64> g_chrmake_pan_dy_fp{0};
 std::atomic<s64> g_chrmake_zoom_notch_fp{0}; // 1/10000 notch fixed-point accumulator
 std::atomic<bool> g_chrmake_reset_req{false}; // Middle-click -> native ResetCamera (0x1db1730)
 std::atomic<bool> g_has_registered_gpu_targets{false};
@@ -1242,31 +1245,38 @@ void PS4_SYSV_ABI OnChrMakeStepCamera(u64 image_base,
         static_cast<float>(g_chrmake_rot_dx_fp.exchange(0, std::memory_order_acq_rel)) * 1e-4f;
     const float dy_stage =
         static_cast<float>(g_chrmake_rot_dy_fp.exchange(0, std::memory_order_acq_rel)) * 1e-4f;
+    const float pan_dx_stage =
+        static_cast<float>(g_chrmake_pan_dx_fp.exchange(0, std::memory_order_acq_rel)) * 1e-4f;
+    const float pan_dy_stage =
+        static_cast<float>(g_chrmake_pan_dy_fp.exchange(0, std::memory_order_acq_rel)) * 1e-4f;
     const float wheel_notches =
         static_cast<float>(g_chrmake_zoom_notch_fp.exchange(0, std::memory_order_acq_rel)) * 1e-4f;
 
     const bool do_rot = !do_reset && (std::fabs(dx_stage) > 1e-4f || std::fabs(dy_stage) > 1e-4f);
+    const bool do_pan =
+        !do_reset && (std::fabs(pan_dx_stage) > 1e-4f || std::fabs(pan_dy_stage) > 1e-4f);
     const bool do_zoom = !do_reset && (std::fabs(wheel_notches) > 1e-4f);
-    if (!do_reset && !do_rot && !do_zoom) {
+    if (!do_reset && !do_rot && !do_pan && !do_zoom) {
         return;
     }
 
+    // Respect the user's Mouse Sensitivity setting (`mouse_sensitivity`, default 1.0).
     // CSMenuAsmModelRend::Rotate multiplies both inputs by 1.5f internally (0x4928dfc):
-    //   0.0055 * 1.5 = 0.00825 rad/stage-px -> ~380 px drag = 180 deg, ~760 px = full 360 deg.
-    //   0.0038 * 1.5 = 0.00570 rad/stage-px -> smooth vertical tilt within table pitch bounds.
-    constexpr float kYawRadPerStagePx = 0.0055f;
-    constexpr float kPitchRadPerStagePx = 0.0038f;
-    const float dyaw = dx_stage * kYawRadPerStagePx;
-    const float dpitch = dy_stage * kPitchRadPerStagePx;
+    //   0.0165 * 1.5 = 0.02475 rad/stage-px -> ~127 px = 180 deg, ~254 px = full 360 deg.
+    //   0.0115 * 1.5 = 0.01725 rad/stage-px -> responsive vertical tilt within table pitch bounds.
+    const float user_sens = std::clamp(
+        BbSettings::Get().mouse_sensitivity.load(std::memory_order_relaxed), 0.25f, 4.0f);
+    constexpr float kYawRadPerStagePx = 0.0165f;
+    constexpr float kPitchRadPerStagePx = 0.0115f;
+    const float dyaw = dx_stage * kYawRadPerStagePx * user_sens;
+    const float dpitch = dy_stage * kPitchRadPerStagePx * user_sens;
 
     using ResetFn = void(PS4_SYSV_ABI*)(void* self);
     using RotateFn = void(PS4_SYSV_ABI*)(void* self, float dyaw, float dpitch);
-    using ZoomFn = void(PS4_SYSV_ABI*)(void* self, float dzoom);
     const auto reset_fn =
         reinterpret_cast<ResetFn>(image_base + Vma::CSMenuAsmModelRend_ResetCam);
     const auto rotate_fn =
         reinterpret_cast<RotateFn>(image_base + Vma::CSMenuAsmModelRend_Rotate);
-    const auto zoom_fn = reinterpret_cast<ZoomFn>(image_base + Vma::CSMenuAsmModelRend_Zoom);
 
     for (std::size_t i = 0; i < 4; ++i) {
         u64 model = 0;
@@ -1291,35 +1301,119 @@ void PS4_SYSV_ABI OnChrMakeStepCamera(u64 image_base,
             reset_fn(reinterpret_cast<void*>(model));
             continue;
         }
-        if (do_rot) {
-            rotate_fn(reinterpret_cast<void*>(model), dyaw, dpitch);
-        }
-        if (do_zoom) {
-            // Read exact [min_dist, max_dist] from AsmModelTableBss (0x558b700, stride 0x78)
-            // so 1 wheel notch always covers ~14% of the active mode's zoom span (~7 clicks end-to-end).
-            float span = 1.5f;
+        bool matrix_dirty = false;
+        if (do_pan) {
             s32 tbl_s = 0, cam_s = 0;
             if (SafeReadS32(model + offsetof(CSMenuAsmModelRendCameraLayout, table_index), tbl_s) &&
                 SafeReadS32(model + offsetof(CSMenuAsmModelRendCameraLayout, cam_index), cam_s) &&
                 tbl_s >= 0 && tbl_s < 6 && cam_s >= 0 && cam_s < 2) {
+                ChrMakeTargetPanInput pan{};
+                std::memcpy(pan.target,
+                            reinterpret_cast<const void*>(
+                                model + offsetof(CSMenuAsmModelRendCameraLayout, target)),
+                            sizeof(pan.target));
+                std::memcpy(pan.base_target, pan.target, sizeof(pan.base_target));
+                const u64 base_addr = image_base + Vma::AsmModelTableBss +
+                                      static_cast<u64>(tbl_s) * 0x78ull +
+                                      static_cast<u64>(cam_s) * 0x10ull + 0x14ull;
+                if (IsGuestReadable(base_addr, sizeof(pan.base_target))) {
+                    float tbl_target[3]{};
+                    std::memcpy(tbl_target, reinterpret_cast<const void*>(base_addr),
+                                sizeof(tbl_target));
+                    if (std::isfinite(tbl_target[0]) && std::isfinite(tbl_target[1]) &&
+                        std::isfinite(tbl_target[2])) {
+                        std::memcpy(pan.base_target, tbl_target, sizeof(pan.base_target));
+                    }
+                }
+                const u64 mat_addr = model + offsetof(CSMenuAsmModelRendCameraLayout, cam_matrix);
+                std::memcpy(pan.cam_right, reinterpret_cast<const void*>(mat_addr),
+                            sizeof(pan.cam_right));
+                std::memcpy(pan.cam_up, reinterpret_cast<const void*>(mat_addr + 0x10ull),
+                            sizeof(pan.cam_up));
+                std::memcpy(&pan.fov_y_rad,
+                            reinterpret_cast<const void*>(
+                                model + offsetof(CSMenuAsmModelRendCameraLayout, fov_y_rad)),
+                            sizeof(float));
+                const u64 dist_addr = model + offsetof(CSMenuAsmModelRendCameraLayout, cam_params) +
+                                      static_cast<u64>(cam_s) * 12ull;
+                std::memcpy(&pan.dist, reinterpret_cast<const void*>(dist_addr), sizeof(float));
+                pan.dx_stage = pan_dx_stage;
+                pan.dy_stage = pan_dy_stage;
+                pan.sensitivity = user_sens;
+
+                const auto new_target = ComputeChrMakeTargetPan(pan);
+                std::memcpy(reinterpret_cast<void*>(
+                                model + offsetof(CSMenuAsmModelRendCameraLayout, target)),
+                            new_target.data(), sizeof(new_target));
+                matrix_dirty = true;
+            }
+        }
+        if (do_zoom) {
+            // Update orbit distance directly with 2x expanded [d_min * 0.5, d_max * 2.0] limits
+            // (CSMenuAsmModelRend::Zoom at 0x1db2990 clamps strictly to [d_min, d_max], whereas
+            // CSMenuAsmModelRend::Rotate at 0x1db2780 rebuilds the camera matrix via 0x1db2d00
+            // without clamping dist, keeping AsmModelTableBss untouched for ResetCamera).
+            s32 tbl_s = 0, cam_s = 0;
+            if (SafeReadS32(model + offsetof(CSMenuAsmModelRendCameraLayout, table_index), tbl_s) &&
+                SafeReadS32(model + offsetof(CSMenuAsmModelRendCameraLayout, cam_index), cam_s) &&
+                tbl_s >= 0 && tbl_s < 6 && cam_s >= 0 && cam_s < 2) {
+                float d_min = 0.8f, d_max = 2.3f;
                 const u64 entry =
                     image_base + Vma::AsmModelTableBss + static_cast<u64>(tbl_s) * 0x78ull;
                 const u64 min_addr = entry + static_cast<u64>(cam_s) * 4ull + 0x54ull;
                 const u64 max_addr = entry + static_cast<u64>(cam_s) * 4ull + 0x5cull;
                 if (IsGuestReadable(min_addr, 4) && IsGuestReadable(max_addr, 4)) {
-                    float d_min = 0.0f, d_max = 0.0f;
                     std::memcpy(&d_min, reinterpret_cast<const void*>(min_addr), sizeof(float));
                     std::memcpy(&d_max, reinterpret_cast<const void*>(max_addr), sizeof(float));
-                    if (std::isfinite(d_min) && std::isfinite(d_max) && d_max > d_min + 0.05f) {
-                        span = std::clamp(d_max - d_min, 0.25f, 20.0f);
-                    }
+                }
+                const u64 dist_addr = model + offsetof(CSMenuAsmModelRendCameraLayout, cam_params) +
+                                      static_cast<u64>(cam_s) * 12ull;
+                float cur_dist = d_min;
+                std::memcpy(&cur_dist, reinterpret_cast<const void*>(dist_addr), sizeof(float));
+                const float next_dist = ComputeChrMakeZoomDist(cur_dist, d_min, d_max, wheel_notches);
+                if (std::fabs(next_dist - cur_dist) > 1e-6f) {
+                    std::memcpy(reinterpret_cast<void*>(dist_addr), &next_dist, sizeof(float));
+                    matrix_dirty = true;
                 }
             }
-            const float dzoom = wheel_notches * span * 0.14f;
-            if (std::fabs(dzoom) > 1e-6f) {
-                zoom_fn(reinterpret_cast<void*>(model), dzoom);
-            }
         }
+        if (do_rot) {
+            rotate_fn(reinterpret_cast<void*>(model), dyaw, dpitch);
+            matrix_dirty = false;
+        }
+        if (matrix_dirty) {
+            // Rebuild camera matrix around the shifted target (+0x808) & expanded dist (+0x880)
+            // without clamping dist back to [d_min, d_max].
+            rotate_fn(reinterpret_cast<void*>(model), 0.0f, 0.0f);
+        }
+    }
+}
+
+// Hook 8: FormatKeyGuideHtml (0x1adf0d0)
+//   rsi = KeyGuideList* (16 entries x 0x88 bytes, count at +0x888)
+// Detects Character Creation preview guides (containing KG_RS Rotate + combined KG_L2/KG_R2 Zoom)
+// and appends native KBM prompts for MMB-drag Move (KG_LS -> MiddleDrag) and MMB-click Reset
+// (KG_R3 -> Middle) whenever not already present.
+void PS4_SYSV_ABI OnFormatKeyGuideHtml(u64 /*image_base*/,
+                                       const Core::GuestRegisterSnapshot* reg_in) {
+    // KeyGuideList lives on the calling thread's stack (`UpdatePageButtonGuide` [rbp - 0x8f8]),
+    // which is outside PS4 dmem/flexible memory (`runtime_memory_is_mapped` returns 0 for thread
+    // stacks). Validate canonical pointer + 8-byte alignment directly; FormatKeyGuideHtml itself
+    // immediately dereferences `rsi` on the same thread.
+    const u64 list_addr = reg_in->rsi;
+    if (list_addr < 0x10000ull || (list_addr >> 48) != 0ull || (list_addr & 7ull) != 0ull) {
+        return;
+    }
+    auto& list = *reinterpret_cast<KeyGuideListLayout*>(list_addr);
+    const bool is_kbm = runtime_pad_prompt_device() == 2;
+    const bool ru_fallback = BbSettings::GameLanguage() == BbSettings::MenuLanguage::Russian;
+    if (AugmentChrMakeKeyGuideList(list, is_kbm, ru_fallback)) {
+        // Also prime ChrMake preview activity on frame 0 (before the first StepCamera tick)
+        // so bbport_button_prompts renders LeftDrag / MiddleDrag / Wheel / Middle immediately.
+        const s64 now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               Clock::now().time_since_epoch())
+                               .count();
+        g_chrmake_active_ms.store(now_ms, std::memory_order_relaxed);
     }
 }
 
@@ -1392,6 +1486,17 @@ void AddChrMakeMouseRotate(float dx_stage, float dy_stage) noexcept {
     }
 }
 
+void AddChrMakeMousePan(float dx_stage, float dy_stage) noexcept {
+    if (std::isfinite(dx_stage) && dx_stage != 0.0f) {
+        const s64 v = static_cast<s64>(std::llround(static_cast<double>(dx_stage) * 10000.0));
+        g_chrmake_pan_dx_fp.fetch_add(v, std::memory_order_relaxed);
+    }
+    if (std::isfinite(dy_stage) && dy_stage != 0.0f) {
+        const s64 v = static_cast<s64>(std::llround(static_cast<double>(dy_stage) * 10000.0));
+        g_chrmake_pan_dy_fp.fetch_add(v, std::memory_order_relaxed);
+    }
+}
+
 void AddChrMakeMouseZoomNotches(float notches) noexcept {
     if (std::isfinite(notches) && notches != 0.0f) {
         const s64 v = static_cast<s64>(std::llround(static_cast<double>(notches) * 10000.0));
@@ -1406,6 +1511,8 @@ void RequestChrMakeCameraReset() noexcept {
 void ClearChrMakeMouseInput() noexcept {
     g_chrmake_rot_dx_fp.store(0, std::memory_order_relaxed);
     g_chrmake_rot_dy_fp.store(0, std::memory_order_relaxed);
+    g_chrmake_pan_dx_fp.store(0, std::memory_order_relaxed);
+    g_chrmake_pan_dy_fp.store(0, std::memory_order_relaxed);
     g_chrmake_zoom_notch_fp.store(0, std::memory_order_relaxed);
     g_chrmake_reset_req.store(false, std::memory_order_relaxed);
 }
@@ -1586,6 +1693,9 @@ void Install(u64 image_base) noexcept {
     const bool chrmake_cam_ok = Core::InstallGuestCodeHook(
         reinterpret_cast<void*>(image_base + Vma::FEChrMakeMenu_StepCamera), kChrMakeCamEntry,
         image_base, OnChrMakeStepCamera);
+    const bool chrmake_kg_ok = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(image_base + Vma::FormatKeyGuideHtml), kChrMakeCamEntry,
+        image_base, OnFormatKeyGuideHtml);
 
     bool ssao_ok = false;
     if (g_remaster_enabled.load(std::memory_order_relaxed)) {
@@ -1597,7 +1707,7 @@ void Install(u64 image_base) noexcept {
         "Portrait & ChrMake remaster: facegen_sync=%s (init=%d wait=%d pose_freeze=%d, wallclock+drain), "
         "res_ssaa=%s (off=%d ctor=%d sf_uv=%d sf_gnm=%d), "
         "studio_vs_live=%s (ssao_mask=%d post_init=%d), disk_cache=%s (v%u hook=%d), "
-        "chrmake_1to1_cam=%s\n",
+        "chrmake_1to1_cam=%s (kg=%d)\n",
         (g_fix_enabled.load() && init_ok && wait_ok) ? "on" : "off", init_ok ? 1 : 0,
         wait_ok ? 1 : 0, update_ok ? 1 : 0,
         (g_remaster_enabled.load() && ctor_ok && sf_uv_ok)
@@ -1608,7 +1718,7 @@ void Install(u64 image_base) noexcept {
         ssao_ok ? 1 : 0, post_init_ok ? 1 : 0,
         (PortraitCacheEnabled() && cache_hook_ok) ? "on" : "off", kPortraitCacheVersion,
         cache_hook_ok ? 1 : 0,
-        chrmake_cam_ok ? "on" : "off");
+        chrmake_cam_ok ? "on" : "off", chrmake_kg_ok ? 1 : 0);
 }
 
 } // namespace BbPortraitRemaster

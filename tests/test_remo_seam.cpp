@@ -218,6 +218,38 @@ void TestLowFpsSimSplit() {
     assert(!BbRemoSeam::ShouldSkipRenderSubtick(1u, 1u, 3'000'000ull));
 }
 
+void TestCutsceneAndMoviePointerSuppression() {
+    // SprjRemoMan::StepUpdate (+0x168): active iff ins_count > 0 and playing|visible|preroll set.
+    assert(!BbRemoSeam::IsRemoCutscenePlaying(0u, 0x07u));
+    assert(!BbRemoSeam::IsRemoCutscenePlaying(1u, 0x00u));
+    assert(!BbRemoSeam::IsRemoCutscenePlaying(1u, 0x20u)); // fade layer 3 blackout bit alone
+    assert(BbRemoSeam::IsRemoCutscenePlaying(1u, 0x01u));  // playing
+    assert(BbRemoSeam::IsRemoCutscenePlaying(1u, 0x02u));  // visible
+    assert(BbRemoSeam::IsRemoCutscenePlaying(1u, 0x04u));  // preroll
+
+    // Title screen (no movie, no cutscene): pointer shown.
+    assert(BbRemoSeam::ShouldWantMenuPointer(true, false, false, false, false));
+    // Pre-rendered AvPlayer movie (sprj_opening.mp4 / advertise / credits): pointer always hidden.
+    assert(!BbRemoSeam::ShouldWantMenuPointer(true, false, true, true, false));
+    assert(!BbRemoSeam::ShouldWantMenuPointer(true, true, true, true, false));
+    // Intro Remo cutscene ("Oh, yes... Paleblood" / wolf) while MenuFlow+0xb11 == 0 and no dialog:
+    // pointer hidden, stale list-focus tail also suppressed.
+    assert(!BbRemoSeam::ShouldWantMenuPointer(true, false, false, false, true));
+    assert(!BbRemoSeam::ShouldWantMenuPointer(true, false, true, false, true));
+    // Character Creation / contract signing opened mid-intro (menu_open == true): pointer shown!
+    assert(BbRemoSeam::ShouldWantMenuPointer(true, true, false, false, true));
+    // Regular gameplay (no title, no menu): pointer hidden; popup list focus shows it.
+    assert(!BbRemoSeam::ShouldWantMenuPointer(false, false, false, false, false));
+    assert(BbRemoSeam::ShouldWantMenuPointer(false, false, true, false, false));
+
+    // Lock-free atomic Remo active bridge roundtrip.
+    assert(!BbRemoSeam::IsRemoCutsceneActive());
+    BbRemoSeam::SetRemoCutsceneActive(true);
+    assert(BbRemoSeam::IsRemoCutsceneActive());
+    BbRemoSeam::SetRemoCutsceneActive(false);
+    assert(!BbRemoSeam::IsRemoCutsceneActive());
+}
+
 } // namespace
 
 int main() {
@@ -227,6 +259,7 @@ int main() {
     TestPreRollCapDtStabilizerGuard();
     TestCutscenePreRollFastStep();
     TestLowFpsSimSplit();
+    TestCutsceneAndMoviePointerSuppression();
     std::printf("test_remo_seam: ALL PASSED\n");
     return 0;
 }

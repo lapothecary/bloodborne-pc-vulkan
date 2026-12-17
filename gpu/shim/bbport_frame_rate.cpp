@@ -836,6 +836,31 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
 
 void MaybePrintClothTrace(float frame_dt) noexcept;
 
+/// Runs pending port tool ticks (ItemSpawner, Respec, Cheats/Travel, Rest-at-Lamps) on the
+/// game's main loop thread. Every subsystem guards its entry behind a single relaxed atomic
+/// load, so idle frames cost ~4 predicted-not-taken branches with zero game-state mutation.
+void TickMainThreadTools() noexcept {
+    if (BbItemSpawner::HasPending()) {
+        BbItemSpawner::TickOnGameThread();
+    }
+    if (BbRespec::NeedsTick()) {
+        BbRespec::TickOnGameThread();
+    }
+    if (BbCheats::NeedsTick()) {
+        BbCheats::TickOnGameThread();
+    }
+    if (BbLampBonfire::NeedsTick()) {
+        BbLampBonfire::TickOnGameThread();
+    }
+}
+
+/// Passive main-loop tick used when frame-rate hooks are disabled (BB_FPS=30 or BB_FRAME_HOOKS=0).
+/// Touches zero pacer/dt/cloth state so 30 FPS / bisect parity stays untouched while Travel,
+/// Cheats, Item Spawner, Respec, and Rest-at-Lamps keep working cleanly.
+void PS4_SYSV_ABI PassiveMainTick() {
+    TickMainThreadTools();
+}
+
 /// The pacer at the main loop's step (rdi: it): this frame's values.
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
 #ifdef __linux__
@@ -995,18 +1020,7 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
         UpdateClothNativeTiming(dt, false);
     }
     MaybePrintClothTrace(dt);
-    if (BbItemSpawner::HasPending()) {
-        BbItemSpawner::TickOnGameThread();
-    }
-    if (BbRespec::NeedsTick()) {
-        BbRespec::TickOnGameThread();
-    }
-    if (BbCheats::NeedsTick()) {
-        BbCheats::TickOnGameThread();
-    }
-    if (BbLampBonfire::NeedsTick()) {
-        BbLampBonfire::TickOnGameThread();
-    }
+    TickMainThreadTools();
 }
 
 // ---- Cloth + Wind diagnostic telemetry (BB_CLOTH_TRACE=1; zero overhead when off) ----
@@ -1855,6 +1869,35 @@ bool HookStep() {
     e.StoreToFrame(&live->dt, -0x38);
     e.JmpAbs(image_base + 0x2018e36 + sizeof(code));
     return Detour(0x2018e36, code, sizeof(code), e);
+}
+
+/// Passive main-loop hook at 0x2018e36 (`mov dword ptr [rbp - 0x38], imm32`) for BB_FPS=30 /
+/// BB_FRAME_HOOKS=0: preserves all registers, XMM, RFLAGS, and replays the exact 7 bytes already
+/// in the image (whether vanilla 1/30 s or a legacy XML FPS patch) with zero timing side effects.
+bool HookPassiveStep(u64 image_size) {
+    constexpr u64 site = 0x2018e36;
+    if (site + 7 > image_size) {
+        return false;
+    }
+    const u8* cur = reinterpret_cast<const u8*>(image_base + site);
+    if (cur[0] != 0xc7 || cur[1] != 0x45 || cur[2] != 0xc8) {
+        return false;
+    }
+    u8 expected[7];
+    std::memcpy(expected, cur, sizeof(expected));
+    Emitter e;
+    e.Bytes({0x9c}); // pushfq
+    e.SaveVolatile();
+    e.SaveXmm();
+    e.CallAbs(reinterpret_cast<const void*>(&PassiveMainTick));
+    e.RestoreXmm();
+    e.RestoreVolatile();
+    e.Bytes({0x9d}); // popfq
+    for (const u8 b : expected) {
+        e.Bytes({b});
+    }
+    e.JmpAbs(image_base + site + sizeof(expected));
+    return Detour(site, expected, sizeof(expected), e);
 }
 
 /// A subsystem stepped by a fixed 1/30 s (`mov dword [rbp + offset], 1/30` at `site`): by the
@@ -3883,6 +3926,25 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     const bool is_uncapped = !fps || std::strcmp(fps, "uncap") == 0;
     const int mode = is_uncapped ? MaxRate : std::atoi(fps);
     if (mode <= 30 || (hooks && hooks[0] == '0')) {
+        // Keep vanilla 30 FPS / legacy XML FPS timing completely untouched (unlocked=false,
+        // live=nullptr), but still install a zero-side-effect passive hook on the main loop
+        // step (0x2018e36) so Travel, Cheats, Item Spawner, and Respec stay usable in clean
+        // 30 FPS and bisect runs.
+        if (image) {
+            image_base = reinterpret_cast<u64>(image);
+            stub_page = MapNear(PROT_READ | PROT_WRITE | PROT_EXEC, image_size);
+            if (stub_page) {
+                const bool ok = HookPassiveStep(image_size);
+                if (ok) {
+                    mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
+                    std::printf(
+                        "Frame rate: 30 FPS / passive main-loop tick ready (frame hooks off)\n");
+                } else {
+                    munmap(stub_page, StubPageSize);
+                    stub_page = nullptr;
+                }
+            }
+        }
         return;
     }
     image_base = reinterpret_cast<u64>(image);

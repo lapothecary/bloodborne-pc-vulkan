@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Native Vulkan 1.3 Compute Hi-Z Screen-Space Reflections Raymarcher (Optimized Pass 2).
+// Replaces Kyo's PS4 binary SSR hack (Filter\GXSsr.ppo) completely:
+// - Workgroup-uniform shared-memory matrix inversion & camera basis (256x fewer mat4 inverses).
+// - Gloss early-out skips dry matte stone/cloth (<0.30) before matrix/ray work.
+// - Fast scalar LinearViewZ for standard perspective + monotonic Min-Z Hi-Z acceleration +
+//   roughness-adaptive Hi-Z stop mip (semi-rough surfaces stop at mip 0; wet mirrors refine at -1).
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D full_depth_tex;
+layout(set = 0, binding = 1) uniform texture2D hiz_depth_tex;
+layout(set = 0, binding = 2) uniform texture2D rad_pyramid_tex;
+layout(set = 0, binding = 3) uniform texture2D gloss_tex;
+layout(set = 0, binding = 4) uniform texture2D normal_tex;
+layout(set = 0, binding = 5) uniform sampler linear_samp;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D dst_ssr_img;
+layout(set = 0, binding = 7, std430) readonly buffer Ssbo1Buf {
+    uint data[];
+} ssbo_1;
+
+layout(push_constant) uniform SsrTracePush {
+    uint dst_w;
+    uint dst_h;
+    uint full_w;
+    uint full_h;
+    uint d0_offset;
+    uint flags; // bit 0: ultra_mode
+    uint hiz_max_mip;
+    uint rad_max_mip;
+} pc;
+
+// Workgroup-uniform camera matrices loaded & inverted ONCE per 256 threads in LDS.
+shared vec4 sh_ip0;
+shared vec4 sh_ip1;
+shared vec4 sh_ip2;
+shared vec4 sh_ip3;
+shared mat4 sh_proj_col;
+shared vec3 sh_iv0;
+shared vec3 sh_iv1;
+shared vec3 sh_iv2;
+shared bool sh_std_proj;
+
+float s1f(uint idx) {
+    return uintBitsToFloat(ssbo_1.data[idx]);
+}
+
+vec4 load_s1_v4(uint idx) {
+    return vec4(s1f(idx), s1f(idx + 1u), s1f(idx + 2u), s1f(idx + 3u));
+}
+
+float LinearViewZ(vec2 uv_s, float d_s) {
+    if (sh_std_proj) {
+        const float w = fma(sh_ip3.z, d_s, sh_ip3.w);
+        return (abs(w) > 1e-8) ? (fma(sh_ip2.z, d_s, sh_ip2.w) / w) : 1e6;
+    }
+    const vec4 cp = vec4(uv_s.x * 2.0 - 1.0, 1.0 - uv_s.y * 2.0, d_s, 1.0);
+    const float w = dot(sh_ip3, cp);
+    return (abs(w) > 1e-8) ? (dot(sh_ip2, cp) / w) : 1e6;
+}
+
+void main() {
+    // Load cbSceneParam & compute inverse(invProj) ONCE per 16x16 workgroup (256x savings + low VGPR).
+    if (gl_LocalInvocationIndex == 0u) {
+        const uint d0 = pc.d0_offset;
+        const vec4 ip0 = load_s1_v4(d0 + 0u);
+        const vec4 ip1 = load_s1_v4(d0 + 4u);
+        const vec4 ip2 = load_s1_v4(d0 + 8u);
+        const vec4 ip3 = load_s1_v4(d0 + 12u);
+        sh_ip0 = ip0;
+        sh_ip1 = ip1;
+        sh_ip2 = ip2;
+        sh_ip3 = ip3;
+        sh_proj_col = inverse(transpose(mat4(ip0, ip1, ip2, ip3)));
+        sh_iv0 = vec3(s1f(d0 + 32u), s1f(d0 + 33u), s1f(d0 + 34u));
+        sh_iv1 = vec3(s1f(d0 + 36u), s1f(d0 + 37u), s1f(d0 + 38u));
+        sh_iv2 = vec3(s1f(d0 + 40u), s1f(d0 + 41u), s1f(d0 + 42u));
+        sh_std_proj = (abs(ip2.x) + abs(ip2.y) + abs(ip3.x) + abs(ip3.y)) < 1e-5;
+    }
+    barrier();
+
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= pc.dst_w || px.y >= pc.dst_h) {
+        return;
+    }
+
+    const vec2 uv_dst = (vec2(px) + 0.5) / max(vec2(pc.dst_w, pc.dst_h), vec2(1.0));
+    const ivec2 depth_sz = max(textureSize(full_depth_tex, 0), ivec2(1));
+    const ivec2 depth_max = depth_sz - ivec2(1);
+    const ivec2 fp = clamp(ivec2(uv_dst * vec2(depth_sz)), ivec2(0), depth_max);
+    const vec2 uv = (vec2(fp) + 0.5) / vec2(depth_sz);
+
+    const float depth = texelFetch(full_depth_tex, fp, 0).r;
+    if (depth >= 0.99995 || depth <= 0.0) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    // Gloss / roughness early-out: dry matte bricks/cloth/soil (<0.30, spec_fresnel ~1%)
+    // keep static cubemap IBL cleanly, skipping raymarching on ~75% of dry world pixels
+    // while keeping 100% of wet cobblestones, blood, puddles, marble, and armor glossy.
+    const float gloss_x = textureLod(sampler2D(gloss_tex, linear_samp), uv, 0.0).x;
+    const float gloss_fade = smoothstep(0.30, 0.52, gloss_x);
+    if (gloss_fade <= 0.001) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    const vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const vec4 clip_p = vec4(ndc, depth, 1.0);
+    const float inv_w = 1.0 / dot(sh_ip3, clip_p);
+    const vec3 pos_v = vec3(dot(sh_ip0, clip_p), dot(sh_ip1, clip_p), dot(sh_ip2, clip_p)) * inv_w;
+    const float cam_dist = length(pos_v);
+    const float dist_fade = 1.0 - smoothstep(30.0, 54.0, cam_dist);
+    if (dist_fade <= 0.001 || cam_dist <= 0.05) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    // Reconstruct world-space normal from G-Buffer and transform World -> View via transpose(invView3x3).
+    const vec3 n_raw = textureLod(sampler2D(normal_tex, linear_samp), uv, 0.0).rgb * 2.0 - 1.0;
+    const float n_len2 = dot(n_raw, n_raw);
+    if (n_len2 <= 1e-8) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+    const vec3 N_ws = n_raw * inversesqrt(n_len2);
+    vec3 N_vs = vec3(
+        sh_iv0.x * N_ws.x + sh_iv1.x * N_ws.y + sh_iv2.x * N_ws.z,
+        sh_iv0.y * N_ws.x + sh_iv1.y * N_ws.y + sh_iv2.y * N_ws.z,
+        sh_iv0.z * N_ws.x + sh_iv1.z * N_ws.y + sh_iv2.z * N_ws.z
+    );
+    const float nvs_len2 = dot(N_vs, N_vs);
+    if (nvs_len2 <= 1e-8) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+    N_vs *= inversesqrt(nvs_len2);
+
+    const vec3 V_vs = pos_v / cam_dist;
+    if (dot(V_vs, N_vs) >= 0.05) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    const vec3 R_vs = normalize(reflect(V_vs, N_vs));
+    const float z_sign = (pos_v.z >= 0.0) ? 1.0 : -1.0;
+    const float r_forward = R_vs.z * z_sign;
+
+    // True physical view-angle fade (replaces Kyo's broken min_reflect_z = -100.0f).
+    const float dir_fade = smoothstep(-0.20, 0.24, r_forward);
+    if (dir_fade <= 0.001) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    const float n_bias = clamp(cam_dist * 0.0038, 0.014, 0.14);
+    const vec3 P_start = pos_v + N_vs * n_bias;
+    const float start_z_pos = P_start.z * z_sign;
+    if (start_z_pos <= 0.05) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    float max_len = clamp(cam_dist * 2.5, 14.0, 42.0);
+    if (r_forward < 0.0) {
+        max_len = min(max_len, max(0.0, (start_z_pos - 0.12) / (-r_forward)));
+    }
+    if (max_len <= 0.05) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    const vec3 P_end = P_start + R_vs * max_len;
+    const vec4 sc = sh_proj_col * vec4(P_start, 1.0);
+    const vec4 ec = sh_proj_col * vec4(P_end, 1.0);
+    if (abs(sc.w) <= 1e-6 || abs(ec.w) <= 1e-6) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+    const vec3 s_ndc = sc.xyz / sc.w;
+    const vec3 e_ndc = ec.xyz / ec.w;
+    const vec3 s_uvz = vec3(s_ndc.x * 0.5 + 0.5, 0.5 - s_ndc.y * 0.5, s_ndc.z);
+    vec3 e_uvz = vec3(e_ndc.x * 0.5 + 0.5, 0.5 - e_ndc.y * 0.5, e_ndc.z);
+
+    // Clip ray endpoint to screen bounds [0, 1] x [0, 1] x [0, 0.99998].
+    const vec3 d_raw = e_uvz - s_uvz;
+    float t_clip = 1.0;
+    if (d_raw.x > 1e-6)  t_clip = min(t_clip, (1.0 - s_uvz.x) / d_raw.x);
+    if (d_raw.x < -1e-6) t_clip = min(t_clip, (0.0 - s_uvz.x) / d_raw.x);
+    if (d_raw.y > 1e-6)  t_clip = min(t_clip, (1.0 - s_uvz.y) / d_raw.y);
+    if (d_raw.y < -1e-6) t_clip = min(t_clip, (0.0 - s_uvz.y) / d_raw.y);
+    if (d_raw.z > 1e-6)  t_clip = min(t_clip, (0.99998 - s_uvz.z) / d_raw.z);
+    if (d_raw.z < -1e-6) t_clip = min(t_clip, (0.00001 - s_uvz.z) / d_raw.z);
+    if (t_clip <= 1e-4) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+    e_uvz = s_uvz + d_raw * t_clip;
+    const vec3 ray_dir = e_uvz - s_uvz;
+    const float ray_px = length(ray_dir.xy * vec2(depth_sz));
+    if (ray_px < 1.25) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    const bool ultra_mode = (pc.flags & 1u) != 0u;
+    const int max_steps = ultra_mode ? 44 : 32;
+    const float fine_px = ultra_mode ? 2.0 : 3.0;
+    const float dt_fine = clamp(fine_px / ray_px, 1.0 / 2048.0, 0.25);
+
+    // Semi-rough wet stone (gloss < 0.65) samples blurred mip >= 1.5 anyway, so stopping Hi-Z
+    // at mip 0 (half-res depth) avoids costly full-res L2 misses with zero visible softening;
+    // glossy mirrors / blood pools / marble (gloss >= 0.65) refine all the way to full-res (-1).
+    const int min_mip = (ultra_mode && gloss_x >= 0.65) ? -1 : 0;
+
+    // Static spatial Interleaved Gradient Noise jitter (temporally rock-solid, zero shimmer).
+    const float ign = fract(52.9829189 * fract(dot(vec2(px) + 0.5, vec2(0.06711056, 0.00583715))));
+    float t = dt_fine * (0.65 + 0.85 * ign);
+    float prev_t = 0.0;
+    int mip = 0;
+    int clear_streak = 0;
+    const int max_hiz_mip = int(min(pc.hiz_max_mip, 3u));
+
+    bool hit = false;
+    float hit_lo = 0.0;
+    float hit_hi = t;
+    float hit_scene_d = 1.0;
+    float hit_step_dt = dt_fine;
+
+    for (int step = 0; step < max_steps && t <= 1.0; ++step) {
+        const vec3 cur = s_uvz + ray_dir * t;
+        if (any(lessThan(cur.xy, vec2(0.0))) || any(greaterThan(cur.xy, vec2(1.0))) ||
+            cur.z <= 0.0 || cur.z >= 0.99998) {
+            break;
+        }
+
+        float sampled_d;
+        if (mip < 0) {
+            const ivec2 sp = clamp(ivec2(cur.xy * vec2(depth_sz)), ivec2(0), depth_max);
+            sampled_d = texelFetch(full_depth_tex, sp, 0).r;
+        } else {
+            const ivec2 msz = max(textureSize(hiz_depth_tex, mip), ivec2(1));
+            const ivec2 sp = clamp(ivec2(cur.xy * vec2(msz)), ivec2(0), msz - ivec2(1));
+            sampled_d = texelFetch(hiz_depth_tex, sp, mip).r;
+        }
+
+        if (cur.z < sampled_d) {
+            const float stride_mult = (mip < 0) ? 1.0 : float(1 << (mip + 1));
+            prev_t = t;
+            t += dt_fine * stride_mult;
+            ++clear_streak;
+            if (mip < max_hiz_mip && clear_streak >= 2) {
+                mip += 1;
+                clear_streak = 0;
+            }
+        } else {
+            clear_streak = 0;
+            if (mip > min_mip) {
+                mip -= 1;
+                const float finer_stride = (mip < 0) ? 1.0 : float(1 << (mip + 1));
+                t = min(t, prev_t + dt_fine * finer_stride);
+            } else {
+                const float z_ray_m = abs(LinearViewZ(cur.xy, cur.z));
+                const float z_scene_m = abs(LinearViewZ(cur.xy, sampled_d));
+                const float dz_m = z_ray_m - z_scene_m;
+                const float max_thick = clamp(0.12 + 0.055 * z_scene_m, 0.12, 1.45);
+
+                if (sampled_d < 0.99995 && dz_m >= -0.02 && dz_m <= max_thick) {
+                    hit = true;
+                    hit_lo = prev_t;
+                    hit_hi = t;
+                    hit_scene_d = sampled_d;
+                    hit_step_dt = max(t - prev_t, dt_fine);
+                    break;
+                }
+                const float skip_stride = (mip < 0) ? 1.5 : float(1 << (mip + 1));
+                prev_t = t;
+                t += dt_fine * skip_stride;
+            }
+        }
+    }
+
+    if (!hit) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    // Phase 2: Binary refinement on exact full-resolution depth (3 steps Standard, 4 steps Ultra).
+    const int bin_steps = ultra_mode ? 4 : 3;
+    for (int b = 0; b < bin_steps; ++b) {
+        const float mid_t = 0.5 * (hit_lo + hit_hi);
+        const vec3 mid = s_uvz + ray_dir * mid_t;
+        const ivec2 mp = clamp(ivec2(mid.xy * vec2(depth_sz)), ivec2(0), depth_max);
+        const float mid_d = texelFetch(full_depth_tex, mp, 0).r;
+        if (mid.z >= mid_d) {
+            hit_hi = mid_t;
+            hit_scene_d = mid_d;
+        } else {
+            hit_lo = mid_t;
+        }
+    }
+
+    const vec3 hit_uvz = s_uvz + ray_dir * hit_hi;
+    if (hit_scene_d >= 0.99995 ||
+        any(lessThan(hit_uvz.xy, vec2(0.0))) || any(greaterThan(hit_uvz.xy, vec2(1.0)))) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    const float final_ray_m = abs(LinearViewZ(hit_uvz.xy, hit_uvz.z));
+    const float final_scene_m = abs(LinearViewZ(hit_uvz.xy, hit_scene_d));
+    const float final_dz_m = final_ray_m - final_scene_m;
+    const float final_thick = clamp(0.14 + 0.055 * final_scene_m + 0.25 * hit_step_dt * max_len, 0.14, 1.55);
+    if (final_dz_m > final_thick || final_dz_m < -0.06) {
+        imageStore(dst_ssr_img, ivec2(px), vec4(0.0));
+        return;
+    }
+
+    // Contact-hardening cone-traced mip selection from pre-VFX glossy radiance pyramid.
+    const float rough = clamp(1.0 - gloss_x, 0.0, 1.0);
+    const float cone_mip = clamp(rough * rough * 4.0 + hit_hi * rough * 2.2, 0.0, float(pc.rad_max_mip));
+    const vec3 refl_rgb = max(textureLod(sampler2D(rad_pyramid_tex, linear_samp), hit_uvz.xy, cone_mip).rgb, vec3(0.0));
+
+    const float border = min(min(hit_uvz.x, 1.0 - hit_uvz.x), min(hit_uvz.y, 1.0 - hit_uvz.y));
+    const float edge_fade = smoothstep(0.0, 0.075, border);
+    const float ray_end_fade = 1.0 - smoothstep(0.84, 1.0, hit_hi * t_clip);
+    const float thick_fade = 1.0 - smoothstep(final_thick * 0.65, final_thick, max(final_dz_m, 0.0));
+    const float conf = clamp(dir_fade * gloss_fade * dist_fade * edge_fade * ray_end_fade * thick_fade, 0.0, 1.0);
+
+    imageStore(dst_ssr_img, ivec2(px), vec4(refl_rgb, conf));
+}

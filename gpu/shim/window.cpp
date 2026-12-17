@@ -15,6 +15,7 @@
 #include "bbport_frame_rate.h"
 #include "bbport_game_menu.h"
 #include "bbport_overlay.h"
+#include "bbport_remo_seam.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "bbport_ui_sfx.h"
@@ -651,7 +652,8 @@ bool WindowSDL::PollEvents() {
             continue;
         }
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !mouse_captured.load(std::memory_order_relaxed) &&
-            mouse_look.load(std::memory_order_relaxed) && !BbOverlay::CapturesInput() && !pointer) {
+            mouse_look.load(std::memory_order_relaxed) && !BbOverlay::CapturesInput() && !pointer &&
+            bbgpu_video_active() == 0) {
             CaptureMouse(true);
             continue;
         }
@@ -834,6 +836,7 @@ bool WindowSDL::PollEvents() {
         auto_cursor_awake = false;
         auto_wake_accum = 0.0f;
     }
+    const bool video_now = bbgpu_video_active() != 0;
     if (pointer && mouse_captured.load(std::memory_order_relaxed)) {
         CaptureMouse(false);
         released_for_pointer = true;
@@ -853,7 +856,8 @@ bool WindowSDL::PollEvents() {
         if ((SDL_GetMouseState(nullptr, nullptr) & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK)) == 0) {
             released_for_pointer = false;
             if (mouse_look.load(std::memory_order_relaxed) && !captures && !text_active &&
-                !mouse_user_released && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
+                !mouse_user_released && !video_now &&
+                (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
                 CaptureMouse(true);
             }
         }
@@ -868,11 +872,13 @@ bool WindowSDL::PollEvents() {
             SDL_SetWindowMouseGrab(window, hold);
         }
         // Taken for looking without a click once the window has focus (retried slowly: a
-        // compositor may refuse it).
+        // compositor may refuse it). Skip relative-mouse capture while a pre-rendered movie plays
+        // so the cursor simply hides via SDL_HideCursor() without jumping on movie exit.
         static u64 last_try_ms = 0;
         if (hold && !mouse_captured.load(std::memory_order_relaxed) &&
             mouse_look.load(std::memory_order_relaxed) && !captures && !text_active &&
-            !pointer && !released_for_pointer && SDL_GetTicks() - last_try_ms > 500) {
+            !pointer && !released_for_pointer && !video_now &&
+            SDL_GetTicks() - last_try_ms > 500) {
             last_try_ms = SDL_GetTicks();
             CaptureMouse(true);
         }
@@ -950,10 +956,14 @@ void WindowSDL::UpdateCursor() {
                           (cursor_mode == BbSettings::MenuCursorAuto && auto_cursor_awake));
     g_menu_cursor_active.store(menu_cursor_vis && !overlay_or_text && !captured,
                                std::memory_order_relaxed);
+    const bool movie_or_cutscene =
+        !pointer_shown && !mouse_user_released &&
+        (bbgpu_video_active() != 0 || BbRemoSeam::IsRemoCutsceneActive());
     const u64 idle = SDL_GetTicks() - last_mouse_motion_ms;
     const bool hide = !overlay_or_text &&
                       (captured ||
-                       (pointer_shown ? !menu_cursor_vis : (fullscreen || idle > 3000)));
+                       (pointer_shown ? !menu_cursor_vis
+                                      : (fullscreen || movie_or_cutscene || idle > 3000)));
     if (hide != cursor_hidden) {
         cursor_hidden = hide;
         hide ? SDL_HideCursor() : SDL_ShowCursor();

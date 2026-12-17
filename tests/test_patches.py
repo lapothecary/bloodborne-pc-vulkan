@@ -90,15 +90,13 @@ class NativeUiTests(unittest.TestCase):
 
 
 class DebugPatchTests(unittest.TestCase):
-    def test_ssr_uses_complete_startup_patch_with_live_effects(self):
+    def test_ssr_needs_no_ps4_binary_patch(self):
+        # Screen-Space Reflections is now a 100% native Vulkan 1.3 Compute Hi-Z pass
+        # (`Vulkan::NativeSsr`), so neither startup nor hot-effects patches eboot.bin for SSR.
         for env in ({}, {'BB_HOT_EFFECTS': '0'}):
-            names = effect_patches({'effect_ssr': '1'}, env)
-            writes = dict(compile_patches(XML, names, '01.09', SEGMENTS))
-            # Replace both dimension-halving instructions before allocation.
-            self.assertEqual(writes[0x22c428d], bytes.fromhex('0f1f4000'))
-            self.assertEqual(len(writes), 10)
-            self.assertEqual(effect_patches({'effect_ssr': '0'}, env), [])
-        self.assertEqual(effect_patches({'effect_bloom': '0'}, {}), [])
+            self.assertEqual(effect_patches({'effect_ssr': '1', 'skip_intro': '0'}, env), [])
+            self.assertEqual(effect_patches({'effect_ssr': '0', 'skip_intro': '0'}, env), [])
+        self.assertEqual(effect_patches({'effect_bloom': '0', 'skip_intro': '0'}, {}), [])
 
     def test_camera_patch_is_optional_and_compatible_with_fps_and_debug_menu(self):
         self.assertEqual(effect_patches({'debug_camera': '0', 'debug_menu': '0'}), [])

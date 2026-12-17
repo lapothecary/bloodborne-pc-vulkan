@@ -879,16 +879,18 @@ void sub_22ae500(
         return;
     }
 
-    // Throttle dynamic 6-face environment cubemap updates to ~30 Hz (1 face per ~33.3 ms, ~130M TSC ticks)
-    // after the initial 6 faces have been rendered at least once.
+    // Throttle dynamic 6-face environment cubemap updates to true 30 Hz (1 face per 33.333 ms
+    // monotonic wall-clock via __gx_sysv_monotonic_ns, independent of CPU TSC frequency) after
+    // the initial 6 faces have been rendered at least once.
     {
         static uint32_t s_totalFacesRendered = 0;
-        static uint64_t s_lastFaceTsc = 0;
-        const uint64_t nowTsc = __builtin_ia32_rdtsc();
-        if (s_totalFacesRendered >= 6u && (nowTsc - s_lastFaceTsc) < 130000000ULL) {
+        static uint64_t s_lastFaceNs = 0;
+        constexpr uint64_t kCubeFacePeriodNs = 33333333ULL; // 30 Hz
+        const uint64_t nowNs = __gx_sysv_monotonic_ns();
+        if (s_totalFacesRendered >= 6u && (nowNs - s_lastFaceNs) < kCubeFacePeriodNs) {
             return;
         }
-        s_lastFaceTsc = nowTsc;
+        s_lastFaceNs = nowNs;
         if (s_totalFacesRendered < 6u) {
             ++s_totalFacesRendered;
         }

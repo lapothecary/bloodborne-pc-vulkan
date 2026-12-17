@@ -10,7 +10,7 @@ layout(early_fragment_tests) in;
 layout(location = 0) in vec4 fs_in_attr0_p;
 layout(location = 1) in vec4 fs_in_attr1_p;
 
-layout(location = 0) out mediump vec4 frag_color0;
+layout(location = 0) out vec4 frag_color0;
 
 layout(push_constant) uniform AuxData {
     float xoffset;
@@ -213,8 +213,9 @@ void main() {
         }
     }
 
-    const float final_thickness = max(min_thickness, thickness_scale * abs(base_step.z));
-    if ((hit_hi.z - hit_scene_depth) > final_thickness * 2.0) {
+    const float orig_dz = base_step.z * (eff_screen_steps / raw_screen_steps);
+    const float final_thickness = max(min_thickness, thickness_scale * orig_dz);
+    if ((hit_hi.z - hit_scene_depth) > max(final_thickness, abs_base_dz * 0.25)) {
         frag_color0 = vec4(0.0);
         return;
     }
@@ -228,11 +229,18 @@ void main() {
     const vec2 reproj_ndc = vec2(dot(rrow0, hit_clip), dot(rrow1, hit_clip)) * reproj_w_rcp;
     const vec2 reproj_uv = vec2(0.5 * reproj_ndc.x + 0.5, -0.5 * reproj_ndc.y + 0.5);
 
-    const mediump vec3 prev_rgb = textureGrad(sampler2D(fs_img2, fs_samp2), reproj_uv, ddx_uv, ddy_uv).rgb;
+    const vec3 prev_rgb = textureGrad(sampler2D(fs_img2, fs_samp2), reproj_uv, ddx_uv, ddy_uv).rgb;
     if (any(isnan(prev_rgb))) {
         frag_color0 = vec4(0.0);
         return;
     }
 
-    frag_color0 = vec4(prev_rgb * alpha_fade, alpha_fade);
+    // Match PS4 GCN V_CVT_PKRTZ_F16_F32 export saturation (0x6c2323c2_0.spv L1506-1528):
+    // clamp +-Inf / >65504 additive HDR VFX spikes (e.g. Vicar Amelia death blood explosion)
+    // to finite FP16 max before multiplying by alpha_fade so +Inf never enters the rgba16f
+    // SSR mip pyramid (ssr_glossy_spd.comp) and creates a non-decaying red feedback bloom.
+    const vec3 inf_clamped = mix(vec3(-65504.0), vec3(65504.0), greaterThan(prev_rgb, vec3(0.0)));
+    const vec3 safe_rgb = mix(clamp(prev_rgb, vec3(-65504.0), vec3(65504.0)), inf_clamped, isinf(prev_rgb));
+    const float af = float(alpha_fade);
+    frag_color0 = clamp(vec4(safe_rgb * af, af), vec4(-65504.0), vec4(65504.0));
 }

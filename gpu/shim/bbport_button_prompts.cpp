@@ -427,7 +427,8 @@ void Mouse(Canvas& c, std::string_view button) {
     c.Paint(Frame, [&](float x, float y) { return Cover(Segment(x, y, cx, cy - hh + 2, cx, split, 2.0f)); });
     c.Paint(Frame, [&](float x, float y) { return Cover(Segment(x, y, cx - hw, split, cx + hw, split, 2.0f)); });
     // The wheel.
-    const bool wheel = core == "Middle" || core == "Wheel Up" || core == "Wheel Down";
+    const bool wheel = core == "Middle" || core == "MiddleDrag" || core == "Wheel Up" ||
+                       core == "Wheel Down";
     c.Paint(Fill, [&](float x, float y) { return Cover(Segment(x, y, cx, 28, cx, 46, 7.5f)); });
     c.Paint(wheel ? Accent : Frame, [&](float x, float y) {
         const float d = Segment(x, y, cx, 28, cx, 46, 5.5f);
@@ -444,7 +445,7 @@ void Mouse(Canvas& c, std::string_view button) {
         c.Paint(Accent, [&](float x, float yy) { return Cover(RoundRect(x, yy, cx - hw + 1, y, 6, 8, 4)); });
     }
     c.Paint(Frame, [&](float x, float y) { return Cover(std::abs(body(x, y) + stroke * 0.5f) - stroke * 0.5f); });
-    if (core == "Move" || core == "LeftDrag") {
+    if (core == "Move" || core == "LeftDrag" || core == "MiddleDrag") {
         Text(c, "\xe2\x86\x90", 14, cy, 24, 22, Ink);
         Text(c, "\xe2\x86\x92", 114, cy, 24, 22, Ink);
     }
@@ -517,6 +518,10 @@ bool Draw(const IconDef& icon, Canvas& c) {
     if (chrmake_preview_drawn && device == 2) {
         if (icon.name == std::string_view{"KG_RS"}) {
             Mouse(c, "LeftDrag");
+            return true;
+        }
+        if (icon.name == std::string_view{"KG_LS"}) {
+            Mouse(c, "MiddleDrag");
             return true;
         }
         if (icon.name == std::string_view{"KG_L2"}) {

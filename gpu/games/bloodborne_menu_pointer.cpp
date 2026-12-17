@@ -42,6 +42,7 @@
 #include "bbport_guest_code_hooks.h"
 #include "bbport_overlay.h"
 #include "bbport_portrait_remaster.h"
+#include "bbport_remo_seam.h"
 #include "bbport_toggles.h"
 #include "common/types.h"
 
@@ -684,6 +685,21 @@ bool InputBlocked() {
     return block && Get<std::uint32_t>(block + 0x2e4);
 }
 
+bool IsRemoPlaying() {
+    const Addr remo = Get<Addr>(At(BbRemoSeam::Vma::kSprjRemoSingleton));
+    if (!remo) {
+        return false;
+    }
+    const Addr man = Get<Addr>(remo + BbRemoSeam::Off::kSprjRemo_ManPtr);
+    if (!man) {
+        return false;
+    }
+    const std::uint64_t ins_cnt =
+        Get<std::uint64_t>(man + BbRemoSeam::Off::kRemoMan_InsCount, 0u);
+    const std::uint8_t flags = Get<std::uint8_t>(man + BbRemoSeam::Off::kRemoMan_Flags, 0u);
+    return BbRemoSeam::IsRemoCutscenePlaying(ins_cnt, flags);
+}
+
 bool InMenu() {
     const Addr flow = Get<Addr>(At(MenuFlow));
     const Addr menu_man = Get<Addr>(At(InputBlock));
@@ -698,7 +714,11 @@ bool InMenu() {
     if (had_menu.exchange(menu, std::memory_order_relaxed) && !menu) {
         list_focus_ms.store(0, std::memory_order_relaxed);
     }
-    return title || menu || NowMs() - list_focus_ms.load(std::memory_order_relaxed) < 400;
+    const bool video = bbgpu_video_active() != 0;
+    const bool remo = IsRemoPlaying();
+    BbRemoSeam::SetRemoCutsceneActive(remo);
+    const bool focus = NowMs() - list_focus_ms.load(std::memory_order_relaxed) < 400;
+    return BbRemoSeam::ShouldWantMenuPointer(title, menu, focus, video, remo);
 }
 
 std::uint32_t ConfirmButton() {
@@ -1660,11 +1680,13 @@ int PointerWanted() {
         const int title = flow && !Get<std::uint8_t>(flow + 0xb11, 1);
         const int object = flow && Get<Addr>(flow + 0xa88) ? 1 : 0;
         const int focus = NowMs() - list_focus_ms.load(std::memory_order_relaxed) < 400;
-        const int state = title | object << 1 | focus << 2;
+        const int video = bbgpu_video_active() != 0 ? 1 : 0;
+        const int remo = IsRemoPlaying() ? 1 : 0;
+        const int state = title | object << 1 | focus << 2 | video << 3 | remo << 4;
         if (state != last) {
             last = state;
-            std::printf("Menu pointer signals at %lld ms: title %d, menu object %d, list focus %d\n",
-                        static_cast<long long>(NowMs()), title, object, focus);
+            std::printf("Menu pointer signals at %lld ms: title %d, menu object %d, list focus %d, video %d, remo %d\n",
+                        static_cast<long long>(NowMs()), title, object, focus, video, remo);
         }
     }
     const bool menu = InMenu();
@@ -1696,11 +1718,18 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
             if (preview_drag_active.load(std::memory_order_relaxed) && had_ptr) {
                 const float dx_stage = pointer_x.load(std::memory_order_relaxed) - prev_x;
                 const float dy_stage = pointer_y.load(std::memory_order_relaxed) - prev_y;
-                preview_drag_dist.store(
-                    preview_drag_dist.load(std::memory_order_relaxed) +
-                        std::hypot(dx_stage, dy_stage),
-                    std::memory_order_relaxed);
-                BbPortraitRemaster::AddChrMakeMouseRotate(dx_stage, dy_stage);
+                const float moved = preview_drag_dist.load(std::memory_order_relaxed) +
+                                    std::hypot(dx_stage, dy_stage);
+                preview_drag_dist.store(moved, std::memory_order_relaxed);
+                if (preview_drag_btn.load(std::memory_order_relaxed) == SDL_BUTTON_MIDDLE) {
+                    // Hold MMB + drag pans the camera's orbit pivot (target XYZ); tiny jitters
+                    // (< 4 stage-px) are ignored so a quick MMB click still resets cleanly.
+                    if (moved >= 4.0f) {
+                        BbPortraitRemaster::AddChrMakeMousePan(dx_stage, dy_stage);
+                    }
+                } else {
+                    BbPortraitRemaster::AddChrMakeMouseRotate(dx_stage, dy_stage);
+                }
             }
         }
         return 0;
@@ -1759,8 +1788,9 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
         const bool in_preview = InChrMakePreviewArea(px, py);
 
         // Character Creation 3D preview clean PC-native mouse controls:
-        //   - LMB drag on preview (or MMB drag anywhere): direct 1:1 orbit (CSMenuAsmModelRend::Rotate)
-        //   - MMB click (no drag): reset camera (CSMenuAsmModelRend::ResetCamera, native R3)
+        //   - LMB drag on preview: direct 1:1 orbit (CSMenuAsmModelRend::Rotate)
+        //   - MMB drag anywhere: pan camera orbit center / pivot (CSMenuAsmModelRend::target +0x808)
+        //   - MMB click (no drag): reset camera & pivot (CSMenuAsmModelRend::ResetCamera, native R3)
         //   - Wheel up/down on preview: instant 0-latency zoom in/out (CSMenuAsmModelRend::Zoom)
         //   - RMB click anywhere: ALWAYS Return / Back (consistent across every menu in the game)
         if (chrmake_live && event.button.button == SDL_BUTTON_MIDDLE) {

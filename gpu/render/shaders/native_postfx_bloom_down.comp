@@ -177,8 +177,13 @@ void main() {
                         op_max = max(op_max, textureLod(sampler2D(opaque_hdr_tex, linear_samp), uv + vec2(0.0,  o_px.y), 0.0).rgb);
                         op_max = max(op_max, textureLod(sampler2D(opaque_hdr_tex, linear_samp), uv + vec2(0.0, -o_px.y), 0.0).rgb);
                         const mediump vec3 fire_delta = max(vec3(cur_raw) - vec3(op_max) * 1.18, vec3(0.0)) * exp_scale;
+                        // Require orange/yellow fire blackbody spectrum (G/R >= ~0.16..0.32) so pure
+                        // crimson HDR blood bursts (Vicar Amelia / Visceral Attacks, G/R ~ 0.03)
+                        // never falsely trigger convective fire heat haze.
+                        const mediump float gr_ratio = fire_delta.g / max(fire_delta.r, 0.02);
                         const mediump float f_warm = smoothstep(1.30, 2.25, fire_delta.r / max(fire_delta.b, 0.02)) *
-                                             smoothstep(1.00, 1.28, fire_delta.r / max(fire_delta.g, 0.02));
+                                                     smoothstep(1.00, 1.28, fire_delta.r / max(fire_delta.g, 0.02)) *
+                                                     smoothstep(0.14, 0.30, gr_ratio);
                         fire_a = clamp(smoothstep(0.30, 2.00, fire_delta.r) * f_warm, 0.0, 1.0);
                     }
                 }

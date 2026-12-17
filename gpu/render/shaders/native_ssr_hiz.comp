@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Native Vulkan 1.3 Compute Hi-Z Min-Depth Pyramid Generator (Single-Pass LDS SPD).
+// Builds 5 half..1/32 Min-Z mips from Bloodborne's full-resolution depth buffer in ONE dispatch:
+// each 16x16 workgroup reduces a 64x64 full-res tile into 32x32 (mip 0), 16x16 (mip 1),
+// 8x8 (mip 2), 4x4 (mip 3), and 2x2 (mip 4) using 1.1 KiB LDS (zero bank conflicts).
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D full_depth_tex;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_mip0;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip1;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip2;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip3;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_mip4;
+
+layout(push_constant) uniform SsrHiZPush {
+    uvec2 mip0_size;
+    uvec2 mip1_size;
+    uvec2 mip2_size;
+    uvec2 mip3_size;
+    uvec2 mip4_size;
+    uint gen_mips; // 1..5
+    uint pad0;
+} pc;
+
+shared float lds[16][17];
+
+float SampleMin2x2(uvec2 p0, ivec2 src_sz, vec2 scale) {
+    // Map logical mip0 pixel (2x2 full-res block) cleanly onto full_depth_tex dimensions so
+    // reduced upscaler proxies and odd resolutions stay 100% conservative (min depth).
+    const ivec2 src_max = max(src_sz - ivec2(1), ivec2(0));
+    const vec2 f0 = vec2(p0) * scale;
+    const ivec2 c0 = clamp(ivec2(f0), ivec2(0), src_max);
+    const ivec2 c1 = clamp(ivec2(f0 + vec2(scale.x * 0.5, 0.0)), ivec2(0), src_max);
+    const ivec2 c2 = clamp(ivec2(f0 + vec2(0.0, scale.y * 0.5)), ivec2(0), src_max);
+    const ivec2 c3 = clamp(ivec2(f0 + scale * 0.5), ivec2(0), src_max);
+    const float d0 = texelFetch(full_depth_tex, c0, 0).r;
+    const float d1 = texelFetch(full_depth_tex, c1, 0).r;
+    const float d2 = texelFetch(full_depth_tex, c2, 0).r;
+    const float d3 = texelFetch(full_depth_tex, c3, 0).r;
+    return min(min(d0, d1), min(d2, d3));
+}
+
+void main() {
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uvec2 wg = gl_WorkGroupID.xy;
+
+    const ivec2 src_sz = max(textureSize(full_depth_tex, 0), ivec2(1));
+    const vec2 scale = vec2(src_sz) / max(vec2(pc.mip0_size), vec2(1.0));
+
+    // Mip 0: 32x32 per workgroup (2x2 per thread).
+    const uvec2 base0 = wg * 32u + uvec2(lx * 2u, ly * 2u);
+    const uvec2 p00 = min(base0 + uvec2(0u, 0u), pc.mip0_size - 1u);
+    const uvec2 p10 = min(base0 + uvec2(1u, 0u), pc.mip0_size - 1u);
+    const uvec2 p01 = min(base0 + uvec2(0u, 1u), pc.mip0_size - 1u);
+    const uvec2 p11 = min(base0 + uvec2(1u, 1u), pc.mip0_size - 1u);
+
+    const float d00 = SampleMin2x2(p00, src_sz, scale);
+    const float d10 = SampleMin2x2(p10, src_sz, scale);
+    const float d01 = SampleMin2x2(p01, src_sz, scale);
+    const float d11 = SampleMin2x2(p11, src_sz, scale);
+
+    if (base0.x < pc.mip0_size.x && base0.y < pc.mip0_size.y) {
+        imageStore(dst_mip0, ivec2(base0), vec4(d00, 0.0, 0.0, 0.0));
+    }
+    if (base0.x + 1u < pc.mip0_size.x && base0.y < pc.mip0_size.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 0u)), vec4(d10, 0.0, 0.0, 0.0));
+    }
+    if (base0.x < pc.mip0_size.x && base0.y + 1u < pc.mip0_size.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(0u, 1u)), vec4(d01, 0.0, 0.0, 0.0));
+    }
+    if (base0.x + 1u < pc.mip0_size.x && base0.y + 1u < pc.mip0_size.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 1u)), vec4(d11, 0.0, 0.0, 0.0));
+    }
+
+    if (pc.gen_mips < 2u) {
+        return;
+    }
+
+    // Mip 1: 16x16 per workgroup (register reduction).
+    const float v1 = min(min(d00, d10), min(d01, d11));
+    const uvec2 p1 = wg * 16u + uvec2(lx, ly);
+    if (p1.x < pc.mip1_size.x && p1.y < pc.mip1_size.y) {
+        imageStore(dst_mip1, ivec2(p1), vec4(v1, 0.0, 0.0, 0.0));
+    }
+    lds[ly][lx] = v1;
+    barrier();
+
+    if (pc.gen_mips < 3u) {
+        return;
+    }
+
+    // Mip 2: 8x8 per workgroup.
+    if (lx < 8u && ly < 8u) {
+        const float v2 = min(min(lds[ly * 2u][lx * 2u], lds[ly * 2u][lx * 2u + 1u]),
+                             min(lds[ly * 2u + 1u][lx * 2u], lds[ly * 2u + 1u][lx * 2u + 1u]));
+        const uvec2 p2 = wg * 8u + uvec2(lx, ly);
+        if (p2.x < pc.mip2_size.x && p2.y < pc.mip2_size.y) {
+            imageStore(dst_mip2, ivec2(p2), vec4(v2, 0.0, 0.0, 0.0));
+        }
+        lds[ly][lx] = v2;
+    }
+    barrier();
+
+    if (pc.gen_mips < 4u) {
+        return;
+    }
+
+    // Mip 3: 4x4 per workgroup.
+    if (lx < 4u && ly < 4u) {
+        const float v3 = min(min(lds[ly * 2u][lx * 2u], lds[ly * 2u][lx * 2u + 1u]),
+                             min(lds[ly * 2u + 1u][lx * 2u], lds[ly * 2u + 1u][lx * 2u + 1u]));
+        const uvec2 p3 = wg * 4u + uvec2(lx, ly);
+        if (p3.x < pc.mip3_size.x && p3.y < pc.mip3_size.y) {
+            imageStore(dst_mip3, ivec2(p3), vec4(v3, 0.0, 0.0, 0.0));
+        }
+        lds[ly][lx] = v3;
+    }
+    barrier();
+
+    if (pc.gen_mips < 5u) {
+        return;
+    }
+
+    // Mip 4: 2x2 per workgroup.
+    if (lx < 2u && ly < 2u) {
+        const float v4 = min(min(lds[ly * 2u][lx * 2u], lds[ly * 2u][lx * 2u + 1u]),
+                             min(lds[ly * 2u + 1u][lx * 2u], lds[ly * 2u + 1u][lx * 2u + 1u]));
+        const uvec2 p4 = wg * 2u + uvec2(lx, ly);
+        if (p4.x < pc.mip4_size.x && p4.y < pc.mip4_size.y) {
+            imageStore(dst_mip4, ivec2(p4), vec4(v4, 0.0, 0.0, 0.0));
+        }
+    }
+}

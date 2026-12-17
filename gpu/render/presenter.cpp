@@ -550,7 +550,7 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
                                     BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
     const bool pure_ui_hdr =
         frame->is_hdr && hdr_native_pref && !use_native_hdr &&
-        bb_settings.native_postfx.load(std::memory_order_relaxed) &&
+        BbSettings::NativePostFxActive() &&
         attribute.attrib.pixel_format != BbVideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
     const u32 hdr_mode =
         !frame->is_hdr
