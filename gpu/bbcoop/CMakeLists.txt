@@ -197,8 +197,8 @@ if (WIN32)
         pthread
     )
 else()
-    if (EXISTS "/home/kekw3/Documents/BloodBorne/AI_WORK_FOR_PORTING/toolchain/sysroot/usr/lib")
-        target_link_directories(bbcoop PRIVATE "/home/kekw3/Documents/BloodBorne/AI_WORK_FOR_PORTING/toolchain/sysroot/usr/lib")
+    if (EXISTS "/mnt/SSD2/Bloodborne_Vulkan_Project/AI_WORK_FOR_PORTING/toolchain/sysroot/usr/lib")
+        target_link_directories(bbcoop PRIVATE "/mnt/SSD2/Bloodborne_Vulkan_Project/AI_WORK_FOR_PORTING/toolchain/sysroot/usr/lib")
     endif()
     target_link_options(bbcoop PRIVATE -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--no-undefined)
     set_target_properties(bbcoop PROPERTIES

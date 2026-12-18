@@ -1326,10 +1326,14 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 }
             }
 
-            if (const auto* csm_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-                csm_ps && csm_ps->pgm_hash == 0x00000000f55643deULL &&
-                r.runtime.CsmDynamicOverlayReady() && active_state) [[unlikely]] {
-                r.DrawCsmDynamicOverlay(pipeline, *active_state);
+            if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+                post_ps && active_state) {
+                if (post_ps->pgm_hash == 0x00000000f55643deULL &&
+                    r.runtime.CsmDynamicOverlayReady()) [[unlikely]] {
+                    r.DrawCsmDynamicOverlay(pipeline, *active_state);
+                } else if (post_ps->pgm_hash == 0x000000003fe9e964ULL) [[unlikely]] {
+                    r.MaybeCaptureNativeSsrInputs(pipeline, *active_state);
+                }
             }
 
             {
@@ -2456,10 +2460,14 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         }
     }
 
-    if (const auto* csm_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        csm_ps && csm_ps->pgm_hash == 0x00000000f55643deULL &&
-        r.runtime.CsmDynamicOverlayReady() && active_state) [[unlikely]] {
-        r.DrawCsmDynamicOverlay(pipeline, *active_state);
+    if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        post_ps && active_state) {
+        if (post_ps->pgm_hash == 0x00000000f55643deULL &&
+            r.runtime.CsmDynamicOverlayReady()) [[unlikely]] {
+            r.DrawCsmDynamicOverlay(pipeline, *active_state);
+        } else if (post_ps->pgm_hash == 0x000000003fe9e964ULL) [[unlikely]] {
+            r.MaybeCaptureNativeSsrInputs(pipeline, *active_state);
+        }
     }
 
     {

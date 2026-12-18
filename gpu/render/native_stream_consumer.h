@@ -35,7 +35,6 @@ inline bool IsSpecialStageBInterceptPs(u64 ps_hash) noexcept {
            ps_hash == 0x0000000011ffdfb5ULL || // Bilateral Shadow Blur Compute HLE
            ps_hash == 0x0000000038d65b32ULL || // Display Gamma LUT1D PassFusion
            ps_hash == 0x00000000abf92450ULL || // Dead Yebis2 MotionBlurDilateVelocity skip
-           ps_hash == 0x000000003fe9e964ULL || // Native Vulkan 1.3 Hi-Z SSR G-Buffer capture
            ps_hash == 0x0000000032e47788ULL || // SSGI, Native SSR & Fire Heat Haze HDR capture
            ps_hash == 0x00000000e55e45ebULL || // Pack #6: Half-Res FP16 LightShaft Compute HLE
            ps_hash == 0x0000000086e96401ULL;   // Pack #6: 1:1 SampleColor1 DMA Copy HLE

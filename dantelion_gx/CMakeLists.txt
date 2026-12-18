@@ -152,7 +152,7 @@ endif()
 # ----------------------------------------------------------------------------
 # Optional Live Combat Differential Test Runner (`gx_live_combat_test`, Linux)
 # ----------------------------------------------------------------------------
-set(BBHOST_ROOT "/home/kekw3/Documents/BloodBorne/AI_WORK_FOR_PORTING/bbhost" CACHE PATH "Path to bbhost")
+set(BBHOST_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../AI_WORK_FOR_PORTING/bbhost" CACHE PATH "Path to bbhost")
 if(UNIX AND EXISTS "${BBHOST_ROOT}/src/core/elf.cpp")
     add_executable(gx_live_combat_test
         tests/gx_live_combat_test.cpp

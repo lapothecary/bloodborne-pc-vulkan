@@ -286,7 +286,7 @@ void TestLiveLoopbackHttp(const std::filesystem::path& db_path) {
 int main(int argc, char** argv) {
     const std::filesystem::path db_path =
         (argc > 1) ? std::filesystem::path(argv[1])
-                   : std::filesystem::path("/home/kekw3/Documents/BloodBorne/bb_vulkan/data/chalice_glyphs.json");
+                   : std::filesystem::path("/mnt/SSD2/Bloodborne_Vulkan_Project/bb_vulkan/data/chalice_glyphs.json");
     TestFormDataV5Packing();
     TestGlyphValidation();
     TestCatalogAndIsaacFallback(db_path);

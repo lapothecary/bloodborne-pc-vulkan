@@ -54,5 +54,7 @@ void main() {
     for (uint k = 2u; k < 13u; ++k) {
         acc += s_taps[k].z * textureLod(src_tex, uv0 + s_taps[k].xy, 0.0).rg;
     }
-    imageStore(dst_img, px, vec4(acc, 0.0, 0.0));
+    const vec2 safe_acc = mix(clamp(acc, vec2(-65000.0), vec2(65000.0)), vec2(0.0),
+                              bvec2(isnan(acc.x) || isinf(acc.x), isnan(acc.y) || isinf(acc.y)));
+    imageStore(dst_img, px, vec4(safe_acc, 0.0, 0.0));
 }

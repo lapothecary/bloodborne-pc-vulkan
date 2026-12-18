@@ -651,6 +651,9 @@ boost::container::static_vector<vk::DynamicState, 32> DynamicStates(const Instan
     if (instance.IsDynamicColorWriteMaskSupported()) {
         states.push_back(vk::DynamicState::eColorWriteMaskEXT);
     }
+    if (instance.IsAttachmentFeedbackLoopLayoutSupported()) {
+        states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
+    }
     if (instance.IsVertexInputDynamicState()) {
         states.push_back(vk::DynamicState::eVertexInputEXT);
     } else if (has_vertex_bindings) {

@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-ROOT = Path("/home/kekw3/Documents/BloodBorne/bb_vulkan")
+ROOT = Path("/mnt/SSD2/Bloodborne_Vulkan_Project/bb_vulkan")
 BOOT_BIN = ROOT / "out/boot.bin"
 BOOT_BIAS = 0x741668
 REGISTRY_CPP = ROOT / "gpu/cloth_exp/cloth_exp_registry.cpp"

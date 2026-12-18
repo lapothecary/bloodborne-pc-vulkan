@@ -1225,6 +1225,7 @@ void PatchImage(unsigned char* image, u64 size) {
     if (env_mods && (std::strcmp(env_mods, "0") == 0 ||
                      std::strcmp(env_mods, "none") == 0 ||
                      std::strcmp(env_mods, "off") == 0)) {
+        BbSettings::SetNativePostFxPipelineAvailable(false);
         std::printf("[bb_vulkan] Golden Engine C++20 disabled (BB_GX_MODULES=%s)\n", env_mods);
         std::fflush(stdout);
         return;

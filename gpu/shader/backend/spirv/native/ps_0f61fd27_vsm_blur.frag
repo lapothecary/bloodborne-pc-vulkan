@@ -55,5 +55,7 @@ void main() {
     for (uint k = 2u; k < 13u; ++k) {
         acc += sample_tap(d0 + (k << 2u), uv0, scale);
     }
-    frag_color0 = acc;
+    const vec2 safe_rg = mix(clamp(acc.rg, vec2(-65000.0), vec2(65000.0)), vec2(0.0),
+                             bvec2(isnan(acc.x) || isinf(acc.x), isnan(acc.y) || isinf(acc.y)));
+    frag_color0 = vec4(safe_rg, 0.0, 0.0);
 }

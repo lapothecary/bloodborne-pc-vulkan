@@ -296,6 +296,14 @@ bool IsOpt80SsrFiniteClampShaderHash(u64 pgm_hash) noexcept {
     return pgm_hash == 0x000000006c2323c2ULL;
 }
 
+bool IsOpt81CsmBlendAndVsmClampShaderHash(u64 pgm_hash) noexcept {
+    // ps_f55643de: seamless CSM cascade-border blending (v1.3.2);
+    // ps_1ae03d75 / ps_0f61fd27: PS4 FP16 finite saturation & NaN/Inf guard for R16G16Sfloat VSM.
+    return pgm_hash == 0x00000000f55643deULL ||
+           pgm_hash == 0x000000001ae03d75ULL ||
+           pgm_hash == 0x000000000f61fd27ULL;
+}
+
 std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
     const bool hw_interp = Shader::Backend::SPIRV::HwInterpEnabled();
     const bool fast_fp = Shader::Backend::SPIRV::FastFpEnabled();
@@ -312,12 +320,15 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
         if (fast_fp) {
             prefix = use_native_prefix
                          ? (has_native
-                                ? (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
-                                       ? "opt80"
-                                       : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
-                                              ? "opt79"
-                                              : (IsOpt78ExactBlur13ShaderHash(pgm_hash) ? "opt78"
-                                                                                        : "opt77")))
+                                ? (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
+                                       ? "opt81"
+                                       : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
+                                              ? "opt80"
+                                              : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
+                                                     ? "opt79"
+                                                     : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
+                                                            ? "opt78"
+                                                            : "opt77"))))
                                 : (IsOpt63GlowOptShaderHash(pgm_hash)
                                        ? "opt63"
                                        : (IsOpt56Pack5ShaderHash(pgm_hash)
@@ -357,20 +368,27 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                          : (ltb_patched ? "opt6_ltb2" : "opt6_nonat");
         } else {
             prefix = (native_sh && has_native)
-                         ? (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
-                                ? "opt80_strict"
-                                : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
-                                       ? "opt79_strict"
-                                       : (IsOpt78ExactBlur13ShaderHash(pgm_hash) ? "opt78_strict"
-                                                                                 : "opt74_strict")))
+                         ? (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
+                                ? "opt81_strict"
+                                : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
+                                       ? "opt80_strict"
+                                       : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
+                                              ? "opt79_strict"
+                                              : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
+                                                     ? "opt78_strict"
+                                                     : "opt74_strict"))))
                          : (ltb_patched ? "opt3_ltb2" : "opt3_strict");
         }
     } else if (fast_fp) {
-        prefix = (native_sh && IsOpt80SsrFiniteClampShaderHash(pgm_hash))
-                     ? "opt2_r4"
-                     : ((native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash))
-                            ? "opt2_r3"
-                            : (ltb_patched ? "opt2_ltb2" : "opt2_r2"));
+        prefix = (native_sh && IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash))
+                     ? "opt2_r5"
+                     : ((native_sh && IsOpt80SsrFiniteClampShaderHash(pgm_hash))
+                            ? "opt2_r4"
+                            : ((native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash))
+                                   ? "opt2_r3"
+                                   : (ltb_patched ? "opt2_ltb2" : "opt2_r2")));
+    } else if (native_sh && IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)) {
+        prefix = "opt1_r4";
     } else if (native_sh && IsOpt80SsrFiniteClampShaderHash(pgm_hash)) {
         prefix = "opt1_r3";
     } else if (native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash)) {

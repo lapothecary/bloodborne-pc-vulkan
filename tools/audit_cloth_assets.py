@@ -16,7 +16,7 @@ import struct
 import sys
 import zlib
 
-GAME_ROOT = "/home/kekw3/Documents/BloodBorne/CUSA03173/dvdroot_ps4"
+GAME_ROOT = "/mnt/SSD2/Bloodborne_Vulkan_Project/CUSA03173/dvdroot_ps4"
 
 
 def parse_hkx_packfile(hkx: bytes):

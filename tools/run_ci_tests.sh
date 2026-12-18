@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-NINJA_BIN="${NINJA:-$(command -v ninja || echo /home/kekw3/Documents/BloodBorne/AI_WORK_FOR_PORTING/toolchain/bin/ninja)}"
+NINJA_BIN="${NINJA:-$(command -v ninja || echo /mnt/SSD2/Bloodborne_Vulkan_Project/AI_WORK_FOR_PORTING/toolchain/bin/ninja)}"
 CC_BIN="${CC:-$(command -v gcc-14 || command -v gcc)}"
 BUILD_GPU="${BUILD_GPU:-$ROOT/build_gpu}"
 LIBBBGPU="${LIBBBGPU:-$ROOT/out/gpu/libbbgpu.so}"

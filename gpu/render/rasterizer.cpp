@@ -4394,6 +4394,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             scheduler.FlushReorderBuckets();
         }
         runtime.FlushBarriers();
+        if (!scheduler.IsRendering()) {
+            last_begin_memo_hit = false;
+        }
     }
 
     ScaleToTarget(pipeline);
@@ -4922,41 +4925,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         runtime.CsmDynamicOverlayReady()) [[unlikely]] {
         DrawCsmDynamicOverlay(pipeline, state);
     }
-    if (ps_info_sort && ps_info_sort->pgm_hash == 0x000000003fe9e964ULL && native_ssr &&
-        BbSettings::EffectiveSsrMode() > 0 && state.num_color_attachments > 0u &&
-        cb_descs[0].first && ps_info_sort->buffers.size() >= 2u && buffer_infos.size() >= 2u) {
-        auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
-        const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
-        const bool is_main_scene =
-            (base_sz.width == 0u || base_sz.height == 0u) ||
-            SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
-                                             base_sz.width, base_sz.height);
-        if (is_main_scene) {
-            vk::ImageView ps_imgs[8]{};
-            u32 img_count = 0u;
-            for (u32 wi = 0u; wi < set_write_index; ++wi) {
-                const auto& w = set_writes[wi];
-                if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo &&
-                    img_count < 8u) {
-                    ps_imgs[img_count++] = w.pImageInfo->imageView;
-                }
-            }
-            if (img_count >= 6u) {
-                // ps_3fe9e964 (GXLightDeferredAO): ps_imgs[0..5] = gloss, depth, normal, spec,
-                // ao, env; buffer_infos[0] = ssbo_1 (cbSceneParam), buffer_infos[1] = ssbo_2 (ao_w).
-                native_ssr_inputs.gloss_view = ps_imgs[0];
-                native_ssr_inputs.depth_view = ps_imgs[1];
-                native_ssr_inputs.normal_view = ps_imgs[2];
-                native_ssr_inputs.spec_view = ps_imgs[3];
-                native_ssr_inputs.ao_view = ps_imgs[4];
-                native_ssr_inputs.env_view = ps_imgs[5];
-                native_ssr_inputs.ssbo1_info = buffer_infos[0];
-                native_ssr_inputs.ssbo2_info = buffer_infos[1];
-                native_ssr_inputs.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
-                native_ssr_inputs.d1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
-                native_ssr_inputs.valid = true;
-            }
-        }
+    if (ps_info_sort && ps_info_sort->pgm_hash == 0x000000003fe9e964ULL) [[unlikely]] {
+        MaybeCaptureNativeSsrInputs(pipeline, state);
     }
     if (ps_info_sort && ps_info_sort->pgm_hash == 0x0000000032e47788ULL && native_postfx &&
         state.num_color_attachments > 0u && cb_descs[0].first) {
@@ -5453,6 +5423,32 @@ u8 Rasterizer::ComputeFullscreenOverwriteMask(const GraphicsPipeline* pipeline,
         if ((u32(key.write_masks[cb]) & req_mask) != req_mask) {
             continue;
         }
+        // Never emit LOAD_OP_DONT_CARE if any bound sampled image aliases this attachment's
+        // VkImage backing or guest VRAM range (protects AMD RADV / Intel Arc tile/DCC state).
+        bool aliased_sample = img.binding.is_bound != 0u;
+        if (!aliased_sample) {
+            const VAddr cb_addr = img.info.guest_address;
+            const VAddr cb_end = cb_addr + img.info.guest_size;
+            for (const auto bid : bound_images) {
+                if (!bid || bid == cb_descs[cb].first) {
+                    continue;
+                }
+                const auto& bimg = texture_cache.GetImageUntouched(bid);
+                if (!bimg.binding.is_bound) {
+                    continue;
+                }
+                if ((img.backing && bimg.backing == img.backing) ||
+                    (cb_addr != 0u && bimg.info.guest_address != 0u &&
+                     bimg.info.guest_address < cb_end &&
+                     cb_addr < bimg.info.guest_address + bimg.info.guest_size)) {
+                    aliased_sample = true;
+                    break;
+                }
+            }
+        }
+        if (aliased_sample) {
+            continue;
+        }
         candidate_mask |= u8(1u << cb);
     }
     if (candidate_mask == 0) {
@@ -5816,6 +5812,52 @@ u8 Rasterizer::ComputeFullscreenOverwriteMask(const GraphicsPipeline* pipeline,
     return covered ? candidate_mask : 0;
 }
 
+void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
+                                             const RenderState& state) {
+    if (!pipeline || !native_ssr || BbSettings::EffectiveSsrMode() <= 0 ||
+        state.num_color_attachments == 0u || !cb_descs[0].first) {
+        return;
+    }
+    const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!ps_info || ps_info->pgm_hash != 0x000000003fe9e964ULL || ps_info->buffers.size() < 2u ||
+        buffer_infos.size() < 2u) {
+        return;
+    }
+    auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+    const bool is_main_scene =
+        (base_sz.width == 0u || base_sz.height == 0u) ||
+        SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
+                                         base_sz.width, base_sz.height);
+    if (!is_main_scene) {
+        return;
+    }
+    vk::ImageView ps_imgs[8]{};
+    u32 img_count = 0u;
+    for (u32 wi = 0u; wi < set_write_index; ++wi) {
+        const auto& w = set_writes[wi];
+        if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo &&
+            img_count < 8u) {
+            ps_imgs[img_count++] = w.pImageInfo->imageView;
+        }
+    }
+    if (img_count >= 6u) {
+        // ps_3fe9e964 (GXLightDeferredAO): ps_imgs[0..5] = gloss, depth, normal, spec,
+        // ao, env; buffer_infos[0] = ssbo_1 (cbSceneParam), buffer_infos[1] = ssbo_2 (ao_w).
+        native_ssr_inputs.gloss_view = ps_imgs[0];
+        native_ssr_inputs.depth_view = ps_imgs[1];
+        native_ssr_inputs.normal_view = ps_imgs[2];
+        native_ssr_inputs.spec_view = ps_imgs[3];
+        native_ssr_inputs.ao_view = ps_imgs[4];
+        native_ssr_inputs.env_view = ps_imgs[5];
+        native_ssr_inputs.ssbo1_info = buffer_infos[0];
+        native_ssr_inputs.ssbo2_info = buffer_infos[1];
+        native_ssr_inputs.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+        native_ssr_inputs.d1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
+        native_ssr_inputs.valid = true;
+    }
+}
+
 void Rasterizer::MaybeCapturePreVfxHdr(const GraphicsPipeline* pipeline, const RenderState& state) {
     if (!heat_haze_capture_armed || !pipeline || !native_postfx ||
         state.num_color_attachments == 0u || !cb_descs[0].first) {
@@ -5910,7 +5952,8 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         const char* env = std::getenv("BB_DYNAMIC_STATE_ALWAYS");
         return env && env[0] == '1';
     }();
-    const bool will_begin = !last_begin_memo_hit && scheduler.WillBeginRendering(state);
+    const bool will_begin =
+        !scheduler.IsRendering() || (!last_begin_memo_hit && scheduler.WillBeginRendering(state));
     if (dynamic_always) {
         scheduler.GetDynamicState().Invalidate();
     } else if (will_begin) {

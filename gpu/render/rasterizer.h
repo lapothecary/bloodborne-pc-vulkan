@@ -1810,6 +1810,7 @@ private:
     std::unique_ptr<class NativePostFx> native_postfx; ///< Remaster v2: native Vulkan 1.3 PostFX (A/B vs Yebis2)
     std::unique_ptr<NativeSsr> native_ssr; ///< Native Vulkan 1.3 Compute Hi-Z SSR (pre-VFX current-frame)
     NativeSsrInputs native_ssr_inputs{};   ///< G-Buffer/IBL views & cbSceneParam captured on ps_3fe9e964
+    void MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline, const RenderState& state);
     bool heat_haze_capture_armed = false; ///< Armed after GXLightComposite; captures pre-VFX HDR right before first GXFfx particle draw
     void MaybeCapturePreVfxHdr(const GraphicsPipeline* pipeline, const RenderState& state);
     std::unique_ptr<class VsmBlurBatcher> vsm_blur_batcher; ///< Pack #4 v2: Deferred Single-Wave Compute VSM blur batcher

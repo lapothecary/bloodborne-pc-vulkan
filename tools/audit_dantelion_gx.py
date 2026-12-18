@@ -26,7 +26,7 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-ROOT = Path("/home/kekw3/Documents/BloodBorne/bb_vulkan")
+ROOT = Path("/mnt/SSD2/Bloodborne_Vulkan_Project/bb_vulkan")
 EBOOT_BIN = Path("/home/kekw3/Documents/bloodborne engine decompile project/original file/eboot.bin")
 EBOOT_FILE_OFFSET = 0x4000
 
@@ -35,7 +35,7 @@ IMPORTS_H = ROOT / "dantelion_gx/include/gx_eboot_external_imports.h"
 GOLDEN_CPP = ROOT / "gpu/shim/bb_golden_engine.cpp"
 SRC_DIR = ROOT / "dantelion_gx/src"
 OBJ_DIR = ROOT / "dantelion_gx/build/CMakeFiles/bb_gx_engine_native.dir/src"
-CLANGXX = Path("/home/kekw3/Documents/BloodBorne/AI_WORK_FOR_PORTING/toolchain/bin/clang++")
+CLANGXX = Path("/mnt/SSD2/Bloodborne_Vulkan_Project/AI_WORK_FOR_PORTING/toolchain/bin/clang++")
 if not CLANGXX.exists():
     CLANGXX = Path("clang++")
 

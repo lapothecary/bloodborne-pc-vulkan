@@ -775,8 +775,8 @@ void DefineTexts() {
 
     // Page 3: System -> Graphics (11 rendering/quality items, 0 scroll via ControllSetting layout).
     page("Graphics", "Графика",
-         "Anti-Aliasing, Upscaler (DLSS/FSR/XeSS), Sharpness, Frame Gen, Textures, Shadows, LOD & Cloth",
-         "Сглаживание, апскейлер (DLSS/FSR/XeSS), резкость, генерация кадров, текстуры, тени, LOD и ткань",
+         "Anti-Aliasing, Upscaler (DLSS/FSR/TAA), Sharpness, Frame Gen, Textures, Shadows, LOD & Cloth",
+         "Сглаживание, апскейлер (DLSS/FSR/TAA), резкость, генерация кадров, текстуры, тени, LOD и ткань",
          ControlsLayout);
     for (int slot = 0; slot < GraphicsPageItemCount; ++slot) {
         pages.back().rows.push_back(
