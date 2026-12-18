@@ -392,6 +392,9 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
                                  sizeof(PushConstants1D), &pc);
             cmdbuf.dispatch(gx, gy, 1u);
         });
+        // Vulkan 1.3 §14.2.7: eCompute push constants are layout-incompatible with
+        // AllGraphicsStageBits and disturb graphics push-constant banks on shared-bank GPUs.
+        scheduler.BumpPushConstantsEpoch();
 
         if (is_h && !logged_h) {
             logged_h = true;
@@ -454,6 +457,9 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
                                  sizeof(PushConstants2D), &pc);
             cmdbuf.dispatch(gx, gy, 1u);
         });
+        // Vulkan 1.3 §14.2.7: eCompute push constants are layout-incompatible with
+        // AllGraphicsStageBits and disturb graphics push-constant banks on shared-bank GPUs.
+        scheduler.BumpPushConstantsEpoch();
 
         static u32 logged_halo_mask = 0u;
         const u32 hbit = 1u << std::min(pc.halo, 31u);

@@ -527,7 +527,16 @@ void Rasterizer::EmitVertexBuffers() {
     const u32 attr_cnt = memo ? memo->count : static_cast<u32>(v.attributes.size());
     const auto* const buf_ptr = memo ? memo->host_buffers.data() : v.host_buffers.data();
     const auto* const off_ptr = memo ? memo->host_offsets.data() : v.host_offsets.data();
-    if (dynamic_input && StageBFastBind()) {
+    // Guard vkCmdSetVertexInputEXT / vkCmdBindVertexBuffers skipping to NVIDIA (0x10de) by
+    // default: Intel Arc Windows drivers (101.9175) and RADV can lose dynamic vertex input state
+    // when skipped across pipeline binds or render-pass boundaries (zero-copy CPU memos stay ON).
+    static const bool vtx_cmd_dedup = [this] {
+        if (const char* env = std::getenv("BB_VTX_IDX_DEDUP")) {
+            return env[0] != '0';
+        }
+        return instance.GetVendorID() == 0x10de;
+    }();
+    if (dynamic_input && StageBFastBind() && vtx_cmd_dedup) {
         auto& d = GetVtxIdxDedup(scheduler.ActiveReorderBucket());
         const u64 cur_epoch = scheduler.DescriptorStateEpoch();
         const bool same_epoch = (d.sched == &scheduler && d.vtx_epoch == cur_epoch);
@@ -1317,7 +1326,13 @@ void Rasterizer::BindIndexBuffer(u32 index_offset) {
 }
 
 void Rasterizer::EmitIndexBuffer() {
-    if (StageBFastBind()) {
+    static const bool ib_cmd_dedup = [this] {
+        if (const char* env = std::getenv("BB_VTX_IDX_DEDUP")) {
+            return env[0] != '0';
+        }
+        return instance.GetVendorID() == 0x10de;
+    }();
+    if (StageBFastBind() && ib_cmd_dedup) {
         auto& d = GetVtxIdxDedup(scheduler.ActiveReorderBucket());
         const u64 cur_epoch = scheduler.DescriptorStateEpoch();
         if (d.sched == &scheduler && d.ib_emit_epoch == cur_epoch &&

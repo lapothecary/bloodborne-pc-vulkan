@@ -1195,6 +1195,27 @@ void VkMtDirectRecorder::PushGraphicsResources(
         return;
     }
 
+    static const bool delta_push_safe = [this] {
+        if (const char* env = std::getenv("BB_DELTA_PUSH_DESC")) {
+            return env[0] != '0';
+        }
+        return instance.GetVendorID() == 0x10de;
+    }();
+    if (!delta_push_safe) {
+        w->active_cmdbuf.pushConstants(layout, AllGraphicsStageBits, 0u, sizeof(push_data),
+                                       &push_data);
+        if (uses_push_descriptors && !set_writes.empty()) {
+            w->active_cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0,
+                                                  set_writes);
+            u64 total_slots = 0;
+            for (const auto& write : set_writes) {
+                total_slots += write.descriptorCount;
+            }
+            w->local_stats.desc_push_total += total_slots;
+        }
+        return;
+    }
+
     auto& tracker = w->push_tracker;
     tracker.OnDraw(&scheduler, w->desc_epoch_counter, w->desc_epoch_counter, layout);
 
@@ -4490,9 +4511,15 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                         }
                     }
 
+                    static const bool vtx_idx_cmd_dedup = [this] {
+                        if (const char* env = std::getenv("BB_VTX_IDX_DEDUP")) {
+                            return env[0] != '0';
+                        }
+                        return instance.GetVendorID() == 0x10de;
+                    }();
                     if (dynamic_vertex_input) {
                         const bool same_layout =
-                            has_prev_vb_state &&
+                            vtx_idx_cmd_dedup && has_prev_vb_state &&
                             vb_bindings.size() == prev_vb_bindings.size() &&
                             vb_attrs.size() == prev_vb_attrs.size() &&
                             std::memcmp(vb_bindings.data(), prev_vb_bindings.data(),
@@ -4505,11 +4532,14 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                                     vb_bindings.data(), vb_bindings.size()},
                                 std::span<const vk::VertexInputAttributeDescription2EXT>{
                                     vb_attrs.data(), vb_attrs.size()});
-                            prev_vb_bindings = vb_bindings;
-                            prev_vb_attrs = vb_attrs;
+                            if (vtx_idx_cmd_dedup) {
+                                prev_vb_bindings = vb_bindings;
+                                prev_vb_attrs = vb_attrs;
+                            }
                         }
                         const bool same_bufs =
-                            has_prev_vb_state && host_vbs.size() == prev_vb_bufs.size() &&
+                            vtx_idx_cmd_dedup && has_prev_vb_state &&
+                            host_vbs.size() == prev_vb_bufs.size() &&
                             std::memcmp(host_vbs.data(), prev_vb_bufs.data(),
                                         host_vbs.size() * sizeof(vk::Buffer)) == 0 &&
                             std::memcmp(host_offs.data(), prev_vb_offs.data(),
@@ -4517,13 +4547,15 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                         if (num_vbs != 0u && !same_bufs) {
                             w.active_cmdbuf.bindVertexBuffers(0, num_vbs, host_vbs.data(),
                                                               host_offs.data());
-                            prev_vb_bufs = host_vbs;
-                            prev_vb_offs = host_offs;
-                        } else if (num_vbs == 0u) {
+                            if (vtx_idx_cmd_dedup) {
+                                prev_vb_bufs = host_vbs;
+                                prev_vb_offs = host_offs;
+                            }
+                        } else if (num_vbs == 0u && vtx_idx_cmd_dedup) {
                             prev_vb_bufs.clear();
                             prev_vb_offs.clear();
                         }
-                        has_prev_vb_state = true;
+                        has_prev_vb_state = vtx_idx_cmd_dedup;
                     } else if (num_vbs != 0u) {
                         w.active_cmdbuf.bindVertexBuffers2(0, num_vbs, host_vbs.data(),
                                                            host_offs.data(), host_sizes.data(),
@@ -4532,14 +4564,16 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
 
                     // Bind Index Buffer
                     if (dp.is_indexed) {
-                        if (ib_buf != prev_ib_buf || ib_off != prev_ib_off ||
+                        if (!vtx_idx_cmd_dedup || ib_buf != prev_ib_buf || ib_off != prev_ib_off ||
                             index16 != prev_ib_16) {
                             w.active_cmdbuf.bindIndexBuffer(
                                 ib_buf, ib_off,
                                 index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32);
-                            prev_ib_buf = ib_buf;
-                            prev_ib_off = ib_off;
-                            prev_ib_16 = index16;
+                            if (vtx_idx_cmd_dedup) {
+                                prev_ib_buf = ib_buf;
+                                prev_ib_off = ib_off;
+                                prev_ib_16 = index16;
+                            }
                         }
                     }
 

@@ -814,6 +814,9 @@ void VsmBlurBatcher::FlushCopyBacks(bool allow_async) {
             cmdbuf.dispatch(d.groups, d.groups, 1u);
         }
     });
+    // Vulkan 1.3 §14.2.7: eCompute push constants are layout-incompatible with
+    // AllGraphicsStageBits and disturb graphics push-constant banks on shared-bank GPUs.
+    scheduler.BumpPushConstantsEpoch();
 
     // 3. Sort by (face_id, mip, layer) so all 6 faces of each cubemap copy back in 1 vkCmdCopyImage.
     std::sort(pending_blurs.begin(), pending_blurs.end(),

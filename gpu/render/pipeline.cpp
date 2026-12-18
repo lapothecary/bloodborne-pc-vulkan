@@ -256,11 +256,22 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
         gx_direct_vk::EnabledV6Sub(gx_direct_vk::kV6Sub_StageBFastBind);
     static const bool n2_delta_desc =
         gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN2_NativeTextures);
+    // Partial vkCmdPushDescriptorSetKHR updates and cross-pass push-constant skipping cause
+    // dropped/corrupted bindings on Intel Arc Windows drivers (101.9175: G-Buffer 0 ms black
+    // screen on Arc 130T, angle-dependent light dropouts on Arc A770) and AMD RADV (Mesa 26.3.2).
+    // Keep delta tracking on NVIDIA (0x10de) and emit complete fused push descriptors + push
+    // constants on non-NVIDIA (~0.01 ms CPU delta, 0.00 ms GPU delta).
+    static const bool delta_push_safe = [this] {
+        if (const char* env = std::getenv("BB_DELTA_PUSH_DESC")) {
+            return env[0] != '0';
+        }
+        return instance.GetVendorID() == 0x10de;
+    }();
     const auto within = [](const auto* p, u32 count, const auto& array) {
         return p >= array.data() && p + count <= array.data() + array.size();
     };
 
-    const bool can_delta_track = n2_delta_desc && fast_bind && !IsCompute() &&
+    const bool can_delta_track = n2_delta_desc && fast_bind && delta_push_safe && !IsCompute() &&
                                  uses_push_descriptors && scheduler.IsRendering() &&
                                  scheduler.IsRecordingDeferred();
     if (can_delta_track) {

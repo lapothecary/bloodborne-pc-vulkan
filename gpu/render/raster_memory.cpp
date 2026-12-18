@@ -1888,6 +1888,10 @@ void Rasterizer::DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline,
 
     *patched_img_info = saved_img_info;
     bound_graphics_pipeline = vk::Pipeline{};
+    // `overlay_pipe` omits VK_DYNAMIC_STATE_VERTEX_INPUT_EXT, disturbing prior
+    // vkCmdSetVertexInputEXT state; bump the descriptor/vertex state epoch so
+    // EmitVertexBuffers re-emits vertex input state on the next draw.
+    scheduler.BumpDescriptorStateEpoch();
     scheduler.GetDynamicState().Invalidate();
 }
 
