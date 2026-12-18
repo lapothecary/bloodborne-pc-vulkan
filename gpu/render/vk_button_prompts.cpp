@@ -316,7 +316,12 @@ vk::ImageView ButtonPrompts::View(u32 icon, const VideoCore::ImageViewInfo& info
                         u32(info.mapping.a) << 24;
     auto& view = views[{icon, srgb, array, mapping}];
     if (!view) {
+        // Restrict view usage to eSampled so sRGB/BC views never inherit eStorage (VUID-02275).
+        const vk::ImageViewUsageCreateInfo sampled_usage{
+            .usage = vk::ImageUsageFlagBits::eSampled,
+        };
         auto [result, created] = instance.GetDevice().createImageViewUnique(vk::ImageViewCreateInfo{
+            .pNext = &sampled_usage,
             .image = image.image,
             .viewType = array ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D,
             .format = srgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm,
@@ -367,7 +372,13 @@ bool ButtonPrompts::EnsureUpscaleViews(Atlas& entry, VideoCore::Image& src_image
     if (entry.src_image != src_image.GetImage() || !entry.src_view) {
         entry.src_image = src_image.GetImage();
         const vk::Format raw_fmt = UnormFormat(src_image.backing->image.image_ci.format);
+        // Guest BC1/BC7 images carry eStorage | eExtendedUsage for raw compute copies; restrict
+        // the sampled source view to eSampled (VUID-VkImageViewCreateInfo-usage-02275).
+        const vk::ImageViewUsageCreateInfo sampled_usage{
+            .usage = vk::ImageUsageFlagBits::eSampled,
+        };
         auto [res, created] = device.createImageViewUnique(vk::ImageViewCreateInfo{
+            .pNext = &sampled_usage,
             .image = entry.src_image,
             .viewType = vk::ImageViewType::e2D,
             .format = raw_fmt,
@@ -581,7 +592,11 @@ vk::ImageView ButtonPrompts::AtlasView(Runtime& runtime, VideoCore::Image& image
         atlas.last_used_second = CurrentSteadySeconds();
         auto& view = atlas.views[{srgb, false, mapping}];
         if (!view) {
+            const vk::ImageViewUsageCreateInfo sampled_usage{
+                .usage = vk::ImageUsageFlagBits::eSampled,
+            };
             auto [result, created] = instance.GetDevice().createImageViewUnique(vk::ImageViewCreateInfo{
+                .pNext = &sampled_usage,
                 .image = atlas.image.image,
                 .viewType = vk::ImageViewType::e2D,
                 .format = srgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm,
@@ -818,7 +833,11 @@ vk::ImageView ButtonPrompts::UiView(Runtime& runtime, VideoCore::Image& image,
         entry.last_used_second = CurrentSteadySeconds();
         auto& view = entry.views[{srgb, false, mapping}];
         if (!view) {
+            const vk::ImageViewUsageCreateInfo sampled_usage{
+                .usage = vk::ImageUsageFlagBits::eSampled,
+            };
             auto [result, created] = instance.GetDevice().createImageViewUnique(vk::ImageViewCreateInfo{
+                .pNext = &sampled_usage,
                 .image = entry.image.image,
                 .viewType = vk::ImageViewType::e2D,
                 .format = srgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm,

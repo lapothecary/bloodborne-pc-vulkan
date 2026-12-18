@@ -85,7 +85,8 @@ bool UsesOpValue(Gcn::StencilFunc fail, Gcn::StencilFunc zpass, Gcn::StencilFunc
 
 } // namespace
 
-void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
+void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
+                                    const bool pass_depth_ro, const bool pass_stencil_ro) const {
     BB_SECTION(UpdateDynamicState);
     const bool on_stage_b = (stage_regs != nullptr);
     const u64 cur_dyn_epoch = on_stage_b ? pipe_dyn_reg_epoch : liverpool->dyn_reg_epoch;
@@ -99,7 +100,9 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
         last_dyn_target_scale == target_scale &&
         last_dyn_jitter == draw_jitter &&
         last_dyn_feedback_loop == attachment_feedback_loop &&
-        last_dyn_csm_shadow_pass == in_csm_shadow_pass) {
+        last_dyn_csm_shadow_pass == in_csm_shadow_pass &&
+        last_dyn_depth_ro == pass_depth_ro &&
+        last_dyn_stencil_ro == pass_stencil_ro) {
         UpdateColorBlendingState(pipeline);
         if (dynamic_state.AnyDirty()) {
             dynamic_state.CommitWith(
@@ -144,19 +147,20 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     if (cds && crs) [[likely]] {
         // Stage 4A: O(1) precompiled DirectStates dynamic depth/stencil + rasterizer fast-path
         // (zero PS4 Gcn::Regs bitfield decode or GcnToVk switch dispatch on 99.9% of 3D draws).
+        const bool depth_ro = pass_depth_ro || bool(regs.depth_view.z_read_only);
+        const bool stencil_ro = pass_stencil_ro || bool(regs.depth_view.stencil_read_only);
         const bool depth_test = cds->depth_enable && regs.depth_buffer.DepthValid();
+        const bool depth_write = depth_test && !depth_ro && cds->depth_write_enable &&
+                                 !regs.depth_render_control.depth_clear_enable;
         dynamic_state.SetDepthTestEnabled(depth_test);
+        dynamic_state.SetDepthWriteEnabled(depth_write);
         if (depth_test) {
-            dynamic_state.SetDepthWriteEnabled(cds->depth_write_enable &&
-                                               !regs.depth_render_control.depth_clear_enable);
             dynamic_state.SetDepthCompareOp(static_cast<vk::CompareOp>(cds->depth_compare_op_vk));
         }
         dynamic_state.SetDepthBoundsTestEnabled(cds->depth_bounds_enable);
         if (cds->depth_bounds_enable) {
             dynamic_state.SetDepthBounds(regs.depth_bounds_min, regs.depth_bounds_max);
         }
-        const bool depth_write =
-            depth_test && cds->depth_write_enable && !regs.depth_render_control.depth_clear_enable;
         bool db_en = crs->depth_bias_enable;
         float db_const = crs->depth_bias_const;
         float db_clamp = crs->depth_bias_clamp;
@@ -197,8 +201,8 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
                 cds->back_uses_op_val ? back.stencil_op_val : back.stencil_test_val);
             const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
             dynamic_state.SetStencilWriteMasks(
-                (stencil_clear || cds->front_all_keep) ? 0U : front.stencil_write_mask,
-                (stencil_clear || cds->back_all_keep) ? 0U : back.stencil_write_mask);
+                (stencil_clear || stencil_ro || cds->front_all_keep) ? 0U : front.stencil_write_mask,
+                (stencil_clear || stencil_ro || cds->back_all_keep) ? 0U : back.stencil_write_mask);
             dynamic_state.SetStencilCompareMasks(front.stencil_mask, back.stencil_mask);
         }
         const auto type = regs.primitive_type;
@@ -215,7 +219,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
                                       : vk::CullModeFlagBits::eNone);
         dynamic_state.SetFrontFace(static_cast<vk::FrontFace>(crs->front_face_vk));
     } else {
-        UpdateDepthStencilState();
+        UpdateDepthStencilState(pass_depth_ro, pass_stencil_ro);
         UpdatePrimitiveState(is_indexed);
     }
     UpdateRasterizationState();
@@ -232,6 +236,8 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     last_dyn_jitter = draw_jitter;
     last_dyn_feedback_loop = attachment_feedback_loop;
     last_dyn_csm_shadow_pass = in_csm_shadow_pass;
+    last_dyn_depth_ro = pass_depth_ro;
+    last_dyn_stencil_ro = pass_stencil_ro;
 }
 
 void Rasterizer::UpdateViewportScissorState() const {
@@ -319,25 +325,27 @@ void Rasterizer::UpdateViewportScissorState() const {
     dynamic_state.SetScissors(scissors);
 }
 
-void Rasterizer::UpdateDepthStencilState() const {
+void Rasterizer::UpdateDepthStencilState(const bool pass_depth_ro,
+                                         const bool pass_stencil_ro) const {
     const auto& regs = Regs();
     const auto& depth = regs.depth_control;
     auto& dynamic_state = scheduler.GetDynamicState();
 
+    const bool depth_ro = pass_depth_ro || bool(regs.depth_view.z_read_only);
+    const bool stencil_ro = pass_stencil_ro || bool(regs.depth_view.stencil_read_only);
     const bool depth_test = depth.depth_enable && regs.depth_buffer.DepthValid();
+    // A depth clear pass writes the clear value, not the fragments' depth.
+    const bool depth_write = depth_test && !depth_ro && depth.depth_write_enable &&
+                             !regs.depth_render_control.depth_clear_enable;
     dynamic_state.SetDepthTestEnabled(depth_test);
+    dynamic_state.SetDepthWriteEnabled(depth_write);
     if (depth_test) {
-        // A depth clear pass writes the clear value, not the fragments' depth.
-        dynamic_state.SetDepthWriteEnabled(depth.depth_write_enable &&
-                                           !regs.depth_render_control.depth_clear_enable);
         dynamic_state.SetDepthCompareOp(GcnToVk::CompareOp(depth.depth_func));
     }
     dynamic_state.SetDepthBoundsTestEnabled(depth.depth_bounds_enable);
     if (depth.depth_bounds_enable) {
         dynamic_state.SetDepthBounds(regs.depth_bounds_min, regs.depth_bounds_max);
     }
-    const bool depth_write =
-        depth_test && depth.depth_write_enable && !regs.depth_render_control.depth_clear_enable;
     bool depth_bias = regs.polygon_control.NeedsBias();
     const auto& offset = regs.poly_offset;
     const bool front_bias = regs.polygon_control.enable_polygon_offset_front;
@@ -403,8 +411,8 @@ void Rasterizer::UpdateDepthStencilState() const {
                                       : front_keeps;
     const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
     dynamic_state.SetStencilWriteMasks(
-        (stencil_clear || front_keeps) ? 0U : front.stencil_write_mask,
-        (stencil_clear || back_keeps) ? 0U : back.stencil_write_mask);
+        (stencil_clear || stencil_ro || front_keeps) ? 0U : front.stencil_write_mask,
+        (stencil_clear || stencil_ro || back_keeps) ? 0U : back.stencil_write_mask);
     dynamic_state.SetStencilCompareMasks(front.stencil_mask, back.stencil_mask);
 }
 

@@ -380,9 +380,48 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
     if (scene_targets) {
         scene_targets->NativeAccess(*image, dst_access, caller);
     }
+    // Never batch two overlapping transitions for the same VkImage into a single
+    // vkCmdPipelineBarrier2 call: Vulkan executes barriers within one command concurrently,
+    // which turns back-to-back layout transitions into a SyncVal WRITE_AFTER_WRITE hazard.
+    bool flushed = false;
+    if (!image_barriers.empty()) {
+        const vk::Image handle = image->GetImage();
+        const u32 req_mip_lo =
+            range ? (range->base.level >= image->host_mip_offset
+                         ? range->base.level - image->host_mip_offset
+                         : 0u)
+                  : 0u;
+        const u32 req_mip_hi =
+            range ? ((range->base.level + range->extent.levels > image->host_mip_offset)
+                         ? (range->base.level + range->extent.levels - image->host_mip_offset)
+                         : 0u)
+                  : ~0u;
+        const u32 req_lay_lo = range ? range->base.layer : 0u;
+        const u32 req_lay_hi = range ? (range->base.layer + range->extent.layers) : ~0u;
+        for (const auto& pending : image_barriers) {
+            if (pending.image != handle) {
+                continue;
+            }
+            const auto& sr = pending.subresourceRange;
+            const u32 p_mip_lo = sr.baseMipLevel;
+            const u32 p_mip_hi = (sr.levelCount == VK_REMAINING_MIP_LEVELS)
+                                     ? ~0u
+                                     : (sr.baseMipLevel + sr.levelCount);
+            const u32 p_lay_lo = sr.baseArrayLayer;
+            const u32 p_lay_hi = (sr.layerCount == VK_REMAINING_ARRAY_LAYERS)
+                                     ? ~0u
+                                     : (sr.baseArrayLayer + sr.layerCount);
+            if (p_mip_lo < req_mip_hi && req_mip_lo < p_mip_hi && p_lay_lo < req_lay_hi &&
+                req_lay_lo < p_lay_hi) [[unlikely]] {
+                FlushImageBarriers();
+                flushed = true;
+                break;
+            }
+        }
+    }
     const size_t before = image_barriers.size();
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, range);
-    return image_barriers.size() != before;
+    return flushed || image_barriers.size() != before;
 }
 
 Runtime::TransferMark::TransferMark(Runtime& runtime, const char* what,

@@ -585,8 +585,7 @@ void NativeSsr::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
 
         // Pass 1: Hi-Z Min-Z Depth Pyramid
         {
-            const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, in.depth_view,
-                                               vk::ImageLayout::eShaderReadOnlyOptimal};
+            const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
             std::array<vk::DescriptorImageInfo, kPyramidMips> outs{};
             for (u32 m = 0u; m < kPyramidMips; ++m) {
                 outs[m] = {VK_NULL_HANDLE, hiz_mv[m], vk::ImageLayout::eGeneral};
@@ -679,16 +678,13 @@ void NativeSsr::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
         });
     }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, in.depth_view,
-                                           vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
         const vk::DescriptorImageInfo hiz_in{VK_NULL_HANDLE, hiz_all_v,
                                              vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo rad_in{VK_NULL_HANDLE, rad_all_v,
                                              vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo gl_in{VK_NULL_HANDLE, in.gloss_view,
-                                            vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo nrm_in{VK_NULL_HANDLE, in.normal_view,
-                                             vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo gl_in{VK_NULL_HANDLE, in.gloss_view, in.gloss_layout};
+        const vk::DescriptorImageInfo nrm_in{VK_NULL_HANDLE, in.normal_view, in.normal_layout};
         const vk::DescriptorImageInfo samp_in{samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
         const vk::DescriptorImageInfo tr_out{VK_NULL_HANDLE, tr_v, vk::ImageLayout::eGeneral};
         const std::array<vk::WriteDescriptorSet, 8> writes{{
@@ -775,18 +771,12 @@ void NativeSsr::Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
 
         const vk::DescriptorImageInfo tr_in{VK_NULL_HANDLE, tr_v,
                                             vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, in.depth_view,
-                                           vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo gl_in{VK_NULL_HANDLE, in.gloss_view,
-                                            vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo nrm_in{VK_NULL_HANDLE, in.normal_view,
-                                             vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo spc_in{VK_NULL_HANDLE, in.spec_view,
-                                             vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo ao_in{VK_NULL_HANDLE, in.ao_view,
-                                            vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo env_in{VK_NULL_HANDLE, in.env_view,
-                                             vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, in.depth_view, in.depth_layout};
+        const vk::DescriptorImageInfo gl_in{VK_NULL_HANDLE, in.gloss_view, in.gloss_layout};
+        const vk::DescriptorImageInfo nrm_in{VK_NULL_HANDLE, in.normal_view, in.normal_layout};
+        const vk::DescriptorImageInfo spc_in{VK_NULL_HANDLE, in.spec_view, in.spec_layout};
+        const vk::DescriptorImageInfo ao_in{VK_NULL_HANDLE, in.ao_view, in.ao_layout};
+        const vk::DescriptorImageInfo env_in{VK_NULL_HANDLE, in.env_view, in.env_layout};
         const vk::DescriptorImageInfo rad0_in{VK_NULL_HANDLE, rad_m0_v,
                                               vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo samp_in{samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};

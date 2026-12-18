@@ -2406,6 +2406,23 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 if (!(vp->modules[0].spec.start == check_bnd)) {
                     continue;
                 }
+                // Verify VS exports every non-default FS input attribute (VUID-RuntimeSpirv-OpEntryPoint-08743).
+                const auto& fs_rt = pp->modules[0].spec.runtime_info.hw.fs;
+                bool io_ok = true;
+                for (u32 inp_i = 0; inp_i < fs_rt.num_inputs; ++inp_i) {
+                    const auto& inp = fs_rt.inputs[inp_i];
+                    if (!inp.IsDefault() && inp.param_index < 32u) {
+                        const auto attr = static_cast<Shader::IR::Attribute>(
+                            static_cast<u32>(Shader::IR::Attribute::Param0) + inp.param_index);
+                        if (!vp->info.stores.GetAny(attr)) {
+                            io_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!io_ok) {
+                    continue;
+                }
 
                 const bool is_gui = (pair_entry.bundle == "gxgui");
                 const bool is_fullscreen_strip = (!vp->info.has_fetch_shader && !is_gui);

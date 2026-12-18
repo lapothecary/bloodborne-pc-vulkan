@@ -1645,7 +1645,9 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
                                       vk::ImageView amb_view,
                                       const vk::DescriptorBufferInfo& ssbo2_info,
                                       u32 d1_dword_offset, vk::Image proxy_img, u32 proxy_w,
-                                      u32 proxy_h) {
+                                      u32 proxy_h, vk::ImageLayout depth_layout,
+                                      vk::ImageLayout g0_layout, vk::ImageLayout g2_layout,
+                                      vk::ImageLayout diff_layout, vk::ImageLayout amb_layout) {
     if (!EnsureInit()) {
         return;
     }
@@ -1740,12 +1742,9 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
             {.imageMemoryBarrierCount = u32(to_gen.size()), .pImageMemoryBarriers = to_gen.data()});
 
         // 1. Prefilter Mip 0 (Half-Res packed firefly-clamped Radiance+Depth)
-        const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, depth_view,
-                                           vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo diff_in{VK_NULL_HANDLE, diff_view,
-                                              vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo amb_in{VK_NULL_HANDLE, amb_view,
-                                             vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo d_in{VK_NULL_HANDLE, depth_view, depth_layout};
+        const vk::DescriptorImageInfo diff_in{VK_NULL_HANDLE, diff_view, diff_layout};
+        const vk::DescriptorImageInfo amb_in{VK_NULL_HANDLE, amb_view, amb_layout};
         const vk::DescriptorImageInfo m0_out{VK_NULL_HANDLE, m0_view, vk::ImageLayout::eGeneral};
         const std::array<vk::WriteDescriptorSet, 4> pf0_writes{{
             {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &d_in},
@@ -1958,10 +1957,8 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
         }
 
         // 4. Full-Res 4-tap exact joint-bilateral upsample & blend directly onto hdr_image
-        const vk::DescriptorImageInfo g0_in{VK_NULL_HANDLE, g0_view,
-                                            vk::ImageLayout::eShaderReadOnlyOptimal};
-        const vk::DescriptorImageInfo g2_in{VK_NULL_HANDLE, g2_view,
-                                            vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo g0_in{VK_NULL_HANDLE, g0_view, g0_layout};
+        const vk::DescriptorImageInfo g2_in{VK_NULL_HANDLE, g2_view, g2_layout};
         const std::array<vk::WriteDescriptorSet, 6> up_writes{{
             {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &g0_in},
             {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &d_in},

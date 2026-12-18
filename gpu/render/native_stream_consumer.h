@@ -253,7 +253,7 @@ private:
                                  u16 ds_id, Gcn::PrimitiveType prim_type, bool is_indexed,
                                  bool prim_restart_en, u32 prim_restart_idx, bool depth_valid,
                                  bool stencil_valid, bool depth_clear, bool stencil_clear,
-                                 u8 dyn_flags) noexcept;
+                                 bool depth_ro, bool stencil_ro, u8 dyn_flags) noexcept;
 
     // Cached Stage B dynamic state maintained purely from delta `SetDynamicState` packets.
     bool has_dyn_ = false;
@@ -272,6 +272,8 @@ private:
     bool last_stencil_valid_ = false;
     bool last_depth_clear_ = false;
     bool last_stencil_clear_ = false;
+    bool last_depth_ro_ = false;
+    bool last_stencil_ro_ = false;
     bool last_csm_shadow_pass_ = false;
     std::array<float, 2> last_vp_scale_{};
     std::array<float, 2> last_vp_jitter_{};

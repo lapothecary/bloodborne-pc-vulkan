@@ -59,7 +59,13 @@ public:
                             vk::ImageView g2_view, vk::ImageView diff_view,
                             vk::ImageView amb_view, const vk::DescriptorBufferInfo& ssbo2_info,
                             u32 d1_dword_offset, vk::Image proxy_img = VK_NULL_HANDLE,
-                            u32 proxy_w = 0u, u32 proxy_h = 0u);
+                            u32 proxy_w = 0u, u32 proxy_h = 0u,
+                            vk::ImageLayout depth_layout =
+                                vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                            vk::ImageLayout g0_layout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::ImageLayout g2_layout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::ImageLayout diff_layout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::ImageLayout amb_layout = vk::ImageLayout::eShaderReadOnlyOptimal);
 
     /// Releases intermediate VRAM targets for any NativePostFX effects currently disabled in
     /// settings so toggling Bloom / Heat Haze / SSGI / Motion Blur / DoF / HDR10 Off reclaims VRAM.

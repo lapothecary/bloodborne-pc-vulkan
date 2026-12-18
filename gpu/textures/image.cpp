@@ -96,11 +96,34 @@ constexpr vk::AccessFlags2 WriteAccess = vk::AccessFlagBits2::eDepthStencilAttac
                                          vk::AccessFlagBits2::eShaderWrite |
                                          vk::AccessFlagBits2::eMemoryWrite;
 
-/// Whether reaching `layout`, `access` from `state` needs a barrier: another layout or access,
-/// or earlier writes to make visible.
-bool NeedsBarrier(const Image::State& state, vk::ImageLayout layout, vk::AccessFlags2 access) {
-    return state.layout != layout || state.access_mask != access ||
-           bool(state.access_mask & WriteAccess);
+vk::PipelineStageFlags2 ExpandStageMask(vk::PipelineStageFlags2 stages) noexcept {
+    using S = vk::PipelineStageFlagBits2;
+    if (stages & S::eAllCommands) {
+        return ~vk::PipelineStageFlags2{};
+    }
+    if (stages & S::eAllGraphics) {
+        stages |= S::eDrawIndirect | S::eIndexInput | S::eVertexAttributeInput |
+                  S::eVertexShader | S::eTessellationControlShader |
+                  S::eTessellationEvaluationShader | S::eGeometryShader | S::eFragmentShader |
+                  S::eEarlyFragmentTests | S::eLateFragmentTests | S::eColorAttachmentOutput;
+    }
+    if (stages & S::eTransfer) {
+        stages |= S::eCopy | S::eBlit | S::eResolve | S::eClear;
+    }
+    return stages;
+}
+
+/// Whether reaching `layout`, `access`, `stage` from `state` needs a barrier: another layout,
+/// access, or unsynchronized pipeline stage (e.g. eCopy -> eBlit), or earlier writes to make
+/// visible.
+bool NeedsBarrier(const Image::State& state, vk::ImageLayout layout, vk::AccessFlags2 access,
+                  vk::PipelineStageFlags2 stage) {
+    if (state.layout != layout || state.access_mask != access ||
+        bool(state.access_mask & WriteAccess)) {
+        return true;
+    }
+    const auto dst_exp = ExpandStageMask(stage);
+    return (ExpandStageMask(state.pl_stage) & dst_exp) != dst_exp;
 }
 
 } // namespace
@@ -416,7 +439,7 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     };
 
     if (parts.empty()) {
-        if (!NeedsBarrier(whole, dst_layout, dst_mask)) {
+        if (!NeedsBarrier(whole, dst_layout, dst_mask, dst_stage)) {
             whole.pl_stage |= dst_stage;
             whole.access_mask |= dst_mask;
             whole.layout = dst_layout;
@@ -424,8 +447,15 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
         }
         if (!partial) {
             backing->settled = false;
+            const bool read_stage_widen = whole.layout == dst_layout &&
+                                          whole.access_mask == dst_mask &&
+                                          !bool(whole.access_mask & WriteAccess);
             barrier(whole, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS);
-            whole = target;
+            if (read_stage_widen) {
+                whole.pl_stage |= dst_stage;
+            } else {
+                whole = target;
+            }
             return;
         }
     }
@@ -502,7 +532,7 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
         walk.extent.layers = std::min(walk.extent.layers, num_layers - walk.base.layer);
     }
     if (backing->settled && backing->settled_range == walk && backing->settled_state == target &&
-        !NeedsBarrier(target, dst_layout, dst_mask)) {
+        !NeedsBarrier(target, dst_layout, dst_mask, dst_stage)) {
         whole = target;
         return;
     }
@@ -519,7 +549,7 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
             while (layer + run < end_layer && parts[index + run] == from) {
                 ++run;
             }
-            if (level >= host_mip_offset && NeedsBarrier(from, dst_layout, dst_mask)) {
+            if (level >= host_mip_offset && NeedsBarrier(from, dst_layout, dst_mask, dst_stage)) {
                 barrier(from, level - host_mip_offset, 1, layer, run);
             }
             std::fill_n(parts.begin() + index, run, target);

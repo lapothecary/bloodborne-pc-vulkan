@@ -106,7 +106,7 @@ ImageViewInfo::ImageViewInfo(const Gcn::ColorBuffer& buffer) noexcept {
 ImageViewInfo::ImageViewInfo(const Gcn::DepthBuffer& buffer, Gcn::DepthView view,
                              Gcn::DepthControl control) {
     format = ToVk::DepthFormat(buffer.z_info.format, buffer.stencil_info.format);
-    is_storage = control.depth_write_enable;
+    is_storage = control.depth_write_enable && !view.z_read_only;
     range.base.layer = view.slice_start;
     range.extent.layers = view.NumSlices() - range.base.layer;
     type = TargetViewType(range.extent.layers);

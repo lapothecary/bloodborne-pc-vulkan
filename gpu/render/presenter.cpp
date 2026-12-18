@@ -484,7 +484,11 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         lut1d_layout = fused.lut1d_layout;
     } else if (upscaled) {
         const vk::Device device = instance.GetDevice();
+        const vk::ImageViewUsageCreateInfo sampled_usage{
+            .usage = vk::ImageUsageFlagBits::eSampled,
+        };
         source = Check(device.createImageView({
+            .pNext = &sampled_usage,
             .image = display.image,
             .viewType = vk::ImageViewType::e2D,
             .format = view_info.format,
@@ -814,7 +818,11 @@ void Presenter::EncodeInterpolated(Frame* frame, u32 slot, vk::Image image, vk::
         view_format = rgba8 && display8 ? display_view_format : format;
     }
     mapping.a = vk::ComponentSwizzle::eOne;
+    const vk::ImageViewUsageCreateInfo sampled_usage{
+        .usage = vk::ImageUsageFlagBits::eSampled,
+    };
     const vk::ImageView source = Check(device.createImageView({
+        .pNext = &sampled_usage,
         .image = image,
         .viewType = vk::ImageViewType::e2D,
         .format = view_format,

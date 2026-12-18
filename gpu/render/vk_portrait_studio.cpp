@@ -824,7 +824,11 @@ bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
             }
             slot.mip_storage_views.push_back(std::move(view_st));
 
+            const vk::ImageViewUsageCreateInfo sampled_usage{
+                .usage = vk::ImageUsageFlagBits::eSampled,
+            };
             auto [res_sp, view_sp] = device.createImageViewUnique(vk::ImageViewCreateInfo{
+                .pNext = &sampled_usage,
                 .image = slot.image.image,
                 .viewType = vk::ImageViewType::e2D,
                 .format = vk::Format::eR8G8B8A8Unorm,
@@ -836,7 +840,11 @@ bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
             slot.mip_sampled_views.push_back(std::move(view_sp));
         }
 
+        const vk::ImageViewUsageCreateInfo sampled_usage{
+            .usage = vk::ImageUsageFlagBits::eSampled,
+        };
         auto [res_unorm, v_unorm] = device.createImageViewUnique(vk::ImageViewCreateInfo{
+            .pNext = &sampled_usage,
             .image = slot.image.image,
             .viewType = vk::ImageViewType::e2D,
             .format = vk::Format::eR8G8B8A8Unorm,
@@ -848,6 +856,7 @@ bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
         slot.out_view_unorm = std::move(v_unorm);
 
         auto [res_srgb, v_srgb] = device.createImageViewUnique(vk::ImageViewCreateInfo{
+            .pNext = &sampled_usage,
             .image = slot.image.image,
             .viewType = vk::ImageViewType::e2D,
             .format = vk::Format::eR8G8B8A8Srgb,
@@ -865,7 +874,11 @@ bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
         slot.src_image = src_image.GetImage();
         slot.src_format = raw_fmt;
         slot.src_mapping = info.mapping;
+        const vk::ImageViewUsageCreateInfo sampled_usage{
+            .usage = vk::ImageUsageFlagBits::eSampled,
+        };
         auto [res, created] = device.createImageViewUnique(vk::ImageViewCreateInfo{
+            .pNext = &sampled_usage,
             .image = slot.src_image,
             .viewType = vk::ImageViewType::e2D,
             .format = raw_fmt,

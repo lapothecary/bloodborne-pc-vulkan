@@ -22,11 +22,19 @@ class Scheduler;
 
 struct NativeSsrInputs {
     vk::ImageView gloss_view{};
+    vk::ImageLayout gloss_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     vk::ImageView depth_view{};
+    vk::ImageLayout depth_layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
     vk::ImageView normal_view{};
+    vk::ImageLayout normal_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     vk::ImageView spec_view{};
+    vk::ImageLayout spec_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     vk::ImageView ao_view{};
+    vk::ImageLayout ao_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     vk::ImageView env_view{};
+    vk::ImageLayout env_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    std::array<VideoCore::ImageId, 6> img_ids{};
+    std::array<u64, 6> img_uids{};
     vk::DescriptorBufferInfo ssbo1_info{}; ///< cbSceneParam (invProj + invView) from ps_3fe9e964
     vk::DescriptorBufferInfo ssbo2_info{}; ///< ao_w constants from ps_3fe9e964
     u32 d0_dword_offset = 0u;

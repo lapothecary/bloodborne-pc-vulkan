@@ -1135,7 +1135,7 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
         info.output = Describe(
             vk::Image(output_image), vk::Format::eR16G16B16A16Sfloat, ow, oh,
             vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                vk::ImageUsageFlagBits::eTransferSrc,
+                vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
             vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
         info.exposure.structSize = sizeof(info.exposure);
         info.reactiveMask.structSize = sizeof(info.reactiveMask);
@@ -1432,7 +1432,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         .samples = vk::SampleCountFlagBits::e1,
         .tiling = vk::ImageTiling::eOptimal,
         .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                 vk::ImageUsageFlagBits::eTransferSrc,
+                 vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
         .sharingMode = share_output_async ? vk::SharingMode::eConcurrent
                                           : vk::SharingMode::eExclusive,
         .queueFamilyIndexCount = share_output_async ? 2u : 0u,

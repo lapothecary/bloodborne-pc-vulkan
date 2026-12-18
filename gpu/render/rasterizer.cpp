@@ -4957,17 +4957,64 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
             const auto& s = BbSettings::Get();
             vk::ImageView comp_ps_imgs[6]{};
+            vk::ImageLayout comp_ps_layouts[6]{};
             u32 comp_img_count = 0u;
             for (u32 wi = 0u; wi < set_write_index; ++wi) {
                 const auto& w = set_writes[wi];
                 if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo &&
                     comp_img_count < 6u) {
-                    comp_ps_imgs[comp_img_count++] = w.pImageInfo->imageView;
+                    comp_ps_imgs[comp_img_count] = w.pImageInfo->imageView;
+                    comp_ps_layouts[comp_img_count] = w.pImageInfo->imageLayout;
+                    ++comp_img_count;
                 }
             }
+            const auto ensure_color_ro = [&](vk::ImageView target_view,
+                                             vk::ImageLayout& target_layout,
+                                             VideoCore::ImageId hint_id = {},
+                                             u64 hint_uid = 0u) {
+                if (!target_view) {
+                    return;
+                }
+                auto try_img = [&](VideoCore::Image* img) -> bool {
+                    if (!img || !img->backing || img->info.props.is_depth) {
+                        return false;
+                    }
+                    bool owns = false;
+                    for (const auto vid : img->backing->image_view_ids) {
+                        if (*texture_cache.GetImageView(vid).image_view == target_view) {
+                            owns = true;
+                            break;
+                        }
+                    }
+                    if (!owns) {
+                        return false;
+                    }
+                    if (img->backing->state.layout != vk::ImageLayout::eShaderReadOnlyOptimal) {
+                        runtime.Transit(img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                        vk::PipelineStageFlagBits2::eComputeShader |
+                                            vk::PipelineStageFlagBits2::eAllGraphics,
+                                        vk::AccessFlagBits2::eShaderRead);
+                        runtime.FlushBarriers();
+                    }
+                    target_layout = img->backing->state.layout;
+                    return true;
+                };
+                if (hint_id && try_img(texture_cache.TryGetImage(hint_id, hint_uid))) {
+                    return;
+                }
+                for (const auto bid : bound_images) {
+                    if (bid && try_img(texture_cache.TryGetImage(bid, 0u))) {
+                        return;
+                    }
+                }
+            };
             if (s.ssgi_enabled.load(std::memory_order_relaxed) &&
                 state.color_attachments[0].image_view && ps_info_sort->buffers.size() >= 2u &&
                 buffer_infos.size() >= 2u && comp_img_count == 6u) {
+                ensure_color_ro(comp_ps_imgs[0], comp_ps_layouts[0]);
+                ensure_color_ro(comp_ps_imgs[2], comp_ps_layouts[2]);
+                ensure_color_ro(comp_ps_imgs[3], comp_ps_layouts[3]);
+                ensure_color_ro(comp_ps_imgs[5], comp_ps_layouts[5]);
                 // SwStage::Fragment (0) is bound before SwStage::Vertex (3):
                 // buffer_infos[0] = ps_32e47788 ssbo_1 (fog), buffer_infos[1] = ssbo_2 (invViewProj).
                 constexpr u32 ssbo2_slot = 1u;
@@ -4975,7 +5022,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 native_postfx->ExecuteHalfResSsgi(
                     cb0_img, state.color_attachments[0].image_view,
                     comp_ps_imgs[0], comp_ps_imgs[1], comp_ps_imgs[2], comp_ps_imgs[3],
-                    comp_ps_imgs[5], buffer_infos[ssbo2_slot], d1_dw, proxy_img, proxy_w, proxy_h);
+                    comp_ps_imgs[5], buffer_infos[ssbo2_slot], d1_dw, proxy_img, proxy_w, proxy_h,
+                    comp_ps_layouts[1], comp_ps_layouts[0], comp_ps_layouts[2],
+                    comp_ps_layouts[3], comp_ps_layouts[5]);
                 bound_graphics_pipeline = nullptr;
                 bound_graphics_epoch = 0;
                 bound_bucket_pipeline.fill(nullptr);
@@ -4988,7 +5037,31 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 if (ssr_mode > 0) {
                     if (comp_img_count >= 2u && comp_ps_imgs[1]) {
                         native_ssr_inputs.depth_view = comp_ps_imgs[1];
+                        native_ssr_inputs.depth_layout = comp_ps_layouts[1];
                     }
+                    // Sync live layouts for any G-Buffer/IBL view shared with ps_32e47788 or
+                    // transitioned (e.g. feedback-loop) between ps_3fe9e964 and ps_32e47788.
+                    for (u32 ci = 0u; ci < comp_img_count; ++ci) {
+                        if (!comp_ps_imgs[ci]) {
+                            continue;
+                        }
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.gloss_view) {
+                            native_ssr_inputs.gloss_layout = comp_ps_layouts[ci];
+                        }
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.normal_view) {
+                            native_ssr_inputs.normal_layout = comp_ps_layouts[ci];
+                        }
+                    }
+                    ensure_color_ro(native_ssr_inputs.gloss_view, native_ssr_inputs.gloss_layout,
+                                    native_ssr_inputs.img_ids[0], native_ssr_inputs.img_uids[0]);
+                    ensure_color_ro(native_ssr_inputs.normal_view, native_ssr_inputs.normal_layout,
+                                    native_ssr_inputs.img_ids[2], native_ssr_inputs.img_uids[2]);
+                    ensure_color_ro(native_ssr_inputs.spec_view, native_ssr_inputs.spec_layout,
+                                    native_ssr_inputs.img_ids[3], native_ssr_inputs.img_uids[3]);
+                    ensure_color_ro(native_ssr_inputs.ao_view, native_ssr_inputs.ao_layout,
+                                    native_ssr_inputs.img_ids[4], native_ssr_inputs.img_uids[4]);
+                    ensure_color_ro(native_ssr_inputs.env_view, native_ssr_inputs.env_layout,
+                                    native_ssr_inputs.img_ids[5], native_ssr_inputs.img_uids[5]);
                     const bool spec_ao_on = s.ssao_quality.load(std::memory_order_relaxed);
                     native_ssr->Execute(cb0_img, state.color_attachments[0].image_view,
                                         native_ssr_inputs, ssr_mode, spec_ao_on,
@@ -5833,23 +5906,57 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
         return;
     }
     vk::ImageView ps_imgs[8]{};
+    vk::ImageLayout ps_img_layouts[8]{};
     u32 img_count = 0u;
     for (u32 wi = 0u; wi < set_write_index; ++wi) {
         const auto& w = set_writes[wi];
         if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo &&
             img_count < 8u) {
-            ps_imgs[img_count++] = w.pImageInfo->imageView;
+            ps_imgs[img_count] = w.pImageInfo->imageView;
+            ps_img_layouts[img_count] = w.pImageInfo->imageLayout;
+            ++img_count;
         }
     }
     if (img_count >= 6u) {
         // ps_3fe9e964 (GXLightDeferredAO): ps_imgs[0..5] = gloss, depth, normal, spec,
         // ao, env; buffer_infos[0] = ssbo_1 (cbSceneParam), buffer_infos[1] = ssbo_2 (ao_w).
         native_ssr_inputs.gloss_view = ps_imgs[0];
+        native_ssr_inputs.gloss_layout = ps_img_layouts[0];
         native_ssr_inputs.depth_view = ps_imgs[1];
+        native_ssr_inputs.depth_layout = ps_img_layouts[1];
         native_ssr_inputs.normal_view = ps_imgs[2];
+        native_ssr_inputs.normal_layout = ps_img_layouts[2];
         native_ssr_inputs.spec_view = ps_imgs[3];
+        native_ssr_inputs.spec_layout = ps_img_layouts[3];
         native_ssr_inputs.ao_view = ps_imgs[4];
+        native_ssr_inputs.ao_layout = ps_img_layouts[4];
         native_ssr_inputs.env_view = ps_imgs[5];
+        native_ssr_inputs.env_layout = ps_img_layouts[5];
+        native_ssr_inputs.img_ids.fill({});
+        native_ssr_inputs.img_uids.fill(0u);
+        for (u32 k = 0u; k < 6u; ++k) {
+            for (const auto bid : bound_images) {
+                if (!bid) {
+                    continue;
+                }
+                const auto* img = texture_cache.TryGetImage(bid, 0u);
+                if (!img || !img->backing) {
+                    continue;
+                }
+                bool owns = false;
+                for (const auto vid : img->backing->image_view_ids) {
+                    if (*texture_cache.GetImageView(vid).image_view == ps_imgs[k]) {
+                        owns = true;
+                        break;
+                    }
+                }
+                if (owns) {
+                    native_ssr_inputs.img_ids[k] = bid;
+                    native_ssr_inputs.img_uids[k] = img->image_uid;
+                    break;
+                }
+            }
+        }
         native_ssr_inputs.ssbo1_info = buffer_infos[0];
         native_ssr_inputs.ssbo2_info = buffer_infos[1];
         native_ssr_inputs.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
@@ -5959,7 +6066,18 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     } else if (will_begin) {
         scheduler.GetDynamicState().InvalidateViewports();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+    const auto ds_layout = state.depth_stencil_attachment.image_view
+                               ? state.depth_stencil_attachment.image_layout
+                               : vk::ImageLayout::eUndefined;
+    const bool pass_depth_ro =
+        ds_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+        ds_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal ||
+        ds_layout == vk::ImageLayout::eDepthReadOnlyOptimal;
+    const bool pass_stencil_ro =
+        ds_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+        ds_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal ||
+        ds_layout == vk::ImageLayout::eStencilReadOnlyOptimal;
+    UpdateDynamicState(pipeline, is_indexed, pass_depth_ro, pass_stencil_ro);
     // BB_DISPLAY_WATCH=1 (diagnostics): every draw into a display buffer, with its sizes and state.
     static const bool display_watch = std::getenv("BB_DISPLAY_WATCH") != nullptr;
     // BB_DISPLAY_WATCH_TARGET=addr: also every draw into that color target.

@@ -240,7 +240,8 @@ VideoCore::ImageId Rasterizer::ResolveDirectDepthTarget(
     if (memo_enabled && cached.slot_epoch == snap.epoch &&
         cached.registry_generation == generation && cached.image_id) {
         out_desc = cached.desc;
-        out_desc.view_info.is_storage = bool(depth_ctrl.depth_write_enable);
+        out_desc.view_info.is_storage =
+            bool(depth_ctrl.depth_write_enable && !depth_view.z_read_only);
         texture_cache.MarkFound(cached.image_id);
         return cached.image_id;
     }
@@ -338,7 +339,8 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             }
         }
         if (want_depth) {
-            db_desc.second.view_info.is_storage = bool(regs.depth_control.depth_write_enable);
+            db_desc.second.view_info.is_storage =
+                bool(regs.depth_control.depth_write_enable && !regs.depth_view.z_read_only);
             const auto id = db_desc.first;
             bound_images.emplace_back(id);
             texture_cache.MarkFound(id);
@@ -1124,14 +1126,31 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
             // Also sampled by this draw: a feedback loop.
             ASSERT_MSG(!image->binding.force_general,
                        "Having image both as storage and render target is unsupported");
+            const auto fb_layout = instance.IsAttachmentFeedbackLoopLayoutSupported()
+                                       ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+                                       : vk::ImageLayout::eGeneral;
             runtime.FlushBarriers();
             needs_barrier |= runtime.Transit(
-                image,
-                instance.IsAttachmentFeedbackLoopLayoutSupported()
-                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-                    : vk::ImageLayout::eGeneral,
-                vk::PipelineStageFlagBits2::eColorAttachmentOutput, ColorAccess);
+                image, fb_layout,
+                vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                    vk::PipelineStageFlagBits2::eAllGraphics,
+                ColorAccess | vk::AccessFlagBits2::eShaderRead);
             attachment_feedback_loop = true;
+            // Patch any already-populated sampled descriptor pointing to a view of this image
+            // so `vkCmdPushDescriptorSet` matches the new feedback-loop layout.
+            if (image->backing && !image->backing->image_view_ids.empty()) {
+                for (auto& info : image_infos) {
+                    if (!info.imageView || info.imageLayout == fb_layout) {
+                        continue;
+                    }
+                    for (const auto vid : image->backing->image_view_ids) {
+                        if (*texture_cache.GetImageView(vid).image_view == info.imageView) {
+                            info.imageLayout = fb_layout;
+                            break;
+                        }
+                    }
+                }
+            }
         } else {
             needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
                                              vk::PipelineStageFlagBits2::eColorAttachmentOutput,

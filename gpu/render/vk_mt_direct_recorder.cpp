@@ -1553,18 +1553,18 @@ void UpdateWorkerDynamicStateFull(DynamicState& dyn_state, const Instance& insta
     // 2. Depth, Depth Bias & Stencil
     const auto& depth = regs.depth_control;
     const bool depth_test = depth.depth_enable && regs.depth_buffer.DepthValid();
+    const bool depth_write = depth_test && !regs.depth_view.z_read_only &&
+                             depth.depth_write_enable &&
+                             !regs.depth_render_control.depth_clear_enable;
     dyn_state.SetDepthTestEnabled(depth_test);
+    dyn_state.SetDepthWriteEnabled(depth_write);
     if (depth_test) {
-        dyn_state.SetDepthWriteEnabled(depth.depth_write_enable &&
-                                       !regs.depth_render_control.depth_clear_enable);
         dyn_state.SetDepthCompareOp(GcnToVk::CompareOp(depth.depth_func));
     }
     dyn_state.SetDepthBoundsTestEnabled(depth.depth_bounds_enable);
     if (depth.depth_bounds_enable) {
         dyn_state.SetDepthBounds(regs.depth_bounds_min, regs.depth_bounds_max);
     }
-    const bool depth_write =
-        depth_test && depth.depth_write_enable && !regs.depth_render_control.depth_clear_enable;
     bool depth_bias = regs.polygon_control.NeedsBias();
     const auto& offset = regs.poly_offset;
     const bool front = regs.polygon_control.enable_polygon_offset_front;
@@ -1617,10 +1617,11 @@ void UpdateWorkerDynamicStateFull(DynamicState& dyn_state, const Instance& insta
                                              sc.stencil_zfail_back == Gcn::StencilFunc::Keep)
                                           : front_keeps;
         const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
-        dyn_state.SetStencilWriteMasks((stencil_clear || front_keeps) ? 0U
-                                                                      : front.stencil_write_mask,
-                                       (stencil_clear || back_keeps) ? 0U
-                                                                     : back.stencil_write_mask);
+        const bool stencil_ro = bool(regs.depth_view.stencil_read_only);
+        dyn_state.SetStencilWriteMasks((stencil_clear || stencil_ro || front_keeps) ? 0U
+                                                                                    : front.stencil_write_mask,
+                                       (stencil_clear || stencil_ro || back_keeps) ? 0U
+                                                                                   : back.stencil_write_mask);
         dyn_state.SetStencilCompareMasks(front.stencil_mask, back.stencil_mask);
     }
 

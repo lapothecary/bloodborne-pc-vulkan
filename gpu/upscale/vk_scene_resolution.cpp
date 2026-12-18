@@ -579,7 +579,13 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
         ? (info.is_storage ? original.aspect_mask : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth))
         : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eColor);
     const auto format = original.info.props.is_depth ? original.backing->image.image_ci.format : info.format;
+    vk::ImageViewUsageCreateInfo view_usage{.usage = e.image.image_ci.usage};
+    const auto fmt_props = instance.GetPhysicalDevice().getFormatProperties(format);
+    if (!(fmt_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage)) {
+        view_usage.usage &= ~vk::ImageUsageFlagBits::eStorage;
+    }
     auto view = Check(instance.GetDevice().createImageViewUnique({
+        .pNext = &view_usage,
         .image = e.image, .viewType = vk::ImageViewType::e2D, .format = format,
         .components = info.mapping, .subresourceRange = {aspect,0,1,0,1},
     }));

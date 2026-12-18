@@ -21,7 +21,7 @@ namespace Vulkan::LowLatency {
 
 namespace {
 
-std::shared_mutex g_swapchain_mutex;
+std::shared_timed_mutex g_swapchain_mutex;
 vk::Device g_device{};
 vk::SwapchainKHR g_swapchain{};
 vk::Semaphore g_sleep_semaphore{};
@@ -195,8 +195,11 @@ void EmitNvMarker(u64 present_id, vk::LatencyMarkerNV marker) {
     if (mode == BbSettings::LowLatencyOff) {
         return;
     }
-    std::shared_lock lock{g_swapchain_mutex};
-    if (!g_device || !g_swapchain) {
+    // Timed shared lock serializes vkSetLatencyMarkerNV against externally synchronized
+    // vkAcquireNextImageKHR / vkQueuePresentKHR on bb:Present without ever stalling main or
+    // bb:VkRecorder if acquire blocks during FIFO/minimize.
+    std::shared_lock lock{g_swapchain_mutex, std::chrono::milliseconds(2)};
+    if (!lock.owns_lock() || !g_device || !g_swapchain) {
         return;
     }
     const vk::SetLatencyMarkerInfoNV info{
@@ -420,6 +423,19 @@ void DetachSwapchain() {
     }
 }
 
+ScopedSwapchainAccess::ScopedSwapchainAccess() noexcept {
+    if (g_backend.load(std::memory_order_relaxed) == BbSettings::LowLatencyBackendNvReflex) {
+        g_swapchain_mutex.lock();
+        locked = true;
+    }
+}
+
+ScopedSwapchainAccess::~ScopedSwapchainAccess() noexcept {
+    if (locked) {
+        g_swapchain_mutex.unlock();
+    }
+}
+
 void SyncModeIfChanged() {
     const int backend = g_backend.load(std::memory_order_acquire);
     if (backend == BbSettings::LowLatencyBackendNone) {
@@ -571,8 +587,8 @@ bool Sleep(bool loading_burst) {
         vk::Semaphore sema{};
         u64 wait_val = 0;
         {
-            std::shared_lock lock{g_swapchain_mutex};
-            if (!g_device || !g_swapchain || !g_sleep_semaphore) {
+            std::shared_lock lock{g_swapchain_mutex, std::chrono::milliseconds(2)};
+            if (!lock.owns_lock() || !g_device || !g_swapchain || !g_sleep_semaphore) {
                 return false;
             }
             wait_val = g_sleep_sema_value.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -908,8 +924,8 @@ void PollTimingsIfDue() {
         return;
     }
 
-    std::shared_lock lock{g_swapchain_mutex};
-    if (!g_device || !g_swapchain) {
+    std::shared_lock lock{g_swapchain_mutex, std::chrono::milliseconds(2)};
+    if (!lock.owns_lock() || !g_device || !g_swapchain) {
         return;
     }
     std::array<vk::LatencyTimingsFrameReportNV, 64> reports{};

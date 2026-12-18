@@ -28,6 +28,21 @@ void AttachSwapchain(vk::SwapchainKHR swapchain);
 /// Unregisters the active swapchain before it is destroyed or recreated (called by Swapchain).
 void DetachSwapchain();
 
+/// Serializes externally synchronized VkSwapchainKHR operations (`vkAcquireNextImageKHR`,
+/// `vkQueuePresentKHR`) against concurrent VK_NV_low_latency2 calls (`vkSetLatencyMarkerNV`,
+/// `vkLatencySleepNV`, `vkGetLatencyTimingsNV`) from main / recording threads. No-op when
+/// NVIDIA Reflex is not active.
+class ScopedSwapchainAccess {
+public:
+    ScopedSwapchainAccess() noexcept;
+    ~ScopedSwapchainAccess() noexcept;
+    ScopedSwapchainAccess(const ScopedSwapchainAccess&) = delete;
+    ScopedSwapchainAccess& operator=(const ScopedSwapchainAccess&) = delete;
+
+private:
+    bool locked = false;
+};
+
 /// Applies live mode changes from BbSettings::Get().low_latency (fast atomic check).
 /// For AMD Anti-Lag 2, mid-frame calls are deferred to SyncModeAtFrameBoundary() on bb:Present so
 /// toggling Anti-Lag 2 in menus never calls vkAntiLagUpdateAMD mid-present (avoids 190 ms stalls).

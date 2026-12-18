@@ -731,6 +731,8 @@ private:
     mutable bool last_dyn_feedback_loop = false;
     mutable bool last_dyn_from_stage_b = false;
     mutable bool last_dyn_csm_shadow_pass = false;
+    mutable bool last_dyn_depth_ro = false;
+    mutable bool last_dyn_stencil_ro = false;
     u64 pipe_dyn_reg_epoch = 1;
     u64 pipe_vp_scissor_epoch = 1;
     u16 pipe_rs_id = 0;
@@ -765,9 +767,10 @@ private:
     void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
 
-    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
+    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed,
+                            bool pass_depth_ro = false, bool pass_stencil_ro = false) const;
     void UpdateViewportScissorState() const;
-    void UpdateDepthStencilState() const;
+    void UpdateDepthStencilState(bool pass_depth_ro = false, bool pass_stencil_ro = false) const;
     void UpdatePrimitiveState(bool is_indexed) const;
     void UpdateRasterizationState() const;
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;

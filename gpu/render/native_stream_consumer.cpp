@@ -134,7 +134,7 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
     Rasterizer& r, const GraphicsPipeline* pipeline, u16 rs_id, u16 ds_id,
     Gcn::PrimitiveType prim_type, bool is_indexed, bool prim_restart_en, u32 prim_restart_idx,
     bool depth_valid, bool stencil_valid, bool depth_clear, bool stencil_clear,
-    u8 dyn_flags) noexcept {
+    bool depth_ro, bool stencil_ro, u8 dyn_flags) noexcept {
     BB_SECTION(UpdateDynamicState);
     auto& dynamic_state = r.scheduler.GetDynamicState();
     const u64 cur_cmd_epoch = r.scheduler.DescriptorStateEpoch();
@@ -152,6 +152,8 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
         last_stencil_valid_ == stencil_valid &&
         last_depth_clear_ == depth_clear &&
         last_stencil_clear_ == stencil_clear &&
+        last_depth_ro_ == depth_ro &&
+        last_stencil_ro_ == stencil_ro &&
         last_csm_shadow_pass_ == r.in_csm_shadow_pass &&
         last_vp_scale_ == r.target_scale &&
         last_vp_jitter_ == r.draw_jitter;
@@ -255,16 +257,18 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
 
     if (cds && crs) [[likely]] {
         const bool depth_test = cds->depth_enable && depth_valid;
+        const bool depth_write = depth_test && !depth_ro && cds->depth_write_enable && !depth_clear;
         dynamic_state.SetDepthTestEnabled(depth_test);
+        // Always update depthWriteEnable even when depthTestEnable is false so a prior draw's
+        // VK_TRUE never leaks into a read-only depth attachment (VUID-vkCmdDrawIndexed-None-06886).
+        dynamic_state.SetDepthWriteEnabled(depth_write);
         if (depth_test) {
-            dynamic_state.SetDepthWriteEnabled(cds->depth_write_enable && !depth_clear);
             dynamic_state.SetDepthCompareOp(static_cast<vk::CompareOp>(cds->depth_compare_op_vk));
         }
         dynamic_state.SetDepthBoundsTestEnabled(cds->depth_bounds_enable);
         if (cds->depth_bounds_enable) {
             dynamic_state.SetDepthBounds(cur_dyn_.depth_bounds_min, cur_dyn_.depth_bounds_max);
         }
-        const bool depth_write = depth_test && cds->depth_write_enable && !depth_clear;
         bool db_en = crs->depth_bias_enable;
         float db_const = crs->depth_bias_const;
         float db_clamp = crs->depth_bias_clamp;
@@ -303,8 +307,9 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
             const u32 b_op = (b_raw >> 24) & 0xFFu;
             dynamic_state.SetStencilReferences(cds->front_uses_op_val ? f_op : f_test,
                                                cds->back_uses_op_val ? b_op : b_test);
-            dynamic_state.SetStencilWriteMasks((stencil_clear || cds->front_all_keep) ? 0u : f_wmask,
-                                               (stencil_clear || cds->back_all_keep) ? 0u : b_wmask);
+            dynamic_state.SetStencilWriteMasks(
+                (stencil_clear || stencil_ro || cds->front_all_keep) ? 0u : f_wmask,
+                (stencil_clear || stencil_ro || cds->back_all_keep) ? 0u : b_wmask);
             dynamic_state.SetStencilCompareMasks(f_mask, b_mask);
         }
         const bool restart =
@@ -349,6 +354,8 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
     last_stencil_valid_ = stencil_valid;
     last_depth_clear_ = depth_clear;
     last_stencil_clear_ = stencil_clear;
+    last_depth_ro_ = depth_ro;
+    last_stencil_ro_ = stencil_ro;
     last_csm_shadow_pass_ = r.in_csm_shadow_pass;
 }
 
@@ -997,10 +1004,11 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                     }
                 }
                 // Detect mid-pass color/depth feedback loop (`img.binding.is_bound`), image rebind
-                // (`img.binding.needs_rebind`), or cleared `begin_memo` / active feedback-loop
-                // exit from a preceding draw so `BeginRendering` transitions layouts and restores
-                // `begin_memo.valid` cleanly.
-                bool need_mid_pass_begin = !r.begin_memo.valid || r.attachment_feedback_loop;
+                // (`img.binding.needs_rebind`), external `EndRendering` (e.g. `OnBlendedSceneDraw`
+                // transitioning scene color to `eTransferSrcOptimal`), or cleared `begin_memo` /
+                // feedback-loop exit so `BeginRendering` restores attachment layouts cleanly.
+                bool need_mid_pass_begin = !r.begin_memo.valid || r.attachment_feedback_loop ||
+                                           !r.scheduler.IsRenderingWith(r.begin_memo.state);
                 if (!need_mid_pass_begin) {
                     for (u32 c = 0; c < Gcn::NUM_COLOR_BUFFERS; ++c) {
                         if (const auto cid = r.cb_descs[c].first) {
@@ -1227,15 +1235,6 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 }
             }
 
-            const bool depth_valid = (pipe_pay.pad & 1u) != 0u;
-            const bool stencil_valid = (pipe_pay.pad & 2u) != 0u;
-            ApplyNativeDynamicState(
-                r, pipeline, pipe_pay.raster_id, pipe_pay.ds_id,
-                static_cast<Gcn::PrimitiveType>(pipe_pay.prim_type), is_indexed, vb_prim_restart,
-                vb_hdr.prim_restart_idx, depth_valid, stencil_valid, pass_depth_clear,
-                pass_stencil_clear, dyn_flags);
-            deferred_dyn_flags_ = 0u;
-
             const RenderState* active_state = nullptr;
             bool will_begin_now = false;
             if (has_begin_pass_cmd) [[unlikely]] {
@@ -1246,6 +1245,27 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 active_state = &r.begin_memo.state;
                 will_begin_now = (will_begin_pass || need_flush_barriers);
             }
+            const auto ds_layout =
+                (active_state && active_state->depth_stencil_attachment.image_view)
+                    ? active_state->depth_stencil_attachment.image_layout
+                    : vk::ImageLayout::eUndefined;
+            const bool pass_depth_ro =
+                ds_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                ds_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal ||
+                ds_layout == vk::ImageLayout::eDepthReadOnlyOptimal;
+            const bool pass_stencil_ro =
+                ds_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                ds_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal ||
+                ds_layout == vk::ImageLayout::eStencilReadOnlyOptimal;
+
+            const bool depth_valid = (pipe_pay.pad & 1u) != 0u;
+            const bool stencil_valid = (pipe_pay.pad & 2u) != 0u;
+            ApplyNativeDynamicState(
+                r, pipeline, pipe_pay.raster_id, pipe_pay.ds_id,
+                static_cast<Gcn::PrimitiveType>(pipe_pay.prim_type), is_indexed, vb_prim_restart,
+                vb_hdr.prim_restart_idx, depth_valid, stencil_valid, pass_depth_clear,
+                pass_stencil_clear, pass_depth_ro, pass_stencil_ro, dyn_flags);
+            deferred_dyn_flags_ = 0u;
             if (active_state && GpuProfiler::IsHudOrProfilerActive()) [[unlikely]] {
                 r.MarkPassDirect(pipeline, *active_state, will_begin_now, num_indices,
                                  std::max<u32>(1u, num_instances));
@@ -1436,7 +1456,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                regs.depth_render_control.stencil_clear_enable;
     const u32 cur_cb_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw;
     const u32 cur_msaa = u32(regs.aa_config.msaa_num_samples);
-    const bool cur_dwrite = bool(regs.depth_control.depth_write_enable);
+    const bool cur_dwrite =
+        bool(regs.depth_control.depth_write_enable && !regs.depth_view.z_read_only);
     const bool cur_wsten = regs.WritesStencil();
     const bool cur_dvalid = regs.depth_buffer.DepthValid();
     const bool cur_svalid = regs.depth_buffer.StencilValid();
@@ -2141,7 +2162,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 }
             }
         }
-        bool need_mid_pass_begin = !r.begin_memo.valid || r.attachment_feedback_loop;
+        bool need_mid_pass_begin = !r.begin_memo.valid || r.attachment_feedback_loop ||
+                                   !r.scheduler.IsRenderingWith(r.begin_memo.state);
         if (!need_mid_pass_begin && active_cb_mask != 0u) {
             u8 cm = active_cb_mask;
             while (cm != 0u) {
@@ -2366,11 +2388,6 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         }
     }
 
-    ApplyNativeDynamicState(r, pipeline, n_rs_id, n_ds_id, regs.primitive_type, is_indexed,
-                            prim_restart, prim_restart_idx, cur_dvalid, cur_svalid,
-                            pass_depth_clear, pass_stencil_clear, dyn_flags);
-    deferred_dyn_flags_ = 0u;
-
     const RenderState* active_state = nullptr;
     bool will_begin_now = false;
     if (has_begin_pass_cmd) [[unlikely]] {
@@ -2381,6 +2398,25 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         active_state = &r.begin_memo.state;
         will_begin_now = (will_begin_pass || need_flush_barriers);
     }
+    const auto ds_layout = (active_state && active_state->depth_stencil_attachment.image_view)
+                               ? active_state->depth_stencil_attachment.image_layout
+                               : vk::ImageLayout::eUndefined;
+    const bool pass_depth_ro =
+        bool(regs.depth_view.z_read_only) ||
+        ds_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+        ds_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal ||
+        ds_layout == vk::ImageLayout::eDepthReadOnlyOptimal;
+    const bool pass_stencil_ro =
+        bool(regs.depth_view.stencil_read_only) ||
+        ds_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+        ds_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal ||
+        ds_layout == vk::ImageLayout::eStencilReadOnlyOptimal;
+
+    ApplyNativeDynamicState(r, pipeline, n_rs_id, n_ds_id, regs.primitive_type, is_indexed,
+                            prim_restart, prim_restart_idx, cur_dvalid, cur_svalid,
+                            pass_depth_clear, pass_stencil_clear, pass_depth_ro, pass_stencil_ro,
+                            dyn_flags);
+    deferred_dyn_flags_ = 0u;
     if (active_state && GpuProfiler::IsHudOrProfilerActive()) [[unlikely]] {
         r.MarkPassDirect(pipeline, *active_state, will_begin_now, num_indices,
                          std::max<u32>(1u, num_instances));

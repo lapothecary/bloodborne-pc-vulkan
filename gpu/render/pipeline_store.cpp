@@ -1140,7 +1140,72 @@ void PipelineCache::WarmUp() {
         Shader::RuntimeInfo runtime_info{};
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
         vk::ShaderModule module{};
+        u64 spv_in_loc_mask = 0;
+        u64 spv_out_loc_mask = 0;
         bool ok = false;
+    };
+    const auto scan_spv_locs = [](const std::vector<u32>& spv, u64& in_mask, u64& out_mask) {
+        in_mask = 0;
+        out_mask = 0;
+        if (spv.size() < 5 || spv[0] != 0x07230203u) {
+            return;
+        }
+        boost::container::small_vector<u32, 32> entry_vars;
+        boost::container::small_vector<std::pair<u32, u32>, 32> var_locs;
+        boost::container::small_vector<std::pair<u32, u32>, 32> var_scs;
+        size_t i = 5;
+        while (i < spv.size()) {
+            const u32 hdr = spv[i];
+            const u32 op = hdr & 0xFFFFu;
+            const u32 wc = hdr >> 16;
+            if (wc == 0 || i + wc > spv.size()) {
+                break;
+            }
+            if (op == 54u) { // OpFunction: header & declarations complete
+                break;
+            }
+            if (op == 15u && wc >= 4u) { // OpEntryPoint
+                size_t j = i + 3;
+                while (j < i + wc) {
+                    const u32 w = spv[j++];
+                    if ((w & 0xFFu) == 0u || ((w >> 8) & 0xFFu) == 0u ||
+                        ((w >> 16) & 0xFFu) == 0u || ((w >> 24) & 0xFFu) == 0u) {
+                        break;
+                    }
+                }
+                for (size_t k = j; k < i + wc; ++k) {
+                    entry_vars.push_back(spv[k]);
+                }
+            } else if (op == 71u && wc >= 4u && spv[i + 2] == 30u) { // OpDecorate Location
+                var_locs.emplace_back(spv[i + 1], spv[i + 3]);
+            } else if (op == 59u && wc >= 4u && (spv[i + 3] == 1u || spv[i + 3] == 3u)) {
+                // OpVariable Input(1) / Output(3)
+                var_scs.emplace_back(spv[i + 2], spv[i + 3]);
+            }
+            i += wc;
+        }
+        for (const u32 vid : entry_vars) {
+            u32 loc = 64u;
+            for (const auto& [id, l] : var_locs) {
+                if (id == vid) {
+                    loc = l;
+                    break;
+                }
+            }
+            if (loc >= 64u) {
+                continue;
+            }
+            for (const auto& [id, sc] : var_scs) {
+                if (id == vid) {
+                    if (sc == 1u) {
+                        in_mask |= (1ULL << loc);
+                    } else if (sc == 3u) {
+                        out_mask |= (1ULL << loc);
+                    }
+                    break;
+                }
+            }
+        }
     };
     std::vector<LoadedStageEntry> loaded_stages(unique_stage_hashes.size());
     const bool custom_native_range = Shader::Backend::SPIRV::NativeShadersCustomRange();
@@ -1237,6 +1302,7 @@ void PipelineCache::WarmUp() {
                         static_cast<u64>(
                             reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
                         Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
+                    scan_spv_locs(spv, item.spv_in_loc_mask, item.spv_out_loc_mask);
                     if (upgraded_from_raw) {
                         PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);
                         driver_cache_dirty.store(true, std::memory_order_relaxed);
@@ -1303,6 +1369,9 @@ void PipelineCache::WarmUp() {
         const Shader::Info* info = nullptr;
         vk::ShaderModule module{};
         Shader::RuntimeInfo runtime_info{};
+        Shader::Backend::Bindings start{};
+        u64 spv_in_loc_mask = 0;
+        u64 spv_out_loc_mask = 0;
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     };
     std::unordered_map<u64, ResolvedStage> resolved_stages;
@@ -1311,6 +1380,7 @@ void PipelineCache::WarmUp() {
     for (const size_t idx : valid_stage_indices) {
         auto& entry = loaded_stages[idx];
         const u64 pgm_hash = entry.program->info.pgm_hash;
+        const Shader::Backend::Bindings stage_start = entry.spec.start;
         vk::ShaderModule chosen_mod = entry.module;
         auto [it_pgm, new_program] = program_cache.try_emplace(pgm_hash);
         if (new_program) {
@@ -1356,6 +1426,9 @@ void PipelineCache::WarmUp() {
                                     .info = &it_pgm.value()->info,
                                     .module = chosen_mod,
                                     .runtime_info = entry.runtime_info,
+                                    .start = stage_start,
+                                    .spv_in_loc_mask = entry.spv_in_loc_mask,
+                                    .spv_out_loc_mask = entry.spv_out_loc_mask,
                                     .fetch_shader = std::move(entry.fetch_shader),
                                 });
     }
@@ -1377,6 +1450,12 @@ void PipelineCache::WarmUp() {
     graphics_items.reserve(raw_graphics_items.size());
     for (auto& item : raw_graphics_items) {
         bool all_stages_ok = true;
+        Shader::Backend::Bindings check_bnd{};
+        u64 fs_in_locs = 0;
+        u64 vs_out_locs = 0;
+        bool has_fs = false;
+        bool has_vs = false;
+        bool has_mid_stage = false;
         for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
             const u64 hash = item.key.stage_hashes[stage];
             if (!hash) {
@@ -1387,12 +1466,36 @@ void PipelineCache::WarmUp() {
                 all_stages_ok = false;
                 break;
             }
+            // Validate cumulative descriptor binding offsets match the stage's compiled
+            // SPIR-V start bindings so stale/recompiled shader cache entries never emit
+            // VkPipelineLayout mismatches (VUID-VkGraphicsPipelineCreateInfo-layout-07988/07990).
+            if (!(it->second.start == check_bnd)) {
+                all_stages_ok = false;
+                break;
+            }
+            it->second.info->AddBindings(check_bnd);
+            if (stage == static_cast<u32>(Shader::SwStage::Fragment)) {
+                has_fs = true;
+                fs_in_locs = it->second.spv_in_loc_mask;
+            } else if (stage == static_cast<u32>(Shader::SwStage::Vertex)) {
+                has_vs = true;
+                vs_out_locs = it->second.spv_out_loc_mask;
+            } else if (stage == static_cast<u32>(Shader::SwStage::Geometry) ||
+                       stage == static_cast<u32>(Shader::SwStage::TessellationEval)) {
+                has_mid_stage = true;
+            }
             item.infos[stage] = it->second.info;
             item.modules[stage] = it->second.module;
             item.runtime_infos[stage] = it->second.runtime_info;
             if (it->second.fetch_shader) {
                 item.fetch_shader = it->second.fetch_shader;
             }
+        }
+        if (all_stages_ok && has_fs && has_vs && !has_mid_stage &&
+            (fs_in_locs & ~vs_out_locs) != 0ULL) {
+            // Skip stale/speculative VS+FS cache pairs whose SPIR-V Location interface is
+            // incomplete (VUID-RuntimeSpirv-OpEntryPoint-08743).
+            all_stages_ok = false;
         }
         if (all_stages_ok) {
             graphics_items.push_back(std::move(item));

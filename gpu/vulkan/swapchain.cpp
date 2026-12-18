@@ -497,8 +497,12 @@ bool Swapchain::AcquireNextImage() {
 #endif
     }();
     const vk::Fence fence = use_acquire_fence ? acquire_fence : vk::Fence{};
-    const vk::Result result = device.acquireNextImageKHR(
-        swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], fence, &image_index);
+    vk::Result result{};
+    {
+        LowLatency::ScopedSwapchainAccess swapchain_lock;
+        result = device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
+                                            acquired[frame_index], fence, &image_index);
+    }
     switch (result) {
     case vk::Result::eSuccess: {
         if (!use_acquire_fence) {
@@ -594,6 +598,7 @@ bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
     const vk::Queue pres_q =
         active_present_queue ? active_present_queue : instance.GetPresentQueue();
     auto submit_present = [&]() -> vk::Result {
+        LowLatency::ScopedSwapchainAccess swapchain_lock;
         if (active_present_shared_mutex) {
             std::scoped_lock lk{*active_present_shared_mutex};
             return pres_q.presentKHR(info);
