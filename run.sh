@@ -100,17 +100,24 @@ if [[ ${BB_SAVE_LOG:-} == 1 ]]; then
     export BB_LOG_TIMESTAMPS=1
     _bb_t0_ms=0
     if [[ -n ${EPOCHREALTIME:-} ]]; then
+        # Split on any non-ASCII-digit decimal separator ('.', ',', etc.) so comma-decimal
+        # locales (e.g. de_DE/fr_FR/es_ES/ru_RU, even under LC_ALL) never break bash arithmetic.
         _bb_er=$EPOCHREALTIME
-        _bb_t0_ms=$(( 10#${_bb_er%.*} * 1000 + 10#${_bb_er#*.} / 1000 ))
+        _bb_sec=${_bb_er%%[^0123456789]*}
+        _bb_frac=${_bb_er#"$_bb_sec"}
+        _bb_frac=${_bb_frac#?}
+        _bb_t0_ms=$(( 10#${_bb_sec:-0} * 1000 + 10#${_bb_frac:-0} / 1000 ))
     fi
     # Bash builtins only (the AppImage's PATH has no tee/date/awk): millisecond wall + elapsed timer.
     exec > >(
         while IFS= read -r line || [[ -n $line ]]; do
             if [[ -n ${EPOCHREALTIME:-} ]]; then
                 _er=$EPOCHREALTIME
-                _sec=${_er%.*}
-                _ms=$(( 10#${_er#*.} / 1000 ))
-                _now_ms=$(( 10#$_sec * 1000 + _ms ))
+                _sec=${_er%%[^0123456789]*}
+                _frac=${_er#"$_sec"}
+                _frac=${_frac#?}
+                _ms=$(( 10#${_frac:-0} / 1000 ))
+                _now_ms=$(( 10#${_sec:-0} * 1000 + _ms ))
                 _el=$(( _now_ms - _bb_t0_ms ))
                 (( _el < 0 )) && _el=0
                 printf -v _ts '%(%H:%M:%S)T.%03d +%d.%03ds' "$_sec" "$_ms" "$(( _el / 1000 ))" "$(( _el % 1000 ))"
