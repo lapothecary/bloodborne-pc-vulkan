@@ -683,53 +683,69 @@ std::string ReadSerialFromSfo(const std::filesystem::path& game_dir) {
 } // namespace
 
 extern "C" int bbgpu_bake_shaders(const char* game_dir_cstr, const char* user_dir_cstr) {
+    BbCrashBlackBox::Initialize();
+    BbCrashBlackBox::RecordEvent("BAKE", "Standalone --bake-shaders started");
     if (!game_dir_cstr || !*game_dir_cstr) {
         std::fprintf(stderr, "[BB-BAKE] ERROR: empty game_dir\n");
         return 1;
     }
-    const std::filesystem::path game_dir{game_dir_cstr};
-    if (user_dir_cstr && *user_dir_cstr) {
+    try {
+        const std::filesystem::path game_dir{game_dir_cstr};
+        if (user_dir_cstr && *user_dir_cstr) {
 #ifdef _WIN32
-        _putenv_s("BB_GPU_USER_DIR", user_dir_cstr);
+            _putenv_s("BB_GPU_USER_DIR", user_dir_cstr);
 #else
-        setenv("BB_GPU_USER_DIR", user_dir_cstr, 1);
+            setenv("BB_GPU_USER_DIR", user_dir_cstr, 1);
 #endif
+        }
+        BbSettings::Load();
+        BbClothExp::SyncFromSettings();
+        const char* env_serial = std::getenv("BB_BAKE_SERIAL");
+        const std::string serial =
+            (env_serial && *env_serial) ? std::string{env_serial} : ReadSerialFromSfo(game_dir);
+        Game::Select(serial.c_str());
+        Common::ElfInfo::Instance().Set(serial, "Bloodborne", 0x04508001u, 0);
+        Core::Signals::Instance();
+
+        Vulkan::Instance instance(EmulatorSettings.GetGpuId(), false);
+        // Re-arm our UEF after GPU driver initialization (NVIDIA/AMD ICDs can replace UEF).
+        BbCrashBlackBox::EnsureWin32UnhandledFilter();
+        Vulkan::Scheduler scheduler(instance);
+        const std::array<u32, 2> families = {instance.GetGraphicsQueueFamilyIndex(),
+                                             instance.GetReadbackQueueFamilyIndex()};
+        const bool shared = static_cast<bool>(instance.GetReadbackQueue());
+        const vk::BufferCreateInfo probe_ci = {
+            .flags =
+                vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
+            .size = u64{1} << 32,
+            .usage = vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
+                     vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
+                     vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
+                     vk::BufferUsageFlagBits::eIndirectBuffer |
+                     vk::BufferUsageFlagBits::eShaderDeviceAddress,
+            .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+            .queueFamilyIndexCount = shared ? 2u : 0u,
+            .pQueueFamilyIndices = shared ? families.data() : nullptr,
+        };
+        const vk::DeviceBufferMemoryRequirements req_info = {.pCreateInfo = &probe_ci};
+        const auto reqs = instance.GetDevice().getBufferMemoryRequirements(req_info).memoryRequirements;
+        const u64 block_size =
+            Common::AlignUp(std::max<u64>(reqs.alignment, u64{16384}), reqs.alignment);
+        const u32 sparse_page_shift = static_cast<u32>(std::bit_width(block_size) - 1);
+
+        Vulkan::PipelineCache cache(instance, scheduler, nullptr, sparse_page_shift);
+        return cache.BakeAllGameShaders(game_dir);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[BB-BAKE] ERROR: %s\n", e.what());
+        std::fflush(stderr);
+        BbCrashBlackBox::RecordEventFmt("BAKE_ERR", "Uncaught exception: %s", e.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "[BB-BAKE] ERROR: unknown C++ exception in shader baker\n");
+        std::fflush(stderr);
+        BbCrashBlackBox::RecordEvent("BAKE_ERR", "Uncaught unknown C++ exception");
+        return 1;
     }
-    BbSettings::Load();
-    BbClothExp::SyncFromSettings();
-    const char* env_serial = std::getenv("BB_BAKE_SERIAL");
-    const std::string serial =
-        (env_serial && *env_serial) ? std::string{env_serial} : ReadSerialFromSfo(game_dir);
-    Game::Select(serial.c_str());
-    Common::ElfInfo::Instance().Set(serial, "Bloodborne", 0x04508001u, 0);
-    Core::Signals::Instance();
-
-    Vulkan::Instance instance(EmulatorSettings.GetGpuId(), false);
-    Vulkan::Scheduler scheduler(instance);
-    const std::array<u32, 2> families = {instance.GetGraphicsQueueFamilyIndex(),
-                                         instance.GetReadbackQueueFamilyIndex()};
-    const bool shared = static_cast<bool>(instance.GetReadbackQueue());
-    const vk::BufferCreateInfo probe_ci = {
-        .flags =
-            vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
-        .size = u64{1} << 32,
-        .usage = vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
-                 vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
-                 vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
-                 vk::BufferUsageFlagBits::eIndirectBuffer |
-                 vk::BufferUsageFlagBits::eShaderDeviceAddress,
-        .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
-        .queueFamilyIndexCount = shared ? 2u : 0u,
-        .pQueueFamilyIndices = shared ? families.data() : nullptr,
-    };
-    const vk::DeviceBufferMemoryRequirements req_info = {.pCreateInfo = &probe_ci};
-    const auto reqs = instance.GetDevice().getBufferMemoryRequirements(req_info).memoryRequirements;
-    const u64 block_size =
-        Common::AlignUp(std::max<u64>(reqs.alignment, u64{16384}), reqs.alignment);
-    const u32 sparse_page_shift = static_cast<u32>(std::bit_width(block_size) - 1);
-
-    Vulkan::PipelineCache cache(instance, scheduler, nullptr, sparse_page_shift);
-    return cache.BakeAllGameShaders(game_dir);
 }
 
 extern "C" int bbgpu_predict_shaders_test(const char* cache_dir, const char* pack,

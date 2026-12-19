@@ -1015,9 +1015,23 @@ void LauncherBridge::StartShaderBake() {
             return;
         }
 
+        // Persist full shader-baker stdout/stderr to logs/prebake.log so fatal exits (e.g.
+        // GPU driver crashes or 0xC0000409 aborts, Issue #31) always leave diagnostics in logs.zip.
+        fs::path logs_dir = pkg_dir / "logs";
+        fs::create_directories(logs_dir, ec);
+        std::ofstream bake_log(logs_dir / "prebake.log", std::ios::out | std::ios::trunc);
+        if (bake_log) {
+            bake_log << "=== Pre-Bake started: " << to_utf8(probe)
+                     << " --bake-shaders \"" << to_utf8(game_dir) << "\" \"" << to_utf8(user_dir)
+                     << "\" ===\n" << std::flush;
+        }
+
         const int rc = RunProcessStreaming(
             {to_utf8(probe), "--bake-shaders", to_utf8(game_dir), to_utf8(user_dir)},
-            pkg_dir, &bake_pid_, [this](const std::string& line) {
+            pkg_dir, &bake_pid_, [this, &bake_log](const std::string& line) {
+                if (bake_log) {
+                    bake_log << line << '\n' << std::flush;
+                }
                 if (line.find("[BB-BAKE] PROGRESS") != std::string::npos) {
                     std::lock_guard<std::mutex> lk(bake_mu_);
                     auto s_pct = ExtractKvToken(line, "pct");
@@ -1040,13 +1054,20 @@ void LauncherBridge::StartShaderBake() {
                 }
             });
 
+        if (bake_log) {
+            bake_log << "=== Pre-Bake exited with code " << rc
+                     << " (hex 0x" << std::hex << static_cast<uint32_t>(rc) << std::dec << ") ===\n"
+                     << std::flush;
+        }
+
         std::lock_guard<std::mutex> lk(bake_mu_);
         bake_.running = false;
         if (!bake_.cancelled && rc == 0) {
             bake_.pct = 100;
             bake_.finished = true;
         } else if (!bake_.cancelled && bake_.error.empty()) {
-            bake_.error = "Shader baker exited with code " + std::to_string(rc);
+            bake_.error = "Shader baker exited with code " + std::to_string(rc) +
+                          " (details saved to logs/prebake.log)";
         }
     });
 }
