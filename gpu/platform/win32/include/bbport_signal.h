@@ -59,6 +59,11 @@ struct sigaction {
 };
 
 int sigaction(int sig, const struct sigaction* action, struct sigaction* previous);
+/// Called by a Windows `sigaction` fault handler when an exception does not belong to our guest
+/// traps/code so the first-chance VEH returns `EXCEPTION_CONTINUE_SEARCH`, allowing DLL-owned
+/// VEH / SEH (`__try`/`__except`) handlers (e.g. GPU driver virtual-arena commit handlers) to run
+/// before falling through to `SetUnhandledExceptionFilter` (Crash Black-Box V2).
+void bb_win32_sigaction_pass_to_seh(void);
 static inline int sigemptyset(sigset_t* set) {
     *set = 0;
     return 0;

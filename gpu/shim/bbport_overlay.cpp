@@ -3356,7 +3356,7 @@ void DrawSettingsTabBody(bool& keep_open) {
         if (e == 7) {
             int bloom_pct = BbSettings::EffectiveBloomPercent();
             const char* fmt = (bloom_pct == 0)
-                                  ? BbSettings::MenuText("Off (0%)", "Выкл (0%)")
+                                  ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
                                   : "%d%%";
             if (ImGui::SliderInt(BbSettings::MenuText("Bloom intensity", "Интенсивность свечения (Bloom)"),
                                  &bloom_pct, BbSettings::BloomPercentMin, BbSettings::BloomPercentMax, fmt)) {
@@ -3626,7 +3626,10 @@ void DrawSettingsTabBody(bool& keep_open) {
         int custom_fps = cur_limit;
         if (ImGui::SliderInt(BbSettings::MenuText("Custom FPS (Ctrl+click to type)",
                                                   "Точный FPS (Ctrl+клик — ввести число)"),
-                             &custom_fps, 0, 5000, custom_fps == 0 ? "Uncapped (Unlimited)" : "%d FPS")) {
+                             &custom_fps, 0, 5000,
+                             custom_fps == 0
+                                 ? BbSettings::MenuText("%d (Uncapped)", "%d (Без лимита)")
+                                 : "%d FPS")) {
             if (custom_fps > 0 && custom_fps < 5) custom_fps = 5;
             s.fps_limit_auto = false;
             Store(s.fps_limit, custom_fps, true);

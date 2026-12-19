@@ -1761,6 +1761,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
 
     const u32 num_threads = std::clamp(std::thread::hardware_concurrency(), 2u, 24u);
     const auto gpu_props = instance.GetPhysicalDevice().getProperties();
+    BbCrashBlackBox::EnsureWin32UnhandledFilter();
     // Separate driver PSO compilation concurrency from our thread-safe C++ SPIR-V recompiler:
     // Windows NVIDIA nvgpucomp64.dll (especially Blackwell / 621.xx) allocates large per-thread
     // compiler arenas and can fault inside shared VkPipelineCache / slab decommit paths when
@@ -1816,6 +1817,17 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
         total_shaders, cs_list.size(), ps_list.size(), vs_list.size(), pass_pairs.size(),
         num_threads, pso_threads, gpu_props.deviceName.data());
     std::fflush(stdout);
+    BbCrashBlackBox::RecordEventFmt(
+        "BAKE", "START total=%zu threads=%u pso_threads=%u gpu=%s", total_shaders, num_threads,
+        pso_threads, gpu_props.deviceName.data());
+
+    struct BakeWorkerScope {
+        u32 idx;
+        BakeWorkerScope(const BbCrashBlackBox::BakeWorkerInfo& info) : idx(info.worker_idx) {
+            BbCrashBlackBox::SetBakeWorkerState(info);
+        }
+        ~BakeWorkerScope() { BbCrashBlackBox::ClearBakeWorkerState(idx); }
+    };
 
     std::atomic<size_t> done_count{0};
     std::atomic<size_t> spv_built{0};
@@ -2040,6 +2052,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             have_cs = compute_pipelines.contains(cs_key);
                         }
                         if (!have_cs) {
+                            BbCrashBlackBox::BakeWorkerInfo wi{};
+                            wi.worker_idx = tid;
+                            wi.phase = "base_cs";
+                            wi.recipe_idx = static_cast<u32>(idx);
+                            wi.stage_mask = (1u << static_cast<u32>(SwStage::Compute));
+                            wi.cs_hash = sh.hash;
+                            wi.aux_flags = (tid < local_caches.size() && local_caches[tid]) ? 8u : 0u;
+                            BakeWorkerScope worker_scope{wi};
                             try {
                                 built_cs = std::make_unique<ComputePipeline>(
                                     instance, scheduler, desc_heap, profile, worker_cache,
@@ -2543,18 +2563,35 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
 
                 GraphicsPipeline::SerializationSupport sdata{};
                 std::unique_ptr<GraphicsPipeline> built;
-                try {
-                    built = std::make_unique<GraphicsPipeline>(
-                        instance, scheduler, desc_heap, profile, key, worker_cache, infos, rts,
-                        vp->modules[0].spec.fetch_shader_data, mods, sdata, false,
-                        /*allow_failure=*/true);
-                } catch (const std::exception& e) {
-                    if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
-                        std::printf("[BB-BAKE] Skipped speculative pair PSO (vs=%08llx ps=%08llx): %s\n",
-                                    static_cast<unsigned long long>(v_hash),
-                                    static_cast<unsigned long long>(p_hash), e.what());
+                {
+                    BbCrashBlackBox::BakeWorkerInfo wi{};
+                    wi.worker_idx = tid;
+                    wi.phase = "pair_gfx";
+                    wi.recipe_idx = static_cast<u32>(idx);
+                    wi.stage_mask = (1u << static_cast<u32>(SwStage::Vertex)) |
+                                    (1u << static_cast<u32>(SwStage::Fragment));
+                    wi.vs_hash = v_hash;
+                    wi.ps_hash = p_hash;
+                    wi.prim_type = static_cast<u32>(key.prim_type);
+                    wi.patch_cp = key.patch_control_points;
+                    wi.num_mrt = key.num_color_attachments;
+                    wi.z_format = static_cast<u32>(key.z_format);
+                    wi.aux_flags = (tid < local_caches.size() && local_caches[tid]) ? 8u : 0u;
+                    BakeWorkerScope worker_scope{wi};
+                    try {
+                        built = std::make_unique<GraphicsPipeline>(
+                            instance, scheduler, desc_heap, profile, key, worker_cache, infos, rts,
+                            vp->modules[0].spec.fetch_shader_data, mods, sdata, false,
+                            /*allow_failure=*/true);
+                    } catch (const std::exception& e) {
+                        if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
+                            std::printf(
+                                "[BB-BAKE] Skipped speculative pair PSO (vs=%08llx ps=%08llx): %s\n",
+                                static_cast<unsigned long long>(v_hash),
+                                static_cast<unsigned long long>(p_hash), e.what());
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
                 {
@@ -2597,6 +2634,9 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
             }
 
             report_progress("recipe_pso", true);
+            BbCrashBlackBox::RecordEventFmt(
+                "BAKE", "Phase 4.5 recipe_pso start (gfx=%zu pso_threads=%u)",
+                pso_recipes.size(), pso_threads);
             auto local_caches = make_worker_caches(pso_threads);
             std::atomic<size_t> next_rec{0};
             auto recipe_pso_worker = [&](u32 tid) {
@@ -2673,15 +2713,38 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     // aborting the boot-splash precompilation bar.
                     GraphicsPipeline::SerializationSupport sdata{};
                     std::unique_ptr<GraphicsPipeline> built;
+                    const u64 vs_h =
+                        infos[static_cast<u32>(SwStage::Vertex)]
+                            ? infos[static_cast<u32>(SwStage::Vertex)]->pgm_hash
+                            : 0ull;
+                    const u64 ps_h =
+                        infos[static_cast<u32>(SwStage::Fragment)]
+                            ? infos[static_cast<u32>(SwStage::Fragment)]->pgm_hash
+                            : 0ull;
+                    const u64 gs_h =
+                        infos[static_cast<u32>(SwStage::Geometry)]
+                            ? infos[static_cast<u32>(SwStage::Geometry)]->pgm_hash
+                            : 0ull;
+                    const u64 tcs_h =
+                        infos[static_cast<u32>(SwStage::TessellationControl)]
+                            ? infos[static_cast<u32>(SwStage::TessellationControl)]->pgm_hash
+                            : 0ull;
+                    const u64 tes_h =
+                        infos[static_cast<u32>(SwStage::TessellationEval)]
+                            ? infos[static_cast<u32>(SwStage::TessellationEval)]->pgm_hash
+                            : 0ull;
+                    u32 st_mask = 0u;
+                    for (u32 s = 0; s < MaxShaderStages; ++s) {
+                        if (infos[s]) st_mask |= (1u << s);
+                    }
+                    u32 aux_fl = (tid < local_caches.size() && local_caches[tid]) ? 8u : 0u;
+                    if (tcs_h || tes_h) aux_fl |= 1u;
+                    if (gs_h) aux_fl |= 2u;
+                    if (key.prim_type == Gcn::PrimitiveType::RectList ||
+                        key.prim_type == Gcn::PrimitiveType::QuadList) {
+                        aux_fl |= 4u;
+                    }
                     if (log_pso_breadcrumbs) {
-                        const u64 vs_h =
-                            infos[static_cast<u32>(SwStage::Vertex)]
-                                ? infos[static_cast<u32>(SwStage::Vertex)]->pgm_hash
-                                : 0ull;
-                        const u64 ps_h =
-                            infos[static_cast<u32>(SwStage::Fragment)]
-                                ? infos[static_cast<u32>(SwStage::Fragment)]->pgm_hash
-                                : 0ull;
                         BbCrashBlackBox::RecordEventFmt(
                             "PSO", "recipe_gfx[%zu] vs=%08llx ps=%08llx prim=%u mrt=%u", ridx,
                             static_cast<unsigned long long>(vs_h),
@@ -2689,27 +2752,37 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             static_cast<unsigned>(key.prim_type),
                             static_cast<unsigned>(key.num_color_attachments));
                     }
-                    try {
-                        built = std::make_unique<GraphicsPipeline>(
-                            instance, scheduler, desc_heap, profile, key, worker_cache, infos,
-                            rts, fetch_data, mods, sdata, false, /*allow_failure=*/true);
-                    } catch (const std::exception& e) {
-                        if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
-                            const u64 vs_h =
-                                infos[static_cast<u32>(SwStage::Vertex)]
-                                    ? infos[static_cast<u32>(SwStage::Vertex)]->pgm_hash
-                                    : 0ull;
-                            const u64 ps_h =
-                                infos[static_cast<u32>(SwStage::Fragment)]
-                                    ? infos[static_cast<u32>(SwStage::Fragment)]->pgm_hash
-                                    : 0ull;
-                            std::printf(
-                                "[BB-BAKE] Skipped driver-rejected recipe gfx PSO (vs=%08llx "
-                                "ps=%08llx): %s\n",
-                                static_cast<unsigned long long>(vs_h),
-                                static_cast<unsigned long long>(ps_h), e.what());
+                    {
+                        BbCrashBlackBox::BakeWorkerInfo wi{};
+                        wi.worker_idx = tid;
+                        wi.phase = "recipe_gfx";
+                        wi.recipe_idx = static_cast<u32>(ridx);
+                        wi.stage_mask = st_mask;
+                        wi.vs_hash = vs_h;
+                        wi.ps_hash = ps_h;
+                        wi.gs_hash = gs_h;
+                        wi.tcs_hash = tcs_h;
+                        wi.tes_hash = tes_h;
+                        wi.prim_type = static_cast<u32>(key.prim_type);
+                        wi.patch_cp = key.patch_control_points;
+                        wi.num_mrt = key.num_color_attachments;
+                        wi.z_format = static_cast<u32>(key.z_format);
+                        wi.aux_flags = aux_fl;
+                        BakeWorkerScope worker_scope{wi};
+                        try {
+                            built = std::make_unique<GraphicsPipeline>(
+                                instance, scheduler, desc_heap, profile, key, worker_cache, infos,
+                                rts, fetch_data, mods, sdata, false, /*allow_failure=*/true);
+                        } catch (const std::exception& e) {
+                            if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
+                                std::printf(
+                                    "[BB-BAKE] Skipped driver-rejected recipe gfx PSO (vs=%08llx "
+                                    "ps=%08llx): %s\n",
+                                    static_cast<unsigned long long>(vs_h),
+                                    static_cast<unsigned long long>(ps_h), e.what());
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
                     {
@@ -2752,6 +2825,9 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 }
             }
 
+            BbCrashBlackBox::RecordEventFmt(
+                "BAKE", "Phase 4.5B recipe_cs start (cs=%zu pso_threads=%u)",
+                cs_recipes.size(), pso_threads);
             auto local_cs_caches = make_worker_caches(pso_threads);
             std::atomic<size_t> next_cs{0};
             auto recipe_cs_worker = [&](u32 tid) {
@@ -2794,17 +2870,28 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             "PSO", "recipe_cs[%zu] cs=%08llx perm=%zu", cidx,
                             static_cast<unsigned long long>(p->info.pgm_hash), pidx);
                     }
-                    try {
-                        built = std::make_unique<ComputePipeline>(
-                            instance, scheduler, desc_heap, profile, worker_cache, key, p->info,
-                            p->modules[pidx].module, cs_sdata, false, /*allow_failure=*/true);
-                    } catch (const std::exception& e) {
-                        if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
-                            std::printf(
-                                "[BB-BAKE] Skipped driver-rejected recipe cs PSO (cs=%08llx): %s\n",
-                                static_cast<unsigned long long>(p->info.pgm_hash), e.what());
+                    {
+                        BbCrashBlackBox::BakeWorkerInfo wi{};
+                        wi.worker_idx = tid;
+                        wi.phase = "recipe_cs";
+                        wi.recipe_idx = static_cast<u32>(cidx);
+                        wi.stage_mask = (1u << static_cast<u32>(SwStage::Compute));
+                        wi.cs_hash = p->info.pgm_hash;
+                        wi.aux_flags =
+                            (tid < local_cs_caches.size() && local_cs_caches[tid]) ? 8u : 0u;
+                        BakeWorkerScope worker_scope{wi};
+                        try {
+                            built = std::make_unique<ComputePipeline>(
+                                instance, scheduler, desc_heap, profile, worker_cache, key, p->info,
+                                p->modules[pidx].module, cs_sdata, false, /*allow_failure=*/true);
+                        } catch (const std::exception& e) {
+                            if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
+                                std::printf(
+                                    "[BB-BAKE] Skipped driver-rejected recipe cs PSO (cs=%08llx): %s\n",
+                                    static_cast<unsigned long long>(p->info.pgm_hash), e.what());
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     {
                         std::scoped_lock lk{commit_mutex};

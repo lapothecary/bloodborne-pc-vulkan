@@ -124,6 +124,7 @@ inline constexpr std::uint64_t kChunkFlagsMask     = 0x3ULL;
 } // namespace DantelionHeap
 
 void Initialize() noexcept;
+void EnsureWin32UnhandledFilter() noexcept;
 void SetGuestImage(const unsigned char* image, std::uint64_t size) noexcept;
 void RecordEvent(const char* category, const char* detail) noexcept;
 void RecordEventFmt(const char* category, const char* fmt, ...) noexcept
@@ -133,6 +134,30 @@ void RecordEventFmt(const char* category, const char* fmt, ...) noexcept
     ;
 void UpdatePlayerPosition(float x, float y, float z) noexcept;
 void NoteFrameTick() noexcept;
+
+/// Lock-free per-worker active shader/PSO compilation breadcrumb for crash reports.
+/// Updated right before `vkCreateGraphicsPipelines` / `vkCreateComputePipelines` so even
+/// multi-threaded driver crashes (`pso_threads > 1`) print the exact recipe/shader on the
+/// crashing worker thread (plus every concurrent sibling worker) inside `logs/crash-*.log`.
+struct BakeWorkerInfo {
+    std::uint32_t worker_idx{0};
+    const char* phase{nullptr};
+    std::uint32_t recipe_idx{0};
+    std::uint32_t stage_mask{0};
+    std::uint64_t vs_hash{0};
+    std::uint64_t ps_hash{0};
+    std::uint64_t gs_hash{0};
+    std::uint64_t tcs_hash{0};
+    std::uint64_t tes_hash{0};
+    std::uint64_t cs_hash{0};
+    std::uint32_t prim_type{0};
+    std::uint32_t patch_cp{0};
+    std::uint32_t num_mrt{0};
+    std::uint32_t z_format{0};
+    std::uint32_t aux_flags{0};
+};
+void SetBakeWorkerState(const BakeWorkerInfo& info) noexcept;
+void ClearBakeWorkerState(std::uint32_t worker_idx) noexcept;
 
 void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
                       const void* guest_image, std::uint64_t guest_size) noexcept;

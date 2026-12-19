@@ -46,6 +46,7 @@ void SetDlError(const char* what) {
 std::atomic<bool> handler_added{false};
 struct sigaction actions[BB_NSIG];
 SRWLOCK actions_lock = SRWLOCK_INIT;
+thread_local bool sigaction_pass_to_seh = false;
 
 LONG CALLBACK DispatchException(EXCEPTION_POINTERS* pointers) {
     const EXCEPTION_RECORD* record = pointers->ExceptionRecord;
@@ -109,10 +110,15 @@ LONG CALLBACK DispatchException(EXCEPTION_POINTERS* pointers) {
     context.uc_mcontext.gregs[REG_TRAPNO] = sig == SIGSEGV ? 14 : sig == SIGTRAP ? 3 : 0;
     context.uc_mcontext.gregs[REG_CR2] = greg_t(reinterpret_cast<unsigned long long>(info.si_addr));
     context.uc_mcontext.fpregs = &c->FltSave;
+    sigaction_pass_to_seh = false;
     if (action.sa_flags & SA_SIGINFO) {
         action.sa_sigaction(sig, &info, &context);
     } else {
         action.sa_handler(sig);
+    }
+    if (sigaction_pass_to_seh) {
+        sigaction_pass_to_seh = false;
+        return EXCEPTION_CONTINUE_SEARCH;
     }
     BbUcontextToWin32(&context, c);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -121,6 +127,10 @@ LONG CALLBACK DispatchException(EXCEPTION_POINTERS* pointers) {
 } // namespace
 
 extern "C" {
+
+void bb_win32_sigaction_pass_to_seh(void) {
+    sigaction_pass_to_seh = true;
+}
 
 int sigaction(int sig, const struct sigaction* action, struct sigaction* previous) {
     if (sig <= 0 || sig >= BB_NSIG) {

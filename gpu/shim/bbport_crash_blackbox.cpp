@@ -43,6 +43,7 @@
 #endif
 #include <windows.h>
 #include <io.h>
+#include <tlhelp32.h>
 #endif
 
 #include <dlfcn.h>
@@ -91,6 +92,16 @@ struct alignas(64) FlightEntry {
 
 FlightEntry g_flight_ring[kFlightRingCap]{};
 alignas(64) std::atomic<std::uint64_t> g_flight_write_idx{0};
+
+constexpr std::size_t kMaxBakeWorkers = 32;
+struct alignas(64) BakeWorkerSlot {
+    std::atomic<std::uint64_t> seq{0}; // Odd = updating, Even = stable
+    std::atomic<bool> active{false};
+    std::uint32_t tid{0};
+    std::uint64_t start_us{0};
+    BakeWorkerInfo info{};
+};
+BakeWorkerSlot g_bake_workers[kMaxBakeWorkers]{};
 
 std::atomic<const unsigned char*> g_guest_image{nullptr};
 std::atomic<std::uint64_t> g_guest_image_size{0};
@@ -1102,21 +1113,70 @@ extern "C" void BbWin32AbortHandler(int sig) {
 LONG WINAPI BbWin32UnhandledExceptionFilter(EXCEPTION_POINTERS* pointers) {
     const EXCEPTION_RECORD* rec = pointers ? pointers->ExceptionRecord : nullptr;
     const DWORD code = rec ? rec->ExceptionCode : 0;
-    const void* addr = rec ? rec->ExceptionAddress : nullptr;
+    const void* exc_rip = rec ? rec->ExceptionAddress : nullptr;
+    int sig = SIGSEGV;
+    const void* fault_addr = exc_rip;
+    unsigned long long err_mark = 0ULL;
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION:
+    case EXCEPTION_IN_PAGE_ERROR:
+        sig = SIGSEGV;
+        if (rec && rec->NumberParameters >= 2) {
+            fault_addr = reinterpret_cast<const void*>(rec->ExceptionInformation[1]);
+            err_mark = (rec->ExceptionInformation[0] == 1)
+                           ? 2ULL
+                           : (rec->ExceptionInformation[0] == 8 ? 16ULL : 0ULL);
+        }
+        break;
+    case EXCEPTION_STACK_OVERFLOW:
+        sig = SIGSEGV;
+        err_mark = 0x10000ULL;
+        break;
+    case EXCEPTION_ILLEGAL_INSTRUCTION:
+    case EXCEPTION_PRIV_INSTRUCTION:
+        sig = SIGILL;
+        break;
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_INT_OVERFLOW:
+        sig = SIGFPE;
+        break;
+    case EXCEPTION_DATATYPE_MISALIGNMENT:
+        sig = SIGBUS;
+        break;
+    default:
+        sig = SIGSEGV;
+        break;
+    }
+    // Immediate crash beacon to fd 2 before heavier Black-Box symbolization.
+    {
+        char beacon[160]{};
+        const int bn = std::snprintf(
+            beacon, sizeof(beacon),
+            "\n[BB-FAULT][UEF] code=0x%08lX sig=%d rip=0x%016llx rsp=0x%016llx addr=0x%016llx\n",
+            static_cast<unsigned long>(code), sig,
+            static_cast<unsigned long long>(
+                (pointers && pointers->ContextRecord) ? pointers->ContextRecord->Rip : 0ULL),
+            static_cast<unsigned long long>(
+                (pointers && pointers->ContextRecord) ? pointers->ContextRecord->Rsp : 0ULL),
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(fault_addr)));
+        if (bn > 0) {
+            (void)::_write(2, beacon, static_cast<unsigned>(bn));
+        }
+    }
     char mod_buf[192]{};
-    DescribeWin32ModuleOffset(addr, mod_buf, sizeof(mod_buf));
+    DescribeWin32ModuleOffset(exc_rip, mod_buf, sizeof(mod_buf));
     std::snprintf(g_extra_reason, sizeof(g_extra_reason),
-                  "Unhandled Win32 Exception 0x%08lX at %s (addr=0x%llx)",
+                  "Unhandled Win32 Exception 0x%08lX (post-SEH) at %s (fault_addr=0x%llx)",
                   static_cast<unsigned long>(code),
                   mod_buf[0] ? mod_buf : "<unknown module>",
-                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(addr)));
+                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(fault_addr)));
     ucontext_t uc{};
     if (pointers && pointers->ContextRecord) {
-        const unsigned long long err_mark = (code == EXCEPTION_STACK_OVERFLOW) ? 0x10000ULL : 0ULL;
         BbWin32ToUcontext(pointers->ContextRecord, err_mark, &uc);
     }
-    WriteCrashReport(SIGSEGV, addr, (pointers && pointers->ContextRecord) ? &uc : nullptr, nullptr, 0);
-    std::_Exit(139);
+    WriteCrashReport(sig, fault_addr, (pointers && pointers->ContextRecord) ? &uc : nullptr,
+                     nullptr, 0);
+    std::_Exit(128 + sig);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 #endif
@@ -1138,6 +1198,33 @@ void Initialize() noexcept {
 #endif
         RecordEvent("INIT", "Crash Black-Box V2 (terminate + Win32 SEH/SIGABRT/stack-overflow) armed");
     }
+}
+
+void EnsureWin32UnhandledFilter() noexcept {
+    Initialize();
+#ifdef _WIN32
+    ::SetUnhandledExceptionFilter(BbWin32UnhandledExceptionFilter);
+#endif
+}
+
+void SetBakeWorkerState(const BakeWorkerInfo& info) noexcept {
+    if (info.worker_idx >= kMaxBakeWorkers) return;
+    if (g_crash_in_progress.load(std::memory_order_relaxed)) return;
+    BakeWorkerSlot& slot = g_bake_workers[info.worker_idx];
+    const std::uint64_t s = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s + 1ULL, std::memory_order_release);
+    slot.tid = CurrentThreadIdFast();
+    slot.start_us = runtime_process_time_us();
+    slot.info = info;
+    slot.active.store(true, std::memory_order_release);
+    slot.seq.store(s + 2ULL, std::memory_order_release);
+}
+
+void ClearBakeWorkerState(std::uint32_t worker_idx) noexcept {
+    if (worker_idx >= kMaxBakeWorkers) return;
+    if (g_crash_in_progress.load(std::memory_order_relaxed)) return;
+    BakeWorkerSlot& slot = g_bake_workers[worker_idx];
+    slot.active.store(false, std::memory_order_release);
 }
 
 void SetGuestImage(const unsigned char* image, std::uint64_t size) noexcept {
@@ -1584,15 +1671,15 @@ void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
         }
     }
 
-    // 2B. Raw Stack (`RSP`) Return-Address Scan (`[RSP .. RSP + 1536]`)
-    // Catches frameless `-O2`/`-O3` C++ callers, Win64 DLL frames (`vulkan-1.dll`, GPU drivers),
-    // and leaf functions that haven't pushed `RBP` yet!
+    // 2B. Raw Stack (`RSP`) Return-Address Scan (`[RSP .. RSP + 6144]`)
+    // Catches frameless `-O2`/`-O3` C++ callers, deep Win64 driver frames (`nvgpucomp64.dll` ->
+    // `nvoglv64.dll` -> `vulkan-1.dll` -> `Bloodborne.exe`), and leaf functions without `RBP`.
     if (rsp >= 0x1000u) {
-        sink.Printf("\n  [2B. Raw Stack (RSP) Return-Address Scan (RSP .. RSP+0x600, catches frameless C++/DLLs)]:\n");
-        constexpr std::size_t kScanSlots = 192; // 192 * 8 = 1536 bytes
+        sink.Printf("\n  [2B. Raw Stack (RSP) Return-Address Scan (RSP .. RSP+0x1800, catches frameless C++/DLLs)]:\n");
+        constexpr std::size_t kScanSlots = 768; // 768 * 8 = 6144 bytes
         std::uintptr_t last_printed_ret = 0;
         int shown = 0;
-        for (std::size_t s = 0; s < kScanSlots && shown < 24; ++s) {
+        for (std::size_t s = 0; s < kScanSlots && shown < 36; ++s) {
             const std::uintptr_t slot_addr = rsp + s * sizeof(std::uintptr_t);
             std::uintptr_t val = 0;
             if (!SafeReadVal(slot_addr, &val)) break;
@@ -1773,6 +1860,116 @@ void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
             sink.Printf("    <no committed events>\n");
         }
     }
+
+    // ========================================================================
+    // 5. ACTIVE SHADER BAKER / PIPELINE COMPILER WORKERS (ALWAYS-ON, ANY THREAD COUNT)
+    // ========================================================================
+    {
+        int active_workers = 0;
+        for (std::size_t i = 0; i < kMaxBakeWorkers; ++i) {
+            if (g_bake_workers[i].active.load(std::memory_order_acquire)) {
+                ++active_workers;
+            }
+        }
+        if (active_workers > 0) {
+            sink.Printf("\n--------------------------------------------------------------------------------\n"
+                        "  5. ACTIVE SHADER BAKER / PSO COMPILER WORKERS (%d active)\n"
+                        "--------------------------------------------------------------------------------\n",
+                        active_workers);
+            for (std::size_t i = 0; i < kMaxBakeWorkers; ++i) {
+                const BakeWorkerSlot& slot = g_bake_workers[i];
+                if (!slot.active.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                const BakeWorkerInfo& wi = slot.info;
+                const double elapsed_ms =
+                    (crash_us >= slot.start_us)
+                        ? (static_cast<double>(crash_us - slot.start_us) * 1e-3)
+                        : 0.0;
+                const bool is_fault_tid = (slot.tid == tid);
+                sink.Printf("    [W%02zu | tid=%-7u | %7.1f ms] phase=%-11s ridx=%-5u mask=0x%02x "
+                            "prim=%u pcp=%u mrt=%u z=%u flags=0x%x%s\n",
+                            i, slot.tid, elapsed_ms,
+                            wi.phase ? wi.phase : "?",
+                            wi.recipe_idx, wi.stage_mask, wi.prim_type, wi.patch_cp, wi.num_mrt,
+                            wi.z_format, wi.aux_flags,
+                            is_fault_tid ? "  <<< CRASHED THREAD" : "");
+                sink.Printf("        vs=%08llx ps=%08llx gs=%08llx tcs=%08llx tes=%08llx cs=%08llx\n",
+                            static_cast<unsigned long long>(wi.vs_hash),
+                            static_cast<unsigned long long>(wi.ps_hash),
+                            static_cast<unsigned long long>(wi.gs_hash),
+                            static_cast<unsigned long long>(wi.tcs_hash),
+                            static_cast<unsigned long long>(wi.tes_hash),
+                            static_cast<unsigned long long>(wi.cs_hash));
+            }
+        }
+    }
+
+#ifdef _WIN32
+    // ========================================================================
+    // 6. LOADED GPU DRIVER & OVERLAY / HOOK MODULES (WIN32)
+    // ========================================================================
+    {
+        auto contains_ci = [](const char* hay, const char* needle) -> bool {
+            if (!hay || !needle || !*needle) return false;
+            const std::size_t nlen = std::strlen(needle);
+            for (const char* p = hay; *p; ++p) {
+                std::size_t k = 0;
+                while (k < nlen && p[k]) {
+                    const int a = std::tolower(static_cast<unsigned char>(p[k]));
+                    const int b = std::tolower(static_cast<unsigned char>(needle[k]));
+                    if (a != b) break;
+                    ++k;
+                }
+                if (k == nlen) return true;
+            }
+            return false;
+        };
+        static constexpr const char* kInteresting[] = {
+            "nv", "amd", "ati", "ig", "xe", "vulkan", "rtss", "rivatuner", "afterburner",
+            "obs", "reshade", "specialk", "overlay", "discord", "nahimic", "dlss", "sl.",
+            "bloodborne", "bbgpu"
+        };
+        HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, ::GetCurrentProcessId());
+        if (snap != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W me{};
+            me.dwSize = sizeof(me);
+            int listed = 0;
+            sink.Printf("\n--------------------------------------------------------------------------------\n"
+                        "  6. LOADED GPU DRIVER & OVERLAY / HOOK MODULES\n"
+                        "--------------------------------------------------------------------------------\n");
+            for (BOOL ok = ::Module32FirstW(snap, &me); ok && listed < 48;
+                 ok = ::Module32NextW(snap, &me)) {
+                char mname[128]{};
+                std::size_t mlen = 0;
+                while (mlen + 1 < sizeof(mname) && me.szModule[mlen] != 0) {
+                    const wchar_t wc = me.szModule[mlen];
+                    mname[mlen] = (wc >= 0x20 && wc < 0x7f) ? static_cast<char>(wc) : '?';
+                    ++mlen;
+                }
+                mname[mlen] = '\0';
+                bool match = false;
+                for (const char* pat : kInteresting) {
+                    if (contains_ci(mname, pat)) {
+                        match = true;
+                        break;
+                    }
+                }
+                if (!match) continue;
+                sink.Printf("    %-32s base=0x%016llx size=0x%08lx\n",
+                            mname,
+                            static_cast<unsigned long long>(
+                                reinterpret_cast<std::uintptr_t>(me.modBaseAddr)),
+                            static_cast<unsigned long>(me.modBaseSize));
+                ++listed;
+            }
+            if (listed == 0) {
+                sink.Printf("    <none matched>\n");
+            }
+            ::CloseHandle(snap);
+        }
+    }
+#endif
 
     sink.Printf("================================================================================\n");
     if (sink.file_path[0] != '\0') {

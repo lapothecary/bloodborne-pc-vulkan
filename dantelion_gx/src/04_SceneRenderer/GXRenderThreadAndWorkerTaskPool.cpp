@@ -693,30 +693,54 @@ struct GxRbTreeFlatCache {
 
 GxRbTreeFlatCache g_gx_rbtree_flat_cache{};
 
-// Dual-lane SSE4.2 hardware CRC32C 64-bit hash (x86-64-v3 baseline, zero lookup tables, ~28x
-// faster than PS4's byte-by-byte CRC64 loop `0xe48060`). Downstream `0x225d410` never reads the
-// temporary grouping hashes at `entry+0x40..0x58` (proven by `count==1` fast path skipping them).
+// Dual-ring 64-bit hash combining two independent SSE4.2 hardware CRC32C lanes (GF(2)) with a
+// non-linear 64-bit multiplicative accumulator (Z / 2^64) + SplitMix64 finalizer.
+// Zero lookup tables and ~25x faster than PS4's byte-by-byte CRC64 loop (`0xe48060`).
+// Note: NEVER finalize two 32-bit CRC32C lanes via `_mm_crc32_u64(h0, h1)` / `_mm_crc32_u64(h1, h0)`:
+// because `crc32(a, b)` XORs 32-bit `a` into the low 32 bits of `b`, both calls reduce to
+// `crc32(0, h0 ^ h1)`, making `lo == hi` and deterministically cancelling any uniform 16-byte
+// `vec4(v, v, v, v)` difference (e.g. `p30` instanced lighting/fade params) to zero!
+// Downstream `0x225d410` never reads the temporary grouping hashes at `entry+0x40..0x58`.
 [[gnu::always_inline]] inline uint64_t FastHash64Crc(const void* data, size_t bytes) noexcept {
     const auto* p = static_cast<const uint8_t*>(data);
-    uint64_t h0 = 0ULL;
-    uint64_t h1 = 0x9e3779b97f4a7c15ULL;
+    uint64_t c0 = 0x517cc1b7ULL;
+    uint64_t c1 = 0x9e3779b9ULL;
+    uint64_t m = static_cast<uint64_t>(bytes) * 0x9e3779b97f4a7c15ULL;
     size_t off = 0u;
     for (; off + 16u <= bytes; off += 16u) {
         uint64_t q0 = 0ULL;
         uint64_t q1 = 0ULL;
         std::memcpy(&q0, p + off, 8u);
         std::memcpy(&q1, p + off + 8u, 8u);
-        h0 = _mm_crc32_u64(h0, q0);
-        h1 = _mm_crc32_u64(h1, q1);
+        c0 = _mm_crc32_u64(c0, q0);
+        c1 = _mm_crc32_u64(c1, q1);
+        m = (m ^ q0) * 0xbf58476d1ce4e5b9ULL;
+        m ^= m >> 31;
+        m = (m ^ q1) * 0x94d049bb133111ebULL;
+        m ^= m >> 29;
     }
     if (off + 8u <= bytes) {
         uint64_t q = 0ULL;
         std::memcpy(&q, p + off, 8u);
-        h0 = _mm_crc32_u64(h0, q);
+        c0 = _mm_crc32_u64(c0, q);
+        m = (m ^ q) * 0xbf58476d1ce4e5b9ULL;
+        m ^= m >> 31;
+        off += 8u;
     }
-    const uint64_t lo = _mm_crc32_u64(h0, h1);
-    const uint64_t hi = _mm_crc32_u64(h1, h0);
-    return (hi << 32) | (lo & 0xFFFFFFFFULL);
+    while (off < bytes) {
+        c1 = _mm_crc32_u8(static_cast<uint32_t>(c1), p[off]);
+        m = (m ^ static_cast<uint64_t>(p[off])) * 0x94d049bb133111ebULL;
+        ++off;
+    }
+    const uint64_t crc64 =
+        ((c1 & 0xFFFFFFFFULL) << 32) | (c0 & 0xFFFFFFFFULL);
+    uint64_t h = m ^ crc64;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
 }
 
 struct InstBatchSortRec {
@@ -726,6 +750,7 @@ struct InstBatchSortRec {
     uint64_t h50;
     uint64_t h58;
     uint8_t* entry;
+    uint32_t orig_idx;
 };
 
 [[gnu::always_inline]] inline bool InstBatchKeyLess(const InstBatchSortRec& a,
@@ -734,7 +759,9 @@ struct InstBatchSortRec {
     if (a.h40 != b.h40) return a.h40 < b.h40;
     if (a.h48 != b.h48) return a.h48 < b.h48;
     if (a.h50 != b.h50) return a.h50 < b.h50;
-    return a.h58 < b.h58;
+    if (a.h58 != b.h58) return a.h58 < b.h58;
+    // Preserve exact PS4 `std::map` insertion order so `first_entry` matches 100% with zero heap alloc.
+    return a.orig_idx < b.orig_idx;
 }
 
 [[gnu::always_inline]] inline bool InstBatchKeyEqual(const InstBatchSortRec& a,
@@ -850,6 +877,7 @@ inline void ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx) noexcept {
             h50,
             h58,
             entry,
+            static_cast<uint32_t>(i),
         };
         if (i != 0u && all_same && !InstBatchKeyEqual(recs[0], recs[i])) {
             all_same = false;

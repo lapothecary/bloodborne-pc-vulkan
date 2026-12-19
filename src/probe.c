@@ -253,6 +253,28 @@ static void fault(int sig, siginfo_t *info, void *context) {
         pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
         siglongjmp(*recover, 1);
     }
+#ifdef _WIN32
+    /* On Windows, `fault()` is invoked from our first-chance VEH (`AddVectoredExceptionHandler(1)`),
+     * BEFORE DLL-owned VEHs and frame-based SEH (`__try`/`__except`). Drivers such as NVIDIA
+     * `nvgpucomp64.dll` (Blackwell 621.xx) and Win32 system DLLs may legally rely on SEH/VEH to
+     * commit demand-paged `MEM_RESERVE | PAGE_NOACCESS` virtual arenas or handle internal probes.
+     * For any non-guest exception (excluding `SIGABRT` / `STATUS_HEAP_CORRUPTION`, which bypasses
+     * `SetUnhandledExceptionFilter`), yield to Windows SEH (`EXCEPTION_CONTINUE_SEARCH`):
+     *   - If the DLL handles it, execution resumes seamlessly without crashing (Issue #31).
+     *   - If truly unhandled, `SetUnhandledExceptionFilter` (`BbWin32UnhandledExceptionFilter`)
+     *     writes the complete Crash Black-Box V2 report (`logs/crash-*.log`). */
+    {
+        ucontext_t *uc_win = (ucontext_t *)context;
+        const uintptr_t rip_win = uc_win ? (uintptr_t)uc_win->uc_mcontext.gregs[REG_RIP] : 0u;
+        const uintptr_t img_lo  = (uintptr_t)image;
+        const uintptr_t img_hi  = image ? (img_lo + (uintptr_t)image_mapped_size) : 0u;
+        const int in_guest_code = (image != NULL && rip_win >= img_lo && rip_win < img_hi);
+        if (!in_guest_code && sig != SIGABRT) {
+            bb_win32_sigaction_pass_to_seh();
+            return;
+        }
+    }
+#endif
     /* Immediate async-signal-safe beacon to fd 2 BEFORE heavy Black-Box reporting:
      * guarantees RIP/RSP/fault_addr are always flushed to logs/<ts>.log even on stack
      * overflow or recursive fault. */
@@ -542,12 +564,14 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--rebuild-shader-cache"))
         return bbgpu_rebuild_shader_cache(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "--bake-shaders")) {
+#ifndef _WIN32
         struct sigaction sa_bake = {0};
         sa_bake.sa_sigaction = fault;
         sa_bake.sa_flags = SA_SIGINFO;
         sigemptyset(&sa_bake.sa_mask);
         sigaction(SIGSEGV, &sa_bake, NULL);
         sigaction(SIGBUS, &sa_bake, NULL);
+#endif
         gpu_enabled = 1;
         int rc = bbgpu_bake_shaders(argv[2], argv[3]);
         fflush(NULL);

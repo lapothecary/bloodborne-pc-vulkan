@@ -433,7 +433,8 @@ void BB_GAME_ABI OnPadManipulatorUpdate(u64, const Core::GuestRegisterSnapshot* 
 
     if ((pending & kEdgePersonalMask) != 0u &&
         Mapped(reinterpret_cast<std::uintptr_t>(menu_man) + 0x1e8, 4) &&
-        Mapped(reinterpret_cast<std::uintptr_t>(menu_man) + 0x1c0, 4)) {
+        Mapped(reinterpret_cast<std::uintptr_t>(menu_man) + 0x1c0, 4) &&
+        Mapped(reinterpret_cast<std::uintptr_t>(menu_man) + 0x5b0, 4)) {
         for (u32 slot = 0; slot < 6u; ++slot) {
             if ((pending & (1u << (kEdgePersonalBase + slot))) == 0u) {
                 continue;
@@ -448,11 +449,17 @@ void BB_GAME_ABI OnPadManipulatorUpdate(u64, const Core::GuestRegisterSnapshot* 
             }
             if (inv_handle != 0xffffffffu && cur_pending == 0xffffffffu && use_busy == 0 &&
                 can_use_good()) {
-                // Exact eboot.bin 0x16e2528..0x16e254e personal-effect direct use sequence;
-                // the hooked instruction at 0x01527b52 immediately reads `[menu_man + 0x1e8] == 1`
-                // and dispatches the use animation on this exact frame!
+                // Exact eboot.bin 0x16e2528..0x16e254e + 0x1c18f49 personal-effect direct use:
+                // - `[menu_man + 0x5b0]` is the multi-use quantity read by HKS UseGood
+                //   (`0x1a24dd0` / `0x1a25647`); vanilla Personal Effects menu sets it to 1 at
+                //   `0x1c18f49`. Leaving it at ctor 0 makes `0x1a2598e` abort before
+                //   `PlayerIns::ConsumeGood` (`vtable + 0x408 = 0x018f9720`), playing only the
+                //   animation with zero effect and zero consumption (Issue #24).
+                // - `[menu_man + 0x1e8] = 1` is read immediately by the hooked instruction at
+                //   `0x01527b52` and dispatches the use animation on this exact frame.
                 act_req[0x18] &= static_cast<u8>(~0x80u);
                 *reinterpret_cast<u32*>(pgd + 0x458) = inv_handle;
+                *reinterpret_cast<s32*>(menu_man + 0x5b0) = 1;
                 *reinterpret_cast<s32*>(menu_man + 0x1e8) = 1;
                 *GuestAt<u8>(base, Vma::PersonalUseActiveFlag) = 1u;
             }
