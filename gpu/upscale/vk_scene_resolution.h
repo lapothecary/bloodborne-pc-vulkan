@@ -55,7 +55,10 @@ public:
         const u32 pad8_h = (ref_h + 7u) & ~7u;
         return img_w == pad8_w && img_h == pad8_h;
     }
-    bool Reduced() const { return size != SceneResolution::Size{} && size != base_size; }
+    // Note: default-constructed SceneResolution::Size{} is 1920x1080 (NOT 0x0), so comparing
+    // against Size{} silently disabled reduced proxies at 4K Performance (3840x2160 -> 1920x1080)
+    // and 2880x1620 Quality (1.5x -> 1920x1080) (Issue #14).
+    bool Reduced() const { return size.width > 0 && size.height > 0 && size != base_size; }
     [[nodiscard]] SceneResolution::Size SizeMt() const noexcept {
         return UnpackMtSize(atomic_size_packed.load(std::memory_order_acquire));
     }
@@ -65,7 +68,7 @@ public:
     [[nodiscard]] bool ReducedMt() const noexcept {
         const auto s = SizeMt();
         const auto b = BaseSizeMt();
-        return s != SceneResolution::Size{} && s != b;
+        return s.width > 0 && s.height > 0 && s != b;
     }
     [[nodiscard]] bool EligibleInfoMt(const VideoCore::ImageInfo& info, u32 backing_samples,
                                       vk::Format backing_fmt,

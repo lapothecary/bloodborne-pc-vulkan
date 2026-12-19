@@ -15,6 +15,7 @@
 #include "bbport_crash_blackbox.h"
 #include "bbport_portrait_remaster.h"
 #include "platform/gnm/gnm.h"
+#include "upscale/ui_composition.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
 #include <algorithm>
@@ -1220,6 +1221,7 @@ constexpr u64 ScreenHudOffset = 0xa80;
 constexpr u64 HudWrapperVtable = 0x539a070; ///< the value wrapper's (0x539a060 + 0x10)
 std::atomic<float> hud_dx{0.0f}, hud_dy{0.0f}; ///< the shift for an edge, in the HUD's pixels
 std::atomic<bool> hud_anchor_on{true};
+std::atomic<bool> hud_dx_env_override{false};
 /// A HUD group: its parent (0 root, 1 PlayerHUD), name and how it follows the edges (x by dx,
 /// y by dy), and where the game put it.
 struct HudItem {
@@ -1256,18 +1258,27 @@ void PS4_SYSV_ABI HudFrame(u64 screen) {
     static u64 last_hud = 0;
     static unsigned frames = 0;
     static float applied_dx = 0.0f, applied_dy = 0.0f;
+    static bool mod_probed = false;
+    static bool mod_preshifted_x = false;
+    static bool mod_preshifted_y = false;
     if (hud != last_hud) {
         last_hud = hud; // a new HUD (another area): where the game put its groups is read again
         for (HudItem& item : hud_items) item.known = false;
+        mod_probed = false;
+        mod_preshifted_x = false;
+        mod_preshifted_y = false;
         static bool told = false;
         if (!told) {
             told = true;
             std::printf("HUD: anchored to the output's edges%s\n", hud_anchor_on ? "" : " off (BB_HUD_ANCHOR=0)");
         }
     }
-    const float dx = hud_anchor_on ? hud_dx.load(std::memory_order_relaxed) : 0.0f;
-    const float dy = hud_anchor_on ? hud_dy.load(std::memory_order_relaxed) : 0.0f;
-    bool all_known = true;
+    const bool dx_override = hud_dx_env_override.load(std::memory_order_relaxed);
+    const float raw_dx = hud_anchor_on ? hud_dx.load(std::memory_order_relaxed) : 0.0f;
+    const float raw_dy = hud_anchor_on ? hud_dy.load(std::memory_order_relaxed) : 0.0f;
+    float dx = (mod_preshifted_x && !dx_override) ? 0.0f : raw_dx;
+    float dy = mod_preshifted_y ? 0.0f : raw_dy;
+    bool all_known = mod_probed;
     for (const HudItem& item : hud_items) all_known = all_known && item.known;
     // Rechecked every half second: the game may put a group back itself.
     if (dx == applied_dx && dy == applied_dy && all_known && ++frames % 32 != 0) {
@@ -1278,6 +1289,44 @@ void PS4_SYSV_ABI HudFrame(u64 screen) {
     }
     GfxValue player;
     GfxGet(root, "PlayerHUD", player);
+    if (!mod_probed && GfxIsObject(player)) {
+        double px = 0.0, py = 0.0;
+        if (GfxGetNumber(player, "x", px) && GfxGetNumber(player, "y", py)) {
+            double hpx = 0.0, sx = 0.0, by = 0.0;
+            bool has_hp = false, has_soul = false, has_boss = false;
+            GfxValue hp_clip, soul_clip, boss_clip;
+            if (GfxGet(player, "HP", hp_clip) && GfxIsObject(hp_clip)) {
+                has_hp = GfxGetNumber(hp_clip, "x", hpx);
+            }
+            GfxRelease(hp_clip);
+            if (GfxGet(player, "Soul", soul_clip) && GfxIsObject(soul_clip)) {
+                has_soul = GfxGetNumber(soul_clip, "x", sx);
+            }
+            GfxRelease(soul_clip);
+            if (GfxGet(root, "BossTop", boss_clip) && GfxIsObject(boss_clip)) {
+                has_boss = GfxGetNumber(boss_clip, "y", by);
+            }
+            GfxRelease(boss_clip);
+
+            const auto probe = Vulkan::UiComposition::DetectPreShiftedHud(
+                px, py, has_hp, hpx, has_soul, sx, has_boss, by);
+            mod_probed = true;
+            mod_preshifted_x = probe.preshifted_x;
+            mod_preshifted_y = probe.preshifted_y;
+            if ((mod_preshifted_x && raw_dx > 0.5f && !dx_override) ||
+                (mod_preshifted_y && raw_dy > 0.5f)) {
+                static bool told_mod = false;
+                if (!told_mod) {
+                    told_mod = true;
+                    std::printf("HUD: pre-shifted ultrawide fe.gfx detected (PlayerHUD.x=%.1f, "
+                                "baked shift L=%.0f R=%.0f) - skipping duplicate edge anchor\n",
+                                px, probe.left_shift, probe.right_shift);
+                }
+            }
+            dx = (mod_preshifted_x && !dx_override) ? 0.0f : raw_dx;
+            dy = mod_preshifted_y ? 0.0f : raw_dy;
+        }
+    }
     for (HudItem& item : hud_items) {
         GfxValue clip;
         if (!GfxGet(item.parent ? player : root, item.name, clip) || !GfxIsObject(clip)) {
@@ -3856,6 +3905,9 @@ void SetDisplayAspect(float aspect) {
     hud_dy.store(540.0f * (ky - 1.0f), std::memory_order_relaxed);
     if (const char* env = std::getenv("BB_HUD_DX")) { // diagnostics: another shift
         hud_dx.store(std::strtof(env, nullptr), std::memory_order_relaxed);
+        hud_dx_env_override.store(true, std::memory_order_relaxed);
+    } else {
+        hud_dx_env_override.store(false, std::memory_order_relaxed);
     }
     gfx_pixel_aspect.store(other ? aspect / game : 1.0f, std::memory_order_relaxed);
     marker_kx.store(kx, std::memory_order_relaxed);

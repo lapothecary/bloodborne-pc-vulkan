@@ -25,5 +25,33 @@ int main() {
     assert(ui[0] == 1 && ui[1] == 1); // don't double an already native UI viewport
     const auto larger = Scale(960, 540, 3840, 2160, true);
     assert(larger[0] == 2 && larger[1] == 2);
-    std::puts("UI composition: PASS (menu without camera, HUD, FSR off, viewport scaling)");
+
+    // Pre-shifted ultrawide fe.gfx auto-detection (Issue #41: prevents double edge offset with
+    // shadPS4 Ultrawide UI Fixes mods while leaving vanilla retail fe.gfx 100% untouched).
+    {
+        // Vanilla retail fe.gfx: PlayerHUD=(185.2, 149.4), HP=-73.0, Soul=1357.2, BossTop.y=980.2.
+        const auto vanilla = DetectPreShiftedHud(185.2, 149.4, true, -73.0, true, 1357.2, true, 980.2);
+        assert(!vanilla.preshifted_x && !vanilla.preshifted_y);
+
+        // Mod Way 1 (21:9): PlayerHUD shifted -330, Soul shifted +660 inside PlayerHUD.
+        const auto mod21_parent = DetectPreShiftedHud(-144.8, 149.4, true, -73.0, true, 2017.2, true, 980.2);
+        assert(mod21_parent.preshifted_x && !mod21_parent.preshifted_y);
+
+        // Mod Way 2 (21:9): PlayerHUD stays at 185.2, HP shifted -330 and Soul shifted +330.
+        const auto mod21_child = DetectPreShiftedHud(185.2, 149.4, true, -403.0, true, 1687.2, true, 980.2);
+        assert(mod21_child.preshifted_x && !mod21_child.preshifted_y);
+
+        // Mod (32:9): PlayerHUD shifted -960, Soul shifted +1920.
+        const auto mod32 = DetectPreShiftedHud(-774.8, 149.4, true, -73.0, true, 3277.2, true, 980.2);
+        assert(mod32.preshifted_x && !mod32.preshifted_y);
+
+        // Tall aspect mod (4:3): PlayerHUD shifted up -180, BossTop shifted down +180.
+        const auto mod43 = DetectPreShiftedHud(185.2, -30.6, true, -73.0, true, 1357.2, true, 1160.2);
+        assert(!mod43.preshifted_x && mod43.preshifted_y);
+
+        // Minor cosmetic tweak (< 40 px) must NOT suppress native anchoring.
+        const auto tweak = DetectPreShiftedHud(170.0, 149.4, true, -73.0, true, 1380.0, true, 980.2);
+        assert(!tweak.preshifted_x && !tweak.preshifted_y);
+    }
+    std::puts("UI composition: PASS (menu without camera, HUD, FSR off, viewport scaling, ultrawide fe.gfx probe)");
 }

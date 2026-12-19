@@ -119,4 +119,51 @@ constexpr bool ShouldReleaseLowVramUi(bool active_upscaler, bool fg_wanted, bool
            has_any_ui_image && is_low_vram;
 }
 
+// Retail Bloodborne menu/fe.gfx (1920x1080 stage) initial anchor coordinates:
+//   PlayerHUD:      stage (185.2, 149.4)
+//   PlayerHUD.HP:   local (-73.0, -79.0)  -> stage (112.2, 70.4)
+//   PlayerHUD.Soul: local (1357.2, -43.6) -> stage (1542.4, 105.8)
+//   BossTop:        stage (965.4, 980.2)
+// Ultrawide HUD mods (e.g. NexusMods "Ultrawide UI Fixes" for shadPS4) bake a 21:9/32:9 edge
+// offset directly into menu/fe.gfx (either on PlayerHUD or on its HP/Soul children). Detect
+// pre-shifted modded fe.gfx layouts on first load so HudFrame does not apply hud_dx twice.
+struct HudPreShiftProbe {
+    bool preshifted_x = false;
+    bool preshifted_y = false;
+    double left_shift = 0.0;
+    double right_shift = 0.0;
+};
+
+constexpr HudPreShiftProbe DetectPreShiftedHud(double player_x, double player_y, bool has_hp,
+                                               double hp_local_x, bool has_soul,
+                                               double soul_local_x, bool has_boss,
+                                               double boss_y) noexcept {
+    constexpr double kVanillaPlayerX = 185.2;
+    constexpr double kVanillaPlayerY = 149.4;
+    constexpr double kVanillaHpLocalX = -73.0;
+    constexpr double kVanillaSoulLocalX = 1357.2;
+    constexpr double kVanillaHpStageX = kVanillaPlayerX + kVanillaHpLocalX;
+    constexpr double kVanillaSoulStageX = kVanillaPlayerX + kVanillaSoulLocalX;
+    constexpr double kVanillaBossY = 980.2;
+    constexpr double kShiftThreshold = 40.0;
+
+    const double hp_stage_x = has_hp ? (player_x + hp_local_x) : (player_x + kVanillaHpLocalX);
+    const double soul_stage_x =
+        has_soul ? (player_x + soul_local_x) : (player_x + kVanillaSoulLocalX);
+    const double left_shift = kVanillaHpStageX - hp_stage_x;
+    const double right_shift = soul_stage_x - kVanillaSoulStageX;
+
+    const bool pre_x = has_soul ? (left_shift > kShiftThreshold && right_shift > kShiftThreshold)
+                                : (left_shift > 80.0);
+    const bool pre_y = has_boss ? ((kVanillaPlayerY - player_y) > kShiftThreshold &&
+                                   (boss_y - kVanillaBossY) > kShiftThreshold)
+                                : false;
+    return HudPreShiftProbe{
+        .preshifted_x = pre_x,
+        .preshifted_y = pre_y,
+        .left_shift = left_shift,
+        .right_shift = right_shift,
+    };
+}
+
 } // namespace Vulkan::UiComposition

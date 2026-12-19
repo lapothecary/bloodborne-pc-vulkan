@@ -257,6 +257,31 @@ int main() {
         std::puts("Scene targets: 16:10 1680x1050 (Gnm 1680x1052 / 840x528) & 1366x768 alignment PASS");
     }
 
+    // Regression test (Issue #14): 4K Performance (3840x2160 -> 1920x1080) and 2880x1620 Quality
+    // (1920x1080) have target size equal to default SceneResolution::Size{} ({1920, 1080}), yet
+    // MUST still report Reduced() == true and ReducedMt() == true because size != base_size.
+    {
+        targets.SetBaseSize({3840, 2160});
+        assert(!targets.Reduced() && !targets.ReducedMt());
+        const auto perf4k = SceneResolution::ForPreset(3, {3840, 2160});
+        assert((perf4k == SceneResolution::Size{1920, 1080}));
+        targets.SetSize(perf4k);
+        assert(targets.Reduced() && targets.ReducedMt());
+        assert((targets.Size() == SceneResolution::Size{1920, 1080}));
+        assert((targets.SizeMt() == SceneResolution::Size{1920, 1080}));
+
+        targets.SetBaseSize({2880, 1620});
+        const auto qual1620 = SceneResolution::ForPreset(1, {2880, 1620});
+        assert((qual1620 == SceneResolution::Size{1920, 1080}));
+        targets.SetSize(qual1620);
+        assert(targets.Reduced() && targets.ReducedMt());
+
+        targets.SetBaseSize({1920, 1080});
+        targets.SetSize({1920, 1080});
+        assert(!targets.Reduced() && !targets.ReducedMt());
+        std::puts("Scene targets: 4K Performance / 1620p Quality 1920x1080 Reduced() regression PASS");
+    }
+
     // ButtonPrompts UI Super-Resolution VRAM cap, deletion sync, and toggle-off reclamation tests.
     {
         assert(ButtonPrompts::ComputeUiUpscaleFactor(2048, 2048, true) == 0u);
