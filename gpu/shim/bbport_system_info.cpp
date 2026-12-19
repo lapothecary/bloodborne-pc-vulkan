@@ -425,16 +425,21 @@ std::string BuildActiveSettingsLine() {
     const int jitter_on = s.jitter.load(std::memory_order_relaxed) ? 1 : 0;
     const int cloth_m = std::clamp(s.cloth_exp_mode.load(std::memory_order_relaxed), 0, 3);
     const char* cloth_str = (cloth_m == 3) ? "XPBD" : (cloth_m == 2) ? "FP64" : (cloth_m == 1) ? "Havok1:1" : "Classic";
+    const int bgm_v = std::clamp(s.bgm_volume.load(std::memory_order_relaxed), 0, 10);
+    const int se_v = std::clamp(s.se_volume.load(std::memory_order_relaxed), 0, 10);
+    const int voice_v = std::clamp(s.voice_volume.load(std::memory_order_relaxed), 0, 10);
+    const int ui_sfx_on = s.ui_sfx.load(std::memory_order_relaxed) ? 1 : 0;
 
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
         "Active Settings: %dx%d -> %dx%d (%s, %s, %s, LL %s) | Up: %s (%s, P=%d, Jit=%d, FG=%s) | "
         "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d Haze=%d CA=%d) | "
-        "SSAO=%d SSR=%s SSGI=%d PCSS=%d HDR=%d TQ=%d SQ=%d AF=%dx Cloth=%s",
+        "SSAO=%d SSR=%s SSGI=%d PCSS=%d HDR=%d TQ=%d SQ=%d AF=%dx Cloth=%s | Vol(BGM=%d SE=%d V=%d UI=%d)",
         rw, rh, out.width, out.height, win_str, vsync_str, cap_str, ll_str, up_label.c_str(), preset_str,
         dlss_p, jitter_on, fg_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_on,
-        haze_on, ca_on, ssao_on, ssr_str, ssgi_on, pcss_on, hdr_on, tq, sq, af, cloth_str);
+        haze_on, ca_on, ssao_on, ssr_str, ssgi_on, pcss_on, hdr_on, tq, sq, af, cloth_str,
+        bgm_v, se_v, voice_v, ui_sfx_on);
     return std::string(buf);
 }
 

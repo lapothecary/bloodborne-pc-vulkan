@@ -1440,7 +1440,8 @@ std::vector<std::string> CollectDownTokens(bool* escape_down) {
             if (escape_down) *escape_down = true;
         }
         for (int sc = 4; sc < std::min(num_keys, int(SDL_SCANCODE_COUNT)); ++sc) {
-            if (sc == SDL_SCANCODE_ESCAPE || !keys[sc]) continue;
+            if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI ||
+                !keys[sc]) continue;
             const char* raw_name = SDL_GetScancodeName(SDL_Scancode(sc));
             if (!raw_name || !*raw_name) continue;
             std::string name = raw_name;

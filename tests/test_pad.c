@@ -485,6 +485,19 @@ int main(void) {
         assert((last_hotkey_edges & (1u<<1))!=0u);
         assert(jump_start_us==0u);
 
+        /* Even when steam_pad_only blanks k=NULL, custom Quick/Personal hotkeys still fire via raw_keyboard_state (refs #42). */
+        memset(keys,0,sizeof keys);
+        apply_keyboard(&d,keys,NULL);
+        last_hotkey_edges=0;
+        keys[SDL_SCANCODE_1]=true;
+        keys[SDL_SCANCODE_EQUALS]=true;
+        raw_keyboard_state=keys;
+        d.timestamp+=16000;
+        apply_keyboard(&d,NULL,NULL);
+        raw_keyboard_state=NULL;
+        assert((last_hotkey_edges & (1u<<2))!=0u);
+        assert((last_hotkey_edges & (1u<<13))!=0u);
+
         unlink(hk_cfg);
         unsetenv("BB_CONFIG");
         bind_defaults();

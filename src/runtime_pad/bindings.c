@@ -448,6 +448,7 @@ static int keyboard_circle(const bool *k, uint64_t now, int menu) {
 }
 
 static uint32_t gameplay_hotkey_prev;
+static const bool *raw_keyboard_state;
 static void reset_gameplay_hotkeys(void) {
     gameplay_hotkey_prev=0;
     roll_out_of_sprint_edge=0;
@@ -459,9 +460,10 @@ static void apply_gameplay_hotkeys(SDL_Gamepad *g, const bool *k, int menu) {
     uint32_t cur=0u;
     const int jump_now=key_down(k,IN_JUMP) || (g && pad_value(g,IN_JUMP)>30);
     if (jump_now) cur |= (1u << 0);
+    const bool *hk=k ? k : raw_keyboard_state; /* Custom item hotkeys never collide with Steam Desktop Layout */
     for (int s=0; s<6; ++s) {
-        if (key_down(k,IN_QUICK_1+s) || (g && pad_value(g,IN_QUICK_1+s)>30)) cur |= (1u << (2 + s));
-        if (key_down(k,IN_PERSONAL_1+s) || (g && pad_value(g,IN_PERSONAL_1+s)>30)) cur |= (1u << (8 + s));
+        if (key_down(hk,IN_QUICK_1+s) || (g && pad_value(g,IN_QUICK_1+s)>30)) cur |= (1u << (2 + s));
+        if (key_down(hk,IN_PERSONAL_1+s) || (g && pad_value(g,IN_PERSONAL_1+s)>30)) cur |= (1u << (8 + s));
     }
     uint32_t edges = cur & ~gameplay_hotkey_prev;
     gameplay_hotkey_prev = cur;

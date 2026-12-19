@@ -4070,7 +4070,8 @@ void DrawSettingsTabBody(bool& keep_open) {
                 std::vector<std::string> down;
                 if (keys) {
                     for (int sc = 4; sc < std::min(num_keys, int(SDL_SCANCODE_COUNT)); ++sc) {
-                        if (sc == SDL_SCANCODE_ESCAPE ||
+                        if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_LGUI ||
+                            sc == SDL_SCANCODE_RGUI ||
                             (sc == SDL_SCANCODE_INSERT && rebinding_action != BbSettings::KeyGodMenu) ||
                             !keys[sc]) continue;
                         const char* raw_name = SDL_GetScancodeName(SDL_Scancode(sc));

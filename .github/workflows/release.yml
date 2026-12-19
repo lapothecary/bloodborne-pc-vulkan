@@ -1,10 +1,13 @@
 name: Publish Prebuilt Release
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.3.4)"
+        required: false
+        default: "v1.3.4"
+        type: string
 
 permissions:
   contents: write
@@ -451,23 +454,24 @@ jobs:
 
       - name: Prepare Release Notes from docs/release_notes.json
         run: |
-          TAG="${GITHUB_REF_NAME:-v1.3.0}"
+          TAG="${TAG_INPUT:-v1.3.4}"
           python3 -c '
           import json, os
-          tag = os.environ.get("TAG", "v1.3.0")
+          tag = os.environ.get("TAG", "v1.3.4")
           notes = json.load(open("docs/release_notes.json", encoding="utf-8"))
           entry = notes.get(tag) or {"body": f"## Bloodborne PC Vulkan {tag} (Windows & Linux)\n"}
           with open("release_body.md", "w", encoding="utf-8") as f:
               f.write(entry["body"])
           '
         env:
-          TAG: ${{ github.ref_name || 'v1.3.0' }}
+          TAG_INPUT: ${{ inputs.tag || github.ref_name || 'v1.3.4' }}
+          TAG: ${{ inputs.tag || github.ref_name || 'v1.3.4' }}
 
       - name: Publish Atomic GitHub Release (Windows + Linux)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name || 'v1.3.0' }}
-          name: "Bloodborne PC Vulkan ${{ github.ref_name || 'v1.3.0' }}"
+          tag_name: ${{ inputs.tag || github.ref_name || 'v1.3.4' }}
+          name: "Bloodborne PC Vulkan ${{ inputs.tag || github.ref_name || 'v1.3.4' }}"
           body_path: release_body.md
           files: |
             release_assets/bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz

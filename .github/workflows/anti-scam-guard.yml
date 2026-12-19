@@ -1,0 +1,68 @@
+name: Anti-Scam Comment Guard
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  guard:
+    if: >-
+      github.event.comment.author_association != 'OWNER' &&
+      github.event.comment.author_association != 'MEMBER' &&
+      github.event.comment.author_association != 'COLLABORATOR'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Scan comment for PowerShell / shell infostealer payloads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          AUTHOR: ${{ github.event.comment.user.login }}
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re, urllib.request
+
+          body = os.environ.get("BODY", "")
+          author = os.environ.get("AUTHOR", "")
+          repo = os.environ["REPO"]
+          cid = os.environ["COMMENT_ID"]
+          token = os.environ["GH_TOKEN"]
+
+          patterns = [
+              r"\biex\s*\(\s*(irm|iwr|invoke-restmethod|invoke-webrequest)\b",
+              r"\b(irm|iwr|invoke-restmethod|invoke-webrequest)\b.{0,120}\|\s*(iex|invoke-expression)\b",
+              r"\binvoke-expression\b.{0,120}\b(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring)\b",
+              r"\b(irm|iwr)\s*\(\s*[\"'][^\"']*\{0\}[^\"']*[\"']\s*-f\b",
+              r"\bpowershell(\.exe)?\b.{0,80}(-enc|-encodedcommand)\s+[A-Za-z0-9+/=]{24,}",
+              r"\bmshta(\.exe)?\s+https?://",
+              r"\b(curl|wget)\b.{0,120}\|\s*(sh|bash|pwsh)\b",
+          ]
+
+          matched = None
+          for pat in patterns:
+              if re.search(pat, body, re.I | re.S):
+                  matched = pat
+                  break
+
+          if not matched:
+              print(f"[anti-scam] Clean comment {cid} by @{author}.")
+              raise SystemExit(0)
+
+          print(f"[anti-scam] MALICIOUS payload detected in comment {cid} by @{author} (pattern: {matched}) - deleting!")
+          url = f"https://api.github.com/repos/{repo}/issues/comments/{cid}"
+          req = urllib.request.Request(
+              url,
+              method="DELETE",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+          with urllib.request.urlopen(req) as resp:
+              print(f"[anti-scam] Deleted comment {cid} -> HTTP {resp.status}")
+          PY
