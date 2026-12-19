@@ -94,50 +94,89 @@ def parse_pe_imports(pe_path: Path) -> list[str]:
     return dlls
 
 
+def hash_inputs(paths: list[Path], extra: str = "") -> str:
+    h = hashlib.sha256()
+    h.update(extra.encode("utf-8"))
+    for p in sorted(paths, key=lambda x: str(x)):
+        if p.is_file():
+            h.update(str(p).encode("utf-8"))
+            h.update(b"\x00")
+            h.update(p.read_bytes())
+            h.update(b"\x00")
+    return h.hexdigest()
+
+
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
     os.chdir(root)
+    fast_cache = os.environ.get("BB_WIN_FAST_CACHE") == "1"
 
     # 1. Freeze preparation/updater helper (bin/bb-helper.exe) via PyInstaller
     #    During normal gameplay, native Bloodborne.exe runs solo with 0% Python in RAM!
-    run_checked([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "pyinstaller", "pillow"], "PIP_PYINSTALLER")
-
-    hidden_modules = [
-        "argparse", "base64", "bisect", "collections", "contextlib", "glob", "hashlib", "json",
-        "math", "re", "shutil", "struct", "tempfile", "zlib", "io", "runpy", "xml.etree.ElementTree",
-        "ctypes.wintypes", "socket", "urllib.request", "urllib.error", "http.server",
-        "socketserver", "secrets", "uuid", "traceback", "datetime", "threading",
-        "tkinter", "tkinter.ttk", "tkinter.filedialog", "tkinter.messagebox",
-    ]
     pyi_dist = root / "dist_win" / "pyi-dist"
     pyi_work = root / "dist_win" / "pyi-work"
-    for d in (pyi_dist, pyi_work):
-        if d.exists():
-            shutil.rmtree(d)
-
-    pyi_cmd = [
-        sys.executable, "-m", "PyInstaller",
-        "--noconfirm", "--clean", "--log-level", "WARN", "--windowed",
-        "--name", "bb-helper",
-        "--icon", str(root / "packaging" / "bbport.ico"),
-        "--distpath", str(pyi_dist),
-        "--workpath", str(pyi_work),
-        "--specpath", str(pyi_work),
-        "--paths", str(root),
-        "--paths", str(root / "scripts"),
-        "--paths", str(root / "launcher"),
-        "--hidden-import", "run",
-        "--hidden-import", "bbport_updater",
-    ]
-    for mod in hidden_modules:
-        pyi_cmd.extend(["--hidden-import", mod])
-    pyi_cmd.append(str(root / "run.py"))
-    run_checked(pyi_cmd, "PYINSTALLER")
-
     bb_helper_dir = pyi_dist / "bb-helper"
-    if not (bb_helper_dir / "bb-helper.exe").is_file():
-        emit_error(f"bb-helper.exe was not generated in {bb_helper_dir}")
-        sys.exit(1)
+    pyi_stamp = pyi_dist / ".bb_helper_sha256"
+
+    pyi_inputs = [
+        root / "run.py",
+        root / "launcher" / "bbport_updater.py",
+        root / "packaging" / "bbport.ico",
+        *sorted((root / "scripts").glob("*.py")),
+    ]
+    pyi_hash = hash_inputs(pyi_inputs, extra="pyi-v1") if fast_cache else ""
+    pyi_cached = (
+        fast_cache
+        and (bb_helper_dir / "bb-helper.exe").is_file()
+        and pyi_stamp.is_file()
+        and pyi_stamp.read_text(encoding="utf-8").strip() == pyi_hash
+    )
+
+    if pyi_cached:
+        print("=== [PYINSTALLER] Cache HIT (inputs unchanged, reusing bin/bb-helper.exe) ===", flush=True)
+    else:
+        need_pip = True
+        if fast_cache:
+            chk = subprocess.run([sys.executable, "-c", "import PyInstaller, PIL"], capture_output=True)
+            need_pip = chk.returncode != 0
+        if need_pip:
+            run_checked([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "pyinstaller", "pillow"], "PIP_PYINSTALLER")
+
+        hidden_modules = [
+            "argparse", "base64", "bisect", "collections", "contextlib", "glob", "hashlib", "json",
+            "math", "re", "shutil", "struct", "tempfile", "zlib", "io", "runpy", "xml.etree.ElementTree",
+            "ctypes.wintypes", "socket", "urllib.request", "urllib.error", "http.server",
+            "socketserver", "secrets", "uuid", "traceback", "datetime", "threading",
+            "tkinter", "tkinter.ttk", "tkinter.filedialog", "tkinter.messagebox",
+        ]
+        for d in (pyi_dist, pyi_work):
+            if d.exists():
+                shutil.rmtree(d)
+
+        pyi_cmd = [
+            sys.executable, "-m", "PyInstaller",
+            "--noconfirm", "--clean", "--log-level", "WARN", "--windowed",
+            "--name", "bb-helper",
+            "--icon", str(root / "packaging" / "bbport.ico"),
+            "--distpath", str(pyi_dist),
+            "--workpath", str(pyi_work),
+            "--specpath", str(pyi_work),
+            "--paths", str(root),
+            "--paths", str(root / "scripts"),
+            "--paths", str(root / "launcher"),
+            "--hidden-import", "run",
+            "--hidden-import", "bbport_updater",
+        ]
+        for mod in hidden_modules:
+            pyi_cmd.extend(["--hidden-import", mod])
+        pyi_cmd.append(str(root / "run.py"))
+        run_checked(pyi_cmd, "PYINSTALLER")
+
+        if not (bb_helper_dir / "bb-helper.exe").is_file():
+            emit_error(f"bb-helper.exe was not generated in {bb_helper_dir}")
+            sys.exit(1)
+        if fast_cache:
+            pyi_stamp.write_text(pyi_hash, encoding="utf-8")
 
     # 2. Build native C++20 WebView2 Launcher (Launcher.exe) & zero-Python starter (Bloodborne.exe)
     import urllib.request
@@ -157,22 +196,40 @@ def main() -> None:
         nupkg_path.unlink(missing_ok=True)
 
     launcher_build = root / "dist_win" / "launcher_build"
-    if launcher_build.exists():
-        shutil.rmtree(launcher_build)
-    run_checked([
-        "cmake", "-S", str(root / "launcher_v2"), "-B", str(launcher_build),
-        "-A", "x64",
-        f"-DWEBVIEW2_SDK_DIR={wv2_dir.as_posix()}",
-    ], "CMAKE_LAUNCHER_V2")
-    run_checked([
-        "cmake", "--build", str(launcher_build), "--config", "Release", "--parallel",
-        "--target", "Launcher", "BloodborneStarter",
-    ], "BUILD_LAUNCHER_V2")
     built_launcher_exe = launcher_build / "Release" / "Launcher.exe"
     built_starter_exe = launcher_build / "Release" / "Bloodborne.exe"
-    if not built_launcher_exe.is_file() or not built_starter_exe.is_file():
-        emit_error(f"Native C++20 executables missing: Launcher={built_launcher_exe.is_file()}, Bloodborne={built_starter_exe.is_file()}")
-        sys.exit(1)
+    launcher_stamp = launcher_build / ".launcher_sha256"
+    launcher_inputs = [
+        p for p in (root / "launcher_v2").rglob("*")
+        if p.is_file() and "build" not in p.parts and "ui" not in p.parts
+    ]
+    launcher_hash = hash_inputs(launcher_inputs, extra="wv2-1.0.2903.40") if fast_cache else ""
+    launcher_cached = (
+        fast_cache
+        and built_launcher_exe.is_file()
+        and built_starter_exe.is_file()
+        and launcher_stamp.is_file()
+        and launcher_stamp.read_text(encoding="utf-8").strip() == launcher_hash
+    )
+    if launcher_cached:
+        print("=== [BUILD_LAUNCHER_V2] Cache HIT (launcher_v2 unchanged, reusing Launcher.exe & Bloodborne.exe) ===", flush=True)
+    else:
+        if launcher_build.exists():
+            shutil.rmtree(launcher_build)
+        run_checked([
+            "cmake", "-S", str(root / "launcher_v2"), "-B", str(launcher_build),
+            "-A", "x64",
+            f"-DWEBVIEW2_SDK_DIR={wv2_dir.as_posix()}",
+        ], "CMAKE_LAUNCHER_V2")
+        run_checked([
+            "cmake", "--build", str(launcher_build), "--config", "Release", "--parallel",
+            "--target", "Launcher", "BloodborneStarter",
+        ], "BUILD_LAUNCHER_V2")
+        if not built_launcher_exe.is_file() or not built_starter_exe.is_file():
+            emit_error(f"Native C++20 executables missing: Launcher={built_launcher_exe.is_file()}, Bloodborne={built_starter_exe.is_file()}")
+            sys.exit(1)
+        if fast_cache:
+            launcher_stamp.write_text(launcher_hash, encoding="utf-8")
 
     # 3. Assemble clean staging directory (7 tidy folders + 4 root files)
     stage = root / "dist_win" / "bloodborne-pc-vulkan-windows"
@@ -434,26 +491,40 @@ def main() -> None:
                 sys.exit(1)
             shutil.move(str(extracted), str(dlss_sdk_dir))
             shutil.rmtree(dlss_tmp, ignore_errors=True)
-    if dlss_build_dir.exists():
-        shutil.rmtree(dlss_build_dir)
-    vulkan_inc = root / "dist_win" / "vk_headers_inc"
-    if vulkan_inc.exists():
-        shutil.rmtree(vulkan_inc)
-    vulkan_inc.mkdir(parents=True, exist_ok=True)
-    for vk_sub in ("vulkan", "vk_video"):
-        src_vk = clang64_bin.parent / "include" / vk_sub
-        if src_vk.is_dir():
-            shutil.copytree(src_vk, vulkan_inc / vk_sub)
-    run_checked([
-        "cmake", "-S", str(root / "gpu" / "dlss_bridge"), "-B", str(dlss_build_dir),
-        "-A", "x64",
-        f"-DDLSS_SDK_ROOT={dlss_sdk_dir.as_posix()}",
-        f"-DVULKAN_INCLUDE={vulkan_inc.as_posix()}",
-    ], "CMAKE_DLSS_BRIDGE")
-    run_checked(["cmake", "--build", str(dlss_build_dir), "--config", "Release"], "BUILD_DLSS_BRIDGE")
     built_bridge = dlss_build_dir / "Release" / "bbport_dlss.dll"
-    if not built_bridge.is_file():
-        built_bridge = dlss_build_dir / "bbport_dlss.dll"
+    dlss_stamp = dlss_build_dir / ".dlss_bridge_sha256"
+    dlss_inputs = [p for p in (root / "gpu" / "dlss_bridge").rglob("*") if p.is_file()]
+    dlss_hash = hash_inputs(dlss_inputs, extra="dlss-bridge-v1") if fast_cache else ""
+    dlss_cached = (
+        fast_cache
+        and built_bridge.is_file()
+        and dlss_stamp.is_file()
+        and dlss_stamp.read_text(encoding="utf-8").strip() == dlss_hash
+    )
+    if dlss_cached:
+        print("=== [BUILD_DLSS_BRIDGE] Cache HIT (dlss_bridge unchanged, reusing bbport_dlss.dll) ===", flush=True)
+    else:
+        if dlss_build_dir.exists():
+            shutil.rmtree(dlss_build_dir)
+        vulkan_inc = root / "dist_win" / "vk_headers_inc"
+        if vulkan_inc.exists():
+            shutil.rmtree(vulkan_inc)
+        vulkan_inc.mkdir(parents=True, exist_ok=True)
+        for vk_sub in ("vulkan", "vk_video"):
+            src_vk = clang64_bin.parent / "include" / vk_sub
+            if src_vk.is_dir():
+                shutil.copytree(src_vk, vulkan_inc / vk_sub)
+        run_checked([
+            "cmake", "-S", str(root / "gpu" / "dlss_bridge"), "-B", str(dlss_build_dir),
+            "-A", "x64",
+            f"-DDLSS_SDK_ROOT={dlss_sdk_dir.as_posix()}",
+            f"-DVULKAN_INCLUDE={vulkan_inc.as_posix()}",
+        ], "CMAKE_DLSS_BRIDGE")
+        run_checked(["cmake", "--build", str(dlss_build_dir), "--config", "Release"], "BUILD_DLSS_BRIDGE")
+        if not built_bridge.is_file():
+            built_bridge = dlss_build_dir / "bbport_dlss.dll"
+        if fast_cache and built_bridge.is_file():
+            dlss_stamp.write_text(dlss_hash, encoding="utf-8")
     ngx_dll = dlss_sdk_dir / "lib" / "Windows_x86_64" / "rel" / "nvngx_dlss.dll"
     ngx_dlssg_dll = dlss_sdk_dir / "lib" / "Windows_x86_64" / "rel" / "nvngx_dlssg.dll"
     if not built_bridge.is_file() or not ngx_dll.is_file() or not ngx_dlssg_dll.is_file():
@@ -492,8 +563,9 @@ def main() -> None:
     if zip_path.exists():
         zip_path.unlink()
 
-    print(f"=== Creating {zip_path.name} ===", flush=True)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    zip_level = 4 if fast_cache else 6
+    print(f"=== Creating {zip_path.name} (deflate level={zip_level}) ===", flush=True)
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=zip_level) as zf:
         for file_path in sorted(stage.rglob("*")):
             if file_path.is_file():
                 arcname = file_path.relative_to(stage.parent).as_posix()

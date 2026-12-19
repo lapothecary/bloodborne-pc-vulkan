@@ -104,6 +104,9 @@ void Swapchain::ChoosePresentMode() {
                     vk::to_string(present_mode));
         present_mode = vk::PresentModeKHR::eFifo;
     }
+    fifo_present_mode.store(present_mode == vk::PresentModeKHR::eFifo ||
+                                present_mode == vk::PresentModeKHR::eFifoRelaxed,
+                            std::memory_order_relaxed);
 }
 
 void Swapchain::QuerySurface() {

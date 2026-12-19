@@ -7,6 +7,7 @@
 
 #include "bbport_fast_load.h"
 #include "bbport_frame_rate.h"
+#include "bbport_settings.h"
 #include "bbport_threads.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -217,20 +218,59 @@ bool Display::SubmitFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
 }
 
 void Display::QueueFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
+    static const bool fifo_load_bypass = [] {
+        const char* env = std::getenv("BB_FAST_LOAD_FIFO_BYPASS");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    static u64 last_loading_present_ns = 0;
+
+    const bool loading_burst = BbFastLoad::IsLoadingBurstActive();
+    if (!loading_burst) {
+        last_loading_present_ns = 0;
+    }
+
+    bool skip_loading_present = false;
+    u64 loading_now_ns = 0;
+    if (index != -1 && loading_burst) {
+        if (g_present_in_flight.load(std::memory_order_relaxed) > 0) {
+            skip_loading_present = true;
+        } else if (fifo_load_bypass && presenter->IsFifoPresentMode()) {
+            // Under VSync On (FIFO / FIFO_RELAXED), submitting every loading-screen flip fills the
+            // 3-4 image swapchain queue until vkQueuePresentKHR blocks for a full VBlank while
+            // holding Scheduler::submit_mutex, throttling the game's loading loop to monitor Hz
+            // (e.g. 75 Hz = ~6s instead of 300+ Hz = ~3s). Cap FIFO loading-screen presents strictly
+            // below monitor refresh rate (>= max(1.15 / Hz, 16.7 ms)) so the FIFO queue never backs
+            // up: the loading screen stays smooth and tear-free with zero swapchain recreation while
+            // intermediate ticks flush uploads immediately at uncapped speed (refs #34).
+            loading_now_ns = BbFrameRate::NowMonotonicNs();
+            const double hz = BbSettings::MonitorRefreshHz();
+            const double eff_hz = (hz >= 24.0 && hz <= 500.0) ? hz : 60.0;
+            const u64 min_interval_ns =
+                std::max<u64>(static_cast<u64>(1.15e9 / eff_hz), 16'666'667ull);
+            if (last_loading_present_ns != 0 && loading_now_ns >= last_loading_present_ns &&
+                (loading_now_ns - last_loading_present_ns) < min_interval_ns) {
+                skip_loading_present = true;
+            }
+        }
+    }
+
     Vulkan::Frame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
-    } else if (BbFastLoad::IsLoadingBurstActive() &&
-               g_present_in_flight.load(std::memory_order_relaxed) > 0) {
-        // Keep the swapchain presenting loading-screen UI at full monitor refresh rate (e.g. 60/85 Hz
-        // VSync / Optimus DXGI), while intermediate 500 Hz state-machine ticks flush draw_scheduler
-        // uploads and advance guest flips immediately without stalling on swapchain frame fences.
+    } else if (skip_loading_present) {
+        // Keep the swapchain presenting loading-screen UI at smooth display cadence without
+        // filling the FIFO VBlank queue, while intermediate state-machine ticks flush draw_scheduler
+        // uploads and advance guest flips immediately.
         presenter->PrepareBlankFrame(false);
         frame = nullptr;
     } else {
         const DisplayBuffer& buffer = port->buffers[index];
         ASSERT_MSG(buffer.group_index >= 0, "flip to an unregistered display buffer");
         frame = presenter->PrepareFrame(port->groups[buffer.group_index], buffer.address_left);
+        if (loading_burst) {
+            last_loading_present_ns =
+                loading_now_ns ? loading_now_ns : BbFrameRate::NowMonotonicNs();
+        }
     }
     // When the unlocked guest pacer owns timing and flip_rate == 0, VblankThread does zero
     // throttling: dispatch Flip() directly from Stage B to bb:Present without bouncing through

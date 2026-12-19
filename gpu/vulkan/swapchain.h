@@ -4,6 +4,7 @@
 // minimised (0x0) window keeps the old one until it is back.
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -103,6 +104,10 @@ public:
     vk::PresentModeKHR GetPresentMode() const {
         return present_mode;
     }
+    /// Thread-safe check whether the active swapchain uses a VSync-throttled FIFO present mode.
+    bool IsFifoPresentMode() const noexcept {
+        return fifo_present_mode.load(std::memory_order_relaxed);
+    }
     vk::Semaphore GetImageAcquiredSemaphore() const {
         return acquired[frame_index];
     }
@@ -151,6 +156,7 @@ private:
     vk::SwapchainKHR swapchain{};
     vk::SurfaceFormatKHR sdr_format{};
     vk::PresentModeKHR present_mode = vk::PresentModeKHR::eFifo;
+    std::atomic<bool> fifo_present_mode{true};
     vk::Extent2D extent{};
     vk::SurfaceTransformFlagBitsKHR transform = vk::SurfaceTransformFlagBitsKHR::eIdentity;
     vk::CompositeAlphaFlagBitsKHR composite_alpha = vk::CompositeAlphaFlagBitsKHR::eOpaque;

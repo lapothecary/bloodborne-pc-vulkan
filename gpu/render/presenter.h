@@ -70,6 +70,10 @@ public:
     bool IsHDRSupported() const {
         return swapchain.HasHDR();
     }
+    /// Thread-safe check whether the swapchain is currently using FIFO / FIFO_RELAXED (VSync On).
+    bool IsFifoPresentMode() const noexcept {
+        return swapchain.IsFifoPresentMode();
+    }
     /// Present thread: the swapchain in HDR10 or SDR (when the surface has HDR).
     void SetHDR(bool enable);
     /// The user's display gamma (1: the standard sRGB curve).

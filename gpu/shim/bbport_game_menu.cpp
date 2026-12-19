@@ -137,6 +137,9 @@ constexpr u64 TitleNewGameNoSavesAddRet = 0x1b4a823; // return address of AddTit
 constexpr u64 TitleSystemAddRet = 0x1b4a925;    // return address of AddTitleMenuItem for System in TitleMenuBuilder (0x1b4a3d0)
 constexpr u64 TitleInfoAddRet = 0x1b4ab33;      // return address of AddPageItem for PS4 PSN Information (0x61f99) in TitleMenuBuilder
 constexpr u64 TitleLogInAddRet = 0x1b4b1f9;     // return address of AddTitleMenuItem for native Log In in TitleMenuBuilder
+constexpr u64 SystemExitGameAddRet = 0x1bb4372; // return address of AddTitleMenuItem for native Exit Game (110004) in SystemMenuBuilder (0x1bb3ad0)
+constexpr u64 ExitGameStepFactory = 0x1c0c9f0;  // (out, arg): builds native Exit Game confirmation + autosave MenuStep
+constexpr u64 MenuManGlobal = 0x5562878;        // MenuMan** (+0x25c = quit-to-title confirmed by 0x1c0d050)
 constexpr u64 TitleOnlineContextGlobal = 0x55801c8; // TitleOnlineContext (+0x1b4 init, +0x1b5/+0x1b6 offline flag)
 constexpr u64 FrpgNetManGlobal = 0x553b120;         // FrpgNetMan** (+0x0a online enabled byte)
 constexpr u64 RefreshTitleHeaderFn = 0x1b38820;     // (title_ctx): refreshes top-right ONLINE/OFFLINE badge & version text
@@ -291,6 +294,8 @@ const char* TranslateForCurrentGameLang(const char* en) {
         {"Locked (Rigid 1:1)", "Verrouillé (Rigide 1:1)", "Fijo (Rígido 1:1)", "Fixiert (Starr 1:1)", "Bloccato (Rigido 1:1)", "Fixo (Rígido 1:1)", "Sztywny (1:1)", "固定 (リジッド 1:1)", "고정 (1:1 직결)", "完全锁定 (1:1 刚性)"},
         {"Exit Game", "Quitter le jeu", "Salir del juego", "Spiel beenden", "Esci dal gioco", "Sair do jogo", "Wyjdź z gry", "ゲームを終了", "게임 종료", "退出游戏"},
         {"Exit Bloodborne and return to desktop.", "Quitter Bloodborne et revenir au bureau.", "Salir de Bloodborne y volver al escritorio.", "Bloodborne beenden und zum Desktop zurückkehren.", "Esci da Bloodborne e torna al desktop.", "Sair de Bloodborne e voltar para a área de trabalho.", "Zamknij Bloodborne i wróć do pulpitu.", "Bloodborneを終了してデスクトップに戻ります。", "Bloodborne을 종료하고 바탕 화면으로 돌아갑니다.", "退出《血源诅咒》并返回桌面。"},
+        {"Exit to Desktop", "Quitter vers le bureau", "Salir al escritorio", "Zum Desktop beenden", "Esci al desktop", "Sair para a área de trabalho", "Wyjdź do pulpitu", "デスクトップへ終了", "바탕 화면으로 종료", "退出到桌面"},
+        {"Save your progress and exit Bloodborne to the desktop.", "Sauvegarder votre progression et quitter Bloodborne vers le bureau.", "Guarda tu progreso y sal de Bloodborne al escritorio.", "Fortschritt speichern und Bloodborne zum Desktop beenden.", "Salva i progressi ed esci da Bloodborne al desktop.", "Salve seu progresso e saia de Bloodborne para a área de trabalho.", "Zapisz postępy i zamknij Bloodborne do pulpitu.", "進行状況を保存してBloodborneを終了し、デスクトップに戻ります。", "진행 상황을 저장하고 Bloodborne을 종료하여 바탕 화면으로 돌아갑니다.", "保存进度并退出《血源诅咒》返回桌面。"},
         {"Default", "Par défaut", "Predeterminado", "Standard", "Predefinito", "Padrão", "Domyślne", "標準", "기본값", "默认"},
     };
     for (const auto& e : Table) {
@@ -674,6 +679,8 @@ u32 audio_page_name = 0;
 u32 audio_page_help = 0;
 u32 exit_game_name = 0;
 u32 exit_game_help = 0;
+u32 exit_desktop_name = 0;
+u32 exit_desktop_help = 0;
 u32 switch_offline_name = 0;
 u32 switch_offline_help = 0;
 u32 switch_online_name = 0;
@@ -706,6 +713,9 @@ void DefineTexts() {
     exit_game_name = AddText("Exit Game", "Выйти из игры");
     exit_game_help = AddText("Exit Bloodborne and return to desktop.",
                              "Выйти из Bloodborne на рабочий стол.");
+    exit_desktop_name = AddText("Exit to Desktop", "Выйти на рабочий стол");
+    exit_desktop_help = AddText("Save your progress and exit Bloodborne to the desktop.",
+                                "Сохранить прогресс и выйти из Bloodborne на рабочий стол.");
     switch_offline_name = AddText("Switch to Offline", "Перейти в офлайн");
     switch_offline_help = AddText("Switch to offline solo mode without restarting the game.",
                                   "Перейти в одиночный офлайн-режим без перезапуска игры.");
@@ -5673,15 +5683,117 @@ void* PS4_SYSV_ABI SwitchOfflineFactory(void* out, void* /*arg*/) {
     return out;
 }
 
-void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
+std::atomic<bool> g_exit_to_desktop_confirmed{false};
+std::atomic<bool> g_exit_to_desktop_saw_save_busy{false};
+std::atomic<long long> g_exit_to_desktop_arm_ms{0};
+std::atomic<long long> g_exit_to_desktop_idle_since_ms{0};
+
+void PerformCleanExitToDesktop(const char* reason) {
+    static std::atomic<bool> exiting{false};
+    if (exiting.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     BbGameMenu::FlushPendingSaves();
     bb_mark_clean_shutdown();
     BbHitchLog::FlushAndSummarize();
-    std::printf("Game menu: Exit Game selected by user\n");
+    std::printf("Game menu: %s\n", reason ? reason : "Exit Game selected by user");
     std::fflush(stdout);
     std::fflush(stderr);
-    *static_cast<u64*>(out) = 0;
     std::_Exit(0);
+}
+
+bool IsInGameplayWorld() noexcept {
+    if (image_base == 0) {
+        return false;
+    }
+    const auto* gdm = *reinterpret_cast<const u8* const*>(image_base + GameDataManGlobal);
+    if (reinterpret_cast<std::uintptr_t>(gdm) < 0x10000ULL) {
+        return false;
+    }
+    const u64 player_data = *reinterpret_cast<const u64*>(gdm + 0x08);
+    if (player_data < 0x10000ULL) {
+        return false;
+    }
+    const auto* slm =
+        *reinterpret_cast<const u8* const*>(image_base + BbMenuEngine::Vma::FrpgSaveLoadManPtr);
+    if (reinterpret_cast<std::uintptr_t>(slm) < 0x10000ULL) {
+        return false;
+    }
+    const auto active_slot =
+        *reinterpret_cast<const std::int32_t*>(slm + BbMenuEngine::FrpgSaveLoadManLayout::kActiveSaveSlot);
+    return active_slot >= 0;
+}
+
+struct ExitToDesktopStep {
+    const void* const* vtable;
+    std::atomic<std::int32_t> refs{1};
+    void* inner = nullptr;
+    ExitToDesktopStep(const void* const* vt, void* inner_step) : vtable(vt), inner(inner_step) {}
+};
+
+void PS4_SYSV_ABI ExitToDesktopStepDestroy(void* self) {
+    auto* step = static_cast<ExitToDesktopStep*>(self);
+    if (step->inner) {
+        ReleaseMenuStep(step->inner);
+        step->inner = nullptr;
+    }
+    delete step;
+}
+void PS4_SYSV_ABI ExitToDesktopStepDtor(void*) {}
+
+u64 PS4_SYSV_ABI ExitToDesktopStepTick(void* self, void* ctx) {
+    auto* step = static_cast<ExitToDesktopStep*>(self);
+    if (!step->inner) {
+        return MenuStepCancelled;
+    }
+    auto* vt = *reinterpret_cast<void* const* const*>(step->inner);
+    using TickFn = u64 (PS4_SYSV_ABI*)(void*, void*);
+    const u64 res = reinterpret_cast<TickFn>(vt[3])(step->inner, ctx);
+    const u32 code = static_cast<u32>(res & 0xFFFFFFFFULL);
+    if (code >= MenuStepSucceeded) {
+        bool confirmed_yes = false;
+        if (image_base != 0) {
+            const auto* menu_man = *reinterpret_cast<const u8* const*>(image_base + MenuManGlobal);
+            if (reinterpret_cast<std::uintptr_t>(menu_man) >= 0x10000ULL) {
+                confirmed_yes = (*reinterpret_cast<const u32*>(menu_man + 0x25c) != 0u);
+            }
+        }
+        if (confirmed_yes) {
+            g_exit_to_desktop_saw_save_busy.store(false, std::memory_order_release);
+            g_exit_to_desktop_idle_since_ms.store(0, std::memory_order_release);
+            g_exit_to_desktop_arm_ms.store(NowSteadyMs(), std::memory_order_release);
+            g_exit_to_desktop_confirmed.store(true, std::memory_order_release);
+            std::printf("Game menu: Exit to Desktop confirmed - waiting for native autosave\n");
+            std::fflush(stdout);
+        }
+        ReleaseMenuStep(step->inner);
+        step->inner = nullptr;
+    }
+    return res;
+}
+
+const void* const ExitToDesktopStepVtable[] = {
+    reinterpret_cast<const void*>(&ExitToDesktopStepDestroy),
+    reinterpret_cast<const void*>(&ExitToDesktopStepDtor),
+    reinterpret_cast<const void*>(&ExitToDesktopStepDtor),
+    reinterpret_cast<const void*>(&ExitToDesktopStepTick),
+};
+
+void* PS4_SYSV_ABI ExitToDesktopFactory(void* out, void* arg) {
+    using NativeFactoryFn = void* (PS4_SYSV_ABI*)(void*, void*);
+    void* inner = nullptr;
+    Game<NativeFactoryFn>(ExitGameStepFactory)(&inner, arg);
+    if (!inner) {
+        *static_cast<void**>(out) = nullptr;
+        return out;
+    }
+    *static_cast<void**>(out) = new ExitToDesktopStep(ExitToDesktopStepVtable, inner);
+    return out;
+}
+
+void* PS4_SYSV_ABI ExitGameFactory(void* out, void* /*arg*/) {
+    *static_cast<u64*>(out) = 0;
+    PerformCleanExitToDesktop("Exit Game selected by user");
     return out;
 }
 
@@ -5719,12 +5831,22 @@ void* PS4_SYSV_ABI AddTitleItemHook(void* menu, void* pair, void* function, u64 
                          reinterpret_cast<void*>(&CoopTeamPageFactoryImpl<true>));
         }
     }
-    return add_title_item_original(menu, pair, function, arg);
+    void* ret = add_title_item_original(menu, pair, function, arg);
+    // In-game System menu (0x1bb3ad0): append "Exit to Desktop" directly below native "Exit Game"
+    // (110004). Only when in gameplay so Title Screen -> System's post-call pop removes 110004 cleanly.
+    if (ret_va == SystemExitGameAddRet && exit_desktop_name != 0 && IsInGameplayWorld()) {
+        AddTitleItem(menu, exit_desktop_name, exit_desktop_help,
+                     reinterpret_cast<void*>(&ExitToDesktopFactory));
+    }
+    return ret;
 }
 
 void* PS4_SYSV_ABI BindCommandListHook(void* out, void* menu, void* cmd_list_mc) {
     const u64 ret_va = reinterpret_cast<u64>(__builtin_return_address(0)) - image_base;
     if (ret_va == TitleMenuBindRet || ret_va == TitleOnlineChoiceBindRet) {
+        if (g_exit_to_desktop_confirmed.load(std::memory_order_acquire)) {
+            PerformCleanExitToDesktop("Exit to Desktop (autosave complete, title reached)");
+        }
         BbFastLoad::NotifyTitleMenuReached();
     }
     if (ret_va == TitleMenuBindRet) {
@@ -6109,6 +6231,46 @@ void FlushPendingSaves() {
 
 void Poll() {
     const long long now_ms = NowSteadyMs();
+    if (g_exit_to_desktop_confirmed.load(std::memory_order_acquire) && image_base != 0) {
+        const auto* slm =
+            *reinterpret_cast<const u8* const*>(image_base + BbMenuEngine::Vma::FrpgSaveLoadManPtr);
+        const auto* gdm = *reinterpret_cast<const u8* const*>(image_base + GameDataManGlobal);
+        const auto* menu_man = *reinterpret_cast<const u8* const*>(image_base + MenuManGlobal);
+        const bool slm_ok = reinterpret_cast<std::uintptr_t>(slm) >= 0x10000ULL;
+        const bool gdm_ok = reinterpret_cast<std::uintptr_t>(gdm) >= 0x10000ULL;
+        const bool mm_ok = reinterpret_cast<std::uintptr_t>(menu_man) >= 0x10000ULL;
+
+        const bool save_busy =
+            slm_ok &&
+            (slm[BbMenuEngine::FrpgSaveLoadManLayout::kRequestSaveSlot] != 0u ||
+             slm[BbMenuEngine::FrpgSaveLoadManLayout::kRequestSaveSystemData] != 0u ||
+             *reinterpret_cast<const u32*>(slm + BbMenuEngine::FrpgSaveLoadManLayout::kSaveState) != 0u);
+        if (save_busy) {
+            g_exit_to_desktop_saw_save_busy.store(true, std::memory_order_relaxed);
+            g_exit_to_desktop_idle_since_ms.store(0, std::memory_order_relaxed);
+        } else {
+            const bool in_world = gdm_ok && (*reinterpret_cast<const u64*>(gdm + 0x08) >= 0x10000ULL);
+            const std::int32_t active_slot =
+                slm_ok ? *reinterpret_cast<const std::int32_t*>(
+                             slm + BbMenuEngine::FrpgSaveLoadManLayout::kActiveSaveSlot)
+                       : -1;
+            const bool quit_flag =
+                mm_ok && (*reinterpret_cast<const u32*>(menu_man + 0x25c) != 0u);
+            const long long elapsed =
+                now_ms - g_exit_to_desktop_arm_ms.load(std::memory_order_relaxed);
+            const bool left_world = !in_world || active_slot < 0 || !quit_flag;
+            const bool saw_busy = g_exit_to_desktop_saw_save_busy.load(std::memory_order_relaxed);
+            if (left_world || (saw_busy && elapsed >= 1200) || elapsed >= 8000) {
+                long long idle_since =
+                    g_exit_to_desktop_idle_since_ms.load(std::memory_order_relaxed);
+                if (idle_since == 0) {
+                    g_exit_to_desktop_idle_since_ms.store(now_ms, std::memory_order_relaxed);
+                } else if (now_ms - idle_since >= 200) {
+                    PerformCleanExitToDesktop("Exit to Desktop (autosave complete)");
+                }
+            }
+        }
+    }
     if (!native_options_bootstrapped.load(std::memory_order_acquire) && image_base != 0) {
         u8* const slm = *reinterpret_cast<u8* const*>(image_base + BbMenuEngine::Vma::FrpgSaveLoadManPtr);
         if (slm && slm[BbMenuEngine::FrpgSaveLoadManLayout::kSaveEnabled] != 0) {

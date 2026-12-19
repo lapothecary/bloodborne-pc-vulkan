@@ -695,10 +695,73 @@ int RunLinuxPickGameDirOnce(bb_launcher::LauncherContext ctx, int argc, char** a
     return 0;
 }
 
+bool HasLinuxGstreamerAudio() {
+    if (const char* override_env = std::getenv("BB_LAUNCHER_AUDIO"); override_env && override_env[0]) {
+        return override_env[0] != '0';
+    }
+    std::vector<fs::path> search_dirs;
+    auto add_colon_dirs = [&](const char* env_name) {
+        const char* val = std::getenv(env_name);
+        if (!val || !val[0]) return;
+        std::string s(val);
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t next = s.find(':', pos);
+            std::string part = (next == std::string::npos) ? s.substr(pos) : s.substr(pos, next - pos);
+            if (!part.empty()) search_dirs.emplace_back(part);
+            if (next == std::string::npos) break;
+            pos = next + 1;
+        }
+    };
+    add_colon_dirs("GST_PLUGIN_PATH_1_0");
+    add_colon_dirs("GST_PLUGIN_PATH");
+    add_colon_dirs("GST_PLUGIN_SYSTEM_PATH_1_0");
+    add_colon_dirs("GST_PLUGIN_SYSTEM_PATH");
+    const char* defaults[] = {
+        "/usr/lib/gstreamer-1.0",
+        "/usr/lib64/gstreamer-1.0",
+        "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+        "/usr/lib/aarch64-linux-gnu/gstreamer-1.0",
+        "/lib/x86_64-linux-gnu/gstreamer-1.0",
+        "/lib64/gstreamer-1.0",
+    };
+    for (const char* d : defaults) {
+        search_dirs.emplace_back(d);
+    }
+    auto has_plugin = [&](const char* filename) -> bool {
+        std::error_code ec;
+        for (const auto& dir : search_dirs) {
+            if (fs::is_regular_file(dir / filename, ec)) return true;
+        }
+        return false;
+    };
+    // WebKitGTK WebAudio + <audio> require GStreamer autoaudiosink (gst-plugins-good),
+    // audioconvert + audioresample (gst-plugins-base), and at least one real audio sink.
+    // On minimal Arch/CachyOS installs missing these plugins, WebKitWebProcess hits
+    // "GStreamer element autoaudiosink not found" and hangs or crashes the launcher UI.
+    const bool has_core = has_plugin("libgstautodetect.so") &&
+                          has_plugin("libgstaudioconvert.so") &&
+                          has_plugin("libgstaudioresample.so");
+    if (!has_core) return false;
+    return has_plugin("libgstpipewire.so") || has_plugin("libgstpulseaudio.so") ||
+           has_plugin("libgstalsa.so") || has_plugin("libgstjack.so") ||
+           has_plugin("libgstoss4.so") || has_plugin("libgstossaudio.so");
+}
+
 int RunLinuxWebView(bb_launcher::LauncherContext ctx, int argc, char** argv) {
     // Enable xdg-desktop-portal by default so folder pickers use the OS's native file dialog
     // (KDE/Dolphin, GNOME/Nautilus, etc.) while still letting users override with GTK_USE_PORTAL=0.
     setenv("GTK_USE_PORTAL", "1", 0);
+
+    const bool linux_audio_ready = HasLinuxGstreamerAudio();
+    if (!linux_audio_ready) {
+        std::fprintf(
+            stderr,
+            "[bb-launcher] GStreamer audio plugins missing (autoaudiosink); running launcher in "
+            "silent mode so the UI never freezes. For launcher music/SFX install: "
+            "gst-plugins-base gst-plugins-good gst-plugin-pipewire\n");
+        std::fflush(stderr);
+    }
 
     // Use an authoritative PipeWire/PulseAudio application.name override so users upgrading
     // from v1.1.9 (whose WirePlumber state saved a mid-fade pulsesink volume under
@@ -775,7 +838,8 @@ int RunLinuxWebView(bb_launcher::LauncherContext ctx, int argc, char** argv) {
                 );
             });
         };
-    )JS") + "\n" + BuildPrebootJs(*app.bridge);
+    )JS") + (linux_audio_ready ? "" : "\nwindow.__BB_AUDIO_DISABLED = true;\n")
+          + "\n" + BuildPrebootJs(*app.bridge);
     WebKitUserScript* user_script = webkit_user_script_new(
         init_js.c_str(), WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
@@ -793,6 +857,26 @@ int RunLinuxWebView(bb_launcher::LauncherContext ctx, int argc, char** argv) {
     webkit_settings_set_allow_universal_access_from_file_urls(settings, TRUE);
     webkit_settings_set_enable_developer_extras(settings, TRUE);
     webkit_settings_set_media_playback_requires_user_gesture(settings, FALSE);
+    if (!linux_audio_ready) {
+        webkit_settings_set_enable_webaudio(settings, FALSE);
+        webkit_settings_set_enable_media(settings, FALSE);
+    }
+
+    g_signal_connect(app.webview, "web-process-terminated",
+                     G_CALLBACK(+[](WebKitWebView*, WebKitWebProcessTerminationReason reason,
+                                    gpointer user_data) {
+                         auto* st = static_cast<AppState*>(user_data);
+                         std::fprintf(stderr,
+                                      "[bb-launcher] WebKitWebProcess terminated (reason=%d); "
+                                      "ensuring window stays visible.\n",
+                                      static_cast<int>(reason));
+                         std::fflush(stderr);
+                         if (st && st->window && GTK_IS_WIDGET(st->window)) {
+                             gtk_widget_set_opacity(st->window, 1.0);
+                             gtk_window_present(GTK_WINDOW(st->window));
+                         }
+                     }),
+                     &app);
 
     g_signal_connect(app.webview, "context-menu", G_CALLBACK(+[](WebKitWebView*, WebKitContextMenu*, GdkEvent*, WebKitHitTestResult*, gpointer) -> gboolean {
         return TRUE;

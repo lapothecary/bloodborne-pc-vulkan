@@ -277,7 +277,23 @@
   let railUpdateMode = "checking"; // "checking" | "up-to-date" | "available" | "applying" | "error"
 
   // Ambient Launcher BGM Player (Hunter's Dream / Omen decoded locally from sprj_smain.fsb)
-  const bgmAudio = new Audio();
+  // On minimal Linux installs missing GStreamer audio plugins, the C++ host sets
+  // window.__BB_AUDIO_DISABLED = true so we never instantiate Audio/AudioContext (which
+  // would crash or hang WebKitGTK's WebProcess on missing `autoaudiosink`).
+  const audioBackendDisabled = !!window.__BB_AUDIO_DISABLED;
+  const bgmAudio = audioBackendDisabled
+    ? {
+        paused: true,
+        preload: "none",
+        loop: false,
+        volume: 0,
+        currentTime: 0,
+        src: "",
+        play: () => Promise.resolve(),
+        pause: () => {},
+        addEventListener: () => {},
+      }
+    : new Audio();
   bgmAudio.preload = "auto";
   bgmAudio.loop = true;
   bgmAudio.volume = 1.0;
@@ -312,7 +328,7 @@
   }
 
   function ensureBgmGainNode() {
-    if (!isWebKitGtk || bgmMediaSourceFailed) return null;
+    if (audioBackendDisabled || !isWebKitGtk || bgmMediaSourceFailed) return null;
     if (bgmGainNode) return bgmGainNode;
     const ctx = ensureAudioCtx();
     if (!ctx) return null;
@@ -350,7 +366,7 @@
   function updateBgmRailVisual() {
     const btn = document.getElementById("btn-bgm");
     if (!btn) return;
-    btn.classList.toggle("muted", !state.bgmEnabled);
+    btn.classList.toggle("muted", audioBackendDisabled || !state.bgmEnabled);
   }
 
   function closeAllDropdowns() {
@@ -424,7 +440,7 @@
   }
 
   function tryStartBgmPlayback(fadeMs = 1500) {
-    if (!state.bgmEnabled || !bgmLoadedUrl) return;
+    if (audioBackendDisabled || !state.bgmEnabled || !bgmLoadedUrl) return;
     const targetVol = getTargetBgmVolume();
     if (targetVol <= 0.001) {
       cancelBgmFade();
@@ -525,6 +541,7 @@
   }
 
   function ensureAudioCtx() {
+    if (audioBackendDisabled) return null;
     if (!audioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (AC) {
@@ -566,7 +583,7 @@
   }
 
   function playSfx(kind, onDone = null) {
-    if (!state.sfxEnabled || state.sfxVolume <= 0.01) {
+    if (audioBackendDisabled || !state.sfxEnabled || state.sfxVolume <= 0.01) {
       if (onDone) onDone();
       return;
     }
@@ -937,7 +954,7 @@
     document.getElementById("chk-sfx-on").checked = !!state.sfxEnabled;
     document.getElementById("rng-sfx-vol").value = sfxPct;
     document.getElementById("val-sfx-vol").textContent = `${sfxPct}%`;
-    document.getElementById("btn-sfx").classList.toggle("muted", !state.sfxEnabled);
+    document.getElementById("btn-sfx").classList.toggle("muted", audioBackendDisabled || !state.sfxEnabled);
 
     const bgmTrack = state.bgmTrack === "omen" ? "omen" : "hunters_dream";
     const bgmPct = Math.round((state.bgmVolume ?? 0.28) * 100);
@@ -1111,6 +1128,7 @@
   }
 
   async function loadSfx() {
+    if (audioBackendDisabled) return;
     const res = await window.bbInvoke("getUiSfx", {});
     const clips = res.clips || {};
     const ctx = ensureAudioCtx();
@@ -1194,7 +1212,7 @@
   }
 
   async function loadAndSyncBgm(forceReload = false) {
-    if (!state.bgmEnabled) {
+    if (audioBackendDisabled || !state.bgmEnabled) {
       stopBgmPlayback(240);
       return;
     }

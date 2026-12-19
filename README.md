@@ -65,7 +65,7 @@ BloodBorne/
 
 > **Hardware Requirements:** Because this port executes Bloodborne's original PS4 (`AMD Jaguar x86_64`) code natively on your CPU, it requires a **Vulkan 1.3 GPU (`2 GB+ VRAM`)** and an **x86-64-v3 CPU** supporting `AVX`, `BMI1`, `MOVBE`, `LZCNT`, and `POPCNT` (**Intel Haswell 4th-gen Core 2013+** or **AMD Ryzen / Steam Deck**; older pre-2013 CPUs such as Ivy Bridge `i7-3770K` or Sandy Bridge are not supported).  
 > **Public Beta & Hardware Testing:** Heavily verified on **NVIDIA GPUs (`GTX 1050 2 GB`, `RTX 3080`, `RTX 4070 Laptop`, `RTX 4090`)** with **AMD Ryzen** and **Intel Hybrid** CPUs on Windows 10/11 and Linux. **AMD Radeon**, **Intel Arc**, and **Steam Deck** testers are very welcome — if you hit a bug, freeze, or uncached shader, please open a GitHub Issue with your `logs/` folder (`logs/recipes/unknown_recipes.bbrc` helps improve pre-baking for everyone, and 1-click updates ship fixes straight to your launcher!).  
-> **Linux Launcher Audio Tip (Arch / CachyOS):** Launcher BGM/SFX uses WebKitGTK + GStreamer — if launcher audio is silent on minimal installs, install `gst-plugins-base gst-plugins-good gst-plugin-pipewire`.
+> **Linux Launcher Audio Tip (Arch / CachyOS):** Launcher BGM/SFX uses WebKitGTK + GStreamer. If GStreamer audio plugins are missing on minimal installs, the launcher automatically runs silently so the UI works normally; install `gst-plugins-base gst-plugins-good gst-plugin-pipewire` if you want launcher music and menu SFX.
 
 ## 🆕 Recent Highlights
 
