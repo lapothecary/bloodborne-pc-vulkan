@@ -120,7 +120,7 @@ int runtime_pad_prompt(const char *name, int prefer_mouse, char *label, int size
                        type==SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
                        type==SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT ||
                        type==SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
-    if (input>=IN_MOVE_UP) { snprintf(label,size,"%s",input<IN_LOOK_UP ? "LS" : "RS"); return 'C'; }
+    if (input>=IN_MOVE_UP && input<=IN_WALK) { snprintf(label,size,"%s",input<IN_LOOK_UP ? "LS" : "RS"); return 'C'; }
     if (b.pad_count==0) return 0;
     const int button=b.pad[0];
     switch (button) {

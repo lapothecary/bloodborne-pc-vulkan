@@ -876,4 +876,35 @@ std::string Upscaler::Describe() const {
            "x" + std::to_string(impl->out_h);
 }
 
+bool AssetsAvailable(const std::string& dir, Features features) {
+    if (dir.empty()) {
+        return false;
+    }
+    const auto has_variant = [&](const Rules& r) {
+        static constexpr const char* kSets[] = {"t1080_m0", "t1440_m0", "t2160_m0"};
+        for (const char* set : kSets) {
+            const std::string base = dir + "/" + r.folder + set + "/";
+            if (std::ifstream(base + "initializer.bin") && std::ifstream(base + "spd.spv")) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const char* env = std::getenv("BB_FSR411_VARIANT");
+    const std::string wanted = env ? env : "";
+    if (wanted == "fp8emu") {
+        return features.fp16_matrices && has_variant(kFp8Emulated);
+    }
+    if (wanted == "fp8") {
+        return features.fp8_matrices && has_variant(kFp8);
+    }
+    if (wanted == "int8") {
+        return has_variant(kInt8);
+    }
+    if (features.fp8_matrices && has_variant(kFp8)) {
+        return true;
+    }
+    return has_variant(kInt8);
+}
+
 } // namespace Fsr411

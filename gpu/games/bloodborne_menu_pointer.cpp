@@ -2047,7 +2047,7 @@ bool MoveListCursor(void* list_component, int target_index) {
 
 int StepCustomOptionSlider(void* slider_key, const void* root_mc, const void* bar_mc,
                            const void* left_mc, const void* right_mc, int cur_val, int min_val,
-                           int max_val, bool is_focused) {
+                           int max_val, bool is_focused, int step) {
     if (!slider_key || !At(0) || max_val <= min_val) {
         return -1;
     }
@@ -2095,11 +2095,12 @@ int StepCustomOptionSlider(void* slider_key, const void* root_mc, const void* ba
         last_item_hover_ms.store(now, std::memory_order_relaxed);
     }
 
+    const int step_size = std::max(1, step);
     auto value_from_x = [&](float px, float x1, float x2) {
         const float span = std::max(x2 - x1, 1.0f);
         const float t = std::clamp((px - x1) / span, 0.0f, 1.0f);
-        return std::clamp(min_val + static_cast<int>(std::lround(t * float(max_val - min_val))),
-                          min_val, max_val);
+        const int steps = static_cast<int>(std::lround(t * float(max_val - min_val) / float(step_size)));
+        return std::clamp(min_val + steps * step_size, min_val, max_val);
     };
 
     // Active sticky drag: track mouse X 1:1 even if the cursor drifts vertically or past 0%/100%.
@@ -2119,8 +2120,8 @@ int StepCustomOptionSlider(void* slider_key, const void* root_mc, const void* ba
         left_held.load(std::memory_order_relaxed)) {
         if (now >= slider_arrow_next_ms.load(std::memory_order_relaxed)) {
             slider_arrow_next_ms.store(now + 50, std::memory_order_relaxed);
-            return std::clamp(cur_val + slider_arrow_dir.load(std::memory_order_relaxed), min_val,
-                              max_val);
+            return std::clamp(cur_val + slider_arrow_dir.load(std::memory_order_relaxed) * step_size,
+                              min_val, max_val);
         }
         return -1;
     }
@@ -2145,7 +2146,7 @@ int StepCustomOptionSlider(void* slider_key, const void* root_mc, const void* ba
         slider_arrow_comp.store(key, std::memory_order_relaxed);
         slider_arrow_dir.store(dir, std::memory_order_relaxed);
         slider_arrow_next_ms.store(now + 320, std::memory_order_relaxed);
-        return std::clamp(cur_val + dir, min_val, max_val);
+        return std::clamp(cur_val + dir * step_size, min_val, max_val);
     }
 
     if (x >= g.grab_x1 - 4.0f && x <= g.grab_x2 + 4.0f) {

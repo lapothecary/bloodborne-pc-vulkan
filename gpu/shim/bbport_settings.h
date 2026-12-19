@@ -118,6 +118,7 @@ enum KeyAction : int {
     KeyDodge,
     KeySprint,
     KeyWalk,
+    KeyDedicatedJump,
     KeyHealTriangle,
     KeyItemSquare,
     KeyInteractCross,
@@ -128,6 +129,18 @@ enum KeyAction : int {
     KeySwitchLeft,
     KeyGestures,
     KeyPersonalEffects,
+    KeyQuick1,
+    KeyQuick2,
+    KeyQuick3,
+    KeyQuick4,
+    KeyQuick5,
+    KeyQuick6,
+    KeyPersonal1,
+    KeyPersonal2,
+    KeyPersonal3,
+    KeyPersonal4,
+    KeyPersonal5,
+    KeyPersonal6,
     KeyJumpL3,
     KeyOptionsMenu,
     KeyMoveUp,
@@ -206,6 +219,7 @@ enum PadAction : int {
     PadGesturesTouchpad,
     PadPersonalEffects,
     PadJumpSortL3,
+    PadDedicatedJump,
     PadOptionsMenu,
     PadActionCount
 };
@@ -383,6 +397,8 @@ struct Values {
     std::atomic<int> camera_distance{CameraDistanceDefault};
     /// Keep original 12-second minimum reading timer for item tips on loading screens (false = instant close).
     std::atomic<bool> loading_tips_timer{false};
+    /// Quick Item hotkeys (key.quick_1..6): false = Select Only (default), true = Select & Use immediately.
+    std::atomic<bool> item_hotkey_use{false};
     /// Optional built-in Rest at Lamps ("Bonfire Mode"): lit lamps refresh area, refill from storage,
     /// and open a native Bloodborne travel/workshop menu (false = vanilla PS4 behavior, default Off).
     std::atomic<bool> lamp_bonfire_mode{false};
@@ -585,6 +601,34 @@ inline void SetSsrMode(int mode) noexcept {
     if (clamped > 0) {
         s.ssr_quality.store(clamped >= 2, std::memory_order_relaxed);
     }
+}
+inline constexpr int BloomPercentMin = 0;
+inline constexpr int BloomPercentMax = 250;
+inline constexpr int BloomPercentDefault = 100;
+inline constexpr int BloomPercentStep = 10;
+/// Effective Bloom intensity percentage: 0 = Off, 100 = PS4 default, up to 250.
+inline int EffectiveBloomPercent() noexcept {
+    const auto& s = Get();
+    if (!s.effects[7].load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    const float f = s.native_bloom_intensity.load(std::memory_order_relaxed);
+    if (!(f > 1e-4f)) {
+        return 0;
+    }
+    const int pct = static_cast<int>(f * 100.0f + 0.5f);
+    return (pct < BloomPercentMin) ? BloomPercentMin
+                                   : (pct > BloomPercentMax ? BloomPercentMax : pct);
+}
+/// Sets Bloom intensity percentage (0..250), keeping `effects[7]` and `native_bloom_intensity`
+/// synchronized for both NativePostFX and fallback Yebis2.
+inline void SetBloomPercent(int pct) noexcept {
+    auto& s = Get();
+    const int clamped = (pct <= BloomPercentMin) ? BloomPercentMin
+                                                 : (pct >= BloomPercentMax ? BloomPercentMax : pct);
+    s.effects[7].store(clamped > 0, std::memory_order_relaxed);
+    s.native_bloom_intensity.store(static_cast<float>(clamped) * 0.01f, std::memory_order_relaxed);
+    s.native_postfx_tuning_chosen.store(true, std::memory_order_relaxed);
 }
 /// Whether Bloodborne's guest AA (Yebis2 AA / Pass 0x34/9 sub_e58c50) should execute.
 /// Disabled whenever a temporal upscaler (DLSS/DLAA/FSR/TAA) is active or when NativePostFX

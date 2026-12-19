@@ -162,6 +162,7 @@ struct XpbdLocalRangeSet {
     std::int32_t buffer_idx = 0;
     std::uint32_t shape_mode = 0;
     bool use_normal_range = false;
+    bool is_feedback_buf = false;
     float stiffness = 1.0f;
     std::vector<XpbdLocalRangeEntry> entries;
 
@@ -390,7 +391,7 @@ void EnsureParticlesAllocatedLocked(XpbdInstanceState& st, const u8* sim_data, s
 
 /// Compiles all Havok Cloth scalar & `Mx` 16-wide SoA constraint sets (`sim_data + 0xb8`) into
 /// unified FP64 XPBD constraints once per cloth instance. Verified byte-for-byte against eboot.bin.
-void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim) {
+void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim, const u8* ctx) {
     if (st.topology_compiled) {
         return;
     }
@@ -400,6 +401,74 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim) {
     st.tether_constraints.clear();
     st.local_ranges.clear();
     st.fallback_csets.clear();
+
+    // Detect feedback `hclLocalRangeConstraintSet` reference buffers (Cleric Beast `c5000` and
+    // Laurence `c4500` fur layers, where `LocalRange` reads the GPU render-output vertex buffer
+    // copied by `hclInputConvertOperator` (`op_type == 14`) instead of a skinned skeleton buffer
+    // written by `SimpleMeshBoneDeform` (`8`), `BoneSpaceSkin` (`18..21`), or `ObjectSpaceSkin`
+    // (`22..25`)). On spawn/wake, that GPU vertex buffer still holds the unskinned standing FLVER
+    // bind pose (`Y = 5..7.4 m`), so snapping to it or re-enforcing it after `StretchLink` locks
+    // hair strands straight up toward the ceiling.
+    std::uint64_t inconv_buf_mask = 0ULL;
+    std::uint64_t skinned_buf_mask = 0ULL;
+    if (ctx != nullptr) {
+        const u8* cloth_data = *reinterpret_cast<const u8* const*>(ctx + 0x10);
+        if (cloth_data != nullptr) {
+            u8* const* all_ops = *reinterpret_cast<u8* const* const*>(cloth_data + 0x48);
+            const std::int32_t n_all_ops =
+                *reinterpret_cast<const std::int32_t*>(cloth_data + 0x50);
+            auto classify_op = [&](const u8* op_k) {
+                if (!op_k) {
+                    return;
+                }
+                const std::uint32_t op_type =
+                    *reinterpret_cast<const std::uint32_t*>(op_k + 0x18);
+                auto mark = [](std::uint64_t& mask, std::int32_t idx) {
+                    if (idx >= 0 && idx < 64) {
+                        mask |= (1ULL << static_cast<unsigned>(idx));
+                    }
+                };
+                if (op_type == 14u) { // hclInputConvertOperator
+                    mark(inconv_buf_mask, *reinterpret_cast<const std::int32_t*>(op_k + 0x1c));
+                    mark(inconv_buf_mask, *reinterpret_cast<const std::int32_t*>(op_k + 0x20));
+                } else if (op_type == 8u) { // hclSimpleMeshBoneDeformOperator
+                    mark(skinned_buf_mask, *reinterpret_cast<const std::int32_t*>(op_k + 0x68));
+                } else if (op_type >= 18u && op_type <= 21u) { // BoneSpaceSkin*
+                    mark(skinned_buf_mask, *reinterpret_cast<const std::int32_t*>(op_k + 0x30));
+                } else if (op_type >= 22u && op_type <= 25u) { // ObjectSpaceSkin*
+                    mark(skinned_buf_mask, *reinterpret_cast<const std::int32_t*>(op_k + 0x40));
+                }
+            };
+            const std::int32_t state_idx = *reinterpret_cast<const std::int32_t*>(ctx + 0x18);
+            const u8* const* states =
+                *reinterpret_cast<const u8* const* const*>(cloth_data + 0x58);
+            const std::int32_t n_states =
+                *reinterpret_cast<const std::int32_t*>(cloth_data + 0x60);
+            bool used_state_ops = false;
+            if (all_ops != nullptr && n_all_ops > 0 && states != nullptr && state_idx >= 0 &&
+                state_idx < n_states && states[state_idx] != nullptr) {
+                const u8* state = states[state_idx];
+                const std::int32_t n_state_ops =
+                    *reinterpret_cast<const std::int32_t*>(state + 0x20);
+                const std::int32_t* op_idxs =
+                    *reinterpret_cast<const std::int32_t* const*>(state + 0x18);
+                if (op_idxs != nullptr && n_state_ops > 0) {
+                    used_state_ops = true;
+                    for (std::int32_t k = 0; k < n_state_ops; ++k) {
+                        const std::int32_t oi = op_idxs[k];
+                        if (oi >= 0 && oi < n_all_ops) {
+                            classify_op(all_ops[oi]);
+                        }
+                    }
+                }
+            }
+            if (!used_state_ops && all_ops != nullptr && n_all_ops > 0) {
+                for (std::int32_t k = 0; k < n_all_ops; ++k) {
+                    classify_op(all_ops[k]);
+                }
+            }
+        }
+    }
 
     const u8* sim_data = st.sim_data;
     const std::int32_t n_part = st.n_part;
@@ -1023,6 +1092,11 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim) {
             lr.stiffness = *reinterpret_cast<const float*>(cset + 0x34);
             lr.shape_mode = *reinterpret_cast<const std::uint32_t*>(cset + 0x38);
             lr.use_normal_range = (cset[0x3c] != 0u);
+            if (lr.buffer_idx >= 0 && lr.buffer_idx < 64) {
+                const std::uint64_t bit = (1ULL << static_cast<unsigned>(lr.buffer_idx));
+                lr.is_feedback_buf =
+                    ((inconv_buf_mask & bit) != 0ULL) && ((skinned_buf_mask & bit) == 0ULL);
+            }
             const std::int32_t cnt = *reinterpret_cast<const std::int32_t*>(cset + 0x28);
             const u8* entries = *reinterpret_cast<const u8* const*>(cset + 0x20);
             if (entries != nullptr && cnt > 0) {
@@ -1068,7 +1142,7 @@ void CompileXpbdTopologyLocked(XpbdInstanceState& st, const u8* op, u8* sim) {
             }
         }
         for (const XpbdLocalRangeSet& lr : st.local_ranges) {
-            if (lr.stiffness >= 0.99f) {
+            if (!lr.is_feedback_buf && lr.stiffness >= 0.99f) {
                 for (const XpbdLocalRangeEntry& e : lr.entries) {
                     if (e.max_dist < 0.005f && e.p_idx < n_part) {
                         hard_pinned[std::size_t(e.p_idx)] = 1u;
@@ -1486,16 +1560,28 @@ void SolveXpbdLocalRangesFp64(XpbdInstanceState& st, double frac_cur, int xpbd_s
         if (!lr.cur_valid) {
             continue;
         }
+        if (lr.is_feedback_buf) {
+            // Feedback `LocalRange` (Cleric Beast / Laurence GPU render-output vertex buffer):
+            // 1. Never run in `4g` after `StretchLink` (`!include_outer_envelope`), otherwise
+            //    `stiffness == 1.0` overrides `StretchLink` and creates an eternal ceiling lock.
+            // 2. Skip the first 2 steady frames after spawn/wake (`steady_frames < 2`) until
+            //    `hclOutputConvertOperator` has overwritten the stale unskinned FLVER bind pose.
+            if (!include_outer_envelope || st.steady_frames < 2u) {
+                continue;
+            }
+        }
         const bool has_normals = lr.has_normals_cur;
         const double s_clamped = std::clamp(double(lr.stiffness), 0.0, 1.0);
-        const bool is_hard_cage = (s_clamped >= 0.999);
+        const bool is_hard_cage = (s_clamped >= 0.999) && !lr.is_feedback_buf;
         const bool enforce_outer = include_outer_envelope || is_hard_cage;
         if (!enforce_outer && !has_normals) {
             continue;
         }
 
         const double outer_gain =
-            is_hard_cage ? 1.0 : (-std::expm1(step_ratio * std::log1p(-s_clamped)));
+            lr.is_feedback_buf
+                ? std::clamp(step_ratio * s_clamped, 0.05, 1.0)
+                : (is_hard_cage ? 1.0 : (-std::expm1(step_ratio * std::log1p(-s_clamped))));
 
         const std::size_t n_e = lr.entries.size();
         for (std::size_t i = 0; i < n_e; ++i) {
@@ -2098,7 +2184,7 @@ void SyncXpbdAnchorAndStateLocked(XpbdInstanceState& st, u8* ctx, float* cur_pos
     // On live A/B `mode_resumed` (`!hard_reset`), keep the live pose with a `<= 0.45 m` sanity snap.
     if (did_reinit) {
         for (const XpbdLocalRangeSet& lr : st.local_ranges) {
-            if (!lr.cur_valid) {
+            if (!lr.cur_valid || lr.is_feedback_buf) {
                 continue;
             }
             const bool has_normals = lr.has_normals_cur;
@@ -2435,10 +2521,35 @@ void ResolveXpbdCollisionsSubstep(XpbdInstanceState& st, u8* op, u8* ctx, u8* si
     if (has_landscape) {
         ResolveFn<PinchReleaseFn>(0x076dcc0ULL)(op, sim, pinch_planes_buf);
     }
-    for (const XpbdFallbackCset& fb : st.fallback_csets) {
-        void* const* vtbl = *reinterpret_cast<void* const* const*>(fb.cset);
-        reinterpret_cast<ConstraintApplyFn>(vtbl[0x50 / 8])(fb.cset, sim, ctx, fb.cset_idx, 0,
-                                                            1.0f);
+    if (!st.fallback_csets.empty()) {
+        const std::uintptr_t vma_volume_apply = ResolveVma(0x076c7e0ULL);
+        const float vol_factor =
+            static_cast<float>(std::clamp(sdt_d / std::max(1e-4, st.ps4_sdt), 1.0 / 300.0, 1.5));
+        for (const XpbdFallbackCset& fb : st.fallback_csets) {
+            void* const* vtbl = *reinterpret_cast<void* const* const*>(fb.cset);
+            const float factor =
+                (reinterpret_cast<std::uintptr_t>(vtbl[0x50 / 8]) == vma_volume_apply)
+                    ? vol_factor
+                    : 1.0f;
+            reinterpret_cast<ConstraintApplyFn>(vtbl[0x50 / 8])(fb.cset, sim, ctx, fb.cset_idx, 0,
+                                                                factor);
+        }
+        // Refresh `pre_col_loc` after fallback constraints (`hclVolumeConstraint`) so smooth
+        // volume matching is never misclassified as a zero-velocity collider wall impact.
+        for (std::int32_t i = 0; i < n_part; ++i) {
+            if (st.pin_mask[std::size_t(i)] != 0u) {
+                continue;
+            }
+            const double fx = static_cast<double>(cur_pos_f[i * 4 + 0]);
+            const double fy = static_cast<double>(cur_pos_f[i * 4 + 1]);
+            const double fz = static_cast<double>(cur_pos_f[i * 4 + 2]);
+            if (std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fz)) {
+                const std::size_t i3 = std::size_t(i) * 3u;
+                st.pre_col_loc[i3 + 0u] = fx;
+                st.pre_col_loc[i3 + 1u] = fy;
+                st.pre_col_loc[i3 + 2u] = fz;
+            }
+        }
     }
     if (total_col_count > 0) {
         ResolveFn<CollideParticlesFn>(0x0774260ULL)(op, ctx, sim, substep_dt);
@@ -3402,7 +3513,7 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
     XpbdInstanceState* st = GetOrCreateXpbdState(sim);
     std::lock_guard<std::mutex> lk(st->instance_mtx);
     EnsureParticlesAllocatedLocked(*st, sim_data, n_part, cur_pos_f);
-    CompileXpbdTopologyLocked(*st, op, sim);
+    CompileXpbdTopologyLocked(*st, op, sim, ctx);
 
     const std::int64_t now_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(sim_t0.time_since_epoch()).count();

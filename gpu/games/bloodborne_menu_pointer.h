@@ -31,6 +31,6 @@ bool MoveListCursor(void* list_component, int target_index);
 /// Returns the new target integer value in [min_val..max_val] if mouse interaction changed it, or -1.
 int StepCustomOptionSlider(void* slider_key, const void* root_mc, const void* bar_mc,
                            const void* left_mc, const void* right_mc, int cur_val, int min_val,
-                           int max_val, bool is_focused);
+                           int max_val, bool is_focused, int step = 1);
 
 } // namespace BbMenuPointer

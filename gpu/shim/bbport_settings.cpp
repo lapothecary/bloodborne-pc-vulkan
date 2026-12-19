@@ -57,14 +57,18 @@ constexpr KeyActionDef kKeyDefs[KeyActionCount] = {
      "Quickstep / Roll (with WASD) or Backstep (standing still)",
      "Отскок / Перекат (с WASD) или шаг назад (стоя на месте)",
      "Space"},
-    {"key.sprint", "Sprint & Jump (Hold)", "Бег и прыжок (удерж.)",
-     "Hold to Sprint; press Dodge while sprinting to Jump",
-     "Удерживайте для бега; нажмите Уклонение на бегу для прыжка",
+    {"key.sprint", "Sprint (Hold)", "Бег (удерж.)",
+     "Hold to Sprint; press Dodge while sprinting to Jump (when Jump is unbound)",
+     "Удерживайте для бега; нажмите Уклонение на бегу для прыжка (если Прыжок не назначен)",
      "Left Shift"},
     {"key.walk", "Slow Walk (Stealth)", "Медленный шаг (стелс)",
      "Hold to walk slowly (40% stick) for silent stealth backstabs",
      "Удерживайте для тихого медленного шага (40% стика) со спины",
      "Left Alt"},
+    {"key.jump", "Jump", "Прыжок",
+     "Optional separate Jump key (when bound, Sprint+Dodge cleanly rolls instead of jumping)",
+     "Отдельная клавиша прыжка (если назначена, Спринт+Уклонение делает чистый перекат)",
+     ""},
     {"key.triangle", "Heal / Blood Vial", "Лечение (Пузырёк)",
      "Use Blood Vial to restore HP (Triangle)",
      "Использовать Пузырёк крови для лечения (Треугольник)",
@@ -105,9 +109,57 @@ constexpr KeyActionDef kKeyDefs[KeyActionCount] = {
      "Open Personal Effects quick belt (Right side of Touchpad)",
      "Быстрое меню личных вещей (Правая сторона тачпада)",
      "Backspace"},
-    {"key.l3", "Jump / Sort (L3)", "Прыжок / Сортировка (L3)",
-     "Left Stick Click (L3): sort inventory in menus, or L3 jump",
-     "Нажатие левого стика (L3): сортировка инвентаря или прыжок",
+    {"key.quick_1", "Quick Item Slot 1", "Быстрый предмет 1",
+     "Direct hotkey for Quick Item slot 1 (e.g. 1). See Controls -> Quick Item Hotkeys for Select vs Use",
+     "Прямая клавиша для 1-го слота быстрых предметов (напр. 1). Режим выбора/применения — в Управлении",
+     ""},
+    {"key.quick_2", "Quick Item Slot 2", "Быстрый предмет 2",
+     "Direct hotkey for Quick Item slot 2 (e.g. 2). See Controls -> Quick Item Hotkeys for Select vs Use",
+     "Прямая клавиша для 2-го слота быстрых предметов (напр. 2). Режим выбора/применения — в Управлении",
+     ""},
+    {"key.quick_3", "Quick Item Slot 3", "Быстрый предмет 3",
+     "Direct hotkey for Quick Item slot 3 (e.g. 3). See Controls -> Quick Item Hotkeys for Select vs Use",
+     "Прямая клавиша для 3-го слота быстрых предметов (напр. 3). Режим выбора/применения — в Управлении",
+     ""},
+    {"key.quick_4", "Quick Item Slot 4", "Быстрый предмет 4",
+     "Direct hotkey for Quick Item slot 4 (e.g. 4). See Controls -> Quick Item Hotkeys for Select vs Use",
+     "Прямая клавиша для 4-го слота быстрых предметов (напр. 4). Режим выбора/применения — в Управлении",
+     ""},
+    {"key.quick_5", "Quick Item Slot 5", "Быстрый предмет 5",
+     "Direct hotkey for Quick Item slot 5 (e.g. 5). See Controls -> Quick Item Hotkeys for Select vs Use",
+     "Прямая клавиша для 5-го слота быстрых предметов (напр. 5). Режим выбора/применения — в Управлении",
+     ""},
+    {"key.quick_6", "Quick Item Slot 6", "Быстрый предмет 6",
+     "Direct hotkey for Quick Item slot 6 (e.g. 6). See Controls -> Quick Item Hotkeys for Select vs Use",
+     "Прямая клавиша для 6-го слота быстрых предметов (напр. 6). Режим выбора/применения — в Управлении",
+     ""},
+    {"key.personal_1", "Personal Effect 1", "Личная вещь 1",
+     "Use Personal Effects slot 1 (Right Touchpad / Backspace belt) directly without opening the menu",
+     "Применить слот 1 панели Личных вещей (Правый тачпад / Backspace) сразу, без открытия меню",
+     ""},
+    {"key.personal_2", "Personal Effect 2", "Личная вещь 2",
+     "Use Personal Effects slot 2 (Right Touchpad / Backspace belt) directly without opening the menu",
+     "Применить слот 2 панели Личных вещей (Правый тачпад / Backspace) сразу, без открытия меню",
+     ""},
+    {"key.personal_3", "Personal Effect 3", "Личная вещь 3",
+     "Use Personal Effects slot 3 (Right Touchpad / Backspace belt) directly without opening the menu",
+     "Применить слот 3 панели Личных вещей (Правый тачпад / Backspace) сразу, без открытия меню",
+     ""},
+    {"key.personal_4", "Personal Effect 4", "Личная вещь 4",
+     "Use Personal Effects slot 4 (Right Touchpad / Backspace belt) directly without opening the menu",
+     "Применить слот 4 панели Личных вещей (Правый тачпад / Backspace) сразу, без открытия меню",
+     ""},
+    {"key.personal_5", "Personal Effect 5", "Личная вещь 5",
+     "Use Personal Effects slot 5 (Right Touchpad / Backspace belt) directly without opening the menu",
+     "Применить слот 5 панели Личных вещей (Правый тачпад / Backspace) сразу, без открытия меню",
+     ""},
+    {"key.personal_6", "Personal Effect 6", "Личная вещь 6",
+     "Use Personal Effects slot 6 (Right Touchpad / Backspace belt) directly without opening the menu",
+     "Применить слот 6 панели Личных вещей (Правый тачпад / Backspace) сразу, без открытия меню",
+     ""},
+    {"key.l3", "Sort / Dialogue (L3)", "Сортировка / Диалог (L3)",
+     "Left Stick Click (L3): sort inventory and extra menu/dialogue actions (jump is Sprint + Dodge/Roll)",
+     "Нажатие левого стика (L3): сортировка инвентаря и доп. действия в меню (прыжок — Спринт + Уворот)",
      "Left Ctrl"},
     {"key.options", "System Menu (Options)", "Меню системы (Options)",
      "Open main equipment, inventory, and system menu (Options)",
@@ -249,10 +301,14 @@ constexpr PadActionDef kPadDefs[PadActionCount] = {
      "Optional button for Right Touchpad quick belt (PS4/PS5 touchpad works natively)",
      "Доп. кнопка для меню личных вещей (правый тачпад PS4/PS5 работает нативно)",
      ""},
-    {"pad.l3", "Jump / Sort (L3)", "Прыжок / Сортировка (L3)",
-     "Left Stick Click (L3 / LS): sort inventory or jump",
-     "Нажатие левого стика (L3 / LS): сортировка или прыжок",
+    {"pad.l3", "Sort / Dialogue (L3)", "Сортировка / Диалог (L3)",
+     "Left Stick Click (L3 / LS): sort inventory and extra menu/dialogue actions (jump is Sprint + Circle)",
+     "Нажатие левого стика (L3 / LS): сортировка инвентаря и доп. действия в меню (прыжок — Спринт + Круг)",
      "leftstick"},
+    {"pad.jump", "Jump", "Прыжок",
+     "Optional separate Jump button (e.g. L3 / Left Stick): jumps during gameplay without triggering on Sort or dialogue",
+     "Отдельная кнопка прыжка (напр. L3): прыгает в игре, не мешая сортировке инвентаря и диалогам",
+     ""},
     {"pad.options", "System Menu (Options)", "Меню системы (Options)",
      "Open main equipment, inventory, and system menu (Options / Menu)",
      "Открыть главное меню экипировки, инвентаря и системы (Options / Menu)",
@@ -436,7 +492,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
                 bi = 1.00f;
                 bt = 1.00f;
             }
-            v.native_bloom_intensity = Clamp(bi, 0.0f, 2.00f);
+            v.native_bloom_intensity = Clamp(bi, 0.0f, 2.50f);
+            if (bi <= 1e-4f) {
+                v.effects[7] = false;
+            }
             v.native_bloom_threshold = Clamp(bt, 0.25f, 4.00f);
             v.native_mb_obj_boost = Clamp(mb, 0.25f, 4.00f);
             v.native_dof_strength = Clamp(df, 0.00f, 3.00f);
@@ -537,6 +596,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "loading_tips_timer") {
         v.loading_tips_timer = i != 0;
+    } else if (key == "item_hotkey_use") {
+        v.item_hotkey_use = i != 0;
     } else if (key == "lamp_bonfire_mode" || key == "rest_at_lamps") {
         v.lamp_bonfire_mode = i != 0;
     } else if (key == "dlss_preset") {
@@ -1431,8 +1492,18 @@ void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
     v.fsr4_supported = fsr4;
     v.fsr411_supported = fsr4 && fsr411;
     const int requested = v.upscaler;
-    if ((requested == UpscalerFsr4 && !v.fsr4_supported) ||
-        (requested == UpscalerFsr411 && !v.fsr411_supported)) {
+    if (requested == UpscalerFsr411 && !v.fsr411_supported) {
+        if (v.fsr4_supported) {
+            v.fsr4_problem = "FSR 4.1.1 assets/GPU unavailable; using bundled FSR 4";
+            std::printf("Upscaler: FSR 4.1.1 assets/GPU unavailable; using bundled FSR 4 before the first frame\n");
+            v.upscaler = UpscalerFsr4;
+        } else {
+            v.fsr4_problem = "GPU does not support the selected FSR 4 shaders; using FSR 3.1";
+            std::printf("Upscaler: %s unsupported on this GPU; falling back to FSR 3.1 before the first frame\n",
+                        UpscalerName(requested));
+            v.upscaler = UpscalerFsr3;
+        }
+    } else if (requested == UpscalerFsr4 && !v.fsr4_supported) {
         v.fsr4_problem = "GPU does not support the selected FSR 4 shaders; using FSR 3.1";
         std::printf("Upscaler: %s unsupported on this GPU; falling back to FSR 3.1 before the first frame\n",
                     UpscalerName(requested));
@@ -1766,6 +1837,7 @@ void Save() {
     put("camera_distance",
         std::to_string(std::clamp(v.camera_distance.load(), Values::CameraDistanceMin, Values::CameraDistanceMax)));
     put("loading_tips_timer", flag(v.loading_tips_timer));
+    put("item_hotkey_use", flag(v.item_hotkey_use));
     put("lamp_bonfire_mode", flag(v.lamp_bonfire_mode));
     put("dlss_preset", std::to_string(v.dlss_preset.load()));
     {

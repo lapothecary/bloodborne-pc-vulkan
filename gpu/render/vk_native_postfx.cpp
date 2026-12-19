@@ -350,7 +350,9 @@ NativePostFx::NativeHdrOutput NativePostFx::ConsumeNativeHdrOutput() {
 void NativePostFx::ReleaseDisabledTargets() {
     const auto& settings = BbSettings::Get();
     const bool native_on = BbSettings::NativePostFxActive();
-    const bool bloom_enabled = native_on && settings.effects[7].load(std::memory_order_relaxed);
+    const bool bloom_enabled =
+        native_on && settings.effects[7].load(std::memory_order_relaxed) &&
+        (settings.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f);
     const bool haze_enabled =
         bloom_enabled && settings.fire_heat_haze.load(std::memory_order_relaxed);
     const bool ssgi_enabled = settings.ssgi_enabled.load(std::memory_order_relaxed);
@@ -2560,11 +2562,13 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool ca_on = (args.flags & BbCp::DirectVk::kNativePostFlagCa) != 0u;
     const bool true_black_on = (args.flags & BbCp::DirectVk::kNativePostFlagTrueBlack) != 0u;
     const bool reset_history = (args.flags & BbCp::DirectVk::kNativePostFlagResetHistory) != 0u;
+    const auto& settings = BbSettings::Get();
     const bool bloom_flag_on =
-        ((args.flags & BbCp::DirectVk::kNativePostFlagBloom) != 0u) && (args.bloom_luminance > 1e-4f);
+        ((args.flags & BbCp::DirectVk::kNativePostFlagBloom) != 0u) &&
+        (args.bloom_luminance > 1e-4f) &&
+        (settings.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f);
 
     // Step 3 & 4: Resolve Depth & Object Velocity (velWrap) when Motion Blur or DoF is enabled.
-    const auto& settings = BbSettings::Get();
     const int mb_cam_lvl = std::clamp(settings.motion_blur_camera.load(std::memory_order_relaxed), 0, 3);
     const int mb_obj_lvl = std::clamp(settings.motion_blur_object.load(std::memory_order_relaxed), 0, 3);
     const bool mb_debug_vis = settings.native_mb_debug_vis.load(std::memory_order_relaxed);
@@ -4258,7 +4262,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     // Dividing by `bloom_pyramid_dc` makes total Bloom energy 100% invariant to resolution and
     // Half-Res vs Quarter-Res mip count, while `native_bloom_intensity = 1.00` = exact PS4 parity.
     const float bloom_int_scale =
-        std::clamp(settings.native_bloom_intensity.load(std::memory_order_relaxed), 0.0f, 2.00f);
+        std::clamp(settings.native_bloom_intensity.load(std::memory_order_relaxed), 0.0f, 2.50f);
     const float shape_bloom_scale =
         (args.glare_shape >= 0 && args.glare_shape < int(kYebisGlareShapeBloomScale.size()))
             ? kYebisGlareShapeBloomScale[static_cast<size_t>(args.glare_shape)]

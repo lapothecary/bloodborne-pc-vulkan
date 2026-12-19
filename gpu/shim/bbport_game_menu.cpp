@@ -366,6 +366,7 @@ enum class ControlsRowKind {
     AutoTarget,
     CameraAdjust,
     LoadingTipsTimer,
+    ItemHotkeyMode,
 };
 struct ControlsRowDesc {
     ControlsRowKind kind = ControlsRowKind::ControlType;
@@ -400,8 +401,8 @@ int ActiveControlsCount() {
         return keybinds_gamepad_layout ? int(BbSettings::PadActionCount)
                                        : int(BbSettings::KeyActionCount);
     }
-    // System -> Controls: 13 settings (scrolls smoothly across the 11-row viewport).
-    return 13;
+    // System -> Controls: 14 settings (scrolls smoothly across the 11-row viewport).
+    return 14;
 }
 int ActiveMaxControlsScroll() {
     return std::max(0, ActiveControlsCount() - ControlsSlotCount);
@@ -426,7 +427,8 @@ ControlsRowDesc ResolveControlsItem(int item_idx) {
     case 9: return {ControlsRowKind::CameraY, -1};
     case 10: return {ControlsRowKind::AutoTarget, -1};
     case 11: return {ControlsRowKind::CameraAdjust, -1};
-    default: return {ControlsRowKind::LoadingTipsTimer, -1};
+    case 12: return {ControlsRowKind::LoadingTipsTimer, -1};
+    default: return {ControlsRowKind::ItemHotkeyMode, -1};
     }
 }
 bool IsControlsBindable(ControlsRowKind k) {
@@ -442,12 +444,12 @@ bool IsControlsSelectChoice(ControlsRowKind k) {
            k == ControlsRowKind::CameraFollow ||
            k == ControlsRowKind::CameraX || k == ControlsRowKind::CameraY ||
            k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
-           k == ControlsRowKind::LoadingTipsTimer;
+           k == ControlsRowKind::LoadingTipsTimer || k == ControlsRowKind::ItemHotkeyMode;
 }
 bool IsControlsInlineToggle(ControlsRowKind k) {
     return k == ControlsRowKind::CameraX || k == ControlsRowKind::CameraY ||
            k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
-           k == ControlsRowKind::LoadingTipsTimer;
+           k == ControlsRowKind::LoadingTipsTimer || k == ControlsRowKind::ItemHotkeyMode;
 }
 constexpr int DisplaySlotCount = 11; ///< 11 visible rows shared by Display (13, scrollable) and Graphics (11, 0 scroll)
 enum DisplayItem : int {
@@ -1739,6 +1741,14 @@ void RefreshSlotTexts(int slot) {
                    "Оставить оригинальный 12-сек таймер для чтения описаний на экране загрузки (Выкл = мгновенно)");
         const bool on = BbSettings::Get().loading_tips_timer.load(std::memory_order_relaxed);
         SetDynamic(val_id, on ? "On" : "Off", on ? "Вкл" : "Выкл");
+    } else if (desc.kind == ControlsRowKind::ItemHotkeyMode) {
+        SetDynamic(name_id, "Quick Item Hotkeys", "Клавиши быстрых предметов");
+        SetDynamic(help_id,
+                   "Action when pressing Quick Item Slot 1-6 hotkeys: Select Only (default) or Select & Use immediately",
+                   "Действие при нажатии клавиши слота 1-6: Только выбор (по умолч.) или Выбрать и сразу применить");
+        const bool use = BbSettings::Get().item_hotkey_use.load(std::memory_order_relaxed);
+        SetDynamic(val_id, use ? "Select & Use" : "Select Only",
+                   use ? "Выбрать и прим." : "Только выбор");
     }
 }
 
@@ -1797,7 +1807,7 @@ void SetMovieClipWideText(u8* text_mc, const char16_t* str) {
 void SyncPageSlotSliderWidget(u8* page, u8* row, int slot, int slider_val, bool is_focused,
                               const char16_t* combo_text = nullptr,
                               int* out_mouse_target = nullptr,
-                              int slider_min = 0, int slider_max = 10) {
+                              int slider_min = 0, int slider_max = 10, int slider_step = 1) {
     if (!row || !page) return;
     using GetSubFn = void (PS4_SYSV_ABI*)(void*, const void*, const char*, ...);
     auto get_sub = Game<GetSubFn>(GetSubMovieClip);
@@ -1840,7 +1850,8 @@ void SyncPageSlotSliderWidget(u8* page, u8* row, int slot, int slider_val, bool 
         BbMenuEngine::GotoAndStopFrame(bar_mc, u64(1 + pct));
         if (out_mouse_target) {
             *out_mouse_target = BbMenuPointer::StepCustomOptionSlider(
-                row, slider_mc, bar_mc, left_mc, right_mc, clamped_val, slider_min, slider_max, is_focused);
+                row, slider_mc, bar_mc, left_mc, right_mc, clamped_val, slider_min, slider_max, is_focused,
+                slider_step);
         }
         DestroyMovieClip(bar_mc);
         DestroyMovieClip(right_mc);
@@ -1971,6 +1982,11 @@ void BuildControlsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_
         add_choice("On", "Вкл");
         out_selected_idx =
             BbSettings::Get().loading_tips_timer.load(std::memory_order_relaxed) ? 1 : 0;
+    } else if (desc.kind == ControlsRowKind::ItemHotkeyMode) {
+        add_choice("Select Only", "Только выбор");
+        add_choice("Select & Use", "Выбрать и прим.");
+        out_selected_idx =
+            BbSettings::Get().item_hotkey_use.load(std::memory_order_relaxed) ? 1 : 0;
     }
 }
 
@@ -2457,6 +2473,12 @@ void StepSlotSetting(u8* row, int slot, int delta, bool wrap) {
         const bool next = !s.loading_tips_timer.load(std::memory_order_relaxed);
         s.loading_tips_timer.store(next, std::memory_order_relaxed);
         BbFastLoad::SyncLoadingTipsTimer(next);
+        BbSettings::Save();
+        changed = true;
+    } else if (desc.kind == ControlsRowKind::ItemHotkeyMode) {
+        auto& s = BbSettings::Get();
+        const bool next = !s.item_hotkey_use.load(std::memory_order_relaxed);
+        s.item_hotkey_use.store(next, std::memory_order_relaxed);
         BbSettings::Save();
         changed = true;
     }
@@ -4000,8 +4022,8 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor (Off / Standard / Ultra)",
      "Нативные Vulkan 1.3 Hi-Z отражения в лужах, крови, мокром камне и броне (Выкл / Стандарт / Ультра)", true},
     {"Bloom", "Свечение (Bloom)",
-     "Soft glow halo around lanterns, fire, moonlight, and arcane effects",
-     "Мягкий ореол свечения вокруг фонарей, огня, луны и магии", true},
+     "Bloom glow intensity (0% = Off, default 100%, range 0..250%, step 10%)",
+     "Интенсивность свечения Bloom (0% — выкл, по умолч. 100%, диапазон 0..250%, шаг 10%)", true},
     {"Enhanced GTAO / SSAO", "Улучшенный GTAO / SSAO",
      "Vulkan 1.3 Remaster: Interleaved Gradient Noise (no 64x64 grid) + fine micro-crevice AO",
      "Ремастер Vulkan 1.3: убирает сетку шума 64x64 от PS4 и добавляет микро-затенение складок", true},
@@ -4027,7 +4049,7 @@ constexpr int EffectsItemToEffectIdx(int item_idx) {
     case 4: return 3; // effect_ssao
     case 5: return 5; // effect_dynamic_shadows (4 is effect_game_aa)
     // 6 = SSR Reflections (3-level Off/Standard/Ultra via Native Vulkan 1.3 Compute Hi-Z SSR)
-    case 7: return 7; // effect_bloom
+    // 7 = Bloom Intensity (0..250% slider, step 10%, default 100% via NativePostFX + Yebis2 toggle)
     default: return -1;
     }
 }
@@ -4040,6 +4062,7 @@ bool GetEffectsItemActive(int item_idx) {
     case 2: return s.motion_blur_camera.load() > 0;
     case 3: return s.motion_blur_object.load() > 0;
     case 6: return BbSettings::EffectiveSsrMode() > 0;
+    case 7: return BbSettings::EffectiveBloomPercent() > 0;
     case 8: return s.ssao_quality.load();
     case 9: return s.contact_shadows.load();
     case 10: return s.pcss_shadows.load();
@@ -4065,6 +4088,13 @@ void SyncSsrLegacyFlag() {
     bytes[FirstEffect + 6] = u8(on ? 1 : 0);
 }
 
+void SyncBloomLegacyFlag() {
+    const bool on = BbSettings::EffectiveBloomPercent() > 0;
+    values[FirstEffect + 7] = on ? 1 : 0;
+    applied[FirstEffect + 7] = on ? 1 : 0;
+    bytes[FirstEffect + 7] = u8(on ? 1 : 0);
+}
+
 void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
     auto& s = BbSettings::Get();
     const int e = EffectsItemToEffectIdx(item_idx);
@@ -4086,6 +4116,10 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
         case 6:
             BbSettings::SetSsrMode(active ? 1 : 0); // Standard when Reset to Defaults runs
             SyncSsrLegacyFlag();
+            break;
+        case 7:
+            BbSettings::SetBloomPercent(active ? 100 : 0);
+            SyncBloomLegacyFlag();
             break;
         case 8: s.ssao_quality = active; break;
         case 9: s.contact_shadows = active; break;
@@ -4134,6 +4168,12 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_selected_idx = BbSettings::EffectiveSsrMode();
         return;
     }
+    if (item_idx == 7) {
+        // Rendered via native Scaleform `Widgets/Slider` (0..250%, step 10%).
+        out_choices.push_back(EffectsSlotVal + u32(slot));
+        out_selected_idx = 0;
+        return;
+    }
     SetDynamic(base_id + 0, "Off", "Выкл");
     SetDynamic(base_id + 1, "On", "Вкл");
     out_choices.push_back(base_id + 0);
@@ -4160,11 +4200,30 @@ void RefreshEffectsSlotTexts(int slot) {
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
+    if (item_idx == 7) {
+        const int pct = BbSettings::EffectiveBloomPercent();
+        const std::string en_help = fmt::format(
+            "Bloom glow intensity: {}% (0% = Off, default 100%, range 0..250%, step 10%)", pct);
+        const std::string ru_help = fmt::format(
+            "Интенсивность свечения Bloom: {}% (0% — выкл, станд. 100%, диапазон 0..250%, шаг 10%)", pct);
+        SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
+        const std::string lbl = fmt::format("{}%", pct);
+        SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
+        return;
+    }
     const bool on = GetEffectsItemActive(item_idx);
     SetDynamic(EffectsSlotVal + u32(slot), on ? "On" : "Off", on ? "Вкл" : "Выкл");
 }
 
-void SyncEffectsSlotSliderWidget(u8* row, int slot, bool is_focused) {
+void SyncEffectsSlotSliderWidget(u8* row, int slot, bool is_focused, int* out_mouse_target = nullptr) {
+    const int item_idx = std::clamp(effects_scroll + slot, 0, TotalEffectsItems - 1);
+    if (item_idx == 7) {
+        SyncPageSlotSliderWidget(active_effects_page, row, slot, BbSettings::EffectiveBloomPercent(),
+                                 is_focused, nullptr, out_mouse_target,
+                                 BbSettings::BloomPercentMin, BbSettings::BloomPercentMax,
+                                 BbSettings::BloomPercentStep);
+        return;
+    }
     SyncPageSlotSliderWidget(active_effects_page, row, slot, -1, is_focused,
                              TextOf(EffectsSlotVal + u32(slot)));
 }
@@ -4253,6 +4312,28 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateEffectsSlotRowDisplay(row, slot);
         return;
     }
+    if (item_idx == 7) {
+        const int target_pct =
+            std::clamp(choice_idx, BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
+        if (target_pct != BbSettings::EffectiveBloomPercent()) {
+            BbSettings::SetBloomPercent(target_pct);
+            SyncBloomLegacyFlag();
+            BbGuestHooks::ApplyGameEffects();
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        if (active_effects_page &&
+            ValidateActivePageRows(active_effects_page, EffectsSlotCount, &values[FirstEffectsSlot],
+                                   effects_slot_rows)) {
+            u8* const rows_begin = *reinterpret_cast<u8**>(active_effects_page + 0xe58);
+            u8* const entry = rows_begin + slot * 0x90;
+            *reinterpret_cast<const char16_t**>(entry + 0x40) = TextOf(EffectsSlotHelp + u32(slot));
+            Game<void (PS4_SYSV_ABI*)(void*)>(UpdatePageHelpBar)(active_effects_page);
+        }
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     const bool new_active = (choice_idx != 0);
     if (new_active != GetEffectsItemActive(item_idx)) {
         SetEffectsItemActive(item_idx, new_active);
@@ -4276,6 +4357,19 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
+        return;
+    }
+    if (item_idx == 7) {
+        const int cur = BbSettings::EffectiveBloomPercent();
+        const int raw = std::clamp(cur + delta, BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
+        const int next = std::clamp(
+            ((raw + BbSettings::BloomPercentStep / 2) / BbSettings::BloomPercentStep) *
+                BbSettings::BloomPercentStep,
+            BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
+        if (next != cur) {
+            PlayMenuStepSound();
+            ApplyEffectsSlotChoiceIndex(row, slot, next);
+        }
         return;
     }
     const bool cur = GetEffectsItemActive(item_idx);
@@ -4921,6 +5015,7 @@ void ResetControlsPageToDefaults() {
     BbSettings::Get().camera_follow_mode.store(BbSettings::CameraFollowBalanced,
                                                std::memory_order_relaxed);
     BbSettings::Get().loading_tips_timer.store(false, std::memory_order_relaxed);
+    BbSettings::Get().item_hotkey_use.store(false, std::memory_order_relaxed);
     BbFastLoad::SyncLoadingTipsTimer(false);
     SetMouseSpeedStep(5); // also saves bbport.ini
     if (active_game_settings) {
@@ -5238,6 +5333,27 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
         // Effects 2-choice toggle row: uses <| Off / On |> ComboBox arrows.
         const u8 in = u8(a1);
         const bool is_focused = (slot == GetSelectedEffectsRow());
+        const int item_idx = std::clamp(effects_scroll + slot, 0, TotalEffectsItems - 1);
+        if (item_idx == 7) {
+            // Bloom intensity slider (0..250%, step 10%, default 100%):
+            // supports 1:1 LMB drag + `<`/`>` arrow clicks and Left/Right keys.
+            int mouse_target = -1;
+            SyncEffectsSlotSliderWidget(row, slot, is_focused, &mouse_target);
+            const int cur_val = BbSettings::EffectiveBloomPercent();
+            if (mouse_target >= 0 && mouse_target != cur_val) {
+                StepEffectsSlotSetting(row, slot, mouse_target - cur_val);
+                return 0;
+            }
+            if (is_focused && in != 0) {
+                const int step = HorizontalMenuStep(in);
+                if (step != 0) {
+                    const int delta = (step < 0 ? -BbSettings::BloomPercentStep
+                                                : BbSettings::BloomPercentStep);
+                    StepEffectsSlotSetting(row, slot, delta);
+                }
+            }
+            return 0;
+        }
         SyncEffectsSlotSliderWidget(row, slot, is_focused);
         if (is_focused && in != 0) {
             const int step = HorizontalMenuStep(in);

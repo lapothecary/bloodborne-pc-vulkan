@@ -115,6 +115,7 @@ static void sample_host(PadData *d) {
         filter_captured_mouse_buttons(raw_mouse,0,&mouse_capture_mask,&prev_mouse_active);
         memset(&map_hold,0,sizeof(map_hold));
         memset((void *)key_latch,0,sizeof(key_latch));
+        reset_gameplay_hotkeys();
         apply_mouse_look(d,0,0,d->timestamp,0);
         return;
     } /* menu open: neutral input */
@@ -200,7 +201,7 @@ static void sample_host(PadData *d) {
                          (mouse_buttons!=0));
     for (int i=0;i<IN_COUNT && !keyboard_active;++i) keyboard_active=key_down(k,i);
     prompt_note(g,pad_active,keyboard_active);
-    apply_keyboard(d,k); /* the bound mouse buttons too */
+    apply_keyboard(d,k,g); /* the bound mouse buttons & gameplay hotkeys too */
     video_skip(d,k);
     if (motion_on()) {
         motion_from_desktop(d,k,&mouse_dx,&mouse_dy,captured);
@@ -372,7 +373,7 @@ static void touch_ids(PadData *d) {
     }
     if (!d->touch_count) since=0;
     else if (!since) since=d->timestamp;
-    d->touch_held_time=d->touch_count ? (uint32_t)(d->timestamp-since) : 0;
+    d->touch_held_time=d->touch_count ? (uint32_t)(d->timestamp-since)+16667u : 0;
 }
 static void sample(PadData *d) {
     sample_host(d);

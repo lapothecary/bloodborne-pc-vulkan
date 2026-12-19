@@ -470,6 +470,27 @@ void PS4_SYSV_ABI GameEngine_Scaleform_EnqueueMovieUpdates(void* sf_obj, void* s
     auto* gs_pre = *GuestPtr<std::uint8_t*>(kVmaMenuGameState);
     const bool sync_mode = (gs_pre != nullptr && gs_pre[0xb11] == 0u);
 
+    // Fix FromSoftware Scaleform completion-event race (eboot.bin 0x01f62ec5..0x01f62fa2):
+    // `DLBinaryEvent` at `comp + 0x10` is a latching manual-reset event (`flags & 2`). If a prior
+    // frame left `kVmaSfCompPtr` populated (e.g. an unawaited push), drain and release it BEFORE
+    // acquiring the Scaleform lock (exact `WaitForScaleform` sequence at 0x01bf9ae8..0x01bf9b46)
+    // so new async tasks are never attached to an already-signaled completion event.
+    if (auto* stale_comp = *GuestPtr<std::uint8_t*>(kVmaSfCompPtr)) {
+        auto** ev_vtbl = *reinterpret_cast<void***>(stale_comp + 0x10);
+        using EvWaitFn = void (PS4_SYSV_ABI*)(void*, std::uint32_t);
+        reinterpret_cast<EvWaitFn>(ev_vtbl[0x18 / 8])(stale_comp + 0x10, 0xffffffffu);
+        if (auto* stale_comp2 = *GuestPtr<std::uint8_t*>(kVmaSfCompPtr)) {
+            const std::int32_t prev_ref =
+                reinterpret_cast<std::atomic<std::int32_t>*>(stale_comp2 + 0x08)
+                    ->fetch_sub(1, std::memory_order_acq_rel);
+            if (prev_ref == 1) {
+                auto** comp_vtbl = *reinterpret_cast<void***>(stale_comp2);
+                reinterpret_cast<void (PS4_SYSV_ABI*)(void*)>(comp_vtbl[0])(stale_comp2);
+            }
+            *GuestPtr<std::uint8_t*>(kVmaSfCompPtr) = nullptr;
+        }
+    }
+
     const std::uint64_t t_mtx0 = sample ? NowNs() : 0ULL;
     if (use_rw) {
         if (sync_mode) {
@@ -496,6 +517,14 @@ void PS4_SYSV_ABI GameEngine_Scaleform_EnqueueMovieUpdates(void* sf_obj, void* s
         using PushPoolFn   = void (PS4_SYSV_ABI*)(void*, void*);
         auto fn_push = ResolveFn<PushPoolFn>(0x020320b0ULL);
 
+        // Hold ONE outer batch guard on `batch_comp + 0x30` across the ENTIRE movie list!
+        // Vanilla eboot.bin incremented & decremented `comp + 0x30` INSIDE the per-movie loop, so
+        // when 2+ movies were active (e.g. `fe.gfx` + `nowloading.gfx` during warp) and Movie #1
+        // finished on `EzWorkPool_Type` before Movie #2 was pushed, `pending` hit 0 and latched
+        // `comp + 0x10` signaled prematurely — causing `WaitForScaleform` to return while Movie #2
+        // was still inside `GFx::AS3::RefCountCollector::MarkBlack_GC` (SIGSEGV at 0x24a497e).
+        std::uint8_t* batch_comp = nullptr;
+
         do {
             void* movie = *reinterpret_cast<void**>(cur + 0x10);
             if (!opt) {
@@ -512,14 +541,17 @@ void PS4_SYSV_ABI GameEngine_Scaleform_EnqueueMovieUpdates(void* sf_obj, void* s
                 }
             } else {
                 const std::uint64_t t_p0 = sample ? NowNs() : 0ULL;
-                auto* comp = *GuestPtr<std::uint8_t*>(kVmaSfCompPtr);
-                if (!comp) {
-                    ResolveFn<void (PS4_SYSV_ABI*)(void*)>(0x02032f40ULL)(GuestPtr<void>(kVmaSfCompPtr));
-                    comp = *GuestPtr<std::uint8_t*>(kVmaSfCompPtr);
-                }
-                if (comp) {
-                    reinterpret_cast<std::atomic<std::int32_t>*>(comp + 0x30)
-                        ->fetch_add(1, std::memory_order_relaxed);
+                if (!batch_comp) {
+                    batch_comp = *GuestPtr<std::uint8_t*>(kVmaSfCompPtr);
+                    if (!batch_comp) {
+                        ResolveFn<void (PS4_SYSV_ABI*)(void*)>(0x02032f40ULL)(
+                            GuestPtr<void>(kVmaSfCompPtr));
+                        batch_comp = *GuestPtr<std::uint8_t*>(kVmaSfCompPtr);
+                    }
+                    if (batch_comp) {
+                        reinterpret_cast<std::atomic<std::int32_t>*>(batch_comp + 0x30)
+                            ->fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
 
                 void* pool  = *GuestPtr<void*>(kVmaSfPoolPtr);
@@ -529,17 +561,14 @@ void PS4_SYSV_ABI GameEngine_Scaleform_EnqueueMovieUpdates(void* sf_obj, void* s
                     reinterpret_cast<AllocAlignFn>(av[0x58 / 8])(alloc, 0x30u, 8u));
                 if (task) {
                     *reinterpret_cast<std::uintptr_t*>(task + 0x00) = task_base_vtbl;
-                    auto* c = *GuestPtr<std::uint8_t*>(kVmaSfCompPtr);
+                    auto* c = batch_comp;
                     *reinterpret_cast<void**>(task + 0x08) = c;
                     if (c) {
                         reinterpret_cast<std::atomic<std::int32_t>*>(c + 0x08)
                             ->fetch_add(1, std::memory_order_relaxed);
-                        auto* c2 = *reinterpret_cast<std::uint8_t**>(task + 0x08);
                         *reinterpret_cast<std::uint32_t*>(task + 0x10) = 0u;
-                        if (c2) {
-                            reinterpret_cast<std::atomic<std::int32_t>*>(c2 + 0x30)
-                                ->fetch_add(1, std::memory_order_relaxed);
-                        }
+                        reinterpret_cast<std::atomic<std::int32_t>*>(c + 0x30)
+                            ->fetch_add(1, std::memory_order_relaxed);
                     } else {
                         *reinterpret_cast<std::uint32_t*>(task + 0x10) = 0u;
                     }
@@ -549,19 +578,6 @@ void PS4_SYSV_ABI GameEngine_Scaleform_EnqueueMovieUpdates(void* sf_obj, void* s
                     *reinterpret_cast<void**>(task + 0x18)          = movie;
                 }
                 fn_push(pool, task);
-                if (auto* c_done = *GuestPtr<std::uint8_t*>(kVmaSfCompPtr)) {
-                    const std::int32_t prev_rem =
-                        reinterpret_cast<std::atomic<std::int32_t>*>(c_done + 0x30)
-                            ->fetch_sub(1, std::memory_order_acq_rel);
-                    if (prev_rem <= 1) {
-                        if (opt) {
-                            GameEngine_DLBinaryEvent_Set(c_done + 0x10, 1u);
-                        } else {
-                            ResolveFn<std::int32_t (PS4_SYSV_ABI*)(void*, std::uint8_t)>(0x0207e780ULL)(
-                                c_done + 0x10, 1u);
-                        }
-                    }
-                }
                 if (sample) {
                     g_s3_xray.sf_push_ns.fetch_add(NowNs() - t_p0, std::memory_order_relaxed);
                 }
@@ -569,6 +585,21 @@ void PS4_SYSV_ABI GameEngine_Scaleform_EnqueueMovieUpdates(void* sf_obj, void* s
             ++movie_cnt;
             cur = *reinterpret_cast<std::uint8_t**>(cur + 0x00);
         } while (cur != *reinterpret_cast<std::uint8_t**>(sf + 0xd7a8));
+
+        // Release the single outer batch guard now that every movie task has been pushed.
+        if (batch_comp) {
+            const std::int32_t prev_rem =
+                reinterpret_cast<std::atomic<std::int32_t>*>(batch_comp + 0x30)
+                    ->fetch_sub(1, std::memory_order_acq_rel);
+            if (prev_rem <= 1) {
+                if (opt) {
+                    GameEngine_DLBinaryEvent_Set(batch_comp + 0x10, 1u);
+                } else {
+                    ResolveFn<std::int32_t (PS4_SYSV_ABI*)(void*, std::uint8_t)>(0x0207e780ULL)(
+                        batch_comp + 0x10, 1u);
+                }
+            }
+        }
     }
 
     if (sample) {

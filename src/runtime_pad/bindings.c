@@ -15,12 +15,19 @@ enum {
     IN_CROSS, IN_CIRCLE, IN_SQUARE, IN_TRIANGLE, IN_L1, IN_R1, IN_L2, IN_R2, IN_L3, IN_R3,
     IN_OPTIONS, IN_TOUCHPAD, IN_TOUCHPAD_RIGHT, IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT,
     IN_MOVE_UP, IN_MOVE_DOWN, IN_MOVE_LEFT, IN_MOVE_RIGHT, IN_LOOK_UP, IN_LOOK_DOWN, IN_LOOK_LEFT,
-    IN_LOOK_RIGHT, IN_SPRINT, IN_DODGE, IN_WALK, IN_COUNT
+    IN_LOOK_RIGHT, IN_SPRINT, IN_DODGE, IN_WALK,
+    IN_JUMP,
+    IN_QUICK_1, IN_QUICK_2, IN_QUICK_3, IN_QUICK_4, IN_QUICK_5, IN_QUICK_6,
+    IN_PERSONAL_1, IN_PERSONAL_2, IN_PERSONAL_3, IN_PERSONAL_4, IN_PERSONAL_5, IN_PERSONAL_6,
+    IN_COUNT
 };
 static const char *const input_names[IN_COUNT]={
     "cross","circle","square","triangle","l1","r1","l2","r2","l3","r3","options","touchpad",
     "touchpad_right","up","down","left","right","move_up","move_down","move_left","move_right",
     "look_up","look_down","look_left","look_right","sprint","dodge","walk",
+    "jump",
+    "quick_1","quick_2","quick_3","quick_4","quick_5","quick_6",
+    "personal_1","personal_2","personal_3","personal_4","personal_5","personal_6",
 };
 static const uint32_t input_buttons[IN_COUNT]={
     BTN_CROSS,BTN_CIRCLE,BTN_SQUARE,BTN_TRIANGLE,BTN_L1,BTN_R1,BTN_L2,BTN_R2,BTN_L3,BTN_R3,
@@ -165,7 +172,7 @@ static void load_bindings(void) {
         *eq=0;
         int input=-1;
         for (int i=0;i<IN_COUNT;++i) if (!strcmp(line+4,input_names[i])) input=i;
-        if (input<0 || (pad && input>=IN_MOVE_UP)) { printf("Runtime: controls: unknown input %s\n",line); continue; }
+        if (input<0 || (pad && input>=IN_MOVE_UP && input<=IN_WALK)) { printf("Runtime: controls: unknown input %s\n",line); continue; }
         Binding *b=&bindings[input];
         if (keyboard) b->key_count=0; else b->pad_count=0;
         for (char *name=strtok(eq+1,",\r\n"); name; name=strtok(NULL,",\r\n")) {
@@ -413,18 +420,24 @@ static KeyStick move_stick, look_stick;
  * each pause, BB_JUMP_TAP_MS (70) the press between them. */
 static uint64_t dodge_pulse_until, jump_start_us;
 static uint32_t jump_gap_us, jump_tap_us;
-static int dodge_was_down;
+static int dodge_was_down, roll_out_of_sprint_edge;
 static int keyboard_circle(const bool *k, uint64_t now, int menu) {
     if (!jump_gap_us) {
         jump_gap_us=(uint32_t)(key_tunable("BB_JUMP_GAP_MS",70.0f)*1000.0f);
         jump_tap_us=(uint32_t)(key_tunable("BB_JUMP_TAP_MS",70.0f)*1000.0f);
     }
     const int dodge=key_down(k,IN_DODGE), sprint=key_down(k,IN_SPRINT);
+    roll_out_of_sprint_edge=0;
     if (menu) { dodge_was_down=dodge; dodge_pulse_until=jump_start_us=0; return 0; }
+    const int dedicated_kb_jump=bindings[IN_JUMP].key_count>0;
     const int jumping=jump_start_us && now<jump_start_us+2u*jump_gap_us+jump_tap_us;
     if (dodge && !dodge_was_down && !jumping) {
-        if (sprint) { jump_start_us=now; dodge_pulse_until=0; }
-        else { dodge_pulse_until=now+DODGE_PULSE_US; jump_start_us=0; }
+        if (sprint) {
+            if (dedicated_kb_jump) { roll_out_of_sprint_edge=1; jump_start_us=0; dodge_pulse_until=0; }
+            else { jump_start_us=now; dodge_pulse_until=0; }
+        } else {
+            dodge_pulse_until=now+DODGE_PULSE_US; jump_start_us=0;
+        }
     }
     dodge_was_down=dodge;
     if (jump_start_us && now<jump_start_us+2u*jump_gap_us+jump_tap_us) {
@@ -432,6 +445,33 @@ static int keyboard_circle(const bool *k, uint64_t now, int menu) {
         return t>=jump_gap_us && t<jump_gap_us+jump_tap_us; /* low, the press, low */
     }
     return sprint || now<dodge_pulse_until;
+}
+
+static uint32_t gameplay_hotkey_prev;
+static void reset_gameplay_hotkeys(void) {
+    gameplay_hotkey_prev=0;
+    roll_out_of_sprint_edge=0;
+    const uint32_t flags=(bindings[IN_JUMP].key_count>0 || bindings[IN_JUMP].pad_count>0) ? 1u : 0u;
+    bbgpu_submit_gameplay_hotkeys(0u,flags);
+}
+
+static void apply_gameplay_hotkeys(SDL_Gamepad *g, const bool *k, int menu) {
+    uint32_t cur=0u;
+    const int jump_now=key_down(k,IN_JUMP) || (g && pad_value(g,IN_JUMP)>30);
+    if (jump_now) cur |= (1u << 0);
+    for (int s=0; s<6; ++s) {
+        if (key_down(k,IN_QUICK_1+s) || (g && pad_value(g,IN_QUICK_1+s)>30)) cur |= (1u << (2 + s));
+        if (key_down(k,IN_PERSONAL_1+s) || (g && pad_value(g,IN_PERSONAL_1+s)>30)) cur |= (1u << (8 + s));
+    }
+    uint32_t edges = cur & ~gameplay_hotkey_prev;
+    gameplay_hotkey_prev = cur;
+    if (roll_out_of_sprint_edge) {
+        edges |= (1u << 1);
+        roll_out_of_sprint_edge=0;
+    }
+    if (menu) edges = 0u;
+    const uint32_t flags=(bindings[IN_JUMP].key_count>0 || bindings[IN_JUMP].pad_count>0) ? 1u : 0u;
+    bbgpu_submit_gameplay_hotkeys(edges,flags);
 }
 
 
@@ -447,7 +487,7 @@ static void video_skip(PadData *d, const bool *k) {
     was_down=down;
 }
 
-static void apply_keyboard(PadData *d, const bool *k) {
+static void apply_keyboard(PadData *d, const bool *k, SDL_Gamepad *g) {
     key_watch_start();
     const int menu=bbgpu_pointer_wanted()!=0;
     /* The way back in a game menu is Escape; Options opens the menu at other times. A press that
@@ -484,6 +524,7 @@ static void apply_keyboard(PadData *d, const bool *k) {
     key_stick(&look_stick,d->timestamp,key_down(k,IN_LOOK_LEFT),key_down(k,IN_LOOK_RIGHT),
               key_down(k,IN_LOOK_UP),key_down(k,IN_LOOK_DOWN),&d->right_x,&d->right_y);
     video_skip(d,k);
+    apply_gameplay_hotkeys(g,k,menu);
     memset((void *)key_latch,0,sizeof(key_latch));
 }
 

@@ -3353,6 +3353,26 @@ void DrawSettingsTabBody(bool& keep_open) {
                 "(по текущему кадру до VFX — без засвета от крови/огня и без PS4-патчей)."));
             continue;
         }
+        if (e == 7) {
+            int bloom_pct = BbSettings::EffectiveBloomPercent();
+            const char* fmt = (bloom_pct == 0)
+                                  ? BbSettings::MenuText("Off (0%)", "Выкл (0%)")
+                                  : "%d%%";
+            if (ImGui::SliderInt(BbSettings::MenuText("Bloom intensity", "Интенсивность свечения (Bloom)"),
+                                 &bloom_pct, BbSettings::BloomPercentMin, BbSettings::BloomPercentMax, fmt)) {
+                const int snapped = std::clamp(
+                    ((bloom_pct + BbSettings::BloomPercentStep / 2) / BbSettings::BloomPercentStep) *
+                        BbSettings::BloomPercentStep,
+                    BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
+                BbSettings::SetBloomPercent(snapped);
+                BbGuestHooks::ApplyGameEffects();
+                MarkDirty();
+            }
+            Hint(BbSettings::MenuText(
+                "Adjusts Bloom glow strength (0% = completely off, 100% = default, up to 250%, step 10%).",
+                "Настраивает яркость свечения Bloom (0% — полностью выкл, 100% — стандарт, до 250%, шаг 10%)."));
+            continue;
+        }
         Checkbox(BbSettings::MenuText(effect.label, effect.label_ru), s.effects[e]);
         if (std::string_view(effect.key) == "debug_camera") {
             Hint(BbSettings::MenuText("Hold Cross and press L3 (keyboard: F + Left Ctrl).",
@@ -3751,6 +3771,19 @@ void DrawSettingsTabBody(bool& keep_open) {
         Hint(BbSettings::MenuText(
             "Keep the original 12-second minimum loading screen timer to read item lore tips (Off = instant close when loaded).",
             "Оставить оригинальный 12-секундный таймер для чтения описаний на экране загрузки (Выкл = мгновенный вход после загрузки)."));
+
+        bool hotkey_use = s.item_hotkey_use.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(BbSettings::MenuText("Quick Item hotkeys (1-6): auto-use item",
+                                                 "Клавиши быстрых предметов (1-6): сразу применять"),
+                            &hotkey_use)) {
+            s.item_hotkey_use.store(hotkey_use, std::memory_order_relaxed);
+            BbSettings::Save();
+        }
+        Hint(BbSettings::MenuText(
+            "Unchecked (default): Quick Item Slot 1-6 hotkeys select the slot on the HUD without using it. "
+            "Checked: selects and uses the item immediately. Personal Effects 1-6 hotkeys always use directly.",
+            "Выкл (по умолч.): клавиши быстрых слотов 1-6 только выбирают предмет на HUD. "
+            "Вкл: сразу выбирают и применяют предмет. Личные вещи 1-6 всегда применяются сразу."));
 
         bool lamp_bonfire = s.lamp_bonfire_mode.load(std::memory_order_relaxed);
         if (ImGui::Checkbox(BbSettings::MenuText("Rest at Lamps (Experimental Bonfire Mode)",
@@ -4398,10 +4431,12 @@ void DrawSettingsTabBody(bool& keep_open) {
             if (ImGui::SliderFloat(
                     BbSettings::MenuText("Bloom Intensity",
                                          "Сила Bloom"),
-                    &bloom_int, 0.00f, 2.00f, "%.2fx")) {
-                s.native_bloom_intensity.store(std::clamp(bloom_int, 0.0f, 2.00f),
-                                               std::memory_order_relaxed);
+                    &bloom_int, 0.00f, 2.50f, "%.2fx")) {
+                const float snapped = std::round(std::clamp(bloom_int, 0.0f, 2.50f) * 10.0f) * 0.1f;
+                s.native_bloom_intensity.store(snapped, std::memory_order_relaxed);
+                s.effects[7].store(snapped > 1e-4f, std::memory_order_relaxed);
                 s.native_postfx_tuning_chosen = true;
+                BbGuestHooks::ApplyGameEffects();
                 MarkDirty();
             }
             float bloom_thr = s.native_bloom_threshold.load(std::memory_order_relaxed);

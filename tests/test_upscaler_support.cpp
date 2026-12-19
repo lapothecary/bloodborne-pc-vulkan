@@ -62,7 +62,11 @@ int main() {
                 ConfigureUpscalerSupport(fsr4, fsr411);
                 const bool unsupported = (expected_loaded == UpscalerFsr4 && !fsr4) ||
                     (expected_loaded == UpscalerFsr411 && !(fsr4 && fsr411));
-                assert(s.upscaler == (unsupported ? UpscalerFsr3 : expected_loaded));
+                const int expected_active =
+                    (expected_loaded == UpscalerFsr411 && fsr4 && !fsr411)
+                        ? UpscalerFsr4
+                        : (unsupported ? UpscalerFsr3 : expected_loaded);
+                assert(s.upscaler == expected_active);
                 assert(s.fsr4_supported == fsr4);
                 assert(s.fsr411_supported == (fsr4 && fsr411));
                 assert(bool(s.fsr4_problem.load()) == unsupported);
@@ -70,7 +74,7 @@ int main() {
                 // Startup patch settings still describe the already applied guest patches.
                 assert(s.startup_upscaler == expected_loaded);
                 ConfigureUpscalerSupport(fsr4, fsr411);
-                assert(s.upscaler == (unsupported ? UpscalerFsr3 : expected_loaded));
+                assert(s.upscaler == expected_active);
             }
         }
     }

@@ -17,6 +17,11 @@ int bbgpu_video_skip(void) { return 0; }
 unsigned long long bbgpu_world_us(void) { return now_us(); }
 int runtime_memory_low_info(uintptr_t va, int *prot, uintptr_t *end) { (void)va; (void)prot; (void)end; return 0; }
 void bbgpu_filter_pad(uint32_t *buttons, uint8_t *sticks) { (void)buttons; (void)sticks; }
+static uint32_t last_hotkey_edges, last_hotkey_flags;
+void bbgpu_submit_gameplay_hotkeys(uint32_t edge_mask, uint32_t flags) {
+    last_hotkey_edges |= edge_mask;
+    last_hotkey_flags = flags;
+}
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) { (void)pad_buffer; (void)reads; }
 const BbCoopApi *runtime_coop_api(void) { return NULL; }
 uintptr_t runtime_libc_base;
@@ -93,7 +98,7 @@ int main(void) {
     /* A new touch gets a new id (1..127), as from a DualShock 4: the game ignores id 0. */
     assert(data.touch_count==1 && data.touches[0].x==480 && data.touches[0].y==471 && data.touches[0].id==1);
     inject(path,"touchpad_right");
-    assert(pad_read_state(1,&data)==0 && data.touch_count==1 && data.touches[0].x==1440);
+    assert(pad_read_state(1,&data)==0 && data.touch_count==1 && data.touches[0].x==1440 && data.touch_held_time>0);
     inject(path,"");
     assert(pad_read_state(1,&data)==0 && data.buttons==0 && data.touch_count==0);
 
@@ -426,5 +431,63 @@ int main(void) {
         memset(cal_center,0,sizeof cal_center);
         memset(cal_base,0,sizeof cal_base);
     }
-    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad, WASD SOCD, radial stick");
+    /* Dedicated Jump (#27) + Quick Item & Personal Effect hotkeys (#24). */
+    {
+        char hk_cfg[]="/tmp/bbport-pad-hotkeys-XXXXXX";
+        const int fd=mkstemp(hk_cfg);
+        assert(fd>=0);
+        FILE *f=fdopen(fd,"w");
+        assert(f);
+        fprintf(f,"key.jump=C\npad.jump=leftstick\nkey.quick_1=1\nkey.quick_6=6\n"
+                  "key.personal_1=7\nkey.personal_6==\n");
+        fclose(f);
+        setenv("BB_CONFIG",hk_cfg,1);
+        load_bindings();
+        assert(bindings[IN_JUMP].key_count==1 && bindings[IN_JUMP].keys[0]==SDL_SCANCODE_C);
+        assert(bindings[IN_JUMP].pad_count==1 && bindings[IN_JUMP].pad[0]==SDL_GAMEPAD_BUTTON_LEFT_STICK);
+        assert(bindings[IN_QUICK_1].key_count==1 && bindings[IN_QUICK_1].keys[0]==SDL_SCANCODE_1);
+        assert(bindings[IN_QUICK_6].key_count==1 && bindings[IN_QUICK_6].keys[0]==SDL_SCANCODE_6);
+        assert(bindings[IN_PERSONAL_1].key_count==1 && bindings[IN_PERSONAL_1].keys[0]==SDL_SCANCODE_7);
+        assert(bindings[IN_PERSONAL_6].key_count==1 && bindings[IN_PERSONAL_6].keys[0]==SDL_SCANCODE_EQUALS);
+
+        bool keys[SDL_SCANCODE_COUNT]={0};
+        PadData d={0};
+        d.timestamp=1000000;
+        last_hotkey_edges=0; last_hotkey_flags=0;
+        reset_gameplay_hotkeys();
+        assert(last_hotkey_flags==1u && last_hotkey_edges==0u);
+
+        /* Rising edge of Dedicated Jump (C) + Quick 1 (1) + Personal 6 (=) fires once. */
+        keys[SDL_SCANCODE_C]=true;
+        keys[SDL_SCANCODE_1]=true;
+        keys[SDL_SCANCODE_EQUALS]=true;
+        apply_keyboard(&d,keys,NULL);
+        assert(last_hotkey_flags==1u);
+        assert((last_hotkey_edges & (1u<<0))!=0u);  /* Jump */
+        assert((last_hotkey_edges & (1u<<2))!=0u);  /* Quick 1 */
+        assert((last_hotkey_edges & (1u<<13))!=0u); /* Personal 6 */
+
+        /* Holding the same keys on next frame does NOT re-trigger rising edges. */
+        last_hotkey_edges=0;
+        d.timestamp+=16000;
+        apply_keyboard(&d,keys,NULL);
+        assert(last_hotkey_edges==0u);
+
+        /* With Dedicated Jump bound, Shift + Space emits Roll-out-of-Sprint (bit 1) instead of
+         * old Circle-tap jump macro! */
+        memset(keys,0,sizeof keys);
+        apply_keyboard(&d,keys,NULL);
+        last_hotkey_edges=0;
+        keys[SDL_SCANCODE_LSHIFT]=true;
+        keys[SDL_SCANCODE_SPACE]=true;
+        d.timestamp+=16000;
+        apply_keyboard(&d,keys,NULL);
+        assert((last_hotkey_edges & (1u<<1))!=0u);
+        assert(jump_start_us==0u);
+
+        unlink(hk_cfg);
+        unsetenv("BB_CONFIG");
+        bind_defaults();
+    }
+    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, mouse, coop touchpad, WASD SOCD, radial stick, dedicated jump & item hotkeys");
 }

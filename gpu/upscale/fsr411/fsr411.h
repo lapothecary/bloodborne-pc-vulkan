@@ -38,6 +38,10 @@ struct Features {
     bool fp16_matrices = false;
 };
 
+/// Returns true iff extracted FSR 4.1.1 asset sets (weights + SPIR-V) exist in `dir` for a
+/// variant runnable under `features` (honoring `BB_FSR411_VARIANT`).
+bool AssetsAvailable(const std::string& dir, Features features = {});
+
 struct Frame {
     VkCommandBuffer cmdbuf = VK_NULL_HANDLE;
     Image color, depth, motion, output; ///< color RGBA16F, depth D32, motion RG16F (render pixels)

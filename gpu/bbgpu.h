@@ -80,6 +80,10 @@ int bbgpu_pointer_wanted(void);
 typedef void (*BbGpuPadFilter)(uint32_t *buttons, uint8_t *sticks);
 void bbgpu_add_pad_filter(BbGpuPadFilter filter);
 void bbgpu_filter_pad(uint32_t *buttons, uint8_t *sticks);
+/* Submits rising-edge gameplay hotkeys (bit 0: dedicated Jump, bit 1: roll-out-of-sprint,
+ * bits 2..7: Quick Item slots 1..6, bits 8..13: Personal Effects slots 1..6) and active-binding
+ * flags (bit 0: dedicated Jump key/button bound) from runtime_pad into PadManipulator::Update. */
+void bbgpu_submit_gameplay_hotkeys(uint32_t edge_mask, uint32_t flags);
 /* The shown frame's width / height (the display buffer's; the window letterboxes it). */
 float bbgpu_frame_aspect(void);
 /* A line of text over the game, near the bottom, until called with NULL (any thread). */

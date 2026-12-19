@@ -30,6 +30,7 @@
 #include "bbgpu/shaders/fsr4_reactive_comp.h"
 #include "vulkan/shader_module.h"
 #include "upscale/vk_camera_motion.h"
+#include "upscale/fsr411/fsr411.h"
 #include "upscale/vk_frame_generation.h"
 #include "upscale/vk_smaa.h"
 #include "render/vk_frame_capture.h"
@@ -211,9 +212,17 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                                    CameraMotion& camera_motion_, SceneTargets& scene_targets_)
     : instance{instance_}, scheduler{scheduler_}, texture_cache{texture_cache_},
       runtime{runtime_}, camera_motion{camera_motion_}, scene_targets{scene_targets_} {
-    // Reject unsupported shaders before allocating resources or recording a frame.
-    BbSettings::ConfigureUpscalerSupport(instance.IsFsr4Int8Supported(),
-                                         instance.IsFsr411Supported());
+    // Reject unsupported or missing-asset upscalers before allocating resources or recording a frame.
+    const char* fsr411_dir_env = std::getenv("BB_FSR411_DIR");
+    const std::string fsr411_dir =
+        (fsr411_dir_env && fsr411_dir_env[0]) ? fsr411_dir_env : "fsr4_411";
+    const Fsr411::Features fsr411_feat{
+        .fp8_matrices = instance.IsFsr411Fp8Supported(),
+        .fp16_matrices = instance.IsFsr411MatrixSupported(),
+    };
+    const bool fsr411_ready =
+        instance.IsFsr411Supported() && Fsr411::AssetsAvailable(fsr411_dir, fsr411_feat);
+    BbSettings::ConfigureUpscalerSupport(instance.IsFsr4Int8Supported(), fsr411_ready);
     fsr4 = std::make_unique<Fsr4Upscaler>(instance, scheduler);
     frame_generation = std::make_unique<FrameGeneration>(instance, scheduler);
     {
@@ -4128,7 +4137,7 @@ namespace Vulkan {
 bool TemporalUpscaler::UseFsr4() const {
     const int selected = BbSettings::EffectiveUpscaler();
     const bool supported = selected == BbSettings::UpscalerFsr411
-                               ? instance.IsFsr411Supported()
+                               ? BbSettings::Get().fsr411_supported.load()
                                : instance.IsFsr4Int8Supported();
     return BbSettings::IsFsr4(selected) && supported && !fsr4_failed;
 }
