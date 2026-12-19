@@ -483,9 +483,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     }
     if (portrait_studio && cb_descs[0].first && BbPortraitRemaster::HasActiveProfileBake() &&
         BbPortraitRemaster::HasRegisteredTargets()) {
-        const auto& cb0_img = texture_cache.GetImageUntouched(cb_descs[0].first);
+        const VAddr cb0_addr = cb_descs[0].second.info.guest_address;
         BbPortraitRemaster::RegisteredOffscreenTarget prof_target{};
-        if (BbPortraitRemaster::LookupTargetByGpuAddr(cb0_img.info.guest_address, prof_target) &&
+        if (BbPortraitRemaster::LookupTargetByGpuAddr(cb0_addr, prof_target) &&
             prof_target.kind == BbPortraitRemaster::TargetKind::Profile) {
             portrait_studio->NoteProfileColorRender(cb_descs[0].first, prof_target);
         }

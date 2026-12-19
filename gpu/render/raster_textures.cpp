@@ -181,6 +181,11 @@ bool Rasterizer::TryBindTexturesFastOnHelper(const Shader::Info& stage,
         }
         u64 qw0 = 0;
         std::memcpy(&qw0, &tsharp, sizeof(u64));
+        if (stage.sw_stage == Shader::SwStage::Fragment &&
+            BbPortraitRemaster::IsRegisteredTargetFast((qw0 & 0x0000003fffffffffull) << 8)) {
+            image_infos.resize(saved_img_sz);
+            return false;
+        }
         const auto& fe = native_srv_fast_cache[uid];
         const u8 tq_bits = static_cast<u8>(
             std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
@@ -313,6 +318,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
             const u64 qw0 = static_cast<u64>(stage_flat[sf.offsets[0]]) |
                             (static_cast<u64>(stage_flat[sf.offsets[1]]) << 32);
+            if (stage.sw_stage == Shader::SwStage::Fragment &&
+                BbPortraitRemaster::IsRegisteredTargetFast((qw0 & 0x0000003fffffffffull) << 8)) {
+                fast_uid_ok = false;
+                break;
+            }
             auto& fe = native_srv_fast_cache[uid];
             const u8 rflags = (u8(res.is_depth) << 1) | (u8(res.is_array) << 2) | tq_bits;
             if (fe.res_flags_valid != (rflags | 1u) || fe.dw7_tag != dw7 || fe.qw0 != qw0) {
@@ -463,6 +473,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
             u64 qw0 = 0;
             std::memcpy(&qw0, &tsharp, sizeof(u64));
+            if (stage.sw_stage == Shader::SwStage::Fragment &&
+                BbPortraitRemaster::IsRegisteredTargetFast((qw0 & 0x0000003fffffffffull) << 8)) {
+                fast_srv_ok = false;
+                break;
+            }
             auto& fe = native_srv_fast_cache[uid];
             const u8 tq_bits = static_cast<u8>(
                 std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
@@ -518,7 +533,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 victim.generation = texture_cache.RegistryGeneration();
                 const u64 tq_tag = static_cast<u64>(std::clamp(
                     BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3));
-                victim.scene_generation = (scene_targets->Generation() << 2) | tq_tag;
+                const u64 port_epoch =
+                    static_cast<u64>(BbPortraitRemaster::RegistrationEpoch() & 0xFFFFFu);
+                victim.scene_generation =
+                    (scene_targets->Generation() << 22) | (port_epoch << 2) | tq_tag;
                 victim.imm_epoch16 = cur_imm_epoch16;
                 victim.count = static_cast<u8>(stage_img_cnt);
                 victim.native_count = static_cast<u8>(stage_img_cnt);
@@ -571,6 +589,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     // image (normalized sampling only; see Shader::ImageResource::needs_native).
     boost::container::small_vector<bool, 16> binding_proxy_ok;
     boost::container::small_vector<bool, 16> binding_norm_ok;
+    boost::container::small_vector<vk::ImageView, 16> direct_portrait_views;
     const bool sample_proxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
                                 !on_helper && scene_targets->Reduced();
     // An invalid T# binds a null descriptor.
@@ -579,6 +598,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         image_binding_entries.push_back(nullptr);
         binding_proxy_ok.push_back(false);
         binding_norm_ok.push_back(false);
+        direct_portrait_views.push_back(VK_NULL_HANDLE);
         image_descriptor_array_sizes.push_back(1);
     };
 
@@ -621,9 +641,55 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             continue;
         }
 
+        const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
+        // Registered SYSTEX_Menu_* offscreen portrait target interception BEFORE TextureCache
+        // lookup: Step 5 disk-cache Profile hits serve straight from PortraitStudio's dedicated
+        // slot without touching TextureCache or uploading 1 MiB of uninitialized/recycled guest
+        // VRAM, and live portrait targets never populate `native_srv_cache`/`native_srv_fast_cache`.
+        const bool is_portrait_target =
+            !on_helper && stage.sw_stage == Shader::SwStage::Fragment && portrait_studio &&
+            !image_desc.is_written && !image_desc.is_depth &&
+            mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+            BbPortraitRemaster::IsRegisteredTargetFast(tsharp.Address());
+        if (is_portrait_target) {
+            set_ok = false;
+            if (srv_uid != 0u) {
+                if (native_srv_fast_cache) {
+                    native_srv_fast_cache[srv_uid].res_flags_valid = 0u;
+                }
+                if (native_srv_cache) {
+                    auto& slow = native_srv_cache[srv_uid];
+                    slow.found_generation = 0u;
+                    slow.found_id = {};
+                    slow.found_direct_immutable = false;
+                    slow.view_memo = {};
+                }
+            }
+            BbPortraitRemaster::RegisteredOffscreenTarget target{};
+            if (BbPortraitRemaster::LookupTargetByGpuAddr(tsharp.Address(), target) &&
+                target.kind == BbPortraitRemaster::TargetKind::Profile &&
+                tsharp.GetViewType(image_desc.is_array) == Gcn::ImageType::Color2D) {
+                const vk::Format view_fmt = Vulkan::GcnToVk::TrySurfaceFormat(data_fmt, num_fmt);
+                const u32 desc_w = static_cast<u32>(tsharp.width) + 1u;
+                const u32 desc_h = static_cast<u32>(tsharp.height) + 1u;
+                if (const auto studio =
+                        portrait_studio->TryGetCachedProfileView(target, view_fmt, desc_w, desc_h)) {
+                    image_bindings.emplace_back(VideoCore::ImageId{},
+                                                &image_desc_storage.emplace_back());
+                    image_binding_entries.push_back(nullptr);
+                    binding_proxy_ok.push_back(false);
+                    binding_norm_ok.push_back(false);
+                    direct_portrait_views.push_back(studio.view);
+                    image_descriptor_array_sizes.push_back(1);
+                    pending_portrait_sampler = studio.sampler;
+                    continue;
+                }
+            }
+        }
+
         static const bool n2_native_tex =
             gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN2_NativeTextures);
-        if (srv_uid == 0 && n2_native_tex) {
+        if (srv_uid == 0 && n2_native_tex && !is_portrait_target) {
             if (VideoCore::DirectTextures::RegisterNativeSrv(&tsharp, 0u, false) != 0) {
                 raw_tagged_tsharp = tsharp;
                 srv_uid = VideoCore::DirectTextures::UnpackAndCleanSrv(tsharp, srv_gen8);
@@ -650,7 +716,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             ++local_native_misses;
         }
 
-        const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
         // Same as image_desc.NumBindings(stage), without fetching the T# again.
         const u32 raw_num_bindings =
             mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex
@@ -709,7 +774,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 (desc_entry.found_direct_immutable &&
                  texture_cache.IsRegisteredImmutable(desc_entry.found_id, desc_entry.found_uid));
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None && memo_valid &&
-                !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
+                !is_portrait_target && !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
                 desc_entry.found_generation = current_gen;
                 desc_entry.pinned = bind_epoch;
                 auto& [image_id, _] =
@@ -717,6 +782,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 image_binding_entries.push_back(&desc_entry);
                 binding_proxy_ok.push_back(proxy_candidate);
                 binding_norm_ok.push_back(norm_candidate);
+                direct_portrait_views.push_back(VK_NULL_HANDLE);
                 texture_cache.MarkFound(image_id);
                 mark_bound(image_id);
                 continue;
@@ -726,6 +792,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             image_binding_entries.push_back(nullptr);
             binding_proxy_ok.push_back(proxy_candidate);
             binding_norm_ok.push_back(norm_candidate);
+            direct_portrait_views.push_back(VK_NULL_HANDLE);
 
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
                 ASSERT(num_bindings == 1);
@@ -738,7 +805,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
             const u64 generation = texture_cache.RegistryGeneration();
             image_id = texture_cache.FindImage(desc);
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+            if (!is_portrait_target &&
+                mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
                 generation == texture_cache.RegistryGeneration() &&
                 desc_entry.pinned != bind_epoch) {
                 auto& resolved_img = texture_cache.GetImageUntouched(image_id);
@@ -764,7 +832,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         const auto& desc = *desc_ptr;
         bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            if (binding_index < direct_portrait_views.size() &&
+                direct_portrait_views[binding_index]) {
+                image_infos.emplace_back(VK_NULL_HANDLE, direct_portrait_views[binding_index],
+                                         vk::ImageLayout::eShaderReadOnlyOptimal);
+            } else {
+                image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            }
         } else {
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
@@ -946,7 +1020,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 stage.sw_stage == Shader::SwStage::Fragment && portrait_studio &&
                 BbPortraitRemaster::HasRegisteredTargets()) {
                 BbPortraitRemaster::RegisteredOffscreenTarget target{};
-                if (BbPortraitRemaster::LookupTargetByGpuAddr(image.info.guest_address, target)) {
+                if (BbPortraitRemaster::LookupTargetByGpuAddr(desc.info.guest_address, target)) {
                     set_ok = false;
                     if (const auto studio = portrait_studio->ProcessAndGetView(
                             runtime, image, desc.view_info, target)) {
@@ -1085,7 +1159,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         set_slot->generation = texture_cache.RegistryGeneration();
         const u64 tq_tag = static_cast<u64>(
             std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3));
-        set_slot->scene_generation = (scene_targets->Generation() << 2) | tq_tag;
+        const u64 port_epoch =
+            static_cast<u64>(BbPortraitRemaster::RegistrationEpoch() & 0xFFFFFu);
+        set_slot->scene_generation =
+            (scene_targets->Generation() << 22) | (port_epoch << 2) | tq_tag;
         set_slot->count = static_cast<u8>(stage.images.size());
         set_slot->native_count = static_cast<u8>(resolved_native_count);
         bool all_imm = true;
@@ -1304,6 +1381,11 @@ void Rasterizer::BindNativeTextures(
                 break;
             }
             const u64 qw0 = static_cast<u64>(sb.dw0) | (static_cast<u64>(sb.dw1) << 32);
+            if (stage.sw_stage == Shader::SwStage::Fragment &&
+                BbPortraitRemaster::IsRegisteredTargetFast((qw0 & 0x0000003fffffffffull) << 8)) {
+                fast_ok = false;
+                break;
+            }
             auto& fe = native_srv_fast_cache[uid];
             const auto& res = stage.images[i];
             if (res.is_depth) {
@@ -1600,6 +1682,11 @@ void Rasterizer::BindDirectTextures(
                 }
                 u64 qw0 = 0;
                 std::memcpy(&qw0, &raw_dw[0], sizeof(u64));
+                if (stage.sw_stage == Shader::SwStage::Fragment &&
+                    BbPortraitRemaster::IsRegisteredTargetFast((qw0 & 0x0000003fffffffffull) << 8)) {
+                    fast_ok = false;
+                    break;
+                }
                 const u32 rest_sig = ComputeSrvRestSig(raw_dw);
                 const u8 rflags = (u8(res.is_depth) << 1) | (u8(res.is_array) << 2) | tq_bits;
 
@@ -2178,7 +2265,8 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* image
     const u64 generation = texture_cache.RegistryGeneration();
     const u64 tq_tag = static_cast<u64>(
         std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3));
-    const u64 scene_gen = (scene_targets->Generation() << 2) | tq_tag;
+    const u64 port_epoch = static_cast<u64>(BbPortraitRemaster::RegistrationEpoch() & 0xFFFFFu);
+    const u64 scene_gen = (scene_targets->Generation() << 22) | (port_epoch << 2) | tq_tag;
 
     const auto key_matches = [&](const TextureSet& cand) {
         return cand.key == key && cand.stage == &stage &&

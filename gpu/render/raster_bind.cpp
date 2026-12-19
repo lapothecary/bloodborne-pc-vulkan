@@ -117,6 +117,10 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
             !IsKnownFormat(data_fmt, num_fmt)) {
             continue; // null descriptor
         }
+        if (stage.sw_stage == Shader::SwStage::Fragment &&
+            BbPortraitRemaster::IsRegisteredTargetFast(tsharp.Address())) {
+            return false;
+        }
         const auto& entry = ResolveImageDescEntry(
             tsharp, srv_uid, srv_gen8, image_desc,
             prepared ? &prepared->image_hashes[image_index] : nullptr);

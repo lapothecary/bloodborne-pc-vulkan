@@ -860,6 +860,9 @@ GraphicsPipeline::GraphicsPipeline(
 
     // Stages: the translated ones, or generated ones where the primitive needs them.
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages> shaders;
+    vk::UniqueShaderModule aux_tcs;
+    vk::UniqueShaderModule aux_tes;
+    vk::UniqueShaderModule aux_fs;
     const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module) {
         shaders.push_back({
             .pNext = instance.IsSubgroupSize64Supported() ? &Wave64 : nullptr,
@@ -884,7 +887,8 @@ GraphicsPipeline::GraphicsPipeline(
             sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
                 is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS, fs_info);
         }
-        add_stage(vk::ShaderStageFlagBits::eTessellationControl, CompileSPV(sdata.tcs, device));
+        aux_tcs = vk::UniqueShaderModule(CompileSPV(sdata.tcs, device), device);
+        add_stage(vk::ShaderStageFlagBits::eTessellationControl, *aux_tcs);
     }
     if (const auto module = translated(Shader::SwStage::TessellationEval)) {
         add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, module);
@@ -893,7 +897,8 @@ GraphicsPipeline::GraphicsPipeline(
             sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
                 AuxShaderType::PassthroughTES, fs_info);
         }
-        add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, CompileSPV(sdata.tes, device));
+        aux_tes = vk::UniqueShaderModule(CompileSPV(sdata.tes, device), device);
+        add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, *aux_tes);
     }
     if (const auto module = translated(Shader::SwStage::Fragment)) {
         add_stage(vk::ShaderStageFlagBits::eFragment, module);
@@ -902,7 +907,8 @@ GraphicsPipeline::GraphicsPipeline(
             const auto& vs = runtime_infos[u32(Shader::SwStage::Vertex)].hw.vs;
             sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
         }
-        add_stage(vk::ShaderStageFlagBits::eFragment, CompileSPV(sdata.fragment, device));
+        aux_fs = vk::UniqueShaderModule(CompileSPV(sdata.fragment, device), device);
+        add_stage(vk::ShaderStageFlagBits::eFragment, *aux_fs);
     }
 
     // Attachments.

@@ -357,7 +357,7 @@ mediump vec3 EvalDofComposite(vec2 sample_uv, ivec2 sample_px, mediump vec3 shar
         full_coc = dc0 * dw0 + dc1 * dw1 + dc2 * dw2 + dc3 * dw3;
         coc_max = max(max(dc0, dc1), max(dc2, dc3));
         float d_min_raw = min(min(rd0, rd1), min(rd2, rd3));
-        if (coc_max > 0.0014 &&
+        if (coc_max > 0.00090 &&
             (depth_dim.x < int(dof_u.dims_flags.z) || depth_dim.y < int(dof_u.dims_flags.w))) {
             const ivec2 dc = clamp(ivec2(round(dpos)), ivec2(0), depth_max);
             d_min_raw = min(d_min_raw, texelFetch(sampler2D(depth_tex, linear_samp), clamp(dc + ivec2(-1,  0), ivec2(0), depth_max), 0).r);
@@ -377,7 +377,7 @@ mediump vec3 EvalDofComposite(vec2 sample_uv, ivec2 sample_px, mediump vec3 shar
     }
 
     if (full_coc > -0.00018 && full_coc < 0.00018 &&
-        !(reduced_or_jittered && coc_max > 0.0014)) {
+        !(reduced_or_jittered && coc_max > 0.00090)) {
         const float near_bleed_probe = textureLod(sampler2D(bokeh_tex, linear_samp), sample_uv, 0.0).a;
         if (near_bleed_probe < 1e-4) {
             return sharp_rgb;
@@ -421,8 +421,8 @@ mediump vec3 EvalDofComposite(vec2 sample_uv, ivec2 sample_px, mediump vec3 shar
         ? ((bk0 * w0 + bk1 * w1 + bk2 * w2 + bk3 * w3) / w_sum)
         : (bk0 * b0 + bk1 * b1 + bk2 * b2 + bk3 * b3);
 
-    if (reduced_or_jittered && (coc_max - coc_closest) > 0.0007 &&
-        coc_closest > -0.0005 && coc_closest < 0.0010 && coc_max > 0.0014) {
+    if (reduced_or_jittered && (coc_max - coc_closest) > 0.00045 &&
+        coc_closest > -0.00035 && coc_closest < 0.00065 && coc_max > 0.00090) {
         const mediump vec3 bk_rgb = max(bokeh.rgb, vec3(0.0));
         const mediump float l_sharp = dot(sharp_rgb, vec3(0.2126, 0.7152, 0.0722));
         const mediump float l_bokeh = dot(bk_rgb, vec3(0.2126, 0.7152, 0.0722));

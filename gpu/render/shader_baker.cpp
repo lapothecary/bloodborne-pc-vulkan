@@ -39,6 +39,7 @@
 #include "shader/backend/spirv/native_shaders.h"
 #include "shader/backend/spirv/spirv_opt.h"
 #include "shader/frontend/fetch_shader.h"
+#include "shim/bbport_crash_blackbox.h"
 #include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
 
@@ -1760,9 +1761,60 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
 
     const u32 num_threads = std::clamp(std::thread::hardware_concurrency(), 2u, 24u);
     const auto gpu_props = instance.GetPhysicalDevice().getProperties();
-    std::printf("[BB-BAKE] START total=%zu (cs=%zu ps=%zu vs=%zu pairs=%zu) threads=%u gpu=\"%s\"\n",
-                total_shaders, cs_list.size(), ps_list.size(), vs_list.size(), pass_pairs.size(),
-                num_threads, gpu_props.deviceName.data());
+    // Separate driver PSO compilation concurrency from our thread-safe C++ SPIR-V recompiler:
+    // Windows NVIDIA nvgpucomp64.dll (especially Blackwell / 621.xx) allocates large per-thread
+    // compiler arenas and can fault inside shared VkPipelineCache / slab decommit paths when
+    // 16-24 threads invoke vkCreateGraphicsPipelines simultaneously. Each PSO worker also uses
+    // its own private VkPipelineCache merged once after joining (Vulkan best practice).
+    u32 default_pso_threads = std::min(num_threads, 8u);
+#ifdef _WIN32
+    if (gpu_props.vendorID == 0x10deu) {
+        default_pso_threads = std::min(num_threads, 4u);
+    }
+#endif
+    u32 pso_threads = default_pso_threads;
+    if (const char* env = std::getenv("BB_BAKE_PSO_THREADS"); env && env[0]) {
+        const int parsed = std::atoi(env);
+        if (parsed >= 1) {
+            pso_threads = std::clamp(static_cast<u32>(parsed), 1u, num_threads);
+        }
+    }
+    const bool log_pso_breadcrumbs =
+        (pso_threads == 1u) ||
+        (std::getenv("BB_BAKE_LOG_PSO") != nullptr && std::getenv("BB_BAKE_LOG_PSO")[0] == '1');
+
+    auto make_worker_caches = [&](u32 count) {
+        std::vector<vk::UniquePipelineCache> caches;
+        caches.reserve(count);
+        for (u32 i = 0; i < count; ++i) {
+            auto [res, cache] = instance.GetDevice().createPipelineCacheUnique({});
+            if (res == vk::Result::eSuccess) {
+                caches.push_back(std::move(cache));
+            } else {
+                caches.emplace_back();
+            }
+        }
+        return caches;
+    };
+    auto merge_worker_caches = [&](std::vector<vk::UniquePipelineCache>& caches) {
+        std::vector<vk::PipelineCache> raw;
+        raw.reserve(caches.size());
+        for (const auto& c : caches) {
+            if (c) {
+                raw.push_back(*c);
+            }
+        }
+        if (!raw.empty() && pipeline_cache) {
+            (void)instance.GetDevice().mergePipelineCaches(*pipeline_cache, raw);
+        }
+        caches.clear();
+    };
+
+    std::printf(
+        "[BB-BAKE] START total=%zu (cs=%zu ps=%zu vs=%zu pairs=%zu) threads=%u pso_threads=%u "
+        "gpu=\"%s\"\n",
+        total_shaders, cs_list.size(), ps_list.size(), vs_list.size(), pass_pairs.size(),
+        num_threads, pso_threads, gpu_props.deviceName.data());
     std::fflush(stdout);
 
     std::atomic<size_t> done_count{0};
@@ -1865,8 +1917,15 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
 
     const auto compile_batch = [&](const std::vector<ParsedOrbShader>& list, const char* phase_name,
                                    bool is_vs_phase) {
+        const bool has_cs_pso = !list.empty() && list[0].container_stage == 4;
+        const u32 batch_threads = has_cs_pso ? pso_threads : num_threads;
+        auto local_caches = has_cs_pso ? make_worker_caches(batch_threads)
+                                       : std::vector<vk::UniquePipelineCache>{};
         std::atomic<size_t> next_idx{0};
-        auto worker_fn = [&] {
+        auto worker_fn = [&](u32 tid) {
+            const vk::PipelineCache worker_cache =
+                (has_cs_pso && tid < local_caches.size() && local_caches[tid]) ? *local_caches[tid]
+                                                                               : *pipeline_cache;
             Shader::Pools local_pools;
             auto env = std::make_unique<SyntheticStageEnv>();
             for (;;) {
@@ -1983,7 +2042,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         if (!have_cs) {
                             try {
                                 built_cs = std::make_unique<ComputePipeline>(
-                                    instance, scheduler, desc_heap, profile, *pipeline_cache,
+                                    instance, scheduler, desc_heap, profile, worker_cache,
                                     cs_key, info, mod, cs_sdata, false, /*allow_failure=*/true);
                             } catch (const std::exception&) {
                                 built_cs.reset();
@@ -2060,12 +2119,15 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
         };
 
         std::vector<std::thread> workers;
-        workers.reserve(num_threads);
-        for (u32 t = 0; t < num_threads; ++t) {
-            workers.emplace_back(worker_fn);
+        workers.reserve(batch_threads);
+        for (u32 t = 0; t < batch_threads; ++t) {
+            workers.emplace_back(worker_fn, t);
         }
         for (auto& w : workers) {
             w.join();
+        }
+        if (has_cs_pso) {
+            merge_worker_caches(local_caches);
         }
     };
 
@@ -2370,8 +2432,12 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
     // Phase 4: Pre-warm driver VkPipelineCache with paired VS+PS GraphicsPipelines for core/decal/VFX passes.
     if (instance.IsVertexInputDynamicState() && !pass_pairs.empty() &&
         !prewarm_cancel.load(std::memory_order_relaxed)) {
+        auto local_caches = make_worker_caches(pso_threads);
         std::atomic<size_t> next_pair{0};
-        auto pso_worker = [&] {
+        auto pso_worker = [&](u32 tid) {
+            const vk::PipelineCache worker_cache =
+                (tid < local_caches.size() && local_caches[tid]) ? *local_caches[tid]
+                                                                 : *pipeline_cache;
             for (;;) {
                 if (prewarm_cancel.load(std::memory_order_relaxed)) {
                     break;
@@ -2479,7 +2545,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 std::unique_ptr<GraphicsPipeline> built;
                 try {
                     built = std::make_unique<GraphicsPipeline>(
-                        instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, rts,
+                        instance, scheduler, desc_heap, profile, key, worker_cache, infos, rts,
                         vp->modules[0].spec.fetch_shader_data, mods, sdata, false,
                         /*allow_failure=*/true);
                 } catch (const std::exception& e) {
@@ -2504,13 +2570,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
         };
 
         std::vector<std::thread> workers;
-        workers.reserve(num_threads);
-        for (u32 t = 0; t < num_threads; ++t) {
-            workers.emplace_back(pso_worker);
+        workers.reserve(pso_threads);
+        for (u32 t = 0; t < pso_threads; ++t) {
+            workers.emplace_back(pso_worker, t);
         }
         for (auto& w : workers) {
             w.join();
         }
+        merge_worker_caches(local_caches);
     }
 
     // Phase 4.5: Pre-warm driver VkPipelineCache with GraphicsPipeline recipes from RecipeCatalog.
@@ -2530,8 +2597,12 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
             }
 
             report_progress("recipe_pso", true);
+            auto local_caches = make_worker_caches(pso_threads);
             std::atomic<size_t> next_rec{0};
-            auto recipe_pso_worker = [&] {
+            auto recipe_pso_worker = [&](u32 tid) {
+                const vk::PipelineCache worker_cache =
+                    (tid < local_caches.size() && local_caches[tid]) ? *local_caches[tid]
+                                                                     : *pipeline_cache;
                 for (;;) {
                     if (prewarm_cancel.load(std::memory_order_relaxed)) {
                         break;
@@ -2602,9 +2673,25 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     // aborting the boot-splash precompilation bar.
                     GraphicsPipeline::SerializationSupport sdata{};
                     std::unique_ptr<GraphicsPipeline> built;
+                    if (log_pso_breadcrumbs) {
+                        const u64 vs_h =
+                            infos[static_cast<u32>(SwStage::Vertex)]
+                                ? infos[static_cast<u32>(SwStage::Vertex)]->pgm_hash
+                                : 0ull;
+                        const u64 ps_h =
+                            infos[static_cast<u32>(SwStage::Fragment)]
+                                ? infos[static_cast<u32>(SwStage::Fragment)]->pgm_hash
+                                : 0ull;
+                        BbCrashBlackBox::RecordEventFmt(
+                            "PSO", "recipe_gfx[%zu] vs=%08llx ps=%08llx prim=%u mrt=%u", ridx,
+                            static_cast<unsigned long long>(vs_h),
+                            static_cast<unsigned long long>(ps_h),
+                            static_cast<unsigned>(key.prim_type),
+                            static_cast<unsigned>(key.num_color_attachments));
+                    }
                     try {
                         built = std::make_unique<GraphicsPipeline>(
-                            instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos,
+                            instance, scheduler, desc_heap, profile, key, worker_cache, infos,
                             rts, fetch_data, mods, sdata, false, /*allow_failure=*/true);
                     } catch (const std::exception& e) {
                         if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
@@ -2639,13 +2726,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
             };
 
             std::vector<std::thread> workers;
-            workers.reserve(num_threads);
-            for (u32 t = 0; t < num_threads; ++t) {
-                workers.emplace_back(recipe_pso_worker);
+            workers.reserve(pso_threads);
+            for (u32 t = 0; t < pso_threads; ++t) {
+                workers.emplace_back(recipe_pso_worker, t);
             }
             for (auto& w : workers) {
                 w.join();
             }
+            merge_worker_caches(local_caches);
         }
 
         // Phase 4.5B: Pre-warm driver VkPipelineCache with ComputePipeline recipes from
@@ -2664,8 +2752,12 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 }
             }
 
+            auto local_cs_caches = make_worker_caches(pso_threads);
             std::atomic<size_t> next_cs{0};
-            auto recipe_cs_worker = [&] {
+            auto recipe_cs_worker = [&](u32 tid) {
+                const vk::PipelineCache worker_cache =
+                    (tid < local_cs_caches.size() && local_cs_caches[tid]) ? *local_cs_caches[tid]
+                                                                           : *pipeline_cache;
                 for (;;) {
                     if (prewarm_cancel.load(std::memory_order_relaxed)) {
                         break;
@@ -2697,9 +2789,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     const size_t pidx = it->second.second;
                     ComputePipeline::SerializationSupport cs_sdata{};
                     std::unique_ptr<ComputePipeline> built;
+                    if (log_pso_breadcrumbs) {
+                        BbCrashBlackBox::RecordEventFmt(
+                            "PSO", "recipe_cs[%zu] cs=%08llx perm=%zu", cidx,
+                            static_cast<unsigned long long>(p->info.pgm_hash), pidx);
+                    }
                     try {
                         built = std::make_unique<ComputePipeline>(
-                            instance, scheduler, desc_heap, profile, *pipeline_cache, key, p->info,
+                            instance, scheduler, desc_heap, profile, worker_cache, key, p->info,
                             p->modules[pidx].module, cs_sdata, false, /*allow_failure=*/true);
                     } catch (const std::exception& e) {
                         if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
@@ -2722,13 +2819,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
             };
 
             std::vector<std::thread> cs_workers;
-            cs_workers.reserve(num_threads);
-            for (u32 t = 0; t < num_threads; ++t) {
-                cs_workers.emplace_back(recipe_cs_worker);
+            cs_workers.reserve(pso_threads);
+            for (u32 t = 0; t < pso_threads; ++t) {
+                cs_workers.emplace_back(recipe_cs_worker, t);
             }
             for (auto& w : cs_workers) {
                 w.join();
             }
+            merge_worker_caches(local_cs_caches);
         }
     }
 

@@ -772,16 +772,24 @@ std::array<float, 2> PortraitStudio::JitterForDepth(VideoCore::ImageId depth_id)
     return {};
 }
 
-bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
-                                     const VideoCore::ImageViewInfo& info) {
+bool PortraitStudio::EnsureSlotOutputImageLocked(Slot& slot, u32 w, u32 h,
+                                                 std::vector<Slot>& destroy_now) {
     const auto device = instance.GetDevice();
-    const u32 w = src_image.info.size.width;
-    const u32 h = src_image.info.size.height;
     if (w < 64u || h < 64u || w > 2048u || h > 2048u) {
         return false;
     }
     const u32 levels = ComputeMipLevels(w, h);
     if (!slot.image || slot.width != w || slot.height != h || slot.mip_levels != levels) {
+        if (slot.image) {
+            Slot old_out{};
+            old_out.image = std::move(slot.image);
+            old_out.mip_storage_views = std::move(slot.mip_storage_views);
+            old_out.mip_sampled_views = std::move(slot.mip_sampled_views);
+            old_out.out_view_unorm = std::move(slot.out_view_unorm);
+            old_out.out_view_srgb = std::move(slot.out_view_srgb);
+            old_out.last_used_tick = slot.last_used_tick;
+            RetireOrDestroyLocked(std::move(old_out), destroy_now);
+        }
         slot.mip_storage_views.clear();
         slot.mip_sampled_views.clear();
         slot.out_view_unorm.reset();
@@ -802,6 +810,9 @@ bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
             .initialLayout = vk::ImageLayout::eUndefined,
         });
         if (!slot.image) {
+            slot.width = 0;
+            slot.height = 0;
+            slot.mip_levels = 1;
             return false;
         }
         slot.width = w;
@@ -809,6 +820,13 @@ bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
         slot.mip_levels = levels;
         slot.processed_write_tick = ~0ull;
         slot.processed_settings_key = ~0ull;
+        slot.ssaa_locked = false;
+        slot.ssaa_sample_count = 0u;
+        slot.ssaa_phase_mask = 0u;
+        slot.cached_upload_gen = ~0u;
+        slot.cached_hash_hi = 0ull;
+        slot.cached_hash_lo = 0ull;
+        slot.disk_save_queued = false;
 
         slot.mip_storage_views.reserve(levels);
         slot.mip_sampled_views.reserve(levels);
@@ -866,6 +884,17 @@ bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
             return false;
         }
         slot.out_view_srgb = std::move(v_srgb);
+    }
+    return true;
+}
+
+bool PortraitStudio::EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
+                                     const VideoCore::ImageViewInfo& info,
+                                     std::vector<Slot>& destroy_now) {
+    const auto device = instance.GetDevice();
+    if (!EnsureSlotOutputImageLocked(slot, src_image.info.size.width, src_image.info.size.height,
+                                     destroy_now)) {
+        return false;
     }
 
     const vk::Format raw_fmt = ToUnormFormat(info.format);
@@ -934,10 +963,11 @@ bool PortraitStudio::AccumulateProfileSample(
     std::vector<vk::ImageView> storage_views;
     std::vector<vk::ImageView> sampled_views;
 
+    std::vector<Slot> destroy_now;
     {
         std::scoped_lock lk{cache_mutex};
         auto& slot = slots[uid];
-        if (!EnsureSlotViews(slot, image, info)) {
+        if (!EnsureSlotViews(slot, image, info, destroy_now)) {
             slots.erase(uid);
             return false;
         }
@@ -1348,12 +1378,24 @@ void PortraitStudio::ReleaseChrMakeResources(bool wait_idle) {
 void PortraitStudio::RecordMipPyramid(vk::CommandBuffer cmdbuf, vk::Image target_img,
                                       const std::vector<vk::ImageView>& storage_views,
                                       const std::vector<vk::ImageView>& sampled_views, u32 w, u32 h,
-                                      u32 levels) const {
-    if (levels > 1u) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *mip_pipeline);
-        u32 prev_w = w;
-        u32 prev_h = h;
-        for (u32 m = 1u; m < levels; ++m) {
+                                      u32 levels, bool mip0_already_read_only) const {
+    if (levels <= 1u) {
+        if (!mip0_already_read_only) {
+            RecordImageBarrier(cmdbuf, target_img, vk::ImageAspectFlagBits::eColor,
+                               vk::ImageLayout::eGeneral,
+                               vk::PipelineStageFlagBits2::eComputeShader,
+                               vk::AccessFlagBits2::eShaderWrite,
+                               vk::ImageLayout::eShaderReadOnlyOptimal,
+                               vk::PipelineStageFlagBits2::eAllCommands,
+                               vk::AccessFlagBits2::eShaderRead, 0u, 1u);
+        }
+        return;
+    }
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *mip_pipeline);
+    u32 prev_w = w;
+    u32 prev_h = h;
+    for (u32 m = 1u; m < levels; ++m) {
+        if (!(m == 1u && mip0_already_read_only)) {
             RecordImageBarrier(cmdbuf, target_img, vk::ImageAspectFlagBits::eColor,
                                vk::ImageLayout::eGeneral,
                                vk::PipelineStageFlagBits2::eComputeShader,
@@ -1362,44 +1404,44 @@ void PortraitStudio::RecordMipPyramid(vk::CommandBuffer cmdbuf, vk::Image target
                                vk::PipelineStageFlagBits2::eComputeShader |
                                    vk::PipelineStageFlagBits2::eFragmentShader,
                                vk::AccessFlagBits2::eShaderRead, m - 1u, 1u);
-
-            const u32 cur_w = std::max(1u, prev_w >> 1u);
-            const u32 cur_h = std::max(1u, prev_h >> 1u);
-            const MipPushConstants mip_push{
-                .src_w = static_cast<s32>(prev_w),
-                .src_h = static_cast<s32>(prev_h),
-                .dst_w = static_cast<s32>(cur_w),
-                .dst_h = static_cast<s32>(cur_h),
-            };
-            const vk::DescriptorImageInfo mip_src{
-                .sampler = VK_NULL_HANDLE,
-                .imageView = sampled_views[m - 1u],
-                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            };
-            const vk::DescriptorImageInfo mip_dst{
-                .sampler = VK_NULL_HANDLE,
-                .imageView = storage_views[m],
-                .imageLayout = vk::ImageLayout::eGeneral,
-            };
-            const std::array<vk::WriteDescriptorSet, 2> writes{{
-                {.dstBinding = 0,
-                 .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eSampledImage,
-                 .pImageInfo = &mip_src},
-                {.dstBinding = 1,
-                 .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eStorageImage,
-                 .pImageInfo = &mip_dst},
-            }};
-            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *mip_pipeline_layout, 0,
-                                        writes);
-            cmdbuf.pushConstants(*mip_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                                 sizeof(mip_push), &mip_push);
-            cmdbuf.dispatch((cur_w + 7u) / 8u, (cur_h + 7u) / 8u, 1u);
-
-            prev_w = cur_w;
-            prev_h = cur_h;
         }
+
+        const u32 cur_w = std::max(1u, prev_w >> 1u);
+        const u32 cur_h = std::max(1u, prev_h >> 1u);
+        const MipPushConstants mip_push{
+            .src_w = static_cast<s32>(prev_w),
+            .src_h = static_cast<s32>(prev_h),
+            .dst_w = static_cast<s32>(cur_w),
+            .dst_h = static_cast<s32>(cur_h),
+        };
+        const vk::DescriptorImageInfo mip_src{
+            .sampler = VK_NULL_HANDLE,
+            .imageView = sampled_views[m - 1u],
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        };
+        const vk::DescriptorImageInfo mip_dst{
+            .sampler = VK_NULL_HANDLE,
+            .imageView = storage_views[m],
+            .imageLayout = vk::ImageLayout::eGeneral,
+        };
+        const std::array<vk::WriteDescriptorSet, 2> writes{{
+            {.dstBinding = 0,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &mip_src},
+            {.dstBinding = 1,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &mip_dst},
+        }};
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *mip_pipeline_layout, 0,
+                                    writes);
+        cmdbuf.pushConstants(*mip_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                             sizeof(mip_push), &mip_push);
+        cmdbuf.dispatch((cur_w + 7u) / 8u, (cur_h + 7u) / 8u, 1u);
+
+        prev_w = cur_w;
+        prev_h = cur_h;
     }
 
     // Transition final mip level from GENERAL -> SHADER_READ_ONLY_OPTIMAL.
@@ -1487,7 +1529,156 @@ void PortraitStudio::Maintenance(Runtime& runtime) {
                 ++it;
             }
         }
+        for (auto& cslot : cached_profile_slots) {
+            if (cslot.image && now_s - cslot.last_used_second > 10 &&
+                (cslot.last_used_tick == 0 || scheduler.IsFree(cslot.last_used_tick))) {
+                destroy_now.push_back(std::move(cslot));
+                cslot = Slot{};
+            }
+        }
     }
+}
+
+PortraitStudioBinding PortraitStudio::TryGetCachedProfileView(
+    const BbPortraitRemaster::RegisteredOffscreenTarget& target, vk::Format view_format, u32 desc_w,
+    u32 desc_h) {
+    if (target.kind != BbPortraitRemaster::TargetKind::Profile ||
+        target.slot_index >= cached_profile_slots.size() || !IsSupportedColorFormat(view_format)) {
+        return {};
+    }
+    BbPortraitRemaster::CachedPortraitPayload cached{};
+    if (!BbPortraitRemaster::GetProfileCacheState(target.slot_index, cached) ||
+        !cached.rgba_pixels || cached.width != desc_w || cached.height != desc_h ||
+        cached.rgba_pixels->size() != std::size_t(cached.width) * cached.height * 4u) {
+        return {};
+    }
+
+    const u32 slot_idx = target.slot_index;
+    const bool srgb = IsSrgbFormat(view_format);
+    bool need_upload = false;
+    vk::Image target_h{};
+    u32 w = 0, h = 0, levels = 1;
+    std::vector<vk::ImageView> storage_views;
+    std::vector<vk::ImageView> sampled_views;
+    vk::ImageView out_view{};
+    std::vector<Slot> destroy_now;
+
+    {
+        std::scoped_lock lk{cache_mutex};
+        auto& slot = cached_profile_slots[slot_idx];
+        const bool payload_changed =
+            !slot.image || slot.width != cached.width || slot.height != cached.height ||
+            !slot.ssaa_locked || slot.cached_upload_gen != cached.cache_gen ||
+            slot.cached_hash_hi != cached.hash_hi || slot.cached_hash_lo != cached.hash_lo;
+        // If replacing an in-flight cached portrait (e.g. after save deletion/reordering), retire
+        // the old HostImage so we never overwrite a VkImage that is still being sampled on GPU.
+        if (payload_changed && slot.image && slot.last_used_tick != 0 &&
+            !scheduler.IsFree(slot.last_used_tick)) {
+            RetireOrDestroyLocked(std::move(slot), destroy_now);
+            slot = Slot{};
+        }
+        if (EnsureSlotOutputImageLocked(slot, cached.width, cached.height, destroy_now)) {
+            out_view = srgb ? *slot.out_view_srgb : *slot.out_view_unorm;
+            if (!slot.ssaa_locked || slot.cached_upload_gen != cached.cache_gen ||
+                slot.cached_hash_hi != cached.hash_hi || slot.cached_hash_lo != cached.hash_lo) {
+                slot.ssaa_locked = true;
+                slot.ssaa_bake_gen = target.bake_generation;
+                slot.cached_upload_gen = cached.cache_gen;
+                slot.cached_hash_hi = cached.hash_hi;
+                slot.cached_hash_lo = cached.hash_lo;
+                need_upload = true;
+                target_h = vk::Image{slot.image.image};
+                w = slot.width;
+                h = slot.height;
+                levels = slot.mip_levels;
+                storage_views.reserve(levels);
+                sampled_views.reserve(levels);
+                for (u32 m = 0; m < levels; ++m) {
+                    storage_views.push_back(*slot.mip_storage_views[m]);
+                    sampled_views.push_back(*slot.mip_sampled_views[m]);
+                }
+            }
+            slot.last_used_tick = scheduler.CurrentTick();
+            slot.last_used_second = CurrentSteadySeconds();
+        }
+    }
+
+    if (out_view && need_upload) {
+        const VkDeviceSize byte_size = cached.rgba_pixels->size();
+        const VkBufferCreateInfo bci{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = byte_size,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        };
+        const VmaAllocationCreateInfo aci{
+            .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        };
+        VkBuffer stg_buf{};
+        VmaAllocation stg_alloc{};
+        VmaAllocationInfo stg_info{};
+        if (vmaCreateBuffer(instance.GetAllocator(), &bci, &aci, &stg_buf, &stg_alloc,
+                            &stg_info) == VK_SUCCESS) {
+            std::memcpy(stg_info.pMappedData, cached.rgba_pixels->data(), byte_size);
+            vmaFlushAllocation(instance.GetAllocator(), stg_alloc, 0, VK_WHOLE_SIZE);
+            scheduler.EndRendering();
+            scheduler.BumpPushConstantsEpoch();
+            scheduler.Record([this, stg_buf, target_img = target_h,
+                              st_views = std::move(storage_views),
+                              sp_views = std::move(sampled_views), w, h,
+                              levels](vk::CommandBuffer cmdbuf) {
+                const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+                RecordImageBarrier(cmdbuf, target_img, vk::ImageAspectFlagBits::eColor,
+                                   vk::ImageLayout::eUndefined, all,
+                                   vk::AccessFlagBits2::eNone,
+                                   vk::ImageLayout::eTransferDstOptimal,
+                                   vk::PipelineStageFlagBits2::eTransfer,
+                                   vk::AccessFlagBits2::eTransferWrite, 0u, 1u);
+                const vk::BufferImageCopy region{
+                    .bufferOffset = 0u,
+                    .bufferRowLength = 0u,
+                    .bufferImageHeight = 0u,
+                    .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+                    .imageOffset = {0, 0, 0},
+                    .imageExtent = {w, h, 1u},
+                };
+                cmdbuf.copyBufferToImage(stg_buf, target_img,
+                                         vk::ImageLayout::eTransferDstOptimal, region);
+                RecordImageBarrier(cmdbuf, target_img, vk::ImageAspectFlagBits::eColor,
+                                   vk::ImageLayout::eTransferDstOptimal,
+                                   vk::PipelineStageFlagBits2::eTransfer,
+                                   vk::AccessFlagBits2::eTransferWrite,
+                                   vk::ImageLayout::eShaderReadOnlyOptimal,
+                                   vk::PipelineStageFlagBits2::eComputeShader |
+                                       vk::PipelineStageFlagBits2::eFragmentShader,
+                                   vk::AccessFlagBits2::eShaderRead, 0u, 1u);
+                if (levels > 1u) {
+                    RecordImageBarrier(cmdbuf, target_img, vk::ImageAspectFlagBits::eColor,
+                                       vk::ImageLayout::eUndefined, all,
+                                       vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
+                                       vk::PipelineStageFlagBits2::eComputeShader,
+                                       vk::AccessFlagBits2::eShaderWrite, 1u, levels - 1u);
+                }
+                RecordMipPyramid(cmdbuf, target_img, st_views, sp_views, w, h, levels,
+                                 /*mip0_already_read_only=*/true);
+            });
+            scheduler.DeferOperation([allocator = instance.GetAllocator(), stg_buf, stg_alloc]() {
+                vmaDestroyBuffer(allocator, stg_buf, stg_alloc);
+            });
+            std::scoped_lock lk{cache_mutex};
+            cached_profile_slots[slot_idx].last_used_tick = scheduler.CurrentTick();
+        } else {
+            std::scoped_lock lk{cache_mutex};
+            cached_profile_slots[slot_idx].ssaa_locked = false;
+            cached_profile_slots[slot_idx].cached_upload_gen = ~0u;
+            out_view = VK_NULL_HANDLE;
+        }
+    }
+    if (out_view) {
+        return PortraitStudioBinding{out_view, *trilinear_sampler};
+    }
+    return {};
 }
 
 PortraitStudioBinding PortraitStudio::ProcessAndGetView(
@@ -1501,136 +1692,14 @@ PortraitStudioBinding PortraitStudio::ProcessAndGetView(
 
     // Step 5 & Step 4: Load Game portraits (SYSTEX_Menu_Profile00..09).
     if (target.kind == BbPortraitRemaster::TargetKind::Profile) {
-        // Step 5: Persistent disk cache hit -> upload 512x512 RGBA8 straight into slot.image mip 0
-        // + premul mipmaps on Frame 1 (0 ms FaceGen, zero 3D offscreen draws!).
-        BbPortraitRemaster::CachedPortraitPayload cached{};
-        if (BbPortraitRemaster::GetProfileCacheState(target.slot_index, cached) &&
-            cached.rgba_pixels && cached.width == image.info.size.width &&
-            cached.height == image.info.size.height &&
-            cached.rgba_pixels->size() == std::size_t(cached.width) * cached.height * 4u) {
-            const u64 uid = image.image_uid;
-            const bool srgb = IsSrgbFormat(info.format);
-            bool need_upload = false;
-            vk::Image target_h{};
-            u32 w = 0, h = 0, levels = 1;
-            std::vector<vk::ImageView> storage_views;
-            std::vector<vk::ImageView> sampled_views;
-            vk::ImageView out_view{};
-
-            {
-                std::scoped_lock lk{cache_mutex};
-                auto& slot = slots[uid];
-                if (EnsureSlotViews(slot, image, info)) {
-                    out_view = srgb ? *slot.out_view_srgb : *slot.out_view_unorm;
-                    if (!slot.ssaa_locked || slot.cached_upload_gen != cached.cache_gen ||
-                        slot.cached_hash_hi != cached.hash_hi ||
-                        slot.cached_hash_lo != cached.hash_lo) {
-                        slot.ssaa_locked = true;
-                        slot.ssaa_bake_gen = target.bake_generation;
-                        slot.cached_upload_gen = cached.cache_gen;
-                        slot.cached_hash_hi = cached.hash_hi;
-                        slot.cached_hash_lo = cached.hash_lo;
-                        slot.processed_write_tick = image.gpu_write_tick;
-                        need_upload = true;
-                        target_h = vk::Image{slot.image.image};
-                        w = slot.width;
-                        h = slot.height;
-                        levels = slot.mip_levels;
-                        storage_views.reserve(levels);
-                        sampled_views.reserve(levels);
-                        for (u32 m = 0; m < levels; ++m) {
-                            storage_views.push_back(*slot.mip_storage_views[m]);
-                            sampled_views.push_back(*slot.mip_sampled_views[m]);
-                        }
-                    }
-                    slot.last_used_tick = scheduler.CurrentTick();
-                    slot.last_used_second = CurrentSteadySeconds();
-                } else {
-                    slots.erase(uid);
-                }
-            }
-
-            if (out_view && need_upload) {
-                const VkDeviceSize byte_size = cached.rgba_pixels->size();
-                const VkBufferCreateInfo bci{
-                    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                    .size = byte_size,
-                    .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                };
-                const VmaAllocationCreateInfo aci{
-                    .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                             VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-                    .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                };
-                VkBuffer stg_buf{};
-                VmaAllocation stg_alloc{};
-                VmaAllocationInfo stg_info{};
-                if (vmaCreateBuffer(instance.GetAllocator(), &bci, &aci, &stg_buf, &stg_alloc,
-                                    &stg_info) == VK_SUCCESS) {
-                    std::memcpy(stg_info.pMappedData, cached.rgba_pixels->data(), byte_size);
-                    vmaFlushAllocation(instance.GetAllocator(), stg_alloc, 0, VK_WHOLE_SIZE);
-                    scheduler.EndRendering();
-                    scheduler.BumpPushConstantsEpoch();
-                    scheduler.Record([this, stg_buf, target_img = target_h,
-                                      st_views = std::move(storage_views),
-                                      sp_views = std::move(sampled_views), w, h,
-                                      levels](vk::CommandBuffer cmdbuf) {
-                        const auto all = vk::PipelineStageFlagBits2::eAllCommands;
-                        RecordImageBarrier(cmdbuf, target_img, vk::ImageAspectFlagBits::eColor,
-                                           vk::ImageLayout::eUndefined, all,
-                                           vk::AccessFlagBits2::eNone,
-                                           vk::ImageLayout::eTransferDstOptimal,
-                                           vk::PipelineStageFlagBits2::eTransfer,
-                                           vk::AccessFlagBits2::eTransferWrite, 0u, 1u);
-                        const vk::BufferImageCopy region{
-                            .bufferOffset = 0u,
-                            .bufferRowLength = 0u,
-                            .bufferImageHeight = 0u,
-                            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
-                            .imageOffset = {0, 0, 0},
-                            .imageExtent = {w, h, 1u},
-                        };
-                        cmdbuf.copyBufferToImage(stg_buf, target_img,
-                                                 vk::ImageLayout::eTransferDstOptimal, region);
-                        RecordImageBarrier(cmdbuf, target_img, vk::ImageAspectFlagBits::eColor,
-                                           vk::ImageLayout::eTransferDstOptimal,
-                                           vk::PipelineStageFlagBits2::eTransfer,
-                                           vk::AccessFlagBits2::eTransferWrite,
-                                           vk::ImageLayout::eGeneral,
-                                           vk::PipelineStageFlagBits2::eComputeShader,
-                                           vk::AccessFlagBits2::eShaderRead |
-                                               vk::AccessFlagBits2::eShaderWrite,
-                                           0u, 1u);
-                        if (levels > 1u) {
-                            RecordImageBarrier(cmdbuf, target_img, vk::ImageAspectFlagBits::eColor,
-                                               vk::ImageLayout::eUndefined, all,
-                                               vk::AccessFlagBits2::eNone,
-                                               vk::ImageLayout::eGeneral,
-                                               vk::PipelineStageFlagBits2::eComputeShader,
-                                               vk::AccessFlagBits2::eShaderWrite, 1u, levels - 1u);
-                        }
-                        RecordMipPyramid(cmdbuf, target_img, st_views, sp_views, w, h, levels);
-                    });
-                    scheduler.DeferOperation([allocator = instance.GetAllocator(), stg_buf,
-                                              stg_alloc]() {
-                        vmaDestroyBuffer(allocator, stg_buf, stg_alloc);
-                    });
-                    std::scoped_lock lk{cache_mutex};
-                    if (auto it = slots.find(uid); it != slots.end()) {
-                        it->second.last_used_tick = scheduler.CurrentTick();
-                    }
-                } else {
-                    std::scoped_lock lk{cache_mutex};
-                    if (auto it = slots.find(uid); it != slots.end()) {
-                        it->second.ssaa_locked = false;
-                        it->second.cached_upload_gen = ~0u;
-                    }
-                    out_view = VK_NULL_HANDLE;
-                }
-            }
-            if (out_view) {
-                return PortraitStudioBinding{out_view, *trilinear_sampler};
-            }
+        // Step 5: Persistent disk cache hit -> upload 512x512 RGBA8 straight into dedicated
+        // cached_profile_slots[slot_index] mip 0 + premul mipmaps on Frame 1 (0 ms FaceGen,
+        // zero 3D offscreen draws, immune to TextureCache aliasing).
+        const u32 expected_w = target.gpu_w ? target.gpu_w : image.info.size.width;
+        const u32 expected_h = target.gpu_h ? target.gpu_h : image.info.size.height;
+        if (const auto cached_binding =
+                TryGetCachedProfileView(target, info.format, expected_w, expected_h)) {
+            return cached_binding;
         }
 
         // Step 4: Serve locked 16x Halton SSAA result immediately, or accumulate current phase!
@@ -1680,10 +1749,11 @@ PortraitStudioBinding PortraitStudio::ProcessAndGetView(
     vk::ImageView out_view{};
     bool log_first = false;
 
+    std::vector<Slot> destroy_now;
     {
         std::scoped_lock lk{cache_mutex};
         auto& slot = slots[uid];
-        if (!EnsureSlotViews(slot, image, info)) {
+        if (!EnsureSlotViews(slot, image, info, destroy_now)) {
             slots.erase(uid);
             return {};
         }

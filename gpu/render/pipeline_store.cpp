@@ -1519,14 +1519,50 @@ void PipelineCache::WarmUp() {
     prewarm_done_items.store(0u, std::memory_order_relaxed);
     prewarm_total_items.store(static_cast<u32>(total_items), std::memory_order_relaxed);
 
+    u32 max_pso_workers = io_workers;
+    if (!had_driver_cache) {
+        max_pso_workers = std::min(max_pso_workers, 8u);
+#ifdef _WIN32
+        if (instance.GetVendorID() == 0x10deu) {
+            max_pso_workers = std::min(max_pso_workers, 4u);
+        }
+#endif
+    }
+    if (const char* env = std::getenv("BB_BAKE_PSO_THREADS"); env && env[0]) {
+        const int parsed = std::atoi(env);
+        if (parsed >= 1) {
+            max_pso_workers = std::clamp(static_cast<u32>(parsed), 1u, io_workers);
+        }
+    }
     const u32 num_workers =
         total_items < 8
             ? 1u
-            : std::min<u32>(io_workers, static_cast<u32>(total_items));
+            : std::min<u32>(max_pso_workers, static_cast<u32>(total_items));
+
+    // When rebuilding a cold driver VkPipelineCache (!had_driver_cache), isolate each worker
+    // with its own local VkPipelineCache and merge once after joining to prevent driver-side
+    // shared-cache races (e.g. NVIDIA Windows nvgpucomp64.dll 621.xx).
+    const bool use_local_caches = !had_driver_cache && num_workers > 1u;
+    std::vector<vk::UniquePipelineCache> local_caches;
+    if (use_local_caches) {
+        local_caches.reserve(num_workers);
+        for (u32 t = 0; t < num_workers; ++t) {
+            auto [res, cache] = instance.GetDevice().createPipelineCacheUnique({});
+            if (res == vk::Result::eSuccess) {
+                local_caches.push_back(std::move(cache));
+            } else {
+                local_caches.emplace_back();
+            }
+        }
+    }
 
     std::atomic<size_t> next_idx{0};
     std::atomic<u32> parallel_damaged{0};
-    const auto worker_fn = [&] {
+    const auto worker_fn = [&](u32 tid) {
+        const vk::PipelineCache worker_cache =
+            (use_local_caches && tid < local_caches.size() && local_caches[tid])
+                ? *local_caches[tid]
+                : *pipeline_cache;
         for (;;) {
             if (parallel_damaged.load(std::memory_order_relaxed) != 0) {
                 return;
@@ -1539,12 +1575,12 @@ void PipelineCache::WarmUp() {
                 if (idx < num_compute) {
                     auto& item = compute_items[idx];
                     item.built = std::make_unique<ComputePipeline>(
-                        instance, scheduler, desc_heap, profile, *pipeline_cache, item.key,
+                        instance, scheduler, desc_heap, profile, worker_cache, item.key,
                         *item.info, item.module, item.sdata, true);
                 } else {
                     auto& item = graphics_items[idx - num_compute];
                     item.built = std::make_unique<GraphicsPipeline>(
-                        instance, scheduler, desc_heap, profile, item.key, *pipeline_cache,
+                        instance, scheduler, desc_heap, profile, item.key, worker_cache,
                         item.infos, item.runtime_infos, item.fetch_shader, item.modules,
                         item.sdata, true);
                 }
@@ -1583,16 +1619,29 @@ void PipelineCache::WarmUp() {
     };
 
     if (num_workers <= 1) {
-        worker_fn();
+        worker_fn(0u);
     } else {
         std::vector<std::thread> workers;
         workers.reserve(num_workers);
         for (u32 t = 0; t < num_workers; ++t) {
-            workers.emplace_back(worker_fn);
+            workers.emplace_back(worker_fn, t);
         }
         for (auto& w : workers) {
             w.join();
         }
+    }
+    if (use_local_caches && pipeline_cache) {
+        std::vector<vk::PipelineCache> raw;
+        raw.reserve(local_caches.size());
+        for (const auto& c : local_caches) {
+            if (c) {
+                raw.push_back(*c);
+            }
+        }
+        if (!raw.empty()) {
+            (void)instance.GetDevice().mergePipelineCaches(*pipeline_cache, raw);
+        }
+        local_caches.clear();
     }
 
     if (parallel_damaged.load(std::memory_order_relaxed) != 0) {

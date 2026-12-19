@@ -51,6 +51,14 @@ public:
                    VideoCore::TextureCache& texture_cache);
     ~PortraitStudio();
 
+    /// Step 5 direct disk-cache portrait binding (`SYSTEX_Menu_Profile00..09`): serves the cached
+    /// `512x512` 16x SSAA portrait directly by `target.slot_index`, completely independent of
+    /// `TextureCache::Image` (immune to stale gameplay VRAM overlaps and avoids 1 MiB garbage
+    /// guest uploads). Returns empty binding on cache miss so callers proceed to live rendering.
+    [[nodiscard]] PortraitStudioBinding TryGetCachedProfileView(
+        const BbPortraitRemaster::RegisteredOffscreenTarget& target, vk::Format view_format,
+        u32 desc_w, u32 desc_h);
+
     /// Processes a registered `SYSTEX_Menu_*` offscreen image (if its `gpu_write_tick` or live
     /// AA/sharpness settings changed) and returns its antialiased, mipmapped `VkImageView` +
     /// trilinear sampler. Returns empty binding to pass the raw guest image through untouched
@@ -231,8 +239,9 @@ private:
 
     [[nodiscard]] TemporalMode ResolveChrMakeTemporalMode() const noexcept;
     [[nodiscard]] bool IsProfileSsaaActive() const noexcept;
+    bool EnsureSlotOutputImageLocked(Slot& slot, u32 w, u32 h, std::vector<Slot>& destroy_now);
     bool EnsureSlotViews(Slot& slot, VideoCore::Image& src_image,
-                         const VideoCore::ImageViewInfo& info);
+                         const VideoCore::ImageViewInfo& info, std::vector<Slot>& destroy_now);
     bool EnsureSlotSsaaAccum(Slot& slot);
     bool AccumulateProfileSample(Runtime& runtime, VideoCore::Image& image,
                                  const VideoCore::ImageViewInfo& info,
@@ -244,7 +253,7 @@ private:
     void RecordMipPyramid(vk::CommandBuffer cmdbuf, vk::Image target_img,
                           const std::vector<vk::ImageView>& storage_views,
                           const std::vector<vk::ImageView>& sampled_views, u32 w, u32 h,
-                          u32 levels) const;
+                          u32 levels, bool mip0_already_read_only = false) const;
     void RetireOrDestroyLocked(Slot&& slot, std::vector<Slot>& destroy_now);
 
     const Instance& instance;
@@ -281,6 +290,7 @@ private:
 
     std::mutex cache_mutex;
     std::unordered_map<u64, Slot> slots;
+    std::array<Slot, ProfileSsaaState::kMaxSlots> cached_profile_slots{};
     std::vector<Slot> retired;
     bool logged_first_dispatch = false;
 };

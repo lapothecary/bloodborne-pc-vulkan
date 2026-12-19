@@ -5013,18 +5013,29 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 buffer_infos.size() >= 2u && comp_img_count == 6u) {
                 ensure_color_ro(comp_ps_imgs[0], comp_ps_layouts[0]);
                 ensure_color_ro(comp_ps_imgs[2], comp_ps_layouts[2]);
-                ensure_color_ro(comp_ps_imgs[3], comp_ps_layouts[3]);
-                ensure_color_ro(comp_ps_imgs[5], comp_ps_layouts[5]);
+                vk::ImageView ssgi_normal_view = VK_NULL_HANDLE;
+                vk::ImageLayout ssgi_normal_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+                if (native_ssr_inputs.valid && native_ssr_inputs.normal_view) {
+                    for (u32 ci = 0u; ci < comp_img_count; ++ci) {
+                        if (comp_ps_imgs[ci] == native_ssr_inputs.normal_view) {
+                            native_ssr_inputs.normal_layout = comp_ps_layouts[ci];
+                        }
+                    }
+                    ensure_color_ro(native_ssr_inputs.normal_view, native_ssr_inputs.normal_layout,
+                                    native_ssr_inputs.img_ids[2], native_ssr_inputs.img_uids[2]);
+                    ssgi_normal_view = native_ssr_inputs.normal_view;
+                    ssgi_normal_layout = native_ssr_inputs.normal_layout;
+                }
                 // SwStage::Fragment (0) is bound before SwStage::Vertex (3):
                 // buffer_infos[0] = ps_32e47788 ssbo_1 (fog), buffer_infos[1] = ssbo_2 (invViewProj).
                 constexpr u32 ssbo2_slot = 1u;
                 const u32 d1_dw = static_cast<u32>(push_data.buf_offsets[ssbo2_slot]) >> 2u;
                 native_postfx->ExecuteHalfResSsgi(
                     cb0_img, state.color_attachments[0].image_view,
-                    comp_ps_imgs[0], comp_ps_imgs[1], comp_ps_imgs[2], comp_ps_imgs[3],
-                    comp_ps_imgs[5], buffer_infos[ssbo2_slot], d1_dw, proxy_img, proxy_w, proxy_h,
+                    comp_ps_imgs[0], comp_ps_imgs[1], comp_ps_imgs[2], ssgi_normal_view,
+                    buffer_infos[ssbo2_slot], d1_dw, proxy_img, proxy_w, proxy_h,
                     comp_ps_layouts[1], comp_ps_layouts[0], comp_ps_layouts[2],
-                    comp_ps_layouts[3], comp_ps_layouts[5]);
+                    ssgi_normal_layout);
                 bound_graphics_pipeline = nullptr;
                 bound_graphics_epoch = 0;
                 bound_bucket_pipeline.fill(nullptr);
@@ -5887,7 +5898,10 @@ u8 Rasterizer::ComputeFullscreenOverwriteMask(const GraphicsPipeline* pipeline,
 
 void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
                                              const RenderState& state) {
-    if (!pipeline || !native_ssr || BbSettings::EffectiveSsrMode() <= 0 ||
+    const bool need_ssr = native_ssr && BbSettings::EffectiveSsrMode() > 0;
+    const bool need_ssgi =
+        native_postfx && BbSettings::Get().ssgi_enabled.load(std::memory_order_relaxed);
+    if (!pipeline || (!need_ssr && !need_ssgi) ||
         state.num_color_attachments == 0u || !cb_descs[0].first) {
         return;
     }

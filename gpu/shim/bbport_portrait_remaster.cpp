@@ -130,6 +130,43 @@ std::mutex g_registry_mutex;
 std::array<OffscreenRegistryEntry, kMaxOffscreenRegistry> g_registry{};
 u32 g_registry_cursor = 0;
 
+// Lock-free 4-slot ring snapshot + 256-bit Bloom filter of active `PortraitStudio`-managed GPU VAs
+// so `Rasterizer` fast paths and `TextureCache::ResolveOverlap` reject non-portraits in ~1-2 ns
+// without taking `g_registry_mutex`.
+struct FastAddrSnapshot {
+    std::array<u64, 4> bloom{};
+    std::array<u64, kMaxOffscreenRegistry> addrs{};
+    u32 count = 0;
+};
+std::array<FastAddrSnapshot, 4> g_fast_snaps{};
+std::atomic<u32> g_fast_snap_idx{0};
+std::atomic<u32> g_registry_epoch{1};
+
+inline u64 HashPortraitAddr(u64 gpu_addr) noexcept {
+    return (gpu_addr >> 12) * 0x9e3779b97f4a7c15ull;
+}
+
+void RebuildFastAddrSnapshotLocked() noexcept {
+    const u32 next_idx = (g_fast_snap_idx.load(std::memory_order_relaxed) + 1u) & 3u;
+    auto& dst = g_fast_snaps[next_idx];
+    dst.bloom = {};
+    u32 n = 0;
+    for (const auto& e : g_registry) {
+        if (e.info.gnm_tex_addr != 0ull && e.info.kind != TargetKind::Unknown &&
+            e.info.kind != TargetKind::RankingBody) {
+            const u64 addr = e.info.gnm_tex_addr;
+            dst.addrs[n++] = addr;
+            const u64 h = HashPortraitAddr(addr);
+            const u64 mask = (1ull << ((h >> 52) & 63u)) | (1ull << ((h >> 46) & 63u));
+            dst.bloom[(h >> 58) & 3u] |= mask;
+        }
+    }
+    dst.count = n;
+    g_fast_snap_idx.store(next_idx, std::memory_order_release);
+    g_has_registered_gpu_targets.store(n != 0u, std::memory_order_release);
+    g_registry_epoch.fetch_add(1u, std::memory_order_release);
+}
+
 // Step 5: Persistent disk portrait cache (`user/cache/<serial>/portraits/<hash32>.bbp`).
 // Verified exact 357 boot-invariant appearance bytes on CSMenuProfileModelRend (SetEquipData
 // 0x1db4340..0x1db4725 + CopyEquipSummary 0x14d7f60 + CopyField 0x1a8bd80):
@@ -659,6 +696,7 @@ void PS4_SYSV_ABI OnMenuModelRendCtor(u64, const Core::GuestRegisterSnapshot* re
     if (kind != TargetKind::Unknown) {
         std::lock_guard<std::mutex> lk(g_registry_mutex);
         auto& entry = GetOrCreateRegistryByNameLocked(name_buf);
+        const bool had_addr = (entry.info.gnm_tex_addr != 0ull);
         entry.info.kind = kind;
         entry.info.slot_index = slot_index;
         entry.info.logical_w = lw ? lw : orig_w;
@@ -666,6 +704,12 @@ void PS4_SYSV_ABI OnMenuModelRendCtor(u64, const Core::GuestRegisterSnapshot* re
         entry.info.gpu_w = new_w;
         entry.info.gpu_h = new_h;
         entry.info.model_rend = r->rdi;
+        // Clear any stale GPU VA from a previous Title/Menu lifecycle before the new offscreen
+        // target is published so recycled gameplay VRAM at the old address cannot alias this slot.
+        entry.info.gnm_tex_addr = 0ull;
+        if (had_addr) {
+            RebuildFastAddrSnapshotLocked();
+        }
     }
 
     if (new_w != orig_w || new_h != orig_h) {
@@ -1077,6 +1121,13 @@ void PS4_SYSV_ABI OnScaleformSysTexImageCreated(u64 image_base,
     if (gnm_addr != 0ull) {
         std::lock_guard<std::mutex> lk(g_registry_mutex);
         auto& entry = GetOrCreateRegistryByNameLocked(name_buf);
+        // Clear any stale duplicate ownership of `gnm_addr` on another menu slot whose memory was
+        // freed and reassigned to this target.
+        for (auto& other : g_registry) {
+            if (&other != &entry && other.info.gnm_tex_addr == gnm_addr) {
+                other.info.gnm_tex_addr = 0ull;
+            }
+        }
         entry.info.kind = kind;
         entry.info.slot_index = slot_index;
         entry.info.logical_w = logical_w ? logical_w : gpu_w;
@@ -1084,7 +1135,7 @@ void PS4_SYSV_ABI OnScaleformSysTexImageCreated(u64 image_base,
         entry.info.gpu_w = gpu_w;
         entry.info.gpu_h = gpu_h;
         entry.info.gnm_tex_addr = gnm_addr;
-        g_has_registered_gpu_targets.store(true, std::memory_order_release);
+        RebuildFastAddrSnapshotLocked();
     }
 
     if (!g_remaster_enabled.load(std::memory_order_relaxed) || kind == TargetKind::RankingBody) {
@@ -1525,6 +1576,29 @@ void NotifyProfileSsaaComplete(u32 slot_index) noexcept {
 
 bool HasRegisteredTargets() noexcept {
     return g_has_registered_gpu_targets.load(std::memory_order_acquire);
+}
+
+bool IsRegisteredTargetFast(u64 gpu_addr) noexcept {
+    if (gpu_addr == 0ull || !g_has_registered_gpu_targets.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const auto& snap = g_fast_snaps[g_fast_snap_idx.load(std::memory_order_acquire) & 3u];
+    const u64 h = HashPortraitAddr(gpu_addr);
+    const u64 mask = (1ull << ((h >> 52) & 63u)) | (1ull << ((h >> 46) & 63u));
+    if ((snap.bloom[(h >> 58) & 3u] & mask) != mask) [[likely]] {
+        return false;
+    }
+    const u32 n = snap.count;
+    for (u32 i = 0; i < n; ++i) {
+        if (snap.addrs[i] == gpu_addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+u32 RegistrationEpoch() noexcept {
+    return g_registry_epoch.load(std::memory_order_relaxed);
 }
 
 bool LookupTargetByGpuAddr(u64 gpu_addr, RegisteredOffscreenTarget& out) noexcept {

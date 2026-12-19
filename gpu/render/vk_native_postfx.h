@@ -52,20 +52,20 @@ public:
                           u32 proxy_w = 0u, u32 proxy_h = 0u);
     void InvalidateOpaqueHdr() noexcept { opaque_hdr_valid = false; }
 
-    /// Runs Half-Res L2-resident 16-tap HBIL SSGI + Full-Res depth-aware bilateral upsample
-    /// directly onto `hdr_image` (or its active reduced proxy) right after `ps_32e47788_atmos_fog`.
+    /// Runs Vulkan 1.3 SSGI v3 (Single-Pass 4-Mip LDS SPD + Real-Normal 24-tap HBIL + 2-Pass
+    /// Depth+Normal A-Trous + Pure Additive Upsample) onto `hdr_image` right after `ps_32e47788`.
     void ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView hdr_view,
                             vk::ImageView g0_view, vk::ImageView depth_view,
-                            vk::ImageView g2_view, vk::ImageView diff_view,
-                            vk::ImageView amb_view, const vk::DescriptorBufferInfo& ssbo2_info,
-                            u32 d1_dword_offset, vk::Image proxy_img = VK_NULL_HANDLE,
-                            u32 proxy_w = 0u, u32 proxy_h = 0u,
+                            vk::ImageView g2_view, vk::ImageView normal_view,
+                            const vk::DescriptorBufferInfo& ssbo2_info, u32 d1_dword_offset,
+                            vk::Image proxy_img = VK_NULL_HANDLE, u32 proxy_w = 0u,
+                            u32 proxy_h = 0u,
                             vk::ImageLayout depth_layout =
                                 vk::ImageLayout::eDepthStencilReadOnlyOptimal,
                             vk::ImageLayout g0_layout = vk::ImageLayout::eShaderReadOnlyOptimal,
                             vk::ImageLayout g2_layout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::ImageLayout diff_layout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::ImageLayout amb_layout = vk::ImageLayout::eShaderReadOnlyOptimal);
+                            vk::ImageLayout normal_layout =
+                                vk::ImageLayout::eShaderReadOnlyOptimal);
 
     /// Releases intermediate VRAM targets for any NativePostFX effects currently disabled in
     /// settings so toggling Bloom / Heat Haze / SSGI / Motion Blur / DoF / HDR10 Off reclaims VRAM.
@@ -98,6 +98,7 @@ private:
     vk::Pipeline GetOrCreateSsgiUpsamplePipeline(vk::Format color_format);
 
     static constexpr u32 kMaxBloomMips = 8u;
+    static constexpr u32 kSsgiPyramidMips = 4u;
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -133,16 +134,16 @@ private:
     vk::Image opaque_hdr_src_vk = VK_NULL_HANDLE;
     bool opaque_hdr_valid = false;
 
-    VideoCore::HostImage ssgi_rad_mip0;
-    vk::UniqueImageView ssgi_rad_mip0_view;
-    VideoCore::HostImage ssgi_rad_mip1;
-    vk::UniqueImageView ssgi_rad_mip1_view;
+    VideoCore::HostImage ssgi_rad_pyramid;
+    vk::UniqueImageView ssgi_rad_full_view;
+    std::array<vk::UniqueImageView, kSsgiPyramidMips> ssgi_rad_mip_views;
+    std::array<vk::Extent2D, kSsgiPyramidMips> ssgi_rad_mip_extents{};
+    u32 ssgi_rad_mips = 0u;
     VideoCore::HostImage ssgi_raw_img;
     vk::UniqueImageView ssgi_raw_view;
     VideoCore::HostImage ssgi_denoise_img;
     vk::UniqueImageView ssgi_denoise_view;
     vk::Extent2D ssgi_half_extent{};
-    vk::Extent2D ssgi_quarter_extent{};
 
     VideoCore::HostImage mb_vel_img;
     vk::UniqueImageView mb_vel_view;

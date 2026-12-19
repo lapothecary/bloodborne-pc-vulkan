@@ -9,6 +9,7 @@
 
 #include "bbcoop_api.h"
 #include "bbport_button_prompts.h"
+#include "bbport_portrait_remaster.h"
 #include "bbport_portraits.h"
 #include "bbport_settings.h"
 #include "common/assert.h"
@@ -159,6 +160,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     ASSERT(info.guest_address != 0);
     std::scoped_lock lock{mutex};
 
+    const bool is_portrait_target = BbPortraitRemaster::IsRegisteredTargetFast(info.guest_address);
+
     // A remembered result: an exact match stays valid while that image is registered with the
     // same description, a resolved overlap (a view into another image) until any registration
     // changes.
@@ -173,7 +176,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                image.info.guest_size == info.guest_size && image.info.size == info.size &&
                image.info.pixel_format == info.pixel_format;
     };
-    if ((found.generation == registry_generation.load(std::memory_order_relaxed) ||
+    if (!is_portrait_target &&
+        (found.generation == registry_generation.load(std::memory_order_relaxed) ||
          still_exact()) &&
         found.address == info.guest_address && found.size == info.guest_size &&
         found.extent == info.size && found.format == info.pixel_format &&
@@ -193,6 +197,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
 
     // V3.2: O(1) lookup for pre-uploaded .tpf/.gnf asset textures without walking ImageRegistry pages.
+    if (!is_portrait_target)
     if (const auto it = direct_assets_by_addr.find(info.guest_address);
         it != direct_assets_by_addr.end()) {
         if (!slot_images.is_allocated(it->second) ||
@@ -240,7 +245,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // type (but for 1x1x1 images); the last one wins.
     ImageId image_id{};
     for (const ImageId id : overlapping) {
-        const ImageInfo& cached = slot_images[id].info;
+        const Image& cand = slot_images[id];
+        const ImageInfo& cached = cand.info;
+        if (is_portrait_target && True(cand.flags & ImageFlagBits::DirectImmutable)) {
+            continue;
+        }
         if (cached.guest_address == info.guest_address && cached.guest_size == info.guest_size &&
             cached.size == info.size && cached.resources.Covers(info.resources) &&
             IsVulkanFormatCompatible(cached.pixel_format, info.pixel_format) &&
@@ -401,8 +410,19 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& info
     Image& cached = slot_images[cache_id];
     const ImageInfo& old = cached.info;
     const bool stale = CurrentTick() - cached.LastAccessTick() > TicksBeforeRemoval;
+    const bool is_portrait_target = BbPortraitRemaster::IsRegisteredTargetFast(info.guest_address);
 
     if (info.guest_address == old.guest_address) {
+        // Standalone offscreen SYSTEX_Menu_* portrait targets allocated in freed gameplay VRAM
+        // must never alias a larger/different-extent or immutable gameplay asset at the same VA.
+        if (is_portrait_target &&
+            (old.size != info.size || old.resources != info.resources ||
+             True(cached.flags & ImageFlagBits::DirectImmutable))) {
+            if (stale || True(cached.flags & ImageFlagBits::DirectImmutable)) {
+                FreeImage(cache_id);
+            }
+            return {merged_id, -1, -1};
+        }
         // Different block layouts at one address: most likely memory reused from a pool.
         if (info.BlockDim() != old.BlockDim() ||
             info.num_bits * info.num_samples != old.num_bits * old.num_samples) {
@@ -500,6 +520,14 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& info
     }
 
     if (info.guest_address > old.guest_address) {
+        // A registered SYSTEX_Menu_* offscreen target is always a standalone surface, never a
+        // mip/slice subresource of an older gameplay image whose pool memory was reclaimed.
+        if (is_portrait_target) {
+            if (stale || True(cached.flags & ImageFlagBits::DirectImmutable)) {
+                FreeImage(cache_id);
+            }
+            return {{}, -1, -1};
+        }
         // The requested image may be a subresource of the cached one.
         if (const s32 mip = info.MipOf(old); mip >= 0) {
             if (const s32 slice = info.SliceOf(old, mip); slice >= 0) {

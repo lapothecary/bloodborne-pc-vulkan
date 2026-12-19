@@ -169,9 +169,9 @@ void main() {
         float d_min_raw = min(min(rd0, rd1), min(rd2, rd3));
         // When render depth is lower-res than DLSS/FSR output (e.g. 854x480 -> 2560x1440),
         // sub-pixel twigs (0.33 render-px wide) can slip between 2x2 depth samples on some jitter
-        // phases. Sample a +/-2 render-px cross ONLY when coc_max > 0.0014 (exact precondition of
+        // phases. Sample a +/-2 render-px cross ONLY when coc_max > 0.00090 (exact precondition of
         // the foreground silhouette snap below), skipping 12 fetches on all sharp pixels.
-        if (coc_max > 0.0014 && (depth_dim.x < int(u.dims_flags.z) || depth_dim.y < int(u.dims_flags.w))) {
+        if (coc_max > 0.00090 && (depth_dim.x < int(u.dims_flags.z) || depth_dim.y < int(u.dims_flags.w))) {
             const ivec2 dc = clamp(ivec2(round(dpos)), ivec2(0), depth_max);
             d_min_raw = min(d_min_raw, texelFetch(sampler2D(depth_tex, linear_samp), clamp(dc + ivec2(-1,  0), ivec2(0), depth_max), 0).r);
             d_min_raw = min(d_min_raw, texelFetch(sampler2D(depth_tex, linear_samp), clamp(dc + ivec2( 1,  0), ivec2(0), depth_max), 0).r);
@@ -194,7 +194,7 @@ void main() {
     // only blurred foreground bleed (bokeh.a > 0) can blend over sharp_rgb. Since bokeh.a >= 0,
     // a single hardware bilinear probe < 1e-4 guarantees all 4 bokeh taps have zero near bleed.
     if (full_coc > -0.00018 && full_coc < 0.00018 &&
-        !(reduced_or_jittered && coc_max > 0.0014)) {
+        !(reduced_or_jittered && coc_max > 0.00090)) {
         const vec2 half_uv = (vec2(px) + 0.5) / max(vec2(u.dims_flags.zw), vec2(1.0));
         const float near_bleed_probe = textureLod(sampler2D(bokeh_tex, linear_samp), half_uv, 0.0).a;
         if (near_bleed_probe < 1e-4) {
@@ -250,8 +250,8 @@ void main() {
     // DLSS-reconstructed thin twigs/leaves or Hunter hat in front of blurred sky/moon/pillars):
     // keeps 100% crisp full-res foreground edges even when a 1px twig falls between low-res depth
     // samples, while background sky/moon/pillar bokeh stays silky smooth.
-    if (reduced_or_jittered && (coc_max - coc_closest) > 0.0007 &&
-        coc_closest > -0.0005 && coc_closest < 0.0010 && coc_max > 0.0014) {
+    if (reduced_or_jittered && (coc_max - coc_closest) > 0.00045 &&
+        coc_closest > -0.00035 && coc_closest < 0.00065 && coc_max > 0.00090) {
         const mediump vec3 bk_rgb = max(bokeh.rgb, vec3(0.0));
         const mediump float l_sharp = dot(sharp_rgb, vec3(0.2126, 0.7152, 0.0722));
         const mediump float l_bokeh = dot(bk_rgb, vec3(0.2126, 0.7152, 0.0722));

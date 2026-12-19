@@ -594,6 +594,14 @@ void NotifyProfileSsaaComplete(std::uint32_t slot_index) noexcept;
 /// Fast lock-free check whether any offscreen `SYSTEX_Menu_*` GPU addresses have been registered.
 [[nodiscard]] bool HasRegisteredTargets() noexcept;
 
+/// Ultra-fast lock-free check (~1-2 ns Bloom + snapshot scan, zero mutex) whether `gpu_addr` is
+/// currently a registered `SYSTEX_Menu_*` offscreen portrait target handled by `PortraitStudio`.
+[[nodiscard]] bool IsRegisteredTargetFast(std::uint64_t gpu_addr) noexcept;
+
+/// Monotonic epoch bumped whenever any `SYSTEX_Menu_*` GPU VA is registered, moved, or cleared,
+/// allowing `Rasterizer` texture-set caches to drop stale gameplay entries at recycled addresses.
+[[nodiscard]] std::uint32_t RegistrationEpoch() noexcept;
+
 /// Exact guest VRAM address lookup for Vulkan offscreen AA / SSAA / cache passes (Steps 2-5).
 [[nodiscard]] bool LookupTargetByGpuAddr(std::uint64_t gpu_addr,
                                          RegisteredOffscreenTarget& out) noexcept;
