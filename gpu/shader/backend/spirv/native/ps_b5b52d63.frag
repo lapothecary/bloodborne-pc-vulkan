@@ -85,7 +85,12 @@ void eval_shadowed_point_light(
         return;
     }
 
-    vec4 sh_tex = textureLod(sampler2DArray(sh_img, fs_samp1), shadow_cube_coords(sh_vec), 0.0);
+    // Clamp cubemap face UVs to [0.5/W, 1 - 0.5/W] so SS_WrapLinear never wraps across a
+    // Color2DArray face border into the opposite 90-degree edge (1-px bright shadow seam, #50).
+    vec3 sh_c = shadow_cube_coords(sh_vec);
+    const vec2 sh_ht = 0.5 / max(vec2(textureSize(sampler2DArray(sh_img, fs_samp1), 0).xy), vec2(1.0));
+    sh_c.xy = clamp(sh_c.xy, sh_ht, vec2(1.0) - sh_ht);
+    vec4 sh_tex = textureLod(sampler2DArray(sh_img, fs_samp1), sh_c, 0.0);
     float sh_scale = (-s2f(base + 17u)) * (1.0 / (s2f(base + 16u) + -1.0));
     float sh_var = max(0.00100000005 / sh_scale, (-sh_tex.x) * sh_tex.x + sh_tex.y);
     float sh_dist = max(abs(sh_vec.z), max(abs(sh_vec.x), abs(sh_vec.y))) * (1.0 / sh_scale);

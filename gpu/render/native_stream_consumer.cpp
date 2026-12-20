@@ -1266,6 +1266,13 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 vb_hdr.prim_restart_idx, depth_valid, stencil_valid, pass_depth_clear,
                 pass_stencil_clear, pass_depth_ro, pass_stencil_ro, dyn_flags);
             deferred_dyn_flags_ = 0u;
+            bool csm_norm_flushed = false;
+            const bool use_csm_norm =
+                (active_state != nullptr) &&
+                r.PrepareCsmNormalShadow(pipeline, *active_state, csm_norm_flushed);
+            if (csm_norm_flushed) {
+                will_begin_now = true;
+            }
             if (active_state && GpuProfiler::IsHudOrProfilerActive()) [[unlikely]] {
                 r.MarkPassDirect(pipeline, *active_state, will_begin_now, num_indices,
                                  std::max<u32>(1u, num_instances));
@@ -1279,6 +1286,9 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 r.begin_memo.cmd_epoch = r.scheduler.DescriptorStateEpoch();
             }
 
+            if (use_csm_norm && r.DrawCsmNormalShadow(pipeline, *active_state)) [[unlikely]] {
+                // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
+            } else {
             // Emit vertex & index buffers, push descriptors, bind pipeline (deduped), draw!
             r.EmitVertexBuffers();
             if (is_indexed) {
@@ -1344,6 +1354,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                         });
                     }
                 }
+            }
             }
 
             if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -2417,6 +2428,13 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                             pass_depth_clear, pass_stencil_clear, pass_depth_ro, pass_stencil_ro,
                             dyn_flags);
     deferred_dyn_flags_ = 0u;
+    bool csm_norm_flushed = false;
+    const bool use_csm_norm =
+        (active_state != nullptr) &&
+        r.PrepareCsmNormalShadow(pipeline, *active_state, csm_norm_flushed);
+    if (csm_norm_flushed) {
+        will_begin_now = true;
+    }
     if (active_state && GpuProfiler::IsHudOrProfilerActive()) [[unlikely]] {
         r.MarkPassDirect(pipeline, *active_state, will_begin_now, num_indices,
                          std::max<u32>(1u, num_instances));
@@ -2430,6 +2448,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         r.begin_memo.cmd_epoch = r.scheduler.DescriptorStateEpoch();
     }
 
+    if (use_csm_norm && r.DrawCsmNormalShadow(pipeline, *active_state)) [[unlikely]] {
+        // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
+    } else {
     r.EmitVertexBuffers();
     if (is_indexed) {
         BB_SECTION(BDrawEmit);
@@ -2494,6 +2515,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 });
             }
         }
+    }
     }
 
     if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];

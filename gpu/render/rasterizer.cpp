@@ -1240,6 +1240,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             portrait_studio->OnImageDeleted(uid);
         }
         native_ssr_inputs.valid = false;
+        if (csm_gbuf_normal_uid != 0u && csm_gbuf_normal_uid == uid) {
+            csm_gbuf_normal_view = vk::ImageView{};
+            csm_gbuf_normal_id = {};
+            csm_gbuf_normal_uid = 0u;
+        }
     });
     async_compute = std::make_unique<AsyncComputeQueue>(instance);
     native_postfx = std::make_unique<NativePostFx>(instance, scheduler, texture_cache,
@@ -1298,11 +1303,18 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
+        // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
+        // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
+        // run so Maintain()/ProcessDemotions()/EvictVramBlock() cannot set bind_wait_tick ==
+        // submitted (which would cause vkQueueBindSparse and `submitted` to mutually deadlock).
+        const u64 cur_sub = scheduler.CurrentTick() > 0 ? scheduler.CurrentTick() - 1 : 0;
+        buffer_cache.SetSubmittingTick(cur_sub);
         if (buffer_cache.HasPendingInPassShadows()) {
             buffer_cache.FlushInPassShadows();
         }
         direct_buffers.FlushPendingWritebacks();
         runtime.FlushBarriers();
+        buffer_cache.SetSubmittingTick(0);
         buffer_cache.SubmitPendingArenaBinds(info);
     });
 }
@@ -4769,6 +4781,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         scheduler.FlushReorderBuckets();
     }
 
+    bool csm_norm_flushed = false;
+    const bool use_csm_norm = PrepareCsmNormalShadow(pipeline, state, csm_norm_flushed);
     EmitVertexBuffers();
     if (is_indexed) {
         BB_SECTION(BDrawEmit);
@@ -4778,7 +4792,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
-    {
+    if (use_csm_norm && DrawCsmNormalShadow(pipeline, state)) [[unlikely]] {
+        // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
+    } else {
         BB_SECTION(BDrawEmit);
         const auto& fetch_shader = pipeline->GetFetchShader();
         const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
@@ -5901,7 +5917,8 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
     const bool need_ssr = native_ssr && BbSettings::EffectiveSsrMode() > 0;
     const bool need_ssgi =
         native_postfx && BbSettings::Get().ssgi_enabled.load(std::memory_order_relaxed);
-    if (!pipeline || (!need_ssr && !need_ssgi) ||
+    const bool need_csm_nrm = Shader::Backend::SPIRV::NativeShadersEnabled();
+    if (!pipeline || (!need_ssr && !need_ssgi && !need_csm_nrm) ||
         state.num_color_attachments == 0u || !cb_descs[0].first) {
         return;
     }
@@ -5967,15 +5984,22 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
                 if (owns) {
                     native_ssr_inputs.img_ids[k] = bid;
                     native_ssr_inputs.img_uids[k] = img->image_uid;
+                    if (k == 2u) {
+                        csm_gbuf_normal_view = ps_imgs[2];
+                        csm_gbuf_normal_id = bid;
+                        csm_gbuf_normal_uid = img->image_uid;
+                    }
                     break;
                 }
             }
         }
-        native_ssr_inputs.ssbo1_info = buffer_infos[0];
-        native_ssr_inputs.ssbo2_info = buffer_infos[1];
-        native_ssr_inputs.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
-        native_ssr_inputs.d1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
-        native_ssr_inputs.valid = true;
+        if (need_ssr || need_ssgi) {
+            native_ssr_inputs.ssbo1_info = buffer_infos[0];
+            native_ssr_inputs.ssbo2_info = buffer_infos[1];
+            native_ssr_inputs.d0_dword_offset = static_cast<u32>(push_data.buf_offsets[0]) >> 2u;
+            native_ssr_inputs.d1_dword_offset = static_cast<u32>(push_data.buf_offsets[1]) >> 2u;
+            native_ssr_inputs.valid = true;
+        }
     }
 }
 

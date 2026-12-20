@@ -2635,7 +2635,7 @@ void BufferCache::ReleaseResidencySlot(vk::DeviceMemory memory, u64 offset) {
         it->second.used -= block_size;
         if (it->second.used == 0) {
             it->second.empty_second = BbStats::coarse_second.load(std::memory_order_relaxed);
-            it->second.empty_tick = scheduler.CurrentTick();
+            it->second.empty_tick = ActiveRecordingTick();
         }
     }
     NoteResidencyUnused();
@@ -2675,7 +2675,10 @@ void BufferCache::EvictVramBlock(u64 block) {
     memory_tracker->MarkRegionAsCpuModified(address, block_size);
     ReleaseResidencySlot(memory, offset);
     // After the work submitted so far: it may still read the block.
-    bind_wait_tick = std::max(bind_wait_tick, scheduler.CurrentTick() - 1);
+    const u64 cur_tick = ActiveRecordingTick();
+    if (cur_tick > 0) {
+        bind_wait_tick = std::max(bind_wait_tick, cur_tick - 1);
+    }
 }
 
 u64 BufferCache::EvictIdleCopies(u32 idle_seconds, u64 limit) {
@@ -2734,7 +2737,7 @@ void BufferCache::ProcessIdleBlocks() {
     }
     // Blocks in VRAM whose 2 MiB were not bound for the idle time go back in place
     // (ProcessDemotions: only blocks of the game's direct memory without GPU-written data).
-    const u64 tick = scheduler.CurrentTick();
+    const u64 tick = ActiveRecordingTick();
     for (const auto& range : resident_ranges) {
         if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
             continue; // in place
@@ -2931,14 +2934,15 @@ void BufferCache::ProcessDemotions() {
     // bbport: the waiting requests become ready only once their tick is submitted: rescanned
     // when a new tick began or a request came (it ran for every draw and dispatch).
     const bool requested = demotes_requested.load(std::memory_order_acquire);
-    if (!requested && demotions_scanned_tick == scheduler.CurrentTick()) {
+    const u64 active_tick = ActiveRecordingTick();
+    if (!requested && demotions_scanned_tick == active_tick) {
         return;
     }
-    demotions_scanned_tick = scheduler.CurrentTick();
+    demotions_scanned_tick = active_tick;
     if (requested) {
         std::scoped_lock lk{dynamic_mutex};
         for (const u64 block : demote_requests) {
-            demotions_waiting.push_back({block, scheduler.CurrentTick(), true});
+            demotions_waiting.push_back({block, active_tick, true});
         }
         demote_requests.clear();
         demotes_requested.store(false, std::memory_order_release);
@@ -2947,7 +2951,7 @@ void BufferCache::ProcessDemotions() {
         return;
     }
     static std::atomic<u64> moved_bytes{0}, kept{0};
-    const u64 submitted_below = scheduler.CurrentTick(); // ticks under it are submitted
+    const u64 submitted_below = active_tick; // ticks under it are submitted
     std::erase_if(demotions_waiting, [&](const Demotion& request) {
         const auto [block, tick, cpu_written, idle, force] = request;
         if (tick >= submitted_below) {
@@ -3282,7 +3286,7 @@ void BufferCache::ProcessPendingAssets() {
                         copy_back_blocks.Add({block, block + 1});
                         continue;
                     }
-                    demotions_waiting.push_back({block, scheduler.CurrentTick(), false});
+                    demotions_waiting.push_back({block, ActiveRecordingTick(), false});
                 }
                 memory_tracker->MarkRegionAsCpuModified(from, to - from);
             }
@@ -4622,6 +4626,10 @@ void BufferCache::Preupload(u64 budget) {
         std::memory_order_relaxed);
 }
 
+u64 BufferCache::ActiveRecordingTick() const noexcept {
+    return submitting_tick != 0 ? submitting_tick : scheduler.CurrentTick();
+}
+
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     // The submission going out has the tick before the current one.
     const u64 submitted = scheduler.CurrentTick() - 1;
@@ -4632,8 +4640,17 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     }
 
     // bbport BB_GUEST_IN_PLACE: blocks moved in place wait for the submission that may still
-    // upload into their VRAM copy (ProcessDemotions).
-    const u64 wait_tick = bind_wait_tick;
+    // upload into their VRAM copy (ProcessDemotions). Never allow vkQueueBindSparse to wait on
+    // `submitted` itself, since `submitted` waits on this bind's `memory_semaphore` (deadlock).
+    u64 wait_tick = bind_wait_tick;
+    if (wait_tick >= submitted) {
+        const u64 clamped = submitted > 0 ? submitted - 1 : 0;
+        std::printf("BufferCache: prevented circular bind_wait_tick (%llu >= submitted %llu), "
+                    "clamped to %llu\n",
+                    (unsigned long long)wait_tick, (unsigned long long)submitted,
+                    (unsigned long long)clamped);
+        wait_tick = clamped;
+    }
     const auto wait_sema = scheduler.GetWorkSemaphore()->Handle();
     bind_wait_tick = 0;
     const u64 signal_tick = memory_semaphore.NextTick();
@@ -4751,7 +4768,7 @@ void BufferCache::NoteWriteTick(VAddr address, u64 size) {
     // bindings over nearly all memory (~60 a frame, ~10 a submission) were a store per MiB each.
     thread_local VAddr last_address = 0;
     thread_local u64 last_size = 0, last_tick = 0;
-    const u64 tick = scheduler.CurrentTick();
+    const u64 tick = ActiveRecordingTick();
     if (address == last_address && size == last_size && tick == last_tick) {
         return;
     }

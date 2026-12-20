@@ -156,6 +156,12 @@ public:
                                                             vk::Format color_format,
                                                             vk::Format depth_format,
                                                             vk::Format stencil_format);
+    /// Native Vulkan 1.3 Smooth Normal-Offset CSM Shadow Pass (binds smooth G-Buffer normal at
+    /// binding 6 alongside ps_f55643de's 6 bindings to eliminate low-poly Shadow Terminator waves).
+    [[nodiscard]] vk::Pipeline GetCsmNormalShadowPipeline(vk::Format color_format,
+                                                          vk::Format depth_format,
+                                                          vk::Format stencil_format,
+                                                          vk::PipelineLayout& out_layout);
     [[nodiscard]] static bool IsCsmStaticCacheLowVram() noexcept;
 
     /// Switches `image` to its backing with `num_samples` (made on first use), copying the
@@ -254,6 +260,11 @@ private:
         vk::ShaderModule overlay_fs{};
         std::array<CsmDynamicOverlayPipeEntry, 4> overlay_pipes{};
         u32 overlay_pipe_count = 0;
+        vk::DescriptorSetLayout normal_dsl{};
+        vk::PipelineLayout normal_layout{};
+        vk::ShaderModule normal_fs{};
+        std::array<CsmDynamicOverlayPipeEntry, 4> normal_pipes{};
+        u32 normal_pipe_count = 0;
     };
     CsmDynamicAtlas csm_dyn_atlas{};
     void RetireCsmDynamicAtlas();

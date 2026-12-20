@@ -79,7 +79,12 @@ vec2 sample_vsm_pcss(texture2DArray sm_tex, vec3 sv, float sh_dist, out float ou
     // light-bleeding reduction instead of wide-cone IGN moment averaging (which inflated VSM
     // variance -> shadow light-bleeding, raw 1-px black stipple dots, and pixel-by-pixel wall
     // shaking under TAA / DLAA subpixel unjitter).
-    const vec2 vsm = textureLod(sampler2DArray(sm_tex, fs_samp1), cube_uv_face(sv), 0.0).xy;
+    // Clamp cubemap face UVs to [0.5/W, 1 - 0.5/W] so SS_WrapLinear never wraps across a
+    // Color2DArray face border into the opposite 90-degree edge (1-px bright shadow seam, #50).
+    vec3 c_uv = cube_uv_face(sv);
+    const vec2 half_tx = 0.5 / max(vec2(textureSize(sampler2DArray(sm_tex, fs_samp1), 0).xy), vec2(1.0));
+    c_uv.xy = clamp(c_uv.xy, half_tx, vec2(1.0) - half_tx);
+    const vec2 vsm = textureLod(sampler2DArray(sm_tex, fs_samp1), c_uv, 0.0).xy;
     out_penumbra = 0.0;
     if (((push_data.buf_offsets2.y >> 24u) & 0x10u) != 0u) {
         const float gap = clamp((sh_dist - vsm.x) / max(vsm.x, 0.04), 0.0, 1.0);

@@ -600,13 +600,26 @@ void PatchBufferAddress(IR::Inst& inst, const Info& info) {
 
 /// Cube coordinates from v_cubema/sc/tc are in [1, 2] with the face as the slice (and the cube
 /// array index * 8 added): to [0, 1], and face + 6 * array index.
-IR::Value CubeCoords(IR::IREmitter& ir, const ::Gcn::Image& image, const IR::Value& x,
-                     const IR::Value& y, const IR::Value& face) {
+IR::Value CubeCoords(IR::IREmitter& ir, const ::Gcn::Image& image, const IR::Value& handle,
+                     IR::TextureInstInfo flags, const IR::Value& x, const IR::Value& y,
+                     const IR::Value& face) {
     if (!image.IsCube()) {
         return ir.CompositeConstruct(x, y, face);
     }
-    const auto fixed_x = ir.FPSub(IR::F32{x}, ir.Imm32(1.f));
-    const auto fixed_y = ir.FPSub(IR::F32{y}, ir.Imm32(1.f));
+    IR::F32 fixed_x = ir.FPSub(IR::F32{x}, ir.Imm32(1.f));
+    IR::F32 fixed_y = ir.FPSub(IR::F32{y}, ir.Imm32(1.f));
+    // PS4 GCN hardware applies seamless cube-face filtering even with SS_WrapLinear, whereas
+    // Vulkan exposes PS4 Cube textures as Color2DArray. Clamp face UVs to [0.5/W, 1 - 0.5/W]
+    // so bilinear taps near face seams never wrap to the opposite edge of the same face (#50).
+    const auto dim = ir.ImageQueryDimension(handle, ir.Imm32(0u), ir.Imm1(false), flags);
+    const IR::F32 w = ir.FPMax(
+        ir.ConvertUToF(32, 32, IR::U32{ir.CompositeExtract(dim, 0)}), ir.Imm32(1.f));
+    const IR::F32 h = ir.FPMax(
+        ir.ConvertUToF(32, 32, IR::U32{ir.CompositeExtract(dim, 1)}), ir.Imm32(1.f));
+    const IR::F32 half_x = ir.FPDiv(ir.Imm32(0.5f), w);
+    const IR::F32 half_y = ir.FPDiv(ir.Imm32(0.5f), h);
+    fixed_x = ir.FPClamp(fixed_x, half_x, ir.FPSub(ir.Imm32(1.f), half_x));
+    fixed_y = ir.FPClamp(fixed_y, half_y, ir.FPSub(ir.Imm32(1.f), half_y));
     const auto fixed_face =
         ir.FPFma(ir.FPFloor(ir.FPDiv(IR::F32{face}, ir.Imm32(8.f))), ir.Imm32(-2.f), IR::F32{face});
     return ir.CompositeConstruct(fixed_x, fixed_y, fixed_face);
@@ -751,7 +764,7 @@ void PatchImageSample(IR::Inst& inst, const Info& info, const ImageResource& ima
         }
         case ImageType::Color2DArray: { // x, y, slice (or face, for cubes)
             const u32 r = regs.Take(3);
-            return CubeCoords(ir, image, coord(r, 0), coord(r + 1, 1), regs.At(r + 2));
+            return CubeCoords(ir, image, handle, flags, coord(r, 0), coord(r + 1, 1), regs.At(r + 2));
         }
         case ImageType::Color3D: { // x, y, z
             const u32 r = regs.Take(3);

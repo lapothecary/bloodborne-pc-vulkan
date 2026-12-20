@@ -246,6 +246,9 @@ public:
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
+    /// Pin the active recording tick during pre-submit flushes (after work_semaphore.NextTick()).
+    void SetSubmittingTick(u64 tick) noexcept { submitting_tick = tick; }
+    [[nodiscard]] u64 ActiveRecordingTick() const noexcept;
     /// bbport (GPU watchdog): prints how far the GPU got with the arena binds (vkQueueBindSparse).
     void ReportArenaBinds();
     std::string DescribeArenaBinds();
@@ -748,6 +751,7 @@ private:
     std::vector<std::pair<VAddr, u64>> precise_uploads;
     std::atomic<bool> late_writes_pending{false};
     u64 bind_wait_tick = 0;                            ///< the next arena binds wait for it
+    u64 submitting_tick = 0;                           ///< non-zero during on_submit pre-flush
     std::array<std::unique_ptr<Buffer>, 256> chunk_buffers{}; ///< per guest memory chunk (Chunk::index)
 
     u32 arena_memory_type_index{};

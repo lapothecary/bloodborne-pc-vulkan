@@ -12,6 +12,8 @@
 
 #include "bbgpu/shaders/csm_dyn_overlay_frag.h"
 #include "bbgpu/shaders/csm_dyn_overlay_vert.h"
+#include "bbgpu/shaders/csm_normal_shadow_frag.h"
+#include "shader/runtime_info.h"
 #include "bbport_toggles.h"
 #include "render/gcn_to_vk.h"
 #include "render/vk_gpu_profiler.h"
@@ -133,6 +135,20 @@ Runtime::~Runtime() {
         if (csm_dyn_atlas.overlay_pipes[i].pipeline) {
             dev.destroyPipeline(csm_dyn_atlas.overlay_pipes[i].pipeline);
         }
+    }
+    for (u32 i = 0; i < csm_dyn_atlas.normal_pipe_count; ++i) {
+        if (csm_dyn_atlas.normal_pipes[i].pipeline) {
+            dev.destroyPipeline(csm_dyn_atlas.normal_pipes[i].pipeline);
+        }
+    }
+    if (csm_dyn_atlas.normal_fs) {
+        dev.destroyShaderModule(csm_dyn_atlas.normal_fs);
+    }
+    if (csm_dyn_atlas.normal_layout) {
+        dev.destroyPipelineLayout(csm_dyn_atlas.normal_layout);
+    }
+    if (csm_dyn_atlas.normal_dsl) {
+        dev.destroyDescriptorSetLayout(csm_dyn_atlas.normal_dsl);
     }
     if (csm_dyn_atlas.overlay_vs) {
         dev.destroyShaderModule(csm_dyn_atlas.overlay_vs);
@@ -1550,6 +1566,184 @@ vk::Pipeline Runtime::GetCsmDynamicOverlayPipeline(vk::PipelineLayout layout,
         dev.destroyPipeline(csm_dyn_atlas.overlay_pipes[0].pipeline);
         csm_dyn_atlas.overlay_pipes[0] = {
             layout, color_format, depth_format, stencil_format, created,
+        };
+    }
+    return created;
+}
+
+vk::Pipeline Runtime::GetCsmNormalShadowPipeline(vk::Format color_format,
+                                                 vk::Format depth_format,
+                                                 vk::Format stencil_format,
+                                                 vk::PipelineLayout& out_layout) {
+    out_layout = vk::PipelineLayout{};
+    if (color_format == vk::Format::eUndefined) {
+        return {};
+    }
+    const vk::Device dev = instance.GetDevice();
+    if (!csm_dyn_atlas.normal_dsl) {
+        static constexpr std::array<vk::DescriptorSetLayoutBinding, 7> bindings{{
+            {.binding = 0u,
+             .descriptorType = vk::DescriptorType::eStorageBuffer,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 1u,
+             .descriptorType = vk::DescriptorType::eStorageBuffer,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 2u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 3u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 4u,
+             .descriptorType = vk::DescriptorType::eSampler,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 5u,
+             .descriptorType = vk::DescriptorType::eSampler,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 6u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+        }};
+        const vk::DescriptorSetLayoutCreateInfo dsl_ci{
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        };
+        if (dev.createDescriptorSetLayout(&dsl_ci, nullptr, &csm_dyn_atlas.normal_dsl) !=
+            vk::Result::eSuccess) {
+            return {};
+        }
+    }
+    if (!csm_dyn_atlas.normal_layout) {
+        const vk::PushConstantRange pc_range{
+            .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+            .offset = 0u,
+            .size = sizeof(Shader::PushData),
+        };
+        const vk::PipelineLayoutCreateInfo pl_ci{
+            .setLayoutCount = 1u,
+            .pSetLayouts = &csm_dyn_atlas.normal_dsl,
+            .pushConstantRangeCount = 1u,
+            .pPushConstantRanges = &pc_range,
+        };
+        if (dev.createPipelineLayout(&pl_ci, nullptr, &csm_dyn_atlas.normal_layout) !=
+            vk::Result::eSuccess) {
+            return {};
+        }
+    }
+    out_layout = csm_dyn_atlas.normal_layout;
+    for (u32 i = 0; i < csm_dyn_atlas.normal_pipe_count; ++i) {
+        const auto& e = csm_dyn_atlas.normal_pipes[i];
+        if (e.color_format == color_format && e.depth_format == depth_format &&
+            e.stencil_format == stencil_format) {
+            return e.pipeline;
+        }
+    }
+    if (!csm_dyn_atlas.overlay_vs) {
+        const vk::ShaderModuleCreateInfo vs_ci{
+            .codeSize = sizeof(CSM_DYN_OVERLAY_VERT),
+            .pCode = CSM_DYN_OVERLAY_VERT,
+        };
+        if (dev.createShaderModule(&vs_ci, nullptr, &csm_dyn_atlas.overlay_vs) !=
+            vk::Result::eSuccess) {
+            return {};
+        }
+    }
+    if (!csm_dyn_atlas.normal_fs) {
+        const vk::ShaderModuleCreateInfo fs_ci{
+            .codeSize = sizeof(CSM_NORMAL_SHADOW_FRAG),
+            .pCode = CSM_NORMAL_SHADOW_FRAG,
+        };
+        if (dev.createShaderModule(&fs_ci, nullptr, &csm_dyn_atlas.normal_fs) !=
+            vk::Result::eSuccess) {
+            return {};
+        }
+    }
+
+    const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
+        {.stage = vk::ShaderStageFlagBits::eVertex,
+         .module = csm_dyn_atlas.overlay_vs,
+         .pName = "main"},
+        {.stage = vk::ShaderStageFlagBits::eFragment,
+         .module = csm_dyn_atlas.normal_fs,
+         .pName = "main"},
+    }};
+    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+    };
+    const vk::PipelineViewportStateCreateInfo viewport_state{};
+    const vk::PipelineRasterizationStateCreateInfo rasterizer{
+        .polygonMode = vk::PolygonMode::eFill,
+        .cullMode = vk::CullModeFlagBits::eNone,
+        .frontFace = vk::FrontFace::eCounterClockwise,
+        .lineWidth = 1.0f,
+    };
+    const vk::PipelineMultisampleStateCreateInfo multisampling{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+    };
+    const vk::PipelineDepthStencilStateCreateInfo depth_stencil{
+        .depthTestEnable = VK_FALSE,
+        .depthWriteEnable = VK_FALSE,
+        .stencilTestEnable = VK_FALSE,
+    };
+    const vk::PipelineColorBlendAttachmentState blend_att{
+        .blendEnable = VK_FALSE,
+        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+    };
+    const vk::PipelineColorBlendStateCreateInfo color_blend{
+        .attachmentCount = 1u,
+        .pAttachments = &blend_att,
+    };
+    static constexpr std::array<vk::DynamicState, 2> dyn_states{
+        vk::DynamicState::eViewportWithCount,
+        vk::DynamicState::eScissorWithCount,
+    };
+    const vk::PipelineDynamicStateCreateInfo dynamic_info{
+        .dynamicStateCount = static_cast<u32>(dyn_states.size()),
+        .pDynamicStates = dyn_states.data(),
+    };
+    const vk::PipelineRenderingCreateInfo rendering_ci{
+        .colorAttachmentCount = 1u,
+        .pColorAttachmentFormats = &color_format,
+        .depthAttachmentFormat = depth_format,
+        .stencilAttachmentFormat = stencil_format,
+    };
+    const vk::GraphicsPipelineCreateInfo pci{
+        .pNext = &rendering_ci,
+        .stageCount = static_cast<u32>(stages.size()),
+        .pStages = stages.data(),
+        .pVertexInputState = &vertex_input,
+        .pInputAssemblyState = &input_assembly,
+        .pViewportState = &viewport_state,
+        .pRasterizationState = &rasterizer,
+        .pMultisampleState = &multisampling,
+        .pDepthStencilState = &depth_stencil,
+        .pColorBlendState = &color_blend,
+        .pDynamicState = &dynamic_info,
+        .layout = csm_dyn_atlas.normal_layout,
+    };
+    vk::Pipeline created{};
+    if (dev.createGraphicsPipelines({}, 1u, &pci, nullptr, &created) != vk::Result::eSuccess ||
+        !created) {
+        return {};
+    }
+    if (csm_dyn_atlas.normal_pipe_count < csm_dyn_atlas.normal_pipes.size()) {
+        csm_dyn_atlas.normal_pipes[csm_dyn_atlas.normal_pipe_count++] = {
+            csm_dyn_atlas.normal_layout, color_format, depth_format, stencil_format, created,
+        };
+    } else {
+        dev.destroyPipeline(csm_dyn_atlas.normal_pipes[0].pipeline);
+        csm_dyn_atlas.normal_pipes[0] = {
+            csm_dyn_atlas.normal_layout, color_format, depth_format, stencil_format, created,
         };
     }
     return created;

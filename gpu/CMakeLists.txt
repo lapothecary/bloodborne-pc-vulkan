@@ -157,6 +157,7 @@ add_own_shader(render/shaders/native_postfx_tonemap_fused.frag native_postfx_ton
 add_own_shader(render/shaders/native_postfx_tonemap_fused.frag native_postfx_tonemap_fused_hdr_frag BB_NATIVE_HDR_OUT=1)
 add_own_shader(render/shaders/csm_dyn_overlay.vert csm_dyn_overlay_vert)
 add_own_shader(render/shaders/csm_dyn_overlay.frag csm_dyn_overlay_frag)
+add_own_shader(render/shaders/csm_normal_shadow.frag csm_normal_shadow_frag)
 add_own_shader(render/shaders/bilateral_blur_2d.comp bilateral_blur_2d_comp)
 add_own_shader(render/shaders/bilateral_blur_h.comp bilateral_blur_h_comp)
 add_own_shader(render/shaders/bilateral_blur_v.comp bilateral_blur_v_comp)

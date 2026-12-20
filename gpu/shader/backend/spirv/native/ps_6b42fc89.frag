@@ -92,7 +92,12 @@ float eval_vsm_pcss(texture2DArray sm_tex, vec3 sh_vec, float sh_dist, float sh_
     // Single clean hardware-filtered fetch on Bloodborne's 13-tap Gaussian-blurred VSM cubemap
     // with analytical contact-hardening light-bleeding reduction (no wide-cone IGN moment
     // averaging, avoiding VSM light-bleeding, 1-px black stipple, and TAA/DLAA pixel shimmer).
-    const vec2 vsm = textureLod(sampler2DArray(sm_tex, fs_samp1), cube_array_uv(sh_vec), 0.0).xy;
+    // Clamp cubemap face UVs to [0.5/W, 1 - 0.5/W] so SS_WrapLinear never wraps across a
+    // Color2DArray face border into the opposite 90-degree edge (1-px bright shadow seam, #50).
+    vec3 c_uv = cube_array_uv(sh_vec);
+    const vec2 half_tx = 0.5 / max(vec2(textureSize(sampler2DArray(sm_tex, fs_samp1), 0).xy), vec2(1.0));
+    c_uv.xy = clamp(c_uv.xy, half_tx, vec2(1.0) - half_tx);
+    const vec2 vsm = textureLod(sampler2DArray(sm_tex, fs_samp1), c_uv, 0.0).xy;
     float penumbra = 0.0;
     if (pcss_vsm) {
         const float gap = clamp((sh_dist - vsm.x) / max(vsm.x, 0.04), 0.0, 1.0);

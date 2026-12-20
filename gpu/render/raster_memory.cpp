@@ -7,6 +7,7 @@
 // the old data. Elsewhere (unbound memory: shader code, descriptors the command processor reads)
 // the CPU does it in decode order.
 
+#include "bbport_settings.h"
 #include "render/native_stream_consumer.h"
 #include "render/raster_internal.h"
 #include "render/vk_native_postfx.h"
@@ -1893,6 +1894,191 @@ void Rasterizer::DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline,
     // EmitVertexBuffers re-emits vertex input state on the next draw.
     scheduler.BumpDescriptorStateEpoch();
     scheduler.GetDynamicState().Invalidate();
+}
+
+bool Rasterizer::PrepareCsmNormalShadow(const GraphicsPipeline* pipeline,
+                                        const RenderState& active_state,
+                                        bool& out_flushed_barrier) {
+    out_flushed_barrier = false;
+    csm_normal_view = vk::ImageView{};
+    csm_normal_layout = vk::ImageLayout::eUndefined;
+    if (!pipeline || active_state.num_color_attachments == 0u || !cb_descs[0].first) {
+        return false;
+    }
+    const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!ps_stage || ps_stage->pgm_hash != 0x00000000f55643deULL) [[likely]] {
+        return false;
+    }
+    static const bool native_on = [] {
+        const char* e = std::getenv("BB_NATIVE_SHADERS");
+        return !e || e[0] != '0';
+    }();
+    if (!native_on || !csm_gbuf_normal_view || !csm_gbuf_normal_id) {
+        return false;
+    }
+    const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    auto* nrm_img = texture_cache.TryGetImage(csm_gbuf_normal_id, csm_gbuf_normal_uid);
+    if (!cb0_img.backing || !nrm_img || !nrm_img->backing) {
+        return false;
+    }
+    if (nrm_img->info.size.width != cb0_img.info.size.width ||
+        nrm_img->info.size.height != cb0_img.info.size.height) {
+        return false;
+    }
+    bool owns_view = false;
+    for (const auto vid : nrm_img->backing->image_view_ids) {
+        if (*texture_cache.GetImageView(vid).image_view == csm_gbuf_normal_view) {
+            owns_view = true;
+            break;
+        }
+    }
+    if (!owns_view) {
+        return false;
+    }
+    if (nrm_img->backing->state.layout != vk::ImageLayout::eShaderReadOnlyOptimal) {
+        runtime.Transit(nrm_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eFragmentShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+        out_flushed_barrier = true;
+    }
+    csm_normal_view = csm_gbuf_normal_view;
+    csm_normal_layout = nrm_img->backing->state.layout;
+    return true;
+}
+
+bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
+                                     const RenderState& active_state) {
+    if (!pipeline || !csm_normal_view || active_state.num_color_attachments == 0u ||
+        !cb_descs[0].first) {
+        return false;
+    }
+    const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+    if (!cb0_img.backing) {
+        return false;
+    }
+    const vk::Format color_format = cb0_img.backing->image.image_ci.format;
+    vk::Format depth_format = vk::Format::eUndefined;
+    vk::Format stencil_format = vk::Format::eUndefined;
+    if (active_state.depth_stencil_attachment.image_view && db_desc.first) {
+        const auto& db_img = texture_cache.GetImage(db_desc.first);
+        if (db_img.backing) {
+            const vk::Format dfmt = db_img.backing->image.image_ci.format;
+            if (active_state.depth_stencil_attachment.has_depth) {
+                depth_format = dfmt;
+            }
+            if (active_state.depth_stencil_attachment.has_stencil) {
+                stencil_format = dfmt;
+            }
+        }
+    }
+
+    vk::PipelineLayout normal_layout{};
+    const vk::Pipeline normal_pipe = runtime.GetCsmNormalShadowPipeline(
+        color_format, depth_format, stencil_format, normal_layout);
+    if (!normal_pipe || !normal_layout) {
+        return false;
+    }
+
+    std::array<vk::DescriptorBufferInfo, 2> bufs{};
+    std::array<vk::DescriptorImageInfo, 5> imgs{};
+    u32 found_mask = 0u;
+    for (u32 i = 0; i < set_write_index; ++i) {
+        const auto& w = set_writes[i];
+        if (w.dstBinding == 0u && w.descriptorType == vk::DescriptorType::eStorageBuffer &&
+            w.pBufferInfo) {
+            bufs[0] = *w.pBufferInfo;
+            found_mask |= 1u << 0u;
+        } else if (w.dstBinding == 1u && w.descriptorType == vk::DescriptorType::eStorageBuffer &&
+                   w.pBufferInfo) {
+            bufs[1] = *w.pBufferInfo;
+            found_mask |= 1u << 1u;
+        } else if (w.dstBinding == 2u && w.descriptorType == vk::DescriptorType::eSampledImage &&
+                   w.pImageInfo) {
+            imgs[0] = *w.pImageInfo;
+            found_mask |= 1u << 2u;
+        } else if (w.dstBinding == 3u && w.descriptorType == vk::DescriptorType::eSampledImage &&
+                   w.pImageInfo) {
+            imgs[1] = *w.pImageInfo;
+            found_mask |= 1u << 3u;
+        } else if (w.dstBinding == 4u && w.descriptorType == vk::DescriptorType::eSampler &&
+                   w.pImageInfo) {
+            imgs[2] = *w.pImageInfo;
+            found_mask |= 1u << 4u;
+        } else if (w.dstBinding == 5u && w.descriptorType == vk::DescriptorType::eSampler &&
+                   w.pImageInfo) {
+            imgs[3] = *w.pImageInfo;
+            found_mask |= 1u << 5u;
+        }
+    }
+    if (found_mask != 0x3Fu) {
+        return false;
+    }
+    imgs[4] = vk::DescriptorImageInfo{VK_NULL_HANDLE, csm_normal_view, csm_normal_layout};
+
+    const auto& vps = scheduler.GetDynamicState().CurrentViewports();
+    const u32 y_flip = (!vps.empty() && vps[0].height < 0.0f) ? 1u : 0u;
+    constexpr int kWorldMm = 22;
+    constexpr int kTexelX10 = 22;
+    constexpr int kMode = 0;
+
+    Shader::PushData csm_push = push_data;
+    csm_push.buf_offsets[33] = static_cast<u8>(y_flip);
+    csm_push.buf_offsets[34] = static_cast<u8>(1 + kWorldMm);
+    csm_push.buf_offsets[35] = static_cast<u8>(1 + kTexelX10);
+    csm_push.buf_offsets[36] = static_cast<u8>(kMode);
+
+    scheduler.Record([normal_pipe, normal_layout, csm_push, bufs, imgs](vk::CommandBuffer cmdbuf) {
+        std::array<vk::WriteDescriptorSet, 7> writes{{
+            {.dstBinding = 0u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eStorageBuffer,
+             .pBufferInfo = &bufs[0]},
+            {.dstBinding = 1u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eStorageBuffer,
+             .pBufferInfo = &bufs[1]},
+            {.dstBinding = 2u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &imgs[0]},
+            {.dstBinding = 3u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &imgs[1]},
+            {.dstBinding = 4u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eSampler,
+             .pImageInfo = &imgs[2]},
+            {.dstBinding = 5u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eSampler,
+             .pImageInfo = &imgs[3]},
+            {.dstBinding = 6u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &imgs[4]},
+        }};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, normal_pipe);
+        cmdbuf.pushConstants(normal_layout,
+                             vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+                             0u, sizeof(csm_push), &csm_push);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, normal_layout, 0u, writes);
+        cmdbuf.draw(3u, 1u, 0u, 0u);
+    });
+
+    static bool logged_active = false;
+    if (!logged_active) {
+        logged_active = true;
+        std::printf("[CsmNormalOffset] Native Vulkan Smooth Normal-Offset CSM active (%ux%u, "
+                    "G-Buffer Normal bound, y_flip=%u)\n",
+                    cb0_img.info.size.width, cb0_img.info.size.height, y_flip);
+    }
+
+    bound_graphics_pipeline = vk::Pipeline{};
+    scheduler.BumpDescriptorStateEpoch();
+    scheduler.GetDynamicState().Invalidate();
+    return true;
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {

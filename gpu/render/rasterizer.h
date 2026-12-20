@@ -477,6 +477,13 @@ public:
     /// Sprint 3 (Zero-Copy Dual-Atlas CSM): Emits the 1-draw VK_BLEND_OP_MIN alpha overlay
     /// immediately after ps_f55643de evaluates static Cascades 1..3 + full Cascade 0.
     void DrawCsmDynamicOverlay(const GraphicsPipeline* pipeline, const RenderState& active_state);
+    /// Native Vulkan 1.3 Smooth Normal-Offset CSM Shadow Pass: transitions the current frame's
+    /// smooth G-Buffer normal target outside the render pass before ps_f55643de begins.
+    bool PrepareCsmNormalShadow(const GraphicsPipeline* pipeline, const RenderState& active_state,
+                                bool& out_flushed_barrier);
+    /// Draws the Smooth Normal-Offset CSM shadow pass in place of ps_f55643de using binding 6
+    /// (g_GBuffer2 smooth world-space normal). Returns false if fallback to ps_f55643de is needed.
+    bool DrawCsmNormalShadow(const GraphicsPipeline* pipeline, const RenderState& active_state);
 
     /// bbport: GPU command thread: waits until the draw recording thread has recorded every
     /// draw handed to it (vk_draw_pipe.h); no-op on other threads.
@@ -1338,6 +1345,14 @@ private:
     u8 frame_mb_mask = 0x0Au; // default: cam=2 (Default), obj=2 (Default)
     u8 frame_mb_fps_q4 = 16u; // Q4.4 FPS normalization scale (16 = 1.0x at 30 FPS)
     bool frame_fx_mask_valid = false;
+    vk::ImageView csm_normal_view{};
+    vk::ImageLayout csm_normal_layout = vk::ImageLayout::eUndefined;
+    // Persistent G-Buffer RT2 (world-space normal) handle captured from ps_3fe9e964 across frames
+    // so Smooth Normal-Offset CSM (ps_f55643de, which executes before ps_3fe9e964 each frame) can
+    // sample the current frame's already-rendered G-Buffer normals; cleared only on image deletion.
+    vk::ImageView csm_gbuf_normal_view{};
+    VideoCore::ImageId csm_gbuf_normal_id{};
+    u64 csm_gbuf_normal_uid = 0u;
     /// Draws whose textures the helper bound completely, partly or not at all (BB_FRAME_STATS).
     u64 helper_full = 0, helper_partial = 0, helper_serial = 0;
     /// The memoized cache entry of each image binding (FindImage memo taken), else null.
