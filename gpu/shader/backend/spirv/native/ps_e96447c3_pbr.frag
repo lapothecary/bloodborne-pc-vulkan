@@ -179,7 +179,7 @@ void main() {
     } else {
         float LdotNegV_c = clamp(dot(L_dir, neg_V), 0.0, 1.0);
         mediump float back_pow = (LdotNegV_c > 0.0) ? exp2((rim_pow * 32.0) * log2(LdotNegV_c)) : 0.0;
-        mediump float wrap = (atten * shadow) * (max(0.0, trans + NdotL) / trans_denom) + trans * (atten * (back_pow * (rim_scale * rim_base)));
+        mediump float wrap = (atten * shadow) * ((max(0.0, trans + NdotL) / trans_denom) + trans * (back_pow * (rim_scale * rim_base)));
         acc_diff = d_col * wrap;
     }
 

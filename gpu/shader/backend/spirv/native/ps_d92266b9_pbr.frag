@@ -135,7 +135,11 @@ void main() {
         mediump vec3 base_d = (sh0 * (D0 * w0)) * sh_mod + sh1 * (D1 * w1);
         mediump float b0 = pow32_clamped(dot(L0_dir, -V)) * rim_term;
         mediump float b1 = pow32_clamped(dot(L1_dir, -V)) * rim_term;
-        diff_acc = ((trans * (D1 * b1)) * sh1) + (((trans * (D0 * b0)) * sh0) + base_d);
+        // Gate backlit sun/sky transmission by CSM shadow + cave/AO occlusion (`tex_sh.x` / `sh_mod`)
+        // so flowers and foliage in shadowed caves do not glow bright orange when looking up toward the sky.
+        mediump float back_sh0 = sh0 * tex_sh.x;
+        mediump float back_sh1 = sh1 * tex_sh.z;
+        diff_acc = ((trans * (D1 * b1)) * back_sh1) + ((((trans * (D0 * b0)) * back_sh0) * sh_mod) + base_d);
     } else {
         mediump float nl0 = clamp(ndotl0_raw, 0.0, 1.0);
         mediump float nl1 = clamp(ndotl1_raw, 0.0, 1.0);

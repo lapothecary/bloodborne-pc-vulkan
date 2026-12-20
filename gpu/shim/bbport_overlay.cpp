@@ -6934,12 +6934,13 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             std::string log_out;
             log_out.reserve(4096);
             const std::string loc_label = BbGuestHooks::CurrentLocationLabel();
+            const std::string loc_pose = BbGuestHooks::CurrentLocationTelemetrySuffix();
             if (hitch_trigger) {
-                AppendLogFmt(log_out, "\n[HUD Telemetry] [HITCH %.1fms] [Loc: %s]\n%s",
-                             peak_hitch, loc_label.c_str(), hud_buf);
+                AppendLogFmt(log_out, "\n[HUD Telemetry] [HITCH %.1fms] [Loc: %s%s]\n%s",
+                             peak_hitch, loc_label.c_str(), loc_pose.c_str(), hud_buf);
             } else {
-                AppendLogFmt(log_out, "\n[HUD Telemetry] [Loc: %s]\n%s",
-                             loc_label.c_str(), hud_buf);
+                AppendLogFmt(log_out, "\n[HUD Telemetry] [Loc: %s%s]\n%s",
+                             loc_label.c_str(), loc_pose.c_str(), hud_buf);
             }
             if (BbSections::main_xray.installed.load(std::memory_order_relaxed)) {
                 static std::array<std::uint64_t, BbSections::MainXRay::MaxGroups> prev_t0{};

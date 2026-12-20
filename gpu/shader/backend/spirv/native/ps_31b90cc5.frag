@@ -125,7 +125,9 @@ void main() {
         vec3 base_d = (tex_sh.z * (D0 * w0)) * sh0 + sh1 * (D1 * w1);
         float b0 = pow32_clamped(dot(L0.xyz, -V)) * rim_term;
         float b1 = pow32_clamped(dot(L1.xyz, -V)) * rim_term;
-        diff_acc = ((trans * (D1 * b1)) * sh1) + (((trans * (D0 * b0)) * sh0) + base_d);
+        float back_sh0 = (sh0 * tex_sh.x) * tex_sh.z;
+        float back_sh1 = sh1 * tex_sh.z;
+        diff_acc = ((trans * (D1 * b1)) * back_sh1) + (((trans * (D0 * b0)) * back_sh0) + base_d);
     } else {
         float nl0 = clamp(ndotl0_raw, 0.0, 1.0);
         float nl1 = clamp(ndotl1_raw, 0.0, 1.0);

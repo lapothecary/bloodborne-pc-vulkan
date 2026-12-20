@@ -1869,6 +1869,9 @@ std::atomic<float> g_loc_px{0.0f};
 std::atomic<float> g_loc_py{0.0f};
 std::atomic<float> g_loc_pz{0.0f};
 std::atomic<bool> g_loc_has_pos{false};
+std::atomic<float> g_loc_cam_yaw_deg{0.0f};
+std::atomic<float> g_loc_cam_pitch_deg{0.0f};
+std::atomic<bool> g_loc_has_cam{false};
 std::atomic<u64> g_loc_last_ms{0ull};
 
 inline u64 SteadyNowMsLoc() noexcept {
@@ -1962,6 +1965,22 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
                 g_loc_has_pos.store(true, std::memory_order_relaxed);
             } else {
                 g_loc_has_pos.store(false, std::memory_order_relaxed);
+            }
+            if (camera && IsReadableGuestRange(reinterpret_cast<u64>(camera), 0x148u)) {
+                const auto* cam_layout =
+                    reinterpret_cast<const BbCameraFollow::ChrExFollowCamLayout*>(camera);
+                const float pitch_rad = cam_layout->angle_pitch;
+                const float yaw_rad = cam_layout->angle_yaw;
+                if (std::isfinite(pitch_rad) && std::isfinite(yaw_rad)) {
+                    constexpr float kRadToDeg = 57.2957795f;
+                    g_loc_cam_pitch_deg.store(pitch_rad * kRadToDeg, std::memory_order_relaxed);
+                    g_loc_cam_yaw_deg.store(yaw_rad * kRadToDeg, std::memory_order_relaxed);
+                    g_loc_has_cam.store(true, std::memory_order_relaxed);
+                } else {
+                    g_loc_has_cam.store(false, std::memory_order_relaxed);
+                }
+            } else {
+                g_loc_has_cam.store(false, std::memory_order_relaxed);
             }
             g_loc_last_ms.store(SteadyNowMsLoc(), std::memory_order_relaxed);
         }
@@ -3865,6 +3884,36 @@ std::string CurrentLocationLabel() {
     const float py = g_loc_py.load(std::memory_order_relaxed);
     const float pz = g_loc_pz.load(std::memory_order_relaxed);
     return FormatLocationLabel(packed, has_pos, px, py, pz, InMoonsideLake());
+}
+
+std::string CurrentLocationTelemetrySuffix() {
+    if (g_loc_packed_map.load(std::memory_order_relaxed) == 0u) {
+        return {};
+    }
+    const bool has_pos = g_loc_has_pos.load(std::memory_order_relaxed);
+    const bool has_cam = g_loc_has_cam.load(std::memory_order_relaxed);
+    if (!has_pos && !has_cam) {
+        return {};
+    }
+    char buf[128]{};
+    if (has_pos && has_cam) {
+        std::snprintf(buf, sizeof(buf), " | Pos=(%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)",
+                      g_loc_px.load(std::memory_order_relaxed),
+                      g_loc_py.load(std::memory_order_relaxed),
+                      g_loc_pz.load(std::memory_order_relaxed),
+                      g_loc_cam_yaw_deg.load(std::memory_order_relaxed),
+                      g_loc_cam_pitch_deg.load(std::memory_order_relaxed));
+    } else if (has_pos) {
+        std::snprintf(buf, sizeof(buf), " | Pos=(%.1f, %.1f, %.1f)",
+                      g_loc_px.load(std::memory_order_relaxed),
+                      g_loc_py.load(std::memory_order_relaxed),
+                      g_loc_pz.load(std::memory_order_relaxed));
+    } else {
+        std::snprintf(buf, sizeof(buf), " | Cam=(yaw=%.1f, pitch=%+.1f)",
+                      g_loc_cam_yaw_deg.load(std::memory_order_relaxed),
+                      g_loc_cam_pitch_deg.load(std::memory_order_relaxed));
+    }
+    return buf;
 }
 std::uint64_t CameraState() {
     return camera_state.load(std::memory_order_relaxed);

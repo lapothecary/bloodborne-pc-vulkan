@@ -329,12 +329,14 @@ void main() {
     }
 
     // Backlit forward-scatter subsurface translucency when wrap > 0
+    // Gate direct sun/sky backlit transmission by baked lightmap & CSM shadow (`shadow_lm` / `tex6.w`)
+    // so translucent flowers/foliage inside dark caves cannot catch sun backlight through solid rock.
     if (wrap > 0.0) {
         mediump float ndv = max(0.0, 1.0 + NdotV);
         mediump float sss_scale = 0.25 * (ndv * ndv);
         mediump float b0 = pow32_clamped(dot(L0, -V)) * sss_scale;
         mediump float b1 = pow32_clamped(dot(L1, -V)) * sss_scale;
-        diff_acc += wrap * (s8v3(d7 + 16u) * b0 + s8v3(d7 + 20u) * b1);
+        diff_acc += wrap * ((s8v3(d7 + 16u) * shadow_lm) * b0 + (s8v3(d7 + 20u) * tex6.w) * b1);
     }
 
     mediump vec3 alb = vec3(s4f(d3), s4f(d3 + 1u), s4f(d3 + 2u)) * tex10.xyz;

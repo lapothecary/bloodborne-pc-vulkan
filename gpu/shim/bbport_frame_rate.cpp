@@ -620,6 +620,8 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                 fm.loading = loading_burst;
                 const auto cause = BbHitchLog::ClassifyFrameHitch(fm);
                 const std::string loc = BbGuestHooks::CurrentLocationLabel();
+                const std::string loc_pose = BbGuestHooks::CurrentLocationTelemetrySuffix();
+                const std::string loc_full = loc + loc_pose;
                 const u32 fnum = BbStats::frame_number.load(std::memory_order_relaxed);
                 BbHitchLog::RecordGameplayHitch(cause, fm.wall_ms, fnum, loc.c_str());
 
@@ -631,7 +633,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                     "spv=%.2f ms [%llu], pso=%.2f ms [%llu], pso_bg=%llu[in=%llu] | "
                     "tex=%llu [%.2f MiB], buf=%.2f MiB, gc=%llu, rdbk=%llu, faults=%llu, "
                     "gpu_wait=%.2f ms, acq=%.2f ms, pres=%.2f ms | draws=%llu%s%s)\n",
-                    BbHitchLog::CauseName(cause), fnum, fm.wall_ms, loc.c_str(), prev_buf,
+                    BbHitchLog::CauseName(cause), fnum, fm.wall_ms, loc_full.c_str(), prev_buf,
                     fm.main_cpu_ms, fm.main_wait_ms, d_gnm_ms, gpu_busy_ms, d_spv_ms,
                     static_cast<unsigned long long>(delta_spv_cnt), d_pso_ms,
                     static_cast<unsigned long long>(delta_pso_cnt),
@@ -663,6 +665,26 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         }
         for (std::size_t g = 0; g < mx_cnt; ++g) {
             prev_hitch_mx_t0[g] = BbSections::main_xray.cycles_t0[g].load(std::memory_order_relaxed);
+        }
+        // Always-on lightweight anonymous in-game location/pose heartbeat (works even with F8/F9 HUD off)
+        // so player logs always identify exact map area, world coordinates, and camera look angles.
+        if (frame_draws >= 100 && !loading_burst) {
+            static u64 last_loc_log_ns = 0;
+            static std::string last_loc_label_logged;
+            const bool due = (last_loc_log_ns == 0) ||
+                             (entry_ns >= last_loc_log_ns && (entry_ns - last_loc_log_ns) >= 30'000'000'000ull);
+            if (due || (entry_ns >= last_loc_log_ns && (entry_ns - last_loc_log_ns) >= 3'000'000'000ull)) {
+                const std::string pose = BbGuestHooks::CurrentLocationTelemetrySuffix();
+                if (!pose.empty()) {
+                    const std::string area = BbGuestHooks::CurrentLocationLabel();
+                    if (due || area != last_loc_label_logged) {
+                        last_loc_log_ns = entry_ns;
+                        last_loc_label_logged = area;
+                        std::printf("[Loc] %s%s\n", area.c_str(), pose.c_str());
+                        std::fflush(stdout);
+                    }
+                }
+            }
         }
         prev_hitch_spv_ns = cur_spv_ns;
         prev_hitch_spv_cnt = cur_spv_cnt;

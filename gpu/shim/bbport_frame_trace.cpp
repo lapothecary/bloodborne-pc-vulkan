@@ -636,7 +636,7 @@ void FinalizeAndLaunchWriter() {
     if (out_meta.upscaler_label.empty()) {
         out_meta.upscaler_label = BbSysInfo::FormatActiveUpscalerLabel();
     }
-    const std::string end_loc = BbGuestHooks::CurrentLocationLabel();
+    const std::string end_loc = BbGuestHooks::CurrentLocationLabel() + BbGuestHooks::CurrentLocationTelemetrySuffix();
     if (g_start_location.empty()) {
         out_meta.location = end_loc;
     } else if (end_loc.empty() || end_loc == g_start_location) {
@@ -727,7 +727,7 @@ void OnFramePresented(const FrameRecord& rec, const Meta& meta, bool menu_open) 
                 g_bg_accum.Reset();
                 g_record_start_ns = rec.present_ts_ns;
                 g_active_meta = meta;
-                g_start_location = BbGuestHooks::CurrentLocationLabel();
+                g_start_location = BbGuestHooks::CurrentLocationLabel() + BbGuestHooks::CurrentLocationTelemetrySuffix();
                 g_state.store(int(State::Recording), std::memory_order_release);
                 std::printf("[FrameTrace] Auto-recording %.0fs trace (BB_TRACE_FRAMES)...\n",
                             double(g_env_auto_sec));

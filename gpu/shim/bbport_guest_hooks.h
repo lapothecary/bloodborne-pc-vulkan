@@ -42,6 +42,9 @@ std::string FormatLocationLabel(std::uint32_t packed_map, bool has_pos, float px
                                 float pz, bool in_moonside_lake);
 /// Thread-safe snapshot of the player's current in-game area/sub-zone (or "Title / Menu").
 std::string CurrentLocationLabel();
+/// Thread-safe anonymous in-game coordinate/camera suffix for telemetry logs
+/// (e.g. " | Pos=(-213.4, -42.8, 188.1) Cam=(yaw=142.3, pitch=+31.5)"), or empty in menus.
+std::string CurrentLocationTelemetrySuffix();
 /// Native mouse look (BB_NATIVE_MOUSE, on by default): whether the camera hook is in, and a turn
 /// (radians: pitch, yaw) for the camera's next update; false while the camera does not take the
 /// turns (lock-on, menus: the caller drives the stick instead).
