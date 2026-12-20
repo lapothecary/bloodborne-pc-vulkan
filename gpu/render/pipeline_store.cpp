@@ -523,6 +523,88 @@ void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) 
                  std::move(spv));
 }
 
+void ScanSpirvInterfaceLocations(std::span<const u32> spv, u64& in_mask, u64& out_mask,
+                                 bool* out_has_cldist) noexcept {
+    in_mask = 0;
+    out_mask = 0;
+    if (out_has_cldist) {
+        *out_has_cldist = false;
+    }
+    if (spv.size() < 5 || spv[0] != 0x07230203u) {
+        return;
+    }
+    boost::container::small_vector<u32, 32> entry_vars;
+    boost::container::small_vector<std::pair<u32, u32>, 32> var_locs;
+    boost::container::small_vector<std::pair<u32, u32>, 32> var_scs;
+    boost::container::small_vector<u32, 4> cldist_ids;
+    size_t i = 5;
+    while (i < spv.size()) {
+        const u32 hdr = spv[i];
+        const u32 op = hdr & 0xFFFFu;
+        const u32 wc = hdr >> 16;
+        if (wc == 0 || i + wc > spv.size()) {
+            break;
+        }
+        if (op == 54u) { // OpFunction: header & declarations complete
+            break;
+        }
+        if (op == 5u && wc >= 5u && out_has_cldist) { // OpName
+            const char* name = reinterpret_cast<const char*>(&spv[i + 2]);
+            if (std::strncmp(name, "cldist_attr", 11) == 0) {
+                cldist_ids.push_back(spv[i + 1]);
+            }
+        } else if (op == 15u && wc >= 4u) { // OpEntryPoint
+            size_t j = i + 3;
+            while (j < i + wc) {
+                const u32 w = spv[j++];
+                if ((w & 0xFFu) == 0u || ((w >> 8) & 0xFFu) == 0u || ((w >> 16) & 0xFFu) == 0u ||
+                    ((w >> 24) & 0xFFu) == 0u) {
+                    break;
+                }
+            }
+            for (size_t k = j; k < i + wc; ++k) {
+                entry_vars.push_back(spv[k]);
+            }
+        } else if (op == 71u && wc >= 4u && spv[i + 2] == 30u) { // OpDecorate Location
+            var_locs.emplace_back(spv[i + 1], spv[i + 3]);
+        } else if (op == 59u && wc >= 4u && (spv[i + 3] == 1u || spv[i + 3] == 3u)) {
+            // OpVariable Input(1) / Output(3)
+            var_scs.emplace_back(spv[i + 2], spv[i + 3]);
+        }
+        i += wc;
+    }
+    for (const u32 vid : entry_vars) {
+        if (out_has_cldist && !*out_has_cldist) {
+            for (const u32 cid : cldist_ids) {
+                if (cid == vid) {
+                    *out_has_cldist = true;
+                    break;
+                }
+            }
+        }
+        u32 loc = 64u;
+        for (const auto& [id, l] : var_locs) {
+            if (id == vid) {
+                loc = l;
+                break;
+            }
+        }
+        if (loc >= 64u) {
+            continue;
+        }
+        for (const auto& [id, sc] : var_scs) {
+            if (id == vid) {
+                if (sc == 1u) {
+                    in_mask |= (1ULL << loc);
+                } else if (sc == 3u) {
+                    out_mask |= (1ULL << loc);
+                }
+                break;
+            }
+        }
+    }
+}
+
 } // namespace PipelineStore
 
 void ComputePipelineKey::Serialize(Serialization::Archive& ar) const {
@@ -1140,72 +1222,8 @@ void PipelineCache::WarmUp() {
         Shader::RuntimeInfo runtime_info{};
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
         vk::ShaderModule module{};
-        u64 spv_in_loc_mask = 0;
-        u64 spv_out_loc_mask = 0;
+        Program::SpirvIoInfo spv_io{};
         bool ok = false;
-    };
-    const auto scan_spv_locs = [](const std::vector<u32>& spv, u64& in_mask, u64& out_mask) {
-        in_mask = 0;
-        out_mask = 0;
-        if (spv.size() < 5 || spv[0] != 0x07230203u) {
-            return;
-        }
-        boost::container::small_vector<u32, 32> entry_vars;
-        boost::container::small_vector<std::pair<u32, u32>, 32> var_locs;
-        boost::container::small_vector<std::pair<u32, u32>, 32> var_scs;
-        size_t i = 5;
-        while (i < spv.size()) {
-            const u32 hdr = spv[i];
-            const u32 op = hdr & 0xFFFFu;
-            const u32 wc = hdr >> 16;
-            if (wc == 0 || i + wc > spv.size()) {
-                break;
-            }
-            if (op == 54u) { // OpFunction: header & declarations complete
-                break;
-            }
-            if (op == 15u && wc >= 4u) { // OpEntryPoint
-                size_t j = i + 3;
-                while (j < i + wc) {
-                    const u32 w = spv[j++];
-                    if ((w & 0xFFu) == 0u || ((w >> 8) & 0xFFu) == 0u ||
-                        ((w >> 16) & 0xFFu) == 0u || ((w >> 24) & 0xFFu) == 0u) {
-                        break;
-                    }
-                }
-                for (size_t k = j; k < i + wc; ++k) {
-                    entry_vars.push_back(spv[k]);
-                }
-            } else if (op == 71u && wc >= 4u && spv[i + 2] == 30u) { // OpDecorate Location
-                var_locs.emplace_back(spv[i + 1], spv[i + 3]);
-            } else if (op == 59u && wc >= 4u && (spv[i + 3] == 1u || spv[i + 3] == 3u)) {
-                // OpVariable Input(1) / Output(3)
-                var_scs.emplace_back(spv[i + 2], spv[i + 3]);
-            }
-            i += wc;
-        }
-        for (const u32 vid : entry_vars) {
-            u32 loc = 64u;
-            for (const auto& [id, l] : var_locs) {
-                if (id == vid) {
-                    loc = l;
-                    break;
-                }
-            }
-            if (loc >= 64u) {
-                continue;
-            }
-            for (const auto& [id, sc] : var_scs) {
-                if (id == vid) {
-                    if (sc == 1u) {
-                        in_mask |= (1ULL << loc);
-                    } else if (sc == 3u) {
-                        out_mask |= (1ULL << loc);
-                    }
-                    break;
-                }
-            }
-        }
     };
     std::vector<LoadedStageEntry> loaded_stages(unique_stage_hashes.size());
     const bool custom_native_range = Shader::Backend::SPIRV::NativeShadersCustomRange();
@@ -1302,7 +1320,10 @@ void PipelineCache::WarmUp() {
                         static_cast<u64>(
                             reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
                         Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
-                    scan_spv_locs(spv, item.spv_in_loc_mask, item.spv_out_loc_mask);
+                    PipelineStore::ScanSpirvInterfaceLocations(
+                        spv, item.spv_io.in_loc_mask, item.spv_io.out_loc_mask,
+                        &item.spv_io.has_cldist);
+                    item.spv_io.valid = true;
                     if (upgraded_from_raw) {
                         PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);
                         driver_cache_dirty.store(true, std::memory_order_relaxed);
@@ -1370,8 +1391,7 @@ void PipelineCache::WarmUp() {
         vk::ShaderModule module{};
         Shader::RuntimeInfo runtime_info{};
         Shader::Backend::Bindings start{};
-        u64 spv_in_loc_mask = 0;
-        u64 spv_out_loc_mask = 0;
+        Program::SpirvIoInfo spv_io{};
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     };
     std::unordered_map<u64, ResolvedStage> resolved_stages;
@@ -1388,7 +1408,8 @@ void PipelineCache::WarmUp() {
             entry.spec.info = &it_pgm.value()->info;
             it_pgm.value()->info_template = std::make_unique<Shader::Info>(it_pgm.value()->info);
             DirectShaders::NoteProgramCreated(it_pgm.value()->info.pgm_hash, it_pgm.value().get());
-            it_pgm.value()->InsertPermut(chosen_mod, std::move(entry.spec), entry.perm_idx);
+            it_pgm.value()->InsertPermut(chosen_mod, std::move(entry.spec), entry.perm_idx,
+                                         entry.spv_io);
         } else {
             auto& existing = *it_pgm.value();
             if (entry.program->info.uses_paged_buffers && !existing.info.uses_paged_buffers) {
@@ -1417,7 +1438,8 @@ void PipelineCache::WarmUp() {
                     }
                     chosen_mod = dup->module;
                 } else {
-                    existing.InsertPermut(chosen_mod, std::move(entry.spec), entry.perm_idx);
+                    existing.InsertPermut(chosen_mod, std::move(entry.spec), entry.perm_idx,
+                                          entry.spv_io);
                 }
             }
         }
@@ -1427,8 +1449,7 @@ void PipelineCache::WarmUp() {
                                     .module = chosen_mod,
                                     .runtime_info = entry.runtime_info,
                                     .start = stage_start,
-                                    .spv_in_loc_mask = entry.spv_in_loc_mask,
-                                    .spv_out_loc_mask = entry.spv_out_loc_mask,
+                                    .spv_io = entry.spv_io,
                                     .fetch_shader = std::move(entry.fetch_shader),
                                 });
     }
@@ -1476,10 +1497,10 @@ void PipelineCache::WarmUp() {
             it->second.info->AddBindings(check_bnd);
             if (stage == static_cast<u32>(Shader::SwStage::Fragment)) {
                 has_fs = true;
-                fs_in_locs = it->second.spv_in_loc_mask;
+                fs_in_locs = it->second.spv_io.in_loc_mask;
             } else if (stage == static_cast<u32>(Shader::SwStage::Vertex)) {
                 has_vs = true;
-                vs_out_locs = it->second.spv_out_loc_mask;
+                vs_out_locs = it->second.spv_io.out_loc_mask;
             } else if (stage == static_cast<u32>(Shader::SwStage::Geometry) ||
                        stage == static_cast<u32>(Shader::SwStage::TessellationEval)) {
                 has_mid_stage = true;
@@ -1492,6 +1513,8 @@ void PipelineCache::WarmUp() {
             }
         }
         if (all_stages_ok && has_fs && has_vs && !has_mid_stage &&
+            item.key.prim_type != Gcn::PrimitiveType::RectList &&
+            item.key.prim_type != Gcn::PrimitiveType::QuadList &&
             (fs_in_locs & ~vs_out_locs) != 0ULL) {
             // Skip stale/speculative VS+FS cache pairs whose SPIR-V Location interface is
             // incomplete (VUID-RuntimeSpirv-OpEntryPoint-08743).
@@ -1524,7 +1547,12 @@ void PipelineCache::WarmUp() {
         max_pso_workers = std::min(max_pso_workers, 8u);
 #ifdef _WIN32
         if (instance.GetVendorID() == 0x10deu) {
-            max_pso_workers = std::min(max_pso_workers, 4u);
+            const auto gpu_props = instance.GetPhysicalDevice().getProperties();
+            const std::string_view dev_name{gpu_props.deviceName.data()};
+            const bool is_blackwell =
+                (gpu_props.deviceID >= 0x2b00u && gpu_props.deviceID <= 0x2fffu) ||
+                dev_name.find("RTX 50") != std::string_view::npos;
+            max_pso_workers = is_blackwell ? 1u : std::min(max_pso_workers, 4u);
         }
 #endif
     }
@@ -1685,6 +1713,7 @@ void PipelineCache::WarmUp() {
         Shader::StageSpecialization spec{};
         size_t perm_idx = 0;
         vk::ShaderModule module{};
+        Program::SpirvIoInfo spv_io{};
         bool ok = false;
     };
     std::unordered_set<u64> resident_perm_hashes;
@@ -1800,6 +1829,10 @@ void PipelineCache::WarmUp() {
                         static_cast<u64>(
                             reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
                         Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
+                    PipelineStore::ScanSpirvInterfaceLocations(
+                        spv, item.spv_io.in_loc_mask, item.spv_io.out_loc_mask,
+                        &item.spv_io.has_cldist);
+                    item.spv_io.valid = true;
                     if (upgraded) {
                         PipelineStore::SaveOptShaderBinary(std::move(spv), pgm_hash, item.perm_idx);
                         driver_cache_dirty.store(true, std::memory_order_relaxed);
@@ -1838,7 +1871,8 @@ void PipelineCache::WarmUp() {
                 it_pgm.value()->info_template =
                     std::make_unique<Shader::Info>(it_pgm.value()->info);
                 DirectShaders::NoteProgramCreated(pgm_hash, it_pgm.value().get());
-                it_pgm.value()->InsertPermut(item.module, std::move(item.spec), item.perm_idx);
+                it_pgm.value()->InsertPermut(item.module, std::move(item.spec), item.perm_idx,
+                                             item.spv_io);
             } else {
                 auto& existing = *it_pgm.value();
                 item.spec.info = &existing.info;
@@ -1851,7 +1885,8 @@ void PipelineCache::WarmUp() {
                     if (dup != existing.modules.end()) {
                         instance.GetDevice().destroyShaderModule(item.module);
                     } else {
-                        existing.InsertPermut(item.module, std::move(item.spec), item.perm_idx);
+                        existing.InsertPermut(item.module, std::move(item.spec), item.perm_idx,
+                                              item.spv_io);
                     }
                 }
             }

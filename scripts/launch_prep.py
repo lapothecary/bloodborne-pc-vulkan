@@ -101,6 +101,7 @@ def _tcp_port_open(host: str, port: int, timeout: float = 0.05) -> bool:
 
 def _resolve_mods_overlay(game: Path, out: Path, mods_dir: Path, mods_config: Path | None,
                           enabled: str, coop_events_dir: str) -> Path:
+    mods_mod.cleanup_stale_overlays(out)
     base_game, patch_game = game_check.resolve_patch_pair(game)
     layers: list[tuple[str, Path]] = []
     if enabled == '1':

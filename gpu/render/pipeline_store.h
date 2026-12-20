@@ -6,6 +6,7 @@
 // another GPU, or damaged, make the whole cache be rebuilt.
 #pragma once
 
+#include <span>
 #include <vector>
 
 #include "common/types.h"
@@ -31,5 +32,10 @@ void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization&
                     u64 perm_hash, size_t perm_idx, bool capture_recipe = true);
 void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
 void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
+
+/// Scans SPIR-V header/entry-point declarations to extract exact user-defined Input/Output
+/// Location bitmasks (and optional `cldist_attr*` clip-distance emulation marker).
+void ScanSpirvInterfaceLocations(std::span<const u32> spv, u64& in_mask, u64& out_mask,
+                                 bool* out_has_cldist = nullptr) noexcept;
 
 } // namespace Vulkan::PipelineStore

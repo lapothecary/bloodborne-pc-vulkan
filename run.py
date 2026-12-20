@@ -718,12 +718,10 @@ def run(extra_args=(), env=None, on_line=None, prepare_only=False):
             log(f'Game: {base_cand} + update {patch_cand}')
         original_game = game  # the game's own files (shader recipes read program code there)
         os.environ.update(env)  # the scripts read BB_* from the environment
-        if prepare_only:
-            # Clean any leftover persistent mod-game-* overlays from a previous native launch
-            # before creating a fresh overlay for the upcoming native Bloodborne.exe process.
-            for old_mod in out.glob('mod-game-*'):
-                if old_mod.is_dir():
-                    shutil.rmtree(old_mod, ignore_errors=True)
+        import mods as _mods_cleanup
+        # Always clean any leftover mod-game-* overlays (including NTFS junctions/symlinks)
+        # before resolving active mods, so disabling all mods leaves zero links behind (refs #43).
+        _mods_cleanup.cleanup_stale_overlays(out)
         mods_extra = []
         if env.get('BB_ONLINE') == '1' and env.get('BB_NET_BACKEND') == 'yharnam_together':
             ev_args = ['prepare-events', '--game', game, '--user', user]
@@ -904,8 +902,9 @@ def run(extra_args=(), env=None, on_line=None, prepare_only=False):
             stop_coop_local_server()
             stop_bbsc_local_server()
             # As run.sh: the linked game folder goes (links and junctions only, never what they point to).
+            import mods as _mods_cleanup
             while _mod_games:
-                shutil.rmtree(_mod_games.pop(), ignore_errors=True)
+                _mods_cleanup.remove_overlay(_mod_games.pop())
         if _log_file:
             _log_file.close()
             _log_file = None

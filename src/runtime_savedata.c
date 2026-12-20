@@ -73,31 +73,45 @@ static size_t mounts_done, memory_writes;
 
 /* Bloodborne "sound hack" (rainvmaker, from the Diegolix29 shadPS4 fork): the game data
  * save carries a flag at 0x204E of userdata0010; with it clear, parts of the game's audio
- * (e.g. the player's weapon sounds) never play. It is set before the game reads the save.
- * BB_SOUND_HACK=0 leaves saves untouched. */
+ * (menu navigation SFX and player weapon/roll sounds) never play. Bloodborne's own save
+ * writer clears 0x204E back to 0 when persisting userdata0010, so we enforce 0x204E=1 at
+ * boot across all Bloodborne title IDs, on every SPRJ0005 mount (before the game reads it),
+ * and immediately after writable SPRJ0005 unmount (refs #42). BB_SOUND_HACK=0 disables. */
+static int is_bloodborne_title(const char *id) {
+    static const char *const ids[]={"CUSA00207","CUSA00208","CUSA00299","CUSA00900","CUSA01363","CUSA03014","CUSA03023","CUSA03173","CUSA03179"};
+    if (!id || !*id) return 0;
+    for (size_t i=0;i<sizeof(ids)/sizeof(*ids);++i) if (!strcmp(id,ids[i])) return 1;
+    return 0;
+}
+static void ensure_bloodborne_sound_flag_file(const char *path, int log_change) {
+    if (bb_env_off("BB_SOUND_HACK") || !path || !*path) return;
+    FILE *f=fopen(path,"r+b");
+    if (!f) return;
+    int old=fseek(f,0x204E,SEEK_SET) ? EOF : fgetc(f);
+    if (old!=EOF && old!=1 && !fseek(f,0x204E,SEEK_SET)) {
+        fputc(1,f);
+        fflush(f);
+        if (log_change) {
+            printf("Runtime: Bloodborne sound flag set in %s (was %d)\n",path,old);
+        }
+    }
+    fclose(f);
+}
 static void bloodborne_sound_hack(void) {
     static const char *const ids[]={"CUSA00207","CUSA00208","CUSA00299","CUSA00900","CUSA01363","CUSA03014","CUSA03023","CUSA03173","CUSA03179"};
     if (bb_env_off("BB_SOUND_HACK")) return;
-    int bloodborne=0;
-    for (size_t i=0;i<sizeof(ids)/sizeof(*ids);++i) if (!strcmp(title_id,ids[i])) bloodborne=1;
-    if (!bloodborne) return;
+    if (strcmp(title_id,"UNKNOWN") && !is_bloodborne_title(title_id)) return;
     char users[700];
     snprintf(users,sizeof(users),"%s/savedata",runtime_file_user_dir());
     DIR *dir=opendir(users);
     if (!dir) return;
     for (struct dirent *e; (e=readdir(dir));) {
         if (e->d_name[0]=='.') continue;
-        char path[1100];
-        snprintf(path,sizeof(path),"%s/%s/%s/SPRJ0005/userdata0010",users,e->d_name,title_id);
-        FILE *f=fopen(path,"r+b");
-        if (!f) continue;
-        int old=fseek(f,0x204E,SEEK_SET) ? EOF : fgetc(f);
-        if (old!=EOF && old!=1 && !fseek(f,0x204E,SEEK_SET)) {
-            fputc(1,f);
-            printf("Runtime: Bloodborne sound flag set in savedata/%s/%s/SPRJ0005/userdata0010 (was %d)\n",
-                   e->d_name,title_id,old);
+        for (size_t i=0;i<sizeof(ids)/sizeof(*ids);++i) {
+            char path[1100];
+            snprintf(path,sizeof(path),"%s/%s/%s/SPRJ0005/userdata0010",users,e->d_name,ids[i]);
+            ensure_bloodborne_sound_flag_file(path,1);
         }
-        fclose(f);
     }
     closedir(dir);
 }
@@ -233,6 +247,11 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
     if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
+    if (exists && !strcmp(dir->data,"SPRJ0005")) {
+        char u10[760];
+        snprintf(u10,sizeof(u10),"%s/userdata0010",host);
+        ensure_bloodborne_sound_flag_file(u10,1);
+    }
     slots[slot].used=1;
     slots[slot].writable=(mode & MODE_RDONLY) ? 0 : 1;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
@@ -456,7 +475,14 @@ static ABI int32_t save_umount(const MountPoint *point) {
     pthread_mutex_unlock(&lock);
     if (slot>=0) {
         runtime_flight_record("SAVE_UMNT", point->data);
-        if (was_writable) maybe_schedule_safepoint(host_copy,meta_copy,dir_copy);
+        if (was_writable) {
+            if (!strcmp(dir_copy,"SPRJ0005")) {
+                char u10[760];
+                snprintf(u10,sizeof(u10),"%s/userdata0010",host_copy);
+                ensure_bloodborne_sound_flag_file(u10,1);
+            }
+            maybe_schedule_safepoint(host_copy,meta_copy,dir_copy);
+        }
     }
     return slot>=0 ? 0 : ERR_NOT_FOUND;
 }

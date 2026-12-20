@@ -881,6 +881,44 @@ void LauncherBridge::ToggleMod(const std::string& mod_name, bool enabled) const 
     } else if (!enabled && fs::is_directory(active, ec)) {
         fs::rename(active, inactive, ec);
     }
+    // Force fresh launch preparation so disabled/enabled mods take effect immediately on next
+    // launch, and clean up stale out/mod-game-* symlink/junction overlays right away (refs #43).
+    const fs::path out_dir = ctx_.package_dir / "out";
+    fs::remove(out_dir / "launch-manifest.json", ec);
+    auto remove_overlay_safe = [&](auto&& self, const fs::path& p) -> void {
+        std::error_code lec;
+        const auto st = fs::symlink_status(p, lec);
+        if (lec || !fs::exists(st)) return;
+        if (fs::is_symlink(st)) {
+            fs::remove(p, lec);
+            return;
+        }
+#ifdef _WIN32
+        const DWORD attrs = GetFileAttributesW(p.wstring().c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+                RemoveDirectoryW(p.wstring().c_str());
+            } else {
+                DeleteFileW(p.wstring().c_str());
+            }
+            return;
+        }
+#endif
+        if (fs::is_directory(st)) {
+            for (const auto& entry : fs::directory_iterator(p, lec)) {
+                self(self, entry.path());
+            }
+        }
+        fs::remove(p, lec);
+    };
+    if (fs::is_directory(out_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(out_dir, ec)) {
+            const std::string fn = entry.path().filename().string();
+            if (fn.rfind("mod-game-", 0) == 0) {
+                remove_overlay_safe(remove_overlay_safe, entry.path());
+            }
+        }
+    }
 }
 
 bool LauncherBridge::ClearShaderCache() const {

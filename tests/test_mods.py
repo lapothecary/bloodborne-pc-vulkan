@@ -184,4 +184,22 @@ class ModTests(unittest.TestCase):
                 self.assertEqual((result / 'dvdroot_ps4/chr/a.dcx').read_bytes(), b'patched chr a')
                 self.assertEqual((result / 'dvdroot_ps4/chr/b.dcx').read_bytes(), b'untouched')
                 self.assertEqual((result / 'dvdroot_ps4/map/m34_00_00_00/dlc.dcx').read_bytes(), b'old hunters dlc')
-                shutil.rmtree(result)
+                mods.remove_overlay(result)
+
+    def test_disabled_suffix_ignored_and_stale_overlay_cleaned(self):
+        mods_dir = self.root / 'mods'
+        (mods_dir / 'ActiveMod/dvdroot_ps4/chr').mkdir(parents=True)
+        (mods_dir / 'ActiveMod/dvdroot_ps4/chr/a.dcx').write_bytes(b'active')
+        (mods_dir / 'OffMod.disabled/dvdroot_ps4/chr').mkdir(parents=True)
+        (mods_dir / 'OffMod.disabled/dvdroot_ps4/chr/a.dcx').write_bytes(b'disabled')
+        (mods_dir / 'UPPER.DISABLED/dvdroot_ps4/chr').mkdir(parents=True)
+        (mods_dir / 'UPPER.DISABLED/dvdroot_ps4/chr/a.dcx').write_bytes(b'disabled2')
+        self.assertEqual(mods.discover(mods_dir), ['ActiveMod'])
+        self.assertEqual(mods.selected(mods_dir, None), ['ActiveMod'])
+
+        out = self.root / 'out'
+        overlay = mods.build_overlay(self.game, out, [('ActiveMod', mods_dir / 'ActiveMod')])
+        self.assertTrue(overlay.is_dir())
+        mods.cleanup_stale_overlays(out)
+        self.assertFalse(overlay.exists())
+        self.assertEqual((self.game / 'dvdroot_ps4/chr/a.dcx').read_bytes(), b'original')

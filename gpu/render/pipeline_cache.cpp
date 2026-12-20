@@ -784,6 +784,28 @@ PipelineCache::~PipelineCache() {
                     static_cast<unsigned long long>(tel.worker_direct_hits));
     }
     DirectShaders::ClearCachedPrograms();
+    // Cleanly release owned pipelines and VkShaderModules before vkDestroyDevice
+    // (fixes VUID-vkDestroyDevice-device-05137 in standalone --bake-shaders teardown).
+    graphics_pipelines.clear();
+    compute_pipelines.clear();
+    {
+        const vk::Device dev = instance.GetDevice();
+        std::unordered_set<VkShaderModule> destroyed;
+        destroyed.reserve(program_cache.size() * 2);
+        for (auto& [hash, prog] : program_cache) {
+            if (!prog) continue;
+            for (auto& mod : prog->modules) {
+                if (mod.module) {
+                    const VkShaderModule raw = static_cast<VkShaderModule>(mod.module);
+                    if (destroyed.insert(raw).second) {
+                        dev.destroyShaderModule(mod.module);
+                    }
+                    mod.module = VK_NULL_HANDLE;
+                }
+            }
+        }
+        program_cache.clear();
+    }
 }
 
 const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& sel, HwStage stage,

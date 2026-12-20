@@ -59,12 +59,22 @@ def content_root(folder):
 
 
 def discover(root):
-    """Named mods: folders of `root` with an accepted layout (content_root)."""
+    """Named mods: folders of `root` with an accepted layout (content_root).
+    Skips hidden folders and launcher-disabled folders ending with `.disabled` (refs #43)."""
     root = Path(root)
     if not root.is_dir():
         return []
-    return sorted((p.name for p in root.iterdir() if p.is_dir() and content_root(p)),
-                  key=lambda name: (name.casefold(), name))
+    return sorted(
+        (
+            p.name
+            for p in root.iterdir()
+            if p.is_dir()
+            and not p.name.startswith('.')
+            and not p.name.casefold().endswith('.disabled')
+            and content_root(p)
+        ),
+        key=lambda name: (name.casefold(), name),
+    )
 
 
 def selected(root, config):
@@ -205,6 +215,59 @@ def merge_patch_tree(dest_dir, src_dir, base_game):
     return replaced, added
 
 
+def _is_reparse_or_link(path: Path) -> bool:
+    """True for symlinks AND Windows NTFS directory junctions (which Python <3.12 is_symlink misses)."""
+    try:
+        if path.is_symlink():
+            return True
+        if os.name == 'nt':
+            st = os.lstat(path)
+            if getattr(st, 'st_file_attributes', 0) & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                return True
+            if hasattr(path, 'is_junction') and path.is_junction():
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def remove_overlay(path):
+    """Safely remove a mod-game-* overlay tree without ever traversing symlinks or NTFS junctions."""
+    path = Path(path)
+    if not path.exists() and not _is_reparse_or_link(path):
+        return
+    if _is_reparse_or_link(path):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                os.rmdir(path)
+            else:
+                path.unlink()
+        except OSError:
+            pass
+        return
+    if path.is_dir():
+        try:
+            for entry in list(path.iterdir()):
+                remove_overlay(entry)
+            os.rmdir(path)
+        except OSError:
+            shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def cleanup_stale_overlays(out):
+    """Remove leftover mod-game-* overlay directories inside `out` (refs #43)."""
+    out = Path(out)
+    if not out.is_dir():
+        return
+    for old_mod in list(out.glob('mod-game-*')):
+        remove_overlay(old_mod)
+
+
 def build_overlay(game, out, mods, patch=None):
     if patch is None:
         base_cand, patch_cand = game_check.resolve_patch_pair(game)
@@ -258,7 +321,7 @@ def build_overlay(game, out, mods, patch=None):
             print(f'Mods: {replaced} game files replaced, {added} added', file=sys.stderr)
         return overlay
     except BaseException:
-        shutil.rmtree(overlay)
+        remove_overlay(overlay)
         raise
 
 

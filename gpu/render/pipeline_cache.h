@@ -49,11 +49,20 @@ namespace Vulkan {
 class Instance;
 class Scheduler;
 
+struct SpirvIoInfo {
+    u64 in_loc_mask = 0;
+    u64 out_loc_mask = 0;
+    bool valid = false;
+    bool has_cldist = false;
+};
+
 /// A guest shader program and its translated permutations (one per specialization).
 struct Program {
+    using SpirvIoInfo = Vulkan::SpirvIoInfo;
     struct Module {
         vk::ShaderModule module;
         Shader::StageSpecialization spec;
+        SpirvIoInfo spv_io{};
     };
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
@@ -69,15 +78,16 @@ struct Program {
     Program(Shader::HwStage stage, Shader::SwStage l_stage, Shader::ShaderParams params)
         : info{stage, l_stage, params} {}
 
-    void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec) {
-        modules.emplace_back(module, std::move(spec));
+    void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
+                   SpirvIoInfo spv_io = {}) {
+        modules.push_back(Module{module, std::move(spec), spv_io});
     }
 
     /// At its index as cached: permutation hashes include the index.
     void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx) {
+                      size_t perm_idx, SpirvIoInfo spv_io = {}) {
         modules.resize(std::max(modules.size(), perm_idx + 1));
-        modules[perm_idx] = {module, std::move(spec)};
+        modules[perm_idx] = Module{module, std::move(spec), spv_io};
     }
 };
 

@@ -1765,12 +1765,16 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
     // Separate driver PSO compilation concurrency from our thread-safe C++ SPIR-V recompiler:
     // Windows NVIDIA nvgpucomp64.dll (especially Blackwell / 621.xx) allocates large per-thread
     // compiler arenas and can fault inside shared VkPipelineCache / slab decommit paths when
-    // 16-24 threads invoke vkCreateGraphicsPipelines simultaneously. Each PSO worker also uses
+    // multiple threads invoke vkCreateGraphicsPipelines simultaneously. Each PSO worker also uses
     // its own private VkPipelineCache merged once after joining (Vulkan best practice).
     u32 default_pso_threads = std::min(num_threads, 8u);
 #ifdef _WIN32
     if (gpu_props.vendorID == 0x10deu) {
-        default_pso_threads = std::min(num_threads, 4u);
+        const std::string_view dev_name{gpu_props.deviceName.data()};
+        const bool is_blackwell =
+            (gpu_props.deviceID >= 0x2b00u && gpu_props.deviceID <= 0x2fffu) ||
+            dev_name.find("RTX 50") != std::string_view::npos;
+        default_pso_threads = is_blackwell ? 1u : std::min(num_threads, 4u);
     }
 #endif
     u32 pso_threads = default_pso_threads;
@@ -1837,6 +1841,23 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
     std::atomic<u32> last_reported_pct{0};
     std::mutex commit_mutex;
     std::mutex print_mutex;
+    const auto make_spv_io = [](const std::vector<u32>& raw_spv,
+                                const std::vector<u32>& opt_spv) noexcept -> Program::SpirvIoInfo {
+        Program::SpirvIoInfo io{};
+        const auto& active = !opt_spv.empty() ? opt_spv : raw_spv;
+        if (active.size() >= 5) {
+            PipelineStore::ScanSpirvInterfaceLocations(active, io.in_loc_mask, io.out_loc_mask,
+                                                       &io.has_cldist);
+            if (!io.has_cldist && !raw_spv.empty() && !opt_spv.empty()) {
+                u64 tmp_in = 0;
+                u64 tmp_out = 0;
+                PipelineStore::ScanSpirvInterfaceLocations(raw_spv, tmp_in, tmp_out,
+                                                           &io.has_cldist);
+            }
+            io.valid = true;
+        }
+        return io;
+    };
 
     const char* ui_stdout_env = std::getenv("BB_BAKE_BOOTUI");
     const bool emit_boot_ui_stdout = report_boot_ui && ui_stdout_env && ui_stdout_env[0] == '1';
@@ -2082,6 +2103,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             new_prog->info.last_flat_inv_epoch = 0;
                             spec.info = &new_prog->info;
                             spec.NormalizeUnboundDefaults(profile);
+                            const auto spv_io = make_spv_io(raw_spv, opt_spv);
                             if (!raw_spv.empty()) {
                                 PipelineStore::SaveShaderBinary(std::move(raw_spv), sh.hash, 0);
                             }
@@ -2090,13 +2112,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             }
                             const u64 perm_hash = HashCombine(sh.hash, 0);
                             PipelineStore::SaveShaderMeta(new_prog->info, spec, perm_hash, 0, false);
-                            new_prog->AddPermut(mod, std::move(spec));
+                            new_prog->AddPermut(mod, std::move(spec), spv_io);
                             if (mod1) {
                                 spec1.info = &new_prog->info;
                                 spec1.NormalizeUnboundDefaults(profile);
                                 if (spec1 == new_prog->modules[0].spec) {
                                     instance.GetDevice().destroyShaderModule(mod1);
                                 } else {
+                                    const auto spv_io1 = make_spv_io(raw_spv1, opt_spv1);
                                     if (!raw_spv1.empty()) {
                                         PipelineStore::SaveShaderBinary(std::move(raw_spv1), sh.hash,
                                                                         1);
@@ -2108,7 +2131,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                                     const u64 perm_hash1 = HashCombine(sh.hash, 1);
                                     PipelineStore::SaveShaderMeta(info1, spec1, perm_hash1, 1,
                                                                   false);
-                                    new_prog->AddPermut(mod1, std::move(spec1));
+                                    new_prog->AddPermut(mod1, std::move(spec1), spv_io1);
                                 }
                             }
                             new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
@@ -2334,6 +2357,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             continue;
                         }
 
+                        const auto spv_io = make_spv_io(raw_spv, opt_spv);
                         std::scoped_lock lk{commit_mutex};
                         auto pit = program_cache.find(rec.pgm_hash);
                         if (pit == program_cache.end() || !pit->second) {
@@ -2356,7 +2380,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             const u64 actual_ph = HashCombine(rec.pgm_hash, actual_idx);
                             PipelineStore::SaveShaderMeta(new_prog->info, built_spec, actual_ph,
                                                           actual_idx, false);
-                            new_prog->AddPermut(mod, std::move(built_spec));
+                            new_prog->AddPermut(mod, std::move(built_spec), spv_io);
                             new_prog->info_template = std::make_unique<Shader::Info>(new_prog->info);
                             Program* raw_ptr = new_prog.get();
                             program_cache.emplace(rec.pgm_hash, std::move(new_prog));
@@ -2401,7 +2425,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         const u64 actual_ph = HashCombine(rec.pgm_hash, actual_idx);
                         PipelineStore::SaveShaderMeta(info, built_spec, actual_ph, actual_idx,
                                                       false);
-                        prog.AddPermut(mod, std::move(built_spec));
+                        prog.AddPermut(mod, std::move(built_spec), spv_io);
                         if (actual_ph != rec.perm_hash) {
                             perm_hash_remap[rec.perm_hash] = actual_ph;
                         }
@@ -2492,17 +2516,25 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                 if (!(vp->modules[0].spec.start == check_bnd)) {
                     continue;
                 }
-                // Verify VS exports every non-default FS input attribute (VUID-RuntimeSpirv-OpEntryPoint-08743).
+                // Verify VS exports every FS SPIR-V Input Location (VUID-RuntimeSpirv-OpEntryPoint-08743).
                 const auto& fs_rt = pp->modules[0].spec.runtime_info.hw.fs;
+                const auto& fs_io = pp->modules[0].spv_io;
+                const auto& vs_io = vp->modules[0].spv_io;
                 bool io_ok = true;
-                for (u32 inp_i = 0; inp_i < fs_rt.num_inputs; ++inp_i) {
-                    const auto& inp = fs_rt.inputs[inp_i];
-                    if (!inp.IsDefault() && inp.param_index < 32u) {
-                        const auto attr = static_cast<Shader::IR::Attribute>(
-                            static_cast<u32>(Shader::IR::Attribute::Param0) + inp.param_index);
-                        if (!vp->info.stores.GetAny(attr)) {
-                            io_ok = false;
-                            break;
+                if (fs_io.valid && vs_io.valid) {
+                    if ((fs_io.in_loc_mask & ~vs_io.out_loc_mask) != 0ULL) {
+                        io_ok = false;
+                    }
+                } else {
+                    for (u32 inp_i = 0; inp_i < fs_rt.num_inputs; ++inp_i) {
+                        const auto& inp = fs_rt.inputs[inp_i];
+                        if (!inp.IsDefault() && inp.param_index < 32u) {
+                            const auto attr = static_cast<Shader::IR::Attribute>(
+                                static_cast<u32>(Shader::IR::Attribute::Param0) + inp.param_index);
+                            if (!vp->info.stores.GetAny(attr)) {
+                                io_ok = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -2675,6 +2707,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     std::array<const Shader::Info*, MaxShaderStages> infos{};
                     std::array<Shader::RuntimeInfo, MaxShaderStages> rts{};
                     std::array<vk::ShaderModule, MaxShaderStages> mods{};
+                    std::array<Program::SpirvIoInfo, MaxShaderStages> spv_ios{};
                     std::optional<Shader::Gcn::FetchShaderData> fetch_data{};
                     bool all_stages_ready = true;
                     bool has_any_stage = false;
@@ -2700,12 +2733,58 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         infos[s] = &p->info;
                         rts[s] = p->modules[pidx].spec.runtime_info;
                         mods[s] = p->modules[pidx].module;
+                        spv_ios[s] = p->modules[pidx].spv_io;
                         if (s == static_cast<u32>(SwStage::Vertex)) {
                             fetch_data = p->modules[pidx].spec.fetch_shader_data;
                         }
                     }
-                    if (!has_any_stage || !all_stages_ready) {
+                    if (!has_any_stage || !all_stages_ready ||
+                        key.num_color_attachments > Gcn::NUM_COLOR_BUFFERS) {
                         continue;
+                    }
+                    // Verify preceding stage exports every FS SPIR-V Input Location and matches
+                    // clip-distance emulation location shift (VUID-RuntimeSpirv-OpEntryPoint-08743).
+                    // Unmatched cross-stage inputs are Vulkan UB and crash strict driver compilers
+                    // (e.g. RTX 5080 Blackwell 621.xx nvgpucomp64.dll 0xC0000005 / 0xC0000409,
+                    // refs #31).
+                    const u32 fs_slot = static_cast<u32>(SwStage::Fragment);
+                    const u32 prev_slot =
+                        infos[static_cast<u32>(SwStage::Geometry)]
+                            ? static_cast<u32>(SwStage::Geometry)
+                            : (infos[static_cast<u32>(SwStage::TessellationEval)]
+                                   ? static_cast<u32>(SwStage::TessellationEval)
+                                   : static_cast<u32>(SwStage::Vertex));
+                    const Shader::Info* fs_stage = infos[fs_slot];
+                    const Shader::Info* prev_stage = infos[prev_slot];
+                    if (fs_stage && prev_stage &&
+                        key.prim_type != Gcn::PrimitiveType::RectList &&
+                        key.prim_type != Gcn::PrimitiveType::QuadList) {
+                        bool io_ok = true;
+                        const auto& fs_io = spv_ios[fs_slot];
+                        const auto& prev_io = spv_ios[prev_slot];
+                        if (fs_io.valid && prev_io.valid) {
+                            if ((fs_io.in_loc_mask & ~prev_io.out_loc_mask) != 0ULL) {
+                                io_ok = false;
+                            }
+                        } else {
+                            const auto& fs_rt = rts[fs_slot].hw.fs;
+                            for (u32 inp_i = 0; inp_i < fs_rt.num_inputs && inp_i < 32u; ++inp_i) {
+                                const auto& inp = fs_rt.inputs[inp_i];
+                                if (!inp.IsDefault() && inp.param_index < 32u) {
+                                    const auto attr = static_cast<Shader::IR::Attribute>(
+                                        static_cast<u32>(Shader::IR::Attribute::Param0) +
+                                        inp.param_index);
+                                    if (!prev_stage->stores.GetAny(attr)) {
+                                        io_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!io_ok) {
+                            pso_skipped.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
                     }
 
                     // Build fresh host-native sdata (never carry cross-vendor sdata blindly) and
@@ -2792,7 +2871,11 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             PipelineStore::SaveGraphics(key, pso_hash, sdata, false);
                             graphics_pipelines.emplace(key, std::move(built));
                             recipe_pso_built.fetch_add(1, std::memory_order_relaxed);
-                            gfx_pso_built.fetch_add(1, std::memory_order_relaxed);
+                            const size_t built_now =
+                                gfx_pso_built.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if ((built_now % 200u) == 0u) {
+                                report_progress("recipe_pso", true);
+                            }
                         }
                     }
                 }
