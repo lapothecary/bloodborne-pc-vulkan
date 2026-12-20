@@ -1003,6 +1003,115 @@ static inline bool bvhNodePassesReadOnlyFilters(const uint8_t* node, uint64_t vi
 
 // Visits a slice `[rangeStart .. rangeEnd)` of a BvhTreeA / BvhTreeB node's own leaves
 // `[+0x28 .. +0x30)` (mirrors 0x227e3a7..0x227e445).
+static inline bool isLocalShadowSolidCasterEntity(const uint8_t* entity,
+                                                  const float lightPos[3],
+                                                  float cullScaleSq) noexcept {
+    // 1. Entities carrying vanilla VSM local-shadow bit 2 (0x4) always pass unchanged.
+    const uint64_t entMask = *reinterpret_cast<const uint64_t*>(entity + 0x20);
+    if ((entMask & 0x4ULL) != 0ULL) {
+        return true;
+    }
+    const uintptr_t ev = *reinterpret_cast<const uintptr_t*>(entity);
+    // 2. Wind-animated foliage (flowers, grass beds, bushes) MUST NEVER enter expanded local
+    //    shadow passes (bit 0 or bit 1):
+    //    - MapClusterB::vtbl[+0x90] (0x01d24a17, handle at +0x628 != -1) and GXModelIns::emitFn
+    //      (0x01d6fdc2, handle at +0x4a0 != -1) unconditionally call sub_02313870 on every pass,
+    //      advancing per-cluster wind timers [r14+0x610/0x620] by dt_half once per cubemap face
+    //      (~18x foliage speedup in Hunter's Dream!), breaking VsmShadowMemo on stationary lights
+    //      every frame, and burning massive alpha-cutout overdraw across 18-24 cubemap faces.
+    if (ev == GX_VMA(gx_csm::kVmaVtblMapClusterB)) {
+        if (*reinterpret_cast<const uint64_t*>(entity + gx_csm::kMapClusterBWindHandleOffset) !=
+            0xffffffffffffffffULL) {
+            return false;
+        }
+        return true;
+    }
+    if (ev == GX_VMA(gx_csm::kVmaVtblMapClusterA)) {
+        return true;
+    }
+    if (ev == GX_VMA(gx_csm::kVmaVtblSprjModelDispEntity)) {
+        const void* pHead =
+            *reinterpret_cast<void* const*>(entity + gx_csm::kModelDispListHeadOffset);
+        if (isSaneGuestPtr(pHead)) {
+            const void* pCur = *reinterpret_cast<void* const*>(pHead);
+            const uintptr_t modelInsVtbl = GX_VMA(gx_csm::kVmaVtblModelIns);
+            uint32_t steps = 0u;
+            while (isSaneGuestPtr(pCur) && pCur != pHead && ++steps <= 16u) {
+                const auto* entryBytes = static_cast<const uint8_t*>(pCur);
+                const void* pModel = *reinterpret_cast<void* const*>(entryBytes + 0x10);
+                if (isSaneGuestPtr(pModel)) {
+                    const auto* mb = static_cast<const uint8_t*>(pModel);
+                    if (*reinterpret_cast<const uintptr_t*>(mb) == modelInsVtbl &&
+                        *reinterpret_cast<const uint64_t*>(
+                            mb + gx_csm::kModelInsWindHandleOffset) != 0xffffffffffffffffULL) {
+                        return false;
+                    }
+                }
+                pCur = *reinterpret_cast<void* const*>(entryBytes);
+            }
+        }
+        // Vanilla CSM (bit 1) non-foliage models always cast local shadows (urns, statues, props).
+        if ((entMask & 0x2ULL) != 0ULL) {
+            return true;
+        }
+        // Angular-size cull for bit-0-only small decorative props (wax stubs, shards, pebbles):
+        // never cull large architecture/furniture (diameter >= 1.2 m) or anything within 1.2 m of
+        // the light; beyond 1.2 m, skip tiny clutter whose entire 3D bounding diameter projects to
+        // < 3.5 cubemap texels (invisible sub-pixel shadows across the room).
+        if (cullScaleSq > 0.0f) {
+            const float* mn = reinterpret_cast<const float*>(entity + gx_csm::kModelDispAabbOffset);
+            const float* mx =
+                reinterpret_cast<const float*>(entity + gx_csm::kModelDispAabbOffset + 0x10u);
+            const float ex = mx[0] - mn[0];
+            const float ey = mx[1] - mn[1];
+            const float ez = mx[2] - mn[2];
+            const float diamSq = ex * ex + ey * ey + ez * ez;
+            if (diamSq > 0.0f && diamSq < 1.44f) {
+                const float cx = 0.5f * (mn[0] + mx[0]) - lightPos[0];
+                const float cy = 0.5f * (mn[1] + mx[1]) - lightPos[1];
+                const float cz = 0.5f * (mn[2] + mx[2]) - lightPos[2];
+                const float distSq = cx * cx + cy * cy + cz * cz;
+                if (distSq > 1.44f && (diamSq * cullScaleSq) < (12.25f * distSq)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    // Non-mesh entities: only allow if they carry vanilla CSM bit 1 (0x2); reject bit-0-only
+    // decals, VFX proxies, fog volumes, and sky planes.
+    return (entMask & 0x2ULL) != 0ULL;
+}
+
+static inline bool isLocalShadowBit0Pass(const uint8_t* visBytes, uint64_t visMask,
+                                         float outLightPos[3], float& outCullScaleSq) noexcept {
+    outCullScaleSq = 0.0f;
+    if ((visMask & 0x3ULL) == 0ULL || visBytes == nullptr) {
+        return false;
+    }
+    const uint8_t* passCtx = *reinterpret_cast<const uint8_t* const*>(visBytes + 0x80);
+    if (passCtx == nullptr) {
+        return false;
+    }
+    const uint32_t passId = *reinterpret_cast<const uint32_t*>(passCtx + 0x114);
+    if (passId < 5u || passId > 0x34u) {
+        return false;
+    }
+    const uint8_t* pCam = *reinterpret_cast<const uint8_t* const*>(passCtx + 0x3f8);
+    if (pCam != nullptr) {
+        const uint32_t vpW = *reinterpret_cast<const uint32_t*>(pCam + 0x5c);
+        const uint32_t vpH = *reinterpret_cast<const uint32_t*>(pCam + 0x60);
+        if (vpW >= 64u && vpW <= 2048u && vpW == vpH) {
+            outLightPos[0] = *reinterpret_cast<const float*>(pCam + 0x30);
+            outLightPos[1] = *reinterpret_cast<const float*>(pCam + 0x34);
+            outLightPos[2] = *reinterpret_cast<const float*>(pCam + 0x38);
+            const float halfW = static_cast<float>(vpW) * 0.5f;
+            outCullScaleSq = halfW * halfW;
+        }
+    }
+    return true;
+}
+
 static void visitBvhOwnLeavesRange(uint8_t* node, uint8_t* visitor,
                                    uint32_t rangeStart, uint32_t rangeEnd) {
     void** leafBegin = *reinterpret_cast<void***>(node + gx_csm::kBvhLeavesBeginOffset);
@@ -1027,11 +1136,17 @@ static void visitBvhOwnLeavesRange(uint8_t* node, uint8_t* visitor,
             visitor, node + gx_csm::kBvhLeafAabbOffset) == 0u) {
         return;
     }
+    float localLightPos[3] = {0.0f, 0.0f, 0.0f};
+    float localCullScaleSq = 0.0f;
+    const bool filterLocalBit0 = isLocalShadowBit0Pass(visitor, visMask, localLightPos, localCullScaleSq);
     for (uint32_t i = rangeStart; i < stop; ++i) {
         uint8_t** pEntry = *reinterpret_cast<uint8_t***>(leafBegin + i);
         uint8_t* entity = *pEntry;
         const uint64_t m = *reinterpret_cast<const uint64_t*>(entity + 0x20) & visMask;
         if (static_cast<uint32_t>(m) != 0u && static_cast<uint32_t>(m >> 32) != 0u) {
+            if (filterLocalBit0 && !isLocalShadowSolidCasterEntity(entity, localLightPos, localCullScaleSq)) {
+                continue;
+            }
             visVtbl = *reinterpret_cast<void** const*>(visitor);
             reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(visVtbl[0x58 / 8])(
                 visitor, entity);
@@ -1063,6 +1178,9 @@ struct FastBvhTraverseCtx {
     bool     occEnabled;
     bool     disableFrustum;
     bool     disableDrawEmit;
+    bool     filterLocalBit0;
+    float    localLightPos[3];
+    float    localCullScaleSq;
     bool     xrayOn;
     GxAdhocOptCounters::XRayRecordFn xrayFn;
     uint64_t cycEmitTotal;
@@ -1071,6 +1189,10 @@ struct FastBvhTraverseCtx {
 
 static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* entity,
                                             bool insideFrustum) noexcept {
+    if (tc.filterLocalBit0 &&
+        !isLocalShadowSolidCasterEntity(entity, tc.localLightPos, tc.localCullScaleSq)) {
+        return;
+    }
     int32_t visResult = 2;
     if (!tc.disableFrustum) {
         if (!insideFrustum && tc.frustumTestFn != nullptr) {
@@ -1273,6 +1395,8 @@ static inline FastBvhTraverseCtx makeFastBvhTraverseCtx(uint8_t* visBytes, uint3
         (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableFrustumCull)) != 0u);
     tc.disableDrawEmit =
         (*reinterpret_cast<const uint8_t*>(GX_VMA(gx_csm::kVmaDebugDisableDrawEmit)) != 0u);
+    tc.filterLocalBit0 =
+        isLocalShadowBit0Pass(visBytes, tc.visMask, tc.localLightPos, tc.localCullScaleSq);
     tc.xrayOn = xrayOn && (xrayFn != nullptr);
     tc.xrayFn = xrayFn;
     tc.cycEmitTotal = 0ULL;
@@ -1472,14 +1596,62 @@ static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisi
     void** endPtr = *reinterpret_cast<void***>(lisBytes + gx_csm::kFlatListenerEndOffset);
     const uint32_t curCount = (endPtr > base) ? static_cast<uint32_t>(endPtr - base) : 0u;
     const uint32_t stop = (job->rangeEnd < curCount) ? job->rangeEnd : curCount;
+    float localLightPos[3] = {0.0f, 0.0f, 0.0f};
+    float localCullScaleSq = 0.0f;
+    const bool filterLocalBit0 =
+        isLocalShadowBit0Pass(visBytes, visMask, localLightPos, localCullScaleSq);
     for (uint32_t i = job->rangeStart; i < stop; ++i) {
         uint8_t* ent = static_cast<uint8_t*>(base[i]);
         const uint64_t m = *reinterpret_cast<const uint64_t*>(ent + 0x20) & visMask;
         if (static_cast<uint32_t>(m) != 0u && static_cast<uint32_t>(m >> 32) != 0u) {
+            if (filterLocalBit0 &&
+                !isLocalShadowSolidCasterEntity(ent, localLightPos, localCullScaleSq)) {
+                continue;
+            }
             auto* eVtbl = *reinterpret_cast<void** const*>(ent);
             reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(eVtbl[0x18 / 8])(ent, pVisitor);
         }
     }
+}
+
+static bool executeLocalShadowBvhSync(void* pListener, uint8_t* visBytes) noexcept {
+    auto* lisBytes = static_cast<uint8_t*>(pListener);
+    void* pRoot = *reinterpret_cast<void**>(lisBytes + gx_csm::kBvhListenerRootOffset);
+    void* pExtra = *reinterpret_cast<void**>(lisBytes + gx_csm::kBvhListenerExtraOffset);
+    const uintptr_t bvhAVtbl = GX_VMA(gx_csm::kVmaVtblBvhTreeA);
+    const uintptr_t bvhBVtbl = GX_VMA(gx_csm::kVmaVtblBvhTreeB);
+    if (pRoot != nullptr) {
+        const uintptr_t rVtbl = *reinterpret_cast<const uintptr_t*>(pRoot);
+        if (rVtbl != bvhAVtbl && rVtbl != bvhBVtbl) {
+            return false;
+        }
+    }
+    visBytes[0x13] = 1u;
+    FastBvhTraverseCtx tc = makeFastBvhTraverseCtx(
+        visBytes, gx_csm::kCsmFilterFull, 0u, gx_worker_pool_current_slot(), false, nullptr);
+    const bool startInside = (*reinterpret_cast<const int32_t*>(visBytes + 0x24) > 0);
+    if (pRoot != nullptr) {
+        auto* rb = static_cast<uint8_t*>(pRoot);
+        if (*reinterpret_cast<const uintptr_t*>(rb) == bvhBVtbl) {
+            void* pChildTree = *reinterpret_cast<void**>(rb + gx_csm::kBvhTreeBChildTreeOffset);
+            if (pChildTree != nullptr) {
+                if (*reinterpret_cast<const uintptr_t*>(pChildTree) == bvhAVtbl) {
+                    traverseBvhTreeAFast(tc, static_cast<uint8_t*>(pChildTree), startInside);
+                } else {
+                    auto* chVtbl = *reinterpret_cast<void** const*>(pChildTree);
+                    reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(chVtbl[0x30 / 8])(
+                        pChildTree, visBytes);
+                }
+            }
+            visitBvhNodeLeavesFast(tc, rb, startInside, 0u, 0xFFFFFFFFu);
+        } else {
+            traverseBvhTreeAFast(tc, rb, startInside);
+        }
+    }
+    if (pExtra != nullptr) {
+        visitImmediateEntityFast(tc, static_cast<uint8_t*>(pExtra) + 0x10, startInside);
+    }
+    return true;
 }
 
 static void invokeBvhListenerWithCsmFilter(void* pListener, void* pVisitor,
@@ -2451,6 +2623,14 @@ void sub_2295500(void* pSelf, void* pContext) {
         pGlobal6c8[0x2a9] = 1;
     };
 
+    const uint8_t* visitorPassCtx = pContext
+        ? *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(pContext) + 0x80)
+        : nullptr;
+    const uint32_t passId = visitorPassCtx
+        ? *reinterpret_cast<const uint32_t*>(visitorPassCtx + 0x114)
+        : 0u;
+    const bool isLocalShadowPass = (passId >= 5u && passId <= 0x34u);
+
     uint8_t* selfBytes = static_cast<uint8_t*>(pSelf);
     void** pCur = *reinterpret_cast<void***>(selfBytes + 0x18);
     void** pEnd = *reinterpret_cast<void***>(selfBytes + 0x20);
@@ -2462,6 +2642,13 @@ void sub_2295500(void* pSelf, void* pContext) {
         // StaticOnly pass builds the immutable MapPiece static CSM quadrant: skip dynamic flat
         // lists (Listener2) and SFX listeners completely.
         if (csmFilterMode == gx_csm::kCsmFilterStaticOnly && !isBvhListener) {
+            ++pCur;
+            continue;
+        }
+        // Local shadow passes (passId 5..0x34, cubemaps & spotlights) only cast shadows from
+        // 3D scene geometry (SceneBvhListener + FlatListener). Never run SFX / FFX particle,
+        // light-shaft, sky, or decal listeners in local shadow passes when bit 0 is enabled!
+        if (isLocalShadowPass && !isBvhListener && !isFlatListener) {
             ++pCur;
             continue;
         }
@@ -2847,7 +3034,7 @@ void sub_2295500(void* pSelf, void* pContext) {
                     const uint32_t count = (endPtr > base) ? static_cast<uint32_t>(endPtr - base) : 0u;
                     if (count == 0u) {
                         dispatched = true;
-                    } else if (count >= 24u) {
+                    } else if (count >= 24u || (isLocalShadowPass && (visMask & 0x3ULL) != 0ULL)) {
                         uint32_t numJobs = (count + 15u) / 16u;
                         if (numJobs > kMaxFlatSplitJobs) {
                             numJobs = kMaxFlatSplitJobs;
@@ -2931,7 +3118,33 @@ void sub_2295500(void* pSelf, void* pContext) {
                 }
             }
         } else {
-            invokeBvhListenerWithCsmFilter(pListener, pContext, csmFilterMode, csmCascadeIdx);
+            // Local shadow passes (passId 5..0x34, 0x22f8ad4) always set ImmediateSceneVisitor+0x12=0
+            // (mode == 0, synchronous) because cubemap faces already execute in parallel on worker
+            // threads. Route SceneBvhListener & FlatListener through our zero-alloc native C++20
+            // traversers here so Enhanced local shadows (drawMask 0x7 / 0x6) ALWAYS apply wind-foliage
+            // exclusion, solid-mesh filtering, and tiny-prop angular culling!
+            bool handledLocalShadowSync = false;
+            if (isLocalShadowPass && pContext != nullptr &&
+                *reinterpret_cast<const uintptr_t*>(pContext) ==
+                    GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor)) {
+                auto* visBytes = static_cast<uint8_t*>(pContext);
+                const uint64_t visMask = *reinterpret_cast<const uint64_t*>(visBytes + 0x08);
+                if ((visMask & 0x3ULL) != 0ULL) {
+                    if (isBvhListener) {
+                        handledLocalShadowSync = executeLocalShadowBvhSync(pListener, visBytes);
+                    } else if (isFlatListener) {
+                        DeferredListenerJob syncJob{};
+                        syncJob.pTarget = pListener;
+                        syncJob.rangeStart = 0u;
+                        syncJob.rangeEnd = 0xFFFFFFFFu;
+                        executeFlatListenerRange(&syncJob, pContext);
+                        handledLocalShadowSync = true;
+                    }
+                }
+            }
+            if (!handledLocalShadowSync) {
+                invokeBvhListenerWithCsmFilter(pListener, pContext, csmFilterMode, csmCascadeIdx);
+            }
         }
         ++pCur;
     }

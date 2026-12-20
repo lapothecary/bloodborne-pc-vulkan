@@ -3879,20 +3879,29 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         : vsm_ps->images[0].GetSharpDirect(vsm_ps->FlatUserData().data());
             const auto& cb0_range = cb_descs[0].second.view_info.range;
             const VAddr cb0_addr = Regs().color_buffers[0] ? Regs().color_buffers[0].Address() : 0;
-            const auto is_immutable_cb = [&](vk::Buffer b) -> bool {
-                if (!b) return false;
-                if (b == buffer_cache.GetStreamBuffer().Handle()) return true;
-                if (constant_ring && b == constant_ring->Handle()) return true;
-                for (const auto& wr : worker_rings) {
-                    if (wr && b == wr->Handle()) return true;
-                }
-                return false;
-            };
-            consumed = vsm_blur_batcher->TryConsumeDeferredAndBlur(
-                cb_descs[0].first, cb0_range.base.level, cb0_range.base.layer, cb0_addr,
-                src_tsharp.Address(), buffer_infos[ssbo1_slot], buffer_infos[ssbo2_slot], d0_dw,
-                d1_dw, is_immutable_cb(buffer_infos[ssbo1_slot].buffer),
-                is_immutable_cb(buffer_infos[ssbo2_slot].buffer));
+            if (BbSettings::EffectiveDynamicShadowsMode() >= 2 &&
+                vsm_blur_batcher->DeferredCopyMatchesCubeSkip(cb_descs[0].first,
+                                                              cb0_range.base.level,
+                                                              cb0_range.base.layer,
+                                                              src_tsharp.Address())) {
+                VsmBlurBatcher::DeferredCopy skipped{};
+                consumed = vsm_blur_batcher->TakeDeferredCopy(skipped);
+            } else {
+                const auto is_immutable_cb = [&](vk::Buffer b) -> bool {
+                    if (!b) return false;
+                    if (b == buffer_cache.GetStreamBuffer().Handle()) return true;
+                    if (constant_ring && b == constant_ring->Handle()) return true;
+                    for (const auto& wr : worker_rings) {
+                        if (wr && b == wr->Handle()) return true;
+                    }
+                    return false;
+                };
+                consumed = vsm_blur_batcher->TryConsumeDeferredAndBlur(
+                    cb_descs[0].first, cb0_range.base.level, cb0_range.base.layer, cb0_addr,
+                    src_tsharp.Address(), buffer_infos[ssbo1_slot], buffer_infos[ssbo2_slot], d0_dw,
+                    d1_dw, is_immutable_cb(buffer_infos[ssbo1_slot].buffer),
+                    is_immutable_cb(buffer_infos[ssbo2_slot].buffer));
+            }
         }
         if (consumed) {
             ResetBindings(true);
@@ -5202,6 +5211,7 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
         if (sq >= 2 && settings.pcss_shadows.load(std::memory_order_relaxed))    fx_mask |= 0x10u;
         if (settings.ssgi_enabled.load(std::memory_order_relaxed))    fx_mask |= 0x20u;
         if (sq == 0)                                                  fx_mask |= 0x40u;
+        if (BbSettings::EffectiveDynamicShadowsMode() >= 2)           fx_mask |= 0x80u;
         frame_fx_mask = fx_mask;
         const u8 mb_cam = static_cast<u8>(
             std::clamp(settings.motion_blur_camera.load(std::memory_order_relaxed), 0, 3));
@@ -6988,7 +6998,9 @@ u8 ClassifyHudRenderSubPass(u64 vs_hash, u64 ps_hash, u32 width, u32 height, u32
     if (vs_hash == 0x167daba6ull || ps_hash == 0x1ae03d75ull || ps_hash == 0x0f61fd27ull ||
         ps_hash == 0xf55643deull || ps_hash == 0x11ffdfb5ull || ps_hash == 0x4fd8db00ull ||
         ps_hash == 0x9837d1c8ull || ps_hash == 0x92852ef3ull || ps_hash == 0x7cde8e5full ||
-        ps_hash == 0x12483d6dull) {
+        ps_hash == 0x12483d6dull ||
+        (num_mrts == 1 && has_depth && width == height &&
+         (width == 64 || width == 128 || width == 256 || width == 512))) {
         return BbStats::GpuSub_Shadow_VsmAndPcf;
     }
     // 4. Deferred PBR Lighting, Light Volumes & Sky/Atmospheric Fog / Godrays

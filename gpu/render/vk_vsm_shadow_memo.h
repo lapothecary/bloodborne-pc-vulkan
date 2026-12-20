@@ -21,9 +21,9 @@ namespace Vulkan {
 
 class VsmShadowMemo {
 public:
-    static constexpr size_t kMaxFaces = 64u;
-    static constexpr size_t kMaxScratchLinks = 16u;
-    static constexpr size_t kMaxDrawsPerFace = 48u;
+    static constexpr size_t kMaxFaces = 128u;
+    static constexpr size_t kMaxScratchLinks = 32u;
+    static constexpr size_t kMaxDrawsPerFace = 384u;
     static constexpr u64 kMaxPeriodicRefreshFrames = 120u;
     static constexpr size_t kStageBWords =
         Gcn::RegDirty::StageBNumChunks * Gcn::RegDirty::StageBChunkWords;
@@ -94,6 +94,7 @@ private:
         u32 dim = 0;
         u32 num_last_draws = 0;
         u64 geom_digest = 0;
+        u64 last_draw0_digest = 0;
         u64 last_render_frame = 0;
         u64 last_seen_frame = 0;
         Rasterizer::DirectClearColorArgs deferred_clear_args{};
@@ -139,6 +140,7 @@ private:
     struct PendingFace {
         bool active = false;
         bool unmemoizable = false;
+        const char* unmemo_reason = nullptr;
         bool has_depth_clear = false;
         u32 face_idx = 0;
         VsmTargetKey target{};
@@ -154,6 +156,7 @@ private:
     void DrainRetiredRanges() noexcept;
     void InvalidateOverlappingMemory(VAddr addr, u64 byte_size) noexcept;
     void MarkKnownVsmBase(VAddr base_va) noexcept;
+    [[nodiscard]] bool IsKnownVsmBase(VAddr base_va) const noexcept;
     void NoteTrackedRange(VAddr base, u64 span) noexcept {
         if (!base || span == 0u) {
             return;
@@ -184,6 +187,7 @@ private:
     void FlushAllDeferredClears(Rasterizer& rasterizer);
 
     void FinishPendingFace(Rasterizer& rasterizer, bool force_miss = false);
+    void SyncDynamicShadowMode() noexcept;
     void MaybeLogTelemetry() noexcept;
 
     std::array<FaceEntry, kMaxFaces> faces{};
@@ -205,13 +209,26 @@ private:
     u32 last_non_vsm_cb0_info = 0;
 
     // Diagnostics & telemetry:
+    int last_dyn_shadow_mode = -1;
+    bool depth_pcss_skip_logged = false;
     bool first_active_logged = false;
     bool summary_logged = false;
+    u32 gameplay_summary_stage = 0;
+    u32 unmemo_samples_logged = 0;
+    std::array<u64, 6> unmemo_logged_keys{};
     u64 stat_faces_evaluated = 0;
+    u64 stat_nonempty_faces = 0;
+    u64 stat_nonempty_hits = 0;
     u64 stat_face_hits = 0;
     u64 stat_face_misses = 0;
     u64 stat_empty_hits = 0;
     u64 stat_unmemoizable = 0;
+    u64 stat_miss_draw0 = 0;
+    u64 stat_miss_maxdraws = 0;
+    u64 stat_miss_blur = 0;
+    u64 stat_miss_digest = 0;
+    u64 stat_miss_first = 0;
+    u64 stat_miss_aged = 0;
     u64 stat_geom_draws_saved = 0;
     u64 stat_blur_draws_saved = 0;
     u64 stat_copies_saved = 0;

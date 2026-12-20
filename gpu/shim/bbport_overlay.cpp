@@ -3420,6 +3420,35 @@ void DrawSettingsTabBody(bool& keep_open) {
                 "Vulkan 1.3 3-срезовый горизонтный XeGTAO + Specular AO (глубокие щели без ореолов)."));
             continue;
         }
+        if (e == 5) {
+            const char* dyn_labels[3] = {
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("Default", "Стандарт"),
+                BbSettings::MenuText("Enhanced (Experimental)", "Улучшенные (эксперимент.)"),
+            };
+            const int cur = BbSettings::EffectiveDynamicShadowsMode();
+            if (ImGui::BeginCombo(
+                    BbSettings::MenuText("Dynamic light shadows", "Тени от динамических источников"),
+                    dyn_labels[cur])) {
+                for (int k = 0; k < 3; ++k) {
+                    if (ImGui::Selectable(dyn_labels[k], cur == k)) {
+                        BbSettings::SetDynamicShadowsMode(k);
+                        BbGuestHooks::ApplyGameEffects();
+                        BbSettings::Save();
+                        BbSysInfo::LogSettingsIfChanged();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            Hint(BbSettings::MenuText(
+                "Off: disables dynamic local shadows. Default: classic 256px VSM shadows. "
+                "Enhanced: 512px Depth-PCSS contact-hardening shadows for Hunter's Torch, Hand Lantern, "
+                "enemy torches, bonfires, sconces, and Chalice braziers (camera-invariant, zero blur cost).",
+                "Выкл: отключает локальные тени. Стандарт: классические 256px VSM-тени. "
+                "Улучшенные: 512px Depth-PCSS тени от факела Охотника, поясного фонаря, факелов мобов, "
+                "костров, бра и жаровен Чаш (стабильные при любом ракурсе, без лишнего VSM-блюра)."));
+            continue;
+        }
         if (e == 6) {
             const char* ssr_labels[3] = {
                 BbSettings::MenuText("Off", "Выкл"),
@@ -4618,16 +4647,22 @@ void DrawSettingsTabBody(bool& keep_open) {
                                                    "Сбор GPU-профиля (120 кадров)..."));
                 ImGui::EndDisabled();
             } else if (ImGui::Button(BbSettings::MenuText(
-                           "Dump ALL GPU Passes & Draws (120f -> logs/gpu_profile_dump.txt)",
-                           "Выгрузить ВСЕ GPU-проходы и дроуколы (120f -> logs/gpu_profile_dump.txt)"))) {
+                           "Dump ALL GPU Passes & Draws (120f -> logs/gpu_profile_dump_*.txt)",
+                           "Выгрузить ВСЕ GPU-проходы и дроуколы (120f -> logs/gpu_profile_dump_*.txt)"))) {
                 Vulkan::GpuProfiler::RequestManualCapture(true);
             }
             const u32 n_lbl = Vulkan::GpuProfiler::GetLastManualLabelCount();
             const u32 n_drw = Vulkan::GpuProfiler::GetLastManualDrawCount();
             if (!busy && n_lbl > 0u) {
+                const std::string dump_path = Vulkan::GpuProfiler::GetLastManualDumpPath();
+                const auto slash = dump_path.find_last_of("/\\");
+                const std::string short_name =
+                    (slash != std::string::npos) ? dump_path.substr(slash + 1) : dump_path;
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f),
-                                   "OK (%u passes/draws, %u shaders)", n_lbl, n_drw);
+                                   "OK -> %s (%u passes, %u shaders)",
+                                   short_name.empty() ? "gpu_profile_dump.txt" : short_name.c_str(),
+                                   n_lbl, n_drw);
             }
         }
         ImGui::Unindent(12.0f);

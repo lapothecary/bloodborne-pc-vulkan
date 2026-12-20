@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -541,6 +542,224 @@ std::string SanitizeNickname(std::string s) {
     return clean;
 }
 
+fs::path PathFromUtf8(const std::string& s) {
+#ifdef _WIN32
+    return fs::path(Utf8ToWide(s));
+#else
+    return fs::path(s);
+#endif
+}
+
+std::string PathToUtf8(const fs::path& p) {
+    auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+std::string ToUpperAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return s;
+}
+
+bool EndsWithAsciiCi(const std::string& s, const char* suffix) {
+    const std::string sl = ToLowerAscii(s);
+    const std::string fl = ToLowerAscii(suffix);
+    return sl.size() >= fl.size() && sl.compare(sl.size() - fl.size(), fl.size(), fl) == 0;
+}
+
+bool IsGotyTitleId(const std::string& tid) {
+    return tid == "CUSA03173" || tid == "CUSA03179" || tid == "CUSA03014" || tid == "CUSA03023";
+}
+
+bool IsSupportedTitleId(const std::string& tid) {
+    return IsGotyTitleId(tid) || tid == "CUSA00900" || tid == "CUSA00207" ||
+           tid == "CUSA00208" || tid == "CUSA00299" || tid == "CUSA01363";
+}
+
+bool IsValidEntitlementLabel(const std::string& label) {
+    if (label.empty() || label.size() > 16) return false;
+    for (unsigned char c : label) {
+        if (!std::isalnum(c) && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+std::string ExtractCusaFromString(const std::string& s) {
+    const std::string u = ToUpperAscii(s);
+    for (size_t i = 0; i + 9 <= u.size(); ++i) {
+        if (u.compare(i, 4, "CUSA") == 0 &&
+            std::isdigit(static_cast<unsigned char>(u[i + 4])) &&
+            std::isdigit(static_cast<unsigned char>(u[i + 5])) &&
+            std::isdigit(static_cast<unsigned char>(u[i + 6])) &&
+            std::isdigit(static_cast<unsigned char>(u[i + 7])) &&
+            std::isdigit(static_cast<unsigned char>(u[i + 8]))) {
+            return u.substr(i, 9);
+        }
+    }
+    return {};
+}
+
+// Parse PS4 sce_sys/param.sfo string fields (CATEGORY, TITLE_ID, CONTENT_ID).
+std::unordered_map<std::string, std::string> ReadParamSfoStrings(const fs::path& folder) {
+    std::unordered_map<std::string, std::string> out;
+    std::error_code ec;
+    const fs::path sfo_path = folder / "sce_sys" / "param.sfo";
+    if (!fs::is_regular_file(sfo_path, ec)) return out;
+    std::ifstream f(sfo_path, std::ios::binary);
+    if (!f) return out;
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (data.size() < 20 || data[0] != 0 || data[1] != 'P' || data[2] != 'S' || data[3] != 'F') {
+        return out;
+    }
+    auto rd16 = [&](size_t off) -> uint16_t {
+        return static_cast<uint16_t>(data[off]) | (static_cast<uint16_t>(data[off + 1]) << 8);
+    };
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(data[off]) |
+               (static_cast<uint32_t>(data[off + 1]) << 8) |
+               (static_cast<uint32_t>(data[off + 2]) << 16) |
+               (static_cast<uint32_t>(data[off + 3]) << 24);
+    };
+    const uint32_t keys_off = rd32(8);
+    const uint32_t vals_off = rd32(12);
+    const uint32_t count = rd32(16);
+    if (count > 256 || 20u + count * 16u > data.size()) return out;
+    for (uint32_t i = 0; i < count; ++i) {
+        const size_t entry = 20u + i * 16u;
+        const uint16_t key_rel = rd16(entry);
+        const uint16_t fmt = rd16(entry + 2);
+        const uint32_t size = rd32(entry + 4);
+        const uint32_t val_rel = rd32(entry + 12);
+        if (fmt == 0x0404) continue;  // integer field
+        const size_t kpos = static_cast<size_t>(keys_off) + key_rel;
+        const size_t vpos = static_cast<size_t>(vals_off) + val_rel;
+        if (kpos >= data.size() || vpos >= data.size() || vpos + size > data.size()) continue;
+        size_t kend = kpos;
+        while (kend < data.size() && data[kend] != 0) ++kend;
+        std::string key(reinterpret_cast<const char*>(data.data() + kpos), kend - kpos);
+        size_t vend = vpos + size;
+        while (vend > vpos && data[vend - 1] == 0) --vend;
+        std::string val(reinterpret_cast<const char*>(data.data() + vpos), vend - vpos);
+        out.emplace(std::move(key), std::move(val));
+    }
+    return out;
+}
+
+struct AddcontMatch {
+    std::string title_id;
+    std::string label;
+    fs::path source;
+};
+
+bool InspectAddcontDir(const fs::path& folder, const std::string& expected_title, AddcontMatch& match) {
+    std::error_code ec;
+    if (!fs::is_directory(folder, ec) || fs::is_regular_file(folder / "eboot.bin", ec)) return false;
+
+    const auto sfo = ReadParamSfoStrings(folder);
+    auto it_cat = sfo.find("CATEGORY");
+    if (it_cat != sfo.end() && ToLowerAscii(it_cat->second) == "ac") {
+        std::string tid;
+        if (auto it = sfo.find("TITLE_ID"); it != sfo.end()) tid = ToUpperAscii(it->second);
+        if (tid.empty()) {
+            if (auto it = sfo.find("CONTENT_ID"); it != sfo.end()) tid = ExtractCusaFromString(it->second);
+        }
+        if (tid.empty()) tid = ExtractCusaFromString(folder.filename().string());
+        if (tid.empty()) tid = expected_title;
+        if (!expected_title.empty() && !tid.empty() && tid != expected_title) return false;
+        if (!IsSupportedTitleId(tid)) return false;
+
+        std::string label;
+        if (auto it = sfo.find("CONTENT_ID"); it != sfo.end()) {
+            size_t dash = it->second.rfind('-');
+            if (dash != std::string::npos) label = it->second.substr(dash + 1);
+        }
+        if (!IsValidEntitlementLabel(label)) {
+            const std::string fn = folder.filename().string();
+            if (IsValidEntitlementLabel(fn)) label = fn;
+        }
+        if (IsValidEntitlementLabel(label)) {
+            match = {tid, label, folder};
+            return true;
+        }
+    }
+
+    const std::string fn = folder.filename().string();
+    const std::string fn_low = ToLowerAscii(fn);
+    if (fn_low == "spexpansiondlc03" || EndsWithAsciiCi(fn_low, "-spexpansiondlc03") ||
+        EndsWithAsciiCi(fn_low, "_spexpansiondlc03")) {
+        std::string name_tid = ExtractCusaFromString(fn);
+        if (name_tid.empty() && folder.has_parent_path()) {
+            name_tid = ExtractCusaFromString(folder.parent_path().filename().string());
+        }
+        if (!expected_title.empty() && !name_tid.empty() && name_tid != expected_title) return false;
+        const std::string tid = !name_tid.empty() ? name_tid : expected_title;
+        if (IsSupportedTitleId(tid)) {
+            match = {tid, "SPEXPANSIONDLC03", folder};
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ScanAddcontContainer(const fs::path& container, const std::string& expected_title, AddcontMatch& match) {
+    std::error_code ec;
+    if (!fs::is_directory(container, ec) || fs::is_regular_file(container / "eboot.bin", ec)) return false;
+    if (InspectAddcontDir(container, expected_title, match)) return true;
+
+    std::vector<fs::path> roots{container};
+    for (const char* sub : {"addcont", "dlc"}) {
+        fs::path s = container / sub;
+        if (fs::is_directory(s, ec)) roots.push_back(s);
+    }
+    if (fs::is_directory(container / "user" / "addcont", ec)) {
+        roots.push_back(container / "user" / "addcont");
+    }
+
+    for (const auto& root : roots) {
+        std::error_code it_ec;
+        for (const auto& entry : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, it_ec)) {
+            if (!entry.is_directory(it_ec)) continue;
+            const std::string fn = entry.path().filename().string();
+            if (fn.empty() || fn[0] == '.') continue;
+            if (InspectAddcontDir(entry.path(), expected_title, match)) return true;
+            const std::string fn_u = ToUpperAscii(fn);
+            if ((!expected_title.empty() && fn_u == expected_title) || IsSupportedTitleId(fn_u)) {
+                std::error_code sub_ec;
+                for (const auto& sub_e : fs::directory_iterator(entry.path(), fs::directory_options::skip_permission_denied, sub_ec)) {
+                    if (!sub_e.is_directory(sub_ec)) continue;
+                    if (InspectAddcontDir(sub_e.path(), expected_title, match)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool CopyAddcontTree(const fs::path& src, const fs::path& dst) {
+    std::error_code ec;
+    if (fs::exists(dst, ec) && fs::equivalent(src, dst, ec)) return true;
+    fs::create_directories(dst, ec);
+    if (ec) return false;
+    constexpr uintmax_t kMaxCopyBytes = 64ull * 1024ull * 1024ull;
+    for (const auto& entry : fs::recursive_directory_iterator(src, fs::directory_options::skip_permission_denied, ec)) {
+        if (entry.is_symlink(ec)) continue;
+        const fs::path rel = fs::relative(entry.path(), src, ec);
+        if (ec || rel.empty()) continue;
+        const fs::path target = dst / rel;
+        if (entry.is_directory(ec)) {
+            fs::create_directories(target, ec);
+        } else if (entry.is_regular_file(ec)) {
+            if (fs::exists(target, ec)) continue;
+            const auto sz = entry.file_size(ec);
+            if (ec || sz > kMaxCopyBytes) continue;
+            fs::create_directories(target.parent_path(), ec);
+            fs::copy_file(entry.path(), target, fs::copy_options::skip_existing, ec);
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 std::string JsonEscape(const std::string& s) {
@@ -599,7 +818,9 @@ fs::path LauncherBridge::NormalizePickedGameDir(const fs::path& raw) const {
     }
     // User selected a parent folder containing CUSA* / game / uroot (e.g. /mnt/SSD2/testBB)
     static const char* const kKnownNames[] = {
-        "CUSA03173", "CUSA00900", "CUSA00207", "CUSA01363", "game", "uroot", "app0"
+        "CUSA03173", "CUSA03179", "CUSA03014", "CUSA03023",
+        "CUSA00900", "CUSA00207", "CUSA00208", "CUSA00299", "CUSA01363",
+        "game", "uroot", "app0"
     };
     for (const char* name : kKnownNames) {
         fs::path c = p / name;
@@ -634,7 +855,9 @@ fs::path LauncherBridge::ResolveGameDir() const {
     }
 
     static const char* const kKnownNames[] = {
-        "CUSA03173", "CUSA00900", "CUSA00207", "CUSA01363", "game", "uroot", "app0"
+        "CUSA03173", "CUSA03179", "CUSA03014", "CUSA03023",
+        "CUSA00900", "CUSA00207", "CUSA00208", "CUSA00299", "CUSA01363",
+        "game", "uroot", "app0"
     };
     auto is_ignored_dir = [](const std::string& fn) {
         return fn.empty() || fn[0] == '.' || fn == "out" || fn == "bin" || fn == "logs" ||
@@ -1005,6 +1228,7 @@ bool LauncherBridge::LaunchGameProcess() const {
         if (ReadIniValue("game_dir") != gstr) {
             WriteIniValue("game_dir", gstr);
         }
+        ResolveAndSyncDlc(game_dir, ResolveUserDir());
     }
 #ifdef _WIN32
     if (has_valid) {
@@ -1773,10 +1997,147 @@ std::string LauncherBridge::BuildCoopServerJson() const {
     return os.str();
 }
 
+DlcInfo LauncherBridge::ResolveAndSyncDlc(const fs::path& game_dir,
+                                          const fs::path& user_dir) const {
+    DlcInfo info;
+    if (!IsValidGameDir(game_dir)) return info;
+
+    std::string tid;
+    const auto sfo = ReadParamSfoStrings(game_dir);
+    if (auto it = sfo.find("TITLE_ID"); it != sfo.end()) {
+        tid = ToUpperAscii(it->second);
+    }
+    if (tid.empty()) {
+        tid = ExtractCusaFromString(game_dir.filename().string());
+    }
+    info.title_id = tid;
+    if (IsGotyTitleId(tid)) {
+        info.status = "builtin";
+        info.label = "SPEXPANSIONDLC03";
+        return info;
+    }
+
+    std::error_code ec;
+    const fs::path addcont_root = user_dir / "addcont";
+    if (!tid.empty() && fs::is_directory(addcont_root / tid / "SPEXPANSIONDLC03", ec)) {
+        info.status = "installed";
+        info.label = "SPEXPANSIONDLC03";
+        info.source = PathToUtf8(addcont_root / tid / "SPEXPANSIONDLC03");
+        return info;
+    }
+    if (fs::is_directory(addcont_root, ec)) {
+        for (const auto& tdir : fs::directory_iterator(addcont_root, fs::directory_options::skip_permission_denied, ec)) {
+            if (!tdir.is_directory(ec)) continue;
+            if (fs::is_directory(tdir.path() / "SPEXPANSIONDLC03", ec)) {
+                info.status = "installed";
+                info.label = "SPEXPANSIONDLC03";
+                info.source = PathToUtf8(tdir.path() / "SPEXPANSIONDLC03");
+                return info;
+            }
+        }
+    }
+
+    // Try explicit dlc_dir saved in bbport.ini or BB_DLC_DIR, then standard sibling / shadPS4 layouts.
+    AddcontMatch match;
+    bool found = false;
+    const std::string saved_dlc = ReadIniValue("dlc_dir");
+    if (!saved_dlc.empty()) {
+        found = ScanAddcontContainer(PathFromUtf8(saved_dlc), tid, match);
+    }
+    if (!found) {
+        if (const char* env_dlc = std::getenv("BB_DLC_DIR"); env_dlc && *env_dlc) {
+            found = ScanAddcontContainer(PathFromUtf8(env_dlc), tid, match);
+        }
+    }
+    if (!found) {
+        std::vector<fs::path> parents;
+        if (game_dir.has_parent_path()) parents.push_back(game_dir.parent_path());
+        parents.push_back(game_dir);
+        for (const auto& parent : parents) {
+            if (found) break;
+            for (const char* cname : {"addcont", "dlc", "addons"}) {
+                if (ScanAddcontContainer(parent / cname, tid, match)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+            if (ScanAddcontContainer(parent / "user" / "addcont", tid, match)) {
+                found = true;
+                break;
+            }
+            std::error_code it_ec;
+            for (const auto& entry : fs::directory_iterator(parent, fs::directory_options::skip_permission_denied, it_ec)) {
+                if (!entry.is_directory(it_ec)) continue;
+                if (fs::equivalent(entry.path(), game_dir, it_ec)) continue;
+                const std::string fn = entry.path().filename().string();
+                if (fn.empty() || fn[0] == '.') continue;
+                if (InspectAddcontDir(entry.path(), tid, match)) {
+                    found = true;
+                    break;
+                }
+                const std::string low = ToLowerAscii(fn);
+                const bool dlc_named =
+                    EndsWithAsciiCi(low, "-dlc") || EndsWithAsciiCi(low, "_dlc") ||
+                    EndsWithAsciiCi(low, "-addcont") || EndsWithAsciiCi(low, "_addcont") ||
+                    EndsWithAsciiCi(low, "-addon") || EndsWithAsciiCi(low, "_addon") ||
+                    low.find("old hunter") != std::string::npos ||
+                    low.find("old_hunter") != std::string::npos ||
+                    low.find("old-hunter") != std::string::npos;
+                if (dlc_named && ScanAddcontContainer(entry.path(), tid, match)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    // shadPS4 layout: <root>/games/CUSA00900 + <root>/user/addcont/CUSA00900/SPEXPANSIONDLC03
+    if (!found && game_dir.has_parent_path() && game_dir.parent_path().has_parent_path()) {
+        const fs::path gp = game_dir.parent_path().parent_path();
+        if (ScanAddcontContainer(gp / "user" / "addcont", tid, match) ||
+            ScanAddcontContainer(gp / "addcont", tid, match) ||
+            ScanAddcontContainer(gp / "dlc", tid, match)) {
+            found = true;
+        }
+    }
+
+    if (found) {
+        const fs::path dst = addcont_root / match.title_id / match.label;
+        if (CopyAddcontTree(match.source, dst)) {
+            info.status = "installed";
+            info.label = match.label;
+            info.source = PathToUtf8(dst);
+            return info;
+        }
+    }
+
+    info.status = "missing";
+    return info;
+}
+
+bool LauncherBridge::TryIntegrateDlcFromDir(const fs::path& game_dir,
+                                            const fs::path& user_dir,
+                                            const fs::path& candidate_dir) const {
+    if (!IsValidGameDir(game_dir) || candidate_dir.empty()) return false;
+    std::string tid;
+    const auto sfo = ReadParamSfoStrings(game_dir);
+    if (auto it = sfo.find("TITLE_ID"); it != sfo.end()) tid = ToUpperAscii(it->second);
+    if (tid.empty()) tid = ExtractCusaFromString(game_dir.filename().string());
+
+    AddcontMatch match;
+    if (!ScanAddcontContainer(candidate_dir, tid, match)) return false;
+    const fs::path dst = user_dir / "addcont" / match.title_id / match.label;
+    if (!CopyAddcontTree(match.source, dst)) return false;
+    auto u8 = candidate_dir.u8string();
+    WriteIniValue("dlc_dir", std::string(reinterpret_cast<const char*>(u8.data()), u8.size()));
+    return true;
+}
+
 std::string LauncherBridge::BuildStateJson() const {
     const fs::path game_dir = ResolveGameDir();
     const bool valid = IsValidGameDir(game_dir);
     const fs::path user_dir = ResolveUserDir();
+    const DlcInfo dlc = ResolveAndSyncDlc(game_dir, user_dir);
     const int shaders = CountCachedShaders(user_dir);
     const ShaderRecipeStats recipes = ReadRecipeCatalogStats();
 
@@ -1820,6 +2181,9 @@ std::string LauncherBridge::BuildStateJson() const {
     os << "{"
        << "\"gameDir\":\"" << JsonEscape(game_dir.string()) << "\","
        << "\"gameValid\":" << (valid ? "true" : "false") << ","
+       << "\"gameTitleId\":\"" << JsonEscape(dlc.title_id) << "\","
+       << "\"dlcStatus\":\"" << JsonEscape(dlc.status) << "\","
+       << "\"dlcLabel\":\"" << JsonEscape(dlc.label) << "\","
        << "\"version\":\"" << JsonEscape(ReadVersionTag()) << "\","
        << "\"managedByRecompLauncher\":" << (IsManagedByRecompLauncher() ? "true" : "false") << ","
        << "\"lang\":\"" << JsonEscape(lang) << "\","
@@ -2022,6 +2386,25 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
             }
         }
         return BuildStateJson();
+    }
+    if (action == "pickDlcFolder") {
+        bool ok = false;
+        bool cancelled = true;
+        if (folder_picker_) {
+            const std::string chosen =
+                folder_picker_("Select The Old Hunters DLC folder (e.g. SPEXPANSIONDLC03 or CUSA00900-dlc)");
+            if (!chosen.empty()) {
+                cancelled = false;
+                ok = TryIntegrateDlcFromDir(ResolveGameDir(), ResolveUserDir(), PathFromUtf8(chosen));
+            }
+        }
+        std::string st = BuildStateJson();
+        if (!st.empty() && st.back() == '}') {
+            st.pop_back();
+            st += ",\"dlcPickOk\":" + std::string(ok ? "true" : "false") +
+                  ",\"dlcPickCancelled\":" + std::string(cancelled ? "true" : "false") + "}";
+        }
+        return st;
     }
     if (action == "toggleMod") {
         ToggleMod(ExtractJsonField(payload, "name"), ExtractJsonField(payload, "enabled") == "true");

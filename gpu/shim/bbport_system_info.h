@@ -37,6 +37,9 @@ std::string FormatActiveUpscalerLabel();
 /// settings live in the Insert menu (no-op if unchanged since startup or previous log).
 void LogSettingsIfChanged();
 
+/// Returns the formatted "Active Settings: ..." snapshot for telemetry dumps and A/B profiles.
+std::string FormatActiveSettingsLine();
+
 /// Samples live process/system RAM, process/system CPU %, CPU frequency, and CPU temp.
 /// Intended to run on the background telemetry thread (never on Present / Main threads).
 void PollLiveSystemSensors(LiveSysSensors& out);

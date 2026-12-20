@@ -18,6 +18,8 @@ Run as a script, it checks every .dcx file of a game folder: game_check.py GAME_
 import hashlib
 import json
 import os
+import re
+import shutil
 import struct
 import sys
 import zlib
@@ -25,8 +27,10 @@ from pathlib import Path
 
 # The retail releases (the list of content IDs from PR #117): Bloodborne, then the editions with
 # The Old Hunters. The executable decides in the end: SUPPORTED_IMAGE.
-SUPPORTED_TITLES = ('CUSA00900', 'CUSA00207', 'CUSA00208', 'CUSA00299', 'CUSA01363',  # US EU UK JP AS
-                    'CUSA03179', 'CUSA03173', 'CUSA03014', 'CUSA03023')  # US EU JP AS
+BASE_TITLES = ('CUSA00900', 'CUSA00207', 'CUSA00208', 'CUSA00299', 'CUSA01363')  # US EU UK JP AS
+GOTY_TITLES = ('CUSA03179', 'CUSA03173', 'CUSA03014', 'CUSA03023')  # US EU JP AS (Old Hunters built-in)
+SUPPORTED_TITLES = BASE_TITLES + GOTY_TITLES
+OLD_HUNTERS_LABEL = 'SPEXPANSIONDLC03'
 SUPPORTED_VERSION = '01.09'
 SUPPORTED_IMAGE = '071df19c8880086d97182dbc057bc8cb37badaca57d9112683836b24a0444c0a'
 # The 1.09 executable with Lance McDonald's 60 fps patch applied to it, as some dumps ship it
@@ -36,6 +40,10 @@ LANCE_60FPS_IMAGE = 'bbc91f4dff6bc3118b039464289e39878a8fdfc802a07fab9d5fe84d935
 # The game loads these first; a broken extraction damages most files, these among them.
 CHECKED_FOLDER = 'dvdroot_ps4/shader'
 PATCH_SUFFIXES = ('-patch', '_patch', '.patch', '-update', '_update', '.update', '-patch0109', '-1.09')
+DLC_SUFFIXES = ('-dlc', '_dlc', '.dlc', '-addcont', '_addcont', '-addon', '_addon',
+                '-oldhunters', '-old-hunters', '_old_hunters')
+_CUSA_RE = re.compile(r'(CUSA\d{5})', re.IGNORECASE)
+_LABEL_RE = re.compile(r'^[A-Za-z0-9_-]{1,16}$')
 
 
 def _unwrap_game_root(folder):
@@ -160,6 +168,278 @@ def game_file(game, relative):
         if cand.exists():
             return cand
     return base / relative
+
+
+def game_title_id(game):
+    """Return the game's TITLE_ID (e.g. 'CUSA00900', 'CUSA03173') from param.sfo or folder name."""
+    base, patch = resolve_patch_pair(game)
+    for cand in (patch, base, Path(game)):
+        if cand is None:
+            continue
+        tid = _sfo_info(cand).get('TITLE_ID', '')
+        if tid:
+            return str(tid).upper()
+    for cand in (base, Path(game)):
+        m = _CUSA_RE.search(cand.name)
+        if m:
+            return m.group(1).upper()
+    return ''
+
+
+def _valid_entitlement_label(label):
+    return bool(label and _LABEL_RE.match(label))
+
+
+def _inspect_addcont_dir(folder, expected_title=''):
+    """If `folder` is a genuine PS4 add-on dump (param.sfo CATEGORY=ac or SPEXPANSIONDLC03),
+    return `(title_id, entitlement_label, resolved_folder)`, else None."""
+    folder = Path(folder)
+    try:
+        if not folder.is_dir() or (folder / 'eboot.bin').is_file():
+            return None
+    except OSError:
+        return None
+
+    expected_u = expected_title.upper() if expected_title else ''
+
+    # 1. Strongest signal: genuine PS4 add-on param.sfo with CATEGORY=ac
+    info = _sfo_info(folder)
+    if str(info.get('CATEGORY', '')).casefold() == 'ac':
+        tid = str(info.get('TITLE_ID', '')).upper()
+        if not tid:
+            m = _CUSA_RE.search(str(info.get('CONTENT_ID', '')) + ' ' + folder.name)
+            tid = m.group(1).upper() if m else expected_u
+        if expected_u and tid and tid != expected_u:
+            return None
+        if not tid or tid not in SUPPORTED_TITLES:
+            return None
+        content_id = str(info.get('CONTENT_ID', ''))
+        label = content_id.rsplit('-', 1)[-1] if '-' in content_id else ''
+        if not _valid_entitlement_label(label) and _valid_entitlement_label(folder.name):
+            label = folder.name
+        if _valid_entitlement_label(label):
+            return tid, label, folder
+
+    # 2. Well-known Old Hunters entitlement folder naming (e.g. SPEXPANSIONDLC03 or
+    #    UP9000-CUSA00900_00-SPEXPANSIONDLC03) from shadPS4 / PKG extraction dumps.
+    low = folder.name.casefold()
+    oh_low = OLD_HUNTERS_LABEL.casefold()
+    if low == oh_low or low.endswith('-' + oh_low) or low.endswith('_' + oh_low):
+        m = _CUSA_RE.search(folder.name)
+        name_tid = m.group(1).upper() if m else ''
+        if not name_tid:
+            pm = _CUSA_RE.search(folder.parent.name)
+            name_tid = pm.group(1).upper() if pm else ''
+        if expected_u and name_tid and name_tid != expected_u:
+            return None
+        tid = name_tid or expected_u
+        if tid in SUPPORTED_TITLES:
+            return tid, OLD_HUNTERS_LABEL, folder
+
+    return None
+
+
+def _scan_addcont_container(container, expected_title, found):
+    """Inspect a container folder (e.g. addcont/, dlc/, CUSA00900-dlc/, or user-picked DLC dir)
+    without recursing deeply into game data trees."""
+    container = Path(container)
+    try:
+        if not container.is_dir() or (container / 'eboot.bin').is_file():
+            return
+    except OSError:
+        return
+
+    direct = _inspect_addcont_dir(container, expected_title)
+    if direct is not None:
+        tid, label, src = direct
+        found.setdefault((tid, label), src)
+        return
+
+    # Check common nested layouts: <container>/addcont/<title>/*, <container>/<title>/*, <container>/*
+    subdirs_to_check = [container]
+    for sub_name in ('addcont', 'dlc', 'user/addcont'):
+        sub = container / sub_name
+        if sub.is_dir():
+            subdirs_to_check.append(sub)
+
+    for root in subdirs_to_check:
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or entry.name.startswith('.') or (entry / 'eboot.bin').is_file():
+                continue
+            hit = _inspect_addcont_dir(entry, expected_title)
+            if hit is not None:
+                tid, label, src = hit
+                found.setdefault((tid, label), src)
+                continue
+            # One extra level for <TITLE_ID>/<LABEL> (shadPS4 addcont/<TITLE_ID>/SPEXPANSIONDLC03)
+            ent_u = entry.name.upper()
+            if (expected_title and ent_u == expected_title.upper()) or ent_u in SUPPORTED_TITLES:
+                try:
+                    sub_entries = sorted(entry.iterdir(), key=lambda p: p.name.casefold())
+                except OSError:
+                    continue
+                for sub_e in sub_entries:
+                    if not sub_e.is_dir() or sub_e.name.startswith('.'):
+                        continue
+                    sub_hit = _inspect_addcont_dir(sub_e, expected_title)
+                    if sub_hit is not None:
+                        tid, label, src = sub_hit
+                        found.setdefault((tid, label), src)
+
+
+def discover_addcont(game, extra_dirs=()):
+    """Discover genuine user-dumped PS4 add-on (DLC) folders associated with `game`.
+
+    Checks (strictly non-fabricating — returns [] when no DLC dump exists):
+      1. Explicit `extra_dirs` (e.g. BB_DLC_DIR / dlc_dir from bbport.ini).
+      2. Sibling folders next to the game / patch folder (e.g. CUSA00900-dlc, SPEXPANSIONDLC03,
+         UP9000-CUSA00900_00-SPEXPANSIONDLC03, addcont/CUSA00900/SPEXPANSIONDLC03, or any sibling
+         containing a PS4 add-on param.sfo with CATEGORY=ac and matching TITLE_ID).
+      3. Standard shadPS4 parent layouts (e.g. <root>/games/CUSA00900 + <root>/user/addcont/CUSA00900/...).
+
+    Returns a list of `(title_id, entitlement_label, source_path)`.
+    """
+    raw = Path(game)
+    base, patch = resolve_patch_pair(raw)
+    title = game_title_id(raw)
+    if title in GOTY_TITLES and not extra_dirs:
+        return []
+
+    found = {}
+    for extra in extra_dirs or ():
+        if extra:
+            _scan_addcont_container(Path(extra), title, found)
+
+    outer = raw if raw != base and _strip_patch_suffix(raw.name) else base
+    direct_parents = []
+    for p in (outer.parent, base.parent, raw, base, patch):
+        if p is None:
+            continue
+        try:
+            if p.is_dir() and p not in direct_parents:
+                direct_parents.append(p)
+        except OSError:
+            pass
+
+    skip_dirs = {p.resolve() for p in (raw, base, patch, outer) if p is not None and p.exists()}
+    title_low = title.casefold() if title else ''
+
+    for parent in direct_parents:
+        for container_name in ('addcont', 'dlc', 'addons', 'user/addcont'):
+            c = parent / container_name
+            if c.is_dir():
+                _scan_addcont_container(c, title, found)
+        try:
+            entries = sorted(parent.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or entry.name.startswith('.'):
+                continue
+            try:
+                if entry.resolve() in skip_dirs:
+                    continue
+            except OSError:
+                continue
+            if (entry / 'eboot.bin').is_file():
+                continue
+            hit = _inspect_addcont_dir(entry, title)
+            if hit is not None:
+                tid, label, src = hit
+                found.setdefault((tid, label), src)
+                continue
+            low = entry.name.casefold()
+            is_dlc_named = (
+                low in ('addcont', 'dlc', 'addons')
+                or any(low.endswith(suf) for suf in DLC_SUFFIXES)
+                or 'old hunter' in low or 'old_hunter' in low or 'old-hunter' in low
+                or (title_low and (low.startswith(title_low + '-') or low.startswith(title_low + '_'))
+                    and _strip_patch_suffix(entry.name) is None)
+            )
+            if is_dlc_named:
+                _scan_addcont_container(entry, title, found)
+
+    # shadPS4 layout: <shadps4_root>/games/CUSA00900 paired with <shadps4_root>/user/addcont/CUSA00900/...
+    grandparent = outer.parent.parent if outer.parent != outer.parent.parent else None
+    if grandparent is not None and grandparent not in direct_parents:
+        for container_name in ('addcont', 'user/addcont', 'dlc'):
+            c = grandparent / container_name
+            if c.is_dir():
+                _scan_addcont_container(c, title, found)
+
+    return [(tid, label, src) for (tid, label), src in sorted(found.items())]
+
+
+def sync_addcont(game, user_dir, extra_dirs=(), log_fn=None):
+    """Auto-integrate discovered genuine DLC folders into `<user_dir>/addcont/<TITLE_ID>/<LABEL>`.
+
+    Idempotent: never overwrites existing user addcont files and never creates entitlements
+    unless a real DLC folder was discovered (or already exists under `<user_dir>/addcont`).
+    Returns a list of active `(title_id, label, target_dir)` tuples.
+    """
+    user_dir = Path(user_dir)
+    addcont_root = user_dir / 'addcont'
+    active = {}
+
+    # Preserve already-installed user add-ons
+    if addcont_root.is_dir():
+        try:
+            for tid_dir in sorted(addcont_root.iterdir()):
+                if not tid_dir.is_dir() or tid_dir.name.startswith('.'):
+                    continue
+                for lbl_dir in sorted(tid_dir.iterdir()):
+                    if lbl_dir.is_dir() and not lbl_dir.name.startswith('.') and _valid_entitlement_label(lbl_dir.name):
+                        active[(tid_dir.name.upper(), lbl_dir.name)] = lbl_dir
+        except OSError:
+            pass
+
+    discovered = discover_addcont(game, extra_dirs=extra_dirs)
+    max_copy_bytes = 64 * 1024 * 1024
+    for tid, label, src in discovered:
+        dst = addcont_root / tid / label
+        try:
+            same = dst.exists() and dst.resolve() == src.resolve()
+        except OSError:
+            same = False
+        if same:
+            active[(tid, label)] = dst
+            continue
+        already_existed = dst.is_dir()
+        try:
+            dst.mkdir(parents=True, exist_ok=True)
+            for root, _dirs, files in os.walk(src):
+                rel_root = Path(root).relative_to(src)
+                target_sub = dst / rel_root
+                target_sub.mkdir(parents=True, exist_ok=True)
+                for fname in files:
+                    sf = Path(root) / fname
+                    df = target_sub / fname
+                    if df.exists() or sf.is_symlink():
+                        continue
+                    try:
+                        if sf.stat().st_size <= max_copy_bytes:
+                            shutil.copy2(sf, df)
+                    except OSError:
+                        pass
+            if not already_existed:
+                msg = f'DLC: auto-detected {tid}/{label} from {src} -> {dst}'
+                if log_fn:
+                    log_fn(msg)
+                else:
+                    print(msg)
+            active[(tid, label)] = dst
+        except OSError as err:
+            msg = f'DLC: failed to register {tid}/{label} from {src}: {err}'
+            if log_fn:
+                log_fn(msg)
+            else:
+                print(msg, file=sys.stderr)
+
+    return [(tid, label, path) for (tid, label), path in sorted(active.items())]
 
 
 def image_sha256(game):

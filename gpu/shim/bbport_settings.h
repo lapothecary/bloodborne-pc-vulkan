@@ -442,6 +442,10 @@ struct Values {
     std::atomic<bool> ui_interp{true};
     /// Enhanced Multi-Scale GTAO / Low-Noise SSAO in ps_cbbca5dc.frag.
     std::atomic<bool> ssao_quality{true};
+    /// Enhanced Dynamic Light Shadows: camera-invariant 512px cubemap pool, hysteresis LOD, and
+    /// flame-jitter damping (future Milestones 2-4: Depth-PCSS cubemaps, smart promotion, caching).
+    // Enhanced Dynamic Shadows (WIP Phase 2, selectable via Insert overlay only until optimization completes).
+    std::atomic<bool> dynamic_shadows_enhanced{false};
     /// Screen-Space Contact Micro-Shadows + 12-Tap Vogel Disk Soft PCF in ps_f55643de.frag.
     std::atomic<bool> contact_shadows{true};
     /// Native Vulkan 1.3 Compute Hi-Z SSR quality: false = Standard (half-res, default), true = Ultra (full-res).
@@ -609,6 +613,22 @@ inline void SetAoMode(int mode) noexcept {
     s.effects[3].store(clamped > 0, std::memory_order_relaxed);
     if (clamped > 0) {
         s.ssao_quality.store(clamped >= 2, std::memory_order_relaxed);
+    }
+}
+/// Dynamic Light Shadows mode: 0 = Off, 1 = Default (classic local shadows), 2 = Enhanced (high-res camera-invariant).
+inline int EffectiveDynamicShadowsMode() noexcept {
+    const auto& s = Get();
+    if (!s.effects[5].load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    return s.dynamic_shadows_enhanced.load(std::memory_order_relaxed) ? 2 : 1;
+}
+inline void SetDynamicShadowsMode(int mode) noexcept {
+    auto& s = Get();
+    const int clamped = (mode <= 0) ? 0 : (mode >= 2 ? 2 : 1);
+    s.effects[5].store(clamped > 0, std::memory_order_relaxed);
+    if (clamped > 0) {
+        s.dynamic_shadows_enhanced.store(clamped >= 2, std::memory_order_relaxed);
     }
 }
 /// Native Vulkan 1.3 Compute Hi-Z SSR mode: 0 = Off, 1 = Standard (half-res), 2 = Ultra (full-res).

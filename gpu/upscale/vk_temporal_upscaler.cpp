@@ -1197,6 +1197,9 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
     }
 
     if (!dispatched) {
+        // Prevent the downstream LDR post-tonemap hook from retrying on the same frame and
+        // thrashing EnsureResources(hdr=true <-> hdr=false) with scheduler.Finish() stalls (#52).
+        done_this_frame = true;
         return result;
     }
 
@@ -1344,6 +1347,38 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     }
     if (resources_ready && w == width && h == height && ow == out_width && oh == out_height &&
         hdr == context_hdr && use_fsr4 == resources_fsr4 && use_taa == resources_taa) {
+        return true;
+    }
+    // FSR 4 and DLSS share identical motion/output/opaque/reactive resources across HDR and LDR
+    // paths (only the optional sRGB->linear scratch image is needed for LDR FSR 4). Switching
+    // between PrePost HDR and LDR (e.g. during loading screens / fast travel transitions) must
+    // not drain the GPU via scheduler.Finish() or churn VkImageView handles (#52).
+    if (resources_ready && use_fsr4 && resources_fsr4 && !use_taa && !resources_taa &&
+        w == width && h == height && ow == out_width && oh == out_height) {
+        context_hdr = hdr;
+        if (!hdr && UseFsr4() && !fsr4_linear_image) {
+            const auto device = instance.GetDevice();
+            const auto allocator = instance.GetAllocator();
+            fsr4_linear_image = VideoCore::HostImage(device, allocator);
+            fsr4_linear_image.Create(vk::ImageCreateInfo{
+                .imageType = vk::ImageType::e2D,
+                .format = vk::Format::eR16G16B16A16Sfloat,
+                .extent = {w, h, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            });
+            fsr4_linear_view = Check(device.createImageViewUnique({
+                .image = vk::Image(fsr4_linear_image),
+                .viewType = vk::ImageViewType::e2D,
+                .format = vk::Format::eR16G16B16A16Sfloat,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            }));
+        }
+        reset = true;
         return true;
     }
     const auto device = instance.GetDevice();

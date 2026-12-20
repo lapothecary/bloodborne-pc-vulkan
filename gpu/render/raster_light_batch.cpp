@@ -371,6 +371,8 @@ bool LightTileBatcher::IsBatchedLightAccPsHash(u64 pgm_hash) noexcept {
     case 0x00000000a22c7f71ULL:
     case 0x00000000b59b4c4eULL:
     case 0x00000000b5b52d63ULL:
+    case 0x00000000bb2ac1cbULL:
+    case 0x00000000205c82b3ULL:
     case 0x00000000bae5454eULL:
     case 0x00000000c6edb19aULL:
     case 0x00000000d22cbfd1ULL:

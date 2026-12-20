@@ -137,6 +137,84 @@ class GameCheckTests(unittest.TestCase):
             self.assertEqual(game_check.resolve_patch_pair(base), (base, patch))
             self.assertEqual(game_check.resolve_patch_pair(patch), (base, patch))
 
+    def _make_base_cusa00900(self, root):
+        game = root / 'CUSA00900'
+        (game / 'sce_sys').mkdir(parents=True)
+        (game / 'sce_module').mkdir(parents=True)
+        (game / 'sce_module/libc.prx').write_bytes(b'libc')
+        (game / 'sce_sys/param.sfo').write_bytes(param_sfo({'APP_VER': '01.09', 'TITLE_ID': 'CUSA00900'}))
+        (game / 'eboot.bin').write_bytes(b'eboot')
+        return game
+
+    def test_addcont_auto_detects_sibling_dlc_with_param_sfo(self):
+        root = Path(self.tmp.name)
+        game = self._make_base_cusa00900(root)
+        dlc = root / 'CUSA00900-dlc'
+        (dlc / 'sce_sys').mkdir(parents=True)
+        (dlc / 'sce_sys/param.sfo').write_bytes(param_sfo({
+            'CATEGORY': 'ac',
+            'TITLE_ID': 'CUSA00900',
+            'CONTENT_ID': 'UP9000-CUSA00900_00-SPEXPANSIONDLC03',
+        }))
+        user = root / 'user'
+        active = game_check.sync_addcont(game, user)
+        dst = user / 'addcont' / 'CUSA00900' / 'SPEXPANSIONDLC03'
+        self.assertEqual(active, [('CUSA00900', 'SPEXPANSIONDLC03', dst)])
+        self.assertTrue((dst / 'sce_sys/param.sfo').is_file())
+
+    def test_addcont_auto_detects_shadps4_layout(self):
+        root = Path(self.tmp.name)
+        game = self._make_base_cusa00900(root / 'games')
+        shad_dlc = root / 'user' / 'addcont' / 'CUSA00900' / 'SPEXPANSIONDLC03'
+        shad_dlc.mkdir(parents=True)
+        port_user = root / 'port_user'
+        active = game_check.sync_addcont(game, port_user)
+        dst = port_user / 'addcont' / 'CUSA00900' / 'SPEXPANSIONDLC03'
+        self.assertEqual(active, [('CUSA00900', 'SPEXPANSIONDLC03', dst)])
+        self.assertTrue(dst.is_dir())
+
+    def test_addcont_auto_detects_pkg_content_id_sibling(self):
+        root = Path(self.tmp.name)
+        game = self._make_base_cusa00900(root)
+        dlc = root / 'UP9000-CUSA00900_00-SPEXPANSIONDLC03'
+        dlc.mkdir(parents=True)
+        user = root / 'user'
+        active = game_check.sync_addcont(game, user)
+        dst = user / 'addcont' / 'CUSA00900' / 'SPEXPANSIONDLC03'
+        self.assertEqual(active, [('CUSA00900', 'SPEXPANSIONDLC03', dst)])
+        self.assertTrue(dst.is_dir())
+
+    def test_addcont_does_not_fabricate_when_no_dlc_present(self):
+        root = Path(self.tmp.name)
+        game = self._make_base_cusa00900(root)
+        user = root / 'user'
+        active = game_check.sync_addcont(game, user)
+        self.assertEqual(active, [])
+        self.assertFalse((user / 'addcont').exists())
+
+    def test_addcont_rejects_mismatched_region_dlc(self):
+        root = Path(self.tmp.name)
+        game = self._make_base_cusa00900(root)
+        wrong_dlc = root / 'CUSA00207-dlc'
+        (wrong_dlc / 'sce_sys').mkdir(parents=True)
+        (wrong_dlc / 'sce_sys/param.sfo').write_bytes(param_sfo({
+            'CATEGORY': 'ac',
+            'TITLE_ID': 'CUSA00207',
+            'CONTENT_ID': 'EP9000-CUSA00207_00-SPEXPANSIONDLC03',
+        }))
+        user = root / 'user'
+        self.assertEqual(game_check.sync_addcont(game, user), [])
+        self.assertFalse((user / 'addcont').exists())
+
+    def test_addcont_skips_goty_edition(self):
+        root = Path(self.tmp.name)
+        goty = root / 'CUSA03173'
+        (goty / 'sce_sys').mkdir(parents=True)
+        (goty / 'sce_sys/param.sfo').write_bytes(param_sfo({'APP_VER': '01.09', 'TITLE_ID': 'CUSA03173'}))
+        (goty / 'eboot.bin').write_bytes(b'eboot')
+        (root / 'SPEXPANSIONDLC03').mkdir(parents=True)
+        self.assertEqual(game_check.discover_addcont(goty), [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -189,7 +189,9 @@ void main() {
     float ign = 0.0;
     float rot_ca = 1.0;
     float rot_sa = 0.0;
-    if ((pcss_shadows || enhanced_shadows) && d < 0.9999) {
+    // Only apply per-pixel IGN rotation when PCSS soft shadows are enabled; when PCSS=Off,
+    // keep Vogel PCF fixed-angle so there is zero 1x1 checkerboard grain even with AA=Off.
+    if (pcss_shadows && d < 0.9999) {
         ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
         const float base_ang = ign * 6.28318530718;
         rot_ca = cos(base_ang);
@@ -378,28 +380,47 @@ void main() {
             vec2 uv_dir = vec2(l_ray.x * 0.5, -l_ray.y * 0.5);
             float uv_len = length(uv_dir);
             if (uv_len > 1e-6 && abs(l_dz) > 1e-7) {
-                const float max_uv_dist = 0.010;
-                const float scale = (max_uv_dist / 8.0) / uv_len;
-                const vec2 step_uv = uv_dir * scale;
-                const float step_d = l_ray.z * scale;
-                const float base_bias = abs(step_d) * 1.35 + 0.000025;
-                const float thickness = max(abs(step_d) * 3.0, 0.00030 / max(dist, 1.0));
-                float contact_occ = 0.0;
-                for (uint s = 1u; s <= 8u; ++s) {
-                    float t = float(s) - 0.65 + ign * 0.65;
-                    vec2 sample_uv = fs_in_attr1.xy + step_uv * t;
-                    float ray_d = d + step_d * t;
-                    float scene_d = textureLod(sampler2D(fs_img0, fs_samp0), sample_uv, 0.0).r;
-                    float diff = ray_d - scene_d;
-                    if (diff > base_bias * t && diff < thickness) {
-                        // Weight w = 1.0 - (s - 1)*0.11 strictly decreases with s, so the first hit
-                        // is guaranteed to be the global maximum — break immediately (bit-exact).
-                        float w = 1.0 - (float(s - 1u) * 0.11);
-                        contact_occ = 0.72 * w;
-                        break;
+                // Zero-IGN exact 1.0-pixel screen-space DDA (eliminates 1x1 IGN checkerboard &
+                // grazing stone-step self-intersection under AA=Off / FXAA).
+                const vec2 depth_dim = max(vec2(textureSize(sampler2D(fs_img0, fs_samp0), 0)), vec2(1.0));
+                const vec2 px_dir_raw = uv_dir * depth_dim;
+                const float px_dir_len = length(px_dir_raw);
+                const float max_px = min(depth_dim.x * 0.009, 22.0);
+                if (px_dir_len > 1e-5) {
+                    const float scale_1px = 1.0 / px_dir_len;
+                    const vec2 step_px = px_dir_raw * scale_1px;
+                    const float step_d = l_ray.z * scale_1px;
+                    const float slope_b = abs(step_d) * 2.3;
+                    const float const_b = 0.000040 / max(dist, 0.6) + 0.000018;
+                    const float thickness = max(abs(step_d) * 8.0, 0.00042 / max(dist, 1.0));
+                    const int steps = clamp(int(ceil(max_px)), 1, 22);
+                    const float inv_steps = 1.0 / float(steps);
+                    const vec2 max_bound = depth_dim - vec2(1.0);
+                    vec2 cur_px = fs_in_attr1.xy * depth_dim;
+                    float cur_d = d;
+                    float contact_occ = 0.0;
+                    for (int s = 1; s <= steps; ++s) {
+                        cur_px += step_px;
+                        cur_d += step_d;
+                        if (cur_px.x < 1.0 || cur_px.x >= max_bound.x ||
+                            cur_px.y < 1.0 || cur_px.y >= max_bound.y) {
+                            break;
+                        }
+                        const float scene_d = texelFetch(sampler2D(fs_img0, fs_samp0), ivec2(cur_px), 0).r;
+                        const float diff = cur_d - scene_d;
+                        const float min_b = slope_b * float(s) + const_b;
+                        if (diff > min_b && diff < thickness) {
+                            const float w_lo = smoothstep(min_b, min_b * 2.0, diff);
+                            const float w_hi = 1.0 - smoothstep(thickness * 0.65, thickness, diff);
+                            const float w_s  = 1.0 - smoothstep(0.45, 1.0, float(s) * inv_steps);
+                            contact_occ = max(contact_occ, 0.72 * w_lo * w_hi * w_s);
+                            if (contact_occ >= 0.70) {
+                                break;
+                            }
+                        }
                     }
+                    pcf_avg *= (1.0 - contact_occ * contact_fade);
                 }
-                pcf_avg *= (1.0 - contact_occ * contact_fade);
             }
         }
     }

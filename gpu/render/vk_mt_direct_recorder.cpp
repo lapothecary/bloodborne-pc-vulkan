@@ -3311,6 +3311,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         if (sq >= 2 && settings.pcss_shadows.load(std::memory_order_relaxed))    m |= 0x10u;
         if (settings.ssgi_enabled.load(std::memory_order_relaxed))    m |= 0x20u;
         if (sq == 0)                                                  m |= 0x40u;
+        if (BbSettings::EffectiveDynamicShadowsMode() >= 2)           m |= 0x80u;
         return m;
     }();
     const u8 mb_mask = []() noexcept -> u8 {

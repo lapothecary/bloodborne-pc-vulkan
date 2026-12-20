@@ -148,6 +148,11 @@ def main() -> int:
         shell_vars.pop(k, None)
         shell_unsets.append(k)
 
+    # 0. Auto-detect & integrate genuine user-dumped DLC (e.g. Old Hunters SPEXPANSIONDLC03)
+    #    for non-GOTY editions into <user>/addcont/<TITLE_ID>/<LABEL> (refs #53).
+    dlc_dir = env.get('BB_DLC_DIR') or patches_mod.read_settings(args.config).get('dlc_dir', '')
+    game_check.sync_addcont(args.game, args.user, extra_dirs=[dlc_dir] if dlc_dir else ())
+
     # 1. Co-op patched boss events (yharnam_together)
     coop_events_dir = ''
     is_yharnam = env.get('BB_ONLINE') == '1' and env.get('BB_NET_BACKEND') == 'yharnam_together'

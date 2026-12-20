@@ -4076,8 +4076,8 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Off / Default (classic SSAO) / Enhanced (Vulkan 1.3 3-slice XeGTAO + Specular AO)",
      "Выкл / Стандарт (обычный SSAO) / Улучшенный (Vulkan 1.3 XeGTAO + Specular AO)", true},
     {"Dynamic Shadows", "Динамические тени",
-     "Real-time shadows cast by lanterns, torches, bonfires, and gunfire",
-     "Тени в реальном времени от фонарей, факелов, костров и выстрелов", true},
+     "Off / Default / Enhanced (high-resolution camera-invariant local shadows from torches, lanterns, and bonfires)",
+     "Выкл / Стандарт / Улучшенные (высокое разрешение и стабильные тени от факелов, фонарей и костров)", true},
     {"SSR Reflections", "Отражения SSR",
      "Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor (Off / Standard / Ultra)",
      "Нативные Vulkan 1.3 Hi-Z отражения в лужах, крови, мокром камне и броне (Выкл / Стандарт / Ультра)", true},
@@ -4116,7 +4116,7 @@ constexpr int EffectsItemToEffectIdx(int item_idx) {
     case 1: return 1; // effect_dof
     // 2 = Camera Motion Blur, 3 = Object Motion Blur (4-level Off/Low/Default/High)
     // 4 = Ambient Occlusion (3-level Off/Default/Enhanced via classic SSAO / Vulkan 1.3 XeGTAO)
-    case 5: return 5; // effect_dynamic_shadows (4 is effect_game_aa)
+    // 5 = Dynamic Shadows (Off/On in native menu; WIP Enhanced mode available via Insert overlay)
     // 6 = SSR Reflections (3-level Off/Standard/Ultra via Native Vulkan 1.3 Compute Hi-Z SSR)
     // 7 = Bloom Intensity (0..250% slider, step 10%, default 100% via NativePostFX + Yebis2 toggle)
     default: return -1;
@@ -4132,6 +4132,7 @@ bool GetEffectsItemActive(int item_idx) {
     case 2: return s.motion_blur_camera.load() > 0;
     case 3: return s.motion_blur_object.load() > 0;
     case 4: return BbSettings::EffectiveAoMode() > 0;
+    case 5: return BbSettings::EffectiveDynamicShadowsMode() > 0;
     case 6: return BbSettings::EffectiveSsrMode() > 0;
     case 7: return BbSettings::EffectiveBloomPercent() > 0;
     case 8: return BbSettings::EffectiveAoMode() >= 2;
@@ -4165,6 +4166,13 @@ void SyncSsaoLegacyFlag() {
     values[FirstEffect + 3] = on ? 1 : 0;
     applied[FirstEffect + 3] = on ? 1 : 0;
     bytes[FirstEffect + 3] = u8(on ? 1 : 0);
+}
+
+void SyncDynamicShadowsLegacyFlag() {
+    const bool on = BbSettings::EffectiveDynamicShadowsMode() > 0;
+    values[FirstEffect + 5] = on ? 1 : 0;
+    applied[FirstEffect + 5] = on ? 1 : 0;
+    bytes[FirstEffect + 5] = u8(on ? 1 : 0);
 }
 
 void SyncCaLegacyFlag() {
@@ -4206,6 +4214,10 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
         case 4:
             BbSettings::SetAoMode(active ? 2 : 0); // Enhanced (XeGTAO) when Reset to Defaults runs
             SyncSsaoLegacyFlag();
+            break;
+        case 5:
+            BbSettings::SetDynamicShadowsMode(active ? 1 : 0); // Default when Reset to Defaults runs
+            SyncDynamicShadowsLegacyFlag();
             break;
         case 6:
             BbSettings::SetSsrMode(active ? 1 : 0); // Standard when Reset to Defaults runs
@@ -4273,6 +4285,14 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_selected_idx = BbSettings::EffectiveAoMode();
         return;
     }
+    if (item_idx == 5) {
+        SetDynamic(base_id + 0, "Off", "Выкл");
+        SetDynamic(base_id + 1, "On", "Вкл");
+        out_choices.push_back(base_id + 0);
+        out_choices.push_back(base_id + 1);
+        out_selected_idx = BbSettings::EffectiveDynamicShadowsMode() > 0 ? 1 : 0;
+        return;
+    }
     if (item_idx == 6) {
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "Standard", "Стандарт");
@@ -4318,6 +4338,13 @@ void RefreshEffectsSlotTexts(int slot) {
         const int idx = std::clamp(BbSettings::EffectiveAoMode(), 0, 2);
         static constexpr const char* kEn[3] = {"Off", "Default", "Enhanced"};
         static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Улучшенный"};
+        SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
+        return;
+    }
+    if (item_idx == 5) {
+        const int idx = std::clamp(BbSettings::EffectiveDynamicShadowsMode(), 0, 2);
+        static constexpr const char* kEn[3] = {"Off", "On", "Enhanced"};
+        static constexpr const char* kRu[3] = {"Выкл", "Вкл", "Улучшенные"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4491,6 +4518,19 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateEffectsSlotRowDisplay(row, slot);
         return;
     }
+    if (item_idx == 5) {
+        const int clamped = std::clamp(choice_idx, 0, 1);
+        if (clamped != BbSettings::EffectiveDynamicShadowsMode()) {
+            BbSettings::SetDynamicShadowsMode(clamped);
+            SyncDynamicShadowsLegacyFlag();
+            BbGuestHooks::ApplyGameEffects();
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     if (item_idx == 6) {
         const int clamped = std::clamp(choice_idx, 0, 2);
         if (clamped != BbSettings::EffectiveSsrMode()) {
@@ -4600,6 +4640,13 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
     if (item_idx == 4) {
         const int cur = BbSettings::EffectiveAoMode();
         const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
+        PlayMenuStepSound();
+        ApplyEffectsSlotChoiceIndex(row, slot, next);
+        return;
+    }
+    if (item_idx == 5) {
+        const int cur = BbSettings::EffectiveDynamicShadowsMode();
+        const int next = (cur > 0) ? 0 : 1;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;

@@ -2000,6 +2000,1291 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
     g_cam_follow_state.ComputePivot(camera, prev_pivot_rebased, xmm_area, mode);
 }
 
+// =================================================================================================
+// Phase 2 Milestones 1-3: Enhanced Dynamic Light Shadows
+//   - 512px cubemap pool (512x4 / 256x6 / 128x4 / 64x2)
+//   - Camera-invariant 3D distance hysteresis LOD + gentle flame-jitter EMA damping
+//   - Smart Bucket A -> Bucket C promotion (Hunter's Torch, Hand Lantern, Enemy Torches, Campfires,
+//     Wall Sconces, Chalice Urns/Braziers) with Player Fill-Light exclusion, wrist/hip clearance,
+//     stickiness hysteresis, and 0.22-0.35s smooth temporal fade-in/out
+// Verified on CUSA03173 v1.09 eboot.bin:
+//   - 0x221b14e: LocalShadowPoolConfig ([rbp-0x58], 10 x u32) right before `call sub_22440b0`
+//   - 0x22a5c9a: `lea r14, [rbp-0x8b0]` right before main-scene shadow allocation loop `0x22a5cb0`
+//       [rbp-0xc08]: GXPackedLight** light_ptrs, [rbp-0xc00]: u32 count, [rbp-0x8b0]: render_ctx
+//   - 0xea0a33 : `cmp byte ptr [rbx+0xa0], 0` inside `sub_0ea0a20(GXPackedPointLight*, render_ctx*, pool*)`
+//   - GXPackedPointLight (0xc0 B, packed by sub_0ea0610; vtbl[+0x18] == ImageBase + 0xea0a20):
+//       +0x14: u32 bucket_type (0x65=PBR unshadowed -> 0x66, 0x6a=Legacy unshadowed -> 0x6b)
+//       +0x30: vec4(diffuse_rgb, spec_exp)
+//       +0x40: vec4(specular_rgb, spec_luma)
+//       +0x60: vec4 shadow_origin_view = col0*Sx + col1*Sy + col2*Sz + col3 (cols at render_ctx+0x10..0x40)
+//       +0x7c: float radius
+//       +0x80: vec4 shadow_origin_world (Sx, Sy, Sz, 1.0)
+//       +0x98: float lod_score (<0.1 -> Lod0, <0.4 -> Lod1, <2.0 -> Lod2, <=15.0 -> Lod3, >15.0 -> Off)
+//       +0x9c: float shadow_strength
+//       +0xa0: u8 wants_shadow
+// =================================================================================================
+std::atomic<bool> g_dyn_shadow_pool_expanded{false};
+std::atomic<bool> g_dyn_shadow_enhanced_logged{false};
+std::atomic<bool> g_dyn_shadow_promo_logged{false};
+std::atomic<bool> g_dyn_shadow_casters_logged{false};
+std::atomic<bool> g_dyn_shadow_viewmat_warned{false};
+std::atomic<bool> g_dyn_preloop_installed{false};
+std::mutex g_dyn_shadow_mutex;
+
+struct DynShadowNearEntry {
+    const void* packed = nullptr;
+    float near_m = 0.0f;
+};
+constexpr size_t kDynShadowNearCap = 24u;
+std::array<DynShadowNearEntry, kDynShadowNearCap> g_dyn_shadow_near_table{};
+size_t g_dyn_shadow_near_count = 0;
+
+struct DynamicShadowTrackSlot {
+    bool active = false;
+    bool promoted_last_frame = false;
+    bool is_stationary_world = false;
+    u64 last_frame_id = 0;
+    u64 last_seen_us = 0;
+    float raw_pos[3]{0.0f, 0.0f, 0.0f};
+    float smooth_pos[3]{0.0f, 0.0f, 0.0f};
+    float anchor_pos[3]{0.0f, 0.0f, 0.0f};
+    float player_moved_while_still = 0.0f;
+    float radius = 0.0f;
+    float promo_fade = 0.0f;
+    int tier = 1;
+};
+
+constexpr size_t kDynShadowTrackCapacity = 64u;
+constexpr u64 kDynShadowSlotExpireUs = 1500000ull; // 1.5 s wall-clock expiry (immune to 120 FPS spins)
+std::array<DynamicShadowTrackSlot, kDynShadowTrackCapacity> g_dyn_shadow_tracks{};
+u64 g_dyn_shadow_frame_id = 0;
+u64 g_dyn_shadow_last_call_us = 0;
+u64 g_dyn_shadow_frame_start_us = 0;
+u64 g_dyn_shadow_last_dump_us = 0;
+u64 g_dyn_shadow_preloop_fid = 0;
+float g_dyn_shadow_dt = 1.0f / 60.0f;
+bool g_dyn_has_prev_player = false;
+float g_dyn_prev_player[3]{0.0f, 0.0f, 0.0f};
+bool g_dyn_shadow_cam_planes_valid = false;
+float g_dyn_shadow_cam_planes[6][4]{};
+float g_dyn_shadow_cam_fwd_sign = 1.0f;
+std::thread::id g_dyn_shadow_cam_thread{};
+std::atomic<u64> g_dyn_shadow_faces_tested{0};
+std::atomic<u64> g_dyn_shadow_faces_culled{0};
+std::atomic<bool> g_dyn_shadow_face_cull_logged{false};
+std::atomic<bool> g_dyn_shadow_face_cull_game_logged{false};
+
+inline bool DynShadowFaceCullEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_DYN_SHADOW_FACE_CULL");
+        return !env || (env[0] != '0');
+    }();
+    return enabled;
+}
+
+inline u64 SteadyNowUsDyn() noexcept {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+inline bool DynShadowPromoteEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_DYN_SHADOW_PROMOTE");
+        return !env || (env[0] != '0');
+    }();
+    return enabled;
+}
+
+inline bool DynShadowDumpEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_DYN_SHADOW_DUMP");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
+inline u64 DynShadowCasterMaskBits() noexcept {
+    static const u64 mask = []() -> u64 {
+        if (const char* env = std::getenv("BB_DYN_SHADOW_ALL_CASTERS"); env && env[0] == '0') {
+            return 0x4ull;
+        }
+        if (const char* env = std::getenv("BB_DYN_SHADOW_CASTER_MASK"); env && env[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(env, &end, 0);
+            if (end != env && v != 0ull) {
+                return static_cast<u64>(v & 0x3full);
+            }
+        }
+        // Bit 0 (Opaque G-Buffer = 0x1) | Bit 1 (CSM = 0x2) | Bit 2 (VSM = 0x4):
+        // Unlocks true 3D cubemap shadows for ALL solid opaque architecture & props including
+        // indoor walls, stone pillars, arches, steps, candlesticks, urns, statues, and furniture
+        // (FromSoftware tagged indoor walls/pillars/candlesticks with bit 0 only in many interiors).
+        return 0x7ull;
+    }();
+    return mask;
+}
+
+inline float DynShadowEnvFloat(const char* name, float def_val, float lo, float hi) noexcept {
+    if (const char* env = std::getenv(name); env && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v)) {
+            return std::clamp(v, lo, hi);
+        }
+    }
+    return def_val;
+}
+
+inline float DynShadowTorchNearM() noexcept {
+    static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_TORCH_NEAR", 0.26f, 0.01f, 0.60f);
+    return v;
+}
+
+inline float DynShadowLanternNearM() noexcept {
+    static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_LANTERN_NEAR", 0.30f, 0.01f, 0.60f);
+    return v;
+}
+
+inline float DynShadowWorldNearM() noexcept {
+    static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_WORLD_NEAR", 0.14f, 0.01f, 0.40f);
+    return v;
+}
+
+inline bool ReadViewMatVerified(u64 render_ctx_addr, const float orig_world[3], const u8* packed,
+                                float out_cols[4][4]) noexcept {
+    if (render_ctx_addr < 0x10000ull) {
+        return false;
+    }
+    float orig_view[4]{};
+    std::memcpy(out_cols, reinterpret_cast<const void*>(render_ctx_addr + 0x10ull), sizeof(float) * 16u);
+    std::memcpy(orig_view, packed + 0x60, sizeof(orig_view));
+    float chk[3]{};
+    for (int c = 0; c < 3; ++c) {
+        chk[c] = out_cols[0][c] * orig_world[0] + out_cols[1][c] * orig_world[1] +
+                 out_cols[2][c] * orig_world[2] + out_cols[3][c];
+    }
+    const float err = std::fabs(chk[0] - orig_view[0]) + std::fabs(chk[1] - orig_view[1]) +
+                      std::fabs(chk[2] - orig_view[2]);
+    if (std::isfinite(err) && err < 0.05f) {
+        return true;
+    }
+    if (!g_dyn_shadow_viewmat_warned.exchange(true, std::memory_order_relaxed)) {
+        std::printf("[DynShadow] Note: ViewMat invariant mismatch (err=%.4f); skipping origin offset\n",
+                    err);
+    }
+    return false;
+}
+
+inline void ApplyShadowOrigin(u8* packed, const float orig_world[4], const float target_world[3],
+                              const float cols[4][4]) noexcept {
+    const float dx = target_world[0] - orig_world[0];
+    const float dy = target_world[1] - orig_world[1];
+    const float dz = target_world[2] - orig_world[2];
+    if (dx * dx + dy * dy + dz * dz <= 1.0e-10f) {
+        return;
+    }
+    float new_world[4] = {target_world[0], target_world[1], target_world[2], orig_world[3]};
+    float new_view[4]{};
+    for (int c = 0; c < 4; ++c) {
+        new_view[c] = cols[0][c] * target_world[0] + cols[1][c] * target_world[1] +
+                      cols[2][c] * target_world[2] + cols[3][c];
+    }
+    std::memcpy(packed + 0x80, new_world, sizeof(new_world));
+    std::memcpy(packed + 0x60, new_view, sizeof(new_view));
+}
+
+int MatchOrAllocDynShadowSlot(u64 fid, u64 now_us, const float orig_world[3], float radius,
+                              float d_player, int min_tier, bool& out_is_new) noexcept {
+    int best_idx = -1;
+    float best_d2 = 0.85f * 0.85f;
+    for (size_t i = 0; i < kDynShadowTrackCapacity; ++i) {
+        const auto& slot = g_dyn_shadow_tracks[i];
+        if (!slot.active || slot.last_frame_id == fid ||
+            (now_us > slot.last_seen_us && (now_us - slot.last_seen_us) > kDynShadowSlotExpireUs)) {
+            continue;
+        }
+        const float rad_tol = std::max(0.5f, radius * 0.35f);
+        if (std::fabs(slot.radius - radius) > rad_tol) {
+            continue;
+        }
+        const float ex = orig_world[0] - slot.raw_pos[0];
+        const float ey = orig_world[1] - slot.raw_pos[1];
+        const float ez = orig_world[2] - slot.raw_pos[2];
+        const float d2 = ex * ex + ey * ey + ez * ez;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_idx = int(i);
+        }
+    }
+    if (best_idx >= 0) {
+        out_is_new = false;
+        return best_idx;
+    }
+    int lru_idx = 0;
+    u64 oldest_us = ~0ull;
+    for (size_t i = 0; i < kDynShadowTrackCapacity; ++i) {
+        const auto& slot = g_dyn_shadow_tracks[i];
+        if (!slot.active ||
+            (now_us > slot.last_seen_us && (now_us - slot.last_seen_us) > kDynShadowSlotExpireUs)) {
+            lru_idx = int(i);
+            break;
+        }
+        if (slot.last_seen_us < oldest_us) {
+            oldest_us = slot.last_seen_us;
+            lru_idx = int(i);
+        }
+    }
+    auto& s = g_dyn_shadow_tracks[size_t(lru_idx)];
+    s = {};
+    s.active = true;
+    s.last_seen_us = now_us;
+    s.raw_pos[0] = orig_world[0];
+    s.raw_pos[1] = orig_world[1];
+    s.raw_pos[2] = orig_world[2];
+    s.smooth_pos[0] = orig_world[0];
+    s.smooth_pos[1] = orig_world[1];
+    s.smooth_pos[2] = orig_world[2];
+    s.anchor_pos[0] = orig_world[0];
+    s.anchor_pos[1] = orig_world[1];
+    s.anchor_pos[2] = orig_world[2];
+    s.radius = radius;
+    int t = 3;
+    if (d_player < 10.0f) {
+        t = 0;
+    } else if (d_player < 20.0f) {
+        t = 1;
+    } else if (d_player < 35.0f) {
+        t = 2;
+    }
+    s.tier = std::clamp(t, min_tier, 3);
+    out_is_new = true;
+    return lru_idx;
+}
+
+inline void UpdateStationaryWorldFlag(DynamicShadowTrackSlot& s, const float orig_world[3],
+                                      float horiz_d, float player_step) noexcept {
+    const float ax = orig_world[0] - s.anchor_pos[0];
+    const float ay = orig_world[1] - s.anchor_pos[1];
+    const float az = orig_world[2] - s.anchor_pos[2];
+    const float drift = std::sqrt(ax * ax + ay * ay + az * az);
+    if (drift > 0.12f) {
+        s.is_stationary_world = false;
+        s.player_moved_while_still = 0.0f;
+        s.anchor_pos[0] = orig_world[0];
+        s.anchor_pos[1] = orig_world[1];
+        s.anchor_pos[2] = orig_world[2];
+        return;
+    }
+    if (horiz_d > 0.90f) {
+        // Real Player Fill-Light is locked to the Hunter's torso (<0.42 m); any light seen
+        // beyond 0.90 m that stays anchored is guaranteed to be a stationary world light.
+        s.is_stationary_world = true;
+        return;
+    }
+    if (player_step > 0.002f && drift < 0.03f) {
+        s.player_moved_while_still += player_step;
+        if (s.player_moved_while_still >= 0.25f) {
+            s.is_stationary_world = true;
+        }
+    }
+}
+
+int UpdateHysteresisTier(int cur_tier, float d_player, int min_tier) noexcept {
+    int t = std::clamp(cur_tier, min_tier, 3);
+    if (t > 0 && d_player < 10.0f) {
+        t = 0;
+    } else if (t == 0 && d_player > 11.5f) {
+        t = (d_player < 20.0f) ? 1 : ((d_player < 35.0f) ? 2 : 3);
+    } else if (t > 1 && d_player < 20.0f) {
+        t = 1;
+    } else if (t == 1 && d_player > 22.0f) {
+        t = (d_player < 35.0f) ? 2 : 3;
+    } else if (t > 2 && d_player < 35.0f) {
+        t = 2;
+    } else if (t == 2 && d_player > 38.0f) {
+        t = 3;
+    }
+    return std::clamp(t, min_tier, 3);
+}
+
+void UpdateFlameDamping(DynamicShadowTrackSlot& s, const float target_pos[3], float dt,
+                        bool zero_lag, bool idle_lock = false) noexcept {
+    if (zero_lag) {
+        // Player-held Torch / Hand Lantern MUST have 0.00 m position lag while walking, turning,
+        // or swinging arms so the shadow camera never drags behind the flame into the torso.
+        // While standing completely still (idle breathing bob <= 3.5 cm), freeze the anchor
+        // bit-identically so VsmShadowMemo can cache static Torch cubemap faces at 0.00 ms!
+        if (idle_lock) {
+            const float dx = target_pos[0] - s.smooth_pos[0];
+            const float dy = target_pos[1] - s.smooth_pos[1];
+            const float dz = target_pos[2] - s.smooth_pos[2];
+            if ((dx * dx + dy * dy + dz * dz) <= (0.035f * 0.035f)) {
+                return;
+            }
+        }
+        s.smooth_pos[0] = target_pos[0];
+        s.smooth_pos[1] = target_pos[1];
+        s.smooth_pos[2] = target_pos[2];
+        return;
+    }
+    const float sx = target_pos[0] - s.smooth_pos[0];
+    const float sy = target_pos[1] - s.smooth_pos[1];
+    const float sz = target_pos[2] - s.smooth_pos[2];
+    const float delta = std::sqrt(sx * sx + sy * sy + sz * sz);
+    // Stationary world flames (wall sconces, altar candles, braziers) have procedural +-1-4 cm
+    // flicker wobble every frame. Hold the shadow origin bit-identical inside a 6.5 cm deadzone
+    // so stationary cubemap face matrices stay invariant and VsmShadowMemo caches static faces
+    // at 0.00 ms GPU / CPU 3 while shadows stay rock-steady without micro-swim.
+    if (s.is_stationary_world && delta < 0.065f) {
+        return;
+    }
+    if (delta < 0.0005f || delta > 0.12f) {
+        s.smooth_pos[0] = target_pos[0];
+        s.smooth_pos[1] = target_pos[1];
+        s.smooth_pos[2] = target_pos[2];
+        return;
+    }
+    // Stationary fires use gentle 4.5 Hz EMA for micro-flicker (< 4.5 cm); moving lights (e.g.
+    // walking enemies with torches) immediately ramp to 1:1 tracking with <= 3.5 cm max lag.
+    const float a_slow = 1.0f - std::exp(-dt * 4.5f);
+    const float blend = std::clamp((delta - 0.045f) / 0.045f, 0.0f, 1.0f);
+    const float alpha = a_slow + (1.0f - a_slow) * (blend * blend);
+    s.smooth_pos[0] += sx * alpha;
+    s.smooth_pos[1] += sy * alpha;
+    s.smooth_pos[2] += sz * alpha;
+    // Hard-cap residual lag <= 3.5 cm so no moving torch ever falls inside its carrier's body.
+    const float rx = target_pos[0] - s.smooth_pos[0];
+    const float ry = target_pos[1] - s.smooth_pos[1];
+    const float rz = target_pos[2] - s.smooth_pos[2];
+    const float rem = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (rem > 0.035f) {
+        const float pull = (rem - 0.035f) / rem;
+        s.smooth_pos[0] += rx * pull;
+        s.smooth_pos[1] += ry * pull;
+        s.smooth_pos[2] += rz * pull;
+    }
+}
+
+void PS4_SYSV_ABI LocalShadowPoolConfigHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r) {
+        return;
+    }
+    if (const char* env = std::getenv("BB_DYN_SHADOW_POOL"); env && env[0] == '0') {
+        return;
+    }
+    const u64 cfg_addr = r->rbp - 0x58ull;
+    // Note: [rbp-0x58] lives on the calling thread's stack (not in runtime_memory_is_mapped).
+    if (r->rbp < 0x10058ull) {
+        return;
+    }
+    auto* cfg = reinterpret_cast<u32*>(cfg_addr);
+    // Sanity-verify vanilla PS4 defaults: spot_base_res=512 (cfg[0]), cube_base_res=256 (cfg[5]).
+    if (cfg[5] != 256u) {
+        return;
+    }
+    const u32 old_res = cfg[5];
+    const u32 old_s0 = cfg[6], old_s1 = cfg[7], old_s2 = cfg[8], old_s3 = cfg[9];
+    // Upgrade cubemap shadow tiers to 512x4 / 256x6 / 128x4 / 64x2 (~37 MiB total VRAM, 16 slots).
+    // Even when starting in Default mode, the expanded pool enables instant live Default <-> Enhanced
+    // switching without restarting; Default mode remaps tiers down by 1 to stay at 256/128/64.
+    cfg[5] = 512u;
+    cfg[6] = 4u;
+    cfg[7] = 6u;
+    cfg[8] = 4u;
+    cfg[9] = 2u;
+    g_dyn_shadow_pool_expanded.store(true, std::memory_order_release);
+    std::printf("[DynShadow] LocalShadowPool cubemap tiers upgraded: "
+                "512x%u, 256x%u, 128x%u, 64x%u (was %ux%u, %ux%u, %ux%u, %ux%u)\n",
+                cfg[6], cfg[7], cfg[8], cfg[9], old_res, old_s0, old_res >> 1u, old_s1,
+                old_res >> 2u, old_s2, old_res >> 3u, old_s3);
+}
+
+void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rbp < 0x10d00ull) {
+        return;
+    }
+    const int mode = BbSettings::EffectiveDynamicShadowsMode();
+    if (mode < 2) {
+        return;
+    }
+
+    const u64 render_ctx_addr = r->rbp - 0x8b0ull;
+    const u64 ptrs_addr = *reinterpret_cast<const u64*>(r->rbp - 0xc08ull);
+    const u32 count = *reinterpret_cast<const u32*>(r->rbp - 0xc00ull);
+    if (ptrs_addr < 0x10000ull || count == 0u || count > 2048u) {
+        return;
+    }
+
+    // Read live player physics position on EVERY frame (4 pointer derefs, 0-frame lag).
+    // g_loc_px only updates every 16 frames (~1.3 m stale while sprinting!), which previously
+    // caused player-held Torch classification and damping to jitter during running.
+    float ref_pos[3]{0.0f, 0.0f, 0.0f};
+    bool have_player_pos = ReadLocalPlayerPhysicsPosForHooks(ref_pos[0], ref_pos[1], ref_pos[2]);
+    if (!have_player_pos && g_loc_has_pos.load(std::memory_order_relaxed)) {
+        ref_pos[0] = g_loc_px.load(std::memory_order_relaxed);
+        ref_pos[1] = g_loc_py.load(std::memory_order_relaxed);
+        ref_pos[2] = g_loc_pz.load(std::memory_order_relaxed);
+        have_player_pos =
+            std::isfinite(ref_pos[0]) && std::isfinite(ref_pos[1]) && std::isfinite(ref_pos[2]);
+    }
+    bool have_ref = have_player_pos;
+    if (!have_ref) {
+        float cam_w[3]{};
+        // Verified GXCullContext (sub_2290dd0): +0x10 View, +0x50 Proj, +0x90 ViewProj,
+        // +0xd0 InvView (camToWorld, eye at +0x100), +0x280 6 world-space frustum planes.
+        std::memcpy(cam_w, reinterpret_cast<const void*>(render_ctx_addr + 0x100ull), sizeof(cam_w));
+        if (std::isfinite(cam_w[0]) && std::isfinite(cam_w[1]) && std::isfinite(cam_w[2])) {
+            ref_pos[0] = cam_w[0];
+            ref_pos[1] = cam_w[1];
+            ref_pos[2] = cam_w[2];
+            have_ref = true;
+        }
+    }
+    if (!have_ref) {
+        return;
+    }
+
+    const bool expanded = g_dyn_shadow_pool_expanded.load(std::memory_order_acquire);
+    const int sq = BbSettings::Get().shadow_quality.load(std::memory_order_relaxed);
+    const int min_tier = (expanded && sq <= 1) ? 1 : 0;
+    const int max_lod0 = expanded ? ((sq <= 1) ? 0 : ((sq == 2) ? 2 : 3)) : 2;
+    const int env_max_promo = []() -> int {
+        if (const char* env = std::getenv("BB_DYN_SHADOW_MAX_PROMOTED"); env && env[0] != '\0') {
+            char* end = nullptr;
+            const long v = std::strtol(env, &end, 10);
+            if (end != env && v >= 0 && v <= 8) {
+                return static_cast<int>(v);
+            }
+        }
+        return -1;
+    }();
+    // Smart cubemap budget: 1x Player Torch/Lantern + closest dominant world lights.
+    // Keeping active promoted cubemaps to 2/3/4 (Low-Med/High/Ultra) keeps AdhocDraw CPU
+    // culling + Native Stream draws fast for 150-170 FPS while shadowing every nearby light.
+    const int max_total_cfg =
+        (env_max_promo >= 0) ? std::clamp(env_max_promo + 1, 1, 8)
+                             : ((sq <= 1) ? 3 : ((sq == 2) ? 4 : 5));
+    const int max_promoted_cfg =
+        (env_max_promo >= 0) ? env_max_promo
+                             : ((sq <= 1) ? 2 : ((sq == 2) ? 3 : 4));
+    const bool allow_promote = DynShadowPromoteEnabled();
+
+    struct PromoCandidate {
+        u8* packed = nullptr;
+        int slot_idx = -1;
+        bool is_new = false;
+        bool is_player_held = false;
+        bool is_hand_lantern = false;
+        bool is_warm = false;
+        float orig_world[4]{};
+        float radius = 0.0f;
+        float d_player = 0.0f;
+        float horiz_d = 0.0f;
+        float dy = 0.0f;
+        float diff_luma = 0.0f;
+        float spec_luma = 0.0f;
+        float score = 0.0f;
+    };
+
+    static constexpr float kTierScores[4] = {0.05f, 0.25f, 1.0f, 5.0f};
+    constexpr u64 kPointLightAllocFn = ImageBase + 0xea0a20ull;
+    constexpr u64 kSpotLightAllocFn = ImageBase + 0xea17c0ull;
+
+    std::scoped_lock lk{g_dyn_shadow_mutex};
+    const u64 now_us = SteadyNowUsDyn();
+    if (g_dyn_shadow_frame_start_us != 0ull && now_us > g_dyn_shadow_frame_start_us) {
+        g_dyn_shadow_dt = std::clamp(float(now_us - g_dyn_shadow_frame_start_us) * 1.0e-6f,
+                                     0.001f, 0.10f);
+    } else {
+        g_dyn_shadow_dt = 1.0f / 60.0f;
+    }
+    g_dyn_shadow_frame_start_us = now_us;
+    g_dyn_shadow_last_call_us = now_us;
+    const u64 fid = ++g_dyn_shadow_frame_id;
+    g_dyn_shadow_preloop_fid = fid;
+    g_dyn_shadow_near_count = 0;
+    const float dt = g_dyn_shadow_dt;
+
+    // Extract and self-verify the main camera's 6 world-space frustum planes from
+    // `GXCullContext` at `render_ctx_addr` (verified in sub_2290dd0 / sub_2291c30:
+    //   +0x10 View, +0x50 Proj, +0x90 ViewProj, +0xd0 InvView/camToWorld,
+    //   +0x120 GXCullVolume -> +0x280..+0x2d0 6 world-space frustum planes where
+    //   `dot(pl.xyz, P) + pl.w <= 0` = inside)
+    // so `LocalShadowFaceCullHook` can skip cubemap faces 100% outside the main camera frustum.
+    g_dyn_shadow_cam_planes_valid = false;
+    if (DynShadowFaceCullEnabled()) {
+        float cam_to_world[4][4]{};
+        float raw_planes[6][4]{};
+        std::memcpy(cam_to_world, reinterpret_cast<const void*>(render_ctx_addr + 0xd0ull),
+                    sizeof(cam_to_world));
+        std::memcpy(raw_planes, reinterpret_cast<const void*>(render_ctx_addr + 0x280ull),
+                    sizeof(raw_planes));
+        const float fx = cam_to_world[2][0];
+        const float fy = cam_to_world[2][1];
+        const float fz = cam_to_world[2][2];
+        const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+        bool finite_ok = std::isfinite(flen) && flen > 0.95f && flen < 1.05f &&
+                         std::isfinite(cam_to_world[3][0]) && std::isfinite(cam_to_world[3][1]) &&
+                         std::isfinite(cam_to_world[3][2]);
+        for (int j = 0; j < 6 && finite_ok; ++j) {
+            const float nx = raw_planes[j][0];
+            const float ny = raw_planes[j][1];
+            const float nz = raw_planes[j][2];
+            const float nd = raw_planes[j][3];
+            const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (!std::isfinite(len) || len < 1.0e-5f || !std::isfinite(nd)) {
+                finite_ok = false;
+                break;
+            }
+            const float inv = 1.0f / len;
+            g_dyn_shadow_cam_planes[j][0] = nx * inv;
+            g_dyn_shadow_cam_planes[j][1] = ny * inv;
+            g_dyn_shadow_cam_planes[j][2] = nz * inv;
+            g_dyn_shadow_cam_planes[j][3] = nd * inv;
+        }
+        if (finite_ok) {
+            auto pt_inside = [&](float x, float y, float z) noexcept -> bool {
+                for (int j = 0; j < 6; ++j) {
+                    const float d = g_dyn_shadow_cam_planes[j][0] * x +
+                                    g_dyn_shadow_cam_planes[j][1] * y +
+                                    g_dyn_shadow_cam_planes[j][2] * z +
+                                    g_dyn_shadow_cam_planes[j][3];
+                    if (d > 0.0f) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const float ex = cam_to_world[3][0];
+            const float ey = cam_to_world[3][1];
+            const float ez = cam_to_world[3][2];
+            const bool plus_in = pt_inside(ex + fx * 3.0f, ey + fy * 3.0f, ez + fz * 3.0f);
+            const bool minus_in = pt_inside(ex - fx * 3.0f, ey - fy * 3.0f, ez - fz * 3.0f);
+            if (plus_in != minus_in) {
+                g_dyn_shadow_cam_fwd_sign = plus_in ? 1.0f : -1.0f;
+                g_dyn_shadow_cam_planes_valid = true;
+                g_dyn_shadow_cam_thread = std::this_thread::get_id();
+            }
+        }
+    }
+
+    float player_step = 0.0f;
+    if (have_player_pos) {
+        if (g_dyn_has_prev_player) {
+            const float px = ref_pos[0] - g_dyn_prev_player[0];
+            const float py = ref_pos[1] - g_dyn_prev_player[1];
+            const float pz = ref_pos[2] - g_dyn_prev_player[2];
+            const float d = std::sqrt(px * px + py * py + pz * pz);
+            player_step = (d < 5.0f) ? d : 0.0f;
+        }
+        g_dyn_prev_player[0] = ref_pos[0];
+        g_dyn_prev_player[1] = ref_pos[1];
+        g_dyn_prev_player[2] = ref_pos[2];
+        g_dyn_has_prev_player = true;
+    }
+
+    const bool do_dump =
+        DynShadowDumpEnabled() &&
+        (g_dyn_shadow_last_dump_us == 0ull || (now_us - g_dyn_shadow_last_dump_us) > 3000000ull);
+    if (do_dump) {
+        g_dyn_shadow_last_dump_us = now_us;
+        const u64 f_tested = g_dyn_shadow_faces_tested.load(std::memory_order_relaxed);
+        const u64 f_culled = g_dyn_shadow_faces_culled.load(std::memory_order_relaxed);
+        std::printf("[DynShadow-Dump] Frame %llu (count=%u, player=(%.2f,%.2f,%.2f), sq=%d, "
+                    "fcull=%llu/%llu=%.1f%%):\n",
+                    static_cast<unsigned long long>(fid), count, ref_pos[0], ref_pos[1], ref_pos[2],
+                    sq, static_cast<unsigned long long>(f_culled),
+                    static_cast<unsigned long long>(f_tested),
+                    f_tested ? (100.0 * double(f_culled) / double(f_tested)) : 0.0);
+    }
+
+    const auto* const light_ptrs = reinterpret_cast<const u64*>(ptrs_addr);
+    int native_shadow_count = 0;
+    int spot_shadow_faces = 0;
+    int lod0_used = 0;
+    bool any_viewmat_ok = false;
+
+    std::array<PromoCandidate, 32> candidates{};
+    size_t num_candidates = 0;
+
+    // Pass 1: Process all native vanilla shadowed point lights first (guaranteed top priority),
+    // count shadowed spotlights for exact 48-face pool headroom, and collect Bucket A candidates.
+    for (u32 i = 0; i < count; ++i) {
+        const u64 p_addr = light_ptrs[i];
+        if (p_addr < 0x10000ull) {
+            continue;
+        }
+        auto* packed = reinterpret_cast<u8*>(p_addr);
+        const u64 vtbl = *reinterpret_cast<const u64*>(packed);
+        if (vtbl < 0x10000ull) {
+            continue;
+        }
+        const u64 alloc_fn = *reinterpret_cast<const u64*>(vtbl + 0x18ull);
+        if (alloc_fn == kSpotLightAllocFn) {
+            // Verified GXPackedSpotLight (0xea17c0): +0x178 = wants_shadow, +0x210 = lod_score (<=15).
+            if (packed[0x178] != 0u) {
+                float spot_score = 0.0f;
+                std::memcpy(&spot_score, packed + 0x210, sizeof(spot_score));
+                if (std::isfinite(spot_score) && spot_score <= 15.0f) {
+                    ++spot_shadow_faces;
+                }
+            }
+            continue;
+        }
+        if (alloc_fn != kPointLightAllocFn) {
+            continue;
+        }
+
+        const u32 bucket = *reinterpret_cast<const u32*>(packed + 0x14);
+        if (bucket != 0x65u && bucket != 0x6au) {
+            continue;
+        }
+
+        float orig_world[4]{};
+        float radius = 0.0f;
+        float diff_rgb[3]{};
+        float spec_luma = 0.0f;
+        std::memcpy(orig_world, packed + 0x80, sizeof(orig_world));
+        std::memcpy(&radius, packed + 0x7c, sizeof(radius));
+        std::memcpy(diff_rgb, packed + 0x30, sizeof(diff_rgb));
+        std::memcpy(&spec_luma, packed + 0x4c, sizeof(spec_luma));
+        if (!std::isfinite(orig_world[0]) || !std::isfinite(orig_world[1]) ||
+            !std::isfinite(orig_world[2]) || !std::isfinite(radius) || radius <= 0.01f) {
+            continue;
+        }
+
+        const float dx = orig_world[0] - ref_pos[0];
+        const float dy = orig_world[1] - ref_pos[1];
+        const float dz = orig_world[2] - ref_pos[2];
+        const float horiz_d = std::sqrt(dx * dx + dz * dz);
+        const float d_player = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float diff_luma =
+            0.2126f * std::max(0.0f, diff_rgb[0]) + 0.7152f * std::max(0.0f, diff_rgb[1]) +
+            0.0722f * std::max(0.0f, diff_rgb[2]);
+        const bool is_warm = (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
+
+        if (packed[0xa0] != 0u) {
+            // Native vanilla shadowed point light (e.g. Hunter's Dream Fireplace, major bonfires):
+            if (d_player < 40.0f) {
+                ++native_shadow_count;
+            }
+            bool is_new = false;
+            const int sidx =
+                MatchOrAllocDynShadowSlot(fid, now_us, orig_world, radius, d_player, min_tier, is_new);
+            auto& s = g_dyn_shadow_tracks[size_t(sidx)];
+            s.last_frame_id = fid;
+            s.last_seen_us = now_us;
+            s.promoted_last_frame = false;
+            s.raw_pos[0] = orig_world[0];
+            s.raw_pos[1] = orig_world[1];
+            s.raw_pos[2] = orig_world[2];
+            s.radius = radius;
+            UpdateStationaryWorldFlag(s, orig_world, horiz_d, player_step);
+            if (!is_new) {
+                s.tier = UpdateHysteresisTier(s.tier, d_player, min_tier);
+                UpdateFlameDamping(s, orig_world, dt, false);
+            }
+            int tier = s.tier;
+            if (tier == 0) {
+                if (lod0_used < max_lod0) {
+                    ++lod0_used;
+                } else {
+                    tier = 1;
+                }
+            }
+            const float new_score = kTierScores[std::clamp(tier, 0, 3)];
+            std::memcpy(packed + 0x98, &new_score, sizeof(new_score));
+
+            float cols[4][4]{};
+            if (ReadViewMatVerified(render_ctx_addr, orig_world, packed, cols)) {
+                any_viewmat_ok = true;
+                ApplyShadowOrigin(packed, orig_world, s.smooth_pos, cols);
+            }
+            if (g_dyn_shadow_near_count < kDynShadowNearCap) {
+                g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {packed, DynShadowWorldNearM()};
+            }
+            if (do_dump && d_player < 28.0f) {
+                std::printf("  [NATIVE] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
+                            "sl=%.2f tier=%d stat=%d\n",
+                            bucket, radius, d_player, horiz_d, dy, diff_rgb[0], diff_rgb[1],
+                            diff_rgb[2], spec_luma, tier, int(s.is_stationary_world));
+            }
+            continue;
+        }
+
+        if (!allow_promote) {
+            continue;
+        }
+
+        // Unshadowed point light: apply strict smart promotion filter!
+        const char* skip_reason = nullptr;
+        if (radius < 2.2f || radius > 25.0f) {
+            skip_reason = "radius";
+        } else if (d_player > 24.0f) {
+            skip_reason = "far";
+        } else if (diff_luma < 0.16f) {
+            skip_reason = "dim";
+        } else if (!is_warm && (diff_luma < 0.45f || spec_luma < 0.05f || radius > 16.0f)) {
+            // Reject dim/specularless non-warm ambient bounce fill lights; keep bright arcane/moon lights.
+            skip_reason = "cool_fill";
+        }
+
+        if (skip_reason != nullptr) {
+            if (do_dump && d_player < 20.0f) {
+                std::printf("  [skip:%s] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) sl=%.2f\n",
+                            skip_reason, bucket, radius, d_player, horiz_d, dy, diff_rgb[0],
+                            diff_rgb[1], diff_rgb[2], spec_luma);
+            }
+            continue;
+        }
+
+        bool is_new = false;
+        const int sidx =
+            MatchOrAllocDynShadowSlot(fid, now_us, orig_world, radius, d_player, min_tier, is_new);
+        auto& slot = g_dyn_shadow_tracks[size_t(sidx)];
+        slot.last_frame_id = fid;
+        slot.last_seen_us = now_us;
+        slot.raw_pos[0] = orig_world[0];
+        slot.raw_pos[1] = orig_world[1];
+        slot.raw_pos[2] = orig_world[2];
+        slot.radius = radius;
+        UpdateStationaryWorldFlag(slot, orig_world, horiz_d, player_step);
+
+        // Velocity-aware Player Fill-Light rejection:
+        // Stationary world lights (e.g. Oedon Chapel's center moonlight) NEVER get rejected even
+        // when the Hunter walks directly underneath them, while the invisible Player Fill-Light
+        // locked to the Hunter's torso (<0.42 m, moving with the Hunter) is always excluded.
+        if (have_player_pos && !slot.is_stationary_world) {
+            if (!is_warm && horiz_d < 0.42f && dy > 0.15f && dy < 2.20f) {
+                skip_reason = "player_fill";
+            } else if (horiz_d < 0.10f && dy > 0.25f && dy < 1.95f && diff_luma < 0.35f) {
+                skip_reason = "player_center";
+            }
+        }
+        if (skip_reason != nullptr) {
+            slot.promoted_last_frame = false;
+            slot.promo_fade = 0.0f;
+            if (do_dump && d_player < 20.0f) {
+                std::printf("  [skip:%s] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
+                            "sl=%.2f stat=%d\n",
+                            skip_reason, bucket, radius, d_player, horiz_d, dy, diff_rgb[0],
+                            diff_rgb[1], diff_rgb[2], spec_luma, int(slot.is_stationary_world));
+            }
+            continue;
+        }
+
+        if (num_candidates >= candidates.size()) {
+            continue;
+        }
+
+        const bool is_player_held =
+            have_player_pos && !slot.is_stationary_world && is_warm && horiz_d <= 1.55f &&
+            dy >= 0.10f && dy <= 2.40f && radius >= 2.4f && radius <= 22.0f;
+        const bool is_hand_lantern = is_player_held && horiz_d < 0.44f && dy >= 0.55f && dy <= 1.30f;
+
+        float score = 0.0f;
+        if (is_player_held) {
+            score = 10000.0f + diff_luma * 100.0f;
+        } else {
+            score = (diff_luma * std::min(radius, 14.0f)) / (1.0f + 0.15f * d_player * d_player);
+            score *= is_warm ? 1.25f : 0.85f;
+        }
+        // Gentle 1.12x stickiness prevents 1-frame oscillation without creating noticeable 1 m dead-zones.
+        if (!is_new && slot.promoted_last_frame) {
+            score *= 1.12f;
+        }
+
+        auto& c = candidates[num_candidates++];
+        c.packed = packed;
+        c.slot_idx = sidx;
+        c.is_new = is_new;
+        c.is_player_held = is_player_held;
+        c.is_hand_lantern = is_hand_lantern;
+        c.is_warm = is_warm;
+        std::memcpy(c.orig_world, orig_world, sizeof(orig_world));
+        c.radius = radius;
+        c.d_player = d_player;
+        c.horiz_d = horiz_d;
+        c.dy = dy;
+        c.diff_luma = diff_luma;
+        c.spec_luma = spec_luma;
+        c.score = score;
+    }
+
+    // Pass 2: Dynamic 48-face pool budget accounting for exact spotlight count, reserving 1
+    // cubemap slot for smooth eviction fade-outs so no shadow ever hard-pops off in 1 frame.
+    const int pool_avail_cubes = std::clamp((48 - spot_shadow_faces) / 6, 1, 8);
+    const int max_total = std::min(max_total_cfg, pool_avail_cubes);
+    const int total_promo_cap = std::clamp(max_total - native_shadow_count, 0, max_promoted_cfg);
+    // Reserve 1 fade-out slot whenever candidates exceed active cap (if >= 2 slots available).
+    const bool need_fadeout_slot =
+        (total_promo_cap >= 2) && (static_cast<int>(num_candidates) > total_promo_cap);
+    const int active_budget = need_fadeout_slot ? (total_promo_cap - 1) : total_promo_cap;
+    int fadeout_budget = total_promo_cap - active_budget;
+
+    if (num_candidates > 1u) {
+        std::sort(candidates.begin(), candidates.begin() + ptrdiff_t(num_candidates),
+                  [](const PromoCandidate& a, const PromoCandidate& b) noexcept {
+                      return a.score > b.score;
+                  });
+    }
+
+    int promoted_this_frame = 0;
+    for (size_t ci = 0; ci < num_candidates; ++ci) {
+        const auto& c = candidates[ci];
+        auto& s = g_dyn_shadow_tracks[size_t(c.slot_idx)];
+
+        const bool in_active = (promoted_this_frame < active_budget);
+        if (in_active) {
+            const float fade_rate = c.is_player_held ? (1.0f / 0.14f) : (1.0f / 0.22f);
+            s.promo_fade = c.is_new ? std::min(1.0f, dt * fade_rate)
+                                    : std::min(1.0f, s.promo_fade + dt * fade_rate);
+            s.promoted_last_frame = true;
+        } else {
+            s.promoted_last_frame = false;
+            s.promo_fade = std::max(0.0f, s.promo_fade - dt * (1.0f / 0.25f));
+            if (s.promo_fade <= 0.01f || fadeout_budget <= 0) {
+                continue;
+            }
+            --fadeout_budget;
+        }
+
+        const float dist_fade =
+            c.is_player_held ? 1.0f : std::clamp((24.0f - c.d_player) / 8.0f, 0.0f, 1.0f);
+        const float target_strength = c.is_player_held ? 0.90f : 0.86f;
+        const float final_strength = target_strength * s.promo_fade * dist_fade;
+        if (final_strength <= 0.01f) {
+            continue;
+        }
+
+        // Keep player-held Torch / Hand Lantern 100% locked to the live flame while moving (0 lag);
+        // freeze idle breathing bob (<= 3.5 cm) while standing still so static Torch faces memoize!
+        const bool idle_torch_lock = c.is_player_held && have_player_pos && (player_step < 0.0015f);
+        const float target_world[3] = {c.orig_world[0], c.orig_world[1], c.orig_world[2]};
+        if (c.is_new) {
+            s.smooth_pos[0] = target_world[0];
+            s.smooth_pos[1] = target_world[1];
+            s.smooth_pos[2] = target_world[2];
+        } else {
+            s.tier = UpdateHysteresisTier(s.tier, c.d_player, min_tier);
+            UpdateFlameDamping(s, target_world, dt, c.is_player_held, idle_torch_lock);
+        }
+
+        int tier = in_active ? s.tier : std::max(s.tier, 1);
+        if (tier == 0) {
+            if (lod0_used < max_lod0) {
+                ++lod0_used;
+            } else {
+                tier = 1;
+            }
+        }
+
+        c.packed[0xa0] = 1u;
+        std::memcpy(c.packed + 0x9c, &final_strength, sizeof(final_strength));
+        const float new_score = kTierScores[std::clamp(tier, 0, 3)];
+        std::memcpy(c.packed + 0x98, &new_score, sizeof(new_score));
+
+        if (!c.is_player_held || idle_torch_lock) {
+            float cols[4][4]{};
+            if (ReadViewMatVerified(render_ctx_addr, c.orig_world, c.packed, cols)) {
+                any_viewmat_ok = true;
+                ApplyShadowOrigin(c.packed, c.orig_world, s.smooth_pos, cols);
+            }
+        }
+        if (g_dyn_shadow_near_count < kDynShadowNearCap) {
+            const float near_m = c.is_hand_lantern
+                                     ? DynShadowLanternNearM()
+                                     : (c.is_player_held ? DynShadowTorchNearM() : DynShadowWorldNearM());
+            g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {c.packed, near_m};
+        }
+
+        if (in_active) {
+            ++promoted_this_frame;
+        }
+        if (do_dump) {
+            std::printf("  [%s:%s] r=%.2f d=%.2f hd=%.2f dy=%.2f luma=%.2f sl=%.2f "
+                        "tier=%d str=%.2f fade=%.2f stat=%d\n",
+                        in_active ? "PROMO" : "FADEOUT",
+                        c.is_hand_lantern ? "LANTERN" : (c.is_player_held ? "TORCH" : "WORLD"),
+                        c.radius, c.d_player, c.horiz_d, c.dy, c.diff_luma, c.spec_luma, tier,
+                        final_strength, s.promo_fade, int(s.is_stationary_world));
+        }
+    }
+
+    if (!g_dyn_shadow_enhanced_logged.exchange(true, std::memory_order_relaxed)) {
+        std::printf("[DynShadow] Enhanced mode active (pool=%s, top=%upx, camera-invariant hysteresis LOD%s)\n",
+                    expanded ? "512/256/128/64" : "256/128/64/32",
+                    expanded ? (min_tier == 0 ? 512u : 256u) : 256u,
+                    any_viewmat_ok ? " + flame-jitter damping" : "");
+    }
+    if (promoted_this_frame > 0 &&
+        !g_dyn_shadow_promo_logged.exchange(true, std::memory_order_relaxed)) {
+        std::printf("[DynShadow] Smart promotion active (%d promoted + %d native shadowed, "
+                    "budget=%d/%d, spots=%d, Depth-PCSS)\n",
+                    promoted_this_frame, native_shadow_count, active_budget, max_total,
+                    spot_shadow_faces);
+    }
+}
+
+void PS4_SYSV_ABI PointLightShadowPreAllocHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rbx < 0x10000ull) {
+        return;
+    }
+    auto* packed = reinterpret_cast<u8*>(r->rbx);
+    if (packed[0xa0] == 0u) {
+        return;
+    }
+    const int mode = BbSettings::EffectiveDynamicShadowsMode();
+    if (mode <= 0) {
+        return;
+    }
+    const bool expanded = g_dyn_shadow_pool_expanded.load(std::memory_order_acquire);
+    if (mode == 1) {
+        // Default mode: preserve authentic 256/128/64 PS4 cubemap resolution live even on the 512px pool.
+        if (expanded) {
+            float score = 0.0f;
+            std::memcpy(&score, packed + 0x98, sizeof(score));
+            if (std::isfinite(score) && score <= 15.0f) {
+                if (score < 0.1f) {
+                    score = 0.25f; // Lod1 = 256px
+                } else if (score < 0.4f) {
+                    score = 1.0f; // Lod2 = 128px
+                } else if (score < 2.0f) {
+                    score = 5.0f; // Lod3 = 64px
+                }
+                std::memcpy(packed + 0x98, &score, sizeof(score));
+            }
+        }
+        return;
+    }
+
+    // Enhanced mode: if PreShadowLoopHook already handled this main-scene batch, do not double-process!
+    if (g_dyn_preloop_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // Fallback per-light path if 0x22a5c9a hook was unavailable:
+    float orig_world[4]{};
+    float radius = 0.0f;
+    std::memcpy(orig_world, packed + 0x80, sizeof(orig_world));
+    std::memcpy(&radius, packed + 0x7c, sizeof(radius));
+    if (!std::isfinite(orig_world[0]) || !std::isfinite(orig_world[1]) ||
+        !std::isfinite(orig_world[2]) || !std::isfinite(radius) || radius <= 0.01f) {
+        return;
+    }
+
+    float ref_pos[3]{0.0f, 0.0f, 0.0f};
+    bool have_ref = false;
+    if (g_loc_has_pos.load(std::memory_order_relaxed)) {
+        ref_pos[0] = g_loc_px.load(std::memory_order_relaxed);
+        ref_pos[1] = g_loc_py.load(std::memory_order_relaxed);
+        ref_pos[2] = g_loc_pz.load(std::memory_order_relaxed);
+        have_ref = std::isfinite(ref_pos[0]) && std::isfinite(ref_pos[1]) && std::isfinite(ref_pos[2]);
+    }
+    if (!have_ref && r->rax >= 0x10000ull) {
+        float cam_w[3]{};
+        std::memcpy(cam_w, reinterpret_cast<const void*>(r->rax + 0x100ull), sizeof(cam_w));
+        if (std::isfinite(cam_w[0]) && std::isfinite(cam_w[1]) && std::isfinite(cam_w[2])) {
+            ref_pos[0] = cam_w[0];
+            ref_pos[1] = cam_w[1];
+            ref_pos[2] = cam_w[2];
+            have_ref = true;
+        }
+    }
+    if (!have_ref) {
+        return;
+    }
+
+    const float dx_ref = orig_world[0] - ref_pos[0];
+    const float dy_ref = orig_world[1] - ref_pos[1];
+    const float dz_ref = orig_world[2] - ref_pos[2];
+    const float d_player = std::sqrt(dx_ref * dx_ref + dy_ref * dy_ref + dz_ref * dz_ref);
+    const int sq = BbSettings::Get().shadow_quality.load(std::memory_order_relaxed);
+    const int min_tier = (expanded && sq <= 1) ? 1 : 0;
+
+    float smooth_world[3]{orig_world[0], orig_world[1], orig_world[2]};
+    int chosen_tier = min_tier;
+    {
+        std::scoped_lock lk{g_dyn_shadow_mutex};
+        const u64 now_us = SteadyNowUsDyn();
+        if (g_dyn_shadow_last_call_us == 0ull || (now_us - g_dyn_shadow_last_call_us) > 2000ull) {
+            if (g_dyn_shadow_frame_start_us != 0ull && now_us > g_dyn_shadow_frame_start_us) {
+                g_dyn_shadow_dt = std::clamp(float(now_us - g_dyn_shadow_frame_start_us) * 1.0e-6f,
+                                             0.001f, 0.10f);
+            } else {
+                g_dyn_shadow_dt = 1.0f / 60.0f;
+            }
+            g_dyn_shadow_frame_start_us = now_us;
+            ++g_dyn_shadow_frame_id;
+        }
+        g_dyn_shadow_last_call_us = now_us;
+        bool is_new = false;
+        const int sidx = MatchOrAllocDynShadowSlot(g_dyn_shadow_frame_id, now_us, orig_world,
+                                                   radius, d_player, min_tier, is_new);
+        auto& s = g_dyn_shadow_tracks[size_t(sidx)];
+        s.last_frame_id = g_dyn_shadow_frame_id;
+        s.last_seen_us = now_us;
+        s.raw_pos[0] = orig_world[0];
+        s.raw_pos[1] = orig_world[1];
+        s.raw_pos[2] = orig_world[2];
+        s.radius = radius;
+        if (!is_new) {
+            s.tier = UpdateHysteresisTier(s.tier, d_player, min_tier);
+            UpdateFlameDamping(s, orig_world, g_dyn_shadow_dt, false);
+        }
+        chosen_tier = s.tier;
+        smooth_world[0] = s.smooth_pos[0];
+        smooth_world[1] = s.smooth_pos[1];
+        smooth_world[2] = s.smooth_pos[2];
+    }
+
+    static constexpr float kTierScores[4] = {0.05f, 0.25f, 1.0f, 5.0f};
+    const float new_score = kTierScores[std::clamp(chosen_tier, 0, 3)];
+    std::memcpy(packed + 0x98, &new_score, sizeof(new_score));
+
+    float cols[4][4]{};
+    if (ReadViewMatVerified(r->rax, orig_world, packed, cols)) {
+        ApplyShadowOrigin(packed, orig_world, smooth_world, cols);
+    }
+}
+
+void PS4_SYSV_ABI PointLightShadowNearHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || BbSettings::EffectiveDynamicShadowsMode() < 2) {
+        return;
+    }
+    const void* packed = reinterpret_cast<const void*>(r->rbx);
+    float orig_near = 0.0f;
+    float far_d = 0.0f;
+    std::memcpy(&orig_near, r->ymm[0].data(), sizeof(orig_near));
+    std::memcpy(&far_d, r->ymm[1].data(), sizeof(far_d));
+    if (!std::isfinite(far_d) || far_d <= 0.5f) {
+        return;
+    }
+    float target_near = DynShadowWorldNearM();
+    {
+        std::scoped_lock lk{g_dyn_shadow_mutex};
+        for (size_t i = 0; i < g_dyn_shadow_near_count; ++i) {
+            if (g_dyn_shadow_near_table[i].packed == packed) {
+                target_near = g_dyn_shadow_near_table[i].near_m;
+                break;
+            }
+        }
+    }
+    const float new_near = std::clamp(target_near, std::max(orig_near, 0.01f), far_d * 0.14f);
+    std::memcpy(const_cast<Core::GuestRegisterSnapshot*>(r)->ymm[0].data(), &new_near,
+                sizeof(new_near));
+}
+
+void PS4_SYSV_ABI LocalShadowDrawMaskHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || BbSettings::EffectiveDynamicShadowsMode() < 2) {
+        return;
+    }
+    u64 mask = DynShadowCasterMaskBits();
+    if (mask != 0x4ull) {
+        // Hero-only bit-0 caster expansion: keep full bit-0 solid geometry (interior walls,
+        // pillars, arches, bottles, candlesticks, broken shards) on 512px hero cubemaps (Player
+        // Torch + closest fireplace/brazier), whereas secondary 256/128/64px cubemaps use fast
+        // `0x6` (CSM + VSM solid casters) to cut secondary geometry/draws with zero visible loss.
+        if ((mask & 0x1ull) != 0ull && r->rax >= 0x10000ull) {
+            const auto* pass_ctx = reinterpret_cast<const u8*>(r->rax);
+            const u8* p_cam = nullptr;
+            std::memcpy(&p_cam, pass_ctx + 0x3f8, sizeof(p_cam));
+            if (reinterpret_cast<uintptr_t>(p_cam) >= 0x10000ull) {
+                u32 vp_w = 0u;
+                u32 vp_h = 0u;
+                std::memcpy(&vp_w, p_cam + 0x5c, sizeof(vp_w));
+                std::memcpy(&vp_h, p_cam + 0x60, sizeof(vp_h));
+                if (vp_w > 0u && vp_w == vp_h && vp_w < 512u) {
+                    mask &= ~0x1ull;
+                }
+            }
+        }
+        // Original instruction right after this hook does `or ecx, 0x4`, so ORing (mask & ~0x4)
+        // produces the exact requested bitmask live-toggleable per frame!
+        const_cast<Core::GuestRegisterSnapshot*>(r)->rcx |= (mask & 0x3full);
+        if (!g_dyn_shadow_casters_logged.exchange(true, std::memory_order_relaxed)) {
+            std::printf("[DynShadow] Expanded local shadow casters active (hero 512px "
+                        "drawMask=%#llx solid Map/walls/pillars/candlesticks+Chr+Obj, secondary "
+                        "256/128/64px 0x6, SFX/VFX listeners filtered)\n",
+                        static_cast<unsigned long long>(DynShadowCasterMaskBits() | 0x4ull));
+        }
+    }
+}
+
+std::atomic<bool> g_dyn_shadow_world_align_logged{false};
+
+void PS4_SYSV_ABI LocalShadowWorldAlignHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || BbSettings::EffectiveDynamicShadowsMode() < 2) {
+        return;
+    }
+    // Lock all 6 point-light cubemap face axes to World +X/-X/+Y/-Y/+Z/-Z (instead of main-camera
+    // View space) when Depth-PCSS is active so stationary world lanterns never rotate their shadow
+    // cubemaps on mouse movement — eliminating texel swim and keeping VsmShadowMemo hot!
+    alignas(16) static constexpr float kIdentityMat4[4][4] = {
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+    };
+    const_cast<Core::GuestRegisterSnapshot*>(r)->rdx =
+        reinterpret_cast<u64>(&kIdentityMat4[0][0]);
+    if (!g_dyn_shadow_world_align_logged.exchange(true, std::memory_order_relaxed)) {
+        std::printf("[DynShadow] World-space locked cubemaps active (zero camera-rotation swim, "
+                    "VsmShadowMemo invariant on stationary lights)\n");
+    }
+}
+
+void PS4_SYSV_ABI LocalShadowFaceCullHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rbp < 0x10b00ull || BbSettings::EffectiveDynamicShadowsMode() < 2 ||
+        !DynShadowFaceCullEnabled()) {
+        return;
+    }
+    float planes[6][4]{};
+    float fwd_sign = 1.0f;
+    {
+        std::scoped_lock lk{g_dyn_shadow_mutex};
+        if (!g_dyn_shadow_cam_planes_valid ||
+            g_dyn_shadow_cam_thread != std::this_thread::get_id()) {
+            return;
+        }
+        std::memcpy(planes, g_dyn_shadow_cam_planes, sizeof(planes));
+        fwd_sign = g_dyn_shadow_cam_fwd_sign;
+    }
+
+    u8* face_queue = nullptr;
+    std::memcpy(&face_queue, reinterpret_cast<const void*>(r->rbp - 0xa58ull), sizeof(face_queue));
+    if (reinterpret_cast<uintptr_t>(face_queue) < 0x10000ull) {
+        return;
+    }
+    u64 q_begin = 0;
+    u64 q_end = 0;
+    std::memcpy(&q_begin, face_queue + 0x08, sizeof(q_begin));
+    std::memcpy(&q_end, face_queue + 0x10, sizeof(q_end));
+    constexpr u64 kFaceEntryBytes = 0x680ull;
+    if (q_begin < 0x10000ull || q_end < q_begin + kFaceEntryBytes) {
+        return;
+    }
+
+    float fcam[4][4]{};
+    float f_a = 0.0f;
+    float f_b = 0.0f;
+    std::memcpy(fcam, reinterpret_cast<const void*>(r->rbp - 0xa10ull), sizeof(fcam));
+    std::memcpy(&f_a, reinterpret_cast<const void*>(r->rbp - 0x9bcull), sizeof(f_a));
+    std::memcpy(&f_b, reinterpret_cast<const void*>(r->rbp - 0x9b8ull), sizeof(f_b));
+    const float far_d = std::max(f_a, f_b);
+    if (!std::isfinite(far_d) || far_d <= 0.1f || far_d > 500.0f) {
+        return;
+    }
+
+    // 5 exact world-space pyramid vertices of this 90-degree cubemap face (5% reach margin).
+    const float reach = far_d * 1.05f;
+    const float ox = fcam[3][0];
+    const float oy = fcam[3][1];
+    const float oz = fcam[3][2];
+    const float rx = fcam[0][0] * reach;
+    const float ry = fcam[0][1] * reach;
+    const float rz = fcam[0][2] * reach;
+    const float ux = fcam[1][0] * reach;
+    const float uy = fcam[1][1] * reach;
+    const float uz = fcam[1][2] * reach;
+    const float fx = fcam[2][0] * (reach * fwd_sign);
+    const float fy = fcam[2][1] * (reach * fwd_sign);
+    const float fz = fcam[2][2] * (reach * fwd_sign);
+    const float cx = ox + fx;
+    const float cy = oy + fy;
+    const float cz = oz + fz;
+
+    const float vx[5] = {ox, cx + rx + ux, cx - rx + ux, cx + rx - ux, cx - rx - ux};
+    const float vy[5] = {oy, cy + ry + uy, cy - ry + uy, cy + ry - uy, cy - ry - uy};
+    const float vz[5] = {oz, cz + rz + uz, cz - rz + uz, cz + rz - uz, cz - rz - uz};
+
+    // Conservative 60 cm frustum margin so screen-edge PCF/PCSS taps never clip a shadow.
+    constexpr float kMarginM = 0.60f;
+    bool outside = false;
+    for (int j = 0; j < 6; ++j) {
+        const float pa = planes[j][0];
+        const float pb = planes[j][1];
+        const float pc = planes[j][2];
+        const float pd = planes[j][3];
+        bool all_out = true;
+        for (int k = 0; k < 5; ++k) {
+            if (pa * vx[k] + pb * vy[k] + pc * vz[k] + pd <= kMarginM) {
+                all_out = false;
+                break;
+            }
+        }
+        if (all_out) {
+            outside = true;
+            break;
+        }
+    }
+
+    const u64 tested = g_dyn_shadow_faces_tested.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (outside) {
+        const u64 new_end = q_end - kFaceEntryBytes;
+        std::memcpy(face_queue + 0x10, &new_end, sizeof(new_end));
+        g_dyn_shadow_faces_culled.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (tested == 3000 && !g_dyn_shadow_face_cull_logged.exchange(true, std::memory_order_relaxed)) {
+        const u64 culled = g_dyn_shadow_faces_culled.load(std::memory_order_relaxed);
+        std::printf("[DynShadow] Main-camera cubemap face culling active (culled %llu/%llu "
+                    "off-screen faces = %.1f%%, fwd_sign=%+.0f)\n",
+                    static_cast<unsigned long long>(culled),
+                    static_cast<unsigned long long>(tested),
+                    100.0 * double(culled) / double(tested), double(fwd_sign));
+    } else if (tested == 15000 &&
+               !g_dyn_shadow_face_cull_game_logged.exchange(true, std::memory_order_relaxed)) {
+        const u64 culled = g_dyn_shadow_faces_culled.load(std::memory_order_relaxed);
+        std::printf("[DynShadow] Gameplay cubemap face culling stats: culled %llu/%llu "
+                    "off-screen faces = %.1f%%\n",
+                    static_cast<unsigned long long>(culled),
+                    static_cast<unsigned long long>(tested),
+                    100.0 * double(culled) / double(tested));
+    }
+}
+
+bool InstallDynamicShadowHooks() {
+    // 0x221b14e: mov rdi, [rbx+0x18]; lea rsi, [rbp-0x58] (right before call sub_22440b0)
+    constexpr std::array<u8, 8> pool_code{0x48, 0x8b, 0x7b, 0x18, 0x48, 0x8d, 0x75, 0xa8};
+    // 0x22a5c9a: lea r14, [rbp-0x8b0] (right before main-scene shadow allocation loop 0x22a5cb0)
+    constexpr std::array<u8, 7> preloop_code{0x4c, 0x8d, 0xb5, 0x50, 0xf7, 0xff, 0xff};
+    // 0xea0a33: cmp byte ptr [rbx+0xa0], 0 (inside sub_0ea0a20)
+    constexpr std::array<u8, 7> prealloc_code{0x80, 0xbb, 0xa0, 0x00, 0x00, 0x00, 0x00};
+    // 0xea0aa4: vmovss dword ptr [rbp-0x20], xmm0; mov rsi, rbx (right after near = 0.001 * far)
+    constexpr std::array<u8, 8> near_code{0xc5, 0xfa, 0x11, 0x45, 0xe0, 0x48, 0x89, 0xde};
+    // 0x22f8ad1: or ecx, 0x4; xor r15d, r15d; xor edi, edi (local shadow passId 5..0x34 drawMask)
+    constexpr std::array<u8, 8> mask_code{0x83, 0xc9, 0x04, 0x45, 0x31, 0xff, 0x31, 0xff};
+    // 0x2245344: mov [rbp-0xa50], rdx (cubemap orientation matrix saved in sub_2245320)
+    constexpr std::array<u8, 7> walign_code{0x48, 0x89, 0x95, 0xb0, 0xf5, 0xff, 0xff};
+    // 0x2245bff: inc r13; add r12, 0x58 (immediately after sub_2248010 pushes 0x680-B cubemap face)
+    constexpr std::array<u8, 7> face_cull_code{0x49, 0xff, 0xc5, 0x49, 0x83, 0xc4, 0x58};
+    const bool ok_pool = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x221b14eull), pool_code, 0, LocalShadowPoolConfigHook);
+    const bool ok_loop = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x22a5c9aull), preloop_code, 0, PreShadowLoopHook);
+    const bool ok_pre = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0xea0a33ull), prealloc_code, 0,
+        PointLightShadowPreAllocHook);
+    const bool ok_near = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0xea0aa4ull), near_code, 0, PointLightShadowNearHook);
+    const bool ok_mask = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x22f8ad1ull), mask_code, 0, LocalShadowDrawMaskHook);
+    const bool ok_walign = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x2245344ull), walign_code, 0,
+        LocalShadowWorldAlignHook);
+    const bool ok_fcull = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x2245bffull), face_cull_code, 0,
+        LocalShadowFaceCullHook);
+    g_dyn_preloop_installed.store(ok_loop, std::memory_order_release);
+    if (!ok_near || !ok_mask || !ok_walign || !ok_fcull) {
+        std::printf("[DynShadow] Note: hook status pool=%d loop=%d pre=%d near=%d mask=%d walign=%d fcull=%d\n",
+                    int(ok_pool), int(ok_loop), int(ok_pre), int(ok_near), int(ok_mask),
+                    int(ok_walign), int(ok_fcull));
+    }
+    return ok_pool && ok_pre;
+}
+
 void PS4_SYSV_ABI CameraDistanceTargetHook(u8* raw_cam, float* xmm_area) {
     if (!raw_cam || !xmm_area) {
         return;
@@ -3212,6 +4497,12 @@ void Install(RangeCallback on_gpu_range_allocated) {
                     InstallKernelSampleClamp() ? "on" : "not installed");
         std::printf("Guest hooks: GParam integer lerp >30 FPS truncation fix %d/%zu\n",
                     InstallGParamIntLerpFix(), BbGParamLerpFix::HookTable().size());
+        std::printf("Guest hooks: Enhanced dynamic light shadows %s\n",
+                    InstallDynamicShadowHooks()
+                        ? (g_dyn_preloop_installed.load(std::memory_order_relaxed)
+                               ? "on (512px pool + Depth-PCSS + smart Torch/World promotion)"
+                               : "on (512px pool + camera-invariant hysteresis LOD)")
+                        : "not installed");
         std::printf("Guest hooks: game effects switched live %s\n",
                     InstallHotEffects()
                         ? (gx_direct_vk::EnabledV5Sub(gx_direct_vk::kV5Sub_NativePostFx)

@@ -88,6 +88,8 @@
 #include "bbgpu/shaders/ps_9f9ef267_frag.h"
 #include "bbgpu/shaders/ps_b59b4c4e_frag.h"
 #include "bbgpu/shaders/ps_b5b52d63_frag.h"
+#include "bbgpu/shaders/ps_bb2ac1cb_frag.h"
+#include "bbgpu/shaders/ps_205c82b3_frag.h"
 #include "bbgpu/shaders/ps_c6edb19a_frag.h"
 #include "bbgpu/shaders/ps_d729c469_frag.h"
 #include "bbgpu/shaders/ps_d75fe2ff_frag.h"
@@ -243,7 +245,7 @@ struct NativeShaderCandidate {
     bool is_cldist = false;
 };
 
-constexpr std::array<NativeShaderCandidate, 152> kNativeRegistry{{
+constexpr std::array<NativeShaderCandidate, 154> kNativeRegistry{{
     {0x000000000f61fd27ull, PS_0F61FD27_VSM_BLUR_FRAG, "ps_0f61fd27_vsm_blur"},
     {0x000000001ae03d75ull, PS_1AE03D75_VSM_MOMENT_CLDIST_FRAG, "ps_1ae03d75_vsm_moment_cldist", true},
     {0x000000001ae03d75ull, PS_1AE03D75_VSM_MOMENT_NOCLIP_FRAG, "ps_1ae03d75_vsm_moment_noclip"},
@@ -315,6 +317,8 @@ constexpr std::array<NativeShaderCandidate, 152> kNativeRegistry{{
     {0x000000009f9ef267ull, PS_9F9EF267_FRAG, "ps_9f9ef267_pbr_12pt"},
     {0x00000000b59b4c4eull, PS_B59B4C4E_FRAG, "ps_b59b4c4e_pbr_9pt"},
     {0x00000000b5b52d63ull, PS_B5B52D63_FRAG, "ps_b5b52d63_2mrt"},
+    {0x00000000bb2ac1cbull, PS_BB2AC1CB_FRAG, "ps_bb2ac1cb_pbr_3pt"},
+    {0x00000000205c82b3ull, PS_205C82B3_FRAG, "ps_205c82b3_pbr_4pt"},
     {0x00000000c6edb19aull, PS_C6EDB19A_FRAG, "ps_c6edb19a_pbr_8pt"},
     {0x00000000d729c469ull, PS_D729C469_FRAG, "ps_d729c469_2mrt"},
     {0x00000000d75fe2ffull, PS_D75FE2FF_FRAG, "ps_d75fe2ff_pbr_5pt"},

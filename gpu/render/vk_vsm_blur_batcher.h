@@ -48,6 +48,7 @@ public:
         u32 dst_layer = 0;
         VAddr dst_tsharp_addr = 0;
         u32 dim = 0;
+        bool is_cubemap = false;
     };
 
     VsmBlurBatcher(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
@@ -66,6 +67,14 @@ public:
 
     [[nodiscard]] bool HasDeferredCopy() const noexcept {
         return deferred_copy.valid;
+    }
+    [[nodiscard]] bool DeferredCopyMatchesCubeSkip(VideoCore::ImageId cb0_id, u32 cb0_mip,
+                                                   u32 cb0_layer,
+                                                   VAddr fs_img0_addr) const noexcept {
+        return deferred_copy.valid && deferred_copy.is_cubemap &&
+               deferred_copy.src_id == cb0_id && deferred_copy.src_mip == cb0_mip &&
+               deferred_copy.src_layer == cb0_layer &&
+               deferred_copy.dst_tsharp_addr == fs_img0_addr;
     }
     void SetDeferredCopy(const DeferredCopy& copy) noexcept {
         deferred_copy = copy;

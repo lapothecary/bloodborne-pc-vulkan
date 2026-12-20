@@ -18,6 +18,7 @@ int main() { return 0; }
 #include <shellapi.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <cwchar>
 #include <filesystem>
@@ -78,6 +79,7 @@ std::wstring BuildCmdLine(const std::vector<std::wstring>& args) {
 }
 
 struct LaunchManifest {
+    int manifest_version = 0;
     std::wstring exe;
     std::wstring cwd;
     std::wstring boot;
@@ -113,7 +115,8 @@ bool ParseManifest(const fs::path& path, LaunchManifest& m) {
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
-        if (k == "EXE") m.exe = Utf8ToWide(v);
+        if (k == "MANIFEST_VERSION") m.manifest_version = std::atoi(v.c_str());
+        else if (k == "EXE") m.exe = Utf8ToWide(v);
         else if (k == "CWD") m.cwd = Utf8ToWide(v);
         else if (k == "BOOT") m.boot = Utf8ToWide(v);
         else if (k == "CONTENT") m.content = Utf8ToWide(v);
@@ -122,7 +125,9 @@ bool ParseManifest(const fs::path& path, LaunchManifest& m) {
         else if (k == "USER") m.user = Utf8ToWide(v);
         else if (k == "TIMEOUT") m.timeout = Utf8ToWide(v);
     }
-    return !m.exe.empty() && !m.boot.empty() && !m.content.empty() &&
+    // Manifest v2 guarantees isolated per-port user/mods/patches paths (refs #51);
+    // pre-v2 manifests auto-regenerate on the first launch after updating.
+    return m.manifest_version >= 2 && !m.exe.empty() && !m.boot.empty() && !m.content.empty() &&
            !m.patches.empty() && !m.app0.empty() && !m.user.empty();
 }
 
@@ -200,6 +205,9 @@ bool NeedsPrepare(const fs::path& pkg_dir,
         data_dir / L"mods.json",
         data_dir / L"launcher-win.json",
         pkg_dir / L"test-env.txt",
+        pkg_dir / L"bin" / L"bb-helper.exe",
+        pkg_dir / L"bin" / L"Bloodborne.exe",
+        pkg_dir / L"scripts" / L"game_check.py",
         pkg_dir / L"scripts" / L"patches.py",
         pkg_dir / L"scripts" / L"prepare.py",
         pkg_dir / L"scripts" / L"mods.py",

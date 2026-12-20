@@ -54,11 +54,12 @@ public:
         return per_draw_mode;
     }
 
-    /// One-click manual capture (thread-safe trigger from UI overlay -> logs/gpu_profile_dump.txt).
+    /// One-click manual capture (thread-safe trigger from UI overlay -> logs/gpu_profile_dump_YYYYMMDD_HHMMSS.txt).
     static void RequestManualCapture(bool per_draw = true) noexcept;
     [[nodiscard]] static bool IsManualCaptureActive() noexcept;
     [[nodiscard]] static u32 GetLastManualLabelCount() noexcept;
     [[nodiscard]] static u32 GetLastManualDrawCount() noexcept;
+    [[nodiscard]] static std::string GetLastManualDumpPath();
 
     /// The label of the open segment, for Resume after a nested segment (transfers).
     [[nodiscard]] u64 Current() const noexcept {
@@ -108,7 +109,7 @@ private:
     static constexpr u32 NumSlices = 4;
     static constexpr u32 SliceQueries = 4096;
     static constexpr u32 HudSlices = 8;
-    static constexpr u32 HudSliceQueries = 512;
+    static constexpr u32 HudSliceQueries = 2048;
     static inline GpuProfiler* instance_ptr = nullptr;
     static inline GpuProfiler* stored_ptr = nullptr;
     bool permanent = false;

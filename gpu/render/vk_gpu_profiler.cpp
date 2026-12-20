@@ -2,10 +2,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
+#include <mutex>
 #include <unistd.h>
 
+#include "bbport_guest_hooks.h"
+#include "bbport_system_info.h"
 #include "bbport_toggles.h"
 #include "render/vk_gpu_profiler.h"
 #include "shader/backend/spirv/native_shaders.h"
@@ -21,6 +26,32 @@ std::atomic<bool> g_manual_req_per_draw{true};
 std::atomic<bool> g_manual_active{false};
 std::atomic<u32> g_manual_last_labels{0};
 std::atomic<u32> g_manual_last_draws{0};
+std::mutex g_manual_path_mtx;
+std::string g_manual_last_path;
+
+std::string FormatDumpStamp(bool iso) {
+    const std::time_t now_t = std::time(nullptr);
+    std::tm tm_now{};
+#ifdef _WIN32
+    localtime_s(&tm_now, &now_t);
+#else
+    localtime_r(&now_t, &tm_now);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), iso ? "%Y-%m-%d %H:%M:%S" : "%Y%m%d_%H%M%S", &tm_now);
+    return std::string(buf);
+}
+
+std::string MakeUniqueTimestampedPath(const std::string& dir, const char* prefix, const char* ext) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string stamp = FormatDumpStamp(false);
+    std::string candidate = dir + "/" + prefix + "_" + stamp + ext;
+    for (int suffix = 2; std::filesystem::exists(candidate, ec) && suffix < 1000; ++suffix) {
+        candidate = dir + "/" + prefix + "_" + stamp + "_" + std::to_string(suffix) + ext;
+    }
+    return candidate;
+}
 } // namespace
 
 void GpuProfiler::RequestManualCapture(bool per_draw) noexcept {
@@ -39,6 +70,11 @@ u32 GpuProfiler::GetLastManualLabelCount() noexcept {
 
 u32 GpuProfiler::GetLastManualDrawCount() noexcept {
     return g_manual_last_draws.load(std::memory_order_relaxed);
+}
+
+std::string GpuProfiler::GetLastManualDumpPath() {
+    std::scoped_lock lk{g_manual_path_mtx};
+    return g_manual_last_path;
 }
 
 void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
@@ -507,30 +543,48 @@ void GpuProfiler::Print(bool to_file) {
     }();
 #ifdef _WIN32
     constexpr const char* kDefaultProfilePath = "logs/bb_gpu_profile.txt";
-    constexpr const char* kSessionProfilePath = "logs/bb_gpu_profile_session.txt";
 #else
     constexpr const char* kDefaultProfilePath = "/tmp/bb_gpu_profile.txt";
-    constexpr const char* kSessionProfilePath = "/tmp/bb_gpu_profile_session.txt";
 #endif
-    const char* profile_path = manual_dump_mode ? "logs/gpu_profile_dump.txt" : kDefaultProfilePath;
+    static const std::string kSessionProfilePathStr =
+        MakeUniqueTimestampedPath("logs", "bb_gpu_profile_session", ".txt");
+    const char* kSessionProfilePath = kSessionProfilePathStr.c_str();
+    std::string manual_path_str;
+    const char* profile_path = kDefaultProfilePath;
     if (manual_dump_mode) {
-        std::error_code ec;
-        std::filesystem::create_directories("logs", ec);
+        manual_path_str = MakeUniqueTimestampedPath("logs", "gpu_profile_dump", ".txt");
+        profile_path = manual_path_str.c_str();
+        std::scoped_lock lk{g_manual_path_mtx};
+        g_manual_last_path = manual_path_str;
     }
     const double total_ms_f = sum / double(frames);
     const double idle_ms_f = idle_sum / double(frames);
     const double active_ms_f = active_sum / double(frames);
     const double gpu_w = double(BbStats::gpu_power_mw.load(std::memory_order_relaxed)) * 0.001;
     const double active_w = (gpu_w > 32.0) ? (gpu_w - 30.0) : 0.0;
+    u64 total_draws_accum = 0;
+    u64 total_idx_accum = 0;
+    for (const auto& [_, st] : draw_stats) {
+        total_draws_accum += st.draws;
+        total_idx_accum += st.vtx_instances;
+    }
+    const double draws_per_f = (draw_frames > 0) ? (double(total_draws_accum) / double(draw_frames)) : 0.0;
+    const double idx_per_f = (draw_frames > 0) ? (double(total_idx_accum) / double(draw_frames)) : 0.0;
     const size_t max_labels = manual_dump_mode ? sorted.size() : std::min<size_t>(sorted.size(), 40);
     FILE* f = std::fopen(profile_path, "w");
     std::printf("GPU profile: %.2f ms active (+ %.2f ms idle) over %llu frames, %zu labels (details in %s)\n",
                 active_ms_f, idle_ms_f, static_cast<unsigned long long>(frames), sorted.size(), profile_path);
     if (f) {
+        const std::string stamp_iso = FormatDumpStamp(true);
+        const std::string loc_str =
+            BbGuestHooks::CurrentLocationLabel() + BbGuestHooks::CurrentLocationTelemetrySuffix();
+        const std::string settings_str = BbSysInfo::FormatActiveSettingsLine();
         std::fprintf(f, "=== Bloodborne PC Vulkan — GPU Pass & Draw Bottleneck Profile ===\n");
-        std::fprintf(f, "Frames: %llu | Per-Draw Timestamps: %s | Unique GPU segments: %zu | Unique shader pairs: %zu\n",
+        std::fprintf(f, "Timestamp: %s | Location: %s\n", stamp_iso.c_str(), loc_str.c_str());
+        std::fprintf(f, "%s\n", settings_str.c_str());
+        std::fprintf(f, "Frames: %llu | Per-Draw Timestamps: %s | Unique GPU segments: %zu | Unique shader pairs: %zu | Draws/f: %.1f | Indices/f: %.0f\n",
                      static_cast<unsigned long long>(frames), per_draw_mode ? "ON" : "OFF",
-                     sorted.size(), draw_stats.size());
+                     sorted.size(), draw_stats.size(), draws_per_f, idx_per_f);
         std::fprintf(f, "Active GPU Work: %.3f ms/frame | Idle/Cap Wait: %.3f ms/frame | Total Window: %.3f ms/frame\n",
                      active_ms_f, idle_ms_f, total_ms_f);
         std::fprintf(f, "Live Board Power: %.1f W (Est. Active Power: %.1f W above 30W idle)\n\n",

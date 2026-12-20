@@ -603,12 +603,19 @@ private:
     std::FILE* OpenRotatedFile(const std::string& dir) noexcept {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        const std::filesystem::path cur = std::filesystem::path(dir) / "bb_hitch.log";
-        const std::filesystem::path prev = std::filesystem::path(dir) / "bb_hitch.prev.log";
-        if (std::filesystem::exists(cur, ec) && std::filesystem::file_size(cur, ec) > 0) {
-            std::filesystem::remove(prev, ec);
-            ec.clear();
-            std::filesystem::rename(cur, prev, ec);
+        const std::time_t now_t = std::time(nullptr);
+        std::tm tm_now{};
+#ifdef _WIN32
+        localtime_s(&tm_now, &now_t);
+#else
+        localtime_r(&now_t, &tm_now);
+#endif
+        char stamp[32];
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_now);
+        std::filesystem::path cur = std::filesystem::path(dir) / (std::string{"bb_hitch_"} + stamp + ".log");
+        for (int suffix = 2; std::filesystem::exists(cur, ec) && suffix < 1000; ++suffix) {
+            cur = std::filesystem::path(dir) /
+                  (std::string{"bb_hitch_"} + stamp + "_" + std::to_string(suffix) + ".log");
         }
         const std::string path_str = cur.string();
         return std::fopen(path_str.c_str(), "wb");

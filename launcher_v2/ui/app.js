@@ -81,6 +81,15 @@
       safe_reset_title: "Safe-Mode Graphics Reset",
       safe_reset_sub: "Reset resolution, upscaler & remaster shaders if the game fails to start (saves stay untouched)",
       btn_safe_reset: "Reset",
+      dlc_title: "The Old Hunters DLC",
+      dlc_status_checking: "Checking edition and DLC add-on folder...",
+      dlc_status_builtin: "Included in Game of the Year Edition",
+      dlc_status_installed: "Detected & ready",
+      dlc_status_missing: "Not detected - place your dumped DLC folder next to the game or select it",
+      btn_pick_dlc: "Select DLC Folder",
+      btn_change_dlc: "Change Folder",
+      toast_dlc_ok: "The Old Hunters DLC detected and integrated!",
+      toast_dlc_invalid: "No valid Bloodborne DLC folder found (needs SPEXPANSIONDLC03 or DLC param.sfo)",
       sfx_title: "Bloodborne Menu SFX",
       sfx_sub: "Decoded locally from your sprj_main_*.fsb with gothic chamber reverb",
       bgm_title: "Launcher Ambient Music",
@@ -206,6 +215,15 @@
       safe_reset_title: "Безопасный сброс графики",
       safe_reset_sub: "Сбросить разрешение, апскейлер и ремастер-эффекты, если игра не запускается (сейвы не трогает)",
       btn_safe_reset: "Сбросить",
+      dlc_title: "DLC The Old Hunters",
+      dlc_status_checking: "Проверка издания и папки DLC...",
+      dlc_status_builtin: "Встроено в издание Game of the Year",
+      dlc_status_installed: "Обнаружено и готово",
+      dlc_status_missing: "Не найдено - положите папку дампа DLC рядом с игрой или укажите её",
+      btn_pick_dlc: "Выбрать папку DLC",
+      btn_change_dlc: "Сменить папку",
+      toast_dlc_ok: "DLC The Old Hunters найдено и подключено!",
+      toast_dlc_invalid: "В выбранной папке не найден дамп DLC Bloodborne (нужна папка SPEXPANSIONDLC03 или param.sfo от DLC)",
       sfx_title: "Звуки меню Bloodborne",
       sfx_sub: "Декодируются локально из sprj_main_*.fsb с реверберацией каменного зала",
       bgm_title: "Эмбиент-музыка лаунчера",
@@ -951,6 +969,28 @@
         : `${shaderCount} / ${totalShaders} (${pct}%)`;
     document.getElementById("home-path-val").textContent = state.gameDir || "—";
 
+    const dlcRow = document.getElementById("row-dlc-status");
+    const dlcSub = document.getElementById("dlc-status-sub");
+    const dlcBtn = document.getElementById("btn-pick-dlc");
+    if (dlcRow && dlcSub && dlcBtn) {
+      const ds = state.dlcStatus || "unknown";
+      const tid = state.gameTitleId || "";
+      dlcRow.classList.toggle("hidden", !state.gameValid || ds === "unknown");
+      if (ds === "builtin") {
+        dlcSub.textContent = tid ? `${tr("dlc_status_builtin")} (${tid})` : tr("dlc_status_builtin");
+        dlcBtn.classList.add("hidden");
+      } else if (ds === "installed") {
+        const suffix = [tid, state.dlcLabel].filter(Boolean).join(" · ");
+        dlcSub.textContent = suffix ? `${tr("dlc_status_installed")} (${suffix})` : tr("dlc_status_installed");
+        dlcBtn.textContent = tr("btn_change_dlc");
+        dlcBtn.classList.remove("hidden");
+      } else if (ds === "missing") {
+        dlcSub.textContent = tid ? `${tr("dlc_status_missing")} (${tid})` : tr("dlc_status_missing");
+        dlcBtn.textContent = tr("btn_pick_dlc");
+        dlcBtn.classList.remove("hidden");
+      }
+    }
+
     const sfxPct = Math.round((state.sfxVolume ?? 0.30) * 100);
     document.getElementById("chk-online-upnp").checked = !!state.onlineUpnp;
     document.getElementById("chk-sfx-on").checked = !!state.sfxEnabled;
@@ -1678,6 +1718,19 @@
       renderState();
       showToast(tr("toast_safe_reset"));
     });
+
+    const btnPickDlc = document.getElementById("btn-pick-dlc");
+    if (btnPickDlc) {
+      btnPickDlc.addEventListener("click", async () => {
+        playSfx("click");
+        const res = await window.bbInvoke("pickDlcFolder", {});
+        state = res;
+        renderState();
+        if (!res.dlcPickCancelled) {
+          showToast(res.dlcPickOk ? tr("toast_dlc_ok") : tr("toast_dlc_invalid"));
+        }
+      });
+    }
 
     // 1-Click SHA-256 Updater (disabled under RECOMPLAUNCHER=1 so RecompLauncher manages updates)
     const triggerCheck = async (silent = false) => {

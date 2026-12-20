@@ -34,7 +34,7 @@
 #define MAX_DESC_SETS        64   /* per pool — up to 16 FSR4/SPD/RCAS passes */
 #define NUM_POOL_FRAMES       3   /* maximum unretired host dispatches */
 #define MAX_STAGING          32
-#define MAX_EXTERNAL_IMAGES   8   /* color, depth, motion, output + host slack */
+#define MAX_EXTERNAL_IMAGES  64   /* color, depth, motion, output + fast-travel view churn */
 #define CBUF_FRAME_BYTES   (512 * 1024)
 #define CBUF_RING_BYTES    (CBUF_FRAME_BYTES * NUM_POOL_FRAMES)
 
@@ -109,6 +109,7 @@ typedef struct {
 
 typedef struct {
     FfxFsr4VkExternalImageState state;
+    uint64_t                    lastUsed;
 } ExternalImageState;
 
 typedef enum { PIPE_MODEL=0, PIPE_FULL=1 } PipeKind;
@@ -164,6 +165,7 @@ struct FfxFsr4VkContext {
     uint32_t resCount;
     ExternalImageState externalImages[MAX_EXTERNAL_IMAGES];
     uint32_t externalImageCount;
+    uint64_t externalImageClock;
 
     VkPipe   pipe[MAX_PIPELINES];
 
@@ -206,12 +208,14 @@ static VkDescriptorType expectedDescriptorType(uint32_t passIdx, uint32_t bindin
 }
 
 static const FfxFsr4VkExternalImageState* findExternalImageState(
-    const FfxFsr4VkContext* c, VkImageView view)
+    FfxFsr4VkContext* c, VkImageView view)
 {
     if (!c || !view) return NULL;
     for (uint32_t i = 0; i < c->externalImageCount; ++i) {
-        if (c->externalImages[i].state.view == view)
+        if (c->externalImages[i].state.view == view) {
+            c->externalImages[i].lastUsed = ++c->externalImageClock;
             return &c->externalImages[i].state;
+        }
     }
     return NULL;
 }
@@ -1885,12 +1889,26 @@ VkResult ffxFsr4VkSetExternalImageState(
     for (uint32_t i = 0; i < c->externalImageCount; ++i) {
         if (c->externalImages[i].state.view == state->view) {
             c->externalImages[i].state = *state;
+            c->externalImages[i].lastUsed = ++c->externalImageClock;
             return VK_SUCCESS;
         }
     }
-    if (c->externalImageCount >= MAX_EXTERNAL_IMAGES)
-        return VK_ERROR_OUT_OF_POOL_MEMORY;
-    c->externalImages[c->externalImageCount++].state = *state;
+    uint32_t slot = c->externalImageCount;
+    if (slot >= MAX_EXTERNAL_IMAGES) {
+        /* Evict the least-recently-used stale VkImageView (e.g. after fast travel
+         * or render-target reallocations) so external image registration never fails
+         * permanently with VK_ERROR_OUT_OF_POOL_MEMORY. */
+        slot = 0;
+        for (uint32_t i = 1; i < c->externalImageCount; ++i) {
+            if (c->externalImages[i].lastUsed < c->externalImages[slot].lastUsed) {
+                slot = i;
+            }
+        }
+    } else {
+        c->externalImageCount++;
+    }
+    c->externalImages[slot].state = *state;
+    c->externalImages[slot].lastUsed = ++c->externalImageClock;
     return VK_SUCCESS;
 }
 

@@ -22,6 +22,13 @@ struct ShaderRecipeStats {
     int cs_psos = 0;
 };
 
+struct DlcInfo {
+    std::string title_id;
+    std::string status = "unknown";  // "unknown" | "builtin" | "installed" | "missing"
+    std::string label;
+    std::string source;
+};
+
 struct BakeProgress {
     bool running = false;
     bool finished = false;
@@ -88,6 +95,11 @@ private:
     std::string ReadIniValue(const std::string& key, const std::string& fallback = "") const;
     int CountCachedShaders(const std::filesystem::path& user_dir) const;
     ShaderRecipeStats ReadRecipeCatalogStats() const;
+    DlcInfo ResolveAndSyncDlc(const std::filesystem::path& game_dir,
+                              const std::filesystem::path& user_dir) const;
+    bool TryIntegrateDlcFromDir(const std::filesystem::path& game_dir,
+                                const std::filesystem::path& user_dir,
+                                const std::filesystem::path& candidate_dir) const;
     std::string ReadVersionTag() const;
     std::string BuildStateJson() const;
     std::string BuildSfxJson() const;

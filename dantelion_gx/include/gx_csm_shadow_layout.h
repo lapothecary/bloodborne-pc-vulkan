@@ -240,11 +240,13 @@ constexpr size_t kModelDispAabbOffset           = 0x40u;
 constexpr size_t kModelDispListHeadOffset       = 0x88u;
 constexpr size_t kModelDispCategoryMaskOffset   = 0x214u;
 constexpr size_t kMapClusterCategoryMaskOffset  = 0x70u;
+constexpr size_t kMapClusterBWindHandleOffset   = 0x628u; // 0x01d24a17: != -1 -> calls sub_2313870 foliage wind
 constexpr size_t kModelInsFlags458Offset        = 0x458u;
 constexpr size_t kModelInsMatArrayOffset        = 0x460u;
 constexpr size_t kModelInsExtraMatOffset        = 0x468u;
 constexpr size_t kModelInsClothOffset           = 0x490u;
 constexpr size_t kModelInsExtraDeformOffset     = 0x498u;
+constexpr size_t kModelInsWindHandleOffset      = 0x4a0u; // 0x01d6fdc2: != -1 -> calls sub_2313870 foliage wind
 constexpr size_t kModelInsRootMatSlotOffset     = 0x4ecu;
 constexpr size_t kModelInsVisibleOffset         = 0x530u;
 constexpr size_t kMatArrayCountOffset           = 0x58u;

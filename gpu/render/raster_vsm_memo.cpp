@@ -16,6 +16,7 @@
 #include "render/direct_targets.h"
 #include "render/raster_internal.h"
 #include "render/vk_light_tile_batch.h"
+#include "bbport_settings.h"
 #include "textures/direct_textures.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -270,6 +271,7 @@ void VsmShadowMemo::InvalidateOverlappingMemory(VAddr addr, u64 byte_size) noexc
         const u64 base_span = span * u64(f.slice + 1u);
         if (overlaps(f.slice_va, span) || overlaps(f.base_va, base_span)) {
             f.valid = false;
+            f.last_draw0_digest = 0u;
             f.was_blurred = false;
             f.saw_blur_after_face = false;
             f.skip_blur_chain = false;
@@ -317,6 +319,18 @@ void VsmShadowMemo::MarkKnownVsmBase(VAddr base_va) noexcept {
             f.is_known_vsm = true;
         }
     }
+}
+
+bool VsmShadowMemo::IsKnownVsmBase(VAddr base_va) const noexcept {
+    if (!base_va) {
+        return false;
+    }
+    for (VAddr v : known_vsm_bases) {
+        if (v == base_va) {
+            return true;
+        }
+    }
+    return false;
 }
 
 namespace {
@@ -691,11 +705,39 @@ void VsmShadowMemo::FlushAll(Rasterizer& rasterizer) {
     }
 }
 
+void VsmShadowMemo::SyncDynamicShadowMode() noexcept {
+    const int cur_mode = BbSettings::EffectiveDynamicShadowsMode();
+    if (last_dyn_shadow_mode < 0) {
+        last_dyn_shadow_mode = cur_mode;
+        return;
+    }
+    const bool prev_enh = (last_dyn_shadow_mode >= 2);
+    const bool cur_enh = (cur_mode >= 2);
+    if (prev_enh == cur_enh) {
+        last_dyn_shadow_mode = cur_mode;
+        return;
+    }
+    last_dyn_shadow_mode = cur_mode;
+    for (auto& f : faces) {
+        if (f.allocated) {
+            f.valid = false;
+            f.last_draw0_digest = 0u;
+            f.was_blurred = false;
+            f.saw_blur_after_face = false;
+            f.skip_blur_chain = false;
+        }
+    }
+    for (auto& s : scratch_links) {
+        s.valid = false;
+    }
+}
+
 bool VsmShadowMemo::TryInterceptClearColor(Rasterizer& rasterizer,
                                            const Rasterizer::DirectClearColorArgs& args) {
     if (!Enabled() || replaying) {
         return false;
     }
+    SyncDynamicShadowMode();
     DrainRetiredRanges();
 
     if (args.num_bits != 32u || !args.dst_va || args.byte_size == 0u) {
@@ -799,6 +841,7 @@ bool VsmShadowMemo::TryInterceptCopyTextureRegion(
     if (!Enabled() || replaying) {
         return false;
     }
+    SyncDynamicShadowMode();
     DrainRetiredRanges();
     passthrough_target = {};
 
@@ -835,10 +878,20 @@ bool VsmShadowMemo::TryInterceptCopyTextureRegion(
                 FinalizeDeferredClear(rasterizer, static_cast<u32>(src_face_idx));
             }
             f.saw_blur_after_face = true;
-            SetScratchLink(dst_key, static_cast<u32>(src_face_idx), f.skip_blur_chain,
+            const bool is_cubemap_copy =
+                (args.src_byte_size >= 6ULL * u64(src_key.slice_bytes)) || (src_key.slice > 0u);
+            const bool depth_pcss_skip =
+                is_cubemap_copy && (BbSettings::EffectiveDynamicShadowsMode() >= 2);
+            const bool skip_now = f.skip_blur_chain || depth_pcss_skip;
+            SetScratchLink(dst_key, static_cast<u32>(src_face_idx), skip_now,
                            /*from_blur=*/false, cur_frame);
-            if (f.skip_blur_chain) {
+            if (skip_now) {
                 ++stat_copies_saved;
+                if (depth_pcss_skip && !depth_pcss_skip_logged) {
+                    depth_pcss_skip_logged = true;
+                    std::printf("[DynShadow] Depth-PCSS active: bypassing cubemap VSM copy + "
+                                "13-tap blur (raw linear depth -> 12-tap Vogel PCSS)\n");
+                }
                 return true;
             }
             return false;
@@ -912,6 +965,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
         }
     }
 
+    SyncDynamicShadowMode();
     DrainRetiredRanges();
 
     const auto stages = pipeline->GetStages();
@@ -1005,7 +1059,13 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                     MarkKnownVsmBase(f.base_va);
                     f.is_known_vsm = true;
                     f.saw_blur_after_face = true;
-                    if (linked_skip && f.skip_blur_chain) {
+                    const bool depth_pcss_skip =
+                        !link->from_blur && (BbSettings::EffectiveDynamicShadowsMode() >= 2);
+                    if (linked_skip && (f.skip_blur_chain || depth_pcss_skip)) {
+                        if (depth_pcss_skip) {
+                            // Keep blur_consistent == true so static Depth-PCSS faces memoize at 0.00 ms.
+                            f.was_blurred = true;
+                        }
                         ++stat_blur_draws_saved;
                         BbStats::draws.fetch_sub(1, std::memory_order_relaxed);
                         return true;
@@ -1041,17 +1101,53 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
     // Branch 2: 3D Local VSM Moment Geometry Draw (`R16G16Sfloat` + Depth)
     // -------------------------------------------------------------------------
     VsmTargetKey target{};
+    const bool rtv_is_vsm =
+        ResolveColorRtvTarget(regs, lp.last_cb_extent[0], lp.last_cb_uid[0], target.dim,
+                              target.base_va, target.slice, target.slice_va, target.slice_bytes);
     const bool is_vsm_geom_cand =
         !has_extra_stages && vs && ps && ps->pgm_hash != kSample13BlurPsHash &&
         !vs->has_storage_images && !ps->has_storage_images && !vs->uses_dma && !ps->uses_dma &&
         gkey.mrt_mask == 1u && u32(gkey.write_masks[0]) != 0u && !regs.blend_control[0].enable &&
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Normal &&
-        regs.depth_control.depth_enable && regs.depth_buffer.DepthAddress() != 0u &&
-        ResolveColorRtvTarget(regs, lp.last_cb_extent[0], lp.last_cb_uid[0], target.dim,
-                              target.base_va, target.slice, target.slice_va, target.slice_bytes);
+        regs.depth_control.depth_enable && regs.depth_control.depth_write_enable &&
+        regs.depth_buffer.DepthAddress() != 0u && rtv_is_vsm;
     target.valid = is_vsm_geom_cand;
 
     if (!is_vsm_geom_cand) {
+        // Safety belt for Enhanced Dynamic Shadows (expanded bit-0 casters): if a stray blended,
+        // tessellated, or no-depth-write submesh (e.g. translucent glass/cobweb/VFX) targets an
+        // active R16G16Sfloat shadow cubemap face, drop it cleanly without corrupting linear depth
+        // or flushing/invalidating VsmShadowMemo.
+        if (BbSettings::EffectiveDynamicShadowsMode() >= 2 && rtv_is_vsm &&
+            (!ps || ps->pgm_hash != kSample13BlurPsHash)) {
+            const bool matches_known_vsm =
+                IsKnownVsmBase(target.base_va) ||
+                (pending_face.active && pending_face.target.dim == target.dim &&
+                 ((pending_face.target.base_va == target.base_va &&
+                   pending_face.target.slice == target.slice) ||
+                  (pending_face.target.slice_va != 0u && target.slice_va != 0u &&
+                   pending_face.target.slice_va == target.slice_va)));
+            const bool clearly_non_vsm =
+                has_extra_stages || regs.blend_control[0].enable ||
+                !regs.depth_control.depth_enable || !regs.depth_control.depth_write_enable ||
+                gkey.mrt_mask != 1u || u32(gkey.write_masks[0]) == 0u;
+            if (matches_known_vsm && clearly_non_vsm) {
+                static bool stray_logged = false;
+                if (!stray_logged) {
+                    stray_logged = true;
+                    std::printf("[DynShadow] Filtered stray non-VSM draw on %ux%u shadow face "
+                                "(ps=%#llx blend=%u depth=%u/%u extra=%u mrt=%u)\n",
+                                target.dim, target.dim,
+                                static_cast<unsigned long long>(ps ? ps->pgm_hash : 0ull),
+                                unsigned(bool(regs.blend_control[0].enable)),
+                                unsigned(bool(regs.depth_control.depth_enable)),
+                                unsigned(bool(regs.depth_control.depth_write_enable)),
+                                unsigned(has_extra_stages), unsigned(gkey.mrt_mask));
+                }
+                BbStats::draws.fetch_sub(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
         FlushAll(rasterizer);
         if (regs.color_buffers[0]) {
             InvalidateOverlappingMemory(regs.color_buffers[0].Address(),
@@ -1091,6 +1187,28 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
     MarkKnownVsmBase(faces[face_idx].base_va);
     faces[face_idx].is_known_vsm = true;
 
+    if (BbSettings::EffectiveDynamicShadowsMode() >= 2 && ps->pgm_hash != 0x000000001ae03d75ULL &&
+        ps->pgm_hash != 0x0000000012483d6dULL) {
+        static u64 seen_extra_ps[8]{};
+        bool known = false;
+        for (u64& s : seen_extra_ps) {
+            if (s == ps->pgm_hash) {
+                known = true;
+                break;
+            }
+            if (s == 0u) {
+                s = ps->pgm_hash;
+                std::printf("[DynShadow] Extra VSM shadow shader on %ux%u face: vs=%#llx ps=%#llx\n",
+                            target.dim, target.dim,
+                            static_cast<unsigned long long>(vs ? vs->pgm_hash : 0ull),
+                            static_cast<unsigned long long>(ps->pgm_hash));
+                known = true;
+                break;
+            }
+        }
+        (void)known;
+    }
+
     if (passthrough_target.valid) {
         const bool same_pt =
             passthrough_target.dim == target.dim &&
@@ -1111,6 +1229,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
     if (!pending_face.active) {
         pending_face.active = true;
         pending_face.unmemoizable = false;
+        pending_face.unmemo_reason = nullptr;
         pending_face.has_depth_clear = false;
         pending_face.face_idx = face_idx;
         pending_face.target = target;
@@ -1132,6 +1251,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
     }
 
     if (pending_face.num_draws >= kMaxDrawsPerFace) {
+        ++stat_miss_maxdraws;
         FinishPendingFace(rasterizer, /*force_miss=*/true);
         return false;
     }
@@ -1178,6 +1298,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             }
             if (desc.is_written) {
                 pending_face.unmemoizable = true;
+                pending_face.unmemo_reason = "buf_written";
                 return;
             }
             const Gcn::Buffer sharp = desc.GetSharp(st);
@@ -1227,6 +1348,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                     continue;
                 }
                 pending_face.unmemoizable = true;
+                pending_face.unmemo_reason = "cue_large";
                 return;
             }
 
@@ -1235,6 +1357,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 if (rasterizer.PendingWriteOverlaps(addr, bounded_track_sz)) {
                     // Large (`> 2048 B`) dynamic CB updated this frame (e.g. large bone palette):
                     pending_face.unmemoizable = true;
+                    pending_face.unmemo_reason = "native_cb_pending";
                     return;
                 }
                 dh = MixU64(dh, addr);
@@ -1255,12 +1378,14 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             }
 
             pending_face.unmemoizable = true;
+            pending_face.unmemo_reason = "ram_cb_unmapped_or_gpu";
             return;
         }
 
         for (u32 ti = 0; ti < st.images.size(); ++ti) {
             if (st.images[ti].is_written) {
                 pending_face.unmemoizable = true;
+                pending_face.unmemo_reason = "img_written";
                 return;
             }
             Gcn::Image img = st.images[ti].GetSharp(st);
@@ -1336,6 +1461,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                                               static_cast<size_t>(vb_sz), dh);
                 } else {
                     pending_face.unmemoizable = true;
+                    pending_face.unmemo_reason = "vb_cue_large";
                     break;
                 }
             } else if (VideoCore::DirectBuffers::IsNativeOwnedAddress(vb.base_address)) {
@@ -1346,6 +1472,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 if (rasterizer.PendingWriteOverlaps(vb.base_address, bounded_vb)) {
                     // Dynamic / cloth VB updated this frame via CopyBufferBatch: force 0-lag MISS!
                     pending_face.unmemoizable = true;
+                    pending_face.unmemo_reason = "vb_native_pending";
                     break;
                 }
                 dh = MixU64(dh, topo_gen);
@@ -1356,6 +1483,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 if (rasterizer.PendingWriteOverlaps(vb.base_address, bounded_vb) ||
                     rasterizer.buffer_cache.IsRegionGpuModified(vb.base_address, bounded_vb)) {
                     pending_face.unmemoizable = true;
+                    pending_face.unmemo_reason = "vb_gpu_modified";
                     break;
                 }
                 dh = MixU64(dh, QueryPage64kWriteDigest(vb.base_address, bounded_vb));
@@ -1380,11 +1508,13 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                                               static_cast<size_t>(ib_bytes), dh);
                 } else {
                     pending_face.unmemoizable = true;
+                    pending_face.unmemo_reason = "ib_cue_large";
                 }
             } else if (VideoCore::DirectBuffers::IsNativeOwnedAddress(ib_addr)) {
                 dh = MixU64(dh, ib_addr);
                 if (rasterizer.PendingWriteOverlaps(ib_addr, ib_bytes)) {
                     pending_face.unmemoizable = true;
+                    pending_face.unmemo_reason = "ib_native_pending";
                 } else {
                     dh = MixU64(dh, topo_gen);
                     dh = MixU64(dh, QueryPage64kWriteDigest(ib_addr, ib_bytes));
@@ -1392,11 +1522,104 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             } else if (rasterizer.PendingWriteOverlaps(ib_addr, ib_bytes) ||
                        rasterizer.buffer_cache.IsRegionGpuModified(ib_addr, ib_bytes)) {
                 pending_face.unmemoizable = true;
+                pending_face.unmemo_reason = "ib_gpu_modified";
             } else {
                 dh = MixU64(dh, ib_addr);
                 dh = MixU64(dh, QueryPage64kWriteDigest(ib_addr, ib_bytes));
             }
         }
+    }
+
+    // Fast-bypass guaranteed misses BEFORE copying StageBChunks or buffering remaining draws:
+    // 1) Draw #0 already changed (moving torch, rotating camera, or dynamic Draw #0): it is
+    //    mathematically impossible for this face to hit this frame, so emit deferred clears,
+    //    arm `passthrough_target` for draws #1..#N, and save `last_draw0_digest` so the very
+    //    first frame after movement stops memoizes cleanly.
+    // 2) A mid-face draw turned `unmemoizable` (e.g. dynamic cloth/skeleton VB): immediately
+    //    flush draws #0..#K-1 via `FinishPendingFace(force_miss=true)` and pass #K..#N straight
+    //    through instead of buffering/copying the rest of the face.
+    if (pending_face.num_draws == 0u) {
+        auto& f = faces[face_idx];
+        const bool draw0_changed = (f.last_draw0_digest != 0u && dh != f.last_draw0_digest);
+        if (pending_face.unmemoizable || draw0_changed) {
+            f.last_draw0_digest = pending_face.unmemoizable ? 0u : dh;
+            pending_face.active = false;
+            pending_face.num_draws = 0u;
+            pending_face.bound_ranges.clear();
+            if (f.has_deferred_clear) {
+                const auto clr = f.deferred_clear_args;
+                f.has_deferred_clear = false;
+                if (num_deferred_clears > 0u) {
+                    --num_deferred_clears;
+                }
+                EmitClearColorNow(rasterizer, clr);
+            }
+            if (pending_face.has_depth_clear) {
+                pending_face.has_depth_clear = false;
+                EmitClearDepthNow(rasterizer, pending_face.depth_clear_args);
+            }
+            passthrough_target = target;
+            f.valid = false;
+            f.was_blurred = false;
+            f.saw_blur_after_face = false;
+            f.skip_blur_chain = false;
+            f.last_render_frame = cur_frame;
+            ++stat_faces_evaluated;
+            ++stat_nonempty_faces;
+            ++stat_face_misses;
+            if (pending_face.unmemoizable) {
+                ++stat_unmemoizable;
+                if (unmemo_samples_logged < unmemo_logged_keys.size() &&
+                    BbSettings::EffectiveDynamicShadowsMode() >= 2) {
+                    const u64 k = MixU64(vs->pgm_hash, ps->pgm_hash);
+                    bool seen = false;
+                    for (u32 ui = 0; ui < unmemo_samples_logged; ++ui) {
+                        if (unmemo_logged_keys[ui] == k) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        unmemo_logged_keys[unmemo_samples_logged++] = k;
+                        std::printf("[VsmShadowMemo] Unmemoizable draw#0 on %ux%u face: "
+                                    "vs=%#llx ps=%#llx reason=%s\n",
+                                    target.dim, target.dim,
+                                    static_cast<unsigned long long>(vs->pgm_hash),
+                                    static_cast<unsigned long long>(ps->pgm_hash),
+                                    pending_face.unmemo_reason ? pending_face.unmemo_reason
+                                                               : "unknown");
+                    }
+                }
+            } else {
+                ++stat_miss_draw0;
+            }
+            MaybeLogTelemetry();
+            return false;
+        }
+        f.last_draw0_digest = dh;
+    } else if (pending_face.unmemoizable) {
+        if (unmemo_samples_logged < unmemo_logged_keys.size() &&
+            BbSettings::EffectiveDynamicShadowsMode() >= 2) {
+            const u64 k = MixU64(vs->pgm_hash, ps->pgm_hash);
+            bool seen = false;
+            for (u32 ui = 0; ui < unmemo_samples_logged; ++ui) {
+                if (unmemo_logged_keys[ui] == k) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                unmemo_logged_keys[unmemo_samples_logged++] = k;
+                std::printf("[VsmShadowMemo] Unmemoizable mid-face draw#%u on %ux%u face: "
+                            "vs=%#llx ps=%#llx reason=%s\n",
+                            pending_face.num_draws, target.dim, target.dim,
+                            static_cast<unsigned long long>(vs->pgm_hash),
+                            static_cast<unsigned long long>(ps->pgm_hash),
+                            pending_face.unmemo_reason ? pending_face.unmemo_reason : "unknown");
+            }
+        }
+        FinishPendingFace(rasterizer, /*force_miss=*/true);
+        return false;
     }
 
     CaptureStageBChunks(regs, bd.regs_chunks);
@@ -1445,8 +1668,21 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
                          !aged_out && f.geom_digest == final_digest;
 
     ++stat_faces_evaluated;
+    if (pending_face.num_draws > 0u) {
+        ++stat_nonempty_faces;
+    }
     if (pending_face.unmemoizable) {
         ++stat_unmemoizable;
+    } else if (!can_hit) {
+        if (!f.valid) {
+            ++stat_miss_first;
+        } else if (!blur_consistent) {
+            ++stat_miss_blur;
+        } else if (aged_out) {
+            ++stat_miss_aged;
+        } else if (!force_miss) {
+            ++stat_miss_digest;
+        }
     }
 
     if (can_hit) {
@@ -1465,6 +1701,9 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         f.skip_blur_chain = f.was_blurred;
         f.saw_blur_after_face = false;
         stat_geom_draws_saved += pending_face.num_draws;
+        if (pending_face.num_draws > 0u) {
+            ++stat_nonempty_hits;
+        }
         ++stat_face_hits;
         if (!first_active_logged && stat_geom_draws_saved >= 8u) {
             first_active_logged = true;
@@ -1606,6 +1845,30 @@ void VsmShadowMemo::MaybeLogTelemetry() noexcept {
                     static_cast<unsigned long long>(stat_blur_draws_saved),
                     static_cast<unsigned long long>(stat_copies_saved),
                     static_cast<unsigned long long>(stat_clears_saved));
+        std::fflush(stdout);
+    }
+    static constexpr u64 kGameplayCheckpoints[5] = {600u, 2400u, 6000u, 15000u, 30000u};
+    if (gameplay_summary_stage < 5u &&
+        stat_nonempty_faces >= kGameplayCheckpoints[gameplay_summary_stage]) {
+        ++gameplay_summary_stage;
+        const double hit_pct =
+            stat_nonempty_faces ? (100.0 * double(stat_nonempty_hits) / double(stat_nonempty_faces))
+                                : 0.0;
+        std::printf("[VsmShadowMemo] GameplaySummary(nonempty=%llu, hits=%llu [%.1f%%], "
+                    "misses=%llu [draw0=%llu unmemo=%llu digest=%llu blur=%llu maxdrw=%llu "
+                    "first=%llu aged=%llu]) geom_saved=%llu blur_saved=%llu\n",
+                    static_cast<unsigned long long>(stat_nonempty_faces),
+                    static_cast<unsigned long long>(stat_nonempty_hits), hit_pct,
+                    static_cast<unsigned long long>(stat_face_misses),
+                    static_cast<unsigned long long>(stat_miss_draw0),
+                    static_cast<unsigned long long>(stat_unmemoizable),
+                    static_cast<unsigned long long>(stat_miss_digest),
+                    static_cast<unsigned long long>(stat_miss_blur),
+                    static_cast<unsigned long long>(stat_miss_maxdraws),
+                    static_cast<unsigned long long>(stat_miss_first),
+                    static_cast<unsigned long long>(stat_miss_aged),
+                    static_cast<unsigned long long>(stat_geom_draws_saved),
+                    static_cast<unsigned long long>(stat_blur_draws_saved));
         std::fflush(stdout);
     }
 

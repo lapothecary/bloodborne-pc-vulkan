@@ -1097,10 +1097,13 @@ void Rasterizer::DirectCopyTextureRegion(const DirectCopyTextureRegionArgs& args
     // Pack #4: Defer a standalone R16G16Sfloat VSM cubemap face copy (`F[slice] -> S`) so the
     // immediately following `ps_0f61fd27` VSM blur draw can cancel the copy and run our native
     // Compute blur directly on `F[slice]` (in-place LDS for 32/64, batched scratch for 128/256).
-    if (vsm_blur_batcher && VsmBlurBatcher::Enabled() && pending_tex_copies.empty() &&
-        !FrameCapture::Active() && args.copy_d == 1u && args.src_x == 0u && args.src_y == 0u &&
-        args.dst_x == 0u && args.dst_y == 0u && args.copy_w == args.copy_h &&
-        VsmBlurBatcher::IsSupportedDim(args.copy_w) && !NextPipePacketIsTextureRegionCopy()) {
+    const bool depth_pcss_mode = BbSettings::EffectiveDynamicShadowsMode() >= 2;
+    const bool dim_ok = VsmBlurBatcher::IsSupportedDim(args.copy_w) ||
+                        (depth_pcss_mode && args.copy_w == 512u);
+    if (vsm_blur_batcher && (VsmBlurBatcher::Enabled() || depth_pcss_mode) &&
+        pending_tex_copies.empty() && !FrameCapture::Active() && args.copy_d == 1u &&
+        args.src_x == 0u && args.src_y == 0u && args.dst_x == 0u && args.dst_y == 0u &&
+        args.copy_w == args.copy_h && dim_ok && !NextPipePacketIsTextureRegionCopy()) {
         const auto try_resolve_vsm = [&](const u64 raw_words[4], bool is_written,
                                          VideoCore::ImageId& out_id,
                                          VideoCore::SubresourceRange& out_range,
@@ -1184,20 +1187,27 @@ void Rasterizer::DirectCopyTextureRegion(const DirectCopyTextureRegionArgs& args
                 src_h == args.copy_h && dst_w == args.copy_w && dst_h == args.copy_h &&
                 !vsm_blur_batcher->ConflictsWithCopyBack(src_id, src_mip, src_layer) &&
                 !vsm_blur_batcher->ConflictsWithCopyBack(dst_id, dst_mip, dst_layer)) {
-                vsm_blur_batcher->SetDeferredCopy({
-                    .valid = true,
-                    .args = args,
-                    .src_id = src_id,
-                    .src_mip = src_mip,
-                    .src_layer = src_layer,
-                    .src_tsharp_addr = src_tsharp_addr,
-                    .dst_id = dst_id,
-                    .dst_mip = dst_mip,
-                    .dst_layer = dst_layer,
-                    .dst_tsharp_addr = dst_tsharp_addr,
-                    .dim = args.copy_w,
-                });
-                return;
+                const bool is_cubemap = src_img.info.resources.layers >= 6u;
+                const bool can_defer =
+                    (is_cubemap && depth_pcss_mode) ||
+                    (VsmBlurBatcher::Enabled() && VsmBlurBatcher::IsSupportedDim(args.copy_w));
+                if (can_defer) {
+                    vsm_blur_batcher->SetDeferredCopy({
+                        .valid = true,
+                        .args = args,
+                        .src_id = src_id,
+                        .src_mip = src_mip,
+                        .src_layer = src_layer,
+                        .src_tsharp_addr = src_tsharp_addr,
+                        .dst_id = dst_id,
+                        .dst_mip = dst_mip,
+                        .dst_layer = dst_layer,
+                        .dst_tsharp_addr = dst_tsharp_addr,
+                        .dim = args.copy_w,
+                        .is_cubemap = is_cubemap,
+                    });
+                    return;
+                }
             }
         }
     }
