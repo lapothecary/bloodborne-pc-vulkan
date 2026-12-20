@@ -168,7 +168,9 @@ void main() {
     float exp_g = exp2(13.0 * t_mat.x);
     float trans_denom = fma(2.0, trans, 1.0);
 
-    float atten_d = max(0.0, (1.0 / max(d2, 1e-30)) - inv_r2);
+    float r0_2 = min(0.0625, 0.25 / max(inv_r2, 1e-6));
+    float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-30);
+    float atten_d = max(0.0, (1.0 / d2_eff) - inv_r2);
     float atten_s = 1.0 - clamp(inv_r2 * d2, 0.0, 1.0);
     float NdotL_c = clamp(NdotL, 0.0, 1.0);
 

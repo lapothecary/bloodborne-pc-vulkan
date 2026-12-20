@@ -41,6 +41,7 @@
 extern "C" void runtime_memory_note_write(uintptr_t address, uint64_t size);
 extern "C" bool BbLookupMappedEnd(uint64_t address, uintptr_t& out_end);
 extern "C" void runtime_re_watch(uint64_t address);
+extern "C" int runtime_pad_prompt_device(void);
 
 namespace BbGuestHooks {
 namespace {
@@ -1858,9 +1859,15 @@ void PS4_SYSV_ABI CameraFollowEntryHook(u8* camera, u8* chr, float dt) {
         CameraEntry(camera);
     }
     g_ladder_smoother.NotePlayerChr(chr);
-    const bool mouse_look = BbSettings::Get().mouse_look.load(std::memory_order_relaxed);
+    const bool mouse_look_setting = BbSettings::Get().mouse_look.load(std::memory_order_relaxed);
+    // Keep passive movement camera rotation (eye_shift_follow_ratio = 0.30f, matching PS4)
+    // whenever the player is actively using a PlayStation (0) or Xbox/other (1) gamepad, even if
+    // mouse_look remains enabled by default. Suppress it (1.0f) only while Mouse+KB (2) is active
+    // so camera auto-tracking never fights manual mouse aim (refs #48).
+    const int active_dev = runtime_pad_prompt_device();
+    const bool mouse_look_active = mouse_look_setting && (active_dev == 2 || active_dev < 0);
     const int mode = BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed);
-    g_cam_follow_state.PreUpdate(camera, dt, mouse_look, mode);
+    g_cam_follow_state.PreUpdate(camera, dt, mouse_look_active, mode);
 }
 
 std::atomic<bool> g_in_moonside_lake{false};
@@ -2015,7 +2022,7 @@ void PS4_SYSV_ABI CameraFovTargetHook(u8* raw_cam, float* xmm_area) {
         return;
     }
     const int fov_deg = BbSettings::Get().camera_fov.load(std::memory_order_relaxed);
-    if (fov_deg == BbSettings::Values::CameraFovDefault) {
+    if (fov_deg == BbCameraFollow::kDefaultFovDeg) {
         return;
     }
     const float target_fov_rad = BbCameraFollow::ComputeTargetFovRad(xmm_area[4], fov_deg);

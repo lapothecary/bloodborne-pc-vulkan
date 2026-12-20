@@ -469,6 +469,8 @@ struct Values {
     std::atomic<bool> pcss_shadows{true};
     /// Horizon-Based Screen-Space Global Illumination (HBIL indirect bounce lighting in GXLightComposite).
     std::atomic<bool> ssgi_enabled{false};
+    /// SSGI v3.5 indirect bounce intensity multiplier (0.00..2.00, 1.00 = 100% default when enabled).
+    std::atomic<float> ssgi_intensity{1.00f};
     /// Native Vulkan 1.3 Post-Process pipeline (default base renderer; legacy Yebis2 kept as hidden A/B debug).
     std::atomic<bool> native_postfx{true};
     /// Runtime availability of the NativePostFX dispatch hook (0x21d5f80 in 04_SceneRenderer);
@@ -490,6 +492,13 @@ struct Values {
     /// NativePostFX DoF distance mode (Insert menu, persisted as `native_dof_mode`):
     /// 0 = Default (PS4 2048-LUT), 1 = True Distance (linear GPARAM meters without 50m clamp).
     std::atomic<int> native_dof_mode{0};
+    /// NativePostFX Chromatic Aberration controls:
+    /// - native_ca_intensity: multiplier on CA dispersion (0.00..2.00, 1.00 = 100% default when enabled).
+    /// - native_ca_falloff: Optical mode clean-center dead-zone & radial curve steepness (0.00..1.00, default 0.55).
+    /// - native_ca_mode: 0 = Default (classic linear Yebis2), 1 = Optical (modern spectral radial lens CA).
+    std::atomic<float> native_ca_intensity{1.00f};
+    std::atomic<float> native_ca_falloff{0.55f};
+    std::atomic<int> native_ca_mode{0};
     std::atomic<bool> native_mb_debug_vis{false};
     /// Camera Motion Blur (world/background blur on camera turn, FPS-normalized):
     /// 0 = Off, 1 = Low, 2 = Default (PS4 30-FPS parity), 3 = High.
@@ -522,9 +531,9 @@ struct Values {
     };
     /// Bitmask of native keys explicitly loaded from bbport.ini (fields absent on first upgrade adopt userdata0010).
     std::atomic<std::uint32_t> native_chosen_mask{0};
-    std::atomic<int> bgm_volume{7};           ///< 0..10 (CSOptionsData::music_volume, default 7)
-    std::atomic<int> se_volume{7};            ///< 0..10 (CSOptionsData::se_volume, default 7)
-    std::atomic<int> voice_volume{7};         ///< 0..10 (CSOptionsData::voice_volume, default 7)
+    std::atomic<int> bgm_volume{5};           ///< 0..10 (CSOptionsData::music_volume, default 5)
+    std::atomic<int> se_volume{5};            ///< 0..10 (CSOptionsData::se_volume, default 5)
+    std::atomic<int> voice_volume{5};         ///< 0..10 (CSOptionsData::voice_volume, default 5)
     std::atomic<bool> display_hud{true};      ///< On/Off (CSOptionsData::hud_display +0x09, default 1)
     std::atomic<bool> subtitles{true};        ///< On/Off (CSOptionsData::subtitles +0x08, default 1)
     std::atomic<int> game_brightness{5};      ///< 0..10 (CSOptionsData::brightness, default 5)
@@ -586,6 +595,22 @@ int EffectiveUpscaler();
 /// Returns false under legacy PM4 bisection (`BB_DIRECT_VULKAN=0` or skipped 04_SceneRenderer).
 bool NativePostFxActive() noexcept;
 void SetNativePostFxPipelineAvailable(bool available) noexcept;
+/// Ambient Occlusion mode: 0 = Off, 1 = Default (classic PS4 SSAO), 2 = Enhanced (Vulkan 1.3 XeGTAO + Specular AO).
+inline int EffectiveAoMode() noexcept {
+    const auto& s = Get();
+    if (!s.effects[3].load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    return s.ssao_quality.load(std::memory_order_relaxed) ? 2 : 1;
+}
+inline void SetAoMode(int mode) noexcept {
+    auto& s = Get();
+    const int clamped = (mode <= 0) ? 0 : (mode >= 2 ? 2 : 1);
+    s.effects[3].store(clamped > 0, std::memory_order_relaxed);
+    if (clamped > 0) {
+        s.ssao_quality.store(clamped >= 2, std::memory_order_relaxed);
+    }
+}
 /// Native Vulkan 1.3 Compute Hi-Z SSR mode: 0 = Off, 1 = Standard (half-res), 2 = Ultra (full-res).
 inline int EffectiveSsrMode() noexcept {
     const auto& s = Get();
@@ -629,6 +654,85 @@ inline void SetBloomPercent(int pct) noexcept {
     s.effects[7].store(clamped > 0, std::memory_order_relaxed);
     s.native_bloom_intensity.store(static_cast<float>(clamped) * 0.01f, std::memory_order_relaxed);
     s.native_postfx_tuning_chosen.store(true, std::memory_order_relaxed);
+}
+inline constexpr int CaPercentMin = 0;
+inline constexpr int CaPercentMax = 200;
+inline constexpr int CaPercentDefault = 100;
+inline constexpr int CaPercentStep = 10;
+/// Effective Chromatic Aberration intensity percentage: 0 = Off, 100 = default when enabled, up to 200.
+inline int EffectiveCaPercent() noexcept {
+    const auto& s = Get();
+    if (!s.effects[0].load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    const float f = s.native_ca_intensity.load(std::memory_order_relaxed);
+    if (!(f > 1e-4f)) {
+        return 0;
+    }
+    const int pct = static_cast<int>(f * 100.0f + 0.5f);
+    return (pct < CaPercentMin) ? CaPercentMin
+                                : (pct > CaPercentMax ? CaPercentMax : pct);
+}
+/// Sets Chromatic Aberration intensity percentage (0..200), keeping `effects[0]` and
+/// `native_ca_intensity` synchronized for both NativePostFX and fallback Yebis2.
+/// Preserves the last non-zero `native_ca_intensity` when toggling to 0% so re-enabling
+/// `effect_chromatic_aberration = 1` from the launcher restores the user's preferred strength.
+inline void SetCaPercent(int pct) noexcept {
+    auto& s = Get();
+    const int clamped = (pct <= CaPercentMin) ? CaPercentMin
+                                              : (pct >= CaPercentMax ? CaPercentMax : pct);
+    s.effects[0].store(clamped > 0, std::memory_order_relaxed);
+    if (clamped > 0) {
+        s.native_ca_intensity.store(static_cast<float>(clamped) * 0.01f, std::memory_order_relaxed);
+    } else if (!(s.native_ca_intensity.load(std::memory_order_relaxed) > 0.05f)) {
+        s.native_ca_intensity.store(1.00f, std::memory_order_relaxed);
+    }
+    s.native_postfx_tuning_chosen.store(true, std::memory_order_relaxed);
+}
+inline constexpr int CaFalloffPercentMin = 0;
+inline constexpr int CaFalloffPercentMax = 100;
+inline constexpr int CaFalloffPercentDefault = 55;
+inline constexpr int CaFalloffPercentStep = 5;
+inline int EffectiveCaFalloffPercent() noexcept {
+    const float f = Get().native_ca_falloff.load(std::memory_order_relaxed);
+    const int pct = static_cast<int>(f * 100.0f + 0.5f);
+    return (pct < CaFalloffPercentMin) ? CaFalloffPercentMin
+                                       : (pct > CaFalloffPercentMax ? CaFalloffPercentMax : pct);
+}
+inline void SetCaFalloffPercent(int pct) noexcept {
+    auto& s = Get();
+    const int clamped = (pct <= CaFalloffPercentMin) ? CaFalloffPercentMin
+                                                     : (pct >= CaFalloffPercentMax ? CaFalloffPercentMax : pct);
+    s.native_ca_falloff.store(static_cast<float>(clamped) * 0.01f, std::memory_order_relaxed);
+    s.native_postfx_tuning_chosen.store(true, std::memory_order_relaxed);
+}
+/// SSGI v3.5 intensity slider helpers (0% = Off, 10%..200%, default 100% when enabled, step 10%).
+inline constexpr int SsgiPercentMin = 0;
+inline constexpr int SsgiPercentMax = 200;
+inline constexpr int SsgiPercentDefault = 100;
+inline constexpr int SsgiPercentStep = 10;
+inline int EffectiveSsgiPercent() noexcept {
+    const auto& s = Get();
+    if (!s.ssgi_enabled.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    const float f = s.ssgi_intensity.load(std::memory_order_relaxed);
+    const int pct = static_cast<int>(f * 100.0f + 0.5f);
+    return (pct < SsgiPercentMin) ? SsgiPercentMin
+                                  : (pct > SsgiPercentMax ? SsgiPercentMax : pct);
+}
+/// Preserves the last non-zero `ssgi_intensity` when toggling to 0% so re-enabling
+/// `ssgi_enabled = 1` from the launcher restores the user's preferred bounce strength.
+inline void SetSsgiPercent(int pct) noexcept {
+    auto& s = Get();
+    const int clamped = (pct <= SsgiPercentMin) ? SsgiPercentMin
+                                                : (pct >= SsgiPercentMax ? SsgiPercentMax : pct);
+    s.ssgi_enabled.store(clamped > 0, std::memory_order_relaxed);
+    if (clamped > 0) {
+        s.ssgi_intensity.store(static_cast<float>(clamped) * 0.01f, std::memory_order_relaxed);
+    } else if (!(s.ssgi_intensity.load(std::memory_order_relaxed) > 0.05f)) {
+        s.ssgi_intensity.store(1.00f, std::memory_order_relaxed);
+    }
 }
 /// Whether Bloodborne's guest AA (Yebis2 AA / Pass 0x34/9 sub_e58c50) should execute.
 /// Disabled whenever a temporal upscaler (DLSS/DLAA/FSR/TAA) is active or when NativePostFX

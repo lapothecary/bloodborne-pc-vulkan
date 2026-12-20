@@ -3328,6 +3328,98 @@ void DrawSettingsTabBody(bool& keep_open) {
                 "Пообъектное размытие персонажей, оружия и плащей. Выключение также отключает CPU-проход Pass 0x2e."));
             continue;
         }
+        if (e == 0) {
+            int ca_pct = BbSettings::EffectiveCaPercent();
+            const char* ca_fmt = (ca_pct == 0)
+                                     ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
+                                     : "%d%%";
+            if (ImGui::SliderInt(
+                    BbSettings::MenuText("Chromatic aberration", "Хроматическая аберрация"),
+                    &ca_pct, BbSettings::CaPercentMin, BbSettings::CaPercentMax, ca_fmt)) {
+                const int snapped = std::clamp(
+                    ((ca_pct + BbSettings::CaPercentStep / 2) / BbSettings::CaPercentStep) *
+                        BbSettings::CaPercentStep,
+                    BbSettings::CaPercentMin, BbSettings::CaPercentMax);
+                BbSettings::SetCaPercent(snapped);
+                BbGuestHooks::ApplyGameEffects();
+                MarkDirty();
+            }
+            Hint(BbSettings::MenuText(
+                "Color fringing intensity (0% = Off, 100% = Default, up to 200%, step 10%). "
+                "When enabled, choose Default or Optical style below.",
+                "Интенсивность хроматической аберрации (0% — выкл, 100% — стандарт, до 200%, шаг 10%). "
+                "При включении ниже появляется выбор стиля: Стандарт или Оптическая."));
+            if (BbSettings::EffectiveCaPercent() > 0) {
+                ImGui::Indent(16.0f);
+                int ca_mode = std::clamp(s.native_ca_mode.load(std::memory_order_relaxed), 0, 1);
+                const char* ca_modes[] = {
+                    BbSettings::MenuText("Default", "Стандарт"),
+                    BbSettings::MenuText("Optical", "Оптическая"),
+                };
+                if (ImGui::Combo(
+                        BbSettings::MenuText("Chromatic aberration type",
+                                             "Тип хром. аберрации"),
+                        &ca_mode, ca_modes, 2)) {
+                    s.native_ca_mode.store(std::clamp(ca_mode, 0, 1), std::memory_order_relaxed);
+                    s.native_postfx_tuning_chosen = true;
+                    MarkDirty();
+                }
+                Hint(BbSettings::MenuText(
+                    "Default uses the classic linear dispersion. Optical keeps the central ~65% razor-sharp "
+                    "(1-tap fast-path), uses a smooth 5/7-tap radial prism at edges, and stays uniform on 21:9/32:9.",
+                    "Стандарт — классический линейный сдвиг. Оптическая держит центральные ~65% идеально чёткими "
+                    "(1-tap), даёт плавный 5/7-tap радиальный спектр по краям и не растягивается на 21:9/32:9."));
+                if (ca_mode != 0) {
+                    int ca_fall_pct = BbSettings::EffectiveCaFalloffPercent();
+                    if (ImGui::SliderInt(
+                            BbSettings::MenuText("CA edge falloff (center clarity)",
+                                                 "Чистота центра CA (спад к краям)"),
+                            &ca_fall_pct, BbSettings::CaFalloffPercentMin,
+                            BbSettings::CaFalloffPercentMax, "%d%%")) {
+                        const int snapped_f = std::clamp(
+                            ((ca_fall_pct + BbSettings::CaFalloffPercentStep / 2) /
+                             BbSettings::CaFalloffPercentStep) *
+                                BbSettings::CaFalloffPercentStep,
+                            BbSettings::CaFalloffPercentMin, BbSettings::CaFalloffPercentMax);
+                        BbSettings::SetCaFalloffPercent(snapped_f);
+                        MarkDirty();
+                    }
+                    Hint(BbSettings::MenuText(
+                        "Default 55%. Higher values widen the razor-sharp center and confine prism dispersion to "
+                        "outer edges and corners.",
+                        "Стандарт 55%. Чем выше, тем шире идеально чёткий центр и тем сильнее призма прижата к краям."));
+                }
+                ImGui::Unindent(16.0f);
+            }
+            continue;
+        }
+        if (e == 3) {
+            const char* ao_labels[3] = {
+                BbSettings::MenuText("Off", "Выкл"),
+                BbSettings::MenuText("Default", "Стандарт"),
+                BbSettings::MenuText("Enhanced (XeGTAO)", "Улучшенный (XeGTAO)"),
+            };
+            const int cur = BbSettings::EffectiveAoMode();
+            if (ImGui::BeginCombo(
+                    BbSettings::MenuText("Ambient occlusion", "Затенение (AO)"),
+                    ao_labels[cur])) {
+                for (int k = 0; k < 3; ++k) {
+                    if (ImGui::Selectable(ao_labels[k], cur == k)) {
+                        BbSettings::SetAoMode(k);
+                        BbGuestHooks::ApplyGameEffects();
+                        BbSettings::Save();
+                        BbSysInfo::LogSettingsIfChanged();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            Hint(BbSettings::MenuText(
+                "Off: disables AO (0.00 ms). Default: classic PS4 SSAO. Enhanced: Vulkan 1.3 "
+                "3-slice horizon-based XeGTAO + Lagarde Specular AO (deep crevices, zero halos).",
+                "Выкл: отключает AO (0.00 ms). Стандарт: классический PS4 SSAO. Улучшенный: "
+                "Vulkan 1.3 3-срезовый горизонтный XeGTAO + Specular AO (глубокие щели без ореолов)."));
+            continue;
+        }
         if (e == 6) {
             const char* ssr_labels[3] = {
                 BbSettings::MenuText("Off", "Выкл"),
@@ -3387,14 +3479,6 @@ void DrawSettingsTabBody(bool& keep_open) {
     }
     ImGui::SeparatorText(BbSettings::MenuText("Vulkan 1.3 Remaster Enhancements",
                                               "Улучшения графики ремастера (Vulkan 1.3)"));
-    Checkbox(BbSettings::MenuText("Enhanced Multi-Scale GTAO / Low-Noise SSAO",
-                                  "Улучшенный двухмасштабный GTAO / SSAO без шума"),
-             s.ssao_quality);
-    Hint(BbSettings::MenuText(
-        "Replaces PS4 64x64 noise tiling with Interleaved Gradient Noise and adds 4 fine "
-        "micro-crevice horizon pairs (0.32x radius) for deep folds on hunter coats and cobblestones.",
-        "Убирает сетку шума 64x64 от PS4 через Interleaved Gradient Noise и добавляет 4 пары "
-        "микро-горизонтов (0.32x радиус) для складок плащей и швов брусчатки."));
     Checkbox(BbSettings::MenuText("Contact Micro-Shadows & 12-Tap Soft Vogel PCF",
                                   "Контактные микро-тени и мягкий 12-Tap Vogel PCF"),
              s.contact_shadows);
@@ -3500,14 +3584,27 @@ void DrawSettingsTabBody(bool& keep_open) {
         "softening for torches, lanterns, and bonfires: sharp at contact, smoothly soft at distance.",
         "Физическая полутень по дистанции до препятствия для 4K теней солнца/луны и мягкое "
         "размытие теней от факелов, фонарей и костров: чёткие у основания, плавно мягкие вдали."));
-    Checkbox(BbSettings::MenuText("Screen-Space Global Illumination (SSGI)",
-                                  "Отражённый свет (SSGI)"),
-             s.ssgi_enabled);
-    Hint(BbSettings::MenuText(
-        "Horizon-based indirect bounce lighting (HBIL) in the linear deferred composite pass: "
-        "warm fire, lanterns, and crimson sky softly bounce onto cobblestones, arches, and cloaks.",
-        "Горизонтно-окклюзионный отражённый свет (SSGI) в линейном пайплайне освещения: "
-        "тёплый свет костров, факелов, фонарей и неба мягко отражается на камнях, стенах и плаще."));
+    {
+        int ssgi_pct = BbSettings::EffectiveSsgiPercent();
+        const char* ssgi_fmt = (ssgi_pct == 0)
+                                   ? BbSettings::MenuText("%d%% (Off)", "%d%% (Выкл)")
+                                   : "%d%%";
+        if (ImGui::SliderInt(
+                BbSettings::MenuText("Screen-Space GI (SSGI)", "Отражённый свет (SSGI)"),
+                &ssgi_pct, BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax, ssgi_fmt)) {
+            const int snapped = std::clamp(
+                ((ssgi_pct + BbSettings::SsgiPercentStep / 2) / BbSettings::SsgiPercentStep) *
+                    BbSettings::SsgiPercentStep,
+                BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
+            BbSettings::SetSsgiPercent(snapped);
+            MarkDirty();
+        }
+        Hint(BbSettings::MenuText(
+            "Horizon-based indirect bounce lighting (SSGI v3.5, 0% = Off, default 100%, up to 200%, step 10%): "
+            "warm fire, lanterns, and moonlit sky softly bounce onto cobblestones, arches, and cloaks.",
+            "Горизонтно-окклюзионный отражённый свет (SSGI v3.5, 0% — выкл, станд. 100%, до 200%, шаг 10%): "
+            "тёплый свет костров, фонарей и неба мягко отражается на камнях, стенах и плаще."));
+    }
     Checkbox(BbSettings::MenuText("Fire Heat Haze", "Тепловое марево над огнём"),
              s.fire_heat_haze);
     Hint(BbSettings::MenuText(

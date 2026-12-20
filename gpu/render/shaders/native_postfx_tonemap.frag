@@ -32,7 +32,7 @@ layout(set = 0, binding = 4, std140) uniform PostFxParams {
     vec4 bloom_params;    // x=bloom_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
     uvec4 flags_misc;     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     vec4 hdr_params;      // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
-    vec4 bloom_extra;     // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, zw=reserved
+    vec4 bloom_extra;     // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, z=ca_intensity, w=ca_falloff
 } u;
 
 layout(set = 0, binding = 5) uniform texture2D bloom_tex;
@@ -45,6 +45,8 @@ layout(set = 0, binding = 6) uniform texture2D depth_tex;
 //  bit 3: kTrueBlackEnabled
 //  bit 4: kBgraExport
 //  bit 5: kBloomEnabled
+//  bit 8: kHasDepth
+//  bit 9: kCaClassicMode
 
 float IgnNoise(vec2 px, uint frame_idx) {
     const vec2 p = px + vec2(float(frame_idx & 63u) * 5.588238, float(frame_idx & 63u) * 7.131917);
@@ -80,61 +82,138 @@ vec3 SampleBloomBicubic(vec2 uv_in) {
     return (c00 * s0.x + c10 * s1.x) * s0.y + (c01 * s0.x + c11 * s1.x) * s1.y;
 }
 
-mediump vec3 SampleSceneWithCA(vec2 base_uv, bool ca_on, vec2 lat_disp, vec2 uni_disp, uint wave_samples) {
-    if (!ca_on || (dot(lat_disp, lat_disp) + dot(uni_disp, uni_disp) < 1e-10)) {
-        return max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).rgb, vec3(0.0));
+vec2 ComputeCaHalfShift(vec2 base_uv, bool ca_on, bool ca_classic,
+                        vec2 lat_disp, vec2 uni_disp,
+                        float ca_intensity, float ca_falloff) {
+    if (!ca_on || ca_intensity <= 1e-4 || (dot(lat_disp, lat_disp) + dot(uni_disp, uni_disp) < 1e-10)) {
+        return vec2(0.0);
     }
-    // Exact PS4 Yebis2 Chromatic Aberration (boot.bin 0xc2ac90..0xc2b390):
-    // Pure linear radial lateral scale (centered * lat_disp) + direct UV uniform dispersion,
-    // centered on green (t = 0) with exact 3/5/7-tap Yebis2 spectral weight tables (sum == 1.0).
-    const vec2 centered = base_uv - vec2(0.5);
-    const vec2 total_disp = centered * lat_disp + uni_disp;
+    vec2 total_disp;
+    if (ca_classic) {
+        // Classic PS4 Yebis2 formula (boot.bin 0xc2ac90..0xc2b390) scaled by user intensity.
+        total_disp = ((base_uv - vec2(0.5)) * lat_disp + uni_disp) * ca_intensity;
+    } else {
+        // Modern Optical Spectral Lens CA:
+        // - Paraxial dead-zone in screen center (1-tap fast-path across ~60-65% of screen at default 0.55)
+        // - Smooth radial lens power curve (t^power) from dead-zone edge to screen corners
+        // - Aspect-invariant & ultrawide-safe (21:9 / 32:9 keep identical physical prism width to 16:9)
+        // - Preserves scripted cutscene/frenzy uniform dispersion (uni_disp).
+        const vec2 ndc = (base_uv - vec2(0.5)) * 2.0;
+        const float r = length(ndc);
+        const float falloff = clamp(ca_falloff, 0.0, 1.0);
+        const float r_dead = mix(0.05, 0.58, falloff);
+        const float power = mix(1.20, 3.20, falloff);
+        const float lat_mag = max(abs(lat_disp.x), abs(lat_disp.y));
+        vec2 radial_disp = vec2(0.0);
+        if (r > r_dead && lat_mag > 1e-6) {
+            const float t = clamp((r - r_dead) / max(1.0 - r_dead, 0.05), 0.0, 1.25);
+            const float weight = pow(t, power);
+            const float aspect = max(u.scene_vig.w, 0.5);
+            const vec2 p_screen = vec2(ndc.x * aspect, ndc.y);
+            const vec2 dir_px = p_screen / max(length(p_screen), 1e-4);
+            // 16:9 physical edge baseline (0.85x of Yebis2 edge spread at 100%, invariant to aspect).
+            const float mag_h = (0.5 * lat_mag * 1.7777778 * 0.85) * weight * ca_intensity;
+            radial_disp = vec2(dir_px.x / aspect, dir_px.y) * mag_h;
+        }
+        total_disp = radial_disp + uni_disp * ca_intensity;
+    }
     const vec2 half_shift = total_disp * 0.5;
-    // Center-screen CA fast-path (< 0.20 px half-shift -> 1 tap, zero visible difference).
+    // Center-screen / sub-pixel CA fast-path (< 0.20 px half-shift -> 1 tap, zero visible difference).
     const vec2 shift_h = vec2(half_shift.x * u.scene_vig.w, half_shift.y);
     const float inv_h = u.bloom_params.w;
     if (dot(shift_h, shift_h) < (0.04 * inv_h * inv_h)) {
+        return vec2(0.0);
+    }
+    return half_shift;
+}
+
+mediump vec3 SampleSceneWithCA(vec2 base_uv, vec2 half_shift, bool ca_classic, uint wave_samples) {
+    if (dot(half_shift, half_shift) <= 0.0) {
         return max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).rgb, vec3(0.0));
     }
 
-    if (wave_samples <= 3u) {
+    if (ca_classic) {
+        // Exact PS4 Yebis2 3/5/7-tap spectral weight tables (boot.bin 0xc2ae44..0xc2af9f, sum == 1.0).
+        if (wave_samples <= 3u) {
+            const mediump float r = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).r;
+            const mediump float g = textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).g;
+            const mediump float b = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).b;
+            return max(vec3(r, g, b), vec3(0.0));
+        }
+
+        if (wave_samples < 7u) {
+            const vec2 q_shift = half_shift * 0.5;
+            const mediump vec3 s0 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+            const mediump vec3 s1 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+            const mediump vec3 s2 = max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv,                               0.0).rgb, vec3(0.0));
+            const mediump vec3 s3 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+            const mediump vec3 s4 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+            return vec3(
+                s0.r * 0.5833333 + s1.r * 0.4166667,
+                s1.g * 0.1666667 + s2.g * 0.6666667 + s3.g * 0.1666667,
+                s3.b * 0.3333333 + s4.b * 0.6666667
+            );
+        }
+
+        const vec2 q_shift = half_shift * 0.5;
+        const vec2 t3_shift = half_shift * 1.5;
+        const mediump vec3 s0 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + t3_shift,   0.0, 1.0), 0.0).rgb, vec3(0.0));
+        const mediump vec3 s1 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+        const mediump vec3 s2 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+        const mediump vec3 s3 = max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv,                               0.0).rgb, vec3(0.0));
+        const mediump vec3 s4 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+        const mediump vec3 s5 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+        const mediump vec3 s6 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - t3_shift,   0.0, 1.0), 0.0).rgb, vec3(0.0));
+        return vec3(
+            s0.r * 0.1625 + s1.r * 0.5625 + s2.r * 0.25 + s6.r * 0.025,
+            s2.g * 0.25   + s3.g * 0.50   + s4.g * 0.25,
+            s4.b * 0.25   + s5.b * 0.50   + s6.b * 0.25
+        );
+    }
+
+    // Modern Optical Lens adaptive continuous spectral prism (3 -> 5 -> 7 taps by exact pixel shift).
+    // Channel weight sums == (1.0, 1.0, 1.0) for exact energy & white-balance preservation.
+    const vec2 shift_h = vec2(half_shift.x * u.scene_vig.w, half_shift.y);
+    const float shift_h2 = dot(shift_h, shift_h);
+    const float inv_h2 = u.bloom_params.w * u.bloom_params.w;
+
+    if (shift_h2 < (1.3225 * inv_h2)) {
+        // Sub-pixel / ~1 px band: hardware bilinear makes 3-tap seamless, saving 2-4 texture fetches.
         const mediump float r = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).r;
         const mediump float g = textureLod(sampler2D(hdr_scene, linear_samp), base_uv, 0.0).g;
         const mediump float b = textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).b;
         return max(vec3(r, g, b), vec3(0.0));
     }
 
-    if (wave_samples < 7u) {
-        // Exact PS4 Yebis2 5-tap spectral weights (boot.bin 0xc2ae44..0xc2aeb5; Bloodborne default):
-        // R: [7/12, 5/12, 0, 0, 0], G: [0, 1/6, 2/3, 1/6, 0], B: [0, 0, 0, 1/3, 2/3] -> sum (1,1,1).
-        const vec2 q_shift = total_disp * 0.25;
+    if (shift_h2 < (20.25 * inv_h2)) {
+        // 5-tap continuous spectral prism (Red -> Orange -> Green -> Cyan -> Blue-Violet).
+        const vec2 q_shift = half_shift * 0.5;
         const mediump vec3 s0 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
         const mediump vec3 s1 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
         const mediump vec3 s2 = max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv,                               0.0).rgb, vec3(0.0));
         const mediump vec3 s3 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
         const mediump vec3 s4 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
         return vec3(
-            s0.r * 0.5833333 + s1.r * 0.4166667,
-            s1.g * 0.1666667 + s2.g * 0.6666667 + s3.g * 0.1666667,
-            s3.b * 0.3333333 + s4.b * 0.6666667
+            s0.r * 0.50 + s1.r * 0.42 + s2.r * 0.08,
+            s1.g * 0.25 + s2.g * 0.50 + s3.g * 0.25,
+            s2.b * 0.08 + s3.b * 0.42 + s4.b * 0.50
         );
     }
 
-    // Exact PS4 Yebis2 7-tap spectral weights (boot.bin 0xc2aeb6..0xc2af9f, step = 0.25):
-    // Includes exact 0.025 violet-end secondary red lobe; channel sums == (1.0, 1.0, 1.0).
-    const vec2 q_shift = total_disp * 0.25;
-    const vec2 t3_shift = total_disp * 0.75;
-    const mediump vec3 s0 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + t3_shift,   0.0, 1.0), 0.0).rgb, vec3(0.0));
-    const mediump vec3 s1 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
-    const mediump vec3 s2 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
+    // 7-tap continuous spectral prism for far corners / high intensity / cutscene frenzy (> 4.5 px).
+    const vec2 s1_off = half_shift * (2.0 / 3.0);
+    const vec2 s2_off = half_shift * (1.0 / 3.0);
+    const mediump vec3 s0 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s1 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + s1_off,     0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s2 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv + s2_off,     0.0, 1.0), 0.0).rgb, vec3(0.0));
     const mediump vec3 s3 = max(textureLod(sampler2D(hdr_scene, linear_samp), base_uv,                               0.0).rgb, vec3(0.0));
-    const mediump vec3 s4 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - q_shift,    0.0, 1.0), 0.0).rgb, vec3(0.0));
-    const mediump vec3 s5 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
-    const mediump vec3 s6 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - t3_shift,   0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s4 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - s2_off,     0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s5 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - s1_off,     0.0, 1.0), 0.0).rgb, vec3(0.0));
+    const mediump vec3 s6 = max(textureLod(sampler2D(hdr_scene, linear_samp), clamp(base_uv - half_shift, 0.0, 1.0), 0.0).rgb, vec3(0.0));
     return vec3(
-        s0.r * 0.1625 + s1.r * 0.5625 + s2.r * 0.25 + s6.r * 0.025,
-        s2.g * 0.25   + s3.g * 0.50   + s4.g * 0.25,
-        s4.b * 0.25   + s5.b * 0.50   + s6.b * 0.25
+        s0.r * 0.34 + s1.r * 0.36 + s2.r * 0.22 + s3.r * 0.08,
+        s1.g * 0.10 + s2.g * 0.25 + s3.g * 0.30 + s4.g * 0.25 + s5.g * 0.10,
+        s3.b * 0.08 + s4.b * 0.22 + s5.b * 0.36 + s6.b * 0.34
     );
 }
 
@@ -226,6 +305,7 @@ void main() {
     const bool bgra_export = (flags & 16u) != 0u;
     const bool bloom_on = (flags & 32u) != 0u;
     const bool has_depth = (flags & 256u) != 0u;
+    const bool ca_classic = (flags & 512u) != 0u;
 
     // 1. Sample linear HDR scene (with optional Stage 2.1 Convective Fire Heat Haze + CA).
     vec2 scene_uv = uv;
@@ -258,7 +338,10 @@ void main() {
             scene_uv = clamp(uv + disp, 0.0, 1.0);
         }
     }
-    mediump vec3 scene_rgb = SampleSceneWithCA(scene_uv, ca_on, u.ca_params.xy, u.ca_params.zw, u.flags_misc.z);
+    const vec2 ca_half_shift = ComputeCaHalfShift(
+        scene_uv, ca_on, ca_classic, u.ca_params.xy, u.ca_params.zw,
+        u.bloom_extra.z, u.bloom_extra.w);
+    mediump vec3 scene_rgb = SampleSceneWithCA(scene_uv, ca_half_shift, ca_classic, u.flags_misc.z);
     if (scene_uv != uv) {
         // Anti-bleed guard: prevent hot fire core pixels from smearing onto dark foreground silhouettes.
         const mediump vec3 orig_rgb = max(textureLod(sampler2D(hdr_scene, linear_samp), uv, 0.0).rgb, vec3(0.0));

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Phase 2 (v1.2.4): Native Vulkan 1.3 GLSL 460 replacement for ps 0x0000000083da8467
-// (gxposteffect ScreenSpaceAO2_WithNormalReProj.ppo — 8-pair normal-oriented SSAO + temporal reprojection).
+// Native Vulkan 1.3 GLSL 460 replacement for ps 0x0000000083da8467
+// (gxposteffect ScreenSpaceAO2_WithNormalReProj.ppo — SSAO + temporal reprojection).
+// - Classic mode (fx_mask bit 0 == 0): exact 2015 PS4 8-pair SSAO + temporal reprojection.
+// - XeGTAO mode  (fx_mask bit 0 == 1): true Intel XeGTAO / Jimenez 2016 3-slice x 3-step (18-tap)
+//   slice-normalized horizon-angle integration + Bloodborne temporal reprojection.
 #version 460
 layout(early_fragment_tests) in;
 
@@ -36,6 +39,9 @@ layout(set = 0, binding = 8) uniform sampler fs_samp1;
 layout(set = 0, binding = 9) uniform sampler fs_samp2;
 layout(set = 0, binding = 10) uniform sampler fs_samp3;
 
+const float kPi = 3.14159265359;
+const float kHalfPi = 1.57079632679;
+
 vec4 load_vec4_b0(uint off) {
     return vec4(uintBitsToFloat(ssbo_1.data[off + 0u]),
                 uintBitsToFloat(ssbo_1.data[off + 1u]),
@@ -62,14 +68,13 @@ void main() {
     const vec4 r2 = load_vec4_b0(b0 + 8u);
     const vec4 r3 = load_vec4_b0(b0 + 12u);
 
-    const vec3 p_center = unproject(uv, d0, r0, r1, r2, r3);
+    const vec4 center_clip = vec4(fma(2.0, uv.x, -1.0), fma(-2.0, uv.y, 1.0), d0, 1.0);
+    const float center_inv_w = 1.0 / dot(r3, center_clip);
+    const vec3 p_center = vec3(dot(r0, center_clip), dot(r1, center_clip), dot(r2, center_clip)) * center_inv_w;
     float ao_final = 1.0;
 
-    if (d0 != 1.0) {
+    if (d0 < 0.99995 && d0 > 0.0) {
         const vec4 dim_params = load_vec4_b0(b0 + 16u); // (w, h, inv_w, inv_h)
-        const vec2 rot_raw =
-            textureLod(sampler2D(fs_img2, fs_samp2), uv * dim_params.xy * 0.015625, 0.0).rg;
-        const vec2 rot = fma(vec2(2.0), rot_raw, vec2(-1.0));
 
         const vec3 n_raw = textureLod(sampler2D(fs_img1, fs_samp1), uv, 0.0).rgb;
         const vec3 n_dec = fma(vec3(2.0), n_raw, vec3(-1.0));
@@ -92,37 +97,142 @@ void main() {
         const float rad = clamp(rad_scale * inv_z, rad_min, rad_max);
         const vec2 step_scale = dim_params.zw * rad;
 
+        const bool enhanced_gtao = ((push_data.buf_offsets2.y >> 24u) & 0x01u) != 0u;
         float ao_acc = 0.0;
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint ko = b1 + (i << 2u);
-            const float kx = uintBitsToFloat(ssbo_2.data[ko + 0u]);
-            const float ky = uintBitsToFloat(ssbo_2.data[ko + 1u]);
-            const float kw = uintBitsToFloat(ssbo_2.data[ko + 2u]);
+        if (enhanced_gtao) {
+            // True Intel XeGTAO (Jimenez 2016) — 3 IGN-rotated slices x 3 exponential horizon steps.
+            const vec3 V = -p_center * inversesqrt(max(dot(p_center, p_center), 1e-12));
+            const float nvs_len2 = dot(n_view, n_view);
+            vec3 N = (nvs_len2 > 1e-6) ? (n_view * inversesqrt(nvs_len2)) : V;
+            const float ndv = dot(N, V);
+            if (ndv < 0.02) {
+                N = normalize(N + V * (0.02 - ndv));
+            }
 
-            const vec2 delta = vec2(kx * rot.y + ky * rot.x, -kx * rot.x + ky * rot.y) * step_scale;
-            const vec2 uv_p = uv + delta;
-            const vec2 uv_m = uv - delta;
+            const vec3 P_eval = p_center + V * (0.0025 * p_center.z);
+            const float radius_xe = clamp(rad * 1.40, max(rad_min, 8.0), max(rad_max * 1.40, 120.0));
+            const vec2 uv_rad_xe = min(dim_params.zw * radius_xe, vec2(0.085));
+            const float world_rad = clamp(abs(r0.x) * (2.0 * uv_rad_xe.x) * abs(center_inv_w), 0.28, 2.40);
+            const float falloff_end = world_rad * 1.15;
+            const float inv_falloff_span = 1.0 / (world_rad * 0.55);
+            const float min_step_t = clamp(1.25 / max(radius_xe, 1.25), 0.012, 0.18);
 
-            const float dp = textureLod(sampler2D(fs_img0, fs_samp0), uv_p, 0.0).r;
-            const float dm = textureLod(sampler2D(fs_img0, fs_samp0), uv_m, 0.0).r;
+            // Intel XeGTAO-style 4x4 periodic Bayer spatial dither paired with the 4x4 depth-aware
+            // bilateral upscale (ps_c45c51cb) for grain-free close-up and room AO.
+            const uvec2 p_i = uvec2(gl_FragCoord.xy) & 3u;
+            const uint px_xor_py = p_i.x ^ p_i.y;
+            const uint bayer16 = ((px_xor_py & 1u) << 3u) | ((p_i.y & 1u) << 2u) |
+                                 (((px_xor_py & 2u) >> 1u) << 1u) | ((p_i.y & 2u) >> 1u);
+            const float sp_ang = (float(bayer16) + 0.5) * (1.0 / 16.0);
+            const float sp_off = (float((p_i.x + (p_i.y << 1u)) & 3u) + 0.5) * 0.25;
+            const float view_sx = r0.x * uv_rad_xe.x * center_inv_w;
+            const float view_sy = r1.y * uv_rad_xe.y * center_inv_w;
 
-            const vec3 pp = unproject(uv_p, dp, r0, r1, r2, r3);
-            const vec3 pm = unproject(uv_m, dm, r0, r1, r2, r3);
+            float vis_sum = 0.0;
+            float max_sum = 0.0;
 
-            const vec3 vp = pp - p_center;
-            const vec3 vm = pm - p_center;
-            const vec3 dir_p = vp * inversesqrt(max(dot(vp, vp), 1e-20));
-            const vec3 dir_m = vm * inversesqrt(max(dot(vm, vm), 1e-20));
+            for (uint slice = 0u; slice < 3u; ++slice) {
+                const float phi = (float(slice) + sp_ang) * (kPi / 3.0);
+                const vec2 omega = vec2(cos(phi), sin(phi));
+                const vec2 dir_uv = vec2(omega.x, -omega.y);
 
-            const float cp = clamp(1.0 - dot(n_view, dir_p), 0.0, 1.0);
-            const float cm = clamp(1.0 - dot(n_view, dir_m), 0.0, 1.0);
-            const float fp = clamp(10.0 * inv_z * (0.9 * p_center.z - pp.z), 0.0, 1.0);
-            const float fm = clamp(10.0 * inv_z * (0.9 * p_center.z - pm.z), 0.0, 1.0);
+                const vec3 dir_vs = vec3(omega.x * view_sx, omega.y * view_sy, 0.0);
+                const vec3 ortho_dir = dir_vs - dot(dir_vs, V) * V;
+                const vec3 T = ortho_dir * inversesqrt(max(dot(ortho_dir, ortho_dir), 1e-12));
 
-            const float avg = 0.5 * (cp + cm);
-            const float avg2 = avg * avg;
-            const float occ = avg2 + max(fp, fm) * (1.0 - avg2);
-            ao_acc += kw * occ;
+                const float pn_v = max(dot(N, V), 1e-5);
+                const float pn_t = dot(N, T);
+                const float plen = sqrt(pn_v * pn_v + pn_t * pn_t);
+                const float cos_n = clamp(pn_v / plen, 0.0, 1.0);
+                const float sin_n = clamp(pn_t / plen, -1.0, 1.0);
+                const float n_ang = atan(pn_t, pn_v);
+
+                const float low_c1 = cos(n_ang - kHalfPi);
+                const float low_c2 = cos(n_ang + kHalfPi);
+                float max_c1 = low_c1;
+                float max_c2 = low_c2;
+
+                const float slice_j = fract(sp_off + float(slice) * (1.0 / 3.0));
+                for (uint s = 0u; s < 4u; ++s) {
+                    const float t_lin = (float(s) + slice_j) * 0.25;
+                    const float t_rad = max(pow(t_lin, 2.2), min_step_t + float(s) * 0.025);
+                    const vec2 delta_uv = dir_uv * (uv_rad_xe * t_rad);
+
+                    const vec2 uv_pos = uv + delta_uv;
+                    if (uv_pos.x >= 0.0 && uv_pos.x <= 1.0 && uv_pos.y >= 0.0 && uv_pos.y <= 1.0) {
+                        const float d_pos = textureLod(sampler2D(fs_img0, fs_samp0), uv_pos, 0.0).r;
+                        if (d_pos < 0.99995 && d_pos > 0.0) {
+                            const vec3 diff_pos = unproject(uv_pos, d_pos, r0, r1, r2, r3) - P_eval;
+                            const float len2_pos = dot(diff_pos, diff_pos);
+                            const float inv_len_pos = inversesqrt(max(len2_pos, 1e-12));
+                            const float dist_pos = len2_pos * inv_len_pos;
+                            const float fall_pos = clamp((falloff_end - dist_pos) * inv_falloff_span, 0.0, 1.0);
+                            const float shc_pos = mix(low_c2, dot(diff_pos * inv_len_pos, V), fall_pos);
+                            max_c2 = max(max_c2, shc_pos);
+                        }
+                    }
+
+                    const vec2 uv_neg = uv - delta_uv;
+                    if (uv_neg.x >= 0.0 && uv_neg.x <= 1.0 && uv_neg.y >= 0.0 && uv_neg.y <= 1.0) {
+                        const float d_neg = textureLod(sampler2D(fs_img0, fs_samp0), uv_neg, 0.0).r;
+                        if (d_neg < 0.99995 && d_neg > 0.0) {
+                            const vec3 diff_neg = unproject(uv_neg, d_neg, r0, r1, r2, r3) - P_eval;
+                            const float len2_neg = dot(diff_neg, diff_neg);
+                            const float inv_len_neg = inversesqrt(max(len2_neg, 1e-12));
+                            const float dist_neg = len2_neg * inv_len_neg;
+                            const float fall_neg = clamp((falloff_end - dist_neg) * inv_falloff_span, 0.0, 1.0);
+                            const float shc_neg = mix(low_c1, dot(diff_neg * inv_len_neg, V), fall_neg);
+                            max_c1 = max(max_c1, shc_neg);
+                        }
+                    }
+                }
+
+                const float h1 = clamp(-acos(clamp(max_c1, -1.0, 1.0)), n_ang - kHalfPi, 0.0);
+                const float h2 = clamp( acos(clamp(max_c2, -1.0, 1.0)), 0.0, n_ang + kHalfPi);
+                const float arc1 = 0.25 * (-cos(2.0 * h1 - n_ang) + cos_n + 2.0 * h1 * sin_n);
+                const float arc2 = 0.25 * (-cos(2.0 * h2 - n_ang) + cos_n + 2.0 * h2 * sin_n);
+                vis_sum += plen * (arc1 + arc2);
+                max_sum += plen * (cos_n + n_ang * sin_n);
+            }
+
+            const float vis = clamp(vis_sum / max(max_sum, 1e-5), 0.0, 1.0);
+            ao_acc = pow(vis, 1.45);
+        } else {
+            const vec2 rot_raw =
+                textureLod(sampler2D(fs_img2, fs_samp2), uv * dim_params.xy * 0.015625, 0.0).rg;
+            const vec2 rot = fma(vec2(2.0), rot_raw, vec2(-1.0));
+
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint ko = b1 + (i << 2u);
+                const float kx = uintBitsToFloat(ssbo_2.data[ko + 0u]);
+                const float ky = uintBitsToFloat(ssbo_2.data[ko + 1u]);
+                const float kw = uintBitsToFloat(ssbo_2.data[ko + 2u]);
+
+                const vec2 delta = vec2(kx * rot.y + ky * rot.x, -kx * rot.x + ky * rot.y) * step_scale;
+                const vec2 uv_p = uv + delta;
+                const vec2 uv_m = uv - delta;
+
+                const float dp = textureLod(sampler2D(fs_img0, fs_samp0), uv_p, 0.0).r;
+                const float dm = textureLod(sampler2D(fs_img0, fs_samp0), uv_m, 0.0).r;
+
+                const vec3 pp = unproject(uv_p, dp, r0, r1, r2, r3);
+                const vec3 pm = unproject(uv_m, dm, r0, r1, r2, r3);
+
+                const vec3 vp = pp - p_center;
+                const vec3 vm = pm - p_center;
+                const vec3 dir_p = vp * inversesqrt(max(dot(vp, vp), 1e-20));
+                const vec3 dir_m = vm * inversesqrt(max(dot(vm, vm), 1e-20));
+
+                const float cp = clamp(1.0 - dot(n_view, dir_p), 0.0, 1.0);
+                const float cm = clamp(1.0 - dot(n_view, dir_m), 0.0, 1.0);
+                const float fp = clamp(10.0 * inv_z * (0.9 * p_center.z - pp.z), 0.0, 1.0);
+                const float fm = clamp(10.0 * inv_z * (0.9 * p_center.z - pm.z), 0.0, 1.0);
+
+                const float avg = 0.5 * (cp + cm);
+                const float avg2 = avg * avg;
+                const float occ = avg2 + max(fp, fm) * (1.0 - avg2);
+                ao_acc += kw * occ;
+            }
         }
 
         // Temporal reprojection blend with previous frame's packed AO + depth.

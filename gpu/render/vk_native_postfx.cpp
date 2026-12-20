@@ -183,7 +183,7 @@ struct SsgiUpsamplePush {
     float inv_half_w;
     float inv_half_h;
     u32 flags;
-    u32 pad0;
+    float intensity;
 };
 static_assert(sizeof(SsgiUpsamplePush) == 16);
 
@@ -195,7 +195,7 @@ struct TonemapUbo {
     float bloom_params[4]; // x=bloom_ps4_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
     u32 flags_misc[4];     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     float hdr_params[4];   // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
-    float bloom_extra[4];  // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, zw=0
+    float bloom_extra[4];  // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, z=ca_intensity, w=ca_falloff
 };
 static_assert(sizeof(TonemapUbo) == 128);
 
@@ -208,6 +208,7 @@ constexpr u32 kShaderFlagBloom = 1u << 5;
 constexpr u32 kShaderFlagMbFused = 1u << 6;
 constexpr u32 kShaderFlagDofFused = 1u << 7;
 constexpr u32 kShaderFlagHasDepth = 1u << 8;
+constexpr u32 kShaderFlagCaClassic = 1u << 9;
 
 struct FusedPostPush {
     u32 width;
@@ -383,7 +384,7 @@ void NativePostFx::ReleaseDisabledTargets() {
     const bool drop_haze = !haze_enabled && bool(opaque_hdr_half);
     const bool drop_ssgi = !ssgi_enabled &&
                            (bool(ssgi_rad_pyramid) || bool(ssgi_raw_img) ||
-                            bool(ssgi_denoise_img));
+                            bool(ssgi_denoise_img) || bool(ssgi_norm_img));
     const bool drop_mb = !mb_enabled && (bool(mb_vel_img) || bool(mb_tile_max_img) || bool(mb_color_img));
     const bool drop_dof = !dof_enabled && (bool(dof_coc_img) || bool(dof_bokeh_img) || bool(dof_color_img));
     const bool drop_hdr = !native_hdr_enabled && (bool(native_hdr_img) || bool(pre_hud_sdr_img));
@@ -421,9 +422,11 @@ void NativePostFx::ReleaseDisabledTargets() {
         }
         ssgi_raw_view.reset();
         ssgi_denoise_view.reset();
+        ssgi_norm_view.reset();
         ssgi_rad_pyramid = VideoCore::HostImage{};
         ssgi_raw_img = VideoCore::HostImage{};
         ssgi_denoise_img = VideoCore::HostImage{};
+        ssgi_norm_img = VideoCore::HostImage{};
         ssgi_rad_mip_extents = {};
         ssgi_rad_mips = 0u;
         ssgi_half_extent = vk::Extent2D{0u, 0u};
@@ -481,6 +484,15 @@ bool NativePostFx::EnsureInit() {
         .addressModeV = vk::SamplerAddressMode::eClampToEdge,
         .addressModeW = vk::SamplerAddressMode::eClampToEdge,
         .maxLod = 0.0f,
+    }));
+    trilinear_sampler = Check<"create native postfx trilinear sampler">(device.createSamplerUnique({
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eLinear,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        .maxLod = VK_LOD_CLAMP_NONE,
     }));
     bloom_border_sampler = Check<"create native postfx bloom border sampler">(device.createSamplerUnique({
         .magFilter = vk::Filter::eLinear,
@@ -1129,9 +1141,9 @@ bool NativePostFx::EnsureInit() {
             CompileSPV(NATIVE_POSTFX_TONEMAP_FUSED_HDR_FRAG, device), device);
     }
 
-    // 7. Vulkan 1.3 SSGI v3 pipelines (Single-Pass 4-Mip LDS SPD + Real-Normal HBIL + Upsample).
+    // 7. Vulkan 1.3 SSGI v3.5 pipelines (LDS 4-Mip SPD + OctNormal + 2x1 Checkerboard HBIL + Upsample).
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 8> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 9> bindings{{
             {.binding = 0,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
@@ -1161,6 +1173,10 @@ bool NativePostFx::EnsureInit() {
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 7,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 8,
              .descriptorType = vk::DescriptorType::eStorageImage,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
@@ -1253,7 +1269,7 @@ bool NativePostFx::EnsureInit() {
         device.destroyShaderModule(cs);
     }
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 7> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 8> bindings{{
             {.binding = 0,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
@@ -1280,6 +1296,10 @@ bool NativePostFx::EnsureInit() {
              .stageFlags = vk::ShaderStageFlagBits::eFragment},
             {.binding = 6,
              .descriptorType = vk::DescriptorType::eSampler,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 7,
+             .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eFragment},
         }};
@@ -1560,7 +1580,8 @@ bool NativePostFx::EnsureSsgiTargets(u32 hdr_w, u32 hdr_h) {
     const u32 half_h = std::max(hdr_h / 2u, 16u);
     if (ExtentMatches(ssgi_rad_pyramid, half_w, half_h) && ssgi_rad_mips >= 1u &&
         ExtentMatches(ssgi_raw_img, half_w, half_h) &&
-        ExtentMatches(ssgi_denoise_img, half_w, half_h)) {
+        ExtentMatches(ssgi_denoise_img, half_w, half_h) &&
+        ExtentMatches(ssgi_norm_img, half_w, half_h)) {
         return true;
     }
 
@@ -1615,12 +1636,13 @@ bool NativePostFx::EnsureSsgiTargets(u32 hdr_w, u32 hdr_h) {
         }));
     }
 
-    auto make_img = [&](VideoCore::HostImage& img, vk::UniqueImageView& view, u32 w, u32 h) {
+    auto make_img = [&](VideoCore::HostImage& img, vk::UniqueImageView& view, u32 w, u32 h,
+                        vk::Format fmt = vk::Format::eR16G16B16A16Sfloat) {
         view.reset();
         img = VideoCore::HostImage(device, allocator);
         img.Create(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
-            .format = vk::Format::eR16G16B16A16Sfloat,
+            .format = fmt,
             .extent = {w, h, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
@@ -1632,12 +1654,13 @@ bool NativePostFx::EnsureSsgiTargets(u32 hdr_w, u32 hdr_h) {
         view = Check<"create ssgi target view">(device.createImageViewUnique({
             .image = vk::Image(img),
             .viewType = vk::ImageViewType::e2D,
-            .format = vk::Format::eR16G16B16A16Sfloat,
+            .format = fmt,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         }));
     };
     make_img(ssgi_raw_img, ssgi_raw_view, half_w, half_h);
     make_img(ssgi_denoise_img, ssgi_denoise_view, half_w, half_h);
+    make_img(ssgi_norm_img, ssgi_norm_view, half_w, half_h, vk::Format::eR16G16Sfloat);
     ssgi_rad_mip_extents = mip_ext;
     ssgi_rad_mips = mips;
     ssgi_half_extent = vk::Extent2D{half_w, half_h};
@@ -1725,6 +1748,10 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
                                       u32 proxy_h, vk::ImageLayout depth_layout,
                                       vk::ImageLayout g0_layout, vk::ImageLayout g2_layout,
                                       vk::ImageLayout normal_layout) {
+    const float ssgi_intensity = float(BbSettings::EffectiveSsgiPercent()) * 0.01f;
+    if (ssgi_intensity <= 1e-4f) {
+        return;
+    }
     if (!EnsureInit()) {
         return;
     }
@@ -1766,8 +1793,11 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
     const vk::ImageView raw_view = *ssgi_raw_view;
     const vk::Image denoise_img = vk::Image(ssgi_denoise_img);
     const vk::ImageView denoise_view = *ssgi_denoise_view;
+    const vk::Image norm_half_img = vk::Image(ssgi_norm_img);
+    const vk::ImageView norm_half_view = *ssgi_norm_view;
     const vk::Extent2D half_ext = ssgi_half_extent;
     const vk::Sampler samp = *linear_sampler;
+    const vk::Sampler tri_samp = *trilinear_sampler;
     const vk::Pipeline pf_pipe = *ssgi_prefilter_pipeline;
     const vk::PipelineLayout pf_layout = *ssgi_prefilter_layout;
     const vk::Pipeline tr_pipe = *ssgi_trace_pipeline;
@@ -1781,7 +1811,7 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
 
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
         prof->Mark(0x9A71FE02ULL, [half_ext, mips] {
-            return fmt::format("NativePostFX: SSGI v3 {}x{} ({} mips) [VULKAN-NATIVE]",
+            return fmt::format("NativePostFX: SSGI v3.5 {}x{} ({} mips, 2x1 CB) [VULKAN-NATIVE]",
                                half_ext.width, half_ext.height, mips);
         });
     }
@@ -1790,7 +1820,7 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
         const vk::ImageSubresourceRange all_mips{vk::ImageAspectFlagBits::eColor, 0u, mips, 0u, 1u};
         const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
 
-        std::array<vk::ImageMemoryBarrier2, 4> to_gen{};
+        std::array<vk::ImageMemoryBarrier2, 5> to_gen{};
         u32 pre_n = 0u;
         if (use_proxy) {
             to_gen[pre_n++] = {
@@ -1837,6 +1867,17 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
             .image = denoise_img,
             .subresourceRange = one_range,
         };
+        to_gen[pre_n++] = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eFragmentShader,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = norm_half_img,
+            .subresourceRange = one_range,
+        };
         cmdbuf.pipelineBarrier2(
             {.imageMemoryBarrierCount = pre_n, .pImageMemoryBarriers = to_gen.data()});
 
@@ -1849,9 +1890,11 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
         const vk::DescriptorImageInfo m1_rw{VK_NULL_HANDLE, rad_mv[1], vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo m2_rw{VK_NULL_HANDLE, rad_mv[2], vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo m3_rw{VK_NULL_HANDLE, rad_mv[3], vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo norm_half_gen{VK_NULL_HANDLE, norm_half_view,
+                                                    vk::ImageLayout::eGeneral};
 
-        // 1. Single-Pass LDS 4-Mip Radiance+Depth SPD (1/2, 1/4, 1/8, 1/16 res in ONE dispatch)
-        const std::array<vk::WriteDescriptorSet, 8> spd_writes{{
+        // 1. Single-Pass LDS 4-Mip Radiance+Depth SPD + Half-Res RG16F Oct Normal Pack
+        const std::array<vk::WriteDescriptorSet, 9> spd_writes{{
             {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &hdr_in},
             {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &d_in},
             {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &n_in},
@@ -1860,13 +1903,14 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
             {.dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &m1_rw},
             {.dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &m2_rw},
             {.dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &m3_rw},
+            {.dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &norm_half_gen},
         }};
         const float inv_half_w = 1.0f / float(half_ext.width);
         const float inv_half_h = 1.0f / float(half_ext.height);
         const SsgiPrefilterPush spd_pc{
             rad_ext[0].width, rad_ext[0].height, rad_ext[1].width, rad_ext[1].height,
             rad_ext[2].width, rad_ext[2].height, rad_ext[3].width, rad_ext[3].height,
-            inv_half_w,       inv_half_h,        0u,               (mips << 1u),
+            inv_half_w,       inv_half_h,        0u,               norm_flag | (mips << 1u),
         };
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pf_pipe);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pf_layout, 0, spd_writes);
@@ -1874,29 +1918,39 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
                              &spd_pc);
         cmdbuf.dispatch((half_ext.width + 31u) / 32u, (half_ext.height + 31u) / 32u, 1u);
 
-        const vk::ImageMemoryBarrier2 rad_ready{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                            vk::PipelineStageFlagBits2::eFragmentShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            .image = rad_img,
-            .subresourceRange = all_mips,
-        };
-        cmdbuf.pipelineBarrier2(
-            {.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &rad_ready});
+        const std::array<vk::ImageMemoryBarrier2, 2> post_spd{{
+            {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+             .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                             vk::PipelineStageFlagBits2::eFragmentShader,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+             .oldLayout = vk::ImageLayout::eGeneral,
+             .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+             .image = rad_img,
+             .subresourceRange = all_mips},
+            {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+             .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+             .oldLayout = vk::ImageLayout::eGeneral,
+             .newLayout = vk::ImageLayout::eGeneral,
+             .image = norm_half_img,
+             .subresourceRange = one_range},
+        }};
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(post_spd.size()),
+                                 .pImageMemoryBarriers = post_spd.data()});
 
-        // 2. Half-Res Workgroup-LDS Real-Normal 24-Tap 4-Mip HBIL Trace
+        // 2. Half-Res 2x1 Checkerboard Workgroup-LDS OctNormal 20-Tap 4-Mip HBIL Trace
         const vk::DescriptorImageInfo rad_all_in{VK_NULL_HANDLE, rad_full_v,
                                                  vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::DescriptorImageInfo tri_samp_in{tri_samp, VK_NULL_HANDLE,
+                                                  vk::ImageLayout::eUndefined};
         const vk::DescriptorImageInfo raw_out{VK_NULL_HANDLE, raw_view, vk::ImageLayout::eGeneral};
         const std::array<vk::WriteDescriptorSet, 6> tr_writes{{
             {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &rad_all_in},
             {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &d_in},
-            {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &n_in},
-            {.dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &samp_in},
+            {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &norm_half_gen},
+            {.dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &tri_samp_in},
             {.dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &raw_out},
             {.dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &ssbo2_info},
         }};
@@ -1906,12 +1960,13 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
         };
         const u32 half_gx = (half_ext.width + 15u) / 16u;
         const u32 half_gy = (half_ext.height + 15u) / 16u;
+        const u32 cb_gx = (((half_ext.width + 1u) / 2u) + 15u) / 16u;
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, tr_pipe);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, tr_layout, 0, tr_writes);
         cmdbuf.pushConstants(tr_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(tr_pc), &tr_pc);
-        cmdbuf.dispatch(half_gx, half_gy, 1u);
+        cmdbuf.dispatch(cb_gx, half_gy, 1u);
 
-        // 3. 2-Pass Depth+Normal-Aware 3x3 A-Trous Denoiser (stride 1 -> stride 3, ends in raw_img)
+        // 3. Checkerboard Reconstruct + Half-Res OctNormal A-Trous Denoiser (ends in raw_img)
         const vk::ImageMemoryBarrier2 raw_to_read{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -1935,17 +1990,18 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
                                                 vk::ImageLayout::eShaderReadOnlyOptimal};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pf_pipe);
 
-        // Pass 3a (mode=2, stride=1 + fused 2.2-sigma outlier guard): raw -> denoise
+        // Pass 3a (mode=2, 2x1 checkerboard bilateral reconstruct + 2.4-sigma outlier guard): raw -> denoise
         {
-            const std::array<vk::WriteDescriptorSet, 8> dn1_writes{{
+            const std::array<vk::WriteDescriptorSet, 9> dn1_writes{{
                 {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &raw_in_ro},
                 {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &m0_in},
-                {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &n_in},
+                {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &norm_half_gen},
                 {.dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &samp_in},
                 {.dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &den_out_rw},
                 {.dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &den_out_rw},
                 {.dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &den_out_rw},
                 {.dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &den_out_rw},
+                {.dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &norm_half_gen},
             }};
             const SsgiPrefilterPush dn1_pc{
                 half_ext.width, half_ext.height, half_ext.width, half_ext.height,
@@ -1980,17 +2036,18 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
                                      .pImageMemoryBarriers = swap1.data()});
         }
 
-        // Pass 3b (mode=3, stride=3): denoise -> raw
+        // Pass 3b (mode=3, stride=2): denoise -> raw
         {
-            const std::array<vk::WriteDescriptorSet, 8> dn2_writes{{
+            const std::array<vk::WriteDescriptorSet, 9> dn2_writes{{
                 {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &den_in_ro},
                 {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &m0_in},
-                {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &n_in},
+                {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &norm_half_gen},
                 {.dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &samp_in},
                 {.dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &raw_out},
                 {.dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &raw_out},
                 {.dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &raw_out},
                 {.dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &raw_out},
+                {.dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &norm_half_gen},
             }};
             const SsgiPrefilterPush dn2_pc{
                 half_ext.width, half_ext.height, half_ext.width, half_ext.height,
@@ -2003,18 +2060,26 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
             cmdbuf.dispatch(half_gx, half_gy, 1u);
         }
 
-        const vk::ImageMemoryBarrier2 out_ready{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            .image = raw_img,
-            .subresourceRange = one_range,
-        };
-        cmdbuf.pipelineBarrier2(
-            {.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &out_ready});
+        const std::array<vk::ImageMemoryBarrier2, 2> out_ready{{
+            {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+             .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+             .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+             .oldLayout = vk::ImageLayout::eGeneral,
+             .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+             .image = raw_img,
+             .subresourceRange = one_range},
+            {.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+             .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
+             .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+             .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+             .oldLayout = vk::ImageLayout::eGeneral,
+             .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+             .image = norm_half_img,
+             .subresourceRange = one_range},
+        }};
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(out_ready.size()),
+                                 .pImageMemoryBarriers = out_ready.data()});
     });
 
     // Transition HDR target back to ColorAttachmentOptimal for Pass 4 additive bounce composite.
@@ -2026,7 +2091,7 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
         runtime.FlushBarriers();
     }
 
-    // 4. Full-Res Depth+Normal 4-Tap Joint-Bilateral Upsample & Pure Additive Composite
+    // 4. Full-Res Depth+OctNormal 4-Tap Joint-Bilateral Upsample & Pure Additive Composite
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (use_proxy) {
             const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u,
@@ -2055,7 +2120,9 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
                                             vk::ImageLayout::eShaderReadOnlyOptimal};
         const vk::DescriptorImageInfo n_in{VK_NULL_HANDLE, norm_v, norm_l};
         const vk::DescriptorImageInfo samp_in{samp, VK_NULL_HANDLE, vk::ImageLayout::eUndefined};
-        const std::array<vk::WriteDescriptorSet, 7> up_writes{{
+        const vk::DescriptorImageInfo norm_half_ro{VK_NULL_HANDLE, norm_half_view,
+                                                   vk::ImageLayout::eShaderReadOnlyOptimal};
+        const std::array<vk::WriteDescriptorSet, 8> up_writes{{
             {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &g0_in},
             {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &d_in},
             {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &g2_in},
@@ -2063,12 +2130,13 @@ void NativePostFx::ExecuteHalfResSsgi(VideoCore::Image& hdr_image, vk::ImageView
             {.dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &m0_in},
             {.dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &n_in},
             {.dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &samp_in},
+            {.dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &norm_half_ro},
         }};
         const SsgiUpsamplePush up_pc{
             1.0f / float(half_ext.width),
             1.0f / float(half_ext.height),
             norm_flag,
-            0u,
+            ssgi_intensity,
         };
         const vk::RenderingAttachmentInfo color_att{
             .imageView = hdr_view,
@@ -2659,11 +2727,25 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     // 4. Close any active guest dynamic render pass & resolve Linear HDR Pre-Post AA/Upscaling.
     scheduler.EndRendering();
 
+    const auto& settings = BbSettings::Get();
     const bool auto_exp_on = (args.flags & BbCp::DirectVk::kNativePostFlagAutoExposure) != 0u;
-    const bool ca_on = (args.flags & BbCp::DirectVk::kNativePostFlagCa) != 0u;
+    const float ca_int_scale =
+        std::clamp(settings.native_ca_intensity.load(std::memory_order_relaxed), 0.0f, 2.00f);
+    const float ca_falloff =
+        std::clamp(settings.native_ca_falloff.load(std::memory_order_relaxed), 0.0f, 1.00f);
+    const bool ca_classic_mode =
+        settings.native_ca_mode.load(std::memory_order_relaxed) == 0;
+    const bool user_ca_wanted =
+        settings.effects[0].load(std::memory_order_relaxed) && (ca_int_scale > 1e-4f);
+    const bool scene_has_depth = (args.flags & BbCp::DirectVk::kNativePostFlagHasDepth) != 0u;
+    // Keep user-enabled CA continuous across 3D sub-zones whose collision ToneMapId (e.g.
+    // Iosefka's Clinic ToneMapId=100 in Blood Moon m24_01_0002 or empty *_0100 GPARAMs)
+    // misses its map entry and falls back to default.gparam (CA Enable=0, Lat=0.0).
+    const bool ca_on =
+        (((args.flags & BbCp::DirectVk::kNativePostFlagCa) != 0u) && (ca_int_scale > 1e-4f)) ||
+        (user_ca_wanted && scene_has_depth);
     const bool true_black_on = (args.flags & BbCp::DirectVk::kNativePostFlagTrueBlack) != 0u;
     const bool reset_history = (args.flags & BbCp::DirectVk::kNativePostFlagResetHistory) != 0u;
-    const auto& settings = BbSettings::Get();
     const bool bloom_flag_on =
         ((args.flags & BbCp::DirectVk::kNativePostFlagBloom) != 0u) &&
         (args.bloom_luminance > 1e-4f) &&
@@ -2885,17 +2967,20 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         }
     }
 
-    // 3-in-1 Pass Fusion eligibility: fuse full-res MotionBlur + DoF Composite into Tonemap
-    // when CA and MB debug visualization are inactive and render == output resolution.
-    // Eliminates both full-res FP16 intermediates (59 MiB VRAM @ 1440p) and ~118 MiB/f bandwidth.
-    const bool can_fuse_postfx = PostFxFusionEnabled() && !ca_on && !mb_debug_vis &&
-                                 render_extent.width == final_out_extent.width &&
-                                 render_extent.height == final_out_extent.height;
-
+    // 3-in-1 Pass Fusion eligibility: fuse full-res MotionBlur + DoF Composite + CA into Tonemap
+    // when render == output resolution, MB debug vis is off, and we are not combining active MB + CA
+    // (to avoid invoking multi-tap EvalMotionBlur per CA wavelength tap on motion frames).
+    // Eliminates full-res FP16 intermediates (59 MiB VRAM @ 1440p) and ~118 MiB/f bandwidth.
     const bool cam_moved = (args.flags & BbCp::DirectVk::kNativePostFlagCamMoved) != 0u;
     const bool mb_cam_active = mb_wanted && (mb_cam_lvl > 0) && has_depth && cam_moved;
     const bool mb_obj_active = mb_wanted && (mb_obj_lvl > 0) && has_vel && obj_moved;
-    const bool mb_active = (mb_cam_active || mb_obj_active || mb_debug_vis) &&
+    const bool mb_want_active = mb_cam_active || mb_obj_active || mb_debug_vis;
+    const bool can_fuse_postfx = PostFxFusionEnabled() && !mb_debug_vis &&
+                                 !(ca_on && mb_want_active) &&
+                                 render_extent.width == final_out_extent.width &&
+                                 render_extent.height == final_out_extent.height;
+
+    const bool mb_active = mb_want_active &&
                            EnsureMotionBlurTargets(render_extent.width, render_extent.height,
                                                    !can_fuse_postfx);
     // Pack #1 (#6 + #10): After >=2 consecutive static frames with neither camera nor object
@@ -4366,6 +4451,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (fuse_postfx && mb_active) shader_flags |= kShaderFlagMbFused;
     if (fuse_postfx && dof_active) shader_flags |= kShaderFlagDofFused;
     if (has_depth) shader_flags |= kShaderFlagHasDepth;
+    if (ca_on && ca_classic_mode) shader_flags |= kShaderFlagCaClassic;
 
     float c832 = 1.0f;
     float c833 = 0.0f;
@@ -4402,10 +4488,20 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.color_corr[1] = (args.saturation >= 0.0f) ? args.saturation : 1.0f;
     ubo.color_corr[2] = (args.value_scale >= 0.0f) ? args.value_scale : 1.0f;
     ubo.color_corr[3] = (args.contrast >= 0.0f) ? args.contrast : 1.0f;
-    ubo.ca_params[0] = args.ca_lat_disp[0];
-    ubo.ca_params[1] = args.ca_lat_disp[1];
-    ubo.ca_params[2] = args.ca_uni_disp[0];
-    ubo.ca_params[3] = args.ca_uni_disp[1];
+    float ca_lat_x = args.ca_lat_disp[0];
+    float ca_lat_y = args.ca_lat_disp[1];
+    const float ca_uni_x = args.ca_uni_disp[0];
+    const float ca_uni_y = args.ca_uni_disp[1];
+    if (ca_on && (ca_lat_x * ca_lat_x + ca_lat_y * ca_lat_y +
+                  ca_uni_x * ca_uni_x + ca_uni_y * ca_uni_y) < 1e-10f) {
+        // Retail Bloodborne standard map lateral dispersion (0.006 across 95% of maps)
+        // when a sub-zone falls back to default.gparam.
+        ca_lat_x = 0.006f;
+    }
+    ubo.ca_params[0] = ca_lat_x;
+    ubo.ca_params[1] = ca_lat_y;
+    ubo.ca_params[2] = ca_uni_x;
+    ubo.ca_params[3] = ca_uni_y;
     static const auto s_postfx_t0 = std::chrono::steady_clock::now();
     const double now_sec_hh =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - s_postfx_t0).count();
@@ -4430,8 +4526,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.hdr_params[3] = hdr_ya;
     ubo.bloom_extra[0] = bloom_inv_luma_gam;
     ubo.bloom_extra[1] = bloom_int_scale;
-    ubo.bloom_extra[2] = 0.0f;
-    ubo.bloom_extra[3] = 0.0f;
+    ubo.bloom_extra[2] = ca_on ? ca_int_scale : 0.0f;
+    ubo.bloom_extra[3] = ca_falloff;
     const u64 ubo_offset = stream.Copy(&ubo, sizeof(ubo), 256);
 
     // Pass 1 & 2 (Compute, synchronous fallback when Async Compute Bloom did not run):

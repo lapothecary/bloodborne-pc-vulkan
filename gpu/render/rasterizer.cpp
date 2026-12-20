@@ -5073,7 +5073,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                     native_ssr_inputs.img_ids[4], native_ssr_inputs.img_uids[4]);
                     ensure_color_ro(native_ssr_inputs.env_view, native_ssr_inputs.env_layout,
                                     native_ssr_inputs.img_ids[5], native_ssr_inputs.img_uids[5]);
-                    const bool spec_ao_on = s.ssao_quality.load(std::memory_order_relaxed);
+                    const bool spec_ao_on = BbSettings::EffectiveAoMode() >= 2;
                     native_ssr->Execute(cb0_img, state.color_attachments[0].image_view,
                                         native_ssr_inputs, ssr_mode, spec_ao_on,
                                         proxy_img, proxy_w, proxy_h);
@@ -5180,7 +5180,7 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
         const auto& settings = BbSettings::Get();
         const int sq = std::clamp(settings.shadow_quality.load(std::memory_order_relaxed), 0, 4);
         u8 fx_mask = 0;
-        if (settings.ssao_quality.load(std::memory_order_relaxed))    fx_mask |= 0x01u;
+        if (BbSettings::EffectiveAoMode() >= 2)                       fx_mask |= 0x01u;
         if (sq >= 2 && settings.contact_shadows.load(std::memory_order_relaxed)) fx_mask |= 0x02u;
         if (settings.true_black_hdr.load(std::memory_order_relaxed))  fx_mask |= 0x08u;
         if (sq >= 2 && settings.pcss_shadows.load(std::memory_order_relaxed))    fx_mask |= 0x10u;

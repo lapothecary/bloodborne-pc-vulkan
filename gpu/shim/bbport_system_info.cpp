@@ -412,13 +412,15 @@ std::string BuildActiveSettingsLine() {
     const int mb_obj = s.effects[2].load(std::memory_order_relaxed)
                            ? s.motion_blur_object.load(std::memory_order_relaxed)
                            : 0;
-    const int bloom_on = s.effects[7].load(std::memory_order_relaxed) ? 1 : 0;
+    const int bloom_pct = BbSettings::EffectiveBloomPercent();
     const int haze_on = s.fire_heat_haze.load(std::memory_order_relaxed) ? 1 : 0;
-    const int ca_on = s.effects[0].load(std::memory_order_relaxed) ? 1 : 0;
-    const int ssao_on = s.effects[3].load(std::memory_order_relaxed) ? 1 : 0;
+    const int ca_pct = BbSettings::EffectiveCaPercent();
+    const char* ca_mode_str = (s.native_ca_mode.load(std::memory_order_relaxed) != 0) ? "Opt" : "Def";
+    const int ao_mode = BbSettings::EffectiveAoMode();
+    const char* ao_str = (ao_mode >= 2) ? "Enhanced" : (ao_mode == 1 ? "Default" : "Off");
     const int ssr_mode = BbSettings::EffectiveSsrMode();
     const char* ssr_str = (ssr_mode >= 2) ? "Ultra" : (ssr_mode == 1 ? "Standard" : "Off");
-    const int ssgi_on = s.ssgi_enabled.load(std::memory_order_relaxed) ? 1 : 0;
+    const int ssgi_pct = BbSettings::EffectiveSsgiPercent();
     const int pcss_on = s.pcss_shadows.load(std::memory_order_relaxed) ? 1 : 0;
     const int hdr_on = s.hdr_output.load(std::memory_order_relaxed) ? 1 : 0;
     const char* fg_str = BbSettings::FrameGenName(fg_mode);
@@ -434,11 +436,11 @@ std::string BuildActiveSettingsLine() {
     std::snprintf(
         buf, sizeof(buf),
         "Active Settings: %dx%d -> %dx%d (%s, %s, %s, LL %s) | Up: %s (%s, P=%d, Jit=%d, FG=%s) | "
-        "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d Haze=%d CA=%d) | "
-        "SSAO=%d SSR=%s SSGI=%d PCSS=%d HDR=%d TQ=%d SQ=%d AF=%dx Cloth=%s | Vol(BGM=%d SE=%d V=%d UI=%d)",
+        "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d%% Haze=%d CA=%d%%/%s) | "
+        "AO=%s SSR=%s SSGI=%d%% PCSS=%d HDR=%d TQ=%d SQ=%d AF=%dx Cloth=%s | Vol(BGM=%d SE=%d V=%d UI=%d)",
         rw, rh, out.width, out.height, win_str, vsync_str, cap_str, ll_str, up_label.c_str(), preset_str,
-        dlss_p, jitter_on, fg_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_on,
-        haze_on, ca_on, ssao_on, ssr_str, ssgi_on, pcss_on, hdr_on, tq, sq, af, cloth_str,
+        dlss_p, jitter_on, fg_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_pct,
+        haze_on, ca_pct, ca_mode_str, ao_str, ssr_str, ssgi_pct, pcss_on, hdr_on, tq, sq, af, cloth_str,
         bgm_v, se_v, voice_v, ui_sfx_on);
     return std::string(buf);
 }

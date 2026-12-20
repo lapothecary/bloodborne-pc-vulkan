@@ -321,6 +321,51 @@ bool IsOpt82BacklitShadowShaderHash(u64 pgm_hash) noexcept {
     }
 }
 
+bool IsOpt83XeGtaoShaderHash(u64 pgm_hash) noexcept {
+    // Phase 1B: True Intel XeGTAO / Jimenez 2016 3-slice horizon-based AO in both SSAO shaders.
+    return pgm_hash == 0x00000000cbbca5dcULL ||
+           pgm_hash == 0x0000000083da8467ULL;
+}
+
+bool IsOpt85SsaoUpscaleEdgeFixShaderHash(u64 pgm_hash) noexcept {
+    // Asymmetric foreground-depth edge stop in ps_c45c51cb (4x4 XeGTAO bilateral upscale)
+    // eliminates 1-2 px bright rim bleed along mid-distance silhouette boundaries (e.g. hood/face).
+    return pgm_hash == 0x00000000c45c51cbULL;
+}
+
+bool IsOpt84PointLightRadiusClampShaderHash(u64 pgm_hash) noexcept {
+    // Physical finite-radius floor (r0 = 0.25 m, capped at 0.5*R) in all 18 inverse-square
+    // deferred point/spot light shaders, plus Phase 1B v2 XeGTAO (4-step close-up sampling,
+    // 4x4 periodic Bayer dither, exact sign/aspect tangent basis, and 4x4 depth-aware bilateral
+    // denoising upscale in ps_c45c51cb).
+    switch (pgm_hash) {
+    case 0x00000000cbbca5dcULL: // ScreenSpaceAO2_WithNormal (XeGTAO v2)
+    case 0x0000000083da8467ULL: // ScreenSpaceAO2_WithNormalReProj (XeGTAO v2)
+    case 0x00000000c45c51cbULL: // ScreenSpaceAO2_BilateralUpScale (4x4 bilateral denoise)
+    case 0x00000000370174f7ULL: // 1pt
+    case 0x00000000600f86b0ULL: // 2pt
+    case 0x0000000089f9ee3eULL: // 3pt
+    case 0x00000000149432ffULL: // 4pt
+    case 0x000000005de04266ULL: // 5pt
+    case 0x000000005d7150daULL: // 6pt
+    case 0x000000008d5387d9ULL: // 7pt
+    case 0x00000000f81596cdULL: // 8pt
+    case 0x000000000b2ace4cULL: // 9pt
+    case 0x00000000201cb43dULL: // 10pt
+    case 0x000000005f76eb3dULL: // 11pt
+    case 0x00000000799bfa32ULL: // 12pt
+    case 0x00000000f40da260ULL: // 1pt shadowed
+    case 0x00000000b5b52d63ULL: // 2pt shadowed
+    case 0x0000000002cd8f9bULL: // spot
+    case 0x00000000896e7242ULL: // spot
+    case 0x000000008ea5be99ULL: // spot
+    case 0x00000000bae5454eULL: // spot pbr
+        return true;
+    default:
+        return false;
+    }
+}
+
 std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
     const bool hw_interp = Shader::Backend::SPIRV::HwInterpEnabled();
     const bool fast_fp = Shader::Backend::SPIRV::FastFpEnabled();
@@ -337,17 +382,23 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
         if (fast_fp) {
             prefix = use_native_prefix
                          ? (has_native
-                                ? (IsOpt82BacklitShadowShaderHash(pgm_hash)
-                                       ? "opt82"
-                                       : (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
-                                              ? "opt81"
-                                              : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
-                                                     ? "opt80"
-                                                     : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
-                                                            ? "opt79"
-                                                            : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
-                                                                   ? "opt78"
-                                                                   : "opt77")))))
+                                ? (IsOpt85SsaoUpscaleEdgeFixShaderHash(pgm_hash)
+                                       ? "opt85"
+                                       : (IsOpt84PointLightRadiusClampShaderHash(pgm_hash)
+                                              ? "opt84"
+                                              : (IsOpt83XeGtaoShaderHash(pgm_hash)
+                                                     ? "opt83"
+                                                     : (IsOpt82BacklitShadowShaderHash(pgm_hash)
+                                                            ? "opt82"
+                                                            : (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
+                                                                   ? "opt81"
+                                                                   : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
+                                                                          ? "opt80"
+                                                                          : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
+                                                                                 ? "opt79"
+                                                                                 : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
+                                                                                        ? "opt78"
+                                                                                        : "opt77"))))))))
                                 : (IsOpt63GlowOptShaderHash(pgm_hash)
                                        ? "opt63"
                                        : (IsOpt56Pack5ShaderHash(pgm_hash)
@@ -387,29 +438,47 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                          : (ltb_patched ? "opt6_ltb2" : "opt6_nonat");
         } else {
             prefix = (native_sh && has_native)
-                         ? (IsOpt82BacklitShadowShaderHash(pgm_hash)
-                                ? "opt82_strict"
-                                : (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
-                                       ? "opt81_strict"
-                                       : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
-                                              ? "opt80_strict"
-                                              : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
-                                                     ? "opt79_strict"
-                                                     : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
-                                                            ? "opt78_strict"
-                                                            : "opt74_strict")))))
+                         ? (IsOpt85SsaoUpscaleEdgeFixShaderHash(pgm_hash)
+                                ? "opt85_strict"
+                                : (IsOpt84PointLightRadiusClampShaderHash(pgm_hash)
+                                       ? "opt84_strict"
+                                       : (IsOpt83XeGtaoShaderHash(pgm_hash)
+                                              ? "opt83_strict"
+                                              : (IsOpt82BacklitShadowShaderHash(pgm_hash)
+                                                     ? "opt82_strict"
+                                                     : (IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)
+                                                            ? "opt81_strict"
+                                                            : (IsOpt80SsrFiniteClampShaderHash(pgm_hash)
+                                                                   ? "opt80_strict"
+                                                                   : (IsOpt79AmdNativeVsShaderHash(pgm_hash)
+                                                                          ? "opt79_strict"
+                                                                          : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
+                                                                                 ? "opt78_strict"
+                                                                                 : "opt74_strict"))))))))
                          : (ltb_patched ? "opt3_ltb2" : "opt3_strict");
         }
     } else if (fast_fp) {
-        prefix = (native_sh && IsOpt82BacklitShadowShaderHash(pgm_hash))
-                     ? "opt2_r6"
-                     : ((native_sh && IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash))
-                            ? "opt2_r5"
-                            : ((native_sh && IsOpt80SsrFiniteClampShaderHash(pgm_hash))
-                                   ? "opt2_r4"
-                                   : ((native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash))
-                                          ? "opt2_r3"
-                                          : (ltb_patched ? "opt2_ltb2" : "opt2_r2"))));
+        prefix = (native_sh && IsOpt85SsaoUpscaleEdgeFixShaderHash(pgm_hash))
+                     ? "opt2_r9"
+                     : ((native_sh && IsOpt84PointLightRadiusClampShaderHash(pgm_hash))
+                            ? "opt2_r8"
+                            : ((native_sh && IsOpt83XeGtaoShaderHash(pgm_hash))
+                                   ? "opt2_r7"
+                                   : ((native_sh && IsOpt82BacklitShadowShaderHash(pgm_hash))
+                                          ? "opt2_r6"
+                                          : ((native_sh && IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash))
+                                                 ? "opt2_r5"
+                                                 : ((native_sh && IsOpt80SsrFiniteClampShaderHash(pgm_hash))
+                                                        ? "opt2_r4"
+                                                        : ((native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash))
+                                                               ? "opt2_r3"
+                                                               : (ltb_patched ? "opt2_ltb2" : "opt2_r2")))))));
+    } else if (native_sh && IsOpt85SsaoUpscaleEdgeFixShaderHash(pgm_hash)) {
+        prefix = "opt1_r8";
+    } else if (native_sh && IsOpt84PointLightRadiusClampShaderHash(pgm_hash)) {
+        prefix = "opt1_r7";
+    } else if (native_sh && IsOpt83XeGtaoShaderHash(pgm_hash)) {
+        prefix = "opt1_r6";
     } else if (native_sh && IsOpt82BacklitShadowShaderHash(pgm_hash)) {
         prefix = "opt1_r5";
     } else if (native_sh && IsOpt81CsmBlendAndVsmClampShaderHash(pgm_hash)) {

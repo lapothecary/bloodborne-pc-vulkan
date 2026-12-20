@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Vulkan 1.3 SSGI v3: Single-Pass LDS 4-Mip Radiance/Depth SPD & 2-Pass Depth+Normal A-Trous Denoiser.
+// Vulkan 1.3 SSGI v3.5: Single-Pass LDS 4-Mip Radiance/Depth + Octahedron Normal SPD,
+// Half-Res 2x1 Checkerboard Bilateral Reconstruction, and Half-Res Normal A-Trous Denoiser.
 // mode == 0: Single-Pass LDS SPD building 4 mips (1/2, 1/4, 1/8, 1/16) of packed
-//            (soft-knee HDR radiance from post-fog HDR target, 1.0 - depth) in ONE dispatch.
-// mode == 2: Half-Res Depth+Normal 3x3 A-Trous Pass 1 (stride = 1 + fused firefly variance guard).
-// mode == 3: Half-Res Depth+Normal 3x3 A-Trous Pass 2 (stride = 3).
+//            (soft-knee HDR radiance, 1.0 - depth) + Half-Res RG16F octahedron world normals.
+// mode == 2: Half-Res 2x1 Checkerboard Reconstruct + Stride-1 Bilateral + Firefly Guard
+//            (4 taps for untraced odd pixels, 5 taps for traced even pixels; half-res oct normals).
+// mode == 3: Half-Res Depth+OctNormal 3x3 A-Trous Pass 2 (stride = 2).
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 
@@ -11,12 +13,13 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D src_tex0; // mode 0: hdr_tex; mode 2/3: ssgi_in
 layout(set = 0, binding = 1) uniform texture2D src_tex1; // mode 0: full_depth_tex; mode 2/3: rad_mip0
-layout(set = 0, binding = 2) uniform texture2D src_tex2; // mode 2/3: G-Buffer world normal_tex
+layout(set = 0, binding = 2) uniform texture2D src_tex2; // mode 0: full G-Buffer normal_tex; mode 2/3: half RG16F oct normal_tex
 layout(set = 0, binding = 3) uniform sampler linear_samp;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst_mip0;
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D dst_mip1;
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D dst_mip2;
 layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D dst_mip3;
+layout(set = 0, binding = 8, rg16f) uniform writeonly image2D dst_norm_mip0;
 
 layout(push_constant) uniform SsgiPrefilterPush {
     uvec2 mip0_size;
@@ -24,7 +27,7 @@ layout(push_constant) uniform SsgiPrefilterPush {
     uvec2 mip2_size;
     uvec2 mip3_size;
     vec2 inv_mip0;
-    uint mode;  // 0 = 4-mip LDS SPD, 2 = A-Trous pass 1 (stride 1), 3 = A-Trous pass 2 (stride 3)
+    uint mode;  // 0 = 4-mip LDS SPD + oct normals, 2 = checkerboard reconstruct, 3 = A-Trous stride 2
     uint flags; // bit 0: has_normal_tex, bits 1..3: gen_mips (1..4)
 } pc;
 
@@ -35,26 +38,68 @@ float Luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// Single physically-faithful soft-knee firefly limiter: preserves 100% linear energy up to 2.5
-// (lit wood, stone, carpets, torches, candles, lanterns, moonlit windows) and smoothly rolls off
-// extreme >2.5 emitters toward 8.0 so wide diffuse bounce stays vivid without firefly flicker.
+vec2 OctSignNotZero(vec2 v) {
+    return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+// Encodes a unit world-space normal into [-1, 1]^2; returns vec2(2.0) as an unambiguous
+// invalid/sky sentinel so downstream passes never blend across missing normals.
+vec2 OctEncode(vec3 n) {
+    const float denom = abs(n.x) + abs(n.y) + abs(n.z);
+    if (denom <= 1e-6) {
+        return vec2(2.0);
+    }
+    vec2 e = n.xy / denom;
+    if (n.z < 0.0) {
+        e = (1.0 - abs(e.yx)) * OctSignNotZero(e);
+    }
+    return e;
+}
+
+vec3 OctDecode(vec2 e) {
+    if (abs(e.x) > 1.5 || abs(e.y) > 1.5) {
+        return vec3(0.0);
+    }
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        v.xy = (1.0 - abs(v.yx)) * OctSignNotZero(v.xy);
+    }
+    const float len2 = dot(v, v);
+    return (len2 > 1e-6) ? (v * inversesqrt(len2)) : vec3(0.0);
+}
+
+// Physically-faithful soft-knee firefly limiter: preserves 100% linear energy up to 4.0
+// (torches, candles, lanterns, bonfires, fireplaces, moonlit windows) and smoothly rolls off
+// extreme specular sparks toward 14.0 so warm bounce stays rich without firefly flicker.
 vec3 SoftLimitRadiance(vec3 c) {
     if (any(isnan(c)) || any(isinf(c))) {
         return vec3(0.0);
     }
     c = max(c, vec3(0.0));
     const float l = Luma(c);
-    if (l > 2.5) {
-        const float knee = 5.5;
-        const float compressed = 2.5 + knee * (l - 2.5) / (knee + (l - 2.5));
+    if (l > 4.0) {
+        const float knee = 10.0;
+        const float compressed = 4.0 + knee * (l - 4.0) / (knee + (l - 4.0));
         c *= compressed / l;
     }
     return c;
 }
 
-vec4 SampleHalfResRadDepth(uvec2 p, ivec2 hdr_sz, ivec2 d_sz) {
+vec2 FetchFullOctNormal(vec2 sample_uv, ivec2 n_sz, ivec2 n_max) {
+    const ivec2 np = clamp(ivec2(sample_uv * vec2(n_sz)), ivec2(0), n_max);
+    const vec3 raw = texelFetch(src_tex2, np, 0).rgb * 2.0 - 1.0;
+    const float len2 = dot(raw, raw);
+    if (len2 <= 1e-6) {
+        return vec2(2.0);
+    }
+    return OctEncode(raw * inversesqrt(len2));
+}
+
+vec4 SampleHalfResRadDepth(uvec2 p, ivec2 hdr_sz, ivec2 d_sz, ivec2 n_sz, bool has_norm,
+                           out vec2 out_oct) {
     const ivec2 hdr_max = hdr_sz - ivec2(1);
     const ivec2 d_max = d_sz - ivec2(1);
+    const ivec2 n_max = n_sz - ivec2(1);
     const vec2 uv00 = (vec2(p) + vec2(0.25, 0.25)) * pc.inv_mip0;
     const vec2 uv11 = (vec2(p) + vec2(0.75, 0.75)) * pc.inv_mip0;
 
@@ -71,14 +116,20 @@ vec4 SampleHalfResRadDepth(uvec2 p, ivec2 hdr_sz, ivec2 d_sz) {
     const bool sky0 = (d0 >= 0.99995);
     const bool sky1 = (d1 >= 0.99995);
     if (sky0 && sky1) {
+        out_oct = vec2(2.0);
         return vec4(0.5 * (c0 + c1), 0.0);
     }
     if (sky0) {
+        out_oct = has_norm ? FetchFullOctNormal(uv11, n_sz, n_max) : vec2(2.0);
         return vec4(c1, max(1.0 - d1, 6e-5));
     }
     if (sky1) {
+        out_oct = has_norm ? FetchFullOctNormal(uv00, n_sz, n_max) : vec2(2.0);
         return vec4(c0, max(1.0 - d0, 6e-5));
     }
+    const vec2 norm_uv = (d0 <= d1) ? uv00 : uv11;
+    out_oct = has_norm ? FetchFullOctNormal(norm_uv, n_sz, n_max) : vec2(2.0);
+
     const float d_min = min(d0, d1);
     const float d_tol = max((1.0 - d_min) * 0.16, 2e-4);
     if (abs(d0 - d1) <= d_tol) {
@@ -118,10 +169,8 @@ vec4 Reduce2x2(vec4 a, vec4 b, vec4 c, vec4 d) {
     return vec4(rad, inv_d);
 }
 
-vec3 FetchWorldNormal(vec2 uv) {
-    const vec3 raw = textureLod(sampler2D(src_tex2, linear_samp), uv, 0.0).rgb * 2.0 - 1.0;
-    const float len2 = dot(raw, raw);
-    return (len2 > 1e-6) ? (raw * inversesqrt(len2)) : vec3(0.0);
+vec3 FetchHalfOctNormal(ivec2 coord) {
+    return OctDecode(texelFetch(src_tex2, coord, 0).rg);
 }
 
 void main() {
@@ -129,30 +178,40 @@ void main() {
         const uint lx = gl_LocalInvocationID.x;
         const uint ly = gl_LocalInvocationID.y;
         const uvec2 wg = gl_WorkGroupID.xy;
+        const bool has_norm = (pc.flags & 1u) != 0u;
         const uint gen_mips = (pc.flags >> 1u) & 7u;
 
         const ivec2 hdr_sz = max(textureSize(src_tex0, 0), ivec2(1));
         const ivec2 d_sz = max(textureSize(src_tex1, 0), ivec2(1));
+        const ivec2 n_sz = has_norm ? max(textureSize(src_tex2, 0), ivec2(1)) : ivec2(1);
 
-        // Mip 0: 32x32 per 16x16 workgroup (2x2 per thread).
+        // Mip 0: 32x32 per 16x16 workgroup (2x2 per thread) + RG16F oct normal packing.
         const uvec2 base0 = wg * 32u + uvec2(lx * 2u, ly * 2u);
         const uvec2 max0 = pc.mip0_size - 1u;
-        const vec4 c00 = SampleHalfResRadDepth(min(base0 + uvec2(0u, 0u), max0), hdr_sz, d_sz);
-        const vec4 c10 = SampleHalfResRadDepth(min(base0 + uvec2(1u, 0u), max0), hdr_sz, d_sz);
-        const vec4 c01 = SampleHalfResRadDepth(min(base0 + uvec2(0u, 1u), max0), hdr_sz, d_sz);
-        const vec4 c11 = SampleHalfResRadDepth(min(base0 + uvec2(1u, 1u), max0), hdr_sz, d_sz);
+        vec2 n00, n10, n01, n11;
+        const vec4 c00 = SampleHalfResRadDepth(min(base0 + uvec2(0u, 0u), max0), hdr_sz, d_sz, n_sz, has_norm, n00);
+        const vec4 c10 = SampleHalfResRadDepth(min(base0 + uvec2(1u, 0u), max0), hdr_sz, d_sz, n_sz, has_norm, n10);
+        const vec4 c01 = SampleHalfResRadDepth(min(base0 + uvec2(0u, 1u), max0), hdr_sz, d_sz, n_sz, has_norm, n01);
+        const vec4 c11 = SampleHalfResRadDepth(min(base0 + uvec2(1u, 1u), max0), hdr_sz, d_sz, n_sz, has_norm, n11);
 
         if (base0.x < pc.mip0_size.x && base0.y < pc.mip0_size.y) {
             imageStore(dst_mip0, ivec2(base0), c00);
+            imageStore(dst_norm_mip0, ivec2(base0), vec4(n00, 0.0, 0.0));
         }
         if (base0.x + 1u < pc.mip0_size.x && base0.y < pc.mip0_size.y) {
-            imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 0u)), c10);
+            const ivec2 q = ivec2(base0 + uvec2(1u, 0u));
+            imageStore(dst_mip0, q, c10);
+            imageStore(dst_norm_mip0, q, vec4(n10, 0.0, 0.0));
         }
         if (base0.x < pc.mip0_size.x && base0.y + 1u < pc.mip0_size.y) {
-            imageStore(dst_mip0, ivec2(base0 + uvec2(0u, 1u)), c01);
+            const ivec2 q = ivec2(base0 + uvec2(0u, 1u));
+            imageStore(dst_mip0, q, c01);
+            imageStore(dst_norm_mip0, q, vec4(n01, 0.0, 0.0));
         }
         if (base0.x + 1u < pc.mip0_size.x && base0.y + 1u < pc.mip0_size.y) {
-            imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 1u)), c11);
+            const ivec2 q = ivec2(base0 + uvec2(1u, 1u));
+            imageStore(dst_mip0, q, c11);
+            imageStore(dst_norm_mip0, q, vec4(n11, 0.0, 0.0));
         }
 
         if (gen_mips < 2u) {
@@ -200,9 +259,6 @@ void main() {
         return;
     }
 
-    // Modes 2 & 3: Depth + Normal-Aware 3x3 A-Trous Bilateral Wavelet Denoiser.
-    // Pass 1 (mode == 2): stride 1 with fused single-loop neighborhood firefly guard.
-    // Pass 2 (mode == 3): stride 3 for velvety wide room-bounce diffusion with crisp 90-deg corners.
     const uvec2 px = gl_GlobalInvocationID.xy;
     if (px.x >= pc.mip0_size.x || px.y >= pc.mip0_size.y) {
         return;
@@ -216,64 +272,145 @@ void main() {
     }
 
     const bool has_norm = (pc.flags & 1u) != 0u;
-    const vec2 uv_c = (vec2(p) + 0.5) * pc.inv_mip0;
-    const vec3 N_c = has_norm ? FetchWorldNormal(uv_c) : vec3(0.0);
+    const vec3 N_c = has_norm ? FetchHalfOctNormal(p) : vec3(0.0);
     const bool valid_norm = has_norm && (dot(N_c, N_c) > 0.5);
-
-    const int stride = (pc.mode == 2u) ? 1 : 3;
-    const float depth_sharp = (pc.mode == 2u) ? 34.0 : 48.0;
     const float rcp_inv_d_c = 1.0 / inv_d_c;
-    const vec4 center = texelFetch(src_tex0, p, 0);
 
-    const float k_w[3] = float[3](0.60, 1.0, 0.60);
+    // Mode 2: Half-Res 2x1 Checkerboard Bilateral Reconstruction + Firefly Guard.
+    // Every traced pixel satisfies ((x + y) & 1) == 0.
+    // - Even pixels (traced): filter center + 4 traced diagonals (5 taps) + 2.4-sigma outlier clamp.
+    // - Odd pixels (untraced): reconstruct from 4 traced orthogonals (4 taps) + best-neighbor fallback.
+    // Strictly skips out-of-bounds neighbors so clamping can NEVER read an untraced border texel.
+    if (pc.mode == 2u) {
+        const bool is_traced = (((p.x + p.y) & 1) == 0);
+        if (is_traced) {
+            const ivec2 diag[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+            const vec4 center = texelFetch(src_tex0, p, 0);
+            vec4 nb_acc = vec4(0.0);
+            float nb_w = 0.0;
+            vec3 m1 = vec3(0.0);
+            vec3 m2 = vec3(0.0);
+            float stat_w = 0.0;
+
+            for (int i = 0; i < 4; ++i) {
+                const ivec2 q = p + diag[i];
+                if (q.x < 0 || q.x > max_p.x || q.y < 0 || q.y > max_p.y) {
+                    continue;
+                }
+                const float inv_d_q = texelFetch(src_tex1, q, 0).a;
+                if (inv_d_q <= 5e-5) {
+                    continue;
+                }
+                const float dz = abs(inv_d_q - inv_d_c) * rcp_inv_d_c;
+                float w = 0.65 * exp(-dz * dz * 30.0);
+                if (valid_norm && w > 0.015) {
+                    const vec3 N_q = FetchHalfOctNormal(q);
+                    if (dot(N_q, N_q) > 0.5) {
+                        const float nd = max(dot(N_c, N_q), 0.0);
+                        const float nd2 = nd * nd;
+                        w *= nd2 * nd2 * nd2;
+                    }
+                }
+                if (w > 1e-4) {
+                    const vec4 s = texelFetch(src_tex0, q, 0);
+                    nb_acc += s * w;
+                    nb_w += w;
+                    if (w > 0.10) {
+                        m1 += s.rgb * w;
+                        m2 += (s.rgb * s.rgb) * w;
+                        stat_w += w;
+                    }
+                }
+            }
+
+            vec4 c_use = center;
+            if (stat_w > 0.25) {
+                const vec3 mu = m1 / stat_w;
+                const vec3 sigma = sqrt(max(m2 / stat_w - mu * mu, vec3(0.0)));
+                c_use.rgb = min(center.rgb, mu + sigma * 2.4 + vec3(0.18));
+            }
+            const vec4 out_val = (c_use + nb_acc) / (1.0 + nb_w);
+            imageStore(dst_mip0, p, max(out_val, vec4(0.0)));
+            return;
+        }
+
+        const ivec2 ortho[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        vec4 nb_acc = vec4(0.0);
+        float nb_w = 0.0;
+        float best_score = 1e9;
+        vec4 best_val = vec4(0.0);
+
+        for (int i = 0; i < 4; ++i) {
+            const ivec2 q = p + ortho[i];
+            if (q.x < 0 || q.x > max_p.x || q.y < 0 || q.y > max_p.y) {
+                continue;
+            }
+            const float inv_d_q = texelFetch(src_tex1, q, 0).a;
+            if (inv_d_q <= 5e-5) {
+                continue;
+            }
+            const vec4 s = texelFetch(src_tex0, q, 0);
+            const float dz = abs(inv_d_q - inv_d_c) * rcp_inv_d_c;
+            float nw = 1.0;
+            if (valid_norm) {
+                const vec3 N_q = FetchHalfOctNormal(q);
+                if (dot(N_q, N_q) > 0.5) {
+                    const float nd = max(dot(N_c, N_q), 0.0);
+                    const float nd2 = nd * nd;
+                    nw = nd2 * nd2 * nd2;
+                }
+            }
+            const float score = dz + (1.0 - nw) * 0.25;
+            if (score < best_score) {
+                best_score = score;
+                best_val = s;
+            }
+            const float w = exp(-dz * dz * 32.0) * max(nw, 0.01);
+            if (w > 1e-4) {
+                nb_acc += s * w;
+                nb_w += w;
+            }
+        }
+
+        const vec4 out_val = (nb_w > 1e-4) ? (nb_acc / nb_w) : best_val;
+        imageStore(dst_mip0, p, max(out_val, vec4(0.0)));
+        return;
+    }
+
+    // Mode 3: Full Half-Res Depth + OctNormal 3x3 A-Trous Pass 2 (stride = 3).
+    // Wide velvety diffuse room smoothing using L2-resident RG16F half-res normals.
+    const vec4 center = texelFetch(src_tex0, p, 0);
+    const float k_w[3] = float[3](0.65, 1.0, 0.65);
     vec4 nb_acc = vec4(0.0);
     float nb_w = 0.0;
-    vec3 m1 = vec3(0.0);
-    vec3 m2 = vec3(0.0);
-    float stat_w = 0.0;
 
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) {
                 continue;
             }
-            const ivec2 q = clamp(p + ivec2(dx, dy) * stride, ivec2(0), max_p);
+            const ivec2 q = clamp(p + ivec2(dx, dy) * 3, ivec2(0), max_p);
             const float inv_d_q = texelFetch(src_tex1, q, 0).a;
             if (inv_d_q <= 5e-5) {
                 continue;
             }
             const float dz = abs(inv_d_q - inv_d_c) * rcp_inv_d_c;
-            float w = (k_w[dx + 1] * k_w[dy + 1]) * exp(-dz * dz * depth_sharp);
+            float w = (k_w[dx + 1] * k_w[dy + 1]) * exp(-dz * dz * 44.0);
             if (valid_norm && w > 0.02) {
-                const vec3 N_q = FetchWorldNormal((vec2(q) + 0.5) * pc.inv_mip0);
+                const vec3 N_q = FetchHalfOctNormal(q);
                 if (dot(N_q, N_q) > 0.5) {
                     const float nd = max(dot(N_c, N_q), 0.0);
                     const float nd2 = nd * nd;
-                    w *= nd2 * nd2 * nd2; // pow(nd, 6): stops GI bleed across 90-deg walls/floors
+                    w *= nd2 * nd2 * nd2;
                 }
             }
             if (w > 1e-4) {
-                const vec4 s = texelFetch(src_tex0, q, 0);
-                nb_acc += s * w;
+                nb_acc += texelFetch(src_tex0, q, 0) * w;
                 nb_w += w;
-                if (pc.mode == 2u && w > 0.12) {
-                    m1 += s.rgb * w;
-                    m2 += (s.rgb * s.rgb) * w;
-                    stat_w += w;
-                }
             }
         }
     }
 
-    vec4 c_use = center;
-    if (pc.mode == 2u && stat_w > 0.5) {
-        const vec3 mu = m1 / stat_w;
-        const vec3 sigma = sqrt(max(m2 / stat_w - mu * mu, vec3(0.0)));
-        // Gentle 2.2-sigma outlier suppression preserves bright local lantern/torch bounce while
-        // preventing isolated single-ray firefly dots.
-        c_use.rgb = min(center.rgb, mu + sigma * 2.2 + vec3(0.15));
-    }
-
-    const vec4 out_val = (c_use + nb_acc) / (1.0 + nb_w);
+    const vec4 out_val = (center + nb_acc) / (1.0 + nb_w);
     imageStore(dst_mip0, p, max(out_val, vec4(0.0)));
 }

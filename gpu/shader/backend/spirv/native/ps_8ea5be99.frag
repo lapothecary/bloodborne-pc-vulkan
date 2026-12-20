@@ -79,7 +79,9 @@ mat2x3 eval_spot_light(
     vec3 spec = vec3(0.0);
     if (s2f(base + 15u) > 0.0) {
         float inv_r2 = 1.0 / (r * r);
-        atten_d = max(0.0, (1.0 / max(d2, 1.17549435e-38)) - inv_r2) * cone_c;
+        float r0_2 = min(0.0625, 0.25 / max(inv_r2, 1e-6));
+        float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-30);
+        atten_d = max(0.0, (1.0 / d2_eff) - inv_r2) * cone_c;
         float atten_s = (1.0 - clamp(d2 * inv_r2, 0.0, 1.0)) * cone_c;
         if (NdotL_c > 0.0 && atten_s > 0.0) {
             vec3 H = (-neg_V + L_dir) * safe_rsq(dot(-neg_V + L_dir, -neg_V + L_dir));

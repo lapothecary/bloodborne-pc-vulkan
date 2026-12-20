@@ -114,6 +114,7 @@ private:
     bool logged_postfx_fusion = false;
 
     vk::UniqueSampler linear_sampler;
+    vk::UniqueSampler trilinear_sampler;
     vk::UniqueSampler bloom_border_sampler;
     VideoCore::HostImage dummy_lut3d;
     vk::UniqueImageView dummy_lut3d_view;
@@ -143,6 +144,8 @@ private:
     vk::UniqueImageView ssgi_raw_view;
     VideoCore::HostImage ssgi_denoise_img;
     vk::UniqueImageView ssgi_denoise_view;
+    VideoCore::HostImage ssgi_norm_img;
+    vk::UniqueImageView ssgi_norm_view;
     vk::Extent2D ssgi_half_extent{};
 
     VideoCore::HostImage mb_vel_img;

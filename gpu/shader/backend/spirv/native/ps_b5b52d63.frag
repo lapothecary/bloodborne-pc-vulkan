@@ -70,7 +70,10 @@ void eval_shadowed_point_light(
 ) {
     vec3 L_vec = -pos_v + vec3(s2f(base + 0u), s2f(base + 1u), s2f(base + 2u));
     float d2 = dot(L_vec, L_vec);
-    float atten_d = max(0.0, (1.0 / max(d2, 1.17549435e-38)) - s2f(base + 3u));
+    float inv_r2 = s2f(base + 3u);
+    float r0_2 = min(0.0625, 0.25 / max(inv_r2, 1e-6));
+    float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-30);
+    float atten_d = max(0.0, (1.0 / d2_eff) - inv_r2);
     float atten_s = 1.0 - clamp(s2f(base + 3u) * d2, 0.0, 1.0);
     vec3 L_dir = L_vec * safe_rsq(d2);
     float NdotL = dot(N, L_dir);

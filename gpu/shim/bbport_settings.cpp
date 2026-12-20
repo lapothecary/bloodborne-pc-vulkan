@@ -484,8 +484,9 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.native_postfx = i != 0;
         v.native_postfx_tuning_chosen = true;
     } else if (key == "native_postfx_tuning") {
-        float bi = 1.00f, bt = 1.00f, mb = 1.00f, df = 1.00f, dd = 1.00f;
-        const int parsed = std::sscanf(value.c_str(), "%f,%f,%f,%f,%f", &bi, &bt, &mb, &df, &dd);
+        float bi = 1.00f, bt = 1.00f, mb = 1.00f, df = 1.00f, dd = 1.00f, ci = 1.00f, cf = 0.55f;
+        const int parsed =
+            std::sscanf(value.c_str(), "%f,%f,%f,%f,%f,%f,%f", &bi, &bt, &mb, &df, &dd, &ci, &cf);
         if (parsed >= 4) {
             // Migrate legacy pre-tonemap v1.2.5 default pair (0.250, 2.50) to exact 1.00x parity.
             if (std::abs(bi - 0.25f) < 0.005f && std::abs(bt - 2.50f) < 0.02f) {
@@ -500,10 +501,25 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             v.native_mb_obj_boost = Clamp(mb, 0.25f, 4.00f);
             v.native_dof_strength = Clamp(df, 0.00f, 3.00f);
             v.native_dof_distance = (parsed >= 5) ? Clamp(dd, 0.25f, 3.00f) : 1.00f;
+            if (parsed >= 6) {
+                const float clamped_ci = Clamp(ci, 0.00f, 2.00f);
+                if (clamped_ci <= 1e-4f) {
+                    v.effects[0] = false;
+                    v.native_ca_intensity = 1.00f;
+                } else {
+                    v.native_ca_intensity = clamped_ci;
+                }
+            }
+            if (parsed >= 7) {
+                v.native_ca_falloff = Clamp(cf, 0.00f, 1.00f);
+            }
             v.native_postfx_tuning_chosen = true;
         }
     } else if (key == "native_dof_mode") {
         v.native_dof_mode = std::clamp(i, 0, 1);
+        v.native_postfx_tuning_chosen = true;
+    } else if (key == "native_ca_mode") {
+        v.native_ca_mode = std::clamp(i, 0, 1);
         v.native_postfx_tuning_chosen = true;
     } else if (key == "native_mb_debug_vis") {
         v.native_mb_debug_vis = i != 0;
@@ -727,6 +743,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.pcss_shadows = (value != "0" && value != "false" && value != "off");
     } else if (key == "ssgi_enabled") {
         v.ssgi_enabled = (value != "0" && value != "false" && value != "off");
+    } else if (key == "ssgi_intensity") {
+        v.ssgi_intensity = std::clamp(f, 0.0f, 2.0f);
     } else if (key == "native_postfx") {
         v.native_postfx = (value != "0" && value != "false" && value != "off");
     } else if (key == "fire_heat_haze") {
@@ -1806,15 +1824,19 @@ void Save() {
                                fixed(v.xpbd_damping.load(), 3));
     }
     if (v.native_postfx_tuning_chosen.load() || !v.native_postfx.load() ||
-        v.native_mb_debug_vis.load() || v.native_dof_mode.load() != 0) {
+        v.native_mb_debug_vis.load() || v.native_dof_mode.load() != 0 ||
+        v.native_ca_mode.load() != 0) {
         put("native_postfx", flag(v.native_postfx.load()));
         put("native_postfx_tuning",
             fixed(v.native_bloom_intensity.load(), 3) + "," +
                 fixed(v.native_bloom_threshold.load(), 2) + "," +
                 fixed(v.native_mb_obj_boost.load(), 2) + "," +
                 fixed(v.native_dof_strength.load(), 2) + "," +
-                fixed(v.native_dof_distance.load(), 2));
+                fixed(v.native_dof_distance.load(), 2) + "," +
+                fixed(v.native_ca_intensity.load(), 2) + "," +
+                fixed(v.native_ca_falloff.load(), 2));
         put("native_dof_mode", std::to_string(std::clamp(v.native_dof_mode.load(), 0, 1)));
+        put("native_ca_mode", std::to_string(std::clamp(v.native_ca_mode.load(), 0, 1)));
         put("native_mb_debug_vis", flag(v.native_mb_debug_vis.load()));
     }
     put("control_type", ControlTypeName(v.control_type.load()));
@@ -1876,6 +1898,12 @@ void Save() {
     }
     put("pcss_shadows", flag(v.pcss_shadows.load()));
     put("ssgi_enabled", flag(v.ssgi_enabled.load()));
+    {
+        char ssgi_buf[16];
+        std::snprintf(ssgi_buf, sizeof(ssgi_buf), "%.2f",
+                      double(std::clamp(v.ssgi_intensity.load(), 0.0f, 2.0f)));
+        put("ssgi_intensity", ssgi_buf);
+    }
     put("fire_heat_haze", flag(v.fire_heat_haze.load()));
     auto mb_level_name = [](int lvl) -> const char* {
         switch (std::clamp(lvl, 0, 3)) {

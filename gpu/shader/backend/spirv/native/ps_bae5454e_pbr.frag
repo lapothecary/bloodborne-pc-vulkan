@@ -139,7 +139,9 @@ void main() {
     mediump vec3 spec_contrib;
     if (s2f(d1 + 15u) > 0.0) {
         float cone_att = radial;
-        att_diff = max(0.0, (1.0 / max(d2, 1e-30)) - inv_r2) * cone_att;
+        float r0_2 = min(0.0625, 0.25 / max(inv_r2, 1e-6));
+        float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-30);
+        att_diff = max(0.0, (1.0 / d2_eff) - inv_r2) * cone_att;
         mediump float att_spec = (1.0 - clamp(d2 * inv_r2, 0.0, 1.0)) * cone_att;
         vec3 H_raw = L + V;
         vec3 H = H_raw * safe_rsq(dot(H_raw, H_raw));

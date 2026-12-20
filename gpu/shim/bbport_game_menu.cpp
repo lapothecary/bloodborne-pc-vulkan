@@ -505,8 +505,42 @@ int ActiveDisplayMaxScroll() {
     return std::max(0, ActiveDisplayItemCount() - ActiveDisplaySlotCount());
 }
 constexpr int EffectsSlotCount = 11; ///< 11 visible rows per screen in Effects
-constexpr int TotalEffectsItems = 13;
-constexpr int MaxEffectsScroll = TotalEffectsItems - EffectsSlotCount;
+enum EffectsItemId : int {
+    FxCa = 0,
+    FxDof = 1,
+    FxMbCam = 2,
+    FxMbObj = 3,
+    FxSsao = 4,
+    FxDynShadows = 5,
+    FxSsr = 6,
+    FxBloom = 7,
+    FxGtao = 8,
+    FxContactShadows = 9,
+    FxPcss = 10,
+    FxSsgi = 11,
+    FxHeatHaze = 12,
+    FxCaStyle = 13,   ///< Conditional row shown only when FxCa > 0%: Default / Optical
+    TotalEffectsItems = 14,
+};
+inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
+    int n = 0;
+    out[n++] = FxCa;
+    if (BbSettings::EffectiveCaPercent() > 0) {
+        out[n++] = FxCaStyle;
+    }
+    for (int id = FxDof; id <= FxHeatHaze; ++id) {
+        if (id == FxGtao) continue; // Unified into FxSsao (Off / Default / Enhanced)
+        out[n++] = id;
+    }
+    return n;
+}
+inline int ActiveEffectsItemCount() {
+    int tmp[TotalEffectsItems];
+    return BuildVisibleEffectsList(tmp);
+}
+inline int MaxEffectsScroll() {
+    return std::max(0, ActiveEffectsItemCount() - EffectsSlotCount);
+}
 constexpr int MaxChoicesPerSlot = 24;
 constexpr int DefaultResetSentinel = -999;
 std::array<DynamicText, 1 + OutputSlots + 3 * ControlsSlotCount + 3 * DisplaySlotCount + 3 * EffectsSlotCount +
@@ -2169,9 +2203,24 @@ void ReconcileNativeOptionsOnLoad(BbMenuEngine::CSOptionsData* opt) {
         }
     };
 
-    sync_u8(BbSettings::Values::NativeBgmVolume, s.bgm_volume, opt->music_volume, 0, 10);
-    sync_u8(BbSettings::Values::NativeSeVolume, s.se_volume, opt->se_volume, 0, 10);
-    sync_u8(BbSettings::Values::NativeVoiceVolume, s.voice_volume, opt->voice_volume, 0, 10);
+    constexpr u32 kAudioVolBits = BbSettings::Values::NativeBgmVolume |
+                                  BbSettings::Values::NativeSeVolume |
+                                  BbSettings::Values::NativeVoiceVolume;
+    if ((mask & kAudioVolBits) == 0u &&
+        opt->music_volume == 10 && opt->se_volume == 10 && opt->voice_volume == 10) {
+        // Fresh PS4 save defaults to deafening 10/10/10; start new PC installs at a comfortable 5/5/5.
+        opt->music_volume = 5;
+        opt->se_volume = 5;
+        opt->voice_volume = 5;
+        s.bgm_volume.store(5, std::memory_order_relaxed);
+        s.se_volume.store(5, std::memory_order_relaxed);
+        s.voice_volume.store(5, std::memory_order_relaxed);
+        modified_opt = true;
+    } else {
+        sync_u8(BbSettings::Values::NativeBgmVolume, s.bgm_volume, opt->music_volume, 0, 10);
+        sync_u8(BbSettings::Values::NativeSeVolume, s.se_volume, opt->se_volume, 0, 10);
+        sync_u8(BbSettings::Values::NativeVoiceVolume, s.voice_volume, opt->voice_volume, 0, 10);
+    }
     sync_bool(BbSettings::Values::NativeSubtitles, s.subtitles, opt->subtitles, false);
     sync_bool(BbSettings::Values::NativeDisplayHud, s.display_hud, opt->hud_display, false);
     sync_u8(BbSettings::Values::NativeGameBrightness, s.game_brightness, opt->brightness, 0, 10);
@@ -4012,8 +4061,8 @@ struct EffectsItemMeta {
 
 constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
     {"Chromatic Aberration", "Хром. аберрация",
-     "Red-blue color fringing near screen edges (turning it off makes the image cleaner)",
-     "Красно-синяя окантовка по краям кадра (отключение делает картинку заметно чище)", false},
+     "Color fringing intensity near screen edges (0% = Off, default 100%, range 0..200%, step 10%)",
+     "Интенсивность хром. аберрации (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)", false},
     {"Depth of Field (DoF)", "Глубина резкости (DoF)",
      "Cinematic background blur for objects outside the camera focus plane",
      "Кинематографическое размытие дальнего фона и объектов вне фокуса камеры", true},
@@ -4023,9 +4072,9 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
     {"Object Motion Blur", "Размытие объектов",
      "Per-object velocity blur for characters, weapons, and cloth (Off / Low / Default / High — Off saves CPU)",
      "Пообъектное размытие персонажей, оружия и плащей (Выкл / Низкий / Стандарт / Высокий — Выкл экономит CPU)", true},
-    {"Ambient Occlusion (SSAO)", "Затенение SSAO",
-     "Soft contact shading in corners, cobblestones, and cloth folds (adds depth)",
-     "Мягкое контактное затенение в углах, щелях брусчатки и складках одежды", true},
+    {"Ambient Occlusion", "Затенение AO",
+     "Off / Default (classic SSAO) / Enhanced (Vulkan 1.3 3-slice XeGTAO + Specular AO)",
+     "Выкл / Стандарт (обычный SSAO) / Улучшенный (Vulkan 1.3 XeGTAO + Specular AO)", true},
     {"Dynamic Shadows", "Динамические тени",
      "Real-time shadows cast by lanterns, torches, bonfires, and gunfire",
      "Тени в реальном времени от фонарей, факелов, костров и выстрелов", true},
@@ -4035,9 +4084,9 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
     {"Bloom", "Свечение (Bloom)",
      "Bloom glow intensity (0% = Off, default 100%, range 0..250%, step 10%)",
      "Интенсивность свечения Bloom (0% — выкл, по умолч. 100%, диапазон 0..250%, шаг 10%)", true},
-    {"Enhanced GTAO / SSAO", "Улучшенный GTAO / SSAO",
-     "Vulkan 1.3 Remaster: Interleaved Gradient Noise (no 64x64 grid) + fine micro-crevice AO",
-     "Ремастер Vulkan 1.3: убирает сетку шума 64x64 от PS4 и добавляет микро-затенение складок", true},
+    {"Ground-Truth AO (XeGTAO)", "Улучшенный GTAO (XeGTAO)",
+     "Vulkan 1.3 Remaster: 3-slice horizon-based XeGTAO + Lagarde Specular AO (deep crevices, zero halos)",
+     "Ремастер Vulkan 1.3: горизонтный XeGTAO (3 среза) + Specular AO (глубокие тени в щелях и без ореолов)", true},
     {"Contact Micro-Shadows", "Контактные микро-тени",
      "Vulkan 1.3 Remaster: 12-tap Golden-Angle Vogel soft PCF + 8-step screen-space contact shadows",
      "Ремастер Vulkan 1.3: мягкие тени (12-Tap Vogel PCF) и трассировка контактных микро-теней", true},
@@ -4045,19 +4094,28 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Vulkan 1.3 Remaster: physical contact-hardening soft shadows for 4K sun/moon CSM and torch/lantern VSM",
      "Ремастер Vulkan 1.3: физически мягкие тени PCSS (чёткие у основания, мягкие вдали) для луны, факелов и костров", true},
     {"Screen-Space GI (SSGI)", "Отражённый свет (SSGI)",
-     "Vulkan 1.3 Remaster: denoised horizon-based indirect bounce lighting from fire, candles, lanterns, and sky",
-     "Ремастер Vulkan 1.3: мягкий отражённый свет (SSGI) от костров, свечей, фонарей и неба на камни и одежду", false},
+     "Indirect bounce lighting intensity (0% = Off, default 100%, range 0..200%, step 10%)",
+     "Интенсивность отражённого света SSGI (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)", false},
     {"Fire Heat Haze", "Тепловое марево огня",
      "Vulkan 1.3 Remaster: subtle convective hot-air refraction rising above bonfires and torches",
      "Ремастер Vulkan 1.3: мягкое конвекционное дрожание горячего воздуха над кострами и факелами", true},
+    {"Chromatic Aberration Type", "Тип хром. аберрации",
+     "Default: classic linear dispersion. Optical: razor-sharp center with smooth radial 5/7-tap spectral edges",
+     "Стандарт: классический линейный сдвиг. Оптическая: чистый центр и плавный радиальный 5/7-tap спектр по краям", false},
 };
+
+int ResolveEffectsItem(int slot) {
+    int list[TotalEffectsItems];
+    const int cnt = BuildVisibleEffectsList(list);
+    return list[std::clamp(effects_scroll + slot, 0, cnt - 1)];
+}
 
 constexpr int EffectsItemToEffectIdx(int item_idx) {
     switch (item_idx) {
-    case 0: return 0; // effect_chromatic_aberration
+    // 0 = Chromatic Aberration (0..200% optical spectral lens slider, step 10%, default Off)
     case 1: return 1; // effect_dof
     // 2 = Camera Motion Blur, 3 = Object Motion Blur (4-level Off/Low/Default/High)
-    case 4: return 3; // effect_ssao
+    // 4 = Ambient Occlusion (3-level Off/Default/Enhanced via classic SSAO / Vulkan 1.3 XeGTAO)
     case 5: return 5; // effect_dynamic_shadows (4 is effect_game_aa)
     // 6 = SSR Reflections (3-level Off/Standard/Ultra via Native Vulkan 1.3 Compute Hi-Z SSR)
     // 7 = Bloom Intensity (0..250% slider, step 10%, default 100% via NativePostFX + Yebis2 toggle)
@@ -4070,15 +4128,18 @@ bool GetEffectsItemActive(int item_idx) {
     const int e = EffectsItemToEffectIdx(item_idx);
     if (e >= 0) return s.effects[e].load();
     switch (item_idx) {
+    case 0: return BbSettings::EffectiveCaPercent() > 0;
     case 2: return s.motion_blur_camera.load() > 0;
     case 3: return s.motion_blur_object.load() > 0;
+    case 4: return BbSettings::EffectiveAoMode() > 0;
     case 6: return BbSettings::EffectiveSsrMode() > 0;
     case 7: return BbSettings::EffectiveBloomPercent() > 0;
-    case 8: return s.ssao_quality.load();
+    case 8: return BbSettings::EffectiveAoMode() >= 2;
     case 9: return s.contact_shadows.load();
     case 10: return s.pcss_shadows.load();
-    case 11: return s.ssgi_enabled.load();
-    case 12: return s.fire_heat_haze.load();
+    case 11: return BbSettings::EffectiveSsgiPercent() > 0;
+    case FxHeatHaze: return s.fire_heat_haze.load();
+    case FxCaStyle: return s.native_ca_mode.load() != 0;
     default: return false;
     }
 }
@@ -4099,6 +4160,20 @@ void SyncSsrLegacyFlag() {
     bytes[FirstEffect + 6] = u8(on ? 1 : 0);
 }
 
+void SyncSsaoLegacyFlag() {
+    const bool on = BbSettings::EffectiveAoMode() > 0;
+    values[FirstEffect + 3] = on ? 1 : 0;
+    applied[FirstEffect + 3] = on ? 1 : 0;
+    bytes[FirstEffect + 3] = u8(on ? 1 : 0);
+}
+
+void SyncCaLegacyFlag() {
+    const bool on = BbSettings::EffectiveCaPercent() > 0;
+    values[FirstEffect + 0] = on ? 1 : 0;
+    applied[FirstEffect + 0] = on ? 1 : 0;
+    bytes[FirstEffect + 0] = u8(on ? 1 : 0);
+}
+
 void SyncBloomLegacyFlag() {
     const bool on = BbSettings::EffectiveBloomPercent() > 0;
     values[FirstEffect + 7] = on ? 1 : 0;
@@ -4116,6 +4191,10 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
         bytes[FirstEffect + e] = u8(active ? 1 : 0);
     } else {
         switch (item_idx) {
+        case 0:
+            BbSettings::SetCaPercent(active ? BbSettings::CaPercentDefault : 0);
+            SyncCaLegacyFlag();
+            break;
         case 2:
             s.motion_blur_camera = active ? 2 : 0; // Default when Reset to Defaults runs
             SyncMotionBlurLegacyFlag();
@@ -4123,6 +4202,10 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
         case 3:
             s.motion_blur_object = active ? 2 : 0; // Default when Reset to Defaults runs
             SyncMotionBlurLegacyFlag();
+            break;
+        case 4:
+            BbSettings::SetAoMode(active ? 2 : 0); // Enhanced (XeGTAO) when Reset to Defaults runs
+            SyncSsaoLegacyFlag();
             break;
         case 6:
             BbSettings::SetSsrMode(active ? 1 : 0); // Standard when Reset to Defaults runs
@@ -4132,11 +4215,14 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
             BbSettings::SetBloomPercent(active ? 100 : 0);
             SyncBloomLegacyFlag();
             break;
-        case 8: s.ssao_quality = active; break;
+        case 8: break; // Unified into FxSsao (case 4)
         case 9: s.contact_shadows = active; break;
         case 10: s.pcss_shadows = active; break;
-        case 11: s.ssgi_enabled = active; break;
-        case 12: s.fire_heat_haze = active; break;
+        case 11:
+            BbSettings::SetSsgiPercent(active ? BbSettings::SsgiPercentDefault : 0);
+            break;
+        case FxHeatHaze: s.fire_heat_haze = active; break;
+        case FxCaStyle: s.native_ca_mode = active ? 1 : 0; break;
         default: break;
         }
     }
@@ -4155,8 +4241,16 @@ int GetMotionBlurItemChoiceIdx(int item_idx) {
 
 void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_selected_idx) {
     out_choices.clear();
-    const int item_idx = std::clamp(effects_scroll + slot, 0, TotalEffectsItems - 1);
+    const int item_idx = ResolveEffectsItem(slot);
     const u32 base_id = EffectsSlotChoices + u32(slot * 4);
+    if (item_idx == FxCaStyle) {
+        SetDynamic(base_id + 0, "Default", "Стандарт");
+        SetDynamic(base_id + 1, "Optical", "Оптическая");
+        out_choices.push_back(base_id + 0);
+        out_choices.push_back(base_id + 1);
+        out_selected_idx = (BbSettings::Get().native_ca_mode.load(std::memory_order_relaxed) != 0) ? 1 : 0;
+        return;
+    }
     if (item_idx == 2 || item_idx == 3) {
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "Low", "Низкий");
@@ -4169,6 +4263,16 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_selected_idx = GetMotionBlurItemChoiceIdx(item_idx);
         return;
     }
+    if (item_idx == 4) {
+        SetDynamic(base_id + 0, "Off", "Выкл");
+        SetDynamic(base_id + 1, "Default", "Стандарт");
+        SetDynamic(base_id + 2, "Enhanced", "Улучшенный");
+        out_choices.push_back(base_id + 0);
+        out_choices.push_back(base_id + 1);
+        out_choices.push_back(base_id + 2);
+        out_selected_idx = BbSettings::EffectiveAoMode();
+        return;
+    }
     if (item_idx == 6) {
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "Standard", "Стандарт");
@@ -4179,8 +4283,8 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_selected_idx = BbSettings::EffectiveSsrMode();
         return;
     }
-    if (item_idx == 7) {
-        // Rendered via native Scaleform `Widgets/Slider` (0..250%, step 10%).
+    if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi) {
+        // Rendered via native Scaleform `Widgets/Slider` (CA/SSGI: 0..200%, Bloom: 0..250%, step 10%).
         out_choices.push_back(EffectsSlotVal + u32(slot));
         out_selected_idx = 0;
         return;
@@ -4193,14 +4297,27 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
 }
 
 void RefreshEffectsSlotTexts(int slot) {
-    const int item_idx = std::clamp(effects_scroll + slot, 0, TotalEffectsItems - 1);
+    const int item_idx = ResolveEffectsItem(slot);
     const auto& meta = EffectsItems[item_idx];
     SetDynamic(EffectsSlotName + u32(slot), meta.name_en, meta.name_ru);
     SetDynamic(EffectsSlotHelp + u32(slot), meta.help_en, meta.help_ru);
+    if (item_idx == FxCaStyle) {
+        const bool opt = BbSettings::Get().native_ca_mode.load(std::memory_order_relaxed) != 0;
+        SetDynamic(EffectsSlotVal + u32(slot), opt ? "Optical" : "Default",
+                   opt ? "Оптическая" : "Стандарт");
+        return;
+    }
     if (item_idx == 2 || item_idx == 3) {
         const int idx = GetMotionBlurItemChoiceIdx(item_idx);
         static constexpr const char* kEn[4] = {"Off", "Low", "Default", "High"};
         static constexpr const char* kRu[4] = {"Выкл", "Низкий", "Стандарт", "Высокий"};
+        SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
+        return;
+    }
+    if (item_idx == 4) {
+        const int idx = std::clamp(BbSettings::EffectiveAoMode(), 0, 2);
+        static constexpr const char* kEn[3] = {"Off", "Default", "Enhanced"};
+        static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Улучшенный"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4209,6 +4326,17 @@ void RefreshEffectsSlotTexts(int slot) {
         static constexpr const char* kEn[3] = {"Off", "Standard", "Ultra"};
         static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Ультра"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
+        return;
+    }
+    if (item_idx == FxCa) {
+        const int pct = BbSettings::EffectiveCaPercent();
+        const std::string en_help = fmt::format(
+            "Chromatic aberration intensity: {}% (0% = Off, default 100%, range 0..200%, step 10%)", pct);
+        const std::string ru_help = fmt::format(
+            "Интенсивность хром. аберрации: {}% (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)", pct);
+        SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
+        const std::string lbl = fmt::format("{}%", pct);
+        SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
         return;
     }
     if (item_idx == 7) {
@@ -4222,17 +4350,42 @@ void RefreshEffectsSlotTexts(int slot) {
         SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
         return;
     }
+    if (item_idx == FxSsgi) {
+        const int pct = BbSettings::EffectiveSsgiPercent();
+        const std::string en_help = fmt::format(
+            "Indirect bounce lighting (SSGI): {}% (0% = Off, default 100%, range 0..200%, step 10%)", pct);
+        const std::string ru_help = fmt::format(
+            "Отражённый свет (SSGI): {}% (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)", pct);
+        SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
+        const std::string lbl = fmt::format("{}%", pct);
+        SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
+        return;
+    }
     const bool on = GetEffectsItemActive(item_idx);
     SetDynamic(EffectsSlotVal + u32(slot), on ? "On" : "Off", on ? "Вкл" : "Выкл");
 }
 
 void SyncEffectsSlotSliderWidget(u8* row, int slot, bool is_focused, int* out_mouse_target = nullptr) {
-    const int item_idx = std::clamp(effects_scroll + slot, 0, TotalEffectsItems - 1);
-    if (item_idx == 7) {
+    const int item_idx = ResolveEffectsItem(slot);
+    if (item_idx == FxCa) {
+        SyncPageSlotSliderWidget(active_effects_page, row, slot, BbSettings::EffectiveCaPercent(),
+                                 is_focused, nullptr, out_mouse_target,
+                                 BbSettings::CaPercentMin, BbSettings::CaPercentMax,
+                                 BbSettings::CaPercentStep);
+        return;
+    }
+    if (item_idx == FxBloom) {
         SyncPageSlotSliderWidget(active_effects_page, row, slot, BbSettings::EffectiveBloomPercent(),
                                  is_focused, nullptr, out_mouse_target,
                                  BbSettings::BloomPercentMin, BbSettings::BloomPercentMax,
                                  BbSettings::BloomPercentStep);
+        return;
+    }
+    if (item_idx == FxSsgi) {
+        SyncPageSlotSliderWidget(active_effects_page, row, slot, BbSettings::EffectiveSsgiPercent(),
+                                 is_focused, nullptr, out_mouse_target,
+                                 BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax,
+                                 BbSettings::SsgiPercentStep);
         return;
     }
     SyncPageSlotSliderWidget(active_effects_page, row, slot, -1, is_focused,
@@ -4250,7 +4403,7 @@ void UpdateEffectsSlotRowDisplay(u8* row, int slot) {
 }
 
 void RefreshEffectsPage() {
-    effects_scroll = std::clamp(effects_scroll, 0, MaxEffectsScroll);
+    effects_scroll = std::clamp(effects_scroll, 0, MaxEffectsScroll());
     for (int slot = 0; slot < EffectsSlotCount; ++slot) {
         RefreshEffectsSlotTexts(slot);
     }
@@ -4271,7 +4424,7 @@ void RefreshEffectsPage() {
     }
     BbMenuEngine::SyncPortScrollBar(
         active_effects_page + BbMenuEngine::OptionPageLayout::kRootMovieClip, image_base,
-        effects_scroll, EffectsSlotCount, TotalEffectsItems);
+        effects_scroll, EffectsSlotCount, ActiveEffectsItemCount());
 }
 
 void InitEffectsPage(void* page) {
@@ -4292,11 +4445,25 @@ void InitEffectsPage(void* page) {
     }
     BbMenuEngine::SyncPortScrollBar(
         active_effects_page + BbMenuEngine::OptionPageLayout::kRootMovieClip, image_base,
-        effects_scroll, EffectsSlotCount, TotalEffectsItems);
+        effects_scroll, EffectsSlotCount, ActiveEffectsItemCount());
 }
 
 void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
-    const int item_idx = std::clamp(effects_scroll + slot, 0, TotalEffectsItems - 1);
+    const int item_idx = ResolveEffectsItem(slot);
+    if (item_idx == FxCaStyle) {
+        const int target_mode = (choice_idx != 0) ? 1 : 0;
+        auto& s = BbSettings::Get();
+        const int prev_mode = std::clamp(s.native_ca_mode.load(std::memory_order_relaxed), 0, 1);
+        if (target_mode != prev_mode) {
+            s.native_ca_mode.store(target_mode, std::memory_order_relaxed);
+            s.native_postfx_tuning_chosen = true;
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     if (item_idx == 2 || item_idx == 3) {
         const int clamped = std::clamp(choice_idx, 0, 3);
         auto& s = BbSettings::Get();
@@ -4311,6 +4478,19 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateEffectsSlotRowDisplay(row, slot);
         return;
     }
+    if (item_idx == 4) {
+        const int clamped = std::clamp(choice_idx, 0, 2);
+        if (clamped != BbSettings::EffectiveAoMode()) {
+            BbSettings::SetAoMode(clamped);
+            SyncSsaoLegacyFlag();
+            BbGuestHooks::ApplyGameEffects();
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     if (item_idx == 6) {
         const int clamped = std::clamp(choice_idx, 0, 2);
         if (clamped != BbSettings::EffectiveSsrMode()) {
@@ -4320,6 +4500,34 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
             BbSysInfo::LogSettingsIfChanged();
         }
         RefreshEffectsSlotTexts(slot);
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
+    if (item_idx == FxCa) {
+        const int prev_pct = BbSettings::EffectiveCaPercent();
+        const int target_pct =
+            std::clamp(choice_idx, BbSettings::CaPercentMin, BbSettings::CaPercentMax);
+        const bool visibility_changed = (prev_pct > 0) != (target_pct > 0);
+        if (target_pct != prev_pct) {
+            BbSettings::SetCaPercent(target_pct);
+            SyncCaLegacyFlag();
+            BbGuestHooks::ApplyGameEffects();
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        if (visibility_changed) {
+            RefreshEffectsPage();
+            return;
+        }
+        RefreshEffectsSlotTexts(slot);
+        if (active_effects_page &&
+            ValidateActivePageRows(active_effects_page, EffectsSlotCount, &values[FirstEffectsSlot],
+                                   effects_slot_rows)) {
+            u8* const rows_begin = *reinterpret_cast<u8**>(active_effects_page + 0xe58);
+            u8* const entry = rows_begin + slot * 0x90;
+            *reinterpret_cast<const char16_t**>(entry + 0x40) = TextOf(EffectsSlotHelp + u32(slot));
+            Game<void (PS4_SYSV_ABI*)(void*)>(UpdatePageHelpBar)(active_effects_page);
+        }
         UpdateEffectsSlotRowDisplay(row, slot);
         return;
     }
@@ -4345,6 +4553,26 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         UpdateEffectsSlotRowDisplay(row, slot);
         return;
     }
+    if (item_idx == FxSsgi) {
+        const int target_pct =
+            std::clamp(choice_idx, BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
+        if (target_pct != BbSettings::EffectiveSsgiPercent()) {
+            BbSettings::SetSsgiPercent(target_pct);
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        if (active_effects_page &&
+            ValidateActivePageRows(active_effects_page, EffectsSlotCount, &values[FirstEffectsSlot],
+                                   effects_slot_rows)) {
+            u8* const rows_begin = *reinterpret_cast<u8**>(active_effects_page + 0xe58);
+            u8* const entry = rows_begin + slot * 0x90;
+            *reinterpret_cast<const char16_t**>(entry + 0x40) = TextOf(EffectsSlotHelp + u32(slot));
+            Game<void (PS4_SYSV_ABI*)(void*)>(UpdatePageHelpBar)(active_effects_page);
+        }
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
     const bool new_active = (choice_idx != 0);
     if (new_active != GetEffectsItemActive(item_idx)) {
         SetEffectsItemActive(item_idx, new_active);
@@ -4355,10 +4583,23 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
 
 void StepEffectsSlotSetting(u8* row, int slot, int delta) {
     if (delta == 0) return;
-    const int item_idx = std::clamp(effects_scroll + slot, 0, TotalEffectsItems - 1);
+    const int item_idx = ResolveEffectsItem(slot);
+    if (item_idx == FxCaStyle) {
+        const int cur = (BbSettings::Get().native_ca_mode.load(std::memory_order_relaxed) != 0) ? 1 : 0;
+        PlayMenuStepSound();
+        ApplyEffectsSlotChoiceIndex(row, slot, cur ? 0 : 1);
+        return;
+    }
     if (item_idx == 2 || item_idx == 3) {
         const int cur = GetMotionBlurItemChoiceIdx(item_idx);
         const int next = (cur + (delta > 0 ? 1 : 3)) % 4;
+        PlayMenuStepSound();
+        ApplyEffectsSlotChoiceIndex(row, slot, next);
+        return;
+    }
+    if (item_idx == 4) {
+        const int cur = BbSettings::EffectiveAoMode();
+        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;
@@ -4370,6 +4611,19 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;
     }
+    if (item_idx == 0) {
+        const int cur = BbSettings::EffectiveCaPercent();
+        const int raw = std::clamp(cur + delta, BbSettings::CaPercentMin, BbSettings::CaPercentMax);
+        const int next = std::clamp(
+            ((raw + BbSettings::CaPercentStep / 2) / BbSettings::CaPercentStep) *
+                BbSettings::CaPercentStep,
+            BbSettings::CaPercentMin, BbSettings::CaPercentMax);
+        if (next != cur) {
+            PlayMenuStepSound();
+            ApplyEffectsSlotChoiceIndex(row, slot, next);
+        }
+        return;
+    }
     if (item_idx == 7) {
         const int cur = BbSettings::EffectiveBloomPercent();
         const int raw = std::clamp(cur + delta, BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
@@ -4377,6 +4631,19 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
             ((raw + BbSettings::BloomPercentStep / 2) / BbSettings::BloomPercentStep) *
                 BbSettings::BloomPercentStep,
             BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
+        if (next != cur) {
+            PlayMenuStepSound();
+            ApplyEffectsSlotChoiceIndex(row, slot, next);
+        }
+        return;
+    }
+    if (item_idx == FxSsgi) {
+        const int cur = BbSettings::EffectiveSsgiPercent();
+        const int raw = std::clamp(cur + delta, BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
+        const int next = std::clamp(
+            ((raw + BbSettings::SsgiPercentStep / 2) / BbSettings::SsgiPercentStep) *
+                BbSettings::SsgiPercentStep,
+            BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
         if (next != cur) {
             PlayMenuStepSound();
             ApplyEffectsSlotChoiceIndex(row, slot, next);
@@ -4625,7 +4892,7 @@ void PS4_SYSV_ABI EnvironmentContentHook(void* page, u8* game_settings) {
     // Pure System -> Audio page: Music (111003), Sound Effects (111004), Voice (111005), Audio Output.
     // Subtitles and Display HUD now live in System -> Display.
     using SliderFn = void (PS4_SYSV_ABI*)(void*, void*, u8*, const u8*);
-    const u8 default_vol = 10; // matches OptionPageSettings::InitDefaults (0x1c8af20)
+    const u8 default_vol = 5; // comfortable PC default (replaces loud PS4 10/10/10 on Reset to Defaults)
     struct AudioSliderSpec {
         std::size_t offset;
         u32 name_id;
@@ -4995,6 +5262,10 @@ void ResetEffectsPageToDefaults() {
     s.native_dof_strength = 1.00f;
     s.native_dof_distance = 1.00f;
     s.native_dof_mode = 0;
+    s.native_ca_intensity = 1.00f;
+    s.native_ca_falloff = 0.55f;
+    s.native_ca_mode = 0;
+    s.ssgi_intensity = 1.00f;
     s.native_mb_debug_vis = false;
     s.native_postfx_tuning_chosen = true;
     BbGuestHooks::ApplyGameEffects();
@@ -5118,9 +5389,10 @@ void PS4_SYSV_ABI OptionsPageNavigateHook(u8* page, u8* input, float frame_time)
             active_effects_page = nullptr;
             for (int i = 0; i < EffectsSlotCount; ++i) effects_slot_rows[i] = nullptr;
         } else {
-            HandleScrollablePageNavigate(page, input, frame_time, EffectsSlotCount, MaxEffectsScroll,
+            HandleScrollablePageNavigate(page, input, frame_time, EffectsSlotCount, MaxEffectsScroll(),
                                          effects_scroll, effects_wrapped_from_top, &values[FirstEffectsSlot],
-                                         effects_slot_rows, TotalEffectsItems, &RefreshEffectsPage, &SyncAllEffectsSliders);
+                                         effects_slot_rows, ActiveEffectsItemCount(), &RefreshEffectsPage,
+                                         &SyncAllEffectsSliders);
             return;
         }
     }
@@ -5344,13 +5616,18 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
         // Effects 2-choice toggle row: uses <| Off / On |> ComboBox arrows.
         const u8 in = u8(a1);
         const bool is_focused = (slot == GetSelectedEffectsRow());
-        const int item_idx = std::clamp(effects_scroll + slot, 0, TotalEffectsItems - 1);
-        if (item_idx == 7) {
-            // Bloom intensity slider (0..250%, step 10%, default 100%):
+        const int item_idx = ResolveEffectsItem(slot);
+        if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi) {
+            // Percentage slider (CA/SSGI: 0..200%, Bloom: 0..250%, step 10%):
             // supports 1:1 LMB drag + `<`/`>` arrow clicks and Left/Right keys.
             int mouse_target = -1;
             SyncEffectsSlotSliderWidget(row, slot, is_focused, &mouse_target);
-            const int cur_val = BbSettings::EffectiveBloomPercent();
+            const int cur_val = (item_idx == FxCa)      ? BbSettings::EffectiveCaPercent()
+                                : (item_idx == FxBloom) ? BbSettings::EffectiveBloomPercent()
+                                                        : BbSettings::EffectiveSsgiPercent();
+            const int step_pct = (item_idx == FxCa)      ? BbSettings::CaPercentStep
+                                 : (item_idx == FxBloom) ? BbSettings::BloomPercentStep
+                                                         : BbSettings::SsgiPercentStep;
             if (mouse_target >= 0 && mouse_target != cur_val) {
                 StepEffectsSlotSetting(row, slot, mouse_target - cur_val);
                 return 0;
@@ -5358,8 +5635,7 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             if (is_focused && in != 0) {
                 const int step = HorizontalMenuStep(in);
                 if (step != 0) {
-                    const int delta = (step < 0 ? -BbSettings::BloomPercentStep
-                                                : BbSettings::BloomPercentStep);
+                    const int delta = (step < 0 ? -step_pct : step_pct);
                     StepEffectsSlotSetting(row, slot, delta);
                 }
             }

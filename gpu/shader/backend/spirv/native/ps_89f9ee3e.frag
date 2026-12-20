@@ -56,7 +56,11 @@ mat2x3 eval_point_light(
     }
 
     float inv_r2 = s2f(base + 3u);
-    float atten_d = max(0.0, (1.0 / d2) - inv_r2);
+    // Physical finite-radius floor (r0 = 0.25 m, capped at 0.5*R for tiny SFX lights)
+    // eliminates PS4 1/d^2 singularities on geometry right next to a point light (e.g. candle tops).
+    float r0_2 = min(0.0625, 0.25 / max(inv_r2, 1e-6));
+    float d2_eff = max(sqrt(d2 * d2 + r0_2 * r0_2), 1e-30);
+    float atten_d = max(0.0, (1.0 / d2_eff) - inv_r2);
     float NdotL_c = clamp(NdotL, 0.0, 1.0);
     vec3 d_col = load_s2_v3(base + 4u);
 

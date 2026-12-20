@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Vulkan 1.3 SSGI v3: Half-Res Workgroup-LDS Real-Normal 4-Mip HBIL Compute Pass.
-// - Loads invProj & invView3x3 ONCE per 16x16 workgroup into LDS (eliminates 592 SSBO loads/thread).
-// - Samples real per-pixel G-Buffer normals (every brick/wood/cloth normal catches directional bounce)
-//   with seamless depth-derivative fallback if normal_tex is unavailable.
-// - Traces 4 orthogonal IGN-rotated horizon sectors x 6 exponentially mip-matched taps across a
-//   4-level L1/L2-resident radiance+depth pyramid (1/2, 1/4, 1/8, 1/16 res) with exact contact
-//   near-bounce (0.06..0.22 m) through room-scale indirect illumination (up to 14 m).
+// Vulkan 1.3 SSGI v3.5: Half-Res 2x1 Checkerboard Workgroup-LDS OctNormal 4-Mip HBIL Compute Pass.
+// - Traces strictly 50% of Half-Res pixels in a 2x1 checkerboard (every traced pixel has (x+y)&1==0)
+//   at 100% warp occupancy, cutting trace work in half before bilateral checkerboard reconstruction.
+// - Loads invProj & invView3x3 ONCE per 16x16 workgroup into LDS (zero per-tap SSBO traffic).
+// - Reads Half-Res RG16F octahedron world normals & Half-Res depth straight from L1/L2-resident
+//   targets (zero full-res texture fetches in the normal path; depth-derivative fallback if absent).
+// - Traces 4 orthogonal IGN-rotated horizon sectors x 5 exponentially mip-matched taps (20 taps)
+//   with physically consistent solid-angle falloff (no double inverse-square attenuation) and
+//   room-scale 18 m bounce reach.
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D rad_pyramid_tex; // 4 mips (1/2..1/16): rgb=rad, a=1-depth
-layout(set = 0, binding = 1) uniform texture2D full_depth_tex;
-layout(set = 0, binding = 2) uniform texture2D normal_tex;      // G-Buffer world normals
+layout(set = 0, binding = 1) uniform texture2D full_depth_tex;  // fallback only when !has_normal
+layout(set = 0, binding = 2) uniform texture2D normal_tex;      // Half-Res RG16F oct world normals
 layout(set = 0, binding = 3) uniform sampler linear_samp;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst_ssgi_img;
 layout(set = 0, binding = 5, std430) readonly buffer Ssbo2Buf {
@@ -28,7 +30,7 @@ layout(push_constant) uniform SsgiTracePush {
     uint flags; // bit 0: has_normal_tex, bits 1..3: max_rad_mip (0..3)
 } pc;
 
-// Workgroup-uniform camera matrices loaded ONCE per 256 threads in LDS (zero per-tap SSBO traffic).
+// Workgroup-uniform camera matrices loaded ONCE per 256 threads in LDS.
 shared vec4 sh_ip0;
 shared vec4 sh_ip1;
 shared vec4 sh_ip2;
@@ -39,6 +41,22 @@ shared vec3 sh_iv2;
 
 float s2f(uint idx) {
     return uintBitsToFloat(ssbo_2.data[idx]);
+}
+
+vec2 OctSignNotZero(vec2 v) {
+    return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+vec3 OctDecode(vec2 e) {
+    if (abs(e.x) > 1.5 || abs(e.y) > 1.5) {
+        return vec3(0.0);
+    }
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        v.xy = (1.0 - abs(v.yx)) * OctSignNotZero(v.xy);
+    }
+    const float len2 = dot(v, v);
+    return (len2 > 1e-6) ? (v * inversesqrt(len2)) : vec3(0.0);
 }
 
 vec3 ReconstructPos(vec2 uv_s, float d_s) {
@@ -60,42 +78,38 @@ void main() {
     }
     barrier();
 
-    const uvec2 px = gl_GlobalInvocationID.xy;
-    if (px.x >= pc.dst_w || px.y >= pc.dst_h) {
+    // 2x1 Half-Res Checkerboard: every traced pixel has ((hx + hy) & 1) == 0.
+    const uint hy = gl_GlobalInvocationID.y;
+    const uint hx = gl_GlobalInvocationID.x * 2u + (hy & 1u);
+    if (hx >= pc.dst_w || hy >= pc.dst_h) {
+        return;
+    }
+    const uvec2 px = uvec2(hx, hy);
+    const ivec2 ipx = ivec2(px);
+
+    const float inv_d_c = texelFetch(rad_pyramid_tex, ipx, 0).a;
+    if (inv_d_c <= 5e-5) {
+        imageStore(dst_ssgi_img, ipx, vec4(0.0));
         return;
     }
 
-    const vec2 uv_dst = (vec2(px) + 0.5) / max(vec2(pc.dst_w, pc.dst_h), vec2(1.0));
-    const ivec2 full_sz = max(textureSize(full_depth_tex, 0), ivec2(1));
-    const ivec2 full_max = full_sz - ivec2(1);
-    const vec2 inv_full = 1.0 / vec2(full_sz);
-    const ivec2 fp = clamp(ivec2(uv_dst * vec2(full_sz)), ivec2(0), full_max);
-    const vec2 uv = (vec2(fp) + 0.5) * inv_full;
-
-    const float depth = texelFetch(full_depth_tex, fp, 0).r;
-    if (depth >= 0.99995 || depth <= 0.0) {
-        imageStore(dst_ssgi_img, ivec2(px), vec4(0.0));
-        return;
-    }
-
+    const vec2 uv = (vec2(px) + 0.5) / max(vec2(pc.dst_w, pc.dst_h), vec2(1.0));
+    const float depth = 1.0 - inv_d_c;
     const vec3 P = ReconstructPos(uv, depth);
     const float cam_dist = length(P);
-    const float cam_fade = 1.0 - smoothstep(34.0, 58.0, cam_dist);
+    const float cam_fade = 1.0 - smoothstep(38.0, 64.0, cam_dist);
     if (cam_fade <= 0.001 || cam_dist <= 0.05) {
-        imageStore(dst_ssgi_img, ivec2(px), vec4(0.0));
+        imageStore(dst_ssgi_img, ipx, vec4(0.0));
         return;
     }
     const vec3 V = -P / cam_dist;
 
-    // Prefer real per-pixel G-Buffer normal transformed World -> View via transpose(invView3x3),
-    // falling back to edge-preserving depth derivatives only if normal_tex is unavailable.
+    // Decode packed Half-Res RG16F octahedron world normal (L1/L2-resident) -> View space.
     vec3 N = vec3(0.0);
     bool have_normal = false;
     if ((pc.flags & 1u) != 0u) {
-        const vec3 n_raw = textureLod(sampler2D(normal_tex, linear_samp), uv, 0.0).rgb * 2.0 - 1.0;
-        const float n_len2 = dot(n_raw, n_raw);
-        if (n_len2 > 1e-6) {
-            const vec3 N_ws = n_raw * inversesqrt(n_len2);
+        const vec3 N_ws = OctDecode(texelFetch(normal_tex, ipx, 0).rg);
+        if (dot(N_ws, N_ws) > 0.5) {
             const vec3 N_vs = vec3(
                 sh_iv0.x * N_ws.x + sh_iv1.x * N_ws.y + sh_iv2.x * N_ws.z,
                 sh_iv0.y * N_ws.x + sh_iv1.y * N_ws.y + sh_iv2.y * N_ws.z,
@@ -115,6 +129,12 @@ void main() {
         }
     }
     if (!have_normal) {
+        const ivec2 full_sz = max(textureSize(full_depth_tex, 0), ivec2(1));
+        const ivec2 full_max = full_sz - ivec2(1);
+        const vec2 inv_full = 1.0 / vec2(full_sz);
+        const ivec2 fp = clamp(ivec2(uv * vec2(full_sz)), ivec2(0), full_max);
+        const float d_full = texelFetch(full_depth_tex, fp, 0).r;
+        const vec3 P_full = ReconstructPos((vec2(fp) + 0.5) * inv_full, d_full);
         const ivec2 fpL = max(fp - ivec2(1, 0), ivec2(0));
         const ivec2 fpR = min(fp + ivec2(1, 0), full_max);
         const ivec2 fpU = max(fp - ivec2(0, 1), ivec2(0));
@@ -123,16 +143,16 @@ void main() {
         const float dR = texelFetch(full_depth_tex, fpR, 0).r;
         const float dU = texelFetch(full_depth_tex, fpU, 0).r;
         const float dD = texelFetch(full_depth_tex, fpD, 0).r;
-        const vec3 dPdx = (abs(dR - depth) < abs(dL - depth))
-                              ? (ReconstructPos((vec2(fpR) + 0.5) * inv_full, dR) - P)
-                              : (P - ReconstructPos((vec2(fpL) + 0.5) * inv_full, dL));
-        const vec3 dPdy = (abs(dD - depth) < abs(dU - depth))
-                              ? (ReconstructPos((vec2(fpD) + 0.5) * inv_full, dD) - P)
-                              : (P - ReconstructPos((vec2(fpU) + 0.5) * inv_full, dU));
+        const vec3 dPdx = (abs(dR - d_full) < abs(dL - d_full))
+                              ? (ReconstructPos((vec2(fpR) + 0.5) * inv_full, dR) - P_full)
+                              : (P_full - ReconstructPos((vec2(fpL) + 0.5) * inv_full, dL));
+        const vec3 dPdy = (abs(dD - d_full) < abs(dU - d_full))
+                              ? (ReconstructPos((vec2(fpD) + 0.5) * inv_full, dD) - P_full)
+                              : (P_full - ReconstructPos((vec2(fpU) + 0.5) * inv_full, dU));
         const vec3 N_raw = cross(dPdx, dPdy);
         const float N_len2 = dot(N_raw, N_raw);
         if (N_len2 <= 1e-12) {
-            imageStore(dst_ssgi_img, ivec2(px), vec4(0.0));
+            imageStore(dst_ssgi_img, ipx, vec4(0.0));
             return;
         }
         N = N_raw * inversesqrt(N_len2);
@@ -142,33 +162,31 @@ void main() {
     }
 
     const int max_mip = int((pc.flags >> 1u) & 7u);
-    const ivec2 mip_sz[4] = ivec2[4](
-        max(textureSize(rad_pyramid_tex, 0), ivec2(1)),
-        max(textureSize(rad_pyramid_tex, min(1, max_mip)), ivec2(1)),
-        max(textureSize(rad_pyramid_tex, min(2, max_mip)), ivec2(1)),
-        max(textureSize(rad_pyramid_tex, min(3, max_mip)), ivec2(1))
-    );
-    const int step_mip[6] = int[6](0, 0, min(1, max_mip), min(2, max_mip), min(3, max_mip), min(3, max_mip));
+    const float max_mip_f = float(max_mip);
+    const ivec2 mip0_sz = max(textureSize(rad_pyramid_tex, 0), ivec2(1));
+    const vec2 inv_mip0_sz = 1.0 / vec2(mip0_sz);
 
-    // Static spatial Interleaved Gradient Noise (rock-solid with zero temporal shimmer).
-    const float ign1 = fract(52.9829189 * fract(dot(vec2(px) + 0.5, vec2(0.06711056, 0.00583715))));
-    const float ign2 = fract(52.9829189 * fract(dot(vec2(px) + vec2(17.3, 31.7), vec2(0.06711056, 0.00583715))));
-    const float max_uv_r = clamp(1.15 / max(cam_dist, 1.8), 0.10, 0.36);
+    // Static spatial IGN evaluated on the contiguous checkerboard dispatch lattice
+    // (guarantees optimal blue-noise stratification across neighboring traced texels).
+    const vec2 ign_p = vec2(gl_GlobalInvocationID.xy) + 0.5;
+    const float ign1 = fract(52.9829189 * fract(dot(ign_p, vec2(0.06711056, 0.00583715))));
+    const float ign2 = fract(52.9829189 * fract(dot(ign_p + vec2(17.3, 31.7), vec2(0.06711056, 0.00583715))));
+    const float max_uv_r = clamp(2.20 / max(cam_dist, 1.4), 0.18, 0.48);
 
     vec3 gi_acc = vec3(0.0);
     float occ_acc = 0.0;
 
-    // 4 orthogonal IGN-rotated horizon sectors x 6 exponentially mip-matched taps = 24 L1/L2 taps.
+    // 4 orthogonal IGN-rotated horizon sectors x 5 exponentially mip-matched taps = 20 L1/L2 taps.
     for (uint dir_idx = 0u; dir_idx < 4u; ++dir_idx) {
         const float ang = (float(dir_idx) + ign1) * 1.57079633;
         const vec2 ray_uv = vec2(cos(ang) / pc.aspect, sin(ang));
         const float dir_jitter = fract(ign2 + float(dir_idx) * 0.38196601);
         float max_sin_h = 0.04;
 
-        for (uint s = 0u; s < 6u; ++s) {
+        for (uint s = 0u; s < 5u; ++s) {
             const float step_j = fract(dir_jitter + float(s) * 0.61803399);
-            const float t_lin = max((float(s) + step_j) * (1.0 / 6.0), 0.025);
-            const float t_rad = t_lin * (0.18 + 0.82 * t_lin);
+            const float t_lin = max((float(s) + step_j) * 0.20, 0.02);
+            const float t_rad = t_lin * (0.16 + 0.84 * t_lin);
             const vec2 uv_s = uv + ray_uv * (max_uv_r * t_rad);
             if (uv_s.x <= 0.002 || uv_s.x >= 0.998 || uv_s.y <= 0.002 || uv_s.y >= 0.998) {
                 break;
@@ -177,15 +195,24 @@ void main() {
             const float edge_y = smoothstep(0.0, 0.04, min(uv_s.y, 1.0 - uv_s.y));
             const float edge_w = edge_x * edge_y;
 
-            const int m = step_mip[s];
-            const ivec2 msz = mip_sz[m];
-            const ivec2 tp = clamp(ivec2(uv_s * vec2(msz)), ivec2(0), msz - ivec2(1));
-            const vec4 tap = texelFetch(rad_pyramid_tex, tp, m);
-            const vec2 tap_uv = (vec2(tp) + 0.5) / vec2(msz);
+            vec4 tap;
+            vec2 tap_uv;
+            if (s == 0u) {
+                // Crisp mip-0 contact bounce without cross-edge blending.
+                const ivec2 tp = clamp(ivec2(uv_s * vec2(mip0_sz)), ivec2(0), mip0_sz - ivec2(1));
+                tap = texelFetch(rad_pyramid_tex, tp, 0);
+                tap_uv = (vec2(tp) + 0.5) * inv_mip0_sz;
+            } else {
+                // Continuous hardware trilinear pyramid fetch eliminates stepped rings around
+                // compact bright emitters (lanterns, candles, torches) on flat floors.
+                const float lod = clamp(float(s) * 0.85 + step_j * 0.45 - 0.25, 0.6, max_mip_f);
+                tap = textureLod(sampler2D(rad_pyramid_tex, linear_samp), uv_s, lod);
+                tap_uv = uv_s;
+            }
 
             const float inv_d_s = tap.a;
             if (inv_d_s <= 5e-5) {
-                // Sky / bright window indirect fill
+                // Sky / moonlit window indirect fill
                 const vec3 P_sky = ReconstructPos(tap_uv, 0.9999);
                 const float sky_len2 = dot(P_sky, P_sky);
                 if (sky_len2 > 1e-6) {
@@ -195,8 +222,8 @@ void main() {
                         max_sin_h = sin_h;
                         vec3 L_sky = max(tap.rgb, vec3(0.0));
                         const float l_sky = dot(L_sky, vec3(0.2126, 0.7152, 0.0722));
-                        L_sky = max(mix(vec3(l_sky), L_sky, 1.16), vec3(0.0));
-                        gi_acc += L_sky * (dw * 0.18 * edge_w);
+                        L_sky = max(mix(vec3(l_sky), L_sky, 1.20), vec3(0.0));
+                        gi_acc += L_sky * (dw * 0.28 * edge_w);
                     }
                 }
             } else {
@@ -204,20 +231,22 @@ void main() {
                 const vec3 P_s = ReconstructPos(tap_uv, d_s);
                 const vec3 diff = P_s - P;
                 const float dist2 = dot(diff, diff);
-                if (dist2 > 0.0025 && dist2 < 196.0) {
+                if (dist2 > 0.0025 && dist2 < 324.0) {
                     const float inv_dist = inversesqrt(dist2);
                     const float dist = dist2 * inv_dist;
                     const float sin_h = dot(N, diff * inv_dist);
                     if (sin_h > max_sin_h) {
-                        const float near_fade = smoothstep(0.05, 0.22, dist);
-                        const float range_fade = 1.0 - smoothstep(7.0, 14.0, dist);
+                        const float near_fade = smoothstep(0.05, 0.20, dist);
+                        const float range_fade = 1.0 - smoothstep(9.0, 18.0, dist);
                         const float dw = sin_h * sin_h - max_sin_h * max_sin_h;
                         max_sin_h = mix(max_sin_h, sin_h, range_fade);
 
-                        const float atten = (near_fade * range_fade) / (1.0 + dist * 0.30 + dist2 * 0.045);
+                        // HBIL's dw = sin^2(h_new) - sin^2(h_old) already integrates solid-angle
+                        // 1/r^2 falloff; apply only gentle room-thickness attenuation.
+                        const float atten = (near_fade * range_fade) / (1.0 + dist * 0.08);
                         vec3 L_s = max(tap.rgb, vec3(0.0));
                         const float l_s = dot(L_s, vec3(0.2126, 0.7152, 0.0722));
-                        L_s = max(mix(vec3(l_s), L_s, 1.18), vec3(0.0));
+                        L_s = max(mix(vec3(l_s), L_s, 1.28), vec3(0.0));
                         gi_acc += L_s * (dw * atten * edge_w);
                     }
                 }
@@ -227,8 +256,8 @@ void main() {
     }
 
     // Physically normalized 4-sector cosine-weighted hemisphere integral (0.25 * sum) with
-    // calibrated multi-bounce energy gain (1.85x approximates 1st + infinite secondary bounces).
-    const vec3 gi_out = gi_acc * (1.85 / 4.0) * cam_fade;
+    // calibrated multi-bounce energy gain (2.95x approximates 1st + secondary diffuse bounces).
+    const vec3 gi_out = gi_acc * (2.95 / 4.0) * cam_fade;
     const float occ_out = (occ_acc * 0.25) * cam_fade;
-    imageStore(dst_ssgi_img, ivec2(px), vec4(max(gi_out, vec3(0.0)), clamp(occ_out, 0.0, 1.0)));
+    imageStore(dst_ssgi_img, ipx, vec4(max(gi_out, vec3(0.0)), clamp(occ_out, 0.0, 1.0)));
 }
