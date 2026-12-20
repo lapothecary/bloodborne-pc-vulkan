@@ -6,6 +6,14 @@
 #include <cstring>
 #include <utility>
 #include <zlib.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "common/serdes.h"
 #include "render/pipeline_store.h"
@@ -91,19 +99,56 @@ std::filesystem::path RecipeCatalog::ResolveDefaultCatalogPath() {
     if (const char* env = std::getenv("BB_RECIPE_CATALOG"); env && env[0]) {
         return std::filesystem::path(env);
     }
+    std::error_code ec;
+    auto try_file = [&](const std::filesystem::path& p) -> bool {
+        return !p.empty() && std::filesystem::is_regular_file(p, ec);
+    };
     if (const char* data_dir = std::getenv("BB_DATA_DIR"); data_dir && data_dir[0]) {
-        const auto candidate = std::filesystem::path(data_dir) / "shader_recipes.bbrc";
-        std::error_code ec;
-        if (std::filesystem::exists(candidate, ec)) {
-            return candidate;
+        for (const auto& candidate : {
+                 std::filesystem::path(data_dir) / "data" / "shader_recipes.bbrc",
+                 std::filesystem::path(data_dir) / "shader_recipes.bbrc",
+             }) {
+            if (try_file(candidate)) {
+                return candidate;
+            }
         }
     }
-    return std::filesystem::path("data") / "shader_recipes.bbrc";
+    const auto rel = std::filesystem::path("data") / "shader_recipes.bbrc";
+    if (try_file(rel)) {
+        return rel;
+    }
+    // Walk up from the executable directory so bundled data/shader_recipes.bbrc is always
+    // found even when BB_DATA_DIR / RECOMPLAUNCHER_DATA moves cwd away from the install root.
+    std::filesystem::path exe_dir;
+#ifdef _WIN32
+    wchar_t exe_buf[4096]{};
+    const DWORD n = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
+    if (n > 0 && n < std::size(exe_buf)) {
+        exe_dir = std::filesystem::path(exe_buf).parent_path();
+    }
+#else
+    char exe_buf[4096]{};
+    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_dir = std::filesystem::path(exe_buf).parent_path();
+    }
+#endif
+    for (int depth = 0; depth < 4 && !exe_dir.empty(); ++depth) {
+        const auto cand = exe_dir / "data" / "shader_recipes.bbrc";
+        if (try_file(cand)) {
+            return cand;
+        }
+        exe_dir = exe_dir.parent_path();
+    }
+    return rel;
 }
 
 std::filesystem::path RecipeCatalog::ResolveDefaultCapturePath() {
     if (const char* env = std::getenv("BB_RECIPE_CAPTURE_PATH"); env && env[0]) {
         return std::filesystem::path(env);
+    }
+    if (const char* data_dir = std::getenv("BB_DATA_DIR"); data_dir && data_dir[0]) {
+        return std::filesystem::path(data_dir) / "logs" / "recipes" / "unknown_recipes.bbrc";
     }
     return std::filesystem::path("logs") / "recipes" / "unknown_recipes.bbrc";
 }

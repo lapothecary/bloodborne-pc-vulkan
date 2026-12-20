@@ -21,11 +21,15 @@ fi
 # BB_PREBUILT=1 (packaged builds, the AppImage): out/bb-probe and its GPU library are installed
 # next to this script; nothing is built and no nix-shell is needed.
 # BB_DATA_DIR: writable directory for the generated files (out/), saves (user/) and bbport.ini;
-# by default this directory.
-data=${BB_DATA_DIR:-.}
+# by default RECOMPLAUNCHER_DATA (when set by RecompLauncher) or this directory.
+data=${BB_DATA_DIR:-${RECOMPLAUNCHER_DATA:-.}}
+export BB_DATA_DIR="$data"
 out=$data/out
 mkdir -p "$out"
 export BB_CONFIG=${BB_CONFIG:-$data/bbport.ini}
+if [[ -z ${BB_RECIPE_CATALOG:-} && -f "$PWD/data/shader_recipes.bbrc" ]]; then
+    export BB_RECIPE_CATALOG="$PWD/data/shader_recipes.bbrc"
+fi
 # GPU paths are initialized when libbbgpu is loaded, before bbgpu_init receives --user.
 # Select the same user directory now, including for an AppImage or a separate save profile.
 export BB_GPU_USER_DIR=${BB_GPU_USER_DIR:-${BB_USER_DIR:-$data/user}}
@@ -55,7 +59,8 @@ if [[ -z ${BB_PREBUILT:-} && ! -f build.sh && ( -x $out/bb-vulkan || -x $out/bb-
     export BB_PREBUILT=1
 fi
 # Ensure Wayland taskbar icon association for the game window (SDL_HINT_APP_ID=bloodborne-vulkan).
-if [[ -n ${HOME:-} ]]; then
+# Skip writing outside {install}/{data} when launched under RecompLauncher.
+if [[ ${RECOMPLAUNCHER:-0} != 1 && -n ${HOME:-} ]]; then
     bb_icon=""
     for ic in "$PWD/launcher/bloodborne.png" "$PWD/packaging/bbport.png"; do
         [[ -f $ic ]] && { bb_icon=$ic; break; }

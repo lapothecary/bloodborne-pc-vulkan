@@ -1,0 +1,402 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Bloodborne PC Vulkan",
+  "repo": "lapothecary/bloodborne-pc-vulkan",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your decrypted dump of Bloodborne with update 1.09: the game folder (CUSA...) with eboot.bin.",
+      "help": "Any retail PS4 region dump (v1.09), with or without The Old Hunters. Split base and -patch folders are detected automatically. No game files are included.",
+      "formats": [{ "type": "folder" }],
+      "check": {
+        "file": "eboot.bin",
+        "ids": [
+          "CUSA03173",
+          "CUSA00900",
+          "CUSA00207",
+          "CUSA00208",
+          "CUSA00299",
+          "CUSA01363",
+          "CUSA03179",
+          "CUSA03014",
+          "CUSA03023"
+        ]
+      }
+    }
+  ],
+  "start": {
+    "program": ["Bloodborne.exe", "play.sh"],
+    "args": ["--play", "--game={input:game}", "--data={data}"],
+    "env": {
+      "BB_DATA_DIR": "{data}"
+    }
+  },
+  "saves": [
+    "{data}/user/savedata",
+    "{data}/user/trophies",
+    "{data}/bbport.ini"
+  ],
+  "folders": {
+    "logs": [{ "path": "{data}/logs" }],
+    "mods": [{ "path": "{data}/mods" }],
+    "user": [{ "path": "{data}/user" }]
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "help": "Place extracted Bloodborne mod folders here (one folder per mod).",
+      "open": "mods"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "help": "Contains timestamped run logs, crash reports, and shader diagnostics.",
+      "open": "logs"
+    },
+    {
+      "id": "clear-cache",
+      "label": "Clear Shader Cache",
+      "help": "Removes compiled Vulkan shader caches so they rebuild cleanly on next launch.",
+      "clear": "user/cache"
+    }
+  ],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/bbport.ini" }],
+      "game_path": "game_dir"
+    }
+  ],
+  "settings": [
+    {
+      "id": "window_mode",
+      "label": "Display Mode",
+      "group": "Display",
+      "choices": [
+        { "label": "Borderless Fullscreen", "set": { "window_mode": "borderless", "fullscreen": "1" } },
+        { "label": "Exclusive Fullscreen", "set": { "window_mode": "fullscreen", "fullscreen": "1" } },
+        { "label": "Windowed", "set": { "window_mode": "windowed", "fullscreen": "0" } }
+      ],
+      "defaults": { "window_mode": "borderless", "fullscreen": "1" }
+    },
+    {
+      "id": "present_mode",
+      "label": "VSync",
+      "help": "Fast (Mailbox) eliminates tearing with minimal latency.",
+      "group": "Display",
+      "choices": [
+        { "label": "Fast (Mailbox)", "set": { "present_mode": "Mailbox" } },
+        { "label": "On (Fifo)", "set": { "present_mode": "Fifo" } },
+        { "label": "Off (Immediate)", "set": { "present_mode": "Immediate" } }
+      ],
+      "defaults": { "present_mode": "Mailbox" }
+    },
+    {
+      "id": "fps_limit",
+      "label": "Frame Rate Limit",
+      "help": "Auto matches your monitor refresh rate. All frame rates run smoothly without physics speedups.",
+      "group": "Display",
+      "choices": [
+        { "label": "Auto (Monitor Refresh)", "set": { "fps_limit": "auto" } },
+        { "label": "Uncapped", "set": { "fps_limit": "0" } },
+        { "label": "60 FPS", "set": { "fps_limit": "60" } },
+        { "label": "90 FPS", "set": { "fps_limit": "90" } },
+        { "label": "120 FPS", "set": { "fps_limit": "120" } },
+        { "label": "144 FPS", "set": { "fps_limit": "144" } },
+        { "label": "165 FPS", "set": { "fps_limit": "165" } },
+        { "label": "240 FPS", "set": { "fps_limit": "240" } }
+      ],
+      "defaults": { "fps_limit": "auto" }
+    },
+    {
+      "id": "aspect_ratio",
+      "label": "Aspect Ratio",
+      "help": "Auto adapts to your monitor, including 16:10, 21:9 ultrawide, and 32:9 super ultrawide.",
+      "group": "Display",
+      "choices": [
+        { "label": "Auto", "set": { "aspect_ratio": "auto" } },
+        { "label": "16:9", "set": { "aspect_ratio": "16:9" } },
+        { "label": "16:10", "set": { "aspect_ratio": "16:10" } },
+        { "label": "21:9 Ultrawide", "set": { "aspect_ratio": "21:9" } },
+        { "label": "32:9 Super Ultrawide", "set": { "aspect_ratio": "32:9" } },
+        { "label": "4:3", "set": { "aspect_ratio": "4:3" } }
+      ],
+      "defaults": { "aspect_ratio": "auto" }
+    },
+    {
+      "id": "hdr_output",
+      "label": "HDR10 Output",
+      "help": "Requires an HDR-capable display with HDR enabled in your OS.",
+      "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "hdr_output": "0" } },
+        { "label": "On (HDR10)", "set": { "hdr_output": "1" } }
+      ],
+      "defaults": { "hdr_output": "0" }
+    },
+    {
+      "id": "show_fps",
+      "label": "Performance HUD",
+      "help": "Can also be toggled in-game with F8 / F9.",
+      "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "show_fps": "0" } },
+        { "label": "On", "set": { "show_fps": "1" } }
+      ],
+      "defaults": { "show_fps": "0" }
+    },
+    {
+      "id": "upscaler",
+      "label": "Upscaling",
+      "help": "DLSS requires an NVIDIA RTX GPU. FSR 3.1 works on any Vulkan 1.3 GPU.",
+      "group": "Upscaling",
+      "choices": [
+        { "label": "Off (Native)", "set": { "upscaler": "off" } },
+        { "label": "DLSS", "set": { "upscaler": "dlss" } },
+        { "label": "FSR 3.1", "set": { "upscaler": "fsr3" } },
+        { "label": "FSR 4", "set": { "upscaler": "fsr4" } }
+      ],
+      "defaults": { "upscaler": "off" }
+    },
+    {
+      "id": "preset",
+      "label": "Upscaling Quality",
+      "help": "Internal render resolution before upscaling. Native AA renders at full output resolution.",
+      "group": "Upscaling",
+      "choices": [
+        { "label": "Native AA", "set": { "preset": "0" } },
+        { "label": "Quality", "set": { "preset": "1" } },
+        { "label": "Balanced", "set": { "preset": "2" } },
+        { "label": "Performance", "set": { "preset": "3" } },
+        { "label": "Ultra Performance", "set": { "preset": "4" } }
+      ],
+      "defaults": { "preset": "0" }
+    },
+    {
+      "id": "frame_generation",
+      "label": "Frame Generation",
+      "help": "FSR 3.1 Frame Gen works on any Vulkan 1.3 GPU; DLSS Frame Gen requires RTX 40/50.",
+      "group": "Upscaling",
+      "choices": [
+        { "label": "Off", "set": { "frame_generation": "off" } },
+        { "label": "FSR 3.1 (2x)", "set": { "frame_generation": "fsr3" } },
+        { "label": "FSR 3.1 (3x)", "set": { "frame_generation": "fsr3_3x" } },
+        { "label": "FSR 3.1 (4x)", "set": { "frame_generation": "fsr3_4x" } },
+        { "label": "DLSS (2x)", "set": { "frame_generation": "dlss_2x" } },
+        { "label": "DLSS (3x)", "set": { "frame_generation": "dlss_3x" } },
+        { "label": "DLSS (4x)", "set": { "frame_generation": "dlss_4x" } }
+      ],
+      "defaults": { "frame_generation": "off" }
+    },
+    {
+      "id": "low_latency",
+      "label": "Low Latency (Reflex / Anti-Lag)",
+      "group": "Upscaling",
+      "choices": [
+        { "label": "On", "set": { "low_latency": "on" } },
+        { "label": "On + Boost", "set": { "low_latency": "boost" } },
+        { "label": "Off", "set": { "low_latency": "off" } }
+      ],
+      "defaults": { "low_latency": "on" }
+    },
+    {
+      "id": "texture_quality",
+      "label": "Texture Quality",
+      "help": "Lower presets reduce VRAM usage on 2-4 GB GPUs.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "High (Default)", "set": { "texture_quality": "0" } },
+        { "label": "Medium", "set": { "texture_quality": "1" } },
+        { "label": "Low", "set": { "texture_quality": "2" } },
+        { "label": "Very Low", "set": { "texture_quality": "3" } }
+      ],
+      "defaults": { "texture_quality": "0" }
+    },
+    {
+      "id": "shadow_quality",
+      "label": "Shadow Quality",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Default", "set": { "shadow_quality": "2" } },
+        { "label": "High", "set": { "shadow_quality": "3" } },
+        { "label": "Ultra", "set": { "shadow_quality": "4" } },
+        { "label": "Low", "set": { "shadow_quality": "1" } },
+        { "label": "Off", "set": { "shadow_quality": "0" } }
+      ],
+      "defaults": { "shadow_quality": "2" }
+    },
+    {
+      "id": "cloth_exp_mode",
+      "label": "Cloth Physics",
+      "help": "Enhanced (XPBD) simulates coats and capes smoothly at any frame rate.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Enhanced (XPBD)", "set": { "cloth_exp_mode": "1.2" } },
+        { "label": "Native Smooth", "set": { "cloth_exp_mode": "1.1" } },
+        { "label": "Classic", "set": { "cloth_exp_mode": "1" } },
+        { "label": "Off", "set": { "cloth_exp_mode": "off" } }
+      ],
+      "defaults": { "cloth_exp_mode": "1.2" }
+    },
+    {
+      "id": "pcss_shadows",
+      "label": "Soft Shadows (PCSS)",
+      "group": "Graphics",
+      "choices": [
+        { "label": "On", "set": { "pcss_shadows": "1" } },
+        { "label": "Off", "set": { "pcss_shadows": "0" } }
+      ],
+      "defaults": { "pcss_shadows": "1" }
+    },
+    {
+      "id": "ssao_quality",
+      "label": "Ambient Occlusion (GTAO)",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Enhanced GTAO", "set": { "ssao_quality": "1" } },
+        { "label": "Standard", "set": { "ssao_quality": "0" } }
+      ],
+      "defaults": { "ssao_quality": "1" }
+    },
+    {
+      "id": "ssgi_enabled",
+      "label": "Screen-Space Global Illumination (SSGI)",
+      "group": "Graphics",
+      "advanced": true,
+      "choices": [
+        { "label": "On", "set": { "ssgi_enabled": "1" } },
+        { "label": "Off", "set": { "ssgi_enabled": "0" } }
+      ],
+      "defaults": { "ssgi_enabled": "1" }
+    },
+    {
+      "id": "contact_shadows",
+      "label": "Contact Shadows",
+      "group": "Graphics",
+      "advanced": true,
+      "choices": [
+        { "label": "On", "set": { "contact_shadows": "1" } },
+        { "label": "Off", "set": { "contact_shadows": "0" } }
+      ],
+      "defaults": { "contact_shadows": "1" }
+    },
+    {
+      "id": "ssr_quality",
+      "label": "Screen-Space Reflections (SSR)",
+      "group": "Graphics",
+      "advanced": true,
+      "choices": [
+        { "label": "Standard", "set": { "ssr_quality": "0" } },
+        { "label": "Enhanced", "set": { "ssr_quality": "1" } }
+      ],
+      "defaults": { "ssr_quality": "0" }
+    },
+    {
+      "id": "true_black_hdr",
+      "label": "True Black / OLED Contrast",
+      "group": "Graphics",
+      "advanced": true,
+      "choices": [
+        { "label": "On", "set": { "true_black_hdr": "1" } },
+        { "label": "Off", "set": { "true_black_hdr": "0" } }
+      ],
+      "defaults": { "true_black_hdr": "1" }
+    },
+    {
+      "id": "camera_follow_mode",
+      "label": "Camera Follow Mode",
+      "help": "Balanced smooths strafing and stairs without camera jerks. Cycle in-game with F4.",
+      "group": "Camera & Controls",
+      "choices": [
+        { "label": "Balanced", "set": { "camera_follow_mode": "balanced" } },
+        { "label": "Original", "set": { "camera_follow_mode": "original" } },
+        { "label": "Locked", "set": { "camera_follow_mode": "locked" } }
+      ],
+      "defaults": { "camera_follow_mode": "balanced" }
+    },
+    {
+      "id": "camera_fov",
+      "label": "Camera FOV",
+      "group": "Camera & Controls",
+      "slider": { "key": "camera_fov", "min": 30, "max": 90, "step": 1, "format": "%.0f" },
+      "defaults": { "camera_fov": "45" }
+    },
+    {
+      "id": "camera_distance",
+      "label": "Camera Distance (%)",
+      "group": "Camera & Controls",
+      "slider": { "key": "camera_distance", "min": 25, "max": 250, "step": 5, "format": "%.0f" },
+      "defaults": { "camera_distance": "100" }
+    },
+    {
+      "id": "mouse_sensitivity",
+      "label": "Mouse Sensitivity",
+      "group": "Camera & Controls",
+      "slider": { "key": "mouse_sensitivity", "min": 0.1, "max": 5.0, "step": 0.05, "format": "%.2f" },
+      "defaults": { "mouse_sensitivity": "1.00" }
+    },
+    {
+      "id": "mouse_invert_y",
+      "label": "Invert Mouse Y",
+      "group": "Camera & Controls",
+      "choices": [
+        { "label": "Off", "set": { "mouse_invert_y": "0" } },
+        { "label": "On", "set": { "mouse_invert_y": "1" } }
+      ],
+      "defaults": { "mouse_invert_y": "0" }
+    },
+    {
+      "id": "control_type",
+      "label": "Button Prompts",
+      "group": "Camera & Controls",
+      "choices": [
+        { "label": "Auto", "set": { "control_type": "auto" } },
+        { "label": "PlayStation", "set": { "control_type": "gamepad_ps" } },
+        { "label": "Xbox", "set": { "control_type": "gamepad_xbox" } },
+        { "label": "Keyboard & Mouse", "set": { "control_type": "keyboard" } }
+      ],
+      "defaults": { "control_type": "auto" }
+    },
+    {
+      "id": "skip_intro",
+      "label": "Skip Intro Logos",
+      "group": "Gameplay",
+      "choices": [
+        { "label": "On", "set": { "skip_intro": "1" } },
+        { "label": "Off", "set": { "skip_intro": "0" } }
+      ],
+      "defaults": { "skip_intro": "1" }
+    },
+    {
+      "id": "lamp_bonfire_mode",
+      "label": "Rest at Lamps (Bonfire Mode)",
+      "help": "Lets you rest, level up, and warp directly from lit lamps without loading screens.",
+      "group": "Gameplay",
+      "choices": [
+        { "label": "Off", "set": { "lamp_bonfire_mode": "0" } },
+        { "label": "On", "set": { "lamp_bonfire_mode": "1" } }
+      ],
+      "defaults": { "lamp_bonfire_mode": "0" }
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": { "vulkan": "1.3" }
+    },
+    "linux": {
+      "glibc": "2.39",
+      "graphics": { "vulkan": "1.3" }
+    },
+    "minimum": {
+      "os": "Windows 10/11 (64-bit) or 64-bit Linux (glibc 2.39+)",
+      "cpu": "x86-64-v3 CPU with AVX2, BMI1, MOVBE, LZCNT, POPCNT (Intel 4th-gen Haswell 2013+ or AMD Ryzen / Steam Deck)",
+      "cpu_features": ["avx2"],
+      "gpu": "Vulkan 1.3 GPU with 2 GB+ VRAM (e.g. NVIDIA GTX 1050 2 GB, AMD Radeon, Intel Arc)"
+    },
+    "notes": "Requires your own legally dumped Bloodborne v1.09 folder. Pre-2013 CPUs without AVX2/BMI1/MOVBE (e.g. Ivy Bridge or Sandy Bridge) are not supported."
+  }
+}

@@ -3,7 +3,47 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 
 export BB_PREBUILT="${BB_PREBUILT:-1}"
-export BB_DATA_DIR="${BB_DATA_DIR:-$PWD}"
+
+# Parse optional launcher / RecompLauncher arguments (--game, --data, --play) before forwarding
+# remaining engine arguments to run.sh.
+_bb_fwd_args=()
+while (( $# > 0 )); do
+    case "$1" in
+        --play)
+            shift
+            ;;
+        --game=*)
+            export BB_GAME_DIR="${1#--game=}"
+            shift
+            ;;
+        --game)
+            if (( $# >= 2 )); then
+                export BB_GAME_DIR="$2"
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --data=*)
+            export BB_DATA_DIR="${1#--data=}"
+            shift
+            ;;
+        --data)
+            if (( $# >= 2 )); then
+                export BB_DATA_DIR="$2"
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        *)
+            _bb_fwd_args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+export BB_DATA_DIR="${BB_DATA_DIR:-${RECOMPLAUNCHER_DATA:-$PWD}}"
 
 # Read launcher-persisted startup flags from bbport.ini once using pure bash builtins (0 forks).
 INI_FILE="$BB_DATA_DIR/bbport.ini"
@@ -144,6 +184,6 @@ export BB_SKIP_NETWORK_CHOICE="${BB_SKIP_NETWORK_CHOICE:-$(ini_val skip_network_
 export BB_LANGUAGE="${BB_LANGUAGE:-$(ini_val language 1)}"
 
 if [[ -f ./scripts/run.sh ]]; then
-    exec bash ./scripts/run.sh "$@"
+    exec bash ./scripts/run.sh "${_bb_fwd_args[@]}"
 fi
-exec bash ./run.sh "$@"
+exec bash ./run.sh "${_bb_fwd_args[@]}"

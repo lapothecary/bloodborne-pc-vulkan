@@ -466,12 +466,13 @@ def _load_saved_launcher_and_ini(env, data):
                     ini[k.strip()] = v.strip()
 
     s = {}
-    json_candidates = [
-        data / 'launcher-win.json',
-        Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'bb_vulkan-launcher' / 'settings.json',
-    ]
-    if os.environ.get('APPDATA'):
-        json_candidates.append(Path(os.environ['APPDATA']) / 'bbport-launcher' / 'settings.json')
+    json_candidates = [data / 'launcher-win.json']
+    if env.get('RECOMPLAUNCHER') != '1':
+        json_candidates.append(
+            Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'bb_vulkan-launcher' / 'settings.json'
+        )
+        if os.environ.get('APPDATA'):
+            json_candidates.append(Path(os.environ['APPDATA']) / 'bbport-launcher' / 'settings.json')
     for jf in json_candidates:
         if jf.is_file():
             with contextlib.suppress(OSError, ValueError):
@@ -644,8 +645,34 @@ def _write_launch_env(out_dir, probe_path, data_dir, game_dir, user_dir, env):
 def run(extra_args=(), env=None, on_line=None, prepare_only=False):
     """Prepares and runs the game; the exit code. on_line(text) gets every line of output."""
     global _log_file
-    extra_args = [a for a in extra_args if a not in ('--play', '--prepare-only')]
     env = dict(os.environ if env is None else env)
+    parsed_extra = []
+    raw_extra = list(extra_args)
+    idx = 0
+    while idx < len(raw_extra):
+        arg = raw_extra[idx]
+        if arg in ('--play', '--prepare-only'):
+            idx += 1
+            continue
+        if arg.startswith('--game='):
+            env['BB_GAME_DIR'] = arg[7:]
+            idx += 1
+            continue
+        if arg == '--game' and idx + 1 < len(raw_extra):
+            env['BB_GAME_DIR'] = raw_extra[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith('--data='):
+            env['BB_DATA_DIR'] = arg[7:]
+            idx += 1
+            continue
+        if arg == '--data' and idx + 1 < len(raw_extra):
+            env['BB_DATA_DIR'] = raw_extra[idx + 1]
+            idx += 2
+            continue
+        parsed_extra.append(arg)
+        idx += 1
+    extra_args = parsed_extra
     # A test build's diagnostics: test-env.txt next to the package, KEY=VALUE lines (# comments),
     # under what the player set.
     test_env = PACKAGE_DIR / 'test-env.txt'
@@ -656,7 +683,10 @@ def run(extra_args=(), env=None, on_line=None, prepare_only=False):
             if sep and not key.startswith('#'):
                 test_keys.append(key.strip())
                 setdefault(env, key.strip(), value.strip())
-    data = Path(env.get('BB_DATA_DIR') or PACKAGE_DIR)
+    data = Path(env.get('BB_DATA_DIR') or env.get('RECOMPLAUNCHER_DATA') or PACKAGE_DIR)
+    env['BB_DATA_DIR'] = str(data)
+    if 'BB_RECIPE_CATALOG' not in env and (PACKAGE_DIR / 'data' / 'shader_recipes.bbrc').is_file():
+        env['BB_RECIPE_CATALOG'] = str(PACKAGE_DIR / 'data' / 'shader_recipes.bbrc')
     out = data / 'out'
     out.mkdir(parents=True, exist_ok=True)
     setdefault(env, 'BB_CONFIG', str(data / 'bbport.ini'))

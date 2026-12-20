@@ -69,6 +69,7 @@
       updates_idle: "Check for new releases without losing saves or mods",
       updates_checking: "Checking GitHub Releases...",
       updates_up_to_date: "Up to date",
+      updates_managed_rl: "RecompLauncher keeps this up to date",
       updates_avail: "Update available:",
       updates_done: "Update installed — restart the launcher to apply.",
       upd_tip_checking: "Checking for updates...",
@@ -193,6 +194,7 @@
       updates_idle: "Проверка свежих релизов (сейвы, моды и bbport.ini сохраняются)",
       updates_checking: "Проверяем релизы на GitHub...",
       updates_up_to_date: "Установлена актуальная версия",
+      updates_managed_rl: "Обновления управляются RecompLauncher",
       updates_avail: "Доступно обновление:",
       updates_done: "Обновление установлено — перезапустите лаунчер.",
       upd_tip_checking: "Проверка обновлений...",
@@ -1049,10 +1051,22 @@
     if (!u) return;
     lastUpdateInfo = u;
     const sysSub = document.getElementById("sys-update-sub");
+    const sysCheckBtn = document.getElementById("btn-check-update");
     const sysApplyBtn = document.getElementById("btn-sys-apply-update");
     const sysProgWrap = document.getElementById("sys-update-progress-wrap");
     const sysBar = document.getElementById("sys-update-bar");
     const sysLbl = document.getElementById("sys-update-progress-label");
+
+    if (u.managedByRecompLauncher || (state && state.managedByRecompLauncher)) {
+      if (updPollTimer) { clearInterval(updPollTimer); updPollTimer = null; }
+      if (updSettleTimer) { clearTimeout(updSettleTimer); updSettleTimer = null; }
+      sysProgWrap.classList.add("hidden");
+      if (sysCheckBtn) sysCheckBtn.classList.add("hidden");
+      if (sysApplyBtn) sysApplyBtn.classList.add("hidden");
+      setRailUpdateState("up-to-date", tr("updates_managed_rl"));
+      sysSub.textContent = tr("updates_managed_rl");
+      return;
+    }
 
     if (u.checking) {
       if (updSettleTimer) { clearTimeout(updSettleTimer); updSettleTimer = null; }
@@ -1665,8 +1679,12 @@
       showToast(tr("toast_safe_reset"));
     });
 
-    // 1-Click SHA-256 Updater
+    // 1-Click SHA-256 Updater (disabled under RECOMPLAUNCHER=1 so RecompLauncher manages updates)
     const triggerCheck = async (silent = false) => {
+      if (state && state.managedByRecompLauncher) {
+        renderUpdate({ managedByRecompLauncher: true, checked: true, ok: true, upToDate: true });
+        return;
+      }
       if (!silent) playSfx("click");
       updCheckStartedAt = performance.now();
       setRailUpdateState("checking", tr("upd_tip_checking"));
@@ -1675,6 +1693,7 @@
       startUpdatePoll();
     };
     const triggerApply = async () => {
+      if (state && state.managedByRecompLauncher) return;
       playSfx("click");
       const u = await window.bbInvoke("applyUpdate", {});
       renderUpdate(u);
@@ -1713,9 +1732,13 @@
     loadSfx();
     loadAndSyncBgm(false);
 
-    // Immediate visible background update check right after first paint
-    setRailUpdateState("checking", tr("upd_tip_checking"));
-    setTimeout(() => { triggerCheck(true); }, 120);
+    // Immediate visible background update check right after first paint (skipped under RECOMPLAUNCHER=1)
+    if (state && state.managedByRecompLauncher) {
+      renderUpdate({ managedByRecompLauncher: true, checked: true, ok: true, upToDate: true });
+    } else {
+      setRailUpdateState("checking", tr("upd_tip_checking"));
+      setTimeout(() => { triggerCheck(true); }, 120);
+    }
   }
 
   window.addEventListener("DOMContentLoaded", init);

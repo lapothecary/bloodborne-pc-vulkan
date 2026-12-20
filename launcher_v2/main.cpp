@@ -613,6 +613,9 @@ void OnScriptMessage(WebKitUserContentManager*,
 void EnsureLinuxWaylandDesktopIcon(const std::string& app_id,
                                    const std::string& app_name,
                                    const fs::path& icon_path) {
+    if (const char* rl = std::getenv("RECOMPLAUNCHER"); rl && std::strcmp(rl, "1") == 0) {
+        return;
+    }
     std::error_code ec;
     if (!fs::is_regular_file(icon_path, ec)) return;
     fs::path apps_dir;

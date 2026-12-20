@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tarfile
@@ -331,6 +332,24 @@ class UpdaterTests(unittest.TestCase):
         self.assertIn("PathType Leaf", ps)
         self.assertIn("PathType Container", ps)
         self.assertIn(".git", ps)
+
+    def test_recomplauncher_disables_self_update_without_network(self):
+        with tempfile.TemporaryDirectory() as td:
+            port_dir = Path(td)
+            def fail_network(*_args, **_kwargs):
+                raise AssertionError("network must not be called under RECOMPLAUNCHER=1")
+
+            with mock.patch.dict(os.environ, {"RECOMPLAUNCHER": "1"}):
+                with mock.patch.object(bbport_updater, "_http_get_bytes", side_effect=fail_network):
+                    res = bbport_updater.check_for_update(port_dir, is_windows=False)
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(res["up_to_date"], res)
+                self.assertTrue(res.get("managed_by_recomplauncher"), res)
+
+                apply_res = bbport_updater.download_and_apply_update(port_dir, res, is_windows=False)
+                self.assertFalse(apply_res["ok"], apply_res)
+                self.assertTrue(apply_res.get("managed_by_recomplauncher"), apply_res)
+                self.assertIn("RecompLauncher", apply_res.get("error", ""))
 
 
 if __name__ == "__main__":

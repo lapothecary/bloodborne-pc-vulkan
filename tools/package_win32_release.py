@@ -261,6 +261,9 @@ def main() -> None:
     readme_win = root / "packaging" / "windows" / "README-Windows.txt"
     if readme_win.is_file():
         shutil.copy2(readme_win, stage / "README.txt")
+    recomp_manifest = root / "recomplauncher.json"
+    if recomp_manifest.is_file():
+        shutil.copy2(recomp_manifest, stage / "recomplauncher.json")
     # Only bloodborne.png is read at runtime by WebView2 UI; .ico is already embedded in .exe resources.
     launcher_png = root / "launcher" / "bloodborne.png"
     if launcher_png.is_file():

@@ -158,6 +158,11 @@ def _parse_sha256_text(text: str) -> str:
     return ""
 
 
+def is_managed_by_recomplauncher() -> bool:
+    """True when launched by RecompLauncher (self-update must stay disabled)."""
+    return os.environ.get("RECOMPLAUNCHER", "").strip() == "1"
+
+
 def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
     """Checks GitHub Releases (`latest`) and compares SHA-256 hashes against `port_dir`.
 
@@ -178,6 +183,27 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
     if is_windows is None:
         is_windows = sys.platform == "win32"
     port_dir = Path(port_dir)
+    if is_managed_by_recomplauncher():
+        local_state = read_local_state(port_dir)
+        local_fp = local_core_fingerprint(port_dir, is_windows)
+        local_tag = str(local_state.get("tag") or "latest")
+        return {
+            "ok": True,
+            "up_to_date": True,
+            "managed_by_recomplauncher": True,
+            "tag": local_tag,
+            "local_tag": local_tag,
+            "commit": str(local_state.get("commit") or "")[:7],
+            "archive_name": WINDOWS_ARCHIVE if is_windows else LINUX_ARCHIVE,
+            "archive_url": "",
+            "archive_sha256": str(local_state.get("archive_sha256") or ""),
+            "archive_size": 0,
+            "local_short_hash": local_fp,
+            "remote_short_hash": local_fp,
+            "published_at": str(local_state.get("published_at") or ""),
+            "detail": "RecompLauncher keeps this up to date",
+            "error": "",
+        }
     archive_name = WINDOWS_ARCHIVE if is_windows else LINUX_ARCHIVE
     manifest_name = WINDOWS_MANIFEST if is_windows else LINUX_MANIFEST
     base_dl = f"https://github.com/{GITHUB_REPO}/releases/latest/download"
@@ -543,6 +569,13 @@ def download_and_apply_update(
     """
     if is_windows is None:
         is_windows = sys.platform == "win32"
+    if is_managed_by_recomplauncher():
+        return {
+            "ok": False,
+            "managed_by_recomplauncher": True,
+            "restarting_external": False,
+            "error": "RecompLauncher keeps this up to date",
+        }
     port_dir = Path(port_dir).resolve()
     tmp_root = port_dir / ".update_tmp"
     archive_name = str(info["archive_name"])

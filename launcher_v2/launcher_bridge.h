@@ -82,6 +82,8 @@ public:
     void WriteIniValue(const std::string& key, const std::string& value) const;
 
 private:
+    static bool IsManagedByRecompLauncher();
+    std::filesystem::path ResolveDataDir() const;
     std::filesystem::path ResolveUserDir() const;
     std::string ReadIniValue(const std::string& key, const std::string& fallback = "") const;
     int CountCachedShaders(const std::filesystem::path& user_dir) const;

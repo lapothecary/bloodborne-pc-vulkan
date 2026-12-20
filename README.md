@@ -13,7 +13,11 @@
 </p>
 
 <p align="center">
-  <code>Windows 10/11 &amp; Linux (x86_64)</code> · <code>3,109 Decompiled C++20 Engine Functions</code> · <code>152 Native Vulkan Shaders</code> · <code>6,852 Pre-Bake Recipes</code> · <code>Seamless Co-op &amp; Rest at Lamps</code>
+  <code>Windows 10/11 &amp; Linux (x86_64)</code> · <code>3,109 Decompiled C++20 Engine Functions</code> · <code>152 Native Vulkan Shaders</code> · <code>8,183 Pre-Bake Recipes</code> · <code>Seamless Co-op &amp; Rest at Lamps</code>
+</p>
+
+<p align="center">
+  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 </p>
 
 An optimization-focused **Windows 10/11** and **Linux (`x86_64`)** PC port for **Bloodborne** (`CUSA03173` / `CUSA00900` v1.09), built on top of [`bbport`](https://github.com/deadinside28/bloodborne_pc) and [`shadPS4`](https://github.com/shadps4-emu/shadPS4).

@@ -162,7 +162,11 @@ bool IniRequestsOnline(const fs::path& ini_path) {
     return false;
 }
 
-bool NeedsPrepare(const fs::path& pkg_dir, const fs::path& manifest_path, LaunchManifest& m) {
+bool NeedsPrepare(const fs::path& pkg_dir,
+                  const fs::path& data_dir,
+                  const fs::path& manifest_path,
+                  const std::wstring& requested_game_dir,
+                  LaunchManifest& m) {
     std::error_code ec;
     if (!fs::is_regular_file(manifest_path, ec)) return true;
     if (!ParseManifest(manifest_path, m)) return true;
@@ -173,7 +177,17 @@ bool NeedsPrepare(const fs::path& pkg_dir, const fs::path& manifest_path, Launch
     if (!fs::is_regular_file(fs::path(m.patches), ec)) return true;
     if (!fs::is_regular_file(fs::path(m.app0) / L"eboot.bin", ec)) return true;
 
-    if (EnvEquals(L"BB_ONLINE", L"1") || IniRequestsOnline(pkg_dir / L"bbport.ini")) {
+    if (!requested_game_dir.empty()) {
+        std::error_code eq_ec;
+        const fs::path req_path(requested_game_dir);
+        const fs::path app_path(m.app0);
+        const bool is_overlay = app_path.filename().wstring().rfind(L"mod-game-", 0) == 0;
+        if (!is_overlay && !fs::equivalent(req_path, app_path, eq_ec)) {
+            return true;
+        }
+    }
+
+    if (EnvEquals(L"BB_ONLINE", L"1") || IniRequestsOnline(data_dir / L"bbport.ini")) {
         return true;
     }
 
@@ -181,10 +195,10 @@ bool NeedsPrepare(const fs::path& pkg_dir, const fs::path& manifest_path, Launch
     if (ec) return true;
 
     const fs::path watch_files[] = {
-        pkg_dir / L"bbport.ini",
-        pkg_dir / L"patches.json",
-        pkg_dir / L"mods.json",
-        pkg_dir / L"launcher-win.json",
+        data_dir / L"bbport.ini",
+        data_dir / L"patches.json",
+        data_dir / L"mods.json",
+        data_dir / L"launcher-win.json",
         pkg_dir / L"test-env.txt",
         pkg_dir / L"scripts" / L"patches.py",
         pkg_dir / L"scripts" / L"prepare.py",
@@ -194,7 +208,7 @@ bool NeedsPrepare(const fs::path& pkg_dir, const fs::path& manifest_path, Launch
         if (FileNewerThan(wf, ref_time)) return true;
     }
 
-    const fs::path mods_dir = pkg_dir / L"mods";
+    const fs::path mods_dir = data_dir / L"mods";
     if (fs::is_directory(mods_dir, ec)) {
         if (FileNewerThan(mods_dir, ref_time)) return true;
         for (const auto& entry : fs::directory_iterator(mods_dir, ec)) {
@@ -293,26 +307,78 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return RunProcessAndWait(helper_exe, fwd, pkg_dir, true);
     }
 
-    // Special online mode with local Python BBSC server: let bb-helper manage its lifecycle.
-    if (EnvEquals(L"BB_ONLINE", L"1") && EnvEquals(L"BB_BBSC", L"1")) {
-        std::vector<std::wstring> fwd;
-        fwd.push_back(helper_exe.wstring());
-        for (const auto& a : raw_args) {
-            if (a != L"--play") fwd.push_back(a);
+    // Parse launcher / RecompLauncher CLI flags (--game, --data, --wait) without forwarding
+    // wrapper-only switches to bin/Bloodborne.exe.
+    std::wstring cli_game_dir;
+    std::wstring cli_data_dir;
+    bool wait_for_exit = EnvEquals(L"RECOMPLAUNCHER", L"1");
+    std::vector<std::wstring> engine_extra_args;
+    for (size_t i = 0; i < raw_args.size(); ++i) {
+        const std::wstring& a = raw_args[i];
+        if (a == L"--play" || a == L"--prepare-only") {
+            continue;
         }
-        return RunProcessAndWait(helper_exe, fwd, pkg_dir, false);
+        if (a == L"--wait") {
+            wait_for_exit = true;
+            continue;
+        }
+        if (a.rfind(L"--game=", 0) == 0) {
+            cli_game_dir = a.substr(7);
+            continue;
+        }
+        if (a == L"--game" && i + 1 < raw_args.size()) {
+            cli_game_dir = raw_args[++i];
+            continue;
+        }
+        if (a.rfind(L"--data=", 0) == 0) {
+            cli_data_dir = a.substr(7);
+            continue;
+        }
+        if (a == L"--data" && i + 1 < raw_args.size()) {
+            cli_data_dir = raw_args[++i];
+            continue;
+        }
+        engine_extra_args.push_back(a);
     }
 
     std::error_code ec;
     fs::path data_dir = pkg_dir;
     wchar_t data_env[MAX_PATH * 4]{};
-    if (GetEnvironmentVariableW(L"BB_DATA_DIR", data_env, static_cast<DWORD>(std::size(data_env))) > 0) {
+    if (!cli_data_dir.empty()) {
+        data_dir = fs::path(cli_data_dir);
+        SetEnvironmentVariableW(L"BB_DATA_DIR", data_dir.wstring().c_str());
+    } else if (GetEnvironmentVariableW(L"BB_DATA_DIR", data_env, static_cast<DWORD>(std::size(data_env))) > 0) {
         data_dir = fs::path(data_env);
+    } else if (GetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", data_env, static_cast<DWORD>(std::size(data_env))) > 0) {
+        data_dir = fs::path(data_env);
+        SetEnvironmentVariableW(L"BB_DATA_DIR", data_dir.wstring().c_str());
     }
+
+    if (!cli_game_dir.empty()) {
+        SetEnvironmentVariableW(L"BB_GAME_DIR", cli_game_dir.c_str());
+    }
+    std::wstring effective_game_dir = cli_game_dir;
+    if (effective_game_dir.empty()) {
+        wchar_t game_env[MAX_PATH * 4]{};
+        if (GetEnvironmentVariableW(L"BB_GAME_DIR", game_env, static_cast<DWORD>(std::size(game_env))) > 0) {
+            effective_game_dir = game_env;
+        }
+    }
+
+    // Special online mode with local Python BBSC server: let bb-helper manage its lifecycle.
+    if (EnvEquals(L"BB_ONLINE", L"1") && EnvEquals(L"BB_BBSC", L"1")) {
+        std::vector<std::wstring> fwd;
+        fwd.push_back(helper_exe.wstring());
+        for (const auto& a : engine_extra_args) {
+            fwd.push_back(a);
+        }
+        return RunProcessAndWait(helper_exe, fwd, pkg_dir, false);
+    }
+
     const fs::path manifest_path = data_dir / L"out" / L"launch_env.txt";
 
     LaunchManifest manifest;
-    if (NeedsPrepare(pkg_dir, manifest_path, manifest)) {
+    if (NeedsPrepare(pkg_dir, data_dir, manifest_path, effective_game_dir, manifest)) {
         if (!fs::is_regular_file(helper_exe, ec)) {
             MessageBoxW(nullptr,
                         L"Missing bin\\bb-helper.exe required for first-time game preparation.",
@@ -355,10 +421,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         L"--user", manifest.user,
         L"--timeout", manifest.timeout,
     };
-    for (const auto& a : raw_args) {
-        if (a != L"--play" && a != L"--prepare-only") {
-            engine_args.push_back(a);
-        }
+    for (const auto& a : engine_extra_args) {
+        engine_args.push_back(a);
     }
 
     std::wstring cmdline = BuildCmdLine(engine_args);
@@ -399,11 +463,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    DWORD exit_code = 0;
+    if (wait_for_exit) {
+        // Under external launchers (RECOMPLAUNCHER=1) stay alive until the game closes so
+        // playtime tracking, crash reporting, and automatic save backups trigger accurately.
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    }
+
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
-    // Exit immediately: only bin\Bloodborne.exe remains in Task Manager (0% Python in RAM).
-    return 0;
+    // Standalone launch exits immediately so only bin\Bloodborne.exe remains in Task Manager.
+    return static_cast<int>(exit_code);
 }
 
 #endif

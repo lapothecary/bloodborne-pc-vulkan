@@ -12,7 +12,7 @@ if [[ -z ${BB_GAME_DIR:-} ]]; then
 fi
 
 export BB_PREBUILT="${BB_PREBUILT:-1}"
-export BB_DATA_DIR="${BB_DATA_DIR:-$PWD}"
+export BB_DATA_DIR="${BB_DATA_DIR:-${RECOMPLAUNCHER_DATA:-$PWD}}"
 export BB_GX_MODULES="${BB_GX_MODULES:-all}"
 
 if [[ -x ./bin/bb-launcher ]]; then

@@ -688,15 +688,30 @@ fs::path LauncherBridge::ResolveGameDir() const {
     return saved.empty() ? fs::path{} : fs::path(saved);
 }
 
+bool LauncherBridge::IsManagedByRecompLauncher() {
+    const char* env = std::getenv("RECOMPLAUNCHER");
+    return env && std::strcmp(env, "1") == 0;
+}
+
+fs::path LauncherBridge::ResolveDataDir() const {
+    if (const char* env = std::getenv("BB_DATA_DIR"); env && *env) {
+        return fs::path(env);
+    }
+    if (const char* env = std::getenv("RECOMPLAUNCHER_DATA"); env && *env) {
+        return fs::path(env);
+    }
+    return ctx_.package_dir;
+}
+
 fs::path LauncherBridge::ResolveUserDir() const {
     if (const char* env = std::getenv("BB_USER_DIR")) {
         if (*env) return fs::path(env);
     }
-    return ctx_.package_dir / "user";
+    return ResolveDataDir() / "user";
 }
 
 std::string LauncherBridge::ReadIniValue(const std::string& key, const std::string& fallback) const {
-    const fs::path ini = ctx_.package_dir / "bbport.ini";
+    const fs::path ini = ResolveDataDir() / "bbport.ini";
     std::ifstream f(ini);
     if (!f) return fallback;
     std::string line;
@@ -712,7 +727,7 @@ std::string LauncherBridge::ReadIniValue(const std::string& key, const std::stri
 }
 
 void LauncherBridge::WriteIniValue(const std::string& key, const std::string& value) const {
-    const fs::path ini = ctx_.package_dir / "bbport.ini";
+    const fs::path ini = ResolveDataDir() / "bbport.ini";
     std::vector<std::string> lines;
     bool updated = false;
     {
@@ -843,7 +858,7 @@ std::string LauncherBridge::ReadVersionTag() const {
 }
 
 std::string LauncherBridge::BuildModsJson() const {
-    const fs::path mods_dir = ctx_.package_dir / "mods";
+    const fs::path mods_dir = ResolveDataDir() / "mods";
     std::error_code ec;
     std::vector<std::pair<std::string, bool>> mods;
     if (fs::is_directory(mods_dir, ec)) {
@@ -872,7 +887,7 @@ void LauncherBridge::ToggleMod(const std::string& mod_name, bool enabled) const 
         mod_name.find('\\') != std::string::npos || mod_name.find("..") != std::string::npos) {
         return;
     }
-    const fs::path mods_dir = ctx_.package_dir / "mods";
+    const fs::path mods_dir = ResolveDataDir() / "mods";
     const fs::path active = mods_dir / mod_name;
     const fs::path inactive = mods_dir / (mod_name + ".disabled");
     std::error_code ec;
@@ -883,7 +898,7 @@ void LauncherBridge::ToggleMod(const std::string& mod_name, bool enabled) const 
     }
     // Force fresh launch preparation so disabled/enabled mods take effect immediately on next
     // launch, and clean up stale out/mod-game-* symlink/junction overlays right away (refs #43).
-    const fs::path out_dir = ctx_.package_dir / "out";
+    const fs::path out_dir = ResolveDataDir() / "out";
     fs::remove(out_dir / "launch-manifest.json", ec);
     auto remove_overlay_safe = [&](auto&& self, const fs::path& p) -> void {
         std::error_code lec;
@@ -948,10 +963,11 @@ bool LauncherBridge::ResetGraphicsSafeMode() const {
 }
 
 bool LauncherBridge::OpenSystemFolder(const std::string& which) const {
-    fs::path target = ctx_.package_dir;
-    if (which == "mods") target = ctx_.package_dir / "mods";
+    const fs::path data_dir = ResolveDataDir();
+    fs::path target = data_dir;
+    if (which == "mods") target = data_dir / "mods";
     else if (which == "saves") target = ResolveUserDir() / "savedata";
-    else if (which == "logs") target = ctx_.package_dir / "logs";
+    else if (which == "logs") target = data_dir / "logs";
     std::error_code ec;
     fs::create_directories(target, ec);
 #ifdef _WIN32
@@ -1055,7 +1071,7 @@ void LauncherBridge::StartShaderBake() {
 
         // Persist full shader-baker stdout/stderr to logs/prebake.log so fatal exits (e.g.
         // GPU driver crashes or 0xC0000409 aborts, Issue #31) always leave diagnostics in logs.zip.
-        fs::path logs_dir = pkg_dir / "logs";
+        fs::path logs_dir = ResolveDataDir() / "logs";
         fs::create_directories(logs_dir, ec);
         std::ofstream bake_log(logs_dir / "prebake.log", std::ios::out | std::ios::trunc);
         if (bake_log) {
@@ -1129,6 +1145,19 @@ void LauncherBridge::CancelShaderBake() {
 }
 
 void LauncherBridge::StartUpdateCheck() {
+    if (IsManagedByRecompLauncher()) {
+        std::lock_guard<std::mutex> lk(upd_mu_);
+        upd_.checking = false;
+        upd_.applying = false;
+        upd_.checked = true;
+        upd_.ok = true;
+        upd_.up_to_date = true;
+        upd_.local_tag = ReadVersionTag();
+        upd_.remote_tag = upd_.local_tag;
+        upd_.detail = "RecompLauncher keeps this up to date";
+        upd_.error.clear();
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(upd_mu_);
         if (upd_.checking || upd_.applying) return;
@@ -1182,6 +1211,17 @@ void LauncherBridge::StartUpdateCheck() {
 }
 
 void LauncherBridge::StartUpdateApply() {
+    if (IsManagedByRecompLauncher()) {
+        std::lock_guard<std::mutex> lk(upd_mu_);
+        upd_.checking = false;
+        upd_.applying = false;
+        upd_.checked = true;
+        upd_.ok = true;
+        upd_.up_to_date = true;
+        upd_.detail = "RecompLauncher keeps this up to date";
+        upd_.error.clear();
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(upd_mu_);
         if (upd_.applying || upd_.checking) return;
@@ -1269,6 +1309,7 @@ std::string LauncherBridge::BuildUpdateJson() const {
        << ",\"checked\":" << (upd_.checked ? "true" : "false")
        << ",\"ok\":" << (upd_.ok ? "true" : "false")
        << ",\"upToDate\":" << (upd_.up_to_date ? "true" : "false")
+       << ",\"managedByRecompLauncher\":" << (IsManagedByRecompLauncher() ? "true" : "false")
        << ",\"restartNeeded\":" << (upd_.restart_needed ? "true" : "false")
        << ",\"pct\":" << upd_.pct
        << ",\"remoteTag\":\"" << JsonEscape(upd_.remote_tag) << "\""
@@ -1743,6 +1784,7 @@ std::string LauncherBridge::BuildStateJson() const {
        << "\"gameDir\":\"" << JsonEscape(game_dir.string()) << "\","
        << "\"gameValid\":" << (valid ? "true" : "false") << ","
        << "\"version\":\"" << JsonEscape(ReadVersionTag()) << "\","
+       << "\"managedByRecompLauncher\":" << (IsManagedByRecompLauncher() ? "true" : "false") << ","
        << "\"lang\":\"" << JsonEscape(lang) << "\","
        << "\"sfxEnabled\":" << (sfx_on ? "true" : "false") << ","
        << "\"sfxVolume\":" << (sfx_vol.empty() ? "0.30" : sfx_vol) << ","
