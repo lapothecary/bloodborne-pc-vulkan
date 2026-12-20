@@ -581,8 +581,13 @@ static void mouse_auto_rotation_hold(int hold) {
     }
     held=hold;
 }
+static int prompt_device; /* defined in prompts.c (0=PS pad, 1=other pad, 2=KB/M, -1=init) */
 static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int captured) {
-    mouse_auto_rotation_hold(mouse_look && captured && !bbgpu_free_camera());
+    /* Only suppress Bloodborne's built-in behind-player camera auto-rotation when mouse &
+     * keyboard is the active input device; restore it immediately whenever a controller is
+     * active (prompt_device == 0 or 1), even in Auto control mode (refs #47). */
+    const int kbm_active=(prompt_device!=0 && prompt_device!=1);
+    mouse_auto_rotation_hold(mouse_look && captured && kbm_active && !bbgpu_free_camera());
     /* The free camera (patch) takes the mouse through the right stick below. */
     if (captured && (dx!=0 || dy!=0) && !bbgpu_free_camera()) {
         if (bbcoop_camera_mouse((float)(mouse_invert_x ? -dx : dx),(float)(mouse_invert_y ? -dy : dy))) {

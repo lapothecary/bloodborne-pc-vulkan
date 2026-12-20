@@ -1080,38 +1080,75 @@ void LauncherBridge::StartShaderBake() {
                      << "\" ===\n" << std::flush;
         }
 
-        const int rc = RunProcessStreaming(
-            {to_utf8(probe), "--bake-shaders", to_utf8(game_dir), to_utf8(user_dir)},
-            pkg_dir, &bake_pid_, [this, &bake_log](const std::string& line) {
-                if (bake_log) {
-                    bake_log << line << '\n' << std::flush;
-                }
-                if (line.find("[BB-BAKE] PROGRESS") != std::string::npos) {
-                    std::lock_guard<std::mutex> lk(bake_mu_);
-                    auto s_pct = ExtractKvToken(line, "pct");
-                    auto s_done = ExtractKvToken(line, "done");
-                    auto s_tot = ExtractKvToken(line, "total");
-                    auto s_ph = ExtractKvToken(line, "phase");
-                    if (!s_pct.empty()) bake_.pct = std::atoi(s_pct.c_str());
-                    if (!s_done.empty()) bake_.done = std::atoi(s_done.c_str());
-                    if (!s_tot.empty()) bake_.total = std::atoi(s_tot.c_str());
-                    if (!s_ph.empty()) bake_.phase = s_ph;
-                } else if (line.find("[BB-BAKE] DONE") != std::string::npos) {
-                    std::lock_guard<std::mutex> lk(bake_mu_);
-                    bake_.pct = 100;
-                    bake_.finished = true;
-                    bake_.phase = "done";
-                    bake_.elapsed = ExtractKvToken(line, "elapsed_s");
-                } else if (line.find("[BB-BAKE] ERROR:") != std::string::npos) {
-                    std::lock_guard<std::mutex> lk(bake_mu_);
-                    bake_.error = line;
-                }
-            });
+        const fs::path inflight_path = user_dir / "cache" / "bake_inflight.txt";
+        constexpr int kMaxRecoverAttempts = 16;
+        int rc = 1;
+        for (int attempt = 1; attempt <= kMaxRecoverAttempts; ++attempt) {
+            rc = RunProcessStreaming(
+                {to_utf8(probe), "--bake-shaders", to_utf8(game_dir), to_utf8(user_dir)},
+                pkg_dir, &bake_pid_, [this, &bake_log](const std::string& line) {
+                    if (bake_log) {
+                        bake_log << line << '\n' << std::flush;
+                    }
+                    if (line.find("[BB-BAKE] PROGRESS") != std::string::npos) {
+                        std::lock_guard<std::mutex> lk(bake_mu_);
+                        auto s_pct = ExtractKvToken(line, "pct");
+                        auto s_done = ExtractKvToken(line, "done");
+                        auto s_tot = ExtractKvToken(line, "total");
+                        auto s_ph = ExtractKvToken(line, "phase");
+                        if (!s_pct.empty()) bake_.pct = std::atoi(s_pct.c_str());
+                        if (!s_done.empty()) bake_.done = std::atoi(s_done.c_str());
+                        if (!s_tot.empty()) bake_.total = std::atoi(s_tot.c_str());
+                        if (!s_ph.empty()) bake_.phase = s_ph;
+                    } else if (line.find("[BB-BAKE] DONE") != std::string::npos) {
+                        std::lock_guard<std::mutex> lk(bake_mu_);
+                        bake_.pct = 100;
+                        bake_.finished = true;
+                        bake_.phase = "done";
+                        bake_.elapsed = ExtractKvToken(line, "elapsed_s");
+                    } else if (line.find("[BB-BAKE] ERROR:") != std::string::npos) {
+                        std::lock_guard<std::mutex> lk(bake_mu_);
+                        bake_.error = line;
+                    }
+                });
 
-        if (bake_log) {
-            bake_log << "=== Pre-Bake exited with code " << rc
-                     << " (hex 0x" << std::hex << static_cast<uint32_t>(rc) << std::dec << ") ===\n"
-                     << std::flush;
+            if (bake_log) {
+                bake_log << "=== Pre-Bake attempt " << attempt << " exited with code " << rc
+                         << " (hex 0x" << std::hex << static_cast<uint32_t>(rc) << std::dec
+                         << ") ===\n" << std::flush;
+            }
+            if (rc == 0) {
+                break;
+            }
+            {
+                std::lock_guard<std::mutex> lk(bake_mu_);
+                if (bake_.cancelled) {
+                    break;
+                }
+            }
+            // Self-healing driver-crash recovery (e.g. RTX 50-series Blackwell nvgpucomp64.dll
+            // 0xC0000409 __fastfail, refs #31): if the baker left a bake_inflight.txt checkpoint,
+            // log the exact crashing PSO hashes and immediately relaunch so the baker quarantines
+            // only that PSO and resumes seamlessly from the checkpointed cache.
+            std::string inflight_line;
+            if (fs::exists(inflight_path, ec)) {
+                std::ifstream inf(inflight_path);
+                if (inf.is_open()) {
+                    std::getline(inf, inflight_line);
+                    while (!inflight_line.empty() &&
+                           (inflight_line.back() == '\r' || inflight_line.back() == '\n')) {
+                        inflight_line.pop_back();
+                    }
+                }
+            }
+            if (inflight_line.empty() || attempt >= kMaxRecoverAttempts) {
+                break;
+            }
+            if (bake_log) {
+                bake_log << "=== Driver crash on in-flight PSO (" << inflight_line
+                         << ") — quarantining and resuming (attempt " << (attempt + 1) << "/"
+                         << kMaxRecoverAttempts << ") ===\n" << std::flush;
+            }
         }
 
         std::lock_guard<std::mutex> lk(bake_mu_);

@@ -313,7 +313,12 @@ private:
     bool ShouldRunBootBake(std::filesystem::path& out_game_dir) const;
     int BakeAllGameShadersImpl(const std::filesystem::path& game_dir, bool close_store,
                                bool report_boot_ui);
-#ifndef _WIN32
+#ifdef _WIN32
+    /// Spawns a resilient `--bake-shaders` helper process on Windows so fatal driver compiler
+    /// faults (e.g. Blackwell nvgpucomp64.dll 0xC0000409 __fastfail, refs #31) can quarantine
+    /// the crashing PSO hash and resume cleanly without terminating the game.
+    bool RunWin32ChildBootBake(const std::filesystem::path& game_dir);
+#else
     /// Spawns a short-lived multi-arena `--bake-shaders` helper process on Linux (bypassing
     /// the guest-runtime `mallopt(M_ARENA_MAX, 1)` single-arena glibc lock for ~25-30x faster
     /// 24-thread SPIRV-Tools compilation and zero parent brk heap bloat).

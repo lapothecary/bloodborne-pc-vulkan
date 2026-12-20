@@ -61,6 +61,14 @@ void BlobStore::Open() {
     opened = true;
 }
 
+void BlobStore::Flush() {
+    if (!opened) {
+        return;
+    }
+    std::unique_lock lk{mutex};
+    drained_cv.wait(lk, [&] { return queue.empty() && !writer_busy; });
+}
+
 void BlobStore::Close() {
     if (!opened) {
         return;
@@ -128,13 +136,20 @@ void BlobStore::Writer(std::stop_token stop) {
     for (;;) {
         cv.wait(lk, [&] { return !queue.empty() || stop.stop_requested(); });
         if (queue.empty()) {
+            writer_busy = false;
+            drained_cv.notify_all();
             return; // stopping with nothing left to write
         }
         Write write = std::move(queue.front());
         queue.pop_front();
+        writer_busy = true;
         lk.unlock();
         WriteFile(write);
         lk.lock();
+        writer_busy = false;
+        if (queue.empty()) {
+            drained_cv.notify_all();
+        }
     }
 }
 

@@ -305,8 +305,8 @@ bool IsOpt81CsmBlendAndVsmClampShaderHash(u64 pgm_hash) noexcept {
 }
 
 bool IsOpt82BacklitShadowShaderHash(u64 pgm_hash) noexcept {
-    // Shadow/cave-occlusion gating on backlit subsurface foliage translucency so cave flowers
-    // cannot catch sun/local-light backlight through solid rock ceilings or walls.
+    // Shadow/cave-occlusion gating on backlit subsurface foliage translucency (6 shaders) +
+    // ps_f55643de full 4-cascade 2x2 quadrant promotion & clamp for 21:9 / 32:9 ultrawide (#46).
     switch (pgm_hash) {
     case 0x000000006720ae0dULL:
     case 0x00000000c31bd920ULL:
@@ -314,6 +314,7 @@ bool IsOpt82BacklitShadowShaderHash(u64 pgm_hash) noexcept {
     case 0x0000000031b90cc5ULL:
     case 0x00000000e96447c3ULL:
     case 0x00000000f40da260ULL:
+    case 0x00000000f55643deULL:
         return true;
     default:
         return false;

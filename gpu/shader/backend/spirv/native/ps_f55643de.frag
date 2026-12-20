@@ -132,13 +132,26 @@ void main() {
     float u_c = sx * inv_sw;
     float v_c = sy * inv_sw;
 
-    // 2x2 CSM quadrant seam guard for temporally cadenced far cascades (Cascade 2 & 3):
-    // Q2 = [0.0, 0.5] x [0.5, 1.0], Q3 = [0.5, 1.0] x [0.5, 1.0].
-    if (cascade == 2u &&
-        (u_c < uv_pad || u_c > (0.5 - uv_pad) ||
-         v_c < (0.5 + uv_pad) || v_c > (1.0 - uv_pad))) {
-        cascade = 3u;
-        c_base = b0 + ((3u << 2u) + 4u) * 4u;
+    // Full 4-cascade 2x2 CSM quadrant bounds guard with automatic promotion (0 -> 1 -> 2 -> 3):
+    // On ultrawide 21:9 / 32:9 displays (aspect up to 3.56+) or wide FOVs, screen-edge pixels in
+    // tighter near cascades can project outside their atlas quadrant; promoting to the next wider
+    // cascade eliminates cross-quadrant bleeding and camera-angle edge shadow artifacts (refs #46).
+    bool csm_outside = false;
+    for (int step = 0; step < 4; ++step) {
+        const vec2 q_base_chk = vec2(float(cascade & 1u) * 0.5, float(cascade >> 1u) * 0.5);
+        const bool out_q =
+            (u_c < (q_base_chk.x + uv_pad) || u_c > (q_base_chk.x + 0.5 - uv_pad) ||
+             v_c < (q_base_chk.y + uv_pad) || v_c > (q_base_chk.y + 0.5 - uv_pad) ||
+             dref <= 0.0 || dref >= 1.0);
+        if (!out_q) {
+            break;
+        }
+        if (cascade >= 3u) {
+            csm_outside = true;
+            break;
+        }
+        cascade += 1u;
+        c_base = b0 + ((cascade << 2u) + 4u) * 4u;
         sm0 = vec4(uintBitsToFloat(ssbo_1.data[c_base + 0u]),
                    uintBitsToFloat(ssbo_1.data[c_base + 1u]),
                    uintBitsToFloat(ssbo_1.data[c_base + 2u]),
@@ -167,11 +180,6 @@ void main() {
         v_c = sy * inv_sw;
     }
 
-    bool c3_outside = (cascade == 3u) &&
-                      (u_c < (0.5 + uv_pad) || u_c > (1.0 - uv_pad) ||
-                       v_c < (0.5 + uv_pad) || v_c > (1.0 - uv_pad) ||
-                       dref <= 0.0 || dref >= 1.0);
-
     const uint fx_bits = push_data.buf_offsets2.y >> 24u;
     const bool shadows_off = (fx_bits & 0x40u) != 0u;
     const bool enhanced_shadows = !shadows_off && ((fx_bits & 0x02u) != 0u);
@@ -188,15 +196,16 @@ void main() {
         rot_sa = sin(base_ang);
     }
 
-    if (!c3_outside && !shadows_off) {
+    if (!csm_outside && !shadows_off) {
         const vec2 tex_size = csm_tex_size;
         const float texel = csm_texel;
         const float da_s = da * pcf_res_scale;
         const float db_s = db * pcf_res_scale;
+        const vec2 q_base = vec2(float(cascade & 1u) * 0.5, float(cascade >> 1u) * 0.5);
+        const vec2 q_min = q_base + vec2(texel);
+        const vec2 q_max = q_base + vec2(0.5 - texel);
+        const vec2 uv_c = vec2(u_c, v_c);
         if (pcss_shadows && d < 0.9999) {
-            const vec2 q_base = floor(vec2(u_c, v_c) * 2.0) * 0.5;
-            const vec2 q_min = q_base + vec2(texel);
-            const vec2 q_max = q_base + vec2(0.5 - texel);
             const float c_scale = (cascade == 0u) ? 1.0
                                 : ((cascade == 1u) ? 0.48
                                 : ((cascade == 2u) ? 0.24 : 0.13));
@@ -208,7 +217,6 @@ void main() {
             const uint blocker_taps = (cascade < 2u) ? 12u : 8u;
             const float b_rad = search_r * ((cascade < 2u) ? 1.15470054 : 1.41421356);
             const mat2 rot_b = mat2(rot_ca, rot_sa, -rot_sa, rot_ca) * b_rad;
-            const vec2 uv_c = vec2(u_c, v_c);
             const float dref_occ = dref - 0.00028;
             float blocker_sum = 0.0;
             float blocker_count = 0.0;
@@ -249,27 +257,30 @@ void main() {
                 pcf_avg = pcss_sum * inv_ptaps;
             } else {
                 // Keep tight 4-tap contact check so ultra-close (<5 cm) contact shadows are never missed.
-                float s0 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3((sx + db_s) * inv_sw, (sy - da_s) * inv_sw, dref), 0.0);
-                float s1 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3((sx + da_s) * inv_sw, (sy + db_s) * inv_sw, dref), 0.0);
-                float s2 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3((sx - da_s) * inv_sw, (sy - db_s) * inv_sw, dref), 0.0);
-                float s3 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3((sx - db_s) * inv_sw, (sy + da_s) * inv_sw, dref), 0.0);
+                const float du_a = da_s * inv_sw;
+                const float du_b = db_s * inv_sw;
+                float s0 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(clamp(uv_c + vec2( du_b, -du_a), q_min, q_max), dref), 0.0);
+                float s1 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(clamp(uv_c + vec2( du_a,  du_b), q_min, q_max), dref), 0.0);
+                float s2 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(clamp(uv_c + vec2(-du_a, -du_b), q_min, q_max), dref), 0.0);
+                float s3 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(clamp(uv_c + vec2(-du_b,  du_a), q_min, q_max), dref), 0.0);
                 pcf_avg = (s0 + s1 + s2 + s3) * 0.25;
             }
         } else {
-            float s0 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3((sx + db_s) * inv_sw, (sy - da_s) * inv_sw, dref), 0.0);
-            float s1 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3((sx + da_s) * inv_sw, (sy + db_s) * inv_sw, dref), 0.0);
-            float s2 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3((sx - da_s) * inv_sw, (sy - db_s) * inv_sw, dref), 0.0);
-            float s3 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3((sx - db_s) * inv_sw, (sy + da_s) * inv_sw, dref), 0.0);
+            const float du_a = da_s * inv_sw;
+            const float du_b = db_s * inv_sw;
+            float s0 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(clamp(uv_c + vec2( du_b, -du_a), q_min, q_max), dref), 0.0);
+            float s1 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(clamp(uv_c + vec2( du_a,  du_b), q_min, q_max), dref), 0.0);
+            float s2 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(clamp(uv_c + vec2(-du_a, -du_b), q_min, q_max), dref), 0.0);
+            float s3 = textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(clamp(uv_c + vec2(-du_b,  du_a), q_min, q_max), dref), 0.0);
             pcf_avg = (s0 + s1 + s2 + s3) * 0.25;
             if (enhanced_shadows && d < 0.9999) {
-                const float rad_step = length(vec2(da_s, db_s));
+                const float rad_step = length(vec2(du_a, du_b));
                 if (rad_step > 0.0) {
                     const mat2 rot_e = mat2(rot_ca, rot_sa, -rot_sa, rot_ca) * (rad_step * 1.41421356);
                     float vogel_sum = pcf_avg * 4.0;
                     for (uint i = 0u; i < 8u; ++i) {
-                        vec2 off = rot_e * kVogel16[i];
-                        vogel_sum += textureLod(sampler2DShadow(fs_img1, fs_samp1),
-                                                vec3((sx + off.x) * inv_sw, (sy + off.y) * inv_sw, dref), 0.0);
+                        vec2 puv = clamp(uv_c + rot_e * kVogel16[i], q_min, q_max);
+                        vogel_sum += textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(puv, dref), 0.0);
                     }
                     pcf_avg = vogel_sum * (1.0 / 12.0);
                 }

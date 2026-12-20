@@ -34,6 +34,8 @@ public:
     static BlobStore& Instance();
 
     void Open();
+    /// Blocks until every currently queued blob has been written to disk.
+    void Flush();
     /// Writes what is queued, then stops the writer.
     void Close();
     [[nodiscard]] bool IsOpened() const {
@@ -73,6 +75,8 @@ private:
     bool cache_meta_memory = true;
     std::mutex mutex;
     std::condition_variable_any cv;
+    std::condition_variable drained_cv;
+    bool writer_busy = false;
     std::deque<Write> queue;
     std::jthread writer;
     mutable std::shared_mutex cache_mutex;

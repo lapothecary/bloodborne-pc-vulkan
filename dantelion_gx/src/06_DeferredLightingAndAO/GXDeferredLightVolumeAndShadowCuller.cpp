@@ -4432,8 +4432,13 @@ void sub_2291c30(void* pSelf, const void* pCameraDesc) {
     *reinterpret_cast<float*>(selfBytes + 0x140) = fovY;
     *reinterpret_cast<float*>(selfBytes + 0x144) = farZ;
     *reinterpret_cast<float*>(selfBytes + 0x148) = nearZ;
-    *reinterpret_cast<float*>(selfBytes + 0x14c) = static_cast<float>(static_cast<int64_t>(width)) /
-                                                   static_cast<float>(static_cast<int64_t>(height));
+    const float aspectOverride = *reinterpret_cast<const float*>(camBytes + 0x64);
+    const float fallbackAspect =
+        (height != 0u) ? (static_cast<float>(static_cast<int64_t>(width)) /
+                          static_cast<float>(static_cast<int64_t>(height)))
+                       : (16.0f / 9.0f);
+    *reinterpret_cast<float*>(selfBytes + 0x14c) =
+        (aspectOverride > 0.0f && std::isfinite(aspectOverride)) ? aspectOverride : fallbackAspect;
 
     _mm_store_ps(reinterpret_cast<float*>(selfBytes + 0x240), _mm_load_ps(reinterpret_cast<const float*>(camBytes + 0x00)));
     _mm_store_ps(reinterpret_cast<float*>(selfBytes + 0x250), _mm_load_ps(reinterpret_cast<const float*>(camBytes + 0x10)));

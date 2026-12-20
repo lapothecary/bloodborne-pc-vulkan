@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <code>Windows 10/11 &amp; Linux (x86_64)</code> · <code>3,109 Decompiled C++20 Engine Functions</code> · <code>152 Native Vulkan Shaders</code> · <code>8,225 Pre-Bake Recipes</code> · <code>Seamless Co-op &amp; Rest at Lamps</code>
+  <code>Windows 10/11 &amp; Linux (x86_64)</code> · <code>3,109 Decompiled C++20 Engine Functions</code> · <code>152 Native Vulkan Shaders</code> · <code>8,232 Pre-Bake Recipes</code> · <code>Seamless Co-op &amp; Rest at Lamps</code>
 </p>
 
 <p align="center">

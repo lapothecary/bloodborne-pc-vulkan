@@ -107,7 +107,8 @@ void TextureCache::UpdateMemoryBudget() {
     critical_gc_memory = std::max<u64>(
         u64(std::max<s64>(0, std::min(local - threshold * 2 / 10, local - s64(512 * MiB)))),
         DefaultCriticalMemory);
-    trigger_gc_memory = u64(std::max<s64>(0, (local - threshold) / 2));
+    const u64 half_headroom = u64(std::max<s64>(0, (local - threshold) / 2));
+    trigger_gc_memory = (half_headroom > 0) ? half_headroom : (pressure_gc_memory * 7 / 10);
 }
 
 void TextureCache::ProcessDownloadImages() {

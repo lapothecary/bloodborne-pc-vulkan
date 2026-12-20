@@ -707,7 +707,8 @@ extern "C" int bbgpu_bake_shaders(const char* game_dir_cstr, const char* user_di
         Common::ElfInfo::Instance().Set(serial, "Bloodborne", 0x04508001u, 0);
         Core::Signals::Instance();
 
-        Vulkan::Instance instance(EmulatorSettings.GetGpuId(), false);
+        Vulkan::Instance instance(EmulatorSettings.GetGpuId(),
+                                  EmulatorSettings.IsVkValidationEnabled());
         // Re-arm our UEF after GPU driver initialization (NVIDIA/AMD ICDs can replace UEF).
         BbCrashBlackBox::EnsureWin32UnhandledFilter();
         Vulkan::Scheduler scheduler(instance);

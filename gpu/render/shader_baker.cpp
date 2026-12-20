@@ -51,6 +51,7 @@
 #else
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/prctl.h>
@@ -1460,6 +1461,208 @@ bool ResolveBootBakeGameDir(std::filesystem::path& out_dir) {
     return false;
 }
 
+std::filesystem::path BakeInflightPath(const std::filesystem::path& cache_root) {
+    return cache_root / "bake_inflight.txt";
+}
+
+std::filesystem::path BakeQuarantinePath(const std::filesystem::path& cache_root) {
+    return cache_root / "bake_quarantine.txt";
+}
+
+std::string MakeBakeQuarantineTag(const vk::PhysicalDeviceProperties& gpu_props) {
+    char buf[160]{};
+    std::snprintf(buf, sizeof(buf), "v1:%04x:%04x:%08x:%u:%u",
+                  static_cast<unsigned>(gpu_props.vendorID),
+                  static_cast<unsigned>(gpu_props.deviceID),
+                  static_cast<unsigned>(gpu_props.driverVersion),
+                  static_cast<unsigned>(PipelineStore::ShaderMetaVersion),
+                  static_cast<unsigned>(PipelineStore::PipelineKeyVersion));
+    return std::string{buf};
+}
+
+/// Parses `key=<16-hex>` from a bake_inflight.txt or bake_quarantine.txt line.
+bool ParseBakeKeyHex(const std::string& line, u64& out_key) {
+    const auto pos = line.find("key=");
+    if (pos == std::string::npos) {
+        return false;
+    }
+    char* endp = nullptr;
+    const unsigned long long v = std::strtoull(line.c_str() + pos + 4, &endp, 16);
+    if (endp == line.c_str() + pos + 4) {
+        return false;
+    }
+    out_key = static_cast<u64>(v);
+    return true;
+}
+
+std::unordered_set<u64> LoadBakeQuarantine(const std::filesystem::path& cache_root,
+                                           const std::string& expected_tag) {
+    std::unordered_set<u64> out;
+    const auto qpath = BakeQuarantinePath(cache_root);
+    std::ifstream in(qpath);
+    if (!in.is_open()) {
+        return out;
+    }
+    std::string header;
+    if (!std::getline(in, header)) {
+        return out;
+    }
+    while (!header.empty() && (header.back() == '\r' || header.back() == '\n')) {
+        header.pop_back();
+    }
+    const std::string expected_header = "# tag=" + expected_tag;
+    if (header != expected_header) {
+        // Driver or build changed: reset stale quarantine so fixed drivers recompile cleanly.
+        in.close();
+        std::error_code ec;
+        std::filesystem::remove(qpath, ec);
+        return out;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        u64 kh = 0;
+        if (ParseBakeKeyHex(line, kh)) {
+            out.insert(kh);
+        }
+    }
+    return out;
+}
+
+bool AppendBakeQuarantineLine(const std::filesystem::path& cache_root,
+                              const std::string& expected_tag, const std::string& inflight_line,
+                              uint32_t exit_code) {
+    u64 kh = 0;
+    if (!ParseBakeKeyHex(inflight_line, kh)) {
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(cache_root, ec);
+    const auto qpath = BakeQuarantinePath(cache_root);
+    const std::string expected_header = "# tag=" + expected_tag;
+    bool has_valid_header = false;
+    {
+        std::ifstream chk(qpath);
+        std::string h;
+        if (chk.is_open() && std::getline(chk, h)) {
+            while (!h.empty() && (h.back() == '\r' || h.back() == '\n')) {
+                h.pop_back();
+            }
+            has_valid_header = (h == expected_header);
+        }
+    }
+    std::ofstream out(qpath, has_valid_header ? (std::ios::out | std::ios::app)
+                                              : (std::ios::out | std::ios::trunc));
+    if (!out.is_open()) {
+        return false;
+    }
+    if (!has_valid_header) {
+        out << expected_header << '\n';
+    }
+    char hex_rc[32]{};
+    std::snprintf(hex_rc, sizeof(hex_rc), "0x%08x", static_cast<unsigned>(exit_code));
+    out << inflight_line << " exit=" << hex_rc << '\n' << std::flush;
+    return true;
+}
+
+/// Persistent single-handle unbuffered checkpoint file written immediately before every
+/// vkCreateGraphicsPipelines / vkCreateComputePipelines call on Blackwell / single-thread
+/// PSO baking. Survives Windows __fastfail (0xC0000409) which bypasses SEH and VEH (refs #31).
+class BakeInflightCheckpoint {
+public:
+    BakeInflightCheckpoint() = default;
+    ~BakeInflightCheckpoint() { Close(/*remove_file=*/false); }
+
+    bool Open(const std::filesystem::path& p, bool enable) {
+        enabled_ = enable;
+        path_ = p;
+        if (!enabled_) {
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(path_.parent_path(), ec);
+#ifdef _WIN32
+        handle_ = ::CreateFileW(path_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            enabled_ = false;
+            return false;
+        }
+#else
+        fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd_ < 0) {
+            enabled_ = false;
+            return false;
+        }
+#endif
+        return true;
+    }
+
+    void Write(const char* phase, u64 key_hash, size_t ridx, u64 vs_h, u64 ps_h, u64 gs_h,
+               u64 tcs_h, u64 tes_h, u32 prim, u32 mrt, size_t pso_done) {
+        if (!enabled_) {
+            return;
+        }
+        char buf[320]{};
+        const int len = std::snprintf(
+            buf, sizeof(buf),
+            "phase=%s key=%016llx ridx=%zu vs=%08llx ps=%08llx gs=%08llx tcs=%08llx tes=%08llx "
+            "prim=%u mrt=%u pso=%zu\n",
+            phase, static_cast<unsigned long long>(key_hash), ridx,
+            static_cast<unsigned long long>(vs_h), static_cast<unsigned long long>(ps_h),
+            static_cast<unsigned long long>(gs_h), static_cast<unsigned long long>(tcs_h),
+            static_cast<unsigned long long>(tes_h), static_cast<unsigned>(prim),
+            static_cast<unsigned>(mrt), pso_done);
+        if (len <= 0) {
+            return;
+        }
+        std::scoped_lock lk{mu_};
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER zero{};
+            ::SetFilePointerEx(handle_, zero, nullptr, FILE_BEGIN);
+            DWORD written = 0;
+            ::WriteFile(handle_, buf, static_cast<DWORD>(len), &written, nullptr);
+            ::SetEndOfFile(handle_);
+        }
+#else
+        if (fd_ >= 0) {
+            (void)::pwrite(fd_, buf, static_cast<size_t>(len), 0);
+            (void)::ftruncate(fd_, static_cast<off_t>(len));
+        }
+#endif
+    }
+
+    void Close(bool remove_file) {
+        std::scoped_lock lk{mu_};
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+        if (remove_file && !path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path_, ec);
+        }
+        enabled_ = false;
+    }
+
+private:
+    bool enabled_ = false;
+    std::filesystem::path path_{};
+    std::mutex mu_{};
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
 } // namespace
 
 bool PipelineCache::ShouldRunBootBake(std::filesystem::path& out_game_dir) const {
@@ -1493,7 +1696,196 @@ int PipelineCache::BakeAllGameShaders(const std::filesystem::path& game_dir) {
     return BakeAllGameShadersImpl(game_dir, /*close_store=*/true, /*report_boot_ui=*/report_ui);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+bool PipelineCache::RunWin32ChildBootBake(const std::filesystem::path& game_dir) {
+    if (const char* env = std::getenv("BB_BOOT_BAKE_CHILD"); env && env[0] == '0') {
+        return false;
+    }
+    wchar_t exe_buf[4096]{};
+    const DWORD exe_len = ::GetModuleFileNameW(nullptr, exe_buf, 4095);
+    if (exe_len == 0 || exe_len >= 4095) {
+        return false;
+    }
+    const std::filesystem::path exe_path{exe_buf};
+    const std::filesystem::path user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+    const std::filesystem::path cache_root = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+    const std::string serial{Common::ElfInfo::Instance().GameSerial()};
+    if (game_dir.empty() || user_dir.empty()) {
+        return false;
+    }
+
+    const auto gpu_props = instance.GetPhysicalDevice().getProperties();
+    const std::string qtag = MakeBakeQuarantineTag(gpu_props);
+
+    auto quote_arg = [](const std::wstring& s) -> std::wstring {
+        std::wstring out = L"\"";
+        for (wchar_t c : s) {
+            if (c == L'"') {
+                out += L"\\\"";
+            } else {
+                out += c;
+            }
+        }
+        out += L"\"";
+        return out;
+    };
+
+    const std::wstring cmd_line =
+        quote_arg(exe_path.wstring()) + L" --bake-shaders " + quote_arg(game_dir.wstring()) +
+        L" " + quote_arg(user_dir.wstring());
+
+    // Helper: set child-only env vars via SetEnvironmentVariableW around CreateProcessW.
+    constexpr int kMaxAttempts = 16;
+    for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+        if (prewarm_cancel.load(std::memory_order_acquire)) {
+            return false;
+        }
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE read_pipe = nullptr;
+        HANDLE write_pipe = nullptr;
+        if (!::CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+            return false;
+        }
+        ::SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = write_pipe;
+        si.hStdError = write_pipe;
+        si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+
+        PROCESS_INFORMATION pi{};
+        std::wstring mutable_cmd = cmd_line;
+
+        // Pass BB_BAKE_BOOTUI=1 and BB_BAKE_SERIAL to the child process cleanly.
+        wchar_t prev_ui[16]{};
+        const DWORD had_ui = ::GetEnvironmentVariableW(L"BB_BAKE_BOOTUI", prev_ui, 16);
+        wchar_t prev_ser[64]{};
+        const DWORD had_ser = ::GetEnvironmentVariableW(L"BB_BAKE_SERIAL", prev_ser, 64);
+        ::SetEnvironmentVariableW(L"BB_BAKE_BOOTUI", L"1");
+        if (!serial.empty()) {
+            std::wstring wser(serial.begin(), serial.end());
+            ::SetEnvironmentVariableW(L"BB_BAKE_SERIAL", wser.c_str());
+        }
+
+        const BOOL ok = ::CreateProcessW(
+            exe_path.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+
+        ::SetEnvironmentVariableW(L"BB_BAKE_BOOTUI", had_ui ? prev_ui : nullptr);
+        ::SetEnvironmentVariableW(L"BB_BAKE_SERIAL", had_ser ? prev_ser : nullptr);
+        ::CloseHandle(write_pipe);
+
+        if (!ok) {
+            ::CloseHandle(read_pipe);
+            return false;
+        }
+
+        std::string pending;
+        char buf[1024];
+        DWORD nread = 0;
+        while (::ReadFile(read_pipe, buf, sizeof(buf), &nread, nullptr) && nread > 0) {
+            if (prewarm_cancel.load(std::memory_order_acquire)) {
+                ::TerminateProcess(pi.hProcess, 1);
+                break;
+            }
+            pending.append(buf, nread);
+            size_t nl = 0;
+            while ((nl = pending.find('\n')) != std::string::npos) {
+                std::string line = pending.substr(0, nl);
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                pending.erase(0, nl + 1);
+
+                u32 ph = 0, pct = 0, done = 0, total = 0;
+                if (std::sscanf(line.c_str(), "[BB-BAKE] UI phase=%u pct=%u done=%u total=%u",
+                                &ph, &pct, &done, &total) == 4) {
+                    const u32 scaled = std::min(94u, (pct * 94u) / 100u);
+                    BbStats::boot_bake_phase.store(ph, std::memory_order_release);
+                    BbStats::boot_bake_done.store(done, std::memory_order_relaxed);
+                    BbStats::boot_bake_total.store(total, std::memory_order_relaxed);
+                    u32 prev = BbStats::boot_bake_pct.load(std::memory_order_relaxed);
+                    while (scaled > prev && !BbStats::boot_bake_pct.compare_exchange_weak(
+                                                prev, scaled, std::memory_order_relaxed)) {
+                    }
+                } else if (line.starts_with("[BB-BAKE] START") ||
+                           line.starts_with("[BB-BAKE] DONE") ||
+                           line.starts_with("[BB-BAKE] ERROR") ||
+                           line.starts_with("[BB-BAKE] RECOVERED")) {
+                    std::printf("%s\n", line.c_str());
+                    std::fflush(stdout);
+                }
+            }
+        }
+        ::CloseHandle(read_pipe);
+
+        ::WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD exit_code = 1;
+        ::GetExitCodeProcess(pi.hProcess, &exit_code);
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+
+        if (exit_code == 0) {
+            BbStats::boot_bake_phase.store(0u, std::memory_order_release);
+            BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+            BbStats::boot_bake_total.store(0u, std::memory_order_relaxed);
+            return true;
+        }
+
+        // Non-zero exit (e.g. RTX 50-series Blackwell nvgpucomp64.dll 0xC0000409 __fastfail):
+        // quarantine the exact in-flight PSO hash and resume cleanly without crashing the game!
+        const auto inflight_path = BakeInflightPath(cache_root);
+        std::string inflight_line;
+        {
+            std::ifstream inf(inflight_path);
+            if (inf.is_open()) {
+                std::getline(inf, inflight_line);
+                while (!inflight_line.empty() &&
+                       (inflight_line.back() == '\r' || inflight_line.back() == '\n')) {
+                    inflight_line.pop_back();
+                }
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(inflight_path, ec);
+
+        if (!inflight_line.empty() &&
+            AppendBakeQuarantineLine(cache_root, qtag, inflight_line, exit_code)) {
+            std::printf(
+                "[BB-BAKE] Driver crash 0x%08x during boot pre-bake (%s) — quarantined PSO and "
+                "resuming (attempt %d/%d)\n",
+                static_cast<unsigned>(exit_code), inflight_line.c_str(), attempt, kMaxAttempts);
+            std::fflush(stdout);
+            continue;
+        }
+
+        std::printf(
+            "[BB-BAKE] Warning: child boot pre-bake exited with 0x%08x (no in-flight PSO "
+            "checkpoint) — skipping remaining boot bake so game can launch cleanly\n",
+            static_cast<unsigned>(exit_code));
+        std::fflush(stdout);
+        // Return true so parent does NOT crash itself retrying the same driver fault in-process!
+        BbStats::boot_bake_phase.store(0u, std::memory_order_release);
+        BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+        BbStats::boot_bake_total.store(0u, std::memory_order_relaxed);
+        return true;
+    }
+
+    std::printf(
+        "[BB-BAKE] Warning: reached max Blackwell driver-crash quarantine retries (%d) — "
+        "continuing to game\n",
+        kMaxAttempts);
+    std::fflush(stdout);
+    BbStats::boot_bake_phase.store(0u, std::memory_order_release);
+    BbStats::boot_bake_done.store(0u, std::memory_order_relaxed);
+    BbStats::boot_bake_total.store(0u, std::memory_order_relaxed);
+    return true;
+}
+#else
 bool PipelineCache::RunLinuxChildBootBake(const std::filesystem::path& game_dir) {
     char exe_buf[4096]{};
     const ssize_t exe_len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
@@ -1787,6 +2179,52 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
     const bool log_pso_breadcrumbs =
         (pso_threads == 1u) ||
         (std::getenv("BB_BAKE_LOG_PSO") != nullptr && std::getenv("BB_BAKE_LOG_PSO")[0] == '1');
+    const std::string quarantine_tag = MakeBakeQuarantineTag(gpu_props);
+    std::unordered_set<u64> quarantined_psos = LoadBakeQuarantine(cache_root, quarantine_tag);
+    // Recover any stale bake_inflight.txt left by an earlier hard driver crash (e.g. direct
+    // CLI `--bake-shaders` invocation without a supervising runner).
+    {
+        const auto stale_inflight = BakeInflightPath(cache_root);
+        std::error_code ec;
+        if (std::filesystem::exists(stale_inflight, ec)) {
+            std::string stale_line;
+            {
+                std::ifstream inf(stale_inflight);
+                if (inf.is_open()) {
+                    std::getline(inf, stale_line);
+                    while (!stale_line.empty() &&
+                           (stale_line.back() == '\r' || stale_line.back() == '\n')) {
+                        stale_line.pop_back();
+                    }
+                }
+            }
+            std::filesystem::remove(stale_inflight, ec);
+            u64 stale_key = 0;
+            if (!stale_line.empty() && ParseBakeKeyHex(stale_line, stale_key) &&
+                !quarantined_psos.contains(stale_key)) {
+                if (AppendBakeQuarantineLine(cache_root, quarantine_tag, stale_line, 0xC0000409u)) {
+                    quarantined_psos.insert(stale_key);
+                    std::printf("[BB-BAKE] RECOVERED crashed PSO from previous run (%s) — "
+                                "quarantined\n",
+                                stale_line.c_str());
+                    std::fflush(stdout);
+                }
+            }
+        }
+    }
+    const bool enable_inflight_checkpoint =
+#ifdef _WIN32
+        (gpu_props.vendorID == 0x10deu || pso_threads == 1u) ||
+#endif
+        (std::getenv("BB_BAKE_CHECKPOINT") != nullptr &&
+         std::getenv("BB_BAKE_CHECKPOINT")[0] == '1');
+    BakeInflightCheckpoint inflight_cp;
+    inflight_cp.Open(BakeInflightPath(cache_root), enable_inflight_checkpoint);
+    if (!quarantined_psos.empty()) {
+        std::printf("[BB-BAKE] Quarantine active: skipping %zu previously driver-crashing PSO(s)\n",
+                    quarantined_psos.size());
+        std::fflush(stdout);
+    }
 
     auto make_worker_caches = [&](u32 count) {
         std::vector<vk::UniquePipelineCache> caches;
@@ -2473,6 +2911,24 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
         }
     };
 
+    // Persist all Phase 1-3.5 SPIR-V/meta blobs + profile.bin BEFORE entering driver PSO
+    // compilation so a fatal driver fault during Phase 4 / 4.5 (e.g. Blackwell 0xC0000409)
+    // preserves 100% of compiled shaders and allows instant checkpoint resume (refs #31).
+    SaveProfile();
+    BbCache::BlobStore::Instance().Flush();
+
+    // Lightweight dedup key set for standalone `--bake-shaders` (`close_store == true`):
+    // allows destroying each temporary VkPipeline immediately after SaveGraphics() so the
+    // driver never holds 3,000+ live compiled PSOs in VRAM/compiler-heap simultaneously.
+    std::unordered_set<GraphicsPipelineKey> baked_gfx_keys;
+    {
+        std::shared_lock gr_lk{graphics_pipelines_mutex};
+        baked_gfx_keys.reserve(graphics_pipelines.size() + 4096);
+        for (const auto& [k, _] : graphics_pipelines) {
+            baked_gfx_keys.insert(k);
+        }
+    }
+
     // Phase 4: Pre-warm driver VkPipelineCache with paired VS+PS GraphicsPipelines for core/decal/VFX passes.
     if (instance.IsVertexInputDynamicState() && !pass_pairs.empty() &&
         !prewarm_cancel.load(std::memory_order_relaxed)) {
@@ -2577,9 +3033,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                                           vk::ColorComponentFlagBits::eA;
                     key.color_samples[cb] = 1;
                 }
+                const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
+                if (quarantined_psos.contains(pso_hash)) {
+                    pso_skipped.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 {
                     std::shared_lock gr_lk{graphics_pipelines_mutex};
-                    if (graphics_pipelines.contains(key)) {
+                    if (baked_gfx_keys.contains(key)) {
                         continue;
                     }
                 }
@@ -2595,6 +3056,10 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
 
                 GraphicsPipeline::SerializationSupport sdata{};
                 std::unique_ptr<GraphicsPipeline> built;
+                inflight_cp.Write("pair_gfx", pso_hash, idx, v_hash, p_hash, 0ull, 0ull, 0ull,
+                                  static_cast<u32>(key.prim_type), key.num_color_attachments,
+                                  cs_pso_built.load(std::memory_order_relaxed) +
+                                      gfx_pso_built.load(std::memory_order_relaxed));
                 {
                     BbCrashBlackBox::BakeWorkerInfo wi{};
                     wi.worker_idx = tid;
@@ -2625,13 +3090,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         continue;
                     }
                 }
-                const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
                 {
                     std::scoped_lock lk{commit_mutex};
                     std::unique_lock gr_lk{graphics_pipelines_mutex};
-                    if (!graphics_pipelines.contains(key)) {
+                    if (baked_gfx_keys.insert(key).second) {
                         PipelineStore::SaveGraphics(key, pso_hash, sdata, false);
-                        graphics_pipelines.emplace(key, std::move(built));
+                        if (!close_store) {
+                            graphics_pipelines.emplace(key, std::move(built));
+                        }
                         gfx_pso_built.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
@@ -2672,9 +3138,6 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
             auto local_caches = make_worker_caches(pso_threads);
             std::atomic<size_t> next_rec{0};
             auto recipe_pso_worker = [&](u32 tid) {
-                const vk::PipelineCache worker_cache =
-                    (tid < local_caches.size() && local_caches[tid]) ? *local_caches[tid]
-                                                                     : *pipeline_cache;
                 for (;;) {
                     if (prewarm_cancel.load(std::memory_order_relaxed)) {
                         break;
@@ -2697,9 +3160,14 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             }
                         }
                     }
+                    const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
+                    if (quarantined_psos.contains(pso_hash)) {
+                        pso_skipped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
                     {
                         std::shared_lock gr_lk{graphics_pipelines_mutex};
-                        if (graphics_pipelines.contains(key)) {
+                        if (baked_gfx_keys.contains(key)) {
                             continue;
                         }
                     }
@@ -2742,24 +3210,38 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         key.num_color_attachments > Gcn::NUM_COLOR_BUFFERS) {
                         continue;
                     }
-                    // Verify preceding stage exports every FS SPIR-V Input Location and matches
-                    // clip-distance emulation location shift (VUID-RuntimeSpirv-OpEntryPoint-08743).
-                    // Unmatched cross-stage inputs are Vulkan UB and crash strict driver compilers
-                    // (e.g. RTX 5080 Blackwell 621.xx nvgpucomp64.dll 0xC0000005 / 0xC0000409,
-                    // refs #31).
+                    // Verify every stage-to-stage SPIR-V Location link (VS->TCS, TCS->TES, VS->GS,
+                    // and prev->FS including RectList/QuadList aux tessellation passthrough) to
+                    // prevent Vulkan UB (VUID-RuntimeSpirv-OpEntryPoint-08743) on strict drivers
+                    // (e.g. RTX 5080 Blackwell 621.xx nvgpucomp64.dll, refs #31).
+                    auto check_stage_link = [&](u32 src_slot, u32 dst_slot) -> bool {
+                        if (!infos[src_slot] || !infos[dst_slot]) {
+                            return true;
+                        }
+                        const auto& src_io = spv_ios[src_slot];
+                        const auto& dst_io = spv_ios[dst_slot];
+                        if (src_io.valid && dst_io.valid) {
+                            return (dst_io.in_loc_mask & ~src_io.out_loc_mask) == 0ULL;
+                        }
+                        return true;
+                    };
+                    bool io_ok = true;
+                    const u32 vs_slot = static_cast<u32>(SwStage::Vertex);
+                    const u32 tcs_slot = static_cast<u32>(SwStage::TessellationControl);
+                    const u32 tes_slot = static_cast<u32>(SwStage::TessellationEval);
+                    const u32 gs_slot = static_cast<u32>(SwStage::Geometry);
                     const u32 fs_slot = static_cast<u32>(SwStage::Fragment);
+                    if (infos[tcs_slot] && !check_stage_link(vs_slot, tcs_slot)) io_ok = false;
+                    if (io_ok && infos[tes_slot] && !check_stage_link(tcs_slot, tes_slot)) io_ok = false;
+                    if (io_ok && infos[gs_slot] &&
+                        !check_stage_link(infos[tes_slot] ? tes_slot : vs_slot, gs_slot)) {
+                        io_ok = false;
+                    }
                     const u32 prev_slot =
-                        infos[static_cast<u32>(SwStage::Geometry)]
-                            ? static_cast<u32>(SwStage::Geometry)
-                            : (infos[static_cast<u32>(SwStage::TessellationEval)]
-                                   ? static_cast<u32>(SwStage::TessellationEval)
-                                   : static_cast<u32>(SwStage::Vertex));
+                        infos[gs_slot] ? gs_slot : (infos[tes_slot] ? tes_slot : vs_slot);
                     const Shader::Info* fs_stage = infos[fs_slot];
                     const Shader::Info* prev_stage = infos[prev_slot];
-                    if (fs_stage && prev_stage &&
-                        key.prim_type != Gcn::PrimitiveType::RectList &&
-                        key.prim_type != Gcn::PrimitiveType::QuadList) {
-                        bool io_ok = true;
+                    if (io_ok && fs_stage && prev_stage) {
                         const auto& fs_io = spv_ios[fs_slot];
                         const auto& prev_io = spv_ios[prev_slot];
                         if (fs_io.valid && prev_io.valid) {
@@ -2781,10 +3263,10 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                                 }
                             }
                         }
-                        if (!io_ok) {
-                            pso_skipped.fetch_add(1, std::memory_order_relaxed);
-                            continue;
-                        }
+                    }
+                    if (!io_ok) {
+                        pso_skipped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
                     }
 
                     // Build fresh host-native sdata (never carry cross-vendor sdata blindly) and
@@ -2831,6 +3313,10 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             static_cast<unsigned>(key.prim_type),
                             static_cast<unsigned>(key.num_color_attachments));
                     }
+                    inflight_cp.Write("recipe_gfx", pso_hash, ridx, vs_h, ps_h, gs_h, tcs_h, tes_h,
+                                      static_cast<u32>(key.prim_type), key.num_color_attachments,
+                                      cs_pso_built.load(std::memory_order_relaxed) +
+                                          gfx_pso_built.load(std::memory_order_relaxed));
                     {
                         BbCrashBlackBox::BakeWorkerInfo wi{};
                         wi.worker_idx = tid;
@@ -2848,9 +3334,12 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                         wi.z_format = static_cast<u32>(key.z_format);
                         wi.aux_flags = aux_fl;
                         BakeWorkerScope worker_scope{wi};
+                        const vk::PipelineCache active_cache =
+                            (tid < local_caches.size() && local_caches[tid]) ? *local_caches[tid]
+                                                                             : *pipeline_cache;
                         try {
                             built = std::make_unique<GraphicsPipeline>(
-                                instance, scheduler, desc_heap, profile, key, worker_cache, infos,
+                                instance, scheduler, desc_heap, profile, key, active_cache, infos,
                                 rts, fetch_data, mods, sdata, false, /*allow_failure=*/true);
                         } catch (const std::exception& e) {
                             if (pso_skipped.fetch_add(1, std::memory_order_relaxed) < 5) {
@@ -2863,20 +3352,38 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                             continue;
                         }
                     }
-                    const u64 pso_hash = std::hash<GraphicsPipelineKey>{}(key);
+                    bool checkpoint_cache = false;
                     {
                         std::scoped_lock lk{commit_mutex};
                         std::unique_lock gr_lk{graphics_pipelines_mutex};
-                        if (!graphics_pipelines.contains(key)) {
+                        if (baked_gfx_keys.insert(key).second) {
                             PipelineStore::SaveGraphics(key, pso_hash, sdata, false);
-                            graphics_pipelines.emplace(key, std::move(built));
+                            if (!close_store) {
+                                graphics_pipelines.emplace(key, std::move(built));
+                            }
                             recipe_pso_built.fetch_add(1, std::memory_order_relaxed);
                             const size_t built_now =
                                 gfx_pso_built.fetch_add(1, std::memory_order_relaxed) + 1;
                             if ((built_now % 200u) == 0u) {
                                 report_progress("recipe_pso", true);
+                                checkpoint_cache = (pso_threads == 1u);
                             }
                         }
+                    }
+                    // On serialized Blackwell/1-thread baking, merge & flush driver cache every
+                    // 200 PSOs and recycle the local VkPipelineCache so a later driver fault
+                    // preserves progress and nvgpucomp64.dll's per-cache arena stays compact.
+                    if (checkpoint_cache) {
+                        if (tid < local_caches.size() && local_caches[tid] && pipeline_cache) {
+                            const vk::PipelineCache src = *local_caches[tid];
+                            (void)instance.GetDevice().mergePipelineCaches(*pipeline_cache, src);
+                            auto [res, fresh] = instance.GetDevice().createPipelineCacheUnique({});
+                            if (res == vk::Result::eSuccess) {
+                                local_caches[tid] = std::move(fresh);
+                            }
+                        }
+                        SaveDriverPipelineCache();
+                        BbCache::BlobStore::Instance().Flush();
                     }
                 }
             };
@@ -2948,11 +3455,19 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
                     const size_t pidx = it->second.second;
                     ComputePipeline::SerializationSupport cs_sdata{};
                     std::unique_ptr<ComputePipeline> built;
+                    if (quarantined_psos.contains(key.value)) {
+                        pso_skipped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
                     if (log_pso_breadcrumbs) {
                         BbCrashBlackBox::RecordEventFmt(
                             "PSO", "recipe_cs[%zu] cs=%08llx perm=%zu", cidx,
                             static_cast<unsigned long long>(p->info.pgm_hash), pidx);
                     }
+                    inflight_cp.Write("recipe_cs", key.value, cidx, p->info.pgm_hash, 0ull, 0ull,
+                                      0ull, 0ull, 0u, 0u,
+                                      cs_pso_built.load(std::memory_order_relaxed) +
+                                          gfx_pso_built.load(std::memory_order_relaxed));
                     {
                         BbCrashBlackBox::BakeWorkerInfo wi{};
                         wi.worker_idx = tid;
@@ -3000,6 +3515,7 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
         }
     }
 
+    inflight_cp.Close(/*remove_file=*/true);
     report_progress("saving", true);
     if (report_boot_ui) {
         BbStats::boot_bake_phase.store(4u, std::memory_order_release);
@@ -3024,7 +3540,8 @@ int PipelineCache::BakeAllGameShadersImpl(const std::filesystem::path& game_dir,
         "[BB-BAKE] DONE elapsed_s=%.2f programs=%zu spv_built=%zu spv_cached=%zu cs_pso=%zu "
         "gfx_pso=%zu recipe_perms=%zu recipe_psos=%zu skipped_psos=%zu cache_mib=%.2f\n",
         elapsed_s, program_cache.size(), spv_built.load(), spv_cached.load(),
-        compute_pipelines.size(), graphics_pipelines.size(), recipe_perm_built.load(),
+        compute_pipelines.size(),
+        close_store ? baked_gfx_keys.size() : graphics_pipelines.size(), recipe_perm_built.load(),
         recipe_pso_built.load(), pso_skipped.load(), cache_mib);
     std::fflush(stdout);
     return 0;

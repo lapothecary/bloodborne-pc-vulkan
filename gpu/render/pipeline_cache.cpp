@@ -702,7 +702,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 #endif
             if (run_boot_bake) {
                 bool child_baked = false;
-#ifndef _WIN32
+#ifdef _WIN32
+                if (!prewarm_cancel.load(std::memory_order_acquire)) {
+                    child_baked = RunWin32ChildBootBake(boot_bake_game_dir);
+                }
+#else
                 if (!prewarm_cancel.load(std::memory_order_acquire)) {
                     child_baked = RunLinuxChildBootBake(boot_bake_game_dir);
                 }
