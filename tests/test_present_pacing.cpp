@@ -1332,7 +1332,23 @@ void TestHitchLogV2ClassifierRingAndAsyncRotation() {
         LogLine(l2, sizeof(l2) - 1);
         FlushAndSummarize();
 
-        const std::string s1 = read_all(tmp_dir / "bb_hitch.log");
+        auto list_hitch_logs = [&]() {
+            std::vector<fs::path> files;
+            for (const auto& e : fs::directory_iterator(tmp_dir, ec)) {
+                const auto name = e.path().filename().string();
+                if (e.is_regular_file(ec) && name.rfind("bb_hitch_", 0) == 0 &&
+                    name.size() >= 4 && name.compare(name.size() - 4, 4, ".log") == 0) {
+                    files.push_back(e.path());
+                }
+            }
+            std::sort(files.begin(), files.end());
+            return files;
+        };
+
+        const auto logs1 = list_hitch_logs();
+        assert(logs1.size() == 1);
+        const fs::path first_log = logs1[0];
+        const std::string s1 = read_all(first_log);
         assert(s1.find("=== BB-HITCH session start (") != std::string::npos);
         assert(s1.find("TestGPU") != std::string::npos);
         assert(s1.find("] [BB-HITCH][PSO-SYNC] frame=42") != std::string::npos);
@@ -1343,15 +1359,17 @@ void TestHitchLogV2ClassifierRingAndAsyncRotation() {
         assert(s1.find("Worst gameplay hitch: 48.50 ms [cause=PSO_SYNC] frame=42 loc=\"Cathedral Ward [m24_00]\"") !=
                std::string::npos);
 
-        // Second session must rotate bb_hitch.log -> bb_hitch.prev.log cleanly.
+        // Second session must create a distinct timestamped log without overwriting the first.
         ResetForTest();
         SetLogDirForTest(tmp_dir.string(), /*echo_stdout=*/false);
         ConfigureSession("Linux | Session2");
         FlushAndSummarize();
 
-        assert(fs::exists(tmp_dir / "bb_hitch.prev.log"));
-        const std::string prev_s = read_all(tmp_dir / "bb_hitch.prev.log");
-        const std::string s2 = read_all(tmp_dir / "bb_hitch.log");
+        const auto logs2 = list_hitch_logs();
+        assert(logs2.size() == 2);
+        const fs::path second_log = (logs2[0] == first_log) ? logs2[1] : logs2[0];
+        const std::string prev_s = read_all(first_log);
+        const std::string s2 = read_all(second_log);
         assert(prev_s.find("Worst gameplay hitch: 48.50 ms") != std::string::npos);
         assert(s2.find("Session2") != std::string::npos);
         assert(s2.find("Gameplay hitches: 0 |") != std::string::npos);
