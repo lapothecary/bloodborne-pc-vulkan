@@ -122,6 +122,8 @@ struct Status {
     std::int32_t max_hp = 0;
     std::uint64_t unlocked_lamp_mask = 0; // Bit i = real save-file lit state of BbLampBonfire::kLamps[i]
     std::uint32_t current_packed_map = 0; // Packed ((area<<24)|(block<<16)) of active map
+    float current_pos[3] = {};            // Local player world position (X, Y, Z)
+    bool has_pos = false;
     std::string last_message_en;
     std::string last_message_ru;
     bool last_error = false;
@@ -168,9 +170,36 @@ bool QueueKillNearbyEnemies(float radius_meters = 35.0f);
 // departure animation, cancels Fly/NoMapHit/active lamp session, and triggers full recover/refill.
 bool QueueWarpToLamp(std::int32_t bonfire_id);
 
+// Parsed coordinate teleport target (supports pasting full `[Loc] ... [mXX_YY] | Pos=(x, y, z)`
+// log lines as well as bare `x, y, z` / `x y z` coordinates).
+struct TeleportTarget {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    std::uint32_t packed_map = 0u; // ((area << 24) | (block << 16)), 0 = current map
+    bool has_map = false;
+};
+
+// Queues an offline coordinate teleport to exact world `(x, y, z)`.
+// - If `target_packed_map == 0` or matches the currently loaded map, snaps immediately (no reload).
+// - If `target_packed_map` differs, warps to a lamp in that map first and snaps to `(x, y, z)`
+//   automatically once the map finishes loading.
+bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_packed_map = 0u,
+                             std::int32_t preferred_bonfire_id = 0);
+
 Status GetStatus();
 
 // ---- Pure helpers exposed for unit testing ----
+
+// Parses a map code string like "m22_00" or "M24_01" into packed ((area<<24)|(block<<16)), else 0.
+std::uint32_t ParseMapCodeString(const char* text) noexcept;
+
+// Parses a telemetry `[Loc]` line, `Pos=(x, y, z)`, or bare `x y z` / `x, y, z` into `out`.
+bool ParseTeleportInput(const char* text, TeleportTarget& out) noexcept;
+
+// Resolves a valid destination bonfire_id for `packed_map` (0 if none / chalice dungeon).
+std::int32_t FindDefaultBonfireForPackedMap(std::uint32_t packed_map, float x = 0.0f,
+                                            float y = 0.0f, float z = 0.0f) noexcept;
 
 // Returns true iff `bonfire_id` is Hunter's Dream (2102950) or one of the 44 verified lamp IDs.
 bool IsValidWarpDestinationId(std::int32_t bonfire_id) noexcept;

@@ -408,7 +408,44 @@ void TestCheatsPureSafety() {
         assert(!BbCheats::IsUnlockableLampOrHeadstoneFlag(bad));
     }
 
-    std::printf("Cheats: ChrDataModule bitmask, Flight 3D math, Lamp unlock filter, & friendly-NPC checks PASS\n");
+    // Coordinate Teleport parser & packed-map -> default bonfire resolution:
+    assert(BbCheats::ParseMapCodeString("m22_00") == 0x16000000u);
+    assert(BbCheats::ParseMapCodeString("[Loc] Central Yharnam [m24_01] | Pos=(1,2,3)") == 0x18010000u);
+    assert(BbCheats::ParseMapCodeString("no map here") == 0u);
+    assert(BbCheats::ParseMapCodeString("room22_00") == 0u);
+
+    BbCheats::TeleportTarget tp{};
+    // Full real `[Loc]` line from Issue #54:
+    assert(BbCheats::ParseTeleportInput(
+        "[Loc] Hemwick Charnel Lane - Witch's Abode [m22_00] | Pos=(-329.8, 11.4, 678.7) Cam=(yaw=-139.8, pitch=+0.0)",
+        tp));
+    assert(tp.has_map && tp.packed_map == 0x16000000u);
+    assert(std::fabs(tp.x - (-329.8f)) < 1e-3f && std::fabs(tp.y - 11.4f) < 1e-3f &&
+           std::fabs(tp.z - 678.7f) < 1e-3f);
+    assert(BbCheats::FindDefaultBonfireForPackedMap(tp.packed_map, tp.x, tp.y, tp.z) == 2202951);
+
+    // Bare space-separated coordinates (no map):
+    assert(BbCheats::ParseTeleportInput("-193.4 -28.6 68.5", tp));
+    assert(!tp.has_map && tp.packed_map == 0u);
+    assert(std::fabs(tp.x - (-193.4f)) < 1e-3f && std::fabs(tp.y - (-28.6f)) < 1e-3f &&
+           std::fabs(tp.z - 68.5f) < 1e-3f);
+
+    // Map code + bare coordinates without Pos=:
+    assert(BbCheats::ParseTeleportInput("[m36_00] -645.2, 1614.6, -867.2", tp));
+    assert(tp.has_map && tp.packed_map == 0x24000000u);
+    assert(std::fabs(tp.x - (-645.2f)) < 1e-3f && std::fabs(tp.y - 1614.6f) < 1e-3f &&
+           std::fabs(tp.z - (-867.2f)) < 1e-3f);
+    assert(BbCheats::FindDefaultBonfireForPackedMap(tp.packed_map, tp.x, tp.y, tp.z) == 3602950);
+    assert(BbCheats::FindDefaultBonfireForPackedMap(0x15000000u) == 2102950);
+    assert(BbCheats::FindDefaultBonfireForPackedMap(0x20000000u, -508.9f, -271.2f, 371.0f) == 3202952);
+    assert(BbCheats::FindDefaultBonfireForPackedMap(0x20000000u, -472.3f, -185.2f, 594.9f) == 3202951);
+    assert(BbCheats::FindDefaultBonfireForPackedMap(0x1D000000u) == 0); // Chalice dungeon has no static lamp
+
+    // Invalid inputs must fail cleanly (and never swallow Cam= numbers):
+    assert(!BbCheats::ParseTeleportInput("Pos=(1.0, 2.0) Cam=(yaw=90.0, pitch=0.0)", tp));
+    assert(!BbCheats::ParseTeleportInput("hello world", tp));
+
+    std::printf("Cheats: ChrDataModule bitmask, Flight 3D math, Lamp unlock filter, Teleport parser & friendly-NPC checks PASS\n");
 }
 
 } // namespace

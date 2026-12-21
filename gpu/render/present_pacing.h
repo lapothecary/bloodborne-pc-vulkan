@@ -826,15 +826,21 @@ private:
 /// displays (e.g. 120 FPS under 240 Hz Cap).
 ///
 /// When `frames_ahead == 0` (explicit unbounded benchmark mode), preserves `max(swapchain + 2, 5)`.
+/// Under Windows AMD `uncapped_gpu_wait` (`post_khr` gating), Frame N waits inside `bb:Present`
+/// for GPU blit completion + `vkQueuePresentKHR` while Frame N+1 sits ready in `present_work`.
+/// Allocating 3 intermediate slots (`frames_ahead + 2`) prevents Stage B from stalling inside
+/// `GetRenderFrame()` while keeping capped latency bounded by `DeferFrameWait(frames_ahead)`.
 /// Explicit `env_override > 0` (`BB_PRESENT_FRAMES`) overrides the pool size (clamped to [2, 8]).
 inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchain_images,
                                                           std::uint32_t frames_ahead,
-                                                          int env_override) noexcept {
+                                                          int env_override,
+                                                          bool uncapped_gpu_wait = false) noexcept {
     if (env_override > 0) {
         return static_cast<std::uint32_t>(std::clamp(env_override, 2, 8));
     }
     if (frames_ahead > 0u) {
-        return std::clamp<std::uint32_t>(frames_ahead + 1u, 2u, 8u);
+        const std::uint32_t extra = uncapped_gpu_wait ? 2u : 1u;
+        return std::clamp<std::uint32_t>(frames_ahead + extra, 2u, 8u);
     }
     return std::max<std::uint32_t>(swapchain_images + 2u, 5u);
 }

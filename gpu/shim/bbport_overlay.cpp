@@ -2353,6 +2353,220 @@ void DrawTravelTab() {
 
     ImGui::Spacing();
 
+    // Exact Coordinate Teleport (supports pasting `[Loc] ... [mXX_YY] | Pos=(x, y, z)` log lines
+    // or manual Map + X/Y/Z input; instant on current map, auto-warps + snaps on another map).
+    if (ImGui::CollapsingHeader(
+            BbSettings::MenuText("Coordinate Teleport (Exact Pos / [Loc] Paste)###tr_coord_hdr",
+                                 "Телепорт по координатам (X/Y/Z или вставка [Loc])###tr_coord_hdr"),
+            ImGuiTreeNodeFlags_DefaultOpen)) {
+        struct MapOption {
+            std::uint32_t packed;
+            const char* code;
+            const char* name_en;
+            const char* name_ru;
+        };
+        static constexpr std::array<MapOption, 17> kMapOptions{{
+            {0x00000000u, "Current", "Current Map (Instant)",           "Текущая карта (мгновенно)"},
+            {0x15000000u, "m21_00",  "Hunter's Dream",                  "Сон Охотника"},
+            {0x15010000u, "m21_01",  "Abandoned Old Workshop",          "Заброшенная мастерская"},
+            {0x16000000u, "m22_00",  "Hemwick Charnel Lane",            "Переулок Хемвик"},
+            {0x17000000u, "m23_00",  "Old Yharnam",                     "Старый Ярнам"},
+            {0x18000000u, "m24_00",  "Cathedral Ward",                  "Соборный округ"},
+            {0x18010000u, "m24_01",  "Central Yharnam",                 "Центральный Ярнам"},
+            {0x18020000u, "m24_02",  "Upper Cathedral Ward",            "Верхний Соборный округ"},
+            {0x19000000u, "m25_00",  "Forsaken Cainhurst Castle",       "Замок Кейнхёрст"},
+            {0x1A000000u, "m26_00",  "Nightmare of Mensis",             "Кошмар Менсиса"},
+            {0x1B000000u, "m27_00",  "Forbidden Woods",                 "Запретный лес"},
+            {0x1C000000u, "m28_00",  "Yahar'gul, Unseen Village",       "Яаарг'ул"},
+            {0x20000000u, "m32_00",  "Byrgenwerth / Lecture / Lake",    "Бюргенверт / Лекторий / Озеро"},
+            {0x21000000u, "m33_00",  "Nightmare Frontier",              "Граница кошмара"},
+            {0x22000000u, "m34_00",  "Hunter's Nightmare (DLC)",        "Кошмар охотника (DLC)"},
+            {0x23000000u, "m35_00",  "Research Hall (DLC)",             "Зал исследований (DLC)"},
+            {0x24000000u, "m36_00",  "Fishing Hamlet (DLC)",            "Рыбацкая деревня (DLC)"},
+        }};
+
+        static char paste_buf[256] = {};
+        static int map_opt_idx = 0;
+        static float tp_x = 0.0f;
+        static float tp_y = 0.0f;
+        static float tp_z = 0.0f;
+        static bool tp_initialized = false;
+
+        if (!tp_initialized && status.has_pos) {
+            tp_x = status.current_pos[0];
+            tp_y = status.current_pos[1];
+            tp_z = status.current_pos[2];
+            tp_initialized = true;
+        }
+
+        // Live current position readout + Copy [Loc] button
+        if (status.in_world && status.has_pos) {
+            const std::uint32_t pm = status.current_packed_map;
+            const std::uint32_t area = (pm >> 24) & 0xFFu;
+            const std::uint32_t blk = (pm >> 16) & 0xFFu;
+            char cur_line[160]{};
+            std::snprintf(cur_line, sizeof(cur_line), "[m%02u_%02u] | Pos=(%.1f, %.1f, %.1f)",
+                          area, blk, status.current_pos[0], status.current_pos[1],
+                          status.current_pos[2]);
+            ImGui::TextDisabled("%s %s", BbSettings::MenuText("Current:", "Текущая:"), cur_line);
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Copy##tr_copy_pos", "Копир.##tr_copy_pos"))) {
+                SDL_SetClipboardText(cur_line);
+                ImGui::SetClipboardText(cur_line);
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+                ShowToast(BbSettings::MenuText("Copied current [Loc] position.",
+                                               "Текущие координаты [Loc] скопированы."),
+                          1.8f);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Use##tr_use_pos", "Взять##tr_use_pos"))) {
+                tp_x = status.current_pos[0];
+                tp_y = status.current_pos[1];
+                tp_z = status.current_pos[2];
+                map_opt_idx = 0;
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+            }
+        }
+
+        auto apply_parsed_text = [&](const char* txt) -> bool {
+            BbCheats::TeleportTarget parsed{};
+            if (!BbCheats::ParseTeleportInput(txt, parsed)) {
+                return false;
+            }
+            tp_x = parsed.x;
+            tp_y = parsed.y;
+            tp_z = parsed.z;
+            map_opt_idx = 0;
+            if (parsed.has_map) {
+                for (int k = 1; k < int(kMapOptions.size()); ++k) {
+                    if (kMapOptions[std::size_t(k)].packed == parsed.packed_map) {
+                        map_opt_idx = k;
+                        break;
+                    }
+                }
+            }
+            return true;
+        };
+
+        // Quick paste bar for `[Loc] ... [m22_00] | Pos=(-329.8, 11.4, 678.7)`
+        ImGui::BeginDisabled(!can_warp);
+        ImGui::SetNextItemWidth(-156.0f * base_scale);
+        if (ImGui::InputTextWithHint(
+                "##tr_coord_paste",
+                BbSettings::MenuText("Paste [Loc] line or X, Y, Z...",
+                                     "Вставьте строку [Loc] или X, Y, Z..."),
+                paste_buf, sizeof(paste_buf), ImGuiInputTextFlags_EnterReturnsTrue)) {
+            if (apply_parsed_text(paste_buf)) {
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(BbSettings::MenuText("Paste##tr_paste_btn", "Вставить##tr_paste_btn"),
+                          ImVec2(74.0f * base_scale, 0.0f))) {
+            const char* clip = ImGui::GetClipboardText();
+            if (clip && *clip) {
+                std::snprintf(paste_buf, sizeof(paste_buf), "%s", clip);
+                if (apply_parsed_text(paste_buf)) {
+                    PlayOverlaySfx(BbUiSfx::Sound::Select);
+                    ShowToast(BbSettings::MenuText("Parsed map & coordinates from clipboard.",
+                                                   "Карта и координаты распознаны из буфера."),
+                              2.0f);
+                } else {
+                    ShowToast(BbSettings::MenuText("Clipboard does not contain 3 coordinates.",
+                                                   "В буфере не найдены 3 координаты."),
+                              2.0f);
+                }
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(BbSettings::MenuText("Parse##tr_parse_btn", "Разбор##tr_parse_btn"),
+                          ImVec2(-1.0f, 0.0f))) {
+            if (apply_parsed_text(paste_buf)) {
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+            } else {
+                ShowToast(BbSettings::MenuText("Could not parse X, Y, Z.",
+                                               "Не удалось распознать X, Y, Z."),
+                          2.0f);
+            }
+        }
+
+        // Map selector + X / Y / Z fields + Teleport button
+        const auto& cur_opt = kMapOptions[std::size_t(map_opt_idx)];
+        char map_lbl[96]{};
+        if (map_opt_idx == 0) {
+            std::snprintf(map_lbl, sizeof(map_lbl), "%s",
+                          is_ru ? cur_opt.name_ru : cur_opt.name_en);
+        } else {
+            std::snprintf(map_lbl, sizeof(map_lbl), "[%s] %s", cur_opt.code,
+                          is_ru ? cur_opt.name_ru : cur_opt.name_en);
+        }
+        ImGui::SetNextItemWidth(250.0f * base_scale);
+        if (ImGui::BeginCombo("##tr_coord_map", map_lbl)) {
+            for (int k = 0; k < int(kMapOptions.size()); ++k) {
+                const auto& opt = kMapOptions[std::size_t(k)];
+                char opt_lbl[96]{};
+                if (k == 0) {
+                    std::snprintf(opt_lbl, sizeof(opt_lbl), "%s",
+                                  is_ru ? opt.name_ru : opt.name_en);
+                } else {
+                    std::snprintf(opt_lbl, sizeof(opt_lbl), "[%s] %s", opt.code,
+                                  is_ru ? opt.name_ru : opt.name_en);
+                }
+                if (ImGui::Selectable(opt_lbl, map_opt_idx == k)) {
+                    map_opt_idx = k;
+                    PlayOverlaySfx(BbUiSfx::Sound::Select);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        const float coord_w = 82.0f * base_scale;
+        ImGui::SetNextItemWidth(coord_w);
+        ImGui::InputFloat("X##tr_x", &tp_x, 0.0f, 0.0f, "%.1f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(coord_w);
+        ImGui::InputFloat("Y##tr_y", &tp_y, 0.0f, 0.0f, "%.1f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(coord_w);
+        ImGui::InputFloat("Z##tr_z", &tp_z, 0.0f, 0.0f, "%.1f");
+
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.34f, 0.44f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.46f, 0.60f, 1.0f));
+        if (ImGui::Button(
+                BbSettings::MenuText("Teleport to Coordinates##tr_tp_go",
+                                     "Телепортироваться по координатам##tr_tp_go"),
+                ImVec2(-1.0f, 28.0f * base_scale))) {
+            // If user typed something in paste_buf without clicking Parse, try parsing it if
+            // X/Y/Z are still default; otherwise honor the explicit X/Y/Z & Map fields.
+            const std::uint32_t dst_packed = kMapOptions[std::size_t(map_opt_idx)].packed;
+            if (BbCheats::QueueTeleportToPosition(tp_x, tp_y, tp_z, dst_packed)) {
+                PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+                char toast[192]{};
+                if (dst_packed != 0u &&
+                    (dst_packed & 0xFFFF0000u) != (status.current_packed_map & 0xFFFF0000u)) {
+                    std::snprintf(
+                        toast, sizeof(toast),
+                        BbSettings::MenuText("Warping to %s -> (%.1f, %.1f, %.1f)...",
+                                             "Переход в %s -> (%.1f, %.1f, %.1f)..."),
+                        kMapOptions[std::size_t(map_opt_idx)].code, tp_x, tp_y, tp_z);
+                } else {
+                    std::snprintf(toast, sizeof(toast),
+                                  BbSettings::MenuText("Teleported to (%.1f, %.1f, %.1f).",
+                                                       "Телепорт в (%.1f, %.1f, %.1f)."),
+                                  tp_x, tp_y, tp_z);
+                }
+                ShowToast(toast, 2.5f);
+                SetOpen(false);
+            }
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::EndDisabled();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
     // Headstone filter & Search
     static int selected_hs = -1; // -1 = All, 0..4 = Headstone
     static bool lit_only = false;

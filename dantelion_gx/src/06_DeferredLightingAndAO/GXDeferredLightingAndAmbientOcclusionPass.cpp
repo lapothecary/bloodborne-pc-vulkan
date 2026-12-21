@@ -595,11 +595,11 @@ static void padCascadeCameraForStaticCache(gx_csm::GXCsmCameraParams* cam, int s
         return;
     }
     const bool isFar3 = (cascadeIdx >= 3u);
-    const float fovScale  = isFar3 ? ((sq >= 3) ? 1.28f : 1.24f)
-                                   : ((sq >= 3) ? 1.22f : 1.18f);
-    const float backFrac  = isFar3 ? 0.16f : 0.12f;
-    const float farFrac   = isFar3 ? 0.18f : 0.14f;
-    const float nearScale = isFar3 ? 0.80f : 0.85f;
+    const float fovScale  = isFar3 ? ((sq >= 3) ? 1.38f : 1.36f)
+                                   : ((sq >= 3) ? 1.32f : 1.30f);
+    const float backFrac  = isFar3 ? 0.26f : 0.22f;
+    const float farFrac   = isFar3 ? 0.34f : 0.28f;
+    const float nearScale = isFar3 ? 0.68f : 0.72f;
 
     const float origNear = cam->nearZ;
     const float origFar  = cam->farZ;

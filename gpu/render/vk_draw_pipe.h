@@ -198,8 +198,9 @@ public:
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
         const u64 start = __rdtsc();
+        static const u32 max_pauses = BbThreads::Available() <= 6u ? 1024u : 4096u;
         for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
-            if (spins < 4096) {
+            if (spins < max_pauses) {
                 __builtin_ia32_pause();
             } else {
                 std::this_thread::yield();
@@ -238,8 +239,9 @@ public:
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
         const u64 start = __rdtsc();
+        static const u32 max_pauses = BbThreads::Available() <= 6u ? 1024u : 4096u;
         for (u32 spins = 0; !ReachedPacket(number); ++spins) {
-            if (spins < 4096) {
+            if (spins < max_pauses) {
                 __builtin_ia32_pause();
             } else {
                 std::this_thread::yield();
@@ -396,11 +398,14 @@ private:
                 // game's own threads; on >= 16 threads Stage B has an isolated physical core
                 // inside CCD1, so 150 us keeps it awake across intra-frame pass transitions
                 // while sleeping cleanly during the 2+ ms inter-frame wait. BB_PIPE_SPIN_US overrides.
-                static const auto spin_time = std::chrono::microseconds([] {
+                static const auto spin_time = std::chrono::microseconds([hw_mwait] {
                     if (const char* env = std::getenv("BB_PIPE_SPIN_US")) {
                         return std::max(0, std::atoi(env));
                     }
                     const u32 cpus = BbThreads::Available();
+                    if (cpus <= 6u && !hw_mwait) {
+                        return 4;
+                    }
                     return cpus >= 16 ? 150 : (cpus >= 12 ? 35 : 15);
                 }());
                 const auto spin_until = std::chrono::steady_clock::now() + spin_time;

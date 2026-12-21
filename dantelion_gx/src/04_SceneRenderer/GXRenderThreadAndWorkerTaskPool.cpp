@@ -1140,6 +1140,28 @@ inline void ExecuteParTask294a400Tlsf(void* cb, const int32_t* range, uint32_t w
     heap_vtbl[0x70 / 8](owner_heap, rbx);
 }
 
+inline uint32_t GetBasePrimaryWorkerCap(uint32_t total_w) noexcept {
+    static const uint32_t s_cap = []() noexcept -> uint32_t {
+        if (const char* env = std::getenv("BB_GX_MAX_WORKERS"); env && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= 1 && v <= 6) {
+                return static_cast<uint32_t>(v);
+            }
+        }
+        // On 5-6 hardware-thread CPUs (e.g. 6c/6t i5-8400), DrawPipe runs Stage A + Stage B +
+        // bb:VkRecorder alongside GX. Capping primary GX concurrency to 4 (Main + 3 GXWorkers;
+        // workers 4..5 stay parked at 0% CPU) leaves 2 full cores free for the GPU pipeline,
+        // eliminating OS preemption tails on 0x294a400 / 0x22956b0 / 0x29487b0 without touching
+        // <=4-thread (UnifiedPipe) or >=8-thread CPUs.
+        const uint32_t hw = bb_direct_vk_host_cpu_threads();
+        if (hw >= 5u && hw <= 6u) {
+            return 4u;
+        }
+        return 6u;
+    }();
+    return (total_w < s_cap) ? total_w : s_cap;
+}
+
 inline void ComputeWakePlan(
     uint8_t* pool_base,
     uint32_t requested_max_workers,
@@ -1150,13 +1172,14 @@ inline void ComputeWakePlan(
 {
     const uint32_t total_w = *reinterpret_cast<uint32_t*>(pool_base + 0x08);
     const uint32_t total_avail = (total_w > 0u) ? (total_w - 1u) : 0u;
+    const uint32_t base_primary = GetBasePrimaryWorkerCap(total_w);
     const bool allow_extra =
         (total_w > 6u) &&
         (g_gx_batch_allow_extra.load(std::memory_order_acquire) != 0u) &&
         (requested_max_workers != 1u);
 
-    const uint32_t max_w_id = allow_extra ? total_w : ((total_w < 6u) ? total_w : 6u);
-    const uint32_t parked_extra = (total_w > 6u && !allow_extra) ? (total_w - 6u) : 0u;
+    const uint32_t max_w_id = allow_extra ? total_w : base_primary;
+    const uint32_t parked_extra = (total_w > max_w_id) ? (total_w - max_w_id) : 0u;
 
     uint32_t eligible_avail = (max_w_id > 0u) ? (max_w_id - 1u) : 0u;
     if (active_now) {
@@ -2136,7 +2159,10 @@ __attribute__((visibility("hidden"))) bool GX_SYSV_ABI gx_worker_pool_submit_fas
     if (worker_cnt == 0u) {
         return false;
     }
-    const uint32_t primary_cnt = (worker_cnt > 6u) ? 6u : worker_cnt;
+    const uint32_t primary_cnt = GetBasePrimaryWorkerCap(worker_cnt);
+    if (primary_cnt == 0u) {
+        return false;
+    }
     static std::atomic<uint32_t> s_c0_rr{0u};
     const uint32_t w_idx = s_c0_rr.fetch_add(1u, std::memory_order_relaxed) % primary_cnt;
     return g_gx_fast_deques.Push(pool, w_idx, task);
@@ -2198,7 +2224,9 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
                 g_gx_294_use_extra = true;
             }
         }
-        const uint32_t eff_workers = (worker_cnt > 6u && !g_gx_294_use_extra) ? 6u : worker_cnt;
+        const uint32_t base_primary = GetBasePrimaryWorkerCap(worker_cnt);
+        const uint32_t eff_workers =
+            (worker_cnt > 6u && g_gx_294_use_extra) ? worker_cnt : base_primary;
         if (eff_workers > 6u) {
             g_gx_batch_allow_extra.store(1u, std::memory_order_release);
         }
@@ -2283,7 +2311,11 @@ void GXWorkerTaskPool_SubmitTaskToWorker(void* self, void* task, uint32_t worker
         return;
     }
 
-    const uint32_t safe_w = (!IsTask294a400(task) && worker_id >= 6u) ? (worker_id % 6u) : worker_id;
+    const uint32_t base_primary = GetBasePrimaryWorkerCap(worker_cnt);
+    const uint32_t eff_cap =
+        (IsTask294a400(task) && worker_cnt > 6u) ? worker_cnt : base_primary;
+    const uint32_t safe_w =
+        (eff_cap > 0u && worker_id >= eff_cap) ? (worker_id % eff_cap) : worker_id;
     push_to_worker(safe_w, task);
 
     if (*reinterpret_cast<uint8_t*>(base + 0x68) != 0 && safe_w == 0) {
@@ -2713,7 +2745,7 @@ bool GXWorkerTaskPool_Initialize(void* self, const void* init_desc, const uint64
     auto* base = static_cast<uint8_t*>(self);
     const auto* desc = static_cast<const uint8_t*>(init_desc);
     uint32_t worker_count = *reinterpret_cast<const uint32_t*>(desc + 0x00);
-    const uint32_t base_w = (worker_count > 6u) ? 6u : worker_count;
+    const uint32_t base_w = GetBasePrimaryWorkerCap(worker_count);
     const uint32_t extra_w = (worker_count > 6u) ? (worker_count - 6u) : 0u;
     g_gx_adhoc_opt_counters.active_workers.store(base_w, std::memory_order_relaxed);
     g_gx_adhoc_opt_counters.extra_workers.store(extra_w, std::memory_order_relaxed);
@@ -2985,7 +3017,10 @@ bool GXParallelForTask_SplitAndDispatch(void* self, void* worker_pool) {
         grain = 4;
     }
     int32_t max_chunks = total_items / grain;
-    int32_t worker_cnt = (!allow_extra_task && raw_worker_cnt > 6) ? 6 : raw_worker_cnt;
+    const int32_t base_primary =
+        static_cast<int32_t>(GetBasePrimaryWorkerCap(static_cast<uint32_t>(raw_worker_cnt)));
+    int32_t worker_cnt =
+        (allow_extra_task && raw_worker_cnt > 6) ? raw_worker_cnt : base_primary;
     if (allow_extra_task && raw_worker_cnt > 6 && *reinterpret_cast<uint8_t*>(pool + 0x68) == 0) {
         g_gx_batch_allow_extra.store(1u, std::memory_order_release);
     }

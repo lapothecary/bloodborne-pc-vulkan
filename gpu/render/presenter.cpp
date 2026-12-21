@@ -141,7 +141,9 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
         const char* env = std::getenv("BB_PRESENT_FRAMES");
         return (env && env[0] != '\0') ? std::atoi(env) : 0;
     }();
-    const u32 frame_count = PresentPacing::ComputePresenterFrameCount(count, ahead, env_frames);
+    const bool uncapped_gpu_wait = UncappedGpuWaitEnabled(instance);
+    const u32 frame_count =
+        PresentPacing::ComputePresenterFrameCount(count, ahead, env_frames, uncapped_gpu_wait);
     // `present_scheduler` submits its tiny (0.03-0.07 ms) present blit onto graphics queue 0 right
     // behind `Draw(N)` under `SharedQueueBlitOrderGate` (`Draw(N) -> Blit(N) -> Draw(N+1)`), while
     // `swapchain.Present()` (`vkQueuePresentKHR`) stays on dedicated `fam0 q1` when available.
@@ -149,8 +151,9 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     // sawtooth between `fam0 q0` and `fam0 q1` (AMD RDNA / Intel Arc) with 0 ms GPU bubble.
     strict_present_order =
         PresentPacing::ShouldUseStrictBlitOrder(std::getenv("BB_PRESENT_STRICT_ORDER"));
-    std::printf("Presenter: %u frame slots (frames_ahead=%u, swapchain=%u, strict_order=%d)\n",
-                frame_count, ahead, count, strict_present_order ? 1 : 0);
+    std::printf(
+        "Presenter: %u frame slots (frames_ahead=%u, swapchain=%u, strict_order=%d, gpu_wait=%d)\n",
+        frame_count, ahead, count, strict_present_order ? 1 : 0, uncapped_gpu_wait ? 1 : 0);
     frames.resize(frame_count);
     for (u32 i = 0; i < frame_count; ++i) {
         frames[i].id = u8(i);

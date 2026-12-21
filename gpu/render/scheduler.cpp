@@ -962,7 +962,7 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
                 if (const char* env = std::getenv("BB_RECORDER_SPIN_US")) {
                     return std::max(0, std::atoi(env));
                 }
-                return 10;
+                return BbThreads::Available() <= 6u ? 2 : 10;
             }());
             const auto spin_until = std::chrono::steady_clock::now() + spin_time;
             for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
@@ -1410,6 +1410,7 @@ void Scheduler::ExecutePreparedSubmit(SubmissionBatch* submitted,
 }
 
 void Scheduler::AsyncSubmitThread(std::stop_token stoken) {
+    BbThreads::gpu_side_helper = true;
     Common::SetCurrentThreadName("bb:VkSubmit");
     while (true) {
         PendingSubmit item{};

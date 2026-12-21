@@ -1382,13 +1382,18 @@ void TestHitchLogV2ClassifierRingAndAsyncRotation() {
 void TestPresenterFramePoolCapPreventsGpuBoundSawtooth() {
     using Vulkan::PresentPacing::ComputePresenterFrameCount;
 
-    // 1. Pure sizing contract across default, multi-ahead, unbounded, and env-override modes.
+    // 1. Pure sizing contract across default, multi-ahead, uncapped GPU-wait, unbounded, and env-override modes.
     assert(ComputePresenterFrameCount(4u, 1u, 0) == 2u);
     assert(ComputePresenterFrameCount(3u, 1u, 0) == 2u);
+    assert(ComputePresenterFrameCount(4u, 1u, 0, false) == 2u);
+    assert(ComputePresenterFrameCount(3u, 1u, 0, true) == 3u);
+    assert(ComputePresenterFrameCount(4u, 1u, 0, true) == 3u);
     assert(ComputePresenterFrameCount(4u, 2u, 0) == 3u);
+    assert(ComputePresenterFrameCount(4u, 2u, 0, true) == 4u);
     assert(ComputePresenterFrameCount(4u, 0u, 0) == 6u);
-    assert(ComputePresenterFrameCount(3u, 0u, 0) == 5u);
+    assert(ComputePresenterFrameCount(3u, 0u, 0, true) == 5u);
     assert(ComputePresenterFrameCount(4u, 1u, 1) == 2u);
+    assert(ComputePresenterFrameCount(4u, 1u, 2, true) == 2u);
     assert(ComputePresenterFrameCount(4u, 1u, 4) == 4u);
     assert(ComputePresenterFrameCount(4u, 1u, 99) == 8u);
 
