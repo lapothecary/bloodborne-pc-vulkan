@@ -2276,9 +2276,9 @@ inline void UpdateStationaryWorldFlag(DynamicShadowTrackSlot& s, const float ori
         s.anchor_pos[2] = orig_world[2];
         return;
     }
-    if (horiz_d > 0.90f) {
-        // Real Player Fill-Light is locked to the Hunter's torso (<0.42 m); any light seen
-        // beyond 0.90 m that stays anchored is guaranteed to be a stationary world light.
+    if (horiz_d > 1.75f) {
+        // Player Fill-Light is locked to the torso (<0.42 m) and an extended Torch/L2 reaches
+        // up to ~1.55 m; any light beyond 1.75 m that stays anchored is strictly a world light.
         s.is_stationary_world = true;
         return;
     }
@@ -2459,12 +2459,12 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
         return -1;
     }();
-    // Smart cubemap budget: 1x Player Torch/Lantern + closest dominant world lights.
-    // Keeping active promoted cubemaps to 2/3/4 (Low-Med/High/Ultra) keeps AdhocDraw CPU
-    // culling + Native Stream draws fast for 150-170 FPS while shadowing every nearby light.
+    // Smart cubemap budget: 1x Player Torch/Lantern (always guaranteed when pool has >=1 cube)
+    // + closest dominant world lights. Keeping total cubemaps to 4/5/6 (Low-Med/Default/High-Ultra)
+    // stays well inside the 48-face (8-cubemap) pool while keeping AdhocDraw CPU fast.
     const int max_total_cfg =
         (env_max_promo >= 0) ? std::clamp(env_max_promo + 1, 1, 8)
-                             : ((sq <= 1) ? 3 : ((sq == 2) ? 4 : 5));
+                             : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 6));
     const int max_promoted_cfg =
         (env_max_promo >= 0) ? env_max_promo
                              : ((sq <= 1) ? 2 : ((sq == 2) ? 3 : 4));
@@ -2599,17 +2599,32 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                     f_tested ? (100.0 * double(f_culled) / double(f_tested)) : 0.0);
     }
 
+    struct NativeCandidate {
+        u8* packed = nullptr;
+        u32 bucket = 0;
+        float orig_world[4]{};
+        float radius = 0.0f;
+        float d_player = 0.0f;
+        float horiz_d = 0.0f;
+        float dy = 0.0f;
+        float diff_rgb[3]{};
+        float spec_luma = 0.0f;
+    };
+
     const auto* const light_ptrs = reinterpret_cast<const u64*>(ptrs_addr);
-    int native_shadow_count = 0;
     int spot_shadow_faces = 0;
     int lod0_used = 0;
     bool any_viewmat_ok = false;
 
+    std::array<NativeCandidate, 64> native_lights{};
+    size_t num_native = 0;
     std::array<PromoCandidate, 32> candidates{};
     size_t num_candidates = 0;
+    bool has_player_held = false;
 
-    // Pass 1: Process all native vanilla shadowed point lights first (guaranteed top priority),
-    // count shadowed spotlights for exact 48-face pool headroom, and collect Bucket A candidates.
+    // Pass 1: Collect active vanilla shadowed point lights (never resurrecting distant lights
+    // already culled by PS4 with score > 15), count shadowed spotlights for exact 48-face
+    // pool headroom, and collect Bucket A promotion candidates.
     for (u32 i = 0; i < count; ++i) {
         const u64 p_addr = light_ptrs[i];
         if (p_addr < 0x10000ull) {
@@ -2665,50 +2680,28 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const bool is_warm = (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
 
         if (packed[0xa0] != 0u) {
-            // Native vanilla shadowed point light (e.g. Hunter's Dream Fireplace, major bonfires):
-            if (d_player < 40.0f) {
-                ++native_shadow_count;
+            // Native vanilla shadowed point light (e.g. Hunter's Dream Fireplace, major bonfires).
+            // Never resurrect distant lights already culled by PS4 (score > 15.0f), which
+            // otherwise overflow the 48-face pool and starve the player's Torch!
+            float orig_score = 0.0f;
+            std::memcpy(&orig_score, packed + 0x98, sizeof(orig_score));
+            if (!std::isfinite(orig_score) || orig_score > 15.0f) {
+                continue;
             }
-            bool is_new = false;
-            const int sidx =
-                MatchOrAllocDynShadowSlot(fid, now_us, orig_world, radius, d_player, min_tier, is_new);
-            auto& s = g_dyn_shadow_tracks[size_t(sidx)];
-            s.last_frame_id = fid;
-            s.last_seen_us = now_us;
-            s.promoted_last_frame = false;
-            s.raw_pos[0] = orig_world[0];
-            s.raw_pos[1] = orig_world[1];
-            s.raw_pos[2] = orig_world[2];
-            s.radius = radius;
-            UpdateStationaryWorldFlag(s, orig_world, horiz_d, player_step);
-            if (!is_new) {
-                s.tier = UpdateHysteresisTier(s.tier, d_player, min_tier);
-                UpdateFlameDamping(s, orig_world, dt, false);
-            }
-            int tier = s.tier;
-            if (tier == 0) {
-                if (lod0_used < max_lod0) {
-                    ++lod0_used;
-                } else {
-                    tier = 1;
-                }
-            }
-            const float new_score = kTierScores[std::clamp(tier, 0, 3)];
-            std::memcpy(packed + 0x98, &new_score, sizeof(new_score));
-
-            float cols[4][4]{};
-            if (ReadViewMatVerified(render_ctx_addr, orig_world, packed, cols)) {
-                any_viewmat_ok = true;
-                ApplyShadowOrigin(packed, orig_world, s.smooth_pos, cols);
-            }
-            if (g_dyn_shadow_near_count < kDynShadowNearCap) {
-                g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {packed, DynShadowWorldNearM()};
-            }
-            if (do_dump && d_player < 28.0f) {
-                std::printf("  [NATIVE] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
-                            "sl=%.2f tier=%d stat=%d\n",
-                            bucket, radius, d_player, horiz_d, dy, diff_rgb[0], diff_rgb[1],
-                            diff_rgb[2], spec_luma, tier, int(s.is_stationary_world));
+            if (num_native < native_lights.size()) {
+                auto& nc = native_lights[num_native++];
+                nc.packed = packed;
+                nc.bucket = bucket;
+                std::memcpy(nc.orig_world, orig_world, sizeof(orig_world));
+                nc.radius = radius;
+                nc.d_player = d_player;
+                nc.horiz_d = horiz_d;
+                nc.dy = dy;
+                std::memcpy(nc.diff_rgb, diff_rgb, sizeof(diff_rgb));
+                nc.spec_luma = spec_luma;
+            } else {
+                // Prevent overflow lights beyond tracking capacity from silently consuming pool faces.
+                packed[0xa0] = 0u;
             }
             continue;
         }
@@ -2779,8 +2772,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
 
         const bool is_player_held =
-            have_player_pos && !slot.is_stationary_world && is_warm && horiz_d <= 1.55f &&
-            dy >= 0.10f && dy <= 2.40f && radius >= 2.4f && radius <= 22.0f;
+            have_player_pos && !slot.is_stationary_world && is_warm && horiz_d <= 1.65f &&
+            dy >= -0.25f && dy <= 2.50f && radius >= 2.4f && radius <= 22.0f;
         const bool is_hand_lantern = is_player_held && horiz_d < 0.44f && dy >= 0.55f && dy <= 1.30f;
 
         float score = 0.0f;
@@ -2802,6 +2795,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.is_player_held = is_player_held;
         c.is_hand_lantern = is_hand_lantern;
         c.is_warm = is_warm;
+        if (is_player_held) {
+            has_player_held = true;
+        }
         std::memcpy(c.orig_world, orig_world, sizeof(orig_world));
         c.radius = radius;
         c.d_player = d_player;
@@ -2812,11 +2808,87 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.score = score;
     }
 
-    // Pass 2: Dynamic 48-face pool budget accounting for exact spotlight count, reserving 1
-    // cubemap slot for smooth eviction fade-outs so no shadow ever hard-pops off in 1 frame.
+    // Pass 1.5: Sort active vanilla shadowed lights by proximity to the player, reserve 1 guaranteed
+    // 512px cubemap slot for a player-held Torch / Hand Lantern (so distant lamps behind walls never
+    // starve or angle-flicker the Hunter's own Torch!), and configure kept vanilla lights.
     const int pool_avail_cubes = std::clamp((48 - spot_shadow_faces) / 6, 1, 8);
+    if (num_native > 1u) {
+        std::sort(native_lights.begin(), native_lights.begin() + ptrdiff_t(num_native),
+                  [](const NativeCandidate& a, const NativeCandidate& b) noexcept {
+                      return a.d_player < b.d_player;
+                  });
+    }
+    const int reserved_for_player =
+        (allow_promote && has_player_held && max_promoted_cfg > 0 && pool_avail_cubes >= 1) ? 1 : 0;
+    const int max_native_cubes = std::max(0, pool_avail_cubes - reserved_for_player);
+    // Reserve 1 top-tier 512px slot for a player-held Torch / Hand Lantern whenever expanded pool is active.
+    const int native_lod0_cap = std::max(0, max_lod0 - reserved_for_player);
+    int native_shadow_count = 0;
+    int native_near_count = 0;
+    for (size_t ni = 0; ni < num_native; ++ni) {
+        const auto& nc = native_lights[ni];
+        if (native_shadow_count >= max_native_cubes) {
+            // Excess distant vanilla light would exhaust the 48-face pool before the Torch allocates:
+            // suppress its shadow cleanly for this frame so nearby lights never lose their cubemap.
+            nc.packed[0xa0] = 0u;
+            continue;
+        }
+        ++native_shadow_count;
+        if (nc.d_player < 26.0f) {
+            ++native_near_count;
+        }
+        bool is_new = false;
+        const int sidx = MatchOrAllocDynShadowSlot(fid, now_us, nc.orig_world, nc.radius,
+                                                   nc.d_player, min_tier, is_new);
+        auto& s = g_dyn_shadow_tracks[size_t(sidx)];
+        s.last_frame_id = fid;
+        s.last_seen_us = now_us;
+        s.promoted_last_frame = false;
+        s.raw_pos[0] = nc.orig_world[0];
+        s.raw_pos[1] = nc.orig_world[1];
+        s.raw_pos[2] = nc.orig_world[2];
+        s.radius = nc.radius;
+        UpdateStationaryWorldFlag(s, nc.orig_world, nc.horiz_d, player_step);
+        if (!is_new) {
+            s.tier = UpdateHysteresisTier(s.tier, nc.d_player, min_tier);
+            UpdateFlameDamping(s, nc.orig_world, dt, false);
+        }
+        int tier = (nc.d_player > 36.0f) ? 3 : s.tier;
+        if (tier == 0) {
+            if (lod0_used < native_lod0_cap) {
+                ++lod0_used;
+            } else {
+                tier = 1;
+            }
+        }
+        const float new_score = kTierScores[std::clamp(tier, 0, 3)];
+        std::memcpy(nc.packed + 0x98, &new_score, sizeof(new_score));
+
+        float cols[4][4]{};
+        if (ReadViewMatVerified(render_ctx_addr, nc.orig_world, nc.packed, cols)) {
+            any_viewmat_ok = true;
+            ApplyShadowOrigin(nc.packed, nc.orig_world, s.smooth_pos, cols);
+        }
+        if (g_dyn_shadow_near_count < kDynShadowNearCap) {
+            g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {nc.packed, DynShadowWorldNearM()};
+        }
+        if (do_dump && nc.d_player < 28.0f) {
+            std::printf("  [NATIVE] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
+                        "sl=%.2f tier=%d stat=%d\n",
+                        nc.bucket, nc.radius, nc.d_player, nc.horiz_d, nc.dy, nc.diff_rgb[0],
+                        nc.diff_rgb[1], nc.diff_rgb[2], nc.spec_luma, tier,
+                        int(s.is_stationary_world));
+        }
+    }
+
+    // Pass 2: Dynamic 48-face pool budget accounting for exact spotlight count, guaranteed
+    // player-held Torch/Lantern floor (>= 1), and 1 fade-out slot when extra headroom allows.
     const int max_total = std::min(max_total_cfg, pool_avail_cubes);
-    const int total_promo_cap = std::clamp(max_total - native_shadow_count, 0, max_promoted_cfg);
+    const int pool_promo_headroom = std::max(0, pool_avail_cubes - native_shadow_count);
+    const int desired_promo = std::max(reserved_for_player, max_total - native_near_count);
+    const int hi_promo = std::min(max_promoted_cfg, pool_promo_headroom);
+    const int lo_promo = std::min(reserved_for_player, hi_promo);
+    const int total_promo_cap = std::clamp(desired_promo, lo_promo, hi_promo);
     // Reserve 1 fade-out slot whenever candidates exceed active cap (if >= 2 slots available).
     const bool need_fadeout_slot =
         (total_promo_cap >= 2) && (static_cast<int>(num_candidates) > total_promo_cap);
