@@ -1144,9 +1144,17 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     if (width == 0 || height == 0) {
         return false;
     }
+    const bool blank = frame == &blank_frame;
+    const auto notify_blit_gate = [&] {
+        if (!blank && frame->blit_order_seq != 0) {
+            draw_scheduler.NotifyPresentBlitSubmitted(frame->blit_order_seq);
+            frame->blit_order_seq = 0;
+        }
+    };
     // Recreate waits for the device. Recording threads must not submit to its queues meanwhile
     // (#211); the recreation after a failed present below already uses this same mutex.
     const auto recreate = [&] {
+        notify_blit_gate();
         std::scoped_lock lock{Scheduler::submit_mutex};
         swapchain.Recreate(width, height);
     };
@@ -1156,6 +1164,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         (guest_hdr.load(std::memory_order_relaxed) ||
          BbSettings::Get().hdr_output.load(std::memory_order_relaxed));
     if (want_hdr != swapchain.GetHDR()) {
+        notify_blit_gate();
         SetHDR(guest_hdr.load(std::memory_order_relaxed));
         if (!swapchain.IsPresentable()) {
             return false;
@@ -1184,7 +1193,6 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             return false;
         }
     }
-    const bool blank = frame == &blank_frame;
     if (!blank && frame->is_hdr != swapchain.GetHDR()) {
         // Skip the single in-flight frame rendered in the old color space to avoid a 1-frame flash.
         return false;
@@ -1213,11 +1221,18 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         const char* env = std::getenv("BB_PRESENT_POST_BLIT");
         return !(env && env[0] == '0');
     }();
+    static const int post_khr_env = [] {
+        const char* env = std::getenv("BB_PRESENT_GATE_POST_KHR");
+        if (!env || env[0] == '\0') {
+            return -1;
+        }
+        return env[0] == '0' ? 0 : 1;
+    }();
     const bool uncapped_gpu_wait = UncappedGpuWaitEnabled(instance);
 
     PresentPacing::Selection pacing{};
     bool pres_paced = false;
-    bool is_fifo = false;
+    bool is_fifo = swapchain.IsFifoPresentMode();
     u64 active_period_ns = 0;
     u64 wsub_ns = 0, wren_ns = 0, pace_ns = 0, pace_over_ns = 0, cushion_before_ns = 0;
     u64 paced_wake_ns = 0;
@@ -1400,9 +1415,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
     swapchain.NotePresentSubmitted(pres_tick);
-    if (!blank && frame->blit_order_seq != 0) {
-        draw_scheduler.NotifyPresentBlitSubmitted(frame->blit_order_seq);
-        frame->blit_order_seq = 0;
+    const bool release_gate_after_khr = PresentPacing::ShouldReleaseBlitGateAfterPresent(
+        !blank && frame->blit_order_seq != 0, is_fifo, pres_paced, fg_slot_period_ns > 0,
+        uncapped_gpu_wait, post_khr_env);
+    if (!release_gate_after_khr) {
+        notify_blit_gate();
     }
     const u64 fl_t1 = BbFrameRate::NowMonotonicNs();
     const u64 flush_ns = fl_t1 > fl_t0 ? (fl_t1 - fl_t0) : 0ull;
@@ -1463,6 +1480,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             BbStats::swapchain_present_wait_ns.fetch_add(pres_ns, std::memory_order_relaxed);
         }
         if (!ok) {
+            notify_blit_gate();
             prev_flush_ns = flush_ns;
             prev_pres_call_ns = pres_ns;
             prev_pres_end_ns = pres_t1;
@@ -1486,6 +1504,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         if (released_out) {
             *released_out = true;
         }
+    } else {
+        notify_blit_gate();
     }
     // Apply pending Low Latency mode transitions (e.g. AMD Anti-Lag 2 On/Off, FPS-cap auto-pause,
     // or stall-watchdog cooldown) strictly at the swapchain frame boundary after vkQueuePresentKHR.

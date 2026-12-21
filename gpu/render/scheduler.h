@@ -928,6 +928,32 @@ private:
         std::make_shared<std::atomic<u64>>(0);
     std::atomic<u64> pending_frame_wait_tick{0};
     PresentPacing::SharedQueueBlitOrderGate present_order_gate{};
+
+    /// Non-blocking ordered submitter (`bb:VkSubmit`, lazily spawned only when `present_order_gate`
+    /// is not yet satisfied at `SubmitAsync` time): lets `bb:VkRecorder` finish recording every
+    /// submission of Frame `N+1` in parallel while `bb:VkSubmit` sleeps on `present_order_gate`
+    /// and fires the pre-recorded `vkQueueSubmit` calls in strict FIFO order the instant the gate
+    /// opens. Unsatisfied-free paths (capped/FIFO/NVIDIA/Linux) stay inline with zero thread hop.
+    struct PendingSubmit {
+        SubmissionBatch* submitted = nullptr;
+        std::array<vk::CommandBuffer, MaxSegments> cmdbufs{};
+        u32 count = 0;
+        SubmitInfo info{};
+        u64 tick = 0;
+        u64 req_present_seq = 0;
+    };
+    void ExecutePreparedSubmit(SubmissionBatch* submitted,
+                               std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
+                               u64 tick);
+    void AsyncSubmitThread(std::stop_token stoken);
+    void DrainPendingSubmits();
+
+    std::mutex pending_submits_mutex;
+    std::condition_variable_any pending_submits_cv;
+    std::condition_variable pending_submits_idle_cv;
+    std::deque<PendingSubmit> pending_submits;
+    bool pending_submits_busy = false;
+    std::jthread pending_submits_thread;
 };
 
 } // namespace Vulkan

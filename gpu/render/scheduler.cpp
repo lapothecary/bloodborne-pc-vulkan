@@ -166,6 +166,7 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording, bool use
 }
 
 Scheduler::~Scheduler() {
+    present_order_gate.Disable();
     if (!workers.empty()) {
         SyncRecording();
         for (auto& worker : workers) {
@@ -174,6 +175,12 @@ Scheduler::~Scheduler() {
         for (auto& worker : workers) {
             worker->thread.join();
         }
+    }
+    if (pending_submits_thread.joinable()) {
+        DrainPendingSubmits();
+        pending_submits_thread.request_stop();
+        pending_submits_cv.notify_all();
+        pending_submits_thread.join();
     }
 }
 
@@ -1338,34 +1345,104 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
     RecordOrdered(
         [this, submitted = batch, info = std::move(info), tick, req_present_seq]() mutable {
             BbCopy::WaitAsync();
-            if (req_present_seq != 0) {
-                present_order_gate.WaitUntilSubmitted(
-                    req_present_seq, BbStats::loading_burst.load(std::memory_order_relaxed));
-            }
-            std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
+            std::array<vk::CommandBuffer, MaxSegments> cmdbufs{};
             u32 count = 0;
             for (const auto cmdbuf : submitted->segments) {
                 if (cmdbuf) {
                     cmdbufs[count++] = cmdbuf;
                 }
             }
+            const bool bypass = BbStats::loading_burst.load(std::memory_order_relaxed);
+            const bool gate_ready =
+                (req_present_seq == 0) || present_order_gate.IsSatisfied(req_present_seq, bypass);
+            bool run_inline = false;
             {
-                std::unique_lock<std::mutex> lk;
-                if (!uses_dedicated_present_queue) {
-                    lk = std::unique_lock<std::mutex>{submit_mutex};
+                std::scoped_lock lk{pending_submits_mutex};
+                if (pending_submits.empty() && !pending_submits_busy && gate_ready) {
+                    // Fast path: no prior gated submits pending and gate is already open — submit
+                    // inline on `bb:VkRecorder` with zero wakeup / thread hop (ordered_running=true
+                    // guarantees no concurrent ordered producer can enqueue behind us).
+                    run_inline = true;
+                } else {
+                    // Gate is still closed (e.g. Windows AMD uncapped post-KHR hold) or an earlier
+                    // batch is still queued: hand the already-recorded command buffers off to
+                    // `bb:VkSubmit` so `bb:VkRecorder` never stalls mid-frame recording Subm #2/#3.
+                    pending_submits.push_back(PendingSubmit{
+                        .submitted = submitted,
+                        .cmdbufs = cmdbufs,
+                        .count = count,
+                        .info = std::move(info),
+                        .tick = tick,
+                        .req_present_seq = req_present_seq,
+                    });
+                    if (!pending_submits_thread.joinable()) {
+                        pending_submits_thread =
+                            std::jthread(std::bind_front(&Scheduler::AsyncSubmitThread, this));
+                    }
+                    pending_submits_cv.notify_one();
                 }
-                QueueSubmit({cmdbufs.data(), count}, info);
             }
-            BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
-            submitted_tick.store(tick, std::memory_order_release);
-            Common::AtomicNotifyAll(submitted_tick);
-            std::scoped_lock lk{recorder_mutex};
-            free_batches.push_back(submitted);
+            if (run_inline) {
+                ExecutePreparedSubmit(submitted, {cmdbufs.data(), count}, info, tick);
+            }
         });
     KickRecording(true);
     AllocateWorkerCommandBuffers();
     CarryResume(false);
     PopPendingOperations();
+}
+
+void Scheduler::ExecutePreparedSubmit(SubmissionBatch* submitted,
+                                      std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
+                                      u64 tick) {
+    {
+        std::unique_lock<std::mutex> lk;
+        if (!uses_dedicated_present_queue) {
+            lk = std::unique_lock<std::mutex>{submit_mutex};
+        }
+        QueueSubmit(cmdbufs, info);
+    }
+    BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
+    submitted_tick.store(tick, std::memory_order_release);
+    Common::AtomicNotifyAll(submitted_tick);
+    std::scoped_lock lk{recorder_mutex};
+    free_batches.push_back(submitted);
+}
+
+void Scheduler::AsyncSubmitThread(std::stop_token stoken) {
+    Common::SetCurrentThreadName("bb:VkSubmit");
+    while (true) {
+        PendingSubmit item{};
+        {
+            std::unique_lock lk{pending_submits_mutex};
+            pending_submits_cv.wait(lk, stoken, [this] { return !pending_submits.empty(); });
+            if (pending_submits.empty()) {
+                return; // stop requested and queue empty
+            }
+            item = std::move(pending_submits.front());
+            pending_submits.pop_front();
+            pending_submits_busy = true;
+        }
+        if (item.req_present_seq != 0) {
+            present_order_gate.WaitUntilSubmitted(
+                item.req_present_seq, BbStats::loading_burst.load(std::memory_order_relaxed));
+        }
+        ExecutePreparedSubmit(item.submitted, {item.cmdbufs.data(), item.count}, item.info,
+                              item.tick);
+        {
+            std::scoped_lock lk{pending_submits_mutex};
+            pending_submits_busy = false;
+            if (pending_submits.empty()) {
+                pending_submits_idle_cv.notify_all();
+            }
+        }
+    }
+}
+
+void Scheduler::DrainPendingSubmits() {
+    std::unique_lock lk{pending_submits_mutex};
+    pending_submits_idle_cv.wait(lk,
+                                 [this] { return pending_submits.empty() && !pending_submits_busy; });
 }
 
 void Scheduler::PriorityOpsThread(std::stop_token stop) {

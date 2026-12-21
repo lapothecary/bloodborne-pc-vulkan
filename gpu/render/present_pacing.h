@@ -853,14 +853,13 @@ inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchai
 
 /// Decides whether Frame N should arm `SharedQueueBlitOrderGate` (`Draw(N) -> Blit(N) -> Draw(N+1)`).
 ///
-/// Always active under capped pacing, VSync FIFO (including high-refresh uncapped FIFO on AMD RDNA),
-/// Frame Generation, and non-blocking uncapped drivers (NVIDIA/Linux/Intel).
-///
-/// Bypassed ONLY in truly uncapped non-FIFO mode (`Immediate` / `Mailbox`, `target_period_ns == 0`,
-/// no Frame Generation) when `uncapped_gpu_wait` is enabled (Windows AMD proprietary driver): there,
-/// `bb:Present` synchronously sleeps ~4.5-5.2 ms waiting for `Blit(N)`'s GPU completion before
-/// `vkQueuePresentKHR`, so gating `Draw(N+2)` behind `Blit(N+1)` stalls `CPU 2` / `bb:VkRecorder`
-/// mid-frame whenever `CPU 2` overlaps `bb:Present`, creating `5.2 <-> 13.1 ms` sawtooth spikes.
+/// Active on every unlocked gameplay frame (capped, VSync FIFO, Frame Generation, and uncapped
+/// Immediate/Mailbox on all GPUs) so `Draw(N+1)` can never overtake `Blit(N)` on shared graphics
+/// queue 0 (`fam0 q0`). On Windows AMD uncapped Immediate/Mailbox (`uncapped_gpu_wait && !is_fifo
+/// && target_period_ns == 0 && !fg_active`), `Scheduler::SubmitAsync` offloads any gated
+/// `vkQueueSubmit` to its non-blocking `bb:VkSubmit` worker so `bb:VkRecorder` keeps recording all
+/// submissions of Frame `N+1` in parallel with zero stall while `bb:Present` finishes `Blit(N)`
+/// and `vkQueuePresentKHR(N)`.
 [[nodiscard]] inline constexpr bool ShouldGateBlitOrderForFrame(bool strict_present_order,
                                                                 bool loading_burst,
                                                                 bool clean_pacer, bool unlocked,
@@ -868,13 +867,38 @@ inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchai
                                                                 std::uint64_t target_period_ns,
                                                                 bool fg_active,
                                                                 bool uncapped_gpu_wait) noexcept {
+    (void)is_fifo;
+    (void)target_period_ns;
+    (void)fg_active;
+    (void)uncapped_gpu_wait;
     if (!strict_present_order || loading_burst || !clean_pacer || !unlocked) {
         return false;
     }
-    if (uncapped_gpu_wait && !is_fifo && target_period_ns == 0ull && !fg_active) {
+    return true;
+}
+
+/// Decides whether Frame N should keep `SharedQueueBlitOrderGate` armed through
+/// `present_scheduler`'s GPU wait AND `vkQueuePresentKHR(N)`, releasing `Draw(N+1)`'s pre-recorded
+/// batches immediately after `vkQueuePresentKHR(N)` returns.
+///
+/// Active ONLY on Windows AMD proprietary driver in truly uncapped non-FIFO, non-FG mode
+/// (`uncapped_gpu_wait && !is_fifo && !pres_paced && !fg_active`), where submitting `Draw(N+1)`
+/// onto `fam0 q0` before `vkQueuePresentKHR(N)` on `fam0 q1` lets `q0` start `Draw(N+1)` during
+/// the `~0.14 ms` present call and causes AMD WDDM to hold Frame N's flip behind `Draw(N+1)` for
+/// a full GPU frame (`MsUntilDisplayed = 4.5-4.9 ms`, `GpuActive = 9.2 ms` 2-frame merges, and
+/// `10-13 ms -> 0.5 ms` display-change sawtooth). Guaranteed `false` under capped pacing (e.g.
+/// 90 FPS), VSync FIFO, Frame Generation, NVIDIA, Intel, and Linux.
+/// `env_override`: `< 0` = auto, `0` = force pre-wait release, `> 0` = force post-KHR release.
+[[nodiscard]] inline constexpr bool ShouldReleaseBlitGateAfterPresent(
+    bool has_blit_seq, bool is_fifo, bool pres_paced, bool fg_active, bool uncapped_gpu_wait,
+    int env_override = -1) noexcept {
+    if (!has_blit_seq) {
         return false;
     }
-    return true;
+    if (env_override >= 0) {
+        return env_override != 0;
+    }
+    return uncapped_gpu_wait && !is_fifo && !pres_paced && !fg_active;
 }
 
 /// Strict `Draw(N) -> Blit(N) -> Draw(N+1) -> Blit(N+1)` queue-ordering gate for `present_scheduler`
@@ -952,14 +976,21 @@ public:
         cv_.notify_all();
     }
 
-    /// Recording/submit thread (`bb:DrawRec`): waits outside `submit_mutex` until Frame `req_seq`'s
-    /// present blit has been submitted onto the shared queue. Returns true if satisfied cleanly,
-    /// false if released by the safety timeout.
+    /// Fast lock-free check used by `Scheduler::SubmitAsync` to decide whether `bb:VkRecorder` can
+    /// submit inline with zero wakeup or should hand the pre-recorded batch off to `bb:VkSubmit`
+    /// so command recording of subsequent batches never blocks on the gate.
+    [[nodiscard]] bool IsSatisfied(std::uint64_t req_seq, bool bypass = false) const noexcept {
+        return req_seq == 0ull || bypass ||
+               completed_seq_.load(std::memory_order_acquire) >= req_seq ||
+               disabled_.load(std::memory_order_acquire);
+    }
+
+    /// Recording/submit thread (`bb:DrawRec` / `bb:VkSubmit`): waits outside `submit_mutex` until
+    /// Frame `req_seq`'s present blit (or `vkQueuePresentKHR` under post-KHR release) has finished.
+    /// Returns true if satisfied cleanly, false if released by the safety timeout.
     bool WaitUntilSubmitted(std::uint64_t req_seq, bool bypass = false,
                             std::uint32_t timeout_ms = kDefaultTimeoutMs) noexcept {
-        if (req_seq == 0ull || bypass ||
-            completed_seq_.load(std::memory_order_acquire) >= req_seq ||
-            disabled_.load(std::memory_order_acquire)) {
+        if (IsSatisfied(req_seq, bypass)) {
             return true;
         }
         std::unique_lock lk{mutex_};

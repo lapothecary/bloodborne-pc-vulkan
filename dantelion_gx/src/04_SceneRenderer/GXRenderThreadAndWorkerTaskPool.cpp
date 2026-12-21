@@ -2946,8 +2946,12 @@ void* GXInternalTaskPool_AllocateTaskNode(void* pool_slot) {
 
 static inline bool GxRqGuidedEnabled() noexcept {
     static const bool enabled = [] {
+        // Opt-in only (`BB_RQ_GUIDED=1`): in `bb_vulkan`, each extra `0x294a400` sub-chunk
+        // allocates a fresh GX TLSF command context and adds Stage A/B task state resets; on 6-core
+        // CPUs aggressive guided splitting inflated `0x294a400` from 48c/3.70 ms -> 88c/4.89 ms
+        // and Stage A/B from 3.3 ms -> 5.4-6.1 ms with zero `MainSpin` reduction (0.05 -> 0.05 ms).
         const char* e = std::getenv("BB_RQ_GUIDED");
-        return !(e && e[0] == '0');
+        return e && e[0] == '1';
     }();
     return enabled;
 }
@@ -2989,8 +2993,8 @@ bool GXParallelForTask_SplitAndDispatch(void* self, void* worker_pool) {
     if (is_sfx_draw_23054f0 && worker_cnt > 1 && total_items >= worker_cnt * 4) {
         target_splits = worker_cnt * 4;
     } else if (worker_cnt > 1 && total_items >= worker_cnt * 4) {
-        // When guided late splitting is active on `0x294a400`, emit 1 chunk per worker initially
-        // and let `TrySplitGrain`/`TrySplitHalf` dynamically carve stragglers down to 4 items.
+        // When guided late splitting is opted in on `0x294a400`, emit 1 chunk per worker initially
+        // and let `TrySplitGrain`/`TrySplitHalf` carve only large stragglers (>= 20 items).
         target_splits = guided_task ? worker_cnt : (worker_cnt * 3);
     }
     int32_t num_splits = (max_chunks > target_splits) ? target_splits : max_chunks;
@@ -3006,9 +3010,6 @@ bool GXParallelForTask_SplitAndDispatch(void* self, void* worker_pool) {
             uint8_t* sub_task = nullptr;
 
             int32_t sub_grain = (chunk_len > grain) ? grain : chunk_len;
-            if (guided_task && chunk_len >= 8 && sub_grain >= chunk_len) {
-                sub_grain = chunk_len - 1;
-            }
 
             if (idx > 0) {
                 auto* global_tp = *reinterpret_cast<uint8_t**>(GX_VMA(0x56a6c28ULL));
@@ -3063,7 +3064,7 @@ bool GXParallelForTask_TrySplitHalf(void* self, void** out_split_task) {
 
     int32_t grain = *reinterpret_cast<int32_t*>(task + 0x18);
     const bool guided = GxRqGuidedEnabled() && IsTask294a400(task) && (grain < span);
-    const int32_t min_split_grain = guided ? ((grain < 4) ? grain : 4) : grain;
+    const int32_t min_split_grain = guided ? ((grain < 10) ? grain : 10) : grain;
     if (span < min_split_grain * 2) {
         return false;
     }
@@ -3077,11 +3078,7 @@ bool GXParallelForTask_TrySplitHalf(void* self, void** out_split_task) {
     void* cb = *reinterpret_cast<void**>(task + 0x08);
 
     int32_t upper_span = end - mid;
-    int32_t lower_span = mid - start;
     int32_t sub_grain = (upper_span > grain) ? grain : upper_span;
-    if (guided && upper_span >= 8 && sub_grain >= upper_span) {
-        sub_grain = upper_span - 1;
-    }
     uint32_t worker_id = *reinterpret_cast<uint32_t*>(cur_worker + 0xa0);
     uint8_t* slot_ptr = *reinterpret_cast<uint8_t**>(global_tp + 0x00) + static_cast<size_t>(worker_id) * 0x60ULL;
 
@@ -3095,9 +3092,6 @@ bool GXParallelForTask_TrySplitHalf(void* self, void** out_split_task) {
     *reinterpret_cast<int32_t*>(new_task + 0x18) = sub_grain;
 
     *reinterpret_cast<int32_t*>(task + 0x14) = mid;
-    if (guided && lower_span >= 8 && grain >= lower_span) {
-        *reinterpret_cast<int32_t*>(task + 0x18) = lower_span - 1;
-    }
     *out_split_task = new_task;
     return true;
 }
@@ -3120,9 +3114,10 @@ bool GXParallelForTask_TrySplitGrain(void* self, void** out_split_task) {
     const bool guided = GxRqGuidedEnabled() && IsTask294a400(task) && (grain < span);
     int32_t take = grain;
     if (guided) {
-        // Guided self-scheduling (K=3, M=4): pop ceil(span/3) clamped to [min(grain, 4), grain].
+        // Guided self-scheduling (K=3, M=10): pop ceil(span/3) clamped to [min(grain, 10), grain]
+        // so opt-in guided splitting never chops chunks below FromSoft's 10-item TLSF floor.
         take = (span + 2) / 3;
-        const int32_t floor_m = (grain < 4) ? grain : 4;
+        const int32_t floor_m = (grain < 10) ? grain : 10;
         if (take > grain) {
             take = grain;
         }
@@ -3153,10 +3148,6 @@ bool GXParallelForTask_TrySplitGrain(void* self, void** out_split_task) {
     *reinterpret_cast<int32_t*>(new_task + 0x18) = take;
 
     *reinterpret_cast<int32_t*>(task + 0x10) = split_pt;
-    const int32_t rem = end - split_pt;
-    if (guided && rem >= 8 && grain >= rem) {
-        *reinterpret_cast<int32_t*>(task + 0x18) = rem - 1;
-    }
     *out_split_task = new_task;
     return true;
 }

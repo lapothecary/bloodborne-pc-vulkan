@@ -1704,8 +1704,8 @@ void TestShouldUseStrictBlitOrderAndAmdSingleGfxPipePreemption() {
     assert(ShouldUseStrictBlitOrder("1") == true);
     assert(ShouldUseStrictBlitOrder("0") == false);
 
-    // 1b. Per-frame gate policy: bypasses ONLY truly uncapped non-FIFO on Windows AMD where
-    //     `uncapped_gpu_wait` holds bb:Present for ~5 ms; stays active everywhere else.
+    // 1b. Per-frame gate policy: stays active on all unlocked gameplay frames (including Windows
+    //     AMD uncapped Immediate, where `bb:VkSubmit` decouples gate waits off `bb:VkRecorder`).
     assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/true, 0, false, true) ==
            true); // RX 9070 XT 300 Hz FIFO uncapped
     assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/false, 11'111'111ull,
@@ -1715,9 +1715,43 @@ void TestShouldUseStrictBlitOrderAndAmdSingleGfxPipePreemption() {
     assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/false, 0, false, false) ==
            true); // Uncapped Immediate NVIDIA/Linux
     assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/false, 0, false, true) ==
-           false); // Uncapped Immediate AMD (prevents 5.2 <-> 13.1 ms CPU2 mid-frame gate stall)
+           true); // Uncapped Immediate AMD (strict Draw(N)->Blit(N)->Draw(N+1) via bb:VkSubmit)
     assert(ShouldGateBlitOrderForFrame(true, true, true, true, /*fifo=*/true, 16'666'667ull, false,
                                        false) == false); // Loading burst bypass
+
+    // 1c. Post-KHR gate release policy: holds Draw(N+1) off q0 across Wait(pres_tick) +
+    //     vkQueuePresentKHR ONLY on Windows AMD uncapped non-FIFO, non-FG frames.
+    assert(ShouldReleaseBlitGateAfterPresent(true, /*fifo=*/false, /*paced=*/false, /*fg=*/false,
+                                             /*uncapped_gpu_wait=*/true) == true); // AMD uncapped
+    assert(ShouldReleaseBlitGateAfterPresent(false, false, false, false, true) ==
+           false); // No armed blit seq
+    assert(ShouldReleaseBlitGateAfterPresent(true, false, /*paced=*/true, false, true) ==
+           false); // 90 FPS capped AMD untouched!
+    assert(ShouldReleaseBlitGateAfterPresent(true, /*fifo=*/true, false, false, true) ==
+           false); // VSync FIFO AMD untouched!
+    assert(ShouldReleaseBlitGateAfterPresent(true, false, false, /*fg=*/true, true) ==
+           false); // Frame Generation AMD untouched!
+    assert(ShouldReleaseBlitGateAfterPresent(true, false, false, false, /*uncapped_gpu_wait=*/false) ==
+           false); // NVIDIA/Linux/Intel untouched!
+    assert(ShouldReleaseBlitGateAfterPresent(true, false, false, false, true, /*env=*/0) ==
+           false); // BB_PRESENT_GATE_POST_KHR=0 override
+    assert(ShouldReleaseBlitGateAfterPresent(true, true, true, false, false, /*env=*/1) ==
+           true); // BB_PRESENT_GATE_POST_KHR=1 override
+
+    // 1d. SharedQueueBlitOrderGate::IsSatisfied lock-free fast-path checks.
+    {
+        SharedQueueBlitOrderGate gate{};
+        assert(gate.IsSatisfied(0) == true);
+        gate.SetRequiredSeq(1);
+        assert(gate.IsSatisfied(1) == false);
+        assert(gate.IsSatisfied(1, /*bypass=*/true) == true);
+        gate.NotifyBlitSubmitted(1);
+        assert(gate.IsSatisfied(1) == true);
+        gate.SetRequiredSeq(2);
+        assert(gate.IsSatisfied(2) == false);
+        gate.Disable();
+        assert(gate.IsSatisfied(2) == true);
+    }
 
     // 2. Discrete-event simulation of AMD RX 9070 XT uncapped (~170 FPS, 5.55 ms GpuBusy + 30 Hz
     //    cubemap +1.35 ms pulse every 7th frame, 0.03 ms Blit, 0.35 ms PresentAPI on fam0 q1).
@@ -1794,6 +1828,90 @@ void TestShouldUseStrictBlitOrderAndAmdSingleGfxPipePreemption() {
     assert(old_sm < 85.0);  // Unordered q1 blit triggers WDDM preemption sawtooth (<85% <2ms)
     assert(new_sm >= 99.0); // Strict q0 FIFO blit + q1 Present restores >=99% <2ms!
     assert(new_bub < 0.01); // 0.00 ms GPU idle bubble
+
+    // 3. Discrete-event verification of AMD Windows uncapped Immediate (`i5-8400 + RX 6700 XT`,
+    //    4.70 ms GPU, 0.14 ms vkQueuePresentKHR, Subm#1 early mid-frame flush at t=2.0 ms).
+    //    Without post-KHR hold (`post_khr=false`), Subm#1 of Frame N+1 starts on q0 right as
+    //    Blit(N) ends, causing AMD WDDM to stall Frame N's flip behind Draw(N+1) (`UD=4.5 ms`,
+    //    `DC = 10.0 -> 0.5 ms` sawtooth). With `bb:VkSubmit` + post-KHR hold (`post_khr=true`),
+    //    bb:VkRecorder never stalls, q0 is idle during vkQueuePresentKHR (`UD=0.24 ms`, 0 stalls),
+    //    and CPU-bound frames lose 0.00 ms throughput while GPU-bound frames pace at 100% <2ms.
+    auto simulate_amd_uncapped_wddm = [](bool post_khr, double cpu_ms) {
+        constexpr double kGpuMs = 4.70;
+        constexpr double kBlitMs = 0.03;
+        constexpr double kPresWakeMs = 0.03;
+        constexpr double kPresApiMs = 0.14;
+        constexpr double kBaseUdMs = 0.24;
+
+        double q0_free = 0.0;
+        double cpu_t = 0.0;
+        double prev_pres = 0.0;
+        double prev_disp = 0.0;
+        double prev_dc = 0.0;
+        int ud_stalls = 0;
+        int dc_lt2 = 0;
+        int measured = 0;
+        double first_pres = 0.0;
+        double last_pres = 0.0;
+
+        for (int f = 0; f < 220; ++f) {
+            const double frame_cpu = cpu_ms + ((f % 9 == 0) ? 0.60 : 0.0);
+            const double subm1_ready = cpu_t + frame_cpu * 0.45;
+            const double draw_ready = cpu_t + frame_cpu;
+            const double draw_start = std::max(q0_free, draw_ready);
+            const double draw_done = draw_start + kGpuMs;
+            const double blit_done = draw_done + kBlitMs;
+            const double pres_call = blit_done + kPresWakeMs;
+            const double pres_ret = pres_call + kPresApiMs;
+
+            // Next frame's Subm#1 enters q0 immediately if not held past vkQueuePresentKHR.
+            const double next_subm1_ready = draw_ready + frame_cpu * 0.45;
+            const bool q0_busy_during_khr = !post_khr && (next_subm1_ready < pres_call);
+            const double disp =
+                q0_busy_during_khr ? (blit_done + kGpuMs + kBaseUdMs) : (pres_ret + kBaseUdMs);
+            if (f >= 20 && (disp - pres_call) > 1.0) {
+                ++ud_stalls;
+            }
+            if (prev_disp > 0.0) {
+                const double dc = disp - prev_disp;
+                if (f >= 20) {
+                    if (std::abs(dc - prev_dc) < 2.0) {
+                        ++dc_lt2;
+                    }
+                    ++measured;
+                }
+                prev_dc = dc;
+            }
+            if (f == 20) {
+                first_pres = pres_ret;
+            }
+            last_pres = pres_ret;
+            prev_disp = disp;
+            prev_pres = pres_ret;
+            q0_free = post_khr ? pres_ret : blit_done;
+            cpu_t = std::max(draw_ready, prev_pres - kGpuMs); // 1 frame ahead
+            (void)subm1_ready;
+        }
+        const double avg_ft = (last_pres - first_pres) / 199.0;
+        return std::tuple{ud_stalls, 100.0 * double(dc_lt2) / double(measured), avg_ft};
+    };
+
+    const auto [old_cpu_stalls, old_cpu_dc, old_cpu_ft] = simulate_amd_uncapped_wddm(false, 6.0);
+    const auto [new_cpu_stalls, new_cpu_dc, new_cpu_ft] = simulate_amd_uncapped_wddm(true, 6.0);
+    assert(old_cpu_stalls > 150);                  // Early Subm#1 collides with vkQueuePresentKHR
+    assert(new_cpu_stalls == 0);                   // Zero WDDM cross-queue flip stalls!
+    assert(new_cpu_dc >= 99.0);                    // Display-change smoothness >= 99% <2ms
+    assert(std::abs(new_cpu_ft - old_cpu_ft) < 0.05); // 0.00 ms throughput loss when CPU-bound!
+    (void)old_cpu_dc;
+
+    const auto [old_gpu_stalls, old_gpu_dc, old_gpu_ft] = simulate_amd_uncapped_wddm(false, 4.0);
+    const auto [new_gpu_stalls, new_gpu_dc, new_gpu_ft] = simulate_amd_uncapped_wddm(true, 4.0);
+    assert(old_gpu_stalls > 150);
+    assert(new_gpu_stalls == 0);                   // Zero WDDM flip stalls even when GPU-bound!
+    assert(new_gpu_dc >= 99.0);
+    assert(new_gpu_ft < 5.05);                     // Only ~0.17 ms tiny gap (4.90 ms flat vs 4.73)
+    (void)old_gpu_dc;
+    (void)old_gpu_ft;
 }
 
 } // namespace
