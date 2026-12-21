@@ -255,8 +255,7 @@ bool WriteVerifiedBytes(std::uint8_t* addr, const std::uint8_t* bytes, std::size
 
 bool Enabled() noexcept {
     static const bool enabled = [] {
-        const char* env = bb_env("BB_FAST_LOAD");
-        return !env || !*env || !(env[0] == '0' && env[1] == '\0');
+        return !bb_env_off("BB_FAST_LOAD");
     }();
     return enabled;
 }

@@ -300,8 +300,7 @@ int bb_ftruncate(int fd, int64_t size) {
 
 int bb_rename(const char* from, const char* to) {
     static const bool fast_load = [] {
-        const char* env = bb_env("BB_FAST_LOAD");
-        return !env || !*env || !(env[0] == '0' && env[1] == '\0');
+        return !bb_env_off("BB_FAST_LOAD");
     }();
     const DWORD flags = fast_load ? MOVEFILE_REPLACE_EXISTING
                                   : (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);

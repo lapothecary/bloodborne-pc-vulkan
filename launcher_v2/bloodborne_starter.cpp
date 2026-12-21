@@ -125,9 +125,10 @@ bool ParseManifest(const fs::path& path, LaunchManifest& m) {
         else if (k == "USER") m.user = Utf8ToWide(v);
         else if (k == "TIMEOUT") m.timeout = Utf8ToWide(v);
     }
-    // Manifest v2 guarantees isolated per-port user/mods/patches paths (refs #51);
-    // pre-v2 manifests auto-regenerate on the first launch after updating.
-    return m.manifest_version >= 2 && !m.exe.empty() && !m.boot.empty() && !m.content.empty() &&
+    // Manifest v3 guarantees isolated per-port paths (refs #51) and stops overriding
+    // bbport.ini's object_motion setting with BB_OBJECT_MOTION=0 (refs #55); pre-v3
+    // manifests auto-regenerate on the first launch after updating.
+    return m.manifest_version >= 3 && !m.exe.empty() && !m.boot.empty() && !m.content.empty() &&
            !m.patches.empty() && !m.app0.empty() && !m.user.empty();
 }
 

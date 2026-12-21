@@ -18,9 +18,9 @@ static void InitHuffmanCodebooks();
 static void InitHuffmanSet(const HuffmanCodebook* codebooks, int count);
 static void GenerateTrigTables(int sizeBits);
 static void GenerateShuffleTable(int sizeBits);
-static void InitMdctTables(int frameSizePower);
 static void GenerateMdctWindow(int frameSizePower);
 static void GenerateImdctWindow(int frameSizePower);
+static void InitGlobalTablesOnce(void);
 
 static int BlockTypeToChannelCount(BlockType blockType);
 
@@ -28,12 +28,43 @@ At9Status InitDecoder(Atrac9Handle* handle, unsigned char* configData, int wleng
 {
 	ERROR_CHECK(InitConfigData(&handle->Config, configData));
 	ERROR_CHECK(InitFrame(handle));
-	InitMdctTables(handle->Config.FrameSamplesPower);
-	InitHuffmanCodebooks();
-	GenerateGradientCurves();
+	InitGlobalTablesOnce();
 	handle->Wlength = wlength;
 	handle->Initialized = 1;
 	return ERR_SUCCESS;
+}
+
+static void InitGlobalTablesOnce(void)
+{
+	// Thread-safe one-time initialization of shared read-only MDCT/Huffman/Gradient tables so
+	// concurrent decoders (e.g., background UI SFX + guest sceAjm) never race writing global
+	// static lookup tables (refs #42).
+	static volatile int state = 0; // 0 = uninit, 1 = initializing, 2 = ready
+	if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2)
+	{
+		return;
+	}
+	int expected = 0;
+	if (__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+	{
+		for (int i = 0; i < 9; i++)
+		{
+			GenerateTrigTables(i);
+			GenerateShuffleTable(i);
+		}
+		for (int p = 6; p <= 8; p++)
+		{
+			GenerateMdctWindow(p);
+			GenerateImdctWindow(p);
+		}
+		InitHuffmanCodebooks();
+		GenerateGradientCurves();
+		__atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+		return;
+	}
+	while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2)
+	{
+	}
 }
 
 static At9Status InitConfigData(ConfigData* config, unsigned char* configData)
@@ -133,17 +164,6 @@ static void InitHuffmanSet(const HuffmanCodebook* codebooks, int count)
 	{
 		InitHuffmanCodebook(&codebooks[i]);
 	}
-}
-
-static void InitMdctTables(int frameSizePower)
-{
-	for (int i = 0; i < 9; i++)
-	{
-		GenerateTrigTables(i);
-		GenerateShuffleTable(i);
-	}
-	GenerateMdctWindow(frameSizePower);
-	GenerateImdctWindow(frameSizePower);
 }
 
 static void GenerateTrigTables(int sizeBits)

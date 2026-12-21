@@ -234,20 +234,68 @@ void main() {
                 if (dist2 > 0.0025 && dist2 < 324.0) {
                     const float inv_dist = inversesqrt(dist2);
                     const float dist = dist2 * inv_dist;
-                    const float sin_h = dot(N, diff * inv_dist);
+                    const vec3 dir = diff * inv_dist;
+                    const float sin_h = dot(N, dir);
                     if (sin_h > max_sin_h) {
                         const float near_fade = smoothstep(0.05, 0.20, dist);
                         const float range_fade = 1.0 - smoothstep(9.0, 18.0, dist);
                         const float dw = sin_h * sin_h - max_sin_h * max_sin_h;
                         max_sin_h = mix(max_sin_h, sin_h, range_fade);
 
+                        // Emitter-side visibility (Lambertian back-face rejection + coarse-mip
+                        // foreground halo guard, refs #56): camera-facing foreground objects (IV
+                        // poles, railings, characters) sitting between the camera and a dark
+                        // background wall have dot(N_s, -dir) < 0 and cannot radiate backwards
+                        // through themselves onto walls behind them.
+                        float emit_face = 1.0;
+                        const float toward_cam = dot(V, dir);
+                        if ((pc.flags & 1u) != 0u) {
+                            const ivec2 np_s =
+                                clamp(ivec2(tap_uv * vec2(mip0_sz)), ivec2(0), mip0_sz - ivec2(1));
+                            const float inv_d_mip0 =
+                                (s == 0u) ? inv_d_s : texelFetch(rad_pyramid_tex, np_s, 0).a;
+                            const bool depth_match =
+                                (s == 0u) ||
+                                (inv_d_mip0 > 5e-5 &&
+                                 abs(inv_d_mip0 - inv_d_s) <= max(inv_d_s, inv_d_mip0) * 0.35);
+                            if (depth_match) {
+                                const vec3 Ns_ws = OctDecode(texelFetch(normal_tex, np_s, 0).rg);
+                                if (dot(Ns_ws, Ns_ws) > 0.5) {
+                                    vec3 Ns_vs = vec3(
+                                        sh_iv0.x * Ns_ws.x + sh_iv1.x * Ns_ws.y + sh_iv2.x * Ns_ws.z,
+                                        sh_iv0.y * Ns_ws.x + sh_iv1.y * Ns_ws.y + sh_iv2.y * Ns_ws.z,
+                                        sh_iv0.z * Ns_ws.x + sh_iv1.z * Ns_ws.y + sh_iv2.z * Ns_ws.z
+                                    );
+                                    const float ns_len2 = dot(Ns_vs, Ns_vs);
+                                    if (ns_len2 > 1e-6) {
+                                        Ns_vs *= inversesqrt(ns_len2);
+                                        if (dot(Ns_vs, -P_s) < 0.0) {
+                                            Ns_vs = -Ns_vs;
+                                        }
+                                        emit_face = smoothstep(-0.15, 0.25, dot(Ns_vs, -dir));
+                                    }
+                                }
+                            } else if (toward_cam > 0.55) {
+                                emit_face = 1.0 - smoothstep(0.55, 0.85, toward_cam);
+                            }
+                        } else if (toward_cam > 0.60) {
+                            emit_face = 1.0 - smoothstep(0.60, 0.88, toward_cam);
+                        }
+
                         // HBIL's dw = sin^2(h_new) - sin^2(h_old) already integrates solid-angle
                         // 1/r^2 falloff; apply only gentle room-thickness attenuation.
                         const float atten = (near_fade * range_fade) / (1.0 + dist * 0.08);
                         vec3 L_s = max(tap.rgb, vec3(0.0));
                         const float l_s = dot(L_s, vec3(0.2126, 0.7152, 0.0722));
-                        L_s = max(mix(vec3(l_s), L_s, 1.28), vec3(0.0));
-                        gi_acc += L_s * (dw * atten * edge_w);
+                        // Preserve omnidirectional firelight bounce from true HDR flames (torches,
+                        // candles, bonfires) onto adjacent walls (< 2.2 m).
+                        const float omni_flame =
+                            smoothstep(2.5, 6.0, l_s) * (1.0 - smoothstep(0.8, 2.2, dist)) * 0.65;
+                        emit_face = max(emit_face, omni_flame);
+                        if (emit_face > 0.001) {
+                            L_s = max(mix(vec3(l_s), L_s, 1.28), vec3(0.0));
+                            gi_acc += L_s * (dw * atten * edge_w * emit_face);
+                        }
                     }
                 }
             }

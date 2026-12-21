@@ -54,9 +54,9 @@ bool CreateBuffer(const Instance& instance, vk::DeviceSize size, bool host, vk::
 ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
     // Pipeline selection limits the extra attachment and vertex stores to likely
-    // animated draws. A setting or environment override can still disable the path.
-    if (!BbSettings::Get().object_motion ||
-        BbSettings::Get().upscaler == BbSettings::UpscalerOff) {
+    // animated draws, and PipelineCache gates motion_possible on EffectiveUpscaler() != Off
+    // (including DLAA/TAA and live DLSS/FSR toggles, refs #55).
+    if (!BbSettings::Get().object_motion) {
         std::puts("Object motion: off (enable in menu or BB_OBJECT_MOTION=1)");
         return;
     }

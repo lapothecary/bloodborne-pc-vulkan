@@ -839,8 +839,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         return;
     }
     static const bool fast_load_res = [] {
-        const char* env = bb_env("BB_FAST_LOAD");
-        return !env || !*env || !(env[0] == '0' && env[1] == '\0');
+        return !bb_env_off("BB_FAST_LOAD");
     }();
     DWORD_PTR mask = 0;
     bool boost = false;

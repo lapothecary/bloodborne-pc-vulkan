@@ -528,6 +528,14 @@ static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *vo
         if (volume[c]<0 || volume[c]>VOLUME_0DB) { pthread_mutex_unlock(&p->lock); return ERR_INVALID_VOLUME; }
         p->volume[c]=volume[c];
     }
+    if (bb_env_on("BB_AUDIO_TRACE")) {
+        static int vol_trace = 64;
+        if (vol_trace > 0 && --vol_trace >= 0) {
+            printf("Audio trace: port %d volume flags=%#x [%d,%d,%d,%d,%d,%d,%d,%d]\n",
+                   (int)(p - ports), flags, p->volume[0], p->volume[1], p->volume[2], p->volume[3],
+                   p->volume[4], p->volume[5], p->volume[6], p->volume[7]);
+        }
+    }
     pthread_mutex_unlock(&p->lock);
     return 0;
 }

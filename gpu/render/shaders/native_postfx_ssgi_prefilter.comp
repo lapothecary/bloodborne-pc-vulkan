@@ -138,30 +138,31 @@ vec4 SampleHalfResRadDepth(uvec2 p, ivec2 hdr_sz, ivec2 d_sz, ivec2 n_sz, bool h
     return (d0 <= d1) ? vec4(c0, max(1.0 - d0, 6e-5)) : vec4(c1, max(1.0 - d1, 6e-5));
 }
 
-// Area-preserving 2x2 radiance reduction with radiance-weighted representative depth:
-// preserves total radiant flux of lanterns/candles/fires across mips while assigning bright
-// emitters their true foreground depth instead of averaging with background walls behind them.
+// Area-preserving 2x2 radiance reduction with bounded luminance-weighted representative depth:
+// preserves total radiant flux of lanterns/candles/fires across mips while preventing thin
+// bright foreground objects (IV poles, railings, weapons) from hijacking coarse mip depths of
+// background walls behind them (refs #56).
 vec4 Reduce2x2(vec4 a, vec4 b, vec4 c, vec4 d) {
     const vec3 rad = 0.25 * (a.rgb + b.rgb + c.rgb + d.rgb);
     float inv_d_sum = 0.0;
     float w_sum = 0.0;
     if (a.a > 5e-5) {
-        const float w = 0.25 + Luma(a.rgb);
+        const float w = 1.0 + 0.35 * min(Luma(a.rgb), 3.0);
         inv_d_sum += a.a * w;
         w_sum += w;
     }
     if (b.a > 5e-5) {
-        const float w = 0.25 + Luma(b.rgb);
+        const float w = 1.0 + 0.35 * min(Luma(b.rgb), 3.0);
         inv_d_sum += b.a * w;
         w_sum += w;
     }
     if (c.a > 5e-5) {
-        const float w = 0.25 + Luma(c.rgb);
+        const float w = 1.0 + 0.35 * min(Luma(c.rgb), 3.0);
         inv_d_sum += c.a * w;
         w_sum += w;
     }
     if (d.a > 5e-5) {
-        const float w = 0.25 + Luma(d.rgb);
+        const float w = 1.0 + 0.35 * min(Luma(d.rgb), 3.0);
         inv_d_sum += d.a * w;
         w_sum += w;
     }

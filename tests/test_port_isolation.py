@@ -49,7 +49,7 @@ class PortIsolationTests(unittest.TestCase):
             self.assertNotIn('BB_PATCHES_DIR', env)
             self.assertNotIn('BB_GAME_DIR', env)
 
-    def test_write_launch_env_emits_manifest_version_2(self):
+    def test_write_launch_env_emits_manifest_version_3(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out = root / 'out'
@@ -63,8 +63,9 @@ class PortIsolationTests(unittest.TestCase):
                 {'BB_CONFIG': str(root / 'bbport.ini')},
             )
             txt = (out / 'launch_env.txt').read_text(encoding='utf-8')
-            self.assertIn('MANIFEST_VERSION=2\n', txt)
+            self.assertIn('MANIFEST_VERSION=3\n', txt)
             self.assertIn(f'USER={root / "user"}\n', txt)
+            self.assertNotIn('ENV:BB_OBJECT_MOTION=', txt)
 
 
 if __name__ == '__main__':

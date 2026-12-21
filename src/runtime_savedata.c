@@ -183,8 +183,7 @@ static int write_atomic(const char *path, const void *data, size_t size) {
     char temp[760]; snprintf(temp,sizeof(temp),"%s.bbtmp",path);
     FILE *f=fopen(temp,"wb");
     if (!f) return -1;
-    const char *fl=bb_env("BB_FAST_LOAD");
-    const int fast=(!fl || !*fl || !(fl[0]=='0' && fl[1]==0));
+    const int fast=!bb_env_off("BB_FAST_LOAD");
     if (fast) {
         int ok=fwrite(data,1,size,f)==size && !fflush(f);
 #ifndef _WIN32

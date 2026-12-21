@@ -838,8 +838,7 @@ inline void ApplyProcessThreadTopology() {
         const int present_tid = g_present_tid.load(std::memory_order_relaxed);
 
         static const bool fast_load_res = [] {
-            const char* env = bb_env("BB_FAST_LOAD");
-            return !env || !*env || !(env[0] == '0' && env[1] == '\0');
+            return !bb_env_off("BB_FAST_LOAD");
         }();
 
         if (is_main_tid) {

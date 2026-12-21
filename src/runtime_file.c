@@ -346,8 +346,7 @@ static int fast_load_enabled(void) {
     static int cached=-1;
     int v=__atomic_load_n(&cached,__ATOMIC_RELAXED);
     if (v<0) {
-        const char *e=bb_env("BB_FAST_LOAD");
-        v=(!e || !*e || !(e[0]=='0' && e[1]==0)) ? 1 : 0;
+        v=bb_env_off("BB_FAST_LOAD") ? 0 : 1;
         __atomic_store_n(&cached,v,__ATOMIC_RELAXED);
     }
     return v;
