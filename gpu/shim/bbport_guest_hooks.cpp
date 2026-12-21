@@ -3285,6 +3285,122 @@ bool InstallDynamicShadowHooks() {
     return ok_pool && ok_pre;
 }
 
+// Bloodborne's SSAO2 render path (VMA 0xe67c00) gates ScreenSpaceAO2_BilateralUpScale (ps_c45c51cb,
+// full-res R8Unorm at [r13+0xc0]) on GPARAM flag [r13+0x1b8]. While Hunter's Dream sets 0x1b8=1,
+// heavy PS4 maps such as Central Yharnam / Iosefka's Clinic (m24_01) set 0x1b8=0 and feed the raw
+// unfiltered half-res 1280x720 AO buffer ([r13+0x68]) directly into deferred lighting (exposing
+// half-res 2x2 blockiness and raw 4x4 Bayer dither on close-up faces). Since [r13+0xc0] is always
+// allocated unconditionally at startup (0xe667e8), forcing [r13+0x1b8]=1 when AO == Enhanced gives
+// every zone in the game full-res plane-aware 4x4 bilateral XeGTAO denoise (~0.04 ms @ 1440p).
+std::atomic<u8*> g_xegtao_upscale_ptr{nullptr};
+std::atomic<bool> g_xegtao_upscale_forced{false};
+std::atomic<bool> g_xegtao_upscale_forced_189{false};
+std::atomic<u8> g_xegtao_upscale_orig_1b8{0u};
+std::atomic<u8> g_xegtao_upscale_orig_189{0u};
+std::atomic<u32> g_xegtao_draw_log_state{0xFFFFFFFFu};
+std::atomic<u32> g_xegtao_draw_log_count{0u};
+std::atomic<u32> g_xegtao_get_log_state{0xFFFFFFFFu};
+std::atomic<u32> g_xegtao_get_log_count{0u};
+
+void PS4_SYSV_ABI XeGtaoBilateralUpscaleHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->r13 < 0x10000ull) {
+        return;
+    }
+    auto* ssao = reinterpret_cast<u8*>(r->r13);
+    const u64 full_rt = *reinterpret_cast<const u64*>(ssao + 0xc0);
+    const u64 half_rt = *reinterpret_cast<const u64*>(ssao + 0x68);
+    const u8 in_1b8 = ssao[0x1b8];
+    const u8 in_189 = ssao[0x189];
+    const int ao_mode = BbSettings::EffectiveAoMode();
+    bool forced_now = false;
+    if (full_rt >= 0x10000ull && half_rt >= 0x10000ull) {
+        if (ao_mode >= 2) {
+            if (!g_xegtao_upscale_forced.load(std::memory_order_relaxed) ||
+                g_xegtao_upscale_ptr.load(std::memory_order_relaxed) != ssao || in_1b8 == 0u) {
+                g_xegtao_upscale_orig_1b8.store(in_1b8, std::memory_order_relaxed);
+                g_xegtao_upscale_ptr.store(ssao, std::memory_order_release);
+                g_xegtao_upscale_forced.store(true, std::memory_order_release);
+            }
+            ssao[0x1b8] = 1u;
+            forced_now = true;
+        } else if (g_xegtao_upscale_forced.load(std::memory_order_relaxed) &&
+                   g_xegtao_upscale_ptr.load(std::memory_order_relaxed) == ssao) {
+            ssao[0x1b8] = g_xegtao_upscale_orig_1b8.load(std::memory_order_relaxed);
+            if (g_xegtao_upscale_forced_189.exchange(false, std::memory_order_relaxed)) {
+                ssao[0x189] = g_xegtao_upscale_orig_189.load(std::memory_order_relaxed);
+            }
+            g_xegtao_upscale_forced.store(false, std::memory_order_release);
+        }
+    }
+    const u32 state_key = (u32(forced_now) << 2) | (u32(full_rt >= 0x10000ull) << 1) |
+                          u32(ao_mode >= 2);
+    if (g_xegtao_draw_log_state.exchange(state_key, std::memory_order_relaxed) != state_key &&
+        g_xegtao_draw_log_count.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+        std::printf("[XeGTAO-Hook] 0xe68639 DrawSSAO2: ssao=%p in(1b8=%u,189=%u) -> out_1b8=%u "
+                    "(ao_mode=%d full=0x%llx half=0x%llx)\n",
+                    static_cast<void*>(ssao), u32(in_1b8), u32(in_189), u32(ssao[0x1b8]), ao_mode,
+                    static_cast<unsigned long long>(full_rt),
+                    static_cast<unsigned long long>(half_rt));
+    }
+}
+
+void PS4_SYSV_ABI XeGtaoGetTextureHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rdi < 0x10000ull) {
+        return;
+    }
+    auto* ssao = reinterpret_cast<u8*>(r->rdi);
+    const u64 full_rt = *reinterpret_cast<const u64*>(ssao + 0xc0);
+    const u64 half_rt = *reinterpret_cast<const u64*>(ssao + 0x68);
+    const u8 in_1b8 = ssao[0x1b8];
+    const u8 in_189 = ssao[0x189];
+    const int ao_mode = BbSettings::EffectiveAoMode();
+    const bool rendered_here = (g_xegtao_upscale_ptr.load(std::memory_order_acquire) == ssao);
+    if (rendered_here && full_rt >= 0x10000ull) {
+        if (ao_mode >= 2) {
+            if (in_1b8 == 0u) {
+                g_xegtao_upscale_orig_1b8.store(0u, std::memory_order_relaxed);
+                g_xegtao_upscale_forced.store(true, std::memory_order_release);
+                ssao[0x1b8] = 1u;
+            }
+            if (in_189 == 0u) {
+                g_xegtao_upscale_orig_189.store(0u, std::memory_order_relaxed);
+                g_xegtao_upscale_forced_189.store(true, std::memory_order_release);
+                ssao[0x189] = 1u;
+            }
+        } else {
+            if (g_xegtao_upscale_forced.exchange(false, std::memory_order_relaxed)) {
+                ssao[0x1b8] = g_xegtao_upscale_orig_1b8.load(std::memory_order_relaxed);
+            }
+            if (g_xegtao_upscale_forced_189.exchange(false, std::memory_order_relaxed)) {
+                ssao[0x189] = g_xegtao_upscale_orig_189.load(std::memory_order_relaxed);
+            }
+        }
+    }
+    const bool ret_full = (ssao[0x1b8] != 0u && ssao[0x189] != 0u);
+    const u32 state_key =
+        (u32(ret_full) << 2) | (u32(rendered_here) << 1) | u32(ao_mode >= 2);
+    if (g_xegtao_get_log_state.exchange(state_key, std::memory_order_relaxed) != state_key &&
+        g_xegtao_get_log_count.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+        std::printf("[XeGTAO-Hook] 0xe669a0 GetAOTexture: ssao=%p in(1b8=%u,189=%u) -> "
+                    "out(1b8=%u,189=%u) returning %s (rt=0x%llx)\n",
+                    static_cast<void*>(ssao), u32(in_1b8), u32(in_189), u32(ssao[0x1b8]),
+                    u32(ssao[0x189]), ret_full ? "FULL-RES[0xc0]" : "HALF-RES[0x68]",
+                    static_cast<unsigned long long>(ret_full ? full_rt : half_rt));
+    }
+}
+
+bool InstallXeGtaoUpscaleHook() {
+    // 0xe68639: cmp byte ptr [r13 + 0x1b8], 0 (right after ScreenSpaceAO2_WithNormal/ReProj call)
+    constexpr std::array<u8, 8> draw_code{0x41, 0x80, 0xbd, 0xb8, 0x01, 0x00, 0x00, 0x00};
+    // 0xe669a0: cmp byte ptr [rdi + 0x1b8], 0 (GetAOTexture: selects [rdi+0xc0] vs [rdi+0x68])
+    constexpr std::array<u8, 7> get_code{0x80, 0xbf, 0xb8, 0x01, 0x00, 0x00, 0x00};
+    const bool ok_draw = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0xe68639ull), draw_code, 0, XeGtaoBilateralUpscaleHook);
+    const bool ok_get = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0xe669a0ull), get_code, 0, XeGtaoGetTextureHook);
+    return ok_draw && ok_get;
+}
+
 void PS4_SYSV_ABI CameraDistanceTargetHook(u8* raw_cam, float* xmm_area) {
     if (!raw_cam || !xmm_area) {
         return;
@@ -4503,6 +4619,9 @@ void Install(RangeCallback on_gpu_range_allocated) {
                                ? "on (512px pool + Depth-PCSS + smart Torch/World promotion)"
                                : "on (512px pool + camera-invariant hysteresis LOD)")
                         : "not installed");
+        std::printf("Guest hooks: XeGTAO full-res bilateral upscale %s\n",
+                    InstallXeGtaoUpscaleHook() ? "on (all zones, 0xe68639 + 0xe669a0)"
+                                               : "not installed");
         std::printf("Guest hooks: game effects switched live %s\n",
                     InstallHotEffects()
                         ? (gx_direct_vk::EnabledV5Sub(gx_direct_vk::kV5Sub_NativePostFx)

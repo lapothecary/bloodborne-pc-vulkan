@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Native Vulkan 1.3 Full-Resolution AO Depth Pyramid Prefilter (Single-Pass LDS SPD).
+// Converts full-resolution D32Sfloat scene depth into a 5-mip R32F linear view-space Z pyramid:
+//   - Mip 0 (W x H): exact full-resolution view-space linear Z (zero 16-bit banding on skin).
+//   - Mips 1..4 (W/2..W/16): Intel XeGTAO depth-aware weighted average around local min-Z,
+//     preventing foreground silhouettes (hoods, pillars) from bleeding across sky/background gaps
+//     or over-fattening thin geometry into halos.
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D full_depth_tex;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_mip0;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip1;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip2;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip3;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_mip4;
+
+layout(push_constant) uniform AoPrefilterPush {
+    uvec2 mip0_size;
+    uvec2 mip1_size;
+    uvec2 mip2_size;
+    uvec2 mip3_size;
+    uvec2 mip4_size;
+    uint gen_mips; // 1..5 (placed before vec4 so z_unproj aligns at offset 48 in both C++ & std430)
+    uint pad0;
+    vec4 z_unproj; // (p2.z, p2.w, p3.z, p3.w): linear_z = (p2.z * d + p2.w) / (p3.z * d + p3.w)
+} pc;
+
+const float kSkyZ = 65500.0;
+
+// Split LDS buffers eliminate any write-after-read hazard between reduction stages.
+shared float lds_a[16][17];
+shared float lds_b[8][9];
+
+float LinearizeDepth(float d) {
+    if (d <= 0.0 || d >= 0.99995) {
+        return kSkyZ;
+    }
+    const float denom = pc.z_unproj.z * d + pc.z_unproj.w;
+    if (abs(denom) < 1e-8) {
+        return kSkyZ;
+    }
+    const float z = (pc.z_unproj.x * d + pc.z_unproj.y) / denom;
+    return (z > 0.0 && z < kSkyZ) ? z : kSkyZ;
+}
+
+float DepthWeightedReduce(float z0, float z1, float z2, float z3) {
+    const float z_min = min(min(z0, z1), min(z2, z3));
+    if (z_min >= 60000.0) {
+        return kSkyZ;
+    }
+    const float inv_span = 1.0 / max(z_min * 0.14, 0.06);
+    const float w0 = (z0 < 60000.0) ? clamp(1.0 - (z0 - z_min) * inv_span, 0.02, 1.0) : 0.0;
+    const float w1 = (z1 < 60000.0) ? clamp(1.0 - (z1 - z_min) * inv_span, 0.02, 1.0) : 0.0;
+    const float w2 = (z2 < 60000.0) ? clamp(1.0 - (z2 - z_min) * inv_span, 0.02, 1.0) : 0.0;
+    const float w3 = (z3 < 60000.0) ? clamp(1.0 - (z3 - z_min) * inv_span, 0.02, 1.0) : 0.0;
+    const float w_sum = w0 + w1 + w2 + w3;
+    return (w_sum > 1e-5) ? ((w0 * z0 + w1 * z1 + w2 * z2 + w3 * z3) / w_sum) : z_min;
+}
+
+float FetchLinearZ(ivec2 coord, ivec2 src_max) {
+    const ivec2 c = clamp(coord, ivec2(0), src_max);
+    return LinearizeDepth(texelFetch(full_depth_tex, c, 0).r);
+}
+
+void main() {
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uvec2 wg = gl_WorkGroupID.xy;
+
+    const ivec2 src_sz = max(textureSize(full_depth_tex, 0), ivec2(1));
+    const ivec2 src_max = src_sz - ivec2(1);
+
+    // Mip 0: 32x32 full-res pixels per 16x16 workgroup (2x2 pixels per thread).
+    const uvec2 base0 = wg * 32u + uvec2(lx * 2u, ly * 2u);
+    const float z00 = FetchLinearZ(ivec2(base0 + uvec2(0u, 0u)), src_max);
+    const float z10 = FetchLinearZ(ivec2(base0 + uvec2(1u, 0u)), src_max);
+    const float z01 = FetchLinearZ(ivec2(base0 + uvec2(0u, 1u)), src_max);
+    const float z11 = FetchLinearZ(ivec2(base0 + uvec2(1u, 1u)), src_max);
+
+    if (base0.x < pc.mip0_size.x && base0.y < pc.mip0_size.y) {
+        imageStore(dst_mip0, ivec2(base0), vec4(z00, 0.0, 0.0, 0.0));
+    }
+    if (base0.x + 1u < pc.mip0_size.x && base0.y < pc.mip0_size.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 0u)), vec4(z10, 0.0, 0.0, 0.0));
+    }
+    if (base0.x < pc.mip0_size.x && base0.y + 1u < pc.mip0_size.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(0u, 1u)), vec4(z01, 0.0, 0.0, 0.0));
+    }
+    if (base0.x + 1u < pc.mip0_size.x && base0.y + 1u < pc.mip0_size.y) {
+        imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 1u)), vec4(z11, 0.0, 0.0, 0.0));
+    }
+
+    if (pc.gen_mips < 2u) {
+        return;
+    }
+
+    // Mip 1: 16x16 per workgroup (register reduction, no barrier needed yet).
+    const float v1 = DepthWeightedReduce(z00, z10, z01, z11);
+    const uvec2 p1 = wg * 16u + uvec2(lx, ly);
+    if (p1.x < pc.mip1_size.x && p1.y < pc.mip1_size.y) {
+        imageStore(dst_mip1, ivec2(p1), vec4(v1, 0.0, 0.0, 0.0));
+    }
+    lds_a[ly][lx] = v1;
+    barrier();
+
+    if (pc.gen_mips < 3u) {
+        return;
+    }
+
+    // Mip 2: 8x8 per workgroup (read lds_a -> write lds_b).
+    if (lx < 8u && ly < 8u) {
+        const float v2 = DepthWeightedReduce(lds_a[ly * 2u][lx * 2u],
+                                             lds_a[ly * 2u][lx * 2u + 1u],
+                                             lds_a[ly * 2u + 1u][lx * 2u],
+                                             lds_a[ly * 2u + 1u][lx * 2u + 1u]);
+        const uvec2 p2 = wg * 8u + uvec2(lx, ly);
+        if (p2.x < pc.mip2_size.x && p2.y < pc.mip2_size.y) {
+            imageStore(dst_mip2, ivec2(p2), vec4(v2, 0.0, 0.0, 0.0));
+        }
+        lds_b[ly][lx] = v2;
+    }
+    barrier();
+
+    if (pc.gen_mips < 4u) {
+        return;
+    }
+
+    // Mip 3: 4x4 per workgroup (read lds_b -> write lds_a).
+    if (lx < 4u && ly < 4u) {
+        const float v3 = DepthWeightedReduce(lds_b[ly * 2u][lx * 2u],
+                                             lds_b[ly * 2u][lx * 2u + 1u],
+                                             lds_b[ly * 2u + 1u][lx * 2u],
+                                             lds_b[ly * 2u + 1u][lx * 2u + 1u]);
+        const uvec2 p3 = wg * 4u + uvec2(lx, ly);
+        if (p3.x < pc.mip3_size.x && p3.y < pc.mip3_size.y) {
+            imageStore(dst_mip3, ivec2(p3), vec4(v3, 0.0, 0.0, 0.0));
+        }
+        lds_a[ly][lx] = v3;
+    }
+    barrier();
+
+    if (pc.gen_mips < 5u) {
+        return;
+    }
+
+    // Mip 4: 2x2 per workgroup (read lds_a).
+    if (lx < 2u && ly < 2u) {
+        const float v4 = DepthWeightedReduce(lds_a[ly * 2u][lx * 2u],
+                                             lds_a[ly * 2u][lx * 2u + 1u],
+                                             lds_a[ly * 2u + 1u][lx * 2u],
+                                             lds_a[ly * 2u + 1u][lx * 2u + 1u]);
+        const uvec2 p4 = wg * 2u + uvec2(lx, ly);
+        if (p4.x < pc.mip4_size.x && p4.y < pc.mip4_size.y) {
+            imageStore(dst_mip4, ivec2(p4), vec4(v4, 0.0, 0.0, 0.0));
+        }
+    }
+}

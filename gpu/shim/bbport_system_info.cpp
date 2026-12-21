@@ -416,8 +416,7 @@ std::string BuildActiveSettingsLine() {
     const int haze_on = s.fire_heat_haze.load(std::memory_order_relaxed) ? 1 : 0;
     const int ca_pct = BbSettings::EffectiveCaPercent();
     const char* ca_mode_str = (s.native_ca_mode.load(std::memory_order_relaxed) != 0) ? "Opt" : "Def";
-    const int ao_mode = BbSettings::EffectiveAoMode();
-    const char* ao_str = (ao_mode >= 2) ? "Enhanced" : (ao_mode == 1 ? "Default" : "Off");
+    const char* ao_str = BbSettings::EffectiveAoLogName();
     const int dyn_sh_mode = BbSettings::EffectiveDynamicShadowsMode();
     const char* dyn_sh_str = (dyn_sh_mode >= 2) ? "Enhanced" : (dyn_sh_mode == 1 ? "Default" : "Off");
     const int ssr_mode = BbSettings::EffectiveSsrMode();

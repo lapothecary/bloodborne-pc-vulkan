@@ -4073,8 +4073,8 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Per-object velocity blur for characters, weapons, and cloth (Off / Low / Default / High — Off saves CPU)",
      "Пообъектное размытие персонажей, оружия и плащей (Выкл / Низкий / Стандарт / Высокий — Выкл экономит CPU)", true},
     {"Ambient Occlusion", "Затенение AO",
-     "Off / Default (classic SSAO) / Enhanced (Vulkan 1.3 3-slice XeGTAO + Specular AO)",
-     "Выкл / Стандарт (обычный SSAO) / Улучшенный (Vulkan 1.3 XeGTAO + Specular AO)", true},
+     "Off / Default (lightweight SSAO) / XeGTAO (fast full-res) / VBAO (recommended physical thickness AO)",
+     "Выкл / Стандарт (лёгкий SSAO) / XeGTAO (быстрый полноразмерный) / VBAO (рекомендуется, с учётом толщины)", true},
     {"Dynamic Shadows", "Динамические тени",
      "Off / Default / Enhanced (high-resolution camera-invariant local shadows from torches, lanterns, and bonfires)",
      "Выкл / Стандарт / Улучшенные (высокое разрешение и стабильные тени от факелов, фонарей и костров)", true},
@@ -4084,9 +4084,9 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
     {"Bloom", "Свечение (Bloom)",
      "Bloom glow intensity (0% = Off, default 100%, range 0..250%, step 10%)",
      "Интенсивность свечения Bloom (0% — выкл, по умолч. 100%, диапазон 0..250%, шаг 10%)", true},
-    {"Ground-Truth AO (XeGTAO)", "Улучшенный GTAO (XeGTAO)",
-     "Vulkan 1.3 Remaster: 3-slice horizon-based XeGTAO + Lagarde Specular AO (deep crevices, zero halos)",
-     "Ремастер Vulkan 1.3: горизонтный XeGTAO (3 среза) + Specular AO (глубокие тени в щелях и без ореолов)", true},
+    {"Ground-Truth AO (VBAO)", "Улучшенный AO (VBAO)",
+     "Full-resolution Vulkan 1.3 Ambient Occlusion (VBAO / XeGTAO) with natural shading and zero halos",
+     "Полноразмерный Vulkan 1.3 Ambient Occlusion (VBAO / XeGTAO) с естественными тенями без ореолов", true},
     {"Contact Micro-Shadows", "Контактные микро-тени",
      "Vulkan 1.3 Remaster: 12-tap Golden-Angle Vogel soft PCF + 8-step screen-space contact shadows",
      "Ремастер Vulkan 1.3: мягкие тени (12-Tap Vogel PCF) и трассировка контактных микро-теней", true},
@@ -4115,7 +4115,7 @@ constexpr int EffectsItemToEffectIdx(int item_idx) {
     // 0 = Chromatic Aberration (0..200% optical spectral lens slider, step 10%, default Off)
     case 1: return 1; // effect_dof
     // 2 = Camera Motion Blur, 3 = Object Motion Blur (4-level Off/Low/Default/High)
-    // 4 = Ambient Occlusion (3-level Off/Default/Enhanced via classic SSAO / Vulkan 1.3 XeGTAO)
+    // 4 = Ambient Occlusion (4-level Off / Default / XeGTAO / VBAO)
     // 5 = Dynamic Shadows (Off/On in native menu; WIP Enhanced mode available via Insert overlay)
     // 6 = SSR Reflections (3-level Off/Standard/Ultra via Native Vulkan 1.3 Compute Hi-Z SSR)
     // 7 = Bloom Intensity (0..250% slider, step 10%, default 100% via NativePostFX + Yebis2 toggle)
@@ -4212,7 +4212,8 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
             SyncMotionBlurLegacyFlag();
             break;
         case 4:
-            BbSettings::SetAoMode(active ? 2 : 0); // Enhanced (XeGTAO) when Reset to Defaults runs
+            s.ao_algo.store(1, std::memory_order_relaxed);
+            BbSettings::SetAoMode(active ? 2 : 0); // VBAO when Reset to Defaults runs
             SyncSsaoLegacyFlag();
             break;
         case 5:
@@ -4278,11 +4279,16 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
     if (item_idx == 4) {
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "Default", "Стандарт");
-        SetDynamic(base_id + 2, "Enhanced", "Улучшенный");
+        SetDynamic(base_id + 2, "XeGTAO", "XeGTAO");
+        SetDynamic(base_id + 3, "VBAO", "VBAO");
         out_choices.push_back(base_id + 0);
         out_choices.push_back(base_id + 1);
         out_choices.push_back(base_id + 2);
-        out_selected_idx = BbSettings::EffectiveAoMode();
+        out_choices.push_back(base_id + 3);
+        const int ao_m = BbSettings::EffectiveAoMode();
+        out_selected_idx = (ao_m <= 0) ? 0
+                         : (ao_m == 1) ? 1
+                         : (BbSettings::EffectiveAoAlgorithm() == 2) ? 2 : 3;
         return;
     }
     if (item_idx == 5) {
@@ -4335,9 +4341,12 @@ void RefreshEffectsSlotTexts(int slot) {
         return;
     }
     if (item_idx == 4) {
-        const int idx = std::clamp(BbSettings::EffectiveAoMode(), 0, 2);
-        static constexpr const char* kEn[3] = {"Off", "Default", "Enhanced"};
-        static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Улучшенный"};
+        const int ao_m = BbSettings::EffectiveAoMode();
+        const int idx = (ao_m <= 0) ? 0
+                      : (ao_m == 1) ? 1
+                      : (BbSettings::EffectiveAoAlgorithm() == 2) ? 2 : 3;
+        static constexpr const char* kEn[4] = {"Off", "Default", "XeGTAO", "VBAO"};
+        static constexpr const char* kRu[4] = {"Выкл", "Стандарт", "XeGTAO", "VBAO"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4506,9 +4515,18 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         return;
     }
     if (item_idx == 4) {
-        const int clamped = std::clamp(choice_idx, 0, 2);
-        if (clamped != BbSettings::EffectiveAoMode()) {
-            BbSettings::SetAoMode(clamped);
+        const int clamped = std::clamp(choice_idx, 0, 3);
+        const int prev_m = BbSettings::EffectiveAoMode();
+        const int prev_idx = (prev_m <= 0) ? 0
+                           : (prev_m == 1) ? 1
+                           : (BbSettings::EffectiveAoAlgorithm() == 2) ? 2 : 3;
+        if (clamped != prev_idx) {
+            if (clamped <= 1) {
+                BbSettings::SetAoMode(clamped);
+            } else {
+                BbSettings::Get().ao_algo.store((clamped == 2) ? 2 : 1, std::memory_order_relaxed);
+                BbSettings::SetAoMode(2);
+            }
             SyncSsaoLegacyFlag();
             BbGuestHooks::ApplyGameEffects();
             BbSettings::Save();
@@ -4638,8 +4656,11 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         return;
     }
     if (item_idx == 4) {
-        const int cur = BbSettings::EffectiveAoMode();
-        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
+        const int ao_m = BbSettings::EffectiveAoMode();
+        const int cur = (ao_m <= 0) ? 0
+                      : (ao_m == 1) ? 1
+                      : (BbSettings::EffectiveAoAlgorithm() == 2) ? 2 : 3;
+        const int next = (cur + (delta > 0 ? 1 : 3)) % 4;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;

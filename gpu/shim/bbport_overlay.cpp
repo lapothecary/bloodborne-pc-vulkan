@@ -3394,18 +3394,34 @@ void DrawSettingsTabBody(bool& keep_open) {
             continue;
         }
         if (e == 3) {
-            const char* ao_labels[3] = {
+            const char* ao_labels[4] = {
                 BbSettings::MenuText("Off", "Выкл"),
                 BbSettings::MenuText("Default", "Стандарт"),
-                BbSettings::MenuText("Enhanced (XeGTAO)", "Улучшенный (XeGTAO)"),
+                BbSettings::MenuText("XeGTAO", "XeGTAO"),
+                BbSettings::MenuText("VBAO", "VBAO"),
             };
-            const int cur = BbSettings::EffectiveAoMode();
+            const int ao_mode = BbSettings::EffectiveAoMode();
+            const int ao_algo = BbSettings::EffectiveAoAlgorithm();
+            int cur_ui = 0;
+            if (ao_mode == 1) {
+                cur_ui = 1;
+            } else if (ao_mode >= 2) {
+                cur_ui = (ao_algo == 2) ? 2 : 3;
+            }
             if (ImGui::BeginCombo(
                     BbSettings::MenuText("Ambient occlusion", "Затенение (AO)"),
-                    ao_labels[cur])) {
-                for (int k = 0; k < 3; ++k) {
-                    if (ImGui::Selectable(ao_labels[k], cur == k)) {
-                        BbSettings::SetAoMode(k);
+                    ao_labels[cur_ui])) {
+                for (int k = 0; k < 4; ++k) {
+                    if (ImGui::Selectable(ao_labels[k], cur_ui == k)) {
+                        if (k == 0) {
+                            BbSettings::SetAoMode(0);
+                        } else if (k == 1) {
+                            BbSettings::SetAoMode(1);
+                        } else {
+                            BbSettings::Get().ao_algo.store((k == 2) ? 2 : 1,
+                                                            std::memory_order_relaxed);
+                            BbSettings::SetAoMode(2);
+                        }
                         BbGuestHooks::ApplyGameEffects();
                         BbSettings::Save();
                         BbSysInfo::LogSettingsIfChanged();
@@ -3414,10 +3430,12 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::EndCombo();
             }
             Hint(BbSettings::MenuText(
-                "Off: disables AO (0.00 ms). Default: classic PS4 SSAO. Enhanced: Vulkan 1.3 "
-                "3-slice horizon-based XeGTAO + Lagarde Specular AO (deep crevices, zero halos).",
-                "Выкл: отключает AO (0.00 ms). Стандарт: классический PS4 SSAO. Улучшенный: "
-                "Vulkan 1.3 3-срезовый горизонтный XeGTAO + Specular AO (глубокие щели без ореолов)."));
+                "Off: disables AO. Default: original lightweight SSAO. XeGTAO: fast full-resolution "
+                "horizon AO with slightly deeper contrast. VBAO (recommended): physically based "
+                "visibility bitmask AO with finite thickness for natural cloth, hood, and room shading.",
+                "Выкл: отключает AO. Стандарт: оригинальный лёгкий SSAO. XeGTAO: быстрый полноразмерный "
+                "горизонтный AO с чуть более глубоким контрастом. VBAO (рекомендуется): физически "
+                "корректный AO с учётом толщины для естественных теней на ткани, под капюшоном и в комнатах."));
             continue;
         }
         if (e == 5) {

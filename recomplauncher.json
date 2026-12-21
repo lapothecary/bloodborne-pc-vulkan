@@ -253,13 +253,15 @@
     },
     {
       "id": "ssao_quality",
-      "label": "Ambient Occlusion (GTAO)",
+      "label": "Ambient Occlusion",
       "group": "Graphics",
       "choices": [
-        { "label": "Enhanced GTAO", "set": { "ssao_quality": "1" } },
-        { "label": "Standard", "set": { "ssao_quality": "0" } }
+        { "label": "VBAO", "set": { "effect_ssao": "1", "ssao_quality": "1", "ao_algo": "vbao" } },
+        { "label": "XeGTAO", "set": { "effect_ssao": "1", "ssao_quality": "1", "ao_algo": "xegtao" } },
+        { "label": "Default", "set": { "effect_ssao": "1", "ssao_quality": "0" } },
+        { "label": "Off", "set": { "effect_ssao": "0", "ssao_quality": "0" } }
       ],
-      "defaults": { "ssao_quality": "1" }
+      "defaults": { "effect_ssao": "1", "ssao_quality": "1", "ao_algo": "vbao" }
     },
     {
       "id": "ssgi_enabled",

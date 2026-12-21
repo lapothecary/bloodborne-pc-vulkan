@@ -717,6 +717,13 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.ui_interp = (value != "0" && value != "false" && value != "off");
     } else if (key == "ssao_quality") {
         v.ssao_quality = (value != "0" && value != "false" && value != "off");
+    } else if (key == "ao_algo") {
+        if (value == "xegtao" || value == "xegtao_full" || value == "2") {
+            v.ao_algo = 2;
+        } else {
+            // Default & legacy test values (vbao/half/hbao/temporal) map cleanly to VBAO.
+            v.ao_algo = 1;
+        }
     } else if (key == "dynamic_shadows_enhanced") {
         v.dynamic_shadows_enhanced = (value != "0" && value != "false" && value != "off");
     } else if (key == "contact_shadows") {
@@ -1402,7 +1409,8 @@ void Load() {
         {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
         {"BB_FRAME_GEN", "frame_generation"},       {"BB_UI_UPSCALE", "ui_upscale"},
         {"BB_UI_INTERP", "ui_interp"},
-        {"BB_SSAO_QUALITY", "ssao_quality"},        {"BB_CONTACT_SHADOWS", "contact_shadows"},
+        {"BB_SSAO_QUALITY", "ssao_quality"},        {"BB_AO_ALGO", "ao_algo"},
+        {"BB_CONTACT_SHADOWS", "contact_shadows"},
         {"BB_DYNAMIC_SHADOWS_ENHANCED", "dynamic_shadows_enhanced"},
         {"BB_SSR_QUALITY", "ssr_quality"},          {"BB_TRUE_BLACK_HDR", "true_black_hdr"},
         {"BB_HDR_OUTPUT", "hdr_output"},            {"BB_HDR_NATIVE", "hdr_native"},
@@ -1882,6 +1890,7 @@ void Save() {
     put("ui_upscale", flag(v.ui_upscale.load()));
     put("ui_interp", flag(v.ui_interp.load()));
     put("ssao_quality", flag(v.ssao_quality.load()));
+    put("ao_algo", (v.ao_algo.load() == 2) ? "xegtao" : "vbao");
     put("dynamic_shadows_enhanced", flag(v.dynamic_shadows_enhanced.load()));
     put("contact_shadows", flag(v.contact_shadows.load()));
     put("ssr_quality", flag(v.ssr_quality.load()));

@@ -440,8 +440,12 @@ struct Values {
     /// High-FPS smooth Scaleform GFx UI animation interpolation & FPS-invariant HUD HP/Stamina bars
     /// (default On; toggled via Insert overlay or BB_UI_INTERP=0).
     std::atomic<bool> ui_interp{true};
-    /// Enhanced Multi-Scale GTAO / Low-Noise SSAO in ps_cbbca5dc.frag.
+    /// Enhanced Ambient Occlusion toggle (paired with `ao_algo` for full-res compute AO selection).
     std::atomic<bool> ssao_quality{true};
+    /// Active Native Vulkan 1.3 Compute AO algorithm when AO is Enhanced (ao_mode >= 2):
+    ///   1 = VBAO (32-bit Visibility Bitmask AO, default)
+    ///   2 = XeGTAO (Full-Res Intel XeGTAO)
+    std::atomic<int> ao_algo{1};
     /// Enhanced Dynamic Light Shadows: camera-invariant 512px cubemap pool, hysteresis LOD, and
     /// flame-jitter damping (future Milestones 2-4: Depth-PCSS cubemaps, smart promotion, caching).
     // Enhanced Dynamic Shadows (WIP Phase 2, selectable via Insert overlay only until optimization completes).
@@ -599,7 +603,7 @@ int EffectiveUpscaler();
 /// Returns false under legacy PM4 bisection (`BB_DIRECT_VULKAN=0` or skipped 04_SceneRenderer).
 bool NativePostFxActive() noexcept;
 void SetNativePostFxPipelineAvailable(bool available) noexcept;
-/// Ambient Occlusion mode: 0 = Off, 1 = Default (classic PS4 SSAO), 2 = Enhanced (Vulkan 1.3 XeGTAO + Specular AO).
+/// Ambient Occlusion mode: 0 = Off, 1 = Default (classic PS4 SSAO), 2 = Enhanced.
 inline int EffectiveAoMode() noexcept {
     const auto& s = Get();
     if (!s.effects[3].load(std::memory_order_relaxed)) {
@@ -614,6 +618,20 @@ inline void SetAoMode(int mode) noexcept {
     if (clamped > 0) {
         s.ssao_quality.store(clamped >= 2, std::memory_order_relaxed);
     }
+}
+/// Active Native Vulkan 1.3 Compute AO algorithm (0=Off/Default, 1=VBAO, 2=XeGTAO).
+inline int EffectiveAoAlgorithm() noexcept {
+    if (EffectiveAoMode() < 2) {
+        return 0;
+    }
+    const int a = Get().ao_algo.load(std::memory_order_relaxed);
+    return (a == 2) ? 2 : 1;
+}
+inline const char* EffectiveAoLogName() noexcept {
+    const int m = EffectiveAoMode();
+    if (m <= 0) return "Off";
+    if (m == 1) return "Default";
+    return (EffectiveAoAlgorithm() == 2) ? "XeGTAO" : "VBAO";
 }
 /// Dynamic Light Shadows mode: 0 = Off, 1 = Default (classic local shadows), 2 = Enhanced (high-res camera-invariant).
 inline int EffectiveDynamicShadowsMode() noexcept {

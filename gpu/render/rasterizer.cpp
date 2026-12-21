@@ -15,6 +15,7 @@
 #include "render/vk_vsm_shadow_memo.h"
 #include "render/vk_async_compute.h"
 #include "render/vk_bilateral_blur.h"
+#include "render/vk_native_ao.h"
 #include "render/vk_light_shaft.h"
 #include "render/vk_ssr_spd.h"
 #include "render/vk_vsm_blur_batcher.h"
@@ -1254,6 +1255,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                         texture_cache, async_compute.get());
     bilateral_blur = std::make_unique<BilateralBlurCompute>(instance, scheduler, runtime,
                                                             texture_cache);
+    native_ao = std::make_unique<NativeAo>(instance, scheduler, runtime, texture_cache);
     light_shaft = std::make_unique<LightShaftCompute>(instance, scheduler, runtime, texture_cache);
     ssr_spd = std::make_unique<SsrSpdCompute>(instance, scheduler, runtime, texture_cache);
     if (!EmulatorSettings.IsNullGPU()) {
@@ -1322,6 +1324,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 Rasterizer::~Rasterizer() {
     texture_cache.SetImageDeletedCallback({});
     light_shaft.reset();
+    native_ao.reset();
     bilateral_blur.reset();
     vsm_blur_batcher.reset();
     mt_direct_recorder.reset();
@@ -3258,6 +3261,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (native_ssr) {
             native_ssr->ReleaseDisabledTargets();
         }
+        if (native_ao && BbSettings::EffectiveAoAlgorithm() <= 0) {
+            native_ao_upscale_armed = false;
+            native_ao->ReleaseDisabledTargets();
+        }
     }
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
@@ -4047,6 +4054,251 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         logged_cb_miss = true;
                         std::printf("BilateralBlurCompute: cb miss (ring=%d cb_sz=%u cb_p=%p)\n",
                                     ring ? 1 : 0, cb_sz, static_cast<const void*>(cb_p));
+                    }
+                }
+            }
+        }
+    }
+
+    // Native Vulkan 1.3 Full-Resolution Compute AO Suite (VBAO / Full-Res XeGTAO / HBAO+ / Temporal VBAO).
+    // Step A (ps_cbbca5dc / ps_83da8467): capture exact Bloodborne invProj, world->view normal
+    // matrix, GPARAM ao_scale/ao_bias/radius, and current-frame G-Buffer normal target; skip the
+    // redundant half-res fragment draw once main-scene full-res upscale is armed.
+    // Step B (ps_c45c51cb): replace the half-res bilateral upscale with 100% Full-Res Compute AO
+    // writing directly into Bloodborne's full-res R8Unorm [r13+0xc0] target.
+    if (native_ao && !FrameCapture::Active()) {
+        const auto* ao_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const u64 ao_ps_hash = ao_ps ? ao_ps->pgm_hash : 0ull;
+        const bool is_ao_gen =
+            (ao_ps_hash == 0x00000000cbbca5dcULL || ao_ps_hash == 0x0000000083da8467ULL);
+        const bool is_ao_upscale = (ao_ps_hash == 0x00000000c45c51cbULL);
+        if (is_ao_gen || is_ao_upscale) [[unlikely]] {
+            const int ao_algo_idx = BbSettings::EffectiveAoAlgorithm();
+            if (ao_algo_idx <= 0) {
+                native_ao_upscale_armed = false;
+                native_ao->ReleaseDisabledTargets();
+            } else if (is_ao_gen) {
+                const bool gen_state_ok =
+                    cb_descs[0].first && !ao_ps->buffers.empty() && ao_ps->images.size() >= 2u;
+                // Only intercept main-scene SSAO2 (half of base scene size); leave Portrait Studio untouched.
+                const auto base_sz =
+                    scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
+                bool is_main_half = false;
+                u32 cb0_w = 0u;
+                u32 cb0_h = 0u;
+                if (gen_state_ok) {
+                    const auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
+                    cb0_w = cb0_img.info.size.width;
+                    cb0_h = cb0_img.info.size.height;
+                    is_main_half = (base_sz.width == 0u || base_sz.height == 0u) ||
+                                   (cb0_w >= base_sz.width / 2u - 4u &&
+                                    cb0_h >= base_sz.height / 2u - 4u);
+                }
+                if (gen_state_ok && is_main_half) {
+                    const PreparedStage* ps_prep =
+                        draw_prepared ? FindPreparedStage(*ao_ps) : nullptr;
+                    const RingBinding* ring =
+                        (num_ring_stages != 0) ? FindRingBinding(*ao_ps, 0u) : nullptr;
+                    VAddr cue_base = 0;
+                    VAddr cue_end = 0;
+                    VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
+                    const u8* cb_p = nullptr;
+                    u32 cb_sz = 0u;
+                    if (ring) {
+                        cb_sz = ring->size;
+                        if (ring->address != 0 && cb_sz >= 176u) {
+                            if ((ring->address >= cue_base && ring->address + cb_sz <= cue_end) ||
+                                VideoCore::DirectBuffers::IsTransientAuxCpuRing(ring->address,
+                                                                                cb_sz) ||
+                                VideoCore::DirectBuffers::IsCpuReadableImmutableRange(ring->address,
+                                                                                      cb_sz)) {
+                                cb_p = reinterpret_cast<const u8*>(ring->address);
+                            } else if (const u8* m = direct_buffers.TryGetCpuMirrorPtr(
+                                           ring->address, cb_sz)) {
+                                cb_p = m;
+                            } else if (!VideoCore::DirectBuffers::OverlapsNativeOwnedRange(
+                                           ring->address, cb_sz) &&
+                                       !buffer_cache.IsConstRamRange(ring->address, cb_sz) &&
+                                       memory->ClampRangeSize(ring->address, cb_sz) == cb_sz) {
+                                cb_p = reinterpret_cast<const u8*>(ring->address);
+                            }
+                        }
+                        if (!cb_p && cb_sz >= 176u) {
+                            cb_p = (ring->ring == 0)
+                                       ? constant_ring->Data(ring->offset)
+                                       : worker_rings[ring->ring - 1]->Data(ring->offset);
+                        }
+                    } else {
+                        const Gcn::Buffer sharp =
+                            ps_prep ? ps_prep->buffer_sharps[0]
+                                    : ao_ps->buffers[0].GetSharpDirect(
+                                          ao_ps->FlatUserData().data(), ao_ps->pgm_base);
+                        if (sharp.Valid()) {
+                            cb_sz = sharp.GetSize();
+                            const VAddr va = sharp.base_address;
+                            if (va != 0 && cb_sz >= 176u) {
+                                if ((va >= cue_base && va + cb_sz <= cue_end) ||
+                                    VideoCore::DirectBuffers::IsTransientAuxCpuRing(va, cb_sz) ||
+                                    VideoCore::DirectBuffers::IsCpuReadableImmutableRange(va,
+                                                                                          cb_sz)) {
+                                    cb_p = reinterpret_cast<const u8*>(va);
+                                } else if (const u8* m =
+                                               direct_buffers.TryGetCpuMirrorPtr(va, cb_sz)) {
+                                    cb_p = m;
+                                } else if (!VideoCore::DirectBuffers::OverlapsNativeOwnedRange(
+                                               va, cb_sz) &&
+                                           memory->ClampRangeSize(va, cb_sz) == cb_sz) {
+                                    cb_p = reinterpret_cast<const u8*>(va);
+                                }
+                            }
+                        }
+                    }
+
+                    // Locate fs_img1 (G-Buffer world-space normal) from set_writes + bound_images.
+                    vk::ImageView nrm_view{};
+                    u32 img_idx = 0u;
+                    for (u32 wi = 0u; wi < set_write_index; ++wi) {
+                        const auto& w = set_writes[wi];
+                        if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo) {
+                            if (img_idx == 1u) {
+                                nrm_view = w.pImageInfo->imageView;
+                                break;
+                            }
+                            ++img_idx;
+                        }
+                    }
+                    VideoCore::ImageId nrm_id{};
+                    u64 nrm_uid = 0u;
+                    if (nrm_view) {
+                        for (const auto bid : bound_images) {
+                            if (!bid || bid == cb_descs[0].first) {
+                                continue;
+                            }
+                            const auto* img = texture_cache.TryGetImage(bid, 0u);
+                            if (!img || !img->backing || img->info.props.is_depth) {
+                                continue;
+                            }
+                            bool owns = false;
+                            for (const auto vid : img->backing->image_view_ids) {
+                                if (*texture_cache.GetImageView(vid).image_view == nrm_view) {
+                                    owns = true;
+                                    break;
+                                }
+                            }
+                            if (owns) {
+                                nrm_id = bid;
+                                nrm_uid = img->image_uid;
+                                break;
+                            }
+                        }
+                    }
+
+                    const bool cap_ok =
+                        cb_p && native_ao->CaptureSceneParams(cb_p, cb_sz, nrm_id, nrm_uid, nrm_view);
+                    if (cap_ok) {
+                        if (native_ao_upscale_armed) {
+                            ResetBindings(true);
+                            draw_inputs.pipeline = nullptr;
+                            return;
+                        }
+                    } else {
+                        static bool logged_gen_fail = false;
+                        if (!logged_gen_fail) {
+                            logged_gen_fail = true;
+                            std::printf("[NativeAo] gen skip: ps=0x%llx cb_p=%p cb_sz=%u ring=%d "
+                                        "nrm_id=%u nrm_view=%p sw=%u bi=%zu cb0=%ux%u base=%ux%u\n",
+                                        static_cast<unsigned long long>(ao_ps_hash),
+                                        static_cast<const void*>(cb_p), cb_sz, ring ? 1 : 0,
+                                        nrm_id.index, static_cast<const void*>(nrm_view),
+                                        set_write_index, bound_images.size(), cb0_w, cb0_h,
+                                        base_sz.width, base_sz.height);
+                        }
+                    }
+                } else {
+                    static bool logged_gen_state = false;
+                    if (!logged_gen_state) {
+                        logged_gen_state = true;
+                        std::printf("[NativeAo] gen state skip: ps=0x%llx cb0=%u bufs=%zu imgs=%zu "
+                                    "cb0=%ux%u base=%ux%u main_half=%d\n",
+                                    static_cast<unsigned long long>(ao_ps_hash),
+                                    cb_descs[0].first.index, ao_ps->buffers.size(),
+                                    ao_ps->images.size(), cb0_w, cb0_h, base_sz.width,
+                                    base_sz.height, int(is_main_half));
+                    }
+                }
+            } else if (is_ao_upscale) {
+                const bool up_state_ok = cb_descs[0].first && ao_ps->images.size() >= 2u &&
+                                         !Regs().blend_control[0].enable;
+                if (up_state_ok) {
+                    // Locate fs_img1 (full-res scene depth, either D32Sfloat or R32F copy)
+                    // from set_writes + bound_images.
+                    vk::ImageView depth_view{};
+                    u32 img_idx = 0u;
+                    for (u32 wi = 0u; wi < set_write_index; ++wi) {
+                        const auto& w = set_writes[wi];
+                        if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo) {
+                            if (img_idx == 1u) {
+                                depth_view = w.pImageInfo->imageView;
+                                break;
+                            }
+                            ++img_idx;
+                        }
+                    }
+                    VideoCore::ImageId depth_id{};
+                    if (depth_view) {
+                        for (const auto bid : bound_images) {
+                            if (!bid || bid == cb_descs[0].first) {
+                                continue;
+                            }
+                            const auto* img = texture_cache.TryGetImage(bid, 0u);
+                            if (!img || !img->backing) {
+                                continue;
+                            }
+                            bool owns = false;
+                            for (const auto vid : img->backing->image_view_ids) {
+                                if (*texture_cache.GetImageView(vid).image_view == depth_view) {
+                                    owns = true;
+                                    break;
+                                }
+                            }
+                            if (owns) {
+                                depth_id = bid;
+                                break;
+                            }
+                        }
+                    }
+                    if (!depth_id && last_scene_depth_id) {
+                        depth_id = last_scene_depth_id;
+                    }
+                    const auto& cb0_range = cb_descs[0].second.view_info.range;
+                    const auto algo = static_cast<NativeAo::Algorithm>(ao_algo_idx);
+                    if (depth_id && depth_view &&
+                        native_ao->TryDispatch(algo, depth_id, depth_view, cb_descs[0].first,
+                                               cb0_range.base.level, cb0_range.base.layer,
+                                               csm_gbuf_normal_id, csm_gbuf_normal_uid,
+                                               csm_gbuf_normal_view)) {
+                        native_ao_upscale_armed = true;
+                        ResetBindings(true);
+                        draw_inputs.pipeline = nullptr;
+                        return;
+                    }
+                    static bool logged_up_fail = false;
+                    if (!logged_up_fail) {
+                        logged_up_fail = true;
+                        std::printf("[NativeAo] upscale skip: depth_id=%u depth_view=%p sw=%u "
+                                    "bi=%zu captured=%d fallback_nrm=%u\n",
+                                    depth_id.index, static_cast<const void*>(depth_view),
+                                    set_write_index, bound_images.size(),
+                                    int(native_ao->HasCapturedSceneParams()),
+                                    csm_gbuf_normal_id.index);
+                    }
+                } else {
+                    static bool logged_up_state = false;
+                    if (!logged_up_state) {
+                        logged_up_state = true;
+                        std::printf("[NativeAo] upscale state skip: cb0=%u imgs=%zu blend=%u\n",
+                                    cb_descs[0].first.index, ao_ps->images.size(),
+                                    u32(Regs().blend_control[0].enable));
                     }
                 }
             }
