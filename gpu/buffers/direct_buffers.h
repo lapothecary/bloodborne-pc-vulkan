@@ -241,6 +241,40 @@ public:
         return TryResolveReadClamped(addr, size);
     }
 
+    /// L1-resident (16 KiB, 256 sets x 2 ways, 1 cache line per set) value-copied fast read
+    /// cache for Stage B / UnifiedPipe read-only non-UAV native VkBuffers. Eliminates the 512 KiB
+    /// `mru` + `Entry*` + `Buffer*` pointer-chase chain (~3 L2/L3 misses per CB bind).
+    [[gnu::always_inline]] [[nodiscard]] bool TryResolveFastReadInline(
+        VAddr addr, u64& inout_size, VkBuffer& out_handle, u64& out_offset) const noexcept {
+        if (inout_size == 0u || addr >= kMaxGuestVa) [[unlikely]] {
+            return false;
+        }
+        const size_t base_idx = FastReadSetHash(addr) << 1;
+        const FastReadSlot* const pair = &fast_read_slots[base_idx];
+        const u32 sgen = fast_static_gen;
+        const u32 mgen = fast_mut_gen;
+        for (u32 way = 0; way < 2u; ++way) {
+            const FastReadSlot& slot = pair[way];
+            const u32 g = slot.gen;
+            if ((g == sgen || g == mgen) && addr >= slot.base_addr) {
+                const u64 sub_off = addr - slot.base_addr;
+                if (sub_off < slot.alloc_size) [[likely]] {
+                    const u64 rem = static_cast<u64>(slot.alloc_size) - sub_off;
+                    if (inout_size > rem) {
+                        const u64 raw_rem = (slot.raw_size > sub_off)
+                                                ? (static_cast<u64>(slot.raw_size) - sub_off)
+                                                : rem;
+                        inout_size = (raw_rem < rem) ? raw_rem : rem;
+                    }
+                    out_handle = slot.vk_handle;
+                    out_offset = static_cast<u64>(slot.base_offset) + sub_off;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// Phase 4.1/4.2: Thread-safe lock-free read-only resolution for `GXWorker:1..5` and Stage B.
     /// Hits `worker_mru` in O(1) without locking (`is_static_immutable` FLVER VB/IBs validate
     /// against `atomic_map_erase_gen`; mutable buffers validate against `atomic_override_gen`).
@@ -326,6 +360,73 @@ private:
         std::unique_ptr<Buffer> buffer;
     };
 
+    struct alignas(32) FastReadSlot {
+        VAddr base_addr{0};
+        VkBuffer vk_handle{VK_NULL_HANDLE};
+        u32 base_offset{0};
+        u32 alloc_size{0};
+        u32 raw_size{0};
+        u32 gen{0};
+    };
+    static_assert(sizeof(FastReadSlot) == 32);
+    static constexpr size_t kFastReadSets = 256;
+    static constexpr size_t kFastReadSlots = kFastReadSets * 2;
+
+    [[nodiscard]] static constexpr size_t FastReadSetHash(VAddr addr) noexcept {
+        return static_cast<size_t>(((addr >> 6) ^ (addr >> 14) ^ (addr >> 22)) &
+                                   (kFastReadSets - 1));
+    }
+
+    void BumpFastMutGen() noexcept {
+        fast_mut_gen += 2u;
+        if (fast_mut_gen == 0u) [[unlikely]] {
+            fast_read_slots.fill(FastReadSlot{});
+            fast_mut_gen = 2u;
+        }
+    }
+
+    void BumpFastAllGen() noexcept {
+        fast_static_gen += 2u;
+        fast_mut_gen += 2u;
+        if (fast_static_gen <= 1u || fast_mut_gen == 0u) [[unlikely]] {
+            fast_read_slots.fill(FastReadSlot{});
+            fast_static_gen = 1u;
+            fast_mut_gen = 2u;
+        }
+    }
+
+    void InsertFastRead(VAddr query_addr, VAddr base_addr, const Entry& e, const Buffer* active_buf,
+                        u64 active_off) noexcept {
+        if (!active_buf || active_buf->uav_written || (e.buffer && e.buffer->uav_written) ||
+            e.gpu_written_without_shadow) {
+            return;
+        }
+        const VkBuffer handle = active_buf->Handle();
+        if (handle == VK_NULL_HANDLE || active_off > 0xFFFFFFFFULL ||
+            e.alloc_size == 0ULL || e.alloc_size > 0xFFFFFFFFULL || e.raw_size > 0xFFFFFFFFULL ||
+            active_off + e.alloc_size > active_buf->SizeBytes()) {
+            return;
+        }
+        const bool is_static = (e.usage_type == 1u && !e.stream_override_buf &&
+                                !e.needs_zero_init && !e.dirty_writeback && !e.noted_ext_gpu_mod &&
+                                !e.gpu_written_without_shadow && !e.zero_known);
+        const u32 g = is_static ? fast_static_gen : fast_mut_gen;
+        const size_t base_idx = FastReadSetHash(query_addr) << 1;
+        FastReadSlot& s0 = fast_read_slots[base_idx];
+        FastReadSlot& s1 = fast_read_slots[base_idx + 1u];
+        if (s0.base_addr != base_addr || (s0.gen != fast_static_gen && s0.gen != fast_mut_gen)) {
+            s1 = s0;
+        }
+        s0 = FastReadSlot{
+            .base_addr = base_addr,
+            .vk_handle = handle,
+            .base_offset = static_cast<u32>(active_off),
+            .alloc_size = static_cast<u32>(e.alloc_size),
+            .raw_size = static_cast<u32>(e.raw_size),
+            .gen = g,
+        };
+    }
+
     struct MruSlot {
         VAddr base_addr{0};
         u64 alloc_size{0};
@@ -381,6 +482,9 @@ private:
     std::atomic<u64> shadow_dir_erase_gen{1};
     std::vector<u64> bitmap_64k;
     std::vector<MruSlot> mru;
+    alignas(64) std::array<FastReadSlot, kFastReadSlots> fast_read_slots{};
+    u32 fast_static_gen{1};
+    u32 fast_mut_gen{2};
     u64 erase_generation{1};
     u64 map_erase_generation{1};
     u32 mru_hand{0};

@@ -209,6 +209,9 @@ public:
     void NoteTransientSubmitBoundary() noexcept {
         transient_invalidate_gen.fetch_add(1, std::memory_order_release);
     }
+    [[nodiscard]] u64 TransientInvalidateGen() const noexcept {
+        return transient_invalidate_gen.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool HasCueStreamMemo(VAddr device_addr, u32 size) const noexcept;
 
     /// bbport BB_GUEST_IN_PLACE: where a command processor write (WRITE_DATA) the GPU performs in

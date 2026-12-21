@@ -1236,6 +1236,7 @@ void Runtime::ClearDepthStencilQuadrants(VideoCore::Image* dst, vk::ImageView de
 
 void Runtime::ResetCsmDynamicFrame() noexcept {
     csm_dyn_atlas.active_quad_mask = 0u;
+    csm_dyn_atlas.valid_quad_mask = 0u;
     csm_dyn_atlas.draw_count = 0u;
     csm_dyn_atlas.redirect_active = false;
     csm_dyn_atlas.sampled_ready = false;
@@ -1243,13 +1244,18 @@ void Runtime::ResetCsmDynamicFrame() noexcept {
 
 bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
                                    const vk::ClearDepthStencilValue& clear_val,
-                                   u32 dyn_quad_mask) {
+                                   u32 dyn_quad_mask,
+                                   u32 dyn_keep_mask) {
+    const u32 prev_draw_count = csm_dyn_atlas.draw_count;
+    const u32 prev_valid_quads = csm_dyn_atlas.valid_quad_mask;
+    const u64 prev_live_addr = csm_dyn_atlas.live_guest_address;
     csm_dyn_atlas.active_quad_mask = 0u;
     csm_dyn_atlas.draw_count = 0u;
     csm_dyn_atlas.redirect_active = false;
     csm_dyn_atlas.sampled_ready = false;
 
     dyn_quad_mask &= 0x0Cu;
+    dyn_keep_mask &= dyn_quad_mask;
     if (instance.IsLowVramDevice() || !live_csm || !live_csm->backing || dyn_quad_mask == 0u) {
         return false;
     }
@@ -1319,12 +1325,147 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
         csm_dyn_atlas.layout = Layout::eUndefined;
     }
 
-    BeforeImageAccess();
-    scheduler.EndRendering();
-
     const vk::Image dyn_img = csm_dyn_atlas.image;
     const Layout prev_layout = csm_dyn_atlas.layout;
     const vk::ImageSubresourceRange dyn_range{aspect, 0u, 1u, 0u, 1u};
+    const bool can_preserve = !need_recreate && prev_layout != Layout::eUndefined &&
+                              prev_live_addr == live_csm->info.guest_address &&
+                              (prev_valid_quads & dyn_keep_mask) == dyn_keep_mask;
+    const u32 effective_keep = can_preserve ? dyn_keep_mask : 0u;
+    const u32 dyn_clear_mask = dyn_quad_mask & ~effective_keep;
+
+    if (dyn_clear_mask == 0u && effective_keep != 0u) {
+        // 60 Hz far-cascade cadence: both Q2 and Q3 preserve their recent dynamic shadows this
+        // frame — skip clearing and keep CsmDynamicAtlas directly ready for lighting reads.
+        if (prev_layout != Layout::eShaderReadOnlyOptimal) {
+            BeforeImageAccess();
+            scheduler.EndRendering();
+            scheduler.Record([dyn_img, prev_layout, dyn_range](vk::CommandBuffer cmdbuf) {
+                const vk::PipelineStageFlags2 src_stage =
+                    (prev_layout == Layout::eDepthAttachmentOptimal)
+                        ? (Stage::eEarlyFragmentTests | Stage::eLateFragmentTests)
+                        : Stage::eClear;
+                const vk::AccessFlags2 src_access =
+                    (prev_layout == Layout::eDepthAttachmentOptimal)
+                        ? AccessBit::eDepthStencilAttachmentWrite
+                        : AccessBit::eTransferWrite;
+                const vk::ImageMemoryBarrier2 barrier{
+                    .srcStageMask = src_stage,
+                    .srcAccessMask = src_access,
+                    .dstStageMask = Stage::eFragmentShader,
+                    .dstAccessMask = AccessBit::eShaderSampledRead,
+                    .oldLayout = prev_layout,
+                    .newLayout = Layout::eShaderReadOnlyOptimal,
+                    .image = dyn_img,
+                    .subresourceRange = dyn_range,
+                };
+                cmdbuf.pipelineBarrier2({
+                    .imageMemoryBarrierCount = 1u,
+                    .pImageMemoryBarriers = &barrier,
+                });
+            });
+            csm_dyn_atlas.layout = Layout::eShaderReadOnlyOptimal;
+        }
+        csm_dyn_atlas.live_guest_address = live_csm->info.guest_address;
+        csm_dyn_atlas.active_quad_mask = dyn_quad_mask;
+        csm_dyn_atlas.valid_quad_mask = dyn_quad_mask;
+        csm_dyn_atlas.draw_count = prev_draw_count;
+        csm_dyn_atlas.sampled_ready = (prev_draw_count > 0u);
+        return true;
+    }
+
+    BeforeImageAccess();
+    scheduler.EndRendering();
+
+    if (effective_keep != 0u && dyn_clear_mask != 0u) {
+        // 60 Hz far-cascade cadence: clear ONLY the 1 updated quadrant (1024x1024) inside
+        // CsmDynamicAtlas while preserving the other far quadrant untouched for lighting reads.
+        const u32 hw = csm_dyn_atlas.width >> 1;
+        const u32 hh = csm_dyn_atlas.height >> 1;
+        const vk::ClearRect rect{
+            .rect =
+                {
+                    .offset = {static_cast<s32>((dyn_clear_mask & 0x08u) ? hw : 0u),
+                               static_cast<s32>(hh)},
+                    .extent = {hw, hh},
+                },
+            .baseArrayLayer = 0u,
+            .layerCount = 1u,
+        };
+        const vk::ImageView dyn_view = csm_dyn_atlas.view;
+        const u32 dyn_w = csm_dyn_atlas.width;
+        const u32 dyn_h = csm_dyn_atlas.height;
+        const vk::ClearValue vk_cv{.depthStencil = clear_val};
+        scheduler.Record([dyn_img, dyn_view, prev_layout, dyn_range, aspect, vk_cv, rect, dyn_w,
+                          dyn_h](vk::CommandBuffer cmdbuf) {
+            if (prev_layout != Layout::eDepthAttachmentOptimal) {
+                vk::PipelineStageFlags2 src_stage = Stage::eNone;
+                vk::AccessFlags2 src_access = AccessBit::eNone;
+                if (prev_layout == Layout::eShaderReadOnlyOptimal) {
+                    src_stage = Stage::eFragmentShader;
+                    src_access = AccessBit::eShaderSampledRead;
+                } else if (prev_layout == Layout::eTransferDstOptimal) {
+                    src_stage = Stage::eClear;
+                    src_access = AccessBit::eTransferWrite;
+                }
+                const vk::ImageMemoryBarrier2 pre{
+                    .srcStageMask = src_stage,
+                    .srcAccessMask = src_access,
+                    .dstStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                    .dstAccessMask = AccessBit::eDepthStencilAttachmentRead |
+                                     AccessBit::eDepthStencilAttachmentWrite,
+                    .oldLayout = prev_layout,
+                    .newLayout = Layout::eDepthAttachmentOptimal,
+                    .image = dyn_img,
+                    .subresourceRange = dyn_range,
+                };
+                cmdbuf.pipelineBarrier2({
+                    .imageMemoryBarrierCount = 1u,
+                    .pImageMemoryBarriers = &pre,
+                });
+            }
+            const vk::RenderingAttachmentInfo att_info{
+                .imageView = dyn_view,
+                .imageLayout = Layout::eDepthAttachmentOptimal,
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+            };
+            const vk::RenderingInfo ri{
+                .renderArea = {.offset = {0, 0}, .extent = {dyn_w, dyn_h}},
+                .layerCount = 1u,
+                .pDepthAttachment = &att_info,
+            };
+            const vk::ClearAttachment clear_att{
+                .aspectMask = aspect,
+                .colorAttachment = 0u,
+                .clearValue = vk_cv,
+            };
+            cmdbuf.beginRendering(ri);
+            cmdbuf.clearAttachments(clear_att, rect);
+            cmdbuf.endRendering();
+            const vk::MemoryBarrier2 post{
+                .srcStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                .srcAccessMask = AccessBit::eDepthStencilAttachmentWrite,
+                .dstStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                .dstAccessMask = AccessBit::eDepthStencilAttachmentRead |
+                                 AccessBit::eDepthStencilAttachmentWrite,
+            };
+            cmdbuf.pipelineBarrier2({
+                .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+                .memoryBarrierCount = 1u,
+                .pMemoryBarriers = &post,
+            });
+        });
+        csm_dyn_atlas.layout = Layout::eDepthAttachmentOptimal;
+        csm_dyn_atlas.live_guest_address = live_csm->info.guest_address;
+        csm_dyn_atlas.active_quad_mask = dyn_quad_mask;
+        csm_dyn_atlas.valid_quad_mask = dyn_quad_mask;
+        // Keep draw_count >= 1 when preserving a populated quadrant so SetCsmDynamicRedirect(false)
+        // always transitions back to eShaderReadOnlyOptimal even if the cleared quadrant has 0 draws.
+        csm_dyn_atlas.draw_count = prev_draw_count > 0u ? 1u : 0u;
+        return true;
+    }
+
     scheduler.Record([dyn_img, prev_layout, dyn_range, clear_val](vk::CommandBuffer cmdbuf) {
         vk::PipelineStageFlags2 src_stage = Stage::eNone;
         vk::AccessFlags2 src_access = AccessBit::eNone;
@@ -1358,6 +1499,7 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
     csm_dyn_atlas.layout = Layout::eTransferDstOptimal;
     csm_dyn_atlas.live_guest_address = live_csm->info.guest_address;
     csm_dyn_atlas.active_quad_mask = dyn_quad_mask;
+    csm_dyn_atlas.valid_quad_mask = dyn_quad_mask;
     return true;
 }
 

@@ -1743,11 +1743,19 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         gx_direct_vk::EnabledV6Sub(gx_direct_vk::kV6Sub_StageARingBypass);
     static const bool stage_a_fast_const =
         gx_direct_vk::EnabledV7Sub(gx_direct_vk::kV7Sub_StageAFastConstAndPrep);
+    static const bool stage_b_fast_bind =
+        gx_direct_vk::EnabledV6Sub(gx_direct_vk::kV6Sub_StageBFastBind);
+    static const bool any_shader_traced = std::getenv("BB_TRACE_SHADER") != nullptr;
     const bool use_const_ring =
         r.constant_ring != nullptr && !BbToggle::Disabled(BbToggle::ConstantRing);
     const bool fast_cue_ring =
         use_const_ring && stage_a_ring_bypass && !precise_readbacks &&
         !VideoCore::BufferCache::LayerActive() && !VideoCore::ConstantsInPlace();
+    const bool fast_direct_cb =
+        n1_native_buf && stage_b_fast_bind && !FrameCapture::Active() &&
+        !VideoCore::BufferCache::LayerPagedActive() && !HasPendingHleCopies() &&
+        r.buffer_cache.precise_reads == nullptr && !any_shader_traced &&
+        !BbCp::Diagnostics::DcbStatsEnabled();
     if (cached_cue_end_ == 0u) [[unlikely]] {
         VideoCore::DirectBuffers::GetTransientCueHeapBounds(cached_cue_base_, cached_cue_end_);
     }
@@ -1764,7 +1772,10 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
     const u64 cur_subm_seq = r.liverpool->graphics_subm_seq;
     const u64 cur_tick = r.scheduler.CurrentTick();
+    const u64 cur_inv_gen = r.buffer_cache.TransientInvalidateGen();
     const u64 flat_subm_tick = cur_subm_seq ^ (cur_tick * 0x9E3779B97F4A7C15ULL);
+    const u64 cue_subm_epoch =
+        flat_subm_tick ^ (cur_inv_gen * 0xBF58476D1CE4E5B9ULL);
     const u64 max_memo_age = ConstantRing::GetMemoGuardBytes();
 
     // Zero-XXH3 `Flatbuf` memo keyed on `(stage_ptr|1, sz, subm_seq^tick, ud_epoch^inv_epoch)`:
@@ -1808,19 +1819,32 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         return false;
     };
 
-    // Content-exact `XXH3_64bits` memo bounded strictly by `ConstantRing::MemoGuardBytes`.
-    auto copy_to_ring = [&](VAddr key_addr, const void* src_ptr, u64 sz,
+    // Zero-`XXH3` `cueHeap` stamp memo within the same submission + content-exact `XXH3_64bits`
+    // memo across submissions, bounded strictly by `ConstantRing::MemoGuardBytes`.
+    auto copy_to_ring = [&](VAddr key_addr, const void* src_ptr, u64 sz, bool is_cue,
                             u32& out_off) noexcept -> bool {
         auto& ring = *r.constant_ring;
         if (!precise_readbacks && sz >= 16 && sz <= 4096) {
-            const u64 h = XXH3_64bits(src_ptr, sz);
             const size_t slot =
                 ((key_addr >> 5) ^ (sz << 3) ^ (key_addr >> 16)) & (kUnifiedRingMemoSize - 1);
             auto& memo = (*unified_ring_memo_)[slot];
             const u64 cur_pos = ring.Position();
+            const u64 stamp =
+                is_cue ? VideoCore::DirectBuffers::ComputeTransientCueStampFast(
+                             key_addr, sz, cue_base, cue_end)
+                       : 0ULL;
+            if (stamp != 0ULL && !memo.is_flat && memo.addr == key_addr && memo.size == sz &&
+                memo.cue_epoch == cue_subm_epoch && memo.cue_stamp == stamp &&
+                cur_pos >= memo.start_pos && (cur_pos - memo.start_pos) < max_memo_age) [[likely]] {
+                out_off = memo.offset;
+                return true;
+            }
+            const u64 h = XXH3_64bits(src_ptr, sz);
             if (!memo.is_flat && memo.frame_or_stamp == cur_frame && memo.addr == key_addr &&
                 memo.size == sz && memo.hash_or_subm == h && cur_pos >= memo.start_pos &&
                 (cur_pos - memo.start_pos) < max_memo_age) {
+                memo.cue_epoch = cue_subm_epoch;
+                memo.cue_stamp = stamp;
                 out_off = memo.offset;
                 return true;
             }
@@ -1835,6 +1859,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             memo.offset = static_cast<u32>(*off);
             memo.hash_or_subm = h;
             memo.frame_or_stamp = cur_frame;
+            memo.cue_epoch = cue_subm_epoch;
+            memo.cue_stamp = stamp;
             memo.start_pos = ring.Position() - sz;
             memo.is_flat = false;
             out_off = static_cast<u32>(*off);
@@ -1883,6 +1909,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 (r.upscaler->Enabled() || r.camera_motion->DebugOverlay());
             const VAddr pgm_base = st_ovr ? st_ovr->pgm_base : stage->pgm_base;
             const bool ovr_prebuilt_ring = (st_ovr != nullptr && !st_ovr->collect_ring_bindings);
+            u32 fast_buf_hits = 0u;
 
             for (u32 b = 0; b < num_cbs; ++b) {
                 const auto& desc = stage->buffers[b];
@@ -1905,7 +1932,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                             flat_copied = copy_flat_epoch_to_ring(flat_key, flat, flat_bytes,
                                                                   epoch_sig, ring_off);
                         } else {
-                            flat_copied = copy_to_ring(flat_key, flat, flat_bytes, ring_off);
+                            flat_copied =
+                                copy_to_ring(flat_key, flat, flat_bytes, /*is_cue=*/false, ring_off);
                         }
                     }
                     if (flat_copied) {
@@ -1959,9 +1987,58 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                         const u64 unclamped_sz = vsharp.GetSize();
                         u32 ring_off = 0u;
                         u64 ring_sz = 0u;
-                        if (use_const_ring && address != 0u && unclamped_sz > 0u) {
+                        bool bound_fast_direct = false;
+                        const bool in_cue = (address >= cue_base && address < cue_end);
+                        if (fast_direct_cb && !in_cue && !desc.is_written && !desc.is_formatted &&
+                            address != 0u && unclamped_sz > 0u) {
+                            u64 direct_sz = unclamped_sz;
+                            VkBuffer direct_vk = VK_NULL_HANDLE;
+                            u64 direct_off = 0ULL;
+                            if (r.direct_buffers.TryResolveFastReadInline(
+                                    address, direct_sz, direct_vk, direct_off)) [[likely]] {
+                                ++fast_buf_hits;
+                                ++total_.cb_direct_hits;
+                                ++window_.cb_direct_hits;
+                                if (unclamped_sz == 864u) [[unlikely]] {
+                                    if (r.gbuffer_draw && !r.camera_motion->PassHasCamera() &&
+                                        r.camera_motion->Enabled() &&
+                                        r.memory->ClampRangeSize(address, 864u) == 864u) {
+                                        r.camera_motion->OnConstants(
+                                            reinterpret_cast<const float*>(address));
+                                    } else if (r.offscreen_gbuf_draw && r.portrait_studio &&
+                                               r.portrait_studio->NeedsChrMakeCameraConstants() &&
+                                               r.memory->ClampRangeSize(address, 864u) == 864u) {
+                                        r.portrait_studio->OnChrMakeCameraConstants(
+                                            reinterpret_cast<const float*>(address));
+                                    }
+                                }
+                                if (track_vs_motion && vsharp.Valid() && vsharp.GetStride() == 16u) {
+                                    const auto role = Motion::ClassifyBuffer(unclamped_sz);
+                                    if (role == Motion::BufferRole::Skeleton) {
+                                        motion_gated = false;
+                                    } else if (role == Motion::BufferRole::SmallSkeleton &&
+                                               motion_gated) {
+                                        const u8* pal_ptr = r.direct_buffers.TryGetCpuMirrorPtr(
+                                            address, unclamped_sz);
+                                        if (pal_ptr) {
+                                            motion_palette = XXH3_64bits_withSeed(
+                                                pal_ptr, unclamped_sz, motion_palette);
+                                        }
+                                    }
+                                }
+                                const u64 offset_aligned =
+                                    Common::AlignDown(direct_off, buf_alignment);
+                                const u64 adjust = direct_off - offset_aligned;
+                                r.push_data.AddOffset(binding.buffer, adjust);
+                                r.buffer_infos.emplace_back(direct_vk, offset_aligned,
+                                                            direct_sz + adjust);
+                                bound_fast_direct = true;
+                            }
+                        }
+                        if (!bound_fast_direct && use_const_ring && address != 0u &&
+                            unclamped_sz > 0u) {
                             if (fast_cue_ring && !cue_gpu_modified && !cue_has_const_ram &&
-                                address >= cue_base && address < cue_end) {
+                                in_cue) {
                                 const u64 csz =
                                     (unclamped_sz > VideoCore::BufferCache::STREAM_THRESHOLD)
                                         ? VideoCore::DirectBuffers::ClampTransientCueReadSize(
@@ -1969,7 +2046,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                         : std::min<u64>(unclamped_sz, cue_end - address);
                                 if (csz > 0u && csz <= VideoCore::BufferCache::STREAM_THRESHOLD &&
                                     copy_to_ring(address, reinterpret_cast<const void*>(address),
-                                                 csz, ring_off)) {
+                                                 csz, /*is_cue=*/true, ring_off)) {
                                     ring_sz = csz;
                                     bound_from_ring = true;
                                 }
@@ -1997,7 +2074,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                         csz <= (mapped_end - address)) {
                                         if (copy_to_ring(address,
                                                          reinterpret_cast<const void*>(address),
-                                                         csz, ring_off)) {
+                                                         csz, /*is_cue=*/false, ring_off)) {
                                             ring_sz = csz;
                                             bound_from_ring = true;
                                         }
@@ -2014,7 +2091,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                             }
                         }
 
-                        if (bound_from_ring) {
+                        if (bound_fast_direct) {
+                            // Already bound directly via L1 FastReadCache above.
+                        } else if (bound_from_ring) {
                             ++total_.cb_ring_hits;
                             ++window_.cb_ring_hits;
                             if (ring_sz == 864u && r.gbuffer_draw &&
@@ -2093,6 +2172,11 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                     .pBufferInfo = &r.buffer_infos.back(),
                 };
                 ++binding.buffer;
+            }
+            if (fast_buf_hits != 0u) {
+                BbStats::native_buf_hits.store(
+                    BbStats::native_buf_hits.load(std::memory_order_relaxed) + fast_buf_hits,
+                    std::memory_order_relaxed);
             }
         }
 

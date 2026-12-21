@@ -133,7 +133,10 @@ bool Rasterizer::DrawPipeWanted() {
     // on Intel Hybrid, or single-CCD L3) on dedicated physical cores, the lock-free two-stage
     // draw pipeline runs PM4 decode + FastPSO in parallel with Vulkan resource binding & command
     // recording (`~10 ns` shared-L3 SPSC handoff, zero cross-CCD Infinity Fabric bounce).
-    return BbThreads::Available() >= 8;
+    // Enable from 6 hardware threads upward so 6-core/6-thread CPUs (e.g. i5-8400, i5-9400F,
+    // Ryzen 5 3500) do not collapse into single-threaded UnifiedPipe (where CPU 2 becomes a
+    // ~9.6 ms serial bottleneck leaving CPU 1 and GPU 40-50% idle).
+    return BbThreads::Available() >= 6;
 }
 
 bool Rasterizer::UnifiedPipeWanted() {
@@ -770,15 +773,26 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                                         instance.UniformMinAlignment());
     static const bool precise_readbacks =
         EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise;
+    VAddr cue_base = 0;
+    VAddr cue_end = 0;
+    VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
+    const u64 cur_subm_seq = liverpool->graphics_subm_seq;
+    const u64 cur_inv_gen = buffer_cache.TransientInvalidateGen();
+    const u64 cue_subm_epoch =
+        cur_subm_seq ^ (cur_inv_gen * 0xBF58476D1CE4E5B9ULL);
+    const u64 max_memo_age = ConstantRing::GetMemoGuardBytes();
 
-    const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
-        if (!source && !precise_readbacks && size >= 64 && size <= 4096) {
+    const auto copy = [&](u32 index, const void* source, VAddr address, u64 size,
+                          bool is_cue = false) {
+        if (!source && !precise_readbacks && size >= 16 && size <= 4096) {
             struct RingMemo {
                 VAddr addr = 0;
                 u32 size = 0;
                 u32 offset = 0;
                 u64 hash = 0;
                 u64 frame = ~0ull;
+                u64 cue_epoch = 0;
+                u64 cue_stamp = 0;
                 u64 start_pos = 0;
             };
             static constexpr size_t kRingMemoSize = 4096;
@@ -788,17 +802,29 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 tls_ring_memo_ptr = std::make_unique<RingMemoArray>();
             }
             auto& tls_ring_memo = *tls_ring_memo_ptr;
-            const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
-            // Hash strictly from cached DDR5 guest RAM (`address`) — NEVER read back from
-            // `constant_ring->Data(...)`, which is Write-Combined uncached PCIe ReBAR VRAM!
-            const u64 h = XXH3_64bits(reinterpret_cast<const void*>(address), size);
             const size_t slot =
                 ((address >> 5) ^ (size << 3) ^ (address >> 16)) & (kRingMemoSize - 1);
             auto& memo = tls_ring_memo[slot];
             const u64 cur_pos = constant_ring->Position();
+            const u64 stamp =
+                is_cue ? VideoCore::DirectBuffers::ComputeTransientCueStampFast(
+                             address, size, cue_base, cue_end)
+                       : 0ULL;
+            if (stamp != 0ULL && memo.addr == address && memo.size == size &&
+                memo.cue_epoch == cue_subm_epoch && memo.cue_stamp == stamp &&
+                cur_pos >= memo.start_pos && (cur_pos - memo.start_pos) < max_memo_age) [[likely]] {
+                out.push_back({index, static_cast<u32>(size), memo.offset, address, 0, 0});
+                return true;
+            }
+            const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+            // Hash strictly from cached DDR5 guest RAM (`address`) — NEVER read back from
+            // `constant_ring->Data(...)`, which is Write-Combined uncached PCIe ReBAR VRAM!
+            const u64 h = XXH3_64bits(reinterpret_cast<const void*>(address), size);
             if (memo.frame == cur_frame && memo.addr == address && memo.size == size &&
                 memo.hash == h && cur_pos >= memo.start_pos &&
-                (cur_pos - memo.start_pos) < ConstantRing::GetMemoGuardBytes()) {
+                (cur_pos - memo.start_pos) < max_memo_age) {
+                memo.cue_epoch = cue_subm_epoch;
+                memo.cue_stamp = stamp;
                 out.push_back({index, static_cast<u32>(size), memo.offset, address, 0, 0});
                 return true;
             }
@@ -814,6 +840,8 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             memo.offset = static_cast<u32>(*offset);
             memo.hash = h;
             memo.frame = cur_frame;
+            memo.cue_epoch = cue_subm_epoch;
+            memo.cue_stamp = stamp;
             memo.start_pos = constant_ring->Position() - size;
             out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
             return true;
@@ -859,9 +887,6 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         st_ovr ? st_ovr->flattened_ud_buf : std::span<const u32>{stage.flattened_ud_buf};
     const u32* const stage_flat = active_flat.data();
     const VAddr stage_pgm_base = st_ovr ? st_ovr->pgm_base : stage.ProgramBase();
-    VAddr cue_base = 0;
-    VAddr cue_end = 0;
-    VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
     const bool cue_gpu_modified = VideoCore::DirectBuffers::IsCueHeapEverGpuModified();
     const bool has_const_ram = buffer_cache.HasAnyConstRam();
     const bool cue_has_const_ram =
@@ -911,7 +936,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                                    u32(hle_candidate)});
                     continue;
                 }
-                if (copy(index, nullptr, address, cue_size)) {
+                if (copy(index, nullptr, address, cue_size, /*is_cue=*/true)) {
                     if (hle_candidate) {
                         NotePendingRead(address, cue_size, true);
                     }
@@ -956,7 +981,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                                            0, u32(hle_candidate)});
                             continue;
                         }
-                        if (copy(index, nullptr, address, raw_size)) {
+                        if (copy(index, nullptr, address, raw_size, /*is_cue=*/true)) {
                             if (hle_candidate) {
                                 NotePendingRead(address, raw_size, true);
                             }

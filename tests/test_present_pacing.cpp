@@ -1704,6 +1704,21 @@ void TestShouldUseStrictBlitOrderAndAmdSingleGfxPipePreemption() {
     assert(ShouldUseStrictBlitOrder("1") == true);
     assert(ShouldUseStrictBlitOrder("0") == false);
 
+    // 1b. Per-frame gate policy: bypasses ONLY truly uncapped non-FIFO on Windows AMD where
+    //     `uncapped_gpu_wait` holds bb:Present for ~5 ms; stays active everywhere else.
+    assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/true, 0, false, true) ==
+           true); // RX 9070 XT 300 Hz FIFO uncapped
+    assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/false, 11'111'111ull,
+                                       false, true) == true); // 90 FPS capped Immediate AMD
+    assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/false, 0, true, true) ==
+           true); // Uncapped FG Immediate AMD
+    assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/false, 0, false, false) ==
+           true); // Uncapped Immediate NVIDIA/Linux
+    assert(ShouldGateBlitOrderForFrame(true, false, true, true, /*fifo=*/false, 0, false, true) ==
+           false); // Uncapped Immediate AMD (prevents 5.2 <-> 13.1 ms CPU2 mid-frame gate stall)
+    assert(ShouldGateBlitOrderForFrame(true, true, true, true, /*fifo=*/true, 16'666'667ull, false,
+                                       false) == false); // Loading burst bypass
+
     // 2. Discrete-event simulation of AMD RX 9070 XT uncapped (~170 FPS, 5.55 ms GpuBusy + 30 Hz
     //    cubemap +1.35 ms pulse every 7th frame, 0.03 ms Blit, 0.35 ms PresentAPI on fam0 q1).
     auto simulate_amd = [](bool strict_q0_blit) {

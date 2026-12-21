@@ -149,6 +149,7 @@ struct GxPoolFastWake {
 
     alignas(64) std::atomic<void*> pool_ptr{nullptr};
     std::atomic<uint32_t> worker_count{0};
+    std::atomic<uint32_t> cached_hw_cpus{0};
     WorkerSlot slots[MaxWorkers]{};
 
     void Init(void* pool, uint32_t count) noexcept {
@@ -267,8 +268,18 @@ struct GxPoolFastWake {
         // Fast path: CCD-0 workers (1..5) spin ~45 us (3072 pauses) to bridge all 7 intra-frame
         // parallel dispatches with ~15 ns wakeup latency; CCD-1 extra workers (6..15, `0x294a400`
         // only) spin ~15 us (1024 pauses) so they yield shared CCD-1 cores back to `bb:Resolve0`
-        // immediately after `0x294a400` finishes.
-        const int max_spins = (worker_id >= 6u) ? 1024 : 3072;
+        // immediately after `0x294a400` finishes. On <= 6 hardware-thread CPUs (e.g. 6c/6t i5-8400),
+        // park after ~1 us (64 pauses) so 5 GX workers never burn ~1.8 ms/frame of idle spin on
+        // cores shared with `bb:GpuComm`, `bb:DrawRec`, and `main`.
+        uint32_t hw_cpus = cached_hw_cpus.load(std::memory_order_relaxed);
+        if (hw_cpus == 0u) [[unlikely]] {
+            hw_cpus = bb_direct_vk_host_cpu_threads();
+            if (hw_cpus == 0u) {
+                hw_cpus = 8u;
+            }
+            cached_hw_cpus.store(hw_cpus, std::memory_order_relaxed);
+        }
+        const int max_spins = (hw_cpus <= 6u) ? 64 : ((worker_id >= 6u) ? 1024 : 3072);
         for (int sp = 0; sp < max_spins; ++sp) {
             const uint32_t cur_gen = s.wake_gen.load(std::memory_order_acquire);
             if (cur_gen != my_gen) {

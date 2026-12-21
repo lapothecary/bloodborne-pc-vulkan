@@ -1733,6 +1733,7 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
     const bool clear_s = (args.stencil_and_flags & 0x200u) != 0u;
     const u32 clear_quad_mask = (args.stencil_and_flags >> 16) & 0xFu;
     const u32 dyn_quad_mask = (args.stencil_and_flags >> 20) & 0xFu;
+    const u32 dyn_keep_mask = (args.stencil_and_flags >> 26) & 0xFu;
     const bool csm_dyn_begin = (args.stencil_and_flags & (1u << 24)) != 0u;
     const bool csm_dyn_end = (args.stencil_and_flags & (1u << 25)) != 0u;
 
@@ -1812,9 +1813,10 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
     const u32 stencil_val = args.stencil_and_flags & 0xFFu;
     const vk::ClearDepthStencilValue clear_val{args.depth_clear, stencil_val};
     if (dyn_quad_mask != 0u) {
-        // Zero-Copy Dual-Atlas: clear the tiny 2048x2048 (16 MiB) dynamic CSM atlas (~0.008 ms)
-        // while keeping cached static MapPiece quadrants untouched in-place inside `image`.
-        if (!runtime.BeginCsmDynamicFrame(&image, clear_val, dyn_quad_mask)) {
+        // Zero-Copy Dual-Atlas: clear updated quadrants of the 2048x2048 (16 MiB) dynamic CSM atlas
+        // (preserving 60 Hz cadence quadrants in `dyn_keep_mask`) while keeping cached static
+        // MapPiece quadrants untouched in-place inside `image`.
+        if (!runtime.BeginCsmDynamicFrame(&image, clear_val, dyn_quad_mask, dyn_keep_mask)) {
             // OOM / low-VRAM fallback: clear full live atlas cleanly so no shadows vanish.
             runtime.ClearDepthStencilImage(&image, range, aspect, clear_val);
             image.gpu_write_tick = scheduler.CurrentTick();

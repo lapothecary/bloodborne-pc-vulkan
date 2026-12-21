@@ -9,9 +9,132 @@
 #include "textures/direct_textures.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace Vulkan {
 
 namespace {
+/// Finds the maximum non-restart index in a 16-bit index buffer (`-1` if none valid).
+/// Uses AVX2 `_mm256_max_epu16` (16 indices per vector iteration) when available.
+[[nodiscard]] inline s64 ScanMaxIndex16(const u16* idx16, u32 num_idx, bool prim_restart,
+                                        u16 restart_val) noexcept {
+    if (num_idx == 0u) {
+        return -1;
+    }
+    u32 n = 0u;
+    u16 best = 0u;
+    bool any_valid = false;
+#if defined(__AVX2__)
+    if (num_idx >= 16u) {
+        if (!prim_restart) {
+            __m256i vmax = _mm256_setzero_si256();
+            for (; n + 16u <= num_idx; n += 16u) {
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx16 + n));
+                vmax = _mm256_max_epu16(vmax, v);
+            }
+            __m128i m =
+                _mm_max_epu16(_mm256_castsi256_si128(vmax), _mm256_extracti128_si256(vmax, 1));
+            m = _mm_max_epu16(m, _mm_srli_si128(m, 8));
+            m = _mm_max_epu16(m, _mm_srli_si128(m, 4));
+            m = _mm_max_epu16(m, _mm_srli_si128(m, 2));
+            best = static_cast<u16>(_mm_cvtsi128_si32(m) & 0xFFFFu);
+            any_valid = true;
+        } else {
+            const __m256i vrest = _mm256_set1_epi16(static_cast<short>(restart_val));
+            const __m256i vones = _mm256_set1_epi16(-1);
+            __m256i vmax = _mm256_setzero_si256();
+            __m256i vany = _mm256_setzero_si256();
+            for (; n + 16u <= num_idx; n += 16u) {
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx16 + n));
+                const __m256i eq = _mm256_cmpeq_epi16(v, vrest);
+                vmax = _mm256_max_epu16(vmax, _mm256_andnot_si256(eq, v));
+                vany = _mm256_or_si256(vany, _mm256_andnot_si256(eq, vones));
+            }
+            if (!_mm256_testz_si256(vany, vany)) {
+                __m128i m =
+                    _mm_max_epu16(_mm256_castsi256_si128(vmax), _mm256_extracti128_si256(vmax, 1));
+                m = _mm_max_epu16(m, _mm_srli_si128(m, 8));
+                m = _mm_max_epu16(m, _mm_srli_si128(m, 4));
+                m = _mm_max_epu16(m, _mm_srli_si128(m, 2));
+                best = static_cast<u16>(_mm_cvtsi128_si32(m) & 0xFFFFu);
+                any_valid = true;
+            }
+        }
+    }
+#endif
+    for (; n < num_idx; ++n) {
+        const u16 idx = idx16[n];
+        if (prim_restart && idx == restart_val) {
+            continue;
+        }
+        if (!any_valid || idx > best) {
+            best = idx;
+            any_valid = true;
+        }
+    }
+    return any_valid ? static_cast<s64>(best) : -1;
+}
+
+/// Finds the maximum non-restart index in a 32-bit index buffer (`-1` if none valid).
+/// Uses AVX2 `_mm256_max_epu32` (8 indices per vector iteration) when available.
+[[nodiscard]] inline s64 ScanMaxIndex32(const u32* idx32, u32 num_idx, bool prim_restart,
+                                        u32 restart_val) noexcept {
+    if (num_idx == 0u) {
+        return -1;
+    }
+    u32 n = 0u;
+    u32 best = 0u;
+    bool any_valid = false;
+#if defined(__AVX2__)
+    if (num_idx >= 8u) {
+        if (!prim_restart) {
+            __m256i vmax = _mm256_setzero_si256();
+            for (; n + 8u <= num_idx; n += 8u) {
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx32 + n));
+                vmax = _mm256_max_epu32(vmax, v);
+            }
+            __m128i m =
+                _mm_max_epu32(_mm256_castsi256_si128(vmax), _mm256_extracti128_si256(vmax, 1));
+            m = _mm_max_epu32(m, _mm_srli_si128(m, 8));
+            m = _mm_max_epu32(m, _mm_srli_si128(m, 4));
+            best = static_cast<u32>(_mm_cvtsi128_si32(m));
+            any_valid = true;
+        } else {
+            const __m256i vrest = _mm256_set1_epi32(static_cast<int>(restart_val));
+            const __m256i vones = _mm256_set1_epi32(-1);
+            __m256i vmax = _mm256_setzero_si256();
+            __m256i vany = _mm256_setzero_si256();
+            for (; n + 8u <= num_idx; n += 8u) {
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx32 + n));
+                const __m256i eq = _mm256_cmpeq_epi32(v, vrest);
+                vmax = _mm256_max_epu32(vmax, _mm256_andnot_si256(eq, v));
+                vany = _mm256_or_si256(vany, _mm256_andnot_si256(eq, vones));
+            }
+            if (!_mm256_testz_si256(vany, vany)) {
+                __m128i m =
+                    _mm_max_epu32(_mm256_castsi256_si128(vmax), _mm256_extracti128_si256(vmax, 1));
+                m = _mm_max_epu32(m, _mm_srli_si128(m, 8));
+                m = _mm_max_epu32(m, _mm_srli_si128(m, 4));
+                best = static_cast<u32>(_mm_cvtsi128_si32(m));
+                any_valid = true;
+            }
+        }
+    }
+#endif
+    for (; n < num_idx; ++n) {
+        const u32 idx = idx32[n];
+        if (prim_restart && idx == restart_val) {
+            continue;
+        }
+        if (!any_valid || idx > best) {
+            best = idx;
+            any_valid = true;
+        }
+    }
+    return any_valid ? static_cast<s64>(best) : -1;
+}
 inline bool StageBFastBind() noexcept {
     static const bool on =
         gx_direct_vk::EnabledV6Sub(gx_direct_vk::kV6Sub_StageBFastBind);
@@ -1081,34 +1204,14 @@ void Rasterizer::ResolveVertexBuffersImpl(const GraphicsPipeline* pipeline,
                         const u32 raw_restart_idx = direct_info ? direct_info->prim_restart_idx
                                                                 : regs.primitive_restart_index;
                         const s64 v_off = static_cast<s64>(static_cast<s32>(draw_vertex_off));
-                        s64 max_v = -1;
-                        if (index16) {
-                            const u16 restart_val = static_cast<u16>(raw_restart_idx & 0xFFFFu);
-                            const auto* idx16 = reinterpret_cast<const u16*>(ib_ptr);
-                            for (u32 n = 0; n < num_idx; ++n) {
-                                const u16 idx = idx16[n];
-                                if (prim_restart && idx == restart_val) {
-                                    continue;
-                                }
-                                const s64 v = v_off + static_cast<s64>(idx);
-                                if (v > max_v) {
-                                    max_v = v;
-                                }
-                            }
-                        } else {
-                            const u32 restart_val = raw_restart_idx;
-                            const auto* idx32 = reinterpret_cast<const u32*>(ib_ptr);
-                            for (u32 n = 0; n < num_idx; ++n) {
-                                const u32 idx = idx32[n];
-                                if (prim_restart && idx == restart_val) {
-                                    continue;
-                                }
-                                const s64 v = v_off + static_cast<s64>(idx);
-                                if (v > max_v) {
-                                    max_v = v;
-                                }
-                            }
-                        }
+                        const s64 max_raw =
+                            index16
+                                ? ScanMaxIndex16(reinterpret_cast<const u16*>(ib_ptr), num_idx,
+                                                 prim_restart,
+                                                 static_cast<u16>(raw_restart_idx & 0xFFFFu))
+                                : ScanMaxIndex32(reinterpret_cast<const u32*>(ib_ptr), num_idx,
+                                                 prim_restart, raw_restart_idx);
+                        const s64 max_v = (max_raw >= 0) ? (v_off + max_raw) : -1;
                         draw_vertex_end = (max_v >= 0) ? static_cast<u64>(max_v + 1) : 0ULL;
                         have_vtx_bound = true;
                     }
@@ -1868,6 +1971,15 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     }
     const u32* const stage_flat = stage.FlatUserData().data();
     const VAddr stage_pgm_base = stage.ProgramBase();
+    static const bool n1_native_bufs =
+        gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);
+    static const bool any_shader_traced = std::getenv("BB_TRACE_SHADER") != nullptr;
+    const bool fast_direct_cb =
+        n1_native_bufs && StageBFastBind() && !FrameCapture::Active() &&
+        !VideoCore::BufferCache::LayerPagedActive() && !HasPendingHleCopies() &&
+        buffer_cache.precise_reads == nullptr && !any_shader_traced &&
+        !BbCp::Diagnostics::DcbStatsEnabled();
+    u32 fast_buf_hits = 0u;
     u32 ring_cursor = 0;
     for (u32 index = 0; index < stage.buffers.size(); ++index) {
         const auto& desc = stage.buffers[index];
@@ -1926,7 +2038,41 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         } else {
             const auto vsharp = prepared ? prepared->buffer_sharps[index]
                                          : desc.GetSharpDirect(stage_flat, stage_pgm_base);
-            BindGuestBuffer(desc, vsharp, stage, binding.buffer, push_data, alignment);
+            bool bound_fast_direct = false;
+            if (fast_direct_cb && !desc.is_written && !desc.is_formatted) {
+                const VAddr address = vsharp.base_address;
+                const u64 raw_sz = vsharp.GetSize();
+                if (address != 0u && raw_sz != 0u) {
+                    u64 direct_sz = raw_sz;
+                    VkBuffer direct_vk = VK_NULL_HANDLE;
+                    u64 direct_off = 0ULL;
+                    if (direct_buffers.TryResolveFastReadInline(
+                            address, direct_sz, direct_vk, direct_off)) [[likely]] {
+                        ++fast_buf_hits;
+                        if (raw_sz == 864u) [[unlikely]] {
+                            if (gbuffer_draw && !camera_motion->PassHasCamera() &&
+                                camera_motion->Enabled() &&
+                                memory->ClampRangeSize(address, 864u) == 864u) {
+                                camera_motion->OnConstants(
+                                    reinterpret_cast<const float*>(address));
+                            } else if (offscreen_gbuf_draw && portrait_studio &&
+                                       portrait_studio->NeedsChrMakeCameraConstants() &&
+                                       memory->ClampRangeSize(address, 864u) == 864u) {
+                                portrait_studio->OnChrMakeCameraConstants(
+                                    reinterpret_cast<const float*>(address));
+                            }
+                        }
+                        const u64 offset_aligned = Common::AlignDown(direct_off, alignment);
+                        const u64 adjust = direct_off - offset_aligned;
+                        push_data.AddOffset(binding.buffer, adjust);
+                        buffer_infos.emplace_back(direct_vk, offset_aligned, direct_sz + adjust);
+                        bound_fast_direct = true;
+                    }
+                }
+            }
+            if (!bound_fast_direct) {
+                BindGuestBuffer(desc, vsharp, stage, binding.buffer, push_data, alignment);
+            }
         }
         set_writes[write_index++] = vk::WriteDescriptorSet{
             .dstBinding = binding.unified++,
@@ -1936,6 +2082,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             .pBufferInfo = &buffer_infos.back(),
         };
         ++binding.buffer;
+    }
+    if (fast_buf_hits != 0u) {
+        BbStats::native_buf_hits.store(
+            BbStats::native_buf_hits.load(std::memory_order_relaxed) + fast_buf_hits,
+            std::memory_order_relaxed);
     }
 }
 

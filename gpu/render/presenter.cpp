@@ -91,6 +91,25 @@ u32 FramesAhead() {
     return value;
 }
 
+/// BB_PRESENT_GPU_WAIT=0/1: on uncapped frames, wait for the present blit to finish on GPU
+/// before vkQueuePresentKHR. Defaults to ON on AMD's Windows proprietary driver (which otherwise
+/// busy-polls CPU inside vkQueuePresentKHR until the blit completes) and OFF elsewhere so
+/// uncapped throughput stays completely unthrottled.
+bool UncappedGpuWaitEnabled(const Instance& instance) noexcept {
+    static const bool enabled = [&] {
+        const char* env = std::getenv("BB_PRESENT_GPU_WAIT");
+        if (env && env[0] != '\0') {
+            return env[0] != '0';
+        }
+#ifdef _WIN32
+        return instance.GetDriverID() == vk::DriverId::eAmdProprietary;
+#else
+        return false;
+#endif
+    }();
+    return enabled;
+}
+
 void WaitFence(vk::Device device, vk::Fence fence) {
     while (true) {
         const vk::Result result = device.waitForFences(fence, true, std::numeric_limits<u64>::max());
@@ -660,7 +679,8 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         frame->interp_backend = fg_backend;
     }
 
-    BbStats::frame_number.fetch_add(1, std::memory_order_relaxed);
+    frame->frame_number =
+        static_cast<u32>(BbStats::frame_number.fetch_add(1, std::memory_order_relaxed) + 1u);
     {
         static u64 prev_flip_draws = 0;
         static u64 prev_frame_draws = 0;
@@ -689,8 +709,11 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     info.mark_render_submit = true;
     draw_scheduler.NoteFrameEndSubmission();
     draw_scheduler.Flush(info);
-    if (strict_present_order && !BbFastLoad::IsLoadingBurstActive() &&
-        BbFrameRate::CleanPacerEnabled() && BbFrameRate::Unlocked()) {
+    const bool gate_blit_order = PresentPacing::ShouldGateBlitOrderForFrame(
+        strict_present_order, BbFastLoad::IsLoadingBurstActive(), BbFrameRate::CleanPacerEnabled(),
+        BbFrameRate::Unlocked(), swapchain.IsFifoPresentMode(), BbFrameRate::TargetPeriodNs(),
+        frame->interp_count > 0u, UncappedGpuWaitEnabled(instance));
+    if (gate_blit_order) {
         const u64 seq = ++next_blit_order_seq;
         frame->blit_order_seq = seq;
         draw_scheduler.SetRequiredPresentOrderSeq(seq);
@@ -1190,21 +1213,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         const char* env = std::getenv("BB_PRESENT_POST_BLIT");
         return !(env && env[0] == '0');
     }();
-    // BB_PRESENT_GPU_WAIT=0/1: on uncapped frames, wait for the present blit to finish on GPU
-    // before vkQueuePresentKHR. Defaults to ON on AMD's Windows proprietary driver (which otherwise
-    // busy-polls CPU inside vkQueuePresentKHR until the blit completes) and OFF elsewhere so
-    // uncapped throughput stays completely unthrottled.
-    static const bool uncapped_gpu_wait = [&] {
-        const char* env = std::getenv("BB_PRESENT_GPU_WAIT");
-        if (env && env[0] != '\0') {
-            return env[0] != '0';
-        }
-#ifdef _WIN32
-        return instance.GetDriverID() == vk::DriverId::eAmdProprietary;
-#else
-        return false;
-#endif
-    }();
+    const bool uncapped_gpu_wait = UncappedGpuWaitEnabled(instance);
 
     PresentPacing::Selection pacing{};
     bool pres_paced = false;
@@ -1573,7 +1582,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         tr.present_ts_ns = pres_t1;
         tr.present_call_ns = pres_t0;
         tr.timing_present_id = timing_pid;
-        tr.frame_number = u32(BbStats::frame_number.load(std::memory_order_relaxed));
+        tr.frame_number = (!blank && frame && frame->frame_number != 0u)
+                              ? frame->frame_number
+                              : u32(BbStats::frame_number.load(std::memory_order_relaxed));
         tr.draws = trace_draws;
         tr.queued_presents = queued_before;
         tr.csm_builds = trace_csm_b;

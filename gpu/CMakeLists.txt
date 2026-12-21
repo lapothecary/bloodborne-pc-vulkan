@@ -17,32 +17,62 @@ if (BB_PORTABLE_ISA)
 endif()
 
 # bbport: link-time optimization (BB_LTO, default on) and profile-guided optimization
-# (BB_PGO: off, generate = instrumented build writing into BB_PGO_DIR, use = build with that
-# profile). Covers bbgpu and the static libraries linked into it. No -march: the same build
-# runs on the Steam Deck.
+# (BB_PGO: off, generate = instrumented build, use = GCC profile dir or Clang .profdata file).
+# Covers bbgpu and the static libraries linked into it. On Clang (Win32 CLANG64 & Linux Clang),
+# uses ThinLTO (`-flto=thin`) and LLVM IR PGO (`-fprofile-generate` / `-fprofile-use=<profdata>`).
 option(BB_LTO "Link-time optimization of bbgpu" ON)
-set(BB_PGO "off" CACHE STRING "Profile-guided optimization: off, generate, use")
-set(BB_PGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "Profile directory")
+set(BB_PGO "off" CACHE STRING "Profile-guided optimization: off, generate, use, or path to .profdata")
+set(BB_PGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "Profile directory (GCC) or default .profdata dir")
 if (BB_LTO)
-    include(CheckIPOSupported)
-    check_ipo_supported(RESULT bb_ipo_ok OUTPUT bb_ipo_error)
-    if (bb_ipo_ok)
-        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options(-flto=thin)
+        add_link_options(-flto=thin)
     else()
-        message(WARNING "LTO unavailable: ${bb_ipo_error}")
+        include(CheckIPOSupported)
+        check_ipo_supported(RESULT bb_ipo_ok OUTPUT bb_ipo_error)
+        if (bb_ipo_ok)
+            set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+            # Avoid GCC 14.2 lto1 ipa-icf ICE across FSR3/FSR4 Ffx* C header structs.
+            add_compile_options(-fno-ipa-icf)
+            add_link_options(-fno-ipa-icf)
+        else()
+            message(WARNING "LTO unavailable: ${bb_ipo_error}")
+        endif()
     endif()
 endif()
-if (BB_PGO STREQUAL "generate")
-    # Atomic counters: the GPU, recording, preparation and copy threads run the same code.
-    add_compile_options(-fprofile-generate=${BB_PGO_DIR} -fprofile-update=atomic)
-    add_link_options(-fprofile-generate=${BB_PGO_DIR})
-    add_compile_definitions(BB_PGO_GENERATE)
-elseif (BB_PGO STREQUAL "use")
-    # Partial training keeps unprofiled code optimized normally; counters from concurrent
-    # threads can be slightly inconsistent (correction). Functions changed since the profile
-    # (or built differently for it, bbgpu_init) are compiled without it.
-    add_compile_options(-fprofile-use=${BB_PGO_DIR} -fprofile-partial-training
-                        -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch)
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if (BB_PGO STREQUAL "generate")
+        add_compile_options(-fprofile-generate -fprofile-update=atomic)
+        add_link_options(-fprofile-generate)
+        add_compile_definitions(BB_PGO_GENERATE)
+    elseif (BB_PGO AND NOT BB_PGO STREQUAL "off")
+        set(_bb_pgo_file "${BB_PGO}")
+        if (BB_PGO STREQUAL "use")
+            set(_bb_pgo_file "${BB_PGO_DIR}/bbgpu.profdata")
+        endif()
+        if (EXISTS "${_bb_pgo_file}")
+            message(STATUS "Clang IR PGO enabled: ${_bb_pgo_file}")
+            add_compile_options(-fprofile-use=${_bb_pgo_file}
+                                -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+                                -Wno-backend-plugin)
+            add_link_options(-fprofile-use=${_bb_pgo_file})
+        else()
+            message(WARNING "Clang PGO profile not found: ${_bb_pgo_file} (continuing without PGO)")
+        endif()
+    endif()
+else()
+    if (BB_PGO STREQUAL "generate")
+        # Atomic counters: the GPU, recording, preparation and copy threads run the same code.
+        add_compile_options(-fprofile-generate=${BB_PGO_DIR} -fprofile-update=atomic)
+        add_link_options(-fprofile-generate=${BB_PGO_DIR})
+        add_compile_definitions(BB_PGO_GENERATE)
+    elseif (BB_PGO STREQUAL "use")
+        # Partial training keeps unprofiled code optimized normally; counters from concurrent
+        # threads can be slightly inconsistent (correction). Functions changed since the profile
+        # (or built differently for it, bbgpu_init) are compiled without it.
+        add_compile_options(-fprofile-use=${BB_PGO_DIR} -fprofile-partial-training
+                            -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch)
+    endif()
 endif()
 
 find_package(Vulkan REQUIRED)

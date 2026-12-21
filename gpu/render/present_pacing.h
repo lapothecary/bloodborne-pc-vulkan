@@ -851,6 +851,32 @@ inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchai
     return true;
 }
 
+/// Decides whether Frame N should arm `SharedQueueBlitOrderGate` (`Draw(N) -> Blit(N) -> Draw(N+1)`).
+///
+/// Always active under capped pacing, VSync FIFO (including high-refresh uncapped FIFO on AMD RDNA),
+/// Frame Generation, and non-blocking uncapped drivers (NVIDIA/Linux/Intel).
+///
+/// Bypassed ONLY in truly uncapped non-FIFO mode (`Immediate` / `Mailbox`, `target_period_ns == 0`,
+/// no Frame Generation) when `uncapped_gpu_wait` is enabled (Windows AMD proprietary driver): there,
+/// `bb:Present` synchronously sleeps ~4.5-5.2 ms waiting for `Blit(N)`'s GPU completion before
+/// `vkQueuePresentKHR`, so gating `Draw(N+2)` behind `Blit(N+1)` stalls `CPU 2` / `bb:VkRecorder`
+/// mid-frame whenever `CPU 2` overlaps `bb:Present`, creating `5.2 <-> 13.1 ms` sawtooth spikes.
+[[nodiscard]] inline constexpr bool ShouldGateBlitOrderForFrame(bool strict_present_order,
+                                                                bool loading_burst,
+                                                                bool clean_pacer, bool unlocked,
+                                                                bool is_fifo,
+                                                                std::uint64_t target_period_ns,
+                                                                bool fg_active,
+                                                                bool uncapped_gpu_wait) noexcept {
+    if (!strict_present_order || loading_burst || !clean_pacer || !unlocked) {
+        return false;
+    }
+    if (uncapped_gpu_wait && !is_fifo && target_period_ns == 0ull && !fg_active) {
+        return false;
+    }
+    return true;
+}
+
 /// Strict `Draw(N) -> Blit(N) -> Draw(N+1) -> Blit(N+1)` queue-ordering gate for `present_scheduler`
 /// blits sharing graphics queue 0 (`fam0 q0`) with `draw_scheduler`.
 ///

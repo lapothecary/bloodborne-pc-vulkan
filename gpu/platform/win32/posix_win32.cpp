@@ -419,6 +419,7 @@ struct Win32TopologyMasks {
     DWORD_PTR gx_workers = 0;
     DWORD_PTR gpu = 0;
     DWORD_PTR helper = 0;
+    uint32_t logical_cpus = 0;
 };
 
 const DWORD g_main_thread_id = GetCurrentThreadId();
@@ -442,6 +443,7 @@ const Win32TopologyMasks& GetWin32Topology() {
             __builtin_popcountll(proc_mask) <= 2) {
             return res;
         }
+        res.logical_cpus = static_cast<uint32_t>(__builtin_popcountll(proc_mask));
 
         struct PhysCore {
             DWORD_PTR mask = 0;
@@ -745,20 +747,29 @@ const Win32TopologyMasks& GetWin32Topology() {
                 res.gx_workers = (p_phys >= 8) ? p_remaining : (p_remaining | e_mask);
                 res.helper = e_mask;
             } else {
-                // CASE 3: Single-L3 Homogeneous CPU with >= 6 Physical Cores
-                // (e.g. Ryzen 5 5600X/7600X, Ryzen 7 5800X3D/7800X3D/9800X3D, Intel 6c/8c).
-                // Always give main a 2-core failover pool (avoiding CPU 0) and share a dedicated
-                // 2-3 core RHI critical pool when >= 8 physical cores, leaving >= 5 cores for workers.
+                // CASE 3: Single-L3 Homogeneous CPU.
+                // On < 8 physical cores (e.g. 6c/6t i5-8400/i5-9400F, 6c/12t R5 5600X), carving
+                // an exclusive core for `main` forces `bb:GpuComm`/`bb:DrawRec`/`bb:Present` onto
+                // the remaining 5 cores together with 6 GX workers and CPU 0 (Windows DPCs),
+                // causing 3-7 ms preemption spikes in uncapped play. Leave affinity unpinned so
+                // Windows schedules freely across all cores, and rely on thread priorities alone.
+                if (cores.size() < 8) {
+                    std::printf("GPU: Win32 thread topology: %zu physical cores (%u logical) across "
+                                "%zu L3 domain (unpinned; priorities only)\n",
+                                cores.size(), res.logical_cpus, domains.size());
+                    std::fflush(stdout);
+                    return res;
+                }
+                // >= 8 physical cores: give main a 2-core failover pool (avoiding CPU 0) and share
+                // a dedicated 2-3 core RHI critical pool, leaving >= 5 cores for workers.
                 auto any_core = [](const PhysCore&) { return true; };
                 DWORD_PTR rhi_crit = 0;
                 if (cores.size() >= 10) {
                     res.game_main = carve_pool(any_core, 2, 0, true);
                     rhi_crit = carve_pool(any_core, 3, 0, true);
-                } else if (cores.size() >= 8) {
-                    res.game_main = carve_pool(any_core, 1, 1, true);
-                    rhi_crit = carve_pool(any_core, 2, 1, true);
                 } else {
                     res.game_main = carve_pool(any_core, 1, 1, true);
+                    rhi_crit = carve_pool(any_core, 2, 1, true);
                 }
                 for (size_t i = 0; i < cores.size(); ++i) {
                     if (!core_used[i]) {
@@ -835,9 +846,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         RegisterWin32GxWorkerHandle();
     }
     const auto& topo = GetWin32Topology();
-    if (topo.game_main == 0) {
-        return;
-    }
+    const bool pinned = (topo.game_main != 0);
     static const bool fast_load_res = [] {
         return !bb_env_off("BB_FAST_LOAD");
     }();
@@ -848,9 +857,11 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         boost = true;
     } else if (starts_with(name, "GXWorker")) {
         mask = topo.gx_workers ? topo.gx_workers : topo.game_workers;
-        // Match main/HavokWorker/GXRenderThread priority so AdhocDraw & ScaleformStep sync
-        // barriers never stall 15-30ms behind Windows quantum preemption on hybrid 6P+4E CPUs.
-        boost = true;
+        // Match main/HavokWorker/GXRenderThread priority on >= 8 logical threads so AdhocDraw &
+        // ScaleformStep sync barriers never stall on hybrid 6P+4E CPUs. On <= 6 logical threads
+        // (e.g. 6c/6t i5-8400), keep GXWorker at normal priority so 5 GX workers never preempt
+        // critical render threads (`bb:GpuComm`, `bb:DrawRec`, `main`).
+        boost = (topo.logical_cpus == 0u || topo.logical_cpus > 6u);
     } else if (starts_with(name, "HavokWorker") ||
                starts_with(name, "CSChrThread") ||
                starts_with(name, "CSClothThread") ||
@@ -930,11 +941,11 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
                starts_with(name, "KatanaMain")) {
         mask = topo.helper;
     }
-    if (mask != 0) {
+    if (pinned && mask != 0) {
         SetThreadAffinityMask(GetCurrentThread(), mask);
-        if (boost) {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        }
+    }
+    if (boost) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
 } // namespace

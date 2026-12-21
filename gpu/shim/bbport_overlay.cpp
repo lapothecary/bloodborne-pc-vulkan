@@ -8069,7 +8069,11 @@ void FpsCounter() {
     ImGui::Begin("##fps", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-                     ImGuiWindowFlags_NoFocusOnAppearing);
+                     ImGuiWindowFlags_NoFocusOnAppearing |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+    if (menu_open.load(std::memory_order_relaxed)) {
+        ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow());
+    }
     const auto& s = BbSettings::Get();
     const auto out = BbSettings::CurrentOutput();
     const int rw = s.active_render_width.load(std::memory_order_relaxed);
@@ -9902,11 +9906,13 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
     BbCoopHud::Draw(game, menu_open, false);
+    const auto& overlay_s = BbSettings::Get();
+    if (overlay_s.show_fps &&
+        (!menu_open || overlay_s.show_additional_debug.load(std::memory_order_relaxed))) {
+        FpsCounter();
+    }
     if (menu_open) {
         Menu();
-    }
-    if (BbSettings::Get().show_fps && !menu_open) {
-        FpsCounter();
     }
     if (prompt_active && !menu_open) {
         TextPrompt();

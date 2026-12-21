@@ -51,6 +51,7 @@ struct Frame {
     u64 present_id = 0;     ///< monotonic low-latency frame ID (Reflex / Anti-Lag 2)
     u64 sim_start_ns = 0;   ///< monotonic simulation-start timestamp (for p98 present pacing)
     u64 blit_order_seq = 0; ///< shared-gfx strict `Draw(N) -> Blit(N) -> Draw(N+1)` gate sequence
+    u32 frame_number = 0;   ///< exact guest flip index stamped when PrepareFrame completed
     bool is_hdr = false;
     u8 id = 0;
     /// Frame generation: interpolated frames before this one, encoded identically (shown first).
