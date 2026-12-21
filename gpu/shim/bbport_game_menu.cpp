@@ -245,6 +245,7 @@ const char* TranslateForCurrentGameLang(const char* en) {
         {"Anisotropic Filtering", "Filtrage anisotrope", "Filtro anisotrópico", "Anisotrope Filterung", "Filtro anisotropico", "Filtro anisotrópico", "Filtrowanie anizotropowe", "異方性フィルタリング", "이방성 필터링", "各向异性过滤"},
         {"Model Detail (LOD)", "Détail des modèles (LOD)", "Detalle de modelos (LOD)", "Modelldetails (LOD)", "Dettaglio modelli (LOD)", "Detalhe dos modelos (LOD)", "Szczegółowość modeli (LOD)", "モデル詳細度 (LOD)", "모델 디테일 (LOD)", "模型细节 (LOD)"},
         {"UI & Icons Upscale", "Upscaling UI & Icônes", "Escalado de UI e iconos", "UI- & Icon-Upscaling", "Upscaling UI e icone", "Upscale de UI e ícones", "Skalowanie UI i ikon", "UI・アイコン高解像度化", "UI 및 아이콘 업스케일", "UI 与图标超分辨率"},
+        {"Smooth High-FPS UI", "Interface fluide haute FPS", "UI fluida a altos FPS", "Flüssiges High-FPS-UI", "UI fluida ad alti FPS", "UI fluida em alto FPS", "Płynny interfejs High-FPS", "高FPS滑らかUI", "부드러운 고FPS UI", "流畅高帧率界面"},
         {"On (AI / SDF 2x-4x)", "Activé (IA / SDF 2x-4x)", "Activado (IA / SDF 2x-4x)", "Ein (KI / SDF 2x-4x)", "Attivato (IA / SDF 2x-4x)", "Ativado (IA / SDF 2x-4x)", "Wł. (AI / SDF 2x-4x)", "オン (AI / SDF 2x-4x)", "켜짐 (AI / SDF 2x-4x)", "开启 (AI / SDF 2x-4x)"},
         {"Uncapped", "Illimité", "Sin límite", "Unbegrenzt", "Illimitato", "Ilimitado", "Bez limitu", "無制限", "제한 없음", "无限制"},
         {"Off", "Désactivé", "Desactivado", "Aus", "Disattivato", "Desativado", "Wył.", "オフ", "꺼짐", "关闭"},
@@ -456,7 +457,7 @@ bool IsControlsInlineToggle(ControlsRowKind k) {
            k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
            k == ControlsRowKind::LoadingTipsTimer || k == ControlsRowKind::ItemHotkeyMode;
 }
-constexpr int DisplaySlotCount = 11; ///< 11 visible rows shared by Display (13, scrollable) and Graphics (11, 0 scroll)
+constexpr int DisplaySlotCount = 11; ///< 11 visible rows shared by Display (13, scrollable) and Graphics (12, scrollable)
 enum DisplayItem : int {
     // System -> Display (13 screen/output/HUD items, scrolls smoothly via PortScrollBarV):
     DispItemAspect = 0,
@@ -472,7 +473,7 @@ enum DisplayItem : int {
     DispItemDisplayHud,
     DispItemSubtitles,
     DispItemPerfHud,
-    // System -> Graphics (11 rendering/quality items, 0 scroll on native ControllSetting):
+    // System -> Graphics (12 rendering/quality items, scrolls smoothly via PortScrollBarV):
     DispItemAntiAliasing,
     DispItemUpscaler,
     DispItemUpscalerMode,
@@ -483,15 +484,16 @@ enum DisplayItem : int {
     DispItemAnisotropic,
     DispItemModelLod,
     DispItemUiUpscale,
+    DispItemUiInterp,
     DispItemClothPhysics,
     TotalDisplayItems
 };
 constexpr int DisplayPageItemCount = DispItemAntiAliasing; // 13 items (0..12)
 constexpr int GraphicsPageFirstItem = DispItemAntiAliasing; // 13
-constexpr int GraphicsPageItemCount = TotalDisplayItems - GraphicsPageFirstItem; // 11 items (13..23)
+constexpr int GraphicsPageItemCount = TotalDisplayItems - GraphicsPageFirstItem; // 12 items (13..24)
 constexpr int kHdrPaperWhiteSteps[] = {100, 140, 180, 200, 220, 250, 280, 320, 360, 400, 450, 500};
 constexpr int kHdrPaperWhiteCount = int(sizeof(kHdrPaperWhiteSteps) / sizeof(kHdrPaperWhiteSteps[0]));
-bool active_display_is_graphics = false; ///< false = System->Display (13), true = System->Graphics (11)
+bool active_display_is_graphics = false; ///< false = System->Display (13), true = System->Graphics (12)
 int ActiveDisplayItemCount() {
     return active_display_is_graphics ? GraphicsPageItemCount : DisplayPageItemCount;
 }
@@ -819,12 +821,12 @@ void DefineTexts() {
          "Настройка клавиш клавиатуры, мыши или кнопок геймпада (по типу управления)",
          ControlsLayout);
 
-    // Page 3: System -> Graphics (11 rendering/quality items, 0 scroll via ControllSetting layout).
+    // Page 3: System -> Graphics (12 rendering/quality items, scrolls smoothly via PortScrollBarV).
     page("Graphics", "Графика",
          "Anti-Aliasing, Upscaler (DLSS/FSR/TAA), Sharpness, Frame Gen, Textures, Shadows, LOD & Cloth",
          "Сглаживание, апскейлер (DLSS/FSR/TAA), резкость, генерация кадров, текстуры, тени, LOD и ткань",
          ControlsLayout);
-    for (int slot = 0; slot < GraphicsPageItemCount; ++slot) {
+    for (int slot = 0; slot < DisplaySlotCount; ++slot) {
         pages.back().rows.push_back(
             {Field(FirstDisplaySlot + slot),
              DisplaySlotName + u32(slot),
@@ -2729,7 +2731,8 @@ void SyncDisplaySlotSliderWidget(u8* row, int slot, bool is_focused,
                                  int* out_mouse_target = nullptr) {
     const int item_idx = ResolveDisplayItem(slot);
     const char16_t* combo_text =
-        (item_idx == DispItemUiUpscale || item_idx == DispItemHdr10 || item_idx == DispItemTrueBlack ||
+        (item_idx == DispItemUiUpscale || item_idx == DispItemUiInterp ||
+         item_idx == DispItemHdr10 || item_idx == DispItemTrueBlack ||
          item_idx == DispItemDisplayHud || item_idx == DispItemSubtitles)
             ? TextOf(DisplaySlotVal + u32(slot))
             : nullptr;
@@ -3205,6 +3208,13 @@ void BuildDisplaySlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
 
+    if (item_idx == DispItemUiInterp) {
+        add_choice("Off", "Выкл");
+        add_choice("On", "Вкл");
+        out_selected_idx = s.ui_interp.load() ? 1 : 0;
+        return;
+    }
+
     if (item_idx == DispItemClothPhysics) {
         add_choice("Classic", "Классическая");
         add_choice("Native Smooth", "Плавная (любой FPS)");
@@ -3596,6 +3606,19 @@ void RefreshDisplaySlotTexts(int slot) {
                    "2x/4x апскейл логотипа, иконок оружия/брони/предметов и HUD на видеокарте (применяется мгновенно)");
         if (s.ui_upscale.load()) {
             SetDynamic(val_id, "On (AI / SDF 2x-4x)", "Вкл (AI / SDF 2x-4x)");
+        } else {
+            SetDynamic(val_id, "Off", "Выкл");
+        }
+        return;
+    }
+
+    if (item_idx == DispItemUiInterp) {
+        SetDynamic(name_id, "Smooth High-FPS UI", "Плавный интерфейс (High-FPS)");
+        SetDynamic(help_id,
+                   "Smoothly interpolates 30 FPS menu transitions, cursor glows, boss banners & HUD bars to monitor Hz (applies live)",
+                   "Плавно интерполирует 30 FPS анимации меню, курсора, баннеров и полосок HUD под частоту экрана (мгновенно)");
+        if (s.ui_interp.load()) {
+            SetDynamic(val_id, "On", "Вкл");
         } else {
             SetDynamic(val_id, "Off", "Выкл");
         }
@@ -4001,6 +4024,17 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
         const bool new_ui_up = (choice_idx != 0);
         if (new_ui_up != s.ui_upscale.load()) {
             s.ui_upscale = new_ui_up;
+            BbSettings::Save();
+        }
+        RefreshDisplaySlotTexts(slot);
+        UpdateDisplaySlotRowDisplay(row, slot);
+        return;
+    }
+
+    if (item_idx == DispItemUiInterp) {
+        const bool new_ui_interp = (choice_idx != 0);
+        if (new_ui_interp != s.ui_interp.load()) {
+            s.ui_interp = new_ui_interp;
             BbSettings::Save();
         }
         RefreshDisplaySlotTexts(slot);
@@ -5309,6 +5343,7 @@ void ResetDisplayPageToDefaults() {
         applied[ModelLod] = 0;
         BbGuestHooks::ApplyGameEffects();
         s.ui_upscale = true;
+        s.ui_interp = true;
         BbClothExp::SetMode(BbClothExp::ClothExpMode::XpbdEnhanced);
         s.cloth_exp_mode = static_cast<int>(BbClothExp::ClothExpMode::XpbdEnhanced);
         s.cloth_exp_chosen = true;
@@ -5513,8 +5548,8 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return 0;
         }
-        if (item_idx == DispItemUiUpscale || item_idx == DispItemDisplayHud ||
-            item_idx == DispItemSubtitles) {
+        if (item_idx == DispItemUiUpscale || item_idx == DispItemUiInterp ||
+            item_idx == DispItemDisplayHud || item_idx == DispItemSubtitles) {
             // 2-choice toggle rows: use inline <| Off / On |> ComboBox arrows (Left/Right or Confirm).
             SyncDisplaySlotSliderWidget(row, slot, is_focused);
             if (is_focused && in != 0) {
