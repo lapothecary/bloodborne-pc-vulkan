@@ -22,6 +22,8 @@
 
 namespace BbGameEngine {
 
+extern "C" {
+
 // M4-2: GX light blink update (`0x00ea25f0`) — holds cycle rollover between 30 Hz ticks.
 void PS4_SYSV_ABI GameEngine_GxBlink_Update(void* blink, float step) noexcept;
 
@@ -49,5 +51,7 @@ void* PS4_SYSV_ABI GameEngine_FastMemcpy(void* dst, const void* src, std::size_t
 
 // M6-8: Snappy menu close (`0x01ad7580`) — skips close fade-out wait while keeping loading screen fade.
 std::uint64_t PS4_SYSV_ABI GameEngine_Menu_StillFading(void* functor) noexcept;
+
+} // extern "C"
 
 } // namespace BbGameEngine

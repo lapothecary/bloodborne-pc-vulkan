@@ -17,6 +17,11 @@
 
 namespace BbGameEngine {
 
+// C3 helper: register Scaleform movie wrapper pointer.
+void ScaleformNoteMovieWrapper(const void* wrapper) noexcept;
+
+extern "C" {
+
 // C1: FMOD Ex 4.44.50 MemPool::free (0x00dab3a0) sound-group ring UAF guard.
 void PS4_SYSV_ABI GameEngine_FmodMemPool_Free(void* pool, void* ptr, const char* file,
                                               int line) noexcept;
@@ -25,8 +30,7 @@ void PS4_SYSV_ABI GameEngine_FmodMemPool_Free(void* pool, void* ptr, const char*
 std::int64_t PS4_SYSV_ABI GameEngine_GxFramePool_Borrow(std::uint8_t* ctx,
                                                         std::int64_t arg2) noexcept;
 
-// C3: Scaleform 4 wrapper tracking + HUD movie-lock + null-layout guard + FontSet fix.
-void ScaleformNoteMovieWrapper(const void* wrapper) noexcept;
+// C3: Scaleform 4 HUD movie-lock + null-layout guard + FontSet fix.
 void PS4_SYSV_ABI GameEngine_Scaleform_AdvanceJob(void* wrapper, void* arg2, std::uint32_t a3,
                                                   std::uint32_t a4) noexcept;
 void PS4_SYSV_ABI GameEngine_Scaleform_HudUpdate(void* item, void* state, float dt) noexcept;
@@ -38,5 +42,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_TextHandleChanges(std::uint8_t* node, voi
 std::uint8_t PS4_SYSV_ABI GameEngine_Scaleform_ContextCapture(std::uint8_t* ctx) noexcept;
 std::uint8_t PS4_SYSV_ABI GameEngine_Scaleform_FontSetRemoveAlt(
     std::uint8_t** set_ptr, std::uint64_t* key_handle_ptr) noexcept;
+
+} // extern "C"
 
 } // namespace BbGameEngine
