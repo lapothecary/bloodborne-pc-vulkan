@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include <SDL3/SDL.h>
+
 #include "../bbport_cheats.h"
 #include "../bbport_coop_hud.h"
 #include "../bbport_gem_studio.h"
@@ -78,6 +80,15 @@ struct State {
     int travel_headstone = -1; // -1 = All, 0..4 = Headstone
     bool travel_lit_only = false;
     char travel_search[128] = {};
+    char travel_coord_paste[256] = {};
+    int travel_coord_map_idx = 0;
+    float travel_coord_x = 0.0f;
+    float travel_coord_y = 0.0f;
+    float travel_coord_z = 0.0f;
+    float travel_coord_yaw = 0.0f;
+    float travel_coord_pitch = 0.0f;
+    bool travel_coord_set_cam = false;
+    bool travel_coord_init = false;
 
     // Cheats tab state
     int insight_slider = 0;
@@ -790,7 +801,7 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
 
     // 1-Click Emergency Return to Hunter's Dream Card
     {
-        const float dream_h = 74.0f * s;
+        const float dream_h = 62.0f * s;
         const ImVec2 dp0(lp_x0, y), dp1(lp_x1, y + dream_h);
         bool hov_d = false;
         if (HitBox("##gr_travel_dream", dp0, dp1, hov_d, can_warp, BbUiSfx::Sound::Confirm)) {
@@ -803,29 +814,29 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
             draw->AddRect(ImVec2(dp0.x + 1.0f, dp0.y + 1.0f), ImVec2(dp1.x - 1.0f, dp1.y - 1.0f),
                           ColRgba(218, 192, 136, can_warp ? 132 : 45), 0.0f, 0, 1.0f);
         }
-        const float ic_sz = 44.0f * s;
+        const float ic_sz = 38.0f * s;
         DrawPiece(draw, Piece::IconHuntersMark,
-                  ImVec2(dp0.x + 14.0f * s, dp0.y + (dream_h - ic_sz) * 0.5f),
-                  ImVec2(dp0.x + 14.0f * s + ic_sz, dp0.y + (dream_h + ic_sz) * 0.5f),
+                  ImVec2(dp0.x + 12.0f * s, dp0.y + (dream_h - ic_sz) * 0.5f),
+                  ImVec2(dp0.x + 12.0f * s + ic_sz, dp0.y + (dream_h + ic_sz) * 0.5f),
                   can_warp ? 0.98f : 0.45f);
-        const float tx = dp0.x + 14.0f * s + ic_sz + 14.0f * s;
-        const float max_tw = (dp1.x - 118.0f * s) - tx;
-        DrawTextAt(draw, font, 20.0f, s, ImVec2(tx, dp0.y + dream_h * 0.34f),
+        const float tx = dp0.x + 12.0f * s + ic_sz + 12.0f * s;
+        const float max_tw = (dp1.x - 114.0f * s) - tx;
+        DrawTextAt(draw, font, 19.0f, s, ImVec2(tx, dp0.y + dream_h * 0.34f),
                    can_warp ? (hov_d ? ColBright() : ColGold()) : ColDim(0.65f),
                    T("Hunter's Dream", "Сон Охотника"), max_tw);
-        DrawTextAt(draw, font, 13.5f, s, ImVec2(tx, dp0.y + dream_h * 0.70f),
+        DrawTextAt(draw, font, 13.0f, s, ImVec2(tx, dp0.y + dream_h * 0.72f),
                    ColDim(0.92f),
                    T("Instant 1-click escape (unstuck / safe hub)",
                      "Аварийный выход в 1 клик (если застряли)"), max_tw);
-        DrawInsetPill(draw, ImVec2(dp1.x - 104.0f * s, dp0.y + (dream_h - 32.0f * s) * 0.5f),
-                      ImVec2(dp1.x - 14.0f * s, dp0.y + (dream_h + 32.0f * s) * 0.5f),
-                      T("Warp", "Перейти"), hov_d, font, 15.0f, s,
+        DrawInsetPill(draw, ImVec2(dp1.x - 102.0f * s, dp0.y + (dream_h - 30.0f * s) * 0.5f),
+                      ImVec2(dp1.x - 12.0f * s, dp0.y + (dream_h + 30.0f * s) * 0.5f),
+                      T("Warp", "Перейти"), hov_d, font, 14.5f, s,
                       can_warp ? ColGold() : ColDim());
-        y += dream_h + 14.0f * s;
+        y += dream_h + 10.0f * s;
     }
 
     DrawOrnateDivider(draw, lp_x0, lp_x1, y, s, 0.55f);
-    y += 14.0f * s;
+    y += 10.0f * s;
 
     // 6 Headstone Filter Rows: All (44) + 5 Awakening Headstones
     struct HsRow {
@@ -844,8 +855,8 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         {4,  BbLampBonfire::kHeadstones[4].name_en, BbLampBonfire::kHeadstones[4].name_ru, hs_lit[4], hs_total[4]},
     }};
 
-    const float hs_h = 52.0f * s;
-    const float hs_gap = 7.0f * s;
+    const float hs_h = 42.0f * s;
+    const float hs_gap = 5.0f * s;
     for (const auto& r : hs_rows) {
         const ImVec2 p0(lp_x0, y), p1(lp_x1, y + hs_h);
         const bool active = (g.travel_headstone == r.id);
@@ -862,14 +873,14 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         } else {
             DrawNineSlice(draw, Piece::RowNormal, p0, p1, 14.0f, 10.0f * s, 0.84f);
         }
-        const float ic_sz = 30.0f * s;
+        const float ic_sz = 26.0f * s;
         DrawPiece(draw, (r.lit > 0) ? Piece::IconLampLit : Piece::IconLampUnlit,
-                  ImVec2(p0.x + 12.0f * s, p0.y + (hs_h - ic_sz) * 0.5f),
-                  ImVec2(p0.x + 12.0f * s + ic_sz, p0.y + (hs_h + ic_sz) * 0.5f),
+                  ImVec2(p0.x + 11.0f * s, p0.y + (hs_h - ic_sz) * 0.5f),
+                  ImVec2(p0.x + 11.0f * s + ic_sz, p0.y + (hs_h + ic_sz) * 0.5f),
                   (active || hov) ? 1.0f : 0.86f);
-        const float tx = p0.x + 12.0f * s + ic_sz + 12.0f * s;
-        const float max_tw = (p1.x - 94.0f * s) - tx;
-        DrawTextAt(draw, font, 17.5f, s, ImVec2(tx, p0.y + hs_h * 0.5f),
+        const float tx = p0.x + 11.0f * s + ic_sz + 10.0f * s;
+        const float max_tw = (p1.x - 90.0f * s) - tx;
+        DrawTextAt(draw, font, 16.5f, s, ImVec2(tx, p0.y + hs_h * 0.5f),
                    active ? ColBright() : (hov ? ColPlain() : ColPlain(0.88f)),
                    T(r.en, r.ru), max_tw);
         char cnt[24];
@@ -878,17 +889,17 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         } else {
             std::snprintf(cnt, sizeof(cnt), "%d", r.total);
         }
-        DrawInsetPill(draw, ImVec2(p1.x - 82.0f * s, p0.y + (hs_h - 26.0f * s) * 0.5f),
-                      ImVec2(p1.x - 12.0f * s, p0.y + (hs_h + 26.0f * s) * 0.5f),
-                      cnt, active, font, 14.0f, s,
+        DrawInsetPill(draw, ImVec2(p1.x - 80.0f * s, p0.y + (hs_h - 24.0f * s) * 0.5f),
+                      ImVec2(p1.x - 10.0f * s, p0.y + (hs_h + 24.0f * s) * 0.5f),
+                      cnt, active, font, 13.5f, s,
                       (r.lit > 0 && st.in_world) ? ColOnlineDot() : ColDim());
         y += hs_h + hs_gap;
     }
 
-    y += 8.0f * s;
+    y += 4.0f * s;
     // Lit-only filter toggle row
     {
-        const float row_h = 52.0f * s;
+        const float row_h = 42.0f * s;
         const ImVec2 p0(lp_x0, y), p1(lp_x1, y + row_h);
         bool hov = false;
         if (HitBox("##gr_tr_lit_only", p0, p1, hov)) {
@@ -899,26 +910,357 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         } else {
             DrawNineSlice(draw, Piece::RowNormal, p0, p1, 14.0f, 10.0f * s, 0.84f);
         }
-        const float tx = p0.x + 16.0f * s;
-        const float max_tw = (p1.x - 102.0f * s) - tx;
-        DrawTextAt(draw, font, 17.0f, s, ImVec2(tx, p0.y + row_h * 0.36f),
+        const float tx = p0.x + 14.0f * s;
+        const float max_tw = (p1.x - 98.0f * s) - tx;
+        DrawTextAt(draw, font, 15.5f, s, ImVec2(tx, p0.y + row_h * 0.34f),
                    (hov || g.travel_lit_only) ? ColBright() : ColPlain(),
                    T("Show Lit Lamps Only", "Только открытые лампы"), max_tw);
-        DrawTextAt(draw, font, 13.0f, s, ImVec2(tx, p0.y + row_h * 0.72f),
+        DrawTextAt(draw, font, 12.0f, s, ImVec2(tx, p0.y + row_h * 0.72f),
                    ColDim(0.88f),
                    T("OFF = all 44 lamps accessible (even unlit)", "ВЫКЛ = доступны все 44 лампы (вкл. неоткрытые)"), max_tw);
-        DrawInsetPill(draw, ImVec2(p1.x - 86.0f * s, p0.y + (row_h - 26.0f * s) * 0.5f),
-                      ImVec2(p1.x - 12.0f * s, p0.y + (row_h + 26.0f * s) * 0.5f),
+        DrawInsetPill(draw, ImVec2(p1.x - 84.0f * s, p0.y + (row_h - 24.0f * s) * 0.5f),
+                      ImVec2(p1.x - 10.0f * s, p0.y + (row_h + 24.0f * s) * 0.5f),
                       g.travel_lit_only ? T("ON", "ВКЛ") : T("OFF", "ВЫКЛ"), g.travel_lit_only,
-                      font, 14.0f, s, g.travel_lit_only ? ColOnlineDot() : ColDim());
+                      font, 13.5f, s, g.travel_lit_only ? ColOnlineDot() : ColDim());
         y += row_h + 10.0f * s;
     }
 
-    if (y + 24.0f * s <= y_bot) {
-        DrawTextAt(draw, font, 13.5f, s, ImVec2(lp_x0 + 4.0f * s, y + 10.0f * s), ColDim(0.86f),
-                   T("Skips departure animation, disables Fly/Noclip, and fully heals on arrival.",
-                     "Сразу экран загрузки без анимации; сбрасывает Fly/Noclip и лечит при прибытии."),
-                   (lp_x1 - lp_x0) - 8.0f * s);
+    // ---- COORDINATE TELEPORT (EXACT POS + CAMERA YAW/PITCH) ----
+    if (y + 180.0f * s <= y_bot) {
+        DrawOrnateDivider(draw, lp_x0, lp_x1, y, s, 0.55f);
+        y += 10.0f * s;
+
+        struct MapOpt {
+            std::uint32_t packed;
+            const char* code;
+            const char* name_en;
+            const char* name_ru;
+        };
+        static constexpr std::array<MapOpt, 17> kMapOpts{{
+            {0x00000000u, "Current", "Current Map",               "Текущая карта"},
+            {0x15000000u, "m21_00",  "Hunter's Dream",            "Сон Охотника"},
+            {0x15010000u, "m21_01",  "Old Workshop",              "Мастерская"},
+            {0x16000000u, "m22_00",  "Hemwick Charnel Lane",      "Хемвик"},
+            {0x17000000u, "m23_00",  "Old Yharnam",               "Старый Ярнам"},
+            {0x18000000u, "m24_00",  "Cathedral Ward",            "Соборный округ"},
+            {0x18010000u, "m24_01",  "Central Yharnam",           "Центр. Ярнам"},
+            {0x18020000u, "m24_02",  "Upper Cathedral Ward",      "Верх. Соборный"},
+            {0x19000000u, "m25_00",  "Cainhurst Castle",          "Кейнхёрст"},
+            {0x1A000000u, "m26_00",  "Nightmare of Mensis",       "Кошмар Менсиса"},
+            {0x1B000000u, "m27_00",  "Forbidden Woods",           "Запретный лес"},
+            {0x1C000000u, "m28_00",  "Yahar'gul",                 "Яаарг'ул"},
+            {0x20000000u, "m32_00",  "Byrgenwerth / Lake",        "Бюргенверт"},
+            {0x21000000u, "m33_00",  "Nightmare Frontier",        "Граница кошмара"},
+            {0x22000000u, "m34_00",  "Hunter's Nightmare (DLC)",  "Кошмар охотника"},
+            {0x23000000u, "m35_00",  "Research Hall (DLC)",       "Зал исследований"},
+            {0x24000000u, "m36_00",  "Fishing Hamlet (DLC)",      "Рыбацкая деревня"},
+        }};
+
+        if (!g.travel_coord_init && st.has_pos) {
+            g.travel_coord_x = st.current_pos[0];
+            g.travel_coord_y = st.current_pos[1];
+            g.travel_coord_z = st.current_pos[2];
+            if (st.has_cam) {
+                g.travel_coord_yaw = st.current_cam_yaw_deg;
+                g.travel_coord_pitch = st.current_cam_pitch_deg;
+                g.travel_coord_set_cam = true;
+            }
+            g.travel_coord_init = true;
+        }
+
+        auto apply_gr_parsed = [&](const char* txt) -> bool {
+            BbCheats::TeleportTarget parsed{};
+            if (!BbCheats::ParseTeleportInput(txt, parsed)) {
+                return false;
+            }
+            g.travel_coord_x = parsed.x;
+            g.travel_coord_y = parsed.y;
+            g.travel_coord_z = parsed.z;
+            if (parsed.has_cam) {
+                g.travel_coord_yaw = parsed.cam_yaw_deg;
+                g.travel_coord_pitch = parsed.cam_pitch_deg;
+                g.travel_coord_set_cam = true;
+            } else {
+                g.travel_coord_set_cam = false;
+            }
+            g.travel_coord_map_idx = 0;
+            if (parsed.has_map) {
+                for (int k = 1; k < int(kMapOpts.size()); ++k) {
+                    if (kMapOpts[std::size_t(k)].packed == parsed.packed_map) {
+                        g.travel_coord_map_idx = k;
+                        break;
+                    }
+                }
+            }
+            return true;
+        };
+
+        // Header row: title + Copy / Use pills
+        const float lp_w = lp_x1 - lp_x0;
+        const float hdr_h = 26.0f * s;
+        char cur_loc[192]{};
+        if (st.in_world && st.has_pos) {
+            const std::uint32_t area = (st.current_packed_map >> 24) & 0xFFu;
+            const std::uint32_t blk = (st.current_packed_map >> 16) & 0xFFu;
+            if (st.has_cam) {
+                std::snprintf(cur_loc, sizeof(cur_loc),
+                              "[m%02u_%02u] | Pos=(%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)",
+                              area, blk, st.current_pos[0], st.current_pos[1], st.current_pos[2],
+                              st.current_cam_yaw_deg, st.current_cam_pitch_deg);
+            } else {
+                std::snprintf(cur_loc, sizeof(cur_loc), "[m%02u_%02u] | Pos=(%.1f, %.1f, %.1f)",
+                              area, blk, st.current_pos[0], st.current_pos[1], st.current_pos[2]);
+            }
+        }
+        const float pill_w = 72.0f * s;
+        DrawTextAt(draw, font, 16.0f, s, ImVec2(lp_x0 + 2.0f * s, y + hdr_h * 0.5f), ColGold(),
+                   T("Coordinate Teleport", "Телепорт по координатам"),
+                   lp_w - 2.0f * pill_w - 18.0f * s);
+        {
+            const ImVec2 up0(lp_x1 - pill_w, y + 1.0f * s), up1(lp_x1, y + hdr_h - 1.0f * s);
+            const ImVec2 cp0(up0.x - pill_w - 6.0f * s, y + 1.0f * s);
+            const ImVec2 cp1(up0.x - 6.0f * s, y + hdr_h - 1.0f * s);
+            bool hov_c = false, hov_u = false;
+            const bool has_cur = (st.in_world && st.has_pos);
+            if (HitBox("##gr_tr_copy", cp0, cp1, hov_c, has_cur)) {
+                SDL_SetClipboardText(cur_loc);
+                ImGui::SetClipboardText(cur_loc);
+                if (cb.show_toast) {
+                    cb.show_toast(T("Copied [Loc] position & camera angle.",
+                                    "Координаты и угол камеры [Loc] скопированы."),
+                                  1.8f);
+                }
+            }
+            if (HitBox("##gr_tr_use", up0, up1, hov_u, has_cur)) {
+                g.travel_coord_x = st.current_pos[0];
+                g.travel_coord_y = st.current_pos[1];
+                g.travel_coord_z = st.current_pos[2];
+                if (st.has_cam) {
+                    g.travel_coord_yaw = st.current_cam_yaw_deg;
+                    g.travel_coord_pitch = st.current_cam_pitch_deg;
+                    g.travel_coord_set_cam = true;
+                }
+                g.travel_coord_map_idx = 0;
+            }
+            DrawInsetPill(draw, cp0, cp1, T("Copy", "Копир."), hov_c, font, 13.0f, s,
+                          has_cur ? ColPlain() : ColDim(0.55f));
+            DrawInsetPill(draw, up0, up1, T("Use", "Взять"), hov_u, font, 13.0f, s,
+                          has_cur ? ColPlain() : ColDim(0.55f));
+        }
+        y += hdr_h + 3.0f * s;
+
+        // Live `[mXX_YY] | Pos=(...) Cam=(yaw=..., pitch=...)` readout
+        if (cur_loc[0] != '\0') {
+            DrawTextAt(draw, font, 12.5f, s, ImVec2(lp_x0 + 2.0f * s, y + 9.0f * s),
+                       ColDim(0.95f), cur_loc, lp_w - 4.0f * s);
+        } else {
+            DrawTextAt(draw, font, 12.5f, s, ImVec2(lp_x0 + 2.0f * s, y + 9.0f * s),
+                       ColDim(0.75f),
+                       T("Load a save to read or copy live position & camera.",
+                         "Загрузите сохранение, чтобы увидеть позицию и камеру."),
+                       lp_w - 4.0f * s);
+        }
+        y += 20.0f * s;
+
+        const float fld_h = 30.0f * s;
+        const float gap = 6.0f * s;
+
+        // Row 1: Paste [Loc] input + Paste pill
+        {
+            const float paste_btn_w = 88.0f * s;
+            const float inp_w = std::max(120.0f * s, lp_w - paste_btn_w - gap);
+            ImGui::BeginDisabled(!can_warp);
+            ImGui::SetCursorScreenPos(ImVec2(lp_x0, y));
+            ScopedGrimoireStyle st_in(s);
+            ImGui::PushFont(font, 14.0f * FontRatio(s));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 5.0f * s));
+            ImGui::SetNextItemWidth(inp_w);
+            if (ImGui::InputTextWithHint(
+                    "##gr_tr_paste",
+                    T("Paste [Loc] (Pos + Cam) or X, Y, Z...",
+                      "Вставьте [Loc] (Pos + Cam) или X, Y, Z..."),
+                    g.travel_coord_paste, sizeof(g.travel_coord_paste),
+                    ImGuiInputTextFlags_EnterReturnsTrue)) {
+                if (apply_gr_parsed(g.travel_coord_paste)) {
+                    BbUiSfx::Play(BbUiSfx::Sound::Select);
+                }
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+
+            const ImVec2 pp0(lp_x0 + inp_w + gap, y), pp1(lp_x1, y + fld_h);
+            bool hov_p = false;
+            if (HitBox("##gr_tr_paste_btn", pp0, pp1, hov_p, can_warp)) {
+                const char* clip = ImGui::GetClipboardText();
+                char* sdl_clip = nullptr;
+                if (!clip || !*clip) {
+                    sdl_clip = SDL_GetClipboardText();
+                    clip = sdl_clip;
+                }
+                if (clip && *clip) {
+                    std::snprintf(g.travel_coord_paste, sizeof(g.travel_coord_paste), "%s", clip);
+                    if (apply_gr_parsed(g.travel_coord_paste)) {
+                        if (cb.show_toast) {
+                            cb.show_toast(T("Parsed map, coordinates & camera.",
+                                            "Карта, координаты и камера распознаны."),
+                                          1.8f);
+                        }
+                    } else if (cb.show_toast) {
+                        cb.show_toast(T("Clipboard does not contain 3 coordinates.",
+                                        "В буфере не найдены 3 координаты."),
+                                      1.8f);
+                    }
+                }
+                if (sdl_clip) {
+                    SDL_free(sdl_clip);
+                }
+            }
+            DrawInsetPill(draw, pp0, pp1, T("Paste", "Вставить"), hov_p, font, 13.5f, s,
+                          can_warp ? ColPlain() : ColDim(0.55f));
+            y += fld_h + gap;
+        }
+
+        // Row 2: Map selector + X / Y / Z inputs
+        {
+            const float map_w = std::clamp(lp_w * 0.36f, 132.0f * s, 185.0f * s);
+            const float xyz_w = std::max(52.0f * s, (lp_w - map_w - 3.0f * gap) / 3.0f);
+            ImGui::BeginDisabled(!can_warp);
+            ScopedGrimoireStyle st_in(s);
+            ImGui::PushFont(font, 14.0f * FontRatio(s));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * s, 5.0f * s));
+
+            const auto& cur_m = kMapOpts[std::size_t(g.travel_coord_map_idx)];
+            char map_lbl[64]{};
+            if (g.travel_coord_map_idx == 0) {
+                std::snprintf(map_lbl, sizeof(map_lbl), "%s", is_ru ? cur_m.name_ru : cur_m.name_en);
+            } else {
+                std::snprintf(map_lbl, sizeof(map_lbl), "[%s] %s", cur_m.code,
+                              is_ru ? cur_m.name_ru : cur_m.name_en);
+            }
+            ImGui::SetCursorScreenPos(ImVec2(lp_x0, y));
+            ImGui::SetNextItemWidth(map_w);
+            if (ImGui::BeginCombo("##gr_tr_map", map_lbl)) {
+                for (int k = 0; k < int(kMapOpts.size()); ++k) {
+                    const auto& o = kMapOpts[std::size_t(k)];
+                    char ol[64]{};
+                    if (k == 0) {
+                        std::snprintf(ol, sizeof(ol), "%s", is_ru ? o.name_ru : o.name_en);
+                    } else {
+                        std::snprintf(ol, sizeof(ol), "[%s] %s", o.code,
+                                      is_ru ? o.name_ru : o.name_en);
+                    }
+                    if (ImGui::Selectable(ol, g.travel_coord_map_idx == k)) {
+                        g.travel_coord_map_idx = k;
+                        BbUiSfx::Play(BbUiSfx::Sound::Select);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+
+            float cx = lp_x0 + map_w + gap;
+            ImGui::SetCursorScreenPos(ImVec2(cx, y));
+            ImGui::SetNextItemWidth(xyz_w);
+            ImGui::InputFloat("##gr_tr_x", &g.travel_coord_x, 0.0f, 0.0f, "X %.1f");
+            cx += xyz_w + gap;
+            ImGui::SetCursorScreenPos(ImVec2(cx, y));
+            ImGui::SetNextItemWidth(xyz_w);
+            ImGui::InputFloat("##gr_tr_y", &g.travel_coord_y, 0.0f, 0.0f, "Y %.1f");
+            cx += xyz_w + gap;
+            ImGui::SetCursorScreenPos(ImVec2(cx, y));
+            ImGui::SetNextItemWidth(lp_x1 - cx);
+            ImGui::InputFloat("##gr_tr_z", &g.travel_coord_z, 0.0f, 0.0f, "Z %.1f");
+
+            ImGui::PopStyleVar();
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+            y += fld_h + gap;
+        }
+
+        // Row 3: Camera toggle pill + Yaw / Pitch inputs + Teleport gilded button
+        {
+            const float cam_w = 104.0f * s;
+            const float go_w = std::clamp(lp_w * 0.30f, 118.0f * s, 160.0f * s);
+            const float ang_w = std::max(60.0f * s, (lp_w - cam_w - go_w - 3.0f * gap) * 0.5f);
+
+            const ImVec2 cp0(lp_x0, y), cp1(lp_x0 + cam_w, y + fld_h);
+            bool hov_cam = false;
+            if (HitBox("##gr_tr_cam_tog", cp0, cp1, hov_cam, can_warp)) {
+                g.travel_coord_set_cam = !g.travel_coord_set_cam;
+            }
+            DrawInsetPill(draw, cp0, cp1,
+                          g.travel_coord_set_cam ? T("Cam: ON", "Кам: ВКЛ")
+                                                 : T("Cam: OFF", "Кам: ВЫКЛ"),
+                          hov_cam || g.travel_coord_set_cam, font, 13.0f, s,
+                          g.travel_coord_set_cam ? ColOnlineDot() : ColDim());
+
+            const float ax0 = cp1.x + gap;
+            const float ax1 = ax0 + ang_w + gap;
+            ImGui::BeginDisabled(!can_warp || !g.travel_coord_set_cam);
+            ScopedGrimoireStyle st_in(s);
+            ImGui::PushFont(font, 14.0f * FontRatio(s));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * s, 5.0f * s));
+            ImGui::SetCursorScreenPos(ImVec2(ax0, y));
+            ImGui::SetNextItemWidth(ang_w);
+            ImGui::InputFloat("##gr_tr_yaw", &g.travel_coord_yaw, 0.0f, 0.0f, "Yaw %.1f");
+            ImGui::SetCursorScreenPos(ImVec2(ax1, y));
+            ImGui::SetNextItemWidth(ang_w);
+            ImGui::InputFloat("##gr_tr_pitch", &g.travel_coord_pitch, 0.0f, 0.0f, "Pitch %+.1f");
+            ImGui::PopStyleVar();
+            ImGui::PopFont();
+            ImGui::EndDisabled();
+
+            const ImVec2 gp0(lp_x1 - go_w, y), gp1(lp_x1, y + fld_h);
+            bool hov_go = false;
+            if (HitBox("##gr_tr_tp_go", gp0, gp1, hov_go, can_warp, BbUiSfx::Sound::Confirm)) {
+                const std::uint32_t dst_packed =
+                    kMapOpts[std::size_t(g.travel_coord_map_idx)].packed;
+                if (BbCheats::QueueTeleportToPosition(
+                        g.travel_coord_x, g.travel_coord_y, g.travel_coord_z, dst_packed, 0,
+                        g.travel_coord_set_cam, g.travel_coord_yaw, g.travel_coord_pitch)) {
+                    if (cb.show_toast) {
+                        char toast[224]{};
+                        if (dst_packed != 0u &&
+                            (dst_packed & 0xFFFF0000u) != (st.current_packed_map & 0xFFFF0000u)) {
+                            std::snprintf(toast, sizeof(toast),
+                                          T("Warping to %s -> (%.1f, %.1f, %.1f)...",
+                                            "Переход в %s -> (%.1f, %.1f, %.1f)..."),
+                                          kMapOpts[std::size_t(g.travel_coord_map_idx)].code,
+                                          g.travel_coord_x, g.travel_coord_y, g.travel_coord_z);
+                        } else if (g.travel_coord_set_cam) {
+                            std::snprintf(
+                                toast, sizeof(toast),
+                                T("Teleported to (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                  "Телепорт в (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)."),
+                                g.travel_coord_x, g.travel_coord_y, g.travel_coord_z,
+                                g.travel_coord_yaw, g.travel_coord_pitch);
+                        } else {
+                            std::snprintf(toast, sizeof(toast),
+                                          T("Teleported to (%.1f, %.1f, %.1f).",
+                                            "Телепорт в (%.1f, %.1f, %.1f)."),
+                                          g.travel_coord_x, g.travel_coord_y, g.travel_coord_z);
+                        }
+                        cb.show_toast(toast, 2.5f);
+                    }
+                    if (cb.close_menu) {
+                        cb.close_menu();
+                    }
+                }
+            }
+            if (hov_go) {
+                DrawRowSelectedAligned(draw, gp0, gp1, s, true);
+            } else {
+                DrawNineSlice(draw, Piece::RowNormal, gp0, gp1, 10.0f, 8.0f * s,
+                              can_warp ? 0.94f : 0.45f);
+                draw->AddRect(ImVec2(gp0.x + 1.0f, gp0.y + 1.0f),
+                              ImVec2(gp1.x - 1.0f, gp1.y - 1.0f),
+                              ColRgba(218, 192, 136, can_warp ? 140 : 45), 0.0f, 0, 1.0f);
+            }
+            DrawTextAt(draw, font, 14.5f, s,
+                       ImVec2((gp0.x + gp1.x) * 0.5f, (gp0.y + gp1.y) * 0.5f),
+                       can_warp ? (hov_go ? ColBright() : ColGold()) : ColDim(0.55f),
+                       T("Teleport", "Телепорт"), go_w - 10.0f * s, false, true);
+        }
     }
 
     // ---- RIGHT PAGE: SEARCH + SCROLLABLE LAMP LIST ----
