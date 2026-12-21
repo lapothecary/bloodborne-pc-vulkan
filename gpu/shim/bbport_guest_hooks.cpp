@@ -1879,6 +1879,8 @@ std::atomic<bool> g_loc_has_pos{false};
 std::atomic<float> g_loc_cam_yaw_deg{0.0f};
 std::atomic<float> g_loc_cam_pitch_deg{0.0f};
 std::atomic<bool> g_loc_has_cam{false};
+std::atomic<float> g_loc_char_rot_deg{0.0f};
+std::atomic<bool> g_loc_has_rot{false};
 std::atomic<u64> g_loc_last_ms{0ull};
 
 inline u64 SteadyNowMsLoc() noexcept {
@@ -1921,7 +1923,12 @@ u32 ReadCurrentPackedMapForHooks() noexcept {
     return *reinterpret_cast<const volatile u32*>(entry_addr + sizeof(u64));
 }
 
-bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z) noexcept {
+bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z,
+                                       float* out_rot_deg = nullptr,
+                                       bool* out_has_rot = nullptr) noexcept {
+    if (out_has_rot) {
+        *out_has_rot = false;
+    }
     constexpr u64 kWorldChrManPtr = 0x0553E878ull;
     const u64 chr_man = *reinterpret_cast<const volatile u64*>(ImageBase + kWorldChrManPtr);
     if (!IsReadableGuestRange(chr_man, 0x68u)) {
@@ -1944,6 +1951,13 @@ bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z)
     const float z = *reinterpret_cast<const volatile float*>(physics + 0x1E8u);
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
         return false;
+    }
+    if (out_rot_deg && out_has_rot) {
+        const float rot_y = *reinterpret_cast<const volatile float*>(physics + 0x1D4u);
+        if (std::isfinite(rot_y)) {
+            *out_rot_deg = std::remainder(rot_y * BbCameraFollow::kRadToDeg, 360.0f);
+            *out_has_rot = true;
+        }
     }
     out_x = x;
     out_y = y;
@@ -2032,14 +2046,20 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
             g_loc_packed_map.load(std::memory_order_relaxed) == 0u) {
             const u32 packed = ReadCurrentPackedMapForHooks();
             g_loc_packed_map.store(packed, std::memory_order_relaxed);
-            float px = 0.0f, py = 0.0f, pz = 0.0f;
-            if (packed != 0u && ReadLocalPlayerPhysicsPosForHooks(px, py, pz)) {
+            float px = 0.0f, py = 0.0f, pz = 0.0f, rot_deg = 0.0f;
+            bool has_rot = false;
+            if (packed != 0u && ReadLocalPlayerPhysicsPosForHooks(px, py, pz, &rot_deg, &has_rot)) {
                 g_loc_px.store(px, std::memory_order_relaxed);
                 g_loc_py.store(py, std::memory_order_relaxed);
                 g_loc_pz.store(pz, std::memory_order_relaxed);
                 g_loc_has_pos.store(true, std::memory_order_relaxed);
+                if (has_rot) {
+                    g_loc_char_rot_deg.store(rot_deg, std::memory_order_relaxed);
+                }
+                g_loc_has_rot.store(has_rot, std::memory_order_relaxed);
             } else {
                 g_loc_has_pos.store(false, std::memory_order_relaxed);
+                g_loc_has_rot.store(false, std::memory_order_relaxed);
             }
             if (camera && IsReadableGuestRange(reinterpret_cast<u64>(camera), 0x148u)) {
                 const auto* cam_layout =
@@ -5489,24 +5509,34 @@ std::string CurrentLocationTelemetrySuffix() {
     }
     const bool has_pos = g_loc_has_pos.load(std::memory_order_relaxed);
     const bool has_cam = g_loc_has_cam.load(std::memory_order_relaxed);
+    const bool has_rot = g_loc_has_rot.load(std::memory_order_relaxed);
     if (!has_pos && !has_cam) {
         return {};
     }
-    char buf[128]{};
-    if (has_pos && has_cam) {
-        std::snprintf(buf, sizeof(buf), " | Pos=(%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)",
+    char buf[160]{};
+    if (has_pos && has_cam && has_rot) {
+        std::snprintf(buf, sizeof(buf),
+                      " | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f, rot=%.2f)",
+                      g_loc_px.load(std::memory_order_relaxed),
+                      g_loc_py.load(std::memory_order_relaxed),
+                      g_loc_pz.load(std::memory_order_relaxed),
+                      g_loc_cam_yaw_deg.load(std::memory_order_relaxed),
+                      g_loc_cam_pitch_deg.load(std::memory_order_relaxed),
+                      g_loc_char_rot_deg.load(std::memory_order_relaxed));
+    } else if (has_pos && has_cam) {
+        std::snprintf(buf, sizeof(buf), " | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f)",
                       g_loc_px.load(std::memory_order_relaxed),
                       g_loc_py.load(std::memory_order_relaxed),
                       g_loc_pz.load(std::memory_order_relaxed),
                       g_loc_cam_yaw_deg.load(std::memory_order_relaxed),
                       g_loc_cam_pitch_deg.load(std::memory_order_relaxed));
     } else if (has_pos) {
-        std::snprintf(buf, sizeof(buf), " | Pos=(%.1f, %.1f, %.1f)",
+        std::snprintf(buf, sizeof(buf), " | Pos=(%.2f, %.2f, %.2f)",
                       g_loc_px.load(std::memory_order_relaxed),
                       g_loc_py.load(std::memory_order_relaxed),
                       g_loc_pz.load(std::memory_order_relaxed));
     } else {
-        std::snprintf(buf, sizeof(buf), " | Cam=(yaw=%.1f, pitch=%+.1f)",
+        std::snprintf(buf, sizeof(buf), " | Cam=(yaw=%.2f, pitch=%+.2f)",
                       g_loc_cam_yaw_deg.load(std::memory_order_relaxed),
                       g_loc_cam_pitch_deg.load(std::memory_order_relaxed));
     }

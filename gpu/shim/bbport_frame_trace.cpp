@@ -762,7 +762,8 @@ void OnFramePresented(const FrameRecord& rec, const Meta& meta, bool menu_open) 
             g_bg_accum.Reset();
             g_record_start_ns = rec.present_ts_ns;
             g_active_meta = meta;
-            g_start_location = BbGuestHooks::CurrentLocationLabel();
+            g_start_location =
+                BbGuestHooks::CurrentLocationLabel() + BbGuestHooks::CurrentLocationTelemetrySuffix();
             g_frames_recorded.store(0, std::memory_order_relaxed);
             g_elapsed_sec.store(0.0f, std::memory_order_relaxed);
             g_state.store(int(State::Recording), std::memory_order_release);
