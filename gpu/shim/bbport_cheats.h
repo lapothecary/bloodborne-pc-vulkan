@@ -83,6 +83,7 @@ inline constexpr std::uint64_t ChrMaxHpOff            = 0xFC;
 inline constexpr std::uint64_t ChrStaminaOff          = 0x134;
 inline constexpr std::uint64_t ChrMaxStaminaOff       = 0x138;
 inline constexpr std::uint64_t ChrFlagsOff            = 0x200;
+inline constexpr std::uint64_t ChrRotOff              = 0x1D0; // float[4] Euler (pitch, yaw, roll, 0) in physics module
 inline constexpr std::uint64_t ChrPosOff              = 0x1E0; // float[3] in physics module
 
 inline constexpr std::uint64_t PgdInsightOff          = 0x84;
@@ -127,6 +128,8 @@ struct Status {
     float current_cam_yaw_deg = 0.0f;     // Live follow camera yaw (degrees, matches `[Loc]`)
     float current_cam_pitch_deg = 0.0f;   // Live follow camera pitch (degrees, matches `[Loc]`)
     bool has_cam = false;
+    float current_char_rot_deg = 0.0f;    // Live Hunter body facing yaw (degrees, ChrPhysics + 0x1D4)
+    bool has_char_rot = false;
     std::string last_message_en;
     std::string last_message_ru;
     bool last_error = false;
@@ -185,15 +188,18 @@ struct TeleportTarget {
     float cam_yaw_deg = 0.0f;
     float cam_pitch_deg = 0.0f;
     bool has_cam = false;
+    float char_rot_deg = 0.0f;
+    bool has_char_rot = false;
 };
 
-// Queues an offline coordinate teleport to exact world `(x, y, z)` and optional camera angles.
+// Queues an offline coordinate teleport to exact world `(x, y, z)` and optional camera / facing angles.
 // - If `target_packed_map == 0` or matches the currently loaded map, snaps immediately (no reload).
 // - If `target_packed_map` differs, warps to a lamp in that map first and snaps to `(x, y, z)`
-//   (and optional camera yaw/pitch) automatically once the map finishes loading.
+//   (and optional camera yaw/pitch + body facing) automatically once the map finishes loading.
 bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_packed_map = 0u,
                              std::int32_t preferred_bonfire_id = 0, bool set_camera = false,
-                             float cam_yaw_deg = 0.0f, float cam_pitch_deg = 0.0f);
+                             float cam_yaw_deg = 0.0f, float cam_pitch_deg = 0.0f,
+                             bool set_char_rot = false, float char_rot_deg = 0.0f);
 
 Status GetStatus();
 

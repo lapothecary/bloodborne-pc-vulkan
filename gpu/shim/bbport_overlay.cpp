@@ -2392,7 +2392,9 @@ void DrawTravelTab() {
         static float tp_z = 0.0f;
         static float tp_yaw = 0.0f;
         static float tp_pitch = 0.0f;
+        static float tp_rot = 0.0f;
         static bool tp_set_cam = false;
+        static bool tp_set_rot = false;
         static bool tp_initialized = false;
 
         if (!tp_initialized && status.has_pos) {
@@ -2404,23 +2406,34 @@ void DrawTravelTab() {
                 tp_pitch = status.current_cam_pitch_deg;
                 tp_set_cam = true;
             }
+            if (status.has_char_rot) {
+                tp_rot = status.current_char_rot_deg;
+                tp_set_rot = true;
+            }
             tp_initialized = true;
         }
 
-        // Live current position + camera angle readout + Copy [Loc] button
+        // Live current position + camera angle + body facing readout + Copy [Loc] button
         if (status.in_world && status.has_pos) {
             const std::uint32_t pm = status.current_packed_map;
             const std::uint32_t area = (pm >> 24) & 0xFFu;
             const std::uint32_t blk = (pm >> 16) & 0xFFu;
-            char cur_line[192]{};
-            if (status.has_cam) {
+            char cur_line[224]{};
+            if (status.has_cam && status.has_char_rot) {
+                std::snprintf(
+                    cur_line, sizeof(cur_line),
+                    "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f, rot=%.2f)",
+                    area, blk, status.current_pos[0], status.current_pos[1], status.current_pos[2],
+                    status.current_cam_yaw_deg, status.current_cam_pitch_deg,
+                    status.current_char_rot_deg);
+            } else if (status.has_cam) {
                 std::snprintf(cur_line, sizeof(cur_line),
-                              "[m%02u_%02u] | Pos=(%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)",
+                              "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f)",
                               area, blk, status.current_pos[0], status.current_pos[1],
                               status.current_pos[2], status.current_cam_yaw_deg,
                               status.current_cam_pitch_deg);
             } else {
-                std::snprintf(cur_line, sizeof(cur_line), "[m%02u_%02u] | Pos=(%.1f, %.1f, %.1f)",
+                std::snprintf(cur_line, sizeof(cur_line), "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f)",
                               area, blk, status.current_pos[0], status.current_pos[1],
                               status.current_pos[2]);
             }
@@ -2444,7 +2457,14 @@ void DrawTravelTab() {
                     tp_pitch = status.current_cam_pitch_deg;
                     tp_set_cam = true;
                 }
+                if (status.has_char_rot) {
+                    tp_rot = status.current_char_rot_deg;
+                    tp_set_rot = true;
+                } else {
+                    tp_set_rot = false;
+                }
                 map_opt_idx = 0;
+                paste_buf[0] = '\0';
                 PlayOverlaySfx(BbUiSfx::Sound::Select);
             }
         }
@@ -2464,6 +2484,12 @@ void DrawTravelTab() {
             } else {
                 tp_set_cam = false;
             }
+            if (parsed.has_char_rot) {
+                tp_rot = parsed.char_rot_deg;
+                tp_set_rot = true;
+            } else {
+                tp_set_rot = false;
+            }
             map_opt_idx = 0;
             if (parsed.has_map) {
                 for (int k = 1; k < int(kMapOptions.size()); ++k) {
@@ -2476,34 +2502,40 @@ void DrawTravelTab() {
             return true;
         };
 
-        // Quick paste bar for `[Loc] ... [m24_01] | Pos=(-233.0, -37.4, 2.0) Cam=(yaw=65.8, pitch=+24.9)`
+        // Quick paste bar: live-parses immediately on Ctrl+V or typing (no Enter required).
         ImGui::BeginDisabled(!can_warp);
         ImGui::SetNextItemWidth(-156.0f * base_scale);
         if (ImGui::InputTextWithHint(
                 "##tr_coord_paste",
                 BbSettings::MenuText("Paste [Loc] line (Pos + Cam) or X, Y, Z...",
                                      "Вставьте строку [Loc] (Pos + Cam) или X, Y, Z..."),
-                paste_buf, sizeof(paste_buf), ImGuiInputTextFlags_EnterReturnsTrue)) {
-            if (apply_parsed_text(paste_buf)) {
-                PlayOverlaySfx(BbUiSfx::Sound::Select);
-            }
+                paste_buf, sizeof(paste_buf))) {
+            (void)apply_parsed_text(paste_buf);
         }
         ImGui::SameLine();
         if (ImGui::Button(BbSettings::MenuText("Paste##tr_paste_btn", "Вставить##tr_paste_btn"),
                           ImVec2(74.0f * base_scale, 0.0f))) {
             const char* clip = ImGui::GetClipboardText();
+            char* sdl_clip = nullptr;
+            if (!clip || !*clip) {
+                sdl_clip = SDL_GetClipboardText();
+                clip = sdl_clip;
+            }
             if (clip && *clip) {
                 std::snprintf(paste_buf, sizeof(paste_buf), "%s", clip);
                 if (apply_parsed_text(paste_buf)) {
                     PlayOverlaySfx(BbUiSfx::Sound::Select);
-                    ShowToast(BbSettings::MenuText("Parsed map & coordinates from clipboard.",
-                                                   "Карта и координаты распознаны из буфера."),
+                    ShowToast(BbSettings::MenuText("Parsed map, coordinates & camera.",
+                                                   "Карта, координаты и камера распознаны."),
                               2.0f);
                 } else {
                     ShowToast(BbSettings::MenuText("Clipboard does not contain 3 coordinates.",
                                                    "В буфере не найдены 3 координаты."),
                               2.0f);
                 }
+            }
+            if (sdl_clip) {
+                SDL_free(sdl_clip);
             }
         }
         ImGui::SameLine();
@@ -2549,14 +2581,15 @@ void DrawTravelTab() {
         }
         ImGui::SameLine();
         const float coord_w = 82.0f * base_scale;
+        bool manual_edit = false;
         ImGui::SetNextItemWidth(coord_w);
-        ImGui::InputFloat("X##tr_x", &tp_x, 0.0f, 0.0f, "%.1f");
+        manual_edit |= ImGui::InputFloat("X##tr_x", &tp_x, 0.0f, 0.0f, "%.2f");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(coord_w);
-        ImGui::InputFloat("Y##tr_y", &tp_y, 0.0f, 0.0f, "%.1f");
+        manual_edit |= ImGui::InputFloat("Y##tr_y", &tp_y, 0.0f, 0.0f, "%.2f");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(coord_w);
-        ImGui::InputFloat("Z##tr_z", &tp_z, 0.0f, 0.0f, "%.1f");
+        manual_edit |= ImGui::InputFloat("Z##tr_z", &tp_z, 0.0f, 0.0f, "%.2f");
 
         // Optional exact camera orientation (Yaw / Pitch in degrees, matching `[Loc]` telemetry)
         ImGui::Checkbox(BbSettings::MenuText("Set Camera##tr_set_cam", "Угол камеры##tr_set_cam"),
@@ -2564,11 +2597,14 @@ void DrawTravelTab() {
         ImGui::BeginDisabled(!tp_set_cam);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(coord_w);
-        ImGui::InputFloat("Yaw##tr_yaw", &tp_yaw, 0.0f, 0.0f, "%.1f");
+        manual_edit |= ImGui::InputFloat("Yaw##tr_yaw", &tp_yaw, 0.0f, 0.0f, "%.2f");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(coord_w);
-        ImGui::InputFloat("Pitch##tr_pitch", &tp_pitch, 0.0f, 0.0f, "%+.1f");
+        manual_edit |= ImGui::InputFloat("Pitch##tr_pitch", &tp_pitch, 0.0f, 0.0f, "%.2f");
         ImGui::EndDisabled();
+        if (manual_edit) {
+            paste_buf[0] = '\0';
+        }
 
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.34f, 0.44f, 0.92f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.46f, 0.60f, 1.0f));
@@ -2576,31 +2612,30 @@ void DrawTravelTab() {
                 BbSettings::MenuText("Teleport to Coordinates##tr_tp_go",
                                      "Телепортироваться по координатам##tr_tp_go"),
                 ImVec2(-1.0f, 28.0f * base_scale))) {
-            // If user typed something in paste_buf without clicking Parse, try parsing it if
-            // X/Y/Z are still default; otherwise honor the explicit X/Y/Z & Map fields.
             const std::uint32_t dst_packed = kMapOptions[std::size_t(map_opt_idx)].packed;
             if (BbCheats::QueueTeleportToPosition(tp_x, tp_y, tp_z, dst_packed, 0, tp_set_cam,
-                                                  tp_yaw, tp_pitch)) {
+                                                  tp_yaw, tp_pitch, tp_set_cam && tp_set_rot,
+                                                  tp_rot)) {
                 PlayOverlaySfx(BbUiSfx::Sound::Confirm);
                 char toast[224]{};
                 if (dst_packed != 0u &&
                     (dst_packed & 0xFFFF0000u) != (status.current_packed_map & 0xFFFF0000u)) {
                     std::snprintf(
                         toast, sizeof(toast),
-                        BbSettings::MenuText("Warping to %s -> (%.1f, %.1f, %.1f)...",
-                                             "Переход в %s -> (%.1f, %.1f, %.1f)..."),
+                        BbSettings::MenuText("Warping to %s -> (%.2f, %.2f, %.2f)...",
+                                             "Переход в %s -> (%.2f, %.2f, %.2f)..."),
                         kMapOptions[std::size_t(map_opt_idx)].code, tp_x, tp_y, tp_z);
                 } else if (tp_set_cam) {
                     std::snprintf(
                         toast, sizeof(toast),
                         BbSettings::MenuText(
-                            "Teleported to (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
-                            "Телепорт в (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)."),
+                            "Teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                            "Телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f)."),
                         tp_x, tp_y, tp_z, tp_yaw, tp_pitch);
                 } else {
                     std::snprintf(toast, sizeof(toast),
-                                  BbSettings::MenuText("Teleported to (%.1f, %.1f, %.1f).",
-                                                       "Телепорт в (%.1f, %.1f, %.1f)."),
+                                  BbSettings::MenuText("Teleported to (%.2f, %.2f, %.2f).",
+                                                       "Телепорт в (%.2f, %.2f, %.2f)."),
                                   tp_x, tp_y, tp_z);
                 }
                 ShowToast(toast, 2.5f);

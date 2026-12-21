@@ -52,6 +52,8 @@ bool CameraLookAvailable();
 bool CameraLookAdd(float pitch, float yaw);
 /// Returns the latest live follow-camera angles in degrees (`yaw`, `pitch`, matching `[Loc]` logs).
 bool GetCurrentCameraAnglesDeg(float& out_yaw_deg, float& out_pitch_deg) noexcept;
+/// Arms an immediate follow-camera pivot & arm-length snap (no spring lag even on <5 m teleports).
+void SnapCameraPivot() noexcept;
 /// Arms an exact camera angle snap (degrees, matching `[Loc]` telemetry) for the next few
 /// `ChrExFollowCam::Update` frames (used by offline Coordinate Teleport; zero cost when idle).
 void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept;

@@ -426,12 +426,22 @@ void TestCheatsPureSafety() {
            std::fabs(tp.cam_pitch_deg - 0.0f) < 1e-3f);
     assert(BbCheats::FindDefaultBonfireForPackedMap(tp.packed_map, tp.x, tp.y, tp.z) == 2202951);
 
-    // Central Yharnam benchmark `[Loc]` with reversed pitch/yaw order:
+    // Central Yharnam benchmark `[Loc]` with reversed pitch/yaw order (without rot):
     assert(BbCheats::ParseTeleportInput(
         "[m24_01] | Pos=(-233.0, -37.4, 2.0) Cam=(pitch=+24.9, yaw=65.8)", tp));
     assert(tp.has_map && tp.packed_map == 0x18010000u);
-    assert(tp.has_cam && std::fabs(tp.cam_yaw_deg - 65.8f) < 1e-3f &&
+    assert(tp.has_cam && !tp.has_char_rot && std::fabs(tp.cam_yaw_deg - 65.8f) < 1e-3f &&
            std::fabs(tp.cam_pitch_deg - 24.9f) < 1e-3f);
+
+    // Centimeter-exact Copy string with Cam yaw/pitch + Hunter body facing rot:
+    assert(BbCheats::ParseTeleportInput(
+        "[m24_01] | Pos=(-252.14, -35.21, 37.82) Cam=(yaw=125.72, pitch=+7.91, rot=-54.35)", tp));
+    assert(tp.has_map && tp.packed_map == 0x18010000u);
+    assert(std::fabs(tp.x - (-252.14f)) < 1e-3f && std::fabs(tp.y - (-35.21f)) < 1e-3f &&
+           std::fabs(tp.z - 37.82f) < 1e-3f);
+    assert(tp.has_cam && std::fabs(tp.cam_yaw_deg - 125.72f) < 1e-3f &&
+           std::fabs(tp.cam_pitch_deg - 7.91f) < 1e-3f);
+    assert(tp.has_char_rot && std::fabs(tp.char_rot_deg - (-54.35f)) < 1e-3f);
 
     // Bare space-separated coordinates (no map, no camera):
     assert(BbCheats::ParseTeleportInput("-193.4 -28.6 68.5", tp));

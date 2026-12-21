@@ -456,7 +456,7 @@ struct RuntimeState {
     }
 
     void ComputePivot(std::uint8_t* raw_cam, const float* prev_pivot_rebased,
-                      float* xmm_save_area, int mode) noexcept {
+                      float* xmm_save_area, int mode, bool force_snap_pivot = false) noexcept {
         if (!raw_cam || !prev_pivot_rebased || !xmm_save_area) {
             return;
         }
@@ -485,12 +485,17 @@ struct RuntimeState {
         float diag_chr_speed = 0.0f;
         const float base_arm_before_boost = cam->arm_length_target;
 
-        if (mode == ModeLocked || cam->reset_cut_flag != 0) {
-            // Mode 2: 1:1 rigid character lock (0 pixel lag) or camera cut reset.
+        if (force_snap_pivot || mode == ModeLocked || cam->reset_cut_flag != 0) {
+            // Mode 2: 1:1 rigid character lock (0 pixel lag), camera cut reset, or Coordinate Teleport.
             out[0] = target[0];
             out[1] = target[1];
             out[2] = target[2];
+            has_prev_origin_offset = false;
             ResetSpringState();
+            if (force_snap_pivot && std::isfinite(cam->arm_length_target) &&
+                cam->arm_length_target >= 0.5f && cam->arm_length_target <= 25.0f) {
+                cam->arm_length_cur = cam->arm_length_target;
+            }
         } else if (mode == ModeOriginal) {
             // Mode 0: Authentic PS4 Bloodborne 30-FPS camera inertia scaled continuously by dt.
             if (lag_dist_sq > 25.0f) {

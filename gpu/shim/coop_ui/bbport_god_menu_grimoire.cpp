@@ -87,7 +87,9 @@ struct State {
     float travel_coord_z = 0.0f;
     float travel_coord_yaw = 0.0f;
     float travel_coord_pitch = 0.0f;
+    float travel_coord_rot = 0.0f;
     bool travel_coord_set_cam = false;
+    bool travel_coord_set_rot = false;
     bool travel_coord_init = false;
 
     // Cheats tab state
@@ -965,6 +967,10 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                 g.travel_coord_pitch = st.current_cam_pitch_deg;
                 g.travel_coord_set_cam = true;
             }
+            if (st.has_char_rot) {
+                g.travel_coord_rot = st.current_char_rot_deg;
+                g.travel_coord_set_rot = true;
+            }
             g.travel_coord_init = true;
         }
 
@@ -983,6 +989,12 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
             } else {
                 g.travel_coord_set_cam = false;
             }
+            if (parsed.has_char_rot) {
+                g.travel_coord_rot = parsed.char_rot_deg;
+                g.travel_coord_set_rot = true;
+            } else {
+                g.travel_coord_set_rot = false;
+            }
             g.travel_coord_map_idx = 0;
             if (parsed.has_map) {
                 for (int k = 1; k < int(kMapOpts.size()); ++k) {
@@ -998,17 +1010,23 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         // Header row: title + Copy / Use pills
         const float lp_w = lp_x1 - lp_x0;
         const float hdr_h = 26.0f * s;
-        char cur_loc[192]{};
+        char cur_loc[224]{};
         if (st.in_world && st.has_pos) {
             const std::uint32_t area = (st.current_packed_map >> 24) & 0xFFu;
             const std::uint32_t blk = (st.current_packed_map >> 16) & 0xFFu;
-            if (st.has_cam) {
+            if (st.has_cam && st.has_char_rot) {
+                std::snprintf(
+                    cur_loc, sizeof(cur_loc),
+                    "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f, rot=%.2f)",
+                    area, blk, st.current_pos[0], st.current_pos[1], st.current_pos[2],
+                    st.current_cam_yaw_deg, st.current_cam_pitch_deg, st.current_char_rot_deg);
+            } else if (st.has_cam) {
                 std::snprintf(cur_loc, sizeof(cur_loc),
-                              "[m%02u_%02u] | Pos=(%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)",
+                              "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f)",
                               area, blk, st.current_pos[0], st.current_pos[1], st.current_pos[2],
                               st.current_cam_yaw_deg, st.current_cam_pitch_deg);
             } else {
-                std::snprintf(cur_loc, sizeof(cur_loc), "[m%02u_%02u] | Pos=(%.1f, %.1f, %.1f)",
+                std::snprintf(cur_loc, sizeof(cur_loc), "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f)",
                               area, blk, st.current_pos[0], st.current_pos[1], st.current_pos[2]);
             }
         }
@@ -1040,7 +1058,14 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                     g.travel_coord_pitch = st.current_cam_pitch_deg;
                     g.travel_coord_set_cam = true;
                 }
+                if (st.has_char_rot) {
+                    g.travel_coord_rot = st.current_char_rot_deg;
+                    g.travel_coord_set_rot = true;
+                } else {
+                    g.travel_coord_set_rot = false;
+                }
                 g.travel_coord_map_idx = 0;
+                g.travel_coord_paste[0] = '\0';
             }
             DrawInsetPill(draw, cp0, cp1, T("Copy", "Копир."), hov_c, font, 13.0f, s,
                           has_cur ? ColPlain() : ColDim(0.55f));
@@ -1049,7 +1074,7 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         }
         y += hdr_h + 3.0f * s;
 
-        // Live `[mXX_YY] | Pos=(...) Cam=(yaw=..., pitch=...)` readout
+        // Live `[mXX_YY] | Pos=(...) Cam=(yaw=..., pitch=..., rot=...)` readout
         if (cur_loc[0] != '\0') {
             DrawTextAt(draw, font, 12.5f, s, ImVec2(lp_x0 + 2.0f * s, y + 9.0f * s),
                        ColDim(0.95f), cur_loc, lp_w - 4.0f * s);
@@ -1065,7 +1090,7 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
         const float fld_h = 30.0f * s;
         const float gap = 6.0f * s;
 
-        // Row 1: Paste [Loc] input + Paste pill
+        // Row 1: Paste [Loc] input (live-parses immediately on Ctrl+V / edit) + Paste pill
         {
             const float paste_btn_w = 88.0f * s;
             const float inp_w = std::max(120.0f * s, lp_w - paste_btn_w - gap);
@@ -1079,11 +1104,8 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                     "##gr_tr_paste",
                     T("Paste [Loc] (Pos + Cam) or X, Y, Z...",
                       "Вставьте [Loc] (Pos + Cam) или X, Y, Z..."),
-                    g.travel_coord_paste, sizeof(g.travel_coord_paste),
-                    ImGuiInputTextFlags_EnterReturnsTrue)) {
-                if (apply_gr_parsed(g.travel_coord_paste)) {
-                    BbUiSfx::Play(BbUiSfx::Sound::Select);
-                }
+                    g.travel_coord_paste, sizeof(g.travel_coord_paste))) {
+                (void)apply_gr_parsed(g.travel_coord_paste);
             }
             ImGui::PopStyleVar();
             ImGui::PopFont();
@@ -1121,10 +1143,13 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
             y += fld_h + gap;
         }
 
-        // Row 2: Map selector + X / Y / Z inputs
+        // Row 2: Map selector + X / Y / Z centimeter-exact inputs
+        bool gr_manual_edit = false;
         {
-            const float map_w = std::clamp(lp_w * 0.36f, 132.0f * s, 185.0f * s);
-            const float xyz_w = std::max(52.0f * s, (lp_w - map_w - 3.0f * gap) / 3.0f);
+            const float map_w = std::clamp(lp_w * 0.34f, 126.0f * s, 175.0f * s);
+            const float lbl_w = 13.0f * s;
+            const float xyz_w =
+                std::max(48.0f * s, (lp_w - map_w - 3.0f * lbl_w - 3.0f * gap) / 3.0f);
             ImGui::BeginDisabled(!can_warp);
             ScopedGrimoireStyle st_in(s);
             ImGui::PushFont(font, 14.0f * FontRatio(s));
@@ -1158,18 +1183,27 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                 ImGui::EndCombo();
             }
 
+            const float mid_y = y + fld_h * 0.5f;
             float cx = lp_x0 + map_w + gap;
+            DrawTextAt(draw, font, 12.5f, s, ImVec2(cx, mid_y), ColDim(0.85f), "X", lbl_w);
+            cx += lbl_w;
             ImGui::SetCursorScreenPos(ImVec2(cx, y));
             ImGui::SetNextItemWidth(xyz_w);
-            ImGui::InputFloat("##gr_tr_x", &g.travel_coord_x, 0.0f, 0.0f, "X %.1f");
+            gr_manual_edit |= ImGui::InputFloat("##gr_tr_x", &g.travel_coord_x, 0.0f, 0.0f, "%.2f");
             cx += xyz_w + gap;
+
+            DrawTextAt(draw, font, 12.5f, s, ImVec2(cx, mid_y), ColDim(0.85f), "Y", lbl_w);
+            cx += lbl_w;
             ImGui::SetCursorScreenPos(ImVec2(cx, y));
             ImGui::SetNextItemWidth(xyz_w);
-            ImGui::InputFloat("##gr_tr_y", &g.travel_coord_y, 0.0f, 0.0f, "Y %.1f");
+            gr_manual_edit |= ImGui::InputFloat("##gr_tr_y", &g.travel_coord_y, 0.0f, 0.0f, "%.2f");
             cx += xyz_w + gap;
+
+            DrawTextAt(draw, font, 12.5f, s, ImVec2(cx, mid_y), ColDim(0.85f), "Z", lbl_w);
+            cx += lbl_w;
             ImGui::SetCursorScreenPos(ImVec2(cx, y));
-            ImGui::SetNextItemWidth(lp_x1 - cx);
-            ImGui::InputFloat("##gr_tr_z", &g.travel_coord_z, 0.0f, 0.0f, "Z %.1f");
+            ImGui::SetNextItemWidth(std::max(44.0f * s, lp_x1 - cx));
+            gr_manual_edit |= ImGui::InputFloat("##gr_tr_z", &g.travel_coord_z, 0.0f, 0.0f, "%.2f");
 
             ImGui::PopStyleVar();
             ImGui::PopFont();
@@ -1179,9 +1213,13 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
 
         // Row 3: Camera toggle pill + Yaw / Pitch inputs + Teleport gilded button
         {
-            const float cam_w = 104.0f * s;
-            const float go_w = std::clamp(lp_w * 0.30f, 118.0f * s, 160.0f * s);
-            const float ang_w = std::max(60.0f * s, (lp_w - cam_w - go_w - 3.0f * gap) * 0.5f);
+            const float cam_w = 96.0f * s;
+            const float go_w = std::clamp(lp_w * 0.27f, 110.0f * s, 148.0f * s);
+            const float yaw_lbl_w = 30.0f * s;
+            const float pit_lbl_w = 36.0f * s;
+            const float ang_w = std::max(
+                52.0f * s,
+                (lp_w - cam_w - go_w - yaw_lbl_w - pit_lbl_w - 3.0f * gap) * 0.5f);
 
             const ImVec2 cp0(lp_x0, y), cp1(lp_x0 + cam_w, y + fld_h);
             bool hov_cam = false;
@@ -1194,21 +1232,34 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                           hov_cam || g.travel_coord_set_cam, font, 13.0f, s,
                           g.travel_coord_set_cam ? ColOnlineDot() : ColDim());
 
-            const float ax0 = cp1.x + gap;
-            const float ax1 = ax0 + ang_w + gap;
+            const float mid_y = y + fld_h * 0.5f;
+            float ax = cp1.x + gap;
+            DrawTextAt(draw, font, 12.0f, s, ImVec2(ax, mid_y),
+                       g.travel_coord_set_cam ? ColDim(0.85f) : ColDim(0.45f), "Yaw", yaw_lbl_w);
+            ax += yaw_lbl_w;
             ImGui::BeginDisabled(!can_warp || !g.travel_coord_set_cam);
             ScopedGrimoireStyle st_in(s);
             ImGui::PushFont(font, 14.0f * FontRatio(s));
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * s, 5.0f * s));
-            ImGui::SetCursorScreenPos(ImVec2(ax0, y));
+            ImGui::SetCursorScreenPos(ImVec2(ax, y));
             ImGui::SetNextItemWidth(ang_w);
-            ImGui::InputFloat("##gr_tr_yaw", &g.travel_coord_yaw, 0.0f, 0.0f, "Yaw %.1f");
-            ImGui::SetCursorScreenPos(ImVec2(ax1, y));
-            ImGui::SetNextItemWidth(ang_w);
-            ImGui::InputFloat("##gr_tr_pitch", &g.travel_coord_pitch, 0.0f, 0.0f, "Pitch %+.1f");
+            gr_manual_edit |=
+                ImGui::InputFloat("##gr_tr_yaw", &g.travel_coord_yaw, 0.0f, 0.0f, "%.2f");
+            ax += ang_w + gap;
+
+            DrawTextAt(draw, font, 12.0f, s, ImVec2(ax, mid_y),
+                       g.travel_coord_set_cam ? ColDim(0.85f) : ColDim(0.45f), "Pitch", pit_lbl_w);
+            ax += pit_lbl_w;
+            ImGui::SetCursorScreenPos(ImVec2(ax, y));
+            ImGui::SetNextItemWidth(std::max(50.0f * s, (lp_x1 - go_w - gap) - ax));
+            gr_manual_edit |=
+                ImGui::InputFloat("##gr_tr_pitch", &g.travel_coord_pitch, 0.0f, 0.0f, "%.2f");
             ImGui::PopStyleVar();
             ImGui::PopFont();
             ImGui::EndDisabled();
+            if (gr_manual_edit) {
+                g.travel_coord_paste[0] = '\0';
+            }
 
             const ImVec2 gp0(lp_x1 - go_w, y), gp1(lp_x1, y + fld_h);
             bool hov_go = false;
@@ -1217,27 +1268,28 @@ void DrawTravelNative(ImDrawList* draw, const GrimoireLayout& l, ImFont* font, f
                     kMapOpts[std::size_t(g.travel_coord_map_idx)].packed;
                 if (BbCheats::QueueTeleportToPosition(
                         g.travel_coord_x, g.travel_coord_y, g.travel_coord_z, dst_packed, 0,
-                        g.travel_coord_set_cam, g.travel_coord_yaw, g.travel_coord_pitch)) {
+                        g.travel_coord_set_cam, g.travel_coord_yaw, g.travel_coord_pitch,
+                        g.travel_coord_set_cam && g.travel_coord_set_rot, g.travel_coord_rot)) {
                     if (cb.show_toast) {
                         char toast[224]{};
                         if (dst_packed != 0u &&
                             (dst_packed & 0xFFFF0000u) != (st.current_packed_map & 0xFFFF0000u)) {
                             std::snprintf(toast, sizeof(toast),
-                                          T("Warping to %s -> (%.1f, %.1f, %.1f)...",
-                                            "Переход в %s -> (%.1f, %.1f, %.1f)..."),
+                                          T("Warping to %s -> (%.2f, %.2f, %.2f)...",
+                                            "Переход в %s -> (%.2f, %.2f, %.2f)..."),
                                           kMapOpts[std::size_t(g.travel_coord_map_idx)].code,
                                           g.travel_coord_x, g.travel_coord_y, g.travel_coord_z);
                         } else if (g.travel_coord_set_cam) {
                             std::snprintf(
                                 toast, sizeof(toast),
-                                T("Teleported to (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
-                                  "Телепорт в (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)."),
+                                T("Teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                                  "Телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f)."),
                                 g.travel_coord_x, g.travel_coord_y, g.travel_coord_z,
                                 g.travel_coord_yaw, g.travel_coord_pitch);
                         } else {
                             std::snprintf(toast, sizeof(toast),
-                                          T("Teleported to (%.1f, %.1f, %.1f).",
-                                            "Телепорт в (%.1f, %.1f, %.1f)."),
+                                          T("Teleported to (%.2f, %.2f, %.2f).",
+                                            "Телепорт в (%.2f, %.2f, %.2f)."),
                                           g.travel_coord_x, g.travel_coord_y, g.travel_coord_z);
                         }
                         cb.show_toast(toast, 2.5f);

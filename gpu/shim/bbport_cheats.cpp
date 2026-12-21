@@ -171,6 +171,17 @@ struct PendingTeleportRequest {
     bool set_camera = false;
     float cam_yaw_deg = 0.0f;
     float cam_pitch_deg = 0.0f;
+    bool set_char_rot = false;
+    float char_rot_deg = 0.0f;
+};
+
+struct PendingSameMapPin {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    bool set_char_rot = false;
+    float char_rot_deg = 0.0f;
+    int ticks_left = 0;
 };
 
 struct PendingArrivalTeleport {
@@ -181,6 +192,8 @@ struct PendingArrivalTeleport {
     bool set_camera = false;
     float cam_yaw_deg = 0.0f;
     float cam_pitch_deg = 0.0f;
+    bool set_char_rot = false;
+    float char_rot_deg = 0.0f;
     bool saw_loading = false;
     int settle_ticks = 0;
     int apply_ticks = 0;
@@ -194,6 +207,7 @@ bool g_pending_full_recover = false;
 float g_pending_kill_radius = 0.0f;
 std::optional<s32> g_pending_warp_bonfire;
 std::optional<PendingTeleportRequest> g_pending_teleport;
+std::optional<PendingSameMapPin> g_pending_same_map_pin;
 std::optional<PendingArrivalTeleport> g_pending_arrival_tp;
 
 // Game-thread tracking state so we revert ONLY bits/bytes that BbCheats actually set.
@@ -553,9 +567,16 @@ void SyncNoMapHitFlag(u64 chr_ctrl, bool want) noexcept {
     }
 }
 
-void ApplyPlayerPosition(u64 chr_physics, const float new_pos[3]) noexcept {
+void ApplyPlayerPosition(u64 chr_physics, const float new_pos[3], bool set_rot = false,
+                         float rot_deg = 0.0f) noexcept {
     if (chr_physics < 0x10000ull) {
         return;
+    }
+    if (set_rot && std::isfinite(rot_deg)) {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        alignas(16) float rot4[4] = {0.0f, std::remainder(rot_deg * kDegToRad, kTwoPi), 0.0f, 0.0f};
+        (void)SafeWriteAt(chr_physics, Vma::ChrRotOff, rot4);
     }
     // Exact ChrIns::SetPosition (0x018C1820) layout:
     //   phys+0x1E0 = pos, phys+0x1F0 = prev_pos, phys+0x210 = 0x0101, phys+0x32A = 1,
@@ -843,7 +864,8 @@ void UpdateNeedsTickFlagLocked() noexcept {
     const bool keep_ticking =
         g_desired.AnyActive() || g_pending_insight.has_value() || g_pending_full_recover ||
         g_pending_kill_radius > 0.0f || g_pending_warp_bonfire.has_value() ||
-        g_pending_teleport.has_value() || g_pending_arrival_tp.has_value() ||
+        g_pending_teleport.has_value() || g_pending_same_map_pin.has_value() ||
+        g_pending_arrival_tp.has_value() ||
         g_owned_chr_flags != 0 || g_owned_dbg_bits != 0 ||
         g_owned_no_gravity || g_owned_no_map_hit || g_frozen_echoes.has_value();
     g_needs_tick.store(keep_ticking, std::memory_order_release);
@@ -951,6 +973,13 @@ void PublishStatus(u64 base, const LivePointers& lp, const ToggleState& effectiv
             next.current_pos[1] = pos[1];
             next.current_pos[2] = pos[2];
             next.has_pos = true;
+        }
+        float rot[4]{};
+        if (lp.chr_physics >= 0x10000ull && SafeReadAt(lp.chr_physics, Vma::ChrRotOff, rot) &&
+            std::isfinite(rot[1])) {
+            constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+            next.current_char_rot_deg = std::remainder(rot[1] * kRadToDeg, 360.0f);
+            next.has_char_rot = true;
         }
         float cam_yaw = 0.0f, cam_pitch = 0.0f;
         if (BbGuestHooks::GetCurrentCameraAnglesDeg(cam_yaw, cam_pitch)) {
@@ -1284,6 +1313,7 @@ void TickOnGameThread() noexcept {
             g_pending_kill_radius = 0.0f;
             g_pending_warp_bonfire.reset();
             g_pending_teleport.reset();
+            g_pending_same_map_pin.reset();
             g_pending_arrival_tp.reset();
         }
         desired = g_desired;
@@ -1406,6 +1436,7 @@ void TickOnGameThread() noexcept {
     if (req_warp_bonfire.has_value()) {
         {
             std::scoped_lock lock{g_mutex};
+            g_pending_same_map_pin.reset();
             g_pending_arrival_tp.reset();
         }
         ExecuteInstantWarpToLamp(base, lp, *req_warp_bonfire);
@@ -1422,26 +1453,43 @@ void TickOnGameThread() noexcept {
             {
                 std::scoped_lock lock{g_mutex};
                 g_pending_arrival_tp.reset();
+                g_pending_same_map_pin = PendingSameMapPin{
+                    .x = tp.x,
+                    .y = tp.y,
+                    .z = tp.z,
+                    .set_char_rot = tp.set_char_rot,
+                    .char_rot_deg = tp.char_rot_deg,
+                    .ticks_left = 2,
+                };
             }
             if (lp.chr_physics >= 0x10000ull) {
                 const float new_pos[3] = {tp.x, tp.y, tp.z};
-                ApplyPlayerPosition(lp.chr_physics, new_pos);
+                ApplyPlayerPosition(lp.chr_physics, new_pos, tp.set_char_rot, tp.char_rot_deg);
+                BbGuestHooks::SnapCameraPivot();
                 if (tp.set_camera) {
                     BbGuestHooks::SnapCameraAnglesDeg(tp.cam_yaw_deg, tp.cam_pitch_deg);
                 }
+                const u32 area = (cur_map >> 24) & 0xFFu;
+                const u32 blk = (cur_map >> 16) & 0xFFu;
+                std::fprintf(
+                    stderr,
+                    "[bb-travel] Coordinate teleport -> m%02u_%02u Pos=(%.2f, %.2f, %.2f) "
+                    "Cam=%s(yaw=%.2f, pitch=%+.2f) Rot=%s(%.2f)\n",
+                    area, blk, tp.x, tp.y, tp.z, tp.set_camera ? "on" : "off", tp.cam_yaw_deg,
+                    tp.cam_pitch_deg, tp.set_char_rot ? "on" : "off", tp.char_rot_deg);
                 teleport_applied = true;
                 char en[160], ru[160];
                 if (tp.set_camera) {
                     std::snprintf(en, sizeof(en),
-                                  "Teleported to (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                  "Teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
                                   tp.x, tp.y, tp.z, tp.cam_yaw_deg, tp.cam_pitch_deg);
                     std::snprintf(ru, sizeof(ru),
-                                  "Телепорт в (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                  "Телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
                                   tp.x, tp.y, tp.z, tp.cam_yaw_deg, tp.cam_pitch_deg);
                 } else {
-                    std::snprintf(en, sizeof(en), "Teleported to (%.1f, %.1f, %.1f).", tp.x, tp.y,
+                    std::snprintf(en, sizeof(en), "Teleported to (%.2f, %.2f, %.2f).", tp.x, tp.y,
                                   tp.z);
-                    std::snprintf(ru, sizeof(ru), "Телепорт в (%.1f, %.1f, %.1f).", tp.x, tp.y,
+                    std::snprintf(ru, sizeof(ru), "Телепорт в (%.2f, %.2f, %.2f).", tp.x, tp.y,
                                   tp.z);
                 }
                 SetLastMessage(en, ru, false);
@@ -1454,6 +1502,7 @@ void TickOnGameThread() noexcept {
             if (IsValidWarpDestinationId(dest_bonfire)) {
                 {
                     std::scoped_lock lock{g_mutex};
+                    g_pending_same_map_pin.reset();
                     g_pending_arrival_tp = PendingArrivalTeleport{
                         .x = tp.x,
                         .y = tp.y,
@@ -1462,6 +1511,8 @@ void TickOnGameThread() noexcept {
                         .set_camera = tp.set_camera,
                         .cam_yaw_deg = tp.cam_yaw_deg,
                         .cam_pitch_deg = tp.cam_pitch_deg,
+                        .set_char_rot = tp.set_char_rot,
+                        .char_rot_deg = tp.char_rot_deg,
                         .saw_loading = false,
                         .settle_ticks = 0,
                         .apply_ticks = 0,
@@ -1476,10 +1527,10 @@ void TickOnGameThread() noexcept {
                 const u32 blk = (dst_map >> 16) & 0xFFu;
                 char en[160], ru[160];
                 std::snprintf(en, sizeof(en),
-                              "Warping to m%02u_%02u -> auto-teleport (%.1f, %.1f, %.1f)...",
+                              "Warping to m%02u_%02u -> auto-teleport (%.2f, %.2f, %.2f)...",
                               area, blk, tp.x, tp.y, tp.z);
                 std::snprintf(ru, sizeof(ru),
-                              "Переход в m%02u_%02u -> авто-телепорт (%.1f, %.1f, %.1f)...",
+                              "Переход в m%02u_%02u -> авто-телепорт (%.2f, %.2f, %.2f)...",
                               area, blk, tp.x, tp.y, tp.z);
                 SetLastMessage(en, ru, false);
             } else {
@@ -1494,6 +1545,24 @@ void TickOnGameThread() noexcept {
                               area, blk);
                 SetLastMessage(en, ru, true);
             }
+        }
+    } else {
+        // Hold same-map coordinate pin for 2 extra ticks so Havok character proxy settles to 0.00 cm
+        // even when teleporting mid-stride or onto stairs/slopes.
+        std::optional<PendingSameMapPin> pin;
+        {
+            std::scoped_lock lock{g_mutex};
+            if (g_pending_same_map_pin.has_value()) {
+                pin = g_pending_same_map_pin;
+                if (--g_pending_same_map_pin->ticks_left <= 0) {
+                    g_pending_same_map_pin.reset();
+                }
+            }
+        }
+        if (pin.has_value() && lp.chr_physics >= 0x10000ull) {
+            const float new_pos[3] = {pin->x, pin->y, pin->z};
+            ApplyPlayerPosition(lp.chr_physics, new_pos, pin->set_char_rot, pin->char_rot_deg);
+            teleport_applied = true;
         }
     }
 
@@ -1511,7 +1580,9 @@ void TickOnGameThread() noexcept {
                 ++arr.settle_ticks;
                 if (arr.settle_ticks >= 15) {
                     const float new_pos[3] = {arr.x, arr.y, arr.z};
-                    ApplyPlayerPosition(lp.chr_physics, new_pos);
+                    ApplyPlayerPosition(lp.chr_physics, new_pos, arr.set_char_rot,
+                                        arr.char_rot_deg);
+                    BbGuestHooks::SnapCameraPivot();
                     if (arr.set_camera) {
                         BbGuestHooks::SnapCameraAnglesDeg(arr.cam_yaw_deg, arr.cam_pitch_deg);
                     }
@@ -1526,17 +1597,17 @@ void TickOnGameThread() noexcept {
                         if (sc) {
                             std::snprintf(
                                 en, sizeof(en),
-                                "Arrived & teleported to (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                "Arrived & teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
                                 ax, ay, az, cy, cp);
                             std::snprintf(
                                 ru, sizeof(ru),
-                                "Прибытие: телепорт в (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                "Прибытие: телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
                                 ax, ay, az, cy, cp);
                         } else {
                             std::snprintf(en, sizeof(en),
-                                          "Arrived & teleported to (%.1f, %.1f, %.1f).", ax, ay,
+                                          "Arrived & teleported to (%.2f, %.2f, %.2f).", ax, ay,
                                           az);
-                            std::snprintf(ru, sizeof(ru), "Прибытие: телепорт в (%.1f, %.1f, %.1f).",
+                            std::snprintf(ru, sizeof(ru), "Прибытие: телепорт в (%.2f, %.2f, %.2f).",
                                           ax, ay, az);
                         }
                         SetLastMessage(en, ru, false);
@@ -1582,6 +1653,7 @@ void DisableAll() {
         g_pending_kill_radius = 0.0f;
         g_pending_warp_bonfire.reset();
         g_pending_teleport.reset();
+        g_pending_same_map_pin.reset();
         g_pending_arrival_tp.reset();
         g_needs_tick.store(true, std::memory_order_release);
     }
@@ -1648,6 +1720,7 @@ bool QueueWarpToLamp(s32 bonfire_id) {
         std::scoped_lock lock{g_mutex};
         g_pending_warp_bonfire = bonfire_id;
         g_pending_teleport.reset();
+        g_pending_same_map_pin.reset();
         g_pending_arrival_tp.reset();
         g_needs_tick.store(true, std::memory_order_release);
     }
@@ -1657,14 +1730,15 @@ bool QueueWarpToLamp(s32 bonfire_id) {
 
 bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_packed_map,
                              std::int32_t preferred_bonfire_id, bool set_camera, float cam_yaw_deg,
-                             float cam_pitch_deg) {
+                             float cam_pitch_deg, bool set_char_rot, float char_rot_deg) {
     if (IsOnlineBlocked()) {
         SetLastMessage("Coordinate Teleport is disabled while Online Co-op is active.",
                        "Телепорт по координатам отключён во время сетевого коопа.", true);
         return false;
     }
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-        (set_camera && (!std::isfinite(cam_yaw_deg) || !std::isfinite(cam_pitch_deg)))) {
+        (set_camera && (!std::isfinite(cam_yaw_deg) || !std::isfinite(cam_pitch_deg))) ||
+        (set_char_rot && !std::isfinite(char_rot_deg))) {
         SetLastMessage("Invalid teleport coordinates.",
                        "Некорректные координаты телепорта.", true);
         return false;
@@ -1680,6 +1754,8 @@ bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_pac
             .set_camera = set_camera,
             .cam_yaw_deg = cam_yaw_deg,
             .cam_pitch_deg = cam_pitch_deg,
+            .set_char_rot = set_char_rot,
+            .char_rot_deg = char_rot_deg,
         };
         g_needs_tick.store(true, std::memory_order_release);
     }
@@ -1822,6 +1898,11 @@ bool ParseTeleportInput(const char* text, TeleportTarget& out) noexcept {
         out.cam_yaw_deg = parsed_yaw;
         out.cam_pitch_deg = parsed_pitch;
         out.has_cam = true;
+    }
+    float parsed_rot = 0.0f;
+    if (parse_named_angle("rot", 3, parsed_rot)) {
+        out.char_rot_deg = parsed_rot;
+        out.has_char_rot = true;
     }
     return true;
 }

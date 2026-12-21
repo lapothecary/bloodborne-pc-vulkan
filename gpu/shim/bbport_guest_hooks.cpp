@@ -1957,6 +1957,8 @@ std::atomic<int> g_cam_snap_frames{0};
 std::atomic<u64> g_cam_snap_deadline_ms{0};
 std::atomic<float> g_cam_snap_yaw_rad{0.0f};
 std::atomic<float> g_cam_snap_pitch_rad{0.0f};
+std::atomic<int> g_pivot_snap_frames{0};
+std::atomic<u64> g_pivot_snap_deadline_ms{0};
 
 void PS4_SYSV_ABI CameraAngleSnapHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
     const int rem = g_cam_snap_frames.load(std::memory_order_acquire);
@@ -2065,6 +2067,20 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
             SteadyNowMsLoc() > g_cam_snap_deadline_ms.load(std::memory_order_relaxed)) {
             g_cam_snap_frames.store(0, std::memory_order_release);
         }
+        bool force_snap_pivot = false;
+        int piv_rem = g_pivot_snap_frames.load(std::memory_order_acquire);
+        if (piv_rem > 0) {
+            if (SteadyNowMsLoc() > g_pivot_snap_deadline_ms.load(std::memory_order_relaxed)) {
+                g_pivot_snap_frames.store(0, std::memory_order_release);
+            } else {
+                force_snap_pivot = true;
+                while (piv_rem > 0 &&
+                       !g_pivot_snap_frames.compare_exchange_weak(
+                           piv_rem, piv_rem - 1, std::memory_order_acq_rel,
+                           std::memory_order_relaxed)) {
+                }
+            }
+        }
         if (camera && IsReadableGuestRange(reinterpret_cast<u64>(camera), 0x148u)) {
             const auto* cam_layout =
                 reinterpret_cast<const BbCameraFollow::ChrExFollowCamLayout*>(camera);
@@ -2082,9 +2098,13 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
         if (ladder_vis_off_y != 0.0f) {
             xmm_area[1] += ladder_vis_off_y;
         }
+        const int mode = BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed);
+        g_cam_follow_state.ComputePivot(camera, prev_pivot_rebased, xmm_area, mode,
+                                        force_snap_pivot);
+        return;
     }
     const int mode = BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed);
-    g_cam_follow_state.ComputePivot(camera, prev_pivot_rebased, xmm_area, mode);
+    g_cam_follow_state.ComputePivot(camera, prev_pivot_rebased, xmm_area, mode, false);
 }
 
 // =================================================================================================
@@ -5611,6 +5631,11 @@ bool GetCurrentCameraAnglesDeg(float& out_yaw_deg, float& out_pitch_deg) noexcep
     return true;
 }
 
+void SnapCameraPivot() noexcept {
+    g_pivot_snap_deadline_ms.store(SteadyNowMsLoc() + 500ull, std::memory_order_relaxed);
+    g_pivot_snap_frames.store(4, std::memory_order_release);
+}
+
 void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept {
     if (!std::isfinite(yaw_deg) || !std::isfinite(pitch_deg)) {
         return;
@@ -5620,8 +5645,11 @@ void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept {
     g_cam_snap_yaw_rad.store(wrapped_yaw * BbCameraFollow::kDegToRad, std::memory_order_relaxed);
     g_cam_snap_pitch_rad.store(clamped_pitch * BbCameraFollow::kDegToRad,
                                std::memory_order_relaxed);
-    g_cam_snap_deadline_ms.store(SteadyNowMsLoc() + 500ull, std::memory_order_relaxed);
+    const u64 deadline = SteadyNowMsLoc() + 500ull;
+    g_cam_snap_deadline_ms.store(deadline, std::memory_order_relaxed);
+    g_pivot_snap_deadline_ms.store(deadline, std::memory_order_relaxed);
     // Hold for 4 follow-camera updates so teleport pivot/eye settle cleanly on exact angles.
+    g_pivot_snap_frames.store(4, std::memory_order_release);
     g_cam_snap_frames.store(4, std::memory_order_release);
 }
 } // namespace BbGuestHooks
