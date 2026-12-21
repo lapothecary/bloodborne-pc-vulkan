@@ -175,9 +175,17 @@ std::pair<vk::Buffer, u64> IndirectGuard::CheckArgs(const VideoCore::Buffer& arg
     scheduler.BumpPushConstantsEpoch();
     scheduler.Record([this, source = args.Handle(), bind_offset, bind_size,
                       push](vk::CommandBuffer cmdbuf) {
+        // M1-7: Indirect dispatch arguments are written strictly by preceding Compute shaders or
+        // Transfer/Host uploads, never by graphics raster/attachment stages. Narrowing `before`
+        // from eAllCommands avoids stalling graphics passes on every DispatchIndirect, and `after`
+        // only needs to make checked args visible to eDrawIndirect.
         const vk::MemoryBarrier2 before{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eTransfer |
+                            vk::PipelineStageFlagBits2::eHost,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite |
+                             vk::AccessFlagBits2::eTransferWrite |
+                             vk::AccessFlagBits2::eHostWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
                              vk::AccessFlagBits2::eShaderStorageWrite,
@@ -203,10 +211,8 @@ std::pair<vk::Buffer, u64> IndirectGuard::CheckArgs(const VideoCore::Buffer& arg
         const vk::MemoryBarrier2 after{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                            vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
-                             vk::AccessFlagBits2::eShaderStorageRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect,
+            .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
         };
         cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     });
@@ -234,8 +240,12 @@ std::pair<vk::Buffer, u64> IndirectGuard::CheckDrawArgs(const VideoCore::Buffer&
     scheduler.Record([this, source = args.Handle(), bind_offset, bind_size, push,
                       num_draws](vk::CommandBuffer cmdbuf) {
         const vk::MemoryBarrier2 before{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eTransfer |
+                            vk::PipelineStageFlagBits2::eHost,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite |
+                             vk::AccessFlagBits2::eTransferWrite |
+                             vk::AccessFlagBits2::eHostWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
                              vk::AccessFlagBits2::eShaderStorageWrite,

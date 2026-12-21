@@ -351,6 +351,28 @@ void Instance::CreateDevice() {
             }
         }
     }
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    // D3 (M2-3): VK_GOOGLE_display_timing (gamescope / Steam Deck Game Mode) feeds DisplayLock
+    // refresh-cycle fitting and exact desiredPresentTime slot latching.
+    {
+        const char* dl_env = std::getenv("BB_DISPLAY_LOCK");
+        const bool dl_enabled = !(dl_env && dl_env[0] == '0');
+        if (dl_enabled) {
+            ext.google_display_timing = enable(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+        }
+    }
+#endif
+#if defined(_WIN32) && defined(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)
+    // D4 (M2-8): Disallow implicit DXGI fullscreen exclusive promotions on Win32 Borderless so
+    // Alt-Tab and overlays never trigger mode-switch stalls or swapchain loss.
+    {
+        const char* fse_env = std::getenv("BB_FSE_DISALLOW");
+        const bool fse_enabled = !(fse_env && fse_env[0] == '0');
+        if (fse_enabled) {
+            ext.full_screen_exclusive = enable(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+        }
+    }
+#endif
     // The feedback loop layout only with its dynamic state.
     ext.feedback_loop = has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
                         has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
@@ -360,8 +382,9 @@ void Instance::CreateDevice() {
     }
     ext.depth_range_unrestricted = enable(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     ext.dynamic_state_3 = enable(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
-    dynamic_color_write_mask = query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>()
-                                   .extendedDynamicState3ColorWriteMask;
+    const auto& ds3_feats = query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
+    dynamic_color_write_mask = ds3_feats.extendedDynamicState3ColorWriteMask;
+    dynamic_depth_clamp_enable = ds3_feats.extendedDynamicState3DepthClampEnable;
     dynamic_rendering_unused_attachments =
         query.get<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>()
             .dynamicRenderingUnusedAttachments;
@@ -589,6 +612,7 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceCustomBorderColorFeaturesEXT border{
         .customBorderColors = true, .customBorderColorWithoutFormat = true};
     vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic3{
+        .extendedDynamicState3DepthClampEnable = dynamic_depth_clamp_enable,
         .extendedDynamicState3ColorWriteMask = dynamic_color_write_mask};
     vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_attachments{
         .dynamicRenderingUnusedAttachments = true};

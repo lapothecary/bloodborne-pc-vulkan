@@ -38,12 +38,9 @@ void main() {
     uint d0 = bitfieldExtract(u0, 0, 8) >> 2u;
     uint d1 = bitfieldExtract(u0, 8, 8) >> 2u;
 
-    vec2 uv = vec2(s1f(d0 + 0u), s1f(d0 + 1u)) * fs_in_attr2_p.xy + vec2(s1f(d0 + 2u), s1f(d0 + 3u));
-    float tex_a = texture(sampler2D(fs_img0, fs_samp0), uv).w;
-    if (0.00392156886 > tex_a) {
-        discard;
-    }
-
+    // D4 (M2-8): Do not alpha-discard fur/cape velocity cards; writing solid silhouette motion
+    // across the full card prevents fine fur strands from crossing background-velocity history
+    // pixels and leaving temporal ghosting trails under DLSS/FSR/TAA.
     const float fps_q = float((push_data.buf_offsets2.y >> 8u) & 0xFFu) * 0.0625;
     const float obj_fps_scale = (fps_q >= 1.0) ? fps_q : 1.0;
     const bool native_postfx = ((push_data.buf_offsets2.y >> 20u) & 1u) != 0u;

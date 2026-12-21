@@ -155,7 +155,8 @@ public:
     /// emitted. Unsupported states are dropped; a disabled test's parameters stay pending.
     template <typename Emit>
     void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
-                    bool feedback_loop_supported, Emit&& emit) {
+                    bool feedback_loop_supported, bool depth_clamp_enable_supported,
+                    Emit&& emit) {
         using Face = vk::StencilFaceFlagBits;
         const u32 pending = dirty & ~Deferred();
         if (pending == 0) {
@@ -263,6 +264,9 @@ public:
                                                        : vk::ImageAspectFlagBits::eNone);
             });
         }
+        if (changed(DepthClampEnableBit) && depth_clamp_enable_supported) {
+            emit([v = depth_clamp_enable](vk::CommandBuffer c) { c.setDepthClampEnableEXT(v); });
+        }
         dirty &= ~pending;
     }
 
@@ -342,6 +346,9 @@ public:
     void SetAttachmentFeedbackLoopEnabled(bool v) {
         Update(feedback_loop, v, FeedbackLoopBit);
     }
+    void SetDepthClampEnable(bool v) {
+        Update(depth_clamp_enable, v, DepthClampEnableBit);
+    }
 
 private:
     enum Bit : u32 {
@@ -371,8 +378,9 @@ private:
         ColorWriteMasksBit = 1u << 23,
         LineWidthBit = 1u << 24,
         FeedbackLoopBit = 1u << 25,
+        DepthClampEnableBit = 1u << 26,
     };
-    static constexpr u32 AllBits = (1u << 26) - 1;
+    static constexpr u32 AllBits = (1u << 27) - 1;
     static constexpr u32 StencilParameters = StencilFrontOpsBit | StencilBackOpsBit |
                                              StencilFrontRefBit | StencilBackRefBit |
                                              StencilFrontWriteBit | StencilBackWriteBit |
@@ -426,6 +434,7 @@ private:
     ColorWriteMasks color_write_masks{};
     float line_width = 0.0f;
     bool feedback_loop = false;
+    bool depth_clamp_enable = false;
 };
 
 } // namespace Vulkan

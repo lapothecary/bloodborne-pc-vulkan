@@ -27,6 +27,7 @@
 #include "game_engine/game_engine_adhoc_gx.h"
 #include "game_engine/game_engine_gfx_loc.h"
 #include "game_engine/game_engine_havok.h"
+#include "game_engine/game_engine_highfps.h"
 #include "game_engine/game_engine_menu.h"
 #include "game_engine/game_engine_movemap.h"
 #include "game_engine/game_engine_runtime.h"
@@ -219,6 +220,7 @@ const GameEngineEntry kEntriesStorage[] = {
     {0x028fe2e0ULL,  821u, reinterpret_cast<void*>(&GameEngine_MoviePlayer_Close),                   "MoviePlayer_Close",                    "03_MenuAndMisc", true},
     // Phase 3 perf hooks (DS3 PC render-queue tail-run split + 30 Hz water interaction wave gate)
     {0x022d11d0ULL, 1072u, reinterpret_cast<void*>(&GameEngine_RenderQueue_Partition),               "RenderQueue_Partition",                "01_AdhocAndGxPool", true},
+    {0x00ec7810ULL,  400u, reinterpret_cast<void*>(&GameEngine_RenderQueue_ParallelFor),             "RenderQueue_ParallelFor",              "01_AdhocAndGxPool", true},
     {0x02277780ULL, 1744u, reinterpret_cast<void*>(&GameEngine_Water_Update),                        "Water_Update",                         "01_AdhocAndGxPool", true},
     {0x02277e50ULL, 2207u, reinterpret_cast<void*>(&GameEngine_Water_Task),                          "Water_Task",                           "01_AdhocAndGxPool", true},
     // Batch C stability & crash-guard hooks (C1 FMOD ring UAF, C2 GX dynamic VB pool, C3 Scaleform lock/text/fontset)
@@ -230,6 +232,20 @@ const GameEngineEntry kEntriesStorage[] = {
     {0x0012df80ULL,  256u, reinterpret_cast<void*>(&GameEngine_Scaleform_TextHandleChanges),         "Scaleform_TextHandleChanges",          "03_MenuAndMisc", true},
     {0x00084c20ULL, 1024u, reinterpret_cast<void*>(&GameEngine_Scaleform_ContextCapture),            "Scaleform_ContextCapture",             "03_MenuAndMisc", true},
     {0x023d6a80ULL,  544u, reinterpret_cast<void*>(&GameEngine_Scaleform_FontSetRemoveAlt),          "Scaleform_FontSetRemoveAlt",           "03_MenuAndMisc", true},
+    // Batch D1 high-FPS parity & native memcpy pack (M4-2, M5-2, M5-3, M5-4, M5-5)
+    {0x00ea25f0ULL,  240u, reinterpret_cast<void*>(&GameEngine_GxBlink_Update),                      "GxBlink_Update",                       "02_GraphicsAndLocation", true},
+    {0x006e4600ULL,   83u, reinterpret_cast<void*>(&GameEngine_Ragdoll_Drive),                       "Ragdoll_Drive",                        "04_ClothAndHavokWorld", true},
+    {0x0152c390ULL, 1440u, reinterpret_cast<void*>(&GameEngine_ReplayManipulator_Update),            "ReplayManipulator_Update",             "05_MoveMapAndWorldChr", true},
+    {0x01529470ULL,  594u, reinterpret_cast<void*>(&GameEngine_ChrSync_Update),                      "ChrSync_Update",                       "05_MoveMapAndWorldChr", true},
+    {0x02a89d10ULL,  512u, reinterpret_cast<void*>(&GameEngine_SfxWobbleA_Update),                   "SfxWobbleA_Update",                    "02_GraphicsAndLocation", true},
+    {0x02a8e430ULL,  512u, reinterpret_cast<void*>(&GameEngine_SfxWobbleB_Update),                   "SfxWobbleB_Update",                    "02_GraphicsAndLocation", true},
+    {0x02a896f0ULL,  512u, reinterpret_cast<void*>(&GameEngine_SfxWobbleFollow_Update),              "SfxWobbleFollow_Update",               "02_GraphicsAndLocation", true},
+    {0x00f1e660ULL, 1024u, reinterpret_cast<void*>(&GameEngine_SfxLight_Update),                     "SfxLight_Update",                      "02_GraphicsAndLocation", true},
+    {0x023174e0ULL,  512u, reinterpret_cast<void*>(&GameEngine_SfxWindReceivers_Update),             "SfxWindReceivers_Update",              "02_GraphicsAndLocation", true},
+    {0x028bcf50ULL,  768u, reinterpret_cast<void*>(&GameEngine_SfxGxRecord_Update),                  "SfxGxRecord_Update",                   "01_AdhocAndGxPool", true},
+    {0x0261a1b0ULL,  512u, reinterpret_cast<void*>(&GameEngine_FastMemcpy),                          "FastMemcpy",                           "05_MoveMapAndWorldChr", true},
+    // Batch D3 snappy menu close (M6-8)
+    {0x01ad7580ULL,  256u, reinterpret_cast<void*>(&GameEngine_Menu_StillFading),                    "Menu_StillFading",                     "03_MenuAndMisc", true},
 };
 constexpr std::size_t kEntryCount = sizeof(kEntriesStorage) / sizeof(kEntriesStorage[0]);
 static_assert(kEntryCount <= kMaxEntries, "Live flag page holds up to 1,024 1-byte atomic flags");

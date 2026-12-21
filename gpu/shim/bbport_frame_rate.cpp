@@ -176,6 +176,8 @@ std::atomic<float> cloth_step_beta{1.0f};
 std::atomic<float> cloth_step_dt{Frame30};
 std::atomic<std::uint64_t> cloth_world_frame_seq{0};
 std::atomic<float> current_frames_per_30{1.0f};
+std::atomic<std::uint32_t> current_ticks30{1u};
+double game_time_ticks30_accum_s = 0.0;
 std::atomic<u64> sim_frame_seq{0};
 float model_turn_base = 0.0f;         ///< the game's own model_turn (its constant, read at start)
 /// The game's exponent of Havok's stiffness adaptation (0x48d7bbc: -1.725), read at start.
@@ -334,28 +336,82 @@ u64 ThreadCpuNs(bool& ok) noexcept {
 /// Phase-locked monotonic deadline pacer replacing SprjFlipper's relative gettimeofday + usleep
 /// block (0x2034964..0x2034c55). Eliminates relative sleep wakeup drift and zero-catchup ratcheting
 /// while measuring exact active CPU work, off-CPU thread sync, and pacer sleep on MOMainThread.
+/// M6-8: Adaptive learned sleep-wakeup spin margin (p99 over 128 sleeps + 150 us headroom) per
+/// timer slot (0=Main, 1=Present) trims busy-spin on quiet kernels and absorbs Windows jitter.
+struct AdaptiveSpinMargin {
+    static constexpr std::size_t kWindow = 128u;
+    std::array<u32, kWindow> lateness_us{};
+    std::size_t cursor = 0;
+    std::size_t filled = 0;
+    std::uint32_t update_div = 0;
+#if defined(_WIN32)
+    u64 margin_ns = 450'000ull;
+    static constexpr u64 kMinNs = 250'000ull;
+    static constexpr u64 kMaxNs = 1'800'000ull;
+#else
+    u64 margin_ns = 220'000ull;
+    static constexpr u64 kMinNs = 150'000ull;
+    static constexpr u64 kMaxNs = 1'200'000ull;
+#endif
+    void RecordWake(u64 target_ns, u64 actual_ns) noexcept {
+        const u64 late_ns = actual_ns > target_ns ? (actual_ns - target_ns) : 0ull;
+        const u32 late_us =
+            static_cast<u32>(std::min<u64>(late_ns / 1000ull, 5'000ull));
+        lateness_us[cursor] = late_us;
+        cursor = (cursor + 1u) % kWindow;
+        if (filled < kWindow) {
+            ++filled;
+        }
+        if (++update_div >= 16u && filled >= 32u) {
+            update_div = 0u;
+            std::array<u32, kWindow> tmp{};
+            std::memcpy(tmp.data(), lateness_us.data(), filled * sizeof(u32));
+            const std::size_t p99_idx = filled > 2u ? (filled - 2u) : (filled - 1u);
+            std::nth_element(tmp.begin(), tmp.begin() + p99_idx, tmp.begin() + filled);
+            const u64 want_ns = static_cast<u64>(tmp[p99_idx]) * 1000ull + 150'000ull;
+            margin_ns = std::clamp(want_ns, kMinNs, kMaxNs);
+        }
+    }
+};
+
+bool AdaptiveSpinMarginEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ADAPTIVE_SPIN_MARGIN");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
+
 void SleepUntilDeadlineImpl(u64 entry_ns, u64 deadline_ns, int timer_slot) noexcept {
     if (entry_ns >= deadline_ns) {
         return;
     }
+    static AdaptiveSpinMargin margins[2]{};
+    const int idx = (timer_slot == 1) ? 1 : 0;
+    const u64 spin_margin_ns =
+        AdaptiveSpinMarginEnabled() ? margins[idx].margin_ns :
+#if defined(_WIN32)
+        450'000ull;
+#else
+        220'000ull;
+#endif
 #if defined(__linux__)
-    (void)timer_slot;
-    constexpr u64 SpinMarginNs = 220'000ull; // 220 us precision spin after hrtimer wake
-    if (deadline_ns > entry_ns + SpinMarginNs) {
-        const u64 wake_ns = deadline_ns - SpinMarginNs;
+    if (deadline_ns > entry_ns + spin_margin_ns) {
+        const u64 wake_ns = deadline_ns - spin_margin_ns;
         struct timespec ts_wake{
             .tv_sec = static_cast<time_t>(wake_ns / 1'000'000'000ull),
             .tv_nsec = static_cast<long>(wake_ns % 1'000'000'000ull),
         };
         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts_wake, nullptr) == EINTR) {
         }
+        if (AdaptiveSpinMarginEnabled()) {
+            margins[idx].RecordWake(wake_ns, MonotonicNs());
+        }
     }
 #elif defined(_WIN32)
-    constexpr u64 SpinMarginNs = 450'000ull;
-    if (deadline_ns > entry_ns + SpinMarginNs + 100'000ull) {
+    if (deadline_ns > entry_ns + spin_margin_ns + 100'000ull) {
         static HANDLE hi_timers[2] = {nullptr, nullptr};
         static bool hi_init[2] = {false, false};
-        const int idx = (timer_slot == 1) ? 1 : 0;
         if (!hi_init[idx]) {
             hi_init[idx] = true;
             hi_timers[idx] = CreateWaitableTimerExW(
@@ -363,8 +419,9 @@ void SleepUntilDeadlineImpl(u64 entry_ns, u64 deadline_ns, int timer_slot) noexc
         }
         if (HANDLE ht = hi_timers[idx]) {
             const u64 cur_ns = MonotonicNs();
-            if (deadline_ns > cur_ns + SpinMarginNs) {
-                const u64 sleep_100ns = (deadline_ns - cur_ns - SpinMarginNs) / 100ull;
+            if (deadline_ns > cur_ns + spin_margin_ns) {
+                const u64 wake_ns = deadline_ns - spin_margin_ns;
+                const u64 sleep_100ns = (wake_ns - cur_ns) / 100ull;
                 if (sleep_100ns > 0) {
                     LARGE_INTEGER due{};
                     due.QuadPart = -static_cast<LONGLONG>(sleep_100ns);
@@ -372,13 +429,17 @@ void SleepUntilDeadlineImpl(u64 entry_ns, u64 deadline_ns, int timer_slot) noexc
                         const DWORD timeout_ms =
                             static_cast<DWORD>(std::min<u64>(sleep_100ns / 10'000ull + 50ull, 5000ull));
                         WaitForSingleObject(ht, timeout_ms);
+                        if (AdaptiveSpinMarginEnabled()) {
+                            margins[idx].RecordWake(wake_ns, MonotonicNs());
+                        }
                     }
                 }
             }
         }
     }
 #else
-    (void)timer_slot;
+    (void)idx;
+    (void)spin_margin_ns;
 #endif
     while (MonotonicNs() < deadline_ns) {
         _mm_pause();
@@ -386,24 +447,37 @@ void SleepUntilDeadlineImpl(u64 entry_ns, u64 deadline_ns, int timer_slot) noexc
 }
 
 u64 ComputeFgSimPeriodNs(u64 raw_period_ns) noexcept {
-    if (raw_period_ns == 0ull) {
-        return 0ull;
-    }
     const auto& s = BbSettings::Get();
     const bool is_auto = s.fps_limit_auto.load(std::memory_order_relaxed);
     const int mon_hz = BbSettings::MonitorRefreshHz();
     const int cur_limit = s.fps_limit.load(std::memory_order_relaxed);
+    const bool vsync_on =
+        s.vsync_mode.load(std::memory_order_relaxed) != BbSettings::VsyncOff;
+    const u64 mult = static_cast<u64>(
+        std::clamp(BbStats::fg_multiplier.load(std::memory_order_relaxed), 1, 4));
+    constexpr u64 kMinSimRatePeriodNs = 33'333'333ull;
+    if (raw_period_ns == 0ull) {
+        // M6-8: When VSync is ON with Uncapped FPS + Frame Generation, snap base sim rate cleanly
+        // to an even divisor of monitor Hz (hz / mult, e.g. 144 -> 72, 120 -> 60, 170 -> 85) so
+        // interpolated + real frames present evenly without FIFO queue saturation.
+        if (vsync_on && mon_hz >= 60 && mult >= 2ull) {
+            const u64 mon_period_ns = static_cast<u64>(std::llround(1e9 / double(mon_hz)));
+            return std::min<u64>(mon_period_ns * mult, kMinSimRatePeriodNs);
+        }
+        return 0ull;
+    }
     // When FPS Limit is Auto (e.g. Auto 170 Hz) or set at/above monitor Hz, halve base simulation
     // so 2x FG outputs exact monitor Hz (85 -> 170 FPS) with zero wasted GPU frames.
-    // When the user explicitly selects a lower limit (e.g. 60 or 85 on a 170 Hz monitor), treat
-    // it as base FPS so 60 -> 120 FPS FG instead of unexpectedly dropping simulation to 30 FPS.
+    // When VSync is ON and user selected a cap whose FG output exceeds monitor Hz (e.g. 90 * 2 =
+    // 180 on 144 Hz), snap to exact monitor_hz / mult (72 -> 144) so VSync stays tear- & judder-free.
     if (is_auto || (mon_hz >= 60 && cur_limit >= mon_hz)) {
-        constexpr u64 kMinSimRatePeriodNs = 33'333'333ull;
-        const u64 mult = static_cast<u64>(
-            std::clamp(BbStats::fg_multiplier.load(std::memory_order_relaxed), 1, 4));
         if (raw_period_ns < kMinSimRatePeriodNs) {
             return std::min<u64>(raw_period_ns * mult, kMinSimRatePeriodNs);
         }
+    } else if (vsync_on && mon_hz >= 60 && cur_limit > 0 && mult >= 2ull &&
+               static_cast<u64>(cur_limit) * mult > static_cast<u64>(mon_hz)) {
+        const u64 mon_period_ns = static_cast<u64>(std::llround(1e9 / double(mon_hz)));
+        return std::min<u64>(mon_period_ns * mult, kMinSimRatePeriodNs);
     }
     return raw_period_ns;
 }
@@ -771,8 +845,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         render_period_ns = (render_period_ns == 0ull)
                                ? kFastLoadPeriodNs
                                : std::min<u64>(render_period_ns, kFastLoadPeriodNs);
-    } else if (render_period_ns > 0ull && !bg_throttled &&
-               BbStats::fg_active.load(std::memory_order_relaxed)) {
+    } else if (!bg_throttled && BbStats::fg_active.load(std::memory_order_relaxed)) {
         render_period_ns = ComputeFgSimPeriodNs(render_period_ns);
     }
     const u8 reset_273 = *reinterpret_cast<const u8*>(pacer + 0x273);
@@ -1173,6 +1246,22 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     live->decay65 = static_cast<float>(std::pow(0.65, frames_d));
     live->slope_accel = frames;
     current_frames_per_30.store(frames, std::memory_order_relaxed);
+    {
+        // Track exact 30 Hz game-time boundaries for high-FPS parity hooks (M4-2/M5-3/M5-4).
+        constexpr double kStep30Sec = 1.0 / 30.0;
+        if (!unlocked.load(std::memory_order_relaxed) || dt >= Frame30 - 1e-5f) {
+            game_time_ticks30_accum_s = 0.0;
+            current_ticks30.store(1u, std::memory_order_relaxed);
+        } else {
+            game_time_ticks30_accum_s += double(dt);
+            std::uint32_t ticks = 0u;
+            while (game_time_ticks30_accum_s >= kStep30Sec) {
+                game_time_ticks30_accum_s -= kStep30Sec;
+                ++ticks;
+            }
+            current_ticks30.store(ticks, std::memory_order_relaxed);
+        }
+    }
     const u64 seq_now = sim_frame_seq.fetch_add(1, std::memory_order_relaxed);
     if (BbRemoSeam::TraceEnabled()) [[unlikely]] {
         BbRemoSeam::MaybeLogFrame(image_base, seq_now, measured, dt, trace_debt_s,
@@ -4510,6 +4599,18 @@ bool PresentPacingEnabled() noexcept {
 float CurrentFramesPer30() noexcept {
     const float f = current_frames_per_30.load(std::memory_order_relaxed);
     return (f > 0.0f && std::isfinite(f)) ? std::clamp(f, 0.05f, 1.5f) : 1.0f;
+}
+
+std::uint32_t Ticks30() noexcept {
+    if (!unlocked.load(std::memory_order_relaxed)) {
+        return 1u;
+    }
+    return current_ticks30.load(std::memory_order_relaxed);
+}
+
+bool BetweenTicks30() noexcept {
+    return unlocked.load(std::memory_order_relaxed) &&
+           current_ticks30.load(std::memory_order_relaxed) == 0u;
 }
 
 float LiveDt() noexcept {

@@ -844,6 +844,9 @@ boost::container::static_vector<vk::DynamicState, 32> DynamicStates(const Instan
     if (instance.IsDynamicColorWriteMaskSupported()) {
         states.push_back(vk::DynamicState::eColorWriteMaskEXT);
     }
+    if (instance.IsDynamicDepthClampEnableSupported()) {
+        states.push_back(vk::DynamicState::eDepthClampEnableEXT);
+    }
     if (instance.IsAttachmentFeedbackLoopLayoutSupported()) {
         states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
     }
@@ -1000,8 +1003,9 @@ GraphicsPipeline::GraphicsPipeline(
 
     vk::StructureChain raster_chain = {
         vk::PipelineRasterizationStateCreateInfo{
-            .depthClampEnable = key.depth_clamp_enable &&
-                                (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()),
+            .depthClampEnable =
+                !instance.IsDynamicDepthClampEnableSupported() && key.depth_clamp_enable &&
+                (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()),
             .rasterizerDiscardEnable = false,
             .polygonMode = GcnToVk::PolygonMode(key.polygon_mode),
             .lineWidth = 1.0f,

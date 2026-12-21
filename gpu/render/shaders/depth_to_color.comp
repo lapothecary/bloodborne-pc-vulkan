@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// D4 (M2-5): Direct compute depth-to-color copy fallback when VK_KHR_maintenance8 is unavailable.
+// Avoids allocating a 128 MiB DeviceLocal staging buffer and round-tripping through CopyImageThroughBuffer.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D depth_src;
+#ifdef DST_UINT
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D dst_img;
+#else
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_img;
+#endif
+
+layout(push_constant) uniform CopyDims {
+    uint width;
+    uint height;
+} dims;
+
+void main() {
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= dims.width || px.y >= dims.height) {
+        return;
+    }
+    const float d = texelFetch(depth_src, ivec2(px), 0).r;
+#ifdef DST_UINT
+    imageStore(dst_img, ivec2(px), uvec4(floatBitsToUint(d), 0u, 0u, 0u));
+#else
+    imageStore(dst_img, ivec2(px), vec4(d, 0.0, 0.0, 1.0));
+#endif
+}

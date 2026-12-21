@@ -266,6 +266,10 @@ std::uint64_t PS4_SYSV_ABI GameEngine_MoviePlayer_Close(void* player) noexcept;
 std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_Partition(void* q_ptr, std::uint32_t first,
                                                             std::uint32_t last,
                                                             std::uint32_t max_chunks) noexcept;
+std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_ParallelFor(void* q_ptr, void* ctx_ptr,
+                                                              std::uint32_t first,
+                                                              std::uint32_t last,
+                                                              std::uint32_t limit) noexcept;
 std::uint64_t PS4_SYSV_ABI GameEngine_Water_Update(void* manager) noexcept;
 std::uint64_t PS4_SYSV_ABI GameEngine_Water_Task(void* self, void* context, void* param) noexcept;
 

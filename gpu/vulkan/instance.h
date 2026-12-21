@@ -297,6 +297,12 @@ public:
     bool IsPresentModeFifoLatestReadySupported() const {
         return ext.fifo_latest_ready;
     }
+    bool IsGoogleDisplayTimingSupported() const {
+        return ext.google_display_timing;
+    }
+    bool IsFullScreenExclusiveSupported() const {
+        return ext.full_screen_exclusive;
+    }
     bool IsAttachmentFeedbackLoopLayoutSupported() const {
         return ext.feedback_loop;
     }
@@ -320,6 +326,9 @@ public:
     }
     bool IsDynamicColorWriteMaskSupported() const {
         return ext.dynamic_state_3 && dynamic_color_write_mask;
+    }
+    bool IsDynamicDepthClampEnableSupported() const {
+        return ext.dynamic_state_3 && dynamic_depth_clamp_enable;
     }
     bool IsDynamicRenderingUnusedAttachmentsSupported() const noexcept {
         return ext.unused_attachments && dynamic_rendering_unused_attachments;
@@ -471,7 +480,8 @@ private:
             workgroup_layout, view_2d_of_3d, image_view_min_lod, memory_budget, memory_priority,
             memory_fd, dma_buf, memory_host, compute_derivatives, mixed_float_dot, cooperative_matrix,
             float8, shader_clock, guest_uncached, hdr_metadata, nv_low_latency2, amd_anti_lag,
-            device_fault, pipeline_shading_rate, present_timing, fifo_latest_ready;
+            device_fault, pipeline_shading_rate, present_timing, fifo_latest_ready,
+            google_display_timing, full_screen_exclusive;
     };
 
     vk::UniqueInstance instance;
@@ -509,6 +519,7 @@ private:
     Extensions ext{};
     // Features of extensions the renderer checks one by one.
     bool dynamic_color_write_mask = false;
+    bool dynamic_depth_clamp_enable = false;
     bool dynamic_rendering_unused_attachments = false;
     bool list_restart = false;
     bool patch_list_restart = false;

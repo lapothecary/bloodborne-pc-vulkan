@@ -29,6 +29,10 @@ public:
     /// `num_samples`, texel for texel (and sample for sample).
     void CopyMsImage(u32 width, u32 height, u32 num_samples, vk::Format format, bool src_msaa,
                      vk::Image source, vk::Image dest);
+    /// D4 (M2-5): Compute fallback copying 1x depth (`src_format`) -> 1x R32F/R32UI color image
+    /// without maintenance8 or a 128 MiB staging buffer round-trip.
+    void DepthToColorCompute(u32 width, u32 height, vk::Format src_format, vk::Format dst_format,
+                             vk::Image source, vk::Image dest);
 
 private:
     enum class Kind : u32 { DepthFromColor, Copy, CopyMsaa };
@@ -54,6 +58,12 @@ private:
     vk::UniqueShaderModule copy;
     vk::UniqueShaderModule copy_msaa;
     std::vector<Pipeline> pipelines;
+
+    // D4 (M2-5): Compute pipelines for 1x depth -> R32F / R32UI color copy without maintenance8.
+    vk::UniqueDescriptorSetLayout depth_copy_set_layout;
+    vk::UniquePipelineLayout depth_copy_pipeline_layout;
+    vk::UniquePipeline depth_copy_r32f_pipeline;
+    vk::UniquePipeline depth_copy_r32ui_pipeline;
 };
 
 } // namespace VideoCore

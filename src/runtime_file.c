@@ -180,36 +180,98 @@ static int translate(const char *guest,char *out,size_t size) {
     if (trace) printf("File trace: %s -> %s\n",guest,result ? "(no mount)" : out);
     return result;
 }
+/* D5 (M3-5): Positive + negative fix_case path cache (invalidated on create/rename/unlink/mkdir). */
+#define CASE_CACHE_SLOTS 256
+typedef struct {
+    char in_path[1024];
+    char out_path[1024];
+    int found; /* 1 = positive hit, 0 = negative miss */
+    uint64_t gen;
+} CaseCacheSlot;
+static pthread_mutex_t case_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static CaseCacheSlot case_cache[CASE_CACHE_SLOTS];
+static uint64_t case_cache_gen = 1;
+static unsigned case_cache_clock = 0;
+
+static void invalidate_case_cache(void) {
+    pthread_mutex_lock(&case_cache_lock);
+    ++case_cache_gen;
+    pthread_mutex_unlock(&case_cache_lock);
+}
+
+static unsigned case_cache_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return (unsigned)(h & (CASE_CACHE_SLOTS - 1));
+}
+
 /* The PS4's file system ignores case, and the game asks for lower-case names
  * (adhoc/font/dbgfont14h.ccm): files from mods or dumps made elsewhere keep their own case.
  * After a miss, the host path is matched component by component ignoring case; true when it was
  * corrected (same length: only case differs). Only on misses: no cost for found files. */
 static int fix_case(char *path) {
     if (path[0]!='/') return 0;
+    const size_t in_len = strlen(path);
+    if (in_len >= 1024) return 0;
+    const unsigned bucket = case_cache_hash(path);
+    pthread_mutex_lock(&case_cache_lock);
+    const uint64_t cur_gen = case_cache_gen;
+    for (unsigned probe = 0; probe < 4; ++probe) {
+        CaseCacheSlot *slot = &case_cache[(bucket + probe) & (CASE_CACHE_SLOTS - 1)];
+        if (slot->gen == cur_gen && strcmp(slot->in_path, path) == 0) {
+            int hit = slot->found;
+            if (hit) memcpy(path, slot->out_path, in_len + 1);
+            pthread_mutex_unlock(&case_cache_lock);
+            return hit;
+        }
+    }
+    pthread_mutex_unlock(&case_cache_lock);
+
     char out[1024]="", trial[1024], part[256];
     const char *p=path;
+    int resolved = 1;
     while (*p) {
         while (*p=='/') ++p;
         if (!*p) break;
         const char *end=strchr(p,'/');
         size_t len=end ? (size_t)(end-p) : strlen(p);
-        if (len>=sizeof(part)) return 0;
+        if (len>=sizeof(part)) { resolved = 0; break; }
         memcpy(part,p,len); part[len]=0;
-        if ((size_t)snprintf(trial,sizeof(trial),"%s/%s",out,part)>=sizeof(trial)) return 0;
+        if ((size_t)snprintf(trial,sizeof(trial),"%s/%s",out,part)>=sizeof(trial)) { resolved = 0; break; }
         if (access(trial,F_OK)) {
             DIR *d=opendir(out[0] ? out : "/");
-            if (!d) return 0;
+            if (!d) { resolved = 0; break; }
             int found=0;
             for (struct dirent *e;(e=readdir(d));)
                 if (!strcasecmp(e->d_name,part)) { snprintf(trial,sizeof(trial),"%s/%s",out,e->d_name); found=1; break; }
             closedir(d);
-            if (!found) return 0;
+            if (!found) { resolved = 0; break; }
         }
         memcpy(out,trial,strlen(trial)+1);
         p+=len;
     }
-    if (!strcmp(out,path) || strlen(out)!=strlen(path)) return 0;
-    memcpy(path,out,strlen(out)+1);
+    int changed = resolved && strcmp(out,path)!=0 && strlen(out)==in_len;
+    pthread_mutex_lock(&case_cache_lock);
+    if (case_cache_gen == cur_gen) {
+        unsigned idx = bucket;
+        for (unsigned probe = 0; probe < 4; ++probe) {
+            unsigned c = (bucket + probe) & (CASE_CACHE_SLOTS - 1);
+            if (case_cache[c].gen != cur_gen) { idx = c; break; }
+            if (probe == 3) idx = (bucket + (case_cache_clock++ & 3u)) & (CASE_CACHE_SLOTS - 1);
+        }
+        CaseCacheSlot *slot = &case_cache[idx];
+        memcpy(slot->in_path, path, in_len + 1);
+        if (changed) memcpy(slot->out_path, out, in_len + 1);
+        else slot->out_path[0] = '\0';
+        slot->found = changed;
+        slot->gen = cur_gen;
+    }
+    pthread_mutex_unlock(&case_cache_lock);
+    if (!changed) return 0;
+    memcpy(path,out,in_len+1);
     return 1;
 }
 static int host_flags(int flags) {
@@ -806,6 +868,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
             snprintf(path,sizeof(path),"%s",current); // the directory listing below uses it
         }
     }
+    if (host>=0 && (flags&0x200)) invalidate_case_cache();
     if (host>=0 && !lamp_rows && !(flags&3) && game_path(guest)) host=menu_layout_file(guest,host);
     if (host>=0 && save_path(guest)) note_save_slot(path);
     if (save_trace() && save_path(guest))
@@ -1038,6 +1101,7 @@ static int64_t path_op(const char *guest,int op,int mode) {
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
     int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
+    if (!r) invalidate_case_cache();
     r=r ? -errno : 0;
     if (save_trace() && save_path(guest)) printf("Save trace: %s(%s) -> %d\n",op==0 ? "mkdir" : op==1 ? "rmdir" : "unlink",guest,r);
     return r;
@@ -1049,6 +1113,7 @@ static int64_t do_rename(const char *from,const char *to) {
     if (!e) e=translate(to,b,sizeof(b));
     if (e) return -e;
     int r=rename(a,b) ? -errno : 0;
+    if (!r) invalidate_case_cache();
     if (save_trace() && (save_path(from) || save_path(to))) printf("Save trace: rename(%s, %s) -> %d\n",from,to,r);
     return r;
 }

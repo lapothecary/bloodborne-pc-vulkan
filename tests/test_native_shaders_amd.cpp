@@ -542,13 +542,13 @@ int main() {
         ds.SetStencilWriteMasks(0xFFu, 0xFFu);
         ds.SetStencilCompareMasks(0xFFu, 0xFFu);
         u32 emitted = 0u;
-        ds.CommitWith(true, true, true, [&](auto&&) { ++emitted; });
+        ds.CommitWith(true, true, true, true, [&](auto&&) { ++emitted; });
         assert(emitted >= 5u);
         assert(!ds.AnyDirty());
 
         // Identical draw without Invalidate emits nothing.
         emitted = 0u;
-        ds.CommitWith(true, true, true, [&](auto&&) { ++emitted; });
+        ds.CommitWith(true, true, true, true, [&](auto&&) { ++emitted; });
         assert(emitted == 0u);
 
         // Internal graphics pipeline bind (e.g. NativePostFx Tonemap) invalidates dynamic state.
@@ -558,7 +558,7 @@ int main() {
         // deferred.
         ds.SetStencilTestEnabled(false);
         emitted = 0u;
-        ds.CommitWith(true, true, true, [&](auto&&) { ++emitted; });
+        ds.CommitWith(true, true, true, true, [&](auto&&) { ++emitted; });
         assert(emitted > 0u);
 
         // Subsequent Scaleform stenciled draw with the EXACT same ops/ref/masks as pre-PostFX
@@ -569,7 +569,7 @@ int main() {
         ds.SetStencilWriteMasks(0xFFu, 0xFFu);
         ds.SetStencilCompareMasks(0xFFu, 0xFFu);
         emitted = 0u;
-        ds.CommitWith(true, true, true, [&](auto&&) { ++emitted; });
+        ds.CommitWith(true, true, true, true, [&](auto&&) { ++emitted; });
         assert(emitted == 5u);
         assert(!ds.AnyDirty());
     }

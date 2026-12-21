@@ -1263,6 +1263,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     static PresentPacing::Pacer pacer{};
     static PresentPacing::MailboxCliffDetector cliff_detector{};
     static PresentPacing::CliffWatchGate cliff_gate{};
+    static PresentPacing::GoogleDisplayLock google_display_lock{};
+    static u64 gdl_seen_refresh_ns = 0;
     static bool prev_cliff_watch = false;
     static u32 pt_drain_counter = 0;
     static u64 pres_seen_epoch = 0;
@@ -1387,6 +1389,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             pacer.Reset();
             cliff_detector.Reset();
             cliff_gate.Reset();
+            gdl_seen_refresh_ns = 0;
             pt_drain_counter = 0;
             BbFrameRate::ClearPhaseNudge();
         }
@@ -1531,8 +1534,22 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     }
     prev_cliff_watch = want_cliff_watch;
     const bool trace_req_timing = BbFrameTrace::ShouldRequestPresentTiming();
+    const bool gdl_eligible =
+        !blank && swapchain.HasGoogleDisplayTiming() && fg_slot_period_ns == 0ull &&
+        BbFrameRate::EffectiveLimit() > 0 && !BbFastLoad::IsLoadingBurstActive();
+    u64 desired_present_time_ns = 0;
+    if (gdl_eligible) {
+        const u64 hw_refresh_ns = swapchain.HardwareRefreshDurationNs();
+        if (hw_refresh_ns != gdl_seen_refresh_ns) {
+            gdl_seen_refresh_ns = hw_refresh_ns;
+            google_display_lock.Reset(hw_refresh_ns);
+        }
+        desired_present_time_ns = google_display_lock.NextDesiredPresentTime(
+            BbFrameRate::NowMonotonicNs(), BbFrameRate::EffectiveLimit());
+    }
     const bool req_timing =
-        !blank && swapchain.HasPresentTiming() && (trace_req_timing || want_cliff_watch);
+        !blank && swapchain.HasPresentTiming() &&
+        (trace_req_timing || want_cliff_watch || gdl_eligible);
     {
         pres_t0 = BbFrameRate::NowMonotonicNs();
         std::unique_lock<std::mutex> lock;
@@ -1542,7 +1559,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         if (ll_present_id != 0) {
             LowLatency::MarkPresentStart(ll_present_id);
         }
-        const bool ok = swapchain.Present(&timing_pid, req_timing);
+        const bool ok = swapchain.Present(&timing_pid, req_timing, desired_present_time_ns);
         if (ll_present_id != 0) {
             LowLatency::MarkPresentEnd(ll_present_id);
         }
@@ -1558,6 +1575,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             prev_pres_end_ns = pres_t1;
             cliff_detector.Reset();
             cliff_gate.Reset();
+            gdl_seen_refresh_ns = 0;
             pt_drain_counter = 0;
             pacer.ClearPhaseNudge();
             BbFrameRate::ClearPhaseNudge();
@@ -1600,16 +1618,27 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         }
         const bool drain_trace = BbFrameTrace::ShouldDrainPresentTiming();
         const bool trace_draining_end = drain_trace && !trace_req_timing;
-        if ((drain_trace || want_cliff_watch) && swapchain.HasPresentTiming()) {
+        if ((drain_trace || want_cliff_watch || gdl_eligible) && swapchain.HasPresentTiming()) {
             // The swapchain present-timing queue holds 64 entries: batch drains (every 8 frames
-            // for cliff watch, every 16 frames for 30s trace recording, every frame during the final
-            // 8-frame trace drain tail) to cut driver query traffic 8x-16x without losing samples.
-            const u32 drain_stride = trace_draining_end ? 1u : (want_cliff_watch ? 8u : 16u);
+            // for cliff watch / gamescope DisplayLock, every 16 frames for 30s trace recording,
+            // every frame during the final 8-frame trace drain tail) to cut driver query traffic.
+            const u32 drain_stride =
+                trace_draining_end ? 1u : ((want_cliff_watch || gdl_eligible) ? 8u : 16u);
             if (++pt_drain_counter >= drain_stride) {
                 pt_drain_counter = 0;
                 std::array<PresentTimingSample, 32> pt_samples{};
                 const u32 n_pt = swapchain.DrainPresentTimings(pt_samples);
                 if (n_pt > 0) {
+                    if (gdl_eligible) {
+                        for (u32 i = 0; i < n_pt; ++i) {
+                            const u64 vis = pt_samples[i].first_pixel_vis_ns != 0
+                                                ? pt_samples[i].first_pixel_vis_ns
+                                                : pt_samples[i].first_pixel_out_ns;
+                            if (vis != 0) {
+                                google_display_lock.NoteActualPresent(vis);
+                            }
+                        }
+                    }
                     if (drain_trace) {
                         BbFrameTrace::OnPresentTimingsDrained(std::span{pt_samples.data(), n_pt});
                     }

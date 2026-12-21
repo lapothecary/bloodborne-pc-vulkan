@@ -1014,4 +1014,117 @@ private:
     std::condition_variable cv_;
 };
 
+/// D3 (M2-3): Steam Deck Game Mode (`gamescope` / `VK_GOOGLE_display_timing`) refresh-period
+/// fitter and exact slot scheduler. On a 90 Hz / 60 Hz gamescope panel where SDL reports a
+/// slightly skewed mode (e.g. 89.89 Hz), fits the true panel period over the last 600 actual
+/// scanout intervals and computes exact `desiredPresentTime` slots for integer divisors (2, 3, 4:
+/// e.g. 30 or 45 FPS on 90 Hz, 30 FPS on 60 Hz), eliminating 4-2-4-2 cadence drift.
+class GoogleDisplayLock {
+public:
+    static constexpr std::size_t kWindow = 600u;
+    static constexpr std::size_t kMinSamples = 90u;
+
+    void Reset(std::uint64_t cycle_ns) noexcept {
+        cycle_ns_ = cycle_ns;
+        last_shown_ns_ = 0;
+        last_slot_ns_ = 0;
+        count_ = 0;
+        cursor_ = 0;
+        sum_ns_ = 0;
+        sum_k_ = 0;
+    }
+
+    void NoteActualPresent(std::uint64_t actual_ns) noexcept {
+        if (cycle_ns_ == 0ull || actual_ns == 0ull) {
+            return;
+        }
+        if (last_shown_ns_ != 0ull && actual_ns > last_shown_ns_) {
+            const std::uint64_t dt = actual_ns - last_shown_ns_;
+            const std::uint64_t k = (dt + cycle_ns_ / 2ull) / cycle_ns_;
+            const std::int64_t err =
+                static_cast<std::int64_t>(dt) - static_cast<std::int64_t>(k * cycle_ns_);
+            if (k >= 1ull && k <= 8ull && std::llabs(err) <= 1'000'000ll) {
+                if (count_ == kWindow) {
+                    sum_ns_ -= ring_dt_[cursor_];
+                    sum_k_ -= ring_k_[cursor_];
+                } else {
+                    ++count_;
+                }
+                ring_dt_[cursor_] = dt;
+                ring_k_[cursor_] = k;
+                sum_ns_ += dt;
+                sum_k_ += k;
+                cursor_ = (cursor_ + 1u) % kWindow;
+            }
+        }
+        if (actual_ns > last_shown_ns_) {
+            last_shown_ns_ = actual_ns;
+        }
+    }
+
+    [[nodiscard]] std::uint64_t FittedPeriodNs() const noexcept {
+        if (cycle_ns_ == 0ull || count_ < kMinSamples || sum_k_ == 0ull) {
+            return cycle_ns_;
+        }
+        const std::uint64_t p = sum_ns_ / sum_k_;
+        const std::int64_t diff =
+            static_cast<std::int64_t>(p) - static_cast<std::int64_t>(cycle_ns_);
+        return (std::llabs(diff) * 200ll > static_cast<std::int64_t>(cycle_ns_)) ? cycle_ns_ : p;
+    }
+
+    /// Returns integer refresh divisor (2, 3, or 4) when `cap_fps` is within 4% of panel_hz / n,
+    /// or 0 otherwise (uncapped, 1x refresh, non-divisor, or FG active).
+    [[nodiscard]] static int MatchDivisor(std::uint64_t period_ns, int cap_fps) noexcept {
+        if (period_ns == 0ull || cap_fps <= 0) {
+            return 0;
+        }
+        const double hz = 1e9 / static_cast<double>(period_ns);
+        for (int n = 2; n <= 4; ++n) {
+            const double want = hz / static_cast<double>(n);
+            if (std::fabs(static_cast<double>(cap_fps) - want) <= 0.04 * want) {
+                return n;
+            }
+        }
+        return 0;
+    }
+
+    /// Computes the next gamescope `desiredPresentTime` (ns, CLOCK_MONOTONIC) aligned `n` fitted
+    /// refresh cycles past the last presented slot (or anchored to `last_shown_ns_`).
+    [[nodiscard]] std::uint64_t NextDesiredPresentTime(std::uint64_t now_ns, int cap_fps) noexcept {
+        const std::uint64_t p = FittedPeriodNs();
+        const int n = MatchDivisor(p, cap_fps);
+        if (p == 0ull || n == 0) {
+            last_slot_ns_ = 0;
+            return 0ull;
+        }
+        const std::uint64_t stride = p * static_cast<std::uint64_t>(n);
+        std::uint64_t slot = (last_slot_ns_ != 0ull) ? (last_slot_ns_ + stride) : 0ull;
+        if (slot == 0ull || slot <= now_ns || slot > now_ns + stride * 2ull) {
+            if (last_shown_ns_ != 0ull && now_ns >= last_shown_ns_) {
+                const std::uint64_t k = ((now_ns - last_shown_ns_) / p) + 1ull;
+                slot = last_shown_ns_ + k * p;
+                if (slot < now_ns + p / 4ull) {
+                    slot += p;
+                }
+            } else {
+                slot = now_ns + p / 2ull;
+            }
+        }
+        last_slot_ns_ = slot;
+        // Request ~half a refresh early so gamescope latches onto the exact target refresh edge.
+        return slot > (p / 2ull) ? (slot - p / 2ull) : slot;
+    }
+
+private:
+    std::uint64_t cycle_ns_ = 0;
+    std::uint64_t last_shown_ns_ = 0;
+    std::uint64_t last_slot_ns_ = 0;
+    std::array<std::uint64_t, kWindow> ring_dt_{};
+    std::array<std::uint64_t, kWindow> ring_k_{};
+    std::size_t count_ = 0;
+    std::size_t cursor_ = 0;
+    std::uint64_t sum_ns_ = 0;
+    std::uint64_t sum_k_ = 0;
+};
+
 } // namespace Vulkan::PresentPacing

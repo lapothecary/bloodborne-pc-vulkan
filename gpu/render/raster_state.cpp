@@ -108,6 +108,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
             dynamic_state.CommitWith(
                 instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
                 instance.IsAttachmentFeedbackLoopLayoutSupported(),
+                instance.IsDynamicDepthClampEnableSupported(),
                 [&](auto&& command) { scheduler.Record(std::move(command)); });
         }
         return;
@@ -227,6 +228,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     dynamic_state.CommitWith(
         instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
         instance.IsAttachmentFeedbackLoopLayoutSupported(),
+        instance.IsDynamicDepthClampEnableSupported(),
         [&](auto&& command) { scheduler.Record(std::move(command)); });
     last_dyn_from_stage_b = on_stage_b;
     last_dyn_reg_epoch = cur_dyn_epoch;
@@ -441,9 +443,12 @@ void Rasterizer::UpdateRasterizationState() const {
 
 void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {
     auto& dynamic_state = scheduler.GetDynamicState();
+    const auto& key = pipeline->GetGraphicsKey();
     dynamic_state.SetBlendConstants(Regs().blend_constants);
-    dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    dynamic_state.SetColorWriteMasks(key.write_masks);
     dynamic_state.SetAttachmentFeedbackLoopEnabled(attachment_feedback_loop);
+    dynamic_state.SetDepthClampEnable(
+        key.depth_clamp_enable && (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()));
 }
 
 namespace {

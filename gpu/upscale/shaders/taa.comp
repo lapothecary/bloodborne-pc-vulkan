@@ -22,6 +22,12 @@ layout(push_constant) uniform Params {
     vec4 previous_z;
 };
 
+// D5 (M8-6): Cooperative 10x10 workgroup LDS tile for 1:1 native TAA (`!upscaling`).
+// Loads color + depth (+ reactive mask) once per tile (100 fetches per 64 threads instead of
+// 23 fetches/thread), cutting L1/L2 texture traffic ~5x with zero numerical drift.
+shared vec4 s_col_d[10][10];
+shared float s_react[10][10];
+
 vec4 fetchLinear(sampler2D tex, vec2 position) {
     ivec2 p = ivec2(floor(position));
     vec2 f = fract(position);
@@ -105,7 +111,6 @@ bool isTapSameSurface(float tap_depth, float cur_depth, float expected_depth,
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 out_size = imageSize(result_img);
-    if (any(greaterThanEqual(p, out_size))) return;
     const uint diag = pad & 0xffu, variant = (pad >> 8) & 0xffu;
     const bool has_reactive = (pad & (1u << 16)) != 0u;
     const ivec2 out_bound = out_size - 1;
@@ -113,6 +118,25 @@ void main() {
     const ivec2 src_bound = src_size - 1;
     const bool upscaling = any(notEqual(src_size, out_size));
     const vec2 inv_scale = vec2(out_size) / vec2(src_size);
+
+    if (!upscaling) {
+        const ivec2 tile_origin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+        const uint lid = gl_LocalInvocationIndex;
+        for (uint idx = lid; idx < 100u; idx += 64u) {
+            const uint ty = idx / 10u;
+            const uint tx = idx - ty * 10u;
+            const ivec2 coord = clamp(tile_origin + ivec2(int(tx), int(ty)), ivec2(0), src_bound);
+            vec3 c = texelFetch(color_tex, coord, 0).rgb;
+            if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+            const float d = texelFetch(depth_tex, coord, 0).r;
+            s_col_d[ty][tx] = vec4(c, d);
+            s_react[ty][tx] = has_reactive ? texelFetch(reactive_tex, coord, 0).r : 0.0;
+        }
+        barrier();
+    }
+    if (any(greaterThanEqual(p, out_size))) return;
+    const int lx = int(gl_LocalInvocationID.x) + 1;
+    const int ly = int(gl_LocalInvocationID.y) + 1;
 
     // Map output pixel p to continuous jittered source coordinates:
     // - 1:1 native TAA: src_center == vec2(p), src_p == p (bit-identical to native path).
@@ -134,9 +158,14 @@ void main() {
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             ivec2 q_raw = src_p + ivec2(x, y);
-            ivec2 q = clamp(q_raw, ivec2(0), src_bound);
-            vec3 c = texelFetch(color_tex, q, 0).rgb;
-            if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+            vec3 c;
+            if (!upscaling) {
+                c = s_col_d[ly + y][lx + x].rgb;
+            } else {
+                ivec2 q = clamp(q_raw, ivec2(0), src_bound);
+                c = texelFetch(color_tex, q, 0).rgb;
+                if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+            }
             rgb_lo = min(rgb_lo, c);
             rgb_hi = max(rgb_hi, c);
             vec3 c_tm = tonemap(c);
@@ -162,8 +191,7 @@ void main() {
         unjittered_current = raw_current;
     } else {
         // Raw unfiltered pixel for crisp 1:1 subpixel temporal accumulation.
-        raw_current = texelFetch(color_tex, p, 0).rgb;
-        if (any(isnan(raw_current)) || any(isinf(raw_current))) raw_current = vec3(0.0);
+        raw_current = s_col_d[ly][lx].rgb;
         // Unjittered bilinear fallback used only on reset or disocclusion (no valid history).
         unjittered_current = fetchLinear(color_tex, current_pos).rgb;
         if (any(isnan(unjittered_current)) || any(isinf(unjittered_current))) {
@@ -173,11 +201,12 @@ void main() {
 
     // Dilate foreground depth/motion across 3x3 in source space so thin geometry stays trackable.
     ivec2 depth_src = src_p;
-    float depth = texelFetch(depth_tex, src_p, 0).r;
+    float depth = !upscaling ? s_col_d[ly][lx].a : texelFetch(depth_tex, src_p, 0).r;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             ivec2 candidate = clamp(src_p + ivec2(x, y), ivec2(0), src_bound);
-            float candidate_depth = texelFetch(depth_tex, candidate, 0).r;
+            float candidate_depth =
+                !upscaling ? s_col_d[ly + y][lx + x].a : texelFetch(depth_tex, candidate, 0).r;
             if (candidate_depth < depth) {
                 depth = candidate_depth;
                 depth_src = candidate;
@@ -314,11 +343,19 @@ void main() {
                 // subpixel sparks shed history immediately instead of leaving ghosting trails.
                 float reactive = 0.0;
                 if (has_reactive) {
-                    reactive = texelFetch(reactive_tex, src_p, 0).r;
-                    reactive = max(reactive, texelFetch(reactive_tex, clamp(src_p + ivec2(-1, 0), ivec2(0), src_bound), 0).r);
-                    reactive = max(reactive, texelFetch(reactive_tex, clamp(src_p + ivec2( 1, 0), ivec2(0), src_bound), 0).r);
-                    reactive = max(reactive, texelFetch(reactive_tex, clamp(src_p + ivec2( 0,-1), ivec2(0), src_bound), 0).r);
-                    reactive = max(reactive, texelFetch(reactive_tex, clamp(src_p + ivec2( 0, 1), ivec2(0), src_bound), 0).r);
+                    if (!upscaling) {
+                        reactive = s_react[ly][lx];
+                        reactive = max(reactive, s_react[ly][lx - 1]);
+                        reactive = max(reactive, s_react[ly][lx + 1]);
+                        reactive = max(reactive, s_react[ly - 1][lx]);
+                        reactive = max(reactive, s_react[ly + 1][lx]);
+                    } else {
+                        reactive = texelFetch(reactive_tex, src_p, 0).r;
+                        reactive = max(reactive, texelFetch(reactive_tex, clamp(src_p + ivec2(-1, 0), ivec2(0), src_bound), 0).r);
+                        reactive = max(reactive, texelFetch(reactive_tex, clamp(src_p + ivec2( 1, 0), ivec2(0), src_bound), 0).r);
+                        reactive = max(reactive, texelFetch(reactive_tex, clamp(src_p + ivec2( 0,-1), ivec2(0), src_bound), 0).r);
+                        reactive = max(reactive, texelFetch(reactive_tex, clamp(src_p + ivec2( 0, 1), ivec2(0), src_bound), 0).r);
+                    }
                     reactive = clamp(reactive, 0.0, 1.0);
                     weight *= (1.0 - 0.85 * reactive);
                 }

@@ -914,6 +914,30 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
             CopyImage(src, dst);
             return;
         }
+        // D4 (M2-5): Depth -> R32F/R32UI color compute fallback without maintenance8 avoids
+        // allocating a 128 MiB DeviceLocal staging buffer and two buffer-copy round-trips.
+        if (src->info.props.is_depth && !dst->info.props.is_depth &&
+            src->info.size.width == dst->info.size.width &&
+            src->info.size.height == dst->info.size.height &&
+            src->info.resources.levels == 1 && dst->info.resources.levels == 1 &&
+            src->info.resources.layers == 1 && dst->info.resources.layers == 1 &&
+            (dst->usage_flags & vk::ImageUsageFlagBits::eStorage) &&
+            (dst->info.pixel_format == vk::Format::eR32Sfloat ||
+             dst->info.pixel_format == vk::Format::eR32Uint)) {
+            scheduler.EndRendering();
+            bool needs_flush = Transit(src, Layout::eShaderReadOnlyOptimal, Stage::eComputeShader,
+                                       AccessBit::eShaderRead);
+            needs_flush |= Transit(dst, Layout::eGeneral, Stage::eComputeShader,
+                                   AccessBit::eShaderStorageWrite);
+            if (needs_flush) {
+                FlushBarriers();
+            }
+            blitter->DepthToColorCompute(dst->info.size.width, dst->info.size.height,
+                                         src->info.pixel_format, dst->info.pixel_format,
+                                         src->GetImage(), dst->GetImage());
+            MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+            return;
+        }
         // Depth and color images cannot be copied into each other without maintenance8.
         constexpr size_t CopyBufferSize = 128_MB;
         const auto staging = staging_pool.Request(CopyBufferSize, VideoCore::MemoryType::DeviceLocal);

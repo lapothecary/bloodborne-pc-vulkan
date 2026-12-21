@@ -159,12 +159,17 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
         last_vp_jitter_ == r.draw_jitter;
 
     if (state_unchanged) [[likely]] {
-        dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+        const auto& gkey = pipeline->GetGraphicsKey();
+        dynamic_state.SetColorWriteMasks(gkey.write_masks);
         dynamic_state.SetAttachmentFeedbackLoopEnabled(r.attachment_feedback_loop);
+        dynamic_state.SetDepthClampEnable(
+            gkey.depth_clamp_enable &&
+            (!gkey.depth_clip_enable || r.instance.IsDepthClipEnableSupported()));
         if (dynamic_state.AnyDirty()) {
             dynamic_state.CommitWith(
                 r.instance.IsDepthBoundsSupported(), r.instance.IsDynamicColorWriteMaskSupported(),
                 r.instance.IsAttachmentFeedbackLoopLayoutSupported(),
+                r.instance.IsDynamicDepthClampEnableSupported(),
                 [&](auto&& command) { r.scheduler.Record(std::move(command)); });
         }
         ++total_.dyn_skips;
@@ -331,12 +336,17 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
     const std::array<f32, 4> blend_c{cur_dyn_.blend_rgba[0], cur_dyn_.blend_rgba[1],
                                      cur_dyn_.blend_rgba[2], cur_dyn_.blend_rgba[3]};
     dynamic_state.SetBlendConstants(blend_c);
-    dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    const auto& gkey = pipeline->GetGraphicsKey();
+    dynamic_state.SetColorWriteMasks(gkey.write_masks);
     dynamic_state.SetAttachmentFeedbackLoopEnabled(r.attachment_feedback_loop);
+    dynamic_state.SetDepthClampEnable(
+        gkey.depth_clamp_enable &&
+        (!gkey.depth_clip_enable || r.instance.IsDepthClipEnableSupported()));
 
     dynamic_state.CommitWith(
         r.instance.IsDepthBoundsSupported(), r.instance.IsDynamicColorWriteMaskSupported(),
         r.instance.IsAttachmentFeedbackLoopLayoutSupported(),
+        r.instance.IsDynamicDepthClampEnableSupported(),
         [&](auto&& command) { r.scheduler.Record(std::move(command)); });
 
     // Invalidate legacy Rasterizer dynamic-state memo epochs so the next legacy DrawPacket

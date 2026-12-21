@@ -13,6 +13,7 @@
 //     and `LuaEvent` (`0x154a680`) with zero-overhead 1/64-frame X-Ray telemetry.
 // ============================================================================
 
+#include "bbport_frame_rate.h"
 #include "game_engine/game_engine_movemap.h"
 
 #include <atomic>
@@ -3501,6 +3502,20 @@ std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_Partition(void* q_ptr, std::ui
     }
 
     bool overflow = false;
+    // M4-5: Skip tail-run cuts when capped at <= 60 FPS (where coarse chunks have lower job overhead),
+    // unless explicitly forced with BB_RQ_SPLIT=force.
+    static const bool rq_force_split = [] {
+        const char* e = std::getenv("BB_RQ_SPLIT");
+        return e && std::strcmp(e, "force") == 0;
+    }();
+    const int eff_cap = BbFrameRate::EffectiveLimit();
+    const bool skip_low_cap = !rq_force_split && (eff_cap > 0 && eff_cap <= 60);
+    if (skip_low_cap) {
+        std::uint32_t made_stock = RunRqPartition(
+            q, first, last, max_chunks, GuestPtr<const std::uint8_t>(kVmaRqTable), false, overflow);
+        return made_stock;
+    }
+
     const std::uint32_t made = RunRqPartition(
         q, first, last, max_chunks, reinterpret_cast<const std::uint8_t*>(g_rq_cut_table), true,
         overflow);
@@ -3517,6 +3532,166 @@ std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_Partition(void* q_ptr, std::ui
     bool ignored_overflow = false;
     return RunRqPartition(q, first, last, max_chunks, GuestPtr<const std::uint8_t>(kVmaRqTable),
                           false, ignored_overflow);
+}
+
+// M4-5: Longest-first chunk push (`0x0ec7810`) on high-FPS frames where tail-run cuts are active.
+// Dispatches the heaviest chunks first so the last worker finishes earlier (eliminating tail skew).
+namespace {
+
+bool RqPushLongestEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BB_RQ_PUSH");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+void SortChunksLongestFirst(std::uint8_t* chunks_begin, std::uint32_t count) noexcept {
+    if (count < 2u || count > 64u) {
+        return;
+    }
+    constexpr std::size_t kChunkBytes = 0x18u;
+    std::uint32_t lens[64];
+    std::uint8_t recs[64][kChunkBytes];
+    std::uint8_t order[64];
+    for (std::uint32_t k = 0u; k < count; ++k) {
+        const std::uint8_t* c = chunks_begin + static_cast<std::size_t>(k) * kChunkBytes;
+        const std::uint32_t f = *reinterpret_cast<const std::uint32_t*>(c + 0x00u);
+        const std::uint32_t l = *reinterpret_cast<const std::uint32_t*>(c + 0x04u);
+        lens[k] = (l > f) ? (l - f) : 0u;
+        std::memcpy(recs[k], c, kChunkBytes);
+        order[k] = static_cast<std::uint8_t>(k);
+    }
+    for (std::uint32_t k = 1u; k < count; ++k) {
+        const std::uint8_t o = order[k];
+        std::uint32_t j = k;
+        while (j > 0u && lens[order[j - 1u]] < lens[o]) {
+            order[j] = order[j - 1u];
+            --j;
+        }
+        order[j] = o;
+    }
+    for (std::uint32_t k = 0u; k < count; ++k) {
+        std::memcpy(chunks_begin + static_cast<std::size_t>(k) * kChunkBytes, recs[order[k]],
+                    kChunkBytes);
+    }
+}
+
+} // namespace
+
+std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_ParallelFor(void* q_ptr, void* ctx_ptr,
+                                                              std::uint32_t first,
+                                                              std::uint32_t last,
+                                                              std::uint32_t limit) noexcept {
+    using ParForFn = std::uint32_t (PS4_SYSV_ABI*)(void*, void*, std::uint32_t, std::uint32_t,
+                                                   std::uint32_t);
+    auto call_orig = [&]() -> std::uint32_t {
+        static std::atomic<void*> orig_fn{nullptr};
+        void* fn = orig_fn.load(std::memory_order_acquire);
+        if (!fn) {
+            fn = GetOriginalTrampolineByVma(0x00ec7810ULL);
+            orig_fn.store(fn, std::memory_order_release);
+        }
+        return fn ? reinterpret_cast<ParForFn>(fn)(q_ptr, ctx_ptr, first, last, limit) : 0u;
+    };
+
+    const int eff_cap = BbFrameRate::EffectiveLimit();
+    if (!NativeOptActive() || !RqSplitEnabled() || !RqPushLongestEnabled() ||
+        (eff_cap > 0 && eff_cap <= 60) || !q_ptr) {
+        return call_orig();
+    }
+
+    auto* q = static_cast<std::uint8_t*>(q_ptr);
+    using PartVfn = std::uint32_t (PS4_SYSV_ABI*)(void*, std::uint32_t, std::uint32_t, std::uint32_t);
+    auto* vtbl = *reinterpret_cast<void* const* const*>(q);
+    // Invoke virtual Partition (slot 3 -> +0x18). Because this call returns into our host function
+    // rather than guest 0x0ec7846, call GameEngine_RenderQueue_Partition directly when vtbl[3]
+    // points to 0x022d11d0 so our tail-run cuts remain active!
+    std::uint32_t n = 0u;
+    if (vtbl && reinterpret_cast<std::uintptr_t>(vtbl[3]) == ResolveVma(0x022d11d0ULL)) {
+        EnsureRqCutTable();
+        const std::uint32_t before_p = *reinterpret_cast<const std::uint32_t*>(q + 0x630u);
+        constexpr std::uint32_t kSlots = kRqChunkMax + 1u;
+        std::uint64_t saved[kSlots * 3u];
+        const std::uint32_t n_saved = (before_p < kSlots) ? (kSlots - before_p) : 0u;
+        if (n_saved != 0u) {
+            std::memcpy(saved, q + 0x30u + static_cast<std::size_t>(before_p) * 0x18u,
+                        static_cast<std::size_t>(n_saved) * 0x18u);
+        }
+        bool overflow = false;
+        n = RunRqPartition(q, first, last, limit,
+                           reinterpret_cast<const std::uint8_t*>(g_rq_cut_table), true, overflow);
+        if (overflow) {
+            if (n_saved != 0u) {
+                std::memcpy(q + 0x30u + static_cast<std::size_t>(before_p) * 0x18u, saved,
+                            static_cast<std::size_t>(n_saved) * 0x18u);
+            }
+            *reinterpret_cast<std::uint32_t*>(q + 0x630u) = before_p;
+            bool ignored = false;
+            n = RunRqPartition(q, first, last, limit, GuestPtr<const std::uint8_t>(kVmaRqTable),
+                               false, ignored);
+        }
+    } else if (vtbl && vtbl[3]) {
+        n = reinterpret_cast<PartVfn>(vtbl[3])(q_ptr, first, last, limit);
+    } else {
+        return call_orig();
+    }
+
+    struct ParForFunctor {
+        std::uint64_t vtable;
+        void* ctx;
+        void* queue;
+    };
+    ParForFunctor functor{ResolveVma(0x052ea060ULL), ctx_ptr, q_ptr};
+    const auto gx = *GuestPtr<const std::uintptr_t>(0x055406c8ULL);
+    if (!gx) {
+        return n;
+    }
+    const std::uintptr_t jobs = gx + 0x278u;
+    const std::uint32_t participants =
+        *reinterpret_cast<const std::uint32_t*>(gx + 0x280u);
+    const bool sorted = (*GuestPtr<const std::uint8_t>(0x05122754ULL)) != 0u;
+    const std::uint32_t total = *reinterpret_cast<const std::uint32_t*>(q + 0x630u);
+    std::uint32_t i = (total >= n) ? (total - n) : 0u;
+    if (sorted && total > i + 1u) {
+        std::uint8_t* b = q + 0x30u + static_cast<std::size_t>(i) * 0x18u;
+        const std::uint32_t sort_count = (total - 1u) - i;
+        SortChunksLongestFirst(b, sort_count);
+    }
+
+    using VoidFn = std::uint64_t (PS4_SYSV_ABI*)();
+    using JobForFn = std::uint64_t (PS4_SYSV_ABI*)(void*, void*, std::uint32_t);
+    using PushFn = std::uint64_t (PS4_SYSV_ABI*)(std::uintptr_t, std::uint64_t, std::uint32_t);
+    using WakeFn = std::uint64_t (PS4_SYSV_ABI*)(std::uintptr_t, std::uint32_t, std::uint32_t);
+    using BarrierFn = std::uint64_t (PS4_SYSV_ABI*)(std::uintptr_t);
+
+    ResolveFn<VoidFn>(0x021b6fe0ULL)();
+    const auto job_for = ResolveFn<JobForFn>(0x021b7010ULL);
+    const auto push_job = ResolveFn<PushFn>(0x021b8af0ULL);
+    for (; i < *reinterpret_cast<const std::uint32_t*>(q + 0x630u); ++i) {
+        const std::uint8_t* c = q + 0x30u + static_cast<std::size_t>(i) * 0x18u;
+        std::uint32_t worker = 0u;
+        if ((*GuestPtr<const std::uint8_t>(0x05122754ULL)) != 0u &&
+            *reinterpret_cast<const std::uint32_t*>(c + 0x10u) <= 5u && participants > 0u) {
+            worker = i % participants;
+        }
+        struct RangeDesc {
+            std::uint32_t first;
+            std::uint32_t last;
+            std::uint32_t grain;
+        };
+        const std::uint32_t rf = *reinterpret_cast<const std::uint32_t*>(c + 0x00u);
+        const std::uint32_t rl = *reinterpret_cast<const std::uint32_t*>(c + 0x04u);
+        const std::int32_t span = static_cast<std::int32_t>(rl - rf);
+        const std::int32_t sz = *reinterpret_cast<const std::int32_t*>(c + 0x08u);
+        RangeDesc range{rf, rl, static_cast<std::uint32_t>(span > sz ? sz : span)};
+        const std::uint64_t job = job_for(&functor, &range, worker);
+        push_job(jobs, job, worker);
+    }
+    ResolveFn<VoidFn>(0x021b7000ULL)();
+    ResolveFn<WakeFn>(0x021b8670ULL)(jobs, 0u, limit);
+    ResolveFn<BarrierFn>(0x021b8710ULL)(jobs);
+    return n;
 }
 
 // ============================================================================

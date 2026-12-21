@@ -43,19 +43,8 @@ layout(set = 0, binding = 2) uniform texture2D fs_img0;
 layout(set = 0, binding = 3) uniform sampler fs_samp0;
 
 void main() {
-    const uint b0 = (push_data.buf_offsets0.x & 0xFFu) >> 2u;
-    const vec2 uv_scale = vec2(uintBitsToFloat(ssbo_1.data[b0 + 0u]),
-                               uintBitsToFloat(ssbo_1.data[b0 + 1u]));
-    const vec2 uv_bias  = vec2(uintBitsToFloat(ssbo_1.data[b0 + 2u]),
-                               uintBitsToFloat(ssbo_1.data[b0 + 3u]));
-    const vec2 uv = fma(fs_in_attr2.xy, uv_scale, uv_bias);
-
-    const float alpha = texture(sampler2D(fs_img0, fs_samp0), uv).a;
-    if (alpha < 0.00392156886) {
-        demote;
-        return;
-    }
-
+    // D4 (M2-8): Do not alpha-demote fur/cape velocity cards; writing solid silhouette motion
+    // across the full card prevents fine fur strands from leaving temporal trails under DLSS/FSR/TAA.
     const uint b1 = ((push_data.buf_offsets0.x >> 8u) & 0xFFu) >> 2u;
     const vec2 vel_scale = vec2(uintBitsToFloat(ssbo_2.data[b1 + 0u]),
                                 uintBitsToFloat(ssbo_2.data[b1 + 1u]));

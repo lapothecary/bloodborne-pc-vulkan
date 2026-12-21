@@ -257,6 +257,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
         .oldSwapchain = old,
     };
     present_timing_active = false;
+    google_display_timing_active = false;
     pt_same_clock_as_host = false;
     pt_stage_queries = 0;
     pt_time_domain_id = 0;
@@ -296,6 +297,15 @@ void Swapchain::Create(u32 width_, u32 height_) {
 #ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
     if (instance.IsLowLatency2Supported()) {
         create_info.pNext = &latency_create_info;
+    }
+#endif
+#if defined(_WIN32) && defined(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)
+    VkSurfaceFullScreenExclusiveInfoEXT fse_info{};
+    if (instance.IsFullScreenExclusiveSupported()) {
+        fse_info.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
+        fse_info.pNext = const_cast<void*>(create_info.pNext);
+        fse_info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+        create_info.pNext = &fse_info;
     }
 #endif
     auto created = device.createSwapchainKHR(create_info);
@@ -403,6 +413,25 @@ void Swapchain::Create(u32 width_, u32 height_) {
                     pt_stage_queries, refresh_ms, refresh_hz, pt_time_domain,
                     pt_same_clock_as_host ? 1 : 0);
             }
+        }
+    }
+#endif
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    if (!present_timing_active && instance.IsGoogleDisplayTimingSupported() &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetRefreshCycleDurationGOOGLE &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingGOOGLE) {
+        VkRefreshCycleDurationGOOGLE rc{};
+        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetRefreshCycleDurationGOOGLE(
+                static_cast<VkDevice>(device), static_cast<VkSwapchainKHR>(swapchain), &rc) ==
+                VK_SUCCESS &&
+            rc.refreshDuration > 0) {
+            google_display_timing_active = true;
+            pt_refresh_duration_ns = rc.refreshDuration;
+            pt_same_clock_as_host = true;
+            gdt_next_present_id = 0;
+            std::printf("Swapchain: VK_GOOGLE_display_timing ready (refresh=%.3f ms / %.2f Hz)\n",
+                        double(pt_refresh_duration_ns) / 1e6,
+                        1e9 / double(pt_refresh_duration_ns));
         }
     }
 #endif
@@ -583,7 +612,8 @@ bool Swapchain::AcquireNextImage() {
     return !needs_recreation;
 }
 
-bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
+bool Swapchain::Present(u64* out_timing_present_id, bool request_timing,
+                        u64 desired_present_time_ns) {
     if (out_timing_present_id) {
         *out_timing_present_id = 0;
     }
@@ -594,6 +624,26 @@ bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
         .pSwapchains = &swapchain,
         .pImageIndices = &image_index,
     };
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    u32 gdt_pid = 0;
+    VkPresentTimeGOOGLE gdt_time{};
+    VkPresentTimesInfoGOOGLE gdt_times{};
+    if (google_display_timing_active && (request_timing || desired_present_time_ns != 0)) {
+        gdt_pid = ++gdt_next_present_id;
+        if (gdt_pid == 0) {
+            gdt_pid = ++gdt_next_present_id;
+        }
+        gdt_time.presentID = gdt_pid;
+        gdt_time.desiredPresentTime = desired_present_time_ns;
+        gdt_times.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+        gdt_times.pNext = nullptr;
+        gdt_times.swapchainCount = 1;
+        gdt_times.pTimes = &gdt_time;
+        info.pNext = &gdt_times;
+    }
+#else
+    (void)desired_present_time_ns;
+#endif
 #if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
     defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
     defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
@@ -653,6 +703,12 @@ bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
         *out_timing_present_id = timing_pid;
     }
 #endif
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    if (out_timing_present_id && *out_timing_present_id == 0 && gdt_pid != 0 &&
+        (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)) {
+        *out_timing_present_id = static_cast<u64>(gdt_pid);
+    }
+#endif
     if (result == vk::Result::eErrorOutOfDateKHR ||
         (result == vk::Result::eSuboptimalKHR && SurfaceSizeChanged())) {
         needs_recreation = true;
@@ -664,6 +720,30 @@ bool Swapchain::Present(u64* out_timing_present_id, bool request_timing) {
 }
 
 u32 Swapchain::DrainPresentTimings(std::span<PresentTimingSample> out) {
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    if (google_display_timing_active && swapchain && !out.empty() &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingGOOGLE) {
+        constexpr u32 kMaxBatch = 32;
+        u32 batch_cap = std::min<u32>(u32(out.size()), kMaxBatch);
+        std::array<VkPastPresentationTimingGOOGLE, kMaxBatch> reports{};
+        const VkResult res = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingGOOGLE(
+            static_cast<VkDevice>(instance.GetDevice()), static_cast<VkSwapchainKHR>(swapchain),
+            &batch_cap, reports.data());
+        if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+            return 0;
+        }
+        const u32 count = std::min<u32>(batch_cap, u32(out.size()));
+        for (u32 i = 0; i < count; ++i) {
+            PresentTimingSample s{};
+            s.present_id = reports[i].presentID;
+            s.first_pixel_vis_ns = reports[i].actualPresentTime;
+            s.first_pixel_out_ns = reports[i].actualPresentTime;
+            s.same_clock_as_host = true;
+            out[i] = s;
+        }
+        return count;
+    }
+#endif
 #if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && defined(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && \
     defined(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&                                      \
     defined(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&                                   \
