@@ -124,6 +124,9 @@ struct Status {
     std::uint32_t current_packed_map = 0; // Packed ((area<<24)|(block<<16)) of active map
     float current_pos[3] = {};            // Local player world position (X, Y, Z)
     bool has_pos = false;
+    float current_cam_yaw_deg = 0.0f;     // Live follow camera yaw (degrees, matches `[Loc]`)
+    float current_cam_pitch_deg = 0.0f;   // Live follow camera pitch (degrees, matches `[Loc]`)
+    bool has_cam = false;
     std::string last_message_en;
     std::string last_message_ru;
     bool last_error = false;
@@ -170,22 +173,27 @@ bool QueueKillNearbyEnemies(float radius_meters = 35.0f);
 // departure animation, cancels Fly/NoMapHit/active lamp session, and triggers full recover/refill.
 bool QueueWarpToLamp(std::int32_t bonfire_id);
 
-// Parsed coordinate teleport target (supports pasting full `[Loc] ... [mXX_YY] | Pos=(x, y, z)`
-// log lines as well as bare `x, y, z` / `x y z` coordinates).
+// Parsed coordinate teleport target (supports pasting full
+// `[Loc] ... [mXX_YY] | Pos=(x, y, z) Cam=(yaw=..., pitch=...)` log lines as well as bare
+// `x, y, z` / `x y z` coordinates).
 struct TeleportTarget {
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;
     std::uint32_t packed_map = 0u; // ((area << 24) | (block << 16)), 0 = current map
     bool has_map = false;
+    float cam_yaw_deg = 0.0f;
+    float cam_pitch_deg = 0.0f;
+    bool has_cam = false;
 };
 
-// Queues an offline coordinate teleport to exact world `(x, y, z)`.
+// Queues an offline coordinate teleport to exact world `(x, y, z)` and optional camera angles.
 // - If `target_packed_map == 0` or matches the currently loaded map, snaps immediately (no reload).
 // - If `target_packed_map` differs, warps to a lamp in that map first and snaps to `(x, y, z)`
-//   automatically once the map finishes loading.
+//   (and optional camera yaw/pitch) automatically once the map finishes loading.
 bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_packed_map = 0u,
-                             std::int32_t preferred_bonfire_id = 0);
+                             std::int32_t preferred_bonfire_id = 0, bool set_camera = false,
+                             float cam_yaw_deg = 0.0f, float cam_pitch_deg = 0.0f);
 
 Status GetStatus();
 

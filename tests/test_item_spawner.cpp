@@ -415,24 +415,33 @@ void TestCheatsPureSafety() {
     assert(BbCheats::ParseMapCodeString("room22_00") == 0u);
 
     BbCheats::TeleportTarget tp{};
-    // Full real `[Loc]` line from Issue #54:
+    // Full real `[Loc]` line from Issue #54 (with Cam yaw/pitch):
     assert(BbCheats::ParseTeleportInput(
         "[Loc] Hemwick Charnel Lane - Witch's Abode [m22_00] | Pos=(-329.8, 11.4, 678.7) Cam=(yaw=-139.8, pitch=+0.0)",
         tp));
     assert(tp.has_map && tp.packed_map == 0x16000000u);
     assert(std::fabs(tp.x - (-329.8f)) < 1e-3f && std::fabs(tp.y - 11.4f) < 1e-3f &&
            std::fabs(tp.z - 678.7f) < 1e-3f);
+    assert(tp.has_cam && std::fabs(tp.cam_yaw_deg - (-139.8f)) < 1e-3f &&
+           std::fabs(tp.cam_pitch_deg - 0.0f) < 1e-3f);
     assert(BbCheats::FindDefaultBonfireForPackedMap(tp.packed_map, tp.x, tp.y, tp.z) == 2202951);
 
-    // Bare space-separated coordinates (no map):
+    // Central Yharnam benchmark `[Loc]` with reversed pitch/yaw order:
+    assert(BbCheats::ParseTeleportInput(
+        "[m24_01] | Pos=(-233.0, -37.4, 2.0) Cam=(pitch=+24.9, yaw=65.8)", tp));
+    assert(tp.has_map && tp.packed_map == 0x18010000u);
+    assert(tp.has_cam && std::fabs(tp.cam_yaw_deg - 65.8f) < 1e-3f &&
+           std::fabs(tp.cam_pitch_deg - 24.9f) < 1e-3f);
+
+    // Bare space-separated coordinates (no map, no camera):
     assert(BbCheats::ParseTeleportInput("-193.4 -28.6 68.5", tp));
-    assert(!tp.has_map && tp.packed_map == 0u);
+    assert(!tp.has_map && tp.packed_map == 0u && !tp.has_cam);
     assert(std::fabs(tp.x - (-193.4f)) < 1e-3f && std::fabs(tp.y - (-28.6f)) < 1e-3f &&
            std::fabs(tp.z - 68.5f) < 1e-3f);
 
     // Map code + bare coordinates without Pos=:
     assert(BbCheats::ParseTeleportInput("[m36_00] -645.2, 1614.6, -867.2", tp));
-    assert(tp.has_map && tp.packed_map == 0x24000000u);
+    assert(tp.has_map && tp.packed_map == 0x24000000u && !tp.has_cam);
     assert(std::fabs(tp.x - (-645.2f)) < 1e-3f && std::fabs(tp.y - 1614.6f) < 1e-3f &&
            std::fabs(tp.z - (-867.2f)) < 1e-3f);
     assert(BbCheats::FindDefaultBonfireForPackedMap(tp.packed_map, tp.x, tp.y, tp.z) == 3602950);

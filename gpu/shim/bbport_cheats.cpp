@@ -32,6 +32,7 @@
 #include "bbport_camera_follow.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_code_hooks.h"
+#include "bbport_guest_hooks.h"
 #include "bbport_lamp_bonfire.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
@@ -167,6 +168,9 @@ struct PendingTeleportRequest {
     float z = 0.0f;
     u32 target_packed_map = 0u;
     s32 preferred_bonfire_id = 0;
+    bool set_camera = false;
+    float cam_yaw_deg = 0.0f;
+    float cam_pitch_deg = 0.0f;
 };
 
 struct PendingArrivalTeleport {
@@ -174,6 +178,9 @@ struct PendingArrivalTeleport {
     float y = 0.0f;
     float z = 0.0f;
     u32 target_packed_map = 0u;
+    bool set_camera = false;
+    float cam_yaw_deg = 0.0f;
+    float cam_pitch_deg = 0.0f;
     bool saw_loading = false;
     int settle_ticks = 0;
     int apply_ticks = 0;
@@ -945,6 +952,12 @@ void PublishStatus(u64 base, const LivePointers& lp, const ToggleState& effectiv
             next.current_pos[2] = pos[2];
             next.has_pos = true;
         }
+        float cam_yaw = 0.0f, cam_pitch = 0.0f;
+        if (BbGuestHooks::GetCurrentCameraAnglesDeg(cam_yaw, cam_pitch)) {
+            next.current_cam_yaw_deg = cam_yaw;
+            next.current_cam_pitch_deg = cam_pitch;
+            next.has_cam = true;
+        }
     }
     std::scoped_lock lock{g_status_mutex};
     g_status = std::move(next);
@@ -1413,11 +1426,24 @@ void TickOnGameThread() noexcept {
             if (lp.chr_physics >= 0x10000ull) {
                 const float new_pos[3] = {tp.x, tp.y, tp.z};
                 ApplyPlayerPosition(lp.chr_physics, new_pos);
+                if (tp.set_camera) {
+                    BbGuestHooks::SnapCameraAnglesDeg(tp.cam_yaw_deg, tp.cam_pitch_deg);
+                }
                 teleport_applied = true;
-                char en[128], ru[128];
-                std::snprintf(en, sizeof(en), "Teleported to (%.1f, %.1f, %.1f).", tp.x, tp.y,
-                              tp.z);
-                std::snprintf(ru, sizeof(ru), "Телепорт в (%.1f, %.1f, %.1f).", tp.x, tp.y, tp.z);
+                char en[160], ru[160];
+                if (tp.set_camera) {
+                    std::snprintf(en, sizeof(en),
+                                  "Teleported to (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                  tp.x, tp.y, tp.z, tp.cam_yaw_deg, tp.cam_pitch_deg);
+                    std::snprintf(ru, sizeof(ru),
+                                  "Телепорт в (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                  tp.x, tp.y, tp.z, tp.cam_yaw_deg, tp.cam_pitch_deg);
+                } else {
+                    std::snprintf(en, sizeof(en), "Teleported to (%.1f, %.1f, %.1f).", tp.x, tp.y,
+                                  tp.z);
+                    std::snprintf(ru, sizeof(ru), "Телепорт в (%.1f, %.1f, %.1f).", tp.x, tp.y,
+                                  tp.z);
+                }
                 SetLastMessage(en, ru, false);
             }
         } else {
@@ -1433,6 +1459,9 @@ void TickOnGameThread() noexcept {
                         .y = tp.y,
                         .z = tp.z,
                         .target_packed_map = dst_map,
+                        .set_camera = tp.set_camera,
+                        .cam_yaw_deg = tp.cam_yaw_deg,
+                        .cam_pitch_deg = tp.cam_pitch_deg,
                         .saw_loading = false,
                         .settle_ticks = 0,
                         .apply_ticks = 0,
@@ -1483,16 +1512,33 @@ void TickOnGameThread() noexcept {
                 if (arr.settle_ticks >= 15) {
                     const float new_pos[3] = {arr.x, arr.y, arr.z};
                     ApplyPlayerPosition(lp.chr_physics, new_pos);
+                    if (arr.set_camera) {
+                        BbGuestHooks::SnapCameraAnglesDeg(arr.cam_yaw_deg, arr.cam_pitch_deg);
+                    }
                     ++arr.apply_ticks;
                     if (arr.apply_ticks >= 3) {
                         const float ax = arr.x, ay = arr.y, az = arr.z;
+                        const bool sc = arr.set_camera;
+                        const float cy = arr.cam_yaw_deg, cp = arr.cam_pitch_deg;
                         g_pending_arrival_tp.reset();
                         teleport_applied = true;
-                        char en[128], ru[128];
-                        std::snprintf(en, sizeof(en), "Arrived & teleported to (%.1f, %.1f, %.1f).",
-                                      ax, ay, az);
-                        std::snprintf(ru, sizeof(ru), "Прибытие: телепорт в (%.1f, %.1f, %.1f).",
-                                      ax, ay, az);
+                        char en[160], ru[160];
+                        if (sc) {
+                            std::snprintf(
+                                en, sizeof(en),
+                                "Arrived & teleported to (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                ax, ay, az, cy, cp);
+                            std::snprintf(
+                                ru, sizeof(ru),
+                                "Прибытие: телепорт в (%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f).",
+                                ax, ay, az, cy, cp);
+                        } else {
+                            std::snprintf(en, sizeof(en),
+                                          "Arrived & teleported to (%.1f, %.1f, %.1f).", ax, ay,
+                                          az);
+                            std::snprintf(ru, sizeof(ru), "Прибытие: телепорт в (%.1f, %.1f, %.1f).",
+                                          ax, ay, az);
+                        }
                         SetLastMessage(en, ru, false);
                     }
                 }
@@ -1610,13 +1656,15 @@ bool QueueWarpToLamp(s32 bonfire_id) {
 }
 
 bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_packed_map,
-                             std::int32_t preferred_bonfire_id) {
+                             std::int32_t preferred_bonfire_id, bool set_camera, float cam_yaw_deg,
+                             float cam_pitch_deg) {
     if (IsOnlineBlocked()) {
         SetLastMessage("Coordinate Teleport is disabled while Online Co-op is active.",
                        "Телепорт по координатам отключён во время сетевого коопа.", true);
         return false;
     }
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        (set_camera && (!std::isfinite(cam_yaw_deg) || !std::isfinite(cam_pitch_deg)))) {
         SetLastMessage("Invalid teleport coordinates.",
                        "Некорректные координаты телепорта.", true);
         return false;
@@ -1629,6 +1677,9 @@ bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_pac
             .z = z,
             .target_packed_map = target_packed_map & 0xFFFF0000u,
             .preferred_bonfire_id = preferred_bonfire_id,
+            .set_camera = set_camera,
+            .cam_yaw_deg = cam_yaw_deg,
+            .cam_pitch_deg = cam_pitch_deg,
         };
         g_needs_tick.store(true, std::memory_order_release);
     }
@@ -1728,6 +1779,50 @@ bool ParseTeleportInput(const char* text, TeleportTarget& out) noexcept {
     out.x = vals[0];
     out.y = vals[1];
     out.z = vals[2];
+
+    // Optional camera angle parsing: `Cam=(yaw=65.8, pitch=+24.9)` or standalone `yaw=... pitch=...`
+    auto parse_named_angle = [&](const char* key, std::size_t key_len, float& out_val) -> bool {
+        for (const char* q = text; *q != '\0'; ++q) {
+            if (q > text && std::isalpha(static_cast<unsigned char>(q[-1]))) {
+                continue;
+            }
+            bool match = true;
+            for (std::size_t i = 0; i < key_len; ++i) {
+                if (std::tolower(static_cast<unsigned char>(q[i])) != key[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) {
+                continue;
+            }
+            const char* r = q + key_len;
+            while (*r == ' ' || *r == '\t') {
+                ++r;
+            }
+            if (*r != '=' && *r != ':') {
+                continue;
+            }
+            ++r;
+            while (*r == ' ' || *r == '\t') {
+                ++r;
+            }
+            char* endp = nullptr;
+            const float v = std::strtof(r, &endp);
+            if (endp != r && std::isfinite(v)) {
+                out_val = v;
+                return true;
+            }
+        }
+        return false;
+    };
+    float parsed_yaw = 0.0f;
+    float parsed_pitch = 0.0f;
+    if (parse_named_angle("yaw", 3, parsed_yaw) && parse_named_angle("pitch", 5, parsed_pitch)) {
+        out.cam_yaw_deg = parsed_yaw;
+        out.cam_pitch_deg = parsed_pitch;
+        out.has_cam = true;
+    }
     return true;
 }
 

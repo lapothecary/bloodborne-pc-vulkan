@@ -1951,6 +1951,71 @@ bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z)
     return true;
 }
 
+// Exact camera angle snap armed by offline Coordinate Teleport (`Insert -> Travel`).
+// Consumed inside `ChrExFollowCam::Update` at 0x143ce67 (zero overhead when `g_cam_snap_frames == 0`).
+std::atomic<int> g_cam_snap_frames{0};
+std::atomic<float> g_cam_snap_yaw_rad{0.0f};
+std::atomic<float> g_cam_snap_pitch_rad{0.0f};
+
+void PS4_SYSV_ABI CameraAngleSnapHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    const int rem = g_cam_snap_frames.load(std::memory_order_acquire);
+    if (rem <= 0 || !r || r->r13 < 0x10000ull || r->rbp < 0x10000ull) {
+        return;
+    }
+    if (!IsReadableGuestRange(r->r13, 0x200u)) {
+        return;
+    }
+    float yaw = g_cam_snap_yaw_rad.load(std::memory_order_relaxed);
+    float pitch = g_cam_snap_pitch_rad.load(std::memory_order_relaxed);
+    if (!std::isfinite(yaw) || !std::isfinite(pitch)) {
+        g_cam_snap_frames.store(0, std::memory_order_release);
+        return;
+    }
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    yaw = std::remainder(yaw, kTwoPi);
+    float min_pitch = -1.45f;
+    float max_pitch = 1.45f;
+    std::memcpy(&max_pitch, reinterpret_cast<const void*>(r->r13 + 0x1ecull), sizeof(max_pitch));
+    std::memcpy(&min_pitch, reinterpret_cast<const void*>(r->r13 + 0x1f0ull), sizeof(min_pitch));
+    if (!std::isfinite(min_pitch) || !std::isfinite(max_pitch) || min_pitch >= max_pitch) {
+        min_pitch = -1.45f;
+        max_pitch = 1.45f;
+    }
+    pitch = std::clamp(pitch, min_pitch, max_pitch);
+
+    auto* cam = reinterpret_cast<BbCameraFollow::ChrExFollowCamLayout*>(r->r13);
+    cam->angle_pitch = pitch;
+    cam->angle_yaw = yaw;
+    std::memcpy(reinterpret_cast<void*>(r->r13 + 0x150ull), &pitch, sizeof(pitch));
+    cam->rigidity_blend = 1.0f;
+    cam->has_manual_look = 1u;
+    const float zero_f = 0.0f;
+    std::memcpy(reinterpret_cast<void*>(r->r13 + 0x154ull), &zero_f, sizeof(zero_f));
+    const u32 manual_flag = 1u;
+    std::memcpy(reinterpret_cast<void*>(r->rbp - 0x3c4ull), &manual_flag, sizeof(manual_flag));
+    // Also update xmm0 lane 0 so the very next instruction `0x143ce71: vmovss [r13+0x150], xmm0`
+    // stores the snapped pitch into rest_pitch rather than the pre-snap angle.
+    std::memcpy(const_cast<Core::GuestRegisterSnapshot*>(r)->ymm[0].data(), &pitch, sizeof(pitch));
+
+    g_loc_cam_pitch_deg.store(pitch * BbCameraFollow::kRadToDeg, std::memory_order_relaxed);
+    g_loc_cam_yaw_deg.store(yaw * BbCameraFollow::kRadToDeg, std::memory_order_relaxed);
+    g_loc_has_cam.store(true, std::memory_order_relaxed);
+
+    int expected = rem;
+    while (expected > 0 &&
+           !g_cam_snap_frames.compare_exchange_weak(expected, expected - 1,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_relaxed)) {
+    }
+}
+
+bool InstallCameraAngleSnapHook() {
+    // 0x143ce67: mov eax, [rbp-0x3c4]; test al, al (immediately after [r13+0x140]/[r13+0x144] write)
+    constexpr std::array<u8, 8> code{0x8b, 0x85, 0x3c, 0xfc, 0xff, 0xff, 0x84, 0xc0};
+    return Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x143ce67ull), code, 0,
+                                      CameraAngleSnapHook);
+}
+
 void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_rebased, float* xmm_area) {
     if (xmm_area) {
         BbCrashBlackBox::UpdatePlayerPosition(xmm_area[0], xmm_area[1], xmm_area[2]);
@@ -1990,6 +2055,23 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
                 g_loc_has_cam.store(false, std::memory_order_relaxed);
             }
             g_loc_last_ms.store(SteadyNowMsLoc(), std::memory_order_relaxed);
+        }
+        // Keep live camera yaw/pitch fresh every frame (2 L1-hot float reads) so Copy/Use in
+        // `Insert -> Travel` always captures the exact frame angle with zero 16-frame staleness.
+        if (camera && IsReadableGuestRange(reinterpret_cast<u64>(camera), 0x148u)) {
+            auto* cam_layout = reinterpret_cast<BbCameraFollow::ChrExFollowCamLayout*>(camera);
+            if (g_cam_snap_frames.load(std::memory_order_acquire) > 0) {
+                cam_layout->reset_cut_flag = 1u;
+            }
+            const float pitch_rad = cam_layout->angle_pitch;
+            const float yaw_rad = cam_layout->angle_yaw;
+            if (std::isfinite(pitch_rad) && std::isfinite(yaw_rad)) {
+                g_loc_cam_pitch_deg.store(pitch_rad * BbCameraFollow::kRadToDeg,
+                                          std::memory_order_relaxed);
+                g_loc_cam_yaw_deg.store(yaw_rad * BbCameraFollow::kRadToDeg,
+                                        std::memory_order_relaxed);
+                g_loc_has_cam.store(true, std::memory_order_relaxed);
+            }
         }
         const float ladder_vis_off_y = g_ladder_smoother.CurrentOffsetY();
         if (ladder_vis_off_y != 0.0f) {
@@ -4730,6 +4812,7 @@ void Install(RangeCallback on_gpu_range_allocated) {
                     BbSettings::Get().camera_fov.load(std::memory_order_relaxed),
                     BbSettings::Get().camera_distance.load(std::memory_order_relaxed));
         const bool cam_follow_ok = InstallCameraFollowHooks();
+        (void)InstallCameraAngleSnapHook();
         std::printf("Guest hooks: 3-mode camera follow physics %s (default mode: %s)\n",
                     cam_follow_ok ? "on (Original PS4 / Balanced / Locked 1:1)"
                                   : "off",
@@ -5507,6 +5590,33 @@ bool CameraLookAdd(float pitch, float yaw) {
             return taking;
         }
     }
+}
+
+bool GetCurrentCameraAnglesDeg(float& out_yaw_deg, float& out_pitch_deg) noexcept {
+    if (!g_loc_has_cam.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const float y = g_loc_cam_yaw_deg.load(std::memory_order_relaxed);
+    const float p = g_loc_cam_pitch_deg.load(std::memory_order_relaxed);
+    if (!std::isfinite(y) || !std::isfinite(p)) {
+        return false;
+    }
+    out_yaw_deg = y;
+    out_pitch_deg = p;
+    return true;
+}
+
+void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept {
+    if (!std::isfinite(yaw_deg) || !std::isfinite(pitch_deg)) {
+        return;
+    }
+    const float wrapped_yaw = std::remainder(yaw_deg, 360.0f);
+    const float clamped_pitch = std::clamp(pitch_deg, -89.0f, 89.0f);
+    g_cam_snap_yaw_rad.store(wrapped_yaw * BbCameraFollow::kDegToRad, std::memory_order_relaxed);
+    g_cam_snap_pitch_rad.store(clamped_pitch * BbCameraFollow::kDegToRad,
+                               std::memory_order_relaxed);
+    // Hold for 4 follow-camera updates so teleport pivot/eye settle cleanly on exact angles.
+    g_cam_snap_frames.store(4, std::memory_order_release);
 }
 } // namespace BbGuestHooks
 
