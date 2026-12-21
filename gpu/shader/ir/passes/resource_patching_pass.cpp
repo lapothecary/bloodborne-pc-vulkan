@@ -7,6 +7,7 @@
 // LOD, cube face fix-up, (un)normalization), and the formats' number conversions applied. GDS
 // accesses (append/consume counters, GDS atomics) go to a GDS storage buffer.
 #include <bit>
+#include <cstdlib>
 #include <limits>
 #include <utility>
 
@@ -435,6 +436,17 @@ void LowerGdsAccess(IR::Inst& inst, Info& info, Descriptors& descriptors) {
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     if (inst.GetOpcode() == Opcode::DataAppend || inst.GetOpcode() == Opcode::DataConsume) {
         RemoveAppendLaneOffset(inst);
+        static const bool gds_subgroup = [] {
+            const char* e = std::getenv("BB_GDS_SUBGROUP");
+            return !e || e[0] != '0';
+        }();
+        if (gds_subgroup) {
+            // Keep DataAppend/DataConsume for SPIR-V subgroup-aggregated emission (1 GDS atomic
+            // per subgroup instead of 1 per active lane). Clear Arg(1) (EXEC used only by
+            // RemoveAppendLaneOffset) so downstream SSA/structurization passes do not retain EXEC.
+            inst.SetArg(1, ir.Imm1(true));
+            return;
+        }
         const IR::Value counter =
             inst.GetOpcode() == Opcode::DataAppend
                 ? ir.BufferAtomicIAdd(ir.Imm32(binding), inst.Arg(0), ir.Imm32(1u), {})

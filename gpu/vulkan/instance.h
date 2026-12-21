@@ -259,8 +259,14 @@ public:
     bool IsSubgroupSizeControlEnabled() const {
         return vk13_features.subgroupSizeControl;
     }
-    bool IsSubgroupSize64Supported() const {
-        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
+    bool IsSubgroupSize64Supported(
+        vk::ShaderStageFlagBits stage = vk::ShaderStageFlagBits::eCompute) const {
+        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64 &&
+               bool(vk13_props.requiredSubgroupSizeStages & stage);
+    }
+    bool IsSubgroupSize32Supported(vk::ShaderStageFlagBits stage) const {
+        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 32 &&
+               bool(vk13_props.requiredSubgroupSizeStages & stage);
     }
 
     // Extensions.

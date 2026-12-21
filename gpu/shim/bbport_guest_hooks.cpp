@@ -2527,7 +2527,110 @@ void PS4_SYSV_ABI LocalShadowPoolConfigHook(u64 /*user*/, const Core::GuestRegis
                 old_res >> 2u, old_s2, old_res >> 3u, old_s3);
 }
 
+// =================================================================================================
+// Adaptive 4x4 Deferred LightGrid + 1x1 Job Split (M6-1, BB_LIGHT_GRID_RES)
+//   - Stock PS4 uses 128x128px tiles (135 tiles @ 1080p, 240 @ 1440p) split across 3x3 = 9 EzWork
+//     jobs (`0x513ae80`/`0x513ae84`), re-drawing every overlapping local light once per tile.
+//   - Adaptive 4x4 tiles (W/4 x H/4 of max(render, output), clamped >= 128px) + 1x1 job split cuts
+//     total frame draw calls by ~15-21% and eliminates 8/9 local-light binning jobs while keeping
+//     GPU local-light overdraw neutral or faster than stock.
+//   - Env `BB_LIGHT_GRID_RES`: unset/"default"/"quarter"/"4" -> 4x4; "0"/"stock"/"off" -> stock
+//     128x128 + 3x3; "1"/"window" -> 1x1; "<N>" (1..16) -> NxN; "WxH"/"1080p"/"1440p"/"4k"/"deck" -> fixed.
+// =================================================================================================
+struct AdaptiveLightGridConfig {
+    bool enabled = true;
+    u32 tiles_per_axis = 4u;
+    u32 fixed_w = 0u;
+    u32 fixed_h = 0u;
+};
+
+const AdaptiveLightGridConfig& GetLightGridConfig() noexcept {
+    static const AdaptiveLightGridConfig cfg = []() noexcept -> AdaptiveLightGridConfig {
+        const char* env = std::getenv("BB_LIGHT_GRID_RES");
+        if (!env || env[0] == '\0' || std::strcmp(env, "default") == 0 ||
+            std::strcmp(env, "quarter") == 0) {
+            return {true, 4u, 0u, 0u};
+        }
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "stock") == 0 ||
+            std::strcmp(env, "off") == 0) {
+            return {false, 0u, 0x80u, 0x80u};
+        }
+        if (std::strcmp(env, "window") == 0) return {true, 1u, 0u, 0u};
+        if (std::strcmp(env, "deck") == 0)   return {true, 0u, 1280u, 800u};
+        if (std::strcmp(env, "1080p") == 0)  return {true, 0u, 1920u, 1080u};
+        if (std::strcmp(env, "1440p") == 0)  return {true, 0u, 2560u, 1440u};
+        if (std::strcmp(env, "4k") == 0 || std::strcmp(env, "2160p") == 0) {
+            return {true, 0u, 3840u, 2160u};
+        }
+        char* end = nullptr;
+        const unsigned long w = std::strtoul(env, &end, 0);
+        if (end && (*end == 'x' || *end == 'X')) {
+            const unsigned long h = std::strtoul(end + 1, nullptr, 0);
+            if (w >= 16ul && h >= 16ul) {
+                return {true, 0u, static_cast<u32>(std::clamp(w, 16ul, 16384ul)),
+                        static_cast<u32>(std::clamp(h, 16ul, 16384ul))};
+            }
+            return {false, 0u, 0x80u, 0x80u};
+        }
+        if (w >= 1ul && w <= 16ul) {
+            return {true, static_cast<u32>(w), 0u, 0u};
+        }
+        if (w > 16ul) {
+            const u32 sz = static_cast<u32>(std::clamp(w, 16ul, 16384ul));
+            return {true, 0u, sz, sz};
+        }
+        return {false, 0u, 0x80u, 0x80u};
+    }();
+    return cfg;
+}
+
+bool ComputeAdaptiveLightGridImpl(u32& out_w, u32& out_h) noexcept {
+    const auto& cfg = GetLightGridConfig();
+    if (!cfg.enabled) {
+        out_w = 0x80u;
+        out_h = 0x80u;
+        return false;
+    }
+    if (cfg.fixed_w != 0u && cfg.fixed_h != 0u) {
+        out_w = cfg.fixed_w;
+        out_h = cfg.fixed_h;
+        return true;
+    }
+    const auto& s = BbSettings::Get();
+    const u32 rw = static_cast<u32>(std::max(1, s.active_render_width.load(std::memory_order_relaxed)));
+    const u32 rh = static_cast<u32>(std::max(1, s.active_render_height.load(std::memory_order_relaxed)));
+    const auto out_sz = BbSettings::CurrentOutput();
+    const u32 fw = std::max(rw, static_cast<u32>(std::max(1, out_sz.width)));
+    const u32 fh = std::max(rh, static_cast<u32>(std::max(1, out_sz.height)));
+    const u32 n = std::max(1u, cfg.tiles_per_axis);
+    out_w = std::clamp<u32>((fw + n - 1u) / n, 128u, 16384u);
+    out_h = std::clamp<u32>((fh + n - 1u) / n, 128u, 16384u);
+    return true;
+}
+
+void SyncAdaptiveLightGridRuntime() noexcept {
+    u32 tw = 0x80u, th = 0x80u;
+    if (!ComputeAdaptiveLightGridImpl(tw, th)) {
+        return;
+    }
+    const u64 gm = *reinterpret_cast<const volatile u64*>(ImageBase + 0x5540dd8ull);
+    if (!IsReadableGuestRange(gm, 0x78b0u)) {
+        return;
+    }
+    auto* tile = reinterpret_cast<u32*>(gm + 0x78a8ull);
+    if (tile[0] != tw || tile[1] != th) {
+        static std::atomic<int> log_budget{0};
+        if (log_budget.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::printf("[LightGrid] Adaptive tile %ux%u -> %ux%u (Div 1x1)\n", tile[0], tile[1],
+                        tw, th);
+        }
+        tile[0] = tw;
+        tile[1] = th;
+    }
+}
+
 void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    SyncAdaptiveLightGridRuntime();
     if (!r || r->rbp < 0x10d00ull) {
         return;
     }
@@ -5308,12 +5411,43 @@ void Install(RangeCallback on_gpu_range_allocated) {
                 }
             }
         }
+        // Adaptive 4x4 LightGrid + 1x1 Job Split (M6-1): patch Light Grid Div (`0x513ae80`/`0x513ae84`,
+        // stock 3x3 -> 1x1) and GraphicsManager ctor immediates (`0x2295cb6`/`0x2295cc0`, stock 128x128).
+        bool light_grid_patched = false;
+        u32 init_lg_w = 0x80u, init_lg_h = 0x80u;
+        if (ComputeAdaptiveLightGridImpl(init_lg_w, init_lg_h)) {
+            constexpr u64 LightGridDivVma = 0x513ae80ull;
+            auto* div_xy = reinterpret_cast<u32*>(ImageBase + LightGridDivVma);
+            if (div_xy[0] == 3u && div_xy[1] == 3u) {
+                div_xy[0] = 1u;
+                div_xy[1] = 1u;
+                light_grid_patched = true;
+            }
+            constexpr std::array<u8, 10> kCtorW = {0xc7, 0x83, 0xa8, 0x78, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00};
+            constexpr std::array<u8, 10> kCtorH = {0xc7, 0x83, 0xac, 0x78, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00};
+            const u64 ctor_w = ImageBase + 0x2295cb6ull;
+            const u64 ctor_h = ImageBase + 0x2295cc0ull;
+            if (std::memcmp(reinterpret_cast<const void*>(ctor_w), kCtorW.data(), kCtorW.size()) == 0 &&
+                std::memcmp(reinterpret_cast<const void*>(ctor_h), kCtorH.data(), kCtorH.size()) == 0) {
+                const long page_size = sysconf(_SC_PAGESIZE);
+                void* page = reinterpret_cast<void*>(ctor_w & ~u64(page_size - 1));
+                const std::size_t span = (ctor_h + 10ull) - reinterpret_cast<u64>(page);
+                if (mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                    std::memcpy(reinterpret_cast<void*>(ctor_w + 6ull), &init_lg_w, 4u);
+                    std::memcpy(reinterpret_cast<void*>(ctor_h + 6ull), &init_lg_h, 4u);
+                    mprotect(page, span, Core::GuestCodeProtection());
+                }
+            }
+        }
         if (stub_page) {
             mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
         }
         BbPortraitRemaster::Install(ImageBase);
         std::printf("Engine fixes: high frame rate play time %s, hit collector cap %s, save character id guard %s",
                     play_ok ? "on" : "off", hits_ok ? "on (fast native stub)" : "off", chara_ok ? "on" : "off");
+        if (light_grid_patched) {
+            std::printf(", LightGrid %ux%u (Div 1x1)", init_lg_w, init_lg_h);
+        }
         if (main_heap_mb_applied > 524ull) {
             std::printf(", MAIN heap 524 -> %llu MiB",
                         static_cast<unsigned long long>(main_heap_mb_applied));
@@ -5659,6 +5793,10 @@ bool GetCurrentCameraAnglesDeg(float& out_yaw_deg, float& out_pitch_deg) noexcep
     out_yaw_deg = y;
     out_pitch_deg = p;
     return true;
+}
+
+bool ComputeAdaptiveLightGrid(std::uint32_t& out_w, std::uint32_t& out_h) noexcept {
+    return ComputeAdaptiveLightGridImpl(out_w, out_h);
 }
 
 void SnapCameraPivot() noexcept {

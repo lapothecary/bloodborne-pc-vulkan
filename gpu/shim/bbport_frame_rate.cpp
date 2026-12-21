@@ -65,6 +65,8 @@
 #include <unordered_map>
 #include <vector>
 
+extern "C" int runtime_memory_is_mapped(std::uintptr_t address, std::uint64_t size);
+
 namespace BbFrameRate {
 namespace {
 using BbGuestCode::Emitter;
@@ -110,10 +112,22 @@ struct alignas(64) Live {
     float cloth_wind_smooth = 0.0f; ///< cubic smoothstep blend [0..1] for output wind vectors & turbulence
     float cloth_pbd_neg_rate = 0.0f; ///< high-FPS PBD micro-jitter damping rate (-s^-1; 0 at 30 FPS)
     float cloth_frames = 1.0f; ///< clamped cdt * 30.0f synchronized with hclWorld::step
+    float neg_dt = -Frame30; ///< -dt for SprjWorldAiManager::TickLua full Lua GC timer (0x12dc848)
+    float fade05_up = 0.05f; ///< +0.05 * frames state-table fade in (0x193251e)
+    float fade05_down = -0.05f; ///< -0.05 * frames state-table fade out (0x193259b)
+    float rate30 = 30.0f; ///< 1/dt for per-frame speed/targeting/impulse rates
+    alignas(16) float rate30_vec4[4] = {30.0f, 30.0f, 30.0f, 30.0f}; ///< 4-lane 1/dt hitbox velocity
+    float chrmake_turn_table[9] = {}; ///< ChrMake_BG preview table (0x47349e0; zoom unscaled, turns * frames)
 };
 static_assert(offsetof(Live, cloth_friction_scale) % 16 == 0,
               "cloth_friction_scale must be 16-byte aligned for vmulps");
+static_assert(offsetof(Live, rate30_vec4) % 16 == 0,
+              "rate30_vec4 must be 16-byte aligned for vmulps");
 Live* live = nullptr;
+float chrmake_turn_base[9] = {};
+bool chrmake_turn_hooked = false;
+u64 bloodletter_patched_file = 0;
+u32 bloodletter_poll_div = 0;
 bool cloth_world_synced = false;
 bool cloth_fixed30_hooked = false;
 bool cloth_dir_wind_hooked = false;
@@ -883,6 +897,112 @@ void PS4_SYSV_ABI PassiveMainTick() {
     TickMainThreadTools();
 }
 
+/// Bloodletter transformed L2 (AtkParam_Pc row 2900931, hit0_Radius at +0x00):
+/// Stock 0.4 m sphere overlaps the right-hand ragdoll capsule by only 5 cm for one 30 FPS frame,
+/// so at >30 FPS it misses and the frenzy aura never triggers. Expanding stock 0.4 -> 0.6 m
+/// restores exact 30 FPS frenzy-aura behavior without touching modded rows.
+void MaybePatchBloodletterSelfHit() noexcept {
+    if (!unlocked || image_base == 0) {
+        return;
+    }
+    if ((bloodletter_poll_div++ % 180u) != 0u) {
+        return;
+    }
+    constexpr u64 kSoloParamRepoPtr = 0x5540340ull;
+    constexpr u32 kSlots = 63u;
+    constexpr u32 kCapsPerSlot = 8u;
+    constexpr u64 kSlotsAt = 0x70ull;
+    constexpr u64 kSlotStride = 0x48ull;
+    constexpr u32 kBloodletterRowId = 2900931u;
+    constexpr u32 kRadius04Bits = 0x3ecccccdU; // 0.4f
+    constexpr u32 kRadius06Bits = 0x3f19999aU; // 0.6f
+
+    auto readable = [](u64 addr, u64 bytes) noexcept -> bool {
+        if (addr < 0x10000ull || addr + bytes < addr) return false;
+        if (addr >= image_base && (addr - image_base) + bytes <= 0x5800000ull) return true;
+        return runtime_memory_is_mapped(addr, bytes) != 0;
+    };
+    const u64 repo = *reinterpret_cast<const volatile u64*>(image_base + kSoloParamRepoPtr);
+    if (!readable(repo, kSlotsAt + kSlots * kSlotStride)) {
+        return;
+    }
+    for (u32 slot = 0; slot < kSlots; ++slot) {
+        const u64 saddr = repo + kSlotsAt + static_cast<u64>(slot) * kSlotStride;
+        const std::int32_t count = *reinterpret_cast<const volatile std::int32_t*>(saddr);
+        if (count <= 0) {
+            continue;
+        }
+        const u32 ncaps = std::min<u32>(static_cast<u32>(count), kCapsPerSlot);
+        for (u32 k = 0; k < ncaps; ++k) {
+            const u64 cap = *reinterpret_cast<const volatile u64*>(saddr + 8ull + 8ull * k);
+            if (!readable(cap, 0x78u)) {
+                continue;
+            }
+            const u64 capacity = *reinterpret_cast<const volatile u64*>(cap + 0x30ull);
+            u64 name_ptr = cap + 0x18ull;
+            if (capacity >= 8ull) {
+                name_ptr = *reinterpret_cast<const volatile u64*>(cap + 0x18ull);
+            }
+            if (!readable(name_ptr, 24u)) {
+                continue;
+            }
+            static constexpr char kWant[] = "AtkParam_Pc";
+            bool match = true;
+            for (std::size_t i = 0; i < sizeof(kWant); ++i) {
+                const u16 ch = *reinterpret_cast<const volatile u16*>(name_ptr + 2ull * i);
+                if (ch != static_cast<u16>(kWant[i])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) {
+                continue;
+            }
+            const u64 holder = *reinterpret_cast<const volatile u64*>(cap + 0x70ull);
+            if (!readable(holder, 0x78u)) {
+                return;
+            }
+            const u64 file = *reinterpret_cast<const volatile u64*>(holder + 0x70ull);
+            if (file == bloodletter_patched_file || !readable(file, 0x44u)) {
+                return;
+            }
+            const u16 rows = *reinterpret_cast<const volatile u16*>(file + 0x0aull);
+            const u8 format = *reinterpret_cast<const volatile u8*>(file + 0x2dull);
+            const u8 flags = *reinterpret_cast<const volatile u8*>(file + 0x2eull);
+            const bool is_fmt2 = (format == 2u);
+            const bool is_wide = (!is_fmt2 && format > 3u && (flags & 2u) != 0u);
+            const u64 table_base = is_fmt2 ? 0x34ull : 0x40ull;
+            const u64 stride = is_wide ? 0x18ull : 0x0cull;
+            if (rows == 0u || !readable(file + table_base, static_cast<u64>(rows) * stride)) {
+                return;
+            }
+            for (u32 i = 0; i < rows; ++i) {
+                const u64 rec = file + table_base + static_cast<u64>(i) * stride;
+                const u32 id = *reinterpret_cast<const volatile u32*>(rec);
+                if (id != kBloodletterRowId) {
+                    continue;
+                }
+                const u64 row_off = is_wide ? *reinterpret_cast<const volatile u64*>(rec + 8ull)
+                                            : static_cast<u64>(*reinterpret_cast<const volatile u32*>(rec + 4ull));
+                const u64 row_addr = file + row_off;
+                if (!readable(row_addr, 4u)) {
+                    return;
+                }
+                auto* rad = reinterpret_cast<u32*>(row_addr);
+                if (*rad == kRadius04Bits) {
+                    *rad = kRadius06Bits;
+                    std::printf("Frame rate: AtkParam_Pc row %u hit0_Radius 0.4 -> 0.6 m (Bloodletter L2 frenzy fix)\n",
+                                kBloodletterRowId);
+                }
+                bloodletter_patched_file = file;
+                return;
+            }
+            bloodletter_patched_file = file;
+            return;
+        }
+    }
+}
+
 /// The pacer at the main loop's step (rdi: it): this frame's values.
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
 #ifdef __linux__
@@ -1025,6 +1145,21 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     live->decay60 = static_cast<float>(std::pow(0.6, frames_d));
     live->model_turn = model_turn_base * frames;
     live->dt_half = dt * 0.5f;
+    live->neg_dt = -dt;
+    live->fade05_up = 0.05f * frames;
+    live->fade05_down = -0.05f * frames;
+    const float inv_dt = (dt > 1e-6f) ? (1.0f / dt) : 30.0f;
+    live->rate30 = inv_dt;
+    for (float& r : live->rate30_vec4) r = inv_dt;
+    if (chrmake_turn_hooked) {
+        live->chrmake_turn_table[1] = chrmake_turn_base[1] * frames;
+        live->chrmake_turn_table[2] = chrmake_turn_base[2] * frames;
+        live->chrmake_turn_table[4] = chrmake_turn_base[4] * frames;
+        live->chrmake_turn_table[5] = chrmake_turn_base[5] * frames;
+        live->chrmake_turn_table[7] = chrmake_turn_base[7] * frames;
+        live->chrmake_turn_table[8] = chrmake_turn_base[8] * frames;
+    }
+    MaybePatchBloodletterSelfHit();
     // The cloth setups' range checks of Stiffness, Rigid Factor and Allowed Compression (0x80d800
     // only warns) and a few uses of 1.0 next to them: the game's 1.0. The cloth follows the frame
     // rate by its constraints' stiffness factor (ClothStiffnessFactor) and collision friction hooks.
@@ -1700,15 +1835,15 @@ struct Redirect {
 #define LIVE(field) offsetof(Live, field)
 constexpr Redirect Redirects[] = {
     // A fixed 1/30 s step or "one frame" (the patches' lists, checked one by one):
+    // Note: 0xdca3ed (0x4888688), 0xef06f1 (0x48adc08), and 0xef6992 (0x48add28) intentionally
+    // stay at stock 1/30 s (duration floors/frame-count budgets, verified not to scale by dt).
     {0xab9f0d, 0x47efdcc, LIVE(dt)},   // a time step, one frame when unset
-    {0xdca3ed, 0x4888688, LIVE(dt)},   // a per-frame budget
     {0xee596a, 0x48ad65c, LIVE(dt)},   // effects: a fade of at least one frame (three releases)
     {0xee5a8a, 0x48ad660, LIVE(dt)},
     {0xee5baa, 0x48ad664, LIVE(dt)},
-    {0xef06f1, 0x48adc08, LIVE(dt)},   // at least one frame
-    {0xef6992, 0x48add28, LIVE(dt)},
     {0x1044943, 0x48cc3f4, LIVE(dt)},  // an update by one frame
     {0x12a4416, 0x492577c, LIVE(dt)},  // a timer advanced by one frame each frame
+    {0x12dc848, 0x4925940, LIVE(neg_dt)}, // SprjWorldAiManager::TickLua full Lua GC timer (-1/30 s; stops 6x-too-frequent GC spikes!)
     {0x15dc1f7, 0x4926c9c, LIVE(dt)},
     {0x173456e, 0x49270e4, LIVE(dt)},  // an update by one frame
     {0x17f9d26, 0x4927554, LIVE(dt)},
@@ -1717,6 +1852,7 @@ constexpr Redirect Redirects[] = {
     {0x18bc50d, 0x4927c4c, LIVE(dt)},
     {0x1dbc308, 0x4928e98, LIVE(dt)},  // frames counted at one frame's time
     {0x1f77d4a, 0x4929170, LIVE(dt)},  // an update by one frame (0 after a reset)
+    {0x21d6ae2, 0x492979c, LIVE(dt_half)}, // YEBIS gx_flip_present frame time (1/60 at 30 FPS)
     {0x227784b, 0x4929b80, LIVE(dt)},  // timers advanced by one frame (0xebbda0)
     {0x2277892, 0x4929b80, LIVE(dt)},
     {0x2313d8d, 0x4929e70, LIVE(dt_half)}, // foliage wave/timer step: 1/60 at 30 FPS (0.5 * dt),
@@ -1727,12 +1863,22 @@ constexpr Redirect Redirects[] = {
     // step they are given (0x180df90 at +0xf0, 0x1811650 at +0xd0), 1/30 s; not in the patches.
     {0x1515fab, 0x4926364, LIVE(dt)},
     {0x1516030, 0x4926364, LIVE(dt)},
+    // Per-frame rates (1/dt, replacing stock 30.0f multipliers/divisors):
+    {0x12ab623, 0x4925840, LIVE(rate30)},      // SprjTargetingSystemBase load-spreading ring (delay * 30)
+    {0x12ab6cf, 0x4925840, LIVE(rate30)},      // SprjTargetingSystemBase ring overflow (k / 30)
+    {0x1523a12, 0x4926440, LIVE(rate30)},      // NetAIManipulator remote enemy speed check (dx * 30)
+    {0x1525982, 0x4926478, LIVE(rate30)},      // NetworkManipulator remote player speed check (dx * 30)
+    {0x180f15e, 0x49275e8, LIVE(rate30)},      // physics-driven bone impulse (gap * mass * 30)
+    {0x1860cc3, 0x4902f10, LIVE(rate30_vec4)}, // attack hitbox velocity 4-lane (dx * [30,30,30,30])
+    {0x1861281, 0x4902f70, LIVE(rate30_vec4)}, // attack hitbox velocity 4-lane (sub_1860fb0)
     // Steps and approaches per frame:
-    {0x19084f5, 0x4927fd4, LIVE(step_down)}, // a value ramped by 0.1 a frame
+    {0x19084f5, 0x4927fd4, LIVE(step_down)},   // a value ramped by 0.1 a frame
     {0x1908522, 0x4927fd4, LIVE(step_down)},
     {0x1908518, 0x4927fe0, LIVE(step_up)},
     {0x190854c, 0x4927fe0, LIVE(step_up)},
-    {0x143e2b2, 0x4925e94, LIVE(approach30)}, // the follow camera's approaches
+    {0x193251e, 0x49280ac, LIVE(fade05_up)},   // state-table fade in (+0.05 a frame)
+    {0x193259b, 0x49280c0, LIVE(fade05_down)}, // state-table fade out (-0.05 a frame)
+    {0x143e2b2, 0x4925e94, LIVE(approach30)},  // the follow camera's approaches
     {0x143af8c, 0x4925e68, LIVE(approach10)},
     // Damping & acceleration per frame:
     {0x1a4abca, 0x490b5b0, LIVE(decay95)},     // a character's motion (0x1a4a730, x0.95 a frame)
@@ -1930,6 +2076,109 @@ bool HookFixedStep(u64 site, std::int8_t offset) {
     e.StoreToFrame(&live->dt, offset);
     e.JmpAbs(image_base + site + sizeof(code));
     return Detour(site, code, sizeof(code), e);
+}
+
+/// SprjHkAiManager's Havok AI world step (sub_1e2bc10 @ 0x1e2bcbf): replaces fixed 1/30 s
+/// `mov dword [rbp-0x1b8], 1/30` in-place with a direct RIP-relative load of `live->dt` so
+/// enemy hkaiWorld steering runs at real-time speed across all frame rates.
+bool HookSprjHkAiStep() {
+    constexpr u64 site = 0x1e2bcbf;
+    static constexpr u8 expected[28] = {
+        0x48, 0x8d, 0x0d, 0x6a, 0x40, 0x4c, 0x03,             // lea rcx, [0x52efd30]
+        0x48, 0x83, 0xc1, 0x10,                               // add rcx, 0x10
+        0x48, 0x89, 0x8d, 0x40, 0xfe, 0xff, 0xff,             // mov [rbp-0x1c0], rcx
+        0xc7, 0x85, 0x48, 0xfe, 0xff, 0xff, 0x89, 0x88, 0x08, 0x3d, // mov dword [rbp-0x1b8], 1/30
+    };
+    u8* code = reinterpret_cast<u8*>(image_base + site);
+    if (std::memcmp(code, expected, sizeof(expected)) != 0) {
+        return false;
+    }
+    const std::int64_t rel =
+        std::int64_t(reinterpret_cast<u64>(&live->dt)) - std::int64_t(image_base + site + 20);
+    if (rel != std::int32_t(rel)) {
+        return false;
+    }
+    const std::int32_t rel32 = std::int32_t(rel);
+    u8 patch[28] = {
+        0x48, 0x8d, 0x0d, 0x7a, 0x40, 0x4c, 0x03, // lea rcx, [0x52efd40]
+        0x48, 0x89, 0x8d, 0x40, 0xfe, 0xff, 0xff, // mov [rbp-0x1c0], rcx
+        0x8b, 0x0d, 0x00, 0x00, 0x00, 0x00,       // mov ecx, [rip + rel32] (&live->dt)
+        0x89, 0x8d, 0x48, 0xfe, 0xff, 0xff,       // mov [rbp-0x1b8], ecx
+        0x66, 0x90,                               // nop2
+    };
+    std::memcpy(patch + 16, &rel32, 4);
+    Writable(reinterpret_cast<u64>(code), sizeof(patch));
+    std::memcpy(code, patch, sizeof(patch));
+    return true;
+}
+
+/// Ragdoll/clip drive Path A (sub_1515ec0 @ 0x1515f65 -> 0x1811040): preserves stock 1/30 s
+/// when converting frame count to seconds (`xmm1`), and loads `live->dt` into `xmm0` for step.
+bool HookRagdollPathA() {
+    constexpr u64 site = 0x1515f65;
+    static constexpr u8 expected[44] = {
+        0xc5, 0xfa, 0x2a, 0xc9,                                     // vcvtsi2ss xmm1, xmm0, ecx
+        0xc5, 0xfa, 0x10, 0x05, 0xf3, 0x03, 0x41, 0x03,             // vmovss xmm0, [0x4926364]
+        0xc5, 0xf2, 0x59, 0xc8,                                     // vmulss xmm1, xmm1, xmm0
+        0x48, 0x8b, 0x7b, 0x20,                                     // mov rdi, [rbx+0x20]
+        0x8b, 0x80, 0xe1, 0x01, 0x00, 0x00,                         // mov eax, [rax+0x1e1]
+        0xa8, 0x04,                                                 // test al, 4
+        0x0f, 0x94, 0xc0,                                           // sete al
+        0x0f, 0xb6, 0xc8,                                           // movzx ecx, al
+        0x4c, 0x89, 0xf6,                                           // mov rsi, r14
+        0x4c, 0x89, 0xfa,                                           // mov rdx, r15
+        0x48, 0x83, 0xc4, 0x08,                                     // add rsp, 8
+    };
+    u8* code = reinterpret_cast<u8*>(image_base + site);
+    if (std::memcmp(code, expected, sizeof(expected)) != 0) {
+        return false;
+    }
+    const std::int64_t rel =
+        std::int64_t(reinterpret_cast<u64>(&live->dt)) - std::int64_t(image_base + site + 24);
+    if (rel != std::int32_t(rel)) {
+        return false;
+    }
+    const std::int32_t rel32 = std::int32_t(rel);
+    u8 patch[44] = {
+        0x48, 0x8b, 0x7b, 0x20,                                     // mov rdi, [rbx+0x20]
+        0xc5, 0xfa, 0x2a, 0xc9,                                     // vcvtsi2ss xmm1, xmm0, ecx
+        0xc5, 0xf2, 0x59, 0x0d, 0xef, 0x03, 0x41, 0x03,             // vmulss xmm1, xmm1, [0x4926364] (stock 1/30)
+        0xc5, 0xfa, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00,             // vmovss xmm0, [rip + rel32] (&live->dt)
+        0x31, 0xc9,                                                 // xor ecx, ecx
+        0xf6, 0x80, 0xe1, 0x01, 0x00, 0x00, 0x04,                   // test byte ptr [rax+0x1e1], 4
+        0x0f, 0x94, 0xc1,                                           // sete cl
+        0x4c, 0x89, 0xf6,                                           // mov rsi, r14
+        0x4c, 0x89, 0xfa,                                           // mov rdx, r15
+        0x58, 0x90,                                                 // pop rax; nop
+    };
+    std::memcpy(patch + 20, &rel32, 4);
+    Writable(reinterpret_cast<u64>(code), sizeof(patch));
+    std::memcpy(code, patch, sizeof(patch));
+    return true;
+}
+
+/// ChrMake_BG preview stick turn table (`0x1b079ef: lea r15, [0x47349e0]`): redirects to
+/// `live->chrmake_turn_table` so rotation columns scale by `dt * 30` while zoom columns stay stock.
+bool HookChrMakeTurnTable() {
+    constexpr u64 site = 0x1b079ef;
+    static constexpr u8 expected[7] = {0x4c, 0x8d, 0x3d, 0xea, 0xcf, 0xc2, 0x02};
+    u8* code = reinterpret_cast<u8*>(image_base + site);
+    if (std::memcmp(code, expected, sizeof(expected)) != 0) {
+        return false;
+    }
+    std::memcpy(chrmake_turn_base, reinterpret_cast<const void*>(image_base + 0x47349e0ull),
+                sizeof(chrmake_turn_base));
+    std::memcpy(live->chrmake_turn_table, chrmake_turn_base, sizeof(chrmake_turn_base));
+    const std::int64_t rel =
+        std::int64_t(reinterpret_cast<u64>(live->chrmake_turn_table)) -
+        std::int64_t(image_base + site + 7);
+    if (rel != std::int32_t(rel)) {
+        return false;
+    }
+    const std::int32_t rel32 = std::int32_t(rel);
+    Writable(reinterpret_cast<u64>(code + 3), 4);
+    std::memcpy(code + 3, &rel32, 4);
+    return true;
 }
 
 /// The run's wall check (0x1514c24: the distance moved this frame x 30 = a speed at 30 FPS): the
@@ -4000,7 +4249,10 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
         return;
     }
     unlocked = true;
-    int steps = HookFixedStep(0x17f9b71, -0x48) + HookFixedStep(0x1572a7d, -0x30);
+    int steps = HookFixedStep(0x17f9b71, -0x48) + HookFixedStep(0x1572a7d, -0x30) +
+                (HookSprjHkAiStep() ? 1 : 0);
+    const bool ragdoll_path_a = HookRagdollPathA();
+    chrmake_turn_hooked = HookChrMakeTurnTable();
     const bool foliage = HookFoliageSway();
     const int sfx_emit = HookSfxNodeEmitters();
     const int run = HookRunSpeed();
@@ -4047,13 +4299,14 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
         return (env && *env) ? std::atoi(env) : 3;
     }();
     std::printf("Frame rate: free (hooks, no patches): the game steps by each frame's time "
-                "(pacer=%s%s, sim=1/%d..1/30 s); %d fixed steps, %d of %zu per-frame values follow the frame's "
+                "(pacer=%s%s, sim=1/%d..1/30 s); %d fixed steps (ragdollA=%d, chrmake=%d), %d of %zu per-frame values follow the frame's "
                 "time, foliage sway=%s, sfx_emit=%d/2, pacer usleep spin=%d/3, the run's wall check %s, "
                 "cloth=%s (stiffness %s, exp=%.3f, type5=%d [r8=%d/2], friction=%d/17, world_dt_sync=%s, "
                 "dir_wind=%s, wind_eval=%d/3, pbd_damp=%.2f, post_col=%d)\n",
                 live->shortest > 0.0f ? "capped" : "truly uncapped (0.0 ms)",
                 pacer_wait_hooked ? " + monotonic-abstime" : "", MaxRate,
-                steps, redirected, std::size(Redirects),
+                steps, ragdoll_path_a ? 1 : 0, chrmake_turn_hooked ? 1 : 0,
+                redirected, std::size(Redirects),
                 foliage ? "fixed-amplitude + dt-phase" : "unchanged", sfx_emit, spin_redirected,
                 run == 1 ? "by speed" : run == 2 ? "by speed (a Sprint Fix patch did it already)"
                                                  : "unchanged (not found)",

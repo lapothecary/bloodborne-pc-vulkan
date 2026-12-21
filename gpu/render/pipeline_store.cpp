@@ -29,6 +29,7 @@
 #include "shader/specialization.h"
 #include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
+#include "vulkan/shader_module.h"
 
 namespace Vulkan {
 
@@ -1495,6 +1496,7 @@ void PipelineCache::WarmUp() {
                         static_cast<u64>(
                             reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
                         Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
+                    NoteShaderModuleSpv(created, spv);
                     PipelineStore::ScanSpirvInterfaceLocations(
                         spv, item.spv_io.in_loc_mask, item.spv_io.out_loc_mask,
                         &item.spv_io.has_cldist);
@@ -2004,6 +2006,7 @@ void PipelineCache::WarmUp() {
                         static_cast<u64>(
                             reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
                         Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
+                    NoteShaderModuleSpv(created, spv);
                     PipelineStore::ScanSpirvInterfaceLocations(
                         spv, item.spv_io.in_loc_mask, item.spv_io.out_loc_mask,
                         &item.spv_io.has_cldist);

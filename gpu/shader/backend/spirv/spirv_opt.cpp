@@ -90,6 +90,7 @@ constexpr u32 kExecModeSignedZeroInfNanPreserve = 4461u;
 
 // GLSL.std.450 extended instruction opcodes
 constexpr u32 kGlslTrunc = 3u;
+constexpr u32 kGlslFAbs = 4u;
 constexpr u32 kGlslFloor = 8u;
 constexpr u32 kGlslInverseSqrt = 32u;
 constexpr u32 kGlslFMin = 37u;
@@ -1027,6 +1028,8 @@ bool ApplyFastFpSpirvPass(const std::vector<u32>& in, std::vector<u32>& out) {
 
     std::vector<F32ConstKind> const_kind(bound, F32ConstKind::NotConst);
     std::vector<u32> fneg_arg(bound, 0u);
+    std::vector<u32> fabs_arg(bound, 0u);
+    std::vector<IdPair> nmin_ops(bound);
     std::vector<u32> rsq_arg(bound, 0u);
     std::vector<u8> is_fdiv(bound, 0u);
     std::vector<IdPair> fmul_ops(bound);
@@ -1139,10 +1142,17 @@ bool ApplyFastFpSpirvPass(const std::vector<u32>& in, std::vector<u32>& out) {
             }
             break;
         case kOpExtInst:
-            if (wc == 6 && f32_type_id != 0 && in[pos + 1] == f32_type_id && glsl_set_id != 0 &&
-                in[pos + 3] == glsl_set_id && in[pos + 4] == kGlslInverseSqrt &&
-                in[pos + 2] < bound && in[pos + 5] < bound) {
-                rsq_arg[in[pos + 2]] = in[pos + 5];
+            if (f32_type_id != 0 && in[pos + 1] == f32_type_id && glsl_set_id != 0 &&
+                wc >= 6 && in[pos + 3] == glsl_set_id && in[pos + 2] < bound) {
+                const u32 ext_op = in[pos + 4];
+                if (wc == 6 && ext_op == kGlslInverseSqrt && in[pos + 5] < bound) {
+                    rsq_arg[in[pos + 2]] = in[pos + 5];
+                } else if (wc == 6 && ext_op == kGlslFAbs && in[pos + 5] < bound) {
+                    fabs_arg[in[pos + 2]] = in[pos + 5];
+                } else if (wc == 7 && ext_op == kGlslNMin && in[pos + 5] < bound &&
+                           in[pos + 6] < bound) {
+                    nmin_ops[in[pos + 2]] = {in[pos + 5], in[pos + 6]};
+                }
             }
             break;
         case kOpFDiv:
@@ -1228,10 +1238,21 @@ bool ApplyFastFpSpirvPass(const std::vector<u32>& in, std::vector<u32>& out) {
                 const u32 t_id = in[pos + 4];
                 const u32 f_id = in[pos + 5];
                 if (cond < bound && t_id < bound && f_id < bound &&
-                    const_kind[t_id] == F32ConstKind::PosZero && fmul_ops[f_id].a != 0 &&
-                    lor_ops[cond].a < bound && lor_ops[cond].b < bound) {
-                    const u32 z0 = feq_zero_arg[lor_ops[cond].a];
-                    const u32 z1 = feq_zero_arg[lor_ops[cond].b];
+                    const_kind[t_id] == F32ConstKind::PosZero && fmul_ops[f_id].a != 0) {
+                    u32 z0 = 0;
+                    u32 z1 = 0;
+                    if (lor_ops[cond].a < bound && lor_ops[cond].b < bound) {
+                        z0 = feq_zero_arg[lor_ops[cond].a];
+                        z1 = feq_zero_arg[lor_ops[cond].b];
+                    }
+                    if ((z0 == 0 || z1 == 0) && feq_zero_arg[cond] != 0 &&
+                        feq_zero_arg[cond] < bound) {
+                        const auto nm = nmin_ops[feq_zero_arg[cond]];
+                        if (nm.a != 0 && nm.b != 0 && nm.a < bound && nm.b < bound) {
+                            z0 = fabs_arg[nm.a] != 0 ? fabs_arg[nm.a] : nm.a;
+                            z1 = fabs_arg[nm.b] != 0 ? fabs_arg[nm.b] : nm.b;
+                        }
+                    }
                     const u32 ma = fmul_ops[f_id].a;
                     const u32 mb = fmul_ops[f_id].b;
                     if (z0 != 0 && z1 != 0 &&

@@ -52,6 +52,9 @@ bool CameraLookAvailable();
 bool CameraLookAdd(float pitch, float yaw);
 /// Returns the latest live follow-camera angles in degrees (`yaw`, `pitch`, matching `[Loc]` logs).
 bool GetCurrentCameraAnglesDeg(float& out_yaw_deg, float& out_pitch_deg) noexcept;
+/// Computes desired adaptive deferred local-light grid tile size (default 4x4 of max(render, output),
+/// or BB_LIGHT_GRID_RES override). Returns false when stock 128x128 + 3x3 is explicitly requested.
+bool ComputeAdaptiveLightGrid(std::uint32_t& out_w, std::uint32_t& out_h) noexcept;
 /// Arms an immediate follow-camera pivot & arm-length snap (no spring lag even on <5 m teleports).
 void SnapCameraPivot() noexcept;
 /// Arms an exact camera angle snap (degrees, matching `[Loc]` telemetry) for the next few

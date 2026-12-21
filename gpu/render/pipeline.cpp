@@ -49,9 +49,13 @@ constexpr std::array SwStageBits = {
     vk::ShaderStageFlagBits::eCompute,
 };
 
-/// Wave64 where the host can (GCN's lane masks are 64 bits).
+/// Wave64 where required (GCN's 64-bit lane masks / compute lockstep LDS), and Wave32 for
+/// AMD RDNA fragment shaders that do not rely on 64-lane subgroup masks.
 const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo Wave64{
     .requiredSubgroupSize = 64,
+};
+const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo Wave32{
+    .requiredSubgroupSize = 32,
 };
 
 /// A cached pipeline the driver rejects is a damaged cache entry: the cache is rebuilt
@@ -622,7 +626,9 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     const vk::ComputePipelineCreateInfo pipeline_ci{
         .stage =
             {
-                .pNext = instance.IsSubgroupSize64Supported() ? &Wave64 : nullptr,
+                .pNext = instance.IsSubgroupSize64Supported(vk::ShaderStageFlagBits::eCompute)
+                             ? &Wave64
+                             : nullptr,
                 .stage = vk::ShaderStageFlagBits::eCompute,
                 .module = module,
                 .pName = "main",
@@ -865,9 +871,27 @@ GraphicsPipeline::GraphicsPipeline(
     vk::UniqueShaderModule aux_tcs;
     vk::UniqueShaderModule aux_tes;
     vk::UniqueShaderModule aux_fs;
+    static const bool ps_wave32_enabled = [] {
+        const char* e = std::getenv("BB_PS_WAVE32");
+        return !e || e[0] != '0';
+    }();
+    static const bool force_gfx_wave64 = [] {
+        const char* e = std::getenv("BB_GRAPHICS_WAVE64");
+        return e && e[0] == '1';
+    }();
+    const bool is_amd = instance.GetVendorID() == 0x1002u;
     const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module) {
+        const void* subgroup_pnext = nullptr;
+        if (force_gfx_wave64 || ShaderModuleRequiresWave64(module)) {
+            if (instance.IsSubgroupSize64Supported(stage)) {
+                subgroup_pnext = &Wave64;
+            }
+        } else if (stage == vk::ShaderStageFlagBits::eFragment && is_amd && ps_wave32_enabled &&
+                   instance.IsSubgroupSize32Supported(stage)) {
+            subgroup_pnext = &Wave32;
+        }
         shaders.push_back({
-            .pNext = instance.IsSubgroupSize64Supported() ? &Wave64 : nullptr,
+            .pNext = subgroup_pnext,
             .stage = stage,
             .module = module,
             .pName = "main",

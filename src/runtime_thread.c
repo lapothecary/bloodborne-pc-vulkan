@@ -264,8 +264,36 @@ static void set_host_name(const char *name) {
     bb_win32_set_thread_name(host);
 #endif
 }
+/* PS4 Orbis guest floating-point environment: MXCSR=0x9fc0 (FTZ + DAZ + round-to-nearest +
+ * all exceptions masked) and x87 control word=0x037f (64-bit precision, nearest).
+ * Without FTZ+DAZ, decaying FMOD reverb/filter tails and Havok damping trigger ~100x x86
+ * subnormal microcode assists, and underflowing vector lengths survive `== 0.0f` into
+ * rsqrtps(+inf) -> inf*0 = NaN -> hit-list sort crash (sub_260c5f0). */
+void runtime_guest_fp_enter(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static uint32_t cached_mxcsr = 0x9fc0u;
+    static int inited = 0;
+    if (!__atomic_load_n(&inited, __ATOMIC_ACQUIRE)) {
+        uint32_t val = 0x9fc0u;
+        const char *env = bb_env("BB_GUEST_MXCSR");
+        if (env && env[0]) {
+            val = (uint32_t)strtoul(env, NULL, 16);
+        }
+        __atomic_store_n(&cached_mxcsr, val, __ATOMIC_RELAXED);
+        if (__atomic_exchange_n(&inited, 1, __ATOMIC_RELEASE) == 0) {
+            printf("[bb_vulkan] Guest FP mode: MXCSR=0x%04x, x87 cw=0x037f%s\n", val,
+                   (env && env[0]) ? " (BB_GUEST_MXCSR)" : " (PS4 Orbis FTZ+DAZ)");
+        }
+    }
+    const uint32_t mxcsr = __atomic_load_n(&cached_mxcsr, __ATOMIC_RELAXED);
+    const uint16_t cw = 0x037fu;
+    __asm__ volatile("ldmxcsr %0\n\tfldcw %1" :: "m"(mxcsr), "m"(cw));
+#endif
+}
+
 static void run_guest(void *p) {
     GuestThread *t=p;
+    runtime_guest_fp_enter();
     __atomic_store_n(&t->started,1,__ATOMIC_RELEASE);
     if (!setjmp(t->exit_jump)) t->result=t->entry(t->argument);
 }

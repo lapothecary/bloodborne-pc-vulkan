@@ -210,12 +210,14 @@ __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
         " mov %rdi,%rax\n mov %rsi,%rdi\n mov %rdx,%rsi\n call *%rax\n"
         " mov %rbp,%rsp\n pop %rbp\n ret\n");
 #endif
+extern void runtime_guest_fp_enter(void);
 static ABI void guest_exit(void) { puts("Runtime: process finalizer callback reached"); }
 #ifdef _WIN32
 /* The game's entry on the main thread's low stack (bb_run_on_stack). */
 static void enter_game(void *p) {
     struct { void *entry, *params; } *start=p;
     typedef void (ABI *Entry)(void *, void (ABI *)(void));
+    runtime_guest_fp_enter();
     ((Entry)start->entry)(start->params, guest_exit);
 }
 /* The linker rewrote the game's `mov r64, fs:[0]` (its thread pointer) to `mov r64, gs:[0]`
@@ -890,6 +892,7 @@ int main(int argc, char **argv) {
     enum { MAIN_STACK=8*1024*1024 };
     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
     if (!stack) fail("cannot allocate guest main stack");
+    runtime_guest_fp_enter();
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
 #endif
     fail("entry unexpectedly returned");

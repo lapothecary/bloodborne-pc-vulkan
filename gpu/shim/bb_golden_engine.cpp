@@ -8,6 +8,7 @@
 #include "bb_golden_engine.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code_hooks.h"
+#include "bbport_guest_hooks.h"
 #include "bbport_heap_sites.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -508,38 +509,13 @@ int GX_SYSV_ABI bb_direct_vk_intel_tonemap_fix() noexcept {
 }
 
 int GX_SYSV_ABI bb_direct_vk_light_grid_override(std::uint32_t* out_w, std::uint32_t* out_h) noexcept {
-    struct GridOverride {
-        int active;
-        std::uint32_t w;
-        std::uint32_t h;
-    };
-    static const GridOverride kGrid = []() noexcept -> GridOverride {
-        const char* env = std::getenv("BB_LIGHT_GRID_RES");
-        if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0 || std::strcmp(env, "default") == 0) {
-            return {0, 0x80u, 0x80u};
-        }
-        if (std::strcmp(env, "deck") == 0)  return {1, 1280u, 800u};
-        if (std::strcmp(env, "1080p") == 0) return {1, 1920u, 1080u};
-        if (std::strcmp(env, "1440p") == 0) return {1, 2560u, 1440u};
-        if (std::strcmp(env, "4k") == 0 || std::strcmp(env, "2160p") == 0) return {1, 3840u, 2160u};
-        char* end = nullptr;
-        const unsigned long w = std::strtoul(env, &end, 0);
-        unsigned long h = w;
-        if (end && (*end == 'x' || *end == 'X')) {
-            h = std::strtoul(end + 1, nullptr, 0);
-        }
-        if (w < 16ul || h < 16ul) {
-            return {0, 0x80u, 0x80u};
-        }
-        return {1,
-                static_cast<std::uint32_t>(std::clamp(w, 16ul, 4096ul)),
-                static_cast<std::uint32_t>(std::clamp(h, 16ul, 4096ul))};
-    }();
-    if (!kGrid.active) {
+    std::uint32_t w = 0x80u;
+    std::uint32_t h = 0x80u;
+    if (!BbGuestHooks::ComputeAdaptiveLightGrid(w, h)) {
         return 0;
     }
-    if (out_w) *out_w = kGrid.w;
-    if (out_h) *out_h = kGrid.h;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
     return 1;
 }
 

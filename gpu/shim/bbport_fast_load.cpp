@@ -484,12 +484,45 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         }
     }
 
+    // Periodic main-thread hitch fix (M8-2): lower synchronous ENFL recording zlib level '9' -> '1'
+    // (`0x0493a783`: "algorithm=deflate;level=9\0"), eliminating ~23 ms spikes every ~50s.
+    bool deflate_level_1 = false;
+    static constexpr char kExpectedDeflateStr[] = "algorithm=deflate;level=9";
+    if (!bb_env_off("BB_DEFLATE_LEVEL_1") &&
+        Vma::DeflateLevelStr + sizeof(kExpectedDeflateStr) <= size &&
+        std::memcmp(image + Vma::DeflateLevelStr, kExpectedDeflateStr,
+                    sizeof(kExpectedDeflateStr)) == 0) {
+        const std::uint8_t level_one = static_cast<std::uint8_t>('1');
+        std::uint8_t* target = image + Vma::DeflateLevelStr + 24u; // 0x0493a79b
+        const auto begin = reinterpret_cast<std::uintptr_t>(target) & ~(page - 1u);
+        const auto end = (reinterpret_cast<std::uintptr_t>(target) + 1u + page - 1u) & ~(page - 1u);
+        if (::mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_READ | PROT_WRITE) == 0) {
+            __atomic_store_n(target, level_one, __ATOMIC_SEQ_CST);
+            ::mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_READ);
+            deflate_level_1 = true;
+        }
+    }
+
+    // Streaming decompression throughput fix (M8-3): keep all 3 Core.Res.PostProcessor threads
+    // running in-world (`0x014281a8`: `mov dword ptr [rbx+0xe50], 0` -> `2`).
+    bool postproc_3_ingame = false;
+    static constexpr std::array<std::uint8_t, 10> kExpectedPostProcZero = {
+        0xc7, 0x83, 0x50, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    if (!bb_env_off("BB_INGAME_POSTPROC") &&
+        Vma::InGamePostProcessors + kExpectedPostProcZero.size() <= size &&
+        std::memcmp(image + Vma::InGamePostProcessors, kExpectedPostProcZero.data(),
+                    kExpectedPostProcZero.size()) == 0) {
+        const std::uint8_t two = 2u;
+        postproc_3_ingame = WriteVerifiedBytes(image + Vma::InGamePostProcessors + 6u, &two, 1u, page);
+    }
+
     g_boot_start_ns.store(BbFrameRate::NowMonotonicNs(), std::memory_order_relaxed);
     g_title_menu_reached.store(false, std::memory_order_release);
 
     std::printf("[bb_vulkan] Fast Load: host SIMD zlib %s (%zu/11 hooks, libz %s), DcxDflt 64 KiB "
                 "chunk %s, 500 Hz loading+boot pacer ON, 12s tips timer %s, auto-online %s, "
-                "login 1s delays %s, logo gates %s\n",
+                "login 1s delays %s, logo gates %s, deflate-lvl1 %s, postproc3 %s\n",
                 installed == 11 ? "ON" : "PARTIAL", installed, ::zlibVersion(),
                 chunk_64k ? "ON" : "OFF",
                 g_tips_timer_site_verified.load(std::memory_order_relaxed)
@@ -499,7 +532,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
                     : "UNAVAILABLE",
                 auto_online_applied ? "ON" : "OFF",
                 online_delay_bypassed ? "BYPASSED" : "UNCHANGED",
-                logo_gates_skipped ? "SKIPPED" : "UNCHANGED");
+                logo_gates_skipped ? "SKIPPED" : "UNCHANGED",
+                deflate_level_1 ? "ON" : "OFF",
+                postproc_3_ingame ? "ON" : "OFF");
 }
 
 void NotifyTitleMenuReached() noexcept {

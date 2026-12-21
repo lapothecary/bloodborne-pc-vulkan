@@ -2,6 +2,7 @@
 // The SPIR-V module state of one shader: types and constants, the interface (push data,
 // builtins, attributes per stage), buffers, images and samplers, LDS, and helper functions
 // (10/11-bit floats, DMA reads through the page table, paged buffer pointers).
+#include <cstdlib>
 #include <numbers>
 #include <string_view>
 
@@ -718,6 +719,16 @@ void EmitContext::DefineVertexBlock() {
     const std::array<Id, 8> zero{f32_zero_value, f32_zero_value, f32_zero_value, f32_zero_value,
                                  f32_zero_value, f32_zero_value, f32_zero_value, f32_zero_value};
     output_position = DefineVariable(F32[4], spv::BuiltIn::Position, spv::StorageClass::Output);
+    if (sw_stage == SwStage::Vertex || sw_stage == SwStage::TessellationEval ||
+        sw_stage == SwStage::Geometry) {
+        static const bool vs_invariant = [] {
+            const char* e = std::getenv("BB_VS_INVARIANT");
+            return !e || e[0] != '0';
+        }();
+        if (vs_invariant) {
+            Decorate(output_position, spv::Decoration::Invariant);
+        }
+    }
     const bool needs_clip_distance_emulation = sw_stage == SwStage::Vertex &&
                                                hw_stage == HwStage::Vertex &&
                                                profile.needs_clip_distance_emulation;

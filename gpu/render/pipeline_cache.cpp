@@ -254,6 +254,7 @@ Shader::Profile MakeProfile(const Instance& instance, u32 sparse_page_shift) {
         .needs_unorm_fixup = driver == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = nvidia,
         .supports_shader_stencil_export = instance.IsShaderStencilExportSupported(),
+        .prefer_legacy_mul_nmin = driver == vk::DriverId::eMesaRadv,
         // BB_LAYER_MEMORY: buffers over nearly all memory go through the page table.
         .paged_buffers = VideoCore::BufferCache::LayerPagedActive(),
         // The game's buffer copy shader, from its profile (games/).
