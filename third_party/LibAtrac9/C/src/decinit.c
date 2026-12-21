@@ -8,6 +8,9 @@
 #include "utility.h"
 #include <math.h>
 #include <string.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 static At9Status InitConfigData(ConfigData* config, unsigned char * configData);
 static At9Status ReadConfigData(ConfigData* config);
@@ -39,6 +42,34 @@ static void InitGlobalTablesOnce(void)
 	// Thread-safe one-time initialization of shared read-only MDCT/Huffman/Gradient tables so
 	// concurrent decoders (e.g., background UI SFX + guest sceAjm) never race writing global
 	// static lookup tables (refs #42).
+#ifdef _MSC_VER
+	static volatile long state = 0; // 0 = uninit, 1 = initializing, 2 = ready
+	if (state == 2)
+	{
+		_ReadWriteBarrier();
+		return;
+	}
+	if (_InterlockedCompareExchange(&state, 1, 0) == 0)
+	{
+		for (int i = 0; i < 9; i++)
+		{
+			GenerateTrigTables(i);
+			GenerateShuffleTable(i);
+		}
+		for (int p = 6; p <= 8; p++)
+		{
+			GenerateMdctWindow(p);
+			GenerateImdctWindow(p);
+		}
+		InitHuffmanCodebooks();
+		GenerateGradientCurves();
+		_InterlockedExchange(&state, 2);
+		return;
+	}
+	while (_InterlockedCompareExchange(&state, 2, 2) != 2)
+	{
+	}
+#else
 	static volatile int state = 0; // 0 = uninit, 1 = initializing, 2 = ready
 	if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2)
 	{
@@ -65,6 +96,7 @@ static void InitGlobalTablesOnce(void)
 	while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2)
 	{
 	}
+#endif
 }
 
 static At9Status InitConfigData(ConfigData* config, unsigned char* configData)
