@@ -59,7 +59,7 @@ OcclusionQueries::OcclusionQueries(const Instance& instance_, Scheduler& schedul
         .queryType = vk::QueryType::eOcclusion,
         .queryCount = NumSlots,
     }));
-    results = std::make_unique<VideoCore::Buffer>(instance, 0, NumSlots * sizeof(u64),
+    results = std::make_unique<VideoCore::Buffer>(instance, 0, NumSlots * 2 * sizeof(u64),
                                                   VideoCore::MemoryType::DeviceLocal,
                                                   "Occlusion results");
     total = std::make_unique<VideoCore::Buffer>(instance, 0, 256, VideoCore::MemoryType::DeviceLocal,
@@ -203,17 +203,25 @@ void OcclusionQueries::Resolve() {
         if (clear_total) {
             cmdbuf.fillBuffer(total->Handle(), 0, 8, 0);
         }
+        static const bool force_wait = [] {
+            const char* env = std::getenv("BB_OCCLUSION_WAIT");
+            return env && env[0] == '1';
+        }();
+        // Use non-blocking eWithAvailability (16-byte stride: {value, availability}) to avoid
+        // full GPU pipeline wait-for-idle bubbles on RDNA2/3 & NVIDIA; unresolved slots fall back
+        // conservatively to visible in occlusion_resolve.comp (BB_OCCLUSION_WAIT=1 forces eWait).
+        const vk::QueryResultFlags qflags =
+            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability |
+            (force_wait ? vk::QueryResultFlagBits::eWait : vk::QueryResultFlags{});
+        constexpr vk::DeviceSize kSlotStride = 2 * sizeof(u64);
         const u32 head = std::min(count, NumSlots - first);
         if (head != 0) {
-            cmdbuf.copyQueryPoolResults(*pool, first, head, results->Handle(), 0, sizeof(u64),
-                                        vk::QueryResultFlagBits::e64 |
-                                            vk::QueryResultFlagBits::eWait);
+            cmdbuf.copyQueryPoolResults(*pool, first, head, results->Handle(), 0, kSlotStride,
+                                        qflags);
         }
         if (count > head) {
             cmdbuf.copyQueryPoolResults(*pool, 0, count - head, results->Handle(),
-                                        head * sizeof(u64), sizeof(u64),
-                                        vk::QueryResultFlagBits::e64 |
-                                            vk::QueryResultFlagBits::eWait);
+                                        head * kSlotStride, kSlotStride, qflags);
         }
         ResolveBarrier(cmdbuf,
                        vk::PipelineStageFlagBits2::eCopy | vk::PipelineStageFlagBits2::eClear |
@@ -222,7 +230,7 @@ void OcclusionQueries::Resolve() {
                        vk::PipelineStageFlagBits2::eComputeShader,
                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
         const std::array<vk::DescriptorBufferInfo, 4> infos{{
-            {results->Handle(), 0, NumSlots * sizeof(u64)},
+            {results->Handle(), 0, NumSlots * kSlotStride},
             {total->Handle(), 0, 8},
             {stream, entries_offset, entries_size},
             {stream, scales_offset, scales_size},

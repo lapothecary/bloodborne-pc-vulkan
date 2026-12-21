@@ -1804,22 +1804,32 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     static const bool n1_sync_small_img =
         gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);
     if (!BbToggle::Disabled(BbToggle::DeferredUploads) &&
-        !(n1_sync_small_img && staging.size <= 64_KB)) {
-        // bbport: texture data is copied on the copy threads (streaming: 100+ MB per frame);
-        // the upload reads the staging only after submission, which waits for the copies.
-        constexpr u64 Chunk = 1_MB;
-        for (u64 offset = 0; offset < staging.size; offset += Chunk) {
+        !(n1_sync_small_img && staging.size <= 8_KB)) {
+        // Offload texture staging copies to the parallel BbCopy pool (chunks >= 64 KiB so
+        // 400+ mid-size streaming textures don't serialize on Stage B or single-threaded VkRec).
+        // The submission waits for all async copies before vkQueueSubmit.
+        constexpr u64 AsyncChunk = 512_KB;
+        constexpr u64 AsyncMinBytes = 64_KB;
+        if (staging.size < AsyncMinBytes) {
             const BbCopy::Item item{
                 .run = &RunGuestCopy,
                 .context = this,
-                .source = device_addr + offset,
-                .destination = reinterpret_cast<u64>(staging.mapped + offset),
-                .size = std::min(Chunk, staging.size - offset),
+                .source = device_addr,
+                .destination = reinterpret_cast<u64>(staging.mapped),
+                .size = staging.size,
                 .extra = reinterpret_cast<u64>(staging.buffer),
             };
-            if (staging.size < Chunk) {
-                SmallGuestCopy(item);
-            } else {
+            SmallGuestCopy(item);
+        } else {
+            for (u64 offset = 0; offset < staging.size; offset += AsyncChunk) {
+                const BbCopy::Item item{
+                    .run = &RunGuestCopy,
+                    .context = this,
+                    .source = device_addr + offset,
+                    .destination = reinterpret_cast<u64>(staging.mapped + offset),
+                    .size = std::min(AsyncChunk, staging.size - offset),
+                    .extra = reinterpret_cast<u64>(staging.buffer),
+                };
                 BbCopy::Async([item] { item.run(item); });
                 scheduler.NoteHostCopySource(item.source, item.size);
             }

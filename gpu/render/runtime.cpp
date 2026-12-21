@@ -97,6 +97,7 @@ void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
     }
     dst->flags |= modified;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->InvalidateCopySource();
 }
 
 std::atomic<bool> g_csm_static_cache_low_vram{false};
@@ -396,6 +397,15 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
     if (scene_targets) {
         scene_targets->NativeAccess(*image, dst_access, caller);
     }
+    constexpr vk::AccessFlags2 kWriteAccessMask =
+        vk::AccessFlagBits2::eColorAttachmentWrite |
+        vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+        vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
+        vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eHostWrite |
+        vk::AccessFlagBits2::eMemoryWrite;
+    if (bool(dst_access & kWriteAccessMask)) {
+        image->InvalidateCopySource();
+    }
     // Never batch two overlapping transitions for the same VkImage into a single
     // vkCmdPipelineBarrier2 call: Vulkan executes barriers within one command concurrently,
     // which turns back-to-back layout transitions into a SyncVal WRITE_AFTER_WRITE hazard.
@@ -599,6 +609,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                      Stage::eCopy, AccessBit::eTransferRead);
     }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->InvalidateCopySource();
 }
 
 void Runtime::CopyBufferToImageSubresource(VideoCore::Image* dst, const VideoCore::Buffer* src,
@@ -689,6 +700,25 @@ void Runtime::CopyImageRegions(VideoCore::Image* src, VideoCore::Image* dst,
 }
 
 void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+    static const bool copy_elide_on = [] {
+        const char* env = std::getenv("BB_COPY_ELIDE");
+        return !(env && env[0] == '0');
+    }();
+    const bool same_whole_shape =
+        src != dst && src->image_uid != 0 &&
+        src->info.pixel_format == dst->info.pixel_format &&
+        src->info.size == dst->info.size &&
+        src->info.num_samples == dst->info.num_samples &&
+        src->info.resources.levels == dst->info.resources.levels &&
+        src->info.resources.layers == dst->info.resources.layers &&
+        src->host_mip_offset == dst->host_mip_offset;
+    if (copy_elide_on && same_whole_shape &&
+        dst->copied_from_uid == src->image_uid &&
+        dst->copied_from_gen == src->content_gen &&
+        False(src->flags & VideoCore::ImageFlagBits::Dirty) &&
+        False(dst->flags & VideoCore::ImageFlagBits::Dirty)) {
+        return;
+    }
     if (src->info.pixel_format != dst->info.pixel_format) {
         LOG_DEBUG(Render_Vulkan, "image copy between formats {} and {}",
                   vk::to_string(src->info.pixel_format), vk::to_string(dst->info.pixel_format));
@@ -740,6 +770,10 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     PrepareTransfer(src, dst, Stage::eCopy);
     CopyImageRegions(src, dst, regions);
     MarkCopied(dst, src->flags & VideoCore::ImageFlagBits::GpuModified);
+    if (same_whole_shape) {
+        dst->copied_from_uid = src->image_uid;
+        dst->copied_from_gen = src->content_gen;
+    }
 }
 
 void Runtime::CopyImageThroughBuffer(VideoCore::Image* src, VideoCore::Image* dst,

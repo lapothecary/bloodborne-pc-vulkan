@@ -21,10 +21,12 @@ namespace {
 constexpr u64 MiB = 1ull << 20;
 constexpr u64 SegmentSize = 16 * MiB;
 /// The kernel populates staging memory on first touch (~2 ms per 16 MiB): memory given back
-/// between streaming bursts a few seconds apart was made again at 0.3 GB/s. It lives 30 s idle,
-/// and the upload segments are populated at startup.
-constexpr u64 IdleFrames = 900;
+/// between streaming bursts a few seconds apart was made again at 0.3 GB/s. At 120 FPS uncapped,
+/// 3600 frames keeps staging segments alive for 30 s (60 s at 60 FPS), and both host upload and
+/// device-local detile segments are prewarmed at startup.
+constexpr u64 IdleFrames = 3600;
 constexpr u64 PrewarmSegments = 8;
+constexpr u64 PrewarmDeviceSegments = 4;
 /// Requests in a segment start on this much at least (copies into images need their texel size,
 /// storage bindings their offset alignment; 256 covers both on every GPU).
 constexpr u64 MinAlignment = 256;
@@ -47,6 +49,10 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
         if (!segment.buffer->mapped_data.empty()) {
             std::memset(segment.buffer->mapped_data.data(), 0, segment.buffer->mapped_data.size());
         }
+    }
+    Segments& device_staging = segments[u32(MemoryType::DeviceLocal)];
+    for (u64 i = 0; i < PrewarmDeviceSegments; ++i) {
+        NewSegment(device_staging, MemoryType::DeviceLocal);
     }
 }
 
@@ -181,8 +187,14 @@ void StagingBufferPool::TrimIdle(MemoryType type) {
     const auto idle = [&](u64 last_frame, u64 last_tick) {
         return frame - last_frame >= IdleFrames && (last_tick == 0 || scheduler.IsFree(last_tick));
     };
+    static const u64 keep_vram_segments = [] {
+        const char* env = std::getenv("BB_STAGING_KEEP_VRAM_MB");
+        return (env ? std::strtoull(env, nullptr, 10) : 64ull) * MiB / SegmentSize;
+    }();
     Segments& list = segments[u32(type)];
-    const u64 keep = type == MemoryType::HostUncached ? keep_segments : 0;
+    const u64 keep = type == MemoryType::HostUncached
+                         ? keep_segments
+                         : (type == MemoryType::DeviceLocal ? keep_vram_segments : 0);
     for (size_t i = list.list.size(); i-- > 0 && list.list.size() > keep;) {
         if (i == list.current || !idle(list.list[i].last_frame, list.list[i].last_tick)) {
             continue;

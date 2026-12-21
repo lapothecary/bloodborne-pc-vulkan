@@ -365,6 +365,9 @@ void CGGpuFreeListAllocatorGnm_DeferFreeWithEoPLabelA(
     void** ctxHandle,
     CGGpuBlockNode* block)
 {
+    // Seal state BEFORE publishing to the lock-free reclaim queue so a concurrent
+    // reclaim thread cannot observe stale `4` from a previous life of `block` and UAF it.
+    block->stateOrTaggedFence = 2;
     void* volatile* queueHead = reinterpret_cast<void* volatile*>(self + 0x98);
     CGGpuBlockNode* oldHead;
     do {
@@ -372,7 +375,6 @@ void CGGpuFreeListAllocatorGnm_DeferFreeWithEoPLabelA(
         block->nextFree = oldHead;
     } while (AtomicPtr_CompareExchange(queueHead, block, oldHead) != oldHead);
 
-    block->stateOrTaggedFence = 2;
     if (!gx_direct_vk::TryEmitSingleReleaseU32Label(
             *ctxHandle, reinterpret_cast<uint64_t>(block), 4u)) {
         GfxOrComputeCtx_WriteReleaseMemEoP(*ctxHandle, 0x28, 0, block, 1, 4, 0, 2);
@@ -386,6 +388,7 @@ void CGGpuFreeListAllocatorGnm_DeferFreeWithEoPLabelB(
     void** ctxHandle,
     CGGpuBlockNode* block)
 {
+    block->stateOrTaggedFence = 2;
     void* volatile* queueHead = reinterpret_cast<void* volatile*>(self + 0xa0);
     CGGpuBlockNode* oldHead;
     do {
@@ -393,7 +396,6 @@ void CGGpuFreeListAllocatorGnm_DeferFreeWithEoPLabelB(
         block->nextFree = oldHead;
     } while (AtomicPtr_CompareExchange(queueHead, block, oldHead) != oldHead);
 
-    block->stateOrTaggedFence = 2;
     if (!gx_direct_vk::TryEmitSingleReleaseU32Label(
             *ctxHandle, reinterpret_cast<uint64_t>(block), 4u)) {
         GfxOrComputeCtx_WriteReleaseMemEoP(*ctxHandle, 0x28, 0, block, 1, 4, 0, 2);
@@ -410,6 +412,7 @@ CGGpuBlockNode* CGGpuFreeListAllocatorGnm_DeferFreeOrChainA(
     CGGpuBlockNode* sharedFenceBlock)
 {
     if (sharedFenceBlock) {
+        block->stateOrTaggedFence = reinterpret_cast<uintptr_t>(sharedFenceBlock) | 1ULL;
         void* volatile* queueHead = reinterpret_cast<void* volatile*>(self + 0xa8);
         CGGpuBlockNode* oldHead;
         do {
@@ -417,7 +420,6 @@ CGGpuBlockNode* CGGpuFreeListAllocatorGnm_DeferFreeOrChainA(
             block->nextFree = oldHead;
         } while (AtomicPtr_CompareExchange(queueHead, block, oldHead) != oldHead);
 
-        block->stateOrTaggedFence = reinterpret_cast<uintptr_t>(sharedFenceBlock) | 1ULL;
         return sharedFenceBlock;
     }
 
@@ -435,6 +437,7 @@ CGGpuBlockNode* CGGpuFreeListAllocatorGnm_DeferFreeOrChainB(
     CGGpuBlockNode* sharedFenceBlock)
 {
     if (sharedFenceBlock) {
+        block->stateOrTaggedFence = reinterpret_cast<uintptr_t>(sharedFenceBlock) | 1ULL;
         void* volatile* queueHead = reinterpret_cast<void* volatile*>(self + 0xb0);
         CGGpuBlockNode* oldHead;
         do {
@@ -442,7 +445,6 @@ CGGpuBlockNode* CGGpuFreeListAllocatorGnm_DeferFreeOrChainB(
             block->nextFree = oldHead;
         } while (AtomicPtr_CompareExchange(queueHead, block, oldHead) != oldHead);
 
-        block->stateOrTaggedFence = reinterpret_cast<uintptr_t>(sharedFenceBlock) | 1ULL;
         return sharedFenceBlock;
     }
 

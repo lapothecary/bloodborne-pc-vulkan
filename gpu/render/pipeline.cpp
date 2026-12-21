@@ -715,8 +715,10 @@ vk::PipelineColorBlendAttachmentState BlendAttachment(const Instance& instance,
 
     constexpr auto AllComponents = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                                    vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+    // Disable blending when no color channels are written to avoid RMW/blend pipeline overhead.
+    const bool no_color_write = (key.write_masks[i] == vk::ColorComponentFlags{});
     vk::PipelineColorBlendAttachmentState state{
-        .blendEnable = control.enable,
+        .blendEnable = no_color_write ? VK_FALSE : control.enable,
         .srcColorBlendFactor = src_color,
         .dstColorBlendFactor = dst_color,
         .colorBlendOp = color_blend,
@@ -974,59 +976,93 @@ GraphicsPipeline::GraphicsPipeline(
     // Required without extended dynamic state 3 (it is all dynamic in practice).
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info{};
 
-    // Screen-space reflections (ps_6c2323c2_ssr_raymarch): shade 2x2 pixel blocks at >=6 MP (4K)
-    // and 2x1 at >=3 MP (1440p / 3440x1440) via VK_KHR_fragment_shading_rate (cuts SSR raymarch
-    // fragment load by 2x at 1440p and 4x at 4K; BB_SSR_SHADING_RATE=2x2|2x1|1x2|1x1|auto).
+    // Screen-space reflections (ps_6c2323c2_ssr_raymarch) and alpha-blended tessellated VFX
+    // billboards (PatchList + blend, no depth/stencil/sample-mask export) via VK_KHR_fragment_shading_rate.
+    // SSR: 2x2 at >=6 MP (4K), 2x1 at >=3 MP (1440p); BB_SSR_SHADING_RATE=2x2|2x1|1x2|1x1|auto.
+    // VFX billboards: 2x2 at >=6 MP (4K), 1x1 below 4K; BB_VFX_VRS=2x2|2x1|1x2|1x1|auto.
     constexpr u64 kSsrRaymarchPsHash = 0x000000006c2323c2ull;
     const auto* ps_stage = stages[u32(Shader::SwStage::Fragment)];
-    vk::Extent2D ssr_rate{1, 1};
-    if (ps_stage && ps_stage->pgm_hash == kSsrRaymarchPsHash &&
-        instance.IsPipelineShadingRateSupported()) {
-        const char* env = std::getenv("BB_SSR_SHADING_RATE");
+    const auto* ps_info = infos[u32(Shader::SwStage::Fragment)];
+    const auto resolve_render_pixels = []() noexcept -> double {
+        int rw = 0, rh = 0;
+        if (const char* scene = std::getenv("BB_RENDER_RES");
+            scene && std::sscanf(scene, "%dx%d", &rw, &rh) == 2 && rw > 0 && rh > 0) {
+            // explicit upscaler render resolution
+        } else if (const char* iw = std::getenv("BB_INTERNAL_WIDTH"),
+                   *ih = std::getenv("BB_INTERNAL_HEIGHT");
+                   iw && ih && std::atoi(iw) > 0 && std::atoi(ih) > 0) {
+            rw = std::atoi(iw);
+            rh = std::atoi(ih);
+        } else if (const char* out = std::getenv("BB_OUTPUT_RES");
+                   out && std::sscanf(out, "%dx%d", &rw, &rh) == 2 && rw > 0 && rh > 0) {
+            // fallback to output resolution
+        } else {
+            rw = 1920;
+            rh = 1080;
+        }
+        return double(rw) * double(rh);
+    };
+    const auto parse_vrs_rate = [&](const char* env_name, bool auto_2x1_at_1440p) noexcept {
+        const char* env = std::getenv(env_name);
         const std::string_view text = (env && env[0]) ? std::string_view{env} : "auto";
         if (text == "2x2") {
-            ssr_rate = vk::Extent2D{2, 2};
-        } else if (text == "2x1") {
-            ssr_rate = vk::Extent2D{2, 1};
-        } else if (text == "1x2") {
-            ssr_rate = vk::Extent2D{1, 2};
-        } else if (text == "auto") {
-            int rw = 0, rh = 0;
-            if (const char* scene = std::getenv("BB_RENDER_RES");
-                scene && std::sscanf(scene, "%dx%d", &rw, &rh) == 2 && rw > 0 && rh > 0) {
-                // use explicit upscaler render resolution
-            } else if (const char* iw = std::getenv("BB_INTERNAL_WIDTH"),
-                       * ih = std::getenv("BB_INTERNAL_HEIGHT");
-                       iw && ih && std::atoi(iw) > 0 && std::atoi(ih) > 0) {
-                rw = std::atoi(iw);
-                rh = std::atoi(ih);
-            } else if (const char* out = std::getenv("BB_OUTPUT_RES");
-                       out && std::sscanf(out, "%dx%d", &rw, &rh) == 2 && rw > 0 && rh > 0) {
-                // fallback to output resolution
-            } else {
-                rw = 1920;
-                rh = 1080;
+            return vk::Extent2D{2, 2};
+        }
+        if (text == "2x1") {
+            return vk::Extent2D{2, 1};
+        }
+        if (text == "1x2") {
+            return vk::Extent2D{1, 2};
+        }
+        if (text == "auto") {
+            const double pixels = resolve_render_pixels();
+            if (pixels >= 6.0e6) {
+                return vk::Extent2D{2, 2};
             }
-            const double pixels = double(rw) * double(rh);
-            ssr_rate = pixels >= 6.0e6   ? vk::Extent2D{2, 2}
-                       : pixels >= 3.0e6 ? vk::Extent2D{2, 1}
-                                         : vk::Extent2D{1, 1};
+            if (auto_2x1_at_1440p && pixels >= 3.0e6) {
+                return vk::Extent2D{2, 1};
+            }
+        }
+        return vk::Extent2D{1, 1};
+    };
+
+    vk::Extent2D vrs_rate{1, 1};
+    bool vrs_is_vfx = false;
+    if (instance.IsPipelineShadingRateSupported()) {
+        if (ps_stage && ps_stage->pgm_hash == kSsrRaymarchPsHash) {
+            vrs_rate = parse_vrs_rate("BB_SSR_SHADING_RATE", true);
+        } else if (key.prim_type == Gcn::PrimitiveType::PatchPrimitive &&
+                   key.num_color_attachments == 1 && key.blend_controls[0].enable &&
+                   ps_info && !ps_info->stores.Get(Shader::IR::Attribute::Depth) &&
+                   !ps_info->stores.Get(Shader::IR::Attribute::SampleMask) &&
+                   !ps_info->stores.Get(Shader::IR::Attribute::StencilRef)) {
+            vrs_rate = parse_vrs_rate("BB_VFX_VRS", false);
+            vrs_is_vfx = (vrs_rate.width > 1 || vrs_rate.height > 1);
         }
     }
-    const bool use_coarse_vrs = (ssr_rate.width > 1 || ssr_rate.height > 1);
+    const bool use_coarse_vrs = (vrs_rate.width > 1 || vrs_rate.height > 1);
 #ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
     vk::PipelineFragmentShadingRateStateCreateInfoKHR shading_rate_ci{
         .pNext = &rendering_ci,
-        .fragmentSize = ssr_rate,
+        .fragmentSize = vrs_rate,
         .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eKeep,
                                   vk::FragmentShadingRateCombinerOpKHR::eKeep},
     };
     if (use_coarse_vrs) {
-        static std::atomic_flag logged_ssr_vrs = ATOMIC_FLAG_INIT;
-        if (!logged_ssr_vrs.test_and_set()) {
-            std::printf("Reflections (SSR): shading pass built with %ux%u VRS blocks "
-                        "(BB_SSR_SHADING_RATE=1x1 for full rate)\n",
-                        ssr_rate.width, ssr_rate.height);
+        if (vrs_is_vfx) {
+            static std::atomic_flag logged_vfx_vrs = ATOMIC_FLAG_INIT;
+            if (!logged_vfx_vrs.test_and_set()) {
+                std::printf("VFX Billboards: coarse %ux%u VRS active "
+                            "(BB_VFX_VRS=1x1 for full rate)\n",
+                            vrs_rate.width, vrs_rate.height);
+            }
+        } else {
+            static std::atomic_flag logged_ssr_vrs = ATOMIC_FLAG_INIT;
+            if (!logged_ssr_vrs.test_and_set()) {
+                std::printf("Reflections (SSR): shading pass built with %ux%u VRS blocks "
+                            "(BB_SSR_SHADING_RATE=1x1 for full rate)\n",
+                            vrs_rate.width, vrs_rate.height);
+            }
         }
     }
     const void* pipeline_pnext = use_coarse_vrs ? static_cast<const void*>(&shading_rate_ci)

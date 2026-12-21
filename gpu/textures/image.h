@@ -154,6 +154,14 @@ struct Image {
     VAddr track_addr_end = 0;
     VAddr guest_begin = 0; ///< info.guest_address
     VAddr guest_end = 0;   ///< its end
+    u64 content_gen = 1;       ///< bumped on every GPU/CPU write for whole-image CopyElide
+    u64 copied_from_uid = 0;   ///< source image_uid of last whole-image CopyImage (0 if mutated)
+    u64 copied_from_gen = 0;   ///< source content_gen at last whole-image CopyImage
+    void InvalidateCopySource() noexcept {
+        ++content_gen;
+        copied_from_uid = 0;
+        copied_from_gen = 0;
+    }
     struct BackingImage;
     BackingImage* backing{};
     struct MovableAtomicU64 {

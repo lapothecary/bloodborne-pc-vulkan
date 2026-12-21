@@ -112,11 +112,16 @@ void bb_win32_apply_thread_topology(void);
 /// Kernel futex primitives backed by Win32 WaitOnAddress / WakeByAddress* (replaces MinGW
 /// libc++ std::atomic::wait polling loops) and OS thread yield (SwitchToThread).
 void bb_win32_wait_u32(const void* addr, uint32_t expected);
+/// Timed WaitOnAddress on `addr` while `*addr == expected` until `deadline_mono_ns` (0 = infinite).
+/// Returns 1 if woken or value changed, 0 if `deadline_mono_ns` elapsed.
+int bb_win32_wait_u32_until_ns(const void* addr, uint32_t expected, uint64_t deadline_mono_ns);
 void bb_win32_wake_one_u32(void* addr);
 void bb_win32_wake_all_u32(void* addr);
 void bb_win32_wait_u64(const void* addr, uint64_t expected);
 void bb_win32_wake_one_u64(void* addr);
 void bb_win32_wake_all_u64(void* addr);
+uint64_t bb_win32_mono_ns(void);
+uint32_t bb_win32_tid(void);
 void bb_win32_yield_thread(void);
 /// Snapshots QueryThreadCycleTime for the calling thread and all registered GXWorker threads
 /// (used strictly on >2 ms -> >10 ms GX barrier stall diagnostics; zero calls on normal frames).

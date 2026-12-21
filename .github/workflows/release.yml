@@ -365,10 +365,20 @@ jobs:
           fi
           rm -rf build_win32_gpu
           PGO_ARG="-DBB_PGO=off"
-          if [ -f "pgo/bbgpu.proftext" ] && command -v llvm-profdata >/dev/null 2>&1; then
+          PGO_SRC=""
+          if [ -f "pgo/bbgpu.proftext.gz" ]; then
+            PGO_SRC="pgo/bbgpu.proftext.gz"
+          elif [ -f "pgo/bbgpu.proftext" ]; then
+            PGO_SRC="pgo/bbgpu.proftext"
+          fi
+          if [ -n "$PGO_SRC" ] && command -v llvm-profdata >/dev/null 2>&1; then
             mkdir -p build_win32_gpu
             GPU_SRC_WIN="$(cygpath -m "$(pwd)/gpu")"
-            sed "s|^@SRC@/|${GPU_SRC_WIN}/|" pgo/bbgpu.proftext > build_win32_gpu/bbgpu.proftext.resolved
+            if [ "${PGO_SRC##*.}" = "gz" ]; then
+              gzip -dc "$PGO_SRC" | sed "s|^@SRC@/|${GPU_SRC_WIN}/|" > build_win32_gpu/bbgpu.proftext.resolved
+            else
+              sed "s|^@SRC@/|${GPU_SRC_WIN}/|" "$PGO_SRC" > build_win32_gpu/bbgpu.proftext.resolved
+            fi
             llvm-profdata merge -o build_win32_gpu/bbgpu.profdata build_win32_gpu/bbgpu.proftext.resolved
             rm -f build_win32_gpu/bbgpu.proftext.resolved
             PGO_ARG="-DBB_PGO=$(cygpath -m "$(pwd)/build_win32_gpu/bbgpu.profdata")"

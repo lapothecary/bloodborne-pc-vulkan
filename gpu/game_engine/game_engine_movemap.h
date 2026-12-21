@@ -256,6 +256,18 @@ void* PS4_SYSV_ABI GameEngine_WorldChrMan_FindEntityById(std::int32_t entity_id,
 void PS4_SYSV_ABI GameEngine_EmevdCond_CondGroup_Eval(void* cond, void* step_arg, void* ev) noexcept;
 void PS4_SYSV_ABI GameEngine_EmevdCond_EntityState_Eval(void* cond, void* step_arg, void* ev) noexcept;
 void PS4_SYSV_ABI GameEngine_EmevdCond_ChrAction_Eval(void* cond, void* step_arg, void* ev) noexcept;
+std::int32_t PS4_SYSV_ABI GameEngine_DLAdaptiveMutex_Lock(void* mtx) noexcept;
+std::uint64_t* PS4_SYSV_ABI GameEngine_EzCopy_ParallelCopy(std::uint64_t* group, std::uint64_t unused1,
+                                                           std::uint64_t pool, void* dst,
+                                                           const void* src, std::size_t n) noexcept;
+void PS4_SYSV_ABI GameEngine_GX_FlushWait(void* ctx) noexcept;
+std::uint64_t PS4_SYSV_ABI GameEngine_MoviePlayer_Draw(void* player, void* ctx, void* out_view) noexcept;
+std::uint64_t PS4_SYSV_ABI GameEngine_MoviePlayer_Close(void* player) noexcept;
+std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_Partition(void* q_ptr, std::uint32_t first,
+                                                            std::uint32_t last,
+                                                            std::uint32_t max_chunks) noexcept;
+std::uint64_t PS4_SYSV_ABI GameEngine_Water_Update(void* manager) noexcept;
+std::uint64_t PS4_SYSV_ABI GameEngine_Water_Task(void* self, void* context, void* param) noexcept;
 
 } // extern "C"
 

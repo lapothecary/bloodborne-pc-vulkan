@@ -2281,7 +2281,11 @@ void sub_22958d0(void* pSelf, void* pOwner) {
     selfBytes[0x78b4] = 1;
     *reinterpret_cast<uint32_t*>(selfBytes + 0x78b8) = 0;
     selfBytes[0x78bc] = 0;
-    selfBytes[0x78bd] = 0;
+    {
+        // Enable GX render-queue work-stealing grains by default (BB_GX_TASK_STEALING=0 restores stock 0).
+        const char* env_steal = std::getenv("BB_GX_TASK_STEALING");
+        selfBytes[0x78bd] = (env_steal && env_steal[0] == '0') ? 0 : 1;
+    }
     *reinterpret_cast<uint32_t*>(selfBytes + 0x78be) = 0x01010101u;
     *reinterpret_cast<uint16_t*>(selfBytes + 0x78c2) = 0x0100u;
 

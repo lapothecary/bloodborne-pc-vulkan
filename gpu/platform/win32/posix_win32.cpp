@@ -755,7 +755,8 @@ const Win32TopologyMasks& GetWin32Topology() {
                 // Windows schedules freely across all cores, and rely on thread priorities alone.
                 if (cores.size() < 8) {
                     std::printf("GPU: Win32 thread topology: %zu physical cores (%u logical) across "
-                                "%zu L3 domain (unpinned; priorities only)\n",
+                                "%zu L3 domain (unpinned; balanced NORMAL priority inside "
+                                "ABOVE_NORMAL process class)\n",
                                 cores.size(), res.logical_cpus, domains.size());
                     std::fflush(stdout);
                     return res;
@@ -835,6 +836,25 @@ void RegisterWin32GxWorkerHandle() {
     ReleaseSRWLockExclusive(&g_gx_reg_lock);
 }
 
+bool Win32ThreadBoostAllowed(const Win32TopologyMasks& topo) noexcept {
+    static const int override_mode = [] {
+        const char* env = bb_env("BB_WIN32_THREAD_BOOST");
+        if (!env || !*env) {
+            return -1;
+        }
+        return (env[0] == '0') ? 0 : 1;
+    }();
+    if (override_mode >= 0) {
+        return override_mode != 0;
+    }
+    // Only boost critical game/RHI threads when we have >= 8 physical cores with pinned pools
+    // (`topo.game_main != 0`) and > 8 logical threads. On <= 8 logical / unpinned 6-core CPUs
+    // (e.g. 6c/6t i5-8400), boosting waiters (`main`, RHI threads) above `GXWorker`/`CSChrThread`
+    // causes 16-60 ms priority-inversion stalls and 6-10 ms Stage B timeslice preemptions.
+    // Process-level `ABOVE_NORMAL_PRIORITY_CLASS` already prioritizes the entire game over OS apps.
+    return topo.game_main != 0 && topo.logical_cpus > 8u;
+}
+
 void ApplyWin32ThreadTopologyByName(const char* name) {
     if (!name || !*name) {
         return;
@@ -847,6 +867,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
     }
     const auto& topo = GetWin32Topology();
     const bool pinned = (topo.game_main != 0);
+    const bool allow_boost = Win32ThreadBoostAllowed(topo);
     static const bool fast_load_res = [] {
         return !bb_env_off("BB_FAST_LOAD");
     }();
@@ -854,14 +875,10 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
     bool boost = false;
     if (std::strcmp(name, "main") == 0) {
         mask = topo.game_main;
-        boost = true;
+        boost = allow_boost;
     } else if (starts_with(name, "GXWorker")) {
         mask = topo.gx_workers ? topo.gx_workers : topo.game_workers;
-        // Match main/HavokWorker/GXRenderThread priority on >= 8 logical threads so AdhocDraw &
-        // ScaleformStep sync barriers never stall on hybrid 6P+4E CPUs. On <= 6 logical threads
-        // (e.g. 6c/6t i5-8400), keep GXWorker at normal priority so 5 GX workers never preempt
-        // critical render threads (`bb:GpuComm`, `bb:DrawRec`, `main`).
-        boost = (topo.logical_cpus == 0u || topo.logical_cpus > 6u);
+        boost = allow_boost;
     } else if (starts_with(name, "HavokWorker") ||
                starts_with(name, "CSChrThread") ||
                starts_with(name, "CSClothThread") ||
@@ -876,7 +893,12 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
                starts_with(name, "CSMenu") ||
                (fast_load_res && starts_with(name, "Core.Res."))) {
         mask = topo.game_workers;
-        if (starts_with(name, "HavokWorker") || starts_with(name, "GXRenderThread")) {
+        // Every synchronous worker pool that `main` joins must match `main`'s priority when
+        // boosting is active so a spinning waiter never starves its own workers.
+        if (allow_boost &&
+            (starts_with(name, "HavokWorker") || starts_with(name, "GXRenderThread") ||
+             starts_with(name, "CSChrThread") || starts_with(name, "CSClothThread") ||
+             starts_with(name, "SpClothVertex") || starts_with(name, "FD4JobWorker"))) {
             boost = true;
         }
     } else if (std::strcmp(name, "bb:GpuComm") == 0) {
@@ -886,7 +908,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         mask = (g_gpu_comm_thread_id.load(std::memory_order_relaxed) == self_tid && topo.gpu_comm != 0)
                    ? topo.gpu_comm
                    : topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (std::strcmp(name, "bb:DrawRec") == 0) {
         DWORD expected = 0;
         const DWORD self_tid = GetCurrentThreadId();
@@ -894,7 +916,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         mask = (g_draw_rec_thread_id.load(std::memory_order_relaxed) == self_tid && topo.draw_rec != 0)
                    ? topo.draw_rec
                    : topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (std::strcmp(name, "bb:VkRecorder") == 0) {
         DWORD expected = 0;
         const DWORD self_tid = GetCurrentThreadId();
@@ -902,7 +924,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         mask = (g_vk_recorder_thread_id.load(std::memory_order_relaxed) == self_tid && topo.vk_recorder != 0)
                    ? topo.vk_recorder
                    : topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (std::strcmp(name, "bb:Present") == 0) {
         DWORD expected = 0;
         const DWORD self_tid = GetCurrentThreadId();
@@ -910,12 +932,12 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         mask = (g_present_thread_id.load(std::memory_order_relaxed) == self_tid && topo.present != 0)
                    ? topo.present
                    : topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (starts_with(name, "bb:Resolve") ||
                std::strcmp(name, "bb:TexBind") == 0 ||
                starts_with(name, "bb:VkRecorder")) {
         mask = topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (starts_with(name, "bb:") ||
                starts_with(name, "bb-probe:") ||
                std::strcmp(name, "MOMainThread") == 0 ||
@@ -1100,10 +1122,11 @@ void bb_win32_background_thread(void) {
 }
 
 void bb_win32_critical_thread(int level) {
-    // Never THREAD_PRIORITY_TIME_CRITICAL: bb:Present waits (atomic wait = yield/Sleep(0) polling
-    // under MinGW libc++) on Stage B, which waits on bb:Resolve0 (ABOVE_NORMAL). A TIME_CRITICAL
-    // waiter on the shared 0xfc0 RHI pool starved Resolve0 until the Windows balance-set manager
-    // boosted it (~4 s): periodic 2.5-5.8 s freezes on 6-core / 2-CCX CPUs with an FPS cap (v1.2.7).
+    // Never THREAD_PRIORITY_TIME_CRITICAL: bb:Present waits on Stage B, which waits on workers.
+    // On <= 8 logical / unpinned CPUs, avoid boosting individual threads above workers at all.
+    if (!Win32ThreadBoostAllowed(GetWin32Topology())) {
+        return;
+    }
     SetThreadPriority(GetCurrentThread(),
                       level >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL);
 }
@@ -1182,6 +1205,22 @@ void bb_win32_apply_thread_topology(void) {
     }
 }
 
+uint64_t bb_win32_mono_ns(void) {
+    static const uint64_t freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) : 10000000ULL;
+    }();
+    LARGE_INTEGER cnt{};
+    QueryPerformanceCounter(&cnt);
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(cnt.QuadPart) * 1000000000ULL) /
+                                 freq);
+}
+
+uint32_t bb_win32_tid(void) {
+    return static_cast<uint32_t>(GetCurrentThreadId());
+}
+
 void bb_win32_wait_u32(const void* addr, uint32_t expected) {
     if (!addr) {
         return;
@@ -1196,6 +1235,70 @@ void bb_win32_wait_u32(const void* addr, uint32_t expected) {
     }
     reinterpret_cast<const std::atomic<uint32_t>*>(addr)->wait(expected,
                                                                std::memory_order_acquire);
+}
+
+int bb_win32_wait_u32_until_ns(const void* addr, uint32_t expected, uint64_t deadline_mono_ns) {
+    if (!addr) {
+        return 1;
+    }
+    auto* p = static_cast<const uint32_t*>(addr);
+    if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+        return 1;
+    }
+    if (deadline_mono_ns == 0) {
+        if (g_wait_addr_api.ready) {
+            uint32_t cmp = expected;
+            g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t), INFINITE);
+        } else {
+            reinterpret_cast<const std::atomic<uint32_t>*>(addr)->wait(
+                expected, std::memory_order_acquire);
+        }
+        return 1;
+    }
+    constexpr uint64_t kCoarseNs = 2'500'000ULL;
+    constexpr uint64_t kSliceNs = 200'000ULL;
+    constexpr uint64_t kSpinNs = 40'000ULL;
+    for (;;) {
+        const uint64_t now = bb_win32_mono_ns();
+        if (now >= deadline_mono_ns) {
+            return 0;
+        }
+        const uint64_t left = deadline_mono_ns - now;
+        if (left > kCoarseNs && g_wait_addr_api.ready) {
+            const uint64_t ms64 = (left / 1'000'000ULL) - 1ULL;
+            const DWORD ms = static_cast<DWORD>(ms64 > 0x7fffffffULL ? 0x7fffffffULL : ms64);
+            uint32_t cmp = expected;
+            if (g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t), ms)) {
+                return 1;
+            }
+            if (GetLastError() != ERROR_TIMEOUT) {
+                return 1;
+            }
+            if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+                return 1;
+            }
+            continue;
+        }
+        if (left > kSpinNs) {
+            const uint64_t slice = (left - kSpinNs < kSliceNs) ? (left - kSpinNs) : kSliceNs;
+            struct timespec req {
+                .tv_sec = static_cast<time_t>(slice / 1'000'000'000ULL),
+                .tv_nsec = static_cast<long>(slice % 1'000'000'000ULL),
+            };
+            bb_clock_nanosleep(CLOCK_MONOTONIC, 0, &req, nullptr);
+            if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+                return 1;
+            }
+            continue;
+        }
+        while (bb_win32_mono_ns() < deadline_mono_ns) {
+            if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+                return 1;
+            }
+            __builtin_ia32_pause();
+        }
+        return __atomic_load_n(p, __ATOMIC_ACQUIRE) != expected ? 1 : 0;
+    }
 }
 
 void bb_win32_wake_one_u32(void* addr) {

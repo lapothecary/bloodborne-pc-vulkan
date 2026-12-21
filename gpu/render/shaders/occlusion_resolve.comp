@@ -21,7 +21,12 @@ struct Event {
     uint upto;     // segments (from the first of this resolve) before the event
 };
 
-layout(std430, binding = 0) readonly buffer Results { uvec2 results[]; };
+struct QueryResult {
+    uvec2 value;
+    uvec2 avail;
+};
+
+layout(std430, binding = 0) readonly buffer Results { QueryResult results[]; };
 layout(std430, binding = 1) buffer Total { uvec2 total; };
 layout(std430, binding = 2) readonly buffer Events { Event events[]; };
 // Per segment, its render pass's factor (8.8 fixed point): samples counted at another size than
@@ -45,13 +50,20 @@ uvec2 Add(uvec2 a, uvec2 b) {
     return uvec2(low, a.y + b.y + carry);
 }
 
+uvec2 QuerySamples(uint seg) {
+    QueryResult q = results[seg];
+    // Non-blocking eWithAvailability: if the GPU has not retired this query yet, return a
+    // conservative visible count so the game never culls visible objects or lights.
+    return (q.avail.x != 0u || q.avail.y != 0u) ? q.value : uvec2(64u, 0u);
+}
+
 void main() {
     uvec2 sum = total;
     uint segment = 0;
     for (uint e = 0; e < push.events; ++e) {
         const Event event = events[e];
         for (; segment < event.upto && segment < push.count; ++segment) {
-            sum = Add(sum, Scaled(results[segment], scales[segment]));
+            sum = Add(sum, Scaled(QuerySamples(segment), scales[segment]));
         }
         Counters guest = Counters(event.address);
         const uint valid = 0x80000000u;
@@ -61,7 +73,7 @@ void main() {
         }
     }
     for (; segment < push.count; ++segment) {
-        sum = Add(sum, Scaled(results[segment], scales[segment]));
+        sum = Add(sum, Scaled(QuerySamples(segment), scales[segment]));
     }
     total = sum;
 }
