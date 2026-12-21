@@ -1083,8 +1083,8 @@ void Runtime::FlushPendingClear(VideoCore::Image* dst) {
 void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
                          const vk::ClearValue& value) {
     scheduler.EndRendering();
-    if (LazyClearEnabled() && dst && dst->backing && range.extent.levels == 1u &&
-        range.extent.layers == 1u && !dst->info.props.is_block &&
+    if (LazyClearEnabled() && dst && dst->backing && !dst->scene_proxy &&
+        range.extent.levels == 1u && range.extent.layers == 1u && !dst->info.props.is_block &&
         dst->info.type != Gcn::ImageType::Color3D &&
         (!scene_targets || !scene_targets->Reduced())) {
         using PC = VideoCore::Image::BackingImage::PendingClear;
@@ -1256,8 +1256,9 @@ void Runtime::ClearDepthStencilImage(VideoCore::Image* dst,
         return;
     }
     scheduler.EndRendering();
-    if (LazyClearEnabled() && dst && dst->backing && range.extent.levels == 1u &&
-        range.extent.layers == 1u && (!scene_targets || !scene_targets->Reduced())) {
+    if (LazyClearEnabled() && dst && dst->backing && !dst->scene_proxy &&
+        range.extent.levels == 1u && range.extent.layers == 1u &&
+        (!scene_targets || !scene_targets->Reduced())) {
         using PC = VideoCore::Image::BackingImage::PendingClear;
         auto& pc = dst->backing->pending_clear;
         const bool same_slot =
