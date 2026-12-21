@@ -30,6 +30,7 @@
 #include "game_engine/game_engine_menu.h"
 #include "game_engine/game_engine_movemap.h"
 #include "game_engine/game_engine_runtime.h"
+#include "game_engine/game_engine_stability.h"
 
 #if defined(_WIN32)
 extern "C" int bb_guest_tls_slot(void) noexcept;
@@ -220,6 +221,15 @@ const GameEngineEntry kEntriesStorage[] = {
     {0x022d11d0ULL, 1072u, reinterpret_cast<void*>(&GameEngine_RenderQueue_Partition),               "RenderQueue_Partition",                "01_AdhocAndGxPool", true},
     {0x02277780ULL, 1744u, reinterpret_cast<void*>(&GameEngine_Water_Update),                        "Water_Update",                         "01_AdhocAndGxPool", true},
     {0x02277e50ULL, 2207u, reinterpret_cast<void*>(&GameEngine_Water_Task),                          "Water_Task",                           "01_AdhocAndGxPool", true},
+    // Batch C stability & crash-guard hooks (C1 FMOD ring UAF, C2 GX dynamic VB pool, C3 Scaleform lock/text/fontset)
+    {0x00dab3a0ULL, 1136u, reinterpret_cast<void*>(&GameEngine_FmodMemPool_Free),                    "FmodMemPool_Free",                     "03_MenuAndMisc", true},
+    {0x01067f60ULL,  340u, reinterpret_cast<void*>(&GameEngine_GxFramePool_Borrow),                  "GxFramePool_Borrow",                   "01_AdhocAndGxPool", true},
+    {0x01f58e50ULL,  762u, reinterpret_cast<void*>(&GameEngine_Scaleform_AdvanceJob),                "Scaleform_AdvanceJob",                 "03_MenuAndMisc", true},
+    {0x01bf7c20ULL, 3120u, reinterpret_cast<void*>(&GameEngine_Scaleform_HudUpdate),                 "Scaleform_HudUpdate",                  "03_MenuAndMisc", true},
+    {0x0012d5e0ULL, 1440u, reinterpret_cast<void*>(&GameEngine_Scaleform_TextUpdateTransform),       "Scaleform_TextUpdateTransform",        "03_MenuAndMisc", true},
+    {0x0012df80ULL,  256u, reinterpret_cast<void*>(&GameEngine_Scaleform_TextHandleChanges),         "Scaleform_TextHandleChanges",          "03_MenuAndMisc", true},
+    {0x00084c20ULL, 1024u, reinterpret_cast<void*>(&GameEngine_Scaleform_ContextCapture),            "Scaleform_ContextCapture",             "03_MenuAndMisc", true},
+    {0x023d6a80ULL,  544u, reinterpret_cast<void*>(&GameEngine_Scaleform_FontSetRemoveAlt),          "Scaleform_FontSetRemoveAlt",           "03_MenuAndMisc", true},
 };
 constexpr std::size_t kEntryCount = sizeof(kEntriesStorage) / sizeof(kEntriesStorage[0]);
 static_assert(kEntryCount <= kMaxEntries, "Live flag page holds up to 1,024 1-byte atomic flags");

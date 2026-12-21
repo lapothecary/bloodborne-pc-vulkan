@@ -6,6 +6,7 @@
 // (dantelion_gx / libbb_gx_engine_native.a) into bb_vulkan.
 // ============================================================================
 #include "bb_golden_engine.h"
+#include "bblayer_write_traps.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_guest_hooks.h"
@@ -14,6 +15,7 @@
 #include "bbport_toggles.h"
 #include "render/direct_shaders.h"
 #include "render/runtime.h"
+#include "render/scheduler.h"
 #include "render/vk_obj_vel_cull.h"
 
 #define GX_HOST_PROVIDES_CYG_PROFILE 1
@@ -546,6 +548,23 @@ void GX_SYSV_ABI bb_direct_vk_note_release_check(std::uint32_t hr) noexcept {
     }
 }
 
+void GX_SYSV_ABI bb_direct_vk_clear_occlusion_cpu(void* gpu_buf, std::uint32_t bytes) noexcept {
+    static const bool kCpuZeroOn = [] {
+        const char* env = std::getenv("BB_OCCLUSION_CPU_ZERO");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    if (!kCpuZeroOn || !gpu_buf || bytes == 0u) {
+        return;
+    }
+    const auto addr = reinterpret_cast<VAddr>(gpu_buf);
+    BbLayer::WriteTraps::Set(addr, bytes, BbLayer::WriteTraps::Mirror, false);
+    std::memset(gpu_buf, 0, bytes);
+}
+
+int GX_SYSV_ABI bb_direct_vk_wait_one_gpu_step() noexcept {
+    return Vulkan::Scheduler::WaitOneActiveGpuStep() ? 1 : 0;
+}
+
 // ============================================================================
 // Thread-Safe + Quarantine-Protected C++20 FixedBlockPool (0x0263b8b0..0x0263bc40)
 // Eliminates the >480 FPS (880-1000+ FPS) loading-screen race & late EoP fence
@@ -1069,12 +1088,18 @@ bool ShouldInstallEntry(const GXDecompiledFunctionEntry& e, u64 size,
     if (IsUnsafeStubOrCaller(e.vma)) {
         return false;
     }
-    // Skip HLE/allocator/ribbon VMAs (0x26aa860 runs natively in V5.1 unless BB_FREE_CHECK=1 hooks 0x26aa986)
+    // Skip HLE/allocator VMAs (0x26aa860 runs natively in V5.1 unless BB_FREE_CHECK=1 hooks 0x26aa986).
+    // C4 (Batch C): 0x28ce7b0 & 0x28ceec0 are now verified bit-exact -mno-red-zone C++20 implementations
+    // in GXFfxRibbonAndParticleVertexEmitter.cpp (eliminates Windows write-watch red-zone crash 0x28ce9b5).
     static const bool kFreeCheckOn = [] {
         const char* env = std::getenv("BB_FREE_CHECK");
         return env && env[0] == '1';
     }();
-    if (e.vma == 0x28ce7b0ULL || e.vma == 0x28ceec0ULL) {
+    static const bool kNativeRibbons = [] {
+        const char* env = std::getenv("BB_NATIVE_RIBBONS");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    if (!kNativeRibbons && (e.vma == 0x28ce7b0ULL || e.vma == 0x28ceec0ULL)) {
         return false;
     }
     if (e.vma == 0xbb5f10ULL &&

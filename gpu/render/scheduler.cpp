@@ -92,6 +92,9 @@ void Scheduler::ProducerScope::Leave() noexcept {
 
 namespace {
 
+std::mutex g_primary_gfx_sched_mu;
+Scheduler* g_primary_gfx_sched = nullptr;
+
 /// Vulkan recording threads: BB_VK_RECORD_THREADS, default 1. A single unified recording
 /// stream preserves `GfxPushStateTracker` push-descriptor delta deduplication across the whole
 /// frame (`DscSav: 54-62%` vs `28%` when fragmented across 48 KiB multi-thread segments).
@@ -163,9 +166,19 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording, bool use
     }
     AllocateWorkerCommandBuffers();
     priority_ops_thread = std::jthread(std::bind_front(&Scheduler::PriorityOpsThread, this));
+    if (threaded_recording) {
+        std::scoped_lock lk{g_primary_gfx_sched_mu};
+        g_primary_gfx_sched = this;
+    }
 }
 
 Scheduler::~Scheduler() {
+    {
+        std::scoped_lock lk{g_primary_gfx_sched_mu};
+        if (g_primary_gfx_sched == this) {
+            g_primary_gfx_sched = nullptr;
+        }
+    }
     present_order_gate.Disable();
     if (!workers.empty()) {
         SyncRecording();
@@ -182,6 +195,31 @@ Scheduler::~Scheduler() {
         pending_submits_cv.notify_all();
         pending_submits_thread.join();
     }
+}
+
+bool Scheduler::WaitOneActiveGpuStep() noexcept {
+    static const bool kEnabled = [] {
+        const char* env = std::getenv("BB_GPU_HEAP_STEP_WAIT");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    if (!kEnabled) {
+        return false;
+    }
+    std::unique_lock lk{g_primary_gfx_sched_mu};
+    Scheduler* sched = g_primary_gfx_sched;
+    if (!sched) {
+        return false;
+    }
+    const u64 cur = sched->work_semaphore.CurrentTick();
+    sched->work_semaphore.Refresh();
+    const u64 done = sched->work_semaphore.KnownGpuTick();
+    if (done + 1u < cur) {
+        return sched->work_semaphore.WaitTimeout(done + 1u, 25'000'000ULL);
+    }
+    // No GPU submission currently in flight (deferred frees may still be queued in DrawPipe).
+    lk.unlock();
+    std::this_thread::sleep_for(std::chrono::microseconds(250));
+    return true;
 }
 
 void Scheduler::BeginRendering(const RenderState& state, u8 color_dont_care_mask) {

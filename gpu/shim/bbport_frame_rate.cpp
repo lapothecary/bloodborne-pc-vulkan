@@ -60,6 +60,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <new>
 #include <unordered_map>
@@ -75,6 +76,40 @@ using u8 = std::uint8_t;
 
 std::atomic<bool> unlocked{false};
 u64 image_base = 0;
+
+// C5b (M6-6): MagicOrchestra sound thread wake-per-frame (0x280137d).
+// Stock sound thread sleeps 33,333 us (30 Hz) between updates, batching 2-8 frames
+// of sound requests into one pass at 60-240 FPS. Waking it once per game frame
+// (bounded by its asked sleep timeout) delivers crisp 1:1 audio with zero spin.
+std::atomic<bool> g_sound_wake_active{false};
+std::mutex g_sound_wake_mu;
+std::condition_variable g_sound_wake_cv;
+std::uint64_t g_sound_wake_frames = 0;
+std::uint64_t g_sound_wake_seen = 0;
+
+void SoundWakeNotifyFrame() noexcept {
+    if (!g_sound_wake_active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_sound_wake_mu);
+        ++g_sound_wake_frames;
+    }
+    g_sound_wake_cv.notify_one();
+}
+
+void PS4_SYSV_ABI SoundWakeSleep(std::int32_t asked_us) noexcept {
+    if (asked_us <= 0) {
+        return;
+    }
+    const std::int32_t wait_us = std::clamp<std::int32_t>(asked_us, 1, 33333);
+    std::unique_lock<std::mutex> lk(g_sound_wake_mu);
+    if (g_sound_wake_frames == g_sound_wake_seen) {
+        g_sound_wake_cv.wait_for(lk, std::chrono::microseconds(wait_us),
+                                 [] { return g_sound_wake_frames != g_sound_wake_seen; });
+    }
+    g_sound_wake_seen = g_sound_wake_frames;
+}
 
 constexpr float Frame30 = 1.0f / 30.0f;
 /// With FixedBlockPool (0x0263b8b0 / 0x0263b9b0) now thread-safe and quarantine-protected in C++20,
@@ -1005,6 +1040,7 @@ void MaybePatchBloodletterSelfHit() noexcept {
 
 /// The pacer at the main loop's step (rdi: it): this frame's values.
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
+    SoundWakeNotifyFrame();
 #ifdef __linux__
     if (CleanPacerEnabled()) {
         static bool timerslack_set = false;
@@ -2037,6 +2073,28 @@ bool HookStep() {
     e.StoreToFrame(&live->dt, -0x38);
     e.JmpAbs(image_base + 0x2018e36 + sizeof(code));
     return Detour(0x2018e36, code, sizeof(code), e);
+}
+
+/// C5b (M6-6): Replace MagicOrchestra's 33.3 ms usleep call (0x280137d -> 0x208bac0)
+/// with a per-frame condvar wait bounded by the game's requested sleep duration.
+bool HookSoundWake() {
+    if (const char* env = std::getenv("BB_SOUND_WAKE"); env && env[0] == '0' && env[1] == '\0') {
+        return false;
+    }
+    constexpr u8 prefix[] = {0x8b, 0xbb, 0xd4, 0x08, 0x00, 0x00, 0x29, 0xc7, 0x76, 0x05};
+    constexpr u8 call_bytes[] = {0xe8, 0x3e, 0xa7, 0x88, 0xff};
+    if (std::memcmp(reinterpret_cast<const void*>(image_base + 0x2801373), prefix, sizeof(prefix)) !=
+        0) {
+        return false;
+    }
+    Emitter e;
+    e.CallAbs(reinterpret_cast<const void*>(&SoundWakeSleep));
+    e.JmpAbs(image_base + 0x280137d + sizeof(call_bytes));
+    if (!Detour(0x280137d, call_bytes, sizeof(call_bytes), e)) {
+        return false;
+    }
+    g_sound_wake_active.store(true, std::memory_order_release);
+    return true;
 }
 
 /// Passive main-loop hook at 0x2018e36 (`mov dword ptr [rbp - 0x38], imm32`) for BB_FPS=30 /
@@ -4253,6 +4311,7 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
                 (HookSprjHkAiStep() ? 1 : 0);
     const bool ragdoll_path_a = HookRagdollPathA();
     chrmake_turn_hooked = HookChrMakeTurnTable();
+    const bool sound_wake_hooked = HookSoundWake();
     const bool foliage = HookFoliageSway();
     const int sfx_emit = HookSfxNodeEmitters();
     const int run = HookRunSpeed();
@@ -4299,13 +4358,13 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
         return (env && *env) ? std::atoi(env) : 3;
     }();
     std::printf("Frame rate: free (hooks, no patches): the game steps by each frame's time "
-                "(pacer=%s%s, sim=1/%d..1/30 s); %d fixed steps (ragdollA=%d, chrmake=%d), %d of %zu per-frame values follow the frame's "
+                "(pacer=%s%s, sim=1/%d..1/30 s); %d fixed steps (ragdollA=%d, chrmake=%d, sound_wake=%d), %d of %zu per-frame values follow the frame's "
                 "time, foliage sway=%s, sfx_emit=%d/2, pacer usleep spin=%d/3, the run's wall check %s, "
                 "cloth=%s (stiffness %s, exp=%.3f, type5=%d [r8=%d/2], friction=%d/17, world_dt_sync=%s, "
                 "dir_wind=%s, wind_eval=%d/3, pbd_damp=%.2f, post_col=%d)\n",
                 live->shortest > 0.0f ? "capped" : "truly uncapped (0.0 ms)",
                 pacer_wait_hooked ? " + monotonic-abstime" : "", MaxRate,
-                steps, ragdoll_path_a ? 1 : 0, chrmake_turn_hooked ? 1 : 0,
+                steps, ragdoll_path_a ? 1 : 0, chrmake_turn_hooked ? 1 : 0, sound_wake_hooked ? 1 : 0,
                 redirected, std::size(Redirects),
                 foliage ? "fixed-amplitude + dt-phase" : "unchanged", sfx_emit, spin_redirected,
                 run == 1 ? "by speed" : run == 2 ? "by speed (a Sprint Fix patch did it already)"

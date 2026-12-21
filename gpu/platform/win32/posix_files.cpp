@@ -298,17 +298,44 @@ int bb_ftruncate(int fd, int64_t size) {
     return error ? (errno = error, -1) : 0;
 }
 
+static bool IsTransientWin32FsError(DWORD err) {
+    return err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION ||
+           err == ERROR_LOCK_VIOLATION;
+}
+
+static void ClearReadOnlyAttrW(const std::wstring& path) {
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) {
+        SetFileAttributesW(path.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
+    }
+}
+
 int bb_rename(const char* from, const char* to) {
     static const bool fast_load = [] {
         return !bb_env_off("BB_FAST_LOAD");
     }();
     const DWORD flags = fast_load ? MOVEFILE_REPLACE_EXISTING
                                   : (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    if (!MoveFileExW(Wide(from).c_str(), Wide(to).c_str(), flags)) {
-        SetErrnoFromWin32();
-        return -1;
+    const std::wstring wfrom = Wide(from);
+    const std::wstring wto = Wide(to);
+    // C6 (M3-3): Retry transient Windows Defender / OneDrive / AV scanner locks and strip
+    // FILE_ATTRIBUTE_READONLY on destination so atomic save renames do not fail and drop saves.
+    constexpr DWORD kBackoffMs[] = {5, 10, 15, 20, 20, 25, 25, 30};
+    for (size_t attempt = 0;; ++attempt) {
+        if (MoveFileExW(wfrom.c_str(), wto.c_str(), flags)) {
+            return 0;
+        }
+        const DWORD err = GetLastError();
+        if (!IsTransientWin32FsError(err) || attempt >= std::size(kBackoffMs)) {
+            SetLastError(err);
+            SetErrnoFromWin32();
+            return -1;
+        }
+        if (err == ERROR_ACCESS_DENIED) {
+            ClearReadOnlyAttrW(wto);
+        }
+        Sleep(kBackoffMs[attempt]);
     }
-    return 0;
 }
 
 int bb_mkdir(const char* path, int) {
@@ -325,11 +352,23 @@ int bb_mkdirat(int dir, const char* path, int mode) {
 
 int bb_unlinkat(int dir, const char* path, int flags) {
     const std::wstring wide = Wide(At(dir, path));
-    if (!((flags & AtRemoveDir) ? RemoveDirectoryW(wide.c_str()) : DeleteFileW(wide.c_str()))) {
-        SetErrnoFromWin32();
-        return -1;
+    const bool is_dir = (flags & AtRemoveDir) != 0;
+    constexpr DWORD kBackoffMs[] = {5, 10, 15, 20, 20, 25, 25, 30};
+    for (size_t attempt = 0;; ++attempt) {
+        if (is_dir ? RemoveDirectoryW(wide.c_str()) : DeleteFileW(wide.c_str())) {
+            return 0;
+        }
+        const DWORD err = GetLastError();
+        if (!IsTransientWin32FsError(err) || attempt >= std::size(kBackoffMs)) {
+            SetLastError(err);
+            SetErrnoFromWin32();
+            return -1;
+        }
+        if (err == ERROR_ACCESS_DENIED && !is_dir) {
+            ClearReadOnlyAttrW(wide);
+        }
+        Sleep(kBackoffMs[attempt]);
     }
-    return 0;
 }
 
 int bb_renameat(int from_dir, const char* from, int to_dir, const char* to) {

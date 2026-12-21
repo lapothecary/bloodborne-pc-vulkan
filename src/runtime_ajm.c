@@ -290,7 +290,16 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     uint32_t flags_result=0;
     const unsigned char *control=job->input_control.size ? job->input_control.address : NULL;
     const unsigned char *control_end=control ? control+job->input_control.size : NULL;
-    if (CONTROL_RESET(f)) { in->total_samples=0; gapless_reset(in); if (in->initialized) at9_reset(in); }
+    /* C5a (M3-2): FMOD pools ATRAC9 instances and reuses them with CONTROL_RESET | CONTROL_INITIALIZE
+     * without sending SIDEBAND_GAPLESS for normal SFX. Clear any prior sound's gapless window on
+     * reset/initialize before parsing SIDEBAND_GAPLESS so normal SFX are never cut off early.
+     * Looping BGM still preserves gapless_init via gapless_reset(in) inside the decode loop below. */
+    if (CONTROL_RESET(f) || CONTROL_INITIALIZE(f)) {
+        in->total_samples=0;
+        memset(&in->gapless_init,0,sizeof(in->gapless_init));
+        memset(&in->gapless,0,sizeof(in->gapless));
+        if (CONTROL_RESET(f) && in->initialized) at9_reset(in);
+    }
     if (control && SIDEBAND_FORMAT(f) && control+24<=control_end) control+=24; /* output format fixed per instance */
     if (control && SIDEBAND_GAPLESS(f) && control+8<=control_end) {
         SidebandGapless g; memcpy(&g,control,8); control+=8;

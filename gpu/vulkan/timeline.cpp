@@ -66,4 +66,27 @@ void Semaphore::Wait(u64 tick) {
     Refresh();
 }
 
+bool Semaphore::WaitTimeout(u64 tick, u64 timeout_ns) {
+    if (IsFree(tick)) {
+        return true;
+    }
+    Refresh();
+    if (IsFree(tick)) {
+        return true;
+    }
+    const vk::Semaphore handle = *semaphore;
+    const vk::SemaphoreWaitInfo wait{
+        .semaphoreCount = 1,
+        .pSemaphores = &handle,
+        .pValues = &tick,
+    };
+    const vk::Result result = instance.GetDevice().waitSemaphores(&wait, timeout_ns);
+    if (result == vk::Result::eErrorDeviceLost) {
+        Breadcrumbs::ReportDeviceLost("waiting for a submission step");
+        ASSERT_MSG(false, "Device lost while waiting for a submission step");
+    }
+    Refresh();
+    return result == vk::Result::eSuccess || IsFree(tick);
+}
+
 } // namespace Vulkan

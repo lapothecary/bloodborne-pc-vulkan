@@ -356,25 +356,60 @@ static void copy_dir_incremental(const char *src_dir, const char *dst_dir, int f
     closedir(d);
 }
 
-static void *safepoint_worker(void *arg) {
-    SafepointJob *job=(SafepointJob *)arg;
-    char root_dir[800], bdir[860], bmeta[880], meta_json[860];
-    snprintf(root_dir,sizeof(root_dir),"%s/savedata_backups/auto_safepoint",runtime_file_user_dir());
-    snprintf(bdir,sizeof(bdir),"%s/%s",root_dir,job->dir_name);
-    snprintf(bmeta,sizeof(bmeta),"%s/%s.sce_sys",root_dir,job->dir_name);
-    snprintf(meta_json,sizeof(meta_json),"%s/meta.json",root_dir);
-    copy_dir_incremental(job->host,bdir,job->force_all);
-    copy_dir_incremental(job->meta,bmeta,job->force_all);
-    struct tm tm_buf;
-    localtime_r(&job->stamp,&tm_buf);
-    char ts[64]="unknown";
-    strftime(ts,sizeof(ts),"%Y-%m-%d %H:%M:%S",&tm_buf);
+static void remove_tree_bounded(const char *path, int depth) {
+    if (!path || !*path || depth > 4) return;
+    DIR *d=opendir(path);
+    if (!d) { unlink(path); return; }
+    struct dirent *e;
+    while ((e=readdir(d))!=NULL) {
+        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+        char child[1024];
+        snprintf(child,sizeof(child),"%s/%s",path,e->d_name);
+        struct stat st;
+        if (stat(child,&st)==0 && S_ISDIR(st.st_mode)) remove_tree_bounded(child,depth+1);
+        else unlink(child);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+static int cmp_str_asc(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void prune_rotating_history(const char *hist_root, int keep) {
+    if (keep < 1) keep = 1;
+    DIR *d=opendir(hist_root);
+    if (!d) return;
+    char *names[128];
+    int count=0;
+    struct dirent *e;
+    while ((e=readdir(d))!=NULL && count<128) {
+        if (e->d_name[0]=='.') continue;
+        /* Match YYYYMMDD-HHMMSS snapshots only so unrelated user files are untouched. */
+        if (strlen(e->d_name)!=15 || e->d_name[8]!='-') continue;
+        names[count++]=strdup(e->d_name);
+    }
+    closedir(d);
+    if (count > keep) {
+        qsort(names,(size_t)count,sizeof(names[0]),cmp_str_asc);
+        for (int i=0;i<count-keep;++i) {
+            char victim[1024];
+            snprintf(victim,sizeof(victim),"%s/%s",hist_root,names[i]);
+            remove_tree_bounded(victim,0);
+        }
+    }
+    for (int i=0;i<count;++i) free(names[i]);
+}
+
+static void write_safepoint_meta(const char *meta_json, const char *name, const char *type,
+                                 const char *ts) {
     char json[256];
     int jlen=snprintf(json,sizeof(json),
-                      "{\n  \"name\": \"Engine Auto-Safepoint\",\n  \"backup_type\": \"safepoint\",\n  \"timestamp\": \"%s\"\n}\n",
-                      ts);
+                      "{\n  \"name\": \"%s\",\n  \"backup_type\": \"%s\",\n  \"timestamp\": \"%s\"\n}\n",
+                      name,type,ts);
     if (jlen>0 && (size_t)jlen<sizeof(json)) {
-        char jtmp[880];
+        char jtmp[920];
         snprintf(jtmp,sizeof(jtmp),"%s.bbtmp",meta_json);
         FILE *fm=fopen(jtmp,"wb");
         if (fm) {
@@ -387,6 +422,47 @@ static void *safepoint_worker(void *arg) {
             }
         }
     }
+}
+
+static void *safepoint_worker(void *arg) {
+    SafepointJob *job=(SafepointJob *)arg;
+    char root_dir[800], bdir[860], bmeta[880], meta_json[860];
+    snprintf(root_dir,sizeof(root_dir),"%s/savedata_backups/auto_safepoint",runtime_file_user_dir());
+    snprintf(bdir,sizeof(bdir),"%s/%s",root_dir,job->dir_name);
+    snprintf(bmeta,sizeof(bmeta),"%s/%s.sce_sys",root_dir,job->dir_name);
+    snprintf(meta_json,sizeof(meta_json),"%s/meta.json",root_dir);
+    copy_dir_incremental(job->host,bdir,job->force_all);
+    copy_dir_incremental(job->meta,bmeta,job->force_all);
+    struct tm tm_buf;
+    localtime_r(&job->stamp,&tm_buf);
+    char ts[64]="unknown";
+    char stamp_dir[32]="00000000-000000";
+    strftime(ts,sizeof(ts),"%Y-%m-%d %H:%M:%S",&tm_buf);
+    strftime(stamp_dir,sizeof(stamp_dir),"%Y%m%d-%H%M%S",&tm_buf);
+    write_safepoint_meta(meta_json,"Engine Auto-Safepoint","safepoint",ts);
+
+    /* C6 (M3-3): Also maintain a rotating ring of timestamped snapshots under
+     * savedata_backups/auto_history/YYYYMMDD-HHMMSS/ (default 6 slots, BB_SAVE_BACKUP_KEEP)
+     * so corruption noticed after a subsequent autosave still has older clean snapshots. */
+    int keep=6;
+    const char *ek=getenv("BB_SAVE_BACKUP_KEEP");
+    if (ek && *ek) {
+        int v=atoi(ek);
+        if (v>=0 && v<=32) keep=v;
+    }
+    if (keep>0) {
+        char hist_root[800], hsnap[860], hdir[900], hmeta[920], hjson[900];
+        snprintf(hist_root,sizeof(hist_root),"%s/savedata_backups/auto_history",runtime_file_user_dir());
+        snprintf(hsnap,sizeof(hsnap),"%s/%s",hist_root,stamp_dir);
+        snprintf(hdir,sizeof(hdir),"%s/%s",hsnap,job->dir_name);
+        snprintf(hmeta,sizeof(hmeta),"%s/%s.sce_sys",hsnap,job->dir_name);
+        snprintf(hjson,sizeof(hjson),"%s/meta.json",hsnap);
+        copy_dir_incremental(job->host,hdir,1);
+        copy_dir_incremental(job->meta,hmeta,1);
+        write_safepoint_meta(hjson,"Engine Rotating Backup","auto_history",ts);
+        prune_rotating_history(hist_root,keep);
+    }
+
     if (job->force_all || bb_env_on("BB_VERBOSE_RUNTIME")) {
         printf("Runtime: auto safepoint backup updated in '%s'\n",bdir);
     }

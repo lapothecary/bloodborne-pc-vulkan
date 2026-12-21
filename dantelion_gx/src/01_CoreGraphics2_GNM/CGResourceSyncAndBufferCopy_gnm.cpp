@@ -305,6 +305,25 @@ static GpuRangeNode* RetryGpuHeapAllocWithBackoff(
         }
     }
 
+    // C7b (M4-4): Under 4K 99%-GPU-busy loads, ~50 us of yields is far shorter than one GPU
+    // submission (4-10 ms). Wait step-by-step for one GPU timeline submission at a time (up to 4
+    // steps) and reclaim after each step before giving up and entering the exhaustion cooldown.
+    constexpr uint32_t kMaxGpuCatchupSteps = 4u;
+    for (uint32_t step = 0; step < kMaxGpuCatchupSteps && GpuHeapHasPendingDeferredFrees(gpu_heap);
+         ++step) {
+        if (!gx_direct_vk::WaitOneGpuStep()) {
+            break;
+        }
+        reclaim(gpu_heap, fence_ctx);
+        node = try_alloc();
+        if (node) {
+            if (__atomic_load_n(&g_gpu_heap_exhaust_until_tsc, __ATOMIC_RELAXED) != 0ull) {
+                __atomic_store_n(&g_gpu_heap_exhaust_until_tsc, 0ull, __ATOMIC_RELAXED);
+            }
+            return node;
+        }
+    }
+
     __atomic_store_n(&g_gpu_heap_exhaust_until_tsc, __rdtsc() + kExhaustCooldownCycles, __ATOMIC_RELAXED);
     return nullptr;
 }

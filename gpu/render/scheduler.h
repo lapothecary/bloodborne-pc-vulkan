@@ -192,6 +192,11 @@ public:
     /// state (a break: its attachments stored and loaded again), every 5 s.
     static void TracePassBreak(void* caller);
 
+    /// C7b (M4-4): Waits for a single oldest in-flight GPU submission step (bounded 25 ms timeout)
+    /// on the primary graphics scheduler so GPU-bound heap reclaim can free blocks without
+    /// draining the entire GPU queue.
+    static bool WaitOneActiveGpuStep() noexcept;
+
     /// Called at every submission, before it is prepared (it may add waits and signals).
     void SetSubmitCallback(SubmitFunc&& callback) {
         on_submit = std::move(callback);

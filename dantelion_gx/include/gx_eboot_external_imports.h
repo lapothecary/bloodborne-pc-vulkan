@@ -24007,6 +24007,8 @@ __attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_host_cpu_threa
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_intel_tonemap_fix() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_light_grid_override(uint32_t*, uint32_t*) noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_note_gpu_allocator(const void*, uint64_t, uint64_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_clear_occlusion_cpu(void*, uint32_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) int bb_direct_vk_wait_one_gpu_step() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_note_release_check(uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_register_transient_cue_heap(const void*, uint64_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_register_transient_cpu_ring(const void*, uint64_t) noexcept {}

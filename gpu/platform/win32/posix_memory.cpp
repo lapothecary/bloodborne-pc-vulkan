@@ -207,14 +207,94 @@ int bb_section_create(unsigned long long size) {
     return fd;
 }
 
+static void LogArenaCollisions(unsigned long long begin, unsigned long long end) {
+    int logged = 0;
+    unsigned long long cur = begin;
+    while (cur < end && logged < 8) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        const unsigned long long region_base = reinterpret_cast<unsigned long long>(mbi.BaseAddress);
+        const unsigned long long region_end = region_base + mbi.RegionSize;
+        if (mbi.State != MEM_FREE) {
+            char mod_utf8[512] = "<anonymous>";
+            HMODULE mod = nullptr;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(mbi.BaseAddress), &mod) &&
+                mod) {
+                wchar_t wmod[MAX_PATH * 2]{};
+                const DWORD n = GetModuleFileNameW(mod, wmod, DWORD(std::size(wmod)));
+                if (n > 0) {
+                    WideCharToMultiByte(CP_UTF8, 0, wmod, int(n), mod_utf8, sizeof(mod_utf8) - 1,
+                                        nullptr, nullptr);
+                    mod_utf8[sizeof(mod_utf8) - 1] = '\0';
+                }
+            }
+            std::fprintf(stderr,
+                         "Runtime: VA collision at %#llx (+%#llx, state=%#lx, type=%#lx): %s\n",
+                         region_base, (unsigned long long)mbi.RegionSize, mbi.State, mbi.Type,
+                         mod_utf8);
+            ++logged;
+        }
+        if (region_end <= cur) break;
+        cur = region_end;
+    }
+}
+
+static void MaybeRelaunchForVaCollision() {
+    wchar_t off_buf[16]{};
+    if (GetEnvironmentVariableW(L"BB_VA_RELAUNCH", off_buf, DWORD(std::size(off_buf))) > 0 &&
+        off_buf[0] == L'0' && off_buf[1] == L'\0') {
+        return;
+    }
+    wchar_t cnt_buf[16]{};
+    int attempt = 0;
+    if (GetEnvironmentVariableW(L"BB_VA_RELAUNCH_COUNT", cnt_buf, DWORD(std::size(cnt_buf))) > 0) {
+        attempt = int(wcstol(cnt_buf, nullptr, 10));
+    }
+    if (attempt >= 2) {
+        return;
+    }
+    wchar_t exe[MAX_PATH * 2]{};
+    if (GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe))) == 0) {
+        return;
+    }
+    wchar_t next_cnt[16]{};
+    swprintf(next_cnt, std::size(next_cnt), L"%d", attempt + 1);
+    SetEnvironmentVariableW(L"BB_VA_RELAUNCH_COUNT", next_cnt);
+    const wchar_t* raw_cmd = GetCommandLineW();
+    std::wstring cmdline = raw_cmd ? raw_cmd : exe;
+    std::fprintf(stderr,
+                 "Runtime: guest VA collision (ASLR/overlay) - auto-relaunching attempt %d/2\n",
+                 attempt + 1);
+    std::fflush(stderr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si,
+                       &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        ExitProcess(code);
+    }
+}
+
 int bb_reserve_arena(unsigned long long begin, unsigned long long end) {
     std::scoped_lock lock{memory_mutex};
     if (arena_begin) return 0;
     if (!VirtualAlloc2(nullptr, reinterpret_cast<void*>(begin), end - begin,
                        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0)) {
+        const DWORD err = GetLastError();
         std::fprintf(stderr, "STOP: cannot reserve the guest address range %#llx-%#llx (Windows "
                              "error %lu)\n",
-                     (unsigned long long)begin, (unsigned long long)end, GetLastError());
+                     (unsigned long long)begin, (unsigned long long)end, err);
+        LogArenaCollisions(begin, end);
+        MaybeRelaunchForVaCollision();
         return -1;
     }
     arena_begin = begin;

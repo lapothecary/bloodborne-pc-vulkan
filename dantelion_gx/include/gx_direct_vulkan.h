@@ -97,6 +97,9 @@ GX_HOST_IMPORT int bb_direct_vk_light_grid_override(uint32_t* out_w, uint32_t* o
 GX_HOST_IMPORT void bb_direct_vk_note_gpu_allocator(const void* alloc,
                                                     uint64_t live_ranges,
                                                     uint64_t live_bytes) noexcept;
+// Batch C (C7a/C7b): Immediate CPU zero of 128B occlusion query block & 1-step GPU catch-up
+GX_HOST_IMPORT void bb_direct_vk_clear_occlusion_cpu(void* gpu_buf, uint32_t bytes) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_wait_one_gpu_step() noexcept;
 
 // V5.2a: Async Full-Frame Pipeline & Thread-Safe Yebis2 Deferred Texture/RT Unregister
 GX_HOST_IMPORT void bb_direct_vk_yebis_scene_enter() noexcept;
@@ -2884,6 +2887,24 @@ inline bool TryEmitSingleReleaseU32Label(void* dcb_raw, uint64_t gpu_addr, uint3
 //   [2] = Op::OcclusionQuery | (query_op << 16)   (0 = ClearAndBegin, 1 = End, 2 = ClearOnly)
 //   [3] = lo32(results_va)
 //   [4] = hi32(results_va)
+inline bool WaitOneGpuStep() noexcept {
+    if (bb_direct_vk_wait_one_gpu_step) {
+        return bb_direct_vk_wait_one_gpu_step() != 0;
+    }
+    return false;
+}
+
+inline void ClearOcclusionCpu(void* gpu_buf, uint32_t bytes) noexcept {
+    if (!gpu_buf || bytes == 0u) {
+        return;
+    }
+    if (bb_direct_vk_clear_occlusion_cpu) {
+        bb_direct_vk_clear_occlusion_cpu(gpu_buf, bytes);
+    } else {
+        std::memset(gpu_buf, 0, bytes);
+    }
+}
+
 inline bool TryDirectOcclusionQuery(void* dcb_raw,
                                     uint32_t query_op,
                                     const void* results_gpu_addr) noexcept {
@@ -2893,6 +2914,12 @@ inline bool TryDirectOcclusionQuery(void* dcb_raw,
     const uint64_t addr = reinterpret_cast<uint64_t>(results_gpu_addr);
     if (addr == 0ULL || (addr & 0xFULL) != 0ULL || query_op > 2u) {
         return true;
+    }
+    // C7a (M4-3): Zero the 128-byte occlusion result block immediately on CPU at BeginQuery
+    // so next-frame CPU GetData never reads a recycled slot's stale 0x80000000 valid bit
+    // while the GPU is >= 1 frame behind (eliminates 1-frame occlusion pop-in).
+    if (query_op == 0u || query_op == 2u) {
+        ClearOcclusionCpu(const_cast<void*>(results_gpu_addr), 128u);
     }
     uint32_t* pkt = ReserveDcbDwords(dcb_raw, 5u);
     if (!pkt) {

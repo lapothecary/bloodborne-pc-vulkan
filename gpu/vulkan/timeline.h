@@ -40,6 +40,8 @@ public:
     void Refresh();
     /// Returns once the GPU reached `tick` (a lost device stops the port with a report).
     void Wait(u64 tick);
+    /// Waits up to `timeout_ns` for `tick`; returns true if reached, false on timeout.
+    bool WaitTimeout(u64 tick, u64 timeout_ns);
 
 private:
     const Instance& instance;
