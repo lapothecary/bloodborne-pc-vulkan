@@ -489,18 +489,29 @@ static void video_skip(PadData *d, const bool *k) {
     was_down=down;
 }
 
+/* Role latched when IN_OPTIONS (Escape) is first pressed so holding it across a menu open/close
+ * transition never flips between BTN_OPTIONS and BTN_CIRCLE mid-press:
+ *   0 = released
+ *   1 = pressed outside a menu -> stays BTN_OPTIONS until release (never closes the menu it opened)
+ *   2 = pressed inside a menu  -> BTN_CIRCLE while a menu is open, suppressed once closed so snappy
+ *                                 1-frame menu close never flips Escape into BTN_OPTIONS (instant
+ *                                 reopen) or triggers a gameplay Circle dodge/sprint
+ *   3 = held while a host overlay captured input -> suppressed until release. */
+static int options_press_mode;
+
 static void apply_keyboard(PadData *d, const bool *k, SDL_Gamepad *g) {
     key_watch_start();
     const int menu=bbgpu_pointer_wanted()!=0;
-    /* The way back in a game menu is Escape; Options opens the menu at other times. A press that
-     * began outside a menu is Options for as long as it is held: the menu it opens must not take
-     * the same press for its way back (it opened and closed at once). */
-    static int options_latched;
-    if (!key_down(k,IN_OPTIONS)) options_latched=0;
-    else if (!menu) options_latched=1;
+    if (!key_down(k,IN_OPTIONS)) options_press_mode=0;
+    else if (options_press_mode==0) options_press_mode=menu ? 2 : 1;
     for (int i=IN_CROSS;i<=IN_RIGHT;++i) {
         if (i==IN_TOUCHPAD || i==IN_TOUCHPAD_RIGHT || !key_down(k,i)) continue;
-        d->buttons |= (i==IN_OPTIONS && menu && !options_latched) ? BTN_CIRCLE : input_buttons[i];
+        if (i==IN_OPTIONS) {
+            if (options_press_mode==1) d->buttons |= BTN_OPTIONS;
+            else if (options_press_mode==2 && menu) d->buttons |= BTN_CIRCLE;
+            continue;
+        }
+        d->buttons |= input_buttons[i];
     }
     if (menu) {
         if (code_down(k,SDL_SCANCODE_UP)) d->buttons|=BTN_UP;
