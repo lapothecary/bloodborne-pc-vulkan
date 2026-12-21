@@ -1954,6 +1954,7 @@ bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z)
 // Exact camera angle snap armed by offline Coordinate Teleport (`Insert -> Travel`).
 // Consumed inside `ChrExFollowCam::Update` at 0x143ce67 (zero overhead when `g_cam_snap_frames == 0`).
 std::atomic<int> g_cam_snap_frames{0};
+std::atomic<u64> g_cam_snap_deadline_ms{0};
 std::atomic<float> g_cam_snap_yaw_rad{0.0f};
 std::atomic<float> g_cam_snap_pitch_rad{0.0f};
 
@@ -2058,11 +2059,15 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
         }
         // Keep live camera yaw/pitch fresh every frame (2 L1-hot float reads) so Copy/Use in
         // `Insert -> Travel` always captures the exact frame angle with zero 16-frame staleness.
+        // Note: NEVER set `cam_layout->reset_cut_flag = 1` here — that forces Bloodborne's
+        // camera-cut reset branch at 0x143bcd0 which skips 0x143cde0 (mouse look) and 0x143ce67!
+        if (g_cam_snap_frames.load(std::memory_order_acquire) > 0 &&
+            SteadyNowMsLoc() > g_cam_snap_deadline_ms.load(std::memory_order_relaxed)) {
+            g_cam_snap_frames.store(0, std::memory_order_release);
+        }
         if (camera && IsReadableGuestRange(reinterpret_cast<u64>(camera), 0x148u)) {
-            auto* cam_layout = reinterpret_cast<BbCameraFollow::ChrExFollowCamLayout*>(camera);
-            if (g_cam_snap_frames.load(std::memory_order_acquire) > 0) {
-                cam_layout->reset_cut_flag = 1u;
-            }
+            const auto* cam_layout =
+                reinterpret_cast<const BbCameraFollow::ChrExFollowCamLayout*>(camera);
             const float pitch_rad = cam_layout->angle_pitch;
             const float yaw_rad = cam_layout->angle_yaw;
             if (std::isfinite(pitch_rad) && std::isfinite(yaw_rad)) {
@@ -5615,6 +5620,7 @@ void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept {
     g_cam_snap_yaw_rad.store(wrapped_yaw * BbCameraFollow::kDegToRad, std::memory_order_relaxed);
     g_cam_snap_pitch_rad.store(clamped_pitch * BbCameraFollow::kDegToRad,
                                std::memory_order_relaxed);
+    g_cam_snap_deadline_ms.store(SteadyNowMsLoc() + 500ull, std::memory_order_relaxed);
     // Hold for 4 follow-camera updates so teleport pivot/eye settle cleanly on exact angles.
     g_cam_snap_frames.store(4, std::memory_order_release);
 }
