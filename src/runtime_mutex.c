@@ -259,12 +259,20 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     if (!e && mutex_stats_verbose()) __atomic_fetch_add(&locks, 1, __ATOMIC_RELAXED);
     return e;
 }
-/* Condition variables: opaque handles over native futex (Windows WaitOnAddress) or host
- * pthread_cond (Linux CLOCK_REALTIME), sharing GuestMutex. */
+/* Condition variables: opaque handles over counted-signal native futex (Windows WaitOnAddress)
+ * or host pthread_cond (Linux CLOCK_REALTIME), sharing GuestMutex.
+ * On Windows, signals are counted under an internal user-space futex lock so guest callers that
+ * omit an outer predicate loop (like FromSoftware's DLBinaryEvent::Wait) can NEVER suffer spurious
+ * wakeups or lost notify_one wakeups. */
 #ifdef _WIN32
 typedef struct {
-    uint32_t seq;
-    uint32_t waiters;
+    uint32_t lock_word; /* internal user-space WaitOnAddress mutex */
+    uint32_t seq;       /* WaitOnAddress wakeup generation */
+    uint32_t bcast_gen; /* incremented on cond_broadcast (wakes only waiters already in queue) */
+    uint32_t signals;   /* pending cond_signal tokens */
+    uint32_t waiters;   /* total waiting threads */
+    uint32_t sleepers;  /* threads currently blocked in WaitOnAddress(&seq) */
+    uint32_t dead;      /* set on destroy */
 } GuestCond;
 #else
 typedef struct { pthread_cond_t native; } GuestCond;
@@ -306,8 +314,16 @@ static ABI int32_t cond_destroy(GuestCond **cond) {
     if (!cond) return orbis_error(EINVAL);
     if ((uintptr_t)*cond < 2) return 0;
 #ifdef _WIN32
-    if (__atomic_load_n(&(*cond)->waiters, __ATOMIC_ACQUIRE) != 0) return orbis_error(EBUSY);
-    free(*cond); *cond = NULL;
+    GuestCond *c = *cond;
+    win32_futex_lock_word(&c->lock_word);
+    if (c->waiters != 0) {
+        win32_futex_unlock_word(&c->lock_word);
+        return orbis_error(EBUSY);
+    }
+    c->dead = 1;
+    win32_futex_unlock_word(&c->lock_word);
+    free(c);
+    *cond = NULL;
     return 0;
 #else
     int e = pthread_cond_destroy(&(*cond)->native);
@@ -322,23 +338,41 @@ static int win32_cond_wait_impl(GuestCond *c, GuestMutex *m, uint64_t deadline_m
         return EPERM;
     }
     const uint32_t saved_rec = m->recursion ? m->recursion : 1u;
-    const uint32_t s = __atomic_load_n(&c->seq, __ATOMIC_SEQ_CST);
-    __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
-    /* Release mutex completely regardless of recursive depth. */
+    win32_futex_lock_word(&c->lock_word);
+    const uint32_t start_bcast = c->bcast_gen;
+    ++c->waiters;
+    /* Release guest mutex completely while holding c->lock_word so no signal can slip between
+     * releasing m and entering the wait queue. */
     __atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED);
     m->recursion = 0;
     if (__atomic_exchange_n(&m->state, 0, __ATOMIC_RELEASE) == 2) {
         bb_win32_wake_one_u32(&m->state);
     }
     int in_time = 1;
-    if (!has_deadline) {
-        bb_win32_wait_u32_until_ns(&c->seq, s, 0);
-    } else if (deadline_mono_ns == 0) {
-        in_time = 0;
-    } else {
-        in_time = bb_win32_wait_u32_until_ns(&c->seq, s, deadline_mono_ns);
+    while (c->signals == 0 && c->bcast_gen == start_bcast && !c->dead) {
+        if (has_deadline && (deadline_mono_ns == 0 || bb_win32_mono_ns() >= deadline_mono_ns)) {
+            in_time = 0;
+            break;
+        }
+        const uint32_t s = __atomic_load_n(&c->seq, __ATOMIC_SEQ_CST);
+        ++c->sleepers;
+        win32_futex_unlock_word(&c->lock_word);
+        const int ok = has_deadline
+                           ? bb_win32_wait_u32_until_ns(&c->seq, s, deadline_mono_ns)
+                           : bb_win32_wait_u32_until_ns(&c->seq, s, 0);
+        win32_futex_lock_word(&c->lock_word);
+        --c->sleepers;
+        if (has_deadline && !ok && c->signals == 0 && c->bcast_gen == start_bcast && !c->dead) {
+            in_time = 0;
+            break;
+        }
     }
-    __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_RELAXED);
+    if (in_time && c->bcast_gen == start_bcast && c->signals > 0) {
+        --c->signals;
+    }
+    --c->waiters;
+    const uint32_t dead = c->dead;
+    win32_futex_unlock_word(&c->lock_word);
     /* Re-acquire mutex and restore recursion count before returning. */
     uint32_t lock_c = 0;
     if (!__atomic_compare_exchange_n(&m->state, &lock_c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
@@ -350,6 +384,7 @@ static int win32_cond_wait_impl(GuestCond *c, GuestMutex *m, uint64_t deadline_m
     }
     __atomic_store_n(&m->owner, self, __ATOMIC_RELAXED);
     m->recursion = saved_rec;
+    if (dead) return EINVAL;
     return in_time ? 0 : ETIMEDOUT;
 }
 #endif
@@ -378,9 +413,16 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
     if (clock_gettime(CLOCK_REALTIME, &now_rt)) return orbis_error(EINVAL);
     const int64_t d_sec = (int64_t)end->tv_sec - (int64_t)now_rt.tv_sec;
     const int64_t d_nsec = (int64_t)end->tv_nsec - (int64_t)now_rt.tv_nsec;
-    const int64_t delta_ns = d_sec * 1000000000LL + d_nsec;
-    const uint64_t deadline = delta_ns > 0 ? (bb_win32_mono_ns() + (uint64_t)delta_ns) : 0ULL;
-    const int e2 = win32_cond_wait_impl(*cond, *mutex, deadline, 1);
+    int e2;
+    if (d_sec > 86400LL * 365LL) {
+        e2 = win32_cond_wait_impl(*cond, *mutex, 0, 0);
+    } else if (d_sec < -86400LL * 365LL) {
+        e2 = win32_cond_wait_impl(*cond, *mutex, 0, 1);
+    } else {
+        const int64_t delta_ns = d_sec * 1000000000LL + d_nsec;
+        const uint64_t deadline = delta_ns > 0 ? (bb_win32_mono_ns() + (uint64_t)delta_ns) : 0ULL;
+        e2 = win32_cond_wait_impl(*cond, *mutex, deadline, 1);
+    }
 #else
     const int e2 = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
 #endif
@@ -394,7 +436,8 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
     if (mutex_stats_verbose()) __atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
     const uint64_t start = runtime_wait_clock();
-    const uint64_t deadline = usec ? (bb_win32_mono_ns() + (uint64_t)usec * 1000ULL) : 0ULL;
+    const uint64_t raw_dl = usec ? (bb_win32_mono_ns() + (uint64_t)usec * 1000ULL) : 0ULL;
+    const uint64_t deadline = usec ? (raw_dl ? raw_dl : 1ULL) : 0ULL;
     const int e2 = win32_cond_wait_impl(*cond, *mutex, deadline, 1);
     runtime_wait_note(0, runtime_wait_clock() - start);
     return timed_error(e2);
@@ -409,9 +452,16 @@ static ABI int32_t cond_signal(GuestCond **cond) {
     if (e) return e;
     if (mutex_stats_verbose()) __atomic_fetch_add(&wakeups, 1, __ATOMIC_RELAXED);
 #ifdef _WIN32
-    __atomic_fetch_add(&(*cond)->seq, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&(*cond)->waiters, __ATOMIC_SEQ_CST)) {
-        bb_win32_wake_one_u32(&(*cond)->seq);
+    GuestCond *c = *cond;
+    win32_futex_lock_word(&c->lock_word);
+    if (c->waiters > 0) {
+        if (c->signals < c->waiters) ++c->signals;
+        __atomic_fetch_add(&c->seq, 1, __ATOMIC_SEQ_CST);
+        const int wake = (c->sleepers > 0);
+        win32_futex_unlock_word(&c->lock_word);
+        if (wake) bb_win32_wake_one_u32(&c->seq);
+    } else {
+        win32_futex_unlock_word(&c->lock_word);
     }
     return 0;
 #else
@@ -423,9 +473,17 @@ static ABI int32_t cond_broadcast(GuestCond **cond) {
     if (e) return e;
     if (mutex_stats_verbose()) __atomic_fetch_add(&wakeups, 1, __ATOMIC_RELAXED);
 #ifdef _WIN32
-    __atomic_fetch_add(&(*cond)->seq, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&(*cond)->waiters, __ATOMIC_SEQ_CST)) {
-        bb_win32_wake_all_u32(&(*cond)->seq);
+    GuestCond *c = *cond;
+    win32_futex_lock_word(&c->lock_word);
+    if (c->waiters > 0) {
+        ++c->bcast_gen;
+        c->signals = 0;
+        __atomic_fetch_add(&c->seq, 1, __ATOMIC_SEQ_CST);
+        const int wake = (c->sleepers > 0);
+        win32_futex_unlock_word(&c->lock_word);
+        if (wake) bb_win32_wake_all_u32(&c->seq);
+    } else {
+        win32_futex_unlock_word(&c->lock_word);
     }
     return 0;
 #else

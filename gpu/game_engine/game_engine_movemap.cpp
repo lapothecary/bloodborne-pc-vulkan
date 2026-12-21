@@ -2624,13 +2624,16 @@ std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Wait(void* ev_ptr, std::uint3
     DlEvLockMutex(mtx);
 
     std::int32_t ret = 0;
-    const std::uint32_t cur_flags = flags_atomic->load(std::memory_order_acquire);
     bool used_cond = false;
-    if ((cur_flags & 2u) == 0u) {
+    while ((flags_atomic->load(std::memory_order_acquire) & 2u) == 0u) {
         used_cond = true;
+        const std::uint32_t cur_flags = flags_atomic->load(std::memory_order_relaxed);
         flags_atomic->store(cur_flags | 4u, std::memory_order_relaxed);
         ret = ResolveFn<std::int32_t (PS4_SYSV_ABI*)(void*, void*, std::uint32_t)>(0x02083e80ULL)(
             self + 0x10, mtx, timeout_ms);
+        if (timeout_ms != 0xffffffffu || ret != 0) {
+            break;
+        }
     }
 
     DlEvUnlockMutex(mtx);

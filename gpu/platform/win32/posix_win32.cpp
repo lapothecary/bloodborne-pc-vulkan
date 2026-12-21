@@ -1247,8 +1247,14 @@ int bb_win32_wait_u32_until_ns(const void* addr, uint32_t expected, uint64_t dea
     }
     if (deadline_mono_ns == 0) {
         if (g_wait_addr_api.ready) {
-            uint32_t cmp = expected;
-            g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t), INFINITE);
+            while (__atomic_load_n(p, __ATOMIC_ACQUIRE) == expected) {
+                uint32_t cmp = expected;
+                if (!g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t),
+                                          INFINITE) &&
+                    GetLastError() != ERROR_TIMEOUT) {
+                    SwitchToThread();
+                }
+            }
         } else {
             reinterpret_cast<const std::atomic<uint32_t>*>(addr)->wait(
                 expected, std::memory_order_acquire);
@@ -1259,6 +1265,9 @@ int bb_win32_wait_u32_until_ns(const void* addr, uint32_t expected, uint64_t dea
     constexpr uint64_t kSliceNs = 200'000ULL;
     constexpr uint64_t kSpinNs = 40'000ULL;
     for (;;) {
+        if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+            return 1;
+        }
         const uint64_t now = bb_win32_mono_ns();
         if (now >= deadline_mono_ns) {
             return 0;
@@ -1268,14 +1277,13 @@ int bb_win32_wait_u32_until_ns(const void* addr, uint32_t expected, uint64_t dea
             const uint64_t ms64 = (left / 1'000'000ULL) - 1ULL;
             const DWORD ms = static_cast<DWORD>(ms64 > 0x7fffffffULL ? 0x7fffffffULL : ms64);
             uint32_t cmp = expected;
-            if (g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t), ms)) {
-                return 1;
-            }
-            if (GetLastError() != ERROR_TIMEOUT) {
-                return 1;
-            }
+            const BOOL ok =
+                g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t), ms);
             if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
                 return 1;
+            }
+            if (!ok && GetLastError() != ERROR_TIMEOUT) {
+                SwitchToThread();
             }
             continue;
         }
