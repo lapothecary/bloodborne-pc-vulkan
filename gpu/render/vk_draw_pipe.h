@@ -87,6 +87,8 @@ public:
         pending_size = size;
         auto* header = reinterpret_cast<Header*>(ring.get() + at % Capacity);
         header->size = size;
+        // Write-intent prefetch for the upcoming packet slot in the ring to hide L2/L3 RFO misses.
+        __builtin_prefetch(ring.get() + ((at + size) % Capacity), 1, 1);
         return reinterpret_cast<u8*>(header + 1);
     }
 
@@ -473,6 +475,11 @@ private:
                 }
             }
             stage_b_next_at = at + header->size;
+            if (stage_b_next_at < available) {
+                const u8* next_pkt = ring.get() + (stage_b_next_at % Capacity);
+                __builtin_prefetch(next_pkt, 0, 1);
+                __builtin_prefetch(next_pkt + 64, 0, 1);
+            }
             const u64 start = __rdtsc();
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
             const u64 delta = __rdtsc() - start;

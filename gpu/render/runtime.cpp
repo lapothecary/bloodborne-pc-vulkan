@@ -391,6 +391,9 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       std::optional<VideoCore::SubresourceRange> range,
                       std::source_location caller) {
     BeforeImageAccess();
+    if (image && image->backing && image->backing->HasPendingClear()) [[unlikely]] {
+        FlushPendingClear(image);
+    }
     if (async_acquire_hook) [[unlikely]] {
         async_acquire_hook(async_acquire_context, image);
     }
@@ -980,9 +983,103 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
     MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
 }
 
+namespace {
+
+bool LazyClearEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_LAZY_CLEAR");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+
+} // namespace
+
+void Runtime::FlushPendingClear(VideoCore::Image* dst) {
+    if (!dst || !dst->backing || !dst->backing->HasPendingClear()) {
+        return;
+    }
+    const auto pc = dst->backing->pending_clear;
+    dst->backing->pending_clear = {};
+    const VideoCore::SubresourceRange range{
+        .base = {.level = pc.base_level, .layer = pc.base_layer},
+        .extent = {.levels = pc.level_count, .layers = pc.layer_count},
+    };
+    scheduler.EndRendering();
+    if (pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::Color) {
+        vk::ClearValue value{};
+        value.color.uint32 = pc.color;
+        if (scene_targets) {
+            scene_targets->BeginClear(*dst, range);
+        }
+        if (Transit(dst, Layout::eTransferDstOptimal, Stage::eClear, AccessBit::eTransferWrite,
+                    range)) {
+            FlushImageBarriers();
+        }
+        const u32 mip_off = dst->host_mip_offset;
+        const u32 host_levels = dst->HostMipLevels();
+        const u32 vk_base_mip =
+            range.base.level > mip_off ? std::min(range.base.level - mip_off, host_levels - 1u) : 0u;
+        const u32 vk_level_count = std::clamp(range.extent.levels, 1u, host_levels - vk_base_mip);
+        const vk::ImageSubresourceRange vk_range{vk::ImageAspectFlagBits::eColor, vk_base_mip,
+                                                 vk_level_count, range.base.layer,
+                                                 range.extent.layers};
+        scheduler.Record([image = dst->GetImage(), color = value.color,
+                          vk_range](vk::CommandBuffer cmdbuf) {
+            cmdbuf.clearColorImage(image, Layout::eTransferDstOptimal, color, vk_range);
+        });
+        if (scene_targets) {
+            scene_targets->EndClear(*dst, range, value.color);
+        }
+    } else if (pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::DepthStencil) {
+        vk::ImageAspectFlags aspect{};
+        if (pc.ds_aspect_mask & 1u) {
+            aspect |= vk::ImageAspectFlagBits::eDepth;
+        }
+        if (pc.ds_aspect_mask & 2u) {
+            aspect |= vk::ImageAspectFlagBits::eStencil;
+        }
+        aspect &= dst->aspect_mask;
+        if (!aspect) {
+            return;
+        }
+        if (Transit(dst, Layout::eTransferDstOptimal, Stage::eClear, AccessBit::eTransferWrite,
+                    range)) {
+            FlushImageBarriers();
+        }
+        const vk::ImageSubresourceRange vk_range{aspect, range.base.level, range.extent.levels,
+                                                 range.base.layer, range.extent.layers};
+        const vk::ClearDepthStencilValue val{pc.depth, pc.stencil};
+        scheduler.Record([image = dst->GetImage(), val, vk_range](vk::CommandBuffer cmdbuf) {
+            cmdbuf.clearDepthStencilImage(image, Layout::eTransferDstOptimal, val, vk_range);
+        });
+    }
+}
+
 void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
                          const vk::ClearValue& value) {
     scheduler.EndRendering();
+    if (LazyClearEnabled() && dst && dst->backing && range.extent.levels == 1u &&
+        range.extent.layers == 1u && !dst->info.props.is_block &&
+        dst->info.type != Gcn::ImageType::Color3D &&
+        (!scene_targets || !scene_targets->Reduced())) {
+        using PC = VideoCore::Image::BackingImage::PendingClear;
+        auto& pc = dst->backing->pending_clear;
+        if (pc.kind != PC::Kind::None &&
+            !(pc.kind == PC::Kind::Color && pc.base_level == range.base.level &&
+              pc.base_layer == range.base.layer && pc.level_count == 1u && pc.layer_count == 1u)) {
+            FlushPendingClear(dst);
+        }
+        pc.kind = PC::Kind::Color;
+        pc.ds_aspect_mask = 0u;
+        pc.base_level = static_cast<u16>(range.base.level);
+        pc.base_layer = static_cast<u16>(range.base.layer);
+        pc.level_count = 1u;
+        pc.layer_count = 1u;
+        pc.color = value.color.uint32;
+        MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+        return;
+    }
     if (scene_targets) {
         scene_targets->BeginClear(*dst, range);
     }
@@ -1135,6 +1232,35 @@ void Runtime::ClearDepthStencilImage(VideoCore::Image* dst,
         return;
     }
     scheduler.EndRendering();
+    if (LazyClearEnabled() && dst && dst->backing && range.extent.levels == 1u &&
+        range.extent.layers == 1u && (!scene_targets || !scene_targets->Reduced())) {
+        using PC = VideoCore::Image::BackingImage::PendingClear;
+        auto& pc = dst->backing->pending_clear;
+        const bool same_slot =
+            (pc.kind == PC::Kind::DepthStencil && pc.base_level == range.base.level &&
+             pc.base_layer == range.base.layer && pc.level_count == 1u && pc.layer_count == 1u);
+        if (pc.kind != PC::Kind::None && !same_slot) {
+            FlushPendingClear(dst);
+        }
+        if (!same_slot) {
+            pc.kind = PC::Kind::DepthStencil;
+            pc.ds_aspect_mask = 0u;
+            pc.base_level = static_cast<u16>(range.base.level);
+            pc.base_layer = static_cast<u16>(range.base.layer);
+            pc.level_count = 1u;
+            pc.layer_count = 1u;
+        }
+        if (bool(aspect & vk::ImageAspectFlagBits::eDepth)) {
+            pc.ds_aspect_mask |= 1u;
+            pc.depth = value.depth;
+        }
+        if (bool(aspect & vk::ImageAspectFlagBits::eStencil)) {
+            pc.ds_aspect_mask |= 2u;
+            pc.stencil = value.stencil;
+        }
+        MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+        return;
+    }
     if (Transit(dst, Layout::eTransferDstOptimal, Stage::eClear, AccessBit::eTransferWrite,
                 range)) {
         FlushImageBarriers();

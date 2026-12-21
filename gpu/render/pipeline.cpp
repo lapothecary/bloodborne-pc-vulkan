@@ -161,7 +161,11 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
             }
         }
     }
-    uses_push_descriptors = binding < max_push;
+    static const bool force_desc_set_cache = [] {
+        const char* env = std::getenv("BB_DESC_SET_CACHE");
+        return env && env[0] == '2';
+    }();
+    uses_push_descriptors = !force_desc_set_cache && (binding < max_push);
     const auto device = instance.GetDevice();
 
     SharedLayoutKey key{
@@ -261,10 +265,10 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
     static const bool n2_delta_desc =
         gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN2_NativeTextures);
     // Partial vkCmdPushDescriptorSetKHR updates and cross-pass push-constant skipping cause
-    // dropped/corrupted bindings on Intel Arc Windows drivers (101.9175: G-Buffer 0 ms black
-    // screen on Arc 130T, angle-dependent light dropouts on Arc A770) and AMD RADV (Mesa 26.3.2).
-    // Keep delta tracking on NVIDIA (0x10de) and emit complete fused push descriptors + push
-    // constants on non-NVIDIA (~0.01 ms CPU delta, 0.00 ms GPU delta).
+    // dropped/corrupted bindings on Intel Arc Windows drivers (101.9175) and AMD RADV (Mesa 26.3.2).
+    // On NVIDIA (0x10de), emit per-slot delta push descriptors. On AMD/Intel, track exact state
+    // within the same pass & layout and ONLY skip vkCmdPushDescriptorSetKHR when 100% of bindings
+    // are unchanged (never emitting partial push updates!) and skip duplicate in-pass push constants.
     static const bool delta_push_safe = [this] {
         if (const char* env = std::getenv("BB_DELTA_PUSH_DESC")) {
             return env[0] != '0';
@@ -275,9 +279,178 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
         return p >= array.data() && p + count <= array.data() + array.size();
     };
 
-    const bool can_delta_track = n2_delta_desc && fast_bind && delta_push_safe && !IsCompute() &&
-                                 uses_push_descriptors && scheduler.IsRendering() &&
-                                 scheduler.IsRecordingDeferred();
+    const bool can_track_push = n2_delta_desc && fast_bind && !IsCompute() &&
+                                uses_push_descriptors && scheduler.IsRendering() &&
+                                scheduler.IsRecordingDeferred();
+    if (can_track_push && !delta_push_safe) {
+        static thread_local std::unique_ptr<GfxPushStateTracker> tls_full_tracker;
+        if (!tls_full_tracker) [[unlikely]] {
+            tls_full_tracker = std::make_unique<GfxPushStateTracker>();
+        }
+        auto& tracker = scheduler.ActivePushStateTracker(*tls_full_tracker);
+        const bool same_pass_layout =
+            (tracker.scheduler == &scheduler &&
+             tracker.desc_epoch == scheduler.GraphicsDescriptorEpoch() &&
+             tracker.push_epoch == scheduler.PushConstantsEpoch() &&
+             tracker.layout == layout);
+        tracker.OnDraw(&scheduler, scheduler.GraphicsDescriptorEpoch(),
+                       scheduler.PushConstantsEpoch(), layout);
+        const bool need_push_constants =
+            !same_pass_layout || !tracker.has_push_data ||
+            (std::memcmp(&tracker.push_data, &push_data, sizeof(push_data)) != 0);
+        if (need_push_constants) {
+            tracker.push_data = push_data;
+            tracker.has_push_data = true;
+        }
+        if (set_writes.empty()) {
+            if (need_push_constants) {
+                scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                });
+            }
+            return;
+        }
+        bool all_trackable = same_pass_layout;
+        bool all_matched = same_pass_layout;
+        u64 total_slots = 0;
+        for (const auto& write : set_writes) {
+            total_slots += write.descriptorCount;
+            const bool single_img = (write.pImageInfo != nullptr && !write.pBufferInfo);
+            const bool single_buf = (write.pBufferInfo != nullptr && !write.pImageInfo);
+            if (write.descriptorCount != 1 || write.dstArrayElement != 0 ||
+                write.pTexelBufferView || write.dstBinding >= kMaxTrackedBindings ||
+                (!single_img && !single_buf)) {
+                all_trackable = false;
+                all_matched = false;
+                continue;
+            }
+            const u64 slot_bit = 1ULL << write.dstBinding;
+            const bool slot_valid = (tracker.valid_mask & slot_bit) != 0;
+            auto& slot = tracker.slots[write.dstBinding];
+            if (single_img) {
+                const auto& img = *write.pImageInfo;
+                const VkSampler s_h = static_cast<VkSampler>(img.sampler);
+                const VkImageView v_h = static_cast<VkImageView>(img.imageView);
+                if (!slot_valid || !slot.is_image || slot.type != write.descriptorType ||
+                    slot.sampler != s_h || slot.image_view != v_h ||
+                    slot.image_layout != img.imageLayout) {
+                    all_matched = false;
+                    tracker.valid_mask |= slot_bit;
+                    slot.is_image = true;
+                    slot.type = write.descriptorType;
+                    slot.sampler = s_h;
+                    slot.image_view = v_h;
+                    slot.image_layout = img.imageLayout;
+                }
+            } else {
+                const auto& buf = *write.pBufferInfo;
+                const VkBuffer b_h = static_cast<VkBuffer>(buf.buffer);
+                if (!slot_valid || slot.is_image || slot.type != write.descriptorType ||
+                    slot.buffer != b_h || slot.offset != buf.offset || slot.range != buf.range) {
+                    all_matched = false;
+                    tracker.valid_mask |= slot_bit;
+                    slot.is_image = false;
+                    slot.type = write.descriptorType;
+                    slot.buffer = b_h;
+                    slot.offset = buf.offset;
+                    slot.range = buf.range;
+                }
+            }
+        }
+        if (total_slots != 0) {
+            BbStats::desc_push_total.store(
+                BbStats::desc_push_total.load(std::memory_order_relaxed) + total_slots,
+                std::memory_order_relaxed);
+        }
+        if (all_trackable && all_matched) {
+            BbStats::desc_push_saved.store(
+                BbStats::desc_push_saved.load(std::memory_order_relaxed) + total_slots,
+                std::memory_order_relaxed);
+            if (need_push_constants) {
+                scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                });
+            }
+            return;
+        }
+        if (!all_trackable) {
+            tracker.valid_mask = 0;
+        }
+        // Any change -> fall through to full bulk push emission WITHOUT bumping desc/push epochs
+        // so the updated tracker stays warm for the next draw in this pass.
+        const bool bulk =
+            (bulk_known && (!image_infos.empty() || !buffer_infos.empty())) ||
+            ((!image_infos.empty() || !buffer_infos.empty()) &&
+             std::ranges::all_of(set_writes, [&](const vk::WriteDescriptorSet& write) {
+                 return !write.pTexelBufferView &&
+                        (!write.pImageInfo ||
+                         within(write.pImageInfo, write.descriptorCount, image_infos)) &&
+                        (!write.pBufferInfo ||
+                         within(write.pBufferInfo, write.descriptorCount, buffer_infos));
+             }));
+        std::span<const vk::WriteDescriptorSet> writes;
+        if (bulk) {
+            scheduler.ReserveRecordData(set_writes.size() * sizeof(vk::WriteDescriptorSet) +
+                                        image_infos.size_bytes() + buffer_infos.size_bytes() +
+                                        sizeof(Shader::PushData) + 256);
+            writes = scheduler.RecordData(std::span<const vk::WriteDescriptorSet>{set_writes});
+            const auto images = scheduler.RecordData(image_infos);
+            const auto buffers = scheduler.RecordData(buffer_infos);
+            for (auto& write : std::span{const_cast<vk::WriteDescriptorSet*>(writes.data()),
+                                         writes.size()}) {
+                if (write.pImageInfo) {
+                    write.pImageInfo = images.data() + (write.pImageInfo - image_infos.data());
+                }
+                if (write.pBufferInfo) {
+                    write.pBufferInfo = buffers.data() + (write.pBufferInfo - buffer_infos.data());
+                }
+            }
+        } else {
+            size_t bytes = set_writes.size() * sizeof(vk::WriteDescriptorSet) +
+                           sizeof(Shader::PushData) + 64;
+            for (const auto& write : set_writes) {
+                bytes += write.descriptorCount *
+                             (sizeof(vk::DescriptorBufferInfo) + sizeof(vk::DescriptorImageInfo) +
+                              sizeof(vk::BufferView)) +
+                         32;
+            }
+            scheduler.ReserveRecordData(bytes);
+            writes = scheduler.RecordData(std::span<const vk::WriteDescriptorSet>{set_writes});
+            for (auto& write : std::span{const_cast<vk::WriteDescriptorSet*>(writes.data()),
+                                         writes.size()}) {
+                if (write.pBufferInfo) {
+                    write.pBufferInfo =
+                        scheduler.RecordData(std::span{write.pBufferInfo, write.descriptorCount})
+                            .data();
+                }
+                if (write.pImageInfo) {
+                    write.pImageInfo =
+                        scheduler.RecordData(std::span{write.pImageInfo, write.descriptorCount})
+                            .data();
+                }
+                if (write.pTexelBufferView) {
+                    write.pTexelBufferView =
+                        scheduler
+                            .RecordData(std::span{write.pTexelBufferView, write.descriptorCount})
+                            .data();
+                }
+            }
+        }
+        if (need_push_constants) {
+            scheduler.Record([bind_point, layout, stage_flags, push_data,
+                              writes](vk::CommandBuffer cmdbuf) {
+                cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+            });
+        } else {
+            scheduler.Record([bind_point, layout, writes](vk::CommandBuffer cmdbuf) {
+                cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+            });
+        }
+        return;
+    }
+
+    const bool can_delta_track = can_track_push && delta_push_safe;
     if (can_delta_track) {
         static thread_local std::unique_ptr<GfxPushStateTracker> tls_tracker;
         if (!tls_tracker) [[unlikely]] {
@@ -488,15 +661,18 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
         return;
     }
     if (!uses_push_descriptors) {
-        // Descriptor set updates are device calls: they stay on this thread.
-        const auto desc_set = desc_heap.Commit(desc_layout);
-        for (auto& write : set_writes) {
-            write.dstSet = desc_set;
+        // Descriptor set lookups/updates stay on this thread; 4096-slot L1 SetFront cache
+        // avoids redundant vkAllocateDescriptorSets + vkUpdateDescriptorSets on repeated binds.
+        bool cache_hit = false;
+        const auto desc_set = desc_heap.CommitOrCached(desc_layout, set_writes, &cache_hit);
+        if (cache_hit) {
+            BbStats::desc_push_saved.store(
+                BbStats::desc_push_saved.load(std::memory_order_relaxed) + set_writes.size(),
+                std::memory_order_relaxed);
         }
-        instance.GetDevice().updateDescriptorSets(
-            vk::ArrayProxy<const vk::WriteDescriptorSet>{
-                static_cast<u32>(set_writes.size()), set_writes.data()},
-            {});
+        BbStats::desc_push_total.store(
+            BbStats::desc_push_total.load(std::memory_order_relaxed) + set_writes.size(),
+            std::memory_order_relaxed);
         if (fast_bind) {
             scheduler.Record([bind_point, layout, stage_flags, push_data,
                               desc_set](vk::CommandBuffer cmdbuf) {

@@ -783,6 +783,18 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             p += u32(bh.num_samplers);
             const auto* cb_ptr = reinterpret_cast<const bb_native_stream::NativeConstBinding*>(p);
 
+            // Software-prefetch native SRV fast-cache lines while CB binding runs (~100-200 cycles)
+            // so random 16-bit UID lookups hit L1 on small-L3 CPUs (6c i5-8400, Steam Deck).
+            if (bh.num_srvs != 0u && r.native_srv_fast_cache) [[likely]] {
+                const u32 pf_cnt = std::min<u32>(bh.num_srvs, 8u);
+                for (u32 k = 0; k < pf_cnt; ++k) {
+                    const u16 uid = static_cast<u16>(srv_ptr[k].dw7_tag & 0xFFFFu);
+                    if (uid != 0u) {
+                        __builtin_prefetch(&r.native_srv_fast_cache[uid], 0, 3);
+                    }
+                }
+            }
+
             // 2. Bind Buffers FIRST (exact Vulkan descriptor order: [buffers][images][samplers]).
             if (bh.num_cbs != 0u) {
                 BB_SECTION(BindBuffers);
@@ -1370,7 +1382,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             {
                 BB_SECTION(Kick);
                 r.ResetBindings(false);
-                r.scheduler.KickRecording();
+                r.scheduler.KickRecordingBatched();
             }
             drew = true;
             ++total_.native_draws;
@@ -2615,7 +2627,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     {
         BB_SECTION(Kick);
         r.ResetBindings(false);
-        r.scheduler.KickRecording();
+        r.scheduler.KickRecordingBatched();
     }
 
     // Update pass memo so steady-pass draws skip `PrepareRenderState` / `BeginRendering`.

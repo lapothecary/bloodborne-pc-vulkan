@@ -13,9 +13,27 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#include <unistd.h>
 
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define SEMA_SLOTS 4096u
+
+/* Disable contended semaphore user-space busy-spin on <= 8-thread CPUs (6c/6t i5-8400, 4c/8t
+ * Steam Deck / laptops) where spinning waiters steal cores from the thread holding the token.
+ * Override via BB_SEMA_SPIN=0|1. */
+static int sema_spin_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = bb_env("BB_SEMA_SPIN");
+        if (env && env[0]) {
+            cached = (env[0] != '0') ? 1 : 0;
+        } else {
+            long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+            cached = (cpus > 8) ? 1 : 0;
+        }
+    }
+    return cached;
+}
 
 static inline void cpu_pause(void) {
 #if defined(__x86_64__) || defined(__i386__)
@@ -190,8 +208,8 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
     Waiter **tail = &s->first;
     while (*tail) tail = &(*tail)->next;
     *tail = &w;
-    /* Adaptive spin budget: 16 us for hot worker barriers, 2 us for idle/long waits. */
-    uint64_t spin_ns = (s->fast_streak > 0) ? 16000ULL : 2000ULL;
+    /* Adaptive spin budget: 16 us for hot worker barriers, 2 us for idle/long waits (off on <= 8T). */
+    uint64_t spin_ns = sema_spin_enabled() ? ((s->fast_streak > 0) ? 16000ULL : 2000ULL) : 0ULL;
     if (timeout) {
         const uint64_t t_ns = (uint64_t)*timeout * 1000ULL;
         if (t_ns < 100000ULL) spin_ns = 0;

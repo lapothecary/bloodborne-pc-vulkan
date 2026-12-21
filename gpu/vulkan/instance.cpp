@@ -325,6 +325,32 @@ void Instance::CreateDevice() {
         }
     }
 #endif
+    // B4 (M1-5): VK_KHR_present_mode_fifo_latest_ready / VK_EXT_present_mode_fifo_latest_ready
+    // provides Mailbox-like drop-old-frames VSync on AMD Windows (where Mailbox is not advertised).
+    {
+        struct FifoLatestReadyFeatures {
+            VkStructureType sType = static_cast<VkStructureType>(1000361000);
+            void* pNext = nullptr;
+            VkBool32 presentModeFifoLatestReady = VK_FALSE;
+        };
+        const char* flr_ext =
+            has("VK_KHR_present_mode_fifo_latest_ready")
+                ? "VK_KHR_present_mode_fifo_latest_ready"
+                : (has("VK_EXT_present_mode_fifo_latest_ready")
+                       ? "VK_EXT_present_mode_fifo_latest_ready"
+                       : nullptr);
+        if (flr_ext) {
+            FifoLatestReadyFeatures flr_query{};
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &flr_query;
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(
+                static_cast<VkPhysicalDevice>(physical_device), &f2);
+            if (flr_query.presentModeFifoLatestReady && enable(flr_ext)) {
+                ext.fifo_latest_ready = true;
+            }
+        }
+    }
     // The feedback loop layout only with its dynamic state.
     ext.feedback_loop = has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
                         has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
@@ -625,6 +651,11 @@ void Instance::CreateDevice() {
     vk::PhysicalDevicePresentId2FeaturesKHR present_id2_features{.presentId2 = true};
     vk::PhysicalDevicePresentTimingFeaturesEXT present_timing_features{.presentTiming = true};
 #endif
+    struct FifoLatestReadyEnable {
+        VkStructureType sType = static_cast<VkStructureType>(1000361000);
+        void* pNext = nullptr;
+        VkBool32 presentModeFifoLatestReady = VK_TRUE;
+    } fifo_latest_ready_features{};
 
     vk::DeviceCreateInfo create_info{
         .queueCreateInfoCount = u32(queues.size()),
@@ -685,6 +716,7 @@ void Instance::CreateDevice() {
     link_if(ext.present_timing, present_id2_features);
     link_if(ext.present_timing, present_timing_features);
 #endif
+    link_if(ext.fifo_latest_ready, fifo_latest_ready_features);
 
     // DLSS (optional bridge library) needs its own device extensions on NVIDIA GPUs.
     const size_t own_extensions = enabled.size();

@@ -1115,8 +1115,25 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
         const u32 slice = view.info.range.base.layer;
         const u32 mip = view.info.range.base.level;
         const auto& col_buf = regs.color_buffers[cb];
-        const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
+        bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+        vk::ClearValue clear_value =
+            is_clear ? GcnToVk::ColorBufferClearValue(col_buf) : vk::ClearValue{};
+        // B2 (M1-3): Fold a deferred full-subresource ClearImage into LOAD_OP_CLEAR directly
+        // before Runtime::Transit so no eTransferDstOptimal barrier or clearColorImage runs.
+        if (!reduced && !image->binding.is_bound && !(cb == 0 && upscaler->Enabled()) &&
+            image->backing &&
+            image->backing->pending_clear.kind ==
+                VideoCore::Image::BackingImage::PendingClear::Kind::Color &&
+            image->backing->pending_clear.base_level == mip &&
+            image->backing->pending_clear.base_layer == slice &&
+            image->backing->pending_clear.level_count == 1u &&
+            image->backing->pending_clear.layer_count == 1u &&
+            view.info.range.extent.levels == 1u && view.info.range.extent.layers == 1u) {
+            clear_value.color.uint32 = image->backing->pending_clear.color;
+            is_clear = true;
+            image->backing->pending_clear = {};
+        }
 
         constexpr auto ColorAccess =
             vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eColorAttachmentRead;
@@ -1160,8 +1177,6 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
         state.height = std::min<u32>(state.height, std::max(image->info.size.height >> mip, 1u));
         state.num_layers = std::min<u32>(state.num_layers, view.info.range.extent.layers);
 
-        const auto clear_value =
-            is_clear ? GcnToVk::ColorBufferClearValue(col_buf) : vk::ClearValue{};
         attachment.image_view = *view.image_view;
         attachment.image_layout = image->backing->state.layout;
         attachment.clear_value = clear_value.color.uint32;
@@ -1219,13 +1234,49 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
     const auto& view = texture_cache.FindDepthTarget(image_id, desc, view_memo);
     auto& image = texture_cache.GetImage(image_id);
     const u32 slice = view.info.range.base.layer;
-    const bool is_depth_clear =
+    bool is_depth_clear =
         (regs.depth_render_control.depth_clear_enable && regs.depth_control.depth_enable &&
          regs.depth_control.depth_write_enable) ||
         texture_cache.IsMetaCleared(htile_address, slice);
-    const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+    bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+    float depth_clear_val = regs.depth_clear;
+    u32 stencil_clear_val = regs.stencil_clear;
     texture_cache.TouchMeta(htile_address, slice, false);
     ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
+
+    const bool csm_dyn_redirect_target =
+        runtime.IsCsmDynamicRedirectActive() &&
+        image.info.guest_address == runtime.CsmLiveGuestAddress() &&
+        VideoCore::Image::IsCsmShadowAtlas(image.info) &&
+        std::ranges::none_of(
+            std::span{state.color_attachments}.first(state.num_color_attachments),
+            [](const auto& color) { return bool(color.image_view); });
+    // B2 (M1-3): Fold deferred depth/stencil clears (including merged depth+stencil clears) into
+    // LOAD_OP_CLEAR before Runtime::Transit when the bound pass covers all pending aspects.
+    if (!reduced && !csm_dyn_redirect_target && !image.binding.is_bound && image.backing &&
+        image.backing->pending_clear.kind ==
+            VideoCore::Image::BackingImage::PendingClear::Kind::DepthStencil &&
+        image.backing->pending_clear.base_level == 0u &&
+        image.backing->pending_clear.base_layer == slice &&
+        image.backing->pending_clear.level_count == 1u &&
+        image.backing->pending_clear.layer_count == 1u &&
+        view.info.range.extent.layers == 1u) {
+        const auto& pc = image.backing->pending_clear;
+        const bool want_d = (pc.ds_aspect_mask & 1u) != 0u;
+        const bool want_s = (pc.ds_aspect_mask & 2u) != 0u;
+        if ((!want_d || regs.depth_buffer.DepthValid()) &&
+            (!want_s || regs.depth_buffer.StencilValid())) {
+            if (want_d && !is_depth_clear) {
+                is_depth_clear = true;
+                depth_clear_val = pc.depth;
+            }
+            if (want_s && !is_stencil_clear) {
+                is_stencil_clear = true;
+                stencil_clear_val = pc.stencil;
+            }
+            image.backing->pending_clear = {};
+        }
+    }
 
     // Read-only depth layouts unless it is also written as storage; stencil writes can be on
     // while depth writes are off. Pure read-only stencil tests (ops == Keep or write_mask == 0)
@@ -1257,13 +1308,6 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
                vk::AccessFlagBits2::eShaderRead)
             : (vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                vk::AccessFlagBits2::eDepthStencilAttachmentRead);
-    const bool csm_dyn_redirect_target =
-        runtime.IsCsmDynamicRedirectActive() &&
-        image.info.guest_address == runtime.CsmLiveGuestAddress() &&
-        VideoCore::Image::IsCsmShadowAtlas(image.info) &&
-        std::ranges::none_of(
-            std::span{state.color_attachments}.first(state.num_color_attachments),
-            [](const auto& color) { return bool(color.image_view); });
     if (!reduced && !csm_dyn_redirect_target) {
         needs_barrier |= runtime.Transit(&image, layout, dst_stage, dst_access,
                                          desc.view_info.range);
@@ -1281,12 +1325,12 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
     attachment.clear_value = {};
     attachment.is_clear = 0;
     if (regs.depth_buffer.DepthValid()) {
-        attachment.clear_value[0] = is_depth_clear ? std::bit_cast<u32>(regs.depth_clear) : 0u;
+        attachment.clear_value[0] = is_depth_clear ? std::bit_cast<u32>(depth_clear_val) : 0u;
         attachment.has_depth = true;
         attachment.depth_clear = is_depth_clear;
     }
     if (regs.depth_buffer.StencilValid()) {
-        attachment.clear_value[1] = is_stencil_clear ? regs.stencil_clear : 0u;
+        attachment.clear_value[1] = is_stencil_clear ? stencil_clear_val : 0u;
         attachment.has_stencil = true;
         attachment.stencil_clear = is_stencil_clear;
     }

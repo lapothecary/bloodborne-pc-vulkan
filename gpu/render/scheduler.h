@@ -417,6 +417,18 @@ public:
     /// dispatch: nothing but the dynamic state and the render pass carries over to the next
     /// command) a long enough segment is cut there, and the next one goes to another thread.
     void KickRecording(bool force = false);
+    /// Fast inline per-draw kick: skips out-of-line KickRecording unless chunks rolled over,
+    /// direct mode needs resuming, threshold is met, or every 8th draw.
+    void KickRecordingBatched() {
+        if (workers.empty() || reorder_has_draws) {
+            return;
+        }
+        if (direct_mode || direct_segment || !full_chunks.empty() ||
+            (record_chunk && record_chunk->Size() >= kick_threshold_bytes) ||
+            ((++draws_since_kick & 7u) == 0u)) {
+            KickRecording(false);
+        }
+    }
     void SetKickThresholdBytes(u32 bytes) noexcept {
         kick_threshold_bytes = bytes;
     }
@@ -877,6 +889,7 @@ private:
     size_t segment_bytes = 0;          ///< closures of the current segment handed over or retired
     size_t split_bytes = 0;            ///< segment length at which the stream is cut
     u32 kick_threshold_bytes = 16 * 1024; ///< chunk bytes before handing over to `bb:VkRecorder`
+    u32 draws_since_kick = 0;          ///< per-draw counter for KickRecordingBatched()
     bool resume_rendering = false;     ///< a cut closed the render pass with render_state
     void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
     std::unique_ptr<RecordChunk> record_chunk;
@@ -945,6 +958,9 @@ private:
     void ExecutePreparedSubmit(SubmissionBatch* submitted,
                                std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
                                u64 tick);
+    void ExecutePreparedSubmits(std::span<SubmissionBatch* const> submitted_batches,
+                                std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
+                                u64 tick);
     void AsyncSubmitThread(std::stop_token stoken);
     void DrainPendingSubmits();
 

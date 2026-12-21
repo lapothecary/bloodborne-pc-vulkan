@@ -9,6 +9,14 @@
 #include <limits>
 #ifdef __linux__
 #include <sys/prctl.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include <vk_mem_alloc.h>
@@ -110,6 +118,54 @@ bool UncappedGpuWaitEnabled(const Instance& instance) noexcept {
     return enabled;
 }
 
+/// BB_PRESENT_BLIT_OWN_QUEUE=1: opt-in AMD dedicated `q1` blit+present path (never stalls `q0`
+/// behind SharedQueueBlitOrderGate; pairs with `present_scheduler` GPU wait before Present).
+/// Default OFF so proven 90 FPS capped & RX 9070 XT anti-sawtooth ordering stays intact until
+/// validated on AMD Windows hardware.
+bool PresentBlitOwnQueueEnabled(const Instance& instance) noexcept {
+    static const bool enabled = [&] {
+        const char* env = std::getenv("BB_PRESENT_BLIT_OWN_QUEUE");
+        if (!env || env[0] != '1') {
+            return false;
+        }
+        return instance.GetVendorID() != 0x10deu && instance.HasDedicatedPresentGraphicsQueue();
+    }();
+    return enabled;
+}
+
+/// On Windows NVIDIA, third-party OSD layers (RTSS, Steam Overlay, Discord) hook
+/// vkQueuePresentKHR on `q1` and draw their overlay without waiting on `q0`'s blit unless the CPU
+/// has waited for `pres_tick` first (causing OSD flicker/vanishing). Re-checked lazily every 120
+/// frames in case an overlay attaches after startup. Override via BB_OSD_BLIT_WAIT=0|1.
+bool NvidiaOsdBlitWaitNeeded(const Instance& instance) noexcept {
+#ifdef _WIN32
+    static const int env_override = [] {
+        const char* e = std::getenv("BB_OSD_BLIT_WAIT");
+        if (!e || e[0] == '\0') {
+            return -1;
+        }
+        return e[0] != '0' ? 1 : 0;
+    }();
+    if (env_override >= 0) {
+        return env_override != 0;
+    }
+    if (instance.GetVendorID() != 0x10deu || !instance.HasDedicatedPresentGraphicsQueue()) {
+        return false;
+    }
+    static u32 probe_counter = 0;
+    static bool cached_hooked = false;
+    if ((probe_counter++ % 120u) == 0u) {
+        cached_hooked = (GetModuleHandleA("RTSSHooks64.dll") != nullptr) ||
+                        (GetModuleHandleA("GameOverlayRenderer64.dll") != nullptr) ||
+                        (GetModuleHandleA("DiscordHook64.dll") != nullptr);
+    }
+    return cached_hooked;
+#else
+    (void)instance;
+    return false;
+#endif
+}
+
 void WaitFence(vk::Device device, vk::Fence fence) {
     while (true) {
         const vk::Result result = device.waitForFences(fence, true, std::numeric_limits<u64>::max());
@@ -128,7 +184,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     : window{window_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      cp{cp_}, draw_scheduler{instance, true}, present_scheduler{instance, false, false},
+      cp{cp_}, draw_scheduler{instance, true},
+      present_scheduler{instance, false, PresentBlitOwnQueueEnabled(instance)},
       swapchain{instance, window}, splash{instance, present_scheduler, swapchain},
       runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, cp)},
@@ -150,10 +207,12 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     // This eliminates both shared-queue inversions (NVIDIA) and single-GFX-pipe WDDM preemption
     // sawtooth between `fam0 q0` and `fam0 q1` (AMD RDNA / Intel Arc) with 0 ms GPU bubble.
     strict_present_order =
+        !PresentBlitOwnQueueEnabled(instance) &&
         PresentPacing::ShouldUseStrictBlitOrder(std::getenv("BB_PRESENT_STRICT_ORDER"));
     std::printf(
-        "Presenter: %u frame slots (frames_ahead=%u, swapchain=%u, strict_order=%d, gpu_wait=%d)\n",
-        frame_count, ahead, count, strict_present_order ? 1 : 0, uncapped_gpu_wait ? 1 : 0);
+        "Presenter: %u frame slots (frames_ahead=%u, swapchain=%u, strict_order=%d, own_blit_q=%d, gpu_wait=%d)\n",
+        frame_count, ahead, count, strict_present_order ? 1 : 0,
+        PresentBlitOwnQueueEnabled(instance) ? 1 : 0, uncapped_gpu_wait ? 1 : 0);
     frames.resize(frame_count);
     for (u32 i = 0; i < frame_count; ++i) {
         frames[i].id = u8(i);
@@ -198,7 +257,7 @@ void Presenter::RunBootBakeSplashLoop() {
             present_scheduler.Wait(acquire_tick);
         }
         if (!swapchain.AcquireNextImage()) {
-            if (!swapchain.IsPresentable()) {
+            if (!swapchain.NeedsRecreation() || !swapchain.IsPresentable()) {
                 return;
             }
             {
@@ -1293,6 +1352,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         present_scheduler.Wait(acquire_tick);
     }
     if (!swapchain.AcquireNextImage()) {
+        if (!swapchain.NeedsRecreation()) {
+            // Transient 100 ms acquire timeout (e.g. blanked Wayland/Deck screen or minimized):
+            // skip presenting this frame cleanly without tearing down the swapchain.
+            return false;
+        }
         recreate();
         if (!swapchain.IsPresentable()) {
             return false;
@@ -1427,22 +1491,27 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     const u64 fl_t1 = BbFrameRate::NowMonotonicNs();
     const u64 flush_ns = fl_t1 > fl_t0 ? (fl_t1 - fl_t0) : 0ull;
 
+    bool waited_blit_done = false;
     if (post_blit_pace) {
         // Wait for frame N's render + present blit to finish on GPU BEFORE sleeping in PresentPacer
         // and calling vkQueuePresentKHR. Uses present_scheduler's private timeline semaphore directly
         // (zero draw_scheduler SemSurf contention and zero pollution of CPU2 tick_wait_ns).
         const bool need_blit_wait =
             !blank && (pres_paced || (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) ||
-                       uncapped_gpu_wait);
+                       uncapped_gpu_wait || PresentBlitOwnQueueEnabled(instance));
         u64 ready_done_ns = fl_t1;
         if (need_blit_wait) {
             present_scheduler.GetWorkSemaphore()->Wait(pres_tick);
+            waited_blit_done = true;
             ready_done_ns = BbFrameRate::NowMonotonicNs();
             wren_ns = ready_done_ns > fl_t1 ? (ready_done_ns - fl_t1) : 0ull;
         }
         if (pres_paced) {
             run_pacer(ready_done_ns);
         }
+    }
+    if (!blank && !waited_blit_done && NvidiaOsdBlitWaitNeeded(instance)) {
+        present_scheduler.GetWorkSemaphore()->Wait(pres_tick);
     }
 
     const u64 ll_present_id = (!blank && last) ? frame->present_id : 0ull;

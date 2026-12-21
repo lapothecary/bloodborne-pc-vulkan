@@ -666,6 +666,7 @@ void Scheduler::FlushReorderBuckets() {
 
 void Scheduler::KickRecording(bool force) {
     ProducerScope producer{*this, "KickRecording"};
+    draws_since_kick = 0;
     if (workers.empty()) {
         return;
     }
@@ -962,7 +963,7 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
                 if (const char* env = std::getenv("BB_RECORDER_SPIN_US")) {
                     return std::max(0, std::atoi(env));
                 }
-                return BbThreads::Available() <= 6u ? 2 : 10;
+                return BbThreads::Available() <= 8u ? 2 : 16;
             }());
             const auto spin_until = std::chrono::steady_clock::now() + spin_time;
             for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
@@ -1395,6 +1396,13 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
 void Scheduler::ExecutePreparedSubmit(SubmissionBatch* submitted,
                                       std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
                                       u64 tick) {
+    const std::array<SubmissionBatch*, 1> single{submitted};
+    ExecutePreparedSubmits(single, cmdbufs, info, tick);
+}
+
+void Scheduler::ExecutePreparedSubmits(std::span<SubmissionBatch* const> submitted_batches,
+                                       std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
+                                       u64 tick) {
     {
         std::unique_lock<std::mutex> lk;
         if (!uses_dedicated_present_queue) {
@@ -1406,30 +1414,103 @@ void Scheduler::ExecutePreparedSubmit(SubmissionBatch* submitted,
     submitted_tick.store(tick, std::memory_order_release);
     Common::AtomicNotifyAll(submitted_tick);
     std::scoped_lock lk{recorder_mutex};
-    free_batches.push_back(submitted);
+    for (SubmissionBatch* sb : submitted_batches) {
+        free_batches.push_back(sb);
+    }
 }
 
 void Scheduler::AsyncSubmitThread(std::stop_token stoken) {
     BbThreads::gpu_side_helper = true;
     Common::SetCurrentThreadName("bb:VkSubmit");
+    static const bool submit_merge_enabled = [] {
+        const char* env = std::getenv("BB_SUBMIT_MERGE");
+        return !env || env[0] != '0';
+    }();
+    constexpr size_t MaxMergedSubmits = 8;
+    constexpr size_t MaxMergedCmdBufs = 32;
+    const vk::Semaphore ws_handle = work_semaphore.Handle();
+    const auto can_merge_tail = [&](const SubmitInfo& info) {
+        return !info.fence && info.after_submit.empty() && !info.mark_render_submit &&
+               info.num_signal_semas == 1 && info.signal_semas[0] == ws_handle;
+    };
     while (true) {
-        PendingSubmit item{};
+        PendingSubmit first{};
         {
             std::unique_lock lk{pending_submits_mutex};
             pending_submits_cv.wait(lk, stoken, [this] { return !pending_submits.empty(); });
             if (pending_submits.empty()) {
                 return; // stop requested and queue empty
             }
-            item = std::move(pending_submits.front());
+            first = std::move(pending_submits.front());
             pending_submits.pop_front();
             pending_submits_busy = true;
         }
-        if (item.req_present_seq != 0) {
+        if (first.req_present_seq != 0) {
             present_order_gate.WaitUntilSubmitted(
-                item.req_present_seq, BbStats::loading_burst.load(std::memory_order_relaxed));
+                first.req_present_seq, BbStats::loading_burst.load(std::memory_order_relaxed));
         }
-        ExecutePreparedSubmit(item.submitted, {item.cmdbufs.data(), item.count}, item.info,
-                              item.tick);
+
+        // B3 (SubmitMerge): once the head's present gate is satisfied, coalesce any consecutive
+        // queued PendingSubmits that carry no intermediate fence/wait/sparse/Reflex boundary into
+        // one vkQueueSubmit (amortizing WDDM / RADV submission ioctl overhead).
+        std::array<SubmissionBatch*, MaxMergedSubmits> batches{};
+        std::array<vk::CommandBuffer, MaxMergedCmdBufs> cmdbufs{};
+        size_t batch_count = 0;
+        size_t cmdbuf_count = 0;
+        batches[batch_count++] = first.submitted;
+        for (u32 i = 0; i < first.count; ++i) {
+            cmdbufs[cmdbuf_count++] = first.cmdbufs[i];
+        }
+        SubmitInfo merged_info = std::move(first.info);
+        u64 merged_tick = first.tick;
+        u64 merged_gate_seq = first.req_present_seq;
+
+        if (submit_merge_enabled && can_merge_tail(merged_info)) {
+            const bool bypass = BbStats::loading_burst.load(std::memory_order_relaxed);
+            std::scoped_lock lk{pending_submits_mutex};
+            while (!pending_submits.empty() && batch_count < MaxMergedSubmits) {
+                const PendingSubmit& next = pending_submits.front();
+                if (cmdbuf_count + next.count > MaxMergedCmdBufs ||
+                    !next.info.before_submit.empty() || next.info.num_wait_semas != 0 ||
+                    next.info.mark_render_submit ||
+                    (merged_info.present_id != 0 && next.info.present_id != 0 &&
+                     merged_info.present_id != next.info.present_id)) {
+                    break;
+                }
+                const bool next_gate_ok =
+                    (next.req_present_seq == 0) || (next.req_present_seq <= merged_gate_seq) ||
+                    present_order_gate.IsSatisfied(next.req_present_seq, bypass);
+                if (!next_gate_ok) {
+                    break;
+                }
+                PendingSubmit taken = std::move(pending_submits.front());
+                pending_submits.pop_front();
+                batches[batch_count++] = taken.submitted;
+                for (u32 i = 0; i < taken.count; ++i) {
+                    cmdbufs[cmdbuf_count++] = taken.cmdbufs[i];
+                }
+                // `merged_info` previously only signaled `work_semaphore(old_tick)`, so adopting
+                // `taken.info`'s signal list, fence, and after_submit satisfies every earlier tick.
+                merged_info.signal_semas = taken.info.signal_semas;
+                merged_info.signal_ticks = taken.info.signal_ticks;
+                merged_info.num_signal_semas = taken.info.num_signal_semas;
+                merged_info.fence = taken.info.fence;
+                merged_info.after_submit = std::move(taken.info.after_submit);
+                if (merged_info.present_id == 0) {
+                    merged_info.present_id = taken.info.present_id;
+                }
+                merged_tick = taken.tick;
+                if (taken.req_present_seq > merged_gate_seq) {
+                    merged_gate_seq = taken.req_present_seq;
+                }
+                if (!can_merge_tail(merged_info)) {
+                    break;
+                }
+            }
+        }
+
+        ExecutePreparedSubmits({batches.data(), batch_count}, {cmdbufs.data(), cmdbuf_count},
+                               merged_info, merged_tick);
         {
             std::scoped_lock lk{pending_submits_mutex};
             pending_submits_busy = false;

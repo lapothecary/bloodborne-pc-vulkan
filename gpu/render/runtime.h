@@ -113,6 +113,8 @@ public:
     void ClearDepthStencilImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
                                 vk::ImageAspectFlags aspect,
                                 const vk::ClearDepthStencilValue& value);
+    /// Materializes any deferred lazy clear on `dst` into an immediate transfer clear.
+    void FlushPendingClear(VideoCore::Image* dst);
     void ClearDepthStencilQuadrants(VideoCore::Image* dst, vk::ImageView depth_view,
                                     const VideoCore::SubresourceRange& range,
                                     vk::ImageAspectFlags aspect,

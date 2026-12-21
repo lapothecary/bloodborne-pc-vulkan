@@ -1373,6 +1373,12 @@ void Rasterizer::BindNativeTextures(
             << 4);
         bool fast_ok = true;
         for (u32 i = 0; i < stage_img_cnt; ++i) {
+            if (i + 1u < stage_img_cnt) {
+                const u16 next_uid = static_cast<u16>(srvs[i + 1u].dw7_tag & 0xFFFFu);
+                if (next_uid != 0u) {
+                    __builtin_prefetch(&native_srv_fast_cache[next_uid], 0, 3);
+                }
+            }
             const auto& sb = srvs[i];
             const u32 dw7 = sb.dw7_tag;
             const u16 uid = static_cast<u16>(dw7 & 0xFFFFu);
@@ -1464,6 +1470,7 @@ void Rasterizer::BindNativeTextures(
                     const bool proxy_bypass =
                         reduced_proxies && !res.needs_native && img.scene_proxy;
                     if (img.image_uid == slow.found_uid && img.backing &&
+                        !img.backing->HasPendingClear() &&
                         img.backing == slow.view_memo.backing && !img.binding.needs_rebind &&
                         !img.binding.is_target && !prompt_bypass && !proxy_bypass &&
                         !VideoCore::True(img.flags & BadTier2Flags) &&
@@ -1768,6 +1775,7 @@ void Rasterizer::BindDirectTextures(
                         const bool proxy_bypass =
                             reduced_proxies && !res.needs_native && img.scene_proxy;
                         if (img.image_uid == slow.found_uid && img.backing &&
+                            !img.backing->HasPendingClear() &&
                             img.backing == slow.view_memo.backing && !img.binding.needs_rebind &&
                             !img.binding.is_target && !prompt_bypass && !proxy_bypass &&
                             !VideoCore::True(img.flags & BadTier2Flags) &&
@@ -2445,7 +2453,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* image
             continue;
         }
         auto& image = texture_cache.GetImageUntouched(entry.id);
-        if (entry.immutable_ro &&
+        if (entry.immutable_ro && !image.backing->HasPendingClear() &&
             image.backing->subresource_states.empty() &&
             image.backing->state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
             image.backing->state.access_mask == vk::AccessFlagBits2::eShaderRead) {

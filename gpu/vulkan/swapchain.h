@@ -147,6 +147,7 @@ private:
     void ChoosePresentMode();
     /// Extent, image count, transform and alpha mode from the surface's capabilities.
     void QuerySurface();
+    bool SurfaceSizeChanged() const;
     void Create(u32 width, u32 height);
     /// The views and semaphores (and the swapchain unless it is being retired).
     void DestroyResources();
