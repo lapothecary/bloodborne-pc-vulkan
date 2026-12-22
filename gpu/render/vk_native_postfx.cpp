@@ -1468,6 +1468,17 @@ bool NativePostFx::EnsureOpaqueHdrTarget(u32 hdr_w, u32 hdr_h) {
 
 void NativePostFx::CaptureOpaqueHdr(VideoCore::Image& hdr_image, vk::Image proxy_img,
                                     u32 proxy_w, u32 proxy_h) {
+    const auto& settings = BbSettings::Get();
+    // Must match ReleaseDisabledTargets() predicate: Fire Heat Haze only executes inside the
+    // Bloom pyramid, so never recreate opaque_hdr_half when Bloom is 0% (avoids 2x/frame
+    // scheduler.Finish() destroy/recreate ping-pong).
+    if (!BbSettings::NativePostFxActive() ||
+        !settings.effects[7].load(std::memory_order_relaxed) ||
+        !(settings.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f) ||
+        !settings.fire_heat_haze.load(std::memory_order_relaxed)) {
+        opaque_hdr_valid = false;
+        return;
+    }
     if (!EnsureInit()) {
         return;
     }

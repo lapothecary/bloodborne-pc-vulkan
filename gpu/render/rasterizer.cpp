@@ -5368,8 +5368,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
                 native_ssr_inputs.valid = false;
             }
-            if (BbSettings::NativePostFxActive() &&
-                s.fire_heat_haze.load(std::memory_order_relaxed)) {
+            const bool bloom_haze_active =
+                BbSettings::NativePostFxActive() &&
+                s.effects[7].load(std::memory_order_relaxed) &&
+                (s.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f) &&
+                s.fire_heat_haze.load(std::memory_order_relaxed);
+            if (bloom_haze_active) {
                 native_postfx->InvalidateOpaqueHdr();
                 heat_haze_capture_armed = true;
             } else {

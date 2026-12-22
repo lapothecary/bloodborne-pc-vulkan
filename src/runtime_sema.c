@@ -46,6 +46,7 @@ static inline void cpu_pause(void) {
 typedef struct Waiter {
     int32_t need, result;
     int done;
+    int sleeping;
     struct Waiter *next;
 } Waiter;
 
@@ -204,7 +205,7 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
         fprintf(stderr, "Runtime: blocking wait on semaphore %u (need %d, count %d)\n",
                 id, need, s->count);
     }
-    Waiter w = {.need = need, .result = 0, .done = 0, .next = NULL};
+    Waiter w = {.need = need, .result = 0, .done = 0, .sleeping = 0, .next = NULL};
     Waiter **tail = &s->first;
     while (*tail) tail = &(*tail)->next;
     *tail = &w;
@@ -244,6 +245,7 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
     if (!woke_fast) {
 #ifdef _WIN32
         if (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+            w.sleeping = 1;
             ++s->sleepers;
             while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
                 const uint32_t seq = __atomic_load_n(&s->wake_seq, __ATOMIC_SEQ_CST);
@@ -260,6 +262,7 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
                     ++s->timed_out;
                 }
             }
+            w.sleeping = 0;
             --s->sleepers;
             if (s->fast_streak > 0) --s->fast_streak;
         } else {
@@ -272,6 +275,7 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
             .tv_nsec = (long)(deadline % 1000000000ULL),
         };
         if (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+            w.sleeping = 1;
             ++s->sleepers;
             while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
                 int e = timeout ? pthread_cond_timedwait(&s->cond, &s->mtx, &end)
@@ -287,6 +291,7 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
                     host_check(e);
                 }
             }
+            w.sleeping = 0;
             --s->sleepers;
             if (s->fast_streak > 0) --s->fast_streak;
         } else {
@@ -331,7 +336,7 @@ static ABI int32_t sem_signal(uint32_t id, int32_t count) {
     }
     s->count += count;
     ++s->signaled;
-    int woken = 0;
+    int woken_sleepers = 0;
     Waiter **p = &s->first;
     while (*p) {
         Waiter *w = *p;
@@ -340,25 +345,29 @@ static ABI int32_t sem_signal(uint32_t id, int32_t count) {
         *p = w->next;
         w->result = 0;
         ++s->acquired;
+        if (w->sleeping) ++woken_sleepers;
         __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
-        ++woken;
     }
-    /* Capture wake kind & bump wake_seq under lock, then UNLOCK BEFORE waking waiters so woken
-       threads never immediately contend on lock_word and re-sleep (Windows futex convoy). */
-    const int wake_kind = (woken > 0 && s->sleepers > 0)
-                              ? ((woken == 1 && s->sleepers == 1) ? 1 : 2)
-                              : 0;
 #ifdef _WIN32
-    if (wake_kind != 0) {
+    /* Bump wake_seq under lock, then UNLOCK BEFORE waking waiters to avoid Windows futex lock
+       convoy. Always use wake_all (not wake_one) once unlocked so a spinning waiter that enters
+       WaitOnAddress during the unlock window can never steal the sole wakeup from the done waiter.
+       Sema slots are immortal (never freed), so &s->wake_seq stays valid after SEMA_UNLOCK. */
+    if (woken_sleepers > 0) {
         __atomic_fetch_add(&s->wake_seq, 1, __ATOMIC_SEQ_CST);
     }
     SEMA_UNLOCK(s);
-    if (wake_kind == 1) bb_win32_wake_one_u32(&s->wake_seq);
-    else if (wake_kind == 2) bb_win32_wake_all_u32(&s->wake_seq);
+    if (woken_sleepers > 0) {
+        bb_win32_wake_all_u32(&s->wake_seq);
+    }
 #else
+    /* Keep pthread_cond_signal/broadcast inside SEMA_LOCK on Linux: glibc wait-morphing avoids
+       convoy AND guarantees no spinning waiter can enter pthread_cond_wait and steal signal(). */
+    if (woken_sleepers > 0) {
+        if (woken_sleepers == 1 && s->sleepers == 1) host_check(pthread_cond_signal(&s->cond));
+        else host_check(pthread_cond_broadcast(&s->cond));
+    }
     SEMA_UNLOCK(s);
-    if (wake_kind == 1) host_check(pthread_cond_signal(&s->cond));
-    else if (wake_kind == 2) host_check(pthread_cond_broadcast(&s->cond));
 #endif
     return 0;
 }
