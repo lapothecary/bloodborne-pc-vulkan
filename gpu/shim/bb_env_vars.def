@@ -301,6 +301,7 @@ BB_ENV(BB_THREAD_TOPOLOGY, TUNING, "=1 / 0: hardware L3/CCD/Hybrid CPU topology 
 BB_ENV(BB_WINDOW_MODE, SETTING, "=fullscreen / borderless / windowed: startup window mode")
 BB_ENV(BB_UFFD, TUNING, "=0 / 1: Linux userfaultfd write tracking")
 BB_ENV(BB_PREUPLOAD, TUNING, "=0 / 1 / 2: background upload of guest GPU memory")
+BB_ENV(BB_PREWARM_SYNC, TUNING, "=1: finish V4.2 shader prewarm and UI SFX decode synchronously before entering guest code")
 BB_ENV(BB_CSV_LOG, DEBUG, "=1: write per-frame .frames.csv and .readbacks.csv logs")
 BB_ENV(BB_CULL_LOG, DEBUG, "=1: log [BB-CULL] occlusion culling stats every 600 frames instead of once")
 BB_ENV(BB_HUD_LOG_SEC, TUNING, "=N (default 15): seconds between [HUD Telemetry] stdout log blocks")

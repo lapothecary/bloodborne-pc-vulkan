@@ -625,7 +625,12 @@ bool EnsureAudioStreamLocked() {
 
 void Init() {
     std::call_once(g_init_once, [] {
-        std::thread(LoadAllClipsWorker).detach();
+        const char* sync_env = std::getenv("BB_PREWARM_SYNC");
+        if (sync_env && sync_env[0] == '1') {
+            LoadAllClipsWorker();
+        } else {
+            std::thread(LoadAllClipsWorker).detach();
+        }
     });
 }
 
