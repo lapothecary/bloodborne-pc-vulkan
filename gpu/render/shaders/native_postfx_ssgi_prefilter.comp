@@ -328,7 +328,9 @@ void main() {
             if (stat_w > 0.25) {
                 const vec3 mu = m1 / stat_w;
                 const vec3 sigma = sqrt(max(m2 / stat_w - mu * mu, vec3(0.0)));
-                c_use.rgb = min(center.rgb, mu + sigma * 2.4 + vec3(0.18));
+                // Relative dark-wall firefly floor prevents isolated bright hits from surviving
+                // on near-black walls at high SSGI gain (e.g. 200%) while preserving lit bounce.
+                c_use.rgb = min(center.rgb, mu + sigma * 2.4 + max(mu * 0.45, vec3(0.012)));
             }
             const vec4 out_val = (c_use + nb_acc) / (1.0 + nb_w);
             imageStore(dst_mip0, p, max(out_val, vec4(0.0)));
@@ -336,12 +338,17 @@ void main() {
         }
 
         const ivec2 ortho[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-        vec4 nb_acc = vec4(0.0);
-        float nb_w = 0.0;
+        vec4 s_arr[4];
+        float w_arr[4];
+        float l_arr[4];
+        int valid_cnt = 0;
         float best_score = 1e9;
         vec4 best_val = vec4(0.0);
 
         for (int i = 0; i < 4; ++i) {
+            w_arr[i] = 0.0;
+            l_arr[i] = -1.0;
+            s_arr[i] = vec4(0.0);
             const ivec2 q = p + ortho[i];
             if (q.x < 0 || q.x > max_p.x || q.y < 0 || q.y > max_p.y) {
                 continue;
@@ -368,8 +375,41 @@ void main() {
             }
             const float w = exp(-dz * dz * 32.0) * max(nw, 0.01);
             if (w > 1e-4) {
-                nb_acc += s * w;
-                nb_w += w;
+                s_arr[i] = s;
+                w_arr[i] = w;
+                l_arr[i] = Luma(s.rgb);
+                ++valid_cnt;
+            }
+        }
+
+        // Suppress a single isolated raw firefly among the 4 orthogonal traced taps so it cannot
+        // stamp a 3x3 bright block on dark surfaces before the A-Trous pass.
+        if (valid_cnt >= 3) {
+            int max_i = -1;
+            float max_l = -1.0;
+            for (int i = 0; i < 4; ++i) {
+                if (w_arr[i] > 0.0 && l_arr[i] > max_l) {
+                    max_l = l_arr[i];
+                    max_i = i;
+                }
+            }
+            if (max_i >= 0) {
+                vec3 max_other = vec3(0.0);
+                for (int i = 0; i < 4; ++i) {
+                    if (i != max_i && w_arr[i] > 0.0) {
+                        max_other = max(max_other, s_arr[i].rgb);
+                    }
+                }
+                s_arr[max_i].rgb = min(s_arr[max_i].rgb, max_other * 1.65 + vec3(0.012));
+            }
+        }
+
+        vec4 nb_acc = vec4(0.0);
+        float nb_w = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            if (w_arr[i] > 0.0) {
+                nb_acc += s_arr[i] * w_arr[i];
+                nb_w += w_arr[i];
             }
         }
 
@@ -378,10 +418,10 @@ void main() {
         return;
     }
 
-    // Mode 3: Full Half-Res Depth + OctNormal 3x3 A-Trous Pass 2 (stride = 3).
-    // Wide velvety diffuse room smoothing using L2-resident RG16F half-res normals.
+    // Mode 3: Full Half-Res Depth + OctNormal 3x3 A-Trous Pass 2 (stride = 2).
+    // Circular Gaussian kernel avoids gap-free box tiling of isolated bright taps on dark walls.
     const vec4 center = texelFetch(src_tex0, p, 0);
-    const float k_w[3] = float[3](0.65, 1.0, 0.65);
+    const float k_w[3] = float[3](0.35, 1.0, 0.35);
     vec4 nb_acc = vec4(0.0);
     float nb_w = 0.0;
 
@@ -390,7 +430,7 @@ void main() {
             if (dx == 0 && dy == 0) {
                 continue;
             }
-            const ivec2 q = clamp(p + ivec2(dx, dy) * 3, ivec2(0), max_p);
+            const ivec2 q = clamp(p + ivec2(dx, dy) * 2, ivec2(0), max_p);
             const float inv_d_q = texelFetch(src_tex1, q, 0).a;
             if (inv_d_q <= 5e-5) {
                 continue;
