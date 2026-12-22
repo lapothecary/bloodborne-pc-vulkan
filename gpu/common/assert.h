@@ -14,6 +14,10 @@ BB_HOST_EXPORT void assert_fail_impl();
 /// Marks intentional user-initiated process exit so background worker threads tearing down
 /// alongside ExitProcess/_Exit do not emit spurious logs/crash-assert.log reports.
 BB_HOST_EXPORT void bb_mark_clean_shutdown() noexcept;
+/// Optional hooks registered by BbCrashBlackBox so clean exits & assert reports update
+/// the out-of-process shared-memory Flight Recorder without adding link dependencies to tests.
+BB_HOST_EXPORT void bb_register_crash_hooks(void (*on_clean_shutdown)() noexcept,
+                                            void (*on_assert_written)(const char*) noexcept) noexcept;
 
 #define ASSERT(cond)                                                                               \
     do {                                                                                           \

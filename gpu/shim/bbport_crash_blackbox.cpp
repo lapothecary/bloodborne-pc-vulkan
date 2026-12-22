@@ -8,6 +8,7 @@
 #endif
 
 #include "bbport_crash_blackbox.h"
+#include "bbport_crash_shm.h"
 #if __has_include("bb_build_version.h")
 #include "bb_build_version.h"
 #endif
@@ -20,6 +21,7 @@
 
 #include "bb_env.h"
 #include "bb_golden_engine.h"
+#include "common/assert.h"
 
 #include <algorithm>
 #include <array>
@@ -57,6 +59,7 @@
 
 #ifndef _WIN32
 #include <cxxabi.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #endif
 
@@ -115,6 +118,95 @@ std::atomic<float> g_player_z{0.0f};
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_crash_in_progress{false};
 std::atomic<std::uint32_t> g_crash_owner_tid{0};
+std::atomic<BbCrashShm::Block*> g_shm_block{nullptr};
+
+void InitCrashShm() noexcept {
+    if (g_shm_block.load(std::memory_order_acquire) != nullptr) {
+        return;
+    }
+    BbCrashShm::Block* mapped = nullptr;
+#ifdef _WIN32
+    if (const char* name = bb_env("BB_CRASH_SHM_NAME"); name && name[0] != '\0') {
+        HANDLE h = ::OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
+        if (h) {
+            void* view = ::MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(BbCrashShm::Block));
+            ::CloseHandle(h);
+            if (view) {
+                mapped = static_cast<BbCrashShm::Block*>(view);
+            }
+        }
+    }
+    if (!mapped) {
+        if (const char* path = bb_env("BB_CRASH_SHM_FILE"); path && path[0] != '\0') {
+            HANDLE f = ::CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz{};
+                sz.QuadPart = static_cast<LONGLONG>(sizeof(BbCrashShm::Block));
+                ::SetFilePointerEx(f, sz, nullptr, FILE_BEGIN);
+                ::SetEndOfFile(f);
+                HANDLE h = ::CreateFileMappingA(f, nullptr, PAGE_READWRITE, 0,
+                                                static_cast<DWORD>(sizeof(BbCrashShm::Block)),
+                                                nullptr);
+                ::CloseHandle(f);
+                if (h) {
+                    void* view =
+                        ::MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(BbCrashShm::Block));
+                    ::CloseHandle(h);
+                    if (view) {
+                        mapped = static_cast<BbCrashShm::Block*>(view);
+                    }
+                }
+            }
+        }
+    }
+#else
+    if (const char* path = bb_env("BB_CRASH_SHM_FILE"); path && path[0] != '\0') {
+        const int fd = ::open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            if (::ftruncate(fd, static_cast<off_t>(sizeof(BbCrashShm::Block))) == 0) {
+                void* view = ::mmap(nullptr, sizeof(BbCrashShm::Block), PROT_READ | PROT_WRITE,
+                                    MAP_SHARED, fd, 0);
+                if (view != MAP_FAILED) {
+                    mapped = static_cast<BbCrashShm::Block*>(view);
+                }
+            }
+            ::close(fd);
+        }
+    }
+#endif
+    if (!mapped) {
+        return;
+    }
+    std::memset(mapped, 0, sizeof(BbCrashShm::Block));
+    mapped->version = BbCrashShm::kVersion;
+#ifdef _WIN32
+    mapped->pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+#else
+    mapped->pid = static_cast<std::uint32_t>(::getpid());
+#endif
+    mapped->boot_unix_sec = static_cast<std::uint64_t>(std::time(nullptr));
+    std::snprintf(mapped->build_tag, sizeof(mapped->build_tag), "%s", BB_BUILD_TAG);
+    std::snprintf(mapped->build_commit, sizeof(mapped->build_commit), "%s", BB_BUILD_COMMIT);
+    __atomic_store_n(&mapped->magic, BbCrashShm::kMagic, __ATOMIC_RELEASE);
+    g_shm_block.store(mapped, std::memory_order_release);
+}
+
+void MarkShmCleanShutdown() noexcept {
+    if (auto* shm = g_shm_block.load(std::memory_order_acquire)) {
+        __atomic_store_n(&shm->clean_exit, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+void MarkShmReportWritten(const char* path) noexcept {
+    if (auto* shm = g_shm_block.load(std::memory_order_acquire)) {
+        if (path && path[0] != '\0') {
+            std::snprintf(shm->last_report_path, sizeof(shm->last_report_path), "%s", path);
+        }
+        __atomic_store_n(&shm->in_process_report_written, 1u, __ATOMIC_RELEASE);
+    }
+}
 
 #ifndef _WIN32
 // Static demangle scratch buffer (only touched while g_crash_in_progress == true)
@@ -1227,12 +1319,15 @@ void ArmWin32CrashHandlersLocked() noexcept {
 // ============================================================================
 void Initialize() noexcept {
     if (!g_initialized.exchange(true, std::memory_order_acq_rel)) {
+        InitCrashShm();
+        bb_register_crash_hooks(&MarkShmCleanShutdown, &MarkShmReportWritten);
         runtime_set_flight_recorder(&bbgpu_flight_record);
         std::set_terminate(BbTerminateHandler);
 #ifdef _WIN32
         ArmWin32CrashHandlersLocked();
 #endif
-        RecordEvent("INIT", "Crash Black-Box V2 (terminate + Win32 SEH/SIGABRT/UCRT/stack-overflow) armed");
+        RecordEvent("INIT",
+                    "Crash Black-Box V3 (SHM watcher + VEH self-exe + UCRT/SEH/altstack) armed");
     }
 }
 
@@ -1297,6 +1392,19 @@ void RecordEvent(const char* category, const char* detail) noexcept {
     std::snprintf(slot.category, sizeof(slot.category), "%s", category);
     std::snprintf(slot.detail, sizeof(slot.detail), "%s", detail);
     slot.seq.store(write_seq, std::memory_order_release); // Even: committed
+
+    if (auto* shm = g_shm_block.load(std::memory_order_acquire)) {
+        auto& dst = shm->entries[ticket & (BbCrashShm::kFlightCap - 1u)];
+        __atomic_store_n(&dst.seq, write_seq - 1ULL, __ATOMIC_RELEASE);
+        dst.time_us = slot.time_us;
+        dst.frame = slot.frame;
+        dst.tid = slot.tid;
+        std::memcpy(dst.thread, slot.thread, sizeof(dst.thread));
+        std::memcpy(dst.category, slot.category, sizeof(dst.category));
+        std::memcpy(dst.detail, slot.detail, sizeof(dst.detail));
+        __atomic_store_n(&dst.seq, write_seq, __ATOMIC_RELEASE);
+        __atomic_store_n(&shm->flight_write_idx, ticket + 1ULL, __ATOMIC_RELEASE);
+    }
 }
 
 void RecordEventFmt(const char* category, const char* fmt, ...) noexcept {
@@ -1316,12 +1424,24 @@ void UpdatePlayerPosition(float x, float y, float z) noexcept {
         g_player_y.store(y, std::memory_order_relaxed);
         g_player_z.store(z, std::memory_order_relaxed);
         g_has_player_pos.store(true, std::memory_order_relaxed);
+        if (auto* shm = g_shm_block.load(std::memory_order_acquire)) {
+            shm->player_x = x;
+            shm->player_y = y;
+            shm->player_z = z;
+            __atomic_store_n(&shm->has_player_pos, 1u, __ATOMIC_RELEASE);
+        }
     }
-    g_frame_counter.fetch_add(1, std::memory_order_relaxed);
+    const std::uint32_t f = g_frame_counter.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (auto* shm = g_shm_block.load(std::memory_order_acquire)) {
+        __atomic_store_n(&shm->frame_counter, f, __ATOMIC_RELAXED);
+    }
 }
 
 void NoteFrameTick() noexcept {
-    g_frame_counter.fetch_add(1, std::memory_order_relaxed);
+    const std::uint32_t f = g_frame_counter.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (auto* shm = g_shm_block.load(std::memory_order_acquire)) {
+        __atomic_store_n(&shm->frame_counter, f, __ATOMIC_RELAXED);
+    }
 }
 
 // ============================================================================
@@ -2014,6 +2134,7 @@ void WriteCrashReport(int sig, const void* fault_addr, void* ucontext_ptr,
         sink.Printf("================================================================================\n");
     }
     sink.FlushAndClose();
+    MarkShmReportWritten(sink.file_path);
 }
 
 } // namespace BbCrashBlackBox

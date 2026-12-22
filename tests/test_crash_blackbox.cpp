@@ -11,6 +11,7 @@
 #include "gpu/bbgpu.h"
 #include "gpu/shim/bb_golden_engine.h"
 #include "gpu/shim/bbport_crash_blackbox.h"
+#include "gpu/shim/bbport_crash_shm.h"
 
 #include <cassert>
 #include <cstdint>
@@ -30,6 +31,8 @@ int main() {
     fs::remove_all(temp_data);
     fs::create_directories(temp_data);
     setenv("BB_DATA_DIR", temp_data.string().c_str(), 1);
+    const fs::path shm_file = temp_data / "crash_shm.bin";
+    setenv("BB_CRASH_SHM_FILE", shm_file.string().c_str(), 1);
 
     // 1. Initialize & record realistic Flight Recorder events
     BbCrashBlackBox::Initialize();
@@ -146,7 +149,35 @@ int main() {
     assert(report.find("/app0/chr/c2200.chrbnd.dcx") != std::string::npos);
     assert(report.find("/savedata0/userdata0000") != std::string::npos);
 
+    // 6. Verify Shared-Memory Flight Recorder mirror (`BB_CRASH_SHM_FILE`) for out-of-process watchers
+    assert(fs::is_regular_file(shm_file));
+    assert(fs::file_size(shm_file) == sizeof(BbCrashShm::Block));
+    BbCrashShm::Block shm_copy{};
+    {
+        std::ifstream shm_in(shm_file, std::ios::binary);
+        shm_in.read(reinterpret_cast<char*>(&shm_copy), sizeof(shm_copy));
+        assert(shm_in.gcount() == static_cast<std::streamsize>(sizeof(shm_copy)));
+    }
+    assert(shm_copy.magic == BbCrashShm::kMagic);
+    assert(shm_copy.version == BbCrashShm::kVersion);
+    assert(shm_copy.has_player_pos == 1u);
+    assert(shm_copy.player_x == -142.50f && shm_copy.player_y == -18.25f && shm_copy.player_z == 312.75f);
+    assert(shm_copy.in_process_report_written == 1u);
+    assert(shm_copy.clean_exit == 0u);
+    assert(shm_copy.flight_write_idx >= 5u);
+    bool found_file_open = false;
+    for (const auto& ev : shm_copy.entries) {
+        if (ev.seq != 0u && (ev.seq & 1u) == 0u &&
+            std::strcmp(ev.category, "FILE_OPEN") == 0 &&
+            std::strstr(ev.detail, "c2200.chrbnd.dcx") != nullptr) {
+            found_file_open = true;
+            break;
+        }
+    }
+    assert(found_file_open);
+    assert(std::strstr(shm_copy.last_report_path, "crash-") != nullptr);
+
     fs::remove_all(temp_data);
-    std::puts("PASS: Crash Black-Box verified (symbolizer + DLRegularHeap corruption detector + Flight Recorder + logs/crash-*.log)");
+    std::puts("PASS: Crash Black-Box verified (symbolizer + DLRegularHeap corruption detector + Flight Recorder + SHM mirror + logs/crash-*.log)");
     return 0;
 }

@@ -241,6 +241,10 @@ static void patch_guest_tls(const Segment *segments, uint64_t ns) {
     printf("Runtime: %" PRIu64 " guest thread pointer loads read TEB TLS slot %d\n",patched,bb_guest_tls_slot());
 }
 #endif
+static uintptr_t exe_base;
+#ifdef _WIN32
+static size_t exe_image_size;
+#endif
 static void fault(int sig, siginfo_t *info, void *context) {
     void *fault_addr = info ? info->si_addr : NULL;
     /* GPU page tracking (write-protected guest pages) is resolved first. */
@@ -260,18 +264,24 @@ static void fault(int sig, siginfo_t *info, void *context) {
      * BEFORE DLL-owned VEHs and frame-based SEH (`__try`/`__except`). Drivers such as NVIDIA
      * `nvgpucomp64.dll` (Blackwell 621.xx) and Win32 system DLLs may legally rely on SEH/VEH to
      * commit demand-paged `MEM_RESERVE | PAGE_NOACCESS` virtual arenas or handle internal probes.
-     * For any non-guest exception (excluding `SIGABRT` / `STATUS_HEAP_CORRUPTION`, which bypasses
-     * `SetUnhandledExceptionFilter`), yield to Windows SEH (`EXCEPTION_CONTINUE_SEARCH`):
-     *   - If the DLL handles it, execution resumes seamlessly without crashing (Issue #31).
-     *   - If truly unhandled, `SetUnhandledExceptionFilter` (`BbWin32UnhandledExceptionFilter`)
-     *     writes the complete Crash Black-Box V2 report (`logs/crash-*.log`). */
+     *
+     * Capture faults inside EITHER:
+     *   1. Guest `eboot.bin` (`image .. image + image_mapped_size`), OR
+     *   2. Our own host `Bloodborne.exe` (`exe_base .. exe_base + exe_image_size`, which never
+     *      uses SEH demand-paging — only C++ exceptions `0xE06D7363`, already ignored by VEH).
+     * Yield ONLY external DLL exceptions (excluding `SIGABRT` / `STATUS_HEAP_CORRUPTION`) to
+     * Windows SEH (`EXCEPTION_CONTINUE_SEARCH`) so GPU driver SEH continues working (Issue #31)
+     * while any unhandled DLL crash falls through to `BbWin32UnhandledExceptionFilter`. */
     {
         ucontext_t *uc_win = (ucontext_t *)context;
         const uintptr_t rip_win = uc_win ? (uintptr_t)uc_win->uc_mcontext.gregs[REG_RIP] : 0u;
         const uintptr_t img_lo  = (uintptr_t)image;
         const uintptr_t img_hi  = image ? (img_lo + (uintptr_t)image_mapped_size) : 0u;
+        const uintptr_t exe_lo  = exe_base;
+        const uintptr_t exe_hi  = (exe_base && exe_image_size) ? (exe_base + exe_image_size) : 0u;
         const int in_guest_code = (image != NULL && rip_win >= img_lo && rip_win < img_hi);
-        if (!in_guest_code && sig != SIGABRT) {
+        const int in_self_exe   = (exe_lo != 0u && rip_win >= exe_lo && rip_win < exe_hi);
+        if (!in_guest_code && !in_self_exe && sig != SIGABRT) {
             bb_win32_sigaction_pass_to_seh();
             return;
         }
@@ -316,7 +326,6 @@ static void fault(int sig, siginfo_t *info, void *context) {
     if (gpu_enabled) bbgpu_dump_guest_writes(context);
     _exit(128 + sig);
 }
-static uintptr_t exe_base;
 #ifndef _WIN32
 static uintptr_t gpu_base;
 /* Watchdog: dump RIP and the rbp frame chain of every thread (guest offsets
@@ -651,12 +660,41 @@ int main(int argc, char **argv) {
     }
     bbgpu_register_kernel();
     page_size = (size_t)sysconf(_SC_PAGESIZE);
-    struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
+#ifndef _WIN32
+    {
+        /* Alternate signal stack (64 KiB) so Linux stack overflows still run fault() & Black-Box. */
+        static unsigned char main_altstack[65536] __attribute__((aligned(16)));
+        stack_t ss = { .ss_sp = main_altstack, .ss_flags = 0, .ss_size = sizeof(main_altstack) };
+        (void)sigaltstack(&ss, NULL);
+    }
+#endif
+    Dl_info self_info;
+    if (dladdr((void *)main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
+#ifdef _WIN32
+    {
+        HMODULE hmod = GetModuleHandleW(NULL);
+        if (hmod) {
+            const unsigned char *base = (const unsigned char *)hmod;
+            const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 0x10000) {
+                const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+                if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                    exe_base = (uintptr_t)base;
+                    exe_image_size = (size_t)nt->OptionalHeader.SizeOfImage;
+                }
+            }
+        }
+    }
+#endif
+    struct sigaction sa = {0}; sa.sa_sigaction = fault;
+#ifndef _WIN32
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+#else
+    sa.sa_flags = SA_SIGINFO;
+#endif
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
-    Dl_info self_info;
-    if (dladdr((void *)main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
 #ifndef _WIN32
     Dl_info gpu_info;
     if (dladdr((void *)bbgpu_register_kernel,&gpu_info)) gpu_base=(uintptr_t)gpu_info.dli_fbase;

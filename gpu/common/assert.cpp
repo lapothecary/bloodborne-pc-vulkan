@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -21,9 +22,20 @@ extern "C" __attribute__((weak)) volatile int runtime_restarting; // absent in t
 
 bool g_bb_assert_throws = false;
 static std::atomic<bool> g_bb_clean_shutdown{false};
+static std::atomic<void (*)() noexcept> g_clean_shutdown_hook{nullptr};
+static std::atomic<void (*)(const char*) noexcept> g_assert_written_hook{nullptr};
+
+void bb_register_crash_hooks(void (*on_clean_shutdown)() noexcept,
+                             void (*on_assert_written)(const char*) noexcept) noexcept {
+    g_clean_shutdown_hook.store(on_clean_shutdown, std::memory_order_release);
+    g_assert_written_hook.store(on_assert_written, std::memory_order_release);
+}
 
 void bb_mark_clean_shutdown() noexcept {
     g_bb_clean_shutdown.store(true, std::memory_order_release);
+    if (auto fn = g_clean_shutdown_hook.load(std::memory_order_acquire)) {
+        fn();
+    }
 }
 
 void assert_fail_impl() {
@@ -43,17 +55,39 @@ void assert_fail_impl() {
     std::fputs("Assertion call stack:\n", stderr);
     backtrace_symbols_fd(frames, depth, STDERR_FILENO);
     std::fputs("STOP: GPU library assertion failed (see GPU log above)\n", stderr);
+    std::fflush(stderr);
+    char dir_buf[896]{};
+    char path_buf[1024]{};
+    const char* data_dir = std::getenv("BB_DATA_DIR");
+    if (data_dir && data_dir[0] != '\0') {
+        std::snprintf(dir_buf, sizeof(dir_buf), "%s/logs", data_dir);
+    } else {
+        std::snprintf(dir_buf, sizeof(dir_buf), "logs");
+    }
 #ifdef _WIN32
-    ::mkdir("logs");
+    ::mkdir(dir_buf);
 #else
-    ::mkdir("logs", 0755);
+    ::mkdir(dir_buf, 0755);
 #endif
-    const int log_fd = ::open("logs/crash-assert.log", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    std::snprintf(path_buf, sizeof(path_buf), "%s/crash-assert.log", dir_buf);
+    int log_fd = ::open(path_buf, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (log_fd < 0 && std::strcmp(dir_buf, "logs") != 0) {
+#ifdef _WIN32
+        ::mkdir("logs");
+#else
+        ::mkdir("logs", 0755);
+#endif
+        std::snprintf(path_buf, sizeof(path_buf), "logs/crash-assert.log");
+        log_fd = ::open(path_buf, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    }
     if (log_fd >= 0) {
         const char hdr[] = "STOP: GPU library assertion failed\nAssertion call stack:\n";
         (void)::write(log_fd, hdr, sizeof(hdr) - 1);
         backtrace_symbols_fd(frames, depth, log_fd);
         ::close(log_fd);
+        if (auto fn = g_assert_written_hook.load(std::memory_order_acquire)) {
+            fn(path_buf);
+        }
     }
     std::_Exit(23);
 }

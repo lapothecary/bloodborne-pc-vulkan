@@ -570,15 +570,104 @@ if [[ ${BB_ONLINE:-0} == 1 ]]; then
     bb_heal_net_module "${BB_NET_MODULE:-}"
 fi
 probe_args=("$out/boot-linked.bin" --content-profile "$out/content.bin" --patches "$out/patches.bin" --app0 "$game" --user "${BB_USER_DIR:-$data/user}" --timeout "${BB_TIMEOUT:-0}" "$@")
-if [[ -n ${mod_game:-} ]]; then
-    "$probe" "${probe_args[@]}" &
-    mod_pid=$!
-    trap 'kill -TERM "$mod_pid" 2>/dev/null || true' TERM INT
-    mod_status=0
-    wait "$mod_pid" || mod_status=$?
-    # An interrupted wait must finish the child before removing its mounted view.
-    if kill -0 "$mod_pid" 2>/dev/null; then wait "$mod_pid" || mod_status=$?; fi
-    exit "$mod_status"
+bb_shm_file=""
+if [[ ${BB_NO_CRASH_WATCHER:-0} != 1 ]]; then
+    if [[ -d /dev/shm && -w /dev/shm ]]; then
+        bb_shm_file="/dev/shm/bb_crash_shm_$$.bin"
+    else
+        bb_shm_file="/tmp/bb_crash_shm_$$.bin"
+    fi
+    export BB_CRASH_SHM_FILE="$bb_shm_file"
 fi
-exec "$probe" "${probe_args[@]}"
+bb_report_external_crash() {
+    local code=$1
+    local shm=$2
+    local logs_dir="$data/logs"
+    [[ -n $shm && -f $shm && $code -ne 0 ]] || return 0
+    command -v "$PYTHON" >/dev/null 2>&1 || return 0
+    "$PYTHON" - "$code" "$shm" "$logs_dir" <<'BB_CRASH_EOF' || true
+import datetime, os, signal, struct, sys
+
+code = int(sys.argv[1])
+shm_path = sys.argv[2]
+logs_dir = sys.argv[3]
+try:
+    raw = open(shm_path, "rb").read()
+except OSError:
+    sys.exit(0)
+if len(raw) < 512 + 128 * 256:
+    sys.exit(0)
+magic, ver, pid, boot_sec, clean_exit, in_proc, frame_cnt, has_pos, px, py, pz, _, write_idx = struct.unpack_from(
+    "<QIIQIIIIfffIQ", raw, 0
+)
+if magic != 0x4242435253484D31 or ver != 1:
+    sys.exit(0)
+if clean_exit != 0 or in_proc != 0:
+    sys.exit(0)
+
+def cstr(b):
+    i = b.find(b"\x00")
+    return (b[:i] if i >= 0 else b).decode("utf-8", "replace")
+
+tag = cstr(raw[64:96]) or "unknown"
+commit = cstr(raw[96:128]) or "unknown"
+sig_note = ""
+if code > 128:
+    sig_num = code - 128
+    try:
+        sig_name = signal.Signals(sig_num).name
+    except ValueError:
+        sig_name = f"SIG({sig_num})"
+    sig_note = f" ({sig_name}" + (" - possible OOM killer or external kill)" if sig_num == 9 else ")")
+elif code == 23:
+    sig_note = " (BBGPU_ASSERTION_FAILED)"
+
+os.makedirs(logs_dir, exist_ok=True)
+stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+out_path = os.path.join(logs_dir, f"crash-external-{stamp}.log")
+entries = []
+for i in range(128):
+    off = 512 + i * 256
+    seq, t_us, fr, tid = struct.unpack_from("<QQII", raw, off)
+    if seq != 0 and (seq & 1) == 0:
+        th = cstr(raw[off + 24 : off + 44])
+        cat = cstr(raw[off + 44 : off + 60])
+        det = cstr(raw[off + 60 : off + 228])
+        entries.append((seq, t_us, fr, tid, th, cat, det))
+entries.sort(key=lambda x: x[0])
+
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write("=" * 80 + "\n")
+    f.write("  BLOODBORNE PC VULKAN — OUT-OF-PROCESS CRASH BLACK-BOX V3 (LINUX)\n")
+    f.write("=" * 80 + "\n")
+    f.write(f"  Exit Code   : {code}{sig_note}\n")
+    f.write(f"  Process PID : {pid}\n")
+    f.write(f"  Build       : {tag} (commit {commit})\n")
+    f.write(f"  Last Frame  : {frame_cnt}\n")
+    if has_pos:
+        f.write(f"  Player Pos  : ({px:.2f}, {py:.2f}, {pz:.2f})\n")
+    f.write("  Note        : Process terminated without an in-process crash report\n")
+    f.write("                (typical for SIGKILL / OOM killer, driver abort, or stack overflow).\n")
+    f.write("\n" + "-" * 80 + "\n")
+    f.write("  SHARED-MEMORY FLIGHT RECORDER (LAST 128 EVENTS, OLDEST -> NEWEST)\n")
+    f.write("-" * 80 + "\n")
+    for seq, t_us, fr, tid, th, cat, det in entries:
+        f.write(f"  [+{t_us/1e6:8.3f}s f={fr:<6d} tid={tid:<6d} {th:<16.16s}] {cat:<12.12s} {det}\n")
+    f.write("=" * 80 + "\n")
+sys.stderr.write(f"\n[BB-WATCHER] ABNORMAL EXIT: code={code}{sig_note} -> saved {out_path}\n")
+BB_CRASH_EOF
+}
+
+"$probe" "${probe_args[@]}" &
+bb_child_pid=$!
+trap 'kill -TERM "$bb_child_pid" 2>/dev/null || true' TERM INT
+bb_status=0
+wait "$bb_child_pid" || bb_status=$?
+# An interrupted wait must finish the child before removing overlays or SHM.
+if kill -0 "$bb_child_pid" 2>/dev/null; then wait "$bb_child_pid" || bb_status=$?; fi
+if [[ $bb_status -ne 0 && -n $bb_shm_file ]]; then
+    bb_report_external_crash "$bb_status" "$bb_shm_file"
+fi
+[[ -n $bb_shm_file ]] && rm -f "$bb_shm_file" 2>/dev/null || true
+exit "$bb_status"
 # Release v1.1.1

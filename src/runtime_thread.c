@@ -17,7 +17,10 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <signal.h>
 #include <asm/prctl.h>
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
@@ -304,12 +307,26 @@ static void *host_start(void *p) {
     runtime_re_watch_thread();
     set_host_name(t->name);
 #ifdef _WIN32
+    {
+        ULONG stack_guarantee = 65536;
+        SetThreadStackGuarantee(&stack_guarantee);
+    }
     /* winpthreads ignores a given stack: the guest runs on its low one, fully committed (the
      * game's frames skip Windows' guard pages). */
     if (t->stack_memory) bb_run_on_stack(run_guest,t,t->stack_memory,t->stack_memory+t->stack_bytes);
     else run_guest(t);
 #else
+    void *alt_mem = mmap(NULL, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (alt_mem != MAP_FAILED) {
+        stack_t ss = { .ss_sp = alt_mem, .ss_flags = 0, .ss_size = 65536 };
+        (void)sigaltstack(&ss, NULL);
+    }
     run_guest(t);
+    if (alt_mem != MAP_FAILED) {
+        stack_t dis = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
+        (void)sigaltstack(&dis, NULL);
+        munmap(alt_mem, 65536);
+    }
 #endif
     runtime_thread_keys_cleanup();
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);

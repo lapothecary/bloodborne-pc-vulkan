@@ -17,8 +17,12 @@ int main() { return 0; }
 #include <windows.h>
 #include <shellapi.h>
 
+#include "../gpu/shim/bbport_crash_shm.h"
+
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <cwchar>
 #include <filesystem>
@@ -440,6 +444,34 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     HANDLE hLog = OpenTimestampedLog(data_dir);
 
+    // Crash Black-Box V3 (Out-of-Process Crash Monitor): allocate a 33 KiB shared-memory
+    // Flight Recorder visible to both `bin\Bloodborne.exe` and this sleeping watcher process.
+    // Even if Windows kills the game instantaneously (`0xC0000409 __fastfail`, `0xC0000374` heap
+    // corruption, driver abort, or stolen UEF), we catch the exact exit code, query Windows
+    // Application Event Log ID 1000 (faulting DLL + offset), and dump the last 128 Flight Events.
+    const bool watch_crashes = !EnvEquals(L"BB_NO_CRASH_WATCHER", L"1");
+    HANDLE hShm = nullptr;
+    BbCrashShm::Block* shm_block = nullptr;
+    if (watch_crashes) {
+        wchar_t shm_name[128]{};
+        std::swprintf(shm_name, std::size(shm_name), L"Local\\BbVulkanCrashShm_%lu_%llu",
+                      static_cast<unsigned long>(GetCurrentProcessId()),
+                      static_cast<unsigned long long>(GetTickCount64()));
+        hShm = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                  static_cast<DWORD>(sizeof(BbCrashShm::Block)), shm_name);
+        if (hShm) {
+            void* view = MapViewOfFile(hShm, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(BbCrashShm::Block));
+            if (view) {
+                shm_block = static_cast<BbCrashShm::Block*>(view);
+                std::memset(shm_block, 0, sizeof(BbCrashShm::Block));
+                SetEnvironmentVariableW(L"BB_CRASH_SHM_NAME", shm_name);
+            } else {
+                CloseHandle(hShm);
+                hShm = nullptr;
+            }
+        }
+    }
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     BOOL inherit = FALSE;
@@ -464,6 +496,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             cwd.c_str(),
             &si,
             &pi)) {
+        if (shm_block) UnmapViewOfFile(shm_block);
+        if (hShm) CloseHandle(hShm);
         if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
         MessageBoxW(nullptr,
                     L"Failed to launch bin\\Bloodborne.exe.",
@@ -472,18 +506,219 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    const ULONGLONG launch_tick = GetTickCount64();
     DWORD exit_code = 0;
-    if (wait_for_exit) {
-        // Under external launchers (RECOMPLAUNCHER=1) stay alive until the game closes so
-        // playtime tracking, crash reporting, and automatic save backups trigger accurately.
+    if (wait_for_exit || watch_crashes) {
+        // Sleep at 0.0% CPU waiting on the game process handle. Handles BOTH RecompLauncher
+        // lifecycle tracking and Out-of-Process Crash Black-Box V3 reporting.
         WaitForSingleObject(pi.hProcess, INFINITE);
         GetExitCodeProcess(pi.hProcess, &exit_code);
+
+        const auto describe_exit_code = [](DWORD code) -> const char* {
+            switch (code) {
+            case 0: return "CLEAN_EXIT";
+            case 23: return "BBGPU_ASSERTION_FAILED";
+            case 134: return "SIGABRT / CRT_ABORT";
+            case 136: return "SIGFPE";
+            case 139: return "SIGSEGV";
+            case 0xC0000005UL: return "STATUS_ACCESS_VIOLATION";
+            case 0xC0000006UL: return "STATUS_IN_PAGE_ERROR";
+            case 0xC000001DUL: return "STATUS_ILLEGAL_INSTRUCTION";
+            case 0xC000008CUL: return "STATUS_ARRAY_BOUNDS_EXCEEDED";
+            case 0xC0000094UL: return "STATUS_INTEGER_DIVIDE_BY_ZERO";
+            case 0xC00000FDUL: return "STATUS_STACK_OVERFLOW";
+            case 0xC0000135UL: return "STATUS_DLL_NOT_FOUND";
+            case 0xC000013AUL: return "STATUS_CONTROL_C_EXIT";
+            case 0xC0000374UL: return "STATUS_HEAP_CORRUPTION";
+            case 0xC0000409UL: return "STATUS_STACK_BUFFER_OVERRUN (__fastfail)";
+            case 0xE06D7363UL: return "UNHANDLED_MSVC_CXX_EXCEPTION";
+            default: return "ABNORMAL_EXIT";
+            }
+        };
+        const auto append_to_log = [&](const std::string& msg) {
+            if (hLog == INVALID_HANDLE_VALUE || msg.empty()) return;
+            LARGE_INTEGER zero{};
+            SetFilePointerEx(hLog, zero, nullptr, FILE_END);
+            DWORD written = 0;
+            WriteFile(hLog, msg.data(), static_cast<DWORD>(msg.size()), &written, nullptr);
+        };
+
+        const bool shm_valid = shm_block && shm_block->magic == BbCrashShm::kMagic &&
+                               shm_block->version == BbCrashShm::kVersion;
+        const bool clean = (exit_code == 0) || (shm_valid && shm_block->clean_exit != 0u);
+        const bool already_reported = shm_valid && shm_block->in_process_report_written != 0u;
+        const double uptime_s = static_cast<double>(GetTickCount64() - launch_tick) / 1000.0;
+
+        char summary_line[512]{};
+        if (clean) {
+            std::snprintf(summary_line, sizeof(summary_line),
+                          "\n[BB-WATCHER] Game exited cleanly (code=%lu, uptime=%.1fs)\n",
+                          static_cast<unsigned long>(exit_code), uptime_s);
+            append_to_log(summary_line);
+        } else {
+            std::snprintf(summary_line, sizeof(summary_line),
+                          "\n[BB-WATCHER] ABNORMAL EXIT: pid=%lu code=0x%08lX (%lu, %s) uptime=%.1fs "
+                          "in_process_report=%d\n",
+                          static_cast<unsigned long>(pi.dwProcessId),
+                          static_cast<unsigned long>(exit_code),
+                          static_cast<unsigned long>(exit_code),
+                          describe_exit_code(exit_code), uptime_s, already_reported ? 1 : 0);
+            append_to_log(summary_line);
+
+            if (!already_reported) {
+                // Allow Windows Error Reporting up to 250 ms to flush Event ID 1000 to Event Log.
+                Sleep(250);
+                std::string ev_summary;
+                if (HANDLE hEv = OpenEventLogW(nullptr, L"Application")) {
+                    std::vector<BYTE> ev_buf(65536);
+                    DWORD read_bytes = 0, needed_bytes = 0;
+                    const std::time_t now_t = std::time(nullptr);
+                    wchar_t pid_hex[32]{};
+                    std::swprintf(pid_hex, std::size(pid_hex), L"0x%lx",
+                                  static_cast<unsigned long>(pi.dwProcessId));
+                    int checked_records = 0;
+                    while (checked_records < 40 &&
+                           ReadEventLogW(hEv, EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ,
+                                         0, ev_buf.data(), static_cast<DWORD>(ev_buf.size()),
+                                         &read_bytes, &needed_bytes)) {
+                        DWORD off = 0;
+                        while (off < read_bytes && checked_records < 40) {
+                            const auto* rec = reinterpret_cast<const EVENTLOGRECORD*>(
+                                ev_buf.data() + off);
+                            ++checked_records;
+                            const DWORD eid = rec->EventID & 0xFFFFu;
+                            const bool recent =
+                                (static_cast<std::time_t>(rec->TimeGenerated) + 30 >= now_t);
+                            if (eid == 1000u && recent && rec->NumStrings >= 8u) {
+                                const wchar_t* s = reinterpret_cast<const wchar_t*>(
+                                    reinterpret_cast<const BYTE*>(rec) + rec->StringOffset);
+                                std::vector<std::wstring> parts;
+                                for (WORD si_idx = 0; si_idx < rec->NumStrings; ++si_idx) {
+                                    parts.emplace_back(s);
+                                    s += parts.back().size() + 1;
+                                }
+                                // Event ID 1000 strings: [0]=app, [1]=ver, [3]=module, [4]=modver,
+                                // [6]=exception_code, [7]=fault_offset, [8]=pid_hex
+                                const bool app_match =
+                                    parts[0].find(L"Bloodborne") != std::wstring::npos ||
+                                    parts[0].find(L"bloodborne") != std::wstring::npos;
+                                const bool pid_match =
+                                    parts.size() > 8 && _wcsicmp(parts[8].c_str(), pid_hex) == 0;
+                                if (app_match || pid_match) {
+                                    auto w2a = [](const std::wstring& w) -> std::string {
+                                        std::string r;
+                                        r.reserve(w.size());
+                                        for (wchar_t c : w) {
+                                            r.push_back((c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '?');
+                                        }
+                                        return r;
+                                    };
+                                    ev_summary =
+                                        "  Windows Event Log (Application Error, Event ID 1000):\n"
+                                        "    Faulting App     : " + w2a(parts[0]) + " (" + w2a(parts[1]) + ")\n" +
+                                        "    Faulting Module  : " + w2a(parts[3]) + " (" + w2a(parts[4]) + ")\n" +
+                                        "    Exception Code   : 0x" + w2a(parts[6]) + "\n" +
+                                        "    Fault Offset     : 0x" + w2a(parts[7]) + "\n" +
+                                        (parts.size() > 8 ? ("    Faulting PID     : " + w2a(parts[8]) + "\n") : "");
+                                    break;
+                                }
+                            }
+                            off += rec->Length;
+                        }
+                        if (!ev_summary.empty()) break;
+                    }
+                    CloseEventLog(hEv);
+                }
+
+                // Write standalone `logs/crash-external-YYYYMMDD_HHMMSS.log` so logs.zip always has it.
+                const fs::path logs_dir = data_dir / L"logs";
+                std::error_code dir_ec;
+                fs::create_directories(logs_dir, dir_ec);
+                const std::time_t now_t = std::time(nullptr);
+                struct tm tm_buf{};
+                localtime_s(&tm_buf, &now_t);
+                char stamp[32]{};
+                std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_buf);
+                const fs::path ext_path = logs_dir / (std::string("crash-external-") + stamp + ".log");
+                std::ofstream out(ext_path, std::ios::binary | std::ios::trunc);
+                if (out) {
+                    out << "================================================================================\n"
+                        << "  BLOODBORNE PC VULKAN — OUT-OF-PROCESS CRASH BLACK-BOX V3 (WINDOWS)\n"
+                        << "================================================================================\n";
+                    char hdr_buf[512]{};
+                    std::snprintf(hdr_buf, sizeof(hdr_buf),
+                                  "  Exit Code   : 0x%08lX (%lu) — %s\n"
+                                  "  Process PID : %lu | Uptime: %.1f s\n",
+                                  static_cast<unsigned long>(exit_code),
+                                  static_cast<unsigned long>(exit_code),
+                                  describe_exit_code(exit_code),
+                                  static_cast<unsigned long>(pi.dwProcessId), uptime_s);
+                    out << hdr_buf;
+                    if (shm_valid) {
+                        char meta_buf[512]{};
+                        std::snprintf(meta_buf, sizeof(meta_buf),
+                                      "  Build       : %.31s (commit %.31s)\n"
+                                      "  Last Frame  : %u\n",
+                                      shm_block->build_tag[0] ? shm_block->build_tag : "unknown",
+                                      shm_block->build_commit[0] ? shm_block->build_commit : "unknown",
+                                      shm_block->frame_counter);
+                        out << meta_buf;
+                        if (shm_block->has_player_pos) {
+                            char pos_buf[160]{};
+                            std::snprintf(pos_buf, sizeof(pos_buf),
+                                          "  Player Pos  : (%.2f, %.2f, %.2f)\n",
+                                          shm_block->player_x, shm_block->player_y, shm_block->player_z);
+                            out << pos_buf;
+                        }
+                    }
+                    out << "  Note        : Process terminated without in-process crash report\n"
+                        << "                (typical for __fastfail 0xC0000409, heap check 0xC0000374,\n"
+                        << "                GPU driver abort, or external termination).\n";
+                    if (!ev_summary.empty()) {
+                        out << "\n--------------------------------------------------------------------------------\n"
+                            << ev_summary;
+                    }
+                    if (shm_valid) {
+                        out << "\n--------------------------------------------------------------------------------\n"
+                            << "  SHARED-MEMORY FLIGHT RECORDER (LAST 128 EVENTS, OLDEST -> NEWEST)\n"
+                            << "--------------------------------------------------------------------------------\n";
+                        std::vector<const BbCrashShm::FlightEntryShm*> entries;
+                        entries.reserve(BbCrashShm::kFlightCap);
+                        for (std::size_t i = 0; i < BbCrashShm::kFlightCap; ++i) {
+                            const auto& e = shm_block->entries[i];
+                            if (e.seq != 0ULL && (e.seq & 1ULL) == 0ULL) {
+                                entries.push_back(&e);
+                            }
+                        }
+                        std::sort(entries.begin(), entries.end(),
+                                  [](const BbCrashShm::FlightEntryShm* a,
+                                     const BbCrashShm::FlightEntryShm* b) { return a->seq < b->seq; });
+                        for (const auto* e : entries) {
+                            char line_buf[320]{};
+                            std::snprintf(line_buf, sizeof(line_buf),
+                                          "  [+%8.3fs f=%-6u tid=%-6u %-16.16s] %-12.12s %.167s\n",
+                                          static_cast<double>(e->time_us) / 1e6, e->frame, e->tid,
+                                          e->thread, e->category, e->detail);
+                            out << line_buf;
+                        }
+                    }
+                    out << "================================================================================\n";
+                    out.flush();
+                    append_to_log(std::string("[BB-WATCHER] Saved out-of-process crash report -> logs/crash-external-") +
+                                  stamp + ".log\n");
+                    if (!ev_summary.empty()) {
+                        append_to_log(ev_summary);
+                    }
+                }
+            }
+        }
     }
 
+    if (shm_block) UnmapViewOfFile(shm_block);
+    if (hShm) CloseHandle(hShm);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
-    // Standalone launch exits immediately so only bin\Bloodborne.exe remains in Task Manager.
     return static_cast<int>(exit_code);
 }
 

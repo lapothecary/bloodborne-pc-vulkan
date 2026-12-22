@@ -1116,6 +1116,8 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
 }
 } // namespace
 void bb_win32_set_thread_name(const char* name) {
+    ULONG stack_guarantee = 65536;
+    SetThreadStackGuarantee(&stack_guarantee);
     wchar_t wide[64];
     const int n = MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 64);
     if (n > 0) {
