@@ -1110,6 +1110,35 @@ extern "C" void BbWin32AbortHandler(int sig) {
     std::_Exit(134);
 }
 
+void __cdecl BbWin32InvalidParamHandler(const wchar_t* /*expr*/, const wchar_t* /*func*/,
+                                        const wchar_t* /*file*/, unsigned int line,
+                                        uintptr_t /*reserved*/) {
+    if (g_extra_reason[0] == '\0') {
+        std::snprintf(g_extra_reason, sizeof(g_extra_reason),
+                      "Win32 UCRT invalid_parameter handler triggered (line=%u) before __fastfail",
+                      line);
+    }
+    CONTEXT ctx{};
+    ::RtlCaptureContext(&ctx);
+    ucontext_t uc{};
+    BbWin32ToUcontext(&ctx, 0, &uc);
+    WriteCrashReport(SIGABRT, reinterpret_cast<const void*>(ctx.Rip), &uc, nullptr, 0);
+    std::_Exit(134);
+}
+
+void __cdecl BbWin32PurecallHandler() {
+    if (g_extra_reason[0] == '\0') {
+        std::snprintf(g_extra_reason, sizeof(g_extra_reason),
+                      "Win32 UCRT pure virtual function call (_purecall) before __fastfail");
+    }
+    CONTEXT ctx{};
+    ::RtlCaptureContext(&ctx);
+    ucontext_t uc{};
+    BbWin32ToUcontext(&ctx, 0, &uc);
+    WriteCrashReport(SIGABRT, reinterpret_cast<const void*>(ctx.Rip), &uc, nullptr, 0);
+    std::_Exit(134);
+}
+
 LONG WINAPI BbWin32UnhandledExceptionFilter(EXCEPTION_POINTERS* pointers) {
     const EXCEPTION_RECORD* rec = pointers ? pointers->ExceptionRecord : nullptr;
     const DWORD code = rec ? rec->ExceptionCode : 0;
@@ -1179,6 +1208,16 @@ LONG WINAPI BbWin32UnhandledExceptionFilter(EXCEPTION_POINTERS* pointers) {
     std::_Exit(128 + sig);
     return EXCEPTION_EXECUTE_HANDLER;
 }
+
+void ArmWin32CrashHandlersLocked() noexcept {
+    ULONG stack_guarantee = 65536;
+    ::SetThreadStackGuarantee(&stack_guarantee);
+    ::_set_abort_behavior(0u, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    ::_set_invalid_parameter_handler(BbWin32InvalidParamHandler);
+    ::_set_purecall_handler(BbWin32PurecallHandler);
+    std::signal(SIGABRT, BbWin32AbortHandler);
+    ::SetUnhandledExceptionFilter(BbWin32UnhandledExceptionFilter);
+}
 #endif
 
 } // namespace
@@ -1191,19 +1230,16 @@ void Initialize() noexcept {
         runtime_set_flight_recorder(&bbgpu_flight_record);
         std::set_terminate(BbTerminateHandler);
 #ifdef _WIN32
-        ULONG stack_guarantee = 65536;
-        ::SetThreadStackGuarantee(&stack_guarantee);
-        std::signal(SIGABRT, BbWin32AbortHandler);
-        ::SetUnhandledExceptionFilter(BbWin32UnhandledExceptionFilter);
+        ArmWin32CrashHandlersLocked();
 #endif
-        RecordEvent("INIT", "Crash Black-Box V2 (terminate + Win32 SEH/SIGABRT/stack-overflow) armed");
+        RecordEvent("INIT", "Crash Black-Box V2 (terminate + Win32 SEH/SIGABRT/UCRT/stack-overflow) armed");
     }
 }
 
 void EnsureWin32UnhandledFilter() noexcept {
     Initialize();
 #ifdef _WIN32
-    ::SetUnhandledExceptionFilter(BbWin32UnhandledExceptionFilter);
+    ArmWin32CrashHandlersLocked();
 #endif
 }
 

@@ -487,6 +487,9 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     // GnmDriver creates the presenter that the VideoOut present thread uses.
     BbGnm::RegisterLib(&resolver);
     BbVideoOut::RegisterLib(&resolver);
+    // Re-arm Crash Black-Box UEF + UCRT abort/invalid_param/purecall handlers after SDL3,
+    // NVIDIA/AMD Vulkan ICDs, and DLSS/Streamline finish loading (ICDs can overwrite UEF, refs #60).
+    BbCrashBlackBox::EnsureWin32UnhandledFilter();
     return 0;
 }
 
@@ -538,6 +541,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbRespec::PatchImage(image, size);
     BbLampBonfire::PatchImage(image, size);
     BbGameplayHotkeys::PatchImage(image, size);
+    BbCrashBlackBox::EnsureWin32UnhandledFilter();
     BbCrashBlackBox::RecordEventFmt("BOOT", "Guest image patched (base=%p, size=0x%llx)",
                                     static_cast<void*>(image), static_cast<unsigned long long>(size));
 }

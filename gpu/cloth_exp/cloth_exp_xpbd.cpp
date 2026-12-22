@@ -243,60 +243,27 @@ struct XpbdInstanceState {
 };
 
 std::shared_mutex g_xpbd_map_mtx;
-std::unordered_map<const u8*, std::unique_ptr<XpbdInstanceState>> g_xpbd_states;
+std::unordered_map<const u8*, std::shared_ptr<XpbdInstanceState>> g_xpbd_states;
 std::atomic<std::uint64_t> g_xpbd_world_seq{1};
 std::atomic<std::int64_t> g_xpbd_frame_now_ns{0};
 
-constexpr std::size_t kXpbdFastSlots = 512u;
-constexpr std::size_t kXpbdFastMask = kXpbdFastSlots - 1u;
-std::atomic<const u8*> g_xpbd_fast_keys[kXpbdFastSlots]{};
-std::atomic<XpbdInstanceState*> g_xpbd_fast_vals[kXpbdFastSlots]{};
-
-[[gnu::always_inline]] inline std::size_t XpbdFastHash(const u8* sim) noexcept {
-    const std::uintptr_t x = reinterpret_cast<std::uintptr_t>(sim) >> 5;
-    return static_cast<std::size_t>((x * 0x9E3779B97F4A7C15ULL) >> 55) & kXpbdFastMask;
-}
-
-[[gnu::always_inline]] inline XpbdInstanceState* FindXpbdStateFast(const u8* sim) noexcept {
-    const std::size_t h = XpbdFastHash(sim);
-    for (std::size_t p = 0; p < 8u; ++p) {
-        const std::size_t idx = (h + p) & kXpbdFastMask;
-        const u8* k = g_xpbd_fast_keys[idx].load(std::memory_order_acquire);
-        if (k == sim) [[likely]] {
-            return g_xpbd_fast_vals[idx].load(std::memory_order_relaxed);
+// Returns an owning shared_ptr so periodic stale pruning in Xpbd_OnWorldStepBegin
+// can never free an XpbdInstanceState while a worker thread holds its mutex or
+// reads particle velocities (refs #60).
+std::shared_ptr<XpbdInstanceState> GetOrCreateXpbdState(const u8* sim) {
+    {
+        std::shared_lock<std::shared_mutex> rlk(g_xpbd_map_mtx);
+        auto it = g_xpbd_states.find(sim);
+        if (it != g_xpbd_states.end()) [[likely]] {
+            return it->second;
         }
-        if (k == nullptr) {
-            return nullptr;
-        }
-    }
-    return nullptr;
-}
-
-inline void InsertXpbdFastLocked(const u8* sim, XpbdInstanceState* ptr) noexcept {
-    const std::size_t h = XpbdFastHash(sim);
-    for (std::size_t p = 0; p < 8u; ++p) {
-        const std::size_t idx = (h + p) & kXpbdFastMask;
-        const u8* k = g_xpbd_fast_keys[idx].load(std::memory_order_relaxed);
-        if (k == sim || k == nullptr) {
-            g_xpbd_fast_vals[idx].store(ptr, std::memory_order_relaxed);
-            g_xpbd_fast_keys[idx].store(sim, std::memory_order_release);
-            return;
-        }
-    }
-}
-
-XpbdInstanceState* GetOrCreateXpbdState(const u8* sim) {
-    if (XpbdInstanceState* fast = FindXpbdStateFast(sim)) [[likely]] {
-        return fast;
     }
     std::unique_lock<std::shared_mutex> wlk(g_xpbd_map_mtx);
     auto& slot = g_xpbd_states[sim];
     if (!slot) {
-        slot = std::make_unique<XpbdInstanceState>();
+        slot = std::make_shared<XpbdInstanceState>();
     }
-    XpbdInstanceState* ptr = slot.get();
-    InsertXpbdFastLocked(sim, ptr);
-    return ptr;
+    return slot;
 }
 
 void LoadTransformToFp64(const float* src16, double out12[12]) noexcept {
@@ -3380,7 +3347,7 @@ void Xpbd_RecordMoveParticles(const u8* move_op, u8* sim, const u8* ref_buf) noe
         return;
     }
 
-    XpbdInstanceState* st = GetOrCreateXpbdState(sim);
+    auto st = GetOrCreateXpbdState(sim);
     std::lock_guard<std::mutex> lk(st->instance_mtx);
     EnsureParticlesAllocatedLocked(*st, sim_data, n_part, cur_pos);
 
@@ -3420,16 +3387,8 @@ void Xpbd_OnWorldStepBegin(std::uint64_t world_seq) noexcept {
         return;
     }
     std::unique_lock<std::shared_mutex> wlk(g_xpbd_map_mtx);
-    bool erased_any = false;
     for (auto it = g_xpbd_states.begin(); it != g_xpbd_states.end();) {
         if (world_seq - it->second->last_world_seq > XpbdConfig::kPruneStaleWorldFrames) {
-            if (!erased_any) {
-                for (std::size_t i = 0; i < kXpbdFastSlots; ++i) {
-                    g_xpbd_fast_keys[i].store(nullptr, std::memory_order_relaxed);
-                    g_xpbd_fast_vals[i].store(nullptr, std::memory_order_relaxed);
-                }
-                erased_any = true;
-            }
             it = g_xpbd_states.erase(it);
         } else {
             ++it;
@@ -3441,15 +3400,17 @@ bool Xpbd_CopyParticleVelocities(const u8* sim, __m128* out_vel, std::int32_t ma
     if (!sim || !out_vel || max_n <= 0) {
         return false;
     }
-    XpbdInstanceState* st = FindXpbdStateFast(sim);
-    if (!st) {
+    std::shared_ptr<XpbdInstanceState> st;
+    {
         std::shared_lock<std::shared_mutex> rlk(g_xpbd_map_mtx);
         auto it = g_xpbd_states.find(sim);
-        if (it == g_xpbd_states.end() || !it->second || !it->second->initialized) {
+        if (it == g_xpbd_states.end() || !it->second) {
             return false;
         }
-        st = it->second.get();
-    } else if (!st->initialized) {
+        st = it->second;
+    }
+    std::lock_guard<std::mutex> lk(st->instance_mtx);
+    if (!st->initialized) {
         return false;
     }
     const std::int32_t n = std::min(max_n, st->n_part);
@@ -3564,7 +3525,7 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
         return 0;
     }
 
-    XpbdInstanceState* st = GetOrCreateXpbdState(sim);
+    auto st = GetOrCreateXpbdState(sim);
     std::lock_guard<std::mutex> lk(st->instance_mtx);
     EnsureParticlesAllocatedLocked(*st, sim_data, n_part, cur_pos_f);
     CompileXpbdTopologyLocked(*st, op, sim, ctx);
