@@ -617,6 +617,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.item_hotkey_use = i != 0;
     } else if (key == "lamp_bonfire_mode" || key == "rest_at_lamps") {
         v.lamp_bonfire_mode = i != 0;
+    } else if (key == "urn_incense_fix" || key == "incense_urns_fix") {
+        v.urn_incense_fix = i != 0;
     } else if (key == "dlss_preset") {
         v.dlss_preset = (i == 0 || i == 5 || i == 6 || (i >= 10 && i <= 13)) ? i : 11;
     } else if (key == "upscaler_mip_bias" || key == "dlss_mip_offset" || key == "dlss_mip_bias") {
@@ -1424,6 +1426,7 @@ void Load() {
         {"BB_MOTION_BLUR_OBJECT", "motion_blur_object"}, {"BB_CAMERA_FOLLOW", "camera_follow_mode"},
         {"BB_CAMERA_FOV", "camera_fov"},                 {"BB_CAMERA_DISTANCE", "camera_distance"},
         {"BB_LAMP_BONFIRE", "lamp_bonfire_mode"},
+        {"BB_URN_INCENSE_FIX", "urn_incense_fix"},
         {"BB_TEXTURE_QUALITY", "texture_quality"},       {"BB_SHADOW_QUALITY", "shadow_quality"},
         {"BB_LOW_LATENCY", "low_latency"},
         {"BB_UPSCALER_MIP_BIAS", "upscaler_mip_bias"},
@@ -1873,6 +1876,7 @@ void Save() {
     put("loading_tips_timer", flag(v.loading_tips_timer));
     put("item_hotkey_use", flag(v.item_hotkey_use));
     put("lamp_bonfire_mode", flag(v.lamp_bonfire_mode));
+    put("urn_incense_fix", flag(v.urn_incense_fix));
     put("dlss_preset", std::to_string(v.dlss_preset.load()));
     {
         const float mb = v.upscaler_mip_bias.load();

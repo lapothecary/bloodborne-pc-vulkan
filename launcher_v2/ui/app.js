@@ -21,6 +21,8 @@
       builtin_coop_disabled: "Disabled while The Hunter's Dream server is active",
       builtin_lamp_title: "Rest at Lamps (Experimental Bonfire Mode)",
       builtin_lamp_sub: "Seamless rest & area refresh at lit lamps, travel, Level Up, Workshop & Memory Altar (auto-disabled in co-op)",
+      builtin_urn_incense_title: "Incense Urns Fix (Lore-Accurate Smoke)",
+      builtin_urn_incense_sub: "Replaces floating bare-lid urn candle flames with rising incense smoke & smooth fade-out when broken",
       pool_offline: "Offline",
       pool_local_chalice: "Offline Chalice Glyphs (Built-in Server)",
       pool_yharnam_together: "Yharnam Together (Seamless Co-op)",
@@ -155,6 +157,8 @@
       builtin_coop_disabled: "Отключено, пока активен сервер The Hunter's Dream",
       builtin_lamp_title: "Отдых у фонарей (экспериментальный режим костра)",
       builtin_lamp_sub: "Бесшовный отдых и рефреш локации у фонарей, телепорт, прокачка, мастерская и Алтарь памяти (автовыкл. в коопе)",
+      builtin_urn_incense_title: "Исправление урн с благовониями (лорный дым)",
+      builtin_urn_incense_sub: "Заменяет висящие над крышками урн огоньки свечек на поднимающийся дым благовоний с плавным рассеиванием при разбивании",
       pool_offline: "Офлайн",
       pool_local_chalice: "Офлайн-глифы Чаш (встроенный сервер)",
       pool_yharnam_together: "Yharnam Together (Бесшовный кооператив)",
@@ -840,6 +844,10 @@
     if (lampChk) {
       lampChk.checked = Boolean(state.lampBonfireMode);
     }
+    const urnIncenseChk = document.getElementById("chk-builtin-urn-incense");
+    if (urnIncenseChk) {
+      urnIncenseChk.checked = Boolean(state.urnIncenseFix);
+    }
 
     // Yharnam Together Co-op Panel inside Online tab
     const coopPanel = document.getElementById("coop-panel");
@@ -1358,6 +1366,15 @@
       builtinLampChk.addEventListener("change", async () => {
         playSfx("select");
         state = await window.bbInvoke("setLampBonfire", { enabled: builtinLampChk.checked });
+        renderState();
+      });
+    }
+
+    const builtinUrnIncenseChk = document.getElementById("chk-builtin-urn-incense");
+    if (builtinUrnIncenseChk) {
+      builtinUrnIncenseChk.addEventListener("change", async () => {
+        playSfx("select");
+        state = await window.bbInvoke("setUrnIncenseFix", { enabled: builtinUrnIncenseChk.checked });
         renderState();
       });
     }

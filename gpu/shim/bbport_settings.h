@@ -402,6 +402,10 @@ struct Values {
     /// Optional built-in Rest at Lamps ("Bonfire Mode"): lit lamps refresh area, refill from storage,
     /// and open a native Bloodborne travel/workshop menu (false = vanilla PS4 behavior, default Off).
     std::atomic<bool> lamp_bonfire_mode{false};
+    /// Optional built-in Incense Urns Fix: replaces floating bare-lid urn candle flames (dmy 706,
+    /// sfx 924094) with lid-centered rising incense smoke and smooth residual fade-out on urn break
+    /// (false = 100% untouched vanilla PS4 urns & FXR, default Off).
+    std::atomic<bool> urn_incense_fix{false};
     /// DLSS model preset: 11 = DLSS 4 Transformer (Preset K), 0 = DLSS 3 CNN Default.
     std::atomic<int> dlss_preset{11};
     /// Extra negative G-buffer texture LOD bias under temporal upscaling (DLSS / FSR).

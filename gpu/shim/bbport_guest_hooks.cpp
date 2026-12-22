@@ -2033,6 +2033,177 @@ bool InstallCameraAngleSnapHook() {
                                       CameraAngleSnapHook);
 }
 
+// Optional Built-in Patch: Incense Urns Fix (urn_incense_fix=1 / BB_URN_INCENSE_FIX=1, default OFF).
+// Bare-lid destructible urns (o240035 / o240036) are the ONLY parts with ResidentFx 24000,
+// exactly 1 unique dummy poly (dmy=706), and 1 instance (sfx=924094). When enabled:
+//   1. 0x1d5610d: swaps bare-lid floating candle flame (924094) -> silent/lightless incense (924100).
+//   2. 0x2ac9370: removes 924100's baked +1.50m plaza-pedestal Y-offset & 40-deg wall-tilt and
+//      transplants FromSoftware's 924101 indoor incense curves (6.67s, 0.10s fade-in, 0.28x0.12->1.85m).
+//   3. 0x1d563bc: on urn destruction while in the same live map, converts HardKill (0x2) -> native
+//      StopEmit (0x1) so new smoke stops while existing wisps drift smoothly upward and dissolve.
+// When disabled (default), ZERO hooks are installed and 100% vanilla PS4 behavior is preserved.
+struct TrackedUrnFxHelper {
+    u64 helper_ptr = 0;
+    u32 packed_map = 0;
+};
+std::atomic<u32> g_urn_fx_swapped_count{0};
+std::mutex g_urn_fx_helpers_mtx;
+std::array<TrackedUrnFxHelper, 256> g_urn_fx_helpers{};
+u32 g_urn_fx_helpers_cnt = 0;
+
+void TrackUrnFxHelper(u64 helper_ptr, u32 packed_map) {
+    if (helper_ptr < 0x10000ull) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_urn_fx_helpers_mtx);
+    for (u32 i = 0; i < g_urn_fx_helpers_cnt; ++i) {
+        if (g_urn_fx_helpers[i].helper_ptr == helper_ptr) {
+            g_urn_fx_helpers[i].packed_map = packed_map;
+            return;
+        }
+    }
+    if (g_urn_fx_helpers_cnt < g_urn_fx_helpers.size()) {
+        g_urn_fx_helpers[g_urn_fx_helpers_cnt++] = {helper_ptr, packed_map};
+    }
+}
+
+bool UntrackUrnFxHelper(u64 helper_ptr, u32& out_packed_map) {
+    if (helper_ptr < 0x10000ull) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_urn_fx_helpers_mtx);
+    for (u32 i = 0; i < g_urn_fx_helpers_cnt; ++i) {
+        if (g_urn_fx_helpers[i].helper_ptr == helper_ptr) {
+            out_packed_map = g_urn_fx_helpers[i].packed_map;
+            g_urn_fx_helpers[i] = g_urn_fx_helpers[--g_urn_fx_helpers_cnt];
+            return true;
+        }
+    }
+    return false;
+}
+
+void PS4_SYSV_ABI UrnResidentFxHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!BbSettings::Get().urn_incense_fix.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (!r || r->rbp < 0x10068ull || r->r8 < 0x10000ull) {
+        return;
+    }
+    // Note: [rbp-0x68]/[rbp-0x60] live on the calling thread's stack (NOT tracked by
+    // runtime_memory_is_mapped), and [r8+0x04] was just read by guest code at 0x1d560ac.
+    const u32 inst_cnt = static_cast<u32>(r->rbx & 0xFFFFFFFFull);
+    const u32 dmy_id = *reinterpret_cast<const u32*>(r->rbp - 0x68ull);
+    auto* sfx_id_ptr = reinterpret_cast<u32*>(r->rbp - 0x60ull);
+    const u32 unique_cnt = *reinterpret_cast<const u32*>(r->r8 + 0x04ull);
+    if (dmy_id != 706u || *sfx_id_ptr != 924094u || inst_cnt != 1u || unique_cnt != 1u) {
+        return;
+    }
+    *sfx_id_ptr = 924100u; // vanilla m24 silent/lightless incense smoke (tuned at load by UrnFxrTuneHook)
+    TrackUrnFxHelper(r->r14, ReadCurrentPackedMapForHooks());
+    const u32 n = g_urn_fx_swapped_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n == 1u) {
+        std::printf("Incense urns fix: active (bare-lid dmy=706 urn flames -> rising incense smoke)\n");
+    }
+}
+
+void PS4_SYSV_ABI UrnResidentFxBreakHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rax < 0x10000ull || r->r12 < 0x10000ull) {
+        return;
+    }
+    u32 spawned_map = 0;
+    if (!UntrackUrnFxHelper(r->r12, spawned_map)) {
+        return;
+    }
+    // Only convert HardKill (0x2) -> graceful StopEmit (0x1) while still live inside the map
+    // where the urn spawned; during map unload/warp away, allow the vanilla immediate kill (0x2).
+    const u32 cur_map = ReadCurrentPackedMapForHooks();
+    if (cur_map == 0u || (spawned_map != 0u && cur_map != spawned_map)) {
+        return;
+    }
+    auto* fx_flags = reinterpret_cast<u8*>(r->rax + 0x10ull);
+    *fx_flags = static_cast<u8>((*fx_flags & ~0x02u) | 0x01u);
+}
+
+void PS4_SYSV_ABI UrnFxrTuneHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!BbSettings::Get().urn_incense_fix.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (!r || r->rdi < 0x10000ull || (r->rsi & 0xFFFFFFFFull) != 16600ull) {
+        return;
+    }
+    auto* buf = reinterpret_cast<u8*>(r->rdi);
+    const u32 magic = *reinterpret_cast<const u32*>(buf + 0x00u);
+    const u32 fxr_id = *reinterpret_cast<const u32*>(buf + 0x38u);
+    const float life0 = *reinterpret_cast<const float*>(buf + 0x21b0u);
+    if (magic != 0x00525846u || fxr_id != 924100u || life0 != 15.0f) {
+        return;
+    }
+    auto write_f = [buf](u32 off, float v) {
+        *reinterpret_cast<float*>(buf + off) = v;
+    };
+    // Transplant FromSoftware's exact indoor incense smoke curves from f000924101.fxr
+    // into silent/lightless f000924100.fxr AND remove 924100's baked +1.50m plaza-pedestal
+    // Y-offset & 40-degree sideways wall-tilt so wisps curl straight out of each urn lid.
+    write_f(0x1740u, 0.0f);   // outer transform Y (+1.50m -> 0.0m, flush on urn lid)
+    write_f(0x1760u, 0.0f);   // outer transform X-angle (40 deg -> 0 deg, straight up)
+    write_f(0x1f94u, 0.0f);   // baked outer Pos.y (+1.50m -> 0.0m)
+    write_f(0x1fa0u, 0.0f);   // baked outer Quat.x (-0.3420 -> 0.0)
+    write_f(0x1facu, 1.0f);   // baked outer Quat.w (0.9397 -> 1.0, identity rotation)
+    write_f(0x19a8u, 0.0f);   // inner transform Y (-0.20m -> 0.0m)
+    write_f(0x19b8u, 0.0f);   // inner transform Z (+0.20m -> 0.0m)
+    write_f(0x1fc4u, 0.0f);   // baked inner Pos.y (-0.20m -> 0.0m)
+    write_f(0x1fc8u, 0.0f);   // baked inner Pos.z (+0.20m -> 0.0m)
+    // Lifetime (c85 @ 0x21a8 -> floats at +8/+12 = 0x21b0/0x21b4): 15.0 s -> 6.667 s
+    write_f(0x21b0u, 6.667f);
+    write_f(0x21b4u, 6.667f);
+    // Flipbook timing (c5 @ 0x2018): [0, 1, 10, 15] -> [0, 0.1, 5.0, 6.667]
+    write_f(0x201cu, 0.10f);
+    write_f(0x2020u, 5.00f);
+    write_f(0x2024u, 6.667f);
+    // Size X curve (c13 #1 @ 0x2038): [0, 1, 6.667] -> [0.28, 0.48, 1.85]
+    write_f(0x2040u, 6.667f);
+    write_f(0x2044u, 0.28f);
+    write_f(0x2048u, 0.48f);
+    write_f(0x204cu, 1.85f);
+    write_f(0x205cu, 0.7854f);
+    // Size Y curve (c13 #2 @ 0x2068): [0, 1, 6.667] -> [0.12, 0.28, 1.85]
+    write_f(0x2070u, 6.667f);
+    write_f(0x2074u, 0.12f);
+    write_f(0x2078u, 0.28f);
+    write_f(0x207cu, 1.85f);
+    write_f(0x208cu, 0.7854f);
+    // Alpha fade-in curve (c21 @ 0x2098): [0, 1.0, 10.0, 15.0] -> [0, 0.10, 4.5, 6.667]
+    write_f(0x209cu, 0.10f);
+    write_f(0x20a0u, 4.50f);
+    write_f(0x20a4u, 6.667f);
+    // Upward velocity Y (@ 0x2114/0x211c/0x2124): 0.45 m/s -> 0.32 m/s
+    write_f(0x2114u, 0.32f);
+    write_f(0x211cu, 0.32f);
+    write_f(0x2124u, 0.32f);
+}
+
+bool InstallUrnResidentFxHook() {
+    if (!BbSettings::Get().urn_incense_fix.load(std::memory_order_relaxed)) {
+        return false; // default OFF: zero hooks installed, 100% vanilla PS4 urns & FXR
+    }
+    // 0x1d5610d (ResidentFxHelper::AttachResidentFx): cmp ebx, 0x7fffffff
+    constexpr std::array<u8, 6> attach_code{0x81, 0xfb, 0xff, 0xff, 0xff, 0x7f};
+    const bool ok_attach = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x1d5610dull), attach_code, 0, UrnResidentFxHook);
+    if (ok_attach) {
+        // 0x1d563bc (ResidentFxHelper::~ResidentFxHelper): mov rdi, [rbx]; test rdi, rdi
+        // Runs immediately after 0x1d563b8 (or BYTE PTR [rax+0x10], 0x2) with zero relative branches.
+        constexpr std::array<u8, 6> break_code{0x48, 0x8b, 0x3b, 0x48, 0x85, 0xff};
+        (void)Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x1d563bcull),
+                                         break_code, 0, UrnResidentFxBreakHook);
+        // 0x2ac9370 (FXR_Load): push rbp; mov rbp, rsp; push r15 (6 bytes, zero rel branches)
+        constexpr std::array<u8, 6> fxr_load_code{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+        (void)Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x2ac9370ull),
+                                         fxr_load_code, 0, UrnFxrTuneHook);
+    }
+    return ok_attach;
+}
+
 void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_rebased, float* xmm_area) {
     if (xmm_area) {
         BbCrashBlackBox::UpdatePlayerPosition(xmm_area[0], xmm_area[1], xmm_area[2]);
@@ -4983,6 +5154,9 @@ void Install(RangeCallback on_gpu_range_allocated) {
                     BbSettings::Get().camera_distance.load(std::memory_order_relaxed));
         const bool cam_follow_ok = InstallCameraFollowHooks();
         (void)InstallCameraAngleSnapHook();
+        if (InstallUrnResidentFxHook()) {
+            std::printf("Guest hooks: incense urns fix on (lore-accurate rising smoke + graceful break fade-out)\n");
+        }
         std::printf("Guest hooks: 3-mode camera follow physics %s (default mode: %s)\n",
                     cam_follow_ok ? "on (Original PS4 / Balanced / Locked 1:1)"
                                   : "off",

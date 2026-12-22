@@ -62,6 +62,7 @@ BB_ENV(BB_CAMERA_FOLLOW, SETTING, "=original|balanced|locked: gameplay camera fo
 BB_ENV(BB_CAMERA_FOV, SETTING, "=30..90: live gameplay vertical field of view in degrees (default 43)")
 BB_ENV(BB_CAMERA_DISTANCE, SETTING, "=25..250: live gameplay camera arm distance in percent (default 100)")
 BB_ENV(BB_LAMP_BONFIRE, SETTING, "=0 / 1: Rest at Lamps (Bonfire Mode) — lit lamps refresh area, refill from storage, and open native travel/workshop menu (default 0)")
+BB_ENV(BB_URN_INCENSE_FIX, SETTING, "=0 / 1: Incense Urns Fix — replaces floating bare-lid urn candle flames with rising incense smoke & smooth fade-out on break (default 0)")
 BB_ENV(BB_FUSE_GAMMA_PASS, DEBUG, "=0: disable Pack #2 Pass Fusion of ps_38d65b32 display gamma LUT into Presenter EncodePass")
 BB_ENV(BB_HDR_PREPOST_AA, TUNING, "=0: run DLAA/DLSS/FSR/TAA on post-tonemap LDR instead of Linear HDR before NativePostFX (default 1)")
 BB_ENV(BB_SSR_SPD, TUNING, "=0: disable Phase 2 Vulkan Compute SPD (LDS) for SSR glossy mip pyramid (default 1)")

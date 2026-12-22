@@ -2154,6 +2154,7 @@ std::string LauncherBridge::BuildStateJson() const {
     if (online_pool == "seamless") online_pool = "yharnam_together";
     bool online_upnp = ReadIniValue("online_upnp", "1") != "0";
     const bool lamp_bonfire = ReadIniValue("lamp_bonfire_mode", "0") == "1";
+    const bool urn_incense = ReadIniValue("urn_incense_fix", "0") == "1";
 
     std::string coop_mode = ReadIniValue("coop_mode", "host");
     if (coop_mode != "host" && coop_mode != "join") coop_mode = "host";
@@ -2200,6 +2201,7 @@ std::string LauncherBridge::BuildStateJson() const {
        << "\"onlinePool\":\"" << JsonEscape(online_pool) << "\","
        << "\"onlineUpnp\":" << (online_upnp ? "true" : "false") << ","
        << "\"lampBonfireMode\":" << (lamp_bonfire ? "true" : "false") << ","
+       << "\"urnIncenseFix\":" << (urn_incense ? "true" : "false") << ","
        << "\"coopMode\":\"" << JsonEscape(coop_mode) << "\","
        << "\"coopServerIp\":\"" << JsonEscape(coop_ip) << "\","
        << "\"coopHostIp\":\"" << JsonEscape(coop_host_ip) << "\","
@@ -2305,6 +2307,13 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
         const std::string en = ExtractJsonField(payload, "enabled");
         if (en == "true" || en == "false") {
             WriteIniValue("lamp_bonfire_mode", en == "true" ? "1" : "0");
+        }
+        return BuildStateJson();
+    }
+    if (action == "setUrnIncenseFix") {
+        const std::string en = ExtractJsonField(payload, "enabled");
+        if (en == "true" || en == "false") {
+            WriteIniValue("urn_incense_fix", en == "true" ? "1" : "0");
         }
         return BuildStateJson();
     }
