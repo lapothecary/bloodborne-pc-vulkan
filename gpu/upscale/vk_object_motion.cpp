@@ -320,7 +320,7 @@ ObjectMotion::Target& ObjectMotion::GetTarget(u32 width, u32 height) {
     slot->image = VideoCore::HostImage(device, instance.GetAllocator());
     slot->image.Create(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR32G32B32A32Sfloat,
+        .format = vk::Format::eR32G32Uint,
         .extent = {width, height, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
@@ -333,7 +333,7 @@ ObjectMotion::Target& ObjectMotion::GetTarget(u32 width, u32 height) {
     slot->view = Check(device.createImageViewUnique({
         .image = vk::Image(slot->image),
         .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR32G32B32A32Sfloat,
+        .format = vk::Format::eR32G32Uint,
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
     }));
     slot->width = width;
@@ -351,12 +351,25 @@ void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
     attachment = {};
     attachment.image_view = *target.view;
     attachment.image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    // Packed RG32UI layout: .r = packHalf2x16(vec2(dx, dy)), .g = floatBitsToUint(depth).
+    // Clear .g to -1.0f (0xBF800000) so untouched pixels fail `obj_depth >= 0.0` even at depth 0.
+    attachment.clear_value = {0u, 0xBF800000u, 0u, 0u};
     if (!target.written || target.layout != vk::ImageLayout::eColorAttachmentOptimal) {
         // Clear once per frame; later reads must not erase the validity of this history.
         scheduler.EndRendering();
+        const bool from_undefined = target.layout == vk::ImageLayout::eUndefined;
+        const bool from_color = target.layout == vk::ImageLayout::eColorAttachmentOptimal;
         const vk::ImageMemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            .srcStageMask = from_undefined
+                                ? vk::PipelineStageFlagBits2::eTopOfPipe
+                                : (from_color ? vk::PipelineStageFlagBits2::eColorAttachmentOutput
+                                              : (vk::PipelineStageFlagBits2::eComputeShader |
+                                                 vk::PipelineStageFlagBits2::eTransfer)),
+            .srcAccessMask = from_undefined
+                                 ? vk::AccessFlags2{}
+                                 : (from_color ? vk::AccessFlagBits2::eColorAttachmentWrite
+                                               : (vk::AccessFlagBits2::eShaderRead |
+                                                  vk::AccessFlagBits2::eTransferRead)),
             .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
                              vk::AccessFlagBits2::eColorAttachmentRead,
@@ -391,20 +404,26 @@ vk::ImageView ObjectMotion::PrepareRead(u32 width, u32 height, bool& valid) {
         target = &GetTarget(1, 1);
     }
     valid = target->written && width == target->width && height == target->height;
-    const vk::ImageMemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-        .oldLayout = target->layout,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = vk::Image(target->image),
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
-    scheduler.Record([barrier](vk::CommandBuffer cmdbuf) {
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
-    });
-    target->layout = vk::ImageLayout::eGeneral;
+    if (target->layout != vk::ImageLayout::eGeneral) {
+        const bool from_undefined = target->layout == vk::ImageLayout::eUndefined;
+        const vk::ImageMemoryBarrier2 barrier{
+            .srcStageMask = from_undefined ? vk::PipelineStageFlagBits2::eTopOfPipe
+                                           : vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = from_undefined ? vk::AccessFlags2{}
+                                            : vk::AccessFlagBits2::eColorAttachmentWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = target->layout,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = vk::Image(target->image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        scheduler.Record([barrier](vk::CommandBuffer cmdbuf) {
+            cmdbuf.pipelineBarrier2(
+                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        });
+        target->layout = vk::ImageLayout::eGeneral;
+    }
     read_target = target;
     return *target->view;
 }

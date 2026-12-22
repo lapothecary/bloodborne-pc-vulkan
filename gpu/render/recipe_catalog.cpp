@@ -344,6 +344,13 @@ bool RecipeCatalog::ParseStreamBytes(const u8* data, size_t size, bool store_rec
                 reader.Read(rec.key_hash);
                 rec.key.Deserialize(ar);
                 rec.sdata.Deserialize(ar);
+                if (rec.key.motion_vectors != 0u &&
+                    (rec.key.color_buffers[Shader::MotionVectors::Output].data_format !=
+                         Gcn::DataFormat::Format32_32 ||
+                     rec.key.color_buffers[Shader::MotionVectors::Output].num_format !=
+                         Gcn::NumberFormat::Uint)) {
+                    break;
+                }
                 if (known_gfx_pso_hashes_.insert(rec.key_hash).second && store_recipes) {
                     gfx_pso_recipes_.push_back(std::move(rec));
                 }

@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -340,6 +342,172 @@ std::vector<u32> BuildSyntheticFsF7229091(bool with_explicit_interp_amd) {
     return b.Finish();
 }
 
+// Synthetic G-Buffer/Foliage fragment shader matching a native 6-MRT shader's descriptors &
+// inputs, plus ObjectMotion inputs (Loc 30/31 vec4) and RG32UI output (Loc 7 uvec2).
+std::vector<u32> BuildSyntheticMotionFs(const std::vector<u32>& in_locs, u32 num_ssbos,
+                                        const std::vector<u32>& img_arrayed, u32 num_samplers,
+                                        u32 base_binding = 0u, bool with_motion = true) {
+    SpvBuilder b;
+    SpvBuilder::Emit(b.caps, kOpCapability, {kCapShader});
+
+    const u32 main_fn = b.NewId();
+    const u32 void_t = b.NewId();
+    const u32 fn_t = b.NewId();
+    const u32 f32_t = b.NewId();
+    const u32 u32_t = b.NewId();
+    const u32 vec4_t = b.NewId();
+    const u32 uvec2_t = b.NewId();
+    const u32 in_vec4_ptr = b.NewId();
+    const u32 out_vec4_ptr = b.NewId();
+    const u32 out_uvec2_ptr = b.NewId();
+    const u32 rta_u32_t = b.NewId();
+    const u32 ssbo_struct_t = b.NewId();
+    const u32 ssbo_ptr_t = b.NewId();
+    const u32 ssbo_u32_ptr_t = b.NewId();
+    const u32 img2d_t = b.NewId();
+    const u32 img2d_ptr_t = b.NewId();
+    const u32 img2da_t = b.NewId();
+    const u32 img2da_ptr_t = b.NewId();
+    const u32 smp_t = b.NewId();
+    const u32 smp_ptr_t = b.NewId();
+
+    SpvBuilder::Emit(b.types, kOpTypeVoid, {void_t});
+    SpvBuilder::Emit(b.types, kOpTypeFunction, {fn_t, void_t});
+    SpvBuilder::Emit(b.types, kOpTypeFloat, {f32_t, 32u});
+    SpvBuilder::Emit(b.types, kOpTypeInt, {u32_t, 32u, 0u});
+    SpvBuilder::Emit(b.types, kOpTypeVector, {vec4_t, f32_t, 4u});
+    SpvBuilder::Emit(b.types, kOpTypeVector, {uvec2_t, u32_t, 2u});
+    SpvBuilder::Emit(b.types, kOpTypePointer, {in_vec4_ptr, kStorageClassInput, vec4_t});
+    SpvBuilder::Emit(b.types, kOpTypePointer, {out_vec4_ptr, kStorageClassOutput, vec4_t});
+    SpvBuilder::Emit(b.types, kOpTypePointer, {out_uvec2_ptr, kStorageClassOutput, uvec2_t});
+    SpvBuilder::Emit(b.types, kOpTypeRuntimeArray, {rta_u32_t, u32_t});
+    SpvBuilder::Emit(b.decos, kOpDecorate, {rta_u32_t, kDecoArrayStride, 4u});
+    SpvBuilder::Emit(b.types, kOpTypeStruct, {ssbo_struct_t, rta_u32_t});
+    SpvBuilder::Emit(b.decos, kOpDecorate, {ssbo_struct_t, kDecoBlock});
+    SpvBuilder::Emit(b.decos, kOpMemberDecorate, {ssbo_struct_t, 0u, kDecoOffset, 0u});
+    SpvBuilder::Emit(b.types, kOpTypePointer,
+                     {ssbo_ptr_t, kStorageClassStorageBuffer, ssbo_struct_t});
+    SpvBuilder::Emit(b.types, kOpTypePointer, {ssbo_u32_ptr_t, kStorageClassStorageBuffer, u32_t});
+    SpvBuilder::Emit(b.types, kOpTypeImage, {img2d_t, f32_t, 1u, 0u, 0u, 0u, 1u, 0u});
+    SpvBuilder::Emit(b.types, kOpTypePointer, {img2d_ptr_t, kStorageClassUniformConstant, img2d_t});
+    SpvBuilder::Emit(b.types, kOpTypeImage, {img2da_t, f32_t, 1u, 0u, 1u, 0u, 1u, 0u});
+    SpvBuilder::Emit(b.types, kOpTypePointer,
+                     {img2da_ptr_t, kStorageClassUniformConstant, img2da_t});
+    SpvBuilder::Emit(b.types, kOpTypeSampler, {smp_t});
+    SpvBuilder::Emit(b.types, kOpTypePointer, {smp_ptr_t, kStorageClassUniformConstant, smp_t});
+
+    const u32 c0 = b.NewId();
+    SpvBuilder::Emit(b.types, kOpConstant, {u32_t, c0, 0u});
+
+    std::vector<u32> in_vars;
+    for (u32 loc : in_locs) {
+        const u32 v = b.NewId();
+        SpvBuilder::Emit(b.types, kOpVariable, {in_vec4_ptr, v, kStorageClassInput});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoLocation, loc});
+        in_vars.push_back(v);
+    }
+    if (with_motion) {
+        for (u32 loc : {30u, 31u}) {
+            const u32 v = b.NewId();
+            SpvBuilder::Emit(b.types, kOpVariable, {in_vec4_ptr, v, kStorageClassInput});
+            SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoLocation, loc});
+            in_vars.push_back(v);
+        }
+    }
+    std::vector<u32> out_vars;
+    for (u32 i = 0; i < 6u; ++i) {
+        const u32 v = b.NewId();
+        SpvBuilder::Emit(b.types, kOpVariable, {out_vec4_ptr, v, kStorageClassOutput});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoLocation, i});
+        out_vars.push_back(v);
+    }
+    u32 out_mv = 0u;
+    if (with_motion) {
+        out_mv = b.NewId();
+        SpvBuilder::Emit(b.types, kOpVariable, {out_uvec2_ptr, out_mv, kStorageClassOutput});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {out_mv, kDecoLocation, 7u});
+        out_vars.push_back(out_mv);
+    }
+
+    u32 binding = base_binding;
+    std::vector<u32> ssbo_vars;
+    for (u32 i = 0; i < num_ssbos; ++i) {
+        const u32 v = b.NewId();
+        SpvBuilder::Emit(b.types, kOpVariable, {ssbo_ptr_t, v, kStorageClassStorageBuffer});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoDescriptorSet, 0u});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoBinding, binding++});
+        ssbo_vars.push_back(v);
+    }
+    std::vector<std::pair<u32, u32>> img_vars;
+    for (u32 arrayed : img_arrayed) {
+        const u32 v = b.NewId();
+        const u32 ptr_t = arrayed ? img2da_ptr_t : img2d_ptr_t;
+        const u32 ty = arrayed ? img2da_t : img2d_t;
+        SpvBuilder::Emit(b.types, kOpVariable, {ptr_t, v, kStorageClassUniformConstant});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoDescriptorSet, 0u});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoBinding, binding++});
+        img_vars.push_back({v, ty});
+    }
+    std::vector<u32> smp_vars;
+    for (u32 i = 0; i < num_samplers; ++i) {
+        const u32 v = b.NewId();
+        SpvBuilder::Emit(b.types, kOpVariable, {smp_ptr_t, v, kStorageClassUniformConstant});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoDescriptorSet, 0u});
+        SpvBuilder::Emit(b.decos, kOpDecorate, {v, kDecoBinding, binding++});
+        smp_vars.push_back(v);
+    }
+
+    {
+        std::vector<u32> ep;
+        const std::string name = "main";
+        const size_t str_words = (name.size() + 1u + 3u) / 4u;
+        const size_t wc = 3u + str_words + in_vars.size() + out_vars.size();
+        ep.push_back((static_cast<u32>(wc) << 16) | kOpEntryPoint);
+        ep.push_back(kExecModelFragment);
+        ep.push_back(main_fn);
+        const size_t base = ep.size();
+        ep.resize(base + str_words, 0u);
+        std::memcpy(ep.data() + base, name.c_str(), name.size() + 1u);
+        ep.insert(ep.end(), in_vars.begin(), in_vars.end());
+        ep.insert(ep.end(), out_vars.begin(), out_vars.end());
+        b.entry.insert(b.entry.end(), ep.begin(), ep.end());
+    }
+
+    const u32 lbl = b.NewId();
+    SpvBuilder::Emit(b.body, kOpFunction, {void_t, main_fn, 0u, fn_t});
+    SpvBuilder::Emit(b.body, kOpLabel, {lbl});
+    u32 last_in = 0u;
+    for (u32 v : in_vars) {
+        last_in = b.NewId();
+        SpvBuilder::Emit(b.body, kOpLoad, {vec4_t, last_in, v});
+    }
+    for (u32 v : ssbo_vars) {
+        const u32 ac = b.NewId();
+        const u32 ld = b.NewId();
+        SpvBuilder::Emit(b.body, kOpAccessChain, {ssbo_u32_ptr_t, ac, v, c0, c0});
+        SpvBuilder::Emit(b.body, kOpLoad, {u32_t, ld, ac});
+    }
+    for (auto [v, ty] : img_vars) {
+        const u32 ld = b.NewId();
+        SpvBuilder::Emit(b.body, kOpLoad, {ty, ld, v});
+    }
+    for (u32 v : smp_vars) {
+        const u32 ld = b.NewId();
+        SpvBuilder::Emit(b.body, kOpLoad, {smp_t, ld, v});
+    }
+    for (u32 i = 0; i < 6u; ++i) {
+        SpvBuilder::Emit(b.body, kOpStore, {out_vars[i], last_in});
+    }
+    if (out_mv != 0u) {
+        const u32 dummy_uvec2 = b.NewId();
+        SpvBuilder::Emit(b.body, 80u /* OpCompositeConstruct */, {uvec2_t, dummy_uvec2, c0, c0});
+        SpvBuilder::Emit(b.body, kOpStore, {out_mv, dummy_uvec2});
+    }
+    SpvBuilder::Emit(b.body, kOpReturn, {});
+    SpvBuilder::Emit(b.body, kOpFunctionEnd, {});
+    return b.Finish();
+}
+
 /// Checks that `spv` contains the specialized `OpConstant %u32 <expected_val>` at the exact
 /// result ID where the native template had `OpSpecConstant` (SpecId 0), and that binding 0 was
 /// rebased to `expected_binding0`.
@@ -378,8 +546,11 @@ void VerifySpecializedVs(const std::vector<u32>& spv, u32 expected_slot, u32 exp
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace Shader::Backend::SPIRV;
+    const std::string dump_dir = (argc >= 3 && std::strcmp(argv[1], "--dump-motion-spv") == 0)
+                                     ? std::string(argv[2])
+                                     : std::string{};
 
     // 1. Scaleform 2404 VS (Issue #18 root cause): AMD (no buf{N}_off, only ssbo_{N+1}) & NVIDIA.
     for (const bool emit_buf_off : {false, true}) {
@@ -572,6 +743,75 @@ int main() {
         ds.CommitWith(true, true, true, true, [&](auto&&) { ++emitted; });
         assert(emitted == 5u);
         assert(!ds.AnyDirty());
+    }
+
+    // 10. Issue #55: Native GLSL G-Buffer & Foliage fragment shaders stay native when
+    // Character Motion Vectors (`fs.motion_vectors`, Loc 30/31 + Out Loc 7 RG32UI) is enabled.
+    {
+        struct MotionCase {
+            u64 hash;
+            const char* name;
+            std::vector<u32> in_locs;
+            u32 num_ssbos;
+            std::vector<u32> img_arrayed;
+            u32 num_samplers;
+            u32 base_binding;
+        };
+        const std::vector<MotionCase> cases = {
+            {0x0000000050287a64ull, "ps_50287a64_motion", {0, 1, 2, 3, 4}, 7u, {0, 0, 0, 0, 0, 0, 1, 1, 0}, 4u, 2u},
+            {0x00000000bb10e440ull, "ps_bb10e440_motion", {0, 1, 2, 3, 4}, 7u, {0, 0, 0, 0, 0, 0}, 4u, 3u},
+            {0x000000008aba0ecdull, "ps_8aba0ecd_motion", {0, 1, 2, 3, 4, 5}, 7u, {0, 0, 0, 0, 0, 0, 0, 0}, 5u, 0u},
+            {0x000000009e3394c8ull, "ps_9e3394c8_motion", {0, 1, 2, 3, 4}, 6u, {0, 0, 0, 1, 1, 0}, 4u, 1u},
+            {0x0000000052738b8aull, "ps_52738b8a_motion", {0, 1, 2, 4, 5, 6, 7, 8}, 7u, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0}, 4u, 0u},
+            {0x00000000dbb222ebull, "ps_dbb222eb_motion", {0, 1, 2, 3, 4, 5, 6}, 7u, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 5u, 0u},
+            {0x0000000070bb42afull, "ps_70bb42af_motion", {0, 1, 2, 3, 4}, 5u, {0, 0, 0, 0, 0, 0, 0, 1, 1}, 4u, 0u},
+        };
+        if (!dump_dir.empty()) {
+            std::filesystem::create_directories(dump_dir);
+        }
+        for (const auto& tc : cases) {
+            const auto ref = BuildSyntheticMotionFs(tc.in_locs, tc.num_ssbos, tc.img_arrayed,
+                                                    tc.num_samplers, tc.base_binding, true);
+            std::vector<u32> out;
+            assert(TryReplaceWithNativeShader(tc.hash, ref, out));
+            assert(IsNativeShaderSpirv(out));
+
+            // Verify Location 30, 31, 7 and PackHalf2x16(58) were injected cleanly.
+            bool has_loc30 = false, has_loc31 = false, has_loc7 = false, has_pack_half = false;
+            for (size_t pos = 5; pos < out.size();) {
+                const u32 wc = out[pos] >> 16;
+                const u32 op = out[pos] & 0xFFFFu;
+                assert(wc > 0 && pos + wc <= out.size());
+                if (op == kOpDecorate && wc == 4u && out[pos + 2] == kDecoLocation) {
+                    if (out[pos + 3] == 30u) has_loc30 = true;
+                    if (out[pos + 3] == 31u) has_loc31 = true;
+                    if (out[pos + 3] == 7u) has_loc7 = true;
+                } else if (op == 12u /* OpExtInst */ && wc >= 6u && out[pos + 4] == 58u) {
+                    has_pack_half = true;
+                }
+                pos += wc;
+            }
+            assert(has_loc30 && has_loc31 && has_loc7 && has_pack_half);
+
+            if (!dump_dir.empty()) {
+                std::ofstream f(std::filesystem::path(dump_dir) / (std::string(tc.name) + ".spv"),
+                                std::ios::binary);
+                f.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(u32));
+                assert(bool(f));
+            }
+
+            // Full OptimizeSPIRV pipeline must preserve native tag and succeed.
+            auto opt_spv = ref;
+            assert(OptimizeSPIRV(opt_spv, tc.hash));
+            assert(IsNativeShaderSpirv(opt_spv));
+            if (!dump_dir.empty()) {
+                std::ofstream f(
+                    std::filesystem::path(dump_dir) / (std::string(tc.name) + ".opt.spv"),
+                    std::ios::binary);
+                f.write(reinterpret_cast<const char*>(opt_spv.data()), opt_spv.size() * sizeof(u32));
+                assert(bool(f));
+            }
+        }
     }
 
     std::printf("native-shaders-amd-test: PASS\n");

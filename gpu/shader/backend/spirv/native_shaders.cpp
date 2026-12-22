@@ -177,10 +177,20 @@ namespace {
 constexpr u32 kSpirvMagic = 0x07230203u;
 
 // SPIR-V opcodes
+constexpr u32 kOpSourceExtension = 2u;
+constexpr u32 kOpSource = 3u;
+constexpr u32 kOpSourceContinued = 4u;
 constexpr u32 kOpName = 5u;
+constexpr u32 kOpMemberName = 6u;
+constexpr u32 kOpString = 7u;
+constexpr u32 kOpExtension = 10u;
 constexpr u32 kOpExtInstImport = 11u;
 constexpr u32 kOpExtInst = 12u;
+constexpr u32 kOpMemoryModel = 14u;
 constexpr u32 kOpEntryPoint = 15u;
+constexpr u32 kOpExecutionMode = 16u;
+constexpr u32 kOpCapability = 17u;
+constexpr u32 kOpTypeBool = 20u;
 constexpr u32 kOpTypeInt = 21u;
 constexpr u32 kOpTypeFloat = 22u;
 constexpr u32 kOpTypeVector = 23u;
@@ -190,11 +200,13 @@ constexpr u32 kOpTypeSampledImage = 27u;
 constexpr u32 kOpImageQuerySizeLod = 103u;
 constexpr u32 kOpImageQuerySize = 104u;
 constexpr u32 kGlslStd450Pow = 26u;
+constexpr u32 kGlslStd450PackHalf2x16 = 58u;
 constexpr u32 kOpTypeStruct = 30u;
 constexpr u32 kOpTypePointer = 32u;
 constexpr u32 kOpConstant = 43u;
 constexpr u32 kOpSpecConstant = 50u;
 constexpr u32 kOpFunction = 54u;
+constexpr u32 kOpFunctionEnd = 56u;
 constexpr u32 kOpFunctionCall = 57u;
 constexpr u32 kOpVariable = 59u;
 constexpr u32 kOpLoad = 61u;
@@ -203,11 +215,30 @@ constexpr u32 kOpAccessChain = 65u;
 constexpr u32 kOpInBoundsAccessChain = 66u;
 constexpr u32 kOpImageTexelPointer = 67u;
 constexpr u32 kOpDecorate = 71u;
+constexpr u32 kOpMemberDecorate = 72u;
+constexpr u32 kOpDecorationGroup = 73u;
+constexpr u32 kOpGroupDecorate = 74u;
+constexpr u32 kOpGroupMemberDecorate = 75u;
 constexpr u32 kOpVectorShuffle = 79u;
+constexpr u32 kOpCompositeConstruct = 80u;
 constexpr u32 kOpCompositeExtract = 81u;
 constexpr u32 kOpCopyObject = 83u;
 constexpr u32 kOpImageWrite = 99u;
+constexpr u32 kOpBitcast = 124u;
+constexpr u32 kOpFSub = 131u;
+constexpr u32 kOpFMul = 133u;
+constexpr u32 kOpFDiv = 136u;
+constexpr u32 kOpLogicalAnd = 167u;
+constexpr u32 kOpSelect = 169u;
+constexpr u32 kOpFOrdGreaterThan = 186u;
+constexpr u32 kOpReturn = 253u;
+constexpr u32 kOpModuleProcessed = 330u;
+constexpr u32 kOpExecutionModeId = 331u;
+constexpr u32 kOpDecorateId = 332u;
+constexpr u32 kOpDecorateString = 5632u;
+constexpr u32 kOpMemberDecorateString = 5633u;
 constexpr u32 kExecModelFragment = 4u;
+constexpr u32 kBuiltInFragCoord = 15u;
 
 // Storage classes
 constexpr u32 kStorageClassUniformConstant = 0u;
@@ -229,6 +260,7 @@ constexpr u32 kDecoSample = 17u;
 constexpr u32 kDecoLocation = 30u;
 constexpr u32 kDecoBinding = 33u;
 constexpr u32 kDecoDescriptorSet = 34u;
+constexpr u32 kDecoOffset = 35u;
 constexpr u32 kDecoExplicitInterpAMD = 4999u;
 constexpr u32 kDecoPerVertexKHR = 5285u;
 
@@ -1024,6 +1056,457 @@ bool SpecializeConstantId0(std::vector<u32>& spv, u32 value) {
     return true;
 }
 
+bool IsPreTypeSectionOp(u32 op) noexcept {
+    switch (op) {
+    case kOpSourceExtension:
+    case kOpSource:
+    case kOpSourceContinued:
+    case kOpName:
+    case kOpMemberName:
+    case kOpString:
+    case kOpExtension:
+    case kOpExtInstImport:
+    case kOpMemoryModel:
+    case kOpEntryPoint:
+    case kOpExecutionMode:
+    case kOpCapability:
+    case kOpDecorate:
+    case kOpMemberDecorate:
+    case kOpDecorationGroup:
+    case kOpGroupDecorate:
+    case kOpGroupMemberDecorate:
+    case kOpModuleProcessed:
+    case kOpExecutionModeId:
+    case kOpDecorateId:
+    case kOpDecorateString:
+    case kOpMemberDecorateString:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Injects the exact RG32UI object-motion epilogue (`EmitFragmentMotion` parity:
+// Input Location 30/31 clip positions + Output Location 7 uvec2 {packHalf2x16(dx, dy),
+// floatBitsToUint(valid ? gl_FragCoord.z : -1.0f)}) into a native GLSL fragment SPIR-V module
+// so all G-Buffer & Foliage native shaders stay active when Character Motion Vectors are enabled.
+bool InjectFragmentMotionRg32ui(std::vector<u32>& spv) {
+    if (spv.size() < 5u || spv[0] != kSpirvMagic) {
+        return false;
+    }
+    const u32 bound = spv[3];
+    if (bound == 0u || bound > 2'000'000u) {
+        return false;
+    }
+
+    // Pass 1: inspect existing types, GLSL.std.450 import, entry point, PushConstant block,
+    // and FragCoord BuiltIn variable so we never emit duplicate scalar/vector types.
+    u32 glsl_ext_id = 0u;
+    u32 main_fn_id = 0u;
+    u32 ty_bool = 0u;
+    u32 ty_f32 = 0u;
+    u32 ty_u32 = 0u;
+    u32 ty_vec2 = 0u;
+    u32 ty_vec4 = 0u;
+    u32 ty_uvec2 = 0u;
+    u32 ptr_in_vec4 = 0u;
+    u32 ptr_out_uvec2 = 0u;
+    u32 ptr_pc_f32 = 0u;
+    u32 pc_var_id = 0u;
+    u32 pc_struct_id = 0u;
+    u32 var_fc_id = 0u;
+
+    std::vector<u8> is_fragcoord_var(bound, 0u);
+    std::vector<u32> ptr_sc(bound, 0xFFFFFFFFu);
+    std::vector<u32> ptr_pointee(bound, 0u);
+    std::unordered_map<u32, std::vector<u32>> struct_members;
+    std::unordered_map<u64, u32> member_offsets;
+    std::unordered_set<u32> ep_interface_ids;
+
+    for (size_t pos = 5u; pos < spv.size();) {
+        const u32 wc = spv[pos] >> 16;
+        const u32 op = spv[pos] & 0xFFFFu;
+        if (wc == 0u || pos + wc > spv.size()) {
+            return false;
+        }
+        const u32* w = &spv[pos];
+        if (op == kOpFunction) {
+            break;
+        }
+        switch (op) {
+        case kOpExtInstImport:
+            if (wc >= 3u) {
+                const char* s = reinterpret_cast<const char*>(&w[2]);
+                const size_t max_chars = (wc - 2u) * 4u;
+                if (std::memchr(s, '\0', max_chars) != nullptr &&
+                    std::strcmp(s, "GLSL.std.450") == 0) {
+                    glsl_ext_id = w[1];
+                }
+            }
+            break;
+        case kOpEntryPoint:
+            if (wc >= 4u && w[1] == kExecModelFragment && main_fn_id == 0u) {
+                main_fn_id = w[2];
+                u32 idx = 3u;
+                while (idx < wc) {
+                    const u32 word = w[idx++];
+                    if ((word & 0xFFu) == 0u || ((word >> 8) & 0xFFu) == 0u ||
+                        ((word >> 16) & 0xFFu) == 0u || ((word >> 24) & 0xFFu) == 0u) {
+                        break;
+                    }
+                }
+                while (idx < wc) {
+                    ep_interface_ids.insert(w[idx++]);
+                }
+            }
+            break;
+        case kOpDecorate:
+            if (wc == 4u && w[1] < bound && w[2] == kDecoBuiltIn && w[3] == kBuiltInFragCoord) {
+                is_fragcoord_var[w[1]] = 1u;
+            }
+            break;
+        case kOpMemberDecorate:
+            if (wc == 5u && w[3] == kDecoOffset) {
+                member_offsets[(static_cast<u64>(w[1]) << 32) | w[2]] = w[4];
+            }
+            break;
+        case kOpTypeBool:
+            if (wc == 2u && ty_bool == 0u) {
+                ty_bool = w[1];
+            }
+            break;
+        case kOpTypeFloat:
+            if (wc == 3u && w[2] == 32u && ty_f32 == 0u) {
+                ty_f32 = w[1];
+            }
+            break;
+        case kOpTypeInt:
+            if (wc == 4u && w[2] == 32u && w[3] == 0u && ty_u32 == 0u) {
+                ty_u32 = w[1];
+            }
+            break;
+        case kOpTypeVector:
+            if (wc == 4u) {
+                if (w[2] == ty_f32 && w[3] == 2u && ty_vec2 == 0u) {
+                    ty_vec2 = w[1];
+                } else if (w[2] == ty_f32 && w[3] == 4u && ty_vec4 == 0u) {
+                    ty_vec4 = w[1];
+                } else if (w[2] == ty_u32 && w[3] == 2u && ty_uvec2 == 0u) {
+                    ty_uvec2 = w[1];
+                }
+            }
+            break;
+        case kOpTypeStruct:
+            if (wc >= 2u) {
+                struct_members[w[1]].assign(w + 2, w + wc);
+            }
+            break;
+        case kOpTypePointer:
+            if (wc == 4u && w[1] < bound) {
+                ptr_sc[w[1]] = w[2];
+                ptr_pointee[w[1]] = w[3];
+                if (w[2] == kStorageClassInput && ty_vec4 != 0u && w[3] == ty_vec4 &&
+                    ptr_in_vec4 == 0u) {
+                    ptr_in_vec4 = w[1];
+                } else if (w[2] == kStorageClassOutput && ty_uvec2 != 0u && w[3] == ty_uvec2 &&
+                           ptr_out_uvec2 == 0u) {
+                    ptr_out_uvec2 = w[1];
+                } else if (w[2] == kStorageClassPushConstant && ty_f32 != 0u && w[3] == ty_f32 &&
+                           ptr_pc_f32 == 0u) {
+                    ptr_pc_f32 = w[1];
+                }
+            }
+            break;
+        case kOpVariable:
+            if (wc >= 4u && w[1] < bound && w[2] < bound) {
+                if (w[3] == kStorageClassPushConstant && pc_var_id == 0u) {
+                    pc_var_id = w[2];
+                    pc_struct_id = ptr_pointee[w[1]];
+                } else if (w[3] == kStorageClassInput && is_fragcoord_var[w[2]] &&
+                           ptr_pointee[w[1]] == ty_vec4 && var_fc_id == 0u) {
+                    var_fc_id = w[2];
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        pos += wc;
+    }
+
+    // Verify we found main() and the standard PushData block with float xscale@8, yscale@12.
+    if (main_fn_id == 0u || pc_var_id == 0u || ty_f32 == 0u) {
+        return false;
+    }
+    const auto st_it = struct_members.find(pc_struct_id);
+    if (st_it == struct_members.end() || st_it->second.size() < 4u ||
+        st_it->second[2] != ty_f32 || st_it->second[3] != ty_f32) {
+        return false;
+    }
+    const auto off2_it = member_offsets.find((static_cast<u64>(pc_struct_id) << 32) | 2u);
+    const auto off3_it = member_offsets.find((static_cast<u64>(pc_struct_id) << 32) | 3u);
+    if (off2_it == member_offsets.end() || off2_it->second != 8u ||
+        off3_it == member_offsets.end() || off3_it->second != 12u) {
+        return false;
+    }
+
+    // Allocate new SSA IDs for any missing declarations and our new motion variables.
+    u32 next_id = bound;
+    const auto alloc_id = [&next_id]() noexcept -> u32 { return next_id++; };
+
+    const bool emit_glsl_ext = (glsl_ext_id == 0u);
+    if (emit_glsl_ext) {
+        glsl_ext_id = alloc_id();
+    }
+    const bool emit_ty_bool = (ty_bool == 0u);
+    if (emit_ty_bool) {
+        ty_bool = alloc_id();
+    }
+    const bool emit_ty_u32 = (ty_u32 == 0u);
+    if (emit_ty_u32) {
+        ty_u32 = alloc_id();
+    }
+    const bool emit_ty_vec2 = (ty_vec2 == 0u);
+    if (emit_ty_vec2) {
+        ty_vec2 = alloc_id();
+    }
+    const bool emit_ty_vec4 = (ty_vec4 == 0u);
+    if (emit_ty_vec4) {
+        ty_vec4 = alloc_id();
+    }
+    const bool emit_ty_uvec2 = (ty_uvec2 == 0u);
+    if (emit_ty_uvec2) {
+        ty_uvec2 = alloc_id();
+    }
+    const bool emit_ptr_in_vec4 = (ptr_in_vec4 == 0u);
+    if (emit_ptr_in_vec4) {
+        ptr_in_vec4 = alloc_id();
+    }
+    const bool emit_ptr_out_uvec2 = (ptr_out_uvec2 == 0u);
+    if (emit_ptr_out_uvec2) {
+        ptr_out_uvec2 = alloc_id();
+    }
+    const bool emit_ptr_pc_f32 = (ptr_pc_f32 == 0u);
+    if (emit_ptr_pc_f32) {
+        ptr_pc_f32 = alloc_id();
+    }
+
+    const u32 c_u32_2 = alloc_id();
+    const u32 c_u32_3 = alloc_id();
+    const u32 c_f32_0 = alloc_id();
+    const u32 c_f32_eps = alloc_id();
+    const u32 c_f32_half = alloc_id();
+    const u32 c_f32_neg1 = alloc_id();
+
+    const u32 var_cur_id = alloc_id();
+    const u32 var_prev_id = alloc_id();
+    const u32 var_out_id = alloc_id();
+    const bool emit_var_fc = (var_fc_id == 0u);
+    if (emit_var_fc) {
+        var_fc_id = alloc_id();
+    }
+    const bool append_fc_to_ep = emit_var_fc || !ep_interface_ids.contains(var_fc_id);
+
+    // Pass 2: rebuild the SPIR-V module with injected imports, EntryPoint interfaces,
+    // decorations, types/constants/globals, and motion calculation before every main() OpReturn.
+    std::vector<u32> out;
+    out.reserve(spv.size() + 256u);
+    out.insert(out.end(), spv.begin(), spv.begin() + 5);
+
+    auto emit = [&out](u32 op, std::initializer_list<u32> ops) {
+        out.push_back((static_cast<u32>(ops.size() + 1u) << 16) | op);
+        for (u32 v : ops) {
+            out.push_back(v);
+        }
+    };
+
+    bool inserted_glsl_ext = !emit_glsl_ext;
+    bool inserted_decorations = false;
+    bool inserted_types_and_vars = false;
+    bool patched_entry_point = false;
+    bool in_main = false;
+    u32 injected_returns = 0u;
+
+    for (size_t pos = 5u; pos < spv.size();) {
+        const u32 wc = spv[pos] >> 16;
+        const u32 op = spv[pos] & 0xFFFFu;
+        if (wc == 0u || pos + wc > spv.size()) {
+            return false;
+        }
+        const u32* w = &spv[pos];
+
+        if (!inserted_glsl_ext && op == kOpMemoryModel) {
+            emit(kOpExtInstImport,
+                 {glsl_ext_id, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0x00000000u});
+            inserted_glsl_ext = true;
+        }
+
+        if (!inserted_decorations && !IsPreTypeSectionOp(op)) {
+            emit(kOpDecorate, {var_cur_id, kDecoLocation, 30u});
+            emit(kOpDecorate, {var_prev_id, kDecoLocation, 31u});
+            emit(kOpDecorate, {var_out_id, kDecoLocation, 7u});
+            if (emit_var_fc) {
+                emit(kOpDecorate, {var_fc_id, kDecoBuiltIn, kBuiltInFragCoord});
+            }
+            inserted_decorations = true;
+        }
+
+        if (!inserted_types_and_vars && op == kOpFunction) {
+            if (emit_ty_bool) {
+                emit(kOpTypeBool, {ty_bool});
+            }
+            if (emit_ty_u32) {
+                emit(kOpTypeInt, {ty_u32, 32u, 0u});
+            }
+            if (emit_ty_vec2) {
+                emit(kOpTypeVector, {ty_vec2, ty_f32, 2u});
+            }
+            if (emit_ty_vec4) {
+                emit(kOpTypeVector, {ty_vec4, ty_f32, 4u});
+            }
+            if (emit_ty_uvec2) {
+                emit(kOpTypeVector, {ty_uvec2, ty_u32, 2u});
+            }
+            if (emit_ptr_in_vec4) {
+                emit(kOpTypePointer, {ptr_in_vec4, kStorageClassInput, ty_vec4});
+            }
+            if (emit_ptr_out_uvec2) {
+                emit(kOpTypePointer, {ptr_out_uvec2, kStorageClassOutput, ty_uvec2});
+            }
+            if (emit_ptr_pc_f32) {
+                emit(kOpTypePointer, {ptr_pc_f32, kStorageClassPushConstant, ty_f32});
+            }
+            emit(kOpConstant, {ty_u32, c_u32_2, 2u});
+            emit(kOpConstant, {ty_u32, c_u32_3, 3u});
+            emit(kOpConstant, {ty_f32, c_f32_0, 0x00000000u});    // 0.0f
+            emit(kOpConstant, {ty_f32, c_f32_eps, 0x3727C5ACu});  // 1e-5f
+            emit(kOpConstant, {ty_f32, c_f32_half, 0x3F000000u}); // 0.5f
+            emit(kOpConstant, {ty_f32, c_f32_neg1, 0xBF800000u}); // -1.0f
+
+            emit(kOpVariable, {ptr_in_vec4, var_cur_id, kStorageClassInput});
+            emit(kOpVariable, {ptr_in_vec4, var_prev_id, kStorageClassInput});
+            emit(kOpVariable, {ptr_out_uvec2, var_out_id, kStorageClassOutput});
+            if (emit_var_fc) {
+                emit(kOpVariable, {ptr_in_vec4, var_fc_id, kStorageClassInput});
+            }
+            inserted_types_and_vars = true;
+        }
+
+        if (op == kOpEntryPoint && !patched_entry_point && wc >= 4u &&
+            w[1] == kExecModelFragment && w[2] == main_fn_id) {
+            const u32 extra = append_fc_to_ep ? 4u : 3u;
+            out.push_back(((wc + extra) << 16) | kOpEntryPoint);
+            out.insert(out.end(), w + 1, w + wc);
+            out.push_back(var_cur_id);
+            out.push_back(var_prev_id);
+            out.push_back(var_out_id);
+            if (append_fc_to_ep) {
+                out.push_back(var_fc_id);
+            }
+            patched_entry_point = true;
+            pos += wc;
+            continue;
+        }
+
+        if (op == kOpFunction && wc >= 5u && w[2] == main_fn_id) {
+            in_main = true;
+        } else if (op == kOpFunctionEnd) {
+            in_main = false;
+        } else if (in_main && op == kOpReturn && wc == 1u) {
+            const u32 cur = alloc_id();
+            const u32 prev = alloc_id();
+            const u32 p_xs = alloc_id();
+            const u32 xs = alloc_id();
+            const u32 p_ys = alloc_id();
+            const u32 ys = alloc_id();
+            const u32 cur_x = alloc_id();
+            const u32 cur_y = alloc_id();
+            const u32 cur_w = alloc_id();
+            const u32 prev_x = alloc_id();
+            const u32 prev_y = alloc_id();
+            const u32 prev_z = alloc_id();
+            const u32 prev_w = alloc_id();
+            const u32 ndc_px = alloc_id();
+            const u32 ndc_cx = alloc_id();
+            const u32 sub_x = alloc_id();
+            const u32 dx = alloc_id();
+            const u32 ndc_py = alloc_id();
+            const u32 ndc_cy = alloc_id();
+            const u32 sub_y = alloc_id();
+            const u32 dy = alloc_id();
+            const u32 prev_front = alloc_id();
+            const u32 cur_front = alloc_id();
+            const u32 front = alloc_id();
+            const u32 valid_f = alloc_id();
+            const u32 out_dx = alloc_id();
+            const u32 out_dy = alloc_id();
+            const u32 mv_vec2 = alloc_id();
+            const u32 packed_xy = alloc_id();
+            const u32 fc = alloc_id();
+            const u32 depth = alloc_id();
+            const u32 has_valid = alloc_id();
+            const u32 depth_or_inv = alloc_id();
+            const u32 depth_bits = alloc_id();
+            const u32 out_uvec2 = alloc_id();
+
+            emit(kOpLoad, {ty_vec4, cur, var_cur_id});
+            emit(kOpLoad, {ty_vec4, prev, var_prev_id});
+            emit(kOpAccessChain, {ptr_pc_f32, p_xs, pc_var_id, c_u32_2});
+            emit(kOpLoad, {ty_f32, xs, p_xs});
+            emit(kOpAccessChain, {ptr_pc_f32, p_ys, pc_var_id, c_u32_3});
+            emit(kOpLoad, {ty_f32, ys, p_ys});
+
+            emit(kOpCompositeExtract, {ty_f32, cur_x, cur, 0u});
+            emit(kOpCompositeExtract, {ty_f32, cur_y, cur, 1u});
+            emit(kOpCompositeExtract, {ty_f32, cur_w, cur, 3u});
+            emit(kOpCompositeExtract, {ty_f32, prev_x, prev, 0u});
+            emit(kOpCompositeExtract, {ty_f32, prev_y, prev, 1u});
+            emit(kOpCompositeExtract, {ty_f32, prev_z, prev, 2u});
+            emit(kOpCompositeExtract, {ty_f32, prev_w, prev, 3u});
+
+            emit(kOpFDiv, {ty_f32, ndc_px, prev_x, prev_w});
+            emit(kOpFDiv, {ty_f32, ndc_cx, cur_x, cur_w});
+            emit(kOpFSub, {ty_f32, sub_x, ndc_px, ndc_cx});
+            emit(kOpFMul, {ty_f32, dx, sub_x, xs});
+
+            emit(kOpFDiv, {ty_f32, ndc_py, prev_y, prev_w});
+            emit(kOpFDiv, {ty_f32, ndc_cy, cur_y, cur_w});
+            emit(kOpFSub, {ty_f32, sub_y, ndc_py, ndc_cy});
+            emit(kOpFMul, {ty_f32, dy, sub_y, ys});
+
+            emit(kOpFOrdGreaterThan, {ty_bool, prev_front, prev_w, c_f32_eps});
+            emit(kOpFOrdGreaterThan, {ty_bool, cur_front, cur_w, c_f32_eps});
+            emit(kOpLogicalAnd, {ty_bool, front, prev_front, cur_front});
+
+            emit(kOpSelect, {ty_f32, valid_f, front, prev_z, c_f32_0});
+            emit(kOpSelect, {ty_f32, out_dx, front, dx, c_f32_0});
+            emit(kOpSelect, {ty_f32, out_dy, front, dy, c_f32_0});
+            emit(kOpCompositeConstruct, {ty_vec2, mv_vec2, out_dx, out_dy});
+            emit(kOpExtInst, {ty_u32, packed_xy, glsl_ext_id, kGlslStd450PackHalf2x16, mv_vec2});
+
+            emit(kOpLoad, {ty_vec4, fc, var_fc_id});
+            emit(kOpCompositeExtract, {ty_f32, depth, fc, 2u});
+            emit(kOpFOrdGreaterThan, {ty_bool, has_valid, valid_f, c_f32_half});
+            emit(kOpSelect, {ty_f32, depth_or_inv, has_valid, depth, c_f32_neg1});
+            emit(kOpBitcast, {ty_u32, depth_bits, depth_or_inv});
+            emit(kOpCompositeConstruct, {ty_uvec2, out_uvec2, packed_xy, depth_bits});
+            emit(kOpStore, {var_out_id, out_uvec2});
+            ++injected_returns;
+        }
+
+        out.insert(out.end(), w, w + wc);
+        pos += wc;
+    }
+
+    if (!inserted_glsl_ext || !inserted_decorations || !inserted_types_and_vars ||
+        !patched_entry_point || injected_returns == 0u) {
+        return false;
+    }
+    out[3] = next_id;
+    spv = std::move(out);
+    return true;
+}
+
 } // namespace
 
 u32 NativeShadersSkipMinIdx() noexcept {
@@ -1111,8 +1594,22 @@ bool TryReplaceWithNativeShader(u64 pgm_hash, const std::vector<u32>& ref_spv,
     if (!ExtractInterfaceSig(ref_spv, ref_sig) || ref_sig.has_per_vertex_input) {
         return false;
     }
+    constexpr u64 kMotionInMask = (1ull << 30u) | (1ull << 31u);
+    constexpr u64 kMotionOutMask = (1ull << 7u);
+    const bool ref_has_fs_motion =
+        ref_sig.exec_model == kExecModelFragment &&
+        (ref_sig.in_loc_mask & kMotionInMask) == kMotionInMask &&
+        (ref_sig.out_loc_mask & kMotionOutMask) == kMotionOutMask &&
+        ref_sig.in_interp[30] == 0u && ref_sig.in_interp[31] == 0u &&
+        ref_sig.in_comps[30] == 4u && ref_sig.in_comps[31] == 4u &&
+        ref_sig.out_comps[7] == 2u;
+    const u64 ref_base_in_mask =
+        ref_has_fs_motion ? (ref_sig.in_loc_mask & ~kMotionInMask) : ref_sig.in_loc_mask;
+    const u64 ref_base_out_mask =
+        ref_has_fs_motion ? (ref_sig.out_loc_mask & ~kMotionOutMask) : ref_sig.out_loc_mask;
+
     const BgraMode bgra_mode = ExpectedBgraMode(pgm_hash);
-    if (ref_sig.exec_model == kExecModelFragment && ref_sig.out_loc_mask == 1ull &&
+    if (ref_sig.exec_model == kExecModelFragment && ref_base_out_mask == 1ull &&
         ref_sig.has_frag0_swizzle) {
         if (bgra_mode == BgraMode::RgbaOnly && ref_sig.bgra_export) {
             return false;
@@ -1200,8 +1697,8 @@ bool TryReplaceWithNativeShader(u64 pgm_hash, const std::vector<u32>& ref_spv,
             continue;
         }
         if (cand_sig.exec_model != ref_sig.exec_model ||
-            cand_sig.in_loc_mask != ref_sig.in_loc_mask ||
-            cand_sig.out_loc_mask != ref_sig.out_loc_mask ||
+            cand_sig.in_loc_mask != ref_base_in_mask ||
+            cand_sig.out_loc_mask != ref_base_out_mask ||
             cand_sig.descs.size() != ref_sig.descs.size()) {
             continue;
         }
@@ -1281,6 +1778,9 @@ bool TryReplaceWithNativeShader(u64 pgm_hash, const std::vector<u32>& ref_spv,
         if ((pgm_hash == 0x000000002eacb983ull || pgm_hash == 0x000000008c13b984ull ||
              pgm_hash == 0x00000000d3c8bb21ull || pgm_hash == 0x00000000c45c51cbull) &&
             !SpecializeConstantId0(out_spv, ref_sig.has_image_query_size ? 1u : 0u)) {
+            return false;
+        }
+        if (ref_has_fs_motion && !InjectFragmentMotionRg32ui(out_spv)) {
             return false;
         }
         return true;

@@ -28,11 +28,13 @@ int main() {
     const auto device = instance.GetDevice();
     Vulkan::Scheduler scheduler(instance);
     constexpr u32 W=9,H=7,N=W*H;
-    std::array<TestImage,3> images;
-    std::array<vk::UniqueImageView,3> views;
-    std::array<vk::DescriptorSetLayoutBinding,3> bindings{};
-    for (u32 i=0;i<3;++i) {
-        const auto format=i==1 ? vk::Format::eR16G16Sfloat : vk::Format::eR32G32B32A32Sfloat;
+    std::array<TestImage,4> images;
+    std::array<vk::UniqueImageView,4> views;
+    std::array<vk::DescriptorSetLayoutBinding,4> bindings{};
+    for (u32 i=0;i<4;++i) {
+        const auto format = i==1 ? vk::Format::eR16G16Sfloat
+                          : i==3 ? vk::Format::eR32G32Uint
+                                 : vk::Format::eR32G32B32A32Sfloat;
         images[i]=TestImage(device,instance.GetAllocator());
         images[i].Create({.imageType=vk::ImageType::e2D,.format=format,.extent={W,H,1},
             .mipLevels=1,.arrayLayers=1,.samples=vk::SampleCountFlagBits::e1,
@@ -48,7 +50,7 @@ int main() {
     }
     auto descriptors=device.createDescriptorSetLayoutUnique({
         .flags=vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount=3,.pBindings=bindings.data()},nullptr,d).value;
+        .bindingCount=4,.pBindings=bindings.data()},nullptr,d).value;
     struct Params {
         std::array<float,12> reproject;
         std::array<float,4> proj,prev_proj;
@@ -65,7 +67,7 @@ int main() {
         .layout=*layout},nullptr,d).value;
     VkBuffer staging{}; VmaAllocation allocation{}; VmaAllocationInfo ai{};
     const VkBufferCreateInfo bi{.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size=N*16*2,.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        .size=N*16*3,.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     const VmaAllocationCreateInfo ac{.flags=VMA_ALLOCATION_CREATE_MAPPED_BIT |
         VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,.usage=VMA_MEMORY_USAGE_AUTO,
         .requiredFlags=VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
@@ -77,34 +79,56 @@ int main() {
                                   .dstStageMask=dst,.dstAccessMask=dst_access};
         cmd.pipelineBarrier2({.memoryBarrierCount=1,.pMemoryBarriers=&b},d);
     };
+    const auto f32_to_f16 = [](float v) -> u16 {
+        u32 bits = 0;
+        std::memcpy(&bits, &v, 4);
+        const u32 sign = (bits >> 16) & 0x8000u;
+        const int exp = int((bits >> 23) & 0xFFu) - 127 + 15;
+        const u32 mant = bits & 0x7FFFFFu;
+        if (exp <= 0) return u16(sign);
+        if (exp >= 31) return u16(sign | 0x7C00u);
+        return u16(sign | (u32(exp) << 10) | (mant >> 13));
+    };
     const auto run=[&](const char* label,float depth,float translation,float rotation,
                        float object_depth,u32 mode,float expected,bool jitter=false,
                        float obj_r=2.f,float obj_g=0.f,float obj_b=1.f) {
         auto* pixels=static_cast<float*>(ai.pMappedData);
+        auto* u32_pixels=reinterpret_cast<u32*>(pixels + N * 8);
+        const u32 packed_mv = u32(f32_to_f16(obj_r)) | (u32(f32_to_f16(obj_g)) << 16);
+        const float eff_depth = obj_b > 0.5f ? object_depth : -1.0f;
+        u32 depth_bits = 0;
+        std::memcpy(&depth_bits, &eff_depth, 4);
         for (u32 p=0;p<N;++p) {
             pixels[p*4]=depth;
             pixels[N*4+p*4]=obj_r; pixels[N*4+p*4+1]=obj_g;
             pixels[N*4+p*4+2]=obj_b; pixels[N*4+p*4+3]=object_depth;
+            u32_pixels[p*2]=packed_mv;
+            u32_pixels[p*2+1]=depth_bits;
         }
         const auto cmd=scheduler.CommandBuffer();
-        std::array<vk::ImageMemoryBarrier2,3> transitions{};
-        for (u32 i=0;i<3;++i) transitions[i]={
+        std::array<vk::ImageMemoryBarrier2,4> transitions{};
+        for (u32 i=0;i<4;++i) transitions[i]={
             .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,
             .dstStageMask=vk::PipelineStageFlagBits2::eAllCommands,
             .dstAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
             .oldLayout=vk::ImageLayout::eUndefined,.newLayout=vk::ImageLayout::eGeneral,
             .image=vk::Image(images[i]),.subresourceRange={vk::ImageAspectFlagBits::eColor,0,1,0,1}};
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount=3,.pImageMemoryBarriers=transitions.data()},d);
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount=4,.pImageMemoryBarriers=transitions.data()},d);
         for (u32 i : {0u,2u}) {
             const vk::BufferImageCopy region{.bufferOffset=i/2*N*16,
                 .imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},.imageExtent={W,H,1}};
             cmd.copyBufferToImage(staging,vk::Image(images[i]),vk::ImageLayout::eGeneral,region,d);
         }
+        {
+            const vk::BufferImageCopy region{.bufferOffset=N*32,
+                .imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1},.imageExtent={W,H,1}};
+            cmd.copyBufferToImage(staging,vk::Image(images[3]),vk::ImageLayout::eGeneral,region,d);
+        }
         barrier(cmd,vk::PipelineStageFlagBits2::eTransfer,vk::AccessFlagBits2::eTransferWrite,
             vk::PipelineStageFlagBits2::eComputeShader,vk::AccessFlagBits2::eShaderRead);
-        std::array<vk::DescriptorImageInfo,3> infos{};
-        std::array<vk::WriteDescriptorSet,3> writes{};
-        for (u32 i=0;i<3;++i) {
+        std::array<vk::DescriptorImageInfo,4> infos{};
+        std::array<vk::WriteDescriptorSet,4> writes{};
+        for (u32 i=0;i<4;++i) {
             infos[i]={.imageView=*views[i],.imageLayout=vk::ImageLayout::eGeneral};
             writes[i]={.dstBinding=i,.descriptorCount=1,.descriptorType=bindings[i].descriptorType,
                 .pImageInfo=&infos[i]};
@@ -141,6 +165,7 @@ int main() {
     run("static camera cancels jitter",distant,0,0,0,0,0,true);
     run("matching object vector",distant,0,0,distant,1,2);
     run("stale distant object vector",distant,0,0,0.9999f,1,0);
+    run("cleared RG32UI sentinel ignored at depth 0",0.f,0,0,0.f,1,0,false,2.f,0.f,0.f);
     run("Pass 0x2e moving Hunter self-motion",0.5f,0,0,1.f,32u,0.212625f,false,0.30f,0.50f,0.f);
     run("Pass 0x2e static NPC cancels camera pan",distant,1000,0,1.f,32u,
         4.5f*1000*(1-distant)/0.05f,false,0.10f,0.50f,0.f);

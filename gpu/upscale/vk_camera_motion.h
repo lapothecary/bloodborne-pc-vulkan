@@ -42,6 +42,10 @@ public:
     }
     /// This frame's object motion image (after RecordMotion), for the debug view; or null.
     vk::ImageView ObjectMotionView() const noexcept;
+    /// 1x1 RG32UI fallback view (General layout, cleared to -1.0f sentinel) when object motion is off.
+    vk::ImageView DummyObjectMotionView() const noexcept {
+        return dummy_object_view ? *dummy_object_view : vk::ImageView{};
+    }
     vk::Image ObjectMotionImage(u32 width, u32 height) const noexcept;
 
     void SetJitter(std::array<float, 2> value) noexcept {
@@ -140,6 +144,9 @@ private:
     vk::UniqueDescriptorSetLayout motion_desc_layout;
     vk::UniquePipelineLayout motion_pipeline_layout;
     vk::UniquePipeline motion_pipeline;
+    VideoCore::HostImage dummy_object_image;
+    vk::UniqueImageView dummy_object_view;
+    bool dummy_object_ready = false;
 
     ObjectMotion* object_motion = nullptr;
     vk::ImageView native_vel_view{};

@@ -2424,7 +2424,7 @@ void TemporalUpscaler::Run() {
                        {{input_depth, w, h, 4, "depth", "f32", vk::ImageAspectFlagBits::eDepth}});
             if (const auto object = camera_motion.ObjectMotionImage(w, h); object) {
                 DumpImages(instance, scheduler, cmdbuf, dump,
-                           {{object, w, h, 16, "objects", "rgba32f"}});
+                           {{object, w, h, 8, "objects", "rg32ui"}});
             }
         }
         // The result replaces the scene color's RGB (its alpha carries data for the post).
@@ -2440,12 +2440,13 @@ void TemporalUpscaler::Run() {
                                                  .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo mask_info{.imageView = *reactive_view,
                                                 .imageLayout = vk::ImageLayout::eGeneral};
-        // Sampled for the debug view only; the object image falls back to the motion image.
+        // Sampled for the debug view only; fall back to the 1x1 RG32UI dummy view.
         const vk::ImageView objects = camera_motion.ObjectMotionView();
+        const vk::ImageView dummy_objects = camera_motion.DummyObjectMotionView();
         const vk::DescriptorImageInfo motion_info{.imageView = *motion_view,
                                                   .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo objects_info{
-            .imageView = objects ? objects : *motion_view,
+            .imageView = objects ? objects : (dummy_objects ? dummy_objects : *motion_view),
             .imageLayout = vk::ImageLayout::eGeneral};
         const std::array<vk::WriteDescriptorSet, 5> writes = {{
             {.dstBinding = 0,
@@ -3763,7 +3764,7 @@ void TemporalUpscaler::RunScaled() {
                 // inputs: only dump it when it matches, to avoid an out-of-bounds GPU copy.
                 if (const auto object = camera_motion.ObjectMotionImage(w, h); object) {
                     DumpImages(instance, scheduler, cmdbuf, dump,
-                               {{object, w, h, 16, "objects", "rgba32f"}});
+                               {{object, w, h, 8, "objects", "rg32ui"}});
                 }
             }
         }

@@ -119,16 +119,10 @@ void EmitVertexMotion(EmitContext& ctx) {
     ctx.AddLabel(store_label);
     const Id store_address = address(MotionVectors::positions_address,
                                      ctx.OpIAdd(u32_type, store_base, slot), 16);
-    // Indexed draws may invoke the same vertex more than once. Atomic component stores
-    // avoid write/write races; all these invocations produce the same clip position.
-    const Id scalar_ptr = ctx.TypePointer(spv::StorageClass::PhysicalStorageBuffer, u32_type);
-    const Id scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Device));
-    for (u32 i = 0; i < 4; ++i) {
-        const Id ptr = ctx.OpConvertUToPtr(scalar_ptr,
-            ctx.OpIAdd(ctx.U64, store_address, ctx.Constant(ctx.U64, u64(i * 4))));
-        const Id bits = ctx.OpBitcast(u32_type, ctx.OpCompositeExtract(ctx.F32[1], position, i));
-        ctx.OpAtomicExchange(u32_type, ptr, scope, ctx.u32_zero_value, bits);
-    }
+    // Every indexed-draw invocation for the same vertex produces the identical clip position,
+    // so one aligned 16-byte vec4 store eliminates 4x Device-scope L2/VRAM atomic stalls.
+    ctx.OpStore(ctx.OpConvertUToPtr(f32x4_ptr, store_address), position,
+                spv::MemoryAccessMask::Aligned, 16u);
     ctx.OpBranch(store_merge);
     ctx.AddLabel(store_merge);
 
@@ -176,13 +170,21 @@ void EmitFragmentMotion(EmitContext& ctx) {
     const Id valid = ctx.OpSelect(f32_type, front,
                                   ctx.OpCompositeExtract(f32_type, previous, 2u), zero);
     // Uninstrumented draws can overwrite the final scene depth after this pixel was
-    // written. Preserve depth so the compose pass can reject an occluded vector.
+    // written. Preserve bit-exact FP32 depth in .g (-1.0f sentinel when invalid) and pack
+    // FP16 screen-space motion (matching final RG16F motion_img) in .r -> 64-bit RG32UI
+    // (cuts 7th G-Buffer MRT bandwidth & VRAM in half vs 128-bit RGBA32F).
     const Id depth = ctx.OpCompositeExtract(f32_type,
                                             ctx.OpLoad(ctx.F32[4], ctx.frag_coord), 2u);
+    const Id mv_vec2 = ctx.OpCompositeConstruct(
+        ctx.F32[2], std::array<Id, 2>{ctx.OpSelect(f32_type, front, dx, zero),
+                                      ctx.OpSelect(f32_type, front, dy, zero)});
+    const Id packed_xy = ctx.OpPackHalf2x16(ctx.U32[1], mv_vec2);
+    const Id has_valid = ctx.OpFOrdGreaterThan(ctx.U1[1], valid, ctx.Constant(f32_type, 0.5f));
+    const Id depth_or_invalid =
+        ctx.OpSelect(f32_type, has_valid, depth, ctx.Constant(f32_type, -1.0f));
+    const Id depth_bits = ctx.OpBitcast(ctx.U32[1], depth_or_invalid);
     ctx.OpStore(ctx.motion_frag_out,
-                ctx.OpCompositeConstruct(ctx.F32[4], std::array<Id, 4>{
-                    ctx.OpSelect(f32_type, front, dx, zero),
-                    ctx.OpSelect(f32_type, front, dy, zero), valid, depth}));
+                ctx.OpCompositeConstruct(ctx.U32[2], std::array<Id, 2>{packed_xy, depth_bits}));
 }
 
 // Stage 8: Multi-tile vertex batching for Filter\GXLightAcc.vpo (`0x000000008747a367`).

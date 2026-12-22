@@ -643,6 +643,59 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     return !(info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors);
 }
 
+// Verify a cached `fs.motion_vectors` SPIR-V module writes the packed RG32UI (`uvec2`)
+// format to `Location MotionVectors::Output` (slot 7) instead of legacy `vec4` (`RGBA32F`).
+bool IsMotionFsRg32uiSpv(std::span<const u32> spv) noexcept {
+    constexpr u32 kMagic = 0x07230203u;
+    constexpr u32 kOpTypeInt = 21u;
+    constexpr u32 kOpTypeVector = 23u;
+    constexpr u32 kOpTypePointer = 32u;
+    constexpr u32 kOpFunction = 54u;
+    constexpr u32 kOpVariable = 59u;
+    constexpr u32 kOpDecorate = 71u;
+    constexpr u32 kDecoLocation = 30u;
+    constexpr u32 kStorageOutput = 3u;
+    if (spv.size() < 5u || spv[0] != kMagic) {
+        return false;
+    }
+    const u32 bound = spv[3];
+    if (bound == 0u || bound > 2'000'000u) {
+        return false;
+    }
+    std::vector<u8> is_u32_ty(bound, 0u);
+    std::vector<u8> is_uvec2_ty(bound, 0u);
+    std::vector<u32> ptr_pointee(bound, 0u);
+    std::vector<u8> has_loc(bound, 0u);
+    std::vector<u32> loc(bound, 0u);
+    for (size_t pos = 5u; pos < spv.size();) {
+        const u32 wc = spv[pos] >> 16;
+        const u32 op = spv[pos] & 0xFFFFu;
+        if (wc == 0u || pos + wc > spv.size() || op == kOpFunction) {
+            break;
+        }
+        const u32* w = &spv[pos];
+        if (op == kOpDecorate && wc == 4u && w[1] < bound && w[2] == kDecoLocation) {
+            has_loc[w[1]] = 1u;
+            loc[w[1]] = w[3];
+        } else if (op == kOpTypeInt && wc == 4u && w[1] < bound && w[2] == 32u && w[3] == 0u) {
+            is_u32_ty[w[1]] = 1u;
+        } else if (op == kOpTypeVector && wc == 4u && w[1] < bound && w[2] < bound &&
+                   is_u32_ty[w[2]] && w[3] == 2u) {
+            is_uvec2_ty[w[1]] = 1u;
+        } else if (op == kOpTypePointer && wc == 4u && w[1] < bound && w[2] == kStorageOutput) {
+            ptr_pointee[w[1]] = w[3];
+        } else if (op == kOpVariable && wc >= 4u && w[1] < bound && w[2] < bound &&
+                   w[3] == kStorageOutput) {
+            if (has_loc[w[2]] && loc[w[2]] == Shader::MotionVectors::Output) {
+                const u32 pointee = ptr_pointee[w[1]];
+                return pointee < bound && is_uvec2_ty[pointee] != 0u;
+            }
+        }
+        pos += wc;
+    }
+    return false;
+}
+
 } // namespace
 
 namespace PipelineStore {
@@ -1356,6 +1409,13 @@ void PipelineCache::WarmUp() {
                 raw_compute_items.push_back(std::move(item));
             }
         } else {
+            if (entry.gfx_key.motion_vectors != 0u &&
+                (entry.gfx_key.color_buffers[Shader::MotionVectors::Output].data_format !=
+                     Gcn::DataFormat::Format32_32 ||
+                 entry.gfx_key.color_buffers[Shader::MotionVectors::Output].num_format !=
+                     Gcn::NumberFormat::Uint)) {
+                continue;
+            }
             if (seen_graphics.insert(entry.gfx_key).second) {
                 for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
                     const u64 hash = entry.gfx_key.stage_hashes[stage];
@@ -1492,6 +1552,10 @@ void PipelineCache::WarmUp() {
                     }
                     if (Shader::Backend::SPIRV::EnsureClipDistanceInitializedInSpv(spv)) {
                         upgraded_from_raw = !bypass_opt_cache;
+                    }
+                    if (item.program->info.hw_stage == Shader::HwStage::Fragment &&
+                        item.spec.runtime_info.hw.fs.motion_vectors && !IsMotionFsRg32uiSpv(spv)) {
+                        continue;
                     }
                     auto [result, created] = instance.GetDevice().createShaderModule(
                         {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
@@ -2002,6 +2066,10 @@ void PipelineCache::WarmUp() {
                     }
                     if (Shader::Backend::SPIRV::EnsureClipDistanceInitializedInSpv(spv)) {
                         upgraded = !bypass_opt_cache;
+                    }
+                    if (item.program->info.hw_stage == Shader::HwStage::Fragment &&
+                        item.spec.runtime_info.hw.fs.motion_vectors && !IsMotionFsRg32uiSpv(spv)) {
+                        continue;
                     }
                     auto [res, created] = instance.GetDevice().createShaderModule(
                         {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});

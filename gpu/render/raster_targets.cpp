@@ -707,7 +707,7 @@ bool Rasterizer::InspectMtPassTargets(
             vk::FormatFeatureFlagBits2::eColorAttachment);
     }
     if (has_motion_mv) {
-        out.color_formats[Shader::MotionVectors::Output] = vk::Format::eR32G32B32A32Sfloat;
+        out.color_formats[Shader::MotionVectors::Output] = vk::Format::eR32G32Uint;
         out.num_color_attachments =
             std::max<u32>(out.num_color_attachments, Shader::MotionVectors::Output + 1u);
         out.has_motion_attachment = true;

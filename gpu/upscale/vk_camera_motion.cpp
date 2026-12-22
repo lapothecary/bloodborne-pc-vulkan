@@ -84,7 +84,7 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
     for_upscaler = !(upscaler && std::strcmp(upscaler, "none") == 0);
     const auto device = instance.GetDevice();
     if (for_upscaler) {
-        const std::array<vk::DescriptorSetLayoutBinding, 3> motion_bindings = {{
+        const std::array<vk::DescriptorSetLayoutBinding, 4> motion_bindings = {{
             {.binding = 0,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
@@ -94,6 +94,10 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 2,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 3,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
@@ -121,6 +125,25 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
                     .layout = *motion_pipeline_layout,
                 }));
         device.destroyShaderModule(motion_module);
+
+        dummy_object_image = VideoCore::HostImage(device, instance.GetAllocator());
+        dummy_object_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR32G32Uint,
+            .extent = {1, 1, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        dummy_object_view = Check(device.createImageViewUnique({
+            .image = vk::Image(dummy_object_image),
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR32G32Uint,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
     }
     if (!debug_overlay) {
         return;
@@ -175,7 +198,13 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
     std::printf("GPU: camera motion debug overlay on\n");
 }
 
-CameraMotion::~CameraMotion() = default;
+CameraMotion::~CameraMotion() {
+    if (dummy_object_image) {
+        scheduler.Finish();
+        dummy_object_view.reset();
+        dummy_object_image.Destroy();
+    }
+}
 
 float CameraMotion::VerticalFov() const noexcept {
     return 2.0f * std::atan(1.0f / std::abs(current.proj[1]));
@@ -355,14 +384,50 @@ vk::Image CameraMotion::ObjectMotionImage(u32 width, u32 height) const noexcept 
 void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_view, u32 width,
                                 u32 height) {
     CommitFrameCamera();
+    if (!dummy_object_ready && dummy_object_image) {
+        const vk::Image img = vk::Image(dummy_object_image);
+        scheduler.Record([img](vk::CommandBuffer cmdbuf) {
+            const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+            const vk::ImageMemoryBarrier2 to_clear{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+                .srcAccessMask = {},
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = img,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier2(
+                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_clear});
+            vk::ClearColorValue sentinel{};
+            sentinel.setUint32({0u, 0xBF800000u, 0u, 0u});
+            cmdbuf.clearColorImage(img, vk::ImageLayout::eGeneral, sentinel, range);
+            const vk::ImageMemoryBarrier2 to_read{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = img,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier2(
+                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+        });
+        dummy_object_ready = true;
+    }
     bool object_valid = false;
-    vk::ImageView object_view = object_motion && object_motion->Enabled()
-        ? object_motion->PrepareRead(width, height, object_valid) : depth_view;
-    vk::ImageLayout object_layout = vk::ImageLayout::eGeneral;
+    vk::ImageView object_u32_view = object_motion && object_motion->Enabled()
+                                        ? object_motion->PrepareRead(width, height, object_valid)
+                                        : *dummy_object_view;
+    vk::ImageView vel_view = depth_view;
+    vk::ImageLayout vel_layout = vk::ImageLayout::eGeneral;
     u32 mode = object_valid ? 1u : 0u;
     if (!object_valid && native_vel_view && native_vel_fps_q4 >= 16u) {
-        object_view = native_vel_view;
-        object_layout = native_vel_layout;
+        vel_view = native_vel_view;
+        vel_layout = native_vel_layout;
         mode = native_vel_fps_q4;
     }
     const PushConstants push{
@@ -376,35 +441,41 @@ void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_v
     };
     // bbport: everything the pass reads is captured: it may be recorded on a recording thread
     // while this thread goes on with the next frame's camera.
-    scheduler.RecordCrumb({.name = "camera motion"}, [push, depth_view, motion_view, object_view,
-                      object_layout, width, height,
-                      pipeline = *motion_pipeline,
-                      layout = *motion_pipeline_layout](vk::CommandBuffer cmdbuf) {
-        const vk::DescriptorImageInfo depth_info{.imageView = depth_view,
-                                                 .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo motion_info{.imageView = motion_view,
-                                                  .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo object_info{.imageView = object_view,
-                                                  .imageLayout = object_layout};
-        const std::array<vk::WriteDescriptorSet, 3> writes = {{
-            {.dstBinding = 0,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &depth_info},
-            {.dstBinding = 1,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
-             .pImageInfo = &motion_info},
-            {.dstBinding = 2,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &object_info},
-        }};
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
-        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
-        cmdbuf.dispatch((width + 7) / 8, (height + 7) / 8, 1);
-    });
+    scheduler.RecordCrumb(
+        {.name = "camera motion"},
+        [push, depth_view, motion_view, vel_view, vel_layout, object_u32_view, width, height,
+         pipeline = *motion_pipeline, layout = *motion_pipeline_layout](vk::CommandBuffer cmdbuf) {
+            const vk::DescriptorImageInfo depth_info{.imageView = depth_view,
+                                                     .imageLayout = vk::ImageLayout::eGeneral};
+            const vk::DescriptorImageInfo motion_info{.imageView = motion_view,
+                                                      .imageLayout = vk::ImageLayout::eGeneral};
+            const vk::DescriptorImageInfo vel_info{.imageView = vel_view,
+                                                   .imageLayout = vel_layout};
+            const vk::DescriptorImageInfo object_u32_info{
+                .imageView = object_u32_view, .imageLayout = vk::ImageLayout::eGeneral};
+            const std::array<vk::WriteDescriptorSet, 4> writes = {{
+                {.dstBinding = 0,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &depth_info},
+                {.dstBinding = 1,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eStorageImage,
+                 .pImageInfo = &motion_info},
+                {.dstBinding = 2,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &vel_info},
+                {.dstBinding = 3,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &object_u32_info},
+            }};
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+            cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+            cmdbuf.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        });
     scheduler.BumpPushConstantsEpoch();
 }
 
