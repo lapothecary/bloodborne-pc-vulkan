@@ -581,6 +581,7 @@ namespace {
 struct StageBVtxIdxDedup {
     const Scheduler* sched = nullptr;
     u64 vtx_epoch = 0;
+    vk::Pipeline vtx_pipeline = VK_NULL_HANDLE;
     const void* last_vtx_memo = nullptr;
     u64 last_vtx_memo_gen = 0;
     VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
@@ -637,10 +638,10 @@ StageBVtxIdxDedup& GetVtxIdxDedup(u32 bucket = Scheduler::kNoReorderBucket) {
 
 void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, const PreparedDraw* prepared) {
     ResolveVertexBuffers(pipeline, prepared);
-    EmitVertexBuffers();
+    EmitVertexBuffers(pipeline ? pipeline->Handle() : vk::Pipeline{});
 }
 
-void Rasterizer::EmitVertexBuffers() {
+void Rasterizer::EmitVertexBuffers(vk::Pipeline target_pipeline) {
     BB_SECTION(EmitVertexBuffers);
     // bbport: only the used entries go into the recording chunk (the static vectors hold 32 of
     // each: ~3 KiB copied per draw).
@@ -654,25 +655,28 @@ void Rasterizer::EmitVertexBuffers() {
     const u32 attr_cnt = memo ? memo->count : static_cast<u32>(v.attributes.size());
     const auto* const buf_ptr = memo ? memo->host_buffers.data() : v.host_buffers.data();
     const auto* const off_ptr = memo ? memo->host_offsets.data() : v.host_offsets.data();
-    // Guard vkCmdSetVertexInputEXT / vkCmdBindVertexBuffers skipping to NVIDIA (0x10de) by
-    // default: Intel Arc Windows drivers (101.9175) and RADV can lose dynamic vertex input state
-    // when skipped across pipeline binds or render-pass boundaries (zero-copy CPU memos stay ON).
-    static const bool vtx_cmd_dedup = [this] {
+    // S4-4: Enable vertex buffer + vertex input dedup on ALL vendors (NVIDIA, AMD, Intel).
+    // `vkCmdBindVertexBuffers` is pipeline-independent in core Vulkan on all GPUs; for
+    // `vkCmdSetVertexInputEXT`, non-NVIDIA drivers (Intel Arc Windows / RADV) key layout dedup
+    // on `target_pipeline` so dynamic vertex input state is always re-emitted on pipeline change.
+    static const bool vtx_cmd_dedup = [] {
         if (const char* env = std::getenv("BB_VTX_IDX_DEDUP")) {
             return env[0] != '0';
         }
-        return instance.GetVendorID() == 0x10de;
+        return true;
     }();
+    static const bool is_nvidia = (instance.GetVendorID() == 0x10de);
     if (dynamic_input && StageBFastBind() && vtx_cmd_dedup) {
         auto& d = GetVtxIdxDedup(scheduler.ActiveReorderBucket());
         const u64 cur_epoch = scheduler.DescriptorStateEpoch();
         const bool same_epoch = (d.sched == &scheduler && d.vtx_epoch == cur_epoch);
-        if (same_epoch && memo != nullptr && d.last_vtx_memo == memo &&
+        const bool pipe_ok = is_nvidia || (target_pipeline && d.vtx_pipeline == target_pipeline);
+        if (same_epoch && pipe_ok && memo != nullptr && d.last_vtx_memo == memo &&
             d.last_vtx_memo_gen == v.memo_gen) {
             return;
         }
         const bool same_layout =
-            same_epoch && d.bindings.size() == bind_cnt && d.attributes.size() == attr_cnt &&
+            same_epoch && pipe_ok && d.bindings.size() == bind_cnt && d.attributes.size() == attr_cnt &&
             (bind_cnt == 0u ||
              std::memcmp(d.bindings.data(), bind_ptr, bind_cnt * sizeof(bind_ptr[0])) == 0) &&
             (attr_cnt == 0u ||
@@ -689,6 +693,7 @@ void Rasterizer::EmitVertexBuffers() {
         }
         d.sched = &scheduler;
         d.vtx_epoch = cur_epoch;
+        d.vtx_pipeline = target_pipeline;
         d.last_vtx_memo = memo;
         d.last_vtx_memo_gen = v.memo_gen;
         if (!same_buffers) {
@@ -712,6 +717,18 @@ void Rasterizer::EmitVertexBuffers() {
         }
         d.bindings.assign(bind_ptr, bind_ptr + bind_cnt);
         d.attributes.assign(attr_ptr, attr_ptr + attr_cnt);
+        if (same_buffers) {
+            scheduler.ReserveRecordData(
+                bind_cnt * sizeof(bind_ptr[0]) + attr_cnt * sizeof(attr_ptr[0]) + 64);
+            const auto bindings = scheduler.RecordData(
+                std::span<const vk::VertexInputBindingDescription2EXT>{bind_ptr, bind_cnt});
+            const auto attributes = scheduler.RecordData(
+                std::span<const vk::VertexInputAttributeDescription2EXT>{attr_ptr, attr_cnt});
+            scheduler.Record([bindings, attributes](vk::CommandBuffer cmdbuf) {
+                cmdbuf.setVertexInputEXT(bindings, attributes);
+            });
+            return;
+        }
     }
     scheduler.ReserveRecordData(
         bind_cnt * sizeof(bind_ptr[0]) + attr_cnt * sizeof(attr_ptr[0]) +
@@ -1433,11 +1450,12 @@ void Rasterizer::BindIndexBuffer(u32 index_offset) {
 }
 
 void Rasterizer::EmitIndexBuffer() {
-    static const bool ib_cmd_dedup = [this] {
+    // S4-4: `vkCmdBindIndexBuffer` is pipeline-independent in Vulkan across all GPU vendors.
+    static const bool ib_cmd_dedup = [] {
         if (const char* env = std::getenv("BB_VTX_IDX_DEDUP")) {
             return env[0] != '0';
         }
-        return instance.GetVendorID() == 0x10de;
+        return true;
     }();
     if (StageBFastBind() && ib_cmd_dedup) {
         auto& d = GetVtxIdxDedup(scheduler.ActiveReorderBucket());

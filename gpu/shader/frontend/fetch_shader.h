@@ -6,7 +6,7 @@
 
 #include <cstdlib>
 #include <optional>
-#include <vector>
+#include <boost/container/static_vector.hpp>
 
 #include "common/types.h"
 #include "shader/info.h"
@@ -64,8 +64,9 @@ struct VertexAttribute {
 };
 
 struct FetchShaderData {
+    static constexpr size_t MaxAttributes = 32;
     u32 size = 0; ///< code bytes up to and including S_SETPC_B64
-    std::vector<VertexAttribute> attributes;
+    boost::container::static_vector<VertexAttribute, MaxAttributes> attributes;
     s8 vertex_offset_sgpr = -1;   ///< SGPR the fetch shader adds to v0 (base vertex), or -1
     s8 instance_offset_sgpr = -1; ///< SGPR added to v3 (base instance), or -1
 
@@ -84,6 +85,9 @@ inline thread_local const FetchShaderData* fetch_shader_replay = nullptr;
 
 /// The fetch shader's code (its address is in the user data SGPR pair at `sgpr_base`).
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
+
+/// Zero-copy thread-local cached fetch shader parse (valid until next call on same thread).
+const FetchShaderData* ParseFetchShaderCached(const Shader::Info& info);
 
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info);
 

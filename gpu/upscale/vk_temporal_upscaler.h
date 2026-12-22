@@ -240,10 +240,13 @@ public:
     /// Presenter: the output-size display buffer standing in for the guest one at `address`.
     struct Display {
         vk::Image image;
+        vk::ImageView sampled_view;
         vk::Format format;
         u32 width, height;
     };
-    bool DisplayOverride(VAddr address, Display& display);
+    bool DisplayOverride(VAddr address, Display& display,
+                         vk::Format view_format = vk::Format::eUndefined,
+                         vk::ComponentMapping view_mapping = {});
     /// The game's display pass of `address` begins (recording thread): frame generation
     /// interpolates this frame now, its scene with the UI complete.
     void OnDisplayPassStart(VAddr address);
@@ -426,10 +429,11 @@ private:
         vk::Image image{};
         vk::Format format;
         vk::ComponentMapping mapping;
+        bool sampled_only = false;
         vk::UniqueImageView view;
     };
     vk::ImageView Mirror(vk::Image image, std::vector<MirrorView>& views, vk::Format format,
-                         vk::ComponentMapping mapping);
+                         vk::ComponentMapping mapping, bool sampled_only = false);
     std::vector<MirrorView> ui_views;
     struct DisplayImage {
         VideoCore::HostImage image;

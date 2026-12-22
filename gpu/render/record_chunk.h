@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 #include "bbport_toggles.h"
@@ -69,12 +70,12 @@ public:
     void Execute(vk::CommandBuffer cmdbuf) {
         for (CommandBase* command = first; command;) {
             CommandBase* const next = command->next;
-            command->Execute(cmdbuf);
-            command->~CommandBase();
+            command->exec(command, cmdbuf);
             command = next;
         }
         first = last = nullptr;
         used = 0;
+        last_prefetch_line = 0;
     }
 
     [[nodiscard]] bool Empty() const noexcept {
@@ -93,32 +94,41 @@ public:
 
 private:
     /// The recording thread last read these cache lines: the first write to each has to take
-    /// it back from that core. Requesting ownership a few lines ahead overlaps those
-    /// transfers instead of stalling on each (RecordPrefetch).
-    void PrefetchAhead() const {
-        if (!BbToggle::Disabled(BbToggle::RecordPrefetch)) {
-            __builtin_prefetch(storage + used + 384, 1, 3);
-            __builtin_prefetch(storage + used + 448, 1, 3);
+    /// it back from that core. Requesting ownership once per 128 B boundary clamped inside
+    /// `storage` avoids redundant prefetchw instructions and out-of-bounds prefetches.
+    void PrefetchAhead() noexcept {
+        const size_t line = used >> 7;
+        if (line != last_prefetch_line) {
+            last_prefetch_line = line;
+            if (used + 448 < Capacity && !BbToggle::Disabled(BbToggle::RecordPrefetch)) {
+                __builtin_prefetch(storage + used + 384, 1, 3);
+                __builtin_prefetch(storage + used + 448, 1, 3);
+            }
         }
     }
 
     struct CommandBase {
-        virtual ~CommandBase() = default;
-        virtual void Execute(vk::CommandBuffer cmdbuf) = 0;
+        using ExecFn = void (*)(CommandBase*, vk::CommandBuffer);
+        ExecFn exec{};
         CommandBase* next{};
     };
     template <typename Func>
     struct TypedCommand final : CommandBase {
-        explicit TypedCommand(Func&& func_) : func{std::move(func_)} {}
-        explicit TypedCommand(const Func& func_) : func{func_} {}
-        void Execute(vk::CommandBuffer cmdbuf) override {
-            func(cmdbuf);
+        explicit TypedCommand(Func&& func_) : CommandBase{&RunAndDestroy, nullptr}, func{std::move(func_)} {}
+        explicit TypedCommand(const Func& func_) : CommandBase{&RunAndDestroy, nullptr}, func{func_} {}
+        static void RunAndDestroy(CommandBase* base, vk::CommandBuffer cmdbuf) {
+            auto* self = static_cast<TypedCommand*>(base);
+            self->func(cmdbuf);
+            if constexpr (!std::is_trivially_destructible_v<Func>) {
+                self->func.~Func();
+            }
         }
         Func func;
     };
 
     alignas(64) std::byte storage[Capacity];
     size_t used = 0;
+    size_t last_prefetch_line = 0;
     CommandBase* first{};
     CommandBase* last{};
 };

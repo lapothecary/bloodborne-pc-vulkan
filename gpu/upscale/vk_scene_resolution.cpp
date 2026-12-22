@@ -325,7 +325,7 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
         Transition(e, original.aspect_mask, to_native ? read_layout : write_layout,
                    to_native ? read_stage : write_stage, to_native ? read_access : write_access);
         const auto& proxy = e.image.image_ci.extent;
-        Resample(src, dst, original,
+        Resample(e, src, dst, original,
                  to_native ? vk::Extent2D{original.info.size.width, original.info.size.height}
                            : vk::Extent2D{proxy.width, proxy.height});
         // (Depth proxies are single-level: Eligible.)
@@ -367,32 +367,47 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
     if (to_native) e.state.Resolved(); else e.state.CopiedToProxy();
     copying = false;
 }
-void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image& original,
+void SceneTargets::Resample(Entry& e, vk::Image src, vk::Image dst, const VideoCore::Image& original,
                             vk::Extent2D dst_size) {
     const auto device = instance.GetDevice();
     const auto format = original.backing->image.image_ci.format;
     const bool stencil = bool(original.aspect_mask & vk::ImageAspectFlagBits::eStencil);
     const bool stencil_bits = stencil && !depth_stencil_frag;
-    const auto make_view = [&](vk::Image image, vk::ImageAspectFlags aspect,
-                               vk::ImageUsageFlags usage) {
-        const vk::ImageViewUsageCreateInfo usage_ci{.usage = usage};
-        return Check(device.createImageView({
-            .pNext = &usage_ci, .image = image, .viewType = vk::ImageViewType::e2D,
-            .format = format, .subresourceRange = {aspect, 0, 1, 0, 1},
-        }));
-    };
-    const auto depth_view = make_view(src, vk::ImageAspectFlagBits::eDepth,
-                                      vk::ImageUsageFlagBits::eSampled);
-    const auto stencil_view = stencil ? make_view(src, vk::ImageAspectFlagBits::eStencil,
-                                                  vk::ImageUsageFlagBits::eSampled)
-                                      : vk::ImageView{};
-    const auto target_view = make_view(dst, original.aspect_mask,
-                                       vk::ImageUsageFlagBits::eDepthStencilAttachment);
-    scheduler.DeferOperation([device, depth_view, stencil_view, target_view] {
-        device.destroyImageView(depth_view);
-        if (stencil_view) device.destroyImageView(stencil_view);
-        device.destroyImageView(target_view);
-    });
+    // S6-3: Reuse persistent resample views cached on `Entry` (zero per-call vkCreateImageView
+    // / DeferOperation(vkDestroyImageView) churn).
+    if (e.resample_src_img != src || e.resample_dst_img != dst || e.resample_fmt != format ||
+        !e.resample_depth_view || !e.resample_target_view ||
+        (stencil && !e.resample_stencil_view)) [[unlikely]] {
+        auto old_d = std::move(e.resample_depth_view);
+        auto old_s = std::move(e.resample_stencil_view);
+        auto old_t = std::move(e.resample_target_view);
+        if (old_d || old_s || old_t) {
+            scheduler.DeferOperation(
+                [d = std::move(old_d), s = std::move(old_s), t = std::move(old_t)]() mutable {});
+        }
+        const auto make_view = [&](vk::Image image, vk::ImageAspectFlags aspect,
+                                   vk::ImageUsageFlags usage) {
+            const vk::ImageViewUsageCreateInfo usage_ci{.usage = usage};
+            return Check(device.createImageViewUnique({
+                .pNext = &usage_ci, .image = image, .viewType = vk::ImageViewType::e2D,
+                .format = format, .subresourceRange = {aspect, 0, 1, 0, 1},
+            }));
+        };
+        e.resample_depth_view =
+            make_view(src, vk::ImageAspectFlagBits::eDepth, vk::ImageUsageFlagBits::eSampled);
+        e.resample_stencil_view =
+            stencil ? make_view(src, vk::ImageAspectFlagBits::eStencil,
+                                vk::ImageUsageFlagBits::eSampled)
+                    : vk::UniqueImageView{};
+        e.resample_target_view = make_view(dst, original.aspect_mask,
+                                           vk::ImageUsageFlagBits::eDepthStencilAttachment);
+        e.resample_src_img = src;
+        e.resample_dst_img = dst;
+        e.resample_fmt = format;
+    }
+    const vk::ImageView depth_view = *e.resample_depth_view;
+    const vk::ImageView stencil_view = stencil ? *e.resample_stencil_view : vk::ImageView{};
+    const vk::ImageView target_view = *e.resample_target_view;
     const auto pipeline = ResamplePipeline(format, stencil);
     const auto layout = *resample_layout;
     scheduler.RecordCrumb({.name = "scene resample"}, [=](vk::CommandBuffer cmd) {

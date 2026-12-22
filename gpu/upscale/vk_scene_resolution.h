@@ -138,6 +138,13 @@ private:
         vk::PipelineStageFlags2 stages = vk::PipelineStageFlagBits2::eTopOfPipe;
         vk::AccessFlags2 write_access{};
         SceneResolution::Coherence state;
+        // S6-3: Persistent cached depth/stencil resample views (auto-destroyed with Entry).
+        vk::Image resample_src_img{};
+        vk::Image resample_dst_img{};
+        vk::Format resample_fmt = vk::Format::eUndefined;
+        vk::UniqueImageView resample_depth_view;
+        vk::UniqueImageView resample_stencil_view;
+        vk::UniqueImageView resample_target_view;
     };
     static constexpr u64 Key(u64 uid, u32 level) {
         return uid << 4 | level;
@@ -150,7 +157,7 @@ private:
     vk::FormatFeatureFlags Features(vk::Format) const;
     bool Blittable(vk::Format) const;
     bool ShaderResampled(const VideoCore::Image&) const;
-    void Resample(vk::Image src, vk::Image dst, const VideoCore::Image& original,
+    void Resample(Entry& e, vk::Image src, vk::Image dst, const VideoCore::Image& original,
                   vk::Extent2D dst_size);
     vk::Pipeline ResamplePipeline(vk::Format, bool stencil);
     void CreateResampleResources();

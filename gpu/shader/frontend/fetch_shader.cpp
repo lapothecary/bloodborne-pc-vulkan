@@ -88,12 +88,12 @@ FetchShaderData Parse(const u32* code, const u32*& end) {
 
 } // namespace
 
-std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
+const FetchShaderData* ParseFetchShaderCached(const Shader::Info& info) {
     if (fetch_shader_replay) {
-        return *fetch_shader_replay;
+        return fetch_shader_replay;
     }
     if (!info.has_fetch_shader) {
-        return std::nullopt;
+        return nullptr;
     }
     const u32* const code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
 
@@ -107,15 +107,25 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     if (const auto it = cache.find(code);
         !BbToggle::Disabled(BbToggle::FetchShaderCache) && it != cache.end() &&
         std::memcmp(code, it->second.code.data(), it->second.code.size() * sizeof(u32)) == 0) {
-        return it->second.data;
+        return &it->second.data;
     }
     const u32* end;
     FetchShaderData data = Parse(code, end);
     if (cache.size() >= 4096) {
         cache.clear();
     }
-    cache[code] = CachedParse{std::vector<u32>(code, end), data};
-    return data;
+    auto& entry = cache[code];
+    entry.code.assign(code, end);
+    entry.data = data;
+    return &entry.data;
+}
+
+std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
+    const FetchShaderData* cached = ParseFetchShaderCached(info);
+    if (!cached) {
+        return std::nullopt;
+    }
+    return *cached;
 }
 
 } // namespace Shader::Gcn

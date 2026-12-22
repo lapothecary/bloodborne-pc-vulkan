@@ -524,10 +524,17 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     const bool fused_gamma =
         can_fuse_gamma && rasterizer && rasterizer->ConsumeFusedGammaDisplay(cpu_address, fused);
 
+    VideoCore::ImageViewInfo view_info{};
+    view_info.format = FrameViewFormat(attribute.attrib.pixel_format);
+    // The frame is opaque: alpha would blend it with the overlay.
+    view_info.mapping.a = vk::ComponentSwizzle::eOne;
+
     // Scaled upscaler presets: the output-size display buffer drawn by the port.
     TemporalUpscaler::Display display{};
     auto& upscaler = rasterizer->GetUpscaler();
-    const bool upscaled = !fused_gamma && upscaler.DisplayOverride(cpu_address, display);
+    const bool upscaled =
+        !fused_gamma &&
+        upscaler.DisplayOverride(cpu_address, display, view_info.format, view_info.mapping);
     VideoCore::ImageId image_id{};
     if (!fused_gamma && !upscaled) {
         auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
@@ -548,10 +555,6 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     // to record everything handed over before and then submit from this thread.
     draw_scheduler.EndRendering();
 
-    VideoCore::ImageViewInfo view_info{};
-    view_info.format = FrameViewFormat(attribute.attrib.pixel_format);
-    // The frame is opaque: alpha would blend it with the overlay.
-    view_info.mapping.a = vk::ComponentSwizzle::eOne;
     vk::ImageView source{};
     vk::ImageLayout source_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     vk::ImageView lut1d_view{};
@@ -564,25 +567,15 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         lut1d_view = fused.lut1d_view;
         lut1d_layout = fused.lut1d_layout;
     } else if (upscaled) {
-        const vk::Device device = instance.GetDevice();
-        const vk::ImageViewUsageCreateInfo sampled_usage{
-            .usage = vk::ImageUsageFlagBits::eSampled,
-        };
-        source = Check(device.createImageView({
-            .pNext = &sampled_usage,
-            .image = display.image,
-            .viewType = vk::ImageViewType::e2D,
-            .format = view_info.format,
-            .components = view_info.mapping,
-            .subresourceRange = ColorRange,
-        }));
-        draw_scheduler.DeferOperation([device, source] { device.destroyImageView(source); });
+        // S6-3: Use persistent cached sampled view owned by TemporalUpscaler::DisplayImage
+        // (zero per-frame vkCreateImageView / DeferOperation(vkDestroyImageView) churn).
+        source = display.sampled_view;
         source_size = vk::Extent2D{display.width, display.height};
         draw_scheduler.Record([image = display.image](vk::CommandBuffer cmdbuf) {
             const vk::ImageMemoryBarrier2 to_read{
                 .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                 .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
                 .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
                 .oldLayout = vk::ImageLayout::eGeneral,
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -903,18 +896,35 @@ void Presenter::EncodeInterpolated(Frame* frame, u32 slot, vk::Image image, vk::
         view_format = rgba8 && display8 ? display_view_format : format;
     }
     mapping.a = vk::ComponentSwizzle::eOne;
-    const vk::ImageViewUsageCreateInfo sampled_usage{
-        .usage = vk::ImageUsageFlagBits::eSampled,
-    };
-    const vk::ImageView source = Check(device.createImageView({
-        .pNext = &sampled_usage,
-        .image = image,
-        .viewType = vk::ImageViewType::e2D,
-        .format = view_format,
-        .components = mapping,
-        .subresourceRange = ColorRange,
-    }));
-    draw_scheduler.DeferOperation([device, source] { device.destroyImageView(source); });
+    // S6-3: Cache persistent sampled views for FrameGen interpolated sources instead of
+    // vkCreateImageView + DeferOperation(vkDestroyImageView) every interpolated frame.
+    vk::ImageView source{};
+    for (const auto& cv : interp_src_views) {
+        if (cv.image == image && cv.format == view_format && cv.mapping == mapping) {
+            source = *cv.view;
+            break;
+        }
+    }
+    if (!source) {
+        if (interp_src_views.size() >= 16u) {
+            auto old = std::move(interp_src_views);
+            interp_src_views.clear();
+            draw_scheduler.DeferOperation([old = std::move(old)]() mutable { old.clear(); });
+        }
+        const vk::ImageViewUsageCreateInfo sampled_usage{
+            .usage = vk::ImageUsageFlagBits::eSampled,
+        };
+        auto uview = Check(device.createImageViewUnique({
+            .pNext = &sampled_usage,
+            .image = image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = view_format,
+            .components = mapping,
+            .subresourceRange = ColorRange,
+        }));
+        source = *uview;
+        interp_src_views.push_back({image, view_format, mapping, std::move(uview)});
+    }
     const vk::Image dst_image = frame->interp_images[slot];
     const vk::ImageView dst_view = frame->interp_views[slot];
     draw_scheduler.Record([this, frame, dst_image, dst_view, image, source, encode, lut1d_view,

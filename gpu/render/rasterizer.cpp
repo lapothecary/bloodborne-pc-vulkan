@@ -5046,7 +5046,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     bool csm_norm_flushed = false;
     const bool use_csm_norm = PrepareCsmNormalShadow(pipeline, state, csm_norm_flushed);
-    EmitVertexBuffers();
+    EmitVertexBuffers(pipeline->Handle());
     if (is_indexed) {
         BB_SECTION(BDrawEmit);
         EmitIndexBuffer();

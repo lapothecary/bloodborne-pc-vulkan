@@ -1018,7 +1018,7 @@ private:
     void ResolveVertexBuffersImpl(const GraphicsPipeline* pipeline, const PreparedDraw* prepared,
                                   u32 step0_reg, u32 step1_reg,
                                   const DirectVertexDrawInfo* direct_info);
-    void EmitVertexBuffers();
+    void EmitVertexBuffers(vk::Pipeline target_pipeline = VK_NULL_HANDLE);
     void ResolveIndexBuffer(u32 index_offset);
     void ResolveIndexBufferDirect(VAddr address, bool index16, u32 num_indices);
     bool TryAllocateSceneOccQuery(u16 occ_handoff, vk::QueryPool& out_pool,
@@ -1432,6 +1432,19 @@ private:
     };
     static constexpr u32 kStageASmpCacheSize = 64u;
     std::array<StageASmpCacheEntry, kStageASmpCacheSize> stage_a_smp_cache{};
+    // Stage-A persistent scratch buffer for NativeDraw packet serialization (avoids 8 KiB stack
+    // frame / Windows __chkstk per draw on PostDraw).
+    std::array<u32, 2048> native_stream_scratch_{};
+    struct StageAFlatMemoEntry {
+        VAddr key = 0;
+        u32 size = 0;
+        u32 offset = 0;
+        u64 subm_seq = ~0ull;
+        u64 epoch_sig = 0;
+        u64 start_pos = 0;
+    };
+    static constexpr u32 kStageAFlatMemoSize = 256u;
+    std::array<StageAFlatMemoEntry, kStageAFlatMemoSize> stage_a_flat_memo_{};
     std::unique_ptr<NativeStreamConsumer> native_consumer;
     alignas(64) std::array<std::array<u32, kMaxCachedStageWords>, Shader::MaxStageTypes>
         stage_b_ud_cache{};

@@ -258,7 +258,8 @@ private:
     u64 position = 0;     ///< consumer thread only
     u64 retired = 0;      ///< consumer thread only: the GPU is done with everything before this
     u32 retire_probe = 0; ///< consumer thread only: periodic proactive stamp drain counter
-    u64 pending_end = 0, pending_tick = 0, last_published = 0; ///< producer thread only
+    alignas(64) u64 pending_end = 0; ///< producer thread only (separate cache line from consumer)
+    u64 pending_tick = 0, last_published = 0;
     std::array<StampEntry, kStampsCap> stamps{};
     alignas(64) std::atomic<u64> stamps_head{0}; ///< producer writes, consumer reads
     alignas(64) std::atomic<u64> stamps_tail{0}; ///< consumer writes, producer reads

@@ -148,6 +148,13 @@ private:
 
     std::vector<Frame> frames;
     Frame blank_frame;
+    struct CachedSampledView {
+        vk::Image image{};
+        vk::Format format{};
+        vk::ComponentMapping mapping{};
+        vk::UniqueImageView view;
+    };
+    std::vector<CachedSampledView> interp_src_views; ///< S6-3 persistent cache for FG EncodeInterpolated
     std::deque<Frame*> free_frames; ///< oldest first: its present is the likeliest done
     std::mutex free_mutex;
     std::condition_variable free_cv;

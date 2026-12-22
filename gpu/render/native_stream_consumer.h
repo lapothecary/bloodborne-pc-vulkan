@@ -230,6 +230,16 @@ public:
         last_unified_rs_id_ = 0u;
     }
 
+    /// Called on Stage B when a pass-preserving Task unexpectedly closed the render pass
+    /// (e.g. `DirectVkCopyBatchTask` fallback): forces dynamic-state re-emission on the
+    /// next draw while preserving cached `cur_dyn_` values untouched by the copy task.
+    void InvalidatePassKeepDyn() noexcept {
+        last_dyn_cmd_epoch_ = 0u;
+        last_vp_cmd_epoch_ = 0u;
+        last_unified_dyn_epoch_ = 0u;
+        last_unified_rs_id_ = 0u;
+    }
+
     /// Executes a single flat `bb_native_stream` draw chunk directly into Vulkan commands on
     /// Stage B, returning `true` on success (or `false` on malformed stream).
     bool ExecuteDrawStream(Rasterizer& r, const u32* stream, u32 size_dwords,
@@ -303,6 +313,7 @@ private:
         u64 cue_stamp = 0;
         u64 start_pos = 0;
         bool is_flat = false;
+        bool hash_valid = false;
     };
     static constexpr size_t kUnifiedRingMemoSize = 4096;
     std::unique_ptr<std::array<UnifiedRingMemo, kUnifiedRingMemoSize>> unified_ring_memo_;

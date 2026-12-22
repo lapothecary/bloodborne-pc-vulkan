@@ -16,6 +16,19 @@ class Scheduler;
 
 inline constexpr u32 kMaxTrackedBindings = 64;
 
+/// Compact 24-byte slot for `vkCmdPushDescriptorSetWithTemplateKHR` (`3.67x` smaller than
+/// `VkWriteDescriptorSet` + info copy + pointer fixup).
+struct alignas(8) PushTemplateSlot {
+    union {
+        vk::DescriptorImageInfo img;
+        vk::DescriptorBufferInfo buf;
+    };
+    PushTemplateSlot() noexcept : buf{} {}
+};
+static_assert(sizeof(vk::DescriptorImageInfo) == 24u);
+static_assert(sizeof(vk::DescriptorBufferInfo) == 24u);
+static_assert(sizeof(PushTemplateSlot) == 24u);
+
 struct TrackedDescSlot {
     bool is_image{false};
     vk::DescriptorType type{};
@@ -36,6 +49,9 @@ struct GfxPushStateTracker {
     bool has_push_data{false};
     Shader::PushData push_data{};
     std::array<TrackedDescSlot, kMaxTrackedBindings> slots{};
+    vk::DescriptorUpdateTemplate last_template{};
+    u32 last_template_slots{0};
+    std::array<PushTemplateSlot, kMaxTrackedBindings> template_slots{};
 
     void OnDraw(const Scheduler* sched, u64 d_ep, u64 p_ep, vk::PipelineLayout lay) noexcept {
         if (scheduler != sched) {
@@ -45,15 +61,21 @@ struct GfxPushStateTracker {
             layout = lay;
             valid_mask = 0;
             has_push_data = false;
+            last_template = vk::DescriptorUpdateTemplate{};
+            last_template_slots = 0;
             return;
         }
         if (desc_epoch != d_ep) {
             desc_epoch = d_ep;
             layout = lay;
             valid_mask = 0;
+            last_template = vk::DescriptorUpdateTemplate{};
+            last_template_slots = 0;
         } else if (layout != lay) {
             layout = lay;
             valid_mask = 0;
+            last_template = vk::DescriptorUpdateTemplate{};
+            last_template_slots = 0;
         }
         if (push_epoch != p_ep) {
             push_epoch = p_ep;
@@ -68,6 +90,8 @@ struct GfxPushStateTracker {
         layout = vk::PipelineLayout{};
         valid_mask = 0;
         has_push_data = false;
+        last_template = vk::DescriptorUpdateTemplate{};
+        last_template_slots = 0;
     }
 };
 

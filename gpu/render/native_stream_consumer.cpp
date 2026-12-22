@@ -12,6 +12,7 @@
 
 #include "buffers/direct_buffers.h"
 #include "cp/cp_diagnostics.h"
+#include "render/cpu2_opt.h"
 #include "render/direct_pso.h"
 #include "render/direct_states.h"
 #include "render/gcn_to_vk.h"
@@ -1312,7 +1313,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
             } else {
             // Emit vertex & index buffers, push descriptors, bind pipeline (deduped), draw!
-            r.EmitVertexBuffers();
+            r.EmitVertexBuffers(pipeline->Handle());
             if (is_indexed) {
                 BB_SECTION(BDrawEmit);
                 r.EmitIndexBuffer();
@@ -1467,47 +1468,82 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         return false;
     }
 
-    const bool skip_cb_bind = (cur_cmode == Gcn::ColorControl::OperationMode::Disable);
-    const s32 num_cb_slots = std::bit_width(gkey.mrt_mask);
-    u8 active_cb_mask = 0u;
-    if (!skip_cb_bind) {
-        for (s32 cb = 0; cb < num_cb_slots; ++cb) {
-            if ((gkey.mrt_mask & (1u << cb)) != 0u && regs.color_buffers[cb] &&
-                regs.color_target_mask.GetMask(cb) != 0u) {
-                active_cb_mask |= static_cast<u8>(1u << cb);
-            }
-        }
-    }
-    const bool want_depth = (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-                            (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
-    const bool want_cb0_hint = (active_cb_mask == 0u) && want_depth && bool(regs.color_buffers[0]);
-    const u64 cur_targets_sig = ComputeNativeTargetsSig(
-        regs, r.liverpool->last_cb_extent.data(), r.liverpool->last_cb_uid.data(),
-        r.liverpool->last_db_extent, r.liverpool->last_db_uid, active_cb_mask, want_depth,
-        want_cb0_hint);
     const bool is_clear_draw = regs.depth_render_control.depth_clear_enable ||
                                regs.depth_render_control.stencil_clear_enable;
-    const u32 cur_cb_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw;
-    const u32 cur_msaa = u32(regs.aa_config.msaa_num_samples);
-    const bool cur_dwrite =
-        bool(regs.depth_control.depth_write_enable && !regs.depth_view.z_read_only);
-    const bool cur_wsten = regs.WritesStencil();
-    const bool cur_dvalid = regs.depth_buffer.DepthValid();
-    const bool cur_svalid = regs.depth_buffer.StencilValid();
-    const bool need_begin_pass =
-        !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SteadyPassMemo) ||
-        !r.native_stage_a_pass.valid || is_clear_draw ||
-        cur_cb_mask != r.native_stage_a_pass.cb_mask ||
-        gkey.mrt_mask != r.native_stage_a_pass.mrt_mask ||
-        u32(cur_cmode) != r.native_stage_a_pass.color_mode ||
-        cur_msaa != r.native_stage_a_pass.msaa_samples ||
-        cur_dwrite != r.native_stage_a_pass.depth_write ||
-        cur_wsten != r.native_stage_a_pass.writes_stencil ||
-        cur_dvalid != r.native_stage_a_pass.depth_valid ||
-        cur_svalid != r.native_stage_a_pass.stencil_valid ||
-        r.liverpool->last_cb_uid != r.native_stage_a_pass.cb_uid ||
-        r.liverpool->last_db_uid != r.native_stage_a_pass.db_uid ||
-        cur_targets_sig != r.native_stage_a_pass.targets_sig;
+    const u64 cur_ns_epoch = r.liverpool->pso_non_shader_epoch;
+    const bool steady_memo_on =
+        bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SteadyPassMemo);
+    u8 active_cb_mask = 0u;
+    bool want_depth = false;
+    bool want_cb0_hint = false;
+    u64 cur_targets_sig = 0u;
+    u32 cur_cb_mask = 0u;
+    u32 cur_msaa = 0u;
+    bool cur_dwrite = false;
+    bool cur_wsten = false;
+    bool cur_dvalid = false;
+    bool cur_svalid = false;
+    bool need_begin_pass = true;
+    if (BbCpu2Opt::Enabled() && steady_memo_on && !batch_override && !is_clear_draw &&
+        r.native_stage_a_pass.valid &&
+        r.native_stage_a_pass.last_non_shader_epoch == cur_ns_epoch &&
+        gkey.mrt_mask == r.native_stage_a_pass.mrt_mask &&
+        r.liverpool->last_db_uid == r.native_stage_a_pass.db_uid &&
+        r.liverpool->last_db_extent.raw == r.native_stage_a_pass.db_extent_raw &&
+        r.liverpool->last_cb_uid == r.native_stage_a_pass.cb_uid &&
+        std::memcmp(r.liverpool->last_cb_extent.data(),
+                    r.native_stage_a_pass.cb_extent_raw.data(),
+                    sizeof(r.native_stage_a_pass.cb_extent_raw)) == 0) [[likely]] {
+        active_cb_mask = r.native_stage_a_pass.active_cb_mask;
+        want_depth = r.native_stage_a_pass.want_depth;
+        want_cb0_hint = r.native_stage_a_pass.want_cb0_hint;
+        cur_targets_sig = r.native_stage_a_pass.targets_sig;
+        cur_cb_mask = r.native_stage_a_pass.cb_mask;
+        cur_msaa = r.native_stage_a_pass.msaa_samples;
+        cur_dwrite = r.native_stage_a_pass.depth_write;
+        cur_wsten = r.native_stage_a_pass.writes_stencil;
+        cur_dvalid = r.native_stage_a_pass.depth_valid;
+        cur_svalid = r.native_stage_a_pass.stencil_valid;
+        need_begin_pass = false;
+    } else {
+        const bool skip_cb_bind = (cur_cmode == Gcn::ColorControl::OperationMode::Disable);
+        const s32 num_cb_slots = std::bit_width(gkey.mrt_mask);
+        if (!skip_cb_bind) {
+            for (s32 cb = 0; cb < num_cb_slots; ++cb) {
+                if ((gkey.mrt_mask & (1u << cb)) != 0u && regs.color_buffers[cb] &&
+                    regs.color_target_mask.GetMask(cb) != 0u) {
+                    active_cb_mask |= static_cast<u8>(1u << cb);
+                }
+            }
+        }
+        want_depth = (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                     (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+        want_cb0_hint = (active_cb_mask == 0u) && want_depth && bool(regs.color_buffers[0]);
+        cur_targets_sig = ComputeNativeTargetsSig(
+            regs, r.liverpool->last_cb_extent.data(), r.liverpool->last_cb_uid.data(),
+            r.liverpool->last_db_extent, r.liverpool->last_db_uid, active_cb_mask, want_depth,
+            want_cb0_hint);
+        cur_cb_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw;
+        cur_msaa = u32(regs.aa_config.msaa_num_samples);
+        cur_dwrite =
+            bool(regs.depth_control.depth_write_enable && !regs.depth_view.z_read_only);
+        cur_wsten = regs.WritesStencil();
+        cur_dvalid = regs.depth_buffer.DepthValid();
+        cur_svalid = regs.depth_buffer.StencilValid();
+        need_begin_pass =
+            !steady_memo_on || !r.native_stage_a_pass.valid || is_clear_draw ||
+            cur_cb_mask != r.native_stage_a_pass.cb_mask ||
+            gkey.mrt_mask != r.native_stage_a_pass.mrt_mask ||
+            u32(cur_cmode) != r.native_stage_a_pass.color_mode ||
+            cur_msaa != r.native_stage_a_pass.msaa_samples ||
+            cur_dwrite != r.native_stage_a_pass.depth_write ||
+            cur_wsten != r.native_stage_a_pass.writes_stencil ||
+            cur_dvalid != r.native_stage_a_pass.depth_valid ||
+            cur_svalid != r.native_stage_a_pass.stencil_valid ||
+            r.liverpool->last_cb_uid != r.native_stage_a_pass.cb_uid ||
+            r.liverpool->last_db_uid != r.native_stage_a_pass.db_uid ||
+            cur_targets_sig != r.native_stage_a_pass.targets_sig;
+    }
     if (need_begin_pass && !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_BeginRenderPass)) {
         note_rej(NativeStageAReject::PassChange);
         return false;
@@ -1861,14 +1897,19 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 out_off = memo.offset;
                 return true;
             }
-            const u64 h = XXH3_64bits(src_ptr, sz);
-            if (!memo.is_flat && memo.frame_or_stamp == cur_frame && memo.addr == key_addr &&
-                memo.size == sz && memo.hash_or_subm == h && cur_pos >= memo.start_pos &&
-                (cur_pos - memo.start_pos) < max_memo_age) {
-                memo.cue_epoch = cue_subm_epoch;
-                memo.cue_stamp = stamp;
-                out_off = memo.offset;
-                return true;
+            u64 h = 0;
+            bool h_valid = false;
+            if (stamp == 0ULL) {
+                h = XXH3_64bits(src_ptr, sz);
+                h_valid = true;
+                if (!memo.is_flat && memo.hash_valid && memo.frame_or_stamp == cur_frame &&
+                    memo.addr == key_addr && memo.size == sz && memo.hash_or_subm == h &&
+                    cur_pos >= memo.start_pos && (cur_pos - memo.start_pos) < max_memo_age) {
+                    memo.cue_epoch = cue_subm_epoch;
+                    memo.cue_stamp = stamp;
+                    out_off = memo.offset;
+                    return true;
+                }
             }
             const auto off = ring.Allocate(sz, ring_alignment);
             if (!off) {
@@ -1885,6 +1926,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             memo.cue_stamp = stamp;
             memo.start_pos = ring.Position() - sz;
             memo.is_flat = false;
+            memo.hash_valid = h_valid;
             out_off = static_cast<u32>(*off);
             return true;
         }
@@ -2557,7 +2599,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     if (use_csm_norm && r.DrawCsmNormalShadow(pipeline, *active_state)) [[unlikely]] {
         // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
     } else {
-    r.EmitVertexBuffers();
+    r.EmitVertexBuffers(pipeline->Handle());
     if (is_indexed) {
         BB_SECTION(BDrawEmit);
         r.EmitIndexBuffer();
@@ -2654,6 +2696,14 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         r.native_stage_a_pass.stencil_valid = cur_svalid;
         r.native_stage_a_pass.cb_uid = r.liverpool->last_cb_uid;
         r.native_stage_a_pass.db_uid = r.liverpool->last_db_uid;
+        r.native_stage_a_pass.active_cb_mask = active_cb_mask;
+        r.native_stage_a_pass.want_depth = want_depth;
+        r.native_stage_a_pass.want_cb0_hint = want_cb0_hint;
+        r.native_stage_a_pass.db_extent_raw = r.liverpool->last_db_extent.raw;
+        std::memcpy(r.native_stage_a_pass.cb_extent_raw.data(),
+                    r.liverpool->last_cb_extent.data(),
+                    sizeof(r.native_stage_a_pass.cb_extent_raw));
+        r.native_stage_a_pass.last_non_shader_epoch = batch_override ? 0u : cur_ns_epoch;
         r.native_stage_a_pass.targets_sig = cur_targets_sig;
     } else {
         r.native_stage_a_pass.valid = false;

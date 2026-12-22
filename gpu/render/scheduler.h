@@ -352,10 +352,17 @@ public:
     /// submits from the recording threads): the queue would wait for a later submission.
     void WaitSubmitted(u64 tick) {
         u64 submitted = submitted_tick.load(std::memory_order_acquire);
+        if (submitted >= tick) [[likely]] {
+            return;
+        }
+        submitted_waiters.fetch_add(1u, std::memory_order_acq_rel);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        submitted = submitted_tick.load(std::memory_order_acquire);
         while (submitted < tick) {
             Common::AtomicWait(submitted_tick, submitted, std::memory_order_acquire);
             submitted = submitted_tick.load(std::memory_order_acquire);
         }
+        submitted_waiters.fetch_sub(1u, std::memory_order_release);
     }
 
     /// The submission signalling `tick` is in the queue already (no wait).
@@ -888,7 +895,8 @@ private:
     void OpenSubmissionProfile();
     u32 submission_in_frame = 0; ///< BB_GPU_PROFILE: submissions since the frame's last one
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
-    std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
+    alignas(64) std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
+    std::atomic<u32> submitted_waiters{0};          ///< threads blocked in WaitSubmitted()
     u32 current_segment = 0;
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
     size_t segment_bytes = 0;          ///< closures of the current segment handed over or retired
@@ -903,6 +911,7 @@ private:
     std::vector<std::unique_ptr<RecordChunk>> ordered_full;
     std::mutex recorder_mutex;
     std::condition_variable_any recorder_idle_cv;
+    u32 recorder_idle_waiters = 0; ///< threads waiting in SyncRecording() (guarded by recorder_mutex)
     std::deque<std::unique_ptr<RecordChunk>> ordered_queue; ///< guarded by recorder_mutex
     std::atomic<size_t> ordered_queued{0};
     bool ordered_running = false; ///< a thread runs ordered chunks (guarded by recorder_mutex)

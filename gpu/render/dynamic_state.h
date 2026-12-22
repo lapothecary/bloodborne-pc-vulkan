@@ -163,21 +163,52 @@ public:
             return;
         }
         const auto changed = [&](Bit bit) { return (pending & bit) != 0; };
-        if (changed(ViewportsBit)) {
-            emit([v = viewports](vk::CommandBuffer c) {
-                c.setViewportWithCount(v);
-                if (DynCheck::Enabled()) {
-                    DynCheck::SetViewports(c, v, "cache");
+        const bool vp_dirty = changed(ViewportsBit);
+        const bool sc_dirty = changed(ScissorsBit);
+        if (vp_dirty && sc_dirty && viewports.size() == 1 && scissors.size() == 1) [[likely]] {
+            emit([vp = viewports[0], sc = scissors[0]](vk::CommandBuffer c) {
+                c.setViewportWithCount(vp);
+                c.setScissorWithCount(sc);
+                if (DynCheck::Enabled()) [[unlikely]] {
+                    DynCheck::SetViewports(c, Viewports{vp}, "cache");
+                    DynCheck::Set(c, Scissors{sc}, "cache");
                 }
             });
-        }
-        if (changed(ScissorsBit)) {
-            emit([v = scissors](vk::CommandBuffer c) {
-                c.setScissorWithCount(v);
-                if (DynCheck::Enabled()) {
-                    DynCheck::Set(c, v, "cache");
+        } else {
+            if (vp_dirty) {
+                if (viewports.size() == 1) [[likely]] {
+                    emit([vp = viewports[0]](vk::CommandBuffer c) {
+                        c.setViewportWithCount(vp);
+                        if (DynCheck::Enabled()) [[unlikely]] {
+                            DynCheck::SetViewports(c, Viewports{vp}, "cache");
+                        }
+                    });
+                } else {
+                    emit([v = viewports](vk::CommandBuffer c) {
+                        c.setViewportWithCount(v);
+                        if (DynCheck::Enabled()) [[unlikely]] {
+                            DynCheck::SetViewports(c, v, "cache");
+                        }
+                    });
                 }
-            });
+            }
+            if (sc_dirty) {
+                if (scissors.size() == 1) [[likely]] {
+                    emit([sc = scissors[0]](vk::CommandBuffer c) {
+                        c.setScissorWithCount(sc);
+                        if (DynCheck::Enabled()) [[unlikely]] {
+                            DynCheck::Set(c, Scissors{sc}, "cache");
+                        }
+                    });
+                } else {
+                    emit([v = scissors](vk::CommandBuffer c) {
+                        c.setScissorWithCount(v);
+                        if (DynCheck::Enabled()) [[unlikely]] {
+                            DynCheck::Set(c, v, "cache");
+                        }
+                    });
+                }
+            }
         }
         if (changed(DepthTestBit)) {
             emit([v = depth_test](vk::CommandBuffer c) { c.setDepthTestEnable(v); });

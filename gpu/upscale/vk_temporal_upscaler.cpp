@@ -1072,19 +1072,20 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
     }
 
     const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+    const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
     record_barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor,
-                   vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
-                   vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                   vk::AccessFlagBits2::eShaderWrite);
+                   vk::ImageLayout::eUndefined, compute, vk::AccessFlagBits2::eNone,
+                   vk::ImageLayout::eGeneral, compute, vk::AccessFlagBits2::eShaderWrite);
     record_barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
-                   vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
-                   vk::ImageLayout::eGeneral, all, rw);
+                   vk::ImageLayout::eUndefined, compute, vk::AccessFlagBits2::eNone,
+                   vk::ImageLayout::eGeneral, compute, rw);
 
     camera_motion.RecordMotion(input_depth_view, *motion_view, w, h);
     record_barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor,
-                   vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                   vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral, all,
+                   vk::ImageLayout::eGeneral, compute, vk::AccessFlagBits2::eShaderWrite,
+                   vk::ImageLayout::eGeneral,
+                   (UseDlss() || UseFsr4()) ? all : compute,
                    vk::AccessFlagBits2::eShaderRead);
 
     const bool has_reactive = ReactiveOn() && (mask_ready || RecordReactive(input_color_view));
@@ -2139,18 +2140,15 @@ void TemporalUpscaler::OnSceneComposite() {
         mask_ready = RecordReactive(proxy.view);
         return;
     }
-    const auto device = instance.GetDevice();
-    const auto color_view = Check(device.createImageView({
-        .image = vk::Image(color.backing->image),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
+    // S6-3: Reuse TextureCache's persistent cached ImageView on `color` (zero per-frame
+    // vkCreateImageView / DeferOperation(vkDestroyImageView) churn, automatic eviction lifetime).
+    VideoCore::ImageViewInfo color_vi{};
+    color_vi.format = vk::Format::eR16G16B16A16Sfloat;
+    const vk::ImageView color_view = *color.FindView(color_vi).image_view;
     runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
     mask_ready = RecordReactive(color_view);
-    scheduler.DeferOperation([device, color_view] { device.destroyImageView(color_view); });
 }
 
 bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
@@ -2293,19 +2291,19 @@ void TemporalUpscaler::Run() {
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
     };
-    const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+    const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
     // Previous contents are not needed: the layouts start from undefined every frame.
-    own_barrier(vk::Image(motion_image), vk::ImageLayout::eUndefined, all,
-                vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
-                vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
-    own_barrier(vk::Image(output_image), vk::ImageLayout::eUndefined, all,
-                vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral, all, rw);
+    own_barrier(vk::Image(motion_image), vk::ImageLayout::eUndefined, compute,
+                vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral, compute,
+                vk::AccessFlagBits2::eShaderWrite);
+    own_barrier(vk::Image(output_image), vk::ImageLayout::eUndefined, compute,
+                vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral, compute, rw);
 
     camera_motion.RecordMotion(input_depth_view, *motion_view, w, h);
-    own_barrier(vk::Image(motion_image), vk::ImageLayout::eGeneral,
-                vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
-                vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
+    own_barrier(vk::Image(motion_image), vk::ImageLayout::eGeneral, compute,
+                vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral, compute,
+                vk::AccessFlagBits2::eShaderRead);
 
     const bool has_reactive = mask_ready || RecordReactive(input_color_view);
 
@@ -2430,8 +2428,8 @@ void TemporalUpscaler::Run() {
             }
         }
         // The result replaces the scene color's RGB (its alpha carries data for the post).
-        own_barrier(vk::Image(output_image), vk::ImageLayout::eGeneral, all, rw,
-                    vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+        own_barrier(vk::Image(output_image), vk::ImageLayout::eGeneral, compute,
+                    vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral, compute,
                     vk::AccessFlagBits2::eShaderRead);
         runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
@@ -3696,9 +3694,11 @@ void TemporalUpscaler::RunScaled() {
                 const vk::MemoryBarrier2 encoded{
                     .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                     .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                    .dstStageMask = all,
-                    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
-                                     vk::AccessFlagBits2::eMemoryWrite};
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                    vk::PipelineStageFlagBits2::eBlit,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                     vk::AccessFlagBits2::eShaderWrite |
+                                     vk::AccessFlagBits2::eTransferRead};
                 cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &encoded});
             }
             // The game's (encoded) frame, as the output is encoded again by now.
@@ -3710,12 +3710,22 @@ void TemporalUpscaler::RunScaled() {
             if (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerTaa) {
                 ExtraSharpen(vk::Image(output_image), false, ow, oh);
             }
+            // S6-5: Narrow output_image -> ui_image blit barriers from eAllCommands / full-L2
+            // flush to exact compute/color-attachment -> blit stage & access masks.
             barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
-                    vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
+                    vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral,
                     vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
             barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
-                    vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
-                    vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
+                    vk::ImageLayout::eGeneral,
+                    vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                        vk::PipelineStageFlagBits2::eFragmentShader |
+                        vk::PipelineStageFlagBits2::eComputeShader |
+                        vk::PipelineStageFlagBits2::eBlit,
+                    vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eShaderRead |
+                        vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+                    vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
+                    vk::AccessFlagBits2::eTransferWrite);
             const vk::ImageBlit region{
                 .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
                 .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
@@ -3868,18 +3878,23 @@ void TemporalUpscaler::RunScaled() {
 }
 
 vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>& views,
-                                       vk::Format format, vk::ComponentMapping mapping) {
+                                       vk::Format format, vk::ComponentMapping mapping,
+                                       bool sampled_only) {
     // Self-validate against image recreation: never return a view belonging to a previous image.
     if (!views.empty() && views.front().image != image) {
         views.clear();
     }
     for (const auto& entry : views) {
-        if (entry.image == image && entry.format == format && entry.mapping == mapping) {
+        if (entry.image == image && entry.format == format && entry.mapping == mapping &&
+            entry.sampled_only == sampled_only) {
             return *entry.view;
         }
     }
     const vk::ImageViewUsageCreateInfo usage{
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment,
+        .usage = sampled_only
+                     ? vk::ImageUsageFlags{vk::ImageUsageFlagBits::eSampled}
+                     : (vk::ImageUsageFlagBits::eSampled |
+                        vk::ImageUsageFlagBits::eColorAttachment),
     };
     auto view = Check(instance.GetDevice().createImageViewUnique({
         .pNext = &usage,
@@ -3890,7 +3905,7 @@ vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>&
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
     }));
     const vk::ImageView handle = *view;
-    views.push_back({image, format, mapping, std::move(view)});
+    views.push_back({image, format, mapping, sampled_only, std::move(view)});
     return handle;
 }
 
@@ -4145,7 +4160,9 @@ void TemporalUpscaler::SetNativeObjectVelocity(vk::ImageView view, vk::ImageLayo
     camera_motion.SetNativeVelocity(view, layout, fps_q4_int);
 }
 
-bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
+bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display,
+                                       vk::Format view_format,
+                                       vk::ComponentMapping view_mapping) {
     std::scoped_lock lock{display_mutex};
     const auto it = displays.find(address);
     if (it == displays.end() || !it->second.valid || !it->second.image ||
@@ -4153,7 +4170,12 @@ bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
         return false;
     }
     const auto& ext = it->second.image.image_ci.extent;
-    display = {vk::Image(it->second.image), it->second.format, ext.width, ext.height};
+    const vk::Image img = vk::Image(it->second.image);
+    vk::ImageView sv{};
+    if (view_format != vk::Format::eUndefined) {
+        sv = Mirror(img, it->second.views, view_format, view_mapping, /*sampled_only=*/true);
+    }
+    display = {img, sv, it->second.format, ext.width, ext.height};
     if (PresentDumpDue()) {
         DumpPresented(display.image, display.width, display.height, display.format);
     }

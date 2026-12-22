@@ -7,9 +7,11 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/container/static_vector.hpp>
@@ -70,6 +72,14 @@ public:
         return uses_push_descriptors;
     }
 
+    vk::DescriptorUpdateTemplate GetDescriptorUpdateTemplate() const noexcept {
+        return desc_update_template;
+    }
+
+    u32 GetDescriptorTemplateSlots() const noexcept {
+        return desc_template_slots;
+    }
+
     /// The stages present (the compute slot, or the graphics ones), null where absent.
     auto GetStages() const {
         static_assert(static_cast<u32>(Shader::SwStage::Compute) == Shader::MaxStageTypes - 1);
@@ -123,6 +133,8 @@ protected:
     struct SharedLayout {
         vk::UniqueDescriptorSetLayout desc_layout;
         vk::UniquePipelineLayout pipeline_layout;
+        std::mutex templates_mutex;
+        std::vector<std::pair<u32, vk::UniqueDescriptorUpdateTemplate>> push_templates;
     };
 
     const Instance& instance;
@@ -133,6 +145,8 @@ protected:
     std::shared_ptr<SharedLayout> shared_layout;
     vk::PipelineLayout pipeline_layout{};
     vk::DescriptorSetLayout desc_layout{};
+    vk::DescriptorUpdateTemplate desc_update_template{};
+    u32 desc_template_slots{0};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;

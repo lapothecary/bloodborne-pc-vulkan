@@ -796,15 +796,34 @@ void Scheduler::HandOver() {
     if (!commands && !ordered) {
         return;
     }
-    // The chunks that take the current ones' places, taken first (AcquireChunk locks
-    // recorder_mutex) and swapped in below: record_chunk and ordered_chunk are never null, not
-    // even for a fault handler recording on this thread meanwhile (issue #100).
-    std::unique_ptr<RecordChunk> next_record = record_chunk->Empty() ? nullptr : AcquireChunk();
-    std::unique_ptr<RecordChunk> next_ordered = ordered_chunk->Empty() ? nullptr : AcquireChunk();
+    const bool need_next_record = !record_chunk->Empty();
+    const bool need_next_ordered = !ordered_chunk->Empty();
     Worker& worker = *workers[current_segment % workers.size()];
     bool wake = false;
     {
-        std::scoped_lock lk{recorder_mutex};
+        // S5-1: Merge free_chunks pop + queue handoff under ONE `recorder_mutex` lock (cuts
+        // 2-3 locks/HandOver to 1 while keeping `record_chunk`/`ordered_chunk` always non-null).
+        std::unique_ptr<RecordChunk> next_record;
+        std::unique_ptr<RecordChunk> next_ordered;
+        std::unique_lock lk{recorder_mutex};
+        if (need_next_record && !free_chunks.empty()) {
+            next_record = std::move(free_chunks.back());
+            free_chunks.pop_back();
+        }
+        if (need_next_ordered && !free_chunks.empty()) {
+            next_ordered = std::move(free_chunks.back());
+            free_chunks.pop_back();
+        }
+        if ((need_next_record && !next_record) || (need_next_ordered && !next_ordered)) [[unlikely]] {
+            lk.unlock();
+            if (need_next_record && !next_record) {
+                next_record = std::make_unique<RecordChunk>();
+            }
+            if (need_next_ordered && !next_ordered) {
+                next_ordered = std::make_unique<RecordChunk>();
+            }
+            lk.lock();
+        }
         if (commands) {
             for (auto& chunk : full_chunks) {
                 chunk->segment = current_segment;
@@ -889,7 +908,11 @@ void Scheduler::SyncRecording() {
     BbSections::PauseADecodeScope pause_decode;
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
-    recorder_idle_cv.wait(lk, [this] { return RecordingIdle(); });
+    if (!RecordingIdle()) {
+        ++recorder_idle_waiters;
+        recorder_idle_cv.wait(lk, [this] { return RecordingIdle(); });
+        --recorder_idle_waiters;
+    }
 }
 
 void Scheduler::EnterDirectMode() {
@@ -996,22 +1019,26 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
         // chunk usually follows within microseconds, and a sleeping thread costs the producer
         // a wake-up syscall per kick. Keep the default tight (20 us) so inter-chunk and
         // inter-frame gaps do not burn ~1.6 ms/frame of empty PAUSE loops on bb:VkRecorder.
-        if (active_worker.load(std::memory_order_relaxed) == index) {
+        if (active_worker.load(std::memory_order_relaxed) == index &&
+            worker.queued.load(std::memory_order_acquire) == 0 &&
+            ordered_queued.load(std::memory_order_acquire) == 0) {
             static const auto spin_time = std::chrono::microseconds([] {
                 if (const char* env = std::getenv("BB_RECORDER_SPIN_US")) {
                     return std::max(0, std::atoi(env));
                 }
                 return BbThreads::Available() <= 8u ? 2 : 16;
             }());
-            const auto spin_until = std::chrono::steady_clock::now() + spin_time;
-            for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
-                                ordered_queued.load(std::memory_order_acquire) == 0;
-                 ++spins) {
-                __builtin_ia32_pause();
-                // The clock is read every 256 pauses, not per iteration.
-                if (!(spins & 255) &&
-                    (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
-                    break;
+            if (spin_time.count() > 0) {
+                const auto spin_until = std::chrono::steady_clock::now() + spin_time;
+                for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
+                                    ordered_queued.load(std::memory_order_acquire) == 0;
+                     ++spins) {
+                    __builtin_ia32_pause();
+                    // The clock is read every 256 pauses, not per iteration.
+                    if (!(spins & 255) &&
+                        (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
+                        break;
+                    }
                 }
             }
         }
@@ -1064,7 +1091,9 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             }
             ordered.clear();
             ordered_running = false;
-            recorder_idle_cv.notify_all();
+            if (recorder_idle_waiters != 0u) [[unlikely]] {
+                recorder_idle_cv.notify_all();
+            }
             continue;
         }
         // The segment's command buffer is begun by the first chunk; it is ended at the
@@ -1085,7 +1114,7 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             }
             local_chunks.clear();
             worker.busy = false;
-            if (worker.queue.empty() || OrderedReady()) {
+            if (recorder_idle_waiters != 0u && (worker.queue.empty() || OrderedReady())) [[unlikely]] {
                 recorder_idle_cv.notify_all();
             }
         }
@@ -1323,7 +1352,10 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     info.AddSignal(work_semaphore.Handle(), tick);
     QueueSubmit({cmdbufs.data(), count}, info);
     submitted_tick.store(tick, std::memory_order_release);
-    Common::AtomicNotifyAll(submitted_tick);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (submitted_waiters.load(std::memory_order_relaxed) != 0u) [[unlikely]] {
+        Common::AtomicNotifyAll(submitted_tick);
+    }
     // No semaphore query here (an ioctl per submission): PopPendingOperations asks when an
     // operation waits, the GPU signal thread on every fence.
     AllocateWorkerCommandBuffers();
@@ -1450,7 +1482,10 @@ void Scheduler::ExecutePreparedSubmits(std::span<SubmissionBatch* const> submitt
     }
     BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
     submitted_tick.store(tick, std::memory_order_release);
-    Common::AtomicNotifyAll(submitted_tick);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (submitted_waiters.load(std::memory_order_relaxed) != 0u) [[unlikely]] {
+        Common::AtomicNotifyAll(submitted_tick);
+    }
     std::scoped_lock lk{recorder_mutex};
     for (SubmissionBatch* sb : submitted_batches) {
         free_batches.push_back(sb);

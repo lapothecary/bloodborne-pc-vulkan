@@ -6,6 +6,7 @@
 #include "render/vk_native_postfx.h"
 #include "render/yebis_bloom_math.h"
 #include "shim/bbport_guest_hooks.h"
+#include "shim/bbport_threads.h"
 
 #include <algorithm>
 #include <array>
@@ -316,8 +317,16 @@ NativePostFx::NativePostFx(const Instance& instance_, Scheduler& scheduler_,
 
 bool NativePostFx::AsyncBloomEnabled() noexcept {
     static const bool enabled = [] {
-        const char* env = std::getenv("BB_ASYNC_POSTFX_BLOOM");
-        return !(env && env[0] == '0');
+        if (const char* env = std::getenv("BB_ASYNC_POSTFX_BLOOM")) {
+            return env[0] != '0';
+        }
+#ifdef _WIN32
+        // S6-5: Splitting Graphics twice (3 vkQueueSubmits) to hide a 0.08-0.18 ms bloom chain
+        // costs ~0.15-0.45 ms of Windows WDDM kernel submit overhead on CPU-bound systems.
+        return false;
+#else
+        return BbThreads::Available() > 8u;
+#endif
     }();
     return enabled;
 }

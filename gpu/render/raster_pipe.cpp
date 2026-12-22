@@ -48,6 +48,7 @@ namespace {
 enum class PacketKind : u32 { Draw, Task, Dispatch, Special, Indirect, IndirectDispatch, NativeDraw };
 struct TaskPacket {
     PacketKind kind;
+    u8 preserves_pass;
     u32 size;
     Rasterizer::OrderedTask task;
 };
@@ -794,6 +795,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 u64 cue_epoch = 0;
                 u64 cue_stamp = 0;
                 u64 start_pos = 0;
+                bool hash_valid = false;
             };
             static constexpr size_t kRingMemoSize = 4096;
             using RingMemoArray = std::array<RingMemo, kRingMemoSize>;
@@ -817,16 +819,21 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 return true;
             }
             const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
-            // Hash strictly from cached DDR5 guest RAM (`address`) — NEVER read back from
-            // `constant_ring->Data(...)`, which is Write-Combined uncached PCIe ReBAR VRAM!
-            const u64 h = XXH3_64bits(reinterpret_cast<const void*>(address), size);
-            if (memo.frame == cur_frame && memo.addr == address && memo.size == size &&
-                memo.hash == h && cur_pos >= memo.start_pos &&
-                (cur_pos - memo.start_pos) < max_memo_age) {
-                memo.cue_epoch = cue_subm_epoch;
-                memo.cue_stamp = stamp;
-                out.push_back({index, static_cast<u32>(size), memo.offset, address, 0, 0});
-                return true;
+            u64 h = 0;
+            bool h_valid = false;
+            if (stamp == 0ULL) {
+                // Hash strictly from cached DDR5 guest RAM (`address`) — NEVER read back from
+                // `constant_ring->Data(...)`, which is Write-Combined uncached PCIe ReBAR VRAM!
+                h = XXH3_64bits(reinterpret_cast<const void*>(address), size);
+                h_valid = true;
+                if (memo.hash_valid && memo.frame == cur_frame && memo.addr == address &&
+                    memo.size == size && memo.hash == h && cur_pos >= memo.start_pos &&
+                    (cur_pos - memo.start_pos) < max_memo_age) {
+                    memo.cue_epoch = cue_subm_epoch;
+                    memo.cue_stamp = stamp;
+                    out.push_back({index, static_cast<u32>(size), memo.offset, address, 0, 0});
+                    return true;
+                }
             }
             const auto offset = constant_ring->Allocate(size, alignment);
             if (!offset) {
@@ -843,6 +850,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             memo.cue_epoch = cue_subm_epoch;
             memo.cue_stamp = stamp;
             memo.start_pos = constant_ring->Position() - size;
+            memo.hash_valid = h_valid;
             out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
             return true;
         }
@@ -1543,8 +1551,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 }
 
                 if (stages_native_ok) [[likely]] {
-                std::array<u32, 2048> n_buf;
-                bb_native_stream::NativeStreamWriter nw(n_buf.data(), u32(n_buf.size()));
+                bb_native_stream::NativeStreamWriter nw(native_stream_scratch_.data(),
+                                                        u32(native_stream_scratch_.size()));
                 bool n_ok = true;
 
                 // 1. SetPipelineState
@@ -2064,16 +2072,60 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                             } else if (constant_ring) {
                                 const u32 flat_bytes =
                                     static_cast<u32>(st_flat.size() * sizeof(u32));
-                                const auto off = constant_ring->Allocate(flat_bytes, ring_align);
-                                if (!off) [[unlikely]] {
-                                    n_ok = false;
-                                    break;
+                                u32 flat_off = 0u;
+                                bool flat_hit = false;
+                                const u64 flat_subm = liverpool->graphics_subm_seq;
+                                const VAddr flat_key = reinterpret_cast<VAddr>(stage) | 1ULL;
+                                const bool can_flat_memo =
+                                    !st_ovr && flat_bytes >= 16u && flat_bytes <= 4096u &&
+                                    stage->last_flat_inv_epoch != 0u &&
+                                    stage->last_flat_ud_epoch != 0u;
+                                u64 flat_epoch_sig = 0u;
+                                StageAFlatMemoEntry* flat_memo = nullptr;
+                                if (can_flat_memo) [[likely]] {
+                                    flat_epoch_sig =
+                                        stage->last_flat_ud_epoch ^
+                                        (stage->last_flat_inv_epoch * 0x9E3779B97F4A7C15ULL);
+                                    const size_t fslot =
+                                        ((flat_key >> 5) ^ (u64(flat_bytes) << 3) ^
+                                         (flat_key >> 13)) &
+                                        (kStageAFlatMemoSize - 1u);
+                                    flat_memo = &stage_a_flat_memo_[fslot];
+                                    const u64 cur_pos = constant_ring->Position();
+                                    const u64 max_age = ConstantRing::GetMemoGuardBytes();
+                                    if (flat_memo->subm_seq == flat_subm &&
+                                        flat_memo->key == flat_key &&
+                                        flat_memo->size == flat_bytes &&
+                                        flat_memo->epoch_sig == flat_epoch_sig &&
+                                        cur_pos >= flat_memo->start_pos &&
+                                        (cur_pos - flat_memo->start_pos) < max_age) [[likely]] {
+                                        flat_off = flat_memo->offset;
+                                        flat_hit = true;
+                                    }
                                 }
-                                std::memcpy(constant_ring->Data(*off), flat, flat_bytes);
-                                constant_ring->Flush(*off, flat_bytes);
+                                if (!flat_hit) {
+                                    const auto off =
+                                        constant_ring->Allocate(flat_bytes, ring_align);
+                                    if (!off) [[unlikely]] {
+                                        n_ok = false;
+                                        break;
+                                    }
+                                    std::memcpy(constant_ring->Data(*off), flat, flat_bytes);
+                                    constant_ring->Flush(*off, flat_bytes);
+                                    flat_off = static_cast<u32>(*off);
+                                    if (flat_memo) {
+                                        flat_memo->key = flat_key;
+                                        flat_memo->size = flat_bytes;
+                                        flat_memo->offset = flat_off;
+                                        flat_memo->subm_seq = flat_subm;
+                                        flat_memo->epoch_sig = flat_epoch_sig;
+                                        flat_memo->start_pos =
+                                            constant_ring->Position() - flat_bytes;
+                                    }
+                                }
                                 cb.gpu_va = 0u;
                                 cb.byte_size = flat_bytes;
-                                cb.ring_offset = static_cast<u32>(*off);
+                                cb.ring_offset = flat_off;
                                 cb.ring_id = 0u;
                                 cb.flags = bb_native_stream::kNativeCbFlagRing;
                             } else {
@@ -2888,6 +2940,8 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                 task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
                 task == &BbCp::Tasks::EventWriteEopTask ||
                 task == &BbCp::Tasks::WriteDataTask;
+            const bool was_rendering = scheduler.IsRendering();
+            const u64 pre_desc_epoch = scheduler.DescriptorStateEpoch();
             {
                 BB_SECTION(Task);
                 buffer_cache.NewPacket();
@@ -2895,11 +2949,17 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
             }
             if (!is_pass_preserving_task) {
                 native_stage_a_pass.valid = false;
+                native_stage_a_pass.has_dyn = false;
                 if (native_consumer) {
                     native_consumer->InvalidatePass();
                 }
+            } else if ((was_rendering && !scheduler.IsRendering()) ||
+                       scheduler.DescriptorStateEpoch() != pre_desc_epoch) {
+                native_stage_a_pass.valid = false;
+                if (native_consumer) {
+                    native_consumer->InvalidatePassKeepDyn();
+                }
             }
-            native_stage_a_pass.has_dyn = false;
             if (constant_ring) {
                 constant_ring->FlushIfTickAdvanced();
             }
@@ -2929,13 +2989,6 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     if (reads_guest_memory) {
         untracked_reads_packet = draw_pipe->NextPacket();
     }
-    const u32 total = sizeof(TaskPacket) + AlignPacket(size);
-    u8* out = draw_pipe->Begin(total);
-    *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, size, task};
-    std::memcpy(out + sizeof(TaskPacket), data, size);
-    // Stage 5 / Step 2: Non-rendering label/copy/write tasks never change pass attachments
-    // (`cb_descs`/`db_desc`/`begin_memo.state`); keep `native_stage_a_pass.valid` armed and only
-    // reset `has_dyn` so the next `NativeDraw` re-emits fresh dynamic state if the pass re-begins.
     const bool is_pass_preserving_task =
         task == &BbCp::Tasks::DirectVkCopyBatchTask ||
         task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
@@ -2943,10 +2996,18 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
         task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
         task == &BbCp::Tasks::EventWriteEopTask ||
         task == &BbCp::Tasks::WriteDataTask;
+    const u32 total = sizeof(TaskPacket) + AlignPacket(size);
+    u8* out = draw_pipe->Begin(total);
+    *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, is_pass_preserving_task ? u8(1) : u8(0),
+                                           size, task};
+    std::memcpy(out + sizeof(TaskPacket), data, size);
+    // Stage 5 / Step 2: Pass-preserving label/timestamp/copy tasks never modify Gcn::Regs dynamic
+    // state and almost never break the active render pass; Stage B guards unexpected pass closes
+    // via `InvalidatePassKeepDyn()`.
     if (!is_pass_preserving_task) {
         native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
     }
-    native_stage_a_pass.has_dyn = false;
     draw_pipe->Commit(total);
     return true;
 }
@@ -3043,9 +3104,16 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                 self.FlushVsmBlurCopyBacks();
             }
         }
+        const bool was_rendering = self.scheduler.IsRendering();
+        const u64 pre_desc_epoch = self.scheduler.DescriptorStateEpoch();
         const auto flush_ring_stamps = [&]() {
             if (self.native_consumer) {
-                self.native_consumer->InvalidatePass();
+                if (!task.preserves_pass) {
+                    self.native_consumer->InvalidatePass();
+                } else if ((was_rendering && !self.scheduler.IsRendering()) ||
+                           self.scheduler.DescriptorStateEpoch() != pre_desc_epoch) [[unlikely]] {
+                    self.native_consumer->InvalidatePassKeepDyn();
+                }
             }
             if (self.constant_ring) {
                 self.constant_ring->FlushIfTickAdvanced();
@@ -3343,7 +3411,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
         u32 offset = 0;
         u64 hash = 0;
         u64 frame = ~0ull;
+        u64 cue_epoch = 0;
+        u64 cue_stamp = 0;
         u64 start_pos = 0;
+        bool hash_valid = false;
     };
     static constexpr size_t kResolveMemoSize = 4096;
     using ResolveMemoArray = std::array<ResolveRingMemo, kResolveMemoSize>;
@@ -3357,24 +3428,45 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
     VAddr cue_base = 0;
     VAddr cue_end = 0;
     VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
-    // Content-exact `XXH3_64bits` memo bounded strictly by `ConstantRing::MemoGuardBytes` so
-    // neither async `cueHeap` suballoc reuse nor cross-submission ring wrap can ever serve stale
-    // or overwritten CB bytes.
+    const u64 cur_inv_gen = self.buffer_cache.TransientInvalidateGen();
+    // Zero-`XXH3` `cueHeap` stamp memo within the same submission + content-exact `XXH3_64bits`
+    // memo for persistent guest CBs, bounded strictly by `ConstantRing::MemoGuardBytes`.
     const auto copy_memoized = [&](VAddr key_addr, const void* src_ptr, u64 size,
-                                   RingBinding& binding, bool& used_ring_out) {
+                                   RingBinding& binding, bool& used_ring_out,
+                                   bool is_cue = false, u64 cue_epoch = 0ULL) {
         if (!precise_readbacks && size >= 16 && size <= 4096) {
-            const u64 h = XXH3_64bits(src_ptr, size);
             const size_t slot =
                 ((key_addr >> 5) ^ (size << 3) ^ (key_addr >> 16)) & (kResolveMemoSize - 1);
             auto& memo = tls_memo[slot];
             const u64 cur_pos = ring.Position();
-            if (memo.frame == cur_frame && memo.key_addr == key_addr && memo.size == size &&
-                memo.hash == h && cur_pos >= memo.start_pos &&
-                (cur_pos - memo.start_pos) < max_memo_age) {
+            const u64 stamp =
+                (is_cue && cue_epoch != 0ULL)
+                    ? VideoCore::DirectBuffers::ComputeTransientCueStampFast(key_addr, size,
+                                                                             cue_base, cue_end)
+                    : 0ULL;
+            if (stamp != 0ULL && memo.key_addr == key_addr && memo.size == size &&
+                memo.cue_epoch == cue_epoch && memo.cue_stamp == stamp &&
+                cur_pos >= memo.start_pos && (cur_pos - memo.start_pos) < max_memo_age) [[likely]] {
                 binding.offset = memo.offset;
                 binding.ring = 1 + worker;
                 used_ring_out = true;
                 return true;
+            }
+            u64 h = 0;
+            bool h_valid = false;
+            if (stamp == 0ULL) {
+                h = XXH3_64bits(src_ptr, size);
+                h_valid = true;
+                if (memo.hash_valid && memo.frame == cur_frame && memo.key_addr == key_addr &&
+                    memo.size == size && memo.hash == h && cur_pos >= memo.start_pos &&
+                    (cur_pos - memo.start_pos) < max_memo_age) {
+                    memo.cue_epoch = cue_epoch;
+                    memo.cue_stamp = stamp;
+                    binding.offset = memo.offset;
+                    binding.ring = 1 + worker;
+                    used_ring_out = true;
+                    return true;
+                }
             }
             const auto offset = ring.Allocate(size, alignment);
             if (!offset) {
@@ -3391,7 +3483,10 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
             memo.offset = static_cast<u32>(*offset);
             memo.hash = h;
             memo.frame = cur_frame;
+            memo.cue_epoch = cue_epoch;
+            memo.cue_stamp = stamp;
             memo.start_pos = ring.Position() - size;
+            memo.hash_valid = h_valid;
             binding.offset = *offset;
             binding.ring = 1 + worker;
             used_ring_out = true;
@@ -3420,6 +3515,8 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
 
     if (is_native_draw) {
         auto& npkt = *reinterpret_cast<NativeDrawPacket*>(data);
+        const u64 pkt_cue_epoch =
+            (u64(npkt.subm_seq32) ^ (cur_inv_gen * 0xBF58476D1CE4E5B9ULL)) | 1ULL;
         u32* stream = reinterpret_cast<u32*>(data + sizeof(NativeDrawPacket));
         const u32 total_dw = npkt.stream_dwords;
         u32 pos = 0u;
@@ -3452,7 +3549,8 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                     if (fast_cue_resolve && !cue_gpu_modified && !cue_has_const_ram &&
                         address >= cue_base && address < cue_end && (cue_end - address) >= sz) {
                         copied_ok = copy_memoized(address, reinterpret_cast<const void*>(address),
-                                                  sz, tmp, used_ring);
+                                                  sz, tmp, used_ring, /*is_cue=*/true,
+                                                  pkt_cue_epoch);
                     } else {
                         static const bool n1_native_buf =
                             gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);
