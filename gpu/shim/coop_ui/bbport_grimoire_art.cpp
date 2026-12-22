@@ -4,11 +4,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "../bbport_game_art.h"
+#include "common/thread.h"
 #include "imgui_internal.h"
 
 namespace BbGrimoireArt {
@@ -124,6 +134,93 @@ std::array<std::optional<BbGameArt::Image>, 7> g_pending_item_sheets{};
 bool g_loaded = false;
 bool g_ready = false;
 float g_master_alpha = 1.0f;
+
+struct ItemSheetLoader {
+    std::atomic<bool> started{false};
+    std::atomic<bool> stop{false};
+    std::array<std::atomic<bool>, 7> ready{};
+    std::mutex mtx;
+    std::array<std::optional<BbGameArt::Image>, 7> decoded{};
+    std::function<std::vector<std::uint8_t>()> read_common_tpf;
+    std::thread worker;
+
+    ~ItemSheetLoader() {
+        stop.store(true, std::memory_order_release);
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
+ItemSheetLoader& GetItemSheetLoader() {
+    static ItemSheetLoader s;
+    return s;
+}
+
+void KickItemSheetDecode(int priority_sheet) {
+    auto& loader = GetItemSheetLoader();
+    if (loader.started.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::function<std::vector<std::uint8_t>()> reader;
+    {
+        std::scoped_lock lk{loader.mtx};
+        reader = loader.read_common_tpf;
+    }
+    if (!reader) {
+        return;
+    }
+    loader.worker = std::thread([reader = std::move(reader), priority_sheet] {
+        Common::SetCurrentThreadName("bb:ItemIconDec");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+#ifdef __linux__
+        (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+#endif
+        auto& l = GetItemSheetLoader();
+        if (l.stop.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto raw = reader();
+        if (raw.empty() || l.stop.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto common_tpf = BbGameArt::TpfFile::Read(raw);
+        if (!common_tpf) {
+            return;
+        }
+        std::array<int, 7> order{};
+        int n = 0;
+        if (priority_sheet >= 0 && priority_sheet < 7) {
+            order[n++] = priority_sheet;
+        }
+        for (int s = 0; s < 7; ++s) {
+            if (s != priority_sheet) {
+                order[n++] = s;
+            }
+        }
+        int decoded_count = 0;
+        for (int idx = 0; idx < n; ++idx) {
+            if (l.stop.load(std::memory_order_acquire)) {
+                break;
+            }
+            const int s = order[idx];
+            auto img = common_tpf->Piece(kItemSheetNames[s]);
+            if (!img || img->width <= 0 || img->height <= 0) {
+                continue;
+            }
+            {
+                std::scoped_lock lk{l.mtx};
+                l.decoded[s] = std::move(img);
+            }
+            l.ready[s].store(true, std::memory_order_release);
+            ++decoded_count;
+        }
+        if (decoded_count > 0) {
+            std::printf("[GrimoireUI] Lazily decoded %d/7 item icon atlases on demand (priority sheet %d)\n",
+                        decoded_count, priority_sheet);
+        }
+    });
+}
 
 std::size_t UploadPendingPiece(int i) {
     if (i < 0 || i >= int(Piece::Count) || g_tex[i] != nullptr || !g_pending_pieces[i]) {
@@ -259,7 +356,13 @@ ImU32 ColRgba(int r, int g, int b, int a) {
     return IM_COL32(r, g, b, ma);
 }
 
-DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
+void SetCommonTpfReader(std::function<std::vector<std::uint8_t>()> reader) {
+    auto& loader = GetItemSheetLoader();
+    std::scoped_lock lk{loader.mtx};
+    loader.read_common_tpf = std::move(reader);
+}
+
+DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf, bool include_item_sheets) {
     DecodedBundle out{};
     for (int i = 0; i < int(Piece::Count); ++i) {
         const PieceSource& src = kSources[i];
@@ -273,13 +376,15 @@ DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
         out.pieces[i] = std::move(img);
         ++out.piece_count;
     }
-    for (int s = 0; s < 7; ++s) {
-        auto img = common_tpf.Piece(kItemSheetNames[s]);
-        if (!img || img->width <= 0 || img->height <= 0) {
-            continue;
+    if (include_item_sheets) {
+        for (int s = 0; s < 7; ++s) {
+            auto img = common_tpf.Piece(kItemSheetNames[s]);
+            if (!img || img->width <= 0 || img->height <= 0) {
+                continue;
+            }
+            out.item_sheets[s] = std::move(img);
+            ++out.sheet_count;
         }
-        out.item_sheets[s] = std::move(img);
-        ++out.sheet_count;
     }
     return out;
 }
@@ -306,11 +411,15 @@ void CommitDecoded(DecodedBundle&& bundle) {
         Piece::BookHalf,
         Piece::BookTopMid,
         Piece::BookBotMid,
+        Piece::HunterMarkWhite,
         Piece::RowNormal,
         Piece::RowSelected,
         Piece::RowSelectedFeathered,
         Piece::TitleRuleCurl,
         Piece::DividerOrn,
+        Piece::CrownBar,
+        Piece::SliderBar,
+        Piece::GoldFlare,
     };
     int immediate = 0;
     for (const Piece p : kImmediatePieces) {
@@ -763,6 +872,18 @@ bool GetItemIconUv(std::uint16_t icon_id, bool is_rune, ImTextureRef& tex_out, I
     }
     if (sheet < 0 || idx < 0) {
         return false;
+    }
+    if (!g_item_sheets[sheet] && !g_pending_item_sheets[sheet]) {
+        auto& loader = GetItemSheetLoader();
+        if (loader.ready[sheet].load(std::memory_order_acquire)) {
+            std::scoped_lock lk{loader.mtx};
+            if (loader.decoded[sheet]) {
+                g_pending_item_sheets[sheet] = std::move(loader.decoded[sheet]);
+                loader.decoded[sheet].reset();
+            }
+        } else {
+            KickItemSheetDecode(sheet);
+        }
     }
     if (!g_item_sheets[sheet] && g_pending_item_sheets[sheet]) {
         // Trickle at most one 2048x2048 item-icon atlas per frame so opening the Item Spawner

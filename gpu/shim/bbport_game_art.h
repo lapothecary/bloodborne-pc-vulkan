@@ -82,6 +82,7 @@ public:
 private:
     std::vector<std::uint8_t> tpf;
     std::vector<TpfTexture> textures;
+    mutable std::vector<std::vector<std::uint8_t>> deswizzled_cache;
 };
 
 // Kaniel 2026-10-19: every button our screens name is drawn as the game's own key guide icon, never

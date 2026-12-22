@@ -5022,9 +5022,15 @@ void Menu() {
     static int pending_classic_tab = -1;
     static bool was_native_theme = false;
 
-    const bool want_native =
-        (s.god_menu_theme.load(std::memory_order_relaxed) == BbSettings::GodMenuThemeNative) &&
-        BbGrimoireArt::IsReady();
+    const bool want_native_setting =
+        s.god_menu_theme.load(std::memory_order_relaxed) == BbSettings::GodMenuThemeNative;
+    if (want_native_setting && !BbGrimoireArt::IsReady() && BbCoopHud::IsArtPreloadInFlight()) {
+        // Stage-1 background decode (~40 ms) is finishing right now (only reachable if Insert is
+        // pressed within the first second of launch); wait 1-3 frames instead of flashing Classic
+        // ImGui before snapping to the Open Grimoire Book.
+        return;
+    }
+    const bool want_native = want_native_setting && BbGrimoireArt::IsReady();
     if (want_native) {
         if (!was_native_theme) {
             if (last_active_tab >= 0) {
@@ -10158,16 +10164,18 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
         ScriptedKeys();
     }
     if (initialized) {
-        const bool need_grimoire_preload =
+        const bool need_grimoire_now =
             menu_open.load(std::memory_order_relaxed) ||
             prompt_active.load(std::memory_order_relaxed) ||
             banner_active.load(std::memory_order_relaxed) || BbCoopHud::UpdateVisible();
-        if (need_grimoire_preload) {
-            BbCoopHud::KickAsyncPreload(/*bypass_delay=*/true);
-            if (BbCoopHud::HasReadyAsyncPreload()) {
-                std::scoped_lock lock{imgui_mutex};
-                BbCoopHud::CommitAsyncPreloadIfReady();
-            }
+        // Always pre-warm lightweight Stage-1 Grimoire chrome + serif font once on a low-priority
+        // background thread (~40 ms CPU, after boot shader prewarm settles) so pressing Insert
+        // opens the Native Grimoire instantaneously on Frame 1 with zero plain-ImGui flash and
+        // zero mid-gameplay Vulkan queue stalls (no FlushPendingTextures).
+        BbCoopHud::KickAsyncPreload(/*bypass_delay=*/need_grimoire_now);
+        if (BbCoopHud::HasReadyAsyncPreload()) {
+            std::scoped_lock lock{imgui_mutex};
+            BbCoopHud::CommitAsyncPreloadIfReady();
         }
     }
     if (!Visible()) {

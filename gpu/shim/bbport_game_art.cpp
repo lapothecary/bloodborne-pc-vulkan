@@ -373,6 +373,7 @@ std::optional<TpfFile> TpfFile::Read(std::span<const std::uint8_t> tpf_dcx) {
     TpfFile file;
     file.tpf = std::move(*tpf);
     file.textures = std::move(*textures);
+    file.deswizzled_cache.resize(file.textures.size());
     return file;
 }
 
@@ -392,9 +393,16 @@ std::optional<Image> TpfFile::Piece(std::string_view name, const PixelRect& want
     if (texture->size < std::uint32_t(width_blocks * height_blocks * block_bytes)) {
         return std::nullopt;
     }
-    const auto blocks = DeswizzleBlocks(
-        std::span<const std::uint8_t>{tpf.data() + texture->offset, texture->size}, width_blocks,
-        height_blocks, block_bytes);
+    const std::size_t tex_idx = static_cast<std::size_t>(texture - textures.begin());
+    if (deswizzled_cache.size() != textures.size()) {
+        deswizzled_cache.resize(textures.size());
+    }
+    auto& blocks = deswizzled_cache[tex_idx];
+    if (blocks.empty()) {
+        blocks = DeswizzleBlocks(
+            std::span<const std::uint8_t>{tpf.data() + texture->offset, texture->size}, width_blocks,
+            height_blocks, block_bytes);
+    }
     Image image{.width = rect.x1 - rect.x0, .height = rect.y1 - rect.y0, .rgba = {}};
     image.rgba.resize(std::size_t(image.width) * image.height * 4);
     // Each block the piece touches, decoded once.

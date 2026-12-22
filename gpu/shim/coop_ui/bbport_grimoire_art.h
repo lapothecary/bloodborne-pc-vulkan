@@ -6,8 +6,10 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "../bbport_game_art.h"
 #include "imgui.h"
@@ -129,8 +131,15 @@ struct DecodedBundle {
     int sheet_count = 0;
 };
 
-/// Pure CPU decode of all native Grimoire textures + 7 item icon atlases (safe on worker thread).
-DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf);
+/// Registers the raw file reader for `menu/common.tpf.dcx` so the 7 large item-icon atlases
+/// (`MENU_Icon_*`) can be decoded lazily in the background only when the Item Spawner tab opens.
+void SetCommonTpfReader(std::function<std::vector<std::uint8_t>()> reader);
+
+/// Pure CPU decode of native Grimoire UI pieces (safe on worker thread). By default skips the 7
+/// heavy 2048x2048 item-icon atlases (~112 MiB RGBA) so Stage 1 completes in ~35-50 ms; those
+/// atlases decode asynchronously on demand on the first GetItemIconUv() call.
+DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf,
+                                  bool include_item_sheets = false);
 
 /// Fast Present-thread commit of a pre-decoded bundle into ImGui textures (under imgui_mutex).
 /// Uploads only the small core frame pieces immediately and queues remaining textures for
