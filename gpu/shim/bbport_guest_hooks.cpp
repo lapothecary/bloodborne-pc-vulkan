@@ -2679,7 +2679,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const int sq = BbSettings::Get().shadow_quality.load(std::memory_order_relaxed);
     const int min_tier = (expanded && sq <= 1) ? 1 : 0;
     const int max_lod0 = expanded ? ((sq <= 1) ? 0 : ((sq == 2) ? 2 : 3)) : 2;
-    const int env_max_promo = []() -> int {
+    static const int env_max_promo = []() -> int {
         if (const char* env = std::getenv("BB_DYN_SHADOW_MAX_PROMOTED"); env && env[0] != '\0') {
             char* end = nullptr;
             const long v = std::strtol(env, &end, 10);
@@ -4415,8 +4415,12 @@ u64 ResolveMainTaskFnOff(u64 task_entry_ptr, u64& out_obj) noexcept {
 
 void PS4_SYSV_ABI MainTaskGroupBeginHook(u32 group_id, u32 thread_idx, u64 task_entry_ptr) noexcept {
     auto& ts = g_mx_threads[thread_idx & 31u];
-    const s32 slot = FindOrAllocMainGroupSlot(group_id);
     const bool deep = BbSections::main_xray.deep_enabled.load(std::memory_order_relaxed);
+    if (!deep && !BbStats::HudTelemetryActive()) [[likely]] {
+        ts.slot = -1;
+        return;
+    }
+    const s32 slot = FindOrAllocMainGroupSlot(group_id);
     s32 tslot = -1;
     if (deep && slot >= 0) {
         u64 obj = 0;
@@ -4496,31 +4500,49 @@ void PS4_SYSV_ABI MainTaskGroupEndHook(u32 /*group_id*/, u32 thread_idx) noexcep
 u64 g_adhoc_sub_t0[BbSections::MainXRay::AdhocSubCount]{};
 
 void PS4_SYSV_ABI AdhocSubBeginHook(u32 idx) noexcept {
+    if (!BbStats::HudTelemetryActive()) [[likely]] {
+        return;
+    }
     if (idx < BbSections::MainXRay::AdhocSubCount) {
         g_adhoc_sub_t0[idx] = __rdtsc();
     }
 }
 
 void PS4_SYSV_ABI AdhocSubEndHook(u32 idx) noexcept {
+    if (!BbStats::HudTelemetryActive()) [[likely]] {
+        return;
+    }
     if (idx < BbSections::MainXRay::AdhocSubCount) {
-        const u64 dt = __rdtsc() - g_adhoc_sub_t0[idx];
-        BbSections::main_xray.adhoc_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
+        const u64 t0 = g_adhoc_sub_t0[idx];
+        if (t0 != 0ULL) {
+            const u64 dt = __rdtsc() - t0;
+            BbSections::main_xray.adhoc_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
+        }
     }
 }
 
 u64 g_movemap_sub_t0[BbSections::MainXRay::MoveMapSubCount]{};
 
 void PS4_SYSV_ABI MoveMapSubBeginHook(u32 idx) noexcept {
+    if (!BbStats::HudTelemetryActive()) [[likely]] {
+        return;
+    }
     if (idx < BbSections::MainXRay::MoveMapSubCount) {
         g_movemap_sub_t0[idx] = __rdtsc();
     }
 }
 
 void PS4_SYSV_ABI MoveMapSubEndHook(u32 idx) noexcept {
+    if (!BbStats::HudTelemetryActive()) [[likely]] {
+        return;
+    }
     if (idx < BbSections::MainXRay::MoveMapSubCount) {
-        const u64 dt = __rdtsc() - g_movemap_sub_t0[idx];
-        BbSections::main_xray.movemap_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
-        BbSections::main_xray.movemap_sub_calls[idx].fetch_add(1ULL, std::memory_order_relaxed);
+        const u64 t0 = g_movemap_sub_t0[idx];
+        if (t0 != 0ULL) {
+            const u64 dt = __rdtsc() - t0;
+            BbSections::main_xray.movemap_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
+            BbSections::main_xray.movemap_sub_calls[idx].fetch_add(1ULL, std::memory_order_relaxed);
+        }
     }
 }
 

@@ -495,7 +495,9 @@ inline void DispatchWorkers(std::uint8_t* pool, void* fn, void* arg) noexcept {
         sync->wake_seq.fetch_add(1u, std::memory_order_seq_cst);
         if (sync->sleeping_workers.load(std::memory_order_seq_cst) > 0) {
             Common::AtomicNotifyAll(sync->wake_seq);
-            g_s5_xray.pool_worker_futex_wakes.fetch_add(1ULL, std::memory_order_relaxed);
+            if (deep) {
+                g_s5_xray.pool_worker_futex_wakes.fetch_add(1ULL, std::memory_order_relaxed);
+            }
         }
     } else {
         if (sync) {
@@ -538,7 +540,7 @@ inline void WaitForWorkersCompletion(std::uint8_t* pool) noexcept {
                 if (sync->remaining.load(std::memory_order_acquire) != 0) {
                     sync->main_sleeping.fetch_add(1, std::memory_order_seq_cst);
                     std::int32_t rem = sync->remaining.load(std::memory_order_seq_cst);
-                    if (rem != 0) {
+                    if (rem != 0 && sample) {
                         g_s5_xray.pool_main_futex_waits.fetch_add(1ULL, std::memory_order_relaxed);
                     }
                     while (rem != 0) {
@@ -3056,13 +3058,25 @@ std::int32_t PS4_SYSV_ABI GameEngine_DLAdaptiveMutex_Lock(void* mtx_ptr) noexcep
                                             const void* text, ...);
 
     const std::uint64_t self = ResolveFn<SelfFn>(kVmaPthreadSelf)();
-    const std::uint64_t start = __rdtsc();
     auto* word = reinterpret_cast<std::atomic<std::uint64_t>*>(m + 0x18);
-    std::uint64_t now = __rdtsc();
+    std::uint64_t old = word->load(std::memory_order_relaxed);
+    // Uncontended fast-path: acquire without issuing 2x __rdtsc() or reading spin budget.
+    {
+        const std::uint64_t owner = old & kOwnerMask;
+        if (owner == 0ULL || owner == self) [[likely]] {
+            const std::uint64_t want = (old & kSleepersMask) | (self & kOwnerMask);
+            if (word->compare_exchange_weak(old, want, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) [[likely]] {
+                return 0;
+            }
+        }
+    }
+
+    const std::uint64_t start = __rdtsc();
+    std::uint64_t now = start;
     std::uint64_t until =
         start + static_cast<std::uint64_t>(static_cast<std::int64_t>(
                     *reinterpret_cast<const std::int32_t*>(m + 0x08)));
-    std::uint64_t old = word->load(std::memory_order_relaxed);
 
     for (;;) {
         const std::uint64_t owner = old & kOwnerMask;
@@ -3493,13 +3507,6 @@ std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_Partition(void* q_ptr, std::ui
     EnsureRqCutTable();
     auto* q = static_cast<std::uint8_t*>(q_ptr);
     const std::uint32_t before = *reinterpret_cast<const std::uint32_t*>(q + 0x630);
-    constexpr std::uint32_t kSlots = kRqChunkMax + 1u;
-    std::uint64_t saved[kSlots * 3u];
-    const std::uint32_t n_saved = (before < kSlots) ? (kSlots - before) : 0u;
-    if (n_saved != 0u) {
-        std::memcpy(saved, q + 0x30u + static_cast<std::size_t>(before) * 0x18u,
-                    static_cast<std::size_t>(n_saved) * 0x18u);
-    }
 
     bool overflow = false;
     // M4-5: Skip tail-run cuts when capped at <= 60 FPS (where coarse chunks have lower job overhead),
@@ -3523,11 +3530,7 @@ std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_Partition(void* q_ptr, std::ui
         return made;
     }
 
-    // Overflow fallback: restore table and re-run with stock partition table.
-    if (n_saved != 0u) {
-        std::memcpy(q + 0x30u + static_cast<std::size_t>(before) * 0x18u, saved,
-                    static_cast<std::size_t>(n_saved) * 0x18u);
-    }
+    // Overflow fallback: reset write cursor and re-run with stock partition table.
     *reinterpret_cast<std::uint32_t*>(q + 0x630) = before;
     bool ignored_overflow = false;
     return RunRqPartition(q, first, last, max_chunks, GuestPtr<const std::uint8_t>(kVmaRqTable),
@@ -3611,21 +3614,10 @@ std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_ParallelFor(void* q_ptr, void*
     if (vtbl && reinterpret_cast<std::uintptr_t>(vtbl[3]) == ResolveVma(0x022d11d0ULL)) {
         EnsureRqCutTable();
         const std::uint32_t before_p = *reinterpret_cast<const std::uint32_t*>(q + 0x630u);
-        constexpr std::uint32_t kSlots = kRqChunkMax + 1u;
-        std::uint64_t saved[kSlots * 3u];
-        const std::uint32_t n_saved = (before_p < kSlots) ? (kSlots - before_p) : 0u;
-        if (n_saved != 0u) {
-            std::memcpy(saved, q + 0x30u + static_cast<std::size_t>(before_p) * 0x18u,
-                        static_cast<std::size_t>(n_saved) * 0x18u);
-        }
         bool overflow = false;
         n = RunRqPartition(q, first, last, limit,
                            reinterpret_cast<const std::uint8_t*>(g_rq_cut_table), true, overflow);
         if (overflow) {
-            if (n_saved != 0u) {
-                std::memcpy(q + 0x30u + static_cast<std::size_t>(before_p) * 0x18u, saved,
-                            static_cast<std::size_t>(n_saved) * 0x18u);
-            }
             *reinterpret_cast<std::uint32_t*>(q + 0x630u) = before_p;
             bool ignored = false;
             n = RunRqPartition(q, first, last, limit, GuestPtr<const std::uint8_t>(kVmaRqTable),

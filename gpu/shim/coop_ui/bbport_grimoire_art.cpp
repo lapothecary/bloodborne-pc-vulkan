@@ -118,6 +118,7 @@ constexpr const char* kItemSheetNames[7] = {
 
 std::array<ImTextureData*, int(Piece::Count)> g_tex{};
 std::array<ImTextureData*, 7> g_item_sheets{};
+std::array<std::optional<BbGameArt::Image>, 7> g_pending_item_sheets{};
 bool g_loaded = false;
 bool g_ready = false;
 float g_master_alpha = 1.0f;
@@ -285,15 +286,13 @@ void CommitDecoded(DecodedBundle&& bundle) {
         if (!img || img->width <= 0 || img->height <= 0) {
             continue;
         }
-        ImTextureData* td = IM_NEW(ImTextureData)();
-        td->Create(ImTextureFormat_RGBA32, img->width, img->height);
-        std::memcpy(td->GetPixels(), img->rgba.data(), img->rgba.size());
-        ImGui::RegisterUserTexture(td);
-        g_item_sheets[s] = td;
+        // Defer GPU texture registration of the 7 item-icon atlases until GetItemIconUv()
+        // actually draws an icon (Item Spawner tab), avoiding a ~30 MiB upload hitch on menu open.
+        g_pending_item_sheets[s] = std::move(img);
         ++sheets_ok;
     }
     g_ready = g_tex[int(Piece::BookHalf)] != nullptr && g_tex[int(Piece::RowSelected)] != nullptr;
-    std::printf("[GrimoireUI] Decoded %d/%d UI pieces + %d/7 item icon atlases from common.tpf.dcx\n",
+    std::printf("[GrimoireUI] Decoded %d/%d UI pieces + %d/7 deferred item icon atlases from common.tpf.dcx\n",
                 count, int(Piece::Count), sheets_ok);
 }
 
@@ -695,7 +694,19 @@ bool GetItemIconUv(std::uint16_t icon_id, bool is_rune, ImTextureRef& tex_out, I
         sheet = 5;
         idx = int(icon_id) - 2144;
     }
-    if (sheet < 0 || idx < 0 || !g_item_sheets[sheet]) {
+    if (sheet < 0 || idx < 0) {
+        return false;
+    }
+    if (!g_item_sheets[sheet] && g_pending_item_sheets[sheet]) {
+        auto& img = *g_pending_item_sheets[sheet];
+        ImTextureData* td = IM_NEW(ImTextureData)();
+        td->Create(ImTextureFormat_RGBA32, img.width, img.height);
+        std::memcpy(td->GetPixels(), img.rgba.data(), img.rgba.size());
+        ImGui::RegisterUserTexture(td);
+        g_item_sheets[sheet] = td;
+        g_pending_item_sheets[sheet].reset();
+    }
+    if (!g_item_sheets[sheet]) {
         return false;
     }
     ImTextureData* td = g_item_sheets[sheet];

@@ -490,12 +490,13 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
     }
 #endif
+    const bool hud_tel = BbStats::HudTelemetryActive();
     const u64 entry_ns = MonotonicNs();
-    const u64 entry_tsc = __rdtsc();
+    const u64 entry_tsc = hud_tel ? __rdtsc() : 0ull;
     bool have_entry_cpu = false;
-    const u64 entry_cpu_ns = ThreadCpuNs(have_entry_cpu);
+    const u64 entry_cpu_ns = hud_tel ? ThreadCpuNs(have_entry_cpu) : 0ull;
 
-    if (pacer_prev_exit_ns != 0 && entry_ns >= pacer_prev_exit_ns) {
+    if (hud_tel && pacer_prev_exit_ns != 0 && entry_ns >= pacer_prev_exit_ns) {
         const u64 active_wall_ns = entry_ns - pacer_prev_exit_ns;
         if (have_entry_cpu && pacer_prev_exit_cpu_ns != 0 &&
             entry_cpu_ns >= pacer_prev_exit_cpu_ns) {
@@ -535,29 +536,11 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
     was_loading_burst = loading_burst;
 
     {
-        const u64 cur_spv_ns = BbStats::hitch_spv_sync_ns.load(std::memory_order_relaxed);
+        // Only read the two cold shader-compile counters every frame (read-only shared line in
+        // steady gameplay); defer the 19 hot cross-thread atomic loads until an actual hitch fires
+        // or HUD telemetry is active so main thread avoids 19 cross-core cache misses per frame.
         const u64 cur_spv_cnt = BbStats::hitch_spv_sync_count.load(std::memory_order_relaxed);
-        const u64 cur_pso_ns = BbStats::hitch_pso_sync_ns.load(std::memory_order_relaxed);
         const u64 cur_pso_cnt = BbStats::hitch_pso_sync_count.load(std::memory_order_relaxed);
-        const u64 cur_pso_bg = BbStats::hitch_pso_async_count.load(std::memory_order_relaxed);
-        const u64 cur_imgs = BbStats::images_registered.load(std::memory_order_relaxed);
-        const u64 cur_img_b = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
-        const u64 cur_buf_b = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
-        const u64 cur_rdbk = BbStats::readbacks.load(std::memory_order_relaxed);
-        const u64 cur_faults = BbStats::tracker_faults_total.load(std::memory_order_relaxed);
-        const u64 cur_gpu_w = BbStats::sync_recording_ns.load(std::memory_order_relaxed) +
-                              BbStats::tick_wait_ns.load(std::memory_order_relaxed) +
-                              BbStats::present_wait_ns.load(std::memory_order_relaxed);
-        const u64 cur_gnm_w = BbStats::gnm_frame_wait_ns.load(std::memory_order_relaxed);
-        const u64 cur_acq_w = BbStats::swapchain_acquire_wait_ns.load(std::memory_order_relaxed);
-        const u64 cur_pres_w = BbStats::swapchain_present_wait_ns.load(std::memory_order_relaxed);
-        const u64 cur_csm_b = BbStats::csm_static_builds.load(std::memory_order_relaxed);
-        const u64 cur_csm_f = BbStats::csm_full_fallbacks.load(std::memory_order_relaxed);
-        const u64 cur_csm_i = BbStats::csm_global_invals.load(std::memory_order_relaxed);
-        const u64 cur_csm_dg = BbStats::csm_inval_drawgroup.load(std::memory_order_relaxed);
-        const u64 cur_csm_sp = BbStats::csm_inval_splits.load(std::memory_order_relaxed);
-        const u64 cur_csm_n = BbStats::csm_static_nodes_built.load(std::memory_order_relaxed);
-        const u64 cur_gc_freed = BbStats::gc_freed_images.load(std::memory_order_relaxed);
 
         const float cap_s = live ? live->shortest : 0.0f;
         const u64 raw_cap_period_ns =
@@ -576,7 +559,7 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                        : 20'000'000ull);
 
         static double hitch_ema_wall_ns = 0.0;
-        const bool mx_on = BbSections::main_xray.installed.load(std::memory_order_relaxed);
+        const bool mx_on = hud_tel && BbSections::main_xray.installed.load(std::memory_order_relaxed);
         const std::size_t mx_cnt =
             mx_on ? std::min<std::size_t>(
                         BbSections::main_xray.group_count.load(std::memory_order_acquire),
@@ -593,6 +576,41 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                         -1, std::memory_order_relaxed)
                   : -1;
         const bool is_focused = window_focused.load(std::memory_order_relaxed);
+        bool sampled_hitch_counters = false;
+        u64 cur_spv_ns = prev_hitch_spv_ns, cur_pso_ns = prev_hitch_pso_ns, cur_pso_bg = prev_hitch_pso_bg;
+        u64 cur_imgs = prev_hitch_imgs, cur_img_b = prev_hitch_img_bytes, cur_buf_b = prev_hitch_buf_bytes;
+        u64 cur_rdbk = prev_hitch_rdbk, cur_faults = prev_hitch_faults, cur_gpu_w = prev_hitch_gpu_wait_ns;
+        u64 cur_gnm_w = prev_hitch_gnm_wait_ns, cur_acq_w = prev_hitch_acq_ns, cur_pres_w = prev_hitch_pres_ns;
+        u64 cur_csm_b = prev_hitch_csm_b, cur_csm_f = prev_hitch_csm_f, cur_csm_i = prev_hitch_csm_i;
+        u64 cur_csm_dg = prev_hitch_csm_dg, cur_csm_sp = prev_hitch_csm_sp, cur_csm_n = prev_hitch_csm_n;
+        u64 cur_gc_freed = prev_hitch_gc_freed;
+        auto sample_hitch_counters = [&]() noexcept {
+            sampled_hitch_counters = true;
+            cur_spv_ns = BbStats::hitch_spv_sync_ns.load(std::memory_order_relaxed);
+            cur_pso_ns = BbStats::hitch_pso_sync_ns.load(std::memory_order_relaxed);
+            cur_pso_bg = BbStats::hitch_pso_async_count.load(std::memory_order_relaxed);
+            cur_imgs = BbStats::images_registered.load(std::memory_order_relaxed);
+            cur_img_b = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
+            cur_buf_b = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
+            cur_rdbk = BbStats::readbacks.load(std::memory_order_relaxed);
+            cur_faults = BbStats::tracker_faults_total.load(std::memory_order_relaxed);
+            cur_gpu_w = BbStats::sync_recording_ns.load(std::memory_order_relaxed) +
+                        BbStats::tick_wait_ns.load(std::memory_order_relaxed) +
+                        BbStats::present_wait_ns.load(std::memory_order_relaxed);
+            cur_gnm_w = BbStats::gnm_frame_wait_ns.load(std::memory_order_relaxed);
+            cur_acq_w = BbStats::swapchain_acquire_wait_ns.load(std::memory_order_relaxed);
+            cur_pres_w = BbStats::swapchain_present_wait_ns.load(std::memory_order_relaxed);
+            cur_csm_b = BbStats::csm_static_builds.load(std::memory_order_relaxed);
+            cur_csm_f = BbStats::csm_full_fallbacks.load(std::memory_order_relaxed);
+            cur_csm_i = BbStats::csm_global_invals.load(std::memory_order_relaxed);
+            cur_csm_dg = BbStats::csm_inval_drawgroup.load(std::memory_order_relaxed);
+            cur_csm_sp = BbStats::csm_inval_splits.load(std::memory_order_relaxed);
+            cur_csm_n = BbStats::csm_static_nodes_built.load(std::memory_order_relaxed);
+            cur_gc_freed = BbStats::gc_freed_images.load(std::memory_order_relaxed);
+        };
+        if (hud_tel) {
+            sample_hitch_counters();
+        }
         if (is_focused && !loading_burst && frame_draws >= 100 && pacer_prev_exit_ns != 0 &&
             entry_ns >= pacer_prev_exit_ns) {
             const u64 wall_ns = entry_ns - pacer_prev_exit_ns;
@@ -605,6 +623,9 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                 (wall_ns >= adaptive_thresh_ns ||
                  ((delta_spv_cnt > 0 || delta_pso_cnt > 0) && wall_ns >= 12'000'000ull));
             if (is_real_hitch) [[unlikely]] {
+                if (!sampled_hitch_counters) {
+                    sample_hitch_counters();
+                }
                 const u64 cpu_ns = (have_entry_cpu && pacer_prev_exit_cpu_ns != 0 &&
                                     entry_cpu_ns >= pacer_prev_exit_cpu_ns)
                                        ? (entry_cpu_ns - pacer_prev_exit_cpu_ns)
@@ -809,27 +830,29 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
                 }
             }
         }
-        prev_hitch_spv_ns = cur_spv_ns;
         prev_hitch_spv_cnt = cur_spv_cnt;
-        prev_hitch_pso_ns = cur_pso_ns;
         prev_hitch_pso_cnt = cur_pso_cnt;
-        prev_hitch_pso_bg = cur_pso_bg;
-        prev_hitch_imgs = cur_imgs;
-        prev_hitch_img_bytes = cur_img_b;
-        prev_hitch_buf_bytes = cur_buf_b;
-        prev_hitch_rdbk = cur_rdbk;
-        prev_hitch_faults = cur_faults;
-        prev_hitch_gpu_wait_ns = cur_gpu_w;
-        prev_hitch_gnm_wait_ns = cur_gnm_w;
-        prev_hitch_acq_ns = cur_acq_w;
-        prev_hitch_pres_ns = cur_pres_w;
-        prev_hitch_csm_b = cur_csm_b;
-        prev_hitch_csm_f = cur_csm_f;
-        prev_hitch_csm_i = cur_csm_i;
-        prev_hitch_csm_dg = cur_csm_dg;
-        prev_hitch_csm_sp = cur_csm_sp;
-        prev_hitch_csm_n = cur_csm_n;
-        prev_hitch_gc_freed = cur_gc_freed;
+        if (sampled_hitch_counters) {
+            prev_hitch_spv_ns = cur_spv_ns;
+            prev_hitch_pso_ns = cur_pso_ns;
+            prev_hitch_pso_bg = cur_pso_bg;
+            prev_hitch_imgs = cur_imgs;
+            prev_hitch_img_bytes = cur_img_b;
+            prev_hitch_buf_bytes = cur_buf_b;
+            prev_hitch_rdbk = cur_rdbk;
+            prev_hitch_faults = cur_faults;
+            prev_hitch_gpu_wait_ns = cur_gpu_w;
+            prev_hitch_gnm_wait_ns = cur_gnm_w;
+            prev_hitch_acq_ns = cur_acq_w;
+            prev_hitch_pres_ns = cur_pres_w;
+            prev_hitch_csm_b = cur_csm_b;
+            prev_hitch_csm_f = cur_csm_f;
+            prev_hitch_csm_i = cur_csm_i;
+            prev_hitch_csm_dg = cur_csm_dg;
+            prev_hitch_csm_sp = cur_csm_sp;
+            prev_hitch_csm_n = cur_csm_n;
+            prev_hitch_gc_freed = cur_gc_freed;
+        }
     }
 
     const bool bg_throttled = IsBackgroundThrottled();
@@ -936,9 +959,10 @@ u64 PS4_SYSV_ABI PacerWait(u64 pacer, std::uint32_t reset_flag) {
         BbStats::last_main_frame_dt_ns.store(exit_ns - pacer_prev_exit_ns,
                                              std::memory_order_relaxed);
     }
-    const u64 exit_tsc = (did_wait || ll_slept) ? __rdtsc() : entry_tsc;
+    const u64 exit_tsc = (hud_tel && (did_wait || ll_slept)) ? __rdtsc() : entry_tsc;
     bool have_exit_cpu = have_entry_cpu;
-    const u64 exit_cpu_ns = (did_wait || ll_slept) ? ThreadCpuNs(have_exit_cpu) : entry_cpu_ns;
+    const u64 exit_cpu_ns =
+        (hud_tel && (did_wait || ll_slept)) ? ThreadCpuNs(have_exit_cpu) : entry_cpu_ns;
     // Keep FPS-cap pacer sleep strictly separate from driver Low Latency sleep (Reflex / Anti-Lag 2,
     // already measured in BbStats::low_latency_sleep_ns) so Reflex sleep never shows up as
     // FpsCapSleep or misclassifies Bottleneck as VSync Cap when running below the FPS cap.
@@ -1030,6 +1054,17 @@ void MaybePatchBloodletterSelfHit() noexcept {
         if (addr >= image_base && (addr - image_base) + bytes <= 0x5800000ull) return true;
         return runtime_memory_is_mapped(addr, bytes) != 0;
     };
+    static u64 bloodletter_cached_holder = 0;
+    if (bloodletter_cached_holder != 0 && bloodletter_patched_file != 0) {
+        if (readable(bloodletter_cached_holder, 0x78u)) {
+            const u64 cur_file =
+                *reinterpret_cast<const volatile u64*>(bloodletter_cached_holder + 0x70ull);
+            if (cur_file == bloodletter_patched_file) {
+                return;
+            }
+        }
+        bloodletter_cached_holder = 0;
+    }
     const u64 repo = *reinterpret_cast<const volatile u64*>(image_base + kSoloParamRepoPtr);
     if (!readable(repo, kSlotsAt + kSlots * kSlotStride)) {
         return;
@@ -1102,9 +1137,11 @@ void MaybePatchBloodletterSelfHit() noexcept {
                     std::printf("Frame rate: AtkParam_Pc row %u hit0_Radius 0.4 -> 0.6 m (Bloodletter L2 frenzy fix)\n",
                                 kBloodletterRowId);
                 }
+                bloodletter_cached_holder = holder;
                 bloodletter_patched_file = file;
                 return;
             }
+            bloodletter_cached_holder = holder;
             bloodletter_patched_file = file;
             return;
         }
@@ -1139,23 +1176,25 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
         Vulkan::LowLatency::EndSimulationFrame();
         Vulkan::LowLatency::Sleep(false);
         Vulkan::LowLatency::BeginSimulationFrame();
-        bool have_cpu_ns = false;
-        const u64 cur_cpu_ns = ThreadCpuNs(have_cpu_ns);
-        if (have_cpu_ns) {
-            static u64 fallback_prev_cpu_ns = 0;
-            if (fallback_prev_cpu_ns != 0 && cur_cpu_ns > fallback_prev_cpu_ns) {
-                u64 delta_ns = cur_cpu_ns - fallback_prev_cpu_ns;
-                if (delta_ns < 500'000'000ull) {
-                    if (live->shortest > 0.0f && std::isfinite(measured) &&
-                        measured <= live->shortest * 1.05f) {
-                        const u64 spin_ns = 200'000ull;
-                        delta_ns = delta_ns > spin_ns ? (delta_ns - spin_ns) : (delta_ns / 2);
+        if (BbStats::HudTelemetryActive()) {
+            bool have_cpu_ns = false;
+            const u64 cur_cpu_ns = ThreadCpuNs(have_cpu_ns);
+            if (have_cpu_ns) {
+                static u64 fallback_prev_cpu_ns = 0;
+                if (fallback_prev_cpu_ns != 0 && cur_cpu_ns > fallback_prev_cpu_ns) {
+                    u64 delta_ns = cur_cpu_ns - fallback_prev_cpu_ns;
+                    if (delta_ns < 500'000'000ull) {
+                        if (live->shortest > 0.0f && std::isfinite(measured) &&
+                            measured <= live->shortest * 1.05f) {
+                            const u64 spin_ns = 200'000ull;
+                            delta_ns = delta_ns > spin_ns ? (delta_ns - spin_ns) : (delta_ns / 2);
+                        }
+                        BbStats::main_cpu_busy_ns.fetch_add(delta_ns, std::memory_order_relaxed);
+                        BbStats::main_cpu_frames.fetch_add(1, std::memory_order_relaxed);
                     }
-                    BbStats::main_cpu_busy_ns.fetch_add(delta_ns, std::memory_order_relaxed);
-                    BbStats::main_cpu_frames.fetch_add(1, std::memory_order_relaxed);
                 }
+                fallback_prev_cpu_ns = cur_cpu_ns;
             }
-            fallback_prev_cpu_ns = cur_cpu_ns;
         }
     }
     // BB_FRAME_DT_SMOOTH=a (diagnostics, 0 < a < 1): the step follows the measured frame time by
@@ -3503,7 +3542,7 @@ int PS4_SYSV_ABI WrappedClothSimulate(u8* op, u8* ctx, float dt) noexcept {
             }
             ret = orig_sim(op, ctx, step_dt);
         }
-        if (!reset && (fseq & 15u) == 0u) {
+        if (!reset && (fseq & 15u) == 0u && BbStats::HudTelemetryActive()) {
             BbClothExp::Xpbd_SampleHavokBaselineStretch(op, sim, cur);
         }
 

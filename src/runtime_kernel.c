@@ -116,14 +116,24 @@ void runtime_sleep_stats(uint64_t *calls, uint64_t *ns) {
     *calls=atomic_exchange(&sleep_calls,0); *ns=atomic_exchange(&sleep_total_ns,0);
 }
 static int sleep_ns(uint64_t ns) {
-    struct timespec t={.tv_sec=(time_t)(ns/1000000000),.tv_nsec=(long)(ns%1000000000)}, a, b;
-    clock_gettime(CLOCK_MONOTONIC,&a);
+    struct timespec t={.tv_sec=(time_t)(ns/1000000000),.tv_nsec=(long)(ns%1000000000)};
+    static int frame_stats_on=-1;
+    if (frame_stats_on<0) frame_stats_on=bb_env("BB_FRAME_STATS")!=NULL ? 1 : 0;
+    const int profile=runtime_wait_profile_on();
+    const int timed=profile || frame_stats_on;
+    struct timespec a, b;
+    if (__builtin_expect(timed,0)) clock_gettime(CLOCK_MONOTONIC,&a);
     int result=0;
     while (nanosleep(&t,&t)) if (errno!=EINTR) { result=errno; break; }
-    clock_gettime(CLOCK_MONOTONIC,&b);
-    atomic_fetch_add(&sleep_calls,1);
-    atomic_fetch_add(&sleep_total_ns,(uint64_t)((b.tv_sec-a.tv_sec)*1000000000+(b.tv_nsec-a.tv_nsec)));
-    runtime_wait_note(3,(uint64_t)((b.tv_sec-a.tv_sec)*1000000000+(b.tv_nsec-a.tv_nsec)));
+    if (__builtin_expect(timed,0)) {
+        clock_gettime(CLOCK_MONOTONIC,&b);
+        const uint64_t elapsed=(uint64_t)((b.tv_sec-a.tv_sec)*1000000000+(b.tv_nsec-a.tv_nsec));
+        if (frame_stats_on) {
+            atomic_fetch_add_explicit(&sleep_calls,1,memory_order_relaxed);
+            atomic_fetch_add_explicit(&sleep_total_ns,elapsed,memory_order_relaxed);
+        }
+        if (profile) runtime_wait_note(3,elapsed);
+    }
     return result;
 }
 static ABI int32_t kernel_usleep(uint32_t usec) { sleep_ns((uint64_t)usec*1000); return 0; }
@@ -375,14 +385,16 @@ static void guest_call_sites(uint64_t out[3]) {
     out[0]=out[1]=out[2]=0;
     for (int i=0;i<400 && found<3 && (uintptr_t)(sp+i+1)<=stack_hi;++i) if (sp[i]>=text_lo && sp[i]<text_hi) out[found++]=sp[i]-text_lo;
 }
+int runtime_wait_profile_flag = -1;
+int runtime_wait_profile_init(void) {
+    const char *e=bb_env("BB_WAIT_PROFILE");
+    const char *wl=bb_env("BB_WAIT_LOG");
+    const int on=((e && *e && *e!='0') || (wl && *wl)) ? 1 : 0;
+    __atomic_store_n(&runtime_wait_profile_flag, on, __ATOMIC_RELEASE);
+    return on;
+}
 void runtime_wait_note(int kind, uint64_t ns) {
-    static int enabled=-1;
-    if (enabled<0) {
-        const char *e=bb_env("BB_WAIT_PROFILE");
-        const char *wl=bb_env("BB_WAIT_LOG");
-        enabled=((e && *e && *e!='0') || (wl && *wl)) ? 1 : 0;
-    }
-    if (!enabled) return;
+    if (!runtime_wait_profile_on()) return;
     if (!wait_tid) wait_tid=(int)syscall(SYS_gettid);
     uint64_t sites[3];
     guest_call_sites(sites);

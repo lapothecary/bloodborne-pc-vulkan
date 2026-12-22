@@ -204,16 +204,21 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
     uint64_t room=output_room(out)/(uint64_t)(channels*pcm_size(in->format));
     if (samples>room) samples=(uint32_t)room;
     /* Convert (and optionally de-interleave) into the requested encoding. */
-    unsigned char converted[256*8*4];
     int non_interleaved=(in->codec_flags>>8)&1;
-    for (uint32_t s=0;s<samples;++s) for (int c=0;c<channels;++c) {
-        int16_t v=pcm[(skip+s)*(uint32_t)channels+(uint32_t)c];
-        size_t index=non_interleaved ? (size_t)c*samples+s : (size_t)s*(size_t)channels+(size_t)c;
-        if (in->format==FORMAT_S16) memcpy(converted+index*2,&v,2);
-        else if (in->format==FORMAT_S32) { int32_t w=(int32_t)v<<16; memcpy(converted+index*4,&w,4); }
-        else { float f=(float)v/32768.0f; memcpy(converted+index*4,&f,4); }
+    if (!non_interleaved && in->format==FORMAT_S16) {
+        output_write(out, (const unsigned char *)(pcm + skip * (uint32_t)channels),
+                     (uint64_t)samples * (uint64_t)channels * 2u);
+    } else {
+        unsigned char converted[256*8*4];
+        for (uint32_t s=0;s<samples;++s) for (int c=0;c<channels;++c) {
+            int16_t v=pcm[(skip+s)*(uint32_t)channels+(uint32_t)c];
+            size_t index=non_interleaved ? (size_t)c*samples+s : (size_t)s*(size_t)channels+(size_t)c;
+            if (in->format==FORMAT_S16) memcpy(converted+index*2,&v,2);
+            else if (in->format==FORMAT_S32) { int32_t w=(int32_t)v<<16; memcpy(converted+index*4,&w,4); }
+            else { float f=(float)v/32768.0f; memcpy(converted+index*4,&f,4); }
+        }
+        output_write(out,converted,(uint64_t)samples*(uint64_t)channels*(uint64_t)pcm_size(in->format));
     }
-    output_write(out,converted,(uint64_t)samples*(uint64_t)channels*(uint64_t)pcm_size(in->format));
     *samples_written=samples;
     in->gapless.skipped_samples+=(uint16_t)((uint32_t)frame-samples);
     if (in->gapless_init.total_samples) in->gapless.total_samples-=samples;
@@ -322,14 +327,15 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     if (control && CONTROL_INITIALIZE(f) && control+8<=control_end) { memcpy(in->config,control,4); at9_reset(in); }
     uint64_t in_size=0;
     for (int i=0;i<job->input_count;++i) in_size+=job->inputs[i].size;
+    unsigned char stack_joined[4096];
     unsigned char *joined=NULL;
     const unsigned char *input=NULL;
     if (job->input_count==1) input=job->inputs[0].address;
     else if (job->input_count>1) {
-        joined=malloc(in_size ? in_size : 1);
+        unsigned char *dst = (in_size <= sizeof(stack_joined)) ? stack_joined : (joined = malloc(in_size ? in_size : 1));
         uint64_t at=0;
-        for (int i=0;i<job->input_count;++i) { memcpy(joined+at,job->inputs[i].address,job->inputs[i].size); at+=job->inputs[i].size; }
-        input=joined;
+        for (int i=0;i<job->input_count;++i) { memcpy(dst+at,job->inputs[i].address,job->inputs[i].size); at+=job->inputs[i].size; }
+        input=dst;
     }
     Output out={job->outputs,job->output_count,0,0};
     uint64_t in_start=in_size, out_start=output_room(&out);

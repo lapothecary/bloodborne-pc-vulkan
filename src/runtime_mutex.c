@@ -188,11 +188,16 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
 #ifdef _WIN32
     int r = win32_mutex_lock_raw(*mutex, 0, 0);
 #else
-    int r = pthread_mutex_trylock(&(*mutex)->native);
-    if (r == EBUSY) { /* contended: timed for the wait profile */
-        const uint64_t start = runtime_wait_clock();
+    int r;
+    if (__builtin_expect(runtime_wait_profile_on(), 0)) {
+        r = pthread_mutex_trylock(&(*mutex)->native);
+        if (r == EBUSY) { /* contended: timed for the wait profile */
+            const uint64_t start = runtime_wait_clock();
+            r = pthread_mutex_lock(&(*mutex)->native);
+            runtime_wait_note(1, runtime_wait_clock() - start);
+        }
+    } else {
         r = pthread_mutex_lock(&(*mutex)->native);
-        runtime_wait_note(1, runtime_wait_clock() - start);
     }
 #endif
     e = orbis_error(r);
@@ -393,13 +398,14 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
     if (mutex_stats_verbose()) __atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
-    const uint64_t start = runtime_wait_clock();
+    const int prof = runtime_wait_profile_on();
+    const uint64_t start = prof ? runtime_wait_clock() : 0ULL;
 #ifdef _WIN32
     const int e2 = win32_cond_wait_impl(*cond, *mutex, 0, 0);
 #else
     const int e2 = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
 #endif
-    runtime_wait_note(0, runtime_wait_clock() - start);
+    if (prof) runtime_wait_note(0, runtime_wait_clock() - start);
     return orbis_error(e2);
 }
 static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struct timespec *end) {
@@ -407,7 +413,8 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
     if (mutex_stats_verbose()) __atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
-    const uint64_t start = runtime_wait_clock();
+    const int prof = runtime_wait_profile_on();
+    const uint64_t start = prof ? runtime_wait_clock() : 0ULL;
 #ifdef _WIN32
     struct timespec now_rt;
     if (clock_gettime(CLOCK_REALTIME, &now_rt)) return orbis_error(EINVAL);
@@ -426,7 +433,7 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
 #else
     const int e2 = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
 #endif
-    runtime_wait_note(0, runtime_wait_clock() - start);
+    if (prof) runtime_wait_note(0, runtime_wait_clock() - start);
     return timed_error(e2);
 }
 static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
@@ -435,11 +442,12 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
     if (mutex_stats_verbose()) __atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
-    const uint64_t start = runtime_wait_clock();
+    const int prof = runtime_wait_profile_on();
+    const uint64_t start = prof ? runtime_wait_clock() : 0ULL;
     const uint64_t raw_dl = usec ? (bb_win32_mono_ns() + (uint64_t)usec * 1000ULL) : 0ULL;
     const uint64_t deadline = usec ? (raw_dl ? raw_dl : 1ULL) : 0ULL;
     const int e2 = win32_cond_wait_impl(*cond, *mutex, deadline, 1);
-    runtime_wait_note(0, runtime_wait_clock() - start);
+    if (prof) runtime_wait_note(0, runtime_wait_clock() - start);
     return timed_error(e2);
 #else
     struct timespec end;

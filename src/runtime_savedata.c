@@ -83,8 +83,23 @@ static int is_bloodborne_title(const char *id) {
     for (size_t i=0;i<sizeof(ids)/sizeof(*ids);++i) if (!strcmp(id,ids[i])) return 1;
     return 0;
 }
+static int savedata_sound_hack_off(void) {
+    static int off = -1;
+    if (off < 0) off = bb_env_off("BB_SOUND_HACK") ? 1 : 0;
+    return off;
+}
+static int savedata_fast_load_on(void) {
+    static int on = -1;
+    if (on < 0) on = !bb_env_off("BB_FAST_LOAD") ? 1 : 0;
+    return on;
+}
+static int savedata_auto_backup_off(void) {
+    static int off = -1;
+    if (off < 0) off = bb_env_off("BB_SAVE_AUTO_BACKUP") ? 1 : 0;
+    return off;
+}
 static void ensure_bloodborne_sound_flag_file(const char *path, int log_change) {
-    if (bb_env_off("BB_SOUND_HACK") || !path || !*path) return;
+    if (savedata_sound_hack_off() || !path || !*path) return;
     FILE *f=fopen(path,"r+b");
     if (!f) return;
     int old=fseek(f,0x204E,SEEK_SET) ? EOF : fgetc(f);
@@ -99,7 +114,7 @@ static void ensure_bloodborne_sound_flag_file(const char *path, int log_change) 
 }
 static void bloodborne_sound_hack(void) {
     static const char *const ids[]={"CUSA00207","CUSA00208","CUSA00299","CUSA00900","CUSA01363","CUSA03014","CUSA03023","CUSA03173","CUSA03179"};
-    if (bb_env_off("BB_SOUND_HACK")) return;
+    if (savedata_sound_hack_off()) return;
     if (strcmp(title_id,"UNKNOWN") && !is_bloodborne_title(title_id)) return;
     char users[700];
     snprintf(users,sizeof(users),"%s/savedata",runtime_file_user_dir());
@@ -183,7 +198,7 @@ static int write_atomic(const char *path, const void *data, size_t size) {
     char temp[760]; snprintf(temp,sizeof(temp),"%s.bbtmp",path);
     FILE *f=fopen(temp,"wb");
     if (!f) return -1;
-    const int fast=!bb_env_off("BB_FAST_LOAD");
+    const int fast=savedata_fast_load_on();
     if (fast) {
         int ok=fwrite(data,1,size,f)==size && !fflush(f);
 #ifndef _WIN32
@@ -475,7 +490,14 @@ static void *safepoint_worker(void *arg) {
 
 static void maybe_schedule_safepoint(const char *host, const char *meta, const char *dir_name) {
     if (!host || !*host || !dir_name || !*dir_name) return;
-    if (bb_env_off("BB_SAVE_AUTO_BACKUP")) return;
+    if (savedata_auto_backup_off()) return;
+    const time_t now=time(NULL);
+    pthread_mutex_lock(&safepoint_lock);
+    if (safepoint_in_flight || (safepoint_session_done && (now-safepoint_last_time)<35)) {
+        pthread_mutex_unlock(&safepoint_lock);
+        return;
+    }
+    pthread_mutex_unlock(&safepoint_lock);
     /* Only snapshot Bloodborne's main save container (userdata0010 present). */
     char u10[760];
     snprintf(u10,sizeof(u10),"%s/userdata0010",host);
@@ -495,7 +517,6 @@ static void maybe_schedule_safepoint(const char *host, const char *meta, const c
         }
         fclose(f);
     }
-    const time_t now=time(NULL);
     pthread_mutex_lock(&safepoint_lock);
     if (safepoint_in_flight) { pthread_mutex_unlock(&safepoint_lock); return; }
     if (safepoint_session_done &&

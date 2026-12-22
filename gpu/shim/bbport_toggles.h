@@ -174,6 +174,13 @@ inline const bool enabled = [] {
     const char* env = std::getenv("BB_FRAME_STATS");
     return env && env[0] == '1';
 }();
+/// Live opt-in telemetry flag: true ONLY while Detailed F9 HUD, Insert Dev/Debug tab,
+/// 30s FrameTrace, BB_FRAME_STATS=1, or explicit HUD stdout logging is active.
+/// Keeps shipping normal-gameplay hot paths at strictly zero telemetry/clock/atomic cost.
+alignas(64) inline std::atomic<bool> hud_telemetry_active{false};
+[[gnu::always_inline]] inline bool HudTelemetryActive() noexcept {
+    return hud_telemetry_active.load(std::memory_order_relaxed);
+}
 struct Timer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start =

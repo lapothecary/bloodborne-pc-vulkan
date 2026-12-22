@@ -790,13 +790,16 @@ static int open_lamp_list_memfd(const char *guest,int rows) {
 }
 /* The host file for `guest`: a fixed copy (a memfd) for the option/title layouts, else `host`. */
 static int menu_layout_file(const char *guest,int host) {
-    if (bb_env_off("BB_GAME_MENU")) return host;
     const size_t n=strlen(guest);
+    if (n < 15 || (guest[n-1] != 'x' && guest[n-1] != 'X')) return host;
     const int is_option=has_suffix_nocase(guest,n,"/menu/optionsetting.gfx");
     const int is_title=!is_option && (has_suffix_nocase(guest,n,"/menu/title.gfx") ||
                                       has_suffix_nocase(guest,n,"/menu/title_dlc.gfx") ||
                                       has_suffix_nocase(guest,n,"/menu/title_dlc_eu.gfx"));
     if (!is_option && !is_title) return host;
+    static int menu_off = -1;
+    if (menu_off < 0) menu_off = bb_env_off("BB_GAME_MENU") ? 1 : 0;
+    if (menu_off) return host;
     struct stat s;
     if (fstat(host,&s) || s.st_size<=0 || s.st_size>(16<<20)) return host;
     uint8_t *buf=malloc((size_t)s.st_size);
@@ -875,7 +878,14 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         printf("Save trace: open(%s, flags 0x%x) -> host %d%s%s\n",guest,flags,host,temp ? ", copy " : "",temp ? temp : "");
     if (host<0) {
         e=errno;
-        if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
+        if (e==ENOENT) {
+            ++missing;
+            static int log_missing = -1;
+            if (log_missing < 0) {
+                log_missing = (bb_env_on("BB_FILE_TRACE") || bb_env_on("BB_VERBOSE_RUNTIME")) ? 1 : 0;
+            }
+            if (log_missing) printf("Runtime: open(%s) -> not found\n",guest);
+        }
         return -e;
     }
     struct stat s;
@@ -897,11 +907,17 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         runtime_flight_record(save_path(guest) ? (temp ? "SAVE_WR" : "SAVE_RD") : "FILE_OPEN", guest);
     }
     if (audio_trace() && strstr(guest,"sound/")) printf("Audio trace: open(%s) -> fd %d, %lld bytes\n",guest,fd,(long long)s.st_size);
-    const char *mod_trace=bb_env("BB_MOD_TRACE"), *mod_root=bb_env("BB_MODS_DIR");
-    if (mod_trace && mod_trace[0]=='1' && mod_root) {
+    static int mod_trace_cached = -1;
+    static const char *mod_root_cached = NULL;
+    if (mod_trace_cached < 0) {
+        const char *mt = bb_env("BB_MOD_TRACE");
+        mod_root_cached = bb_env("BB_MODS_DIR");
+        mod_trace_cached = (mt && mt[0] == '1' && mod_root_cached) ? 1 : 0;
+    }
+    if (mod_trace_cached) {
         char actual[PATH_MAX],root[PATH_MAX];
         static unsigned traced;
-        if (realpath(path,actual) && realpath(mod_root,root)) {
+        if (realpath(path,actual) && realpath(mod_root_cached,root)) {
             size_t n=strlen(root);
             if (!strncmp(actual,root,n) && actual[n]=='/' &&
                 __atomic_fetch_add(&traced,1,__ATOMIC_RELAXED)<32)
@@ -945,7 +961,7 @@ static int host_fd_written(int fd) {
  * range). Pages protected again meanwhile would make the kernel's copy fail with EFAULT instead
  * of faulting to our handler: a user-mode write to each page first goes through the handler. */
 static void touch_for_write(void *buffer,uint64_t size) {
-    if (!size) return;
+    if (!size || (uintptr_t)buffer + size <= UINT64_C(0x1000000000)) return;
     uintptr_t p=(uintptr_t)buffer & ~(uintptr_t)4095, end=(uintptr_t)buffer+size;
     for (; p<end; p+=4096) {
         volatile unsigned char *b=(volatile unsigned char *)(p<(uintptr_t)buffer ? (uintptr_t)buffer : p);

@@ -217,7 +217,9 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
     }
     SEMA_UNLOCK(s);
 
-    const uint64_t wait_start = runtime_wait_clock();
+    const int prof = runtime_wait_profile_on();
+    const int need_wait_clock = prof || (spin_ns > 0);
+    const uint64_t wait_start = need_wait_clock ? runtime_wait_clock() : 0ULL;
     const uint64_t cond_start = timeout ? now_ns() : 0ULL;
     const uint64_t deadline = timeout ? cond_start + (uint64_t)*timeout * 1000ULL : 0ULL;
 
@@ -291,11 +293,13 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
 #endif
     }
 
-    const uint64_t wait_elapsed = runtime_wait_clock() - wait_start;
-    runtime_wait_note(2, wait_elapsed);
-    if (woke_fast && wait_elapsed < 16000ULL) {
-        unsigned cur = __atomic_load_n(&s->fast_streak, __ATOMIC_RELAXED);
-        if (cur < 8u) __atomic_store_n(&s->fast_streak, cur + 2u, __ATOMIC_RELAXED);
+    if (need_wait_clock) {
+        const uint64_t wait_elapsed = runtime_wait_clock() - wait_start;
+        if (prof) runtime_wait_note(2, wait_elapsed);
+        if (woke_fast && wait_elapsed < 16000ULL) {
+            unsigned cur = __atomic_load_n(&s->fast_streak, __ATOMIC_RELAXED);
+            if (cur < 8u) __atomic_store_n(&s->fast_streak, cur + 2u, __ATOMIC_RELAXED);
+        }
     }
     const int32_t result = w.result;
     if (timeout) {

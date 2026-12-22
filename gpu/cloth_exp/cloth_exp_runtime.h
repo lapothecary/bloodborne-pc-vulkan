@@ -16,6 +16,8 @@
 
 #include "common/types.h"
 
+#include "cloth_exp/cloth_exp_registry.h"
+
 namespace BbClothExp {
 
 /// Guest `eboot.bin` runtime base address (set once in `PatchImage`).
@@ -68,6 +70,9 @@ struct HkMonitorStreamLayout {
 };
 
 [[gnu::always_inline]] inline void MonitorPushTimer(std::uintptr_t tag_vma) noexcept {
+    if (IsNativeFpsMode()) [[likely]] {
+        return;
+    }
     HkMonitorStreamLayout* mon = *GuestTlsSlot<HkMonitorStreamLayout*>(0x53e4100ULL);
     if (!mon) return;
     u8* cur = mon->current;
@@ -80,6 +85,9 @@ struct HkMonitorStreamLayout {
 
 [[gnu::always_inline]] inline void MonitorPushObjectTimer(std::uintptr_t tag_vma,
                                                           std::uint64_t obj_payload) noexcept {
+    if (IsNativeFpsMode()) [[likely]] {
+        return;
+    }
     HkMonitorStreamLayout* mon = *GuestTlsSlot<HkMonitorStreamLayout*>(0x53e4100ULL);
     if (!mon) return;
     u8* cur = mon->current;

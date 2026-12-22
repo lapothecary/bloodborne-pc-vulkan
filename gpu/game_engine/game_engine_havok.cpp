@@ -345,7 +345,9 @@ void PS4_SYSV_ABI GameEngine_ClothMgr_Pre(void* cloth_mgr, void* step_arg) noexc
         // cloth instances) take 0.244 ms single-threaded vs 0.11 ms multithreaded across
         // HavokWorkerThreads. Keep multithreaded dispatch active on all frames.
         fn_step(cloth_world, dt);
-        g_s4_xray.mt_frames.fetch_add(1, std::memory_order_relaxed);
+        if (DeepXRayEnabled()) {
+            g_s4_xray.mt_frames.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     ResolveFn<void (PS4_SYSV_ABI*)(int)>(0x1056ed0ULL)(0);

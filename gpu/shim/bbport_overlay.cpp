@@ -19,9 +19,13 @@
 #include <dlfcn.h>
 #ifdef _WIN32
 extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
+extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void* hThread, int nPriority);
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 extern "C" void runtime_wait_report(double frames);
 #endif
@@ -5888,6 +5892,14 @@ public:
         cv.notify_one();
     }
 
+    void WakeForSensors() {
+        {
+            std::scoped_lock lk{job_mutex};
+            wake_sensors = true;
+        }
+        cv.notify_one();
+    }
+
     ~AsyncTelemetryWorker() {
         {
             std::scoped_lock lk{job_mutex};
@@ -5905,6 +5917,10 @@ private:
     void Run() {
 #ifdef __linux__
         pthread_setname_np(pthread_self(), "bb:Telemetry");
+        (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 15);
+#elif defined(_WIN32)
+        // Keep background NVML/PDH/file telemetry strictly below game/render threads on 4-6c CPUs.
+        (void)SetThreadPriority(GetCurrentThread(), -2 /* THREAD_PRIORITY_LOWEST */);
 #endif
         using Clock = std::chrono::steady_clock;
         auto next_sensor_poll = Clock::now();
@@ -5921,12 +5937,24 @@ private:
 
             {
                 std::unique_lock lk{job_mutex};
-                cv.wait_until(lk, next_sensor_poll, [this] {
+                auto has_work = [this] {
                     return stop || has_hud_file || pending_cpu_sample || pending_stdout_flush ||
-                           !pending_stdout_log.empty();
-                });
+                           !pending_stdout_log.empty() || wake_sensors;
+                };
+                // When HUD/telemetry is off, sleep indefinitely with zero NVML/PDH timer wakeups.
+                if (BbStats::HudTelemetryActive()) {
+                    cv.wait_until(lk, next_sensor_poll, has_work);
+                } else {
+                    cv.wait(lk, has_work);
+                }
                 if (stop) {
                     break;
+                }
+                if (wake_sensors) {
+                    wake_sensors = false;
+                    if (BbStats::HudTelemetryActive()) {
+                        next_sensor_poll = Clock::now();
+                    }
                 }
                 if (has_hud_file) {
                     hud_file_text = std::move(pending_hud_file);
@@ -5951,13 +5979,9 @@ private:
             }
 
             const auto now = Clock::now();
-            if (now >= next_sensor_poll) {
+            if (BbStats::HudTelemetryActive() && now >= next_sensor_poll) {
                 do_sensors = true;
-                const bool hud_or_menu =
-                    Visible() || BbSettings::Get().show_fps.load(std::memory_order_relaxed) ||
-                    BbFrameTrace::ShouldRequestPresentTiming();
-                const int poll_ms = hud_or_menu ? 1500 : 5000;
-                next_sensor_poll = now + std::chrono::milliseconds(poll_ms);
+                next_sensor_poll = now + std::chrono::milliseconds(1500);
             }
 
             if (do_sensors) {
@@ -6187,6 +6211,7 @@ private:
     double pending_cpu_window = 0.0;
     bool pending_cpu_print = false;
     bool pending_stdout_flush = false;
+    bool wake_sensors = false;
     std::thread worker;
 };
 
@@ -7306,7 +7331,17 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             h.hw_gpu_cat_ms[8], h.hw_gpu_subcat_ms[BbStats::GpuSub_Aa_Upscaler],
             h.hw_gpu_cat_ms[9], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ui_ScaleformHud], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ui_RcasPresent],
             h.bottleneck_en, h.bottleneck_ms, h.avg_bottleneck_ms);
-        AsyncTelemetryWorker::Get().EnqueueHudFileWrite(std::string(hud_buf));
+        static const bool explicit_hud_file = [] {
+            const char* e = std::getenv("BB_HUD_FILE");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool write_hud_file =
+            explicit_hud_file || BbStats::enabled ||
+            (s.show_fps.load(std::memory_order_relaxed) &&
+             s.show_additional_debug.load(std::memory_order_relaxed));
+        if (write_hud_file) {
+            AsyncTelemetryWorker::Get().EnqueueHudFileWrite(std::string(hud_buf));
+        }
         static Clock::time_point last_log_print = now;
         static std::uint64_t last_log_frames = cur_frames;
 #ifndef _WIN32
@@ -10092,26 +10127,50 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     if (game.extent.width == 0 || game.extent.height == 0) {
         game = vk::Rect2D{{0, 0}, extent};
     }
-    const auto now = std::chrono::steady_clock::now();
     const float ms = last_present_ms;
-    UpdateHudBreakdown(g_hud);
-    if (std::getenv("BB_MENU_KEYS_FILE") && initialized) {
+    static const bool explicit_hud_env = [] {
+        const char* log_sec = std::getenv("BB_HUD_LOG_SEC");
+        const char* hud_file = std::getenv("BB_HUD_FILE");
+        return (log_sec && log_sec[0] != '\0') ||
+               (hud_file && hud_file[0] != '\0' && hud_file[0] != '0');
+    }();
+    static const bool has_menu_keys_file = [] {
+        const char* e = std::getenv("BB_MENU_KEYS_FILE");
+        return e && e[0] != '\0';
+    }();
+    const bool hud_telemetry =
+        BbSettings::Get().show_fps.load(std::memory_order_relaxed) ||
+        menu_open.load(std::memory_order_relaxed) ||
+        BbFrameTrace::ShouldRequestPresentTiming() || BbStats::enabled || explicit_hud_env;
+    const bool prev_telemetry =
+        BbStats::hud_telemetry_active.exchange(hud_telemetry, std::memory_order_relaxed);
+    if (hud_telemetry && !prev_telemetry) {
+        AsyncTelemetryWorker::Get().WakeForSensors();
+    }
+    if (hud_telemetry) {
+        UpdateHudBreakdown(g_hud);
+    }
+    if (has_menu_keys_file && initialized) {
         std::scoped_lock lock{imgui_mutex};
         ScriptedKeys();
     }
     if (initialized) {
-        BbCoopHud::KickAsyncPreload();
-        if (BbCoopHud::HasReadyAsyncPreload()) {
-            std::scoped_lock lock{imgui_mutex};
-            if (BbCoopHud::CommitAsyncPreloadIfReady()) {
-                std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
-                ImGui_ImplVulkan_FlushPendingTextures();
+        const bool need_grimoire_preload =
+            menu_open.load(std::memory_order_relaxed) ||
+            prompt_active.load(std::memory_order_relaxed) ||
+            banner_active.load(std::memory_order_relaxed) || BbCoopHud::UpdateVisible();
+        if (need_grimoire_preload) {
+            BbCoopHud::KickAsyncPreload();
+            if (BbCoopHud::HasReadyAsyncPreload()) {
+                std::scoped_lock lock{imgui_mutex};
+                BbCoopHud::CommitAsyncPreloadIfReady();
             }
         }
     }
     if (!Visible()) {
         return;
     }
+    const auto now = std::chrono::steady_clock::now();
     std::scoped_lock lock{imgui_mutex};
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(extent.width), float(extent.height));
@@ -10178,14 +10237,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
 
     BbCoopHud::SyncFrame(base_scale, menu_open);
     BbCoopHud::PrepareTextures(menu_open, false);
-    const bool toast_active = toast_until_ns.load(std::memory_order_acquire) > 0;
-    const bool compile_pill_needed =
-        compile_pill.showing || compile_pill.fade_until_ns > 0 ||
-        BbStats::shader_prewarm_active.load(std::memory_order_relaxed) ||
-        BbStats::shader_autobake_active.load(std::memory_order_relaxed);
-    if (menu_open || prompt_active || banner_active || toast_active || compile_pill_needed) {
-        // Decode official Grimoire, native dialog/toast art, & 7 item-icon atlases once (used by
-        // Native Grimoire, TextPrompt character-name/glyph modals, toasts/banners, and Item Spawner).
+    if (menu_open || prompt_active || banner_active) {
+        // Decode official Grimoire & native dialog art lazily on menu/modal open (never stall
+        // active gameplay just to render a brief toast or shader-compile pill, which have clean
+        // vector fallbacks when Grimoire art is not loaded yet).
         BbCoopHud::EnsureGrimoireArt();
     }
 

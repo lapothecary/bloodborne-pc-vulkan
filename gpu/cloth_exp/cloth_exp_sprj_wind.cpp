@@ -23,6 +23,7 @@
 #include "cloth_exp/cloth_exp_xpbd.h"
 #include "shim/bbport_cloth_interp.h"
 #include "shim/bbport_frame_rate.h"
+#include "shim/bbport_toggles.h"
 
 namespace BbClothExp {
 
@@ -228,7 +229,9 @@ extern "C" {
 // ============================================================================
 bool PS4_SYSV_ABI ClothExp_SprjWindAction_apply(
     u8* action, u8* sim, __m128* forces, float substep_dt) noexcept {
-    g_cloth_exp_dispatch_counter.fetch_add(1, std::memory_order_relaxed);
+    if (BbStats::HudTelemetryActive()) [[unlikely]] {
+        g_cloth_exp_dispatch_counter.fetch_add(1, std::memory_order_relaxed);
+    }
 
     if (action[0x48] == 0) {
         return false;

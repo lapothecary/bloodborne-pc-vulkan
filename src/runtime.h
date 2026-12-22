@@ -42,6 +42,12 @@ void runtime_memory_note_write(uintptr_t address, uint64_t size);
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size);
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size);
 /* bbport (frame stats): a guest thread was blocked `ns` in the runtime (0 cond, 1 mutex, 2 sema, 3 sleep). */
+extern int runtime_wait_profile_flag;
+int runtime_wait_profile_init(void);
+static inline int runtime_wait_profile_on(void) {
+    return __builtin_expect(
+        runtime_wait_profile_flag >= 0 ? runtime_wait_profile_flag : runtime_wait_profile_init(), 0);
+}
 void runtime_wait_note(int kind, uint64_t ns);
 void runtime_wait_report(double frames);
 void runtime_guest_call_sites(uint64_t out[3]);

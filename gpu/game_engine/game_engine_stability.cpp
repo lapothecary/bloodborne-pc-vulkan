@@ -256,6 +256,20 @@ struct SfWrapperEntry {
     std::atomic<std::uintptr_t> wrapper{0};
 };
 SfWrapperEntry g_sf_wrappers[kSfWrapperTableSize];
+std::atomic<int> g_sf_wrappers_hi{0};
+
+template <std::uint64_t Vma, typename Fn>
+[[gnu::always_inline]] inline Fn CachedStabilityTrampoline() noexcept {
+    static std::atomic<void*> cached{nullptr};
+    void* fn = cached.load(std::memory_order_acquire);
+    if (!fn) [[unlikely]] {
+        fn = GetOriginalTrampolineByVma(Vma);
+        if (fn) {
+            cached.store(fn, std::memory_order_release);
+        }
+    }
+    return reinterpret_cast<Fn>(fn);
+}
 
 inline bool SfWrapperStale(std::uintptr_t movie, std::uintptr_t wrapper) noexcept {
     return !wrapper || !GuestReadable(wrapper + kSfWrapperMovie, 8u) ||
@@ -263,7 +277,8 @@ inline bool SfWrapperStale(std::uintptr_t movie, std::uintptr_t wrapper) noexcep
 }
 
 inline SfWrapperEntry* SfFindMovie(std::uintptr_t movie) noexcept {
-    for (int i = 0; i < kSfWrapperTableSize; ++i) {
+    const int hi = g_sf_wrappers_hi.load(std::memory_order_acquire);
+    for (int i = 0; i < hi; ++i) {
         if (g_sf_wrappers[i].movie.load(std::memory_order_acquire) == movie) {
             return &g_sf_wrappers[i];
         }
@@ -272,17 +287,28 @@ inline SfWrapperEntry* SfFindMovie(std::uintptr_t movie) noexcept {
 }
 
 inline void SfNoteWrapperAddr(std::uintptr_t wrapper) noexcept {
-    if (!wrapper || !GuestReadable(wrapper + kSfWrapperMovie, 8u)) {
+    if (!wrapper) {
+        return;
+    }
+    static std::atomic<std::uintptr_t> s_last_wrapper{0};
+    static std::atomic<std::uintptr_t> s_last_movie{0};
+    if (!GuestReadable(wrapper + kSfWrapperMovie, 8u)) {
         return;
     }
     const std::uintptr_t movie = static_cast<std::uintptr_t>(Rd64(wrapper + kSfWrapperMovie));
     if (!movie) {
         return;
     }
+    if (s_last_wrapper.load(std::memory_order_relaxed) == wrapper &&
+        s_last_movie.load(std::memory_order_relaxed) == movie) [[likely]] {
+        return;
+    }
     if (SfWrapperEntry* e = SfFindMovie(movie)) {
         if (e->wrapper.load(std::memory_order_relaxed) != wrapper) {
             e->wrapper.store(wrapper, std::memory_order_release);
         }
+        s_last_wrapper.store(wrapper, std::memory_order_relaxed);
+        s_last_movie.store(movie, std::memory_order_relaxed);
         return;
     }
     for (int i = 0; i < kSfWrapperTableSize; ++i) {
@@ -291,6 +317,12 @@ inline void SfNoteWrapperAddr(std::uintptr_t wrapper) noexcept {
             g_sf_wrappers[i].movie.compare_exchange_strong(expected, movie,
                                                            std::memory_order_acq_rel)) {
             g_sf_wrappers[i].wrapper.store(wrapper, std::memory_order_release);
+            int cur_hi = g_sf_wrappers_hi.load(std::memory_order_relaxed);
+            while (cur_hi < i + 1 &&
+                   !g_sf_wrappers_hi.compare_exchange_weak(cur_hi, i + 1, std::memory_order_release,
+                                                           std::memory_order_relaxed)) {}
+            s_last_wrapper.store(wrapper, std::memory_order_relaxed);
+            s_last_movie.store(movie, std::memory_order_relaxed);
             return;
         }
     }
@@ -302,6 +334,8 @@ inline void SfNoteWrapperAddr(std::uintptr_t wrapper) noexcept {
         if (g_sf_wrappers[i].movie.compare_exchange_strong(old, movie,
                                                            std::memory_order_acq_rel)) {
             g_sf_wrappers[i].wrapper.store(wrapper, std::memory_order_release);
+            s_last_wrapper.store(wrapper, std::memory_order_relaxed);
+            s_last_movie.store(movie, std::memory_order_relaxed);
             return;
         }
     }
@@ -705,7 +739,7 @@ void PS4_SYSV_ABI GameEngine_FmodMemPool_Free(void* pool, void* ptr, const char*
                                               int line) noexcept {
     static const bool kGuardOn = EnvEnabledDefaultOn("BB_FMOD_RING_GUARD");
     using OrigFn = void (PS4_SYSV_ABI*)(void*, void*, const char*, int);
-    auto orig = reinterpret_cast<OrigFn>(GetOriginalTrampolineByVma(kVmaFmodMemPoolFree));
+    auto orig = CachedStabilityTrampoline<kVmaFmodMemPoolFree, OrigFn>();
     if (!orig) {
         return;
     }
@@ -751,7 +785,7 @@ std::int64_t PS4_SYSV_ABI GameEngine_GxFramePool_Borrow(std::uint8_t* ctx,
     static const bool kFixOn = EnvEnabledDefaultOn("BB_GX_FRAME_POOL_FIX");
     if (!kFixOn) {
         using OrigFn = std::int64_t (PS4_SYSV_ABI*)(std::uint8_t*, std::int64_t);
-        if (auto orig = reinterpret_cast<OrigFn>(GetOriginalTrampolineByVma(0x01067f60ULL))) {
+        if (auto orig = CachedStabilityTrampoline<0x01067f60ULL, OrigFn>()) {
             return orig(ctx, arg2);
         }
         return 1;
@@ -819,7 +853,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_AdvanceJob(void* wrapper, void* arg2, std
                                                   std::uint32_t a4) noexcept {
     SfNoteWrapperAddr(reinterpret_cast<std::uintptr_t>(wrapper));
     using OrigFn = void (PS4_SYSV_ABI*)(void*, void*, std::uint32_t, std::uint32_t);
-    if (auto orig = reinterpret_cast<OrigFn>(GetOriginalTrampolineByVma(kVmaSfAdvanceJob))) {
+    if (auto orig = CachedStabilityTrampoline<kVmaSfAdvanceJob, OrigFn>()) {
         orig(wrapper, arg2, a3, a4);
     }
 }
@@ -827,7 +861,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_AdvanceJob(void* wrapper, void* arg2, std
 void PS4_SYSV_ABI GameEngine_Scaleform_HudUpdate(void* item, void* state, float dt) noexcept {
     static const bool kMovieLockOn = EnvEnabledDefaultOn("BB_SF_MOVIE_LOCK");
     using OrigFn = void (PS4_SYSV_ABI*)(void*, void*, float);
-    auto orig = reinterpret_cast<OrigFn>(GetOriginalTrampolineByVma(kVmaSfHudUpdate));
+    auto orig = CachedStabilityTrampoline<kVmaSfHudUpdate, OrigFn>();
     if (!orig) {
         return;
     }
@@ -856,7 +890,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_TextUpdateTransform(std::uint8_t* node, v
                                                            std::uint32_t flags) noexcept {
     static const bool kTextGuardOn = EnvEnabledDefaultOn("BB_SF_TEXT_GUARD");
     using OrigFn = void (PS4_SYSV_ABI*)(std::uint8_t*, void*, void*, void*, std::uint32_t);
-    auto orig = reinterpret_cast<OrigFn>(GetOriginalTrampolineByVma(kVmaSfTextUpdateTransform));
+    auto orig = CachedStabilityTrampoline<kVmaSfTextUpdateTransform, OrigFn>();
     if (!orig) {
         return;
     }
@@ -902,7 +936,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_TextHandleChanges(std::uint8_t* node, voi
         }
     }
     using OrigFn = void (PS4_SYSV_ABI*)(std::uint8_t*, void*, std::uint32_t);
-    if (auto orig = reinterpret_cast<OrigFn>(GetOriginalTrampolineByVma(kVmaSfTextHandleChanges))) {
+    if (auto orig = CachedStabilityTrampoline<kVmaSfTextHandleChanges, OrigFn>()) {
         orig(node, root_ctx, change_flags);
     }
 }
@@ -914,25 +948,35 @@ std::uint8_t PS4_SYSV_ABI GameEngine_Scaleform_ContextCapture(std::uint8_t* ctx)
         SfRepairSuspects(ctx_va);
     }
     using OrigFn = std::uint8_t (PS4_SYSV_ABI*)(std::uint8_t*);
-    auto orig = reinterpret_cast<OrigFn>(GetOriginalTrampolineByVma(kVmaSfContextCapture));
+    auto orig = CachedStabilityTrampoline<kVmaSfContextCapture, OrigFn>();
     if (!orig) {
         return 0u;
     }
     const std::uint8_t ret = orig(ctx);
     if (kTextGuardOn && ret != 0u && ctx_va >= 0x10000ULL &&
-        GuestReadable(ctx_va + kSfContextActive, 16u) &&
-        GuestReadable(ctx_va + kSfContextLockObj, 8u)) {
-        const std::uintptr_t lock_obj =
-            static_cast<std::uintptr_t>(Rd64(ctx_va + kSfContextLockObj));
-        if (lock_obj >= 0x10000ULL && GuestReadable(lock_obj + 0x10u, 8u)) {
-            void* mtx = reinterpret_cast<void*>(lock_obj + 0x10u);
-            ResolveFn<int (PS4_SYSV_ABI*)(void*)>(kVmaPltPthreadMutexLock)(mtx);
-            const std::uintptr_t published =
-                static_cast<std::uintptr_t>(Rd64(ctx_va + kSfContextCaptured));
-            const std::uintptr_t next =
-                static_cast<std::uintptr_t>(Rd64(ctx_va + kSfContextActive));
-            (void)SfDestrandSnapshot(published, next);
-            ResolveFn<int (PS4_SYSV_ABI*)(void*)>(kVmaPltPthreadMutexUnlock)(mtx);
+        GuestReadable(ctx_va + kSfContextActive, 16u)) {
+        const std::uintptr_t pub_peek =
+            static_cast<std::uintptr_t>(Rd64(ctx_va + kSfContextCaptured));
+        const std::uintptr_t next_peek =
+            static_cast<std::uintptr_t>(Rd64(ctx_va + kSfContextActive));
+        // Lock-free fast-path: 99.9% of captures have an empty propagate list (`head->next == head`).
+        if (pub_peek && next_peek && pub_peek != next_peek &&
+            GuestReadable(pub_peek + kSfSnapshotPropagate, 8u) &&
+            static_cast<std::uintptr_t>(Rd64(pub_peek + kSfSnapshotPropagate)) !=
+                pub_peek + kSfSnapshotPropagate &&
+            GuestReadable(ctx_va + kSfContextLockObj, 8u)) {
+            const std::uintptr_t lock_obj =
+                static_cast<std::uintptr_t>(Rd64(ctx_va + kSfContextLockObj));
+            if (lock_obj >= 0x10000ULL && GuestReadable(lock_obj + 0x10u, 8u)) {
+                void* mtx = reinterpret_cast<void*>(lock_obj + 0x10u);
+                ResolveFn<int (PS4_SYSV_ABI*)(void*)>(kVmaPltPthreadMutexLock)(mtx);
+                const std::uintptr_t published =
+                    static_cast<std::uintptr_t>(Rd64(ctx_va + kSfContextCaptured));
+                const std::uintptr_t next =
+                    static_cast<std::uintptr_t>(Rd64(ctx_va + kSfContextActive));
+                (void)SfDestrandSnapshot(published, next);
+                ResolveFn<int (PS4_SYSV_ABI*)(void*)>(kVmaPltPthreadMutexUnlock)(mtx);
+            }
         }
     }
     return ret;
@@ -949,7 +993,7 @@ std::uint8_t PS4_SYSV_ABI GameEngine_Scaleform_FontSetRemoveAlt(
         }
     }
     using OrigFn = std::uint8_t (PS4_SYSV_ABI*)(std::uint8_t**, std::uint64_t*);
-    if (auto orig = reinterpret_cast<OrigFn>(GetOriginalTrampolineByVma(kVmaSfFontSetRemoveAlt))) {
+    if (auto orig = CachedStabilityTrampoline<kVmaSfFontSetRemoveAlt, OrigFn>()) {
         return orig(set_ptr, key_handle_ptr);
     }
     return 0u;

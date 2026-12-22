@@ -351,7 +351,8 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
             return error(EINVAL);
         }
         /* Contended reader slow path. */
-        const uint64_t wait_start = runtime_wait_clock();
+        const int prof = runtime_wait_profile_on();
+        const uint64_t wait_start = prof ? runtime_wait_clock() : 0ULL;
         __atomic_fetch_add(&r->read_waiters, 1u, __ATOMIC_SEQ_CST);
         int res = 0;
         for (;;) {
@@ -380,7 +381,7 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
             }
         }
         __atomic_fetch_sub(&r->read_waiters, 1u, __ATOMIC_SEQ_CST);
-        runtime_wait_note(1, runtime_wait_clock() - wait_start);
+        if (prof) runtime_wait_note(1, runtime_wait_clock() - wait_start);
         if (!res && rw_stats_verbose()) __atomic_fetch_add(&reads, 1, __ATOMIC_RELAXED);
         return error(res);
     }
@@ -400,7 +401,8 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
     }
 
     /* Contended writer slow path: register in RW_WWAIT bits so new readers queue behind us. */
-    const uint64_t wait_start = runtime_wait_clock();
+    const int prof = runtime_wait_profile_on();
+    const uint64_t wait_start = prof ? runtime_wait_clock() : 0ULL;
     uint32_t s = __atomic_fetch_add(&r->state, RW_WWAIT_ONE, __ATOMIC_SEQ_CST) + RW_WWAIT_ONE;
     int res = 0;
     for (;;) {
@@ -425,7 +427,7 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
         }
         s = __atomic_load_n(&r->state, __ATOMIC_SEQ_CST);
     }
-    runtime_wait_note(1, runtime_wait_clock() - wait_start);
+    if (prof) runtime_wait_note(1, runtime_wait_clock() - wait_start);
     if (!res && rw_stats_verbose()) __atomic_fetch_add(&writes, 1, __ATOMIC_RELAXED);
     return error(res);
 }

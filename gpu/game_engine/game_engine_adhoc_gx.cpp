@@ -967,7 +967,9 @@ extern "C" {
 // [1] 0x0ec4ec0 (474 B) — ScenePass_Execute (100% of AdhocDraw `Pass2293060`)
 // ============================================================================
 void PS4_SYSV_ABI GameEngine_ScenePass_Execute(u8* self, void** pp_ctx, std::uint32_t arg2) noexcept {
-    g_cmd294_seed.fetch_add(1u, std::memory_order_relaxed);
+    if (Cmd294XRayEnabled()) {
+        g_cmd294_seed.fetch_add(1u, std::memory_order_relaxed);
+    }
     ScenePassParams params{};
     params.field00 = *reinterpret_cast<void**>(self + 0x38);
     params.field08 = *reinterpret_cast<void**>(self + 0x48);

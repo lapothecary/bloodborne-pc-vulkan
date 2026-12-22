@@ -385,6 +385,19 @@ bool RunEmissionWindowCall(GxRecordFn game, void* record_ptr, void* item_ptr,
     return true;
 }
 
+template <std::uint64_t Vma, typename Fn>
+[[gnu::always_inline]] inline Fn CachedOrigTrampoline() noexcept {
+    static std::atomic<void*> cached{nullptr};
+    void* fn = cached.load(std::memory_order_acquire);
+    if (!fn) [[unlikely]] {
+        fn = GetOriginalTrampolineByVma(Vma);
+        if (fn) {
+            cached.store(fn, std::memory_order_release);
+        }
+    }
+    return reinterpret_cast<Fn>(fn);
+}
+
 } // namespace
 
 // ============================================================================
@@ -392,7 +405,7 @@ bool RunEmissionWindowCall(GxRecordFn game, void* record_ptr, void* item_ptr,
 // ============================================================================
 void PS4_SYSV_ABI GameEngine_GxBlink_Update(void* blink_ptr, float step) noexcept {
     using BlinkFn = void(PS4_SYSV_ABI*)(void*, float);
-    auto orig = reinterpret_cast<BlinkFn>(GetOriginalTrampolineByVma(kVmaGxBlinkUpdate));
+    auto orig = CachedOrigTrampoline<kVmaGxBlinkUpdate, BlinkFn>();
     if (!orig) {
         return;
     }
@@ -424,7 +437,7 @@ void PS4_SYSV_ABI GameEngine_GxBlink_Update(void* blink_ptr, float step) noexcep
 void PS4_SYSV_ABI GameEngine_Ragdoll_Drive(void* self_ptr) noexcept {
     using DriveFn = void(PS4_SYSV_ABI*)(void*);
     if (!self_ptr || !RagdollStepEnabled()) {
-        if (auto orig = reinterpret_cast<DriveFn>(GetOriginalTrampolineByVma(kVmaRagdollDrive))) {
+        if (auto orig = CachedOrigTrampoline<kVmaRagdollDrive, DriveFn>()) {
             orig(self_ptr);
         }
         return;
@@ -471,7 +484,7 @@ void PS4_SYSV_ABI GameEngine_Ragdoll_Drive(void* self_ptr) noexcept {
 std::uint64_t PS4_SYSV_ABI GameEngine_ReplayManipulator_Update(void* self_ptr, void* chr,
                                                                float step) noexcept {
     using ReplayFn = u64(PS4_SYSV_ABI*)(void*, void*, float);
-    auto orig = reinterpret_cast<ReplayFn>(GetOriginalTrampolineByVma(kVmaReplayManipUpdate));
+    auto orig = CachedOrigTrampoline<kVmaReplayManipUpdate, ReplayFn>();
     if (!orig) {
         return 0u;
     }
@@ -509,7 +522,7 @@ std::uint64_t PS4_SYSV_ABI GameEngine_ReplayManipulator_Update(void* self_ptr, v
 // ============================================================================
 std::uint64_t PS4_SYSV_ABI GameEngine_ChrSync_Update(void* self_ptr, void* chr) noexcept {
     using SyncFn = u64(PS4_SYSV_ABI*)(void*, void*);
-    auto orig = reinterpret_cast<SyncFn>(GetOriginalTrampolineByVma(kVmaChrSyncUpdate));
+    auto orig = CachedOrigTrampoline<kVmaChrSyncUpdate, SyncFn>();
     if (!orig) {
         return 0u;
     }
@@ -531,7 +544,7 @@ void PS4_SYSV_ABI GameEngine_SfxWobbleA_Update(void* motion, void* node, const f
                                                void* local) noexcept {
     using MotionFn = void(PS4_SYSV_ABI*)(void*, void*, const float*, void*);
     if (!SfxHighFpsFixEnabled() || !IsSfxBetweenTicks30()) {
-        if (auto orig = reinterpret_cast<MotionFn>(GetOriginalTrampolineByVma(kVmaSfxWobbleA))) {
+        if (auto orig = CachedOrigTrampoline<kVmaSfxWobbleA, MotionFn>()) {
             orig(motion, node, step, local);
         }
         return;
@@ -543,7 +556,7 @@ void PS4_SYSV_ABI GameEngine_SfxWobbleB_Update(void* motion, void* node, const f
                                                void* local) noexcept {
     using MotionFn = void(PS4_SYSV_ABI*)(void*, void*, const float*, void*);
     if (!SfxHighFpsFixEnabled() || !IsSfxBetweenTicks30()) {
-        if (auto orig = reinterpret_cast<MotionFn>(GetOriginalTrampolineByVma(kVmaSfxWobbleB))) {
+        if (auto orig = CachedOrigTrampoline<kVmaSfxWobbleB, MotionFn>()) {
             orig(motion, node, step, local);
         }
         return;
@@ -554,7 +567,7 @@ void PS4_SYSV_ABI GameEngine_SfxWobbleB_Update(void* motion, void* node, const f
 void PS4_SYSV_ABI GameEngine_SfxWobbleFollow_Update(void* motion_ptr, void* node, const float* step,
                                                     void* local) noexcept {
     using MotionFn = void(PS4_SYSV_ABI*)(void*, void*, const float*, void*);
-    auto orig = reinterpret_cast<MotionFn>(GetOriginalTrampolineByVma(kVmaSfxWobbleFollow));
+    auto orig = CachedOrigTrampoline<kVmaSfxWobbleFollow, MotionFn>();
     if (!orig) {
         return;
     }
@@ -575,7 +588,7 @@ void PS4_SYSV_ABI GameEngine_SfxWobbleFollow_Update(void* motion_ptr, void* node
 void PS4_SYSV_ABI GameEngine_SfxLight_Update(void* module_ptr, void* params,
                                              void* context_ptr) noexcept {
     using LightFn = void(PS4_SYSV_ABI*)(void*, void*, void*);
-    auto orig = reinterpret_cast<LightFn>(GetOriginalTrampolineByVma(kVmaSfxLightUpdate));
+    auto orig = CachedOrigTrampoline<kVmaSfxLightUpdate, LightFn>();
     if (!orig) {
         return;
     }
@@ -611,7 +624,7 @@ void PS4_SYSV_ABI GameEngine_SfxLight_Update(void* module_ptr, void* params,
 
 void PS4_SYSV_ABI GameEngine_SfxWindReceivers_Update(void* system_ptr, float step) noexcept {
     using WindFn = void(PS4_SYSV_ABI*)(void*, float);
-    auto orig = reinterpret_cast<WindFn>(GetOriginalTrampolineByVma(kVmaSfxWindReceivers));
+    auto orig = CachedOrigTrampoline<kVmaSfxWindReceivers, WindFn>();
     if (!orig) {
         return;
     }
@@ -628,7 +641,7 @@ void PS4_SYSV_ABI GameEngine_SfxWindReceivers_Update(void* system_ptr, float ste
 }
 
 void PS4_SYSV_ABI GameEngine_SfxGxRecord_Update(void* record_ptr, void* item_ptr) noexcept {
-    auto orig = reinterpret_cast<GxRecordFn>(GetOriginalTrampolineByVma(kVmaSfxGxRecordUpdate));
+    auto orig = CachedOrigTrampoline<kVmaSfxGxRecordUpdate, GxRecordFn>();
     if (!orig) {
         return;
     }
@@ -681,7 +694,7 @@ void PS4_SYSV_ABI GameEngine_SfxGxRecord_Update(void* record_ptr, void* item_ptr
 void* PS4_SYSV_ABI GameEngine_FastMemcpy(void* dst, const void* src, std::size_t n) noexcept {
     if (!FastMemcpyEnabled()) {
         using MemcpyFn = void*(PS4_SYSV_ABI*)(void*, const void*, std::size_t);
-        if (auto orig = reinterpret_cast<MemcpyFn>(GetOriginalTrampolineByVma(kVmaGuestMemcpy))) {
+        if (auto orig = CachedOrigTrampoline<kVmaGuestMemcpy, MemcpyFn>()) {
             return orig(dst, src, n);
         }
     }
@@ -705,7 +718,7 @@ void* PS4_SYSV_ABI GameEngine_FastMemcpy(void* dst, const void* src, std::size_t
 // ============================================================================
 std::uint64_t PS4_SYSV_ABI GameEngine_Menu_StillFading(void* functor_ptr) noexcept {
     using StillFadingFn = u64(PS4_SYSV_ABI*)(void*);
-    auto orig = reinterpret_cast<StillFadingFn>(GetOriginalTrampolineByVma(kVmaMenuStillFading));
+    auto orig = CachedOrigTrampoline<kVmaMenuStillFading, StillFadingFn>();
     if (!SnappyMenuCloseEnabled() || !functor_ptr) {
         return orig ? orig(functor_ptr) : 0u;
     }
