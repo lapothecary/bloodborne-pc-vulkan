@@ -123,6 +123,8 @@ private:
     u32 allocated_h = 0u;
     u32 allocated_mips = 0u;
     int last_logged_algo = -1;
+    u32 last_logged_w = 0u;
+    u32 last_logged_h = 0u;
 
     NativeAoSceneParams scene_params{};
 };

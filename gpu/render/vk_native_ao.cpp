@@ -367,6 +367,8 @@ void NativeAo::ReleaseDisabledTargets() {
     allocated_mips = 0u;
     scene_params.valid = false;
     last_logged_algo = -1;
+    last_logged_w = 0u;
+    last_logged_h = 0u;
 }
 
 bool NativeAo::CaptureSceneParams(const u8* ssbo1_ptr, u32 ssbo1_size_bytes,
@@ -451,10 +453,25 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
 
     dst_mip = std::min(dst_mip, dst_img.info.resources.levels - 1u);
     dst_layer = std::min(dst_layer, dst_img.info.resources.layers - 1u);
-    const u32 full_w = std::max(1u, dst_img.info.size.width >> dst_mip);
-    const u32 full_h = std::max(1u, dst_img.info.size.height >> dst_mip);
-    if (full_w < 32u || full_h < 32u) {
+    const u32 native_w = std::max(1u, dst_img.info.size.width >> dst_mip);
+    const u32 native_h = std::max(1u, dst_img.info.size.height >> dst_mip);
+    if (native_w < 32u || native_h < 32u) {
         return false;
+    }
+
+    const bool depth_is_proxy =
+        runtime.scene_targets && runtime.scene_targets->OwnsView(depth_img.image_uid, depth_view);
+    bool dst_is_proxy = false;
+    u32 full_w = native_w;
+    u32 full_h = native_h;
+    if (depth_is_proxy && runtime.scene_targets->Reduced() &&
+        runtime.scene_targets->Eligible(dst_img) && dst_layer == 0u) {
+        const auto proxy_sz = runtime.scene_targets->ProxySize(dst_img, dst_mip);
+        if (proxy_sz.width >= 32u && proxy_sz.height >= 32u) {
+            dst_is_proxy = true;
+            full_w = proxy_sz.width;
+            full_h = proxy_sz.height;
+        }
     }
 
     float unproj_ab[4];
@@ -474,10 +491,6 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
     dst_view_info.format = vk::Format::eR8Unorm;
     dst_view_info.range = dst_range;
     dst_view_info.is_storage = true;
-    const vk::ImageView dst_view = *dst_img.FindView(dst_view_info).image_view;
-    if (!dst_view) {
-        return false;
-    }
 
     vk::ImageView nrm_view = bound_nrm_view;
     if (!nrm_view) {
@@ -498,8 +511,17 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
     // End any active graphics renderpass before compute transitions/dispatches.
     scheduler.EndRendering();
 
-    const bool depth_is_proxy =
-        runtime.scene_targets && runtime.scene_targets->OwnsView(depth_img.image_uid, depth_view);
+    vk::ImageView dst_view{};
+    if (dst_is_proxy) {
+        const auto dp = runtime.scene_targets->StorageWrite(dst_id, dst_view_info);
+        dst_view = dp.view;
+    } else {
+        dst_view = *dst_img.FindView(dst_view_info).image_view;
+    }
+    if (!dst_view) {
+        return false;
+    }
+
     const bool nrm_is_proxy =
         runtime.scene_targets && runtime.scene_targets->OwnsView(nrm_img->image_uid, nrm_view);
     const vk::ImageLayout depth_layout =
@@ -526,9 +548,11 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
                         vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead, nrm_range);
     }
-    runtime.Transit(&dst_img, vk::ImageLayout::eGeneral,
-                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
-                    dst_range);
+    if (!dst_is_proxy) {
+        runtime.Transit(&dst_img, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderWrite, dst_range);
+    }
     runtime.FlushBarriers();
 
     // -------------------------------------------------------------------------
@@ -572,9 +596,11 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
     main_pc.norm_row1[0] = scene_params.m1[0];
     main_pc.norm_row1[1] = scene_params.m1[1];
     main_pc.norm_row1[2] = scene_params.m1[2];
-    const float r_scale_full = scene_params.r_scale_half * 2.5f;
-    const float px_min = std::clamp(scene_params.r_min_half * 2.0f, 16.0f, 32.0f);
-    const float px_max = std::clamp(scene_params.r_max_half * 3.0f, 220.0f, 290.0f);
+    // Keep screen-UV AO radius identical across native (px_scale == 1.0) and DLSS/FSR proxy res.
+    const float px_scale = static_cast<float>(full_h) / static_cast<float>(native_h);
+    const float r_scale_full = scene_params.r_scale_half * 2.5f * px_scale;
+    const float px_min = std::clamp(scene_params.r_min_half * 2.0f, 16.0f, 32.0f) * px_scale;
+    const float px_max = std::clamp(scene_params.r_max_half * 3.0f, 220.0f, 290.0f) * px_scale;
     main_pc.norm_row1[3] = px_min;
     main_pc.norm_row2[0] = scene_params.m2[0];
     main_pc.norm_row2[1] = scene_params.m2[1];
@@ -811,12 +837,14 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
     scheduler.BumpPushConstantsEpoch();
     dst_img.gpu_write_tick = scheduler.CurrentTick();
 
-    if (last_logged_algo != int(algo)) {
+    if (last_logged_algo != int(algo) || last_logged_w != full_w || last_logged_h != full_h) {
         last_logged_algo = int(algo);
-        std::printf("[NativeAo] Active: %s (%ux%u, %u-mip R32F, nrm %ux%u fmt=%d, "
+        last_logged_w = full_w;
+        last_logged_h = full_h;
+        std::printf("[NativeAo] Active: %s (%ux%u%s, %u-mip R32F, nrm %ux%u fmt=%d, "
                     "ao_s=%.2f ao_b=%.2f r_half=(%.1f,%.1f,%.1f))\n",
-                    AlgoDisplayName(algo), full_w, full_h, allocated_mips,
-                    nrm_img->info.size.width, nrm_img->info.size.height,
+                    AlgoDisplayName(algo), full_w, full_h, dst_is_proxy ? " proxy" : "",
+                    allocated_mips, nrm_img->info.size.width, nrm_img->info.size.height,
                     int(nrm_img->info.pixel_format), scene_params.ao_scale, scene_params.ao_bias,
                     scene_params.r_scale_half, scene_params.r_min_half, scene_params.r_max_half);
     }
