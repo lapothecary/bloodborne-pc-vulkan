@@ -175,8 +175,16 @@ void main() {
         // DO NOT REMOVE: Reflect sky hemisphere on !is_front leaf undersides only.
         const vec3 cuv = cube_uv(is_front ? R : vec3(R.x, abs(R.y), R.z));
 #if ENV_ARRAY
-        const mediump vec3 env0 = (c_env0 != 0.0) ? textureLod(sampler2DArray(fs_img5, fs_samp0), cuv, mip_lod).rgb : vec3(0.0);
-        const mediump vec3 env1 = (c_env1 != 0.0) ? textureLod(sampler2DArray(fs_img6, fs_samp0), cuv, mip_lod).rgb : vec3(0.0);
+        mediump vec3 env0 = vec3(0.0);
+        if (c_env0 != 0.0) {
+            vec2 ht0 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img5, fs_samp0), 0).xy) * exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0))), vec2(1.0));
+            env0 = textureLod(sampler2DArray(fs_img5, fs_samp0), vec3(clamp(cuv.xy, ht0, vec2(1.0) - ht0), cuv.z), mip_lod).rgb;
+        }
+        mediump vec3 env1 = vec3(0.0);
+        if (c_env1 != 0.0) {
+            vec2 ht1 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img6, fs_samp0), 0).xy) * exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0))), vec2(1.0));
+            env1 = textureLod(sampler2DArray(fs_img6, fs_samp0), vec3(clamp(cuv.xy, ht1, vec2(1.0) - ht1), cuv.z), mip_lod).rgb;
+        }
 #else
         const mediump vec3 env0 = (c_env0 != 0.0) ? textureLod(sampler2D(fs_img5, fs_samp0), cuv.xy, mip_lod).rgb : vec3(0.0);
         const mediump vec3 env1 = (c_env1 != 0.0) ? textureLod(sampler2D(fs_img6, fs_samp0), cuv.xy, mip_lod).rgb : vec3(0.0);

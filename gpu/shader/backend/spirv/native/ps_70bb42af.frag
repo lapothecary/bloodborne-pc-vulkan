@@ -153,8 +153,16 @@ void main() {
     if (r_occ > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
         const mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);
         const vec3 cuv = cube_uv(R);
-        const mediump vec3 env0 = (c_env0 != 0.0) ? textureLod(sampler2DArray(fs_img7, fs_samp0), cuv, mip_lod).rgb : vec3(0.0);
-        const mediump vec3 env1 = (c_env1 != 0.0) ? textureLod(sampler2DArray(fs_img8, fs_samp0), cuv, mip_lod).rgb : vec3(0.0);
+        mediump vec3 env0 = vec3(0.0);
+        if (c_env0 != 0.0) {
+            vec2 ht0 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img7, fs_samp0), 0).xy) * exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0))), vec2(1.0));
+            env0 = textureLod(sampler2DArray(fs_img7, fs_samp0), vec3(clamp(cuv.xy, ht0, vec2(1.0) - ht0), cuv.z), mip_lod).rgb;
+        }
+        mediump vec3 env1 = vec3(0.0);
+        if (c_env1 != 0.0) {
+            vec2 ht1 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img8, fs_samp0), 0).xy) * exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0))), vec2(1.0));
+            env1 = textureLod(sampler2DArray(fs_img8, fs_samp0), vec3(clamp(cuv.xy, ht1, vec2(1.0) - ht1), cuv.z), mip_lod).rgb;
+        }
         env_col = fma(vec3(c_env0), env0, c_env1 * env1) * (r_occ * r_occ);
     }
     const mediump vec3 F0_base = (spec_tex.z == 0.0 && spec_tex.y == 0.0) ? vec3(spec_tex.x) : spec_tex;

@@ -165,8 +165,16 @@ void main() {
         if (horizon > 0.0 && (c_env0 != 0.0 || c_env1 != 0.0)) {
             mediump float mip_lod = min(6.0, 6.5 - gloss * 6.5);
             vec3 c_uv = cube_uv(vec3(R));
-            mediump vec3 env0 = (c_env0 != 0.0) ? textureLod(sampler2DArray(fs_img9, fs_samp4), c_uv, float(mip_lod)).rgb : vec3(0.0);
-            mediump vec3 env1 = (c_env1 != 0.0) ? textureLod(sampler2DArray(fs_img10, fs_samp4), c_uv, float(mip_lod)).rgb : vec3(0.0);
+            mediump vec3 env0 = vec3(0.0);
+            if (c_env0 != 0.0) {
+                vec2 ht0 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img9, fs_samp4), 0).xy) * exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0))), vec2(1.0));
+                env0 = textureLod(sampler2DArray(fs_img9, fs_samp4), vec3(clamp(c_uv.xy, ht0, vec2(1.0) - ht0), c_uv.z), float(mip_lod)).rgb;
+            }
+            mediump vec3 env1 = vec3(0.0);
+            if (c_env1 != 0.0) {
+                vec2 ht1 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img10, fs_samp4), 0).xy) * exp2(-ceil(clamp(float(mip_lod), 0.0, 10.0))), vec2(1.0));
+                env1 = textureLod(sampler2DArray(fs_img10, fs_samp4), vec3(clamp(c_uv.xy, ht1, vec2(1.0) - ht1), c_uv.z), float(mip_lod)).rgb;
+            }
             mediump vec3 env_blend = (horizon * horizon) * (env_weight * fma(vec3(c_env0), env0, c_env1 * env1));
             mediump float fres = clamp((1.0 + NdotV) * (1.0 + NdotV), 0.0, 1.0) * schlick5(1.0 - clamp(NdotV, 0.0, 1.0));
             mediump vec3 spec_fres = (fres - fres * spec) * (gloss * gloss) + spec;

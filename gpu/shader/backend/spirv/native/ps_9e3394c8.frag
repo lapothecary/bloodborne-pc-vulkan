@@ -133,8 +133,14 @@ void main() {
         float mip = min(6.0, 6.5 - gloss * 6.5);
         vec3 cube_tc = cubemap_coords(R);
         vec3 env_acc = vec3(0.0);
-        if (c_env0 != 0.0) env_acc += c_env0 * textureLod(sampler2DArray(fs_img3, fs_samp2), cube_tc, mip).rgb;
-        if (c_env1 != 0.0) env_acc += c_env1 * textureLod(sampler2DArray(fs_img4, fs_samp2), cube_tc, mip).rgb;
+        if (c_env0 != 0.0) {
+            vec2 ht0 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img3, fs_samp2), 0).xy) * exp2(-ceil(clamp(mip, 0.0, 10.0))), vec2(1.0));
+            env_acc += c_env0 * textureLod(sampler2DArray(fs_img3, fs_samp2), vec3(clamp(cube_tc.xy, ht0, vec2(1.0) - ht0), cube_tc.z), mip).rgb;
+        }
+        if (c_env1 != 0.0) {
+            vec2 ht1 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img4, fs_samp2), 0).xy) * exp2(-ceil(clamp(mip, 0.0, 10.0))), vec2(1.0));
+            env_acc += c_env1 * textureLod(sampler2DArray(fs_img4, fs_samp2), vec3(clamp(cube_tc.xy, ht1, vec2(1.0) - ht1), cube_tc.z), mip).rgb;
+        }
         env_col = env_acc * (horizon * horizon);
     }
 

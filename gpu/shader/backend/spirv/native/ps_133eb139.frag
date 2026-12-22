@@ -165,8 +165,14 @@ void main() {
     if (c_a != 0.0 || c_b != 0.0) {
         const mediump float ibl_lod = min(6.0, 5.5 - shin * 6.5);
         const vec3 cube_uv = cube_dir_to_2darray(R);
-        if (c_a != 0.0) ibl_blend += c_a * textureLod(sampler2DArray(fs_img5, fs_samp4), cube_uv, ibl_lod).xyz;
-        if (c_b != 0.0) ibl_blend += c_b * textureLod(sampler2DArray(fs_img6, fs_samp4), cube_uv, ibl_lod).xyz;
+        if (c_a != 0.0) {
+            vec2 ht0 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img5, fs_samp4), 0).xy) * exp2(-ceil(clamp(float(ibl_lod), 0.0, 10.0))), vec2(1.0));
+            ibl_blend += c_a * textureLod(sampler2DArray(fs_img5, fs_samp4), vec3(clamp(cube_uv.xy, ht0, vec2(1.0) - ht0), cube_uv.z), ibl_lod).xyz;
+        }
+        if (c_b != 0.0) {
+            vec2 ht1 = 0.5 / max(vec2(textureSize(sampler2DArray(fs_img6, fs_samp4), 0).xy) * exp2(-ceil(clamp(float(ibl_lod), 0.0, 10.0))), vec2(1.0));
+            ibl_blend += c_b * textureLod(sampler2DArray(fs_img6, fs_samp4), vec3(clamp(cube_uv.xy, ht1, vec2(1.0) - ht1), cube_uv.z), ibl_lod).xyz;
+        }
     }
 
     const float p_exp = exp2(13.0 * float(shin));

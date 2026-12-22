@@ -370,6 +370,20 @@ bool IsOpt89VsmCubeSeamFixShaderHash(u64 pgm_hash) noexcept {
     case 0x0000000040727870ULL: // PointLightShadowed4 (GCN CubeCoords)
     case 0x0000000052738b8aULL: // Envmap cubemap (native)
     case 0x00000000ca7226ecULL: // Envmap cubemap (native)
+    case 0x000000000f54e5f9ULL: // Envmap cubemap G-Buffer foliage alpha (native)
+    case 0x00000000133eb139ULL: // Envmap cubemap 5-MRT decal (native)
+    case 0x000000002140da2bULL: // Envmap cubemap G-Buffer 6-MRT (native)
+    case 0x000000002390c887ULL: // Envmap cubemap G-Buffer 7-MRT (native)
+    case 0x0000000050287a64ULL: // Envmap cubemap G-Buffer foliage (native)
+    case 0x0000000070bb42afULL: // Envmap cubemap G-Buffer character/foliage (native)
+    case 0x000000008a6c7657ULL: // Envmap cubemap forward PBR CSM (native)
+    case 0x00000000998b035eULL: // Envmap cubemap G-Buffer alpha (native)
+    case 0x000000009e3394c8ULL: // Envmap cubemap G-Buffer foliage (native)
+    case 0x00000000a89e01e9ULL: // Envmap cubemap G-Buffer 6-MRT (native)
+    case 0x00000000bd1d09f0ULL: // Envmap cubemap mist (native)
+    case 0x00000000c31bd920ULL: // Envmap cubemap forward LM IBL CSM (native)
+    case 0x00000000e21e283aULL: // Envmap cubemap G-Buffer 6-MRT (native)
+    case 0x00000000e54449c7ULL: // Envmap cubemap G-Buffer 6-MRT (native)
         return true;
     default:
         return false;
