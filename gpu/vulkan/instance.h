@@ -435,6 +435,8 @@ public:
     [[nodiscard]] u64 GetDeviceMemoryUsage() const;
     /// The driver's current budget of those heaps (other processes' use taken out).
     [[nodiscard]] u64 GetDeviceMemoryBudgetNow() const;
+    /// Returns both {usage, budget} in a single getMemoryProperties2 kernel ioctl.
+    [[nodiscard]] std::pair<u64, u64> GetDeviceMemoryUsageAndBudget() const;
     /// What the port plans to use at most (taken at startup).
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
         return total_memory_budget;

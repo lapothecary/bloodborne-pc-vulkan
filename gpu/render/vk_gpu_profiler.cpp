@@ -163,7 +163,8 @@ void GpuProfiler::OnFrame() {
             const char* e = std::getenv("BB_GPU_PROFILE");
             return e && e[0] != '\0' && e[0] != '0';
         }();
-        const bool trigger_file = (f & 31) == 0 && ::access("/tmp/bb_gpu_profile_trigger", F_OK) == 0;
+        const bool trigger_file =
+            auto_profile_env && (f & 31) == 0 && ::access("/tmp/bb_gpu_profile_trigger", F_OK) == 0;
         const bool auto_scene =
             auto_profile_env && ((scene_frames == 120 && !captured_scene) ||
                                  (scene_frames >= 120 && (scene_frames % 1200) == 120));
@@ -257,16 +258,18 @@ bool GpuProfiler::TryCollectHudSlice(u32 s) {
             BbStats::hw_gpu_gap_ns.fetch_add(static_cast<u64>(gap_ns), std::memory_order_relaxed);
             BbStats::hw_gpu_inter_gap_ns.fetch_add(static_cast<u64>(inter_gap_ns),
                                                    std::memory_order_relaxed);
-            for (u32 c = 0; c < BbStats::GpuCat_Count; ++c) {
-                if (cat_ns[c] > 0.0) {
-                    BbStats::hw_gpu_cat_ns[c].fetch_add(static_cast<u64>(cat_ns[c]),
-                                                        std::memory_order_relaxed);
-                }
-            }
-            for (u32 sc = 0; sc < BbStats::GpuSub_Count; ++sc) {
-                if (subcat_ns[sc] > 0.0) {
-                    BbStats::hw_gpu_subcat_ns[sc].fetch_add(static_cast<u64>(subcat_ns[sc]),
+            if (count > 2 || BbStats::HudTelemetryActive()) {
+                for (u32 c = 0; c < BbStats::GpuCat_Count; ++c) {
+                    if (cat_ns[c] > 0.0) {
+                        BbStats::hw_gpu_cat_ns[c].fetch_add(static_cast<u64>(cat_ns[c]),
                                                             std::memory_order_relaxed);
+                    }
+                }
+                for (u32 sc = 0; sc < BbStats::GpuSub_Count; ++sc) {
+                    if (subcat_ns[sc] > 0.0) {
+                        BbStats::hw_gpu_subcat_ns[sc].fetch_add(static_cast<u64>(subcat_ns[sc]),
+                                                                std::memory_order_relaxed);
+                    }
                 }
             }
             BbStats::hw_gpu_frames.fetch_add(1, std::memory_order_relaxed);
@@ -313,7 +316,7 @@ void GpuProfiler::HudSetNextPassCat(const Scheduler* sched, u8 subcat) {
 
 void GpuProfiler::HudOnBeginRendering(const Scheduler* sched) {
     auto* self = stored_ptr;
-    if (!self || !self->hud_enabled || !self->Records(sched)) {
+    if (!self || !self->hud_enabled || !BbStats::HudTelemetryActive() || !self->Records(sched)) {
         return;
     }
     if (!self->hud_subm_open || self->hud_slice_blocked) {
@@ -336,7 +339,7 @@ void GpuProfiler::HudOnBeginRendering(const Scheduler* sched) {
 
 void GpuProfiler::HudOnSubPassChange(const Scheduler* sched, u8 subcat) {
     auto* self = stored_ptr;
-    if (!self || !self->hud_enabled || !self->Records(sched)) {
+    if (!self || !self->hud_enabled || !BbStats::HudTelemetryActive() || !self->Records(sched)) {
         return;
     }
     self->hud_cur_cat = subcat;
@@ -360,7 +363,7 @@ void GpuProfiler::HudOnSubPassChange(const Scheduler* sched, u8 subcat) {
 
 void GpuProfiler::HudMarkPass(const Scheduler* sched, u8 subcat) {
     auto* self = stored_ptr;
-    if (!self || !self->hud_enabled || !self->Records(sched)) {
+    if (!self || !self->hud_enabled || !BbStats::HudTelemetryActive() || !self->Records(sched)) {
         return;
     }
     self->hud_cur_cat = subcat;

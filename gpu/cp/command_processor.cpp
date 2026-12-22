@@ -1229,11 +1229,16 @@ void CommandProcessor::StallWatch(std::stop_token stop) {
     u64 last_submitted = ~0ull, last_decoded = ~0ull;
     auto submitted_at = Clock::now(), decoded_at = Clock::now();
     bool reported = false;
+    u32 topo_tick = 0;
     while (!stop.stop_requested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        if (!BbStats::boot_bake_active.load(std::memory_order_acquire)) {
+        // Scan thread topology frequently during the first 10 s of startup, then once every 10 s
+        // so we avoid 120+/s /proc/self/task or Win32 thread-enum syscalls during steady gameplay.
+        if (!BbStats::boot_bake_active.load(std::memory_order_acquire) &&
+            (topo_tick < 20u || (topo_tick % 20u) == 0u)) {
             BbThreads::ApplyProcessThreadTopology();
         }
+        ++topo_tick;
         u64 submitted, decoded, pending;
         {
             std::scoped_lock lock{submit_mutex};
@@ -1471,7 +1476,9 @@ void CommandProcessor::Run(std::stop_token stop) {
                 const WaitHint hint = work->wait_hint;
                 if (!other_queue_ready() && hint.kind != WaitKind::None) {
                     if (!hint.IsReady()) {
-                        const auto wait_begin = std::chrono::steady_clock::now();
+                        const bool tel = BbStats::HudTelemetryActive();
+                        const auto wait_begin = tel ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
                         u32 pause_batch = 8u;
                         for (u32 burst = 0; burst < 256u; ++burst) {
                             for (u32 i = 0; i < pause_batch; ++i) {
@@ -1486,26 +1493,32 @@ void CommandProcessor::Run(std::stop_token stop) {
                                 pause_batch <<= 1u;
                             }
                         }
-                        const auto waited_ns = u64(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - wait_begin)
-                                .count());
-                        BbStats::gpu_idle_ns.fetch_add(waited_ns, std::memory_order_relaxed);
+                        if (tel) {
+                            const auto waited_ns = u64(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - wait_begin)
+                                    .count());
+                            BbStats::gpu_idle_ns.fetch_add(waited_ns, std::memory_order_relaxed);
+                        }
                     }
                     wait_round_queues = 0;
                     continue;
                 }
                 if (++wait_round_queues >= mapped) {
                     wait_round_queues = 0;
-                    const auto wait_begin = std::chrono::steady_clock::now();
+                    const bool tel = BbStats::HudTelemetryActive();
+                    const auto wait_begin = tel ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
                     for (u32 i = 0; i < 32u; ++i) {
                         _mm_pause();
                     }
-                    const auto waited_ns = u64(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - wait_begin)
-                            .count());
-                    BbStats::gpu_idle_ns.fetch_add(waited_ns, std::memory_order_relaxed);
+                    if (tel) {
+                        const auto waited_ns = u64(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - wait_begin)
+                                .count());
+                        BbStats::gpu_idle_ns.fetch_add(waited_ns, std::memory_order_relaxed);
+                    }
                 } else {
                     _mm_pause(); // the other queues' turn
                 }

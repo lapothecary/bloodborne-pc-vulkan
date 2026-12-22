@@ -7057,8 +7057,10 @@ u64 Rasterizer::Flush() {
         direct_buffers.ProcessEvents(memory);
     }
     PublishSignals(); // the recording thread's (it is idle here, or this is it)
-    last_flush_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                        std::memory_order_relaxed);
+    if (HonestLabels()) [[unlikely]] {
+        last_flush_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                            std::memory_order_relaxed);
+    }
     const u64 current_tick = scheduler.CurrentTick();
     SubmitInfo info{};
     scheduler.Flush(info);
@@ -7161,7 +7163,14 @@ void Rasterizer::OnSubmit() {
     }
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
-    runtime.TickFrame();
+    {
+        static u32 last_staging_tick_frame = ~0u;
+        const u32 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        if (cur_frame != last_staging_tick_frame) {
+            last_staging_tick_frame = cur_frame;
+            runtime.TickFrame();
+        }
+    }
     if (const u64 first_draw_ns = g_frame_first_draw_ns.exchange(0, std::memory_order_relaxed);
         first_draw_ns != 0) {
         const u64 now = SteadyNowNs();

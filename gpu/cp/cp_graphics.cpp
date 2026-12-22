@@ -2214,8 +2214,12 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         return true;
     }
     if (!retry) {
-        work.wait_start = std::chrono::steady_clock::now();
-        work.wait_met_at_once = wait.Test(regs.reg_array.data());
+        if (stats) [[unlikely]] {
+            work.wait_start = std::chrono::steady_clock::now();
+            work.wait_met_at_once = wait.Test(regs.reg_array.data());
+        } else {
+            work.wait_met_at_once = false;
+        }
     }
     {
         BbSections::PauseADecodeScope pause_decode;

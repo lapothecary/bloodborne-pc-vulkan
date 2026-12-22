@@ -357,15 +357,13 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
                 }
             }
         }
-        if (total_slots != 0) {
-            BbStats::desc_push_total.store(
-                BbStats::desc_push_total.load(std::memory_order_relaxed) + total_slots,
-                std::memory_order_relaxed);
+        if (BbStats::HudTelemetryActive() && total_slots != 0) [[unlikely]] {
+            BbStats::desc_push_total.fetch_add(total_slots, std::memory_order_relaxed);
         }
         if (all_trackable && all_matched) {
-            BbStats::desc_push_saved.store(
-                BbStats::desc_push_saved.load(std::memory_order_relaxed) + total_slots,
-                std::memory_order_relaxed);
+            if (BbStats::HudTelemetryActive() && total_slots != 0) [[unlikely]] {
+                BbStats::desc_push_saved.fetch_add(total_slots, std::memory_order_relaxed);
+            }
             if (need_push_constants) {
                 scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
                     cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
@@ -610,15 +608,13 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
                     }
                 }
             }
-            if (total_slots != 0) {
-                BbStats::desc_push_total.store(
-                    BbStats::desc_push_total.load(std::memory_order_relaxed) + total_slots,
-                    std::memory_order_relaxed);
-            }
-            if (saved_slots != 0) {
-                BbStats::desc_push_saved.store(
-                    BbStats::desc_push_saved.load(std::memory_order_relaxed) + saved_slots,
-                    std::memory_order_relaxed);
+            if (BbStats::HudTelemetryActive()) [[unlikely]] {
+                if (total_slots != 0) {
+                    BbStats::desc_push_total.fetch_add(total_slots, std::memory_order_relaxed);
+                }
+                if (saved_slots != 0) {
+                    BbStats::desc_push_saved.fetch_add(saved_slots, std::memory_order_relaxed);
+                }
             }
             if (write_cnt == 0) {
                 if (need_push_constants) {
@@ -665,14 +661,12 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
         // avoids redundant vkAllocateDescriptorSets + vkUpdateDescriptorSets on repeated binds.
         bool cache_hit = false;
         const auto desc_set = desc_heap.CommitOrCached(desc_layout, set_writes, &cache_hit);
-        if (cache_hit) {
-            BbStats::desc_push_saved.store(
-                BbStats::desc_push_saved.load(std::memory_order_relaxed) + set_writes.size(),
-                std::memory_order_relaxed);
+        if (BbStats::HudTelemetryActive()) [[unlikely]] {
+            if (cache_hit) {
+                BbStats::desc_push_saved.fetch_add(set_writes.size(), std::memory_order_relaxed);
+            }
+            BbStats::desc_push_total.fetch_add(set_writes.size(), std::memory_order_relaxed);
         }
-        BbStats::desc_push_total.store(
-            BbStats::desc_push_total.load(std::memory_order_relaxed) + set_writes.size(),
-            std::memory_order_relaxed);
         if (fast_bind) {
             scheduler.Record([bind_point, layout, stage_flags, push_data,
                               desc_set](vk::CommandBuffer cmdbuf) {

@@ -192,24 +192,27 @@ void StagingBufferPool::TrimIdle(MemoryType type) {
         const char* env = std::getenv("BB_STAGING_KEEP_VRAM_MB");
         return (env ? std::strtoull(env, nullptr, 10) : 64ull) * MiB / SegmentSize;
     }();
-    static const bool nv_allow_gameplay_trim = [] {
+    static const bool allow_gameplay_trim = [] {
         const char* env = std::getenv("BB_STAGING_TRIM_NV");
         return env && env[0] == '1';
     }();
     const bool is_nvidia = instance.GetVendorID() == 0x10deu;
+    const bool is_integrated = instance.IsIntegrated();
+    const bool keep_warm_gameplay = !is_integrated && !allow_gameplay_trim;
     const bool loading_burst = BbFastLoad::IsLoadingBurstActive();
     Segments& list = segments[u32(type)];
     const u64 keep = type == MemoryType::HostUncached
                          ? keep_segments
                          : (type == MemoryType::DeviceLocal ? keep_vram_segments : 0);
-    // On NVIDIA (Windows WDDM & Linux), vkFreeMemory on dedicated 16 MiB host-visible staging
-    // slabs causes a synchronous 20-30 ms driver page-table teardown hitch on the render thread.
-    // Keep HostUncached slabs warm during active gameplay unless over the 768 MiB safety ceiling
-    // or inside a loading burst, and free at most one idle slab per frame on all vendors.
-    constexpr u64 NvHostMaxSegments = (768 * MiB) / SegmentSize; // 48 x 16 MiB = 768 MiB
+    // On desktop GPUs (especially Windows WDDM across NVIDIA, AMD, and Intel), vkFreeMemory on
+    // dedicated 16 MiB HostUncached staging slabs causes synchronous 20-30 ms driver page-table
+    // teardown hitches on the render thread. Keep HostUncached slabs warm during active gameplay
+    // up to a safe ceiling (768 MiB NV / 512 MiB AMD+Intel), trimming during loading bursts or
+    // when above the ceiling (and free at most one idle slab per frame).
+    const u64 host_max_segments = (is_nvidia ? (768 * MiB) : (512 * MiB)) / SegmentSize;
     const bool can_trim_segments =
-        !is_nvidia || nv_allow_gameplay_trim || type != MemoryType::HostUncached || loading_burst ||
-        list.list.size() > NvHostMaxSegments;
+        !keep_warm_gameplay || type != MemoryType::HostUncached || loading_burst ||
+        list.list.size() > host_max_segments;
     if (can_trim_segments) {
         for (size_t i = list.list.size(); i-- > 0 && list.list.size() > keep;) {
             if (i == list.current || !idle(list.list[i].last_frame, list.list[i].last_tick)) {
@@ -224,14 +227,14 @@ void StagingBufferPool::TrimIdle(MemoryType type) {
     }
     auto& whole_list = wholes[u32(type)];
     u64 whole_bytes = 0;
-    if (is_nvidia && !nv_allow_gameplay_trim && !loading_burst) {
+    if (keep_warm_gameplay && !loading_burst) {
         for (const Whole& w : whole_list) {
             whole_bytes += w.buffer->SizeBytes();
         }
     }
-    constexpr u64 NvWholeMaxBytes = 512 * MiB;
+    const u64 whole_max_bytes = is_nvidia ? (512 * MiB) : (256 * MiB);
     const bool can_trim_wholes =
-        !is_nvidia || nv_allow_gameplay_trim || loading_burst || whole_bytes > NvWholeMaxBytes;
+        !keep_warm_gameplay || loading_burst || whole_bytes > whole_max_bytes;
     if (can_trim_wholes) {
         for (size_t i = whole_list.size(); i-- > 0;) {
             if (!whole_list[i].held && idle(whole_list[i].last_frame, whole_list[i].last_tick)) {

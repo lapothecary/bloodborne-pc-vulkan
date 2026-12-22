@@ -202,41 +202,57 @@ void TextureCache::RunGarbageCollector() {
 }
 
 void TextureCache::GarbageCollectImages() {
+    const auto now_tp = std::chrono::steady_clock::now();
+    const u64 now_ms = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now_tp.time_since_epoch()).count());
+    const u64 second = now_ms / 1000ull;
+
+    // Throttle kernel VRAM budget queries (getMemoryProperties2) to once per 250 ms or every
+    // >= 16 MiB of new image uploads instead of 350-1,600 WDDM/DRM ioctls per second.
+    static const u64 forced_budget = EnvU64("BB_GC_BUDGET_MB", 0) << 20;
     if (instance.CanReportMemoryUsage()) {
-        total_used_memory = instance.GetDeviceMemoryUsage();
-        // Integrated GPUs (Steam Deck): the usage covers system memory heaps holding much more
-        // than images, over the startup budget: the marks follow the driver's current budget.
-        // BB_GC_BUDGET_MB=N: so on any GPU with a fixed budget (tests).
-        static const u64 forced_budget = EnvU64("BB_GC_BUDGET_MB", 0) << 20;
-        if (instance.IsIntegrated() || forced_budget) {
-            const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
-            if (budget != 0) {
-                if (instance.IsLowVramDevice() && !forced_budget) {
-                    ComputeLowVramMarks(budget, trigger_gc_memory, pressure_gc_memory,
-                                        critical_gc_memory);
-                } else {
-                    trigger_gc_memory = budget / 10 * 7;
-                    pressure_gc_memory = budget / 100 * 85;
-                    critical_gc_memory = budget / 100 * 95;
+        const u64 cur_uploads = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
+        const bool due_poll = (last_vram_poll_ms == 0) ||
+                              (now_ms >= last_vram_poll_ms + 250ull) ||
+                              (cur_uploads >= last_vram_poll_upload_bytes + (16ull << 20));
+        if (due_poll) {
+            last_vram_poll_ms = now_ms;
+            last_vram_poll_upload_bytes = cur_uploads;
+            const auto [usage, budget_now] = instance.GetDeviceMemoryUsageAndBudget();
+            total_used_memory = usage;
+            cached_vram_budget = budget_now;
+            if (instance.IsIntegrated() || forced_budget) {
+                const u64 budget = forced_budget ? forced_budget : budget_now;
+                if (budget != 0) {
+                    if (instance.IsLowVramDevice() && !forced_budget) {
+                        ComputeLowVramMarks(budget, trigger_gc_memory, pressure_gc_memory,
+                                            critical_gc_memory);
+                    } else {
+                        trigger_gc_memory = budget / 10 * 7;
+                        pressure_gc_memory = budget / 100 * 85;
+                        critical_gc_memory = budget / 100 * 95;
+                    }
                 }
             }
+            BbStats::gc_used_bytes.store(total_used_memory, std::memory_order_relaxed);
+            BbStats::gc_trigger_bytes.store(trigger_gc_memory, std::memory_order_relaxed);
+            BbStats::gc_critical_bytes.store(critical_gc_memory, std::memory_order_relaxed);
         }
+    } else {
+        BbStats::gc_used_bytes.store(total_used_memory, std::memory_order_relaxed);
+        BbStats::gc_trigger_bytes.store(trigger_gc_memory, std::memory_order_relaxed);
+        BbStats::gc_critical_bytes.store(critical_gc_memory, std::memory_order_relaxed);
     }
-    BbStats::gc_used_bytes.store(total_used_memory, std::memory_order_relaxed);
-    BbStats::gc_trigger_bytes.store(trigger_gc_memory, std::memory_order_relaxed);
-    BbStats::gc_critical_bytes.store(critical_gc_memory, std::memory_order_relaxed);
 
     // Ages in seconds: gc_tick (a guest submission each, hundreds a second) at each of the last
     // 64 seconds. Once a second: near the driver's budget the collector evicts by submissions.
-    const u64 second = SteadySeconds();
     bool new_second = false;
     if (second != gc_second) {
         gc_second = second;
         new_second = true;
         if (instance.CanReportMemoryUsage() && !instance.IsIntegrated()) {
-            const u64 budget = instance.GetDeviceMemoryBudgetNow();
-            static const u64 forced_budget_chk = EnvU64("BB_GC_BUDGET_MB", 0) << 20;
-            if (instance.IsLowVramDevice() && !forced_budget_chk && budget != 0) {
+            const u64 budget = cached_vram_budget;
+            if (instance.IsLowVramDevice() && !forced_budget && budget != 0) {
                 const u64 eff_budget = std::min(budget, instance.GetPhysicalVramBytes());
                 ComputeLowVramMarks(eff_budget, trigger_gc_memory, pressure_gc_memory,
                                     critical_gc_memory);
@@ -417,6 +433,9 @@ void TextureCache::GarbageCollectImages() {
 }
 
 void TextureCache::GarbageCollectSamplers() {
+    if (gc_tick == 0 || sampler_count.load(std::memory_order_relaxed) < trigger_gc_samplers) {
+        return;
+    }
     std::vector<Sampler> retired;
     {
         std::scoped_lock lock{samplers_mutex};
@@ -444,6 +463,7 @@ void TextureCache::GarbageCollectSamplers() {
                 sampler_lru.Free(it->second.lru_id);
                 retired.push_back(std::move(it.value()));
                 samplers.erase(it);
+                sampler_count.store(static_cast<u32>(samplers.size()), std::memory_order_relaxed);
                 sampler_evict_gen.fetch_add(1, std::memory_order_release);
                 return false;
             };

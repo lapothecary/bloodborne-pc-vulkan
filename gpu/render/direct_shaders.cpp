@@ -12,8 +12,11 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "bbport_system_info.h"
+#include "bbport_toggles.h"
 #include "gcn/regs_shader.h"
 
 extern "C" {
@@ -77,12 +80,12 @@ std::mutex g_writer_mutex;
 std::atomic<u64> g_stamp_counter{1};
 std::atomic<u32> g_max_ucode_span{0x4000u};
 
-// Telemetry counters.
-std::atomic<u64> g_registered_binaries{0};
+// Telemetry counters (separated from read-mostly g_invalidation_epoch to avoid false sharing).
+alignas(64) std::atomic<u64> g_registered_binaries{0};
 std::atomic<u64> g_manifest_binaries_bound{0};
-std::atomic<u64> g_stage_a_direct_hits{0};
-std::atomic<u64> g_worker_direct_hits{0};
-std::atomic<u64> g_invalidation_epoch{1};
+alignas(64) std::atomic<u64> g_stage_a_direct_hits{0};
+alignas(64) std::atomic<u64> g_worker_direct_hits{0};
+alignas(64) std::atomic<u64> g_invalidation_epoch{1};
 
 [[nodiscard]] constexpr u64 MixHash64(u64 x) noexcept {
     x ^= x >> 30;
@@ -238,6 +241,17 @@ void InitializeManifestLibrary() noexcept {
         u32 raw_ok = 0;
         std::error_code ec;
         const bool have_root = !g_shaders_root.empty();
+        // Scan each unique bundle's spv/ and raw/ directory once instead of issuing ~1,504
+        // individual std::filesystem::exists() NTFS/Defender syscalls at boot.
+        std::unordered_map<std::string, std::unordered_set<std::string>> bundle_spv_files;
+        std::unordered_map<std::string, std::unordered_set<std::string>> bundle_raw_files;
+        auto scan_dir = [&](const std::filesystem::path& dir,
+                            std::unordered_set<std::string>& out_set) {
+            std::error_code dec;
+            for (const auto& entry : std::filesystem::directory_iterator(dir, dec)) {
+                out_set.insert(entry.path().filename().string());
+            }
+        };
 
         for (u32 i = 0; i < count; ++i) {
             const GXShaderManifestEntry* e = GXShaderLibrary_GetEntryByIndex(i);
@@ -250,13 +264,19 @@ void InitializeManifestLibrary() noexcept {
                 InsertManifestKey(lo, static_cast<u16>(i));
             }
             if (have_root && e->bundle && e->safe_name) {
-                const auto bundle_dir = g_shaders_root / e->bundle;
-                const auto spv_path = bundle_dir / "spv" / (std::string(e->safe_name) + ".spv");
-                const auto raw_path = bundle_dir / "raw" / e->safe_name;
-                if (std::filesystem::exists(spv_path, ec)) {
+                const std::string bkey(e->bundle);
+                auto [sit, sinserted] = bundle_spv_files.try_emplace(bkey);
+                if (sinserted) {
+                    scan_dir(g_shaders_root / bkey / "spv", sit->second);
+                }
+                auto [rit, rinserted] = bundle_raw_files.try_emplace(bkey);
+                if (rinserted) {
+                    scan_dir(g_shaders_root / bkey / "raw", rit->second);
+                }
+                if (sit->second.contains(std::string(e->safe_name) + ".spv")) {
                     ++spv_ok;
                 }
-                if (std::filesystem::exists(raw_path, ec)) {
+                if (rit->second.contains(e->safe_name)) {
                     ++raw_ok;
                 }
             }
@@ -422,10 +442,12 @@ bool TryLookup(VAddr pgm_base, Snapshot& out, bool is_worker) noexcept {
         std::atomic_thread_fence(std::memory_order_acquire);
         const u32 s2 = slot.seq.load(std::memory_order_acquire);
         if (s1 == s2 && valid_now != 0u && snap.pgm_base == pgm_base && snap.code_dwords != 0u) {
-            if (is_worker) {
-                g_worker_direct_hits.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                g_stage_a_direct_hits.fetch_add(1, std::memory_order_relaxed);
+            if (BbStats::HudTelemetryActive()) [[unlikely]] {
+                if (is_worker) {
+                    g_worker_direct_hits.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    g_stage_a_direct_hits.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             out = snap;
             return true;
@@ -439,6 +461,10 @@ void NoteProgramCreated(u64 shader_hash, Program* program) noexcept {
         return;
     }
     InsertProgramDir(shader_hash, program);
+    // During WarmUp/Prewarm before any guest shader binaries are registered, skip the 1 MiB scan.
+    if (g_registered_binaries.load(std::memory_order_acquire) == 0ULL) {
+        return;
+    }
     for (auto& set : g_sets) {
         for (auto& slot : set) {
             if (slot.valid.load(std::memory_order_acquire) != 0u &&

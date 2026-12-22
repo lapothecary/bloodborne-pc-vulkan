@@ -64,7 +64,8 @@ private:
     vk::UniquePipeline pipeline;
     u32 max_count[3]{};
     u32 max_total = 0;
-    std::atomic<u32> next_slot{0};
+    u32 next_slot{0};
+    u32 report_div{0};
     static constexpr u32 NumDrawSlots = 16384; ///< draws' checked arguments, 5 dwords each
     std::unique_ptr<VideoCore::Buffer> checked_draws;
     vk::UniquePipeline draw_pipeline;

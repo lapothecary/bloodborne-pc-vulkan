@@ -41,8 +41,8 @@ public:
     [[nodiscard]] bool IsOpened() const {
         return opened;
     }
-    /// Loading at start is done (kept for the callers' order; files need no switch).
-    void FinishPreload() {}
+    /// Releases preload-only `.meta` payload caches once WarmUp() finishes (~25-60 MiB RAM).
+    void FinishPreload();
     /// Removes every blob: an incompatible cache is rebuilt, not ignored.
     void Clear();
 
@@ -61,10 +61,12 @@ private:
     struct Write {
         std::filesystem::path path;
         std::vector<u8> bytes;
+        std::vector<u32> words;
     };
 
     std::filesystem::path PathOf(BlobType type, const std::string& name) const;
-    bool Queue(std::filesystem::path path, std::span<const u8> bytes, std::vector<u8>* owned);
+    bool QueueBytes(std::filesystem::path path, std::vector<u8>&& data);
+    bool QueueWords(std::filesystem::path path, std::vector<u32>&& data);
     void Writer(std::stop_token stop);
     static void WriteFile(const Write& write);
     template <typename T>
@@ -73,6 +75,7 @@ private:
     std::filesystem::path dir;
     bool opened = false;
     bool cache_meta_memory = true;
+    std::atomic<bool> preload_done{false};
     std::mutex mutex;
     std::condition_variable_any cv;
     std::condition_variable drained_cv;

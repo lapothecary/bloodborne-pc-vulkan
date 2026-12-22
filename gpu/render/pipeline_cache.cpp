@@ -50,6 +50,7 @@
 #include "render/gcn_to_vk.h"
 #include "render/native_cmd_stream.h"
 #include "render/pipeline_cache.h"
+#include "render/vk_mt_direct_recorder.h"
 #include "render/pipeline_store.h"
 #include "render/presenter.h"
 #include "render/recipe_catalog.h"
@@ -630,7 +631,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes},
       profile{MakeProfile(instance_, sparse_page_shift)} {
     fast = std::make_unique<FastSelect>();
-    mt_fast = std::make_unique<MtFastPsoTable>();
+    if (VkMtDirectRecorder::ConfiguredMode() > 0) {
+        mt_fast = std::make_unique<MtFastPsoTable>();
+    }
     sel.regs = liverpool ? &liverpool->regs : nullptr;
 
     // Keep the 6 ms manifest index synchronous so `bb_golden_engine.cpp` never races with it.

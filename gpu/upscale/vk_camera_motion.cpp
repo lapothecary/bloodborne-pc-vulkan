@@ -532,7 +532,12 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
     if (debug_overlay && frame && depth_id && current.valid && previous.valid) {
         Overlay(frame);
     }
-    if (frame_gbuffer_passes > 1) {
+    static const bool cam_log_on = [] {
+        const char* a = std::getenv("BB_CAMERA_LOG");
+        const char* b = std::getenv("BB_DEBUG_MOTION");
+        return (a && a[0] != '\0' && a[0] != '0') || (b && b[0] != '\0' && b[0] != '0');
+    }();
+    if ((cam_log_on || debug_overlay) && frame_gbuffer_passes > 1) {
         static auto next = std::chrono::steady_clock::now();
         if (const auto now = std::chrono::steady_clock::now(); now >= next) {
             next = now + std::chrono::seconds(2);

@@ -117,6 +117,9 @@ private:
     std::unordered_map<u64, Atlas> atlases;     ///< HUD prompt atlases by Image::image_uid
     std::unordered_map<u64, Atlas> ui_textures; ///< Upscaled 1-mip UI textures by Image::image_uid
     std::vector<Atlas> retired_entries;         ///< Deferred GPU-safe destruction queue
+    std::atomic<bool> has_retired{false};
+    u32 maint_div = 0;
+    bool last_upscale_on = true;
     u64 ui_textures_bytes = 0;
     u64 last_maintenance_second = 0;
     std::map<std::tuple<u32, bool, bool, u32>, vk::UniqueImageView> views;

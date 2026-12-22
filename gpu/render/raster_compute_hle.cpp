@@ -207,15 +207,19 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
     return true;
 }
 
-/// BB_IMAGE_CLEAR_LOG=1: why a clear shader (cs 8b355b5a) went to the real shader, once per reason
-/// and group count: the number of the failing check in IsComputeImageClear.
-static bool RejectClear(int reason, u32 dim_x, VAddr addr = 0, u64 size = 0,
-                        const std::string& desc = {}) {
+static bool ImageClearLogEnabled() noexcept {
     static const bool log = [] {
         const char* env = std::getenv("BB_IMAGE_CLEAR_LOG");
         return env && env[0] == '1';
     }();
-    if (log && BbStats::gpu_frames.load(std::memory_order_relaxed) >= 30) {
+    return log;
+}
+
+/// BB_IMAGE_CLEAR_LOG=1: why a clear shader (cs 8b355b5a) went to the real shader, once per reason
+/// and group count: the number of the failing check in IsComputeImageClear.
+static bool RejectClear(int reason, u32 dim_x, VAddr addr = 0, u64 size = 0,
+                        const std::string& desc = {}) {
+    if (ImageClearLogEnabled() && BbStats::gpu_frames.load(std::memory_order_relaxed) >= 30) {
         static std::mutex mutex;
         static std::set<std::tuple<int, u32, VAddr>> told;
         std::scoped_lock lock{mutex};
@@ -417,18 +421,24 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     }
     if (!image_id) {
         return RejectClear(5, cs.dim_x, target.base_address, target.GetSize(),
-                           texture_cache.DescribeImagesIn(target.base_address, target.GetSize()));
+                           ImageClearLogEnabled()
+                               ? texture_cache.DescribeImagesIn(target.base_address, target.GetSize())
+                               : std::string{});
     }
     auto& image = texture_cache.GetImage(image_id);
     if (slice_layer < 0 &&
         (target.GetSize() < image.info.guest_size ||
          target.GetSize() - image.info.guest_size > MaxClearTail)) {
         return RejectClear(6, cs.dim_x, target.base_address, target.GetSize(),
-                           texture_cache.DescribeImagesIn(target.base_address, target.GetSize()));
+                           ImageClearLogEnabled()
+                               ? texture_cache.DescribeImagesIn(target.base_address, target.GetSize())
+                               : std::string{});
     }
     if (image.info.num_bits != bits || image.info.props.is_depth) {
         return RejectClear(6, cs.dim_x, target.base_address, target.GetSize(),
-                           texture_cache.DescribeImagesIn(target.base_address, target.GetSize()));
+                           ImageClearLogEnabled()
+                               ? texture_cache.DescribeImagesIn(target.base_address, target.GetSize())
+                               : std::string{});
     }
     if (slice_layer < 0 && cs.dim_x >= 4096 && image.info.resources.levels == 1 &&
         image.info.resources.layers == 1 && image.info.guest_size == target.GetSize()) {

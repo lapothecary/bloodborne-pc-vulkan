@@ -4072,7 +4072,13 @@ void PipelineCache::DrainAutoBakeReadyStages() {
             autobake_has_ready.store(false, std::memory_order_relaxed);
             return;
         }
-        const size_t take = std::min<size_t>(autobake_ready.size(), 16);
+        // Limit per-frame stage commits to 2 during active gameplay so AutoBake never stalls
+        // bb:DrawRec with 16 shader saves + programs_mutex writes + Info deep-copies in 1 frame.
+        const bool active_gameplay =
+            !BbStats::loading_burst.load(std::memory_order_relaxed) &&
+            BbStats::gpu_frames.load(std::memory_order_relaxed) >= 30ull;
+        const size_t max_take = active_gameplay ? 2u : 16u;
+        const size_t take = std::min<size_t>(autobake_ready.size(), max_take);
         batch.reserve(take);
         for (size_t i = 0; i < take; ++i) {
             batch.push_back(std::move(autobake_ready.back()));

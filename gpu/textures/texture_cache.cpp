@@ -922,6 +922,7 @@ vk::Sampler TextureCache::GetSampler(const Gcn::Sampler& raw_sampler,
         samplers.try_emplace(key, instance, sampler, border_color_base, is_depth, extra_lod_bias);
     if (created) {
         it.value().lru_id = sampler_lru.Insert(key, gc_tick);
+        sampler_count.store(static_cast<u32>(samplers.size()), std::memory_order_relaxed);
     } else {
         sampler_lru.Touch(it->second.lru_id, gc_tick);
     }
@@ -946,6 +947,7 @@ vk::Sampler TextureCache::GetSamplerMt(const Gcn::Sampler& sampler,
         samplers.try_emplace(key, instance, sampler, border_color_base, is_depth, extra_lod_bias);
     if (created) {
         it.value().lru_id = sampler_lru.Insert(key, tick);
+        sampler_count.store(static_cast<u32>(samplers.size()), std::memory_order_relaxed);
     } else {
         sampler_lru.Touch(it->second.lru_id, tick);
     }

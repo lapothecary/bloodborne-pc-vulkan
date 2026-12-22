@@ -170,7 +170,7 @@ std::pair<vk::Buffer, u64> IndirectGuard::CheckArgs(const VideoCore::Buffer& arg
     const u64 bind_offset = offset / alignment * alignment;
     const u32 first = static_cast<u32>((offset - bind_offset) / sizeof(u32));
     const u64 bind_size = (offset - bind_offset) + 3 * sizeof(u32);
-    const u32 slot = next_slot.fetch_add(1, std::memory_order_relaxed) % NumSlots;
+    const u32 slot = (next_slot++) % NumSlots;
     const Push push{{max_count[0], max_count[1], max_count[2]}, first, max_total, slot * 4};
     scheduler.BumpPushConstantsEpoch();
     scheduler.Record([this, source = args.Handle(), bind_offset, bind_size,
@@ -281,6 +281,9 @@ std::pair<vk::Buffer, u64> IndirectGuard::CheckDrawArgs(const VideoCore::Buffer&
 }
 
 void IndirectGuard::Report() {
+    if ((++report_div & 255u) != 0u) [[likely]] {
+        return;
+    }
     const s64 now = NowNs();
     s64 last = last_report_ns.load(std::memory_order_relaxed);
     if (now - last < 5'000'000'000 ||

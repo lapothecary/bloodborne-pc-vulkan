@@ -971,6 +971,7 @@ bool PortraitStudio::AccumulateProfileSample(
             slots.erase(uid);
             return false;
         }
+        has_live_slots.store(true, std::memory_order_release);
         slot.last_used_tick = scheduler.CurrentTick();
         slot.last_used_second = CurrentSteadySeconds();
         out_view_result = srgb ? *slot.out_view_srgb : *slot.out_view_unorm;
@@ -1203,10 +1204,12 @@ bool PortraitStudio::AccumulateProfileSample(
 
 void PortraitStudio::OnFrameEnd(Runtime& runtime) {
     if (!IsProfileSsaaActive()) {
-        profile_ssaa.active_depth_count = 0u;
-        profile_ssaa.saw_render_this_frame = false;
-        for (auto& cap : profile_ssaa.pending_captures) {
-            cap = {};
+        if (profile_ssaa.active_depth_count != 0u || profile_ssaa.saw_render_this_frame) {
+            profile_ssaa.active_depth_count = 0u;
+            profile_ssaa.saw_render_this_frame = false;
+            for (auto& cap : profile_ssaa.pending_captures) {
+                cap = {};
+            }
         }
         return;
     }
@@ -1493,6 +1496,13 @@ void PortraitStudio::Maintenance(Runtime& runtime) {
     // handled by NativeStream/PassFusion without entering DrawRecord's IsDisplayBuffer branch.
     OnFrameEnd(runtime);
 
+    // Zero-cost steady-gameplay fast path: skip clock + mutex when no portraits or ChrMake
+    // temporal targets exist.
+    if (!has_live_slots.load(std::memory_order_acquire) && !chr_make.HasGpuResources() &&
+        chr_make.last_used_second == 0) [[likely]] {
+        return;
+    }
+
     const s64 now_s = CurrentSteadySeconds();
     const bool gameplay_active =
         !BbPortraitRemaster::IsChrMakePreviewActive() &&
@@ -1529,12 +1539,18 @@ void PortraitStudio::Maintenance(Runtime& runtime) {
                 ++it;
             }
         }
+        bool any_cached = false;
         for (auto& cslot : cached_profile_slots) {
             if (cslot.image && now_s - cslot.last_used_second > 10 &&
                 (cslot.last_used_tick == 0 || scheduler.IsFree(cslot.last_used_tick))) {
                 destroy_now.push_back(std::move(cslot));
                 cslot = Slot{};
+            } else if (cslot.image) {
+                any_cached = true;
             }
+        }
+        if (slots.empty() && retired.empty() && !any_cached) {
+            has_live_slots.store(false, std::memory_order_release);
         }
     }
 }
@@ -1578,6 +1594,7 @@ PortraitStudioBinding PortraitStudio::TryGetCachedProfileView(
             slot = Slot{};
         }
         if (EnsureSlotOutputImageLocked(slot, cached.width, cached.height, destroy_now)) {
+            has_live_slots.store(true, std::memory_order_release);
             out_view = srgb ? *slot.out_view_srgb : *slot.out_view_unorm;
             if (!slot.ssaa_locked || slot.cached_upload_gen != cached.cache_gen ||
                 slot.cached_hash_hi != cached.hash_hi || slot.cached_hash_lo != cached.hash_lo) {
@@ -1757,6 +1774,7 @@ PortraitStudioBinding PortraitStudio::ProcessAndGetView(
             slots.erase(uid);
             return {};
         }
+        has_live_slots.store(true, std::memory_order_release);
         if (slot.processed_write_tick != cur_write_tick ||
             slot.processed_settings_key != aa.key) {
             wrote_new_frame = (slot.processed_write_tick != cur_write_tick);

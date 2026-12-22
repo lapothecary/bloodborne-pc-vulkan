@@ -1752,12 +1752,15 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
                                          : vk::DescriptorType::eStorageImage,
             .pImageInfo = &infos[i]};
     }
+    static const u32 taa_diag_mode = []() -> u32 {
+        const char* env = std::getenv("BB_TAA_DIAGNOSTICS");
+        return (env && env[0] != '\0') ? u32(std::clamp(std::atoi(env), 1, 3)) : 0u;
+    }();
     struct Params {
         std::array<float, 2> jitter;
         u32 reset, pad;
         std::array<std::array<float, 4>, 3> depth;
-    } params{jitter, reset ? 1u : 0u, std::getenv("BB_TAA_DIAGNOSTICS") ?
-                 u32(std::clamp(std::atoi(std::getenv("BB_TAA_DIAGNOSTICS")),1,3)) : 0u,
+    } params{jitter, reset ? 1u : 0u, taa_diag_mode,
              camera_motion.TaaDepthParameters()};
     // Default-ON modern TAA (Catmull-Rom bicubic history, YCoCg variance clipping, tonemapped
     // blending); BB_TOGGLE_FILE bits 51-54 remain available to disable individual stages for A/B.
@@ -3597,8 +3600,25 @@ void TemporalUpscaler::RunScaled() {
                 return !env || env[0] != '0';
             }();
             // An sRGB-format frame is decoded by its view already (and encoded by the blit).
-            const bool srgb_format =
-                vk::to_string(color.info.pixel_format).find("Srgb") != std::string::npos;
+            const bool srgb_format = [](vk::Format fmt) noexcept -> bool {
+                switch (fmt) {
+                case vk::Format::eR8Srgb:
+                case vk::Format::eR8G8Srgb:
+                case vk::Format::eR8G8B8Srgb:
+                case vk::Format::eB8G8R8Srgb:
+                case vk::Format::eR8G8B8A8Srgb:
+                case vk::Format::eB8G8R8A8Srgb:
+                case vk::Format::eA8B8G8R8SrgbPack32:
+                case vk::Format::eBc1RgbSrgbBlock:
+                case vk::Format::eBc1RgbaSrgbBlock:
+                case vk::Format::eBc2SrgbBlock:
+                case vk::Format::eBc3SrgbBlock:
+                case vk::Format::eBc7SrgbBlock:
+                    return true;
+                default:
+                    return false;
+                }
+            }(color.info.pixel_format);
             fsr4_linear_frame = linear_env && fsr4_linear_image && !srgb_format &&
                                 !BbToggle::Disabled(BbToggle::Fsr4EncodedInput);
             Fsr4Upscaler::Image input{color_image, color_view, source_width, source_height};

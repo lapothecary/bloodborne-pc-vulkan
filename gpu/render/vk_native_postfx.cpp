@@ -4502,12 +4502,16 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.ca_params[1] = ca_lat_y;
     ubo.ca_params[2] = ca_uni_x;
     ubo.ca_params[3] = ca_uni_y;
-    static const auto s_postfx_t0 = std::chrono::steady_clock::now();
-    const double now_sec_hh =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - s_postfx_t0).count();
     ubo.bloom_params[0] = bloom_intensity;
     ubo.bloom_params[1] = heat_haze_str;
-    ubo.bloom_params[2] = static_cast<float>(std::fmod(now_sec_hh, 4096.0));
+    if (heat_haze_str > 0.0f) {
+        static const auto s_postfx_t0 = std::chrono::steady_clock::now();
+        const double now_sec_hh =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - s_postfx_t0).count();
+        ubo.bloom_params[2] = static_cast<float>(std::fmod(now_sec_hh, 4096.0));
+    } else {
+        ubo.bloom_params[2] = 0.0f;
+    }
     ubo.bloom_params[3] = 1.0f / static_cast<float>(std::max(final_out_extent.height, 1u));
     ubo.flags_misc[0] = shader_flags;
     ubo.flags_misc[1] = static_cast<u32>(std::max(args.tone_type, 0));

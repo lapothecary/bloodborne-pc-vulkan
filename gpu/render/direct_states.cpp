@@ -139,13 +139,11 @@ template <typename DescT, typename CompiledT = NoCompiledDyn,
 struct StateTable {
     std::mutex mutex;
     std::atomic<u32> count{0}; // number of unique states in slots[1..count]
-    std::atomic<u64> lookups{0};
     std::array<DescT, kMaxStates> slots{};
     std::array<CompiledT, kMaxStates> compiled_slots{};
     std::array<LookupBucket, kLookupBuckets> ptr_l1{};
 
     [[nodiscard]] u16 LookupOrRegister(const void* obj_ptr, const DescT& normalized_desc) noexcept {
-        lookups.fetch_add(1u, std::memory_order_relaxed);
         const bool is_stack = IsCurrentThreadStackPtr(obj_ptr);
         const u64 target_hi = (reinterpret_cast<uintptr_t>(obj_ptr) >> 2) << 16;
         const u32 bidx = BucketIndex(obj_ptr);
@@ -201,7 +199,6 @@ struct StateTable {
     }
 
     [[nodiscard]] u16 InternDesc(const DescT& normalized_desc) noexcept {
-        lookups.fetch_add(1u, std::memory_order_relaxed);
         const u32 cur_n = count.load(std::memory_order_acquire);
         for (u32 i = 1u; i <= cur_n; ++i) {
             if (slots[i] == normalized_desc) [[likely]] {
@@ -277,7 +274,6 @@ struct PsUsageTable {
 
     std::mutex mutex;
     std::atomic<u32> count{0};
-    std::atomic<u64> lookups{0};
     std::array<PsUsageDesc, kMaxStates> slots{};
     std::array<PsUsageL1Slot, kL1Size> l1{};
 
@@ -287,7 +283,6 @@ struct PsUsageTable {
             num_vs_exports > 64u) {
             return 0u;
         }
-        lookups.fetch_add(1u, std::memory_order_relaxed);
         const u32 counts_packed = (num_vs_exports & 0xFFFFu) | ((num_ps_inputs & 0xFFFFu) << 16);
         u64 vh = 0, vt = 0, ph = 0, pt = 0;
         ReadHeadTailBytes(vs_exports_raw, num_vs_exports * 2u, vh, vt);
@@ -488,10 +483,10 @@ RegistryStats GetStats() noexcept {
         .blend_unique = t.blend.count.load(std::memory_order_relaxed),
         .ds_unique = t.ds.count.load(std::memory_order_relaxed),
         .ps_usage_unique = t.ps_usage.count.load(std::memory_order_relaxed),
-        .raster_lookups = t.raster.lookups.load(std::memory_order_relaxed),
-        .blend_lookups = t.blend.lookups.load(std::memory_order_relaxed),
-        .ds_lookups = t.ds.lookups.load(std::memory_order_relaxed),
-        .ps_usage_lookups = t.ps_usage.lookups.load(std::memory_order_relaxed),
+        .raster_lookups = 0,
+        .blend_lookups = 0,
+        .ds_lookups = 0,
+        .ps_usage_lookups = 0,
     };
 }
 

@@ -260,6 +260,13 @@ void OcclusionQueries::Resolve() {
 }
 
 void OcclusionQueries::WriteBeforeLabel() {
+    static const bool ordered = [] {
+        const char* env = std::getenv("BB_OCCLUSION_LABEL_ORDER");
+        return env && env[0] == '1';
+    }();
+    if (!ordered && !BbStats::enabled) [[likely]] {
+        return;
+    }
     {
         std::scoped_lock lk{mutex};
         if (pending.empty()) {
@@ -272,10 +279,6 @@ void OcclusionQueries::WriteBeforeLabel() {
     // taken for the cause of slow launches; that was volatile blocks' refresh copies breaking
     // render passes, BufferCache::LayerVolatileAllowed. The game reads its results 2-10 ms after
     // the event and finds them written either way: BB_OCCLUSION_READ_TRACE.)
-    static const bool ordered = [] {
-        const char* env = std::getenv("BB_OCCLUSION_LABEL_ORDER");
-        return env && env[0] == '1';
-    }();
     if (!ordered) {
         return;
     }
@@ -454,10 +457,11 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
         BeginSegment(false);
     }
     // BB_FRAME_STATS: how often the game measures (every 5 s).
-    static auto last_report = std::chrono::steady_clock::now();
-    static u64 reported = 0;
-    if (const auto now = std::chrono::steady_clock::now();
-        BbStats::enabled && now - last_report >= std::chrono::seconds(5)) {
+    if (BbStats::enabled) [[unlikely]] {
+        static auto last_report = std::chrono::steady_clock::now();
+        static u64 reported = 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_report >= std::chrono::seconds(5)) {
         std::printf("Occlusion queries: %llu events in %.0f s, %llu in all; %llu segments, "
                     "%llu not counted; labels after unwritten events: %llu (%llu in a render "
                     "pass); counters reused before their results were written: %llu of %llu; queries "
@@ -476,6 +480,7 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
         reported = events;
         if (ReadTrace()) {
             PrintReadTrace();
+        }
         }
     }
 }

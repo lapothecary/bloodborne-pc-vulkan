@@ -1073,14 +1073,21 @@ u64 Instance::GetDeviceMemoryUsage() const {
 }
 
 u64 Instance::GetDeviceMemoryBudgetNow() const {
+    return GetDeviceMemoryUsageAndBudget().second;
+}
+
+std::pair<u64, u64> Instance::GetDeviceMemoryUsageAndBudget() const {
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
     vk::PhysicalDeviceMemoryProperties2 props{.pNext = &budget};
     physical_device.getMemoryProperties2(&props);
+    u64 usage = 0;
     u64 total = 0;
     for (const u32 heap : counted_heaps) {
+        usage += budget.heapUsage[heap];
         total += budget.heapBudget[heap];
     }
-    return VramLimit() != 0 ? std::min(total, VramLimit()) : total;
+    const u64 cap = VramLimit() != 0 ? std::min(total, VramLimit()) : total;
+    return {usage, cap};
 }
 
 void Instance::ReadFormats() {
