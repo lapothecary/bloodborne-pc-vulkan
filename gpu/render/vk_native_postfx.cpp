@@ -34,6 +34,7 @@
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
 #include "render/runtime.h"
+#include "upscale/vk_scene_resolution.h"
 #include "render/scheduler.h"
 #include "render/vk_async_compute.h"
 #include "render/vk_gpu_profiler.h"
@@ -2872,6 +2873,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool obj_moved = (args.flags & BbCp::DirectVk::kNativePostFlagObjMoved) != 0u;
     bool has_vel = false;
     VideoCore::ImageId vel_id{};
+    VideoCore::ImageViewInfo vel_view_info{};
     vk::ImageView vel_view = *dummy_black_2d_view;
     u32 vel_fmt_dbg = 0u;
     u32 vel_w_dbg = 0u;
@@ -2895,6 +2897,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 vel_h_dbg = vel_img_dbg.info.size.height;
                 const auto& vel_view_obj = texture_cache.FindTexture(vel_id, vel_desc);
                 vel_view = *vel_view_obj.image_view;
+                vel_view_info = vel_desc.view_info;
                 has_vel = true;
             }
         }
@@ -2958,13 +2961,25 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (upscaler && has_vel && vel_id && obj_moved &&
         (wants_prepost_hdr || fg_wanted_now || smaa_t2x_wanted)) {
         auto& vel_image = texture_cache.GetImage(vel_id);
-        runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead);
-        runtime.FlushBarriers();
-        vel_transited_early = true;
-        upscaler->SetNativeObjectVelocity(vel_view, vk::ImageLayout::eShaderReadOnlyOptimal,
-                                          u32(fps_q4_int_now));
+        bool used_vel_proxy = false;
+        if (reduced_proxy && runtime.scene_targets &&
+            runtime.scene_targets->ProxyCurrent(vel_image, 0u)) {
+            if (const auto vp = runtime.scene_targets->SampleProxy(vel_image, vel_view_info)) {
+                vel_view = vp->view;
+                used_vel_proxy = true;
+                vel_transited_early = true;
+                upscaler->SetNativeObjectVelocity(vel_view, vp->layout, u32(fps_q4_int_now));
+            }
+        }
+        if (!used_vel_proxy) {
+            runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+            runtime.FlushBarriers();
+            vel_transited_early = true;
+            upscaler->SetNativeObjectVelocity(vel_view, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                              u32(fps_q4_int_now));
+        }
     }
 
     const std::array<float, 2> frame_depth_jitter =
@@ -3073,9 +3088,19 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     }
     if (mb_active && has_vel && vel_id && !vel_transited_early) {
         auto& vel_image = texture_cache.GetImage(vel_id);
-        runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead);
+        bool used_vel_proxy = false;
+        if (reduced_proxy && runtime.scene_targets &&
+            runtime.scene_targets->ProxyCurrent(vel_image, 0u)) {
+            if (const auto vp = runtime.scene_targets->SampleProxy(vel_image, vel_view_info)) {
+                vel_view = vp->view;
+                used_vel_proxy = true;
+            }
+        }
+        if (!used_vel_proxy) {
+            runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+        }
     }
     if (lut3d_active && lut_id) {
         auto& lut_image = texture_cache.GetImage(lut_id);

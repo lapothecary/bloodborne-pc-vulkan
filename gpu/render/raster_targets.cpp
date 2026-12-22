@@ -1182,7 +1182,7 @@ void Rasterizer::BindColorAttachments(RenderState& state, const GraphicsPipeline
         attachment.clear_value = clear_value.color.uint32;
         attachment.is_clear = is_clear;
         if (reduced) {
-            const auto target = scene_targets->Attachment(image_id, desc.view_info);
+            const auto target = scene_targets->Attachment(image_id, desc.view_info, is_clear);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }
@@ -1335,7 +1335,9 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
         attachment.stencil_clear = is_stencil_clear;
     }
     if (reduced) {
-        const auto target = scene_targets->Attachment(image_id, desc.view_info);
+        const bool discard_depth = is_depth_clear && (!has_stencil || is_stencil_clear);
+        const auto target =
+            scene_targets->Attachment(image_id, desc.view_info, discard_depth, readonly_depth);
         attachment.image_view = target.view;
         attachment.image_layout = target.layout;
     }
@@ -1434,9 +1436,14 @@ void Rasterizer::ApplyTargetRedirect(RenderState& state, const TargetRedirect& r
 RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     attachment_feedback_loop = false;
     const auto& key = pipeline->GetGraphicsKey();
-    // The G-buffer pass of an eligible scene starts the scene (reduced to the proxies from
-    // here on, BB_SCENE_RESOLUTION).
-    if (std::popcount(key.mrt_mask & 0x7f) >= 5 && db_desc.first &&
+    // The G-buffer pass (or Bloodborne's 3D world Z-prepass `ps_4fd8db00`/`ps_9837d1c8`) of an
+    // eligible scene starts the scene (reduced to the proxies from here on, BB_SCENE_RESOLUTION).
+    const auto* frag_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const bool is_world_zprepass =
+        !scene_started && !ui_pass_started && key.mrt_mask == 0u && db_desc.first && frag_stage &&
+        (frag_stage->pgm_hash == 0x000000004fd8db00ULL ||
+         frag_stage->pgm_hash == 0x000000009837d1c8ULL);
+    if ((std::popcount(key.mrt_mask & 0x7f) >= 5 || is_world_zprepass) && db_desc.first &&
         scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) {
         scene_started = true;
         ui_pass_started = false;

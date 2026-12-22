@@ -1034,14 +1034,18 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
 
             // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
-            // no resample to the native size (the native image is not touched).
+            // no resample to the native size (the native image is not touched). Read-only depth
+            // attachments can simultaneously sample the same depth proxy in DepthStencilReadOnly.
+            const bool depth_ro_target =
+                binding.is_target && image.info.props.is_depth &&
+                !Regs().depth_control.depth_write_enable && !Regs().WritesStencil();
             if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
-                !binding.is_target &&
+                (!binding.is_target || depth_ro_target) &&
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
                 if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
                     image.usage.texture = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
-                    if (set_ok && binding_index < resolved.size()) {
+                    if (set_ok && !binding.is_target && binding_index < resolved.size()) {
                         resolved[binding_index] = {image_id, true, false, proxy->view,
                                                    image.backing, image.image_uid,
                                                    desc.view_info.range};

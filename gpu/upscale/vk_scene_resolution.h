@@ -92,10 +92,24 @@ public:
         vk::ImageUsageFlags usage;
     };
     Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
-                      bool discard_contents = false);
+                      bool discard_contents = false, bool readonly_depth = false);
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
+    /// Writes to the reduced proxy as a compute storage image (discarding previous content).
+    Target StorageWrite(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
+                        vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlags2 = vk::AccessFlagBits2::eShaderWrite);
+    /// Copies one reduced color proxy level directly to another without touching native images.
+    bool CopyProxy(VideoCore::ImageId src_id, u32 src_level, VideoCore::ImageId dst_id,
+                   u32 dst_level);
+    /// Clears existing reduced proxy levels directly without resolving or clearing the native image.
+    bool TryClearColor(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
+                       const vk::ClearColorValue& color);
+    /// Clears an existing reduced depth/stencil proxy directly without resolving or filling native.
+    bool TryClearDepthStencil(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
+                              vk::ImageAspectFlags aspect,
+                              const vk::ClearDepthStencilValue& value);
     /// A clear of `range` of a color image: the proxies it covers are not resolved first
     /// (BeginClear, before the native transition) and get the clear too (EndClear), so both
     /// copies hold the clear value and neither a resolve nor a later fill is needed.

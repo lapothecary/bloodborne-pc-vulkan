@@ -765,6 +765,14 @@ bool GetItemIconUv(std::uint16_t icon_id, bool is_rune, ImTextureRef& tex_out, I
         return false;
     }
     if (!g_item_sheets[sheet] && g_pending_item_sheets[sheet]) {
+        // Trickle at most one 2048x2048 item-icon atlas per frame so opening the Item Spawner
+        // tab never uploads all 7 atlases (~112 MiB RGBA) in one spike on GPU-bound laptops.
+        static int s_last_sheet_upload_frame = -1;
+        const int cur_frame = ImGui::GetFrameCount();
+        if (s_last_sheet_upload_frame == cur_frame) {
+            return false;
+        }
+        s_last_sheet_upload_frame = cur_frame;
         auto& img = *g_pending_item_sheets[sheet];
         ImTextureData* td = IM_NEW(ImTextureData)();
         td->Create(ImTextureFormat_RGBA32, img.width, img.height);

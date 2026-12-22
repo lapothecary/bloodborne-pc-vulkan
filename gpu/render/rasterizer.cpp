@@ -4048,7 +4048,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     if (bilateral_blur->TryDispatch(src_id, src_tsharp.base_level,
                                                     src_tsharp.base_array, cb_descs[0].first,
                                                     cb0_range.base.level, cb0_range.base.layer,
-                                                    cb_p, cb_sz, is_nearest)) {
+                                                    cb_p, cb_sz, is_nearest, scene_targets.get())) {
                         ResetBindings(true);
                         draw_inputs.pipeline = nullptr;
                         return;

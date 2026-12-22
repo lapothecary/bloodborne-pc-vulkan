@@ -1104,6 +1104,10 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
         MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
         return;
     }
+    if (scene_targets && scene_targets->TryClearColor(*dst, range, value.color)) {
+        MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+        return;
+    }
     if (scene_targets) {
         scene_targets->BeginClear(*dst, range);
     }
@@ -1283,6 +1287,10 @@ void Runtime::ClearDepthStencilImage(VideoCore::Image* dst,
             pc.ds_aspect_mask |= 2u;
             pc.stencil = value.stencil;
         }
+        MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+        return;
+    }
+    if (scene_targets && scene_targets->TryClearDepthStencil(*dst, range, aspect, value)) {
         MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
         return;
     }

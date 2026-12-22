@@ -11,6 +11,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
+#include "upscale/vk_scene_resolution.h"
 #include "shim/bbport_settings.h"
 #include "shim/bbport_toggles.h"
 #include "textures/image.h"
@@ -100,7 +101,8 @@ void BilateralBlurCompute::EnsurePipelines() {
 
 bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u32 src_layer,
                                        VideoCore::ImageId dst_id, u32 dst_mip, u32 dst_layer,
-                                       const u8* cb_ptr, u32 cb_size_bytes, bool is_nearest) {
+                                       const u8* cb_ptr, u32 cb_size_bytes, bool is_nearest,
+                                       SceneTargets* scene_targets) {
     if (!Enabled() || !src_id || !dst_id || src_id == dst_id || !cb_ptr || cb_size_bytes < 208u) {
         if (Enabled() && !logged_fallback) {
             logged_fallback = true;
@@ -139,10 +141,27 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         return false;
     }
 
-    const u32 w = std::max(1u, src_img.info.size.width >> src_mip);
-    const u32 h = std::max(1u, src_img.info.size.height >> src_mip);
-    const u32 dw = std::max(1u, dst_img.info.size.width >> dst_mip);
-    const u32 dh = std::max(1u, dst_img.info.size.height >> dst_mip);
+    bool use_proxy = false;
+    u32 w = std::max(1u, src_img.info.size.width >> src_mip);
+    u32 h = std::max(1u, src_img.info.size.height >> src_mip);
+    u32 dw = std::max(1u, dst_img.info.size.width >> dst_mip);
+    u32 dh = std::max(1u, dst_img.info.size.height >> dst_mip);
+    if (scene_targets && scene_targets->Reduced()) {
+        if (src_layer == 0u && dst_layer == 0u &&
+            scene_targets->ProxyCurrent(src_img, src_mip, 1u) &&
+            scene_targets->Eligible(dst_img) && dst_img.backing &&
+            (dst_img.backing->image.image_ci.usage & vk::ImageUsageFlagBits::eStorage)) {
+            const auto ps = scene_targets->ProxySize(src_img, src_mip);
+            const auto pd = scene_targets->ProxySize(dst_img, dst_mip);
+            w = ps.width;
+            h = ps.height;
+            dw = pd.width;
+            dh = pd.height;
+            use_proxy = true;
+        } else if (src_img.scene_proxy || dst_img.scene_proxy) {
+            return false;
+        }
+    }
     if (w != dw || h != dh || w < 16u || h < 16u) {
         if (!logged_fallback) {
             logged_fallback = true;
@@ -175,6 +194,14 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
     const bool pcss_on = BbSettings::Get().pcss_shadows.load(std::memory_order_relaxed);
     if (sq >= 4 && !pcss_on) {
         GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_VsmAndPcf);
+        if (use_proxy) {
+            if (!scene_targets->CopyProxy(src_id, src_mip, dst_id, dst_mip)) {
+                return false;
+            }
+            dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
+            dst_img.gpu_write_tick = scheduler.CurrentTick();
+            return true;
+        }
         const vk::ImageCopy region{
             .srcSubresource = {vk::ImageAspectFlagBits::eColor, src_mip, src_layer, 1u},
             .srcOffset = {0, 0, 0},
@@ -270,6 +297,14 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
     // If all 12 taps collapsed onto (0,0), the bilateral blur is a bit-exact identity copy.
     if (unique_count == 0u) {
         GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_VsmAndPcf);
+        if (use_proxy) {
+            if (!scene_targets->CopyProxy(src_id, src_mip, dst_id, dst_mip)) {
+                return false;
+            }
+            dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
+            dst_img.gpu_write_tick = scheduler.CurrentTick();
+            return true;
+        }
         const vk::ImageCopy region{
             .srcSubresource = {vk::ImageAspectFlagBits::eColor, src_mip, src_layer, 1u},
             .srcOffset = {0, 0, 0},
@@ -306,27 +341,40 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
 
     EnsurePipelines();
     scheduler.EndRendering();
-    runtime.Transit(&src_img, vk::ImageLayout::eShaderReadOnlyOptimal,
-                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead,
-                    src_range);
-    runtime.Transit(&dst_img, vk::ImageLayout::eGeneral,
-                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
-                    dst_range);
-    runtime.FlushBarriers();
 
     VideoCore::ImageViewInfo src_view_info{};
     src_view_info.type = Gcn::ImageType::Color2D;
     src_view_info.format = vk::Format::eR8G8B8A8Unorm;
     src_view_info.range = src_range;
     src_view_info.is_storage = false;
-    const vk::ImageView src_view = *src_img.FindView(src_view_info).image_view;
 
     VideoCore::ImageViewInfo dst_view_info{};
     dst_view_info.type = Gcn::ImageType::Color2D;
     dst_view_info.format = vk::Format::eR8G8B8A8Unorm;
     dst_view_info.range = dst_range;
     dst_view_info.is_storage = true;
-    const vk::ImageView dst_view = *dst_img.FindView(dst_view_info).image_view;
+
+    vk::ImageView src_view{};
+    vk::ImageView dst_view{};
+    if (use_proxy) {
+        const auto sp = scene_targets->SampleProxy(src_img, src_view_info);
+        if (!sp) {
+            return false;
+        }
+        const auto dp = scene_targets->StorageWrite(dst_id, dst_view_info);
+        src_view = sp->view;
+        dst_view = dp.view;
+    } else {
+        runtime.Transit(&src_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead,
+                        src_range);
+        runtime.Transit(&dst_img, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderWrite, dst_range);
+        runtime.FlushBarriers();
+        src_view = *src_img.FindView(src_view_info).image_view;
+        dst_view = *dst_img.FindView(dst_view_info).image_view;
+    }
 
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_VsmAndPcf);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {

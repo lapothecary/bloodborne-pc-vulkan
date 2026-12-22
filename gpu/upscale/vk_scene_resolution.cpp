@@ -3,6 +3,7 @@
 #include "vulkan/instance.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/gcn_to_vk.h"
 #include "vulkan/shader_module.h"
 #include "textures/texture_cache.h"
 #include "bbgpu/shaders/depth_resample_frag.h"
@@ -236,6 +237,60 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
         }
         if (access & writes) entry.state.NativeWrite();
     }
+}
+bool SceneTargets::TryClearColor(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
+                                 const vk::ClearColorValue& color) {
+    if (copying || !image.scene_proxy || range.base.layer != 0 || range.extent.layers != 1 ||
+        ShaderResampled(image) || BbToggle::Disabled(BbToggle::SceneClearProxies)) {
+        return false;
+    }
+    const u32 end_level = range.base.level + range.extent.levels;
+    for (u32 level = range.base.level; level < end_level; ++level) {
+        if (!entries.contains(Key(image.image_uid, level))) {
+            return false;
+        }
+    }
+    for (u32 level = range.base.level; level < end_level; ++level) {
+        auto& e = *entries.find(Key(image.image_uid, level))->second;
+        Transition(e, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferDstOptimal,
+                   vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite);
+        scheduler.Record([img = vk::Image(e.image), color](vk::CommandBuffer cmd) {
+            cmd.clearColorImage(img, vk::ImageLayout::eTransferDstOptimal, color,
+                                vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1});
+        });
+        e.state.ProxyWrite();
+    }
+    return true;
+}
+bool SceneTargets::TryClearDepthStencil(VideoCore::Image& image,
+                                        const VideoCore::SubresourceRange& range,
+                                        vk::ImageAspectFlags aspect,
+                                        const vk::ClearDepthStencilValue& value) {
+    if (copying || !image.scene_proxy || range.base.layer != 0 || range.base.level != 0 ||
+        range.extent.levels != 1 || range.extent.layers != 1 ||
+        BbToggle::Disabled(BbToggle::SceneClearProxies)) {
+        return false;
+    }
+    const auto it = entries.find(Key(image.image_uid, 0));
+    if (it == entries.end()) {
+        return false;
+    }
+    const vk::ImageAspectFlags eff_aspect = aspect & image.aspect_mask;
+    if (!eff_aspect) {
+        return false;
+    }
+    auto& e = *it->second;
+    if (!e.state.valid && eff_aspect != image.aspect_mask) {
+        return false; // partial aspect clear while native holds live other aspect
+    }
+    Transition(e, image.aspect_mask, vk::ImageLayout::eTransferDstOptimal,
+               vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite);
+    scheduler.Record([img = vk::Image(e.image), value, eff_aspect](vk::CommandBuffer cmd) {
+        cmd.clearDepthStencilImage(img, vk::ImageLayout::eTransferDstOptimal, value,
+                                   vk::ImageSubresourceRange{eff_aspect, 0, 1, 0, 1});
+    });
+    e.state.ProxyWrite();
+    return true;
 }
 void SceneTargets::BeginClear(VideoCore::Image& image, const VideoCore::SubresourceRange& range) {
     if (!image.scene_proxy || range.base.layer != 0 || ShaderResampled(image) ||
@@ -590,9 +645,17 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool di
 vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
                                  const VideoCore::ImageViewInfo& info) {
     for (const auto& [key,view] : e.views) if (key == info) return *view;
-    const auto aspect = original.info.props.is_depth
-        ? (info.is_storage ? original.aspect_mask : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth))
-        : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eColor);
+    vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor;
+    if (original.info.props.is_depth) {
+        if (info.is_storage) {
+            aspect = original.aspect_mask;
+        } else if ((original.aspect_mask & vk::ImageAspectFlagBits::eStencil) &&
+                   GcnToVk::IsFormatStencilCompatible(info.format)) {
+            aspect = vk::ImageAspectFlagBits::eStencil;
+        } else {
+            aspect = vk::ImageAspectFlagBits::eDepth;
+        }
+    }
     const auto format = original.info.props.is_depth ? original.backing->image.image_ci.format : info.format;
     vk::ImageViewUsageCreateInfo view_usage{.usage = e.image.image_ci.usage};
     const auto fmt_props = instance.GetPhysicalDevice().getFormatProperties(format);
@@ -609,11 +672,24 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
     return result;
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
-                                               const VideoCore::ImageViewInfo& info,
-                                               bool discard_contents) {
+                                              const VideoCore::ImageViewInfo& info,
+                                              bool discard_contents, bool readonly_depth) {
     auto& original = *lookup(id, 0);
     auto& e = Get(id, info.range.base.level, discard_contents);
     const bool depth = original.info.props.is_depth;
+    if (depth && readonly_depth) {
+        constexpr auto layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+        if (e.layout != layout) {
+            Transition(e, original.aspect_mask, layout,
+                       vk::PipelineStageFlagBits2::eAllGraphics |
+                           vk::PipelineStageFlagBits2::eComputeShader,
+                       vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                           vk::AccessFlagBits2::eShaderSampledRead);
+        }
+        auto attachment_info = info;
+        attachment_info.is_storage = true; // include stencil in attachment views
+        return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};
+    }
     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                               : vk::ImageLayout::eColorAttachmentOptimal;
     // Consecutive draws can stay in the same render pass.
@@ -629,8 +705,51 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
     attachment_info.is_storage = true; // include stencil in attachment views
     return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};
 }
+SceneTargets::Target SceneTargets::StorageWrite(VideoCore::ImageId id,
+                                                const VideoCore::ImageViewInfo& info,
+                                                vk::PipelineStageFlags2 stages,
+                                                vk::AccessFlags2 access) {
+    auto& original = *lookup(id, 0);
+    auto& e = Get(id, info.range.base.level, /*discard_contents=*/true);
+    Transition(e, original.aspect_mask, vk::ImageLayout::eGeneral, stages, access);
+    e.state.ProxyWrite();
+    return {e.image, View(e, original, info), e.layout, e.image.image_ci.usage};
+}
+bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, u32 src_level, VideoCore::ImageId dst_id,
+                             u32 dst_level) {
+    auto* src_orig = lookup(src_id, 0);
+    auto* dst_orig = lookup(dst_id, 0);
+    if (!src_orig || !dst_orig || !ProxyCurrent(*src_orig, src_level, 1u) || !Eligible(*dst_orig)) {
+        return false;
+    }
+    auto& src_e = *entries.find(Key(src_orig->image_uid, src_level))->second;
+    auto& dst_e = Get(dst_id, dst_level, /*discard_contents=*/true);
+    const auto s_ext = src_e.image.image_ci.extent;
+    const auto d_ext = dst_e.image.image_ci.extent;
+    if (s_ext.width != d_ext.width || s_ext.height != d_ext.height) {
+        return false;
+    }
+    Transition(src_e, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferSrcOptimal,
+               vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+    Transition(dst_e, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferDstOptimal,
+               vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+    const vk::ImageCopy region{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+        .srcOffset = {0, 0, 0},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+        .dstOffset = {0, 0, 0},
+        .extent = {s_ext.width, s_ext.height, 1u},
+    };
+    scheduler.Record([src = vk::Image(src_e.image), dst = vk::Image(dst_e.image),
+                      region](vk::CommandBuffer cmd) {
+        cmd.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
+                      vk::ImageLayout::eTransferDstOptimal, region);
+    });
+    dst_e.state.ProxyWrite();
+    return true;
+}
 bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 levels) const {
-    if (copying || !image.scene_proxy || image.info.props.is_depth || levels != 1) {
+    if (copying || !image.scene_proxy || levels != 1) {
         return false;
     }
     const auto it = entries.find(Key(image.image_uid, level));
@@ -638,6 +757,17 @@ bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 le
 }
 vk::ImageLayout SceneTargets::PrepareSample(const VideoCore::Image& image, u32 level) {
     auto& e = *entries.find(Key(image.image_uid, level))->second;
+    if (image.info.props.is_depth) {
+        constexpr auto layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+        if (e.layout != layout) {
+            Transition(e, image.aspect_mask, layout,
+                       vk::PipelineStageFlagBits2::eAllGraphics |
+                           vk::PipelineStageFlagBits2::eComputeShader,
+                       vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                           vk::AccessFlagBits2::eShaderSampledRead);
+        }
+        return layout;
+    }
     constexpr auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     if (e.layout != layout) {
         Transition(e, image.aspect_mask, layout,

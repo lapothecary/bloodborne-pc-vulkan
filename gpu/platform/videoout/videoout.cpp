@@ -11,6 +11,7 @@
 #include "core/libraries/libs.h"
 #include "platform/errors.h"
 #include "platform/interrupts.h"
+#include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
 #include "platform/videoout/display.h"
 #include "platform/videoout/videoout.h"
@@ -63,7 +64,15 @@ s32 AddEvent(s64 eq, s32 handle, void* udata, InternalEvent ident, bool vblank) 
     event.flags = Event::Add;
     event.udata = udata;
     queue->Add(event);
-    (vblank ? port->vblank_queues : port->flip_queues).push_back(eq);
+    if (vblank) {
+        {
+            std::scoped_lock lock{port->vblank_mutex};
+            port->vblank_queues.push_back(eq);
+        }
+        display->WakeVblank();
+    } else {
+        port->flip_queues.push_back(eq);
+    }
     return BbErr::Ok;
 }
 
@@ -78,8 +87,12 @@ s32 DeleteEvent(s64 eq, s32 handle, InternalEvent ident, bool vblank) {
     }
     // (shadPS4 removed the event with the port handle as its ident: the event stayed.)
     queue->Remove(u64(ident), Event::VideoOut);
-    auto& queues = vblank ? port->vblank_queues : port->flip_queues;
-    std::erase(queues, eq);
+    if (vblank) {
+        std::scoped_lock lock{port->vblank_mutex};
+        std::erase(port->vblank_queues, eq);
+    } else {
+        std::erase(port->flip_queues, eq);
+    }
     return BbErr::Ok;
 }
 
@@ -147,6 +160,9 @@ s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
         if (std::exchange(reported, rate) != rate) {
             std::printf("VideoOut: flip rate %d asked, %d forced (BB_FLIP_RATE)\n", rate, port->flip_rate);
         }
+    }
+    if (port->flip_rate != 0) {
+        display->WakeVblank();
     }
     return BbErr::Ok;
 }
@@ -248,6 +264,17 @@ s32 PS4_SYSV_ABI sceVideoOutGetVblankStatus(s32 handle, VblankStatus* status) {
         return ErrorInvalidHandle;
     }
     std::scoped_lock lock{port->vblank_mutex};
+    if (port->vblank_parked) {
+        const u64 now_ns = BbFrameRate::NowMonotonicNs();
+        const u64 elapsed_ns =
+            (now_ns > port->vblank_park_epoch_ns) ? (now_ns - port->vblank_park_epoch_ns) : 0ull;
+        const u64 ticks = (elapsed_ns * u64(port->vblank_hz_cached)) / 1'000'000'000ull;
+        *status = port->vblank_status;
+        status->count = port->vblank_park_base_count + ticks;
+        status->process_time = Libraries::Kernel::sceKernelGetProcessTime();
+        status->tsc = Libraries::Kernel::sceKernelReadTsc();
+        return BbErr::Ok;
+    }
     *status = port->vblank_status;
     return BbErr::Ok;
 }
@@ -284,9 +311,14 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
     if (!port) {
         return ErrorInvalidHandle;
     }
-    std::unique_lock lock{port->vblank_mutex};
-    const u64 count = port->vblank_status.count;
-    port->vblank_cv.wait(lock, [&] { return port->vblank_status.count != count; });
+    port->vblank_waiters.fetch_add(1u, std::memory_order_acq_rel);
+    display->WakeVblank();
+    {
+        std::unique_lock lock{port->vblank_mutex};
+        const u64 count = port->vblank_status.count;
+        port->vblank_cv.wait(lock, [&] { return port->vblank_status.count != count; });
+    }
+    port->vblank_waiters.fetch_sub(1u, std::memory_order_acq_rel);
     return BbErr::Ok;
 }
 

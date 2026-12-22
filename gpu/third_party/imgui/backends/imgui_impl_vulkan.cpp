@@ -290,12 +290,20 @@ struct ImGui_ImplVulkan_Data
     ImVector<VkFormat>          PipelineRenderingCreateInfoColorAttachmentFormats; // Deep copy of format array
 
     // Texture management
+    struct RetiredUpload
+    {
+        VkCommandBuffer         CommandBuffer;
+        VkFence                 Fence;
+        VkBuffer                Buffer;
+        VkDeviceMemory          Memory;
+    };
     VkSampler                   SamplerLinear;
     VkSampler                   SamplerNearest;
     VkDescriptorSet             SamplerLinearDS;
     VkDescriptorSet             SamplerNearestDS;
     VkCommandPool               TexCommandPool;
     VkCommandBuffer             TexCommandBuffer;
+    ImVector<RetiredUpload>     RetiredUploads;
 
     // Render buffers for main window
     ImGui_ImplVulkan_WindowRenderBuffers MainWindowRenderBuffers;
@@ -932,10 +940,46 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
         ImGui_ImplVulkan_DestroyTexture(tex);
 }
 
+static void ImGui_ImplVulkan_ReapRetiredUploads(ImGui_ImplVulkan_Data* bd, bool wait_all)
+{
+    if (bd == nullptr || bd->RetiredUploads.Size == 0)
+        return;
+    ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
+    int write_idx = 0;
+    for (int i = 0; i < bd->RetiredUploads.Size; ++i)
+    {
+        ImGui_ImplVulkan_Data::RetiredUpload& u = bd->RetiredUploads[i];
+        VkResult r = vkWaitForFences(v->Device, 1, &u.Fence, VK_TRUE, wait_all ? UINT64_MAX : 0);
+        if (r == VK_SUCCESS)
+        {
+            if (u.CommandBuffer != VK_NULL_HANDLE)
+                vkFreeCommandBuffers(v->Device, bd->TexCommandPool, 1, &u.CommandBuffer);
+            if (u.Fence != VK_NULL_HANDLE)
+                vkDestroyFence(v->Device, u.Fence, v->Allocator);
+            if (u.Buffer != VK_NULL_HANDLE)
+                vkDestroyBuffer(v->Device, u.Buffer, v->Allocator);
+            if (u.Memory != VK_NULL_HANDLE)
+                vkFreeMemory(v->Device, u.Memory, v->Allocator);
+        }
+        else
+        {
+            if (write_idx != i)
+                bd->RetiredUploads[write_idx] = u;
+            ++write_idx;
+        }
+    }
+    bd->RetiredUploads.resize(write_idx);
+}
+
 static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& textures)
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
-    if (bd == nullptr || textures.Size == 0)
+    if (bd == nullptr)
+        return;
+
+    // Non-blocking reap of previously submitted staging uploads whose GPU copy already completed.
+    ImGui_ImplVulkan_ReapRetiredUploads(bd, false);
+    if (textures.Size == 0)
         return;
 
     struct PendingUpload
@@ -977,14 +1021,14 @@ static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& tex
         }
     }
 
-    if (pending.Size == 1)
-    {
-        ImGui_ImplVulkan_UpdateTexture(pending[0].Tex);
-    }
-    else if (pending.Size > 1 && total_upload_size > 0)
+    if (pending.Size >= 1 && total_upload_size > 0)
     {
         ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
         VkResult err;
+
+        // Bound peak in-flight staging batches if uploads arrive back-to-back without draining.
+        if (bd->RetiredUploads.Size >= 16)
+            ImGui_ImplVulkan_ReapRetiredUploads(bd, true);
 
         // 1. Create VkImage + VkImageView + VkDescriptorSet for every WantCreate texture.
         for (const PendingUpload& item : pending)
@@ -1084,13 +1128,22 @@ static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& tex
             vkUnmapMemory(v->Device, upload_buffer_memory);
         }
 
-        // 4. Record ALL copies & barriers in ONE command buffer, submit ONCE, wait on ONE fence.
-        err = vkResetCommandPool(v->Device, bd->TexCommandPool, 0);
-        check_vk_result(err);
+        // 4. Record ALL copies & barriers in a dedicated one-time command buffer, submit ONCE on
+        //    v->Queue, and retire staging cleanup asynchronously via fence (zero CPU stall!).
+        VkCommandBuffer upload_cmd = VK_NULL_HANDLE;
+        {
+            VkCommandBufferAllocateInfo alloc_info = {};
+            alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            alloc_info.commandPool = bd->TexCommandPool;
+            alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            alloc_info.commandBufferCount = 1;
+            err = vkAllocateCommandBuffers(v->Device, &alloc_info, &upload_cmd);
+            check_vk_result(err);
+        }
         VkCommandBufferBeginInfo begin_info = {};
         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin_info.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        err = vkBeginCommandBuffer(bd->TexCommandBuffer, &begin_info);
+        err = vkBeginCommandBuffer(upload_cmd, &begin_info);
         check_vk_result(err);
 
         ImVector<VkImageMemoryBarrier> pre_barriers;
@@ -1106,7 +1159,7 @@ static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& tex
             VkImageMemoryBarrier& pre = pre_barriers[i];
             pre = {};
             pre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            pre.srcAccessMask = item.WasWantCreate ? 0 : VK_ACCESS_SHADER_READ_BIT;
+            pre.srcAccessMask = item.WasWantCreate ? 0 : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             pre.oldLayout = item.WasWantCreate ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             pre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1142,8 +1195,8 @@ static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& tex
         upload_barrier.offset = 0;
         upload_barrier.size = total_upload_size;
 
-        vkCmdPipelineBarrier(bd->TexCommandBuffer,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+        vkCmdPipelineBarrier(upload_cmd,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &upload_barrier,
                              (uint32_t)pre_barriers.Size, pre_barriers.Data);
 
@@ -1159,15 +1212,15 @@ static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& tex
             region.imageExtent.depth = 1;
             region.imageOffset.x = item.X;
             region.imageOffset.y = item.Y;
-            vkCmdCopyBufferToImage(bd->TexCommandBuffer, upload_buffer, backend_tex->Image,
+            vkCmdCopyBufferToImage(upload_cmd, upload_buffer, backend_tex->Image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         }
 
-        vkCmdPipelineBarrier(bd->TexCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vkCmdPipelineBarrier(upload_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
                              (uint32_t)post_barriers.Size, post_barriers.Data);
 
-        err = vkEndCommandBuffer(bd->TexCommandBuffer);
+        err = vkEndCommandBuffer(upload_cmd);
         check_vk_result(err);
 
         VkFence fence = VK_NULL_HANDLE;
@@ -1179,22 +1232,28 @@ static void ImGui_ImplVulkan_UpdateTexturesBatched(ImVector<ImTextureData*>& tex
         VkSubmitInfo end_info = {};
         end_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         end_info.commandBufferCount = 1;
-        end_info.pCommandBuffers = &bd->TexCommandBuffer;
+        end_info.pCommandBuffers = &upload_cmd;
         err = vkQueueSubmit(v->Queue, 1, &end_info, fence);
         check_vk_result(err);
 
-        err = vkWaitForFences(v->Device, 1, &fence, VK_TRUE, UINT64_MAX);
-        check_vk_result(err);
-        vkDestroyFence(v->Device, fence, v->Allocator);
-        vkDestroyBuffer(v->Device, upload_buffer, v->Allocator);
-        vkFreeMemory(v->Device, upload_buffer_memory, v->Allocator);
+        ImGui_ImplVulkan_Data::RetiredUpload retired{};
+        retired.CommandBuffer = upload_cmd;
+        retired.Fence = fence;
+        retired.Buffer = upload_buffer;
+        retired.Memory = upload_buffer_memory;
+        bd->RetiredUploads.push_back(retired);
 
         for (const PendingUpload& item : pending)
             item.Tex->SetStatus(ImTextureStatus_OK);
     }
 
-    for (ImTextureData* tex : destroys)
-        ImGui_ImplVulkan_DestroyTexture(tex);
+    if (destroys.Size > 0)
+    {
+        if (bd->RetiredUploads.Size > 0)
+            ImGui_ImplVulkan_ReapRetiredUploads(bd, true);
+        for (ImTextureData* tex : destroys)
+            ImGui_ImplVulkan_DestroyTexture(tex);
+    }
 }
 
 void ImGui_ImplVulkan_FlushPendingTextures()
@@ -1532,6 +1591,10 @@ void    ImGui_ImplVulkan_DestroyDeviceObjects()
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
     ImGui_ImplVulkan_DestroyWindowRenderBuffers(v->Device, &bd->MainWindowRenderBuffers, v->Allocator);
+
+    // Reap all asynchronously submitted texture uploads before destroying textures & command pool.
+    ImGui_ImplVulkan_ReapRetiredUploads(bd, true);
+    bd->RetiredUploads.clear();
 
     // Destroy all textures
     for (ImTextureData* tex : ImGui::GetPlatformIO().Textures)
