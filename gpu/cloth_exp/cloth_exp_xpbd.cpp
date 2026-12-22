@@ -196,7 +196,9 @@ struct XpbdColliderSnapshot {
 };
 
 struct XpbdInstanceState {
-    std::mutex instance_mtx;
+    // Recursive because `Xpbd_Simulate` invokes `ClothExp_SprjWindAction_apply` ->
+    // `Xpbd_CopyParticleVelocities` re-entrantly on the same Havok worker thread.
+    std::recursive_mutex instance_mtx;
     const u8* sim_data = nullptr;
     std::int32_t n_part = 0;
     bool initialized = false;
@@ -3348,7 +3350,7 @@ void Xpbd_RecordMoveParticles(const u8* move_op, u8* sim, const u8* ref_buf) noe
     }
 
     auto st = GetOrCreateXpbdState(sim);
-    std::lock_guard<std::mutex> lk(st->instance_mtx);
+    std::lock_guard<std::recursive_mutex> lk(st->instance_mtx);
     EnsureParticlesAllocatedLocked(*st, sim_data, n_part, cur_pos);
 
     const std::int32_t count = *reinterpret_cast<const std::int32_t*>(move_op + 0x28);
@@ -3409,7 +3411,7 @@ bool Xpbd_CopyParticleVelocities(const u8* sim, __m128* out_vel, std::int32_t ma
         }
         st = it->second;
     }
-    std::lock_guard<std::mutex> lk(st->instance_mtx);
+    std::lock_guard<std::recursive_mutex> lk(st->instance_mtx);
     if (!st->initialized) {
         return false;
     }
@@ -3526,7 +3528,7 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
     }
 
     auto st = GetOrCreateXpbdState(sim);
-    std::lock_guard<std::mutex> lk(st->instance_mtx);
+    std::lock_guard<std::recursive_mutex> lk(st->instance_mtx);
     EnsureParticlesAllocatedLocked(*st, sim_data, n_part, cur_pos_f);
     CompileXpbdTopologyLocked(*st, op, sim, ctx);
 
