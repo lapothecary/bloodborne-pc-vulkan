@@ -195,10 +195,10 @@ void EmitNvMarker(u64 present_id, vk::LatencyMarkerNV marker) {
     if (mode == BbSettings::LowLatencyOff) {
         return;
     }
-    // Timed shared lock serializes vkSetLatencyMarkerNV against externally synchronized
-    // vkAcquireNextImageKHR / vkQueuePresentKHR on bb:Present without ever stalling main or
-    // bb:VkRecorder if acquire blocks during FIFO/minimize.
-    std::shared_lock lock{g_swapchain_mutex, std::chrono::milliseconds(2)};
+    // Non-blocking try_to_lock: never stall MOMainThread (2x back-to-back = 4 ms) or
+    // bb:VkRecorder (2x = 4 ms) behind vkAcquireNextImageKHR / vkQueuePresentKHR on bb:Present.
+    // Dropping an occasional telemetry marker during present is vastly better than a 2-4 ms hitch.
+    std::shared_lock lock{g_swapchain_mutex, std::try_to_lock};
     if (!lock.owns_lock() || !g_device || !g_swapchain) {
         return;
     }
@@ -424,7 +424,10 @@ void DetachSwapchain() {
 }
 
 ScopedSwapchainAccess::ScopedSwapchainAccess() noexcept {
-    if (g_backend.load(std::memory_order_relaxed) == BbSettings::LowLatencyBackendNvReflex) {
+    if (g_backend.load(std::memory_order_relaxed) == BbSettings::LowLatencyBackendNvReflex &&
+        EffectiveMode(BbSettings::LowLatencyBackendNvReflex,
+                      BbSettings::Get().low_latency.load(std::memory_order_relaxed)) !=
+            BbSettings::LowLatencyOff) {
         g_swapchain_mutex.lock();
         locked = true;
     }
@@ -727,12 +730,16 @@ u64 BeginSimulationFrame(bool loading_burst) {
         }
     }
     g_active_sim_id.store(id, std::memory_order_release);
-    {
+    const int backend = g_backend.load(std::memory_order_acquire);
+    const bool ll_active =
+        backend != BbSettings::LowLatencyBackendNone &&
+        EffectiveMode(backend, BbSettings::Get().low_latency.load(std::memory_order_relaxed)) !=
+            BbSettings::LowLatencyOff;
+    if (ll_active || BbStats::HudTelemetryActive()) {
         std::scoped_lock lk{g_sim_start_mutex};
         g_sim_starts[id % g_sim_starts.size()] = FrameSimStart{.id = id, .start_ns = now_ns};
     }
 
-    const int backend = g_backend.load(std::memory_order_acquire);
     if (backend == BbSettings::LowLatencyBackendNone) {
         return id;
     }
@@ -802,6 +809,13 @@ u64 LookupFrameStartNs(u64 present_id) noexcept {
     if (present_id == 0) {
         return 0ull;
     }
+    const int backend = g_backend.load(std::memory_order_relaxed);
+    if ((backend == BbSettings::LowLatencyBackendNone ||
+         EffectiveMode(backend, BbSettings::Get().low_latency.load(std::memory_order_relaxed)) ==
+             BbSettings::LowLatencyOff) &&
+        !BbStats::HudTelemetryActive()) {
+        return 0ull;
+    }
     std::scoped_lock lk{g_sim_start_mutex};
     const auto& entry = g_sim_starts[present_id % g_sim_starts.size()];
     return (entry.id == present_id) ? entry.start_ns : 0ull;
@@ -825,6 +839,12 @@ void MarkRenderSubmitEnd(u64 present_id) {
 
 void RecordFrameGpuWork(u64 present_id, vk::Semaphore timeline_sema, u64 timeline_value) {
     if (present_id == 0 || !timeline_sema) {
+        return;
+    }
+    const int backend = g_backend.load(std::memory_order_relaxed);
+    if (backend == BbSettings::LowLatencyBackendNone ||
+        EffectiveMode(backend, BbSettings::Get().low_latency.load(std::memory_order_relaxed)) ==
+            BbSettings::LowLatencyOff) {
         return;
     }
     std::scoped_lock lk{g_gpu_work_mutex};

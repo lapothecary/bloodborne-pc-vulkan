@@ -2281,7 +2281,17 @@ void sub_22958d0(void* pSelf, void* pOwner) {
     selfBytes[0x78b4] = 1;
     *reinterpret_cast<uint32_t*>(selfBytes + 0x78b8) = 0;
     selfBytes[0x78bc] = 0;
-    selfBytes[0x78bd] = 0;
+    {
+        // Stock PS4 sets `+0x78bd = 0` (static render-queue chunks, ~48 chunks / ~240 Stage A/B
+        // tasks in Cathedral Ward; MainSpin on `0x294a400` is already 0.05 ms). Enabling task
+        // stealing globally (`+0x78bd = 1`) nearly doubles `0x294a400` chunk/TLSF contexts
+        // (48 -> 88) and Stage A/B task count (240 -> 359), turning Stage A/B into the uncapped
+        // bottleneck on 6-core CPUs (`GnmWait` 0.21 -> 1.31 ms). Keep stock `0` by default (giant
+        // `0x3e/0` and `0x3e/5` tail runs >= 40 items are still split cleanly into static chunks by
+        // `GameEngine_RenderQueue_Partition`), and allow `BB_GX_TASK_STEALING=1` for A/B testing.
+        const char* env_steal = std::getenv("BB_GX_TASK_STEALING");
+        selfBytes[0x78bd] = (env_steal && env_steal[0] == '1') ? 1 : 0;
+    }
     *reinterpret_cast<uint32_t*>(selfBytes + 0x78be) = 0x01010101u;
     *reinterpret_cast<uint16_t*>(selfBytes + 0x78c2) = 0x0100u;
 

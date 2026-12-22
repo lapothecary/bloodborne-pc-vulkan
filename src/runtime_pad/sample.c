@@ -17,11 +17,15 @@ int runtime_pad_steam_only(void) { return atomic_load_explicit(&steam_only_now,m
 
 static int steam_pad_only(SDL_Gamepad *g) {
     static int env_mode=-2; /* -1 = auto, 0 = force off (keep KBM), 1 = force on (pad only) */
+    static int via_steam_cached=-1;
+    static SDL_Gamepad *cached_pad=NULL;
+    static int cached_result=0;
     if (env_mode==-2) {
         const char *e=bb_env("BB_DECK_DESKTOP_INPUT");
         env_mode=(e && e[0]=='1') ? 0 : (e && e[0]=='0') ? 1 : -1;
     }
     if (env_mode==0 || !g) return 0;
+    if (g==cached_pad) return cached_result;
     const char *name=SDL_GetGamepadName(g);
     const int is_deck=name && strstr(name,"Steam Deck")!=NULL;
     const int is_sc=name && strstr(name,"Steam Controller")!=NULL;
@@ -33,16 +37,19 @@ static int steam_pad_only(SDL_Gamepad *g) {
          * Layout with the game's own controller profile, so keyboard & mouse events are 100%
          * intentional (physical KBM or Steam Input custom hotkey bindings). On Windows desktop,
          * never silence the user's keyboard/mouse for an external Steam Controller (refs #42). */
-        const int via_steam=(getenv("SteamGameId") && *getenv("SteamGameId")) ||
-                            (getenv("SteamAppId") && *getenv("SteamAppId")) ||
-                            (getenv("SteamOverlayGameId") && *getenv("SteamOverlayGameId")) ||
-                            (getenv("STEAM_COMPAT_APP_ID") && *getenv("STEAM_COMPAT_APP_ID"));
+        if (via_steam_cached<0) {
+            const char *s1=getenv("SteamGameId"), *s2=getenv("SteamAppId"),
+                       *s3=getenv("SteamOverlayGameId"), *s4=getenv("STEAM_COMPAT_APP_ID");
+            via_steam_cached=((s1 && *s1) || (s2 && *s2) || (s3 && *s3) || (s4 && *s4)) ? 1 : 0;
+        }
 #ifdef _WIN32
-        steam=!via_steam && is_deck;
+        steam=!via_steam_cached && is_deck;
 #else
-        steam=!via_steam && (is_deck || is_sc);
+        steam=!via_steam_cached && (is_deck || is_sc);
 #endif
     }
+    cached_pad=g;
+    cached_result=steam;
     static int told;
     if (steam && !told) {
         told=1;
@@ -116,7 +123,7 @@ static void sample_host(PadData *d) {
                               ? (float)(d->timestamp-motion.last_us)*1e-6f : 0.0f;
     motion.last_us=d->timestamp;
     motion.shaking=0;
-    SDL_Gamepad *g=current_gamepad();
+    SDL_Gamepad *g=current_gamepad(d->timestamp);
     if (!__atomic_load_n(&bindings_ready,__ATOMIC_RELAXED)) {
         load_bindings();
         __atomic_store_n(&bindings_ready,1,__ATOMIC_RELAXED);
@@ -133,15 +140,16 @@ static void sample_host(PadData *d) {
     static int prev_mouse_active=0;
     const SDL_MouseButtonFlags raw_mouse=
         SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
+    const bool *raw_k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     if (bbgpu_overlay_captures_input()) {
         filter_captured_mouse_buttons(raw_mouse,0,&mouse_capture_mask,&prev_mouse_active);
         memset(&map_hold,0,sizeof(map_hold));
         memset((void *)key_latch,0,sizeof(key_latch));
+        options_press_mode=(raw_k && key_down(raw_k,IN_OPTIONS)) ? 3 : 0;
         reset_gameplay_hotkeys();
         apply_mouse_look(d,0,0,d->timestamp,0);
         return;
     } /* menu open: neutral input */
-    const bool *raw_k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     const bool *k=raw_k;
     raw_keyboard_state=raw_k;
     const int pad_only=steam_pad_only(g);
@@ -225,9 +233,8 @@ static void sample_host(PadData *d) {
                          (mouse_buttons!=0));
     for (int i=0;i<IN_COUNT && !keyboard_active;++i) keyboard_active=key_down(k,i);
     prompt_note(g,pad_active,keyboard_active);
-    apply_keyboard(d,k,g); /* the bound mouse buttons & gameplay hotkeys too */
+    apply_keyboard(d,k,g); /* the bound mouse buttons, video_skip & gameplay hotkeys too */
     raw_keyboard_state=NULL;
-    video_skip(d,k);
     if (motion_on()) {
         motion_from_desktop(d,k,&mouse_dx,&mouse_dy,captured);
         motion_report(d,motion_dt);

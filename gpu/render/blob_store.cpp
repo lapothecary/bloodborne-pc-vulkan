@@ -58,7 +58,15 @@ void BlobStore::Open() {
         }
     }
     writer = std::jthread([this](std::stop_token stop) { Writer(stop); });
+    preload_done.store(false, std::memory_order_release);
     opened = true;
+}
+
+void BlobStore::FinishPreload() {
+    preload_done.store(true, std::memory_order_release);
+    std::unique_lock lk{cache_mutex};
+    meta_cache.clear();
+    meta_cache.rehash(0);
 }
 
 void BlobStore::Flush() {
@@ -97,11 +105,11 @@ bool BlobStore::Save(BlobType type, const std::string& name, std::vector<u8>&& d
         std::string filename = name + Extension(type);
         std::unique_lock lk{cache_mutex};
         known_files.insert(filename);
-        if (type == BlobType::ShaderMeta) {
+        if (type == BlobType::ShaderMeta && !preload_done.load(std::memory_order_acquire)) {
             meta_cache[std::move(filename)] = data;
         }
     }
-    return Queue(PathOf(type, name), {}, &data);
+    return QueueBytes(PathOf(type, name), std::move(data));
 }
 
 bool BlobStore::Save(BlobType type, const std::string& name, std::vector<u32>&& data) {
@@ -113,15 +121,21 @@ bool BlobStore::Save(BlobType type, const std::string& name, std::vector<u32>&& 
         std::unique_lock lk{cache_mutex};
         known_files.insert(std::move(filename));
     }
-    return Queue(PathOf(type, name),
-                 {reinterpret_cast<const u8*>(data.data()), data.size() * sizeof(u32)},
-                 nullptr);
+    return QueueWords(PathOf(type, name), std::move(data));
 }
 
-bool BlobStore::Queue(std::filesystem::path path, std::span<const u8> bytes,
-                      std::vector<u8>* owned) {
-    Write write{std::move(path), owned ? std::move(*owned)
-                                       : std::vector<u8>(bytes.begin(), bytes.end())};
+bool BlobStore::QueueBytes(std::filesystem::path path, std::vector<u8>&& data) {
+    Write write{std::move(path), std::move(data), {}};
+    {
+        std::scoped_lock lk{mutex};
+        queue.push_back(std::move(write));
+    }
+    cv.notify_one();
+    return true;
+}
+
+bool BlobStore::QueueWords(std::filesystem::path path, std::vector<u32>&& data) {
+    Write write{std::move(path), {}, std::move(data)};
     {
         std::scoped_lock lk{mutex};
         queue.push_back(std::move(write));
@@ -160,7 +174,13 @@ void BlobStore::WriteFile(const Write& write) {
     bool written = false;
     {
         const IOFile file{temp, FileAccessMode::Create};
-        written = file.IsOpen() && file.Write(write.bytes) == write.bytes.size();
+        if (file.IsOpen()) {
+            if (!write.words.empty()) {
+                written = file.Write(write.words) == write.words.size();
+            } else {
+                written = file.Write(write.bytes) == write.bytes.size();
+            }
+        }
     }
     std::error_code ec;
     if (written) {
@@ -207,7 +227,8 @@ void BlobStore::LoadInto(BlobType type, const std::string& name, std::vector<T>&
     if (!data.empty()) {
         file.Read(data);
     }
-    if (cache_meta_memory && type == BlobType::ShaderMeta && !data.empty()) {
+    if (cache_meta_memory && type == BlobType::ShaderMeta && !data.empty() &&
+        !preload_done.load(std::memory_order_acquire)) {
         std::vector<u8> copy(data.size() * sizeof(T));
         std::memcpy(copy.data(), data.data(), copy.size());
         std::unique_lock lk{cache_mutex};

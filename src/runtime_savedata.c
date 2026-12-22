@@ -83,8 +83,23 @@ static int is_bloodborne_title(const char *id) {
     for (size_t i=0;i<sizeof(ids)/sizeof(*ids);++i) if (!strcmp(id,ids[i])) return 1;
     return 0;
 }
+static int savedata_sound_hack_off(void) {
+    static int off = -1;
+    if (off < 0) off = bb_env_off("BB_SOUND_HACK") ? 1 : 0;
+    return off;
+}
+static int savedata_fast_load_on(void) {
+    static int on = -1;
+    if (on < 0) on = !bb_env_off("BB_FAST_LOAD") ? 1 : 0;
+    return on;
+}
+static int savedata_auto_backup_off(void) {
+    static int off = -1;
+    if (off < 0) off = bb_env_off("BB_SAVE_AUTO_BACKUP") ? 1 : 0;
+    return off;
+}
 static void ensure_bloodborne_sound_flag_file(const char *path, int log_change) {
-    if (bb_env_off("BB_SOUND_HACK") || !path || !*path) return;
+    if (savedata_sound_hack_off() || !path || !*path) return;
     FILE *f=fopen(path,"r+b");
     if (!f) return;
     int old=fseek(f,0x204E,SEEK_SET) ? EOF : fgetc(f);
@@ -99,7 +114,7 @@ static void ensure_bloodborne_sound_flag_file(const char *path, int log_change) 
 }
 static void bloodborne_sound_hack(void) {
     static const char *const ids[]={"CUSA00207","CUSA00208","CUSA00299","CUSA00900","CUSA01363","CUSA03014","CUSA03023","CUSA03173","CUSA03179"};
-    if (bb_env_off("BB_SOUND_HACK")) return;
+    if (savedata_sound_hack_off()) return;
     if (strcmp(title_id,"UNKNOWN") && !is_bloodborne_title(title_id)) return;
     char users[700];
     snprintf(users,sizeof(users),"%s/savedata",runtime_file_user_dir());
@@ -183,7 +198,7 @@ static int write_atomic(const char *path, const void *data, size_t size) {
     char temp[760]; snprintf(temp,sizeof(temp),"%s.bbtmp",path);
     FILE *f=fopen(temp,"wb");
     if (!f) return -1;
-    const int fast=!bb_env_off("BB_FAST_LOAD");
+    const int fast=savedata_fast_load_on();
     if (fast) {
         int ok=fwrite(data,1,size,f)==size && !fflush(f);
 #ifndef _WIN32
@@ -356,25 +371,60 @@ static void copy_dir_incremental(const char *src_dir, const char *dst_dir, int f
     closedir(d);
 }
 
-static void *safepoint_worker(void *arg) {
-    SafepointJob *job=(SafepointJob *)arg;
-    char root_dir[800], bdir[860], bmeta[880], meta_json[860];
-    snprintf(root_dir,sizeof(root_dir),"%s/savedata_backups/auto_safepoint",runtime_file_user_dir());
-    snprintf(bdir,sizeof(bdir),"%s/%s",root_dir,job->dir_name);
-    snprintf(bmeta,sizeof(bmeta),"%s/%s.sce_sys",root_dir,job->dir_name);
-    snprintf(meta_json,sizeof(meta_json),"%s/meta.json",root_dir);
-    copy_dir_incremental(job->host,bdir,job->force_all);
-    copy_dir_incremental(job->meta,bmeta,job->force_all);
-    struct tm tm_buf;
-    localtime_r(&job->stamp,&tm_buf);
-    char ts[64]="unknown";
-    strftime(ts,sizeof(ts),"%Y-%m-%d %H:%M:%S",&tm_buf);
+static void remove_tree_bounded(const char *path, int depth) {
+    if (!path || !*path || depth > 4) return;
+    DIR *d=opendir(path);
+    if (!d) { unlink(path); return; }
+    struct dirent *e;
+    while ((e=readdir(d))!=NULL) {
+        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+        char child[1024];
+        snprintf(child,sizeof(child),"%s/%s",path,e->d_name);
+        struct stat st;
+        if (stat(child,&st)==0 && S_ISDIR(st.st_mode)) remove_tree_bounded(child,depth+1);
+        else unlink(child);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+static int cmp_str_asc(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void prune_rotating_history(const char *hist_root, int keep) {
+    if (keep < 1) keep = 1;
+    DIR *d=opendir(hist_root);
+    if (!d) return;
+    char *names[128];
+    int count=0;
+    struct dirent *e;
+    while ((e=readdir(d))!=NULL && count<128) {
+        if (e->d_name[0]=='.') continue;
+        /* Match YYYYMMDD-HHMMSS snapshots only so unrelated user files are untouched. */
+        if (strlen(e->d_name)!=15 || e->d_name[8]!='-') continue;
+        names[count++]=strdup(e->d_name);
+    }
+    closedir(d);
+    if (count > keep) {
+        qsort(names,(size_t)count,sizeof(names[0]),cmp_str_asc);
+        for (int i=0;i<count-keep;++i) {
+            char victim[1024];
+            snprintf(victim,sizeof(victim),"%s/%s",hist_root,names[i]);
+            remove_tree_bounded(victim,0);
+        }
+    }
+    for (int i=0;i<count;++i) free(names[i]);
+}
+
+static void write_safepoint_meta(const char *meta_json, const char *name, const char *type,
+                                 const char *ts) {
     char json[256];
     int jlen=snprintf(json,sizeof(json),
-                      "{\n  \"name\": \"Engine Auto-Safepoint\",\n  \"backup_type\": \"safepoint\",\n  \"timestamp\": \"%s\"\n}\n",
-                      ts);
+                      "{\n  \"name\": \"%s\",\n  \"backup_type\": \"%s\",\n  \"timestamp\": \"%s\"\n}\n",
+                      name,type,ts);
     if (jlen>0 && (size_t)jlen<sizeof(json)) {
-        char jtmp[880];
+        char jtmp[920];
         snprintf(jtmp,sizeof(jtmp),"%s.bbtmp",meta_json);
         FILE *fm=fopen(jtmp,"wb");
         if (fm) {
@@ -387,6 +437,47 @@ static void *safepoint_worker(void *arg) {
             }
         }
     }
+}
+
+static void *safepoint_worker(void *arg) {
+    SafepointJob *job=(SafepointJob *)arg;
+    char root_dir[800], bdir[860], bmeta[880], meta_json[860];
+    snprintf(root_dir,sizeof(root_dir),"%s/savedata_backups/auto_safepoint",runtime_file_user_dir());
+    snprintf(bdir,sizeof(bdir),"%s/%s",root_dir,job->dir_name);
+    snprintf(bmeta,sizeof(bmeta),"%s/%s.sce_sys",root_dir,job->dir_name);
+    snprintf(meta_json,sizeof(meta_json),"%s/meta.json",root_dir);
+    copy_dir_incremental(job->host,bdir,job->force_all);
+    copy_dir_incremental(job->meta,bmeta,job->force_all);
+    struct tm tm_buf;
+    localtime_r(&job->stamp,&tm_buf);
+    char ts[64]="unknown";
+    char stamp_dir[32]="00000000-000000";
+    strftime(ts,sizeof(ts),"%Y-%m-%d %H:%M:%S",&tm_buf);
+    strftime(stamp_dir,sizeof(stamp_dir),"%Y%m%d-%H%M%S",&tm_buf);
+    write_safepoint_meta(meta_json,"Engine Auto-Safepoint","safepoint",ts);
+
+    /* C6 (M3-3): Also maintain a rotating ring of timestamped snapshots under
+     * savedata_backups/auto_history/YYYYMMDD-HHMMSS/ (default 6 slots, BB_SAVE_BACKUP_KEEP)
+     * so corruption noticed after a subsequent autosave still has older clean snapshots. */
+    int keep=6;
+    const char *ek=getenv("BB_SAVE_BACKUP_KEEP");
+    if (ek && *ek) {
+        int v=atoi(ek);
+        if (v>=0 && v<=32) keep=v;
+    }
+    if (keep>0) {
+        char hist_root[800], hsnap[860], hdir[900], hmeta[920], hjson[900];
+        snprintf(hist_root,sizeof(hist_root),"%s/savedata_backups/auto_history",runtime_file_user_dir());
+        snprintf(hsnap,sizeof(hsnap),"%s/%s",hist_root,stamp_dir);
+        snprintf(hdir,sizeof(hdir),"%s/%s",hsnap,job->dir_name);
+        snprintf(hmeta,sizeof(hmeta),"%s/%s.sce_sys",hsnap,job->dir_name);
+        snprintf(hjson,sizeof(hjson),"%s/meta.json",hsnap);
+        copy_dir_incremental(job->host,hdir,1);
+        copy_dir_incremental(job->meta,hmeta,1);
+        write_safepoint_meta(hjson,"Engine Rotating Backup","auto_history",ts);
+        prune_rotating_history(hist_root,keep);
+    }
+
     if (job->force_all || bb_env_on("BB_VERBOSE_RUNTIME")) {
         printf("Runtime: auto safepoint backup updated in '%s'\n",bdir);
     }
@@ -399,7 +490,14 @@ static void *safepoint_worker(void *arg) {
 
 static void maybe_schedule_safepoint(const char *host, const char *meta, const char *dir_name) {
     if (!host || !*host || !dir_name || !*dir_name) return;
-    if (bb_env_off("BB_SAVE_AUTO_BACKUP")) return;
+    if (savedata_auto_backup_off()) return;
+    const time_t now=time(NULL);
+    pthread_mutex_lock(&safepoint_lock);
+    if (safepoint_in_flight || (safepoint_session_done && (now-safepoint_last_time)<35)) {
+        pthread_mutex_unlock(&safepoint_lock);
+        return;
+    }
+    pthread_mutex_unlock(&safepoint_lock);
     /* Only snapshot Bloodborne's main save container (userdata0010 present). */
     char u10[760];
     snprintf(u10,sizeof(u10),"%s/userdata0010",host);
@@ -419,7 +517,6 @@ static void maybe_schedule_safepoint(const char *host, const char *meta, const c
         }
         fclose(f);
     }
-    const time_t now=time(NULL);
     pthread_mutex_lock(&safepoint_lock);
     if (safepoint_in_flight) { pthread_mutex_unlock(&safepoint_lock); return; }
     if (safepoint_session_done &&

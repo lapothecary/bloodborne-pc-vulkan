@@ -12,6 +12,7 @@
 
 #include "buffers/direct_buffers.h"
 #include "cp/cp_diagnostics.h"
+#include "render/cpu2_opt.h"
 #include "render/direct_pso.h"
 #include "render/direct_states.h"
 #include "render/gcn_to_vk.h"
@@ -159,12 +160,17 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
         last_vp_jitter_ == r.draw_jitter;
 
     if (state_unchanged) [[likely]] {
-        dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+        const auto& gkey = pipeline->GetGraphicsKey();
+        dynamic_state.SetColorWriteMasks(gkey.write_masks);
         dynamic_state.SetAttachmentFeedbackLoopEnabled(r.attachment_feedback_loop);
+        dynamic_state.SetDepthClampEnable(
+            gkey.depth_clamp_enable &&
+            (!gkey.depth_clip_enable || r.instance.IsDepthClipEnableSupported()));
         if (dynamic_state.AnyDirty()) {
             dynamic_state.CommitWith(
                 r.instance.IsDepthBoundsSupported(), r.instance.IsDynamicColorWriteMaskSupported(),
                 r.instance.IsAttachmentFeedbackLoopLayoutSupported(),
+                r.instance.IsDynamicDepthClampEnableSupported(),
                 [&](auto&& command) { r.scheduler.Record(std::move(command)); });
         }
         ++total_.dyn_skips;
@@ -331,12 +337,17 @@ void NativeStreamConsumer::ApplyNativeDynamicState(
     const std::array<f32, 4> blend_c{cur_dyn_.blend_rgba[0], cur_dyn_.blend_rgba[1],
                                      cur_dyn_.blend_rgba[2], cur_dyn_.blend_rgba[3]};
     dynamic_state.SetBlendConstants(blend_c);
-    dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    const auto& gkey = pipeline->GetGraphicsKey();
+    dynamic_state.SetColorWriteMasks(gkey.write_masks);
     dynamic_state.SetAttachmentFeedbackLoopEnabled(r.attachment_feedback_loop);
+    dynamic_state.SetDepthClampEnable(
+        gkey.depth_clamp_enable &&
+        (!gkey.depth_clip_enable || r.instance.IsDepthClipEnableSupported()));
 
     dynamic_state.CommitWith(
         r.instance.IsDepthBoundsSupported(), r.instance.IsDynamicColorWriteMaskSupported(),
         r.instance.IsAttachmentFeedbackLoopLayoutSupported(),
+        r.instance.IsDynamicDepthClampEnableSupported(),
         [&](auto&& command) { r.scheduler.Record(std::move(command)); });
 
     // Invalidate legacy Rasterizer dynamic-state memo epochs so the next legacy DrawPacket
@@ -782,6 +793,18 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             const u32* smp_ptr = p;
             p += u32(bh.num_samplers);
             const auto* cb_ptr = reinterpret_cast<const bb_native_stream::NativeConstBinding*>(p);
+
+            // Software-prefetch native SRV fast-cache lines while CB binding runs (~100-200 cycles)
+            // so random 16-bit UID lookups hit L1 on small-L3 CPUs (6c i5-8400, Steam Deck).
+            if (bh.num_srvs != 0u && r.native_srv_fast_cache) [[likely]] {
+                const u32 pf_cnt = std::min<u32>(bh.num_srvs, 8u);
+                for (u32 k = 0; k < pf_cnt; ++k) {
+                    const u16 uid = static_cast<u16>(srv_ptr[k].dw7_tag & 0xFFFFu);
+                    if (uid != 0u) {
+                        __builtin_prefetch(&r.native_srv_fast_cache[uid], 0, 3);
+                    }
+                }
+            }
 
             // 2. Bind Buffers FIRST (exact Vulkan descriptor order: [buffers][images][samplers]).
             if (bh.num_cbs != 0u) {
@@ -1290,7 +1313,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
             } else {
             // Emit vertex & index buffers, push descriptors, bind pipeline (deduped), draw!
-            r.EmitVertexBuffers();
+            r.EmitVertexBuffers(pipeline->Handle());
             if (is_indexed) {
                 BB_SECTION(BDrawEmit);
                 r.EmitIndexBuffer();
@@ -1370,7 +1393,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             {
                 BB_SECTION(Kick);
                 r.ResetBindings(false);
-                r.scheduler.KickRecording();
+                r.scheduler.KickRecordingBatched();
             }
             drew = true;
             ++total_.native_draws;
@@ -1445,47 +1468,82 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         return false;
     }
 
-    const bool skip_cb_bind = (cur_cmode == Gcn::ColorControl::OperationMode::Disable);
-    const s32 num_cb_slots = std::bit_width(gkey.mrt_mask);
-    u8 active_cb_mask = 0u;
-    if (!skip_cb_bind) {
-        for (s32 cb = 0; cb < num_cb_slots; ++cb) {
-            if ((gkey.mrt_mask & (1u << cb)) != 0u && regs.color_buffers[cb] &&
-                regs.color_target_mask.GetMask(cb) != 0u) {
-                active_cb_mask |= static_cast<u8>(1u << cb);
-            }
-        }
-    }
-    const bool want_depth = (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-                            (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
-    const bool want_cb0_hint = (active_cb_mask == 0u) && want_depth && bool(regs.color_buffers[0]);
-    const u64 cur_targets_sig = ComputeNativeTargetsSig(
-        regs, r.liverpool->last_cb_extent.data(), r.liverpool->last_cb_uid.data(),
-        r.liverpool->last_db_extent, r.liverpool->last_db_uid, active_cb_mask, want_depth,
-        want_cb0_hint);
     const bool is_clear_draw = regs.depth_render_control.depth_clear_enable ||
                                regs.depth_render_control.stencil_clear_enable;
-    const u32 cur_cb_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw;
-    const u32 cur_msaa = u32(regs.aa_config.msaa_num_samples);
-    const bool cur_dwrite =
-        bool(regs.depth_control.depth_write_enable && !regs.depth_view.z_read_only);
-    const bool cur_wsten = regs.WritesStencil();
-    const bool cur_dvalid = regs.depth_buffer.DepthValid();
-    const bool cur_svalid = regs.depth_buffer.StencilValid();
-    const bool need_begin_pass =
-        !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SteadyPassMemo) ||
-        !r.native_stage_a_pass.valid || is_clear_draw ||
-        cur_cb_mask != r.native_stage_a_pass.cb_mask ||
-        gkey.mrt_mask != r.native_stage_a_pass.mrt_mask ||
-        u32(cur_cmode) != r.native_stage_a_pass.color_mode ||
-        cur_msaa != r.native_stage_a_pass.msaa_samples ||
-        cur_dwrite != r.native_stage_a_pass.depth_write ||
-        cur_wsten != r.native_stage_a_pass.writes_stencil ||
-        cur_dvalid != r.native_stage_a_pass.depth_valid ||
-        cur_svalid != r.native_stage_a_pass.stencil_valid ||
-        r.liverpool->last_cb_uid != r.native_stage_a_pass.cb_uid ||
-        r.liverpool->last_db_uid != r.native_stage_a_pass.db_uid ||
-        cur_targets_sig != r.native_stage_a_pass.targets_sig;
+    const u64 cur_ns_epoch = r.liverpool->pso_non_shader_epoch;
+    const bool steady_memo_on =
+        bb_native_stream::SubEnabled(bb_native_stream::kNsBit_SteadyPassMemo);
+    u8 active_cb_mask = 0u;
+    bool want_depth = false;
+    bool want_cb0_hint = false;
+    u64 cur_targets_sig = 0u;
+    u32 cur_cb_mask = 0u;
+    u32 cur_msaa = 0u;
+    bool cur_dwrite = false;
+    bool cur_wsten = false;
+    bool cur_dvalid = false;
+    bool cur_svalid = false;
+    bool need_begin_pass = true;
+    if (BbCpu2Opt::Enabled() && steady_memo_on && !batch_override && !is_clear_draw &&
+        r.native_stage_a_pass.valid &&
+        r.native_stage_a_pass.last_non_shader_epoch == cur_ns_epoch &&
+        gkey.mrt_mask == r.native_stage_a_pass.mrt_mask &&
+        r.liverpool->last_db_uid == r.native_stage_a_pass.db_uid &&
+        r.liverpool->last_db_extent.raw == r.native_stage_a_pass.db_extent_raw &&
+        r.liverpool->last_cb_uid == r.native_stage_a_pass.cb_uid &&
+        std::memcmp(r.liverpool->last_cb_extent.data(),
+                    r.native_stage_a_pass.cb_extent_raw.data(),
+                    sizeof(r.native_stage_a_pass.cb_extent_raw)) == 0) [[likely]] {
+        active_cb_mask = r.native_stage_a_pass.active_cb_mask;
+        want_depth = r.native_stage_a_pass.want_depth;
+        want_cb0_hint = r.native_stage_a_pass.want_cb0_hint;
+        cur_targets_sig = r.native_stage_a_pass.targets_sig;
+        cur_cb_mask = r.native_stage_a_pass.cb_mask;
+        cur_msaa = r.native_stage_a_pass.msaa_samples;
+        cur_dwrite = r.native_stage_a_pass.depth_write;
+        cur_wsten = r.native_stage_a_pass.writes_stencil;
+        cur_dvalid = r.native_stage_a_pass.depth_valid;
+        cur_svalid = r.native_stage_a_pass.stencil_valid;
+        need_begin_pass = false;
+    } else {
+        const bool skip_cb_bind = (cur_cmode == Gcn::ColorControl::OperationMode::Disable);
+        const s32 num_cb_slots = std::bit_width(gkey.mrt_mask);
+        if (!skip_cb_bind) {
+            for (s32 cb = 0; cb < num_cb_slots; ++cb) {
+                if ((gkey.mrt_mask & (1u << cb)) != 0u && regs.color_buffers[cb] &&
+                    regs.color_target_mask.GetMask(cb) != 0u) {
+                    active_cb_mask |= static_cast<u8>(1u << cb);
+                }
+            }
+        }
+        want_depth = (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                     (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+        want_cb0_hint = (active_cb_mask == 0u) && want_depth && bool(regs.color_buffers[0]);
+        cur_targets_sig = ComputeNativeTargetsSig(
+            regs, r.liverpool->last_cb_extent.data(), r.liverpool->last_cb_uid.data(),
+            r.liverpool->last_db_extent, r.liverpool->last_db_uid, active_cb_mask, want_depth,
+            want_cb0_hint);
+        cur_cb_mask = regs.color_target_mask.raw & regs.color_shader_mask.raw;
+        cur_msaa = u32(regs.aa_config.msaa_num_samples);
+        cur_dwrite =
+            bool(regs.depth_control.depth_write_enable && !regs.depth_view.z_read_only);
+        cur_wsten = regs.WritesStencil();
+        cur_dvalid = regs.depth_buffer.DepthValid();
+        cur_svalid = regs.depth_buffer.StencilValid();
+        need_begin_pass =
+            !steady_memo_on || !r.native_stage_a_pass.valid || is_clear_draw ||
+            cur_cb_mask != r.native_stage_a_pass.cb_mask ||
+            gkey.mrt_mask != r.native_stage_a_pass.mrt_mask ||
+            u32(cur_cmode) != r.native_stage_a_pass.color_mode ||
+            cur_msaa != r.native_stage_a_pass.msaa_samples ||
+            cur_dwrite != r.native_stage_a_pass.depth_write ||
+            cur_wsten != r.native_stage_a_pass.writes_stencil ||
+            cur_dvalid != r.native_stage_a_pass.depth_valid ||
+            cur_svalid != r.native_stage_a_pass.stencil_valid ||
+            r.liverpool->last_cb_uid != r.native_stage_a_pass.cb_uid ||
+            r.liverpool->last_db_uid != r.native_stage_a_pass.db_uid ||
+            cur_targets_sig != r.native_stage_a_pass.targets_sig;
+    }
     if (need_begin_pass && !bb_native_stream::SubEnabled(bb_native_stream::kNsBit_BeginRenderPass)) {
         note_rej(NativeStageAReject::PassChange);
         return false;
@@ -1743,11 +1801,19 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         gx_direct_vk::EnabledV6Sub(gx_direct_vk::kV6Sub_StageARingBypass);
     static const bool stage_a_fast_const =
         gx_direct_vk::EnabledV7Sub(gx_direct_vk::kV7Sub_StageAFastConstAndPrep);
+    static const bool stage_b_fast_bind =
+        gx_direct_vk::EnabledV6Sub(gx_direct_vk::kV6Sub_StageBFastBind);
+    static const bool any_shader_traced = std::getenv("BB_TRACE_SHADER") != nullptr;
     const bool use_const_ring =
         r.constant_ring != nullptr && !BbToggle::Disabled(BbToggle::ConstantRing);
     const bool fast_cue_ring =
         use_const_ring && stage_a_ring_bypass && !precise_readbacks &&
         !VideoCore::BufferCache::LayerActive() && !VideoCore::ConstantsInPlace();
+    const bool fast_direct_cb =
+        n1_native_buf && stage_b_fast_bind && !FrameCapture::Active() &&
+        !VideoCore::BufferCache::LayerPagedActive() && !HasPendingHleCopies() &&
+        r.buffer_cache.precise_reads == nullptr && !any_shader_traced &&
+        !BbCp::Diagnostics::DcbStatsEnabled();
     if (cached_cue_end_ == 0u) [[unlikely]] {
         VideoCore::DirectBuffers::GetTransientCueHeapBounds(cached_cue_base_, cached_cue_end_);
     }
@@ -1764,7 +1830,10 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
     const u64 cur_subm_seq = r.liverpool->graphics_subm_seq;
     const u64 cur_tick = r.scheduler.CurrentTick();
+    const u64 cur_inv_gen = r.buffer_cache.TransientInvalidateGen();
     const u64 flat_subm_tick = cur_subm_seq ^ (cur_tick * 0x9E3779B97F4A7C15ULL);
+    const u64 cue_subm_epoch =
+        flat_subm_tick ^ (cur_inv_gen * 0xBF58476D1CE4E5B9ULL);
     const u64 max_memo_age = ConstantRing::GetMemoGuardBytes();
 
     // Zero-XXH3 `Flatbuf` memo keyed on `(stage_ptr|1, sz, subm_seq^tick, ud_epoch^inv_epoch)`:
@@ -1808,21 +1877,39 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         return false;
     };
 
-    // Content-exact `XXH3_64bits` memo bounded strictly by `ConstantRing::MemoGuardBytes`.
-    auto copy_to_ring = [&](VAddr key_addr, const void* src_ptr, u64 sz,
+    // Zero-`XXH3` `cueHeap` stamp memo within the same submission + content-exact `XXH3_64bits`
+    // memo across submissions, bounded strictly by `ConstantRing::MemoGuardBytes`.
+    auto copy_to_ring = [&](VAddr key_addr, const void* src_ptr, u64 sz, bool is_cue,
                             u32& out_off) noexcept -> bool {
         auto& ring = *r.constant_ring;
         if (!precise_readbacks && sz >= 16 && sz <= 4096) {
-            const u64 h = XXH3_64bits(src_ptr, sz);
             const size_t slot =
                 ((key_addr >> 5) ^ (sz << 3) ^ (key_addr >> 16)) & (kUnifiedRingMemoSize - 1);
             auto& memo = (*unified_ring_memo_)[slot];
             const u64 cur_pos = ring.Position();
-            if (!memo.is_flat && memo.frame_or_stamp == cur_frame && memo.addr == key_addr &&
-                memo.size == sz && memo.hash_or_subm == h && cur_pos >= memo.start_pos &&
-                (cur_pos - memo.start_pos) < max_memo_age) {
+            const u64 stamp =
+                is_cue ? VideoCore::DirectBuffers::ComputeTransientCueStampFast(
+                             key_addr, sz, cue_base, cue_end)
+                       : 0ULL;
+            if (stamp != 0ULL && !memo.is_flat && memo.addr == key_addr && memo.size == sz &&
+                memo.cue_epoch == cue_subm_epoch && memo.cue_stamp == stamp &&
+                cur_pos >= memo.start_pos && (cur_pos - memo.start_pos) < max_memo_age) [[likely]] {
                 out_off = memo.offset;
                 return true;
+            }
+            u64 h = 0;
+            bool h_valid = false;
+            if (stamp == 0ULL) {
+                h = XXH3_64bits(src_ptr, sz);
+                h_valid = true;
+                if (!memo.is_flat && memo.hash_valid && memo.frame_or_stamp == cur_frame &&
+                    memo.addr == key_addr && memo.size == sz && memo.hash_or_subm == h &&
+                    cur_pos >= memo.start_pos && (cur_pos - memo.start_pos) < max_memo_age) {
+                    memo.cue_epoch = cue_subm_epoch;
+                    memo.cue_stamp = stamp;
+                    out_off = memo.offset;
+                    return true;
+                }
             }
             const auto off = ring.Allocate(sz, ring_alignment);
             if (!off) {
@@ -1835,8 +1922,11 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
             memo.offset = static_cast<u32>(*off);
             memo.hash_or_subm = h;
             memo.frame_or_stamp = cur_frame;
+            memo.cue_epoch = cue_subm_epoch;
+            memo.cue_stamp = stamp;
             memo.start_pos = ring.Position() - sz;
             memo.is_flat = false;
+            memo.hash_valid = h_valid;
             out_off = static_cast<u32>(*off);
             return true;
         }
@@ -1883,6 +1973,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 (r.upscaler->Enabled() || r.camera_motion->DebugOverlay());
             const VAddr pgm_base = st_ovr ? st_ovr->pgm_base : stage->pgm_base;
             const bool ovr_prebuilt_ring = (st_ovr != nullptr && !st_ovr->collect_ring_bindings);
+            u32 fast_buf_hits = 0u;
 
             for (u32 b = 0; b < num_cbs; ++b) {
                 const auto& desc = stage->buffers[b];
@@ -1905,7 +1996,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                             flat_copied = copy_flat_epoch_to_ring(flat_key, flat, flat_bytes,
                                                                   epoch_sig, ring_off);
                         } else {
-                            flat_copied = copy_to_ring(flat_key, flat, flat_bytes, ring_off);
+                            flat_copied =
+                                copy_to_ring(flat_key, flat, flat_bytes, /*is_cue=*/false, ring_off);
                         }
                     }
                     if (flat_copied) {
@@ -1959,9 +2051,58 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                         const u64 unclamped_sz = vsharp.GetSize();
                         u32 ring_off = 0u;
                         u64 ring_sz = 0u;
-                        if (use_const_ring && address != 0u && unclamped_sz > 0u) {
+                        bool bound_fast_direct = false;
+                        const bool in_cue = (address >= cue_base && address < cue_end);
+                        if (fast_direct_cb && !in_cue && !desc.is_written && !desc.is_formatted &&
+                            address != 0u && unclamped_sz > 0u) {
+                            u64 direct_sz = unclamped_sz;
+                            VkBuffer direct_vk = VK_NULL_HANDLE;
+                            u64 direct_off = 0ULL;
+                            if (r.direct_buffers.TryResolveFastReadInline(
+                                    address, direct_sz, direct_vk, direct_off)) [[likely]] {
+                                ++fast_buf_hits;
+                                ++total_.cb_direct_hits;
+                                ++window_.cb_direct_hits;
+                                if (unclamped_sz == 864u) [[unlikely]] {
+                                    if (r.gbuffer_draw && !r.camera_motion->PassHasCamera() &&
+                                        r.camera_motion->Enabled() &&
+                                        r.memory->ClampRangeSize(address, 864u) == 864u) {
+                                        r.camera_motion->OnConstants(
+                                            reinterpret_cast<const float*>(address));
+                                    } else if (r.offscreen_gbuf_draw && r.portrait_studio &&
+                                               r.portrait_studio->NeedsChrMakeCameraConstants() &&
+                                               r.memory->ClampRangeSize(address, 864u) == 864u) {
+                                        r.portrait_studio->OnChrMakeCameraConstants(
+                                            reinterpret_cast<const float*>(address));
+                                    }
+                                }
+                                if (track_vs_motion && vsharp.Valid() && vsharp.GetStride() == 16u) {
+                                    const auto role = Motion::ClassifyBuffer(unclamped_sz);
+                                    if (role == Motion::BufferRole::Skeleton) {
+                                        motion_gated = false;
+                                    } else if (role == Motion::BufferRole::SmallSkeleton &&
+                                               motion_gated) {
+                                        const u8* pal_ptr = r.direct_buffers.TryGetCpuMirrorPtr(
+                                            address, unclamped_sz);
+                                        if (pal_ptr) {
+                                            motion_palette = XXH3_64bits_withSeed(
+                                                pal_ptr, unclamped_sz, motion_palette);
+                                        }
+                                    }
+                                }
+                                const u64 offset_aligned =
+                                    Common::AlignDown(direct_off, buf_alignment);
+                                const u64 adjust = direct_off - offset_aligned;
+                                r.push_data.AddOffset(binding.buffer, adjust);
+                                r.buffer_infos.emplace_back(direct_vk, offset_aligned,
+                                                            direct_sz + adjust);
+                                bound_fast_direct = true;
+                            }
+                        }
+                        if (!bound_fast_direct && use_const_ring && address != 0u &&
+                            unclamped_sz > 0u) {
                             if (fast_cue_ring && !cue_gpu_modified && !cue_has_const_ram &&
-                                address >= cue_base && address < cue_end) {
+                                in_cue) {
                                 const u64 csz =
                                     (unclamped_sz > VideoCore::BufferCache::STREAM_THRESHOLD)
                                         ? VideoCore::DirectBuffers::ClampTransientCueReadSize(
@@ -1969,7 +2110,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                         : std::min<u64>(unclamped_sz, cue_end - address);
                                 if (csz > 0u && csz <= VideoCore::BufferCache::STREAM_THRESHOLD &&
                                     copy_to_ring(address, reinterpret_cast<const void*>(address),
-                                                 csz, ring_off)) {
+                                                 csz, /*is_cue=*/true, ring_off)) {
                                     ring_sz = csz;
                                     bound_from_ring = true;
                                 }
@@ -1997,7 +2138,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                         csz <= (mapped_end - address)) {
                                         if (copy_to_ring(address,
                                                          reinterpret_cast<const void*>(address),
-                                                         csz, ring_off)) {
+                                                         csz, /*is_cue=*/false, ring_off)) {
                                             ring_sz = csz;
                                             bound_from_ring = true;
                                         }
@@ -2014,7 +2155,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                             }
                         }
 
-                        if (bound_from_ring) {
+                        if (bound_fast_direct) {
+                            // Already bound directly via L1 FastReadCache above.
+                        } else if (bound_from_ring) {
                             ++total_.cb_ring_hits;
                             ++window_.cb_ring_hits;
                             if (ring_sz == 864u && r.gbuffer_draw &&
@@ -2093,6 +2236,11 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                     .pBufferInfo = &r.buffer_infos.back(),
                 };
                 ++binding.buffer;
+            }
+            if (fast_buf_hits != 0u) {
+                BbStats::native_buf_hits.store(
+                    BbStats::native_buf_hits.load(std::memory_order_relaxed) + fast_buf_hits,
+                    std::memory_order_relaxed);
             }
         }
 
@@ -2451,7 +2599,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     if (use_csm_norm && r.DrawCsmNormalShadow(pipeline, *active_state)) [[unlikely]] {
         // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
     } else {
-    r.EmitVertexBuffers();
+    r.EmitVertexBuffers(pipeline->Handle());
     if (is_indexed) {
         BB_SECTION(BDrawEmit);
         r.EmitIndexBuffer();
@@ -2531,7 +2679,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     {
         BB_SECTION(Kick);
         r.ResetBindings(false);
-        r.scheduler.KickRecording();
+        r.scheduler.KickRecordingBatched();
     }
 
     // Update pass memo so steady-pass draws skip `PrepareRenderState` / `BeginRendering`.
@@ -2548,6 +2696,14 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         r.native_stage_a_pass.stencil_valid = cur_svalid;
         r.native_stage_a_pass.cb_uid = r.liverpool->last_cb_uid;
         r.native_stage_a_pass.db_uid = r.liverpool->last_db_uid;
+        r.native_stage_a_pass.active_cb_mask = active_cb_mask;
+        r.native_stage_a_pass.want_depth = want_depth;
+        r.native_stage_a_pass.want_cb0_hint = want_cb0_hint;
+        r.native_stage_a_pass.db_extent_raw = r.liverpool->last_db_extent.raw;
+        std::memcpy(r.native_stage_a_pass.cb_extent_raw.data(),
+                    r.liverpool->last_cb_extent.data(),
+                    sizeof(r.native_stage_a_pass.cb_extent_raw));
+        r.native_stage_a_pass.last_non_shader_epoch = batch_override ? 0u : cur_ns_epoch;
         r.native_stage_a_pass.targets_sig = cur_targets_sig;
     } else {
         r.native_stage_a_pass.valid = false;

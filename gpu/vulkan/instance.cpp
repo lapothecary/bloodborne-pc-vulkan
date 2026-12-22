@@ -325,6 +325,54 @@ void Instance::CreateDevice() {
         }
     }
 #endif
+    // B4 (M1-5): VK_KHR_present_mode_fifo_latest_ready / VK_EXT_present_mode_fifo_latest_ready
+    // provides Mailbox-like drop-old-frames VSync on AMD Windows (where Mailbox is not advertised).
+    {
+        struct FifoLatestReadyFeatures {
+            VkStructureType sType = static_cast<VkStructureType>(1000361000);
+            void* pNext = nullptr;
+            VkBool32 presentModeFifoLatestReady = VK_FALSE;
+        };
+        const char* flr_ext =
+            has("VK_KHR_present_mode_fifo_latest_ready")
+                ? "VK_KHR_present_mode_fifo_latest_ready"
+                : (has("VK_EXT_present_mode_fifo_latest_ready")
+                       ? "VK_EXT_present_mode_fifo_latest_ready"
+                       : nullptr);
+        if (flr_ext) {
+            FifoLatestReadyFeatures flr_query{};
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &flr_query;
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(
+                static_cast<VkPhysicalDevice>(physical_device), &f2);
+            if (flr_query.presentModeFifoLatestReady && enable(flr_ext)) {
+                ext.fifo_latest_ready = true;
+            }
+        }
+    }
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    // D3 (M2-3): VK_GOOGLE_display_timing (gamescope / Steam Deck Game Mode) feeds DisplayLock
+    // refresh-cycle fitting and exact desiredPresentTime slot latching.
+    {
+        const char* dl_env = std::getenv("BB_DISPLAY_LOCK");
+        const bool dl_enabled = !(dl_env && dl_env[0] == '0');
+        if (dl_enabled) {
+            ext.google_display_timing = enable(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+        }
+    }
+#endif
+#if defined(_WIN32) && defined(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)
+    // D4 (M2-8): Disallow implicit DXGI fullscreen exclusive promotions on Win32 Borderless so
+    // Alt-Tab and overlays never trigger mode-switch stalls or swapchain loss.
+    {
+        const char* fse_env = std::getenv("BB_FSE_DISALLOW");
+        const bool fse_enabled = !(fse_env && fse_env[0] == '0');
+        if (fse_enabled) {
+            ext.full_screen_exclusive = enable(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+        }
+    }
+#endif
     // The feedback loop layout only with its dynamic state.
     ext.feedback_loop = has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
                         has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
@@ -334,8 +382,9 @@ void Instance::CreateDevice() {
     }
     ext.depth_range_unrestricted = enable(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     ext.dynamic_state_3 = enable(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
-    dynamic_color_write_mask = query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>()
-                                   .extendedDynamicState3ColorWriteMask;
+    const auto& ds3_feats = query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
+    dynamic_color_write_mask = ds3_feats.extendedDynamicState3ColorWriteMask;
+    dynamic_depth_clamp_enable = ds3_feats.extendedDynamicState3DepthClampEnable;
     dynamic_rendering_unused_attachments =
         query.get<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>()
             .dynamicRenderingUnusedAttachments;
@@ -563,6 +612,7 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceCustomBorderColorFeaturesEXT border{
         .customBorderColors = true, .customBorderColorWithoutFormat = true};
     vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic3{
+        .extendedDynamicState3DepthClampEnable = dynamic_depth_clamp_enable,
         .extendedDynamicState3ColorWriteMask = dynamic_color_write_mask};
     vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_attachments{
         .dynamicRenderingUnusedAttachments = true};
@@ -625,6 +675,11 @@ void Instance::CreateDevice() {
     vk::PhysicalDevicePresentId2FeaturesKHR present_id2_features{.presentId2 = true};
     vk::PhysicalDevicePresentTimingFeaturesEXT present_timing_features{.presentTiming = true};
 #endif
+    struct FifoLatestReadyEnable {
+        VkStructureType sType = static_cast<VkStructureType>(1000361000);
+        void* pNext = nullptr;
+        VkBool32 presentModeFifoLatestReady = VK_TRUE;
+    } fifo_latest_ready_features{};
 
     vk::DeviceCreateInfo create_info{
         .queueCreateInfoCount = u32(queues.size()),
@@ -685,6 +740,7 @@ void Instance::CreateDevice() {
     link_if(ext.present_timing, present_id2_features);
     link_if(ext.present_timing, present_timing_features);
 #endif
+    link_if(ext.fifo_latest_ready, fifo_latest_ready_features);
 
     // DLSS (optional bridge library) needs its own device extensions on NVIDIA GPUs.
     const size_t own_extensions = enabled.size();
@@ -1017,14 +1073,21 @@ u64 Instance::GetDeviceMemoryUsage() const {
 }
 
 u64 Instance::GetDeviceMemoryBudgetNow() const {
+    return GetDeviceMemoryUsageAndBudget().second;
+}
+
+std::pair<u64, u64> Instance::GetDeviceMemoryUsageAndBudget() const {
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
     vk::PhysicalDeviceMemoryProperties2 props{.pNext = &budget};
     physical_device.getMemoryProperties2(&props);
+    u64 usage = 0;
     u64 total = 0;
     for (const u32 heap : counted_heaps) {
+        usage += budget.heapUsage[heap];
         total += budget.heapBudget[heap];
     }
-    return VramLimit() != 0 ? std::min(total, VramLimit()) : total;
+    const u64 cap = VramLimit() != 0 ? std::min(total, VramLimit()) : total;
+    return {usage, cap};
 }
 
 void Instance::ReadFormats() {

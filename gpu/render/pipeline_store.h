@@ -20,7 +20,7 @@ struct StageSpecialization;
 namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
-constexpr u32 ShaderBinaryVersion = 25u; // PS4 GCN FP16 RTZ/R11G11B10F clamp + RSQ/RCP/LOG_CLAMP + MAC/MAD_LEGACY + NMin/NMax
+constexpr u32 ShaderBinaryVersion = 26u; // Subgroup GDS append/consume + EarlyFragmentTests + VS Invariant + RADV NMin legacy mul
 constexpr u32 ShaderMetaVersion = 7u;    // ImageResource::needs_native
 constexpr u32 PipelineKeyVersion = 5u;   // Info layout (ImageResource::needs_native)
 

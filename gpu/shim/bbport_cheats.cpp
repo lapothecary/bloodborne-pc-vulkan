@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -30,6 +32,7 @@
 #include "bbport_camera_follow.h"
 #include "bbport_game_menu.h"
 #include "bbport_guest_code_hooks.h"
+#include "bbport_guest_hooks.h"
 #include "bbport_lamp_bonfire.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
@@ -159,12 +162,53 @@ std::atomic<float> g_pad_up{0.0f};
 std::atomic<bool>  g_pad_fast{false};
 std::atomic<bool>  g_pad_slow{false};
 
+struct PendingTeleportRequest {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    u32 target_packed_map = 0u;
+    s32 preferred_bonfire_id = 0;
+    bool set_camera = false;
+    float cam_yaw_deg = 0.0f;
+    float cam_pitch_deg = 0.0f;
+    bool set_char_rot = false;
+    float char_rot_deg = 0.0f;
+};
+
+struct PendingSameMapPin {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    bool set_char_rot = false;
+    float char_rot_deg = 0.0f;
+    int ticks_left = 0;
+};
+
+struct PendingArrivalTeleport {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    u32 target_packed_map = 0u;
+    bool set_camera = false;
+    float cam_yaw_deg = 0.0f;
+    float cam_pitch_deg = 0.0f;
+    bool set_char_rot = false;
+    float char_rot_deg = 0.0f;
+    bool saw_loading = false;
+    int settle_ticks = 0;
+    int apply_ticks = 0;
+    std::chrono::steady_clock::time_point armed_at{};
+};
+
 std::mutex g_mutex;
 ToggleState g_desired{};
 std::optional<s32> g_pending_insight;
 bool g_pending_full_recover = false;
 float g_pending_kill_radius = 0.0f;
 std::optional<s32> g_pending_warp_bonfire;
+std::optional<PendingTeleportRequest> g_pending_teleport;
+std::optional<PendingSameMapPin> g_pending_same_map_pin;
+std::optional<PendingArrivalTeleport> g_pending_arrival_tp;
 
 // Game-thread tracking state so we revert ONLY bits/bytes that BbCheats actually set.
 u64 g_last_chr_data = 0;
@@ -523,9 +567,16 @@ void SyncNoMapHitFlag(u64 chr_ctrl, bool want) noexcept {
     }
 }
 
-void ApplyPlayerPosition(u64 chr_physics, const float new_pos[3]) noexcept {
+void ApplyPlayerPosition(u64 chr_physics, const float new_pos[3], bool set_rot = false,
+                         float rot_deg = 0.0f) noexcept {
     if (chr_physics < 0x10000ull) {
         return;
+    }
+    if (set_rot && std::isfinite(rot_deg)) {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        alignas(16) float rot4[4] = {0.0f, std::remainder(rot_deg * kDegToRad, kTwoPi), 0.0f, 0.0f};
+        (void)SafeWriteAt(chr_physics, Vma::ChrRotOff, rot4);
     }
     // Exact ChrIns::SetPosition (0x018C1820) layout:
     //   phys+0x1E0 = pos, phys+0x1F0 = prev_pos, phys+0x210 = 0x0101, phys+0x32A = 1,
@@ -813,6 +864,8 @@ void UpdateNeedsTickFlagLocked() noexcept {
     const bool keep_ticking =
         g_desired.AnyActive() || g_pending_insight.has_value() || g_pending_full_recover ||
         g_pending_kill_radius > 0.0f || g_pending_warp_bonfire.has_value() ||
+        g_pending_teleport.has_value() || g_pending_same_map_pin.has_value() ||
+        g_pending_arrival_tp.has_value() ||
         g_owned_chr_flags != 0 || g_owned_dbg_bits != 0 ||
         g_owned_no_gravity || g_owned_no_map_hit || g_frozen_echoes.has_value();
     g_needs_tick.store(keep_ticking, std::memory_order_release);
@@ -913,6 +966,27 @@ void PublishStatus(u64 base, const LivePointers& lp, const ToggleState& effectiv
         (void)SafeReadAt(lp.chr_data, Vma::ChrMaxHpOff, next.max_hp);
         next.current_packed_map = ReadCurrentPackedMap(base);
         next.unlocked_lamp_mask = QueryRealUnlockedLampMask(base);
+        float pos[3]{};
+        if (lp.chr_physics >= 0x10000ull && SafeReadAt(lp.chr_physics, Vma::ChrPosOff, pos) &&
+            std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2])) {
+            next.current_pos[0] = pos[0];
+            next.current_pos[1] = pos[1];
+            next.current_pos[2] = pos[2];
+            next.has_pos = true;
+        }
+        float rot[4]{};
+        if (lp.chr_physics >= 0x10000ull && SafeReadAt(lp.chr_physics, Vma::ChrRotOff, rot) &&
+            std::isfinite(rot[1])) {
+            constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+            next.current_char_rot_deg = std::remainder(rot[1] * kRadToDeg, 360.0f);
+            next.has_char_rot = true;
+        }
+        float cam_yaw = 0.0f, cam_pitch = 0.0f;
+        if (BbGuestHooks::GetCurrentCameraAnglesDeg(cam_yaw, cam_pitch)) {
+            next.current_cam_yaw_deg = cam_yaw;
+            next.current_cam_pitch_deg = cam_pitch;
+            next.has_cam = true;
+        }
     }
     std::scoped_lock lock{g_status_mutex};
     g_status = std::move(next);
@@ -1223,6 +1297,7 @@ void TickOnGameThread() noexcept {
     bool req_recover = false;
     float req_kill_radius = 0.0f;
     std::optional<s32> req_warp_bonfire;
+    std::optional<PendingTeleportRequest> req_teleport;
 
     {
         std::scoped_lock lock{g_mutex};
@@ -1237,6 +1312,9 @@ void TickOnGameThread() noexcept {
             g_pending_full_recover = false;
             g_pending_kill_radius = 0.0f;
             g_pending_warp_bonfire.reset();
+            g_pending_teleport.reset();
+            g_pending_same_map_pin.reset();
+            g_pending_arrival_tp.reset();
         }
         desired = g_desired;
         req_insight = g_pending_insight;
@@ -1247,12 +1325,22 @@ void TickOnGameThread() noexcept {
         g_pending_kill_radius = 0.0f;
         req_warp_bonfire = g_pending_warp_bonfire;
         g_pending_warp_bonfire.reset();
+        req_teleport = g_pending_teleport;
+        g_pending_teleport.reset();
     }
 
     if (online_blocked || !lp.in_world) {
         RevertAll(base, lp);
         {
             std::scoped_lock lock{g_mutex};
+            if (!online_blocked && g_pending_arrival_tp.has_value()) {
+                g_pending_arrival_tp->saw_loading = true;
+                const auto elapsed =
+                    std::chrono::steady_clock::now() - g_pending_arrival_tp->armed_at;
+                if (elapsed > std::chrono::seconds{30}) {
+                    g_pending_arrival_tp.reset();
+                }
+            }
             UpdateNeedsTickFlagLocked();
         }
         if (g_want_refresh.exchange(false, std::memory_order_acq_rel) || online_blocked) {
@@ -1346,9 +1434,187 @@ void TickOnGameThread() noexcept {
     }
 
     if (req_warp_bonfire.has_value()) {
+        {
+            std::scoped_lock lock{g_mutex};
+            g_pending_same_map_pin.reset();
+            g_pending_arrival_tp.reset();
+        }
         ExecuteInstantWarpToLamp(base, lp, *req_warp_bonfire);
         desired.fly = false;
         desired.no_map_hit = false;
+    }
+
+    bool teleport_applied = false;
+    if (req_teleport.has_value()) {
+        const auto& tp = *req_teleport;
+        const u32 cur_map = ReadCurrentPackedMap(base) & 0xFFFF0000u;
+        const u32 dst_map = tp.target_packed_map & 0xFFFF0000u;
+        if (dst_map == 0u || dst_map == cur_map) {
+            {
+                std::scoped_lock lock{g_mutex};
+                g_pending_arrival_tp.reset();
+                g_pending_same_map_pin = PendingSameMapPin{
+                    .x = tp.x,
+                    .y = tp.y,
+                    .z = tp.z,
+                    .set_char_rot = tp.set_char_rot,
+                    .char_rot_deg = tp.char_rot_deg,
+                    .ticks_left = 2,
+                };
+            }
+            if (lp.chr_physics >= 0x10000ull) {
+                const float new_pos[3] = {tp.x, tp.y, tp.z};
+                ApplyPlayerPosition(lp.chr_physics, new_pos, tp.set_char_rot, tp.char_rot_deg);
+                BbGuestHooks::SnapCameraPivot();
+                if (tp.set_camera) {
+                    BbGuestHooks::SnapCameraAnglesDeg(tp.cam_yaw_deg, tp.cam_pitch_deg);
+                }
+                const u32 area = (cur_map >> 24) & 0xFFu;
+                const u32 blk = (cur_map >> 16) & 0xFFu;
+                std::fprintf(
+                    stderr,
+                    "[bb-travel] Coordinate teleport -> m%02u_%02u Pos=(%.2f, %.2f, %.2f) "
+                    "Cam=%s(yaw=%.2f, pitch=%+.2f) Rot=%s(%.2f)\n",
+                    area, blk, tp.x, tp.y, tp.z, tp.set_camera ? "on" : "off", tp.cam_yaw_deg,
+                    tp.cam_pitch_deg, tp.set_char_rot ? "on" : "off", tp.char_rot_deg);
+                teleport_applied = true;
+                char en[160], ru[160];
+                if (tp.set_camera) {
+                    std::snprintf(en, sizeof(en),
+                                  "Teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                                  tp.x, tp.y, tp.z, tp.cam_yaw_deg, tp.cam_pitch_deg);
+                    std::snprintf(ru, sizeof(ru),
+                                  "Телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                                  tp.x, tp.y, tp.z, tp.cam_yaw_deg, tp.cam_pitch_deg);
+                } else {
+                    std::snprintf(en, sizeof(en), "Teleported to (%.2f, %.2f, %.2f).", tp.x, tp.y,
+                                  tp.z);
+                    std::snprintf(ru, sizeof(ru), "Телепорт в (%.2f, %.2f, %.2f).", tp.x, tp.y,
+                                  tp.z);
+                }
+                SetLastMessage(en, ru, false);
+            }
+        } else {
+            s32 dest_bonfire = tp.preferred_bonfire_id;
+            if (!IsValidWarpDestinationId(dest_bonfire)) {
+                dest_bonfire = FindDefaultBonfireForPackedMap(dst_map, tp.x, tp.y, tp.z);
+            }
+            if (IsValidWarpDestinationId(dest_bonfire)) {
+                {
+                    std::scoped_lock lock{g_mutex};
+                    g_pending_same_map_pin.reset();
+                    g_pending_arrival_tp = PendingArrivalTeleport{
+                        .x = tp.x,
+                        .y = tp.y,
+                        .z = tp.z,
+                        .target_packed_map = dst_map,
+                        .set_camera = tp.set_camera,
+                        .cam_yaw_deg = tp.cam_yaw_deg,
+                        .cam_pitch_deg = tp.cam_pitch_deg,
+                        .set_char_rot = tp.set_char_rot,
+                        .char_rot_deg = tp.char_rot_deg,
+                        .saw_loading = false,
+                        .settle_ticks = 0,
+                        .apply_ticks = 0,
+                        .armed_at = std::chrono::steady_clock::now(),
+                    };
+                }
+                ExecuteInstantWarpToLamp(base, lp, dest_bonfire);
+                desired.fly = false;
+                desired.no_map_hit = false;
+                teleport_applied = true;
+                const u32 area = (dst_map >> 24) & 0xFFu;
+                const u32 blk = (dst_map >> 16) & 0xFFu;
+                char en[160], ru[160];
+                std::snprintf(en, sizeof(en),
+                              "Warping to m%02u_%02u -> auto-teleport (%.2f, %.2f, %.2f)...",
+                              area, blk, tp.x, tp.y, tp.z);
+                std::snprintf(ru, sizeof(ru),
+                              "Переход в m%02u_%02u -> авто-телепорт (%.2f, %.2f, %.2f)...",
+                              area, blk, tp.x, tp.y, tp.z);
+                SetLastMessage(en, ru, false);
+            } else {
+                const u32 area = (dst_map >> 24) & 0xFFu;
+                const u32 blk = (dst_map >> 16) & 0xFFu;
+                char en[160], ru[160];
+                std::snprintf(en, sizeof(en),
+                              "Cannot auto-warp to map m%02u_%02u (enter that map first, then teleport).",
+                              area, blk);
+                std::snprintf(ru, sizeof(ru),
+                              "Нет лампы для m%02u_%02u (зайдите на эту карту и телепортируйтесь по координатам).",
+                              area, blk);
+                SetLastMessage(en, ru, true);
+            }
+        }
+    } else {
+        // Hold same-map coordinate pin for 2 extra ticks so Havok character proxy settles to 0.00 cm
+        // even when teleporting mid-stride or onto stairs/slopes.
+        std::optional<PendingSameMapPin> pin;
+        {
+            std::scoped_lock lock{g_mutex};
+            if (g_pending_same_map_pin.has_value()) {
+                pin = g_pending_same_map_pin;
+                if (--g_pending_same_map_pin->ticks_left <= 0) {
+                    g_pending_same_map_pin.reset();
+                }
+            }
+        }
+        if (pin.has_value() && lp.chr_physics >= 0x10000ull) {
+            const float new_pos[3] = {pin->x, pin->y, pin->z};
+            ApplyPlayerPosition(lp.chr_physics, new_pos, pin->set_char_rot, pin->char_rot_deg);
+            teleport_applied = true;
+        }
+    }
+
+    // Complete pending cross-map coordinate teleport once destination map loads and settles.
+    {
+        std::scoped_lock lock{g_mutex};
+        if (g_pending_arrival_tp.has_value()) {
+            auto& arr = *g_pending_arrival_tp;
+            const auto elapsed = std::chrono::steady_clock::now() - arr.armed_at;
+            const u32 cur_map = ReadCurrentPackedMap(base) & 0xFFFF0000u;
+            if (elapsed > std::chrono::seconds{30}) {
+                g_pending_arrival_tp.reset();
+            } else if (arr.saw_loading && cur_map == arr.target_packed_map &&
+                       lp.chr_physics >= 0x10000ull) {
+                ++arr.settle_ticks;
+                if (arr.settle_ticks >= 15) {
+                    const float new_pos[3] = {arr.x, arr.y, arr.z};
+                    ApplyPlayerPosition(lp.chr_physics, new_pos, arr.set_char_rot,
+                                        arr.char_rot_deg);
+                    BbGuestHooks::SnapCameraPivot();
+                    if (arr.set_camera) {
+                        BbGuestHooks::SnapCameraAnglesDeg(arr.cam_yaw_deg, arr.cam_pitch_deg);
+                    }
+                    ++arr.apply_ticks;
+                    if (arr.apply_ticks >= 3) {
+                        const float ax = arr.x, ay = arr.y, az = arr.z;
+                        const bool sc = arr.set_camera;
+                        const float cy = arr.cam_yaw_deg, cp = arr.cam_pitch_deg;
+                        g_pending_arrival_tp.reset();
+                        teleport_applied = true;
+                        char en[160], ru[160];
+                        if (sc) {
+                            std::snprintf(
+                                en, sizeof(en),
+                                "Arrived & teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                                ax, ay, az, cy, cp);
+                            std::snprintf(
+                                ru, sizeof(ru),
+                                "Прибытие: телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                                ax, ay, az, cy, cp);
+                        } else {
+                            std::snprintf(en, sizeof(en),
+                                          "Arrived & teleported to (%.2f, %.2f, %.2f).", ax, ay,
+                                          az);
+                            std::snprintf(ru, sizeof(ru), "Прибытие: телепорт в (%.2f, %.2f, %.2f).",
+                                          ax, ay, az);
+                        }
+                        SetLastMessage(en, ru, false);
+                    }
+                }
+            }
+        }
     }
 
     {
@@ -1357,7 +1623,8 @@ void TickOnGameThread() noexcept {
     }
 
     if (g_want_refresh.exchange(false, std::memory_order_acq_rel) || req_insight.has_value() ||
-        req_recover || req_kill_radius > 0.0f || req_warp_bonfire.has_value()) {
+        req_recover || req_kill_radius > 0.0f || req_warp_bonfire.has_value() ||
+        teleport_applied) {
         PublishStatus(base, lp, desired, false);
     }
 }
@@ -1385,6 +1652,9 @@ void DisableAll() {
         g_pending_full_recover = false;
         g_pending_kill_radius = 0.0f;
         g_pending_warp_bonfire.reset();
+        g_pending_teleport.reset();
+        g_pending_same_map_pin.reset();
+        g_pending_arrival_tp.reset();
         g_needs_tick.store(true, std::memory_order_release);
     }
     g_want_refresh.store(true, std::memory_order_release);
@@ -1449,10 +1719,228 @@ bool QueueWarpToLamp(s32 bonfire_id) {
     {
         std::scoped_lock lock{g_mutex};
         g_pending_warp_bonfire = bonfire_id;
+        g_pending_teleport.reset();
+        g_pending_same_map_pin.reset();
+        g_pending_arrival_tp.reset();
         g_needs_tick.store(true, std::memory_order_release);
     }
     g_want_refresh.store(true, std::memory_order_release);
     return true;
+}
+
+bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_packed_map,
+                             std::int32_t preferred_bonfire_id, bool set_camera, float cam_yaw_deg,
+                             float cam_pitch_deg, bool set_char_rot, float char_rot_deg) {
+    if (IsOnlineBlocked()) {
+        SetLastMessage("Coordinate Teleport is disabled while Online Co-op is active.",
+                       "Телепорт по координатам отключён во время сетевого коопа.", true);
+        return false;
+    }
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        (set_camera && (!std::isfinite(cam_yaw_deg) || !std::isfinite(cam_pitch_deg))) ||
+        (set_char_rot && !std::isfinite(char_rot_deg))) {
+        SetLastMessage("Invalid teleport coordinates.",
+                       "Некорректные координаты телепорта.", true);
+        return false;
+    }
+    {
+        std::scoped_lock lock{g_mutex};
+        g_pending_teleport = PendingTeleportRequest{
+            .x = x,
+            .y = y,
+            .z = z,
+            .target_packed_map = target_packed_map & 0xFFFF0000u,
+            .preferred_bonfire_id = preferred_bonfire_id,
+            .set_camera = set_camera,
+            .cam_yaw_deg = cam_yaw_deg,
+            .cam_pitch_deg = cam_pitch_deg,
+            .set_char_rot = set_char_rot,
+            .char_rot_deg = char_rot_deg,
+        };
+        g_needs_tick.store(true, std::memory_order_release);
+    }
+    g_want_refresh.store(true, std::memory_order_release);
+    return true;
+}
+
+std::uint32_t ParseMapCodeString(const char* text) noexcept {
+    if (!text) {
+        return 0u;
+    }
+    for (const char* p = text; *p != '\0'; ++p) {
+        if ((*p == 'm' || *p == 'M') &&
+            std::isdigit(static_cast<unsigned char>(p[1])) &&
+            std::isdigit(static_cast<unsigned char>(p[2])) &&
+            p[3] == '_' &&
+            std::isdigit(static_cast<unsigned char>(p[4])) &&
+            std::isdigit(static_cast<unsigned char>(p[5]))) {
+            // Ensure preceding char isn't an ASCII letter (avoid matching words like "room22_00").
+            if (p > text && std::isalpha(static_cast<unsigned char>(p[-1]))) {
+                continue;
+            }
+            const u32 area = static_cast<u32>((p[1] - '0') * 10 + (p[2] - '0'));
+            const u32 block = static_cast<u32>((p[4] - '0') * 10 + (p[5] - '0'));
+            if (area >= 20u && area <= 39u && block <= 9u) {
+                return (area << 24) | (block << 16);
+            }
+        }
+    }
+    return 0u;
+}
+
+bool ParseTeleportInput(const char* text, TeleportTarget& out) noexcept {
+    out = TeleportTarget{};
+    if (!text || *text == '\0') {
+        return false;
+    }
+    const u32 parsed_map = ParseMapCodeString(text);
+    if (parsed_map != 0u) {
+        out.packed_map = parsed_map;
+        out.has_map = true;
+    }
+
+    // Prefer coordinates immediately after "Pos=" / "pos=" (ignores numbers in map/location text).
+    const char* scan = text;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if ((p[0] == 'P' || p[0] == 'p') && (p[1] == 'o' || p[1] == 'O') &&
+            (p[2] == 's' || p[2] == 'S') && (p[3] == '=' || p[3] == ':' || p[3] == '(')) {
+            scan = p + 3;
+            break;
+        }
+    }
+    // If no explicit Pos= prefix was present, skip past the map code token (e.g. "[m22_00] -329.8 ...").
+    if (scan == text && parsed_map != 0u) {
+        for (const char* p = text; *p != '\0'; ++p) {
+            if ((*p == 'm' || *p == 'M') &&
+                std::isdigit(static_cast<unsigned char>(p[1])) &&
+                std::isdigit(static_cast<unsigned char>(p[2])) &&
+                p[3] == '_' &&
+                std::isdigit(static_cast<unsigned char>(p[4])) &&
+                std::isdigit(static_cast<unsigned char>(p[5]))) {
+                scan = p + 6;
+                break;
+            }
+        }
+    }
+
+    float vals[3] = {};
+    int found = 0;
+    const char* p = scan;
+    while (*p != '\0' && found < 3) {
+        // Stop before "Cam=" so malformed 2-value strings don't swallow camera yaw.
+        if ((p[0] == 'C' || p[0] == 'c') && (p[1] == 'a' || p[1] == 'A') &&
+            (p[2] == 'm' || p[2] == 'M') && (p[3] == '=' || p[3] == ':')) {
+            break;
+        }
+        const unsigned char c = static_cast<unsigned char>(*p);
+        const bool is_num_start =
+            std::isdigit(c) ||
+            ((*p == '-' || *p == '+' || *p == '.') &&
+             (std::isdigit(static_cast<unsigned char>(p[1])) ||
+              (p[1] == '.' && std::isdigit(static_cast<unsigned char>(p[2])))));
+        if (is_num_start) {
+            char* endp = nullptr;
+            const float v = std::strtof(p, &endp);
+            if (endp != p && std::isfinite(v)) {
+                vals[found++] = v;
+                p = endp;
+                continue;
+            }
+        }
+        ++p;
+    }
+    if (found != 3) {
+        return false;
+    }
+    out.x = vals[0];
+    out.y = vals[1];
+    out.z = vals[2];
+
+    // Optional camera angle parsing: `Cam=(yaw=65.8, pitch=+24.9)` or standalone `yaw=... pitch=...`
+    auto parse_named_angle = [&](const char* key, std::size_t key_len, float& out_val) -> bool {
+        for (const char* q = text; *q != '\0'; ++q) {
+            if (q > text && std::isalpha(static_cast<unsigned char>(q[-1]))) {
+                continue;
+            }
+            bool match = true;
+            for (std::size_t i = 0; i < key_len; ++i) {
+                if (std::tolower(static_cast<unsigned char>(q[i])) != key[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) {
+                continue;
+            }
+            const char* r = q + key_len;
+            while (*r == ' ' || *r == '\t') {
+                ++r;
+            }
+            if (*r != '=' && *r != ':') {
+                continue;
+            }
+            ++r;
+            while (*r == ' ' || *r == '\t') {
+                ++r;
+            }
+            char* endp = nullptr;
+            const float v = std::strtof(r, &endp);
+            if (endp != r && std::isfinite(v)) {
+                out_val = v;
+                return true;
+            }
+        }
+        return false;
+    };
+    float parsed_yaw = 0.0f;
+    float parsed_pitch = 0.0f;
+    if (parse_named_angle("yaw", 3, parsed_yaw) && parse_named_angle("pitch", 5, parsed_pitch)) {
+        out.cam_yaw_deg = parsed_yaw;
+        out.cam_pitch_deg = parsed_pitch;
+        out.has_cam = true;
+    }
+    float parsed_rot = 0.0f;
+    if (parse_named_angle("rot", 3, parsed_rot)) {
+        out.char_rot_deg = parsed_rot;
+        out.has_char_rot = true;
+    }
+    return true;
+}
+
+std::int32_t FindDefaultBonfireForPackedMap(std::uint32_t packed_map, float x, float y,
+                                            float z) noexcept {
+    const u32 key = packed_map & 0xFFFF0000u;
+    if (key == Vma::HuntersDreamPackedMap) {
+        return BbLampBonfire::kDreamDefaultBonfireId;
+    }
+    const u32 area = (key >> 24) & 0xFFu;
+    const u32 block = (key >> 16) & 0xFFu;
+    if (area < 21u || area > 39u || block > 9u) {
+        return 0;
+    }
+    // Special sub-area selection for m32_00 (Byrgenwerth / Lecture Building / Moonside Lake)
+    // so the right map drawgroup loads when teleporting to Lecture Building or Moonside Lake.
+    if (key == 0x20000000u) {
+        if (y < -230.0f) {
+            return 3202952; // Moonside Lake
+        }
+        if (z > 480.0f) {
+            return (y > -181.0f) ? 3202953 : 3202951; // Lecture Building 2F / 1F
+        }
+        return 3202950; // Byrgenwerth
+    }
+    // Special sub-area selection for m22_00 (Hemwick vs Witch's Abode)
+    if (key == 0x16000000u && z > 610.0f) {
+        return 2202951; // Witch's Abode
+    }
+    const u32 target_map_id = area * 10u + block;
+    (void)x;
+    for (const auto& l : BbLampBonfire::kLamps) {
+        if (static_cast<u32>(l.map_id) == target_map_id) {
+            return l.bonfire_id;
+        }
+    }
+    return 0;
 }
 
 Status GetStatus() {

@@ -484,12 +484,90 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         }
     }
 
+    // Periodic main-thread hitch fix (M8-2): lower synchronous ENFL recording zlib level '9' -> '1'
+    // (`0x0493a783`: "algorithm=deflate;level=9\0"), eliminating ~23 ms spikes every ~50s.
+    bool deflate_level_1 = false;
+    static constexpr char kExpectedDeflateStr[] = "algorithm=deflate;level=9";
+    if (!bb_env_off("BB_DEFLATE_LEVEL_1") &&
+        Vma::DeflateLevelStr + sizeof(kExpectedDeflateStr) <= size &&
+        std::memcmp(image + Vma::DeflateLevelStr, kExpectedDeflateStr,
+                    sizeof(kExpectedDeflateStr)) == 0) {
+        const std::uint8_t level_one = static_cast<std::uint8_t>('1');
+        std::uint8_t* target = image + Vma::DeflateLevelStr + 24u; // 0x0493a79b
+        const auto begin = reinterpret_cast<std::uintptr_t>(target) & ~(page - 1u);
+        const auto end = (reinterpret_cast<std::uintptr_t>(target) + 1u + page - 1u) & ~(page - 1u);
+        if (::mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_READ | PROT_WRITE) == 0) {
+            __atomic_store_n(target, level_one, __ATOMIC_SEQ_CST);
+            ::mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_READ);
+            deflate_level_1 = true;
+        }
+    }
+
+    // Streaming decompression throughput fix (M8-3): keep all 3 Core.Res.PostProcessor threads
+    // running in-world (`0x014281a8`: `mov dword ptr [rbx+0xe50], 0` -> `2`).
+    bool postproc_3_ingame = false;
+    static constexpr std::array<std::uint8_t, 10> kExpectedPostProcZero = {
+        0xc7, 0x83, 0x50, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    if (!bb_env_off("BB_INGAME_POSTPROC") &&
+        Vma::InGamePostProcessors + kExpectedPostProcZero.size() <= size &&
+        std::memcmp(image + Vma::InGamePostProcessors, kExpectedPostProcZero.data(),
+                    kExpectedPostProcZero.size()) == 0) {
+        const std::uint8_t two = 2u;
+        postproc_3_ingame = WriteVerifiedBytes(image + Vma::InGamePostProcessors + 6u, &two, 1u, page);
+    }
+
+    // D4 (M6-7): 16-bit RGBA16F velocity map (`0x1c` -> `0x0a` at `0x022c3e04`).
+    bool velomap_16f = false;
+    static constexpr std::array<std::uint8_t, 4> kExpectedVelomapFmt = {0x1c, 0x00, 0x00, 0x00};
+    if (!bb_env_off("BB_VELOMAP_16F") &&
+        Vma::VelomapFormatImm + kExpectedVelomapFmt.size() <= size &&
+        std::memcmp(image + Vma::VelomapFormatImm, kExpectedVelomapFmt.data(),
+                    kExpectedVelomapFmt.size()) == 0) {
+        const std::uint8_t rgba16f = 0x0au;
+        velomap_16f = WriteVerifiedBytes(image + Vma::VelomapFormatImm, &rgba16f, 1u, page);
+    }
+
+    // D4 (M6-7): Full-res WaterWaveTarget over full-res depth `+0x150` (`0x022c4f5a`).
+    bool water_wave_full = false;
+    static constexpr std::array<std::uint8_t, 11> kExpectedWaterWave = {
+        0xd1, 0xee, 0xd1, 0xea, 0x4d, 0x8b, 0x85, 0x20, 0x25, 0x00, 0x00,
+    };
+    static constexpr std::array<std::uint8_t, 11> kPatchWaterWave = {
+        0x66, 0x90, 0x66, 0x90, 0x4d, 0x8b, 0x85, 0x50, 0x01, 0x00, 0x00,
+    };
+    if (!bb_env_off("BB_WATER_WAVE_FULL") &&
+        Vma::WaterWaveTargetPatch + kExpectedWaterWave.size() <= size &&
+        std::memcmp(image + Vma::WaterWaveTargetPatch, kExpectedWaterWave.data(),
+                    kExpectedWaterWave.size()) == 0) {
+        water_wave_full = WriteVerifiedBytes(image + Vma::WaterWaveTargetPatch,
+                                             kPatchWaterWave.data(), kPatchWaterWave.size(), page);
+    }
+
+    // D4 (M6-7): Require both width and height to match before reusing DefRenderTarget/DefDepthStencil.
+    bool scene_both_sides = false;
+    static constexpr std::array<std::uint8_t, 2> kExpectedColBoth = {0x74, 0x36};
+    static constexpr std::array<std::uint8_t, 2> kPatchColBoth = {0x75, 0x11};
+    static constexpr std::array<std::uint8_t, 2> kExpectedDepBoth = {0x74, 0x33};
+    static constexpr std::array<std::uint8_t, 2> kPatchDepBoth = {0x75, 0x12};
+    if (!bb_env_off("BB_SCENE_BOTH_SIDES") &&
+        Vma::SceneBothSidesColor + 2u <= size && Vma::SceneBothSidesDepth + 2u <= size &&
+        std::memcmp(image + Vma::SceneBothSidesColor, kExpectedColBoth.data(), 2u) == 0 &&
+        std::memcmp(image + Vma::SceneBothSidesDepth, kExpectedDepBoth.data(), 2u) == 0) {
+        const bool ok_col =
+            WriteVerifiedBytes(image + Vma::SceneBothSidesColor, kPatchColBoth.data(), 2u, page);
+        const bool ok_dep =
+            WriteVerifiedBytes(image + Vma::SceneBothSidesDepth, kPatchDepBoth.data(), 2u, page);
+        scene_both_sides = ok_col && ok_dep;
+    }
+
     g_boot_start_ns.store(BbFrameRate::NowMonotonicNs(), std::memory_order_relaxed);
     g_title_menu_reached.store(false, std::memory_order_release);
 
     std::printf("[bb_vulkan] Fast Load: host SIMD zlib %s (%zu/11 hooks, libz %s), DcxDflt 64 KiB "
                 "chunk %s, 500 Hz loading+boot pacer ON, 12s tips timer %s, auto-online %s, "
-                "login 1s delays %s, logo gates %s\n",
+                "login 1s delays %s, logo gates %s, deflate-lvl1 %s, postproc3 %s, "
+                "velomap16f %s, waterwave-full %s, scene-both-sides %s\n",
                 installed == 11 ? "ON" : "PARTIAL", installed, ::zlibVersion(),
                 chunk_64k ? "ON" : "OFF",
                 g_tips_timer_site_verified.load(std::memory_order_relaxed)
@@ -499,7 +577,12 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
                     : "UNAVAILABLE",
                 auto_online_applied ? "ON" : "OFF",
                 online_delay_bypassed ? "BYPASSED" : "UNCHANGED",
-                logo_gates_skipped ? "SKIPPED" : "UNCHANGED");
+                logo_gates_skipped ? "SKIPPED" : "UNCHANGED",
+                deflate_level_1 ? "ON" : "OFF",
+                postproc_3_ingame ? "ON" : "OFF",
+                velomap_16f ? "ON" : "OFF",
+                water_wave_full ? "ON" : "OFF",
+                scene_both_sides ? "ON" : "OFF");
 }
 
 void NotifyTitleMenuReached() noexcept {
@@ -543,6 +626,26 @@ bool UpdateFrameAndCheckBurst(std::uint64_t now_ns, std::uint64_t frame_draws) n
     float observed_timer_after = 0.0f;
     const unsigned char* base = g_image_base.load(std::memory_order_acquire);
     const std::uint64_t img_size = g_image_size.load(std::memory_order_relaxed);
+    // M6-8: SprjRemo cutscene guard (`0x05540058` -> `+8` -> `+0x168 & 1 || +0xf8 != 0`):
+    // never activate 500 Hz loading burst during an active in-engine cutscene.
+    constexpr std::uint64_t kSprjRemoPtrOff = 0x05540058ull;
+    if (base && kSprjRemoPtrOff + sizeof(std::uint64_t) <= img_size) {
+        const std::uint64_t remo =
+            *reinterpret_cast<const std::uint64_t*>(base + kSprjRemoPtrOff);
+        if (remo >= 0x10000ull &&
+            runtime_memory_is_mapped(static_cast<std::uintptr_t>(remo + 8u), sizeof(std::uint64_t))) {
+            const std::uint64_t inner = *reinterpret_cast<const std::uint64_t*>(remo + 8u);
+            if (inner >= 0x10000ull &&
+                runtime_memory_is_mapped(static_cast<std::uintptr_t>(inner + 0xf8u), 0x74u)) {
+                const std::uint8_t playing = *reinterpret_cast<const std::uint8_t*>(inner + 0x168u);
+                const std::uint32_t state = *reinterpret_cast<const std::uint32_t*>(inner + 0xf8u);
+                if ((playing & 1u) != 0u || state != 0u) {
+                    g_loading_burst_active.store(false, std::memory_order_relaxed);
+                    return false;
+                }
+            }
+        }
+    }
     if (base && Vma::MenuManPtr + sizeof(std::uint64_t) <= img_size) {
         const std::uint8_t open_flag = *(base + Vma::NowLoadingOpenFlag);
         const std::uint64_t menu_man =

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <vector>
@@ -122,6 +123,12 @@ struct Port {
     std::mutex status_mutex;        ///< flip status, attributes
     std::condition_variable label_cv;
     std::condition_variable vblank_cv;
+    std::atomic<u32> vblank_waiters{0};
+    std::atomic<bool> vblank_wake_needed{false};
+    bool vblank_parked = false;
+    u64 vblank_park_epoch_ns = 0;
+    u64 vblank_park_base_count = 0;
+    u32 vblank_hz_cached = 60;
     int flip_rate = 0; ///< show a flip every (flip_rate + 1) vblanks
     int prev_index = -1;
     /// Buffers given back to the game when the flip after theirs was queued (Display::QueueFlip,

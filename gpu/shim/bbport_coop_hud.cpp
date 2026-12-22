@@ -45,6 +45,7 @@
 #include "bbport_party_icons.h"
 #include "bbport_party_layout.h"
 #include "bbport_settings.h"
+#include "bbport_toggles.h"
 #include "bbport_ui_sfx.h"
 #include "common/thread.h"
 #include "coop_ui/bbport_grimoire_art.h"
@@ -322,6 +323,7 @@ ImTextureData* textures[PieceCount] = {};
 ImFont* font = nullptr; // the game's menu font
 bool font_tried = false;
 bool tried = false;
+bool coop_tried = false;
 
 std::vector<std::uint8_t> ReadGameFile(const char* relative) {
     std::vector<std::uint8_t> bytes;
@@ -435,12 +437,19 @@ struct DecodedAssets {
     std::optional<std::vector<std::uint8_t>> font_ttf;
     std::optional<BbCoopArt::Atlas> coop_atlas;
     int loaded_pieces = 0;
+    bool included_coop_art = false;
 };
 
-DecodedAssets DecodeAssets() {
+DecodedAssets DecodeAssets(bool include_coop_art, bool include_grimoire, bool include_font,
+                           bool only_coop_extra, const std::atomic<bool>* stop) {
     DecodedAssets out{};
     std::map<std::string, std::optional<BbGameArt::TpfFile>> files;
-    for (int i = 0; i < PieceCount; ++i) {
+    const int start_i = include_coop_art ? 0 : int(ButtonCross);
+    const int end_i = only_coop_extra ? int(ButtonCross) : int(PieceCount);
+    for (int i = start_i; i < end_i; ++i) {
+        if (stop && stop->load(std::memory_order_acquire)) {
+            return out;
+        }
         const Source& source = Sources[i];
         auto& file = files[source.file];
         if (!file) {
@@ -459,24 +468,40 @@ DecodedAssets DecodeAssets() {
         out.pieces[i] = std::move(image);
         ++out.loaded_pieces;
     }
-    if (const auto it = files.find("menu/common.tpf.dcx"); it != files.end() && it->second) {
-        out.grimoire = BbGrimoireArt::DecodeFromCommonTpf(*it->second);
+    if (include_grimoire) {
+        if (stop && stop->load(std::memory_order_acquire)) {
+            return out;
+        }
+        auto& common_file = files["menu/common.tpf.dcx"];
+        if (!common_file) {
+            common_file = BbGameArt::TpfFile::Read(ReadGameFile("menu/common.tpf.dcx"));
+        }
+        if (common_file) {
+            out.grimoire =
+                BbGrimoireArt::DecodeFromCommonTpf(*common_file, /*include_item_sheets=*/false);
+        }
     }
-    if (font == nullptr) {
+    if (include_font) {
+        if (stop && stop->load(std::memory_order_acquire)) {
+            return out;
+        }
         out.font_ttf = DecodeGameFontTtf();
     }
-    out.coop_atlas = CoopArt::Decode();
+    if (include_coop_art) {
+        if (stop && stop->load(std::memory_order_acquire)) {
+            return out;
+        }
+        out.coop_atlas = CoopArt::Decode();
+        out.included_coop_art = true;
+    }
     return out;
 }
 
 void CommitDecoded(DecodedAssets&& assets) {
-    if (tried) {
-        return;
-    }
     int loaded = 0;
     for (int i = 0; i < PieceCount; ++i) {
         auto& image = assets.pieces[i];
-        if (!image) {
+        if (!image || textures[i] != nullptr) {
             continue;
         }
         textures[i] = IM_NEW(ImTextureData)();
@@ -492,17 +517,25 @@ void CommitDecoded(DecodedAssets&& assets) {
         font_tried = true;
         RegisterGameFontTtf(*assets.font_ttf);
     }
-    std::printf("Overlay: the menus use %d of %d pieces of the game's menu art%s\n", loaded,
-                int(PieceCount), font ? " and its menu font" : " (the game's font did not load)");
+    if (assets.coop_atlas) {
+        CoopArt::Commit(std::move(assets.coop_atlas));
+    }
+    if (!tried) {
+        std::printf("Overlay: the menus use %d of %d pieces of the game's menu art%s\n", loaded,
+                    int(PieceCount), font ? " and its menu font" : " (the game's font did not load)");
+    }
     if (loaded > 0 || BbGrimoireArt::IsReady()) {
         tried = true;
     }
-    CoopArt::Commit(std::move(assets.coop_atlas));
+    if (assets.included_coop_art) {
+        coop_tried = true;
+    }
 }
 
 struct AsyncPreload {
     // 0 = idle, 1 = decoding in worker, 2 = decoded ready to commit, 3 = committed
     std::atomic<int> state{0};
+    std::atomic<bool> stop{false};
     std::mutex mtx;
     std::thread worker;
     std::optional<DecodedAssets> result;
@@ -510,6 +543,7 @@ struct AsyncPreload {
     std::chrono::steady_clock::time_point last_probe{};
 
     ~AsyncPreload() {
+        stop.store(true, std::memory_order_release);
         if (worker.joinable()) {
             worker.join();
         }
@@ -525,23 +559,34 @@ void MarkInitTime() {
     PreloadState().init_time = std::chrono::steady_clock::now();
 }
 
-void KickAsyncPreload() {
-    if (tried) {
+void KickAsyncPreload(bool bypass_delay = false) {
+    const bool want_coop = bbcoop_active();
+    const bool need_stage1 = !tried;
+    const bool need_coop_extra = want_coop && !coop_tried;
+    if (!need_stage1 && !need_coop_extra) {
         return;
     }
     auto& p = PreloadState();
-    if (p.state.load(std::memory_order_acquire) != 0) {
+    const int st = p.state.load(std::memory_order_acquire);
+    if (st == 1 || st == 2) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
-    // Wait 2.5 s after init so cold-boot & shader prewarm finish with zero CPU contention.
-    if (p.init_time.time_since_epoch().count() != 0 &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - p.init_time).count() < 2500) {
-        return;
-    }
-    if (p.last_probe.time_since_epoch().count() != 0 &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - p.last_probe).count() < 500) {
-        return;
+    // Wait until boot shader bake/prewarm finishes and at least 800 ms after init so startup
+    // stays contention-free while still completing Stage 1 decode during the intro/title screen.
+    if (!bypass_delay) {
+        if (BbStats::boot_bake_active.load(std::memory_order_acquire) ||
+            BbStats::shader_prewarm_active.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (p.init_time.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - p.init_time).count() < 800) {
+            return;
+        }
+        if (p.last_probe.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - p.last_probe).count() < 500) {
+            return;
+        }
     }
     p.last_probe = now;
     if (!HasMountedGameFile("menu/common.tpf.dcx")) {
@@ -550,17 +595,25 @@ void KickAsyncPreload() {
     if (p.worker.joinable()) {
         p.worker.join();
     }
+    const bool include_font = need_stage1 && (font == nullptr);
+    const bool only_coop_extra = !need_stage1 && need_coop_extra;
     p.state.store(1, std::memory_order_release);
-    p.worker = std::thread([] {
+    p.worker = std::thread([want_coop, need_stage1, include_font, only_coop_extra] {
         Common::SetCurrentThreadName("bb:ArtPreload");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
 #ifdef __linux__
         (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
 #endif
-        DecodedAssets decoded = DecodeAssets();
         auto& ps = PreloadState();
+        DecodedAssets decoded =
+            DecodeAssets(want_coop, need_stage1, include_font, only_coop_extra, &ps.stop);
+        if (ps.stop.load(std::memory_order_acquire)) {
+            ps.state.store(0, std::memory_order_release);
+            return;
+        }
         const bool ok = decoded.loaded_pieces > 0 ||
-                        (decoded.grimoire && decoded.grimoire->piece_count > 0);
+                        (decoded.grimoire && decoded.grimoire->piece_count > 0) ||
+                        decoded.included_coop_art;
         if (ok) {
             {
                 std::scoped_lock lk{ps.mtx};
@@ -573,14 +626,15 @@ void KickAsyncPreload() {
     });
 }
 
+bool IsPreloadInFlight() {
+    return PreloadState().state.load(std::memory_order_acquire) == 1;
+}
+
 bool HasReadyAsyncPreload() {
-    return !tried && PreloadState().state.load(std::memory_order_acquire) == 2;
+    return PreloadState().state.load(std::memory_order_acquire) == 2;
 }
 
 bool CommitAsyncPreloadIfReady() {
-    if (tried) {
-        return false;
-    }
     auto& p = PreloadState();
     if (p.state.load(std::memory_order_acquire) != 2) {
         return false;
@@ -603,38 +657,25 @@ bool CommitAsyncPreloadIfReady() {
     return false;
 }
 
-/// Reads the pieces and the font once, before a frame (new textures and fonts go to the backend
-/// with the next NewFrame). Uses pre-decoded background assets when ready.
+/// Commits pre-decoded background menu art when ready, or kicks the background worker without
+/// ever blocking bb:Present (eliminates the 100-380 ms first-Insert synchronous join/decode hitch).
 void Load() {
-    if (tried) {
+    const bool want_coop = bbcoop_active();
+    if (tried && (!want_coop || coop_tried)) {
         return;
     }
     auto& p = PreloadState();
     const int st = p.state.load(std::memory_order_acquire);
     if (st == 2) {
-        if (CommitAsyncPreloadIfReady()) {
-            return;
-        }
-    } else if (st == 1) {
-        if (p.worker.joinable()) {
-            p.worker.join();
-        }
-        if (CommitAsyncPreloadIfReady()) {
-            return;
-        }
-    }
-    // Retry lazily if /app0 isn't mounted yet; latch permanently once common.tpf.dcx is readable.
-    static auto last_attempt = std::chrono::steady_clock::time_point{};
-    const auto now = std::chrono::steady_clock::now();
-    if (last_attempt.time_since_epoch().count() != 0 &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_attempt).count() < 500) {
+        CommitAsyncPreloadIfReady();
         return;
     }
-    last_attempt = now;
-    CommitDecoded(DecodeAssets());
-    if (tried) {
-        p.state.store(3, std::memory_order_release);
+    if (st == 1) {
+        // Background decode is in flight on bb:ArtPreload; let the menu wait 1-3 frames instead of
+        // stalling bb:Present on worker.join().
+        return;
     }
+    KickAsyncPreload(/*bypass_delay=*/true);
 }
 
 /// The co-op art's piece in place of the game's `piece`, if it has one.
@@ -6534,6 +6575,7 @@ void Init(const Vulkan::Instance& instance, ImFont* sans, const unsigned char* f
     fallback_ttf_bytes = fallback_ttf_size;
     initialized = true;
     MenuArt::MarkInitTime();
+    BbGrimoireArt::SetCommonTpfReader([] { return MenuArt::ReadGameFile("menu/common.tpf.dcx"); });
     bbgpu_add_pointer_query(&QueryCoopPointer);
     // BbMap3d::Init only caches Vulkan handles (zero allocations until Upload()); always init
     // unconditionally because libbbcoop.so loads ~25 ms AFTER BbOverlay::Init completes!
@@ -6812,11 +6854,15 @@ bool DrawKeyGuideIcon(ImDrawList* draw, std::string_view kg_name, ImVec2 p0, flo
     return true;
 }
 
-void KickAsyncPreload() {
+void KickAsyncPreload(bool bypass_delay) {
     if (!initialized) {
         return;
     }
-    MenuArt::KickAsyncPreload();
+    MenuArt::KickAsyncPreload(bypass_delay);
+}
+
+bool IsArtPreloadInFlight() {
+    return initialized && MenuArt::IsPreloadInFlight();
 }
 
 bool HasReadyAsyncPreload() {

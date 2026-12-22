@@ -70,18 +70,22 @@ void WriteLabel(void* address, u64 value, u32 num_bytes, BbFreeCheck::Source sou
     BbWriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, BbWriteLog::Fence);
     Diagnostics::NoteLabel(Diagnostics::LabelStep::GraphicsWritten, reinterpret_cast<u64>(address),
                            value, num_bytes);
-    const auto start = std::chrono::steady_clock::now();
+    const bool free_check_on = BbFreeCheck::Enabled();
+    const auto start = free_check_on ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
     if (!memory->TryWriteBacking(address, &value, num_bytes)) {
         StoreLabel(address, value, num_bytes);
     }
     if (auto* rasterizer = memory->GetRasterizer()) {
         rasterizer->NoteLateCommandWrite(reinterpret_cast<VAddr>(address), &value, num_bytes);
     }
-    BbFreeCheck::NoteFenceWritten(
-        reinterpret_cast<u64>(address),
-        u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                                 start)
-                .count()));
+    if (free_check_on) [[unlikely]] {
+        BbFreeCheck::NoteFenceWritten(
+            reinterpret_cast<u64>(address),
+            u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count()));
+    }
 }
 
 /// BB_FENCE_DELAY_TEST=1 (an experiment): every 200th fence comes 80 ms late; if the guest

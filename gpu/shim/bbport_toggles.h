@@ -126,21 +126,21 @@ inline std::atomic<std::uint64_t> shadow_copies{0}, shadow_bytes{0};
 inline std::atomic<std::uint64_t> idle_flushes{0};
 inline std::atomic<std::uint64_t> drain_flushes{0}; ///< submissions sent as the GPU reached the last one
 /// EOP fences with data: decoded, and their labels written (a growing gap: lost fences, guest leaks).
-inline std::atomic<std::uint64_t> eop_decoded{0}, eop_written{0}, gpu_labels{0};
-/// True legacy PM4 EventWriteEopTask packets with data (excludes DirectVk label/query packets).
+alignas(64) inline std::atomic<std::uint64_t> eop_decoded{0};
 inline std::atomic<std::uint64_t> legacy_eop_decoded{0};
-/// N1 Native VkBuffer direct hits vs BufferCache emulator fallback resolutions.
-inline std::atomic<std::uint64_t> native_buf_hits{0}, native_buf_misses{0};
-/// N2.1 Native VkImageView/VkSampler direct handle hits vs legacy T#/S# fallback resolutions.
+alignas(64) inline std::atomic<std::uint64_t> eop_written{0}, gpu_labels{0};
+/// N1 Native VkBuffer direct hits vs BufferCache emulator fallback resolutions (Stage B).
+alignas(64) inline std::atomic<std::uint64_t> native_buf_hits{0}, native_buf_misses{0};
+/// N2.1 Native VkImageView/VkSampler direct handle hits vs legacy T#/S# fallback resolutions (Stage B).
 inline std::atomic<std::uint64_t> native_tex_hits{0}, native_tex_misses{0};
 /// Stage 5 NativeCmdStream direct 3D draws vs legacy DrawPacket bridge draws on Stage B.
 inline std::atomic<std::uint64_t> native_stream_draws{0}, legacy_stream_draws{0};
-/// N2.2 Incremental Push Descriptor slots deduplicated vs total graphics descriptor slots bound.
+/// N2.2 Incremental Push Descriptor slots deduplicated vs total graphics descriptor slots bound (Stage B).
 inline std::atomic<std::uint64_t> desc_push_saved{0}, desc_push_total{0};
-/// G2.2 Render passes upgraded from AttachmentLoadOp::eLoad to eDontCare vs total color passes.
+/// G2.2 Render passes upgraded from AttachmentLoadOp::eLoad to eDontCare vs total color passes (Stage B).
 inline std::atomic<std::uint64_t> dont_care_passes{0}, total_render_passes{0};
 /// sceGnmAreSubmitsAllowed calls, and those that answered no (submission lock held).
-inline std::atomic<std::uint64_t> submits_allowed_queries{0}, submits_refused{0}, submit_done_calls{0};
+alignas(64) inline std::atomic<std::uint64_t> submits_allowed_queries{0}, submits_refused{0}, submit_done_calls{0};
 /// Guest time blocked in Gnm submissions on the previous frame (submission lock or BB_SUBMIT_LOCK=frame).
 inline std::atomic<std::uint64_t> gnm_frame_waits{0}, gnm_frame_wait_ns{0};
 /// Submissions to the compute queues (sceGnmDingDong).
@@ -149,12 +149,12 @@ inline std::atomic<std::uint64_t> asc_submits{0};
 inline std::array<std::atomic<std::uint64_t>, 4> range_allocators{}, range_live{}, range_bytes{};
 inline std::atomic<std::int64_t> hot_pages{0};
 /// Stall diagnostics (BB_FRAME_STATS): per-frame deltas printed for frames over 40 ms.
-inline std::atomic<std::uint64_t> images_registered{0};
+alignas(64) inline std::atomic<std::uint64_t> images_registered{0};
 inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<void*> gpu_thread_handle{nullptr}; ///< Win32 duplicated HANDLE for GetThreadTimes
-inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
+alignas(64) inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
 /// Frames the GPU command thread has started (display pass), for per-frame diagnostics.
 inline std::atomic<std::uint64_t> gpu_frames{0};
 /// Wall time spent in operations suspected of stalls (ns, all threads).
@@ -174,6 +174,13 @@ inline const bool enabled = [] {
     const char* env = std::getenv("BB_FRAME_STATS");
     return env && env[0] == '1';
 }();
+/// Live opt-in telemetry flag: true ONLY while Detailed F9 HUD, Insert Dev/Debug tab,
+/// 30s FrameTrace, BB_FRAME_STATS=1, or explicit HUD stdout logging is active.
+/// Keeps shipping normal-gameplay hot paths at strictly zero telemetry/clock/atomic cost.
+alignas(64) inline std::atomic<bool> hud_telemetry_active{false};
+[[gnu::always_inline]] inline bool HudTelemetryActive() noexcept {
+    return hud_telemetry_active.load(std::memory_order_relaxed);
+}
 struct Timer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start =

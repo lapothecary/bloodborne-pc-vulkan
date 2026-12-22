@@ -7,10 +7,13 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -139,17 +142,27 @@ private:
 
     bool LoadStreamFile(const std::filesystem::path& path, bool store_recipes);
     bool ParseStreamBytes(const u8* data, size_t size, bool store_recipes);
-    bool EnsureCaptureStreamOpenLocked();
-    void AppendRecordLocked(RecordKind kind, const std::vector<u8>& payload);
+    bool EnsureCaptureStreamOpenIoLocked();
+    void EnqueueRecord(RecordKind kind, std::vector<u8>&& payload);
+    void CaptureWriterLoop(std::stop_token stop);
 
     mutable std::mutex mutex_;
     std::atomic<bool> initialized_{false};
-    bool capture_enabled_{true};
+    std::atomic<bool> capture_enabled_{true};
     bool catalog_found_{false};
 
     std::filesystem::path catalog_path_;
     std::filesystem::path capture_path_;
     std::ofstream capture_stream_;
+
+    struct PendingWrite {
+        RecordKind kind;
+        std::vector<u8> payload;
+    };
+    std::mutex io_mutex_;
+    std::condition_variable_any io_cv_;
+    std::deque<PendingWrite> pending_writes_;
+    std::jthread capture_writer_;
 
     std::vector<StageRecipe> stage_recipes_;
     std::vector<GraphicsPsoRecipe> gfx_pso_recipes_;

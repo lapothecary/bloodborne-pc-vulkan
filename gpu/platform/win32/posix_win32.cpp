@@ -419,6 +419,7 @@ struct Win32TopologyMasks {
     DWORD_PTR gx_workers = 0;
     DWORD_PTR gpu = 0;
     DWORD_PTR helper = 0;
+    uint32_t logical_cpus = 0;
 };
 
 const DWORD g_main_thread_id = GetCurrentThreadId();
@@ -442,6 +443,7 @@ const Win32TopologyMasks& GetWin32Topology() {
             __builtin_popcountll(proc_mask) <= 2) {
             return res;
         }
+        res.logical_cpus = static_cast<uint32_t>(__builtin_popcountll(proc_mask));
 
         struct PhysCore {
             DWORD_PTR mask = 0;
@@ -449,6 +451,7 @@ const Win32TopologyMasks& GetWin32Topology() {
             DWORD_PTR smt = 0;
             int eff_class = 0;
             int domain = 0;
+            bool partial = false;
         };
         std::vector<PhysCore> cores;
         int min_eff = 9999;
@@ -468,13 +471,15 @@ const Win32TopologyMasks& GetWin32Topology() {
                     if (info->Relationship == RelationProcessorCore &&
                         info->Processor.GroupCount >= 1 &&
                         info->Processor.GroupMask[0].Group == 0) {
-                        const DWORD_PTR m = info->Processor.GroupMask[0].Mask & proc_mask;
+                        const DWORD_PTR full_m = info->Processor.GroupMask[0].Mask;
+                        const DWORD_PTR m = full_m & proc_mask;
                         if (m != 0) {
                             const DWORD_PTR prim = m & (~m + 1);
                             const int eff = int(info->Processor.EfficiencyClass);
                             min_eff = std::min(min_eff, eff);
                             max_eff = std::max(max_eff, eff);
-                            cores.push_back(PhysCore{m, prim, m & ~prim, eff, 0});
+                            cores.push_back(
+                                PhysCore{m, prim, m & ~prim, eff, 0, m != full_m});
                         }
                     }
                     ptr += info->Size;
@@ -553,15 +558,22 @@ const Win32TopologyMasks& GetWin32Topology() {
             return domains[a].phys_count > domains[b].phys_count;
         });
 
-        // Pick the best available core index from `cores` matching `pred`, avoiding CPU 0
-        // (Windows's default DPC/ISR/DWM core, primary bit == 1) whenever another eligible core
-        // in the same pool has equal EfficiencyClass.
+        // Pick the best available core index from `cores` matching `pred`, preferring non-partial
+        // physical cores (avoiding Process Lasso half-SMT cores) and avoiding CPU 0
+        // (Windows's default DPC/ISR/DWM core, primary bit == 1).
         std::vector<uint8_t> core_used(cores.size(), 0);
         auto pick_core = [&](auto&& pred, bool avoid_cpu0) -> size_t {
             int max_e = -1;
             for (size_t i = 0; i < cores.size(); ++i) {
-                if (!core_used[i] && pred(cores[i])) {
+                if (!core_used[i] && !cores[i].partial && pred(cores[i])) {
                     max_e = std::max(max_e, cores[i].eff_class);
+                }
+            }
+            if (max_e < 0) {
+                for (size_t i = 0; i < cores.size(); ++i) {
+                    if (!core_used[i] && pred(cores[i])) {
+                        max_e = std::max(max_e, cores[i].eff_class);
+                    }
                 }
             }
             if (max_e < 0) {
@@ -569,10 +581,16 @@ const Win32TopologyMasks& GetWin32Topology() {
             }
             if (avoid_cpu0) {
                 for (size_t i = 0; i < cores.size(); ++i) {
-                    if (!core_used[i] && pred(cores[i]) && cores[i].eff_class == max_e &&
-                        cores[i].primary != DWORD_PTR(1)) {
+                    if (!core_used[i] && !cores[i].partial && pred(cores[i]) &&
+                        cores[i].eff_class == max_e && cores[i].primary != DWORD_PTR(1)) {
                         return i;
                     }
+                }
+            }
+            for (size_t i = 0; i < cores.size(); ++i) {
+                if (!core_used[i] && !cores[i].partial && pred(cores[i]) &&
+                    cores[i].eff_class == max_e) {
+                    return i;
                 }
             }
             for (size_t i = 0; i < cores.size(); ++i) {
@@ -745,20 +763,30 @@ const Win32TopologyMasks& GetWin32Topology() {
                 res.gx_workers = (p_phys >= 8) ? p_remaining : (p_remaining | e_mask);
                 res.helper = e_mask;
             } else {
-                // CASE 3: Single-L3 Homogeneous CPU with >= 6 Physical Cores
-                // (e.g. Ryzen 5 5600X/7600X, Ryzen 7 5800X3D/7800X3D/9800X3D, Intel 6c/8c).
-                // Always give main a 2-core failover pool (avoiding CPU 0) and share a dedicated
-                // 2-3 core RHI critical pool when >= 8 physical cores, leaving >= 5 cores for workers.
+                // CASE 3: Single-L3 Homogeneous CPU.
+                // On < 8 physical cores (e.g. 6c/6t i5-8400/i5-9400F, 6c/12t R5 5600X), carving
+                // an exclusive core for `main` forces `bb:GpuComm`/`bb:DrawRec`/`bb:Present` onto
+                // the remaining 5 cores together with 6 GX workers and CPU 0 (Windows DPCs),
+                // causing 3-7 ms preemption spikes in uncapped play. Leave affinity unpinned so
+                // Windows schedules freely across all cores, and rely on thread priorities alone.
+                if (cores.size() < 8) {
+                    std::printf("GPU: Win32 thread topology: %zu physical cores (%u logical) across "
+                                "%zu L3 domain (unpinned; balanced NORMAL priority inside "
+                                "ABOVE_NORMAL process class)\n",
+                                cores.size(), res.logical_cpus, domains.size());
+                    std::fflush(stdout);
+                    return res;
+                }
+                // >= 8 physical cores: give main a 2-core failover pool (avoiding CPU 0) and share
+                // a dedicated 2-3 core RHI critical pool, leaving >= 5 cores for workers.
                 auto any_core = [](const PhysCore&) { return true; };
                 DWORD_PTR rhi_crit = 0;
                 if (cores.size() >= 10) {
                     res.game_main = carve_pool(any_core, 2, 0, true);
                     rhi_crit = carve_pool(any_core, 3, 0, true);
-                } else if (cores.size() >= 8) {
-                    res.game_main = carve_pool(any_core, 1, 1, true);
-                    rhi_crit = carve_pool(any_core, 2, 1, true);
                 } else {
                     res.game_main = carve_pool(any_core, 1, 1, true);
+                    rhi_crit = carve_pool(any_core, 2, 1, true);
                 }
                 for (size_t i = 0; i < cores.size(); ++i) {
                     if (!core_used[i]) {
@@ -796,6 +824,133 @@ const Win32TopologyMasks& GetWin32Topology() {
     return topo;
 }
 
+// B7 (M8-5): Win10/11 CPU Sets (`SetProcessDefaultCpuSets` + `SetThreadSelectedCpuSets`).
+// Using process default CPU Sets keeps unlisted Vulkan driver / WDDM / audio / overlay threads off
+// dedicated `main` & RHI-Crit cores while remaining scheduler-friendly under Thread Director.
+// Override via BB_WIN32_CPU_SETS=0 to revert to hard SetThreadAffinityMask.
+struct Win32CpuSetsApi {
+    using GetInfoFn = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+    using SetProcFn = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+    using SetThrFn = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+
+    GetInfoFn get_info = nullptr;
+    SetProcFn set_proc = nullptr;
+    SetThrFn set_thr = nullptr;
+    ULONG bit_to_id[64]{};
+    bool ready = false;
+    bool process_default_set = false;
+
+    static Win32CpuSetsApi& Get() noexcept {
+        static Win32CpuSetsApi api = [] {
+            Win32CpuSetsApi a{};
+            const char* env = bb_env("BB_WIN32_CPU_SETS");
+            if (env && env[0] == '0') {
+                return a;
+            }
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            if (!k32) {
+                return a;
+            }
+            a.get_info = reinterpret_cast<GetInfoFn>(
+                GetProcAddress(k32, "GetSystemCpuSetInformation"));
+            a.set_proc = reinterpret_cast<SetProcFn>(
+                GetProcAddress(k32, "SetProcessDefaultCpuSets"));
+            a.set_thr = reinterpret_cast<SetThrFn>(
+                GetProcAddress(k32, "SetThreadSelectedCpuSets"));
+            if (!a.get_info || !a.set_proc || !a.set_thr) {
+                return a;
+            }
+            ULONG needed = 0;
+            a.get_info(nullptr, 0, &needed, GetCurrentProcess(), 0);
+            if (needed == 0) {
+                return a;
+            }
+            std::vector<uint8_t> buf(needed);
+            if (!a.get_info(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data()), needed,
+                            &needed, GetCurrentProcess(), 0)) {
+                return a;
+            }
+            ULONG mapped = 0;
+            size_t off = 0;
+            while (off + sizeof(SYSTEM_CPU_SET_INFORMATION) <= needed) {
+                auto* entry = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+                if (entry->Size == 0) {
+                    break;
+                }
+                if (entry->Type == CpuSetInformation && entry->CpuSet.Group == 0 &&
+                    entry->CpuSet.LogicalProcessorIndex < 64 && entry->CpuSet.Id != 0) {
+                    a.bit_to_id[entry->CpuSet.LogicalProcessorIndex] = entry->CpuSet.Id;
+                    ++mapped;
+                }
+                off += entry->Size;
+            }
+            a.ready = (mapped > 0);
+            return a;
+        }();
+        return api;
+    }
+
+    ULONG MaskToIds(DWORD_PTR mask, ULONG (&out)[64]) const noexcept {
+        ULONG n = 0;
+        for (unsigned bit = 0; bit < 64u && mask != 0; ++bit) {
+            if ((mask & (DWORD_PTR(1) << bit)) != 0) {
+                const ULONG id = bit_to_id[bit];
+                if (id != 0) {
+                    out[n++] = id;
+                }
+                mask &= ~(DWORD_PTR(1) << bit);
+            }
+        }
+        return n;
+    }
+};
+
+void EnsureWin32ProcessDefaultCpuSets(const Win32TopologyMasks& topo) noexcept {
+    if (topo.game_main == 0) {
+        return;
+    }
+    auto& api = Win32CpuSetsApi::Get();
+    if (!api.ready) {
+        return;
+    }
+    static std::atomic<bool> applied{false};
+    if (applied.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    const DWORD_PTR reserved = topo.game_main | topo.gpu_comm | topo.draw_rec |
+                               topo.vk_recorder | topo.present;
+    DWORD_PTR shared_mask = (topo.game_workers | topo.gx_workers | topo.gpu | topo.helper) & ~reserved;
+    if (shared_mask == 0) {
+        shared_mask = topo.game_workers | topo.gpu | topo.helper;
+    }
+    ULONG ids[64]{};
+    const ULONG n = api.MaskToIds(shared_mask, ids);
+    if (n > 0 && api.set_proc(GetCurrentProcess(), ids, n)) {
+        api.process_default_set = true;
+        std::printf("GPU: Win32 CPU Sets active (SetProcessDefaultCpuSets=%lu shared CPUs, "
+                    "isolating main=%#llx & rhi_crit=%#llx from driver/OS threads)\n",
+                    static_cast<unsigned long>(n),
+                    static_cast<unsigned long long>(topo.game_main),
+                    static_cast<unsigned long long>(topo.gpu_comm));
+        std::fflush(stdout);
+    }
+}
+
+void ApplyWin32ThreadPin(HANDLE thread_handle, DWORD_PTR mask) noexcept {
+    if (mask == 0) {
+        return;
+    }
+    auto& api = Win32CpuSetsApi::Get();
+    if (api.ready) {
+        ULONG ids[64]{};
+        const ULONG n = api.MaskToIds(mask, ids);
+        if (n > 0 && api.set_thr(thread_handle, ids, n)) {
+            return;
+        }
+    }
+    SetThreadAffinityMask(thread_handle, mask);
+}
+
 HANDLE g_gx_worker_handles[16]{};
 DWORD g_gx_worker_tids[16]{};
 std::atomic<uint32_t> g_gx_worker_count{0u};
@@ -824,6 +979,25 @@ void RegisterWin32GxWorkerHandle() {
     ReleaseSRWLockExclusive(&g_gx_reg_lock);
 }
 
+bool Win32ThreadBoostAllowed(const Win32TopologyMasks& topo) noexcept {
+    static const int override_mode = [] {
+        const char* env = bb_env("BB_WIN32_THREAD_BOOST");
+        if (!env || !*env) {
+            return -1;
+        }
+        return (env[0] == '0') ? 0 : 1;
+    }();
+    if (override_mode >= 0) {
+        return override_mode != 0;
+    }
+    // Only boost critical game/RHI threads when we have >= 8 physical cores with pinned pools
+    // (`topo.game_main != 0`) and > 8 logical threads. On <= 8 logical / unpinned 6-core CPUs
+    // (e.g. 6c/6t i5-8400), boosting waiters (`main`, RHI threads) above `GXWorker`/`CSChrThread`
+    // causes 16-60 ms priority-inversion stalls and 6-10 ms Stage B timeslice preemptions.
+    // Process-level `ABOVE_NORMAL_PRIORITY_CLASS` already prioritizes the entire game over OS apps.
+    return topo.game_main != 0 && topo.logical_cpus > 8u;
+}
+
 void ApplyWin32ThreadTopologyByName(const char* name) {
     if (!name || !*name) {
         return;
@@ -835,9 +1009,8 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         RegisterWin32GxWorkerHandle();
     }
     const auto& topo = GetWin32Topology();
-    if (topo.game_main == 0) {
-        return;
-    }
+    const bool pinned = (topo.game_main != 0);
+    const bool allow_boost = Win32ThreadBoostAllowed(topo);
     static const bool fast_load_res = [] {
         return !bb_env_off("BB_FAST_LOAD");
     }();
@@ -845,12 +1018,10 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
     bool boost = false;
     if (std::strcmp(name, "main") == 0) {
         mask = topo.game_main;
-        boost = true;
+        boost = allow_boost;
     } else if (starts_with(name, "GXWorker")) {
         mask = topo.gx_workers ? topo.gx_workers : topo.game_workers;
-        // Match main/HavokWorker/GXRenderThread priority so AdhocDraw & ScaleformStep sync
-        // barriers never stall 15-30ms behind Windows quantum preemption on hybrid 6P+4E CPUs.
-        boost = true;
+        boost = allow_boost;
     } else if (starts_with(name, "HavokWorker") ||
                starts_with(name, "CSChrThread") ||
                starts_with(name, "CSClothThread") ||
@@ -865,7 +1036,12 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
                starts_with(name, "CSMenu") ||
                (fast_load_res && starts_with(name, "Core.Res."))) {
         mask = topo.game_workers;
-        if (starts_with(name, "HavokWorker") || starts_with(name, "GXRenderThread")) {
+        // Every synchronous worker pool that `main` joins must match `main`'s priority when
+        // boosting is active so a spinning waiter never starves its own workers.
+        if (allow_boost &&
+            (starts_with(name, "HavokWorker") || starts_with(name, "GXRenderThread") ||
+             starts_with(name, "CSChrThread") || starts_with(name, "CSClothThread") ||
+             starts_with(name, "SpClothVertex") || starts_with(name, "FD4JobWorker"))) {
             boost = true;
         }
     } else if (std::strcmp(name, "bb:GpuComm") == 0) {
@@ -875,7 +1051,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         mask = (g_gpu_comm_thread_id.load(std::memory_order_relaxed) == self_tid && topo.gpu_comm != 0)
                    ? topo.gpu_comm
                    : topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (std::strcmp(name, "bb:DrawRec") == 0) {
         DWORD expected = 0;
         const DWORD self_tid = GetCurrentThreadId();
@@ -883,7 +1059,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         mask = (g_draw_rec_thread_id.load(std::memory_order_relaxed) == self_tid && topo.draw_rec != 0)
                    ? topo.draw_rec
                    : topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (std::strcmp(name, "bb:VkRecorder") == 0) {
         DWORD expected = 0;
         const DWORD self_tid = GetCurrentThreadId();
@@ -891,7 +1067,7 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         mask = (g_vk_recorder_thread_id.load(std::memory_order_relaxed) == self_tid && topo.vk_recorder != 0)
                    ? topo.vk_recorder
                    : topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (std::strcmp(name, "bb:Present") == 0) {
         DWORD expected = 0;
         const DWORD self_tid = GetCurrentThreadId();
@@ -899,12 +1075,12 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
         mask = (g_present_thread_id.load(std::memory_order_relaxed) == self_tid && topo.present != 0)
                    ? topo.present
                    : topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (starts_with(name, "bb:Resolve") ||
                std::strcmp(name, "bb:TexBind") == 0 ||
                starts_with(name, "bb:VkRecorder")) {
         mask = topo.gpu;
-        boost = true;
+        boost = allow_boost;
     } else if (starts_with(name, "bb:") ||
                starts_with(name, "bb-probe:") ||
                std::strcmp(name, "MOMainThread") == 0 ||
@@ -930,11 +1106,12 @@ void ApplyWin32ThreadTopologyByName(const char* name) {
                starts_with(name, "KatanaMain")) {
         mask = topo.helper;
     }
-    if (mask != 0) {
-        SetThreadAffinityMask(GetCurrentThread(), mask);
-        if (boost) {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        }
+    if (pinned && mask != 0) {
+        EnsureWin32ProcessDefaultCpuSets(topo);
+        ApplyWin32ThreadPin(GetCurrentThread(), mask);
+    }
+    if (boost) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
 } // namespace
@@ -1089,10 +1266,11 @@ void bb_win32_background_thread(void) {
 }
 
 void bb_win32_critical_thread(int level) {
-    // Never THREAD_PRIORITY_TIME_CRITICAL: bb:Present waits (atomic wait = yield/Sleep(0) polling
-    // under MinGW libc++) on Stage B, which waits on bb:Resolve0 (ABOVE_NORMAL). A TIME_CRITICAL
-    // waiter on the shared 0xfc0 RHI pool starved Resolve0 until the Windows balance-set manager
-    // boosted it (~4 s): periodic 2.5-5.8 s freezes on 6-core / 2-CCX CPUs with an FPS cap (v1.2.7).
+    // Never THREAD_PRIORITY_TIME_CRITICAL: bb:Present waits on Stage B, which waits on workers.
+    // On <= 8 logical / unpinned CPUs, avoid boosting individual threads above workers at all.
+    if (!Win32ThreadBoostAllowed(GetWin32Topology())) {
+        return;
+    }
     SetThreadPriority(GetCurrentThread(),
                       level >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL);
 }
@@ -1103,7 +1281,8 @@ void bb_win32_pin_gpu_comm_core(void) {
     g_gpu_comm_thread_id.store(self_tid, std::memory_order_relaxed);
     const DWORD_PTR m = topo.gpu_comm != 0 ? topo.gpu_comm : topo.gpu;
     if (m != 0) {
-        SetThreadAffinityMask(GetCurrentThread(), m);
+        EnsureWin32ProcessDefaultCpuSets(topo);
+        ApplyWin32ThreadPin(GetCurrentThread(), m);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
@@ -1114,7 +1293,8 @@ void bb_win32_pin_draw_rec_core(void) {
     g_draw_rec_thread_id.store(self_tid, std::memory_order_relaxed);
     const DWORD_PTR m = topo.draw_rec != 0 ? topo.draw_rec : topo.gpu;
     if (m != 0) {
-        SetThreadAffinityMask(GetCurrentThread(), m);
+        EnsureWin32ProcessDefaultCpuSets(topo);
+        ApplyWin32ThreadPin(GetCurrentThread(), m);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
@@ -1125,7 +1305,8 @@ void bb_win32_pin_vk_recorder_core(void) {
     g_vk_recorder_thread_id.store(self_tid, std::memory_order_relaxed);
     const DWORD_PTR m = topo.vk_recorder != 0 ? topo.vk_recorder : topo.gpu;
     if (m != 0) {
-        SetThreadAffinityMask(GetCurrentThread(), m);
+        EnsureWin32ProcessDefaultCpuSets(topo);
+        ApplyWin32ThreadPin(GetCurrentThread(), m);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
@@ -1136,7 +1317,8 @@ void bb_win32_pin_present_core(void) {
     g_present_thread_id.store(self_tid, std::memory_order_relaxed);
     const DWORD_PTR m = topo.present != 0 ? topo.present : topo.gpu;
     if (m != 0) {
-        SetThreadAffinityMask(GetCurrentThread(), m);
+        EnsureWin32ProcessDefaultCpuSets(topo);
+        ApplyWin32ThreadPin(GetCurrentThread(), m);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
@@ -1144,14 +1326,16 @@ void bb_win32_pin_present_core(void) {
 void bb_win32_pin_gpu_domain(void) {
     const auto& topo = GetWin32Topology();
     if (topo.gpu != 0) {
-        SetThreadAffinityMask(GetCurrentThread(), topo.gpu);
+        EnsureWin32ProcessDefaultCpuSets(topo);
+        ApplyWin32ThreadPin(GetCurrentThread(), topo.gpu);
     }
 }
 
 void bb_win32_pin_helper_domain(void) {
     const auto& topo = GetWin32Topology();
     if (topo.helper != 0) {
-        SetThreadAffinityMask(GetCurrentThread(), topo.helper);
+        EnsureWin32ProcessDefaultCpuSets(topo);
+        ApplyWin32ThreadPin(GetCurrentThread(), topo.helper);
     }
 }
 
@@ -1160,15 +1344,32 @@ void bb_win32_apply_thread_topology(void) {
     if (topo.game_main == 0) {
         return;
     }
+    EnsureWin32ProcessDefaultCpuSets(topo);
     static std::atomic<bool> main_pinned{false};
     if (!main_pinned.exchange(true, std::memory_order_relaxed)) {
         if (HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE,
                                   g_main_thread_id)) {
-            SetThreadAffinityMask(h, topo.game_main);
+            ApplyWin32ThreadPin(h, topo.game_main);
             SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
             CloseHandle(h);
         }
     }
+}
+
+uint64_t bb_win32_mono_ns(void) {
+    static const uint64_t freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) : 10000000ULL;
+    }();
+    LARGE_INTEGER cnt{};
+    QueryPerformanceCounter(&cnt);
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(cnt.QuadPart) * 1000000000ULL) /
+                                 freq);
+}
+
+uint32_t bb_win32_tid(void) {
+    return static_cast<uint32_t>(GetCurrentThreadId());
 }
 
 void bb_win32_wait_u32(const void* addr, uint32_t expected) {
@@ -1185,6 +1386,78 @@ void bb_win32_wait_u32(const void* addr, uint32_t expected) {
     }
     reinterpret_cast<const std::atomic<uint32_t>*>(addr)->wait(expected,
                                                                std::memory_order_acquire);
+}
+
+int bb_win32_wait_u32_until_ns(const void* addr, uint32_t expected, uint64_t deadline_mono_ns) {
+    if (!addr) {
+        return 1;
+    }
+    auto* p = static_cast<const uint32_t*>(addr);
+    if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+        return 1;
+    }
+    if (deadline_mono_ns == 0) {
+        if (g_wait_addr_api.ready) {
+            while (__atomic_load_n(p, __ATOMIC_ACQUIRE) == expected) {
+                uint32_t cmp = expected;
+                if (!g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t),
+                                          INFINITE) &&
+                    GetLastError() != ERROR_TIMEOUT) {
+                    SwitchToThread();
+                }
+            }
+        } else {
+            reinterpret_cast<const std::atomic<uint32_t>*>(addr)->wait(
+                expected, std::memory_order_acquire);
+        }
+        return 1;
+    }
+    constexpr uint64_t kCoarseNs = 2'500'000ULL;
+    constexpr uint64_t kSliceNs = 200'000ULL;
+    constexpr uint64_t kSpinNs = 40'000ULL;
+    for (;;) {
+        if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+            return 1;
+        }
+        const uint64_t now = bb_win32_mono_ns();
+        if (now >= deadline_mono_ns) {
+            return 0;
+        }
+        const uint64_t left = deadline_mono_ns - now;
+        if (left > kCoarseNs && g_wait_addr_api.ready) {
+            const uint64_t ms64 = (left / 1'000'000ULL) - 1ULL;
+            const DWORD ms = static_cast<DWORD>(ms64 > 0x7fffffffULL ? 0x7fffffffULL : ms64);
+            uint32_t cmp = expected;
+            const BOOL ok =
+                g_wait_addr_api.wait(const_cast<void*>(addr), &cmp, sizeof(uint32_t), ms);
+            if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+                return 1;
+            }
+            if (!ok && GetLastError() != ERROR_TIMEOUT) {
+                SwitchToThread();
+            }
+            continue;
+        }
+        if (left > kSpinNs) {
+            const uint64_t slice = (left - kSpinNs < kSliceNs) ? (left - kSpinNs) : kSliceNs;
+            struct timespec req {
+                .tv_sec = static_cast<time_t>(slice / 1'000'000'000ULL),
+                .tv_nsec = static_cast<long>(slice % 1'000'000'000ULL),
+            };
+            bb_clock_nanosleep(CLOCK_MONOTONIC, 0, &req, nullptr);
+            if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+                return 1;
+            }
+            continue;
+        }
+        while (bb_win32_mono_ns() < deadline_mono_ns) {
+            if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != expected) {
+                return 1;
+            }
+            __builtin_ia32_pause();
+        }
+        return __atomic_load_n(p, __ATOMIC_ACQUIRE) != expected ? 1 : 0;
+    }
 }
 
 void bb_win32_wake_one_u32(void* addr) {

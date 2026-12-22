@@ -108,6 +108,9 @@ bool Rasterizer::SignalsPublished(u64 position) const {
 }
 
 bool Rasterizer::HasUnsubmittedSignals() {
+    if (!HonestLabels()) [[likely]] {
+        return false;
+    }
     if (local_signal_count.load(std::memory_order_acquire) != 0) {
         return true; // for the current tick, held by the recording thread
     }

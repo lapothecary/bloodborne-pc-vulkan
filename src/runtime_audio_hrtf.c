@@ -156,6 +156,20 @@ void bb_audio_hrtf_process(BbAudioHrtfState *st, const float *in_ps4, float *out
     static const int prof_L[8] = {1, 2, 0, -1, 3, 4, 5, 6};
     static const int prof_R[8] = {2, 1, 0, -1, 4, 3, 6, 5};
 
+    /* Fast pure-Stereo path: bypass 8-ch de-interleave and 8x memmove when HRTF is completely off. */
+    if (!use_hrtf && st->blend <= 0.0f) {
+        st->shelf_z1[0] = st->shelf_z1[1] = 0.0;
+        st->shelf_z2[0] = st->shelf_z2[1] = 0.0;
+        for (size_t f = 0; f < frames; ++f) {
+            const float *s = in_ps4 + f * 8u;
+            const float sL = s[0] + k * s[2] + 0.5f * s[3] + k * s[4] + k * s[6];
+            const float sR = s[1] + k * s[2] + 0.5f * s[3] + k * s[5] + k * s[7];
+            out_stereo[f * 2u + 0u] = bb_audio_soft_limit(sL);
+            out_stereo[f * 2u + 1u] = bb_audio_soft_limit(sR);
+        }
+        return;
+    }
+
     size_t done = 0;
     while (done < frames) {
         size_t n = frames - done;

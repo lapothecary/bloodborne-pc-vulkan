@@ -11,6 +11,7 @@
 
 #include <vk_mem_alloc.h>
 
+#include "bbport_fast_load.h"
 #include "bbport_settings.h"
 #include "bbport_system_info.h"
 #include "ffx_vk_portable.h"
@@ -179,6 +180,16 @@ void FrameGeneration::ResetHistory() {
     scene_captured = false;
     hudless_ready = false;
     reset_next = true;
+    static const u32 kDebounceFrames = [] {
+        if (const char* env = std::getenv("BB_FG_DEBOUNCE"); env && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            return static_cast<u32>(std::clamp<long>(v, 0L, 120L));
+        }
+        return 30u;
+    }();
+    if (BbFastLoad::IsLoadingBurstActive()) {
+        post_load_debounce = kDebounceFrames;
+    }
     std::scoped_lock lock{targets_mutex};
     ready_count = 0;
     ready_backend = 0;
@@ -324,6 +335,15 @@ void FrameGeneration::CaptureScene(const Scene& in) {
         (use_dlssg && (!in.color_view || !in.motion_view || !in.dlssg_matrices.valid)) ||
         (!use_dlssg &&
          !EnsureContext(in.render_width, in.render_height, in.width, in.height, in.color_format))) {
+        reset_next = true;
+        return;
+    }
+    if (BbFastLoad::IsLoadingBurstActive()) {
+        ResetHistory();
+        return;
+    }
+    if (post_load_debounce > 0u) {
+        --post_load_debounce;
         reset_next = true;
         return;
     }

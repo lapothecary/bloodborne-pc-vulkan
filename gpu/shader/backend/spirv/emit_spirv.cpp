@@ -343,6 +343,7 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
         ctx.AddCapability(Capability::GroupNonUniformShuffle);
     }
     if (info.uses_group_ballot || info.loads.Get(IR::Attribute::SubgroupLtMask)) {
+        ctx.AddCapability(Capability::GroupNonUniform);
         ctx.AddCapability(Capability::GroupNonUniformBallot);
     }
     if (info.uses_shader_clock) {
@@ -452,7 +453,7 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
                                  ? spv::ExecutionMode::VertexOrderCcw
                                  : spv::ExecutionMode::VertexOrderCw);
         break;
-    case SwStage::Fragment:
+    case SwStage::Fragment: {
         execution_model = spv::ExecutionModel::Fragment;
         ctx.AddExecutionMode(main, ctx.profile.lower_left_origin_mode
                                        ? spv::ExecutionMode::OriginLowerLeft
@@ -464,7 +465,23 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
         if (info.stores.GetAny(IR::Attribute::Depth)) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
         }
+        static const bool early_fragment_tests = [] {
+            const char* e = std::getenv("BB_EARLY_FRAGMENT_TESTS");
+            return !e || e[0] != '0';
+        }();
+        const bool has_buffer_write =
+            std::ranges::any_of(info.buffers, [](const auto& b) { return b.is_written; });
+        if (early_fragment_tests && !info.has_discard &&
+            !IsSpvPatchedLightAccPsHash(info.pgm_hash) &&
+            !info.stores.GetAny(IR::Attribute::Depth) &&
+            !info.stores.GetAny(IR::Attribute::SampleMask) &&
+            !info.stores.GetAny(IR::Attribute::StencilRef) &&
+            !rt.hw.fs.clip_distance_emulation && !info.has_storage_images && !has_buffer_write &&
+            !info.uses_dma) {
+            ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
+        }
         break;
+    }
     case SwStage::Geometry:
         execution_model = spv::ExecutionModel::Geometry;
         ctx.AddExecutionMode(main, InputPrimitiveMode(rt.hw.gs.in_primitive));

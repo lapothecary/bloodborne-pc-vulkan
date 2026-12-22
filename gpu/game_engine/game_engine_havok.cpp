@@ -306,16 +306,20 @@ void PS4_SYSV_ABI GameEngine_HavokWorldUpdate_Pre(void* havok_man) noexcept {
 
 // ============================================================================
 // [32] 0x159da40 (28 B) — ClothModelIns_Thread
+// Original eboot.bin tail-jumps `jmp [rax+0x20]` / `jmp [rax+0x30]` preserving
+// caller `rsi` (StepInfo* with dt at +0x8) and remaining SysV argument regs.
 // ============================================================================
-void PS4_SYSV_ABI GameEngine_ClothModelIns_Thread(void* obj) noexcept {
+void PS4_SYSV_ABI GameEngine_ClothModelIns_Thread(void* obj, void* a2, void* a3, void* a4,
+                                                  void* a5, void* a6) noexcept {
+    using ForwardFn = void(PS4_SYSV_ABI*)(void*, void*, void*, void*, void*, void*);
     auto* self = static_cast<std::uint8_t*>(obj);
     auto* flag = reinterpret_cast<std::uint32_t*>(self + 0x18);
     auto* vtbl = *reinterpret_cast<void***>(obj);
     if (*flag != 0u) {
         *flag = 0u;
-        reinterpret_cast<VoidFn>(vtbl[0x20 / 8])(obj);
+        reinterpret_cast<ForwardFn>(vtbl[0x20 / 8])(obj, a2, a3, a4, a5, a6);
     } else {
-        reinterpret_cast<VoidFn>(vtbl[0x30 / 8])(obj);
+        reinterpret_cast<ForwardFn>(vtbl[0x30 / 8])(obj, a2, a3, a4, a5, a6);
     }
 }
 
@@ -341,7 +345,9 @@ void PS4_SYSV_ABI GameEngine_ClothMgr_Pre(void* cloth_mgr, void* step_arg) noexc
         // cloth instances) take 0.244 ms single-threaded vs 0.11 ms multithreaded across
         // HavokWorkerThreads. Keep multithreaded dispatch active on all frames.
         fn_step(cloth_world, dt);
-        g_s4_xray.mt_frames.fetch_add(1, std::memory_order_relaxed);
+        if (DeepXRayEnabled()) {
+            g_s4_xray.mt_frames.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     ResolveFn<void (PS4_SYSV_ABI*)(int)>(0x1056ed0ULL)(0);

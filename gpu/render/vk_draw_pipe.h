@@ -25,6 +25,9 @@
 #include <thread>
 #include <vector>
 #include <x86intrin.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
+#endif
 
 #include "common/assert.h"
 #include "common/atomic_wait.h"
@@ -84,6 +87,8 @@ public:
         pending_size = size;
         auto* header = reinterpret_cast<Header*>(ring.get() + at % Capacity);
         header->size = size;
+        // Write-intent prefetch for the upcoming packet slot in the ring to hide L2/L3 RFO misses.
+        __builtin_prefetch(ring.get() + ((at + size) % Capacity), 1, 1);
         return reinterpret_cast<u8*>(header + 1);
     }
 
@@ -194,20 +199,26 @@ public:
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
-        const u64 start = __rdtsc();
+        const bool measure = BbSections::Enabled();
+        const u64 start = measure ? __rdtsc() : 0ULL;
+        static const u32 max_pauses = BbThreads::Available() <= 8u ? 256u : 4096u;
         for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
-            if (spins < 4096) {
+            if (spins < max_pauses) {
                 __builtin_ia32_pause();
-            } else {
+            } else if (spins < max_pauses + 64u) {
                 std::this_thread::yield();
+            } else {
+                Common::AccurateSleep(std::chrono::microseconds(50), nullptr, false);
             }
         }
-        const u64 waited = __rdtsc() - start;
-        drain_cycles += waited;
-        cycles_by_reason[slot] += waited;
-        BbSections::pipe_drains.store(drains, std::memory_order_relaxed);
-        BbSections::pipe_drain_cycles.store(drain_cycles, std::memory_order_relaxed);
-        BbSections::ExcludeFromADecode(waited);
+        if (measure) {
+            const u64 waited = __rdtsc() - start;
+            drain_cycles += waited;
+            cycles_by_reason[slot] += waited;
+            BbSections::pipe_drains.store(drains, std::memory_order_relaxed);
+            BbSections::pipe_drain_cycles.store(drain_cycles, std::memory_order_relaxed);
+            BbSections::ExcludeFromADecode(waited);
+        }
     }
 
     /// Stage A: the number the next committed packet gets (packets are numbered from 1), and
@@ -234,20 +245,26 @@ public:
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
-        const u64 start = __rdtsc();
+        const bool measure = BbSections::Enabled();
+        const u64 start = measure ? __rdtsc() : 0ULL;
+        static const u32 max_pauses = BbThreads::Available() <= 8u ? 256u : 4096u;
         for (u32 spins = 0; !ReachedPacket(number); ++spins) {
-            if (spins < 4096) {
+            if (spins < max_pauses) {
                 __builtin_ia32_pause();
-            } else {
+            } else if (spins < max_pauses + 64u) {
                 std::this_thread::yield();
+            } else {
+                Common::AccurateSleep(std::chrono::microseconds(50), nullptr, false);
             }
         }
-        const u64 waited = __rdtsc() - start;
-        drain_cycles += waited;
-        cycles_by_reason[slot] += waited;
-        BbSections::pipe_drains.store(drains, std::memory_order_relaxed);
-        BbSections::pipe_drain_cycles.store(drain_cycles, std::memory_order_relaxed);
-        BbSections::ExcludeFromADecode(waited);
+        if (measure) {
+            const u64 waited = __rdtsc() - start;
+            drain_cycles += waited;
+            cycles_by_reason[slot] += waited;
+            BbSections::pipe_drains.store(drains, std::memory_order_relaxed);
+            BbSections::pipe_drain_cycles.store(drain_cycles, std::memory_order_relaxed);
+            BbSections::ExcludeFromADecode(waited);
+        }
     }
 
     /// Stage A: position after the last committed packet; Reached(position) once B ran it.
@@ -292,10 +309,10 @@ public:
         return reinterpret_cast<const u8*>(hdr + 1);
     }
 
-    /// Statistics (stage A): packets, drains that had to wait, cycles waited, cycles stage B
-    /// spent running packets.
-    u64 packets = 0, drains = 0, drain_cycles = 0;
-    std::atomic<u64> busy_cycles{0};
+    /// Statistics: Stage A counters isolated on their own 64-byte cache line from Stage B's
+    /// `busy_cycles` to eliminate per-draw cross-core MESI RFO false sharing.
+    alignas(64) u64 packets = 0, drains = 0, drain_cycles = 0;
+    alignas(64) std::atomic<u64> busy_cycles{0};
 
 private:
     struct Header {
@@ -309,9 +326,77 @@ private:
     }
 
     void WaitForSpace(u64 at, u64 size) {
-        while (at + size - consumed.load(std::memory_order_acquire) > Capacity) {
-            __builtin_ia32_pause();
+        static const u32 max_pauses = BbThreads::Available() <= 8u ? 256u : 2048u;
+        for (u32 spins = 0; at + size - consumed.load(std::memory_order_acquire) > Capacity;
+             ++spins) {
+            if (spins < max_pauses) {
+                __builtin_ia32_pause();
+            } else if (spins < max_pauses + 64u) {
+                std::this_thread::yield();
+            } else {
+                Common::AccurateSleep(std::chrono::microseconds(50), nullptr, false);
+            }
         }
+    }
+
+    enum class LineWaitMode : u8 { Pause = 0, Mwaitx = 1, Umwait = 2 };
+
+    static LineWaitMode DetectLineWaitMode() noexcept {
+        static const LineWaitMode mode = [] {
+            const char* env = std::getenv("BB_PIPE_MWAIT");
+            if (env && env[0] == '0') {
+                return LineWaitMode::Pause;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            unsigned a = 0, b = 0, c = 0, d = 0;
+            if (__get_cpuid(0x80000001u, &a, &b, &c, &d) && (c & (1u << 29))) {
+                return LineWaitMode::Mwaitx;
+            }
+            if (__get_cpuid_count(7u, 0u, &a, &b, &c, &d) && (c & (1u << 5))) {
+                return LineWaitMode::Umwait;
+            }
+#endif
+            return LineWaitMode::Pause;
+        }();
+        return mode;
+    }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    [[gnu::noinline, gnu::target("mwaitx")]] static void MonitorWaitMwaitx(
+        const std::atomic<u64>& word, u64 seen, u32 tsc_timeout) noexcept {
+        _mm_monitorx(const_cast<std::atomic<u64>*>(&word), 0, 0);
+        if (word.load(std::memory_order_acquire) != seen) {
+            return;
+        }
+        _mm_mwaitx(0x2u, 0u, tsc_timeout); // ECX bit 1 = timer in EBX, EAX 0 = C1
+    }
+
+    [[gnu::noinline, gnu::target("waitpkg")]] static void MonitorWaitUmwait(
+        const std::atomic<u64>& word, u64 seen, u32 tsc_timeout) noexcept {
+        _umonitor(const_cast<std::atomic<u64>*>(&word));
+        if (word.load(std::memory_order_acquire) != seen) {
+            return;
+        }
+        _umwait(1u, __rdtsc() + tsc_timeout); // C0.1 fast-wake state
+    }
+#endif
+
+    static void MonitorLineSlice(const std::atomic<u64>& word, u64 seen, u32 tsc_slice) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+        const LineWaitMode mode = DetectLineWaitMode();
+        if (mode == LineWaitMode::Mwaitx) {
+            MonitorWaitMwaitx(word, seen, tsc_slice);
+            return;
+        }
+        if (mode == LineWaitMode::Umwait) {
+            MonitorWaitUmwait(word, seen, tsc_slice);
+            return;
+        }
+#endif
+        (void)word;
+        (void)seen;
+        (void)tsc_slice;
+        __builtin_ia32_pause();
     }
 
     void Run(std::stop_token stop) {
@@ -320,10 +405,12 @@ private:
         on_stage_b = true;
         BbSections::recording_thread = true;
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);
+        const bool hw_mwait = DetectLineWaitMode() != LineWaitMode::Pause;
         u64 at = 0;
         while (true) {
-            // Packets follow each other within microseconds while a frame is decoded: spin,
-            // and sleep only after a longer pause (between frames).
+            // Packets follow each other within microseconds while a frame is decoded: spin
+            // (using hardware MWAITX/UMWAIT on AMD Zen / Intel 12th+ gen to idle core power and
+            // yield SMT resources with instant store wakeup), and sleep only after a longer pause.
             u64 available = published.load(std::memory_order_acquire);
             if (available == at) {
                 BbTimeline::Note(BbTimeline::RecorderIdleBegin);
@@ -336,6 +423,9 @@ private:
                         return std::max(0, std::atoi(env));
                     }
                     const u32 cpus = BbThreads::Available();
+                    if (cpus <= 8u) {
+                        return 4;
+                    }
                     return cpus >= 16 ? 150 : (cpus >= 12 ? 35 : 15);
                 }());
                 const auto spin_until = std::chrono::steady_clock::now() + spin_time;
@@ -343,8 +433,13 @@ private:
                     if (stop.stop_requested()) {
                         return;
                     }
-                    __builtin_ia32_pause();
-                    if (!(spins & 255) && std::chrono::steady_clock::now() >= spin_until) {
+                    if (hw_mwait) {
+                        MonitorLineSlice(published, at, 12000u);
+                    } else {
+                        __builtin_ia32_pause();
+                    }
+                    const bool check_deadline = hw_mwait ? ((spins & 3u) == 0u) : !(spins & 255u);
+                    if (check_deadline && std::chrono::steady_clock::now() >= spin_until) {
                         const u32 seen = wake.load(std::memory_order_seq_cst);
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&
@@ -398,13 +493,24 @@ private:
                 }
             }
             stage_b_next_at = at + header->size;
-            const u64 start = __rdtsc();
+            if (stage_b_next_at < available) {
+                const u8* next_pkt = ring.get() + (stage_b_next_at % Capacity);
+                __builtin_prefetch(next_pkt, 0, 1);
+                __builtin_prefetch(next_pkt + 64, 0, 1);
+            }
+            const bool measure = BbSections::Enabled();
+            const u64 start = measure ? __rdtsc() : 0ULL;
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            const u64 delta = __rdtsc() - start;
-            const u64 total_busy = busy_cycles.fetch_add(delta, std::memory_order_relaxed) + delta;
-            BbSections::pipe_busy_cycles.store(total_busy, std::memory_order_relaxed);
+            if (measure) {
+                const u64 delta = __rdtsc() - start;
+                const u64 total_busy = busy_cycles.load(std::memory_order_relaxed) + delta;
+                busy_cycles.store(total_busy, std::memory_order_relaxed);
+                BbSections::pipe_busy_cycles.store(total_busy, std::memory_order_relaxed);
+            }
             at += header->size;
-            consumed_packets.fetch_add(1, std::memory_order_release);
+            // Single-writer release store (eliminates ~300k/s lock xaddq RMWs on Stage B).
+            const u64 next_consumed = consumed_packets.load(std::memory_order_relaxed) + 1ULL;
+            consumed_packets.store(next_consumed, std::memory_order_release);
             consumed.store(at, std::memory_order_release);
         }
     }
@@ -423,27 +529,32 @@ private:
             return 0;
         }();
         static const auto spin_time = std::chrono::microseconds(spin_us);
+        const bool hw_mwait = DetectLineWaitMode() != LineWaitMode::Pause;
         const bool single_worker = (num_resolvers == 1);
         u64 single_q = 0;
         while (!stop.stop_requested()) {
             u64 q_idx = single_worker ? single_q : resolve_claim.load(std::memory_order_relaxed);
-            if (q_idx >= resolve_published.load(std::memory_order_acquire)) {
+            u64 pub = resolve_published.load(std::memory_order_acquire);
+            if (q_idx >= pub) {
                 const auto spin_until =
                     spin_us > 0 ? (std::chrono::steady_clock::now() + spin_time)
                                 : std::chrono::steady_clock::time_point{};
-                for (u32 spins = 1;
-                     q_idx >= resolve_published.load(std::memory_order_acquire); ++spins) {
+                for (u32 spins = 1; q_idx >= pub; ++spins) {
                     if (stop.stop_requested()) {
                         return;
                     }
-                    __builtin_ia32_pause();
-                    // Adaptive pause spin (~14-20 us on Zen4/Intel) avoids futex wait/wake
-                    // syscalls between consecutive draws (even on 4.5 GHz / non-boost clocks)
-                    // while still sleeping cleanly during inter-frame pauses.
+                    if (hw_mwait) {
+                        MonitorLineSlice(resolve_published, pub, 12000u);
+                    } else {
+                        __builtin_ia32_pause();
+                    }
+                    // Adaptive pause / monitored wait (~14-20 us) avoids futex wait/wake syscalls
+                    // between consecutive draws while still sleeping cleanly between frames.
                     const bool should_sleep =
-                        spin_us == 0 ? ((spins & 1023u) == 0)
-                                     : (!(spins & 63u) &&
-                                        std::chrono::steady_clock::now() >= spin_until);
+                        spin_us == 0
+                            ? (hw_mwait ? ((spins & 3u) == 0u) : ((spins & 1023u) == 0u))
+                            : ((hw_mwait || !(spins & 63u)) &&
+                               std::chrono::steady_clock::now() >= spin_until);
                     if (should_sleep) {
                         const u32 seen = resolve_wake.load(std::memory_order_seq_cst);
                         resolvers_sleeping.fetch_add(1, std::memory_order_seq_cst);
@@ -456,6 +567,7 @@ private:
                     if (!single_worker) {
                         q_idx = resolve_claim.load(std::memory_order_relaxed);
                     }
+                    pub = resolve_published.load(std::memory_order_acquire);
                 }
                 continue;
             }

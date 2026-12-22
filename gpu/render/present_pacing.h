@@ -826,15 +826,21 @@ private:
 /// displays (e.g. 120 FPS under 240 Hz Cap).
 ///
 /// When `frames_ahead == 0` (explicit unbounded benchmark mode), preserves `max(swapchain + 2, 5)`.
+/// Under Windows AMD `uncapped_gpu_wait` (`post_khr` gating), Frame N waits inside `bb:Present`
+/// for GPU blit completion + `vkQueuePresentKHR` while Frame N+1 sits ready in `present_work`.
+/// Allocating 3 intermediate slots (`frames_ahead + 2`) prevents Stage B from stalling inside
+/// `GetRenderFrame()` while keeping capped latency bounded by `DeferFrameWait(frames_ahead)`.
 /// Explicit `env_override > 0` (`BB_PRESENT_FRAMES`) overrides the pool size (clamped to [2, 8]).
 inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchain_images,
                                                           std::uint32_t frames_ahead,
-                                                          int env_override) noexcept {
+                                                          int env_override,
+                                                          bool uncapped_gpu_wait = false) noexcept {
     if (env_override > 0) {
         return static_cast<std::uint32_t>(std::clamp(env_override, 2, 8));
     }
     if (frames_ahead > 0u) {
-        return std::clamp<std::uint32_t>(frames_ahead + 1u, 2u, 8u);
+        const std::uint32_t extra = uncapped_gpu_wait ? 2u : 1u;
+        return std::clamp<std::uint32_t>(frames_ahead + extra, 2u, 8u);
     }
     return std::max<std::uint32_t>(swapchain_images + 2u, 5u);
 }
@@ -849,6 +855,84 @@ inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchai
         return env_override[0] != '0';
     }
     return true;
+}
+
+/// Decides whether Frame N should arm `SharedQueueBlitOrderGate` (`Draw(N) -> Blit(N) -> Draw(N+1)`).
+///
+/// Active on every unlocked gameplay frame (capped, VSync FIFO, Frame Generation, and uncapped
+/// Immediate/Mailbox on all GPUs) so `Draw(N+1)` can never overtake `Blit(N)` on shared graphics
+/// queue 0 (`fam0 q0`). On Windows AMD uncapped Immediate/Mailbox (`uncapped_gpu_wait && !is_fifo
+/// && target_period_ns == 0 && !fg_active`), `Scheduler::SubmitAsync` offloads any gated
+/// `vkQueueSubmit` to its non-blocking `bb:VkSubmit` worker so `bb:VkRecorder` keeps recording all
+/// submissions of Frame `N+1` in parallel with zero stall while `bb:Present` finishes `Blit(N)`
+/// and `vkQueuePresentKHR(N)`.
+[[nodiscard]] inline constexpr bool ShouldGateBlitOrderForFrame(bool strict_present_order,
+                                                                bool loading_burst,
+                                                                bool clean_pacer, bool unlocked,
+                                                                bool is_fifo,
+                                                                std::uint64_t target_period_ns,
+                                                                bool fg_active,
+                                                                bool uncapped_gpu_wait) noexcept {
+    (void)is_fifo;
+    (void)target_period_ns;
+    (void)fg_active;
+    (void)uncapped_gpu_wait;
+    if (!strict_present_order || loading_burst || !clean_pacer || !unlocked) {
+        return false;
+    }
+    return true;
+}
+
+/// When `bb:Present` releases `SharedQueueBlitOrderGate` so `Draw(N+1)` may submit onto `fam0 q0`.
+enum class BlitGateRelease : std::uint8_t {
+    /// Release immediately after `present_scheduler.Flush(Blit N)`.
+    AfterFlush = 0,
+    /// Hold until `present_scheduler.Wait(pres_tick)` confirms `Blit(N)` finished on the GPU, then
+    /// release (and let `bb:VkSubmit` dispatch `Draw(N+1)`) BEFORE `PresentPacer` / `vkQueuePresentKHR`.
+    /// Eliminates Windows NVIDIA shared-gfx WDDM fence-interrupt coalescing between `Blit(N)` and
+    /// `Draw(N+1)_Subm1` (`+18% <2ms`) while overlapping `Draw(N+1)` with `vkQueuePresentKHR`
+    /// (~0.5 ms) so GPU throughput stays unthrottled.
+    AfterGpuWait = 1,
+    /// Hold through `Wait(pres_tick)` AND `vkQueuePresentKHR(N)` (Windows AMD proprietary uncapped
+    /// non-FIFO, non-FG anti-sawtooth path, or explicit `BB_PRESENT_GATE_POST_KHR=1`).
+    AfterPresent = 2,
+};
+
+/// Selects when Frame N releases `SharedQueueBlitOrderGate`.
+/// `env_override` (`BB_PRESENT_GATE_POST_KHR`): `< 0` = auto, `0` = AfterFlush, `1` = AfterPresent,
+/// `2` = AfterGpuWait (falls back to AfterPresent if no GPU wait occurs).
+[[nodiscard]] inline constexpr BlitGateRelease SelectBlitGateRelease(
+    bool has_blit_seq, bool is_fifo, bool pres_paced, bool fg_active, bool uncapped_gpu_wait,
+    bool win32_nvidia_shared_gfx, bool will_wait_blit_done, int env_override = -1) noexcept {
+    if (!has_blit_seq) {
+        return BlitGateRelease::AfterFlush;
+    }
+    if (env_override >= 0) {
+        if (env_override == 0) {
+            return BlitGateRelease::AfterFlush;
+        }
+        if (env_override == 2) {
+            return will_wait_blit_done ? BlitGateRelease::AfterGpuWait
+                                       : BlitGateRelease::AfterPresent;
+        }
+        return BlitGateRelease::AfterPresent;
+    }
+    if (uncapped_gpu_wait && !is_fifo && !pres_paced && !fg_active) {
+        return BlitGateRelease::AfterPresent;
+    }
+    if (win32_nvidia_shared_gfx && !is_fifo && !fg_active && will_wait_blit_done) {
+        return BlitGateRelease::AfterGpuWait;
+    }
+    return BlitGateRelease::AfterFlush;
+}
+
+/// Legacy boolean wrapper kept for existing callers/tests: true iff gate stays held past Present.
+[[nodiscard]] inline constexpr bool ShouldReleaseBlitGateAfterPresent(
+    bool has_blit_seq, bool is_fifo, bool pres_paced, bool fg_active, bool uncapped_gpu_wait,
+    int env_override = -1) noexcept {
+    return SelectBlitGateRelease(has_blit_seq, is_fifo, pres_paced, fg_active, uncapped_gpu_wait,
+                                 /*win32_nvidia_shared_gfx=*/false, /*will_wait_blit_done=*/false,
+                                 env_override) == BlitGateRelease::AfterPresent;
 }
 
 /// Strict `Draw(N) -> Blit(N) -> Draw(N+1) -> Blit(N+1)` queue-ordering gate for `present_scheduler`
@@ -914,8 +998,13 @@ public:
                                  prev, seq, std::memory_order_release, std::memory_order_relaxed)) {
         }
         if (seq > prev) {
-            std::scoped_lock lk{mutex_};
-            cv_.notify_all();
+            // Pair seq_cst fence with WaitUntilSubmitted's waiters_.fetch_add(1, seq_cst) so we
+            // skip locking mutex_ + cv_.notify_all() on every frame when nobody is blocked.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (waiters_.load(std::memory_order_relaxed) != 0u) [[unlikely]] {
+                std::scoped_lock lk{mutex_};
+                cv_.notify_all();
+            }
         }
     }
 
@@ -926,29 +1015,158 @@ public:
         cv_.notify_all();
     }
 
-    /// Recording/submit thread (`bb:DrawRec`): waits outside `submit_mutex` until Frame `req_seq`'s
-    /// present blit has been submitted onto the shared queue. Returns true if satisfied cleanly,
-    /// false if released by the safety timeout.
+    /// Fast lock-free check used by `Scheduler::SubmitAsync` to decide whether `bb:VkRecorder` can
+    /// submit inline with zero wakeup or should hand the pre-recorded batch off to `bb:VkSubmit`
+    /// so command recording of subsequent batches never blocks on the gate.
+    [[nodiscard]] bool IsSatisfied(std::uint64_t req_seq, bool bypass = false) const noexcept {
+        return req_seq == 0ull || bypass ||
+               completed_seq_.load(std::memory_order_acquire) >= req_seq ||
+               disabled_.load(std::memory_order_acquire);
+    }
+
+    /// Recording/submit thread (`bb:DrawRec` / `bb:VkSubmit`): waits outside `submit_mutex` until
+    /// Frame `req_seq`'s present blit (or `vkQueuePresentKHR` under post-KHR release) has finished.
+    /// Returns true if satisfied cleanly, false if released by the safety timeout.
     bool WaitUntilSubmitted(std::uint64_t req_seq, bool bypass = false,
                             std::uint32_t timeout_ms = kDefaultTimeoutMs) noexcept {
-        if (req_seq == 0ull || bypass ||
-            completed_seq_.load(std::memory_order_acquire) >= req_seq ||
-            disabled_.load(std::memory_order_acquire)) {
+        if (IsSatisfied(req_seq, bypass)) {
             return true;
         }
-        std::unique_lock lk{mutex_};
-        return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
-            return completed_seq_.load(std::memory_order_acquire) >= req_seq ||
-                   disabled_.load(std::memory_order_acquire);
-        });
+        waiters_.fetch_add(1u, std::memory_order_seq_cst);
+        bool ok = false;
+        if (IsSatisfied(req_seq, bypass)) {
+            ok = true;
+        } else {
+            std::unique_lock lk{mutex_};
+            ok = cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+                return completed_seq_.load(std::memory_order_acquire) >= req_seq ||
+                       disabled_.load(std::memory_order_acquire);
+            });
+        }
+        waiters_.fetch_sub(1u, std::memory_order_release);
+        return ok;
     }
 
 private:
     std::atomic<std::uint64_t> required_seq_{0};
     std::atomic<std::uint64_t> completed_seq_{0};
     std::atomic<bool> disabled_{false};
+    alignas(64) std::atomic<std::uint32_t> waiters_{0};
     std::mutex mutex_;
     std::condition_variable cv_;
+};
+
+/// D3 (M2-3): Steam Deck Game Mode (`gamescope` / `VK_GOOGLE_display_timing`) refresh-period
+/// fitter and exact slot scheduler. On a 90 Hz / 60 Hz gamescope panel where SDL reports a
+/// slightly skewed mode (e.g. 89.89 Hz), fits the true panel period over the last 600 actual
+/// scanout intervals and computes exact `desiredPresentTime` slots for integer divisors (2, 3, 4:
+/// e.g. 30 or 45 FPS on 90 Hz, 30 FPS on 60 Hz), eliminating 4-2-4-2 cadence drift.
+class GoogleDisplayLock {
+public:
+    static constexpr std::size_t kWindow = 600u;
+    static constexpr std::size_t kMinSamples = 90u;
+
+    void Reset(std::uint64_t cycle_ns) noexcept {
+        cycle_ns_ = cycle_ns;
+        last_shown_ns_ = 0;
+        last_slot_ns_ = 0;
+        count_ = 0;
+        cursor_ = 0;
+        sum_ns_ = 0;
+        sum_k_ = 0;
+    }
+
+    void NoteActualPresent(std::uint64_t actual_ns) noexcept {
+        if (cycle_ns_ == 0ull || actual_ns == 0ull) {
+            return;
+        }
+        if (last_shown_ns_ != 0ull && actual_ns > last_shown_ns_) {
+            const std::uint64_t dt = actual_ns - last_shown_ns_;
+            const std::uint64_t k = (dt + cycle_ns_ / 2ull) / cycle_ns_;
+            const std::int64_t err =
+                static_cast<std::int64_t>(dt) - static_cast<std::int64_t>(k * cycle_ns_);
+            if (k >= 1ull && k <= 8ull && std::llabs(err) <= 1'000'000ll) {
+                if (count_ == kWindow) {
+                    sum_ns_ -= ring_dt_[cursor_];
+                    sum_k_ -= ring_k_[cursor_];
+                } else {
+                    ++count_;
+                }
+                ring_dt_[cursor_] = dt;
+                ring_k_[cursor_] = k;
+                sum_ns_ += dt;
+                sum_k_ += k;
+                cursor_ = (cursor_ + 1u) % kWindow;
+            }
+        }
+        if (actual_ns > last_shown_ns_) {
+            last_shown_ns_ = actual_ns;
+        }
+    }
+
+    [[nodiscard]] std::uint64_t FittedPeriodNs() const noexcept {
+        if (cycle_ns_ == 0ull || count_ < kMinSamples || sum_k_ == 0ull) {
+            return cycle_ns_;
+        }
+        const std::uint64_t p = sum_ns_ / sum_k_;
+        const std::int64_t diff =
+            static_cast<std::int64_t>(p) - static_cast<std::int64_t>(cycle_ns_);
+        return (std::llabs(diff) * 200ll > static_cast<std::int64_t>(cycle_ns_)) ? cycle_ns_ : p;
+    }
+
+    /// Returns integer refresh divisor (2, 3, or 4) when `cap_fps` is within 4% of panel_hz / n,
+    /// or 0 otherwise (uncapped, 1x refresh, non-divisor, or FG active).
+    [[nodiscard]] static int MatchDivisor(std::uint64_t period_ns, int cap_fps) noexcept {
+        if (period_ns == 0ull || cap_fps <= 0) {
+            return 0;
+        }
+        const double hz = 1e9 / static_cast<double>(period_ns);
+        for (int n = 2; n <= 4; ++n) {
+            const double want = hz / static_cast<double>(n);
+            if (std::fabs(static_cast<double>(cap_fps) - want) <= 0.04 * want) {
+                return n;
+            }
+        }
+        return 0;
+    }
+
+    /// Computes the next gamescope `desiredPresentTime` (ns, CLOCK_MONOTONIC) aligned `n` fitted
+    /// refresh cycles past the last presented slot (or anchored to `last_shown_ns_`).
+    [[nodiscard]] std::uint64_t NextDesiredPresentTime(std::uint64_t now_ns, int cap_fps) noexcept {
+        const std::uint64_t p = FittedPeriodNs();
+        const int n = MatchDivisor(p, cap_fps);
+        if (p == 0ull || n == 0) {
+            last_slot_ns_ = 0;
+            return 0ull;
+        }
+        const std::uint64_t stride = p * static_cast<std::uint64_t>(n);
+        std::uint64_t slot = (last_slot_ns_ != 0ull) ? (last_slot_ns_ + stride) : 0ull;
+        if (slot == 0ull || slot <= now_ns || slot > now_ns + stride * 2ull) {
+            if (last_shown_ns_ != 0ull && now_ns >= last_shown_ns_) {
+                const std::uint64_t k = ((now_ns - last_shown_ns_) / p) + 1ull;
+                slot = last_shown_ns_ + k * p;
+                if (slot < now_ns + p / 4ull) {
+                    slot += p;
+                }
+            } else {
+                slot = now_ns + p / 2ull;
+            }
+        }
+        last_slot_ns_ = slot;
+        // Request ~half a refresh early so gamescope latches onto the exact target refresh edge.
+        return slot > (p / 2ull) ? (slot - p / 2ull) : slot;
+    }
+
+private:
+    std::uint64_t cycle_ns_ = 0;
+    std::uint64_t last_shown_ns_ = 0;
+    std::uint64_t last_slot_ns_ = 0;
+    std::array<std::uint64_t, kWindow> ring_dt_{};
+    std::array<std::uint64_t, kWindow> ring_k_{};
+    std::size_t count_ = 0;
+    std::size_t cursor_ = 0;
+    std::uint64_t sum_ns_ = 0;
+    std::uint64_t sum_k_ = 0;
 };
 
 } // namespace Vulkan::PresentPacing

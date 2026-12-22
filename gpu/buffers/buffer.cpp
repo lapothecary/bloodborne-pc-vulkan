@@ -10,6 +10,7 @@
 #include "bbport_guest_memory.h"
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "vulkan/descriptor_heap.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "render/scheduler.h"
@@ -134,6 +135,9 @@ BufferAllocation& BufferAllocation::operator=(BufferAllocation&& other) noexcept
 }
 
 void BufferAllocation::Destroy() {
+    if (buffer) {
+        Vulkan::DescriptorHeap::InvalidateResourceEpoch();
+    }
     if (allocation) {
         vmaDestroyBuffer(allocator, buffer, allocation);
     } else if (buffer) {

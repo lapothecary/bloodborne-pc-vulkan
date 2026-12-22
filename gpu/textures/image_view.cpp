@@ -8,6 +8,7 @@
 #include "shader/resource.h"
 #include "textures/image.h"
 #include "render/gcn_to_vk.h"
+#include "vulkan/descriptor_heap.h"
 #include "vulkan/instance.h"
 
 namespace VideoCore {
@@ -188,6 +189,10 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
                           info.range.base.layer + info.range.extent.layers - 1, aspect_name);
 }
 
-ImageView::~ImageView() = default;
+ImageView::~ImageView() {
+    if (image_view) {
+        Vulkan::DescriptorHeap::InvalidateResourceEpoch();
+    }
+}
 
 } // namespace VideoCore

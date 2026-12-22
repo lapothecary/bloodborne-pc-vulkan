@@ -1451,8 +1451,19 @@ PFX_DEFINE_FORWARD(sub_bb2840, sub_bd4b60)
 PFX_DEFINE_FORWARD(sub_bb2830, sub_bd4b10)
 PFX_DEFINE_FORWARD(sub_bb2820, sub_bd86a0)
 
+extern "C" GX_HOST_IMPORT float bb_direct_vk_frame_dt_sec() noexcept;
+
 // 0xbb2800 | 18 B
 int32_t sub_bb2800(void* /*this_ctx*/, float val) {
+    // M4-1: Bloodborne passes a fixed 1/60 s constant (set once at 0x21df516) into CPostEffect+0x6ac
+    // every frame for eye adaptation and afterimage decay. Scale it by live frame_dt * 30 so
+    // adaptation and decay match authentic PS4 real-time speed at 60-240+ FPS.
+    if (bb_direct_vk_frame_dt_sec) {
+        const float live_dt = bb_direct_vk_frame_dt_sec();
+        if (live_dt > 0.0005f && live_dt < 0.25f) {
+            val *= (live_dt * 30.0f);
+        }
+    }
     *reinterpret_cast<float*>(g_pSinglePostEffectBytes() + 0x6ac) = val;
     return 0;
 }

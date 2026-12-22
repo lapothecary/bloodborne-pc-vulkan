@@ -80,11 +80,163 @@ struct CsmCadenceSlot {
     float       fovY;
     float       lightDir[3];
     float       splits[4];
+    uint64_t    lastFrameNs;
+    uint64_t    farDrawnNs[2];
+    float       farRow0[2][3];
+    float       farRow2[2][3];
+    float       farPos[2][3];
+    bool        farValid[2];
+    uint32_t    rrNext;
     uint32_t    phase;
     bool        valid;
 };
 
 constinit CsmCadenceSlot g_csm_cadence_slots[4] = {};
+
+static inline uint32_t getCsmFarRateHz() noexcept {
+    static uint8_t s_init = 0u;
+    static uint32_t s_rate = 60u;
+    if (__atomic_load_n(&s_init, __ATOMIC_ACQUIRE) == 0u) {
+        uint32_t r = 60u;
+        if (const char* env = std::getenv("BB_CSM_FAR_RATE")) {
+            if (env[0] != '\0') {
+                const unsigned long parsed = std::strtoul(env, nullptr, 0);
+                r = (parsed <= 240UL) ? static_cast<uint32_t>(parsed) : 60u;
+            }
+        }
+        s_rate = r;
+        __atomic_store_n(&s_init, 1u, __ATOMIC_RELEASE);
+    }
+    return s_rate;
+}
+
+static inline float normalizedCos3(const float a[3], const float b[3]) noexcept;
+
+/// Time-based 60 Hz adaptive cadence for far sun shadow cascades (Cascades 2 & 3, ~8-30 m away).
+/// At <= 60 FPS both cascades update every frame. Above 60 FPS each far cascade updates at
+/// `rateHz` (staggered at most 1/frame unless overdue >= 1.5/rateHz or camera turned > ~2 deg or
+/// moved > 0.5 m since that cascade was last drawn). Returns bitmask of far cascades to KEEP
+/// untouched (subset of `eligibleMask & 0x0Cu`).
+static inline uint32_t decideFarCascadeKeepMask(
+    uint64_t& lastFrameNs,
+    uint64_t farDrawnNs[2],
+    float farRow0[2][3],
+    float farRow2[2][3],
+    float farPos[2][3],
+    bool farValid[2],
+    uint32_t& rrNext,
+    const gx_csm::GXCsmCameraParams* cam,
+    bool forceAll,
+    uint32_t eligibleMask) noexcept
+{
+    const uint32_t rateHz = getCsmFarRateHz();
+    const uint32_t eligible = eligibleMask & 0x0Cu;
+    if (rateHz == 0u || cam == nullptr || eligible == 0u) {
+        if (forceAll) {
+            farValid[0] = false;
+            farValid[1] = false;
+        }
+        return 0u;
+    }
+    const uint64_t nowNs = __gx_sysv_monotonic_ns();
+    if (nowNs == 0ULL) {
+        return 0u;
+    }
+    const uint64_t periodNs = 1'000'000'000ULL / static_cast<uint64_t>(rateHz);
+    const uint64_t overdueNs = (periodNs * 3ULL) / 2ULL;
+    uint64_t dtNs = periodNs;
+    if (lastFrameNs == 0ULL || nowNs < lastFrameNs || (nowNs - lastFrameNs) > 100'000'000ULL) {
+        forceAll = true;
+    } else {
+        dtNs = nowNs - lastFrameNs;
+        if (dtNs < 500'000ULL) {
+            dtNs = 500'000ULL;
+        }
+    }
+    lastFrameNs = nowNs;
+
+    // Below or at target rate (e.g. <= 60 FPS): update all far cascades every frame.
+    if (dtNs >= periodNs) {
+        forceAll = true;
+    }
+
+    bool mustDraw[2] = {false, false};
+    bool due[2] = {false, false};
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t bit = 1u << (2u + i);
+        if ((eligible & bit) == 0u) {
+            // Cascade is being rebuilt/drawn unconditionally by caller: refresh its timestamp.
+            farDrawnNs[i] = nowNs;
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                farRow0[i][k] = cam->camToWorld[0][k];
+                farRow2[i][k] = cam->camToWorld[2][k];
+                farPos[i][k]  = cam->camToWorld[3][k];
+            }
+            farValid[i] = true;
+            continue;
+        }
+        if (forceAll || !farValid[i] || nowNs < farDrawnNs[i]) {
+            mustDraw[i] = true;
+            continue;
+        }
+        const float dx = cam->camToWorld[3][0] - farPos[i][0];
+        const float dy = cam->camToWorld[3][1] - farPos[i][1];
+        const float dz = cam->camToWorld[3][2] - farPos[i][2];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float c0 = normalizedCos3(cam->camToWorld[0], farRow0[i]);
+        const float c2 = normalizedCos3(cam->camToWorld[2], farRow2[i]);
+        // ~2 degrees = cos(2 deg) = 0.9993908; 0.5 m = 0.25 m^2.
+        if (!(distSq <= 0.25f) || c0 < 0.99939f || c2 < 0.99939f) {
+            mustDraw[i] = true;
+            continue;
+        }
+        const uint64_t ageNs = nowNs - farDrawnNs[i];
+        if (ageNs >= overdueNs) {
+            mustDraw[i] = true;
+        } else if (ageNs + dtNs >= periodNs) {
+            due[i] = true;
+        }
+    }
+
+    bool draw[2] = {mustDraw[0], mustDraw[1]};
+    if (!draw[0] && !draw[1]) {
+        if (due[0] && due[1]) {
+            const uint32_t pick = rrNext & 1u;
+            draw[pick] = true;
+            rrNext = pick ^ 1u;
+        } else if (due[0]) {
+            draw[0] = true;
+            rrNext = 1u;
+        } else if (due[1]) {
+            draw[1] = true;
+            rrNext = 0u;
+        }
+    } else if (draw[0] && !draw[1]) {
+        rrNext = 1u;
+    } else if (draw[1] && !draw[0]) {
+        rrNext = 0u;
+    }
+
+    uint32_t keepMask = 0u;
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t bit = 1u << (2u + i);
+        if ((eligible & bit) == 0u) {
+            continue;
+        }
+        if (draw[i]) {
+            farDrawnNs[i] = nowNs;
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                farRow0[i][k] = cam->camToWorld[0][k];
+                farRow2[i][k] = cam->camToWorld[2][k];
+                farPos[i][k]  = cam->camToWorld[3][k];
+            }
+            farValid[i] = true;
+        } else {
+            keepMask |= bit;
+        }
+    }
+    return keepMask;
+}
 
 static inline uint32_t getCsmCadenceMode() noexcept {
     static uint8_t s_init = 0u;
@@ -126,16 +278,22 @@ static uint32_t selectCsmCascadeUpdateMask(
     static int s_last_sq = 2;
     if (sq != s_last_sq) {
         s_last_sq = sq;
+        for (auto& s : g_csm_cadence_slots) {
+            s.valid = false;
+            s.farValid[0] = false;
+            s.farValid[1] = false;
+        }
         return 0x0Fu; // Force all 4 cascades to populate freshly resized/re-enabled CSM atlas immediately
     }
-    if (sq >= 3 || !gx_direct_vk::CsmCadenceAllowed()) {
-        return 0x0Fu; // High/Ultra or <55 FPS: update all 4 CSM cascades every frame (zero 30 FPS mob blinking)
-    }
-    const uint32_t mode = (sq == 1) ? 3u : getCsmCadenceMode();
-    if (mode == 0u ||
+    const bool farRateOn = (getCsmFarRateHz() > 0u);
+    if ((!farRateOn && (sq >= 3 || !gx_direct_vk::CsmCadenceAllowed())) ||
         !gx_direct_vk::EnabledV1Sub(gx_direct_vk::kV1Sub_ClearDepthDraw) ||
         csm == nullptr || cam == nullptr || pCsmDepthTarget == nullptr ||
         csm->atlasWidth == 0u || csm->atlasHeight == 0u) {
+        return 0x0Fu;
+    }
+    const uint32_t mode = (sq == 1) ? 3u : getCsmCadenceMode();
+    if (!farRateOn && mode == 0u) {
         return 0x0Fu;
     }
 
@@ -191,7 +349,21 @@ static uint32_t selectCsmCascadeUpdateMask(
     }
 
     uint32_t updateMask = 0x0Fu;
-    if (forceAll) {
+    if (farRateOn) {
+        const bool structuralForce = !slot->valid ||
+                                     oldAtlasW != csm->atlasWidth ||
+                                     oldAtlasH != csm->atlasHeight ||
+                                     slot->atlasW != csm->atlasWidth ||
+                                     slot->atlasH != csm->atlasHeight ||
+                                     slot->depthTarget != pCsmDepthTarget ||
+                                     std::fabs(cam->fovY - slot->fovY) > 1e-3f ||
+                                     lightCos < 0.99990f ||
+                                     forceAll;
+        const uint32_t keepFar = decideFarCascadeKeepMask(
+            slot->lastFrameNs, slot->farDrawnNs, slot->farRow0, slot->farRow2, slot->farPos,
+            slot->farValid, slot->rrNext, cam, structuralForce, 0x0Cu);
+        updateMask = 0x0Fu & ~keepFar;
+    } else if (forceAll) {
         slot->phase = 0u;
     } else {
         const uint32_t p = slot->phase++;
@@ -247,6 +419,13 @@ struct CsmStaticCacheSlot {
     bool                      cascadeValid[4];
     bool                      hasValidAtlas[4];
     uint8_t                   deferCount[4];
+    uint64_t                  dynLastFrameNs;
+    uint64_t                  dynFarDrawnNs[2];
+    float                     dynFarRow0[2][3];
+    float                     dynFarRow2[2][3];
+    float                     dynFarPos[2][3];
+    bool                      dynFarValid[2];
+    uint32_t                  dynRrNext;
     gx_csm::GXCsmCameraParams cachedCam[4];
 };
 
@@ -285,6 +464,9 @@ static inline void invalidateAllCsmStaticSlots() noexcept {
             s.hasValidAtlas[c] = false;
             s.deferCount[c] = 0u;
         }
+        s.dynFarValid[0] = false;
+        s.dynFarValid[1] = false;
+        s.dynLastFrameNs = 0ULL;
         s.initialized = false;
     }
     bb_gx_reset_csm_static_tracker();
@@ -413,11 +595,11 @@ static void padCascadeCameraForStaticCache(gx_csm::GXCsmCameraParams* cam, int s
         return;
     }
     const bool isFar3 = (cascadeIdx >= 3u);
-    const float fovScale  = isFar3 ? ((sq >= 3) ? 1.28f : 1.24f)
-                                   : ((sq >= 3) ? 1.22f : 1.18f);
-    const float backFrac  = isFar3 ? 0.16f : 0.12f;
-    const float farFrac   = isFar3 ? 0.18f : 0.14f;
-    const float nearScale = isFar3 ? 0.80f : 0.85f;
+    const float fovScale  = isFar3 ? ((sq >= 3) ? 1.38f : 1.36f)
+                                   : ((sq >= 3) ? 1.32f : 1.30f);
+    const float backFrac  = isFar3 ? 0.26f : 0.22f;
+    const float farFrac   = isFar3 ? 0.34f : 0.28f;
+    const float nearScale = isFar3 ? 0.68f : 0.72f;
 
     const float origNear = cam->nearZ;
     const float origFar  = cam->farZ;
@@ -703,8 +885,15 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
     const bool touchesSharedLightShadowQueue =
         (*reinterpret_cast<const uint32_t*>(viewBytes + 0x68) != 0u);
     if (touchesSharedLightShadowQueue) {
+        uint32_t spins = 0u;
         while (g_sub22a0a30_shared_lock.test_and_set(std::memory_order_acquire)) {
-            _mm_pause();
+            while (g_sub22a0a30_shared_lock.test(std::memory_order_relaxed)) {
+                if ((++spins & 255u) == 0u) {
+                    __gx_sysv_yield();
+                } else {
+                    _mm_pause();
+                }
+            }
         }
     }
     sub_22a0a30(&dispatchArgs);
@@ -2354,8 +2543,13 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
 
         const uint32_t keepStaticMask = hitMask | deferredHitMask;
         const uint32_t dynMask        = (keepStaticMask | (buildCascade >= 2 ? (1u << static_cast<uint32_t>(buildCascade)) : 0u)) & 0x0Cu;
+        const uint32_t dynKeepMask    = decideFarCascadeKeepMask(
+            slot->dynLastFrameNs, slot->dynFarDrawnNs, slot->dynFarRow0, slot->dynFarRow2,
+            slot->dynFarPos, slot->dynFarValid, slot->dynRrNext,
+            reinterpret_cast<const gx_csm::GXCsmCameraParams*>(camBytes),
+            globalInvalidate, keepStaticMask & 0x0Cu);
         const uint32_t clearMask      = ((~keepStaticMask) & 0x0Fu) | 0x03u;
-        const uint32_t packedMasks    = clearMask | (dynMask << 4);
+        const uint32_t packedMasks    = clearMask | (dynMask << 4) | (dynKeepMask << 8);
 
         const uint64_t staticBuiltBefore = bb_gx_peek_csm_static_built_total();
         uint32_t buildsThisFrame = 0u;
@@ -2367,10 +2561,13 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
                            (c == 0u) ? pCsmDepthTarget : nullptr,
                            (c == 0u) ? packedMasks : 0u, false);
             } else if ((keepStaticMask & (1u << c)) != 0u) {
-                // Static quadrant `c` stays untouched in-place inside live_csm_atlas (ZERO copy!);
-                // dynamic Chr/Obj casters render into the 2048x2048 CsmDynamicAtlas.
-                runCsmPass(c + 1u, c, &slot->cachedCam[c], gx_csm::kCsmFilterDynamicOnly,
-                           nullptr, 0u, true);
+                // Static quadrant `c` stays untouched in-place inside live_csm_atlas (ZERO copy!).
+                // Above 60 FPS, far dynamic overlays (8-30 m away) run at 60 Hz cadence unless
+                // camera turns > ~2 deg or moves > 0.5 m: skip BVH + dynamic draws when preserved.
+                if ((dynKeepMask & (1u << c)) == 0u) {
+                    runCsmPass(c + 1u, c, &slot->cachedCam[c], gx_csm::kCsmFilterDynamicOnly,
+                               nullptr, 0u, true);
+                }
                 if ((hitMask & (1u << c)) != 0u) {
                     ++g_csm_static_telemetry.hits[c];
                 }

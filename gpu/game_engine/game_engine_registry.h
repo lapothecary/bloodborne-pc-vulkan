@@ -47,5 +47,6 @@ std::size_t InstalledHookCount() noexcept;
 const GameEngineEntry* GetEntries() noexcept;
 bool IsEntryActive(std::size_t idx) noexcept;
 void* GetOriginalTrampoline(std::size_t idx) noexcept;
+void* GetOriginalTrampolineByVma(std::uint64_t vma) noexcept;
 
 } // namespace BbGameEngine

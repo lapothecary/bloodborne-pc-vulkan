@@ -1444,6 +1444,7 @@ void Manager::RetireOverlapping(VAddr addr, u64 size, bool clear_global_owned) {
         if (erased_any) {
             ++erase_generation;
             ++map_erase_generation;
+            BumpFastAllGen();
             atomic_live_count.store(static_cast<u32>(entries_by_base.size()),
                                     std::memory_order_release);
             atomic_map_erase_gen.fetch_add(1, std::memory_order_release);
@@ -1532,6 +1533,9 @@ std::pair<const Buffer*, u64> Manager::TryResolveReadClamped(
                     (e.usage_type == 1u && !e.stream_override_buf && !e.needs_zero_init &&
                      !e.dirty_writeback && !e.noted_ext_gpu_mod && !e.gpu_written_without_shadow &&
                      !e.zero_known);
+            }
+            if (n1_enabled) [[likely]] {
+                InsertFastRead(addr, base, e, active_buf, active_off);
             }
             note_hit();
             return {active_buf, active_off + sub_off};
@@ -1943,6 +1947,9 @@ std::pair<const Buffer*, u64> Manager::TryResolveWrite(VAddr addr, u64 size, boo
             }
             if (hit_entry->usage_type == 1u) {
                 atomic_map_erase_gen.fetch_add(1, std::memory_order_release);
+                BumpFastAllGen();
+            } else {
+                BumpFastMutGen();
             }
             atomic_override_gen.fetch_add(1, std::memory_order_release);
         }
@@ -2206,6 +2213,7 @@ void Manager::StageNativeCpuCopyBatch(std::span<const NativeCopyRegion> regions,
         {
             WriteLockGuard lock{entries_rw_mutex, mt_lock_enabled};
             bool modified_any = false;
+            bool modified_immutable = false;
             for (u32 k = 0; k < staged_count; ++k) {
                 const auto& s = staged[k];
                 out_handled[s.region_idx] = 1u;
@@ -2218,6 +2226,9 @@ void Manager::StageNativeCpuCopyBatch(std::span<const NativeCopyRegion> regions,
                 e.stream_override_buf = &sbuf;
                 e.stream_override_off = stream_off;
                 modified_any = true;
+                if (e.usage_type == 1u) [[unlikely]] {
+                    modified_immutable = true;
+                }
                 if (!e.dirty_writeback) {
                     e.dirty_writeback = true;
                     dirty_writeback_bases.push_back(s.base_va);
@@ -2232,6 +2243,11 @@ void Manager::StageNativeCpuCopyBatch(std::span<const NativeCopyRegion> regions,
                 }
             }
             if (modified_any) {
+                if (modified_immutable) [[unlikely]] {
+                    BumpFastAllGen();
+                } else {
+                    BumpFastMutGen();
+                }
                 atomic_override_gen.fetch_add(1, std::memory_order_release);
             }
         }
@@ -2453,6 +2469,7 @@ void Manager::FlushPendingWritebacks() {
                 UpdateMruEntry(base, it->second.alloc_size, it->second.buffer.get(), 0);
             }
         }
+        BumpFastMutGen();
         atomic_override_gen.fetch_add(1, std::memory_order_release);
         return;
     }
@@ -2501,6 +2518,7 @@ void Manager::FlushPendingWritebacks() {
                 .size = copy_bytes,
             });
         }
+        BumpFastMutGen();
         atomic_override_gen.fetch_add(1, std::memory_order_release);
     }
 
@@ -2617,6 +2635,7 @@ void Manager::ProcessEvents(Core::MemoryManager* memory) {
         {
             WriteLockGuard lock{entries_rw_mutex, mt_lock_enabled};
             zero_buffer = std::move(zb);
+            BumpFastMutGen();
             atomic_override_gen.fetch_add(1, std::memory_order_release);
         }
         needs_barrier_flush = true;

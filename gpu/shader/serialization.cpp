@@ -38,7 +38,16 @@ bool Gcn::FetchShaderData::Deserialize(Serialization::Archive& ar) {
     reader.Read(size);
     reader.Read(vertex_offset_sgpr);
     reader.Read(instance_offset_sgpr);
-    reader.Read(attributes);
+    std::size_t count{};
+    reader.Read(count);
+    if (count > attributes.max_size()) {
+        throw Serialization::CorruptData{"FetchShaderData attribute count exceeds maximum"};
+    }
+    attributes.clear();
+    for (std::size_t i = 0; i < count; ++i) {
+        attributes.emplace_back();
+        reader.Read(attributes.back());
+    }
     return true;
 }
 

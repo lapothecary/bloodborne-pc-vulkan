@@ -1812,8 +1812,19 @@ namespace {
 static volatile uint32_t g_skinningEntriesSpinLock = 0u;
 struct SkinningEntriesLockGuard {
     SkinningEntriesLockGuard() noexcept {
-        while (__atomic_exchange_n(&g_skinningEntriesSpinLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
-            __builtin_ia32_pause();
+        uint32_t spins = 0u;
+        for (;;) {
+            if (__atomic_exchange_n(&g_skinningEntriesSpinLock, 1u, __ATOMIC_ACQUIRE) == 0u)
+                [[likely]] {
+                return;
+            }
+            while (__atomic_load_n(&g_skinningEntriesSpinLock, __ATOMIC_RELAXED) != 0u) {
+                if ((++spins & 255u) == 0u) {
+                    __gx_sysv_yield();
+                } else {
+                    __builtin_ia32_pause();
+                }
+            }
         }
     }
     ~SkinningEntriesLockGuard() noexcept {

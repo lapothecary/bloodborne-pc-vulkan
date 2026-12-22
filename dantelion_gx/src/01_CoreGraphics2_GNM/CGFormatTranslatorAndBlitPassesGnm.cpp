@@ -43,7 +43,9 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_set_csm_quadrant_cle
     if (!depth_target) {
         return;
     }
-    const uint32_t masked = packed_masks & 0xFFu;
+    // bits 0..3: live CSM quadrant clear mask; bits 4..7: CsmDynamicAtlas active mask;
+    // bits 8..11: CsmDynamicAtlas preserved (60 Hz cadence) quadrant mask.
+    const uint32_t masked = packed_masks & 0xFFFu;
     int empty_idx = -1;
     for (int i = 0; i < 4; ++i) {
         const void* cur = __atomic_load_n(&g_csm_quadrant_clear_slots[i].depth_target, __ATOMIC_ACQUIRE);
@@ -1469,6 +1471,7 @@ void CGGpuBlitAndClearPassesGnm_ClearDepthStencilTarget(
     const uint32_t csm_packed_masks = clear_z ? bb_gx_consume_csm_quadrant_clear(depth_target) : 0u;
     const uint32_t csm_quad_mask = csm_packed_masks & 0xFu;
     const uint32_t csm_restore_mask = (csm_packed_masks >> 4) & 0xFu;
+    const uint32_t csm_dyn_keep_mask = (csm_packed_masks >> 8) & 0xFu;
     const bool partial_csm_clear =
         ((csm_restore_mask != 0u) || (csm_quad_mask != 0u && csm_quad_mask != 0xFu)) &&
         gx_direct_vk::EnabledV1Sub(gx_direct_vk::kV1Sub_ClearDepthDraw);
@@ -1594,7 +1597,8 @@ void CGGpuBlitAndClearPassesGnm_ClearDepthStencilTarget(
                                   (clear_z ? 0x100u : 0u) |
                                   (clear_s ? 0x200u : 0u) |
                                   (partial_csm_clear ? (csm_quad_mask << 16) : 0u) |
-                                  (partial_csm_clear ? (csm_restore_mask << 20) : 0u);
+                                  (partial_csm_clear ? (csm_restore_mask << 20) : 0u) |
+                                  (partial_csm_clear ? (csm_dyn_keep_mask << 26) : 0u);
         GX_CALL(void, 0x26b9850ULL, (void*, void*), sync_tracker, gnmx_ctx);
         if (gx_direct_vk::EmitClearDepthStencil(gnmx_ctx, cargs)) {
             const uint32_t s_base256 = GX_CALL(uint32_t, 0x1072770ULL, (const void*), depth_target);

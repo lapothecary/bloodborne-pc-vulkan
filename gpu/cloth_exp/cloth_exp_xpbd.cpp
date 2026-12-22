@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "shim/bbport_toggles.h"
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -244,21 +245,58 @@ struct XpbdInstanceState {
 std::shared_mutex g_xpbd_map_mtx;
 std::unordered_map<const u8*, std::unique_ptr<XpbdInstanceState>> g_xpbd_states;
 std::atomic<std::uint64_t> g_xpbd_world_seq{1};
+std::atomic<std::int64_t> g_xpbd_frame_now_ns{0};
+
+constexpr std::size_t kXpbdFastSlots = 512u;
+constexpr std::size_t kXpbdFastMask = kXpbdFastSlots - 1u;
+std::atomic<const u8*> g_xpbd_fast_keys[kXpbdFastSlots]{};
+std::atomic<XpbdInstanceState*> g_xpbd_fast_vals[kXpbdFastSlots]{};
+
+[[gnu::always_inline]] inline std::size_t XpbdFastHash(const u8* sim) noexcept {
+    const std::uintptr_t x = reinterpret_cast<std::uintptr_t>(sim) >> 5;
+    return static_cast<std::size_t>((x * 0x9E3779B97F4A7C15ULL) >> 55) & kXpbdFastMask;
+}
+
+[[gnu::always_inline]] inline XpbdInstanceState* FindXpbdStateFast(const u8* sim) noexcept {
+    const std::size_t h = XpbdFastHash(sim);
+    for (std::size_t p = 0; p < 8u; ++p) {
+        const std::size_t idx = (h + p) & kXpbdFastMask;
+        const u8* k = g_xpbd_fast_keys[idx].load(std::memory_order_acquire);
+        if (k == sim) [[likely]] {
+            return g_xpbd_fast_vals[idx].load(std::memory_order_relaxed);
+        }
+        if (k == nullptr) {
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+inline void InsertXpbdFastLocked(const u8* sim, XpbdInstanceState* ptr) noexcept {
+    const std::size_t h = XpbdFastHash(sim);
+    for (std::size_t p = 0; p < 8u; ++p) {
+        const std::size_t idx = (h + p) & kXpbdFastMask;
+        const u8* k = g_xpbd_fast_keys[idx].load(std::memory_order_relaxed);
+        if (k == sim || k == nullptr) {
+            g_xpbd_fast_vals[idx].store(ptr, std::memory_order_relaxed);
+            g_xpbd_fast_keys[idx].store(sim, std::memory_order_release);
+            return;
+        }
+    }
+}
 
 XpbdInstanceState* GetOrCreateXpbdState(const u8* sim) {
-    {
-        std::shared_lock<std::shared_mutex> rlk(g_xpbd_map_mtx);
-        auto it = g_xpbd_states.find(sim);
-        if (it != g_xpbd_states.end()) {
-            return it->second.get();
-        }
+    if (XpbdInstanceState* fast = FindXpbdStateFast(sim)) [[likely]] {
+        return fast;
     }
     std::unique_lock<std::shared_mutex> wlk(g_xpbd_map_mtx);
     auto& slot = g_xpbd_states[sim];
     if (!slot) {
         slot = std::make_unique<XpbdInstanceState>();
     }
-    return slot.get();
+    XpbdInstanceState* ptr = slot.get();
+    InsertXpbdFastLocked(sim, ptr);
+    return ptr;
 }
 
 void LoadTransformToFp64(const float* src16, double out12[12]) noexcept {
@@ -3374,12 +3412,24 @@ void Xpbd_RecordMoveParticles(const u8* move_op, u8* sim, const u8* ref_buf) noe
 
 void Xpbd_OnWorldStepBegin(std::uint64_t world_seq) noexcept {
     g_xpbd_world_seq.store(world_seq, std::memory_order_relaxed);
+    const std::int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+    g_xpbd_frame_now_ns.store(now_ns, std::memory_order_relaxed);
     if ((world_seq & 63u) != 0u) {
         return;
     }
     std::unique_lock<std::shared_mutex> wlk(g_xpbd_map_mtx);
+    bool erased_any = false;
     for (auto it = g_xpbd_states.begin(); it != g_xpbd_states.end();) {
         if (world_seq - it->second->last_world_seq > XpbdConfig::kPruneStaleWorldFrames) {
+            if (!erased_any) {
+                for (std::size_t i = 0; i < kXpbdFastSlots; ++i) {
+                    g_xpbd_fast_keys[i].store(nullptr, std::memory_order_relaxed);
+                    g_xpbd_fast_vals[i].store(nullptr, std::memory_order_relaxed);
+                }
+                erased_any = true;
+            }
             it = g_xpbd_states.erase(it);
         } else {
             ++it;
@@ -3391,14 +3441,16 @@ bool Xpbd_CopyParticleVelocities(const u8* sim, __m128* out_vel, std::int32_t ma
     if (!sim || !out_vel || max_n <= 0) {
         return false;
     }
-    XpbdInstanceState* st = nullptr;
-    {
+    XpbdInstanceState* st = FindXpbdStateFast(sim);
+    if (!st) {
         std::shared_lock<std::shared_mutex> rlk(g_xpbd_map_mtx);
         auto it = g_xpbd_states.find(sim);
         if (it == g_xpbd_states.end() || !it->second || !it->second->initialized) {
             return false;
         }
         st = it->second.get();
+    } else if (!st->initialized) {
+        return false;
     }
     const std::int32_t n = std::min(max_n, st->n_part);
     for (std::int32_t i = 0; i < n; ++i) {
@@ -3493,7 +3545,9 @@ void Xpbd_PreStep(u8* op, u8* step_info) noexcept {
 }
 
 int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
-    const auto sim_t0 = std::chrono::steady_clock::now();
+    const bool telemetry_on = BbStats::HudTelemetryActive();
+    const auto sim_t0 = telemetry_on ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
     MonitorPushTimer(0x47b31afULL);
 
     const std::int32_t sim_idx = *reinterpret_cast<const std::int32_t*>(op + 0x1c);
@@ -3515,8 +3569,12 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
     EnsureParticlesAllocatedLocked(*st, sim_data, n_part, cur_pos_f);
     CompileXpbdTopologyLocked(*st, op, sim, ctx);
 
-    const std::int64_t now_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(sim_t0.time_since_epoch()).count();
+    std::int64_t now_ns = g_xpbd_frame_now_ns.load(std::memory_order_relaxed);
+    if (now_ns == 0) [[unlikely]] {
+        now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch())
+                     .count();
+    }
     const std::uint64_t wseq = g_xpbd_world_seq.load(std::memory_order_relaxed);
     const std::uint64_t prev_wseq = st->last_world_seq;
     const std::int64_t elapsed_ns =
@@ -3610,9 +3668,11 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
 
     std::uint64_t aero_ran_cnt = 0;
     std::uint64_t ccd_ran_cnt = 0;
-    const bool sample_steady = (!did_reinit && st->steady_frames >= 16u && (wseq & 15u) == 0u);
-    const bool sample_wake = (!did_reinit && st->steady_frames >= 1u && st->steady_frames < 16u &&
-                              (st->steady_frames == 1u || (wseq & 15u) == 0u));
+    const bool sample_steady =
+        telemetry_on && (!did_reinit && st->steady_frames >= 16u && (wseq & 15u) == 0u);
+    const bool sample_wake =
+        telemetry_on && (!did_reinit && st->steady_frames >= 1u && st->steady_frames < 16u &&
+                         (st->steady_frames == 1u || (wseq & 15u) == 0u));
     XpbdStretchSample pre4f_sample{};
     bool has_pre4f_sample = false;
     double pre4g_pen_m = 0.0;
@@ -3840,25 +3900,27 @@ int Xpbd_Simulate(u8* op, u8* ctx, float raw_dt) noexcept {
     FinalizeXpbdFrameWriteback(*st, op, sim, sim_data, cur_pos_f, prev_pos_f, n_part,
                                total_col_count, n_inst_col, eff_dt);
 
-    // Lightweight lock-free telemetry:
-    const auto sim_ns = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                             sim_t0)
-            .count());
-    const auto sub_u64 = static_cast<std::uint64_t>(xpbd_substeps);
-    g_xpbd_telemetry.sim_calls.fetch_add(1u, std::memory_order_relaxed);
-    if (did_reinit) {
-        g_xpbd_telemetry.reinit_calls.fetch_add(1u, std::memory_order_relaxed);
+    // Lightweight lock-free telemetry (strictly gated on active HUD/X-Ray telemetry):
+    if (telemetry_on) [[unlikely]] {
+        const auto sim_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                 sim_t0)
+                .count());
+        const auto sub_u64 = static_cast<std::uint64_t>(xpbd_substeps);
+        g_xpbd_telemetry.sim_calls.fetch_add(1u, std::memory_order_relaxed);
+        if (did_reinit) {
+            g_xpbd_telemetry.reinit_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (lod_throttled) {
+            g_xpbd_telemetry.lod_throttled_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+        g_xpbd_telemetry.substeps_total.fetch_add(sub_u64, std::memory_order_relaxed);
+        g_xpbd_telemetry.sim_ns_total.fetch_add(sim_ns, std::memory_order_relaxed);
+        g_xpbd_telemetry.aero_substeps.fetch_add(sub_u64, std::memory_order_relaxed);
+        g_xpbd_telemetry.aero_skipped.fetch_add(sub_u64 - aero_ran_cnt, std::memory_order_relaxed);
+        g_xpbd_telemetry.ccd_substeps.fetch_add(sub_u64, std::memory_order_relaxed);
+        g_xpbd_telemetry.ccd_skipped.fetch_add(sub_u64 - ccd_ran_cnt, std::memory_order_relaxed);
     }
-    if (lod_throttled) {
-        g_xpbd_telemetry.lod_throttled_calls.fetch_add(1u, std::memory_order_relaxed);
-    }
-    g_xpbd_telemetry.substeps_total.fetch_add(sub_u64, std::memory_order_relaxed);
-    g_xpbd_telemetry.sim_ns_total.fetch_add(sim_ns, std::memory_order_relaxed);
-    g_xpbd_telemetry.aero_substeps.fetch_add(sub_u64, std::memory_order_relaxed);
-    g_xpbd_telemetry.aero_skipped.fetch_add(sub_u64 - aero_ran_cnt, std::memory_order_relaxed);
-    g_xpbd_telemetry.ccd_substeps.fetch_add(sub_u64, std::memory_order_relaxed);
-    g_xpbd_telemetry.ccd_skipped.fetch_add(sub_u64 - ccd_ran_cnt, std::memory_order_relaxed);
 
     MonitorPushTimer(0x47b317fULL);
     // Strict LIFO pop order (`pinch_planes_buf` allocated after `raw_forces`!):

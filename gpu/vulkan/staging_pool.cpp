@@ -10,6 +10,7 @@
 #include "common/assert.h"
 #include "core/devtools/widget/gpu_memory.h"
 #include "render/scheduler.h"
+#include "shim/bbport_fast_load.h"
 #include "vulkan/instance.h"
 
 namespace Vulkan {
@@ -21,10 +22,12 @@ namespace {
 constexpr u64 MiB = 1ull << 20;
 constexpr u64 SegmentSize = 16 * MiB;
 /// The kernel populates staging memory on first touch (~2 ms per 16 MiB): memory given back
-/// between streaming bursts a few seconds apart was made again at 0.3 GB/s. It lives 30 s idle,
-/// and the upload segments are populated at startup.
-constexpr u64 IdleFrames = 900;
+/// between streaming bursts a few seconds apart was made again at 0.3 GB/s. At 120 FPS uncapped,
+/// 3600 frames keeps staging segments alive for 30 s (60 s at 60 FPS), and both host upload and
+/// device-local detile segments are prewarmed at startup.
+constexpr u64 IdleFrames = 3600;
 constexpr u64 PrewarmSegments = 8;
+constexpr u64 PrewarmDeviceSegments = 4;
 /// Requests in a segment start on this much at least (copies into images need their texel size,
 /// storage bindings their offset alignment; 256 covers both on every GPU).
 constexpr u64 MinAlignment = 256;
@@ -47,6 +50,10 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
         if (!segment.buffer->mapped_data.empty()) {
             std::memset(segment.buffer->mapped_data.data(), 0, segment.buffer->mapped_data.size());
         }
+    }
+    Segments& device_staging = segments[u32(MemoryType::DeviceLocal)];
+    for (u64 i = 0; i < PrewarmDeviceSegments; ++i) {
+        NewSegment(device_staging, MemoryType::DeviceLocal);
     }
 }
 
@@ -181,20 +188,61 @@ void StagingBufferPool::TrimIdle(MemoryType type) {
     const auto idle = [&](u64 last_frame, u64 last_tick) {
         return frame - last_frame >= IdleFrames && (last_tick == 0 || scheduler.IsFree(last_tick));
     };
+    static const u64 keep_vram_segments = [] {
+        const char* env = std::getenv("BB_STAGING_KEEP_VRAM_MB");
+        return (env ? std::strtoull(env, nullptr, 10) : 64ull) * MiB / SegmentSize;
+    }();
+    static const bool allow_gameplay_trim = [] {
+        const char* env = std::getenv("BB_STAGING_TRIM_NV");
+        return env && env[0] == '1';
+    }();
+    const bool is_nvidia = instance.GetVendorID() == 0x10deu;
+    const bool is_integrated = instance.IsIntegrated();
+    const bool keep_warm_gameplay = !is_integrated && !allow_gameplay_trim;
+    const bool loading_burst = BbFastLoad::IsLoadingBurstActive();
     Segments& list = segments[u32(type)];
-    const u64 keep = type == MemoryType::HostUncached ? keep_segments : 0;
-    for (size_t i = list.list.size(); i-- > 0 && list.list.size() > keep;) {
-        if (i == list.current || !idle(list.list[i].last_frame, list.list[i].last_tick)) {
-            continue;
-        }
-        list.list.erase(list.list.begin() + i);
-        if (i < list.current) {
-            --list.current;
+    const u64 keep = type == MemoryType::HostUncached
+                         ? keep_segments
+                         : (type == MemoryType::DeviceLocal ? keep_vram_segments : 0);
+    // On desktop GPUs (especially Windows WDDM across NVIDIA, AMD, and Intel), vkFreeMemory on
+    // dedicated 16 MiB HostUncached staging slabs causes synchronous 20-30 ms driver page-table
+    // teardown hitches on the render thread. Keep HostUncached slabs warm during active gameplay
+    // up to a safe ceiling (768 MiB NV / 512 MiB AMD+Intel), trimming during loading bursts or
+    // when above the ceiling (and free at most one idle slab per frame).
+    const u64 host_max_segments = (is_nvidia ? (768 * MiB) : (512 * MiB)) / SegmentSize;
+    const bool can_trim_segments =
+        !keep_warm_gameplay || type != MemoryType::HostUncached || loading_burst ||
+        list.list.size() > host_max_segments;
+    if (can_trim_segments) {
+        for (size_t i = list.list.size(); i-- > 0 && list.list.size() > keep;) {
+            if (i == list.current || !idle(list.list[i].last_frame, list.list[i].last_tick)) {
+                continue;
+            }
+            list.list.erase(list.list.begin() + i);
+            if (i < list.current) {
+                --list.current;
+            }
+            break;
         }
     }
-    std::erase_if(wholes[u32(type)], [&](const Whole& whole) {
-        return !whole.held && idle(whole.last_frame, whole.last_tick);
-    });
+    auto& whole_list = wholes[u32(type)];
+    u64 whole_bytes = 0;
+    if (keep_warm_gameplay && !loading_burst) {
+        for (const Whole& w : whole_list) {
+            whole_bytes += w.buffer->SizeBytes();
+        }
+    }
+    const u64 whole_max_bytes = is_nvidia ? (512 * MiB) : (256 * MiB);
+    const bool can_trim_wholes =
+        !keep_warm_gameplay || loading_burst || whole_bytes > whole_max_bytes;
+    if (can_trim_wholes) {
+        for (size_t i = whole_list.size(); i-- > 0;) {
+            if (!whole_list[i].held && idle(whole_list[i].last_frame, whole_list[i].last_tick)) {
+                whole_list.erase(whole_list.begin() + i);
+                break;
+            }
+        }
+    }
 }
 
 void StagingBufferPool::PublishStats() const {

@@ -21,6 +21,7 @@
 #include "cloth_exp/cloth_exp_runtime.h"
 #include "cloth_exp/cloth_exp_xpbd.h"
 #include "shim/bbport_frame_rate.h"
+#include "shim/bbport_toggles.h"
 
 namespace BbClothExp {
 
@@ -551,7 +552,9 @@ void PS4_SYSV_ABI ClothExp_hclWorld_stepSingleThread(u8* world, u8* scratch, flo
 // 11. hclOperator::execute @ 0x076a960 (1436 B)
 // ============================================================================
 void PS4_SYSV_ABI ClothExp_hclOperator_execute(u8* op, u8* step_info) noexcept {
-    g_cloth_exp_dispatch_counter.fetch_add(1u, std::memory_order_relaxed);
+    if (BbStats::HudTelemetryActive()) [[unlikely]] {
+        g_cloth_exp_dispatch_counter.fetch_add(1u, std::memory_order_relaxed);
+    }
 
     const std::uint32_t op_type = *reinterpret_cast<const std::uint32_t*>(op + 0x18);
     u8* ctx = *reinterpret_cast<u8* const*>(step_info + 0x10);
@@ -565,18 +568,32 @@ void PS4_SYSV_ABI ClothExp_hclOperator_execute(u8* op, u8* step_info) noexcept {
     using SimulateFn = int(PS4_SYSV_ABI*)(u8*, u8*, float);
 
     switch (op_type) {
-    case 1u: { // hclSimulateOperator::simulate (honors 0x076ab3c call target when FIXED30 is active)
+    case 1u: { // hclSimulateOperator::simulate (direct C++20 dispatch in XPBD/LocalFp64; honors 0x076ab3c in Fixed30)
         const float dt = *reinterpret_cast<const float*>(step_info + 0x00);
-        const u8* call_site = reinterpret_cast<const u8*>(ResolveVma(0x076ab3cULL));
-        if (call_site[0] == 0xe8u) {
-            std::int32_t rel32 = 0;
-            std::memcpy(&rel32, call_site + 1u, 4u);
-            const auto target =
-                ResolveVma(0x076ab41ULL) + static_cast<std::intptr_t>(rel32);
-            (void)reinterpret_cast<SimulateFn>(target)(op, ctx, dt);
-        } else {
-            (void)ResolveFn<SimulateFn>(0x076e370ULL)(op, ctx, dt);
+        if (IsXpbdMode()) [[likely]] {
+            (void)Xpbd_Simulate(op, ctx, dt);
+            return;
         }
+        if (IsLocalFp64Mode()) {
+            (void)LocalFp64_Simulate(op, ctx, dt);
+            return;
+        }
+        static std::atomic<SimulateFn> cached_sim_fn{nullptr};
+        SimulateFn sim_fn = cached_sim_fn.load(std::memory_order_acquire);
+        if (!sim_fn) [[unlikely]] {
+            const u8* call_site = reinterpret_cast<const u8*>(ResolveVma(0x076ab3cULL));
+            if (call_site[0] == 0xe8u) {
+                std::int32_t rel32 = 0;
+                std::memcpy(&rel32, call_site + 1u, 4u);
+                const auto target =
+                    ResolveVma(0x076ab41ULL) + static_cast<std::intptr_t>(rel32);
+                sim_fn = reinterpret_cast<SimulateFn>(target);
+            } else {
+                sim_fn = ResolveFn<SimulateFn>(0x076e370ULL);
+            }
+            cached_sim_fn.store(sim_fn, std::memory_order_release);
+        }
+        (void)sim_fn(op, ctx, dt);
         return;
     }
     case 2u: { // hclGatherAllVerticesOperator

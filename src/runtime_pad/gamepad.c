@@ -103,19 +103,41 @@ static void pad_scan_slots(void) {
     SDL_free(ids);
 }
 
+/* Event-driven hotplug wake so KB/M never polls SDL_GetGamepads every frame while newly
+ * attached real or virtual gamepads are still picked up immediately on the next read. */
+static int pad_hotplug_dirty;
+static int pad_hotplug_watch_added;
+static bool SDLCALL pad_hotplug_watch(void *userdata, SDL_Event *event) {
+    (void)userdata;
+    if (event && (event->type == SDL_EVENT_GAMEPAD_ADDED ||
+                  event->type == SDL_EVENT_GAMEPAD_REMOVED ||
+                  event->type == SDL_EVENT_JOYSTICK_ADDED ||
+                  event->type == SDL_EVENT_JOYSTICK_REMOVED)) {
+        __atomic_store_n(&pad_hotplug_dirty, 1, __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
 /* The chosen gamepad (BB_GAMEPAD), or multi-gamepad auto-follow (BB_PAD_FOLLOW=1), else the first
  * connected gamepad; called under lock. */
-static SDL_Gamepad *current_gamepad(void) {
+static SDL_Gamepad *current_gamepad(uint64_t now) {
     static int on_preferred; static uint64_t last_scan;
     if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
     if (sdl_ready<0) return NULL;
+    if (!pad_hotplug_watch_added) {
+        pad_hotplug_watch_added=1;
+        SDL_AddEventWatch(pad_hotplug_watch, NULL);
+    }
+    int hotplug=0;
+    if (__atomic_load_n(&pad_hotplug_dirty, __ATOMIC_ACQUIRE))
+        hotplug=__atomic_exchange_n(&pad_hotplug_dirty, 0, __ATOMIC_ACQ_REL);
     test_vpad_attach();
     if (pad_follow<0) { const char *e=bb_env("BB_PAD_FOLLOW"); pad_follow=!(e && e[0]=='0'); }
     const char *want=preferred_gamepad();
-    const uint64_t now=now_us();
 
     if (!want && pad_follow) {
-        if (!gamepad || !SDL_GamepadConnected(gamepad) || now-last_scan>500000) {
+        const int disconnected = gamepad && !SDL_GamepadConnected(gamepad);
+        if (hotplug || disconnected || last_scan == 0 || now - last_scan > 500000) {
             last_scan=now;
             pad_scan_slots();
             if (!gamepad && pad_slot_count>0) {
@@ -149,8 +171,10 @@ static SDL_Gamepad *current_gamepad(void) {
         return gamepad;
     }
 
-    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
-    if (!gamepad || (want && !on_preferred && now-last_scan>1000000)) {
+    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; last_scan=0; }
+    if ((hotplug && (!gamepad || (want && !on_preferred))) ||
+        (!gamepad && (last_scan == 0 || now - last_scan > 500000)) ||
+        (want && !on_preferred && now - last_scan > 1000000)) {
         last_scan=now;
         int count=0, pick=-1;
         SDL_JoystickID *ids=SDL_GetGamepads(&count);
@@ -178,8 +202,9 @@ typedef struct { uint16_t size, version; uint32_t reserved; uint64_t max_system,
 static void report_guest_heap(void) {
     static int enabled=-1; static uint64_t last;
     if (enabled<0) enabled=bb_env("BB_FRAME_STATS")!=NULL;
+    if (!enabled) return;
     const uint64_t now=now_us();
-    if (!enabled || now-last<5000000) return;
+    if (now-last<5000000) return;
     last=now;
     /* Bloodborne's libc.prx (another game's libc has its exports elsewhere). */
     if (!runtime_libc_base) return;

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "gx_runtime_flags.h"
 #include "gx_runtime_vma_and_tls.h"
 
 extern "C" {
@@ -97,6 +98,9 @@ GX_HOST_IMPORT int bb_direct_vk_light_grid_override(uint32_t* out_w, uint32_t* o
 GX_HOST_IMPORT void bb_direct_vk_note_gpu_allocator(const void* alloc,
                                                     uint64_t live_ranges,
                                                     uint64_t live_bytes) noexcept;
+// Batch C (C7a/C7b): Immediate CPU zero of 128B occlusion query block & 1-step GPU catch-up
+GX_HOST_IMPORT void bb_direct_vk_clear_occlusion_cpu(void* gpu_buf, uint32_t bytes) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_wait_one_gpu_step() noexcept;
 
 // V5.2a: Async Full-Frame Pipeline & Thread-Safe Yebis2 Deferred Texture/RT Unregister
 GX_HOST_IMPORT void bb_direct_vk_yebis_scene_enter() noexcept;
@@ -149,18 +153,7 @@ inline constexpr uint32_t kModuleV6_FastPipeline   = 1u << 5; // V6: Zero-fault 
 inline constexpr uint32_t kModuleV7_ZeroOverhead   = 1u << 6; // V7: Exact cueHeap V# bounds, EndQuery case 0 fast-path, Stage-A CB & RenderPass copy batching
 
 inline uint32_t ActiveMask() noexcept {
-    static const uint32_t mask = []() -> uint32_t {
-        const char* env_en = std::getenv("BB_DIRECT_VULKAN");
-        if (env_en && env_en[0] == '0' && env_en[1] == '\0') {
-            return 0u;
-        }
-        const char* env_mask = std::getenv("BB_DIRECT_VULKAN_MASK");
-        if (env_mask && env_mask[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_mask, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return mask;
+    return GetGxRuntimeFlags().active_mask;
 }
 
 inline bool EnabledV1() noexcept {
@@ -183,18 +176,11 @@ inline constexpr uint32_t kV1Sub_UploadTextureCpu    = 1u << 12; // 0x26b35e0 / 
 inline constexpr uint32_t kV1Sub_ClearDepthDraw      = 1u << 13; // 0x26b5f50 (depth/stencil draw clear)
 
 inline uint32_t ActiveV1SubMask() noexcept {
-    static const uint32_t sub = []() -> uint32_t {
-        const char* env_sub = std::getenv("BB_DIRECT_V1_MASK");
-        if (env_sub && env_sub[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_sub, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return sub;
+    return GetGxRuntimeFlags().v1_eff_mask;
 }
 
 inline bool EnabledV1Sub(uint32_t bit) noexcept {
-    return EnabledV1() && ((ActiveV1SubMask() & bit) != 0u);
+    return (GetGxRuntimeFlags().v1_eff_mask & bit) != 0u;
 }
 
 inline bool EnabledV2() noexcept {
@@ -216,18 +202,11 @@ inline constexpr uint32_t kV2Sub_CommandStream      = 1u << 11; // V2.4: CGComma
 inline constexpr uint32_t kV2Sub_NativeSyncAndDcb   = 1u << 12; // V2.4: Native DrawCommandBuffer::init & coalesced ReleaseLabelsBatch EOP batching
 
 inline uint32_t ActiveV2SubMask() noexcept {
-    static const uint32_t sub = []() -> uint32_t {
-        const char* env_sub = std::getenv("BB_DIRECT_V2_MASK");
-        if (env_sub && env_sub[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_sub, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return sub;
+    return GetGxRuntimeFlags().v2_eff_mask;
 }
 
 inline bool EnabledV2Sub(uint32_t bit) noexcept {
-    return EnabledV2() && ((ActiveV2SubMask() & bit) != 0u);
+    return (GetGxRuntimeFlags().v2_eff_mask & bit) != 0u;
 }
 
 inline bool EnabledV3() noexcept {
@@ -240,18 +219,11 @@ inline constexpr uint32_t kV3Sub_DirectBuffers       = 1u << 2; // V3.3: Direct 
 inline constexpr uint32_t kV3Sub_DirectSwapQuery     = 1u << 3; // V3.3: Direct Swapchain Present/Gamma & 0-break VkQueryPool OcclusionQuery
 
 inline uint32_t ActiveV3SubMask() noexcept {
-    static const uint32_t sub = []() -> uint32_t {
-        const char* env_sub = std::getenv("BB_DIRECT_V3_MASK");
-        if (env_sub && env_sub[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_sub, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return sub;
+    return GetGxRuntimeFlags().v3_eff_mask;
 }
 
 inline bool EnabledV3Sub(uint32_t bit) noexcept {
-    return EnabledV3() && ((ActiveV3SubMask() & bit) != 0u);
+    return (GetGxRuntimeFlags().v3_eff_mask & bit) != 0u;
 }
 
 inline uint32_t RegisterDirectColorTarget(const void* gnm_rt_11dw,
@@ -293,11 +265,7 @@ inline uint32_t LookupDirectDepthTargetUid(const void* gnm_dt_13dw) noexcept {
 }
 
 inline bool NativeStreamEnabled() noexcept {
-    static const bool enabled = []() -> bool {
-        const char* env = std::getenv("BB_NATIVE_STREAM");
-        return env != nullptr && env[0] == '1';
-    }();
-    return enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_NativeStream) != 0u;
 }
 
 inline uint16_t LookupDirectRasterStateId(const void* rs_obj) noexcept {
@@ -429,18 +397,11 @@ inline constexpr uint32_t kV4Sub_DirectShaderManifest = 1u << 0; // V4.1: Direct
 inline constexpr uint32_t kV4Sub_PrewarmedPipelines   = 1u << 1; // V4.2: Prewarmed Graphics & Compute VkPipelineCache
 
 inline uint32_t ActiveV4SubMask() noexcept {
-    static const uint32_t sub = []() -> uint32_t {
-        const char* env_sub = std::getenv("BB_DIRECT_V4_MASK");
-        if (env_sub && env_sub[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_sub, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return sub;
+    return GetGxRuntimeFlags().v4_eff_mask;
 }
 
 inline bool EnabledV4Sub(uint32_t bit) noexcept {
-    return EnabledV4() && ((ActiveV4SubMask() & bit) != 0u);
+    return (GetGxRuntimeFlags().v4_eff_mask & bit) != 0u;
 }
 
 inline void RegisterDirectShaderBinary(const void* gpu_ucode_addr,
@@ -489,18 +450,11 @@ inline constexpr uint32_t kEffectReflections         = 6u;
 inline constexpr uint32_t kEffectBloom               = 7u;
 
 inline uint32_t ActiveV5SubMask() noexcept {
-    static const uint32_t sub = []() -> uint32_t {
-        const char* env_sub = std::getenv("BB_DIRECT_V5_MASK");
-        if (env_sub && env_sub[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_sub, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return sub;
+    return GetGxRuntimeFlags().v5_eff_mask;
 }
 
 inline bool EnabledV5Sub(uint32_t bit) noexcept {
-    return EnabledV5() && ((ActiveV5SubMask() & bit) != 0u);
+    return (GetGxRuntimeFlags().v5_eff_mask & bit) != 0u;
 }
 
 inline bool IsEffectEnabled(uint32_t effect_index) noexcept {
@@ -654,18 +608,11 @@ inline constexpr uint32_t kV6Sub_StageBFastBind      = 1u << 2; // V6.3: Stage-B
 inline constexpr uint32_t kV6Sub_GpuBarrierCoalesce  = 1u << 3; // V6.4: GPU transfer/barrier coalescing & redundant sync elimination
 
 inline uint32_t ActiveV6SubMask() noexcept {
-    static const uint32_t sub = []() -> uint32_t {
-        const char* env_sub = std::getenv("BB_DIRECT_V6_MASK");
-        if (env_sub && env_sub[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_sub, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return sub;
+    return GetGxRuntimeFlags().v6_eff_mask;
 }
 
 inline bool EnabledV6Sub(uint32_t bit) noexcept {
-    return EnabledV6() && ((ActiveV6SubMask() & bit) != 0u);
+    return (GetGxRuntimeFlags().v6_eff_mask & bit) != 0u;
 }
 
 inline bool EnabledV7() noexcept {
@@ -677,18 +624,11 @@ inline constexpr uint32_t kV7Sub_StageAFastConstAndPrep = 1u << 1; // V7.2: Non-
 inline constexpr uint32_t kV7Sub_HudFullBreakdown      = 1u << 2; // V7.3: Complete HUD Stage-B accounting, Faults/s + EoP/f & GPU Busy ms
 
 inline uint32_t ActiveV7SubMask() noexcept {
-    static const uint32_t sub = []() -> uint32_t {
-        const char* env_sub = std::getenv("BB_DIRECT_V7_MASK");
-        if (env_sub && env_sub[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_sub, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return sub;
+    return GetGxRuntimeFlags().v7_eff_mask;
 }
 
 inline bool EnabledV7Sub(uint32_t bit) noexcept {
-    return EnabledV7() && ((ActiveV7SubMask() & bit) != 0u);
+    return (GetGxRuntimeFlags().v7_eff_mask & bit) != 0u;
 }
 
 // ============================================================================
@@ -700,14 +640,7 @@ inline constexpr uint32_t kN3_NativeCmdStream = 1u << 2; // N3: Direct VkCommand
 inline constexpr uint32_t kN4_NativeTimeline  = 1u << 3; // N4: Vulkan Timeline Semaphores replacing PS4 guest EoP memory polling
 
 inline uint32_t ActiveNativeVkMask() noexcept {
-    static const uint32_t mask = []() -> uint32_t {
-        const char* env_mask = std::getenv("BB_NATIVE_VK_MASK");
-        if (env_mask && env_mask[0] != '\0') {
-            return static_cast<uint32_t>(std::strtoul(env_mask, nullptr, 0));
-        }
-        return 0xFFFFFFFFu;
-    }();
-    return mask;
+    return GetGxRuntimeFlags().native_vk_mask;
 }
 
 inline bool EnabledNativeVk(uint32_t bit) noexcept {
@@ -1345,11 +1278,7 @@ struct GenerateMipsSpdArgs {
 static_assert(sizeof(GenerateMipsSpdArgs) == 48, "GenerateMipsSpdArgs is 12 dwords");
 
 inline bool IsSsrSpdEnabled() noexcept {
-    static const bool s_enabled = []() noexcept {
-        const char* env = std::getenv("BB_SSR_SPD");
-        return !(env && env[0] == '0');
-    }();
-    return s_enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_SsrSpd) != 0u;
 }
 
 inline bool EmitGenerateMipsSpd(void* dcb_raw, const GenerateMipsSpdArgs& args) noexcept {
@@ -1649,19 +1578,11 @@ inline void Vsharp_SetResourceMemoryType(
 }
 
 inline bool DirectRingEnabled() noexcept {
-    static const bool enabled = []() -> bool {
-        const char* env = std::getenv("BB_DIRECT_RING");
-        return !(env && env[0] == '0');
-    }();
-    return enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_DirectRing) != 0u;
 }
 
 inline bool DrawBundleEnabled() noexcept {
-    static const bool enabled = []() -> bool {
-        const char* env = std::getenv("BB_DRAW_BUNDLE");
-        return env && env[0] == '1';
-    }();
-    return enabled && DirectRingEnabled() && EnabledV2();
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_DrawBundle) != 0u;
 }
 
 enum class DrawBundleKind : uint32_t {
@@ -2419,11 +2340,7 @@ inline void EmitSetDepthRenderTarget(void* dcb_raw, const void* dt_raw) noexcept
 }
 
 inline bool DirectShaderBindEnabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* env = std::getenv("BB_DIRECT_SHADER_BIND");
-        return !(env && env[0] == '0');
-    }();
-    return enabled && EnabledV2();
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_DirectShaderBind) != 0u;
 }
 
 // 1-to-1 single-packet replacement for 0x1075480 (GfxContext::setVsShader, 6 PM4 packets / 29 dw -> 1 packet / 10 dw)
@@ -2884,6 +2801,24 @@ inline bool TryEmitSingleReleaseU32Label(void* dcb_raw, uint64_t gpu_addr, uint3
 //   [2] = Op::OcclusionQuery | (query_op << 16)   (0 = ClearAndBegin, 1 = End, 2 = ClearOnly)
 //   [3] = lo32(results_va)
 //   [4] = hi32(results_va)
+inline bool WaitOneGpuStep() noexcept {
+    if (bb_direct_vk_wait_one_gpu_step) {
+        return bb_direct_vk_wait_one_gpu_step() != 0;
+    }
+    return false;
+}
+
+inline void ClearOcclusionCpu(void* gpu_buf, uint32_t bytes) noexcept {
+    if (!gpu_buf || bytes == 0u) {
+        return;
+    }
+    if (bb_direct_vk_clear_occlusion_cpu) {
+        bb_direct_vk_clear_occlusion_cpu(gpu_buf, bytes);
+    } else {
+        std::memset(gpu_buf, 0, bytes);
+    }
+}
+
 inline bool TryDirectOcclusionQuery(void* dcb_raw,
                                     uint32_t query_op,
                                     const void* results_gpu_addr) noexcept {
@@ -2893,6 +2828,12 @@ inline bool TryDirectOcclusionQuery(void* dcb_raw,
     const uint64_t addr = reinterpret_cast<uint64_t>(results_gpu_addr);
     if (addr == 0ULL || (addr & 0xFULL) != 0ULL || query_op > 2u) {
         return true;
+    }
+    // C7a (M4-3): Zero the 128-byte occlusion result block immediately on CPU at BeginQuery
+    // so next-frame CPU GetData never reads a recycled slot's stale 0x80000000 valid bit
+    // while the GPU is >= 1 frame behind (eliminates 1-frame occlusion pop-in).
+    if (query_op == 0u || query_op == 2u) {
+        ClearOcclusionCpu(const_cast<void*>(results_gpu_addr), 128u);
     }
     uint32_t* pkt = ReserveDcbDwords(dcb_raw, 5u);
     if (!pkt) {
@@ -2967,18 +2908,7 @@ inline uint32_t CurrentGxWorkerId() noexcept {
 }
 
 inline int MtDirectVkMode() noexcept {
-    static const int mode = []() -> int {
-        const char* env = std::getenv("BB_MT_DIRECT_VK");
-        if (env && env[0] != '\0') {
-            const long parsed = std::strtol(env, nullptr, 10);
-            if (parsed <= 0) {
-                return 0;
-            }
-            return parsed >= 2 ? 2 : 1;
-        }
-        return bb_direct_vk_mt_mode ? bb_direct_vk_mt_mode() : 0;
-    }();
-    return mode;
+    return GetGxRuntimeFlags().mt_direct_vk_mode;
 }
 
 inline bool MtDirectVkEnabled() noexcept {

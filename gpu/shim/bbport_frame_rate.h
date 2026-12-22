@@ -53,6 +53,11 @@ void ClearPhaseNudge() noexcept;
 bool PresentPacingEnabled() noexcept;
 /// Latest simulation frame delta in 30 FPS units (`dt * 30.0f`: 1.0 at 30 FPS, ~0.176 at 170 FPS).
 float CurrentFramesPer30() noexcept;
+/// Number of 30 Hz game-time ticks crossed on the latest simulation frame (0 on sub-30 Hz frames
+/// between ticks, >= 1 when a 1/30 s boundary is crossed; always 1 when frame-rate unlock is off).
+std::uint32_t Ticks30() noexcept;
+/// True on an unlocked high-FPS frame that does not start a new 30 Hz game-time tick.
+bool BetweenTicks30() noexcept;
 /// Exact live frame delta time in seconds (`Live::dt`, used by `LIVE(dt)` redirects such as
 /// `0x1f77d4a`; returns `1/30 s` when frame-rate unlock is inactive).
 float LiveDt() noexcept;

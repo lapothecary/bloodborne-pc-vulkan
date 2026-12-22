@@ -100,7 +100,7 @@ struct ShaderPairSlot {
     u8 matching_ways_mask = 0;
     u8 valid = 0;
     NativePsoId pso_id = kInvalidPsoId;
-    u16 pad = 0;
+    u16 winning_way_idx = 0xFFFFu;
     u32 vs_rsrc1 = 0;
     u32 ps_rsrc1 = 0;
     u32 state_ids_packed = 0;
@@ -131,12 +131,12 @@ struct ShaderPairCache {
         return static_cast<u32>((h ^ (h >> 16) ^ (h >> 32)) & (NumSets - 1u));
     }
 
-    [[nodiscard]] inline const ShaderPairSlot* Lookup(u64 vs_addr, u64 ps_addr, u32 vs_rsrc1,
-                                                      u32 ps_rsrc1, u64 state_key, u64 env_key,
-                                                      u32 state_ids_packed = 0u) const noexcept {
+    [[nodiscard]] inline ShaderPairSlot* Lookup(u64 vs_addr, u64 ps_addr, u32 vs_rsrc1,
+                                                u32 ps_rsrc1, u64 state_key, u64 env_key,
+                                                u32 state_ids_packed = 0u) noexcept {
         const u32 base = HashSet(vs_addr, ps_addr, state_key, state_ids_packed) * NumWays;
         for (u32 w = 0; w < NumWays; ++w) {
-            const auto& s = slots[base + w];
+            auto& s = slots[base + w];
             if (s.valid && s.state_key == state_key && s.state_ids_packed == state_ids_packed &&
                 s.vs_addr == vs_addr && s.ps_addr == ps_addr && s.vs_rsrc1 == vs_rsrc1 &&
                 s.ps_rsrc1 == ps_rsrc1 && s.env_key == env_key) {
@@ -146,9 +146,10 @@ struct ShaderPairCache {
         return nullptr;
     }
 
-    inline void Insert(u64 vs_addr, u64 ps_addr, u32 vs_rsrc1, u32 ps_rsrc1, u64 state_key,
-                       u64 env_key, u32 set_base, u16 first_match_idx, u8 matching_ways_mask,
-                       NativePsoId pso_id, u32 state_ids_packed = 0u) noexcept {
+    inline ShaderPairSlot* Insert(u64 vs_addr, u64 ps_addr, u32 vs_rsrc1, u32 ps_rsrc1,
+                                  u64 state_key, u64 env_key, u32 set_base, u16 first_match_idx,
+                                  u8 matching_ways_mask, NativePsoId pso_id,
+                                  u32 state_ids_packed = 0u) noexcept {
         const u32 set = HashSet(vs_addr, ps_addr, state_key, state_ids_packed);
         const u32 base = set * NumWays;
         u32 target_w = repl_way[set] & (NumWays - 1u);
@@ -175,10 +176,12 @@ struct ShaderPairCache {
         dst.matching_ways_mask = matching_ways_mask;
         dst.valid = 1u;
         dst.pso_id = pso_id;
+        dst.winning_way_idx = 0xFFFFu;
         dst.vs_rsrc1 = vs_rsrc1;
         dst.ps_rsrc1 = ps_rsrc1;
         dst.state_ids_packed = state_ids_packed;
         active_state_key = state_key;
+        return &dst;
     }
 };
 

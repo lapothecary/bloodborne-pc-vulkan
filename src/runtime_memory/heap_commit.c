@@ -6,7 +6,11 @@
 /* bbport: [phys, phys+size) of the deferred range gets its chunk (BB_HEAP_GROW): the game's
  * mappings of it are moved onto it (what the memfd held there, nothing normally, copied first) and
  * the GPU side is told (unmap, map). 0, or -1 when it cannot. */
-static uint64_t trap_now_ns(void);
+static uint64_t trap_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
 /* bbport: the next heap piece's chunk made ahead, on a thread of its own (runtime_memory_commit_ahead):
  * runtime_memory_commit takes it instead of making it in the game's allocating thread, its heap
  * locked. A host memory import of 320 MiB took 120-170 ms there while areas streamed in (RX 7800 XT,

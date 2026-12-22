@@ -19,7 +19,7 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
  * nothing to catch there. */
 void runtime_memory_set_note_write_hook(GpuRange note) { hook_note_write=note; }
 void runtime_memory_note_write(uintptr_t address, uint64_t size) {
-    if (!hook_invalidate || !size) return;
+    if (!hook_invalidate || !size || address + size <= USER_MIN) return;
     uintptr_t starts[8], ends[8];
     int n=0;
     read_lock();
@@ -41,6 +41,8 @@ void runtime_memory_note_write(uintptr_t address, uint64_t size) {
 #define WATCH_LIMIT (1ull<<40)
 #include "../../gpu/shim/bb_env.h"
 static _Atomic(uint64_t) *write_watch;
+static _Atomic(uintptr_t) watch_min_addr = ~(uintptr_t)0;
+static _Atomic(uintptr_t) watch_max_addr = 0;
 static GpuRange hook_cpu_write;
 void runtime_memory_set_cpu_write_hook(GpuRange hook) {
     if (!write_watch) {
@@ -55,6 +57,13 @@ void runtime_memory_set_cpu_write_hook(GpuRange hook) {
 }
 void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch) {
     if (!write_watch || !size || address>=WATCH_LIMIT) return;
+    if (watch) {
+        const uintptr_t end = (address + size > WATCH_LIMIT) ? (uintptr_t)WATCH_LIMIT : (address + size);
+        uintptr_t cur_min = atomic_load_explicit(&watch_min_addr, memory_order_relaxed);
+        while (address < cur_min && !atomic_compare_exchange_weak_explicit(&watch_min_addr, &cur_min, address, memory_order_release, memory_order_relaxed)) {}
+        uintptr_t cur_max = atomic_load_explicit(&watch_max_addr, memory_order_relaxed);
+        while (end > cur_max && !atomic_compare_exchange_weak_explicit(&watch_max_addr, &cur_max, end, memory_order_release, memory_order_relaxed)) {}
+    }
     uint64_t first=address>>12, last=(address+size-1)>>12;
     if (last>=(WATCH_LIMIT>>12)) last=(WATCH_LIMIT>>12)-1;
     for (uint64_t word=first>>6; word<=last>>6; ++word) {
@@ -66,6 +75,8 @@ void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch)
 }
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
     if (!write_watch || !size || address>=WATCH_LIMIT || address+size>WATCH_LIMIT) return;
+    if (address + size <= atomic_load_explicit(&watch_min_addr, memory_order_acquire) ||
+        address >= atomic_load_explicit(&watch_max_addr, memory_order_acquire)) return;
     const uint64_t first=address>>12, last=(address+size-1)>>12;
     for (uint64_t word=first>>6; word<=last>>6; ++word) {
         const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
@@ -124,17 +135,8 @@ static void trap_reapply(uintptr_t start, uintptr_t end) {
 }
 /* Where runtime_memory_trap's time goes (frame statistics' stall lines): waiting for the runtime's
  * lock and trap_mutex, and in the protection changes; calls and bytes changed. */
-static _Atomic(uint64_t) trap_stat_wait_ns, trap_stat_apply_ns, trap_stat_calls, trap_stat_bytes;
-static uint64_t trap_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC,&ts);
-    return (uint64_t)ts.tv_sec*1000000000ull+(uint64_t)ts.tv_nsec;
-}
 void runtime_memory_trap_stats(uint64_t *wait_ns, uint64_t *apply_ns, uint64_t *calls, uint64_t *bytes) {
-    *wait_ns=atomic_load_explicit(&trap_stat_wait_ns,memory_order_relaxed);
-    *apply_ns=atomic_load_explicit(&trap_stat_apply_ns,memory_order_relaxed);
-    *calls=atomic_load_explicit(&trap_stat_calls,memory_order_relaxed);
-    *bytes=atomic_load_explicit(&trap_stat_bytes,memory_order_relaxed);
+    *wait_ns=0; *apply_ns=0; *calls=0; *bytes=0;
 }
 void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int on) {
     if (!size || address>=TRAP_LIMIT) return;
@@ -149,37 +151,30 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
             munmap(bytes,TRAP_LIMIT>>12);
     }
     uintptr_t end=address+size>TRAP_LIMIT ? TRAP_LIMIT : address+size;
-    const uint64_t t0=trap_now_ns();
     read_lock();
     pthread_mutex_lock(&trap_mutex);
-    const uint64_t t1=trap_now_ns();
     /* Runs of pages whose trap level changes, one mprotect each. */
     uintptr_t run=0; int run_level=0;
-    uint64_t changed=0;
     const uintptr_t first=address>>12, last=(end-1)>>12;
     for (uintptr_t p=first; p<=last; ++p) {
         const uint8_t old=trap_reasons[p], now=on ? (uint8_t)(old|reason) : (uint8_t)(old & ~reason);
         if (old!=now) trap_reasons[p]=now;
         const int level=trap_level(now), change=trap_level(old)!=level;
-        if (run && (!change || level!=run_level)) { changed+=(p<<12)-run; trap_apply(run,p<<12,run_level); run=0; }
+        if (run && (!change || level!=run_level)) { trap_apply(run,p<<12,run_level); run=0; }
         if (change && !run) { run=p<<12; run_level=level; }
     }
-    if (run) { changed+=((last+1)<<12)-run; trap_apply(run,(last+1)<<12,run_level); }
+    if (run) trap_apply(run,(last+1)<<12,run_level);
     pthread_mutex_unlock(&trap_mutex);
     read_unlock();
-    const uint64_t t2=trap_now_ns();
-    atomic_fetch_add_explicit(&trap_stat_wait_ns,t1-t0,memory_order_relaxed);
-    atomic_fetch_add_explicit(&trap_stat_apply_ns,t2-t1,memory_order_relaxed);
-    atomic_fetch_add_explicit(&trap_stat_calls,1,memory_order_relaxed);
-    atomic_fetch_add_explicit(&trap_stat_bytes,changed,memory_order_relaxed);
 }
 /* bbport: a libc write about to land on pages with write traps: the GPU side is told first and
  * lifts its traps, instead of the write faulting (a fault handler waits for the draws the GPU
  * thread has queued; libc copies into small textures every frame made the game's frames late).
  * Its announcement after the write (runtime_memory_note_cpu_write) stays as it was. */
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
+    if (!size || address + size <= USER_MIN || address>=TRAP_LIMIT || !hook_cpu_write) return;
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
-    if (!table || !size || address>=TRAP_LIMIT || !hook_cpu_write) return;
+    if (!table) return;
     uint64_t last=(address+size-1)>>12;
     if (last>=(TRAP_LIMIT>>12)) last=(TRAP_LIMIT>>12)-1;
     for (uint64_t p=address>>12; p<=last; ++p)
@@ -242,10 +237,16 @@ static void store_once(unsigned char *dst, const unsigned char *src, uint64_t n)
 static void private_store(unsigned char *dst, const unsigned char *src, uint64_t n) {
     const uintptr_t a=(uintptr_t)dst&~(uintptr_t)(PAGE-1), b=((uintptr_t)dst+n+PAGE-1)&~(uintptr_t)(PAGE-1);
     int trapped=0;
-    if (trap_reasons && b<=TRAP_LIMIT) {
-        pthread_mutex_lock(&trap_mutex);
-        for (uintptr_t p=a>>12; p<(b>>12) && !trapped; ++p) trapped=trap_reasons[p]!=0;
-        if (!trapped) pthread_mutex_unlock(&trap_mutex);
+    const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
+    if (table && b<=TRAP_LIMIT) {
+        for (uintptr_t p=a>>12; p<(b>>12) && !trapped; ++p)
+            trapped=__atomic_load_n(&table[p],__ATOMIC_RELAXED)!=0;
+        if (trapped) {
+            trapped=0;
+            pthread_mutex_lock(&trap_mutex);
+            for (uintptr_t p=a>>12; p<(b>>12) && !trapped; ++p) trapped=trap_reasons[p]!=0;
+            if (!trapped) pthread_mutex_unlock(&trap_mutex);
+        }
     }
     if (trapped) {
         trap_apply(a,b,0);

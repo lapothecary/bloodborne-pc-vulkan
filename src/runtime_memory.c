@@ -112,7 +112,7 @@ static void lock_report(const char *what, uint64_t ns, const void *site, const v
 static uint64_t lock_threshold(void) {
     if (lock_report_ns==~(uint64_t)0) {
         const char *e=bb_env("BB_MEMORY_LOCK_REPORT_MS");
-        lock_report_ns=(uint64_t)(e && *e ? atof(e) : 20.0)*1000000u;
+        lock_report_ns=(e && *e) ? (uint64_t)(atof(e)*1000000.0) : 0ULL;
     }
     return lock_report_ns;
 }

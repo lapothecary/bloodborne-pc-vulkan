@@ -54,6 +54,8 @@ public:
     /// of a GPU frame (on the command processor's thread); else from any thread. False: the flip
     /// queue is full.
     bool SubmitFlip(Port* port, s32 index, s64 flip_arg, bool at_eop = false);
+    /// Wakes VblankThread immediately if it is parked in zero-wakeup idle mode.
+    void WakeVblank();
 
 private:
     struct Request {
@@ -81,7 +83,7 @@ private:
     std::jthread present_thread; ///< before vblank_thread: destroyed after it
 
     std::mutex request_mutex;
-    std::condition_variable request_cv; ///< a flip was queued
+    std::condition_variable_any request_cv; ///< a flip was queued or vblank consumer woke
     std::queue<Request> requests;
     Port main_port;
     std::jthread vblank_thread;

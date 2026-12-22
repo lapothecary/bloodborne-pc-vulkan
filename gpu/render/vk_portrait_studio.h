@@ -292,6 +292,7 @@ private:
     std::unordered_map<u64, Slot> slots;
     std::array<Slot, ProfileSsaaState::kMaxSlots> cached_profile_slots{};
     std::vector<Slot> retired;
+    std::atomic<bool> has_live_slots{false};
     bool logged_first_dispatch = false;
 };
 

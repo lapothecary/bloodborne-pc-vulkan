@@ -192,6 +192,11 @@ public:
     /// state (a break: its attachments stored and loaded again), every 5 s.
     static void TracePassBreak(void* caller);
 
+    /// C7b (M4-4): Waits for a single oldest in-flight GPU submission step (bounded 25 ms timeout)
+    /// on the primary graphics scheduler so GPU-bound heap reclaim can free blocks without
+    /// draining the entire GPU queue.
+    static bool WaitOneActiveGpuStep() noexcept;
+
     /// Called at every submission, before it is prepared (it may add waits and signals).
     void SetSubmitCallback(SubmitFunc&& callback) {
         on_submit = std::move(callback);
@@ -347,10 +352,17 @@ public:
     /// submits from the recording threads): the queue would wait for a later submission.
     void WaitSubmitted(u64 tick) {
         u64 submitted = submitted_tick.load(std::memory_order_acquire);
+        if (submitted >= tick) [[likely]] {
+            return;
+        }
+        submitted_waiters.fetch_add(1u, std::memory_order_acq_rel);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        submitted = submitted_tick.load(std::memory_order_acquire);
         while (submitted < tick) {
             Common::AtomicWait(submitted_tick, submitted, std::memory_order_acquire);
             submitted = submitted_tick.load(std::memory_order_acquire);
         }
+        submitted_waiters.fetch_sub(1u, std::memory_order_release);
     }
 
     /// The submission signalling `tick` is in the queue already (no wait).
@@ -417,6 +429,18 @@ public:
     /// dispatch: nothing but the dynamic state and the render pass carries over to the next
     /// command) a long enough segment is cut there, and the next one goes to another thread.
     void KickRecording(bool force = false);
+    /// Fast inline per-draw kick: skips out-of-line KickRecording unless chunks rolled over,
+    /// direct mode needs resuming, threshold is met, or every 8th draw.
+    void KickRecordingBatched() {
+        if (workers.empty() || reorder_has_draws) {
+            return;
+        }
+        if (direct_mode || direct_segment || !full_chunks.empty() ||
+            (record_chunk && record_chunk->Size() >= kick_threshold_bytes) ||
+            ((++draws_since_kick & 7u) == 0u)) {
+            KickRecording(false);
+        }
+    }
     void SetKickThresholdBytes(u32 bytes) noexcept {
         kick_threshold_bytes = bytes;
     }
@@ -569,6 +593,11 @@ public:
     void NotifyPresentBlitSubmitted(u64 seq) noexcept {
         present_order_gate.NotifyBlitSubmitted(seq);
     }
+    /// Briefly yields (~40-80 us, capped at `max_wait_us`) so `bb:VkSubmit` can dispatch the
+    /// already-recorded batch gated on `released_seq` onto the shared graphics queue BEFORE
+    /// `bb:Present` locks `submit_mutex` for `vkQueuePresentKHR`. Returns immediately if no batch
+    /// is waiting on `<= released_seq`.
+    void YieldForGatedPendingSubmits(u64 released_seq, u32 max_wait_us = 400u) noexcept;
     void DisablePresentOrderGate() noexcept {
         present_order_gate.Disable();
     }
@@ -871,12 +900,14 @@ private:
     void OpenSubmissionProfile();
     u32 submission_in_frame = 0; ///< BB_GPU_PROFILE: submissions since the frame's last one
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
-    std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
+    alignas(64) std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
+    std::atomic<u32> submitted_waiters{0};          ///< threads blocked in WaitSubmitted()
     u32 current_segment = 0;
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
     size_t segment_bytes = 0;          ///< closures of the current segment handed over or retired
     size_t split_bytes = 0;            ///< segment length at which the stream is cut
     u32 kick_threshold_bytes = 16 * 1024; ///< chunk bytes before handing over to `bb:VkRecorder`
+    u32 draws_since_kick = 0;          ///< per-draw counter for KickRecordingBatched()
     bool resume_rendering = false;     ///< a cut closed the render pass with render_state
     void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
     std::unique_ptr<RecordChunk> record_chunk;
@@ -885,6 +916,7 @@ private:
     std::vector<std::unique_ptr<RecordChunk>> ordered_full;
     std::mutex recorder_mutex;
     std::condition_variable_any recorder_idle_cv;
+    u32 recorder_idle_waiters = 0; ///< threads waiting in SyncRecording() (guarded by recorder_mutex)
     std::deque<std::unique_ptr<RecordChunk>> ordered_queue; ///< guarded by recorder_mutex
     std::atomic<size_t> ordered_queued{0};
     bool ordered_running = false; ///< a thread runs ordered chunks (guarded by recorder_mutex)
@@ -928,6 +960,36 @@ private:
         std::make_shared<std::atomic<u64>>(0);
     std::atomic<u64> pending_frame_wait_tick{0};
     PresentPacing::SharedQueueBlitOrderGate present_order_gate{};
+
+    /// Non-blocking ordered submitter (`bb:VkSubmit`, lazily spawned only when `present_order_gate`
+    /// is not yet satisfied at `SubmitAsync` time): lets `bb:VkRecorder` finish recording every
+    /// submission of Frame `N+1` in parallel while `bb:VkSubmit` sleeps on `present_order_gate`
+    /// and fires the pre-recorded `vkQueueSubmit` calls in strict FIFO order the instant the gate
+    /// opens. Unsatisfied-free paths (capped/FIFO/NVIDIA/Linux) stay inline with zero thread hop.
+    struct PendingSubmit {
+        SubmissionBatch* submitted = nullptr;
+        std::array<vk::CommandBuffer, MaxSegments> cmdbufs{};
+        u32 count = 0;
+        SubmitInfo info{};
+        u64 tick = 0;
+        u64 req_present_seq = 0;
+    };
+    void ExecutePreparedSubmit(SubmissionBatch* submitted,
+                               std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
+                               u64 tick);
+    void ExecutePreparedSubmits(std::span<SubmissionBatch* const> submitted_batches,
+                                std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
+                                u64 tick);
+    void AsyncSubmitThread(std::stop_token stoken);
+    void DrainPendingSubmits();
+
+    std::mutex pending_submits_mutex;
+    std::condition_variable_any pending_submits_cv;
+    std::condition_variable pending_submits_idle_cv;
+    std::deque<PendingSubmit> pending_submits;
+    bool pending_submits_busy = false;
+    u64 pending_submits_last_gate_seq = 0;
+    std::jthread pending_submits_thread;
 };
 
 } // namespace Vulkan

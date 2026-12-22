@@ -1879,6 +1879,8 @@ std::atomic<bool> g_loc_has_pos{false};
 std::atomic<float> g_loc_cam_yaw_deg{0.0f};
 std::atomic<float> g_loc_cam_pitch_deg{0.0f};
 std::atomic<bool> g_loc_has_cam{false};
+std::atomic<float> g_loc_char_rot_deg{0.0f};
+std::atomic<bool> g_loc_has_rot{false};
 std::atomic<u64> g_loc_last_ms{0ull};
 
 inline u64 SteadyNowMsLoc() noexcept {
@@ -1921,7 +1923,12 @@ u32 ReadCurrentPackedMapForHooks() noexcept {
     return *reinterpret_cast<const volatile u32*>(entry_addr + sizeof(u64));
 }
 
-bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z) noexcept {
+bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z,
+                                       float* out_rot_deg = nullptr,
+                                       bool* out_has_rot = nullptr) noexcept {
+    if (out_has_rot) {
+        *out_has_rot = false;
+    }
     constexpr u64 kWorldChrManPtr = 0x0553E878ull;
     const u64 chr_man = *reinterpret_cast<const volatile u64*>(ImageBase + kWorldChrManPtr);
     if (!IsReadableGuestRange(chr_man, 0x68u)) {
@@ -1945,10 +1952,85 @@ bool ReadLocalPlayerPhysicsPosForHooks(float& out_x, float& out_y, float& out_z)
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
         return false;
     }
+    if (out_rot_deg && out_has_rot) {
+        const float rot_y = *reinterpret_cast<const volatile float*>(physics + 0x1D4u);
+        if (std::isfinite(rot_y)) {
+            *out_rot_deg = std::remainder(rot_y * BbCameraFollow::kRadToDeg, 360.0f);
+            *out_has_rot = true;
+        }
+    }
     out_x = x;
     out_y = y;
     out_z = z;
     return true;
+}
+
+// Exact camera angle snap armed by offline Coordinate Teleport (`Insert -> Travel`).
+// Consumed inside `ChrExFollowCam::Update` at 0x143ce67 (zero overhead when `g_cam_snap_frames == 0`).
+std::atomic<int> g_cam_snap_frames{0};
+std::atomic<u64> g_cam_snap_deadline_ms{0};
+std::atomic<float> g_cam_snap_yaw_rad{0.0f};
+std::atomic<float> g_cam_snap_pitch_rad{0.0f};
+std::atomic<int> g_pivot_snap_frames{0};
+std::atomic<u64> g_pivot_snap_deadline_ms{0};
+
+void PS4_SYSV_ABI CameraAngleSnapHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    const int rem = g_cam_snap_frames.load(std::memory_order_acquire);
+    if (rem <= 0 || !r || r->r13 < 0x10000ull || r->rbp < 0x10000ull) {
+        return;
+    }
+    if (!IsReadableGuestRange(r->r13, 0x200u)) {
+        return;
+    }
+    float yaw = g_cam_snap_yaw_rad.load(std::memory_order_relaxed);
+    float pitch = g_cam_snap_pitch_rad.load(std::memory_order_relaxed);
+    if (!std::isfinite(yaw) || !std::isfinite(pitch)) {
+        g_cam_snap_frames.store(0, std::memory_order_release);
+        return;
+    }
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    yaw = std::remainder(yaw, kTwoPi);
+    float min_pitch = -1.45f;
+    float max_pitch = 1.45f;
+    std::memcpy(&max_pitch, reinterpret_cast<const void*>(r->r13 + 0x1ecull), sizeof(max_pitch));
+    std::memcpy(&min_pitch, reinterpret_cast<const void*>(r->r13 + 0x1f0ull), sizeof(min_pitch));
+    if (!std::isfinite(min_pitch) || !std::isfinite(max_pitch) || min_pitch >= max_pitch) {
+        min_pitch = -1.45f;
+        max_pitch = 1.45f;
+    }
+    pitch = std::clamp(pitch, min_pitch, max_pitch);
+
+    auto* cam = reinterpret_cast<BbCameraFollow::ChrExFollowCamLayout*>(r->r13);
+    cam->angle_pitch = pitch;
+    cam->angle_yaw = yaw;
+    std::memcpy(reinterpret_cast<void*>(r->r13 + 0x150ull), &pitch, sizeof(pitch));
+    cam->rigidity_blend = 1.0f;
+    cam->has_manual_look = 1u;
+    const float zero_f = 0.0f;
+    std::memcpy(reinterpret_cast<void*>(r->r13 + 0x154ull), &zero_f, sizeof(zero_f));
+    const u32 manual_flag = 1u;
+    std::memcpy(reinterpret_cast<void*>(r->rbp - 0x3c4ull), &manual_flag, sizeof(manual_flag));
+    // Also update xmm0 lane 0 so the very next instruction `0x143ce71: vmovss [r13+0x150], xmm0`
+    // stores the snapped pitch into rest_pitch rather than the pre-snap angle.
+    std::memcpy(const_cast<Core::GuestRegisterSnapshot*>(r)->ymm[0].data(), &pitch, sizeof(pitch));
+
+    g_loc_cam_pitch_deg.store(pitch * BbCameraFollow::kRadToDeg, std::memory_order_relaxed);
+    g_loc_cam_yaw_deg.store(yaw * BbCameraFollow::kRadToDeg, std::memory_order_relaxed);
+    g_loc_has_cam.store(true, std::memory_order_relaxed);
+
+    int expected = rem;
+    while (expected > 0 &&
+           !g_cam_snap_frames.compare_exchange_weak(expected, expected - 1,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_relaxed)) {
+    }
+}
+
+bool InstallCameraAngleSnapHook() {
+    // 0x143ce67: mov eax, [rbp-0x3c4]; test al, al (immediately after [r13+0x140]/[r13+0x144] write)
+    constexpr std::array<u8, 8> code{0x8b, 0x85, 0x3c, 0xfc, 0xff, 0xff, 0x84, 0xc0};
+    return Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x143ce67ull), code, 0,
+                                      CameraAngleSnapHook);
 }
 
 void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_rebased, float* xmm_area) {
@@ -1964,14 +2046,20 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
             g_loc_packed_map.load(std::memory_order_relaxed) == 0u) {
             const u32 packed = ReadCurrentPackedMapForHooks();
             g_loc_packed_map.store(packed, std::memory_order_relaxed);
-            float px = 0.0f, py = 0.0f, pz = 0.0f;
-            if (packed != 0u && ReadLocalPlayerPhysicsPosForHooks(px, py, pz)) {
+            float px = 0.0f, py = 0.0f, pz = 0.0f, rot_deg = 0.0f;
+            bool has_rot = false;
+            if (packed != 0u && ReadLocalPlayerPhysicsPosForHooks(px, py, pz, &rot_deg, &has_rot)) {
                 g_loc_px.store(px, std::memory_order_relaxed);
                 g_loc_py.store(py, std::memory_order_relaxed);
                 g_loc_pz.store(pz, std::memory_order_relaxed);
                 g_loc_has_pos.store(true, std::memory_order_relaxed);
+                if (has_rot) {
+                    g_loc_char_rot_deg.store(rot_deg, std::memory_order_relaxed);
+                }
+                g_loc_has_rot.store(has_rot, std::memory_order_relaxed);
             } else {
                 g_loc_has_pos.store(false, std::memory_order_relaxed);
+                g_loc_has_rot.store(false, std::memory_order_relaxed);
             }
             if (camera && IsReadableGuestRange(reinterpret_cast<u64>(camera), 0x148u)) {
                 const auto* cam_layout =
@@ -1991,13 +2079,52 @@ void PS4_SYSV_ABI CameraFollowPivotHook(u8* camera, const float* prev_pivot_reba
             }
             g_loc_last_ms.store(SteadyNowMsLoc(), std::memory_order_relaxed);
         }
+        // Keep live camera yaw/pitch fresh every frame (2 L1-hot float reads) so Copy/Use in
+        // `Insert -> Travel` always captures the exact frame angle with zero 16-frame staleness.
+        // Note: NEVER set `cam_layout->reset_cut_flag = 1` here — that forces Bloodborne's
+        // camera-cut reset branch at 0x143bcd0 which skips 0x143cde0 (mouse look) and 0x143ce67!
+        if (g_cam_snap_frames.load(std::memory_order_acquire) > 0 &&
+            SteadyNowMsLoc() > g_cam_snap_deadline_ms.load(std::memory_order_relaxed)) {
+            g_cam_snap_frames.store(0, std::memory_order_release);
+        }
+        bool force_snap_pivot = false;
+        int piv_rem = g_pivot_snap_frames.load(std::memory_order_acquire);
+        if (piv_rem > 0) {
+            if (SteadyNowMsLoc() > g_pivot_snap_deadline_ms.load(std::memory_order_relaxed)) {
+                g_pivot_snap_frames.store(0, std::memory_order_release);
+            } else {
+                force_snap_pivot = true;
+                while (piv_rem > 0 &&
+                       !g_pivot_snap_frames.compare_exchange_weak(
+                           piv_rem, piv_rem - 1, std::memory_order_acq_rel,
+                           std::memory_order_relaxed)) {
+                }
+            }
+        }
+        if (camera && IsReadableGuestRange(reinterpret_cast<u64>(camera), 0x148u)) {
+            const auto* cam_layout =
+                reinterpret_cast<const BbCameraFollow::ChrExFollowCamLayout*>(camera);
+            const float pitch_rad = cam_layout->angle_pitch;
+            const float yaw_rad = cam_layout->angle_yaw;
+            if (std::isfinite(pitch_rad) && std::isfinite(yaw_rad)) {
+                g_loc_cam_pitch_deg.store(pitch_rad * BbCameraFollow::kRadToDeg,
+                                          std::memory_order_relaxed);
+                g_loc_cam_yaw_deg.store(yaw_rad * BbCameraFollow::kRadToDeg,
+                                        std::memory_order_relaxed);
+                g_loc_has_cam.store(true, std::memory_order_relaxed);
+            }
+        }
         const float ladder_vis_off_y = g_ladder_smoother.CurrentOffsetY();
         if (ladder_vis_off_y != 0.0f) {
             xmm_area[1] += ladder_vis_off_y;
         }
+        const int mode = BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed);
+        g_cam_follow_state.ComputePivot(camera, prev_pivot_rebased, xmm_area, mode,
+                                        force_snap_pivot);
+        return;
     }
     const int mode = BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed);
-    g_cam_follow_state.ComputePivot(camera, prev_pivot_rebased, xmm_area, mode);
+    g_cam_follow_state.ComputePivot(camera, prev_pivot_rebased, xmm_area, mode, false);
 }
 
 // =================================================================================================
@@ -2276,9 +2403,9 @@ inline void UpdateStationaryWorldFlag(DynamicShadowTrackSlot& s, const float ori
         s.anchor_pos[2] = orig_world[2];
         return;
     }
-    if (horiz_d > 0.90f) {
-        // Real Player Fill-Light is locked to the Hunter's torso (<0.42 m); any light seen
-        // beyond 0.90 m that stays anchored is guaranteed to be a stationary world light.
+    if (horiz_d > 1.75f) {
+        // Player Fill-Light is locked to the torso (<0.42 m) and an extended Torch/L2 reaches
+        // up to ~1.55 m; any light beyond 1.75 m that stays anchored is strictly a world light.
         s.is_stationary_world = true;
         return;
     }
@@ -2400,7 +2527,110 @@ void PS4_SYSV_ABI LocalShadowPoolConfigHook(u64 /*user*/, const Core::GuestRegis
                 old_res >> 2u, old_s2, old_res >> 3u, old_s3);
 }
 
+// =================================================================================================
+// Adaptive 4x4 Deferred LightGrid + 1x1 Job Split (M6-1, BB_LIGHT_GRID_RES)
+//   - Stock PS4 uses 128x128px tiles (135 tiles @ 1080p, 240 @ 1440p) split across 3x3 = 9 EzWork
+//     jobs (`0x513ae80`/`0x513ae84`), re-drawing every overlapping local light once per tile.
+//   - Adaptive 4x4 tiles (W/4 x H/4 of max(render, output), clamped >= 128px) + 1x1 job split cuts
+//     total frame draw calls by ~15-21% and eliminates 8/9 local-light binning jobs while keeping
+//     GPU local-light overdraw neutral or faster than stock.
+//   - Env `BB_LIGHT_GRID_RES`: unset/"default"/"quarter"/"4" -> 4x4; "0"/"stock"/"off" -> stock
+//     128x128 + 3x3; "1"/"window" -> 1x1; "<N>" (1..16) -> NxN; "WxH"/"1080p"/"1440p"/"4k"/"deck" -> fixed.
+// =================================================================================================
+struct AdaptiveLightGridConfig {
+    bool enabled = true;
+    u32 tiles_per_axis = 4u;
+    u32 fixed_w = 0u;
+    u32 fixed_h = 0u;
+};
+
+const AdaptiveLightGridConfig& GetLightGridConfig() noexcept {
+    static const AdaptiveLightGridConfig cfg = []() noexcept -> AdaptiveLightGridConfig {
+        const char* env = std::getenv("BB_LIGHT_GRID_RES");
+        if (!env || env[0] == '\0' || std::strcmp(env, "default") == 0 ||
+            std::strcmp(env, "quarter") == 0) {
+            return {true, 4u, 0u, 0u};
+        }
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "stock") == 0 ||
+            std::strcmp(env, "off") == 0) {
+            return {false, 0u, 0x80u, 0x80u};
+        }
+        if (std::strcmp(env, "window") == 0) return {true, 1u, 0u, 0u};
+        if (std::strcmp(env, "deck") == 0)   return {true, 0u, 1280u, 800u};
+        if (std::strcmp(env, "1080p") == 0)  return {true, 0u, 1920u, 1080u};
+        if (std::strcmp(env, "1440p") == 0)  return {true, 0u, 2560u, 1440u};
+        if (std::strcmp(env, "4k") == 0 || std::strcmp(env, "2160p") == 0) {
+            return {true, 0u, 3840u, 2160u};
+        }
+        char* end = nullptr;
+        const unsigned long w = std::strtoul(env, &end, 0);
+        if (end && (*end == 'x' || *end == 'X')) {
+            const unsigned long h = std::strtoul(end + 1, nullptr, 0);
+            if (w >= 16ul && h >= 16ul) {
+                return {true, 0u, static_cast<u32>(std::clamp(w, 16ul, 16384ul)),
+                        static_cast<u32>(std::clamp(h, 16ul, 16384ul))};
+            }
+            return {false, 0u, 0x80u, 0x80u};
+        }
+        if (w >= 1ul && w <= 16ul) {
+            return {true, static_cast<u32>(w), 0u, 0u};
+        }
+        if (w > 16ul) {
+            const u32 sz = static_cast<u32>(std::clamp(w, 16ul, 16384ul));
+            return {true, 0u, sz, sz};
+        }
+        return {false, 0u, 0x80u, 0x80u};
+    }();
+    return cfg;
+}
+
+bool ComputeAdaptiveLightGridImpl(u32& out_w, u32& out_h) noexcept {
+    const auto& cfg = GetLightGridConfig();
+    if (!cfg.enabled) {
+        out_w = 0x80u;
+        out_h = 0x80u;
+        return false;
+    }
+    if (cfg.fixed_w != 0u && cfg.fixed_h != 0u) {
+        out_w = cfg.fixed_w;
+        out_h = cfg.fixed_h;
+        return true;
+    }
+    const auto& s = BbSettings::Get();
+    const u32 rw = static_cast<u32>(std::max(1, s.active_render_width.load(std::memory_order_relaxed)));
+    const u32 rh = static_cast<u32>(std::max(1, s.active_render_height.load(std::memory_order_relaxed)));
+    const auto out_sz = BbSettings::CurrentOutput();
+    const u32 fw = std::max(rw, static_cast<u32>(std::max(1, out_sz.width)));
+    const u32 fh = std::max(rh, static_cast<u32>(std::max(1, out_sz.height)));
+    const u32 n = std::max(1u, cfg.tiles_per_axis);
+    out_w = std::clamp<u32>((fw + n - 1u) / n, 128u, 16384u);
+    out_h = std::clamp<u32>((fh + n - 1u) / n, 128u, 16384u);
+    return true;
+}
+
+void SyncAdaptiveLightGridRuntime() noexcept {
+    u32 tw = 0x80u, th = 0x80u;
+    if (!ComputeAdaptiveLightGridImpl(tw, th)) {
+        return;
+    }
+    const u64 gm = *reinterpret_cast<const volatile u64*>(ImageBase + 0x5540dd8ull);
+    if (!IsReadableGuestRange(gm, 0x78b0u)) {
+        return;
+    }
+    auto* tile = reinterpret_cast<u32*>(gm + 0x78a8ull);
+    if (tile[0] != tw || tile[1] != th) {
+        static std::atomic<int> log_budget{0};
+        if (log_budget.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::printf("[LightGrid] Adaptive tile %ux%u -> %ux%u (Div 1x1)\n", tile[0], tile[1],
+                        tw, th);
+        }
+        tile[0] = tw;
+        tile[1] = th;
+    }
+}
+
 void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    SyncAdaptiveLightGridRuntime();
     if (!r || r->rbp < 0x10d00ull) {
         return;
     }
@@ -2449,7 +2679,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const int sq = BbSettings::Get().shadow_quality.load(std::memory_order_relaxed);
     const int min_tier = (expanded && sq <= 1) ? 1 : 0;
     const int max_lod0 = expanded ? ((sq <= 1) ? 0 : ((sq == 2) ? 2 : 3)) : 2;
-    const int env_max_promo = []() -> int {
+    static const int env_max_promo = []() -> int {
         if (const char* env = std::getenv("BB_DYN_SHADOW_MAX_PROMOTED"); env && env[0] != '\0') {
             char* end = nullptr;
             const long v = std::strtol(env, &end, 10);
@@ -2459,12 +2689,12 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
         return -1;
     }();
-    // Smart cubemap budget: 1x Player Torch/Lantern + closest dominant world lights.
-    // Keeping active promoted cubemaps to 2/3/4 (Low-Med/High/Ultra) keeps AdhocDraw CPU
-    // culling + Native Stream draws fast for 150-170 FPS while shadowing every nearby light.
+    // Smart cubemap budget: 1x Player Torch/Lantern (always guaranteed when pool has >=1 cube)
+    // + closest dominant world lights. Keeping total cubemaps to 4/5/6 (Low-Med/Default/High-Ultra)
+    // stays well inside the 48-face (8-cubemap) pool while keeping AdhocDraw CPU fast.
     const int max_total_cfg =
         (env_max_promo >= 0) ? std::clamp(env_max_promo + 1, 1, 8)
-                             : ((sq <= 1) ? 3 : ((sq == 2) ? 4 : 5));
+                             : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 6));
     const int max_promoted_cfg =
         (env_max_promo >= 0) ? env_max_promo
                              : ((sq <= 1) ? 2 : ((sq == 2) ? 3 : 4));
@@ -2599,17 +2829,32 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                     f_tested ? (100.0 * double(f_culled) / double(f_tested)) : 0.0);
     }
 
+    struct NativeCandidate {
+        u8* packed = nullptr;
+        u32 bucket = 0;
+        float orig_world[4]{};
+        float radius = 0.0f;
+        float d_player = 0.0f;
+        float horiz_d = 0.0f;
+        float dy = 0.0f;
+        float diff_rgb[3]{};
+        float spec_luma = 0.0f;
+    };
+
     const auto* const light_ptrs = reinterpret_cast<const u64*>(ptrs_addr);
-    int native_shadow_count = 0;
     int spot_shadow_faces = 0;
     int lod0_used = 0;
     bool any_viewmat_ok = false;
 
+    std::array<NativeCandidate, 64> native_lights{};
+    size_t num_native = 0;
     std::array<PromoCandidate, 32> candidates{};
     size_t num_candidates = 0;
+    bool has_player_held = false;
 
-    // Pass 1: Process all native vanilla shadowed point lights first (guaranteed top priority),
-    // count shadowed spotlights for exact 48-face pool headroom, and collect Bucket A candidates.
+    // Pass 1: Collect active vanilla shadowed point lights (never resurrecting distant lights
+    // already culled by PS4 with score > 15), count shadowed spotlights for exact 48-face
+    // pool headroom, and collect Bucket A promotion candidates.
     for (u32 i = 0; i < count; ++i) {
         const u64 p_addr = light_ptrs[i];
         if (p_addr < 0x10000ull) {
@@ -2665,50 +2910,28 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const bool is_warm = (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
 
         if (packed[0xa0] != 0u) {
-            // Native vanilla shadowed point light (e.g. Hunter's Dream Fireplace, major bonfires):
-            if (d_player < 40.0f) {
-                ++native_shadow_count;
+            // Native vanilla shadowed point light (e.g. Hunter's Dream Fireplace, major bonfires).
+            // Never resurrect distant lights already culled by PS4 (score > 15.0f), which
+            // otherwise overflow the 48-face pool and starve the player's Torch!
+            float orig_score = 0.0f;
+            std::memcpy(&orig_score, packed + 0x98, sizeof(orig_score));
+            if (!std::isfinite(orig_score) || orig_score > 15.0f) {
+                continue;
             }
-            bool is_new = false;
-            const int sidx =
-                MatchOrAllocDynShadowSlot(fid, now_us, orig_world, radius, d_player, min_tier, is_new);
-            auto& s = g_dyn_shadow_tracks[size_t(sidx)];
-            s.last_frame_id = fid;
-            s.last_seen_us = now_us;
-            s.promoted_last_frame = false;
-            s.raw_pos[0] = orig_world[0];
-            s.raw_pos[1] = orig_world[1];
-            s.raw_pos[2] = orig_world[2];
-            s.radius = radius;
-            UpdateStationaryWorldFlag(s, orig_world, horiz_d, player_step);
-            if (!is_new) {
-                s.tier = UpdateHysteresisTier(s.tier, d_player, min_tier);
-                UpdateFlameDamping(s, orig_world, dt, false);
-            }
-            int tier = s.tier;
-            if (tier == 0) {
-                if (lod0_used < max_lod0) {
-                    ++lod0_used;
-                } else {
-                    tier = 1;
-                }
-            }
-            const float new_score = kTierScores[std::clamp(tier, 0, 3)];
-            std::memcpy(packed + 0x98, &new_score, sizeof(new_score));
-
-            float cols[4][4]{};
-            if (ReadViewMatVerified(render_ctx_addr, orig_world, packed, cols)) {
-                any_viewmat_ok = true;
-                ApplyShadowOrigin(packed, orig_world, s.smooth_pos, cols);
-            }
-            if (g_dyn_shadow_near_count < kDynShadowNearCap) {
-                g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {packed, DynShadowWorldNearM()};
-            }
-            if (do_dump && d_player < 28.0f) {
-                std::printf("  [NATIVE] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
-                            "sl=%.2f tier=%d stat=%d\n",
-                            bucket, radius, d_player, horiz_d, dy, diff_rgb[0], diff_rgb[1],
-                            diff_rgb[2], spec_luma, tier, int(s.is_stationary_world));
+            if (num_native < native_lights.size()) {
+                auto& nc = native_lights[num_native++];
+                nc.packed = packed;
+                nc.bucket = bucket;
+                std::memcpy(nc.orig_world, orig_world, sizeof(orig_world));
+                nc.radius = radius;
+                nc.d_player = d_player;
+                nc.horiz_d = horiz_d;
+                nc.dy = dy;
+                std::memcpy(nc.diff_rgb, diff_rgb, sizeof(diff_rgb));
+                nc.spec_luma = spec_luma;
+            } else {
+                // Prevent overflow lights beyond tracking capacity from silently consuming pool faces.
+                packed[0xa0] = 0u;
             }
             continue;
         }
@@ -2779,8 +3002,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
 
         const bool is_player_held =
-            have_player_pos && !slot.is_stationary_world && is_warm && horiz_d <= 1.55f &&
-            dy >= 0.10f && dy <= 2.40f && radius >= 2.4f && radius <= 22.0f;
+            have_player_pos && !slot.is_stationary_world && is_warm && horiz_d <= 1.65f &&
+            dy >= -0.25f && dy <= 2.50f && radius >= 2.4f && radius <= 22.0f;
         const bool is_hand_lantern = is_player_held && horiz_d < 0.44f && dy >= 0.55f && dy <= 1.30f;
 
         float score = 0.0f;
@@ -2802,6 +3025,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.is_player_held = is_player_held;
         c.is_hand_lantern = is_hand_lantern;
         c.is_warm = is_warm;
+        if (is_player_held) {
+            has_player_held = true;
+        }
         std::memcpy(c.orig_world, orig_world, sizeof(orig_world));
         c.radius = radius;
         c.d_player = d_player;
@@ -2812,11 +3038,87 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.score = score;
     }
 
-    // Pass 2: Dynamic 48-face pool budget accounting for exact spotlight count, reserving 1
-    // cubemap slot for smooth eviction fade-outs so no shadow ever hard-pops off in 1 frame.
+    // Pass 1.5: Sort active vanilla shadowed lights by proximity to the player, reserve 1 guaranteed
+    // 512px cubemap slot for a player-held Torch / Hand Lantern (so distant lamps behind walls never
+    // starve or angle-flicker the Hunter's own Torch!), and configure kept vanilla lights.
     const int pool_avail_cubes = std::clamp((48 - spot_shadow_faces) / 6, 1, 8);
+    if (num_native > 1u) {
+        std::sort(native_lights.begin(), native_lights.begin() + ptrdiff_t(num_native),
+                  [](const NativeCandidate& a, const NativeCandidate& b) noexcept {
+                      return a.d_player < b.d_player;
+                  });
+    }
+    const int reserved_for_player =
+        (allow_promote && has_player_held && max_promoted_cfg > 0 && pool_avail_cubes >= 1) ? 1 : 0;
+    const int max_native_cubes = std::max(0, pool_avail_cubes - reserved_for_player);
+    // Reserve 1 top-tier 512px slot for a player-held Torch / Hand Lantern whenever expanded pool is active.
+    const int native_lod0_cap = std::max(0, max_lod0 - reserved_for_player);
+    int native_shadow_count = 0;
+    int native_near_count = 0;
+    for (size_t ni = 0; ni < num_native; ++ni) {
+        const auto& nc = native_lights[ni];
+        if (native_shadow_count >= max_native_cubes) {
+            // Excess distant vanilla light would exhaust the 48-face pool before the Torch allocates:
+            // suppress its shadow cleanly for this frame so nearby lights never lose their cubemap.
+            nc.packed[0xa0] = 0u;
+            continue;
+        }
+        ++native_shadow_count;
+        if (nc.d_player < 26.0f) {
+            ++native_near_count;
+        }
+        bool is_new = false;
+        const int sidx = MatchOrAllocDynShadowSlot(fid, now_us, nc.orig_world, nc.radius,
+                                                   nc.d_player, min_tier, is_new);
+        auto& s = g_dyn_shadow_tracks[size_t(sidx)];
+        s.last_frame_id = fid;
+        s.last_seen_us = now_us;
+        s.promoted_last_frame = false;
+        s.raw_pos[0] = nc.orig_world[0];
+        s.raw_pos[1] = nc.orig_world[1];
+        s.raw_pos[2] = nc.orig_world[2];
+        s.radius = nc.radius;
+        UpdateStationaryWorldFlag(s, nc.orig_world, nc.horiz_d, player_step);
+        if (!is_new) {
+            s.tier = UpdateHysteresisTier(s.tier, nc.d_player, min_tier);
+            UpdateFlameDamping(s, nc.orig_world, dt, false);
+        }
+        int tier = (nc.d_player > 36.0f) ? 3 : s.tier;
+        if (tier == 0) {
+            if (lod0_used < native_lod0_cap) {
+                ++lod0_used;
+            } else {
+                tier = 1;
+            }
+        }
+        const float new_score = kTierScores[std::clamp(tier, 0, 3)];
+        std::memcpy(nc.packed + 0x98, &new_score, sizeof(new_score));
+
+        float cols[4][4]{};
+        if (ReadViewMatVerified(render_ctx_addr, nc.orig_world, nc.packed, cols)) {
+            any_viewmat_ok = true;
+            ApplyShadowOrigin(nc.packed, nc.orig_world, s.smooth_pos, cols);
+        }
+        if (g_dyn_shadow_near_count < kDynShadowNearCap) {
+            g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {nc.packed, DynShadowWorldNearM()};
+        }
+        if (do_dump && nc.d_player < 28.0f) {
+            std::printf("  [NATIVE] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
+                        "sl=%.2f tier=%d stat=%d\n",
+                        nc.bucket, nc.radius, nc.d_player, nc.horiz_d, nc.dy, nc.diff_rgb[0],
+                        nc.diff_rgb[1], nc.diff_rgb[2], nc.spec_luma, tier,
+                        int(s.is_stationary_world));
+        }
+    }
+
+    // Pass 2: Dynamic 48-face pool budget accounting for exact spotlight count, guaranteed
+    // player-held Torch/Lantern floor (>= 1), and 1 fade-out slot when extra headroom allows.
     const int max_total = std::min(max_total_cfg, pool_avail_cubes);
-    const int total_promo_cap = std::clamp(max_total - native_shadow_count, 0, max_promoted_cfg);
+    const int pool_promo_headroom = std::max(0, pool_avail_cubes - native_shadow_count);
+    const int desired_promo = std::max(reserved_for_player, max_total - native_near_count);
+    const int hi_promo = std::min(max_promoted_cfg, pool_promo_headroom);
+    const int lo_promo = std::min(reserved_for_player, hi_promo);
+    const int total_promo_cap = std::clamp(desired_promo, lo_promo, hi_promo);
     // Reserve 1 fade-out slot whenever candidates exceed active cap (if >= 2 slots available).
     const bool need_fadeout_slot =
         (total_promo_cap >= 2) && (static_cast<int>(num_candidates) > total_promo_cap);
@@ -4113,8 +4415,12 @@ u64 ResolveMainTaskFnOff(u64 task_entry_ptr, u64& out_obj) noexcept {
 
 void PS4_SYSV_ABI MainTaskGroupBeginHook(u32 group_id, u32 thread_idx, u64 task_entry_ptr) noexcept {
     auto& ts = g_mx_threads[thread_idx & 31u];
-    const s32 slot = FindOrAllocMainGroupSlot(group_id);
     const bool deep = BbSections::main_xray.deep_enabled.load(std::memory_order_relaxed);
+    if (!deep && !BbStats::HudTelemetryActive()) [[likely]] {
+        ts.slot = -1;
+        return;
+    }
+    const s32 slot = FindOrAllocMainGroupSlot(group_id);
     s32 tslot = -1;
     if (deep && slot >= 0) {
         u64 obj = 0;
@@ -4194,31 +4500,49 @@ void PS4_SYSV_ABI MainTaskGroupEndHook(u32 /*group_id*/, u32 thread_idx) noexcep
 u64 g_adhoc_sub_t0[BbSections::MainXRay::AdhocSubCount]{};
 
 void PS4_SYSV_ABI AdhocSubBeginHook(u32 idx) noexcept {
+    if (!BbStats::HudTelemetryActive()) [[likely]] {
+        return;
+    }
     if (idx < BbSections::MainXRay::AdhocSubCount) {
         g_adhoc_sub_t0[idx] = __rdtsc();
     }
 }
 
 void PS4_SYSV_ABI AdhocSubEndHook(u32 idx) noexcept {
+    if (!BbStats::HudTelemetryActive()) [[likely]] {
+        return;
+    }
     if (idx < BbSections::MainXRay::AdhocSubCount) {
-        const u64 dt = __rdtsc() - g_adhoc_sub_t0[idx];
-        BbSections::main_xray.adhoc_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
+        const u64 t0 = g_adhoc_sub_t0[idx];
+        if (t0 != 0ULL) {
+            const u64 dt = __rdtsc() - t0;
+            BbSections::main_xray.adhoc_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
+        }
     }
 }
 
 u64 g_movemap_sub_t0[BbSections::MainXRay::MoveMapSubCount]{};
 
 void PS4_SYSV_ABI MoveMapSubBeginHook(u32 idx) noexcept {
+    if (!BbStats::HudTelemetryActive()) [[likely]] {
+        return;
+    }
     if (idx < BbSections::MainXRay::MoveMapSubCount) {
         g_movemap_sub_t0[idx] = __rdtsc();
     }
 }
 
 void PS4_SYSV_ABI MoveMapSubEndHook(u32 idx) noexcept {
+    if (!BbStats::HudTelemetryActive()) [[likely]] {
+        return;
+    }
     if (idx < BbSections::MainXRay::MoveMapSubCount) {
-        const u64 dt = __rdtsc() - g_movemap_sub_t0[idx];
-        BbSections::main_xray.movemap_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
-        BbSections::main_xray.movemap_sub_calls[idx].fetch_add(1ULL, std::memory_order_relaxed);
+        const u64 t0 = g_movemap_sub_t0[idx];
+        if (t0 != 0ULL) {
+            const u64 dt = __rdtsc() - t0;
+            BbSections::main_xray.movemap_sub_cycles[idx].fetch_add(dt, std::memory_order_relaxed);
+            BbSections::main_xray.movemap_sub_calls[idx].fetch_add(1ULL, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -4658,6 +4982,7 @@ void Install(RangeCallback on_gpu_range_allocated) {
                     BbSettings::Get().camera_fov.load(std::memory_order_relaxed),
                     BbSettings::Get().camera_distance.load(std::memory_order_relaxed));
         const bool cam_follow_ok = InstallCameraFollowHooks();
+        (void)InstallCameraAngleSnapHook();
         std::printf("Guest hooks: 3-mode camera follow physics %s (default mode: %s)\n",
                     cam_follow_ok ? "on (Original PS4 / Balanced / Locked 1:1)"
                                   : "off",
@@ -5108,12 +5433,43 @@ void Install(RangeCallback on_gpu_range_allocated) {
                 }
             }
         }
+        // Adaptive 4x4 LightGrid + 1x1 Job Split (M6-1): patch Light Grid Div (`0x513ae80`/`0x513ae84`,
+        // stock 3x3 -> 1x1) and GraphicsManager ctor immediates (`0x2295cb6`/`0x2295cc0`, stock 128x128).
+        bool light_grid_patched = false;
+        u32 init_lg_w = 0x80u, init_lg_h = 0x80u;
+        if (ComputeAdaptiveLightGridImpl(init_lg_w, init_lg_h)) {
+            constexpr u64 LightGridDivVma = 0x513ae80ull;
+            auto* div_xy = reinterpret_cast<u32*>(ImageBase + LightGridDivVma);
+            if (div_xy[0] == 3u && div_xy[1] == 3u) {
+                div_xy[0] = 1u;
+                div_xy[1] = 1u;
+                light_grid_patched = true;
+            }
+            constexpr std::array<u8, 10> kCtorW = {0xc7, 0x83, 0xa8, 0x78, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00};
+            constexpr std::array<u8, 10> kCtorH = {0xc7, 0x83, 0xac, 0x78, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00};
+            const u64 ctor_w = ImageBase + 0x2295cb6ull;
+            const u64 ctor_h = ImageBase + 0x2295cc0ull;
+            if (std::memcmp(reinterpret_cast<const void*>(ctor_w), kCtorW.data(), kCtorW.size()) == 0 &&
+                std::memcmp(reinterpret_cast<const void*>(ctor_h), kCtorH.data(), kCtorH.size()) == 0) {
+                const long page_size = sysconf(_SC_PAGESIZE);
+                void* page = reinterpret_cast<void*>(ctor_w & ~u64(page_size - 1));
+                const std::size_t span = (ctor_h + 10ull) - reinterpret_cast<u64>(page);
+                if (mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                    std::memcpy(reinterpret_cast<void*>(ctor_w + 6ull), &init_lg_w, 4u);
+                    std::memcpy(reinterpret_cast<void*>(ctor_h + 6ull), &init_lg_h, 4u);
+                    mprotect(page, span, Core::GuestCodeProtection());
+                }
+            }
+        }
         if (stub_page) {
             mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
         }
         BbPortraitRemaster::Install(ImageBase);
         std::printf("Engine fixes: high frame rate play time %s, hit collector cap %s, save character id guard %s",
                     play_ok ? "on" : "off", hits_ok ? "on (fast native stub)" : "off", chara_ok ? "on" : "off");
+        if (light_grid_patched) {
+            std::printf(", LightGrid %ux%u (Div 1x1)", init_lg_w, init_lg_h);
+        }
         if (main_heap_mb_applied > 524ull) {
             std::printf(", MAIN heap 524 -> %llu MiB",
                         static_cast<unsigned long long>(main_heap_mb_applied));
@@ -5309,24 +5665,34 @@ std::string CurrentLocationTelemetrySuffix() {
     }
     const bool has_pos = g_loc_has_pos.load(std::memory_order_relaxed);
     const bool has_cam = g_loc_has_cam.load(std::memory_order_relaxed);
+    const bool has_rot = g_loc_has_rot.load(std::memory_order_relaxed);
     if (!has_pos && !has_cam) {
         return {};
     }
-    char buf[128]{};
-    if (has_pos && has_cam) {
-        std::snprintf(buf, sizeof(buf), " | Pos=(%.1f, %.1f, %.1f) Cam=(yaw=%.1f, pitch=%+.1f)",
+    char buf[160]{};
+    if (has_pos && has_cam && has_rot) {
+        std::snprintf(buf, sizeof(buf),
+                      " | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f, rot=%.2f)",
+                      g_loc_px.load(std::memory_order_relaxed),
+                      g_loc_py.load(std::memory_order_relaxed),
+                      g_loc_pz.load(std::memory_order_relaxed),
+                      g_loc_cam_yaw_deg.load(std::memory_order_relaxed),
+                      g_loc_cam_pitch_deg.load(std::memory_order_relaxed),
+                      g_loc_char_rot_deg.load(std::memory_order_relaxed));
+    } else if (has_pos && has_cam) {
+        std::snprintf(buf, sizeof(buf), " | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f)",
                       g_loc_px.load(std::memory_order_relaxed),
                       g_loc_py.load(std::memory_order_relaxed),
                       g_loc_pz.load(std::memory_order_relaxed),
                       g_loc_cam_yaw_deg.load(std::memory_order_relaxed),
                       g_loc_cam_pitch_deg.load(std::memory_order_relaxed));
     } else if (has_pos) {
-        std::snprintf(buf, sizeof(buf), " | Pos=(%.1f, %.1f, %.1f)",
+        std::snprintf(buf, sizeof(buf), " | Pos=(%.2f, %.2f, %.2f)",
                       g_loc_px.load(std::memory_order_relaxed),
                       g_loc_py.load(std::memory_order_relaxed),
                       g_loc_pz.load(std::memory_order_relaxed));
     } else {
-        std::snprintf(buf, sizeof(buf), " | Cam=(yaw=%.1f, pitch=%+.1f)",
+        std::snprintf(buf, sizeof(buf), " | Cam=(yaw=%.2f, pitch=%+.2f)",
                       g_loc_cam_yaw_deg.load(std::memory_order_relaxed),
                       g_loc_cam_pitch_deg.load(std::memory_order_relaxed));
     }
@@ -5435,6 +5801,46 @@ bool CameraLookAdd(float pitch, float yaw) {
             return taking;
         }
     }
+}
+
+bool GetCurrentCameraAnglesDeg(float& out_yaw_deg, float& out_pitch_deg) noexcept {
+    if (!g_loc_has_cam.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const float y = g_loc_cam_yaw_deg.load(std::memory_order_relaxed);
+    const float p = g_loc_cam_pitch_deg.load(std::memory_order_relaxed);
+    if (!std::isfinite(y) || !std::isfinite(p)) {
+        return false;
+    }
+    out_yaw_deg = y;
+    out_pitch_deg = p;
+    return true;
+}
+
+bool ComputeAdaptiveLightGrid(std::uint32_t& out_w, std::uint32_t& out_h) noexcept {
+    return ComputeAdaptiveLightGridImpl(out_w, out_h);
+}
+
+void SnapCameraPivot() noexcept {
+    g_pivot_snap_deadline_ms.store(SteadyNowMsLoc() + 500ull, std::memory_order_relaxed);
+    g_pivot_snap_frames.store(4, std::memory_order_release);
+}
+
+void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept {
+    if (!std::isfinite(yaw_deg) || !std::isfinite(pitch_deg)) {
+        return;
+    }
+    const float wrapped_yaw = std::remainder(yaw_deg, 360.0f);
+    const float clamped_pitch = std::clamp(pitch_deg, -89.0f, 89.0f);
+    g_cam_snap_yaw_rad.store(wrapped_yaw * BbCameraFollow::kDegToRad, std::memory_order_relaxed);
+    g_cam_snap_pitch_rad.store(clamped_pitch * BbCameraFollow::kDegToRad,
+                               std::memory_order_relaxed);
+    const u64 deadline = SteadyNowMsLoc() + 500ull;
+    g_cam_snap_deadline_ms.store(deadline, std::memory_order_relaxed);
+    g_pivot_snap_deadline_ms.store(deadline, std::memory_order_relaxed);
+    // Hold for 4 follow-camera updates so teleport pivot/eye settle cleanly on exact angles.
+    g_pivot_snap_frames.store(4, std::memory_order_release);
+    g_cam_snap_frames.store(4, std::memory_order_release);
 }
 } // namespace BbGuestHooks
 

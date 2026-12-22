@@ -113,6 +113,8 @@ public:
     void ClearDepthStencilImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
                                 vk::ImageAspectFlags aspect,
                                 const vk::ClearDepthStencilValue& value);
+    /// Materializes any deferred lazy clear on `dst` into an immediate transfer clear.
+    void FlushPendingClear(VideoCore::Image* dst);
     void ClearDepthStencilQuadrants(VideoCore::Image* dst, vk::ImageView depth_view,
                                     const VideoCore::SubresourceRange& range,
                                     vk::ImageAspectFlags aspect,
@@ -122,7 +124,8 @@ public:
     /// atlas (`16 MiB` D32F, ~0.008 ms clear, ZERO vkCmdCopyImage) for Cascades 1..3 whose static
     /// MapPiece depth remains untouched in-place inside `live_csm`.
     bool BeginCsmDynamicFrame(VideoCore::Image* live_csm,
-                              const vk::ClearDepthStencilValue& clear_val, u32 dyn_quad_mask);
+                              const vk::ClearDepthStencilValue& clear_val, u32 dyn_quad_mask,
+                              u32 dyn_keep_mask = 0u);
     void ResetCsmDynamicFrame() noexcept;
     void SetCsmDynamicRedirect(bool enable);
     void TransitCsmDynamicForWrite();
@@ -253,6 +256,7 @@ private:
         vk::ImageLayout layout = vk::ImageLayout::eUndefined;
         u64 live_guest_address = 0;
         u32 active_quad_mask = 0;
+        u32 valid_quad_mask = 0;
         u32 draw_count = 0;
         bool redirect_active = false;
         bool sampled_ready = false;

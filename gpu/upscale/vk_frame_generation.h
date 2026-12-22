@@ -123,6 +123,7 @@ private:
     bool scene_captured = false; ///< this frame's, not yet interpolated
     u64 frame_id = 0;
     bool reset_next = true;
+    u32 post_load_debounce = 0; ///< M2-6: skip FG interpolation for N frames after load/cut reset
     u64 scene_id = 0;        ///< the captured scene's frame id (its Prepare's and Dispatch's)
     bool scene_reset = true; ///< it starts over (nothing before it to interpolate from)
     /// The scene's depth, copied at the capture (the game reuses its depth buffer before the

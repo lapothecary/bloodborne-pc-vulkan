@@ -1848,6 +1848,35 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
     }
     case Op::EventWriteEos: {
         const auto eos = EventWriteEos::From(body);
+        // C7c (M4-6): Guard YEBIS's 2-slot command buffer ring against stale embedded EOS labels.
+        // YEBIS embeds an 8-byte label inside its own DCB via gnm_embed_data, emits EVENT_WRITE_EOS
+        // to that DCB address, and immediately follows with WAIT_REG_MEM on the exact same address.
+        // Because Vulkan orders commands in stream order, eliding both skips the deferred GPU
+        // writeback that can otherwise overwrite live PM4 packets if the 2-slot ring wraps while
+        // the GPU lags >= 2 frames behind CPU.
+        static const bool kYebisEosGuard = [] {
+            const char* env = std::getenv("BB_YEBIS_EOS_GUARD");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        if (kYebisEosGuard && eos.Command() == EventWriteEos::SignalFence) {
+            const VAddr lbl = eos.Address();
+            const VAddr dcb_lo = reinterpret_cast<VAddr>(level.begin);
+            const VAddr dcb_hi = reinterpret_cast<VAddr>(level.end);
+            const u32* next_pkt = packet + 1u + body_words;
+            if (lbl >= dcb_lo && lbl + sizeof(u32) <= dcb_hi && next_pkt < level.end) {
+                const Header nh{next_pkt[0]};
+                const u32 nbw = nh.BodyWords();
+                if (nh.Type() == 3u && nh.Opcode() == Op::WaitRegMem && nbw >= 6u &&
+                    next_pkt + 1u + nbw <= level.end) {
+                    const auto next_wait = WaitRegMem::From(next_pkt + 1u);
+                    if (next_wait.Memory() && next_wait.Address() == lbl &&
+                        next_wait.TestValue(eos.Value())) {
+                        level.at = next_pkt + 1u + nbw;
+                        return Step::Moved;
+                    }
+                }
+            }
+        }
         if (BbFreeCheck::Enabled()) {
             BbFreeCheck::NoteFenceDecoded(eos.Address(), eos.Value(), packet, packet, work.seq);
         }
@@ -1859,6 +1888,30 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
     }
     case Op::EventWriteEop: {
         const auto eop = EventWriteEop::From(body);
+        static const bool kYebisEopGuard = [] {
+            const char* env = std::getenv("BB_YEBIS_EOS_GUARD");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        if (kYebisEopGuard && eop.Int() == IntSel::None &&
+            (eop.Data() == DataSel::Data32 || eop.Data() == DataSel::Data64)) {
+            const VAddr lbl = eop.Address();
+            const VAddr dcb_lo = reinterpret_cast<VAddr>(level.begin);
+            const VAddr dcb_hi = reinterpret_cast<VAddr>(level.end);
+            const u32* next_pkt = packet + 1u + body_words;
+            if (lbl >= dcb_lo && lbl + sizeof(u32) <= dcb_hi && next_pkt < level.end) {
+                const Header nh{next_pkt[0]};
+                const u32 nbw = nh.BodyWords();
+                if (nh.Type() == 3u && nh.Opcode() == Op::WaitRegMem && nbw >= 6u &&
+                    next_pkt + 1u + nbw <= level.end) {
+                    const auto next_wait = WaitRegMem::From(next_pkt + 1u);
+                    if (next_wait.Memory() && next_wait.Address() == lbl &&
+                        next_wait.TestValue(static_cast<u32>(eop.Value()))) {
+                        level.at = next_pkt + 1u + nbw;
+                        return Step::Moved;
+                    }
+                }
+            }
+        }
         if (BbFreeCheck::Enabled()) {
             BbFreeCheck::NoteFenceDecoded(eop.Address(), eop.Value(), packet, packet, work.seq);
         }
@@ -2161,8 +2214,12 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         return true;
     }
     if (!retry) {
-        work.wait_start = std::chrono::steady_clock::now();
-        work.wait_met_at_once = wait.Test(regs.reg_array.data());
+        if (stats) [[unlikely]] {
+            work.wait_start = std::chrono::steady_clock::now();
+            work.wait_met_at_once = wait.Test(regs.reg_array.data());
+        } else {
+            work.wait_met_at_once = false;
+        }
     }
     {
         BbSections::PauseADecodeScope pause_decode;

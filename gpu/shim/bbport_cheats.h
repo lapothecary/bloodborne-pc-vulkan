@@ -83,6 +83,7 @@ inline constexpr std::uint64_t ChrMaxHpOff            = 0xFC;
 inline constexpr std::uint64_t ChrStaminaOff          = 0x134;
 inline constexpr std::uint64_t ChrMaxStaminaOff       = 0x138;
 inline constexpr std::uint64_t ChrFlagsOff            = 0x200;
+inline constexpr std::uint64_t ChrRotOff              = 0x1D0; // float[4] Euler (pitch, yaw, roll, 0) in physics module
 inline constexpr std::uint64_t ChrPosOff              = 0x1E0; // float[3] in physics module
 
 inline constexpr std::uint64_t PgdInsightOff          = 0x84;
@@ -122,6 +123,13 @@ struct Status {
     std::int32_t max_hp = 0;
     std::uint64_t unlocked_lamp_mask = 0; // Bit i = real save-file lit state of BbLampBonfire::kLamps[i]
     std::uint32_t current_packed_map = 0; // Packed ((area<<24)|(block<<16)) of active map
+    float current_pos[3] = {};            // Local player world position (X, Y, Z)
+    bool has_pos = false;
+    float current_cam_yaw_deg = 0.0f;     // Live follow camera yaw (degrees, matches `[Loc]`)
+    float current_cam_pitch_deg = 0.0f;   // Live follow camera pitch (degrees, matches `[Loc]`)
+    bool has_cam = false;
+    float current_char_rot_deg = 0.0f;    // Live Hunter body facing yaw (degrees, ChrPhysics + 0x1D4)
+    bool has_char_rot = false;
     std::string last_message_en;
     std::string last_message_ru;
     bool last_error = false;
@@ -168,9 +176,44 @@ bool QueueKillNearbyEnemies(float radius_meters = 35.0f);
 // departure animation, cancels Fly/NoMapHit/active lamp session, and triggers full recover/refill.
 bool QueueWarpToLamp(std::int32_t bonfire_id);
 
+// Parsed coordinate teleport target (supports pasting full
+// `[Loc] ... [mXX_YY] | Pos=(x, y, z) Cam=(yaw=..., pitch=...)` log lines as well as bare
+// `x, y, z` / `x y z` coordinates).
+struct TeleportTarget {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    std::uint32_t packed_map = 0u; // ((area << 24) | (block << 16)), 0 = current map
+    bool has_map = false;
+    float cam_yaw_deg = 0.0f;
+    float cam_pitch_deg = 0.0f;
+    bool has_cam = false;
+    float char_rot_deg = 0.0f;
+    bool has_char_rot = false;
+};
+
+// Queues an offline coordinate teleport to exact world `(x, y, z)` and optional camera / facing angles.
+// - If `target_packed_map == 0` or matches the currently loaded map, snaps immediately (no reload).
+// - If `target_packed_map` differs, warps to a lamp in that map first and snaps to `(x, y, z)`
+//   (and optional camera yaw/pitch + body facing) automatically once the map finishes loading.
+bool QueueTeleportToPosition(float x, float y, float z, std::uint32_t target_packed_map = 0u,
+                             std::int32_t preferred_bonfire_id = 0, bool set_camera = false,
+                             float cam_yaw_deg = 0.0f, float cam_pitch_deg = 0.0f,
+                             bool set_char_rot = false, float char_rot_deg = 0.0f);
+
 Status GetStatus();
 
 // ---- Pure helpers exposed for unit testing ----
+
+// Parses a map code string like "m22_00" or "M24_01" into packed ((area<<24)|(block<<16)), else 0.
+std::uint32_t ParseMapCodeString(const char* text) noexcept;
+
+// Parses a telemetry `[Loc]` line, `Pos=(x, y, z)`, or bare `x y z` / `x, y, z` into `out`.
+bool ParseTeleportInput(const char* text, TeleportTarget& out) noexcept;
+
+// Resolves a valid destination bonfire_id for `packed_map` (0 if none / chalice dungeon).
+std::int32_t FindDefaultBonfireForPackedMap(std::uint32_t packed_map, float x = 0.0f,
+                                            float y = 0.0f, float z = 0.0f) noexcept;
 
 // Returns true iff `bonfire_id` is Hunter's Dream (2102950) or one of the 44 verified lamp IDs.
 bool IsValidWarpDestinationId(std::int32_t bonfire_id) noexcept;

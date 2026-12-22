@@ -1474,11 +1474,15 @@ bool MtUsesOpValue(Gcn::StencilFunc fail, Gcn::StencilFunc zpass, Gcn::StencilFu
            zfail == Gcn::StencilFunc::ReplaceOp;
 }
 
-void UpdateWorkerColorBlendingState(DynamicState& dyn_state, const Gcn::Regs& regs,
+void UpdateWorkerColorBlendingState(DynamicState& dyn_state, const Instance& instance,
+                                    const Gcn::Regs& regs,
                                     const GraphicsPipeline* pipeline) noexcept {
+    const auto& key = pipeline->GetGraphicsKey();
     dyn_state.SetBlendConstants(regs.blend_constants);
-    dyn_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    dyn_state.SetColorWriteMasks(key.write_masks);
     dyn_state.SetAttachmentFeedbackLoopEnabled(false);
+    dyn_state.SetDepthClampEnable(
+        key.depth_clamp_enable && (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()));
 }
 
 void UpdateWorkerDynamicStateFull(DynamicState& dyn_state, const Instance& instance,
@@ -1637,7 +1641,7 @@ void UpdateWorkerDynamicStateFull(DynamicState& dyn_state, const Instance& insta
                               : vk::CullModeFlagBits::eNone);
     dyn_state.SetFrontFace(GcnToVk::FrontFace(regs.polygon_control.front_face));
     dyn_state.SetLineWidth(regs.line_control.Width());
-    UpdateWorkerColorBlendingState(dyn_state, regs, pipeline);
+    UpdateWorkerColorBlendingState(dyn_state, instance, regs, pipeline);
 }
 
 enum class MtPktKind : u8 {
@@ -3710,6 +3714,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
     std::array<float, 2> prev_dyn_jitter{0.0f, 0.0f};
 
     VertexInputs<vk::VertexInputBindingDescription2EXT> prev_vb_bindings;
+    vk::Pipeline prev_vb_pipe{};
     VertexInputs<vk::VertexInputAttributeDescription2EXT> prev_vb_attrs;
     VertexInputs<vk::Buffer> prev_vb_bufs;
     VertexInputs<vk::DeviceSize> prev_vb_offs;
@@ -3792,6 +3797,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                     }
                     has_prev_dyn = false;
                     has_prev_vb_state = false;
+                    prev_vb_pipe = VK_NULL_HANDLE;
                     prev_vb_bufs.clear();
                     prev_vb_offs.clear();
                     prev_ib_buf = vk::Buffer{};
@@ -4513,15 +4519,17 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                         }
                     }
 
-                    static const bool vtx_idx_cmd_dedup = [this] {
+                    static const bool vtx_idx_cmd_dedup = [] {
                         if (const char* env = std::getenv("BB_VTX_IDX_DEDUP")) {
                             return env[0] != '0';
                         }
-                        return instance.GetVendorID() == 0x10de;
+                        return true;
                     }();
+                    static const bool is_nvidia_mt = (instance.GetVendorID() == 0x10de);
                     if (dynamic_vertex_input) {
+                        const bool pipe_ok = is_nvidia_mt || (prev_vb_pipe == vk_pso);
                         const bool same_layout =
-                            vtx_idx_cmd_dedup && has_prev_vb_state &&
+                            vtx_idx_cmd_dedup && has_prev_vb_state && pipe_ok &&
                             vb_bindings.size() == prev_vb_bindings.size() &&
                             vb_attrs.size() == prev_vb_attrs.size() &&
                             std::memcmp(vb_bindings.data(), prev_vb_bindings.data(),
@@ -4537,6 +4545,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                             if (vtx_idx_cmd_dedup) {
                                 prev_vb_bindings = vb_bindings;
                                 prev_vb_attrs = vb_attrs;
+                                prev_vb_pipe = vk_pso;
                             }
                         }
                         const bool same_bufs =
@@ -4590,7 +4599,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                         prev_dyn_epoch == replay_dyn_epoch && prev_dyn_indexed == dp.is_indexed &&
                         prev_dyn_csm_shadow_pass == cur_ts.is_csm_shadow_pass &&
                         prev_dyn_jitter == cur_draw_jitter) {
-                        UpdateWorkerColorBlendingState(w.dyn_state, rregs, pso);
+                        UpdateWorkerColorBlendingState(w.dyn_state, instance, rregs, pso);
                     } else {
                         UpdateWorkerDynamicStateFull(w.dyn_state, instance, rregs, pso,
                                                      dp.is_indexed, cur_ts.target_scale,
@@ -4606,6 +4615,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                             instance.IsDepthBoundsSupported(),
                             instance.IsDynamicColorWriteMaskSupported(),
                             instance.IsAttachmentFeedbackLoopLayoutSupported(),
+                            instance.IsDynamicDepthClampEnableSupported(),
                             [cmd = w.active_cmdbuf](auto&& fn) { fn(cmd); });
                     }
 

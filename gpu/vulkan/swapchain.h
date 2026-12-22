@@ -42,14 +42,20 @@ public:
     /// Acquires the next image; false when the swapchain has to be recreated first.
     bool AcquireNextImage();
     /// Presents the acquired image; false when the swapchain has to be recreated.
-    /// When `request_timing` is true and VK_EXT_present_timing is active on this swapchain,
-    /// attaches a unique monotonic present ID (written to `*out_timing_present_id`) and passive
-    /// stage-feedback query to vkQueuePresentKHR.
-    bool Present(u64* out_timing_present_id = nullptr, bool request_timing = false);
-    /// Drains completed VK_EXT_present_timing hardware stage reports (non-blocking, zero heap alloc).
+    /// When `request_timing` is true and VK_EXT_present_timing or VK_GOOGLE_display_timing is
+    /// active on this swapchain, attaches a unique monotonic present ID (written to
+    /// `*out_timing_present_id`) and passive stage-feedback query to vkQueuePresentKHR.
+    /// `desired_present_time_ns` (non-zero only with VK_GOOGLE_display_timing / gamescope) asks
+    /// the compositor to latch the frame at that target scanout timestamp.
+    bool Present(u64* out_timing_present_id = nullptr, bool request_timing = false,
+                 u64 desired_present_time_ns = 0);
+    /// Drains completed VK_EXT_present_timing or VK_GOOGLE_display_timing reports (non-blocking).
     u32 DrainPresentTimings(std::span<PresentTimingSample> out);
     bool HasPresentTiming() const noexcept {
-        return present_timing_active && !pt_stall_guard.Tripped();
+        return (present_timing_active && !pt_stall_guard.Tripped()) || google_display_timing_active;
+    }
+    bool HasGoogleDisplayTiming() const noexcept {
+        return google_display_timing_active;
     }
     u64 HardwareRefreshDurationNs() const noexcept {
         return pt_refresh_duration_ns;
@@ -147,6 +153,7 @@ private:
     void ChoosePresentMode();
     /// Extent, image count, transform and alpha mode from the surface's capabilities.
     void QuerySurface();
+    bool SurfaceSizeChanged() const;
     void Create(u32 width, u32 height);
     /// The views and semaphores (and the swapchain unless it is being retired).
     void DestroyResources();
@@ -173,12 +180,14 @@ private:
     const char* active_present_queue_tag = "shared-gfx";
     std::mutex* active_present_shared_mutex = nullptr;
     bool present_timing_active = false;
+    bool google_display_timing_active = false;
     bool pt_same_clock_as_host = false;
     PresentPacing::PresentTimingStallGuard pt_stall_guard{};
     u32 pt_stage_queries = 0;
     u64 pt_time_domain_id = 0;
     u64 pt_refresh_duration_ns = 0;
     u64 pt_next_present_id = 0;
+    u32 gdt_next_present_id = 0;
     int pt_time_domain = -1;
     u32 width = 0;
     u32 height = 0;

@@ -130,6 +130,25 @@ inline constexpr std::uint64_t LogoCall_Sce              = 0x01bb50f5ull;
 inline constexpr std::uint64_t LogoCall_Jstudio          = 0x01bb5140ull;
 inline constexpr std::uint64_t LogoCall_Fromsoft         = 0x01bb518bull;
 inline constexpr std::uint64_t LogoStr_Fromsoft          = 0x04999138ull;
+
+// Periodic hitch & streaming decompression fixes (verified statically in eboot.bin):
+//   - 0x0493a783: "algorithm=deflate;level=9\0" (ENFL player recording packed synchronously on
+//                 the main thread every ~50s in sub_19c97a0; patching '9'->'1' at 0x0493a79b
+//                 eliminates ~23 ms main-thread longest_match hitches).
+//   - 0x014281a8: `mov dword ptr [rbx+0xe50], 0` inside sub_1427e50 (parks Core.Res.PostProcessor_2
+//                 in-world, leaving only 2 of 3 streaming decompression workers active; patching
+//                 0->2 at 0x014281ae keeps all 3 post-processors running in-world).
+inline constexpr std::uint64_t DeflateLevelStr           = 0x0493a783ull;
+inline constexpr std::uint64_t InGamePostProcessors      = 0x014281a8ull;
+
+// D4 (M6-7) render-target precision & resolution upgrades (verified in out/boot.bin):
+//   - 0x022c3e04: GXSceneContext::Initialize velWrap format immediate (0x1c RGBA8 -> 0x0a RGBA16F)
+//   - 0x022c4f5a: WaterWaveTarget half-res shifts + half-depth (+0x2520) -> full-res + full-depth (+0x150)
+//   - 0x022c3af3 / 0x022c3b44: GXSceneContext target reuse requires both width & height to match
+inline constexpr std::uint64_t VelomapFormatImm          = 0x022c3e04ull;
+inline constexpr std::uint64_t WaterWaveTargetPatch      = 0x022c4f5aull;
+inline constexpr std::uint64_t SceneBothSidesColor       = 0x022c3af3ull;
+inline constexpr std::uint64_t SceneBothSidesDepth       = 0x022c3b44ull;
 } // namespace Vma
 
 /// Whether BB_FAST_LOAD is enabled (default 1; BB_FAST_LOAD=0 disables all fast-load paths).

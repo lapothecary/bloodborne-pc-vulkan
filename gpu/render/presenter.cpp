@@ -9,6 +9,14 @@
 #include <limits>
 #ifdef __linux__
 #include <sys/prctl.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include <vk_mem_alloc.h>
@@ -91,6 +99,73 @@ u32 FramesAhead() {
     return value;
 }
 
+/// BB_PRESENT_GPU_WAIT=0/1: on uncapped frames, wait for the present blit to finish on GPU
+/// before vkQueuePresentKHR. Defaults to ON on AMD's Windows proprietary driver (which otherwise
+/// busy-polls CPU inside vkQueuePresentKHR until the blit completes) and OFF elsewhere so
+/// uncapped throughput stays completely unthrottled.
+bool UncappedGpuWaitEnabled(const Instance& instance) noexcept {
+    static const bool enabled = [&] {
+        const char* env = std::getenv("BB_PRESENT_GPU_WAIT");
+        if (env && env[0] != '\0') {
+            return env[0] != '0';
+        }
+#ifdef _WIN32
+        return instance.GetDriverID() == vk::DriverId::eAmdProprietary;
+#else
+        return false;
+#endif
+    }();
+    return enabled;
+}
+
+/// BB_PRESENT_BLIT_OWN_QUEUE=1: opt-in AMD dedicated `q1` blit+present path (never stalls `q0`
+/// behind SharedQueueBlitOrderGate; pairs with `present_scheduler` GPU wait before Present).
+/// Default OFF so proven 90 FPS capped & RX 9070 XT anti-sawtooth ordering stays intact until
+/// validated on AMD Windows hardware.
+bool PresentBlitOwnQueueEnabled(const Instance& instance) noexcept {
+    static const bool enabled = [&] {
+        const char* env = std::getenv("BB_PRESENT_BLIT_OWN_QUEUE");
+        if (!env || env[0] != '1') {
+            return false;
+        }
+        return instance.GetVendorID() != 0x10deu && instance.HasDedicatedPresentGraphicsQueue();
+    }();
+    return enabled;
+}
+
+/// On Windows NVIDIA, third-party OSD layers (RTSS, Steam Overlay, Discord) hook
+/// vkQueuePresentKHR on `q1` and draw their overlay without waiting on `q0`'s blit unless the CPU
+/// has waited for `pres_tick` first (causing OSD flicker/vanishing). Re-checked lazily every 120
+/// frames in case an overlay attaches after startup. Override via BB_OSD_BLIT_WAIT=0|1.
+bool NvidiaOsdBlitWaitNeeded(const Instance& instance) noexcept {
+#ifdef _WIN32
+    static const int env_override = [] {
+        const char* e = std::getenv("BB_OSD_BLIT_WAIT");
+        if (!e || e[0] == '\0') {
+            return -1;
+        }
+        return e[0] != '0' ? 1 : 0;
+    }();
+    if (env_override >= 0) {
+        return env_override != 0;
+    }
+    if (instance.GetVendorID() != 0x10deu || !instance.HasDedicatedPresentGraphicsQueue()) {
+        return false;
+    }
+    static u32 probe_counter = 0;
+    static bool cached_hooked = false;
+    if ((probe_counter++ % 120u) == 0u) {
+        cached_hooked = (GetModuleHandleA("RTSSHooks64.dll") != nullptr) ||
+                        (GetModuleHandleA("GameOverlayRenderer64.dll") != nullptr) ||
+                        (GetModuleHandleA("DiscordHook64.dll") != nullptr);
+    }
+    return cached_hooked;
+#else
+    (void)instance;
+    return false;
+#endif
+}
+
 void WaitFence(vk::Device device, vk::Fence fence) {
     while (true) {
         const vk::Result result = device.waitForFences(fence, true, std::numeric_limits<u64>::max());
@@ -109,7 +184,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
     : window{window_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      cp{cp_}, draw_scheduler{instance, true}, present_scheduler{instance, false, false},
+      cp{cp_}, draw_scheduler{instance, true},
+      present_scheduler{instance, false, PresentBlitOwnQueueEnabled(instance)},
       swapchain{instance, window}, splash{instance, present_scheduler, swapchain},
       runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, cp)},
@@ -122,16 +198,21 @@ Presenter::Presenter(Frontend::WindowSDL& window_, BbCp::CommandProcessor* cp_)
         const char* env = std::getenv("BB_PRESENT_FRAMES");
         return (env && env[0] != '\0') ? std::atoi(env) : 0;
     }();
-    const u32 frame_count = PresentPacing::ComputePresenterFrameCount(count, ahead, env_frames);
+    const bool uncapped_gpu_wait = UncappedGpuWaitEnabled(instance);
+    const u32 frame_count =
+        PresentPacing::ComputePresenterFrameCount(count, ahead, env_frames, uncapped_gpu_wait);
     // `present_scheduler` submits its tiny (0.03-0.07 ms) present blit onto graphics queue 0 right
     // behind `Draw(N)` under `SharedQueueBlitOrderGate` (`Draw(N) -> Blit(N) -> Draw(N+1)`), while
     // `swapchain.Present()` (`vkQueuePresentKHR`) stays on dedicated `fam0 q1` when available.
     // This eliminates both shared-queue inversions (NVIDIA) and single-GFX-pipe WDDM preemption
     // sawtooth between `fam0 q0` and `fam0 q1` (AMD RDNA / Intel Arc) with 0 ms GPU bubble.
     strict_present_order =
+        !PresentBlitOwnQueueEnabled(instance) &&
         PresentPacing::ShouldUseStrictBlitOrder(std::getenv("BB_PRESENT_STRICT_ORDER"));
-    std::printf("Presenter: %u frame slots (frames_ahead=%u, swapchain=%u, strict_order=%d)\n",
-                frame_count, ahead, count, strict_present_order ? 1 : 0);
+    std::printf(
+        "Presenter: %u frame slots (frames_ahead=%u, swapchain=%u, strict_order=%d, own_blit_q=%d, gpu_wait=%d)\n",
+        frame_count, ahead, count, strict_present_order ? 1 : 0,
+        PresentBlitOwnQueueEnabled(instance) ? 1 : 0, uncapped_gpu_wait ? 1 : 0);
     frames.resize(frame_count);
     for (u32 i = 0; i < frame_count; ++i) {
         frames[i].id = u8(i);
@@ -176,7 +257,7 @@ void Presenter::RunBootBakeSplashLoop() {
             present_scheduler.Wait(acquire_tick);
         }
         if (!swapchain.AcquireNextImage()) {
-            if (!swapchain.IsPresentable()) {
+            if (!swapchain.NeedsRecreation() || !swapchain.IsPresentable()) {
                 return;
             }
             {
@@ -443,10 +524,17 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     const bool fused_gamma =
         can_fuse_gamma && rasterizer && rasterizer->ConsumeFusedGammaDisplay(cpu_address, fused);
 
+    VideoCore::ImageViewInfo view_info{};
+    view_info.format = FrameViewFormat(attribute.attrib.pixel_format);
+    // The frame is opaque: alpha would blend it with the overlay.
+    view_info.mapping.a = vk::ComponentSwizzle::eOne;
+
     // Scaled upscaler presets: the output-size display buffer drawn by the port.
     TemporalUpscaler::Display display{};
     auto& upscaler = rasterizer->GetUpscaler();
-    const bool upscaled = !fused_gamma && upscaler.DisplayOverride(cpu_address, display);
+    const bool upscaled =
+        !fused_gamma &&
+        upscaler.DisplayOverride(cpu_address, display, view_info.format, view_info.mapping);
     VideoCore::ImageId image_id{};
     if (!fused_gamma && !upscaled) {
         auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
@@ -467,10 +555,6 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     // to record everything handed over before and then submit from this thread.
     draw_scheduler.EndRendering();
 
-    VideoCore::ImageViewInfo view_info{};
-    view_info.format = FrameViewFormat(attribute.attrib.pixel_format);
-    // The frame is opaque: alpha would blend it with the overlay.
-    view_info.mapping.a = vk::ComponentSwizzle::eOne;
     vk::ImageView source{};
     vk::ImageLayout source_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     vk::ImageView lut1d_view{};
@@ -483,25 +567,15 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         lut1d_view = fused.lut1d_view;
         lut1d_layout = fused.lut1d_layout;
     } else if (upscaled) {
-        const vk::Device device = instance.GetDevice();
-        const vk::ImageViewUsageCreateInfo sampled_usage{
-            .usage = vk::ImageUsageFlagBits::eSampled,
-        };
-        source = Check(device.createImageView({
-            .pNext = &sampled_usage,
-            .image = display.image,
-            .viewType = vk::ImageViewType::e2D,
-            .format = view_info.format,
-            .components = view_info.mapping,
-            .subresourceRange = ColorRange,
-        }));
-        draw_scheduler.DeferOperation([device, source] { device.destroyImageView(source); });
+        // S6-3: Use persistent cached sampled view owned by TemporalUpscaler::DisplayImage
+        // (zero per-frame vkCreateImageView / DeferOperation(vkDestroyImageView) churn).
+        source = display.sampled_view;
         source_size = vk::Extent2D{display.width, display.height};
         draw_scheduler.Record([image = display.image](vk::CommandBuffer cmdbuf) {
             const vk::ImageMemoryBarrier2 to_read{
                 .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                 .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
                 .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
                 .oldLayout = vk::ImageLayout::eGeneral,
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -660,7 +734,8 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
         frame->interp_backend = fg_backend;
     }
 
-    BbStats::frame_number.fetch_add(1, std::memory_order_relaxed);
+    frame->frame_number =
+        static_cast<u32>(BbStats::frame_number.fetch_add(1, std::memory_order_relaxed) + 1u);
     {
         static u64 prev_flip_draws = 0;
         static u64 prev_frame_draws = 0;
@@ -689,8 +764,11 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     info.mark_render_submit = true;
     draw_scheduler.NoteFrameEndSubmission();
     draw_scheduler.Flush(info);
-    if (strict_present_order && !BbFastLoad::IsLoadingBurstActive() &&
-        BbFrameRate::CleanPacerEnabled() && BbFrameRate::Unlocked()) {
+    const bool gate_blit_order = PresentPacing::ShouldGateBlitOrderForFrame(
+        strict_present_order, BbFastLoad::IsLoadingBurstActive(), BbFrameRate::CleanPacerEnabled(),
+        BbFrameRate::Unlocked(), swapchain.IsFifoPresentMode(), BbFrameRate::TargetPeriodNs(),
+        frame->interp_count > 0u, UncappedGpuWaitEnabled(instance));
+    if (gate_blit_order) {
         const u64 seq = ++next_blit_order_seq;
         frame->blit_order_seq = seq;
         draw_scheduler.SetRequiredPresentOrderSeq(seq);
@@ -818,18 +896,35 @@ void Presenter::EncodeInterpolated(Frame* frame, u32 slot, vk::Image image, vk::
         view_format = rgba8 && display8 ? display_view_format : format;
     }
     mapping.a = vk::ComponentSwizzle::eOne;
-    const vk::ImageViewUsageCreateInfo sampled_usage{
-        .usage = vk::ImageUsageFlagBits::eSampled,
-    };
-    const vk::ImageView source = Check(device.createImageView({
-        .pNext = &sampled_usage,
-        .image = image,
-        .viewType = vk::ImageViewType::e2D,
-        .format = view_format,
-        .components = mapping,
-        .subresourceRange = ColorRange,
-    }));
-    draw_scheduler.DeferOperation([device, source] { device.destroyImageView(source); });
+    // S6-3: Cache persistent sampled views for FrameGen interpolated sources instead of
+    // vkCreateImageView + DeferOperation(vkDestroyImageView) every interpolated frame.
+    vk::ImageView source{};
+    for (const auto& cv : interp_src_views) {
+        if (cv.image == image && cv.format == view_format && cv.mapping == mapping) {
+            source = *cv.view;
+            break;
+        }
+    }
+    if (!source) {
+        if (interp_src_views.size() >= 16u) {
+            auto old = std::move(interp_src_views);
+            interp_src_views.clear();
+            draw_scheduler.DeferOperation([old = std::move(old)]() mutable { old.clear(); });
+        }
+        const vk::ImageViewUsageCreateInfo sampled_usage{
+            .usage = vk::ImageUsageFlagBits::eSampled,
+        };
+        auto uview = Check(device.createImageViewUnique({
+            .pNext = &sampled_usage,
+            .image = image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = view_format,
+            .components = mapping,
+            .subresourceRange = ColorRange,
+        }));
+        source = *uview;
+        interp_src_views.push_back({image, view_format, mapping, std::move(uview)});
+    }
     const vk::Image dst_image = frame->interp_images[slot];
     const vk::ImageView dst_view = frame->interp_views[slot];
     draw_scheduler.Record([this, frame, dst_image, dst_view, image, source, encode, lut1d_view,
@@ -1121,9 +1216,17 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     if (width == 0 || height == 0) {
         return false;
     }
+    const bool blank = frame == &blank_frame;
+    const auto notify_blit_gate = [&] {
+        if (!blank && frame->blit_order_seq != 0) {
+            draw_scheduler.NotifyPresentBlitSubmitted(frame->blit_order_seq);
+            frame->blit_order_seq = 0;
+        }
+    };
     // Recreate waits for the device. Recording threads must not submit to its queues meanwhile
     // (#211); the recreation after a failed present below already uses this same mutex.
     const auto recreate = [&] {
+        notify_blit_gate();
         std::scoped_lock lock{Scheduler::submit_mutex};
         swapchain.Recreate(width, height);
     };
@@ -1133,6 +1236,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         (guest_hdr.load(std::memory_order_relaxed) ||
          BbSettings::Get().hdr_output.load(std::memory_order_relaxed));
     if (want_hdr != swapchain.GetHDR()) {
+        notify_blit_gate();
         SetHDR(guest_hdr.load(std::memory_order_relaxed));
         if (!swapchain.IsPresentable()) {
             return false;
@@ -1161,7 +1265,6 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             return false;
         }
     }
-    const bool blank = frame == &blank_frame;
     if (!blank && frame->is_hdr != swapchain.GetHDR()) {
         // Skip the single in-flight frame rendered in the old color space to avoid a 1-frame flash.
         return false;
@@ -1170,6 +1273,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     static PresentPacing::Pacer pacer{};
     static PresentPacing::MailboxCliffDetector cliff_detector{};
     static PresentPacing::CliffWatchGate cliff_gate{};
+    static PresentPacing::GoogleDisplayLock google_display_lock{};
+    static u64 gdl_seen_refresh_ns = 0;
     static bool prev_cliff_watch = false;
     static u32 pt_drain_counter = 0;
     static u64 pres_seen_epoch = 0;
@@ -1190,25 +1295,24 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         const char* env = std::getenv("BB_PRESENT_POST_BLIT");
         return !(env && env[0] == '0');
     }();
-    // BB_PRESENT_GPU_WAIT=0/1: on uncapped frames, wait for the present blit to finish on GPU
-    // before vkQueuePresentKHR. Defaults to ON on AMD's Windows proprietary driver (which otherwise
-    // busy-polls CPU inside vkQueuePresentKHR until the blit completes) and OFF elsewhere so
-    // uncapped throughput stays completely unthrottled.
-    static const bool uncapped_gpu_wait = [&] {
-        const char* env = std::getenv("BB_PRESENT_GPU_WAIT");
-        if (env && env[0] != '\0') {
-            return env[0] != '0';
+    static const int post_khr_env = [] {
+        const char* env = std::getenv("BB_PRESENT_GATE_POST_KHR");
+        if (!env || env[0] == '\0') {
+            return -1;
         }
-#ifdef _WIN32
-        return instance.GetDriverID() == vk::DriverId::eAmdProprietary;
-#else
-        return false;
-#endif
+        if (env[0] == '0') {
+            return 0;
+        }
+        if (env[0] == '2') {
+            return 2;
+        }
+        return 1;
     }();
+    const bool uncapped_gpu_wait = UncappedGpuWaitEnabled(instance);
 
     PresentPacing::Selection pacing{};
     bool pres_paced = false;
-    bool is_fifo = false;
+    bool is_fifo = swapchain.IsFifoPresentMode();
     u64 active_period_ns = 0;
     u64 wsub_ns = 0, wren_ns = 0, pace_ns = 0, pace_over_ns = 0, cushion_before_ns = 0;
     u64 paced_wake_ns = 0;
@@ -1266,6 +1370,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         present_scheduler.Wait(acquire_tick);
     }
     if (!swapchain.AcquireNextImage()) {
+        if (!swapchain.NeedsRecreation()) {
+            // Transient 100 ms acquire timeout (e.g. blanked Wayland/Deck screen or minimized):
+            // skip presenting this frame cleanly without tearing down the swapchain.
+            return false;
+        }
         recreate();
         if (!swapchain.IsPresentable()) {
             return false;
@@ -1296,6 +1405,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             pacer.Reset();
             cliff_detector.Reset();
             cliff_gate.Reset();
+            gdl_seen_refresh_ns = 0;
             pt_drain_counter = 0;
             BbFrameRate::ClearPhaseNudge();
         }
@@ -1391,29 +1501,57 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
     swapchain.NotePresentSubmitted(pres_tick);
-    if (!blank && frame->blit_order_seq != 0) {
-        draw_scheduler.NotifyPresentBlitSubmitted(frame->blit_order_seq);
-        frame->blit_order_seq = 0;
+    const bool need_blit_wait =
+        post_blit_pace && !blank &&
+        (pres_paced || (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) || uncapped_gpu_wait ||
+         PresentBlitOwnQueueEnabled(instance));
+    const bool osd_blit_wait = !blank && !need_blit_wait && NvidiaOsdBlitWaitNeeded(instance);
+#ifdef _WIN32
+    const bool win32_nvidia_shared_gfx =
+        instance.GetVendorID() == 0x10deu && swapchain.PresentUsesGraphicsQueue();
+#else
+    const bool win32_nvidia_shared_gfx = false;
+#endif
+    const auto gate_release = PresentPacing::SelectBlitGateRelease(
+        !blank && frame->blit_order_seq != 0, is_fifo, pres_paced, fg_slot_period_ns > 0,
+        uncapped_gpu_wait, win32_nvidia_shared_gfx, need_blit_wait || osd_blit_wait, post_khr_env);
+    if (gate_release == PresentPacing::BlitGateRelease::AfterFlush) {
+        notify_blit_gate();
     }
     const u64 fl_t1 = BbFrameRate::NowMonotonicNs();
     const u64 flush_ns = fl_t1 > fl_t0 ? (fl_t1 - fl_t0) : 0ull;
 
+    const auto release_after_gpu_wait = [&] {
+        if (gate_release == PresentPacing::BlitGateRelease::AfterGpuWait && !blank &&
+            frame->blit_order_seq != 0) {
+            const u64 released_seq = frame->blit_order_seq;
+            notify_blit_gate();
+            if (swapchain.PresentUsesGraphicsQueue()) {
+                draw_scheduler.YieldForGatedPendingSubmits(released_seq);
+            }
+        }
+    };
+
+    bool waited_blit_done = false;
     if (post_blit_pace) {
         // Wait for frame N's render + present blit to finish on GPU BEFORE sleeping in PresentPacer
         // and calling vkQueuePresentKHR. Uses present_scheduler's private timeline semaphore directly
         // (zero draw_scheduler SemSurf contention and zero pollution of CPU2 tick_wait_ns).
-        const bool need_blit_wait =
-            !blank && (pres_paced || (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) ||
-                       uncapped_gpu_wait);
         u64 ready_done_ns = fl_t1;
         if (need_blit_wait) {
             present_scheduler.GetWorkSemaphore()->Wait(pres_tick);
+            waited_blit_done = true;
             ready_done_ns = BbFrameRate::NowMonotonicNs();
             wren_ns = ready_done_ns > fl_t1 ? (ready_done_ns - fl_t1) : 0ull;
+            release_after_gpu_wait();
         }
         if (pres_paced) {
             run_pacer(ready_done_ns);
         }
+    }
+    if (!blank && !waited_blit_done && osd_blit_wait) {
+        present_scheduler.GetWorkSemaphore()->Wait(pres_tick);
+        release_after_gpu_wait();
     }
 
     const u64 ll_present_id = (!blank && last) ? frame->present_id : 0ull;
@@ -1433,8 +1571,22 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     }
     prev_cliff_watch = want_cliff_watch;
     const bool trace_req_timing = BbFrameTrace::ShouldRequestPresentTiming();
+    const bool gdl_eligible =
+        !blank && swapchain.HasGoogleDisplayTiming() && fg_slot_period_ns == 0ull &&
+        BbFrameRate::EffectiveLimit() > 0 && !BbFastLoad::IsLoadingBurstActive();
+    u64 desired_present_time_ns = 0;
+    if (gdl_eligible) {
+        const u64 hw_refresh_ns = swapchain.HardwareRefreshDurationNs();
+        if (hw_refresh_ns != gdl_seen_refresh_ns) {
+            gdl_seen_refresh_ns = hw_refresh_ns;
+            google_display_lock.Reset(hw_refresh_ns);
+        }
+        desired_present_time_ns = google_display_lock.NextDesiredPresentTime(
+            BbFrameRate::NowMonotonicNs(), BbFrameRate::EffectiveLimit());
+    }
     const bool req_timing =
-        !blank && swapchain.HasPresentTiming() && (trace_req_timing || want_cliff_watch);
+        !blank && swapchain.HasPresentTiming() &&
+        (trace_req_timing || want_cliff_watch || gdl_eligible);
     {
         pres_t0 = BbFrameRate::NowMonotonicNs();
         std::unique_lock<std::mutex> lock;
@@ -1444,7 +1596,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         if (ll_present_id != 0) {
             LowLatency::MarkPresentStart(ll_present_id);
         }
-        const bool ok = swapchain.Present(&timing_pid, req_timing);
+        const bool ok = swapchain.Present(&timing_pid, req_timing, desired_present_time_ns);
         if (ll_present_id != 0) {
             LowLatency::MarkPresentEnd(ll_present_id);
         }
@@ -1454,11 +1606,13 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
             BbStats::swapchain_present_wait_ns.fetch_add(pres_ns, std::memory_order_relaxed);
         }
         if (!ok) {
+            notify_blit_gate();
             prev_flush_ns = flush_ns;
             prev_pres_call_ns = pres_ns;
             prev_pres_end_ns = pres_t1;
             cliff_detector.Reset();
             cliff_gate.Reset();
+            gdl_seen_refresh_ns = 0;
             pt_drain_counter = 0;
             pacer.ClearPhaseNudge();
             BbFrameRate::ClearPhaseNudge();
@@ -1477,6 +1631,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         if (released_out) {
             *released_out = true;
         }
+    } else {
+        notify_blit_gate();
     }
     // Apply pending Low Latency mode transitions (e.g. AMD Anti-Lag 2 On/Off, FPS-cap auto-pause,
     // or stall-watchdog cooldown) strictly at the swapchain frame boundary after vkQueuePresentKHR.
@@ -1499,16 +1655,27 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         }
         const bool drain_trace = BbFrameTrace::ShouldDrainPresentTiming();
         const bool trace_draining_end = drain_trace && !trace_req_timing;
-        if ((drain_trace || want_cliff_watch) && swapchain.HasPresentTiming()) {
+        if ((drain_trace || want_cliff_watch || gdl_eligible) && swapchain.HasPresentTiming()) {
             // The swapchain present-timing queue holds 64 entries: batch drains (every 8 frames
-            // for cliff watch, every 16 frames for 30s trace recording, every frame during the final
-            // 8-frame trace drain tail) to cut driver query traffic 8x-16x without losing samples.
-            const u32 drain_stride = trace_draining_end ? 1u : (want_cliff_watch ? 8u : 16u);
+            // for cliff watch / gamescope DisplayLock, every 16 frames for 30s trace recording,
+            // every frame during the final 8-frame trace drain tail) to cut driver query traffic.
+            const u32 drain_stride =
+                trace_draining_end ? 1u : ((want_cliff_watch || gdl_eligible) ? 8u : 16u);
             if (++pt_drain_counter >= drain_stride) {
                 pt_drain_counter = 0;
                 std::array<PresentTimingSample, 32> pt_samples{};
                 const u32 n_pt = swapchain.DrainPresentTimings(pt_samples);
                 if (n_pt > 0) {
+                    if (gdl_eligible) {
+                        for (u32 i = 0; i < n_pt; ++i) {
+                            const u64 vis = pt_samples[i].first_pixel_vis_ns != 0
+                                                ? pt_samples[i].first_pixel_vis_ns
+                                                : pt_samples[i].first_pixel_out_ns;
+                            if (vis != 0) {
+                                google_display_lock.NoteActualPresent(vis);
+                            }
+                        }
+                    }
                     if (drain_trace) {
                         BbFrameTrace::OnPresentTimingsDrained(std::span{pt_samples.data(), n_pt});
                     }
@@ -1548,64 +1715,16 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         } else {
             pt_drain_counter = 0;
         }
-        static u64 prev_trace_draws = 0;
-        static u64 prev_trace_csm_b = 0, prev_trace_csm_f = 0, prev_trace_csm_i = 0;
-        static u64 prev_trace_csm_dg = 0, prev_trace_csm_sp = 0, prev_trace_csm_n = 0;
-        auto sample_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u32 {
-            const u64 cur = atom.load(std::memory_order_relaxed);
-            const u32 d = u32(cur >= prev ? (cur - prev) : 0ull);
-            prev = cur;
-            return d;
-        };
-        const u32 trace_draws = sample_delta(BbStats::draws, prev_trace_draws);
-        const u32 trace_csm_b = sample_delta(BbStats::csm_static_builds, prev_trace_csm_b);
-        const u32 trace_csm_f = sample_delta(BbStats::csm_full_fallbacks, prev_trace_csm_f);
-        const u32 trace_csm_i = sample_delta(BbStats::csm_global_invals, prev_trace_csm_i);
-        const u32 trace_csm_dg = sample_delta(BbStats::csm_inval_drawgroup, prev_trace_csm_dg);
-        const u32 trace_csm_sp = sample_delta(BbStats::csm_inval_splits, prev_trace_csm_sp);
-        const u32 trace_csm_n = sample_delta(BbStats::csm_static_nodes_built, prev_trace_csm_n);
-
-        const u64 trace_wait_q_ns =
-            (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
-                ? (enter_ns - prev_pres_end_ns)
-                : 0ull;
-        BbFrameTrace::FrameRecord tr{};
-        tr.present_ts_ns = pres_t1;
-        tr.present_call_ns = pres_t0;
-        tr.timing_present_id = timing_pid;
-        tr.frame_number = u32(BbStats::frame_number.load(std::memory_order_relaxed));
-        tr.draws = trace_draws;
-        tr.queued_presents = queued_before;
-        tr.csm_builds = trace_csm_b;
-        tr.csm_fallbacks = trace_csm_f;
-        tr.csm_invals = trace_csm_i;
-        tr.csm_inval_dg = trace_csm_dg;
-        tr.csm_inval_splits = trace_csm_sp;
-        tr.csm_static_nodes = trace_csm_n;
-        tr.pres_dt_ms = float(double(trace_dt_ns) / 1e6);
-        tr.pres_api_ms = float(double(pres_ns) / 1e6);
-        tr.wait_q_ms = float(double(trace_wait_q_ns) / 1e6);
-        tr.acq_ms = float(double(acq_ns) / 1e6);
-        tr.rec_ms = float(double(rec_ns) / 1e6);
-        tr.w_sub_ms = float(double(wsub_ns) / 1e6);
-        tr.flush_ms = float(double(flush_ns) / 1e6);
-        tr.w_gpu_ms = float(double(wren_ns) / 1e6);
-        tr.pace_ms = float(double(pace_ns) / 1e6);
-        tr.pace_over_ms = float(double(pace_over_ns) / 1e6);
-        tr.main_ms = float(double(BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed)) / 1e6);
-        tr.gnm_ms = float(double(BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
-        tr.sb_ms = float(double(BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
-        tr.gpu_busy_ms = float(double(BbStats::last_hw_gpu_busy_ns.load(std::memory_order_relaxed)) / 1e6);
-
+        static bool session_hdr_init = false;
         static BbFrameTrace::Meta cached_meta{};
-        static bool meta_init = false;
         static vk::PresentModeKHR meta_pmode = vk::PresentModeKHR::eFifo;
         static const char* meta_ll_ptr = nullptr;
-        if (!meta_init) {
-            meta_init = true;
+        if (!session_hdr_init) [[unlikely]] {
+            session_hdr_init = true;
             cached_meta.gpu_name = instance.GetDeviceName();
             cached_meta.driver_info = vk::to_string(instance.GetDriverID());
             cached_meta.post_blit_pace = post_blit_pace;
+            BbFrameTrace::NotePresentTimingSupport(swapchain.HasPresentTiming());
             char sess_hdr[384];
             const int cap_v = BbFrameRate::EffectiveLimit();
             const char* os_name =
@@ -1624,59 +1743,109 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                           BbSysInfo::FormatActiveUpscalerLabel().c_str());
             BbHitchLog::ConfigureSession(sess_hdr);
         }
-        const auto cur_pmode = swapchain.GetPresentMode();
-        if (cur_pmode != meta_pmode || cached_meta.present_mode.empty()) {
-            meta_pmode = cur_pmode;
-            cached_meta.present_mode = vk::to_string(cur_pmode);
-        }
-        const char* ll_lbl = LowLatency::StatusLabel();
-        if (ll_lbl != meta_ll_ptr || cached_meta.low_latency.empty()) {
-            meta_ll_ptr = ll_lbl;
-            cached_meta.low_latency = ll_lbl ? ll_lbl : "None";
-        }
-        cached_meta.present_queue_tag = swapchain.PresentQueueTag();
-        cached_meta.swapchain_images = swapchain.GetImageCount();
-        cached_meta.strict_present_order = strict_present_order;
-        cached_meta.width = extent.width;
-        cached_meta.height = extent.height;
-        cached_meta.display_hz = BbSettings::MonitorRefreshHz();
-        cached_meta.hw_refresh_ns = swapchain.HardwareRefreshDurationNs();
-        cached_meta.fps_cap = BbFrameRate::EffectiveLimit();
-        cached_meta.present_timing_active = swapchain.HasPresentTiming();
-        cached_meta.present_timing_stages = swapchain.PresentTimingStageMask();
-        BbFrameTrace::OnFramePresented(tr, cached_meta, BbOverlay::MenuOpen());
-    }
 
-    if (!blank) {
+        // Single shared snapshot of draws/csm deltas reused by both FrameTrace (when active)
+        // and the present-hitch detector below (eliminates double cross-core atomic sampling).
         static u64 prev_pres_draws = 0;
         static u64 prev_pres_csm_b = 0, prev_pres_csm_f = 0, prev_pres_csm_i = 0;
         static u64 prev_pres_csm_dg = 0, prev_pres_csm_sp = 0, prev_pres_csm_n = 0;
-        static u64 prev_pres_pso_cnt = 0, prev_pres_spv_cnt = 0, prev_pres_gc_freed = 0;
-        static u64 prev_pres_imgs = 0, prev_pres_img_b = 0;
-        static BbHitchLog::RecentDtRing pres_dt_ring{};
-        static double pres_draws_ema = 0.0;
-        static double pres_dt_ema_ns = 0.0;
-        const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
-        const u64 delta_draws = cur_draws >= prev_pres_draws ? (cur_draws - prev_pres_draws) : 0ull;
-        prev_pres_draws = cur_draws;
-        auto pres_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u64 {
+        const bool trace_active = BbFrameTrace::Active();
+        auto sample_delta_u64 = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u64 {
             const u64 cur = atom.load(std::memory_order_relaxed);
             const u64 d = (cur >= prev) ? (cur - prev) : 0ull;
             prev = cur;
             return d;
         };
-        const u64 d_csm_b = pres_delta(BbStats::csm_static_builds, prev_pres_csm_b);
-        const u64 d_csm_f = pres_delta(BbStats::csm_full_fallbacks, prev_pres_csm_f);
-        const u64 d_csm_i = pres_delta(BbStats::csm_global_invals, prev_pres_csm_i);
-        const u64 d_csm_dg = pres_delta(BbStats::csm_inval_drawgroup, prev_pres_csm_dg);
-        const u64 d_csm_sp = pres_delta(BbStats::csm_inval_splits, prev_pres_csm_sp);
-        const u64 d_csm_n = pres_delta(BbStats::csm_static_nodes_built, prev_pres_csm_n);
-        const u64 d_pso_cnt = pres_delta(BbStats::hitch_pso_sync_count, prev_pres_pso_cnt);
-        const u64 d_spv_cnt = pres_delta(BbStats::hitch_spv_sync_count, prev_pres_spv_cnt);
-        const u64 d_gc_freed = pres_delta(BbStats::gc_freed_images, prev_pres_gc_freed);
-        const u64 d_imgs = pres_delta(BbStats::images_registered, prev_pres_imgs);
-        const u64 d_img_b = pres_delta(BbStats::image_upload_bytes, prev_pres_img_b);
-        pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
+        const u64 shared_draws = sample_delta_u64(BbStats::draws, prev_pres_draws);
+        const u64 shared_csm_b = trace_active ? sample_delta_u64(BbStats::csm_static_builds, prev_pres_csm_b) : 0ull;
+        const u64 shared_csm_f = trace_active ? sample_delta_u64(BbStats::csm_full_fallbacks, prev_pres_csm_f) : 0ull;
+        const u64 shared_csm_i = trace_active ? sample_delta_u64(BbStats::csm_global_invals, prev_pres_csm_i) : 0ull;
+        const u64 shared_csm_dg = trace_active ? sample_delta_u64(BbStats::csm_inval_drawgroup, prev_pres_csm_dg) : 0ull;
+        const u64 shared_csm_sp = trace_active ? sample_delta_u64(BbStats::csm_inval_splits, prev_pres_csm_sp) : 0ull;
+        const u64 shared_csm_n = trace_active ? sample_delta_u64(BbStats::csm_static_nodes_built, prev_pres_csm_n) : 0ull;
+
+        if (trace_active) [[unlikely]] {
+            const u64 trace_wait_q_ns =
+                (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
+                    ? (enter_ns - prev_pres_end_ns)
+                    : 0ull;
+            BbFrameTrace::FrameRecord tr{};
+            tr.present_ts_ns = pres_t1;
+            tr.present_call_ns = pres_t0;
+            tr.timing_present_id = timing_pid;
+            tr.frame_number = (!blank && frame && frame->frame_number != 0u)
+                                  ? frame->frame_number
+                                  : u32(BbStats::frame_number.load(std::memory_order_relaxed));
+            tr.draws = u32(shared_draws);
+            tr.queued_presents = queued_before;
+            tr.csm_builds = u32(shared_csm_b);
+            tr.csm_fallbacks = u32(shared_csm_f);
+            tr.csm_invals = u32(shared_csm_i);
+            tr.csm_inval_dg = u32(shared_csm_dg);
+            tr.csm_inval_splits = u32(shared_csm_sp);
+            tr.csm_static_nodes = u32(shared_csm_n);
+            tr.pres_dt_ms = float(double(trace_dt_ns) / 1e6);
+            tr.pres_api_ms = float(double(pres_ns) / 1e6);
+            tr.wait_q_ms = float(double(trace_wait_q_ns) / 1e6);
+            tr.acq_ms = float(double(acq_ns) / 1e6);
+            tr.rec_ms = float(double(rec_ns) / 1e6);
+            tr.w_sub_ms = float(double(wsub_ns) / 1e6);
+            tr.flush_ms = float(double(flush_ns) / 1e6);
+            tr.w_gpu_ms = float(double(wren_ns) / 1e6);
+            tr.pace_ms = float(double(pace_ns) / 1e6);
+            tr.pace_over_ms = float(double(pace_over_ns) / 1e6);
+            tr.main_ms = float(double(BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+            tr.gnm_ms = float(double(BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+            tr.sb_ms = float(double(BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+            tr.gpu_busy_ms = float(double(BbStats::last_hw_gpu_busy_ns.load(std::memory_order_relaxed)) / 1e6);
+
+            const auto cur_pmode = swapchain.GetPresentMode();
+            if (cur_pmode != meta_pmode || cached_meta.present_mode.empty()) {
+                meta_pmode = cur_pmode;
+                cached_meta.present_mode = vk::to_string(cur_pmode);
+            }
+            const char* ll_lbl = LowLatency::StatusLabel();
+            if (ll_lbl != meta_ll_ptr || cached_meta.low_latency.empty()) {
+                meta_ll_ptr = ll_lbl;
+                cached_meta.low_latency = ll_lbl ? ll_lbl : "None";
+            }
+            cached_meta.present_queue_tag = swapchain.PresentQueueTag();
+            cached_meta.swapchain_images = swapchain.GetImageCount();
+            cached_meta.strict_present_order = strict_present_order;
+            cached_meta.width = extent.width;
+            cached_meta.height = extent.height;
+            cached_meta.display_hz = BbSettings::MonitorRefreshHz();
+            cached_meta.hw_refresh_ns = swapchain.HardwareRefreshDurationNs();
+            cached_meta.fps_cap = BbFrameRate::EffectiveLimit();
+            cached_meta.present_timing_active = swapchain.HasPresentTiming();
+            cached_meta.present_timing_stages = swapchain.PresentTimingStageMask();
+            BbFrameTrace::OnFramePresented(tr, cached_meta, BbOverlay::MenuOpen());
+        }
+
+        static u64 prev_pres_pso_cnt = 0, prev_pres_spv_cnt = 0, prev_pres_gc_freed = 0;
+            static u64 prev_pres_imgs = 0, prev_pres_img_b = 0;
+            static BbHitchLog::RecentDtRing pres_dt_ring{};
+            static double pres_draws_ema = 0.0;
+            static double pres_dt_ema_ns = 0.0;
+            const u64 delta_draws = shared_draws;
+            auto pres_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u64 {
+                const u64 cur = atom.load(std::memory_order_relaxed);
+                const u64 d = (cur >= prev) ? (cur - prev) : 0ull;
+                prev = cur;
+                return d;
+            };
+            const u64 d_csm_b = trace_active ? shared_csm_b : pres_delta(BbStats::csm_static_builds, prev_pres_csm_b);
+            const u64 d_csm_f = trace_active ? shared_csm_f : pres_delta(BbStats::csm_full_fallbacks, prev_pres_csm_f);
+            const u64 d_csm_i = trace_active ? shared_csm_i : pres_delta(BbStats::csm_global_invals, prev_pres_csm_i);
+            const u64 d_csm_dg = trace_active ? shared_csm_dg : pres_delta(BbStats::csm_inval_drawgroup, prev_pres_csm_dg);
+            const u64 d_csm_sp = trace_active ? shared_csm_sp : pres_delta(BbStats::csm_inval_splits, prev_pres_csm_sp);
+            const u64 d_csm_n = trace_active ? shared_csm_n : pres_delta(BbStats::csm_static_nodes_built, prev_pres_csm_n);
+            const u64 d_pso_cnt = pres_delta(BbStats::hitch_pso_sync_count, prev_pres_pso_cnt);
+            const u64 d_spv_cnt = pres_delta(BbStats::hitch_spv_sync_count, prev_pres_spv_cnt);
+            const u64 d_gc_freed = pres_delta(BbStats::gc_freed_images, prev_pres_gc_freed);
+            const u64 d_imgs = pres_delta(BbStats::images_registered, prev_pres_imgs);
+            const u64 d_img_b = pres_delta(BbStats::image_upload_bytes, prev_pres_img_b);
+            pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
 
         const bool is_focused = BbStats::window_focused.load(std::memory_order_relaxed);
         const bool is_loading = BbStats::loading_burst.load(std::memory_order_relaxed);
@@ -1853,10 +2022,6 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     }
     if (last) {
         BbGameMenu::Poll();
-        // Kick background Grimoire/overlay art decoding (~2.5s after boot once common.tpf.dcx is
-        // mounted) even when the FPS HUD is hidden, eliminating the ~380 ms one-time RecordPresent
-        // stall on first Insert press (single atomic fast-path check once kicked).
-        BbCoopHud::KickAsyncPreload();
     }
     return true;
 }

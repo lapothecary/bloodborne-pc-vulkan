@@ -173,7 +173,7 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
     info->dead_zone_left=info->dead_zone_right=2;
     info->connection_type=0; info->connected=1; info->device_class=0;
     pthread_mutex_lock(&lock);
-    current_gamepad();
+    current_gamepad(now_us());
     info->connected_count=connected_count ? connected_count : 1;
     pthread_mutex_unlock(&lock);
     return 0;
@@ -195,11 +195,11 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
-    SDL_Gamepad *g=current_gamepad();
+    const uint64_t now=now_us();
+    SDL_Gamepad *g=current_gamepad(now);
     uint16_t low=(uint16_t)(param[0]*257), high=(uint16_t)(param[1]*257);
     if (pad_is_xbox_type(g) && !low && high) low=high/2;
     uint32_t duration_ms=1000;
-    const uint64_t now=now_us();
     if (low || high) {
         if (!rumble_low && !rumble_high) rumble_since=now;
         rumble_low=low; rumble_high=high;

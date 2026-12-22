@@ -416,6 +416,7 @@ void ButtonPrompts::RetireOrDestroyLocked(Atlas&& entry, std::vector<Atlas>& des
         destroy_now.push_back(std::move(entry));
     } else {
         retired_entries.push_back(std::move(entry));
+        has_retired.store(true, std::memory_order_release);
     }
 }
 
@@ -443,6 +444,14 @@ void ButtonPrompts::OnImageDeleted(u64 image_uid) {
 
 void ButtonPrompts::Maintenance() {
     const bool upscale_on = BbSettings::Get().ui_upscale.load(std::memory_order_relaxed);
+    const bool toggled_off = !upscale_on && last_upscale_on;
+    last_upscale_on = upscale_on;
+    // Skip steady_clock::now() + cache_mutex on 63/64 steady-gameplay frames whenever there are no
+    // deferred GPU retirements and UI upscale was not just toggled off.
+    if (!has_retired.load(std::memory_order_acquire) && !toggled_off &&
+        ((++maint_div & 63u) != 0u)) [[likely]] {
+        return;
+    }
     const u64 now_sec = CurrentSteadySeconds();
     const bool low_vram = instance.IsLowVramDevice();
     const u64 ui_idle_secs = low_vram ? 5ull : 20ull;
@@ -462,6 +471,7 @@ void ButtonPrompts::Maintenance() {
                 ++i;
             }
         }
+        has_retired.store(!retired_entries.empty(), std::memory_order_release);
         // Release all upscaled UI textures immediately when UI & Icons Upscale is toggled Off.
         if (!upscale_on && !ui_textures.empty()) {
             for (auto& [uid, entry] : ui_textures) {

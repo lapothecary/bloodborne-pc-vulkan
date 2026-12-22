@@ -24,9 +24,9 @@ thread_local bool in_copy_thread = false;
 class Pool {
 public:
     Pool() {
-        // Copies are on the critical path (fences wait for them): normal priority, a quarter
-        // of the hardware threads available to the process (Steam Deck 2).
-        unsigned count = std::clamp(BbThreads::Available() / 4, 1u, 4u);
+        // Copies are on the critical path during streaming bursts (50-100 MiB/frame across
+        // hundreds of textures): give 6-core CPUs 2 workers (instead of 1), 8c -> 3, 12c+ -> 4.
+        unsigned count = std::clamp((BbThreads::Available() + 2u) / 3u, 2u, 4u);
         if (const char* env = std::getenv("BB_COPY_THREADS")) {
             count = static_cast<unsigned>(std::clamp(std::atoi(env), 0, 16));
         }

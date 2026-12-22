@@ -300,6 +300,52 @@ inline bool IsNodeEligible2DVisible(u16 flags) noexcept {
     return (flags & SfOffsets::kNodeFlagVisible) != 0 && (flags & SfOffsets::kNodeFlagIs3D) == 0;
 }
 
+std::atomic<u64> g_movies_gen{1};
+
+struct TlsMovieCacheEntry {
+    void* movie = nullptr;
+    MovieInterpState* st = nullptr;
+};
+thread_local u64 t_movie_cache_gen = 0;
+thread_local std::array<TlsMovieCacheEntry, 8> t_movie_cache{};
+thread_local u32 t_movie_cache_next = 0;
+
+inline MovieInterpState* GetOrCreateMovieStatePtr(void* movie) {
+    const u64 gen = g_movies_gen.load(std::memory_order_acquire);
+    if (t_movie_cache_gen == gen) {
+        for (const auto& e : t_movie_cache) {
+            if (e.movie == movie) {
+                return e.st;
+            }
+        }
+    } else {
+        t_movie_cache.fill({});
+        t_movie_cache_gen = gen;
+    }
+    void* ctx = static_cast<u8*>(movie) + SfOffsets::kMovieRenderContext;
+    MovieInterpState* raw = nullptr;
+    {
+        std::scoped_lock lk(g_movies_mutex);
+        auto it = g_movies.find(movie);
+        if (it != g_movies.end()) {
+            raw = it->second.get();
+        } else {
+            auto st = std::make_shared<MovieInterpState>();
+            st->movie = movie;
+            st->ctx = ctx;
+            raw = st.get();
+            g_movies.emplace(movie, st);
+            g_ctx_to_movie[ctx] = std::move(st);
+            g_stat_movies_tracked.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (raw) {
+        t_movie_cache[t_movie_cache_next & 7u] = {movie, raw};
+        ++t_movie_cache_next;
+    }
+    return raw;
+}
+
 inline std::shared_ptr<MovieInterpState> GetOrCreateMovieState(void* movie) {
     void* ctx = static_cast<u8*>(movie) + SfOffsets::kMovieRenderContext;
     std::scoped_lock lk(g_movies_mutex);
@@ -608,7 +654,7 @@ float PS4_SYSV_ABI HookMovieAdvance(void* movie, float dt, u32 frame_catch_up, u
         return g_orig_advance(movie, dt, frame_catch_up, capture);
     }
 
-    auto st = GetOrCreateMovieState(movie);
+    MovieInterpState* st = GetOrCreateMovieStatePtr(movie);
     st->DrainPendingDead();
     if (dt > 0.0f && std::isfinite(dt)) {
         st->last_dt = dt;
@@ -617,7 +663,7 @@ float PS4_SYSV_ABI HookMovieAdvance(void* movie, float dt, u32 frame_catch_up, u
         st->ClearTracks();
     }
 
-    ScopedActiveMovie guard(st.get());
+    ScopedActiveMovie guard(st);
     return g_orig_advance(movie, dt, frame_catch_up, capture);
 }
 
@@ -898,6 +944,7 @@ void OnMovieDestroyed(void* movie) noexcept {
         if (removed && removed->ctx) {
             g_ctx_to_movie.erase(removed->ctx);
         }
+        g_movies_gen.fetch_add(1, std::memory_order_release);
     }
     if (removed) {
         removed->ClearTracks();

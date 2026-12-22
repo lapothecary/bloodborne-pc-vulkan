@@ -1519,77 +1519,79 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             NoteLayerMiss(device_addr, size, is_written);
         }
     }
-    thread_local std::unique_ptr<std::array<InPlaceMemo, 256>> in_place_reads_ptr;
-    if (!in_place_reads_ptr) [[unlikely]] {
-        in_place_reads_ptr = std::make_unique<std::array<InPlaceMemo, 256>>();
-    }
-    auto& in_place_reads = *in_place_reads_ptr;
-    const u64 memo_first = device_addr >> block_shift;
-    const u64 memo_last = (device_addr + size - 1) >> block_shift;
-    auto& read_memo = in_place_reads[memo_first & (in_place_reads.size() - 1)];
-    const bool memo_candidate = GuestInPlace() && !LayerMode() && !is_written &&
-                                !is_texel_buffer && !stats &&
-                                (size > STREAM_THRESHOLD || ConstantsInPlace());
-    if (memo_candidate && maintained_epoch != packet_epoch) {
-        Maintain(); // what EnsureResident does first: residency changes queued since
-    }
-    if (memo_candidate && read_memo.first == memo_first && read_memo.last == memo_last &&
-        read_memo.generation == ResidencyGeneration()) {
-        NoteUse(memo_first << block_shift, (memo_last - memo_first + 1) << block_shift);
-        BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
-        return {read_memo.arena, read_memo.arena->Offset(device_addr)};
-    }
-    if (GuestInPlace() && (is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
-                           IsRegionGpuModified(device_addr, size))) {
-        const u64 first_block = device_addr >> block_shift;
-        const u64 last_block = (device_addr + size - 1) >> block_shift;
-        const auto* arena = GetArena(first_block, last_block);
-        // GPU-written buffers: in place with write tracking (CPU reads of them stay coherent, as
-        // before). Without it the GPU is a writer we hear of, like the loaders: VRAM wherever whole
-        // blocks are known data, as a default heap. The CPU does not read what the GPU wrote there
-        // (no readbacks: BB_READBACKS was relaxed before too); BB_GPU_WRITES_IN_PLACE=1 keeps them
-        // in place (PCIe, ~9 ms a frame on an RX 7800 XT).
-        static const bool writes_in_place_forced = [] {
-            const char* env = std::getenv("BB_GPU_WRITES_IN_PLACE");
-            return env && env[0] == '1';
-        }();
-        const bool writes_in_place = WriteTracking() || writes_in_place_forced || force_writes_in_place;
-        if (is_written && !writes_in_place) {
-            NoteGpuWrite(device_addr, size);
+    if (GuestInPlace()) [[unlikely]] {
+        thread_local std::unique_ptr<std::array<InPlaceMemo, 256>> in_place_reads_ptr;
+        if (!in_place_reads_ptr) [[unlikely]] {
+            in_place_reads_ptr = std::make_unique<std::array<InPlaceMemo, 256>>();
         }
-        EnsureResident(arena, first_block, last_block, is_written && writes_in_place);
-        if (MixStats()) {
-            NoteResidencyMix(first_block, last_block, size, is_written);
+        auto& in_place_reads = *in_place_reads_ptr;
+        const u64 memo_first = device_addr >> block_shift;
+        const u64 memo_last = (device_addr + size - 1) >> block_shift;
+        auto& read_memo = in_place_reads[memo_first & (in_place_reads.size() - 1)];
+        const bool memo_candidate = !LayerMode() && !is_written && !is_texel_buffer && !stats &&
+                                    (size > STREAM_THRESHOLD || ConstantsInPlace());
+        if (memo_candidate && maintained_epoch != packet_epoch) {
+            Maintain(); // what EnsureResident does first: residency changes queued since
         }
-        if (is_written && size > 64_KB && BbStats::enabled) {
-            NoteLargeGpuWrite(device_addr, size);
-        }
-        if (IsInPlace(device_addr, size)) {
-            if (is_written) {
-                WatchGpuWrite(device_addr, size, __LINE__), WriteTicks().Note(device_addr, size, scheduler.CurrentTick());
-            }
+        if (memo_candidate && read_memo.first == memo_first && read_memo.last == memo_last &&
+            read_memo.generation == ResidencyGeneration()) {
+            NoteUse(memo_first << block_shift, (memo_last - memo_first + 1) << block_shift);
             BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
-            if (is_written) {
-                BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);
+            return {read_memo.arena, read_memo.arena->Offset(device_addr)};
+        }
+        if (is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
+            IsRegionGpuModified(device_addr, size)) {
+            const u64 first_block = device_addr >> block_shift;
+            const u64 last_block = (device_addr + size - 1) >> block_shift;
+            const auto* arena = GetArena(first_block, last_block);
+            // GPU-written buffers: in place with write tracking (CPU reads of them stay coherent, as
+            // before). Without it the GPU is a writer we hear of, like the loaders: VRAM wherever whole
+            // blocks are known data, as a default heap. The CPU does not read what the GPU wrote there
+            // (no readbacks: BB_READBACKS was relaxed before too); BB_GPU_WRITES_IN_PLACE=1 keeps them
+            // in place (PCIe, ~9 ms a frame on an RX 7800 XT).
+            static const bool writes_in_place_forced = [] {
+                const char* env = std::getenv("BB_GPU_WRITES_IN_PLACE");
+                return env && env[0] == '1';
+            }();
+            const bool writes_in_place =
+                WriteTracking() || writes_in_place_forced || force_writes_in_place;
+            if (is_written && !writes_in_place) {
+                NoteGpuWrite(device_addr, size);
             }
-            std::pair<const Buffer*, u64> vram_copy{};
-            if (is_texel_buffer && !is_written) {
-                SynchronizeMemoryFromImage(arena, arena->Offset(device_addr), device_addr, size,
-                                           &vram_copy);
+            EnsureResident(arena, first_block, last_block, is_written && writes_in_place);
+            if (MixStats()) {
+                NoteResidencyMix(first_block, last_block, size, is_written);
             }
-            TraceBinding(device_addr, size, is_written, is_written ? 0 : 2);
-            if (vram_copy.first) {
-                return vram_copy; // the image tiled in VRAM (SynchronizeMemoryFromImage)
+            if (is_written && size > 64_KB && BbStats::enabled) {
+                NoteLargeGpuWrite(device_addr, size);
             }
-            if (!is_written && !is_texel_buffer) {
-                if (const auto shadow = ShadowCopy(device_addr, size)) {
-                    return *shadow;
+            if (IsInPlace(device_addr, size)) {
+                if (is_written) {
+                    WatchGpuWrite(device_addr, size, __LINE__), WriteTicks().Note(device_addr, size, scheduler.CurrentTick());
                 }
+                BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
+                if (is_written) {
+                    BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);
+                }
+                std::pair<const Buffer*, u64> vram_copy{};
+                if (is_texel_buffer && !is_written) {
+                    SynchronizeMemoryFromImage(arena, arena->Offset(device_addr), device_addr, size,
+                                               &vram_copy);
+                }
+                TraceBinding(device_addr, size, is_written, is_written ? 0 : 2);
+                if (vram_copy.first) {
+                    return vram_copy; // the image tiled in VRAM (SynchronizeMemoryFromImage)
+                }
+                if (!is_written && !is_texel_buffer) {
+                    if (const auto shadow = ShadowCopy(device_addr, size)) {
+                        return *shadow;
+                    }
+                }
+                if (memo_candidate) {
+                    read_memo = {memo_first, memo_last, ResidencyGeneration(), arena};
+                }
+                return {arena, arena->Offset(device_addr)};
             }
-            if (memo_candidate) {
-                read_memo = {memo_first, memo_last, ResidencyGeneration(), arena};
-            }
-            return {arena, arena->Offset(device_addr)};
         }
     }
     // BB_EXP_NO_STREAM=1 (experiment, the flicker): never through the stream buffer.
@@ -1804,22 +1806,32 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     static const bool n1_sync_small_img =
         gx_direct_vk::EnabledNativeVk(gx_direct_vk::kN1_NativeBuffers);
     if (!BbToggle::Disabled(BbToggle::DeferredUploads) &&
-        !(n1_sync_small_img && staging.size <= 64_KB)) {
-        // bbport: texture data is copied on the copy threads (streaming: 100+ MB per frame);
-        // the upload reads the staging only after submission, which waits for the copies.
-        constexpr u64 Chunk = 1_MB;
-        for (u64 offset = 0; offset < staging.size; offset += Chunk) {
+        !(n1_sync_small_img && staging.size <= 8_KB)) {
+        // Offload texture staging copies to the parallel BbCopy pool (chunks >= 64 KiB so
+        // 400+ mid-size streaming textures don't serialize on Stage B or single-threaded VkRec).
+        // The submission waits for all async copies before vkQueueSubmit.
+        constexpr u64 AsyncChunk = 512_KB;
+        constexpr u64 AsyncMinBytes = 64_KB;
+        if (staging.size < AsyncMinBytes) {
             const BbCopy::Item item{
                 .run = &RunGuestCopy,
                 .context = this,
-                .source = device_addr + offset,
-                .destination = reinterpret_cast<u64>(staging.mapped + offset),
-                .size = std::min(Chunk, staging.size - offset),
+                .source = device_addr,
+                .destination = reinterpret_cast<u64>(staging.mapped),
+                .size = staging.size,
                 .extra = reinterpret_cast<u64>(staging.buffer),
             };
-            if (staging.size < Chunk) {
-                SmallGuestCopy(item);
-            } else {
+            SmallGuestCopy(item);
+        } else {
+            for (u64 offset = 0; offset < staging.size; offset += AsyncChunk) {
+                const BbCopy::Item item{
+                    .run = &RunGuestCopy,
+                    .context = this,
+                    .source = device_addr + offset,
+                    .destination = reinterpret_cast<u64>(staging.mapped + offset),
+                    .size = std::min(AsyncChunk, staging.size - offset),
+                    .extra = reinterpret_cast<u64>(staging.buffer),
+                };
                 BbCopy::Async([item] { item.run(item); });
                 scheduler.NoteHostCopySource(item.source, item.size);
             }

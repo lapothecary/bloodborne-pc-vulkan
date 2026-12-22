@@ -12,10 +12,26 @@
 #include <string_view>
 #include <unistd.h>
 #include <vector>
+#include "dantelion_gx/include/gx_runtime_flags.h"
+#include "gpu/common/thread.h"
 #include "gpu/game_engine/game_engine_movemap.h"
 #include "gpu/shim/bbport_camera_follow.h"
 #include "gpu/shim/bbport_lamp_bonfire.h"
 #include "gpu/shim/bbport_settings.h"
+
+namespace Common {
+void SetCurrentThreadName(const char*) {}
+void SetCurrentThreadPriority(ThreadPriority) {}
+} // namespace Common
+
+extern "C" {
+__attribute__((visibility("hidden"))) GxRuntimeFlags g_gx_runtime_flags = {
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, -1,          0,           6u,          1u,
+    {0u, 0u},
+};
+__attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_runtime_flags_init() noexcept {}
+}
 
 namespace BbFrameRate {
 void SetLimit(int) {}

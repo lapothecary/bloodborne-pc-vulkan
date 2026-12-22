@@ -108,6 +108,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
             dynamic_state.CommitWith(
                 instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
                 instance.IsAttachmentFeedbackLoopLayoutSupported(),
+                instance.IsDynamicDepthClampEnableSupported(),
                 [&](auto&& command) { scheduler.Record(std::move(command)); });
         }
         return;
@@ -227,6 +228,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     dynamic_state.CommitWith(
         instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
         instance.IsAttachmentFeedbackLoopLayoutSupported(),
+        instance.IsDynamicDepthClampEnableSupported(),
         [&](auto&& command) { scheduler.Record(std::move(command)); });
     last_dyn_from_stage_b = on_stage_b;
     last_dyn_reg_epoch = cur_dyn_epoch;
@@ -441,9 +443,12 @@ void Rasterizer::UpdateRasterizationState() const {
 
 void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {
     auto& dynamic_state = scheduler.GetDynamicState();
+    const auto& key = pipeline->GetGraphicsKey();
     dynamic_state.SetBlendConstants(Regs().blend_constants);
-    dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    dynamic_state.SetColorWriteMasks(key.write_masks);
     dynamic_state.SetAttachmentFeedbackLoopEnabled(attachment_feedback_loop);
+    dynamic_state.SetDepthClampEnable(
+        key.depth_clamp_enable && (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()));
 }
 
 namespace {
@@ -534,9 +539,23 @@ struct Shadow {
     const char* scissors_by = "nothing";
 };
 constexpr u32 Slots = 4096;
-Shadow shadows[Slots];
+std::atomic<Shadow*> shadows_ptr{nullptr};
 std::atomic<u64> draws{0}, reported{0};
+Shadow* GetShadows() {
+    Shadow* table = shadows_ptr.load(std::memory_order_acquire);
+    if (table) [[likely]] {
+        return table;
+    }
+    auto* fresh = new Shadow[Slots]();
+    Shadow* expected = nullptr;
+    if (shadows_ptr.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+        return fresh;
+    }
+    delete[] fresh;
+    return expected;
+}
 Shadow* Find(vk::CommandBuffer cmd) {
+    Shadow* shadows = GetShadows();
     const VkCommandBuffer key = VkCommandBuffer(cmd);
     u32 at = u32((reinterpret_cast<uintptr_t>(key) * 0x9E3779B97F4A7C15ull) >> 52) & (Slots - 1);
     for (u32 i = 0; i < Slots; ++i, at = (at + 1) & (Slots - 1)) {

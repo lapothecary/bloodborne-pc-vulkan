@@ -4,11 +4,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "../bbport_game_art.h"
+#include "common/thread.h"
 #include "imgui_internal.h"
 
 namespace BbGrimoireArt {
@@ -117,10 +127,120 @@ constexpr const char* kItemSheetNames[7] = {
 };
 
 std::array<ImTextureData*, int(Piece::Count)> g_tex{};
+std::array<std::optional<BbGameArt::Image>, int(Piece::Count)> g_pending_pieces{};
+int g_pending_piece_count = 0;
 std::array<ImTextureData*, 7> g_item_sheets{};
+std::array<std::optional<BbGameArt::Image>, 7> g_pending_item_sheets{};
 bool g_loaded = false;
 bool g_ready = false;
 float g_master_alpha = 1.0f;
+
+struct ItemSheetLoader {
+    std::atomic<bool> started{false};
+    std::atomic<bool> stop{false};
+    std::array<std::atomic<bool>, 7> ready{};
+    std::mutex mtx;
+    std::array<std::optional<BbGameArt::Image>, 7> decoded{};
+    std::function<std::vector<std::uint8_t>()> read_common_tpf;
+    std::thread worker;
+
+    ~ItemSheetLoader() {
+        stop.store(true, std::memory_order_release);
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
+ItemSheetLoader& GetItemSheetLoader() {
+    static ItemSheetLoader s;
+    return s;
+}
+
+void KickItemSheetDecode(int priority_sheet) {
+    auto& loader = GetItemSheetLoader();
+    if (loader.started.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::function<std::vector<std::uint8_t>()> reader;
+    {
+        std::scoped_lock lk{loader.mtx};
+        reader = loader.read_common_tpf;
+    }
+    if (!reader) {
+        return;
+    }
+    loader.worker = std::thread([reader = std::move(reader), priority_sheet] {
+        Common::SetCurrentThreadName("bb:ItemIconDec");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+#ifdef __linux__
+        (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+#endif
+        auto& l = GetItemSheetLoader();
+        if (l.stop.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto raw = reader();
+        if (raw.empty() || l.stop.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto common_tpf = BbGameArt::TpfFile::Read(raw);
+        if (!common_tpf) {
+            return;
+        }
+        std::array<int, 7> order{};
+        int n = 0;
+        if (priority_sheet >= 0 && priority_sheet < 7) {
+            order[n++] = priority_sheet;
+        }
+        for (int s = 0; s < 7; ++s) {
+            if (s != priority_sheet) {
+                order[n++] = s;
+            }
+        }
+        int decoded_count = 0;
+        for (int idx = 0; idx < n; ++idx) {
+            if (l.stop.load(std::memory_order_acquire)) {
+                break;
+            }
+            const int s = order[idx];
+            auto img = common_tpf->Piece(kItemSheetNames[s]);
+            if (!img || img->width <= 0 || img->height <= 0) {
+                continue;
+            }
+            {
+                std::scoped_lock lk{l.mtx};
+                l.decoded[s] = std::move(img);
+            }
+            l.ready[s].store(true, std::memory_order_release);
+            ++decoded_count;
+        }
+        if (decoded_count > 0) {
+            std::printf("[GrimoireUI] Lazily decoded %d/7 item icon atlases on demand (priority sheet %d)\n",
+                        decoded_count, priority_sheet);
+        }
+    });
+}
+
+std::size_t UploadPendingPiece(int i) {
+    if (i < 0 || i >= int(Piece::Count) || g_tex[i] != nullptr || !g_pending_pieces[i]) {
+        return 0;
+    }
+    auto& img = *g_pending_pieces[i];
+    const std::size_t bytes = img.rgba.size();
+    if (img.width > 0 && img.height > 0 && !img.rgba.empty()) {
+        ImTextureData* td = IM_NEW(ImTextureData)();
+        td->Create(ImTextureFormat_RGBA32, img.width, img.height);
+        std::memcpy(td->GetPixels(), img.rgba.data(), bytes);
+        ImGui::RegisterUserTexture(td);
+        g_tex[i] = td;
+    }
+    g_pending_pieces[i].reset();
+    if (g_pending_piece_count > 0) {
+        --g_pending_piece_count;
+    }
+    return bytes;
+}
 
 ImU32 ApplyAlpha(ImU32 tint, float alpha) {
     // ImGui::GetColorU32(ImVec4) automatically multiplies by ImGui::GetStyle().Alpha!
@@ -236,7 +356,13 @@ ImU32 ColRgba(int r, int g, int b, int a) {
     return IM_COL32(r, g, b, ma);
 }
 
-DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
+void SetCommonTpfReader(std::function<std::vector<std::uint8_t>()> reader) {
+    auto& loader = GetItemSheetLoader();
+    std::scoped_lock lk{loader.mtx};
+    loader.read_common_tpf = std::move(reader);
+}
+
+DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf, bool include_item_sheets) {
     DecodedBundle out{};
     for (int i = 0; i < int(Piece::Count); ++i) {
         const PieceSource& src = kSources[i];
@@ -250,13 +376,15 @@ DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
         out.pieces[i] = std::move(img);
         ++out.piece_count;
     }
-    for (int s = 0; s < 7; ++s) {
-        auto img = common_tpf.Piece(kItemSheetNames[s]);
-        if (!img || img->width <= 0 || img->height <= 0) {
-            continue;
+    if (include_item_sheets) {
+        for (int s = 0; s < 7; ++s) {
+            auto img = common_tpf.Piece(kItemSheetNames[s]);
+            if (!img || img->width <= 0 || img->height <= 0) {
+                continue;
+            }
+            out.item_sheets[s] = std::move(img);
+            ++out.sheet_count;
         }
-        out.item_sheets[s] = std::move(img);
-        ++out.sheet_count;
     }
     return out;
 }
@@ -266,18 +394,38 @@ void CommitDecoded(DecodedBundle&& bundle) {
         return;
     }
     g_loaded = true;
-    int count = 0;
+    int total_pieces = 0;
     for (int i = 0; i < int(Piece::Count); ++i) {
         auto& img = bundle.pieces[i];
-        if (!img || img->width <= 0 || img->height <= 0) {
+        if (!img || img->width <= 0 || img->height <= 0 || img->rgba.empty()) {
             continue;
         }
-        ImTextureData* td = IM_NEW(ImTextureData)();
-        td->Create(ImTextureFormat_RGBA32, img->width, img->height);
-        std::memcpy(td->GetPixels(), img->rgba.data(), img->rgba.size());
-        ImGui::RegisterUserTexture(td);
-        g_tex[i] = td;
-        ++count;
+        g_pending_pieces[i] = std::move(img);
+        ++g_pending_piece_count;
+        ++total_pieces;
+    }
+    // Upload only the small core frame/row pieces immediately (< ~2.5 MiB total) so the
+    // Grimoire frame is ready on frame 1 without hitching bb:Present; large backdrops (Wall =
+    // 8.3 MiB) and remaining icons trickle in smoothly over the next few frames.
+    static constexpr Piece kImmediatePieces[] = {
+        Piece::BookHalf,
+        Piece::BookTopMid,
+        Piece::BookBotMid,
+        Piece::HunterMarkWhite,
+        Piece::RowNormal,
+        Piece::RowSelected,
+        Piece::RowSelectedFeathered,
+        Piece::TitleRuleCurl,
+        Piece::DividerOrn,
+        Piece::CrownBar,
+        Piece::SliderBar,
+        Piece::GoldFlare,
+    };
+    int immediate = 0;
+    for (const Piece p : kImmediatePieces) {
+        if (UploadPendingPiece(int(p)) > 0) {
+            ++immediate;
+        }
     }
     int sheets_ok = 0;
     for (int s = 0; s < 7; ++s) {
@@ -285,16 +433,43 @@ void CommitDecoded(DecodedBundle&& bundle) {
         if (!img || img->width <= 0 || img->height <= 0) {
             continue;
         }
-        ImTextureData* td = IM_NEW(ImTextureData)();
-        td->Create(ImTextureFormat_RGBA32, img->width, img->height);
-        std::memcpy(td->GetPixels(), img->rgba.data(), img->rgba.size());
-        ImGui::RegisterUserTexture(td);
-        g_item_sheets[s] = td;
+        // Defer GPU texture registration of the 7 item-icon atlases until GetItemIconUv()
+        // actually draws an icon (Item Spawner tab), avoiding a ~30 MiB upload hitch on menu open.
+        g_pending_item_sheets[s] = std::move(img);
         ++sheets_ok;
     }
     g_ready = g_tex[int(Piece::BookHalf)] != nullptr && g_tex[int(Piece::RowSelected)] != nullptr;
-    std::printf("[GrimoireUI] Decoded %d/%d UI pieces + %d/7 item icon atlases from common.tpf.dcx\n",
-                count, int(Piece::Count), sheets_ok);
+    std::printf("[GrimoireUI] Decoded %d/%d UI pieces (%d immediate, %d trickle) + %d/7 deferred item icon atlases from common.tpf.dcx\n",
+                total_pieces, int(Piece::Count), immediate, g_pending_piece_count, sheets_ok);
+}
+
+bool HasPendingUploads() {
+    return g_pending_piece_count > 0;
+}
+
+int TrickleUpload(int max_pieces, std::size_t max_bytes) {
+    if (g_pending_piece_count <= 0 || max_pieces <= 0) {
+        return 0;
+    }
+    int uploaded = 0;
+    std::size_t bytes_uploaded = 0;
+    // Upload in index order so Wall (index 0, 8.3 MiB) gets its own single-texture frame
+    // immediately on Frame +1, followed by small UI chrome and icons at 6 pieces/frame.
+    for (int i = 0; i < int(Piece::Count) && uploaded < max_pieces; ++i) {
+        if (!g_pending_pieces[i]) {
+            continue;
+        }
+        const std::size_t next_bytes = g_pending_pieces[i]->rgba.size();
+        if (uploaded > 0 && bytes_uploaded + next_bytes > max_bytes) {
+            continue;
+        }
+        bytes_uploaded += UploadPendingPiece(i);
+        ++uploaded;
+        if (bytes_uploaded >= max_bytes) {
+            break;
+        }
+    }
+    return uploaded;
 }
 
 void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {
@@ -695,7 +870,39 @@ bool GetItemIconUv(std::uint16_t icon_id, bool is_rune, ImTextureRef& tex_out, I
         sheet = 5;
         idx = int(icon_id) - 2144;
     }
-    if (sheet < 0 || idx < 0 || !g_item_sheets[sheet]) {
+    if (sheet < 0 || idx < 0) {
+        return false;
+    }
+    if (!g_item_sheets[sheet] && !g_pending_item_sheets[sheet]) {
+        auto& loader = GetItemSheetLoader();
+        if (loader.ready[sheet].load(std::memory_order_acquire)) {
+            std::scoped_lock lk{loader.mtx};
+            if (loader.decoded[sheet]) {
+                g_pending_item_sheets[sheet] = std::move(loader.decoded[sheet]);
+                loader.decoded[sheet].reset();
+            }
+        } else {
+            KickItemSheetDecode(sheet);
+        }
+    }
+    if (!g_item_sheets[sheet] && g_pending_item_sheets[sheet]) {
+        // Trickle at most one 2048x2048 item-icon atlas per frame so opening the Item Spawner
+        // tab never uploads all 7 atlases (~112 MiB RGBA) in one spike on GPU-bound laptops.
+        static int s_last_sheet_upload_frame = -1;
+        const int cur_frame = ImGui::GetFrameCount();
+        if (s_last_sheet_upload_frame == cur_frame) {
+            return false;
+        }
+        s_last_sheet_upload_frame = cur_frame;
+        auto& img = *g_pending_item_sheets[sheet];
+        ImTextureData* td = IM_NEW(ImTextureData)();
+        td->Create(ImTextureFormat_RGBA32, img.width, img.height);
+        std::memcpy(td->GetPixels(), img.rgba.data(), img.rgba.size());
+        ImGui::RegisterUserTexture(td);
+        g_item_sheets[sheet] = td;
+        g_pending_item_sheets[sheet].reset();
+    }
+    if (!g_item_sheets[sheet]) {
         return false;
     }
     ImTextureData* td = g_item_sheets[sheet];

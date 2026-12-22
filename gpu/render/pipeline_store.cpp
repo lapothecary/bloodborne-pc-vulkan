@@ -29,6 +29,7 @@
 #include "shader/specialization.h"
 #include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
+#include "vulkan/shader_module.h"
 
 namespace Vulkan {
 
@@ -899,14 +900,18 @@ void PipelineCache::SaveDriverPipelineCache() {
 
 void PipelineCache::NoteDriverPipelineCacheDirty() {
     driver_cache_dirty.store(true, std::memory_order_relaxed);
-    if (!Store().IsOpened()) {
+    if (!Store().IsOpened() || driver_cache_save_inflight.load(std::memory_order_acquire)) {
         return;
     }
     const auto now_sec = static_cast<u32>(
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
-    if (now_sec - last_driver_cache_save_sec < 30) {
+    // During active gameplay, widen the heavy 15-60 MiB vkGetPipelineCacheData snapshot interval
+    // to 300 s (still flushing after 30 s during loading bursts and unconditionally on shutdown
+    // Sync()) so driver-lock cache snapshots never cause periodic 30-second gameplay spikes.
+    const u32 interval_sec = BbStats::loading_burst.load(std::memory_order_relaxed) ? 30u : 300u;
+    if (now_sec - last_driver_cache_save_sec < interval_sec) {
         return;
     }
     if (driver_cache_save_inflight.exchange(true, std::memory_order_acq_rel)) {
@@ -917,6 +922,8 @@ void PipelineCache::NoteDriverPipelineCacheDirty() {
         driver_cache_save_thread.join();
     }
     driver_cache_save_thread = std::thread([this]() {
+        Common::SetCurrentThreadName("bb:DrvCacheSave");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
         SaveDriverPipelineCache();
         driver_cache_save_inflight.store(false, std::memory_order_release);
     });
@@ -1495,6 +1502,7 @@ void PipelineCache::WarmUp() {
                         static_cast<u64>(
                             reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
                         Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
+                    NoteShaderModuleSpv(created, spv);
                     PipelineStore::ScanSpirvInterfaceLocations(
                         spv, item.spv_io.in_loc_mask, item.spv_io.out_loc_mask,
                         &item.spv_io.has_cldist);
@@ -2004,6 +2012,7 @@ void PipelineCache::WarmUp() {
                         static_cast<u64>(
                             reinterpret_cast<uintptr_t>(static_cast<VkShaderModule>(created))),
                         Shader::Backend::SPIRV::IsNativeShaderSpirv(spv));
+                    NoteShaderModuleSpv(created, spv);
                     PipelineStore::ScanSpirvInterfaceLocations(
                         spv, item.spv_io.in_loc_mask, item.spv_io.out_loc_mask,
                         &item.spv_io.has_cldist);

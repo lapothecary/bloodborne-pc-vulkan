@@ -312,13 +312,62 @@ Id EmitImageAtomicDec32(EmitContext&, IR::Inst*, u32, Id, Id) {
     UNREACHABLE_MSG("SPIR-V Instruction");
 }
 
-/// (GDS counters are lowered to buffer atomics by the resource patching.)
-Id EmitDataAppend(EmitContext& ctx, Id gds_dw_offset, Id exec) {
-    UNREACHABLE_MSG("SPIR-V Instruction");
+namespace {
+
+u32 FindGdsBufferIndex(const EmitContext& ctx) {
+    for (u32 i = 0; i < ctx.info.buffers.size(); ++i) {
+        if (ctx.info.buffers[i].buffer_type == BufferType::GdsBuffer) {
+            return i;
+        }
+    }
+    UNREACHABLE_MSG("GDS buffer resource missing for DataAppend/DataConsume");
 }
 
-Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id exec) {
-    UNREACHABLE_MSG("SPIR-V Instruction");
+/// Subgroup-aggregated GDS counter append/consume: issues one device-scope atomic per subgroup
+/// instead of one per active invocation, then reconstructs each lane's unique sequential index
+/// (base + rank for append, base - rank for consume) to match the stripped GCN v_mbcnt offset.
+Id EmitGdsSubgroupCounter(EmitContext& ctx, Id gds_dw_offset, bool is_append) {
+    const u32 gds_binding = FindGdsBufferIndex(ctx);
+    const Id sg_scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup));
+    const Id ballot = ctx.OpGroupNonUniformBallot(ctx.U32[4], sg_scope, ctx.true_value);
+    const Id count = ctx.OpGroupNonUniformBallotBitCount(
+        ctx.U32[1], sg_scope, spv::GroupOperation::Reduce, ballot);
+    const Id rank = ctx.OpGroupNonUniformBallotBitCount(
+        ctx.U32[1], sg_scope, spv::GroupOperation::ExclusiveScan, ballot);
+    const Id elected = ctx.OpGroupNonUniformElect(ctx.U1[1], sg_scope);
+
+    const Id entry_label = ctx.last_label;
+    const Id then_label = ctx.OpLabel();
+    const Id merge_label = ctx.OpLabel();
+    ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(elected, then_label, merge_label);
+
+    ctx.AddLabel(then_label);
+    const auto target = BufferPointer(ctx, ctx.buffers[gds_binding], PointerType::U32,
+                                      PointerSize::B32, gds_dw_offset, 4, ctx.U32[1]);
+    const auto [dev_scope, semantics] = AtomicArgs(ctx);
+    const Id atomic_op =
+        is_append ? ctx.OpAtomicIAdd(ctx.U32[1], target.pointer, dev_scope, semantics, count)
+                  : ctx.OpAtomicISub(ctx.U32[1], target.pointer, dev_scope, semantics, count);
+    const Id atomic_res = Guarded(ctx, target, ctx.U32[1], atomic_op, ctx.u32_zero_value);
+    const Id then_end_label = ctx.last_label;
+    ctx.OpBranch(merge_label);
+
+    ctx.AddLabel(merge_label);
+    const Id base_lane =
+        ctx.OpPhi(ctx.U32[1], atomic_res, then_end_label, ctx.u32_zero_value, entry_label);
+    const Id base = ctx.OpGroupNonUniformBroadcastFirst(ctx.U32[1], sg_scope, base_lane);
+    return is_append ? ctx.OpIAdd(ctx.U32[1], base, rank) : ctx.OpISub(ctx.U32[1], base, rank);
+}
+
+} // namespace
+
+Id EmitDataAppend(EmitContext& ctx, Id gds_dw_offset, Id) {
+    return EmitGdsSubgroupCounter(ctx, gds_dw_offset, /*is_append=*/true);
+}
+
+Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id) {
+    return EmitGdsSubgroupCounter(ctx, gds_dw_offset, /*is_append=*/false);
 }
 
 } // namespace Shader::Backend::SPIRV

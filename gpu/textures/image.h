@@ -154,6 +154,14 @@ struct Image {
     VAddr track_addr_end = 0;
     VAddr guest_begin = 0; ///< info.guest_address
     VAddr guest_end = 0;   ///< its end
+    u64 content_gen = 1;       ///< bumped on every GPU/CPU write for whole-image CopyElide
+    u64 copied_from_uid = 0;   ///< source image_uid of last whole-image CopyImage (0 if mutated)
+    u64 copied_from_gen = 0;   ///< source content_gen at last whole-image CopyImage
+    void InvalidateCopySource() noexcept {
+        ++content_gen;
+        copied_from_uid = 0;
+        copied_from_gen = 0;
+    }
     struct BackingImage;
     BackingImage* backing{};
     struct MovableAtomicU64 {
@@ -238,6 +246,23 @@ struct Image {
         boost::container::small_vector<ImageViewId, 4> image_view_ids;
         u32 last_view = 0; ///< index of the view FindView returned last
         u32 num_samples;
+        /// B2 (M1-3): Pending full-subresource clear deferred until the next render pass
+        /// (consumed as VK_ATTACHMENT_LOAD_OP_CLEAR) or flushed automatically by Runtime::Transit.
+        struct PendingClear {
+            enum class Kind : u8 { None = 0, Color = 1, DepthStencil = 2 };
+            Kind kind = Kind::None;
+            u8 ds_aspect_mask = 0; ///< bit 0 = depth, bit 1 = stencil
+            u16 base_level = 0;
+            u16 base_layer = 0;
+            u16 level_count = 0;
+            u16 layer_count = 0;
+            std::array<u32, 4> color{};
+            float depth = 0.0f;
+            u32 stencil = 0u;
+        } pending_clear{};
+        [[nodiscard]] bool HasPendingClear() const noexcept {
+            return pending_clear.kind != PendingClear::Kind::None;
+        }
     };
     std::deque<BackingImage> backing_images;
     boost::container::static_vector<u64, 16> mip_hashes{};

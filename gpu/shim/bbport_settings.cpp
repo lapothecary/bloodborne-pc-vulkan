@@ -2,6 +2,7 @@
 #include "bbport_settings.h"
 #include "bbport_frame_rate.h"
 #include "bbport_system_info.h"
+#include "common/thread.h"
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Waddress"
@@ -2064,9 +2065,11 @@ void StartExternalWatcher() {
     external_watcher_stop = false;
     const std::string ini_path{Path()};
     external_watcher_thread = std::thread([ini_path] {
+        Common::SetCurrentThreadName("bb:IniWatch");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
         std::unique_lock lock{external_watcher_mutex};
         while (!external_watcher_stop) {
-            external_watcher_cv.wait_for(lock, std::chrono::milliseconds(500),
+            external_watcher_cv.wait_for(lock, std::chrono::milliseconds(2000),
                                          [] { return external_watcher_stop; });
             if (external_watcher_stop) {
                 break;

@@ -419,9 +419,6 @@ struct StageSpecialization {
                 continue;
             }
             cur_any_bit = true;
-            if (!buffers_match_size || !start_ok) [[unlikely]] {
-                return false;
-            }
             const u32 stride = sharp.GetStride();
             const bool is_paged =
                 paged_enabled &&
@@ -461,9 +458,6 @@ struct StageSpecialization {
                 continue;
             }
             cur_any_bit = true;
-            if (!images_match_size || !start_ok) [[unlikely]] {
-                return false;
-            }
             ImageSpecialization ispec{};
             ispec.type = sharp.GetViewType(desc.is_array);
             ispec.is_integer = ::Gcn::IsInteger(sharp.GetNumberFmt());
@@ -484,7 +478,7 @@ struct StageSpecialization {
         if (bitset.none() && !cur_any_bit && !has_any_resources) {
             return true;
         }
-        if (!start_ok || !buffers_match_size || !images_match_size || !samplers_match_size) {
+        if (!start_ok) {
             return false;
         }
         for (size_t i = 0; i < cur_info.samplers.size(); ++i) {

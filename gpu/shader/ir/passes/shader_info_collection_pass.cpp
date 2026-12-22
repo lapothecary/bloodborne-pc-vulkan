@@ -136,6 +136,8 @@ void Visit(Info& info, const IR::Inst& inst) {
         break;
     case Opcode::DataAppend:
     case Opcode::DataConsume:
+        info.uses_group_ballot = true;
+        break;
     case Opcode::Ballot:
     case Opcode::InverseBallot:
     case Opcode::BallotFindLsb:

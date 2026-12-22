@@ -55,7 +55,34 @@ void Translator::V_MUL_F32(const GcnInst& inst) {
 
 /// Legacy multiply helper: 0 times anything (even Inf or NaN) is +0.
 IR::F32 Translator::LegacyMulF32(const IR::F32& src0, const IR::F32& src1) {
+    if (src0 == src1) {
+        // x * x never pairs 0 with Inf/NaN, and (-0)*(-0) == +0: plain IEEE FPMul is exact.
+        return ir.FPMul(src0, src1);
+    }
+    const auto is_imm_zero = [](const IR::F32& v) {
+        return v.IsImmediate() && v.Type() == IR::Type::F32 && v.F32() == 0.0f;
+    };
+    const auto is_imm_finite_nonzero = [](const IR::F32& v) {
+        if (!v.IsImmediate() || v.Type() != IR::Type::F32) {
+            return false;
+        }
+        const float f = v.F32();
+        return f != 0.0f && std::isfinite(f);
+    };
     const IR::F32 zero{ir.Imm32(0.0f)};
+    if (is_imm_zero(src0) || is_imm_zero(src1)) {
+        return zero;
+    }
+    if (is_imm_finite_nonzero(src0) || is_imm_finite_nonzero(src1)) {
+        return ir.FPMul(src0, src1);
+    }
+    if (profile.prefer_legacy_mul_nmin) {
+        // Mesa RADV ACO matches NMin(FAbs(a), FAbs(b)) == 0.0f ? 0.0f : a * b to one native
+        // v_mul_legacy_f32. NMin picks the non-NaN operand so 0 * NaN still yields +0.
+        const IR::F32 min_abs{ir.FPMin(IR::F32{ir.FPAbs(src0)}, IR::F32{ir.FPAbs(src1)})};
+        const IR::U1 either_zero{ir.FPEqual(min_abs, zero)};
+        return IR::F32{ir.Select(either_zero, zero, ir.FPMul(src0, src1))};
+    }
     const IR::U1 src0_zero{ir.FPEqual(src0, zero)};
     const IR::U1 src1_zero{ir.FPEqual(src1, zero)};
     const IR::U1 either_zero{ir.LogicalOr(src0_zero, src1_zero)};

@@ -15,6 +15,7 @@
 #include <mutex>
 #include "render/raster_internal.h"
 #include "render/vk_portrait_studio.h"
+#include "shader/backend/spirv/native_shaders.h"
 #include "textures/direct_textures.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -592,6 +593,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     boost::container::small_vector<vk::ImageView, 16> direct_portrait_views;
     const bool sample_proxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
                                 !on_helper && scene_targets->Reduced();
+    const bool stage_proxy_safe =
+        sample_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
     // An invalid T# binds a null descriptor.
     const auto bind_null = [&] {
         image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
@@ -731,7 +734,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         if (num_bindings == 0u) [[unlikely]] {
             break;
         }
-        const bool norm_candidate = num_bindings == 1 && !image_desc.needs_native &&
+        const bool eff_needs_native = image_desc.needs_native && !stage_proxy_safe;
+        const bool norm_candidate = num_bindings == 1 && !eff_needs_native &&
                                     !image_desc.is_written &&
                                     mip_fallback_mode == Shader::MipStorageFallbackMode::None;
         const bool proxy_candidate = sample_proxies && norm_candidate;
@@ -1034,14 +1038,18 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
 
             // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
-            // no resample to the native size (the native image is not touched).
+            // no resample to the native size (the native image is not touched). Read-only depth
+            // attachments can simultaneously sample the same depth proxy in DepthStencilReadOnly.
+            const bool depth_ro_target =
+                binding.is_target && image.info.props.is_depth &&
+                !Regs().depth_control.depth_write_enable && !Regs().WritesStencil();
             if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
-                !binding.is_target &&
+                (!binding.is_target || depth_ro_target) &&
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
                 if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
                     image.usage.texture = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
-                    if (set_ok && binding_index < resolved.size()) {
+                    if (set_ok && !binding.is_target && binding_index < resolved.size()) {
                         resolved[binding_index] = {image_id, true, false, proxy->view,
                                                    image.backing, image.image_uid,
                                                    desc.view_info.range};
@@ -1367,12 +1375,20 @@ void Rasterizer::BindNativeTextures(
         const u64 cur_reg_gen = texture_cache.RegistryGeneration();
         const u8 cur_tick8 = static_cast<u8>(scheduler.CurrentTick());
         const bool reduced_proxies = scene_targets && scene_targets->Reduced();
+        const bool stage_proxy_safe =
+            reduced_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
         const bool prompts_active = prompts && prompts->Active();
         const u8 tq_bits = static_cast<u8>(
             std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
             << 4);
         bool fast_ok = true;
         for (u32 i = 0; i < stage_img_cnt; ++i) {
+            if (i + 1u < stage_img_cnt) {
+                const u16 next_uid = static_cast<u16>(srvs[i + 1u].dw7_tag & 0xFFFFu);
+                if (next_uid != 0u) {
+                    __builtin_prefetch(&native_srv_fast_cache[next_uid], 0, 3);
+                }
+            }
             const auto& sb = srvs[i];
             const u32 dw7 = sb.dw7_tag;
             const u16 uid = static_cast<u16>(dw7 & 0xFFFFu);
@@ -1462,8 +1478,10 @@ void Rasterizer::BindNativeTextures(
                         prompts_active &&
                         (img.prompt_icon || img.prompt_atlas || img.MaybePromptIcon());
                     const bool proxy_bypass =
-                        reduced_proxies && !res.needs_native && img.scene_proxy;
+                        reduced_proxies && !(res.needs_native && !stage_proxy_safe) &&
+                        img.scene_proxy;
                     if (img.image_uid == slow.found_uid && img.backing &&
+                        !img.backing->HasPendingClear() &&
                         img.backing == slow.view_memo.backing && !img.binding.needs_rebind &&
                         !img.binding.is_target && !prompt_bypass && !proxy_bypass &&
                         !VideoCore::True(img.flags & BadTier2Flags) &&
@@ -1616,6 +1634,8 @@ void Rasterizer::BindDirectTextures(
             const u64 cur_reg_gen = texture_cache.RegistryGeneration();
             const u8 cur_tick8 = static_cast<u8>(scheduler.CurrentTick());
             const bool reduced_proxies = scene_targets && scene_targets->Reduced();
+            const bool stage_proxy_safe =
+                reduced_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
             const bool prompts_active = prompts && prompts->Active();
             const u8 tq_bits = static_cast<u8>(
                 std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
@@ -1766,8 +1786,10 @@ void Rasterizer::BindDirectTextures(
                             prompts_active &&
                             (img.prompt_icon || img.prompt_atlas || img.MaybePromptIcon());
                         const bool proxy_bypass =
-                            reduced_proxies && !res.needs_native && img.scene_proxy;
+                            reduced_proxies && !(res.needs_native && !stage_proxy_safe) &&
+                            img.scene_proxy;
                         if (img.image_uid == slow.found_uid && img.backing &&
+                            !img.backing->HasPendingClear() &&
                             img.backing == slow.view_memo.backing && !img.binding.needs_rebind &&
                             !img.binding.is_target && !prompt_bypass && !proxy_bypass &&
                             !VideoCore::True(img.flags & BadTier2Flags) &&
@@ -2445,7 +2467,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* image
             continue;
         }
         auto& image = texture_cache.GetImageUntouched(entry.id);
-        if (entry.immutable_ro &&
+        if (entry.immutable_ro && !image.backing->HasPendingClear() &&
             image.backing->subresource_states.empty() &&
             image.backing->state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
             image.backing->state.access_mask == vk::AccessFlagBits2::eShaderRead) {

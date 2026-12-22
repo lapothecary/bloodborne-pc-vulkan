@@ -1047,6 +1047,19 @@ bool HasNativeShader(u64 pgm_hash) noexcept {
     return NativeShaderName(pgm_hash) != nullptr;
 }
 
+bool IsNativeProxySafeShader(u64 pgm_hash) noexcept {
+    if (!NativeShadersEnabled() || NativeShadersCustomRange()) {
+        return false;
+    }
+    // `ps_38d65b32` (gamma LUT1D display pass) uses integer `texelFetch(fs_img0, coord, 0)` on
+    // the post-upscale output image; every other native GLSL shader samples scene targets strictly
+    // via normalized UVs (`texture`/`textureLod`) or dynamic `textureSize`.
+    if (pgm_hash == 0x0000000038d65b32ULL) {
+        return false;
+    }
+    return HasNativeShader(pgm_hash);
+}
+
 const char* NativeShaderName(u64 pgm_hash) noexcept {
     static const std::unordered_map<u64, const char*> names = [] {
         std::unordered_map<u64, const char*> m;

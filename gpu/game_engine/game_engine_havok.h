@@ -45,7 +45,8 @@ extern "C" {
 void PS4_SYSV_ABI GameEngine_HavokCloth_PreCM(void* task, void* step_arg) noexcept;
 void PS4_SYSV_ABI GameEngine_HavokCloth_PostCM(void* task, void* step_arg) noexcept;
 void PS4_SYSV_ABI GameEngine_HavokCloth_FinishWait(void* task, void* step_arg) noexcept;
-void PS4_SYSV_ABI GameEngine_ClothModelIns_Thread(void* obj) noexcept;
+void PS4_SYSV_ABI GameEngine_ClothModelIns_Thread(void* obj, void* a2, void* a3, void* a4,
+                                                  void* a5, void* a6) noexcept;
 void PS4_SYSV_ABI GameEngine_ClothMgr_Pre(void* cloth_mgr, void* step_arg) noexcept;
 void PS4_SYSV_ABI GameEngine_ClothMgr_Post(void* cloth_mgr) noexcept;
 void PS4_SYSV_ABI GameEngine_ClothWorld_PostStep(void* cloth_world) noexcept;

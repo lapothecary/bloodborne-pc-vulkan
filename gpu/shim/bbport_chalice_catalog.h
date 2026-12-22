@@ -105,12 +105,13 @@ struct JsonVal {
     double num = 0.0;
     std::string str;
     std::vector<JsonVal> arr;
-    std::vector<std::pair<std::string, JsonVal>> obj;
+    std::vector<std::string> obj_keys;
+    std::vector<JsonVal> obj_vals;
 
     const JsonVal* Find(std::string_view key) const {
         if (type != Object) return nullptr;
-        for (const auto& [k, v] : obj) {
-            if (k == key) return &v;
+        for (size_t i = 0; i < obj_keys.size(); ++i) {
+            if (obj_keys[i] == key) return &obj_vals[i];
         }
         return nullptr;
     }
@@ -238,7 +239,8 @@ private:
                 ++pos_;
                 JsonVal val;
                 if (!ParseValue(val, depth + 1)) return false;
-                out.obj.emplace_back(std::move(key), std::move(val));
+                out.obj_keys.emplace_back(std::move(key));
+                out.obj_vals.emplace_back(std::move(val));
                 SkipWs();
                 if (pos_ < s_.size() && s_[pos_] == ',') {
                     ++pos_;

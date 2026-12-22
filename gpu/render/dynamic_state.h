@@ -155,28 +155,60 @@ public:
     /// emitted. Unsupported states are dropped; a disabled test's parameters stay pending.
     template <typename Emit>
     void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
-                    bool feedback_loop_supported, Emit&& emit) {
+                    bool feedback_loop_supported, bool depth_clamp_enable_supported,
+                    Emit&& emit) {
         using Face = vk::StencilFaceFlagBits;
         const u32 pending = dirty & ~Deferred();
         if (pending == 0) {
             return;
         }
         const auto changed = [&](Bit bit) { return (pending & bit) != 0; };
-        if (changed(ViewportsBit)) {
-            emit([v = viewports](vk::CommandBuffer c) {
-                c.setViewportWithCount(v);
-                if (DynCheck::Enabled()) {
-                    DynCheck::SetViewports(c, v, "cache");
+        const bool vp_dirty = changed(ViewportsBit);
+        const bool sc_dirty = changed(ScissorsBit);
+        if (vp_dirty && sc_dirty && viewports.size() == 1 && scissors.size() == 1) [[likely]] {
+            emit([vp = viewports[0], sc = scissors[0]](vk::CommandBuffer c) {
+                c.setViewportWithCount(vp);
+                c.setScissorWithCount(sc);
+                if (DynCheck::Enabled()) [[unlikely]] {
+                    DynCheck::SetViewports(c, Viewports{vp}, "cache");
+                    DynCheck::Set(c, Scissors{sc}, "cache");
                 }
             });
-        }
-        if (changed(ScissorsBit)) {
-            emit([v = scissors](vk::CommandBuffer c) {
-                c.setScissorWithCount(v);
-                if (DynCheck::Enabled()) {
-                    DynCheck::Set(c, v, "cache");
+        } else {
+            if (vp_dirty) {
+                if (viewports.size() == 1) [[likely]] {
+                    emit([vp = viewports[0]](vk::CommandBuffer c) {
+                        c.setViewportWithCount(vp);
+                        if (DynCheck::Enabled()) [[unlikely]] {
+                            DynCheck::SetViewports(c, Viewports{vp}, "cache");
+                        }
+                    });
+                } else {
+                    emit([v = viewports](vk::CommandBuffer c) {
+                        c.setViewportWithCount(v);
+                        if (DynCheck::Enabled()) [[unlikely]] {
+                            DynCheck::SetViewports(c, v, "cache");
+                        }
+                    });
                 }
-            });
+            }
+            if (sc_dirty) {
+                if (scissors.size() == 1) [[likely]] {
+                    emit([sc = scissors[0]](vk::CommandBuffer c) {
+                        c.setScissorWithCount(sc);
+                        if (DynCheck::Enabled()) [[unlikely]] {
+                            DynCheck::Set(c, Scissors{sc}, "cache");
+                        }
+                    });
+                } else {
+                    emit([v = scissors](vk::CommandBuffer c) {
+                        c.setScissorWithCount(v);
+                        if (DynCheck::Enabled()) [[unlikely]] {
+                            DynCheck::Set(c, v, "cache");
+                        }
+                    });
+                }
+            }
         }
         if (changed(DepthTestBit)) {
             emit([v = depth_test](vk::CommandBuffer c) { c.setDepthTestEnable(v); });
@@ -263,6 +295,9 @@ public:
                                                        : vk::ImageAspectFlagBits::eNone);
             });
         }
+        if (changed(DepthClampEnableBit) && depth_clamp_enable_supported) {
+            emit([v = depth_clamp_enable](vk::CommandBuffer c) { c.setDepthClampEnableEXT(v); });
+        }
         dirty &= ~pending;
     }
 
@@ -342,6 +377,9 @@ public:
     void SetAttachmentFeedbackLoopEnabled(bool v) {
         Update(feedback_loop, v, FeedbackLoopBit);
     }
+    void SetDepthClampEnable(bool v) {
+        Update(depth_clamp_enable, v, DepthClampEnableBit);
+    }
 
 private:
     enum Bit : u32 {
@@ -371,8 +409,9 @@ private:
         ColorWriteMasksBit = 1u << 23,
         LineWidthBit = 1u << 24,
         FeedbackLoopBit = 1u << 25,
+        DepthClampEnableBit = 1u << 26,
     };
-    static constexpr u32 AllBits = (1u << 26) - 1;
+    static constexpr u32 AllBits = (1u << 27) - 1;
     static constexpr u32 StencilParameters = StencilFrontOpsBit | StencilBackOpsBit |
                                              StencilFrontRefBit | StencilBackRefBit |
                                              StencilFrontWriteBit | StencilBackWriteBit |
@@ -426,6 +465,7 @@ private:
     ColorWriteMasks color_write_masks{};
     float line_width = 0.0f;
     bool feedback_loop = false;
+    bool depth_clamp_enable = false;
 };
 
 } // namespace Vulkan

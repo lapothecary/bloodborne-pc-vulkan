@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
 
+#include "bbport_toggles.h"
 #include "bbport_write_log.h"
 #include "bbport_gnm_hooks.h"
 #include "core/emulator_settings.h"
@@ -73,7 +74,9 @@ void NoteLabel(LabelStep step, u64 address, u64 value, u32 bytes) {
     record.value = value;
     record.bytes = bytes;
     record.step = step;
-    record.when_ns.store(NowNs(), std::memory_order_release);
+    // Skip steady_clock::now() on the ~170k/s label hot path unless BB_FRAME_STATS=1;
+    // sentinel value 1 still preserves full ring history for StallWatch hang dumps.
+    record.when_ns.store(BbStats::enabled ? NowNs() : 1ULL, std::memory_order_release);
 }
 
 bool ReadGuest(const void* address, void* out, u32 bytes) {
@@ -106,8 +109,11 @@ std::string RecentLabels(size_t count) {
         const u32 bytes = std::min<u32>(record.bytes, 8);
         const bool readable =
             ReadGuest(reinterpret_cast<const void*>(record.address), &current, bytes);
-        out += fmt::format("  {:>8.1f} ms ago  {:<18} {:#x} = {:#x}{}\n",
-                           double(now - when) / 1e6, steps[u32(record.step) % 5], record.address,
+        const std::string age =
+            (when > 1ULL && now >= when) ? fmt::format("{:>8.1f} ms ago", double(now - when) / 1e6)
+                                         : std::string("      -- ms ago");
+        out += fmt::format("  {}  {:<18} {:#x} = {:#x}{}\n",
+                           age, steps[u32(record.step) % 5], record.address,
                            record.value,
                            !readable ? " (memory unreadable now)"
                            : current != (bytes == 8 ? record.value : record.value & 0xFFFFFFFFull)

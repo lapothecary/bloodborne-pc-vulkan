@@ -1282,7 +1282,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             if (const char* env = std::getenv("BB_RESOLVE_WORKERS")) {
                 return u32(std::clamp(std::atoi(env), 0, 4));
             }
-            return BbThreads::Available() >= 8 ? 1u : 0u;
+            // Spawn bb:Resolve0 only on >=12 logical threads (6c/12t+, 8c/16t+, 16c/32t) so
+            // 4c/8t handhelds (Steam Deck) and 6c/6t CPUs avoid an extra contending worker thread.
+            return BbThreads::Available() >= 12 ? 1u : 0u;
         }();
         if (resolvers != 0) {
             for (u32 i = 0; i < resolvers; ++i) {
@@ -1302,8 +1304,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         native_consumer = std::make_unique<NativeStreamConsumer>();
         std::printf("GPU: Unified 2-pipeline Native Vulkan mode active (BB_UNIFIED_PIPE=1, zero Stage A/B split)\n");
     }
-    // bbport: this thread joins the texture binding helper before it changes image state.
-    runtime.SetImageAccessHook(&JoinBindHelper, this);
+    // bbport: only attach JoinBindHelper when BB_TEXTURE_HELPER=1 enabled a worker thread;
+    // leaving image_access_hook null eliminates an indirect call + TLS check on every image access.
+    if (bind_helper.Available()) [[unlikely]] {
+        runtime.SetImageAccessHook(&JoinBindHelper, this);
+    }
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
@@ -4043,7 +4048,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     if (bilateral_blur->TryDispatch(src_id, src_tsharp.base_level,
                                                     src_tsharp.base_array, cb_descs[0].first,
                                                     cb0_range.base.level, cb0_range.base.layer,
-                                                    cb_p, cb_sz, is_nearest)) {
+                                                    cb_p, cb_sz, is_nearest, scene_targets.get())) {
                         ResetBindings(true);
                         draw_inputs.pipeline = nullptr;
                         return;
@@ -4178,11 +4183,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                             if (!img || !img->backing || img->info.props.is_depth) {
                                 continue;
                             }
-                            bool owns = false;
-                            for (const auto vid : img->backing->image_view_ids) {
-                                if (*texture_cache.GetImageView(vid).image_view == nrm_view) {
-                                    owns = true;
-                                    break;
+                            bool owns = scene_targets &&
+                                        scene_targets->OwnsView(img->image_uid, nrm_view);
+                            if (!owns) {
+                                for (const auto vid : img->backing->image_view_ids) {
+                                    if (*texture_cache.GetImageView(vid).image_view == nrm_view) {
+                                        owns = true;
+                                        break;
+                                    }
                                 }
                             }
                             if (owns) {
@@ -4254,11 +4262,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                             if (!img || !img->backing) {
                                 continue;
                             }
-                            bool owns = false;
-                            for (const auto vid : img->backing->image_view_ids) {
-                                if (*texture_cache.GetImageView(vid).image_view == depth_view) {
-                                    owns = true;
-                                    break;
+                            bool owns = scene_targets &&
+                                        scene_targets->OwnsView(img->image_uid, depth_view);
+                            if (!owns) {
+                                for (const auto vid : img->backing->image_view_ids) {
+                                    if (*texture_cache.GetImageView(vid).image_view == depth_view) {
+                                        owns = true;
+                                        break;
+                                    }
                                 }
                             }
                             if (owns) {
@@ -5044,7 +5055,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     bool csm_norm_flushed = false;
     const bool use_csm_norm = PrepareCsmNormalShadow(pipeline, state, csm_norm_flushed);
-    EmitVertexBuffers();
+    EmitVertexBuffers(pipeline->Handle());
     if (is_indexed) {
         BB_SECTION(BDrawEmit);
         EmitIndexBuffer();
@@ -5256,6 +5267,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     if (!img || !img->backing || img->info.props.is_depth) {
                         return false;
                     }
+                    if (scene_targets && scene_targets->OwnsView(img->image_uid, target_view)) {
+                        target_layout = scene_targets->PrepareSample(*img, 0u);
+                        return true;
+                    }
                     bool owns = false;
                     for (const auto vid : img->backing->image_view_ids) {
                         if (*texture_cache.GetImageView(vid).image_view == target_view) {
@@ -5363,8 +5378,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
                 native_ssr_inputs.valid = false;
             }
-            if (BbSettings::NativePostFxActive() &&
-                s.fire_heat_haze.load(std::memory_order_relaxed)) {
+            const bool bloom_haze_active =
+                BbSettings::NativePostFxActive() &&
+                s.effects[7].load(std::memory_order_relaxed) &&
+                (s.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f) &&
+                s.fire_heat_haze.load(std::memory_order_relaxed);
+            if (bloom_haze_active) {
                 native_postfx->InvalidateOpaqueHdr();
                 heat_haze_capture_armed = true;
             } else {
@@ -6236,11 +6255,14 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
                 if (!img || !img->backing) {
                     continue;
                 }
-                bool owns = false;
-                for (const auto vid : img->backing->image_view_ids) {
-                    if (*texture_cache.GetImageView(vid).image_view == ps_imgs[k]) {
-                        owns = true;
-                        break;
+                bool owns = scene_targets &&
+                            scene_targets->OwnsView(img->image_uid, ps_imgs[k]);
+                if (!owns) {
+                    for (const auto vid : img->backing->image_view_ids) {
+                        if (*texture_cache.GetImageView(vid).image_view == ps_imgs[k]) {
+                            owns = true;
+                            break;
+                        }
                     }
                 }
                 if (owns) {
@@ -7057,8 +7079,10 @@ u64 Rasterizer::Flush() {
         direct_buffers.ProcessEvents(memory);
     }
     PublishSignals(); // the recording thread's (it is idle here, or this is it)
-    last_flush_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                        std::memory_order_relaxed);
+    if (HonestLabels()) [[unlikely]] {
+        last_flush_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                            std::memory_order_relaxed);
+    }
     const u64 current_tick = scheduler.CurrentTick();
     SubmitInfo info{};
     scheduler.Flush(info);
@@ -7161,7 +7185,14 @@ void Rasterizer::OnSubmit() {
     }
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
-    runtime.TickFrame();
+    {
+        static u32 last_staging_tick_frame = ~0u;
+        const u32 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        if (cur_frame != last_staging_tick_frame) {
+            last_staging_tick_frame = cur_frame;
+            runtime.TickFrame();
+        }
+    }
     if (const u64 first_draw_ns = g_frame_first_draw_ns.exchange(0, std::memory_order_relaxed);
         first_draw_ns != 0) {
         const u64 now = SteadyNowNs();

@@ -92,6 +92,9 @@ void Scheduler::ProducerScope::Leave() noexcept {
 
 namespace {
 
+std::mutex g_primary_gfx_sched_mu;
+Scheduler* g_primary_gfx_sched = nullptr;
+
 /// Vulkan recording threads: BB_VK_RECORD_THREADS, default 1. A single unified recording
 /// stream preserves `GfxPushStateTracker` push-descriptor delta deduplication across the whole
 /// frame (`DscSav: 54-62%` vs `28%` when fragmented across 48 KiB multi-thread segments).
@@ -163,9 +166,20 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording, bool use
     }
     AllocateWorkerCommandBuffers();
     priority_ops_thread = std::jthread(std::bind_front(&Scheduler::PriorityOpsThread, this));
+    if (threaded_recording) {
+        std::scoped_lock lk{g_primary_gfx_sched_mu};
+        g_primary_gfx_sched = this;
+    }
 }
 
 Scheduler::~Scheduler() {
+    {
+        std::scoped_lock lk{g_primary_gfx_sched_mu};
+        if (g_primary_gfx_sched == this) {
+            g_primary_gfx_sched = nullptr;
+        }
+    }
+    present_order_gate.Disable();
     if (!workers.empty()) {
         SyncRecording();
         for (auto& worker : workers) {
@@ -175,6 +189,37 @@ Scheduler::~Scheduler() {
             worker->thread.join();
         }
     }
+    if (pending_submits_thread.joinable()) {
+        DrainPendingSubmits();
+        pending_submits_thread.request_stop();
+        pending_submits_cv.notify_all();
+        pending_submits_thread.join();
+    }
+}
+
+bool Scheduler::WaitOneActiveGpuStep() noexcept {
+    static const bool kEnabled = [] {
+        const char* env = std::getenv("BB_GPU_HEAP_STEP_WAIT");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    if (!kEnabled) {
+        return false;
+    }
+    std::unique_lock lk{g_primary_gfx_sched_mu};
+    Scheduler* sched = g_primary_gfx_sched;
+    if (!sched) {
+        return false;
+    }
+    const u64 cur = sched->work_semaphore.CurrentTick();
+    sched->work_semaphore.Refresh();
+    const u64 done = sched->work_semaphore.KnownGpuTick();
+    if (done + 1u < cur) {
+        return sched->work_semaphore.WaitTimeout(done + 1u, 25'000'000ULL);
+    }
+    // No GPU submission currently in flight (deferred frees may still be queued in DrawPipe).
+    lk.unlock();
+    std::this_thread::sleep_for(std::chrono::microseconds(250));
+    return true;
 }
 
 void Scheduler::BeginRendering(const RenderState& state, u8 color_dont_care_mask) {
@@ -659,6 +704,7 @@ void Scheduler::FlushReorderBuckets() {
 
 void Scheduler::KickRecording(bool force) {
     ProducerScope producer{*this, "KickRecording"};
+    draws_since_kick = 0;
     if (workers.empty()) {
         return;
     }
@@ -750,15 +796,34 @@ void Scheduler::HandOver() {
     if (!commands && !ordered) {
         return;
     }
-    // The chunks that take the current ones' places, taken first (AcquireChunk locks
-    // recorder_mutex) and swapped in below: record_chunk and ordered_chunk are never null, not
-    // even for a fault handler recording on this thread meanwhile (issue #100).
-    std::unique_ptr<RecordChunk> next_record = record_chunk->Empty() ? nullptr : AcquireChunk();
-    std::unique_ptr<RecordChunk> next_ordered = ordered_chunk->Empty() ? nullptr : AcquireChunk();
+    const bool need_next_record = !record_chunk->Empty();
+    const bool need_next_ordered = !ordered_chunk->Empty();
     Worker& worker = *workers[current_segment % workers.size()];
     bool wake = false;
     {
-        std::scoped_lock lk{recorder_mutex};
+        // S5-1: Merge free_chunks pop + queue handoff under ONE `recorder_mutex` lock (cuts
+        // 2-3 locks/HandOver to 1 while keeping `record_chunk`/`ordered_chunk` always non-null).
+        std::unique_ptr<RecordChunk> next_record;
+        std::unique_ptr<RecordChunk> next_ordered;
+        std::unique_lock lk{recorder_mutex};
+        if (need_next_record && !free_chunks.empty()) {
+            next_record = std::move(free_chunks.back());
+            free_chunks.pop_back();
+        }
+        if (need_next_ordered && !free_chunks.empty()) {
+            next_ordered = std::move(free_chunks.back());
+            free_chunks.pop_back();
+        }
+        if ((need_next_record && !next_record) || (need_next_ordered && !next_ordered)) [[unlikely]] {
+            lk.unlock();
+            if (need_next_record && !next_record) {
+                next_record = std::make_unique<RecordChunk>();
+            }
+            if (need_next_ordered && !next_ordered) {
+                next_ordered = std::make_unique<RecordChunk>();
+            }
+            lk.lock();
+        }
         if (commands) {
             for (auto& chunk : full_chunks) {
                 chunk->segment = current_segment;
@@ -843,7 +908,11 @@ void Scheduler::SyncRecording() {
     BbSections::PauseADecodeScope pause_decode;
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
-    recorder_idle_cv.wait(lk, [this] { return RecordingIdle(); });
+    if (!RecordingIdle()) {
+        ++recorder_idle_waiters;
+        recorder_idle_cv.wait(lk, [this] { return RecordingIdle(); });
+        --recorder_idle_waiters;
+    }
 }
 
 void Scheduler::EnterDirectMode() {
@@ -950,22 +1019,26 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
         // chunk usually follows within microseconds, and a sleeping thread costs the producer
         // a wake-up syscall per kick. Keep the default tight (20 us) so inter-chunk and
         // inter-frame gaps do not burn ~1.6 ms/frame of empty PAUSE loops on bb:VkRecorder.
-        if (active_worker.load(std::memory_order_relaxed) == index) {
+        if (active_worker.load(std::memory_order_relaxed) == index &&
+            worker.queued.load(std::memory_order_acquire) == 0 &&
+            ordered_queued.load(std::memory_order_acquire) == 0) {
             static const auto spin_time = std::chrono::microseconds([] {
                 if (const char* env = std::getenv("BB_RECORDER_SPIN_US")) {
                     return std::max(0, std::atoi(env));
                 }
-                return 10;
+                return BbThreads::Available() <= 8u ? 2 : 16;
             }());
-            const auto spin_until = std::chrono::steady_clock::now() + spin_time;
-            for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
-                                ordered_queued.load(std::memory_order_acquire) == 0;
-                 ++spins) {
-                __builtin_ia32_pause();
-                // The clock is read every 256 pauses, not per iteration.
-                if (!(spins & 255) &&
-                    (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
-                    break;
+            if (spin_time.count() > 0) {
+                const auto spin_until = std::chrono::steady_clock::now() + spin_time;
+                for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
+                                    ordered_queued.load(std::memory_order_acquire) == 0;
+                     ++spins) {
+                    __builtin_ia32_pause();
+                    // The clock is read every 256 pauses, not per iteration.
+                    if (!(spins & 255) &&
+                        (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
+                        break;
+                    }
                 }
             }
         }
@@ -1018,7 +1091,9 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             }
             ordered.clear();
             ordered_running = false;
-            recorder_idle_cv.notify_all();
+            if (recorder_idle_waiters != 0u) [[unlikely]] {
+                recorder_idle_cv.notify_all();
+            }
             continue;
         }
         // The segment's command buffer is begun by the first chunk; it is ended at the
@@ -1039,7 +1114,7 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             }
             local_chunks.clear();
             worker.busy = false;
-            if (worker.queue.empty() || OrderedReady()) {
+            if (recorder_idle_waiters != 0u && (worker.queue.empty() || OrderedReady())) [[unlikely]] {
                 recorder_idle_cv.notify_all();
             }
         }
@@ -1277,7 +1352,10 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     info.AddSignal(work_semaphore.Handle(), tick);
     QueueSubmit({cmdbufs.data(), count}, info);
     submitted_tick.store(tick, std::memory_order_release);
-    Common::AtomicNotifyAll(submitted_tick);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (submitted_waiters.load(std::memory_order_relaxed) != 0u) [[unlikely]] {
+        Common::AtomicNotifyAll(submitted_tick);
+    }
     // No semaphore query here (an ioctl per submission): PopPendingOperations asks when an
     // operation waits, the GPU signal thread on every fence.
     AllocateWorkerCommandBuffers();
@@ -1338,34 +1416,210 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
     RecordOrdered(
         [this, submitted = batch, info = std::move(info), tick, req_present_seq]() mutable {
             BbCopy::WaitAsync();
-            if (req_present_seq != 0) {
-                present_order_gate.WaitUntilSubmitted(
-                    req_present_seq, BbStats::loading_burst.load(std::memory_order_relaxed));
-            }
-            std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
+            std::array<vk::CommandBuffer, MaxSegments> cmdbufs{};
             u32 count = 0;
             for (const auto cmdbuf : submitted->segments) {
                 if (cmdbuf) {
                     cmdbufs[count++] = cmdbuf;
                 }
             }
+            const bool bypass = BbStats::loading_burst.load(std::memory_order_relaxed);
+            const bool gate_ready =
+                (req_present_seq == 0) || present_order_gate.IsSatisfied(req_present_seq, bypass);
+            bool run_inline = false;
             {
-                std::unique_lock<std::mutex> lk;
-                if (!uses_dedicated_present_queue) {
-                    lk = std::unique_lock<std::mutex>{submit_mutex};
+                std::scoped_lock lk{pending_submits_mutex};
+                if (pending_submits.empty() && !pending_submits_busy && gate_ready) {
+                    // Fast path: no prior gated submits pending and gate is already open — submit
+                    // inline on `bb:VkRecorder` with zero wakeup / thread hop (ordered_running=true
+                    // guarantees no concurrent ordered producer can enqueue behind us).
+                    run_inline = true;
+                } else {
+                    // Gate is still closed (e.g. Windows AMD uncapped post-KHR hold) or an earlier
+                    // batch is still queued: hand the already-recorded command buffers off to
+                    // `bb:VkSubmit` so `bb:VkRecorder` never stalls mid-frame recording Subm #2/#3.
+                    pending_submits.push_back(PendingSubmit{
+                        .submitted = submitted,
+                        .cmdbufs = cmdbufs,
+                        .count = count,
+                        .info = std::move(info),
+                        .tick = tick,
+                        .req_present_seq = req_present_seq,
+                    });
+                    if (!pending_submits_thread.joinable()) {
+                        pending_submits_thread =
+                            std::jthread(std::bind_front(&Scheduler::AsyncSubmitThread, this));
+                    }
+                    pending_submits_cv.notify_one();
                 }
-                QueueSubmit({cmdbufs.data(), count}, info);
             }
-            BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
-            submitted_tick.store(tick, std::memory_order_release);
-            Common::AtomicNotifyAll(submitted_tick);
-            std::scoped_lock lk{recorder_mutex};
-            free_batches.push_back(submitted);
+            if (run_inline) {
+                ExecutePreparedSubmit(submitted, {cmdbufs.data(), count}, info, tick);
+            }
         });
     KickRecording(true);
     AllocateWorkerCommandBuffers();
     CarryResume(false);
     PopPendingOperations();
+}
+
+void Scheduler::ExecutePreparedSubmit(SubmissionBatch* submitted,
+                                      std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
+                                      u64 tick) {
+    const std::array<SubmissionBatch*, 1> single{submitted};
+    ExecutePreparedSubmits(single, cmdbufs, info, tick);
+}
+
+void Scheduler::ExecutePreparedSubmits(std::span<SubmissionBatch* const> submitted_batches,
+                                       std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info,
+                                       u64 tick) {
+    {
+        std::unique_lock<std::mutex> lk;
+        if (!uses_dedicated_present_queue) {
+            lk = std::unique_lock<std::mutex>{submit_mutex};
+        }
+        QueueSubmit(cmdbufs, info);
+    }
+    BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2); // the actual vkQueueSubmit
+    submitted_tick.store(tick, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (submitted_waiters.load(std::memory_order_relaxed) != 0u) [[unlikely]] {
+        Common::AtomicNotifyAll(submitted_tick);
+    }
+    std::scoped_lock lk{recorder_mutex};
+    for (SubmissionBatch* sb : submitted_batches) {
+        free_batches.push_back(sb);
+    }
+}
+
+void Scheduler::AsyncSubmitThread(std::stop_token stoken) {
+    BbThreads::gpu_side_helper = true;
+    Common::SetCurrentThreadName("bb:VkSubmit");
+    static const bool submit_merge_enabled = [] {
+        const char* env = std::getenv("BB_SUBMIT_MERGE");
+        return !env || env[0] != '0';
+    }();
+    constexpr size_t MaxMergedSubmits = 8;
+    constexpr size_t MaxMergedCmdBufs = 32;
+    const vk::Semaphore ws_handle = work_semaphore.Handle();
+    const auto can_merge_tail = [&](const SubmitInfo& info) {
+        return !info.fence && info.after_submit.empty() && !info.mark_render_submit &&
+               info.num_signal_semas == 1 && info.signal_semas[0] == ws_handle;
+    };
+    while (true) {
+        PendingSubmit first{};
+        {
+            std::unique_lock lk{pending_submits_mutex};
+            pending_submits_cv.wait(lk, stoken, [this] { return !pending_submits.empty(); });
+            if (pending_submits.empty()) {
+                return; // stop requested and queue empty
+            }
+            first = std::move(pending_submits.front());
+            pending_submits.pop_front();
+            pending_submits_busy = true;
+        }
+        if (first.req_present_seq != 0) {
+            present_order_gate.WaitUntilSubmitted(
+                first.req_present_seq, BbStats::loading_burst.load(std::memory_order_relaxed));
+        }
+
+        // B3 (SubmitMerge): once the head's present gate is satisfied, coalesce any consecutive
+        // queued PendingSubmits that carry no intermediate fence/wait/sparse/Reflex boundary into
+        // one vkQueueSubmit (amortizing WDDM / RADV submission ioctl overhead).
+        std::array<SubmissionBatch*, MaxMergedSubmits> batches{};
+        std::array<vk::CommandBuffer, MaxMergedCmdBufs> cmdbufs{};
+        size_t batch_count = 0;
+        size_t cmdbuf_count = 0;
+        batches[batch_count++] = first.submitted;
+        for (u32 i = 0; i < first.count; ++i) {
+            cmdbufs[cmdbuf_count++] = first.cmdbufs[i];
+        }
+        SubmitInfo merged_info = std::move(first.info);
+        u64 merged_tick = first.tick;
+        u64 merged_gate_seq = first.req_present_seq;
+
+        if (submit_merge_enabled && can_merge_tail(merged_info)) {
+            const bool bypass = BbStats::loading_burst.load(std::memory_order_relaxed);
+            std::scoped_lock lk{pending_submits_mutex};
+            while (!pending_submits.empty() && batch_count < MaxMergedSubmits) {
+                const PendingSubmit& next = pending_submits.front();
+                if (cmdbuf_count + next.count > MaxMergedCmdBufs ||
+                    !next.info.before_submit.empty() || next.info.num_wait_semas != 0 ||
+                    next.info.mark_render_submit ||
+                    (merged_info.present_id != 0 && next.info.present_id != 0 &&
+                     merged_info.present_id != next.info.present_id)) {
+                    break;
+                }
+                const bool next_gate_ok =
+                    (next.req_present_seq == 0) || (next.req_present_seq <= merged_gate_seq) ||
+                    present_order_gate.IsSatisfied(next.req_present_seq, bypass);
+                if (!next_gate_ok) {
+                    break;
+                }
+                PendingSubmit taken = std::move(pending_submits.front());
+                pending_submits.pop_front();
+                batches[batch_count++] = taken.submitted;
+                for (u32 i = 0; i < taken.count; ++i) {
+                    cmdbufs[cmdbuf_count++] = taken.cmdbufs[i];
+                }
+                // `merged_info` previously only signaled `work_semaphore(old_tick)`, so adopting
+                // `taken.info`'s signal list, fence, and after_submit satisfies every earlier tick.
+                merged_info.signal_semas = taken.info.signal_semas;
+                merged_info.signal_ticks = taken.info.signal_ticks;
+                merged_info.num_signal_semas = taken.info.num_signal_semas;
+                merged_info.fence = taken.info.fence;
+                merged_info.after_submit = std::move(taken.info.after_submit);
+                if (merged_info.present_id == 0) {
+                    merged_info.present_id = taken.info.present_id;
+                }
+                merged_tick = taken.tick;
+                if (taken.req_present_seq > merged_gate_seq) {
+                    merged_gate_seq = taken.req_present_seq;
+                }
+                if (!can_merge_tail(merged_info)) {
+                    break;
+                }
+            }
+        }
+
+        ExecutePreparedSubmits({batches.data(), batch_count}, {cmdbufs.data(), cmdbuf_count},
+                               merged_info, merged_tick);
+        {
+            std::scoped_lock lk{pending_submits_mutex};
+            pending_submits_busy = false;
+            if (merged_gate_seq > pending_submits_last_gate_seq) {
+                pending_submits_last_gate_seq = merged_gate_seq;
+            }
+            pending_submits_idle_cv.notify_all();
+        }
+    }
+}
+
+void Scheduler::YieldForGatedPendingSubmits(u64 released_seq, u32 max_wait_us) noexcept {
+    if (released_seq == 0) {
+        return;
+    }
+    std::unique_lock lk{pending_submits_mutex};
+    const auto dispatched = [&] {
+        if (pending_submits_last_gate_seq >= released_seq) {
+            return true;
+        }
+        if (!pending_submits_busy &&
+            (pending_submits.empty() || pending_submits.front().req_present_seq > released_seq)) {
+            return true;
+        }
+        return false;
+    };
+    if (dispatched()) {
+        return;
+    }
+    pending_submits_idle_cv.wait_for(lk, std::chrono::microseconds(max_wait_us), dispatched);
+}
+
+void Scheduler::DrainPendingSubmits() {
+    std::unique_lock lk{pending_submits_mutex};
+    pending_submits_idle_cv.wait(lk,
+                                 [this] { return pending_submits.empty() && !pending_submits_busy; });
 }
 
 void Scheduler::PriorityOpsThread(std::stop_token stop) {

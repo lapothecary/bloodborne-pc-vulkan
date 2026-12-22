@@ -31,6 +31,7 @@
 
 #include "game_engine/game_engine_movemap.h"
 #include "game_engine/game_engine_runtime.h"
+#include "game_engine/game_engine_stability.h"
 #include "bbport_ui_interp.h"
 
 namespace BbGameEngine {
@@ -622,6 +623,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_EnqueueMovieUpdates(void* sf_obj, void* s
 // ============================================================================
 void PS4_SYSV_ABI GameEngine_Scaleform_DisplayMovie(void* movie_disp) noexcept {
     auto* self = static_cast<std::uint8_t*>(movie_disp);
+    ScaleformNoteMovieWrapper(self);
     using LockFn   = void (PS4_SYSV_ABI*)(void*, std::uint32_t);
     using UnlockFn = void (PS4_SYSV_ABI*)(void*);
 

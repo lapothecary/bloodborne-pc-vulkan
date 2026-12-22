@@ -333,6 +333,12 @@ bool Display::TakeRequest(Request& request) {
     return true;
 }
 
+void Display::WakeVblank() {
+    main_port.vblank_wake_needed.store(true, std::memory_order_release);
+    std::scoped_lock lock{request_mutex};
+    request_cv.notify_one();
+}
+
 void Display::RunPresenter(std::function<void()> work, bool only_if_idle) {
     if (!separate_present) {
         work();
@@ -486,6 +492,51 @@ void Display::VblankThread(std::stop_token stop) {
     Port& port = main_port;
     while (!stop.stop_requested()) {
         const bool guest_paced = clean_pacer && BbFrameRate::Unlocked();
+        // When CleanPacer + Unlocked owns timing and SubmitFlip dispatches directly to bb:Present,
+        // avoid waking bb:Vblank at 1,000 Hz while zero vblank queues or WaitVblank consumers exist.
+        // sceVideoOutGetVblankStatus synthesizes exact monotonic vblank counts on the fly while
+        // parked, and AddVblankEvent / WaitVblank / SetFlipRate / SubmitFlip wake us immediately.
+        if (guest_paced && port.flip_rate == 0 && port.is_open) {
+            bool can_park = false;
+            {
+                std::scoped_lock vlock{port.vblank_mutex};
+                port.vblank_wake_needed.store(false, std::memory_order_release);
+                if (port.vblank_queues.empty() &&
+                    port.vblank_waiters.load(std::memory_order_acquire) == 0u) {
+                    port.vblank_park_epoch_ns = BbFrameRate::NowMonotonicNs();
+                    port.vblank_park_base_count = port.vblank_status.count;
+                    port.vblank_hz_cached = vblank_hz;
+                    port.vblank_parked = true;
+                    can_park = true;
+                }
+            }
+            if (can_park) {
+                {
+                    std::unique_lock rlock{request_mutex};
+                    request_cv.wait(rlock, stop, [&] {
+                        return !requests.empty() ||
+                               port.vblank_wake_needed.load(std::memory_order_acquire) ||
+                               port.vblank_waiters.load(std::memory_order_acquire) != 0u;
+                    });
+                }
+                {
+                    std::scoped_lock vlock{port.vblank_mutex};
+                    const u64 now_ns = BbFrameRate::NowMonotonicNs();
+                    const u64 elapsed_ns = (now_ns > port.vblank_park_epoch_ns)
+                                               ? (now_ns - port.vblank_park_epoch_ns)
+                                               : 0ull;
+                    const u64 ticks =
+                        (elapsed_ns * u64(port.vblank_hz_cached)) / 1'000'000'000ull;
+                    port.vblank_status.count = port.vblank_park_base_count + ticks;
+                    port.vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+                    port.vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+                    port.vblank_parked = false;
+                }
+                if (stop.stop_requested()) {
+                    break;
+                }
+            }
+        }
         const bool throttle_flips = configured_limit != 0 && !guest_paced;
         const bool immediate_flips = base_immediate_flips || guest_paced;
         const auto flip = [&](const Request& request, std::chrono::steady_clock::time_point now) {

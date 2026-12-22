@@ -16,6 +16,11 @@ namespace Shader::Backend::SPIRV {
 [[nodiscard]] bool NativeShadersCustomRange() noexcept;
 [[nodiscard]] bool HasNativeShader(u64 pgm_hash) noexcept;
 [[nodiscard]] const char* NativeShaderName(u64 pgm_hash) noexcept;
+/// Returns true when `pgm_hash` is actively replaced by a native Vulkan 1.3 GLSL shader whose
+/// texture sampling uses normalized coordinates (`texture`/`textureLod`) or dynamic `textureSize`
+/// rather than fixed native-resolution pixel `texelFetch`, so legacy PS4 GCN `needs_native` flags
+/// must not force full-resolution `SceneTargets` proxy resolves.
+[[nodiscard]] bool IsNativeProxySafeShader(u64 pgm_hash) noexcept;
 [[nodiscard]] u32 NativeShadersMinIdx() noexcept;
 [[nodiscard]] u32 NativeShadersMaxIdx() noexcept;
 

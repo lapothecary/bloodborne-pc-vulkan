@@ -1208,6 +1208,8 @@ void sub_28cf580(
 // =====================================================================
 // Function sub_28ceec0 (VMA: 0x28ceec0, Size: 1714 bytes)
 // GXFfx Emit Custom-Up-Vector Ribbon Strip Vertex Pairs (2x56B = 112B per segment)
+// Compiled with -mno-red-zone -ffp-contract=off (eliminates Win32 write-watch
+// red-zone clobber crash while staying bit-for-bit identical to PS4 eboot.bin).
 // =====================================================================
 void sub_28ceec0(
     uint8_t* pOutVerts,
@@ -1222,164 +1224,168 @@ void sub_28ceec0(
     float halfWidth,
     float vOffsetBase,
     float vOffsetDelta,
-    float colorB,
+    float colorR,
     float colorG,
     const uint32_t* pUCoord,
     const float* pVCoordOpt,
-    const float* pUpZ,
-    const float* pUpX,
-    const float* pUpY,
-    uint32_t upStride,
-    float colorR,
+    const float* pNormX,
+    const float* pNormY,
+    const float* pNormZ,
+    uint32_t normStride,
+    float colorB,
     float colorA,
     uint32_t startIdxOffset,
     uint32_t totalRibbonPoints,
     float fadeInCount,
     float fadeOutCount)
 {
-    float invLife = (0.0f < lifeTime) ? (1.0f / lifeTime) : -1.0f;
-    uint32_t totalMinus1Int = totalRibbonPoints - 1u;
-    float invFadeIn  = (fadeInCount > 0.0f) ? (1.0f / fadeInCount) : 1.0f;
-    float invFadeOut = (fadeOutCount > 0.0f) ? (1.0f / fadeOutCount) : 1.0f;
+    auto sqrt_ss = [](float f) noexcept -> float {
+        return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(f)));
+    };
+    auto inv_len = [](float len) noexcept -> float {
+        const float r = 1.0f / len;
+        return ((__builtin_bit_cast(uint32_t, r) & 0x7FFFFFFFu) == 0x7F800000u) ? 0.0f : r;
+    };
+    auto neg_f = [](float f) noexcept -> float {
+        return __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, f) ^ 0x80000000u);
+    };
 
-    uint32_t uvParamBits = __builtin_bit_cast(uint32_t, uvParam);
-    float vOffsetSum = vOffsetBase + vOffsetDelta;
-    float totalMinus1F = static_cast<float>(static_cast<int64_t>(totalMinus1Int));
+    const float invLife = (0.0f >= lifeTime) ? -1.0f : (1.0f / lifeTime);
+    const uint32_t totalMinus1Int = totalRibbonPoints - 1u;
+    const float invFadeIn  = (fadeInCount > 0.0f) ? (1.0f / fadeInCount) : 1.0f;
+    const float invFadeOut = (fadeOutCount > 0.0f) ? (1.0f / fadeOutCount) : 1.0f;
+
+    const uint32_t uvParamBits = __builtin_bit_cast(uint32_t, uvParam);
+    const float vOffsetSum = vOffsetBase + vOffsetDelta;
+    const float totalMinus1F = static_cast<float>(static_cast<int64_t>(totalMinus1Int));
 
     static const float kZeroVCoord[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     const float* pVCoord = (pVCoordOpt != nullptr) ? pVCoordOpt : kZeroVCoord;
-    uint32_t vCoordStepBytes = (pVCoordOpt != nullptr) ? 4u : 0u;
+    const uint32_t vCoordStepBytes = (pVCoordOpt != nullptr) ? 4u : 0u;
 
-    uint32_t idxSumInt = startIdxOffset + count;
+    const uint32_t idxSumInt = startIdxOffset + count;
     float curPointIdxF = static_cast<float>(static_cast<int64_t>(idxSumInt));
 
-    uint64_t totalVertPairBytes = static_cast<uint64_t>(count * 2u) * 0x38ULL;
+    const uint64_t totalVertPairBytes = static_cast<uint64_t>(count * 2u) * 0x38ULL;
     uint8_t* pCursor = pOutVerts + totalVertPairBytes;
-    uint64_t fixedNextByteOff = static_cast<uint32_t>(count * 4u + 4u);
+    const uint64_t fixedNextByteOff = static_cast<uint32_t>(count * 4u + 4u);
 
-    uint32_t bBits = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((colorB * 255.0f) * 65536.0f))) & 0x00FF0000u;
-    if (colorB > 1.0f) {
-        bBits = 0x00FF0000u;
+    uint32_t rBits = (colorR > 1.0f)
+        ? 0x00FF0000u
+        : (static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((colorR * 255.0f) * 65536.0f))) & 0x00FF0000u);
+    if (0.0f > colorR) {
+        rBits = 0u;
     }
-    uint32_t gBits = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((colorG * 255.0f) * 256.0f))) & 0x0000FF00u;
-    if (colorG > 1.0f) {
-        gBits = 0x0000FF00u;
+    uint32_t gBits = (colorG > 1.0f)
+        ? 0x0000FF00u
+        : (static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((colorG * 255.0f) * 256.0f))) & 0x0000FF00u);
+    if (0.0f > colorG) {
+        gBits = 0u;
     }
-    uint32_t rBits = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(colorR * 255.0f)));
-    if (colorR > 1.0f) {
-        rBits = 0x000000FFu;
+    uint32_t bBits = (colorB > 1.0f)
+        ? 0x000000FFu
+        : (static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss(colorB * 255.0f))) & 0x000000FFu);
+    if (0.0f > colorB) {
+        bBits = 0u;
     }
+    const uint32_t rgbBits = rBits | (gBits | bBits);
 
     uint32_t posByteOff  = count * 4u - 4u;
-    uint32_t upByteOff   = upStride * posByteOff;
-    uint32_t upStepBytes = upStride << 2;
+    uint32_t normByteOff = normStride * posByteOff;
+    const uint32_t normStepBytes = normStride << 2;
     uint32_t vByteOff    = (count - 1u) * vCoordStepBytes;
 
     do {
-        uint64_t off = posByteOff;
-        uint32_t uBits = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pUCoord) + off);
-        float vVal     = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pVCoord) + vByteOff);
-        uint64_t upOff = upByteOff;
+        const uint64_t off = posByteOff;
+        const uint32_t uBits = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pUCoord) + off);
+        const float vVal     = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pVCoord) + vByteOff);
+        const uint64_t nOff  = normByteOff;
 
-        float dt = curTime - *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pTime) + off);
+        const float dt = curTime - *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pTime) + off);
 
-        float px = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosX) + off);
-        float py = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosY) + off);
-        float pz = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosZ) + off);
+        const float px = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosX) + off);
+        const float py = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosY) + off);
+        const float pz = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosZ) + off);
 
-        uint64_t nextOff = static_cast<uint32_t>(posByteOff + 4u);
-        float nextX = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosX) + nextOff);
-        float nextY = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosY) + nextOff);
-        float nextZ = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosZ) + nextOff);
+        // Stock 0x28ceec0 computes way-vector to fixed point index `count + 1` (`fixedNextByteOff`).
+        const float dx = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosX) + fixedNextByteOff) - px;
+        const float dy = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosY) + fixedNextByteOff) - py;
+        const float dz = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosZ) + fixedNextByteOff) - pz;
 
-        float dx = nextX - px;
-        float dy = nextY - py;
-        float dz = nextZ - pz;
-
-        float dLenSq = dz * dz + (dx * dx + dy * dy);
-        float dInvLen = 1.0f / std::sqrt(dLenSq);
-        if ((__builtin_bit_cast(uint32_t, dInvLen) & 0x7FFFFFFFu) == 0x7F800000u) {
-            dInvLen = 0.0f;
-        }
+        const float dLenSq = dz * dz + (dx * dx + dy * dy);
+        const float dInvLen = inv_len(sqrt_ss(dLenSq));
 
         curPointIdxF += -1.0f;
-        float tanX = dx * dInvLen;
-        float tanY = dy * dInvLen;
-        float tanZ = dz * dInvLen;
+        const float tanX = dx * dInvLen;
+        const float tanY = dy * dInvLen;
+        const float tanZ = dz * dInvLen;
 
-        float upY = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pUpY) + upOff);
-        float upZ = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pUpZ) + upOff);
-        float upX = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pUpX) + upOff);
+        const float mz = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pNormZ) + nOff);
+        const float mx = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pNormX) + nOff);
+        const float my = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pNormY) + nOff);
 
-        float cx = upX * tanZ - upY * tanY;
-        float cy = upY * tanX - upZ * tanZ;
-        float cz = upZ * tanY - upX * tanX;
+        const float cx = my * tanZ - mz * tanY;
+        const float cy = mz * tanX - mx * tanZ;
+        const float cz = mx * tanY - my * tanX;
 
-        float cLenSq = cz * cz + (cx * cx + cy * cy);
-        float cInvLen = 1.0f / std::sqrt(cLenSq);
-        if ((__builtin_bit_cast(uint32_t, cInvLen) & 0x7FFFFFFFu) == 0x7F800000u) {
-            cInvLen = 0.0f;
-        }
+        const float cLenSq = cz * cz + (cx * cx + cy * cy);
+        const float cInvLen = inv_len(sqrt_ss(cLenSq));
 
-        float sideX = cInvLen * cx;
-        float sideY = cInvLen * cy;
-        float sideZ = cInvLen * cz;
+        const float sideX = cInvLen * cx;
+        const float sideY = cInvLen * cy;
+        const float sideZ = cInvLen * cz;
 
-        float remPoints = totalMinus1F - curPointIdxF;
+        const float remPoints = totalMinus1F - curPointIdxF;
         float fadeFactor = (fadeOutCount > remPoints) ? (invFadeOut * remPoints) : 1.0f;
         if (fadeInCount > curPointIdxF) {
             fadeFactor = invFadeIn * curPointIdxF;
         }
 
-        float lifePhase = invLife * dt + (-1.0f);
+        const float lifePhase = invLife * dt + (-1.0f);
         float lifeFade  = 0.0f;
-        if (!(lifePhase > 0.0f)) {
-            lifeFade = (lifePhase < -1.0f) ? 1.0f : -lifePhase;
+        if (!(lifePhase > -0.0f)) {
+            lifeFade = (lifePhase < -1.0f) ? 1.0f : neg_f(lifePhase);
         }
-        float alphaScale = fadeFactor * (lifeFade * lifeFade);
+        const float alphaScale = fadeFactor * (lifeFade * lifeFade);
 
-        uint32_t v0Bits = __builtin_bit_cast(uint32_t, vVal + vOffsetBase);
-        uint32_t v1Bits = __builtin_bit_cast(uint32_t, vOffsetSum + vVal);
+        const uint32_t v0Bits = __builtin_bit_cast(uint32_t, vVal + vOffsetBase);
+        const uint32_t v1Bits = __builtin_bit_cast(uint32_t, vOffsetSum + vVal);
 
-        float offX = upZ * halfWidth;
-        float offY = upX * halfWidth;
-        float offZ = upY * halfWidth;
+        const float offX = mx * halfWidth;
+        const float offY = my * halfWidth;
+        const float offZ = mz * halfWidth;
 
-        uint32_t pos0XBits = __builtin_bit_cast(uint32_t, px + offX);
-        uint32_t pos0YBits = __builtin_bit_cast(uint32_t, py + offY);
-        uint32_t pos0ZBits = __builtin_bit_cast(uint32_t, pz + offZ);
+        const uint32_t pos0XBits = __builtin_bit_cast(uint32_t, px + offX);
+        const uint32_t pos0YBits = __builtin_bit_cast(uint32_t, py + offY);
+        const uint32_t pos0ZBits = __builtin_bit_cast(uint32_t, pz + offZ);
 
-        uint32_t pos1XBits = __builtin_bit_cast(uint32_t, offX - px) ^ 0x80000000u;
-        uint32_t pos1YBits = __builtin_bit_cast(uint32_t, offY - py) ^ 0x80000000u;
-        uint32_t pos1ZBits = __builtin_bit_cast(uint32_t, offZ - pz) ^ 0x80000000u;
+        const uint32_t pos1XBits = __builtin_bit_cast(uint32_t, neg_f(offX - px));
+        const uint32_t pos1YBits = __builtin_bit_cast(uint32_t, neg_f(offY - py));
+        const uint32_t pos1ZBits = __builtin_bit_cast(uint32_t, neg_f(offZ - pz));
 
-        uint32_t sxi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(sideX * (-127.0f) + 127.0f)));
-        uint32_t syi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((sideY * (-127.0f) + 127.0f) * 256.0f))) & 0x0000FF00u;
-        uint32_t szi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((sideZ * (-127.0f) + 127.0f) * 65536.0f))) & 0xFFFF0000u;
-        uint32_t packedSide = szi | (sxi | syi);
+        const uint32_t sxi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(sideX * (-127.0f) + 127.0f)));
+        const uint32_t syi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((sideY * (-127.0f) + 127.0f) * 256.0f))) & 0x0000FF00u;
+        const uint32_t szi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((sideZ * (-127.0f) + 127.0f) * 65536.0f))) & 0xFFFF0000u;
+        const uint32_t packedSide = szi | (sxi | syi);
 
-        uint32_t uxi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(upZ * 127.0f + 127.0f)));
-        uint32_t uyi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((upX * 127.0f + 127.0f) * 256.0f))) & 0x0000FF00u;
-        uint32_t uzi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((upY * 127.0f + 127.0f) * 65536.0f))) & 0xFFFF0000u;
-        uint32_t packedUp = uzi | (uxi | uyi);
+        const uint32_t uxi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(mx * 127.0f + 127.0f)));
+        const uint32_t uyi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((my * 127.0f + 127.0f) * 256.0f))) & 0x0000FF00u;
+        const uint32_t uzi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((mz * 127.0f + 127.0f) * 65536.0f))) & 0xFFFF0000u;
+        const uint32_t packedUp = uzi | (uxi | uyi);
 
-        uint32_t txi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(tanX * 127.0f + 127.0f)));
-        uint32_t tyi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((tanY * 127.0f + 127.0f) * 256.0f))) & 0x0000FF00u;
-        uint32_t tzi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((tanZ * 127.0f + 127.0f) * 65536.0f))) & 0xFFFF0000u;
-        uint32_t packedTan = tzi | (txi | tyi);
+        const uint32_t txi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(tanX * 127.0f + 127.0f)));
+        const uint32_t tyi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((tanY * 127.0f + 127.0f) * 256.0f))) & 0x0000FF00u;
+        const uint32_t tzi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((tanZ * 127.0f + 127.0f) * 65536.0f))) & 0xFFFF0000u;
+        const uint32_t packedTan = tzi | (txi | tyi);
 
-        float finalA = alphaScale * colorA;
-        uint32_t rOut = (0.0f > colorR) ? 0u : rBits;
-        uint32_t gOut = (0.0f > colorG) ? 0u : gBits;
-        uint32_t bOut = (0.0f > colorB) ? 0u : bBits;
+        const float finalA = alphaScale * colorA;
         uint32_t aOut = 0u;
         if (!(0.0f > finalA)) {
-            aOut = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((finalA * 255.0f) * 16777216.0f))) & 0xFF000000u;
-            if (finalA > 1.0f) {
-                aOut = 0xFF000000u;
-            }
+            aOut = (finalA > 1.0f)
+                ? 0xFF000000u
+                : (static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((finalA * 255.0f) * 16777216.0f))) & 0xFF000000u);
         }
-        uint32_t rgba = (aOut | bOut) | (gOut | rOut);
+        const uint32_t rgba = aOut | rgbBits;
 
         // First vertex (offset -0x70 .. -0x39)
         *reinterpret_cast<uint32_t*>(pCursor - 0x70) = pos0XBits;
@@ -1409,16 +1415,18 @@ void sub_28ceec0(
         *reinterpret_cast<uint64_t*>(pCursor - 0x10) = 0ULL;
         *reinterpret_cast<uint64_t*>(pCursor - 0x08) = 0ULL;
 
-        pCursor    -= 0x70;
-        upByteOff  -= upStepBytes;
-        vByteOff   -= vCoordStepBytes;
-        posByteOff -= 4u;
+        pCursor     -= 0x70;
+        normByteOff -= normStepBytes;
+        vByteOff    -= vCoordStepBytes;
+        posByteOff  -= 4u;
     } while (posByteOff != 0xFFFFFFFCu);
 }
 
 // =====================================================================
 // Function sub_28ce7b0 (VMA: 0x28ce7b0, Size: 1800 bytes)
 // GXFfx Emit Camera-Facing Ribbon Strip Vertex Pairs (2x56B = 112B per segment)
+// Compiled with -mno-red-zone -ffp-contract=off (eliminates Win32 write-watch
+// red-zone clobber crash while staying bit-for-bit identical to PS4 eboot.bin).
 // =====================================================================
 void sub_28ce7b0(
     uint8_t* pOutVerts,
@@ -1438,154 +1446,159 @@ void sub_28ce7b0(
     const uint32_t* pUCoord,
     const float* pVCoordOpt,
     float vOffsetDelta,
-    float colorB,
-    float colorG,
     float colorR,
+    float colorG,
+    float colorB,
     float colorA,
     uint32_t startIdxOffset,
     uint32_t totalRibbonPoints,
     float fadeInCount,
     float fadeOutCount)
 {
-    float invLife = (0.0f < lifeTime) ? (1.0f / lifeTime) : -1.0f;
-    uint32_t totalMinus1Int = totalRibbonPoints - 1u;
-    float invFadeIn  = (fadeInCount > 0.0f) ? (1.0f / fadeInCount) : 1.0f;
-    float invFadeOut = (fadeOutCount > 0.0f) ? (1.0f / fadeOutCount) : 1.0f;
+    auto sqrt_ss = [](float f) noexcept -> float {
+        return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(f)));
+    };
+    auto inv_len = [](float len) noexcept -> float {
+        const float r = 1.0f / len;
+        return ((__builtin_bit_cast(uint32_t, r) & 0x7FFFFFFFu) == 0x7F800000u) ? 0.0f : r;
+    };
+    auto neg_f = [](float f) noexcept -> float {
+        return __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, f) ^ 0x80000000u);
+    };
 
-    uint32_t uvParamBits = __builtin_bit_cast(uint32_t, uvParam);
-    float vOffsetSum = vOffsetBase + vOffsetDelta;
-    float totalMinus1F = static_cast<float>(static_cast<int64_t>(totalMinus1Int));
+    const float invLife = (0.0f >= lifeTime) ? -1.0f : (1.0f / lifeTime);
+    const uint32_t totalMinus1Int = totalRibbonPoints - 1u;
+    const float invFadeIn  = (fadeInCount > 0.0f) ? (1.0f / fadeInCount) : 1.0f;
+    const float invFadeOut = (fadeOutCount > 0.0f) ? (1.0f / fadeOutCount) : 1.0f;
 
-    uint32_t idxSumInt = startIdxOffset + count;
+    const uint32_t uvParamBits = __builtin_bit_cast(uint32_t, uvParam);
+    const float vOffsetSum = vOffsetBase + vOffsetDelta;
+    const float totalMinus1F = static_cast<float>(static_cast<int64_t>(totalMinus1Int));
+
+    const uint32_t idxSumInt = startIdxOffset + count;
     float curPointIdxF = static_cast<float>(static_cast<int64_t>(idxSumInt));
 
     static const float kZeroVCoord[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     const float* pVCoord = (pVCoordOpt != nullptr) ? pVCoordOpt : kZeroVCoord;
-    uint32_t vCoordStepBytes = (pVCoordOpt != nullptr) ? 4u : 0u;
+    const uint32_t vCoordStepBytes = (pVCoordOpt != nullptr) ? 4u : 0u;
 
-    uint32_t bBits = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((colorB * 255.0f) * 65536.0f))) & 0x00FF0000u;
-    if (colorB > 1.0f) {
-        bBits = 0x00FF0000u;
+    uint32_t rBits = (colorR > 1.0f)
+        ? 0x00FF0000u
+        : (static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((colorR * 255.0f) * 65536.0f))) & 0x00FF0000u);
+    if (0.0f > colorR) {
+        rBits = 0u;
     }
-    uint32_t gBits = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((colorG * 255.0f) * 256.0f))) & 0x0000FF00u;
-    if (colorG > 1.0f) {
-        gBits = 0x0000FF00u;
+    uint32_t gBits = (colorG > 1.0f)
+        ? 0x0000FF00u
+        : (static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((colorG * 255.0f) * 256.0f))) & 0x0000FF00u);
+    if (0.0f > colorG) {
+        gBits = 0u;
     }
-    uint32_t rBits = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(colorR * 255.0f)));
-    if (colorR > 1.0f) {
-        rBits = 0x000000FFu;
+    uint32_t bBits = (colorB > 1.0f)
+        ? 0x000000FFu
+        : (static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss(colorB * 255.0f))) & 0x000000FFu);
+    if (0.0f > colorB) {
+        bBits = 0u;
     }
+    const uint32_t rgbBits = rBits | (gBits | bBits);
 
     uint32_t posByteOff = count * 4u - 4u;
     uint32_t vByteOff   = (count - 1u) * vCoordStepBytes;
-    uint64_t totalVertPairBytes = static_cast<uint64_t>(count * 2u) * 0x38ULL;
+    const uint64_t totalVertPairBytes = static_cast<uint64_t>(count * 2u) * 0x38ULL;
     uint8_t* pCursor = pOutVerts + totalVertPairBytes - 0x14;
 
     do {
-        uint64_t off = posByteOff;
-        uint32_t uBits = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pUCoord) + off);
-        float vVal     = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pVCoord) + vByteOff);
-        float dt       = curTime - *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pTime) + off);
+        const uint64_t off = posByteOff;
+        const uint32_t uBits = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pUCoord) + off);
+        const float vVal     = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pVCoord) + vByteOff);
+        const float dt       = curTime - *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pTime) + off);
 
-        float px = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosX) + off);
-        float py = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosY) + off);
-        float pz = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosZ) + off);
+        const float px = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosX) + off);
+        const float py = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosY) + off);
+        const float pz = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosZ) + off);
 
-        float ex = camPosX - px;
-        float ey = camPosY - py;
-        float ez = camPosZ - pz;
-        float eLenSq = ez * ez + (ex * ex + ey * ey);
-        float eInvLen = 1.0f / std::sqrt(eLenSq);
-        if ((__builtin_bit_cast(uint32_t, eInvLen) & 0x7FFFFFFFu) == 0x7F800000u) {
-            eInvLen = 0.0f;
-        }
-        float eyeX = ex * eInvLen;
-        float eyeY = ey * eInvLen;
-        float eyeZ = ez * eInvLen;
+        const float ex = camPosX - px;
+        const float ey = camPosY - py;
+        const float ez = camPosZ - pz;
+        const float eLenSq = ez * ez + (ex * ex + ey * ey);
+        const float eInvLen = inv_len(sqrt_ss(eLenSq));
+        const float eyeX = ex * eInvLen;
+        const float eyeY = ey * eInvLen;
+        const float eyeZ = ez * eInvLen;
 
-        uint64_t nextOff = static_cast<uint32_t>(posByteOff + 4u);
-        float dx = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosX) + nextOff) - px;
-        float dy = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosY) + nextOff) - py;
-        float dz = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosZ) + nextOff) - pz;
-        float dLenSq = dz * dz + (dx * dx + dy * dy);
-        float dInvLen = 1.0f / std::sqrt(dLenSq);
-        if ((__builtin_bit_cast(uint32_t, dInvLen) & 0x7FFFFFFFu) == 0x7F800000u) {
-            dInvLen = 0.0f;
-        }
+        const uint64_t nextOff = static_cast<uint32_t>(posByteOff + 4u);
+        const float dx = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosX) + nextOff) - px;
+        const float dy = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosY) + nextOff) - py;
+        const float dz = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(pPosZ) + nextOff) - pz;
+        const float dLenSq = dz * dz + (dx * dx + dy * dy);
+        const float dInvLen = inv_len(sqrt_ss(dLenSq));
 
         curPointIdxF += -1.0f;
-        float tanX = dx * dInvLen;
-        float tanY = dy * dInvLen;
-        float tanZ = dz * dInvLen;
+        const float tanX = dx * dInvLen;
+        const float tanY = dy * dInvLen;
+        const float tanZ = dz * dInvLen;
 
-        float cx = eyeZ * tanY - eyeY * tanZ;
-        float cy = eyeX * tanZ - eyeZ * tanX;
-        float cz = eyeY * tanX - eyeX * tanY;
-        float cLenSq = cz * cz + (cx * cx + cy * cy);
-        float cInvLen = 1.0f / std::sqrt(cLenSq);
-        if ((__builtin_bit_cast(uint32_t, cInvLen) & 0x7FFFFFFFu) == 0x7F800000u) {
-            cInvLen = 0.0f;
-        }
+        const float cx = eyeZ * tanY - eyeY * tanZ;
+        const float cy = eyeX * tanZ - eyeZ * tanX;
+        const float cz = eyeY * tanX - eyeX * tanY;
+        const float cLenSq = cz * cz + (cx * cx + cy * cy);
+        const float cInvLen = inv_len(sqrt_ss(cLenSq));
 
-        float sideX = cInvLen * cx;
-        float sideY = cInvLen * cy;
-        float sideZ = cInvLen * cz;
+        const float sideX = cInvLen * cx;
+        const float sideY = cInvLen * cy;
+        const float sideZ = cInvLen * cz;
 
-        float remPoints = totalMinus1F - curPointIdxF;
+        const float remPoints = totalMinus1F - curPointIdxF;
         float fadeFactor = (fadeOutCount > remPoints) ? (invFadeOut * remPoints) : 1.0f;
         if (fadeInCount > curPointIdxF) {
             fadeFactor = invFadeIn * curPointIdxF;
         }
 
-        float lifePhase = invLife * dt + (-1.0f);
+        const float lifePhase = invLife * dt + (-1.0f);
         float lifeFade  = 0.0f;
-        if (!(lifePhase > 0.0f)) {
-            lifeFade = (lifePhase < -1.0f) ? 1.0f : -lifePhase;
+        if (!(lifePhase > -0.0f)) {
+            lifeFade = (lifePhase < -1.0f) ? 1.0f : neg_f(lifePhase);
         }
-        float alphaScale = fadeFactor * (lifeFade * lifeFade);
+        const float alphaScale = fadeFactor * (lifeFade * lifeFade);
 
-        uint32_t v0Bits = __builtin_bit_cast(uint32_t, vVal + vOffsetBase);
-        uint32_t v1Bits = __builtin_bit_cast(uint32_t, vOffsetSum + vVal);
+        const uint32_t v0Bits = __builtin_bit_cast(uint32_t, vVal + vOffsetBase);
+        const uint32_t v1Bits = __builtin_bit_cast(uint32_t, vOffsetSum + vVal);
 
-        float offX = sideX * halfWidth;
-        float offY = sideY * halfWidth;
-        float offZ = sideZ * halfWidth;
+        const float offX = sideX * halfWidth;
+        const float offY = sideY * halfWidth;
+        const float offZ = sideZ * halfWidth;
 
-        uint32_t pos0XBits = __builtin_bit_cast(uint32_t, px - offX);
-        uint32_t pos0YBits = __builtin_bit_cast(uint32_t, py - offY);
-        uint32_t pos0ZBits = __builtin_bit_cast(uint32_t, pz - offZ);
+        const uint32_t pos0XBits = __builtin_bit_cast(uint32_t, px - offX);
+        const uint32_t pos0YBits = __builtin_bit_cast(uint32_t, py - offY);
+        const uint32_t pos0ZBits = __builtin_bit_cast(uint32_t, pz - offZ);
 
-        uint32_t pos1XBits = __builtin_bit_cast(uint32_t, (-offX) - px) ^ 0x80000000u;
-        uint32_t pos1YBits = __builtin_bit_cast(uint32_t, (-offY) - py) ^ 0x80000000u;
-        uint32_t pos1ZBits = __builtin_bit_cast(uint32_t, (-offZ) - pz) ^ 0x80000000u;
+        const uint32_t pos1XBits = __builtin_bit_cast(uint32_t, neg_f(neg_f(offX) - px));
+        const uint32_t pos1YBits = __builtin_bit_cast(uint32_t, neg_f(neg_f(offY) - py));
+        const uint32_t pos1ZBits = __builtin_bit_cast(uint32_t, neg_f(neg_f(offZ) - pz));
 
-        uint32_t exi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(eyeX * 127.0f + 127.0f)));
-        uint32_t eyi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((eyeY * 127.0f + 127.0f) * 256.0f))) & 0x0000FF00u;
-        uint32_t ezi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((eyeZ * 127.0f + 127.0f) * 65536.0f))) & 0xFFFF0000u;
-        uint32_t packedEye = ezi | (exi | eyi);
+        const uint32_t exi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(eyeX * 127.0f + 127.0f)));
+        const uint32_t eyi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((eyeY * 127.0f + 127.0f) * 256.0f))) & 0x0000FF00u;
+        const uint32_t ezi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((eyeZ * 127.0f + 127.0f) * 65536.0f))) & 0xFFFF0000u;
+        const uint32_t packedEye = ezi | (exi | eyi);
 
-        uint32_t sxi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(sideX * (-127.0f) + 127.0f)));
-        uint32_t syi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((sideY * (-127.0f) + 127.0f) * 256.0f))) & 0x0000FF00u;
-        uint32_t szi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((sideZ * (-127.0f) + 127.0f) * 65536.0f))) & 0xFFFF0000u;
-        uint32_t packedSide = szi | (sxi | syi);
+        const uint32_t sxi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(sideX * (-127.0f) + 127.0f)));
+        const uint32_t syi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((sideY * (-127.0f) + 127.0f) * 256.0f))) & 0x0000FF00u;
+        const uint32_t szi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((sideZ * (-127.0f) + 127.0f) * 65536.0f))) & 0xFFFF0000u;
+        const uint32_t packedSide = szi | (sxi | syi);
 
-        uint32_t txi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(tanX * 127.0f + 127.0f)));
-        uint32_t tyi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((tanY * 127.0f + 127.0f) * 256.0f))) & 0x0000FF00u;
-        uint32_t tzi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((tanZ * 127.0f + 127.0f) * 65536.0f))) & 0xFFFF0000u;
-        uint32_t packedTan = tzi | (txi | tyi);
+        const uint32_t txi = static_cast<uint8_t>(_mm_cvttss_si64(_mm_set_ss(tanX * 127.0f + 127.0f)));
+        const uint32_t tyi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((tanY * 127.0f + 127.0f) * 256.0f))) & 0x0000FF00u;
+        const uint32_t tzi = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((tanZ * 127.0f + 127.0f) * 65536.0f))) & 0xFFFF0000u;
+        const uint32_t packedTan = tzi | (txi | tyi);
 
-        float finalA = alphaScale * colorA;
-        uint32_t rOut = (0.0f > colorR) ? 0u : rBits;
-        uint32_t gOut = (0.0f > colorG) ? 0u : gBits;
-        uint32_t bOut = (0.0f > colorB) ? 0u : bBits;
+        const float finalA = alphaScale * colorA;
         uint32_t aOut = 0u;
         if (!(0.0f > finalA)) {
-            aOut = static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((finalA * 255.0f) * 16777216.0f))) & 0xFF000000u;
-            if (finalA > 1.0f) {
-                aOut = 0xFF000000u;
-            }
+            aOut = (finalA > 1.0f)
+                ? 0xFF000000u
+                : (static_cast<uint32_t>(_mm_cvttss_si64(_mm_set_ss((finalA * 255.0f) * 16777216.0f))) & 0xFF000000u);
         }
-        uint32_t rgba = (aOut | bOut) | (gOut | rOut);
+        const uint32_t rgba = aOut | rgbBits;
 
         // First vertex (pCursor - 0x5C .. pCursor - 0x25)
         *reinterpret_cast<uint32_t*>(pCursor - 0x5C) = pos0XBits;

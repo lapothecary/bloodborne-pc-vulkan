@@ -10,6 +10,8 @@
 #include "vulkan/shader_module.h"
 
 #include "bbgpu/shaders/depth_from_color_frag.h"
+#include "bbgpu/shaders/depth_to_color_r32f_comp.h"
+#include "bbgpu/shaders/depth_to_color_r32ui_comp.h"
 #include "bbgpu/shaders/fullscreen_vert.h"
 #include "bbgpu/shaders/texel_copy_frag.h"
 #include "bbgpu/shaders/texel_copy_msaa_frag.h"
@@ -58,6 +60,57 @@ ImageBlitter::ImageBlitter(const Vulkan::Instance& instance_, Vulkan::Scheduler&
                vk::to_string(pl_layout.result));
     pipeline_layout = std::move(pl_layout.value);
     Vulkan::SetObjectName(device, *pipeline_layout, "blitter layout");
+
+    if (!instance.IsMaintenance8Supported()) {
+        const std::array<vk::DescriptorSetLayoutBinding, 2> dc_bindings{{
+            {.binding = 0,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        }};
+        auto dc_set = device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = u32(dc_bindings.size()),
+            .pBindings = dc_bindings.data(),
+        });
+        if (dc_set.result == vk::Result::eSuccess) {
+            depth_copy_set_layout = std::move(dc_set.value);
+            const vk::DescriptorSetLayout dset = *depth_copy_set_layout;
+            const vk::PushConstantRange range{
+                .stageFlags = vk::ShaderStageFlagBits::eCompute,
+                .offset = 0,
+                .size = sizeof(u32) * 2u,
+            };
+            auto dc_pl = device.createPipelineLayoutUnique({
+                .setLayoutCount = 1,
+                .pSetLayouts = &dset,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &range,
+            });
+            if (dc_pl.result == vk::Result::eSuccess) {
+                depth_copy_pipeline_layout = std::move(dc_pl.value);
+                auto make_comp = [&](std::span<const u32> code) -> vk::UniquePipeline {
+                    auto mod = Module(code, device);
+                    auto res = device.createComputePipelineUnique(
+                        VK_NULL_HANDLE,
+                        vk::ComputePipelineCreateInfo{
+                            .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                      .module = *mod,
+                                      .pName = "main"},
+                            .layout = *depth_copy_pipeline_layout,
+                        });
+                    return res.result == vk::Result::eSuccess ? std::move(res.value)
+                                                              : vk::UniquePipeline{};
+                };
+                depth_copy_r32f_pipeline = make_comp(DEPTH_TO_COLOR_R32F_COMP);
+                depth_copy_r32ui_pipeline = make_comp(DEPTH_TO_COLOR_R32UI_COMP);
+            }
+        }
+    }
 }
 
 ImageBlitter::~ImageBlitter() = default;
@@ -221,6 +274,50 @@ void ImageBlitter::CopyMsImage(u32 width, u32 height, u32 num_samples, vk::Forma
     scheduler.BeginRendering(state);
     Draw(GetPipeline(src_msaa ? Kind::CopyMsaa : Kind::Copy, num_samples, format), src, width,
          height);
+}
+
+void ImageBlitter::DepthToColorCompute(u32 width, u32 height, vk::Format src_format,
+                                       vk::Format dst_format, vk::Image source, vk::Image dest) {
+    const bool is_uint = (dst_format == vk::Format::eR32Uint);
+    const vk::Pipeline pipe = is_uint ? *depth_copy_r32ui_pipeline : *depth_copy_r32f_pipeline;
+    if (!pipe || !depth_copy_pipeline_layout) {
+        return;
+    }
+    const auto src_view = View(source, src_format, vk::ImageAspectFlagBits::eDepth,
+                               vk::ImageUsageFlagBits::eSampled);
+    const auto dst_view = View(dest, dst_format, vk::ImageAspectFlagBits::eColor,
+                               vk::ImageUsageFlagBits::eStorage);
+    scheduler.DeferOperation([device = instance.GetDevice(), src_view, dst_view] {
+        device.destroyImageView(src_view);
+        device.destroyImageView(dst_view);
+    });
+    const std::array<u32, 2> dims{width, height};
+    scheduler.BumpPushConstantsEpoch();
+    scheduler.Record([layout = *depth_copy_pipeline_layout, pipe, src_view, dst_view, dims, width,
+                      height](vk::CommandBuffer cmd) {
+        const vk::DescriptorImageInfo src_info{
+            .imageView = src_view,
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        };
+        const vk::DescriptorImageInfo dst_info{
+            .imageView = dst_view,
+            .imageLayout = vk::ImageLayout::eGeneral,
+        };
+        const std::array<vk::WriteDescriptorSet, 2> writes{{
+            {.dstBinding = 0,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &src_info},
+            {.dstBinding = 1,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &dst_info},
+        }};
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipe);
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(dims), dims.data());
+        cmd.dispatch((width + 15u) / 16u, (height + 15u) / 16u, 1u);
+    });
 }
 
 } // namespace VideoCore

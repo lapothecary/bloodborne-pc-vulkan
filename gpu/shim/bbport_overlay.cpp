@@ -19,9 +19,13 @@
 #include <dlfcn.h>
 #ifdef _WIN32
 extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
+extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void* hThread, int nPriority);
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 extern "C" void runtime_wait_report(double frames);
 #endif
@@ -2351,6 +2355,303 @@ void DrawTravelTab() {
     ImGui::PopStyleColor(2);
     ImGui::EndDisabled();
 
+    ImGui::Spacing();
+
+    // Exact Coordinate Teleport (supports pasting `[Loc] ... [mXX_YY] | Pos=(x, y, z)` log lines
+    // or manual Map + X/Y/Z input; instant on current map, auto-warps + snaps on another map).
+    if (ImGui::CollapsingHeader(
+            BbSettings::MenuText("Coordinate Teleport (Exact Pos / [Loc] Paste)###tr_coord_hdr",
+                                 "Телепорт по координатам (X/Y/Z или вставка [Loc])###tr_coord_hdr"),
+            ImGuiTreeNodeFlags_DefaultOpen)) {
+        struct MapOption {
+            std::uint32_t packed;
+            const char* code;
+            const char* name_en;
+            const char* name_ru;
+        };
+        static constexpr std::array<MapOption, 17> kMapOptions{{
+            {0x00000000u, "Current", "Current Map (Instant)",           "Текущая карта (мгновенно)"},
+            {0x15000000u, "m21_00",  "Hunter's Dream",                  "Сон Охотника"},
+            {0x15010000u, "m21_01",  "Abandoned Old Workshop",          "Заброшенная мастерская"},
+            {0x16000000u, "m22_00",  "Hemwick Charnel Lane",            "Переулок Хемвик"},
+            {0x17000000u, "m23_00",  "Old Yharnam",                     "Старый Ярнам"},
+            {0x18000000u, "m24_00",  "Cathedral Ward",                  "Соборный округ"},
+            {0x18010000u, "m24_01",  "Central Yharnam",                 "Центральный Ярнам"},
+            {0x18020000u, "m24_02",  "Upper Cathedral Ward",            "Верхний Соборный округ"},
+            {0x19000000u, "m25_00",  "Forsaken Cainhurst Castle",       "Замок Кейнхёрст"},
+            {0x1A000000u, "m26_00",  "Nightmare of Mensis",             "Кошмар Менсиса"},
+            {0x1B000000u, "m27_00",  "Forbidden Woods",                 "Запретный лес"},
+            {0x1C000000u, "m28_00",  "Yahar'gul, Unseen Village",       "Яаарг'ул"},
+            {0x20000000u, "m32_00",  "Byrgenwerth / Lecture / Lake",    "Бюргенверт / Лекторий / Озеро"},
+            {0x21000000u, "m33_00",  "Nightmare Frontier",              "Граница кошмара"},
+            {0x22000000u, "m34_00",  "Hunter's Nightmare (DLC)",        "Кошмар охотника (DLC)"},
+            {0x23000000u, "m35_00",  "Research Hall (DLC)",             "Зал исследований (DLC)"},
+            {0x24000000u, "m36_00",  "Fishing Hamlet (DLC)",            "Рыбацкая деревня (DLC)"},
+        }};
+
+        static char paste_buf[256] = {};
+        static int map_opt_idx = 0;
+        static float tp_x = 0.0f;
+        static float tp_y = 0.0f;
+        static float tp_z = 0.0f;
+        static float tp_yaw = 0.0f;
+        static float tp_pitch = 0.0f;
+        static float tp_rot = 0.0f;
+        static bool tp_set_cam = false;
+        static bool tp_set_rot = false;
+        static bool tp_initialized = false;
+
+        if (!tp_initialized && status.has_pos) {
+            tp_x = status.current_pos[0];
+            tp_y = status.current_pos[1];
+            tp_z = status.current_pos[2];
+            if (status.has_cam) {
+                tp_yaw = status.current_cam_yaw_deg;
+                tp_pitch = status.current_cam_pitch_deg;
+                tp_set_cam = true;
+            }
+            if (status.has_char_rot) {
+                tp_rot = status.current_char_rot_deg;
+                tp_set_rot = true;
+            }
+            tp_initialized = true;
+        }
+
+        // Live current position + camera angle + body facing readout + Copy [Loc] button
+        if (status.in_world && status.has_pos) {
+            const std::uint32_t pm = status.current_packed_map;
+            const std::uint32_t area = (pm >> 24) & 0xFFu;
+            const std::uint32_t blk = (pm >> 16) & 0xFFu;
+            char cur_line[224]{};
+            if (status.has_cam && status.has_char_rot) {
+                std::snprintf(
+                    cur_line, sizeof(cur_line),
+                    "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f, rot=%.2f)",
+                    area, blk, status.current_pos[0], status.current_pos[1], status.current_pos[2],
+                    status.current_cam_yaw_deg, status.current_cam_pitch_deg,
+                    status.current_char_rot_deg);
+            } else if (status.has_cam) {
+                std::snprintf(cur_line, sizeof(cur_line),
+                              "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f)",
+                              area, blk, status.current_pos[0], status.current_pos[1],
+                              status.current_pos[2], status.current_cam_yaw_deg,
+                              status.current_cam_pitch_deg);
+            } else {
+                std::snprintf(cur_line, sizeof(cur_line), "[m%02u_%02u] | Pos=(%.2f, %.2f, %.2f)",
+                              area, blk, status.current_pos[0], status.current_pos[1],
+                              status.current_pos[2]);
+            }
+            ImGui::TextDisabled("%s %s", BbSettings::MenuText("Current:", "Текущая:"), cur_line);
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Copy##tr_copy_pos", "Копир.##tr_copy_pos"))) {
+                SDL_SetClipboardText(cur_line);
+                ImGui::SetClipboardText(cur_line);
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+                ShowToast(BbSettings::MenuText("Copied current [Loc] position & camera angle.",
+                                               "Текущие координаты и угол камеры [Loc] скопированы."),
+                          1.8f);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Use##tr_use_pos", "Взять##tr_use_pos"))) {
+                tp_x = status.current_pos[0];
+                tp_y = status.current_pos[1];
+                tp_z = status.current_pos[2];
+                if (status.has_cam) {
+                    tp_yaw = status.current_cam_yaw_deg;
+                    tp_pitch = status.current_cam_pitch_deg;
+                    tp_set_cam = true;
+                }
+                if (status.has_char_rot) {
+                    tp_rot = status.current_char_rot_deg;
+                    tp_set_rot = true;
+                } else {
+                    tp_set_rot = false;
+                }
+                map_opt_idx = 0;
+                paste_buf[0] = '\0';
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+            }
+        }
+
+        auto apply_parsed_text = [&](const char* txt) -> bool {
+            BbCheats::TeleportTarget parsed{};
+            if (!BbCheats::ParseTeleportInput(txt, parsed)) {
+                return false;
+            }
+            tp_x = parsed.x;
+            tp_y = parsed.y;
+            tp_z = parsed.z;
+            if (parsed.has_cam) {
+                tp_yaw = parsed.cam_yaw_deg;
+                tp_pitch = parsed.cam_pitch_deg;
+                tp_set_cam = true;
+            } else {
+                tp_set_cam = false;
+            }
+            if (parsed.has_char_rot) {
+                tp_rot = parsed.char_rot_deg;
+                tp_set_rot = true;
+            } else {
+                tp_set_rot = false;
+            }
+            map_opt_idx = 0;
+            if (parsed.has_map) {
+                for (int k = 1; k < int(kMapOptions.size()); ++k) {
+                    if (kMapOptions[std::size_t(k)].packed == parsed.packed_map) {
+                        map_opt_idx = k;
+                        break;
+                    }
+                }
+            }
+            return true;
+        };
+
+        // Quick paste bar: live-parses immediately on Ctrl+V or typing (no Enter required).
+        ImGui::BeginDisabled(!can_warp);
+        ImGui::SetNextItemWidth(-156.0f * base_scale);
+        if (ImGui::InputTextWithHint(
+                "##tr_coord_paste",
+                BbSettings::MenuText("Paste [Loc] line (Pos + Cam) or X, Y, Z...",
+                                     "Вставьте строку [Loc] (Pos + Cam) или X, Y, Z..."),
+                paste_buf, sizeof(paste_buf))) {
+            (void)apply_parsed_text(paste_buf);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(BbSettings::MenuText("Paste##tr_paste_btn", "Вставить##tr_paste_btn"),
+                          ImVec2(74.0f * base_scale, 0.0f))) {
+            const char* clip = ImGui::GetClipboardText();
+            char* sdl_clip = nullptr;
+            if (!clip || !*clip) {
+                sdl_clip = SDL_GetClipboardText();
+                clip = sdl_clip;
+            }
+            if (clip && *clip) {
+                std::snprintf(paste_buf, sizeof(paste_buf), "%s", clip);
+                if (apply_parsed_text(paste_buf)) {
+                    PlayOverlaySfx(BbUiSfx::Sound::Select);
+                    ShowToast(BbSettings::MenuText("Parsed map, coordinates & camera.",
+                                                   "Карта, координаты и камера распознаны."),
+                              2.0f);
+                } else {
+                    ShowToast(BbSettings::MenuText("Clipboard does not contain 3 coordinates.",
+                                                   "В буфере не найдены 3 координаты."),
+                              2.0f);
+                }
+            }
+            if (sdl_clip) {
+                SDL_free(sdl_clip);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(BbSettings::MenuText("Parse##tr_parse_btn", "Разбор##tr_parse_btn"),
+                          ImVec2(-1.0f, 0.0f))) {
+            if (apply_parsed_text(paste_buf)) {
+                PlayOverlaySfx(BbUiSfx::Sound::Select);
+            } else {
+                ShowToast(BbSettings::MenuText("Could not parse X, Y, Z.",
+                                               "Не удалось распознать X, Y, Z."),
+                          2.0f);
+            }
+        }
+
+        // Map selector + X / Y / Z fields + Teleport button
+        const auto& cur_opt = kMapOptions[std::size_t(map_opt_idx)];
+        char map_lbl[96]{};
+        if (map_opt_idx == 0) {
+            std::snprintf(map_lbl, sizeof(map_lbl), "%s",
+                          is_ru ? cur_opt.name_ru : cur_opt.name_en);
+        } else {
+            std::snprintf(map_lbl, sizeof(map_lbl), "[%s] %s", cur_opt.code,
+                          is_ru ? cur_opt.name_ru : cur_opt.name_en);
+        }
+        ImGui::SetNextItemWidth(250.0f * base_scale);
+        if (ImGui::BeginCombo("##tr_coord_map", map_lbl)) {
+            for (int k = 0; k < int(kMapOptions.size()); ++k) {
+                const auto& opt = kMapOptions[std::size_t(k)];
+                char opt_lbl[96]{};
+                if (k == 0) {
+                    std::snprintf(opt_lbl, sizeof(opt_lbl), "%s",
+                                  is_ru ? opt.name_ru : opt.name_en);
+                } else {
+                    std::snprintf(opt_lbl, sizeof(opt_lbl), "[%s] %s", opt.code,
+                                  is_ru ? opt.name_ru : opt.name_en);
+                }
+                if (ImGui::Selectable(opt_lbl, map_opt_idx == k)) {
+                    map_opt_idx = k;
+                    PlayOverlaySfx(BbUiSfx::Sound::Select);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        const float coord_w = 82.0f * base_scale;
+        bool manual_edit = false;
+        ImGui::SetNextItemWidth(coord_w);
+        manual_edit |= ImGui::InputFloat("X##tr_x", &tp_x, 0.0f, 0.0f, "%.2f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(coord_w);
+        manual_edit |= ImGui::InputFloat("Y##tr_y", &tp_y, 0.0f, 0.0f, "%.2f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(coord_w);
+        manual_edit |= ImGui::InputFloat("Z##tr_z", &tp_z, 0.0f, 0.0f, "%.2f");
+
+        // Optional exact camera orientation (Yaw / Pitch in degrees, matching `[Loc]` telemetry)
+        ImGui::Checkbox(BbSettings::MenuText("Set Camera##tr_set_cam", "Угол камеры##tr_set_cam"),
+                        &tp_set_cam);
+        ImGui::BeginDisabled(!tp_set_cam);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(coord_w);
+        manual_edit |= ImGui::InputFloat("Yaw##tr_yaw", &tp_yaw, 0.0f, 0.0f, "%.2f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(coord_w);
+        manual_edit |= ImGui::InputFloat("Pitch##tr_pitch", &tp_pitch, 0.0f, 0.0f, "%.2f");
+        ImGui::EndDisabled();
+        if (manual_edit) {
+            paste_buf[0] = '\0';
+        }
+
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.34f, 0.44f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.46f, 0.60f, 1.0f));
+        if (ImGui::Button(
+                BbSettings::MenuText("Teleport to Coordinates##tr_tp_go",
+                                     "Телепортироваться по координатам##tr_tp_go"),
+                ImVec2(-1.0f, 28.0f * base_scale))) {
+            const std::uint32_t dst_packed = kMapOptions[std::size_t(map_opt_idx)].packed;
+            if (BbCheats::QueueTeleportToPosition(tp_x, tp_y, tp_z, dst_packed, 0, tp_set_cam,
+                                                  tp_yaw, tp_pitch, tp_set_cam && tp_set_rot,
+                                                  tp_rot)) {
+                PlayOverlaySfx(BbUiSfx::Sound::Confirm);
+                char toast[224]{};
+                if (dst_packed != 0u &&
+                    (dst_packed & 0xFFFF0000u) != (status.current_packed_map & 0xFFFF0000u)) {
+                    std::snprintf(
+                        toast, sizeof(toast),
+                        BbSettings::MenuText("Warping to %s -> (%.2f, %.2f, %.2f)...",
+                                             "Переход в %s -> (%.2f, %.2f, %.2f)..."),
+                        kMapOptions[std::size_t(map_opt_idx)].code, tp_x, tp_y, tp_z);
+                } else if (tp_set_cam) {
+                    std::snprintf(
+                        toast, sizeof(toast),
+                        BbSettings::MenuText(
+                            "Teleported to (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f).",
+                            "Телепорт в (%.2f, %.2f, %.2f) Cam=(yaw=%.2f, pitch=%+.2f)."),
+                        tp_x, tp_y, tp_z, tp_yaw, tp_pitch);
+                } else {
+                    std::snprintf(toast, sizeof(toast),
+                                  BbSettings::MenuText("Teleported to (%.2f, %.2f, %.2f).",
+                                                       "Телепорт в (%.2f, %.2f, %.2f)."),
+                                  tp_x, tp_y, tp_z);
+                }
+                ShowToast(toast, 2.5f);
+                SetOpen(false);
+            }
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::EndDisabled();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
     ImGui::Spacing();
 
     // Headstone filter & Search
@@ -4721,9 +5022,15 @@ void Menu() {
     static int pending_classic_tab = -1;
     static bool was_native_theme = false;
 
-    const bool want_native =
-        (s.god_menu_theme.load(std::memory_order_relaxed) == BbSettings::GodMenuThemeNative) &&
-        BbGrimoireArt::IsReady();
+    const bool want_native_setting =
+        s.god_menu_theme.load(std::memory_order_relaxed) == BbSettings::GodMenuThemeNative;
+    if (want_native_setting && !BbGrimoireArt::IsReady() && BbCoopHud::IsArtPreloadInFlight()) {
+        // Stage-1 background decode (~40 ms) is finishing right now (only reachable if Insert is
+        // pressed within the first second of launch); wait 1-3 frames instead of flashing Classic
+        // ImGui before snapping to the Open Grimoire Book.
+        return;
+    }
+    const bool want_native = want_native_setting && BbGrimoireArt::IsReady();
     if (want_native) {
         if (!was_native_theme) {
             if (last_active_tab >= 0) {
@@ -5591,6 +5898,14 @@ public:
         cv.notify_one();
     }
 
+    void WakeForSensors() {
+        {
+            std::scoped_lock lk{job_mutex};
+            wake_sensors = true;
+        }
+        cv.notify_one();
+    }
+
     ~AsyncTelemetryWorker() {
         {
             std::scoped_lock lk{job_mutex};
@@ -5608,6 +5923,10 @@ private:
     void Run() {
 #ifdef __linux__
         pthread_setname_np(pthread_self(), "bb:Telemetry");
+        (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 15);
+#elif defined(_WIN32)
+        // Keep background NVML/PDH/file telemetry strictly below game/render threads on 4-6c CPUs.
+        (void)SetThreadPriority(GetCurrentThread(), -2 /* THREAD_PRIORITY_LOWEST */);
 #endif
         using Clock = std::chrono::steady_clock;
         auto next_sensor_poll = Clock::now();
@@ -5624,12 +5943,24 @@ private:
 
             {
                 std::unique_lock lk{job_mutex};
-                cv.wait_until(lk, next_sensor_poll, [this] {
+                auto has_work = [this] {
                     return stop || has_hud_file || pending_cpu_sample || pending_stdout_flush ||
-                           !pending_stdout_log.empty();
-                });
+                           !pending_stdout_log.empty() || wake_sensors;
+                };
+                // When HUD/telemetry is off, sleep indefinitely with zero NVML/PDH timer wakeups.
+                if (BbStats::HudTelemetryActive()) {
+                    cv.wait_until(lk, next_sensor_poll, has_work);
+                } else {
+                    cv.wait(lk, has_work);
+                }
                 if (stop) {
                     break;
+                }
+                if (wake_sensors) {
+                    wake_sensors = false;
+                    if (BbStats::HudTelemetryActive()) {
+                        next_sensor_poll = Clock::now();
+                    }
                 }
                 if (has_hud_file) {
                     hud_file_text = std::move(pending_hud_file);
@@ -5654,13 +5985,9 @@ private:
             }
 
             const auto now = Clock::now();
-            if (now >= next_sensor_poll) {
+            if (BbStats::HudTelemetryActive() && now >= next_sensor_poll) {
                 do_sensors = true;
-                const bool hud_or_menu =
-                    Visible() || BbSettings::Get().show_fps.load(std::memory_order_relaxed) ||
-                    BbFrameTrace::ShouldRequestPresentTiming();
-                const int poll_ms = hud_or_menu ? 1500 : 5000;
-                next_sensor_poll = now + std::chrono::milliseconds(poll_ms);
+                next_sensor_poll = now + std::chrono::milliseconds(1500);
             }
 
             if (do_sensors) {
@@ -5890,6 +6217,7 @@ private:
     double pending_cpu_window = 0.0;
     bool pending_cpu_print = false;
     bool pending_stdout_flush = false;
+    bool wake_sensors = false;
     std::thread worker;
 };
 
@@ -7009,7 +7337,17 @@ void UpdateHudBreakdown(HudBreakdown& h) {
             h.hw_gpu_cat_ms[8], h.hw_gpu_subcat_ms[BbStats::GpuSub_Aa_Upscaler],
             h.hw_gpu_cat_ms[9], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ui_ScaleformHud], h.hw_gpu_subcat_ms[BbStats::GpuSub_Ui_RcasPresent],
             h.bottleneck_en, h.bottleneck_ms, h.avg_bottleneck_ms);
-        AsyncTelemetryWorker::Get().EnqueueHudFileWrite(std::string(hud_buf));
+        static const bool explicit_hud_file = [] {
+            const char* e = std::getenv("BB_HUD_FILE");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool write_hud_file =
+            explicit_hud_file || BbStats::enabled ||
+            (s.show_fps.load(std::memory_order_relaxed) &&
+             s.show_additional_debug.load(std::memory_order_relaxed));
+        if (write_hud_file) {
+            AsyncTelemetryWorker::Get().EnqueueHudFileWrite(std::string(hud_buf));
+        }
         static Clock::time_point last_log_print = now;
         static std::uint64_t last_log_frames = cur_frames;
 #ifndef _WIN32
@@ -8069,7 +8407,11 @@ void FpsCounter() {
     ImGui::Begin("##fps", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-                     ImGuiWindowFlags_NoFocusOnAppearing);
+                     ImGuiWindowFlags_NoFocusOnAppearing |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+    if (menu_open.load(std::memory_order_relaxed)) {
+        ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow());
+    }
     const auto& s = BbSettings::Get();
     const auto out = BbSettings::CurrentOutput();
     const int rw = s.active_render_width.load(std::memory_order_relaxed);
@@ -9791,26 +10133,55 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     if (game.extent.width == 0 || game.extent.height == 0) {
         game = vk::Rect2D{{0, 0}, extent};
     }
-    const auto now = std::chrono::steady_clock::now();
     const float ms = last_present_ms;
-    UpdateHudBreakdown(g_hud);
-    if (std::getenv("BB_MENU_KEYS_FILE") && initialized) {
+    static const bool explicit_hud_env = [] {
+        const char* log_sec = std::getenv("BB_HUD_LOG_SEC");
+        const char* hud_file = std::getenv("BB_HUD_FILE");
+        return (log_sec && log_sec[0] != '\0') ||
+               (hud_file && hud_file[0] != '\0' && hud_file[0] != '0');
+    }();
+    static const bool has_menu_keys_file = [] {
+        const char* e = std::getenv("BB_MENU_KEYS_FILE");
+        return e && e[0] != '\0';
+    }();
+    const bool hud_telemetry =
+        BbSettings::Get().show_fps.load(std::memory_order_relaxed) ||
+        menu_open.load(std::memory_order_relaxed) ||
+        BbFrameTrace::ShouldRequestPresentTiming() || BbStats::enabled || explicit_hud_env;
+    const bool prev_telemetry =
+        BbStats::hud_telemetry_active.exchange(hud_telemetry, std::memory_order_relaxed);
+    if (hud_telemetry != prev_telemetry) {
+        gx_adhoc_opt_set_telemetry_enabled(hud_telemetry ? 1u : 0u);
+    }
+    if (hud_telemetry && !prev_telemetry) {
+        AsyncTelemetryWorker::Get().WakeForSensors();
+    }
+    if (hud_telemetry) {
+        UpdateHudBreakdown(g_hud);
+    }
+    if (has_menu_keys_file && initialized) {
         std::scoped_lock lock{imgui_mutex};
         ScriptedKeys();
     }
     if (initialized) {
-        BbCoopHud::KickAsyncPreload();
+        const bool need_grimoire_now =
+            menu_open.load(std::memory_order_relaxed) ||
+            prompt_active.load(std::memory_order_relaxed) ||
+            banner_active.load(std::memory_order_relaxed) || BbCoopHud::UpdateVisible();
+        // Always pre-warm lightweight Stage-1 Grimoire chrome + serif font once on a low-priority
+        // background thread (~40 ms CPU, after boot shader prewarm settles) so pressing Insert
+        // opens the Native Grimoire instantaneously on Frame 1 with zero plain-ImGui flash and
+        // zero mid-gameplay Vulkan queue stalls (no FlushPendingTextures).
+        BbCoopHud::KickAsyncPreload(/*bypass_delay=*/need_grimoire_now);
         if (BbCoopHud::HasReadyAsyncPreload()) {
             std::scoped_lock lock{imgui_mutex};
-            if (BbCoopHud::CommitAsyncPreloadIfReady()) {
-                std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
-                ImGui_ImplVulkan_FlushPendingTextures();
-            }
+            BbCoopHud::CommitAsyncPreloadIfReady();
         }
     }
     if (!Visible()) {
         return;
     }
+    const auto now = std::chrono::steady_clock::now();
     std::scoped_lock lock{imgui_mutex};
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(extent.width), float(extent.height));
@@ -9877,15 +10248,13 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
 
     BbCoopHud::SyncFrame(base_scale, menu_open);
     BbCoopHud::PrepareTextures(menu_open, false);
-    const bool toast_active = toast_until_ns.load(std::memory_order_acquire) > 0;
-    const bool compile_pill_needed =
-        compile_pill.showing || compile_pill.fade_until_ns > 0 ||
-        BbStats::shader_prewarm_active.load(std::memory_order_relaxed) ||
-        BbStats::shader_autobake_active.load(std::memory_order_relaxed);
-    if (menu_open || prompt_active || banner_active || toast_active || compile_pill_needed) {
-        // Decode official Grimoire, native dialog/toast art, & 7 item-icon atlases once (used by
-        // Native Grimoire, TextPrompt character-name/glyph modals, toasts/banners, and Item Spawner).
+    if (menu_open || prompt_active || banner_active) {
+        // Non-blocking Grimoire art hook: commits once bb:ArtPreload finishes, otherwise kicks
+        // background decode and renders clean fallback UI for a few frames (0 ms stall).
         BbCoopHud::EnsureGrimoireArt();
+    }
+    if (BbGrimoireArt::HasPendingUploads()) {
+        BbGrimoireArt::TrickleUpload();
     }
 
     if (prompt_active.load(std::memory_order_relaxed) && !menu_open &&
@@ -9902,11 +10271,13 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
     BbCoopHud::Draw(game, menu_open, false);
+    const auto& overlay_s = BbSettings::Get();
+    if (overlay_s.show_fps &&
+        (!menu_open || overlay_s.show_additional_debug.load(std::memory_order_relaxed))) {
+        FpsCounter();
+    }
     if (menu_open) {
         Menu();
-    }
-    if (BbSettings::Get().show_fps && !menu_open) {
-        FpsCounter();
     }
     if (prompt_active && !menu_open) {
         TextPrompt();

@@ -6,7 +6,8 @@
 /build_win32_coop_server/
 /dantelion_gx/build/
 /dantelion_gx/build_win32/obj/
-/pgo/
+/pgo/*
+!/pgo/bbgpu.proftext.gz
 /dist/
 __pycache__/
 *.o

@@ -92,10 +92,24 @@ public:
         vk::ImageUsageFlags usage;
     };
     Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
-                      bool discard_contents = false);
+                      bool discard_contents = false, bool readonly_depth = false);
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
+    /// Writes to the reduced proxy as a compute storage image (discarding previous content).
+    Target StorageWrite(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
+                        vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlags2 = vk::AccessFlagBits2::eShaderWrite);
+    /// Copies one reduced color proxy level directly to another without touching native images.
+    bool CopyProxy(VideoCore::ImageId src_id, u32 src_level, VideoCore::ImageId dst_id,
+                   u32 dst_level);
+    /// Clears existing reduced proxy levels directly without resolving or clearing the native image.
+    bool TryClearColor(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
+                       const vk::ClearColorValue& color);
+    /// Clears an existing reduced depth/stencil proxy directly without resolving or filling native.
+    bool TryClearDepthStencil(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
+                              vk::ImageAspectFlags aspect,
+                              const vk::ClearDepthStencilValue& value);
     /// A clear of `range` of a color image: the proxies it covers are not resolved first
     /// (BeginClear, before the native transition) and get the clear too (EndClear), so both
     /// copies hold the clear value and neither a resolve nor a later fill is needed.
@@ -113,6 +127,8 @@ public:
     /// Whether SampleProxy would return the proxy of `image` for these levels.
     [[nodiscard]] bool ProxyCurrent(const VideoCore::Image& image, u32 level = 0,
                                     u32 levels = 1) const;
+    /// Returns true if `view` is one of the reduced proxy `VkImageView` handles owned by `uid`.
+    [[nodiscard]] bool OwnsView(u64 image_uid, vk::ImageView view, u32 level = 0) const;
     /// SampleProxy for a view obtained before (valid while Generation() is unchanged): the
     /// layout to sample it in.
     vk::ImageLayout PrepareSample(const VideoCore::Image& image, u32 level = 0);
@@ -138,6 +154,20 @@ private:
         vk::PipelineStageFlags2 stages = vk::PipelineStageFlagBits2::eTopOfPipe;
         vk::AccessFlags2 write_access{};
         SceneResolution::Coherence state;
+        // Back-to-back partial depth/stencil clear coalescing while `!state.valid` (e.g. separate
+        // depth + stencil clears after Scaleform UI wrote native stencil): once both aspects are
+        // cleared with no intervening native access, clear the reduced proxy directly instead of
+        // downsampling a cleared 1440p depth buffer (`scene proxy fill D32SfloatS8Uint`).
+        vk::ImageAspectFlags pending_partial_ds_aspect{};
+        vk::ClearDepthStencilValue pending_partial_ds_val{};
+        bool preserving_partial_ds = false;
+        // S6-3: Persistent cached depth/stencil resample views (auto-destroyed with Entry).
+        vk::Image resample_src_img{};
+        vk::Image resample_dst_img{};
+        vk::Format resample_fmt = vk::Format::eUndefined;
+        vk::UniqueImageView resample_depth_view;
+        vk::UniqueImageView resample_stencil_view;
+        vk::UniqueImageView resample_target_view;
     };
     static constexpr u64 Key(u64 uid, u32 level) {
         return uid << 4 | level;
@@ -150,7 +180,7 @@ private:
     vk::FormatFeatureFlags Features(vk::Format) const;
     bool Blittable(vk::Format) const;
     bool ShaderResampled(const VideoCore::Image&) const;
-    void Resample(vk::Image src, vk::Image dst, const VideoCore::Image& original,
+    void Resample(Entry& e, vk::Image src, vk::Image dst, const VideoCore::Image& original,
                   vk::Extent2D dst_size);
     vk::Pipeline ResamplePipeline(vk::Format, bool stencil);
     void CreateResampleResources();

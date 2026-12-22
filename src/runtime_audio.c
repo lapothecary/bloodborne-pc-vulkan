@@ -50,6 +50,9 @@ typedef struct {
     int active_mode;         /* Last applied BbAudioMode on this port */
     int primed, drop_warned;
     BbAudioHrtfState *hrtf;  /* Allocated for 8-ch Main ports */
+    unsigned char *scratch_out; /* Sized to frames * 8 * 4 (avoids 144 KiB stack frame / __chkstk) */
+    float *scratch_in_ps4;      /* Sized to frames * 8 for 8-ch HRTF/stereo port */
+    float *scratch_out_st;      /* Sized to frames * 2 for 8-ch HRTF/stereo port */
     uint64_t next_deadline_ns;
     int64_t adjust_ns;
     int window_min, window_count;
@@ -287,7 +290,10 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     if (p->channels == 8 && p->type == 0) {
         p->hrtf = (BbAudioHrtfState *)calloc(1, sizeof(BbAudioHrtfState));
         if (p->hrtf) bb_audio_hrtf_init(p->hrtf, mode == BB_AUDIO_MODE_HRTF);
+        p->scratch_in_ps4 = (float *)malloc((size_t)p->frames * 8u * sizeof(float));
+        p->scratch_out_st = (float *)malloc((size_t)p->frames * 2u * sizeof(float));
     }
+    p->scratch_out = (unsigned char *)malloc((size_t)p->frames * 8u * 4u);
     open_port_output(p, mode);
     p->stats=bb_env("BB_AUDIO_STATS")!=NULL;
     const char *dump=bb_env("BB_AUDIO_DUMP");
@@ -320,6 +326,9 @@ static ABI int32_t audio_close(int32_t handle) {
         if (p->spatial) runtime_audio_spatial_close();
         p->spatial=0;
         if (p->hrtf) { free(p->hrtf); p->hrtf=NULL; }
+        free(p->scratch_out); p->scratch_out=NULL;
+        free(p->scratch_in_ps4); p->scratch_in_ps4=NULL;
+        free(p->scratch_out_st); p->scratch_out_st=NULL;
         if (p->dump) fclose(p->dump);
         if (p->guest_dump) fclose(p->guest_dump);
         p->dump=NULL;
@@ -368,20 +377,28 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         }
 
         size_t out_bytes = (size_t)p->frames * (size_t)p->out_channels * (size_t)p->sample_bytes;
-        unsigned char converted[2048 * 8 * 4];
+        unsigned char *converted = p->scratch_out;
+        unsigned char fallback_out[256 * 8 * 4];
+        if (!converted) {
+            if (out_bytes <= sizeof(fallback_out)) converted = fallback_out;
+            else { pthread_mutex_unlock(&p->lock); return 0; }
+        }
         static const int from_std[8] = {0, 1, 2, 3, 6, 7, 4, 5}; /* SDL/WAVE -> PS4 (L R C LFE SL SR BL BR) */
         static const int to_std[8] = {0, 1, 2, 3, 6, 7, 4, 5};   /* PS4 -> SDL/WAVE (L R C LFE BL BR SL SR) */
+        float ch_gain[8];
+        const float inv_0db_master = master_gain / (float)VOLUME_0DB;
+        for (int c = 0; c < 8; ++c) ch_gain[c] = (float)p->volume[c] * inv_0db_master;
 
-        if (p->channels == 8 && p->out_channels == 2 && p->type == 0 && p->hrtf) {
+        if (p->channels == 8 && p->out_channels == 2 && p->type == 0 && p->hrtf &&
+            p->scratch_in_ps4 && p->scratch_out_st) {
             /* Main 8-ch port -> Stereo / 7.1 Binaural HRTF (with live clickless crossfade). */
-            float in_ps4[2048 * 8];
-            float out_st[2048 * 2];
+            float *in_ps4 = p->scratch_in_ps4;
+            float *out_st = p->scratch_out_st;
             for (size_t f = 0; f < (size_t)p->frames; ++f) {
                 for (int s = 0; s < 8; ++s) {
                     int guest = p->std_layout ? from_std[s] : s;
-                    float gain = (float)p->volume[guest] / VOLUME_0DB * master_gain;
                     in_ps4[f * 8u + (size_t)s] =
-                        take_sample(data, p->is_float, f * 8u + (size_t)guest, gain);
+                        take_sample(data, p->is_float, f * 8u + (size_t)guest, ch_gain[guest]);
                 }
             }
             bb_audio_hrtf_process(p->hrtf, in_ps4, out_st, (size_t)p->frames,
@@ -399,8 +416,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                 float in_ps4[8] = {0}, out_ch[8] = {0};
                 for (int s = 0; s < 8; ++s) {
                     int guest = p->std_layout ? from_std[s] : s;
-                    float gain = (float)p->volume[guest] / VOLUME_0DB * master_gain;
-                    in_ps4[s] = take_sample(data, p->is_float, f * 8u + (size_t)guest, gain);
+                    in_ps4[s] = take_sample(data, p->is_float, f * 8u + (size_t)guest, ch_gain[guest]);
                 }
                 bb_audio_fold8(in_ps4, out_ch, p->out_channels);
                 for (int c = 0; c < p->out_channels; ++c) {
@@ -415,8 +431,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                     int target = (p->channels == 8 && !p->std_layout) ? to_std[c] : c;
                     size_t from = f * (size_t)p->channels + (size_t)c;
                     size_t to = f * (size_t)p->channels + (size_t)target;
-                    float gain = (float)p->volume[c] / VOLUME_0DB * master_gain;
-                    float v = take_sample(data, p->is_float, from, gain);
+                    float v = take_sample(data, p->is_float, from, ch_gain[c]);
                     put_sample(converted, p->is_float, to, v);
                 }
             }
@@ -528,7 +543,9 @@ static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *vo
         if (volume[c]<0 || volume[c]>VOLUME_0DB) { pthread_mutex_unlock(&p->lock); return ERR_INVALID_VOLUME; }
         p->volume[c]=volume[c];
     }
-    if (bb_env_on("BB_AUDIO_TRACE")) {
+    static int audio_trace_on = -1;
+    if (audio_trace_on < 0) audio_trace_on = bb_env_on("BB_AUDIO_TRACE") ? 1 : 0;
+    if (audio_trace_on) {
         static int vol_trace = 64;
         if (vol_trace > 0 && --vol_trace >= 0) {
             printf("Audio trace: port %d volume flags=%#x [%d,%d,%d,%d,%d,%d,%d,%d]\n",

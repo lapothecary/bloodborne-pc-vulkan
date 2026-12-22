@@ -6,6 +6,7 @@
 #include "render/vk_native_postfx.h"
 #include "render/yebis_bloom_math.h"
 #include "shim/bbport_guest_hooks.h"
+#include "shim/bbport_threads.h"
 
 #include <algorithm>
 #include <array>
@@ -33,6 +34,7 @@
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
 #include "render/runtime.h"
+#include "upscale/vk_scene_resolution.h"
 #include "render/scheduler.h"
 #include "render/vk_async_compute.h"
 #include "render/vk_gpu_profiler.h"
@@ -316,8 +318,16 @@ NativePostFx::NativePostFx(const Instance& instance_, Scheduler& scheduler_,
 
 bool NativePostFx::AsyncBloomEnabled() noexcept {
     static const bool enabled = [] {
-        const char* env = std::getenv("BB_ASYNC_POSTFX_BLOOM");
-        return !(env && env[0] == '0');
+        if (const char* env = std::getenv("BB_ASYNC_POSTFX_BLOOM")) {
+            return env[0] != '0';
+        }
+#ifdef _WIN32
+        // S6-5: Splitting Graphics twice (3 vkQueueSubmits) to hide a 0.08-0.18 ms bloom chain
+        // costs ~0.15-0.45 ms of Windows WDDM kernel submit overhead on CPU-bound systems.
+        return false;
+#else
+        return BbThreads::Available() > 8u;
+#endif
     }();
     return enabled;
 }
@@ -1459,6 +1469,17 @@ bool NativePostFx::EnsureOpaqueHdrTarget(u32 hdr_w, u32 hdr_h) {
 
 void NativePostFx::CaptureOpaqueHdr(VideoCore::Image& hdr_image, vk::Image proxy_img,
                                     u32 proxy_w, u32 proxy_h) {
+    const auto& settings = BbSettings::Get();
+    // Must match ReleaseDisabledTargets() predicate: Fire Heat Haze only executes inside the
+    // Bloom pyramid, so never recreate opaque_hdr_half when Bloom is 0% (avoids 2x/frame
+    // scheduler.Finish() destroy/recreate ping-pong).
+    if (!BbSettings::NativePostFxActive() ||
+        !settings.effects[7].load(std::memory_order_relaxed) ||
+        !(settings.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f) ||
+        !settings.fire_heat_haze.load(std::memory_order_relaxed)) {
+        opaque_hdr_valid = false;
+        return;
+    }
     if (!EnsureInit()) {
         return;
     }
@@ -2852,6 +2873,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool obj_moved = (args.flags & BbCp::DirectVk::kNativePostFlagObjMoved) != 0u;
     bool has_vel = false;
     VideoCore::ImageId vel_id{};
+    VideoCore::ImageViewInfo vel_view_info{};
     vk::ImageView vel_view = *dummy_black_2d_view;
     u32 vel_fmt_dbg = 0u;
     u32 vel_w_dbg = 0u;
@@ -2875,6 +2897,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 vel_h_dbg = vel_img_dbg.info.size.height;
                 const auto& vel_view_obj = texture_cache.FindTexture(vel_id, vel_desc);
                 vel_view = *vel_view_obj.image_view;
+                vel_view_info = vel_desc.view_info;
                 has_vel = true;
             }
         }
@@ -2938,13 +2961,25 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (upscaler && has_vel && vel_id && obj_moved &&
         (wants_prepost_hdr || fg_wanted_now || smaa_t2x_wanted)) {
         auto& vel_image = texture_cache.GetImage(vel_id);
-        runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead);
-        runtime.FlushBarriers();
-        vel_transited_early = true;
-        upscaler->SetNativeObjectVelocity(vel_view, vk::ImageLayout::eShaderReadOnlyOptimal,
-                                          u32(fps_q4_int_now));
+        bool used_vel_proxy = false;
+        if (reduced_proxy && runtime.scene_targets &&
+            runtime.scene_targets->ProxyCurrent(vel_image, 0u)) {
+            if (const auto vp = runtime.scene_targets->SampleProxy(vel_image, vel_view_info)) {
+                vel_view = vp->view;
+                used_vel_proxy = true;
+                vel_transited_early = true;
+                upscaler->SetNativeObjectVelocity(vel_view, vp->layout, u32(fps_q4_int_now));
+            }
+        }
+        if (!used_vel_proxy) {
+            runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+            runtime.FlushBarriers();
+            vel_transited_early = true;
+            upscaler->SetNativeObjectVelocity(vel_view, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                              u32(fps_q4_int_now));
+        }
     }
 
     const std::array<float, 2> frame_depth_jitter =
@@ -3053,9 +3088,19 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     }
     if (mb_active && has_vel && vel_id && !vel_transited_early) {
         auto& vel_image = texture_cache.GetImage(vel_id);
-        runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead);
+        bool used_vel_proxy = false;
+        if (reduced_proxy && runtime.scene_targets &&
+            runtime.scene_targets->ProxyCurrent(vel_image, 0u)) {
+            if (const auto vp = runtime.scene_targets->SampleProxy(vel_image, vel_view_info)) {
+                vel_view = vp->view;
+                used_vel_proxy = true;
+            }
+        }
+        if (!used_vel_proxy) {
+            runtime.Transit(&vel_image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+        }
     }
     if (lut3d_active && lut_id) {
         auto& lut_image = texture_cache.GetImage(lut_id);
@@ -4502,12 +4547,16 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.ca_params[1] = ca_lat_y;
     ubo.ca_params[2] = ca_uni_x;
     ubo.ca_params[3] = ca_uni_y;
-    static const auto s_postfx_t0 = std::chrono::steady_clock::now();
-    const double now_sec_hh =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - s_postfx_t0).count();
     ubo.bloom_params[0] = bloom_intensity;
     ubo.bloom_params[1] = heat_haze_str;
-    ubo.bloom_params[2] = static_cast<float>(std::fmod(now_sec_hh, 4096.0));
+    if (heat_haze_str > 0.0f) {
+        static const auto s_postfx_t0 = std::chrono::steady_clock::now();
+        const double now_sec_hh =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - s_postfx_t0).count();
+        ubo.bloom_params[2] = static_cast<float>(std::fmod(now_sec_hh, 4096.0));
+    } else {
+        ubo.bloom_params[2] = 0.0f;
+    }
     ubo.bloom_params[3] = 1.0f / static_cast<float>(std::max(final_out_extent.height, 1u));
     ubo.flags_misc[0] = shader_flags;
     ubo.flags_misc[1] = static_cast<u32>(std::max(args.tone_type, 0));

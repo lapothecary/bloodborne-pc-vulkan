@@ -13,9 +13,12 @@
 //     and `LuaEvent` (`0x154a680`) with zero-overhead 1/64-frame X-Ray telemetry.
 // ============================================================================
 
+#include "bbport_frame_rate.h"
 #include "game_engine/game_engine_movemap.h"
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -31,8 +34,11 @@
 #endif
 
 #include "common/atomic_wait.h"
+#include "game_engine/game_engine_registry.h"
 #include "game_engine/game_engine_runtime.h"
 #include "shim/bbport_cheats.h"
+
+extern "C" void runtime_memory_note_write(std::uintptr_t address, std::uint64_t size);
 
 namespace BbGameEngine {
 
@@ -84,8 +90,20 @@ constexpr std::uintptr_t kVmaStrDlMtxUnk        = 0x0493c34dULL;
 constexpr std::uintptr_t kVmaStrDlCondFile      = 0x0493c0afULL;
 constexpr std::uintptr_t kVmaStrDlCondInval     = 0x0493c275ULL;
 
-constexpr std::uint64_t kDlEvMainSpinNs         = 150000ULL; // 150 us covers C_Wait1/C_Wait3/MenuMan
-constexpr std::uint64_t kDlEvWorkerSpinNs       = 25000ULL;  // 25 us bridges back-to-back CSChr waves
+inline bool LowCoreCountCpu() noexcept {
+    static const bool low_cores = [] {
+        const unsigned hw = std::thread::hardware_concurrency();
+        return hw > 0u && hw <= 8u;
+    }();
+    return low_cores;
+}
+
+inline std::uint64_t DlEvMainSpinNs() noexcept {
+    return LowCoreCountCpu() ? 10000ULL : 150000ULL;
+}
+inline std::uint64_t DlEvWorkerSpinNs() noexcept {
+    return LowCoreCountCpu() ? 0ULL : 25000ULL;
+}
 
 // DLTaskWorkerPool (`0x02032200` / `0x02032370`) globals, vtables & error strings
 constexpr std::uintptr_t kVmaDlPoolCachedAlloc  = 0x05540668ULL;
@@ -399,14 +417,16 @@ constexpr std::size_t kMaxPools = 16u;
 FastPoolSync g_pool_syncs[kMaxPools]{};
 std::mutex g_pool_bind_mtx;
 
-// Worker warm spin (25 us) catches back-to-back hkbWorld / HavokWorld waves
-// (~2 us gap) in ~20 ns with zero futex, while parking cleanly before AdhocDraw
-// starts so CCD-0 cores remain 100% uncontended for GXWorker:1..5.
-constexpr std::uint64_t kWorkerSpinNs = 25000ULL;
-// Main thread owns its dedicated CCD-0 core ([6-7]) and waits for 30-250 us
-// Havok waves; 500 us user-space spin eliminates 100% of steady-state ThreadSync
-// kernel sleep while still yielding on long loading/stall spikes.
-constexpr std::uint64_t kMainWaitSpinNs = 500000ULL;
+// Scale Havok pool spin budgets by core count: on >8-thread CPUs (e.g. 16c/32t dual-CCD),
+// 25 us worker spin + 500 us main spin eliminates steady-state ThreadSync futexes; on <=8-thread
+// CPUs (6c/6t i5-8400, 4c/8t Steam Deck), workers park immediately (0 us) and main caps at 10 us
+// so spinning threads never starve the very worker or GPU pipeline thread they share cores with.
+inline std::uint64_t PoolWorkerSpinNs() noexcept {
+    return LowCoreCountCpu() ? 0ULL : 25000ULL;
+}
+inline std::uint64_t PoolMainWaitSpinNs() noexcept {
+    return LowCoreCountCpu() ? 10000ULL : 500000ULL;
+}
 
 [[gnu::always_inline]] inline FastPoolSync* FindPoolSyncFast(void* pool) noexcept {
     for (std::size_t i = 0; i < kMaxPools; ++i) {
@@ -489,7 +509,9 @@ inline void DispatchWorkers(std::uint8_t* pool, void* fn, void* arg) noexcept {
         sync->wake_seq.fetch_add(1u, std::memory_order_seq_cst);
         if (sync->sleeping_workers.load(std::memory_order_seq_cst) > 0) {
             Common::AtomicNotifyAll(sync->wake_seq);
-            g_s5_xray.pool_worker_futex_wakes.fetch_add(1ULL, std::memory_order_relaxed);
+            if (deep) {
+                g_s5_xray.pool_worker_futex_wakes.fetch_add(1ULL, std::memory_order_relaxed);
+            }
         }
     } else {
         if (sync) {
@@ -519,20 +541,23 @@ inline void WaitForWorkersCompletion(std::uint8_t* pool) noexcept {
     if (num_threads > 0) {
         if (sync && sync->use_fast) {
             if (sync->remaining.load(std::memory_order_acquire) != 0) {
-                const std::uint64_t spin_start = NowNs();
-                std::uint32_t iter = 0u;
-                while (sync->remaining.load(std::memory_order_acquire) != 0) {
-                    _mm_pause();
-                    if ((++iter & 63u) == 0u) {
-                        if (NowNs() - spin_start >= kMainWaitSpinNs) {
-                            break;
+                const std::uint64_t main_spin_ns = PoolMainWaitSpinNs();
+                if (main_spin_ns > 0ULL) {
+                    const std::uint64_t spin_start = NowNs();
+                    std::uint32_t iter = 0u;
+                    while (sync->remaining.load(std::memory_order_acquire) != 0) {
+                        _mm_pause();
+                        if ((++iter & 63u) == 0u) {
+                            if (NowNs() - spin_start >= main_spin_ns) {
+                                break;
+                            }
                         }
                     }
                 }
                 if (sync->remaining.load(std::memory_order_acquire) != 0) {
                     sync->main_sleeping.fetch_add(1, std::memory_order_seq_cst);
                     std::int32_t rem = sync->remaining.load(std::memory_order_seq_cst);
-                    if (rem != 0) {
+                    if (rem != 0 && sample) {
                         g_s5_xray.pool_main_futex_waits.fetch_add(1ULL, std::memory_order_relaxed);
                     }
                     while (rem != 0) {
@@ -580,27 +605,31 @@ inline bool FastWorkerWait(FastPoolSync* sync, int worker_idx, std::uint64_t& my
             continue;
         }
 
-        // Phase 1: brief user-space spin (catches back-to-back hkbWorld / HavokWorld waves in ~20 ns)
-        const std::uint64_t spin_start = NowNs();
-        std::uint32_t iter = 0u;
-        bool ready = false;
-        while (true) {
-            if (kill_flag->load(std::memory_order_acquire) != 0u) {
-                return false;
-            }
-            if (sync->dispatch_gen.load(std::memory_order_acquire) != my_gen) {
-                ready = true;
-                break;
-            }
-            _mm_pause();
-            if ((++iter & 63u) == 0u) {
-                if (NowNs() - spin_start >= kWorkerSpinNs) {
+        // Phase 1: brief user-space spin on >8-thread CPUs (0 us on <=8-thread CPUs so idle
+        // Havok workers never steal cores from GXWorkers / DrawPipe / VkRecorder).
+        const std::uint64_t worker_spin_ns = PoolWorkerSpinNs();
+        if (worker_spin_ns > 0ULL) {
+            const std::uint64_t spin_start = NowNs();
+            std::uint32_t iter = 0u;
+            bool ready = false;
+            while (true) {
+                if (kill_flag->load(std::memory_order_acquire) != 0u) {
+                    return false;
+                }
+                if (sync->dispatch_gen.load(std::memory_order_acquire) != my_gen) {
+                    ready = true;
                     break;
                 }
+                _mm_pause();
+                if ((++iter & 63u) == 0u) {
+                    if (NowNs() - spin_start >= worker_spin_ns) {
+                        break;
+                    }
+                }
             }
-        }
-        if (ready) {
-            continue;
+            if (ready) {
+                continue;
+            }
         }
 
         // Phase 2: futex sleep (0% CPU burn during AdhocDraw, menus, loading, or FPS caps)
@@ -2598,8 +2627,8 @@ std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Wait(void* ev_ptr, std::uint3
     bool resolved_spin = false;
 
     if (opt && timeout_ms == 0xffffffffu) {
-        if ((flags_atomic->load(std::memory_order_acquire) & 2u) == 0u) {
-            const std::uint64_t budget_ns = is_main ? kDlEvMainSpinNs : kDlEvWorkerSpinNs;
+        const std::uint64_t budget_ns = is_main ? DlEvMainSpinNs() : DlEvWorkerSpinNs();
+        if (budget_ns > 0ULL && (flags_atomic->load(std::memory_order_acquire) & 2u) == 0u) {
             const std::uint32_t max_iters = is_main ? 16000u : 2500u;
             const std::uint64_t t_spin0 = (t_wait0 != 0ULL) ? t_wait0 : NowNs();
             for (std::uint32_t sp = 0u; sp < max_iters; ++sp) {
@@ -2608,7 +2637,7 @@ std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Wait(void* ev_ptr, std::uint3
                     break;
                 }
                 _mm_pause();
-                if ((sp & 15u) == 15u && t_spin0 != 0ULL && (NowNs() - t_spin0) >= budget_ns) {
+                if ((sp & 63u) == 63u && t_spin0 != 0ULL && (NowNs() - t_spin0) >= budget_ns) {
                     break;
                 }
             }
@@ -2619,13 +2648,16 @@ std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Wait(void* ev_ptr, std::uint3
     DlEvLockMutex(mtx);
 
     std::int32_t ret = 0;
-    const std::uint32_t cur_flags = flags_atomic->load(std::memory_order_acquire);
     bool used_cond = false;
-    if ((cur_flags & 2u) == 0u) {
+    while ((flags_atomic->load(std::memory_order_acquire) & 2u) == 0u) {
         used_cond = true;
+        const std::uint32_t cur_flags = flags_atomic->load(std::memory_order_relaxed);
         flags_atomic->store(cur_flags | 4u, std::memory_order_relaxed);
         ret = ResolveFn<std::int32_t (PS4_SYSV_ABI*)(void*, void*, std::uint32_t)>(0x02083e80ULL)(
             self + 0x10, mtx, timeout_ms);
+        if (timeout_ms != 0xffffffffu || ret != 0) {
+            break;
+        }
     }
 
     DlEvUnlockMutex(mtx);
@@ -2660,6 +2692,129 @@ std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Wait(void* ev_ptr, std::uint3
 
     return ret;
 }
+
+// ============================================================================
+// Per-pool lockless 1,024-node free-list stand-in allocator for CSEzWork
+// (`0x02032370`). Eliminates general-allocator heap lock contention while
+// holding the pool queue lock (`pool + 0x30`). All alloc/free on a pool's job
+// list runs under that pool's queue lock or in `~CSEzWork`, so zero extra locks
+// are needed. Returns every cached node to the original allocator when the
+// sentinel is freed in `~CSEzWork`.
+// ============================================================================
+namespace {
+
+constexpr std::uintptr_t kVmaEzGeneralAllocator = 0x05540420ULL;
+constexpr std::uintptr_t kVmaEzAllocatorVtable  = 0x053aefa0ULL;
+constexpr int kEzAllocVtableSlots = 28;
+constexpr std::size_t kEzAllocSlotIdx = 0x58u / 8u;
+constexpr std::size_t kEzFreeSlotIdx  = 0x70u / 8u;
+constexpr std::uint64_t kEzNodeSize   = 0x18ULL;
+constexpr std::uint32_t kEzNodeCap    = 1024u;
+constexpr std::size_t kEzMaxCaches    = 32u;
+
+struct alignas(64) EzNodeCache {
+    std::uint64_t vtable;
+    std::uint64_t heap;
+    std::uint64_t original;
+    std::uint64_t sentinel;
+    std::uint64_t top;
+    std::uint32_t count;
+    std::atomic<std::uint32_t> state; // 0 = free, 1 = claimed, 2 = in-use
+    std::uint64_t slots[kEzAllocVtableSlots];
+};
+
+EzNodeCache g_ez_node_caches[kEzMaxCaches]{};
+
+bool EzNodeCacheEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BB_EZ_NODE_CACHE");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
+
+using EzAllocAlignedFn = std::uint64_t (PS4_SYSV_ABI*)(std::uint64_t self, std::uint64_t size,
+                                                       std::uint64_t align);
+using EzFreeAlignedFn  = std::uint64_t (PS4_SYSV_ABI*)(std::uint64_t self, std::uint64_t p);
+
+std::uint64_t PS4_SYSV_ABI EzNodeCache_Alloc(std::uint64_t self, std::uint64_t size,
+                                             std::uint64_t align) noexcept {
+    auto& c = *reinterpret_cast<EzNodeCache*>(static_cast<std::uintptr_t>(self));
+    if (size == kEzNodeSize && align <= 8ULL && c.top != 0ULL) {
+        const std::uint64_t node = c.top;
+        c.top = *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(node));
+        --c.count;
+        return node;
+    }
+    auto** orig_vtbl = *reinterpret_cast<void***>(static_cast<std::uintptr_t>(c.original));
+    return reinterpret_cast<EzAllocAlignedFn>(orig_vtbl[kEzAllocSlotIdx])(c.original, size, align);
+}
+
+std::uint64_t PS4_SYSV_ABI EzNodeCache_Free(std::uint64_t self, std::uint64_t p) noexcept {
+    auto& c = *reinterpret_cast<EzNodeCache*>(static_cast<std::uintptr_t>(self));
+    const std::uint64_t original = c.original;
+    auto** orig_vtbl = *reinterpret_cast<void***>(static_cast<std::uintptr_t>(original));
+    auto fn_free = reinterpret_cast<EzFreeAlignedFn>(orig_vtbl[kEzFreeSlotIdx]);
+    if (p != 0ULL && p == c.sentinel) {
+        // ~CSEzWork's final free of the list sentinel: return every cached node first.
+        for (std::uint32_t n = c.count < kEzNodeCap ? c.count : kEzNodeCap; n != 0u && c.top != 0ULL;
+             --n) {
+            const std::uint64_t node = c.top;
+            c.top = *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(node));
+            fn_free(original, node);
+        }
+        c.top = 0ULL;
+        c.count = 0u;
+        c.sentinel = 0ULL;
+        c.state.store(0u, std::memory_order_release);
+        return fn_free(original, p);
+    }
+    if (p != 0ULL && c.count < kEzNodeCap) {
+        *reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(p)) = c.top;
+        c.top = p;
+        ++c.count;
+        return 0ULL;
+    }
+    return fn_free(original, p);
+}
+
+void MaybeInstallEzNodeCache(std::uint8_t* pool) noexcept {
+    if (!EzNodeCacheEnabled() || !NativeOptActive()) {
+        return;
+    }
+    const std::uint64_t general = *GuestPtr<const std::uint64_t>(kVmaEzGeneralAllocator);
+    const std::uint64_t slot = *reinterpret_cast<const std::uint64_t*>(pool + 0x28);
+    if (general == 0ULL || slot != general) {
+        return;
+    }
+    const std::uint64_t vt = *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(slot));
+    if (vt != static_cast<std::uint64_t>(ResolveVma(kVmaEzAllocatorVtable))) {
+        return;
+    }
+    for (EzNodeCache& c : g_ez_node_caches) {
+        std::uint32_t expect = 0u;
+        if (!c.state.compare_exchange_strong(expect, 1u, std::memory_order_acquire)) {
+            continue;
+        }
+        const auto* src_vtbl = reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(vt));
+        for (int i = 0; i < kEzAllocVtableSlots; ++i) {
+            c.slots[i] = src_vtbl[i];
+        }
+        c.slots[kEzAllocSlotIdx] = reinterpret_cast<std::uint64_t>(&EzNodeCache_Alloc);
+        c.slots[kEzFreeSlotIdx]  = reinterpret_cast<std::uint64_t>(&EzNodeCache_Free);
+        c.vtable   = reinterpret_cast<std::uint64_t>(&c.slots[0]);
+        c.heap     = *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(slot + 8ULL));
+        c.original = slot;
+        c.sentinel = *reinterpret_cast<const std::uint64_t*>(pool + 0x18);
+        c.top      = 0ULL;
+        c.count    = 0u;
+        c.state.store(2u, std::memory_order_release);
+        *reinterpret_cast<std::uint64_t*>(pool + 0x28) = reinterpret_cast<std::uint64_t>(&c);
+        return;
+    }
+}
+
+} // namespace
 
 // ============================================================================
 // [74] 0x02032370 (450 B) — DLTaskWorkerPool::PopAndExecuteOneTask
@@ -2701,6 +2856,7 @@ std::uint8_t PS4_SYSV_ABI GameEngine_DLTaskWorkerPool_PopAndExecuteOneTask(void*
             --(*reinterpret_cast<std::uint64_t*>(pool + 0x20));
         }
     }
+    MaybeInstallEzNodeCache(pool);
 
     q_mtx_vtbl = *reinterpret_cast<void***>(q_mtx);
     reinterpret_cast<UnlockFn>(q_mtx_vtbl[0x28 / 8])(q_mtx);
@@ -2892,6 +3048,968 @@ void PS4_SYSV_ABI GameEngine_DLTaskWorkerPool_FlushAndWake(void* pool_ptr) noexc
             g_s5_xray.dlpool_main_helped.fetch_add(helped, std::memory_order_relaxed);
         }
     }
+}
+
+// ============================================================================
+// 0x020368c0 (232 B) — DLAdaptiveMutex::Lock
+//
+// Exact state-machine parity with `eboot.bin`: bits 0..39 = owner (low 40 bits
+// of `scePthreadSelf`), bits 40..63 = sleeper count, `+0x08` = spin budget in
+// TSC ticks, `+0x10` = sleep semaphore handle, `+0x18` = atomic lock word.
+// Stock code executes a no-op `lock cmpxchg` with its own value on every spin
+// iteration (causing severe MESI cache-line ping-pong across `CSChrThread`
+// workers). Here we spin on a plain relaxed load + `_mm_pause()`, executing
+// CAS only to acquire or count in as a sleeper.
+// ============================================================================
+std::int32_t PS4_SYSV_ABI GameEngine_DLAdaptiveMutex_Lock(void* mtx_ptr) noexcept {
+    auto* m = static_cast<std::uint8_t*>(mtx_ptr);
+    constexpr std::uintptr_t kVmaPthreadSelf = 0x02bbfe78ULL;
+    constexpr std::uintptr_t kVmaWaitSema    = 0x02bbec78ULL;
+    constexpr std::uintptr_t kVmaPanic       = 0x020b55b0ULL;
+    constexpr std::uintptr_t kVmaPanicFile   = 0x0493b017ULL;
+    constexpr std::uintptr_t kVmaPanicText   = 0x0493b0cbULL;
+    constexpr std::uint64_t kOwnerMask       = 0x000000ffffffffffULL;
+    constexpr std::uint64_t kSleepersMask    = 0xffffff0000000000ULL;
+    constexpr std::uint64_t kOneSleeper      = 0x0000010000000000ULL;
+
+    using SelfFn     = std::uint64_t (PS4_SYSV_ABI*)();
+    using WaitSemaFn = std::int32_t (PS4_SYSV_ABI*)(std::uint64_t sema, std::int32_t need,
+                                                    void* timeout);
+    using PanicFn    = void (PS4_SYSV_ABI*)(const void* file, std::int32_t line,
+                                            const void* text, ...);
+
+    const std::uint64_t self = ResolveFn<SelfFn>(kVmaPthreadSelf)();
+    auto* word = reinterpret_cast<std::atomic<std::uint64_t>*>(m + 0x18);
+    std::uint64_t old = word->load(std::memory_order_relaxed);
+    // Uncontended fast-path: acquire without issuing 2x __rdtsc() or reading spin budget.
+    {
+        const std::uint64_t owner = old & kOwnerMask;
+        if (owner == 0ULL || owner == self) [[likely]] {
+            const std::uint64_t want = (old & kSleepersMask) | (self & kOwnerMask);
+            if (word->compare_exchange_weak(old, want, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) [[likely]] {
+                return 0;
+            }
+        }
+    }
+
+    const std::uint64_t start = __rdtsc();
+    std::uint64_t now = start;
+    std::uint64_t until =
+        start + static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    *reinterpret_cast<const std::int32_t*>(m + 0x08)));
+
+    for (;;) {
+        const std::uint64_t owner = old & kOwnerMask;
+        if (owner == 0ULL || owner == self) {
+            const std::uint64_t want = (old & kSleepersMask) | (self & kOwnerMask);
+            if (word->compare_exchange_weak(old, want, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+                return 0;
+            }
+            continue;
+        }
+        if (now < until) {
+            _mm_pause();
+            now = __rdtsc();
+            until = start + static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                                *reinterpret_cast<const std::int32_t*>(m + 0x08)));
+            old = word->load(std::memory_order_relaxed);
+            continue;
+        }
+        if (!word->compare_exchange_weak(old, old + kOneSleeper, std::memory_order_acquire,
+                                         std::memory_order_relaxed)) {
+            continue;
+        }
+        const std::uint64_t sema = *reinterpret_cast<const std::uint64_t*>(m + 0x10);
+        if (ResolveFn<WaitSemaFn>(kVmaWaitSema)(sema, 1, nullptr) != 0) {
+            ResolveFn<PanicFn>(kVmaPanic)(GuestPtr<const void>(kVmaPanicFile), 0xa9,
+                                          GuestPtr<const void>(kVmaPanicText));
+        }
+        return 0;
+    }
+}
+
+// ============================================================================
+// 0x01fbde30 (654 B) — Parallel Streamed Resource Copy (`ez_copy`)
+//
+// Stock PS4 code splits a streamed resource copy into page-aligned CSEzWork
+// jobs (for slow PS4 write-combined memory) and returns a work group that
+// `SprjFileStep::STEP_Update` blocks on (7-27 ms hitches on PC). On PC system
+// RAM, copying inline with write-watch notification before/after `memmove`
+// completes in microseconds and returns `*group = 0` ("nothing to wait for").
+// ============================================================================
+std::uint64_t* PS4_SYSV_ABI GameEngine_EzCopy_ParallelCopy(
+    std::uint64_t* group, std::uint64_t unused1, std::uint64_t pool,
+    void* dst, const void* src, std::size_t n) noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BB_EZ_COPY");
+        return !(e && e[0] == '0');
+    }();
+    if (!enabled || !NativeOptActive()) {
+        static std::atomic<void*> orig_fn{nullptr};
+        void* fn = orig_fn.load(std::memory_order_acquire);
+        if (!fn) {
+            fn = GetOriginalTrampolineByVma(0x01fbde30ULL);
+            orig_fn.store(fn, std::memory_order_release);
+        }
+        if (fn) {
+            using OrigFn = std::uint64_t* (PS4_SYSV_ABI*)(std::uint64_t*, std::uint64_t,
+                                                          std::uint64_t, void*, const void*,
+                                                          std::size_t);
+            return reinterpret_cast<OrigFn>(fn)(group, unused1, pool, dst, src, n);
+        }
+    }
+    if (group) {
+        *group = 0ULL;
+    }
+    if (!dst || !src || n == 0u) {
+        return group;
+    }
+    runtime_memory_note_write(reinterpret_cast<std::uintptr_t>(dst), static_cast<std::uint64_t>(n));
+    std::memmove(dst, src, n);
+    runtime_memory_note_write(reinterpret_cast<std::uintptr_t>(dst), static_cast<std::uint64_t>(n));
+    return group;
+}
+
+// ============================================================================
+// 0x011d7030 (150 B) — GX Render-Path Flush Wait (`flush_wait`)
+//
+// Stock code spins in a tight loop without `pause` or `yield` waiting for the
+// GPU command processor label at `*(ctx + 0xc30)` to reach `*(ctx + 0x3400)-1`,
+// starving the command processor thread on <= 6-core CPUs during area loads.
+// ============================================================================
+void PS4_SYSV_ABI GameEngine_GX_FlushWait(void* ctx_ptr) noexcept {
+    auto* ctx = static_cast<const std::uint8_t*>(ctx_ptr);
+    const std::uint64_t submitted =
+        *reinterpret_cast<const volatile std::uint64_t*>(ctx + 0x3400);
+    if (submitted == 0ULL) {
+        return;
+    }
+    const auto* done =
+        *reinterpret_cast<const volatile std::uint64_t* const*>(ctx + 0x0c30);
+    const std::uint64_t want = submitted - 1ULL;
+    if (*done >= want) {
+        return;
+    }
+    const unsigned pause_limit = LowCoreCountCpu() ? 256u : 2048u;
+    std::chrono::steady_clock::time_point t0{};
+    bool t0_init = false;
+    bool logged = false;
+    for (unsigned i = 0; *done < want; ++i) {
+        if (i < pause_limit) {
+            _mm_pause();
+        } else {
+            if (!t0_init) {
+                t0 = std::chrono::steady_clock::now();
+                t0_init = true;
+            }
+            if (i < pause_limit + 64u) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            if (!logged && (i & 255u) == 0u &&
+                std::chrono::steady_clock::now() - t0 > std::chrono::seconds(1)) {
+                logged = true;
+                std::printf("[GameEngine] GX_FlushWait: waited >1s for flush %llu (done=%llu)\n",
+                            static_cast<unsigned long long>(want),
+                            static_cast<unsigned long long>(*done));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 0x028fe7c0 (3,634 B) & 0x028fe2e0 (821 B) — CSMovieIns::Draw & Close
+//
+// Upstream FromSoft race fix: `CSMovieIns` mutates GX's immediate context
+// (shaders, CB rename map) on the main thread while `GXRenderThread` is still
+// executing the previous frame's batch on that same immediate context. Wait for
+// `GXRenderThread`'s idle event (`[GX+0x348]+0x68`) in 100 ms steps (bounded
+// 5 s) whenever called from a thread other than `GXRenderThread`.
+// ============================================================================
+namespace {
+
+bool MovieDrawWaitEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BB_MOVIE_DRAW_WAIT");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
+
+std::uint8_t* GetGxRenderThreadAndImmediate(void*& out_immediate) noexcept {
+    constexpr std::uintptr_t kVmaGxManager = 0x055406c8ULL;
+    auto* gx = *GuestPtr<std::uint8_t*>(kVmaGxManager);
+    if (!gx) {
+        out_immediate = nullptr;
+        return nullptr;
+    }
+    auto* wrapper = *reinterpret_cast<std::uint8_t**>(gx + 0x10);
+    out_immediate = wrapper ? *reinterpret_cast<void**>(wrapper + 0x08) : nullptr;
+    return wrapper ? *reinterpret_cast<std::uint8_t**>(gx + 0x348) : nullptr;
+}
+
+void WaitGxRenderThreadIdleForMovie(std::uint8_t* rt) noexcept {
+    if (!rt || !MovieDrawWaitEnabled()) {
+        return;
+    }
+    auto* idle_event = rt + 0x68;
+    const auto is_idle = [idle_event]() noexcept {
+        return (*reinterpret_cast<const volatile std::uint32_t*>(idle_event + 0x18) & 2u) != 0u;
+    };
+    if (is_idle()) {
+        return;
+    }
+    // Never deadlock if called from GXRenderThread itself.
+    auto* rt_thread = *reinterpret_cast<std::uint8_t**>(rt + 0x08);
+    if (rt_thread) {
+        using SelfFn = std::uint64_t (PS4_SYSV_ABI*)();
+        const std::uint64_t self = ResolveFn<SelfFn>(0x02bbfe78ULL)();
+        if (*reinterpret_cast<const std::uint64_t*>(rt_thread + 0x18) == self) {
+            return;
+        }
+    }
+    auto** ev_vtbl = *reinterpret_cast<void***>(idle_event);
+    using WaitFn = std::uint64_t (PS4_SYSV_ABI*)(void* ev, std::uint32_t timeout_us);
+    auto fn_wait = reinterpret_cast<WaitFn>(ev_vtbl[0x18 / 8]);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!is_idle()) {
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
+            break;
+        }
+        fn_wait(idle_event, 100000u);
+    }
+}
+
+} // namespace
+
+std::uint64_t PS4_SYSV_ABI GameEngine_MoviePlayer_Draw(void* player, void* ctx,
+                                                       void* out_view) noexcept {
+    void* immediate = nullptr;
+    if (auto* rt = GetGxRenderThreadAndImmediate(immediate); rt && ctx && ctx == immediate) {
+        WaitGxRenderThreadIdleForMovie(rt);
+    }
+    static std::atomic<void*> orig_fn{nullptr};
+    void* fn = orig_fn.load(std::memory_order_acquire);
+    if (!fn) {
+        fn = GetOriginalTrampolineByVma(0x028fe7c0ULL);
+        orig_fn.store(fn, std::memory_order_release);
+    }
+    using DrawFn = std::uint64_t (PS4_SYSV_ABI*)(void*, void*, void*);
+    return fn ? reinterpret_cast<DrawFn>(fn)(player, ctx, out_view) : 0ULL;
+}
+
+std::uint64_t PS4_SYSV_ABI GameEngine_MoviePlayer_Close(void* player) noexcept {
+    void* immediate = nullptr;
+    if (auto* rt = GetGxRenderThreadAndImmediate(immediate)) {
+        WaitGxRenderThreadIdleForMovie(rt);
+    }
+    static std::atomic<void*> orig_fn{nullptr};
+    void* fn = orig_fn.load(std::memory_order_acquire);
+    if (!fn) {
+        fn = GetOriginalTrampolineByVma(0x028fe2e0ULL);
+        orig_fn.store(fn, std::memory_order_release);
+    }
+    using CloseFn = std::uint64_t (PS4_SYSV_ABI*)(void*);
+    return fn ? reinterpret_cast<CloseFn>(fn)(player) : 0ULL;
+}
+
+// ============================================================================
+// 0x022d11d0 (1,072 B) — RenderQueue::Partition (DS3 PC Tail-Run Split)
+//
+// Bloodborne's 31-entry partition table (`0x0513ae90`) leaves opaque/G-buffer
+// runs `0x3e/0` (entry 17) and `0x3e/5` (entry 19) with `cap=0, per=0` (1 giant
+// un-splittable chunk, blocking both multi-chunk splitting and work-stealing).
+// Dark Souls III PC sets `entry 17: cap=5, per=10` and `entry 19: cap=3, per=10`.
+// When called from `parallel_for` (`0x00ec7846`) with `n >= 40` items in those
+// two runs, apply the DS3 PC limits (falling back to stock table on chunk-table
+// overflow so the 63-slot table never overflows).
+// ============================================================================
+namespace {
+
+constexpr std::uintptr_t kVmaRqTable         = 0x0513ae90ULL;
+constexpr std::uintptr_t kVmaRqFromParForRet = 0x00ec7846ULL;
+constexpr std::uint32_t kRqTableEntries      = 31u;
+constexpr std::uint32_t kRqTableEntryBytes   = 0x24u;
+constexpr std::uint32_t kRqChunkMax          = 0x3fu;
+constexpr std::uint32_t kRqTailItems         = 40u;
+
+std::uint32_t g_rq_cut_table[(kRqTableEntries + 1u) * 9u]{};
+std::once_flag g_rq_cut_once;
+
+bool RqSplitEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BB_RQ_SPLIT");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
+
+void EnsureRqCutTable() noexcept {
+    std::call_once(g_rq_cut_once, [] {
+        const auto* src = GuestPtr<const std::uint32_t>(kVmaRqTable);
+        std::memcpy(g_rq_cut_table, src, sizeof(g_rq_cut_table));
+        // Entry 17 (`0x3e/0`): cap = 5, per = 10; Entry 19 (`0x3e/5`): cap = 3, per = 10.
+        g_rq_cut_table[17u * 9u + 3u] = 5u;
+        g_rq_cut_table[17u * 9u + 4u] = 10u;
+        g_rq_cut_table[19u * 9u + 3u] = 3u;
+        g_rq_cut_table[19u * 9u + 4u] = 10u;
+    });
+}
+
+inline const std::uint8_t* RqEntryOf(std::uint32_t key, const std::uint8_t* table) noexcept {
+    const std::uint32_t cat = (key >> 22) & 0x3fu;
+    const std::uint32_t sub = (key >> 16) & 0x3fu;
+    const std::uint8_t* e = table;
+    for (std::uint32_t j = 0; j < kRqTableEntries; ++j, e += kRqTableEntryBytes) {
+        const std::uint32_t lo   = *reinterpret_cast<const std::uint32_t*>(e + 0);
+        const std::uint32_t next = *reinterpret_cast<const std::uint32_t*>(e + kRqTableEntryBytes);
+        if (lo <= cat && next > cat) {
+            const std::uint32_t s = *reinterpret_cast<const std::uint32_t*>(e + 4);
+            if (s == 0xffffffffu || lo != cat || s <= sub) {
+                return e;
+            }
+        } else if (lo == cat && next == cat &&
+                   *reinterpret_cast<const std::uint32_t*>(e + 4) <= sub &&
+                   *reinterpret_cast<const std::uint32_t*>(e + kRqTableEntryBytes + 4) > sub) {
+            return e;
+        }
+    }
+    return nullptr;
+}
+
+inline void RqPutChunk(std::uint8_t* q, std::uint32_t at, std::uint32_t first,
+                       std::uint32_t last, std::uint32_t size, const std::uint8_t* e) noexcept {
+    std::uint8_t* c = q + 0x30u + static_cast<std::size_t>(at) * 0x18u;
+    *reinterpret_cast<std::uint32_t*>(c + 0x00) = first;
+    *reinterpret_cast<std::uint32_t*>(c + 0x04) = last;
+    *reinterpret_cast<std::uint32_t*>(c + 0x08) = size;
+    *reinterpret_cast<std::uint32_t*>(c + 0x0c) = *reinterpret_cast<const std::uint32_t*>(e + 0x18);
+    *reinterpret_cast<std::uint32_t*>(c + 0x10) = *reinterpret_cast<const std::uint32_t*>(e + 0x1c);
+    *(c + 0x14) = *(e + 0x20);
+}
+
+std::uint32_t RunRqPartition(std::uint8_t* q, std::uint32_t first, std::uint32_t last,
+                             std::uint32_t max_chunks, const std::uint8_t* table,
+                             bool tail_only, bool& out_overflow) noexcept {
+    const auto* game_table = GuestPtr<const std::uint8_t>(kVmaRqTable);
+    const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(q + 0x10);
+    const std::uint32_t end = (count > last) ? last : count;
+    const auto* items = *reinterpret_cast<const std::uint8_t* const*>(q + 0x08);
+    const std::uint32_t before = *reinterpret_cast<const std::uint32_t*>(q + 0x630);
+    std::uint32_t n_chunks = before;
+    const std::uint8_t* cur = nullptr;
+    const std::uint8_t* prev = nullptr;
+    std::uint32_t start = first;
+    bool overflow = false;
+
+    for (std::uint32_t i = first; i < end;) {
+        const std::uint8_t* item = items + static_cast<std::size_t>(i) * 0x18u;
+        const std::uint8_t* next = nullptr;
+        if (!prev) {
+            next = RqEntryOf(*reinterpret_cast<const std::uint32_t*>(item), table);
+        } else {
+            const std::uint32_t key = *reinterpret_cast<const std::uint32_t*>(item);
+            const std::uint32_t x = *reinterpret_cast<const std::uint32_t*>(prev) ^ key;
+            if (x <= 0x0fffffffu && (x & 0x0fc00000u) == 0u && (x & 0x3f0000u) == 0u) {
+                next = cur;
+            } else {
+                next = RqEntryOf(key, table);
+                if (!next || next != cur) {
+                    const std::uint32_t n = i - start;
+                    if (n == 0u) {
+                        start = i;
+                    } else {
+                        const std::uint8_t* lim = cur;
+                        if (tail_only && cur) {
+                            const auto idx = static_cast<std::uint32_t>((cur - table) / kRqTableEntryBytes);
+                            if ((idx == 17u || idx == 19u) && n < kRqTailItems) {
+                                lim = game_table + (cur - table);
+                            }
+                        }
+                        std::uint32_t cut = 1u;
+                        std::uint32_t least = 5u;
+                        if (lim) {
+                            const std::uint32_t per = *reinterpret_cast<const std::uint32_t*>(lim + 0x10);
+                            least = *reinterpret_cast<const std::uint32_t*>(lim + 0x14);
+                            if (per == 0u) {
+                                cut = *reinterpret_cast<const std::uint32_t*>(lim + 0x08);
+                            } else {
+                                const std::uint32_t cap = *reinterpret_cast<const std::uint32_t*>(lim + 0x0c);
+                                cut = n / per + ((n % per != 0u) ? 1u : 0u);
+                                if (cap < cut) {
+                                    cut = cap;
+                                }
+                                if (cut == 0u) {
+                                    cut = 1u;
+                                }
+                            }
+                        }
+                        const std::uint32_t by_least = (least != 0u) ? (n / least) : 0u;
+                        const std::uint32_t chunks = (cut < by_least) ? cut : by_least;
+                        if (max_chunks < 2u || chunks < 2u) {
+                            if (cur) {
+                                RqPutChunk(q, n_chunks, start, i, n, cur);
+                                ++n_chunks;
+                            }
+                            start = i;
+                        } else if (*(q + 0x634) != 0u) {
+                            std::uint32_t grain = n / chunks;
+                            if (grain <= 10u) {
+                                grain = 10u;
+                            }
+                            if (n < 10u) {
+                                grain = n;
+                            }
+                            RqPutChunk(q, n_chunks, start, i, grain, cur);
+                            ++n_chunks;
+                            start = i;
+                        } else if (chunks + n_chunks > kRqChunkMax - 1u) {
+                            overflow = true;
+                            break;
+                        } else {
+                            const std::uint32_t base_sz = n / chunks;
+                            const std::uint32_t longer = n % chunks;
+                            std::uint32_t at = start;
+                            for (std::uint32_t k = 0u; k != chunks; ++k) {
+                                const std::uint32_t s = base_sz + ((k < longer) ? 1u : 0u);
+                                RqPutChunk(q, n_chunks + k, at, at + s, s, cur);
+                                at += s;
+                            }
+                            start = at;
+                            n_chunks += chunks;
+                        }
+                    }
+                }
+            }
+        }
+        prev = item;
+        ++i;
+        cur = next;
+        if (n_chunks >= kRqChunkMax) {
+            if (i < end) {
+                overflow = true;
+            }
+            break;
+        }
+    }
+
+    out_overflow = overflow;
+    std::uint8_t* c = q + 0x30u + static_cast<std::size_t>(n_chunks) * 0x18u;
+    *reinterpret_cast<std::uint32_t*>(c + 0x00) = start;
+    *reinterpret_cast<std::uint32_t*>(c + 0x04) = end;
+    *reinterpret_cast<std::uint32_t*>(c + 0x08) = end - start;
+    if (cur) {
+        *reinterpret_cast<std::uint32_t*>(c + 0x0c) = *reinterpret_cast<const std::uint32_t*>(cur + 0x18);
+        *reinterpret_cast<std::uint32_t*>(c + 0x10) = *reinterpret_cast<const std::uint32_t*>(cur + 0x1c);
+        *(c + 0x14) = *(cur + 0x20);
+    } else {
+        *reinterpret_cast<std::uint64_t*>(c + 0x0c) = 0xffffffff00000012ULL;
+        *(c + 0x14) = 0u;
+    }
+    const std::uint32_t made = (n_chunks + 1u) - before;
+    *reinterpret_cast<std::uint32_t*>(q + 0x630) = n_chunks + 1u;
+    return made;
+}
+
+} // namespace
+
+std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_Partition(void* q_ptr, std::uint32_t first,
+                                                            std::uint32_t last,
+                                                            std::uint32_t max_chunks) noexcept {
+    const auto ret_addr = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
+    const bool from_par_for =
+        (g_ge_image_base != 0) && (ret_addr == ResolveVma(kVmaRqFromParForRet));
+
+    if (!NativeOptActive() || !RqSplitEnabled() || !from_par_for) {
+        static std::atomic<void*> orig_fn{nullptr};
+        void* fn = orig_fn.load(std::memory_order_acquire);
+        if (!fn) {
+            fn = GetOriginalTrampolineByVma(0x022d11d0ULL);
+            orig_fn.store(fn, std::memory_order_release);
+        }
+        using PartFn = std::uint32_t (PS4_SYSV_ABI*)(void*, std::uint32_t, std::uint32_t,
+                                                     std::uint32_t);
+        return fn ? reinterpret_cast<PartFn>(fn)(q_ptr, first, last, max_chunks) : 0u;
+    }
+
+    EnsureRqCutTable();
+    auto* q = static_cast<std::uint8_t*>(q_ptr);
+    const std::uint32_t before = *reinterpret_cast<const std::uint32_t*>(q + 0x630);
+
+    bool overflow = false;
+    // M4-5: Skip tail-run cuts when capped at <= 60 FPS (where coarse chunks have lower job overhead),
+    // unless explicitly forced with BB_RQ_SPLIT=force.
+    static const bool rq_force_split = [] {
+        const char* e = std::getenv("BB_RQ_SPLIT");
+        return e && std::strcmp(e, "force") == 0;
+    }();
+    const int eff_cap = BbFrameRate::EffectiveLimit();
+    const bool skip_low_cap = !rq_force_split && (eff_cap > 0 && eff_cap <= 60);
+    if (skip_low_cap) {
+        std::uint32_t made_stock = RunRqPartition(
+            q, first, last, max_chunks, GuestPtr<const std::uint8_t>(kVmaRqTable), false, overflow);
+        return made_stock;
+    }
+
+    const std::uint32_t made = RunRqPartition(
+        q, first, last, max_chunks, reinterpret_cast<const std::uint8_t*>(g_rq_cut_table), true,
+        overflow);
+    if (!overflow) {
+        return made;
+    }
+
+    // Overflow fallback: reset write cursor and re-run with stock partition table.
+    *reinterpret_cast<std::uint32_t*>(q + 0x630) = before;
+    bool ignored_overflow = false;
+    return RunRqPartition(q, first, last, max_chunks, GuestPtr<const std::uint8_t>(kVmaRqTable),
+                          false, ignored_overflow);
+}
+
+// M4-5: Longest-first chunk push (`0x0ec7810`) on high-FPS frames where tail-run cuts are active.
+// Dispatches the heaviest chunks first so the last worker finishes earlier (eliminating tail skew).
+namespace {
+
+bool RqPushLongestEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BB_RQ_PUSH");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+void SortChunksLongestFirst(std::uint8_t* chunks_begin, std::uint32_t count) noexcept {
+    if (count < 2u || count > 64u) {
+        return;
+    }
+    constexpr std::size_t kChunkBytes = 0x18u;
+    std::uint32_t lens[64];
+    std::uint8_t recs[64][kChunkBytes];
+    std::uint8_t order[64];
+    for (std::uint32_t k = 0u; k < count; ++k) {
+        const std::uint8_t* c = chunks_begin + static_cast<std::size_t>(k) * kChunkBytes;
+        const std::uint32_t f = *reinterpret_cast<const std::uint32_t*>(c + 0x00u);
+        const std::uint32_t l = *reinterpret_cast<const std::uint32_t*>(c + 0x04u);
+        lens[k] = (l > f) ? (l - f) : 0u;
+        std::memcpy(recs[k], c, kChunkBytes);
+        order[k] = static_cast<std::uint8_t>(k);
+    }
+    for (std::uint32_t k = 1u; k < count; ++k) {
+        const std::uint8_t o = order[k];
+        std::uint32_t j = k;
+        while (j > 0u && lens[order[j - 1u]] < lens[o]) {
+            order[j] = order[j - 1u];
+            --j;
+        }
+        order[j] = o;
+    }
+    for (std::uint32_t k = 0u; k < count; ++k) {
+        std::memcpy(chunks_begin + static_cast<std::size_t>(k) * kChunkBytes, recs[order[k]],
+                    kChunkBytes);
+    }
+}
+
+} // namespace
+
+std::uint32_t PS4_SYSV_ABI GameEngine_RenderQueue_ParallelFor(void* q_ptr, void* ctx_ptr,
+                                                              std::uint32_t first,
+                                                              std::uint32_t last,
+                                                              std::uint32_t limit) noexcept {
+    using ParForFn = std::uint32_t (PS4_SYSV_ABI*)(void*, void*, std::uint32_t, std::uint32_t,
+                                                   std::uint32_t);
+    auto call_orig = [&]() -> std::uint32_t {
+        static std::atomic<void*> orig_fn{nullptr};
+        void* fn = orig_fn.load(std::memory_order_acquire);
+        if (!fn) {
+            fn = GetOriginalTrampolineByVma(0x00ec7810ULL);
+            orig_fn.store(fn, std::memory_order_release);
+        }
+        return fn ? reinterpret_cast<ParForFn>(fn)(q_ptr, ctx_ptr, first, last, limit) : 0u;
+    };
+
+    const int eff_cap = BbFrameRate::EffectiveLimit();
+    if (!NativeOptActive() || !RqSplitEnabled() || !RqPushLongestEnabled() ||
+        (eff_cap > 0 && eff_cap <= 60) || !q_ptr) {
+        return call_orig();
+    }
+
+    auto* q = static_cast<std::uint8_t*>(q_ptr);
+    using PartVfn = std::uint32_t (PS4_SYSV_ABI*)(void*, std::uint32_t, std::uint32_t, std::uint32_t);
+    auto* vtbl = *reinterpret_cast<void* const* const*>(q);
+    // Invoke virtual Partition (slot 3 -> +0x18). Because this call returns into our host function
+    // rather than guest 0x0ec7846, call GameEngine_RenderQueue_Partition directly when vtbl[3]
+    // points to 0x022d11d0 so our tail-run cuts remain active!
+    std::uint32_t n = 0u;
+    if (vtbl && reinterpret_cast<std::uintptr_t>(vtbl[3]) == ResolveVma(0x022d11d0ULL)) {
+        EnsureRqCutTable();
+        const std::uint32_t before_p = *reinterpret_cast<const std::uint32_t*>(q + 0x630u);
+        bool overflow = false;
+        n = RunRqPartition(q, first, last, limit,
+                           reinterpret_cast<const std::uint8_t*>(g_rq_cut_table), true, overflow);
+        if (overflow) {
+            *reinterpret_cast<std::uint32_t*>(q + 0x630u) = before_p;
+            bool ignored = false;
+            n = RunRqPartition(q, first, last, limit, GuestPtr<const std::uint8_t>(kVmaRqTable),
+                               false, ignored);
+        }
+    } else if (vtbl && vtbl[3]) {
+        n = reinterpret_cast<PartVfn>(vtbl[3])(q_ptr, first, last, limit);
+    } else {
+        return call_orig();
+    }
+
+    struct ParForFunctor {
+        std::uint64_t vtable;
+        void* ctx;
+        void* queue;
+    };
+    ParForFunctor functor{ResolveVma(0x052ea060ULL), ctx_ptr, q_ptr};
+    const auto gx = *GuestPtr<const std::uintptr_t>(0x055406c8ULL);
+    if (!gx) {
+        return n;
+    }
+    const std::uintptr_t jobs = gx + 0x278u;
+    const std::uint32_t participants =
+        *reinterpret_cast<const std::uint32_t*>(gx + 0x280u);
+    const bool sorted = (*GuestPtr<const std::uint8_t>(0x05122754ULL)) != 0u;
+    const std::uint32_t total = *reinterpret_cast<const std::uint32_t*>(q + 0x630u);
+    std::uint32_t i = (total >= n) ? (total - n) : 0u;
+    if (sorted && total > i + 1u) {
+        std::uint8_t* b = q + 0x30u + static_cast<std::size_t>(i) * 0x18u;
+        const std::uint32_t sort_count = (total - 1u) - i;
+        SortChunksLongestFirst(b, sort_count);
+    }
+
+    using VoidFn = std::uint64_t (PS4_SYSV_ABI*)();
+    using JobForFn = std::uint64_t (PS4_SYSV_ABI*)(void*, void*, std::uint32_t);
+    using PushFn = std::uint64_t (PS4_SYSV_ABI*)(std::uintptr_t, std::uint64_t, std::uint32_t);
+    using WakeFn = std::uint64_t (PS4_SYSV_ABI*)(std::uintptr_t, std::uint32_t, std::uint32_t);
+    using BarrierFn = std::uint64_t (PS4_SYSV_ABI*)(std::uintptr_t);
+
+    ResolveFn<VoidFn>(0x021b6fe0ULL)();
+    const auto job_for = ResolveFn<JobForFn>(0x021b7010ULL);
+    const auto push_job = ResolveFn<PushFn>(0x021b8af0ULL);
+    for (; i < *reinterpret_cast<const std::uint32_t*>(q + 0x630u); ++i) {
+        const std::uint8_t* c = q + 0x30u + static_cast<std::size_t>(i) * 0x18u;
+        std::uint32_t worker = 0u;
+        if ((*GuestPtr<const std::uint8_t>(0x05122754ULL)) != 0u &&
+            *reinterpret_cast<const std::uint32_t*>(c + 0x10u) <= 5u && participants > 0u) {
+            worker = i % participants;
+        }
+        struct RangeDesc {
+            std::uint32_t first;
+            std::uint32_t last;
+            std::uint32_t grain;
+        };
+        const std::uint32_t rf = *reinterpret_cast<const std::uint32_t*>(c + 0x00u);
+        const std::uint32_t rl = *reinterpret_cast<const std::uint32_t*>(c + 0x04u);
+        const std::int32_t span = static_cast<std::int32_t>(rl - rf);
+        const std::int32_t sz = *reinterpret_cast<const std::int32_t*>(c + 0x08u);
+        RangeDesc range{rf, rl, static_cast<std::uint32_t>(span > sz ? sz : span)};
+        const std::uint64_t job = job_for(&functor, &range, worker);
+        push_job(jobs, job, worker);
+    }
+    ResolveFn<VoidFn>(0x021b7000ULL)();
+    ResolveFn<WakeFn>(0x021b8670ULL)(jobs, 0u, limit);
+    ResolveFn<BarrierFn>(0x021b8710ULL)(jobs);
+    return n;
+}
+
+// ============================================================================
+// 0x02277780 (1,744 B) & 0x02277e50 (2,207 B) — 30 Hz Water Interaction Gate
+//
+// Bloodborne integrates GXWaterInteractionHeightMap with a fixed step (dt=0.003)
+// once per rendered frame, causing 2x/4x wave speed and wasted GPU passes at
+// 60/120+ FPS. Gate updates to 30 steps/sec of GXWorld game time (`+0x78cc`),
+// undoing height-map ring rotation on held frames, preserving latest impulses,
+// and stepping immediately when the screen-space camera crosses a whole unit.
+// ============================================================================
+namespace {
+
+constexpr std::uintptr_t kVmaGxWorld = 0x05540dd8ULL;
+constexpr float kWaterStepSec        = 1.0f / 30.0f;
+constexpr float kWaterThresholdSec   = 0.75f * kWaterStepSec;
+constexpr int kWaterMaxManagers      = 4;
+constexpr int kWaterMaxGrids         = 32;
+
+enum WaterStepKind : std::uint8_t { kWaterSkip = 0, kWaterStart, kWaterTime, kWaterCamera };
+
+struct WaterManagerGate {
+    std::atomic<std::uintptr_t> manager{0};
+    bool started = false;
+    bool have_camera = false;
+    bool decided = false;
+    bool waiting = false;
+    float last_time = 0.0f;
+    float banked = 0.0f;
+    float camera_x = 0.0f;
+    float camera_z = 0.0f;
+    WaterStepKind why = kWaterSkip;
+    int turned = 0;
+    std::uint8_t* grids[kWaterMaxGrids]{};
+};
+
+WaterManagerGate g_water_gates[kWaterMaxManagers]{};
+std::atomic<bool> g_water_task_seen{false};
+
+bool WaterGateEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BB_WATER_GATE");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
+
+inline float WaterTrunc(float x) noexcept {
+    return (std::fabs(x) < 1e7f) ? static_cast<float>(static_cast<long long>(x)) : x;
+}
+
+WaterManagerGate* FindWaterGate(std::uintptr_t mgr, bool claim) noexcept {
+    for (WaterManagerGate& g : g_water_gates) {
+        std::uintptr_t cur = g.manager.load(std::memory_order_acquire);
+        if (cur == mgr) {
+            return &g;
+        }
+        if (cur == 0 && claim &&
+            (g.manager.compare_exchange_strong(cur, mgr, std::memory_order_acq_rel) || cur == mgr)) {
+            return &g;
+        }
+    }
+    return nullptr;
+}
+
+inline void WaterTurnRound(std::uint8_t* grid) noexcept {
+    auto* map    = *reinterpret_cast<void**>(grid + 0x10);
+    auto* last   = *reinterpret_cast<void**>(grid + 0xd0);
+    auto* before = *reinterpret_cast<void**>(grid + 0xd8);
+    *reinterpret_cast<void**>(grid + 0x10) = before;
+    *reinterpret_cast<void**>(grid + 0xd0) = map;
+    *reinterpret_cast<void**>(grid + 0xd8) = last;
+}
+
+inline void WaterTurnBack(std::uint8_t* grid) noexcept {
+    auto* map    = *reinterpret_cast<void**>(grid + 0x10);
+    auto* last   = *reinterpret_cast<void**>(grid + 0xd0);
+    auto* before = *reinterpret_cast<void**>(grid + 0xd8);
+    *reinterpret_cast<void**>(grid + 0x10) = last;
+    *reinterpret_cast<void**>(grid + 0xd0) = before;
+    *reinterpret_cast<void**>(grid + 0xd8) = map;
+}
+
+inline bool WaterUpdateRuns(const std::uint8_t* mgr) noexcept {
+    return *(mgr + 0x78) != 0u && *reinterpret_cast<const void* const*>(mgr + 0x68) != nullptr;
+}
+
+bool WaterCollectGrids(const std::uint8_t* mgr, WaterManagerGate& g) noexcept {
+    g.turned = 0;
+    if (!WaterUpdateRuns(mgr)) {
+        return true;
+    }
+    auto add = [&](std::uint8_t* grid) noexcept -> bool {
+        if (!grid || *reinterpret_cast<void**>(grid + 0x10) == nullptr || *(grid + 0x30) != 3u) {
+            return true;
+        }
+        if (g.turned >= kWaterMaxGrids) {
+            return false;
+        }
+        g.grids[g.turned++] = grid;
+        return true;
+    };
+    auto* none = *reinterpret_cast<std::uint8_t* const*>(mgr + 0x68);
+    auto* first = *reinterpret_cast<std::uint8_t* const* const*>(mgr + 0x18);
+    auto* end   = *reinterpret_cast<std::uint8_t* const* const*>(mgr + 0x20);
+    for (auto* it = first; it < end; ++it) {
+        std::uint8_t* holder = *it;
+        if (!holder || *(holder + 0x18) == 0u || holder == none) {
+            continue;
+        }
+        if (!add(*reinterpret_cast<std::uint8_t**>(holder))) {
+            return false;
+        }
+    }
+    if (auto* screen = *reinterpret_cast<std::uint8_t* const*>(mgr + 0x60)) {
+        return add(*reinterpret_cast<std::uint8_t**>(screen));
+    }
+    return true;
+}
+
+void WaterRequeueImpulses(const std::uint8_t* mgr) noexcept {
+    auto* first = *reinterpret_cast<std::uint8_t* const* const*>(mgr + 0x40);
+    auto* end   = *reinterpret_cast<std::uint8_t* const* const*>(mgr + 0x48);
+    for (auto* it = first; it < end; ++it) {
+        std::uint8_t* surf = *it;
+        if (!surf) {
+            continue;
+        }
+        auto* taken  = *reinterpret_cast<std::uint8_t**>(surf + 0x98);
+        auto* queued = *reinterpret_cast<std::uint8_t**>(surf + 0xa0);
+        if (!taken || !queued || taken == queued) {
+            continue;
+        }
+        const auto t_first = *reinterpret_cast<std::uintptr_t*>(taken + 0x08);
+        const auto t_end   = *reinterpret_cast<std::uintptr_t*>(taken + 0x10);
+        if (t_end <= t_first) {
+            continue;
+        }
+        const std::size_t bytes = t_end - t_first;
+        const auto q_first = *reinterpret_cast<std::uintptr_t*>(queued + 0x08);
+        const auto q_end   = *reinterpret_cast<std::uintptr_t*>(queued + 0x10);
+        const auto q_room  = *reinterpret_cast<std::uintptr_t*>(queued + 0x18);
+        if (q_end > q_first) {
+            *reinterpret_cast<std::uintptr_t*>(taken + 0x10) = t_first;
+        } else if (q_end >= q_first && q_room >= q_end && (q_room - q_end) >= bytes) {
+            std::memmove(reinterpret_cast<void*>(q_end), reinterpret_cast<const void*>(t_first), bytes);
+            *reinterpret_cast<std::uintptr_t*>(queued + 0x10) = q_end + bytes;
+            *reinterpret_cast<std::uintptr_t*>(taken + 0x10) = t_first;
+        } else if (q_end == q_first &&
+                   *reinterpret_cast<std::uint64_t*>(taken + 0x20) ==
+                       *reinterpret_cast<std::uint64_t*>(queued + 0x20)) {
+            for (std::size_t off = 0x08; off <= 0x18; off += 0x08) {
+                const std::uint64_t tmp = *reinterpret_cast<std::uint64_t*>(taken + off);
+                *reinterpret_cast<std::uint64_t*>(taken + off) =
+                    *reinterpret_cast<std::uint64_t*>(queued + off);
+                *reinterpret_cast<std::uint64_t*>(queued + off) = tmp;
+            }
+        } else {
+            *reinterpret_cast<std::uintptr_t*>(taken + 0x10) = t_first;
+        }
+    }
+}
+
+} // namespace
+
+std::uint64_t PS4_SYSV_ABI GameEngine_Water_Update(void* mgr_ptr) noexcept {
+    static std::atomic<void*> orig_fn{nullptr};
+    void* fn = orig_fn.load(std::memory_order_acquire);
+    if (!fn) {
+        fn = GetOriginalTrampolineByVma(0x02277780ULL);
+        orig_fn.store(fn, std::memory_order_release);
+    }
+    using UpdateFn = std::uint64_t (PS4_SYSV_ABI*)(void*);
+    auto game = reinterpret_cast<UpdateFn>(fn);
+    if (!game) {
+        return 0ULL;
+    }
+
+    auto* gx_world = *GuestPtr<const std::uint8_t*>(kVmaGxWorld);
+    if (!NativeOptActive() || !WaterGateEnabled() || !gx_world || !mgr_ptr ||
+        !g_water_task_seen.load(std::memory_order_relaxed)) {
+        return game(mgr_ptr);
+    }
+    auto* m = FindWaterGate(reinterpret_cast<std::uintptr_t>(mgr_ptr), true);
+    if (!m) {
+        return game(mgr_ptr);
+    }
+    auto* mgr = static_cast<std::uint8_t*>(mgr_ptr);
+    if (m->waiting) {
+        WaterRequeueImpulses(mgr);
+    }
+    m->waiting = false;
+    m->decided = true;
+    m->turned = 0;
+
+    const float now = *reinterpret_cast<const float*>(gx_world + 0x78cc);
+    if (!m->started || !(now >= m->last_time) || (now - m->last_time) > 1.0f) {
+        m->started = true;
+        m->last_time = now;
+        m->banked = 0.0f;
+        m->have_camera = false;
+        m->why = kWaterStart;
+    } else {
+        m->banked += (now - m->last_time);
+        m->last_time = now;
+        if (m->banked >= kWaterThresholdSec) {
+            m->banked -= kWaterStepSec;
+            if (m->banked > kWaterStepSec) {
+                m->banked = kWaterStepSec;
+            }
+            m->why = kWaterTime;
+        } else {
+            m->why = kWaterSkip;
+        }
+    }
+
+    if (m->why != kWaterSkip) {
+        return game(mgr_ptr);
+    }
+    if (!WaterCollectGrids(mgr, *m)) {
+        m->why = kWaterTime;
+        m->turned = 0;
+        return game(mgr_ptr);
+    }
+    m->waiting = WaterUpdateRuns(mgr);
+    const std::uint64_t r = game(mgr_ptr);
+    for (int i = m->turned - 1; i >= 0; --i) {
+        WaterTurnBack(m->grids[i]);
+    }
+    return r;
+}
+
+std::uint64_t PS4_SYSV_ABI GameEngine_Water_Task(void* self, void* context, void* param) noexcept {
+    static std::atomic<void*> orig_fn{nullptr};
+    void* fn = orig_fn.load(std::memory_order_acquire);
+    if (!fn) {
+        fn = GetOriginalTrampolineByVma(0x02277e50ULL);
+        orig_fn.store(fn, std::memory_order_release);
+    }
+    using TaskFn = std::uint64_t (PS4_SYSV_ABI*)(void*, void*, void*);
+    auto game = reinterpret_cast<TaskFn>(fn);
+    if (!game) {
+        return 0ULL;
+    }
+
+    g_water_task_seen.store(true, std::memory_order_relaxed);
+    const std::uintptr_t mgr_addr =
+        param ? *reinterpret_cast<const std::uintptr_t*>(param) : 0;
+    auto* m = (NativeOptActive() && WaterGateEnabled() && mgr_addr != 0)
+                  ? FindWaterGate(mgr_addr, false)
+                  : nullptr;
+    if (!m || !m->decided) {
+        return game(self, context, param);
+    }
+    m->decided = false;
+
+    const auto* mgr = reinterpret_cast<const std::uint8_t*>(mgr_addr);
+    bool scroll = (*(mgr + 0x79) != 0u);
+    float cx = 0.0f;
+    float cz = 0.0f;
+    const auto* cam =
+        context ? *reinterpret_cast<const std::uint8_t* const*>(
+                      static_cast<const std::uint8_t*>(context) + 0x3f8)
+                : nullptr;
+    if (scroll && cam) {
+        cx = WaterTrunc(*reinterpret_cast<const float*>(cam + 0x30));
+        cz = WaterTrunc(*reinterpret_cast<const float*>(cam + 0x38));
+    } else {
+        scroll = false;
+    }
+
+    WaterStepKind why = m->why;
+    if (why == kWaterSkip) {
+        if (!scroll || (m->have_camera && cx == m->camera_x && cz == m->camera_z)) {
+            return 0ULL;
+        }
+        why = kWaterCamera;
+        m->banked -= kWaterStepSec;
+        if (m->banked < -kWaterStepSec) {
+            m->banked = -kWaterStepSec;
+        }
+    }
+    if (scroll) {
+        m->have_camera = true;
+        m->camera_x = cx;
+        m->camera_z = cz;
+    }
+    if (m->why == kWaterSkip) {
+        for (int i = 0; i < m->turned; ++i) {
+            WaterTurnRound(m->grids[i]);
+        }
+        m->waiting = false;
+    }
+    m->turned = 0;
+    return game(self, context, param);
 }
 
 } // extern "C"

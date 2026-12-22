@@ -97,6 +97,7 @@ void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
     }
     dst->flags |= modified;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->InvalidateCopySource();
 }
 
 std::atomic<bool> g_csm_static_cache_low_vram{false};
@@ -390,11 +391,23 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       std::optional<VideoCore::SubresourceRange> range,
                       std::source_location caller) {
     BeforeImageAccess();
+    if (image && image->backing && image->backing->HasPendingClear()) [[unlikely]] {
+        FlushPendingClear(image);
+    }
     if (async_acquire_hook) [[unlikely]] {
         async_acquire_hook(async_acquire_context, image);
     }
     if (scene_targets) {
         scene_targets->NativeAccess(*image, dst_access, caller);
+    }
+    constexpr vk::AccessFlags2 kWriteAccessMask =
+        vk::AccessFlagBits2::eColorAttachmentWrite |
+        vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+        vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
+        vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eHostWrite |
+        vk::AccessFlagBits2::eMemoryWrite;
+    if (bool(dst_access & kWriteAccessMask)) {
+        image->InvalidateCopySource();
     }
     // Never batch two overlapping transitions for the same VkImage into a single
     // vkCmdPipelineBarrier2 call: Vulkan executes barriers within one command concurrently,
@@ -599,6 +612,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                      Stage::eCopy, AccessBit::eTransferRead);
     }
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    dst->InvalidateCopySource();
 }
 
 void Runtime::CopyBufferToImageSubresource(VideoCore::Image* dst, const VideoCore::Buffer* src,
@@ -689,6 +703,25 @@ void Runtime::CopyImageRegions(VideoCore::Image* src, VideoCore::Image* dst,
 }
 
 void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+    static const bool copy_elide_on = [] {
+        const char* env = std::getenv("BB_COPY_ELIDE");
+        return !(env && env[0] == '0');
+    }();
+    const bool same_whole_shape =
+        src != dst && src->image_uid != 0 &&
+        src->info.pixel_format == dst->info.pixel_format &&
+        src->info.size == dst->info.size &&
+        src->info.num_samples == dst->info.num_samples &&
+        src->info.resources.levels == dst->info.resources.levels &&
+        src->info.resources.layers == dst->info.resources.layers &&
+        src->host_mip_offset == dst->host_mip_offset;
+    if (copy_elide_on && same_whole_shape &&
+        dst->copied_from_uid == src->image_uid &&
+        dst->copied_from_gen == src->content_gen &&
+        False(src->flags & VideoCore::ImageFlagBits::Dirty) &&
+        False(dst->flags & VideoCore::ImageFlagBits::Dirty)) {
+        return;
+    }
     if (src->info.pixel_format != dst->info.pixel_format) {
         LOG_DEBUG(Render_Vulkan, "image copy between formats {} and {}",
                   vk::to_string(src->info.pixel_format), vk::to_string(dst->info.pixel_format));
@@ -740,6 +773,10 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     PrepareTransfer(src, dst, Stage::eCopy);
     CopyImageRegions(src, dst, regions);
     MarkCopied(dst, src->flags & VideoCore::ImageFlagBits::GpuModified);
+    if (same_whole_shape) {
+        dst->copied_from_uid = src->image_uid;
+        dst->copied_from_gen = src->content_gen;
+    }
 }
 
 void Runtime::CopyImageThroughBuffer(VideoCore::Image* src, VideoCore::Image* dst,
@@ -877,6 +914,30 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
             CopyImage(src, dst);
             return;
         }
+        // D4 (M2-5): Depth -> R32F/R32UI color compute fallback without maintenance8 avoids
+        // allocating a 128 MiB DeviceLocal staging buffer and two buffer-copy round-trips.
+        if (src->info.props.is_depth && !dst->info.props.is_depth &&
+            src->info.size.width == dst->info.size.width &&
+            src->info.size.height == dst->info.size.height &&
+            src->info.resources.levels == 1 && dst->info.resources.levels == 1 &&
+            src->info.resources.layers == 1 && dst->info.resources.layers == 1 &&
+            (dst->usage_flags & vk::ImageUsageFlagBits::eStorage) &&
+            (dst->info.pixel_format == vk::Format::eR32Sfloat ||
+             dst->info.pixel_format == vk::Format::eR32Uint)) {
+            scheduler.EndRendering();
+            bool needs_flush = Transit(src, Layout::eShaderReadOnlyOptimal, Stage::eComputeShader,
+                                       AccessBit::eShaderRead);
+            needs_flush |= Transit(dst, Layout::eGeneral, Stage::eComputeShader,
+                                   AccessBit::eShaderStorageWrite);
+            if (needs_flush) {
+                FlushBarriers();
+            }
+            blitter->DepthToColorCompute(dst->info.size.width, dst->info.size.height,
+                                         src->info.pixel_format, dst->info.pixel_format,
+                                         src->GetImage(), dst->GetImage());
+            MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+            return;
+        }
         // Depth and color images cannot be copied into each other without maintenance8.
         constexpr size_t CopyBufferSize = 128_MB;
         const auto staging = staging_pool.Request(CopyBufferSize, VideoCore::MemoryType::DeviceLocal);
@@ -946,9 +1007,107 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
     MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
 }
 
+namespace {
+
+bool LazyClearEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_LAZY_CLEAR");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+
+} // namespace
+
+void Runtime::FlushPendingClear(VideoCore::Image* dst) {
+    if (!dst || !dst->backing || !dst->backing->HasPendingClear()) {
+        return;
+    }
+    const auto pc = dst->backing->pending_clear;
+    dst->backing->pending_clear = {};
+    const VideoCore::SubresourceRange range{
+        .base = {.level = pc.base_level, .layer = pc.base_layer},
+        .extent = {.levels = pc.level_count, .layers = pc.layer_count},
+    };
+    scheduler.EndRendering();
+    if (pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::Color) {
+        vk::ClearValue value{};
+        value.color.uint32 = pc.color;
+        if (scene_targets) {
+            scene_targets->BeginClear(*dst, range);
+        }
+        if (Transit(dst, Layout::eTransferDstOptimal, Stage::eClear, AccessBit::eTransferWrite,
+                    range)) {
+            FlushImageBarriers();
+        }
+        const u32 mip_off = dst->host_mip_offset;
+        const u32 host_levels = dst->HostMipLevels();
+        const u32 vk_base_mip =
+            range.base.level > mip_off ? std::min(range.base.level - mip_off, host_levels - 1u) : 0u;
+        const u32 vk_level_count = std::clamp(range.extent.levels, 1u, host_levels - vk_base_mip);
+        const vk::ImageSubresourceRange vk_range{vk::ImageAspectFlagBits::eColor, vk_base_mip,
+                                                 vk_level_count, range.base.layer,
+                                                 range.extent.layers};
+        scheduler.Record([image = dst->GetImage(), color = value.color,
+                          vk_range](vk::CommandBuffer cmdbuf) {
+            cmdbuf.clearColorImage(image, Layout::eTransferDstOptimal, color, vk_range);
+        });
+        if (scene_targets) {
+            scene_targets->EndClear(*dst, range, value.color);
+        }
+    } else if (pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::DepthStencil) {
+        vk::ImageAspectFlags aspect{};
+        if (pc.ds_aspect_mask & 1u) {
+            aspect |= vk::ImageAspectFlagBits::eDepth;
+        }
+        if (pc.ds_aspect_mask & 2u) {
+            aspect |= vk::ImageAspectFlagBits::eStencil;
+        }
+        aspect &= dst->aspect_mask;
+        if (!aspect) {
+            return;
+        }
+        if (Transit(dst, Layout::eTransferDstOptimal, Stage::eClear, AccessBit::eTransferWrite,
+                    range)) {
+            FlushImageBarriers();
+        }
+        const vk::ImageSubresourceRange vk_range{aspect, range.base.level, range.extent.levels,
+                                                 range.base.layer, range.extent.layers};
+        const vk::ClearDepthStencilValue val{pc.depth, pc.stencil};
+        scheduler.Record([image = dst->GetImage(), val, vk_range](vk::CommandBuffer cmdbuf) {
+            cmdbuf.clearDepthStencilImage(image, Layout::eTransferDstOptimal, val, vk_range);
+        });
+    }
+}
+
 void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
                          const vk::ClearValue& value) {
     scheduler.EndRendering();
+    if (LazyClearEnabled() && dst && dst->backing && !dst->scene_proxy &&
+        range.extent.levels == 1u && range.extent.layers == 1u && !dst->info.props.is_block &&
+        dst->info.type != Gcn::ImageType::Color3D &&
+        (!scene_targets || !scene_targets->Reduced())) {
+        using PC = VideoCore::Image::BackingImage::PendingClear;
+        auto& pc = dst->backing->pending_clear;
+        if (pc.kind != PC::Kind::None &&
+            !(pc.kind == PC::Kind::Color && pc.base_level == range.base.level &&
+              pc.base_layer == range.base.layer && pc.level_count == 1u && pc.layer_count == 1u)) {
+            FlushPendingClear(dst);
+        }
+        pc.kind = PC::Kind::Color;
+        pc.ds_aspect_mask = 0u;
+        pc.base_level = static_cast<u16>(range.base.level);
+        pc.base_layer = static_cast<u16>(range.base.layer);
+        pc.level_count = 1u;
+        pc.layer_count = 1u;
+        pc.color = value.color.uint32;
+        MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+        return;
+    }
+    if (scene_targets && scene_targets->TryClearColor(*dst, range, value.color)) {
+        MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+        return;
+    }
     if (scene_targets) {
         scene_targets->BeginClear(*dst, range);
     }
@@ -1101,6 +1260,40 @@ void Runtime::ClearDepthStencilImage(VideoCore::Image* dst,
         return;
     }
     scheduler.EndRendering();
+    if (LazyClearEnabled() && dst && dst->backing && !dst->scene_proxy &&
+        range.extent.levels == 1u && range.extent.layers == 1u &&
+        (!scene_targets || !scene_targets->Reduced())) {
+        using PC = VideoCore::Image::BackingImage::PendingClear;
+        auto& pc = dst->backing->pending_clear;
+        const bool same_slot =
+            (pc.kind == PC::Kind::DepthStencil && pc.base_level == range.base.level &&
+             pc.base_layer == range.base.layer && pc.level_count == 1u && pc.layer_count == 1u);
+        if (pc.kind != PC::Kind::None && !same_slot) {
+            FlushPendingClear(dst);
+        }
+        if (!same_slot) {
+            pc.kind = PC::Kind::DepthStencil;
+            pc.ds_aspect_mask = 0u;
+            pc.base_level = static_cast<u16>(range.base.level);
+            pc.base_layer = static_cast<u16>(range.base.layer);
+            pc.level_count = 1u;
+            pc.layer_count = 1u;
+        }
+        if (bool(aspect & vk::ImageAspectFlagBits::eDepth)) {
+            pc.ds_aspect_mask |= 1u;
+            pc.depth = value.depth;
+        }
+        if (bool(aspect & vk::ImageAspectFlagBits::eStencil)) {
+            pc.ds_aspect_mask |= 2u;
+            pc.stencil = value.stencil;
+        }
+        MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+        return;
+    }
+    if (scene_targets && scene_targets->TryClearDepthStencil(*dst, range, aspect, value)) {
+        MarkCopied(dst, VideoCore::ImageFlagBits::GpuModified);
+        return;
+    }
     if (Transit(dst, Layout::eTransferDstOptimal, Stage::eClear, AccessBit::eTransferWrite,
                 range)) {
         FlushImageBarriers();
@@ -1236,6 +1429,7 @@ void Runtime::ClearDepthStencilQuadrants(VideoCore::Image* dst, vk::ImageView de
 
 void Runtime::ResetCsmDynamicFrame() noexcept {
     csm_dyn_atlas.active_quad_mask = 0u;
+    csm_dyn_atlas.valid_quad_mask = 0u;
     csm_dyn_atlas.draw_count = 0u;
     csm_dyn_atlas.redirect_active = false;
     csm_dyn_atlas.sampled_ready = false;
@@ -1243,13 +1437,18 @@ void Runtime::ResetCsmDynamicFrame() noexcept {
 
 bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
                                    const vk::ClearDepthStencilValue& clear_val,
-                                   u32 dyn_quad_mask) {
+                                   u32 dyn_quad_mask,
+                                   u32 dyn_keep_mask) {
+    const u32 prev_draw_count = csm_dyn_atlas.draw_count;
+    const u32 prev_valid_quads = csm_dyn_atlas.valid_quad_mask;
+    const u64 prev_live_addr = csm_dyn_atlas.live_guest_address;
     csm_dyn_atlas.active_quad_mask = 0u;
     csm_dyn_atlas.draw_count = 0u;
     csm_dyn_atlas.redirect_active = false;
     csm_dyn_atlas.sampled_ready = false;
 
     dyn_quad_mask &= 0x0Cu;
+    dyn_keep_mask &= dyn_quad_mask;
     if (instance.IsLowVramDevice() || !live_csm || !live_csm->backing || dyn_quad_mask == 0u) {
         return false;
     }
@@ -1319,12 +1518,147 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
         csm_dyn_atlas.layout = Layout::eUndefined;
     }
 
-    BeforeImageAccess();
-    scheduler.EndRendering();
-
     const vk::Image dyn_img = csm_dyn_atlas.image;
     const Layout prev_layout = csm_dyn_atlas.layout;
     const vk::ImageSubresourceRange dyn_range{aspect, 0u, 1u, 0u, 1u};
+    const bool can_preserve = !need_recreate && prev_layout != Layout::eUndefined &&
+                              prev_live_addr == live_csm->info.guest_address &&
+                              (prev_valid_quads & dyn_keep_mask) == dyn_keep_mask;
+    const u32 effective_keep = can_preserve ? dyn_keep_mask : 0u;
+    const u32 dyn_clear_mask = dyn_quad_mask & ~effective_keep;
+
+    if (dyn_clear_mask == 0u && effective_keep != 0u) {
+        // 60 Hz far-cascade cadence: both Q2 and Q3 preserve their recent dynamic shadows this
+        // frame — skip clearing and keep CsmDynamicAtlas directly ready for lighting reads.
+        if (prev_layout != Layout::eShaderReadOnlyOptimal) {
+            BeforeImageAccess();
+            scheduler.EndRendering();
+            scheduler.Record([dyn_img, prev_layout, dyn_range](vk::CommandBuffer cmdbuf) {
+                const vk::PipelineStageFlags2 src_stage =
+                    (prev_layout == Layout::eDepthAttachmentOptimal)
+                        ? (Stage::eEarlyFragmentTests | Stage::eLateFragmentTests)
+                        : Stage::eClear;
+                const vk::AccessFlags2 src_access =
+                    (prev_layout == Layout::eDepthAttachmentOptimal)
+                        ? AccessBit::eDepthStencilAttachmentWrite
+                        : AccessBit::eTransferWrite;
+                const vk::ImageMemoryBarrier2 barrier{
+                    .srcStageMask = src_stage,
+                    .srcAccessMask = src_access,
+                    .dstStageMask = Stage::eFragmentShader,
+                    .dstAccessMask = AccessBit::eShaderSampledRead,
+                    .oldLayout = prev_layout,
+                    .newLayout = Layout::eShaderReadOnlyOptimal,
+                    .image = dyn_img,
+                    .subresourceRange = dyn_range,
+                };
+                cmdbuf.pipelineBarrier2({
+                    .imageMemoryBarrierCount = 1u,
+                    .pImageMemoryBarriers = &barrier,
+                });
+            });
+            csm_dyn_atlas.layout = Layout::eShaderReadOnlyOptimal;
+        }
+        csm_dyn_atlas.live_guest_address = live_csm->info.guest_address;
+        csm_dyn_atlas.active_quad_mask = dyn_quad_mask;
+        csm_dyn_atlas.valid_quad_mask = dyn_quad_mask;
+        csm_dyn_atlas.draw_count = prev_draw_count;
+        csm_dyn_atlas.sampled_ready = (prev_draw_count > 0u);
+        return true;
+    }
+
+    BeforeImageAccess();
+    scheduler.EndRendering();
+
+    if (effective_keep != 0u && dyn_clear_mask != 0u) {
+        // 60 Hz far-cascade cadence: clear ONLY the 1 updated quadrant (1024x1024) inside
+        // CsmDynamicAtlas while preserving the other far quadrant untouched for lighting reads.
+        const u32 hw = csm_dyn_atlas.width >> 1;
+        const u32 hh = csm_dyn_atlas.height >> 1;
+        const vk::ClearRect rect{
+            .rect =
+                {
+                    .offset = {static_cast<s32>((dyn_clear_mask & 0x08u) ? hw : 0u),
+                               static_cast<s32>(hh)},
+                    .extent = {hw, hh},
+                },
+            .baseArrayLayer = 0u,
+            .layerCount = 1u,
+        };
+        const vk::ImageView dyn_view = csm_dyn_atlas.view;
+        const u32 dyn_w = csm_dyn_atlas.width;
+        const u32 dyn_h = csm_dyn_atlas.height;
+        const vk::ClearValue vk_cv{.depthStencil = clear_val};
+        scheduler.Record([dyn_img, dyn_view, prev_layout, dyn_range, aspect, vk_cv, rect, dyn_w,
+                          dyn_h](vk::CommandBuffer cmdbuf) {
+            if (prev_layout != Layout::eDepthAttachmentOptimal) {
+                vk::PipelineStageFlags2 src_stage = Stage::eNone;
+                vk::AccessFlags2 src_access = AccessBit::eNone;
+                if (prev_layout == Layout::eShaderReadOnlyOptimal) {
+                    src_stage = Stage::eFragmentShader;
+                    src_access = AccessBit::eShaderSampledRead;
+                } else if (prev_layout == Layout::eTransferDstOptimal) {
+                    src_stage = Stage::eClear;
+                    src_access = AccessBit::eTransferWrite;
+                }
+                const vk::ImageMemoryBarrier2 pre{
+                    .srcStageMask = src_stage,
+                    .srcAccessMask = src_access,
+                    .dstStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                    .dstAccessMask = AccessBit::eDepthStencilAttachmentRead |
+                                     AccessBit::eDepthStencilAttachmentWrite,
+                    .oldLayout = prev_layout,
+                    .newLayout = Layout::eDepthAttachmentOptimal,
+                    .image = dyn_img,
+                    .subresourceRange = dyn_range,
+                };
+                cmdbuf.pipelineBarrier2({
+                    .imageMemoryBarrierCount = 1u,
+                    .pImageMemoryBarriers = &pre,
+                });
+            }
+            const vk::RenderingAttachmentInfo att_info{
+                .imageView = dyn_view,
+                .imageLayout = Layout::eDepthAttachmentOptimal,
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+            };
+            const vk::RenderingInfo ri{
+                .renderArea = {.offset = {0, 0}, .extent = {dyn_w, dyn_h}},
+                .layerCount = 1u,
+                .pDepthAttachment = &att_info,
+            };
+            const vk::ClearAttachment clear_att{
+                .aspectMask = aspect,
+                .colorAttachment = 0u,
+                .clearValue = vk_cv,
+            };
+            cmdbuf.beginRendering(ri);
+            cmdbuf.clearAttachments(clear_att, rect);
+            cmdbuf.endRendering();
+            const vk::MemoryBarrier2 post{
+                .srcStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                .srcAccessMask = AccessBit::eDepthStencilAttachmentWrite,
+                .dstStageMask = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                .dstAccessMask = AccessBit::eDepthStencilAttachmentRead |
+                                 AccessBit::eDepthStencilAttachmentWrite,
+            };
+            cmdbuf.pipelineBarrier2({
+                .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+                .memoryBarrierCount = 1u,
+                .pMemoryBarriers = &post,
+            });
+        });
+        csm_dyn_atlas.layout = Layout::eDepthAttachmentOptimal;
+        csm_dyn_atlas.live_guest_address = live_csm->info.guest_address;
+        csm_dyn_atlas.active_quad_mask = dyn_quad_mask;
+        csm_dyn_atlas.valid_quad_mask = dyn_quad_mask;
+        // Keep draw_count >= 1 when preserving a populated quadrant so SetCsmDynamicRedirect(false)
+        // always transitions back to eShaderReadOnlyOptimal even if the cleared quadrant has 0 draws.
+        csm_dyn_atlas.draw_count = prev_draw_count > 0u ? 1u : 0u;
+        return true;
+    }
+
     scheduler.Record([dyn_img, prev_layout, dyn_range, clear_val](vk::CommandBuffer cmdbuf) {
         vk::PipelineStageFlags2 src_stage = Stage::eNone;
         vk::AccessFlags2 src_access = AccessBit::eNone;
@@ -1358,6 +1692,7 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
     csm_dyn_atlas.layout = Layout::eTransferDstOptimal;
     csm_dyn_atlas.live_guest_address = live_csm->info.guest_address;
     csm_dyn_atlas.active_quad_mask = dyn_quad_mask;
+    csm_dyn_atlas.valid_quad_mask = dyn_quad_mask;
     return true;
 }
 

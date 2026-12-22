@@ -16,6 +16,7 @@
 #endif
 
 #include "common/serdes.h"
+#include "common/thread.h"
 #include "render/pipeline_store.h"
 
 namespace Vulkan {
@@ -196,9 +197,9 @@ void RecipeCatalog::Initialize(const std::filesystem::path& catalog_path,
     }
 
     if (const char* cap_env = std::getenv("BB_RECIPE_CAPTURE"); cap_env && cap_env[0] == '0') {
-        capture_enabled_ = false;
+        capture_enabled_.store(false, std::memory_order_release);
     } else {
-        capture_enabled_ = true;
+        capture_enabled_.store(true, std::memory_order_release);
     }
 
     catalog_path_ = catalog_path.empty() ? ResolveDefaultCatalogPath() : catalog_path;
@@ -210,7 +211,7 @@ void RecipeCatalog::Initialize(const std::filesystem::path& catalog_path,
     }
 
     // Also index any already-captured session recipes so we never append duplicates across runs.
-    if (capture_enabled_ && !capture_path_.empty() &&
+    if (capture_enabled_.load(std::memory_order_relaxed) && !capture_path_.empty() &&
         std::filesystem::is_regular_file(capture_path_, ec)) {
         LoadStreamFile(capture_path_, /*store_recipes=*/false);
     }
@@ -225,10 +226,18 @@ void RecipeCatalog::Initialize(const std::filesystem::path& catalog_path,
 }
 
 void RecipeCatalog::Shutdown() {
+    if (capture_writer_.joinable()) {
+        capture_writer_.request_stop();
+        io_cv_.notify_all();
+        capture_writer_.join();
+    }
     std::scoped_lock lk{mutex_};
-    if (capture_stream_.is_open()) {
-        capture_stream_.flush();
-        capture_stream_.close();
+    {
+        std::scoped_lock iolk{io_mutex_};
+        if (capture_stream_.is_open()) {
+            capture_stream_.flush();
+            capture_stream_.close();
+        }
     }
     if (captured_stages_ > 0 || captured_gfx_psos_ > 0 || captured_cs_psos_ > 0) {
         std::printf("[bb_vulkan] RecipeCatalog: known=%zu perms + %zu gfx PSOs | "
@@ -361,8 +370,8 @@ bool RecipeCatalog::ParseStreamBytes(const u8* data, size_t size, bool store_rec
     return true;
 }
 
-bool RecipeCatalog::EnsureCaptureStreamOpenLocked() {
-    if (!capture_enabled_ || capture_path_.empty()) {
+bool RecipeCatalog::EnsureCaptureStreamOpenIoLocked() {
+    if (!capture_enabled_.load(std::memory_order_relaxed) || capture_path_.empty()) {
         return false;
     }
     if (capture_stream_.is_open()) {
@@ -393,7 +402,7 @@ bool RecipeCatalog::EnsureCaptureStreamOpenLocked() {
                           : (std::ios::binary | std::ios::out | std::ios::app);
     capture_stream_.open(capture_path_, mode);
     if (!capture_stream_) {
-        capture_enabled_ = false;
+        capture_enabled_.store(false, std::memory_order_release);
         return false;
     }
     if (need_header) {
@@ -403,34 +412,72 @@ bool RecipeCatalog::EnsureCaptureStreamOpenLocked() {
         hdr.shader_meta_version = PipelineStore::ShaderMetaVersion;
         hdr.pipeline_key_version = PipelineStore::PipelineKeyVersion;
         capture_stream_.write(reinterpret_cast<const char*>(&hdr), sizeof(FileHeader));
-        capture_stream_.flush();
     }
     return capture_stream_.good();
 }
 
-void RecipeCatalog::AppendRecordLocked(RecordKind kind, const std::vector<u8>& payload) {
+void RecipeCatalog::CaptureWriterLoop(std::stop_token stop) {
+    Common::SetCurrentThreadName("bb:RecipeIO");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+    std::deque<PendingWrite> batch;
+    while (true) {
+        {
+            std::unique_lock lk{io_mutex_};
+            io_cv_.wait(lk, stop, [this] { return !pending_writes_.empty(); });
+            if (pending_writes_.empty()) {
+                if (stop.stop_requested()) {
+                    if (capture_stream_.is_open()) {
+                        capture_stream_.flush();
+                    }
+                    return;
+                }
+                continue;
+            }
+            batch.swap(pending_writes_);
+        }
+        {
+            std::scoped_lock lk{io_mutex_};
+            if (!EnsureCaptureStreamOpenIoLocked()) {
+                batch.clear();
+                continue;
+            }
+            for (const auto& item : batch) {
+                RecordHeader rh{};
+                rh.kind = static_cast<u8>(item.kind);
+                rh.flags = 0u;
+                rh.reserved = 0u;
+                rh.payload_bytes = static_cast<u32>(item.payload.size());
+                rh.fnv1a_32 = Fnv1a32(item.payload.data(), item.payload.size());
+                capture_stream_.write(reinterpret_cast<const char*>(&rh), sizeof(RecordHeader));
+                capture_stream_.write(reinterpret_cast<const char*>(item.payload.data()),
+                                      static_cast<std::streamsize>(item.payload.size()));
+            }
+            capture_stream_.flush();
+        }
+        batch.clear();
+    }
+}
+
+void RecipeCatalog::EnqueueRecord(RecordKind kind, std::vector<u8>&& payload) {
     if (payload.empty() || payload.size() > 4u * 1024u * 1024u) {
         return;
     }
-    if (!EnsureCaptureStreamOpenLocked()) {
-        return;
+    {
+        std::scoped_lock lk{io_mutex_};
+        if (!capture_writer_.joinable()) {
+            capture_writer_ =
+                std::jthread([this](std::stop_token st) { CaptureWriterLoop(std::move(st)); });
+        }
+        pending_writes_.push_back(PendingWrite{kind, std::move(payload)});
     }
-    RecordHeader rh{};
-    rh.kind = static_cast<u8>(kind);
-    rh.flags = 0u;
-    rh.reserved = 0u;
-    rh.payload_bytes = static_cast<u32>(payload.size());
-    rh.fnv1a_32 = Fnv1a32(payload.data(), payload.size());
-    capture_stream_.write(reinterpret_cast<const char*>(&rh), sizeof(RecordHeader));
-    capture_stream_.write(reinterpret_cast<const char*>(payload.data()),
-                          static_cast<std::streamsize>(payload.size()));
-    capture_stream_.flush();
+    io_cv_.notify_one();
 }
 
 void RecipeCatalog::CaptureStageIfUnknown(const Shader::Info& info,
                                           const Shader::StageSpecialization& spec, u64 perm_hash,
                                           size_t perm_idx) {
-    if (!initialized_.load(std::memory_order_acquire)) {
+    if (!initialized_.load(std::memory_order_acquire) ||
+        !capture_enabled_.load(std::memory_order_relaxed)) {
         return;
     }
     // Skip session-local BDA motion-vector vertex shaders.
@@ -440,70 +487,87 @@ void RecipeCatalog::CaptureStageIfUnknown(const Shader::Info& info,
 
     const u64 digest = ComputeCanonicalStageDigest(info.pgm_hash, info.hw_stage, info.sw_stage, spec);
 
-    std::scoped_lock lk{mutex_};
-    if (!capture_enabled_ || !known_stage_digests_.insert(digest).second) {
-        return;
+    std::vector<u8> payload;
+    {
+        std::scoped_lock lk{mutex_};
+        if (!capture_enabled_.load(std::memory_order_relaxed) ||
+            !known_stage_digests_.insert(digest).second) {
+            return;
+        }
+
+        Serialization::Archive ar;
+        Serialization::Writer writer{ar};
+        writer.Write(info.pgm_hash);
+        writer.Write(perm_hash);
+        writer.Write(digest);
+        writer.Write(static_cast<u32>(perm_idx));
+        writer.Write(info.fetch_shader_sgpr_base);
+        writer.Write(static_cast<u8>(info.hw_stage));
+        writer.Write(static_cast<u8>(info.sw_stage));
+        writer.Write(info.mrt_mask);
+        u8 flags = 0;
+        if (info.has_fetch_shader) flags |= InfoFlagHasFetchShader;
+        if (info.has_bitwise_xor) flags |= InfoFlagHasBitwiseXor;
+        if (info.uses_dma) flags |= InfoFlagUsesDma;
+        writer.Write(flags);
+        spec.Serialize(ar);
+        writer.Write(info.flattened_ud_buf);
+
+        payload = ar.TakeOff();
+        ++captured_stages_;
     }
-
-    Serialization::Archive ar;
-    Serialization::Writer writer{ar};
-    writer.Write(info.pgm_hash);
-    writer.Write(perm_hash);
-    writer.Write(digest);
-    writer.Write(static_cast<u32>(perm_idx));
-    writer.Write(info.fetch_shader_sgpr_base);
-    writer.Write(static_cast<u8>(info.hw_stage));
-    writer.Write(static_cast<u8>(info.sw_stage));
-    writer.Write(info.mrt_mask);
-    u8 flags = 0;
-    if (info.has_fetch_shader) flags |= InfoFlagHasFetchShader;
-    if (info.has_bitwise_xor) flags |= InfoFlagHasBitwiseXor;
-    if (info.uses_dma) flags |= InfoFlagUsesDma;
-    writer.Write(flags);
-    spec.Serialize(ar);
-    writer.Write(info.flattened_ud_buf);
-
-    AppendRecordLocked(RecordKind::Stage, ar.TakeOff());
-    ++captured_stages_;
+    EnqueueRecord(RecordKind::Stage, std::move(payload));
 }
 
 void RecipeCatalog::CaptureGraphicsPsoIfUnknown(
     const GraphicsPipelineKey& key, u64 key_hash,
     const GraphicsPipeline::SerializationSupport& sdata) {
-    if (!initialized_.load(std::memory_order_acquire)) {
+    if (!initialized_.load(std::memory_order_acquire) ||
+        !capture_enabled_.load(std::memory_order_relaxed)) {
         return;
     }
-    std::scoped_lock lk{mutex_};
-    if (!capture_enabled_ || !known_gfx_pso_hashes_.insert(key_hash).second) {
-        return;
+    std::vector<u8> payload;
+    {
+        std::scoped_lock lk{mutex_};
+        if (!capture_enabled_.load(std::memory_order_relaxed) ||
+            !known_gfx_pso_hashes_.insert(key_hash).second) {
+            return;
+        }
+
+        Serialization::Archive ar;
+        Serialization::Writer writer{ar};
+        writer.Write(key_hash);
+        key.Serialize(ar);
+        sdata.Serialize(ar);
+
+        payload = ar.TakeOff();
+        ++captured_gfx_psos_;
     }
-
-    Serialization::Archive ar;
-    Serialization::Writer writer{ar};
-    writer.Write(key_hash);
-    key.Serialize(ar);
-    sdata.Serialize(ar);
-
-    AppendRecordLocked(RecordKind::GraphicsPso, ar.TakeOff());
-    ++captured_gfx_psos_;
+    EnqueueRecord(RecordKind::GraphicsPso, std::move(payload));
 }
 
 void RecipeCatalog::CaptureComputePsoIfUnknown(const ComputePipelineKey& key) {
-    if (!initialized_.load(std::memory_order_acquire)) {
+    if (!initialized_.load(std::memory_order_acquire) ||
+        !capture_enabled_.load(std::memory_order_relaxed)) {
         return;
     }
-    std::scoped_lock lk{mutex_};
-    if (!capture_enabled_ || !known_cs_pso_hashes_.insert(key.value).second) {
-        return;
+    std::vector<u8> payload;
+    {
+        std::scoped_lock lk{mutex_};
+        if (!capture_enabled_.load(std::memory_order_relaxed) ||
+            !known_cs_pso_hashes_.insert(key.value).second) {
+            return;
+        }
+
+        Serialization::Archive ar;
+        Serialization::Writer writer{ar};
+        writer.Write(key.value);
+        key.Serialize(ar);
+
+        payload = ar.TakeOff();
+        ++captured_cs_psos_;
     }
-
-    Serialization::Archive ar;
-    Serialization::Writer writer{ar};
-    writer.Write(key.value);
-    key.Serialize(ar);
-
-    AppendRecordLocked(RecordKind::ComputePso, ar.TakeOff());
-    ++captured_cs_psos_;
+    EnqueueRecord(RecordKind::ComputePso, std::move(payload));
 }
 
 RecipeCatalog::Stats RecipeCatalog::GetStats() const {
