@@ -885,8 +885,15 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
     const bool touchesSharedLightShadowQueue =
         (*reinterpret_cast<const uint32_t*>(viewBytes + 0x68) != 0u);
     if (touchesSharedLightShadowQueue) {
+        uint32_t spins = 0u;
         while (g_sub22a0a30_shared_lock.test_and_set(std::memory_order_acquire)) {
-            _mm_pause();
+            while (g_sub22a0a30_shared_lock.test(std::memory_order_relaxed)) {
+                if ((++spins & 255u) == 0u) {
+                    __gx_sysv_yield();
+                } else {
+                    _mm_pause();
+                }
+            }
         }
     }
     sub_22a0a30(&dispatchArgs);

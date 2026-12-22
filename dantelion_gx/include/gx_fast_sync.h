@@ -28,12 +28,17 @@ inline uint32_t* JobQueueSpinlockSlot(const void* queue) noexcept {
 
 inline void LockJobQueue(const void* queue) noexcept {
     uint32_t* lock = JobQueueSpinlockSlot(queue);
+    uint32_t spins = 0u;
     for (;;) {
         if (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE) == 0u) [[likely]] {
             return;
         }
         while (__atomic_load_n(lock, __ATOMIC_RELAXED) != 0u) {
-            _mm_pause();
+            if ((++spins & 255u) == 0u) {
+                __gx_sysv_yield();
+            } else {
+                _mm_pause();
+            }
         }
     }
 }

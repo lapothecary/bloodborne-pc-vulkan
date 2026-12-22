@@ -687,6 +687,21 @@ void StopEarly() {
     }
 }
 
+bool Active() noexcept {
+    if (g_state.load(std::memory_order_relaxed) != int(State::Idle)) {
+        return true;
+    }
+    static const bool has_env_trace = []() noexcept {
+        const char* env = std::getenv("BB_TRACE_FRAMES");
+        return env && env[0] != '\0';
+    }();
+    return has_env_trace && !g_env_auto_fired;
+}
+
+void NotePresentTimingSupport(bool active) noexcept {
+    g_hw_present_timing_seen.store(active, std::memory_order_relaxed);
+}
+
 bool ShouldRequestPresentTiming() noexcept {
     return g_state.load(std::memory_order_relaxed) == int(State::Recording);
 }

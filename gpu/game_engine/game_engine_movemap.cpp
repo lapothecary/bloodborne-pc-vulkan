@@ -90,8 +90,20 @@ constexpr std::uintptr_t kVmaStrDlMtxUnk        = 0x0493c34dULL;
 constexpr std::uintptr_t kVmaStrDlCondFile      = 0x0493c0afULL;
 constexpr std::uintptr_t kVmaStrDlCondInval     = 0x0493c275ULL;
 
-constexpr std::uint64_t kDlEvMainSpinNs         = 150000ULL; // 150 us covers C_Wait1/C_Wait3/MenuMan
-constexpr std::uint64_t kDlEvWorkerSpinNs       = 25000ULL;  // 25 us bridges back-to-back CSChr waves
+inline bool LowCoreCountCpu() noexcept {
+    static const bool low_cores = [] {
+        const unsigned hw = std::thread::hardware_concurrency();
+        return hw > 0u && hw <= 8u;
+    }();
+    return low_cores;
+}
+
+inline std::uint64_t DlEvMainSpinNs() noexcept {
+    return LowCoreCountCpu() ? 10000ULL : 150000ULL;
+}
+inline std::uint64_t DlEvWorkerSpinNs() noexcept {
+    return LowCoreCountCpu() ? 0ULL : 25000ULL;
+}
 
 // DLTaskWorkerPool (`0x02032200` / `0x02032370`) globals, vtables & error strings
 constexpr std::uintptr_t kVmaDlPoolCachedAlloc  = 0x05540668ULL;
@@ -405,14 +417,16 @@ constexpr std::size_t kMaxPools = 16u;
 FastPoolSync g_pool_syncs[kMaxPools]{};
 std::mutex g_pool_bind_mtx;
 
-// Worker warm spin (25 us) catches back-to-back hkbWorld / HavokWorld waves
-// (~2 us gap) in ~20 ns with zero futex, while parking cleanly before AdhocDraw
-// starts so CCD-0 cores remain 100% uncontended for GXWorker:1..5.
-constexpr std::uint64_t kWorkerSpinNs = 25000ULL;
-// Main thread owns its dedicated CCD-0 core ([6-7]) and waits for 30-250 us
-// Havok waves; 500 us user-space spin eliminates 100% of steady-state ThreadSync
-// kernel sleep while still yielding on long loading/stall spikes.
-constexpr std::uint64_t kMainWaitSpinNs = 500000ULL;
+// Scale Havok pool spin budgets by core count: on >8-thread CPUs (e.g. 16c/32t dual-CCD),
+// 25 us worker spin + 500 us main spin eliminates steady-state ThreadSync futexes; on <=8-thread
+// CPUs (6c/6t i5-8400, 4c/8t Steam Deck), workers park immediately (0 us) and main caps at 10 us
+// so spinning threads never starve the very worker or GPU pipeline thread they share cores with.
+inline std::uint64_t PoolWorkerSpinNs() noexcept {
+    return LowCoreCountCpu() ? 0ULL : 25000ULL;
+}
+inline std::uint64_t PoolMainWaitSpinNs() noexcept {
+    return LowCoreCountCpu() ? 10000ULL : 500000ULL;
+}
 
 [[gnu::always_inline]] inline FastPoolSync* FindPoolSyncFast(void* pool) noexcept {
     for (std::size_t i = 0; i < kMaxPools; ++i) {
@@ -527,13 +541,16 @@ inline void WaitForWorkersCompletion(std::uint8_t* pool) noexcept {
     if (num_threads > 0) {
         if (sync && sync->use_fast) {
             if (sync->remaining.load(std::memory_order_acquire) != 0) {
-                const std::uint64_t spin_start = NowNs();
-                std::uint32_t iter = 0u;
-                while (sync->remaining.load(std::memory_order_acquire) != 0) {
-                    _mm_pause();
-                    if ((++iter & 63u) == 0u) {
-                        if (NowNs() - spin_start >= kMainWaitSpinNs) {
-                            break;
+                const std::uint64_t main_spin_ns = PoolMainWaitSpinNs();
+                if (main_spin_ns > 0ULL) {
+                    const std::uint64_t spin_start = NowNs();
+                    std::uint32_t iter = 0u;
+                    while (sync->remaining.load(std::memory_order_acquire) != 0) {
+                        _mm_pause();
+                        if ((++iter & 63u) == 0u) {
+                            if (NowNs() - spin_start >= main_spin_ns) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -588,27 +605,31 @@ inline bool FastWorkerWait(FastPoolSync* sync, int worker_idx, std::uint64_t& my
             continue;
         }
 
-        // Phase 1: brief user-space spin (catches back-to-back hkbWorld / HavokWorld waves in ~20 ns)
-        const std::uint64_t spin_start = NowNs();
-        std::uint32_t iter = 0u;
-        bool ready = false;
-        while (true) {
-            if (kill_flag->load(std::memory_order_acquire) != 0u) {
-                return false;
-            }
-            if (sync->dispatch_gen.load(std::memory_order_acquire) != my_gen) {
-                ready = true;
-                break;
-            }
-            _mm_pause();
-            if ((++iter & 63u) == 0u) {
-                if (NowNs() - spin_start >= kWorkerSpinNs) {
+        // Phase 1: brief user-space spin on >8-thread CPUs (0 us on <=8-thread CPUs so idle
+        // Havok workers never steal cores from GXWorkers / DrawPipe / VkRecorder).
+        const std::uint64_t worker_spin_ns = PoolWorkerSpinNs();
+        if (worker_spin_ns > 0ULL) {
+            const std::uint64_t spin_start = NowNs();
+            std::uint32_t iter = 0u;
+            bool ready = false;
+            while (true) {
+                if (kill_flag->load(std::memory_order_acquire) != 0u) {
+                    return false;
+                }
+                if (sync->dispatch_gen.load(std::memory_order_acquire) != my_gen) {
+                    ready = true;
                     break;
                 }
+                _mm_pause();
+                if ((++iter & 63u) == 0u) {
+                    if (NowNs() - spin_start >= worker_spin_ns) {
+                        break;
+                    }
+                }
             }
-        }
-        if (ready) {
-            continue;
+            if (ready) {
+                continue;
+            }
         }
 
         // Phase 2: futex sleep (0% CPU burn during AdhocDraw, menus, loading, or FPS caps)
@@ -2606,8 +2627,8 @@ std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Wait(void* ev_ptr, std::uint3
     bool resolved_spin = false;
 
     if (opt && timeout_ms == 0xffffffffu) {
-        if ((flags_atomic->load(std::memory_order_acquire) & 2u) == 0u) {
-            const std::uint64_t budget_ns = is_main ? kDlEvMainSpinNs : kDlEvWorkerSpinNs;
+        const std::uint64_t budget_ns = is_main ? DlEvMainSpinNs() : DlEvWorkerSpinNs();
+        if (budget_ns > 0ULL && (flags_atomic->load(std::memory_order_acquire) & 2u) == 0u) {
             const std::uint32_t max_iters = is_main ? 16000u : 2500u;
             const std::uint64_t t_spin0 = (t_wait0 != 0ULL) ? t_wait0 : NowNs();
             for (std::uint32_t sp = 0u; sp < max_iters; ++sp) {
@@ -2616,7 +2637,7 @@ std::int32_t PS4_SYSV_ABI GameEngine_DLBinaryEvent_Wait(void* ev_ptr, std::uint3
                     break;
                 }
                 _mm_pause();
-                if ((sp & 15u) == 15u && t_spin0 != 0ULL && (NowNs() - t_spin0) >= budget_ns) {
+                if ((sp & 63u) == 63u && t_spin0 != 0ULL && (NowNs() - t_spin0) >= budget_ns) {
                     break;
                 }
             }
@@ -3171,14 +3192,24 @@ void PS4_SYSV_ABI GameEngine_GX_FlushWait(void* ctx_ptr) noexcept {
     if (*done >= want) {
         return;
     }
-    const auto t0 = std::chrono::steady_clock::now();
+    const unsigned pause_limit = LowCoreCountCpu() ? 256u : 2048u;
+    std::chrono::steady_clock::time_point t0{};
+    bool t0_init = false;
     bool logged = false;
     for (unsigned i = 0; *done < want; ++i) {
-        if (i < 2048u) {
+        if (i < pause_limit) {
             _mm_pause();
         } else {
-            std::this_thread::yield();
-            if (!logged && (i & 1023u) == 0u &&
+            if (!t0_init) {
+                t0 = std::chrono::steady_clock::now();
+                t0_init = true;
+            }
+            if (i < pause_limit + 64u) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            if (!logged && (i & 255u) == 0u &&
                 std::chrono::steady_clock::now() - t0 > std::chrono::seconds(1)) {
                 logged = true;
                 std::printf("[GameEngine] GX_FlushWait: waited >1s for flush %llu (done=%llu)\n",

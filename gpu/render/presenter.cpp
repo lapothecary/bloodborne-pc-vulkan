@@ -1678,66 +1678,16 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         } else {
             pt_drain_counter = 0;
         }
-        static u64 prev_trace_draws = 0;
-        static u64 prev_trace_csm_b = 0, prev_trace_csm_f = 0, prev_trace_csm_i = 0;
-        static u64 prev_trace_csm_dg = 0, prev_trace_csm_sp = 0, prev_trace_csm_n = 0;
-        auto sample_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u32 {
-            const u64 cur = atom.load(std::memory_order_relaxed);
-            const u32 d = u32(cur >= prev ? (cur - prev) : 0ull);
-            prev = cur;
-            return d;
-        };
-        const u32 trace_draws = sample_delta(BbStats::draws, prev_trace_draws);
-        const u32 trace_csm_b = sample_delta(BbStats::csm_static_builds, prev_trace_csm_b);
-        const u32 trace_csm_f = sample_delta(BbStats::csm_full_fallbacks, prev_trace_csm_f);
-        const u32 trace_csm_i = sample_delta(BbStats::csm_global_invals, prev_trace_csm_i);
-        const u32 trace_csm_dg = sample_delta(BbStats::csm_inval_drawgroup, prev_trace_csm_dg);
-        const u32 trace_csm_sp = sample_delta(BbStats::csm_inval_splits, prev_trace_csm_sp);
-        const u32 trace_csm_n = sample_delta(BbStats::csm_static_nodes_built, prev_trace_csm_n);
-
-        const u64 trace_wait_q_ns =
-            (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
-                ? (enter_ns - prev_pres_end_ns)
-                : 0ull;
-        BbFrameTrace::FrameRecord tr{};
-        tr.present_ts_ns = pres_t1;
-        tr.present_call_ns = pres_t0;
-        tr.timing_present_id = timing_pid;
-        tr.frame_number = (!blank && frame && frame->frame_number != 0u)
-                              ? frame->frame_number
-                              : u32(BbStats::frame_number.load(std::memory_order_relaxed));
-        tr.draws = trace_draws;
-        tr.queued_presents = queued_before;
-        tr.csm_builds = trace_csm_b;
-        tr.csm_fallbacks = trace_csm_f;
-        tr.csm_invals = trace_csm_i;
-        tr.csm_inval_dg = trace_csm_dg;
-        tr.csm_inval_splits = trace_csm_sp;
-        tr.csm_static_nodes = trace_csm_n;
-        tr.pres_dt_ms = float(double(trace_dt_ns) / 1e6);
-        tr.pres_api_ms = float(double(pres_ns) / 1e6);
-        tr.wait_q_ms = float(double(trace_wait_q_ns) / 1e6);
-        tr.acq_ms = float(double(acq_ns) / 1e6);
-        tr.rec_ms = float(double(rec_ns) / 1e6);
-        tr.w_sub_ms = float(double(wsub_ns) / 1e6);
-        tr.flush_ms = float(double(flush_ns) / 1e6);
-        tr.w_gpu_ms = float(double(wren_ns) / 1e6);
-        tr.pace_ms = float(double(pace_ns) / 1e6);
-        tr.pace_over_ms = float(double(pace_over_ns) / 1e6);
-        tr.main_ms = float(double(BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed)) / 1e6);
-        tr.gnm_ms = float(double(BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
-        tr.sb_ms = float(double(BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
-        tr.gpu_busy_ms = float(double(BbStats::last_hw_gpu_busy_ns.load(std::memory_order_relaxed)) / 1e6);
-
+        static bool session_hdr_init = false;
         static BbFrameTrace::Meta cached_meta{};
-        static bool meta_init = false;
         static vk::PresentModeKHR meta_pmode = vk::PresentModeKHR::eFifo;
         static const char* meta_ll_ptr = nullptr;
-        if (!meta_init) {
-            meta_init = true;
+        if (!session_hdr_init) [[unlikely]] {
+            session_hdr_init = true;
             cached_meta.gpu_name = instance.GetDeviceName();
             cached_meta.driver_info = vk::to_string(instance.GetDriverID());
             cached_meta.post_blit_pace = post_blit_pace;
+            BbFrameTrace::NotePresentTimingSupport(swapchain.HasPresentTiming());
             char sess_hdr[384];
             const int cap_v = BbFrameRate::EffectiveLimit();
             const char* os_name =
@@ -1756,59 +1706,109 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
                           BbSysInfo::FormatActiveUpscalerLabel().c_str());
             BbHitchLog::ConfigureSession(sess_hdr);
         }
-        const auto cur_pmode = swapchain.GetPresentMode();
-        if (cur_pmode != meta_pmode || cached_meta.present_mode.empty()) {
-            meta_pmode = cur_pmode;
-            cached_meta.present_mode = vk::to_string(cur_pmode);
-        }
-        const char* ll_lbl = LowLatency::StatusLabel();
-        if (ll_lbl != meta_ll_ptr || cached_meta.low_latency.empty()) {
-            meta_ll_ptr = ll_lbl;
-            cached_meta.low_latency = ll_lbl ? ll_lbl : "None";
-        }
-        cached_meta.present_queue_tag = swapchain.PresentQueueTag();
-        cached_meta.swapchain_images = swapchain.GetImageCount();
-        cached_meta.strict_present_order = strict_present_order;
-        cached_meta.width = extent.width;
-        cached_meta.height = extent.height;
-        cached_meta.display_hz = BbSettings::MonitorRefreshHz();
-        cached_meta.hw_refresh_ns = swapchain.HardwareRefreshDurationNs();
-        cached_meta.fps_cap = BbFrameRate::EffectiveLimit();
-        cached_meta.present_timing_active = swapchain.HasPresentTiming();
-        cached_meta.present_timing_stages = swapchain.PresentTimingStageMask();
-        BbFrameTrace::OnFramePresented(tr, cached_meta, BbOverlay::MenuOpen());
-    }
 
-    if (!blank) {
+        // Single shared snapshot of draws/csm deltas reused by both FrameTrace (when active)
+        // and the present-hitch detector below (eliminates double cross-core atomic sampling).
         static u64 prev_pres_draws = 0;
         static u64 prev_pres_csm_b = 0, prev_pres_csm_f = 0, prev_pres_csm_i = 0;
         static u64 prev_pres_csm_dg = 0, prev_pres_csm_sp = 0, prev_pres_csm_n = 0;
-        static u64 prev_pres_pso_cnt = 0, prev_pres_spv_cnt = 0, prev_pres_gc_freed = 0;
-        static u64 prev_pres_imgs = 0, prev_pres_img_b = 0;
-        static BbHitchLog::RecentDtRing pres_dt_ring{};
-        static double pres_draws_ema = 0.0;
-        static double pres_dt_ema_ns = 0.0;
-        const u64 cur_draws = BbStats::draws.load(std::memory_order_relaxed);
-        const u64 delta_draws = cur_draws >= prev_pres_draws ? (cur_draws - prev_pres_draws) : 0ull;
-        prev_pres_draws = cur_draws;
-        auto pres_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u64 {
+        const bool trace_active = BbFrameTrace::Active();
+        auto sample_delta_u64 = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u64 {
             const u64 cur = atom.load(std::memory_order_relaxed);
             const u64 d = (cur >= prev) ? (cur - prev) : 0ull;
             prev = cur;
             return d;
         };
-        const u64 d_csm_b = pres_delta(BbStats::csm_static_builds, prev_pres_csm_b);
-        const u64 d_csm_f = pres_delta(BbStats::csm_full_fallbacks, prev_pres_csm_f);
-        const u64 d_csm_i = pres_delta(BbStats::csm_global_invals, prev_pres_csm_i);
-        const u64 d_csm_dg = pres_delta(BbStats::csm_inval_drawgroup, prev_pres_csm_dg);
-        const u64 d_csm_sp = pres_delta(BbStats::csm_inval_splits, prev_pres_csm_sp);
-        const u64 d_csm_n = pres_delta(BbStats::csm_static_nodes_built, prev_pres_csm_n);
-        const u64 d_pso_cnt = pres_delta(BbStats::hitch_pso_sync_count, prev_pres_pso_cnt);
-        const u64 d_spv_cnt = pres_delta(BbStats::hitch_spv_sync_count, prev_pres_spv_cnt);
-        const u64 d_gc_freed = pres_delta(BbStats::gc_freed_images, prev_pres_gc_freed);
-        const u64 d_imgs = pres_delta(BbStats::images_registered, prev_pres_imgs);
-        const u64 d_img_b = pres_delta(BbStats::image_upload_bytes, prev_pres_img_b);
-        pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
+        const u64 shared_draws = sample_delta_u64(BbStats::draws, prev_pres_draws);
+        const u64 shared_csm_b = trace_active ? sample_delta_u64(BbStats::csm_static_builds, prev_pres_csm_b) : 0ull;
+        const u64 shared_csm_f = trace_active ? sample_delta_u64(BbStats::csm_full_fallbacks, prev_pres_csm_f) : 0ull;
+        const u64 shared_csm_i = trace_active ? sample_delta_u64(BbStats::csm_global_invals, prev_pres_csm_i) : 0ull;
+        const u64 shared_csm_dg = trace_active ? sample_delta_u64(BbStats::csm_inval_drawgroup, prev_pres_csm_dg) : 0ull;
+        const u64 shared_csm_sp = trace_active ? sample_delta_u64(BbStats::csm_inval_splits, prev_pres_csm_sp) : 0ull;
+        const u64 shared_csm_n = trace_active ? sample_delta_u64(BbStats::csm_static_nodes_built, prev_pres_csm_n) : 0ull;
+
+        if (trace_active) [[unlikely]] {
+            const u64 trace_wait_q_ns =
+                (prev_pres_end_ns != 0 && enter_ns > prev_pres_end_ns)
+                    ? (enter_ns - prev_pres_end_ns)
+                    : 0ull;
+            BbFrameTrace::FrameRecord tr{};
+            tr.present_ts_ns = pres_t1;
+            tr.present_call_ns = pres_t0;
+            tr.timing_present_id = timing_pid;
+            tr.frame_number = (!blank && frame && frame->frame_number != 0u)
+                                  ? frame->frame_number
+                                  : u32(BbStats::frame_number.load(std::memory_order_relaxed));
+            tr.draws = u32(shared_draws);
+            tr.queued_presents = queued_before;
+            tr.csm_builds = u32(shared_csm_b);
+            tr.csm_fallbacks = u32(shared_csm_f);
+            tr.csm_invals = u32(shared_csm_i);
+            tr.csm_inval_dg = u32(shared_csm_dg);
+            tr.csm_inval_splits = u32(shared_csm_sp);
+            tr.csm_static_nodes = u32(shared_csm_n);
+            tr.pres_dt_ms = float(double(trace_dt_ns) / 1e6);
+            tr.pres_api_ms = float(double(pres_ns) / 1e6);
+            tr.wait_q_ms = float(double(trace_wait_q_ns) / 1e6);
+            tr.acq_ms = float(double(acq_ns) / 1e6);
+            tr.rec_ms = float(double(rec_ns) / 1e6);
+            tr.w_sub_ms = float(double(wsub_ns) / 1e6);
+            tr.flush_ms = float(double(flush_ns) / 1e6);
+            tr.w_gpu_ms = float(double(wren_ns) / 1e6);
+            tr.pace_ms = float(double(pace_ns) / 1e6);
+            tr.pace_over_ms = float(double(pace_over_ns) / 1e6);
+            tr.main_ms = float(double(BbStats::last_main_frame_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+            tr.gnm_ms = float(double(BbStats::last_gnm_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+            tr.sb_ms = float(double(BbStats::last_stageb_flip_dt_ns.load(std::memory_order_relaxed)) / 1e6);
+            tr.gpu_busy_ms = float(double(BbStats::last_hw_gpu_busy_ns.load(std::memory_order_relaxed)) / 1e6);
+
+            const auto cur_pmode = swapchain.GetPresentMode();
+            if (cur_pmode != meta_pmode || cached_meta.present_mode.empty()) {
+                meta_pmode = cur_pmode;
+                cached_meta.present_mode = vk::to_string(cur_pmode);
+            }
+            const char* ll_lbl = LowLatency::StatusLabel();
+            if (ll_lbl != meta_ll_ptr || cached_meta.low_latency.empty()) {
+                meta_ll_ptr = ll_lbl;
+                cached_meta.low_latency = ll_lbl ? ll_lbl : "None";
+            }
+            cached_meta.present_queue_tag = swapchain.PresentQueueTag();
+            cached_meta.swapchain_images = swapchain.GetImageCount();
+            cached_meta.strict_present_order = strict_present_order;
+            cached_meta.width = extent.width;
+            cached_meta.height = extent.height;
+            cached_meta.display_hz = BbSettings::MonitorRefreshHz();
+            cached_meta.hw_refresh_ns = swapchain.HardwareRefreshDurationNs();
+            cached_meta.fps_cap = BbFrameRate::EffectiveLimit();
+            cached_meta.present_timing_active = swapchain.HasPresentTiming();
+            cached_meta.present_timing_stages = swapchain.PresentTimingStageMask();
+            BbFrameTrace::OnFramePresented(tr, cached_meta, BbOverlay::MenuOpen());
+        }
+
+        static u64 prev_pres_pso_cnt = 0, prev_pres_spv_cnt = 0, prev_pres_gc_freed = 0;
+            static u64 prev_pres_imgs = 0, prev_pres_img_b = 0;
+            static BbHitchLog::RecentDtRing pres_dt_ring{};
+            static double pres_draws_ema = 0.0;
+            static double pres_dt_ema_ns = 0.0;
+            const u64 delta_draws = shared_draws;
+            auto pres_delta = [](const std::atomic<u64>& atom, u64& prev) noexcept -> u64 {
+                const u64 cur = atom.load(std::memory_order_relaxed);
+                const u64 d = (cur >= prev) ? (cur - prev) : 0ull;
+                prev = cur;
+                return d;
+            };
+            const u64 d_csm_b = trace_active ? shared_csm_b : pres_delta(BbStats::csm_static_builds, prev_pres_csm_b);
+            const u64 d_csm_f = trace_active ? shared_csm_f : pres_delta(BbStats::csm_full_fallbacks, prev_pres_csm_f);
+            const u64 d_csm_i = trace_active ? shared_csm_i : pres_delta(BbStats::csm_global_invals, prev_pres_csm_i);
+            const u64 d_csm_dg = trace_active ? shared_csm_dg : pres_delta(BbStats::csm_inval_drawgroup, prev_pres_csm_dg);
+            const u64 d_csm_sp = trace_active ? shared_csm_sp : pres_delta(BbStats::csm_inval_splits, prev_pres_csm_sp);
+            const u64 d_csm_n = trace_active ? shared_csm_n : pres_delta(BbStats::csm_static_nodes_built, prev_pres_csm_n);
+            const u64 d_pso_cnt = pres_delta(BbStats::hitch_pso_sync_count, prev_pres_pso_cnt);
+            const u64 d_spv_cnt = pres_delta(BbStats::hitch_spv_sync_count, prev_pres_spv_cnt);
+            const u64 d_gc_freed = pres_delta(BbStats::gc_freed_images, prev_pres_gc_freed);
+            const u64 d_imgs = pres_delta(BbStats::images_registered, prev_pres_imgs);
+            const u64 d_img_b = pres_delta(BbStats::image_upload_bytes, prev_pres_img_b);
+            pres_draws_ema = pres_draws_ema * 0.9 + double(delta_draws) * 0.1;
 
         const bool is_focused = BbStats::window_focused.load(std::memory_order_relaxed);
         const bool is_loading = BbStats::loading_burst.load(std::memory_order_relaxed);
@@ -1985,10 +1985,6 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     }
     if (last) {
         BbGameMenu::Poll();
-        // Kick background Grimoire/overlay art decoding (~2.5s after boot once common.tpf.dcx is
-        // mounted) even when the FPS HUD is hidden, eliminating the ~380 ms one-time RecordPresent
-        // stall on first Insert press (single atomic fast-path check once kicked).
-        BbCoopHud::KickAsyncPreload();
     }
     return true;
 }

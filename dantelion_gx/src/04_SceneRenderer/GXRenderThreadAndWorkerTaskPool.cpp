@@ -91,6 +91,22 @@ using FnIntPtrU32 = int32_t (*)(void*, uint32_t);
 //   batches on 6-core CPUs never call SwitchToThread() and hand main's core to background apps.
 // - Stall path (>= ~2 ms): arms >10 ms GX-WAIT cycle-count diagnostics on main-thread barriers
 //   (site_id != 0) and yields every 64 pauses so a genuinely preempted worker is never starved.
+inline uint32_t CachedHostCpuThreads() noexcept {
+    static std::atomic<uint32_t> s_hw_cpus{0u};
+    uint32_t hw = s_hw_cpus.load(std::memory_order_relaxed);
+    if (hw == 0u) [[unlikely]] {
+        hw = bb_direct_vk_host_cpu_threads();
+        if (hw == 0u) {
+            hw = 8u;
+        }
+        s_hw_cpus.store(hw, std::memory_order_relaxed);
+    }
+    return hw;
+}
+
+// Per-worker round-robin steal victim cursor (cache-line isolated per worker, zero rdtsc/div).
+alignas(64) static uint32_t g_gx_steal_cursor[32u * 16u]{};
+
 struct GxSpinState {
     uint32_t spins = 0u;
     uint32_t diag_armed = 0u;
@@ -98,6 +114,21 @@ struct GxSpinState {
 
     inline void Step(uint32_t site_id = 0u) noexcept {
         ++spins;
+        // On <= 8-thread CPUs (6c/6t i5-8400, 4c/8t Steam Deck, 8c/8t), yield after ~256 pauses
+        // (~3-5 us) instead of holding a core hostage for 2 ms (6M TSC cycles) while starving
+        // preempted GXWorkers or DrawPipe threads.
+        if (CachedHostCpuThreads() <= 8u) {
+            if (spins < 256u) {
+                _mm_pause();
+                return;
+            }
+            if ((spins & 63u) == 0u) {
+                __gx_sysv_yield();
+            } else {
+                _mm_pause();
+            }
+            return;
+        }
         if (spins < 4096u) {
             _mm_pause();
             return;
@@ -271,15 +302,8 @@ struct GxPoolFastWake {
         // immediately after `0x294a400` finishes. On <= 6 hardware-thread CPUs (e.g. 6c/6t i5-8400),
         // park after ~1 us (64 pauses) so 5 GX workers never burn ~1.8 ms/frame of idle spin on
         // cores shared with `bb:GpuComm`, `bb:DrawRec`, and `main`.
-        uint32_t hw_cpus = cached_hw_cpus.load(std::memory_order_relaxed);
-        if (hw_cpus == 0u) [[unlikely]] {
-            hw_cpus = bb_direct_vk_host_cpu_threads();
-            if (hw_cpus == 0u) {
-                hw_cpus = 8u;
-            }
-            cached_hw_cpus.store(hw_cpus, std::memory_order_relaxed);
-        }
-        const int max_spins = (hw_cpus <= 6u) ? 64 : ((worker_id >= 6u) ? 1024 : 3072);
+        const uint32_t hw_cpus = CachedHostCpuThreads();
+        const int max_spins = (hw_cpus <= 8u) ? 64 : ((worker_id >= 6u) ? 1024 : 3072);
         for (int sp = 0; sp < max_spins; ++sp) {
             const uint32_t cur_gen = s.wake_gen.load(std::memory_order_acquire);
             if (cur_gen != my_gen) {
@@ -1148,13 +1172,12 @@ inline uint32_t GetBasePrimaryWorkerCap(uint32_t total_w) noexcept {
                 return static_cast<uint32_t>(v);
             }
         }
-        // On 5-6 hardware-thread CPUs (e.g. 6c/6t i5-8400), DrawPipe runs Stage A + Stage B +
-        // bb:VkRecorder alongside GX. Capping primary GX concurrency to 4 (Main + 3 GXWorkers;
-        // workers 4..5 stay parked at 0% CPU) leaves 2 full cores free for the GPU pipeline,
-        // eliminating OS preemption tails on 0x294a400 / 0x22956b0 / 0x29487b0 without touching
-        // <=4-thread (UnifiedPipe) or >=8-thread CPUs.
-        const uint32_t hw = bb_direct_vk_host_cpu_threads();
-        if (hw >= 5u && hw <= 6u) {
+        // On 5-8 hardware-thread CPUs (6c/6t i5-8400, 4c/8t Steam Deck, 8c/8t), DrawPipe runs
+        // Stage A + Stage B + bb:VkRecorder alongside GX. Capping primary GX concurrency to 4
+        // (Main + 3 GXWorkers; workers 4..5 stay parked at 0% CPU) leaves cores free for the GPU
+        // pipeline, eliminating OS preemption tails without touching >=12-thread CPUs.
+        const uint32_t hw = CachedHostCpuThreads();
+        if (hw >= 5u && hw <= 8u) {
             return 4u;
         }
         return 6u;
@@ -1459,12 +1482,15 @@ void GXWorkerThreadContext_ExecuteOneTaskOrSteal(void* self) {
         popped = reinterpret_cast<FnBoolPtrPtr>(GX_VMA(0xe47b60ULL))(own_deque, &task);
     }
     if (!popped) {
-        const uint64_t tsc = __rdtsc();
-        const uint64_t seed = tsc + self_id;
         uint32_t worker_count = *reinterpret_cast<uint32_t*>(pool + 0x08);
         if (worker_count != 0) {
             auto* workers_base = *reinterpret_cast<uint8_t**>(pool + 0x00);
-            uint32_t start_offset = static_cast<uint32_t>(seed % worker_count);
+            uint32_t& cursor = g_gx_steal_cursor[(self_id & 31u) * 16u];
+            uint32_t start_offset = cursor + 1u;
+            if (start_offset >= worker_count) {
+                start_offset = 0u;
+            }
+            cursor = start_offset;
             for (uint32_t i = 0; i < worker_count; ++i) {
                 uint32_t target_idx = start_offset + i;
                 if (target_idx >= worker_count) {
@@ -1547,6 +1573,7 @@ void GXWorkerThreadContext_ThreadMainLoop(void* self) {
         uint8_t* own_deque = base + 0x18;
         void* task = nullptr;
         const bool only_294a400 = (worker_id >= 6u);
+        uint32_t steal_cursor = worker_id;
 
         for (;;) {
             while (g_gx_fast_deques.Pop(pool, worker_id, &task, only_294a400)) {
@@ -1563,15 +1590,17 @@ void GXWorkerThreadContext_ThreadMainLoop(void* self) {
                 }
             }
 
-            const uint64_t tsc = __rdtsc();
-            const uint64_t seed = tsc + worker_id;
             pool = *reinterpret_cast<uint8_t**>(base + 0x08);
             uint32_t worker_count = *reinterpret_cast<uint32_t*>(pool + 0x08);
             bool stole_work = false;
 
             if (worker_count != 0) {
                 auto* workers_base = *reinterpret_cast<uint8_t**>(pool + 0x00);
-                uint32_t start_offset = static_cast<uint32_t>(seed % worker_count);
+                ++steal_cursor;
+                if (steal_cursor >= worker_count) {
+                    steal_cursor = 0u;
+                }
+                const uint32_t start_offset = steal_cursor;
                 for (uint32_t i = 0; i < worker_count; ++i) {
                     uint32_t target_idx = start_offset + i;
                     if (target_idx >= worker_count) {
@@ -2533,7 +2562,8 @@ void GXWorkerTaskPool_FlushAndExecuteAllTasks(void* self) {
                         break;
                     }
                 }
-                if (any_worker_queued()) {
+                if ((idle_spin.spins == 0u || (idle_spin.spins & 15u) == 0u) &&
+                    any_worker_queued()) {
                     restart_exec = true;
                     break;
                 }

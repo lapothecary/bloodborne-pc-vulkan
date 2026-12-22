@@ -199,21 +199,26 @@ public:
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
-        const u64 start = __rdtsc();
-        static const u32 max_pauses = BbThreads::Available() <= 6u ? 1024u : 4096u;
+        const bool measure = BbSections::Enabled();
+        const u64 start = measure ? __rdtsc() : 0ULL;
+        static const u32 max_pauses = BbThreads::Available() <= 8u ? 256u : 4096u;
         for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
             if (spins < max_pauses) {
                 __builtin_ia32_pause();
-            } else {
+            } else if (spins < max_pauses + 64u) {
                 std::this_thread::yield();
+            } else {
+                Common::AccurateSleep(std::chrono::microseconds(50), nullptr, false);
             }
         }
-        const u64 waited = __rdtsc() - start;
-        drain_cycles += waited;
-        cycles_by_reason[slot] += waited;
-        BbSections::pipe_drains.store(drains, std::memory_order_relaxed);
-        BbSections::pipe_drain_cycles.store(drain_cycles, std::memory_order_relaxed);
-        BbSections::ExcludeFromADecode(waited);
+        if (measure) {
+            const u64 waited = __rdtsc() - start;
+            drain_cycles += waited;
+            cycles_by_reason[slot] += waited;
+            BbSections::pipe_drains.store(drains, std::memory_order_relaxed);
+            BbSections::pipe_drain_cycles.store(drain_cycles, std::memory_order_relaxed);
+            BbSections::ExcludeFromADecode(waited);
+        }
     }
 
     /// Stage A: the number the next committed packet gets (packets are numbered from 1), and
@@ -240,21 +245,26 @@ public:
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
-        const u64 start = __rdtsc();
-        static const u32 max_pauses = BbThreads::Available() <= 6u ? 1024u : 4096u;
+        const bool measure = BbSections::Enabled();
+        const u64 start = measure ? __rdtsc() : 0ULL;
+        static const u32 max_pauses = BbThreads::Available() <= 8u ? 256u : 4096u;
         for (u32 spins = 0; !ReachedPacket(number); ++spins) {
             if (spins < max_pauses) {
                 __builtin_ia32_pause();
-            } else {
+            } else if (spins < max_pauses + 64u) {
                 std::this_thread::yield();
+            } else {
+                Common::AccurateSleep(std::chrono::microseconds(50), nullptr, false);
             }
         }
-        const u64 waited = __rdtsc() - start;
-        drain_cycles += waited;
-        cycles_by_reason[slot] += waited;
-        BbSections::pipe_drains.store(drains, std::memory_order_relaxed);
-        BbSections::pipe_drain_cycles.store(drain_cycles, std::memory_order_relaxed);
-        BbSections::ExcludeFromADecode(waited);
+        if (measure) {
+            const u64 waited = __rdtsc() - start;
+            drain_cycles += waited;
+            cycles_by_reason[slot] += waited;
+            BbSections::pipe_drains.store(drains, std::memory_order_relaxed);
+            BbSections::pipe_drain_cycles.store(drain_cycles, std::memory_order_relaxed);
+            BbSections::ExcludeFromADecode(waited);
+        }
     }
 
     /// Stage A: position after the last committed packet; Reached(position) once B ran it.
@@ -299,10 +309,10 @@ public:
         return reinterpret_cast<const u8*>(hdr + 1);
     }
 
-    /// Statistics (stage A): packets, drains that had to wait, cycles waited, cycles stage B
-    /// spent running packets.
-    u64 packets = 0, drains = 0, drain_cycles = 0;
-    std::atomic<u64> busy_cycles{0};
+    /// Statistics: Stage A counters isolated on their own 64-byte cache line from Stage B's
+    /// `busy_cycles` to eliminate per-draw cross-core MESI RFO false sharing.
+    alignas(64) u64 packets = 0, drains = 0, drain_cycles = 0;
+    alignas(64) std::atomic<u64> busy_cycles{0};
 
 private:
     struct Header {
@@ -316,8 +326,16 @@ private:
     }
 
     void WaitForSpace(u64 at, u64 size) {
-        while (at + size - consumed.load(std::memory_order_acquire) > Capacity) {
-            __builtin_ia32_pause();
+        static const u32 max_pauses = BbThreads::Available() <= 8u ? 256u : 2048u;
+        for (u32 spins = 0; at + size - consumed.load(std::memory_order_acquire) > Capacity;
+             ++spins) {
+            if (spins < max_pauses) {
+                __builtin_ia32_pause();
+            } else if (spins < max_pauses + 64u) {
+                std::this_thread::yield();
+            } else {
+                Common::AccurateSleep(std::chrono::microseconds(50), nullptr, false);
+            }
         }
     }
 
@@ -400,12 +418,12 @@ private:
                 // game's own threads; on >= 16 threads Stage B has an isolated physical core
                 // inside CCD1, so 150 us keeps it awake across intra-frame pass transitions
                 // while sleeping cleanly during the 2+ ms inter-frame wait. BB_PIPE_SPIN_US overrides.
-                static const auto spin_time = std::chrono::microseconds([hw_mwait] {
+                static const auto spin_time = std::chrono::microseconds([] {
                     if (const char* env = std::getenv("BB_PIPE_SPIN_US")) {
                         return std::max(0, std::atoi(env));
                     }
                     const u32 cpus = BbThreads::Available();
-                    if (cpus <= 6u && !hw_mwait) {
+                    if (cpus <= 8u) {
                         return 4;
                     }
                     return cpus >= 16 ? 150 : (cpus >= 12 ? 35 : 15);
@@ -420,7 +438,7 @@ private:
                     } else {
                         __builtin_ia32_pause();
                     }
-                    const bool check_deadline = hw_mwait ? true : !(spins & 255u);
+                    const bool check_deadline = hw_mwait ? ((spins & 3u) == 0u) : !(spins & 255u);
                     if (check_deadline && std::chrono::steady_clock::now() >= spin_until) {
                         const u32 seen = wake.load(std::memory_order_seq_cst);
                         sleeping.store(true, std::memory_order_seq_cst);
@@ -480,13 +498,19 @@ private:
                 __builtin_prefetch(next_pkt, 0, 1);
                 __builtin_prefetch(next_pkt + 64, 0, 1);
             }
-            const u64 start = __rdtsc();
+            const bool measure = BbSections::Enabled();
+            const u64 start = measure ? __rdtsc() : 0ULL;
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            const u64 delta = __rdtsc() - start;
-            const u64 total_busy = busy_cycles.fetch_add(delta, std::memory_order_relaxed) + delta;
-            BbSections::pipe_busy_cycles.store(total_busy, std::memory_order_relaxed);
+            if (measure) {
+                const u64 delta = __rdtsc() - start;
+                const u64 total_busy = busy_cycles.load(std::memory_order_relaxed) + delta;
+                busy_cycles.store(total_busy, std::memory_order_relaxed);
+                BbSections::pipe_busy_cycles.store(total_busy, std::memory_order_relaxed);
+            }
             at += header->size;
-            consumed_packets.fetch_add(1, std::memory_order_release);
+            // Single-writer release store (eliminates ~300k/s lock xaddq RMWs on Stage B).
+            const u64 next_consumed = consumed_packets.load(std::memory_order_relaxed) + 1ULL;
+            consumed_packets.store(next_consumed, std::memory_order_release);
             consumed.store(at, std::memory_order_release);
         }
     }

@@ -110,6 +110,12 @@ void ArmFromMenu(float duration_sec = 30.0f);
 /// Stops an armed or active capture early (writes whatever was recorded if Recording).
 void StopEarly();
 
+/// True when FrameTrace is non-Idle or waiting for BB_TRACE_FRAMES auto-capture.
+[[nodiscard]] bool Active() noexcept;
+
+/// Records hardware present-timing support once at session start so UI stays accurate while idle.
+void NotePresentTimingSupport(bool active) noexcept;
+
 /// True while actively recording (Presenter should attach VK_EXT_present_timing feedback queries).
 [[nodiscard]] bool ShouldRequestPresentTiming() noexcept;
 

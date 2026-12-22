@@ -215,7 +215,6 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
         if (t_ns < 100000ULL) spin_ns = 0;
         else if (spin_ns > t_ns / 4ULL) spin_ns = t_ns / 4ULL;
     }
-    SEMA_UNLOCK(s);
 
     const int prof = runtime_wait_profile_on();
     const int need_wait_clock = prof || (spin_ns > 0);
@@ -223,9 +222,12 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
     const uint64_t cond_start = timeout ? now_ns() : 0ULL;
     const uint64_t deadline = timeout ? cond_start + (uint64_t)*timeout * 1000ULL : 0ULL;
 
-    /* Brief user-space spin outside the mutex: catches 10-60 us Havok/FD4 worker barriers in
-       ~40 ns without kernel futex sleep/wake or mutex bounce. */
+    int woke_fast = 0;
+    /* Only drop & reacquire SEMA_LOCK when actually spinning in user space (> 8T CPUs).
+       On <= 8T CPUs (spin_ns == 0), stay locked and enter the sleep path directly with zero
+       redundant unlock+relock CAS round-trip. */
     if (spin_ns > 0) {
+        SEMA_UNLOCK(s);
         unsigned iter = 0;
         while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
             cpu_pause();
@@ -233,12 +235,14 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
                 if (runtime_wait_clock() - wait_start >= spin_ns) break;
             }
         }
+        woke_fast = __atomic_load_n(&w.done, __ATOMIC_ACQUIRE);
+        if (!woke_fast) {
+            SEMA_LOCK(s);
+        }
     }
 
-    int woke_fast = __atomic_load_n(&w.done, __ATOMIC_ACQUIRE);
     if (!woke_fast) {
 #ifdef _WIN32
-        SEMA_LOCK(s);
         if (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
             ++s->sleepers;
             while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
@@ -267,7 +271,6 @@ static int32_t wait_count(uint32_t id, int32_t need, uint32_t *timeout, int bloc
             .tv_sec = (time_t)(deadline / 1000000000ULL),
             .tv_nsec = (long)(deadline % 1000000000ULL),
         };
-        SEMA_LOCK(s);
         if (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
             ++s->sleepers;
             while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
@@ -340,17 +343,23 @@ static ABI int32_t sem_signal(uint32_t id, int32_t count) {
         __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
         ++woken;
     }
-    if (woken > 0 && s->sleepers > 0) {
+    /* Capture wake kind & bump wake_seq under lock, then UNLOCK BEFORE waking waiters so woken
+       threads never immediately contend on lock_word and re-sleep (Windows futex convoy). */
+    const int wake_kind = (woken > 0 && s->sleepers > 0)
+                              ? ((woken == 1 && s->sleepers == 1) ? 1 : 2)
+                              : 0;
 #ifdef _WIN32
+    if (wake_kind != 0) {
         __atomic_fetch_add(&s->wake_seq, 1, __ATOMIC_SEQ_CST);
-        if (woken == 1 && s->sleepers == 1) bb_win32_wake_one_u32(&s->wake_seq);
-        else bb_win32_wake_all_u32(&s->wake_seq);
-#else
-        if (woken == 1 && s->sleepers == 1) host_check(pthread_cond_signal(&s->cond));
-        else host_check(pthread_cond_broadcast(&s->cond));
-#endif
     }
     SEMA_UNLOCK(s);
+    if (wake_kind == 1) bb_win32_wake_one_u32(&s->wake_seq);
+    else if (wake_kind == 2) bb_win32_wake_all_u32(&s->wake_seq);
+#else
+    SEMA_UNLOCK(s);
+    if (wake_kind == 1) host_check(pthread_cond_signal(&s->cond));
+    else if (wake_kind == 2) host_check(pthread_cond_broadcast(&s->cond));
+#endif
     return 0;
 }
 

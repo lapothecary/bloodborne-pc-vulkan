@@ -1150,8 +1150,15 @@ struct YebisRegistrySync {
     uint32_t pending_count = 0;
 
     void Acquire() noexcept {
+        uint32_t spins = 0u;
         while (lock.test_and_set(std::memory_order_acquire)) {
-            _mm_pause();
+            while (lock.test(std::memory_order_relaxed)) {
+                if ((++spins & 255u) == 0u) {
+                    __gx_sysv_yield();
+                } else {
+                    _mm_pause();
+                }
+            }
         }
     }
 

@@ -1282,7 +1282,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             if (const char* env = std::getenv("BB_RESOLVE_WORKERS")) {
                 return u32(std::clamp(std::atoi(env), 0, 4));
             }
-            return BbThreads::Available() >= 8 ? 1u : 0u;
+            // Spawn bb:Resolve0 only on >=12 logical threads (6c/12t+, 8c/16t+, 16c/32t) so
+            // 4c/8t handhelds (Steam Deck) and 6c/6t CPUs avoid an extra contending worker thread.
+            return BbThreads::Available() >= 12 ? 1u : 0u;
         }();
         if (resolvers != 0) {
             for (u32 i = 0; i < resolvers; ++i) {

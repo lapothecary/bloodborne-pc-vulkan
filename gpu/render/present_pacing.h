@@ -970,8 +970,13 @@ public:
                                  prev, seq, std::memory_order_release, std::memory_order_relaxed)) {
         }
         if (seq > prev) {
-            std::scoped_lock lk{mutex_};
-            cv_.notify_all();
+            // Pair seq_cst fence with WaitUntilSubmitted's waiters_.fetch_add(1, seq_cst) so we
+            // skip locking mutex_ + cv_.notify_all() on every frame when nobody is blocked.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (waiters_.load(std::memory_order_relaxed) != 0u) [[unlikely]] {
+                std::scoped_lock lk{mutex_};
+                cv_.notify_all();
+            }
         }
     }
 
@@ -999,17 +1004,26 @@ public:
         if (IsSatisfied(req_seq, bypass)) {
             return true;
         }
-        std::unique_lock lk{mutex_};
-        return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
-            return completed_seq_.load(std::memory_order_acquire) >= req_seq ||
-                   disabled_.load(std::memory_order_acquire);
-        });
+        waiters_.fetch_add(1u, std::memory_order_seq_cst);
+        bool ok = false;
+        if (IsSatisfied(req_seq, bypass)) {
+            ok = true;
+        } else {
+            std::unique_lock lk{mutex_};
+            ok = cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+                return completed_seq_.load(std::memory_order_acquire) >= req_seq ||
+                       disabled_.load(std::memory_order_acquire);
+            });
+        }
+        waiters_.fetch_sub(1u, std::memory_order_release);
+        return ok;
     }
 
 private:
     std::atomic<std::uint64_t> required_seq_{0};
     std::atomic<std::uint64_t> completed_seq_{0};
     std::atomic<bool> disabled_{false};
+    alignas(64) std::atomic<std::uint32_t> waiters_{0};
     std::mutex mutex_;
     std::condition_variable cv_;
 };
