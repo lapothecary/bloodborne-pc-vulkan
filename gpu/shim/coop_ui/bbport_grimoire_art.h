@@ -133,7 +133,16 @@ struct DecodedBundle {
 DecodedBundle DecodeFromCommonTpf(const BbGameArt::TpfFile& common_tpf);
 
 /// Fast Present-thread commit of a pre-decoded bundle into ImGui textures (under imgui_mutex).
+/// Uploads only the small core frame pieces immediately and queues remaining textures for
+/// per-frame trickle upload via TrickleUpload() so first menu open never hitches.
 void CommitDecoded(DecodedBundle&& bundle);
+
+/// True while decoded Grimoire UI pieces are still queued for trickle GPU registration.
+bool HasPendingUploads();
+
+/// Registers up to `max_pieces` (capped at `max_bytes` total RGBA, always at least 1 piece)
+/// queued Grimoire UI pieces into ImGui (call under imgui_mutex before NewFrame).
+int TrickleUpload(int max_pieces = 6, std::size_t max_bytes = 3u * 1024u * 1024u);
 
 /// Decodes and registers all native Grimoire textures once from an already-inflated common.tpf.dcx.
 void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf);

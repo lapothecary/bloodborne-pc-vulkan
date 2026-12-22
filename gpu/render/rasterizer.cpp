@@ -1304,8 +1304,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         native_consumer = std::make_unique<NativeStreamConsumer>();
         std::printf("GPU: Unified 2-pipeline Native Vulkan mode active (BB_UNIFIED_PIPE=1, zero Stage A/B split)\n");
     }
-    // bbport: this thread joins the texture binding helper before it changes image state.
-    runtime.SetImageAccessHook(&JoinBindHelper, this);
+    // bbport: only attach JoinBindHelper when BB_TEXTURE_HELPER=1 enabled a worker thread;
+    // leaving image_access_hook null eliminates an indirect call + TLS check on every image access.
+    if (bind_helper.Available()) [[unlikely]] {
+        runtime.SetImageAccessHook(&JoinBindHelper, this);
+    }
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies

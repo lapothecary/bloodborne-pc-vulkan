@@ -26,13 +26,160 @@
 #include "gx_adhoc_opt.h"
 
 extern "C" {
+GX_HOST_IMPORT int bb_direct_vk_mt_mode() noexcept;
+
 void (*g_bb_gxpool_event)(uint32_t kind, uint64_t val, uint32_t extra) noexcept = nullptr;
 void (*g_bb_gxpool_partask)(uint64_t fn_va, uint64_t cycles, uint32_t worker_id, uint32_t items) noexcept = nullptr;
 
+__attribute__((visibility("hidden"))) GxRuntimeFlags g_gx_runtime_flags{};
 __attribute__((visibility("hidden"))) GxAdhocOptCounters g_gx_adhoc_opt_counters{};
+
+__attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_runtime_flags_init() noexcept {
+    if (__atomic_load_n(&g_gx_runtime_flags.initialized, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    static uint32_t s_init_lock = 0u;
+    while (__atomic_exchange_n(&s_init_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        while (__atomic_load_n(&s_init_lock, __ATOMIC_RELAXED) != 0u) {
+            __builtin_ia32_pause();
+        }
+    }
+    if (__atomic_load_n(&g_gx_runtime_flags.initialized, __ATOMIC_RELAXED) == 0u) {
+        auto parse_mask = [](const char* name) noexcept -> uint32_t {
+            const char* env = std::getenv(name);
+            if (env && env[0] != '\0') {
+                return static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+            }
+            return 0xFFFFFFFFu;
+        };
+        auto parse_default_on = [](const char* name) noexcept -> bool {
+            const char* env = std::getenv(name);
+            return !(env && env[0] == '0');
+        };
+        auto parse_default_off = [](const char* name) noexcept -> bool {
+            const char* env = std::getenv(name);
+            return env != nullptr && env[0] == '1';
+        };
+
+        GxRuntimeFlags f{};
+        {
+            const char* env_en = std::getenv("BB_DIRECT_VULKAN");
+            if (env_en && env_en[0] == '0' && env_en[1] == '\0') {
+                f.active_mask = 0u;
+            } else {
+                f.active_mask = parse_mask("BB_DIRECT_VULKAN_MASK");
+            }
+        }
+        f.v1_eff_mask = (f.active_mask & (1u << 0)) ? parse_mask("BB_DIRECT_V1_MASK") : 0u;
+        f.v2_eff_mask = (f.active_mask & (1u << 1)) ? parse_mask("BB_DIRECT_V2_MASK") : 0u;
+        f.v3_eff_mask = (f.active_mask & (1u << 2)) ? parse_mask("BB_DIRECT_V3_MASK") : 0u;
+        f.v4_eff_mask = (f.active_mask & (1u << 3)) ? parse_mask("BB_DIRECT_V4_MASK") : 0u;
+        f.v5_eff_mask = (f.active_mask & (1u << 4)) ? parse_mask("BB_DIRECT_V5_MASK") : 0u;
+        f.v6_eff_mask = (f.active_mask & (1u << 5)) ? parse_mask("BB_DIRECT_V6_MASK") : 0u;
+        f.v7_eff_mask = (f.active_mask & (1u << 6)) ? parse_mask("BB_DIRECT_V7_MASK") : 0u;
+        f.native_vk_mask = parse_mask("BB_NATIVE_VK_MASK");
+
+        uint32_t bits = 0u;
+        const bool v2_on = (f.active_mask & (1u << 1)) != 0u;
+        const bool direct_ring = parse_default_on("BB_DIRECT_RING");
+        if (parse_default_off("BB_NATIVE_STREAM")) {
+            bits |= kGxFlag_NativeStream;
+        }
+        if (parse_default_on("BB_SSR_SPD")) {
+            bits |= kGxFlag_SsrSpd;
+        }
+        if (direct_ring) {
+            bits |= kGxFlag_DirectRing;
+        }
+        if (parse_default_off("BB_DRAW_BUNDLE") && direct_ring && v2_on) {
+            bits |= kGxFlag_DrawBundle;
+        }
+        if (parse_default_on("BB_DIRECT_SHADER_BIND") && v2_on) {
+            bits |= kGxFlag_DirectShaderBind;
+        }
+        const bool adhoc_opt = parse_default_on("BB_ADHOC_OPT");
+        if (adhoc_opt) {
+            bits |= kGxFlag_AdhocOpt;
+            if (parse_default_on("BB_ADHOC_DEQUE")) {
+                bits |= kGxFlag_AdhocDeque;
+            }
+            if (parse_default_on("BB_ADHOC_RBTREE")) {
+                bits |= kGxFlag_AdhocRbTree;
+            }
+            if (parse_default_on("BB_ADHOC_TLSF")) {
+                bits |= kGxFlag_AdhocTlsf;
+            }
+            if (parse_default_on("BB_ADHOC_BVH_SPLIT")) {
+                bits |= kGxFlag_AdhocBvhSplit;
+            }
+        }
+        if (parse_default_off("BB_KEEP_IDLE_MOTION_BLUR")) {
+            bits |= kGxFlag_KeepIdleMotionBlur;
+        }
+        {
+            const char* env_gp = std::getenv("BB_GPARAM_EMPTY_SNAP");
+            if (!env_gp || !*env_gp || !(env_gp[0] == '0' && env_gp[1] == '\0')) {
+                bits |= kGxFlag_GParamEmptySnap;
+            }
+        }
+        if (parse_default_off("BB_RQ_GUIDED")) {
+            bits |= kGxFlag_RqGuided;
+        }
+        f.bool_bits = bits;
+
+        f.extra_workers_override = -1;
+        if (const char* env_ew = std::getenv("BB_GX_EXTRA_WORKERS"); env_ew && env_ew[0] != '\0') {
+            const long v = std::strtol(env_ew, nullptr, 10);
+            f.extra_workers_override = (v <= 0) ? 0 : ((v > 6) ? 6 : static_cast<int32_t>(v));
+        }
+
+        if (const char* env_mt = std::getenv("BB_MT_DIRECT_VK"); env_mt && env_mt[0] != '\0') {
+            const long parsed = std::strtol(env_mt, nullptr, 10);
+            f.mt_direct_vk_mode = (parsed <= 0) ? 0 : ((parsed >= 2) ? 2 : 1);
+        } else {
+            f.mt_direct_vk_mode = bb_direct_vk_mt_mode ? bb_direct_vk_mt_mode() : 0;
+        }
+
+        uint32_t max_w = 0u;
+        if (const char* env_mw = std::getenv("BB_GX_MAX_WORKERS"); env_mw && env_mw[0] != '\0') {
+            const long v = std::strtol(env_mw, nullptr, 10);
+            if (v >= 1 && v <= 6) {
+                max_w = static_cast<uint32_t>(v);
+            }
+        }
+        if (max_w == 0u) {
+            uint32_t hw = bb_direct_vk_host_cpu_threads ? bb_direct_vk_host_cpu_threads() : 8u;
+            if (hw == 0u) {
+                hw = 8u;
+            }
+            max_w = (hw >= 5u && hw <= 8u) ? 4u : 6u;
+        }
+        f.gx_max_workers = max_w;
+
+        g_gx_runtime_flags.active_mask = f.active_mask;
+        g_gx_runtime_flags.v1_eff_mask = f.v1_eff_mask;
+        g_gx_runtime_flags.v2_eff_mask = f.v2_eff_mask;
+        g_gx_runtime_flags.v3_eff_mask = f.v3_eff_mask;
+        g_gx_runtime_flags.v4_eff_mask = f.v4_eff_mask;
+        g_gx_runtime_flags.v5_eff_mask = f.v5_eff_mask;
+        g_gx_runtime_flags.v6_eff_mask = f.v6_eff_mask;
+        g_gx_runtime_flags.v7_eff_mask = f.v7_eff_mask;
+        g_gx_runtime_flags.native_vk_mask = f.native_vk_mask;
+        g_gx_runtime_flags.bool_bits = f.bool_bits;
+        g_gx_runtime_flags.extra_workers_override = f.extra_workers_override;
+        g_gx_runtime_flags.mt_direct_vk_mode = f.mt_direct_vk_mode;
+        g_gx_runtime_flags.gx_max_workers = f.gx_max_workers;
+        __atomic_store_n(&g_gx_runtime_flags.initialized, 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&s_init_lock, 0u, __ATOMIC_RELEASE);
+}
 
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_auto_extra_workers(uint32_t n) noexcept {
     g_gx_adhoc_opt_counters.auto_extra_workers.store((n > 6u) ? 6u : n, std::memory_order_relaxed);
+}
+
+__attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_telemetry_enabled(uint8_t enabled) noexcept {
+    g_gx_adhoc_opt_counters.telemetry_enabled.store(enabled ? 1u : 0u, std::memory_order_relaxed);
 }
 
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_xray_recorder(
@@ -1165,23 +1312,11 @@ inline void ExecuteParTask294a400Tlsf(void* cb, const int32_t* range, uint32_t w
 }
 
 inline uint32_t GetBasePrimaryWorkerCap(uint32_t total_w) noexcept {
-    static const uint32_t s_cap = []() noexcept -> uint32_t {
-        if (const char* env = std::getenv("BB_GX_MAX_WORKERS"); env && env[0] != '\0') {
-            const long v = std::strtol(env, nullptr, 10);
-            if (v >= 1 && v <= 6) {
-                return static_cast<uint32_t>(v);
-            }
-        }
-        // On 5-8 hardware-thread CPUs (6c/6t i5-8400, 4c/8t Steam Deck, 8c/8t), DrawPipe runs
-        // Stage A + Stage B + bb:VkRecorder alongside GX. Capping primary GX concurrency to 4
-        // (Main + 3 GXWorkers; workers 4..5 stay parked at 0% CPU) leaves cores free for the GPU
-        // pipeline, eliminating OS preemption tails without touching >=12-thread CPUs.
-        const uint32_t hw = CachedHostCpuThreads();
-        if (hw >= 5u && hw <= 8u) {
-            return 4u;
-        }
-        return 6u;
-    }();
+    // On 5-8 hardware-thread CPUs (6c/6t i5-8400, 4c/8t Steam Deck, 8c/8t), DrawPipe runs
+    // Stage A + Stage B + bb:VkRecorder alongside GX. Capping primary GX concurrency to 4
+    // (Main + 3 GXWorkers; workers 4..5 stay parked at 0% CPU) leaves cores free for the GPU
+    // pipeline, eliminating OS preemption tails without touching >=12-thread CPUs.
+    const uint32_t s_cap = GetGxRuntimeFlags().gx_max_workers;
     return (total_w < s_cap) ? total_w : s_cap;
 }
 
@@ -3007,15 +3142,11 @@ void* GXInternalTaskPool_AllocateTaskNode(void* pool_slot) {
 }
 
 static inline bool GxRqGuidedEnabled() noexcept {
-    static const bool enabled = [] {
-        // Opt-in only (`BB_RQ_GUIDED=1`): in `bb_vulkan`, each extra `0x294a400` sub-chunk
-        // allocates a fresh GX TLSF command context and adds Stage A/B task state resets; on 6-core
-        // CPUs aggressive guided splitting inflated `0x294a400` from 48c/3.70 ms -> 88c/4.89 ms
-        // and Stage A/B from 3.3 ms -> 5.4-6.1 ms with zero `MainSpin` reduction (0.05 -> 0.05 ms).
-        const char* e = std::getenv("BB_RQ_GUIDED");
-        return e && e[0] == '1';
-    }();
-    return enabled;
+    // Opt-in only (`BB_RQ_GUIDED=1`): in `bb_vulkan`, each extra `0x294a400` sub-chunk
+    // allocates a fresh GX TLSF command context and adds Stage A/B task state resets; on 6-core
+    // CPUs aggressive guided splitting inflated `0x294a400` from 48c/3.70 ms -> 88c/4.89 ms
+    // and Stage A/B from 3.3 ms -> 5.4-6.1 ms with zero `MainSpin` reduction (0.05 -> 0.05 ms).
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_RqGuided) != 0u;
 }
 
 // ============================================================================

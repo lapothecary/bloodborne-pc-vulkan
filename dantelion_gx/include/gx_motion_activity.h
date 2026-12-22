@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "gx_runtime_flags.h"
 #include "gx_runtime_vma_and_tls.h"
 
 extern "C" {
@@ -40,11 +41,7 @@ inline float ObjectVelocityBoneDeltaThreshold() noexcept {
 inline std::atomic<uint8_t> g_obj_velocity_hold_frames{0};
 
 inline bool KeepIdleMotionBlur() noexcept {
-    static const bool keep = []() noexcept {
-        const char* env = std::getenv("BB_KEEP_IDLE_MOTION_BLUR");
-        return env && env[0] == '1';
-    }();
-    return keep;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_KeepIdleMotionBlur) != 0u;
 }
 
 inline void NoteActiveObjectVelocity() noexcept {

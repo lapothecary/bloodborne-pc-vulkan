@@ -539,9 +539,23 @@ struct Shadow {
     const char* scissors_by = "nothing";
 };
 constexpr u32 Slots = 4096;
-Shadow shadows[Slots];
+std::atomic<Shadow*> shadows_ptr{nullptr};
 std::atomic<u64> draws{0}, reported{0};
+Shadow* GetShadows() {
+    Shadow* table = shadows_ptr.load(std::memory_order_acquire);
+    if (table) [[likely]] {
+        return table;
+    }
+    auto* fresh = new Shadow[Slots]();
+    Shadow* expected = nullptr;
+    if (shadows_ptr.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+        return fresh;
+    }
+    delete[] fresh;
+    return expected;
+}
 Shadow* Find(vk::CommandBuffer cmd) {
+    Shadow* shadows = GetShadows();
     const VkCommandBuffer key = VkCommandBuffer(cmd);
     u32 at = u32((reinterpret_cast<uintptr_t>(key) * 0x9E3779B97F4A7C15ull) >> 52) & (Slots - 1);
     for (u32 i = 0; i < Slots; ++i, at = (at + 1) & (Slots - 1)) {

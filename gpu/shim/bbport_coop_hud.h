@@ -61,8 +61,9 @@ bool DrawKeyGuideIcon(ImDrawList* draw, std::string_view kg_name, ImVec2 p0, flo
                       ImU32 tint = IM_COL32_WHITE);
 
 /// Starts a low-priority background decode of common.tpf.dcx + menu art + font once startup
-/// finishes (2.5 s after init), adding 0 ms to boot or area loading.
-void KickAsyncPreload();
+/// finishes (2.5 s after init, or immediately when bypass_delay is true), adding 0 ms to
+/// boot, gameplay, or menu open.
+void KickAsyncPreload(bool bypass_delay = false);
 
 /// Fast lock-free check: true once the background art decode is ready to commit on the Present thread.
 bool HasReadyAsyncPreload();

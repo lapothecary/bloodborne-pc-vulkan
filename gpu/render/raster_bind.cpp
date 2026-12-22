@@ -478,7 +478,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
-    if (!HelperEligible(pipeline)) {
+    if (!bind_helper.Available() || !HelperEligible(pipeline)) [[likely]] {
         ++helper_serial;
         size_t total_descriptors = 0;
         for (const auto* stage : pipeline->GetStages()) {

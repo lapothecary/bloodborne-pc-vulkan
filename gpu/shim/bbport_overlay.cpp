@@ -10144,6 +10144,9 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
         BbFrameTrace::ShouldRequestPresentTiming() || BbStats::enabled || explicit_hud_env;
     const bool prev_telemetry =
         BbStats::hud_telemetry_active.exchange(hud_telemetry, std::memory_order_relaxed);
+    if (hud_telemetry != prev_telemetry) {
+        gx_adhoc_opt_set_telemetry_enabled(hud_telemetry ? 1u : 0u);
+    }
     if (hud_telemetry && !prev_telemetry) {
         AsyncTelemetryWorker::Get().WakeForSensors();
     }
@@ -10160,7 +10163,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
             prompt_active.load(std::memory_order_relaxed) ||
             banner_active.load(std::memory_order_relaxed) || BbCoopHud::UpdateVisible();
         if (need_grimoire_preload) {
-            BbCoopHud::KickAsyncPreload();
+            BbCoopHud::KickAsyncPreload(/*bypass_delay=*/true);
             if (BbCoopHud::HasReadyAsyncPreload()) {
                 std::scoped_lock lock{imgui_mutex};
                 BbCoopHud::CommitAsyncPreloadIfReady();
@@ -10238,10 +10241,12 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent, v
     BbCoopHud::SyncFrame(base_scale, menu_open);
     BbCoopHud::PrepareTextures(menu_open, false);
     if (menu_open || prompt_active || banner_active) {
-        // Decode official Grimoire & native dialog art lazily on menu/modal open (never stall
-        // active gameplay just to render a brief toast or shader-compile pill, which have clean
-        // vector fallbacks when Grimoire art is not loaded yet).
+        // Non-blocking Grimoire art hook: commits once bb:ArtPreload finishes, otherwise kicks
+        // background decode and renders clean fallback UI for a few frames (0 ms stall).
         BbCoopHud::EnsureGrimoireArt();
+    }
+    if (BbGrimoireArt::HasPendingUploads()) {
+        BbGrimoireArt::TrickleUpload();
     }
 
     if (prompt_active.load(std::memory_order_relaxed) && !menu_open &&

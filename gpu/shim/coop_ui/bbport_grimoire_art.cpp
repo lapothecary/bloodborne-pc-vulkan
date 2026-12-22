@@ -117,11 +117,33 @@ constexpr const char* kItemSheetNames[7] = {
 };
 
 std::array<ImTextureData*, int(Piece::Count)> g_tex{};
+std::array<std::optional<BbGameArt::Image>, int(Piece::Count)> g_pending_pieces{};
+int g_pending_piece_count = 0;
 std::array<ImTextureData*, 7> g_item_sheets{};
 std::array<std::optional<BbGameArt::Image>, 7> g_pending_item_sheets{};
 bool g_loaded = false;
 bool g_ready = false;
 float g_master_alpha = 1.0f;
+
+std::size_t UploadPendingPiece(int i) {
+    if (i < 0 || i >= int(Piece::Count) || g_tex[i] != nullptr || !g_pending_pieces[i]) {
+        return 0;
+    }
+    auto& img = *g_pending_pieces[i];
+    const std::size_t bytes = img.rgba.size();
+    if (img.width > 0 && img.height > 0 && !img.rgba.empty()) {
+        ImTextureData* td = IM_NEW(ImTextureData)();
+        td->Create(ImTextureFormat_RGBA32, img.width, img.height);
+        std::memcpy(td->GetPixels(), img.rgba.data(), bytes);
+        ImGui::RegisterUserTexture(td);
+        g_tex[i] = td;
+    }
+    g_pending_pieces[i].reset();
+    if (g_pending_piece_count > 0) {
+        --g_pending_piece_count;
+    }
+    return bytes;
+}
 
 ImU32 ApplyAlpha(ImU32 tint, float alpha) {
     // ImGui::GetColorU32(ImVec4) automatically multiplies by ImGui::GetStyle().Alpha!
@@ -267,18 +289,34 @@ void CommitDecoded(DecodedBundle&& bundle) {
         return;
     }
     g_loaded = true;
-    int count = 0;
+    int total_pieces = 0;
     for (int i = 0; i < int(Piece::Count); ++i) {
         auto& img = bundle.pieces[i];
-        if (!img || img->width <= 0 || img->height <= 0) {
+        if (!img || img->width <= 0 || img->height <= 0 || img->rgba.empty()) {
             continue;
         }
-        ImTextureData* td = IM_NEW(ImTextureData)();
-        td->Create(ImTextureFormat_RGBA32, img->width, img->height);
-        std::memcpy(td->GetPixels(), img->rgba.data(), img->rgba.size());
-        ImGui::RegisterUserTexture(td);
-        g_tex[i] = td;
-        ++count;
+        g_pending_pieces[i] = std::move(img);
+        ++g_pending_piece_count;
+        ++total_pieces;
+    }
+    // Upload only the small core frame/row pieces immediately (< ~2.5 MiB total) so the
+    // Grimoire frame is ready on frame 1 without hitching bb:Present; large backdrops (Wall =
+    // 8.3 MiB) and remaining icons trickle in smoothly over the next few frames.
+    static constexpr Piece kImmediatePieces[] = {
+        Piece::BookHalf,
+        Piece::BookTopMid,
+        Piece::BookBotMid,
+        Piece::RowNormal,
+        Piece::RowSelected,
+        Piece::RowSelectedFeathered,
+        Piece::TitleRuleCurl,
+        Piece::DividerOrn,
+    };
+    int immediate = 0;
+    for (const Piece p : kImmediatePieces) {
+        if (UploadPendingPiece(int(p)) > 0) {
+            ++immediate;
+        }
     }
     int sheets_ok = 0;
     for (int s = 0; s < 7; ++s) {
@@ -292,8 +330,37 @@ void CommitDecoded(DecodedBundle&& bundle) {
         ++sheets_ok;
     }
     g_ready = g_tex[int(Piece::BookHalf)] != nullptr && g_tex[int(Piece::RowSelected)] != nullptr;
-    std::printf("[GrimoireUI] Decoded %d/%d UI pieces + %d/7 deferred item icon atlases from common.tpf.dcx\n",
-                count, int(Piece::Count), sheets_ok);
+    std::printf("[GrimoireUI] Decoded %d/%d UI pieces (%d immediate, %d trickle) + %d/7 deferred item icon atlases from common.tpf.dcx\n",
+                total_pieces, int(Piece::Count), immediate, g_pending_piece_count, sheets_ok);
+}
+
+bool HasPendingUploads() {
+    return g_pending_piece_count > 0;
+}
+
+int TrickleUpload(int max_pieces, std::size_t max_bytes) {
+    if (g_pending_piece_count <= 0 || max_pieces <= 0) {
+        return 0;
+    }
+    int uploaded = 0;
+    std::size_t bytes_uploaded = 0;
+    // Upload in index order so Wall (index 0, 8.3 MiB) gets its own single-texture frame
+    // immediately on Frame +1, followed by small UI chrome and icons at 6 pieces/frame.
+    for (int i = 0; i < int(Piece::Count) && uploaded < max_pieces; ++i) {
+        if (!g_pending_pieces[i]) {
+            continue;
+        }
+        const std::size_t next_bytes = g_pending_pieces[i]->rgba.size();
+        if (uploaded > 0 && bytes_uploaded + next_bytes > max_bytes) {
+            continue;
+        }
+        bytes_uploaded += UploadPendingPiece(i);
+        ++uploaded;
+        if (bytes_uploaded >= max_bytes) {
+            break;
+        }
+    }
+    return uploaded;
 }
 
 void LoadFromCommonTpf(const BbGameArt::TpfFile& common_tpf) {

@@ -2192,14 +2192,7 @@ void GParamManager_ClearOverrideSlotTargetWithBlendTime(
 // `blendTime`, creating the group/subGroup blend nodes if they do not exist.
 // ============================================================================
 static bool GParamEmptyBankSnapEnabled() noexcept {
-    static const bool enabled = [] {
-        const char* env = std::getenv("BB_GPARAM_EMPTY_SNAP");
-        if (!env || !*env) {
-            return true;
-        }
-        return !(env[0] == '0' && env[1] == '\0');
-    }();
-    return enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_GParamEmptySnap) != 0u;
 }
 
 static void GParamManager_MarkSubGroupTargetsDirtyForSnap(

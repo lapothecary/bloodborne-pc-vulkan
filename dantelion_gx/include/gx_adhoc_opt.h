@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "gx_runtime_flags.h"
 #include "gx_runtime_vma_and_tls.h"
 
 struct GxAdhocOptCounters {
@@ -34,6 +35,7 @@ struct GxAdhocOptCounters {
     alignas(64) std::atomic<uint32_t> active_workers{6u};
     std::atomic<uint32_t> extra_workers{0u};
     std::atomic<uint32_t> auto_extra_workers{0u};
+    std::atomic<uint8_t> telemetry_enabled{0u};
     using XRayRecordFn = void (GX_SYSV_ABI*)(uint64_t tag, uint64_t cycles) noexcept;
     std::atomic<XRayRecordFn> xray_record_fn{nullptr};
     std::atomic<uint32_t> xray_sample_counter{0u};
@@ -43,6 +45,7 @@ extern "C" {
 __attribute__((visibility("hidden"))) extern GxAdhocOptCounters g_gx_adhoc_opt_counters;
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_snapshot(uint64_t* out9) noexcept;
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_auto_extra_workers(uint32_t n) noexcept;
+__attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_telemetry_enabled(uint8_t enabled) noexcept;
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_adhoc_opt_set_xray_recorder(
     GxAdhocOptCounters::XRayRecordFn fn) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_host_cpu_threads() noexcept;
@@ -51,70 +54,23 @@ GX_HOST_IMPORT uint32_t bb_direct_vk_host_cpu_threads() noexcept;
 namespace gx_adhoc_opt {
 
 inline bool Enabled() noexcept {
-    static const bool s_enabled = []() noexcept -> bool {
-        const char* env = std::getenv("BB_ADHOC_OPT");
-        if (env && env[0] == '0') {
-            return false;
-        }
-        return true;
-    }();
-    return s_enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_AdhocOpt) != 0u;
 }
 
 inline bool DequeFastEnabled() noexcept {
-    static const bool s_enabled = []() noexcept -> bool {
-        if (!Enabled()) {
-            return false;
-        }
-        const char* env = std::getenv("BB_ADHOC_DEQUE");
-        if (env && env[0] == '0') {
-            return false;
-        }
-        return true;
-    }();
-    return s_enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_AdhocDeque) != 0u;
 }
 
 inline bool RbTreeLinearEnabled() noexcept {
-    static const bool s_enabled = []() noexcept -> bool {
-        if (!Enabled()) {
-            return false;
-        }
-        const char* env = std::getenv("BB_ADHOC_RBTREE");
-        if (env && env[0] == '0') {
-            return false;
-        }
-        return true;
-    }();
-    return s_enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_AdhocRbTree) != 0u;
 }
 
 inline bool Tlsf294Enabled() noexcept {
-    static const bool s_enabled = []() noexcept -> bool {
-        if (!Enabled()) {
-            return false;
-        }
-        const char* env = std::getenv("BB_ADHOC_TLSF");
-        if (env && env[0] == '0') {
-            return false;
-        }
-        return true;
-    }();
-    return s_enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_AdhocTlsf) != 0u;
 }
 
 inline bool BvhSplitEnabled() noexcept {
-    static const bool s_enabled = []() noexcept -> bool {
-        if (!Enabled()) {
-            return false;
-        }
-        const char* env = std::getenv("BB_ADHOC_BVH_SPLIT");
-        if (env && env[0] == '0') {
-            return false;
-        }
-        return true;
-    }();
-    return s_enabled;
+    return (GetGxRuntimeFlags().bool_bits & kGxFlag_AdhocBvhSplit) != 0u;
 }
 
 // Extra PC GXWorker threads beyond PS4's 6 workers.
@@ -126,39 +82,42 @@ inline bool BvhSplitEnabled() noexcept {
 // `auto_extra_workers` count (`0..6`) via `gx_adhoc_opt_set_auto_extra_workers()`; explicit
 // `BB_GX_EXTRA_WORKERS=N` always takes precedence (including `=0` to force 6 workers).
 inline uint32_t ExtraWorkerCount() noexcept {
-    if (!DequeFastEnabled()) {
+    const auto& flags = GetGxRuntimeFlags();
+    if ((flags.bool_bits & kGxFlag_AdhocDeque) == 0u) {
         return 0u;
     }
-    static const int32_t s_env_override = []() noexcept -> int32_t {
-        if (const char* env = std::getenv("BB_GX_EXTRA_WORKERS"); env && env[0] != '\0') {
-            const long v = std::strtol(env, nullptr, 10);
-            if (v <= 0) {
-                return 0;
-            }
-            return (v > 6) ? 6 : static_cast<int32_t>(v);
-        }
-        return -1;
-    }();
-    if (s_env_override >= 0) {
-        return static_cast<uint32_t>(s_env_override);
+    if (flags.extra_workers_override >= 0) {
+        return static_cast<uint32_t>(flags.extra_workers_override);
     }
     const uint32_t auto_w =
         g_gx_adhoc_opt_counters.auto_extra_workers.load(std::memory_order_relaxed);
     return (auto_w > 6u) ? 6u : auto_w;
 }
 
+inline bool TelemetryEnabled() noexcept {
+    return g_gx_adhoc_opt_counters.telemetry_enabled.load(std::memory_order_relaxed) != 0u;
+}
+
 inline uint32_t ShardIndex() noexcept {
-    volatile uint8_t stack_anchor = 0;
+    uint8_t stack_anchor = 0;
     const uintptr_t sp = reinterpret_cast<uintptr_t>(&stack_anchor);
-    return static_cast<uint32_t>((sp >> 14) & (GxAdhocOptCounters::kShards - 1u));
+    // Mix bit 20 (1 MiB stack base stride) with bit 14 so sibling worker stacks with
+    // power-of-two base alignment hash to distinct 64-byte shards.
+    return static_cast<uint32_t>(((sp >> 20) ^ (sp >> 14)) & (GxAdhocOptCounters::kShards - 1u));
 }
 
 inline void AddFrustumAvx2Calls(uint64_t n = 1ULL) noexcept {
+    if (__builtin_expect(!TelemetryEnabled(), 1)) {
+        return;
+    }
     g_gx_adhoc_opt_counters.shards[ShardIndex()].frustum_avx2_calls.fetch_add(
         n, std::memory_order_relaxed);
 }
 
 inline void AddSkinAvx2Bones(uint64_t bones, uint64_t ident_skips) noexcept {
+    if (__builtin_expect(!TelemetryEnabled(), 1)) {
+        return;
+    }
     auto& s = g_gx_adhoc_opt_counters.shards[ShardIndex()];
     if (bones != 0ULL) {
         s.skin_avx2_bones.fetch_add(bones, std::memory_order_relaxed);
@@ -169,21 +128,33 @@ inline void AddSkinAvx2Bones(uint64_t bones, uint64_t ident_skips) noexcept {
 }
 
 inline void AddDequeFastOps(uint64_t n = 1ULL) noexcept {
+    if (__builtin_expect(!TelemetryEnabled(), 1)) {
+        return;
+    }
     g_gx_adhoc_opt_counters.shards[ShardIndex()].deque_fast_ops.fetch_add(
         n, std::memory_order_relaxed);
 }
 
 inline void AddExtraWorkerTasks(uint64_t n = 1ULL) noexcept {
+    if (__builtin_expect(!TelemetryEnabled(), 1)) {
+        return;
+    }
     g_gx_adhoc_opt_counters.shards[ShardIndex()].extra_worker_tasks.fetch_add(
         n, std::memory_order_relaxed);
 }
 
 inline void AddRbTreeLinearIters(uint64_t n = 1ULL) noexcept {
+    if (__builtin_expect(!TelemetryEnabled(), 1)) {
+        return;
+    }
     g_gx_adhoc_opt_counters.shards[ShardIndex()].rbtree_linear_iters.fetch_add(
         n, std::memory_order_relaxed);
 }
 
 inline void AddTlsf294Hits(uint64_t n = 1ULL) noexcept {
+    if (__builtin_expect(!TelemetryEnabled(), 1)) {
+        return;
+    }
     g_gx_adhoc_opt_counters.shards[ShardIndex()].tlsf_294_hits.fetch_add(
         n, std::memory_order_relaxed);
 }

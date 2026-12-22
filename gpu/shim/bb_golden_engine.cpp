@@ -1213,6 +1213,7 @@ void EnsureHostSymbolTable() noexcept {
 } // namespace
 
 void PatchImage(unsigned char* image, u64 size) {
+    gx_runtime_flags_init();
     EnsureHostSymbolTable();
     g_eboot_live_slide = reinterpret_cast<uintptr_t>(image);
 #if defined(_WIN32)

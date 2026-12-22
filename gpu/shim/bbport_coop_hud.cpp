@@ -525,7 +525,7 @@ void MarkInitTime() {
     PreloadState().init_time = std::chrono::steady_clock::now();
 }
 
-void KickAsyncPreload() {
+void KickAsyncPreload(bool bypass_delay = false) {
     if (tried) {
         return;
     }
@@ -534,8 +534,9 @@ void KickAsyncPreload() {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
-    // Wait 2.5 s after init so cold-boot & shader prewarm finish with zero CPU contention.
-    if (p.init_time.time_since_epoch().count() != 0 &&
+    // Wait 2.5 s after init so cold-boot & shader prewarm finish with zero CPU contention,
+    // unless the user explicitly opened a menu/modal requiring Grimoire art right now.
+    if (!bypass_delay && p.init_time.time_since_epoch().count() != 0 &&
         std::chrono::duration_cast<std::chrono::milliseconds>(now - p.init_time).count() < 2500) {
         return;
     }
@@ -603,8 +604,8 @@ bool CommitAsyncPreloadIfReady() {
     return false;
 }
 
-/// Reads the pieces and the font once, before a frame (new textures and fonts go to the backend
-/// with the next NewFrame). Uses pre-decoded background assets when ready.
+/// Commits pre-decoded background menu art when ready, or kicks the background worker without
+/// ever blocking bb:Present (eliminates the 100-380 ms first-Insert synchronous join/decode hitch).
 void Load() {
     if (tried) {
         return;
@@ -612,29 +613,15 @@ void Load() {
     auto& p = PreloadState();
     const int st = p.state.load(std::memory_order_acquire);
     if (st == 2) {
-        if (CommitAsyncPreloadIfReady()) {
-            return;
-        }
-    } else if (st == 1) {
-        if (p.worker.joinable()) {
-            p.worker.join();
-        }
-        if (CommitAsyncPreloadIfReady()) {
-            return;
-        }
-    }
-    // Retry lazily if /app0 isn't mounted yet; latch permanently once common.tpf.dcx is readable.
-    static auto last_attempt = std::chrono::steady_clock::time_point{};
-    const auto now = std::chrono::steady_clock::now();
-    if (last_attempt.time_since_epoch().count() != 0 &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_attempt).count() < 500) {
+        CommitAsyncPreloadIfReady();
         return;
     }
-    last_attempt = now;
-    CommitDecoded(DecodeAssets());
-    if (tried) {
-        p.state.store(3, std::memory_order_release);
+    if (st == 1) {
+        // Background decode is in flight on bb:ArtPreload; let the menu draw with its clean
+        // vector/fallback theme for a few frames instead of stalling bb:Present on worker.join().
+        return;
     }
+    KickAsyncPreload(/*bypass_delay=*/true);
 }
 
 /// The co-op art's piece in place of the game's `piece`, if it has one.
@@ -6812,11 +6799,11 @@ bool DrawKeyGuideIcon(ImDrawList* draw, std::string_view kg_name, ImVec2 p0, flo
     return true;
 }
 
-void KickAsyncPreload() {
+void KickAsyncPreload(bool bypass_delay) {
     if (!initialized) {
         return;
     }
-    MenuArt::KickAsyncPreload();
+    MenuArt::KickAsyncPreload(bypass_delay);
 }
 
 bool HasReadyAsyncPreload() {
