@@ -17,6 +17,7 @@
 #include "render/vk_gpu_profiler.h"
 #include "textures/image_view.h"
 #include "textures/texture_cache.h"
+#include "upscale/vk_scene_resolution.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "vulkan/shader_module.h"
@@ -497,9 +498,15 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
     // End any active graphics renderpass before compute transitions/dispatches.
     scheduler.EndRendering();
 
-    const vk::ImageLayout depth_layout = depth_img.info.props.is_depth
-                                             ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                             : vk::ImageLayout::eShaderReadOnlyOptimal;
+    const bool depth_is_proxy =
+        runtime.scene_targets && runtime.scene_targets->OwnsView(depth_img.image_uid, depth_view);
+    const bool nrm_is_proxy =
+        runtime.scene_targets && runtime.scene_targets->OwnsView(nrm_img->image_uid, nrm_view);
+    const vk::ImageLayout depth_layout =
+        depth_is_proxy
+            ? runtime.scene_targets->PrepareSample(depth_img, 0u)
+            : (depth_img.info.props.is_depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                             : vk::ImageLayout::eShaderReadOnlyOptimal);
     const VideoCore::SubresourceRange depth_range{
         .base = {.level = 0u, .layer = 0u},
         .extent = {.levels = 1u, .layers = 1u},
@@ -508,11 +515,17 @@ bool NativeAo::TryDispatch(Algorithm algo, VideoCore::ImageId depth_id, vk::Imag
         .base = {.level = 0u, .layer = 0u},
         .extent = {.levels = 1u, .layers = 1u},
     };
-    runtime.Transit(&depth_img, depth_layout, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead, depth_range);
-    runtime.Transit(nrm_img, vk::ImageLayout::eShaderReadOnlyOptimal,
-                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead,
-                    nrm_range);
+    if (!depth_is_proxy) {
+        runtime.Transit(&depth_img, depth_layout, vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead, depth_range);
+    }
+    if (nrm_is_proxy) {
+        (void)runtime.scene_targets->PrepareSample(*nrm_img, 0u);
+    } else {
+        runtime.Transit(nrm_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead, nrm_range);
+    }
     runtime.Transit(&dst_img, vk::ImageLayout::eGeneral,
                     vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
                     dst_range);

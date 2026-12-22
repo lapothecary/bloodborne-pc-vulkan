@@ -593,6 +593,11 @@ public:
     void NotifyPresentBlitSubmitted(u64 seq) noexcept {
         present_order_gate.NotifyBlitSubmitted(seq);
     }
+    /// Briefly yields (~40-80 us, capped at `max_wait_us`) so `bb:VkSubmit` can dispatch the
+    /// already-recorded batch gated on `released_seq` onto the shared graphics queue BEFORE
+    /// `bb:Present` locks `submit_mutex` for `vkQueuePresentKHR`. Returns immediately if no batch
+    /// is waiting on `<= released_seq`.
+    void YieldForGatedPendingSubmits(u64 released_seq, u32 max_wait_us = 400u) noexcept;
     void DisablePresentOrderGate() noexcept {
         present_order_gate.Disable();
     }
@@ -983,6 +988,7 @@ private:
     std::condition_variable pending_submits_idle_cv;
     std::deque<PendingSubmit> pending_submits;
     bool pending_submits_busy = false;
+    u64 pending_submits_last_gate_seq = 0;
     std::jthread pending_submits_thread;
 };
 

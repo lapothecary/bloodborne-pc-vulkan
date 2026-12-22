@@ -127,6 +127,8 @@ public:
     /// Whether SampleProxy would return the proxy of `image` for these levels.
     [[nodiscard]] bool ProxyCurrent(const VideoCore::Image& image, u32 level = 0,
                                     u32 levels = 1) const;
+    /// Returns true if `view` is one of the reduced proxy `VkImageView` handles owned by `uid`.
+    [[nodiscard]] bool OwnsView(u64 image_uid, vk::ImageView view, u32 level = 0) const;
     /// SampleProxy for a view obtained before (valid while Generation() is unchanged): the
     /// layout to sample it in.
     vk::ImageLayout PrepareSample(const VideoCore::Image& image, u32 level = 0);
@@ -152,6 +154,13 @@ private:
         vk::PipelineStageFlags2 stages = vk::PipelineStageFlagBits2::eTopOfPipe;
         vk::AccessFlags2 write_access{};
         SceneResolution::Coherence state;
+        // Back-to-back partial depth/stencil clear coalescing while `!state.valid` (e.g. separate
+        // depth + stencil clears after Scaleform UI wrote native stencil): once both aspects are
+        // cleared with no intervening native access, clear the reduced proxy directly instead of
+        // downsampling a cleared 1440p depth buffer (`scene proxy fill D32SfloatS8Uint`).
+        vk::ImageAspectFlags pending_partial_ds_aspect{};
+        vk::ClearDepthStencilValue pending_partial_ds_val{};
+        bool preserving_partial_ds = false;
         // S6-3: Persistent cached depth/stencil resample views (auto-destroyed with Entry).
         vk::Image resample_src_img{};
         vk::Image resample_dst_img{};

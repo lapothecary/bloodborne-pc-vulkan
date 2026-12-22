@@ -235,7 +235,18 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
             }
             Copy(entry, image, true);
         }
-        if (access & writes) entry.state.NativeWrite();
+        if (access & writes) {
+            entry.state.NativeWrite();
+            if (entry.preserving_partial_ds && access == vk::AccessFlagBits2::eTransferWrite) {
+                entry.preserving_partial_ds = false;
+            } else {
+                entry.pending_partial_ds_aspect = {};
+                entry.preserving_partial_ds = false;
+            }
+        } else if (access) {
+            entry.pending_partial_ds_aspect = {};
+            entry.preserving_partial_ds = false;
+        }
     }
 }
 bool SceneTargets::TryClearColor(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
@@ -280,14 +291,33 @@ bool SceneTargets::TryClearDepthStencil(VideoCore::Image& image,
         return false;
     }
     auto& e = *it->second;
+    vk::ImageAspectFlags clear_aspect = eff_aspect;
+    vk::ClearDepthStencilValue clear_val = value;
     if (!e.state.valid && eff_aspect != image.aspect_mask) {
-        return false; // partial aspect clear while native holds live other aspect
+        if (eff_aspect & vk::ImageAspectFlagBits::eDepth) {
+            e.pending_partial_ds_val.depth = value.depth;
+        }
+        if (eff_aspect & vk::ImageAspectFlagBits::eStencil) {
+            e.pending_partial_ds_val.stencil = value.stencil;
+        }
+        e.pending_partial_ds_aspect |= eff_aspect;
+        if ((e.pending_partial_ds_aspect & image.aspect_mask) != image.aspect_mask) {
+            // Only one aspect cleared so far while native still holds the other aspect: let the
+            // native clear run so we never lose live stencil/depth if no second clear follows,
+            // while preserving `pending_partial_ds_aspect` across that clear's Transit().
+            e.preserving_partial_ds = true;
+            return false;
+        }
+        clear_aspect = image.aspect_mask;
+        clear_val = e.pending_partial_ds_val;
     }
+    e.pending_partial_ds_aspect = {};
+    e.preserving_partial_ds = false;
     Transition(e, image.aspect_mask, vk::ImageLayout::eTransferDstOptimal,
                vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite);
-    scheduler.Record([img = vk::Image(e.image), value, eff_aspect](vk::CommandBuffer cmd) {
-        cmd.clearDepthStencilImage(img, vk::ImageLayout::eTransferDstOptimal, value,
-                                   vk::ImageSubresourceRange{eff_aspect, 0, 1, 0, 1});
+    scheduler.Record([img = vk::Image(e.image), clear_val, clear_aspect](vk::CommandBuffer cmd) {
+        cmd.clearDepthStencilImage(img, vk::ImageLayout::eTransferDstOptimal, clear_val,
+                                   vk::ImageSubresourceRange{clear_aspect, 0, 1, 0, 1});
     });
     e.state.ProxyWrite();
     return true;
@@ -754,6 +784,21 @@ bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 le
     }
     const auto it = entries.find(Key(image.image_uid, level));
     return it != entries.end() && it->second->state.valid;
+}
+bool SceneTargets::OwnsView(u64 image_uid, vk::ImageView view, u32 level) const {
+    if (!view || !tracked.contains(image_uid)) {
+        return false;
+    }
+    const auto it = entries.find(Key(image_uid, level));
+    if (it == entries.end()) {
+        return false;
+    }
+    for (const auto& [key, v] : it->second->views) {
+        if (*v == view) {
+            return true;
+        }
+    }
+    return false;
 }
 vk::ImageLayout SceneTargets::PrepareSample(const VideoCore::Image& image, u32 level) {
     auto& e = *entries.find(Key(image.image_uid, level))->second;

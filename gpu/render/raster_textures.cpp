@@ -15,6 +15,7 @@
 #include <mutex>
 #include "render/raster_internal.h"
 #include "render/vk_portrait_studio.h"
+#include "shader/backend/spirv/native_shaders.h"
 #include "textures/direct_textures.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -592,6 +593,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     boost::container::small_vector<vk::ImageView, 16> direct_portrait_views;
     const bool sample_proxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
                                 !on_helper && scene_targets->Reduced();
+    const bool stage_proxy_safe =
+        sample_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
     // An invalid T# binds a null descriptor.
     const auto bind_null = [&] {
         image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
@@ -731,7 +734,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         if (num_bindings == 0u) [[unlikely]] {
             break;
         }
-        const bool norm_candidate = num_bindings == 1 && !image_desc.needs_native &&
+        const bool eff_needs_native = image_desc.needs_native && !stage_proxy_safe;
+        const bool norm_candidate = num_bindings == 1 && !eff_needs_native &&
                                     !image_desc.is_written &&
                                     mip_fallback_mode == Shader::MipStorageFallbackMode::None;
         const bool proxy_candidate = sample_proxies && norm_candidate;
@@ -1371,6 +1375,8 @@ void Rasterizer::BindNativeTextures(
         const u64 cur_reg_gen = texture_cache.RegistryGeneration();
         const u8 cur_tick8 = static_cast<u8>(scheduler.CurrentTick());
         const bool reduced_proxies = scene_targets && scene_targets->Reduced();
+        const bool stage_proxy_safe =
+            reduced_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
         const bool prompts_active = prompts && prompts->Active();
         const u8 tq_bits = static_cast<u8>(
             std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
@@ -1472,7 +1478,8 @@ void Rasterizer::BindNativeTextures(
                         prompts_active &&
                         (img.prompt_icon || img.prompt_atlas || img.MaybePromptIcon());
                     const bool proxy_bypass =
-                        reduced_proxies && !res.needs_native && img.scene_proxy;
+                        reduced_proxies && !(res.needs_native && !stage_proxy_safe) &&
+                        img.scene_proxy;
                     if (img.image_uid == slow.found_uid && img.backing &&
                         !img.backing->HasPendingClear() &&
                         img.backing == slow.view_memo.backing && !img.binding.needs_rebind &&
@@ -1627,6 +1634,8 @@ void Rasterizer::BindDirectTextures(
             const u64 cur_reg_gen = texture_cache.RegistryGeneration();
             const u8 cur_tick8 = static_cast<u8>(scheduler.CurrentTick());
             const bool reduced_proxies = scene_targets && scene_targets->Reduced();
+            const bool stage_proxy_safe =
+                reduced_proxies && Shader::Backend::SPIRV::IsNativeProxySafeShader(stage.pgm_hash);
             const bool prompts_active = prompts && prompts->Active();
             const u8 tq_bits = static_cast<u8>(
                 std::clamp(BbSettings::Get().texture_quality.load(std::memory_order_relaxed), 0, 3)
@@ -1777,7 +1786,8 @@ void Rasterizer::BindDirectTextures(
                             prompts_active &&
                             (img.prompt_icon || img.prompt_atlas || img.MaybePromptIcon());
                         const bool proxy_bypass =
-                            reduced_proxies && !res.needs_native && img.scene_proxy;
+                            reduced_proxies && !(res.needs_native && !stage_proxy_safe) &&
+                            img.scene_proxy;
                         if (img.image_uid == slow.found_uid && img.backing &&
                             !img.backing->HasPendingClear() &&
                             img.backing == slow.view_memo.backing && !img.binding.needs_rebind &&

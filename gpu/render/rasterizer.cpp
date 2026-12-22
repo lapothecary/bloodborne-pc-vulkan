@@ -4183,11 +4183,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                             if (!img || !img->backing || img->info.props.is_depth) {
                                 continue;
                             }
-                            bool owns = false;
-                            for (const auto vid : img->backing->image_view_ids) {
-                                if (*texture_cache.GetImageView(vid).image_view == nrm_view) {
-                                    owns = true;
-                                    break;
+                            bool owns = scene_targets &&
+                                        scene_targets->OwnsView(img->image_uid, nrm_view);
+                            if (!owns) {
+                                for (const auto vid : img->backing->image_view_ids) {
+                                    if (*texture_cache.GetImageView(vid).image_view == nrm_view) {
+                                        owns = true;
+                                        break;
+                                    }
                                 }
                             }
                             if (owns) {
@@ -4259,11 +4262,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                             if (!img || !img->backing) {
                                 continue;
                             }
-                            bool owns = false;
-                            for (const auto vid : img->backing->image_view_ids) {
-                                if (*texture_cache.GetImageView(vid).image_view == depth_view) {
-                                    owns = true;
-                                    break;
+                            bool owns = scene_targets &&
+                                        scene_targets->OwnsView(img->image_uid, depth_view);
+                            if (!owns) {
+                                for (const auto vid : img->backing->image_view_ids) {
+                                    if (*texture_cache.GetImageView(vid).image_view == depth_view) {
+                                        owns = true;
+                                        break;
+                                    }
                                 }
                             }
                             if (owns) {
@@ -5261,6 +5267,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     if (!img || !img->backing || img->info.props.is_depth) {
                         return false;
                     }
+                    if (scene_targets && scene_targets->OwnsView(img->image_uid, target_view)) {
+                        target_layout = scene_targets->PrepareSample(*img, 0u);
+                        return true;
+                    }
                     bool owns = false;
                     for (const auto vid : img->backing->image_view_ids) {
                         if (*texture_cache.GetImageView(vid).image_view == target_view) {
@@ -6245,11 +6255,14 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
                 if (!img || !img->backing) {
                     continue;
                 }
-                bool owns = false;
-                for (const auto vid : img->backing->image_view_ids) {
-                    if (*texture_cache.GetImageView(vid).image_view == ps_imgs[k]) {
-                        owns = true;
-                        break;
+                bool owns = scene_targets &&
+                            scene_targets->OwnsView(img->image_uid, ps_imgs[k]);
+                if (!owns) {
+                    for (const auto vid : img->backing->image_view_ids) {
+                        if (*texture_cache.GetImageView(vid).image_view == ps_imgs[k]) {
+                            owns = true;
+                            break;
+                        }
                     }
                 }
                 if (owns) {

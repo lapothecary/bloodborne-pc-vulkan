@@ -883,28 +883,56 @@ inline constexpr std::uint32_t ComputePresenterFrameCount(std::uint32_t swapchai
     return true;
 }
 
-/// Decides whether Frame N should keep `SharedQueueBlitOrderGate` armed through
-/// `present_scheduler`'s GPU wait AND `vkQueuePresentKHR(N)`, releasing `Draw(N+1)`'s pre-recorded
-/// batches immediately after `vkQueuePresentKHR(N)` returns.
-///
-/// Active ONLY on Windows AMD proprietary driver in truly uncapped non-FIFO, non-FG mode
-/// (`uncapped_gpu_wait && !is_fifo && !pres_paced && !fg_active`), where submitting `Draw(N+1)`
-/// onto `fam0 q0` before `vkQueuePresentKHR(N)` on `fam0 q1` lets `q0` start `Draw(N+1)` during
-/// the `~0.14 ms` present call and causes AMD WDDM to hold Frame N's flip behind `Draw(N+1)` for
-/// a full GPU frame (`MsUntilDisplayed = 4.5-4.9 ms`, `GpuActive = 9.2 ms` 2-frame merges, and
-/// `10-13 ms -> 0.5 ms` display-change sawtooth). Guaranteed `false` under capped pacing (e.g.
-/// 90 FPS), VSync FIFO, Frame Generation, NVIDIA, Intel, and Linux.
-/// `env_override`: `< 0` = auto, `0` = force pre-wait release, `> 0` = force post-KHR release.
+/// When `bb:Present` releases `SharedQueueBlitOrderGate` so `Draw(N+1)` may submit onto `fam0 q0`.
+enum class BlitGateRelease : std::uint8_t {
+    /// Release immediately after `present_scheduler.Flush(Blit N)`.
+    AfterFlush = 0,
+    /// Hold until `present_scheduler.Wait(pres_tick)` confirms `Blit(N)` finished on the GPU, then
+    /// release (and let `bb:VkSubmit` dispatch `Draw(N+1)`) BEFORE `PresentPacer` / `vkQueuePresentKHR`.
+    /// Eliminates Windows NVIDIA shared-gfx WDDM fence-interrupt coalescing between `Blit(N)` and
+    /// `Draw(N+1)_Subm1` (`+18% <2ms`) while overlapping `Draw(N+1)` with `vkQueuePresentKHR`
+    /// (~0.5 ms) so GPU throughput stays unthrottled.
+    AfterGpuWait = 1,
+    /// Hold through `Wait(pres_tick)` AND `vkQueuePresentKHR(N)` (Windows AMD proprietary uncapped
+    /// non-FIFO, non-FG anti-sawtooth path, or explicit `BB_PRESENT_GATE_POST_KHR=1`).
+    AfterPresent = 2,
+};
+
+/// Selects when Frame N releases `SharedQueueBlitOrderGate`.
+/// `env_override` (`BB_PRESENT_GATE_POST_KHR`): `< 0` = auto, `0` = AfterFlush, `1` = AfterPresent,
+/// `2` = AfterGpuWait (falls back to AfterPresent if no GPU wait occurs).
+[[nodiscard]] inline constexpr BlitGateRelease SelectBlitGateRelease(
+    bool has_blit_seq, bool is_fifo, bool pres_paced, bool fg_active, bool uncapped_gpu_wait,
+    bool win32_nvidia_shared_gfx, bool will_wait_blit_done, int env_override = -1) noexcept {
+    if (!has_blit_seq) {
+        return BlitGateRelease::AfterFlush;
+    }
+    if (env_override >= 0) {
+        if (env_override == 0) {
+            return BlitGateRelease::AfterFlush;
+        }
+        if (env_override == 2) {
+            return will_wait_blit_done ? BlitGateRelease::AfterGpuWait
+                                       : BlitGateRelease::AfterPresent;
+        }
+        return BlitGateRelease::AfterPresent;
+    }
+    if (uncapped_gpu_wait && !is_fifo && !pres_paced && !fg_active) {
+        return BlitGateRelease::AfterPresent;
+    }
+    if (win32_nvidia_shared_gfx && !is_fifo && !fg_active && will_wait_blit_done) {
+        return BlitGateRelease::AfterGpuWait;
+    }
+    return BlitGateRelease::AfterFlush;
+}
+
+/// Legacy boolean wrapper kept for existing callers/tests: true iff gate stays held past Present.
 [[nodiscard]] inline constexpr bool ShouldReleaseBlitGateAfterPresent(
     bool has_blit_seq, bool is_fifo, bool pres_paced, bool fg_active, bool uncapped_gpu_wait,
     int env_override = -1) noexcept {
-    if (!has_blit_seq) {
-        return false;
-    }
-    if (env_override >= 0) {
-        return env_override != 0;
-    }
-    return uncapped_gpu_wait && !is_fifo && !pres_paced && !fg_active;
+    return SelectBlitGateRelease(has_blit_seq, is_fifo, pres_paced, fg_active, uncapped_gpu_wait,
+                                 /*win32_nvidia_shared_gfx=*/false, /*will_wait_blit_done=*/false,
+                                 env_override) == BlitGateRelease::AfterPresent;
 }
 
 /// Strict `Draw(N) -> Blit(N) -> Draw(N+1) -> Blit(N+1)` queue-ordering gate for `present_scheduler`

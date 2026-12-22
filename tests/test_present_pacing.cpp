@@ -1919,6 +1919,44 @@ void TestShouldUseStrictBlitOrderAndAmdSingleGfxPipePreemption() {
     (void)old_gpu_ft;
 }
 
+void TestSelectBlitGateReleaseForWin32NvidiaAndAmd() {
+    using Vulkan::PresentPacing::BlitGateRelease;
+    using Vulkan::PresentPacing::SelectBlitGateRelease;
+
+    // 1. Windows NVIDIA shared-gfx (`fam0 q0`) non-FIFO, non-FG with GPU wait: AfterGpuWait.
+    assert(SelectBlitGateRelease(/*has_seq=*/true, /*fifo=*/false, /*paced=*/true, /*fg=*/false,
+                                 /*uncapped_wait=*/false, /*nv_shared=*/true, /*will_wait=*/true) ==
+           BlitGateRelease::AfterGpuWait);
+    // Without GPU wait -> AfterFlush (never holds gate indefinitely).
+    assert(SelectBlitGateRelease(true, false, false, false, false, true, false) ==
+           BlitGateRelease::AfterFlush);
+    // FIFO or Frame Generation -> AfterFlush.
+    assert(SelectBlitGateRelease(true, true, true, false, false, true, true) ==
+           BlitGateRelease::AfterFlush);
+    assert(SelectBlitGateRelease(true, false, true, true, false, true, true) ==
+           BlitGateRelease::AfterFlush);
+    // 2. Windows AMD uncapped Immediate/Mailbox: stays AfterPresent (188 FPS / 96.9% <2ms).
+    assert(SelectBlitGateRelease(true, false, false, false, true, false, true) ==
+           BlitGateRelease::AfterPresent);
+    // Windows AMD capped (90/120 FPS): stays AfterFlush.
+    assert(SelectBlitGateRelease(true, false, true, false, true, false, true) ==
+           BlitGateRelease::AfterFlush);
+    // 3. Linux / non-NVIDIA / no seq: AfterFlush.
+    assert(SelectBlitGateRelease(true, false, true, false, false, false, true) ==
+           BlitGateRelease::AfterFlush);
+    assert(SelectBlitGateRelease(false, false, true, false, false, true, true) ==
+           BlitGateRelease::AfterFlush);
+    // 4. Env overrides: 0=AfterFlush, 1=AfterPresent, 2=AfterGpuWait (fallback AfterPresent).
+    assert(SelectBlitGateRelease(true, false, true, false, false, true, true, 0) ==
+           BlitGateRelease::AfterFlush);
+    assert(SelectBlitGateRelease(true, false, true, false, false, true, true, 1) ==
+           BlitGateRelease::AfterPresent);
+    assert(SelectBlitGateRelease(true, false, true, false, false, false, true, 2) ==
+           BlitGateRelease::AfterGpuWait);
+    assert(SelectBlitGateRelease(true, false, false, false, false, false, false, 2) ==
+           BlitGateRelease::AfterPresent);
+}
+
 } // namespace
 
 int main() {
@@ -1944,6 +1982,7 @@ int main() {
     TestPresenterFramePoolCapPreventsGpuBoundSawtooth();
     TestSharedQueueBlitOrderGateAndAntiInversionSawtooth();
     TestShouldUseStrictBlitOrderAndAmdSingleGfxPipePreemption();
-    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2/frame-pool-cap/strict-blit-order/amd-q0-blit): PASS\n");
+    TestSelectBlitGateReleaseForWin32NvidiaAndAmd();
+    std::printf("Present pacing (FIFO/Mailbox/240Hz-anti-osc/p98/VBlank-rigid-grid/cliff-nudge/reflex-guard/png-chart/timing-guard/hitch-v2/frame-pool-cap/strict-blit-order/amd-q0-blit/nv-after-gpu-wait): PASS\n");
     return 0;
 }

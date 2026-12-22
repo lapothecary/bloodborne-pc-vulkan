@@ -1587,11 +1587,33 @@ void Scheduler::AsyncSubmitThread(std::stop_token stoken) {
         {
             std::scoped_lock lk{pending_submits_mutex};
             pending_submits_busy = false;
-            if (pending_submits.empty()) {
-                pending_submits_idle_cv.notify_all();
+            if (merged_gate_seq > pending_submits_last_gate_seq) {
+                pending_submits_last_gate_seq = merged_gate_seq;
             }
+            pending_submits_idle_cv.notify_all();
         }
     }
+}
+
+void Scheduler::YieldForGatedPendingSubmits(u64 released_seq, u32 max_wait_us) noexcept {
+    if (released_seq == 0) {
+        return;
+    }
+    std::unique_lock lk{pending_submits_mutex};
+    const auto dispatched = [&] {
+        if (pending_submits_last_gate_seq >= released_seq) {
+            return true;
+        }
+        if (!pending_submits_busy &&
+            (pending_submits.empty() || pending_submits.front().req_present_seq > released_seq)) {
+            return true;
+        }
+        return false;
+    };
+    if (dispatched()) {
+        return;
+    }
+    pending_submits_idle_cv.wait_for(lk, std::chrono::microseconds(max_wait_us), dispatched);
 }
 
 void Scheduler::DrainPendingSubmits() {

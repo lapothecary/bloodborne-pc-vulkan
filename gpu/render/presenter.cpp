@@ -1300,7 +1300,13 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
         if (!env || env[0] == '\0') {
             return -1;
         }
-        return env[0] == '0' ? 0 : 1;
+        if (env[0] == '0') {
+            return 0;
+        }
+        if (env[0] == '2') {
+            return 2;
+        }
+        return 1;
     }();
     const bool uncapped_gpu_wait = UncappedGpuWaitEnabled(instance);
 
@@ -1495,36 +1501,57 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u64 fg_s
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
     swapchain.NotePresentSubmitted(pres_tick);
-    const bool release_gate_after_khr = PresentPacing::ShouldReleaseBlitGateAfterPresent(
+    const bool need_blit_wait =
+        post_blit_pace && !blank &&
+        (pres_paced || (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) || uncapped_gpu_wait ||
+         PresentBlitOwnQueueEnabled(instance));
+    const bool osd_blit_wait = !blank && !need_blit_wait && NvidiaOsdBlitWaitNeeded(instance);
+#ifdef _WIN32
+    const bool win32_nvidia_shared_gfx =
+        instance.GetVendorID() == 0x10deu && swapchain.PresentUsesGraphicsQueue();
+#else
+    const bool win32_nvidia_shared_gfx = false;
+#endif
+    const auto gate_release = PresentPacing::SelectBlitGateRelease(
         !blank && frame->blit_order_seq != 0, is_fifo, pres_paced, fg_slot_period_ns > 0,
-        uncapped_gpu_wait, post_khr_env);
-    if (!release_gate_after_khr) {
+        uncapped_gpu_wait, win32_nvidia_shared_gfx, need_blit_wait || osd_blit_wait, post_khr_env);
+    if (gate_release == PresentPacing::BlitGateRelease::AfterFlush) {
         notify_blit_gate();
     }
     const u64 fl_t1 = BbFrameRate::NowMonotonicNs();
     const u64 flush_ns = fl_t1 > fl_t0 ? (fl_t1 - fl_t0) : 0ull;
+
+    const auto release_after_gpu_wait = [&] {
+        if (gate_release == PresentPacing::BlitGateRelease::AfterGpuWait && !blank &&
+            frame->blit_order_seq != 0) {
+            const u64 released_seq = frame->blit_order_seq;
+            notify_blit_gate();
+            if (swapchain.PresentUsesGraphicsQueue()) {
+                draw_scheduler.YieldForGatedPendingSubmits(released_seq);
+            }
+        }
+    };
 
     bool waited_blit_done = false;
     if (post_blit_pace) {
         // Wait for frame N's render + present blit to finish on GPU BEFORE sleeping in PresentPacer
         // and calling vkQueuePresentKHR. Uses present_scheduler's private timeline semaphore directly
         // (zero draw_scheduler SemSurf contention and zero pollution of CPU2 tick_wait_ns).
-        const bool need_blit_wait =
-            !blank && (pres_paced || (is_fifo && fg_slot_period_ns > 0 && wait_gpu_done) ||
-                       uncapped_gpu_wait || PresentBlitOwnQueueEnabled(instance));
         u64 ready_done_ns = fl_t1;
         if (need_blit_wait) {
             present_scheduler.GetWorkSemaphore()->Wait(pres_tick);
             waited_blit_done = true;
             ready_done_ns = BbFrameRate::NowMonotonicNs();
             wren_ns = ready_done_ns > fl_t1 ? (ready_done_ns - fl_t1) : 0ull;
+            release_after_gpu_wait();
         }
         if (pres_paced) {
             run_pacer(ready_done_ns);
         }
     }
-    if (!blank && !waited_blit_done && NvidiaOsdBlitWaitNeeded(instance)) {
+    if (!blank && !waited_blit_done && osd_blit_wait) {
         present_scheduler.GetWorkSemaphore()->Wait(pres_tick);
+        release_after_gpu_wait();
     }
 
     const u64 ll_present_id = (!blank && last) ? frame->present_id : 0ull;
