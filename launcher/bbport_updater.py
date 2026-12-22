@@ -227,9 +227,12 @@ def check_for_update(port_dir: Path, is_windows: bool | None = None) -> dict:
     archive_size = int(manifest.get("archive_size") or 0)
     # Pin download URL to the exact tag from the manifest so a floating /releases/latest/
     # redirect can never mix an older manifest's SHA-256 with a newer tag's archive.
-    if tag and tag != "latest":
+    # Guard against branch names (`main`, `master`, `beta`) ever leaking from CI workflow_dispatch.
+    if tag and tag not in ("latest", "main", "master", "beta"):
         tag_dl = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
     else:
+        if tag in ("main", "master", "beta"):
+            tag = ""
         tag_dl = base_dl
     archive_url = f"{tag_dl}/{archive_name}"
     published_at = str(manifest.get("published_at") or "")
@@ -917,7 +920,14 @@ if __name__ == "__main__":
                 pass
         return ""
 
-    tag_val = os.environ.get("GITHUB_REF_NAME") or _git_out(["git", "describe", "--tags", "--abbrev=0"]) or "v1.3.0"
+    tag_val = (
+        os.environ.get("BB_RELEASE_TAG")
+        or os.environ.get("GITHUB_REF_NAME")
+        or _git_out(["git", "describe", "--tags", "--abbrev=0"])
+        or "v1.3.0"
+    )
+    if tag_val in ("main", "master", "beta"):
+        tag_val = _git_out(["git", "describe", "--tags", "--abbrev=0"]) or tag_val
     sha_val = os.environ.get("GITHUB_SHA") or _git_out(["git", "rev-parse", "--short", "HEAD"]) or ""
     if args.write_version:
         write_build_manifest(

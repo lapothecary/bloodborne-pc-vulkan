@@ -548,7 +548,14 @@ def main() -> None:
     sys.path.insert(0, str(root / "launcher"))
     import bbport_updater
 
-    tag_name = os.environ.get("GITHUB_REF_NAME") or "v1.3.0"
+    tag_name = os.environ.get("BB_RELEASE_TAG") or os.environ.get("GITHUB_REF_NAME") or "v1.3.5"
+    if tag_name in ("main", "master", "beta"):
+        try:
+            tag_name = subprocess.check_output(
+                ["git", "describe", "--tags", "--abbrev=0"], cwd=root, text=True, timeout=3
+            ).strip() or tag_name
+        except Exception:
+            pass
     git_sha = os.environ.get("GITHUB_SHA") or ""
     bbport_updater.write_build_manifest(
         archive_path=Path(""),

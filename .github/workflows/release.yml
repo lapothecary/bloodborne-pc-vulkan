@@ -218,6 +218,8 @@ jobs:
           bash tools/run_ci_tests.sh
 
       - name: Package prebuilt Linux x86_64 archive
+        env:
+          BB_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           stage="dist_linux/stage"
           rm -rf dist_linux
@@ -417,6 +419,8 @@ jobs:
 
       - name: Build Unified Python Launcher, DLSS 4.5 Bridge & Package ZIP
         shell: pwsh
+        env:
+          BB_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           python tools/package_win32_release.py
 
@@ -445,12 +449,24 @@ jobs:
           path: release_assets
 
       - name: Verify Both Platform Manifests Present
+        env:
+          EXPECTED_TAG: ${{ inputs.tag || github.ref_name || 'v1.3.5' }}
         run: |
           ls -la release_assets
           test -s release_assets/linux-manifest.json
           test -s release_assets/windows-manifest.json
           test -s release_assets/bloodborne-pc-vulkan-linux-x86_64-prebuilt.tar.gz
           test -s release_assets/bloodborne-pc-vulkan-windows-x86_64-prebuilt.zip
+          python3 -c '
+          import json, os, sys
+          exp = os.environ["EXPECTED_TAG"]
+          for name in ("linux-manifest.json", "windows-manifest.json"):
+              data = json.load(open(f"release_assets/{name}", encoding="utf-8"))
+              got = data.get("tag", "")
+              if got != exp or got in ("", "main", "master", "beta"):
+                  sys.exit(f"ERROR: {name} has bad tag={got!r}, expected {exp!r}")
+              print(f"Verified {name}: tag={got!r} sha={data.get(\"archive_sha256\", \"\")[:12]}")
+          '
 
       - name: Prepare Release Notes from docs/release_notes.json
         run: |
