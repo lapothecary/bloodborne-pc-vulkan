@@ -1665,9 +1665,11 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     }
 
     // 2b. Unified 2-pipeline 3D hardware occlusion culling BEFORE ConstantRing & DirectTextures.
-    const u32 occ_exp_mrt = gkey.motion_vectors ? 0x7fu : 0x3fu;
+    // Guest CB 0..5 are always 0x3fu; ObjectMotion attaches synthetic MRT 7 (1<<7 = 0x80 -> 0xBFu).
+    constexpr u32 kMotionMrtMask = 0x3fu | (1u << Shader::MotionVectors::Output);
+    const u32 occ_exp_mrt = gkey.motion_vectors ? kMotionMrtMask : 0x3fu;
     if (is_indexed && !batch_override && regs.num_indices >= 72u &&
-        active_cb_mask == occ_exp_mrt && occ_handoff != Rasterizer::kOccNoProbe &&
+        active_cb_mask == 0x3fu && occ_handoff != Rasterizer::kOccNoProbe &&
         ns.vs_slot < num_active_stages &&
         Rasterizer::IsSafeOpaqueGBufferDrawForOcc(regs, gkey.mrt_mask, occ_exp_mrt)) {
         const auto& vs_ref = active_stages[ns.vs_slot];

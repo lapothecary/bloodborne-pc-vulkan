@@ -1690,7 +1690,9 @@ Rasterizer::MtOcclusionDecision Rasterizer::EvaluateGBufferOcclusionMt(
         return decision;
     }
     auto& culler = *scene_occlusion_culler;
-    const u32 expected_mrt_mask = pipeline->GetGraphicsKey().motion_vectors ? 0x7fu : 0x3fu;
+    constexpr u32 kMotionMrtMask = 0x3fu | (1u << Shader::MotionVectors::Output);
+    const u32 expected_mrt_mask =
+        pipeline->GetGraphicsKey().motion_vectors ? kMotionMrtMask : 0x3fu;
     if (!culler.enabled || !culler.mt_occ_cull || !culler.mt_pool ||
         guest_occlusion_seen.load(std::memory_order_relaxed) || !is_indexed ||
         !SceneOcclusionCuller::IsSafeOpaqueGBufferDraw(regs, pipeline->GetGraphicsKey().mrt_mask,
@@ -2585,7 +2587,8 @@ bool Rasterizer::TryCullSceneOcclusionStageA(const GraphicsPipeline* pipeline,
 
     const auto& regs = liverpool->regs;
     const bool has_motion_mrt = pipeline->GetGraphicsKey().motion_vectors;
-    const u32 expected_mrt_mask = has_motion_mrt ? 0x7fu : 0x3fu;
+    constexpr u32 kMotionMrtMask = 0x3fu | (1u << Shader::MotionVectors::Output);
+    const u32 expected_mrt_mask = has_motion_mrt ? kMotionMrtMask : 0x3fu;
     const u32 mrt_mask = pipeline->GetGraphicsKey().mrt_mask;
     const u32 num_indices = regs.num_indices;
     if (!is_indexed || num_indices < SceneOcclusionCuller::kMinCullIndices ||
@@ -3375,8 +3378,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         //    GPU via early_fragment_tests + 3D sphere demote in the fragment shaders (0-frame
         //    latency, 100% artifact-free), NOT by skipping 2D tile draws on the CPU.
         const bool has_motion_mrt = pipeline->GetGraphicsKey().motion_vectors;
-        const u32 expected_mrt_mask = has_motion_mrt ? 0x7fu : 0x3fu;
-        const u32 expected_num_cb = has_motion_mrt ? 7u : 6u;
+        constexpr u32 kMotionMrtMask = 0x3fu | (1u << Shader::MotionVectors::Output);
+        constexpr u32 kMotionNumCb = Shader::MotionVectors::Output + 1u;
+        const u32 expected_mrt_mask = has_motion_mrt ? kMotionMrtMask : 0x3fu;
+        const u32 expected_num_cb = has_motion_mrt ? kMotionNumCb : 6u;
         const u32 mrt_mask = pipeline->GetGraphicsKey().mrt_mask;
         const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const bool is_gbuf_cull_cand =
@@ -4846,8 +4851,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         !FrameCapture::Active()) {
         BB_SECTION(BOccSort);
         const auto& gkey = pipeline->GetGraphicsKey();
-        const u32 expected_mrt_mask = gkey.motion_vectors ? 0x7fu : 0x3fu;
-        const u32 expected_num_cb = gkey.motion_vectors ? 7u : 6u;
+        constexpr u32 kMotionMrtMask = 0x3fu | (1u << Shader::MotionVectors::Output);
+        constexpr u32 kMotionNumCb = Shader::MotionVectors::Output + 1u;
+        const u32 expected_mrt_mask = gkey.motion_vectors ? kMotionMrtMask : 0x3fu;
+        const u32 expected_num_cb = gkey.motion_vectors ? kMotionNumCb : 6u;
         if (state.num_color_attachments == expected_num_cb &&
             SceneOcclusionCuller::IsSafeOpaqueGBufferDraw(regs, gkey.mrt_mask, expected_mrt_mask)) {
             const u64 ps_h = ps_info_sort ? ps_info_sort->pgm_hash : 0ull;
