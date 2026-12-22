@@ -609,7 +609,7 @@ target_link_libraries(translation-memory-test PRIVATE bbgpu)
 # bbport: FSR 4 benchmark outside the game (tools/fsr4_bench.cpp): ninja -C out/gpu fsr4-bench.
 add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_support.cpp
     shim/bbport_settings.cpp)
-target_include_directories(upscaler-support-test PRIVATE shim)
+target_include_directories(upscaler-support-test PRIVATE . .. shim)
 target_compile_options(upscaler-support-test PRIVATE -UNDEBUG)
 
 add_executable(fsr4-bench EXCLUDE_FROM_ALL tools/fsr4_bench.cpp
