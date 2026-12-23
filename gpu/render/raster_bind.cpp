@@ -1769,7 +1769,7 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
                                  u64 alignment) {
     const VAddr address = vsharp.base_address;
     if (vsharp.GetSize() == 864 && gbuffer_draw && !camera_motion->PassHasCamera() &&
-        camera_motion->Enabled() && memory->ClampRangeSize(address, 864) == 864) {
+        camera_motion->WantsPassCamera() && memory->ClampRangeSize(address, 864) == 864) {
         camera_motion->OnConstants(reinterpret_cast<const float*>(address)); // the main camera
     } else if (vsharp.GetSize() == 864 && offscreen_gbuf_draw && portrait_studio &&
                portrait_studio->NeedsChrMakeCameraConstants() &&
@@ -2024,7 +2024,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             // Copied into the constant ring by the GPU command thread (read-only).
             if (!desc.IsSpecial()) {
                 if (ring->size == 864 && gbuffer_draw && !camera_motion->PassHasCamera() &&
-                    camera_motion->Enabled()) {
+                    camera_motion->WantsPassCamera()) {
                     if (ring->address != 0 && !buffer_cache.IsConstRamRange(ring->address, 864) &&
                         memory->ClampRangeSize(ring->address, 864) == 864) {
                         camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
@@ -2069,7 +2069,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                         ++fast_buf_hits;
                         if (raw_sz == 864u) [[unlikely]] {
                             if (gbuffer_draw && !camera_motion->PassHasCamera() &&
-                                camera_motion->Enabled() &&
+                                camera_motion->WantsPassCamera() &&
                                 memory->ClampRangeSize(address, 864u) == 864u) {
                                 camera_motion->OnConstants(
                                     reinterpret_cast<const float*>(address));

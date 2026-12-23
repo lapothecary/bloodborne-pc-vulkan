@@ -831,7 +831,8 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                         }
                         if (!desc.IsSpecial()) {
                             if (cb.byte_size == 864u && r.gbuffer_draw &&
-                                !r.camera_motion->PassHasCamera() && r.camera_motion->Enabled()) {
+                                !r.camera_motion->PassHasCamera() &&
+                                r.camera_motion->WantsPassCamera()) {
                                 if (cb.gpu_va != 0 &&
                                     !r.buffer_cache.IsConstRamRange(cb.gpu_va, 864u) &&
                                     r.memory->ClampRangeSize(cb.gpu_va, 864u) == 864u) {
@@ -2020,7 +2021,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                 ++window_.cb_ring_hits;
                                 if (rb.size == 864u && r.gbuffer_draw &&
                                     !r.camera_motion->PassHasCamera() &&
-                                    r.camera_motion->Enabled()) {
+                                    r.camera_motion->WantsPassCamera()) {
                                     const u8* ring_data = r.constant_ring->Data(rb.offset);
                                     r.camera_motion->OnConstants(
                                         reinterpret_cast<const float*>(ring_data));
@@ -2067,7 +2068,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                                 ++window_.cb_direct_hits;
                                 if (unclamped_sz == 864u) [[unlikely]] {
                                     if (r.gbuffer_draw && !r.camera_motion->PassHasCamera() &&
-                                        r.camera_motion->Enabled() &&
+                                        r.camera_motion->WantsPassCamera() &&
                                         r.memory->ClampRangeSize(address, 864u) == 864u) {
                                         r.camera_motion->OnConstants(
                                             reinterpret_cast<const float*>(address));
@@ -2163,7 +2164,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                             ++total_.cb_ring_hits;
                             ++window_.cb_ring_hits;
                             if (ring_sz == 864u && r.gbuffer_draw &&
-                                !r.camera_motion->PassHasCamera() && r.camera_motion->Enabled()) {
+                                !r.camera_motion->PassHasCamera() &&
+                                r.camera_motion->WantsPassCamera()) {
                                 if (!r.buffer_cache.IsConstRamRange(address, 864u) &&
                                     r.memory->ClampRangeSize(address, 864u) == 864u) {
                                     r.camera_motion->OnConstants(

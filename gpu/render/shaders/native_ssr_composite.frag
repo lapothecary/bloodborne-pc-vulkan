@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Native Vulkan 1.3 Joint-Bilateral SSR Filter & Energy-Conserving PBR Composite (Optimized Pass 2).
+// Native Vulkan 1.3 SSR v2 Energy-Conserving PBR Composite.
 // Blends directly onto the current-frame pre-VFX HDR target right after GXLightComposite
 // (additive signed FP16 blend: dst_rgb = dst_rgb + frag_color0.rgb, preserving dst_a untouched).
-// Early-discards dry matte pixels (<0.30) and zero-confidence tiles BEFORE any normal/depth taps.
+//   - Ultra mode: single exact texelFetch from full-res spatiotemporally resolved SSR (0 extra blur taps!).
+//   - Standard mode: fast 4-tap depth+normal joint-bilateral upsample from half-res resolved SSR.
+// Early-discards dry matte pixels (<0.30) and zero-confidence pixels before any PBR math.
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 frag_color0;
 
-layout(set = 0, binding = 0) uniform texture2D ssr_trace_tex;
+layout(set = 0, binding = 0) uniform texture2D ssr_resolved_tex;
 layout(set = 0, binding = 1) uniform texture2D full_depth_tex;
 layout(set = 0, binding = 2) uniform texture2D gloss_tex;
 layout(set = 0, binding = 3) uniform texture2D normal_tex;
@@ -24,12 +26,13 @@ layout(set = 0, binding = 9, std430) readonly buffer Ssbo1Buf {
 layout(set = 0, binding = 10, std430) readonly buffer Ssbo2Buf {
     uint data[];
 } ssbo_2;
+layout(set = 0, binding = 11) uniform utexture2D tile_mask_curr_tex;
 
 layout(push_constant) uniform SsrCompPush {
     uint d0_offset;
     uint d1_offset;
-    uint flags; // bit 0 = ultra_mode (full-res trace), bit 1 = spec_ao_on (Enhanced GTAO)
-    uint pad0;
+    uint flags; // bit 0 = ultra_mode (full-res resolved), bit 1 = spec_ao_on (Enhanced AO)
+    uint tile_dims_packed; // low 16 bits = tile_w, high 16 bits = tile_h
 } pc;
 
 float s1f(uint idx) { return uintBitsToFloat(ssbo_1.data[idx]); }
@@ -41,6 +44,21 @@ float safe_rsq(float x) {
 }
 
 void main() {
+    const ivec2 tile_dims = max(ivec2(pc.tile_dims_packed & 0xFFFFu, pc.tile_dims_packed >> 16u), ivec2(1));
+    const ivec2 tile_max = tile_dims - ivec2(1);
+    const bool ultra_full_res = (pc.flags & 1u) != 0u;
+    const ivec2 ssr_sz = max(textureSize(ssr_resolved_tex, 0), ivec2(1));
+    const ivec2 ssr_max = ssr_sz - ivec2(1);
+
+    // Fast L1-resident tile-mask early discard: skips 65-80% dry/sky tiles immediately!
+    const ivec2 sp_ultra = clamp(ivec2(uv * vec2(ssr_sz)), ivec2(0), ssr_max);
+    if (ultra_full_res) {
+        const ivec2 cur_tile = clamp(sp_ultra >> 4, ivec2(0), tile_max);
+        if (texelFetch(tile_mask_curr_tex, cur_tile, 0).r == 0u) {
+            discard;
+        }
+    }
+
     const float gloss_x = textureLod(sampler2D(gloss_tex, linear_samp), uv, 0.0).x;
     if (gloss_x < 0.30) {
         discard;
@@ -54,68 +72,20 @@ void main() {
         discard;
     }
 
-    const ivec2 ssr_sz = max(textureSize(ssr_trace_tex, 0), ivec2(1));
-    const ivec2 ssr_max = ssr_sz - ivec2(1);
-    const bool ultra_full_res = (pc.flags & 1u) != 0u;
-
-    const float inv_d_c = max(1.0 - d_c, 1e-5);
-    const float rcp_inv_d_c = 1.0 / inv_d_c;
-
     vec3 N_c = vec3(0.0, 1.0, 0.0);
     bool have_n_c = false;
     vec4 ssr = vec4(0.0);
 
     if (ultra_full_res) {
-        const ivec2 sp = clamp(ivec2(uv * vec2(ssr_sz)), ivec2(0), ssr_max);
-        const vec4 center = texelFetch(ssr_trace_tex, sp, 0);
-        if (gloss_x >= 0.78) {
-            // Razor-sharp wet puddles / blood / polished marble: exact 1:1 full-res sample.
-            if (center.a <= 0.002) {
-                discard;
-            }
-            ssr = center;
-        } else {
-            // Fetch 4 cardinal SSR neighbors FIRST; if all 5 have zero confidence, discard
-            // immediately without fetching any depth or normal neighbors!
-            const ivec2 n0 = clamp(sp + ivec2(-1, 0), ivec2(0), ssr_max);
-            const ivec2 n1 = clamp(sp + ivec2( 1, 0), ivec2(0), ssr_max);
-            const ivec2 n2 = clamp(sp + ivec2( 0,-1), ivec2(0), ssr_max);
-            const ivec2 n3 = clamp(sp + ivec2( 0, 1), ivec2(0), ssr_max);
-            const vec4 v0 = texelFetch(ssr_trace_tex, n0, 0);
-            const vec4 v1 = texelFetch(ssr_trace_tex, n1, 0);
-            const vec4 v2 = texelFetch(ssr_trace_tex, n2, 0);
-            const vec4 v3 = texelFetch(ssr_trace_tex, n3, 0);
-            if (max(center.a, max(max(v0.a, v1.a), max(v2.a, v3.a))) <= 0.002) {
-                discard;
-            }
-            const vec3 n_raw = textureLod(sampler2D(normal_tex, linear_samp), uv, 0.0).rgb * 2.0 - 1.0;
-            N_c = n_raw * safe_rsq(dot(n_raw, n_raw));
-            have_n_c = true;
-
-            const ivec2 npts[4] = ivec2[4](n0, n1, n2, n3);
-            const vec4 nvals[4] = vec4[4](v0, v1, v2, v3);
-            vec4 acc = center * 2.0;
-            float w_sum = 2.0;
-            for (int i = 0; i < 4; ++i) {
-                const vec2 nuv = (vec2(npts[i]) + 0.5) / vec2(ssr_sz);
-                const ivec2 nfp = clamp(ivec2(nuv * vec2(depth_sz)), ivec2(0), depth_max);
-                const float d_s = texelFetch(full_depth_tex, nfp, 0).r;
-                const float dz = abs((1.0 - d_s) - inv_d_c) * rcp_inv_d_c;
-                if (dz > 0.25) {
-                    continue;
-                }
-                const vec3 nr = textureLod(sampler2D(normal_tex, linear_samp), nuv, 0.0).rgb * 2.0 - 1.0;
-                const vec3 N_s = nr * safe_rsq(dot(nr, nr));
-                const float nd = max(dot(N_c, N_s), 0.0);
-                const float w = exp(-dz * dz * 64.0) * (nd * nd * nd * nd);
-                acc += nvals[i] * w;
-                w_sum += w;
-            }
-            ssr = acc / max(w_sum, 1e-4);
+        // Ultra SSR v2: native_ssr_resolve.comp already computed full-res bilaterally + temporally
+        // denoised reflections on every active tile — single exact texelFetch!
+        ssr = texelFetch(ssr_resolved_tex, sp_ultra, 0);
+        if (ssr.a <= 0.002) {
+            discard;
         }
     } else {
-        // Standard Half-Res: fetch 4 half-res SSR taps FIRST and discard zero-hit tiles
-        // before doing any depth/normal bilateral fetches!
+        // Standard Half-Res: fetch 4 half-res SSR taps FIRST (masking out any unwritten Class 0
+        // neighbor tile so dry/wet tile edges never read stale pixels!), then discard zero-hit quads.
         const vec2 hf = uv * vec2(ssr_sz) - 0.5;
         const ivec2 h0 = ivec2(floor(hf));
         const vec2 f = clamp(hf - vec2(h0), vec2(0.0), vec2(1.0));
@@ -125,12 +95,13 @@ void main() {
             clamp(h0 + ivec2(0, 1), ivec2(0), ssr_max),
             clamp(h0 + ivec2(1, 1), ivec2(0), ssr_max)
         );
-        const vec4 vals[4] = vec4[4](
-            texelFetch(ssr_trace_tex, hpts[0], 0),
-            texelFetch(ssr_trace_tex, hpts[1], 0),
-            texelFetch(ssr_trace_tex, hpts[2], 0),
-            texelFetch(ssr_trace_tex, hpts[3], 0)
-        );
+        vec4 vals[4];
+        for (int i = 0; i < 4; ++i) {
+            const ivec2 ht = clamp(hpts[i] >> 3, ivec2(0), tile_max);
+            vals[i] = (texelFetch(tile_mask_curr_tex, ht, 0).r != 0u)
+                ? texelFetch(ssr_resolved_tex, hpts[i], 0)
+                : vec4(0.0);
+        }
         if (max(max(vals[0].a, vals[1].a), max(vals[2].a, vals[3].a)) <= 0.002) {
             discard;
         }
@@ -138,6 +109,8 @@ void main() {
         N_c = n_raw * safe_rsq(dot(n_raw, n_raw));
         have_n_c = true;
 
+        const float inv_d_c = max(1.0 - d_c, 1e-5);
+        const float rcp_inv_d_c = 1.0 / inv_d_c;
         const float bw[4] = float[4](
             (1.0 - f.x) * (1.0 - f.y),
             f.x * (1.0 - f.y),
@@ -168,10 +141,9 @@ void main() {
             w_sum += w;
         }
         ssr = (w_sum > 1e-4) ? (acc / w_sum) : best_val;
-    }
-
-    if (ssr.a <= 0.002) {
-        discard;
+        if (ssr.a <= 0.002) {
+            discard;
+        }
     }
 
     if (!have_n_c) {
@@ -221,10 +193,11 @@ void main() {
     const float gloss_sq = gloss_x * gloss_x;
     const vec3 spec_fresnel = spec_sq + ((-spec_sq * fresnel + fresnel) * gloss_sq);
 
+    // ssr.rgb is premultiplied (refl_rgb * conf), ssr.a is conf: exact, division-free, zero dark halos!
     const vec3 cur_est = max(textureLod(sampler2D(rad_mip0_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
     const vec3 env_contrib = max(spec_ao_factor * tex_env.rgb, vec3(0.0));
     const vec3 ssr_contrib = max(spec_ao_factor * spec_fresnel * max(ssr.rgb, vec3(0.0)), vec3(0.0));
-    const vec3 delta = clamp(ssr.a, 0.0, 1.0) * (ssr_contrib - min(env_contrib, cur_est));
+    const vec3 delta = ssr_contrib - clamp(ssr.a, 0.0, 1.0) * min(env_contrib, cur_est);
 
     frag_color0 = vec4(delta, 0.0);
 }

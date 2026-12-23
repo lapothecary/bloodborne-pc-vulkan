@@ -3305,6 +3305,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
             scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
             scene_targets->debug = scene_debug_frame;
+        } else {
+            camera_motion->ResetPassCameraWhenDisabled();
         }
     }
     // BB_SKIP_PS=hash[,hash...] (diagnostics): draws with these pixel shaders are left out.
@@ -5373,8 +5375,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     ensure_color_ro(native_ssr_inputs.env_view, native_ssr_inputs.env_layout,
                                     native_ssr_inputs.img_ids[5], native_ssr_inputs.img_uids[5]);
                     const bool spec_ao_on = BbSettings::EffectiveAoMode() >= 2;
+                    const auto ssr_cam = camera_motion ? camera_motion->SnapshotForSsr()
+                                                       : CameraMotion::SsrCameraSnapshot{};
                     native_ssr->Execute(cb0_img, state.color_attachments[0].image_view,
-                                        native_ssr_inputs, ssr_mode, spec_ao_on,
+                                        native_ssr_inputs, ssr_mode, spec_ao_on, ssr_cam,
                                         proxy_img, proxy_w, proxy_h);
                     bound_graphics_pipeline = nullptr;
                     bound_graphics_epoch = 0;

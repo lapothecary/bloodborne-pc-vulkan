@@ -7,6 +7,7 @@
 #include "render/raster_internal.h"
 #include "render/vk_obj_vel_cull.h"
 #include "render/vk_portrait_studio.h"
+#include "shim/bbport_settings.h"
 #include "textures/direct_textures.h"
 
 namespace Vulkan {
@@ -458,7 +459,8 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         last_scene_depth_id = db_desc.first;
         last_scene_depth_uid = texture_cache.GetImageUntouched(db_desc.first).image_uid;
     }
-    gbuffer_draw = camera_motion->Enabled() && is_gbuf_depth;
+    camera_motion->SetSsrCameraTracking(native_ssr && BbSettings::EffectiveSsrMode() > 0);
+    gbuffer_draw = camera_motion->WantsPassCamera() && is_gbuf_depth;
     offscreen_gbuf_draw = false;
     if (gbuffer_draw) {
         const auto& vp = regs.viewports[0];

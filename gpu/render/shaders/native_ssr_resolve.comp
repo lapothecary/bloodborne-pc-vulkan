@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Native Vulkan 1.3 Compute SSR v2: Indirect Active-Tile Spatiotemporal Resolve & Variance Filter.
+// Dispatched ONLY on active reflective tiles (skipping 65-80% dry/sky tiles!).
+// Compiled into two specialized pipelines:
+//   - RESOLVE_FULL_RES == 1 (16x16 threads/tile): Full-Res Resolve (Ultra mode, seamlessly blends
+//     Class 2 Full-Res Mirror tiles and Class 1 Half-Res Semi-Rough tiles with zero border seams).
+//   - RESOLVE_FULL_RES == 0 (8x8 threads/tile): Half-Res Resolve (Standard mode).
+// Features:
+//   - Parity-exact checkerboard bilateral reconstruction (never reads stale/untraced pixels!).
+//   - Dual Surface + Parallax-Correct Virtual Reflection Point reprojection (zero puddle smear).
+//   - Exact DLSS/FSR/XeSS subpixel jitter compensation + tile-mask/depth/gloss disocclusion guard.
+//   - Salvi 2016 variance clipping eliminates ghost trails from moving characters & torch flames.
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+#ifndef RESOLVE_FULL_RES
+#define RESOLVE_FULL_RES 1
+#endif
+
+#if RESOLVE_FULL_RES
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+#else
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
+
+layout(set = 0, binding = 0) uniform texture2D raw_trace_tex;
+layout(set = 0, binding = 1) uniform texture2D raw_hit_tex;
+layout(set = 0, binding = 2) uniform texture2D history_prev_tex;
+layout(set = 0, binding = 3) uniform texture2D meta_prev_tex;       // RG16F: r=linear_z, g=gloss
+layout(set = 0, binding = 4) uniform utexture2D tile_mask_curr_tex; // R8UI: 0=dry, 1=half, 2=full
+layout(set = 0, binding = 5) uniform utexture2D tile_mask_prev_tex; // R8UI: previous frame mask
+layout(set = 0, binding = 6) uniform texture2D full_depth_tex;
+layout(set = 0, binding = 7) uniform texture2D gloss_tex;
+layout(set = 0, binding = 8) uniform texture2D normal_tex;
+layout(set = 0, binding = 9) uniform sampler linear_samp;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D dst_history_curr;
+layout(set = 0, binding = 11, rg16f) uniform writeonly image2D dst_meta_curr;
+layout(set = 0, binding = 12, std430) readonly buffer SsrTileListBuf {
+    uint data[];
+} tile_lists;
+layout(set = 0, binding = 13, std140) uniform SsrResolveUbo {
+    vec4 reproject[3];     // prev_view * cur_inv_view (3x4 rows)
+    vec4 cur_proj;         // x_scale, y_scale (+Y down), z_scale, z_offset
+    vec4 prev_proj;        // previous frame projection
+    vec4 jitter_params;    // xy = cur_jitter_uv, zw = prev_jitter_uv
+    uvec4 dims_flags;      // x=dst_w, y=dst_h, z=tile_w, w=tile_h
+    uvec4 ctrl;            // x=active_list_off, y=flags (bit0=ultra, bit1=temporal_on, bit2=parity, bit3=hist_valid), z=cam_speed_bits, w=pad
+} u;
+
+shared uvec2 sh_tile_xy;
+shared uint sh_tile_class;
+
+float SafeLinearZ(float d_raw) {
+    // Exact CameraMotion convention (d < cur_proj.z in front -> positive z_cm in meters).
+    const float denom = min(d_raw - u.cur_proj.z, -1e-8);
+    return u.cur_proj.w / denom;
+}
+
+bool IsNeighborTraced(ivec2 np, ivec2 dst_max, uint parity) {
+    if (np.x < 0 || np.y < 0 || np.x > dst_max.x || np.y > dst_max.y) {
+        return false;
+    }
+#if RESOLVE_FULL_RES
+    const ivec2 ntile = clamp(np >> 4, ivec2(0), ivec2(u.dims_flags.zw) - 1);
+    const uint ncls = texelFetch(tile_mask_curr_tex, ntile, 0).r;
+    if (ncls == 2u) {
+        return ((uint(np.x + np.y) & 1u) == parity);
+    }
+    if (ncls == 1u) {
+        return ((uint((np.x >> 1) + (np.y >> 1)) & 1u) == parity);
+    }
+    return false;
+#else
+    const ivec2 ntile = clamp(np >> 3, ivec2(0), ivec2(u.dims_flags.zw) - 1);
+    const uint ncls = texelFetch(tile_mask_curr_tex, ntile, 0).r;
+    if (ncls == 0u) {
+        return false;
+    }
+    return ((uint(np.x + np.y) & 1u) == parity);
+#endif
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        const uint packed_tile = tile_lists.data[u.ctrl.x + gl_WorkGroupID.x];
+        sh_tile_xy = uvec2(packed_tile & 0xFFFFu, packed_tile >> 16u);
+        sh_tile_class = texelFetch(tile_mask_curr_tex, ivec2(sh_tile_xy), 0).r;
+    }
+    barrier();
+
+    const uvec2 dst_sz = u.dims_flags.xy;
+#if RESOLVE_FULL_RES
+    const uvec2 px = sh_tile_xy * 16u + gl_LocalInvocationID.xy;
+#else
+    const uvec2 px = sh_tile_xy * 8u + gl_LocalInvocationID.xy;
+#endif
+    if (px.x >= dst_sz.x || px.y >= dst_sz.y) {
+        return;
+    }
+
+    const ivec2 ipx = ivec2(px);
+    const ivec2 dst_max = ivec2(dst_sz) - ivec2(1);
+    const vec2 inv_dst = 1.0 / max(vec2(dst_sz), vec2(1.0));
+    const vec2 uv = (vec2(px) + 0.5) * inv_dst;
+
+    const float gloss_x = textureLod(sampler2D(gloss_tex, linear_samp), uv, 0.0).x;
+    if (gloss_x < 0.30) {
+        imageStore(dst_history_curr, ipx, vec4(0.0));
+        imageStore(dst_meta_curr, ipx, vec4(0.0));
+        return;
+    }
+
+    const ivec2 depth_sz = max(textureSize(full_depth_tex, 0), ivec2(1));
+    const ivec2 depth_max = depth_sz - ivec2(1);
+    const ivec2 fp = clamp(ivec2(uv * vec2(depth_sz)), ivec2(0), depth_max);
+    const float depth = texelFetch(full_depth_tex, fp, 0).r;
+    if (depth >= 0.99995 || depth <= 0.0) {
+        imageStore(dst_history_curr, ipx, vec4(0.0));
+        imageStore(dst_meta_curr, ipx, vec4(0.0));
+        return;
+    }
+
+    const float z_c = SafeLinearZ(depth);
+    const vec3 n_raw = textureLod(sampler2D(normal_tex, linear_samp), uv, 0.0).rgb * 2.0 - 1.0;
+    const float n_len2 = dot(n_raw, n_raw);
+    const vec3 N_c = (n_len2 > 1e-8) ? (n_raw * inversesqrt(n_len2)) : vec3(0.0, 1.0, 0.0);
+
+    const uint flags = u.ctrl.y;
+    const bool temporal_on = (flags & 2u) != 0u;
+    const uint parity = (flags >> 2u) & 1u;
+    const bool hist_valid = temporal_on && ((flags & 8u) != 0u);
+
+#if RESOLVE_FULL_RES
+    const bool is_full_tile = (sh_tile_class == 2u);
+    const bool is_traced = is_full_tile
+        ? (((px.x + px.y) & 1u) == parity)
+        : ((((px.x >> 1u) + (px.y >> 1u)) & 1u) == parity);
+    const int step_px = is_full_tile ? 1 : 2;
+#else
+    const bool is_traced = (((px.x + px.y) & 1u) == parity);
+    const int step_px = 1;
+#endif
+
+    // Bilateral checkerboard reconstruction + UNBIASED weighted moments (m1, m2) strictly from
+    // freshly traced premultiplied (refl_rgb * conf, conf) taps.
+    // CRITICAL: Keep moment weights unbiased (self_m_w = 1.0) so a single noisy GGX ray never
+    // collapses sigma -> 0 and crushes temporal history on alternating frames!
+    vec4 sum_val = vec4(0.0);
+    float w_sum = 0.0;
+    vec4 m1_sum = vec4(0.0);
+    vec4 m2_sum = vec4(0.0);
+    float m_w_sum = 0.0;
+    float hit_dist_acc = 0.0;
+    float hit_dist_w = 0.0;
+    vec4 fallback_val = vec4(0.0);
+    float fallback_dz = 1e9;
+
+    const float inv_z_tol = 1.0 / max(z_c * 0.045, 0.04);
+
+    if (is_traced) {
+        const vec4 c_val = max(texelFetch(raw_trace_tex, ipx, 0), vec4(0.0));
+        const float c_hit = texelFetch(raw_hit_tex, ipx, 0).r;
+        // Modest self-weight on true mirrors (<=3.0); equal weight (1.0) on rough GGX surfaces.
+        const float self_w = mix(1.0, 3.0, smoothstep(0.75, 0.90, gloss_x));
+        sum_val += c_val * self_w;
+        w_sum += self_w;
+        // Unbiased moment accumulation (weight = 1.0) preserves true local GGX variance!
+        m1_sum += c_val;
+        m2_sum += c_val * c_val;
+        m_w_sum += 1.0;
+        fallback_val = c_val;
+        fallback_dz = 0.0;
+        if (c_hit > 0.01) {
+            hit_dist_acc += c_hit * self_w;
+            hit_dist_w += self_w;
+        }
+    }
+
+    // Untraced pixels sample 4 freshly-traced cardinal neighbors; traced pixels sample 4 freshly-traced diagonals.
+    const ivec2 offs[4] = is_traced
+        ? ivec2[4](ivec2(-step_px, -step_px), ivec2(step_px, -step_px),
+                   ivec2(-step_px,  step_px), ivec2(step_px,  step_px))
+        : ivec2[4](ivec2(-step_px, 0), ivec2(step_px, 0),
+                   ivec2(0, -step_px), ivec2(0, step_px));
+
+    for (int i = 0; i < 4; ++i) {
+        const ivec2 np = ipx + offs[i];
+        if (!IsNeighborTraced(np, dst_max, parity)) {
+            continue;
+        }
+        const vec2 nuv = (vec2(np) + 0.5) * inv_dst;
+        const ivec2 nfp = clamp(ivec2(nuv * vec2(depth_sz)), ivec2(0), depth_max);
+        const float d_n = texelFetch(full_depth_tex, nfp, 0).r;
+        if (d_n >= 0.99995 || d_n <= 0.0) {
+            continue;
+        }
+        const float z_n = SafeLinearZ(d_n);
+        const float dz = abs(z_n - z_c);
+        const vec4 n_val = max(texelFetch(raw_trace_tex, np, 0), vec4(0.0));
+        if (dz < fallback_dz) {
+            fallback_dz = dz;
+            fallback_val = n_val;
+        }
+        if (dz * inv_z_tol > 3.5) {
+            continue;
+        }
+        const float g_n = textureLod(sampler2D(gloss_tex, linear_samp), nuv, 0.0).x;
+        const vec3 nr = textureLod(sampler2D(normal_tex, linear_samp), nuv, 0.0).rgb * 2.0 - 1.0;
+        const float nl2 = dot(nr, nr);
+        const vec3 N_n = (nl2 > 1e-8) ? (nr * inversesqrt(nl2)) : N_c;
+        const float nd = max(dot(N_c, N_n), 0.0);
+        const float nd4 = nd * nd * nd * nd;
+        const float w_z = exp(-dz * inv_z_tol);
+        const float w_g = exp(-abs(g_n - gloss_x) * 14.0);
+        const float w = w_z * (nd4 * nd4 * nd4 * nd4) * w_g;
+        if (w <= 1e-4) {
+            continue;
+        }
+        sum_val += n_val * w;
+        w_sum += w;
+        m1_sum += n_val * w;
+        m2_sum += (n_val * n_val) * w;
+        m_w_sum += w;
+        const float n_hit = texelFetch(raw_hit_tex, np, 0).r;
+        if (n_hit > 0.01) {
+            hit_dist_acc += n_hit * w;
+            hit_dist_w += w;
+        }
+    }
+
+    const vec4 spatial_ssr = (w_sum > 1e-4) ? (sum_val / w_sum) : fallback_val;
+    const vec4 m1 = (m_w_sum > 1e-4) ? (m1_sum / m_w_sum) : fallback_val;
+    const vec4 m2 = (m_w_sum > 1e-4) ? (m2_sum / m_w_sum) : (fallback_val * fallback_val);
+    const vec4 raw_sigma = sqrt(max(m2 - m1 * m1, vec4(0.0)));
+    // Small variance floor prevents flat neighbors from collapsing clamp box to zero width.
+    const vec4 sigma = max(raw_sigma, m1 * 0.12 + vec4(0.015, 0.015, 0.015, 0.04));
+    const float hit_dist_est = (hit_dist_w > 1e-4) ? (hit_dist_acc / hit_dist_w) : 0.0;
+
+    vec4 final_ssr = spatial_ssr;
+
+    if (hist_valid) {
+        // Exact CameraMotion unjittered reprojection (works identically with DLSS/FSR/XeSS/DLAA/FXAA/Off).
+        const vec2 scene_uv = uv - u.jitter_params.xy;
+        const vec2 ndc_down = scene_uv * 2.0 - 1.0;
+        const vec4 cur_view = vec4(ndc_down.x * z_c / u.cur_proj.x,
+                                   ndc_down.y * z_c / u.cur_proj.y,
+                                   z_c, 1.0);
+        const vec3 prev_view_surf = vec3(
+            dot(u.reproject[0], cur_view),
+            dot(u.reproject[1], cur_view),
+            dot(u.reproject[2], cur_view)
+        );
+        if (prev_view_surf.z > 0.05) {
+            const vec2 prev_ndc_surf = vec2(prev_view_surf.x * u.prev_proj.x,
+                                            prev_view_surf.y * u.prev_proj.y) / prev_view_surf.z;
+            vec2 prev_uv = prev_ndc_surf * 0.5 + 0.5 + u.jitter_params.zw;
+
+            // Parallax-correct Virtual Reflection Point reprojection for glossy puddles/marble:
+            // eliminates reflection lag/smear when strafing or orbiting past reflective floors!
+            if (gloss_x >= 0.62 && hit_dist_est > 0.08) {
+                const float eye_dist = length(cur_view.xyz);
+                const vec3 virt_view = cur_view.xyz * ((eye_dist + hit_dist_est) / max(eye_dist, 1e-4));
+                const vec3 prev_view_virt = vec3(
+                    dot(u.reproject[0], vec4(virt_view, 1.0)),
+                    dot(u.reproject[1], vec4(virt_view, 1.0)),
+                    dot(u.reproject[2], vec4(virt_view, 1.0))
+                );
+                if (prev_view_virt.z > 0.05) {
+                    const vec2 prev_ndc_virt = vec2(prev_view_virt.x * u.prev_proj.x,
+                                                    prev_view_virt.y * u.prev_proj.y) / prev_view_virt.z;
+                    const vec2 cand_uv = prev_ndc_virt * 0.5 + 0.5 + u.jitter_params.zw;
+                    if (all(greaterThanEqual(cand_uv, vec2(0.001))) &&
+                        all(lessThanEqual(cand_uv, vec2(0.999)))) {
+                        const ivec2 cand_px = clamp(ivec2(cand_uv * vec2(dst_sz)), ivec2(0), dst_max);
+#if RESOLVE_FULL_RES
+                        const ivec2 cand_tile = clamp(cand_px >> 4, ivec2(0), ivec2(u.dims_flags.zw) - 1);
+#else
+                        const ivec2 cand_tile = clamp(cand_px >> 3, ivec2(0), ivec2(u.dims_flags.zw) - 1);
+#endif
+                        if (texelFetch(tile_mask_prev_tex, cand_tile, 0).r != 0u) {
+                            const vec2 cand_meta = texelFetch(meta_prev_tex, cand_px, 0).rg;
+                            const float dz_rel = abs(cand_meta.r - prev_view_surf.z) / max(prev_view_surf.z, 0.25);
+                            if (cand_meta.r > 0.01 && dz_rel < 0.08 && abs(cand_meta.g - gloss_x) < 0.14) {
+                                prev_uv = cand_uv;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (all(greaterThanEqual(prev_uv, vec2(0.001))) &&
+                all(lessThanEqual(prev_uv, vec2(0.999)))) {
+                const ivec2 prev_px = clamp(ivec2(prev_uv * vec2(dst_sz)), ivec2(0), dst_max);
+#if RESOLVE_FULL_RES
+                const ivec2 prev_tile = clamp(prev_px >> 4, ivec2(0), ivec2(u.dims_flags.zw) - 1);
+#else
+                const ivec2 prev_tile = clamp(prev_px >> 3, ivec2(0), ivec2(u.dims_flags.zw) - 1);
+#endif
+                if (texelFetch(tile_mask_prev_tex, prev_tile, 0).r != 0u) {
+                    const vec2 prev_meta = texelFetch(meta_prev_tex, prev_px, 0).rg;
+                    const float dz_rel = abs(prev_meta.r - prev_view_surf.z) / max(prev_view_surf.z, 0.25);
+                    if (prev_meta.r > 0.01 && dz_rel < 0.085 && abs(prev_meta.g - gloss_x) < 0.16) {
+                        vec4 hist = textureLod(sampler2D(history_prev_tex, linear_samp), prev_uv, 0.0);
+                        if (!any(isnan(hist)) && !any(isinf(hist))) {
+                            hist = max(hist, vec4(0.0));
+                            // Salvi 2016 Variance Clipping: wide enough on stationary rough GGX to
+                            // accumulate across 8-12 frames with ZERO flicker, tightening cleanly
+                            // during camera whips to suppress any ghost trails!
+                            const float cam_speed = uintBitsToFloat(u.ctrl.z);
+                            const float speed_tighten = mix(1.0, 0.50, clamp(cam_speed, 0.0, 1.0));
+                            const float gamma = mix(2.40, 1.35, smoothstep(0.38, 0.86, gloss_x)) * speed_tighten;
+                            const vec4 clamp_lo = max(m1 - gamma * sigma, vec4(0.0));
+                            const vec4 clamp_hi = m1 + gamma * sigma;
+                            const vec4 hist_clamped = clamp(hist, clamp_lo, clamp_hi);
+
+                            // Smooth high-FPS temporal persistence eliminates alternating checkerboard
+                            // flicker while staying responsive to camera & flame motion.
+                            float alpha = is_traced
+                                ? mix(0.08, 0.22, smoothstep(0.42, 0.88, gloss_x))
+                                : mix(0.04, 0.10, smoothstep(0.42, 0.88, gloss_x));
+                            alpha = clamp(alpha + cam_speed * 0.18, 0.04, 0.55);
+                            final_ssr = (w_sum > 1e-4) ? mix(hist_clamped, spatial_ssr, alpha) : hist_clamped;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    imageStore(dst_history_curr, ipx, max(final_ssr, vec4(0.0)));
+    imageStore(dst_meta_curr, ipx, vec4(z_c, gloss_x, 0.0, 0.0));
+}

@@ -57,6 +57,41 @@ public:
         return debug_overlay || for_upscaler;
     }
 
+    void SetSsrCameraTracking(bool enabled) noexcept {
+        track_for_ssr = enabled;
+    }
+
+    [[nodiscard]] bool WantsPassCamera() const noexcept {
+        return Enabled() || track_for_ssr;
+    }
+
+    struct SsrCameraSnapshot {
+        std::array<float, 12> view{};     ///< world to view, 3x4 rows
+        std::array<float, 12> inv_view{}; ///< view to world, 3x4 rows
+        std::array<float, 4> proj{};      ///< x scale, y scale (+y down), z scale, z offset
+        std::array<float, 2> jitter{};    ///< render-pixel jitter (0,0 when upscaler off)
+        bool valid = false;
+    };
+
+    [[nodiscard]] SsrCameraSnapshot SnapshotForSsr() const noexcept {
+        const Camera& cam = pass_has_camera ? pass_camera : current;
+        if (!cam.valid) {
+            return {};
+        }
+        const std::array<float, 2> active_jitter =
+            for_upscaler ? jitter : std::array<float, 2>{0.0f, 0.0f};
+        return {cam.view, cam.inv_view, cam.proj, active_jitter, true};
+    }
+
+    void ResetPassCameraWhenDisabled() noexcept {
+        if (!Enabled()) {
+            pass_has_camera = false;
+            frame_has_camera = false;
+            frame_gbuffer_passes = 0;
+            depth_id = {};
+        }
+    }
+
     [[nodiscard]] bool DebugOverlay() const noexcept {
         return debug_overlay;
     }
@@ -141,6 +176,7 @@ private:
     Runtime& runtime;
     bool debug_overlay = false;
     bool for_upscaler = false;
+    bool track_for_ssr = false;
     vk::UniqueDescriptorSetLayout motion_desc_layout;
     vk::UniquePipelineLayout motion_pipeline_layout;
     vk::UniquePipeline motion_pipeline;

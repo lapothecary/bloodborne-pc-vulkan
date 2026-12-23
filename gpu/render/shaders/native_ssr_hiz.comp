@@ -1,19 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Native Vulkan 1.3 Compute Hi-Z Min-Depth Pyramid Generator (Single-Pass LDS SPD).
-// Builds 5 half..1/32 Min-Z mips from Bloodborne's full-resolution depth buffer in ONE dispatch:
-// each 16x16 workgroup reduces a 64x64 full-res tile into 32x32 (mip 0), 16x16 (mip 1),
-// 8x8 (mip 2), 4x4 (mip 3), and 2x2 (mip 4) using 1.1 KiB LDS (zero bank conflicts).
+// Native Vulkan 1.3 Compute Hi-Z Min-Depth Pyramid + Glossy Tile Classifier (Single-Pass LDS SPD).
+// Builds 5 half..1/32 Min-Z mips from Bloodborne's full-resolution depth buffer AND classifies
+// every 16x16 full-res (= 8x8 half-res) screen tile into:
+//   - Class 0: Dry / Sky (max_gloss < 0.30 || min_depth >= 0.99995) -> completely skipped!
+//   - Class 1: Semi-Rough wet (or Standard mode) -> Half-Res 2x1 Checkerboard indirect dispatch.
+//   - Class 2: Mirror / Puddle / Blood (Ultra + max_gloss >= 0.62) -> Full-Res 2x1 Checkerboard.
+// Each 16x16 workgroup covers 32x32 mip0 (64x64 full-res) = 4x4 SSR tiles in ~2.2 KiB LDS.
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D full_depth_tex;
-layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_mip0;
-layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip1;
-layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip2;
-layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip3;
-layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_mip4;
+layout(set = 0, binding = 1) uniform texture2D gloss_tex;
+layout(set = 0, binding = 2) uniform sampler linear_samp;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip0;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip1;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_mip2;
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D dst_mip3;
+layout(set = 0, binding = 7, r32f) uniform writeonly image2D dst_mip4;
+layout(set = 0, binding = 8, r8ui) uniform writeonly uimage2D dst_tile_mask;
+layout(set = 0, binding = 9, std430) buffer SsrIndirectBuf {
+    uint full_x;
+    uint full_y;
+    uint full_z;
+    uint full_pad;
+    uint half_x;
+    uint half_y;
+    uint half_z;
+    uint half_pad;
+    uint active_x;
+    uint active_y;
+    uint active_z;
+    uint active_pad;
+} indirect;
+layout(set = 0, binding = 10, std430) writeonly buffer SsrTileListBuf {
+    uint data[];
+} tile_lists;
 
 layout(push_constant) uniform SsrHiZPush {
     uvec2 mip0_size;
@@ -21,15 +44,23 @@ layout(push_constant) uniform SsrHiZPush {
     uvec2 mip2_size;
     uvec2 mip3_size;
     uvec2 mip4_size;
-    uint gen_mips; // 1..5
-    uint pad0;
+    uvec2 tile_dims;      // (ceil(full_w/16), ceil(full_h/16))
+    uint gen_mips;        // 1..5
+    uint flags;           // bit 0: ultra_mode
+    uint half_list_off;   // uint offset in tile_lists for Class 1 (half-res) tiles
+    uint active_list_off; // uint offset in tile_lists for all active (Class 1 | 2) tiles
 } pc;
 
-shared float lds[16][17];
+shared float lds_depth[16][17];
+shared float lds_gloss[16][17];
 
-float SampleMin2x2(uvec2 p0, ivec2 src_sz, vec2 scale) {
-    // Map logical mip0 pixel (2x2 full-res block) cleanly onto full_depth_tex dimensions so
-    // reduced upscaler proxies and odd resolutions stay 100% conservative (min depth).
+float SampleMinDepth2x2(uvec2 p0, ivec2 src_sz, vec2 scale, bool exact_2x, vec2 inv_src) {
+    if (exact_2x) {
+        // Exact 2x downscale: 1 hardware textureGather fetches all 4 texels of the 2x2 block.
+        const vec2 uv_c = (vec2(p0) * 2.0 + 1.0) * inv_src;
+        const vec4 g = textureGather(sampler2D(full_depth_tex, linear_samp), uv_c, 0);
+        return min(min(g.x, g.y), min(g.z, g.w));
+    }
     const ivec2 src_max = max(src_sz - ivec2(1), ivec2(0));
     const vec2 f0 = vec2(p0) * scale;
     const ivec2 c0 = clamp(ivec2(f0), ivec2(0), src_max);
@@ -43,6 +74,13 @@ float SampleMin2x2(uvec2 p0, ivec2 src_sz, vec2 scale) {
     return min(min(d0, d1), min(d2, d3));
 }
 
+float SampleMaxGloss2x2(uvec2 p0, vec2 inv_mip0) {
+    // textureGather at half-res texel center reads the 2x2 full-res gloss quad in 1 HW op.
+    const vec2 uv_c = (vec2(p0) + 0.5) * inv_mip0;
+    const vec4 g = textureGather(sampler2D(gloss_tex, linear_samp), uv_c, 0);
+    return max(max(g.x, g.y), max(g.z, g.w));
+}
+
 void main() {
     const uint lx = gl_LocalInvocationID.x;
     const uint ly = gl_LocalInvocationID.y;
@@ -50,18 +88,21 @@ void main() {
 
     const ivec2 src_sz = max(textureSize(full_depth_tex, 0), ivec2(1));
     const vec2 scale = vec2(src_sz) / max(vec2(pc.mip0_size), vec2(1.0));
+    const bool exact_2x = (src_sz == ivec2(pc.mip0_size) * 2);
+    const vec2 inv_src = 1.0 / vec2(src_sz);
+    const vec2 inv_mip0 = 1.0 / max(vec2(pc.mip0_size), vec2(1.0));
 
-    // Mip 0: 32x32 per workgroup (2x2 per thread).
+    // Mip 0: 32x32 half-res per workgroup (2x2 half-res = 4x4 full-res per thread).
     const uvec2 base0 = wg * 32u + uvec2(lx * 2u, ly * 2u);
     const uvec2 p00 = min(base0 + uvec2(0u, 0u), pc.mip0_size - 1u);
     const uvec2 p10 = min(base0 + uvec2(1u, 0u), pc.mip0_size - 1u);
     const uvec2 p01 = min(base0 + uvec2(0u, 1u), pc.mip0_size - 1u);
     const uvec2 p11 = min(base0 + uvec2(1u, 1u), pc.mip0_size - 1u);
 
-    const float d00 = SampleMin2x2(p00, src_sz, scale);
-    const float d10 = SampleMin2x2(p10, src_sz, scale);
-    const float d01 = SampleMin2x2(p01, src_sz, scale);
-    const float d11 = SampleMin2x2(p11, src_sz, scale);
+    const float d00 = SampleMinDepth2x2(p00, src_sz, scale, exact_2x, inv_src);
+    const float d10 = SampleMinDepth2x2(p10, src_sz, scale, exact_2x, inv_src);
+    const float d01 = SampleMinDepth2x2(p01, src_sz, scale, exact_2x, inv_src);
+    const float d11 = SampleMinDepth2x2(p11, src_sz, scale, exact_2x, inv_src);
 
     if (base0.x < pc.mip0_size.x && base0.y < pc.mip0_size.y) {
         imageStore(dst_mip0, ivec2(base0), vec4(d00, 0.0, 0.0, 0.0));
@@ -76,32 +117,80 @@ void main() {
         imageStore(dst_mip0, ivec2(base0 + uvec2(1u, 1u)), vec4(d11, 0.0, 0.0, 0.0));
     }
 
-    if (pc.gen_mips < 2u) {
-        return;
+    // Mip 1: 16x16 per workgroup (register reduction) + 4x4 full-res max gloss for tile classify.
+    const float v1 = min(min(d00, d10), min(d01, d11));
+    const float g00 = (d00 < 0.99995) ? SampleMaxGloss2x2(p00, inv_mip0) : 0.0;
+    const float g10 = (d10 < 0.99995) ? SampleMaxGloss2x2(p10, inv_mip0) : 0.0;
+    const float g01 = (d01 < 0.99995) ? SampleMaxGloss2x2(p01, inv_mip0) : 0.0;
+    const float g11 = (d11 < 0.99995) ? SampleMaxGloss2x2(p11, inv_mip0) : 0.0;
+    const float g1 = max(max(g00, g10), max(g01, g11));
+
+    if (pc.gen_mips >= 2u) {
+        const uvec2 p1 = wg * 16u + uvec2(lx, ly);
+        if (p1.x < pc.mip1_size.x && p1.y < pc.mip1_size.y) {
+            imageStore(dst_mip1, ivec2(p1), vec4(v1, 0.0, 0.0, 0.0));
+        }
     }
 
-    // Mip 1: 16x16 per workgroup (register reduction).
-    const float v1 = min(min(d00, d10), min(d01, d11));
-    const uvec2 p1 = wg * 16u + uvec2(lx, ly);
-    if (p1.x < pc.mip1_size.x && p1.y < pc.mip1_size.y) {
-        imageStore(dst_mip1, ivec2(p1), vec4(v1, 0.0, 0.0, 0.0));
-    }
-    lds[ly][lx] = v1;
+    lds_depth[ly][lx] = v1;
+    lds_gloss[ly][lx] = g1;
     barrier();
+
+    // All reads of Mip-1 lds_depth / lds_gloss happen strictly BEFORE any writes to lds_depth!
+    // 1) 4x4 SSR Tile Classification (16x16 full-res = 8x8 half-res = 4x4 Mip-1 cells per tile).
+    if ((lx & 3u) == 0u && (ly & 3u) == 0u) {
+        const uvec2 tile_xy = wg * 4u + uvec2(lx >> 2u, ly >> 2u);
+        if (tile_xy.x < pc.tile_dims.x && tile_xy.y < pc.tile_dims.y) {
+            float tile_min_d = 1.0;
+            float tile_max_g = 0.0;
+            for (uint dy = 0u; dy < 4u; ++dy) {
+                for (uint dx = 0u; dx < 4u; ++dx) {
+                    tile_min_d = min(tile_min_d, lds_depth[ly + dy][lx + dx]);
+                    tile_max_g = max(tile_max_g, lds_gloss[ly + dy][lx + dx]);
+                }
+            }
+            uint tile_class = 0u;
+            if (tile_min_d < 0.99995 && tile_max_g >= 0.30) {
+                if ((pc.flags & 1u) != 0u && tile_max_g >= 0.54) {
+                    tile_class = 2u; // Mirror / puddle / wet stone tile (Full-Res 2x1 checkerboard in Ultra)
+                } else {
+                    tile_class = 1u; // Semi-rough tile (or Standard mode: Half-Res 2x1 checkerboard)
+                }
+            }
+            imageStore(dst_tile_mask, ivec2(tile_xy), uvec4(tile_class, 0u, 0u, 0u));
+            const uint packed_tile = (tile_xy.y << 16u) | tile_xy.x;
+            if (tile_class == 2u) {
+                const uint idx = atomicAdd(indirect.full_x, 1u);
+                tile_lists.data[idx] = packed_tile;
+            } else if (tile_class == 1u) {
+                const uint idx = atomicAdd(indirect.half_x, 1u);
+                tile_lists.data[pc.half_list_off + idx] = packed_tile;
+            }
+            if (tile_class != 0u) {
+                const uint idx = atomicAdd(indirect.active_x, 1u);
+                tile_lists.data[pc.active_list_off + idx] = packed_tile;
+            }
+        }
+    }
 
     if (pc.gen_mips < 3u) {
         return;
     }
 
-    // Mip 2: 8x8 per workgroup.
+    // 2) Mip 2: 8x8 per workgroup — compute into register BEFORE barrier so tile leaders finish reading.
+    float v2 = 1.0;
     if (lx < 8u && ly < 8u) {
-        const float v2 = min(min(lds[ly * 2u][lx * 2u], lds[ly * 2u][lx * 2u + 1u]),
-                             min(lds[ly * 2u + 1u][lx * 2u], lds[ly * 2u + 1u][lx * 2u + 1u]));
+        v2 = min(min(lds_depth[ly * 2u][lx * 2u], lds_depth[ly * 2u][lx * 2u + 1u]),
+                 min(lds_depth[ly * 2u + 1u][lx * 2u], lds_depth[ly * 2u + 1u][lx * 2u + 1u]));
         const uvec2 p2 = wg * 8u + uvec2(lx, ly);
         if (p2.x < pc.mip2_size.x && p2.y < pc.mip2_size.y) {
             imageStore(dst_mip2, ivec2(p2), vec4(v2, 0.0, 0.0, 0.0));
         }
-        lds[ly][lx] = v2;
+    }
+    barrier();
+
+    if (lx < 8u && ly < 8u) {
+        lds_depth[ly][lx] = v2;
     }
     barrier();
 
@@ -111,13 +200,13 @@ void main() {
 
     // Mip 3: 4x4 per workgroup.
     if (lx < 4u && ly < 4u) {
-        const float v3 = min(min(lds[ly * 2u][lx * 2u], lds[ly * 2u][lx * 2u + 1u]),
-                             min(lds[ly * 2u + 1u][lx * 2u], lds[ly * 2u + 1u][lx * 2u + 1u]));
+        const float v3 = min(min(lds_depth[ly * 2u][lx * 2u], lds_depth[ly * 2u][lx * 2u + 1u]),
+                             min(lds_depth[ly * 2u + 1u][lx * 2u], lds_depth[ly * 2u + 1u][lx * 2u + 1u]));
         const uvec2 p3 = wg * 4u + uvec2(lx, ly);
         if (p3.x < pc.mip3_size.x && p3.y < pc.mip3_size.y) {
             imageStore(dst_mip3, ivec2(p3), vec4(v3, 0.0, 0.0, 0.0));
         }
-        lds[ly][lx] = v3;
+        lds_depth[ly][lx] = v3;
     }
     barrier();
 
@@ -127,8 +216,8 @@ void main() {
 
     // Mip 4: 2x2 per workgroup.
     if (lx < 2u && ly < 2u) {
-        const float v4 = min(min(lds[ly * 2u][lx * 2u], lds[ly * 2u][lx * 2u + 1u]),
-                             min(lds[ly * 2u + 1u][lx * 2u], lds[ly * 2u + 1u][lx * 2u + 1u]));
+        const float v4 = min(min(lds_depth[ly * 2u][lx * 2u], lds_depth[ly * 2u][lx * 2u + 1u]),
+                             min(lds_depth[ly * 2u + 1u][lx * 2u], lds_depth[ly * 2u + 1u][lx * 2u + 1u]));
         const uvec2 p4 = wg * 2u + uvec2(lx, ly);
         if (p4.x < pc.mip4_size.x && p4.y < pc.mip4_size.y) {
             imageStore(dst_mip4, ivec2(p4), vec4(v4, 0.0, 0.0, 0.0));

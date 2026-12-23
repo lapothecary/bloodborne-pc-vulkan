@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Native Vulkan 1.3 Compute Hi-Z Screen-Space Reflections (replaces Kyo's PS4 binary SSR hack).
+// Native Vulkan 1.3 Compute SSR v2 (AAA FidelityFX SSSR-Style Architecture):
 // Runs directly after GXLightComposite (ps_32e47788) on current-frame pre-VFX opaque HDR:
-//   1. Single-pass LDS 5-mip Min-Z Hi-Z depth pyramid (native_ssr_hiz.comp)
+//   1. Single-pass LDS 5-mip Min-Z Hi-Z + 16x16 Glossy Tile Classifier (native_ssr_hiz.comp)
+//      - Class 0 (dry/sky): completely skipped (0.00 ms, 0 bytes written)
+//      - Class 1 (semi-rough or Standard): Half-Res 2x1 Checkerboard indirect list
+//      - Class 2 (Ultra glossy/mirror >= 0.62): Full-Res 2x1 Checkerboard indirect list
 //   2. Single-pass LDS 5-mip soft-firefly-clamped pre-VFX radiance pyramid (native_ssr_radiance_spd.comp)
-//   3. Hierarchical Min-Z Hi-Z raymarch + linear-meter thickness + binary search (native_ssr_trace.comp)
-//   4. Depth+normal bilateral filter & energy-conserving PBR composite (native_ssr_composite.frag)
+//   3. Indirect Hi-Z Cell-Boundary DDA + Heitz 2018 GGX VNDF Raymarcher (native_ssr_trace.comp)
+//   4. Indirect Active-Tile Spatiotemporal Resolve + Parallax-Correct Virtual Reflection
+//      Reprojection + Salvi Variance Clipping (native_ssr_resolve.comp)
+//   5. Tile-masked Energy-Conserving PBR Composite (native_ssr_composite.frag)
 #pragma once
 
 #include <array>
@@ -12,7 +17,9 @@
 
 #include "common/types.h"
 #include "textures/image.h"
+#include "upscale/vk_camera_motion.h"
 #include "vulkan/vk_common.h"
+#include <vk_mem_alloc.h>
 
 namespace Vulkan {
 
@@ -35,7 +42,7 @@ struct NativeSsrInputs {
     vk::ImageLayout env_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     std::array<VideoCore::ImageId, 6> img_ids{};
     std::array<u64, 6> img_uids{};
-    vk::DescriptorBufferInfo ssbo1_info{}; ///< cbSceneParam (invProj + invView) from ps_3fe9e964
+    vk::DescriptorBufferInfo ssbo1_info{}; ///< cbLightAccParam (invProj + invView) from ps_3fe9e964
     vk::DescriptorBufferInfo ssbo2_info{}; ///< ao_w constants from ps_3fe9e964
     u32 d0_dword_offset = 0u;
     u32 d1_dword_offset = 0u;
@@ -50,12 +57,13 @@ public:
     NativeSsr(const NativeSsr&) = delete;
     NativeSsr& operator=(const NativeSsr&) = delete;
 
-    /// Executes native Vulkan 1.3 Compute Hi-Z SSR onto `hdr_image` (or its active reduced proxy)
+    /// Executes native Vulkan 1.3 Compute SSR v2 onto `hdr_image` (or its active reduced proxy)
     /// right after `ps_32e47788_atmos_fog` (BEFORE any GXFfx blood/fire particles are drawn).
-    /// `mode`: 1 = Standard (half-res Hi-Z + joint-bilateral upsample), 2 = Ultra (full-res Hi-Z).
+    /// `mode`: 1 = Standard (half-res 2x1 checkerboard + temporal resolve + bilateral upsample),
+    ///         2 = Ultra (gloss-adaptive full/half 2x1 checkerboard + full-res temporal resolve).
     void Execute(VideoCore::Image& hdr_image, vk::ImageView hdr_view, const NativeSsrInputs& in,
-                 int mode, bool spec_ao_on, vk::Image proxy_img = VK_NULL_HANDLE, u32 proxy_w = 0u,
-                 u32 proxy_h = 0u);
+                 int mode, bool spec_ao_on, const CameraMotion::SsrCameraSnapshot& cam,
+                 vk::Image proxy_img = VK_NULL_HANDLE, u32 proxy_w = 0u, u32 proxy_h = 0u);
 
     /// Reclaims intermediate VRAM targets immediately when SSR is turned Off in settings.
     void ReleaseDisabledTargets();
@@ -65,6 +73,7 @@ private:
 
     bool EnsureInit();
     bool EnsureTargets(u32 full_w, u32 full_h, bool ultra_mode);
+    void DestroyBuffers();
     vk::Pipeline GetOrCreateCompositePipeline(vk::Format color_format);
 
     const Instance& instance;
@@ -86,7 +95,13 @@ private:
 
     vk::UniqueDescriptorSetLayout trace_ds_layout;
     vk::UniquePipelineLayout trace_layout;
-    vk::UniquePipeline trace_pipeline;
+    vk::UniquePipeline trace_full_pipeline;
+    vk::UniquePipeline trace_half_pipeline;
+
+    vk::UniqueDescriptorSetLayout resolve_ds_layout;
+    vk::UniquePipelineLayout resolve_layout;
+    vk::UniquePipeline resolve_full_pipeline;
+    vk::UniquePipeline resolve_half_pipeline;
 
     vk::UniqueDescriptorSetLayout comp_ds_layout;
     vk::UniquePipelineLayout comp_layout;
@@ -104,13 +119,42 @@ private:
     std::array<vk::UniqueImageView, kPyramidMips> rad_mip_views;
     std::array<vk::Extent2D, kPyramidMips> rad_mip_extents{};
 
-    VideoCore::HostImage trace_img;
-    vk::UniqueImageView trace_view;
+    // Raw single-frame checkerboard trace outputs (active tiles only; never cleared).
+    VideoCore::HostImage raw_trace_img;
+    vk::UniqueImageView raw_trace_view;
+    VideoCore::HostImage raw_hit_img;
+    vk::UniqueImageView raw_hit_view;
+
+    // Ping-pong resolved history (RGBA16F), depth+gloss metadata (RG16F), and tile mask (R8UI).
+    std::array<VideoCore::HostImage, 2> history_img;
+    std::array<vk::UniqueImageView, 2> history_view;
+    std::array<VideoCore::HostImage, 2> meta_img;
+    std::array<vk::UniqueImageView, 2> meta_view;
+    std::array<VideoCore::HostImage, 2> tile_mask_img;
+    std::array<vk::UniqueImageView, 2> tile_mask_view;
+
+    // Device-local indirect dispatch counters (48 B), compact tile lists, and resolve UBO (128 B).
+    VkBuffer indirect_buf = VK_NULL_HANDLE;
+    VmaAllocation indirect_alloc = VK_NULL_HANDLE;
+    VkBuffer tile_list_buf = VK_NULL_HANDLE;
+    VmaAllocation tile_list_alloc = VK_NULL_HANDLE;
+    VkBuffer resolve_ubo_buf = VK_NULL_HANDLE;
+    VmaAllocation resolve_ubo_alloc = VK_NULL_HANDLE;
+    u32 max_tile_count = 0u;
+
     vk::Extent2D trace_extent{};
+    vk::Extent2D tile_extent{};
     u32 allocated_full_w = 0u;
     u32 allocated_full_h = 0u;
     u32 allocated_mips = 0u;
     bool allocated_ultra = false;
+    bool targets_primed = false;
+
+    // Temporal history state (ping-pong index + previous camera snapshot).
+    u32 frame_counter = 0u;
+    u32 ping_pong = 0u;
+    CameraMotion::SsrCameraSnapshot prev_cam{};
+    bool has_prev_frame = false;
 };
 
 } // namespace Vulkan

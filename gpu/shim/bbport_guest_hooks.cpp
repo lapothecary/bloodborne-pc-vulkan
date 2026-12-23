@@ -2124,14 +2124,71 @@ void PS4_SYSV_ABI UrnResidentFxBreakHook(u64 /*user*/, const Core::GuestRegister
     *fx_flags = static_cast<u8>((*fx_flags & ~0x02u) | 0x01u);
 }
 
-void PS4_SYSV_ABI UrnFxrTuneHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
-    if (!BbSettings::Get().urn_incense_fix.load(std::memory_order_relaxed)) {
+inline bool TorchInstantExtinguishEnabled() noexcept {
+    static const bool v = []() noexcept -> bool {
+        if (const char* env = std::getenv("BB_TORCH_INSTANT_EXTINGUISH"); env && env[0] == '0') {
+            return false;
+        }
+        return true;
+    }();
+    return v;
+}
+
+inline u32 TorchFadeOutFrames() noexcept {
+    static const u32 v = []() noexcept -> u32 {
+        if (const char* env = std::getenv("BB_TORCH_FADEOUT_FRAMES"); env && env[0] != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(env, &end, 10);
+            if (end != env && parsed >= 0 && parsed <= 30) {
+                return static_cast<u32>(parsed);
+            }
+        }
+        // Vanilla f000021051.fxr prop[29] = 30 frames (1.00 s linear fade-out) vs 0.50 s equip fade-in.
+        // 10 frames (0.333 s linear) perceptually matches the 0.50 s sRGB fade-in curve cleanly without
+        // either hanging in mid-air or snapping off like an electric bulb.
+        return 10u;
+    }();
+    return v;
+}
+
+std::atomic<bool> g_fxr_load_hook_installed{false};
+std::atomic<bool> g_torch_fxr_fade_logged{false};
+
+void PS4_SYSV_ABI FxrLoadTuneHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rdi < 0x10000ull) {
         return;
     }
-    if (!r || r->rdi < 0x10000ull || (r->rsi & 0xFFFFFFFFull) != 16600ull) {
-        return;
-    }
+    const u32 sz = static_cast<u32>(r->rsi & 0xFFFFFFFFull);
     auto* buf = reinterpret_cast<u8*>(r->rdi);
+
+    // 1. Matched Torch PointLight fade-out (f000021051.fxr, 62,872 B):
+    //    PointLight action prop[29] (@0x44b0, tid=1 int const at +8 = 0x44b8) is loaded into
+    //    FFXPointLightAction::m_fadeOutFrames (+0xac) and passed to LightManager::FadeOutAndReleaseLight
+    //    (0x2301fa0 -> 0xee5920) as `frames * (1/30 s)` on dtor (0xf1e5e0 / 0xf1e630).
+    //    Vanilla sets 30 frames (1.00 s) — 2x slower than the 0.50 s equip fade-in (prop[0]/[1]).
+    //    Tuning prop[29] to 10 frames (0.333 s) matches the perceived equip fade-in curve smoothly
+    //    without hanging in mid-air or snapping off like a light switch.
+    if (sz == 62872u && TorchInstantExtinguishEnabled()) {
+        const u32 magic = *reinterpret_cast<const u32*>(buf + 0x00u);
+        const u32 fxr_id = *reinterpret_cast<const u32*>(buf + 0x38u);
+        const u32 p29_tid = *reinterpret_cast<const u32*>(buf + 0x44b0u);
+        auto* p29_val = reinterpret_cast<u32*>(buf + 0x44b8u);
+        if (magic == 0x00525846u && fxr_id == 21051u && p29_tid == 1u && *p29_val == 30u) {
+            const u32 target_frames = TorchFadeOutFrames();
+            *p29_val = target_frames;
+            if (!g_torch_fxr_fade_logged.exchange(true, std::memory_order_relaxed)) {
+                std::printf("[TorchFx] Patched f000021051.fxr PointLight fadeOutFrames 30 -> %u "
+                            "(%.2fs smooth extinguish)\n",
+                            target_frames, double(target_frames) / 30.0);
+            }
+        }
+        return;
+    }
+
+    // 2. Optional Built-in Patch: Incense Urns Fix (f000924100.fxr, 16,600 B, default OFF).
+    if (sz != 16600u || !BbSettings::Get().urn_incense_fix.load(std::memory_order_relaxed)) {
+        return;
+    }
     const u32 magic = *reinterpret_cast<const u32*>(buf + 0x00u);
     const u32 fxr_id = *reinterpret_cast<const u32*>(buf + 0x38u);
     const float life0 = *reinterpret_cast<const float*>(buf + 0x21b0u);
@@ -2182,9 +2239,23 @@ void PS4_SYSV_ABI UrnFxrTuneHook(u64 /*user*/, const Core::GuestRegisterSnapshot
     write_f(0x2124u, 0.32f);
 }
 
+bool EnsureFxrLoadTuneHookInstalled() {
+    if (g_fxr_load_hook_installed.load(std::memory_order_acquire)) {
+        return true;
+    }
+    // 0x2ac9370 (FXR_Load): push rbp; mov rbp, rsp; push r15 (6 bytes, zero rel branches)
+    constexpr std::array<u8, 6> fxr_load_code{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+    const bool ok = Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x2ac9370ull),
+                                               fxr_load_code, 0, FxrLoadTuneHook);
+    if (ok) {
+        g_fxr_load_hook_installed.store(true, std::memory_order_release);
+    }
+    return ok;
+}
+
 bool InstallUrnResidentFxHook() {
     if (!BbSettings::Get().urn_incense_fix.load(std::memory_order_relaxed)) {
-        return false; // default OFF: zero hooks installed, 100% vanilla PS4 urns & FXR
+        return false; // default OFF: zero urn hooks installed, 100% vanilla PS4 urns
     }
     // 0x1d5610d (ResidentFxHelper::AttachResidentFx): cmp ebx, 0x7fffffff
     constexpr std::array<u8, 6> attach_code{0x81, 0xfb, 0xff, 0xff, 0xff, 0x7f};
@@ -2196,10 +2267,7 @@ bool InstallUrnResidentFxHook() {
         constexpr std::array<u8, 6> break_code{0x48, 0x8b, 0x3b, 0x48, 0x85, 0xff};
         (void)Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x1d563bcull),
                                          break_code, 0, UrnResidentFxBreakHook);
-        // 0x2ac9370 (FXR_Load): push rbp; mov rbp, rsp; push r15 (6 bytes, zero rel branches)
-        constexpr std::array<u8, 6> fxr_load_code{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
-        (void)Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x2ac9370ull),
-                                         fxr_load_code, 0, UrnFxrTuneHook);
+        (void)EnsureFxrLoadTuneHookInstalled();
     }
     return ok_attach;
 }
@@ -3460,8 +3528,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
         const float dist_fade =
             c.is_player_held ? 1.0f : std::clamp((24.0f - c.d_player) / 8.0f, 0.0f, 1.0f);
+        const float luma_fade =
+            c.is_player_held ? std::clamp((c.diff_luma - 0.16f) / 0.28f, 0.0f, 1.0f) : 1.0f;
         const float target_strength = c.is_player_held ? 0.90f : 0.86f;
-        const float final_strength = target_strength * s.promo_fade * dist_fade;
+        const float final_strength = target_strength * s.promo_fade * dist_fade * luma_fade;
         if (final_strength <= 0.01f) {
             continue;
         }
@@ -3929,6 +3999,208 @@ bool InstallDynamicShadowHooks() {
                     int(ok_walign), int(ok_fcull));
     }
     return ok_pool && ok_pre;
+}
+
+// =================================================================================================
+// Instant Torch Extinguish on Unequip / Hide (ChrWeaponSfxNode, BB_TORCH_INSTANT_EXTINGUISH)
+//   - Torch (20100000) and Hunter's Torch (20000000) attach SpEffectParam[404] -> SpEffectVfxParam[158]
+//     (effectType = 2 left-hand weapon SFX, midstSfxId = 21051 -> f000021051.fxr).
+//   - Vanilla ChrWeaponSfxNode (vtable 0x532f840, shared with Fire/Bolt Paper buffs) terminates weapon
+//     FX via StopEmit (flag 0x1) instead of KillImmediate (flag 0x2). Because f000021051.fxr has 0.5 s
+//     flame emitters + an attached FFX point light, unequipping or 2-handing away the Torch leaves its
+//     fire, point light, and Enhanced dynamic shadows floating in mid-air for ~0.5 s after the torch
+//     model disappears.
+//   - Upgrading ONLY Torch SFX (21051) from StopEmit (0x1) -> KillImmediate (0x2) at all 3 termination
+//     sites extinguishes flame, point light, and dynamic shadows on the exact frame the Torch vanishes,
+//     while leaving Fire/Bolt Paper, Empty Phantasm Shell, Boom Hammer, and Hand Lantern 100% vanilla.
+// =================================================================================================
+inline bool IsTorchWeaponSfxId(u32 sfx_id) noexcept {
+    return sfx_id == 21051u || sfx_id == 100021051u || sfx_id == 103021051u;
+}
+
+std::atomic<bool> g_torch_extinguish_logged{false};
+std::atomic<u64> g_last_torch_extinguish_us{0};
+
+struct FadingTorchLightTrack {
+    u64 light_ptr = 0;
+    float rel[3]{};
+    u64 expire_us = 0;
+};
+std::mutex g_fading_torch_mtx;
+std::array<FadingTorchLightTrack, 4> g_fading_torch_lights{};
+
+inline void PromoteTorchFxStopToImmediateKill(u64 fx_addr) noexcept {
+    if (fx_addr < 0x10000ull) {
+        return;
+    }
+    auto* fx_flags = reinterpret_cast<u8*>(fx_addr + 0x10ull);
+    *fx_flags = static_cast<u8>((*fx_flags & ~0x01u) | 0x02u);
+    g_last_torch_extinguish_us.store(SteadyNowUsDyn(), std::memory_order_release);
+    if (!g_torch_extinguish_logged.exchange(true, std::memory_order_relaxed)) {
+        std::printf("[TorchFx] Instant extinguish active (Torch SFX 21051 StopEmit -> KillImmediate)\n");
+    }
+}
+
+void PS4_SYSV_ABI TorchLightFadeRegisterHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->r15 < 0x10000ull || !TorchInstantExtinguishEnabled()) {
+        return;
+    }
+    const u64 now_us = SteadyNowUsDyn();
+    const u64 last_ext = g_last_torch_extinguish_us.load(std::memory_order_acquire);
+    if (last_ext == 0ull || now_us < last_ext || (now_us - last_ext) > 250000ull) {
+        return;
+    }
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (!ReadLocalPlayerPhysicsPosForHooks(px, py, pz)) {
+        return;
+    }
+    float lpos[3]{};
+    float ldiff[3]{};
+    std::memcpy(lpos, reinterpret_cast<const void*>(r->r15 + 0x110ull), sizeof(lpos));
+    std::memcpy(ldiff, reinterpret_cast<const void*>(r->r15 + 0x70ull), sizeof(ldiff));
+    if (!std::isfinite(lpos[0]) || !std::isfinite(lpos[1]) || !std::isfinite(lpos[2])) {
+        return;
+    }
+    const float dx = lpos[0] - px;
+    const float dy = lpos[1] - py;
+    const float dz = lpos[2] - pz;
+    const float horiz_d = std::sqrt(dx * dx + dz * dz);
+    const bool is_warm = (ldiff[0] > ldiff[2] * 1.18f) && (ldiff[0] >= ldiff[1] * 0.85f);
+    if (!is_warm || horiz_d > 1.65f || dy < -0.25f || dy > 2.50f) {
+        return;
+    }
+    std::scoped_lock lk{g_fading_torch_mtx};
+    size_t dst = 0;
+    u64 oldest = ~0ull;
+    for (size_t i = 0; i < g_fading_torch_lights.size(); ++i) {
+        auto& e = g_fading_torch_lights[i];
+        if (e.light_ptr == r->r15 || e.light_ptr == 0ull || now_us > e.expire_us) {
+            dst = i;
+            break;
+        }
+        if (e.expire_us < oldest) {
+            oldest = e.expire_us;
+            dst = i;
+        }
+    }
+    g_fading_torch_lights[dst] = {r->r15, {dx, dy, dz}, now_us + 1500000ull};
+}
+
+void PS4_SYSV_ABI TorchLightFadeFollowHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->r13 < 0x10000ull || !TorchInstantExtinguishEnabled()) {
+        return;
+    }
+    // LightManager::UpdateFadeOut (0xee5560): r13 = FadeEntry* (+0x24 = remaining_sec, +0x28 = GXPointLight*).
+    const u64 light_ptr = *reinterpret_cast<const u64*>(r->r13 + 0x28ull);
+    if (light_ptr < 0x10000ull) {
+        return;
+    }
+    const float rem = *reinterpret_cast<const float*>(r->r13 + 0x24ull);
+    const u64 now_us = SteadyNowUsDyn();
+    float rel[3]{};
+    bool matched = false;
+    {
+        std::scoped_lock lk{g_fading_torch_mtx};
+        for (auto& e : g_fading_torch_lights) {
+            if (e.light_ptr != light_ptr) {
+                continue;
+            }
+            if (rem <= 0.0f || now_us > e.expire_us) {
+                e.light_ptr = 0ull;
+                return;
+            }
+            rel[0] = e.rel[0];
+            rel[1] = e.rel[1];
+            rel[2] = e.rel[2];
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) {
+        return;
+    }
+    if (*reinterpret_cast<const u8*>(light_ptr + 0xc4ull) != 0u) {
+        return;
+    }
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (!ReadLocalPlayerPhysicsPosForHooks(px, py, pz)) {
+        return;
+    }
+    float old_pos[3]{};
+    std::memcpy(old_pos, reinterpret_cast<const void*>(light_ptr + 0x110ull), sizeof(old_pos));
+    const float nx = px + rel[0];
+    const float ny = py + rel[1];
+    const float nz = pz + rel[2];
+    const float step2 = (nx - old_pos[0]) * (nx - old_pos[0]) +
+                        (ny - old_pos[1]) * (ny - old_pos[1]) +
+                        (nz - old_pos[2]) * (nz - old_pos[2]);
+    if (std::isfinite(step2) && step2 < 25.0f) {
+        const float new_pos[3] = {nx, ny, nz};
+        std::memcpy(reinterpret_cast<void*>(light_ptr + 0x110ull), new_pos, sizeof(new_pos));
+    }
+}
+
+void PS4_SYSV_ABI TorchWeaponSfxDtorHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->r15 < 0x10000ull || !TorchInstantExtinguishEnabled()) {
+        return;
+    }
+    // ChrWeaponSfxNode::~ChrWeaponSfxNode (0x18b4a90): 4 dummy-poly slots at +0x40/+0x60/+0x80/+0xa0,
+    // each storing sfx_id (u32 +0x00) and FxInstance* (u64 +0x10). At 0x18b4b31, vanilla just set
+    // StopEmit (0x1) on all 4 slots and has not yet released refcounts or cleared slot pointers.
+    for (u64 k = 0; k < 4ull; ++k) {
+        const u64 slot_base = r->r15 + 0x40ull + k * 0x20ull;
+        const u32 sfx_id = *reinterpret_cast<const u32*>(slot_base);
+        if (!IsTorchWeaponSfxId(sfx_id)) {
+            continue;
+        }
+        const u64 fx_addr = *reinterpret_cast<const u64*>(slot_base + 0x10ull);
+        PromoteTorchFxStopToImmediateKill(fx_addr);
+    }
+}
+
+void PS4_SYSV_ABI TorchWeaponSfxSlotStopHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->r9 < 0x10000ull || r->rax < 0x10000ull || !TorchInstantExtinguishEnabled()) {
+        return;
+    }
+    // ChrWeaponSfxNode::UpdateSlot (0x18b4ff1 & 0x18b50e2): runs immediately after vanilla set
+    // StopEmit (0x1) on rax (FxInstance*) and immediately before `mov dword ptr [r9], -1` clears
+    // slot.sfx_id (still holding 21051 at [r9]). Handles 2-handing (L1), ladders, doors, and swaps.
+    const u32 sfx_id = *reinterpret_cast<const u32*>(r->r9);
+    if (!IsTorchWeaponSfxId(sfx_id)) {
+        return;
+    }
+    PromoteTorchFxStopToImmediateKill(r->rax);
+}
+
+bool InstallTorchInstantExtinguishHooks() {
+    if (!TorchInstantExtinguishEnabled()) {
+        return false;
+    }
+    // 0x18b4b31 (ChrWeaponSfxNode::~ChrWeaponSfxNode): mov dword ptr [r15+0x20], -1 (8 bytes)
+    constexpr std::array<u8, 8> dtor_code{0x41, 0xc7, 0x47, 0x20, 0xff, 0xff, 0xff, 0xff};
+    // 0x18b4ff1 & 0x18b50e2 (ChrWeaponSfxNode::UpdateSlot): mov dword ptr [r9], -1 (7 bytes)
+    constexpr std::array<u8, 7> slot_stop_code{0x41, 0xc7, 0x01, 0xff, 0xff, 0xff, 0xff};
+    const bool ok_dtor = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x18b4b31ull), dtor_code, 0,
+        TorchWeaponSfxDtorHook);
+    const bool ok_s1 = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x18b4ff1ull), slot_stop_code, 0,
+        TorchWeaponSfxSlotStopHook);
+    const bool ok_s2 = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0x18b50e2ull), slot_stop_code, 0,
+        TorchWeaponSfxSlotStopHook);
+    // 0xee597c (LightManager::FadeOutAndReleaseLight): vmovaps xmm1, [r15+0x70] (6 bytes)
+    constexpr std::array<u8, 6> fade_reg_code{0xc4, 0xc1, 0x78, 0x28, 0x4f, 0x70};
+    // 0xee5560 (LightManager::UpdateFadeOut): mov rbx, [r13+0x28]; mov r12, [r13+0x30] (8 bytes)
+    constexpr std::array<u8, 8> fade_upd_code{0x49, 0x8b, 0x5d, 0x28, 0x4d, 0x8b, 0x65, 0x30};
+    const bool ok_freg = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0xee597cull), fade_reg_code, 0,
+        TorchLightFadeRegisterHook);
+    const bool ok_fupd = Core::InstallGuestCodeHook(
+        reinterpret_cast<void*>(ImageBase + 0xee5560ull), fade_upd_code, 0,
+        TorchLightFadeFollowHook);
+    const bool ok_fxr = EnsureFxrLoadTuneHookInstalled();
+    return ok_dtor && ok_s1 && ok_s2 && ok_freg && ok_fupd && ok_fxr;
 }
 
 // Bloodborne's SSAO2 render path (VMA 0xe67c00) gates ScreenSpaceAO2_BilateralUpScale (ps_c45c51cb,
@@ -5287,6 +5559,10 @@ void Install(RangeCallback on_gpu_range_allocated) {
                                ? "on (512px pool + Depth-PCSS + smart Torch/World promotion)"
                                : "on (512px pool + camera-invariant hysteresis LOD)")
                         : "not installed");
+        std::printf("Guest hooks: Torch instant extinguish %s\n",
+                    InstallTorchInstantExtinguishHooks()
+                        ? "on (0x18b4b31 + 0x18b4ff1 + 0x18b50e2)"
+                        : "off");
         std::printf("Guest hooks: XeGTAO full-res bilateral upscale %s\n",
                     InstallXeGtaoUpscaleHook() ? "on (all zones, 0xe68639 + 0xe669a0)"
                                                : "not installed");
