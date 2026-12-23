@@ -173,13 +173,26 @@ void CGGpuFreeListAllocatorGnm_Finalize(uint8_t* self) {
 CGGpuBlockNode* CGGpuFreeListAllocatorGnm_AllocateAlignedInternal(
     uint8_t* self, size_t sizeInBytes, size_t alignment); // 0x026a9db0
 
+static CGGpuBlockNode* AllocateAlignedInternalNoNote(
+    uint8_t* self,
+    size_t sizeInBytes,
+    size_t alignment,
+    size_t& outFinalSize) noexcept;
+
 // 0x026a9d50 (87 bytes)
 // Thread-safe 16-byte aligned allocation from `CGGpuFreeListAllocatorGnm`.
+// Calls `NoteDirectFreshGpuRange` outside the global heap mutex once `block` is
+// privately owned by the caller, avoiding 12-worker lock contention at chunk start.
 CGGpuBlockNode* CGGpuFreeListAllocatorGnm_AllocateAlign16(uint8_t* self, size_t sizeInBytes) {
     IMutex* mutex = reinterpret_cast<IMutex*>(self + 0xd8);
     mutex->vtable->lock(mutex, 0xFFFFFFFFu);
-    CGGpuBlockNode* block = CGGpuFreeListAllocatorGnm_AllocateAlignedInternal(self, sizeInBytes, 0x10);
+    size_t finalSize = 0;
+    CGGpuBlockNode* block = AllocateAlignedInternalNoNote(self, sizeInBytes, 0x10, finalSize);
     mutex->vtable->unlock(mutex);
+    if (block) [[likely]] {
+        gx_direct_vk::NoteDirectFreshGpuRange(reinterpret_cast<const void*>(block->gpuAddress),
+                                              finalSize);
+    }
     return block;
 }
 
@@ -190,6 +203,21 @@ CGGpuBlockNode* CGGpuFreeListAllocatorGnm_AllocateAlignedInternal(
     uint8_t* self,
     size_t sizeInBytes,
     size_t alignment)
+{
+    size_t finalSize = 0;
+    CGGpuBlockNode* block = AllocateAlignedInternalNoNote(self, sizeInBytes, alignment, finalSize);
+    if (block) [[likely]] {
+        gx_direct_vk::NoteDirectFreshGpuRange(reinterpret_cast<const void*>(block->gpuAddress),
+                                              finalSize);
+    }
+    return block;
+}
+
+static CGGpuBlockNode* AllocateAlignedInternalNoNote(
+    uint8_t* self,
+    size_t sizeInBytes,
+    size_t alignment,
+    size_t& outFinalSize) noexcept
 {
     size_t alignedSize = (sizeInBytes + 0xFu) & ~static_cast<size_t>(0xFu);
     CGGpuBlockNode* sentinel = reinterpret_cast<CGGpuBlockNode*>(self + 0x68);
@@ -267,8 +295,7 @@ CGGpuBlockNode* CGGpuFreeListAllocatorGnm_AllocateAlignedInternal(
         cur->nextFree = nullptr;
         cur->prevFree = nullptr;
         cur->stateOrTaggedFence = 2; // allocated
-        gx_direct_vk::NoteDirectFreshGpuRange(reinterpret_cast<const void*>(cur->gpuAddress),
-                                              finalSize);
+        outFinalSize = finalSize;
         return cur;
     }
     return nullptr;
@@ -287,8 +314,13 @@ CGGpuBlockNode* CGGpuFreeListAllocatorGnm_AllocateAligned(
     IMutex* mutex = reinterpret_cast<IMutex*>(self + 0xd8);
     mutex->vtable->lock(mutex, 0xFFFFFFFFu);
     size_t effAlign = (alignment > 0x10u) ? alignment : 0x10u;
-    CGGpuBlockNode* block = CGGpuFreeListAllocatorGnm_AllocateAlignedInternal(self, sizeInBytes, effAlign);
+    size_t finalSize = 0;
+    CGGpuBlockNode* block = AllocateAlignedInternalNoNote(self, sizeInBytes, effAlign, finalSize);
     mutex->vtable->unlock(mutex);
+    if (block) [[likely]] {
+        gx_direct_vk::NoteDirectFreshGpuRange(reinterpret_cast<const void*>(block->gpuAddress),
+                                              finalSize);
+    }
     return block;
 }
 

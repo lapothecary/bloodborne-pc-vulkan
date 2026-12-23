@@ -78,7 +78,8 @@ struct GnmxContextCore {
 // VMA: 0x26aa070 (Size: 500 bytes)
 // Allocates a GPU virtual address range from the doubly-linked free list (`alloc + 0x68`).
 // ----------------------------------------------------------------------------
-GpuRangeNode* GpuHeap_AllocateRange(GpuRangeAllocator* alloc, uint64_t size, uint64_t alignment) {
+static GpuRangeNode* GpuHeap_AllocateRangeNoNote(
+    GpuRangeAllocator* alloc, uint64_t size, uint64_t alignment, uint64_t& out_bytes) noexcept {
     const uint64_t aligned_size = (size + 0x0full) & ~0x0full;
     auto* sentinel = reinterpret_cast<GpuRangeNode*>(reinterpret_cast<uint8_t*>(alloc) + 0x68);
     GpuRangeNode** link_ptr = &sentinel->prev_free; // alloc + 0x88
@@ -152,8 +153,7 @@ GpuRangeNode* GpuHeap_AllocateRange(GpuRangeAllocator* alloc, uint64_t size, uin
                 new_node->next_free = nullptr;
                 new_node->prev_free = nullptr;
                 new_node->vtable_or_color = 2;
-                gx_direct_vk::NoteDirectFreshGpuRange(
-                    reinterpret_cast<const void*>(new_start), new_bytes);
+                out_bytes = new_bytes;
                 return new_node;
             }
         }
@@ -168,10 +168,21 @@ GpuRangeNode* GpuHeap_AllocateRange(GpuRangeAllocator* alloc, uint64_t size, uin
         cand->next_free = nullptr;
         cand->prev_free = nullptr;
         cand->vtable_or_color = 2;
-        gx_direct_vk::NoteDirectFreshGpuRange(
-            reinterpret_cast<const void*>(cand->start_va), cand_bytes);
+        out_bytes = cand_bytes;
         return cand;
     }
+}
+
+// ----------------------------------------------------------------------------
+// VMA: 0x26aa070 (Size: 500 bytes)
+// ----------------------------------------------------------------------------
+GpuRangeNode* GpuHeap_AllocateRange(GpuRangeAllocator* alloc, uint64_t size, uint64_t alignment) {
+    uint64_t bytes = 0;
+    GpuRangeNode* node = GpuHeap_AllocateRangeNoNote(alloc, size, alignment, bytes);
+    if (node) [[likely]] {
+        gx_direct_vk::NoteDirectFreshGpuRange(reinterpret_cast<const void*>(node->start_va), bytes);
+    }
+    return node;
 }
 
 // ----------------------------------------------------------------------------
@@ -183,10 +194,14 @@ GpuRangeNode* GpuHeap_AllocDefaultAlign16(GpuRangeAllocator* alloc, uint64_t siz
     auto** vtbl = *reinterpret_cast<void***>(mutex_obj);
     reinterpret_cast<void (*)(void*, uint32_t)>(vtbl[3])(mutex_obj, 0xFFFFFFFFu);
 
-    GpuRangeNode* res = GpuHeap_AllocateRange(alloc, size, 0x10ull);
+    uint64_t bytes = 0;
+    GpuRangeNode* res = GpuHeap_AllocateRangeNoNote(alloc, size, 0x10ull, bytes);
 
     vtbl = *reinterpret_cast<void***>(mutex_obj);
     reinterpret_cast<void (*)(void*)>(vtbl[5])(mutex_obj);
+    if (res) [[likely]] {
+        gx_direct_vk::NoteDirectFreshGpuRange(reinterpret_cast<const void*>(res->start_va), bytes);
+    }
     return res;
 }
 
@@ -204,10 +219,14 @@ GpuRangeNode* GpuRangeHeap_AllocateFromTree(GpuRangeAllocator* alloc, uint64_t s
     reinterpret_cast<void (*)(void*, uint32_t)>(vtbl[3])(mutex_obj, 0xFFFFFFFFu);
 
     const uint64_t clamped_align = (alignment > 0x10ull) ? alignment : 0x10ull;
-    GpuRangeNode* node = GpuHeap_AllocateRange(alloc, size, clamped_align);
+    uint64_t bytes = 0;
+    GpuRangeNode* node = GpuHeap_AllocateRangeNoNote(alloc, size, clamped_align, bytes);
 
     vtbl = *reinterpret_cast<void***>(mutex_obj);
     reinterpret_cast<void (*)(void*)>(vtbl[5])(mutex_obj);
+    if (node) [[likely]] {
+        gx_direct_vk::NoteDirectFreshGpuRange(reinterpret_cast<const void*>(node->start_va), bytes);
+    }
     return node;
 }
 

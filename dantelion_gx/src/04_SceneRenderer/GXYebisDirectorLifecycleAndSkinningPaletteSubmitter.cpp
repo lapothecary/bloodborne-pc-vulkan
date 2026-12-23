@@ -42,6 +42,22 @@
 #include "gx_adhoc_opt.h"
 #include "gx_direct_vulkan.h"
 
+namespace GX {
+void GXGnmCommandContext_DrawIndexed(
+    void* context,
+    void* stateContext,
+    std::uint32_t indexCount,
+    std::uint32_t startIndexLocation,
+    std::int32_t baseVertexLocation);
+void GXGnmCommandContext_DrawIndexedInstanced(
+    void* context,
+    void* stateContext,
+    std::uint32_t indexCountPerInstance,
+    std::uint32_t instanceCount,
+    std::uint32_t startIndexLocation,
+    std::int32_t baseVertexLocation);
+} // namespace GX
+
 namespace {
 
 // ----------------------------------------------------------------------------
@@ -2382,6 +2398,10 @@ after_skinning_bind:
     uint8_t* ibTable         = *reinterpret_cast<uint8_t**>(model + 0x138);
     uint8_t* vbt             = *reinterpret_cast<uint8_t**>(model + 0x170);
     void* customHook         = *reinterpret_cast<void**>(skin + 0x18);
+    void* const postVbHookInit = *reinterpret_cast<void**>(ctx + 0x1b8);
+    const bool invariantDecl = (customHook == nullptr && postVbHookInit == nullptr);
+    bool cachedDeclValid = false;
+    void* cachedDecl = nullptr;
     for (uint32_t idxSet = 0u; idxSet < numIndexSets; ++idxSet) {
         int64_t ibIdx            = ibIndices[idxSet];
         uint8_t* ibEntry         = ibTable + (ibIdx << 5);
@@ -2400,18 +2420,29 @@ after_skinning_bind:
 
         uint32_t cullModeIdx = *reinterpret_cast<uint32_t*>(ibEntry + 0x0c);
         uint8_t mappedCull = static_cast<uint8_t>(kCullModeRemap_4738fa0[cullTableRow][cullModeIdx]);
-        stateHolder[0x18] = static_cast<uint8_t>((stateHolder[0x18] & 0xF9u) | ((mappedCull << 1) & 0x06u));
-        stateHolder[0x30] |= 1u;
+        const uint8_t oldState18 = stateHolder[0x18];
+        const uint8_t newState18 = static_cast<uint8_t>((oldState18 & 0xF9u) | ((mappedCull << 1) & 0x06u));
+        if (newState18 != oldState18) {
+            stateHolder[0x18] = newState18;
+            stateHolder[0x30] |= 1u;
+        }
 
-        void* declProvider = *reinterpret_cast<void**>(mesh + 0x40);
-        auto* declVt = *reinterpret_cast<void***>(declProvider);
-        void* vertexDecl = reinterpret_cast<void*(*)(void*, uint32_t, uint32_t, uint32_t, uint32_t)>(
-            declVt[0x10 / 8])(
-                declProvider,
-                *reinterpret_cast<uint32_t*>(ctx + 0x100),
-                *reinterpret_cast<uint32_t*>(ctx + 0x20),
-                *reinterpret_cast<uint32_t*>(ctx + 0x104),
-                *reinterpret_cast<uint32_t*>(ctx + 0x108));
+        void* vertexDecl = cachedDecl;
+        if (!cachedDeclValid) {
+            void* declProvider = *reinterpret_cast<void**>(mesh + 0x40);
+            auto* declVt = *reinterpret_cast<void***>(declProvider);
+            vertexDecl = reinterpret_cast<void*(*)(void*, uint32_t, uint32_t, uint32_t, uint32_t)>(
+                declVt[0x10 / 8])(
+                    declProvider,
+                    *reinterpret_cast<uint32_t*>(ctx + 0x100),
+                    *reinterpret_cast<uint32_t*>(ctx + 0x20),
+                    *reinterpret_cast<uint32_t*>(ctx + 0x104),
+                    *reinterpret_cast<uint32_t*>(ctx + 0x108));
+            if (invariantDecl) {
+                cachedDecl = vertexDecl;
+                cachedDeclValid = true;
+            }
+        }
         if (vertexDecl == nullptr) {
             continue;
         }
@@ -2460,10 +2491,18 @@ after_skinning_bind:
                         *reinterpret_cast<uint32_t*>(cmdWrapper + s * 4 + 0x400) = byteOff;
 
                         auto* gs = *reinterpret_cast<uint8_t**>(cmdWrapper + 0x08);
-                        *reinterpret_cast<uint32_t*>(gs + 0x25f0) |= (1u << s);
-                        *reinterpret_cast<void**>(gs + s * 8 + 0xb750) = vbGpuObj;
-                        *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb850) = stride;
-                        *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb8d0) = byteOff;
+                        const bool static_vb_unchanged =
+                            (*reinterpret_cast<void**>(gs + s * 8 + 0xb750) == vbGpuObj &&
+                             *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb850) == stride &&
+                             *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb8d0) == byteOff &&
+                             (vbGpuObj == nullptr ||
+                              static_cast<const uint8_t*>(vbGpuObj)[0x40] == 0u));
+                        if (!static_vb_unchanged) {
+                            *reinterpret_cast<uint32_t*>(gs + 0x25f0) |= (1u << s);
+                            *reinterpret_cast<void**>(gs + s * 8 + 0xb750) = vbGpuObj;
+                            *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb850) = stride;
+                            *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb8d0) = byteOff;
+                        }
                     }
                 }
             } else {
@@ -2494,10 +2533,18 @@ after_skinning_bind:
                         *reinterpret_cast<uint32_t*>(cmdWrapper + s * 4 + 0x400) = byteOff;
 
                         auto* gs = *reinterpret_cast<uint8_t**>(cmdWrapper + 0x08);
-                        *reinterpret_cast<uint32_t*>(gs + 0x25f0) |= (1u << s);
-                        *reinterpret_cast<void**>(gs + s * 8 + 0xb750) = vbGpuObj;
-                        *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb850) = stride;
-                        *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb8d0) = byteOff;
+                        const bool static_vb_unchanged =
+                            (*reinterpret_cast<void**>(gs + s * 8 + 0xb750) == vbGpuObj &&
+                             *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb850) == stride &&
+                             *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb8d0) == byteOff &&
+                             (vbGpuObj == nullptr ||
+                              static_cast<const uint8_t*>(vbGpuObj)[0x40] == 0u));
+                        if (!static_vb_unchanged) {
+                            *reinterpret_cast<uint32_t*>(gs + 0x25f0) |= (1u << s);
+                            *reinterpret_cast<void**>(gs + s * 8 + 0xb750) = vbGpuObj;
+                            *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb850) = stride;
+                            *reinterpret_cast<uint32_t*>(gs + s * 4 + 0xb8d0) = byteOff;
+                        }
                     }
                 }
             }
@@ -2573,9 +2620,12 @@ after_skinning_bind:
         const bool xray_draw = (xray_fn != nullptr) && gx_adhoc_opt::ShouldSampleXRay1of8();
         const uint64_t t_draw0 = xray_draw ? gx_adhoc_opt::ReadTsc() : 0ULL;
         if (instanceCount == 1u) {
-            sub_2169780(gnmCmd, gnmCmd + 0xb730, indexCount, startIndex, sharedBaseVertex);
+            GX::GXGnmCommandContext_DrawIndexed(gnmCmd, gnmCmd + 0xb730, indexCount, startIndex,
+                                                static_cast<std::int32_t>(sharedBaseVertex));
         } else {
-            sub_2169900(gnmCmd, gnmCmd + 0xb730, indexCount, instanceCount, startIndex, sharedBaseVertex);
+            GX::GXGnmCommandContext_DrawIndexedInstanced(gnmCmd, gnmCmd + 0xb730, indexCount,
+                                                         instanceCount, startIndex,
+                                                         static_cast<std::int32_t>(sharedBaseVertex));
         }
         if (xray_draw) [[unlikely]] {
             const uint64_t t_draw1 = gx_adhoc_opt::ReadTsc();
@@ -2880,8 +2930,8 @@ uint32_t sub_21cfb30(
     uint64_t cyc_pass_hook = 0ULL;
     uint64_t cyc_submit = 0ULL;
 
+    uint8_t* const meshTable = *reinterpret_cast<uint8_t**>(model + 0xa8);
     for (int32_t meshIdx = 0; meshIdx < meshEntryCount; ++meshIdx) {
-        uint8_t* meshTable = *reinterpret_cast<uint8_t**>(model + 0xa8);
         uint8_t* meshEntry = meshTable + static_cast<std::size_t>(meshIdx) * 0x48u;
 
         uint32_t entryFlags = *reinterpret_cast<uint32_t*>(meshEntry + 0x10);

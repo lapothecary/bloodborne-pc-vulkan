@@ -246,6 +246,25 @@ const GameEngineEntry kEntriesStorage[] = {
     {0x0261a1b0ULL,  512u, reinterpret_cast<void*>(&GameEngine_FastMemcpy),                          "FastMemcpy",                           "05_MoveMapAndWorldChr", true},
     // Batch D3 snappy menu close (M6-8)
     {0x01ad7580ULL,  256u, reinterpret_cast<void*>(&GameEngine_Menu_StillFading),                    "Menu_StillFading",                     "03_MenuAndMisc", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 13 — Material Overrides, MapModelObj Emit & SingleModelDraw Op3, 3 funcs, 4,674 B)
+    {0x00edca60ULL,  597u, reinterpret_cast<void*>(&GameEngine_Material_ApplyParamOverridesAndBind), "Material_ApplyParamOverridesAndBind",  "01_AdhocAndGxPool", true},
+    {0x01d6f9d0ULL, 1805u, reinterpret_cast<void*>(&GameEngine_MapModelObj_EmitToPass),              "MapModelObj_EmitToPass",               "01_AdhocAndGxPool", true},
+    {0x02250690ULL, 2272u, reinterpret_cast<void*>(&GameEngine_SingleModelDraw_Op3),                 "SingleModelDraw_Op3",                  "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 14 — RenderPassCtx ApplyPassState/CopyBase/ResetStateDirty, SfxRendererB & ShadowCubeFace Op4, 5 funcs, 4,823 B)
+    {0x00ec8400ULL,  384u, reinterpret_cast<void*>(&GameEngine_RenderPassCtx_CopyBase),              "RenderPassCtx_CopyBase",               "01_AdhocAndGxPool", true},
+    {0x0225f430ULL,  520u, reinterpret_cast<void*>(&GameEngine_RenderPassCtx_ResetStateDirty),       "RenderPassCtx_ResetStateDirty",        "01_AdhocAndGxPool", true},
+    {0x022d32d0ULL, 3187u, reinterpret_cast<void*>(&GameEngine_RenderPassCtx_ApplyPassState),        "RenderPassCtx_ApplyPassState",         "01_AdhocAndGxPool", true},
+    {0x028baa40ULL,  200u, reinterpret_cast<void*>(&GameEngine_SfxRendererB_Draw),                   "SfxRendererB_Draw",                    "01_AdhocAndGxPool", true},
+    {0x022b6f00ULL,  532u, reinterpret_cast<void*>(&GameEngine_ShadowCubeFace_BlitAndBlur_Op4),      "ShadowCubeFace_BlitAndBlur_Op4",       "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 15 — Material CB Upload/Bind & Shader Program Binder, 2 funcs, 717 B)
+    {0x00e4b0c0ULL,  407u, reinterpret_cast<void*>(&GameEngine_GXMaterialCB_UploadAndBind),          "GXMaterialCB_UploadAndBind",           "01_AdhocAndGxPool", true},
+    {0x0292f510ULL,  310u, reinterpret_cast<void*>(&GameEngine_Material_BindShaderProgram),          "Material_BindShaderProgram",           "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 16 — ModelDraw Filter/Dispatch & Bucket Emitter, 2 funcs, 9,480 B)
+    {0x0224df10ULL, 4611u, reinterpret_cast<void*>(&GameEngine_ModelDraw_FilterAndDispatch),         "ModelDraw_FilterAndDispatch",          "01_AdhocAndGxPool", true},
+    {0x0224f120ULL, 4869u, reinterpret_cast<void*>(&GameEngine_ModelDraw_EmitBuckets),               "ModelDraw_EmitBuckets",                "01_AdhocAndGxPool", true},
+    // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 17 — LightEnv Table Lookup & SFX Particle Mesh Draw, 2 funcs, 3,375 B)
+    {0x022193d0ULL,  360u, reinterpret_cast<void*>(&GameEngine_LightEnvTable_FindOrInsert),          "LightEnvTable_FindOrInsert",           "01_AdhocAndGxPool", true},
+    {0x028ec760ULL, 3015u, reinterpret_cast<void*>(&GameEngine_SfxParticleMesh_Draw),                "SfxParticleMesh_Draw",                 "01_AdhocAndGxPool", true},
 };
 constexpr std::size_t kEntryCount = sizeof(kEntriesStorage) / sizeof(kEntriesStorage[0]);
 static_assert(kEntryCount <= kMaxEntries, "Live flag page holds up to 1,024 1-byte atomic flags");

@@ -570,6 +570,15 @@ extern "C" void sub_21c41a0(void* self, void* arg2, void* arg3) {
 // Bind GXFlverMaterial parameters & constant buffers to command context
 // ============================================================================
 extern "C" void sub_21c3f60(void* self, void* dev_wrapper, void* draw_ctx) {
+    void** const param_begin = MemRef<void**>(self, 0xb8);
+    void** const param_end = MemRef<void**>(self, 0xc0);
+    if (param_begin == param_end) {
+        void* state_obj = MemRef<void*>(self, 0x128);
+        void* dev_ctx = VCall<void*(*)(void*)>(dev_wrapper, 0x10)(dev_wrapper);
+        sub_e4b0c0(state_obj, dev_ctx, 0xffffffffU, MemRef<std::uint32_t>(self, 0x138), 0xffffffffU);
+        return;
+    }
+
     void* list_holder = MemRef<void*>(draw_ctx, 0x08);
     bool has_instances = false;
     if (list_holder) {
@@ -582,8 +591,47 @@ extern "C" void sub_21c3f60(void* self, void* dev_wrapper, void* draw_ctx) {
     }
 
     if (has_instances) {
-        void* vtbl_base = reinterpret_cast<std::uint8_t*>(g_vtable_52b49e0) + 0x10;
+        void* const src_state = MemRef<void*>(self, 0x128);
+        const std::uint32_t reg_count = src_state ? MemRef<std::uint32_t>(src_state, 0x18) : 0u;
         void* linear_heap = g_tls_linear_heap_53e4568;
+        if (reg_count <= 256u && linear_heap != nullptr) [[likely]] {
+            // Stack-backed CB staging avoids sub_e4b380 / 0x207d510 / sub_e4b590 / sub_e4b4d0
+            // on ~1,191 material binds/frame while preserving exact GXMaterialCBState layout
+            // and TLS linear-heap marker rewind if any param callback bumps it.
+            alignas(16) std::uint8_t stack_cb_data[256u * 16u];
+            alignas(8) std::uint8_t local_cb_state[0x30];
+            MemRef<std::uint64_t>(local_cb_state, 0x00) = GX_VMA(0x52e71f0ULL) + 0x10ULL;
+            if (reg_count != 0u) {
+                MemRef<void*>(local_cb_state, 0x08) = stack_cb_data;
+                MemRef<void*>(local_cb_state, 0x10) = MemRef<void*>(src_state, 0x10);
+                MemRef<std::uint32_t>(local_cb_state, 0x18) = reg_count;
+            } else {
+                MemRef<void*>(local_cb_state, 0x08) = nullptr;
+                MemRef<void*>(local_cb_state, 0x10) = nullptr;
+                MemRef<std::uint32_t>(local_cb_state, 0x18) = 0u;
+            }
+            MemRef<std::uint16_t>(local_cb_state, 0x1c) = 0u;
+            MemRef<std::uint64_t>(local_cb_state, 0x20) = 0ULL;
+            MemRef<void*>(local_cb_state, 0x28) = nullptr;
+
+            const std::uint64_t saved_marker = MemRef<std::uint64_t>(linear_heap, 0x10);
+
+            for (void** it = param_begin; it != param_end; ++it) {
+                void* param = *it;
+                VCall<void(*)(void*, void*, void*)>(param, 0x18)(param, dev_wrapper, draw_ctx);
+                VCall<void(*)(void*, void*, void*)>(param, 0x10)(param, local_cb_state, draw_ctx);
+            }
+
+            void* dev_ctx = VCall<void*(*)(void*)>(dev_wrapper, 0x10)(dev_wrapper);
+            sub_e4b0c0(local_cb_state, dev_ctx, 0xffffffffU, MemRef<std::uint32_t>(self, 0x138), 0xffffffffU);
+
+            if (MemRef<std::uint64_t>(linear_heap, 0x10) > saved_marker) [[unlikely]] {
+                MemRef<std::uint64_t>(linear_heap, 0x10) = saved_marker;
+            }
+            return;
+        }
+
+        void* vtbl_base = reinterpret_cast<std::uint8_t*>(g_vtable_52b49e0) + 0x10;
         if (!linear_heap) {
             sub_207d250();
             linear_heap = g_tls_linear_heap_53e4568;
@@ -596,9 +644,9 @@ extern "C" void sub_21c3f60(void* self, void* dev_wrapper, void* draw_ctx) {
         } alloc_desc{vtbl_base, saved_marker};
 
         alignas(8) std::uint8_t local_cb_state[0x30]{};
-        sub_e4b380(local_cb_state, &alloc_desc, MemRef<void*>(self, 0x128));
+        sub_e4b380(local_cb_state, &alloc_desc, src_state);
 
-        for (void** it = MemRef<void**>(self, 0xb8); it != MemRef<void**>(self, 0xc0); ++it) {
+        for (void** it = param_begin; it != param_end; ++it) {
             void* param = *it;
             VCall<void(*)(void*, void*, void*)>(param, 0x18)(param, dev_wrapper, draw_ctx);
             VCall<void(*)(void*, void*, void*)>(param, 0x10)(param, local_cb_state, draw_ctx);
@@ -625,7 +673,7 @@ extern "C" void sub_21c3f60(void* self, void* dev_wrapper, void* draw_ctx) {
             MemRef<std::uint64_t>(heap_after, 0x10) = saved_marker;
         }
     } else {
-        for (void** it = MemRef<void**>(self, 0xb8); it != MemRef<void**>(self, 0xc0); ++it) {
+        for (void** it = param_begin; it != param_end; ++it) {
             void* param = *it;
             VCall<void(*)(void*, void*, void*)>(param, 0x18)(param, dev_wrapper, draw_ctx);
             VCall<void(*)(void*, void*, void*)>(param, 0x10)(param, MemRef<void*>(self, 0x128), draw_ctx);

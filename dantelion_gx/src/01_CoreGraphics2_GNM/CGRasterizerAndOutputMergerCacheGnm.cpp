@@ -924,11 +924,30 @@ void CGOutputMergerCacheGnm_FlushBlendAndDepthStencilState(
         }
     }
 
+    const auto* bs = *reinterpret_cast<const CGBlendStateObject* const*>(pipeline_state + 0x4d0);
+    const auto* ds = *reinterpret_cast<const CGDepthStencilStateObject* const*>(pipeline_state + 0x4d8);
+    const uint32_t sref = pipeline_state[0x584];
+    uint64_t db_packed = 0;
+    std::memcpy(&db_packed, pipeline_state + 0x578, sizeof(uint64_t));
+    const float bf0 = *reinterpret_cast<const float*>(pipeline_state + 0x568);
+    const float bf1 = *reinterpret_cast<const float*>(pipeline_state + 0x56c);
+    const float bf2 = *reinterpret_cast<const float*>(pipeline_state + 0x570);
+    const float bf3 = *reinterpret_cast<const float*>(pipeline_state + 0x574);
+    if (bs == self->bound_blend_state &&
+        ds == self->bound_ds_state &&
+        db_packed == self->depth_bounds_packed &&
+        (((self->stencil_op_control & 0x00FFFF00u) | sref | (sref << 24)) == self->stencil_op_control) &&
+        FloatEqualNotNan(bf0, self->blend_factor[0]) &&
+        FloatEqualNotNan(bf1, self->blend_factor[1]) &&
+        FloatEqualNotNan(bf2, self->blend_factor[2]) &&
+        FloatEqualNotNan(bf3, self->blend_factor[3])) [[likely]] {
+        return;
+    }
+
     void* gfxc = gnmx_ctx_wrapper + 0x10;
     const bool direct_bds = gx_direct_vk::EnabledV2Sub(gx_direct_vk::kV2Sub_BlendDsState);
     gx_direct_vk::ContextRegBatch batch{/*from_direct_state=*/true};
 
-    const auto* bs = *reinterpret_cast<const CGBlendStateObject* const*>(pipeline_state + 0x4d0);
     if (bs != self->bound_blend_state) {
         const auto* eff_bs = bs ? bs : reinterpret_cast<const CGBlendStateObject*>(g_eboot_live_slide + 0x546c8f4ULL);
         const uint32_t bs_id = gx_direct_vk::LookupDirectBlendStateId(eff_bs);
@@ -982,10 +1001,6 @@ void CGOutputMergerCacheGnm_FlushBlendAndDepthStencilState(
         self->bound_blend_state = bs;
     }
 
-    float bf0 = *reinterpret_cast<const float*>(pipeline_state + 0x568);
-    float bf1 = *reinterpret_cast<const float*>(pipeline_state + 0x56c);
-    float bf2 = *reinterpret_cast<const float*>(pipeline_state + 0x570);
-    float bf3 = *reinterpret_cast<const float*>(pipeline_state + 0x574);
     if (!FloatEqualNotNan(bf0, self->blend_factor[0]) ||
         !FloatEqualNotNan(bf1, self->blend_factor[1]) ||
         !FloatEqualNotNan(bf2, self->blend_factor[2]) ||
@@ -1002,7 +1017,6 @@ void CGOutputMergerCacheGnm_FlushBlendAndDepthStencilState(
     }
 
     const uint32_t* stencil_op_src = &self->stencil_op_control;
-    const auto* ds = *reinterpret_cast<const CGDepthStencilStateObject* const*>(pipeline_state + 0x4d8);
     bool ds_applied_authoritative = false;
     bool ds_was_reset = false;
     if (ds != self->bound_ds_state) {
@@ -1038,7 +1052,6 @@ void CGOutputMergerCacheGnm_FlushBlendAndDepthStencilState(
         self->bound_ds_state = ds;
     }
 
-    uint32_t sref = pipeline_state[0x584];
     uint32_t combined_stencil = ((*stencil_op_src) & 0x00FFFF00u) | sref | (sref << 24);
     if (combined_stencil != self->stencil_op_control) {
         const bool sref_changed = (sref != (self->stencil_op_control & 0xFFu));
@@ -1052,16 +1065,15 @@ void CGOutputMergerCacheGnm_FlushBlendAndDepthStencilState(
         self->stencil_op_control = combined_stencil;
     }
 
-    float db_min = *reinterpret_cast<const float*>(pipeline_state + 0x578);
-    float db_max = *reinterpret_cast<const float*>(pipeline_state + 0x57c);
-    uint32_t db_min_bits = 0, db_max_bits = 0;
-    std::memcpy(&db_min_bits, &db_min, sizeof(uint32_t));
-    std::memcpy(&db_max_bits, &db_max, sizeof(uint32_t));
-    uint64_t db_packed = static_cast<uint64_t>(db_min_bits) | (static_cast<uint64_t>(db_max_bits) << 32);
     if (db_packed != self->depth_bounds_packed) {
+        const uint32_t db_min_bits = static_cast<uint32_t>(db_packed);
+        const uint32_t db_max_bits = static_cast<uint32_t>(db_packed >> 32);
         if (direct_bds) {
             batch.SetDepthBoundsRangeBits(gfxc, db_min_bits, db_max_bits);
         } else {
+            float db_min = 0.0f, db_max = 0.0f;
+            std::memcpy(&db_min, &db_min_bits, sizeof(float));
+            std::memcpy(&db_max, &db_max_bits, sizeof(float));
             sub_1073520_setDepthBoundsRange(gfxc, db_min, db_max);
         }
         self->depth_bounds_packed = db_packed;

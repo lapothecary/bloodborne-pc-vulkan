@@ -1815,10 +1815,10 @@ void GfxContext_UpdateSubresource(
     void* gfxCtx = ctxBase + 0x10;
 
     std::uint8_t bindFlags = dstBase[0x3B];
-    if ((bindFlags & 0x04u) != 0) {
+    if ((bindFlags & 0x04u) != 0) [[likely]] {
         CGConstantBufferUpdaterGnm_UpdateSubresource(
             ctxBase + 0xB3C0, ctxBase, stateContext, dstResource, srcData);
-        CGGfxContextGnm_FlushPendingStagingUploads(gfxCtx);
+        FastFlushPendingStagingUploads(gfxCtx);
         return;
     }
 

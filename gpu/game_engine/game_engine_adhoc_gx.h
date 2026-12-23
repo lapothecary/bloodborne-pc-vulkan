@@ -153,6 +153,38 @@ u8* PS4_SYSV_ABI GameEngine_GXCmdStream_AllocCmd(u8* stream, std::uint32_t op,
 void PS4_SYSV_ABI GameEngine_GXCmdQueue_PushOp3(u8* pass_ctx, void* obj,
                                                 const void* arg16) noexcept;
 void PS4_SYSV_ABI GameEngine_InstancingManager_AddInstance(u8* inst_mgr, void* item_ptr) noexcept;
+void PS4_SYSV_ABI GameEngine_Material_ApplyParamOverridesAndBind(u8* self, void* mat_cb,
+                                                                 u8* ovr_set,
+                                                                 const void* mat_name) noexcept;
+void PS4_SYSV_ABI GameEngine_MapModelObj_EmitToPass(u8* self, u8* pass_ctx,
+                                                    u8* draw_item_ctx) noexcept;
+void PS4_SYSV_ABI GameEngine_SingleModelDraw_Op3(u8* self, u8* pass_ctx,
+                                                 const u8* cmd_payload) noexcept;
+void PS4_SYSV_ABI GameEngine_RenderPassCtx_ApplyPassState(u8* dst, const u8* src) noexcept;
+void PS4_SYSV_ABI GameEngine_RenderPassCtx_CopyBase(u8* dst, const u8* src) noexcept;
+void PS4_SYSV_ABI GameEngine_RenderPassCtx_ResetStateDirty(u8* dst, const u8* src) noexcept;
+void PS4_SYSV_ABI GameEngine_SfxRendererB_Draw(u8* self, u8* sfx_ctx, u8* draw_item) noexcept;
+void PS4_SYSV_ABI GameEngine_ShadowCubeFace_BlitAndBlur_Op4(u8* pass_ctx, u8* cube_desc,
+                                                            std::uint32_t face_idx) noexcept;
+void PS4_SYSV_ABI GameEngine_GXMaterialCB_UploadAndBind(u8* self, u8* cmd_ctx,
+                                                        std::uint32_t vs_slot,
+                                                        std::uint32_t ps_slot,
+                                                        std::uint32_t gs_slot) noexcept;
+void PS4_SYSV_ABI GameEngine_Material_BindShaderProgram(u8* perm, u8* cmd_ctx) noexcept;
+void PS4_SYSV_ABI GameEngine_ModelDraw_FilterAndDispatch(u8* obj, u8* pass_ctx, const u8* flags2,
+                                                         u8* draw_param_src, u8* draw_item_ctx,
+                                                         const float* sphere, float depth_bias,
+                                                         u8* emit_params, u8* model_res,
+                                                         u8* skin_cache) noexcept;
+void PS4_SYSV_ABI GameEngine_ModelDraw_EmitBuckets(u8* obj, u8* pass_ctx, const void* buckets,
+                                                   std::uint32_t bucket_count, const float* sphere,
+                                                   void* bundle, float depth_bias) noexcept;
+std::uint64_t PS4_SYSV_ABI GameEngine_LightEnvTable_FindOrInsert(u8* self, const u8* p0,
+                                                                 const u8* p1, const u8* p2,
+                                                                 const u8* p3, float f0,
+                                                                 float f1) noexcept;
+void PS4_SYSV_ABI GameEngine_SfxParticleMesh_Draw(u8* self, u8* sfx_ctx, u8* draw_item,
+                                                  void* user_data) noexcept;
 
 } // extern "C"
 
