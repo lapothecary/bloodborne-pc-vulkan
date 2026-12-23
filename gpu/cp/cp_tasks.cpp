@@ -645,6 +645,12 @@ void DirectVkGenerateMipsSpdTask(Vulkan::Rasterizer& rasterizer, const u8* data)
     rasterizer.DirectGenerateMipsSpd(args);
 }
 
+void DirectVkLocalShadowStaticOpTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    DirectVk::LocalShadowStaticOpArgs args{};
+    std::memcpy(&args, data, sizeof(args));
+    rasterizer.DirectLocalShadowStaticOp(args);
+}
+
 } // namespace Tasks
 
 } // namespace BbCp

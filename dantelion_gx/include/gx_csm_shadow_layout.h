@@ -251,7 +251,7 @@ constexpr size_t kModelInsRootMatSlotOffset     = 0x4ecu;
 constexpr size_t kModelInsVisibleOffset         = 0x530u;
 constexpr size_t kMatArrayCountOffset           = 0x58u;
 constexpr size_t kMatArrayDataOffset            = 0x60u;
-constexpr uint32_t kMaxStaticObjMatrices        = 8u;
+constexpr uint32_t kMaxStaticObjMatrices        = 64u;
 constexpr size_t kDrawCategoryMapPieceOffset    = 0x10u;
 constexpr size_t kDrawCategoryObjOffset         = 0x20u;
 constexpr size_t kStageRendActiveDrawGroupOff   = 0x4e0u;
@@ -299,4 +299,11 @@ __attribute__((visibility("hidden"))) uint64_t bb_gx_peek_csm_static_built_total
 // Advances per-frame monotonic counter & resets rigid-Obj transform motion tracker on area/light change.
 __attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noexcept;
 __attribute__((visibility("hidden"))) void bb_gx_reset_csm_static_tracker() noexcept;
+// Step C (Split Static/Dynamic Local Shadow Cubemaps):
+// Emits Op::LocalShadowStaticOp on the active render-thread GNM context.
+__attribute__((visibility("hidden"))) void bb_gx_emit_local_shadow_static_op(void* pRenderCtx, uint64_t packedMeta, uint64_t camHash) noexcept;
+// Synchronously flushes passCtx->InstancingManager into passCtx with optional subPass range remap.
+__attribute__((visibility("hidden"))) bool bb_gx_flush_instancing_sync(void* pInstMgr, uint8_t* passCtx, uint32_t subPassMin, uint32_t subPassMax) noexcept;
+// Per-frame tick called once from main scene view (passId == 0x3eu) so indoor rigid-Obj tracking advances even when CSM is inactive.
+__attribute__((visibility("hidden"))) void bb_gx_tick_local_shadow_frame() noexcept;
 }

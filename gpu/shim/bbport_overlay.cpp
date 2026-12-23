@@ -140,6 +140,7 @@ float base_scale = 1.0f;
 // is open. In fullscreen the window title that showed it is not visible (issues #17, #19).
 std::mutex prompt_mutex;
 std::atomic<bool> prompt_active{false};
+std::atomic<bool> overlay_want_text_input{false};
 std::atomic<bool> prompt_sync_mouse{false};
 int prompt_hovered_btn = -1;
 std::atomic<bool> chalice_tab_select_once{false};
@@ -9556,6 +9557,7 @@ void UpdateTextInput(SDL_Window* window) {
     const bool any_ui = menu_open.load(std::memory_order_relaxed) || BbCoopHud::TakesEvents();
     if (!any_ui) {
         was_any_ui = false;
+        overlay_want_text_input.store(false, std::memory_order_relaxed);
         if (SDL_TextInputActive(window)) {
             SDL_StopTextInput(window);
         }
@@ -9574,6 +9576,7 @@ void UpdateTextInput(SDL_Window* window) {
         }
         want = initialized && any_ui && ImGui::GetIO().WantTextInput;
     }
+    overlay_want_text_input.store(want, std::memory_order_relaxed);
     if (want != SDL_TextInputActive(window)) {
         if (want) {
             SDL_StartTextInput(window);
@@ -10025,6 +10028,16 @@ bool Visible() {
 
 bool MenuOpen() {
     return menu_open;
+}
+
+bool AllowsMenuWalk() {
+    return menu_open.load(std::memory_order_relaxed) &&
+           !BbStats::boot_bake_active.load(std::memory_order_acquire) &&
+           !prompt_active.load(std::memory_order_relaxed) &&
+           !BbCoopHud::TakesEvents() &&
+           !overlay_want_text_input.load(std::memory_order_relaxed) &&
+           rebinding_action < 0 &&
+           !BbCheats::IsCapturingFlyHotkey();
 }
 
 bool CapturesInput() {

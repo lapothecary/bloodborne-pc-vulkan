@@ -486,6 +486,7 @@ enum class Op : u32 {
     NativePostProcess = 36u,
     GenerateMipsSpd = 37u,
     SetDirectStateIds = 38u,
+    LocalShadowStaticOp = 39u,
 };
 inline constexpr u32 kContextRegFromDirectState = 0x80000000u;
 inline constexpr u32 kUdFlagSpecInvariant = 1u << 16;
@@ -734,6 +735,19 @@ struct GenerateMipsSpdArgs {
     u32 flags;
 };
 static_assert(sizeof(GenerateMipsSpdArgs) == 48);
+enum class LocalShadowStaticAction : u32 {
+    BeginBuild = 1u,
+    SaveStatic = 2u,
+    LoadStatic = 3u,
+};
+struct LocalShadowStaticOpArgs {
+    u32 action;
+    u32 slot_id;
+    u32 dim;
+    u32 flags;
+    u64 cam_hash;
+};
+static_assert(sizeof(LocalShadowStaticOpArgs) == 24);
 } // namespace DirectVk
 
 template <typename Write, typename Irq>

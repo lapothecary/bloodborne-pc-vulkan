@@ -2341,13 +2341,20 @@ struct DynamicShadowTrackSlot {
     bool active = false;
     bool promoted_last_frame = false;
     bool is_stationary_world = false;
+    bool is_moving_carrier = false;
+    bool ever_far_from_player = false;
+    bool has_prev_raw = false;
     u64 last_frame_id = 0;
     u64 last_seen_us = 0;
+    u64 moving_until_us = 0;
     float raw_pos[3]{0.0f, 0.0f, 0.0f};
+    float prev_raw_pos[3]{0.0f, 0.0f, 0.0f};
     float smooth_pos[3]{0.0f, 0.0f, 0.0f};
+    float smooth_vel[3]{0.0f, 0.0f, 0.0f};
     float anchor_pos[3]{0.0f, 0.0f, 0.0f};
     float player_moved_while_still = 0.0f;
     float radius = 0.0f;
+    float smooth_radius = 0.0f;
     float promo_fade = 0.0f;
     int tier = 1;
 };
@@ -2436,6 +2443,11 @@ inline float DynShadowEnvFloat(const char* name, float def_val, float lo, float 
 
 inline float DynShadowTorchNearM() noexcept {
     static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_TORCH_NEAR", 0.26f, 0.01f, 0.60f);
+    return v;
+}
+
+inline float DynShadowEnemyTorchNearM() noexcept {
+    static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_ENEMY_TORCH_NEAR", 0.28f, 0.01f, 0.60f);
     return v;
 }
 
@@ -2540,6 +2552,10 @@ int MatchOrAllocDynShadowSlot(u64 fid, u64 now_us, const float orig_world[3], fl
     s.raw_pos[0] = orig_world[0];
     s.raw_pos[1] = orig_world[1];
     s.raw_pos[2] = orig_world[2];
+    s.prev_raw_pos[0] = orig_world[0];
+    s.prev_raw_pos[1] = orig_world[1];
+    s.prev_raw_pos[2] = orig_world[2];
+    s.has_prev_raw = true;
     s.smooth_pos[0] = orig_world[0];
     s.smooth_pos[1] = orig_world[1];
     s.smooth_pos[2] = orig_world[2];
@@ -2547,12 +2563,13 @@ int MatchOrAllocDynShadowSlot(u64 fid, u64 now_us, const float orig_world[3], fl
     s.anchor_pos[1] = orig_world[1];
     s.anchor_pos[2] = orig_world[2];
     s.radius = radius;
+    s.smooth_radius = radius;
     int t = 3;
-    if (d_player < 10.0f) {
+    if (d_player < 9.0f) {
         t = 0;
-    } else if (d_player < 20.0f) {
+    } else if (d_player < 15.0f) {
         t = 1;
-    } else if (d_player < 35.0f) {
+    } else if (d_player < 28.0f) {
         t = 2;
     }
     s.tier = std::clamp(t, min_tier, 3);
@@ -2561,17 +2578,30 @@ int MatchOrAllocDynShadowSlot(u64 fid, u64 now_us, const float orig_world[3], fl
 }
 
 inline void UpdateStationaryWorldFlag(DynamicShadowTrackSlot& s, const float orig_world[3],
-                                      float horiz_d, float player_step) noexcept {
+                                      float horiz_d, float player_step, u64 now_us) noexcept {
+    constexpr u64 kMovingHoldUs = 1000000ull; // stay in moving mode for 1.0 s after last >8.5 cm move
+    if (horiz_d > 2.05f) {
+        // Physically beyond player arm+torch reach: permanently exclude from player-held classification.
+        s.ever_far_from_player = true;
+    }
     const float ax = orig_world[0] - s.anchor_pos[0];
     const float ay = orig_world[1] - s.anchor_pos[1];
     const float az = orig_world[2] - s.anchor_pos[2];
     const float drift = std::sqrt(ax * ax + ay * ay + az * az);
-    if (drift > 0.12f) {
+    if (drift > 0.085f) {
         s.is_stationary_world = false;
+        s.is_moving_carrier = true;
+        s.moving_until_us = now_us + kMovingHoldUs;
         s.player_moved_while_still = 0.0f;
         s.anchor_pos[0] = orig_world[0];
         s.anchor_pos[1] = orig_world[1];
         s.anchor_pos[2] = orig_world[2];
+        return;
+    }
+    if (now_us < s.moving_until_us) {
+        // Recently moved (>8.5 cm): keep tracking smoothly as a moving carrier (e.g. walking enemy
+        // with a torch) instead of snapping back into the stationary deadzone on the very next frame.
+        s.is_stationary_world = false;
         return;
     }
     if (horiz_d > 1.75f) {
@@ -2590,17 +2620,17 @@ inline void UpdateStationaryWorldFlag(DynamicShadowTrackSlot& s, const float ori
 
 int UpdateHysteresisTier(int cur_tier, float d_player, int min_tier) noexcept {
     int t = std::clamp(cur_tier, min_tier, 3);
-    if (t > 0 && d_player < 10.0f) {
+    if (t > 0 && d_player < 9.0f) {
         t = 0;
-    } else if (t == 0 && d_player > 11.5f) {
-        t = (d_player < 20.0f) ? 1 : ((d_player < 35.0f) ? 2 : 3);
-    } else if (t > 1 && d_player < 20.0f) {
+    } else if (t == 0 && d_player > 10.5f) {
+        t = (d_player < 15.0f) ? 1 : ((d_player < 28.0f) ? 2 : 3);
+    } else if (t > 1 && d_player < 15.0f) {
         t = 1;
-    } else if (t == 1 && d_player > 22.0f) {
-        t = (d_player < 35.0f) ? 2 : 3;
-    } else if (t > 2 && d_player < 35.0f) {
+    } else if (t == 1 && d_player > 17.0f) {
+        t = (d_player < 28.0f) ? 2 : 3;
+    } else if (t > 2 && d_player < 28.0f) {
         t = 2;
-    } else if (t == 2 && d_player > 38.0f) {
+    } else if (t == 2 && d_player > 31.0f) {
         t = 3;
     }
     return std::clamp(t, min_tier, 3);
@@ -2608,16 +2638,30 @@ int UpdateHysteresisTier(int cur_tier, float d_player, int min_tier) noexcept {
 
 void UpdateFlameDamping(DynamicShadowTrackSlot& s, const float target_pos[3], float dt,
                         bool zero_lag, bool idle_lock = false) noexcept {
+    const float safe_dt = std::clamp(dt, 0.002f, 0.05f);
+    float inst_vx = 0.0f, inst_vy = 0.0f, inst_vz = 0.0f;
+    if (s.has_prev_raw) {
+        const float inv_dt = 1.0f / safe_dt;
+        inst_vx = (target_pos[0] - s.prev_raw_pos[0]) * inv_dt;
+        inst_vy = (target_pos[1] - s.prev_raw_pos[1]) * inv_dt;
+        inst_vz = (target_pos[2] - s.prev_raw_pos[2]) * inv_dt;
+    }
+    s.prev_raw_pos[0] = target_pos[0];
+    s.prev_raw_pos[1] = target_pos[1];
+    s.prev_raw_pos[2] = target_pos[2];
+    s.has_prev_raw = true;
+
     if (zero_lag) {
         // Player-held Torch / Hand Lantern MUST have 0.00 m position lag while walking, turning,
         // or swinging arms so the shadow camera never drags behind the flame into the torso.
-        // While standing completely still (idle breathing bob <= 3.5 cm), freeze the anchor
-        // bit-identically so VsmShadowMemo can cache static Torch cubemap faces at 0.00 ms!
+        // While standing completely still (idle breathing bob reaches ~3.6-3.8 cm), freeze the
+        // anchor bit-identically inside a 5.5 cm deadzone so Torch cubemaps don't snap-jitter!
+        s.smooth_vel[0] = s.smooth_vel[1] = s.smooth_vel[2] = 0.0f;
         if (idle_lock) {
             const float dx = target_pos[0] - s.smooth_pos[0];
             const float dy = target_pos[1] - s.smooth_pos[1];
             const float dz = target_pos[2] - s.smooth_pos[2];
-            if ((dx * dx + dy * dy + dz * dz) <= (0.035f * 0.035f)) {
+            if ((dx * dx + dy * dy + dz * dz) <= (0.055f * 0.055f)) {
                 return;
             }
         }
@@ -2626,41 +2670,94 @@ void UpdateFlameDamping(DynamicShadowTrackSlot& s, const float target_pos[3], fl
         s.smooth_pos[2] = target_pos[2];
         return;
     }
-    const float sx = target_pos[0] - s.smooth_pos[0];
-    const float sy = target_pos[1] - s.smooth_pos[1];
-    const float sz = target_pos[2] - s.smooth_pos[2];
-    const float delta = std::sqrt(sx * sx + sy * sy + sz * sz);
-    // Stationary world flames (wall sconces, altar candles, braziers) have procedural +-1-4 cm
-    // flicker wobble every frame. Hold the shadow origin bit-identical inside a 6.5 cm deadzone
-    // so stationary cubemap face matrices stay invariant and VsmShadowMemo caches static faces
-    // at 0.00 ms GPU / CPU 3 while shadows stay rock-steady without micro-swim.
-    if (s.is_stationary_world && delta < 0.065f) {
+    if (s.is_stationary_world) {
+        // Stationary world flames (wall sconces, altar candles, braziers) have procedural +-1-4 cm
+        // flicker wobble every frame. Hold the shadow origin bit-identical inside a 6.5 cm deadzone
+        // so stationary cubemap face matrices stay invariant and Step C / VsmShadowMemo cache static
+        // faces at 0.00 ms GPU / CPU 3 while shadows stay rock-steady without micro-swim.
+        s.smooth_vel[0] = s.smooth_vel[1] = s.smooth_vel[2] = 0.0f;
+        const float sx = target_pos[0] - s.smooth_pos[0];
+        const float sy = target_pos[1] - s.smooth_pos[1];
+        const float sz = target_pos[2] - s.smooth_pos[2];
+        const float delta = std::sqrt(sx * sx + sy * sy + sz * sz);
+        if (delta < 0.065f) {
+            return;
+        }
+        if (delta > 0.25f) {
+            s.smooth_pos[0] = target_pos[0];
+            s.smooth_pos[1] = target_pos[1];
+            s.smooth_pos[2] = target_pos[2];
+            return;
+        }
+        const float a_slow = 1.0f - std::exp(-safe_dt * 4.5f);
+        s.smooth_pos[0] += sx * a_slow;
+        s.smooth_pos[1] += sy * a_slow;
+        s.smooth_pos[2] += sz * a_slow;
         return;
     }
-    if (delta < 0.0005f || delta > 0.12f) {
+    // Moving carrier light (e.g. walking/patrolling enemy holding a torch):
+    // Decoupled velocity-feedforward tracker predicts steady carrier walking motion at ~0 lag
+    // while low-passing Bloodborne's 30 Hz +-2-4 cm procedural flame-position wobble that otherwise
+    // violently swings close-range shadows back and forth every frame.
+    const float v_a = 1.0f - std::exp(-safe_dt * 6.0f);
+    s.smooth_vel[0] += (inst_vx - s.smooth_vel[0]) * v_a;
+    s.smooth_vel[1] += (inst_vy - s.smooth_vel[1]) * v_a;
+    s.smooth_vel[2] += (inst_vz - s.smooth_vel[2]) * v_a;
+    const float spd2 = s.smooth_vel[0] * s.smooth_vel[0] + s.smooth_vel[1] * s.smooth_vel[1] +
+                       s.smooth_vel[2] * s.smooth_vel[2];
+    if (spd2 > 100.0f) {
+        const float sc = 10.0f / std::sqrt(spd2);
+        s.smooth_vel[0] *= sc;
+        s.smooth_vel[1] *= sc;
+        s.smooth_vel[2] *= sc;
+    }
+    const float pred_x = s.smooth_pos[0] + s.smooth_vel[0] * safe_dt;
+    const float pred_y = s.smooth_pos[1] + s.smooth_vel[1] * safe_dt;
+    const float pred_z = s.smooth_pos[2] + s.smooth_vel[2] * safe_dt;
+    const float ex = target_pos[0] - pred_x;
+    const float ey = target_pos[1] - pred_y;
+    const float ez = target_pos[2] - pred_z;
+    const float err = std::sqrt(ex * ex + ey * ey + ez * ez);
+    if (err > 0.40f) {
+        // Teleport / respawn jump: snap cleanly without overshoot.
         s.smooth_pos[0] = target_pos[0];
         s.smooth_pos[1] = target_pos[1];
         s.smooth_pos[2] = target_pos[2];
+        s.smooth_vel[0] = s.smooth_vel[1] = s.smooth_vel[2] = 0.0f;
         return;
     }
-    // Stationary fires use gentle 4.5 Hz EMA for micro-flicker (< 4.5 cm); moving lights (e.g.
-    // walking enemies with torches) immediately ramp to 1:1 tracking with <= 3.5 cm max lag.
-    const float a_slow = 1.0f - std::exp(-dt * 4.5f);
-    const float blend = std::clamp((delta - 0.045f) / 0.045f, 0.0f, 1.0f);
-    const float alpha = a_slow + (1.0f - a_slow) * (blend * blend);
-    s.smooth_pos[0] += sx * alpha;
-    s.smooth_pos[1] += sy * alpha;
-    s.smooth_pos[2] += sz * alpha;
-    // Hard-cap residual lag <= 3.5 cm so no moving torch ever falls inside its carrier's body.
+    const float blend = std::clamp((err - 0.030f) / 0.060f, 0.0f, 1.0f);
+    const float freq_pos = 5.5f + 16.5f * (blend * blend);
+    const float alpha = 1.0f - std::exp(-safe_dt * freq_pos);
+    s.smooth_pos[0] = pred_x + ex * alpha;
+    s.smooth_pos[1] = pred_y + ey * alpha;
+    s.smooth_pos[2] = pred_z + ez * alpha;
+    // Hard-cap residual lag <= 4.5 cm so a fast torch-swing attack never falls inside the carrier's body.
     const float rx = target_pos[0] - s.smooth_pos[0];
     const float ry = target_pos[1] - s.smooth_pos[1];
     const float rz = target_pos[2] - s.smooth_pos[2];
     const float rem = std::sqrt(rx * rx + ry * ry + rz * rz);
-    if (rem > 0.035f) {
-        const float pull = (rem - 0.035f) / rem;
+    if (rem > 0.045f) {
+        const float pull = (rem - 0.045f) / rem;
         s.smooth_pos[0] += rx * pull;
         s.smooth_pos[1] += ry * pull;
         s.smooth_pos[2] += rz * pull;
+    }
+}
+
+inline void UpdateRadiusStabilizer(DynamicShadowTrackSlot& s, float raw_radius) noexcept {
+    if (s.smooth_radius <= 0.01f) {
+        s.smooth_radius = raw_radius;
+        return;
+    }
+    // Flickering flames (torches, sconces, braziers) wobble their point-light radius by +-0.5-3%
+    // every frame (`packed + 0x7c`), changing shadow `far` (`cbScene[0..1]`) and projection terms
+    // (`cbScene[208..211]`) every frame while diffuse/specular color flicker already carries the
+    // visible flame animation. Hold `smooth_radius` bit-identical inside a 4% deadzone so BOTH
+    // the shadow map and deferred lighting stay 100% matched and VsmShadowMemo caches static faces.
+    const float tol = std::clamp(s.smooth_radius * 0.04f, 0.05f, 0.50f);
+    if (std::fabs(raw_radius - s.smooth_radius) > tol) {
+        s.smooth_radius = raw_radius;
     }
 }
 
@@ -3023,6 +3120,28 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     size_t num_candidates = 0;
     bool has_player_held = false;
 
+    // Whole-light main-camera frustum sphere test: if a point light's entire sphere of influence
+    // `(orig_world, radius + 0.60 m)` lies strictly outside ANY of the 6 verified camera frustum
+    // planes, zero visible screen pixels can ever receive photons from it -> skip all 6 faces on
+    // CPU 1a, CPU 2, CPU 3, and GPU with 0.00 visual difference!
+    auto light_sphere_outside_camera = [&](const float pos[3], float rad,
+                                           float dist_player) noexcept -> bool {
+        if (!g_dyn_shadow_cam_planes_valid || dist_player <= 2.5f) {
+            return false;
+        }
+        const float r_pad = rad + 0.60f;
+        for (int j = 0; j < 6; ++j) {
+            const float d = g_dyn_shadow_cam_planes[j][0] * pos[0] +
+                            g_dyn_shadow_cam_planes[j][1] * pos[1] +
+                            g_dyn_shadow_cam_planes[j][2] * pos[2] +
+                            g_dyn_shadow_cam_planes[j][3];
+            if (d > r_pad) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     // Pass 1: Collect active vanilla shadowed point lights (never resurrecting distant lights
     // already culled by PS4 with score > 15), count shadowed spotlights for exact 48-face
     // pool headroom, and collect Bucket A promotion candidates.
@@ -3089,6 +3208,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             if (!std::isfinite(orig_score) || orig_score > 15.0f) {
                 continue;
             }
+            if (light_sphere_outside_camera(orig_world, radius, d_player)) {
+                packed[0xa0] = 0u;
+                continue;
+            }
             if (num_native < native_lights.size()) {
                 auto& nc = native_lights[num_native++];
                 nc.packed = packed;
@@ -3117,6 +3240,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             skip_reason = "radius";
         } else if (d_player > 24.0f) {
             skip_reason = "far";
+        } else if (light_sphere_outside_camera(orig_world, radius, d_player)) {
+            skip_reason = "offscreen";
         } else if (diff_luma < 0.16f) {
             skip_reason = "dim";
         } else if (!is_warm && (diff_luma < 0.45f || spec_luma < 0.05f || radius > 16.0f)) {
@@ -3143,7 +3268,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         slot.raw_pos[1] = orig_world[1];
         slot.raw_pos[2] = orig_world[2];
         slot.radius = radius;
-        UpdateStationaryWorldFlag(slot, orig_world, horiz_d, player_step);
+        UpdateStationaryWorldFlag(slot, orig_world, horiz_d, player_step, now_us);
 
         // Velocity-aware Player Fill-Light rejection:
         // Stationary world lights (e.g. Oedon Chapel's center moonlight) NEVER get rejected even
@@ -3173,8 +3298,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
 
         const bool is_player_held =
-            have_player_pos && !slot.is_stationary_world && is_warm && horiz_d <= 1.65f &&
-            dy >= -0.25f && dy <= 2.50f && radius >= 2.4f && radius <= 22.0f;
+            have_player_pos && !slot.is_stationary_world && !slot.ever_far_from_player && is_warm &&
+            horiz_d <= 1.65f && dy >= -0.25f && dy <= 2.50f && radius >= 2.4f && radius <= 22.0f;
         const bool is_hand_lantern = is_player_held && horiz_d < 0.44f && dy >= 0.55f && dy <= 1.30f;
 
         float score = 0.0f;
@@ -3222,15 +3347,19 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const int reserved_for_player =
         (allow_promote && has_player_held && max_promoted_cfg > 0 && pool_avail_cubes >= 1) ? 1 : 0;
     const int max_native_cubes = std::max(0, pool_avail_cubes - reserved_for_player);
+    // Keep all native lights in the player's immediate room (<= 16 m), while capping far-away
+    // background native lights (> 16 m in adjacent rooms) to `max_total_cfg - reserved_for_player`
+    // so distant corridor lamps don't inflate an 8-cubemap scene on CPU 1a / GPU.
+    const int far_native_cap = std::max(0, std::min(max_total_cfg, pool_avail_cubes) - reserved_for_player);
     // Reserve 1 top-tier 512px slot for a player-held Torch / Hand Lantern whenever expanded pool is active.
     const int native_lod0_cap = std::max(0, max_lod0 - reserved_for_player);
     int native_shadow_count = 0;
     int native_near_count = 0;
     for (size_t ni = 0; ni < num_native; ++ni) {
         const auto& nc = native_lights[ni];
-        if (native_shadow_count >= max_native_cubes) {
-            // Excess distant vanilla light would exhaust the 48-face pool before the Torch allocates:
-            // suppress its shadow cleanly for this frame so nearby lights never lose their cubemap.
+        const int cap_here = (nc.d_player <= 16.0f) ? max_native_cubes : far_native_cap;
+        if (native_shadow_count >= cap_here) {
+            // Excess distant vanilla light would exhaust budget/pool: suppress cleanly this frame.
             nc.packed[0xa0] = 0u;
             continue;
         }
@@ -3249,7 +3378,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         s.raw_pos[1] = nc.orig_world[1];
         s.raw_pos[2] = nc.orig_world[2];
         s.radius = nc.radius;
-        UpdateStationaryWorldFlag(s, nc.orig_world, nc.horiz_d, player_step);
+        UpdateRadiusStabilizer(s, nc.radius);
+        UpdateStationaryWorldFlag(s, nc.orig_world, nc.horiz_d, player_step, now_us);
         if (!is_new) {
             s.tier = UpdateHysteresisTier(s.tier, nc.d_player, min_tier);
             UpdateFlameDamping(s, nc.orig_world, dt, false);
@@ -3264,6 +3394,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
         const float new_score = kTierScores[std::clamp(tier, 0, 3)];
         std::memcpy(nc.packed + 0x98, &new_score, sizeof(new_score));
+        std::memcpy(nc.packed + 0x7c, &s.smooth_radius, sizeof(s.smooth_radius));
 
         float cols[4][4]{};
         if (ReadViewMatVerified(render_ctx_addr, nc.orig_world, nc.packed, cols)) {
@@ -3271,7 +3402,11 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             ApplyShadowOrigin(nc.packed, nc.orig_world, s.smooth_pos, cols);
         }
         if (g_dyn_shadow_near_count < kDynShadowNearCap) {
-            g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {nc.packed, DynShadowWorldNearM()};
+            const bool nc_is_warm = (nc.diff_rgb[0] > nc.diff_rgb[2] * 1.18f) &&
+                                    (nc.diff_rgb[0] >= nc.diff_rgb[1] * 0.85f);
+            const float nc_near_m =
+                (nc_is_warm && s.is_moving_carrier) ? DynShadowEnemyTorchNearM() : DynShadowWorldNearM();
+            g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {nc.packed, nc_near_m};
         }
         if (do_dump && nc.d_player < 28.0f) {
             std::printf("  [NATIVE] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
@@ -3339,9 +3474,11 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             s.smooth_pos[0] = target_world[0];
             s.smooth_pos[1] = target_world[1];
             s.smooth_pos[2] = target_world[2];
+            s.smooth_radius = c.radius;
         } else {
             s.tier = UpdateHysteresisTier(s.tier, c.d_player, min_tier);
             UpdateFlameDamping(s, target_world, dt, c.is_player_held, idle_torch_lock);
+            UpdateRadiusStabilizer(s, c.radius);
         }
 
         int tier = in_active ? s.tier : std::max(s.tier, 1);
@@ -3357,6 +3494,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         std::memcpy(c.packed + 0x9c, &final_strength, sizeof(final_strength));
         const float new_score = kTierScores[std::clamp(tier, 0, 3)];
         std::memcpy(c.packed + 0x98, &new_score, sizeof(new_score));
+        std::memcpy(c.packed + 0x7c, &s.smooth_radius, sizeof(s.smooth_radius));
 
         if (!c.is_player_held || idle_torch_lock) {
             float cols[4][4]{};
@@ -3366,9 +3504,13 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             }
         }
         if (g_dyn_shadow_near_count < kDynShadowNearCap) {
-            const float near_m = c.is_hand_lantern
-                                     ? DynShadowLanternNearM()
-                                     : (c.is_player_held ? DynShadowTorchNearM() : DynShadowWorldNearM());
+            const float near_m =
+                c.is_hand_lantern
+                    ? DynShadowLanternNearM()
+                    : (c.is_player_held
+                           ? DynShadowTorchNearM()
+                           : ((c.is_warm && s.is_moving_carrier) ? DynShadowEnemyTorchNearM()
+                                                                 : DynShadowWorldNearM()));
             g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {c.packed, near_m};
         }
 
@@ -3477,6 +3619,7 @@ void PS4_SYSV_ABI PointLightShadowPreAllocHook(u64 /*user*/, const Core::GuestRe
     const int min_tier = (expanded && sq <= 1) ? 1 : 0;
 
     float smooth_world[3]{orig_world[0], orig_world[1], orig_world[2]};
+    float smooth_rad = radius;
     int chosen_tier = min_tier;
     {
         std::scoped_lock lk{g_dyn_shadow_mutex};
@@ -3502,6 +3645,7 @@ void PS4_SYSV_ABI PointLightShadowPreAllocHook(u64 /*user*/, const Core::GuestRe
         s.raw_pos[1] = orig_world[1];
         s.raw_pos[2] = orig_world[2];
         s.radius = radius;
+        UpdateRadiusStabilizer(s, radius);
         if (!is_new) {
             s.tier = UpdateHysteresisTier(s.tier, d_player, min_tier);
             UpdateFlameDamping(s, orig_world, g_dyn_shadow_dt, false);
@@ -3510,11 +3654,13 @@ void PS4_SYSV_ABI PointLightShadowPreAllocHook(u64 /*user*/, const Core::GuestRe
         smooth_world[0] = s.smooth_pos[0];
         smooth_world[1] = s.smooth_pos[1];
         smooth_world[2] = s.smooth_pos[2];
+        smooth_rad = s.smooth_radius;
     }
 
     static constexpr float kTierScores[4] = {0.05f, 0.25f, 1.0f, 5.0f};
     const float new_score = kTierScores[std::clamp(chosen_tier, 0, 3)];
     std::memcpy(packed + 0x98, &new_score, sizeof(new_score));
+    std::memcpy(packed + 0x7c, &smooth_rad, sizeof(smooth_rad));
 
     float cols[4][4]{};
     if (ReadViewMatVerified(r->rax, orig_world, packed, cols)) {
@@ -3555,31 +3701,58 @@ void PS4_SYSV_ABI LocalShadowDrawMaskHook(u64 /*user*/, const Core::GuestRegiste
     }
     u64 mask = DynShadowCasterMaskBits();
     if (mask != 0x4ull) {
-        // Hero-only bit-0 caster expansion: keep full bit-0 solid geometry (interior walls,
-        // pillars, arches, bottles, candlesticks, broken shards) on 512px hero cubemaps (Player
-        // Torch + closest fireplace/brazier), whereas secondary 256/128/64px cubemaps use fast
-        // `0x6` (CSM + VSM solid casters) to cut secondary geometry/draws with zero visible loss.
-        if ((mask & 0x1ull) != 0ull && r->rax >= 0x10000ull) {
+        // Tiered caster expansion by cubemap resolution:
+        // - 512px hero cubemaps (Player Torch + closest room lamp): full `0x7` (walls, pillars,
+        //   arches, bottles, candlesticks, hats, pebbles, urns, Chr, Obj).
+        // - 256px secondary room lamps (9..16 m): `0x6` (CSM + VSM solid casters + sub-texel cull).
+        // - 128px / 64px far background lamps (> 16 m): vanilla `0x4` (major casters + Chr only),
+        //   avoiding ~500-700 distant small-prop shadow draws/frame with zero visible loss!
+        if (r->rax >= 0x10000ull) {
+            // Sealed from sub_22b5b10 (0x22b5b52..0x22b5b6e): pass_ctx + 0x3f8 holds the MAIN
+            // camera (2560x1440); the actual face LocalShadowEntry (0x680 B, vpW/vpH at +0x5c/+0x60)
+            // lives at *(pLightQueue + 0x168) + (passId - 5) * 0x680.
             const auto* pass_ctx = reinterpret_cast<const u8*>(r->rax);
-            const u8* p_cam = nullptr;
-            std::memcpy(&p_cam, pass_ctx + 0x3f8, sizeof(p_cam));
-            if (reinterpret_cast<uintptr_t>(p_cam) >= 0x10000ull) {
-                u32 vp_w = 0u;
-                u32 vp_h = 0u;
-                std::memcpy(&vp_w, p_cam + 0x5c, sizeof(vp_w));
-                std::memcpy(&vp_h, p_cam + 0x60, sizeof(vp_h));
-                if (vp_w > 0u && vp_w == vp_h && vp_w < 512u) {
-                    mask &= ~0x1ull;
+            u32 pass_id = 0u;
+            std::memcpy(&pass_id, pass_ctx + 0x114, sizeof(pass_id));
+            if (pass_id >= 5u && pass_id <= 0x34u) {
+                const u64 gm = *reinterpret_cast<const volatile u64*>(ImageBase + 0x5540dd8ull);
+                if (gm >= 0x10000ull && gm < 0x0000800000000000ull) {
+                    const u64 p_lq = *reinterpret_cast<const volatile u64*>(gm + 0x5878ull);
+                    if (p_lq >= 0x10000ull && p_lq < 0x0000800000000000ull) {
+                        const u64 entries_begin =
+                            *reinterpret_cast<const volatile u64*>(p_lq + 0x168ull);
+                        const u64 entries_end =
+                            *reinterpret_cast<const volatile u64*>(p_lq + 0x170ull);
+                        const u64 byte_off = static_cast<u64>(pass_id - 5u) * 0x680ull;
+                        if (entries_begin >= 0x10000ull &&
+                            entries_end >= entries_begin + byte_off + 0x680ull) {
+                            const auto* p_cam =
+                                reinterpret_cast<const u8*>(entries_begin + byte_off);
+                            u32 vp_w = 0u;
+                            u32 vp_h = 0u;
+                            std::memcpy(&vp_w, p_cam + 0x5c, sizeof(vp_w));
+                            std::memcpy(&vp_h, p_cam + 0x60, sizeof(vp_h));
+                            if (vp_w > 0u && vp_w == vp_h) {
+                                if (vp_w <= 128u) {
+                                    mask = 0x4ull;
+                                } else if (vp_w < 512u) {
+                                    mask &= ~0x1ull;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         // Original instruction right after this hook does `or ecx, 0x4`, so ORing (mask & ~0x4)
         // produces the exact requested bitmask live-toggleable per frame!
-        const_cast<Core::GuestRegisterSnapshot*>(r)->rcx |= (mask & 0x3full);
+        if (mask != 0x4ull) {
+            const_cast<Core::GuestRegisterSnapshot*>(r)->rcx |= (mask & 0x3full);
+        }
         if (!g_dyn_shadow_casters_logged.exchange(true, std::memory_order_relaxed)) {
             std::printf("[DynShadow] Expanded local shadow casters active (hero 512px "
                         "drawMask=%#llx solid Map/walls/pillars/candlesticks+Chr+Obj, secondary "
-                        "256/128/64px 0x6, SFX/VFX listeners filtered)\n",
+                        "256px 0x6+subtexel, far 128/64px 0x4, SFX/VFX listeners filtered)\n",
                         static_cast<unsigned long long>(DynShadowCasterMaskBits() | 0x4ull));
         }
     }

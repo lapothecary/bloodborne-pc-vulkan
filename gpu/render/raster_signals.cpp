@@ -547,6 +547,14 @@ bool Rasterizer::PipeSignals() const {
     return enabled && HonestLabels() && UseDrawPipe() && OnStageA();
 }
 
+void Rasterizer::SubmitForSignalsTask(Rasterizer& self, const u8*) {
+    self.SubmitForSignalsNow();
+}
+
+void Rasterizer::ProcessDirectTextureEventsTask(Rasterizer& self, const u8*) {
+    self.ProcessDirectTextureEvents();
+}
+
 void Rasterizer::SubmitForSignals() {
     if (!HonestLabels()) {
         return;
@@ -555,9 +563,11 @@ void Rasterizer::SubmitForSignals() {
         // Decided (and submitted) on the recording thread after this submission's draws and
         // fences: here they may not even be recorded yet.
         static constexpr u8 none = 0;
-        RunInOrder([](Rasterizer& self, const u8*) { self.SubmitForSignalsNow(); }, &none, 0,
-                   BbToggle::PipelinedTasks, false);
+        RunInOrder(&Rasterizer::SubmitForSignalsTask, &none, 0, BbToggle::PipelinedTasks, false);
         return;
+    }
+    if (OnStageA() && HasPendingVsmShadowWork()) {
+        FlushVsmShadowMemo("submit_signals");
     }
     SubmitForSignalsNow();
 }

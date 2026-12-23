@@ -356,6 +356,53 @@ int GX_SYSV_ABI bb_direct_vk_csm_static_cache_allowed() noexcept {
     return 1;
 }
 
+int GX_SYSV_ABI bb_direct_vk_local_shadow_static_cache_allowed() noexcept {
+    return Vulkan::Runtime::LocalShadowStaticCacheAllowed() ? 1 : 0;
+}
+
+std::uint32_t GX_SYSV_ABI bb_direct_vk_local_shadow_static_epoch() noexcept {
+    return Vulkan::Runtime::LocalShadowStaticEpoch();
+}
+
+void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t* stats19) noexcept {
+    if (!stats19 || stats19[0] == 0) {
+        return;
+    }
+    const auto g = Vulkan::Runtime::GetLocalShadowGpuStats();
+    std::fprintf(stderr,
+                 "[LocalShadow-Static] faces=%llu | hit=%llu (zero_dyn=%llu) build=%llu "
+                 "moving=%llu abort=%llu inv=%llu sp0=%llu | ents: static_skipped=%llu dyn_kept=%llu "
+                 "static_built=%llu | rej: vtbl=%llu(0x%llx) cat=%llu mdl=%llu def=%llu mat>64=%llu "
+                 "move=%llu coll=%llu | gpu: save=%llu/%llu loadC=%llu/%llu loadD=%llu(skip=%llu)/%llu\n",
+                 static_cast<unsigned long long>(stats19[0]),
+                 static_cast<unsigned long long>(stats19[1]),
+                 static_cast<unsigned long long>(stats19[2]),
+                 static_cast<unsigned long long>(stats19[3]),
+                 static_cast<unsigned long long>(stats19[4]),
+                 static_cast<unsigned long long>(stats19[5]),
+                 static_cast<unsigned long long>(stats19[6]),
+                 static_cast<unsigned long long>(stats19[10]),
+                 static_cast<unsigned long long>(stats19[7]),
+                 static_cast<unsigned long long>(stats19[8]),
+                 static_cast<unsigned long long>(stats19[9]),
+                 static_cast<unsigned long long>(stats19[11]),
+                 static_cast<unsigned long long>(stats19[18]),
+                 static_cast<unsigned long long>(stats19[12]),
+                 static_cast<unsigned long long>(stats19[13]),
+                 static_cast<unsigned long long>(stats19[14]),
+                 static_cast<unsigned long long>(stats19[15]),
+                 static_cast<unsigned long long>(stats19[16]),
+                 static_cast<unsigned long long>(stats19[17]),
+                 static_cast<unsigned long long>(g.saves_ok),
+                 static_cast<unsigned long long>(g.saves_fail),
+                 static_cast<unsigned long long>(g.load_c_ok),
+                 static_cast<unsigned long long>(g.load_c_fail),
+                 static_cast<unsigned long long>(g.load_d_ok),
+                 static_cast<unsigned long long>(g.load_d_skip),
+                 static_cast<unsigned long long>(g.load_d_fail));
+    std::fflush(stderr);
+}
+
 void GX_SYSV_ABI bb_direct_vk_log_csm_static_stats(const std::uint64_t* stats12) noexcept {
     if (!stats12) {
         return;

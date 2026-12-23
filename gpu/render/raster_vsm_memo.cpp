@@ -39,9 +39,33 @@ constexpr size_t kNumPage64kSlots =
 
 std::array<std::atomic<u32>, kNumPage64kSlots> g_page64k_write_epoch{};
 std::atomic<u32> g_fallback_write_epoch{1u};
+// Fine 256-byte hashed write-epoch table (`256 KiB` static BSS) + 64-KiB bulk-write epoch (ONLY
+// bumped for writes > 16 KiB): eliminates false sharing between settled static 96-byte native CBs
+// (`cbWorldMatrix` / `cbMaterial`) and neighboring dynamic writes on the same 64 KiB heap page!
+constexpr u64 kFine256Shift = 8u;
+constexpr size_t kNumFine256Slots = 65536u;
+constexpr u64 kFine256MaxSpanBytes = 16384u;
+std::array<std::atomic<u32>, kNumFine256Slots> g_fine256_write_epoch{};
+std::array<std::atomic<u32>, kNumPage64kSlots> g_page64k_bulk_write_epoch{};
+std::atomic<u32> g_fallback_bulk_write_epoch{1u};
+std::array<std::atomic<u32>, kNumPage64kSlots> g_page64k_retire_epoch{};
+std::atomic<u32> g_fallback_retire_epoch{1u};
+std::atomic<u64> g_retire_global_gen{1ULL};
 
-// Lock-free 256-slot retired-texture ring drained by Stage A.
-constexpr size_t kRetireRingSize = 256u;
+inline size_t Fine256Bucket(u64 line256) noexcept {
+    line256 ^= line256 >> 33;
+    line256 *= 0xff51afd7ed558ccdULL;
+    line256 ^= line256 >> 33;
+    return static_cast<size_t>(line256 & (kNumFine256Slots - 1u));
+}
+
+// Atomic tracked VA bounds mirrored from Stage A so `NoteRetiredTextureRangeGlobal` fast-rejects
+// the 99.999% of transient frees outside the VSM shadow pool before touching `g_retire_ring`.
+std::atomic<VAddr> g_tracked_va_min{~0ULL};
+std::atomic<VAddr> g_tracked_va_max{0ULL};
+
+// Lock-free 1024-slot retired-texture ring drained by Stage A.
+constexpr size_t kRetireRingSize = 1024u;
 struct RetireSlot {
     std::atomic<u64> seq{0};
     VAddr addr = 0;
@@ -63,19 +87,19 @@ constexpr bool IsVsmDim(u32 dim) noexcept {
 }
 
 void CaptureStageBChunks(const Gcn::Regs& regs, VsmShadowMemo::StageBChunks& out) noexcept {
-    for (u32 bit = 0; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
-        std::memcpy(&out[bit * Gcn::RegDirty::StageBChunkWords],
-                    regs.reg_array.data() + Gcn::RegDirty::StageBChunkWordOffset(bit),
-                    Gcn::RegDirty::StageBChunkWords * sizeof(u32));
-    }
+    static_assert(Gcn::RegDirty::StageBNumChunks == 118u && Gcn::RegDirty::StageBChunkWords == 8u);
+    const u32* src = regs.reg_array.data();
+    std::memcpy(&out[0u], src + 0xA000u, 114u * 8u * sizeof(u32));
+    std::memcpy(&out[114u * 8u], src + 0xC038u, 8u * sizeof(u32));
+    std::memcpy(&out[115u * 8u], src + 0xC240u, 3u * 8u * sizeof(u32));
 }
 
 void RestoreStageBChunks(Gcn::Regs& regs, const VsmShadowMemo::StageBChunks& in) noexcept {
-    for (u32 bit = 0; bit < Gcn::RegDirty::StageBNumChunks; ++bit) {
-        std::memcpy(regs.reg_array.data() + Gcn::RegDirty::StageBChunkWordOffset(bit),
-                    &in[bit * Gcn::RegDirty::StageBChunkWords],
-                    Gcn::RegDirty::StageBChunkWords * sizeof(u32));
-    }
+    static_assert(Gcn::RegDirty::StageBNumChunks == 118u && Gcn::RegDirty::StageBChunkWords == 8u);
+    u32* dst = regs.reg_array.data();
+    std::memcpy(dst + 0xA000u, &in[0u], 114u * 8u * sizeof(u32));
+    std::memcpy(dst + 0xC038u, &in[114u * 8u], 8u * sizeof(u32));
+    std::memcpy(dst + 0xC240u, &in[115u * 8u], 3u * 8u * sizeof(u32));
 }
 
 void MarkStageBDiffDirty(const VsmShadowMemo::StageBChunks& prev,
@@ -106,18 +130,58 @@ inline u64 MixU64(u64 h, u64 v) noexcept {
     return h;
 }
 
-inline u64 HashConstantBufferBytes(u64 seed, const u8* ptr, u64 byte_size) noexcept {
-    // Verified across all 7 VSM shaders (`vs 0x167daba6`, `0x5ecabf03`, `0xbc49f900`,
-    // `0x288c510c`, `0x48ecf308` + `ps 0x1ae03d75`, `0x12483d6d`): `cbSceneParam` (`864` B =
-    // `216` dwords) is only read at `dword 1` (`[0..32)` near/far/viewport) and `dwords 183, 187,
-    // 191, 200..215` (`[720..864)` shadow camera eye + `4x4` `viewProj`). Bytes `[32..720)` hold
-    // global main-camera / frame-timer data that changes when rotating the player camera.
-    if (byte_size == 864u) {
-        u64 h = XXH3_64bits_withSeed(ptr, 32u, seed);
-        h = XXH3_64bits_withSeed(ptr + 720u, 144u, h);
-        return h;
+inline u64 HashCbSceneParam(u64 seed, const u8* ptr) noexcept {
+    // Verified across all 19 VSM VS shaders & 8 VSM PS shaders via spirv-dis: `cbSceneParam`
+    // (`864` B = `216` dwords) is ONLY read at `[0..32)` (near/far/1_over_far) and `[720..864)`
+    // (`dwords 183, 187, 191` shadow camera eye + `dwords 200..215` `4x4` `viewProj`). Bytes
+    // `[32..720)` hold main-camera / frame-timer data that changes when rotating the player camera.
+    u64 h = XXH3_64bits_withSeed(ptr, 32u, seed);
+    h = XXH3_64bits_withSeed(ptr + 720u, 144u, h);
+    return h;
+}
+
+// Verified via spirv-dis across all 19 VSM vertex shaders in Bloodborne:
+// - Single-instance shaders read ONLY `dword 20` (`bytes [80..84)`) from `VS_CB[0]` (`N * 208 B`
+//   `cbPerInstance`), ignoring the other 204 unused per-frame bytes and bucket size rounding.
+constexpr bool IsSingleInstCb0Dword20Vs(u64 vs_hash) noexcept {
+    switch (vs_hash) {
+    case 0x00000000167daba6ULL:
+    case 0x00000000965e549aULL:
+    case 0x00000000288c510cULL:
+    case 0x00000000817edf5eULL:
+    case 0x00000000c63d6009ULL:
+    case 0x00000000ae894a3aULL:
+    case 0x0000000006c6ab9dULL:
+    case 0x000000006938b923ULL:
+    case 0x00000000bc49f900ULL:
+    case 0x000000005ecabf03ULL:
+    case 0x000000000885ab9eULL:
+    case 0x00000000ed7d884bULL:
+    case 0x00000000bafc6679ULL:
+    case 0x000000006d62bf0bULL:
+        return true;
+    default:
+        return false;
     }
-    return XXH3_64bits_withSeed(ptr, static_cast<size_t>(byte_size), seed);
+}
+
+// Multi-instance VSM vertex shaders read ONLY `dword (gl_InstanceIndex * 52 + 20)` from `VS_CB[0]`
+// (`N * 208 B` `cbPerInstance`), indexing into `48 B` (`3x4` world matrix) entries in `VS_CB[1]`.
+constexpr bool IsMultiInstCb0Dword20Vs(u64 vs_hash) noexcept {
+    return vs_hash == 0x000000002a09ba51ULL || vs_hash == 0x0000000002353db4ULL ||
+           vs_hash == 0x00000000030bbb51ULL;
+}
+
+// Special cloth/aux VSM vertex shaders: `VS_CB[0]` reads ONLY `dword 32`, `VS_CB[2]` (`N * 208 B`)
+// reads ONLY `dword 20`.
+constexpr bool IsAuxCb2Dword20Vs(u64 vs_hash) noexcept {
+    return vs_hash == 0x00000000b1cb8646ULL || vs_hash == 0x0000000048ecf308ULL;
+}
+
+// Alpha-tested VSM pixel shaders read ONLY `dwords 20..21` (`bytes [80..88)`) from `PS_CB[1]`.
+constexpr bool IsAlphaTestPsCb1Dword20_21(u64 ps_hash) noexcept {
+    return ps_hash == 0x00000000ff841760ULL || ps_hash == 0x000000008e251142ULL ||
+           ps_hash == 0x0000000095391146ULL || ps_hash == 0x000000007d803a20ULL;
 }
 
 u64 ComputeEmptyFaceDigest(const u32 clear_rgba[4], u32 dim) noexcept {
@@ -136,8 +200,8 @@ struct ReplayScope {
 } // namespace
 
 VsmShadowMemo::VsmShadowMemo() {
-    bound_ranges_init:
     pending_face.bound_ranges.reserve(64);
+    pending_meta_tasks.reserve(32);
     for (auto& d : pending_face.draws) {
         d.vsharps.reserve(16);
         for (auto& st : d.stages) {
@@ -145,7 +209,64 @@ VsmShadowMemo::VsmShadowMemo() {
             st.flattened_ud_buf.reserve(48);
         }
     }
-    (void)&&bound_ranges_init;
+}
+
+void VsmShadowMemo::NoteTrackedRange(VAddr base, u64 span) noexcept {
+    if (!base || span == 0u) {
+        return;
+    }
+    const VAddr end = (span > (~0ULL - base)) ? ~0ULL : (base + span);
+    if (base < tracked_va_min) {
+        tracked_va_min = base;
+        g_tracked_va_min.store(tracked_va_min, std::memory_order_relaxed);
+    }
+    if (end > tracked_va_max) {
+        tracked_va_max = end;
+        g_tracked_va_max.store(tracked_va_max, std::memory_order_release);
+    }
+}
+
+bool VsmShadowMemo::TryDeferMetaTask(Rasterizer& rasterizer, Rasterizer::OrderedTask task,
+                                     const void* data, u32 size) {
+    if (replaying || !HasPendingWork()) {
+        return false;
+    }
+    const bool is_deferrable = task == &BbCp::Tasks::DirectVkReleaseLabelsBatchTask ||
+                               task == &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask ||
+                               task == &BbCp::Tasks::DirectVkTimestampQueryTask ||
+                               task == &BbCp::Tasks::EventWriteEopTask ||
+                               task == &Rasterizer::SubmitForSignalsTask;
+    if (!is_deferrable) {
+        return false;
+    }
+    if (!data || size > sizeof(DeferredMetaTask::payload) || pending_meta_tasks.size() >= 128u) {
+        FlushAll(rasterizer, "meta_overflow");
+        return false;
+    }
+    DeferredMetaTask entry{};
+    entry.task = task;
+    entry.size = size;
+    if (size != 0u) {
+        std::memcpy(entry.payload.data(), data, size);
+    }
+    pending_meta_tasks.push_back(entry);
+    return true;
+}
+
+void VsmShadowMemo::DrainPendingMetaTasks(Rasterizer& rasterizer) {
+    if (pending_meta_tasks.empty()) {
+        return;
+    }
+    // Move out before replaying in strict FIFO order so nested calls see an empty queue.
+    std::vector<DeferredMetaTask> local;
+    local.swap(pending_meta_tasks);
+    ReplayScope scope{replaying};
+    for (const auto& entry : local) {
+        if (entry.task) {
+            rasterizer.RunInOrder(entry.task, entry.payload.data(), entry.size,
+                                  BbToggle::PipelinedTasks, false);
+        }
+    }
 }
 
 bool VsmShadowMemo::Enabled() noexcept {
@@ -161,6 +282,14 @@ void VsmShadowMemo::NoteBufferWriteGlobal(VAddr addr, u64 byte_size) noexcept {
         return;
     }
     const VAddr end = (byte_size > (~0ULL - addr)) ? ~0ULL : (addr + byte_size);
+    const bool is_fine = (byte_size <= kFine256MaxSpanBytes);
+    if (is_fine) {
+        const u64 g_lo = addr >> kFine256Shift;
+        const u64 g_hi = (end - 1u) >> kFine256Shift;
+        for (u64 g = g_lo; g <= g_hi; ++g) {
+            g_fine256_write_epoch[Fine256Bucket(g)].fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
     if (addr < kGpuSpaceEnd && end > kGpuSpaceBase) {
         const VAddr clamped_lo = std::max(addr, kGpuSpaceBase);
         const VAddr clamped_hi = std::min(end, kGpuSpaceEnd);
@@ -172,12 +301,21 @@ void VsmShadowMemo::NoteBufferWriteGlobal(VAddr addr, u64 byte_size) noexcept {
             if (p_hi >= p_lo && (p_hi - p_lo) <= 4096u) {
                 for (size_t p = p_lo; p <= p_hi; ++p) {
                     g_page64k_write_epoch[p].fetch_add(1u, std::memory_order_relaxed);
+                    if (!is_fine) {
+                        g_page64k_bulk_write_epoch[p].fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+                if (!is_fine && (addr < kGpuSpaceBase || end > kGpuSpaceEnd)) {
+                    g_fallback_bulk_write_epoch.fetch_add(1u, std::memory_order_relaxed);
                 }
                 return;
             }
         }
     }
     g_fallback_write_epoch.fetch_add(1u, std::memory_order_relaxed);
+    if (!is_fine) {
+        g_fallback_bulk_write_epoch.fetch_add(1u, std::memory_order_relaxed);
+    }
 }
 
 u64 VsmShadowMemo::QueryPage64kWriteDigest(VAddr addr, u64 byte_size) noexcept {
@@ -201,8 +339,134 @@ u64 VsmShadowMemo::QueryPage64kWriteDigest(VAddr addr, u64 byte_size) noexcept {
                   g_fallback_write_epoch.load(std::memory_order_relaxed));
 }
 
+u64 VsmShadowMemo::QueryMutableWriteDigest(VAddr addr, u64 byte_size) noexcept {
+    if (!addr || byte_size == 0u) {
+        return 0ULL;
+    }
+    if (byte_size > kFine256MaxSpanBytes) {
+        return QueryPage64kWriteDigest(addr, byte_size);
+    }
+    const VAddr end = (byte_size > (~0ULL - addr)) ? ~0ULL : (addr + byte_size);
+    const u64 g_lo = addr >> kFine256Shift;
+    const u64 g_hi = (end - 1u) >> kFine256Shift;
+    u64 h = MixU64(0x46494e4532353645ULL, g_hi - g_lo + 1u);
+    for (u64 g = g_lo; g <= g_hi; ++g) {
+        const u32 ep = g_fine256_write_epoch[Fine256Bucket(g)].load(std::memory_order_relaxed);
+        h = MixU64(h, (g << 32) ^ ep);
+    }
+    if (addr >= kGpuSpaceBase && end <= kGpuSpaceEnd && end > addr) {
+        const size_t p_lo = static_cast<size_t>((addr - kGpuSpaceBase) >> kPage64kShift);
+        const size_t p_hi = static_cast<size_t>((end - 1u - kGpuSpaceBase) >> kPage64kShift);
+        for (size_t p = p_lo; p <= p_hi; ++p) {
+            const u32 bep = g_page64k_bulk_write_epoch[p].load(std::memory_order_relaxed);
+            h = MixU64(h, (static_cast<u64>(p) << 32) | bep);
+        }
+    }
+    return MixU64(h, g_fallback_bulk_write_epoch.load(std::memory_order_relaxed));
+}
+
+void VsmShadowMemo::NoteBufferRetireGlobal(VAddr addr, u64 byte_size) noexcept {
+    if (!addr || byte_size == 0u) {
+        return;
+    }
+    g_retire_global_gen.fetch_add(1ULL, std::memory_order_release);
+    const VAddr end = (byte_size > (~0ULL - addr)) ? ~0ULL : (addr + byte_size);
+    if (addr < kGpuSpaceEnd && end > kGpuSpaceBase) {
+        const VAddr clamped_lo = std::max(addr, kGpuSpaceBase);
+        const VAddr clamped_hi = std::min(end, kGpuSpaceEnd);
+        if (clamped_hi > clamped_lo) {
+            const size_t p_lo = static_cast<size_t>((clamped_lo - kGpuSpaceBase) >> kPage64kShift);
+            const size_t p_hi =
+                static_cast<size_t>((clamped_hi - 1u - kGpuSpaceBase) >> kPage64kShift);
+            if (p_hi >= p_lo && (p_hi - p_lo) <= 4096u) {
+                for (size_t p = p_lo; p <= p_hi; ++p) {
+                    g_page64k_retire_epoch[p].fetch_add(1u, std::memory_order_relaxed);
+                }
+                return;
+            }
+        }
+    }
+    g_fallback_retire_epoch.fetch_add(1u, std::memory_order_relaxed);
+}
+
+u64 VsmShadowMemo::QueryPage64kRetireDigest(VAddr addr, u64 byte_size) noexcept {
+    if (!addr || byte_size == 0u) {
+        return 0ULL;
+    }
+    const VAddr end = (byte_size > (~0ULL - addr)) ? ~0ULL : (addr + byte_size);
+    if (addr >= kGpuSpaceBase && end <= kGpuSpaceEnd && end > addr) {
+        const size_t p_lo = static_cast<size_t>((addr - kGpuSpaceBase) >> kPage64kShift);
+        const size_t p_hi = static_cast<size_t>((end - 1u - kGpuSpaceBase) >> kPage64kShift);
+        if ((p_hi - p_lo) <= 1024u) {
+            u64 h = MixU64(0x52455436344b5f45ULL, p_hi - p_lo + 1u);
+            for (size_t p = p_lo; p <= p_hi; ++p) {
+                const u32 ep = g_page64k_retire_epoch[p].load(std::memory_order_relaxed);
+                h = MixU64(h, (static_cast<u64>(p) << 32) | ep);
+            }
+            return h;
+        }
+    }
+    return MixU64(0x52455446414c4c42ULL,
+                  g_fallback_retire_epoch.load(std::memory_order_relaxed));
+}
+
+void VsmShadowMemo::LookupNativeImmutAndRetire(VAddr addr, u64 byte_size, bool& out_is_immut,
+                                               u64& out_retire_digest) noexcept {
+    const u64 cur_immut_gen = VideoCore::DirectBuffers::CpuImmutableGen();
+    const u64 cur_retire_gen = g_retire_global_gen.load(std::memory_order_acquire);
+    const size_t idx =
+        static_cast<size_t>(((addr >> 6) ^ (addr >> 15) ^ (byte_size >> 6)) & (kImmutCacheSize - 1u));
+    auto& slot = immut_cache[idx];
+    if (slot.addr == addr && slot.size == byte_size && slot.immut_gen == cur_immut_gen &&
+        cur_immut_gen != 0u) [[likely]] {
+        out_is_immut = slot.is_immut;
+        if (slot.is_immut) {
+            if (slot.retire_gen == cur_retire_gen && cur_retire_gen != 0u) [[likely]] {
+                out_retire_digest = slot.retire_digest;
+                return;
+            }
+            const u64 d = QueryPage64kRetireDigest(addr, byte_size);
+            if (g_retire_global_gen.load(std::memory_order_acquire) == cur_retire_gen) {
+                slot.retire_digest = d;
+                slot.retire_gen = cur_retire_gen;
+            }
+            out_retire_digest = d;
+        }
+        return;
+    }
+    const bool is_immut = VideoCore::DirectBuffers::IsCpuReadableImmutableRange(addr, byte_size);
+    const u64 d = is_immut ? QueryPage64kRetireDigest(addr, byte_size) : 0ULL;
+    const u64 after_immut_gen = VideoCore::DirectBuffers::CpuImmutableGen();
+    const u64 after_retire_gen = g_retire_global_gen.load(std::memory_order_acquire);
+    if (after_immut_gen == cur_immut_gen) {
+        slot.addr = addr;
+        slot.size = byte_size;
+        slot.immut_gen = cur_immut_gen;
+        slot.is_immut = is_immut;
+        if (is_immut && after_retire_gen == cur_retire_gen) {
+            slot.retire_digest = d;
+            slot.retire_gen = cur_retire_gen;
+        } else {
+            slot.retire_gen = 0u;
+        }
+    }
+    out_is_immut = is_immut;
+    out_retire_digest = d;
+}
+
 void VsmShadowMemo::NoteRetiredTextureRangeGlobal(VAddr addr, u64 byte_size) noexcept {
     if (!addr || byte_size == 0u) {
+        return;
+    }
+    // Fast-filter out the 99.999% of transient non-VSM frees before touching `g_retire_ring`,
+    // preventing ring overflow / mid-store invalidations of cached shadow faces.
+    const VAddr hi = g_tracked_va_max.load(std::memory_order_acquire);
+    if (hi == 0u || addr >= hi) {
+        return;
+    }
+    const VAddr end = (byte_size > (~0ULL - addr)) ? ~0ULL : (addr + byte_size);
+    const VAddr lo = g_tracked_va_min.load(std::memory_order_relaxed);
+    if (end <= lo) {
         return;
     }
     const u64 ticket = g_retire_write_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -221,6 +485,7 @@ void VsmShadowMemo::DrainRetiredRanges() noexcept {
     }
     if (head - last_seen_retire_seq > kRetireRingSize) {
         // Ring wrapped before Stage A drained it: conservatively invalidate all cached faces/links.
+        ++stat_inv_retire_wrap;
         for (auto& f : faces) {
             f.valid = false;
             f.skip_blur_chain = false;
@@ -234,10 +499,16 @@ void VsmShadowMemo::DrainRetiredRanges() noexcept {
     }
     for (u64 seq = last_seen_retire_seq + 1u; seq <= head; ++seq) {
         const auto& slot = g_retire_ring[seq & (kRetireRingSize - 1u)];
-        if (slot.seq.load(std::memory_order_acquire) == seq) {
+        u64 seen = slot.seq.load(std::memory_order_acquire);
+        for (u32 spin = 0; seen != seq && spin < 64u; ++spin) {
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            seen = slot.seq.load(std::memory_order_acquire);
+        }
+        if (seen == seq) {
             InvalidateOverlappingMemory(slot.addr, slot.size);
         } else {
             // Concurrent writer still mid-store: invalidate conservatively so no stale hit occurs.
+            ++stat_inv_retire_race;
             for (auto& f : faces) {
                 f.valid = false;
                 f.skip_blur_chain = false;
@@ -270,8 +541,11 @@ void VsmShadowMemo::InvalidateOverlappingMemory(VAddr addr, u64 byte_size) noexc
         const u64 span = f.slice_bytes ? f.slice_bytes : (u64(f.dim) * u64(f.dim) * 4ULL);
         const u64 base_span = span * u64(f.slice + 1u);
         if (overlaps(f.slice_va, span) || overlaps(f.base_va, base_span)) {
+            if (f.valid) {
+                ++stat_inv_mem;
+            }
             f.valid = false;
-            f.last_draw0_digest = 0u;
+            f.last_scene_cb_digest = 0u;
             f.was_blurred = false;
             f.saw_blur_after_face = false;
             f.skip_blur_chain = false;
@@ -689,19 +963,22 @@ void VsmShadowMemo::FlushAllDeferredClears(Rasterizer& rasterizer) {
     num_deferred_clears = 0u;
 }
 
-void VsmShadowMemo::FlushAll(Rasterizer& rasterizer) {
+void VsmShadowMemo::FlushAll(Rasterizer& rasterizer, const char* reason) {
     if (replaying) {
         return;
     }
     passthrough_target = {};
     if (pending_face.active) {
-        FinishPendingFace(rasterizer, false);
+        FinishPendingFace(rasterizer, false, reason);
     }
     if (has_pending_depth_clear) {
         FlushPendingDepthClear(rasterizer);
     }
     if (num_deferred_clears != 0u) {
         FlushAllDeferredClears(rasterizer);
+    }
+    if (!pending_meta_tasks.empty()) {
+        DrainPendingMetaTasks(rasterizer);
     }
 }
 
@@ -721,10 +998,12 @@ void VsmShadowMemo::SyncDynamicShadowMode() noexcept {
     for (auto& f : faces) {
         if (f.allocated) {
             f.valid = false;
-            f.last_draw0_digest = 0u;
+            f.last_scene_cb_digest = 0u;
             f.was_blurred = false;
             f.saw_blur_after_face = false;
             f.skip_blur_chain = false;
+            f.miss_streak = 0u;
+            f.cooldown_until_frame = 0u;
         }
     }
     for (auto& s : scratch_links) {
@@ -741,7 +1020,7 @@ bool VsmShadowMemo::TryInterceptClearColor(Rasterizer& rasterizer,
     DrainRetiredRanges();
 
     if (args.num_bits != 32u || !args.dst_va || args.byte_size == 0u) {
-        FlushAll(rasterizer);
+        FlushAll(rasterizer, "clear_nonvsm");
         InvalidateOverlappingMemory(args.dst_va, args.byte_size);
         return false;
     }
@@ -749,15 +1028,25 @@ bool VsmShadowMemo::TryInterceptClearColor(Rasterizer& rasterizer,
     VsmTargetKey key{};
     if (!ParseVsmImageSharp(args.tsharp, args.dst_va, args.byte_size, key.dim, key.base_va,
                             key.slice, key.slice_va, key.slice_bytes)) {
-        FlushAll(rasterizer);
+        FlushAll(rasterizer, "clear_nonvsm_fmt");
         InvalidateOverlappingMemory(args.dst_va, args.byte_size);
         return false;
     }
     key.valid = true;
     passthrough_target = {};
+    MarkKnownVsmBase(key.base_va);
+
+    // Step C: In Enhanced mode with Split Static/Dynamic Local Shadow Cubemaps enabled,
+    // bypass whole-face Stage-A clear deferral & draw buffering (0.00 ms CPU 2 overhead)
+    // so LocalShadowStaticOp (LoadStatic / BeginBuild / SaveStatic) runs directly in order
+    // while VsmShadowMemo still skips cubemap CopyTextureRegion + Sample13Weight blur.
+    if (Runtime::LocalShadowStaticCacheAllowed()) {
+        FlushAll(rasterizer, "local_static_clear_color");
+        return false;
+    }
 
     if (pending_face.active) {
-        FinishPendingFace(rasterizer, false);
+        FinishPendingFace(rasterizer, false, "next_clear_color");
     }
     if (has_pending_depth_clear) {
         FlushPendingDepthClear(rasterizer);
@@ -788,12 +1077,16 @@ bool VsmShadowMemo::TryInterceptClearDepth(Rasterizer& rasterizer,
     const u32 h = ext.Valid() ? u32(ext.height) : 0u;
     if (!args.dst_va || args.dst_byte_size == 0u || args.slice_count != 1u || w != h ||
         !IsVsmDim(w)) {
-        FlushAll(rasterizer);
+        FlushAll(rasterizer, "clear_depth_nonvsm");
+        return false;
+    }
+    if (Runtime::LocalShadowStaticCacheAllowed()) {
+        FlushAll(rasterizer, "local_static_clear_depth");
         return false;
     }
 
     if (pending_face.active) {
-        FinishPendingFace(rasterizer, false);
+        FinishPendingFace(rasterizer, false, "next_clear_depth");
     }
     if (has_pending_depth_clear) {
         FlushPendingDepthClear(rasterizer);
@@ -820,7 +1113,20 @@ void VsmShadowMemo::NotifyBeforeCopyBatch(Rasterizer& rasterizer, const u32* raw
         for (const auto& br : pending_face.bound_ranges) {
             if (reg.dst_va < (br.addr + br.size) && br.addr < c_end) {
                 // Same buffer overwritten mid-face: flush buffered draws before this copy runs!
-                FinishPendingFace(rasterizer, /*force_miss=*/true);
+                if (MemoLogEnabled() && copy_overlap_logged < 4u &&
+                    BbSettings::EffectiveDynamicShadowsMode() >= 2) {
+                    ++copy_overlap_logged;
+                    std::printf("[VsmShadowMemo] CopyOverlap #%u face=%u(%ux%u sl=%u) draws=%u "
+                                "copy=[%#llx+%llu] bound=[%#llx+%llu]\n",
+                                copy_overlap_logged, pending_face.face_idx, pending_face.target.dim,
+                                pending_face.target.dim, pending_face.target.slice,
+                                pending_face.num_draws, static_cast<unsigned long long>(reg.dst_va),
+                                static_cast<unsigned long long>(reg.byte_size),
+                                static_cast<unsigned long long>(br.addr),
+                                static_cast<unsigned long long>(br.size));
+                    std::fflush(stdout);
+                }
+                FinishPendingFace(rasterizer, /*force_miss=*/true, "copy_overlap");
                 return;
             }
         }
@@ -846,7 +1152,7 @@ bool VsmShadowMemo::TryInterceptCopyTextureRegion(
     passthrough_target = {};
 
     if (pending_face.active) {
-        FinishPendingFace(rasterizer, false);
+        FinishPendingFace(rasterizer, false, "copy_tex_region");
     }
     if (has_pending_depth_clear) {
         FlushPendingDepthClear(rasterizer);
@@ -869,6 +1175,24 @@ bool VsmShadowMemo::TryInterceptCopyTextureRegion(
         const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
         const s32 src_face_idx = FindFaceIndex(src_key);
         const s32 dst_face_idx = FindFaceIndex(dst_key);
+
+        // Step C / Depth-PCSS direct cubemap copy bypass (when TryInterceptClearColor bypassed
+        // whole-face deferral so src_face_idx may be -1): still skip Copy(F -> S) and tag dst
+        // scratch with sentinel face_idx = 0xFFFFu so Sample13Weight skips cleanly at 0.00 ms.
+        const bool is_cubemap_copy_direct =
+            (args.src_byte_size >= 6ULL * u64(src_key.slice_bytes)) || (src_key.slice > 0u);
+        if (src_face_idx < 0 && is_cubemap_copy_direct &&
+            BbSettings::EffectiveDynamicShadowsMode() >= 2) {
+            MarkKnownVsmBase(src_key.base_va);
+            SetScratchLink(dst_key, 0xFFFFu, /*skip=*/true, /*from_blur=*/false, cur_frame);
+            ++stat_copies_saved;
+            if (!depth_pcss_skip_logged) {
+                depth_pcss_skip_logged = true;
+                std::printf("[DynShadow] Depth-PCSS active: bypassing cubemap VSM copy + "
+                            "13-tap blur (raw linear depth -> 12-tap Vogel PCSS)\n");
+            }
+            return true;
+        }
 
         // Topology 1 (`Copy(F -> S)` for Cubemap In-Place blur):
         if (src_face_idx >= 0 && src_face_idx != dst_face_idx) {
@@ -989,7 +1313,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
         ps->pgm_hash == kSample13BlurPsHash) {
         passthrough_target = {};
         if (pending_face.active) {
-            FinishPendingFace(rasterizer, false);
+            FinishPendingFace(rasterizer, false, "blur_pass");
         }
         if (has_pending_depth_clear) {
             FlushPendingDepthClear(rasterizer);
@@ -1040,6 +1364,14 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             }
 
             // Pass H/V (`Blur(S -> F)` or intermediate `Blur(S1 -> S2)` ping-pong):
+            if (const ScratchLink* link = FindScratchLink(src_key);
+                link && link->face_idx == 0xFFFFu && !link->from_blur && link->skip &&
+                BbSettings::EffectiveDynamicShadowsMode() >= 2) {
+                MarkKnownVsmBase(dst_key.base_va);
+                ++stat_blur_draws_saved;
+                BbStats::draws.fetch_sub(1, std::memory_order_relaxed);
+                return true;
+            }
             if (const ScratchLink* link = FindScratchLink(src_key);
                 link && link->face_idx < kMaxFaces) {
                 const u32 linked_face_idx = link->face_idx;
@@ -1148,7 +1480,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 return true;
             }
         }
-        FlushAll(rasterizer);
+        FlushAll(rasterizer, "non_vsm_draw");
         if (regs.color_buffers[0]) {
             InvalidateOverlappingMemory(regs.color_buffers[0].Address(),
                                         regs.color_buffers[0].GetColorSliceSize());
@@ -1179,8 +1511,12 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             pending_face.db_addr == db_addr && pending_face.db_slice == db_slice &&
             !has_pending_depth_clear && !regs.depth_render_control.depth_clear_enable;
         if (!same_target) {
-            FinishPendingFace(rasterizer, false);
+            FinishPendingFace(rasterizer, false, "target_change");
         }
+    }
+
+    if (Runtime::LocalShadowStaticCacheAllowed()) {
+        return false;
     }
 
     const u32 face_idx = GetOrAllocateFaceIndex(target, cur_frame);
@@ -1226,6 +1562,35 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
         passthrough_target = {};
     }
 
+    if (!pending_face.active && BbSettings::EffectiveDynamicShadowsMode() >= 2 &&
+        cur_frame < faces[face_idx].cooldown_until_frame) {
+        // Adaptive miss cooldown: dynamic/animated Enhanced faces that missed >= 2 consecutive
+        // frames bypass buffering/hashing/replay at ~0.00 ms CPU 2 overhead for 90 frames, while
+        // Depth-PCSS copy+blur skipping remains active on CopyTextureRegion / Sample13Weight.
+        auto& f = faces[face_idx];
+        if (f.has_deferred_clear) {
+            const auto clr = f.deferred_clear_args;
+            f.has_deferred_clear = false;
+            if (num_deferred_clears > 0u) {
+                --num_deferred_clears;
+            }
+            EmitClearColorNow(rasterizer, clr);
+        }
+        if (has_pending_depth_clear) {
+            FlushPendingDepthClear(rasterizer);
+        }
+        if (!pending_meta_tasks.empty()) {
+            DrainPendingMetaTasks(rasterizer);
+        }
+        passthrough_target = target;
+        f.valid = false;
+        f.was_blurred = false;
+        f.saw_blur_after_face = false;
+        f.skip_blur_chain = false;
+        f.last_render_frame = cur_frame;
+        return false;
+    }
+
     if (!pending_face.active) {
         pending_face.active = true;
         pending_face.unmemoizable = false;
@@ -1235,7 +1600,8 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
         pending_face.target = target;
         pending_face.db_addr = db_addr;
         pending_face.db_slice = db_slice;
-        pending_face.running_digest = MixU64(0x56534d5f46414345ULL, target.dim);
+        pending_face.face_sum_digest = 0u;
+        pending_face.face_xor_digest = 0u;
         pending_face.num_draws = 0u;
         pending_face.bound_ranges.clear();
 
@@ -1252,11 +1618,13 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
 
     if (pending_face.num_draws >= kMaxDrawsPerFace) {
         ++stat_miss_maxdraws;
-        FinishPendingFace(rasterizer, /*force_miss=*/true);
+        FinishPendingFace(rasterizer, /*force_miss=*/true, "max_draws");
         return false;
     }
 
-    // Hash this draw's pipeline, raster/depth/viewport state, CBs, T#/S#, VBs, and IB:
+    // Hash this draw's pipeline, raster/depth/viewport state, CBs, T#/S#, VBs, and IB
+    // independently from a fixed per-draw seed so parallel `GXWorker` draw reordering across an
+    // opaque Z-buffered shadow face produces the exact same commutative multiset face digest!
     u32 vtx_off = regs.index_offset;
     u32 inst_off = 0u;
     if (const auto& fetch_sh = pipeline->GetFetchShader(); fetch_sh) {
@@ -1267,12 +1635,12 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             inst_off = vs->UserData()[fetch_sh->instance_offset_sgpr];
         }
     }
-    u64 dh = pending_face.running_digest;
+    const u32 num_inst = std::max(1u, regs.num_instances.NumInstances());
+    u64 dh = 0x56534d5f44524157ULL; // "VSM_DRAW"
     dh = MixU64(dh, reinterpret_cast<uintptr_t>(pipeline));
     dh = MixU64(dh, vs->pgm_hash);
     dh = MixU64(dh, ps->pgm_hash);
-    dh = MixU64(dh, (u64(is_indexed) << 63) | (u64(regs.num_instances.NumInstances()) << 32) |
-                        u64(regs.num_indices));
+    dh = MixU64(dh, (u64(is_indexed) << 63) | (u64(num_inst) << 32) | u64(regs.num_indices));
     dh = MixU64(dh, (u64(vtx_off) << 32) | u64(inst_off));
     dh = MixU64(dh, regs.draw_initiator);
     dh = MixU64(dh, std::bit_cast<u32>(regs.depth_control));
@@ -1284,13 +1652,146 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
     dh = XXH3_64bits_withSeed(&regs.screen_scissor, sizeof(regs.screen_scissor), dh);
     dh = XXH3_64bits_withSeed(&regs.viewport_scissors[0], sizeof(regs.viewport_scissors[0]), dh);
 
-    const u64 topo_gen = VideoCore::DirectBuffers::ExactBufferTopologyGen();
+    const bool enhanced_mode = (BbSettings::EffectiveDynamicShadowsMode() >= 2);
+    const bool capture_scene_diag = (pending_face.num_draws == 0u) && enhanced_mode;
+    u64 draw_scene_cb_digest = 0u;
+    SceneCbDiag cur_scene_diag{};
+    DrawBrief& brief = pending_face.draw_briefs[pending_face.num_draws];
+    brief = DrawBrief{};
+    brief.hdr_h = dh;
+    brief.vs_hash = vs->pgm_hash;
+    brief.ps_hash = ps->pgm_hash;
+    brief.num_inst = num_inst;
+    brief.num_idx = regs.num_indices;
+
+    const bool vs_single_inst_cb0 = IsSingleInstCb0Dword20Vs(vs->pgm_hash);
+    const bool vs_multi_inst_cb0 = IsMultiInstCb0Dword20Vs(vs->pgm_hash);
+    const bool vs_aux_cb2 = IsAuxCb2Dword20Vs(vs->pgm_hash);
+    const bool ps_alpha_cb1 = IsAlphaTestPsCb1Dword20_21(ps->pgm_hash);
+
+    // Per-draw multi-instance matrix index range discovered from `VS_CB[0]` (`cbPerInstance`) and
+    // consumed by `VS_CB[1]` (`cbWorldMatrix`, 48 B per 3x4 world matrix) for commutative hashing.
+    bool multi_inst_uniform = false;
+    u32 multi_inst_base0 = 0u;
+    u32 multi_inst_stride = 0u;
+
+    auto hash_cb_cpu_bytes = [&](bool is_vs, u32 bi, u64& slot_h, const u8* ptr, u64 sz) noexcept {
+        if (sz == 864u) {
+            const u64 sh = HashCbSceneParam(0x43425f5343454e45ULL, ptr);
+            slot_h = MixU64(slot_h, sh);
+            if (draw_scene_cb_digest == 0u) {
+                draw_scene_cb_digest = sh;
+            }
+            if (capture_scene_diag && !cur_scene_diag.valid) {
+                cur_scene_diag.valid = true;
+                std::memcpy(cur_scene_diag.head.data(), ptr, 32u);
+                std::memcpy(cur_scene_diag.tail.data(), ptr + 720u, 144u);
+            }
+            return;
+        }
+        if (is_vs && bi == 0u && vs_single_inst_cb0 && sz >= 84u && (sz % 208u) == 0u) {
+            u32 base_idx = 0u;
+            std::memcpy(&base_idx, ptr + 80u, sizeof(base_idx));
+            slot_h = MixU64(slot_h, 0x4342305f44573230ULL ^ u64(base_idx));
+            return;
+        }
+        if (is_vs && vs_aux_cb2) {
+            if (bi == 0u && sz >= 132u) {
+                u32 dw32 = 0u;
+                std::memcpy(&dw32, ptr + 128u, sizeof(dw32));
+                slot_h = MixU64(slot_h, 0x4342305f44573332ULL ^ u64(dw32));
+                return;
+            }
+            if (bi == 2u && sz >= 84u && (sz % 208u) == 0u) {
+                u32 base_idx = 0u;
+                std::memcpy(&base_idx, ptr + 80u, sizeof(base_idx));
+                slot_h = MixU64(slot_h, 0x4342325f44573230ULL ^ u64(base_idx));
+                return;
+            }
+        }
+        if (is_vs && bi == 0u && vs_multi_inst_cb0 && sz >= 84u && (sz % 208u) == 0u &&
+            (u64(inst_off) + u64(num_inst)) * 208u <= sz) {
+            u64 ih = MixU64(0x4342305f4d554c54ULL, num_inst);
+            bool uniform = (num_inst >= 2u);
+            u32 b0 = 0u;
+            u32 stride = 0u;
+            for (u32 k = 0; k < num_inst; ++k) {
+                u32 bidx = 0u;
+                std::memcpy(&bidx, ptr + (u64(inst_off) + u64(k)) * 208u + 80u, sizeof(bidx));
+                ih = MixU64(ih, bidx);
+                if (k == 0u) {
+                    b0 = bidx;
+                } else if (k == 1u) {
+                    if (bidx > b0 && (bidx - b0) <= 64u) {
+                        stride = bidx - b0;
+                    } else {
+                        uniform = false;
+                    }
+                } else if (uniform && bidx != b0 + k * stride) {
+                    uniform = false;
+                }
+            }
+            if (uniform) {
+                multi_inst_uniform = true;
+                multi_inst_base0 = b0;
+                multi_inst_stride = stride;
+            }
+            slot_h = MixU64(slot_h, ih);
+            return;
+        }
+        if (is_vs && bi == 1u && vs_multi_inst_cb0 && multi_inst_uniform) {
+            const u64 mat_end =
+                (u64(multi_inst_base0) + u64(num_inst) * u64(multi_inst_stride)) * 48u;
+            if (mat_end <= sz) {
+                // Commutative multiset hash over the `num_inst` active world-matrix blocks only:
+                // ignores uninitialized trailing power-of-2 `cueHeap` bucket slots AND is
+                // invariant when parallel `GXWorker` threads permute instances inside a batch!
+                const u64 blk_bytes = u64(multi_inst_stride) * 48u;
+                u64 mat_sum = 0u;
+                u64 mat_xor = 0u;
+                for (u32 k = 0; k < num_inst; ++k) {
+                    const u64 off = (u64(multi_inst_base0) + u64(k) * u64(multi_inst_stride)) * 48u;
+                    const u64 mh = XXH3_64bits_withSeed(
+                        ptr + off, static_cast<size_t>(blk_bytes), 0x4d41545f424c4b30ULL);
+                    mat_sum += MixU64(0x9e3779b97f4a7c15ULL, mh);
+                    mat_xor ^= MixU64(0xc2b2ae3d27d4eb4fULL, mh);
+                }
+                slot_h = MixU64(slot_h, u64(num_inst) | (u64(multi_inst_stride) << 32));
+                slot_h = MixU64(slot_h, mat_sum);
+                slot_h = MixU64(slot_h, mat_xor);
+                return;
+            }
+        }
+        if (!is_vs && ps_alpha_cb1) {
+            // Verified across all `_0.spv`/`_1.spv` permutations of `0x8e251142`, `0xff841760`,
+            // `0x95391146`, `0x7d803a20`:
+            // - `PS_CB[0]` reads ONLY `dwords 0..3` (`bytes [0..16)`, UV scale/offset)
+            // - `PS_CB[1]` reads ONLY `dwords 20..21` (`bytes [80..88)`, alpha threshold/fade)
+            // - `PS_CB[2]` reads ONLY `dword 1` (`bytes [4..8)`, `1.0f / far`)
+            if (bi == 0u && sz >= 16u) {
+                std::memcpy(brief.ps0_dw.data(), ptr, 16u);
+                slot_h = XXH3_64bits_withSeed(ptr, 16u, slot_h);
+                return;
+            }
+            if (bi == 1u && sz >= 88u) {
+                slot_h = XXH3_64bits_withSeed(ptr + 80u, 8u, slot_h);
+                return;
+            }
+            if (bi == 2u && sz >= 8u) {
+                slot_h = XXH3_64bits_withSeed(ptr + 4u, 4u, slot_h);
+                return;
+            }
+        }
+        slot_h = MixU64(slot_h, sz);
+        slot_h = XXH3_64bits_withSeed(ptr, static_cast<size_t>(sz), slot_h);
+    };
+
     const bool cue_gpu_modified = VideoCore::DirectBuffers::IsCueHeapEverGpuModified();
     VAddr cue_base = 0;
     VAddr cue_end = 0;
     VideoCore::DirectBuffers::GetTransientCueHeapBounds(cue_base, cue_end);
 
-    auto hash_stage_resources = [&](const Shader::Info& st) {
+    auto hash_stage_resources = [&](const Shader::Info& st, bool is_vs) {
         for (u32 bi = 0; bi < st.buffers.size(); ++bi) {
             const auto& desc = st.buffers[bi];
             if (desc.IsSpecial()) {
@@ -1304,10 +1805,14 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             const Gcn::Buffer sharp = desc.GetSharp(st);
             const VAddr addr = sharp.base_address;
             u64 raw_sz = sharp.GetSize();
-            // Mix slot & format metadata ONLY (never transient `cueHeap` ring `addr`!).
-            dh = MixU64(dh, (u64(bi) << 48) ^ u64(sharp.GetStride()) ^
-                                (u64(sharp.data_format) << 16) ^ (u64(sharp.num_format) << 24));
+            u8 buf_tier = 0u;
+            u8 buf_immut = 0u;
+            // Independent per-slot hash; mix slot & format metadata ONLY (never transient `addr`).
+            u64 slot_h = MixU64(0x534c4f545f434230ULL,
+                                (u64(bi) << 48) ^ u64(sharp.GetStride()) ^
+                                    (u64(sharp.data_format) << 16) ^ (u64(sharp.num_format) << 24));
             if (!addr || raw_sz == 0u) {
+                dh = MixU64(dh, slot_h);
                 continue;
             }
             const bool in_cue = (addr >= cue_base && addr < cue_end);
@@ -1319,10 +1824,31 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 raw_sz = VideoCore::DirectBuffers::ClampNativeGpuReadSize(addr, raw_sz);
             }
             if (raw_sz == 0u) {
+                dh = MixU64(dh, slot_h);
                 continue;
             }
             const u64 bounded_track_sz = std::min<u64>(raw_sz, 64ULL << 20);
             pending_face.bound_ranges.push_back({addr, bounded_track_sz});
+
+            auto finish_buf_slot = [&]() noexcept {
+                dh = MixU64(dh, slot_h);
+                if (is_vs && bi < brief.vs_cb_sz.size()) {
+                    brief.vs_cb_sz[bi] = raw_sz;
+                    brief.vs_cb_tier[bi] = buf_tier;
+                    brief.vs_cb_immut[bi] = buf_immut;
+                    brief.vs_cb_addr[bi] = addr;
+                    brief.vs_cb_h[bi] = slot_h;
+                } else if (!is_vs) {
+                    if (bi < brief.ps_cb_sz.size()) {
+                        brief.ps_cb_sz[bi] = raw_sz;
+                        brief.ps_cb_tier[bi] = buf_tier;
+                        brief.ps_cb_immut[bi] = buf_immut;
+                        brief.ps_cb_addr[bi] = addr;
+                        brief.ps_cb_h[bi] = slot_h;
+                    }
+                    brief.ps_cb_all_h = MixU64(brief.ps_cb_all_h, slot_h);
+                }
+            };
 
             // Tier 1: Stage-A CPU shadow (`<= 2048 B` `CopyBufferBatch` dynamic CBs).
             if (rasterizer.light_tile_batcher && raw_sz <= LightTileBatcher::kMaxShadowBytes) {
@@ -1331,8 +1857,9 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                         addr, 4u, &shadow_rem)) {
                     const u64 use_sz = std::min<u64>(raw_sz, shadow_rem);
                     if (use_sz >= 4u) {
-                        dh = MixU64(dh, use_sz);
-                        dh = HashConstantBufferBytes(dh, sh, use_sz);
+                        buf_tier = 1u;
+                        hash_cb_cpu_bytes(is_vs, bi, slot_h, sh, use_sz);
+                        finish_buf_slot();
                         continue;
                     }
                 }
@@ -1343,8 +1870,9 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 VideoCore::DirectBuffers::IsTransientAuxCpuRing(addr,
                                                                 std::min<u64>(raw_sz, 16u))) {
                 if (raw_sz <= 131072u) {
-                    dh = MixU64(dh, raw_sz);
-                    dh = HashConstantBufferBytes(dh, reinterpret_cast<const u8*>(addr), raw_sz);
+                    buf_tier = 2u;
+                    hash_cb_cpu_bytes(is_vs, bi, slot_h, reinterpret_cast<const u8*>(addr), raw_sz);
+                    finish_buf_slot();
                     continue;
                 }
                 pending_face.unmemoizable = true;
@@ -1352,18 +1880,26 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 return;
             }
 
-            // Tier 3: Settled native `GXGnmBuffer` (`!PendingWriteOverlaps`) via 64-KiB epoch.
+            // Tier 3: Settled native `GXGnmBuffer`. Immutable static buffers use cached O(1)
+            // `LookupNativeImmutAndRetire` (zero per-draw bitmap scan and zero 64 KiB false
+            // sharing); mutable buffers use 256-byte `QueryMutableWriteDigest`.
             if (VideoCore::DirectBuffers::IsNativeOwnedAddress(addr)) {
-                if (rasterizer.PendingWriteOverlaps(addr, bounded_track_sz)) {
-                    // Large (`> 2048 B`) dynamic CB updated this frame (e.g. large bone palette):
+                bool is_immut = false;
+                u64 retire_digest = 0ULL;
+                LookupNativeImmutAndRetire(addr, bounded_track_sz, is_immut, retire_digest);
+                if (!is_immut && rasterizer.PendingWriteOverlaps(addr, bounded_track_sz)) {
                     pending_face.unmemoizable = true;
                     pending_face.unmemo_reason = "native_cb_pending";
                     return;
                 }
-                dh = MixU64(dh, addr);
-                dh = MixU64(dh, bounded_track_sz);
-                dh = MixU64(dh, topo_gen);
-                dh = MixU64(dh, QueryPage64kWriteDigest(addr, bounded_track_sz));
+                buf_tier = 3u;
+                buf_immut = is_immut ? 1u : 0u;
+                slot_h = MixU64(slot_h, addr);
+                slot_h = MixU64(slot_h, bounded_track_sz);
+                slot_h = MixU64(slot_h, is_immut
+                                            ? retire_digest
+                                            : QueryMutableWriteDigest(addr, bounded_track_sz));
+                finish_buf_slot();
                 continue;
             }
 
@@ -1372,8 +1908,9 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             if (raw_sz <= 8192u && BbLookupMappedEnd(addr, mapped_end) &&
                 raw_sz <= (mapped_end - addr) && !rasterizer.PendingWriteOverlaps(addr, raw_sz) &&
                 !rasterizer.buffer_cache.IsRegionGpuModified(addr, raw_sz)) {
-                dh = MixU64(dh, raw_sz);
-                dh = HashConstantBufferBytes(dh, reinterpret_cast<const u8*>(addr), raw_sz);
+                buf_tier = 4u;
+                hash_cb_cpu_bytes(is_vs, bi, slot_h, reinterpret_cast<const u8*>(addr), raw_sz);
+                finish_buf_slot();
                 continue;
             }
 
@@ -1382,6 +1919,7 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             return;
         }
 
+        u64 imgs_h = 0x494d47535f483030ULL;
         for (u32 ti = 0; ti < st.images.size(); ++ti) {
             if (st.images[ti].is_written) {
                 pending_face.unmemoizable = true;
@@ -1390,18 +1928,23 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             }
             Gcn::Image img = st.images[ti].GetSharp(st);
             reinterpret_cast<u32*>(&img)[7] = 0u;
-            dh = XXH3_64bits_withSeed(&img, sizeof(img), dh);
+            imgs_h = XXH3_64bits_withSeed(&img, sizeof(img), imgs_h);
         }
+        dh = MixU64(dh, imgs_h);
+        brief.imgs_h = MixU64(brief.imgs_h, imgs_h);
+        u64 smps_h = 0x534d50535f483030ULL;
         for (u32 si = 0; si < st.samplers.size(); ++si) {
             Gcn::Sampler smp = st.samplers[si].GetSharp(st);
             (void)VideoCore::DirectTextures::UnpackAndCleanSampler(smp);
-            dh = XXH3_64bits_withSeed(&smp, sizeof(smp), dh);
+            smps_h = XXH3_64bits_withSeed(&smp, sizeof(smp), smps_h);
         }
+        dh = MixU64(dh, smps_h);
+        brief.imgs_h = MixU64(brief.imgs_h, smps_h);
     };
 
-    hash_stage_resources(*vs);
+    hash_stage_resources(*vs, /*is_vs=*/true);
     if (!pending_face.unmemoizable) {
-        hash_stage_resources(*ps);
+        hash_stage_resources(*ps, /*is_vs=*/false);
     }
 
     // Snapshot `BufferedDraw` & hash VBs + IB:
@@ -1434,9 +1977,16 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
     }
 
     if (!pending_face.unmemoizable) {
-        for (const auto& vb : bd.vsharps) {
+        for (u32 vi = 0; vi < bd.vsharps.size(); ++vi) {
+            const auto& vb = bd.vsharps[vi];
+            u64 vb_h = 0x56425f4830303030ULL ^ u64(vi);
+            u8 vb_tier = 0u;
             if (!vb.base_address || vb.GetSize() == 0u) {
-                dh = MixU64(dh, 0x56425f4e554c4c30ULL);
+                vb_h = MixU64(vb_h, 0x56425f4e554c4c30ULL);
+                dh = MixU64(dh, vb_h);
+                if (vi == 0u) {
+                    brief.vb0_h = vb_h;
+                }
                 continue;
             }
             u64 vb_sz = vb.GetSize();
@@ -1454,95 +2004,169 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 // per-instance `vs_in_attr1` stream in `cueHeap`) and hash CPU bytes directly!
                 Gcn::Buffer vb_clean = vb;
                 vb_clean.base_address = 0u;
-                dh = XXH3_64bits_withSeed(&vb_clean, sizeof(vb_clean), dh);
-                dh = MixU64(dh, vb_sz);
+                vb_h = XXH3_64bits_withSeed(&vb_clean, sizeof(vb_clean), vb_h);
+                vb_h = MixU64(vb_h, vb_sz);
                 if (vb_sz <= 65536u) {
-                    dh = XXH3_64bits_withSeed(reinterpret_cast<const void*>(vb.base_address),
-                                              static_cast<size_t>(vb_sz), dh);
+                    vb_tier = 2u;
+                    vb_h = XXH3_64bits_withSeed(reinterpret_cast<const void*>(vb.base_address),
+                                                static_cast<size_t>(vb_sz), vb_h);
                 } else {
                     pending_face.unmemoizable = true;
                     pending_face.unmemo_reason = "vb_cue_large";
                     break;
                 }
-            } else if (VideoCore::DirectBuffers::IsNativeOwnedAddress(vb.base_address)) {
-                dh = XXH3_64bits_withSeed(&vb, sizeof(vb), dh);
-                vb_sz = VideoCore::DirectBuffers::ClampNativeGpuReadSize(vb.base_address, vb_sz);
-                const u64 bounded_vb = std::min<u64>(vb_sz, 64ULL << 20);
-                pending_face.bound_ranges.push_back({vb.base_address, bounded_vb});
-                if (rasterizer.PendingWriteOverlaps(vb.base_address, bounded_vb)) {
-                    // Dynamic / cloth VB updated this frame via CopyBufferBatch: force 0-lag MISS!
-                    pending_face.unmemoizable = true;
-                    pending_face.unmemo_reason = "vb_native_pending";
-                    break;
+            } else if (rasterizer.light_tile_batcher && vb_sz <= LightTileBatcher::kMaxShadowBytes) {
+                u32 shadow_rem = 0u;
+                if (const u8* sh = rasterizer.light_tile_batcher->LookupCpuShadow(
+                        vb.base_address, 4u, &shadow_rem)) {
+                    const u64 use_sz = std::min<u64>(vb_sz, shadow_rem);
+                    if (use_sz >= 4u) {
+                        vb_tier = 1u;
+                        pending_face.bound_ranges.push_back({vb.base_address, use_sz});
+                        Gcn::Buffer vb_clean = vb;
+                        vb_clean.base_address = 0u;
+                        vb_h = XXH3_64bits_withSeed(&vb_clean, sizeof(vb_clean), vb_h);
+                        vb_h = MixU64(vb_h, use_sz);
+                        vb_h = XXH3_64bits_withSeed(sh, static_cast<size_t>(use_sz), vb_h);
+                        dh = MixU64(dh, vb_h);
+                        if (vi == 0u) {
+                            brief.vb0_h = vb_h;
+                            brief.vb0_sz = use_sz;
+                            brief.vb0_tier = vb_tier;
+                        }
+                        continue;
+                    }
                 }
-                dh = MixU64(dh, topo_gen);
-                dh = MixU64(dh, QueryPage64kWriteDigest(vb.base_address, bounded_vb));
+                goto vb_native_or_ram;
             } else {
-                dh = XXH3_64bits_withSeed(&vb, sizeof(vb), dh);
-                const u64 bounded_vb = std::min<u64>(vb_sz, 64ULL << 20);
-                if (rasterizer.PendingWriteOverlaps(vb.base_address, bounded_vb) ||
-                    rasterizer.buffer_cache.IsRegionGpuModified(vb.base_address, bounded_vb)) {
-                    pending_face.unmemoizable = true;
-                    pending_face.unmemo_reason = "vb_gpu_modified";
-                    break;
+            vb_native_or_ram:
+                if (VideoCore::DirectBuffers::IsNativeOwnedAddress(vb.base_address)) {
+                    vb_h = XXH3_64bits_withSeed(&vb, sizeof(vb), vb_h);
+                    vb_sz = VideoCore::DirectBuffers::ClampNativeGpuReadSize(vb.base_address, vb_sz);
+                    const u64 bounded_vb = std::min<u64>(vb_sz, 64ULL << 20);
+                    pending_face.bound_ranges.push_back({vb.base_address, bounded_vb});
+                    bool is_immut = false;
+                    u64 retire_digest = 0ULL;
+                    LookupNativeImmutAndRetire(vb.base_address, bounded_vb, is_immut,
+                                               retire_digest);
+                    if (!is_immut && rasterizer.PendingWriteOverlaps(vb.base_address, bounded_vb)) {
+                        // Dynamic / cloth VB updated this frame via CopyBufferBatch: force 0-lag MISS!
+                        pending_face.unmemoizable = true;
+                        pending_face.unmemo_reason = "vb_native_pending";
+                        break;
+                    }
+                    vb_tier = 3u;
+                    vb_h = MixU64(vb_h, is_immut
+                                            ? retire_digest
+                                            : QueryMutableWriteDigest(vb.base_address, bounded_vb));
+                } else {
+                    vb_h = XXH3_64bits_withSeed(&vb, sizeof(vb), vb_h);
+                    const u64 bounded_vb = std::min<u64>(vb_sz, 64ULL << 20);
+                    if (rasterizer.PendingWriteOverlaps(vb.base_address, bounded_vb) ||
+                        rasterizer.buffer_cache.IsRegionGpuModified(vb.base_address, bounded_vb)) {
+                        pending_face.unmemoizable = true;
+                        pending_face.unmemo_reason = "vb_gpu_modified";
+                        break;
+                    }
+                    vb_tier = 4u;
+                    vb_h = MixU64(vb_h, QueryMutableWriteDigest(vb.base_address, bounded_vb));
                 }
-                dh = MixU64(dh, QueryPage64kWriteDigest(vb.base_address, bounded_vb));
+            }
+            dh = MixU64(dh, vb_h);
+            if (vi == 0u) {
+                brief.vb0_h = vb_h;
+                brief.vb0_sz = vb_sz;
+                brief.vb0_tier = vb_tier;
+            } else {
+                brief.vb_rest_h = MixU64(brief.vb_rest_h, vb_h);
             }
         }
     }
 
     if (!pending_face.unmemoizable && is_indexed) {
+        u64 ib_h = 0x49425f4830303030ULL;
         const u32 idx_elem =
             (regs.index_buffer_type.index_type == Gcn::IndexType::Index16) ? 2u : 4u;
         const VAddr ib_addr =
             regs.index_base_address.Address<VAddr>() + u64(index_offset) * idx_elem;
         const u64 ib_bytes = u64(regs.num_indices) * idx_elem;
-        dh = MixU64(dh, (u64(idx_elem) << 56) | ib_bytes);
+        ib_h = MixU64(ib_h, (u64(idx_elem) << 56) | ib_bytes);
         if (ib_addr && ib_bytes != 0u) {
             pending_face.bound_ranges.push_back({ib_addr, ib_bytes});
             const bool ib_in_cue = (ib_addr >= cue_base && (cue_end - ib_addr) >= ib_bytes);
             if ((!cue_gpu_modified && ib_in_cue) ||
                 VideoCore::DirectBuffers::IsTransientAuxCpuRing(ib_addr, ib_bytes)) {
                 if (ib_bytes <= 65536u) {
-                    dh = XXH3_64bits_withSeed(reinterpret_cast<const void*>(ib_addr),
-                                              static_cast<size_t>(ib_bytes), dh);
+                    ib_h = XXH3_64bits_withSeed(reinterpret_cast<const void*>(ib_addr),
+                                                static_cast<size_t>(ib_bytes), ib_h);
                 } else {
                     pending_face.unmemoizable = true;
                     pending_face.unmemo_reason = "ib_cue_large";
                 }
             } else if (VideoCore::DirectBuffers::IsNativeOwnedAddress(ib_addr)) {
-                dh = MixU64(dh, ib_addr);
-                if (rasterizer.PendingWriteOverlaps(ib_addr, ib_bytes)) {
+                ib_h = MixU64(ib_h, ib_addr);
+                bool is_immut = false;
+                u64 retire_digest = 0ULL;
+                LookupNativeImmutAndRetire(ib_addr, ib_bytes, is_immut, retire_digest);
+                if (!is_immut && rasterizer.PendingWriteOverlaps(ib_addr, ib_bytes)) {
                     pending_face.unmemoizable = true;
                     pending_face.unmemo_reason = "ib_native_pending";
                 } else {
-                    dh = MixU64(dh, topo_gen);
-                    dh = MixU64(dh, QueryPage64kWriteDigest(ib_addr, ib_bytes));
+                    ib_h = MixU64(ib_h, is_immut ? retire_digest
+                                                 : QueryMutableWriteDigest(ib_addr, ib_bytes));
                 }
             } else if (rasterizer.PendingWriteOverlaps(ib_addr, ib_bytes) ||
                        rasterizer.buffer_cache.IsRegionGpuModified(ib_addr, ib_bytes)) {
                 pending_face.unmemoizable = true;
                 pending_face.unmemo_reason = "ib_gpu_modified";
             } else {
-                dh = MixU64(dh, ib_addr);
-                dh = MixU64(dh, QueryPage64kWriteDigest(ib_addr, ib_bytes));
+                ib_h = MixU64(ib_h, ib_addr);
+                ib_h = MixU64(ib_h, QueryMutableWriteDigest(ib_addr, ib_bytes));
             }
         }
+        dh = MixU64(dh, ib_h);
+        brief.ib_h = ib_h;
     }
+    brief.draw_dh = dh;
 
     // Fast-bypass guaranteed misses BEFORE copying StageBChunks or buffering remaining draws:
-    // 1) Draw #0 already changed (moving torch, rotating camera, or dynamic Draw #0): it is
-    //    mathematically impossible for this face to hit this frame, so emit deferred clears,
-    //    arm `passthrough_target` for draws #1..#N, and save `last_draw0_digest` so the very
-    //    first frame after movement stops memoizes cleanly.
-    // 2) A mid-face draw turned `unmemoizable` (e.g. dynamic cloth/skeleton VB): immediately
-    //    flush draws #0..#K-1 via `FinishPendingFace(force_miss=true)` and pass #K..#N straight
-    //    through instead of buffering/copying the rest of the face.
+    // 1) The light's own `cbSceneParam` shadow frustum (`864 B`) changed on Draw #0 (moving Torch
+    //    or enemy light): mathematically impossible for this face to hit, so bypass immediately!
+    //    Do NOT abort when Draw #0 swaps meshes on a stationary light — commutative multiset
+    //    digest in `FinishPendingFace` handles parallel `GXWorker` draw reordering cleanly!
+    // 2) A draw turned `unmemoizable`: immediately flush & passthrough remaining draws.
     if (pending_face.num_draws == 0u) {
         auto& f = faces[face_idx];
-        const bool draw0_changed = (f.last_draw0_digest != 0u && dh != f.last_draw0_digest);
-        if (pending_face.unmemoizable || draw0_changed) {
-            f.last_draw0_digest = pending_face.unmemoizable ? 0u : dh;
+        const bool scene_changed = (f.last_scene_cb_digest != 0u && draw_scene_cb_digest != 0u &&
+                                    draw_scene_cb_digest != f.last_scene_cb_digest);
+        if (pending_face.unmemoizable || scene_changed) {
+            if (MemoLogEnabled() && capture_scene_diag && !pending_face.unmemoizable &&
+                scene_changed && f.last_scene_diag.valid && cur_scene_diag.valid &&
+                stat_nonempty_faces >= 120u && scene_diff_logged < 6u) {
+                ++scene_diff_logged;
+                std::printf("[VsmShadowMemo] SceneDiff #%u face=%u(%ux%u sl=%u):",
+                            scene_diff_logged, face_idx, target.dim, target.dim, target.slice);
+                int diff_shown = 0;
+                for (u32 k = 0; k < 8u && diff_shown < 4; ++k) {
+                    if (f.last_scene_diag.head[k] != cur_scene_diag.head[k]) {
+                        std::printf(" dw%u:%#x->%#x", k, f.last_scene_diag.head[k],
+                                    cur_scene_diag.head[k]);
+                        ++diff_shown;
+                    }
+                }
+                for (u32 k = 0; k < 36u && diff_shown < 8; ++k) {
+                    if (f.last_scene_diag.tail[k] != cur_scene_diag.tail[k]) {
+                        const float pf = std::bit_cast<float>(f.last_scene_diag.tail[k]);
+                        const float cf = std::bit_cast<float>(cur_scene_diag.tail[k]);
+                        std::printf(" dw%u:%.4f->%.4f", 180u + k, pf, cf);
+                        ++diff_shown;
+                    }
+                }
+                std::printf("\n");
+                std::fflush(stdout);
+            }
+            f.last_scene_cb_digest = pending_face.unmemoizable ? 0u : draw_scene_cb_digest;
+            f.last_scene_diag = pending_face.unmemoizable ? SceneCbDiag{} : cur_scene_diag;
             pending_face.active = false;
             pending_face.num_draws = 0u;
             pending_face.bound_ranges.clear();
@@ -1558,19 +2182,30 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
                 pending_face.has_depth_clear = false;
                 EmitClearDepthNow(rasterizer, pending_face.depth_clear_args);
             }
+            if (!pending_meta_tasks.empty()) {
+                DrainPendingMetaTasks(rasterizer);
+            }
             passthrough_target = target;
             f.valid = false;
             f.was_blurred = false;
             f.saw_blur_after_face = false;
             f.skip_blur_chain = false;
             f.last_render_frame = cur_frame;
+            if (enhanced_mode) {
+                if (f.miss_streak < 255u) {
+                    ++f.miss_streak;
+                }
+                if (f.miss_streak >= 2u) {
+                    f.cooldown_until_frame = cur_frame + 90u;
+                    f.miss_streak = 0u;
+                }
+            }
             ++stat_faces_evaluated;
             ++stat_nonempty_faces;
             ++stat_face_misses;
             if (pending_face.unmemoizable) {
                 ++stat_unmemoizable;
-                if (unmemo_samples_logged < unmemo_logged_keys.size() &&
-                    BbSettings::EffectiveDynamicShadowsMode() >= 2) {
+                if (unmemo_samples_logged < unmemo_logged_keys.size() && enhanced_mode) {
                     const u64 k = MixU64(vs->pgm_hash, ps->pgm_hash);
                     bool seen = false;
                     for (u32 ui = 0; ui < unmemo_samples_logged; ++ui) {
@@ -1596,10 +2231,14 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
             MaybeLogTelemetry();
             return false;
         }
-        f.last_draw0_digest = dh;
+        if (draw_scene_cb_digest != 0u) {
+            f.last_scene_cb_digest = draw_scene_cb_digest;
+            if (capture_scene_diag) {
+                f.last_scene_diag = cur_scene_diag;
+            }
+        }
     } else if (pending_face.unmemoizable) {
-        if (unmemo_samples_logged < unmemo_logged_keys.size() &&
-            BbSettings::EffectiveDynamicShadowsMode() >= 2) {
+        if (unmemo_samples_logged < unmemo_logged_keys.size() && enhanced_mode) {
             const u64 k = MixU64(vs->pgm_hash, ps->pgm_hash);
             bool seen = false;
             for (u32 ui = 0; ui < unmemo_samples_logged; ++ui) {
@@ -1628,13 +2267,15 @@ bool VsmShadowMemo::TryHandleDraw(Rasterizer& rasterizer, const GraphicsPipeline
     bd.cb_uid = lp.last_cb_uid;
     bd.db_uid = lp.last_db_uid;
 
-    pending_face.running_digest = dh;
+    pending_face.face_sum_digest += MixU64(0x9e3779b97f4a7c15ULL, dh);
+    pending_face.face_xor_digest ^= MixU64(0xc2b2ae3d27d4eb4fULL, dh);
     ++pending_face.num_draws;
     BbStats::draws.fetch_sub(1, std::memory_order_relaxed);
     return true;
 }
 
-void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
+void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss,
+                                      const char* reason) {
     if (!pending_face.active) {
         return;
     }
@@ -1644,7 +2285,10 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
     auto& f = faces[face_idx];
     const u64 cur_frame = BbStats::frame_number.load(std::memory_order_relaxed);
 
-    u64 final_digest = MixU64(pending_face.running_digest, pending_face.num_draws);
+    u64 final_digest = MixU64(0x56534d5f46414345ULL, pending_face.target.dim);
+    final_digest = MixU64(final_digest, pending_face.face_sum_digest);
+    final_digest = MixU64(final_digest, pending_face.face_xor_digest);
+    final_digest = MixU64(final_digest, pending_face.num_draws);
     if (f.has_deferred_clear) {
         final_digest = XXH3_64bits_withSeed(f.deferred_clear_args.clear_rgba, sizeof(u32) * 4u,
                                             final_digest);
@@ -1682,6 +2326,118 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
             ++stat_miss_aged;
         } else if (!force_miss) {
             ++stat_miss_digest;
+            if (MemoLogEnabled() && BbSettings::EffectiveDynamicShadowsMode() >= 2 &&
+                stat_nonempty_faces >= 120u && digest_diff_logged < 8u) {
+                ++digest_diff_logged;
+                u32 unmatched = 0u;
+                const DrawBrief* first_diff = nullptr;
+                for (u32 i = 0; i < pending_face.num_draws; ++i) {
+                    const u64 h = pending_face.draw_briefs[i].draw_dh;
+                    bool found = false;
+                    for (const auto& prev_b : f.last_draw_briefs) {
+                        if (prev_b.draw_dh == h) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        ++unmatched;
+                        if (!first_diff) {
+                            first_diff = &pending_face.draw_briefs[i];
+                        }
+                    }
+                }
+                std::printf("[VsmShadowMemo] DigestDiff #%u face=%u(%ux%u sl=%u) flush=%s "
+                            "draws=%u->%u unmatched=%u",
+                            digest_diff_logged, face_idx, pending_face.target.dim,
+                            pending_face.target.dim, pending_face.target.slice,
+                            reason ? reason : "?", f.num_last_draws,
+                            pending_face.num_draws, unmatched);
+                if (first_diff) {
+                    std::printf(" first(vs=%#llx ps=%#llx inst=%u idx=%u cb0=t%u:%llu "
+                                "cb1=t%u:%llu cb2=t%u:%llu cb3=t%u:%llu ps0=t%u:%llu ps1=t%u:%llu "
+                                "ps2=t%u:%llu vb0=t%u:%llu)",
+                                static_cast<unsigned long long>(first_diff->vs_hash),
+                                static_cast<unsigned long long>(first_diff->ps_hash),
+                                first_diff->num_inst, first_diff->num_idx,
+                                unsigned(first_diff->vs_cb_tier[0]),
+                                static_cast<unsigned long long>(first_diff->vs_cb_sz[0]),
+                                unsigned(first_diff->vs_cb_tier[1]),
+                                static_cast<unsigned long long>(first_diff->vs_cb_sz[1]),
+                                unsigned(first_diff->vs_cb_tier[2]),
+                                static_cast<unsigned long long>(first_diff->vs_cb_sz[2]),
+                                unsigned(first_diff->vs_cb_tier[3]),
+                                static_cast<unsigned long long>(first_diff->vs_cb_sz[3]),
+                                unsigned(first_diff->ps_cb_tier[0]),
+                                static_cast<unsigned long long>(first_diff->ps_cb_sz[0]),
+                                unsigned(first_diff->ps_cb_tier[1]),
+                                static_cast<unsigned long long>(first_diff->ps_cb_sz[1]),
+                                unsigned(first_diff->ps_cb_tier[2]),
+                                static_cast<unsigned long long>(first_diff->ps_cb_sz[2]),
+                                unsigned(first_diff->vb0_tier),
+                                static_cast<unsigned long long>(first_diff->vb0_sz));
+                    // Find closest previous draw with same (vs, ps, idx, inst) to pinpoint exact diff!
+                    const DrawBrief* best_pb = nullptr;
+                    int best_score = -1;
+                    for (const auto& pb : f.last_draw_briefs) {
+                        if (pb.vs_hash != first_diff->vs_hash ||
+                            pb.ps_hash != first_diff->ps_hash ||
+                            pb.num_idx != first_diff->num_idx ||
+                            pb.num_inst != first_diff->num_inst) {
+                            continue;
+                        }
+                        int sc = 0;
+                        if (pb.vb0_h == first_diff->vb0_h) sc += 4;
+                        if (pb.ib_h == first_diff->ib_h) sc += 4;
+                        if (pb.vs_cb_addr[1] == first_diff->vs_cb_addr[1]) sc += 2;
+                        if (pb.imgs_h == first_diff->imgs_h) sc += 1;
+                        if (sc > best_score) {
+                            best_score = sc;
+                            best_pb = &pb;
+                        }
+                    }
+                    if (best_pb) {
+                        const auto& pb = *best_pb;
+                        std::printf(" diff[");
+                        if (pb.hdr_h != first_diff->hdr_h) std::printf(" HDR");
+                        for (u32 bi = 0; bi < 4u; ++bi) {
+                            if (pb.vs_cb_h[bi] != first_diff->vs_cb_h[bi]) {
+                                std::printf(" CB%u(%s,im=%u)", bi,
+                                            (pb.vs_cb_addr[bi] != first_diff->vs_cb_addr[bi])
+                                                ? "addr"
+                                                : "val",
+                                            unsigned(first_diff->vs_cb_immut[bi]));
+                            }
+                        }
+                        if (pb.ps_cb_all_h != first_diff->ps_cb_all_h) {
+                            for (u32 bi = 0; bi < 3u; ++bi) {
+                                if (pb.ps_cb_h[bi] != first_diff->ps_cb_h[bi]) {
+                                    std::printf(
+                                        " PS_CB%u(%s,im=%u)", bi,
+                                        (pb.ps_cb_addr[bi] != first_diff->ps_cb_addr[bi])
+                                            ? "addr"
+                                            : "val",
+                                        unsigned(first_diff->ps_cb_immut[bi]));
+                                    if (bi == 0u) {
+                                        std::printf("{%08x,%08x,%08x,%08x->%08x,%08x,%08x,%08x}",
+                                                    pb.ps0_dw[0], pb.ps0_dw[1], pb.ps0_dw[2],
+                                                    pb.ps0_dw[3], first_diff->ps0_dw[0],
+                                                    first_diff->ps0_dw[1], first_diff->ps0_dw[2],
+                                                    first_diff->ps0_dw[3]);
+                                    }
+                                }
+                            }
+                        }
+                        if (pb.imgs_h != first_diff->imgs_h) std::printf(" IMGS");
+                        if (pb.vb0_h != first_diff->vb0_h) std::printf(" VB0");
+                        if (pb.vb_rest_h != first_diff->vb_rest_h) std::printf(" VB+");
+                        if (pb.ib_h != first_diff->ib_h) std::printf(" IB");
+                        std::printf(" ]");
+                    }
+                }
+                std::printf("\n");
+                std::fflush(stdout);
+            }
         }
     }
 
@@ -1700,6 +2456,8 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         }
         f.skip_blur_chain = f.was_blurred;
         f.saw_blur_after_face = false;
+        f.miss_streak = 0u;
+        f.cooldown_until_frame = 0u;
         stat_geom_draws_saved += pending_face.num_draws;
         if (pending_face.num_draws > 0u) {
             ++stat_nonempty_hits;
@@ -1717,6 +2475,9 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         MaybeLogTelemetry();
         pending_face.num_draws = 0u;
         pending_face.bound_ranges.clear();
+        if (!pending_meta_tasks.empty()) {
+            DrainPendingMetaTasks(rasterizer);
+        }
         return;
     }
 
@@ -1807,6 +2568,18 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         lp.pipe_dirty.MarkAllBatchStageBDirty();
     }
 
+    const bool enhanced_miss_eligible =
+        (BbSettings::EffectiveDynamicShadowsMode() >= 2) && (pending_face.num_draws > 0u) &&
+        (force_miss || pending_face.unmemoizable || (f.valid && blur_consistent && !aged_out));
+    if (enhanced_miss_eligible) {
+        if (f.miss_streak < 255u) {
+            ++f.miss_streak;
+        }
+        if (f.miss_streak >= 2u) {
+            f.cooldown_until_frame = cur_frame + 90u;
+            f.miss_streak = 0u;
+        }
+    }
     if (force_miss || pending_face.unmemoizable) {
         if (force_miss) {
             passthrough_target = pending_face.target;
@@ -1823,11 +2596,21 @@ void VsmShadowMemo::FinishPendingFace(Rasterizer& rasterizer, bool force_miss) {
         f.saw_blur_after_face = false;
         f.skip_blur_chain = false;
         f.last_render_frame = cur_frame;
+        if (MemoLogEnabled() && digest_diff_logged < 8u &&
+            BbSettings::EffectiveDynamicShadowsMode() >= 2) {
+            f.last_draw_briefs.assign(pending_face.draw_briefs.begin(),
+                                      pending_face.draw_briefs.begin() + pending_face.num_draws);
+        } else if (!f.last_draw_briefs.empty()) {
+            f.last_draw_briefs.clear();
+        }
     }
     ++stat_face_misses;
     MaybeLogTelemetry();
     pending_face.num_draws = 0u;
     pending_face.bound_ranges.clear();
+    if (!pending_meta_tasks.empty()) {
+        DrainPendingMetaTasks(rasterizer);
+    }
 }
 
 void VsmShadowMemo::MaybeLogTelemetry() noexcept {
@@ -1856,7 +2639,8 @@ void VsmShadowMemo::MaybeLogTelemetry() noexcept {
                                 : 0.0;
         std::printf("[VsmShadowMemo] GameplaySummary(nonempty=%llu, hits=%llu [%.1f%%], "
                     "misses=%llu [draw0=%llu unmemo=%llu digest=%llu blur=%llu maxdrw=%llu "
-                    "first=%llu aged=%llu]) geom_saved=%llu blur_saved=%llu\n",
+                    "first=%llu(wrap=%llu race=%llu inv=%llu) aged=%llu]) geom_saved=%llu "
+                    "blur_saved=%llu\n",
                     static_cast<unsigned long long>(stat_nonempty_faces),
                     static_cast<unsigned long long>(stat_nonempty_hits), hit_pct,
                     static_cast<unsigned long long>(stat_face_misses),
@@ -1866,6 +2650,9 @@ void VsmShadowMemo::MaybeLogTelemetry() noexcept {
                     static_cast<unsigned long long>(stat_miss_blur),
                     static_cast<unsigned long long>(stat_miss_maxdraws),
                     static_cast<unsigned long long>(stat_miss_first),
+                    static_cast<unsigned long long>(stat_inv_retire_wrap),
+                    static_cast<unsigned long long>(stat_inv_retire_race),
+                    static_cast<unsigned long long>(stat_inv_mem),
                     static_cast<unsigned long long>(stat_miss_aged),
                     static_cast<unsigned long long>(stat_geom_draws_saved),
                     static_cast<unsigned long long>(stat_blur_draws_saved));

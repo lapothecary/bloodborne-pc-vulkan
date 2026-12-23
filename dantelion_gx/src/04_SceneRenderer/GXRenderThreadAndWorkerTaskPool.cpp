@@ -954,7 +954,9 @@ struct InstBatchSortRec {
 // Native C++20 replacement for `0x225a750` (3,143 B) eliminating per-frame heap-allocated `std::map`
 // RB-tree (`0x225e310`), per-group heap `std::vector`s (`0x225c860`), heap compatibility checks,
 // recursive RB-tree frees (`0x225d100`), and byte-at-a-time CRC64 (`0xe48060`) on instanced props.
-inline void ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx) noexcept {
+inline bool ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx,
+                                       uint32_t subPassMin = 0u,
+                                       uint32_t subPassMax = 0x3fu) noexcept {
     using FnPushCb = void (GX_SYSV_ABI *)(void*, void*, void*, uint32_t);
     using FnAllocPkt = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
     using FnAllocStaging = uint8_t* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t);
@@ -967,18 +969,29 @@ inline void ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx) noexcept {
     auto** vec_begin = *reinterpret_cast<uint8_t***>(bucket + 0x08);
     auto** vec_end = *reinterpret_cast<uint8_t***>(bucket + 0x10);
     if (vec_end <= vec_begin) {
-        return;
+        return true;
     }
     const size_t count = static_cast<size_t>(vec_end - vec_begin);
+    const auto remapGroupId = [subPassMin, subPassMax](int32_t gid) noexcept -> int32_t {
+        if (subPassMin == 0u && subPassMax >= 0x3fu) {
+            return gid;
+        }
+        const uint32_t g = static_cast<uint32_t>(gid) & 0x3fu;
+        const uint32_t span = subPassMax - subPassMin;
+        const uint32_t mapped = subPassMin + ((g <= span) ? g : span);
+        return static_cast<int32_t>(mapped);
+    };
 
     // Exact count == 1 fast path (mirrors 0x225a7ee..0x225a86e)
     if (count == 1u) {
         uint8_t* entry = vec_begin[0];
-        const int32_t group_id = static_cast<int32_t>(*reinterpret_cast<const int16_t*>(entry + 0x18));
+        const int32_t group_id = remapGroupId(
+            static_cast<int32_t>(*reinterpret_cast<const int16_t*>(entry + 0x18)));
         uint8_t* inst_ptr = *reinterpret_cast<uint8_t**>(entry + 0x68);
         const uint32_t sort_key = *reinterpret_cast<const uint32_t*>(inst_ptr + 0x50);
         rbx[0x400] = 1u;
         rbx[0x401] = 1u;
+        rbx[0x402] = 0u;
         rbx[0x403] = 0u;
         *reinterpret_cast<int32_t*>(rbx + 0x118) = group_id;
         *reinterpret_cast<uint32_t*>(rbx + 0x11c) = sort_key;
@@ -989,8 +1002,9 @@ inline void ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx) noexcept {
         if (rbx[0x401] == 0u) {
             fn_2289bb0(*reinterpret_cast<void**>(rbx + 0x450), 0xffu, 0u, 4u);
         }
+        *reinterpret_cast<int32_t*>(rbx + 0x118) = 0;
         *reinterpret_cast<uint32_t*>(rbx + 0x11c) = 0u;
-        return;
+        return true;
     }
 
     // Safety fallback for extreme (>256 same-bucket) counts -> stock 0x225a750
@@ -999,7 +1013,7 @@ inline void ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx) noexcept {
         void* fake_root = rb_node;
         reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*, int32_t)>(GX_VMA(0x225a750ULL))(
             &fake_root, rbx, 0);
-        return;
+        return (subPassMin == 0u && subPassMax >= 0x3fu);
     }
 
     InstBatchSortRec recs[kMaxStackInst];
@@ -1155,8 +1169,10 @@ inline void ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx) noexcept {
         if (group_id == 4 && r8_flag != 0u) {
             group_id += 1;
         }
+        group_id = remapGroupId(group_id);
         rbx[0x400] = 1u;
         rbx[0x401] = 1u;
+        rbx[0x402] = 0u;
         rbx[0x403] = 0u;
         *reinterpret_cast<int32_t*>(rbx + 0x118) = group_id;
         *reinterpret_cast<uint32_t*>(rbx + 0x11c) = sort_key;
@@ -1167,10 +1183,39 @@ inline void ExecuteInstancedBucketFast(void* rb_node, uint8_t* rbx) noexcept {
         if (rbx[0x401] == 0u) {
             fn_2289bb0(*reinterpret_cast<void**>(rbx + 0x450), 0xffu, 0u, 4u);
         }
+        *reinterpret_cast<int32_t*>(rbx + 0x118) = 0;
         *reinterpret_cast<uint32_t*>(rbx + 0x11c) = 0u;
 
         g_start = g_end;
     }
+    return true;
+}
+
+extern "C" __attribute__((visibility("hidden"))) bool bb_gx_flush_instancing_sync(
+    void* pInstMgr, uint8_t* passCtx, uint32_t subPassMin, uint32_t subPassMax) noexcept {
+    if (pInstMgr == nullptr || passCtx == nullptr) {
+        return true;
+    }
+    auto* mgrBytes = static_cast<uint8_t*>(pInstMgr);
+    const uint64_t treeSize = *reinterpret_cast<const uint64_t*>(mgrBytes + 0x18);
+    if (treeSize == 0ULL) {
+        return true;
+    }
+    auto* head = *reinterpret_cast<uint8_t**>(mgrBytes + 0x10);
+    if (head == nullptr) {
+        return true;
+    }
+    bool allRemapped = true;
+    auto* cur = *reinterpret_cast<uint8_t**>(head); // leftmost node
+    uint64_t guard = 0ULL;
+    while (cur != head && cur != nullptr && cur[0x19] == 0u && guard < treeSize + 16ULL) {
+        if (!ExecuteInstancedBucketFast(cur, passCtx, subPassMin, subPassMax)) {
+            allRemapped = false;
+        }
+        cur = GxRbTreeFlatCache::RbNext(cur);
+        ++guard;
+    }
+    return allRemapped;
 }
 
 // Track #2 Step 4A + Batch 2: Native C++20 replacement for `0x225bdd0` + `0x225a750`,

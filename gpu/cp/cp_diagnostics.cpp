@@ -225,6 +225,7 @@ const char* DirectVkOpShortName(u32 op) {
     case DirectVk::Op::NativePostProcess: return "NativePostFX";
     case DirectVk::Op::GenerateMipsSpd: return "GenMipsSpd";
     case DirectVk::Op::SetDirectStateIds: return "SetDirState";
+    case DirectVk::Op::LocalShadowStaticOp: return "LocalShdStat";
     default: return "Op?";
     }
 }

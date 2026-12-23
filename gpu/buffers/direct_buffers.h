@@ -152,6 +152,7 @@ void ClearNativeOwnedRange(VAddr addr, u64 byte_size) noexcept;
 void MarkCpuImmutableRange(VAddr addr, u64 byte_size) noexcept;
 void ClearCpuImmutableRange(VAddr addr, u64 byte_size) noexcept;
 [[nodiscard]] bool IsCpuReadableImmutableRange(VAddr addr, u64 byte_size) noexcept;
+[[nodiscard]] u64 CpuImmutableGen() noexcept;
 void NoteExactNativeBuffer(VAddr addr, u32 req_size, u32 alloc_size, bool is_native_owned) noexcept;
 void SetExactNativeBufferOwned(VAddr addr, bool is_native_owned) noexcept;
 [[nodiscard]] bool IsExactNativeOwnedBuffer(VAddr addr) noexcept;

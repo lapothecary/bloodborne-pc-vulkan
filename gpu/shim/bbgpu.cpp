@@ -569,10 +569,13 @@ BB_HOST_EXPORT int* PS4_SYSV_ABI __Error() {
 } // namespace Libraries::Kernel
 
 extern "C" int bbgpu_overlay_captures_input(void) {
-    return (BbOverlay::InputSuppressed() || BbGameMenu::CapturesInput() ||
-            BbGameMenu::InCaptureCooldown())
-               ? 1
-               : 0;
+    if (BbGameMenu::CapturesInput() || BbGameMenu::InCaptureCooldown()) {
+        return 1;
+    }
+    if (BbOverlay::InputSuppressed()) {
+        return BbOverlay::AllowsMenuWalk() ? 2 : 1;
+    }
+    return 0;
 }
 
 extern "C" void bbgpu_mouse_take(double* dx, double* dy, int* wheel_up, int* wheel_down) {

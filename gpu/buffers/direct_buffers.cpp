@@ -198,6 +198,7 @@ constexpr size_t kCpuImmutableL2Words =
     kNativeOwnedWords >> (kCpuImmutableL2BlockWordsShift + 6u); // 4,096 u64 words (16 GiB)
 std::array<std::atomic<u64>, kCpuImmutableL2Words> g_cpu_immutable_l2_64k{};
 std::mutex g_cpu_immutable_l2_mutex;
+std::atomic<u64> g_cpu_immutable_gen{1ULL};
 
 // N1.2 / N1.2c: 262,144-slot (32,768 sets x 8 ways + 4-set linear probe = 32 candidate ways per
 // address, 4 MiB BSS) Murmur3-avalanched lock-free ExactBufferTable keyed by exact
@@ -853,6 +854,7 @@ void MarkCpuImmutableRange(VAddr addr, u64 byte_size) noexcept {
 
     if (first_word == last_word) {
         g_cpu_immutable_4b[first_word].fetch_or(lo_mask & hi_mask, std::memory_order_release);
+        g_cpu_immutable_gen.fetch_add(1ULL, std::memory_order_release);
         return;
     }
     g_cpu_immutable_4b[first_word].fetch_or(lo_mask, std::memory_order_release);
@@ -860,6 +862,7 @@ void MarkCpuImmutableRange(VAddr addr, u64 byte_size) noexcept {
         g_cpu_immutable_4b[w].store(~0ULL, std::memory_order_release);
     }
     g_cpu_immutable_4b[last_word].fetch_or(hi_mask, std::memory_order_release);
+    g_cpu_immutable_gen.fetch_add(1ULL, std::memory_order_release);
 }
 
 void ClearCpuImmutableRange(VAddr addr, u64 byte_size) noexcept {
@@ -892,6 +895,7 @@ void ClearCpuImmutableRange(VAddr addr, u64 byte_size) noexcept {
     const u64 first_l2 = first_blk >> 6;
     const u64 last_l2 = last_blk >> 6;
 
+    bool cleared_any = false;
     for (u64 l2 = first_l2; l2 <= last_l2; ++l2) {
         u64 l2_mask = ~0ULL;
         if (l2 == first_l2) {
@@ -925,10 +929,12 @@ void ClearCpuImmutableRange(VAddr addr, u64 byte_size) noexcept {
                 if (w_mask == ~0ULL) {
                     if (g_cpu_immutable_4b[w].load(std::memory_order_relaxed) != 0ULL) {
                         g_cpu_immutable_4b[w].store(0ULL, std::memory_order_release);
+                        cleared_any = true;
                     }
                 } else {
                     if ((g_cpu_immutable_4b[w].load(std::memory_order_relaxed) & w_mask) != 0ULL) {
                         g_cpu_immutable_4b[w].fetch_and(~w_mask, std::memory_order_release);
+                        cleared_any = true;
                     }
                 }
             }
@@ -965,6 +971,13 @@ void ClearCpuImmutableRange(VAddr addr, u64 byte_size) noexcept {
             }
         }
     }
+    if (cleared_any) {
+        g_cpu_immutable_gen.fetch_add(1ULL, std::memory_order_release);
+    }
+}
+
+u64 CpuImmutableGen() noexcept {
+    return g_cpu_immutable_gen.load(std::memory_order_acquire);
 }
 
 bool IsCpuReadableImmutableRange(VAddr addr, u64 byte_size) noexcept {
@@ -1433,7 +1446,10 @@ void Manager::RetireOverlapping(VAddr addr, u64 size, bool clear_global_owned) {
             erased_any = true;
             if (clear_global_owned) {
                 ClearNativeOwnedRange(e_start, e_size);
+                ClearCpuImmutableRange(e_start, e_size);
                 SetExactNativeBufferOwned(e_start, false);
+                Vulkan::VsmShadowMemo::NoteBufferWriteGlobal(e_start, e_size);
+                Vulkan::VsmShadowMemo::NoteBufferRetireGlobal(e_start, e_size);
             }
             dead_shadows.emplace_back(e_start, std::move(it->second.cpu_shadow));
             it->second.has_cpu_shadow = false;
@@ -1480,6 +1496,7 @@ void Manager::OnGpuWrite(VAddr addr, u64 size) noexcept {
         return;
     }
     ClearCpuImmutableRange(addr, size);
+    Vulkan::VsmShadowMemo::NoteBufferWriteGlobal(addr, size);
     NoteTransientCueHeapGpuWrite(addr, size);
     Vulkan::DirectShaders::InvalidateRange(addr, size);
     if (entries_by_base.empty()) {
@@ -2946,6 +2963,7 @@ void PS4_SYSV_ABI bb_direct_vk_note_fresh_gpu_range(const void* gpu_addr, uint64
     if (had_native) {
         VideoCore::DirectBuffers::ClearNativeOwnedRange(addr, byte_size);
         VideoCore::DirectBuffers::ClearCpuImmutableRange(addr, byte_size);
+        Vulkan::VsmShadowMemo::NoteBufferRetireGlobal(addr, byte_size);
     }
     VideoCore::DirectBuffers::NoteTransientCueHeapAlloc(addr, byte_size);
     VideoCore::DirectBuffers::NoteNativeGpuBlockAlloc(addr, byte_size);
@@ -3017,6 +3035,7 @@ void PS4_SYSV_ABI bb_direct_vk_register_immutable_buffer(uint32_t resource_id,
     const VAddr addr = reinterpret_cast<VAddr>(gpu_addr);
     const u64 span = alloc_byte_size >= raw_byte_size ? alloc_byte_size : raw_byte_size;
     Vulkan::VsmShadowMemo::NoteBufferWriteGlobal(addr, span);
+    Vulkan::VsmShadowMemo::NoteBufferRetireGlobal(addr, span);
     VideoCore::DirectBuffers::g_ever_registered.store(true, std::memory_order_release);
     VideoCore::DirectBuffers::NoteNativeGpuBlockAlloc(addr, span);
     VideoCore::DirectBuffers::MarkNativeOwnedRange(addr, span);
@@ -3053,6 +3072,7 @@ void PS4_SYSV_ABI bb_direct_vk_register_native_buffer(uint32_t resource_id,
     const VAddr addr = reinterpret_cast<VAddr>(gpu_addr);
     const u64 span = alloc_byte_size >= raw_byte_size ? alloc_byte_size : raw_byte_size;
     Vulkan::VsmShadowMemo::NoteBufferWriteGlobal(addr, span);
+    Vulkan::VsmShadowMemo::NoteBufferRetireGlobal(addr, span);
     VideoCore::DirectBuffers::g_ever_registered.store(true, std::memory_order_release);
     VideoCore::DirectBuffers::NoteNativeGpuBlockAlloc(addr, span);
     VideoCore::DirectBuffers::MarkNativeOwnedRange(addr, span);
@@ -3096,6 +3116,7 @@ void PS4_SYSV_ABI bb_direct_vk_retire_buffer_range(const void* gpu_addr, uint64_
     if (had_native) {
         VideoCore::DirectBuffers::ClearNativeOwnedRange(addr, byte_size);
         VideoCore::DirectBuffers::ClearCpuImmutableRange(addr, byte_size);
+        Vulkan::VsmShadowMemo::NoteBufferRetireGlobal(addr, byte_size);
     }
     VideoCore::DirectBuffers::NoteTransientCueHeapFree(addr, byte_size);
     VideoCore::DirectBuffers::NoteNativeGpuBlockFree(addr, byte_size);

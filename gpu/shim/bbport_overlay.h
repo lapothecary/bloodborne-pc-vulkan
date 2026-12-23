@@ -60,6 +60,10 @@ bool InputSuppressed();
 /// The settings menu is open: the window shows the system cursor over it.
 bool MenuOpen();
 
+/// True when the Insert overlay is open with no text box focused, no modal prompt/co-op UI, and
+/// no keybind capture active — allowing WASD movement passthrough while keeping clicks/actions blocked.
+bool AllowsMenuWalk();
+
 /// Window thread: the game's text dialog (ImeDialog) state, drawn as a box over the frame.
 void SetTextPrompt(bool active, const std::string& prompt, const std::string& text);
 

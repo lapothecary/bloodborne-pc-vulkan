@@ -47,6 +47,7 @@ class MemoryManager;
 namespace BbCp::DirectVk {
 struct NativePostProcessArgs;
 struct GenerateMipsSpdArgs;
+struct LocalShadowStaticOpArgs;
 }
 
 namespace Vulkan {
@@ -385,6 +386,7 @@ public:
     void DirectResolveColor(const DirectResolveColorArgs& args);
     void DirectNativePostProcess(const BbCp::DirectVk::NativePostProcessArgs& args);
     void DirectGenerateMipsSpd(const BbCp::DirectVk::GenerateMipsSpdArgs& args);
+    void DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStaticOpArgs& args);
     void DirectUploadTextureSubresource(const DirectUploadTextureArgs& args);
     void DirectClearDepthStencil(const DirectClearDepthStencilArgs& args);
     /// bbport: whether FillBuffer/CopyBuffer into guest memory at `dst` may write it on the CPU
@@ -422,7 +424,7 @@ public:
     [[nodiscard]] bool TryInterceptVsmCopyTextureRegion(const DirectCopyTextureRegionArgs& args);
     void NotifyVsmBeforeCopyBatch(const u32* raw_regions, u32 count);
     void InvalidateVsmTargetRange(VAddr dst_va, u64 byte_size);
-    void FlushVsmShadowMemo();
+    void FlushVsmShadowMemo(const char* reason = "flush");
     [[nodiscard]] bool HasPendingVsmShadowWork() const noexcept;
     /// Stage 11: Stage-A VFX soft-particle, Scaleform 2D HUD & small-draw batcher hooks.
     void FlushVfxUiBatches();
@@ -592,6 +594,8 @@ public:
     /// the last submission is BB_HONEST_FLUSH_US (1000) old: the GPU starts on it as the hardware
     /// would, instead of at the end of the frame, and the guest's mid-frame waits end sooner.
     void SubmitForSignals();
+    static void SubmitForSignalsTask(Rasterizer& self, const u8*);
+    static void ProcessDirectTextureEventsTask(Rasterizer& self, const u8*);
     /// bbport BB_PIPE_SIGNALS (default on with honest labels; 0: off): on the GPU command thread with
     /// the draw pipe, fences, the GPU idle and frame signals and the submissions for them are
     /// handed to the draw recording thread as ordered tasks instead of that thread being drained
@@ -1889,6 +1893,26 @@ private:
     u64 last_scene_depth_uid{0};
     std::mutex fused_gamma_mutex;
     FusedGammaDisplay fused_gamma_display{};
+
+    struct LocalShadowStaticState {
+        bool build_active = false;
+        u32 build_slot = 0u;
+        u32 build_dim = 0u;
+        u64 build_cam_hash = 0ull;
+        VideoCore::ImageId build_color_id{};
+        u32 build_color_layer = 0u;
+        VideoCore::ImageId build_depth_id{};
+        u32 build_depth_layer = 0u;
+        bool load_active = false;
+        u32 load_slot = 0u;
+        u32 load_dim = 0u;
+        u64 load_cam_hash = 0ull;
+        bool load_has_dyn = false;
+        bool load_color_done = false;
+    };
+    LocalShadowStaticState local_shadow_static_state{};
+    bool TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_id, VideoCore::Image& image,
+                                              const VideoCore::SubresourceRange& range);
 };
 
 /// Step 1 Fire/SFX Remaster diagnostic: records all 1-MRT forward/VFX/blended draws over a short

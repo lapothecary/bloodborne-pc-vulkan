@@ -141,15 +141,26 @@ static void sample_host(PadData *d) {
     const SDL_MouseButtonFlags raw_mouse=
         SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
     const bool *raw_k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
-    if (bbgpu_overlay_captures_input()) {
+    const int ov_cap=bbgpu_overlay_captures_input();
+    if (ov_cap) {
         filter_captured_mouse_buttons(raw_mouse,0,&mouse_capture_mask,&prev_mouse_active);
         memset(&map_hold,0,sizeof(map_hold));
         memset((void *)key_latch,0,sizeof(key_latch));
         options_press_mode=(raw_k && key_down(raw_k,IN_OPTIONS)) ? 3 : 0;
         reset_gameplay_hotkeys();
         apply_mouse_look(d,0,0,d->timestamp,0);
+        if (ov_cap==2 && raw_k) {
+            raw_keyboard_state=raw_k;
+            key_stick(&move_stick,d->timestamp,key_down(raw_k,IN_MOVE_LEFT),key_down(raw_k,IN_MOVE_RIGHT),
+                      key_down(raw_k,IN_MOVE_UP),key_down(raw_k,IN_MOVE_DOWN),&d->left_x,&d->left_y);
+            if (key_down(raw_k,IN_WALK)) {
+                d->left_x=(uint8_t)(128+((int)d->left_x-128)*2/5);
+                d->left_y=(uint8_t)(128+((int)d->left_y-128)*2/5);
+            }
+            raw_keyboard_state=NULL;
+        }
         return;
-    } /* menu open: neutral input */
+    } /* menu open: neutral input (WASD walk-through allowed in Insert menu when not typing) */
     const bool *k=raw_k;
     raw_keyboard_state=raw_k;
     const int pad_only=steam_pad_only(g);

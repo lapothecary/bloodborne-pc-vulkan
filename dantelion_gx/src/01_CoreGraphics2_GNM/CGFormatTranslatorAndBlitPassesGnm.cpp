@@ -101,6 +101,35 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_csm_dyn_redirec
     gx_direct_vk::EmitClearDepthStencil(gnmx_ctx, cargs);
 }
 
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_local_shadow_static_op(
+    void* pRenderCtx, uint64_t packedMeta, uint64_t camHash) noexcept {
+    if (!pRenderCtx || !gx_direct_vk::EnabledV1Sub(gx_direct_vk::kV1Sub_ClearDepthDraw)) {
+        return;
+    }
+    uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
+    uint8_t* gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(renderBytes + 0x438);
+    if (!gnmx_ctx_wrapper) {
+        uint8_t* pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x430);
+        if (!pDevCtx) {
+            pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x730);
+        }
+        if (pDevCtx) {
+            gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(pDevCtx + 0x08);
+        }
+    }
+    if (!gnmx_ctx_wrapper) {
+        return;
+    }
+    gx_direct_vk::LocalShadowStaticOpArgs args{};
+    args.action   = static_cast<uint32_t>(packedMeta & 0xFFu);
+    args.slot_id  = static_cast<uint32_t>((packedMeta >> 8) & 0xFFu);
+    args.dim      = static_cast<uint32_t>((packedMeta >> 16) & 0xFFFFu);
+    args.flags    = static_cast<uint32_t>((packedMeta >> 32) & 0xFFFFFFFFu);
+    args.cam_hash = camHash;
+    void* gnmx_ctx = gnmx_ctx_wrapper + 0x10;
+    gx_direct_vk::EmitLocalShadowStaticOp(gnmx_ctx, args);
+}
+
 namespace Bloodborne::CoreGraphics2::Gnm {
 
 // ============================================================================

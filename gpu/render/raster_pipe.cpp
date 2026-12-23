@@ -183,8 +183,8 @@ void Rasterizer::NoteStageACpuCopyBatch(const u32* raw_regions, u32 count) noexc
                     [[unlikely]] {
                     VideoCore::DirectBuffers::NoteTransientCueWrite(reg.dst_va, reg.byte_size);
                 }
-                const VAddr p0 = reg.dst_va >> 16;
-                const VAddr p1 = (reg.dst_va + reg.byte_size - 1u) >> 16;
+                const VAddr p0 = reg.dst_va >> 8;
+                const VAddr p1 = (reg.dst_va + reg.byte_size - 1u) >> 8;
                 if (cpu2_opt && p0 == p1 && p0 == last_vsm_page) {
                     ++BbCpu2Opt::g_counters.vsm_page_skips;
                 } else {
@@ -258,9 +258,9 @@ bool Rasterizer::HasPendingVsmShadowWork() const noexcept {
     return vsm_shadow_memo && vsm_shadow_memo->HasPendingWork();
 }
 
-void Rasterizer::FlushVsmShadowMemo() {
+void Rasterizer::FlushVsmShadowMemo(const char* reason) {
     if (vsm_shadow_memo && OnStageA() && vsm_shadow_memo->HasPendingWork()) {
-        vsm_shadow_memo->FlushAll(*this);
+        vsm_shadow_memo->FlushAll(*this, reason);
     }
 }
 
@@ -326,7 +326,7 @@ void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
     }
     if (!draw_pipe) {
         if (unified_pipe) {
-            FlushVsmShadowMemo();
+            FlushVsmShadowMemo("drain_unified");
             FlushLightTileBatches();
             FlushVfxUiBatches();
             if (vsm_blur_batcher) {
@@ -348,7 +348,7 @@ void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
         }
         return;
     }
-    FlushVsmShadowMemo();
+    FlushVsmShadowMemo("drain_pipe");
     FlushLightTileBatches();
     FlushVfxUiBatches();
     FlushStageAReadCoalescer();
@@ -562,7 +562,7 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
     if (!draw_pipe || !OnStageA()) {
         return;
     }
-    FlushVsmShadowMemo();
+    FlushVsmShadowMemo("wait_pending_reads");
     FlushLightTileBatches();
     FlushStageAReadCoalescer();
     // BB_EXP_CONSTRAM_FINISH=1 (experiment): every dump waits until the GPU has run all earlier work.
@@ -1213,7 +1213,7 @@ void Rasterizer::ExecuteUnifiedDraw(const Pipeline* pipeline, const PreparedDraw
     BbSections::PauseACullScope pause_cull;
     if (!batch_override) {
         if (HasPendingVsmShadowWork()) {
-            FlushVsmShadowMemo();
+            FlushVsmShadowMemo("exec_unified_draw");
         }
         if (HasPendingLightTiles()) {
             FlushLightTileBatches();
@@ -1335,7 +1335,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     if (!batch_override) {
         if (HasPendingVsmShadowWork()) {
-            FlushVsmShadowMemo();
+            FlushVsmShadowMemo("post_draw");
         }
         if (HasPendingLightTiles()) {
             FlushLightTileBatches();
@@ -2872,9 +2872,14 @@ void Rasterizer::RetireSubmission() {
     if (!OnStageA()) {
         return;
     }
+    // Note: Do NOT flush `VsmShadowMemo` on per-DCB `RetireSubmission()`! Bloodborne splits each
+    // local VSM shadow face across `[Clear DCB, Worker 0..3 DCBs]` inside a single
+    // `GfxContext_ExecuteCommandLists_Batch` submission; `VsmShadowMemo` deep-copies all stage
+    // user-data/vsharps/regs and holds zero pointers into `work.dcb` or `PreparedDraw`, and is
+    // always flushed atomically on face end, non-VSM draws, `Flip`, `DrainDrawPipe`, and
+    // `OnGraphicsEmpty` / `SignalDecodedFrames`.
     if (!draw_pipe) {
         if (unified_pipe) {
-            FlushVsmShadowMemo();
             FlushLightTileBatches();
             FlushVfxUiBatches();
             if (constant_ring) {
@@ -2883,7 +2888,6 @@ void Rasterizer::RetireSubmission() {
         }
         return;
     }
-    FlushVsmShadowMemo();
     FlushLightTileBatches();
     FlushVfxUiBatches();
     FlushStageAReadCoalescer();
@@ -2900,9 +2904,11 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     if (!UseDrawPipe() || BbToggle::Disabled(toggle)) {
         if (UseUnifiedPipe() && OnStageA()) {
             if (HasPendingVsmShadowWork() && task != &BbCp::Tasks::DirectVkCopyBatchTask &&
-                task != &BbCp::Tasks::DirectVkReleaseLabelsBatchTask &&
-                task != &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask) {
-                FlushVsmShadowMemo();
+                task != &Rasterizer::ProcessDirectTextureEventsTask) {
+                if (vsm_shadow_memo->TryDeferMetaTask(*this, task, data, size)) {
+                    return false;
+                }
+                FlushVsmShadowMemo("run_in_order_u");
             }
             if (HasPendingLightTiles() &&
                 !LightTileBatcher::IsBatchSafeCpuConstantCopyTask(task, data, size)) {
@@ -2974,9 +2980,24 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     }
     if (HasPendingVsmShadowWork() && OnStageA() &&
         task != &BbCp::Tasks::DirectVkCopyBatchTask &&
-        task != &BbCp::Tasks::DirectVkReleaseLabelsBatchTask &&
-        task != &BbCp::Tasks::DirectVkReleaseU32LabelsBatchTask) {
-        FlushVsmShadowMemo();
+        task != &Rasterizer::ProcessDirectTextureEventsTask) {
+        if (vsm_shadow_memo->TryDeferMetaTask(*this, task, data, size)) {
+            return false;
+        }
+        const char* flush_reason = "run_in_order_other";
+        if (task == &BbCp::Tasks::DirectVkFillTask) flush_reason = "rio_fill";
+        else if (task == &BbCp::Tasks::DirectVkClearColorTask) flush_reason = "rio_clr_col";
+        else if (task == &BbCp::Tasks::DirectVkClearDepthStencilTask) flush_reason = "rio_clr_dep";
+        else if (task == &BbCp::Tasks::DirectVkDecompressDepthTask) flush_reason = "rio_decomp";
+        else if (task == &BbCp::Tasks::DirectVkEliminateFastClearTask) flush_reason = "rio_elim_fc";
+        else if (task == &BbCp::Tasks::DirectVkResolveColorTask) flush_reason = "rio_resolve";
+        else if (task == &BbCp::Tasks::DirectVkUploadTextureTask) flush_reason = "rio_upload";
+        else if (task == &BbCp::Tasks::DirectVkOcclusionQueryTask) flush_reason = "rio_occ";
+        else if (task == &BbCp::Tasks::WriteDataTask) flush_reason = "rio_writedata";
+        else if (task == &BbCp::Tasks::DmaDataTask) flush_reason = "rio_dma";
+        else if (task == &BbCp::Tasks::MemSemaphoreSignalTask) flush_reason = "rio_memsem";
+        else if (task == &Rasterizer::NoteCommandWriteTask) flush_reason = "rio_cmdwrite";
+        FlushVsmShadowMemo(flush_reason);
     }
     if (HasPendingLightTiles() && OnStageA() &&
         !LightTileBatcher::IsBatchSafeCpuConstantCopyTask(task, data, size)) {

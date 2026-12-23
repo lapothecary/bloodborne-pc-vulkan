@@ -833,6 +833,9 @@ __attribute__((noinline)) void sub_229e990(void* pSelf, void* pRenderDev, void* 
     // Honor the original `ctxFlags` bit gates from `eboot.bin+0x22c5964..0x22c5989`
     // (`0x20` for Motion Blur `0x2969`, `0x10` for Game AA `0x296a`, `0x08` for Bloom/SSAO).
     if (passId == 0x3eu) {
+        if (!isChildView) {
+            bb_gx_tick_local_shadow_frame();
+        }
         const uint32_t ctxFlags = *reinterpret_cast<const uint32_t*>(viewBytes + 0x48);
         if ((ctxFlags & 0x20u) != 0u) {
             // Keep Pass 0x2e (Object-Velocity) active whenever EITHER Camera OR Object Motion Blur

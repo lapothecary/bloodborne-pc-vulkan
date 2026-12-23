@@ -14,6 +14,7 @@
 #include "bbgpu/shaders/csm_dyn_overlay_vert.h"
 #include "bbgpu/shaders/csm_normal_shadow_frag.h"
 #include "shader/runtime_info.h"
+#include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "render/gcn_to_vk.h"
 #include "render/vk_gpu_profiler.h"
@@ -103,6 +104,15 @@ void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
 std::atomic<bool> g_csm_static_cache_low_vram{false};
 std::atomic<u64> g_csm_dyn_draws_total{0ull};
 std::atomic<u64> g_csm_dyn_overlays_total{0ull};
+std::atomic<bool> g_local_shadow_static_low_vram{false};
+std::atomic<u32> g_local_shadow_static_epoch{1u};
+std::atomic<u64> g_ls_gpu_saves_ok{0u};
+std::atomic<u64> g_ls_gpu_saves_fail{0u};
+std::atomic<u64> g_ls_gpu_load_c_ok{0u};
+std::atomic<u64> g_ls_gpu_load_c_fail{0u};
+std::atomic<u64> g_ls_gpu_load_d_ok{0u};
+std::atomic<u64> g_ls_gpu_load_d_skip{0u};
+std::atomic<u64> g_ls_gpu_load_d_fail{0u};
 
 } // namespace
 
@@ -128,6 +138,7 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
       blitter{std::make_unique<VideoCore::ImageBlitter>(instance_, scheduler_)},
       staging_pool{instance_, scheduler_} {
     g_csm_static_cache_low_vram.store(instance_.IsLowVramDevice(), std::memory_order_relaxed);
+    g_local_shadow_static_low_vram.store(instance_.IsLowVramDevice(), std::memory_order_relaxed);
 }
 
 Runtime::~Runtime() {
@@ -165,10 +176,445 @@ Runtime::~Runtime() {
         vmaDestroyImage(instance.GetAllocator(), csm_dyn_atlas.image, csm_dyn_atlas.allocation);
     }
     csm_dyn_atlas = {};
+    for (auto& slot : local_shadow_static_slots) {
+        if (slot.color_image) {
+            BbStats::vk_image_bytes.fetch_sub(slot.color_bytes, std::memory_order_relaxed);
+            vmaDestroyImage(instance.GetAllocator(), slot.color_image, slot.color_alloc);
+        }
+        if (slot.depth_image) {
+            BbStats::vk_image_bytes.fetch_sub(slot.depth_bytes, std::memory_order_relaxed);
+            vmaDestroyImage(instance.GetAllocator(), slot.depth_image, slot.depth_alloc);
+        }
+        slot = {};
+    }
 }
 
 bool Runtime::IsCsmStaticCacheLowVram() noexcept {
     return g_csm_static_cache_low_vram.load(std::memory_order_relaxed);
+}
+
+bool Runtime::IsLocalShadowStaticCacheLowVram() noexcept {
+    return g_local_shadow_static_low_vram.load(std::memory_order_relaxed);
+}
+
+u32 Runtime::LocalShadowStaticEpoch() noexcept {
+    return g_local_shadow_static_epoch.load(std::memory_order_acquire);
+}
+
+void Runtime::BumpLocalShadowStaticEpoch() noexcept {
+    g_local_shadow_static_epoch.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+Runtime::LocalShadowGpuStats Runtime::GetLocalShadowGpuStats() noexcept {
+    return {
+        .saves_ok = g_ls_gpu_saves_ok.load(std::memory_order_relaxed),
+        .saves_fail = g_ls_gpu_saves_fail.load(std::memory_order_relaxed),
+        .load_c_ok = g_ls_gpu_load_c_ok.load(std::memory_order_relaxed),
+        .load_c_fail = g_ls_gpu_load_c_fail.load(std::memory_order_relaxed),
+        .load_d_ok = g_ls_gpu_load_d_ok.load(std::memory_order_relaxed),
+        .load_d_skip = g_ls_gpu_load_d_skip.load(std::memory_order_relaxed),
+        .load_d_fail = g_ls_gpu_load_d_fail.load(std::memory_order_relaxed),
+    };
+}
+
+void Runtime::NoteLocalShadowGpuFail(u32 kind) noexcept {
+    if (kind == 0u) {
+        g_ls_gpu_saves_fail.fetch_add(1u, std::memory_order_relaxed);
+    } else if (kind == 1u) {
+        g_ls_gpu_load_c_fail.fetch_add(1u, std::memory_order_relaxed);
+    } else if (kind == 2u) {
+        g_ls_gpu_load_d_fail.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+bool Runtime::LocalShadowStaticCacheAllowed() noexcept {
+    static const bool env_enabled = []() {
+        const char* v = std::getenv("BB_VSM_STATIC_CACHE");
+        if (!v || !*v) {
+            return true;
+        }
+        return std::atoi(v) != 0;
+    }();
+    return env_enabled && !g_local_shadow_static_low_vram.load(std::memory_order_relaxed) &&
+           BbSettings::EffectiveDynamicShadowsMode() >= 2;
+}
+
+void Runtime::RetireLocalShadowStaticSlot(u32 slot_id) {
+    if (slot_id >= kMaxLocalShadowStaticSlots) {
+        return;
+    }
+    auto& slot = local_shadow_static_slots[slot_id];
+    if (!slot.color_image && !slot.depth_image) {
+        slot.valid = false;
+        slot.cam_hash = 0ull;
+        return;
+    }
+    const VmaAllocator allocator = instance.GetAllocator();
+    const VkImage old_color = slot.color_image;
+    const VmaAllocation old_color_alloc = slot.color_alloc;
+    const vk::DeviceSize old_color_bytes = slot.color_bytes;
+    const VkImage old_depth = slot.depth_image;
+    const VmaAllocation old_depth_alloc = slot.depth_alloc;
+    const vk::DeviceSize old_depth_bytes = slot.depth_bytes;
+    slot = {};
+    scheduler.DeferOperation(
+        [allocator, old_color, old_color_alloc, old_color_bytes, old_depth, old_depth_alloc,
+         old_depth_bytes]() {
+            if (old_color) {
+                BbStats::vk_image_bytes.fetch_sub(old_color_bytes, std::memory_order_relaxed);
+                vmaDestroyImage(allocator, old_color, old_color_alloc);
+            }
+            if (old_depth) {
+                BbStats::vk_image_bytes.fetch_sub(old_depth_bytes, std::memory_order_relaxed);
+                vmaDestroyImage(allocator, old_depth, old_depth_alloc);
+            }
+        });
+}
+
+void Runtime::RetireAllLocalShadowStaticSlots() {
+    for (u32 i = 0u; i < kMaxLocalShadowStaticSlots; ++i) {
+        RetireLocalShadowStaticSlot(i);
+    }
+    BumpLocalShadowStaticEpoch();
+}
+
+bool Runtime::SaveLocalShadowStaticFace(u32 slot_id, u32 dim, u64 cam_hash,
+                                        VideoCore::Image* live_color, u32 color_layer,
+                                        VideoCore::Image* live_depth, u32 depth_layer) {
+    if (slot_id >= kMaxLocalShadowStaticSlots || (dim != 512u && dim != 256u && dim != 128u) ||
+        !live_color || !live_color->backing || !live_depth || !live_depth->backing ||
+        instance.IsLowVramDevice() ||
+        g_local_shadow_static_low_vram.load(std::memory_order_relaxed)) {
+        g_ls_gpu_saves_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    const auto& color_ci = live_color->backing->image.image_ci;
+    const auto& depth_ci = live_depth->backing->image.image_ci;
+    const vk::ImageAspectFlags depth_aspect =
+        live_depth->aspect_mask & vk::ImageAspectFlagBits::eDepth;
+    if (!depth_aspect || color_ci.samples != vk::SampleCountFlagBits::e1 ||
+        depth_ci.samples != vk::SampleCountFlagBits::e1 ||
+        live_color->info.size.width != dim || live_color->info.size.height != dim ||
+        live_depth->info.size.width != dim || live_depth->info.size.height != dim ||
+        color_layer >= live_color->info.resources.layers ||
+        depth_layer >= live_depth->info.resources.layers) {
+        g_ls_gpu_saves_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+
+    scheduler.EndRendering();
+    FlushPendingClear(live_color);
+    FlushPendingClear(live_depth);
+
+    auto& slot = local_shadow_static_slots[slot_id];
+    const bool need_recreate =
+        !slot.color_image || !slot.depth_image || slot.dim != dim ||
+        slot.color_format != color_ci.format || slot.depth_format != depth_ci.format;
+    if (need_recreate) {
+        RetireLocalShadowStaticSlot(slot_id);
+        const auto create_backing = [&](vk::Format fmt, VkImage& out_img, VmaAllocation& out_alloc,
+                                        vk::DeviceSize& out_bytes) -> bool {
+            const vk::ImageCreateInfo ci{
+                .imageType = vk::ImageType::e2D,
+                .format = fmt,
+                .extent = {dim, dim, 1u},
+                .mipLevels = 1u,
+                .arrayLayers = 1u,
+                .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eTransferSrc |
+                         vk::ImageUsageFlagBits::eTransferDst,
+                .sharingMode = vk::SharingMode::eExclusive,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            };
+            const VkImageCreateInfo vk_ci = ci;
+            const VmaAllocationCreateInfo alloc_ci{
+                .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+                .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                .priority = 0.65f,
+            };
+            VmaAllocationInfo info{};
+            const VkResult res =
+                vmaCreateImage(instance.GetAllocator(), &vk_ci, &alloc_ci, &out_img, &out_alloc, &info);
+            if (res != VK_SUCCESS || !out_img) {
+                return false;
+            }
+            out_bytes = info.size;
+            BbStats::vk_image_bytes.fetch_add(info.size, std::memory_order_relaxed);
+            return true;
+        };
+        VkImage c_img{};
+        VmaAllocation c_alloc{};
+        vk::DeviceSize c_bytes = 0;
+        VkImage d_img{};
+        VmaAllocation d_alloc{};
+        vk::DeviceSize d_bytes = 0;
+        if (!create_backing(color_ci.format, c_img, c_alloc, c_bytes) ||
+            !create_backing(depth_ci.format, d_img, d_alloc, d_bytes)) {
+            if (c_img) {
+                BbStats::vk_image_bytes.fetch_sub(c_bytes, std::memory_order_relaxed);
+                vmaDestroyImage(instance.GetAllocator(), c_img, c_alloc);
+            }
+            if (d_img) {
+                BbStats::vk_image_bytes.fetch_sub(d_bytes, std::memory_order_relaxed);
+                vmaDestroyImage(instance.GetAllocator(), d_img, d_alloc);
+            }
+            g_local_shadow_static_low_vram.store(true, std::memory_order_relaxed);
+            RetireAllLocalShadowStaticSlots();
+            return false;
+        }
+        slot.color_image = c_img;
+        slot.color_alloc = c_alloc;
+        slot.color_bytes = c_bytes;
+        slot.color_format = color_ci.format;
+        slot.color_layout = Layout::eUndefined;
+        slot.depth_image = d_img;
+        slot.depth_alloc = d_alloc;
+        slot.depth_bytes = d_bytes;
+        slot.depth_format = depth_ci.format;
+        slot.depth_layout = Layout::eUndefined;
+        slot.dim = dim;
+    }
+
+    const VideoCore::SubresourceRange c_range{
+        .base = {.level = 0u, .layer = color_layer},
+        .extent = {.levels = 1u, .layers = 1u},
+    };
+    const VideoCore::SubresourceRange d_range{
+        .base = {.level = 0u, .layer = depth_layer},
+        .extent = {.levels = 1u, .layers = 1u},
+    };
+    bool need_flush =
+        Transit(live_color, Layout::eTransferSrcOptimal, Stage::eCopy, AccessBit::eTransferRead,
+                c_range);
+    need_flush |=
+        Transit(live_depth, Layout::eTransferSrcOptimal, Stage::eCopy, AccessBit::eTransferRead,
+                d_range);
+    if (need_flush || !image_barriers.empty()) {
+        FlushBarriers();
+    }
+
+    const vk::Image src_c = live_color->GetImage();
+    const vk::Image src_d = live_depth->GetImage();
+    const vk::Image dst_c = slot.color_image;
+    const vk::Image dst_d = slot.depth_image;
+    const Layout old_c_layout = slot.color_layout;
+    const Layout old_d_layout = slot.depth_layout;
+    slot.color_layout = Layout::eTransferDstOptimal;
+    slot.depth_layout = Layout::eTransferDstOptimal;
+    slot.cam_hash = cam_hash;
+    slot.valid = true;
+
+    scheduler.Record([src_c, src_d, dst_c, dst_d, old_c_layout, old_d_layout, color_layer,
+                      depth_layer, depth_aspect, dim](vk::CommandBuffer cmdbuf) {
+        const std::array<vk::ImageMemoryBarrier2, 2> pre_barriers{
+            vk::ImageMemoryBarrier2{
+                .srcStageMask = (old_c_layout == Layout::eUndefined) ? Stage::eNone : Stage::eCopy,
+                .srcAccessMask = (old_c_layout == Layout::eUndefined)
+                                     ? AccessBit::eNone
+                                     : (AccessBit::eTransferRead | AccessBit::eTransferWrite),
+                .dstStageMask = Stage::eCopy,
+                .dstAccessMask = AccessBit::eTransferWrite,
+                .oldLayout = old_c_layout,
+                .newLayout = Layout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dst_c,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+            },
+            vk::ImageMemoryBarrier2{
+                .srcStageMask = (old_d_layout == Layout::eUndefined) ? Stage::eNone : Stage::eCopy,
+                .srcAccessMask = (old_d_layout == Layout::eUndefined)
+                                     ? AccessBit::eNone
+                                     : (AccessBit::eTransferRead | AccessBit::eTransferWrite),
+                .dstStageMask = Stage::eCopy,
+                .dstAccessMask = AccessBit::eTransferWrite,
+                .oldLayout = old_d_layout,
+                .newLayout = Layout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dst_d,
+                .subresourceRange = {depth_aspect, 0u, 1u, 0u, 1u},
+            },
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 2u,
+            .pImageMemoryBarriers = pre_barriers.data(),
+        });
+        const vk::ImageCopy c_copy{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0u, color_layer, 1u},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+            .extent = {dim, dim, 1u},
+        };
+        const vk::ImageCopy d_copy{
+            .srcSubresource = {depth_aspect, 0u, depth_layer, 1u},
+            .dstSubresource = {depth_aspect, 0u, 0u, 1u},
+            .extent = {dim, dim, 1u},
+        };
+        cmdbuf.copyImage(src_c, Layout::eTransferSrcOptimal, dst_c, Layout::eTransferDstOptimal,
+                         c_copy);
+        cmdbuf.copyImage(src_d, Layout::eTransferSrcOptimal, dst_d, Layout::eTransferDstOptimal,
+                         d_copy);
+    });
+    g_ls_gpu_saves_ok.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+bool Runtime::LoadLocalShadowStaticColor(u32 slot_id, u32 dim, u64 cam_hash,
+                                         VideoCore::Image* live_color, u32 color_layer) {
+    if (slot_id >= kMaxLocalShadowStaticSlots || !live_color || !live_color->backing) {
+        g_ls_gpu_load_c_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    auto& slot = local_shadow_static_slots[slot_id];
+    if (!slot.valid || !slot.color_image || slot.dim != dim || slot.cam_hash != cam_hash ||
+        slot.color_format != live_color->backing->image.image_ci.format ||
+        live_color->info.size.width != dim || live_color->info.size.height != dim ||
+        color_layer >= live_color->info.resources.layers) {
+        g_ls_gpu_load_c_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    scheduler.EndRendering();
+    // Discard any stale pending lazy clear on this exact slice; flush if targeting another slice.
+    auto& pc = live_color->backing->pending_clear;
+    if (pc.kind != VideoCore::Image::BackingImage::PendingClear::Kind::None) {
+        if (pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::Color &&
+            pc.base_level == 0u && pc.base_layer == color_layer && pc.level_count == 1u &&
+            pc.layer_count == 1u) {
+            pc = {};
+        } else {
+            FlushPendingClear(live_color);
+        }
+    }
+
+    const VideoCore::SubresourceRange c_range{
+        .base = {.level = 0u, .layer = color_layer},
+        .extent = {.levels = 1u, .layers = 1u},
+    };
+    if (Transit(live_color, Layout::eTransferDstOptimal, Stage::eCopy, AccessBit::eTransferWrite,
+                c_range) ||
+        !image_barriers.empty()) {
+        FlushBarriers();
+    }
+
+    const vk::Image src_c = slot.color_image;
+    const vk::Image dst_c = live_color->GetImage();
+    const Layout old_c_layout = slot.color_layout;
+    slot.color_layout = Layout::eTransferSrcOptimal;
+
+    scheduler.Record([src_c, dst_c, old_c_layout, color_layer, dim](vk::CommandBuffer cmdbuf) {
+        if (old_c_layout != Layout::eTransferSrcOptimal) {
+            const vk::ImageMemoryBarrier2 pre{
+                .srcStageMask = Stage::eCopy,
+                .srcAccessMask = AccessBit::eTransferWrite,
+                .dstStageMask = Stage::eCopy,
+                .dstAccessMask = AccessBit::eTransferRead,
+                .oldLayout = old_c_layout,
+                .newLayout = Layout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_c,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1u,
+                .pImageMemoryBarriers = &pre,
+            });
+        }
+        const vk::ImageCopy c_copy{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0u, color_layer, 1u},
+            .extent = {dim, dim, 1u},
+        };
+        cmdbuf.copyImage(src_c, Layout::eTransferSrcOptimal, dst_c, Layout::eTransferDstOptimal,
+                         c_copy);
+    });
+    MarkCopied(live_color, VideoCore::ImageFlagBits::GpuModified);
+    g_ls_gpu_load_c_ok.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+bool Runtime::LoadLocalShadowStaticDepth(u32 slot_id, u32 dim, u64 cam_hash,
+                                         VideoCore::Image* live_depth, u32 depth_layer,
+                                         bool has_dyn) {
+    if (slot_id >= kMaxLocalShadowStaticSlots || !live_depth || !live_depth->backing) {
+        g_ls_gpu_load_d_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    auto& slot = local_shadow_static_slots[slot_id];
+    const vk::ImageAspectFlags depth_aspect =
+        live_depth->aspect_mask & vk::ImageAspectFlagBits::eDepth;
+    if (!slot.valid || !slot.depth_image || !depth_aspect || slot.dim != dim ||
+        slot.cam_hash != cam_hash ||
+        slot.depth_format != live_depth->backing->image.image_ci.format ||
+        live_depth->info.size.width != dim || live_depth->info.size.height != dim ||
+        depth_layer >= live_depth->info.resources.layers) {
+        g_ls_gpu_load_d_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    // 0 dynamic draws on this Warm HIT face: skip both ClearDepth AND depth copy completely!
+    if (!has_dyn) {
+        g_ls_gpu_load_d_skip.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+    scheduler.EndRendering();
+    auto& pc = live_depth->backing->pending_clear;
+    if (pc.kind != VideoCore::Image::BackingImage::PendingClear::Kind::None) {
+        if (pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::DepthStencil &&
+            pc.base_level == 0u && pc.base_layer == depth_layer && pc.level_count == 1u &&
+            pc.layer_count == 1u) {
+            pc = {};
+        } else {
+            FlushPendingClear(live_depth);
+        }
+    }
+
+    const VideoCore::SubresourceRange d_range{
+        .base = {.level = 0u, .layer = depth_layer},
+        .extent = {.levels = 1u, .layers = 1u},
+    };
+    if (Transit(live_depth, Layout::eTransferDstOptimal, Stage::eCopy, AccessBit::eTransferWrite,
+                d_range) ||
+        !image_barriers.empty()) {
+        FlushBarriers();
+    }
+
+    const vk::Image src_d = slot.depth_image;
+    const vk::Image dst_d = live_depth->GetImage();
+    const Layout old_d_layout = slot.depth_layout;
+    slot.depth_layout = Layout::eTransferSrcOptimal;
+
+    scheduler.Record([src_d, dst_d, old_d_layout, depth_layer, depth_aspect,
+                      dim](vk::CommandBuffer cmdbuf) {
+        if (old_d_layout != Layout::eTransferSrcOptimal) {
+            const vk::ImageMemoryBarrier2 pre{
+                .srcStageMask = Stage::eCopy,
+                .srcAccessMask = AccessBit::eTransferWrite,
+                .dstStageMask = Stage::eCopy,
+                .dstAccessMask = AccessBit::eTransferRead,
+                .oldLayout = old_d_layout,
+                .newLayout = Layout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_d,
+                .subresourceRange = {depth_aspect, 0u, 1u, 0u, 1u},
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1u,
+                .pImageMemoryBarriers = &pre,
+            });
+        }
+        const vk::ImageCopy d_copy{
+            .srcSubresource = {depth_aspect, 0u, 0u, 1u},
+            .dstSubresource = {depth_aspect, 0u, depth_layer, 1u},
+            .extent = {dim, dim, 1u},
+        };
+        cmdbuf.copyImage(src_d, Layout::eTransferSrcOptimal, dst_d, Layout::eTransferDstOptimal,
+                         d_copy);
+    });
+    MarkCopied(live_depth, VideoCore::ImageFlagBits::GpuModified);
+    g_ls_gpu_load_d_ok.fetch_add(1u, std::memory_order_relaxed);
+    return true;
 }
 
 void Runtime::RetireCsmDynamicAtlas() {
@@ -204,6 +650,18 @@ void Runtime::RetireCsmDynamicAtlas() {
 
 void Runtime::TickFrame() {
     staging_pool.TickFrame();
+    if (!LocalShadowStaticCacheAllowed()) {
+        bool any_alloc = false;
+        for (const auto& s : local_shadow_static_slots) {
+            if (s.color_image || s.depth_image) {
+                any_alloc = true;
+                break;
+            }
+        }
+        if (any_alloc) {
+            RetireAllLocalShadowStaticSlots();
+        }
+    }
 }
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* buffer, u64 offset, u64 size,

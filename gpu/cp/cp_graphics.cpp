@@ -1213,7 +1213,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
                                 }
                             }
                         }
-                        rasterizer->FlushVsmShadowMemo();
+                        rasterizer->FlushVsmShadowMemo("exec_secondary");
                         rasterizer->FlushLightTileBatches();
                         rasterizer->FlushVfxUiBatches();
                         rasterizer->RunInOrder(&Tasks::DirectVkExecuteSecondaryTask, body + 2u,
@@ -1609,6 +1609,16 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
                     }
                     break;
                 }
+                case DirectVk::Op::LocalShadowStaticOp: {
+                    constexpr u32 kExpectedWords =
+                        2u + static_cast<u32>(sizeof(DirectVk::LocalShadowStaticOpArgs) / 4u);
+                    if (rasterizer && body_words == kExpectedWords) {
+                        rasterizer->RunInOrder(&Tasks::DirectVkLocalShadowStaticOpTask, body + 2u,
+                                               sizeof(DirectVk::LocalShadowStaticOpArgs),
+                                               BbToggle::PipelinedMemoryWrites, false);
+                    }
+                    break;
+                }
                 case DirectVk::Op::DrawIndexAddr: {
                     if (rasterizer && body_words == 6u) {
                         const auto* prepared =
@@ -1993,6 +2003,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             while (!semaphore.Signaled()) {
                 // A signal in stream order may wait for work still in the draw pipe or not
                 // submitted yet; this thread would spin on it forever.
+                if (rasterizer && rasterizer->HasPendingVsmShadowWork()) {
+                    rasterizer->FlushVsmShadowMemo("wait_mem_sem");
+                    continue;
+                }
                 if (rasterizer && !rasterizer->DrawPipeIdle()) {
                     rasterizer->DrainDrawPipe(u32(op));
                     continue;
@@ -2226,6 +2240,10 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         while (!wait.Test(regs.reg_array.data())) {
             // The value may come from a fence the recording thread has yet to write: let it catch up
             // before yielding to the other queues.
+            if (rasterizer && rasterizer->HasPendingVsmShadowWork()) {
+                rasterizer->FlushVsmShadowMemo("wait_reg_mem");
+                continue;
+            }
             if (rasterizer && !rasterizer->DrawPipeIdle()) {
                 rasterizer->DrainDrawPipe(u32(Op::WaitRegMem));
                 continue;

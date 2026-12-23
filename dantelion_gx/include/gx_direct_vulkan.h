@@ -88,6 +88,9 @@ GX_HOST_IMPORT int bb_direct_vk_csm_static_cache_allowed() noexcept;
 GX_HOST_IMPORT void bb_direct_vk_log_csm_static_stats(const uint64_t* stats12) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_note_csm_frame(uint32_t packed_events,
                                                 uint32_t static_nodes_built) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_local_shadow_static_cache_allowed() noexcept;
+GX_HOST_IMPORT uint32_t bb_direct_vk_local_shadow_static_epoch() noexcept;
+GX_HOST_IMPORT void bb_direct_vk_log_local_shadow_static_stats(const uint64_t* stats19) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_motion_blur_scales(float* out_time_scale,
                                                         float* out_obj_vel_scale,
                                                         float* out_max_len_scale,
@@ -527,6 +530,23 @@ inline void NoteCsmFrame(uint32_t packed_events, uint32_t static_nodes_built) no
     }
 }
 
+inline bool LocalShadowStaticCacheAllowed() noexcept {
+    if (!EnabledV1Sub(kV1Sub_ClearDepthDraw) || !bb_direct_vk_local_shadow_static_cache_allowed) {
+        return false;
+    }
+    return bb_direct_vk_local_shadow_static_cache_allowed() != 0;
+}
+
+inline uint32_t LocalShadowStaticEpoch() noexcept {
+    return bb_direct_vk_local_shadow_static_epoch ? bb_direct_vk_local_shadow_static_epoch() : 0u;
+}
+
+inline void LogLocalShadowStaticStats(const uint64_t stats19[19]) noexcept {
+    if (bb_direct_vk_log_local_shadow_static_stats && stats19) {
+        bb_direct_vk_log_local_shadow_static_stats(stats19);
+    }
+}
+
 inline uint32_t GxCommandHeapBytes() noexcept {
     if (!EnabledV5Sub(kV5Sub_NativeHeapsAndFixes) || !bb_direct_vk_gx_command_heap_bytes) {
         return 0x40000u; // Original PS4 256 KiB
@@ -764,6 +784,8 @@ enum class Op : uint32_t {
     GenerateMipsSpd          = 37u,
     // Stage 3B (Stage A elimination): Direct dense 10-bit Raster/Blend/DS state IDs
     SetDirectStateIds        = 38u,
+    // Step C: Split Static/Dynamic Local Shadow Cubemap save/load markers
+    LocalShadowStaticOp      = 39u,
 };
 
 // Stage 3C-1 / 4C: Flag bit in `Op::SetStageUserData` `pkt[2]` (`op_word`) proving that this
@@ -1283,6 +1305,25 @@ inline bool IsSsrSpdEnabled() noexcept {
 
 inline bool EmitGenerateMipsSpd(void* dcb_raw, const GenerateMipsSpdArgs& args) noexcept {
     return EmitFixedPacket<Op::GenerateMipsSpd>(dcb_raw, args);
+}
+
+enum class LocalShadowStaticAction : uint32_t {
+    BeginBuild = 1u,
+    SaveStatic = 2u,
+    LoadStatic = 3u,
+};
+
+struct LocalShadowStaticOpArgs {
+    uint32_t action;
+    uint32_t slot_id;
+    uint32_t dim;
+    uint32_t flags;
+    uint64_t cam_hash;
+};
+static_assert(sizeof(LocalShadowStaticOpArgs) == 24, "LocalShadowStaticOpArgs is 6 dwords");
+
+inline bool EmitLocalShadowStaticOp(void* dcb_raw, const LocalShadowStaticOpArgs& args) noexcept {
+    return EmitFixedPacket<Op::LocalShadowStaticOp>(dcb_raw, args);
 }
 
 // ============================================================================

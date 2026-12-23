@@ -1017,6 +1017,9 @@ void Rasterizer::DirectClearColorImage(const DirectClearColorArgs& args) {
             if (VideoCore::True(image.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
                 texture_cache.DemoteDirectImmutable(image_id);
             }
+            if (TryHandleLocalShadowStaticClearColor(image_id, image, range)) {
+                return;
+            }
             runtime.ClearImage(&image, range, clear);
             image.gpu_write_tick = scheduler.CurrentTick();
             return;
@@ -1049,6 +1052,9 @@ void Rasterizer::DirectClearColorImage(const DirectClearColorArgs& args) {
                 }
                 if (VideoCore::True(image.flags & VideoCore::ImageFlagBits::DirectImmutable)) {
                     texture_cache.DemoteDirectImmutable(resolved_id);
+                }
+                if (TryHandleLocalShadowStaticClearColor(resolved_id, image, range)) {
+                    return;
                 }
                 runtime.ClearImage(&image, range, clear);
                 image.gpu_write_tick = scheduler.CurrentTick();
@@ -1830,6 +1836,35 @@ void Rasterizer::DirectClearDepthStencil(const DirectClearDepthStencilArgs& args
         runtime.ClearDepthStencilQuadrants(&image, *view.image_view, range, aspect, clear_val,
                                            clear_quad_mask);
     } else {
+        auto& ls = local_shadow_static_state;
+        if (ls.load_active) {
+            const bool color_ok = ls.load_color_done;
+            const u32 slot = ls.load_slot;
+            const u32 dim = ls.load_dim;
+            const u64 cam_hash = ls.load_cam_hash;
+            const bool has_dyn = ls.load_has_dyn;
+            ls.load_active = false;
+            ls.load_color_done = false;
+            const bool depth_shape_ok =
+                color_ok && range.base.level == 0u && range.extent.levels == 1u &&
+                range.extent.layers == 1u && image.info.size.width == dim &&
+                image.info.size.height == dim && (aspect & vk::ImageAspectFlagBits::eDepth);
+            if (depth_shape_ok &&
+                runtime.LoadLocalShadowStaticDepth(slot, dim, cam_hash, &image, range.base.layer,
+                                                   has_dyn)) {
+                image.gpu_write_tick = scheduler.CurrentTick();
+                return;
+            }
+            if (!depth_shape_ok) {
+                Runtime::NoteLocalShadowGpuFail(2u);
+            }
+        } else if (ls.build_active && range.base.level == 0u && range.extent.levels == 1u &&
+                   range.extent.layers == 1u && image.info.size.width == ls.build_dim &&
+                   image.info.size.height == ls.build_dim &&
+                   (aspect & vk::ImageAspectFlagBits::eDepth)) {
+            ls.build_depth_id = image_id;
+            ls.build_depth_layer = range.base.layer;
+        }
         runtime.ClearDepthStencilImage(&image, range, aspect, clear_val);
     }
     image.gpu_write_tick = scheduler.CurrentTick();
@@ -2250,6 +2285,102 @@ void Rasterizer::DirectGenerateMipsSpd(const BbCp::DirectVk::GenerateMipsSpdArgs
         bound_graphics_epoch = 0;
         bound_bucket_pipeline.fill(nullptr);
         bound_bucket_epoch.fill(0);
+    }
+}
+
+bool Rasterizer::TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_id,
+                                                      VideoCore::Image& image,
+                                                      const VideoCore::SubresourceRange& range) {
+    auto& ls = local_shadow_static_state;
+    if (ls.load_active && !ls.load_color_done) {
+        const bool shape_ok =
+            range.base.level == 0u && range.extent.levels == 1u && range.extent.layers == 1u &&
+            image.info.size.width == ls.load_dim && image.info.size.height == ls.load_dim &&
+            !image.info.props.is_depth;
+        if (shape_ok &&
+            runtime.LoadLocalShadowStaticColor(ls.load_slot, ls.load_dim, ls.load_cam_hash, &image,
+                                               range.base.layer)) {
+            ls.load_color_done = true;
+            image.gpu_write_tick = scheduler.CurrentTick();
+            return true;
+        }
+        if (!shape_ok) {
+            Runtime::NoteLocalShadowGpuFail(1u);
+        }
+        ls.load_active = false;
+        ls.load_color_done = false;
+        return false;
+    }
+    if (ls.build_active) {
+        if (range.base.level == 0u && range.extent.levels == 1u && range.extent.layers == 1u &&
+            image.info.size.width == ls.build_dim && image.info.size.height == ls.build_dim &&
+            !image.info.props.is_depth) {
+            ls.build_color_id = image_id;
+            ls.build_color_layer = range.base.layer;
+        }
+    }
+    return false;
+}
+
+void Rasterizer::DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStaticOpArgs& args) {
+    scheduler.EndRendering();
+    if (!pending_tex_copies.empty()) {
+        FlushPendingTextureRegionCopies();
+    }
+    if (HasPendingHleCopies()) {
+        FlushPendingHleCopies(*this);
+    }
+    if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks()) {
+        vsm_blur_batcher->FlushCopyBacks(false);
+    }
+    begin_memo.valid = false;
+    native_stage_a_pass.valid = false;
+    native_stage_a_pass.has_dyn = false;
+    if (native_consumer) {
+        native_consumer->InvalidatePass();
+    }
+    auto& ls = local_shadow_static_state;
+    const auto act = static_cast<BbCp::DirectVk::LocalShadowStaticAction>(args.action);
+    const bool valid_dim = (args.dim == 512u || args.dim == 256u || args.dim == 128u);
+    switch (act) {
+    case BbCp::DirectVk::LocalShadowStaticAction::BeginBuild:
+        ls = {};
+        if (args.slot_id < Runtime::kMaxLocalShadowStaticSlots && valid_dim) {
+            ls.build_active = true;
+            ls.build_slot = args.slot_id;
+            ls.build_dim = args.dim;
+            ls.build_cam_hash = args.cam_hash;
+        }
+        break;
+    case BbCp::DirectVk::LocalShadowStaticAction::LoadStatic:
+        ls = {};
+        if (args.slot_id < Runtime::kMaxLocalShadowStaticSlots && valid_dim) {
+            ls.load_active = true;
+            ls.load_slot = args.slot_id;
+            ls.load_dim = args.dim;
+            ls.load_cam_hash = args.cam_hash;
+            ls.load_has_dyn = (args.flags & 1u) != 0u;
+            ls.load_color_done = false;
+        }
+        break;
+    case BbCp::DirectVk::LocalShadowStaticAction::SaveStatic:
+        if (ls.build_active && ls.build_slot == args.slot_id && ls.build_dim == args.dim &&
+            ls.build_cam_hash == args.cam_hash && ls.build_color_id && ls.build_depth_id) {
+            auto& live_c = texture_cache.GetImage(ls.build_color_id);
+            auto& live_d = texture_cache.GetImage(ls.build_depth_id);
+            runtime.SaveLocalShadowStaticFace(ls.build_slot, ls.build_dim, ls.build_cam_hash,
+                                              &live_c, ls.build_color_layer, &live_d,
+                                              ls.build_depth_layer);
+        } else {
+            Runtime::NoteLocalShadowGpuFail(0u);
+        }
+        ls.build_active = false;
+        ls.build_color_id = {};
+        ls.build_depth_id = {};
+        break;
+    default:
+        ls = {};
+        break;
     }
 }
 

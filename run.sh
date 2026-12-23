@@ -552,16 +552,39 @@ bb_heal_net_module() {
     [[ -n $mod && -f $mod ]] && command -v ldd >/dev/null 2>&1 || return 0
     mod=$(readlink -f "$mod"); dir=$(dirname "$mod"); name=$(basename "$mod")
     fresh=$PWD/build_gpu/$name
-    if [[ -f $fresh && $(readlink -f "$fresh") != "$mod" && ( $fresh -nt $mod || -n $(ldd "$mod" 2>/dev/null | grep 'not found') ) ]] &&
-       [[ -z $(ldd "$fresh" 2>/dev/null | grep 'not found') ]]; then
-        cp -f "$fresh" "$mod" && echo "Online module: refreshed $name from build_gpu"
+
+    local mod_ldd="" mod_broken=0
+    if [[ ! -s $mod ]] || { command -v readelf >/dev/null 2>&1 && ! readelf -h "$mod" >/dev/null 2>&1; }; then
+        mod_broken=1
+    elif ! mod_ldd=$(ldd "$mod" 2>/dev/null); then
+        mod_broken=1
     fi
+
+    if [[ -s $fresh && $(readlink -f "$fresh") != "$mod" ]]; then
+        local fresh_ldd=""
+        if { ! command -v readelf >/dev/null 2>&1 || readelf -h "$fresh" >/dev/null 2>&1; } &&
+           fresh_ldd=$(ldd "$fresh" 2>/dev/null) &&
+           [[ $fresh_ldd != *'not found'* ]]; then
+            if (( mod_broken )) || [[ $fresh -nt $mod || $mod_ldd == *'not found'* ]]; then
+                cp -f "$fresh" "$mod" && echo "Online module: refreshed $name from build_gpu"
+                mod_broken=0
+                mod_ldd=$fresh_ldd
+            fi
+        fi
+    fi
+
+    if (( mod_broken )); then
+        echo "WARNING: online module $name is empty or corrupted ELF ($mod); rebuild it (bash build.sh) or reinstall the release" >&2
+        return 0
+    fi
+
     local soname path
     while read -r soname path; do
-        [[ -f $dir/$soname ]] || cp -fL "$path" "$dir/$soname" 2>/dev/null
-    done < <(ldd "$mod" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// && $1 ~ /^lib(protobuf|utf8_validity|absl_)/ {print $1, $3}')
+        [[ -f $dir/$soname ]] || cp -fL "$path" "$dir/$soname" 2>/dev/null || true
+    done < <(awk '$2 == "=>" && $3 ~ /^\// && $1 ~ /^lib(protobuf|utf8_validity|absl_)/ {print $1, $3}' <<<"$mod_ldd")
+
     local missing
-    missing=$(ldd "$mod" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ')
+    missing=$(awk '/not found/ {print $1}' <<<"$mod_ldd" | tr '\n' ' ')
     if [[ -n $missing ]]; then
         echo "WARNING: online module $name cannot load (missing: $missing); rebuild it (bash build.sh) or reinstall the release" >&2
     fi

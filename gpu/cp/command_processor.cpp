@@ -1446,11 +1446,8 @@ void CommandProcessor::Run(std::stop_token stop) {
                         (rasterizer->PipeOrder() &&
                          !BbToggle::Disabled(BbToggle::PipelinedTasks))) {
                         static constexpr u8 none = 0;
-                        rasterizer->RunInOrder(
-                            [](Vulkan::Rasterizer& r, const u8*) {
-                                r.ProcessDirectTextureEvents();
-                            },
-                            &none, 0, BbToggle::PipelinedTasks, false);
+                        rasterizer->RunInOrder(&Vulkan::Rasterizer::ProcessDirectTextureEventsTask,
+                                               &none, 0, BbToggle::PipelinedTasks, false);
                     } else {
                         rasterizer->DrainDrawPipe();
                         rasterizer->ProcessDirectTextureEvents();
@@ -1833,7 +1830,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         }
         queue.pending_works.fetch_add(1u, std::memory_order_release);
     }
-    submit_cv.notify_one();
+    submit_cv.notify_all();
 }
 
 void CommandProcessor::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
@@ -1858,7 +1855,7 @@ void CommandProcessor::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
         }
         queue.pending_works.fetch_add(1u, std::memory_order_release);
     }
-    submit_cv.notify_one();
+    submit_cv.notify_all();
 }
 
 } // namespace BbCp
