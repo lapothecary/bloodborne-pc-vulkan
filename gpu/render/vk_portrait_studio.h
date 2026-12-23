@@ -269,6 +269,9 @@ private:
     vk::UniqueDescriptorSetLayout motion_desc_layout;
     vk::UniquePipelineLayout motion_pipeline_layout;
     vk::UniquePipeline motion_pipeline;
+    VideoCore::HostImage motion_dummy_u32_image;
+    vk::UniqueImageView motion_dummy_u32_view;
+    bool motion_dummy_u32_initialized = false;
 
     vk::UniqueDescriptorSetLayout taa_desc_layout;
     vk::UniquePipelineLayout taa_pipeline_layout;

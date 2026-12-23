@@ -381,9 +381,12 @@ PortraitStudio::PortraitStudio(const Instance& instance_, Scheduler& scheduler_,
         mip_pipeline = build_compute_pipeline(PORTRAIT_STUDIO_MIP_COMP, *mip_pipeline_layout);
     }
 
-    // 3-binding layout: camera_motion.comp (depth_tex, motion_img, object_tex)
+    // 4-binding layout: camera_motion.comp (depth_tex, motion_img, object_tex, object_tex_u32).
+    // Binding 3 (utexture2D object_tex_u32) MUST be declared in the layout even though PortraitStudio
+    // dispatches mode=0: AMD LLPC (amdvlk64.dll) crashes on pipeline creation if a SPIR-V binding is
+    // absent from VkDescriptorSetLayout (Issue #66).
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 3> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
             {.binding = 0,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
@@ -393,6 +396,10 @@ PortraitStudio::PortraitStudio(const Instance& instance_, Scheduler& scheduler_,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 2,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            {.binding = 3,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
@@ -414,6 +421,25 @@ PortraitStudio::PortraitStudio(const Instance& instance_, Scheduler& scheduler_,
             .pPushConstantRanges = &push_range,
         }));
         motion_pipeline = build_compute_pipeline(CAMERA_MOTION_COMP, *motion_pipeline_layout);
+
+        motion_dummy_u32_image = VideoCore::HostImage(device, instance.GetAllocator());
+        motion_dummy_u32_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR32G32Uint,
+            .extent = {1, 1, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        motion_dummy_u32_view = Check(device.createImageViewUnique({
+            .image = vk::Image(motion_dummy_u32_image),
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR32G32Uint,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
     }
 
     // 5-binding layout: portrait_studio_taa.comp
@@ -1877,6 +1903,14 @@ PortraitStudioBinding PortraitStudio::ProcessAndGetView(
                     vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 
                 // Pass A: Camera motion vectors (`camera_motion.comp`, mode = 0).
+                if (!motion_dummy_u32_initialized) {
+                    RecordImageBarrier(cmdbuf, vk::Image{motion_dummy_u32_image.image},
+                                       vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
+                                       all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
+                                       vk::PipelineStageFlagBits2::eComputeShader,
+                                       vk::AccessFlagBits2::eShaderRead);
+                    motion_dummy_u32_initialized = true;
+                }
                 RecordImageBarrier(cmdbuf, vk::Image{chr_make.motion_image.image},
                                    vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
                                    all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
@@ -1902,7 +1936,12 @@ PortraitStudioBinding PortraitStudio::ProcessAndGetView(
                         .imageView = *chr_make.motion_view,
                         .imageLayout = vk::ImageLayout::eGeneral,
                     };
-                    const std::array<vk::WriteDescriptorSet, 3> writes{{
+                    const vk::DescriptorImageInfo u32_info{
+                        .sampler = VK_NULL_HANDLE,
+                        .imageView = *motion_dummy_u32_view,
+                        .imageLayout = vk::ImageLayout::eGeneral,
+                    };
+                    const std::array<vk::WriteDescriptorSet, 4> writes{{
                         {.dstBinding = 0,
                          .descriptorCount = 1,
                          .descriptorType = vk::DescriptorType::eSampledImage,
@@ -1915,6 +1954,10 @@ PortraitStudioBinding PortraitStudio::ProcessAndGetView(
                          .descriptorCount = 1,
                          .descriptorType = vk::DescriptorType::eSampledImage,
                          .pImageInfo = &d_info},
+                        {.dstBinding = 3,
+                         .descriptorCount = 1,
+                         .descriptorType = vk::DescriptorType::eSampledImage,
+                         .pImageInfo = &u32_info},
                     }};
                     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *motion_pipeline);
                     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,

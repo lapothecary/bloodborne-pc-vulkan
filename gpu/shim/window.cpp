@@ -191,6 +191,11 @@ void TellMonitor(SDL_Window* window) {
 WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}, height{height_} {
     // Wayland taskbar icon association: matches ~/.local/share/applications/bloodborne-vulkan.desktop.
     SDL_SetHint(SDL_HINT_APP_ID, "bloodborne-vulkan");
+    // Enable HIDAPI Steam Controller & Steam Virtual Gamepad detection by default (Issue #65).
+    // SDL_SetHint uses normal priority, so user environment variables still take precedence.
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
+    SDL_SetHint("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
     // Gamepads are sampled by runtime_pad.c; their events are pumped here with the window's.
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         UNREACHABLE_MSG("Failed to initialize SDL video: {}", SDL_GetError());

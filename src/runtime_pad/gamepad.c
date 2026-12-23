@@ -122,7 +122,14 @@ static bool SDLCALL pad_hotplug_watch(void *userdata, SDL_Event *event) {
  * connected gamepad; called under lock. */
 static SDL_Gamepad *current_gamepad(uint64_t now) {
     static int on_preferred; static uint64_t last_scan;
-    if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
+    if (!sdl_ready) {
+        if (!SDL_WasInit(SDL_INIT_GAMEPAD)) {
+            SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
+            SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
+            SDL_SetHint("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
+        }
+        sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
+    }
     if (sdl_ready<0) return NULL;
     if (!pad_hotplug_watch_added) {
         pad_hotplug_watch_added=1;
