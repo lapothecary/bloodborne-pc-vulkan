@@ -434,9 +434,14 @@ void ApplyHotEffectsLocked(bool force, u64 fresh = 0) {
             !is_fresh && BbPortraitRemaster::IsStudioProfileSceneTargets(object);
         (void)obj_ctx_flags;
         for (const auto& flag : hot_flags) {
-            int want = (flag.effect == 4)
-                           ? (BbSettings::GuestGameAaWanted() ? 1 : 0)
-                           : (settings.effects[flag.effect].load(std::memory_order_relaxed) ? 1 : 0);
+            int want = 0;
+            if (flag.effect == 4) {
+                want = BbSettings::GuestGameAaWanted() ? 1 : 0;
+            } else if (flag.effect == 5) {
+                want = BbSettings::EffectiveDynamicShadowsMode() > 0 ? 1 : 0;
+            } else {
+                want = settings.effects[flag.effect].load(std::memory_order_relaxed) ? 1 : 0;
+            }
             if (is_offscreen_studio &&
                 (flag.effect == 3 || flag.effect == 4 || flag.effect == 5)) {
                 // Keep Load Game portrait studio SSAO (3), FXAA (4), and Dynamic Shadows (5)
@@ -2423,6 +2428,7 @@ struct DynamicShadowTrackSlot {
     float player_moved_while_still = 0.0f;
     float radius = 0.0f;
     float smooth_radius = 0.0f;
+    float smooth_luma = 0.0f;
     float promo_fade = 0.0f;
     int tier = 1;
 };
@@ -2432,6 +2438,22 @@ constexpr u64 kDynShadowSlotExpireUs = 1500000ull; // 1.5 s wall-clock expiry (i
 std::array<DynamicShadowTrackSlot, kDynShadowTrackCapacity> g_dyn_shadow_tracks{};
 u64 g_dyn_shadow_frame_id = 0;
 u64 g_dyn_shadow_last_call_us = 0;
+
+// Live Point-Light Inspector snapshot (only populated while Insert -> Developer Debug -> Light Inspector is ON).
+constexpr size_t kLightInspectCap = 16u;
+std::mutex g_light_inspect_mutex;
+std::array<BbGuestHooks::PointLightInspectEntry, kLightInspectCap> g_light_inspect_snap{};
+size_t g_light_inspect_count = 0;
+
+inline u64 ComputePointLightInspectKey(const float pos[3], float radius) noexcept {
+    // Quantize position to 0.5 m grid + radius to 0.5 m so static & slightly flickering lights keep a stable key.
+    const auto qx = static_cast<u64>(static_cast<s64>(std::llround(double(pos[0]) * 2.0))) & 0xFFFFFull;
+    const auto qy = static_cast<u64>(static_cast<s64>(std::llround(double(pos[1]) * 2.0))) & 0xFFFFFull;
+    const auto qz = static_cast<u64>(static_cast<s64>(std::llround(double(pos[2]) * 2.0))) & 0xFFFFFull;
+    const auto qr = static_cast<u64>(std::clamp(static_cast<int>(std::lround(radius * 2.0f)), 0, 15)) & 0xFull;
+    const u64 k = (qx << 44) | (qy << 24) | (qz << 4) | qr;
+    return (k == 0ull) ? 1ull : k;
+}
 u64 g_dyn_shadow_frame_start_us = 0;
 u64 g_dyn_shadow_last_dump_us = 0;
 u64 g_dyn_shadow_preloop_fid = 0;
@@ -2527,6 +2549,21 @@ inline float DynShadowLanternNearM() noexcept {
 inline float DynShadowWorldNearM() noexcept {
     static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_WORLD_NEAR", 0.14f, 0.01f, 0.40f);
     return v;
+}
+
+inline float DynShadowStationaryFireNearM(float radius) noexcept {
+    // Indoor sconces, candles, and small braziers (r <= 8.5 m) keep crisp 0.14 m nearZ so close
+    // props (bottles, urns, candlesticks) cast sharp shadows. Giant outdoor bonfires/pyres
+    // (r > 8.5 m, e.g. Central Yharnam Plaza bonfire) sit inside a ~1.0-1.4 m pile of charred
+    // logs/bones/corpses; scaling nearZ clears the pyre core so logs inside the fire never cast
+    // huge dark wedges blocking 80% of the plaza, while characters/carriages/pillars cast crisp shadows.
+    static const float max_bonfire_near =
+        DynShadowEnvFloat("BB_DYN_SHADOW_BONFIRE_NEAR", 1.55f, 0.14f, 2.50f);
+    const float base = DynShadowWorldNearM();
+    if (radius <= 8.5f) {
+        return base;
+    }
+    return std::clamp(base + (radius - 8.5f) * 0.24f, base, max_bonfire_near);
 }
 
 inline bool ReadViewMatVerified(u64 render_ctx_addr, const float orig_world[3], const u8* packed,
@@ -2971,7 +3008,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         return;
     }
     const int mode = BbSettings::EffectiveDynamicShadowsMode();
-    if (mode < 2) {
+    const bool inspect_on = BbSettings::Get().dbg_light_inspect.load(std::memory_order_relaxed);
+    const u64 mute_key =
+        inspect_on ? BbSettings::Get().dbg_light_mute_key.load(std::memory_order_relaxed) : 0ull;
+    if (mode < 1 && !inspect_on) {
         return;
     }
 
@@ -3034,7 +3074,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const int max_promoted_cfg =
         (env_max_promo >= 0) ? env_max_promo
                              : ((sq <= 1) ? 2 : ((sq == 2) ? 3 : 4));
-    const bool allow_promote = DynShadowPromoteEnabled();
+    const bool allow_promote = (mode >= 2) && DynShadowPromoteEnabled();
 
     struct PromoCandidate {
         u8* packed = nullptr;
@@ -3188,6 +3228,33 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     size_t num_candidates = 0;
     bool has_player_held = false;
 
+    std::array<BbGuestHooks::PointLightInspectEntry, 64u> inspect_buf{};
+    size_t inspect_n = 0;
+    auto push_inspect = [&](const float pos[3], float d_p, float hd, float dy_v, float rad,
+                            const float rgb[3], float luma, bool warm, u8 kind, bool muted,
+                            const char* status_str) {
+        if (!inspect_on || inspect_n >= inspect_buf.size() || d_p > 35.0f) {
+            return;
+        }
+        auto& e = inspect_buf[inspect_n++];
+        e.key = ComputePointLightInspectKey(pos, rad);
+        e.pos[0] = pos[0];
+        e.pos[1] = pos[1];
+        e.pos[2] = pos[2];
+        e.d_player = d_p;
+        e.horiz_d = hd;
+        e.dy = dy_v;
+        e.radius = rad;
+        e.rgb[0] = rgb[0];
+        e.rgb[1] = rgb[1];
+        e.rgb[2] = rgb[2];
+        e.luma = luma;
+        e.is_warm = warm ? 1u : 0u;
+        e.kind = kind;
+        e.muted = muted ? 1u : 0u;
+        std::snprintf(e.status, sizeof(e.status), "%s", status_str ? status_str : "");
+    };
+
     // Whole-light main-camera frustum sphere test: if a point light's entire sphere of influence
     // `(orig_world, radius + 0.60 m)` lies strictly outside ANY of the 6 verified camera frustum
     // planes, zero visible screen pixels can ever receive photons from it -> skip all 6 faces on
@@ -3267,6 +3334,24 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             0.0722f * std::max(0.0f, diff_rgb[2]);
         const bool is_warm = (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
 
+        const bool is_muted =
+            (mute_key != 0ull && ComputePointLightInspectKey(orig_world, radius) == mute_key);
+        if (is_muted) {
+            const float z3[3]{0.0f, 0.0f, 0.0f};
+            std::memcpy(packed + 0x30, z3, sizeof(z3));
+            std::memcpy(packed + 0x40, z3, sizeof(z3));
+            packed[0xa0] = 0u;
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+                         2u, true, "MUTED");
+            continue;
+        }
+
+        if (mode < 1) {
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+                         packed[0xa0] ? 0u : 2u, false, packed[0xa0] ? "NATIVE" : "unshadowed");
+            continue;
+        }
+
         if (packed[0xa0] != 0u) {
             // Native vanilla shadowed point light (e.g. Hunter's Dream Fireplace, major bonfires).
             // Never resurrect distant lights already culled by PS4 (score > 15.0f), which
@@ -3274,12 +3359,18 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             float orig_score = 0.0f;
             std::memcpy(&orig_score, packed + 0x98, sizeof(orig_score));
             if (!std::isfinite(orig_score) || orig_score > 15.0f) {
+                push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+                             2u, false, "native:culled");
                 continue;
             }
             if (light_sphere_outside_camera(orig_world, radius, d_player)) {
                 packed[0xa0] = 0u;
+                push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+                             2u, false, "native:frustum");
                 continue;
             }
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+                         0u, false, "NATIVE");
             if (num_native < native_lights.size()) {
                 auto& nc = native_lights[num_native++];
                 nc.packed = packed;
@@ -3299,25 +3390,33 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
 
         if (!allow_promote) {
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+                         2u, false, "unshadowed");
             continue;
         }
 
-        // Unshadowed point light: apply strict smart promotion filter!
+        // Unshadowed point light: apply outer filter first, then slot-backed hysteretic filter so
+        // breathing/flickering bonfires never flip-flop every ~1.5 s at mid/far distances.
         const char* skip_reason = nullptr;
-        if (radius < 2.2f || radius > 25.0f) {
+        if (radius < 1.5f || radius > 36.0f) {
             skip_reason = "radius";
-        } else if (d_player > 24.0f) {
+        } else if (!is_warm) {
+            // Verified across Bloodborne BTL files (m24_01, m24_00, m21_00, m26_00): 100% of
+            // unshadowed cool Bucket A lights (_造船所, _ルートライト, _下水道, _ドア前, _避難所会話用)
+            // are invisible mid-air ambient/route fill lights with no physical lamp mesh. Never
+            // promote them to cast shadows (vanilla shadowed cool lights in Bucket C stay untouched).
+            skip_reason = "cool_fill";
+        } else if (d_player > 27.5f) {
             skip_reason = "far";
         } else if (light_sphere_outside_camera(orig_world, radius, d_player)) {
             skip_reason = "offscreen";
-        } else if (diff_luma < 0.16f) {
+        } else if (diff_luma < 0.08f) {
             skip_reason = "dim";
-        } else if (!is_warm && (diff_luma < 0.45f || spec_luma < 0.05f || radius > 16.0f)) {
-            // Reject dim/specularless non-warm ambient bounce fill lights; keep bright arcane/moon lights.
-            skip_reason = "cool_fill";
         }
 
         if (skip_reason != nullptr) {
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+                         2u, false, skip_reason);
             if (do_dump && d_player < 20.0f) {
                 std::printf("  [skip:%s] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) sl=%.2f\n",
                             skip_reason, bucket, radius, d_player, horiz_d, dy, diff_rgb[0],
@@ -3336,13 +3435,36 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         slot.raw_pos[1] = orig_world[1];
         slot.raw_pos[2] = orig_world[2];
         slot.radius = radius;
+        if (is_new || slot.smooth_luma <= 0.001f) {
+            slot.smooth_luma = diff_luma;
+        } else {
+            const float luma_a = 1.0f - std::exp(-std::clamp(dt, 0.001f, 0.10f) * 1.8f);
+            slot.smooth_luma += (diff_luma - slot.smooth_luma) * luma_a;
+        }
         UpdateStationaryWorldFlag(slot, orig_world, horiz_d, player_step, now_us);
+
+        // Hysteretic distance & brightness gates: once promoted, stay promoted out to 27 m /
+        // smooth_luma >= 0.10 so breathing outdoor bonfires never cycle Default <-> Enhanced.
+        const bool was_promoted = !is_new && slot.promoted_last_frame;
+        if (was_promoted) {
+            if (d_player > 27.0f) {
+                skip_reason = "far_exit";
+            } else if (slot.smooth_luma < 0.10f) {
+                skip_reason = "dim_exit";
+            }
+        } else {
+            if (d_player > 24.0f) {
+                skip_reason = "far";
+            } else if (diff_luma < 0.16f) {
+                skip_reason = "dim";
+            }
+        }
 
         // Velocity-aware Player Fill-Light rejection:
         // Stationary world lights (e.g. Oedon Chapel's center moonlight) NEVER get rejected even
         // when the Hunter walks directly underneath them, while the invisible Player Fill-Light
         // locked to the Hunter's torso (<0.42 m, moving with the Hunter) is always excluded.
-        if (have_player_pos && !slot.is_stationary_world) {
+        if (skip_reason == nullptr && have_player_pos && !slot.is_stationary_world) {
             if (!is_warm && horiz_d < 0.42f && dy > 0.15f && dy < 2.20f) {
                 skip_reason = "player_fill";
             } else if (horiz_d < 0.10f && dy > 0.25f && dy < 1.95f && diff_luma < 0.35f) {
@@ -3352,6 +3474,8 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         if (skip_reason != nullptr) {
             slot.promoted_last_frame = false;
             slot.promo_fade = 0.0f;
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+                         2u, false, skip_reason);
             if (do_dump && d_player < 20.0f) {
                 std::printf("  [skip:%s] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
                             "sl=%.2f stat=%d\n",
@@ -3367,19 +3491,22 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
         const bool is_player_held =
             have_player_pos && !slot.is_stationary_world && !slot.ever_far_from_player && is_warm &&
-            horiz_d <= 1.65f && dy >= -0.25f && dy <= 2.50f && radius >= 2.4f && radius <= 22.0f;
+            horiz_d <= 1.65f && dy >= -0.25f && dy <= 2.50f && radius >= 1.5f && radius <= 22.0f;
         const bool is_hand_lantern = is_player_held && horiz_d < 0.44f && dy >= 0.55f && dy <= 1.30f;
 
+        const float score_luma = is_player_held ? diff_luma : slot.smooth_luma;
+        const float score_rad =
+            (slot.smooth_radius > 0.01f) ? slot.smooth_radius : radius;
         float score = 0.0f;
         if (is_player_held) {
-            score = 10000.0f + diff_luma * 100.0f;
+            score = 10000.0f + score_luma * 100.0f;
         } else {
-            score = (diff_luma * std::min(radius, 14.0f)) / (1.0f + 0.15f * d_player * d_player);
+            score = (score_luma * std::min(score_rad, 14.0f)) / (1.0f + 0.15f * d_player * d_player);
             score *= is_warm ? 1.25f : 0.85f;
         }
-        // Gentle 1.12x stickiness prevents 1-frame oscillation without creating noticeable 1 m dead-zones.
-        if (!is_new && slot.promoted_last_frame) {
-            score *= 1.12f;
+        // Strong 1.45x stickiness on EMA-smoothed luma/radius prevents ~1.5 s bonfire pulse oscillation.
+        if (was_promoted) {
+            score *= 1.45f;
         }
 
         auto& c = candidates[num_candidates++];
@@ -3425,11 +3552,13 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     int native_near_count = 0;
     for (size_t ni = 0; ni < num_native; ++ni) {
         const auto& nc = native_lights[ni];
-        const int cap_here = (nc.d_player <= 16.0f) ? max_native_cubes : far_native_cap;
-        if (native_shadow_count >= cap_here) {
-            // Excess distant vanilla light would exhaust budget/pool: suppress cleanly this frame.
-            nc.packed[0xa0] = 0u;
-            continue;
+        if (mode >= 2) {
+            const int cap_here = (nc.d_player <= 16.0f) ? max_native_cubes : far_native_cap;
+            if (native_shadow_count >= cap_here) {
+                // Excess distant vanilla light would exhaust budget/pool: suppress cleanly this frame.
+                nc.packed[0xa0] = 0u;
+                continue;
+            }
         }
         ++native_shadow_count;
         if (nc.d_player < 26.0f) {
@@ -3449,8 +3578,24 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         UpdateRadiusStabilizer(s, nc.radius);
         UpdateStationaryWorldFlag(s, nc.orig_world, nc.horiz_d, player_step, now_us);
         if (!is_new) {
-            s.tier = UpdateHysteresisTier(s.tier, nc.d_player, min_tier);
+            if (mode >= 2) {
+                s.tier = UpdateHysteresisTier(s.tier, nc.d_player, min_tier);
+            }
             UpdateFlameDamping(s, nc.orig_world, dt, false);
+        }
+        if (mode == 1) {
+            // Default mode: preserve 100% vanilla PS4 LOD score (`packed+0x98`) & 256/128/64px
+            // tiers while stabilizing stationary world flame origin & radius so Step C caches
+            // static walls/props cleanly at 0 static draws (0.00 visual difference vs PS4!).
+            if (s.is_stationary_world) {
+                std::memcpy(nc.packed + 0x7c, &s.smooth_radius, sizeof(s.smooth_radius));
+                float cols[4][4]{};
+                if (ReadViewMatVerified(render_ctx_addr, nc.orig_world, nc.packed, cols)) {
+                    any_viewmat_ok = true;
+                    ApplyShadowOrigin(nc.packed, nc.orig_world, s.smooth_pos, cols);
+                }
+            }
+            continue;
         }
         int tier = (nc.d_player > 36.0f) ? 3 : s.tier;
         if (tier == 0) {
@@ -3473,7 +3618,11 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             const bool nc_is_warm = (nc.diff_rgb[0] > nc.diff_rgb[2] * 1.18f) &&
                                     (nc.diff_rgb[0] >= nc.diff_rgb[1] * 0.85f);
             const float nc_near_m =
-                (nc_is_warm && s.is_moving_carrier) ? DynShadowEnemyTorchNearM() : DynShadowWorldNearM();
+                (nc_is_warm && s.is_moving_carrier)
+                    ? DynShadowEnemyTorchNearM()
+                    : ((nc_is_warm && s.is_stationary_world)
+                           ? DynShadowStationaryFireNearM(nc.radius)
+                           : DynShadowWorldNearM());
             g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {nc.packed, nc_near_m};
         }
         if (do_dump && nc.d_player < 28.0f) {
@@ -3483,6 +3632,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                         nc.diff_rgb[1], nc.diff_rgb[2], nc.spec_luma, tier,
                         int(s.is_stationary_world));
         }
+    }
+    if (mode == 1) {
+        return;
     }
 
     // Pass 2: Dynamic 48-face pool budget accounting for exact spotlight count, guaranteed
@@ -3527,13 +3679,33 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
 
         const float dist_fade =
-            c.is_player_held ? 1.0f : std::clamp((24.0f - c.d_player) / 8.0f, 0.0f, 1.0f);
+            c.is_player_held ? 1.0f : std::clamp((27.0f - c.d_player) / 8.0f, 0.0f, 1.0f);
         const float luma_fade =
             c.is_player_held ? std::clamp((c.diff_luma - 0.16f) / 0.28f, 0.0f, 1.0f) : 1.0f;
+        // Universal anti-inside-body proximity guard: if the Hunter walks directly through an
+        // invisible warm mid-air fill light (e.g. NPC conversation / Doll / stairwell fill), smoothly
+        // fade its shadow to 0 inside the Hunter's torso radius so it never casts grotesque arm shadows.
+        float body_fade = 1.0f;
+        if (!c.is_player_held && have_player_pos && c.dy >= -0.15f && c.dy <= 2.25f) {
+            body_fade = std::clamp((c.horiz_d - 0.55f) / 0.50f, 0.0f, 1.0f);
+        }
         const float target_strength = c.is_player_held ? 0.90f : 0.86f;
-        const float final_strength = target_strength * s.promo_fade * dist_fade * luma_fade;
+        const float final_strength =
+            target_strength * s.promo_fade * dist_fade * luma_fade * body_fade;
         if (final_strength <= 0.01f) {
+            float dbg_rgb[3]{};
+            std::memcpy(dbg_rgb, c.packed + 0x30, sizeof(dbg_rgb));
+            push_inspect(c.orig_world, c.d_player, c.horiz_d, c.dy, c.radius, dbg_rgb, c.diff_luma,
+                         c.is_warm, 2u, false, (body_fade <= 0.01f) ? "skip:body_fill" : "fade0");
             continue;
+        }
+        if (inspect_on) {
+            float dbg_rgb[3]{};
+            std::memcpy(dbg_rgb, c.packed + 0x30, sizeof(dbg_rgb));
+            push_inspect(c.orig_world, c.d_player, c.horiz_d, c.dy, c.radius, dbg_rgb, c.diff_luma,
+                         c.is_warm, 1u, false,
+                         c.is_hand_lantern ? "PROMO:LANTERN"
+                                           : (c.is_player_held ? "PROMO:TORCH" : "PROMO:WORLD"));
         }
 
         // Keep player-held Torch / Hand Lantern 100% locked to the live flame while moving (0 lag);
@@ -3579,8 +3751,11 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                     ? DynShadowLanternNearM()
                     : (c.is_player_held
                            ? DynShadowTorchNearM()
-                           : ((c.is_warm && s.is_moving_carrier) ? DynShadowEnemyTorchNearM()
-                                                                 : DynShadowWorldNearM()));
+                           : ((c.is_warm && s.is_moving_carrier)
+                                  ? DynShadowEnemyTorchNearM()
+                                  : ((c.is_warm && s.is_stationary_world)
+                                         ? DynShadowStationaryFireNearM(c.radius)
+                                         : DynShadowWorldNearM())));
             g_dyn_shadow_near_table[g_dyn_shadow_near_count++] = {c.packed, near_m};
         }
 
@@ -3595,6 +3770,20 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                         c.radius, c.d_player, c.horiz_d, c.dy, c.diff_luma, c.spec_luma, tier,
                         final_strength, s.promo_fade, int(s.is_stationary_world));
         }
+    }
+
+    if (inspect_on) {
+        std::sort(inspect_buf.begin(), inspect_buf.begin() + ptrdiff_t(inspect_n),
+                  [](const BbGuestHooks::PointLightInspectEntry& a,
+                     const BbGuestHooks::PointLightInspectEntry& b) noexcept {
+                      return a.d_player < b.d_player;
+                  });
+        const size_t keep = std::min(inspect_n, kLightInspectCap);
+        std::lock_guard<std::mutex> lk(g_light_inspect_mutex);
+        for (size_t k = 0; k < keep; ++k) {
+            g_light_inspect_snap[k] = inspect_buf[k];
+        }
+        g_light_inspect_count = keep;
     }
 
     if (!g_dyn_shadow_enhanced_logged.exchange(true, std::memory_order_relaxed)) {
@@ -3831,7 +4020,11 @@ void PS4_SYSV_ABI LocalShadowDrawMaskHook(u64 /*user*/, const Core::GuestRegiste
 std::atomic<bool> g_dyn_shadow_world_align_logged{false};
 
 void PS4_SYSV_ABI LocalShadowWorldAlignHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
-    if (!r || BbSettings::EffectiveDynamicShadowsMode() < 2) {
+    static const bool native_sh_on = []() noexcept {
+        const char* e = std::getenv("BB_NATIVE_SHADERS");
+        return !e || e[0] != '0';
+    }();
+    if (!r || !native_sh_on || BbSettings::EffectiveDynamicShadowsMode() < 1) {
         return;
     }
     // Lock all 6 point-light cubemap face axes to World +X/-X/+Y/-Y/+Z/-Z (instead of main-camera
@@ -3852,7 +4045,7 @@ void PS4_SYSV_ABI LocalShadowWorldAlignHook(u64 /*user*/, const Core::GuestRegis
 }
 
 void PS4_SYSV_ABI LocalShadowFaceCullHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
-    if (!r || r->rbp < 0x10b00ull || BbSettings::EffectiveDynamicShadowsMode() < 2 ||
+    if (!r || r->rbp < 0x10b00ull || BbSettings::EffectiveDynamicShadowsMode() < 1 ||
         !DynShadowFaceCullEnabled()) {
         return;
     }
@@ -4201,6 +4394,187 @@ bool InstallTorchInstantExtinguishHooks() {
         TorchLightFadeFollowHook);
     const bool ok_fxr = EnsureFxrLoadTuneHookInstalled();
     return ok_dtor && ok_s1 && ok_s2 && ok_freg && ok_fupd && ok_fxr;
+}
+
+// =================================================================================================
+// Live Player Light / Multiplayer Role Light / Hand Lantern / Torch Intensity Control (Issue #33)
+//
+// Verified on CUSA03173 v1.09 eboot.bin & frpg_sfxbnd_commoneffects.ffxbnd.dcx:
+//   - FFXPointLightAction::Update (0x0f1e660):
+//       rbx           = FFXPointLightAction*
+//       [rbx + 0x28]  = GXPointLight*
+//       [rbx + 0x08]  = FFXNode* -> [node + 0x58] = FFXEffectInstance* -> *(u32*)(eff + 0x00) = fxr_id
+//       FXR IDs:
+//         210         = Default invisible Player Aura Light (radius 3.50 m)
+//         211..215    = Multiplayer / Covenant Role Aura Light (Co-op / Invader / Vileblood / Executioner / HoH)
+//         21052       = Hand Lantern (EquipParamGoods 1412 -> SpEff 2010 -> Vfx 102, radius 5.25 m)
+//         21051       = Torch & Hunter's Torch (EquipParamWeapon 20000000/20100000 -> SpEff 404 -> Vfx 158, 8.50 m)
+//   - GXPointLight layout (verified in sub_0ea0610 & 0x021bba30):
+//       +0x70: vec4(srgb_r, srgb_g, srgb_b, linear_diffuse_power)  -> +0x7c = linear diffuse multiplier
+//       +0x80: vec4(srgb_r, srgb_g, srgb_b, linear_specular_power) -> +0x8c = linear specular multiplier
+//       +0x110: vec4(pos.x, pos.y, pos.z, radius)                  -> +0x11c = radius
+//   - Hook site 0x0f1eff5 (8 B: `vmovaps xmm1, XMMWORD PTR [rbp-0xa0]`):
+//       Runs right after vanilla freshly writes diffuse/specular/radius (never accumulates across frames)
+//       and right before `vucomiss xmm0, xmm1` deactivates the light via LightManager::SetLightActive(..., 0)
+//       whenever radius <= 0.0f (0.000 ms GPU cost when set to 0%, instant reactivation when raised > 0%).
+// =================================================================================================
+std::atomic<u32> g_player_light_seen_mask{0u};
+
+void PS4_SYSV_ABI FfxPointLightControlHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rbx < 0x10000ull || r->rbp < 0x10000ull) {
+        return;
+    }
+    const auto& s = BbSettings::Get();
+    const float pl_scale = s.player_light_intensity.load(std::memory_order_relaxed);
+    const float coop_scale = s.coop_light_intensity.load(std::memory_order_relaxed);
+    const float lantern_scale = s.hand_lantern_intensity.load(std::memory_order_relaxed);
+    const float torch_scale = s.torch_light_intensity.load(std::memory_order_relaxed);
+
+    // Fast path: when all 4 sliders are at 100% default and we haven't disabled anything, exit in ~3 ns.
+    const bool all_default =
+        std::fabs(pl_scale - 1.0f) < 1e-4f && std::fabs(coop_scale - 1.0f) < 1e-4f &&
+        std::fabs(lantern_scale - 1.0f) < 1e-4f && std::fabs(torch_scale - 1.0f) < 1e-4f;
+    if (all_default && (g_player_light_seen_mask.load(std::memory_order_relaxed) & 1u) != 0u) {
+        return;
+    }
+
+    const u64 light = *reinterpret_cast<const u64*>(r->rbx + 0x28ull);
+    const u64 node = *reinterpret_cast<const u64*>(r->rbx + 0x08ull);
+    if (light < 0x10000ull || node < 0x10000ull) {
+        return;
+    }
+    const u64 eff = *reinterpret_cast<const u64*>(node + 0x58ull);
+    if (eff < 0x10000ull) {
+        return;
+    }
+    const u32 fxr_id = *reinterpret_cast<const u32*>(eff);
+
+    float scale = 1.0f;
+    u32 seen_bit = 0u;
+    const char* tag = nullptr;
+    if (fxr_id == 210u) {
+        scale = pl_scale;
+        seen_bit = 1u << 0;
+        tag = "PlayerAura(210)";
+    } else if (fxr_id >= 211u && fxr_id <= 215u) {
+        scale = coop_scale;
+        seen_bit = 1u << 1;
+        tag = "CoopRole(211..215)";
+    } else if (fxr_id == 21052u || fxr_id == 100021052u || fxr_id == 103021052u) {
+        scale = lantern_scale;
+        seen_bit = 1u << 2;
+        tag = "HandLantern(21052)";
+    } else if (IsTorchWeaponSfxId(fxr_id)) {
+        scale = torch_scale;
+        seen_bit = 1u << 3;
+        tag = "Torch(21051)";
+    } else {
+        return;
+    }
+
+    if ((g_player_light_seen_mask.fetch_or(seen_bit, std::memory_order_relaxed) & seen_bit) == 0u) {
+        const float orig_r = *reinterpret_cast<const float*>(light + 0x11cull);
+        const float orig_dw = *reinterpret_cast<const float*>(light + 0x7cull);
+        std::printf("PlayerLightControl: matched %s fxr=%u (vanilla radius=%.2fm, power=%.2f, scale=%.0f%%)\n",
+                    tag, fxr_id, orig_r, orig_dw, double(scale * 100.0f));
+    }
+
+    if (std::fabs(scale - 1.0f) < 1e-4f) {
+        return;
+    }
+    auto* diff_w = reinterpret_cast<float*>(light + 0x7cull);
+    auto* spec_w = reinterpret_cast<float*>(light + 0x8cull);
+    auto* light_rad = reinterpret_cast<float*>(light + 0x11cull);
+    auto* stack_rad = reinterpret_cast<float*>(r->rbp - 0xa0ull);
+    if (scale <= 0.001f) {
+        *diff_w = 0.0f;
+        *spec_w = 0.0f;
+        *light_rad = 0.0f;
+        *stack_rad = 0.0f;
+    } else {
+        *diff_w *= scale;
+        *spec_w *= scale;
+        const float new_rad = (*light_rad) * std::sqrt(scale);
+        *light_rad = new_rad;
+        *stack_rad = new_rad;
+    }
+}
+
+bool InstallPlayerLightControlHook() {
+    // 0x0f1eff5 (FFXPointLightAction::Update): vmovaps xmm1, XMMWORD PTR [rbp-0xa0] (8 bytes)
+    constexpr std::array<u8, 8> code{0xc5, 0xf8, 0x28, 0x8d, 0x60, 0xff, 0xff, 0xff};
+    return Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x0f1eff5ull), code, 0,
+                                      FfxPointLightControlHook);
+}
+
+// =================================================================================================
+// Organic Fire Flicker (replaces LightBlinkCtrl::Update robotic triangle wave)
+//
+// Verified on CUSA03173 v1.09 eboot.bin:
+//   - LightBlinkCtrl::Update (0x00ea25f0), called by BOTH GXPointLight::Update (0x22494a0, +0x130)
+//     and GXSpotLight::Update (0x2249da0, +0x1ac) for every flickering bonfire, torch, brazier,
+//     sconce, and lantern in the game:
+//       +0x14: float blinkCycleMin    +0x18: float blinkCycleMax (both 0 => early return at 0xea2615)
+//       +0x1c: float blinkFactorMin   +0x20: float blinkFactorMax (typically 1.0)
+//       +0x24: float currentCycleDur  +0x28: float timer
+//       +0x2c: float outputFactor     (read by sub_0ea0610 at GXPointLight+0x15c)
+//   - Vanilla writes a flat linear V-shaped triangle wave (`1.0 -> factorMin -> 1.0`), producing
+//     the metronomic sine-like pulsing on every fire source.
+//   - Hook at 0x00ea2700 (9 B: `vaddss xmm0, xmm1, xmm0; vmovss [rdi+0x28], xmm0`) runs ONLY on
+//     lights that actually blink (0 ns cost on non-blinking lights!) and replaces `[rdi+0x2c]` with
+//     a multi-octave irrational-frequency asymmetric fire-turbulence curve strictly clamped within
+//     vanilla `[factorMin, factorMax]`, uniquely phase-seeded per light.
+// =================================================================================================
+void PS4_SYSV_ABI OrganicFireFlickerHook(u64 /*user*/, const Core::GuestRegisterSnapshot* r) {
+    if (!r || r->rdi < 0x10000ull ||
+        !BbSettings::Get().realistic_fire_flicker.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const float cycle_min = *reinterpret_cast<const float*>(r->rdi + 0x14ull);
+    const float cycle_max = *reinterpret_cast<const float*>(r->rdi + 0x18ull);
+    const float f_min = *reinterpret_cast<const float*>(r->rdi + 0x1cull);
+    const float f_max = *reinterpret_cast<const float*>(r->rdi + 0x20ull);
+    if (!std::isfinite(f_min) || !std::isfinite(f_max) || std::fabs(f_max - f_min) < 1e-4f) {
+        return;
+    }
+
+    // Unique deterministic irrational phase offsets per light instance (SplitMix64 on pointer).
+    u64 h = r->rdi ^ 0x9e3779b97f4a7c15ull;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebull;
+    h ^= (h >> 31);
+    const float p1 = float(h & 0xFFFFu) * (6.2831853f / 65536.0f);
+    const float p2 = float((h >> 16) & 0xFFFFu) * (6.2831853f / 65536.0f);
+    const float p3 = float((h >> 32) & 0xFFFFu) * (6.2831853f / 65536.0f);
+    const float p4 = float((h >> 48) & 0xFFFFu) * (6.2831853f / 65536.0f);
+
+    const double t_sec = double(SteadyNowUsDyn()) * 1e-6;
+    const float cycle_avg = std::clamp(0.5f * (cycle_min + cycle_max), 0.20f, 4.0f);
+    const float speed = std::clamp(1.25f / cycle_avg, 0.45f, 3.0f);
+    const float u = static_cast<float>(std::fmod(t_sec * double(speed), 10000.0));
+
+    // 3-layer combustion turbulence (1/f pink spectrum, irrational frequency ratios = never loops):
+    //  1) Slow ember/draft swell
+    const float w1 = 0.48f * std::sin(u * 3.47f + p1) + 0.30f * std::sin(u * 2.13f + p2);
+    //  2) Mid-frequency FM flame-tongue dance
+    const float fm = 0.65f * std::sin(u * 2.71f + p4);
+    const float w2 = 0.38f * std::sin(u * 9.83f + p3 + fm) + 0.24f * std::sin(u * 16.37f + p1 * 1.7f);
+    //  3) Intermittent high-frequency crackle bursts (gated by slow envelope so it never buzzes)
+    const float burst = 0.5f + 0.5f * std::sin(u * 5.29f + p4);
+    const float w3 = 0.16f * std::sin(u * 29.11f + p2 * 2.3f) * burst * burst;
+
+    // Bright-biased asymmetric shaping: real fire stays lively-bright with quick organic dips.
+    float n = std::clamp((w1 + w2 + w3) * 0.42f + 0.60f, 0.0f, 1.0f);
+    const float inv = 1.0f - n;
+    n = 1.0f - (inv * inv * 0.80f + inv * 0.20f);
+    *reinterpret_cast<float*>(r->rdi + 0x2cull) = f_min + n * (f_max - f_min);
+}
+
+bool InstallOrganicFireFlickerHook() {
+    // 0x00ea2700 (LightBlinkCtrl::Update): vaddss xmm0, xmm1, xmm0; vmovss [rdi+0x28], xmm0 (9 bytes)
+    constexpr std::array<u8, 9> code{0xc5, 0xf2, 0x58, 0xc0, 0xc5, 0xfa, 0x11, 0x47, 0x28};
+    return Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + 0x00ea2700ull), code, 0,
+                                      OrganicFireFlickerHook);
 }
 
 // Bloodborne's SSAO2 render path (VMA 0xe67c00) gates ScreenSpaceAO2_BilateralUpScale (ps_c45c51cb,
@@ -5564,6 +5938,14 @@ void Install(RangeCallback on_gpu_range_allocated) {
                     InstallTorchInstantExtinguishHooks()
                         ? "on (0x18b4b31 + 0x18b4ff1 + 0x18b50e2)"
                         : "off");
+        std::printf("Guest hooks: Player/Lantern/Torch live light control %s\n",
+                    InstallPlayerLightControlHook()
+                        ? "on (0x0f1eff5, FXR 210/211..215/21051/21052)"
+                        : "not installed");
+        std::printf("Guest hooks: Organic fire flicker %s\n",
+                    InstallOrganicFireFlickerHook()
+                        ? "on (0x00ea2700, LightBlinkCtrl::Update)"
+                        : "not installed");
         std::printf("Guest hooks: XeGTAO full-res bilateral upscale %s\n",
                     InstallXeGtaoUpscaleHook() ? "on (all zones, 0xe68639 + 0xe669a0)"
                                                : "not installed");
@@ -6465,6 +6847,18 @@ void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept {
     // Hold for 4 follow-camera updates so teleport pivot/eye settle cleanly on exact angles.
     g_pivot_snap_frames.store(4, std::memory_order_release);
     g_cam_snap_frames.store(4, std::memory_order_release);
+}
+
+std::size_t GetPointLightInspectSnapshot(PointLightInspectEntry* out, std::size_t cap) noexcept {
+    if (!out || cap == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(g_light_inspect_mutex);
+    const std::size_t n = std::min(cap, g_light_inspect_count);
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = g_light_inspect_snap[i];
+    }
+    return n;
 }
 } // namespace BbGuestHooks
 

@@ -24,7 +24,7 @@ layout(push_constant) uniform BloomUpPush {
     float lds_w2;   // +/-2 tap weight (lds_w0 + 2*lds_w1 + 2*lds_w2 == 1.0)
 } pc;
 
-shared mediump vec4 s_tile[20][20];
+shared mediump vec3 s_tile[20][20];
 shared mediump vec3 s_horiz[20][16];
 
 void main() {
@@ -32,10 +32,9 @@ void main() {
     const bool in_bounds = (px.x < pc.dst_w && px.y < pc.dst_h);
 
     mediump vec3 cur_rgb = vec3(0.0);
-    mediump float cur_a = 0.0;
 
     // Workgroup-uniform branch: Half-Res mip 0 uses cur_weight == 0.0 (pure smooth reconstruction
-    // from mip 1..7 + tight fire_a mask), skipping the 20x20 LDS blur on 75% of upsample pixels.
+    // from mip 1..7), skipping the 20x20 LDS blur and dst imageLoad on 75% of upsample pixels.
     if (pc.cur_weight > 0.0) {
         const ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(2, 2);
         const ivec2 dst_dim = ivec2(int(pc.dst_w), int(pc.dst_h));
@@ -46,7 +45,7 @@ void main() {
             // zero-pad outside the screen border so edge sky/lights do not double-bleed inward.
             const ivec2 sp = wg_base + ivec2(int(tx), int(ty));
             const bool sp_in = all(greaterThanEqual(sp, ivec2(0))) && all(lessThan(sp, dst_dim));
-            s_tile[ty][tx] = sp_in ? imageLoad(dst_img, sp) : vec4(0.0);
+            s_tile[ty][tx] = sp_in ? imageLoad(dst_img, sp).rgb : vec3(0.0);
         }
         barrier();
 
@@ -59,9 +58,9 @@ void main() {
             const uint ty = idx >> 4u;
             const uint lx = idx & 15u;
             const uint cx = lx + 2u;
-            s_horiz[ty][lx] = (s_tile[ty][cx - 2u].rgb + s_tile[ty][cx + 2u].rgb) * w2
-                            + (s_tile[ty][cx - 1u].rgb + s_tile[ty][cx + 1u].rgb) * w1
-                            + s_tile[ty][cx].rgb * w0;
+            s_horiz[ty][lx] = (s_tile[ty][cx - 2u] + s_tile[ty][cx + 2u]) * w2
+                            + (s_tile[ty][cx - 1u] + s_tile[ty][cx + 1u]) * w1
+                            + s_tile[ty][cx] * w0;
         }
         barrier();
 
@@ -72,11 +71,7 @@ void main() {
             cur_rgb = (s_horiz[cy - 2u][lx] + s_horiz[cy + 2u][lx]) * w2
                     + (s_horiz[cy - 1u][lx] + s_horiz[cy + 1u][lx]) * w1
                     + s_horiz[cy][lx] * w0;
-            // Keep fire-emission mask (.a) unblurred and razor-tight to flames.
-            cur_a = s_tile[cy][lx + 2u].a;
         }
-    } else if (in_bounds) {
-        cur_a = imageLoad(dst_img, ivec2(px)).a;
     }
 
     if (!in_bounds) {
@@ -96,24 +91,22 @@ void main() {
     const vec2 c2 = rad * 2.20;
     const vec2 d2 = rad * 1.5556349;
 
-    mediump vec4 up = textureLod(sampler2D(lower_mip_tex, linear_samp), uv, 0.0) * 0.140;
+    mediump vec3 up = textureLod(sampler2D(lower_mip_tex, linear_samp), uv, 0.0).rgb * 0.140;
 
-    up += (textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-d1.x, -d1.y), 0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( d1.x, -d1.y), 0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-d1.x,  d1.y), 0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( d1.x,  d1.y), 0.0)) * 0.105;
+    up += (textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-d1.x, -d1.y), 0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( d1.x, -d1.y), 0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-d1.x,  d1.y), 0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( d1.x,  d1.y), 0.0).rgb) * 0.105;
 
-    up += (textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-c2.x,  0.0),  0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( c2.x,  0.0),  0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( 0.0,  -c2.y), 0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( 0.0,   c2.y), 0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-d2.x, -d2.y), 0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( d2.x, -d2.y), 0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-d2.x,  d2.y), 0.0)
-         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( d2.x,  d2.y), 0.0)) * 0.055;
+    up += (textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-c2.x,  0.0),  0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( c2.x,  0.0),  0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( 0.0,  -c2.y), 0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( 0.0,   c2.y), 0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-d2.x, -d2.y), 0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( d2.x, -d2.y), 0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2(-d2.x,  d2.y), 0.0).rgb
+         + textureLod(sampler2D(lower_mip_tex, linear_samp), uv + vec2( d2.x,  d2.y), 0.0).rgb) * 0.055;
 
-    const mediump vec3 combined = max(cur_rgb * pc.cur_weight + up.rgb * pc.up_weight, vec3(0.0));
-    // Keep pure fire-emission mask (.a) tight to flames (no wide halo bleeding onto ground below fire).
-    const mediump float fire_a = clamp(cur_a * 0.72 + up.a * 0.28, 0.0, 1.0);
-    imageStore(dst_img, ivec2(px), vec4(combined, fire_a));
+    const mediump vec3 combined = max(cur_rgb * pc.cur_weight + up * pc.up_weight, vec3(0.0));
+    imageStore(dst_img, ivec2(px), vec4(combined, 0.0));
 }

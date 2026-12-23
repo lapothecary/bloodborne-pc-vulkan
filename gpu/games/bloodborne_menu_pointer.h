@@ -33,4 +33,8 @@ int StepCustomOptionSlider(void* slider_key, const void* root_mc, const void* ba
                            const void* left_mc, const void* right_mc, int cur_val, int min_val,
                            int max_val, bool is_focused, int step = 1);
 
+/// While a native `SelectRow` pop-up dropdown (`row[0x3c0] != 0`) is open, dismisses it like
+/// pressing Cancel / Return (`BackButton()`) if the user left-clicks outside the pop-up frame.
+void HandleSelectPopupOutsideClick(const void* row_key, void* list_component);
+
 } // namespace BbMenuPointer

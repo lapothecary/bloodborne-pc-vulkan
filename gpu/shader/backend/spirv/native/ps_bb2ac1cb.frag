@@ -246,6 +246,9 @@ void eval_shadowed_point_light(
     if ((fx_bits & 0x80u) != 0u) {
         cheb = (s2f(base + 19u) <= 0.001) ? 1.0 : eval_cube_depth_pcss(sh_img, pos_v, sh_vec, N, NdotL, sh_scale);
     } else {
+        if ((fx_bits & 0x04u) != 0u) {
+            sh_vec = g_v2w0 * sh_vec.x + g_v2w1 * sh_vec.y + g_v2w2 * sh_vec.z;
+        }
         vec3 sh_c = shadow_cube_coords(sh_vec);
         const vec2 sh_ht = 0.5 / max(vec2(textureSize(sampler2DArray(sh_img, fs_samp1), 0).xy), vec2(1.0));
         sh_c.xy = clamp(sh_c.xy, sh_ht, vec2(1.0) - sh_ht);

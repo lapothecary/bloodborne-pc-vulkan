@@ -31,7 +31,7 @@ layout(set = 0, binding = 4, std140) uniform PostFxParams {
     vec4 scene_vig;       // x=inv_scene_lum_scale, y=vig_power, z=vig_tan_half_fov, w=aspect
     vec4 color_corr;      // x=hue_rad, y=saturation, z=value_scale, w=contrast
     vec4 ca_params;       // xy=lat_disp, zw=uni_disp
-    vec4 bloom_params;    // x=bloom_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
+    vec4 bloom_params;    // x=bloom_intensity, y=reserved0, z=reserved1, w=inv_out_h
     uvec4 flags_misc;     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     vec4 hdr_params;      // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
     vec4 bloom_extra;     // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, z=ca_intensity, w=ca_falloff
@@ -70,7 +70,6 @@ layout(push_constant) uniform FusedPostPush {
 //  bit 5: kBloomEnabled
 //  bit 6: kMbFused
 //  bit 7: kDofFused
-//  bit 8: kHasDepth
 //  bit 9: kCaClassicMode
 
 float IgnNoise(vec2 px, uint frame_idx) {
@@ -646,78 +645,28 @@ void main() {
     const bool bloom_on = (flags & 32u) != 0u;
     const bool mb_on = (flags & 64u) != 0u;
     const bool dof_on = (flags & 128u) != 0u;
-    const bool has_depth = (flags & 256u) != 0u;
     const bool ca_classic = (flags & 512u) != 0u;
 
     const ivec2 max_px = ivec2(int(pc.width) - 1, int(pc.height) - 1);
     const ivec2 center_px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), max_px);
 
-    // 1. Optional Convective Fire Heat Haze displacement.
-    vec2 scene_uv = uv;
-    const float heat_str = u.bloom_params.y;
-    if (bloom_on && heat_str > 0.001) {
-        const float h1 = textureLod(sampler2D(bloom_tex, linear_samp), clamp(uv + vec2(0.0, 0.016), 0.0, 1.0), 0.0).a;
-        const float h2 = textureLod(sampler2D(bloom_tex, linear_samp), clamp(uv + vec2(0.0, 0.048), 0.0, 1.0), 0.0).a;
-        const float h3 = textureLod(sampler2D(bloom_tex, linear_samp), clamp(uv + vec2(0.0, 0.088), 0.0, 1.0), 0.0).a;
-        const float h_src = h1 * 0.45 + h2 * 0.35 + h3 * 0.20;
-        float h_energy = smoothstep(0.04, 0.40, h_src);
-        if (h_energy > 0.005 && has_depth) {
-            // Physical sky/distance gate: Sun/Moon/God-Rays sit on the infinite skybox (>65m),
-            // whereas real fires/torches/braziers (even held up against the sky) always have a
-            // solid emitter within ~35-65m at or directly beneath the rising heat plume.
-            const float d0 = textureLod(sampler2D(depth_tex, linear_samp), uv, 0.0).r;
-            const float d1 = textureLod(sampler2D(depth_tex, linear_samp), clamp(uv + vec2(0.0, 0.025), 0.0, 1.0), 0.0).r;
-            const float d2 = textureLod(sampler2D(depth_tex, linear_samp), clamp(uv + vec2(0.0, 0.060), 0.0, 1.0), 0.0).r;
-            const float z_min = LinearizeDepth(min(d0, min(d1, d2)));
-            h_energy *= (1.0 - smoothstep(32.0, 65.0, z_min));
-            if (d0 >= 0.9997 && z_min > 35.0) {
-                h_energy = 0.0;
-            }
-        }
-        if (h_energy > 0.005) {
-            const float t_hh = u.bloom_params.z;
-            const vec2 wp = vec2(uv.x * u.scene_vig.w * 26.0, uv.y * 22.0 + t_hh * 5.8);
-            const float w1 = sin(wp.y + sin(wp.x * 0.75 + t_hh * 2.4) * 1.35);
-            const float w2 = cos(wp.x * 1.35 + wp.y * 0.80 - t_hh * 3.3);
-            const vec2 disp = vec2(w1 * 0.72 + w2 * 0.28, w2 * 0.32) * (h_energy * heat_str * 0.0018);
-            scene_uv = clamp(uv + disp, 0.0, 1.0);
-        }
-    }
-
-    const bool haze_displaced = (scene_uv != uv);
-    const ivec2 sample_px = haze_displaced
-        ? clamp(ivec2(scene_uv * vec2(float(pc.width), float(pc.height))), ivec2(0), max_px)
-        : center_px;
-
+    // 1. Fused MotionBlur / Chromatic Aberration + Depth of Field Composite.
     const vec2 ca_half_shift = (!mb_on && ca_on)
-        ? ComputeCaHalfShift(scene_uv, true, ca_classic, u.ca_params.xy, u.ca_params.zw,
+        ? ComputeCaHalfShift(uv, true, ca_classic, u.ca_params.xy, u.ca_params.zw,
                              u.bloom_extra.z, u.bloom_extra.w)
         : vec2(0.0);
     const mediump vec3 base_rgb = (!mb_on && ca_on)
-        ? SampleSceneWithCA(scene_uv, ca_half_shift, ca_classic, u.flags_misc.z)
-        : EvalMotionBlur(scene_uv, sample_px, haze_displaced, mb_on);
-    mediump vec3 scene_rgb = EvalDofComposite(scene_uv, sample_px, base_rgb, dof_on);
+        ? SampleSceneWithCA(uv, ca_half_shift, ca_classic, u.flags_misc.z)
+        : EvalMotionBlur(uv, center_px, false, mb_on);
+    mediump vec3 scene_rgb = EvalDofComposite(uv, center_px, base_rgb, dof_on);
     if (dof_on && dot(ca_half_shift, ca_half_shift) > 0.0) {
         // Apply lightweight 2-tap spectral fringe to the soft half-res bokeh layer at screen edges.
-        const mediump vec3 bk_c = max(textureLod(sampler2D(bokeh_tex, linear_samp), scene_uv, 0.0).rgb, vec3(0.0));
-        const mediump float bk_r = max(textureLod(sampler2D(bokeh_tex, linear_samp), clamp(scene_uv + ca_half_shift, 0.0, 1.0), 0.0).r, 0.0);
-        const mediump float bk_b = max(textureLod(sampler2D(bokeh_tex, linear_samp), clamp(scene_uv - ca_half_shift, 0.0, 1.0), 0.0).b, 0.0);
-        const mediump float coc_abs = abs(textureLod(sampler2D(coc_tex, linear_samp), scene_uv, 0.0).a);
+        const mediump vec3 bk_c = max(textureLod(sampler2D(bokeh_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
+        const mediump float bk_r = max(textureLod(sampler2D(bokeh_tex, linear_samp), clamp(uv + ca_half_shift, 0.0, 1.0), 0.0).r, 0.0);
+        const mediump float bk_b = max(textureLod(sampler2D(bokeh_tex, linear_samp), clamp(uv - ca_half_shift, 0.0, 1.0), 0.0).b, 0.0);
+        const mediump float coc_abs = abs(textureLod(sampler2D(coc_tex, linear_samp), uv, 0.0).a);
         const mediump float bk_w = smoothstep(0.00025, 0.00140, coc_abs);
         scene_rgb = max(scene_rgb + vec3(bk_r - bk_c.r, 0.0, bk_b - bk_c.b) * bk_w, vec3(0.0));
-    }
-
-    if (haze_displaced) {
-        const mediump float l_dist = dot(scene_rgb, vec3(0.299, 0.587, 0.114));
-        // Since orig_rgb >= 0, l_orig * 2.2 + 0.45 >= 0.45 always; skip second eval on dark/mid pixels.
-        if (l_dist > 0.45) {
-            const mediump vec3 orig_rgb = EvalDofComposite(
-                uv, center_px, EvalMotionBlur(uv, center_px, false, mb_on), dof_on);
-            const mediump float l_orig = dot(orig_rgb, vec3(0.299, 0.587, 0.114));
-            if (l_dist > l_orig * 2.2 + 0.45) {
-                scene_rgb = orig_rgb;
-            }
-        }
     }
 
     // 2. Exact PS4 Yebis2 Optical Vignette (natural cos^4(theta) = 1 / (1 + |d|^2)^2,

@@ -268,6 +268,9 @@ mediump mat2x3 eval_vsm_point_light(uint base, vec3 L_vec, float d2, texture2DAr
     if ((fx_bits & 0x80u) != 0u) {
         p_max = (s2f(base + 19u) <= 0.001) ? 1.0 : eval_cube_depth_pcss(sm_tex, pos, sv, N, NdotL, sh_range);
     } else {
+        if ((fx_bits & 0x04u) != 0u) {
+            sv = g_v2w0 * sv.x + g_v2w1 * sv.y + g_v2w2 * sv.z;
+        }
         float sh_dist = max(abs(sv.z), max(abs(sv.x), abs(sv.y))) / sh_range;
         float penumbra = 0.0;
         vec2 sm = sample_vsm_pcss(sm_tex, sv, sh_dist, penumbra);

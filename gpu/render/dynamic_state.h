@@ -362,6 +362,9 @@ public:
     void SetCullMode(vk::CullModeFlags v) {
         Update(cull_mode, v, CullModeBit);
     }
+    [[nodiscard]] vk::CullModeFlags CurrentCullMode() const noexcept {
+        return cull_mode;
+    }
     void SetFrontFace(vk::FrontFace v) {
         Update(front_face, v, FrontFaceBit);
     }

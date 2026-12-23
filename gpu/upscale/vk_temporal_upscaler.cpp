@@ -21,6 +21,8 @@
 #include "bbport_toggles.h"
 #include "ffx_vk_portable.h"
 #include "bbgpu/shaders/upscale_merge_comp.h"
+#include "bbgpu/shaders/upscale_debug_comp.h"
+#include "bbgpu/shaders/upscale_debug_ldr_comp.h"
 #include "bbgpu/shaders/upscale_reactive_comp.h"
 #include "bbgpu/shaders/taa_comp.h"
 #include "bbgpu/shaders/taa_sharpen_comp.h"
@@ -1209,6 +1211,9 @@ TemporalUpscaler::PrePostHdrResult TemporalUpscaler::RunPrePostHdr(
     done_this_frame = true;
     hdr_prepost_done = true;
 
+    // Debug overlay (Show mask / Show motion vectors) in-place on Linear HDR output before NativePostFX.
+    RecordDebugOverlay(vk::Image(output_image), false, ow, oh, has_reactive);
+
     // Transition reconstructed Linear HDR output for downstream NativePostFX compute/fragment reads.
     record_barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
                    vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -1636,6 +1641,33 @@ void TemporalUpscaler::CreatePipelines() {
         }));
     }
     merge_pipeline = compute(UPSCALE_MERGE_COMP, *merge_pipeline_layout);
+    {
+        // In-place debug overlay (Reactive mask / Motion vectors) for RunPrePostHdr & RunScaled.
+        std::array<vk::DescriptorSetLayoutBinding, 4> bindings{};
+        for (u32 i = 0; i < bindings.size(); ++i) {
+            bindings[i] = {.binding = i,
+                           .descriptorType = i < 2 ? vk::DescriptorType::eStorageImage
+                                                   : vk::DescriptorType::eSampledImage,
+                           .descriptorCount = 1,
+                           .stageFlags = vk::ShaderStageFlagBits::eCompute};
+        }
+        debug_desc_layout = Check(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = u32(bindings.size()),
+            .pBindings = bindings.data(),
+        }));
+        const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
+                                         .offset = 0,
+                                         .size = sizeof(u32)};
+        debug_pipeline_layout = Check(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*debug_desc_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &push,
+        }));
+        debug_pipeline = compute(UPSCALE_DEBUG_COMP, *debug_pipeline_layout);
+        debug_ldr_pipeline = compute(UPSCALE_DEBUG_LDR_COMP, *debug_pipeline_layout);
+    }
     storage_layout(3, reactive_desc_layout, reactive_pipeline_layout, 3 * sizeof(float));
     reactive_pipeline = compute(UPSCALE_REACTIVE_COMP, *reactive_pipeline_layout);
     storage_layout(2, taa_sharpen_desc_layout, taa_sharpen_pipeline_layout, sizeof(float));
@@ -1919,6 +1951,135 @@ void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h, bo
     scheduler.BumpDescriptorStateEpoch();
 }
 
+void TemporalUpscaler::RecordDebugOverlay(vk::Image target, bool ldr, u32 ow, u32 oh,
+                                          bool has_reactive) {
+    auto& settings = BbSettings::Get();
+    const int debug_view = settings.debug_view.load(std::memory_order_relaxed);
+    const bool want_reactive_dbg =
+        (debug_view == BbSettings::DebugReactive || BbToggle::Disabled(1u << 28)) && ReactiveOn();
+    if (want_reactive_dbg) {
+        settings.dbg_reactive_status.store(has_reactive ? 1u : 2u, std::memory_order_relaxed);
+        static u8 last_logged_state = 0u;
+        const u8 cur_state = has_reactive ? 1u : 2u;
+        if (cur_state != last_logged_state) {
+            last_logged_state = cur_state;
+            std::printf("Upscaler: Show mask (debug) -> %s (opaque=%d mask_ready=%d %ux%u -> %ux%u)\n",
+                        has_reactive ? "ACTIVE (blended VFX captured)" : "EMPTY (no blended VFX in frame)",
+                        int(opaque_valid), int(mask_ready), width, height, ow, oh);
+        }
+    } else {
+        settings.dbg_reactive_status.store(0u, std::memory_order_relaxed);
+    }
+    const u32 mode = want_reactive_dbg ? (has_reactive ? 1u : 3u)
+                     : debug_view == BbSettings::DebugMotion ? 2u
+                                                             : 0u;
+    if (mode == 0u || !target || ow == 0 || oh == 0 || !motion_view || !reactive_view) {
+        return;
+    }
+    if (!debug_pipeline) {
+        CreatePipelines();
+    }
+    vk::ImageView target_view = ldr ? vk::ImageView{} : *output_view;
+    if (ldr) {
+        if (!ui_storage_view) {
+            ui_storage_view = Check(instance.GetDevice().createImageViewUnique({
+                .image = target,
+                .viewType = vk::ImageViewType::e2D,
+                .format = vk::Format::eR8G8B8A8Unorm,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            }));
+        }
+        target_view = *ui_storage_view;
+    }
+    if (!target_view) {
+        return;
+    }
+    const vk::ImageView objects = camera_motion.ObjectMotionView();
+    const vk::ImageView dummy_objects = camera_motion.DummyObjectMotionView();
+    const vk::ImageView objects_view = objects ? objects : (dummy_objects ? dummy_objects : *motion_view);
+    const vk::Image reactive_img = vk::Image(reactive_image);
+    const vk::ImageView mask_view = *reactive_view;
+    const vk::ImageView mv_view = *motion_view;
+    const vk::Pipeline pipeline = ldr ? *debug_ldr_pipeline : *debug_pipeline;
+    const vk::PipelineLayout layout = *debug_pipeline_layout;
+
+    scheduler.RecordCrumb({.name = "Upscaler debug overlay"}, [=](vk::CommandBuffer cmdbuf) {
+        constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
+        constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+        constexpr auto mem_rw =
+            vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+        const vk::ImageMemoryBarrier2 pre_target{
+            .srcStageMask = all,
+            .srcAccessMask = mem_rw,
+            .dstStageMask = compute,
+            .dstAccessMask =
+                vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = target,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        if (!has_reactive) {
+            const vk::ImageMemoryBarrier2 pre_mask{
+                .srcStageMask = all,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = compute,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = reactive_img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            const std::array<vk::ImageMemoryBarrier2, 2> pre{pre_target, pre_mask};
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = pre.data()});
+        } else {
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &pre_target});
+        }
+        const vk::DescriptorImageInfo scene_info{.imageView = target_view,
+                                                 .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo mask_info{.imageView = mask_view,
+                                                .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo motion_info{.imageView = mv_view,
+                                                  .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo objects_info{.imageView = objects_view,
+                                                   .imageLayout = vk::ImageLayout::eGeneral};
+        const std::array<vk::WriteDescriptorSet, 4> writes{{
+            {.dstBinding = 0,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &scene_info},
+            {.dstBinding = 1,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &mask_info},
+            {.dstBinding = 2,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &motion_info},
+            {.dstBinding = 3,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &objects_info},
+        }};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(mode), &mode);
+        cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+        const vk::ImageMemoryBarrier2 post_target{
+            .srcStageMask = compute,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = all,
+            .dstAccessMask = mem_rw,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = target,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &post_target});
+    });
+    scheduler.BumpDescriptorStateEpoch();
+}
+
 vk::Image TemporalUpscaler::RunLdrRcas(vk::Image src_img, vk::ImageLayout src_layout, u32 w,
                                        u32 h) {
     const auto& settings = BbSettings::Get();
@@ -2039,36 +2200,46 @@ vk::Image TemporalUpscaler::RunLdrRcas(vk::Image src_img, vk::ImageLayout src_la
     return vk::Image(extra_sharpen_ldr_image);
 }
 
-void TemporalUpscaler::OnBlendedSceneDraw() {
+bool TemporalUpscaler::OnBlendedSceneDraw() {
     // The mask is opt-in (menu, BB_REACTIVE=1): on Bloodborne's thin mist it trades trails for
     // jitter shimmer, which looked worse. Toggle 1 << 27 switches it off.
     if (snapshot_taken || !scene_color || !Active() || !ReactiveOn()) {
-        return;
+        return false;
     }
     snapshot_taken = true;
     auto& color = texture_cache.GetImage(scene_color);
     // With a live preset the scene is in the reduced proxy: the mask and the FSR context
     // must use that size, or each frame would recreate the context (native <-> reduced).
     const bool reduced = ReducedScene(color);
-    const u32 ow = color.info.size.width, oh = color.info.size.height;
+    const u32 src_ow = color.info.size.width, src_oh = color.info.size.height;
+    const u32 out_w = Scaled() ? target_width : src_ow;
+    const u32 out_h = Scaled() ? target_height : src_oh;
     // Scaled presets: the scene fills the top-left of its aligned targets (see RunScaled).
-    const auto scene = Scaled() ? SceneSize(ow, oh) : std::array<u32, 2>{ow, oh};
+    const auto scene = Scaled() ? SceneSize(src_ow, src_oh) : std::array<u32, 2>{src_ow, src_oh};
+    const u32 src_w = reduced ? scene_targets.Size().width : scene[0];
+    const u32 src_h = reduced ? scene_targets.Size().height : scene[1];
+    u32 w = src_w;
+    u32 h = src_h;
     if (!reduced && scaled_session && depth_blit) {
-        const auto req = SceneResolution::ForPreset(applied_preset, {target_width, target_height});
-        if (req.width != scene[0] || req.height != scene[1]) {
-            return;
+        const auto req = SceneResolution::ForPreset(applied_preset, {out_w, out_h});
+        if (req.width > 0 && req.height > 0 && req.width <= src_w && req.height <= src_h) {
+            w = req.width;
+            h = req.height;
         }
     }
-    const u32 w = reduced ? scene_targets.Size().width : scene[0];
-    const u32 h = reduced ? scene_targets.Size().height : scene[1];
+    if (w == 0 || h == 0 || out_w == 0 || out_h == 0 || w > out_w || h > out_h) {
+        return false;
+    }
     if (color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
         !(color.usage_flags & vk::ImageUsageFlagBits::eTransferSrc)) {
-        return;
+        return false;
     }
-    if (!EnsureResources(w, h, Scaled() ? target_width : ow,
-                         Scaled() ? target_height : oh, !Scaled())) {
+    // NativePostFX runs temporal upscaling on Linear HDR before tonemap even on scaled presets;
+    // keep `hdr` identical to RunPrePostHdr() so Reactive mask does not thrash context_hdr every frame!
+    const bool hdr_ctx = !Scaled() || BbSettings::NativePostFxActive();
+    if (!EnsureResources(w, h, out_w, out_h, hdr_ctx)) {
         failed = true;
-        return;
+        return false;
     }
     scheduler.EndRendering();
     vk::Image source = color.GetImage();
@@ -2085,13 +2256,21 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
         runtime.FlushBarriers();
     }
     const vk::Image opaque = vk::Image(opaque_image);
-    const vk::ImageCopy region{
+    const bool need_blit = (w != src_w || h != src_h);
+    const vk::ImageCopy copy_region{
         .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
         .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
         .extent = {w, h, 1},
     };
+    const vk::ImageBlit blit_region{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .srcOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(src_w), s32(src_h), 1}},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .dstOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(w), s32(h), 1}},
+    };
     // On the recording thread: direct recording here would move the rest of the scene there.
-    scheduler.Record([opaque, source, source_layout, region](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([opaque, source, source_layout, need_blit, copy_region,
+                      blit_region](vk::CommandBuffer cmdbuf) {
         const auto to_general = [&](vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                                     vk::ImageLayout old_layout, vk::PipelineStageFlags2 dst_stage,
                                     vk::AccessFlags2 dst_access) {
@@ -2111,17 +2290,23 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
         to_general(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eNone,
                    vk::ImageLayout::eUndefined, vk::PipelineStageFlagBits2::eTransfer,
                    vk::AccessFlagBits2::eTransferWrite);
-        cmdbuf.copyImage(source, source_layout, opaque, vk::ImageLayout::eGeneral, region);
+        if (need_blit) {
+            cmdbuf.blitImage(source, source_layout, opaque, vk::ImageLayout::eGeneral, blit_region,
+                             vk::Filter::eLinear);
+        } else {
+            cmdbuf.copyImage(source, source_layout, opaque, vk::ImageLayout::eGeneral, copy_region);
+        }
         to_general(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
                    vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                    vk::AccessFlagBits2::eShaderRead);
     });
     opaque_valid = true;
+    return true;
 }
 
-void TemporalUpscaler::OnSceneComposite() {
+bool TemporalUpscaler::OnSceneComposite() {
     if (!opaque_valid || mask_ready || failed || !ReactiveOn()) {
-        return;
+        return false;
     }
     auto& color = texture_cache.GetImage(scene_color);
     const bool reduced = ReducedScene(color);
@@ -2130,7 +2315,7 @@ void TemporalUpscaler::OnSceneComposite() {
     const u32 w = reduced ? scene_targets.Size().width : scene[0];
     const u32 h = reduced ? scene_targets.Size().height : scene[1];
     if (w != width || h != height || !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
-        return;
+        return false;
     }
     scheduler.EndRendering();
     if (reduced) {
@@ -2138,7 +2323,7 @@ void TemporalUpscaler::OnSceneComposite() {
         ci.format = color.info.pixel_format;
         const auto proxy = scene_targets.Read(scene_color, ci);
         mask_ready = RecordReactive(proxy.view);
-        return;
+        return true;
     }
     // S6-3: Reuse TextureCache's persistent cached ImageView on `color` (zero per-frame
     // vkCreateImageView / DeferOperation(vkDestroyImageView) churn, automatic eviction lifetime).
@@ -2149,6 +2334,7 @@ void TemporalUpscaler::OnSceneComposite() {
                     vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
     mask_ready = RecordReactive(color_view);
+    return true;
 }
 
 bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
@@ -3711,6 +3897,7 @@ void TemporalUpscaler::RunScaled() {
             if (BbSettings::EffectiveUpscaler() != BbSettings::UpscalerTaa) {
                 ExtraSharpen(vk::Image(output_image), false, ow, oh);
             }
+            RecordDebugOverlay(vk::Image(output_image), false, ow, oh, ReactiveOn() && mask_ready);
             // S6-5: Narrow output_image -> ui_image blit barriers from eAllCommands / full-L2
             // flush to exact compute/color-attachment -> blit stage & access masks.
             barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
@@ -3855,6 +4042,7 @@ void TemporalUpscaler::RunScaled() {
         reset = false;
         dispatched_last_frame = true;
         ExtraSharpen(vk::Image(ui_image), true, ow, oh);
+        RecordDebugOverlay(vk::Image(ui_image), true, ow, oh, ReactiveOn() && mask_ready);
     }
     barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral, all,
             rw, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,

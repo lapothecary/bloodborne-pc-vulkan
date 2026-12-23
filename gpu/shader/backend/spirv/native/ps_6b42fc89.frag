@@ -246,6 +246,10 @@ float eval_vsm_pcss(texture2DArray sm_tex, vec3 pos_v, vec3 sh_vec, float sh_dis
     if (depth_pcss) {
         return eval_cube_depth_pcss(sm_tex, pos_v, sh_vec, N, ndotl, sh_scale);
     }
+    if (((push_data.buf_offsets2.y >> 24u) & 0x04u) != 0u) {
+        sh_vec = g_v2w0 * sh_vec.x + g_v2w1 * sh_vec.y + g_v2w2 * sh_vec.z;
+        sh_dist = max(abs(sh_vec.z), max(abs(sh_vec.x), abs(sh_vec.y))) / sh_scale;
+    }
     // Single clean hardware-filtered fetch on Bloodborne's 13-tap Gaussian-blurred VSM cubemap
     // with analytical contact-hardening light-bleeding reduction (no wide-cone IGN moment
     // averaging, avoiding VSM light-bleeding, 1-px black stipple, and TAA/DLAA pixel shimmer).

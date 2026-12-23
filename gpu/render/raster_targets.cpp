@@ -259,7 +259,7 @@ VideoCore::ImageId Rasterizer::ResolveDirectDepthTarget(
     return id;
 }
 
-void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline, bool is_indirect) {
     BB_SECTION(PrepareRenderState);
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
@@ -459,7 +459,11 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         last_scene_depth_id = db_desc.first;
         last_scene_depth_uid = texture_cache.GetImageUntouched(db_desc.first).image_uid;
     }
-    camera_motion->SetSsrCameraTracking(native_ssr && BbSettings::EffectiveSsrMode() > 0);
+    const bool want_fire_haze_cam =
+        BbSettings::NativePostFxActive() &&
+        BbSettings::Get().fire_heat_haze.load(std::memory_order_relaxed);
+    camera_motion->SetSsrCameraTracking((native_ssr && BbSettings::EffectiveSsrMode() > 0) ||
+                                        want_fire_haze_cam);
     gbuffer_draw = camera_motion->WantsPassCamera() && is_gbuf_depth;
     offscreen_gbuf_draw = false;
     if (gbuffer_draw) {
@@ -504,16 +508,29 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             color.info.size.width == depth.info.size.width &&
             color.info.size.height == depth.info.size.height) {
             upscaler->OnSceneColor(cb_descs[0].first);
-            // Blended geometry without depth writes (not full-screen passes): transparents and
-            // effects start. Blended layers writing depth (decals, wet/blood ground) are
-            // surfaces and stay in the history.
+            // Blended geometry without depth writes (not full-screen post quads): transparents and
+            // effects start. Include indirect GPU particles (`is_indirect` / `num_indices == 0`)
+            // and single-quad VFX/distortion shaders (`GXFfx*` / `VS_VFX_*` / `GXFfxdistortion`).
+            const auto* vs_stage = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+            const u64 vs_hash = vs_stage ? vs_stage->pgm_hash : 0ull;
+            const bool is_vfx_vs = IsSceneVfxOrDistortionVs(vs_hash);
             if (regs.blend_control[0].enable && !regs.color_buffers[0].info.blend_bypass &&
                 !regs.depth_control.depth_write_enable &&
-                (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
-                upscaler->OnBlendedSceneDraw();
-            } else if (regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1) {
-                // A full-screen pass over the scene (the fog composite): the transparents are in.
-                upscaler->OnSceneComposite();
+                (is_indirect || regs.num_indices == 0 || regs.num_indices > 6 ||
+                 regs.num_instances.NumInstances() > 1 || is_vfx_vs)) {
+                if (upscaler->OnBlendedSceneDraw()) {
+                    begin_memo.valid = false;
+                    last_begin_memo_hit = false;
+                }
+            } else if (!BbSettings::NativePostFxActive() && !is_indirect && !is_vfx_vs &&
+                       regs.num_indices > 0 && regs.num_indices <= 6 &&
+                       regs.num_instances.NumInstances() <= 1) {
+                // Legacy Yebis2 full-screen composite pass after transparents (NativePostFX
+                // computes the reactive mask directly in RunPrePostHdr after ALL VFX complete).
+                if (upscaler->OnSceneComposite()) {
+                    begin_memo.valid = false;
+                    last_begin_memo_hit = false;
+                }
             }
         }
     }

@@ -236,7 +236,7 @@ bool Runtime::LocalShadowStaticCacheAllowed() noexcept {
         return std::atoi(v) != 0;
     }();
     return env_enabled && !g_local_shadow_static_low_vram.load(std::memory_order_relaxed) &&
-           BbSettings::EffectiveDynamicShadowsMode() >= 2;
+           BbSettings::EffectiveDynamicShadowsMode() >= 1;
 }
 
 void Runtime::RetireLocalShadowStaticSlot(u32 slot_id) {
@@ -281,7 +281,8 @@ void Runtime::RetireAllLocalShadowStaticSlots() {
 bool Runtime::SaveLocalShadowStaticFace(u32 slot_id, u32 dim, u64 cam_hash,
                                         VideoCore::Image* live_color, u32 color_layer,
                                         VideoCore::Image* live_depth, u32 depth_layer) {
-    if (slot_id >= kMaxLocalShadowStaticSlots || (dim != 512u && dim != 256u && dim != 128u) ||
+    if (slot_id >= kMaxLocalShadowStaticSlots ||
+        (dim != 512u && dim != 256u && dim != 128u && dim != 64u) ||
         !live_color || !live_color->backing || !live_depth || !live_depth->backing ||
         instance.IsLowVramDevice() ||
         g_local_shadow_static_low_vram.load(std::memory_order_relaxed)) {

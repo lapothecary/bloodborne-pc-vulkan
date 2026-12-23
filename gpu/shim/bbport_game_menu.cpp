@@ -453,9 +453,11 @@ bool IsControlsSelectChoice(ControlsRowKind k) {
            k == ControlsRowKind::LoadingTipsTimer || k == ControlsRowKind::ItemHotkeyMode;
 }
 bool IsControlsInlineToggle(ControlsRowKind k) {
-    return k == ControlsRowKind::CameraX || k == ControlsRowKind::CameraY ||
-           k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
-           k == ControlsRowKind::LoadingTipsTimer || k == ControlsRowKind::ItemHotkeyMode;
+    // Strictly pure 2-state Off / On toggles use inline `< Off / On >` ComboBox arrows;
+    // all multi-choice rows and named 2-choice modes (Normal/Inverted, Select Only/Select & Use)
+    // open the native pop-up selection box on Confirm (while also supporting quick Left/Right).
+    return k == ControlsRowKind::AutoTarget || k == ControlsRowKind::CameraAdjust ||
+           k == ControlsRowKind::LoadingTipsTimer;
 }
 constexpr int DisplaySlotCount = 11; ///< 11 visible rows shared by Display (13, scrollable) and Graphics (12, scrollable)
 enum DisplayItem : int {
@@ -521,9 +523,17 @@ enum EffectsItemId : int {
     FxPcss = 10,
     FxSsgi = 11,
     FxHeatHaze = 12,
-    FxCaStyle = 13,   ///< Conditional row shown only when FxCa > 0%: Default / Optical
-    TotalEffectsItems = 14,
+    FxCaStyle = 13,       ///< Conditional row shown only when FxCa > 0%: Default / Optical
+    FxPlayerLight = 14,   ///< Default invisible Player Aura Light (FXR 210, 0..400%)
+    FxCoopLight = 15,     ///< Multiplayer / Covenant Role Aura Light (FXR 211..215, 0..400%)
+    FxHandLantern = 16,   ///< Hand Lantern light intensity & reach (FXR 21052, 0..400%)
+    FxTorchLight = 17,    ///< Torch & Hunter's Torch light intensity & reach (FXR 21051, 0..400%)
+    FxFireFlicker = 18,   ///< Organic multi-octave fire flicker replacing robotic triangle pulse
+    TotalEffectsItems = 19,
 };
+inline bool IsEffectsLightSlider(int item_idx) noexcept {
+    return item_idx >= FxPlayerLight && item_idx <= FxTorchLight;
+}
 inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
     int n = 0;
     out[n++] = FxCa;
@@ -532,6 +542,10 @@ inline int BuildVisibleEffectsList(int (&out)[TotalEffectsItems]) {
     }
     for (int id = FxDof; id <= FxHeatHaze; ++id) {
         if (id == FxGtao) continue; // Unified into FxSsao (Off / Default / Enhanced)
+        out[n++] = id;
+    }
+    out[n++] = FxFireFlicker;
+    for (int id = FxPlayerLight; id <= FxTorchLight; ++id) {
         out[n++] = id;
     }
     return n;
@@ -850,8 +864,8 @@ void DefineTexts() {
     env_audio_rows.push_back(
         {AudioModeField,
          AddText("Audio Output", "Режим звука"),
-         AddText("Stereo (speakers), Headphones (built-in 7.1 binaural HRTF), or Surround (7.1 / OS Spatial) — applies live",
-                 "Стерео (колонки), Наушники (встроенный 7.1 HRTF 3D-звук) или Объёмный (7.1 / OS Spatial) — применяется сразу"),
+         AddText("Stereo (speakers), Headphones (7.1 binaural HRTF), or Surround (7.1 / Spatial) — live",
+                 "Стерео, Наушники (7.1 HRTF 3D-звук) или Объёмный (7.1 / Spatial) — сразу"),
          {AddText("Stereo", "Стерео"),
           AddText("Headphones (7.1 HRTF)", "Наушники (7.1 HRTF)"),
           AddText("Surround (7.1)", "Объёмный (7.1)")},
@@ -1611,8 +1625,8 @@ void RefreshSlotTexts(int slot) {
     if (desc.kind == ControlsRowKind::ControlType) {
         SetDynamic(name_id, "Control Type", "Тип управления");
         SetDynamic(help_id,
-                   "Input & HUD prompts: Auto (follows last used device), Keyboard & Mouse, or Gamepad (PS / Xbox); Key Bindings follows this",
-                   "Управление и иконки: Авто (по активному устройству), Клавиатура и мышь или Геймпад (PS / Xbox); Назначение клавиш следует этому");
+                   "Input & HUD icons: Auto (last device), Keyboard & Mouse, or Gamepad (PS / Xbox)",
+                   "Управление и иконки: Авто (последнее устройство), Клавиатура и мышь или Геймпад");
         const int mode = std::clamp(
             BbSettings::Get().control_type.load(std::memory_order_relaxed),
             0, BbSettings::ControlTypeCount - 1);
@@ -1631,8 +1645,8 @@ void RefreshSlotTexts(int slot) {
     if (desc.kind == ControlsRowKind::MenuMouseCursor) {
         SetDynamic(name_id, "Menu Mouse Cursor", "Курсор мыши в меню");
         SetDynamic(help_id,
-                   "Auto: hide on gamepad until mouse moves (>5 px). On: always show in menus. Off: hide in all game menus (Insert overlay unaffected)",
-                   "Авто: скрывать на геймпаде до движения мыши (>5 px). Вкл: всегда показывать. Выкл: скрыть во всех игровых меню (Insert работает)");
+                   "Auto: hide on gamepad until mouse moves. On: always show. Off: hide in game menus",
+                   "Авто: скрывать на геймпаде. Вкл: всегда показывать. Выкл: скрыть в меню игры");
         const int mode = std::clamp(
             BbSettings::Get().menu_mouse_cursor.load(std::memory_order_relaxed),
             0, BbSettings::MenuCursorCount - 1);
@@ -1742,8 +1756,8 @@ void RefreshSlotTexts(int slot) {
     if (desc.kind == ControlsRowKind::CameraFollow) {
         SetDynamic(name_id, "Camera Follow Mode", "Следование камеры");
         SetDynamic(help_id,
-                   "Camera follow inertia: Original (PS4), Balanced (spring + subtle sprint pull-back), or Locked (1:1). Hotkey: F4",
-                   "Плавность следования камеры: Оригинал (PS4), Баланс (пружина + плавный спринт) или Жёсткая (1:1). Клавиша: F4");
+                   "Camera follow: Original, Balanced (spring + sprint zoom), or Locked (1:1). Key: F4",
+                   "Следование камеры: Оригинал, Баланс (пружина + спринт) или Жёсткая (1:1). Кл.: F4");
         const int mode = std::clamp(
             BbSettings::Get().camera_follow_mode.load(std::memory_order_relaxed),
             0, BbSettings::CameraFollowCount - 1);
@@ -2727,15 +2741,26 @@ void SetNativeSubtitles(bool want_on, bool save_now) {
     }
 }
 
+bool IsDisplayInlineOnOffToggle(int item_idx) noexcept {
+    // Strictly pure 2-state Off / On toggles use inline `< Off / On >` ComboBox arrows;
+    // every 3+ choice option and non-On/Off selector opens the native pop-up box on Confirm.
+    if (item_idx == DispItemHdr10 || item_idx == DispItemTrueBlack ||
+        item_idx == DispItemDisplayHud || item_idx == DispItemSubtitles ||
+        item_idx == DispItemUiUpscale || item_idx == DispItemUiInterp) {
+        return true;
+    }
+    if (item_idx == DispItemLowLatency) {
+        return BbSettings::Get().low_latency_backend.load(std::memory_order_relaxed) ==
+               BbSettings::LowLatencyBackendAmdAntiLag;
+    }
+    return false;
+}
+
 void SyncDisplaySlotSliderWidget(u8* row, int slot, bool is_focused,
                                  int* out_mouse_target = nullptr) {
     const int item_idx = ResolveDisplayItem(slot);
     const char16_t* combo_text =
-        (item_idx == DispItemUiUpscale || item_idx == DispItemUiInterp ||
-         item_idx == DispItemHdr10 || item_idx == DispItemTrueBlack ||
-         item_idx == DispItemDisplayHud || item_idx == DispItemSubtitles)
-            ? TextOf(DisplaySlotVal + u32(slot))
-            : nullptr;
+        IsDisplayInlineOnOffToggle(item_idx) ? TextOf(DisplaySlotVal + u32(slot)) : nullptr;
     SyncPageSlotSliderWidget(active_display_page, row, slot, GetDisplayItemSliderValue(item_idx), is_focused,
                              combo_text, out_mouse_target);
 }
@@ -3277,8 +3302,8 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemFpsLimit) {
         SetDynamic(name_id, "FPS Limit", "Лимит FPS");
         SetDynamic(help_id,
-                   "Maximum frame rate: Auto (matches monitor Hz), Uncapped, or fixed FPS (shows Base -> FG output when Frame Gen is On)",
-                   "Лимит кадров: Авто (под герцовку монитора), без лимита или точный FPS (при генерации кадров показывает База -> Выход)");
+                   "FPS limit: Auto (monitor Hz), Uncapped, or fixed cap (shows Base -> FG with Frame Gen)",
+                   "Лимит FPS: Авто (герцовка экрана), без лимита или точный (с FG: База -> Выход)");
         const int fps = BbFrameRate::Limit();
         const int mon_hz = BbSettings::MonitorRefreshHz();
         const int fg_mult = BbSettings::FrameGenMultiplier(BbSettings::EffectiveFrameGen());
@@ -3512,8 +3537,8 @@ void RefreshDisplaySlotTexts(int slot) {
         const auto modes = BuildFrameGenModes(s);
         if (modes.size() > 1) {
             SetDynamic(help_id,
-                       "Generates intermediate frames (FSR 3.1 2x/3x/4x on any GPU; DLSS 2x/3x/4x on RTX 40/50+, auto-enables Reflex) with clean HUD separation.",
-                       "Создаёт промежуточные кадры (FSR 3.1 2x/3x/4x на любой GPU; DLSS 2x/3x/4x на RTX 40/50+, авто-Reflex) с чистым HUD.");
+                       "Frame generation: FSR 3.1 2x-4x (any GPU) or DLSS 2x-4x (RTX 40/50+, auto-Reflex)",
+                       "Генерация кадров: FSR 3.1 2x-4x (любая GPU) или DLSS 2x-4x (RTX 40/50+, Reflex)");
             const int eff = BbSettings::EffectiveFrameGen();
             SetDynamic(val_id, BbSettings::FrameGenLabel(eff, false),
                        BbSettings::FrameGenLabel(eff, true));
@@ -3529,8 +3554,8 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemTextureQuality) {
         SetDynamic(name_id, "Texture Quality", "Качество текстур");
         SetDynamic(help_id,
-                   "World texture resolution: Default (full), Medium, Low, or Very Low (resizes textures in VRAM immediately without restarting; saves up to ~1 GB VRAM)",
-                   "Детализация текстур мира: Стандарт, Среднее, Низкое или Очень низкое (мгновенно перестраивает текстуры в VRAM без перезапуска; экономит до ~1 ГБ VRAM)");
+                   "Texture resolution: Default, Medium, Low, or Very Low (applies live, saves up to ~1 GB VRAM)",
+                   "Качество текстур: Стандарт, Среднее, Низкое, Очень низкое (сразу, экономит до ~1 ГБ VRAM)");
         const int tq = std::clamp(s.texture_quality.load(), 0, 3);
         if (tq == 0) {
             SetDynamic(val_id, "Default", "Стандарт");
@@ -3547,8 +3572,8 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemShadowQuality) {
         SetDynamic(name_id, "Shadow Quality", "Качество теней");
         SetDynamic(help_id,
-                   "Shadow map resolution & sharpness: Off (max FPS), Low (1K), Default (4K), High (6K Crisp), Ultra (8K Razor-Sharp) — applies live",
-                   "Разрешение и чёткость теней: Выкл (макс. FPS), Низкое (1K), Стандарт (4K), Высокое (6K чёткие), Ультра (8K бритвенные) — применяется мгновенно");
+                   "Shadow resolution (Off / 1K / 4K / 6K / 8K) & dynamic budget. Off disables all shadows (AO stays)",
+                   "Разрешение теней (Выкл / 1K / 4K / 6K / 8K). «Выкл» убирает все тени (AO отдельно) — сразу");
         const int sq = std::clamp(s.shadow_quality.load(), 0, 4);
         if (sq == 0) {
             SetDynamic(val_id, "Off", "Выкл");
@@ -3615,8 +3640,8 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemUiInterp) {
         SetDynamic(name_id, "Smooth High-FPS UI", "Плавный интерфейс (High-FPS)");
         SetDynamic(help_id,
-                   "Smoothly interpolates 30 FPS menu transitions, cursor glows, boss banners & HUD bars to monitor Hz (applies live)",
-                   "Плавно интерполирует 30 FPS анимации меню, курсора, баннеров и полосок HUD под частоту экрана (мгновенно)");
+                   "Interpolates 30 FPS menus, cursor glows, boss banners & HUD bars to monitor Hz (live)",
+                   "Интерполирует 30 FPS меню, курсор, баннеры и полоски HUD под частоту экрана (сразу)");
         if (s.ui_interp.load()) {
             SetDynamic(val_id, "On", "Вкл");
         } else {
@@ -3628,8 +3653,8 @@ void RefreshDisplaySlotTexts(int slot) {
     if (item_idx == DispItemClothPhysics) {
         SetDynamic(name_id, "Cloth Physics", "Физика ткани");
         SetDynamic(help_id,
-                   "Cloth simulation engine: Enhanced XPBD (default, native any-FPS drape), Native Smooth, or Classic (applies live)",
-                   "Движок физики ткани: Улучшенная XPBD (по умолчанию, любой FPS), Плавная или Классическая (мгновенно)");
+                   "Cloth physics: Enhanced XPBD (default, any-FPS), Native Smooth, or Classic (live)",
+                   "Физика ткани: Улучшенная XPBD (по умолч., любой FPS), Плавная или Классическая");
         const auto cur_mode = BbClothExp::GetMode();
         if (cur_mode == BbClothExp::ClothExpMode::XpbdEnhanced) {
             SetDynamic(val_id, "Enhanced (XPBD)", "Улучшенная (XPBD)");
@@ -3987,7 +4012,9 @@ void ApplyDisplaySlotChoiceIndex(u8* row, int slot, int choice_idx) {
         if (new_sq != old_sq || !s.shadow_quality_chosen.load()) {
             s.shadow_quality = new_sq;
             s.shadow_quality_chosen = true;
+            BbGuestHooks::ApplyGameEffects();
             BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
         }
         RefreshDisplaySlotTexts(slot);
         UpdateDisplaySlotRowDisplay(row, slot);
@@ -4110,8 +4137,8 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Off / Default (lightweight SSAO) / XeGTAO (fast full-res) / VBAO (recommended physical thickness AO)",
      "Выкл / Стандарт (лёгкий SSAO) / XeGTAO (быстрый полноразмерный) / VBAO (рекомендуется, с учётом толщины)", true},
     {"Dynamic Shadows", "Динамические тени",
-     "Off / Default / Enhanced (high-resolution camera-invariant local shadows from torches, lanterns, and bonfires)",
-     "Выкл / Стандарт / Улучшенные (высокое разрешение и стабильные тени от факелов, фонарей и костров)", true},
+     "Off / Default / Enhanced (high-res local shadows from torches, lanterns, and bonfires)",
+     "Выкл / Стандарт / Улучшенные (чёткие тени от факелов, фонарей и костров)", true},
     {"SSR Reflections", "Отражения SSR",
      "Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor (Off / Standard / Ultra)",
      "Нативные Vulkan 1.3 Hi-Z отражения в лужах, крови, мокром камне и броне (Выкл / Стандарт / Ультра)", true},
@@ -4125,18 +4152,53 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Vulkan 1.3 Remaster: 12-tap Golden-Angle Vogel soft PCF + 8-step screen-space contact shadows",
      "Ремастер Vulkan 1.3: мягкие тени (12-Tap Vogel PCF) и трассировка контактных микро-теней", true},
     {"PCSS Soft Shadows", "Мягкие тени PCSS",
-     "Vulkan 1.3 Remaster: physical contact-hardening soft shadows for 4K sun/moon CSM and torch/lantern VSM",
-     "Ремастер Vulkan 1.3: физически мягкие тени PCSS (чёткие у основания, мягкие вдали) для луны, факелов и костров", true},
+     "Physical contact-hardening soft shadows for 4K sun/moon CSM and torch/bonfire lights",
+     "Физически мягкие тени PCSS (чёткие у основания, мягкие вдали) для луны и костров", true},
     {"Screen-Space GI (SSGI)", "Отражённый свет (SSGI)",
      "Indirect bounce lighting intensity (0% = Off, default 100%, range 0..200%, step 10%)",
      "Интенсивность отражённого света SSGI (0% — выкл, станд. 100%, диапазон 0..200%, шаг 10%)", false},
     {"Fire Heat Haze", "Тепловое марево огня",
-     "Vulkan 1.3 Remaster: subtle convective hot-air refraction rising above bonfires and torches",
-     "Ремастер Vulkan 1.3: мягкое конвекционное дрожание горячего воздуха над кострами и факелами", true},
-    {"Chromatic Aberration Type", "Тип хром. аберрации",
-     "Default: classic linear dispersion. Optical: razor-sharp center with smooth radial 5/7-tap spectral edges",
-     "Стандарт: классический линейный сдвиг. Оптическая: чистый центр и плавный радиальный 5/7-tap спектр по краям", false},
+     "3D hot-air shimmer above bonfires and torches (built-in depth-tested refraction)",
+     "3D-марево горячего воздуха над кострами и факелами (встроенное преломление)", true},
+    {"Aberration Style", "Стиль аберрации",
+     "Default: classic linear shift. Optical: clean center with radial 5/7-tap spectral edges",
+     "Стандарт: линейный сдвиг. Оптическая: чистый центр и плавный радиальный спектр по краям", false},
+    {"Player Light", "Подсветка персонажа",
+     "Invisible aura light around the Hunter (0% = Off, default 100%, up to 400%, step 10%)",
+     "Невидимая аура света вокруг охотника (0% — выкл, станд. 100%, до 400%, шаг 10%)", true},
+    {"Multiplayer Light", "Свет в мультиплеере",
+     "Co-op, invader, and covenant role aura light (0% = Off, default 100%, up to 400%, step 10%)",
+     "Аура света коопа, вторжения и ковенантов (0% — выкл, станд. 100%, до 400%, шаг 10%)", true},
+    {"Hand Lantern", "Ручной фонарь",
+     "Hand Lantern brightness & reach (0% = Off, default 100%, up to 400%, step 10%)",
+     "Яркость и дальность ручного фонаря (0% — выкл, станд. 100%, до 400%, шаг 10%)", true},
+    {"Torch Light", "Свет факела",
+     "Torch & Hunter's Torch brightness & reach (0% = Off, default 100%, up to 400%, step 10%)",
+     "Яркость и дальность факела (0% — выкл, станд. 100%, до 400%, шаг 10%)", true},
+    {"Organic Fire Flicker", "Живое мерцание огня",
+     "Natural multi-layer flame flicker on bonfires, torches, and lamps instead of rhythmic pulsing",
+     "Естественное живое мерцание костров, факелов и ламп вместо равномерной пульсации", true},
 };
+
+inline int GetEffectsLightPercent(int item_idx) noexcept {
+    switch (item_idx) {
+    case FxPlayerLight: return BbSettings::EffectivePlayerLightPercent();
+    case FxCoopLight: return BbSettings::EffectiveCoopLightPercent();
+    case FxHandLantern: return BbSettings::EffectiveHandLanternPercent();
+    case FxTorchLight: return BbSettings::EffectiveTorchLightPercent();
+    default: return BbSettings::PlayerLightPercentDefault;
+    }
+}
+
+inline void SetEffectsLightPercent(int item_idx, int pct) noexcept {
+    switch (item_idx) {
+    case FxPlayerLight: BbSettings::SetPlayerLightPercent(pct); break;
+    case FxCoopLight: BbSettings::SetCoopLightPercent(pct); break;
+    case FxHandLantern: BbSettings::SetHandLanternPercent(pct); break;
+    case FxTorchLight: BbSettings::SetTorchLightPercent(pct); break;
+    default: break;
+    }
+}
 
 int ResolveEffectsItem(int slot) {
     int list[TotalEffectsItems];
@@ -4174,7 +4236,12 @@ bool GetEffectsItemActive(int item_idx) {
     case 10: return s.pcss_shadows.load();
     case 11: return BbSettings::EffectiveSsgiPercent() > 0;
     case FxHeatHaze: return s.fire_heat_haze.load();
+    case FxFireFlicker: return s.realistic_fire_flicker.load();
     case FxCaStyle: return s.native_ca_mode.load() != 0;
+    case FxPlayerLight:
+    case FxCoopLight:
+    case FxHandLantern:
+    case FxTorchLight: return GetEffectsLightPercent(item_idx) > 0;
     default: return false;
     }
 }
@@ -4269,7 +4336,14 @@ void SetEffectsItemActive(int item_idx, bool active, bool commit = true) {
             BbSettings::SetSsgiPercent(active ? BbSettings::SsgiPercentDefault : 0);
             break;
         case FxHeatHaze: s.fire_heat_haze = active; break;
+        case FxFireFlicker: s.realistic_fire_flicker = active; break;
         case FxCaStyle: s.native_ca_mode = active ? 1 : 0; break;
+        case FxPlayerLight:
+        case FxCoopLight:
+        case FxHandLantern:
+        case FxTorchLight:
+            SetEffectsLightPercent(item_idx, active ? BbSettings::PlayerLightPercentDefault : 0);
+            break;
         default: break;
         }
     }
@@ -4326,11 +4400,19 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         return;
     }
     if (item_idx == 5) {
+        if (BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            SetDynamic(base_id + 0, "Off (Shadows Off)", "Выкл (Тени выкл)");
+            out_choices.push_back(base_id + 0);
+            out_selected_idx = 0;
+            return;
+        }
         SetDynamic(base_id + 0, "Off", "Выкл");
-        SetDynamic(base_id + 1, "On", "Вкл");
+        SetDynamic(base_id + 1, "Default", "Стандарт");
+        SetDynamic(base_id + 2, "Enhanced", "Улучшенные");
         out_choices.push_back(base_id + 0);
         out_choices.push_back(base_id + 1);
-        out_selected_idx = BbSettings::EffectiveDynamicShadowsMode() > 0 ? 1 : 0;
+        out_choices.push_back(base_id + 2);
+        out_selected_idx = std::clamp(BbSettings::EffectiveDynamicShadowsMode(), 0, 2);
         return;
     }
     if (item_idx == 6) {
@@ -4343,8 +4425,9 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         out_selected_idx = BbSettings::EffectiveSsrMode();
         return;
     }
-    if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi) {
-        // Rendered via native Scaleform `Widgets/Slider` (CA/SSGI: 0..200%, Bloom: 0..250%, step 10%).
+    if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi ||
+        IsEffectsLightSlider(item_idx)) {
+        // Rendered via native Scaleform `Widgets/Slider`.
         out_choices.push_back(EffectsSlotVal + u32(slot));
         out_selected_idx = 0;
         return;
@@ -4385,9 +4468,16 @@ void RefreshEffectsSlotTexts(int slot) {
         return;
     }
     if (item_idx == 5) {
+        if (BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            SetDynamic(EffectsSlotHelp + u32(slot),
+                       "Disabled while Shadow Quality is Off (raise Shadow Quality in Graphics to re-enable)",
+                       "Отключено, пока «Качество теней» = Выкл (повысьте «Качество теней» в разделе «Графика»)");
+            SetDynamic(EffectsSlotVal + u32(slot), "Off (Shadows Off)", "Выкл (Тени выкл)");
+            return;
+        }
         const int idx = std::clamp(BbSettings::EffectiveDynamicShadowsMode(), 0, 2);
-        static constexpr const char* kEn[3] = {"Off", "On", "Enhanced"};
-        static constexpr const char* kRu[3] = {"Выкл", "Вкл", "Улучшенные"};
+        static constexpr const char* kEn[3] = {"Off", "Default", "Enhanced"};
+        static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Улучшенные"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4431,8 +4521,27 @@ void RefreshEffectsSlotTexts(int slot) {
         SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
         return;
     }
+    if (IsEffectsLightSlider(item_idx)) {
+        const int pct = GetEffectsLightPercent(item_idx);
+        const std::string en_help = fmt::format("{}: {}% (0% = Off, default 100%, range 0..400%)",
+                                                meta.name_en, pct);
+        const std::string ru_help = fmt::format("{}: {}% (0% — выкл, станд. 100%, диапазон 0..400%)",
+                                                meta.name_ru, pct);
+        SetDynamic(EffectsSlotHelp + u32(slot), en_help.c_str(), ru_help.c_str());
+        const std::string lbl = fmt::format("{}%", pct);
+        SetDynamic(EffectsSlotVal + u32(slot), lbl.c_str(), lbl.c_str());
+        return;
+    }
     const bool on = GetEffectsItemActive(item_idx);
     SetDynamic(EffectsSlotVal + u32(slot), on ? "On" : "Off", on ? "Вкл" : "Выкл");
+}
+
+inline bool IsEffectsInlineOnOffToggle(int item_idx) noexcept {
+    // Strictly pure 2-state Off / On toggles use inline `< Off / On >` ComboBox arrows;
+    // multi-choice rows (Motion Blur, AO, Dynamic Shadows, SSR) and named modes (Aberration Style)
+    // open the native pop-up selection box on Confirm (while also supporting quick Left/Right).
+    return item_idx == FxDof || item_idx == FxContactShadows || item_idx == FxPcss ||
+           item_idx == FxHeatHaze || item_idx == FxFireFlicker;
 }
 
 void SyncEffectsSlotSliderWidget(u8* row, int slot, bool is_focused, int* out_mouse_target = nullptr) {
@@ -4458,8 +4567,17 @@ void SyncEffectsSlotSliderWidget(u8* row, int slot, bool is_focused, int* out_mo
                                  BbSettings::SsgiPercentStep);
         return;
     }
-    SyncPageSlotSliderWidget(active_effects_page, row, slot, -1, is_focused,
-                             TextOf(EffectsSlotVal + u32(slot)));
+    if (IsEffectsLightSlider(item_idx)) {
+        SyncPageSlotSliderWidget(active_effects_page, row, slot, GetEffectsLightPercent(item_idx),
+                                 is_focused, nullptr, out_mouse_target,
+                                 BbSettings::PlayerLightPercentMin,
+                                 BbSettings::PlayerLightPercentMax,
+                                 BbSettings::PlayerLightPercentStep);
+        return;
+    }
+    const char16_t* combo_text =
+        IsEffectsInlineOnOffToggle(item_idx) ? TextOf(EffectsSlotVal + u32(slot)) : nullptr;
+    SyncPageSlotSliderWidget(active_effects_page, row, slot, -1, is_focused, combo_text);
 }
 
 void UpdateEffectsSlotRowDisplay(u8* row, int slot) {
@@ -4571,7 +4689,12 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         return;
     }
     if (item_idx == 5) {
-        const int clamped = std::clamp(choice_idx, 0, 1);
+        if (BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            RefreshEffectsSlotTexts(slot);
+            UpdateEffectsSlotRowDisplay(row, slot);
+            return;
+        }
+        const int clamped = std::clamp(choice_idx, 0, 2);
         if (clamped != BbSettings::EffectiveDynamicShadowsMode()) {
             BbSettings::SetDynamicShadowsMode(clamped);
             SyncDynamicShadowsLegacyFlag();
@@ -4624,14 +4747,20 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
         return;
     }
     if (item_idx == 7) {
+        const int prev_pct = BbSettings::EffectiveBloomPercent();
         const int target_pct =
             std::clamp(choice_idx, BbSettings::BloomPercentMin, BbSettings::BloomPercentMax);
-        if (target_pct != BbSettings::EffectiveBloomPercent()) {
+        const bool haze_state_changed = (prev_pct > 0) != (target_pct > 0);
+        if (target_pct != prev_pct) {
             BbSettings::SetBloomPercent(target_pct);
             SyncBloomLegacyFlag();
             BbGuestHooks::ApplyGameEffects();
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
+        }
+        if (haze_state_changed) {
+            RefreshEffectsPage();
+            return;
         }
         RefreshEffectsSlotTexts(slot);
         if (active_effects_page &&
@@ -4650,6 +4779,26 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
             std::clamp(choice_idx, BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
         if (target_pct != BbSettings::EffectiveSsgiPercent()) {
             BbSettings::SetSsgiPercent(target_pct);
+            BbSettings::Save();
+            BbSysInfo::LogSettingsIfChanged();
+        }
+        RefreshEffectsSlotTexts(slot);
+        if (active_effects_page &&
+            ValidateActivePageRows(active_effects_page, EffectsSlotCount, &values[FirstEffectsSlot],
+                                   effects_slot_rows)) {
+            u8* const rows_begin = *reinterpret_cast<u8**>(active_effects_page + 0xe58);
+            u8* const entry = rows_begin + slot * 0x90;
+            *reinterpret_cast<const char16_t**>(entry + 0x40) = TextOf(EffectsSlotHelp + u32(slot));
+            Game<void (PS4_SYSV_ABI*)(void*)>(UpdatePageHelpBar)(active_effects_page);
+        }
+        UpdateEffectsSlotRowDisplay(row, slot);
+        return;
+    }
+    if (IsEffectsLightSlider(item_idx)) {
+        const int target_pct = std::clamp(choice_idx, BbSettings::PlayerLightPercentMin,
+                                          BbSettings::PlayerLightPercentMax);
+        if (target_pct != GetEffectsLightPercent(item_idx)) {
+            SetEffectsLightPercent(item_idx, target_pct);
             BbSettings::Save();
             BbSysInfo::LogSettingsIfChanged();
         }
@@ -4700,8 +4849,11 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         return;
     }
     if (item_idx == 5) {
-        const int cur = BbSettings::EffectiveDynamicShadowsMode();
-        const int next = (cur > 0) ? 0 : 1;
+        if (BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
+        const int cur = std::clamp(BbSettings::EffectiveDynamicShadowsMode(), 0, 2);
+        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;
@@ -4746,6 +4898,20 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
             ((raw + BbSettings::SsgiPercentStep / 2) / BbSettings::SsgiPercentStep) *
                 BbSettings::SsgiPercentStep,
             BbSettings::SsgiPercentMin, BbSettings::SsgiPercentMax);
+        if (next != cur) {
+            PlayMenuStepSound();
+            ApplyEffectsSlotChoiceIndex(row, slot, next);
+        }
+        return;
+    }
+    if (IsEffectsLightSlider(item_idx)) {
+        const int cur = GetEffectsLightPercent(item_idx);
+        const int raw = std::clamp(cur + delta, BbSettings::PlayerLightPercentMin,
+                                   BbSettings::PlayerLightPercentMax);
+        const int next = std::clamp(
+            ((raw + BbSettings::PlayerLightPercentStep / 2) / BbSettings::PlayerLightPercentStep) *
+                BbSettings::PlayerLightPercentStep,
+            BbSettings::PlayerLightPercentMin, BbSettings::PlayerLightPercentMax);
         if (next != cur) {
             PlayMenuStepSound();
             ApplyEffectsSlotChoiceIndex(row, slot, next);
@@ -5369,6 +5535,10 @@ void ResetEffectsPageToDefaults() {
     s.native_ca_falloff = 0.55f;
     s.native_ca_mode = 0;
     s.ssgi_intensity = 1.00f;
+    s.player_light_intensity = 1.00f;
+    s.coop_light_intensity = 1.00f;
+    s.hand_lantern_intensity = 1.00f;
+    s.torch_light_intensity = 1.00f;
     s.native_mb_debug_vis = false;
     s.native_postfx_tuning_chosen = true;
     BbGuestHooks::ApplyGameEffects();
@@ -5548,9 +5718,8 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return 0;
         }
-        if (item_idx == DispItemUiUpscale || item_idx == DispItemUiInterp ||
-            item_idx == DispItemDisplayHud || item_idx == DispItemSubtitles) {
-            // 2-choice toggle rows: use inline <| Off / On |> ComboBox arrows (Left/Right or Confirm).
+        if (IsDisplayInlineOnOffToggle(item_idx)) {
+            // Pure 2-choice Off/On toggle rows: use inline <| Off / On |> ComboBox arrows (Left/Right or Confirm).
             SyncDisplaySlotSliderWidget(row, slot, is_focused);
             if (is_focused && in != 0) {
                 const int step = HorizontalMenuStep(in);
@@ -5562,11 +5731,14 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return 0;
         }
-        // Multi-choice Display row (3+ options): supports both native pop-up dropdown (Confirm) and quick Left/Right step.
+        // Multi-choice or non-On/Off Display/Graphics row: supports native pop-up dropdown (Confirm) and quick Left/Right step.
+        SyncDisplaySlotSliderWidget(row, slot, is_focused);
         if (row[0x3c0] != 0) {
             const u64 res = row_input_original(row, a1, a2, a3, a4, a5, frame_time);
             if (row[0x3c0] == 0) {
                 ApplyDisplaySlotChoiceIndex(row, slot, values[FirstDisplaySlot + slot]);
+            } else {
+                BbMenuPointer::HandleSelectPopupOutsideClick(row, row + RowList);
             }
             return res;
         }
@@ -5675,15 +5847,16 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return 0;
         }
-        if (desc.kind == ControlsRowKind::ControlType ||
-            desc.kind == ControlsRowKind::MenuMouseCursor ||
-            desc.kind == ControlsRowKind::CameraFollow) {
-            // Multi-choice row (Control Type / Menu Mouse Cursor / Camera Follow Mode): supports native pop-up dropdown (Confirm) and quick Left/Right step.
+        if (IsControlsSelectChoice(desc.kind) && !IsControlsInlineToggle(desc.kind)) {
+            // Multi-choice or non-On/Off row (Control Type, Menu Mouse Cursor, Camera Follow,
+            // Camera X/Y Normal/Inverted, Quick Item Hotkey mode): native pop-up dropdown on Confirm + quick Left/Right.
             SyncSlotSliderWidget(row, slot, is_focused);
             if (row[0x3c0] != 0) {
                 const u64 res = row_input_original(row, a1, a2, a3, a4, a5, frame_time);
                 if (row[0x3c0] == 0) {
                     ApplyControlsSlotChoiceIndex(row, slot, values[FirstSlot + slot]);
+                } else {
+                    BbMenuPointer::HandleSelectPopupOutsideClick(row, row + RowList);
                 }
                 return res;
             }
@@ -5694,7 +5867,12 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
                     return 0;
                 }
             }
-            return row_input_original(row, a1, a2, a3, a4, a5, frame_time);
+            const int before_val = values[FirstSlot + slot];
+            const u64 res = row_input_original(row, a1, a2, a3, a4, a5, frame_time);
+            if (row[0x3c0] == 0 && values[FirstSlot + slot] != before_val) {
+                ApplyControlsSlotChoiceIndex(row, slot, values[FirstSlot + slot]);
+            }
+            return res;
         }
         // Camera & Target 2-choice toggle row (CameraX..LoadingTipsTimer): uses <| Normal / Inverted |> ComboBox arrows.
         SyncSlotSliderWidget(row, slot, is_focused);
@@ -5720,17 +5898,19 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
         const u8 in = u8(a1);
         const bool is_focused = (slot == GetSelectedEffectsRow());
         const int item_idx = ResolveEffectsItem(slot);
-        if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi) {
-            // Percentage slider (CA/SSGI: 0..200%, Bloom: 0..250%, step 10%):
-            // supports 1:1 LMB drag + `<`/`>` arrow clicks and Left/Right keys.
+        if (item_idx == FxCa || item_idx == FxBloom || item_idx == FxSsgi ||
+            IsEffectsLightSlider(item_idx)) {
+            // Percentage slider (supports 1:1 LMB drag + `<`/`>` arrow clicks and Left/Right keys).
             int mouse_target = -1;
             SyncEffectsSlotSliderWidget(row, slot, is_focused, &mouse_target);
-            const int cur_val = (item_idx == FxCa)      ? BbSettings::EffectiveCaPercent()
-                                : (item_idx == FxBloom) ? BbSettings::EffectiveBloomPercent()
-                                                        : BbSettings::EffectiveSsgiPercent();
-            const int step_pct = (item_idx == FxCa)      ? BbSettings::CaPercentStep
-                                 : (item_idx == FxBloom) ? BbSettings::BloomPercentStep
-                                                         : BbSettings::SsgiPercentStep;
+            const int cur_val = (item_idx == FxCa)            ? BbSettings::EffectiveCaPercent()
+                                : (item_idx == FxBloom)       ? BbSettings::EffectiveBloomPercent()
+                                : (item_idx == FxSsgi)        ? BbSettings::EffectiveSsgiPercent()
+                                                              : GetEffectsLightPercent(item_idx);
+            const int step_pct = (item_idx == FxCa)           ? BbSettings::CaPercentStep
+                                 : (item_idx == FxBloom)      ? BbSettings::BloomPercentStep
+                                 : (item_idx == FxSsgi)       ? BbSettings::SsgiPercentStep
+                                                              : BbSettings::PlayerLightPercentStep;
             if (mouse_target >= 0 && mouse_target != cur_val) {
                 StepEffectsSlotSetting(row, slot, mouse_target - cur_val);
                 return 0;
@@ -5744,18 +5924,54 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
             }
             return 0;
         }
+        if (IsEffectsInlineOnOffToggle(item_idx)) {
+            // Pure 2-choice Off/On toggle row: uses inline <| Off / On |> ComboBox arrows.
+            SyncEffectsSlotSliderWidget(row, slot, is_focused);
+            if (is_focused && in != 0) {
+                const int step = HorizontalMenuStep(in);
+                const bool confirm =
+                    (step == 0) && Game<bool (PS4_SYSV_ABI*)(const u8*)>(IsConfirmPressed)(&in);
+                if (step != 0 || confirm) {
+                    StepEffectsSlotSetting(row, slot, step != 0 ? step : 1);
+                }
+            }
+            return 0;
+        }
+        // Multi-choice or non-On/Off Effects row (Aberration Style, Motion Blur, AO, Dynamic Shadows, SSR):
+        // opens native pop-up dropdown on Confirm and also supports quick Left/Right stepping.
         SyncEffectsSlotSliderWidget(row, slot, is_focused);
+        if (item_idx == FxDynShadows &&
+            BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
+            return 0;
+        }
+        if (row[0x3c0] != 0) {
+            const u64 res = row_input_original(row, a1, a2, a3, a4, a5, frame_time);
+            if (row[0x3c0] == 0) {
+                ApplyEffectsSlotChoiceIndex(row, slot, values[FirstEffectsSlot + slot]);
+            } else {
+                BbMenuPointer::HandleSelectPopupOutsideClick(row, row + RowList);
+            }
+            return res;
+        }
         if (is_focused && in != 0) {
             const int step = HorizontalMenuStep(in);
-            const bool confirm =
-                (step == 0) && Game<bool (PS4_SYSV_ABI*)(const u8*)>(IsConfirmPressed)(&in);
-            if (step != 0 || confirm) {
-                StepEffectsSlotSetting(row, slot, step != 0 ? step : 1);
+            if (step != 0) {
+                StepEffectsSlotSetting(row, slot, step);
+                return 0;
             }
         }
-        return 0;
+        const int before_val = values[FirstEffectsSlot + slot];
+        const u64 res = row_input_original(row, a1, a2, a3, a4, a5, frame_time);
+        if (row[0x3c0] == 0 && values[FirstEffectsSlot + slot] != before_val) {
+            ApplyEffectsSlotChoiceIndex(row, slot, values[FirstEffectsSlot + slot]);
+        }
+        return res;
     }
-    return row_input_original(row, a1, a2, a3, a4, a5, frame_time);
+    const u64 res = row_input_original(row, a1, a2, a3, a4, a5, frame_time);
+    if (row && row[0x3c0] != 0) {
+        BbMenuPointer::HandleSelectPopupOutsideClick(row, row + RowList);
+    }
+    return res;
 }
 
 using LookupFn = const char16_t* (PS4_SYSV_ABI*)(void*, u32, u32, u32);

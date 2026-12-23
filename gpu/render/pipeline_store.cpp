@@ -467,7 +467,7 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                                 ? (IsOpt100GpuQuickWinsShaderHash(pgm_hash)
                                        ? "opt100"
                                        : (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
-                                       ? "opt99"
+                                       ? "opt101"
                                        : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                                               ? "opt89"
                                               : (IsOpt88CsmFallbackCleanShaderHash(pgm_hash)
@@ -533,7 +533,7 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                          ? (IsOpt100GpuQuickWinsShaderHash(pgm_hash)
                                 ? "opt100_strict"
                                 : (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
-                                ? "opt99_strict"
+                                ? "opt101_strict"
                                 : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                                        ? "opt89_strict"
                                        : (IsOpt88CsmFallbackCleanShaderHash(pgm_hash)

@@ -544,6 +544,31 @@ public:
         }
     }
 
+    bool VisibleItemsBounds(int vis_rows, Rect& out) {
+        if (!MakerReady() || vis_rows <= 0) {
+            return false;
+        }
+        Rect box{1e9f, 1e9f, -1e9f, -1e9f};
+        bool any = false;
+        for (int r = 0; r < vis_rows; ++r) {
+            Value item;
+            MakeItem(std::uint64_t(std::uint32_t(r)) << 32, item);
+            const Addr obj = item.DisplayObject();
+            Rect ib{};
+            if (obj && Shown(obj) && StageBounds(obj, ib)) {
+                box.x1 = std::min(box.x1, ib.x1);
+                box.y1 = std::min(box.y1, ib.y1);
+                box.x2 = std::max(box.x2, ib.x2);
+                box.y2 = std::max(box.y2, ib.y2);
+                any = true;
+            }
+        }
+        if (any) {
+            out = box;
+        }
+        return any;
+    }
+
 private:
     bool MakerReady() {
         provider = Field<Addr>(c, Provider);
@@ -622,6 +647,7 @@ std::atomic<std::int64_t> list_focus_ms{0};
 std::atomic<std::int64_t> wheel_or_nav_ms{0};
 std::atomic<float> nav_anchor_x{0.0f}, nav_anchor_y{0.0f};
 std::atomic<bool> nav_hover_locked{false};
+std::atomic<const std::uint8_t*> active_sb_drag_list{nullptr};
 
 // Character Creation 3D preview direct 1:1 mouse orbit, wheel zoom & middle-click camera reset.
 std::atomic<bool> preview_drag_active{false};
@@ -938,9 +964,8 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
     const bool clicked = TakeClick();
 
     // Scrollbar click/drag for native multi-row lists (`SelectRow` pop-up dropdowns, inventory).
-    static const std::uint8_t* sb_drag_list = nullptr;
     if (!left_held.load(std::memory_order_relaxed)) {
-        sb_drag_list = nullptr;
+        active_sb_drag_list.store(nullptr, std::memory_order_relaxed);
     }
     if (!BbGameMenu::DirectWheelScrollActive() && count > lines && lines > 0 && per_line == 1) {
         const int max_line_scroll = std::max(1, count - lines);
@@ -952,7 +977,8 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
                 const float track_y1 = sb_rect.y1 + 16.0f;
                 const float track_y2 = sb_rect.y2 - 16.0f;
                 const float track_h = std::max(1.0f, track_y2 - track_y1);
-                if (sb_drag_list == component && left_held.load(std::memory_order_relaxed)) {
+                if (active_sb_drag_list.load(std::memory_order_relaxed) == component &&
+                    left_held.load(std::memory_order_relaxed)) {
                     click.store(false, std::memory_order_relaxed);
                     const float ratio = std::clamp((y - track_y1) / track_h, 0.0f, 1.0f);
                     list.ScrollLinesTo(
@@ -976,7 +1002,7 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
                     } else if (y > track_y2) {
                         list.ScrollLinesBy(+1);
                     } else {
-                        sb_drag_list = component;
+                        active_sb_drag_list.store(component, std::memory_order_relaxed);
                         const float ratio = std::clamp((y - track_y1) / track_h, 0.0f, 1.0f);
                         list.ScrollLinesTo(std::clamp(
                             int(std::lround(ratio * float(max_line_scroll))), 0, max_line_scroll));
@@ -2161,6 +2187,81 @@ int StepCustomOptionSlider(void* slider_key, const void* root_mc, const void* ba
         return value_from_x(x, slider_drag_x1, slider_drag_x2);
     }
     return -1;
+}
+
+void HandleSelectPopupOutsideClick(const void* row_key, void* list_component) {
+    if (!row_key || !list_component || !At(0)) {
+        return;
+    }
+    const std::int64_t now = NowMs();
+    static const void* tracked_row = nullptr;
+    static std::int64_t opened_ms = 0;
+    static std::int64_t last_seen_ms = 0;
+    if (row_key != tracked_row || (now - last_seen_ms) > 150) {
+        tracked_row = row_key;
+        opened_ms = now;
+        last_seen_ms = now;
+        return;
+    }
+    last_seen_ms = now;
+
+    if (!pointer_in.load(std::memory_order_relaxed) || !bbgpu_menu_cursor_active() ||
+        BbOverlay::CapturesInput() || BbGameMenu::CapturesInput() || IsSliderDragActive()) {
+        return;
+    }
+    auto* comp = static_cast<std::uint8_t*>(list_component);
+    if (active_sb_drag_list.load(std::memory_order_relaxed) == comp) {
+        return;
+    }
+    if (!TakeClick()) {
+        return;
+    }
+    // Never dismiss from the click that opened the pop-up.
+    if (click_ms.load(std::memory_order_relaxed) <= opened_ms + 30) {
+        return;
+    }
+
+    List list{comp};
+    const int count = Field<std::int32_t>(comp, Count);
+    const int lines = std::max(1, Field<std::int32_t>(comp, Lines));
+    const int vis_rows = std::clamp(count > 0 ? std::min(count, lines) : lines, 1, 16);
+
+    Rect box{1e9f, 1e9f, -1e9f, -1e9f};
+    const bool have_box = list.VisibleItemsBounds(vis_rows, box);
+    if (have_box) {
+        // Account for the gothic pop-up frame border + top/bottom scroll arrow strips.
+        box.x1 -= 28.0f;
+        box.x2 += 28.0f;
+        box.y1 -= 46.0f;
+        box.y2 += 46.0f;
+        Value sb;
+        if (count > lines && list.MakeScrollBar(sb)) {
+            Rect sb_rect{};
+            if (ScrollBarTrackRect(sb, sb.DisplayObject(), sb_rect)) {
+                box.x1 = std::min(box.x1, sb_rect.x1 - 12.0f);
+                box.x2 = std::max(box.x2, sb_rect.x2 + 18.0f);
+                box.y1 = std::min(box.y1, sb_rect.y1 - 16.0f);
+                box.y2 = std::max(box.y2, sb_rect.y2 + 16.0f);
+            }
+        }
+    } else {
+        const Addr root = list.Root();
+        if (!root || !Shown(root) || !StageBounds(root, box)) {
+            return;
+        }
+        box.x1 -= 8.0f;
+        box.x2 += 8.0f;
+        box.y1 -= 8.0f;
+        box.y2 += 8.0f;
+    }
+
+    const float x = pointer_x.load(std::memory_order_relaxed);
+    const float y = pointer_y.load(std::memory_order_relaxed);
+    const bool inside = (x >= box.x1 && x <= box.x2 && y >= box.y1 && y <= box.y2);
+    if (!inside && click.exchange(false, std::memory_order_relaxed)) {
+        nav_hover_locked.store(false, std::memory_order_relaxed);
+        presses.fetch_or(BackButton(), std::memory_order_relaxed);
+    }
 }
 
 } // namespace BbMenuPointer

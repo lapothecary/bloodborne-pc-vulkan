@@ -52,6 +52,46 @@ struct LocalShadowStaticOpArgs;
 
 namespace Vulkan {
 
+namespace BbDrawBisect {
+extern std::atomic<bool> g_hide_selected;
+extern std::atomic<bool> g_force_twosided_shadow;
+extern std::atomic<bool> g_last_draw_twosided;
+
+struct TorchHandleOverlay {
+    u32 first0{0u};
+    u32 count0{0u};
+    u32 first1{0u};
+    u32 count1{0u};
+};
+
+// Returns two-sided handle sub-slices for verified Bloodborne tapered torches in LocalShadow
+// passes (64..512px depth):
+// - Player Torch & Hunter's Torch (wp_a_1800.partsbnd.dcx, idx=3306):
+//     grip sleeve Y=[-0.225..+0.183] (first=864, cnt=96) + butt cap (first=3240, cnt=66).
+// - Enemy Torches across c1020/c2180/c2600/c2630/c2631/c2632/c4000/c4110 (idx=708):
+//     grip sleeve Z=[-0.139..+0.164] (first=96, cnt=96) + butt cap (first=642, cnt=66).
+// Keeping the full mesh draw Cull=Back preserves complete head+shaft shadows from distant fires
+// while stopping the close burning head (d=0.26..0.55 m) from projecting a huge 60-138 cm cone
+// onto walls; adding only these 54 handle triangles with Cull=None restores a clean, realistic
+// wooden handle shadow right through and behind the fist (11-26 cm @ 3 m wall).
+[[nodiscard]] inline bool LookupTorchHandleLocalShadowOverlay(u32 w, u32 h, bool has_depth,
+                                                              u32 num_indices,
+                                                              TorchHandleOverlay& out) noexcept {
+    if (num_indices != 3306u && num_indices != 708u) [[likely]] {
+        return false;
+    }
+    if (!has_depth || w != h || (w != 64u && w != 128u && w != 256u && w != 512u)) {
+        return false;
+    }
+    if (num_indices == 3306u) {
+        out = {864u, 96u, 3240u, 66u};
+        return true;
+    }
+    out = {96u, 96u, 642u, 66u};
+    return true;
+}
+} // namespace BbDrawBisect
+
 class GraphicsPipeline;
 class Runtime;
 struct BatchedLightStageOverride;
@@ -683,7 +723,35 @@ public:
 #endif
 
 private:
-    void PrepareRenderState(const GraphicsPipeline* pipeline);
+    static constexpr bool IsSceneVfxOrDistortionVs(u64 vs_hash) noexcept {
+        switch (vs_hash) {
+        case 0x000000000934da13ULL: // GXFfxbumpTexture.vpo
+        case 0x000000005dba4ec5ULL: // GXFfxcolorOnly.vpo
+        case 0x0000000050ef54e7ULL: // GXFfxmultiTexture.vpo
+        case 0x0000000089be0747ULL: // GXFfxpointSprite.vpo
+        case 0x00000000ff9ac40bULL: // GXFfxsimpleTexture.vpo
+        case 0x000000007d63e82dULL: // GXFfxsoftBumpTexture.vpo
+        case 0x00000000a54ce70eULL: // GXFfxsoftMultiTexture.vpo
+        case 0x0000000041ae600fULL: // GXFfxsoftTexture.vpo
+        case 0x000000004cd21a0fULL: // GXFfxtessellate(Soft)(Bump)Texture.vpo
+        case 0x000000008b2c5098ULL: // GXFfxtessellateMultiTexture.vpo
+        case 0x00000000c863cbbcULL: // GXFfxtessellatePointSprite.vpo
+        case 0x00000000df0f1658ULL: // GXFfxtessellateQuadLineColorOnly.vpo
+        case 0x00000000d2a80d7aULL: // GXFfxtessellateSoftMultiTexture.vpo
+        case 0x000000004dde1a10ULL: // GXFfxtessellateTexture.vpo
+        case 0x00000000e8b6cda1ULL: // GXFfxtessellateTracerBumpTexture.vpo
+        case 0x000000002cdb6271ULL: // GXFfxtessellateTracerTexture.vpo
+        case 0x000000004d803411ULL: // GXFfxtexture.vpo
+        case 0x0000000065dd13b5ULL: // GXFfxdistortion.vpo (3D fire heat haze)
+        case 0x000000000ed5d637ULL: // VS_VFX_OptStandardParticle.vpo
+        case 0x00000000073ddffcULL: // VS_VFX_SparkParticle.vpo
+        case 0x0000000016e3fa9fULL: // VS_VFX_StandardParticle.vpo
+            return true;
+        default:
+            return false;
+        }
+    }
+    void PrepareRenderState(const GraphicsPipeline* pipeline, bool is_indirect = false);
     RenderState BeginRendering(const GraphicsPipeline* pipeline, u8 secondary_mode = 0u);
     RenderState BeginRenderingFull(const GraphicsPipeline* pipeline);
     /// The upscaler's redirection of the pass's targets to its output-size images.
@@ -1007,6 +1075,9 @@ private:
     /// Zero-`Gcn::Regs` overload for `NativeStreamConsumer` (same F9 HUD & profiler parity).
     void MarkPassDirect(const GraphicsPipeline* pipeline, const RenderState& state,
                         bool will_begin, u32 num_indices, u32 num_instances);
+    bool CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const RenderState* state,
+                              u32 num_indices, u32 num_instances) noexcept;
+    void FinalizeDebugDrawBisectFrame() noexcept;
     void BindVertexBuffers(const GraphicsPipeline* pipeline,
                            const PreparedDraw* prepared = nullptr);
     void BindIndexBuffer(u32 index_offset = 0);
@@ -1853,8 +1924,36 @@ private:
     std::unique_ptr<NativeSsr> native_ssr; ///< Native Vulkan 1.3 Compute Hi-Z SSR (pre-VFX current-frame)
     NativeSsrInputs native_ssr_inputs{};   ///< G-Buffer/IBL views & cbSceneParam captured on ps_3fe9e964
     void MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline, const RenderState& state);
-    bool heat_haze_capture_armed = false; ///< Armed after GXLightComposite; captures pre-VFX HDR right before first GXFfx particle draw
-    void MaybeCapturePreVfxHdr(const GraphicsPipeline* pipeline, const RenderState& state);
+    struct DbgBisectMeshKey {
+        u64 vs = 0;
+        u64 ps = 0;
+        u32 idx_cnt = 0;
+        u32 inst_cnt = 1;
+        u16 w = 0;
+        u16 h = 0;
+        u8 mrt = 0;
+        u8 cull = 0;
+    };
+    struct DbgShadowSeenEntry {
+        u32 idx_cnt = 0;
+        u16 res = 0;
+        u8 is_csm = 0;
+        u8 cull = 0;
+        u64 vs = 0;
+        u64 ps = 0;
+    };
+    static constexpr u32 kMaxDbgBisectKeys = 1024u;
+    static constexpr u32 kMaxDbgShadowSeen = 2048u;
+    int dbg_bisect_last_filter = -1;
+    bool dbg_bisect_frozen = false;
+    u32 dbg_bisect_table_count = 0;
+    u32 dbg_bisect_live_count = 0;
+    u32 dbg_bisect_shadow_count = 0;
+    u32 dbg_bisect_logged_count = 0;
+    bool dbg_bisect_log_frame = false;
+    std::array<DbgBisectMeshKey, kMaxDbgBisectKeys> dbg_bisect_table{};
+    std::array<DbgBisectMeshKey, kMaxDbgBisectKeys> dbg_bisect_live{};
+    std::array<DbgShadowSeenEntry, kMaxDbgShadowSeen> dbg_bisect_shadow_seen{};
     std::unique_ptr<class VsmBlurBatcher> vsm_blur_batcher; ///< Pack #4 v2: Deferred Single-Wave Compute VSM blur batcher
     std::unique_ptr<class BilateralBlurCompute> bilateral_blur; ///< Pack #3: Compute + LDS 12-tap bilateral shadow blur (ps_11ffdfb5)
     std::unique_ptr<class NativeAo> native_ao; ///< Full-Resolution Native Vulkan 1.3 Compute AO (VBAO / XeGTAO)

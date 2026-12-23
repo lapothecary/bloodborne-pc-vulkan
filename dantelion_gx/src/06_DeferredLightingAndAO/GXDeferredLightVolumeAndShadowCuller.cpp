@@ -2045,7 +2045,8 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
     const uint32_t vpW = *reinterpret_cast<const uint32_t*>(pCam + 0x5c);
     const uint32_t vpH = *reinterpret_cast<const uint32_t*>(pCam + 0x60);
     const float fovY   = *reinterpret_cast<const float*>(pCam + 0x50);
-    if (faceType == 6u || vpW != vpH || (vpW != 512u && vpW != 256u && vpW != 128u) ||
+    if (faceType == 6u || vpW != vpH ||
+        (vpW != 512u && vpW != 256u && vpW != 128u && vpW != 64u) ||
         std::fabs(fovY - 1.5707963f) > 0.05f) {
         return false;
     }

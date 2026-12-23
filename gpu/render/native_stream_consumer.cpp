@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "bbport_settings.h"
 #include "buffers/direct_buffers.h"
 #include "cp/cp_diagnostics.h"
 #include "render/cpu2_opt.h"
@@ -1024,11 +1025,22 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                         r.upscaler->OnSceneColor(r.cb_descs[0].first);
                         const auto* cds = DirectStates::GetCompiledDepthStencilDyn(pipe_pay.ds_id);
                         const bool dw = cds ? cds->depth_write_enable : false;
+                        const auto* vs_st = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+                        const bool is_vfx_vs =
+                            vs_st && Rasterizer::IsSceneVfxOrDistortionVs(vs_st->pgm_hash);
                         if (gkey.blend_controls[0].enable && !dw &&
-                            (num_indices > 6u || num_instances > 1u)) {
-                            r.upscaler->OnBlendedSceneDraw();
-                        } else if (num_indices <= 6u && num_instances <= 1u) {
-                            r.upscaler->OnSceneComposite();
+                            (num_indices == 0u || num_indices > 6u || num_instances > 1u ||
+                             is_vfx_vs)) {
+                            if (r.upscaler->OnBlendedSceneDraw()) {
+                                r.begin_memo.valid = false;
+                                r.last_begin_memo_hit = false;
+                            }
+                        } else if (!BbSettings::NativePostFxActive() && !is_vfx_vs &&
+                                   num_indices > 0u && num_indices <= 6u && num_instances <= 1u) {
+                            if (r.upscaler->OnSceneComposite()) {
+                                r.begin_memo.valid = false;
+                                r.last_begin_memo_hit = false;
+                            }
                         }
                     }
                 }
@@ -1332,6 +1344,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             }
             {
                 BB_SECTION(BDrawEmit);
+                if (!r.CheckDebugDrawBisect(pipeline, active_state, num_indices, num_instances)) [[likely]] {
                 const vk::Pipeline handle = pipeline->Handle();
                 const u64 cur_epoch = r.scheduler.DescriptorStateEpoch();
                 const bool need_bind_pipeline =
@@ -1342,6 +1355,25 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 u32 q_slot = 0u;
                 const bool has_occ_query =
                     is_indexed && r.TryAllocateSceneOccQuery(occ_handoff, occ_pool, q_slot);
+                const bool dbg_twosided =
+                    BbDrawBisect::g_last_draw_twosided.load(std::memory_order_relaxed);
+                BbDrawBisect::TorchHandleOverlay torch_ov{};
+                const bool has_torch_ov =
+                    is_indexed && !dbg_twosided && active_state &&
+                    BbDrawBisect::LookupTorchHandleLocalShadowOverlay(
+                        active_state->width, active_state->height,
+                        active_state->depth_stencil_attachment.has_depth, num_indices, torch_ov);
+                const vk::CullModeFlags dbg_restore_cull =
+                    (dbg_twosided || has_torch_ov)
+                        ? r.scheduler.GetDynamicState().CurrentCullMode()
+                        : vk::CullModeFlags{};
+                const bool dbg_toggle_cull =
+                    dbg_twosided && (dbg_restore_cull != vk::CullModeFlagBits::eNone);
+                if (dbg_toggle_cull) [[unlikely]] {
+                    r.scheduler.Record([](vk::CommandBuffer cmdbuf) {
+                        cmdbuf.setCullMode(vk::CullModeFlagBits::eNone);
+                    });
+                }
                 if (is_indexed) {
                     if (has_occ_query) {
                         r.scheduler.Record([handle, need_bind_pipeline, occ_pool, q_slot,
@@ -1382,6 +1414,23 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                             cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
                         });
                     }
+                }
+                if (has_torch_ov && dbg_restore_cull != vk::CullModeFlagBits::eNone) [[unlikely]] {
+                    r.scheduler.Record([torch_ov, num_instances, first_vertex, first_instance,
+                                        dbg_restore_cull](vk::CommandBuffer cmdbuf) {
+                        cmdbuf.setCullMode(vk::CullModeFlagBits::eNone);
+                        cmdbuf.drawIndexed(torch_ov.count0, num_instances, torch_ov.first0,
+                                           s32(first_vertex), first_instance);
+                        cmdbuf.drawIndexed(torch_ov.count1, num_instances, torch_ov.first1,
+                                           s32(first_vertex), first_instance);
+                        cmdbuf.setCullMode(dbg_restore_cull);
+                    });
+                }
+                if (dbg_toggle_cull) [[unlikely]] {
+                    r.scheduler.Record([dbg_restore_cull](vk::CommandBuffer cmdbuf) {
+                        cmdbuf.setCullMode(dbg_restore_cull);
+                    });
+                }
                 }
             }
             }
@@ -2327,11 +2376,19 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 r.upscaler->OnSceneColor(r.cb_descs[0].first);
                 const auto* cds = DirectStates::GetCompiledDepthStencilDyn(n_ds_id);
                 const bool dw = cds ? cds->depth_write_enable : false;
+                const bool is_vfx_vs = Rasterizer::IsSceneVfxOrDistortionVs(vs_info.pgm_hash);
                 if (gkey.blend_controls[0].enable && !dw &&
-                    (num_indices > 6u || num_instances > 1u)) {
-                    r.upscaler->OnBlendedSceneDraw();
-                } else if (num_indices <= 6u && num_instances <= 1u) {
-                    r.upscaler->OnSceneComposite();
+                    (num_indices == 0u || num_indices > 6u || num_instances > 1u || is_vfx_vs)) {
+                    if (r.upscaler->OnBlendedSceneDraw()) {
+                        r.begin_memo.valid = false;
+                        r.last_begin_memo_hit = false;
+                    }
+                } else if (!BbSettings::NativePostFxActive() && !is_vfx_vs && num_indices > 0u &&
+                           num_indices <= 6u && num_instances <= 1u) {
+                    if (r.upscaler->OnSceneComposite()) {
+                        r.begin_memo.valid = false;
+                        r.last_begin_memo_hit = false;
+                    }
                 }
             }
         }
@@ -2626,6 +2683,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     }
     {
         BB_SECTION(BDrawEmit);
+        if (!r.CheckDebugDrawBisect(pipeline, active_state, num_indices, num_instances)) [[likely]] {
         const vk::Pipeline handle = pipeline->Handle();
         const u64 cur_epoch = r.scheduler.DescriptorStateEpoch();
         const bool need_bind_pipeline =
@@ -2636,6 +2694,24 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         u32 q_slot = 0u;
         const bool has_occ_query =
             is_indexed && r.TryAllocateSceneOccQuery(occ_handoff, occ_pool, q_slot);
+        const bool dbg_twosided =
+            BbDrawBisect::g_last_draw_twosided.load(std::memory_order_relaxed);
+        BbDrawBisect::TorchHandleOverlay torch_ov{};
+        const bool has_torch_ov =
+            is_indexed && !dbg_twosided && active_state &&
+            BbDrawBisect::LookupTorchHandleLocalShadowOverlay(
+                active_state->width, active_state->height,
+                active_state->depth_stencil_attachment.has_depth, num_indices, torch_ov);
+        const vk::CullModeFlags dbg_restore_cull =
+            (dbg_twosided || has_torch_ov) ? r.scheduler.GetDynamicState().CurrentCullMode()
+                                           : vk::CullModeFlags{};
+        const bool dbg_toggle_cull =
+            dbg_twosided && (dbg_restore_cull != vk::CullModeFlagBits::eNone);
+        if (dbg_toggle_cull) [[unlikely]] {
+            r.scheduler.Record([](vk::CommandBuffer cmdbuf) {
+                cmdbuf.setCullMode(vk::CullModeFlagBits::eNone);
+            });
+        }
         if (is_indexed) {
             if (has_occ_query) {
                 r.scheduler.Record([handle, need_bind_pipeline, occ_pool, q_slot, num_indices,
@@ -2676,6 +2752,23 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                     cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
                 });
             }
+        }
+        if (has_torch_ov && dbg_restore_cull != vk::CullModeFlagBits::eNone) [[unlikely]] {
+            r.scheduler.Record([torch_ov, num_instances, first_vertex, first_instance,
+                                dbg_restore_cull](vk::CommandBuffer cmdbuf) {
+                cmdbuf.setCullMode(vk::CullModeFlagBits::eNone);
+                cmdbuf.drawIndexed(torch_ov.count0, num_instances, torch_ov.first0,
+                                   s32(first_vertex), first_instance);
+                cmdbuf.drawIndexed(torch_ov.count1, num_instances, torch_ov.first1,
+                                   s32(first_vertex), first_instance);
+                cmdbuf.setCullMode(dbg_restore_cull);
+            });
+        }
+        if (dbg_toggle_cull) [[unlikely]] {
+            r.scheduler.Record([dbg_restore_cull](vk::CommandBuffer cmdbuf) {
+                cmdbuf.setCullMode(dbg_restore_cull);
+            });
+        }
         }
     }
     }

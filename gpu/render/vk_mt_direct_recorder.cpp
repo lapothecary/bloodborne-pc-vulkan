@@ -33,6 +33,7 @@
 #include "render/gcn_to_vk.h"
 #include "render/pipeline.h"
 #include "render/rasterizer.h"
+#include "render/vk_fire_heat_haze.h"
 #include "render/scheduler.h"
 #include "render/vk_frame_capture.h"
 #include "render/vk_indirect_guard.h"
@@ -800,6 +801,7 @@ struct VkMtDirectRecorder::WorkerCompileScratch {
         u8 num_sampled_rt_refs{0};
         u8 num_uav_indirect_refs{0};
         u8 motion_slot{0xFFu};
+        u8 scene_color_submode{0u};
         std::array<MtCompletedPassMeta::SampledRtRef, MtCompletedPassMeta::kMaxSampledRts>
             sampled_rt_refs{};
         std::array<MtCompletedPassMeta::UavIndirectRef, MtCompletedPassMeta::kMaxUavIndirectRefs>
@@ -2894,18 +2896,22 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         return env && env[0] == '1';
     }();
 
-    const auto calc_scene_color_submode = [](bool is_scene_color,
-                                             const Gcn::Regs& regs) noexcept -> u8 {
+    const auto calc_scene_color_submode = [](bool is_scene_color, const Gcn::Regs& regs,
+                                             bool is_indirect, u64 vs_hash) noexcept -> u8 {
         if (!is_scene_color) {
             return 0u;
         }
         const u32 num_inst = regs.num_instances.NumInstances();
-        if (regs.num_indices > 0u && regs.num_indices <= 6u && num_inst <= 1u) {
-            return 2u; // Fullscreen composite quad -> NoteComposite on Stage B
-        }
+        const bool is_vfx_vs = Rasterizer::IsSceneVfxOrDistortionVs(vs_hash);
         if (regs.blend_control[0].enable && !regs.color_buffers[0].info.blend_bypass &&
-            !regs.depth_control.depth_write_enable) {
-            return 1u; // Blended 3D transparent draw -> NoteTransparentPass on Stage B
+            !regs.depth_control.depth_write_enable &&
+            (is_indirect || regs.num_indices == 0u || regs.num_indices > 6u || num_inst > 1u ||
+             is_vfx_vs)) {
+            return 1u; // Blended 3D transparent / VFX draw -> OnBlendedSceneDraw on Stage B
+        }
+        if (!is_indirect && !is_vfx_vs && regs.num_indices > 0u && regs.num_indices <= 6u &&
+            num_inst <= 1u) {
+            return 2u; // Fullscreen composite quad -> OnSceneComposite on Stage B
         }
         return 0u;
     };
@@ -3016,8 +3022,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                 bool need_new_subpass = !seen_draw || force_new_subpass;
                 if (seen_draw && !need_new_subpass) {
                     const auto& prev_sp = scratch.subpass_plans.back();
-                    const u8 next_sc_submode =
-                        calc_scene_color_submode(prev_sp.target_summary.is_scene_color, sregs);
+                    const u8 next_sc_submode = calc_scene_color_submode(
+                        prev_sp.target_summary.is_scene_color, sregs, dp.is_indirect, vs_hash);
                     const bool sc_transition =
                         (prev_sp.scene_color_submode == 0u && next_sc_submode == 1u) ||
                         (prev_sp.scene_color_submode != 2u && next_sc_submode == 2u) ||
@@ -3092,7 +3098,8 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                     plan.db_uid = scan_db_uid;
                     plan.writes_depth = cur_writes_depth;
                     plan.writes_stencil = cur_writes_stencil;
-                    plan.scene_color_submode = calc_scene_color_submode(ts.is_scene_color, sregs);
+                    plan.scene_color_submode =
+                        calc_scene_color_submode(ts.is_scene_color, sregs, dp.is_indirect, vs_hash);
                     plan.CaptureRegs(sregs);
                     const auto sp_idx = static_cast<u32>(scratch.subpass_plans.size());
                     scratch.subpass_plans.push_back(plan);
@@ -3251,6 +3258,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         sp.num_sampled_rt_refs = cur_num_sampled_rts;
         sp.num_uav_indirect_refs = cur_num_uav_indirect_refs;
         sp.motion_slot = cur_motion_slot;
+        sp.scene_color_submode = plan.scene_color_submode;
         sp.sampled_rt_refs = cur_sampled_rts;
         sp.uav_indirect_refs = cur_uav_indirect_refs;
         scratch.sealed_subpasses.push_back(sp);
@@ -3311,11 +3319,17 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         u8 m = 0;
         if (BbSettings::EffectiveAoMode() >= 2)                       m |= 0x01u;
         if (sq >= 2 && settings.contact_shadows.load(std::memory_order_relaxed)) m |= 0x02u;
+        static const bool native_sh_on = []() noexcept {
+            const char* e = std::getenv("BB_NATIVE_SHADERS");
+            return !e || e[0] != '0';
+        }();
+        const int dyn_sh_mode = BbSettings::EffectiveDynamicShadowsMode();
+        if (dyn_sh_mode >= 1 && native_sh_on)                         m |= 0x04u;
         if (settings.true_black_hdr.load(std::memory_order_relaxed))  m |= 0x08u;
         if (sq >= 2 && settings.pcss_shadows.load(std::memory_order_relaxed))    m |= 0x10u;
         if (settings.ssgi_enabled.load(std::memory_order_relaxed))    m |= 0x20u;
         if (sq == 0)                                                  m |= 0x40u;
-        if (BbSettings::EffectiveDynamicShadowsMode() >= 2)           m |= 0x80u;
+        if (dyn_sh_mode >= 2)                                         m |= 0x80u;
         return m;
     }();
     const u8 mb_mask = []() noexcept -> u8 {
@@ -4007,6 +4021,18 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                             ? (rregs.index_base_address.Address<VAddr>() +
                                u64(dp.start_index) * idx_sz)
                             : VAddr{0};
+                    if (!dp.is_indirect && ps_stage &&
+                        FireHeatHazeTracker::IsTrackedDraw(vs_stage->pgm_hash,
+                                                           ps_stage->pgm_hash) &&
+                        FireHeatHazeTracker::Active()) [[unlikely]] {
+                        FireHeatHazeTracker::Get().InspectDraw(
+                            vs_stage->pgm_hash, ps_stage->pgm_hash, rregs.num_indices,
+                            vertex_offset, rregs.num_instances.NumInstances(), instance_offset,
+                            dp.is_indexed, ib_addr, index16,
+                            (rregs.enable_primitive_restart & 1u) != 0u,
+                            rregs.primitive_restart_index, vb_attrs, vb_bindings, guest_vbs,
+                            nullptr, 0ULL, nullptr);
+                    }
                     const u64 ib_bytes = dp.is_indexed ? (u64(rregs.num_indices) * idx_sz) : 0ULL;
                     vk::Buffer ib_buf{};
                     u64 ib_off = 0;
@@ -4619,6 +4645,25 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                             [cmd = w.active_cmdbuf](auto&& fn) { fn(cmd); });
                     }
 
+                    const auto* mt_ps_stage = pso->GetStages()[u32(Shader::SwStage::Fragment)];
+                    if (mt_ps_stage && mt_ps_stage->pgm_hash == 0x000000000150b093ULL &&
+                        vs_stage->pgm_hash == 0x0000000065dd13b5ULL &&
+                        !BbSettings::Get().fire_heat_haze.load(std::memory_order_relaxed))
+                        [[unlikely]] {
+                        continue;
+                    }
+
+                    BbDrawBisect::TorchHandleOverlay mt_torch_ov{};
+                    const bool mt_has_torch_ov =
+                        dp.is_indexed && !dp.is_indirect &&
+                        BbDrawBisect::LookupTorchHandleLocalShadowOverlay(
+                            static_cast<u32>(rregs.screen_scissor.bottom_right_x),
+                            static_cast<u32>(rregs.screen_scissor.bottom_right_y),
+                            pso->GetGraphicsKey().z_format != Gcn::DepthBuffer::ZFormat::Invalid,
+                            static_cast<u32>(rregs.num_indices), mt_torch_ov);
+                    const vk::CullModeFlags mt_restore_cull =
+                        mt_has_torch_ov ? w.dyn_state.CurrentCullMode() : vk::CullModeFlags{};
+
                     if (dp.is_indirect) {
                         if (dp.is_indexed) {
                             w.active_cmdbuf.drawIndexedIndirect(ind_buf, ind_off, 1u, 20u);
@@ -4646,6 +4691,19 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
                             w.active_cmdbuf.draw(rregs.num_indices, num_instances, vertex_offset,
                                                  instance_offset);
                         }
+                    }
+                    if (mt_has_torch_ov && mt_restore_cull != vk::CullModeFlagBits::eNone)
+                        [[unlikely]] {
+                        w.active_cmdbuf.setCullMode(vk::CullModeFlagBits::eNone);
+                        w.active_cmdbuf.drawIndexed(mt_torch_ov.count0, num_instances,
+                                                    mt_torch_ov.first0,
+                                                    static_cast<s32>(vertex_offset),
+                                                    instance_offset);
+                        w.active_cmdbuf.drawIndexed(mt_torch_ov.count1, num_instances,
+                                                    mt_torch_ov.first1,
+                                                    static_cast<s32>(vertex_offset),
+                                                    instance_offset);
+                        w.active_cmdbuf.setCullMode(mt_restore_cull);
                     }
                     ++w.recorded_draws;
                     if (IsSfxFireDumpActive()) {
@@ -4727,6 +4785,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
         pub_meta.num_sampled_rt_refs = sp.num_sampled_rt_refs;
         pub_meta.num_uav_indirect_refs = sp.num_uav_indirect_refs;
         pub_meta.motion_slot = sp.motion_slot;
+        pub_meta.scene_color_submode = sp.scene_color_submode;
         if (sp.num_sampled_rt_refs != 0u) {
             pub_meta.sampled_rt_refs = sp.sampled_rt_refs;
         }

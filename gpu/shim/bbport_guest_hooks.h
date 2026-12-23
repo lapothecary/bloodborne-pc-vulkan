@@ -60,4 +60,21 @@ void SnapCameraPivot() noexcept;
 /// Arms an exact camera angle snap (degrees, matching `[Loc]` telemetry) for the next few
 /// `ChrExFollowCam::Update` frames (used by offline Coordinate Teleport; zero cost when idle).
 void SnapCameraAnglesDeg(float yaw_deg, float pitch_deg) noexcept;
+
+/// Snapshot entry for the live Point Light Inspector in Insert -> Developer Debug (0 cost when OFF).
+struct PointLightInspectEntry {
+    std::uint64_t key = 0;
+    float pos[3]{0.0f, 0.0f, 0.0f};
+    float d_player = 0.0f;
+    float horiz_d = 0.0f;
+    float dy = 0.0f;
+    float radius = 0.0f;
+    float rgb[3]{0.0f, 0.0f, 0.0f};
+    float luma = 0.0f;
+    std::uint8_t is_warm = 0;
+    std::uint8_t kind = 0; // 0 = NativeShadow, 1 = Promoted, 2 = Unshadowed/Skipped
+    std::uint8_t muted = 0;
+    char status[24]{};
+};
+std::size_t GetPointLightInspectSnapshot(PointLightInspectEntry* out, std::size_t cap) noexcept;
 } // namespace BbGuestHooks

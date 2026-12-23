@@ -16,9 +16,8 @@ layout(set = 0, binding = 3, std430) readonly buffer ExposureStateBuffer {
     float target_exposure;
     uint initialized;
 } exp_state;
-layout(set = 0, binding = 4) uniform texture2D opaque_hdr_tex;
-layout(set = 0, binding = 5) uniform texture2D raw_hdr_tex;
-layout(set = 0, binding = 6, std430) buffer HistogramBuffer {
+layout(set = 0, binding = 4) uniform texture2D raw_hdr_tex;
+layout(set = 0, binding = 5, std430) buffer HistogramBuffer {
     uint bins[256];
 } hist_buf;
 
@@ -33,7 +32,7 @@ layout(push_constant) uniform BloomDownPush {
     float knee;
     float luma_gamma;
     float remap_factor;
-    uint flags; // bit0=is_prefilter, bit1=auto_exp_on, bit2=use_opaque_diff, bit3=fused_hist, bit4=hist_every_px, bit5=same_raw_src
+    uint flags; // bit0=is_prefilter, bit1=auto_exp_on, bit2=unused, bit3=fused_hist, bit4=hist_every_px, bit5=same_raw_src
     float min_log_lum;
     float inv_log_lum_range;
     float meter_min_x;
@@ -83,9 +82,8 @@ mediump vec3 PrefilterSample(mediump vec3 raw_rgb, float exp_scale) {
     return max(out_c, vec3(0.0));
 }
 
-mediump vec4 SampleSrc4(vec2 uv) {
-    const mediump vec4 s = textureLod(sampler2D(src_tex, linear_samp), uv, 0.0);
-    return vec4(max(s.rgb, vec3(0.0)), clamp(s.a, 0.0, 1.0));
+mediump vec3 SampleSrc3(vec2 uv) {
+    return max(textureLod(sampler2D(src_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
 }
 
 void main() {
@@ -107,23 +105,22 @@ void main() {
         //  f . g . h
         //  . i . j .
         //  k . l . m
-        mediump vec4 a4 = SampleSrc4(uv + texel * vec2(-2.0, -2.0));
-        mediump vec4 b4 = SampleSrc4(uv + texel * vec2( 0.0, -2.0));
-        mediump vec4 c4 = SampleSrc4(uv + texel * vec2( 2.0, -2.0));
-        mediump vec4 d4 = SampleSrc4(uv + texel * vec2(-1.0, -1.0));
-        mediump vec4 e4 = SampleSrc4(uv + texel * vec2( 1.0, -1.0));
-        mediump vec4 f4 = SampleSrc4(uv + texel * vec2(-2.0,  0.0));
-        mediump vec4 g4 = SampleSrc4(uv);
-        mediump vec4 h4 = SampleSrc4(uv + texel * vec2( 2.0,  0.0));
-        mediump vec4 i4 = SampleSrc4(uv + texel * vec2(-1.0,  1.0));
-        mediump vec4 j4 = SampleSrc4(uv + texel * vec2( 1.0,  1.0));
-        mediump vec4 k4 = SampleSrc4(uv + texel * vec2(-2.0,  2.0));
-        mediump vec4 l4 = SampleSrc4(uv + texel * vec2( 0.0,  2.0));
-        mediump vec4 m4 = SampleSrc4(uv + texel * vec2( 2.0,  2.0));
+        mediump vec3 a3 = SampleSrc3(uv + texel * vec2(-2.0, -2.0));
+        mediump vec3 b3 = SampleSrc3(uv + texel * vec2( 0.0, -2.0));
+        mediump vec3 c3 = SampleSrc3(uv + texel * vec2( 2.0, -2.0));
+        mediump vec3 d3 = SampleSrc3(uv + texel * vec2(-1.0, -1.0));
+        mediump vec3 e3 = SampleSrc3(uv + texel * vec2( 1.0, -1.0));
+        mediump vec3 f3 = SampleSrc3(uv + texel * vec2(-2.0,  0.0));
+        mediump vec3 g3 = SampleSrc3(uv);
+        mediump vec3 h3 = SampleSrc3(uv + texel * vec2( 2.0,  0.0));
+        mediump vec3 i3 = SampleSrc3(uv + texel * vec2(-1.0,  1.0));
+        mediump vec3 j3 = SampleSrc3(uv + texel * vec2( 1.0,  1.0));
+        mediump vec3 k3 = SampleSrc3(uv + texel * vec2(-2.0,  2.0));
+        mediump vec3 l3 = SampleSrc3(uv + texel * vec2( 0.0,  2.0));
+        mediump vec3 m3 = SampleSrc3(uv + texel * vec2( 2.0,  2.0));
 
         mediump vec3 result;
-        mediump float fire_a = 0.0;
-        vec3 hist_rgb = vec3(g4.rgb);
+        vec3 hist_rgb = vec3(g3);
         if ((pc.flags & 1u) != 0u) {
             const bool auto_on = (pc.flags & 2u) != 0u;
             const float exposure = (auto_on && exp_state.initialized != 0u)
@@ -131,19 +128,19 @@ void main() {
                                        : pc.manual_exposure;
             const float exp_scale = exposure * pc.inv_scene_lum_scale;
 
-            mediump vec3 a = PrefilterSample(a4.rgb, exp_scale);
-            mediump vec3 b = PrefilterSample(b4.rgb, exp_scale);
-            mediump vec3 c = PrefilterSample(c4.rgb, exp_scale);
-            mediump vec3 d = PrefilterSample(d4.rgb, exp_scale);
-            mediump vec3 e = PrefilterSample(e4.rgb, exp_scale);
-            mediump vec3 f = PrefilterSample(f4.rgb, exp_scale);
-            mediump vec3 g = PrefilterSample(g4.rgb, exp_scale);
-            mediump vec3 h = PrefilterSample(h4.rgb, exp_scale);
-            mediump vec3 i = PrefilterSample(i4.rgb, exp_scale);
-            mediump vec3 j = PrefilterSample(j4.rgb, exp_scale);
-            mediump vec3 k = PrefilterSample(k4.rgb, exp_scale);
-            mediump vec3 l = PrefilterSample(l4.rgb, exp_scale);
-            mediump vec3 m = PrefilterSample(m4.rgb, exp_scale);
+            mediump vec3 a = PrefilterSample(a3, exp_scale);
+            mediump vec3 b = PrefilterSample(b3, exp_scale);
+            mediump vec3 c = PrefilterSample(c3, exp_scale);
+            mediump vec3 d = PrefilterSample(d3, exp_scale);
+            mediump vec3 e = PrefilterSample(e3, exp_scale);
+            mediump vec3 f = PrefilterSample(f3, exp_scale);
+            mediump vec3 g = PrefilterSample(g3, exp_scale);
+            mediump vec3 h = PrefilterSample(h3, exp_scale);
+            mediump vec3 i = PrefilterSample(i3, exp_scale);
+            mediump vec3 j = PrefilterSample(j3, exp_scale);
+            mediump vec3 k = PrefilterSample(k3, exp_scale);
+            mediump vec3 l = PrefilterSample(l3, exp_scale);
+            mediump vec3 m = PrefilterSample(m3, exp_scale);
 
             // Pure energy-conserving 13-tap Jimenez linear average (exact PS4 Yebis2 parity:
             // ps_4eb5a42f.frag uses no Karis damping because hyperbolic RemapFactor already
@@ -154,50 +151,17 @@ void main() {
                    + (b + f + h + l) * 0.0625
                    + (d + e + i + j) * 0.125;
 
-            // Pure GXFfx Fire Emission mask in .a (post-VFX raw HDR minus pre-VFX opaque HDR):
-            // Wet cobblestones, golden floor reflections, armor & walls are identical in both -> 0.0!
-            if ((pc.flags & 4u) != 0u) {
-                const mediump vec3 cur_raw = ((pc.flags & 32u) != 0u)
-                    ? g4.rgb
-                    : max(textureLod(sampler2D(raw_hdr_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
-                hist_rgb = vec3(cur_raw);
-                // Two-stage exact mathematical early-out:
-                // 1) Since op_max >= 0, fire_delta.r <= cur_raw.r * exp_scale.
-                // 2) Since op_max >= op0, fire_delta.r <= max(cur_raw.r - op0.r * 1.18, 0) * exp_scale;
-                //    if center diff <= 0.30, smoothstep(0.30, 2.00, fire_delta.r) is strictly 0.0,
-                //    skipping 4 neighbor opaque_hdr fetches across >98% of sky/walls/cobblestones.
-                if (float(cur_raw.r) * exp_scale > 0.28) {
-                    const mediump vec3 op0 = max(textureLod(sampler2D(opaque_hdr_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
-                    const mediump float d0_r = max(float(cur_raw.r) - float(op0.r) * 1.18, 0.0) * exp_scale;
-                    if (d0_r > 0.30) {
-                        const vec2 o_px = vec2(pc.inv_src_w, pc.inv_src_h) * 2.5;
-                        mediump vec3 op_max = op0;
-                        op_max = max(op_max, textureLod(sampler2D(opaque_hdr_tex, linear_samp), uv + vec2( o_px.x, 0.0), 0.0).rgb);
-                        op_max = max(op_max, textureLod(sampler2D(opaque_hdr_tex, linear_samp), uv + vec2(-o_px.x, 0.0), 0.0).rgb);
-                        op_max = max(op_max, textureLod(sampler2D(opaque_hdr_tex, linear_samp), uv + vec2(0.0,  o_px.y), 0.0).rgb);
-                        op_max = max(op_max, textureLod(sampler2D(opaque_hdr_tex, linear_samp), uv + vec2(0.0, -o_px.y), 0.0).rgb);
-                        const mediump vec3 fire_delta = max(vec3(cur_raw) - vec3(op_max) * 1.18, vec3(0.0)) * exp_scale;
-                        // Require orange/yellow fire blackbody spectrum (G/R >= ~0.16..0.32) so pure
-                        // crimson HDR blood bursts (Vicar Amelia / Visceral Attacks, G/R ~ 0.03)
-                        // never falsely trigger convective fire heat haze.
-                        const mediump float gr_ratio = fire_delta.g / max(fire_delta.r, 0.02);
-                        const mediump float f_warm = smoothstep(1.30, 2.25, fire_delta.r / max(fire_delta.b, 0.02)) *
-                                                     smoothstep(1.00, 1.28, fire_delta.r / max(fire_delta.g, 0.02)) *
-                                                     smoothstep(0.14, 0.30, gr_ratio);
-                        fire_a = clamp(smoothstep(0.30, 2.00, fire_delta.r) * f_warm, 0.0, 1.0);
-                    }
-                }
+            if (do_hist && (pc.flags & 32u) == 0u) {
+                hist_rgb = max(textureLod(sampler2D(raw_hdr_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
             }
         } else {
-            const mediump vec4 r4 = g4 * 0.125
-                          + (a4 + c4 + k4 + m4) * 0.03125
-                          + (b4 + f4 + h4 + l4) * 0.0625
-                          + (d4 + e4 + i4 + j4) * 0.125;
-            result = r4.rgb;
-            fire_a = clamp(r4.a, 0.0, 1.0);
+            result = g3 * 0.125
+                   + (a3 + c3 + k3 + m3) * 0.03125
+                   + (b3 + f3 + h3 + l3) * 0.0625
+                   + (d3 + e3 + i3 + j3) * 0.125;
         }
 
-        imageStore(dst_img, ivec2(px), vec4(max(result, vec3(0.0)), fire_a));
+        imageStore(dst_img, ivec2(px), vec4(max(result, vec3(0.0)), 0.0));
 
         // Phase 3 Step 3.1: Fused 256-bin Auto-Exposure Histogram (stride 4 on full-res:
         // every pixel on quarter-res mip 0, or stride 2 on half-res mip 0).

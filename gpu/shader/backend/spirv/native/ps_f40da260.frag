@@ -225,6 +225,9 @@ float eval_cube_vsm(uint base, vec3 pos_v, vec3 N, float NdotL) {
         float vis = eval_cube_depth_pcss(pos_v, sv, N, NdotL, far_d);
         return s_dens * (-1.0 + vis) + 1.0;
     }
+    if ((fx_bits & 0x04u) != 0u) {
+        sv = g_v2w0 * sv.x + g_v2w1 * sv.y + g_v2w2 * sv.z;
+    }
     // Single clean hardware-filtered fetch on Bloodborne's 13-tap Gaussian-blurred VSM cubemap
     // with half-texel UV clamping (prevents SS_WrapLinear from wrapping across Color2DArray face
     // borders into the opposite 90-degree edge, eliminating the 1-px bright shadow seam, #50) and

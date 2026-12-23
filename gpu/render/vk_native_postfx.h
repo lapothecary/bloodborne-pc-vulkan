@@ -20,6 +20,7 @@ class TextureCache;
 namespace Vulkan {
 
 class AsyncComputeQueue;
+class CameraMotion;
 class Instance;
 class Runtime;
 class Scheduler;
@@ -43,14 +44,8 @@ public:
     /// (which includes Water Pass `0x1b`/`0x1c` depth writes, unlike FromSoftware's pre-water depth
     /// copy `viewBytes + 0xf48` that leaves skybox depth on Rom's Moonside Lake water).
     bool Execute(const BbCp::DirectVk::NativePostProcessArgs& args, TemporalUpscaler* upscaler,
-                 VideoCore::ImageId live_scene_depth_id = {}, u64 live_scene_depth_uid = 0u);
-
-    /// Captures a half-res snapshot of the pre-VFX HDR scene right before the first GXFfx particle
-    /// draw (after opaque deferred lighting, skybox, Sun/Moon, and forward geometry) so Fire Heat
-    /// Haze isolates 100% pure GXFfx fire emission and NEVER triggers on the Sun/Moon or wet floors.
-    void CaptureOpaqueHdr(VideoCore::Image& hdr_image, vk::Image proxy_img = VK_NULL_HANDLE,
-                          u32 proxy_w = 0u, u32 proxy_h = 0u);
-    void InvalidateOpaqueHdr() noexcept { opaque_hdr_valid = false; }
+                 VideoCore::ImageId live_scene_depth_id = {}, u64 live_scene_depth_uid = 0u,
+                 const CameraMotion* camera_motion = nullptr);
 
     /// Runs Vulkan 1.3 SSGI v3 (Single-Pass 4-Mip LDS SPD + Real-Normal 24-tap HBIL + 2-Pass
     /// Depth+Normal A-Trous + Pure Additive Upsample) onto `hdr_image` right after `ps_32e47788`.
@@ -68,7 +63,7 @@ public:
                                 vk::ImageLayout::eShaderReadOnlyOptimal);
 
     /// Releases intermediate VRAM targets for any NativePostFX effects currently disabled in
-    /// settings so toggling Bloom / Heat Haze / SSGI / Motion Blur / DoF / HDR10 Off reclaims VRAM.
+    /// settings so toggling Bloom / SSGI / Motion Blur / DoF / HDR10 Off reclaims VRAM.
     void ReleaseDisabledTargets();
 
     /// True Pre-Tonemap FP16 Native HDR10 output handoff from NativePostFX Pass 3 to Presenter.
@@ -86,10 +81,10 @@ public:
 private:
     bool EnsureInit();
     bool EnsureBloomPyramid(u32 hdr_w, u32 hdr_h);
-    bool EnsureOpaqueHdrTarget(u32 hdr_w, u32 hdr_h);
     bool EnsureSsgiTargets(u32 hdr_w, u32 hdr_h);
     bool EnsureMotionBlurTargets(u32 hdr_w, u32 hdr_h, bool need_full_color = true);
     bool EnsureDofTargets(u32 hdr_w, u32 hdr_h, bool need_full_color = true);
+    bool EnsureFireHazeTarget(u32 hdr_w, u32 hdr_h);
     bool EnsureNativeHdrTargets(u32 out_w, u32 out_h);
     vk::Pipeline GetOrCreateTonemapPipeline(vk::Format color_format);
     vk::Pipeline GetOrCreateTonemapHdrPipeline(vk::Format color_format);
@@ -128,12 +123,6 @@ private:
     u32 bloom_base_h = 0u;
     u32 bloom_mip_count = 6u;
     bool bloom_half_res = true;
-
-    VideoCore::HostImage opaque_hdr_half;
-    vk::UniqueImageView opaque_hdr_view;
-    vk::Extent2D opaque_hdr_extent{};
-    vk::Image opaque_hdr_src_vk = VK_NULL_HANDLE;
-    bool opaque_hdr_valid = false;
 
     VideoCore::HostImage ssgi_rad_pyramid;
     vk::UniqueImageView ssgi_rad_full_view;
@@ -235,6 +224,18 @@ private:
     vk::UniqueShaderModule tonemap_fused_hdr_fs;
     std::unordered_map<vk::Format, vk::UniquePipeline> tonemap_fused_pipelines;
     std::unordered_map<vk::Format, vk::UniquePipeline> tonemap_fused_hdr_pipelines;
+
+    // 3D depth-guarded bonfire / world-fire thermal heat haze (allocated lazily only when visible).
+    vk::UniqueDescriptorSetLayout fire_haze_copy_ds_layout;
+    vk::UniquePipelineLayout fire_haze_copy_layout;
+    vk::UniquePipeline fire_haze_copy_pipeline;
+    vk::UniqueDescriptorSetLayout fire_haze_plume_ds_layout;
+    vk::UniquePipelineLayout fire_haze_plume_layout;
+    vk::UniquePipeline fire_haze_plume_pipeline;
+    VideoCore::HostImage fire_haze_hdr;
+    vk::UniqueImageView fire_haze_hdr_view;
+    vk::Extent2D fire_haze_extent{};
+    u64 fire_haze_start_ns = 0u;
 
     // Lazily allocated only when HDR10 swapchain + hdr_native are active (0 MiB in SDR).
     VideoCore::HostImage native_hdr_img;

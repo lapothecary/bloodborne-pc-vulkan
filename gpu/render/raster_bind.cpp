@@ -5,6 +5,7 @@
 #include "bbport_button_prompts.h"
 #include "cp/cp_diagnostics.h"
 #include "render/raster_internal.h"
+#include "render/vk_fire_heat_haze.h"
 #include "render/vk_portrait_studio.h"
 #include "textures/direct_textures.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
@@ -814,11 +815,67 @@ void Rasterizer::ResolveVertexBuffersImpl(const GraphicsPipeline* pipeline,
     VertexInputs<Gcn::Buffer> guest_buffers;
     // Inputs a draw-preparation worker read from the same registers and (verified) user data.
     const auto& fetch = pipeline->GetFetchShader();
+    const auto* fire_ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const u64 fire_vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+    const u64 fire_ps_hash = fire_ps_stage ? fire_ps_stage->pgm_hash : 0ull;
+    const bool track_fire_haze =
+        FireHeatHazeTracker::IsTrackedDraw(fire_vs_hash, fire_ps_hash) &&
+        FireHeatHazeTracker::Active();
+    const auto inspect_fire_haze =
+        [&](std::span<const vk::VertexInputAttributeDescription2EXT> a_span,
+            std::span<const vk::VertexInputBindingDescription2EXT> b_span,
+            std::span<const Gcn::Buffer> g_span) noexcept {
+            const bool is_idx = direct_info ? direct_info->is_indexed : draw_inputs.is_indexed;
+            const u32 num_idx = direct_info ? direct_info->num_indices : regs.num_indices;
+            const u32 num_inst =
+                direct_info ? direct_info->num_instances : regs.num_instances.NumInstances();
+            u32 v_off = 0u;
+            u32 i_off = 0u;
+            if (direct_info) {
+                v_off = direct_info->first_vertex;
+                i_off = direct_info->first_instance;
+            } else {
+                const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+                v_off = regs.index_offset;
+                if (fetch) {
+                    const auto ud = vs.UserData();
+                    if (v_off == 0u && fetch->vertex_offset_sgpr != -1 &&
+                        static_cast<u32>(fetch->vertex_offset_sgpr) < ud.size()) {
+                        v_off = ud[fetch->vertex_offset_sgpr];
+                    }
+                    if (fetch->instance_offset_sgpr != -1 &&
+                        static_cast<u32>(fetch->instance_offset_sgpr) < ud.size()) {
+                        i_off = ud[fetch->instance_offset_sgpr];
+                    }
+                }
+            }
+            const bool idx16 =
+                direct_info ? direct_info->index16
+                            : (regs.index_buffer_type.index_type == Gcn::IndexType::Index16);
+            const u32 idx_sz = idx16 ? 2u : 4u;
+            const VAddr ib_va =
+                !is_idx
+                    ? VAddr{0}
+                    : (direct_info ? direct_info->index_va
+                                   : (regs.index_base_address.Address<VAddr>() +
+                                      u64(draw_inputs.index_offset) * idx_sz));
+            const bool p_restart = direct_info ? direct_info->prim_restart
+                                               : (regs.enable_primitive_restart != 0u);
+            const u32 p_restart_idx =
+                direct_info ? direct_info->prim_restart_idx : regs.primitive_restart_index;
+            FireHeatHazeTracker::Get().InspectDraw(
+                fire_vs_hash, fire_ps_hash, num_idx, v_off, num_inst, i_off, is_idx, ib_va, idx16,
+                p_restart, p_restart_idx, a_span, b_span, g_span, constant_ring.get(),
+                kConstRingVertexBase, &direct_buffers);
+        };
     if (constant_ring && !packet_vsharps.empty() &&
         packet_vsharps[0].base_address >= kConstRingVertexBase) {
         const bool dynamic_input = instance.IsVertexInputDynamicState();
         pipeline->GetVertexInputs(attributes, bindings, divisors, guest_buffers,
                                   step0_reg, step1_reg, packet_vsharps);
+        if (track_fire_haze) [[unlikely]] {
+            inspect_fire_haze(attributes, bindings, guest_buffers);
+        }
         const vk::Buffer ring_handle = constant_ring->Handle();
         const u64 ring_cap = ConstantRing::GetCapacity();
         for (const auto& buffer : guest_buffers) {
@@ -921,6 +978,11 @@ void Rasterizer::ResolveVertexBuffersImpl(const GraphicsPipeline* pipeline,
                         v.memo_hit = &cand;
                         v.memo_gen = cand.gen;
                         v.num_buffers = cnt;
+                        if (track_fire_haze) [[unlikely]] {
+                            inspect_fire_haze(
+                                {cand.attributes.data(), cnt}, {cand.bindings.data(), cnt},
+                                {cand.vsharps.data(), cnt});
+                        }
                         if (motion_draw) {
                             motion_geometry = cand.buffers_hash;
                         }
@@ -1025,6 +1087,9 @@ void Rasterizer::ResolveVertexBuffersImpl(const GraphicsPipeline* pipeline,
     if (bindings.empty()) {
         // If there are no bindings, there is nothing further to do.
         return;
+    }
+    if (track_fire_haze) [[unlikely]] {
+        inspect_fire_haze(attributes, bindings, guest_buffers);
     }
     if (motion_draw && !guest_buffers.empty()) {
         // Include every stream: identical position buffers can be paired with different

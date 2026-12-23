@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -20,6 +21,10 @@
 #include "bbgpu/shaders/native_postfx_dof_bokeh_comp.h"
 #include "bbgpu/shaders/native_postfx_dof_coc_comp.h"
 #include "bbgpu/shaders/native_postfx_dof_comp_comp.h"
+#include "bbgpu/shaders/native_postfx_fire_haze_copy_frag.h"
+#include "bbgpu/shaders/native_postfx_fire_haze_copy_vert.h"
+#include "bbgpu/shaders/native_postfx_fire_haze_frag.h"
+#include "bbgpu/shaders/native_postfx_fire_haze_vert.h"
 #include "bbgpu/shaders/native_postfx_luma_hist_comp.h"
 #include "bbgpu/shaders/native_postfx_mb_blur_comp.h"
 #include "bbgpu/shaders/native_postfx_mb_vel_comp.h"
@@ -37,6 +42,7 @@
 #include "upscale/vk_scene_resolution.h"
 #include "render/scheduler.h"
 #include "render/vk_async_compute.h"
+#include "render/vk_fire_heat_haze.h"
 #include "render/vk_gpu_profiler.h"
 #include "shader/info.h"
 #include "shim/bbport_frame_rate.h"
@@ -44,6 +50,7 @@
 #include "shim/bbport_toggles.h"
 #include "textures/direct_textures.h"
 #include "textures/texture_cache.h"
+#include "upscale/vk_camera_motion.h"
 #include "upscale/vk_temporal_upscaler.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
@@ -194,7 +201,7 @@ struct TonemapUbo {
     float scene_vig[4];    // x=inv_scene_lum_scale, y=vig_power, z=vig_tan_half_fov, w=aspect
     float color_corr[4];   // x=hue_rad, y=saturation, z=value_scale, w=contrast
     float ca_params[4];    // xy=lat_disp, zw=uni_disp
-    float bloom_params[4]; // x=bloom_ps4_intensity, y=heat_haze_str, z=time_sec, w=inv_out_h
+    float bloom_params[4]; // x=bloom_ps4_intensity, y=reserved0, z=reserved1, w=inv_out_h
     u32 flags_misc[4];     // x=flags, y=tone_type, z=ca_samples, w=frame_index
     float hdr_params[4];   // x=x_anchor, y=slope_anchor, z=color_preserve, w=y_anchor
     float bloom_extra[4];  // x=inv_luma_gamma (1/BloomLuminanceGamma), y=bloom_user_scale, z=ca_intensity, w=ca_falloff
@@ -209,7 +216,6 @@ constexpr u32 kShaderFlagBgraExport = 1u << 4;
 constexpr u32 kShaderFlagBloom = 1u << 5;
 constexpr u32 kShaderFlagMbFused = 1u << 6;
 constexpr u32 kShaderFlagDofFused = 1u << 7;
-constexpr u32 kShaderFlagHasDepth = 1u << 8;
 constexpr u32 kShaderFlagCaClassic = 1u << 9;
 
 struct FusedPostPush {
@@ -374,8 +380,6 @@ void NativePostFx::ReleaseDisabledTargets() {
     const bool bloom_enabled =
         native_on && settings.effects[7].load(std::memory_order_relaxed) &&
         (settings.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f);
-    const bool haze_enabled =
-        bloom_enabled && settings.fire_heat_haze.load(std::memory_order_relaxed);
     const bool ssgi_enabled = settings.ssgi_enabled.load(std::memory_order_relaxed);
     const bool mb_debug = settings.native_mb_debug_vis.load(std::memory_order_relaxed);
     const bool mb_enabled =
@@ -389,16 +393,18 @@ void NativePostFx::ReleaseDisabledTargets() {
     const bool native_hdr_enabled =
         native_on && settings.hdr_swapchain_active.load(std::memory_order_relaxed) &&
         settings.hdr_native.load(std::memory_order_relaxed);
+    const bool fire_haze_enabled =
+        native_on && settings.fire_heat_haze.load(std::memory_order_relaxed);
 
     const bool drop_bloom = !bloom_enabled && bool(bloom_pyramid);
-    const bool drop_haze = !haze_enabled && bool(opaque_hdr_half);
     const bool drop_ssgi = !ssgi_enabled &&
                            (bool(ssgi_rad_pyramid) || bool(ssgi_raw_img) ||
                             bool(ssgi_denoise_img) || bool(ssgi_norm_img));
     const bool drop_mb = !mb_enabled && (bool(mb_vel_img) || bool(mb_tile_max_img) || bool(mb_color_img));
     const bool drop_dof = !dof_enabled && (bool(dof_coc_img) || bool(dof_bokeh_img) || bool(dof_color_img));
     const bool drop_hdr = !native_hdr_enabled && (bool(native_hdr_img) || bool(pre_hud_sdr_img));
-    if (!drop_bloom && !drop_haze && !drop_ssgi && !drop_mb && !drop_dof && !drop_hdr) {
+    const bool drop_haze = !fire_haze_enabled && bool(fire_haze_hdr);
+    if (!drop_bloom && !drop_ssgi && !drop_mb && !drop_dof && !drop_hdr && !drop_haze) {
         return;
     }
 
@@ -417,13 +423,6 @@ void NativePostFx::ReleaseDisabledTargets() {
         bloom_mip_extents = {};
         bloom_base_w = bloom_base_h = 0u;
         bloom_mip_count = 0u;
-    }
-    if (drop_haze) {
-        opaque_hdr_view.reset();
-        opaque_hdr_half = VideoCore::HostImage{};
-        opaque_hdr_extent = vk::Extent2D{0u, 0u};
-        opaque_hdr_src_vk = VK_NULL_HANDLE;
-        opaque_hdr_valid = false;
     }
     if (drop_ssgi) {
         ssgi_rad_full_view.reset();
@@ -468,6 +467,12 @@ void NativePostFx::ReleaseDisabledTargets() {
         native_hdr_img = VideoCore::HostImage{};
         pre_hud_sdr_img = VideoCore::HostImage{};
         native_hdr_extent = vk::Extent2D{0u, 0u};
+    }
+    if (drop_haze) {
+        fire_haze_hdr_view.reset();
+        fire_haze_hdr = VideoCore::HostImage{};
+        fire_haze_extent = vk::Extent2D{0u, 0u};
+        FireHeatHazeTracker::Get().Clear();
     }
 }
 
@@ -668,9 +673,9 @@ bool NativePostFx::EnsureInit() {
         device.destroyShaderModule(cs);
     }
 
-    // 5b. Compute pipeline 3: FP16 13-tap Jimenez Bloom Downsample (prefilter + Karis + Fire Heat Haze + Fused AutoExp Hist).
+    // 5b. Compute pipeline 3: FP16 13-tap Jimenez Bloom Downsample (prefilter + Fused AutoExp Hist).
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 7> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 6> bindings{{
             {.binding = 0,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
@@ -692,10 +697,6 @@ bool NativePostFx::EnsureInit() {
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 5,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .descriptorCount = 1,
-             .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 6,
              .descriptorType = vk::DescriptorType::eStorageBuffer,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
@@ -1027,7 +1028,7 @@ bool NativePostFx::EnsureInit() {
 
     // 6. Graphics pipeline layout & shader modules for Tonemap + Bloom + 3D LUT + CA + Vignette + TrueBlack.
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 7> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 6> bindings{{
             {.binding = 0,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
@@ -1049,10 +1050,6 @@ bool NativePostFx::EnsureInit() {
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eFragment},
             {.binding = 5,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .descriptorCount = 1,
-             .stageFlags = vk::ShaderStageFlagBits::eFragment},
-            {.binding = 6,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eFragment},
@@ -1336,6 +1333,165 @@ bool NativePostFx::EnsureInit() {
             vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_SSGI_UPSAMPLE_FRAG, device), device);
     }
 
+    // 14. 3D Depth-Guarded Bonfire / World-Fire Thermal Heat Haze (fullscreen FP16 copy + instanced
+    //     world-space rising thermal plume billboards inside one dynamic rendering pass).
+    {
+        const vk::Format hdr_fmt = vk::Format::eR16G16B16A16Sfloat;
+        const vk::PipelineVertexInputStateCreateInfo vi{};
+        const vk::PipelineInputAssemblyStateCreateInfo ia{
+            .topology = vk::PrimitiveTopology::eTriangleList,
+        };
+        const vk::PipelineViewportStateCreateInfo vp{.viewportCount = 1, .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo rs{
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = vk::CullModeFlagBits::eNone,
+            .frontFace = vk::FrontFace::eCounterClockwise,
+            .lineWidth = 1.0f,
+        };
+        const vk::PipelineMultisampleStateCreateInfo ms{
+            .rasterizationSamples = vk::SampleCountFlagBits::e1,
+        };
+        const std::array<vk::DynamicState, 2> dyn_states{
+            vk::DynamicState::eViewport,
+            vk::DynamicState::eScissor,
+        };
+        const vk::PipelineDynamicStateCreateInfo dyn{
+            .dynamicStateCount = u32(dyn_states.size()),
+            .pDynamicStates = dyn_states.data(),
+        };
+        const vk::PipelineRenderingCreateInfo rend_info{
+            .colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &hdr_fmt,
+        };
+
+        // 14a. Fullscreen lossless FP16 copy pipeline
+        {
+            const std::array<vk::DescriptorSetLayoutBinding, 1> bindings{{
+                {.binding = 0,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .descriptorCount = 1,
+                 .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            }};
+            fire_haze_copy_ds_layout = Check<"create postfx fire_haze_copy ds layout">(
+                device.createDescriptorSetLayoutUnique({
+                    .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+                    .bindingCount = u32(bindings.size()),
+                    .pBindings = bindings.data(),
+                }));
+            const vk::DescriptorSetLayout dsl = *fire_haze_copy_ds_layout;
+            fire_haze_copy_layout =
+                Check<"create postfx fire_haze_copy layout">(device.createPipelineLayoutUnique({
+                    .setLayoutCount = 1,
+                    .pSetLayouts = &dsl,
+                }));
+            const auto copy_vs =
+                vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_FIRE_HAZE_COPY_VERT, device), device);
+            const auto copy_fs =
+                vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_FIRE_HAZE_COPY_FRAG, device), device);
+            const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
+                {.stage = vk::ShaderStageFlagBits::eVertex, .module = *copy_vs, .pName = "main"},
+                {.stage = vk::ShaderStageFlagBits::eFragment, .module = *copy_fs, .pName = "main"},
+            }};
+            const vk::PipelineColorBlendAttachmentState cb_att{
+                .blendEnable = VK_FALSE,
+                .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                                  vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+            };
+            const vk::PipelineColorBlendStateCreateInfo cb{
+                .attachmentCount = 1,
+                .pAttachments = &cb_att,
+            };
+            vk::GraphicsPipelineCreateInfo pci{
+                .pNext = &rend_info,
+                .stageCount = u32(stages.size()),
+                .pStages = stages.data(),
+                .pVertexInputState = &vi,
+                .pInputAssemblyState = &ia,
+                .pViewportState = &vp,
+                .pRasterizationState = &rs,
+                .pMultisampleState = &ms,
+                .pColorBlendState = &cb,
+                .pDynamicState = &dyn,
+                .layout = *fire_haze_copy_layout,
+            };
+            fire_haze_copy_pipeline = Check<"create postfx fire_haze_copy pipeline">(
+                device.createGraphicsPipelineUnique({}, pci));
+        }
+
+        // 14b. Instanced 3D thermal plume refraction pipeline
+        {
+            const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
+                {.binding = 0,
+                 .descriptorType = vk::DescriptorType::eUniformBuffer,
+                 .descriptorCount = 1,
+                 .stageFlags =
+                     vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment},
+                {.binding = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .descriptorCount = 1,
+                 .stageFlags = vk::ShaderStageFlagBits::eFragment},
+                {.binding = 2,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .descriptorCount = 1,
+                 .stageFlags = vk::ShaderStageFlagBits::eFragment},
+                {.binding = 3,
+                 .descriptorType = vk::DescriptorType::eSampler,
+                 .descriptorCount = 1,
+                 .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            }};
+            fire_haze_plume_ds_layout = Check<"create postfx fire_haze_plume ds layout">(
+                device.createDescriptorSetLayoutUnique({
+                    .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+                    .bindingCount = u32(bindings.size()),
+                    .pBindings = bindings.data(),
+                }));
+            const vk::DescriptorSetLayout dsl = *fire_haze_plume_ds_layout;
+            fire_haze_plume_layout =
+                Check<"create postfx fire_haze_plume layout">(device.createPipelineLayoutUnique({
+                    .setLayoutCount = 1,
+                    .pSetLayouts = &dsl,
+                }));
+            const auto plume_vs =
+                vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_FIRE_HAZE_VERT, device), device);
+            const auto plume_fs =
+                vk::UniqueShaderModule(CompileSPV(NATIVE_POSTFX_FIRE_HAZE_FRAG, device), device);
+            const std::array<vk::PipelineShaderStageCreateInfo, 2> stages{{
+                {.stage = vk::ShaderStageFlagBits::eVertex, .module = *plume_vs, .pName = "main"},
+                {.stage = vk::ShaderStageFlagBits::eFragment, .module = *plume_fs, .pName = "main"},
+            }};
+            const vk::PipelineColorBlendAttachmentState cb_att{
+                .blendEnable = VK_TRUE,
+                .srcColorBlendFactor = vk::BlendFactor::eSrcAlpha,
+                .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+                .colorBlendOp = vk::BlendOp::eAdd,
+                .srcAlphaBlendFactor = vk::BlendFactor::eZero,
+                .dstAlphaBlendFactor = vk::BlendFactor::eOne,
+                .alphaBlendOp = vk::BlendOp::eAdd,
+                .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                                  vk::ColorComponentFlagBits::eB,
+            };
+            const vk::PipelineColorBlendStateCreateInfo cb{
+                .attachmentCount = 1,
+                .pAttachments = &cb_att,
+            };
+            vk::GraphicsPipelineCreateInfo pci{
+                .pNext = &rend_info,
+                .stageCount = u32(stages.size()),
+                .pStages = stages.data(),
+                .pVertexInputState = &vi,
+                .pInputAssemblyState = &ia,
+                .pViewportState = &vp,
+                .pRasterizationState = &rs,
+                .pMultisampleState = &ms,
+                .pColorBlendState = &cb,
+                .pDynamicState = &dyn,
+                .layout = *fire_haze_plume_layout,
+            };
+            fire_haze_plume_pipeline = Check<"create postfx fire_haze_plume pipeline">(
+                device.createGraphicsPipelineUnique({}, pci));
+        }
+    }
+
     initialized = true;
     return true;
 }
@@ -1421,179 +1577,6 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
     bloom_mip_count = target_mips;
     bloom_half_res = (div == 2u);
     return true;
-}
-
-bool NativePostFx::EnsureOpaqueHdrTarget(u32 hdr_w, u32 hdr_h) {
-    const u32 half_w = std::max(hdr_w / 2u, 16u);
-    const u32 half_h = std::max(hdr_h / 2u, 16u);
-    if (ExtentMatches(opaque_hdr_half, half_w, half_h) && opaque_hdr_view) {
-        return true;
-    }
-
-    scheduler.Finish();
-    if (async_compute) {
-        async_compute->WaitIdle(scheduler);
-    }
-    const vk::Device device = instance.GetDevice();
-    const VmaAllocator allocator = instance.GetAllocator();
-    const bool share_async = async_compute && async_compute->Available();
-    const std::array<u32, 2> share_families{
-        instance.GetGraphicsQueueFamilyIndex(),
-        share_async ? async_compute->QueueFamilyIndex() : instance.GetGraphicsQueueFamilyIndex(),
-    };
-    opaque_hdr_view.reset();
-    opaque_hdr_half = VideoCore::HostImage(device, allocator);
-    opaque_hdr_half.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .extent = {half_w, half_h, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
-        .sharingMode = share_async ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
-        .queueFamilyIndexCount = share_async ? 2u : 0u,
-        .pQueueFamilyIndices = share_async ? share_families.data() : nullptr,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    opaque_hdr_view = Check<"create opaque hdr half view">(device.createImageViewUnique({
-        .image = vk::Image(opaque_hdr_half),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
-    opaque_hdr_extent = vk::Extent2D{half_w, half_h};
-    return true;
-}
-
-void NativePostFx::CaptureOpaqueHdr(VideoCore::Image& hdr_image, vk::Image proxy_img,
-                                    u32 proxy_w, u32 proxy_h) {
-    const auto& settings = BbSettings::Get();
-    // Must match ReleaseDisabledTargets() predicate: Fire Heat Haze only executes inside the
-    // Bloom pyramid, so never recreate opaque_hdr_half when Bloom is 0% (avoids 2x/frame
-    // scheduler.Finish() destroy/recreate ping-pong).
-    if (!BbSettings::NativePostFxActive() ||
-        !settings.effects[7].load(std::memory_order_relaxed) ||
-        !(settings.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f) ||
-        !settings.fire_heat_haze.load(std::memory_order_relaxed)) {
-        opaque_hdr_valid = false;
-        return;
-    }
-    if (!EnsureInit()) {
-        return;
-    }
-    const bool use_proxy = (proxy_img != VK_NULL_HANDLE && proxy_w >= 64u && proxy_h >= 64u);
-    const u32 w = use_proxy ? proxy_w : hdr_image.info.size.width;
-    const u32 h = use_proxy ? proxy_h : hdr_image.info.size.height;
-    const vk::Image src_img = use_proxy ? proxy_img : hdr_image.GetImage();
-    if (w < 64u || h < 64u || !src_img) {
-        return;
-    }
-    scheduler.EndRendering();
-    if (!EnsureOpaqueHdrTarget(w, h)) {
-        return;
-    }
-    if (!use_proxy) {
-        runtime.Transit(&hdr_image, vk::ImageLayout::eTransferSrcOptimal,
-                        vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
-        runtime.FlushBarriers();
-    }
-
-    const vk::Image dst_img = vk::Image(opaque_hdr_half);
-    const vk::Extent2D dst_ext = opaque_hdr_extent;
-    if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71FE01ULL, [w, h, dst_ext] {
-            return fmt::format("NativePostFX: CaptureOpaqueHdr {}x{} -> {}x{} [VULKAN-NATIVE]",
-                               w, h, dst_ext.width, dst_ext.height);
-        });
-    }
-    scheduler.Record([src_img, dst_img, w, h, dst_ext, use_proxy](vk::CommandBuffer cmdbuf) {
-        const vk::ImageSubresourceRange one_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-        if (use_proxy) {
-            const vk::ImageMemoryBarrier2 src_to_transfer{
-                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-                .image = src_img,
-                .subresourceRange = one_range,
-            };
-            const vk::ImageMemoryBarrier2 to_dst{
-                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .srcAccessMask = vk::AccessFlagBits2::eNone,
-                .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eTransferDstOptimal,
-                .image = dst_img,
-                .subresourceRange = one_range,
-            };
-            const std::array<vk::ImageMemoryBarrier2, 2> pre{{src_to_transfer, to_dst}};
-            cmdbuf.pipelineBarrier2(
-                {.imageMemoryBarrierCount = u32(pre.size()), .pImageMemoryBarriers = pre.data()});
-        } else {
-            const vk::ImageMemoryBarrier2 to_dst{
-                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                .srcAccessMask = vk::AccessFlagBits2::eNone,
-                .dstStageMask = vk::PipelineStageFlagBits2::eBlit,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eTransferDstOptimal,
-                .image = dst_img,
-                .subresourceRange = one_range,
-            };
-            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_dst});
-        }
-
-        const vk::ImageBlit region{
-            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .srcOffsets = std::array<vk::Offset3D, 2>{{{0, 0, 0}, {s32(w), s32(h), 1}}},
-            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .dstOffsets =
-                std::array<vk::Offset3D, 2>{{{0, 0, 0}, {s32(dst_ext.width), s32(dst_ext.height), 1}}},
-        };
-        cmdbuf.blitImage(src_img, vk::ImageLayout::eTransferSrcOptimal, dst_img,
-                         vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eLinear);
-
-        const vk::ImageMemoryBarrier2 to_read{
-            .srcStageMask = vk::PipelineStageFlagBits2::eBlit,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            .image = dst_img,
-            .subresourceRange = one_range,
-        };
-        if (use_proxy) {
-            // Restore reduced proxy back to ColorAttachmentOptimal so SceneTargets' tracked layout
-            // stays exact for subsequent forward/GXFfx draws into the same proxy.
-            const vk::ImageMemoryBarrier2 src_back{
-                .srcStageMask = vk::PipelineStageFlagBits2::eBlit,
-                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
-                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
-                                 vk::AccessFlagBits2::eColorAttachmentWrite,
-                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
-                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .image = src_img,
-                .subresourceRange = one_range,
-            };
-            const std::array<vk::ImageMemoryBarrier2, 2> post{{to_read, src_back}};
-            cmdbuf.pipelineBarrier2(
-                {.imageMemoryBarrierCount = u32(post.size()), .pImageMemoryBarriers = post.data()});
-        } else {
-            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
-        }
-    });
-
-    // Always tag with the guest hdr_image handle so Execute() matches in both native and reduced
-    // upscaler modes.
-    opaque_hdr_src_vk = hdr_image.GetImage();
-    opaque_hdr_valid = true;
 }
 
 bool NativePostFx::EnsureSsgiTargets(u32 hdr_w, u32 hdr_h) {
@@ -2451,6 +2434,50 @@ vk::Pipeline NativePostFx::GetOrCreateTonemapFusedPipeline(vk::Format color_form
     return handle;
 }
 
+bool NativePostFx::EnsureFireHazeTarget(u32 hdr_w, u32 hdr_h) {
+    if (hdr_w < 64u || hdr_h < 64u) {
+        return false;
+    }
+    if (ExtentMatches(fire_haze_hdr, hdr_w, hdr_h) && fire_haze_hdr_view) {
+        return true;
+    }
+    scheduler.Finish();
+    if (async_compute) {
+        async_compute->WaitIdle(scheduler);
+    }
+    const vk::Device device = instance.GetDevice();
+    const VmaAllocator allocator = instance.GetAllocator();
+    const bool share_async = async_compute && async_compute->Available();
+    const std::array<u32, 2> share_families{
+        instance.GetGraphicsQueueFamilyIndex(),
+        share_async ? async_compute->QueueFamilyIndex() : instance.GetGraphicsQueueFamilyIndex(),
+    };
+    fire_haze_hdr_view.reset();
+    fire_haze_hdr = VideoCore::HostImage(device, allocator);
+    fire_haze_hdr.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR16G16B16A16Sfloat,
+        .extent = {hdr_w, hdr_h, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+        .sharingMode = share_async ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = share_async ? 2u : 0u,
+        .pQueueFamilyIndices = share_async ? share_families.data() : nullptr,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    fire_haze_hdr_view = Check<"create fire haze hdr view">(device.createImageViewUnique({
+        .image = vk::Image(fire_haze_hdr),
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR16G16B16A16Sfloat,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    }));
+    fire_haze_extent = vk::Extent2D{hdr_w, hdr_h};
+    return true;
+}
+
 bool NativePostFx::EnsureNativeHdrTargets(u32 out_w, u32 out_h) {
     if (out_w < 64u || out_h < 64u) {
         return false;
@@ -2663,7 +2690,7 @@ vk::Pipeline NativePostFx::GetOrCreateTonemapFusedHdrPipeline(vk::Format color_f
 
 bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            TemporalUpscaler* upscaler, VideoCore::ImageId live_scene_depth_id,
-                           u64 live_scene_depth_uid) {
+                           u64 live_scene_depth_uid, const CameraMotion* camera_motion) {
     if (!EnsureInit()) {
         return false;
     }
@@ -2780,13 +2807,11 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool mb_wanted = (mb_gparam_on && (mb_cam_lvl > 0 || mb_obj_lvl > 0)) || mb_debug_vis;
     const bool dof_wanted =
         ((args.flags & BbCp::DirectVk::kNativePostFlagDof) != 0u) && !mb_debug_vis;
-    const bool haze_depth_wanted =
-        bloom_flag_on && settings.fire_heat_haze.load(std::memory_order_relaxed);
 
     bool has_depth = false;
     VideoCore::ImageId depth_id{};
     vk::ImageView depth_view = *dummy_black_2d_view;
-    if ((mb_wanted || dof_wanted || haze_depth_wanted) &&
+    if ((mb_wanted || dof_wanted) &&
         (args.flags & BbCp::DirectVk::kNativePostFlagHasDepth) != 0u) {
         Gcn::Image depth_sharp{};
         std::memcpy(&depth_sharp, args.in_depth_tsharp, sizeof(depth_sharp));
@@ -3039,6 +3064,55 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool bloom_on =
         bloom_flag_on && EnsureBloomPyramid(post_aa_extent.width, post_aa_extent.height);
 
+    // Prepare 3D depth-guarded bonfire / world-fire thermal heat haze plumes (zero GPU work when
+    // disabled or when no bonfires are currently visible on screen).
+    struct alignas(16) FireHeatHazeUbo {
+        float view_row[12];
+        float inv_view_row[12];
+        float proj[4];
+        float screen_time[4];
+        GpuFireHeatPlume plumes[FireHeatHazeTracker::kMaxPlumes];
+    };
+    static_assert(sizeof(FireHeatHazeUbo) == 128 + 32 * FireHeatHazeTracker::kMaxPlumes);
+
+    const bool fire_haze_wanted = settings.fire_heat_haze.load(std::memory_order_relaxed);
+    u32 fire_haze_plume_count = 0u;
+    FireHeatHazeUbo fire_haze_ubo{};
+    if (!fire_haze_wanted) {
+        FireHeatHazeTracker::Get().Clear();
+    } else if (has_depth && camera_motion && fire_haze_copy_pipeline && fire_haze_plume_pipeline) {
+        const auto cam_snap = camera_motion->SnapshotForSsr();
+        if (cam_snap.valid) {
+            std::array<GpuFireHeatPlume, FireHeatHazeTracker::kMaxPlumes> plumes{};
+            fire_haze_plume_count =
+                FireHeatHazeTracker::Get().BuildRenderPlumes(cam_snap.view, cam_snap.proj, plumes);
+            if (fire_haze_plume_count > 0u) {
+                std::memcpy(fire_haze_ubo.view_row, cam_snap.view.data(), 12 * sizeof(float));
+                std::memcpy(fire_haze_ubo.inv_view_row, cam_snap.inv_view.data(),
+                            12 * sizeof(float));
+                std::memcpy(fire_haze_ubo.proj, cam_snap.proj.data(), 4 * sizeof(float));
+                const u64 now_ns = static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+                if (fire_haze_start_ns == 0u) {
+                    fire_haze_start_ns = now_ns;
+                }
+                const float t_sec =
+                    static_cast<float>(static_cast<double>(now_ns - fire_haze_start_ns) * 1e-9);
+                fire_haze_ubo.screen_time[0] = static_cast<float>(render_extent.width);
+                fire_haze_ubo.screen_time[1] = static_cast<float>(render_extent.height);
+                fire_haze_ubo.screen_time[2] = t_sec;
+                fire_haze_ubo.screen_time[3] = 1.0f;
+                std::memcpy(fire_haze_ubo.plumes, plumes.data(),
+                            fire_haze_plume_count * sizeof(GpuFireHeatPlume));
+            }
+        }
+    }
+    const bool fire_haze_active =
+        (fire_haze_plume_count > 0u) &&
+        EnsureFireHazeTarget(render_extent.width, render_extent.height);
+
     // True Pre-Tonemap FP16 Native HDR10 capture (allocated lazily only when HDR10 is active).
     // When post-tonemap LDR AA (FXAA / SMAA 1x / SMAA T2x) runs downstream in RunUiOnly/OnDraw,
     // let Presenter's BT.2390 ITMO HDR10 encode the antialiased LDR output directly rather than
@@ -3079,7 +3153,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                             vk::PipelineStageFlagBits2::eFragmentShader,
                         vk::AccessFlagBits2::eShaderRead);
     }
-    if ((mb_active || dof_active || haze_depth_wanted) && has_depth && depth_id && !reduced_proxy) {
+    if ((mb_active || dof_active || fire_haze_active) && has_depth && depth_id && !reduced_proxy) {
         auto& depth_image = texture_cache.GetImage(depth_id);
         runtime.Transit(&depth_image, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eComputeShader |
@@ -3184,6 +3258,141 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
 
     auto& stream = buffer_cache.GetStreamBuffer();
     const vk::Buffer ubo_buffer = stream.Handle();
+
+    // Execute 3D depth-guarded bonfire / world-fire thermal heat haze right after temporal AA/upscale
+    // (sharp native-res refraction, zero TAA/FSR/DLSS ghosting, zero Bloom dependency, 0.000 ms
+    // whenever no bonfires are visible on screen).
+    if (fire_haze_active) {
+        const u64 haze_ubo_offset = stream.Copy(&fire_haze_ubo, sizeof(fire_haze_ubo), 256);
+        const vk::Image haze_dst_img = vk::Image(fire_haze_hdr);
+        const vk::ImageView haze_dst_view = *fire_haze_hdr_view;
+        const vk::ImageView haze_src_view = src_hdr_view;
+        const vk::ImageLayout haze_src_layout = src_hdr_layout;
+        const vk::ImageView haze_depth_view = depth_view;
+        const vk::ImageLayout haze_depth_layout = depth_read_layout;
+        const vk::Extent2D haze_ext = render_extent;
+        const vk::Pipeline copy_pipe = *fire_haze_copy_pipeline;
+        const vk::PipelineLayout copy_pl = *fire_haze_copy_layout;
+        const vk::Pipeline plume_pipe = *fire_haze_plume_pipeline;
+        const vk::PipelineLayout plume_pl = *fire_haze_plume_layout;
+        const vk::Sampler samp = *linear_sampler;
+        const u32 plume_cnt = fire_haze_plume_count;
+
+        if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
+            prof->Mark(0x9A71FE03ULL, [haze_ext, plume_cnt] {
+                return fmt::format("NativePostFX: FireHeatHaze 3D {}x{} ({} plumes) [VULKAN-NATIVE]",
+                                   haze_ext.width, haze_ext.height, plume_cnt);
+            });
+        }
+
+        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            const vk::ImageMemoryBarrier2 to_att{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eColorAttachmentRead,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .image = haze_dst_img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_att});
+
+            const vk::RenderingAttachmentInfo color_att{
+                .imageView = haze_dst_view,
+                .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .loadOp = vk::AttachmentLoadOp::eDontCare,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+            };
+            const vk::RenderingInfo rinfo{
+                .renderArea = {{0, 0}, haze_ext},
+                .layerCount = 1,
+                .colorAttachmentCount = 1,
+                .pColorAttachments = &color_att,
+            };
+            cmdbuf.beginRendering(rinfo);
+            const vk::Viewport vp{0.0f, 0.0f, float(haze_ext.width), float(haze_ext.height), 0.0f,
+                                  1.0f};
+            const vk::Rect2D sc{{0, 0}, haze_ext};
+            cmdbuf.setViewport(0, vp);
+            cmdbuf.setScissor(0, sc);
+
+            // 1. Lossless FP16 HDR copy (keeps src_hdr_img untouched & layout-safe for all upscalers).
+            const vk::DescriptorImageInfo src_info{
+                .sampler = VK_NULL_HANDLE,
+                .imageView = haze_src_view,
+                .imageLayout = haze_src_layout,
+            };
+            const vk::WriteDescriptorSet copy_w{
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eSampledImage,
+                .pImageInfo = &src_info,
+            };
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, copy_pipe);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, copy_pl, 0, copy_w);
+            cmdbuf.draw(3u, 1u, 0u, 0u);
+
+            // 2. Instanced 3D depth-guarded rising thermal refraction plumes.
+            const vk::DescriptorBufferInfo ubo_info{
+                .buffer = ubo_buffer,
+                .offset = haze_ubo_offset,
+                .range = sizeof(FireHeatHazeUbo),
+            };
+            const vk::DescriptorImageInfo depth_info{
+                .sampler = VK_NULL_HANDLE,
+                .imageView = haze_depth_view,
+                .imageLayout = haze_depth_layout,
+            };
+            const vk::DescriptorImageInfo samp_info{
+                .sampler = samp,
+                .imageView = VK_NULL_HANDLE,
+                .imageLayout = vk::ImageLayout::eUndefined,
+            };
+            const std::array<vk::WriteDescriptorSet, 4> plume_ws{{
+                {.dstBinding = 0,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eUniformBuffer,
+                 .pBufferInfo = &ubo_info},
+                {.dstBinding = 1,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &src_info},
+                {.dstBinding = 2,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampledImage,
+                 .pImageInfo = &depth_info},
+                {.dstBinding = 3,
+                 .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eSampler,
+                 .pImageInfo = &samp_info},
+            }};
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, plume_pipe);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, plume_pl, 0, plume_ws);
+            cmdbuf.draw(6u, plume_cnt, 0u, 0u);
+
+            cmdbuf.endRendering();
+
+            const vk::ImageMemoryBarrier2 to_ro{
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                .image = haze_dst_img,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1u, .pImageMemoryBarriers = &to_ro});
+        });
+
+        src_hdr_img = haze_dst_img;
+        src_hdr_view = haze_dst_view;
+        src_hdr_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
 
     // Prepare Step 3 Motion Blur UBO (independent FPS-normalized Camera & Object scales).
     u64 mb_ubo_offset = 0u;
@@ -3482,12 +3691,6 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
 
     const vk::ImageView raw_hdr_view = src_hdr_view;
     const vk::ImageLayout raw_hdr_layout = src_hdr_layout;
-    const bool heat_haze_on =
-        bloom_on && settings.fire_heat_haze.load(std::memory_order_relaxed);
-    const float heat_haze_str =
-        heat_haze_on
-            ? std::clamp(settings.fire_heat_haze_strength.load(std::memory_order_relaxed), 0.0f, 2.0f)
-            : 0.0f;
     // Match Yebis2 SetToneMapParams (eboot.bin 0xbd4d56: exposure = max(exposure, FLT_MIN)):
     // cutscenes (Gehrman s21_00_0040 shot 309, s21_00_0000, s24_00_0030, s28_00_0040) fade to pure
     // black by driving manual ToneMapExposure to 0.0f — never substitute 1.0f for 0.0f!
@@ -3618,11 +3821,6 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const float bloom_lds_w1 = k_lds_1 * inv_lds_sum;
     const float bloom_lds_w2 = k_lds_2 * inv_lds_sum;
     const float bloom_up_rad_scale = std::clamp(0.85f * bloom_rad_scale, 0.42f, 1.45f);
-    const bool use_opaque_diff =
-        heat_haze_on && opaque_hdr_valid && opaque_hdr_view &&
-        (opaque_hdr_src_vk == hdr_image.GetImage());
-    opaque_hdr_valid = false;
-    const vk::ImageView opaque_v = use_opaque_diff ? *opaque_hdr_view : *dummy_black_2d_view;
 
     auto record_bloom_autoexp =
         [=](vk::CommandBuffer cmdbuf, vk::ImageView bloom_src_view,
@@ -3722,7 +3920,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                 }
             }
 
-            // Pass 2b (Compute): FP16 True-Gaussian 8-mip Bloom Pyramid (down + up) with
+            // Pass 2b (Compute): FP16 True-Gaussian 8-mip Bloom Pyramid with
             // EGPUSSF_ADDRESS_BORDERBLACK border padding and fused Auto-Exposure Histogram in mip 0.
             if (bloom_on) {
                 const vk::DescriptorImageInfo samp_info{
@@ -3765,17 +3963,12 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                         .imageView = b_views[mip],
                         .imageLayout = vk::ImageLayout::eGeneral,
                     };
-                    const vk::DescriptorImageInfo op_info{
-                        .sampler = VK_NULL_HANDLE,
-                        .imageView = opaque_v,
-                        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                    };
                     const vk::DescriptorImageInfo raw_hdr_info{
                         .sampler = VK_NULL_HANDLE,
                         .imageView = raw_hdr_view,
                         .imageLayout = raw_hdr_layout,
                     };
-                    const std::array<vk::WriteDescriptorSet, 7> bd_writes{{
+                    const std::array<vk::WriteDescriptorSet, 6> bd_writes{{
                         {.dstBinding = 0,
                          .descriptorCount = 1,
                          .descriptorType = vk::DescriptorType::eSampledImage,
@@ -3795,12 +3988,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                         {.dstBinding = 4,
                          .descriptorCount = 1,
                          .descriptorType = vk::DescriptorType::eSampledImage,
-                         .pImageInfo = &op_info},
-                        {.dstBinding = 5,
-                         .descriptorCount = 1,
-                         .descriptorType = vk::DescriptorType::eSampledImage,
                          .pImageInfo = &raw_hdr_info},
-                        {.dstBinding = 6,
+                        {.dstBinding = 5,
                          .descriptorCount = 1,
                          .descriptorType = vk::DescriptorType::eStorageBuffer,
                          .pBufferInfo = &hist_info},
@@ -3817,7 +4006,6 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                         .luma_gamma = 1.0f,
                         .remap_factor = bloom_remap,
                         .flags = ((mip == 0u) ? 1u : 0u) | (auto_exp_on ? 2u : 0u) |
-                                 ((mip == 0u && use_opaque_diff) ? 4u : 0u) |
                                  ((mip == 0u && fused_hist) ? 8u : 0u) |
                                  ((mip == 0u && fused_hist &&
                                    (post_aa_extent.width / std::max(dst_ext.width, 1u)) >= 3u)
@@ -4502,7 +4690,6 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (bloom_on) shader_flags |= kShaderFlagBloom;
     if (fuse_postfx && mb_active) shader_flags |= kShaderFlagMbFused;
     if (fuse_postfx && dof_active) shader_flags |= kShaderFlagDofFused;
-    if (has_depth) shader_flags |= kShaderFlagHasDepth;
     if (ca_on && ca_classic_mode) shader_flags |= kShaderFlagCaClassic;
 
     float c832 = 1.0f;
@@ -4555,15 +4742,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.ca_params[2] = ca_uni_x;
     ubo.ca_params[3] = ca_uni_y;
     ubo.bloom_params[0] = bloom_intensity;
-    ubo.bloom_params[1] = heat_haze_str;
-    if (heat_haze_str > 0.0f) {
-        static const auto s_postfx_t0 = std::chrono::steady_clock::now();
-        const double now_sec_hh =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - s_postfx_t0).count();
-        ubo.bloom_params[2] = static_cast<float>(std::fmod(now_sec_hh, 4096.0));
-    } else {
-        ubo.bloom_params[2] = 0.0f;
-    }
+    ubo.bloom_params[1] = 0.0f;
+    ubo.bloom_params[2] = 0.0f;
     ubo.bloom_params[3] = 1.0f / static_cast<float>(std::max(final_out_extent.height, 1u));
     ubo.flags_misc[0] = shader_flags;
     ubo.flags_misc[1] = static_cast<u32>(std::max(args.tone_type, 0));
@@ -4591,17 +4771,13 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         GpuProfiler::HudMarkPass(&scheduler, bloom_on ? BbStats::GpuSub_Post_BloomGlare
                                                       : BbStats::GpuSub_Post_TonemapLut);
         if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-            prof->Mark(bloom_on ? 0x9A71FE12ULL : 0x9A71FE14ULL,
-                       [post_aa_extent, bloom_on, heat_haze_on] {
-                           return bloom_on
-                                      ? fmt::format(
-                                            "NativePostFX: Bloom+AutoExp {}x{} [Haze:{}] [VULKAN-NATIVE]",
-                                            post_aa_extent.width, post_aa_extent.height,
-                                            heat_haze_on ? 1 : 0)
-                                      : fmt::format(
-                                            "NativePostFX: AutoExposure {}x{} [VULKAN-NATIVE]",
-                                            post_aa_extent.width, post_aa_extent.height);
-                       });
+            prof->Mark(bloom_on ? 0x9A71FE12ULL : 0x9A71FE14ULL, [post_aa_extent, bloom_on] {
+                return bloom_on
+                           ? fmt::format("NativePostFX: Bloom+AutoExp {}x{} [VULKAN-NATIVE]",
+                                         post_aa_extent.width, post_aa_extent.height)
+                           : fmt::format("NativePostFX: AutoExposure {}x{} [VULKAN-NATIVE]",
+                                         post_aa_extent.width, post_aa_extent.height);
+            });
         }
         scheduler.Record([record_bloom_autoexp, post_scene_view,
                           post_scene_layout](vk::CommandBuffer cmdbuf) {
@@ -4613,12 +4789,10 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     // (or 3-in-1 Fused MotionBlur + DoF Composite + Tonemap when fuse_postfx is active).
     GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Post_TonemapLut);
     if (auto* prof = GpuProfiler::Get(); prof && prof->Records(&scheduler)) {
-        prof->Mark(0x9A71FE13ULL, [final_out_extent, bloom_on, heat_haze_on, fuse_postfx] {
-            return fmt::format(
-                "NativePostFX: {} {}x{} [Bloom:{} Haze:{}] [VULKAN-NATIVE]",
-                fuse_postfx ? "Fused(MB+DoF+Tonemap+LUT)" : "Tonemap+LUT",
-                final_out_extent.width, final_out_extent.height, bloom_on ? 1 : 0,
-                heat_haze_on ? 1 : 0);
+        prof->Mark(0x9A71FE13ULL, [final_out_extent, bloom_on, fuse_postfx] {
+            return fmt::format("NativePostFX: {} {}x{} [Bloom:{}] [VULKAN-NATIVE]",
+                               fuse_postfx ? "Fused(MB+DoF+Tonemap+LUT)" : "Tonemap+LUT",
+                               final_out_extent.width, final_out_extent.height, bloom_on ? 1 : 0);
         });
     }
     const FusedPostPush fused_pc{
@@ -4789,12 +4963,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             cmdbuf.pushConstants(tm_fused_layout, vk::ShaderStageFlagBits::eFragment, 0,
                                  sizeof(FusedPostPush), &fused_pc);
         } else {
-            const vk::DescriptorImageInfo depth_in_info{
-                .sampler = VK_NULL_HANDLE,
-                .imageView = depth_view,
-                .imageLayout = depth_read_layout,
-            };
-            const std::array<vk::WriteDescriptorSet, 7> tm_writes{{
+            const std::array<vk::WriteDescriptorSet, 6> tm_writes{{
                 {.dstBinding = 0,
                  .descriptorCount = 1,
                  .descriptorType = vk::DescriptorType::eSampledImage,
@@ -4819,10 +4988,6 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                  .descriptorCount = 1,
                  .descriptorType = vk::DescriptorType::eSampledImage,
                  .pImageInfo = &bloom_info},
-                {.dstBinding = 6,
-                 .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eSampledImage,
-                 .pImageInfo = &depth_in_info},
             }};
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, active_tm_pipe);
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, tm_layout, 0, tm_writes);

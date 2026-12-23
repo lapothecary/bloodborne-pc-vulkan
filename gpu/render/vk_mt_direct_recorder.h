@@ -93,6 +93,7 @@ struct alignas(64) MtCompletedPassMeta {
     u8 num_sampled_rt_refs{0};
     u8 num_uav_indirect_refs{0};
     u8 motion_slot{0xFFu};
+    u8 scene_color_submode{0u};
     std::array<SampledRtRef, kMaxSampledRts> sampled_rt_refs{};
     std::array<UavIndirectRef, kMaxUavIndirectRefs> uav_indirect_refs{};
     std::array<float, 216> camera_cb_floats{};

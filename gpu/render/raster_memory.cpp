@@ -2506,7 +2506,6 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcessArgs& args) {
-    heat_haze_capture_armed = false;
     if (!native_postfx) {
         return;
     }
@@ -2516,7 +2515,8 @@ void Rasterizer::DirectNativePostProcess(const BbCp::DirectVk::NativePostProcess
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*this);
     }
-    if (native_postfx->Execute(args, upscaler.get(), last_scene_depth_id, last_scene_depth_uid)) {
+    if (native_postfx->Execute(args, upscaler.get(), last_scene_depth_id, last_scene_depth_uid,
+                               camera_motion.get())) {
         bound_graphics_pipeline = nullptr;
         bound_graphics_epoch = 0;
         bound_bucket_pipeline.fill(nullptr);
@@ -2584,9 +2584,9 @@ void Rasterizer::DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStat
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*this);
     }
-    if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks()) {
-        vsm_blur_batcher->FlushCopyBacks(false);
-    }
+    // Never eagerly flush VsmBlurBatcher here: BeginBuild/LoadStatic touch no GPU image (the
+    // following ClearColor checks ConflictsWithCopyBack per slice), and SaveStatic checks only
+    // its own color slice below — keeping all cubemap faces batched into 1 Async Compute wave!
     begin_memo.valid = false;
     native_stage_a_pass.valid = false;
     native_stage_a_pass.has_dyn = false;
@@ -2595,7 +2595,8 @@ void Rasterizer::DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStat
     }
     auto& ls = local_shadow_static_state;
     const auto act = static_cast<BbCp::DirectVk::LocalShadowStaticAction>(args.action);
-    const bool valid_dim = (args.dim == 512u || args.dim == 256u || args.dim == 128u);
+    const bool valid_dim =
+        (args.dim == 512u || args.dim == 256u || args.dim == 128u || args.dim == 64u);
     switch (act) {
     case BbCp::DirectVk::LocalShadowStaticAction::BeginBuild:
         ls = {};
@@ -2620,6 +2621,11 @@ void Rasterizer::DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStat
     case BbCp::DirectVk::LocalShadowStaticAction::SaveStatic:
         if (ls.build_active && ls.build_slot == args.slot_id && ls.build_dim == args.dim &&
             ls.build_cam_hash == args.cam_hash && ls.build_color_id && ls.build_depth_id) {
+            if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks() &&
+                vsm_blur_batcher->ConflictsWithCopyBack(ls.build_color_id, 0u,
+                                                        ls.build_color_layer)) {
+                vsm_blur_batcher->FlushCopyBacks(false);
+            }
             auto& live_c = texture_cache.GetImage(ls.build_color_id);
             auto& live_d = texture_cache.GetImage(ls.build_depth_id);
             runtime.SaveLocalShadowStaticFace(ls.build_slot, ls.build_dim, ls.build_cam_hash,

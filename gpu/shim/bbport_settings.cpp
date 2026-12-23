@@ -761,6 +761,18 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.native_postfx = (value != "0" && value != "false" && value != "off");
     } else if (key == "fire_heat_haze") {
         v.fire_heat_haze = (value != "0" && value != "false" && value != "off");
+    } else if (key == "realistic_fire_flicker") {
+        v.realistic_fire_flicker = (value != "0" && value != "false" && value != "off");
+    } else if (key == "player_light_intensity") {
+        v.player_light_intensity = std::clamp(f, 0.0f, 4.0f);
+    } else if (key == "coop_light_intensity") {
+        v.coop_light_intensity = std::clamp(f, 0.0f, 4.0f);
+    } else if (key == "hand_lantern_intensity") {
+        v.hand_lantern_intensity = std::clamp(f, 0.0f, 4.0f);
+    } else if (key == "torch_light_intensity") {
+        v.torch_light_intensity = std::clamp(f, 0.0f, 4.0f);
+    } else if (key == "fire_heat_haze_strength") {
+        // Legacy 2D NativePostFX heat-haze strength key (retired in favor of built-in 3D GXFfxdistortion).
     } else if (key == "enhanced_fire") {
         // Removed legacy key (archived).
     } else if (key == "motion_blur_camera" || key == "motion_blur_object") {
@@ -1422,6 +1434,11 @@ void Load() {
         {"BB_PCSS_SHADOWS", "pcss_shadows"},
         {"BB_SSGI", "ssgi_enabled"},                {"BB_NATIVE_POSTFX", "native_postfx"},
         {"BB_FIRE_HEAT_HAZE", "fire_heat_haze"},
+        {"BB_REALISTIC_FIRE_FLICKER", "realistic_fire_flicker"},
+        {"BB_PLAYER_LIGHT_INTENSITY", "player_light_intensity"},
+        {"BB_COOP_LIGHT_INTENSITY", "coop_light_intensity"},
+        {"BB_HAND_LANTERN_INTENSITY", "hand_lantern_intensity"},
+        {"BB_TORCH_LIGHT_INTENSITY", "torch_light_intensity"},
         {"BB_MOTION_BLUR_CAMERA", "motion_blur_camera"},
         {"BB_MOTION_BLUR_OBJECT", "motion_blur_object"}, {"BB_CAMERA_FOLLOW", "camera_follow_mode"},
         {"BB_CAMERA_FOV", "camera_fov"},                 {"BB_CAMERA_DISTANCE", "camera_distance"},
@@ -1923,6 +1940,16 @@ void Save() {
         put("ssgi_intensity", ssgi_buf);
     }
     put("fire_heat_haze", flag(v.fire_heat_haze.load()));
+    put("realistic_fire_flicker", flag(v.realistic_fire_flicker.load()));
+    auto put_light_scale = [&](const char* k, float val) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%.2f", double(std::clamp(val, 0.0f, 4.0f)));
+        put(k, buf);
+    };
+    put_light_scale("player_light_intensity", v.player_light_intensity.load());
+    put_light_scale("coop_light_intensity", v.coop_light_intensity.load());
+    put_light_scale("hand_lantern_intensity", v.hand_lantern_intensity.load());
+    put_light_scale("torch_light_intensity", v.torch_light_intensity.load());
     auto mb_level_name = [](int lvl) -> const char* {
         switch (std::clamp(lvl, 0, 3)) {
         case 0: return "off";

@@ -35,6 +35,12 @@ extern "C" bool BbLookupMappedEnd(u64 address, uintptr_t& out_end);
 
 namespace Vulkan {
 
+namespace BbDrawBisect {
+std::atomic<bool> g_hide_selected{true};
+std::atomic<bool> g_force_twosided_shadow{false};
+std::atomic<bool> g_last_draw_twosided{false};
+} // namespace BbDrawBisect
+
 namespace {
 std::atomic<u32> g_draws_in_frame{0};
 std::atomic<bool> g_mid_frame_flushed{false};
@@ -2127,7 +2133,7 @@ void Rasterizer::ExecuteSecondaryCmdBuf(u32 worker_id, u64 cmd_seq, u32 recorded
     if (pending_cmb_albedo.active) [[unlikely]] {
         FinalizePendingCmbAlbedoOnBoundary();
     }
-    PrepareRenderState(pipeline);
+    PrepareRenderState(pipeline, meta->scene_color_submode == 1u);
     NoteUpscalerDraw(pipeline);
     if (gbuffer_draw && meta->has_camera_cb) {
         if (camera_motion && !camera_motion->PassHasCamera()) {
@@ -4982,9 +4988,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
 
     const auto state = BeginRendering(pipeline);
-    if (heat_haze_capture_armed) [[unlikely]] {
-        MaybeCapturePreVfxHdr(pipeline, state);
-    }
 
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared);
@@ -5455,7 +5458,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         const u32 first_vertex = vertex_offset;
         const u32 first_instance = instance_offset;
-        if (!Breadcrumbs::Enabled() && !DynCheck::Enabled()) [[likely]] {
+        if (CheckDebugDrawBisect(pipeline, &state, num_indices, num_instances)) [[unlikely]] {
+            // Skipped by Insert -> Developer Debug Draw Call Bisector.
+        } else if (!Breadcrumbs::Enabled() && !DynCheck::Enabled()) [[likely]] {
             const u64 cur_epoch = scheduler.DescriptorStateEpoch();
             vk::Pipeline& tracked_pipe =
                 (gbuf_reorder_bucket < Scheduler::kNumReorderBuckets)
@@ -5473,6 +5478,24 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 (is_indexed && occ_probe_entry_idx >= 0 && scene_occlusion_culler)
                     ? scene_occlusion_culler->AllocateQuery(static_cast<u16>(occ_probe_entry_idx))
                     : -1;
+            const bool dbg_twosided =
+                BbDrawBisect::g_last_draw_twosided.load(std::memory_order_relaxed);
+            BbDrawBisect::TorchHandleOverlay torch_ov{};
+            const bool has_torch_ov =
+                is_indexed && !dbg_twosided &&
+                BbDrawBisect::LookupTorchHandleLocalShadowOverlay(
+                    state.width, state.height, state.depth_stencil_attachment.has_depth,
+                    num_indices, torch_ov);
+            const vk::CullModeFlags dbg_restore_cull =
+                (dbg_twosided || has_torch_ov) ? scheduler.GetDynamicState().CurrentCullMode()
+                                               : vk::CullModeFlags{};
+            const bool dbg_toggle_cull =
+                dbg_twosided && (dbg_restore_cull != vk::CullModeFlagBits::eNone);
+            if (dbg_toggle_cull) [[unlikely]] {
+                scheduler.Record([](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.setCullMode(vk::CullModeFlagBits::eNone);
+                });
+            }
             if (is_indexed) {
                 if (hw_occ_query_slot >= 0) {
                     const vk::QueryPool occ_pool = *scene_occlusion_culler->pool;
@@ -5528,6 +5551,22 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
                     });
                 }
+            }
+            if (has_torch_ov && dbg_restore_cull != vk::CullModeFlagBits::eNone) [[unlikely]] {
+                scheduler.Record([torch_ov, num_instances, first_vertex, first_instance,
+                                  dbg_restore_cull](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.setCullMode(vk::CullModeFlagBits::eNone);
+                    cmdbuf.drawIndexed(torch_ov.count0, num_instances, torch_ov.first0,
+                                       s32(first_vertex), first_instance);
+                    cmdbuf.drawIndexed(torch_ov.count1, num_instances, torch_ov.first1,
+                                       s32(first_vertex), first_instance);
+                    cmdbuf.setCullMode(dbg_restore_cull);
+                });
+            }
+            if (dbg_toggle_cull) [[unlikely]] {
+                scheduler.Record([dbg_restore_cull](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.setCullMode(dbg_restore_cull);
+                });
             }
         } else {
         bound_graphics_pipeline = handle;
@@ -5738,17 +5777,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
                 native_ssr_inputs.valid = false;
             }
-            const bool bloom_haze_active =
-                BbSettings::NativePostFxActive() &&
-                s.effects[7].load(std::memory_order_relaxed) &&
-                (s.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f) &&
-                s.fire_heat_haze.load(std::memory_order_relaxed);
-            if (bloom_haze_active) {
-                native_postfx->InvalidateOpaqueHdr();
-                heat_haze_capture_armed = true;
-            } else {
-                heat_haze_capture_armed = false;
-            }
         }
     }
     }
@@ -5838,11 +5866,17 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
         u8 fx_mask = 0;
         if (BbSettings::EffectiveAoMode() >= 2)                       fx_mask |= 0x01u;
         if (sq >= 2 && settings.contact_shadows.load(std::memory_order_relaxed)) fx_mask |= 0x02u;
+        static const bool native_sh_on = []() noexcept {
+            const char* e = std::getenv("BB_NATIVE_SHADERS");
+            return !e || e[0] != '0';
+        }();
+        const int dyn_sh_mode = BbSettings::EffectiveDynamicShadowsMode();
+        if (dyn_sh_mode >= 1 && native_sh_on)                         fx_mask |= 0x04u;
         if (settings.true_black_hdr.load(std::memory_order_relaxed))  fx_mask |= 0x08u;
         if (sq >= 2 && settings.pcss_shadows.load(std::memory_order_relaxed))    fx_mask |= 0x10u;
         if (settings.ssgi_enabled.load(std::memory_order_relaxed))    fx_mask |= 0x20u;
         if (sq == 0)                                                  fx_mask |= 0x40u;
-        if (BbSettings::EffectiveDynamicShadowsMode() >= 2)           fx_mask |= 0x80u;
+        if (dyn_sh_mode >= 2)                                         fx_mask |= 0x80u;
         frame_fx_mask = fx_mask;
         const u8 mb_cam = static_cast<u8>(
             std::clamp(settings.motion_blur_camera.load(std::memory_order_relaxed), 0, 3));
@@ -6648,79 +6682,6 @@ void Rasterizer::MaybeCaptureNativeSsrInputs(const GraphicsPipeline* pipeline,
     }
 }
 
-void Rasterizer::MaybeCapturePreVfxHdr(const GraphicsPipeline* pipeline, const RenderState& state) {
-    if (!heat_haze_capture_armed || !pipeline || !native_postfx ||
-        state.num_color_attachments == 0u || !cb_descs[0].first) {
-        return;
-    }
-    const auto* vs_stage = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
-    const u64 vs_hash = vs_stage ? vs_stage->pgm_hash : 0ull;
-    switch (vs_hash) {
-    case 0x000000000934da13ULL: // GXFfxbumpTexture.vpo
-    case 0x000000005dba4ec5ULL: // GXFfxcolorOnly.vpo
-    case 0x0000000050ef54e7ULL: // GXFfxmultiTexture.vpo
-    case 0x0000000089be0747ULL: // GXFfxpointSprite.vpo
-    case 0x00000000ff9ac40bULL: // GXFfxsimpleTexture.vpo
-    case 0x000000007d63e82dULL: // GXFfxsoftBumpTexture.vpo
-    case 0x00000000a54ce70eULL: // GXFfxsoftMultiTexture.vpo
-    case 0x0000000041ae600fULL: // GXFfxsoftTexture.vpo
-    case 0x000000004cd21a0fULL: // GXFfxtessellate(Soft)(Bump)Texture.vpo
-    case 0x000000008b2c5098ULL: // GXFfxtessellateMultiTexture.vpo
-    case 0x00000000c863cbbcULL: // GXFfxtessellatePointSprite.vpo
-    case 0x00000000df0f1658ULL: // GXFfxtessellateQuadLineColorOnly.vpo
-    case 0x00000000d2a80d7aULL: // GXFfxtessellateSoftMultiTexture.vpo
-    case 0x000000004dde1a10ULL: // GXFfxtessellateTexture.vpo
-    case 0x00000000e8b6cda1ULL: // GXFfxtessellateTracerBumpTexture.vpo
-    case 0x000000002cdb6271ULL: // GXFfxtessellateTracerTexture.vpo
-    case 0x000000004d803411ULL: // GXFfxtexture.vpo
-    case 0x000000000ed5d637ULL: // VS_VFX_OptStandardParticle.vpo
-    case 0x00000000073ddffcULL: // VS_VFX_SparkParticle.vpo
-    case 0x0000000016e3fa9fULL: // VS_VFX_StandardParticle.vpo
-        break;
-    default:
-        return;
-    }
-    auto& cb0_img = texture_cache.GetImage(cb_descs[0].first);
-    const auto base_sz = scene_targets ? scene_targets->BaseSize() : SceneResolution::Size{};
-    const bool is_main_hdr =
-        cb0_img.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
-        ((base_sz.width == 0u || base_sz.height == 0u) ||
-         SceneTargets::MatchesGnmSceneDim(cb0_img.info.size.width, cb0_img.info.size.height,
-                                          base_sz.width, base_sz.height));
-    if (!is_main_hdr) {
-        return;
-    }
-    if (scheduler.HasPendingReorderBuckets()) {
-        scheduler.FlushReorderBuckets();
-    }
-    vk::Image proxy_img = VK_NULL_HANDLE;
-    u32 proxy_w = 0u;
-    u32 proxy_h = 0u;
-    if (scene_targets && scene_targets->Reduced() && scene_targets->ProxyCurrent(cb0_img, 0u)) {
-        const auto tgt =
-            scene_targets->Attachment(cb_descs[0].first, cb_descs[0].second.view_info);
-        if (tgt.image && tgt.view == state.color_attachments[0].image_view) {
-            const auto psz = scene_targets->ProxySize(cb0_img, 0u);
-            proxy_img = tgt.image;
-            proxy_w = psz.width;
-            proxy_h = psz.height;
-        }
-    }
-    native_postfx->CaptureOpaqueHdr(cb0_img, proxy_img, proxy_w, proxy_h);
-    if (!proxy_img) {
-        runtime.Transit(&cb0_img, vk::ImageLayout::eColorAttachmentOptimal,
-                        vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                        vk::AccessFlagBits2::eColorAttachmentRead |
-                            vk::AccessFlagBits2::eColorAttachmentWrite);
-        runtime.FlushBarriers();
-    }
-    // Critical: CaptureOpaqueHdr ended the active dynamic render pass to run vkCmdBlitImage.
-    // Invalidate BeginRendering's render-pass memo so BeginDraw reopens vkCmdBeginRendering!
-    last_begin_memo_hit = false;
-    begin_memo.valid = false;
-    heat_haze_capture_armed = false;
-}
-
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
                            bool is_indexed, bool jitter_eligible,
                            const PreparedDraw* draw_prepared, u32 index_offset,
@@ -6980,7 +6941,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             bilateral_blur->FlushDeferredCopy();
         }
     }
-    PrepareRenderState(pipeline);
+    PrepareRenderState(pipeline, true);
     NoteUpscalerDraw(pipeline);
     if (!BindResources(pipeline)) {
         ResetBindings(false);
@@ -7030,9 +6991,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         CheckPendingCmbAlbedoForActiveDraw();
     }
     const auto state = BeginRendering(pipeline);
-    if (heat_haze_capture_armed) [[unlikely]] {
-        MaybeCapturePreVfxHdr(pipeline, state);
-    }
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {
@@ -7809,7 +7767,251 @@ void Rasterizer::MarkPassDirect(const GraphicsPipeline* pipeline, const RenderSt
     }
 }
 
+bool Rasterizer::CheckDebugDrawBisect(const GraphicsPipeline* pipeline, const RenderState* state,
+                                      u32 num_indices, u32 num_instances) noexcept {
+    BbDrawBisect::g_last_draw_twosided.store(false, std::memory_order_relaxed);
+    const auto& s = BbSettings::Get();
+    if (pipeline) [[likely]] {
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (ps && ps->pgm_hash == 0x000000000150b093ULL &&
+            pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == 0x0000000065dd13b5ULL &&
+            !s.fire_heat_haze.load(std::memory_order_relaxed)) [[unlikely]] {
+            // Suppress native 3D GXFfx fire heat-refraction billboard when Fire Heat Haze is Off.
+            return true;
+        }
+    }
+    if (!s.dbg_draw_bisect.load(std::memory_order_relaxed)) [[likely]] {
+        return false;
+    }
+    if (!pipeline || !state) {
+        return false;
+    }
+    const u32 w = state->width;
+    const u32 h = state->height;
+    const u32 mrt = state->num_color_attachments;
+    const bool has_depth = state->depth_stencil_attachment.has_depth;
+    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const u64 vs_hash = vs.pgm_hash;
+    const u64 ps_hash = ps ? ps->pgm_hash : 0ull;
+    const u8 cull_bits =
+        static_cast<u8>(static_cast<u32>(scheduler.GetDynamicState().CurrentCullMode()) & 0x3u);
+
+    const bool is_csm =
+        has_depth &&
+        ((mrt <= 1u && w == h && w >= 1024u) || (mrt == 0u && w >= 2048u && h >= 512u) ||
+         ps_hash == 0x006c079bull || ps_hash == 0xa0e88f56ull || ps_hash == 0x7cde8e5full ||
+         ps_hash == 0x03c8079full || ps_hash == 0xa2108f5eull || ps_hash == 0x92852ef3ull);
+    const bool is_local =
+        (w == h && (w == 64u || w == 128u || w == 256u || w == 512u) && has_depth);
+    if ((is_csm || is_local) && dbg_bisect_shadow_count < kMaxDbgShadowSeen) {
+        auto& e = dbg_bisect_shadow_seen[dbg_bisect_shadow_count++];
+        e.idx_cnt = num_indices;
+        e.res = static_cast<u16>(std::min<u32>(w, 65535u));
+        e.is_csm = is_csm ? 1u : 0u;
+        e.cull = cull_bits;
+        e.vs = vs_hash;
+        e.ps = ps_hash;
+    }
+    if ((is_csm || is_local) &&
+        BbDrawBisect::g_force_twosided_shadow.load(std::memory_order_relaxed)) {
+        const u32 sel_idx = s.dbg_sel_idx_cnt.load(std::memory_order_relaxed);
+        if (sel_idx > 0u && num_indices == sel_idx) {
+            BbDrawBisect::g_last_draw_twosided.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    const int filt = s.dbg_draw_filter.load(std::memory_order_relaxed);
+    bool match = true;
+    if (filt == 1) {
+        // G-Buffer scene meshes (opaque/alpha world, characters, weapons).
+        match = (mrt >= 4u && w >= 640u);
+    } else if (filt == 2) {
+        // Forward / VFX / Distortion / Post sprites (1-2 MRT scene passes, excludes UI).
+        const bool in_ui = ui_pass_started || (upscaler && upscaler->InUiPhase());
+        match = (!in_ui && mrt >= 1u && mrt <= 2u && w >= 640u && has_depth);
+    } else if (filt == 3) {
+        // Shadow passes only (CSM + Local cubemaps).
+        match = (is_csm || is_local);
+    }
+    if (!match) {
+        return false;
+    }
+
+    // Collect unique deterministic mesh keys (vs, ps, num_indices) while unfrozen so worker thread
+    // reordering and HW occlusion never shuffle indices or flicker during bisection!
+    if (!dbg_bisect_frozen) {
+        bool exists = false;
+        for (u32 i = 0u; i < dbg_bisect_live_count; ++i) {
+            const auto& k = dbg_bisect_live[i];
+            if (k.idx_cnt == num_indices && k.vs == vs_hash && k.ps == ps_hash) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && dbg_bisect_live_count < kMaxDbgBisectKeys) {
+            auto& k = dbg_bisect_live[dbg_bisect_live_count++];
+            k.vs = vs_hash;
+            k.ps = ps_hash;
+            k.idx_cnt = num_indices;
+            k.inst_cnt = std::max<u32>(1u, num_instances);
+            k.w = static_cast<u16>(std::min<u32>(w, 65535u));
+            k.h = static_cast<u16>(std::min<u32>(h, 65535u));
+            k.mrt = static_cast<u8>(std::min<u32>(mrt, 255u));
+            k.cull = cull_bits;
+        }
+    }
+
+    const int skip_min = s.dbg_draw_min.load(std::memory_order_relaxed);
+    const int skip_max = s.dbg_draw_max.load(std::memory_order_relaxed);
+    if (skip_min < 1 || skip_max < skip_min || dbg_bisect_table_count == 0u) {
+        return false;
+    }
+
+    // Match against the frozen sorted unique-mesh slice [skip_min-1 .. skip_max-1].
+    const u32 lo = static_cast<u32>(skip_min - 1);
+    const u32 hi = std::min<u32>(static_cast<u32>(skip_max - 1), dbg_bisect_table_count - 1u);
+    for (u32 i = lo; i <= hi; ++i) {
+        const auto& k = dbg_bisect_table[i];
+        if (k.idx_cnt == num_indices && k.vs == vs_hash && k.ps == ps_hash) {
+            if (dbg_bisect_log_frame && dbg_bisect_logged_count < 32u) {
+                ++dbg_bisect_logged_count;
+                static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
+                std::printf(
+                    "[DrawBisect] #%u idx=%u inst=%u %ux%u [MRT=%u D=%d] vs=%016llx ps=%016llx cull=%s\n",
+                    i + 1u, num_indices, std::max<u32>(1u, num_instances), w, h, mrt,
+                    has_depth ? 1 : 0, static_cast<unsigned long long>(vs_hash),
+                    static_cast<unsigned long long>(ps_hash), kCullNames[cull_bits & 3u]);
+            }
+            return BbDrawBisect::g_hide_selected.load(std::memory_order_relaxed);
+        }
+    }
+    return false;
+}
+
+void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
+    auto& s = BbSettings::Get();
+    if (!s.dbg_draw_bisect.load(std::memory_order_relaxed)) [[likely]] {
+        if (dbg_bisect_table_count != 0u || dbg_bisect_live_count != 0u || dbg_bisect_frozen) {
+            dbg_bisect_table_count = 0u;
+            dbg_bisect_live_count = 0u;
+            dbg_bisect_shadow_count = 0u;
+            dbg_bisect_frozen = false;
+            dbg_bisect_last_filter = -1;
+            dbg_bisect_log_frame = false;
+        }
+        return;
+    }
+
+    const int filt = s.dbg_draw_filter.load(std::memory_order_relaxed);
+    const int skip_min = s.dbg_draw_min.load(std::memory_order_relaxed);
+    const int skip_max = s.dbg_draw_max.load(std::memory_order_relaxed);
+    if (filt != dbg_bisect_last_filter) {
+        dbg_bisect_last_filter = filt;
+        dbg_bisect_frozen = false;
+        dbg_bisect_table_count = 0u;
+    }
+
+    // Freeze the unique-mesh table the moment skip range becomes active (Min >= 1), and unfreeze
+    // automatically when Reset to 0 so the user can move camera / re-snapshot cleanly!
+    const bool want_freeze = (skip_min >= 1 && skip_max >= skip_min);
+    if (!want_freeze) {
+        dbg_bisect_frozen = false;
+        if (dbg_bisect_live_count > 0u) {
+            std::sort(dbg_bisect_live.begin(), dbg_bisect_live.begin() + dbg_bisect_live_count,
+                      [](const DbgBisectMeshKey& a, const DbgBisectMeshKey& b) {
+                          if (a.idx_cnt != b.idx_cnt) return a.idx_cnt < b.idx_cnt;
+                          if (a.ps != b.ps) return a.ps < b.ps;
+                          return a.vs < b.vs;
+                      });
+            dbg_bisect_table_count = dbg_bisect_live_count;
+            std::copy_n(dbg_bisect_live.begin(), dbg_bisect_table_count, dbg_bisect_table.begin());
+        }
+    } else if (!dbg_bisect_frozen) {
+        if (dbg_bisect_table_count == 0u && dbg_bisect_live_count > 0u) {
+            std::sort(dbg_bisect_live.begin(), dbg_bisect_live.begin() + dbg_bisect_live_count,
+                      [](const DbgBisectMeshKey& a, const DbgBisectMeshKey& b) {
+                          if (a.idx_cnt != b.idx_cnt) return a.idx_cnt < b.idx_cnt;
+                          if (a.ps != b.ps) return a.ps < b.ps;
+                          return a.vs < b.vs;
+                      });
+            dbg_bisect_table_count = dbg_bisect_live_count;
+            std::copy_n(dbg_bisect_live.begin(), dbg_bisect_table_count, dbg_bisect_table.begin());
+        }
+        dbg_bisect_frozen = true;
+    }
+
+    s.dbg_draw_total.store(static_cast<int>(dbg_bisect_table_count), std::memory_order_relaxed);
+    if (skip_min >= 1 && static_cast<u32>(skip_min) <= dbg_bisect_table_count) {
+        const auto& sel = dbg_bisect_table[static_cast<u32>(skip_min - 1)];
+        s.dbg_sel_vs.store(sel.vs, std::memory_order_relaxed);
+        s.dbg_sel_ps.store(sel.ps, std::memory_order_relaxed);
+        s.dbg_sel_idx_cnt.store(sel.idx_cnt, std::memory_order_relaxed);
+        s.dbg_sel_inst_cnt.store(sel.inst_cnt, std::memory_order_relaxed);
+        s.dbg_sel_w.store(sel.w, std::memory_order_relaxed);
+        s.dbg_sel_h.store(sel.h, std::memory_order_relaxed);
+        s.dbg_sel_mrt.store(sel.mrt, std::memory_order_relaxed);
+        s.dbg_sel_cull.store(sel.cull, std::memory_order_relaxed);
+
+        u16 csm_hits = 0u;
+        u16 local_hits = 0u;
+        u16 local_max_res = 0u;
+        u8 csm_cull = 0xFFu;
+        u8 local_cull = 0xFFu;
+        for (u32 i = 0u; i < dbg_bisect_shadow_count; ++i) {
+            const auto& e = dbg_bisect_shadow_seen[i];
+            if (e.idx_cnt != sel.idx_cnt) {
+                continue;
+            }
+            if (e.is_csm) {
+                ++csm_hits;
+                csm_cull = e.cull;
+            } else {
+                ++local_hits;
+                if (e.res > local_max_res) {
+                    local_max_res = e.res;
+                }
+                local_cull = e.cull;
+            }
+            if (dbg_bisect_log_frame && (csm_hits + local_hits) <= 16u) {
+                static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
+                std::printf("[DrawBisect-ShadowMatch] %s %ux%u idx=%u vs=%016llx ps=%016llx cull=%s\n",
+                            e.is_csm ? "CSM" : "LocalShadow", unsigned(e.res), unsigned(e.res),
+                            e.idx_cnt, static_cast<unsigned long long>(e.vs),
+                            static_cast<unsigned long long>(e.ps), kCullNames[e.cull & 3u]);
+            }
+        }
+        s.dbg_sel_csm_hits.store(csm_hits, std::memory_order_relaxed);
+        s.dbg_sel_local_hits.store(local_hits, std::memory_order_relaxed);
+        s.dbg_sel_local_max_res.store(local_max_res, std::memory_order_relaxed);
+        s.dbg_sel_csm_cull.store(csm_cull, std::memory_order_relaxed);
+        s.dbg_sel_local_cull.store(local_cull, std::memory_order_relaxed);
+        if (dbg_bisect_log_frame) {
+            static constexpr const char* kCullNames[4] = {"None", "Front", "Back", "Front+Back"};
+            std::printf(
+                "[DrawBisect-Summary] #%d idx=%u vs=%016llx ps=%016llx %ux%u [MRT=%u] cull=%s -> "
+                "CSM=%u LocalShadow=%u (max=%upx) / %u shadow draws\n",
+                skip_min, sel.idx_cnt, static_cast<unsigned long long>(sel.vs),
+                static_cast<unsigned long long>(sel.ps), unsigned(sel.w), unsigned(sel.h),
+                unsigned(sel.mrt), kCullNames[sel.cull & 3u], unsigned(csm_hits),
+                unsigned(local_hits), unsigned(local_max_res), dbg_bisect_shadow_count);
+            std::fflush(stdout);
+        }
+    } else {
+        s.dbg_sel_idx_cnt.store(0u, std::memory_order_relaxed);
+        s.dbg_sel_csm_hits.store(0u, std::memory_order_relaxed);
+        s.dbg_sel_local_hits.store(0u, std::memory_order_relaxed);
+        s.dbg_sel_local_max_res.store(0u, std::memory_order_relaxed);
+    }
+
+    dbg_bisect_live_count = 0u;
+    dbg_bisect_shadow_count = 0u;
+    dbg_bisect_logged_count = 0u;
+    dbg_bisect_log_frame = s.dbg_draw_log_once.exchange(false, std::memory_order_relaxed);
+}
+
 void Rasterizer::NoteFrameStart() {
+    FinalizeDebugDrawBisectFrame();
     g_draws_in_frame.store(0, std::memory_order_relaxed);
     g_mid_frame_flushed.store(false, std::memory_order_relaxed);
     frame_fx_mask_valid = false;

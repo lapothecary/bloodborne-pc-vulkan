@@ -245,6 +245,9 @@ void eval_shadowed_point_light(
     if ((fx_bits & 0x80u) != 0u) {
         cheb = (s2f(base + 19u) <= 0.001) ? 1.0 : eval_cube_depth_pcss(sh_img, pos_v, sh_vec, N, NdotL, sh_scale);
     } else {
+        if ((fx_bits & 0x04u) != 0u) {
+            sh_vec = g_v2w0 * sh_vec.x + g_v2w1 * sh_vec.y + g_v2w2 * sh_vec.z;
+        }
         // Clamp cubemap face UVs to [0.5/W, 1 - 0.5/W] so SS_WrapLinear never wraps across a
         // Color2DArray face border into the opposite 90-degree edge (1-px bright shadow seam, #50).
         vec3 sh_c = shadow_cube_coords(sh_vec);

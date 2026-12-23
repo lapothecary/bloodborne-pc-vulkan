@@ -488,9 +488,22 @@ struct Values {
     /// Runtime availability of the NativePostFX dispatch hook (0x21d5f80 in 04_SceneRenderer);
     /// cleared by BbGoldenEngine::PatchImage() when 04_SceneRenderer / DirectVk V5 is skipped.
     std::atomic<bool> native_postfx_pipeline_available{true};
-    /// Convective heat-haze air refraction rising above blazing fires & torches (Native PostFX).
+    /// Built-in 3D depth-tested fire heat refraction (`GXFfxdistortion.vpo / GXFfxdistortionBump.ppo`,
+    /// VS=0x65dd13b5 / PS=0x0150b093) above bonfires and torches (works in all PostFX & Bloom modes).
     std::atomic<bool> fire_heat_haze{true};
-    std::atomic<float> fire_heat_haze_strength{1.00f};
+    /// Replaces LightBlinkCtrl::Update (0x00ea25f0) linear triangle-wave pulsing on bonfires, torches,
+    /// and sconces with multi-octave organic fire flicker (strictly within vanilla [factorMin, factorMax]).
+    std::atomic<bool> realistic_fire_flicker{true};
+    /// Live Player & Held Light intensity multipliers (0.00 = Off, 1.00 = Default, up to 4.00 = 400%;
+    /// scales linear diffuse/specular power & sqrt(scale) radius via FFXPointLightAction::Update hook):
+    /// - player_light_intensity: default invisible Player Aura Light (FXR 210)
+    /// - coop_light_intensity: Multiplayer / Covenant Role Aura Light (FXR 211..215)
+    /// - hand_lantern_intensity: Hand Lantern (FXR 21052)
+    /// - torch_light_intensity: Torch & Hunter's Torch (FXR 21051)
+    std::atomic<float> player_light_intensity{1.00f};
+    std::atomic<float> coop_light_intensity{1.00f};
+    std::atomic<float> hand_lantern_intensity{1.00f};
+    std::atomic<float> torch_light_intensity{1.00f};
     /// Live tuning sliders (Insert overlay only, not persisted to game menu) for Native Vulkan PostFX:
     /// - native_bloom_intensity: multiplier on exact Yebis2 Bloom composite gain (default: 1.00).
     /// - native_bloom_threshold: multiplier on GPARAM GlareThreshold (default: 1.00).
@@ -512,6 +525,31 @@ struct Values {
     std::atomic<float> native_ca_falloff{0.55f};
     std::atomic<int> native_ca_mode{0};
     std::atomic<bool> native_mb_debug_vis{false};
+    // Runtime-only Reactive mask debug status (0=off, 1=mask captured, 2=empty frame / no blended VFX).
+    std::atomic<std::uint8_t> dbg_reactive_status{0};
+    // Live Draw-Call Bisector & Shadow Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
+    std::atomic<bool> dbg_draw_bisect{false};
+    // Live Point-Light Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
+    std::atomic<bool> dbg_light_inspect{false};
+    std::atomic<std::uint64_t> dbg_light_mute_key{0};
+    std::atomic<int> dbg_draw_filter{1};
+    std::atomic<int> dbg_draw_min{0};
+    std::atomic<int> dbg_draw_max{0};
+    std::atomic<bool> dbg_draw_log_once{false};
+    std::atomic<int> dbg_draw_total{0};
+    std::atomic<std::uint64_t> dbg_sel_vs{0};
+    std::atomic<std::uint64_t> dbg_sel_ps{0};
+    std::atomic<std::uint32_t> dbg_sel_idx_cnt{0};
+    std::atomic<std::uint32_t> dbg_sel_inst_cnt{0};
+    std::atomic<std::uint16_t> dbg_sel_w{0};
+    std::atomic<std::uint16_t> dbg_sel_h{0};
+    std::atomic<std::uint8_t> dbg_sel_mrt{0};
+    std::atomic<std::uint8_t> dbg_sel_cull{0};
+    std::atomic<std::uint16_t> dbg_sel_csm_hits{0};
+    std::atomic<std::uint16_t> dbg_sel_local_hits{0};
+    std::atomic<std::uint16_t> dbg_sel_local_max_res{0};
+    std::atomic<std::uint8_t> dbg_sel_csm_cull{0xFF};
+    std::atomic<std::uint8_t> dbg_sel_local_cull{0xFF};
     /// Camera Motion Blur (world/background blur on camera turn, FPS-normalized):
     /// 0 = Off, 1 = Low, 2 = Default (PS4 30-FPS parity), 3 = High.
     std::atomic<int> motion_blur_camera{2};
@@ -638,8 +676,13 @@ inline const char* EffectiveAoLogName() noexcept {
     return (EffectiveAoAlgorithm() == 2) ? "XeGTAO" : "VBAO";
 }
 /// Dynamic Light Shadows mode: 0 = Off, 1 = Default (classic local shadows), 2 = Enhanced (high-res camera-invariant).
+/// When Shadow Quality is Off (0), local dynamic shadows are also disabled while preserving the saved
+/// Dynamic Shadows preference for when Shadow Quality is raised above Off.
 inline int EffectiveDynamicShadowsMode() noexcept {
     const auto& s = Get();
+    if (s.shadow_quality.load(std::memory_order_relaxed) == 0) {
+        return 0;
+    }
     if (!s.effects[5].load(std::memory_order_relaxed)) {
         return 0;
     }
@@ -775,6 +818,52 @@ inline void SetSsgiPercent(int pct) noexcept {
     } else if (!(s.ssgi_intensity.load(std::memory_order_relaxed) > 0.05f)) {
         s.ssgi_intensity.store(1.00f, std::memory_order_relaxed);
     }
+}
+/// Player / Multiplayer / Hand Lantern / Torch light intensity slider helpers
+/// (0% = Off, 100% = Default, up to 400%, step 10%).
+inline constexpr int PlayerLightPercentMin = 0;
+inline constexpr int PlayerLightPercentMax = 400;
+inline constexpr int PlayerLightPercentDefault = 100;
+inline constexpr int PlayerLightPercentStep = 10;
+inline int FloatToLightPercent(float f) noexcept {
+    if (!(f > 1e-4f)) return PlayerLightPercentMin;
+    const int pct = static_cast<int>(f * 100.0f + 0.5f);
+    return (pct < PlayerLightPercentMin)
+               ? PlayerLightPercentMin
+               : (pct > PlayerLightPercentMax ? PlayerLightPercentMax : pct);
+}
+inline int ClampLightPercent(int pct) noexcept {
+    return (pct <= PlayerLightPercentMin)
+               ? PlayerLightPercentMin
+               : (pct >= PlayerLightPercentMax ? PlayerLightPercentMax : pct);
+}
+inline int EffectivePlayerLightPercent() noexcept {
+    return FloatToLightPercent(Get().player_light_intensity.load(std::memory_order_relaxed));
+}
+inline void SetPlayerLightPercent(int pct) noexcept {
+    Get().player_light_intensity.store(static_cast<float>(ClampLightPercent(pct)) * 0.01f,
+                                       std::memory_order_relaxed);
+}
+inline int EffectiveCoopLightPercent() noexcept {
+    return FloatToLightPercent(Get().coop_light_intensity.load(std::memory_order_relaxed));
+}
+inline void SetCoopLightPercent(int pct) noexcept {
+    Get().coop_light_intensity.store(static_cast<float>(ClampLightPercent(pct)) * 0.01f,
+                                     std::memory_order_relaxed);
+}
+inline int EffectiveHandLanternPercent() noexcept {
+    return FloatToLightPercent(Get().hand_lantern_intensity.load(std::memory_order_relaxed));
+}
+inline void SetHandLanternPercent(int pct) noexcept {
+    Get().hand_lantern_intensity.store(static_cast<float>(ClampLightPercent(pct)) * 0.01f,
+                                       std::memory_order_relaxed);
+}
+inline int EffectiveTorchLightPercent() noexcept {
+    return FloatToLightPercent(Get().torch_light_intensity.load(std::memory_order_relaxed));
+}
+inline void SetTorchLightPercent(int pct) noexcept {
+    Get().torch_light_intensity.store(static_cast<float>(ClampLightPercent(pct)) * 0.01f,
+                                      std::memory_order_relaxed);
 }
 /// Whether Bloodborne's guest AA (Yebis2 AA / Pass 0x34/9 sub_e58c50) should execute.
 /// Disabled whenever a temporal upscaler (DLSS/DLAA/FSR/TAA) is active or when NativePostFX

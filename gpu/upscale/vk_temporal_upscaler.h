@@ -70,12 +70,12 @@ public:
     void OnSceneColor(VideoCore::ImageId color);
 
     /// A blended (transparent) draw into the scene color that is not a full-screen pass: the
-    /// first one of a frame snapshots the opaque scene for the reactive mask.
-    void OnBlendedSceneDraw();
+    /// first one of a frame snapshots the opaque scene for the reactive mask. Returns true if it ended rendering.
+    bool OnBlendedSceneDraw();
 
     /// A full-screen pass into the scene color: after a snapshot, the reactive mask is taken
-    /// before it (the fog composite rewrites every pixel).
-    void OnSceneComposite();
+    /// before it (the fog composite rewrites every pixel). Returns true if it ended rendering.
+    bool OnSceneComposite();
 
     /// Before a compute dispatch: the post-processing combine shader triggers the upscale.
     void OnDispatch(u64 cs_hash);
@@ -481,6 +481,11 @@ private:
     vk::UniqueDescriptorSetLayout merge_desc_layout;
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;
+    vk::UniqueDescriptorSetLayout debug_desc_layout;
+    vk::UniquePipelineLayout debug_pipeline_layout;
+    vk::UniquePipeline debug_pipeline;
+    vk::UniquePipeline debug_ldr_pipeline;
+    void RecordDebugOverlay(vk::Image target, bool ldr, u32 ow, u32 oh, bool has_reactive);
     std::array<VideoCore::HostImage, 2> taa_history;
     std::array<vk::UniqueImageView, 2> taa_history_views;
     u32 taa_next = 0;

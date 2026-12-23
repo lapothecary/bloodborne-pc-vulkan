@@ -414,6 +414,11 @@ std::string BuildActiveSettingsLine() {
                            : 0;
     const int bloom_pct = BbSettings::EffectiveBloomPercent();
     const int haze_on = s.fire_heat_haze.load(std::memory_order_relaxed) ? 1 : 0;
+    const int flick_on = s.realistic_fire_flicker.load(std::memory_order_relaxed) ? 1 : 0;
+    const int pl_pct = BbSettings::EffectivePlayerLightPercent();
+    const int coop_pct = BbSettings::EffectiveCoopLightPercent();
+    const int lant_pct = BbSettings::EffectiveHandLanternPercent();
+    const int torch_pct = BbSettings::EffectiveTorchLightPercent();
     const int ca_pct = BbSettings::EffectiveCaPercent();
     const char* ca_mode_str = (s.native_ca_mode.load(std::memory_order_relaxed) != 0) ? "Opt" : "Def";
     const char* ao_str = BbSettings::EffectiveAoLogName();
@@ -433,15 +438,16 @@ std::string BuildActiveSettingsLine() {
     const int voice_v = std::clamp(s.voice_volume.load(std::memory_order_relaxed), 0, 10);
     const int ui_sfx_on = s.ui_sfx.load(std::memory_order_relaxed) ? 1 : 0;
 
-    char buf[512];
+    char buf[576];
     std::snprintf(
         buf, sizeof(buf),
         "Active Settings: %dx%d -> %dx%d (%s, %s, %s, LL %s) | Up: %s (%s, P=%d, Jit=%d, FG=%s) | "
-        "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d%% Haze=%d CA=%d%%/%s) | "
-        "AO=%s DynSh=%s SSR=%s SSGI=%d%% PCSS=%d HDR=%d TQ=%d SQ=%d AF=%dx Cloth=%s | Vol(BGM=%d SE=%d V=%d UI=%d)",
+        "PostFX: %s (DoF=%d MB=%d/%d Bloom=%d%% Haze=%d Flick=%d CA=%d%%/%s) | "
+        "AO=%s DynSh=%s SSR=%s SSGI=%d%% PCSS=%d HDR=%d PL=%d/%d/%d/%d%% TQ=%d SQ=%d AF=%dx Cloth=%s | Vol(BGM=%d SE=%d V=%d UI=%d)",
         rw, rh, out.width, out.height, win_str, vsync_str, cap_str, ll_str, up_label.c_str(), preset_str,
         dlss_p, jitter_on, fg_str, nat_pfx ? "Native" : "Yebis2", dof_on, mb_cam, mb_obj, bloom_pct,
-        haze_on, ca_pct, ca_mode_str, ao_str, dyn_sh_str, ssr_str, ssgi_pct, pcss_on, hdr_on, tq, sq, af, cloth_str,
+        haze_on, flick_on, ca_pct, ca_mode_str, ao_str, dyn_sh_str, ssr_str, ssgi_pct, pcss_on, hdr_on,
+        pl_pct, coop_pct, lant_pct, torch_pct, tq, sq, af, cloth_str,
         bgm_v, se_v, voice_v, ui_sfx_on);
     return std::string(buf);
 }
