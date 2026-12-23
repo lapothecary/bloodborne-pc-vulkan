@@ -150,26 +150,48 @@ bool EnvEquals(const wchar_t* name, const wchar_t* expected) {
     return wcscmp(buf, expected) == 0;
 }
 
-bool IniRequestsOnline(const fs::path& ini_path) {
+std::string ReadIniValue(const fs::path& ini_path, const char* key) {
     std::ifstream f(ini_path);
-    if (!f) return false;
+    if (!f) return {};
     std::string line;
+    auto trim = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string{};
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
     while (std::getline(f, line)) {
-        size_t eq = line.find('=');
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';' || t[0] == '[') continue;
+        size_t eq = t.find('=');
         if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        std::string v = line.substr(eq + 1);
-        auto trim = [](std::string s) {
-            size_t a = s.find_first_not_of(" \t\r\n");
-            if (a == std::string::npos) return std::string{};
-            size_t b = s.find_last_not_of(" \t\r\n");
-            return s.substr(a, b - a + 1);
-        };
-        k = trim(k);
-        v = trim(v);
-        if (k == "online_pool" && !v.empty() && v != "offline") return true;
+        if (trim(t.substr(0, eq)) == key) {
+            return trim(t.substr(eq + 1));
+        }
     }
-    return false;
+    return {};
+}
+
+bool IniRequestsOnline(const fs::path& ini_path) {
+    const std::string v = ReadIniValue(ini_path, "online_pool");
+    return !v.empty() && v != "offline";
+}
+
+fs::path ResolveWatchedModsDir(const fs::path& data_dir) {
+    wchar_t env_buf[4096]{};
+    DWORD n = GetEnvironmentVariableW(L"BB_MODS_DIR", env_buf, 4096);
+    if (n > 0 && n < 4096) {
+        return fs::path(env_buf);
+    }
+    const std::string ini_mods = ReadIniValue(data_dir / L"bbport.ini", "mods_dir");
+    if (!ini_mods.empty()) {
+        std::error_code ec;
+        fs::path ext(Utf8ToWide(ini_mods));
+        if (fs::is_directory(ext, ec)) {
+            return ext;
+        }
+    }
+    return data_dir / L"mods";
 }
 
 bool NeedsPrepare(const fs::path& pkg_dir,
@@ -221,7 +243,7 @@ bool NeedsPrepare(const fs::path& pkg_dir,
         if (FileNewerThan(wf, ref_time)) return true;
     }
 
-    const fs::path mods_dir = data_dir / L"mods";
+    const fs::path mods_dir = ResolveWatchedModsDir(data_dir);
     if (fs::is_directory(mods_dir, ec)) {
         if (FileNewerThan(mods_dir, ref_time)) return true;
         for (const auto& entry : fs::directory_iterator(mods_dir, ec)) {

@@ -137,6 +137,13 @@ if [[ -z ${BB_GAME_DIR:-} && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} && -x ./out/bb-
     fi
 fi
 
+if [[ -z ${BB_MODS_DIR:-} ]]; then
+    _saved_mods_dir="$(ini_val mods_dir "")"
+    if [[ -n "$_saved_mods_dir" && -d "$_saved_mods_dir" ]]; then
+        export BB_MODS_DIR="$_saved_mods_dir"
+    fi
+fi
+
 export BB_SAVE_LOG="${BB_SAVE_LOG:-1}"
 export BB_GX_MODULES="${BB_GX_MODULES:-all}"
 export BB_FPS="${BB_FPS:-uncap}"

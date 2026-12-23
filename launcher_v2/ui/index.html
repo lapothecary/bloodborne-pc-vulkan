@@ -208,8 +208,20 @@
             </div>
           </div>
 
-          <div class="section-kicker" data-i18n="user_mods_title">User Mods (mods/)</div>
-          <p class="panel-desc" data-i18n="mods_desc">Mods are staged before launch. Toggle mod folders inside mods/ without deleting files.</p>
+          <div class="section-kicker" data-i18n="user_mods_title">User Mods</div>
+          <div class="card-list builtin-list">
+            <div class="bb-setting-row">
+              <div>
+                <div class="row-title" data-i18n="mods_dir_title">Mods Folder</div>
+                <div id="mods-dir-sub" class="row-sub" data-i18n="mods_dir_default">Default (mods/)</div>
+              </div>
+              <div class="btn-group">
+                <button id="btn-pick-mods-dir" class="bb-btn-secondary" data-i18n="btn_choose_mods_dir">Choose Folder</button>
+                <button id="btn-reset-mods-dir" class="bb-btn-secondary hidden" data-i18n="btn_reset_mods_dir">Reset</button>
+              </div>
+            </div>
+          </div>
+          <p class="panel-desc" data-i18n="mods_desc">Mods are staged before launch. Toggles are saved locally in mods.json so external shared mod folders are never renamed or modified.</p>
           <div id="mods-list" class="card-list"></div>
         </section>
 

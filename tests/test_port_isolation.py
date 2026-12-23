@@ -67,6 +67,24 @@ class PortIsolationTests(unittest.TestCase):
             self.assertIn(f'USER={root / "user"}\n', txt)
             self.assertNotIn('ENV:BB_OBJECT_MOTION=', txt)
 
+    def test_explicit_ini_mods_dir_populates_bb_mods_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared_mods = root / 'SharedExternalMods'
+            shared_mods.mkdir()
+            data = root / 'bb_pc_vulkan'
+            data.mkdir()
+            (data / 'bbport.ini').write_text(
+                f'fps_limit=60\nmods_dir={shared_mods}\n', encoding='utf-8'
+            )
+
+            env = {'BB_CONFIG': str(data / 'bbport.ini')}
+            with mock.patch.object(bb_run, '_discover_game_dir', return_value=''):
+                bb_run._load_saved_launcher_and_ini(env, data)
+
+            self.assertEqual(env.get('BB_MODS_DIR'), str(shared_mods))
+            self.assertEqual(env.get('BB_MODS_CONFIG'), str(data / 'mods.json'))
+
 
 if __name__ == '__main__':
     unittest.main()

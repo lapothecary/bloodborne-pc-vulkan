@@ -10,9 +10,16 @@
       hero_setup: "Welcome to Yharnam",
       btn_play: "Play",
       pick_game: "Game Folder (eboot.bin)",
-      open_mods_dir: "Open mods/ folder",
+      open_mods_dir: "Open Mods Folder",
       builtin_patches_title: "Built-in Patches",
-      user_mods_title: "User Mods (mods/)",
+      user_mods_title: "User Mods",
+      mods_dir_title: "Mods Folder",
+      mods_dir_default: "Default (mods/)",
+      mods_dir_missing: "Configured folder not found (using default mods/):",
+      btn_choose_mods_dir: "Choose Folder",
+      btn_reset_mods_dir: "Reset",
+      toast_mods_dir_set: "External mods folder selected",
+      toast_mods_dir_reset: "Mods folder reset to default (mods/)",
       builtin_chalice_title: "Offline Chalice Glyphs (Built-in Server)",
       builtin_chalice_sub: "215 verified PS4 glyphs + deterministic seed generator on 127.0.0.1 (no internet required)",
       builtin_chalice_disabled: "Disabled while The Hunter's Dream server is active",
@@ -28,8 +35,8 @@
       pool_yharnam_together: "Yharnam Together (Seamless Co-op)",
       home_pool_chalice: "Offline Chalices",
       home_pool_coop: "Yharnam Together",
-      mods_desc: "Mods are staged before launch. Toggle mod folders inside mods/ without deleting files.",
-      mods_empty: "No mods found in mods/ yet. Extract mods into mods/ to toggle them here.",
+      mods_desc: "Mods are staged before launch. Toggles are saved locally in mods.json so external shared mod folders are never renamed or modified.",
+      mods_empty: "No mods found in this folder yet. Extract mods into your mods folder or choose an external shared folder above.",
       online_desc: "Play solo, use Offline Chalice Glyphs, host or join Yharnam Together seamless co-op, or connect to The Hunter's Dream.",
       online_pool: "Online Mode",
       online_pool_sub: "Choose offline play, Chalice Glyphs, Yharnam Together co-op, or community server",
@@ -146,9 +153,16 @@
       hero_setup: "Добро пожаловать в Ярнам",
       btn_play: "Начать охоту",
       pick_game: "Папка игры (eboot.bin)",
-      open_mods_dir: "Открыть папку mods/",
+      open_mods_dir: "Открыть папку модов",
       builtin_patches_title: "Встроенные патчи",
-      user_mods_title: "Пользовательские моды (mods/)",
+      user_mods_title: "Пользовательские моды",
+      mods_dir_title: "Папка модов",
+      mods_dir_default: "По умолчанию (mods/)",
+      mods_dir_missing: "Указанная папка не найдена (используется mods/):",
+      btn_choose_mods_dir: "Выбрать папку",
+      btn_reset_mods_dir: "Сбросить",
+      toast_mods_dir_set: "Выбрана внешняя папка модов",
+      toast_mods_dir_reset: "Папка модов сброшена на стандартную (mods/)",
       builtin_chalice_title: "Офлайн-глифы Чаш (встроенный сервер)",
       builtin_chalice_sub: "215 проверенных PS4-глифов + детерминированный генератор сидов на 127.0.0.1 (без интернета)",
       builtin_chalice_disabled: "Отключено, пока активен сервер The Hunter's Dream",
@@ -164,8 +178,8 @@
       pool_yharnam_together: "Yharnam Together (Бесшовный кооператив)",
       home_pool_chalice: "Глифы Чаш",
       home_pool_coop: "Yharnam Together",
-      mods_desc: "Моды монтируются до запуска игры. Переключайте папки внутри mods/ без удаления файлов.",
-      mods_empty: "Папка mods/ пока пуста. Положите распакованные моды в mods/ и обновите список.",
+      mods_desc: "Моды монтируются до запуска игры. Статус вкл/выкл хранится локально в mods.json — внешние общие папки модов никогда не переименовываются и не изменяются.",
+      mods_empty: "В этой папке пока нет модов. Распакуйте моды сюда или выберите внешнюю общую папку выше.",
       online_desc: "Соло-режим, офлайн-глифы Чаш, бесшовный кооператив Yharnam Together (локальный/LAN-сервер) или The Hunter's Dream.",
       online_pool: "Сетевой режим",
       online_pool_sub: "Выберите офлайн, Глифы Чаш, кооператив Yharnam Together или внешний сервер",
@@ -1018,6 +1032,25 @@
     });
     updateBgmRailVisual();
 
+    const modsDirSub = document.getElementById("mods-dir-sub");
+    const btnResetModsDir = document.getElementById("btn-reset-mods-dir");
+    if (modsDirSub) {
+      if (state.modsDirCustom && state.modsDir) {
+        modsDirSub.textContent = state.modsDir;
+      } else if (state.modsDirMissing && state.modsDirConfigured) {
+        modsDirSub.textContent = `${tr("mods_dir_missing")} ${state.modsDirConfigured}`;
+      } else {
+        modsDirSub.textContent = tr("mods_dir_default");
+      }
+    }
+    if (btnResetModsDir) {
+      btnResetModsDir.classList.toggle("hidden", !(state.modsDirCustom || state.modsDirMissing));
+    }
+
+    const modsDirLabel = state.modsDirCustom && state.modsDir
+      ? state.modsDir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "mods"
+      : "mods";
+
     const modsList = document.getElementById("mods-list");
     modsList.innerHTML = "";
     if (!state.mods || state.mods.length === 0) {
@@ -1032,13 +1065,14 @@
         row.innerHTML = `
           <div>
             <div class="row-title"></div>
-            <div class="row-sub">mods/${mod.name}</div>
+            <div class="row-sub"></div>
           </div>
           <label class="bb-switch">
             <input type="checkbox" ${mod.enabled ? "checked" : ""} />
             <span class="slider"></span>
           </label>`;
         row.querySelector(".row-title").textContent = mod.name;
+        row.querySelector(".row-sub").textContent = `${modsDirLabel}/${mod.name}`;
         const inp = row.querySelector("input");
         inp.addEventListener("change", async () => {
           playSfx("select");
@@ -1780,6 +1814,27 @@
     });
 
     document.getElementById("btn-open-mods").addEventListener("click", () => { playSfx("click"); window.bbInvoke("openFolder", { which: "mods" }); });
+    const btnPickModsDir = document.getElementById("btn-pick-mods-dir");
+    if (btnPickModsDir) {
+      btnPickModsDir.addEventListener("click", async () => {
+        playSfx("click");
+        const res = await window.bbInvoke("pickModsFolder", {});
+        state = res;
+        renderState();
+        if (!res.modsPickCancelled && res.modsPickOk) {
+          showToast(tr("toast_mods_dir_set"));
+        }
+      });
+    }
+    const btnResetModsDir = document.getElementById("btn-reset-mods-dir");
+    if (btnResetModsDir) {
+      btnResetModsDir.addEventListener("click", async () => {
+        playSfx("click");
+        state = await window.bbInvoke("resetModsFolder", {});
+        renderState();
+        showToast(tr("toast_mods_dir_reset"));
+      });
+    }
     document.getElementById("btn-open-saves").addEventListener("click", () => { playSfx("click"); window.bbInvoke("openFolder", { which: "saves" }); });
     document.getElementById("btn-open-logs").addEventListener("click", () => { playSfx("click"); window.bbInvoke("openFolder", { which: "logs" }); });
 

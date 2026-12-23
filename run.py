@@ -490,8 +490,9 @@ def _load_saved_launcher_and_ini(env, data):
         setdefault(env, 'BB_DLC_DIR', str(dlc_dir))
     if s.get('user_dir'):
         setdefault(env, 'BB_USER_DIR', str(s['user_dir']))
-    if s.get('mods_dir'):
-        setdefault(env, 'BB_MODS_DIR', str(s['mods_dir']))
+    mods_dir = env.get('BB_MODS_DIR') or ini.get('mods_dir') or s.get('mods_dir') or ''
+    if mods_dir and Path(mods_dir).is_dir():
+        setdefault(env, 'BB_MODS_DIR', str(mods_dir))
     setdefault(env, 'BB_MODS_CONFIG', str(data / 'mods.json'))
     setdefault(env, 'BB_MODS_ENABLED', '0' if s.get('mods_enabled') is False else '1')
     if s.get('patches_dir'):

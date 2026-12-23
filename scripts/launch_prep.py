@@ -113,7 +113,16 @@ def _resolve_mods_overlay(game: Path, out: Path, mods_dir: Path, mods_config: Pa
                     seen_legacy.add(legacy)
                     layers.append((legacy.name, legacy))
         if mods_mod.child(mods_dir, 'dvdroot_ps4').is_dir():
-            layers.append((mods_dir.name, mods_dir))
+            disabled: set[str] = set()
+            if mods_config and mods_config.is_file():
+                try:
+                    cfg = json.loads(mods_config.read_text(encoding='utf-8'))
+                    if isinstance(cfg.get('disabled'), list):
+                        disabled = {n for n in cfg['disabled'] if isinstance(n, str)}
+                except (OSError, ValueError):
+                    pass
+            if mods_dir.name not in disabled:
+                layers.append((mods_dir.name, mods_dir))
         else:
             for name in mods_mod.selected(mods_dir, mods_config):
                 layers.append((name, mods_dir / name))
@@ -150,7 +159,8 @@ def main() -> int:
 
     # 0. Auto-detect & integrate genuine user-dumped DLC (e.g. Old Hunters SPEXPANSIONDLC03)
     #    for non-GOTY editions into <user>/addcont/<TITLE_ID>/<LABEL> (refs #53).
-    dlc_dir = env.get('BB_DLC_DIR') or patches_mod.read_settings(args.config).get('dlc_dir', '')
+    ini_settings = patches_mod.read_settings(args.config)
+    dlc_dir = env.get('BB_DLC_DIR') or ini_settings.get('dlc_dir', '')
     game_check.sync_addcont(args.game, args.user, extra_dirs=[dlc_dir] if dlc_dir else ())
 
     # 1. Co-op patched boss events (yharnam_together)
@@ -168,8 +178,13 @@ def main() -> int:
     else:
         unset_var('BB_COOP_EVENTS_DIR')
 
-    # 2. Mods + Co-op events overlay
-    mods_dir = Path(env.get('BB_MODS_DIR') or (args.data / 'mods'))
+    # 2. Mods + Co-op events overlay (supports optional external shared mods_dir in bbport.ini, refs #57)
+    mods_dir_cfg = env.get('BB_MODS_DIR') or ini_settings.get('mods_dir', '')
+    if mods_dir_cfg and Path(mods_dir_cfg).is_dir():
+        mods_dir = Path(mods_dir_cfg)
+        set_export('BB_MODS_DIR', str(mods_dir))
+    else:
+        mods_dir = args.data / 'mods'
     mods_cfg_str = env.get('BB_MODS_CONFIG') or str(args.data / 'mods.json')
     mods_cfg = Path(mods_cfg_str) if mods_cfg_str else None
     mods_enabled = env.get('BB_MODS_ENABLED', '1')

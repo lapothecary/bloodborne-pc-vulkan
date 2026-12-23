@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -562,6 +563,123 @@ std::string ToUpperAscii(std::string s) {
     return s;
 }
 
+bool HasDirectDvdrootChild(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return false;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_directory(ec)) continue;
+        if (ToLowerAscii(PathToUtf8(entry.path().filename())) == "dvdroot_ps4") {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> ExtractJsonStringArray(const std::string& json, const std::string& key) {
+    std::vector<std::string> out;
+    const std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return out;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return out;
+    pos = json.find('[', pos + 1);
+    if (pos == std::string::npos) return out;
+    ++pos;
+    while (pos < json.size()) {
+        while (pos < json.size() &&
+               (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
+                json[pos] == '\n' || json[pos] == ',')) {
+            ++pos;
+        }
+        if (pos >= json.size() || json[pos] == ']') break;
+        if (json[pos] != '"') break;
+        ++pos;
+        std::string item;
+        while (pos < json.size() && json[pos] != '"') {
+            if (json[pos] == '\\' && pos + 1 < json.size()) {
+                ++pos;
+                switch (json[pos]) {
+                    case '"': item.push_back('"'); break;
+                    case '\\': item.push_back('\\'); break;
+                    case '/': item.push_back('/'); break;
+                    case 'b': item.push_back('\b'); break;
+                    case 'f': item.push_back('\f'); break;
+                    case 'n': item.push_back('\n'); break;
+                    case 'r': item.push_back('\r'); break;
+                    case 't': item.push_back('\t'); break;
+                    case 'u':
+                        if (pos + 4 < json.size()) {
+                            unsigned int cp = 0;
+                            bool ok = true;
+                            for (int i = 1; i <= 4; ++i) {
+                                char h = json[pos + i];
+                                cp <<= 4;
+                                if (h >= '0' && h <= '9') cp |= static_cast<unsigned int>(h - '0');
+                                else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned int>(h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned int>(h - 'A' + 10);
+                                else { ok = false; break; }
+                            }
+                            if (ok) {
+                                pos += 4;
+                                if (cp < 0x80) {
+                                    item.push_back(static_cast<char>(cp));
+                                } else if (cp < 0x800) {
+                                    item.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                                    item.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                                } else {
+                                    item.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                                    item.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                    item.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                                }
+                            }
+                        }
+                        break;
+                    default: item.push_back(json[pos]); break;
+                }
+            } else {
+                item.push_back(json[pos]);
+            }
+            ++pos;
+        }
+        if (pos < json.size() && json[pos] == '"') ++pos;
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+std::string ReadFileToString(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void WriteModsJsonConfig(const fs::path& cfg_path,
+                         const std::vector<std::string>& order,
+                         const std::set<std::string>& disabled) {
+    std::ostringstream os;
+    os << "{\n";
+    if (!order.empty()) {
+        os << "  \"order\": [";
+        for (size_t i = 0; i < order.size(); ++i) {
+            if (i > 0) os << ", ";
+            os << "\"" << JsonEscape(order[i]) << "\"";
+        }
+        os << "],\n";
+    }
+    os << "  \"disabled\": [";
+    bool first = true;
+    for (const auto& name : disabled) {
+        if (!first) os << ", ";
+        first = false;
+        os << "\"" << JsonEscape(name) << "\"";
+    }
+    os << "]\n}\n";
+    std::ofstream out(cfg_path, std::ios::binary | std::ios::trunc);
+    out << os.str();
+}
+
 bool EndsWithAsciiCi(const std::string& s, const char* suffix) {
     const std::string sl = ToLowerAscii(s);
     const std::string fl = ToLowerAscii(suffix);
@@ -933,6 +1051,89 @@ fs::path LauncherBridge::ResolveUserDir() const {
     return ResolveDataDir() / "user";
 }
 
+fs::path LauncherBridge::ResolveModsDir(bool* is_custom, bool* configured_missing) const {
+    if (is_custom) *is_custom = false;
+    if (configured_missing) *configured_missing = false;
+    std::error_code ec;
+    if (const char* env = std::getenv("BB_MODS_DIR"); env && *env) {
+        fs::path p = PathFromUtf8(env);
+        if (fs::is_directory(p, ec)) {
+            if (is_custom) *is_custom = true;
+            return p;
+        }
+    }
+    const std::string cfg = ReadIniValue("mods_dir");
+    if (!cfg.empty()) {
+        fs::path p = PathFromUtf8(cfg);
+        if (fs::is_directory(p, ec)) {
+            if (is_custom) *is_custom = true;
+            return p;
+        }
+        if (configured_missing) *configured_missing = true;
+    }
+    return ResolveDataDir() / "mods";
+}
+
+void LauncherBridge::InvalidateModsOverlay() const {
+    // Force fresh launch preparation so mod toggles or external mods_dir changes take effect
+    // immediately on next launch, and clean up stale out/mod-game-* symlink/junction overlays
+    // right away (refs #43, #57).
+    std::error_code ec;
+    const fs::path out_dir = ResolveDataDir() / "out";
+    fs::remove(out_dir / "launch_env.txt", ec);
+    fs::remove(out_dir / "launch-manifest.json", ec);
+    auto remove_overlay_safe = [&](auto&& self, const fs::path& p) -> void {
+        std::error_code lec;
+        const auto st = fs::symlink_status(p, lec);
+        if (lec || !fs::exists(st)) return;
+        if (fs::is_symlink(st)) {
+            fs::remove(p, lec);
+            return;
+        }
+#ifdef _WIN32
+        const DWORD attrs = GetFileAttributesW(p.wstring().c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+                RemoveDirectoryW(p.wstring().c_str());
+            } else {
+                DeleteFileW(p.wstring().c_str());
+            }
+            return;
+        }
+#endif
+        if (fs::is_directory(st)) {
+            for (const auto& entry : fs::directory_iterator(p, lec)) {
+                self(self, entry.path());
+            }
+        }
+        fs::remove(p, lec);
+    };
+    if (fs::is_directory(out_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(out_dir, ec)) {
+            const std::string fn = PathToUtf8(entry.path().filename());
+            if (fn.rfind("mod-game-", 0) == 0) {
+                remove_overlay_safe(remove_overlay_safe, entry.path());
+            }
+        }
+    }
+}
+
+void LauncherBridge::SetCustomModsDir(const std::string& utf8_dir) const {
+    if (utf8_dir.empty()) {
+        WriteIniValue("mods_dir", "");
+        InvalidateModsOverlay();
+        return;
+    }
+    std::error_code ec;
+    fs::path p = PathFromUtf8(utf8_dir);
+    fs::path canon = fs::weakly_canonical(p, ec);
+    if (!ec && !canon.empty()) p = canon;
+    if (fs::is_directory(p, ec)) {
+        WriteIniValue("mods_dir", PathToUtf8(p));
+        InvalidateModsOverlay();
+    }
+}
+
 std::string LauncherBridge::ReadIniValue(const std::string& key, const std::string& fallback) const {
     const fs::path ini = ResolveDataDir() / "bbport.ini";
     std::ifstream f(ini);
@@ -1081,20 +1282,48 @@ std::string LauncherBridge::ReadVersionTag() const {
 }
 
 std::string LauncherBridge::BuildModsJson() const {
-    const fs::path mods_dir = ResolveDataDir() / "mods";
+    bool is_custom = false;
+    const fs::path mods_dir = ResolveModsDir(&is_custom, nullptr);
+    const std::string cfg_raw = ReadFileToString(ResolveDataDir() / "mods.json");
+    const auto disabled_vec = ExtractJsonStringArray(cfg_raw, "disabled");
+    const std::set<std::string> disabled_set(disabled_vec.begin(), disabled_vec.end());
+
     std::error_code ec;
-    std::vector<std::pair<std::string, bool>> mods;
+    std::unordered_map<std::string, bool> mod_map;
     if (fs::is_directory(mods_dir, ec)) {
-        for (const auto& entry : fs::directory_iterator(mods_dir, ec)) {
-            if (!entry.is_directory(ec)) continue;
-            std::string name = entry.path().filename().string();
-            if (name.empty() || name[0] == '.') continue;
-            bool disabled = (name.size() > 9 && name.substr(name.size() - 9) == ".disabled");
-            std::string display = disabled ? name.substr(0, name.size() - 9) : name;
-            mods.emplace_back(display, !disabled);
+        if (HasDirectDvdrootChild(mods_dir)) {
+            std::string name = PathToUtf8(mods_dir.filename());
+            if (!name.empty()) {
+                mod_map[name] = (disabled_set.count(name) == 0);
+            }
+        } else {
+            for (const auto& entry : fs::directory_iterator(mods_dir, ec)) {
+                if (!entry.is_directory(ec)) continue;
+                std::string name = PathToUtf8(entry.path().filename());
+                if (name.empty() || name[0] == '.') continue;
+                const bool suffix_disabled = EndsWithAsciiCi(name, ".disabled") && name.size() > 9;
+                if (suffix_disabled) {
+                    if (is_custom) {
+                        // Never touch or expose legacy .disabled folders inside shared external
+                        // directories — mods.py skips them and we must not rename foreign folders.
+                        continue;
+                    }
+                    std::string display = name.substr(0, name.size() - 9);
+                    if (mod_map.find(display) == mod_map.end()) {
+                        mod_map[display] = false;
+                    }
+                    continue;
+                }
+                mod_map[name] = (disabled_set.count(name) == 0);
+            }
         }
     }
-    std::sort(mods.begin(), mods.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<std::string, bool>> mods(mod_map.begin(), mod_map.end());
+    std::sort(mods.begin(), mods.end(), [](const auto& a, const auto& b) {
+        const std::string la = ToLowerAscii(a.first);
+        const std::string lb = ToLowerAscii(b.first);
+        return la != lb ? la < lb : a.first < b.first;
+    });
     std::string out = "[";
     for (size_t i = 0; i < mods.size(); ++i) {
         if (i > 0) out += ",";
@@ -1110,53 +1339,33 @@ void LauncherBridge::ToggleMod(const std::string& mod_name, bool enabled) const 
         mod_name.find('\\') != std::string::npos || mod_name.find("..") != std::string::npos) {
         return;
     }
-    const fs::path mods_dir = ResolveDataDir() / "mods";
-    const fs::path active = mods_dir / mod_name;
-    const fs::path inactive = mods_dir / (mod_name + ".disabled");
+    bool is_custom = false;
+    const fs::path mods_dir = ResolveModsDir(&is_custom, nullptr);
+    const fs::path cfg_path = ResolveDataDir() / "mods.json";
+    const std::string cfg_raw = ReadFileToString(cfg_path);
+    const auto order = ExtractJsonStringArray(cfg_raw, "order");
+    const auto disabled_vec = ExtractJsonStringArray(cfg_raw, "disabled");
+    std::set<std::string> disabled(disabled_vec.begin(), disabled_vec.end());
+
+    // Store enabled/disabled toggles non-destructively in our local data/mods.json so shared
+    // external mod folders (used across multiple Bloodborne ports) are NEVER modified or renamed
+    // on disk (refs #57). When re-enabling a legacy local `*.disabled` folder, cleanly migrate it
+    // back to its original folder name once.
     std::error_code ec;
-    if (enabled && fs::is_directory(inactive, ec)) {
-        fs::rename(inactive, active, ec);
-    } else if (!enabled && fs::is_directory(active, ec)) {
-        fs::rename(active, inactive, ec);
+    if (enabled) {
+        disabled.erase(mod_name);
+        if (!is_custom) {
+            const fs::path active = mods_dir / PathFromUtf8(mod_name);
+            const fs::path inactive = mods_dir / PathFromUtf8(mod_name + ".disabled");
+            if (fs::is_directory(inactive, ec) && !fs::exists(active, ec)) {
+                fs::rename(inactive, active, ec);
+            }
+        }
+    } else {
+        disabled.insert(mod_name);
     }
-    // Force fresh launch preparation so disabled/enabled mods take effect immediately on next
-    // launch, and clean up stale out/mod-game-* symlink/junction overlays right away (refs #43).
-    const fs::path out_dir = ResolveDataDir() / "out";
-    fs::remove(out_dir / "launch-manifest.json", ec);
-    auto remove_overlay_safe = [&](auto&& self, const fs::path& p) -> void {
-        std::error_code lec;
-        const auto st = fs::symlink_status(p, lec);
-        if (lec || !fs::exists(st)) return;
-        if (fs::is_symlink(st)) {
-            fs::remove(p, lec);
-            return;
-        }
-#ifdef _WIN32
-        const DWORD attrs = GetFileAttributesW(p.wstring().c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
-                RemoveDirectoryW(p.wstring().c_str());
-            } else {
-                DeleteFileW(p.wstring().c_str());
-            }
-            return;
-        }
-#endif
-        if (fs::is_directory(st)) {
-            for (const auto& entry : fs::directory_iterator(p, lec)) {
-                self(self, entry.path());
-            }
-        }
-        fs::remove(p, lec);
-    };
-    if (fs::is_directory(out_dir, ec)) {
-        for (const auto& entry : fs::directory_iterator(out_dir, ec)) {
-            const std::string fn = entry.path().filename().string();
-            if (fn.rfind("mod-game-", 0) == 0) {
-                remove_overlay_safe(remove_overlay_safe, entry.path());
-            }
-        }
-    }
+    WriteModsJsonConfig(cfg_path, order, disabled);
+    InvalidateModsOverlay();
 }
 
 bool LauncherBridge::ClearShaderCache() const {
@@ -1188,11 +1397,20 @@ bool LauncherBridge::ResetGraphicsSafeMode() const {
 bool LauncherBridge::OpenSystemFolder(const std::string& which) const {
     const fs::path data_dir = ResolveDataDir();
     fs::path target = data_dir;
-    if (which == "mods") target = data_dir / "mods";
-    else if (which == "saves") target = ResolveUserDir() / "savedata";
-    else if (which == "logs") target = data_dir / "logs";
+    bool create_if_missing = true;
+    if (which == "mods") {
+        bool is_custom = false;
+        target = ResolveModsDir(&is_custom, nullptr);
+        create_if_missing = !is_custom;
+    } else if (which == "saves") {
+        target = ResolveUserDir() / "savedata";
+    } else if (which == "logs") {
+        target = data_dir / "logs";
+    }
     std::error_code ec;
-    fs::create_directories(target, ec);
+    if (create_if_missing) {
+        fs::create_directories(target, ec);
+    }
 #ifdef _WIN32
     ShellExecuteW(nullptr, L"open", target.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
@@ -2178,13 +2396,22 @@ std::string LauncherBridge::BuildStateJson() const {
     }
     host_ips_json << "]";
 
+    bool mods_dir_custom = false;
+    bool mods_dir_missing = false;
+    const fs::path mods_dir = ResolveModsDir(&mods_dir_custom, &mods_dir_missing);
+    const std::string mods_dir_configured = ReadIniValue("mods_dir");
+
     std::ostringstream os;
     os << "{"
-       << "\"gameDir\":\"" << JsonEscape(game_dir.string()) << "\","
+       << "\"gameDir\":\"" << JsonEscape(PathToUtf8(game_dir)) << "\","
        << "\"gameValid\":" << (valid ? "true" : "false") << ","
        << "\"gameTitleId\":\"" << JsonEscape(dlc.title_id) << "\","
        << "\"dlcStatus\":\"" << JsonEscape(dlc.status) << "\","
        << "\"dlcLabel\":\"" << JsonEscape(dlc.label) << "\","
+       << "\"modsDir\":\"" << JsonEscape(PathToUtf8(mods_dir)) << "\","
+       << "\"modsDirConfigured\":\"" << JsonEscape(mods_dir_configured) << "\","
+       << "\"modsDirCustom\":" << (mods_dir_custom ? "true" : "false") << ","
+       << "\"modsDirMissing\":" << (mods_dir_missing ? "true" : "false") << ","
        << "\"version\":\"" << JsonEscape(ReadVersionTag()) << "\","
        << "\"managedByRecompLauncher\":" << (IsManagedByRecompLauncher() ? "true" : "false") << ","
        << "\"lang\":\"" << JsonEscape(lang) << "\","
@@ -2414,6 +2641,33 @@ std::string LauncherBridge::HandleCommand(const std::string& action, const std::
                   ",\"dlcPickCancelled\":" + std::string(cancelled ? "true" : "false") + "}";
         }
         return st;
+    }
+    if (action == "pickModsFolder") {
+        bool ok = false;
+        bool cancelled = true;
+        if (folder_picker_) {
+            const std::string chosen =
+                folder_picker_("Select Mods folder (can be shared with other ports)");
+            if (!chosen.empty()) {
+                cancelled = false;
+                std::error_code ec;
+                if (fs::is_directory(PathFromUtf8(chosen), ec)) {
+                    SetCustomModsDir(chosen);
+                    ok = true;
+                }
+            }
+        }
+        std::string st = BuildStateJson();
+        if (!st.empty() && st.back() == '}') {
+            st.pop_back();
+            st += ",\"modsPickOk\":" + std::string(ok ? "true" : "false") +
+                  ",\"modsPickCancelled\":" + std::string(cancelled ? "true" : "false") + "}";
+        }
+        return st;
+    }
+    if (action == "resetModsFolder") {
+        SetCustomModsDir("");
+        return BuildStateJson();
     }
     if (action == "toggleMod") {
         ToggleMod(ExtractJsonField(payload, "name"), ExtractJsonField(payload, "enabled") == "true");

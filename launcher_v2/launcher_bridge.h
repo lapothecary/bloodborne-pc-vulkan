@@ -92,6 +92,10 @@ private:
     static bool IsManagedByRecompLauncher();
     std::filesystem::path ResolveDataDir() const;
     std::filesystem::path ResolveUserDir() const;
+    std::filesystem::path ResolveModsDir(bool* is_custom = nullptr,
+                                         bool* configured_missing = nullptr) const;
+    void InvalidateModsOverlay() const;
+    void SetCustomModsDir(const std::string& utf8_dir) const;
     std::string ReadIniValue(const std::string& key, const std::string& fallback = "") const;
     int CountCachedShaders(const std::filesystem::path& user_dir) const;
     ShaderRecipeStats ReadRecipeCatalogStats() const;

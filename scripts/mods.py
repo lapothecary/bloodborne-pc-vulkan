@@ -368,9 +368,16 @@ def main():
                 if legacy.is_dir() and legacy not in seen_legacy:
                     seen_legacy.add(legacy)
                     layers.append((legacy.name, legacy))
-        # A directly selected loose overlay is also accepted.
+        # A directly selected loose overlay is also accepted (still honoring mods.json disabled, refs #57).
         if child(args.mods_dir, 'dvdroot_ps4').is_dir():
-            layers.append((args.mods_dir.name, args.mods_dir))
+            disabled = set()
+            if args.config and Path(args.config).is_file():
+                settings = json.loads(Path(args.config).read_text(encoding='utf-8'))
+                disabled_names = settings.get('disabled', [])
+                if isinstance(disabled_names, list):
+                    disabled = {n for n in disabled_names if isinstance(n, str)}
+            if args.mods_dir.name not in disabled:
+                layers.append((args.mods_dir.name, args.mods_dir))
         else:
             for name in selected(args.mods_dir, args.config):
                 layers.append((name, args.mods_dir / name))
