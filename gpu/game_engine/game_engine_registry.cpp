@@ -265,6 +265,31 @@ const GameEngineEntry kEntriesStorage[] = {
     // Module 01: AdhocDraw & GXWorker Pool (Stage 1 Batch 17 — LightEnv Table Lookup & SFX Particle Mesh Draw, 2 funcs, 3,375 B)
     {0x022193d0ULL,  360u, reinterpret_cast<void*>(&GameEngine_LightEnvTable_FindOrInsert),          "LightEnvTable_FindOrInsert",           "01_AdhocAndGxPool", true},
     {0x028ec760ULL, 3015u, reinterpret_cast<void*>(&GameEngine_SfxParticleMesh_Draw),                "SfxParticleMesh_Draw",                 "01_AdhocAndGxPool", true},
+    // Module 05: MoveMapStep & EMEVD (Stage 5 Batch 8 — Emevd_Step, EmevdEvent_Tick, 3 Hot Conds & Region/Dist Helpers, 7 funcs, 4,917 B)
+    {0x012f0f90ULL, 2459u, reinterpret_cast<void*>(&GameEngine_Emevd_Step),                          "Emevd_Step",                           "05_MoveMapAndWorldChr", true},
+    {0x01450690ULL,  752u, reinterpret_cast<void*>(&GameEngine_EmevdCond_DamageOrAct_Eval),          "EmevdCond_DamageOrAct_Eval",           "05_MoveMapAndWorldChr", true},
+    {0x013189a0ULL,  288u, reinterpret_cast<void*>(&GameEngine_EmevdHelper_IsEntityInRegion),        "EmevdHelper_IsEntityInRegion",         "05_MoveMapAndWorldChr", true},
+    {0x017b6fe0ULL,  264u, reinterpret_cast<void*>(&GameEngine_EmevdCond_InsideRegion_Eval),         "EmevdCond_InsideRegion_Eval",          "05_MoveMapAndWorldChr", true},
+    {0x01314cc0ULL,  360u, reinterpret_cast<void*>(&GameEngine_EmevdHelper_CheckEntityDist),         "EmevdHelper_CheckEntityDist",          "05_MoveMapAndWorldChr", true},
+    {0x017a70b0ULL,  264u, reinterpret_cast<void*>(&GameEngine_EmevdCond_EntityDist_Eval),           "EmevdCond_EntityDist_Eval",            "05_MoveMapAndWorldChr", true},
+    {0x012ecdc0ULL,  530u, reinterpret_cast<void*>(&GameEngine_EmevdEvent_Tick),                     "EmevdEvent_Tick",                      "05_MoveMapAndWorldChr", true},
+    // Module 05: WorldChrMan & EzWork (Stage 5 Batch 9 — WorldChrMan_StepActive, ChrIns_vtf8/vte0 & 4 EzWork Pushers, 7 funcs, 6,830 B)
+    {0x019173b0ULL, 4900u, reinterpret_cast<void*>(&GameEngine_WorldChrMan_StepActive),              "WorldChrMan_StepActive",               "05_MoveMapAndWorldChr", true},
+    {0x018bf460ULL,  763u, reinterpret_cast<void*>(&GameEngine_ChrIns_vtf8),                         "ChrIns_vtf8",                          "05_MoveMapAndWorldChr", true},
+    {0x018be020ULL,  120u, reinterpret_cast<void*>(&GameEngine_ChrIns_vte0),                         "ChrIns_vte0",                          "05_MoveMapAndWorldChr", true},
+    {0x01a64e80ULL,  261u, reinterpret_cast<void*>(&GameEngine_EzWork_PushChrWave1),                 "EzWork_PushChrWave1",                  "05_MoveMapAndWorldChr", true},
+    {0x01a65020ULL,  261u, reinterpret_cast<void*>(&GameEngine_EzWork_PushChrWave3),                 "EzWork_PushChrWave3",                  "05_MoveMapAndWorldChr", true},
+    {0x01a651c0ULL,  264u, reinterpret_cast<void*>(&GameEngine_EzWork_PushChrLod),                   "EzWork_PushChrLod",                    "05_MoveMapAndWorldChr", true},
+    {0x01a652d0ULL,  261u, reinterpret_cast<void*>(&GameEngine_EzWork_PushChrDormant),               "EzWork_PushChrDormant",                "05_MoveMapAndWorldChr", true},
+    {0x01e2bc10ULL, 2804u, reinterpret_cast<void*>(&GameEngine_WorldNvm_Update),                     "WorldNvm_Update",                      "05_MoveMapAndWorldChr", true},
+    {0x01dcdad0ULL, 1364u, reinterpret_cast<void*>(&GameEngine_WorldNvm_UpdateAi),                   "WorldNvm_UpdateAi",                    "05_MoveMapAndWorldChr", true},
+    {0x012e1e10ULL,  388u, reinterpret_cast<void*>(&GameEngine_WorldAreaAi_Update),                  "WorldAreaAi_Update",                   "05_MoveMapAndWorldChr", true},
+    {0x012e4120ULL,  772u, reinterpret_cast<void*>(&GameEngine_WorldBlockAi_Update),                 "WorldBlockAi_Update",                  "05_MoveMapAndWorldChr", true},
+    {0x01515cc0ULL,  384u, reinterpret_cast<void*>(&GameEngine_ChrRagdollCtrl_Update),               "ChrRagdollCtrl_Update",                "05_MoveMapAndWorldChr", true},
+    {0x01515ec0ULL,  405u, reinterpret_cast<void*>(&GameEngine_ChrRagdollCtrl_StepPose),             "ChrRagdollCtrl_StepPose",              "05_MoveMapAndWorldChr", true},
+    {0x0180f5e0ULL, 1477u, reinterpret_cast<void*>(&GameEngine_SprjRagdoll_BlendPose),               "SprjRagdoll_BlendPose",                "05_MoveMapAndWorldChr", true},
+    {0x0180f450ULL,  385u, reinterpret_cast<void*>(&GameEngine_SprjRagdoll_DriveKeyframed),          "SprjRagdoll_DriveKeyframed",           "05_MoveMapAndWorldChr", true},
+    {0x00b68a40ULL,  879u, reinterpret_cast<void*>(&GameEngine_HkPhysics_ApplyHardKeyFrame),         "HkPhysics_ApplyHardKeyFrame",          "05_MoveMapAndWorldChr", true},
 };
 constexpr std::size_t kEntryCount = sizeof(kEntriesStorage) / sizeof(kEntriesStorage[0]);
 static_assert(kEntryCount <= kMaxEntries, "Live flag page holds up to 1,024 1-byte atomic flags");

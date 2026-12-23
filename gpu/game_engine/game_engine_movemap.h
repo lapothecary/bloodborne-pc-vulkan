@@ -119,6 +119,89 @@ struct Stage5XRaySnapshot {
     std::uint64_t eflag_hits = 0;       // EventFlagMan_GetFlag L1 block-cache hits
     std::uint64_t eflag_total = 0;      // EventFlagMan_GetFlag total lookups on main thread
     EmevdCondVtBucket emevd_cond_vts[kMaxEmevdCondVts]{};
+
+    // WorldChrMan_StepActive (`0x019173b0`) + ChrIns_vtf8 (`0x018bf460`) 1/64-sampled breakdown
+    std::uint64_t wcm_samples = 0;
+    std::uint64_t wcm_n_act = 0;
+    std::uint64_t wcm_n_lod = 0;
+    std::uint64_t wcm_n_dorm = 0;
+    std::uint64_t wcm_build_ns = 0;
+    std::uint64_t wcm_sort_ns = 0;
+    std::uint64_t wcm_wait0_ns = 0;
+    std::uint64_t wcm_w1_pre_ns = 0;
+    std::uint64_t wcm_w1_kick_ns = 0;
+    std::uint64_t wcm_w1_wake_ns = 0;
+    std::uint64_t wcm_w1_p0_ns = 0;
+    std::uint64_t wcm_w1_rest_ns = 0;
+    std::uint64_t wcm_w1_mcnt = 0;
+    std::uint64_t wcm_w1_wait_ns = 0;
+    std::uint64_t wcm_w1_post_ns = 0;
+    std::uint64_t wcm_p2_ns = 0;
+    std::uint64_t wcm_hkb_ns = 0;
+    std::uint64_t wcm_wait2_ns = 0;
+    std::uint64_t wcm_w3_pre_ns = 0;
+    std::uint64_t wcm_w3_kick_ns = 0;
+    std::uint64_t wcm_w3_wake_ns = 0;
+    std::uint64_t wcm_w3_p0_ns = 0;
+    std::uint64_t wcm_w3_rest_ns = 0;
+    std::uint64_t wcm_w3_mcnt = 0;
+    std::uint64_t wcm_w3_wait_ns = 0;
+    std::uint64_t wcm_tail_kick_ns = 0;
+    std::uint64_t wcm_vtf8_ns = 0;
+    std::uint64_t wcm_vtf8_1a4d_ns = 0;
+    std::uint64_t wcm_vtf8_1515_ns = 0;
+    std::uint64_t wcm_vtf8_speff_ns = 0;
+    std::uint64_t wcm_vtf8_tail_ns = 0;
+    std::uint64_t wcm_vt110_ns = 0;
+
+    // WorldNvm_Update (`0x01e2bc10`) & WorldNvm_UpdateAi (`0x01dcdad0`) 1/64-sampled breakdown
+    std::uint64_t nvm_samples = 0;
+    std::uint64_t nvm_blk_ns = 0;      // 0x1e24090 block loop
+    std::uint64_t nvm_ai_ns = 0;       // 0x1dcdad0 SprjHkAiManager
+    std::uint64_t nvm_ai_mt = 0;       // [rbx+0xf0] multithreaded flag count
+    std::uint64_t nvm_ai_sec = 0;      // r15d navmesh sections
+    std::uint64_t nvm_ai_dirty = 0;    // dirty AI characters pushed to stepCharacters
+    std::uint64_t nvm_ai_rr_ns = 0;    // AABB + bitfield + round-robin + list walk
+    std::uint64_t nvm_ai_sil_ns = 0;   // 0x8c8360/0x8c8350 stepSilhouettes
+    std::uint64_t nvm_ai_path_ns = 0;  // 0x895bd0/0x897390 stepPathSearches
+    std::uint64_t nvm_ai_chr_ns = 0;   // 0x8a07a0/0x8a0790 stepCharacters
+    std::uint64_t nvm_frust_ns = 0;    // 0x1d16830 frustum
+    std::uint64_t nvm_s34b0_ns = 0;    // 0x12334b0
+    std::uint64_t nvm_s8ad0_ns = 0;    // 0x1238ad0 dynamic navmesh
+    std::uint64_t nvm_dbgloop_ns = 0;  // 0x1e211b0 triple-nested loop
+    std::uint64_t nvm_dbg_tot = 0;     // nav chunks scanned
+    std::uint64_t nvm_dbg_called = 0;  // nav chunks actually calling 0x1e211b0
+    std::uint64_t nvm_tail_ns = 0;     // 0x1dd34b0 + 0x123bb50
+
+    // SprjWorldAreaAi (`0x012e1e10`) & SprjWorldBlockAi (`0x012e4120`) 1/61-sampled breakdown
+    std::uint64_t wai_samples = 0;     // sampled WorldAreaAi calls (prime stride 61 hits all 14 blocks)
+    std::uint64_t wai_sub_cnt = 0;     // WorldBlockAi calls inside sampled WorldAreaAi calls
+    std::uint64_t wai_act_cnt = 0;     // WorldBlockAi calls passing [[r14+0x8]+0x90] != 0
+    std::uint64_t wai_d41d0_ns = 0;    // 0x12d41d0 x4 perception/list updates
+    std::uint64_t wai_b9230_ns = 0;    // 0x12b9230 group updates
+    std::uint64_t wai_b9230_cnt = 0;   // 0x12b9230 call count
+    std::uint64_t wai_tmr_ns = 0;      // [r14+0xc0] timer array update/compact
+    std::uint64_t wai_vt10_ns = 0;     // [r14+0xc8]->vt10 update
+
+    // ChrRagdollCtrl (`0x01515cc0`/`0x01515ec0`/`0x0180f5e0`/`0x0180f450`) breakdown (synced to wcm_samples)
+    std::uint64_t rag_d3c5_ns = 0;     // 0x1d3c500 lazy bone-pose build
+    std::uint64_t rag_d3c5_cnt = 0;
+    std::uint64_t rag_df90_ns = 0;     // 0x180df90 active ragdoll path
+    std::uint64_t rag_df90_cnt = 0;
+    std::uint64_t rag_11040_ns = 0;    // 0x1811040 LOD ragdoll path
+    std::uint64_t rag_11040_cnt = 0;
+    std::uint64_t rag_11650_ns = 0;    // 0x1811650 inactive/culled ragdoll path
+    std::uint64_t rag_11650_cnt = 0;
+    std::uint64_t rag_f5e0_ns = 0;     // 0x180f5e0 BlendPose
+    std::uint64_t rag_f5e0_cnt = 0;
+    std::uint64_t rag_f5e0_blend = 0;  // calls taking 0 < w < 1 blend path
+    std::uint64_t rag_f450_ns = 0;     // 0x180f450 DriveKeyframed total
+    std::uint64_t rag_f450_cnt = 0;
+    std::uint64_t rag_f450_map_ns = 0; // 0x6b3e40 skeleton mapper
+    std::uint64_t rag_f450_syn_ns = 0; // 0x6c4f00 pose model-space sync
+    std::uint64_t rag_f450_lp_ns = 0;  // per-bone keyframe loop + 0xb68240 (1 NowNs/char)
+    std::uint64_t rag_f450_skip = 0;   // bones skipped via (body.flags & 2) == 0
+    std::uint64_t rag_f450_act = 0;    // bones driven via ApplyHardKeyFrame
 };
 
 /// Atomically reads & resets the Stage 5 X-Ray accumulators since the last snapshot.
@@ -256,6 +339,38 @@ void* PS4_SYSV_ABI GameEngine_WorldChrMan_FindEntityById(std::int32_t entity_id,
 void PS4_SYSV_ABI GameEngine_EmevdCond_CondGroup_Eval(void* cond, void* step_arg, void* ev) noexcept;
 void PS4_SYSV_ABI GameEngine_EmevdCond_EntityState_Eval(void* cond, void* step_arg, void* ev) noexcept;
 void PS4_SYSV_ABI GameEngine_EmevdCond_ChrAction_Eval(void* cond, void* step_arg, void* ev) noexcept;
+void PS4_SYSV_ABI GameEngine_Emevd_Step(void* mgr, void* step_arg) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdEvent_Tick(void* ev, void* step_arg) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdCond_DamageOrAct_Eval(void* cond, void* step_arg, void* ev) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdCond_InsideRegion_Eval(void* cond, void* step_arg, void* ev) noexcept;
+void PS4_SYSV_ABI GameEngine_EmevdCond_EntityDist_Eval(void* cond, void* step_arg, void* ev) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_EmevdHelper_IsEntityInRegion(void* mgr, std::int32_t entity_id,
+                                                                  std::int32_t region_id) noexcept;
+std::uint8_t PS4_SYSV_ABI GameEngine_EmevdHelper_CheckEntityDist(void* unused_rdi, std::int32_t ent_a,
+                                                                 std::int32_t ent_b,
+                                                                 float max_dist) noexcept;
+void PS4_SYSV_ABI GameEngine_WorldChrMan_StepActive(void* wcm, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_ChrIns_vtf8(void* chr) noexcept;
+void PS4_SYSV_ABI GameEngine_ChrIns_vte0(void* chr) noexcept;
+void PS4_SYSV_ABI GameEngine_EzWork_PushChrWave1(void* ez_work, void* chr) noexcept;
+void PS4_SYSV_ABI GameEngine_EzWork_PushChrWave3(void* ez_work, void* chr) noexcept;
+void PS4_SYSV_ABI GameEngine_EzWork_PushChrLod(void* ez_work, void* chr) noexcept;
+void PS4_SYSV_ABI GameEngine_EzWork_PushChrDormant(void* ez_work, void* chr) noexcept;
+void PS4_SYSV_ABI GameEngine_WorldNvm_Update(void* nvm, void* cam, std::uint8_t do_blocks,
+                                             std::uint8_t do_ai) noexcept;
+void PS4_SYSV_ABI GameEngine_WorldNvm_UpdateAi(void* ai_mgr, void* step_arg) noexcept;
+void PS4_SYSV_ABI GameEngine_WorldAreaAi_Update(void* area_ai, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_WorldBlockAi_Update(void* block_ai, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_ChrRagdollCtrl_Update(void* rag_ctrl, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_ChrRagdollCtrl_StepPose(void* rag_ctrl, void* mat3x4, float dt) noexcept;
+void PS4_SYSV_ABI GameEngine_SprjRagdoll_BlendPose(void* ragdoll, void* world_from_model,
+                                                   void* bone_pose, float weight) noexcept;
+void PS4_SYSV_ABI GameEngine_SprjRagdoll_DriveKeyframed(void* ragdoll, void* world_from_model,
+                                                        void* bone_pose, float inv_dt) noexcept;
+void PS4_SYSV_ABI GameEngine_HkPhysics_ApplyHardKeyFrame(void* hkp_world, std::uint32_t body_id,
+                                                         const void* target_pos,
+                                                         const void* target_quat,
+                                                         float dt) noexcept;
 std::int32_t PS4_SYSV_ABI GameEngine_DLAdaptiveMutex_Lock(void* mtx) noexcept;
 std::uint64_t* PS4_SYSV_ABI GameEngine_EzCopy_ParallelCopy(std::uint64_t* group, std::uint64_t unused1,
                                                            std::uint64_t pool, void* dst,

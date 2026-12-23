@@ -26,6 +26,8 @@ FRAME_RATE_OVERLAP_ALLOWLIST = {
     0x1f77bd0: "Uses BbFrameRate::LiveDt() for 0x1f77d4a LIVE(dt) SFX step",
     0x17f99d0: "Uses BbFrameRate::LiveDt() for 0x17f9b71 HookFixedStep physics dt",
     0x2277780: "Calls original trampoline every frame (preserves 0x227784b/0x2277892 LIVE(dt) water timers)",
+    0x1515ec0: "Uses BbFrameRate::LiveDt() for 0x1515fab and 0x1516030 LIVE(dt) ragdoll step timers",
+    0x180f5e0: "Uses BbFrameRate::LiveDt() for 0x180f647 LIVE(dt) ragdoll constraint blend ramp",
 }
 
 

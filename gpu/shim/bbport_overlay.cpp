@@ -8082,6 +8082,112 @@ void UpdateHudBreakdown(HudBreakdown& h) {
                         }
                         log_out += '\n';
                     }
+                    if (s5.wcm_samples > 0) {
+                        const double inv_w = 1.0 / double(s5.wcm_samples);
+                        AppendLogFmt(
+                            log_out,
+                            "Stage5WcmXRay/f (n=%llu act=%.0f lod=%.0f dorm=%.0f): "
+                            "Bld=%.3f Srt=%.3f W0=%.3f | "
+                            "W1[pre=%.3f k+h=%.3f(wk=%.3f p0=%.3f rst=%.3f m=%.1f) wt=%.3f post=%.3f] | "
+                            "P2=%.3f | Hkb=%.3f W2=%.3f | "
+                            "W3[vte0=%.3f k+h=%.3f(wk=%.3f p0=%.3f rst=%.3f m=%.1f) wt=%.3f] | tk=%.3f | "
+                            "vtf8=%.3f[1a4d=%.3f 1515=%.3f sp=%.3f tl=%.3f] | vt110=%.3f\n",
+                            static_cast<unsigned long long>(s5.wcm_samples),
+                            double(s5.wcm_n_act) * inv_w,
+                            double(s5.wcm_n_lod) * inv_w,
+                            double(s5.wcm_n_dorm) * inv_w,
+                            double(s5.wcm_build_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_sort_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_wait0_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w1_pre_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w1_kick_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w1_wake_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w1_p0_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w1_rest_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w1_mcnt) * inv_w,
+                            double(s5.wcm_w1_wait_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w1_post_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_p2_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_hkb_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_wait2_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w3_pre_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w3_kick_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w3_wake_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w3_p0_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w3_rest_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_w3_mcnt) * inv_w,
+                            double(s5.wcm_w3_wait_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_tail_kick_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_vtf8_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_vtf8_1a4d_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_vtf8_1515_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_vtf8_speff_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_vtf8_tail_ns) * 1e-6 * inv_w,
+                            double(s5.wcm_vt110_ns) * 1e-6 * inv_w);
+                    }
+                    if (s5.nvm_samples > 0) {
+                        const double inv_n = 1.0 / double(s5.nvm_samples);
+                        AppendLogFmt(
+                            log_out,
+                            "Stage5NvmXRay/f (n=%llu): blk=%.3f ai=%.3f[mt=%.0f%% sec=%.0f dir=%.1f rr=%.3f sil=%.3f path=%.3f chr=%.3f] "
+                            "fr=%.3f s34b0=%.3f s8ad0=%.3f dbg=%.3f(%.0f/%.0f) tail=%.3f\n",
+                            static_cast<unsigned long long>(s5.nvm_samples),
+                            double(s5.nvm_blk_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_ai_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_ai_mt) * 100.0 * inv_n,
+                            double(s5.nvm_ai_sec) * inv_n,
+                            double(s5.nvm_ai_dirty) * inv_n,
+                            double(s5.nvm_ai_rr_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_ai_sil_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_ai_path_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_ai_chr_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_frust_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_s34b0_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_s8ad0_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_dbgloop_ns) * 1e-6 * inv_n,
+                            double(s5.nvm_dbg_called) * inv_n,
+                            double(s5.nvm_dbg_tot) * inv_n,
+                            double(s5.nvm_tail_ns) * 1e-6 * inv_n);
+                    }
+                    if (s5.wai_samples > 0) {
+                        const double inv_w = 1.0 / double(s5.wai_samples);
+                        AppendLogFmt(
+                            log_out,
+                            "Stage5AiXRay/14b (n=%llu, sub=%.2f act=%.2f): d41d0=%.3f b9230=%.3f(%.1fc) tmr=%.3f vt10=%.3f\n",
+                            static_cast<unsigned long long>(s5.wai_samples),
+                            double(s5.wai_sub_cnt) * inv_w,
+                            double(s5.wai_act_cnt) * inv_w,
+                            double(s5.wai_d41d0_ns) * 1e-6 * inv_w * 14.0,
+                            double(s5.wai_b9230_ns) * 1e-6 * inv_w * 14.0,
+                            double(s5.wai_b9230_cnt) * inv_w * 14.0,
+                            double(s5.wai_tmr_ns) * 1e-6 * inv_w * 14.0,
+                            double(s5.wai_vt10_ns) * 1e-6 * inv_w * 14.0);
+                    }
+                    if (s5.wcm_samples > 0) {
+                        const double inv_w = 1.0 / double(s5.wcm_samples);
+                        AppendLogFmt(
+                            log_out,
+                            "Stage5RagXRay/f: d3c5=%.3f(%.1f) df90=%.3f(%.1f) 11040=%.3f(%.1f) 11650=%.3f(%.1f) | "
+                            "f5e0=%.3f(%.1f bl=%.1f) f450=%.3f(%.1f map=%.3f syn=%.3f lp=%.3f sk=%.0f ac=%.0f)\n",
+                            double(s5.rag_d3c5_ns) * 1e-6 * inv_w,
+                            double(s5.rag_d3c5_cnt) * inv_w,
+                            double(s5.rag_df90_ns) * 1e-6 * inv_w,
+                            double(s5.rag_df90_cnt) * inv_w,
+                            double(s5.rag_11040_ns) * 1e-6 * inv_w,
+                            double(s5.rag_11040_cnt) * inv_w,
+                            double(s5.rag_11650_ns) * 1e-6 * inv_w,
+                            double(s5.rag_11650_cnt) * inv_w,
+                            double(s5.rag_f5e0_ns) * 1e-6 * inv_w,
+                            double(s5.rag_f5e0_cnt) * inv_w,
+                            double(s5.rag_f5e0_blend) * inv_w,
+                            double(s5.rag_f450_ns) * 1e-6 * inv_w,
+                            double(s5.rag_f450_cnt) * inv_w,
+                            double(s5.rag_f450_map_ns) * 1e-6 * inv_w,
+                            double(s5.rag_f450_syn_ns) * 1e-6 * inv_w,
+                            double(s5.rag_f450_lp_ns) * 1e-6 * inv_w,
+                            double(s5.rag_f450_skip) * inv_w,
+                            double(s5.rag_f450_act) * inv_w);
+                    }
                     const auto s3 = BbGameEngine::ConsumeStage3MenuXRaySnapshot();
                     if (s3.samples > 0) {
                         const double inv_m = 1.0 / double(s3.samples);
