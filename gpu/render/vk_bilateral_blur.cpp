@@ -104,6 +104,7 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
                                        const u8* cb_ptr, u32 cb_size_bytes, bool is_nearest,
                                        SceneTargets* scene_targets) {
     if (!Enabled() || !src_id || !dst_id || src_id == dst_id || !cb_ptr || cb_size_bytes < 208u) {
+        FlushDeferredCopy();
         if (Enabled() && !logged_fallback) {
             logged_fallback = true;
             std::printf("BilateralBlurCompute: reject basic (src=%u dst=%u cb=%p sz=%u)\n",
@@ -120,6 +121,7 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
     dst_mip = std::min(dst_mip, dst_img.info.resources.levels - 1u);
     dst_layer = std::min(dst_layer, dst_img.info.resources.layers - 1u);
     if (src_img.GetImage() == dst_img.GetImage() && src_mip == dst_mip && src_layer == dst_layer) {
+        FlushDeferredCopy();
         if (!logged_fallback) {
             logged_fallback = true;
             std::printf("BilateralBlurCompute: reject same vk::Image (src=%u dst=%u)\n",
@@ -132,6 +134,7 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         src_img.info.num_samples != 1u || dst_img.info.num_samples != 1u ||
         src_img.info.props.is_depth || dst_img.info.props.is_depth ||
         src_img.info.props.is_block || dst_img.info.props.is_block) {
+        FlushDeferredCopy();
         if (!logged_fallback) {
             logged_fallback = true;
             std::printf("BilateralBlurCompute: reject fmt/props (src_fmt=%d dst_fmt=%d ms=%u/%u)\n",
@@ -159,16 +162,59 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
             dh = pd.height;
             use_proxy = true;
         } else if (src_img.scene_proxy || dst_img.scene_proxy) {
+            FlushDeferredCopy();
             return false;
         }
     }
     if (w != dw || h != dh || w < 16u || h < 16u) {
+        FlushDeferredCopy();
         if (!logged_fallback) {
             logged_fallback = true;
             std::printf("BilateralBlurCompute: reject dims (%ux%u vs %ux%u)\n", w, h, dw, dh);
         }
         return false;
     }
+
+    const auto defer_or_elide_identity_copy = [&]() -> bool {
+        // Back-to-back H+V ping-pong (`A -> B` immediately followed by `B -> A`) is a mathematical
+        // identity on `A`; cancelling both copies eliminates 2 fullscreen 1440p DMA copies/frame.
+        if (deferred_copy.active && deferred_copy.use_proxy == use_proxy &&
+            deferred_copy.src_id == dst_id && deferred_copy.dst_id == src_id &&
+            deferred_copy.src_uid == dst_img.image_uid &&
+            deferred_copy.dst_uid == src_img.image_uid && deferred_copy.src_mip == dst_mip &&
+            deferred_copy.src_layer == dst_layer && deferred_copy.dst_mip == src_mip &&
+            deferred_copy.dst_layer == src_layer && deferred_copy.width == w &&
+            deferred_copy.height == h) {
+            deferred_copy = {};
+            dst_img.gpu_write_tick = scheduler.CurrentTick();
+            if (!logged_elided) {
+                logged_elided = true;
+                std::printf("BilateralBlurCompute: Ultra/identity ping-pong copy elided (%ux%u, "
+                            "2 fullscreen copies -> 0)\n",
+                            w, h);
+            }
+            return true;
+        }
+        if (deferred_copy.active) {
+            FlushDeferredCopy();
+        }
+        deferred_copy = {
+            .active = true,
+            .use_proxy = use_proxy,
+            .src_id = src_id,
+            .dst_id = dst_id,
+            .src_uid = src_img.image_uid,
+            .dst_uid = dst_img.image_uid,
+            .src_mip = src_mip,
+            .src_layer = src_layer,
+            .dst_mip = dst_mip,
+            .dst_layer = dst_layer,
+            .width = w,
+            .height = h,
+            .scene_targets = scene_targets,
+        };
+        return true;
+    };
 
     const VideoCore::SubresourceRange src_range{
         .base = {src_mip, src_layer},
@@ -181,8 +227,9 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
 
     // Shadow Quality screen-space blur control (0x11ffdfb5 = GXScreenSpaceShadow_Blur, 2 passes/f):
     //   - Ultra (4, 8192x8192 CSM):
-    //       * PCSS OFF: bypass the heavy 2x PS4 screen-space blur completely via direct image copy
-    //         so every feather, iron spike, branch, and weapon edge stays razor-sharp (~-0.06 ms).
+    //       * PCSS OFF: bypass the heavy 2x PS4 screen-space blur completely via deferred
+    //         ping-pong copy elision so every feather, iron spike, branch, and weapon edge stays
+    //         razor-sharp with 0 fullscreen copies (`A -> B -> A` cancels to a true no-op).
     //       * PCSS ON: micro 0.18x (~1 px) depth-aware denoise removes IGN Vogel-disk grain in
     //         penumbras while preserving razor-sharp contacts and crisp 8K silhouettes.
     //   - High (3, 6144x6144 CSM): 0.45x (0.28x with PCSS) crisp edge AA instead of PS4 smear.
@@ -193,25 +240,7 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         std::clamp(BbSettings::Get().shadow_quality.load(std::memory_order_relaxed), 0, 4);
     const bool pcss_on = BbSettings::Get().pcss_shadows.load(std::memory_order_relaxed);
     if (sq >= 4 && !pcss_on) {
-        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_VsmAndPcf);
-        if (use_proxy) {
-            if (!scene_targets->CopyProxy(src_id, src_mip, dst_id, dst_mip)) {
-                return false;
-            }
-            dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
-            dst_img.gpu_write_tick = scheduler.CurrentTick();
-            return true;
-        }
-        const vk::ImageCopy region{
-            .srcSubresource = {vk::ImageAspectFlagBits::eColor, src_mip, src_layer, 1u},
-            .srcOffset = {0, 0, 0},
-            .dstSubresource = {vk::ImageAspectFlagBits::eColor, dst_mip, dst_layer, 1u},
-            .dstOffset = {0, 0, 0},
-            .extent = {w, h, 1u},
-        };
-        runtime.CopyImageSubresource(&src_img, &dst_img, src_range, dst_range, region);
-        dst_img.gpu_write_tick = scheduler.CurrentTick();
-        return true;
+        return defer_or_elide_identity_copy();
     }
 
     const f32 tap_scale = (sq >= 4) ? 0.18f
@@ -224,7 +253,8 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
     //   [4 + k*4 + 0..2] = (off_uv.x, off_uv.y, kw) for k = 0..11
     f32 cb[52];
     std::memcpy(cb, cb_ptr, sizeof(cb));
-    if (!std::isfinite(cb[0])) {
+    if (cb_ptr && !std::isfinite(cb[0])) {
+        FlushDeferredCopy();
         return false;
     }
 
@@ -244,6 +274,7 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
         const f32 oy = cb[4u + k * 4u + 1u];
         const f32 kw = cb[4u + k * 4u + 2u];
         if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(kw) || kw < 0.0f) {
+            FlushDeferredCopy();
             return false;
         }
 
@@ -285,6 +316,7 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
     }
 
     if (!is_nearest && !all_linear_exact) {
+        FlushDeferredCopy();
         if (!logged_fallback) {
             logged_fallback = true;
             std::printf("BilateralBlurCompute: linear sampler with fractional taps on %ux%u "
@@ -296,25 +328,11 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
 
     // If all 12 taps collapsed onto (0,0), the bilateral blur is a bit-exact identity copy.
     if (unique_count == 0u) {
-        GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_VsmAndPcf);
-        if (use_proxy) {
-            if (!scene_targets->CopyProxy(src_id, src_mip, dst_id, dst_mip)) {
-                return false;
-            }
-            dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
-            dst_img.gpu_write_tick = scheduler.CurrentTick();
-            return true;
-        }
-        const vk::ImageCopy region{
-            .srcSubresource = {vk::ImageAspectFlagBits::eColor, src_mip, src_layer, 1u},
-            .srcOffset = {0, 0, 0},
-            .dstSubresource = {vk::ImageAspectFlagBits::eColor, dst_mip, dst_layer, 1u},
-            .dstOffset = {0, 0, 0},
-            .extent = {w, h, 1u},
-        };
-        runtime.CopyImageSubresource(&src_img, &dst_img, src_range, dst_range, region);
-        dst_img.gpu_write_tick = scheduler.CurrentTick();
-        return true;
+        return defer_or_elide_identity_copy();
+    }
+
+    if (deferred_copy.active) {
+        FlushDeferredCopy();
     }
 
     enum class Mode : u8 { None, H, V, TwoD };
@@ -524,6 +542,45 @@ bool BilateralBlurCompute::TryDispatch(VideoCore::ImageId src_id, u32 src_mip, u
     dst_img.flags |= VideoCore::ImageFlagBits::GpuModified;
     dst_img.gpu_write_tick = scheduler.CurrentTick();
     return true;
+}
+
+VideoCore::ImageId BilateralBlurCompute::FlushDeferredCopy() {
+    if (!deferred_copy.active) {
+        return {};
+    }
+    const DeferredCopy copy = deferred_copy;
+    deferred_copy = {};
+    auto* src_img = texture_cache.TryGetImage(copy.src_id, copy.src_uid);
+    auto* dst_img = texture_cache.TryGetImage(copy.dst_id, copy.dst_uid);
+    if (!src_img || !dst_img) {
+        return {};
+    }
+    GpuProfiler::HudMarkPass(&scheduler, BbStats::GpuSub_Shadow_VsmAndPcf);
+    if (copy.use_proxy && copy.scene_targets) {
+        if (copy.scene_targets->CopyProxy(copy.src_id, copy.src_mip, copy.dst_id, copy.dst_mip)) {
+            dst_img->flags |= VideoCore::ImageFlagBits::GpuModified;
+            dst_img->gpu_write_tick = scheduler.CurrentTick();
+        }
+        return copy.dst_id;
+    }
+    const VideoCore::SubresourceRange src_range{
+        .base = {copy.src_mip, copy.src_layer},
+        .extent = {1u, 1u},
+    };
+    const VideoCore::SubresourceRange dst_range{
+        .base = {copy.dst_mip, copy.dst_layer},
+        .extent = {1u, 1u},
+    };
+    const vk::ImageCopy region{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, copy.src_mip, copy.src_layer, 1u},
+        .srcOffset = {0, 0, 0},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, copy.dst_mip, copy.dst_layer, 1u},
+        .dstOffset = {0, 0, 0},
+        .extent = {copy.width, copy.height, 1u},
+    };
+    runtime.CopyImageSubresource(src_img, dst_img, src_range, dst_range, region);
+    dst_img->gpu_write_tick = scheduler.CurrentTick();
+    return copy.dst_id;
 }
 
 } // namespace Vulkan

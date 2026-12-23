@@ -11,6 +11,7 @@
 #include <vk_mem_alloc.h>
 
 #include "bbport_settings.h"
+#include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "render/gcn_to_vk.h"
 #include "sdl_window.h"
@@ -874,6 +875,21 @@ void Instance::CreateDevice() {
         std::printf("Async compute queue: family %u queue %u (%s, BB_ASYNC_COMPUTE=0 to disable)\n",
                     async_compute_family, queue_idx,
                     async_compute_shared_with_readback ? "shared-mutex" : "dedicated");
+        if (async_compute_queue && async_compute_family != graphics_family) {
+            gfx_async_families = {graphics_family, async_compute_family};
+            const char* env_bloom = std::getenv("BB_ASYNC_POSTFX_BLOOM");
+            const bool bloom_enabled =
+                env_bloom ? (env_bloom[0] != '0')
+#ifdef _WIN32
+                          : false;
+#else
+                          : (BbThreads::Available() > 8u);
+#endif
+            // Avoid disabling AMD RDNA DCC on FP16 color render targets unless explicitly forced.
+            const bool vendor_ok =
+                (properties.vendorID != 0x1002u) || (env_bloom && env_bloom[0] != '0');
+            share_hdr_with_async_compute = bloom_enabled && vendor_ok;
+        }
     }
     if (want_compute_present_candidate && compute_family_idx != NoFamily &&
         compute_queues_created >= 1u) {

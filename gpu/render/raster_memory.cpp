@@ -10,10 +10,13 @@
 #include "bbport_settings.h"
 #include "render/native_stream_consumer.h"
 #include "render/raster_internal.h"
+#include "render/vk_bilateral_blur.h"
 #include "render/vk_native_postfx.h"
 #include "render/vk_ssr_spd.h"
 #include "render/vk_vsm_blur_batcher.h"
 #include "textures/direct_textures.h"
+#include "vulkan/shader_module.h"
+#include "bbgpu/shaders/light_cmb_albedo_comp.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
 #include <xxhash.h>
@@ -931,6 +934,7 @@ void Rasterizer::DirectClearColorImage(const DirectClearColorArgs& args) {
     if (!args.dst_va || args.byte_size == 0 || args.num_bits == 0) {
         return;
     }
+    FlushDeferredBilateralCopy();
     if (HasPendingHleCopies() && PendingHleCopiesConflict(args.dst_va, args.byte_size, true)) {
         FlushPendingHleCopies(*this);
     }
@@ -1020,6 +1024,9 @@ void Rasterizer::DirectClearColorImage(const DirectClearColorArgs& args) {
             if (TryHandleLocalShadowStaticClearColor(image_id, image, range)) {
                 return;
             }
+            if (pending_cmb_albedo.active) [[unlikely]] {
+                OnDirectClearImageForCmbAlbedo(image_id);
+            }
             runtime.ClearImage(&image, range, clear);
             image.gpu_write_tick = scheduler.CurrentTick();
             return;
@@ -1055,6 +1062,9 @@ void Rasterizer::DirectClearColorImage(const DirectClearColorArgs& args) {
                 }
                 if (TryHandleLocalShadowStaticClearColor(resolved_id, image, range)) {
                     return;
+                }
+                if (pending_cmb_albedo.active) [[unlikely]] {
+                    OnDirectClearImageForCmbAlbedo(resolved_id);
                 }
                 runtime.ClearImage(&image, range, clear);
                 image.gpu_write_tick = scheduler.CurrentTick();
@@ -1093,9 +1103,243 @@ void Rasterizer::FlushVsmBlurCopyBacks(bool allow_async) {
     }
 }
 
+void Rasterizer::FlushDeferredBilateralCopy() {
+    if (bilateral_blur && bilateral_blur->HasDeferredCopy()) [[unlikely]] {
+        bilateral_blur->FlushDeferredCopy();
+    }
+}
+
+void Rasterizer::MaterializePendingCmbAlbedo(bool transit_dst_sampled) {
+    if (!pending_cmb_albedo.active) {
+        return;
+    }
+    const PendingLightCmbAlbedo p = pending_cmb_albedo;
+    pending_cmb_albedo = {};
+    auto* dst_img = texture_cache.TryGetImage(p.dst_id, p.dst_uid);
+    auto* irrad_img = texture_cache.TryGetImage(p.irrad_id, p.irrad_uid);
+    auto* albedo_img = texture_cache.TryGetImage(p.albedo_id, p.albedo_uid);
+    if (!dst_img || !irrad_img || !albedo_img || !p.irrad_view || !p.albedo_view) {
+        return;
+    }
+    if (!cmb_albedo_pipe) {
+        const vk::Device dev = instance.GetDevice();
+        const std::array<vk::DescriptorSetLayoutBinding, 3> bindings{{
+            {0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+            {1, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+            {2, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
+        }};
+        cmb_albedo_dsl = Check<"cmb albedo dsl">(dev.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = u32(bindings.size()),
+            .pBindings = bindings.data(),
+        }));
+        const vk::PushConstantRange pc_range{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0,
+            .size = sizeof(u32) * 2u,
+        };
+        const vk::DescriptorSetLayout dsl = *cmb_albedo_dsl;
+        cmb_albedo_layout = Check<"cmb albedo layout">(dev.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &dsl,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &pc_range,
+        }));
+        const vk::ShaderModule cs = CompileSPV(LIGHT_CMB_ALBEDO_COMP, dev);
+        ASSERT(cs);
+        cmb_albedo_pipe = Check<"cmb albedo pipe">(dev.createComputePipelineUnique(
+            {}, {.stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                           .module = cs,
+                           .pName = "main"},
+                 .layout = *cmb_albedo_layout}));
+        dev.destroyShaderModule(cs);
+    }
+
+    scheduler.EndRendering();
+    last_begin_memo_hit = false;
+    begin_memo.valid = false;
+
+    const VideoCore::SubresourceRange one_range{.base = {0u, 0u}, .extent = {1u, 1u}};
+    VideoCore::ImageViewInfo dst_sv_info{};
+    dst_sv_info.type = Gcn::ImageType::Color2D;
+    dst_sv_info.format = vk::Format::eR16G16B16A16Sfloat;
+    dst_sv_info.range = one_range;
+    dst_sv_info.is_storage = true;
+
+    vk::ImageLayout irrad_l = vk::ImageLayout::eShaderReadOnlyOptimal;
+    vk::ImageLayout albedo_l = vk::ImageLayout::eShaderReadOnlyOptimal;
+    vk::ImageView dst_storage_view{};
+    if (p.use_proxy && scene_targets) {
+        irrad_l = scene_targets->PrepareSample(*irrad_img, 0u);
+        albedo_l = scene_targets->PrepareSample(*albedo_img, 0u);
+        const auto dp = scene_targets->StorageWrite(p.dst_id, dst_sv_info);
+        dst_storage_view = dp.view;
+    } else {
+        runtime.Transit(irrad_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead, one_range);
+        runtime.Transit(albedo_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead, one_range);
+        runtime.Transit(dst_img, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderWrite, one_range);
+        runtime.FlushBarriers();
+        dst_storage_view = *dst_img->FindView(dst_sv_info).image_view;
+    }
+    if (!dst_storage_view) {
+        return;
+    }
+    const vk::Pipeline pipe = *cmb_albedo_pipe;
+    const vk::PipelineLayout layout = *cmb_albedo_layout;
+    const std::array<u32, 2> dims{p.width, p.height};
+    const u32 gx = (p.width + 15u) / 16u;
+    const u32 gy = (p.height + 15u) / 16u;
+    scheduler.Record([pipe, layout, iv = p.irrad_view, il = irrad_l, av = p.albedo_view,
+                      al = albedo_l, dv = dst_storage_view, dims, gx, gy](vk::CommandBuffer cmd) {
+        const vk::DescriptorImageInfo ii{VK_NULL_HANDLE, iv, il};
+        const vk::DescriptorImageInfo ai{VK_NULL_HANDLE, av, al};
+        const vk::DescriptorImageInfo di{VK_NULL_HANDLE, dv, vk::ImageLayout::eGeneral};
+        const std::array<vk::WriteDescriptorSet, 3> writes{{
+            {.dstBinding = 0,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &ii},
+            {.dstBinding = 1,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &ai},
+            {.dstBinding = 2,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &di},
+        }};
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipe);
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+        cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(dims), dims.data());
+        cmd.dispatch(gx, gy, 1u);
+    });
+    scheduler.BumpPushConstantsEpoch();
+    dst_img->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst_img->gpu_write_tick = scheduler.CurrentTick();
+    if (transit_dst_sampled) {
+        if (p.use_proxy && scene_targets) {
+            scene_targets->PrepareSample(*dst_img, 0u);
+        } else {
+            runtime.Transit(dst_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::PipelineStageFlagBits2::eFragmentShader |
+                                vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead, one_range);
+            runtime.FlushBarriers();
+        }
+    }
+    if (!cmb_albedo_mat_logged) {
+        cmb_albedo_mat_logged = true;
+        std::printf("PassFusion: ps_8650418f (GXLightCmbAlbedo) compute HLE materialized "
+                    "(%ux%u, post_composite=%d)\n",
+                    p.width, p.height, p.consumed_by_composite ? 1 : 0);
+    }
+}
+
+void Rasterizer::CheckPendingCmbAlbedoForActiveDraw() {
+    if (!pending_cmb_albedo.active) {
+        return;
+    }
+    bool writes_dst = false;
+    bool writes_src = false;
+    for (u32 i = 0; i < 8u; ++i) {
+        const auto cid = cb_descs[i].first;
+        if (!cid) {
+            continue;
+        }
+        if (cid == pending_cmb_albedo.dst_id) {
+            writes_dst = true;
+        }
+        if (cid == pending_cmb_albedo.irrad_id || cid == pending_cmb_albedo.albedo_id) {
+            writes_src = true;
+        }
+    }
+    bool reads_dst = false;
+    for (u32 wi = 0u; wi < set_write_index; ++wi) {
+        const auto& w = set_writes[wi];
+        if ((w.descriptorType == vk::DescriptorType::eSampledImage ||
+             w.descriptorType == vk::DescriptorType::eStorageImage) &&
+            w.pImageInfo && w.pImageInfo->imageView) {
+            const vk::ImageView v = w.pImageInfo->imageView;
+            if (v == pending_cmb_albedo.dst_view) {
+                reads_dst = true;
+                break;
+            }
+            if (auto* dst_img =
+                    texture_cache.TryGetImage(pending_cmb_albedo.dst_id, pending_cmb_albedo.dst_uid);
+                dst_img && dst_img->backing) {
+                if (scene_targets && scene_targets->OwnsView(dst_img->image_uid, v)) {
+                    reads_dst = true;
+                    break;
+                }
+                for (const auto vid : dst_img->backing->image_view_ids) {
+                    if (*texture_cache.GetImageView(vid).image_view == v) {
+                        reads_dst = true;
+                        break;
+                    }
+                }
+                if (reads_dst) {
+                    break;
+                }
+            }
+        }
+    }
+    if (reads_dst) {
+        MaterializePendingCmbAlbedo(/*transit_dst_sampled=*/true);
+        return;
+    }
+    if (writes_dst) {
+        pending_cmb_albedo = {};
+        return;
+    }
+    if (writes_src) {
+        if (pending_cmb_albedo.consumed_by_composite) {
+            pending_cmb_albedo = {};
+        } else {
+            MaterializePendingCmbAlbedo(/*transit_dst_sampled=*/false);
+        }
+    }
+}
+
+void Rasterizer::OnDirectClearImageForCmbAlbedo(VideoCore::ImageId image_id) {
+    if (!pending_cmb_albedo.active) {
+        return;
+    }
+    if (image_id == pending_cmb_albedo.dst_id) {
+        pending_cmb_albedo = {};
+    } else if (image_id == pending_cmb_albedo.irrad_id ||
+               image_id == pending_cmb_albedo.albedo_id) {
+        if (pending_cmb_albedo.consumed_by_composite) {
+            pending_cmb_albedo = {};
+        } else {
+            MaterializePendingCmbAlbedo(/*transit_dst_sampled=*/false);
+        }
+    }
+}
+
+void Rasterizer::FinalizePendingCmbAlbedoOnBoundary() {
+    if (!pending_cmb_albedo.active) {
+        return;
+    }
+    if (pending_cmb_albedo.consumed_by_composite) {
+        pending_cmb_albedo = {};
+    } else {
+        MaterializePendingCmbAlbedo(/*transit_dst_sampled=*/false);
+    }
+}
+
 void Rasterizer::DirectCopyTextureRegion(const DirectCopyTextureRegionArgs& args) {
     if (args.copy_w == 0 || args.copy_h == 0 || args.copy_d == 0) {
         return;
+    }
+    FlushDeferredBilateralCopy();
+    if (pending_cmb_albedo.active && !pending_cmb_albedo.consumed_by_composite) [[unlikely]] {
+        MaterializePendingCmbAlbedo(/*transit_dst_sampled=*/false);
     }
     if (vsm_blur_batcher && vsm_blur_batcher->HasDeferredCopy()) {
         FlushDeferredVsmCopy();
@@ -1327,6 +1571,16 @@ void Rasterizer::FlushPendingTextureRegionCopies() {
 
         auto& src_img = texture_cache.GetImage(src_id);
         auto& dst_img = texture_cache.GetImage(dst_id);
+        if (pending_cmb_albedo.active) [[unlikely]] {
+            if (src_id == pending_cmb_albedo.dst_id) {
+                MaterializePendingCmbAlbedo(/*transit_dst_sampled=*/false);
+            } else if (dst_id == pending_cmb_albedo.dst_id) {
+                pending_cmb_albedo = {};
+            } else if (dst_id == pending_cmb_albedo.irrad_id ||
+                       dst_id == pending_cmb_albedo.albedo_id) {
+                FinalizePendingCmbAlbedoOnBoundary();
+            }
+        }
         if (src_img.info.props.is_depth || dst_img.info.props.is_depth ||
             src_img.info.props.is_block || dst_img.info.props.is_block ||
             src_img.info.num_samples != dst_img.info.num_samples ||

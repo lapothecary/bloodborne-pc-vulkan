@@ -344,6 +344,13 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     backing->image = HostImage{instance.GetDevice(), instance.GetAllocator()};
     const VmaPool bc_pool =
         IsQualifyingWorldBc(info) ? instance.GetActiveWorldBcPool() : VK_NULL_HANDLE;
+    const bool share_hdr_async =
+        instance.ShareHdrWithAsyncCompute() &&
+        format == vk::Format::eR16G16B16A16Sfloat && vk_type == vk::ImageType::e2D &&
+        !info.props.is_depth && !info.props.is_block && info.num_samples == 1u &&
+        host_levels == 1u && info.resources.layers == 1u && host_w >= 640u && host_h >= 360u &&
+        bool(usage_flags & vk::ImageUsageFlagBits::eColorAttachment);
+    const auto& async_families = instance.GetGfxAsyncQueueFamilies();
     backing->image.Create(
         vk::ImageCreateInfo{
             .flags = create_flags,
@@ -355,6 +362,10 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
             .samples = Vulkan::GcnToVk::NumSamples(info.num_samples, supported_samples),
             .tiling = vk::ImageTiling::eOptimal,
             .usage = usage_flags,
+            .sharingMode = share_hdr_async ? vk::SharingMode::eConcurrent
+                                           : vk::SharingMode::eExclusive,
+            .queueFamilyIndexCount = share_hdr_async ? 2u : 0u,
+            .pQueueFamilyIndices = share_hdr_async ? async_families.data() : nullptr,
             .initialLayout = vk::ImageLayout::eUndefined,
         },
         bc_pool);

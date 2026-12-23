@@ -53,12 +53,16 @@ void main() {
     const uint d1 = ((b0 >> 8u) & 0xFFu) >> 2u;
 
     const vec2 uv = fs_in_uv;
-    const vec4 g0     = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
-    const mediump float out_a = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0).w;
-    const float s0_a  = g0.w;
-    const mediump vec3 col3   = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0).rgb;
-    const mediump vec3 col4   = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0).rgb;
-    const mediump vec3 col5   = textureLod(sampler2D(fs_img5, fs_samp0), uv, 0.0).rgb;
+    const vec4 g0 = textureLod(sampler2D(fs_img0, fs_samp0), uv, 0.0);
+    const mediump vec4 g2 = textureLod(sampler2D(fs_img2, fs_samp0), uv, 0.0);
+    const mediump float out_a = g2.w;
+    const float s0_a = g0.w;
+    mediump vec3 col3 = textureLod(sampler2D(fs_img3, fs_samp0), uv, 0.0).rgb;
+    if ((push_data.buf_offsets2.y & 0xFFu) != 0u) {
+        col3 *= g2.rgb;
+    }
+    const mediump vec3 col4 = textureLod(sampler2D(fs_img4, fs_samp0), uv, 0.0).rgb;
+    const mediump vec3 col5 = textureLod(sampler2D(fs_img5, fs_samp0), uv, 0.0).rgb;
     const mediump vec3 sum_rgb = col5 + (col3 + col4);
 
     const uint idx6 = uint(int(255.0 * s0_a)) * 6u;

@@ -547,6 +547,8 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     if (rasterizer) {
         rasterizer->FlushDeferredVsmCopy();
         rasterizer->FlushVsmBlurCopyBacks();
+        rasterizer->FlushDeferredBilateralCopy();
+        rasterizer->FinalizePendingCmbAlbedoOnBoundary();
     }
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*rasterizer);

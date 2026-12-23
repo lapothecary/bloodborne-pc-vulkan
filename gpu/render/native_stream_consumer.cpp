@@ -656,6 +656,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                     }
                 }
             }
+            r.FlushDeferredBilateralCopy();
             r.PrepareRenderState(pipeline);
             if (r.vsm_blur_batcher && r.vsm_blur_batcher->HasPendingCopyBacks() &&
                 r.cb_descs[0].first) [[unlikely]] {
@@ -981,6 +982,9 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
             }
 
             // Pass start (`BeginRenderPass`) or steady-pass (`begin_memo` fast path).
+            if (r.HasPendingCmbAlbedo()) [[unlikely]] {
+                r.CheckPendingCmbAlbedoForActiveDraw();
+            }
             RenderState pass_state{};
             bool will_begin_pass = false;
             const auto& gkey = pipeline->GetGraphicsKey();
@@ -1008,6 +1012,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                         }
                     }
                 }
+                r.FlushDeferredBilateralCopy();
                 if (r.upscaler->Enabled() && r.db_desc.first &&
                     r.db_desc.first == r.camera_motion->Depth() && r.cb_descs[0].first &&
                     std::popcount(gkey.mrt_mask) <= 2) {
@@ -1654,6 +1659,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 }
             }
         }
+        r.FlushDeferredBilateralCopy();
         r.PrepareRenderState(pipeline);
         if (r.vsm_blur_batcher && r.vsm_blur_batcher->HasPendingCopyBacks() &&
             r.cb_descs[0].first) [[unlikely]] {
@@ -2285,6 +2291,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         }
     }
 
+    if (r.HasPendingCmbAlbedo()) [[unlikely]] {
+        r.CheckPendingCmbAlbedoForActiveDraw();
+    }
     RenderState pass_state{};
     bool has_begin_pass_cmd = need_begin_pass;
     bool will_begin_pass = false;
@@ -2306,6 +2315,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 }
             }
         }
+        r.FlushDeferredBilateralCopy();
         if (r.upscaler->Enabled() && r.db_desc.first &&
             r.db_desc.first == r.camera_motion->Depth() && r.cb_descs[0].first &&
             std::popcount(gkey.mrt_mask) <= 2) {

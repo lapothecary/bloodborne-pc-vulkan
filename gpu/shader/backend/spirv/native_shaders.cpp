@@ -169,6 +169,16 @@
 #include "bbgpu/shaders/ps_c31bd920_frag.h"
 #include "bbgpu/shaders/ps_83da8467_frag.h"
 #include "bbgpu/shaders/ps_c45c51cb_frag.h"
+#include "bbgpu/shaders/ps_03c8079f_pack_frag.h"
+#include "bbgpu/shaders/ps_03c8079f_noclip_frag.h"
+#include "bbgpu/shaders/ps_03c8079f_cldist_frag.h"
+#include "bbgpu/shaders/ps_9ce84451_pack_frag.h"
+#include "bbgpu/shaders/ps_9ce84451_noclip_frag.h"
+#include "bbgpu/shaders/ps_9ce84451_cldist_frag.h"
+#include "bbgpu/shaders/ps_95391146_noclip_frag.h"
+#include "bbgpu/shaders/ps_95391146_cldist_frag.h"
+#include "bbgpu/shaders/ps_ff841760_noclip_frag.h"
+#include "bbgpu/shaders/ps_ff841760_cldist_frag.h"
 
 namespace Shader::Backend::SPIRV {
 
@@ -277,7 +287,7 @@ struct NativeShaderCandidate {
     bool is_cldist = false;
 };
 
-constexpr std::array<NativeShaderCandidate, 154> kNativeRegistry{{
+constexpr std::array<NativeShaderCandidate, 166> kNativeRegistry{{
     {0x000000000f61fd27ull, PS_0F61FD27_VSM_BLUR_FRAG, "ps_0f61fd27_vsm_blur"},
     {0x000000001ae03d75ull, PS_1AE03D75_VSM_MOMENT_CLDIST_FRAG, "ps_1ae03d75_vsm_moment_cldist", true},
     {0x000000001ae03d75ull, PS_1AE03D75_VSM_MOMENT_NOCLIP_FRAG, "ps_1ae03d75_vsm_moment_noclip"},
@@ -432,6 +442,18 @@ constexpr std::array<NativeShaderCandidate, 154> kNativeRegistry{{
     {0x00000000c31bd920ull, PS_C31BD920_FRAG, "ps_c31bd920_fwd_lm_ibl_csm"},
     {0x0000000083da8467ull, PS_83DA8467_FRAG, "ps_83da8467_ssao_reproj"},
     {0x00000000c45c51cbull, PS_C45C51CB_FRAG, "ps_c45c51cb_ssao_upscale"},
+    {0x0000000003c8079full, PS_03C8079F_PACK_FRAG, "ps_03c8079f_shadow_alpha_pack"},
+    {0x0000000003c8079full, PS_03C8079F_NOCLIP_FRAG, "ps_03c8079f_shadow_alpha_noclip"},
+    {0x0000000003c8079full, PS_03C8079F_CLDIST_FRAG, "ps_03c8079f_shadow_alpha_cldist", true},
+    {0x000000009ce84451ull, PS_9CE84451_PACK_FRAG, "ps_9ce84451_shadow_alpha_pack"},
+    {0x000000009ce84451ull, PS_9CE84451_NOCLIP_FRAG, "ps_9ce84451_shadow_alpha_noclip"},
+    {0x000000009ce84451ull, PS_9CE84451_CLDIST_FRAG, "ps_9ce84451_shadow_alpha_cldist", true},
+    {0x0000000012483d6dull, PS_1AE03D75_VSM_MOMENT_CLDIST_FRAG, "ps_12483d6d_vsm_moment_cldist", true},
+    {0x0000000012483d6dull, PS_1AE03D75_VSM_MOMENT_NOCLIP_FRAG, "ps_12483d6d_vsm_moment_noclip"},
+    {0x0000000095391146ull, PS_95391146_CLDIST_FRAG, "ps_95391146_vsm_alpha_cldist", true},
+    {0x0000000095391146ull, PS_95391146_NOCLIP_FRAG, "ps_95391146_vsm_alpha_noclip"},
+    {0x00000000ff841760ull, PS_FF841760_CLDIST_FRAG, "ps_ff841760_vsm_alpha_cldist", true},
+    {0x00000000ff841760ull, PS_FF841760_NOCLIP_FRAG, "ps_ff841760_vsm_alpha_noclip"},
 }};
 
 struct DescSlot {

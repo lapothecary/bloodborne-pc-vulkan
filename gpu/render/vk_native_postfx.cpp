@@ -3971,13 +3971,19 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
             }
         };
 
-    // Sprint 1 Async Compute Overlap #2: when Upscaler produced an eConcurrent Linear HDR image
-    // (`aa_res.executed`) AND MotionBlur or DoF will run on Graphics (~0.08..0.18 ms window),
-    // dispatch the entire 5-mip Bloom + Fused Auto-Exposure chain onto the dedicated Async Compute
-    // Queue right now so its low-occupancy mip dispatches hide completely behind MotionBlur + DoF!
+    // Sprint 1 Async Compute Overlap #2: when the Linear HDR input image is eConcurrent across
+    // Graphics + Async Compute (either Upscaler `output_image` when `aa_res.executed`, or the
+    // guest FP16 HDR render target / SceneTargets proxy under FXAA / SMAA / Native Off) AND
+    // MotionBlur or DoF will run on Graphics (~0.08..0.18 ms window), dispatch the entire 5-mip
+    // Bloom + Fused Auto-Exposure chain onto the dedicated Async Compute Queue right now so its
+    // low-occupancy mip dispatches hide completely behind MotionBlur + DoF!
+    const bool src_hdr_concurrent =
+        aa_res.executed ||
+        (raw_hdr_layout == vk::ImageLayout::eShaderReadOnlyOptimal && hdr_image.backing &&
+         hdr_image.backing->image.image_ci.sharingMode == vk::SharingMode::eConcurrent);
     const bool run_bloom_async = async_compute && async_compute->Available() &&
                                  AsyncBloomEnabled() && (auto_exp_on || bloom_on) &&
-                                 (mb_active || dof_active) && aa_res.executed && !need_clear;
+                                 (mb_active || dof_active) && src_hdr_concurrent && !need_clear;
     u64 bloom_async_tick = 0u;
     if (run_bloom_async) {
         bloom_async_tick = async_compute->FlushGraphicsAndSubmit(
@@ -3989,7 +3995,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         if (!logged_async_bloom) {
             logged_async_bloom = true;
             std::printf("NativePostFX: Async Compute Bloom+AutoExp overlap active behind "
-                        "MotionBlur+DoF (BB_ASYNC_POSTFX_BLOOM=0 to disable)\n");
+                        "MotionBlur+DoF (%s, BB_ASYNC_POSTFX_BLOOM=0 to disable)\n",
+                        aa_res.executed ? "upscaler-HDR" : "native-HDR");
         }
     }
 

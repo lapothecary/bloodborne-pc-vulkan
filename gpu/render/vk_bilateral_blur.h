@@ -65,7 +65,30 @@ public:
                      const u8* cb_ptr, u32 cb_size_bytes, bool is_nearest,
                      SceneTargets* scene_targets = nullptr);
 
+    bool HasDeferredCopy() const noexcept {
+        return deferred_copy.active;
+    }
+    /// Materializes any pending 1-pass identity copy (`A -> B`) that was not cancelled by a
+    /// back-to-back reverse ping-pong pass (`B -> A`). Returns flushed `dst_id` if any.
+    VideoCore::ImageId FlushDeferredCopy();
+
 private:
+    struct DeferredCopy {
+        bool active = false;
+        bool use_proxy = false;
+        VideoCore::ImageId src_id{};
+        VideoCore::ImageId dst_id{};
+        u64 src_uid = 0u;
+        u64 dst_uid = 0u;
+        u32 src_mip = 0u;
+        u32 src_layer = 0u;
+        u32 dst_mip = 0u;
+        u32 dst_layer = 0u;
+        u32 width = 0u;
+        u32 height = 0u;
+        SceneTargets* scene_targets = nullptr;
+    };
+
     void EnsurePipelines();
 
     const Instance& instance;
@@ -79,10 +102,12 @@ private:
     vk::UniquePipeline pipeline_v;
     vk::UniquePipeline pipeline_2d;
 
+    DeferredCopy deferred_copy{};
     bool logged_h = false;
     bool logged_v = false;
     bool logged_2d = false;
     bool logged_fallback = false;
+    bool logged_elided = false;
 };
 
 } // namespace Vulkan

@@ -108,6 +108,19 @@ public:
     bool IsAsyncComputeSharedWithReadback() const noexcept {
         return async_compute_shared_with_readback;
     }
+    bool HasDistinctAsyncComputeQueue() const noexcept {
+        return async_compute_queue && async_compute_family != NoFamily &&
+               async_compute_family != graphics_family;
+    }
+    const std::array<u32, 2>& GetGfxAsyncQueueFamilies() const noexcept {
+        return gfx_async_families;
+    }
+    /// True when full-res FP16 HDR render targets should be created with VK_SHARING_MODE_CONCURRENT
+    /// across Graphics + Async Compute so NativePostFX Bloom+AutoExp can overlap MotionBlur+DoF
+    /// even without a temporal upscaler (FXAA, SMAA, Native Off).
+    bool ShareHdrWithAsyncCompute() const noexcept {
+        return share_hdr_with_async_compute;
+    }
     bool IsReadbackQueueShared() const noexcept {
         return async_compute_shared_with_readback || present_candidate_shared_with_readback;
     }
@@ -503,9 +516,11 @@ private:
     u32 present_candidate_family = NoFamily;
     u32 readback_family = NoFamily;
     u32 async_compute_family = NoFamily;
+    std::array<u32, 2> gfx_async_families{0u, 0u};
     bool present_queue_dedicated_gfx = false;
     bool present_candidate_shared_with_readback = false;
     bool async_compute_shared_with_readback = false;
+    bool share_hdr_with_async_compute = false;
     mutable std::mutex shared_compute_queue_mutex;
 
     vk::PhysicalDeviceProperties properties;

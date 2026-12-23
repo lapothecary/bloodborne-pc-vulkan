@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Lazy fallback materializer for deferred Filter\GXLightCmbAlbedo.ppo (`ps_8650418f`)
+// fusion into `ps_32e47788` (GXLightComposite). Only dispatched if a non-composite pass reads
+// the combined irradiance target before it is overwritten.
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+} pc;
+
+layout(set = 0, binding = 0) uniform texture2D img_irrad;
+layout(set = 0, binding = 1) uniform texture2D img_albedo;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D img_dst;
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (uint(p.x) >= pc.width || uint(p.y) >= pc.height) {
+        return;
+    }
+    const vec4 c0 = texelFetch(img_irrad, p, 0);
+    const vec4 c1 = texelFetch(img_albedo, p, 0);
+    imageStore(img_dst, p, vec4(c0.rgb * c1.rgb, c1.a));
+}

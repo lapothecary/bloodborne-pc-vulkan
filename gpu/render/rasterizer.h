@@ -380,6 +380,13 @@ public:
     void FlushPendingTextureRegionCopies();
     void FlushDeferredVsmCopy();
     void FlushVsmBlurCopyBacks(bool allow_async = false);
+    void FlushDeferredBilateralCopy();
+    bool HasPendingCmbAlbedo() const noexcept {
+        return pending_cmb_albedo.active;
+    }
+    void CheckPendingCmbAlbedoForActiveDraw();
+    void FinalizePendingCmbAlbedoOnBoundary();
+    void MaterializePendingCmbAlbedo(bool transit_dst_sampled = false);
     [[nodiscard]] bool NextPipePacketIsTextureRegionCopy() const noexcept;
     void DirectDecompressDepth(const DirectDecompressDepthArgs& args);
     void DirectEliminateFastClear(const DirectEliminateFastClearArgs& args);
@@ -1913,6 +1920,30 @@ private:
     LocalShadowStaticState local_shadow_static_state{};
     bool TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_id, VideoCore::Image& image,
                                               const VideoCore::SubresourceRange& range);
+
+    struct PendingLightCmbAlbedo {
+        bool active = false;
+        bool consumed_by_composite = false;
+        bool use_proxy = false;
+        VideoCore::ImageId dst_id{};
+        VideoCore::ImageId irrad_id{};
+        VideoCore::ImageId albedo_id{};
+        u64 dst_uid = 0u;
+        u64 irrad_uid = 0u;
+        u64 albedo_uid = 0u;
+        vk::ImageView dst_view{};
+        vk::ImageView irrad_view{};
+        vk::ImageView albedo_view{};
+        u32 width = 0u;
+        u32 height = 0u;
+    };
+    PendingLightCmbAlbedo pending_cmb_albedo{};
+    vk::UniqueDescriptorSetLayout cmb_albedo_dsl;
+    vk::UniquePipelineLayout cmb_albedo_layout;
+    vk::UniquePipeline cmb_albedo_pipe;
+    bool cmb_albedo_fuse_logged = false;
+    bool cmb_albedo_mat_logged = false;
+    void OnDirectClearImageForCmbAlbedo(VideoCore::ImageId image_id);
 };
 
 /// Step 1 Fire/SFX Remaster diagnostic: records all 1-MRT forward/VFX/blended draws over a short

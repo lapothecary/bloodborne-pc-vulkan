@@ -434,6 +434,20 @@ bool IsOpt84PointLightRadiusClampShaderHash(u64 pgm_hash) noexcept {
     }
 }
 
+bool IsOpt100GpuQuickWinsShaderHash(u64 pgm_hash) noexcept {
+    switch (pgm_hash) {
+    case 0x0000000032e47788ULL: // ps_32e47788_atmos_fog (fused GXLightCmbAlbedo multiply)
+    case 0x0000000003c8079fULL: // ps_03c8079f native alpha shadow depth
+    case 0x000000009ce84451ULL: // ps_9ce84451 native alpha shadow depth
+    case 0x0000000012483d6dULL: // ps_12483d6d native VSM opaque moment
+    case 0x0000000095391146ULL: // ps_95391146 native VSM alpha moment
+    case 0x00000000ff841760ULL: // ps_ff841760 native VSM alpha moment
+        return true;
+    default:
+        return false;
+    }
+}
+
 std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
     const bool hw_interp = Shader::Backend::SPIRV::HwInterpEnabled();
     const bool fast_fp = Shader::Backend::SPIRV::FastFpEnabled();
@@ -450,7 +464,9 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
         if (fast_fp) {
             prefix = use_native_prefix
                          ? (has_native
-                                ? (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
+                                ? (IsOpt100GpuQuickWinsShaderHash(pgm_hash)
+                                       ? "opt100"
+                                       : (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
                                        ? "opt99"
                                        : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                                               ? "opt89"
@@ -472,7 +488,7 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                                                                                                       ? "opt79"
                                                                                                       : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
                                                                                                              ? "opt78"
-                                                                                                             : "opt77")))))))))))
+                                                                                                             : "opt77"))))))))))))
                                 : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                                        ? "opt89"
                                        : (IsOpt63GlowOptShaderHash(pgm_hash)
@@ -514,7 +530,9 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                          : (ltb_patched ? "opt7_ltb2" : "opt7_nonat");
         } else {
             prefix = (native_sh && has_native)
-                         ? (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
+                         ? (IsOpt100GpuQuickWinsShaderHash(pgm_hash)
+                                ? "opt100_strict"
+                                : (IsOpt92CubeDepthPcssShaderHash(pgm_hash)
                                 ? "opt99_strict"
                                 : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                                        ? "opt89_strict"
@@ -536,13 +554,15 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                                                                                         ? "opt79_strict"
                                                                                         : (IsOpt78ExactBlur13ShaderHash(pgm_hash)
                                                                                                ? "opt78_strict"
-                                                                                               : "opt74_strict")))))))))))
+                                                                                               : "opt74_strict"))))))))))))
                          : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                                 ? "opt89_strict_nonat"
                                 : (ltb_patched ? "opt4_ltb2" : "opt4_strict"));
         }
     } else if (fast_fp) {
-        prefix = (native_sh && IsOpt92CubeDepthPcssShaderHash(pgm_hash))
+        prefix = (native_sh && IsOpt100GpuQuickWinsShaderHash(pgm_hash))
+                     ? "opt2_r24"
+                     : ((native_sh && IsOpt92CubeDepthPcssShaderHash(pgm_hash))
                      ? "opt2_r23"
                      : (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)
                             ? (native_sh ? "opt2_r13" : "opt2_r13_nonat")
@@ -562,7 +582,9 @@ std::string OptBinaryName(u64 pgm_hash, size_t perm_idx) {
                                                                              ? "opt2_r4"
                                                                              : ((native_sh && IsOpt79AmdNativeVsShaderHash(pgm_hash))
                                                                                     ? "opt2_r3"
-                                                                                    : (ltb_patched ? "opt2_ltb2" : "opt2_r2"))))))))));
+                                                                                    : (ltb_patched ? "opt2_ltb2" : "opt2_r2")))))))))));
+    } else if (native_sh && IsOpt100GpuQuickWinsShaderHash(pgm_hash)) {
+        prefix = "opt1_r23";
     } else if (native_sh && IsOpt92CubeDepthPcssShaderHash(pgm_hash)) {
         prefix = "opt1_r22";
     } else if (IsOpt89VsmCubeSeamFixShaderHash(pgm_hash)) {

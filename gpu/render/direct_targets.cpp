@@ -7,6 +7,18 @@
 #include <cstring>
 #include <mutex>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#endif
+
 namespace Vulkan::DirectTargets {
 
 namespace {
@@ -51,10 +63,39 @@ RegistryState& State() noexcept {
 
 /// Reject temporary stack-allocated RenderTarget/DepthRenderTarget structs (e.g.
 /// CGOutputMergerCacheGnm_Decompress*TextureMips) so they never burn or wrap persistent UID slots.
+/// Queries exact OS thread stack bounds once per thread (handles caller stack frames > 64 KiB).
 inline bool IsCurrentThreadStackPtr(const void* ptr) noexcept {
     alignas(16) const u8 stack_anchor = 0;
     const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
     const uintptr_t sp = reinterpret_cast<uintptr_t>(&stack_anchor);
+    static thread_local uintptr_t tls_stack_lo = 0;
+    static thread_local uintptr_t tls_stack_hi = 0;
+    if (tls_stack_hi == 0) [[unlikely]] {
+#ifdef _WIN32
+        ULONG_PTR low = 0;
+        ULONG_PTR high = 0;
+        GetCurrentThreadStackLimits(&low, &high);
+        tls_stack_lo = static_cast<uintptr_t>(low);
+        tls_stack_hi = static_cast<uintptr_t>(high);
+#elif defined(__linux__)
+        pthread_attr_t attr{};
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            void* base = nullptr;
+            size_t size = 0;
+            if (pthread_attr_getstack(&attr, &base, &size) == 0 && base != nullptr && size > 0) {
+                tls_stack_lo = reinterpret_cast<uintptr_t>(base);
+                tls_stack_hi = tls_stack_lo + size;
+            }
+            pthread_attr_destroy(&attr);
+        }
+#endif
+        if (tls_stack_hi == 0) {
+            tls_stack_hi = 1; // sentinel: OS query unavailable
+        }
+    }
+    if (sp >= tls_stack_lo && sp < tls_stack_hi) [[likely]] {
+        return p >= tls_stack_lo && p < tls_stack_hi;
+    }
     const uintptr_t diff = (p >= sp) ? (p - sp) : (sp - p);
     return diff < (64u << 10);
 }

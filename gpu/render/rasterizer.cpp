@@ -2118,6 +2118,15 @@ void Rasterizer::ExecuteSecondaryCmdBuf(u32 worker_id, u64 cmd_seq, u32 recorded
         needs_barrier = false;
     }
 
+    if (bilateral_blur && bilateral_blur->HasDeferredCopy()) [[unlikely]] {
+        const auto* bilat_ps_pre = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (!bilat_ps_pre || bilat_ps_pre->pgm_hash != 0x0000000011ffdfb5ULL) {
+            bilateral_blur->FlushDeferredCopy();
+        }
+    }
+    if (pending_cmb_albedo.active) [[unlikely]] {
+        FinalizePendingCmbAlbedoOnBoundary();
+    }
     PrepareRenderState(pipeline);
     NoteUpscalerDraw(pipeline);
     if (gbuffer_draw && meta->has_camera_cb) {
@@ -3850,6 +3859,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
+    if (bilateral_blur && bilateral_blur->HasDeferredCopy()) [[unlikely]] {
+        const auto* bilat_ps_pre = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (!bilat_ps_pre || bilat_ps_pre->pgm_hash != 0x0000000011ffdfb5ULL) {
+            bilateral_blur->FlushDeferredCopy();
+        }
+    }
     PrepareRenderState(pipeline);
     if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks() && cb_descs[0].first)
         [[unlikely]] {
@@ -4052,6 +4067,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                          ssharp.xy_mag_filter == Gcn::Filter::AnisoPoint) &&
                         (ssharp.xy_min_filter == Gcn::Filter::Point ||
                          ssharp.xy_min_filter == Gcn::Filter::AnisoPoint);
+                    const bool had_deferred_bilat = bilateral_blur->HasDeferredCopy();
                     if (bilateral_blur->TryDispatch(src_id, src_tsharp.base_level,
                                                     src_tsharp.base_array, cb_descs[0].first,
                                                     cb0_range.base.level, cb0_range.base.layer,
@@ -4060,13 +4076,40 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         draw_inputs.pipeline = nullptr;
                         return;
                     }
+                    if (had_deferred_bilat && src_id) {
+                        auto& src_img = texture_cache.GetImage(src_id);
+                        runtime.Transit(&src_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                        vk::PipelineStageFlagBits2::eFragmentShader,
+                                        vk::AccessFlagBits2::eShaderRead);
+                        needs_barrier = true;
+                    }
                 } else {
+                    if (bilateral_blur->HasDeferredCopy()) {
+                        const auto flushed_id = bilateral_blur->FlushDeferredCopy();
+                        if (flushed_id) {
+                            auto& flushed_img = texture_cache.GetImage(flushed_id);
+                            runtime.Transit(&flushed_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                            vk::PipelineStageFlagBits2::eFragmentShader,
+                                            vk::AccessFlagBits2::eShaderRead);
+                            needs_barrier = true;
+                        }
+                    }
                     static bool logged_cb_miss = false;
                     if (!logged_cb_miss) {
                         logged_cb_miss = true;
                         std::printf("BilateralBlurCompute: cb miss (ring=%d cb_sz=%u cb_p=%p)\n",
                                     ring ? 1 : 0, cb_sz, static_cast<const void*>(cb_p));
                     }
+                }
+            }
+            if (bilateral_blur->HasDeferredCopy()) {
+                const auto flushed_id = bilateral_blur->FlushDeferredCopy();
+                if (flushed_id) {
+                    auto& flushed_img = texture_cache.GetImage(flushed_id);
+                    runtime.Transit(&flushed_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
+                                    vk::AccessFlagBits2::eShaderRead);
+                    needs_barrier = true;
                 }
             }
         }
@@ -4635,6 +4678,309 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
 
+    // PassFusion: Deferred fusion of `Filter\GXLightCmbAlbedo.ppo` (`ps 0x8650418f`, 1440p
+    // RGBA16F `irrad.rgb * albedo.rgb`) directly into `Filter\GXLightComposite.ppo` (`ps
+    // 0x32e47788`), which already samples `g_GBuffer2Texture` (`fs_img2`). Saves 1 fullscreen
+    // render pass + ~56 MiB/f VRAM bandwidth across all AA/upscaler modes, with lazy compute
+    // materialization if any non-composite pass ever reads the combined target.
+    bool fuse_cmb_albedo_this_draw = false;
+    {
+        static const bool fuse_cmb_enabled = [] {
+            const char* env = std::getenv("BB_FUSE_LIGHT_CMB_ALBEDO");
+            if (env && env[0] == '0' && env[1] == '\0') {
+                return false;
+            }
+            if (std::getenv("BB_NATIVE_SHADER_MIN") || std::getenv("BB_NATIVE_SHADER_MAX") ||
+                std::getenv("BB_NATIVE_SHADER_SKIP")) {
+                return false;
+            }
+            return Shader::Backend::SPIRV::NativeShadersEnabled();
+        }();
+        const auto* cmb_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const u64 cmb_ps_hash = cmb_ps ? cmb_ps->pgm_hash : 0ull;
+        if (fuse_cmb_enabled && !FrameCapture::Active() &&
+            cmb_ps_hash == 0x000000008650418fULL) [[unlikely]] {
+            const auto& cmb_vs = pipeline->GetStage(Shader::SwStage::Vertex);
+            const auto& regs_cmb = Regs();
+            if (pending_cmb_albedo.active) {
+                FinalizePendingCmbAlbedoOnBoundary();
+            }
+            const bool state_ok =
+                cmb_vs.pgm_hash == 0x000000008747a367ULL && !is_indexed &&
+                regs_cmb.num_indices == 4u && regs_cmb.num_instances.NumInstances() == 1u &&
+                cb_descs[0].first && (pipeline->GetGraphicsKey().mrt_mask & 0xFFu) == 0x1u &&
+                ui_placement.edge_x == 0.0f && ui_placement.edge_y == 0.0f &&
+                (!db_desc.first || (!regs_cmb.depth_control.depth_enable &&
+                                    !regs_cmb.depth_control.stencil_enable)) &&
+                !regs_cmb.blend_control[0].enable &&
+                (regs_cmb.color_target_mask.GetMask(0) & 0xFu) == 0xFu;
+            if (state_ok) {
+                auto& dst_img = texture_cache.GetImage(cb_descs[0].first);
+                const auto& cb0_range = cb_descs[0].second.view_info.range;
+                const bool use_proxy = scene_targets && scene_targets->Reduced() &&
+                                       scene_targets->Eligible(dst_img);
+                if (dst_img.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
+                    dst_img.info.num_samples == 1u && cb0_range.base.level == 0u &&
+                    cb0_range.base.layer == 0u && dst_img.backing &&
+                    (dst_img.backing->image.image_ci.usage & vk::ImageUsageFlagBits::eStorage)) {
+                    vk::ImageView sampled_views[2]{};
+                    u32 sampled_cnt = 0u;
+                    for (u32 wi = 0u; wi < set_write_index; ++wi) {
+                        const auto& w = set_writes[wi];
+                        if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo) {
+                            if (sampled_cnt < 2u) {
+                                sampled_views[sampled_cnt] = w.pImageInfo->imageView;
+                            }
+                            ++sampled_cnt;
+                        }
+                    }
+                    const PreparedStage* ps_prep =
+                        draw_prepared ? FindPreparedStage(*cmb_ps) : nullptr;
+                    auto view_belongs_to = [&](VideoCore::ImageId bid,
+                                               vk::ImageView target_view) -> bool {
+                        if (!bid || bid == cb_descs[0].first) {
+                            return false;
+                        }
+                        auto* img = texture_cache.TryGetImage(bid, 0u);
+                        if (!img || !img->backing || img->info.props.is_depth) {
+                            return false;
+                        }
+                        if (scene_targets && scene_targets->OwnsView(img->image_uid, target_view)) {
+                            return true;
+                        }
+                        for (const auto vid : img->backing->image_view_ids) {
+                            if (*texture_cache.GetImageView(vid).image_view == target_view) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    auto find_bound_owner = [&](vk::ImageView target_view,
+                                                u32 ps_img_slot) -> VideoCore::ImageId {
+                        if (!target_view) {
+                            return {};
+                        }
+                        for (const auto bid : bound_images) {
+                            if (view_belongs_to(bid, target_view)) {
+                                return bid;
+                            }
+                        }
+                        // BindTextures Tier-1/Tier-2 fast path skips `bound_images` when both
+                        // textures are already settled in `eShaderReadOnlyOptimal` (true here
+                        // right after GXSssBlur): resolve directly via the tagged SRV cache or
+                        // address range.
+                        if (ps_img_slot < cmb_ps->images.size()) {
+                            const Gcn::Image tsharp =
+                                (ps_prep && ps_prep->image_sharps)
+                                    ? ps_prep->image_sharps[ps_img_slot]
+                                    : cmb_ps->images[ps_img_slot].GetSharpDirect(
+                                          cmb_ps->FlatUserData().data());
+                            u32 raw_dw[8]{};
+                            std::memcpy(raw_dw, &tsharp, sizeof(raw_dw));
+                            if ((raw_dw[7] >> 24) == VideoCore::DirectTextures::kSrvTagMagic) {
+                                const u16 uid = static_cast<u16>(raw_dw[7] & 0xFFFFu);
+                                if (native_srv_cache && uid != 0u) {
+                                    const auto bid = native_srv_cache[uid].found_id;
+                                    if (view_belongs_to(bid, target_view)) {
+                                        return bid;
+                                    }
+                                }
+                            }
+                            if (const VAddr addr = tsharp.Address(); addr != 0u) {
+                                const auto bid =
+                                    texture_cache.FindImageFromRange(addr, 1u, false);
+                                if (view_belongs_to(bid, target_view)) {
+                                    return bid;
+                                }
+                            }
+                        }
+                        return {};
+                    };
+                    if (sampled_cnt == 2u) {
+                        const VideoCore::ImageId irrad_id =
+                            find_bound_owner(sampled_views[0], 0u);
+                        const VideoCore::ImageId albedo_id =
+                            find_bound_owner(sampled_views[1], 1u);
+                        if (irrad_id && albedo_id && irrad_id != albedo_id) {
+                            auto& irrad_img = texture_cache.GetImage(irrad_id);
+                            auto& albedo_img = texture_cache.GetImage(albedo_id);
+                            if (irrad_img.info.size.width == dst_img.info.size.width &&
+                                irrad_img.info.size.height == dst_img.info.size.height &&
+                                albedo_img.info.size.width == dst_img.info.size.width &&
+                                albedo_img.info.size.height == dst_img.info.size.height &&
+                                irrad_img.info.num_samples == 1u &&
+                                albedo_img.info.num_samples == 1u) {
+                                vk::ImageView dst_view{};
+                                u32 eff_w = dst_img.info.size.width;
+                                u32 eff_h = dst_img.info.size.height;
+                                if (use_proxy) {
+                                    const auto tgt = scene_targets->Attachment(
+                                        cb_descs[0].first, cb_descs[0].second.view_info);
+                                    const auto psz = scene_targets->ProxySize(dst_img, 0u);
+                                    dst_view = tgt.view;
+                                    eff_w = psz.width;
+                                    eff_h = psz.height;
+                                } else {
+                                    dst_view =
+                                        *texture_cache
+                                             .FindRenderTarget(cb_descs[0].first, cb_descs[0].second)
+                                             .image_view;
+                                }
+                                if (dst_view) {
+                                    pending_cmb_albedo = {
+                                        .active = true,
+                                        .consumed_by_composite = false,
+                                        .use_proxy = use_proxy,
+                                        .dst_id = cb_descs[0].first,
+                                        .irrad_id = irrad_id,
+                                        .albedo_id = albedo_id,
+                                        .dst_uid = dst_img.image_uid,
+                                        .irrad_uid = irrad_img.image_uid,
+                                        .albedo_uid = albedo_img.image_uid,
+                                        .dst_view = dst_view,
+                                        .irrad_view = sampled_views[0],
+                                        .albedo_view = sampled_views[1],
+                                        .width = eff_w,
+                                        .height = eff_h,
+                                    };
+                                    ResetBindings(true);
+                                    draw_inputs.pipeline = nullptr;
+                                    return;
+                                }
+                            }
+                        }
+                        static bool logged_owner_skip = false;
+                        if (!logged_owner_skip) {
+                            logged_owner_skip = true;
+                            std::printf("PassFusion: ps_8650418f owner skip (irrad=%u albedo=%u "
+                                        "dst=%u sw=%u bi=%zu)\n",
+                                        irrad_id.index, albedo_id.index, cb_descs[0].first.index,
+                                        set_write_index, bound_images.size());
+                        }
+                    } else {
+                        static bool logged_cnt_skip = false;
+                        if (!logged_cnt_skip) {
+                            logged_cnt_skip = true;
+                            std::printf("PassFusion: ps_8650418f sampled_cnt=%u (sw=%u)\n",
+                                        sampled_cnt, set_write_index);
+                        }
+                    }
+                } else {
+                    static bool logged_fmt_skip = false;
+                    if (!logged_fmt_skip) {
+                        logged_fmt_skip = true;
+                        std::printf("PassFusion: ps_8650418f fmt skip (fmt=%u ms=%u lv=%u ly=%u "
+                                    "proxy=%d)\n",
+                                    u32(dst_img.info.pixel_format), dst_img.info.num_samples,
+                                    cb0_range.base.level, cb0_range.base.layer, use_proxy ? 1 : 0);
+                    }
+                }
+            } else {
+                static bool logged_state_skip = false;
+                if (!logged_state_skip) {
+                    logged_state_skip = true;
+                    std::printf("PassFusion: ps_8650418f state skip (vs=0x%llx idx=%d nidx=%u "
+                                "ninst=%u cb0=%u cb1=%u db=%u d=%u s=%u bl=%u mask=0x%x)\n",
+                                static_cast<unsigned long long>(cmb_vs.pgm_hash),
+                                is_indexed ? 1 : 0, regs_cmb.num_indices,
+                                regs_cmb.num_instances.NumInstances(), cb_descs[0].first.index,
+                                cb_descs[1].first.index, db_desc.first.index,
+                                u32(regs_cmb.depth_control.depth_enable),
+                                u32(regs_cmb.depth_control.stencil_enable),
+                                u32(regs_cmb.blend_control[0].enable),
+                                regs_cmb.color_target_mask.GetMask(0));
+                }
+            }
+        } else if (pending_cmb_albedo.active &&
+                   cmb_ps_hash == 0x0000000032e47788ULL) [[unlikely]] {
+            u32 sampled_idx = 0u;
+            vk::ImageView img2_view{};
+            vk::ImageView img3_view{};
+            s32 img3_info_idx = -1;
+            for (u32 wi = 0u; wi < set_write_index; ++wi) {
+                const auto& w = set_writes[wi];
+                if (w.descriptorType == vk::DescriptorType::eSampledImage && w.pImageInfo) {
+                    if (sampled_idx == 2u) {
+                        img2_view = w.pImageInfo->imageView;
+                    } else if (sampled_idx == 3u) {
+                        img3_view = w.pImageInfo->imageView;
+                        const ptrdiff_t diff = w.pImageInfo - image_infos.data();
+                        if (diff >= 0 && static_cast<size_t>(diff) < image_infos.size()) {
+                            img3_info_idx = static_cast<s32>(diff);
+                        }
+                    }
+                    ++sampled_idx;
+                }
+            }
+            const auto view_matches_img = [&](vk::ImageView view, VideoCore::ImageId id,
+                                              u64 uid) -> bool {
+                if (!view || !id) {
+                    return false;
+                }
+                auto* img = texture_cache.TryGetImage(id, uid);
+                if (!img || !img->backing) {
+                    return false;
+                }
+                if (scene_targets && scene_targets->OwnsView(img->image_uid, view)) {
+                    return true;
+                }
+                for (const auto vid : img->backing->image_view_ids) {
+                    if (*texture_cache.GetImageView(vid).image_view == view) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto* irrad_img = texture_cache.TryGetImage(pending_cmb_albedo.irrad_id,
+                                                        pending_cmb_albedo.irrad_uid);
+            const bool albedo_ok =
+                (img2_view == pending_cmb_albedo.albedo_view) ||
+                view_matches_img(img2_view, pending_cmb_albedo.albedo_id,
+                                 pending_cmb_albedo.albedo_uid);
+            const bool dst_ok =
+                (img3_view == pending_cmb_albedo.dst_view) ||
+                view_matches_img(img3_view, pending_cmb_albedo.dst_id, pending_cmb_albedo.dst_uid);
+            if (irrad_img && img3_info_idx >= 0 && albedo_ok && dst_ok &&
+                cb_descs[0].first != pending_cmb_albedo.dst_id) {
+                vk::ImageLayout irrad_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+                if (pending_cmb_albedo.use_proxy && scene_targets &&
+                    scene_targets->OwnsView(irrad_img->image_uid, pending_cmb_albedo.irrad_view)) {
+                    irrad_layout = scene_targets->PrepareSample(*irrad_img, 0u);
+                } else {
+                    runtime.Transit(irrad_img, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    vk::PipelineStageFlagBits2::eFragmentShader,
+                                    vk::AccessFlagBits2::eShaderRead);
+                    needs_barrier = true;
+                }
+                image_infos[static_cast<size_t>(img3_info_idx)].imageView =
+                    pending_cmb_albedo.irrad_view;
+                image_infos[static_cast<size_t>(img3_info_idx)].imageLayout = irrad_layout;
+                fuse_cmb_albedo_this_draw = true;
+                pending_cmb_albedo.consumed_by_composite = true;
+                if (!cmb_albedo_fuse_logged) {
+                    cmb_albedo_fuse_logged = true;
+                    std::printf("PassFusion: ps_8650418f (GXLightCmbAlbedo) fused into "
+                                "ps_32e47788 (GXLightComposite) (%ux%u, "
+                                "BB_FUSE_LIGHT_CMB_ALBEDO=0 to disable)\n",
+                                pending_cmb_albedo.width, pending_cmb_albedo.height);
+                }
+            } else {
+                static bool logged_comp_skip = false;
+                if (!logged_comp_skip) {
+                    logged_comp_skip = true;
+                    std::printf("PassFusion: ps_32e47788 fuse skip (irrad=%d idx3=%d alb_ok=%d "
+                                "dst_ok=%d same_cb0=%d s_cnt=%u)\n",
+                                irrad_img ? 1 : 0, img3_info_idx, albedo_ok ? 1 : 0,
+                                dst_ok ? 1 : 0, cb_descs[0].first == pending_cmb_albedo.dst_id ? 1 : 0,
+                                sampled_idx);
+                }
+                CheckPendingCmbAlbedoForActiveDraw();
+            }
+        } else if (pending_cmb_albedo.active) [[unlikely]] {
+            CheckPendingCmbAlbedoForActiveDraw();
+        }
+    }
+
     const auto state = BeginRendering(pipeline);
     if (heat_haze_capture_armed) [[unlikely]] {
         MaybeCapturePreVfxHdr(pipeline, state);
@@ -4691,6 +5037,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
 
     ScaleToTarget(pipeline);
+    if (fuse_cmb_albedo_this_draw) [[unlikely]] {
+        push_data.buf_offsets[36] = 1u;
+    }
     if (motion_draw && motion_geometry) {
         push_data.motion_param = 0;
         if (upscaler->Enabled() || camera_motion->DebugOverlay()) {
@@ -5508,6 +5857,7 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
             std::clamp(static_cast<int>(std::lround(mb_fps_scale * 16.0f)), 16, 255));
         frame_fx_mask_valid = true;
     }
+    push_data.buf_offsets[36] = 0u;
     push_data.buf_offsets[37] = frame_mb_fps_q4;
     push_data.buf_offsets[38] = frame_mb_mask;
     push_data.buf_offsets[39] = frame_fx_mask;
@@ -6624,6 +6974,12 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             }
         }
     }
+    if (bilateral_blur && bilateral_blur->HasDeferredCopy()) [[unlikely]] {
+        const auto* bilat_ps_pre = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (!bilat_ps_pre || bilat_ps_pre->pgm_hash != 0x0000000011ffdfb5ULL) {
+            bilateral_blur->FlushDeferredCopy();
+        }
+    }
     PrepareRenderState(pipeline);
     NoteUpscalerDraw(pipeline);
     if (!BindResources(pipeline)) {
@@ -6669,6 +7025,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         scheduler.EndRendering();
         std::tie(checked_args, checked_offset) =
             indirect_guard->CheckDrawArgs(*buffer, base, stride, max_count, is_indexed);
+    }
+    if (pending_cmb_albedo.active) [[unlikely]] {
+        CheckPendingCmbAlbedoForActiveDraw();
     }
     const auto state = BeginRendering(pipeline);
     if (heat_haze_capture_armed) [[unlikely]] {
@@ -6815,6 +7174,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     BB_SECTION(DispatchRecord);
     FlushDeferredVsmCopy();
     FlushVsmBlurCopyBacks();
+    FlushDeferredBilateralCopy();
+    FinalizePendingCmbAlbedoOnBoundary();
     buffer_cache.NewPacket();
     FrameCapture::Poll();
     gbuffer_draw = false;
@@ -6987,6 +7348,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
                                         u32 size) {
     FlushDeferredVsmCopy();
     FlushVsmBlurCopyBacks();
+    FlushDeferredBilateralCopy();
+    FinalizePendingCmbAlbedoOnBoundary();
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*this);
     }
@@ -7078,6 +7441,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
 u64 Rasterizer::Flush() {
     BB_SECTION(Flush);
     DrainDrawPipe();
+    FlushDeferredBilateralCopy();
+    FinalizePendingCmbAlbedoOnBoundary();
     FlushPendingBufferCopies();
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*this);
@@ -7109,6 +7474,8 @@ bool Rasterizer::HasPendingWork() {
 void Rasterizer::Finish() {
     DrainDrawPipe();
     FlushVsmBlurCopyBacks(false);
+    FlushDeferredBilateralCopy();
+    FinalizePendingCmbAlbedoOnBoundary();
     FlushPendingBufferCopies();
     if (HasPendingHleCopies()) {
         FlushPendingHleCopies(*this);
