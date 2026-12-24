@@ -105,11 +105,18 @@ static void TestSlotAllocatorQuarantineAndFallbackProtection() {
 }
 
 static void TestSamplerDeduplicationAndQuarantine() {
-    BindlessSamplerTable table(4u, kBindlessReservedSamplerSlots);
+    // 4 immutable built-in wrap samplers [0..3], dynamic slots [4..6] (capacity = 7).
+    static_assert(kBindlessReservedSamplerSlots == 4u);
+    assert(EncodeBindlessWrapMode(1u, 1u) == kBindlessSamplerRepeatRepeat);
+    assert(EncodeBindlessWrapMode(0u, 0u) == kBindlessSamplerClampClamp);
+    assert(EncodeBindlessWrapMode(0u, 1u) == kBindlessSamplerClampRepeat);
+    assert(EncodeBindlessWrapMode(1u, 0u) == kBindlessSamplerRepeatClamp);
+
+    BindlessSamplerTable table(7u, kBindlessReservedSamplerSlots);
 
     bool newly = false;
     const uint32_t slot_a = table.Acquire(0x1111ULL, newly);
-    assert(slot_a == 1u && newly);
+    assert(slot_a == 4u && newly);
 
     const uint32_t slot_a2 = table.Acquire(0x1111ULL, newly);
     assert(slot_a2 == slot_a && !newly);
@@ -127,8 +134,8 @@ static void TestSamplerDeduplicationAndQuarantine() {
     assert(table.LiveCount() == 0u);
     assert(table.QuarantinedCount() == 1u);
 
-    assert(table.Acquire(0x2222ULL, newly) == 2u && newly);
-    assert(table.Acquire(0x3333ULL, newly) == 3u && newly);
+    assert(table.Acquire(0x2222ULL, newly) == 5u && newly);
+    assert(table.Acquire(0x3333ULL, newly) == 6u && newly);
     assert(table.Acquire(0x4444ULL, newly) == kInvalidBindlessSlot);
 
     assert(table.ReclaimCompleted(4u) == 0u);
@@ -296,11 +303,17 @@ static void TestGbufAuditStats() {
     st.NoteSubmesh(GbufPsoBucket::Opaque2LayerFull, GbufFallbackReason::None);
     st.NoteSubmesh(GbufPsoBucket::AlphaCutout1L, GbufFallbackReason::None);
     st.NoteSubmesh(GbufPsoBucket::Fallback, GbufFallbackReason::WindOrSkin);
-    assert(st.total_static_submeshes == 5u);
+    st.NoteSubmesh(GbufPsoBucket::Fallback, GbufFallbackReason::BoneOrObj);
+    st.NoteSubmesh(GbufPsoBucket::Fallback, GbufFallbackReason::BoneOrObj);
+    st.NoteSubmesh(GbufPsoBucket::Fallback, GbufFallbackReason::BoneOrObj);
+    assert(st.total_static_submeshes == 8u);
     assert(st.CoveredSubmeshes() == 4u);
-    assert(st.CoveragePercent() == 80.0);
+    assert(st.CoveragePercent() == 50.0);
+    assert(st.MapStaticTotalSubmeshes() == 5u);
+    assert(st.MapStaticCoveragePercent() == 80.0);
     assert(st.bucket_submeshes[static_cast<size_t>(GbufPsoBucket::AlphaCutout1L)] == 1u);
     assert(st.fallback_reasons[static_cast<size_t>(GbufFallbackReason::WindOrSkin)] == 1u);
+    assert(st.fallback_reasons[static_cast<size_t>(GbufFallbackReason::BoneOrObj)] == 3u);
 }
 
 int main() {

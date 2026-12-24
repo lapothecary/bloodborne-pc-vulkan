@@ -501,11 +501,17 @@ static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, tex_guest_addrs) ==
 static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, tex_srgb_mask) ==
                   offsetof(Vulkan::StaticSubmeshRegDesc, tex_srgb_mask),
               "GxStaticSubmeshRegDesc tex_srgb_mask offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, tex_sampler_wrap_pack) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, tex_sampler_wrap_pack),
+              "GxStaticSubmeshRegDesc tex_sampler_wrap_pack offset mismatch");
 static_assert(sizeof(gx_csm::GxStaticEntityRegHeader) == sizeof(Vulkan::StaticEntityRegHeader),
               "GxStaticEntityRegHeader ABI mismatch");
 static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, cutout_gbuf_submeshes) ==
                   offsetof(Vulkan::StaticEntityRegHeader, cutout_gbuf_submeshes),
               "GxStaticEntityRegHeader cutout_gbuf_submeshes offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, bone_obj_fb_submeshes) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, bone_obj_fb_submeshes),
+              "GxStaticEntityRegHeader bone_obj_fb_submeshes offset mismatch");
 
 std::uint32_t GX_SYSV_ABI bb_direct_vk_static_mesh_alloc_slot(std::uint32_t* out_gen) noexcept {
     std::uint32_t gen = 0u;
@@ -535,6 +541,12 @@ void GX_SYSV_ABI bb_direct_vk_static_mesh_note_fallback(
     std::uint32_t fallback_submeshes, std::uint32_t wind_or_skin_submeshes) noexcept {
     Vulkan::StaticMeshRegistry::NoteFallbackEntityGlobal(fallback_submeshes,
                                                          wind_or_skin_submeshes);
+}
+
+void GX_SYSV_ABI bb_direct_vk_static_mesh_note_tex_diag(const std::uint32_t* diag8) noexcept {
+    if (diag8) {
+        Vulkan::StaticMeshRegistry::NoteTexExtractDiagGlobal(diag8);
+    }
 }
 
 void GX_SYSV_ABI bb_direct_vk_static_mesh_note_rt_skipped(std::uint64_t skipped_submeshes) noexcept {

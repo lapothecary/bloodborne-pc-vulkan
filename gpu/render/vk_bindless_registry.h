@@ -54,6 +54,7 @@ struct BindlessRegistrySnapshot {
     u64 mat_tex_total = 0;
     u64 mat_tex_resolved = 0;
     u64 mat_tex_pending = 0;
+    std::array<u64, kTexExtractDiagCount> tex_extract_diag{};
     BindlessGbufAuditStats gbuf_audit{};
 };
 
@@ -109,6 +110,7 @@ public:
 
     void NoteGbufSubmeshAudit(GbufPsoBucket bucket, GbufFallbackReason fb_reason) noexcept;
     void NoteGbufFallbackSubmeshes(u32 count, GbufFallbackReason fb_reason) noexcept;
+    void NoteTexExtractDiag(const u64 delta[kTexExtractDiagCount]) noexcept;
 
     // ------------------------------------------------------------------------
     // Per-submission maintenance (strictly outside RenderPass on CPU 3)
@@ -166,7 +168,7 @@ private:
 
     std::array<VideoCore::HostImage, kBindlessReservedTextureSlots> fallback_images_{};
     std::array<vk::UniqueImageView, kBindlessReservedTextureSlots> fallback_views_{};
-    vk::UniqueSampler fallback_sampler_;
+    std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots> fallback_samplers_{};
     std::unique_ptr<VideoCore::Buffer> fallback_init_staging_;
     u64 fallback_init_tick_{0u};
 
@@ -194,6 +196,7 @@ private:
     u64 stat_mat_tex_total_{0u};
     u64 stat_mat_tex_resolved_{0u};
     u64 stat_mat_tex_pending_{0u};
+    std::array<u64, kTexExtractDiagCount> tex_extract_diag_{};
 
     struct SamplerSlotLiveHandles {
         vk::Sampler bound{};

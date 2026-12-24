@@ -592,15 +592,121 @@ static inline bool isAnimatedOrSpecialFlverSpx(const uint8_t* flverMat) noexcept
            u16ContainsAscii(spx, static_cast<size_t>(len), "Hair");
 }
 
-// Sealed from eboot.bin 0x0e553b0 (`Material_BindTextures`), 0x5360720 (semantic->slot table),
-// and 0x2166c59 (`GXDevice::CreateShaderResourceView` vtable 0x535f480, T# at +0x10):
-// extracts up to 12 real GPU texture base VAs + sRGB mask + UV0/1 scale from `resolvedMat + 0xb0`.
+template <size_t N>
+static inline bool u16EqualsAscii(const char16_t* str, const char (&lit)[N]) noexcept {
+    if (str == nullptr) {
+        return false;
+    }
+    constexpr size_t nlen = N - 1u;
+    for (size_t i = 0u; i < nlen; ++i) {
+        if (static_cast<uint16_t>(str[i]) != static_cast<uint8_t>(lit[i])) {
+            return false;
+        }
+    }
+    return str[nlen] == 0u;
+}
+
+// Sealed from eboot.bin `0x0e55c70` (`AddTextureEntry`: `entry + 0x20` = `semanticName`, `entry + 0x10` = `texType`),
+// `0x5360720` (35-entry semantic->slot table), and 1,500 real map `.flver.dcx` files (85,594 textures):
+// maps a material texture entry strictly by semantic name first (because `.spx` shaders bind shader-specific
+// `psSlot` indices via `0x0e44d40`), falling back to `(texType, psSlot)` only when `semanticName` is null/empty.
+static inline int mapTextureSemanticToMatSlot(const char16_t* semName,
+                                              uint32_t texType,
+                                              int32_t psSlot) noexcept {
+    if (isSaneGuestPtr(semName) && semName[0] != 0u) {
+        if (u16EqualsAscii(semName, "g_DiffuseTexture") || u16EqualsAscii(semName, "g_Diffuse")) {
+            return 0; // kMatTexDiffuse0
+        }
+        if (u16EqualsAscii(semName, "g_BumpmapTexture")) {
+            return 1; // kMatTexNormal0
+        }
+        if (u16EqualsAscii(semName, "g_SpecularTexture")) {
+            return 2; // kMatTexSpec0
+        }
+        if (u16EqualsAscii(semName, "g_ShininessTexture")) {
+            return 3; // kMatTexShininess0
+        }
+        if (u16EqualsAscii(semName, "g_DiffuseTexture2")) {
+            return 4; // kMatTexDiffuse1
+        }
+        if (u16EqualsAscii(semName, "g_BumpmapTexture2")) {
+            return 5; // kMatTexNormal1
+        }
+        if (u16EqualsAscii(semName, "g_SpecularTexture2")) {
+            return 6; // kMatTexSpec1
+        }
+        if (u16EqualsAscii(semName, "g_ShininessTexture2")) {
+            return 7; // kMatTexShininess1
+        }
+        if (u16EqualsAscii(semName, "g_BlendMaskTexture")) {
+            return 8; // kMatTexBlendMask
+        }
+        if (u16EqualsAscii(semName, "g_DetailBumpmapTexture")) {
+            return 9; // kMatTexDetailBump
+        }
+        if (u16EqualsAscii(semName, "g_DOLTexture1") || u16EqualsAscii(semName, "g_GITexture") ||
+            u16EqualsAscii(semName, "g_RNMTexture1")) {
+            return 10; // kMatTexLightmapDol1
+        }
+        if (u16EqualsAscii(semName, "g_DOLTexture2") || u16EqualsAscii(semName, "g_RNMTexture2")) {
+            return 11; // kMatTexLightmapDol2
+        }
+        return -1; // Intentionally unmapped auxiliary texture (Displacement, Detail2, Emissive, BloodMask, etc.)
+    }
+
+    // Fallback when `semanticName == nullptr` (missing-texture default entry from `0x2256524`/`0x2256590`).
+    switch (texType) {
+    case 1u: // Diffuse
+        if (psSlot == 0) return 0;
+        if (psSlot == 7) return 4;
+        return -1;
+    case 2u: // Specular
+        if (psSlot == 1) return 2;
+        if (psSlot == 8) return 6;
+        return -1;
+    case 3u: // Shininess
+        if (psSlot == 2) return 3;
+        if (psSlot == 9) return 7;
+        return -1;
+    case 5u: // Bumpmap
+        if (psSlot == 3) return 1;
+        if (psSlot == 10) return 5;
+        return -1;
+    case 6u: // DetailBumpmap
+        return (psSlot == 4) ? 9 : -1;
+    case 8u: // Lightmap (DOL / GI / RNM)
+        if (psSlot == 26) return 10;
+        if (psSlot == 27) return 11;
+        return -1;
+    case 9u: // BlendMask
+        return 8;
+    default:
+        return -1;
+    }
+}
+
+static inline uint32_t encodeFlverWrapMode(uint8_t wrapU, uint8_t wrapV) noexcept {
+    if (wrapU != 0u && wrapV != 0u) {
+        return 0u; // Repeat / Repeat
+    }
+    if (wrapU == 0u && wrapV == 0u) {
+        return 1u; // Clamp / Clamp
+    }
+    return (wrapU == 0u) ? 2u : 3u; // 2 = ClampU/RepeatV, 3 = RepeatU/ClampV
+}
+
+// Sealed from eboot.bin `0x0e553b0` (`Material_BindTextures`), `0x0e55c70` (`AddTextureEntry`),
+// `0x5360720` (semantic table), and `0x2166ad8` (`GXDevice::CreateShaderResourceView` vtable `0x535f460`, T# at `+0x10`):
+// extracts up to 12 real GPU texture base VAs + sRGB mask + UV0/1 scale + 4-group wrap sampler modes
+// from `resolvedMat + 0xb0`, and records per-gate failure counts into `ioDiag[8]`.
 static inline void extractMaterialTexturesFromResolvedMat(
     const uint8_t* resolvedMat,
     uint64_t outTexAddrs[12],
     uint16_t& outSrgbMask,
     uint16_t& outPresentMask,
-    float outUvScale01[4]) noexcept {
+    float outUvScale01[4],
+    uint32_t& outSamplerWrapPack,
+    uint32_t ioDiag[8]) noexcept {
     for (int i = 0; i < 12; ++i) {
         outTexAddrs[i] = 0ULL;
     }
@@ -610,7 +716,9 @@ static inline void extractMaterialTexturesFromResolvedMat(
     outUvScale01[1] = 1.0f;
     outUvScale01[2] = 1.0f;
     outUvScale01[3] = 1.0f;
+    outSamplerWrapPack = 0u; // Default all 4 groups to Repeat/Repeat (slot 0)
     if (!isSaneGuestPtr(resolvedMat)) {
+        ++ioDiag[0]; // bad_mat
         return;
     }
     const auto* base = *reinterpret_cast<const uint8_t* const*>(
@@ -618,15 +726,18 @@ static inline void extractMaterialTexturesFromResolvedMat(
     const auto* end = *reinterpret_cast<const uint8_t* const*>(
         resolvedMat + gx_csm::kResolvedMatTexEndOffset);
     if (!isSaneGuestPtr(base) || !isSaneGuestPtr(end) || end <= base) {
+        ++ioDiag[1]; // empty_list
         return;
     }
     const size_t diff = static_cast<size_t>(end - base);
     const size_t count = diff / gx_csm::kMatTexEntryStride;
     if (count == 0u || count > 32u) {
+        ++ioDiag[1]; // empty_list
         return;
     }
     const uintptr_t expectedSrvVtbl = GX_VMA(gx_csm::kVmaVtblCgShaderResourceView);
     using GetPtrFn = const uint8_t* (GX_SYSV_ABI *)(void*);
+    uint8_t groupWrapSetMask = 0u;
 
     for (size_t i = 0u; i < count; ++i) {
         const uint8_t* entry = base + i * gx_csm::kMatTexEntryStride;
@@ -634,26 +745,26 @@ static inline void extractMaterialTexturesFromResolvedMat(
             *reinterpret_cast<const int32_t*>(entry + gx_csm::kMatTexEntrySlotOffset);
         const uint32_t texType =
             *reinterpret_cast<const uint32_t*>(entry + gx_csm::kMatTexEntryTypeOffset);
-        int dstIdx = -1;
-        switch (psSlot) {
-        case 0:  dstIdx = 0;  break; // g_DiffuseTexture -> kMatTexDiffuse0
-        case 3:  dstIdx = 1;  break; // g_BumpmapTexture -> kMatTexNormal0
-        case 1:  dstIdx = 2;  break; // g_SpecularTexture -> kMatTexSpec0
-        case 2:  dstIdx = 3;  break; // g_ShininessTexture -> kMatTexShininess0
-        case 7:  dstIdx = 4;  break; // g_DiffuseTexture2 -> kMatTexDiffuse1
-        case 10: dstIdx = 5;  break; // g_BumpmapTexture2 -> kMatTexNormal1
-        case 8:  dstIdx = 6;  break; // g_SpecularTexture2 -> kMatTexSpec1
-        case 9:  dstIdx = 7;  break; // g_ShininessTexture2 -> kMatTexShininess1
-        case 14: if (texType == 9u) dstIdx = 8; break; // g_BlendMaskTexture -> kMatTexBlendMask
-        case 4:  dstIdx = 9;  break; // g_DetailBumpmapTexture -> kMatTexDetailBump
-        case 26: dstIdx = 10; break; // g_DOLTexture1 / g_GITexture -> kMatTexLightmapDol1
-        case 27: dstIdx = 11; break; // g_DOLTexture2 -> kMatTexLightmapDol2
-        default: break;
-        }
+        const auto* semName =
+            *reinterpret_cast<const char16_t* const*>(entry + gx_csm::kMatTexEntrySemNameOffset);
+        const int dstIdx = mapTextureSemanticToMatSlot(semName, texType, psSlot);
         if (dstIdx < 0) {
+            ++ioDiag[2]; // sem_miss
             continue;
         }
+        const uint8_t wrapU = entry[gx_csm::kMatTexEntryWrapUOffset];
+        const uint8_t wrapV = entry[gx_csm::kMatTexEntryWrapVOffset];
+        const uint32_t wrapMode = encodeFlverWrapMode(wrapU, wrapV);
+        auto setGroupWrap = [&](uint32_t group, bool force) noexcept {
+            const uint8_t bit = static_cast<uint8_t>(1u << group);
+            if (force || (groupWrapSetMask & bit) == 0u) {
+                groupWrapSetMask |= bit;
+                outSamplerWrapPack =
+                    (outSamplerWrapPack & ~(3u << (group * 2u))) | (wrapMode << (group * 2u));
+            }
+        };
         if (dstIdx == 0) {
+            setGroupWrap(0u, true);
             const float sx =
                 *reinterpret_cast<const float*>(entry + gx_csm::kMatTexEntryUvScaleXOffset);
             const float sy =
@@ -662,7 +773,10 @@ static inline void extractMaterialTexturesFromResolvedMat(
                 outUvScale01[0] = sx;
                 outUvScale01[1] = sy;
             }
+        } else if (dstIdx == 1) {
+            setGroupWrap(0u, false);
         } else if (dstIdx == 4) {
+            setGroupWrap(1u, true);
             const float sx =
                 *reinterpret_cast<const float*>(entry + gx_csm::kMatTexEntryUvScaleXOffset);
             const float sy =
@@ -671,35 +785,48 @@ static inline void extractMaterialTexturesFromResolvedMat(
                 outUvScale01[2] = sx;
                 outUvScale01[3] = sy;
             }
+        } else if (dstIdx == 8) {
+            setGroupWrap(1u, false);
+        } else if (dstIdx == 9) {
+            setGroupWrap(2u, true);
+        } else if (dstIdx == 10) {
+            setGroupWrap(3u, true);
         }
         void* slotObj = *reinterpret_cast<void* const*>(entry + gx_csm::kMatTexEntrySlotObjOffset);
         if (!isSaneGuestPtr(slotObj)) {
+            ++ioDiag[3]; // bad_slotObj
             continue;
         }
         void* const* svt = *reinterpret_cast<void* const* const*>(slotObj);
         if (!isSaneGuestPtr(svt) || !isSaneGuestPtr(svt[3])) {
+            ++ioDiag[3]; // bad_slotObj
             continue;
         }
         const uint8_t* texWrap = reinterpret_cast<GetPtrFn>(svt[3])(slotObj);
         if (!isSaneGuestPtr(texWrap)) {
+            ++ioDiag[4]; // bad_texWrap
             continue;
         }
         void* const* wvt = *reinterpret_cast<void* const* const*>(texWrap);
         if (!isSaneGuestPtr(wvt) || !isSaneGuestPtr(wvt[3])) {
+            ++ioDiag[4]; // bad_texWrap
             continue;
         }
         const uint8_t* srv = reinterpret_cast<GetPtrFn>(wvt[3])(const_cast<uint8_t*>(texWrap));
         if (!isSaneGuestPtr(srv) || *reinterpret_cast<const uintptr_t*>(srv) != expectedSrvVtbl) {
+            ++ioDiag[5]; // bad_srvVtbl
             continue;
         }
         const uint64_t q0 = *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset);
         const uint64_t q1 = *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset + 8u);
         const uint64_t imgType = (q1 >> 60u) & 0xFu;
         if (imgType != 9u) { // Gcn::ImageType::Color2D == 9
+            ++ioDiag[6]; // bad_imgType
             continue;
         }
         const uint64_t guestVa = (q0 & ((1ULL << 38u) - 1ULL)) << 8u;
         if (guestVa == 0ULL) {
+            ++ioDiag[7]; // zero_va
             continue;
         }
         const bool isSrgb = (((q0 >> 58u) & 0xFu) == 9u); // Gcn::NumberFormat::Srgb == 9
@@ -759,6 +886,7 @@ static inline void classifyFlverGbufMaterial(
     uint16_t uv1Offset,
     const uint64_t texAddrs[12],
     uint16_t texSrgbMask,
+    uint32_t texSamplerWrapPack,
     const float uvScale01[4],
     uint8_t& outBucket,
     uint8_t& outFbReason,
@@ -767,7 +895,7 @@ static inline void classifyFlverGbufMaterial(
     float outCbReg0[4],
     float outCbReg1[4]) noexcept {
     outBucket = 0u;      // GbufPsoBucket::Fallback
-    outFbReason = 6u;    // GbufFallbackReason::Other
+    outFbReason = 7u;    // GbufFallbackReason::Other
     outFlagsExtra = 0u;
     outMatKeyHash = 0u;
     outCbReg0[0] = 1.0f; outCbReg0[1] = 1.0f; outCbReg0[2] = 1.0f; outCbReg0[3] = 1.0f;
@@ -782,7 +910,7 @@ static inline void classifyFlverGbufMaterial(
     for (int i = 0; i < 12; ++i) {
         mix64(texAddrs[i]);
     }
-    mix64(static_cast<uint64_t>(texSrgbMask));
+    mix64((static_cast<uint64_t>(texSamplerWrapPack) << 16u) | static_cast<uint64_t>(texSrgbMask));
     for (int i = 0; i < 4; ++i) {
         uint32_t bits = 0u;
         std::memcpy(&bits, &uvScale01[i], sizeof(bits));
@@ -1022,6 +1150,7 @@ static bool extractSubmeshesFromModelRes(
             ? static_cast<size_t>(subAabbEnd - subAabbBegin) / 24u
             : 0u;
 
+    uint32_t localTexDiag[8]{};
     for (int32_t m = 0; m < meshCount; ++m) {
         const uint8_t* me = meshTable + static_cast<size_t>(m) * gx_csm::kMeshEntryStride;
         const uint32_t entryFlags = *reinterpret_cast<const uint32_t*>(me + gx_csm::kMeshEntryFlagsOffset);
@@ -1218,8 +1347,10 @@ static bool extractSubmeshesFromModelRes(
         uint16_t matTexSrgbMask = 0u;
         uint16_t matTexPresentMask = 0u;
         float matUvScale01[4]{1.0f, 1.0f, 1.0f, 1.0f};
+        uint32_t matSamplerWrapPack = 0u;
         extractMaterialTexturesFromResolvedMat(mat, matTexAddrs, matTexSrgbMask,
-                                               matTexPresentMask, matUvScale01);
+                                               matTexPresentMask, matUvScale01,
+                                               matSamplerWrapPack, localTexDiag);
         uint8_t gbufBucket = 0u;
         uint8_t gbufFbReason = 0u;
         uint8_t matFlagsExtra = 0u;
@@ -1227,9 +1358,9 @@ static bool extractSubmeshesFromModelRes(
         float matCbReg0[4]{1.0f, 1.0f, 1.0f, 1.0f};
         float matCbReg1[4]{1.0f, 1.0f, 1.0f, 0.0f};
         classifyFlverGbufMaterial(flverMat, matFlags, info8c, numVbs, hasNormal, hasUv0,
-                                  attrUv1Off, matTexAddrs, matTexSrgbMask, matUvScale01,
-                                  gbufBucket, gbufFbReason, matFlagsExtra, matKeyHash,
-                                  matCbReg0, matCbReg1);
+                                  attrUv1Off, matTexAddrs, matTexSrgbMask, matSamplerWrapPack,
+                                  matUvScale01, gbufBucket, gbufFbReason, matFlagsExtra,
+                                  matKeyHash, matCbReg0, matCbReg1);
         const uint64_t vbGpuBase = reinterpret_cast<uint64_t>(
             *reinterpret_cast<const void* const*>(vbGpuObj + gx_csm::kRefBufGpuBaseAddrOffset));
         const uint32_t vbReqSize =
@@ -1355,7 +1486,7 @@ static bool extractSubmeshesFromModelRes(
             std::memcpy(dst.tex_guest_addrs, matTexAddrs, sizeof(matTexAddrs));
             dst.tex_srgb_mask = matTexSrgbMask;
             dst.tex_present_mask = matTexPresentMask;
-            dst.tex_pad = 0u;
+            dst.tex_sampler_wrap_pack = matSamplerWrapPack;
             if (static_cast<size_t>(m) < subAabbCount) {
                 const auto* ab = reinterpret_cast<const float*>(subAabbBegin + static_cast<size_t>(m) * 24u);
                 dst.local_aabb_min[0] = ab[0]; dst.local_aabb_min[1] = ab[1]; dst.local_aabb_min[2] = ab[2];
@@ -1383,6 +1514,13 @@ static bool extractSubmeshesFromModelRes(
                 outOpaqueMeshMaskHi |= (1ULL << static_cast<uint32_t>(m - 64));
             }
         }
+    }
+    uint32_t diagAny = 0u;
+    for (int d = 0; d < 8; ++d) {
+        diagAny |= localTexDiag[d];
+    }
+    if (diagAny != 0u) {
+        gx_direct_vk::StaticMeshNoteTexExtractDiag(localTexDiag);
     }
     return true;
 }
@@ -1868,7 +2006,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     hdr.total_submesh_count = static_cast<uint16_t>(totalShadowCnt);
     hdr.wind_or_skin_submeshes = static_cast<uint16_t>(windOrSkinCnt);
     hdr.cutout_gbuf_submeshes = static_cast<uint16_t>(failCounts.cutoutGbuf);
-    hdr.pad_hdr = 0u;
+    hdr.bone_obj_fb_submeshes = static_cast<uint16_t>(failCounts.bone);
 
     GxMdiEntityRecord liveRec{};
     liveRec.nodePtr = key;

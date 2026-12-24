@@ -88,7 +88,9 @@ BindlessRegistry::~BindlessRegistry() {
     }
     material_ssbo_.reset();
     fallback_init_staging_.reset();
-    fallback_sampler_.reset();
+    for (auto& s : fallback_samplers_) {
+        s.reset();
+    }
     for (auto& v : fallback_views_) {
         v.reset();
     }
@@ -240,27 +242,44 @@ bool BindlessRegistry::InitVulkanResources() {
         Vulkan::SetObjectName(dev, *fallback_views_[i], "{}View", kFallbackNames[i]);
     }
 
-    // 4. Default fallback sampler (slot 0)
+    // 4. Immutable built-in material samplers (slots 0..3: RR, CC, CR, RC — Aniso16x Linear)
     const bool aniso = instance_.IsAnisotropicFilteringSupported();
-    const vk::SamplerCreateInfo smp_ci{
-        .magFilter = vk::Filter::eLinear,
-        .minFilter = vk::Filter::eLinear,
-        .mipmapMode = vk::SamplerMipmapMode::eLinear,
-        .addressModeU = vk::SamplerAddressMode::eRepeat,
-        .addressModeV = vk::SamplerAddressMode::eRepeat,
-        .addressModeW = vk::SamplerAddressMode::eRepeat,
-        .anisotropyEnable = aniso,
-        .maxAnisotropy = aniso ? std::min(16.0f, instance_.MaxSamplerAnisotropy()) : 1.0f,
-        .minLod = 0.0f,
-        .maxLod = VK_LOD_CLAMP_NONE,
-        .borderColor = vk::BorderColor::eFloatOpaqueBlack,
+    const float max_aniso = aniso ? std::min(16.0f, instance_.MaxSamplerAnisotropy()) : 1.0f;
+    static constexpr std::array<std::pair<vk::SamplerAddressMode, vk::SamplerAddressMode>,
+                                kBindlessReservedSamplerSlots>
+        kWrapModes = {{
+            {vk::SamplerAddressMode::eRepeat, vk::SamplerAddressMode::eRepeat},             // 0: RR
+            {vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge},   // 1: CC
+            {vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eRepeat},        // 2: CR
+            {vk::SamplerAddressMode::eRepeat, vk::SamplerAddressMode::eClampToEdge},        // 3: RC
+        }};
+    static constexpr std::array<const char*, kBindlessReservedSamplerSlots> kSmpNames = {
+        "BindlessSampler0_RepeatRepeat",
+        "BindlessSampler1_ClampClamp",
+        "BindlessSampler2_ClampRepeat",
+        "BindlessSampler3_RepeatClamp",
     };
-    auto [sres, smp] = dev.createSamplerUnique(smp_ci);
-    if (sres != vk::Result::eSuccess) {
-        return false;
+    for (u32 i = 0; i < kBindlessReservedSamplerSlots; ++i) {
+        const vk::SamplerCreateInfo smp_ci{
+            .magFilter = vk::Filter::eLinear,
+            .minFilter = vk::Filter::eLinear,
+            .mipmapMode = vk::SamplerMipmapMode::eLinear,
+            .addressModeU = kWrapModes[i].first,
+            .addressModeV = kWrapModes[i].second,
+            .addressModeW = vk::SamplerAddressMode::eRepeat,
+            .anisotropyEnable = aniso,
+            .maxAnisotropy = max_aniso,
+            .minLod = 0.0f,
+            .maxLod = VK_LOD_CLAMP_NONE,
+            .borderColor = vk::BorderColor::eFloatOpaqueBlack,
+        };
+        auto [sres, smp] = dev.createSamplerUnique(smp_ci);
+        if (sres != vk::Result::eSuccess) {
+            return false;
+        }
+        fallback_samplers_[i] = std::move(smp);
+        Vulkan::SetObjectName(dev, *fallback_samplers_[i], "{}", kSmpNames[i]);
     }
-    fallback_sampler_ = std::move(smp);
-    Vulkan::SetObjectName(dev, *fallback_sampler_, "BindlessFallbackSampler0");
 
     // 5. GpuMaterialTable SSBO + 4-slot HostUncached staging ring (never overwrites in-flight copies)
     const u64 mat_bytes = static_cast<u64>(max_materials_) * sizeof(GpuMaterialEntry);
@@ -275,7 +294,7 @@ bool BindlessRegistry::InitVulkanResources() {
             "BindlessMaterialStagingRing");
     }
 
-    // 6. Write immutable fallback slots [0..3], sampler [0], and material SSBO [binding 2]
+    // 6. Write immutable fallback textures [0..3], immutable samplers [0..3], and material SSBO [binding 2]
     std::array<vk::DescriptorImageInfo, kBindlessReservedTextureSlots> fb_infos{};
     for (u32 i = 0; i < kBindlessReservedTextureSlots; ++i) {
         fb_infos[i] = vk::DescriptorImageInfo{
@@ -283,9 +302,12 @@ bool BindlessRegistry::InitVulkanResources() {
             .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
         };
     }
-    const vk::DescriptorImageInfo smp0_info{
-        .sampler = *fallback_sampler_,
-    };
+    std::array<vk::DescriptorImageInfo, kBindlessReservedSamplerSlots> smp_infos{};
+    for (u32 i = 0; i < kBindlessReservedSamplerSlots; ++i) {
+        smp_infos[i] = vk::DescriptorImageInfo{
+            .sampler = *fallback_samplers_[i],
+        };
+    }
     const vk::DescriptorBufferInfo mat_buf_info{
         .buffer = material_ssbo_->Handle(),
         .offset = 0u,
@@ -303,10 +325,10 @@ bool BindlessRegistry::InitVulkanResources() {
         {
             .dstSet = set2_,
             .dstBinding = kBindlessBindingSamplers,
-            .dstArrayElement = kBindlessSamplerFallbackDefault,
-            .descriptorCount = 1u,
+            .dstArrayElement = 0u,
+            .descriptorCount = kBindlessReservedSamplerSlots,
             .descriptorType = vk::DescriptorType::eSampler,
-            .pImageInfo = &smp0_info,
+            .pImageInfo = smp_infos.data(),
         },
         {
             .dstSet = set2_,
@@ -575,7 +597,8 @@ void BindlessRegistry::UnregisterSampler(u64 sampler_key, vk::Sampler sampler) n
             sampler_key_handles_.erase(hit);
         }
         if (retired_slot != kInvalidBindlessSlot) {
-            WriteSamplerDescriptorLocked(retired_slot, *fallback_sampler_);
+            WriteSamplerDescriptorLocked(retired_slot,
+                                         *fallback_samplers_[kBindlessSamplerFallbackDefault]);
         }
         return;
     }
@@ -593,7 +616,8 @@ void BindlessRegistry::UnregisterSampler(u64 sampler_key, vk::Sampler sampler) n
                 WriteSamplerDescriptorLocked(live_slot, hit->second.bound);
             } else if (live_slot != kInvalidBindlessSlot) {
                 hit->second.bound = vk::Sampler{};
-                WriteSamplerDescriptorLocked(live_slot, *fallback_sampler_);
+                WriteSamplerDescriptorLocked(live_slot,
+                                             *fallback_samplers_[kBindlessSamplerFallbackDefault]);
             }
         }
     }
@@ -720,6 +744,19 @@ void BindlessRegistry::NoteGbufFallbackSubmeshes(u32 count,
     }
     for (u32 i = 0; i < count; ++i) {
         gbuf_audit_.NoteSubmesh(GbufPsoBucket::Fallback, fb_reason);
+    }
+}
+
+void BindlessRegistry::NoteTexExtractDiag(const u64 delta[kTexExtractDiagCount]) noexcept {
+    if (!delta) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (!initialized_) {
+        return;
+    }
+    for (size_t i = 0; i < kTexExtractDiagCount; ++i) {
+        tex_extract_diag_[i] += delta[i];
     }
 }
 
@@ -859,6 +896,7 @@ BindlessRegistrySnapshot BindlessRegistry::SnapshotStats() const noexcept {
     s.mat_tex_total = stat_mat_tex_total_;
     s.mat_tex_resolved = stat_mat_tex_resolved_;
     s.mat_tex_pending = stat_mat_tex_pending_;
+    s.tex_extract_diag = tex_extract_diag_;
     s.gbuf_audit = gbuf_audit_;
     return s;
 }
@@ -870,6 +908,8 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
     const u64 covered = s.gbuf_audit.CoveredSubmeshes();
     const u64 total = s.gbuf_audit.total_static_submeshes;
     const double cov_pct = s.gbuf_audit.CoveragePercent();
+    const u64 map_total = s.gbuf_audit.MapStaticTotalSubmeshes();
+    const double map_cov_pct = s.gbuf_audit.MapStaticCoveragePercent();
     const double tex_pct =
         s.mat_tex_total > 0u
             ? (100.0 * static_cast<double>(s.mat_tex_resolved) / static_cast<double>(s.mat_tex_total))
@@ -880,8 +920,10 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
                  "sampler_slots=%u/%u (dedup=%llu q=%llu recl=%llu) | "
                  "materials=%u/%u (dedup=%llu q=%llu mat_recl=%llu) | "
                  "mat_tex_resolved=%llu/%llu (%.1f%% | pending=%llu) | "
-                 "gbuf_static=%llu/%llu (%.1f%%: 1L=%llu 2LAlb=%llu 2LFull=%llu Cutout=%llu) | "
-                 "fb=%llu (spx=%llu alpha=%llu wind=%llu multiVB=%llu attrs=%llu other=%llu)\n",
+                 "gbuf_static=%llu/%llu (%.1f%% | map=%llu/%llu %.1f%%: 1L=%llu 2LAlb=%llu "
+                 "2LFull=%llu Cutout=%llu) | "
+                 "fb=%llu (spx=%llu alpha=%llu wind=%llu multiVB=%llu attrs=%llu boneObj=%llu "
+                 "other=%llu)\n",
                  reason ? reason : "periodic", s.tex_live, s.tex_cap,
                  static_cast<unsigned long long>(s.tex_quarantined),
                  static_cast<unsigned long long>(s.tex_reclaimed), s.sampler_live, s.sampler_cap,
@@ -895,7 +937,8 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
                  static_cast<unsigned long long>(s.mat_tex_total), tex_pct,
                  static_cast<unsigned long long>(s.mat_tex_pending),
                  static_cast<unsigned long long>(covered), static_cast<unsigned long long>(total),
-                 cov_pct,
+                 cov_pct, static_cast<unsigned long long>(covered),
+                 static_cast<unsigned long long>(map_total), map_cov_pct,
                  static_cast<unsigned long long>(b[static_cast<size_t>(GbufPsoBucket::Opaque1Layer)]),
                  static_cast<unsigned long long>(
                      b[static_cast<size_t>(GbufPsoBucket::Opaque2LayerAlb)]),
@@ -915,7 +958,30 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
                  static_cast<unsigned long long>(
                      fb[static_cast<size_t>(GbufFallbackReason::MissingAttrs)]),
                  static_cast<unsigned long long>(
+                     fb[static_cast<size_t>(GbufFallbackReason::BoneOrObj)]),
+                 static_cast<unsigned long long>(
                      fb[static_cast<size_t>(GbufFallbackReason::Other)]));
+    if (mode_ == BindlessMode::DryRunAudit) {
+        u64 diag_sum = 0u;
+        for (u64 v : s.tex_extract_diag) {
+            diag_sum += v;
+        }
+        if (s.mat_tex_total == 0u || diag_sum > 0u) {
+            std::fprintf(stderr,
+                         "[VkBindlessRegistry][%s] tex_extract_diag: bad_mat=%llu empty_list=%llu "
+                         "sem_miss=%llu bad_slotObj=%llu bad_texWrap=%llu bad_srvVtbl=%llu "
+                         "bad_imgType=%llu zero_va=%llu\n",
+                         reason ? reason : "periodic",
+                         static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagBadMat]),
+                         static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagEmptyList]),
+                         static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagSemMiss]),
+                         static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagBadSlotObj]),
+                         static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagBadTexWrap]),
+                         static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagBadSrvVtbl]),
+                         static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagBadImgType]),
+                         static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagZeroVa]));
+        }
+    }
     std::fflush(stderr);
 }
 

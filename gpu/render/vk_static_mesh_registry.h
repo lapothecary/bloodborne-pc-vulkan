@@ -123,6 +123,9 @@ public:
     static void NoteFallbackEntityGlobal(u32 fallback_submeshes,
                                          u32 wind_or_skin_submeshes) noexcept;
 
+    /// Accumulates per-gate failure counts from `extractMaterialTexturesFromResolvedMat`.
+    static void NoteTexExtractDiagGlobal(const u32 diag8[8]) noexcept;
+
     /// Records count of MixedMdi opaque submeshes skipped on Render Thread (`sub_21cfb30`).
     static void NoteRtMixedSkippedGlobal(u64 skipped_submeshes) noexcept;
 
@@ -382,6 +385,8 @@ private:
     u64 last_synced_fb_wind_{0};
     u64 last_synced_fb_alpha_{0};
     u64 last_synced_fb_cutout_{0};
+    u64 last_synced_fb_bone_obj_{0};
+    std::array<u64, 8> last_synced_tex_diag_{};
 };
 
 } // namespace Vulkan

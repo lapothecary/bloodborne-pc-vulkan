@@ -151,6 +151,7 @@ GX_HOST_IMPORT void bb_direct_vk_static_mesh_register(const void* hdr_pod,
                                                       uint32_t submesh_count) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_fallback(uint32_t fallback_submeshes,
                                                            uint32_t wind_or_skin_submeshes) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_tex_diag(const uint32_t diag8[8]) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_rt_skipped(uint64_t skipped_submeshes) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_live_state(uint32_t entity_slot,
                                                              uint32_t expected_gen,
@@ -322,6 +323,12 @@ inline void StaticMeshNoteFallback(uint32_t fallback_submeshes,
                                    uint32_t wind_or_skin_submeshes) noexcept {
     if (bb_direct_vk_static_mesh_note_fallback) {
         bb_direct_vk_static_mesh_note_fallback(fallback_submeshes, wind_or_skin_submeshes);
+    }
+}
+
+inline void StaticMeshNoteTexExtractDiag(const uint32_t diag8[8]) noexcept {
+    if (bb_direct_vk_static_mesh_note_tex_diag && diag8 != nullptr) {
+        bb_direct_vk_static_mesh_note_tex_diag(diag8);
     }
 }
 

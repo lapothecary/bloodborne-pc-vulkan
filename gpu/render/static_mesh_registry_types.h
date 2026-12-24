@@ -346,7 +346,7 @@ struct StaticSubmeshRegDesc {
     uint64_t tex_guest_addrs[12]{};      ///< Sealed real GPU texture base VAs (from CGShaderResourceView T#)
     uint16_t tex_srgb_mask{0};           ///< Bit i = 1 if tex_guest_addrs[i] uses Gcn::NumberFormat::Srgb
     uint16_t tex_present_mask{0};        ///< Bit i = 1 if material explicitly binds texture slot i
-    uint32_t tex_pad{0};
+    uint32_t tex_sampler_wrap_pack{0};   ///< 4 x 2-bit immutable sampler slots [0..3] (base/layer2/detail/lightmap)
 };
 
 struct StaticEntityRegHeader {
@@ -370,7 +370,7 @@ struct StaticEntityRegHeader {
     uint16_t total_submesh_count{0};
     uint16_t wind_or_skin_submeshes{0};
     uint16_t cutout_gbuf_submeshes{0}; ///< Rigid 1-layer cutout submeshes eligible for Tier 2 AlphaCutout1L
-    uint16_t pad_hdr{0};
+    uint16_t bone_obj_fb_submeshes{0}; ///< Multi-bone / mixed-<Obj fallback submeshes (excluded from map static %)
 };
 
 [[nodiscard]] inline bool TransformLocalAabbToWorld(const float row0[4], const float row1[4],

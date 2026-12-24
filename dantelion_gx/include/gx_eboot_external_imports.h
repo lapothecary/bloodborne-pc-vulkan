@@ -24032,6 +24032,7 @@ __attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_static_mesh_al
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_release_slot(uint32_t, uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_register(const void*, const void*, uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_note_fallback(uint32_t, uint32_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_note_tex_diag(const uint32_t*) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_note_rt_skipped(uint64_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_note_live_state(uint32_t, uint32_t, uint32_t, uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_static_mesh_is_ready(uint32_t, uint32_t) noexcept { return 0; }

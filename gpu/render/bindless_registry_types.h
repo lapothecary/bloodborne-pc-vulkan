@@ -41,9 +41,26 @@ inline constexpr uint32_t kBindlessTexFallbackBlack = 2u;            // [0,   0,
 inline constexpr uint32_t kBindlessTexFallbackDefaultRoughSpec = 3u; // [128, 128, 128, 255]
 inline constexpr uint32_t kBindlessReservedTextureSlots = 4u;
 
-// Immutable fallback sampler slot 0: linear + repeat + max aniso.
+// Immutable built-in material sampler slots [0..3] (Aniso16x Linear):
+//   0 = Repeat/Repeat (also fallback default), 1 = Clamp/Clamp, 2 = ClampU/RepeatV, 3 = RepeatU/ClampV.
 inline constexpr uint32_t kBindlessSamplerFallbackDefault = 0u;
-inline constexpr uint32_t kBindlessReservedSamplerSlots = 1u;
+inline constexpr uint32_t kBindlessSamplerRepeatRepeat = 0u;
+inline constexpr uint32_t kBindlessSamplerClampClamp = 1u;
+inline constexpr uint32_t kBindlessSamplerClampRepeat = 2u;
+inline constexpr uint32_t kBindlessSamplerRepeatClamp = 3u;
+inline constexpr uint32_t kBindlessReservedSamplerSlots = 4u;
+
+/// Maps FLVER2 `Texture + 0x10/+0x11` (`entry + 0x1c/+0x1d` wrapU/wrapV: nonzero=Repeat, 0=Clamp)
+/// into immutable Set 2 binding 1 sampler slot [0..3].
+[[nodiscard]] constexpr uint32_t EncodeBindlessWrapMode(uint8_t wrap_u, uint8_t wrap_v) noexcept {
+    if (wrap_u != 0u && wrap_v != 0u) {
+        return kBindlessSamplerRepeatRepeat;
+    }
+    if (wrap_u == 0u && wrap_v == 0u) {
+        return kBindlessSamplerClampClamp;
+    }
+    return (wrap_u == 0u) ? kBindlessSamplerClampRepeat : kBindlessSamplerRepeatClamp;
+}
 
 // Immutable fallback material slot 0: safe neutral opaque material pointing at fallback textures.
 inline constexpr uint32_t kBindlessDefaultMaterialSlot = 0u;
@@ -97,9 +114,21 @@ enum class GbufFallbackReason : uint8_t {
     WindOrSkin = 3u,
     MultiVbStream = 4u,
     MissingAttrs = 5u,
-    Other = 6u,
-    Count = 7u,
+    BoneOrObj = 6u,
+    Other = 7u,
+    Count = 8u,
 };
+
+// Gate failure counters for `extractMaterialTexturesFromResolvedMat` (`BB_GPU_BINDLESS=2` diagnostics).
+inline constexpr size_t kTexExtractDiagCount = 8u;
+inline constexpr size_t kTexDiagBadMat = 0u;
+inline constexpr size_t kTexDiagEmptyList = 1u;
+inline constexpr size_t kTexDiagSemMiss = 2u;
+inline constexpr size_t kTexDiagBadSlotObj = 3u;
+inline constexpr size_t kTexDiagBadTexWrap = 4u;
+inline constexpr size_t kTexDiagBadSrvVtbl = 5u;
+inline constexpr size_t kTexDiagBadImgType = 6u;
+inline constexpr size_t kTexDiagZeroVa = 7u;
 
 // `GpuMaterialEntry::flags` bits (low 8 bits store `GbufPsoBucket`).
 inline constexpr uint32_t kGpuMatFlagAlphaTest = 1u << 8;
@@ -822,6 +851,19 @@ struct BindlessGbufAuditStats {
         return total_static_submeshes > 0u
                    ? (100.0 * static_cast<double>(CoveredSubmeshes()) /
                       static_cast<double>(total_static_submeshes))
+                   : 0.0;
+    }
+
+    [[nodiscard]] uint64_t MapStaticTotalSubmeshes() const noexcept {
+        const uint64_t bone_obj =
+            fallback_reasons[static_cast<size_t>(GbufFallbackReason::BoneOrObj)];
+        return (total_static_submeshes > bone_obj) ? (total_static_submeshes - bone_obj) : 0u;
+    }
+
+    [[nodiscard]] double MapStaticCoveragePercent() const noexcept {
+        const uint64_t map_tot = MapStaticTotalSubmeshes();
+        return map_tot > 0u
+                   ? (100.0 * static_cast<double>(CoveredSubmeshes()) / static_cast<double>(map_tot))
                    : 0.0;
     }
 };

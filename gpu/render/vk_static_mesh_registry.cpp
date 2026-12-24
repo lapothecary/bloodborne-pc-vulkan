@@ -68,8 +68,10 @@ struct GlobalRegistryBridge {
     std::atomic<u64> submeshes_wind_or_skin{0};
     std::atomic<u64> submeshes_fb_alpha{0};
     std::atomic<u64> submeshes_fb_cutout{0};
+    std::atomic<u64> submeshes_fb_bone_obj{0};
     std::atomic<u64> rt_mixed_submeshes_skipped{0};
     std::array<std::atomic<u64>, 10> fallback_reasons{};
+    std::array<std::atomic<u64>, 8> tex_extract_diag{};
 
     std::atomic<bool> active_registry_present{false};
 
@@ -217,12 +219,14 @@ void StaticMeshRegistry::EnqueueEntityRegistrationGlobal(const StaticEntityRegHe
     b.submeshes_fallback.fetch_add(hdr.fallback_submesh_count, std::memory_order_relaxed);
     b.submeshes_wind_or_skin.fetch_add(hdr.wind_or_skin_submeshes, std::memory_order_relaxed);
     b.submeshes_fb_cutout.fetch_add(hdr.cutout_gbuf_submeshes, std::memory_order_relaxed);
+    b.submeshes_fb_bone_obj.fetch_add(hdr.bone_obj_fb_submeshes, std::memory_order_relaxed);
     const u32 non_wind_fb = (hdr.fallback_submesh_count > hdr.wind_or_skin_submeshes)
                                 ? (hdr.fallback_submesh_count - hdr.wind_or_skin_submeshes)
                                 : 0u;
-    if (non_wind_fb > hdr.cutout_gbuf_submeshes) {
-        b.submeshes_fb_alpha.fetch_add(non_wind_fb - hdr.cutout_gbuf_submeshes,
-                                       std::memory_order_relaxed);
+    const u32 non_alpha_other =
+        static_cast<u32>(hdr.cutout_gbuf_submeshes) + static_cast<u32>(hdr.bone_obj_fb_submeshes);
+    if (non_wind_fb > non_alpha_other) {
+        b.submeshes_fb_alpha.fetch_add(non_wind_fb - non_alpha_other, std::memory_order_relaxed);
     }
 
     if (submesh_count == 0u || submeshes == nullptr || hdr.entity_slot >= kMaxStaticMeshEntities ||
@@ -270,10 +274,31 @@ void StaticMeshRegistry::NoteFallbackEntityGlobal(u32 fallback_submeshes,
     b.submeshes_fb_cutout.fetch_add(cutout_cnt, std::memory_order_relaxed);
     const u32 non_wind_fb =
         (fallback_submeshes > wind_cnt) ? (fallback_submeshes - wind_cnt) : 0u;
-    if (reason == 5u && non_wind_fb > cutout_cnt) {
-        b.submeshes_fb_alpha.fetch_add(non_wind_fb - cutout_cnt, std::memory_order_relaxed);
+    if (non_wind_fb > cutout_cnt) {
+        const u32 rem = non_wind_fb - cutout_cnt;
+        if (reason == 5u) {
+            b.submeshes_fb_alpha.fetch_add(rem, std::memory_order_relaxed);
+        } else if (reason == 3u || reason == 7u) {
+            // reason 3 = mixed `<Obj` props, reason 7 = multi-bone/skinned `<Obj`
+            b.submeshes_fb_bone_obj.fetch_add(rem, std::memory_order_relaxed);
+        }
     }
     b.fallback_reasons[(reason < 10u) ? reason : 9u].fetch_add(1u, std::memory_order_relaxed);
+}
+
+void StaticMeshRegistry::NoteTexExtractDiagGlobal(const u32 diag8[8]) noexcept {
+    if (!diag8) {
+        return;
+    }
+    auto& b = Bridge();
+    if (!b.active_registry_present.load(std::memory_order_acquire)) {
+        return;
+    }
+    for (size_t i = 0; i < 8u; ++i) {
+        if (diag8[i] != 0u) {
+            b.tex_extract_diag[i].fetch_add(diag8[i], std::memory_order_relaxed);
+        }
+    }
 }
 
 void StaticMeshRegistry::NoteRtMixedSkippedGlobal(u64 skipped_submeshes) noexcept {
@@ -861,18 +886,22 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
     auto& b = Bridge();
     const bool bindless_on = (bindless != nullptr && bindless->IsAvailable());
 
-    // Forward fallback & cutout submesh deltas into Tier 2 G-Buffer audit (zero double counting).
+    // Forward fallback, cutout, boneObj, & texture-extraction diag deltas into Tier 2 audit.
     if (bindless_on) {
         const u64 cur_fb = b.submeshes_fallback.load(std::memory_order_relaxed);
         const u64 cur_wind = b.submeshes_wind_or_skin.load(std::memory_order_relaxed);
         const u64 cur_alpha = b.submeshes_fb_alpha.load(std::memory_order_relaxed);
         const u64 cur_cutout = b.submeshes_fb_cutout.load(std::memory_order_relaxed);
+        const u64 cur_bone_obj = b.submeshes_fb_bone_obj.load(std::memory_order_relaxed);
         const u64 d_fb = (cur_fb > last_synced_fb_subs_) ? (cur_fb - last_synced_fb_subs_) : 0u;
         const u64 d_wind = (cur_wind > last_synced_fb_wind_) ? (cur_wind - last_synced_fb_wind_) : 0u;
         const u64 d_alpha =
             (cur_alpha > last_synced_fb_alpha_) ? (cur_alpha - last_synced_fb_alpha_) : 0u;
         const u64 d_cutout =
             (cur_cutout > last_synced_fb_cutout_) ? (cur_cutout - last_synced_fb_cutout_) : 0u;
+        const u64 d_bone_obj = (cur_bone_obj > last_synced_fb_bone_obj_)
+                                   ? (cur_bone_obj - last_synced_fb_bone_obj_)
+                                   : 0u;
         if (d_fb > 0u) {
             const u64 c = std::min(d_cutout, d_fb);
             for (u64 k = 0; k < c; ++k) {
@@ -882,15 +911,32 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
             const u64 rem_fb = d_fb - c;
             const u64 w = std::min(d_wind, rem_fb);
             const u64 a = std::min(d_alpha, rem_fb - w);
-            const u64 o = rem_fb - w - a;
+            const u64 bo = std::min(d_bone_obj, rem_fb - w - a);
+            const u64 o = rem_fb - w - a - bo;
             bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(w), GbufFallbackReason::WindOrSkin);
             bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(a),
                                                 GbufFallbackReason::AlphaOrTranslucent);
+            bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(bo),
+                                                GbufFallbackReason::BoneOrObj);
             bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(o), GbufFallbackReason::Other);
             last_synced_fb_subs_ = cur_fb;
             last_synced_fb_wind_ = cur_wind;
             last_synced_fb_alpha_ = cur_alpha;
             last_synced_fb_cutout_ = cur_cutout;
+            last_synced_fb_bone_obj_ = cur_bone_obj;
+        }
+        u64 d_diag[kTexExtractDiagCount]{};
+        bool any_diag = false;
+        for (size_t i = 0; i < kTexExtractDiagCount; ++i) {
+            const u64 cur_d = b.tex_extract_diag[i].load(std::memory_order_relaxed);
+            if (cur_d > last_synced_tex_diag_[i]) {
+                d_diag[i] = cur_d - last_synced_tex_diag_[i];
+                last_synced_tex_diag_[i] = cur_d;
+                any_diag = true;
+            }
+        }
+        if (any_diag) {
+            bindless->NoteTexExtractDiag(d_diag);
         }
     }
 
@@ -1166,6 +1212,14 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                         std::memcpy(mat_entry.albedo_scale, sm.mat_cb_reg0, 16u);
                         std::memcpy(mat_entry.spec_rough_params, sm.mat_cb_reg1, 16u);
                         std::memcpy(mat_entry.uv_scale01, sm.mat_uv_scale01, 16u);
+                        mat_entry.sampler_slots[0] =
+                            static_cast<u16>((sm.tex_sampler_wrap_pack >> 0u) & 3u);
+                        mat_entry.sampler_slots[1] =
+                            static_cast<u16>((sm.tex_sampler_wrap_pack >> 2u) & 3u);
+                        mat_entry.sampler_slots[2] =
+                            static_cast<u16>((sm.tex_sampler_wrap_pack >> 4u) & 3u);
+                        mat_entry.sampler_slots[3] =
+                            static_cast<u16>((sm.tex_sampler_wrap_pack >> 6u) & 3u);
                         material_id = bindless->AcquireMaterial(
                             mat_entry, sm.tex_guest_addrs, sm.tex_srgb_mask, sm.tex_present_mask);
                     }
