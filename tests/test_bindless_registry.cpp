@@ -316,6 +316,45 @@ static void TestGbufAuditStats() {
     assert(st.fallback_reasons[static_cast<size_t>(GbufFallbackReason::BoneOrObj)] == 3u);
 }
 
+static void TestPendingMaterializeQueue() {
+    BindlessPendingMaterializeQueue q;
+    const BindlessTexLookupKey k0{0x800100000ULL, true};
+    const BindlessTexLookupKey k1{0x800200000ULL, false};
+    const BindlessTexLookupKey k2{0x800300000ULL, true};
+    const std::array<uint32_t, 8> t0{1u, 2u, 3u, 4u, 5u, 6u, 7u, 0u};
+    const std::array<uint32_t, 8> t1{11u, 12u, 13u, 14u, 15u, 16u, 17u, 0u};
+
+    assert(q.CacheTSharp(k0, t0));
+    assert(!q.CacheTSharp(k0, t0)); // Update existing -> false
+    assert(q.CacheTSharp(k1, t1));
+    assert(q.CachedTSharpCount() == 2u);
+
+    // Deduplicated enqueue.
+    assert(q.Enqueue(k0));
+    assert(!q.Enqueue(k0));
+    assert(q.Enqueue(k1));
+    assert(q.Enqueue(k2)); // No T# cached -> skipped cleanly on PopBatch
+    assert(q.PendingCount() == 3u);
+
+    // Rate-limited pop of 1 item.
+    std::vector<BindlessPendingMaterializeQueue::BatchItem> batch;
+    q.PopBatch(1u, [](const BindlessTexLookupKey&) { return true; }, batch);
+    assert(batch.size() == 1u);
+    assert(batch[0].key == k0 && batch[0].tsharp[0] == 1u && batch[0].retries == 0u);
+
+    // Retry cap stops after kMaxRetries.
+    assert(q.RequeueForRetry(k0, 0u));
+    assert(!q.RequeueForRetry(k0, 1u)); // Already queued
+    assert(!q.RequeueForRetry(k0, BindlessPendingMaterializeQueue::kMaxRetries - 1u));
+
+    // EraseKey cancels pending & cached T# on material retirement.
+    q.EraseKey(k1);
+    q.PopBatch(8u, [](const BindlessTexLookupKey&) { return true; }, batch);
+    assert(batch.size() == 1u);
+    assert(batch[0].key == k0 && batch[0].retries == 1u);
+    assert(q.Empty());
+}
+
 int main() {
     TestEnvParser();
     TestMaterialEntryLayoutAndHash();
@@ -325,6 +364,7 @@ int main() {
     TestTextureLookupIndexSrgbAndPriority();
     TestStagingRingTracker();
     TestGbufAuditStats();
-    std::printf("[bindless-registry-test] All 8 test suites PASSED!\n");
+    TestPendingMaterializeQueue();
+    std::printf("[bindless-registry-test] All 9 test suites PASSED!\n");
     return 0;
 }

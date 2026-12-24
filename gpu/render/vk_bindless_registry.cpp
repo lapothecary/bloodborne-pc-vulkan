@@ -6,7 +6,13 @@
 #include <cstring>
 
 #include "buffers/buffer.h"
+#include "core/memory.h"
+#include "gcn/sharps.h"
+#include "render/gcn_to_vk.h"
+#include "render/runtime.h"
 #include "render/scheduler.h"
+#include "shader/info.h"
+#include "textures/texture_cache.h"
 #include "vulkan/instance.h"
 
 namespace Vulkan {
@@ -82,6 +88,9 @@ BindlessRegistry::~BindlessRegistry() {
     initialized_ = false;
     sampler_key_handles_.clear();
     tex_key_to_mat_subs_.clear();
+    pending_materialize_.Clear();
+    has_pending_materialize_.store(false, std::memory_order_relaxed);
+    sem_miss_samples_.clear();
     tex_lookup_.Clear();
     for (auto& s : material_staging_ring_) {
         s.buf.reset();
@@ -521,6 +530,61 @@ void BindlessRegistry::UnregisterSamplerGlobal(u64 sampler_key, vk::Sampler samp
     inst->UnregisterSampler(sampler_key, sampler);
 }
 
+void BindlessRegistry::NoteMaterialTexTSharpsGlobal(const u32* tsharps_8dw, u32 count) noexcept {
+    if (!tsharps_8dw || count == 0u) {
+        return;
+    }
+    BindlessRegistry* inst = s_active_instance_.load(std::memory_order_acquire);
+    if (!inst) {
+        return;
+    }
+    std::scoped_lock lk{inst->mutex_};
+    if (!inst->initialized_) {
+        return;
+    }
+    const u32 clamped = std::min<u32>(count, 12u);
+    for (u32 i = 0; i < clamped; ++i) {
+        std::array<u32, 8> arr{};
+        std::memcpy(arr.data(), tsharps_8dw + static_cast<size_t>(i) * 8u, 32u);
+        arr[7] = 0u;
+        Gcn::Image img{};
+        std::memcpy(&img, arr.data(), sizeof(img));
+        if (!img.Valid() || img.Address() == 0u || img.GetType() != Gcn::ImageType::Color2D ||
+            img.IsMsaa()) {
+            continue;
+        }
+        const bool is_srgb = (img.GetNumberFmt() == Gcn::NumberFormat::Srgb);
+        const BindlessTexLookupKey key{img.Address(), is_srgb};
+        inst->pending_materialize_.CacheTSharp(key, arr);
+        // If a material already subscribed while waiting for T#, queue it now.
+        if (inst->tex_lookup_.Lookup(key.guest_addr, key.is_srgb) == kInvalidBindlessSlot &&
+            inst->tex_key_to_mat_subs_.find(key) != inst->tex_key_to_mat_subs_.end()) {
+            if (inst->pending_materialize_.Enqueue(key)) {
+                inst->has_pending_materialize_.store(true, std::memory_order_release);
+            }
+        }
+    }
+}
+
+bool BindlessRegistry::NoteSemMissNameGlobal(const char* name, u32 tex_type, s32 ps_slot) noexcept {
+    BindlessRegistry* inst = s_active_instance_.load(std::memory_order_acquire);
+    if (!inst || inst->mode_ != BindlessMode::DryRunAudit) {
+        return true; // Done: not auditing
+    }
+    std::scoped_lock lk{inst->mutex_};
+    if (!inst->initialized_ || inst->sem_miss_samples_.size() >= kMaxSemMissSamples) {
+        return true;
+    }
+    const char* s = (name && name[0]) ? name : "<null>";
+    for (const auto& existing : inst->sem_miss_samples_) {
+        if (existing.name == s && existing.tex_type == tex_type && existing.ps_slot == ps_slot) {
+            return false;
+        }
+    }
+    inst->sem_miss_samples_.push_back(SemMissSample{std::string{s}, tex_type, ps_slot});
+    return inst->sem_miss_samples_.size() >= kMaxSemMissSamples;
+}
+
 u32 BindlessRegistry::RegisterSampledImageView(vk::ImageView view, VAddr guest_addr, bool is_srgb,
                                                bool lookup_eligible,
                                                u8 lookup_priority) noexcept {
@@ -669,6 +733,9 @@ u32 BindlessRegistry::AcquireMaterial(const GpuMaterialEntry& base_entry,
             ++stat_mat_tex_resolved_;
         } else {
             ++stat_mat_tex_pending_;
+            if (pending_materialize_.Enqueue(tkey)) {
+                has_pending_materialize_.store(true, std::memory_order_release);
+            }
         }
         ++stat_mat_tex_total_;
         tex_key_to_mat_subs_[tkey].push_back(
@@ -720,6 +787,7 @@ void BindlessRegistry::ReleaseMaterial(u32 mat_id, u64 retire_tick) noexcept {
         }
         if (subs.empty()) {
             tex_key_to_mat_subs_.erase(it);
+            pending_materialize_.EraseKey(tkey);
         }
     }
 }
@@ -837,6 +905,111 @@ void BindlessRegistry::FlushDirtyMaterials() {
     material_staging_tracker_.MarkSubmitted(ring_idx, submit_tick);
 }
 
+void BindlessRegistry::MaterializePendingTextures(VideoCore::TextureCache& texture_cache,
+                                                  Runtime& runtime, Core::MemoryManager* memory,
+                                                  u32 max_per_tick) {
+    if (!IsAvailable() || !has_pending_materialize_.load(std::memory_order_acquire) ||
+        max_per_tick == 0u) {
+        return;
+    }
+
+    std::vector<BindlessPendingMaterializeQueue::BatchItem> batch;
+    {
+        std::scoped_lock lk{mutex_};
+        if (!initialized_) {
+            has_pending_materialize_.store(false, std::memory_order_relaxed);
+            return;
+        }
+        pending_materialize_.PopBatch(
+            max_per_tick,
+            [this](const BindlessTexLookupKey& key) noexcept {
+                // Skip if already resident in Set 2 or if all subscribing materials retired.
+                return tex_lookup_.Lookup(key.guest_addr, key.is_srgb) == kInvalidBindlessSlot &&
+                       tex_key_to_mat_subs_.find(key) != tex_key_to_mat_subs_.end();
+            },
+            batch);
+        if (pending_materialize_.Empty()) {
+            has_pending_materialize_.store(false, std::memory_order_release);
+        }
+    }
+
+    if (batch.empty()) {
+        return;
+    }
+
+    // Strictly outside RenderPass and strictly WITHOUT holding `mutex_` (FindTexture -> ImageView
+    // constructor calls `RegisterSampledImageViewGlobal` which locks `mutex_`).
+    scheduler_.EndRendering();
+
+    constexpr auto kShaderStages =
+        vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+    bool any_transit = false;
+    u64 materialized_now = 0u;
+    std::vector<std::pair<BindlessTexLookupKey, u8>> retries;
+
+    const auto valid_swizzle = [](u64 sel) noexcept {
+        return sel <= u64(Gcn::CompSwizzle::Alpha) && sel != 2u && sel != 3u;
+    };
+
+    for (const auto& item : batch) {
+        Gcn::Image tsharp{};
+        std::memcpy(&tsharp, item.tsharp.data(), sizeof(tsharp));
+        reinterpret_cast<u32*>(&tsharp)[7] = 0u;
+        if (!tsharp.Valid() || tsharp.Address() == 0u ||
+            tsharp.GetType() != Gcn::ImageType::Color2D || tsharp.IsMsaa()) {
+            continue;
+        }
+        if (!valid_swizzle(tsharp.dst_sel_x) || !valid_swizzle(tsharp.dst_sel_y) ||
+            !valid_swizzle(tsharp.dst_sel_z) || !valid_swizzle(tsharp.dst_sel_w)) {
+            continue;
+        }
+        if (GcnToVk::TrySurfaceFormat(tsharp.GetDataFmt(), tsharp.GetNumberFmt()) ==
+            vk::Format::eUndefined) {
+            continue;
+        }
+
+        Shader::ImageResource res{};
+        res.is_array = false;
+        VideoCore::TextureCache::ImageDesc desc{tsharp, res};
+        if (desc.info.guest_address == 0u || desc.info.guest_size == 0u) {
+            continue;
+        }
+        if (memory && !memory->IsValidGpuMapping(desc.info.guest_address, desc.info.guest_size)) {
+            retries.emplace_back(item.key, item.retries);
+            continue;
+        }
+
+        const VideoCore::ImageId image_id = texture_cache.FindImage(desc);
+        if (!image_id) {
+            continue;
+        }
+        VideoCore::Image& img = texture_cache.GetImage(image_id);
+        (void)texture_cache.FindTexture(image_id, desc, nullptr, true);
+        if (runtime.Transit(&img, vk::ImageLayout::eShaderReadOnlyOptimal, kShaderStages,
+                            vk::AccessFlagBits2::eShaderRead)) {
+            any_transit = true;
+        }
+        ++materialized_now;
+    }
+
+    if (any_transit) {
+        runtime.FlushBarriers();
+    }
+
+    if (materialized_now > 0u || !retries.empty()) {
+        std::scoped_lock lk{mutex_};
+        stat_mat_tex_materialized_ += materialized_now;
+        for (const auto& [rkey, prev_retries] : retries) {
+            if (tex_lookup_.Lookup(rkey.guest_addr, rkey.is_srgb) == kInvalidBindlessSlot &&
+                tex_key_to_mat_subs_.find(rkey) != tex_key_to_mat_subs_.end()) {
+                if (pending_materialize_.RequeueForRetry(rkey, prev_retries)) {
+                    has_pending_materialize_.store(true, std::memory_order_release);
+                }
+            }
+        }
+    }
+}
+
 void BindlessRegistry::ProcessFrameMaintenance() {
     if (!IsAvailable()) {
         return;
@@ -896,6 +1069,7 @@ BindlessRegistrySnapshot BindlessRegistry::SnapshotStats() const noexcept {
     s.mat_tex_total = stat_mat_tex_total_;
     s.mat_tex_resolved = stat_mat_tex_resolved_;
     s.mat_tex_pending = stat_mat_tex_pending_;
+    s.mat_tex_materialized = stat_mat_tex_materialized_;
     s.tex_extract_diag = tex_extract_diag_;
     s.gbuf_audit = gbuf_audit_;
     return s;
@@ -919,7 +1093,7 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
                  "[VkBindlessRegistry][%s] tex_slots=%u/%u (q=%llu recl=%llu) | "
                  "sampler_slots=%u/%u (dedup=%llu q=%llu recl=%llu) | "
                  "materials=%u/%u (dedup=%llu q=%llu mat_recl=%llu) | "
-                 "mat_tex_resolved=%llu/%llu (%.1f%% | pending=%llu) | "
+                 "mat_tex_resolved=%llu/%llu (%.1f%% | pending=%llu | matz=%llu) | "
                  "gbuf_static=%llu/%llu (%.1f%% | map=%llu/%llu %.1f%%: 1L=%llu 2LAlb=%llu "
                  "2LFull=%llu Cutout=%llu) | "
                  "fb=%llu (spx=%llu alpha=%llu wind=%llu multiVB=%llu attrs=%llu boneObj=%llu "
@@ -936,6 +1110,7 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
                  static_cast<unsigned long long>(s.mat_tex_resolved),
                  static_cast<unsigned long long>(s.mat_tex_total), tex_pct,
                  static_cast<unsigned long long>(s.mat_tex_pending),
+                 static_cast<unsigned long long>(s.mat_tex_materialized),
                  static_cast<unsigned long long>(covered), static_cast<unsigned long long>(total),
                  cov_pct, static_cast<unsigned long long>(covered),
                  static_cast<unsigned long long>(map_total), map_cov_pct,
@@ -980,6 +1155,25 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
                          static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagBadSrvVtbl]),
                          static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagBadImgType]),
                          static_cast<unsigned long long>(s.tex_extract_diag[kTexDiagZeroVa]));
+        }
+        if (!sem_miss_logged_.load(std::memory_order_relaxed)) {
+            std::vector<SemMissSample> snap;
+            {
+                std::scoped_lock lk{mutex_};
+                if (!sem_miss_samples_.empty() &&
+                    !sem_miss_logged_.exchange(true, std::memory_order_acq_rel)) {
+                    snap = sem_miss_samples_;
+                }
+            }
+            if (!snap.empty()) {
+                std::fprintf(stderr, "[VkBindlessRegistry][sem_miss] first %zu unique unmapped:",
+                             snap.size());
+                for (const auto& item : snap) {
+                    std::fprintf(stderr, " '%s'(type=%u,slot=%d)", item.name.c_str(),
+                                 item.tex_type, item.ps_slot);
+                }
+                std::fprintf(stderr, "\n");
+            }
         }
     }
     std::fflush(stderr);

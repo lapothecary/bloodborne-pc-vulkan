@@ -217,7 +217,10 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         !(aspect & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil));
     if (bindless_eligible) {
         const bool is_srgb = IsVkFormatSrgb(create_info.format);
-        const bool is_rt_usage = bool(image.usage_flags & vk::ImageUsageFlagBits::eColorAttachment);
+        // Only exclude real GPU render targets (`ImageFlagBits::GpuModified`). Do NOT filter on
+        // `vk::ImageUsageFlagBits::eColorAttachment`, because `UsageOf()` sets `eColorAttachment`
+        // on every uncompressed non-BC world texture (DOL lightmaps, BlendMask, Shininess, 1x1).
+        const bool is_gpu_rt = True(image.flags & ImageFlagBits::GpuModified);
         const u32 guest_levels = std::max(1u, image.info.resources.levels);
         const bool is_full_mip =
             (info.range.base.level == 0u && info.range.extent.levels >= guest_levels);
@@ -226,7 +229,7 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         // Exclude transient 1-mip blit/RT views from the `(guest_addr, is_srgb)` lookup index;
         // prioritize full mip-chains (priority 2) over mip-skipped Texture Quality views (1).
         const bool lookup_eligible =
-            !is_rt_usage &&
+            !is_gpu_rt &&
             (is_full_mip || (covers_tail && info.range.extent.levels >= 2u) || guest_levels <= 1u);
         const u8 lookup_priority = is_full_mip ? u8{2u} : u8{1u};
 

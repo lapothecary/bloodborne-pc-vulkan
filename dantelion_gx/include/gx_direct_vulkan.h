@@ -152,6 +152,11 @@ GX_HOST_IMPORT void bb_direct_vk_static_mesh_register(const void* hdr_pod,
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_fallback(uint32_t fallback_submeshes,
                                                            uint32_t wind_or_skin_submeshes) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_tex_diag(const uint32_t diag8[8]) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_bindless_note_tex_tsharps(const uint32_t* tsharps_8dw,
+                                                           uint32_t count) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_bindless_note_sem_miss(const char* name,
+                                                       uint32_t tex_type,
+                                                       int32_t ps_slot) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_rt_skipped(uint64_t skipped_submeshes) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_live_state(uint32_t entity_slot,
                                                              uint32_t expected_gen,
@@ -330,6 +335,19 @@ inline void StaticMeshNoteTexExtractDiag(const uint32_t diag8[8]) noexcept {
     if (bb_direct_vk_static_mesh_note_tex_diag && diag8 != nullptr) {
         bb_direct_vk_static_mesh_note_tex_diag(diag8);
     }
+}
+
+inline void BindlessNoteTexTSharps(const uint32_t* tsharps_8dw, uint32_t count) noexcept {
+    if (bb_direct_vk_bindless_note_tex_tsharps && tsharps_8dw != nullptr && count > 0u) {
+        bb_direct_vk_bindless_note_tex_tsharps(tsharps_8dw, count);
+    }
+}
+
+inline int BindlessNoteSemMiss(const char* name, uint32_t tex_type, int32_t ps_slot) noexcept {
+    if (bb_direct_vk_bindless_note_sem_miss && name != nullptr) {
+        return bb_direct_vk_bindless_note_sem_miss(name, tex_type, ps_slot);
+    }
+    return 1;
 }
 
 inline void StaticMeshNoteRtMixedSkipped(uint64_t skipped_submeshes) noexcept {

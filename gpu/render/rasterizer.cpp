@@ -7547,6 +7547,9 @@ void Rasterizer::OnSubmit() {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
     }
+    if (bindless_registry && bindless_registry->IsAvailable()) {
+        bindless_registry->MaterializePendingTextures(texture_cache, runtime, memory, 32u);
+    }
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
     {

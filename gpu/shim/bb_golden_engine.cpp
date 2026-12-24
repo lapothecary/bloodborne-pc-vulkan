@@ -17,6 +17,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_obj_vel_cull.h"
+#include "render/vk_bindless_registry.h"
 #include "render/vk_static_mesh_registry.h"
 
 #define GX_HOST_PROVIDES_CYG_PROFILE 1
@@ -547,6 +548,16 @@ void GX_SYSV_ABI bb_direct_vk_static_mesh_note_tex_diag(const std::uint32_t* dia
     if (diag8) {
         Vulkan::StaticMeshRegistry::NoteTexExtractDiagGlobal(diag8);
     }
+}
+
+void GX_SYSV_ABI bb_direct_vk_bindless_note_tex_tsharps(const std::uint32_t* tsharps_8dw,
+                                                        std::uint32_t count) noexcept {
+    Vulkan::BindlessRegistry::NoteMaterialTexTSharpsGlobal(tsharps_8dw, count);
+}
+
+int GX_SYSV_ABI bb_direct_vk_bindless_note_sem_miss(const char* name, std::uint32_t tex_type,
+                                                    std::int32_t ps_slot) noexcept {
+    return Vulkan::BindlessRegistry::NoteSemMissNameGlobal(name, tex_type, ps_slot) ? 1 : 0;
 }
 
 void GX_SYSV_ABI bb_direct_vk_static_mesh_note_rt_skipped(std::uint64_t skipped_submeshes) noexcept {

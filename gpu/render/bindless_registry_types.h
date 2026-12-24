@@ -868,4 +868,111 @@ struct BindlessGbufAuditStats {
     }
 };
 
+/// Pure C++20 deduplicated FIFO queue for self-sufficient Bindless `T#` -> `TextureCache`
+/// materialization on CPU 3 (prevents white textures in Module 3 when legacy G-Buffer draws are skipped).
+class BindlessPendingMaterializeQueue {
+public:
+    static constexpr size_t kMaxCachedTSharps = 8192u;
+    static constexpr uint8_t kMaxRetries = 4u;
+
+    struct BatchItem {
+        BindlessTexLookupKey key{};
+        std::array<uint32_t, 8> tsharp{};
+        uint8_t retries{0u};
+    };
+
+    void Clear() noexcept {
+        tsharp_cache_.clear();
+        in_queue_.clear();
+        queue_.clear();
+    }
+
+    /// Caches raw 8-dword GCN `T#` for `(guest_addr, is_srgb)`. Returns true if newly inserted.
+    bool CacheTSharp(const BindlessTexLookupKey& key,
+                     const std::array<uint32_t, 8>& tsharp) noexcept {
+        if (key.guest_addr == 0u) {
+            return false;
+        }
+        auto it = tsharp_cache_.find(key);
+        if (it != tsharp_cache_.end()) {
+            it->second = tsharp;
+            return false;
+        }
+        if (tsharp_cache_.size() >= kMaxCachedTSharps) {
+            // Evict one arbitrary non-queued entry to keep host RAM strictly bounded.
+            for (auto ev = tsharp_cache_.begin(); ev != tsharp_cache_.end(); ++ev) {
+                if (in_queue_.find(ev->first) == in_queue_.end()) {
+                    tsharp_cache_.erase(ev);
+                    break;
+                }
+            }
+        }
+        tsharp_cache_.emplace(key, tsharp);
+        return true;
+    }
+
+    /// Enqueues `key` for materialization if not already queued (even if T# arrives slightly later).
+    bool Enqueue(const BindlessTexLookupKey& key, uint8_t retries = 0u) noexcept {
+        if (key.guest_addr == 0u || retries >= kMaxRetries) {
+            return false;
+        }
+        if (!in_queue_.emplace(key, retries).second) {
+            return false;
+        }
+        queue_.push_back(key);
+        return true;
+    }
+
+    /// Pops up to `max_items` items that still satisfy `should_materialize(key)` and have a cached T#.
+    template <typename Pred>
+    void PopBatch(uint32_t max_items, Pred&& should_materialize,
+                  std::vector<BatchItem>& out) noexcept {
+        out.clear();
+        if (max_items == 0u) {
+            return;
+        }
+        out.reserve(std::min<size_t>(max_items, queue_.size()));
+        while (!queue_.empty() && out.size() < max_items) {
+            const BindlessTexLookupKey key = queue_.front();
+            queue_.pop_front();
+            auto qit = in_queue_.find(key);
+            if (qit == in_queue_.end()) {
+                continue;
+            }
+            const uint8_t retries = qit->second;
+            in_queue_.erase(qit);
+            if (!should_materialize(key)) {
+                continue;
+            }
+            auto tit = tsharp_cache_.find(key);
+            if (tit == tsharp_cache_.end()) {
+                continue;
+            }
+            out.push_back(BatchItem{key, tit->second, retries});
+        }
+    }
+
+    /// Re-enqueues an item whose guest memory page wasn't mapped yet (capped at `kMaxRetries`).
+    bool RequeueForRetry(const BindlessTexLookupKey& key, uint8_t prev_retries) noexcept {
+        const uint8_t next = static_cast<uint8_t>(prev_retries + 1u);
+        return Enqueue(key, next);
+    }
+
+    /// Removes cached `T#` and cancels any pending queue entry when a texture has zero subscribers.
+    void EraseKey(const BindlessTexLookupKey& key) noexcept {
+        in_queue_.erase(key);
+        tsharp_cache_.erase(key);
+    }
+
+    [[nodiscard]] bool Empty() const noexcept { return in_queue_.empty(); }
+    [[nodiscard]] size_t PendingCount() const noexcept { return in_queue_.size(); }
+    [[nodiscard]] size_t CachedTSharpCount() const noexcept { return tsharp_cache_.size(); }
+
+private:
+    std::unordered_map<BindlessTexLookupKey, std::array<uint32_t, 8>, BindlessTexLookupKeyHash>
+        tsharp_cache_;
+    std::unordered_map<BindlessTexLookupKey, uint8_t, BindlessTexLookupKeyHash> in_queue_;
+    std::deque<BindlessTexLookupKey> queue_;
+};
+
 } // namespace Vulkan

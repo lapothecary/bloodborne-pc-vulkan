@@ -695,10 +695,15 @@ static inline uint32_t encodeFlverWrapMode(uint8_t wrapU, uint8_t wrapV) noexcep
     return (wrapU == 0u) ? 2u : 3u; // 2 = ClampU/RepeatV, 3 = RepeatU/ClampV
 }
 
+// One-shot fast-path flag: set to 1 once BindlessRegistry finishes collecting the first 8 unique
+// `sem_miss` semantic names (or when BB_GPU_BINDLESS != 2), keeping steady-state overhead 0 ns.
+__attribute__((visibility("hidden"))) constinit uint32_t g_bindless_sem_miss_done = 0u;
+
 // Sealed from eboot.bin `0x0e553b0` (`Material_BindTextures`), `0x0e55c70` (`AddTextureEntry`),
 // `0x5360720` (semantic table), and `0x2166ad8` (`GXDevice::CreateShaderResourceView` vtable `0x535f460`, T# at `+0x10`):
 // extracts up to 12 real GPU texture base VAs + sRGB mask + UV0/1 scale + 4-group wrap sampler modes
-// from `resolvedMat + 0xb0`, and records per-gate failure counts into `ioDiag[8]`.
+// from `resolvedMat + 0xb0`, forwards raw 8-dword `T#` descriptors to `BindlessRegistry` for
+// self-sufficient TextureCache materialization, and records per-gate failure counts into `ioDiag[8]`.
 static inline void extractMaterialTexturesFromResolvedMat(
     const uint8_t* resolvedMat,
     uint64_t outTexAddrs[12],
@@ -738,6 +743,8 @@ static inline void extractMaterialTexturesFromResolvedMat(
     const uintptr_t expectedSrvVtbl = GX_VMA(gx_csm::kVmaVtblCgShaderResourceView);
     using GetPtrFn = const uint8_t* (GX_SYSV_ABI *)(void*);
     uint8_t groupWrapSetMask = 0u;
+    uint32_t collectedTSharps[12][8];
+    uint32_t collectedTSharpCount = 0u;
 
     for (size_t i = 0u; i < count; ++i) {
         const uint8_t* entry = base + i * gx_csm::kMatTexEntryStride;
@@ -750,6 +757,23 @@ static inline void extractMaterialTexturesFromResolvedMat(
         const int dstIdx = mapTextureSemanticToMatSlot(semName, texType, psSlot);
         if (dstIdx < 0) {
             ++ioDiag[2]; // sem_miss
+            if (__atomic_load_n(&g_bindless_sem_miss_done, __ATOMIC_RELAXED) == 0u) {
+                char ascii[48];
+                size_t n = 0u;
+                if (isSaneGuestPtr(semName) && semName[0] != 0u) {
+                    while (n + 1u < sizeof(ascii) && semName[n] != 0u) {
+                        const uint16_t ch = static_cast<uint16_t>(semName[n]);
+                        ascii[n++] = (ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?';
+                    }
+                    ascii[n] = '\0';
+                } else {
+                    ascii[0] = '<'; ascii[1] = 'n'; ascii[2] = 'u'; ascii[3] = 'l';
+                    ascii[4] = 'l'; ascii[5] = '>'; ascii[6] = '\0';
+                }
+                if (gx_direct_vk::BindlessNoteSemMiss(ascii, texType, psSlot) != 0) {
+                    __atomic_store_n(&g_bindless_sem_miss_done, 1u, __ATOMIC_RELAXED);
+                }
+            }
             continue;
         }
         const uint8_t wrapU = entry[gx_csm::kMatTexEntryWrapUOffset];
@@ -835,6 +859,14 @@ static inline void extractMaterialTexturesFromResolvedMat(
         if (isSrgb) {
             outSrgbMask |= static_cast<uint16_t>(1u << dstIdx);
         }
+        if (collectedTSharpCount < 12u) {
+            std::memcpy(collectedTSharps[collectedTSharpCount],
+                        srv + gx_csm::kCgSrvTSharpOffset, 32u);
+            ++collectedTSharpCount;
+        }
+    }
+    if (collectedTSharpCount > 0u) {
+        gx_direct_vk::BindlessNoteTexTSharps(&collectedTSharps[0][0], collectedTSharpCount);
     }
 }
 

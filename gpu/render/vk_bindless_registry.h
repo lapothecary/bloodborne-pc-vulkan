@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -27,13 +28,19 @@
 #include "textures/image.h"
 #include "vulkan/vk_common.h"
 
+namespace Core {
+class MemoryManager;
+} // namespace Core
+
 namespace VideoCore {
 struct Buffer;
+class TextureCache;
 } // namespace VideoCore
 
 namespace Vulkan {
 
 class Instance;
+class Runtime;
 class Scheduler;
 
 struct BindlessRegistrySnapshot {
@@ -54,6 +61,7 @@ struct BindlessRegistrySnapshot {
     u64 mat_tex_total = 0;
     u64 mat_tex_resolved = 0;
     u64 mat_tex_pending = 0;
+    u64 mat_tex_materialized = 0;
     std::array<u64, kTexExtractDiagCount> tex_extract_diag{};
     BindlessGbufAuditStats gbuf_audit{};
 };
@@ -90,6 +98,15 @@ public:
     /// otherwise overwrites with fallback slot 0 and quarantines until `gpu_timeline` completes.
     static void UnregisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept;
 
+    /// Caches raw 8-dword GCN `T#` descriptors extracted from `GXFlverMaterial` SRVs on CPU 1 so
+    /// CPU 3 can self-sufficiently materialize pending textures through `TextureCache` (Module 3).
+    static void NoteMaterialTexTSharpsGlobal(const u32* tsharps_8dw, u32 count) noexcept;
+
+    /// Records the first 8 unique `sem_miss` semantic names in `BB_GPU_BINDLESS=2` (one-shot audit).
+    /// Returns true once the sample table is full (or when not in DryRunAudit mode).
+    [[nodiscard]] static bool NoteSemMissNameGlobal(const char* name, u32 tex_type,
+                                                    s32 ps_slot) noexcept;
+
     /// Exact `(guest_addr, is_srgb)` lookup for currently-resident sampled 2D texture slot.
     [[nodiscard]] u32 LookupTextureSlot(VAddr guest_addr, bool is_srgb) const noexcept;
 
@@ -115,6 +132,12 @@ public:
     // ------------------------------------------------------------------------
     // Per-submission maintenance (strictly outside RenderPass on CPU 3)
     // ------------------------------------------------------------------------
+
+    /// Self-sufficient CPU 3 materialization of pending material textures via `TextureCache`
+    /// (called in `Rasterizer::OnSubmit()` outside RenderPass & outside `on_submit` callback).
+    /// Rate-limited to `max_per_tick` textures per submission so frame pacing stays smooth.
+    void MaterializePendingTextures(VideoCore::TextureCache& texture_cache, Runtime& runtime,
+                                    Core::MemoryManager* memory, u32 max_per_tick = 32u);
 
     void ProcessFrameMaintenance();
 
@@ -196,7 +219,20 @@ private:
     u64 stat_mat_tex_total_{0u};
     u64 stat_mat_tex_resolved_{0u};
     u64 stat_mat_tex_pending_{0u};
+    u64 stat_mat_tex_materialized_{0u};
     std::array<u64, kTexExtractDiagCount> tex_extract_diag_{};
+
+    BindlessPendingMaterializeQueue pending_materialize_;
+    std::atomic<bool> has_pending_materialize_{false};
+
+    struct SemMissSample {
+        std::string name;
+        u32 tex_type{0u};
+        s32 ps_slot{0};
+    };
+    static constexpr size_t kMaxSemMissSamples = 8u;
+    std::vector<SemMissSample> sem_miss_samples_;
+    mutable std::atomic<bool> sem_miss_logged_{false};
 
     struct SamplerSlotLiveHandles {
         vk::Sampler bound{};
