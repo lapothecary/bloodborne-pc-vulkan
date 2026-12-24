@@ -452,6 +452,9 @@ private:
     [[nodiscard]] bool AnyBitmap64k(VAddr addr, u64 size) const noexcept;
     void RetireOverlapping(VAddr addr, u64 size, bool clear_global_owned = true);
     void ReclaimCompleted() noexcept;
+    [[nodiscard]] std::unique_ptr<Buffer> CreateManagedBuffer(
+        VAddr addr, u64 vk_alloc_size, std::string_view debug_name, u64& batch_vram_usage,
+        u64 batch_vram_budget);
     void ClearMruFor(const Buffer* buf) noexcept;
     void UpdateMruEntry(VAddr base_addr, u64 alloc_size, const Buffer* buf,
                         u64 base_offset) noexcept;
@@ -491,6 +494,9 @@ private:
     u32 mru_hand{0};
     mutable std::shared_mutex entries_rw_mutex;
     bool mt_lock_enabled{false};
+    u64 device_local_cap_bytes{UINT64_MAX};
+    u64 live_device_local_bytes{0};
+    bool logged_low_vram_spillover{false};
     std::atomic<u64> atomic_map_erase_gen{1};
     std::atomic<u64> atomic_override_gen{1};
     std::atomic<u32> atomic_live_count{0};

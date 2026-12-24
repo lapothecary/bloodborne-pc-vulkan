@@ -198,6 +198,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
+| `BB_DIRECT_BUF_VRAM_MB` | =N: max DeviceLocal VRAM in MiB for DirectBuffers before spilling to system RAM (default 512 on <=4.5 GiB, 1024 on <=6.5 GiB, unlimited above) |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_MEMORY_ACCESS` | =1: shadPS4's direct memory access mode of the shader translator |
 | `BB_DIRECT_RING` | =1 / 0: compact DirectVulkan hardware-init & VGT ring packets (default follows BB_DIRECT_VULKAN) |

@@ -55,7 +55,7 @@ struct BufferAllocation {
 
     /// Creates the buffer (sparse ones bound to nothing yet); fills `out_info` for allocations.
     void Create(vk::BufferCreateInfo& create_info, MemoryType type, VmaAllocationInfo* out_info,
-                bool dedicated = false);
+                bool dedicated = false, MemoryType* out_actual_type = nullptr);
     void Destroy();
 
     vk::Device device;

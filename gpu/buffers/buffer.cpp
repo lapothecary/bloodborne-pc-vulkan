@@ -2,6 +2,7 @@
 #include "buffers/buffer.h"
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <numeric>
 
@@ -149,9 +150,11 @@ void BufferAllocation::Destroy() {
 }
 
 void BufferAllocation::Create(vk::BufferCreateInfo& create_info, MemoryType type,
-                              VmaAllocationInfo* out_info, bool dedicated) {
+                              VmaAllocationInfo* out_info, bool dedicated,
+                              MemoryType* out_actual_type) {
     const bool device_address =
         bool(create_info.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
+    MemoryType actual_type = type;
     if (type == MemoryType::Sparse) {
         buffer = CreateArena(device, allocator, create_info);
     } else {
@@ -159,11 +162,33 @@ void BufferAllocation::Create(vk::BufferCreateInfo& create_info, MemoryType type
             AllocationInfo(type, device_address, create_info.size, dedicated);
         const VkBufferCreateInfo vk_info = create_info;
         VkBuffer handle{};
-        const VkResult result =
+        VkResult result =
             vmaCreateBuffer(allocator, &vk_info, &alloc_info, &handle, &allocation, out_info);
+        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && type == MemoryType::DeviceLocal) {
+            static std::atomic<bool> spilled_once{false};
+            if (!spilled_once.exchange(true, std::memory_order_relaxed)) {
+                std::printf("Buffer allocation: VRAM budget full (%llu KiB) - spilling to "
+                            "system memory (HostUncached)\n",
+                            static_cast<unsigned long long>(create_info.size >> 10));
+            }
+            VmaAllocationCreateInfo fallback_info =
+                AllocationInfo(MemoryType::HostUncached, device_address, create_info.size,
+                               /*dedicated=*/false);
+            fallback_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+            allocation = VK_NULL_HANDLE;
+            handle = VK_NULL_HANDLE;
+            result = vmaCreateBuffer(allocator, &vk_info, &fallback_info, &handle, &allocation,
+                                     out_info);
+            if (result == VK_SUCCESS) {
+                actual_type = MemoryType::HostUncached;
+            }
+        }
         ASSERT_MSG(result == VK_SUCCESS, "buffer allocation: {}",
                    vk::to_string(vk::Result{result}));
         buffer = handle;
+    }
+    if (out_actual_type) {
+        *out_actual_type = actual_type;
     }
     if (device_address) {
         bda_addr = device.getBufferAddress({.buffer = buffer});
@@ -180,8 +205,8 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         .usage = AllFlags,
         .sharingMode = vk::SharingMode::eExclusive,
     };
-    // Arenas are read by the readback queue, and Stream/DeviceLocal/Sparse buffers are read by
-    // the dedicated Async Compute queue (buffers carry no DCC/tile compression on any GPU).
+    // Arenas are read by the readback queue, and Stream/DeviceLocal/HostUncached/Sparse buffers
+    // are read by the dedicated Async Compute queue (buffers carry no DCC/tile compression).
     const u32 comp_family = instance.GetAsyncComputeQueueFamilyIndex() != Vulkan::Instance::NoFamily
                                 ? instance.GetAsyncComputeQueueFamilyIndex()
                                 : instance.GetReadbackQueueFamilyIndex();
@@ -191,14 +216,14 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         ((type == MemoryType::Sparse && instance.GetReadbackQueue()) ||
          (instance.GetAsyncComputeQueue() &&
           (type == MemoryType::Sparse || type == MemoryType::Stream ||
-           type == MemoryType::DeviceLocal)));
+           type == MemoryType::DeviceLocal || type == MemoryType::HostUncached)));
     if (share_with_compute) {
         create_info.sharingMode = vk::SharingMode::eConcurrent;
         create_info.queueFamilyIndexCount = u32(families.size());
         create_info.pQueueFamilyIndices = families.data();
     }
     VmaAllocationInfo alloc_info{};
-    buffer.Create(create_info, type, &alloc_info, dedicated);
+    buffer.Create(create_info, type, &alloc_info, dedicated, &mem_type);
 
     const auto device = instance.GetDevice();
     if (debug_name.empty()) {

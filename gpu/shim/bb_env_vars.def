@@ -203,6 +203,7 @@ BB_ENV(BB_CORE_RESERVE, TUNING, "=0 / 1: keep the game's threads off a reserved 
 BB_ENV(BB_DEAD_IMAGES, TUNING, "=0: images of freed memory left to the collector instead of dropped on the GPU thread")
 BB_ENV(BB_DEAD_IMAGES_LATE, TUNING, "set: dead images dropped at the frame's end only, as before")
 BB_ENV(BB_DETILE_SKIPPED, TUNING, "=1: texture levels the quality setting leaves out are still detiled and read")
+BB_ENV(BB_DIRECT_BUF_VRAM_MB, TUNING, "=N: max DeviceLocal VRAM in MiB for DirectBuffers before spilling to system RAM (default 512 on <=4.5 GiB, 1024 on <=6.5 GiB, unlimited above)")
 BB_ENV(BB_DIRECT_IMPORT_LOCKED, TUNING, "=1: direct memory imports under the lock")
 BB_ENV(BB_DIRECT_MEMORY_ACCESS, TUNING, "=1: shadPS4's direct memory access mode of the shader translator")
 BB_ENV(BB_DIRECT_RING, TUNING, "=1 / 0: compact DirectVulkan hardware-init & VGT ring packets (default follows BB_DIRECT_VULKAN)")
