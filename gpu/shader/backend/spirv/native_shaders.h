@@ -23,6 +23,19 @@ namespace Shader::Backend::SPIRV {
 [[nodiscard]] bool IsNativeProxySafeShader(u64 pgm_hash) noexcept;
 [[nodiscard]] u32 NativeShadersMinIdx() noexcept;
 [[nodiscard]] u32 NativeShadersMaxIdx() noexcept;
+[[nodiscard]] u32 NativeShadersSkipMinIdx() noexcept;
+[[nodiscard]] u32 NativeShadersSkipMaxIdx() noexcept;
+
+/// Live Developer Debug bisection & introspection over `kNativeRegistry` (0-based indices;
+/// `0xFFFFFFFFu` disables skip range). Changing settings bumps `NativeShaderBisectEpoch()` so
+/// `PipelineCache` performs a safe GPU-idle flush at the next frame boundary (0 restarts).
+[[nodiscard]] u32 NativeShaderRegistryCount() noexcept;
+[[nodiscard]] bool GetNativeShaderEntryInfo(u32 idx_0based, u64& out_hash,
+                                            const char*& out_label) noexcept;
+void SetLiveNativeShaderBisect(bool enabled, u32 skip_min_0based, u32 skip_max_0based) noexcept;
+void GetLiveNativeShaderBisect(bool& out_enabled, u32& out_skip_min_0based,
+                               u32& out_skip_max_0based) noexcept;
+[[nodiscard]] u64 NativeShaderBisectEpoch() noexcept;
 
 /// Looks up `pgm_hash` in the native shader registry, verifies that all Input/Output Locations,
 /// interpolation modes, and DescriptorSet/Binding types match `ref_spv` (post-HwInterp), rebases

@@ -301,7 +301,29 @@ void* g_orig_trampolines[kMaxEntries]{};
 std::atomic<GameEngineMode> g_mode{GameEngineMode::Off};
 std::atomic<int> g_range_min{0};
 std::atomic<int> g_range_max{0};
+std::atomic<int> g_skip_min{-1};
+std::atomic<int> g_skip_max{-1};
+std::atomic<std::uint32_t> g_disabled_mod_mask{0u};
 std::atomic<std::size_t> g_installed_count{0};
+
+constexpr const char* kGeModuleNames[] = {
+    "01_AdhocAndGxPool",
+    "02_GraphicsAndLocation",
+    "03_MenuAndMisc",
+    "04_ClothAndHavokWorld",
+    "05_MoveMapAndWorldChr",
+};
+constexpr std::size_t kGeModuleCount = sizeof(kGeModuleNames) / sizeof(kGeModuleNames[0]);
+
+int FindGeModuleIndex(const char* mod_name) noexcept {
+    if (!mod_name) return -1;
+    for (std::size_t m = 0; m < kGeModuleCount; ++m) {
+        if (std::strcmp(mod_name, kGeModuleNames[m]) == 0) {
+            return static_cast<int>(m);
+        }
+    }
+    return -1;
+}
 bool g_site2_expanded = false;
 std::uint32_t g_auto_gx_extra = 0u;
 
@@ -385,11 +407,22 @@ void RefreshLiveFlagsLocked(const char* env_mods) noexcept {
     const bool master = (mode != GameEngineMode::Off);
     const int lo = g_range_min.load(std::memory_order_relaxed);
     const int hi = g_range_max.load(std::memory_order_relaxed);
+    const int skip_lo = g_skip_min.load(std::memory_order_relaxed);
+    const int skip_hi = g_skip_max.load(std::memory_order_relaxed);
+    const std::uint32_t dis_mask = g_disabled_mod_mask.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < kEntryCount; ++i) {
         const bool in_range = (static_cast<int>(i) >= lo && static_cast<int>(i) <= hi);
         const bool mod_ok =
             env_mods ? MatchesModuleFilter(kEntriesStorage[i].module_name, env_mods) : true;
-        const u8 val = (master && g_entry_installed[i] && in_range && mod_ok) ? 1u : 0u;
+        const bool skipped_rng =
+            (skip_lo >= 0 && static_cast<int>(i) >= skip_lo && static_cast<int>(i) <= skip_hi);
+        const int mod_idx = FindGeModuleIndex(kEntriesStorage[i].module_name);
+        const bool mod_dis =
+            (mod_idx >= 0) && (((dis_mask >> static_cast<unsigned>(mod_idx)) & 1u) != 0u);
+        const u8 val =
+            (master && g_entry_installed[i] && in_range && mod_ok && !skipped_rng && !mod_dis)
+                ? 1u
+                : 0u;
         __atomic_store_n(&g_live_flag_page[i], val, __ATOMIC_RELEASE);
     }
     auto is_vma_active = [](std::uint64_t vma) noexcept -> bool {
@@ -833,6 +866,46 @@ void SetActiveRange(int min_idx, int max_idx) noexcept {
 void GetActiveRange(int& out_min_idx, int& out_max_idx) noexcept {
     out_min_idx = g_range_min.load(std::memory_order_relaxed);
     out_max_idx = g_range_max.load(std::memory_order_relaxed);
+}
+
+void SetLiveSkipRange(int skip_min_0based, int skip_max_0based) noexcept {
+    const int last = kEntryCount > 0u ? static_cast<int>(kEntryCount) - 1 : 0;
+    int lo = skip_min_0based;
+    int hi = skip_max_0based;
+    if (lo < 0 || hi < 0 || kEntryCount == 0u) {
+        lo = -1;
+        hi = -1;
+    } else {
+        lo = std::clamp(lo, 0, last);
+        hi = std::clamp(hi, lo, last);
+    }
+    std::lock_guard<std::mutex> lk(g_state_mutex);
+    g_skip_min.store(lo, std::memory_order_relaxed);
+    g_skip_max.store(hi, std::memory_order_relaxed);
+    RefreshLiveFlagsLocked(GetEngineEnv("BB_GAME_ENGINE_MODULES", "BB_CPU1_EXP_MODULES"));
+}
+
+void GetLiveSkipRange(int& out_skip_min_0based, int& out_skip_max_0based) noexcept {
+    out_skip_min_0based = g_skip_min.load(std::memory_order_relaxed);
+    out_skip_max_0based = g_skip_max.load(std::memory_order_relaxed);
+}
+
+void SetLiveDisabledModuleMask(std::uint32_t mask) noexcept {
+    std::lock_guard<std::mutex> lk(g_state_mutex);
+    g_disabled_mod_mask.store(mask, std::memory_order_relaxed);
+    RefreshLiveFlagsLocked(GetEngineEnv("BB_GAME_ENGINE_MODULES", "BB_CPU1_EXP_MODULES"));
+}
+
+std::uint32_t GetLiveDisabledModuleMask() noexcept {
+    return g_disabled_mod_mask.load(std::memory_order_relaxed);
+}
+
+std::size_t ModuleCount() noexcept {
+    return kGeModuleCount;
+}
+
+const char* ModuleName(std::size_t mod_idx) noexcept {
+    return (mod_idx < kGeModuleCount) ? kGeModuleNames[mod_idx] : "";
 }
 
 std::size_t EntryCount() noexcept {

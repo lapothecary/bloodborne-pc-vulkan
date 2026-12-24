@@ -186,6 +186,12 @@ public:
     /// Closes the pipeline cache on disk (writes what is pending).
     void Sync();
 
+    /// Checks whether the Developer Debug Native Shader bisector epoch changed and, if so,
+    /// performs a crash-safe GPU-idle + worker-drained cache flush (retiring old pipelines and
+    /// programs instead of freeing them immediately so concurrent GXWorkers can never hit UAF).
+    /// Returns true when a flush occurred. Cost when unchanged: 1 relaxed atomic load (0.000 ms).
+    bool FlushForLiveShaderBisect();
+
     /// Makes what the GPU wrote over a range readable by the CPU (the rasterizer's ReadMemory):
     /// for programs the game copies into place with the GPU.
     void SetProgramMemorySync(std::function<void(VAddr, u64)> sync) {
@@ -334,6 +340,10 @@ private:
     Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     std::vector<std::unique_ptr<Shader::Info>> retired_info_templates;
+    std::vector<std::unique_ptr<GraphicsPipeline>> retired_bisect_graphics;
+    std::vector<std::unique_ptr<ComputePipeline>> retired_bisect_computes;
+    std::vector<std::unique_ptr<Program>> retired_bisect_programs;
+    u64 seen_native_bisect_epoch = 0u;
     std::function<void(VAddr, u64)> program_memory_sync;
     std::function<void(VAddr, u64)> program_write_sync;
     /// Program addresses synchronized without making them whole, and when (GPU command thread).

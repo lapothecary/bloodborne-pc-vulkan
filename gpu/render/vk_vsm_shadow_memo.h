@@ -78,6 +78,16 @@ public:
     /// Flushes any open pending face, depth clear, and deferred color clears in exact stream order.
     void FlushAll(Rasterizer& rasterizer, const char* reason = "flush");
 
+    /// Invalidates all cached shadow face recordings (e.g. on live shader bisection flush).
+    void InvalidateAll() noexcept {
+        for (auto& f : faces) {
+            f.valid = false;
+        }
+        for (auto& l : scratch_links) {
+            l.valid = false;
+        }
+    }
+
 private:
     struct VsmTargetKey {
         bool valid = false;

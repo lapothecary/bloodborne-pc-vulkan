@@ -2,7 +2,9 @@
 // bb_vulkan: Golden Engine C++20 Native GX Bridge
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace BbGoldenEngine {
 
@@ -66,5 +68,26 @@ std::uint32_t GetShaderManifestCount() noexcept;
 /// True only when all 6 cooperative dantelion_gx functions required for >6 extra GXWorkers
 /// (0x2194580, 0x21b7050, 0x21b7e10, 0x21b8140, 0x21b8710, 0x21b8af0) are actively hooked.
 bool IsGxExtraWorkersReady() noexcept;
+
+/// In-game GX (dantelion_gx) Bisector config persisted to `gx_bisect.cfg` beside `bbport.ini`
+/// so Windows & Linux users can bisect GX modules/functions without Python scripts.
+struct GxBisectConfig {
+    bool enabled = false;
+    bool all_off = false;
+    std::uint32_t disabled_mod_mask = 0u; ///< Bit i disables GetGxModuleName(i)
+    std::uint32_t skip_min_idx = 0u;      ///< 1-based inclusive skip start (0 = off)
+    std::uint32_t skip_max_idx = 0u;      ///< 1-based inclusive skip end (0 = off)
+};
+
+std::size_t GetGxEntryCount() noexcept;
+bool GetGxEntryInfo(std::size_t idx_0based, std::uint64_t& out_vma, std::uint32_t& out_size,
+                    const char*& out_name, const char*& out_module) noexcept;
+std::size_t GetGxModuleCount() noexcept;
+const char* GetGxModuleName(std::size_t mod_idx) noexcept;
+GxBisectConfig GetActiveGxBisectConfig() noexcept;
+GxBisectConfig LoadGxBisectConfig() noexcept;
+bool SaveGxBisectConfig(const GxBisectConfig& cfg) noexcept;
+void ClearGxBisectConfig() noexcept;
+std::string GetGxBisectConfigPath();
 
 } // namespace BbGoldenEngine

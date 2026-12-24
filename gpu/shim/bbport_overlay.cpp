@@ -32,6 +32,7 @@ extern "C" void runtime_wait_report(double frames);
 
 #include <SDL3/SDL.h>
 #include "../bbcoop_api.h"
+#include "bb_golden_engine.h"
 #include "bbport_chalice_catalog.h"
 #include "bbport_camera_follow.h"
 #include "bbport_coop_hud.h"
@@ -56,6 +57,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "game_engine/game_engine_menu.h"
 #include "game_engine/game_engine_movemap.h"
 #include "game_engine/game_engine_registry.h"
+#include "shader/backend/spirv/native_shaders.h"
 
 namespace Vulkan {
 void StartSfxFireDump(u32 duration_ms = 5000u) noexcept;
@@ -5282,6 +5284,561 @@ void DrawSettingsTabBody(bool& keep_open) {
                             two_sided, std::memory_order_relaxed);
                     }
                 }
+            }
+        }
+        ImGui::Spacing();
+        ImGui::SeparatorText(BbSettings::MenuText("Shader / PostFX / Engine Bisectors (Dev)",
+                                                  "Бисекция PostFX / Шейдеров / Модулей (Dev)"));
+        {
+            // (1) NativePostFX Live Sub-Pass Bisector (instant, 0 restarts, 0 crashes)
+            const u32 npfx_mask_now = s.dbg_npfx_disable_mask.load(std::memory_order_relaxed);
+            const int npfx_mcap_now = s.dbg_npfx_bloom_mip_cap.load(std::memory_order_relaxed);
+            const int npfx_async_now = s.dbg_npfx_async_bloom.load(std::memory_order_relaxed);
+            const int npfx_res_now = s.dbg_npfx_bloom_res.load(std::memory_order_relaxed);
+            const bool npfx_any =
+                (npfx_mask_now != 0u || npfx_mcap_now != 0 || npfx_async_now != 0 || npfx_res_now != 0);
+            if (npfx_any) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
+            }
+            const bool open_npfx = ImGui::TreeNode(
+                "npfx_bisect_node", "%s%s",
+                BbSettings::MenuText("NativePostFX Sub-Pass Bisector (Live, 0 restarts)",
+                                     "Бисекция подпроходов NativePostFX (Живая, без перезапуска)"),
+                npfx_any ? " [ACTIVE]" : "");
+            if (npfx_any) {
+                ImGui::PopStyleColor();
+            }
+            if (open_npfx) {
+                u32 mask = npfx_mask_now;
+                auto bit_cb = [&](const char* en, const char* ru, u32 bit, bool same_line) {
+                    if (same_line) ImGui::SameLine(260.0f);
+                    bool v = ((mask >> bit) & 1u) != 0u;
+                    if (ImGui::Checkbox(BbSettings::MenuText(en, ru), &v)) {
+                        if (v) mask |= (1u << bit);
+                        else mask &= ~(1u << bit);
+                        s.dbg_npfx_disable_mask.store(mask, std::memory_order_relaxed);
+                    }
+                };
+                bit_cb("Skip Bloom", "Выкл Bloom", 0u, false);
+                bit_cb("Skip DoF", "Выкл DoF", 1u, true);
+                bit_cb("Skip Motion Blur", "Выкл Motion Blur", 2u, false);
+                bit_cb("Skip Auto-Exposure", "Выкл Auto-Exposure", 3u, true);
+                bit_cb("Skip 3D LUT", "Выкл 3D LUT", 4u, false);
+                bit_cb("Skip 3-in-1 Fusion", "Выкл 3-в-1 Fusion", 5u, true);
+                bit_cb("Skip Vignette", "Выкл Vignette", 6u, false);
+                bit_cb("Skip Chromatic Aberr.", "Выкл Хром. аберр.", 7u, true);
+                bit_cb("Skip True Black", "Выкл True Black", 8u, false);
+                bit_cb("Skip Fire Heat Haze", "Выкл Марево огня", 9u, true);
+                bit_cb("Sync Bloom: Raw HDR In", "Sync Bloom: Raw HDR", 10u, false);
+                bit_cb("Disable Bloom LDS Blur", "Выкл Bloom LDS Blur", 11u, true);
+
+                int mcap = std::clamp(npfx_mcap_now, 0, 8);
+                ImGui::SetNextItemWidth(220.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("Bloom Mip Cap (0=Auto, 2..8)",
+                                                          "Лимит мипов Bloom (0=Авто, 2..8)"),
+                                     &mcap, 0, 8)) {
+                    if (mcap == 1) mcap = (npfx_mcap_now == 0) ? 2 : 0;
+                    s.dbg_npfx_bloom_mip_cap.store(mcap, std::memory_order_relaxed);
+                }
+                const char* async_labels[] = {
+                    BbSettings::MenuText("Auto (Win=Sync, Linux=Async)", "Авто (Win=Sync, Linux=Async)"),
+                    BbSettings::MenuText("Force Sync (Graphics Queue)", "Принудительно Sync (Graphics)"),
+                    BbSettings::MenuText("Force Async Compute", "Принудительно Async Compute"),
+                };
+                int aov = std::clamp(npfx_async_now, 0, 2);
+                ImGui::SetNextItemWidth(260.0f);
+                if (ImGui::Combo(BbSettings::MenuText("Bloom Queue Mode", "Очередь Bloom"),
+                                 &aov, async_labels, 3)) {
+                    s.dbg_npfx_async_bloom.store(aov, std::memory_order_relaxed);
+                }
+                const char* res_labels[] = {
+                    BbSettings::MenuText("Auto (Half-Res)", "Авто (Half-Res)"),
+                    BbSettings::MenuText("Force Quarter-Res (1/4)", "Принудительно Quarter-Res (1/4)"),
+                    BbSettings::MenuText("Force Half-Res (1/2)", "Принудительно Half-Res (1/2)"),
+                };
+                int rov = std::clamp(npfx_res_now, 0, 2);
+                ImGui::SetNextItemWidth(260.0f);
+                if (ImGui::Combo(BbSettings::MenuText("Bloom Pyramid Res", "Разрешение Bloom"),
+                                 &rov, res_labels, 3)) {
+                    s.dbg_npfx_bloom_res.store(rov, std::memory_order_relaxed);
+                }
+                if (ImGui::Button(BbSettings::MenuText("Reset PostFX Bisect", "Сбросить PostFX"))) {
+                    s.dbg_npfx_disable_mask.store(0u, std::memory_order_relaxed);
+                    s.dbg_npfx_bloom_mip_cap.store(0, std::memory_order_relaxed);
+                    s.dbg_npfx_async_bloom.store(0, std::memory_order_relaxed);
+                    s.dbg_npfx_bloom_res.store(0, std::memory_order_relaxed);
+                }
+                ImGui::SameLine();
+                static double npfx_copied_until = 0.0;
+                if (ImGui::Button(BbSettings::MenuText("Copy##npfx", "Копировать##npfx"))) {
+                    char clip[256];
+                    std::snprintf(clip, sizeof(clip),
+                                  "NativePostFX Bisect: disable_mask=0x%03x mip_cap=%d async=%d res=%d",
+                                  mask, mcap, aov, rov);
+                    ImGui::SetClipboardText(clip);
+                    npfx_copied_until = ImGui::GetTime() + 1.5;
+                }
+                if (ImGui::GetTime() < npfx_copied_until) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                       BbSettings::MenuText("Copied!", "Скопировано!"));
+                }
+                ImGui::TreePop();
+            }
+
+            // (2) Native Shaders Live Bisector (1..N, instant GPU-idle flush, 0 restarts)
+            bool ns_live_en = true;
+            u32 ns_live_min0 = 0xFFFFFFFFu, ns_live_max0 = 0xFFFFFFFFu;
+            Shader::Backend::SPIRV::GetLiveNativeShaderBisect(ns_live_en, ns_live_min0, ns_live_max0);
+            const int ns_total = static_cast<int>(Shader::Backend::SPIRV::NativeShaderRegistryCount());
+            const bool ns_any = (!ns_live_en || ns_live_min0 != 0xFFFFFFFFu);
+            if (ns_any) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
+            }
+            const bool open_ns = ImGui::TreeNode(
+                "native_shader_bisect_node", "%s (%d)%s",
+                BbSettings::MenuText("Native Shaders Bisector (Live, 0 restarts)",
+                                     "Бисекция нативных шейдеров (Живая, без перезапуска)"),
+                ns_total, ns_any ? " [ACTIVE]" : "");
+            if (ns_any) {
+                ImGui::PopStyleColor();
+            }
+            if (open_ns) {
+                static bool ns_draft_inited = false;
+                static int ns_dmin = 0;
+                static int ns_dmax = 0;
+                const int live_min1 = (ns_live_min0 == 0xFFFFFFFFu) ? 0 : int(ns_live_min0) + 1;
+                const int live_max1 = (ns_live_max0 == 0xFFFFFFFFu) ? 0 : int(ns_live_max0) + 1;
+                if (!ns_draft_inited) {
+                    ns_dmin = live_min1;
+                    ns_dmax = live_max1;
+                    ns_draft_inited = true;
+                }
+                auto apply_ns = [&](bool en, int mn1, int mx1) {
+                    if (mn1 <= 0 || mx1 <= 0 || ns_total <= 0) {
+                        Shader::Backend::SPIRV::SetLiveNativeShaderBisect(en, 0xFFFFFFFFu, 0xFFFFFFFFu);
+                        ns_dmin = 0;
+                        ns_dmax = 0;
+                    } else {
+                        mn1 = std::clamp(mn1, 1, ns_total);
+                        mx1 = std::clamp(mx1, mn1, ns_total);
+                        Shader::Backend::SPIRV::SetLiveNativeShaderBisect(en, u32(mn1 - 1), u32(mx1 - 1));
+                        ns_dmin = mn1;
+                        ns_dmax = mx1;
+                    }
+                };
+                bool en_cb = ns_live_en;
+                if (ImGui::Checkbox(BbSettings::MenuText(
+                                        "Enable Native GLSL Shaders (OFF = 100% PS4 GCN->SPIR-V)",
+                                        "Вкл нативные GLSL шейдеры (ВЫКЛ = 100% PS4 SPIR-V)"),
+                                    &en_cb)) {
+                    apply_ns(en_cb, ns_dmin, ns_dmax);
+                }
+                ImGui::TextDisabled(
+                    BbSettings::MenuText("Total: %d | Live Skip: %d..%d (release slider to apply)",
+                                         "Всего: %d | Активный пропуск: %d..%d (отпусти ползунок)"),
+                    ns_total, live_min1, live_max1);
+                const int hi = std::max(ns_total, 1);
+                ImGui::SetNextItemWidth(300.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("Skip Shader Min##ns", "Пропуск От##ns"),
+                                     &ns_dmin, 0, hi)) {
+                    if (ns_dmin == 0) ns_dmax = 0;
+                    else if (ns_dmax < ns_dmin) ns_dmax = ns_dmin;
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    apply_ns(ns_live_en, ns_dmin, ns_dmax);
+                }
+                ImGui::SetNextItemWidth(300.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("Skip Shader Max##ns", "Пропуск До##ns"),
+                                     &ns_dmax, 0, hi)) {
+                    if (ns_dmax == 0) ns_dmin = 0;
+                    else if (ns_dmin == 0) ns_dmin = 1;
+                    else if (ns_dmin > ns_dmax) ns_dmin = ns_dmax;
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    apply_ns(ns_live_en, ns_dmin, ns_dmax);
+                }
+                if (ImGui::Button("All (1..N)##ns") && ns_total > 0) apply_ns(ns_live_en, 1, ns_total);
+                ImGui::SameLine();
+                if (ImGui::Button("1st Half##ns") && ns_dmin >= 1 && ns_dmax > ns_dmin)
+                    apply_ns(ns_live_en, ns_dmin, ns_dmin + (ns_dmax - ns_dmin) / 2);
+                ImGui::SameLine();
+                if (ImGui::Button("2nd Half##ns") && ns_dmin >= 1 && ns_dmax > ns_dmin)
+                    apply_ns(ns_live_en, ns_dmin + (ns_dmax - ns_dmin) / 2 + 1, ns_dmax);
+                ImGui::SameLine();
+                if (ImGui::Button("-10##ns") && ns_dmin > 1) {
+                    const int v = std::max(1, ns_dmin - 10);
+                    apply_ns(ns_live_en, v, v);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("-1##ns") && ns_dmin > 1) apply_ns(ns_live_en, ns_dmin - 1, ns_dmin - 1);
+                ImGui::SameLine();
+                if (ImGui::Button("+1##ns") && ns_dmin < hi) {
+                    const int v = (ns_dmin <= 0) ? 1 : (ns_dmin + 1);
+                    apply_ns(ns_live_en, v, v);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("+10##ns") && ns_dmin < hi) {
+                    const int v = (ns_dmin <= 0) ? 1 : std::min(hi, ns_dmin + 10);
+                    apply_ns(ns_live_en, v, v);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Only Min##ns") && ns_dmin >= 1) apply_ns(ns_live_en, ns_dmin, ns_dmin);
+                ImGui::SameLine();
+                if (ImGui::Button("Reset##ns")) apply_ns(true, 0, 0);
+
+                if (ns_dmin >= 1 && ns_dmin <= ns_total) {
+                    u64 h1 = 0u, h2 = 0u;
+                    const char* l1 = "";
+                    const char* l2 = "";
+                    (void)Shader::Backend::SPIRV::GetNativeShaderEntryInfo(u32(ns_dmin - 1), h1, l1);
+                    ImGui::TextColored(ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
+                                       "#%d: %016llx  %s", ns_dmin,
+                                       static_cast<unsigned long long>(h1), l1);
+                    if (ns_dmax > ns_dmin && ns_dmax <= ns_total) {
+                        (void)Shader::Backend::SPIRV::GetNativeShaderEntryInfo(u32(ns_dmax - 1), h2, l2);
+                        ImGui::TextDisabled(".. #%d: %016llx  %s", ns_dmax,
+                                            static_cast<unsigned long long>(h2), l2);
+                    }
+                    static double ns_copied_until = 0.0;
+                    if (ImGui::Button(BbSettings::MenuText("Copy##ns", "Копировать##ns"))) {
+                        char clip[384];
+                        if (ns_dmax > ns_dmin && ns_dmax <= ns_total) {
+                            std::snprintf(clip, sizeof(clip),
+                                          "NativeShader Skip #%d..#%d (en=%d): #%d=%016llx (%s) .. #%d=%016llx (%s)",
+                                          ns_dmin, ns_dmax, ns_live_en ? 1 : 0, ns_dmin,
+                                          static_cast<unsigned long long>(h1), l1, ns_dmax,
+                                          static_cast<unsigned long long>(h2), l2);
+                        } else {
+                            std::snprintf(clip, sizeof(clip),
+                                          "NativeShader Skip #%d (en=%d): hash=%016llx label=%s",
+                                          ns_dmin, ns_live_en ? 1 : 0,
+                                          static_cast<unsigned long long>(h1), l1);
+                        }
+                        ImGui::SetClipboardText(clip);
+                        ns_copied_until = ImGui::GetTime() + 1.5;
+                    }
+                    if (ImGui::GetTime() < ns_copied_until) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                           BbSettings::MenuText("Copied!", "Скопировано!"));
+                    }
+                }
+                ImGui::TreePop();
+            }
+
+            // (3) CPU 1 GameEngine Live Bisector (1..194, instant Zydis flag table, 0 restarts)
+            int ge_smin0 = -1, ge_smax0 = -1;
+            BbGameEngine::GetLiveSkipRange(ge_smin0, ge_smax0);
+            const u32 ge_dis_mods = BbGameEngine::GetLiveDisabledModuleMask();
+            const auto ge_mode = BbGameEngine::GetMode();
+            const int ge_total = static_cast<int>(BbGameEngine::EntryCount());
+            const bool ge_any = (ge_mode != BbGameEngine::GameEngineMode::NativeOpt ||
+                                 ge_smin0 >= 0 || ge_dis_mods != 0u);
+            if (ge_any) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
+            }
+            const bool open_ge = ImGui::TreeNode(
+                "ge_bisect_node", "%s (%d)%s",
+                BbSettings::MenuText("CPU 1 GameEngine Bisector (Live, 0 restarts)",
+                                     "Бисекция CPU 1 GameEngine (Живая, без перезапуска)"),
+                ge_total, ge_any ? " [ACTIVE]" : "");
+            if (ge_any) {
+                ImGui::PopStyleColor();
+            }
+            if (open_ge) {
+                const char* ge_modes[] = {"OFF (Stock eboot.bin)", "Mode 1 (1:1 Parity)",
+                                          "Mode 2 (NativeOpt)"};
+                int gm = static_cast<int>(ge_mode);
+                ImGui::SetNextItemWidth(240.0f);
+                if (ImGui::Combo(BbSettings::MenuText("GameEngine Mode", "Режим GameEngine"),
+                                 &gm, ge_modes, 3)) {
+                    BbGameEngine::SetMode(static_cast<BbGameEngine::GameEngineMode>(gm));
+                }
+                u32 dis = ge_dis_mods;
+                const std::size_t n_mods = BbGameEngine::ModuleCount();
+                for (std::size_t m = 0; m < n_mods; ++m) {
+                    if ((m & 1u) != 0u) ImGui::SameLine(280.0f);
+                    bool skip_m = ((dis >> m) & 1u) != 0u;
+                    char lbl[64];
+                    std::snprintf(lbl, sizeof(lbl), "Skip %s##gem%zu", BbGameEngine::ModuleName(m), m);
+                    if (ImGui::Checkbox(lbl, &skip_m)) {
+                        if (skip_m) dis |= (1u << m);
+                        else dis &= ~(1u << m);
+                        BbGameEngine::SetLiveDisabledModuleMask(dis);
+                    }
+                }
+                int gmin1 = (ge_smin0 >= 0) ? (ge_smin0 + 1) : 0;
+                int gmax1 = (ge_smax0 >= 0) ? (ge_smax0 + 1) : 0;
+                const int ghi = std::max(ge_total, 1);
+                bool ge_rng_ch = false;
+                ImGui::SetNextItemWidth(300.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("Skip Func Min##ge", "Пропуск От##ge"),
+                                     &gmin1, 0, ghi)) {
+                    if (gmin1 == 0) gmax1 = 0;
+                    else if (gmax1 < gmin1) gmax1 = gmin1;
+                    ge_rng_ch = true;
+                }
+                ImGui::SetNextItemWidth(300.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("Skip Func Max##ge", "Пропуск До##ge"),
+                                     &gmax1, 0, ghi)) {
+                    if (gmax1 == 0) gmin1 = 0;
+                    else if (gmin1 == 0) gmin1 = 1;
+                    else if (gmin1 > gmax1) gmin1 = gmax1;
+                    ge_rng_ch = true;
+                }
+                if (ImGui::Button("All (1..N)##ge") && ge_total > 0) {
+                    gmin1 = 1;
+                    gmax1 = ge_total;
+                    ge_rng_ch = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("1st Half##ge") && gmin1 >= 1 && gmax1 > gmin1) {
+                    gmax1 = gmin1 + (gmax1 - gmin1) / 2;
+                    ge_rng_ch = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("2nd Half##ge") && gmin1 >= 1 && gmax1 > gmin1) {
+                    gmin1 = gmin1 + (gmax1 - gmin1) / 2 + 1;
+                    ge_rng_ch = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("-10##ge") && gmin1 > 1) {
+                    gmin1 = std::max(1, gmin1 - 10);
+                    gmax1 = gmin1;
+                    ge_rng_ch = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("-1##ge") && gmin1 > 1) {
+                    --gmin1;
+                    gmax1 = gmin1;
+                    ge_rng_ch = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("+1##ge") && gmin1 < ghi) {
+                    gmin1 = (gmin1 <= 0) ? 1 : (gmin1 + 1);
+                    gmax1 = gmin1;
+                    ge_rng_ch = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("+10##ge") && gmin1 < ghi) {
+                    gmin1 = (gmin1 <= 0) ? 1 : std::min(ghi, gmin1 + 10);
+                    gmax1 = gmin1;
+                    ge_rng_ch = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Only Min##ge") && gmin1 >= 1) {
+                    gmax1 = gmin1;
+                    ge_rng_ch = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Reset##ge")) {
+                    gmin1 = 0;
+                    gmax1 = 0;
+                    ge_rng_ch = true;
+                    BbGameEngine::SetLiveDisabledModuleMask(0u);
+                    BbGameEngine::SetMode(BbGameEngine::GameEngineMode::NativeOpt);
+                }
+                if (ge_rng_ch) {
+                    if (gmin1 <= 0 || gmax1 <= 0) {
+                        BbGameEngine::SetLiveSkipRange(-1, -1);
+                    } else {
+                        BbGameEngine::SetLiveSkipRange(gmin1 - 1, gmax1 - 1);
+                    }
+                }
+                const auto* ge_entries = BbGameEngine::GetEntries();
+                if (ge_entries && gmin1 >= 1 && gmin1 <= ge_total) {
+                    const auto& e1 = ge_entries[gmin1 - 1];
+                    ImGui::TextColored(ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
+                                       "#%d: 0x%llx %s [%s]", gmin1,
+                                       static_cast<unsigned long long>(e1.vma), e1.name,
+                                       e1.module_name);
+                    if (gmax1 > gmin1 && gmax1 <= ge_total) {
+                        const auto& e2 = ge_entries[gmax1 - 1];
+                        ImGui::TextDisabled(".. #%d: 0x%llx %s [%s]", gmax1,
+                                            static_cast<unsigned long long>(e2.vma), e2.name,
+                                            e2.module_name);
+                    }
+                    static double ge_copied_until = 0.0;
+                    if (ImGui::Button(BbSettings::MenuText("Copy##ge", "Копировать##ge"))) {
+                        char clip[384];
+                        std::snprintf(clip, sizeof(clip),
+                                      "GameEngine Skip #%d..#%d (mode=%d dis_mods=0x%x): #%d=0x%llx %s [%s]",
+                                      gmin1, gmax1, static_cast<int>(BbGameEngine::GetMode()),
+                                      BbGameEngine::GetLiveDisabledModuleMask(), gmin1,
+                                      static_cast<unsigned long long>(e1.vma), e1.name,
+                                      e1.module_name);
+                        ImGui::SetClipboardText(clip);
+                        ge_copied_until = ImGui::GetTime() + 1.5;
+                    }
+                    if (ImGui::GetTime() < ge_copied_until) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                           BbSettings::MenuText("Copied!", "Скопировано!"));
+                    }
+                }
+                ImGui::TreePop();
+            }
+
+            // (4) GX Engine (dantelion_gx, 2,941 funcs / 8 modules, gx_bisect.cfg, applies on restart)
+            const auto gx_active = BbGoldenEngine::GetActiveGxBisectConfig();
+            const int gx_total = static_cast<int>(BbGoldenEngine::GetGxEntryCount());
+            if (gx_active.enabled) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
+            }
+            const bool open_gx = ImGui::TreeNode(
+                "gx_bisect_node", "%s (%d)%s",
+                BbSettings::MenuText("GX Modules & Functions Bisector (Next Restart)",
+                                     "Бисекция модулей и функций GX (после рестарта)"),
+                gx_total, gx_active.enabled ? " [ACTIVE ON THIS BOOT]" : "");
+            if (gx_active.enabled) {
+                ImGui::PopStyleColor();
+            }
+            if (open_gx) {
+                static bool gx_loaded = false;
+                static BbGoldenEngine::GxBisectConfig gx_draft{};
+                static double gx_saved_until = 0.0;
+                if (!gx_loaded) {
+                    gx_draft = BbGoldenEngine::LoadGxBisectConfig();
+                    gx_loaded = true;
+                }
+                if (gx_active.enabled) {
+                    ImGui::TextColored(
+                        ImVec4(1.0f, 0.85f, 0.35f, 1.0f),
+                        "Boot active: all_off=%d dis_mods=0x%x skip=%u..%u",
+                        gx_active.all_off ? 1 : 0, gx_active.disabled_mod_mask,
+                        gx_active.skip_min_idx, gx_active.skip_max_idx);
+                }
+                ImGui::TextDisabled(
+                    BbSettings::MenuText("Config: %s (delete file if a bisect crashes on boot)",
+                                         "Файл: %s (удали файл, если бисекция крашит запуск)"),
+                    BbGoldenEngine::GetGxBisectConfigPath().c_str());
+                ImGui::Checkbox(BbSettings::MenuText("Disable ALL GX Modules (Stock eboot.bin)",
+                                                     "Выкл ВСЕ модули GX (оригинальный eboot.bin)"),
+                                &gx_draft.all_off);
+                const std::size_t n_gx_mods = BbGoldenEngine::GetGxModuleCount();
+                for (std::size_t m = 0; m < n_gx_mods; ++m) {
+                    if ((m & 1u) != 0u) ImGui::SameLine(280.0f);
+                    bool skip_m = ((gx_draft.disabled_mod_mask >> m) & 1u) != 0u;
+                    char lbl[64];
+                    std::snprintf(lbl, sizeof(lbl), "Skip %s##gxm%zu",
+                                  BbGoldenEngine::GetGxModuleName(m), m);
+                    if (ImGui::Checkbox(lbl, &skip_m)) {
+                        if (skip_m) gx_draft.disabled_mod_mask |= (1u << m);
+                        else gx_draft.disabled_mod_mask &= ~(1u << m);
+                    }
+                }
+                int xmin = static_cast<int>(gx_draft.skip_min_idx);
+                int xmax = static_cast<int>(gx_draft.skip_max_idx);
+                const int xhi = std::max(gx_total, 1);
+                ImGui::SetNextItemWidth(300.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("Skip GX Min##gx", "Пропуск GX От##gx"),
+                                     &xmin, 0, xhi)) {
+                    if (xmin == 0) xmax = 0;
+                    else if (xmax < xmin) xmax = xmin;
+                }
+                ImGui::SetNextItemWidth(300.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("Skip GX Max##gx", "Пропуск GX До##gx"),
+                                     &xmax, 0, xhi)) {
+                    if (xmax == 0) xmin = 0;
+                    else if (xmin == 0) xmin = 1;
+                    else if (xmin > xmax) xmin = xmax;
+                }
+                if (ImGui::Button("All (1..N)##gx") && gx_total > 0) {
+                    xmin = 1;
+                    xmax = gx_total;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("1st Half##gx") && xmin >= 1 && xmax > xmin)
+                    xmax = xmin + (xmax - xmin) / 2;
+                ImGui::SameLine();
+                if (ImGui::Button("2nd Half##gx") && xmin >= 1 && xmax > xmin)
+                    xmin = xmin + (xmax - xmin) / 2 + 1;
+                ImGui::SameLine();
+                if (ImGui::Button("-10##gx") && xmin > 1) {
+                    xmin = std::max(1, xmin - 10);
+                    xmax = xmin;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("-1##gx") && xmin > 1) {
+                    --xmin;
+                    xmax = xmin;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("+1##gx") && xmin < xhi) {
+                    xmin = (xmin <= 0) ? 1 : (xmin + 1);
+                    xmax = xmin;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("+10##gx") && xmin < xhi) {
+                    xmin = (xmin <= 0) ? 1 : std::min(xhi, xmin + 10);
+                    xmax = xmin;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Only Min##gx") && xmin >= 1) xmax = xmin;
+                gx_draft.skip_min_idx = static_cast<u32>(std::max(0, xmin));
+                gx_draft.skip_max_idx = static_cast<u32>(std::max(0, xmax));
+
+                if (xmin >= 1 && xmin <= gx_total) {
+                    u64 v1 = 0u, v2 = 0u;
+                    u32 sz1 = 0u, sz2 = 0u;
+                    const char* n1 = "";
+                    const char* m1 = "";
+                    const char* n2 = "";
+                    const char* m2 = "";
+                    BbGoldenEngine::GetGxEntryInfo(std::size_t(xmin - 1), v1, sz1, n1, m1);
+                    ImGui::TextColored(ImVec4(0.85f, 0.92f, 1.0f, 1.0f),
+                                       "#%d: 0x%llx %s (%u B) [%s]", xmin,
+                                       static_cast<unsigned long long>(v1), n1, sz1, m1);
+                    if (xmax > xmin && xmax <= gx_total) {
+                        BbGoldenEngine::GetGxEntryInfo(std::size_t(xmax - 1), v2, sz2, n2, m2);
+                        ImGui::TextDisabled(".. #%d: 0x%llx %s [%s]", xmax,
+                                            static_cast<unsigned long long>(v2), n2, m2);
+                    }
+                }
+                if (ImGui::Button(BbSettings::MenuText("Save (Apply on Next Restart)",
+                                                       "Сохранить (применится после рестарта)"))) {
+                    gx_draft.enabled = (gx_draft.all_off || gx_draft.disabled_mod_mask != 0u ||
+                                        gx_draft.skip_min_idx >= 1u);
+                    BbGoldenEngine::SaveGxBisectConfig(gx_draft);
+                    gx_saved_until = ImGui::GetTime() + 2.5;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button(BbSettings::MenuText("Reset & Delete File##gx",
+                                                       "Сбросить и удалить файл##gx"))) {
+                    gx_draft = {};
+                    BbGoldenEngine::ClearGxBisectConfig();
+                    gx_saved_until = ImGui::GetTime() + 2.5;
+                }
+                ImGui::SameLine();
+                static double gx_copied_until = 0.0;
+                if (ImGui::Button(BbSettings::MenuText("Copy##gx", "Копировать##gx"))) {
+                    char clip[384];
+                    u64 v1 = 0u;
+                    u32 sz1 = 0u;
+                    const char* n1 = "";
+                    const char* m1 = "";
+                    if (xmin >= 1 && xmin <= gx_total) {
+                        BbGoldenEngine::GetGxEntryInfo(std::size_t(xmin - 1), v1, sz1, n1, m1);
+                    }
+                    std::snprintf(clip, sizeof(clip),
+                                  "GX Bisect: all_off=%d dis_mods=0x%x skip=%d..%d (#%d=0x%llx %s [%s])",
+                                  gx_draft.all_off ? 1 : 0, gx_draft.disabled_mod_mask, xmin, xmax,
+                                  xmin, static_cast<unsigned long long>(v1), n1, m1);
+                    ImGui::SetClipboardText(clip);
+                    gx_copied_until = ImGui::GetTime() + 1.5;
+                }
+                if (ImGui::GetTime() < gx_saved_until) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                       BbSettings::MenuText("Saved! Restart game.",
+                                                            "Сохранено! Перезапусти игру."));
+                } else if (ImGui::GetTime() < gx_copied_until) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                       BbSettings::MenuText("Copied!", "Скопировано!"));
+                }
+                ImGui::TreePop();
             }
         }
         ImGui::Spacing();

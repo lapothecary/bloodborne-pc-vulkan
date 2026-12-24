@@ -550,6 +550,14 @@ struct Values {
     std::atomic<std::uint16_t> dbg_sel_local_max_res{0};
     std::atomic<std::uint8_t> dbg_sel_csm_cull{0xFF};
     std::atomic<std::uint8_t> dbg_sel_local_cull{0xFF};
+    // Live NativePostFX Sub-Pass Bisector (Insert -> Developer Debug only; 0 overhead when OFF).
+    // Bitmask bits: 0=Bloom, 1=DoF, 2=MotionBlur, 3=AutoExp, 4=Lut3D, 5=FusedPostFX,
+    //               6=Vignette, 7=CA, 8=TrueBlack, 9=FireHeatHaze, 10=ForceSyncBloomRawHdr,
+    //               11=DisableBloomLdsBlur.
+    std::atomic<std::uint32_t> dbg_npfx_disable_mask{0};
+    std::atomic<int> dbg_npfx_bloom_mip_cap{0}; ///< 0=Auto, 2..8=Cap pyramid mips
+    std::atomic<int> dbg_npfx_async_bloom{0};   ///< 0=Auto, 1=ForceSync, 2=ForceAsync
+    std::atomic<int> dbg_npfx_bloom_res{0};     ///< 0=Auto, 1=ForceQuarter, 2=ForceHalf
     /// Camera Motion Blur (world/background blur on camera turn, FPS-normalized):
     /// 0 = Off, 1 = Low, 2 = Default (PS4 30-FPS parity), 3 = High.
     std::atomic<int> motion_blur_camera{2};

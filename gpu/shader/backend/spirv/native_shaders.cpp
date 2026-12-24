@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -844,11 +845,35 @@ u32 ParseEnvU32(const char* name, u32 def) noexcept {
     return (end && end != v) ? static_cast<u32>(val) : def;
 }
 
+std::atomic<bool> g_live_env_inited{false};
+std::atomic<bool> g_live_native_enabled{true};
+std::atomic<u32> g_live_skip_min{0xFFFFFFFFu};
+std::atomic<u32> g_live_skip_max{0xFFFFFFFFu};
+std::atomic<u64> g_live_bisect_epoch{0u};
+
+void EnsureLiveNativeShaderEnvInit() noexcept {
+    if (g_live_env_inited.load(std::memory_order_acquire)) {
+        return;
+    }
+    static std::mutex s_init_mutex;
+    std::scoped_lock lk{s_init_mutex};
+    if (g_live_env_inited.load(std::memory_order_relaxed)) {
+        return;
+    }
+    g_live_native_enabled.store(ParseEnvFlag("BB_NATIVE_SHADERS", true),
+                                std::memory_order_relaxed);
+    g_live_skip_min.store(ParseEnvU32("BB_NATIVE_SHADER_SKIP_MIN", 0xFFFFFFFFu),
+                          std::memory_order_relaxed);
+    g_live_skip_max.store(ParseEnvU32("BB_NATIVE_SHADER_SKIP_MAX", 0xFFFFFFFFu),
+                          std::memory_order_relaxed);
+    g_live_env_inited.store(true, std::memory_order_release);
+}
+
 } // namespace
 
 bool NativeShadersEnabled() noexcept {
-    static const bool enabled = ParseEnvFlag("BB_NATIVE_SHADERS", true);
-    return enabled;
+    EnsureLiveNativeShaderEnvInit();
+    return g_live_native_enabled.load(std::memory_order_relaxed);
 }
 
 u32 NativeShadersMinIdx() noexcept {
@@ -1532,13 +1557,61 @@ bool InjectFragmentMotionRg32ui(std::vector<u32>& spv) {
 } // namespace
 
 u32 NativeShadersSkipMinIdx() noexcept {
-    static const u32 skip_min = ParseEnvU32("BB_NATIVE_SHADER_SKIP_MIN", 0xFFFFFFFFu);
-    return skip_min;
+    EnsureLiveNativeShaderEnvInit();
+    return g_live_skip_min.load(std::memory_order_relaxed);
 }
 
 u32 NativeShadersSkipMaxIdx() noexcept {
-    static const u32 skip_max = ParseEnvU32("BB_NATIVE_SHADER_SKIP_MAX", 0xFFFFFFFFu);
-    return skip_max;
+    EnsureLiveNativeShaderEnvInit();
+    return g_live_skip_max.load(std::memory_order_relaxed);
+}
+
+u32 NativeShaderRegistryCount() noexcept {
+    return static_cast<u32>(kNativeRegistry.size());
+}
+
+bool GetNativeShaderEntryInfo(u32 idx_0based, u64& out_hash, const char*& out_label) noexcept {
+    if (idx_0based >= kNativeRegistry.size()) {
+        out_hash = 0u;
+        out_label = "";
+        return false;
+    }
+    out_hash = kNativeRegistry[idx_0based].pgm_hash;
+    out_label = kNativeRegistry[idx_0based].label;
+    return true;
+}
+
+void SetLiveNativeShaderBisect(bool enabled, u32 skip_min_0based, u32 skip_max_0based) noexcept {
+    EnsureLiveNativeShaderEnvInit();
+    const u32 n = static_cast<u32>(kNativeRegistry.size());
+    u32 lo = skip_min_0based;
+    u32 hi = skip_max_0based;
+    if (lo == 0xFFFFFFFFu || hi == 0xFFFFFFFFu || n == 0u) {
+        lo = 0xFFFFFFFFu;
+        hi = 0xFFFFFFFFu;
+    } else {
+        if (lo >= n) lo = n - 1u;
+        if (hi >= n) hi = n - 1u;
+        if (hi < lo) hi = lo;
+    }
+    const bool prev_en = g_live_native_enabled.exchange(enabled, std::memory_order_relaxed);
+    const u32 prev_lo = g_live_skip_min.exchange(lo, std::memory_order_relaxed);
+    const u32 prev_hi = g_live_skip_max.exchange(hi, std::memory_order_relaxed);
+    if (prev_en != enabled || prev_lo != lo || prev_hi != hi) {
+        g_live_bisect_epoch.fetch_add(1u, std::memory_order_release);
+    }
+}
+
+void GetLiveNativeShaderBisect(bool& out_enabled, u32& out_skip_min_0based,
+                               u32& out_skip_max_0based) noexcept {
+    EnsureLiveNativeShaderEnvInit();
+    out_enabled = g_live_native_enabled.load(std::memory_order_relaxed);
+    out_skip_min_0based = g_live_skip_min.load(std::memory_order_relaxed);
+    out_skip_max_0based = g_live_skip_max.load(std::memory_order_relaxed);
+}
+
+u64 NativeShaderBisectEpoch() noexcept {
+    return g_live_bisect_epoch.load(std::memory_order_acquire);
 }
 
 bool NativeShadersCustomRange() noexcept {

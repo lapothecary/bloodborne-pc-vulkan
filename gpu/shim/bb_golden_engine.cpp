@@ -30,6 +30,7 @@
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cpuid.h>
@@ -38,7 +39,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <string>
 #if !defined(_WIN32)
 #include <sched.h>
 #endif
@@ -65,6 +69,75 @@ std::atomic<std::uint32_t> g_csm_static_hooks_installed{0u};
 //   bit 3 = 0x21b8140, bit 4 = 0x21b8710, bit 5 = 0x21b8af0.
 // If BB_GX_SKIP_* or BB_GX_MODULES disables any one of them, auto_gx_extra cleanly falls back to 0.
 std::atomic<std::uint32_t> g_gx_extra_workers_hooks_installed{0u};
+BbGoldenEngine::GxBisectConfig g_active_gx_bisect_cfg{};
+
+constexpr std::array<const char*, 8> kGxModuleNames = {
+    "01_CoreGraphics2_GNM",
+    "02_GX_GraphicsFramework",
+    "05_Dantelion2_Resources",
+    "06_DeferredLightingAndAO",
+    "07_SFX_ParticleGpuRenderer",
+    "08_Dantelion2_Core_Util",
+    "10_SFX_Particle_Engine",
+    "12_Yebis2_PostFX_And_FD4",
+};
+
+int FindGxModuleBit(const char* mod_name) noexcept {
+    if (!mod_name) return -1;
+    for (std::size_t i = 0; i < kGxModuleNames.size(); ++i) {
+        if (std::strcmp(mod_name, kGxModuleNames[i]) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::filesystem::path ResolveGxBisectConfigPath() {
+    const char* env_cfg = std::getenv("BB_CONFIG");
+    if (env_cfg && env_cfg[0] != '\0') {
+        std::filesystem::path p(env_cfg);
+        if (p.has_parent_path()) {
+            return p.parent_path() / "gx_bisect.cfg";
+        }
+    }
+    return std::filesystem::path("gx_bisect.cfg");
+}
+
+BbGoldenEngine::GxBisectConfig ParseGxBisectConfigFile() noexcept {
+    BbGoldenEngine::GxBisectConfig cfg{};
+    try {
+        std::ifstream f(ResolveGxBisectConfigPath());
+        if (!f.is_open()) {
+            return cfg;
+        }
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = line.substr(0, eq);
+            const std::string v = line.substr(eq + 1);
+            const unsigned long val = std::strtoul(v.c_str(), nullptr, 0);
+            if (k == "enabled") {
+                cfg.enabled = (val != 0ul);
+            } else if (k == "all_off") {
+                cfg.all_off = (val != 0ul);
+            } else if (k == "disabled_mod_mask") {
+                cfg.disabled_mod_mask = static_cast<std::uint32_t>(val);
+            } else if (k == "skip_min_idx") {
+                cfg.skip_min_idx = static_cast<std::uint32_t>(val);
+            } else if (k == "skip_max_idx") {
+                cfg.skip_max_idx = static_cast<std::uint32_t>(val);
+            }
+        }
+    } catch (...) {
+        return {};
+    }
+    if (!cfg.enabled) {
+        return {};
+    }
+    return cfg;
+}
 } // namespace
 
 extern "C" {
@@ -1271,6 +1344,32 @@ void PatchImage(unsigned char* image, u64 size) {
     if (!env_mods) {
         env_mods = std::getenv("BBHOST_GX_MODULES");
     }
+    const char* const env_skip_min  = std::getenv("BB_GX_SKIP_MIN");
+    const char* const env_skip_max  = std::getenv("BB_GX_SKIP_MAX");
+    const char* const env_skip_mods = std::getenv("BB_GX_SKIP_MODS");
+    const bool has_cli_gx_env =
+        (env_mods && env_mods[0]) || (env_skip_min && env_skip_min[0]) ||
+        (env_skip_max && env_skip_max[0]) || (env_skip_mods && env_skip_mods[0]);
+    const char* const env_ignore_cfg = std::getenv("BB_GX_BISECT_IGNORE");
+    const bool ignore_cfg = (env_ignore_cfg && env_ignore_cfg[0] == '1');
+    g_active_gx_bisect_cfg = {};
+    if (!has_cli_gx_env && !ignore_cfg) {
+        g_active_gx_bisect_cfg = ParseGxBisectConfigFile();
+        if (g_active_gx_bisect_cfg.enabled) {
+            std::printf("[bb_vulkan] Golden Engine GX Bisect active from %s "
+                        "(all_off=%d, dis_mods=0x%x, skip_idx=%u..%u)\n",
+                        ResolveGxBisectConfigPath().string().c_str(),
+                        g_active_gx_bisect_cfg.all_off ? 1 : 0,
+                        g_active_gx_bisect_cfg.disabled_mod_mask,
+                        g_active_gx_bisect_cfg.skip_min_idx,
+                        g_active_gx_bisect_cfg.skip_max_idx);
+            std::fflush(stdout);
+            if (g_active_gx_bisect_cfg.all_off) {
+                BbSettings::SetNativePostFxPipelineAvailable(false);
+                return;
+            }
+        }
+    }
     if (env_mods && (std::strcmp(env_mods, "0") == 0 ||
                      std::strcmp(env_mods, "none") == 0 ||
                      std::strcmp(env_mods, "off") == 0)) {
@@ -1290,9 +1389,6 @@ void PatchImage(unsigned char* image, u64 size) {
         return;
     }
 
-    const char* const env_skip_min  = std::getenv("BB_GX_SKIP_MIN");
-    const char* const env_skip_max  = std::getenv("BB_GX_SKIP_MAX");
-    const char* const env_skip_mods = std::getenv("BB_GX_SKIP_MODS");
     const u64 skip_min = (env_skip_min && env_skip_min[0]) ? std::strtoull(env_skip_min, nullptr, 0) : 0ULL;
     const u64 skip_max = (env_skip_max && env_skip_max[0]) ? std::strtoull(env_skip_max, nullptr, 0) : 0ULL;
 
@@ -1303,7 +1399,22 @@ void PatchImage(unsigned char* image, u64 size) {
     bool native_postfx_hook_installed = false;
     for (std::size_t i = 0; i < kGXDecompiledFunctionCount; ++i) {
         const GXDecompiledFunctionEntry& e = kGXDecompiledFunctions[i];
-        if (!ShouldInstallEntry(e, size, skip_min, skip_max, env_skip_mods, env_mods)) {
+        bool skipped_by_cfg = false;
+        if (g_active_gx_bisect_cfg.enabled) {
+            const std::uint32_t idx_1 = static_cast<std::uint32_t>(i + 1u);
+            if (g_active_gx_bisect_cfg.skip_min_idx >= 1u &&
+                g_active_gx_bisect_cfg.skip_max_idx >= g_active_gx_bisect_cfg.skip_min_idx &&
+                idx_1 >= g_active_gx_bisect_cfg.skip_min_idx &&
+                idx_1 <= g_active_gx_bisect_cfg.skip_max_idx) {
+                skipped_by_cfg = true;
+            }
+            const int mbit = FindGxModuleBit(e.module_name);
+            if (mbit >= 0 &&
+                ((g_active_gx_bisect_cfg.disabled_mod_mask >> static_cast<unsigned>(mbit)) & 1u) != 0u) {
+                skipped_by_cfg = true;
+            }
+        }
+        if (skipped_by_cfg || !ShouldInstallEntry(e, size, skip_min, skip_max, env_skip_mods, env_mods)) {
             if (e.size >= 5 && e.vma < size && RedirectSkippedHostFnToGuest(e.func_ptr, image + e.vma, page)) {
                 ++redirected;
             }
@@ -1589,6 +1700,85 @@ bool ResolveGuestVma(std::uint64_t vma, HostSymbolMatch* out) noexcept {
 
 bool IsGxExtraWorkersReady() noexcept {
     return (g_gx_extra_workers_hooks_installed.load(std::memory_order_acquire) & 0x3Fu) == 0x3Fu;
+}
+
+std::size_t GetGxEntryCount() noexcept {
+    return kGXDecompiledFunctionCount;
+}
+
+bool GetGxEntryInfo(std::size_t idx_0based, std::uint64_t& out_vma, std::uint32_t& out_size,
+                    const char*& out_name, const char*& out_module) noexcept {
+    if (idx_0based >= kGXDecompiledFunctionCount) {
+        out_vma = 0u;
+        out_size = 0u;
+        out_name = "";
+        out_module = "";
+        return false;
+    }
+    const auto& e = kGXDecompiledFunctions[idx_0based];
+    out_vma = e.vma;
+    out_size = e.size;
+    out_name = e.name ? e.name : "";
+    out_module = e.module_name ? e.module_name : "";
+    return true;
+}
+
+std::size_t GetGxModuleCount() noexcept {
+    return kGxModuleNames.size();
+}
+
+const char* GetGxModuleName(std::size_t mod_idx) noexcept {
+    return (mod_idx < kGxModuleNames.size()) ? kGxModuleNames[mod_idx] : "";
+}
+
+GxBisectConfig GetActiveGxBisectConfig() noexcept {
+    return g_active_gx_bisect_cfg;
+}
+
+GxBisectConfig LoadGxBisectConfig() noexcept {
+    return ParseGxBisectConfigFile();
+}
+
+bool SaveGxBisectConfig(const GxBisectConfig& cfg) noexcept {
+    try {
+        const auto path = ResolveGxBisectConfigPath();
+        if (!cfg.enabled ||
+            (!cfg.all_off && cfg.disabled_mod_mask == 0u && cfg.skip_min_idx == 0u)) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            return true;
+        }
+        std::ofstream f(path, std::ios::trunc);
+        if (!f.is_open()) {
+            return false;
+        }
+        f << "# Bloodborne Vulkan In-Game GX Bisector (delete this file to reset)\n";
+        f << "enabled=1\n";
+        f << "all_off=" << (cfg.all_off ? 1 : 0) << "\n";
+        f << "disabled_mod_mask=" << cfg.disabled_mod_mask << "\n";
+        f << "skip_min_idx=" << cfg.skip_min_idx << "\n";
+        f << "skip_max_idx=" << cfg.skip_max_idx << "\n";
+        f.flush();
+        return bool(f);
+    } catch (...) {
+        return false;
+    }
+}
+
+void ClearGxBisectConfig() noexcept {
+    try {
+        std::error_code ec;
+        std::filesystem::remove(ResolveGxBisectConfigPath(), ec);
+    } catch (...) {
+    }
+}
+
+std::string GetGxBisectConfigPath() {
+    try {
+        return ResolveGxBisectConfigPath().string();
+    } catch (...) {
+        return "gx_bisect.cfg";
+    }
 }
 
 } // namespace BbGoldenEngine

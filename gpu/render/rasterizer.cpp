@@ -8028,6 +8028,16 @@ void Rasterizer::FinalizeDebugDrawBisectFrame() noexcept {
 
 void Rasterizer::NoteFrameStart() {
     FinalizeDebugDrawBisectFrame();
+    if (pipeline_cache.FlushForLiveShaderBisect()) {
+        if (stage_b_vertex_memo_keys) {
+            stage_b_vertex_memo_keys->fill(0ULL);
+        }
+        vertex_binds.memo_hit = nullptr;
+        if (vsm_shadow_memo) {
+            vsm_shadow_memo->InvalidateAll();
+        }
+        scheduler.GetDynamicState().Invalidate();
+    }
     g_draws_in_frame.store(0, std::memory_order_relaxed);
     g_mid_frame_flushed.store(false, std::memory_order_relaxed);
     frame_fx_mask_valid = false;

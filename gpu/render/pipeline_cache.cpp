@@ -291,6 +291,10 @@ public:
         }
         cv.notify_one();
     }
+    void WaitIdle() {
+        std::unique_lock lk{mutex};
+        idle_cv.wait(lk, [&] { return jobs.empty() && active_jobs == 0u; });
+    }
 
 private:
     void Run() {
@@ -307,14 +311,24 @@ private:
                 }
                 job = std::move(jobs.front());
                 jobs.pop_front();
+                ++active_jobs;
             }
             job();
+            {
+                std::scoped_lock lk{mutex};
+                --active_jobs;
+                if (jobs.empty() && active_jobs == 0u) {
+                    idle_cv.notify_all();
+                }
+            }
         }
     }
     std::mutex mutex;
     std::condition_variable cv;
+    std::condition_variable idle_cv;
     std::deque<std::function<void()>> jobs;
     std::vector<std::thread> workers;
+    size_t active_jobs = 0u;
     bool stop = false;
 };
 
@@ -796,12 +810,14 @@ PipelineCache::~PipelineCache() {
     // (fixes VUID-vkDestroyDevice-device-05137 in standalone --bake-shaders teardown).
     graphics_pipelines.clear();
     compute_pipelines.clear();
+    retired_bisect_graphics.clear();
+    retired_bisect_computes.clear();
     {
         const vk::Device dev = instance.GetDevice();
         std::unordered_set<VkShaderModule> destroyed;
-        destroyed.reserve(program_cache.size() * 2);
-        for (auto& [hash, prog] : program_cache) {
-            if (!prog) continue;
+        destroyed.reserve((program_cache.size() + retired_bisect_programs.size()) * 2);
+        auto destroy_prog_modules = [&](Program* prog) {
+            if (!prog) return;
             for (auto& mod : prog->modules) {
                 if (mod.module) {
                     const VkShaderModule raw = static_cast<VkShaderModule>(mod.module);
@@ -811,9 +827,80 @@ PipelineCache::~PipelineCache() {
                     mod.module = VK_NULL_HANDLE;
                 }
             }
+        };
+        for (auto& [hash, prog] : program_cache) {
+            destroy_prog_modules(prog.get());
+        }
+        for (auto& prog : retired_bisect_programs) {
+            destroy_prog_modules(prog.get());
         }
         program_cache.clear();
+        retired_bisect_programs.clear();
     }
+}
+
+bool PipelineCache::FlushForLiveShaderBisect() {
+    const u64 ep = Shader::Backend::SPIRV::NativeShaderBisectEpoch();
+    if (ep == seen_native_bisect_epoch) {
+        return false;
+    }
+    seen_native_bisect_epoch = ep;
+
+    EnsurePrewarmDone();
+    StopBackgroundAutoBake();
+    scheduler.Finish();
+    if (compiler) {
+        compiler->WaitIdle();
+    }
+    {
+        std::scoped_lock lk{async_spv_mutex};
+        for (auto& job : completed_spv_jobs) {
+            for (auto& bs : job->ctx.built_stages) {
+                if (bs.module) {
+                    instance.GetDevice().destroyShaderModule(bs.module);
+                    bs.module = VK_NULL_HANDLE;
+                }
+            }
+        }
+        completed_spv_jobs.clear();
+        pending_spv_jobs.clear();
+        has_completed_spv.store(false, std::memory_order_release);
+    }
+    pending_graphics.clear();
+    failed_spv_sigs.clear();
+
+    std::unique_lock prog_lk{programs_mutex};
+    std::unique_lock gr_lk{graphics_pipelines_mutex};
+    InvalidateFastSelect();
+    DirectShaders::ClearCachedPrograms();
+    last_graphics_pipeline = nullptr;
+
+    retired_bisect_graphics.reserve(retired_bisect_graphics.size() + graphics_pipelines.size());
+    for (auto it = graphics_pipelines.begin(); it != graphics_pipelines.end(); ++it) {
+        if (it.value()) retired_bisect_graphics.push_back(std::move(it.value()));
+    }
+    graphics_pipelines.clear();
+
+    retired_bisect_computes.reserve(retired_bisect_computes.size() + compute_pipelines.size());
+    for (auto it = compute_pipelines.begin(); it != compute_pipelines.end(); ++it) {
+        if (it.value()) retired_bisect_computes.push_back(std::move(it.value()));
+    }
+    compute_pipelines.clear();
+
+    retired_bisect_programs.reserve(retired_bisect_programs.size() + program_cache.size());
+    for (auto it = program_cache.begin(); it != program_cache.end(); ++it) {
+        if (it.value()) retired_bisect_programs.push_back(std::move(it.value()));
+    }
+    program_cache.clear();
+
+    bool en = true;
+    u32 smin = 0xFFFFFFFFu, smax = 0xFFFFFFFFu;
+    Shader::Backend::SPIRV::GetLiveNativeShaderBisect(en, smin, smax);
+    std::printf("[bb_vulkan] Live Native Shader Bisect flushed pipelines (enabled=%d, skip=%s)\n",
+                en ? 1 : 0,
+                (smin == 0xFFFFFFFFu) ? "none"
+                                      : fmt::format("{}..{}", smin + 1u, smax + 1u).c_str());
+    return true;
 }
 
 const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& sel, HwStage stage,

@@ -1511,7 +1511,11 @@ bool NativePostFx::EnsureBloomPyramid(u32 hdr_w, u32 hdr_h) {
         const char* env = std::getenv("BB_BLOOM_HALF_RES");
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
-    const bool use_half_res = s_allow_half_res && !instance.IsLowVramDevice();
+    const int dbg_bloom_res = BbSettings::Get().dbg_npfx_bloom_res.load(std::memory_order_relaxed);
+    const bool use_half_res =
+        (dbg_bloom_res == 2)
+            ? true
+            : ((dbg_bloom_res == 1) ? false : (s_allow_half_res && !instance.IsLowVramDevice()));
     const u32 div = use_half_res ? 2u : ((hdr_w > 1280u || hdr_h > 720u) ? 4u : 2u);
     const u32 base_w = std::max(hdr_w / div, 16u);
     const u32 base_h = std::max(hdr_h / div, 16u);
@@ -2776,7 +2780,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     scheduler.EndRendering();
 
     const auto& settings = BbSettings::Get();
-    const bool auto_exp_on = (args.flags & BbCp::DirectVk::kNativePostFlagAutoExposure) != 0u;
+    const u32 dbg_npfx_mask = settings.dbg_npfx_disable_mask.load(std::memory_order_relaxed);
+    if (dbg_npfx_mask & (1u << 4)) {
+        lut3d_active = false;
+        lut_view = *dummy_lut3d_view;
+    }
+    const bool auto_exp_on =
+        ((args.flags & BbCp::DirectVk::kNativePostFlagAutoExposure) != 0u) &&
+        ((dbg_npfx_mask & (1u << 3)) == 0u);
     const float ca_int_scale =
         std::clamp(settings.native_ca_intensity.load(std::memory_order_relaxed), 0.0f, 2.00f);
     const float ca_falloff =
@@ -2790,11 +2801,15 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     // Iosefka's Clinic ToneMapId=100 in Blood Moon m24_01_0002 or empty *_0100 GPARAMs)
     // misses its map entry and falls back to default.gparam (CA Enable=0, Lat=0.0).
     const bool ca_on =
-        (((args.flags & BbCp::DirectVk::kNativePostFlagCa) != 0u) && (ca_int_scale > 1e-4f)) ||
-        (user_ca_wanted && scene_has_depth);
-    const bool true_black_on = (args.flags & BbCp::DirectVk::kNativePostFlagTrueBlack) != 0u;
+        (((dbg_npfx_mask & (1u << 7)) == 0u) &&
+         ((((args.flags & BbCp::DirectVk::kNativePostFlagCa) != 0u) && (ca_int_scale > 1e-4f)) ||
+          (user_ca_wanted && scene_has_depth)));
+    const bool true_black_on =
+        ((args.flags & BbCp::DirectVk::kNativePostFlagTrueBlack) != 0u) &&
+        ((dbg_npfx_mask & (1u << 8)) == 0u);
     const bool reset_history = (args.flags & BbCp::DirectVk::kNativePostFlagResetHistory) != 0u;
     const bool bloom_flag_on =
+        ((dbg_npfx_mask & (1u << 0)) == 0u) &&
         ((args.flags & BbCp::DirectVk::kNativePostFlagBloom) != 0u) &&
         (args.bloom_luminance > 1e-4f) &&
         (settings.native_bloom_intensity.load(std::memory_order_relaxed) > 1e-4f);
@@ -2804,8 +2819,11 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const int mb_obj_lvl = std::clamp(settings.motion_blur_object.load(std::memory_order_relaxed), 0, 3);
     const bool mb_debug_vis = settings.native_mb_debug_vis.load(std::memory_order_relaxed);
     const bool mb_gparam_on = (args.flags & BbCp::DirectVk::kNativePostFlagMotionBlur) != 0u;
-    const bool mb_wanted = (mb_gparam_on && (mb_cam_lvl > 0 || mb_obj_lvl > 0)) || mb_debug_vis;
+    const bool mb_wanted =
+        ((dbg_npfx_mask & (1u << 2)) == 0u) &&
+        ((mb_gparam_on && (mb_cam_lvl > 0 || mb_obj_lvl > 0)) || mb_debug_vis);
     const bool dof_wanted =
+        ((dbg_npfx_mask & (1u << 1)) == 0u) &&
         ((args.flags & BbCp::DirectVk::kNativePostFlagDof) != 0u) && !mb_debug_vis;
 
     bool has_depth = false;
@@ -3035,8 +3053,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const bool mb_cam_active = mb_wanted && (mb_cam_lvl > 0) && has_depth && cam_moved;
     const bool mb_obj_active = mb_wanted && (mb_obj_lvl > 0) && has_vel && obj_moved;
     const bool mb_want_active = mb_cam_active || mb_obj_active || mb_debug_vis;
-    const bool can_fuse_postfx = PostFxFusionEnabled() && !mb_debug_vis &&
-                                 !(ca_on && mb_want_active) &&
+    const bool can_fuse_postfx = PostFxFusionEnabled() && ((dbg_npfx_mask & (1u << 5)) == 0u) &&
+                                 !mb_debug_vis && !(ca_on && mb_want_active) &&
                                  render_extent.width == final_out_extent.width &&
                                  render_extent.height == final_out_extent.height;
 
@@ -3075,7 +3093,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     };
     static_assert(sizeof(FireHeatHazeUbo) == 128 + 32 * FireHeatHazeTracker::kMaxPlumes);
 
-    const bool fire_haze_wanted = settings.fire_heat_haze.load(std::memory_order_relaxed);
+    const bool fire_haze_wanted =
+        settings.fire_heat_haze.load(std::memory_order_relaxed) &&
+        ((dbg_npfx_mask & (1u << 9)) == 0u);
     u32 fire_haze_plume_count = 0u;
     FireHeatHazeUbo fire_haze_ubo{};
     if (!fire_haze_wanted) {
@@ -3204,7 +3224,8 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const float safe_fov = std::clamp(args.fov_y_rad, 0.2f, 2.5f);
     const float fov_dep = std::clamp(args.vig_fov_dep, 0.0f, 1.0f);
     const float tan_half_fov = std::tan(0.5f * safe_fov);
-    const float vig_power = (args.vig_power > 0.0f) ? args.vig_power : 0.0f;
+    const float vig_power =
+        ((dbg_npfx_mask & (1u << 6)) == 0u && args.vig_power > 0.0f) ? args.vig_power : 0.0f;
     const float vig_tan = (0.41421356f * (1.0f - fov_dep) + tan_half_fov * fov_dep) * vig_power;
     const float aspect = (args.aspect > 0.2f && args.aspect < 6.0f)
                              ? args.aspect
@@ -3757,8 +3778,13 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const u32 yebis_scales = (gparam_bloom_levels > 1u) ? (gparam_bloom_levels - 1u) : 1u;
     const u32 level_cap_mips =
         std::clamp(yebis_scales + (bloom_half_res ? 1u : 0u), 2u, kMaxBloomMips);
+    const int dbg_mip_cap = settings.dbg_npfx_bloom_mip_cap.load(std::memory_order_relaxed);
+    const u32 eff_level_cap =
+        (dbg_mip_cap >= 2 && dbg_mip_cap <= int(kMaxBloomMips))
+            ? std::min(level_cap_mips, static_cast<u32>(dbg_mip_cap))
+            : level_cap_mips;
     const u32 b_mips =
-        bloom_on ? std::clamp(std::min(bloom_mip_count, level_cap_mips), 2u, kMaxBloomMips) : 0u;
+        bloom_on ? std::clamp(std::min(bloom_mip_count, eff_level_cap), 2u, kMaxBloomMips) : 0u;
     std::array<vk::ImageView, kMaxBloomMips> b_views{};
     std::array<vk::Extent2D, kMaxBloomMips> b_extents{};
     if (bloom_on) {
@@ -3817,9 +3843,10 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     const float k_lds_1 = std::exp(-1.0f * inv_2sig2);
     const float k_lds_2 = std::exp(-4.0f * inv_2sig2);
     const float inv_lds_sum = 1.0f / (1.0f + 2.0f * k_lds_1 + 2.0f * k_lds_2);
-    const float bloom_lds_w0 = 1.0f * inv_lds_sum;
-    const float bloom_lds_w1 = k_lds_1 * inv_lds_sum;
-    const float bloom_lds_w2 = k_lds_2 * inv_lds_sum;
+    const bool dbg_no_lds_blur = (dbg_npfx_mask & (1u << 11)) != 0u;
+    const float bloom_lds_w0 = dbg_no_lds_blur ? 1.0f : (1.0f * inv_lds_sum);
+    const float bloom_lds_w1 = dbg_no_lds_blur ? 0.0f : (k_lds_1 * inv_lds_sum);
+    const float bloom_lds_w2 = dbg_no_lds_blur ? 0.0f : (k_lds_2 * inv_lds_sum);
     const float bloom_up_rad_scale = std::clamp(0.85f * bloom_rad_scale, 0.42f, 1.45f);
 
     auto record_bloom_autoexp =
@@ -4169,8 +4196,11 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
         aa_res.executed ||
         (raw_hdr_layout == vk::ImageLayout::eShaderReadOnlyOptimal && hdr_image.backing &&
          hdr_image.backing->image.image_ci.sharingMode == vk::SharingMode::eConcurrent);
+    const int dbg_async_ov = settings.dbg_npfx_async_bloom.load(std::memory_order_relaxed);
+    const bool async_bloom_allowed =
+        (dbg_async_ov == 2) ? true : ((dbg_async_ov == 1) ? false : AsyncBloomEnabled());
     const bool run_bloom_async = async_compute && async_compute->Available() &&
-                                 AsyncBloomEnabled() && (auto_exp_on || bloom_on) &&
+                                 async_bloom_allowed && (auto_exp_on || bloom_on) &&
                                  (mb_active || dof_active) && src_hdr_concurrent && !need_clear;
     u64 bloom_async_tick = 0u;
     if (run_bloom_async) {
@@ -4720,7 +4750,7 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     ubo.tone_params[2] = c832;
     ubo.tone_params[3] = c833;
     ubo.scene_vig[0] = inv_lum_scale;
-    ubo.scene_vig[1] = (args.vig_power > 0.0f) ? args.vig_power : 0.0f;
+    ubo.scene_vig[1] = vig_power;
     ubo.scene_vig[2] = vig_tan;
     ubo.scene_vig[3] = aspect;
     ubo.color_corr[0] = args.hue_rad;
@@ -4779,9 +4809,13 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                                          post_aa_extent.width, post_aa_extent.height);
             });
         }
-        scheduler.Record([record_bloom_autoexp, post_scene_view,
-                          post_scene_layout](vk::CommandBuffer cmdbuf) {
-            record_bloom_autoexp(cmdbuf, post_scene_view, post_scene_layout, false);
+        const vk::ImageView sync_bloom_view =
+            (dbg_npfx_mask & (1u << 10)) ? raw_hdr_view : post_scene_view;
+        const vk::ImageLayout sync_bloom_layout =
+            (dbg_npfx_mask & (1u << 10)) ? raw_hdr_layout : post_scene_layout;
+        scheduler.Record([record_bloom_autoexp, sync_bloom_view,
+                          sync_bloom_layout](vk::CommandBuffer cmdbuf) {
+            record_bloom_autoexp(cmdbuf, sync_bloom_view, sync_bloom_layout, false);
         });
     }
 

@@ -41,6 +41,14 @@ bool IsNativeOptMode() noexcept;
 void SetActiveRange(int min_idx, int max_idx) noexcept;
 void GetActiveRange(int& out_min_idx, int& out_max_idx) noexcept;
 
+/// Live Developer Debug skip-range & per-module bisection (`-1` disables skip range; 0-based).
+void SetLiveSkipRange(int skip_min_0based, int skip_max_0based) noexcept;
+void GetLiveSkipRange(int& out_skip_min_0based, int& out_skip_max_0based) noexcept;
+void SetLiveDisabledModuleMask(std::uint32_t mask) noexcept;
+std::uint32_t GetLiveDisabledModuleMask() noexcept;
+std::size_t ModuleCount() noexcept;
+const char* ModuleName(std::size_t mod_idx) noexcept;
+
 /// Introspection for HUD/diagnostics & `tools/verify_game_engine_asm.py`.
 std::size_t EntryCount() noexcept;
 std::size_t InstalledHookCount() noexcept;

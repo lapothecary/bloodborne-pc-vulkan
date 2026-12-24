@@ -780,7 +780,8 @@ void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
 
 void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
     if (!Store().IsOpened() ||
-        (Shader::Backend::SPIRV::NativeShadersCustomRange() &&
+        ((!Shader::Backend::SPIRV::NativeShadersEnabled() ||
+          Shader::Backend::SPIRV::NativeShadersCustomRange()) &&
          Shader::Backend::SPIRV::HasNativeShader(pgm_hash))) {
         return;
     }
