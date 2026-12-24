@@ -185,6 +185,8 @@ struct GxMdiEntityRecord {
     uint64_t  drawMask64;
     uint64_t  skipMaskLo;
     uint64_t  skipMaskHi;
+    uint64_t  dispMaskLo;
+    uint64_t  dispMaskHi;
     uint32_t  entitySlot;
     uint32_t  entityGen;
     uint32_t  lodBitmask;
@@ -195,8 +197,8 @@ struct GxMdiEntityRecord {
     uint8_t   everReady;
     uint8_t   rtReadyPublished;
     uint8_t   isObj;
-    uint8_t   nodeKind;    // 1=DispEntity, 2=MapClusterB, 3=MapClusterA
-    uint8_t   pad;
+    uint8_t   nodeKind;         // 1=DispEntity, 2=MapClusterB, 3=MapClusterA
+    uint8_t   visibleModelMask; // Bitmask (bits 0..3) of visible ModelIns slots at registration
 };
 
 struct GxMdiSyncResult {
@@ -213,6 +215,7 @@ __attribute__((visibility("hidden"))) static uint64_t g_mdi_map_cluster_a_seen =
 // Populated strictly from live DispEntity instances visited this frame (zero cached pointers -> 0 UAF).
 __attribute__((visibility("hidden"))) static uint32_t g_mdi_area_dg_or[2][8] = {};
 __attribute__((visibility("hidden"))) static uint32_t g_mdi_area_dg_bank = 0u;
+__attribute__((visibility("hidden"))) static uint8_t  g_shadow_bisect_force_legacy = 0u;
 
 static inline void noteLiveAreaDrawGroupMask(const uint32_t* mask8) noexcept {
     const uint32_t bank = __atomic_load_n(&g_mdi_area_dg_bank, __ATOMIC_RELAXED) & 1u;
@@ -596,11 +599,86 @@ struct GxExtractFailCounts {
     uint32_t other{0u};
 };
 
+// Sealed from GXModelIns::SubmitDraw (VMA 0x1d700fd, boot.bin 0x24b1765..0x24b1783):
+// when *(m + 0x440) != nullptr, loads 128-bit visibility mask from +0x170/+0x178;
+// otherwise defaults to all-ones (~0ULL, ~0ULL).
+static inline void readModelInsDispMask(const uint8_t* m, uint64_t& outLo, uint64_t& outHi) noexcept {
+    outLo = ~0ULL;
+    outHi = ~0ULL;
+    const auto* pDisp =
+        *reinterpret_cast<const uint8_t* const*>(m + gx_csm::kModelInsDispMaskPtrOffset);
+    if (isSaneGuestPtr(pDisp)) {
+        outLo = *reinterpret_cast<const uint64_t*>(pDisp + gx_csm::kDispMaskLoOffset);
+        outHi = *reinterpret_cast<const uint64_t*>(pDisp + gx_csm::kDispMaskHiOffset);
+    }
+}
+
+// Sealed from GXModelIns::EmitToPass (VMA 0x1d6fd96, boot.bin 0x24b13f6..0x24b140f):
+// when *(m + 0x4b0) != nullptr && p[0x91] != 0, engine substitutes a custom materialResolver.
+static inline bool hasModelInsCustomMatResolver(const uint8_t* m) noexcept {
+    const auto* pResolver =
+        *reinterpret_cast<const uint8_t* const*>(m + gx_csm::kModelInsCustomMatResolverOffset);
+    return isSaneGuestPtr(pResolver) &&
+           (pResolver[gx_csm::kCustomMatResolverActiveOffset] != 0u);
+}
+
+static inline bool inspectDispEntityLiveState(const uint8_t* ent,
+                                              uint64_t& outDispLo,
+                                              uint64_t& outDispHi,
+                                              uint8_t& outVisMask,
+                                              bool& outCustomOrMismatch) noexcept {
+    outDispLo = ~0ULL;
+    outDispHi = ~0ULL;
+    outVisMask = 0u;
+    outCustomOrMismatch = false;
+    const void* pHead = *reinterpret_cast<void* const*>(ent + gx_csm::kModelDispListHeadOffset);
+    if (!isSaneGuestPtr(pHead)) {
+        return false;
+    }
+    const void* pCur = *reinterpret_cast<void* const*>(pHead);
+    if (!isSaneGuestPtr(pCur) || pCur == pHead) {
+        return false;
+    }
+    const uintptr_t modelInsVtbl = GX_VMA(gx_csm::kVmaVtblModelIns);
+    uint32_t idx = 0u;
+    bool hasFirst = false;
+    while (isSaneGuestPtr(pCur) && pCur != pHead && idx < 4u) {
+        const auto* entryBytes = static_cast<const uint8_t*>(pCur);
+        const auto* m = *reinterpret_cast<const uint8_t* const*>(entryBytes + 0x10u);
+        pCur = *reinterpret_cast<void* const*>(entryBytes);
+        if (isSaneGuestPtr(m) && *reinterpret_cast<const uintptr_t*>(m) == modelInsVtbl &&
+            m[gx_csm::kModelInsVisibleOffset] != 0u) {
+            outVisMask |= static_cast<uint8_t>(1u << idx);
+            if (hasModelInsCustomMatResolver(m)) {
+                outCustomOrMismatch = true;
+                return true;
+            }
+            uint64_t dLo = ~0ULL, dHi = ~0ULL;
+            readModelInsDispMask(m, dLo, dHi);
+            if (!hasFirst) {
+                outDispLo = dLo;
+                outDispHi = dHi;
+                hasFirst = true;
+            } else if (dLo != outDispLo || dHi != outDispHi) {
+                outCustomOrMismatch = true;
+                return true;
+            }
+        }
+        ++idx;
+    }
+    if (pCur != pHead) {
+        outCustomOrMismatch = true;
+    }
+    return hasFirst;
+}
+
 static bool extractSubmeshesFromModelRes(
     const uint8_t* model,
     const float* pMatData,
     uint32_t matCount,
     uint32_t expectedBoneSlot,
+    uint64_t dispMaskLo,
+    uint64_t dispMaskHi,
     gx_csm::GxStaticSubmeshRegDesc* outSubs,
     uint32_t maxSubs,
     uint32_t& outOpaqueCount,
@@ -654,6 +732,10 @@ static bool extractSubmeshesFromModelRes(
         if ((entryFlags & 1u) == 0u) {
             continue; // Matches sub_21cfb30: edge-only / non-standard submesh skipped in shadow passes
         }
+        const uint16_t entryLodMask = *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntryLodMaskOffset);
+        if ((entryLodMask & 0x7u) == 0u) {
+            continue; // Matches sub_21cfb30:2981: submesh disabled across all LOD 0..2
+        }
         const uint16_t matIdx = *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntryMatIndexOffset);
         if (matIdx >= matTableCount) {
             ++outFallbackCount;
@@ -669,6 +751,16 @@ static bool extractSubmeshesFromModelRes(
         const uint32_t matFlags = *reinterpret_cast<const uint32_t*>(mat + gx_csm::kResolvedMatFlagsOffset);
         if ((matFlags & 0x87u) == 0u) {
             continue; // Does not cast shadows (e.g. non-shadow layer)
+        }
+        // Exact 1:1 parity with sub_21cfb30:2997 (`_mm_testz_si128(ctxMask128, matMask128)`):
+        // skip submeshes hidden by the instance's ModelDispMask (broken/alternate prop parts)
+        // WITHOUT counting them in outFallbackCount.
+        const uint64_t matMaskLo =
+            *reinterpret_cast<const uint64_t*>(mat + gx_csm::kResolvedMatDispMaskOffset);
+        const uint64_t matMaskHi =
+            *reinterpret_cast<const uint64_t*>(mat + gx_csm::kResolvedMatDispMaskOffset + 8u);
+        if (((matMaskLo & dispMaskLo) | (matMaskHi & dispMaskHi)) == 0ULL) {
+            continue;
         }
         ++outTotalShadowSubs;
 
@@ -697,16 +789,24 @@ static bool extractSubmeshesFromModelRes(
         }
         bool useCustomWorld = false;
         const float* customMat = nullptr;
-        // Sealed sub_21d1080 (0x21d1080): when model[0x200] != 0 (`isGlobalBone`, set on 100% of
+        // Sealed sub_21d1080 (L2138-2147): when model[0x200] != 0 (`isGlobalBone`, set on 100% of
         // map FLVERs via hdr[0x68] & 0x04) and group[0x04] == 0 (`hasInvBind == 0`), the engine
-        // never reads `group + 0x16` (`singleBoneIdx`) and binds `bonePalette[0..boneCount]`
-        // directly. When `boneCount <= 1` and `expectedBoneSlot == 0`, there is only bonePalette[0],
-        // so non-zero leftover `defaultBoneIndex` metadata in map FLVERs must be ignored.
-        const bool ignoreSingleBone =
-            (model[gx_csm::kModelResIsGlobalBoneOffset] != 0u) &&
-            (*reinterpret_cast<const int32_t*>(model + gx_csm::kModelResBoneCountOffset) <= 1) &&
-            (expectedBoneSlot == 0u);
-        if (!ignoreSingleBone && singleBone != expectedBoneSlot) {
+        // NEVER reads `group + 0x16` (`singleBoneIdx`) and uploads `bonePalette[0..boneCount-1]`
+        // directly. When `boneCount <= 1` and `expectedBoneSlot == 0`, there is only bonePalette[0]
+        // (100% map FLVERs). Multi-bone global-bone models (`boneCount > 1` or non-zero root) must
+        // fall back rather than substituting `pMatData[singleBone]`.
+        const bool isGlobalBone = (model[gx_csm::kModelResIsGlobalBoneOffset] != 0u);
+        const int32_t boneCount =
+            *reinterpret_cast<const int32_t*>(model + gx_csm::kModelResBoneCountOffset);
+        if (isGlobalBone) {
+            if (boneCount > 1 || expectedBoneSlot != 0u) {
+                ++outFallbackCount;
+                ++outFails.bone;
+                continue;
+            }
+        } else if (singleBone != expectedBoneSlot) {
+            // Sealed sub_21d1080 (L2203-2212): when model[0x200] == 0 && hasInvBind == 0 && palCnt == 0,
+            // the engine binds `bonePalette + singleBone * 12` (identical 3x4 row-major world matrix).
             if (pMatData != nullptr && singleBone < matCount) {
                 const float* boneMat = pMatData + static_cast<size_t>(singleBone) * 12u;
                 const bool sameMat =
@@ -786,6 +886,7 @@ static bool extractSubmeshesFromModelRes(
 
         const uint32_t prevOpaqueCount = outOpaqueCount;
         bool subOk = false;
+        bool hadCandidateIb = false;
         bool subUnsupported = (m >= 128);
         bool subCullFail = false;
         for (uint32_t ii = 0u; !subUnsupported && ii < numIbs; ++ii) {
@@ -798,9 +899,10 @@ static bool extractSubmeshesFromModelRes(
                 continue; // Non-standard edge/debug FaceSet
             }
             const uint32_t entryLod = (static_cast<uint32_t>(ibFlags) >> 24) & 0xFu;
-            if (entryLod > 2u) {
-                continue;
+            if (entryLod > 2u || ((entryLodMask >> entryLod) & 1u) == 0u) {
+                continue; // Matches sub_21cfb30:2981: IB LOD out of range or masked out by entryLodMask
             }
+            hadCandidateIb = true;
             const uint32_t topo = *reinterpret_cast<const uint32_t*>(ibe + gx_csm::kIbEntryTopologyOffset);
             const uint32_t fmt  = *reinterpret_cast<const uint32_t*>(ibe + gx_csm::kIbEntryFormatOffset);
             const uint32_t cull = *reinterpret_cast<const uint32_t*>(ibe + gx_csm::kIbEntryCullModeOffset);
@@ -875,8 +977,10 @@ static bool extractSubmeshesFromModelRes(
                 ++outFails.other;
             }
         } else if (!subOk) {
-            ++outFallbackCount;
-            ++outFails.other;
+            if (hadCandidateIb) {
+                ++outFallbackCount;
+                ++outFails.other;
+            }
         } else {
             if (m < 64) {
                 outOpaqueMeshMaskLo |= (1ULL << static_cast<uint32_t>(m));
@@ -965,6 +1069,35 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
             unlockMdiTable();
             return {}; // Already classified as Fallback
         }
+        // Detect runtime ModelDispMask / ModelIns visibility / custom materialResolver mutations
+        // (e.g., breaking tables/furniture or toggling hidden map/object parts): immediately retire
+        // the stale GPU slot so hidden parts never linger as phantom shadows and re-register next pass.
+        if (rec.nodeKind == 1u) {
+            uint64_t liveDispLo = ~0ULL;
+            uint64_t liveDispHi = ~0ULL;
+            uint8_t liveVisMask = 0u;
+            bool liveBad = false;
+            const bool liveOk =
+                inspectDispEntityLiveState(ent, liveDispLo, liveDispHi, liveVisMask, liveBad);
+            if (!liveOk || liveBad || liveVisMask != rec.visibleModelMask ||
+                liveDispLo != rec.dispMaskLo || liveDispHi != rec.dispMaskHi) {
+                const uint32_t oldSlot = rec.entitySlot;
+                const uint32_t oldGen = rec.entityGen;
+                if (rec.isObj == 0u && rec.entityClass == 2u) {
+                    rtMixedSkipOnRetireLocked(rec.modelResPtr, rec.rtReadyPublished != 0u);
+                }
+                rec = {};
+                rec.nodePtr = 1u;
+                rec.entitySlot = 0xFFFFFFFFu;
+                unlockMdiTable();
+                if (oldSlot != 0xFFFFFFFFu && oldGen != 0u) {
+                    gx_direct_vk::StaticMeshReleaseSlot(oldSlot, oldGen);
+                }
+                __atomic_store_n(&g_csm_static_hash_mismatch[2], 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_csm_static_hash_mismatch[3], 1u, __ATOMIC_RELEASE);
+                return {};
+            }
+        }
         const uint8_t curLod = (rec.nodeKind == 1u) ? queryDispEntityLod(ent, rec.lodBitmask) : 0u;
         const bool visible = (rec.nodeKind == 1u)
                                  ? isDispEntityVisibleAndNoteAreaDg(ent)
@@ -1042,6 +1175,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     uintptr_t modelResAddr = 0u;
     uint32_t lodBitmask = 1u;
     uint8_t initLod = 0u;
+    uint64_t regDispMaskLo = ~0ULL;
+    uint64_t regDispMaskHi = ~0ULL;
+    uint8_t regVisModelMask = 0u;
     bool isObj = false;
     uint32_t fbReason = 0u; // 1=mapA, 2=wind, 3=objMix, 4=multiIns, 5=alpha, 6=noMat, 7=bone, 8=cull, 9=other
     GxExtractFailCounts failCounts{};
@@ -1049,7 +1185,14 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     if (nodeKind == 3u) {
         // MapClusterA: counted honestly in dry-run audit as Fallback until sub-item extraction is needed.
         __atomic_fetch_add(&g_mdi_map_cluster_a_seen, 1ULL, __ATOMIC_RELAXED);
-        const GxMdiEntityRecord fbRec{key, 0u, 0ULL, 0ULL, 0ULL, 0xFFFFFFFFu, 0u, 1u, 0u, 3u, 0u, 0u, 0u, 0u, 0u, 3u, 0u};
+        GxMdiEntityRecord fbRec{};
+        fbRec.nodePtr = key;
+        fbRec.dispMaskLo = ~0ULL;
+        fbRec.dispMaskHi = ~0ULL;
+        fbRec.entitySlot = 0xFFFFFFFFu;
+        fbRec.lodBitmask = 1u;
+        fbRec.entityClass = 3u;
+        fbRec.nodeKind = 3u;
         lockMdiTable();
         const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
         unlockMdiTable();
@@ -1073,8 +1216,15 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         const uint64_t windH = *reinterpret_cast<const uint64_t*>(ent + gx_csm::kMapClusterBWindHandleOffset);
         if (windH != 0xFFFFFFFFFFFFFFFFULL) {
             const uintptr_t mresAddr = reinterpret_cast<uintptr_t>(modelRes);
-            const GxMdiEntityRecord fbRec{key, mresAddr, 0ULL, 0ULL, 0ULL,
-                                          0xFFFFFFFFu, 0u, 1u, 0u, 3u, 0u, 0u, 0u, 0u, 0u, 2u, 0u};
+            GxMdiEntityRecord fbRec{};
+            fbRec.nodePtr = key;
+            fbRec.modelResPtr = mresAddr;
+            fbRec.dispMaskLo = ~0ULL;
+            fbRec.dispMaskHi = ~0ULL;
+            fbRec.entitySlot = 0xFFFFFFFFu;
+            fbRec.lodBitmask = 1u;
+            fbRec.entityClass = 3u;
+            fbRec.nodeKind = 2u;
             lockMdiTable();
             rtMixedSkipPoisonIfPresentLocked(mresAddr);
             const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
@@ -1084,8 +1234,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
             }
             return {};
         }
-        if (!extractSubmeshesFromModelRes(modelRes, nullptr, 1u, 0u, subs, 64u, opaqueCnt,
-                                          fallbackCnt, windOrSkinCnt, totalShadowCnt,
+        if (!extractSubmeshesFromModelRes(modelRes, nullptr, 1u, 0u, ~0ULL, ~0ULL, subs, 64u,
+                                          opaqueCnt, fallbackCnt, windOrSkinCnt, totalShadowCnt,
                                           opaqueMaskLo, opaqueMaskHi, failCounts)) {
             return {}; // GPU buffers not ready yet -> retry next frame
         }
@@ -1138,8 +1288,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
 
         uint32_t modelCnt = 0u;
         const float* chosenMat = nullptr;
-        while (pCur != pHead && modelCnt < 4u) {
-            ++modelCnt;
+        while (isSaneGuestPtr(pCur) && pCur != pHead && modelCnt < 4u) {
+            const uint32_t curIdx = modelCnt++;
             const auto* entryBytes = static_cast<const uint8_t*>(pCur);
             const auto* m = *reinterpret_cast<const uint8_t* const*>(entryBytes + 0x10u);
             pCur = *reinterpret_cast<void* const*>(entryBytes);
@@ -1148,6 +1298,11 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
                 continue;
             }
             if (m[gx_csm::kModelInsVisibleOffset] == 0u) {
+                continue;
+            }
+            regVisModelMask |= static_cast<uint8_t>(1u << curIdx);
+            if (hasModelInsCustomMatResolver(m)) {
+                ++fallbackCnt;
                 continue;
             }
             if (*reinterpret_cast<void* const*>(m + gx_csm::kModelInsClothOffset) != nullptr ||
@@ -1173,20 +1328,22 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
             if (!isSaneGuestPtr(modelRes)) {
                 continue;
             }
+            uint64_t curDispLo = ~0ULL;
+            uint64_t curDispHi = ~0ULL;
+            readModelInsDispMask(m, curDispLo, curDispHi);
             const float* curMat = pMatData + static_cast<size_t>(rootSlot) * 12u;
             const uint32_t curLodMask =
                 *reinterpret_cast<const uint32_t*>(modelRes + gx_csm::kModelResLodBitmaskOffset);
             if (chosenMat != nullptr &&
                 (std::memcmp(curMat, chosenMat, 12u * sizeof(float)) != 0 ||
-                 curLodMask != lodBitmask)) {
-                // Secondary ModelIns uses a distinct transform or LOD bitmask -> keep on fallback.
+                 curLodMask != lodBitmask ||
+                 curDispLo != regDispMaskLo || curDispHi != regDispMaskHi)) {
+                // Secondary ModelIns uses a distinct transform, LOD bitmask, or ModelDispMask -> keep on fallback.
                 ++fallbackCnt;
-                if (!isSaneGuestPtr(pCur)) {
-                    break;
-                }
                 continue;
             }
-            if (!extractSubmeshesFromModelRes(modelRes, pMatData, matCount, rootSlot, subs, 64u,
+            if (!extractSubmeshesFromModelRes(modelRes, pMatData, matCount, rootSlot,
+                                              curDispLo, curDispHi, subs, 64u,
                                               opaqueCnt, fallbackCnt, windOrSkinCnt,
                                               totalShadowCnt, opaqueMaskLo, opaqueMaskHi,
                                               failCounts)) {
@@ -1196,9 +1353,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
                 chosenMat = curMat;
                 modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
                 lodBitmask = curLodMask;
-            }
-            if (!isSaneGuestPtr(pCur)) {
-                break;
+                regDispMaskLo = curDispLo;
+                regDispMaskHi = curDispHi;
             }
         }
         if (pCur != pHead) {
@@ -1217,8 +1373,15 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         if (chosenMat == nullptr) {
             if (fallbackCnt > 0u) {
                 const uint32_t r = (windOrSkinCnt > 0u) ? 2u : 6u;
-                const GxMdiEntityRecord fbRec{key, 0u, 0ULL, 0ULL, 0ULL, 0xFFFFFFFFu, 0u, 1u, 0u, 3u, 0u, 0u, 0u, 0u,
-                                              static_cast<uint8_t>(isObj ? 1u : 0u), 1u, 0u};
+                GxMdiEntityRecord fbRec{};
+                fbRec.nodePtr = key;
+                fbRec.dispMaskLo = ~0ULL;
+                fbRec.dispMaskHi = ~0ULL;
+                fbRec.entitySlot = 0xFFFFFFFFu;
+                fbRec.lodBitmask = 1u;
+                fbRec.entityClass = 3u;
+                fbRec.isObj = static_cast<uint8_t>(isObj ? 1u : 0u);
+                fbRec.nodeKind = 1u;
                 lockMdiTable();
                 const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
                 unlockMdiTable();
@@ -1245,9 +1408,19 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
 
     const uint8_t cls = (opaqueCnt == 0u) ? 3u : ((fallbackCnt == 0u) ? 1u : 2u);
     if (cls == 3u) {
-        const GxMdiEntityRecord fbRec{key, modelResAddr, hdr.draw_mask64, 0ULL, 0ULL, 0xFFFFFFFFu, 0u,
-                                      lodBitmask, 0u, 3u, initLod, 0u, 0u, 0u,
-                                      static_cast<uint8_t>(isObj ? 1u : 0u), nodeKind, 0u};
+        GxMdiEntityRecord fbRec{};
+        fbRec.nodePtr = key;
+        fbRec.modelResPtr = modelResAddr;
+        fbRec.drawMask64 = hdr.draw_mask64;
+        fbRec.dispMaskLo = regDispMaskLo;
+        fbRec.dispMaskHi = regDispMaskHi;
+        fbRec.entitySlot = 0xFFFFFFFFu;
+        fbRec.lodBitmask = lodBitmask;
+        fbRec.entityClass = 3u;
+        fbRec.lastLod = initLod;
+        fbRec.isObj = static_cast<uint8_t>(isObj ? 1u : 0u);
+        fbRec.nodeKind = nodeKind;
+        fbRec.visibleModelMask = regVisModelMask;
         lockMdiTable();
         if (modelResAddr != 0u) {
             rtMixedSkipPoisonIfPresentLocked(modelResAddr);
@@ -1294,9 +1467,23 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     hdr.total_submesh_count = static_cast<uint16_t>(totalShadowCnt);
     hdr.wind_or_skin_submeshes = static_cast<uint16_t>(windOrSkinCnt);
 
-    const GxMdiEntityRecord liveRec{key, modelResAddr, hdr.draw_mask64, opaqueMaskLo, opaqueMaskHi,
-                                    eslot, egen, lodBitmask, 0u, cls, initLod, 1u, 0u, 0u,
-                                    static_cast<uint8_t>(isObj ? 1u : 0u), nodeKind, 0u};
+    GxMdiEntityRecord liveRec{};
+    liveRec.nodePtr = key;
+    liveRec.modelResPtr = modelResAddr;
+    liveRec.drawMask64 = hdr.draw_mask64;
+    liveRec.skipMaskLo = opaqueMaskLo;
+    liveRec.skipMaskHi = opaqueMaskHi;
+    liveRec.dispMaskLo = regDispMaskLo;
+    liveRec.dispMaskHi = regDispMaskHi;
+    liveRec.entitySlot = eslot;
+    liveRec.entityGen = egen;
+    liveRec.lodBitmask = lodBitmask;
+    liveRec.entityClass = cls;
+    liveRec.lastLod = initLod;
+    liveRec.lastActive = 1u;
+    liveRec.isObj = static_cast<uint8_t>(isObj ? 1u : 0u);
+    liveRec.nodeKind = nodeKind;
+    liveRec.visibleModelMask = regVisModelMask;
     lockMdiTable();
     const bool stored = insertMdiTableRecordLocked(key, hidx, liveRec);
     if (stored) {
@@ -1484,6 +1671,22 @@ static inline CsmNodeClass classifyCsmCasterNode(const void* pNode, uint32_t cur
         uint64_t dm = 0ULL;
         std::memcpy(&dm, nodeBytes + gx_csm::kModelDispDrawMaskOffset, 8);
         h ^= mix64(dm);
+        // Fold primary ModelIns ModelDispMask so hidden/toggled map parts invalidate staticSig immediately.
+        const void* pMapHead = *reinterpret_cast<void* const*>(nodeBytes + gx_csm::kModelDispListHeadOffset);
+        if (isSaneGuestPtr(pMapHead)) {
+            const void* pMapFirst = *reinterpret_cast<void* const*>(pMapHead);
+            if (isSaneGuestPtr(pMapFirst) && pMapFirst != pMapHead) {
+                const auto* m0 = *reinterpret_cast<const uint8_t* const*>(
+                    static_cast<const uint8_t*>(pMapFirst) + 0x10u);
+                if (isSaneGuestPtr(m0) &&
+                    *reinterpret_cast<const uintptr_t*>(m0) == GX_VMA(gx_csm::kVmaVtblModelIns)) {
+                    uint64_t dLo = ~0ULL, dHi = ~0ULL;
+                    readModelInsDispMask(m0, dLo, dHi);
+                    h ^= mix64(dLo ^ static_cast<uint64_t>(m0[gx_csm::kModelInsVisibleOffset])) ^
+                         mix64(dHi);
+                }
+            }
+        }
         return {true, true, h};
     }
 
@@ -1552,11 +1755,16 @@ static inline CsmNodeClass classifyCsmCasterNode(const void* pNode, uint32_t cur
                 return {false, false, 0ULL};
             }
             const uint32_t rootSlot = *reinterpret_cast<const uint32_t*>(mb + gx_csm::kModelInsRootMatSlotOffset);
+            uint64_t dispLo = ~0ULL, dispHi = ~0ULL;
+            readModelInsDispMask(mb, dispLo, dispHi);
+            const uint64_t customMatBit = hasModelInsCustomMatResolver(mb) ? 1ULL : 0ULL;
             const uint64_t meta = (static_cast<uint64_t>(mb[gx_csm::kModelInsFlags458Offset])) |
                                   (static_cast<uint64_t>(mb[gx_csm::kModelInsVisibleOffset]) << 8) |
                                   (static_cast<uint64_t>(matCount) << 16) |
-                                  (static_cast<uint64_t>(rootSlot) << 32);
-            matHash ^= mixPtr64(reinterpret_cast<uintptr_t>(pModel)) ^ mix64(meta);
+                                  (static_cast<uint64_t>(rootSlot) << 32) |
+                                  (customMatBit << 63);
+            matHash ^= mixPtr64(reinterpret_cast<uintptr_t>(pModel)) ^ mix64(meta) ^
+                       mix64(dispLo) ^ mix64(dispHi);
             matHash = hashMem64(matHash, pMatData, static_cast<size_t>(matCount) * 6u);
 
             // Optional secondary matrix array (`ModelIns + 0x468`, sub_1d70c80, same GXModelMatArray layout):
@@ -1628,7 +1836,8 @@ static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
         }
         acc.staticXor ^= cls.sigHash;
         acc.staticCount += 1ULL;
-        if (gx_direct_vk::GpuShadowMdiMode() != 0u) {
+        if (gx_direct_vk::GpuShadowMdiMode() != 0u &&
+            __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
             mdiRes = syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
             if (mdiRes.action == 1u) {
                 return;
@@ -1636,7 +1845,8 @@ static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
         }
     } else if constexpr (FilterMode == gx_csm::kCsmFilterDynamicOnly) {
         if (cls.inStaticSet) {
-            if (gx_direct_vk::GpuShadowMdiMode() != 0u) {
+            if (gx_direct_vk::GpuShadowMdiMode() != 0u &&
+                __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
                 (void)syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
             }
             acc.staticXor ^= cls.sigHash;
@@ -1652,7 +1862,8 @@ static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
             return;
         }
     } else if constexpr (FilterMode == gx_csm::kCsmFilterFullMdi) {
-        if (cls.inStaticSet && gx_direct_vk::GpuShadowMdiMode() != 0u) {
+        if (cls.inStaticSet && gx_direct_vk::GpuShadowMdiMode() != 0u &&
+            __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
             mdiRes = syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
             if (mdiRes.action == 1u) {
                 return;
@@ -2494,7 +2705,8 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
             }
             acc.staticXor ^= cls.sigHash;
             acc.staticCount += 1ULL;
-            if (gx_direct_vk::GpuShadowMdiMode() != 0u) {
+            if (gx_direct_vk::GpuShadowMdiMode() != 0u &&
+                __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
                 mdiRes = syncStaticEntityForMdi(entity);
                 if (mdiRes.action == 1u) {
                     return;
@@ -2502,7 +2714,8 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
             }
         } else if (tc.csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
             if (cls.inStaticSet) {
-                if (gx_direct_vk::GpuShadowMdiMode() != 0u) {
+                if (gx_direct_vk::GpuShadowMdiMode() != 0u &&
+                    __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
                     (void)syncStaticEntityForMdi(entity);
                 }
                 acc.staticXor ^= cls.sigHash;
@@ -2514,7 +2727,8 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
             }
             acc.dynCount += 1ULL;
         } else if (tc.csmFilterMode == gx_csm::kCsmFilterFullMdi) {
-            if (cls.inStaticSet && gx_direct_vk::GpuShadowMdiMode() != 0u) {
+            if (cls.inStaticSet && gx_direct_vk::GpuShadowMdiMode() != 0u &&
+                __atomic_load_n(&g_shadow_bisect_force_legacy, __ATOMIC_RELAXED) == 0u) {
                 mdiRes = syncStaticEntityForMdi(entity);
                 if (mdiRes.action == 1u) {
                     return;
@@ -3562,9 +3776,16 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         return false; // Fall back cleanly to stock traversal with zero truncation.
     }
 
+    // Fetch live time-slice & shadow-bisector state once per local shadow face.
+    gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
+    gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
+    const bool shadowBisectBypass = (tsInfo.flags & 4u) != 0u;
+    const bool shadowBisectForceLegacy = (tsInfo.flags & 8u) != 0u;
+    __atomic_store_n(&g_shadow_bisect_force_legacy, shadowBisectForceLegacy ? 1u : 0u, __ATOMIC_RELAXED);
+
     uint8_t staticMdiReady[LocalShadowCollectBuf::kMaxStatic] = {};
     uint32_t mdiReadyCount = 0u;
-    const uint32_t mdiMode = gx_direct_vk::GpuShadowMdiMode();
+    const uint32_t mdiMode = shadowBisectForceLegacy ? 0u : gx_direct_vk::GpuShadowMdiMode();
     if (mdiMode != 0u) {
         for (uint32_t i = 0u; i < collect.staticCount; ++i) {
             const GxMdiSyncResult res = syncStaticEntityForMdi(collect.staticEnts[i]);
@@ -3581,12 +3802,10 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
     const uint32_t faceIdx = (passId >= 5u) ? ((passId - 5u) % 6u) : 0u;
 
     // Staggered ~60 Hz time-slicing eligibility (strict safety guards):
-    //   - OFF when BB_LOCAL_SHADOW_TIMESLICE=0 or FPS < ~87 (stride == 1)
+    //   - OFF when BB_LOCAL_SHADOW_TIMESLICE=0, Shadow Bisector active, or FPS < ~87 (stride == 1)
     //   - NEVER time-slice player-held Torch / Hand Lantern or ANY light within <= 4.5 m of player
-    gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
-    gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
     bool canTimeSlice = false;
-    if (tsInfo.stride > 1u && (tsInfo.flags & 1u) != 0u) {
+    if (!shadowBisectBypass && tsInfo.stride > 1u && (tsInfo.flags & 1u) != 0u) {
         const auto* eye = reinterpret_cast<const float*>(pCam + 0x3b0u + 0x80u);
         const float pdx = eye[0] - tsInfo.player_pos[0];
         const float pdy = eye[1] - tsInfo.player_pos[1];
@@ -3691,7 +3910,12 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
          (localFrame - g_local_full_slots[fullMatch].savedFrame) > 0u &&
          (localFrame - g_local_full_slots[fullMatch].savedFrame) < tsInfo.stride);
 
-    if (collect.staticCount == 0u && collect.dynCount == 0u) {
+    if (shadowBisectBypass) {
+        // Live Draw Call Bisector on Shadow Passes: bypass LocalShadowStaticCache & FullFaceCache
+        // without churning VMA cache allocations so every shadow face renders fresh every frame.
+        decision = Decision::Normal;
+        wantSaveFull = false;
+    } else if (collect.staticCount == 0u && collect.dynCount == 0u) {
         // Completely empty face (0 static + 0 dyn): skip all caching (clear is free).
         if (matchSlot >= 0) {
             g_local_static_slots[matchSlot].hasGpuBackup = false;
@@ -4951,6 +5175,14 @@ __attribute__((visibility("hidden"))) void bb_gx_emit_csm_shadow_mdi_draw(
     if (!pRenderCtx || visMask64 == 0ULL || gx_direct_vk::GpuShadowMdiMode() != 1u) {
         return;
     }
+    gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
+    gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
+    if ((tsInfo.flags & 8u) != 0u) {
+        __atomic_store_n(&g_shadow_bisect_force_legacy, 1u, __ATOMIC_RELAXED);
+        bb_gx_end_shadow_mdi_skip(pRenderCtx, 1ULL, 0ULL);
+        return;
+    }
+    __atomic_store_n(&g_shadow_bisect_force_legacy, 0u, __ATOMIC_RELAXED);
     const uint32_t cascadeIdx = static_cast<uint32_t>(packedCsmCascade & 3ULL);
     const auto* csm = reinterpret_cast<const gx_csm::GXCsmManagerLayout*>(packedCsmCascade & ~0xFULL);
     if (!isSaneGuestPtr(csm)) {
@@ -5272,6 +5504,12 @@ void sub_2295500(void* pSelf, void* pContext) {
         : 0u;
     const bool isLocalShadowPass = isSceneVisitor && isSaneGuestPtr(visitorPassCtx) &&
                                    (passId >= 5u && passId <= 0x34u);
+    if (csmFilterMode != gx_csm::kCsmFilterFull) {
+        gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
+        gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
+        __atomic_store_n(&g_shadow_bisect_force_legacy, ((tsInfo.flags & 8u) != 0u) ? 1u : 0u,
+                         __ATOMIC_RELAXED);
+    }
 
     uint8_t* selfBytes = static_cast<uint8_t*>(pSelf);
     if (isLocalShadowPass &&

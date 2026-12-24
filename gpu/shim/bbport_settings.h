@@ -530,6 +530,8 @@ struct Values {
     std::atomic<std::uint8_t> dbg_reactive_status{0};
     // Live Draw-Call Bisector & Shadow Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
     std::atomic<bool> dbg_draw_bisect{false};
+    std::atomic<bool> dbg_draw_skip_shadow_mdi{false};
+    std::atomic<bool> dbg_draw_force_legacy_shadows{false};
     // Live Point-Light Inspector (Insert -> Developer Debug only; 0 overhead when OFF).
     std::atomic<bool> dbg_light_inspect{false};
     std::atomic<std::uint64_t> dbg_light_mute_key{0};

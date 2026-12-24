@@ -428,6 +428,11 @@ int GX_SYSV_ABI bb_direct_vk_csm_static_cache_allowed() noexcept {
         (g_csm_static_hooks_installed.load(std::memory_order_acquire) & 0x0Fu) != 0x0Fu) {
         return 0;
     }
+    const auto& s = BbSettings::Get();
+    if (s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
+        s.dbg_draw_filter.load(std::memory_order_relaxed) == 3) {
+        return 0;
+    }
     return 1;
 }
 
@@ -458,6 +463,15 @@ void GX_SYSV_ABI bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcep
     }
     BbGuestHooks::LocalShadowTimeSliceInfo info{};
     BbGuestHooks::GetLocalShadowTimeSliceInfo(info);
+    const auto& s = BbSettings::Get();
+    if (s.dbg_draw_bisect.load(std::memory_order_relaxed) &&
+        s.dbg_draw_filter.load(std::memory_order_relaxed) == 3) {
+        info.stride = 1u;
+        info.flags |= 4u; // Bypass LocalShadowStaticCache & FullFaceCache during shadow bisection
+        if (s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed)) {
+            info.flags |= 8u; // Route static shadow draws through legacy CPU path (0-restart A/B)
+        }
+    }
     std::memcpy(out_pod, &info, sizeof(info));
 }
 

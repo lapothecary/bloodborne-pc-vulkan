@@ -249,15 +249,20 @@ constexpr size_t kMapClusterBWindHandleOffset   = 0x628u; // 0x01d24a17: != -1 -
 constexpr size_t kMapClusterBMatPtrBaseOffset   = 0x6f8u; // *(node + ((node[0x830]>>4)&1)*24 + 0x6f8) = float[12] (0x1d246eb)
 constexpr size_t kMapClusterBFlagsOffset        = 0x830u; // bit0=visible, bit4=active matrix bank (0x1d244c0)
 constexpr size_t kMapClusterAFlagsOffset        = 0x828u; // bit0=visible (0x1d1b184)
-constexpr size_t kModelInsModelResOffset        = 0x50u;  // GXModelMeshResource* (0x1d6f9d0)
-constexpr size_t kModelInsFlags458Offset        = 0x458u;
-constexpr size_t kModelInsMatArrayOffset        = 0x460u;
-constexpr size_t kModelInsExtraMatOffset        = 0x468u;
-constexpr size_t kModelInsClothOffset           = 0x490u;
-constexpr size_t kModelInsExtraDeformOffset     = 0x498u;
-constexpr size_t kModelInsWindHandleOffset      = 0x4a0u; // 0x01d6fdc2: != -1 -> calls sub_2313870 foliage wind
-constexpr size_t kModelInsRootMatSlotOffset     = 0x4ecu;
-constexpr size_t kModelInsVisibleOffset         = 0x530u;
+constexpr size_t kModelInsModelResOffset          = 0x50u;  // GXModelMeshResource* (0x1d6f9d0)
+constexpr size_t kModelInsDispMaskPtrOffset       = 0x440u; // *(m+0x440) -> +0x170/+0x178 128-bit dispMask (0x1d700fd)
+constexpr size_t kModelInsFlags458Offset          = 0x458u;
+constexpr size_t kModelInsMatArrayOffset          = 0x460u;
+constexpr size_t kModelInsExtraMatOffset          = 0x468u;
+constexpr size_t kModelInsClothOffset             = 0x490u;
+constexpr size_t kModelInsExtraDeformOffset       = 0x498u;
+constexpr size_t kModelInsWindHandleOffset        = 0x4a0u; // 0x01d6fdc2: != -1 -> calls sub_2313870 foliage wind
+constexpr size_t kModelInsCustomMatResolverOffset = 0x4b0u; // *(m+0x4b0) -> +0x91 != 0 custom materialResolver (0x1d6fd96)
+constexpr size_t kModelInsRootMatSlotOffset       = 0x4ecu;
+constexpr size_t kModelInsVisibleOffset           = 0x530u;
+constexpr size_t kDispMaskLoOffset                = 0x170u; // uint64_t ModelDispMask lo (0x1d70109)
+constexpr size_t kDispMaskHiOffset                = 0x178u; // uint64_t ModelDispMask hi (0x1d70110)
+constexpr size_t kCustomMatResolverActiveOffset   = 0x91u;  // uint8_t != 0 -> overrides materialResolver (0x1d6fd9a)
 constexpr size_t kMatArrayCountOffset           = 0x58u;
 constexpr size_t kMatArrayDataOffset            = 0x60u;
 constexpr uint32_t kMaxStaticObjMatrices        = 64u;
@@ -317,6 +322,7 @@ constexpr size_t kVbEntryVertexCountOffset      = 0x7cu;  // uint32_t vertexCoun
 constexpr size_t kRefBufGpuBaseAddrOffset       = 0x20u;  // +0x18 (hwResource) + 0x08 (gpuBaseAddr)
 constexpr size_t kRefBufRequestedSizeOffset     = 0x2cu;  // +0x18 (hwResource) + 0x14 (requestedSize)
 
+constexpr size_t kResolvedMatDispMaskOffset     = 0x08u;  // uint64_t[2] 128-bit matMask128 vs ModelDispMask (sub_21cfb30:2997)
 constexpr size_t kResolvedMatFlagsOffset        = 0x18u;  // uint32_t (1=opaque, 4=alpha-test, 2/8/0x40/0x80=special)
 constexpr size_t kResolvedMatIsSkinnedOffset    = 0x1du;  // uint8_t (0=rigid, !=0=skinned)
 constexpr size_t kResolvedMatDualSkinOffset     = 0x2cu;  // uint8_t (0=rigid)

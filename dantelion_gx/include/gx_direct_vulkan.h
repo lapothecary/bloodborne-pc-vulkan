@@ -629,7 +629,7 @@ struct LocalShadowTimeSliceInfo {
     float player_pos[3];
     float player_torch_pos[3];
     uint32_t stride; // 1 = off / <87 FPS, 2 = 87..145 FPS, 3 = >145 FPS
-    uint32_t flags;  // bit 0 = has_player_pos, bit 1 = has_player_torch
+    uint32_t flags;  // bit 0 = has_player_pos, bit 1 = has_player_torch, bit 2 = shadow_bisect_bypass, bit 3 = force_legacy_mdi
 };
 static_assert(sizeof(LocalShadowTimeSliceInfo) == 32, "LocalShadowTimeSliceInfo is 32 B");
 

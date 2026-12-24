@@ -5108,6 +5108,8 @@ void DrawSettingsTabBody(bool& keep_open) {
                 if (!bisect_on) {
                     s.dbg_draw_min.store(0, std::memory_order_relaxed);
                     s.dbg_draw_max.store(0, std::memory_order_relaxed);
+                    s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
+                    s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
                 }
             }
             if (bisect_on) {
@@ -5127,6 +5129,32 @@ void DrawSettingsTabBody(bool& keep_open) {
                     s.dbg_draw_filter.store(filt, std::memory_order_relaxed);
                     s.dbg_draw_min.store(0, std::memory_order_relaxed);
                     s.dbg_draw_max.store(0, std::memory_order_relaxed);
+                    if (filt != 3) {
+                        s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
+                        s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
+                    }
+                }
+                if (filt == 3) {
+                    bool skip_mdi = s.dbg_draw_skip_shadow_mdi.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(BbSettings::MenuText("Skip GPU Shadow MDI",
+                                                             "Пропускать GPU Shadow MDI"),
+                                        &skip_mdi)) {
+                        s.dbg_draw_skip_shadow_mdi.store(skip_mdi, std::memory_order_relaxed);
+                    }
+                    ImGui::SameLine();
+                    bool force_legacy =
+                        s.dbg_draw_force_legacy_shadows.load(std::memory_order_relaxed);
+                    if (ImGui::Checkbox(BbSettings::MenuText("Force Legacy Shadows (No MDI)",
+                                                             "Принуд. Legacy-тени (Без MDI)"),
+                                        &force_legacy)) {
+                        s.dbg_draw_force_legacy_shadows.store(force_legacy,
+                                                              std::memory_order_relaxed);
+                    }
+                    ImGui::TextDisabled(
+                        "%s",
+                        BbSettings::MenuText(
+                            "Shadow caches (LocalStatic / FullFace / CSM) auto-bypassed while Shadow Passes filter is active.",
+                            "Кэши теней (LocalStatic / FullFace / CSM) авто-отключены при активном фильтре теней."));
                 }
                 const int total = std::max(0, s.dbg_draw_total.load(std::memory_order_relaxed));
                 const int slider_hi = std::max(total, 1);
@@ -5211,6 +5239,8 @@ void DrawSettingsTabBody(bool& keep_open) {
                     dmin = 0;
                     dmax = 0;
                     rng_changed = true;
+                    s.dbg_draw_skip_shadow_mdi.store(false, std::memory_order_relaxed);
+                    s.dbg_draw_force_legacy_shadows.store(false, std::memory_order_relaxed);
                     Vulkan::BbDrawBisect::g_hide_selected.store(true, std::memory_order_relaxed);
                     Vulkan::BbDrawBisect::g_force_twosided_shadow.store(false, std::memory_order_relaxed);
                 }
