@@ -3789,24 +3789,26 @@ void DrawSettingsTabBody(bool& keep_open) {
             continue;
         }
         if (e == 5) {
-            const char* dyn_labels[3] = {
+            const char* dyn_labels[4] = {
                 BbSettings::MenuText("Off", "Выкл"),
                 BbSettings::MenuText("Default", "Стандарт"),
-                BbSettings::MenuText("Enhanced (Experimental)", "Улучшенные (эксперимент.)"),
+                BbSettings::MenuText("Enhanced (Balanced)", "Улучшенные (Баланс)"),
+                BbSettings::MenuText("Enhanced (Full)", "Улучшенные (Полные)"),
             };
             const bool shadows_off = (s.shadow_quality.load(std::memory_order_relaxed) == 0);
-            const int cur = BbSettings::EffectiveDynamicShadowsMode();
+            const int cur_mode = BbSettings::EffectiveDynamicShadowsMode();
+            const int cur_ui = BbSettings::DynamicShadowsModeToUiIndex(cur_mode);
             const char* preview_lbl =
                 shadows_off
                     ? BbSettings::MenuText("Off (Shadow Quality: Off)", "Выкл (Качество теней: Выкл)")
-                    : dyn_labels[cur];
+                    : dyn_labels[cur_ui];
             ImGui::BeginDisabled(shadows_off);
             if (ImGui::BeginCombo(
                     BbSettings::MenuText("Dynamic light shadows", "Тени от динамических источников"),
                     preview_lbl)) {
-                for (int k = 0; k < 3; ++k) {
-                    if (ImGui::Selectable(dyn_labels[k], cur == k)) {
-                        BbSettings::SetDynamicShadowsMode(k);
+                for (int k = 0; k < 4; ++k) {
+                    if (ImGui::Selectable(dyn_labels[k], cur_ui == k)) {
+                        BbSettings::SetDynamicShadowsMode(BbSettings::DynamicShadowsUiIndexToMode(k));
                         BbGuestHooks::ApplyGameEffects();
                         BbSettings::Save();
                         BbSysInfo::LogSettingsIfChanged();
@@ -3823,12 +3825,14 @@ void DrawSettingsTabBody(bool& keep_open) {
                     "чтобы вернуть сохранённый режим динамических теней."));
             } else {
                 Hint(BbSettings::MenuText(
-                    "Off: disables dynamic local shadows. Default: classic 256px VSM shadows. "
-                    "Enhanced: 512px Depth-PCSS contact-hardening shadows for Hunter's Torch, Hand Lantern, "
-                    "enemy torches, bonfires, sconces, and Chalice braziers (camera-invariant, zero blur cost).",
+                    "Off: disables local shadows. Default: classic 256px VSM shadows. "
+                    "Enhanced (Balanced): 512px Depth-PCSS shadows for Hunter's Torch, Hand Lantern, "
+                    "and all static world lights (lamps, candles, fireplaces, bonfires) with zero enemy-torch overhead. "
+                    "Enhanced (Full): adds dynamic shadows to moving enemy/NPC torches as well.",
                     "Выкл: отключает локальные тени. Стандарт: классические 256px VSM-тени. "
-                    "Улучшенные: 512px Depth-PCSS тени от факела Охотника, поясного фонаря, факелов мобов, "
-                    "костров, бра и жаровен Чаш (стабильные при любом ракурсе, без лишнего VSM-блюра)."));
+                    "Улучшенные (Баланс): 512px Depth-PCSS тени от факела и фонаря Охотника и всех статичных "
+                    "огней мира (лампы, свечи, камины, фонари, костры) без нагрузки от факелов мобов. "
+                    "Улучшенные (Полные): дополнительно включает динамические тени от факелов в руках врагов."));
             }
             continue;
         }

@@ -282,7 +282,7 @@ BB_ENV(BB_HW_INTERP, TUNING, "=1 / 0: hardware fragment interpolation SPIR-V rew
 BB_ENV(BB_AUTO_BAKE, TUNING, "=1 / 0: background shader auto-baker (default 1)")
 BB_ENV(BB_CONTACT_SHADOWS, SETTING, "=1 / 0: contact micro-shadows & 12-tap Vogel PCF")
 BB_ENV(BB_SSAO_QUALITY, SETTING, "=1 / 0: multi-scale GTAO/SSAO remaster enhancement")
-BB_ENV(BB_DYNAMIC_SHADOWS_ENHANCED, SETTING, "=1 / 0: Enhanced Dynamic Light Shadows (512px camera-invariant hysteresis LOD + flame-jitter damping)")
+BB_ENV(BB_DYNAMIC_SHADOWS_ENHANCED, SETTING, "=0 / 2 / 3 (legacy 1=2): 0=Default, 2=Enhanced (Full), 3=Enhanced (Balanced: player torch & static world lights)")
 BB_ENV(BB_DYN_SHADOW_POOL, TUNING, "=0: keep vanilla 256pxx2 local cubemap shadow pool instead of upgrading to 512pxx4/256pxx6/128pxx4/64pxx2 (default 1)")
 BB_ENV(BB_DYN_SHADOW_PROMOTE, TUNING, "=0: disable Phase 2 Milestone 3 smart promotion of Torch/Lantern/Enemy/World point lights to shadowed cubemaps in Enhanced mode (default 1)")
 BB_ENV(BB_DYN_SHADOW_ALL_CASTERS, TUNING, "=0: restrict Enhanced local shadow passes to vanilla VSM-only casters (bit 2) instead of all solid CSM|VSM props/urns/destructibles (0x6, default 1)")

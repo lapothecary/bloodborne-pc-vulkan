@@ -728,7 +728,14 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             v.ao_algo = 1;
         }
     } else if (key == "dynamic_shadows_enhanced") {
-        v.dynamic_shadows_enhanced = (value != "0" && value != "false" && value != "off");
+        if (value == "0" || value == "false" || value == "off" || value == "default") {
+            v.dynamic_shadows_enhanced = 0;
+        } else if (value == "3" || value == "balanced") {
+            v.dynamic_shadows_enhanced = 3;
+        } else {
+            // Backwards-compatible: legacy "1"/"true"/"on" and explicit "2"/"full" -> Enhanced (Full) (2).
+            v.dynamic_shadows_enhanced = 2;
+        }
     } else if (key == "contact_shadows") {
         v.contact_shadows = (value != "0" && value != "false" && value != "off");
     } else if (key == "ssr_quality") {
@@ -1913,7 +1920,10 @@ void Save() {
     put("ui_interp", flag(v.ui_interp.load()));
     put("ssao_quality", flag(v.ssao_quality.load()));
     put("ao_algo", (v.ao_algo.load() == 2) ? "xegtao" : "vbao");
-    put("dynamic_shadows_enhanced", flag(v.dynamic_shadows_enhanced.load()));
+    {
+        const int dse = v.dynamic_shadows_enhanced.load();
+        put("dynamic_shadows_enhanced", (dse == 3) ? "3" : ((dse >= 1) ? "2" : "0"));
+    }
     put("contact_shadows", flag(v.contact_shadows.load()));
     put("ssr_quality", flag(v.ssr_quality.load()));
     put("true_black_hdr", flag(v.true_black_hdr.load()));

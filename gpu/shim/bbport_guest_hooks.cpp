@@ -3167,6 +3167,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         (env_max_promo >= 0) ? env_max_promo
                              : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 6));
     const bool allow_promote = (mode >= 2) && DynShadowPromoteEnabled();
+    const bool balanced_mode = (mode == 3);
 
     struct PromoCandidate {
         u8* packed = nullptr;
@@ -3175,6 +3176,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         bool is_player_held = false;
         bool is_hand_lantern = false;
         bool is_warm = false;
+        bool balanced_blocked = false;
         float orig_world[4]{};
         float radius = 0.0f;
         float d_player = 0.0f;
@@ -3617,11 +3619,27 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             horiz_d <= 1.65f && dy >= -0.25f && dy <= 2.50f && radius >= 1.5f && radius <= 22.0f;
         const bool is_hand_lantern = is_player_held && horiz_d < 0.44f && dy >= 0.55f && dy <= 1.30f;
 
+        // Enhanced (Balanced) [mode == 3]: keep player-held Torch/Hand Lantern and all stationary
+        // world lights (lamps, candles, fireplaces, streetlamps, bonfires), while skipping moving /
+        // non-stationary enemy/NPC torches (with smooth 0.25 s fade-out if previously promoted).
+        const bool balanced_blocked =
+            balanced_mode && !is_player_held && (!slot.is_stationary_world || slot.is_moving_carrier);
+        if (balanced_blocked && slot.promo_fade <= 0.01f) {
+            slot.promoted_last_frame = false;
+            slot.promo_fade = 0.0f;
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy, is_warm,
+                         2u, false, "balanced_npc");
+            continue;
+        }
+
         const float score_luma = is_player_held ? light_energy : slot.smooth_luma;
         const float score_rad =
             (slot.smooth_radius > 0.01f) ? slot.smooth_radius : radius;
         float score = 0.0f;
-        if (is_player_held) {
+        if (balanced_blocked) {
+            // Sort strictly below active lights so fading-out NPC torches never displace real lights.
+            score = -100.0f + slot.promo_fade;
+        } else if (is_player_held) {
             score = 10000.0f + score_luma * 100.0f;
         } else {
             // Sublinear radius weight (`sqrt(r)`) + camera-frustum visibility priority:
@@ -3663,7 +3681,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             }
         }
         // Strong 1.45x stickiness on EMA-smoothed luma/radius prevents ~1.5 s bonfire pulse oscillation.
-        if (was_promoted) {
+        if (was_promoted && !balanced_blocked) {
             score *= 1.45f;
         }
 
@@ -3674,6 +3692,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.is_player_held = is_player_held;
         c.is_hand_lantern = is_hand_lantern;
         c.is_warm = is_warm;
+        c.balanced_blocked = balanced_blocked;
         if (is_player_held) {
             has_player_held = true;
         }
@@ -3818,7 +3837,15 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const int lo_promo = std::min(reserved_for_player, hi_promo);
     const int total_promo_cap = std::clamp(desired_promo, lo_promo, hi_promo);
     const int active_budget = total_promo_cap;
-    int fadeout_budget = (pool_promo_headroom > active_budget) ? 1 : 0;
+    int eligible_candidates = 0;
+    for (size_t ci = 0; ci < num_candidates; ++ci) {
+        if (!candidates[ci].balanced_blocked) {
+            ++eligible_candidates;
+        }
+    }
+    const int expected_active = std::min(active_budget, eligible_candidates);
+    const int spare_pool_slots = std::max(0, pool_promo_headroom - expected_active);
+    int fadeout_budget = std::min(spare_pool_slots, balanced_mode ? 4 : 1);
 
     if (num_candidates > 1u) {
         std::sort(candidates.begin(), candidates.begin() + ptrdiff_t(num_candidates),
@@ -3832,7 +3859,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const auto& c = candidates[ci];
         auto& s = g_dyn_shadow_tracks[size_t(c.slot_idx)];
 
-        const bool in_active = (promoted_this_frame < active_budget);
+        const bool in_active = !c.balanced_blocked && (promoted_this_frame < active_budget);
         if (in_active) {
             // Instant full-strength activation (no sluggish 0.22 s timer lag on Default -> Enhanced
             // toggles or Torch equip; distant world lights still fade smoothly via spatial `dist_fade`).

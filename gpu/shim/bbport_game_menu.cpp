@@ -4137,8 +4137,8 @@ constexpr EffectsItemMeta EffectsItems[TotalEffectsItems] = {
      "Off / Default (lightweight SSAO) / XeGTAO (fast full-res) / VBAO (recommended physical thickness AO)",
      "Выкл / Стандарт (лёгкий SSAO) / XeGTAO (быстрый полноразмерный) / VBAO (рекомендуется, с учётом толщины)", true},
     {"Dynamic Shadows", "Динамические тени",
-     "Off / Default / Enhanced (high-res local shadows from torches, lanterns, and bonfires)",
-     "Выкл / Стандарт / Улучшенные (чёткие тени от факелов, фонарей и костров)", true},
+     "Off / Default / Enhanced (Balanced: player torch & static world lights) / Enhanced (Full: includes enemy torches)",
+     "Выкл / Стандарт / Баланс (факел игрока и статичные огни мира) / Полные (включая факелы врагов)", true},
     {"SSR Reflections", "Отражения SSR",
      "Vulkan 1.3 Compute Hi-Z reflections on puddles, blood, wet stone, and armor (Off / Standard / Ultra)",
      "Нативные Vulkan 1.3 Hi-Z отражения в лужах, крови, мокром камне и броне (Выкл / Стандарт / Ультра)", true},
@@ -4408,11 +4408,14 @@ void BuildEffectsSlotChoices(int slot, std::vector<u32>& out_choices, int& out_s
         }
         SetDynamic(base_id + 0, "Off", "Выкл");
         SetDynamic(base_id + 1, "Default", "Стандарт");
-        SetDynamic(base_id + 2, "Enhanced", "Улучшенные");
+        SetDynamic(base_id + 2, "Enhanced (Balanced)", "Улучшенные (Баланс)");
+        SetDynamic(base_id + 3, "Enhanced (Full)", "Улучшенные (Полные)");
         out_choices.push_back(base_id + 0);
         out_choices.push_back(base_id + 1);
         out_choices.push_back(base_id + 2);
-        out_selected_idx = std::clamp(BbSettings::EffectiveDynamicShadowsMode(), 0, 2);
+        out_choices.push_back(base_id + 3);
+        out_selected_idx =
+            BbSettings::DynamicShadowsModeToUiIndex(BbSettings::EffectiveDynamicShadowsMode());
         return;
     }
     if (item_idx == 6) {
@@ -4475,9 +4478,12 @@ void RefreshEffectsSlotTexts(int slot) {
             SetDynamic(EffectsSlotVal + u32(slot), "Off (Shadows Off)", "Выкл (Тени выкл)");
             return;
         }
-        const int idx = std::clamp(BbSettings::EffectiveDynamicShadowsMode(), 0, 2);
-        static constexpr const char* kEn[3] = {"Off", "Default", "Enhanced"};
-        static constexpr const char* kRu[3] = {"Выкл", "Стандарт", "Улучшенные"};
+        const int idx =
+            BbSettings::DynamicShadowsModeToUiIndex(BbSettings::EffectiveDynamicShadowsMode());
+        static constexpr const char* kEn[4] = {
+            "Off", "Default", "Enhanced (Balanced)", "Enhanced (Full)"};
+        static constexpr const char* kRu[4] = {
+            "Выкл", "Стандарт", "Улучшенные (Баланс)", "Улучшенные (Полные)"};
         SetDynamic(EffectsSlotVal + u32(slot), kEn[idx], kRu[idx]);
         return;
     }
@@ -4694,9 +4700,10 @@ void ApplyEffectsSlotChoiceIndex(u8* row, int slot, int choice_idx) {
             UpdateEffectsSlotRowDisplay(row, slot);
             return;
         }
-        const int clamped = std::clamp(choice_idx, 0, 2);
-        if (clamped != BbSettings::EffectiveDynamicShadowsMode()) {
-            BbSettings::SetDynamicShadowsMode(clamped);
+        const int target_mode =
+            BbSettings::DynamicShadowsUiIndexToMode(std::clamp(choice_idx, 0, 3));
+        if (target_mode != BbSettings::EffectiveDynamicShadowsMode()) {
+            BbSettings::SetDynamicShadowsMode(target_mode);
             SyncDynamicShadowsLegacyFlag();
             BbGuestHooks::ApplyGameEffects();
             BbSettings::Save();
@@ -4852,8 +4859,9 @@ void StepEffectsSlotSetting(u8* row, int slot, int delta) {
         if (BbSettings::Get().shadow_quality.load(std::memory_order_relaxed) == 0) {
             return;
         }
-        const int cur = std::clamp(BbSettings::EffectiveDynamicShadowsMode(), 0, 2);
-        const int next = (cur + (delta > 0 ? 1 : 2)) % 3;
+        const int cur =
+            BbSettings::DynamicShadowsModeToUiIndex(BbSettings::EffectiveDynamicShadowsMode());
+        const int next = (cur + (delta > 0 ? 1 : 3)) % 4;
         PlayMenuStepSound();
         ApplyEffectsSlotChoiceIndex(row, slot, next);
         return;

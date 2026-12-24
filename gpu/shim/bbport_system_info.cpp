@@ -423,7 +423,7 @@ std::string BuildActiveSettingsLine() {
     const char* ca_mode_str = (s.native_ca_mode.load(std::memory_order_relaxed) != 0) ? "Opt" : "Def";
     const char* ao_str = BbSettings::EffectiveAoLogName();
     const int dyn_sh_mode = BbSettings::EffectiveDynamicShadowsMode();
-    const char* dyn_sh_str = (dyn_sh_mode >= 2) ? "Enhanced" : (dyn_sh_mode == 1 ? "Default" : "Off");
+    const char* dyn_sh_str = BbSettings::DynamicShadowsModeLogName(dyn_sh_mode);
     const int ssr_mode = BbSettings::EffectiveSsrMode();
     const char* ssr_str = (ssr_mode >= 2) ? "Ultra" : (ssr_mode == 1 ? "Standard" : "Off");
     const int ssgi_pct = BbSettings::EffectiveSsgiPercent();

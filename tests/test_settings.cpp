@@ -1051,6 +1051,61 @@ int main() {
         assert(!BbSettings::GuestGameAaWanted());
     }
 
+    // Dynamic Shadows 4-mode encoding: Off (0), Default (1), Enhanced Balanced (3), Enhanced Full (2)
+    // with 100% backwards-compatible bbport.ini loading (`dynamic_shadows_enhanced=1/true` -> Full 2).
+    {
+        s.shadow_quality = 2;
+        BbSettings::SetDynamicShadowsMode(0);
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 0);
+        assert(BbSettings::DynamicShadowsModeToUiIndex(0) == 0);
+        assert(BbSettings::DynamicShadowsUiIndexToMode(0) == 0);
+
+        BbSettings::SetDynamicShadowsMode(1);
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 1);
+        assert(BbSettings::DynamicShadowsModeToUiIndex(1) == 1);
+        assert(BbSettings::DynamicShadowsUiIndexToMode(1) == 1);
+
+        BbSettings::SetDynamicShadowsMode(3); // Enhanced (Balanced) -> UI index 2
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 3);
+        assert(BbSettings::DynamicShadowsModeToUiIndex(3) == 2);
+        assert(BbSettings::DynamicShadowsUiIndexToMode(2) == 3);
+        assert(std::string_view(BbSettings::DynamicShadowsModeLogName(3)) == "Enhanced (Balanced)");
+
+        // Shadow Quality = Off disables local shadows while preserving saved Balanced (3).
+        s.shadow_quality = 0;
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 0);
+        s.shadow_quality = 2;
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 3);
+
+        // Save & reload Balanced (3) via bbport.ini.
+        BbSettings::Save();
+        s.dynamic_shadows_enhanced = 0;
+        BbSettings::Load();
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 3);
+
+        // Save & reload Full (2) -> UI index 3.
+        BbSettings::SetDynamicShadowsMode(2);
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 2);
+        assert(BbSettings::DynamicShadowsModeToUiIndex(2) == 3);
+        assert(BbSettings::DynamicShadowsUiIndexToMode(3) == 2);
+        assert(std::string_view(BbSettings::DynamicShadowsModeLogName(2)) == "Enhanced (Full)");
+        BbSettings::Save();
+        s.dynamic_shadows_enhanced = 0;
+        BbSettings::Load();
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 2);
+
+        // Legacy `dynamic_shadows_enhanced=1` INI file from v1.3.7 must load as Enhanced (Full) (2).
+        {
+            std::ofstream f(path, std::ios::trunc);
+            f << "shadow_quality=2\n"
+              << "effect_dynamic_shadows=1\n"
+              << "dynamic_shadows_enhanced=1\n";
+        }
+        s.dynamic_shadows_enhanced = 0;
+        BbSettings::Load();
+        assert(BbSettings::EffectiveDynamicShadowsMode() == 2);
+    }
+
     // Background INI watcher lifecycle: starts cleanly, stays quiet on unchanged file, stops cleanly.
     assert(!BbSettings::ConsumeExternalIniDirty());
     BbSettings::StartExternalWatcher();

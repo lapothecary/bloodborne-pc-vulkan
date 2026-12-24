@@ -452,8 +452,9 @@ struct Values {
     std::atomic<int> ao_algo{1};
     /// Enhanced Dynamic Light Shadows: camera-invariant 512px cubemap pool, hysteresis LOD, and
     /// flame-jitter damping (future Milestones 2-4: Depth-PCSS cubemaps, smart promotion, caching).
-    // Enhanced Dynamic Shadows (WIP Phase 2, selectable via Insert overlay only until optimization completes).
-    std::atomic<bool> dynamic_shadows_enhanced{false};
+    // Enhanced Dynamic Shadows: 0 = Default, 2 = Enhanced (Full), 3 = Enhanced (Balanced).
+    // (Legacy INI `dynamic_shadows_enhanced = 1 / true` maps cleanly to 2 = Enhanced Full.)
+    std::atomic<int> dynamic_shadows_enhanced{0};
     /// Screen-Space Contact Micro-Shadows + 12-Tap Vogel Disk Soft PCF in ps_f55643de.frag.
     std::atomic<bool> contact_shadows{true};
     /// Native Vulkan 1.3 Compute Hi-Z SSR quality: false = Standard (half-res, default), true = Ultra (full-res).
@@ -683,7 +684,12 @@ inline const char* EffectiveAoLogName() noexcept {
     if (m == 1) return "Default";
     return (EffectiveAoAlgorithm() == 2) ? "XeGTAO" : "VBAO";
 }
-/// Dynamic Light Shadows mode: 0 = Off, 1 = Default (classic local shadows), 2 = Enhanced (high-res camera-invariant).
+/// Dynamic Light Shadows mode:
+///   0 = Off
+///   1 = Default (classic 256px VSM local shadows)
+///   2 = Enhanced (Full: 512px Depth-PCSS for player torch, static world lights & enemy torches)
+///   3 = Enhanced (Balanced: 512px Depth-PCSS for player torch & static world lights only; excludes NPC/enemy torches)
+/// Stored as 2 = Full and 3 = Balanced for 100% bbport.ini backwards compatibility with existing `2`/legacy `1` users.
 /// When Shadow Quality is Off (0), local dynamic shadows are also disabled while preserving the saved
 /// Dynamic Shadows preference for when Shadow Quality is raised above Off.
 inline int EffectiveDynamicShadowsMode() noexcept {
@@ -694,15 +700,42 @@ inline int EffectiveDynamicShadowsMode() noexcept {
     if (!s.effects[5].load(std::memory_order_relaxed)) {
         return 0;
     }
-    return s.dynamic_shadows_enhanced.load(std::memory_order_relaxed) ? 2 : 1;
+    const int enh = s.dynamic_shadows_enhanced.load(std::memory_order_relaxed);
+    if (enh == 3) {
+        return 3;
+    }
+    if (enh >= 1) {
+        return 2;
+    }
+    return 1;
 }
 inline void SetDynamicShadowsMode(int mode) noexcept {
     auto& s = Get();
-    const int clamped = (mode <= 0) ? 0 : (mode >= 2 ? 2 : 1);
+    const int clamped = (mode <= 0) ? 0 : ((mode == 3) ? 3 : ((mode >= 2) ? 2 : 1));
     s.effects[5].store(clamped > 0, std::memory_order_relaxed);
     if (clamped > 0) {
-        s.dynamic_shadows_enhanced.store(clamped >= 2, std::memory_order_relaxed);
+        s.dynamic_shadows_enhanced.store((clamped >= 2) ? clamped : 0, std::memory_order_relaxed);
     }
+}
+/// Maps internal mode (`0=Off, 1=Default, 3=Balanced, 2=Full`) to logical UI order (`0..3`).
+inline int DynamicShadowsModeToUiIndex(int mode) noexcept {
+    if (mode <= 0) return 0;
+    if (mode == 1) return 1;
+    if (mode == 3) return 2;
+    return 3;
+}
+/// Maps logical UI order (`0=Off, 1=Default, 2=Enhanced Balanced, 3=Enhanced Full`) to internal mode.
+inline int DynamicShadowsUiIndexToMode(int ui_idx) noexcept {
+    if (ui_idx <= 0) return 0;
+    if (ui_idx == 1) return 1;
+    if (ui_idx == 2) return 3;
+    return 2;
+}
+inline const char* DynamicShadowsModeLogName(int mode) noexcept {
+    if (mode <= 0) return "Off";
+    if (mode == 1) return "Default";
+    if (mode == 3) return "Enhanced (Balanced)";
+    return "Enhanced (Full)";
 }
 /// Native Vulkan 1.3 Compute Hi-Z SSR mode: 0 = Off, 1 = Standard (half-res), 2 = Ultra (full-res).
 inline int EffectiveSsrMode() noexcept {
