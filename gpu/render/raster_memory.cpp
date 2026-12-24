@@ -11,6 +11,7 @@
 #include "render/native_stream_consumer.h"
 #include "render/raster_internal.h"
 #include "render/vk_bilateral_blur.h"
+#include "render/vk_gbuf_mdi.h"
 #include "render/vk_native_postfx.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_ssr_spd.h"
@@ -2839,6 +2840,76 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
     bound_graphics_epoch = 0;
     bound_bucket_pipeline.fill(nullptr);
     bound_bucket_epoch.fill(0);
+}
+
+void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) {
+    if (!gbuf_mdi_pass || !gbuf_mdi_pass->IsEnabled()) {
+        return;
+    }
+    if (!pending_tex_copies.empty()) {
+        FlushPendingTextureRegionCopies();
+    }
+    if (HasPendingHleCopies()) {
+        FlushPendingHleCopies(*this);
+    }
+
+    // Read-only audit of live G-Buffer 6 MRT + Depth/Stencil + SceneTargets proxy + MotionVectors
+    // state right after Bloodborne's `(subPass=4, phase=0)` SetRenderTargets (zero state mutations!).
+    GbufMdiTargetAudit audit{};
+    const auto& regs = Regs();
+    for (u32 cb = 0u; cb < 6u; ++cb) {
+        const auto& cbuf = regs.color_buffers[cb];
+        if (cbuf && cbuf.Address() != 0u) {
+            audit.mrt_mask |= (1u << cb);
+            ++audit.color_count;
+            audit.color_formats[cb] =
+                GcnToVk::TrySurfaceFormat(cbuf.GetDataFmt(), cbuf.GetNumberFmt());
+        }
+    }
+    audit.has_depth = regs.depth_buffer.DepthValid() && regs.depth_buffer.DepthAddress() != 0u;
+    audit.has_stencil =
+        regs.depth_buffer.StencilValid() && regs.depth_buffer.StencilAddress() != 0u;
+    if (audit.has_depth) {
+        audit.depth_format =
+            GcnToVk::DepthFormat(regs.depth_buffer.z_info.format, regs.depth_buffer.stencil_info.format);
+    }
+    const auto db_ext = DbExtent();
+    const auto cb0_ext = CbExtent(0u);
+    audit.base_width = db_ext.width ? db_ext.width : cb0_ext.width;
+    audit.base_height = db_ext.height ? db_ext.height : cb0_ext.height;
+    if (audit.base_width == 0u || audit.base_height == 0u) {
+        audit.base_width = regs.screen_scissor.bottom_right_x;
+        audit.base_height = regs.screen_scissor.bottom_right_y;
+    }
+    if (scene_targets && scene_targets->ReducedMt()) {
+        const auto sz = scene_targets->Size();
+        audit.proxy_active = (sz.width > 0u && sz.height > 0u);
+        audit.target_width = audit.proxy_active ? sz.width : audit.base_width;
+        audit.target_height = audit.proxy_active ? sz.height : audit.base_height;
+    } else {
+        audit.target_width = audit.base_width;
+        audit.target_height = audit.base_height;
+    }
+    audit.motion_mrt_active =
+        (upscaler && upscaler->Enabled()) || (camera_motion && camera_motion->DebugOverlay());
+    if (audit.motion_mrt_active) {
+        audit.mrt_mask |= (1u << 7u); // 0xBF when 7th MotionVectors attachment is active
+    }
+    audit.valid =
+        (audit.color_count >= 6u && audit.has_depth && audit.target_width > 0u &&
+         audit.target_height > 0u);
+
+    if (gbuf_mdi_pass->ExecutePhaseACullAndAudit(args.frame_id, audit)) {
+        begin_memo.valid = false;
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+        if (native_consumer) {
+            native_consumer->InvalidatePass();
+        }
+        bound_graphics_epoch = 0;
+        bound_bucket_pipeline.fill(nullptr);
+        bound_bucket_epoch.fill(0);
+    }
 }
 
 void Rasterizer::RegisterMemory(VAddr addr, u64 size) {

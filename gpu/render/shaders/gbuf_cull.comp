@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// GPU-Driven Tier 2 (Module 3): Main-Scene Static G-Buffer Compute Culler (`gbuf_cull.comp`).
+//
+// Culls all live `GpuStaticInstance[]` against the main scene (`passId == 0x3e`) camera frustum,
+// strict single-LOD exclusivity + 0-frame deactivation (`entity_states[]`), dual-32-bit `vis_mask64`,
+// 256-bit Map DrawGroup mask, and Tier 2 `GbufPsoBucket` eligibility (`meshes_cold[].pso_bucket_id`
+// and `material_id`), emitting compacted `VkDrawIndexedIndirectCommand[]` into 17 buckets:
+//   - Buckets 0..7:   u16 (`1L/2LAlb/2LFull/Cutout1L` x `CullBack/CullNone`)
+//   - Buckets 8..15:  u32 (`1L/2LAlb/2LFull/Cutout1L` x `CullBack/CullNone`)
+//   - Bucket 16:      u16 `Opaque1Layer` `CullBack` Near (`< 16 m` closest-point Early-Z priority)
+//
+// `draw_counts[0..16]`  = emitted draw counts per bucket
+// `draw_counts[17..33]` = emitted total index counts per bucket (for zero-stall telemetry readback)
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuStaticMeshHot {
+    uint64_t vb_bda;
+    uint mega_ib_first_idx;
+    uint index_count;
+    int vertex_offset;
+    uint vb_stride_pos_offset; // low16 = vb_stride, high16 = pos_offset
+    uint flags_lod_bucket;     // low16 = flags, bits 16..23 = lod_level, bits 24..31 = bucket_id
+    uint chunk_gen;
+    vec4 local_sphere;
+    uint submesh_idx;
+    uint model_uid;
+    uint reserved0;
+    uint reserved1;
+};
+
+struct GpuStaticMeshCold {
+    uint64_t ib_bda;
+    uint64_t vb2_bda;
+    uint max_vertex;
+    uint vb2_stride_normal_off;
+    uint tangent_uv0_off;
+    uint uv1_off_fmts;
+    uint pso_bucket_id;
+    uint material_id;
+    uint blas_id;
+    uint ib_first_idx_orig;
+    uint flver_mat_flags;
+    uint chunk_gen;
+    uint64_t reserved;
+};
+
+struct GpuStaticInstance {
+    vec4 world_row0;
+    vec4 world_row1;
+    vec4 world_row2;
+    vec4 sphere_xyz_r;
+    vec3 aabb_min;
+    uint mesh_id;
+    vec3 aabb_max;
+    uint flags;
+    uint64_t draw_mask64;
+    uint draw_group_slot;
+    uint entity_slot;
+    uint chunk_gen;
+    uint lod_level;
+    uint bucket_id;
+    uint entity_gen;
+};
+
+struct GpuDrawGroupEntry {
+    uint words[8];
+};
+
+struct GpuGbufCullView {
+    vec4 frustum_planes[6];
+    vec4 eye_xyz_near_sq;
+    uint active_draw_group[8];
+    uint64_t vis_mask64;
+    uint view_flags;
+    uint max_draws_per_bucket;
+    uint bucket_enable_mask;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct GpuIndirectDrawCmd {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+};
+
+layout(push_constant) uniform GbufCullPush {
+    uint instance_count;
+    uint max_draws_per_bucket;
+    uint pad0;
+    uint pad1;
+} pc;
+
+layout(set = 0, binding = 0, scalar) readonly buffer MeshesHotBuf {
+    GpuStaticMeshHot meshes_hot[];
+};
+
+layout(set = 0, binding = 1, scalar) readonly buffer MeshesColdBuf {
+    GpuStaticMeshCold meshes_cold[];
+};
+
+layout(set = 0, binding = 2, scalar) readonly buffer InstancesBuf {
+    GpuStaticInstance instances[];
+};
+
+layout(set = 0, binding = 3, scalar) readonly buffer DrawGroupsBuf {
+    GpuDrawGroupEntry draw_groups[];
+};
+
+layout(set = 0, binding = 4, scalar) readonly buffer EntityStatesBuf {
+    uint entity_states[];
+};
+
+layout(set = 0, binding = 5, scalar) readonly buffer GbufCullViewBuf {
+    GpuGbufCullView view;
+};
+
+layout(set = 0, binding = 6, scalar) writeonly buffer IndirectCmdsBuf {
+    GpuIndirectDrawCmd indirect_cmds[];
+};
+
+layout(set = 0, binding = 7, scalar) writeonly buffer VisibleInstIdsBuf {
+    uint visible_inst_ids[];
+};
+
+layout(set = 0, binding = 8, scalar) buffer DrawCountsBuf {
+    uint draw_counts[];
+};
+
+const uint kInstFlagActive        = 1u << 0;
+const uint kMeshFlagIndexU32      = 1u << 0;
+const uint kMeshFlagCullNone      = 1u << 1;
+const uint kMeshFlagGBufEligible  = 1u << 5;
+const uint kMeshFlagAlive         = 1u << 7;
+
+const uint kGbufCullFlagHasDrawGroup = 1u << 0;
+const uint kGbufCullFlagNearEarlyZ   = 1u << 1;
+
+const uint kNumGbufBuckets = 17u;
+
+void main() {
+    const uint inst_id = gl_GlobalInvocationID.x;
+    if (inst_id >= pc.instance_count) {
+        return;
+    }
+
+    const GpuStaticInstance inst = instances[inst_id];
+    if ((inst.flags & kInstFlagActive) == 0u || inst.mesh_id == 0xFFFFFFFFu) {
+        return;
+    }
+
+    // Strict 0-frame disable + single-LOD exclusivity (matches PackEntityLiveState).
+    const uint estate = entity_states[inst.entity_slot];
+    if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u ||
+        (estate & 3u) != inst.lod_level) {
+        return;
+    }
+
+    // Bloodborne dual-32-bit pass visMask64 filter.
+    const uint64_t masked = inst.draw_mask64 & view.vis_mask64;
+    if (uint(masked) == 0u || uint(masked >> 32u) == 0u) {
+        return;
+    }
+
+    // 256-bit Map DrawGroup room/area visibility mask.
+    if ((view.view_flags & kGbufCullFlagHasDrawGroup) != 0u && inst.draw_group_slot != 0u) {
+        const GpuDrawGroupEntry dg = draw_groups[inst.draw_group_slot];
+        uint any_bit = 0u;
+        for (int w = 0; w < 8; ++w) {
+            any_bit |= (dg.words[w] & view.active_draw_group[w]);
+        }
+        if (any_bit == 0u) {
+            return;
+        }
+    }
+
+    // Exact 6-plane world-space AABB frustum test (inward-pointing normals).
+    const vec3 bmin = inst.aabb_min;
+    const vec3 bmax = inst.aabb_max;
+    for (int p = 0; p < 6; ++p) {
+        const vec4 pl = view.frustum_planes[p];
+        const vec3 vp = mix(bmin, bmax, greaterThanEqual(pl.xyz, vec3(0.0)));
+        if (dot(pl.xyz, vp) + pl.w < 0.0) {
+            return;
+        }
+    }
+
+    // Validate Hot + Cold mesh descriptors, chunk_gen, PSO bucket, and Bindless material ID.
+    const GpuStaticMeshHot mesh = meshes_hot[inst.mesh_id];
+    const uint mflags = mesh.flags_lod_bucket & 0xFFFFu;
+    const uint kReqFlags = kMeshFlagAlive | kMeshFlagGBufEligible;
+    if ((mflags & kReqFlags) != kReqFlags || mesh.chunk_gen != inst.chunk_gen ||
+        mesh.index_count < 3u) {
+        return;
+    }
+
+    const GpuStaticMeshCold cold = meshes_cold[inst.mesh_id];
+    const uint pso_bkt = cold.pso_bucket_id;
+    if (pso_bkt < 1u || pso_bkt > 4u || cold.material_id == 0u ||
+        cold.chunk_gen != inst.chunk_gen) {
+        return;
+    }
+    if (((view.bucket_enable_mask >> pso_bkt) & 1u) == 0u) {
+        return;
+    }
+
+    const bool is_u32 = (mflags & kMeshFlagIndexU32) != 0u;
+    const bool is_cull_none = (mflags & kMeshFlagCullNone) != 0u;
+    uint bucket = (is_u32 ? 8u : 0u) + (pso_bkt - 1u) * 2u + (is_cull_none ? 1u : 0u);
+    if (!is_u32 && pso_bkt == 1u && !is_cull_none &&
+        (view.view_flags & kGbufCullFlagNearEarlyZ) != 0u && view.eye_xyz_near_sq.w > 0.0) {
+        const vec3 closest = clamp(view.eye_xyz_near_sq.xyz, bmin, bmax);
+        const vec3 cd = closest - view.eye_xyz_near_sq.xyz;
+        if (dot(cd, cd) < view.eye_xyz_near_sq.w) {
+            bucket = 16u;
+        }
+    }
+
+    const uint draw_idx = atomicAdd(draw_counts[bucket], 1u);
+    if (draw_idx >= view.max_draws_per_bucket) {
+        return;
+    }
+
+    const uint out_slot = bucket * pc.max_draws_per_bucket + draw_idx;
+    GpuIndirectDrawCmd cmd;
+    cmd.index_count = mesh.index_count;
+    cmd.instance_count = 1u;
+    cmd.first_index = mesh.mega_ib_first_idx;
+    cmd.vertex_offset = mesh.vertex_offset;
+    cmd.first_instance = out_slot;
+    indirect_cmds[out_slot] = cmd;
+    visible_inst_ids[out_slot] = inst_id;
+    atomicAdd(draw_counts[kNumGbufBuckets + bucket], mesh.index_count);
+}

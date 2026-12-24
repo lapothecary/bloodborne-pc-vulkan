@@ -109,7 +109,8 @@ layout(set = 0, binding = 7, scalar) buffer DrawCountsBuf {
 const uint kInstFlagActive      = 1u << 0;
 const uint kInstFlagMixedEntity = 1u << 3;
 const uint kInstFlagDispEntity  = 1u << 6;
-const uint kMeshFlagAlive       = 1u << 7; // Matches static_mesh_registry_types.h!
+const uint kMeshFlagShadowCaster = 1u << 4;
+const uint kMeshFlagAlive        = 1u << 7; // Matches static_mesh_registry_types.h!
 
 const uint kCullViewFlagCsmOrtho        = 1u << 0;
 const uint kCullViewFlagAngularCull     = 1u << 1;
@@ -218,7 +219,8 @@ void main() {
     // Validate Hot mesh descriptor & chunk_gen before emitting indirect draw.
     const GpuStaticMeshHot mesh = meshes_hot[inst.mesh_id];
     const uint mflags = mesh.flags_lod_bucket & 0xFFFFu;
-    if ((mflags & kMeshFlagAlive) == 0u || mesh.chunk_gen != inst.chunk_gen ||
+    const uint kReqShadowFlags = kMeshFlagAlive | kMeshFlagShadowCaster;
+    if ((mflags & kReqShadowFlags) != kReqShadowFlags || mesh.chunk_gen != inst.chunk_gen ||
         mesh.index_count < 3u) {
         return;
     }

@@ -25,6 +25,7 @@
 #include "render/vk_portrait_studio.h"
 #include "render/vk_shadow_mdi.h"
 #include "render/vk_bindless_registry.h"
+#include "render/vk_gbuf_mdi.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/bb_shader_ids.h"
 #include "shader/backend/spirv/native_shaders.h"
@@ -1322,6 +1323,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     static_mesh_registry = std::make_unique<StaticMeshRegistry>(instance, scheduler, runtime);
     shadow_mdi_pass =
         std::make_unique<VkShadowMdiPass>(instance, scheduler, runtime, *static_mesh_registry);
+    gbuf_mdi_pass = std::make_unique<VkGbufMdiPass>(instance, scheduler, runtime,
+                                                    *static_mesh_registry, *bindless_registry);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
@@ -1347,6 +1350,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
 Rasterizer::~Rasterizer() {
     texture_cache.SetImageDeletedCallback({});
+    gbuf_mdi_pass.reset();
     shadow_mdi_pass.reset();
     static_mesh_registry.reset();
     bindless_registry.reset();

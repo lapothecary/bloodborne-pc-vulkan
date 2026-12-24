@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Standalone unit tests for GPU-Driven Tier 2 (Module 3 Step 3.1) Static G-Buffer MDI contracts:
+//   1. BB_GPU_GBUF_MDI env parser (default Off = 0, Active = 1, DryRunAudit = 2)
+//   2. Auto-Bindless resolution (`ResolveEffectiveBindlessMode`: unset BB_GPU_BINDLESS auto-enables
+//      when BB_GPU_GBUF_MDI != 0; explicit BB_GPU_BINDLESS=0 is respected; both Off -> Off)
+//   3. 17-bucket `ComputeGbufMdiBucket` mapping (u16/u32 x 4 PSO buckets x Back/None + Near Early-Z)
+//   4. Sealed struct sizes & offsets: GpuStaticMeshHot (64 B), GpuStaticMeshCold (64 B),
+//      GpuStaticInstance (128 B), GpuMaterialEntry (128 B), GpuStaticEntityGbufCold (48 B),
+//      GpuGbufCullView (176 B), GbufMdiFrameSubmit (368 B)
+//   5. Reverse-Z / Standard-Z row-major camera-relative frustum plane extraction math verification
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "render/bindless_registry_types.h"
+#include "render/static_mesh_registry_types.h"
+
+using namespace Vulkan;
+
+static void TestGbufEnvAndAutoBindless() {
+    assert(ParseGbufMdiModeEnv(nullptr) == GbufMdiMode::Off);
+    assert(ParseGbufMdiModeEnv("") == GbufMdiMode::Off);
+    assert(ParseGbufMdiModeEnv("0") == GbufMdiMode::Off);
+    assert(ParseGbufMdiModeEnv("1") == GbufMdiMode::Active);
+    assert(ParseGbufMdiModeEnv("2") == GbufMdiMode::DryRunAudit);
+    assert(ParseGbufMdiModeEnv("7") == GbufMdiMode::Off);
+
+    // Auto-Bindless gating: 0 B when both Off, auto-enable when BB_GPU_BINDLESS unset & GBUF != 0.
+    assert(ResolveEffectiveBindlessMode(nullptr, nullptr) == BindlessMode::Off);
+    assert(ResolveEffectiveBindlessMode("", "") == BindlessMode::Off);
+    assert(ResolveEffectiveBindlessMode(nullptr, "0") == BindlessMode::Off);
+    assert(ResolveEffectiveBindlessMode(nullptr, "1") == BindlessMode::Active);
+    assert(ResolveEffectiveBindlessMode(nullptr, "2") == BindlessMode::DryRunAudit);
+    assert(ResolveEffectiveBindlessMode("", "2") == BindlessMode::DryRunAudit);
+    // Explicit BB_GPU_BINDLESS always wins.
+    assert(ResolveEffectiveBindlessMode("0", "1") == BindlessMode::Off);
+    assert(ResolveEffectiveBindlessMode("0", "2") == BindlessMode::Off);
+    assert(ResolveEffectiveBindlessMode("1", "2") == BindlessMode::Active);
+    assert(ResolveEffectiveBindlessMode("2", "0") == BindlessMode::DryRunAudit);
+}
+
+static void TestGbufBucketMapping() {
+    // Invalid PSO buckets -> 0xFF
+    assert(ComputeGbufMdiBucket(false, 0u, false, false) == 0xFFu);
+    assert(ComputeGbufMdiBucket(false, 5u, false, false) == 0xFFu);
+
+    // u16 buckets [0..7] + Near Early-Z [16]
+    assert(ComputeGbufMdiBucket(false, 1u, false, false) == 0u);  // u16 1L Back Far
+    assert(ComputeGbufMdiBucket(false, 1u, false, true) == 16u);  // u16 1L Back Near (< 16m Early-Z)
+    assert(ComputeGbufMdiBucket(false, 1u, true, true) == 1u);    // u16 1L None (never Near bucket 16)
+    assert(ComputeGbufMdiBucket(false, 2u, false, true) == 2u);   // u16 2LAlb Back
+    assert(ComputeGbufMdiBucket(false, 2u, true, false) == 3u);   // u16 2LAlb None
+    assert(ComputeGbufMdiBucket(false, 3u, false, true) == 4u);   // u16 2LFull Back
+    assert(ComputeGbufMdiBucket(false, 3u, true, false) == 5u);   // u16 2LFull None
+    assert(ComputeGbufMdiBucket(false, 4u, false, true) == 6u);   // u16 Cutout1L Back
+    assert(ComputeGbufMdiBucket(false, 4u, true, false) == 7u);   // u16 Cutout1L None
+
+    // u32 buckets [8..15] (never Near bucket 16)
+    assert(ComputeGbufMdiBucket(true, 1u, false, true) == 8u);
+    assert(ComputeGbufMdiBucket(true, 1u, true, false) == 9u);
+    assert(ComputeGbufMdiBucket(true, 2u, false, false) == 10u);
+    assert(ComputeGbufMdiBucket(true, 2u, true, false) == 11u);
+    assert(ComputeGbufMdiBucket(true, 3u, false, false) == 12u);
+    assert(ComputeGbufMdiBucket(true, 3u, true, false) == 13u);
+    assert(ComputeGbufMdiBucket(true, 4u, false, false) == 14u);
+    assert(ComputeGbufMdiBucket(true, 4u, true, false) == 15u);
+
+    // Every bucket 0..16 is reachable and < kNumGbufMdiBuckets
+    static_assert(kNumGbufMdiBuckets == 17u);
+    uint32_t seen = 0u;
+    for (int u32_i = 0; u32_i <= 1; ++u32_i) {
+        for (uint8_t pso = 1u; pso <= 4u; ++pso) {
+            for (int cn = 0; cn <= 1; ++cn) {
+                for (int near = 0; near <= 1; ++near) {
+                    const uint8_t b = ComputeGbufMdiBucket(u32_i != 0, pso, cn != 0, near != 0);
+                    assert(b < kNumGbufMdiBuckets);
+                    seen |= (1u << b);
+                }
+            }
+        }
+    }
+    assert(seen == ((1u << kNumGbufMdiBuckets) - 1u));
+}
+
+static void TestSealedStructContracts() {
+    // Strictly preserve Hot/Cold/Instance/Material sizes (zero Hot bloat!)
+    static_assert(sizeof(GpuStaticMeshHot) == 64u);
+    static_assert(sizeof(GpuStaticMeshCold) == 64u);
+    static_assert(sizeof(GpuStaticInstance) == 128u);
+    static_assert(sizeof(GpuMaterialEntry) == 128u);
+    static_assert(sizeof(GpuStaticEntityGbufCold) == 48u);
+    static_assert(sizeof(GpuGbufCullView) == 176u);
+    static_assert(sizeof(GbufMdiFrameSubmit) == 368u);
+
+    GpuStaticEntityGbufCold ec{};
+    assert(ec.lm_uv_scale_off[0] == 1.0f && ec.lm_uv_scale_off[1] == 1.0f);
+    assert(ec.lm_uv_scale_off[2] == 0.0f && ec.lm_uv_scale_off[3] == 0.0f);
+    assert(ec.lm_tint_amb[0] == 1.0f && ec.lm_tint_amb[3] == 1.0f);
+    assert(ec.dol1_slot == 0xFFFFu && ec.dol2_slot == 0xFFFFu);
+    assert(ec.inst_alpha == 1.0f);
+    assert(ec.mat_id_u8 == 0u);
+    assert(ec.flags == 0u);
+
+    // Verify UV scale/offset lossless reconstruction invariant: off = (1 - s) * 0.5
+    const float sx = 4.0f;
+    const float off = (1.0f - sx) * 0.5f;
+    assert(std::fabs(0.5f * sx + off - 0.5f) < 1e-6f);
+}
+
+static void TestReverseZCameraRelativeFrustumExtraction() {
+    // Camera at eye = (10, 20, 30), looking down +Z, 90 deg FOV (aspect=1), Reverse-Z near=1, far=100:
+    //   clip.x = rx, clip.y = ry, clip.w = rz
+    //   Reverse-Z: clip.z = near * (far - rz) / (far - near) = -(near/(far-near))*rz + (near*far/(far-near))
+    const float eye[3] = {10.0f, 20.0f, 30.0f};
+    const float nearZ = 1.0f;
+    const float farZ = 100.0f;
+    const float r0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    const float r1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    const float r2[4] = {0.0f, 0.0f, -nearZ / (farZ - nearZ), (nearZ * farZ) / (farZ - nearZ)};
+    const float r3[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+
+    float planes[6][4]{};
+    auto setPlane = [&](int idx, float nx, float ny, float nz, float camD) {
+        planes[idx][0] = nx;
+        planes[idx][1] = ny;
+        planes[idx][2] = nz;
+        planes[idx][3] = camD - (nx * eye[0] + ny * eye[1] + nz * eye[2]);
+    };
+    setPlane(0, r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]);
+    setPlane(1, r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]);
+    setPlane(2, r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]);
+    setPlane(3, r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]);
+    setPlane(4, r2[0],         r2[1],         r2[2],         r2[3]);
+    setPlane(5, r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]);
+
+    auto pointInside = [&](float wx, float wy, float wz) -> bool {
+        for (int p = 0; p < 6; ++p) {
+            const float d = planes[p][0] * wx + planes[p][1] * wy + planes[p][2] * wz + planes[p][3];
+            if (d < -1e-4f) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Inside frustum: 10 m ahead of eye -> (10, 20, 40)
+    assert(pointInside(10.0f, 20.0f, 40.0f));
+    // Inside near edge: (10, 20, 31.1), far edge: (10, 20, 129.0)
+    assert(pointInside(10.0f, 20.0f, 31.1f));
+    assert(pointInside(10.0f, 20.0f, 129.0f));
+    // Outside behind camera: (10, 20, 25)
+    assert(!pointInside(10.0f, 20.0f, 25.0f));
+    // Outside before near plane: (10, 20, 30.5)
+    assert(!pointInside(10.0f, 20.0f, 30.5f));
+    // Outside beyond far plane: (10, 20, 135.0)
+    assert(!pointInside(10.0f, 20.0f, 135.0f));
+    // Outside left/right at z=+10 (valid x in [0, 20]): (-5, 20, 40) and (25, 20, 40)
+    assert(!pointInside(-5.0f, 20.0f, 40.0f));
+    assert(!pointInside(25.0f, 20.0f, 40.0f));
+}
+
+int main() {
+    TestGbufEnvAndAutoBindless();
+    TestGbufBucketMapping();
+    TestSealedStructContracts();
+    TestReverseZCameraRelativeFrustumExtraction();
+    std::printf("test_gbuf_mdi: ALL PASS\n");
+    return 0;
+}

@@ -168,6 +168,7 @@ GX_HOST_IMPORT int bb_direct_vk_static_mesh_enqueue_cull_view(uint32_t frame_id,
                                                               const void* view_pod,
                                                               uint32_t* out_batch_id,
                                                               uint32_t* out_view_idx) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 }
 
 namespace gx_direct_vk {
@@ -303,6 +304,10 @@ inline uint32_t GpuShadowMdiMode() noexcept {
     return __atomic_load_n(&GetGxRuntimeFlags().gpu_shadow_mdi_mode, __ATOMIC_RELAXED);
 }
 
+inline uint32_t GpuGbufMdiMode() noexcept {
+    return __atomic_load_n(&GetGxRuntimeFlags().gpu_gbuf_mdi_mode, __ATOMIC_RELAXED);
+}
+
 inline uint32_t StaticMeshAllocSlot(uint32_t& out_gen) noexcept {
     if (!bb_direct_vk_static_mesh_alloc_slot) {
         out_gen = 0u;
@@ -378,6 +383,13 @@ inline bool StaticMeshEnqueueCullView(uint32_t frame_id, const void* view_pod,
     }
     return bb_direct_vk_static_mesh_enqueue_cull_view(frame_id, view_pod, &out_batch_id,
                                                       &out_view_idx) != 0;
+}
+
+inline bool GbufMdiSubmitFrame(const void* frame_pod) noexcept {
+    if (!bb_direct_vk_gbuf_mdi_submit_frame || !frame_pod) {
+        return false;
+    }
+    return bb_direct_vk_gbuf_mdi_submit_frame(frame_pod) != 0;
 }
 
 inline uint16_t LookupDirectRasterStateId(const void* rs_obj) noexcept {
@@ -914,6 +926,8 @@ enum class Op : uint32_t {
     LocalShadowStaticOp      = 39u,
     // GPU-Driven Tier 1: Batched Shadow MDI compute cull + vkCmdDrawIndexedIndirectCount
     ShadowMdiDraw            = 40u,
+    // GPU-Driven Tier 2: Main-Scene Static G-Buffer compute cull + MDI
+    GbufMdiDraw              = 41u,
 };
 
 // Stage 3C-1 / 4C: Flag bit in `Op::SetStageUserData` `pkt[2]` (`op_word`) proving that this
@@ -1466,6 +1480,16 @@ static_assert(sizeof(ShadowMdiDrawArgs) == 16, "ShadowMdiDrawArgs is 4 dwords");
 
 inline bool EmitShadowMdiDraw(void* dcb_raw, const ShadowMdiDrawArgs& args) noexcept {
     return EmitFixedPacket<Op::ShadowMdiDraw>(dcb_raw, args);
+}
+
+struct GbufMdiDrawArgs {
+    uint32_t frame_id;
+    uint32_t flags; // bit 0 = dry_run_audit
+};
+static_assert(sizeof(GbufMdiDrawArgs) == 8, "GbufMdiDrawArgs is 2 dwords");
+
+inline bool EmitGbufMdiDraw(void* dcb_raw, const GbufMdiDrawArgs& args) noexcept {
+    return EmitFixedPacket<Op::GbufMdiDraw>(dcb_raw, args);
 }
 
 // ============================================================================

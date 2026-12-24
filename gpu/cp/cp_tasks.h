@@ -73,6 +73,7 @@ void DirectVkNativePostProcessTask(Vulkan::Rasterizer& rasterizer, const u8* dat
 void DirectVkGenerateMipsSpdTask(Vulkan::Rasterizer& rasterizer, const u8* data);
 void DirectVkLocalShadowStaticOpTask(Vulkan::Rasterizer& rasterizer, const u8* data);
 void DirectVkShadowMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data);
+void DirectVkGbufMdiDrawTask(Vulkan::Rasterizer& rasterizer, const u8* data);
 
 /// An end-of-pipe fence now (no draw recording thread).
 void SignalEop(const EventWriteEop& eop, u64 seq);

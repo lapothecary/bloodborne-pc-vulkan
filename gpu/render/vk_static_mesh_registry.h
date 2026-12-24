@@ -94,6 +94,42 @@ struct ShadowMdiRingSlot {
     u32 max_draws_per_view_bucket{0};
 };
 
+struct GbufMdiRingSlot {
+    vk::Buffer entity_state_buf{};
+    vk::Buffer cull_view_buf{};
+    vk::Buffer indirect_cmd_buf{};
+    vk::Buffer visible_inst_buf{};
+    vk::Buffer draw_count_buf{};
+    vk::Buffer draw_count_readback_buf{};
+    u64 draw_count_readback_offset{0};
+    u32* entity_state_mapped{nullptr};
+    GpuGbufCullView* cull_view_mapped{nullptr};
+    u32 ring_idx{0};
+    u32 max_draws_per_bucket{0};
+};
+
+struct GbufMdiCullReadbackStats {
+    u64 frames_readback{0};
+    std::array<u64, kNumGbufMdiBuckets> bucket_draws_sum{};
+    std::array<u64, kNumGbufMdiBuckets> bucket_indices_sum{};
+    u32 max_bucket_draws{0};
+    u64 cull_ring_waits{0};
+};
+
+struct EntityGbufColdAuditSample {
+    u32 valid_entities{0};
+    u32 with_entity_dol1{0};
+    u32 with_entity_dol2{0};
+    u32 with_resolved_dol1{0};
+    u32 with_resolved_dol2{0};
+    u32 with_entity_tint{0};
+    u32 with_nonid_lmuv{0};
+    u32 with_nonzero_mat_id{0};
+    u32 pending_dol_entities{0};
+    GpuStaticEntityGbufCold sample_cold{};
+    bool has_sample{false};
+};
+
 class StaticMeshRegistry {
 public:
     StaticMeshRegistry(const Instance& instance, Scheduler& scheduler, Runtime& runtime);
@@ -154,13 +190,36 @@ public:
     /// Flushes host-written `GpuShadowCullView[0..view_count)` for `ring_idx` before compute dispatch.
     void FlushCullViewBuffer(u32 ring_idx, u32 view_count) noexcept;
 
-    /// Returns whether GPU-Driven Shadow MDI is supported on the active device and enabled.
+    /// Submits the main scene (`passId == 0x3e`) G-Buffer culling/camera/GPARAM frame snapshot
+    /// from CPU 1 to CPU 3. Returns true if stored cleanly.
+    [[nodiscard]] static bool SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) noexcept;
+
+    /// Fetches the queued main-scene G-Buffer frame matching `frame_id` on CPU 3.
+    [[nodiscard]] bool TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out_frame) const noexcept;
+
+    /// Acquires a free 4-slot G-Buffer cull ring slot, snapshots `EntityLiveState`, and returns
+    /// buffer handles for single-view `gbuf_cull.comp` + readback.
+    [[nodiscard]] bool AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot, u32& out_instance_count);
+    void FlushGbufCullViewBuffer(u32 ring_idx) noexcept;
+    void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick) noexcept;
+    [[nodiscard]] GbufMdiCullReadbackStats SnapshotGbufCullReadbackStats() noexcept;
+    [[nodiscard]] EntityGbufColdAuditSample SnapshotEntityGbufColdAudit() const noexcept;
+
+    /// Returns whether GPU-Driven StaticMeshRegistry is supported and enabled (Tier 1 or Tier 2).
     [[nodiscard]] bool IsAvailable() const noexcept {
-        return supported_ && mode_ != ShadowMdiMode::Off;
+        return supported_ && (mode_ != ShadowMdiMode::Off || gbuf_mode_ != GbufMdiMode::Off);
+    }
+
+    [[nodiscard]] bool IsGbufAvailable() const noexcept {
+        return supported_ && gbuf_mode_ != GbufMdiMode::Off;
     }
 
     [[nodiscard]] ShadowMdiMode Mode() const noexcept {
         return mode_;
+    }
+
+    [[nodiscard]] GbufMdiMode GbufMode() const noexcept {
+        return gbuf_mode_;
     }
 
     // ------------------------------------------------------------------------
@@ -189,9 +248,10 @@ public:
     /// Non-blocking drain of any completed ring slots' draw_counts into cumulative readback stats.
     [[nodiscard]] ShadowMdiCullReadbackStats SnapshotCullReadbackStats() noexcept;
 
-    // GPU resource accessors for Phase 2 (`VkShadowMdiPass`), Tier 2, and Stage 2 RT BLAS.
+    // GPU resource accessors for Phase 2 (`VkShadowMdiPass`), Tier 2 (`VkGbufMdiPass`), and RT BLAS.
     [[nodiscard]] vk::Buffer MeshHotBuffer() const noexcept;
     [[nodiscard]] vk::Buffer MeshColdBuffer() const noexcept;
+    [[nodiscard]] vk::Buffer EntityGbufColdBuffer() const noexcept;
     [[nodiscard]] vk::Buffer InstanceBuffer() const noexcept;
     [[nodiscard]] vk::Buffer DrawGroupBuffer() const noexcept;
     [[nodiscard]] vk::Buffer IndexMegaBufferU16() const noexcept;
@@ -237,6 +297,7 @@ private:
         u16 vb_stride{0};
         u8 lod_level{0};
         u8 bucket_id{0};
+        u8 gbuf_key_tag{0}; // Distinguishes shadow-only vs cutout-gbuf-only & PSO bucket
 
         bool operator==(const MeshDedupKey& o) const noexcept = default;
     };
@@ -248,7 +309,7 @@ private:
             h ^= (static_cast<u64>(k.ib_first_idx) << 32u) | k.index_count;
             h ^= (static_cast<u64>(static_cast<u32>(k.vertex_offset)) << 16u) ^
                  (static_cast<u64>(k.vb_stride) << 8u) ^ (static_cast<u64>(k.lod_level) << 2u) ^
-                 k.bucket_id;
+                 k.bucket_id ^ (static_cast<u64>(k.gbuf_key_tag) << 24u);
             h ^= h >> 30u;
             h *= 0xbf58476d1ce4e5b9ULL;
             h ^= h >> 27u;
@@ -292,6 +353,23 @@ private:
         bool has_pending_readback{false};
     };
 
+    struct GbufRingFrameBuffers {
+        GbufRingFrameBuffers();
+        ~GbufRingFrameBuffers();
+        std::unique_ptr<VideoCore::Buffer> entity_state_buf;
+        std::unique_ptr<VideoCore::Buffer> cull_view_buf;
+        std::unique_ptr<VideoCore::Buffer> indirect_cmd_buf;
+        std::unique_ptr<VideoCore::Buffer> visible_inst_buf;
+        std::unique_ptr<VideoCore::Buffer> draw_count_buf;
+        u64 last_used_tick{0};
+        bool has_pending_readback{false};
+    };
+
+    struct PendingEntityDol {
+        u64 dol_va[2]{0, 0};
+        u8 srgb_mask{0};
+    };
+
     struct UploadStagingSlot {
         UploadStagingSlot();
         ~UploadStagingSlot();
@@ -300,22 +378,27 @@ private:
     };
 
     bool EnsureGpuResources();
+    bool EnsureGbufGpuResources();
     void ProcessRetirements(const std::vector<PendingRetireItem>& retires,
                             BindlessRegistry* bindless);
     void TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen, u64 retire_tick,
                                bool recycle_slot, BindlessRegistry* bindless);
+    void ResolvePendingEntityDols(BindlessRegistry* bindless);
     u32 InternDrawGroup(const u32 (&words)[8], bool& out_dirty);
     bool UploadDirtySsboRanges(u64 submit_tick);
     void MaybeLogPeriodicAudit();
 
     void ConsumeRingReadbackLocked(u32 ring_idx) noexcept;
+    void ConsumeGbufRingReadbackLocked(u32 ring_idx) noexcept;
 
     const Instance& instance;
     Scheduler& scheduler;
     Runtime& runtime;
     ShadowMdiMode mode_{ShadowMdiMode::Off};
+    GbufMdiMode gbuf_mode_{GbufMdiMode::Off};
     bool supported_{false};
     bool resources_initialized_{false};
+    bool gbuf_resources_initialized_{false};
 
     // Index mega-buffers & coalescing sub-allocators.
     IndexArenaAllocator u16_arena_;
@@ -323,15 +406,16 @@ private:
     std::unique_ptr<VideoCore::Buffer> mega_ib_u16_;
     std::unique_ptr<VideoCore::Buffer> mega_ib_u32_;
 
-    // Persistent Hot/Cold SoA mesh, instance, and draw-group SSBOs.
+    // Persistent Hot/Cold SoA mesh, instance, draw-group, and lazy Tier-2 entity G-Buffer cold SSBOs.
     std::unique_ptr<VideoCore::Buffer> mesh_hot_ssbo_;
     std::unique_ptr<VideoCore::Buffer> mesh_cold_ssbo_;
     std::unique_ptr<VideoCore::Buffer> instance_ssbo_;
     std::unique_ptr<VideoCore::Buffer> draw_group_ssbo_;
+    std::unique_ptr<VideoCore::Buffer> entity_gbuf_cold_ssbo_; // 0 B when BB_GPU_GBUF_MDI == 0
     std::array<UploadStagingSlot, kShadowMdiFramesInFlight> upload_staging_ring_{};
     u32 upload_staging_cursor_{0};
 
-    // Per-batch ring (`kShadowMdiCullRingSlots` = 16 normal / 8 low-VRAM) for batched
+    // Per-batch ring (`kShadowMdiCullRingSlots` = 32 normal / 16 low-VRAM) for batched
     // `shadow_cull.comp` + `vkCmdDrawIndexedIndirectCount` + zero-stall draw_count readback.
     std::array<RingFrameBuffers, kShadowMdiCullRingSlots> ring_{};
     std::unique_ptr<VideoCore::Buffer> draw_count_readback_buf_;
@@ -339,6 +423,13 @@ private:
     u32 ring_cursor_{0};
     u32 max_draws_per_view_bucket_{2048u};
     ShadowMdiCullReadbackStats cull_readback_stats_{};
+
+    // Lazy 4-slot ring for Tier 2 Main-Scene G-Buffer MDI (`gbuf_cull.comp`, 0 B when Off).
+    std::array<GbufRingFrameBuffers, kGbufMdiCullRingSlots> gbuf_ring_{};
+    std::unique_ptr<VideoCore::Buffer> gbuf_draw_count_readback_buf_;
+    u32 gbuf_ring_cursor_{0};
+    u32 gbuf_max_draws_per_bucket_{1024u};
+    GbufMdiCullReadbackStats gbuf_readback_stats_{};
 
     // CPU mirrors & metadata tables (CPU 3 thread only).
     std::vector<GpuStaticMeshHot> cpu_meshes_hot_;
@@ -355,6 +446,8 @@ private:
     std::vector<std::pair<u32, u32>> pending_ready_entities_;
 
     std::vector<GpuDrawGroupEntry> cpu_draw_groups_;
+    std::vector<GpuStaticEntityGbufCold> cpu_entity_gbuf_cold_; // Lazy: 0 B when BB_GPU_GBUF_MDI == 0
+    std::unordered_map<u32, PendingEntityDol> pending_entity_dols_;
     std::deque<PendingRegItem> deferred_regs_;
 
     // Dirty upload range watermarks (reset after each `UploadDirtySsboRanges()`).
@@ -364,6 +457,8 @@ private:
     u32 dirty_inst_max_{0};
     u32 dirty_dg_min_{UINT32_MAX};
     u32 dirty_dg_max_{0};
+    u32 dirty_entity_gbuf_min_{UINT32_MAX};
+    u32 dirty_entity_gbuf_max_{0};
 
     u32 mesh_high_water_{0};
     u32 instance_high_water_{0};

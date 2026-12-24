@@ -28,7 +28,7 @@ struct alignas(64) GxRuntimeFlags {
     uint32_t gx_max_workers;          // +0x30: BB_GX_MAX_WORKERS (or core-count default 4/6)
     uint32_t initialized;             // +0x34: 0 = uninit, 1 = ready (acquire/release)
     uint32_t gpu_shadow_mdi_mode;     // +0x38: BB_GPU_SHADOW_MDI (0=off, 1=active, 2=dry-run audit)
-    uint32_t reserved_[1];            // +0x3C..0x3F
+    uint32_t gpu_gbuf_mdi_mode;       // +0x3C: BB_GPU_GBUF_MDI (0=off, 1=active, 2=dry-run audit)
 };
 static_assert(sizeof(GxRuntimeFlags) == 64, "GxRuntimeFlags must fit in one 64-byte cache line");
 

@@ -91,8 +91,28 @@ enum class BindlessMode : uint32_t {
     return BindlessMode::Off;
 }
 
+/// Resolves effective Bindless mode: honors explicit `BB_GPU_BINDLESS` when set; when unset/empty,
+/// automatically enables Bindless if `BB_GPU_GBUF_MDI` is non-zero (`=2` -> DryRunAudit, `=1` -> Active).
+[[nodiscard]] inline BindlessMode ResolveEffectiveBindlessMode(const char* bindless_env,
+                                                               const char* gbuf_mdi_env) noexcept {
+    if (bindless_env && bindless_env[0]) {
+        return ParseBindlessModeEnv(bindless_env);
+    }
+    if (gbuf_mdi_env && gbuf_mdi_env[0]) {
+        const int gv = std::atoi(gbuf_mdi_env);
+        if (gv == 2) {
+            return BindlessMode::DryRunAudit;
+        }
+        if (gv == 1) {
+            return BindlessMode::Active;
+        }
+    }
+    return BindlessMode::Off;
+}
+
 [[nodiscard]] inline BindlessMode GetBindlessMode() noexcept {
-    static const BindlessMode mode = ParseBindlessModeEnv(std::getenv("BB_GPU_BINDLESS"));
+    static const BindlessMode mode =
+        ResolveEffectiveBindlessMode(std::getenv("BB_GPU_BINDLESS"), std::getenv("BB_GPU_GBUF_MDI"));
     return mode;
 }
 
@@ -196,12 +216,12 @@ struct alignas(16) GpuMaterialEntry {
     uint32_t flags{0u};                         // +0x20: bits [0..7]=GbufPsoBucket, bits [8..]=kGpuMatFlag*
     uint32_t flver_mat_flags{0u};               // +0x24: raw resolvedMat+0x18 flags
     uint32_t mat_key_hash{0u};                  // +0x28: deterministic content-only GXFlverMaterial hash
-    float alpha_cutoff{0.0f};                   // +0x2c: 0.5f for cutout, 0.0f for opaque
-    float albedo_scale[4]{1.0f, 1.0f, 1.0f, 1.0f};       // +0x30: GXMaterialCBState reg 0 / albedo scale
-    float spec_rough_params[4]{1.0f, 1.0f, 1.0f, 0.0f};  // +0x40: GXMaterialCBState reg 1 / spec-rough params
-    float uv_scale01[4]{1.0f, 1.0f, 1.0f, 1.0f};         // +0x50: layer 0 & layer 1 UV scales
-    float uv_scale23[4]{1.0f, 1.0f, 1.0f, 1.0f};         // +0x60: detail & lightmap UV scales
-    float extra_params[4]{0.0f, 0.0f, 0.0f, 0.0f};       // +0x70: lightmap / blend / emissive params
+    float alpha_cutoff{0.0f};                            // +0x2c: cbData[20] alpha_ref (0.0f opaque, else cutout)
+    float albedo_scale[4]{1.0f, 1.0f, 1.0f, 0.0f};       // +0x30: {diffuse_tint.rgb, alpha_pass} (flverMat+0x128)
+    float spec_rough_params[4]{1.0f, 1.0f, 1.0f, 0.0f};  // +0x40: {spec_tint.rgb, gloss_raw * 0.00390625f}
+    float uv_scale01[4]{1.0f, 1.0f, 1.0f, 1.0f};         // +0x50: {diff0_sx, diff0_sy, diff1_sx, diff1_sy} (off=(1-s)*0.5)
+    float uv_scale23[4]{1.0f, 1.0f, 1.0f, 1.0f};         // +0x60: {norm0_sx, norm0_sy, mask_sx, mask_sy}
+    float extra_params[4]{0.0f, 0.0f, 0.0f, 0.0f};       // +0x70: {subsurf_scale, mask_scale, mask_offset, dither_scale}
 
     [[nodiscard]] bool operator==(const GpuMaterialEntry& rhs) const noexcept {
         return std::memcmp(this, &rhs, sizeof(GpuMaterialEntry)) == 0;

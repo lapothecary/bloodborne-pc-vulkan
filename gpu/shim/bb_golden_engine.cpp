@@ -496,6 +496,15 @@ static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, custom_world_row2) ==
 static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, mat_cb_reg1) ==
                   offsetof(Vulkan::StaticSubmeshRegDesc, mat_cb_reg1),
               "GxStaticSubmeshRegDesc mat_cb_reg1 offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, mat_uv_scale23) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, mat_uv_scale23),
+              "GxStaticSubmeshRegDesc mat_uv_scale23 offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, mat_extra_params) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, mat_extra_params),
+              "GxStaticSubmeshRegDesc mat_extra_params offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, mat_alpha_ref) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, mat_alpha_ref),
+              "GxStaticSubmeshRegDesc mat_alpha_ref offset mismatch");
 static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, tex_guest_addrs) ==
                   offsetof(Vulkan::StaticSubmeshRegDesc, tex_guest_addrs),
               "GxStaticSubmeshRegDesc tex_guest_addrs offset mismatch");
@@ -513,6 +522,18 @@ static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, cutout_gbuf_submeshes) =
 static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, bone_obj_fb_submeshes) ==
                   offsetof(Vulkan::StaticEntityRegHeader, bone_obj_fb_submeshes),
               "GxStaticEntityRegHeader bone_obj_fb_submeshes offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, entity_dol_addrs) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, entity_dol_addrs),
+              "GxStaticEntityRegHeader entity_dol_addrs offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, lm_uv_scale_off) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, lm_uv_scale_off),
+              "GxStaticEntityRegHeader lm_uv_scale_off offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, mat_id_u8) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, mat_id_u8),
+              "GxStaticEntityRegHeader mat_id_u8 offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, gbuf_bucket_mask) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, gbuf_bucket_mask),
+              "GxStaticEntityRegHeader gbuf_bucket_mask offset mismatch");
 
 std::uint32_t GX_SYSV_ABI bb_direct_vk_static_mesh_alloc_slot(std::uint32_t* out_gen) noexcept {
     std::uint32_t gen = 0u;
@@ -580,6 +601,29 @@ static_assert(offsetof(gx_csm::GxShadowMdiViewSubmit, vp_row0) ==
 static_assert(offsetof(gx_csm::GxShadowMdiViewSubmit, eye_inv_far) ==
                   offsetof(Vulkan::ShadowMdiViewSubmit, eye_inv_far),
               "GxShadowMdiViewSubmit eye_inv_far offset mismatch");
+static_assert(sizeof(gx_csm::GxGbufCullViewPod) == sizeof(Vulkan::GpuGbufCullView),
+              "GxGbufCullViewPod ABI mismatch");
+static_assert(sizeof(gx_csm::GxGbufMdiFrameSubmit) == sizeof(Vulkan::GbufMdiFrameSubmit),
+              "GxGbufMdiFrameSubmit ABI mismatch");
+static_assert(offsetof(gx_csm::GxGbufMdiFrameSubmit, vp_row0) ==
+                  offsetof(Vulkan::GbufMdiFrameSubmit, vp_row0),
+              "GxGbufMdiFrameSubmit vp_row0 offset mismatch");
+static_assert(offsetof(gx_csm::GxGbufMdiFrameSubmit, gparam_lm) ==
+                  offsetof(Vulkan::GbufMdiFrameSubmit, gparam_lm),
+              "GxGbufMdiFrameSubmit gparam_lm offset mismatch");
+static_assert(offsetof(gx_csm::GxGbufMdiFrameSubmit, frame_id) ==
+                  offsetof(Vulkan::GbufMdiFrameSubmit, frame_id),
+              "GxGbufMdiFrameSubmit frame_id offset mismatch");
+
+int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept {
+    if (!frame_pod) {
+        return 0;
+    }
+    return Vulkan::StaticMeshRegistry::SubmitGbufFrameGlobal(
+               *static_cast<const Vulkan::GbufMdiFrameSubmit*>(frame_pod))
+               ? 1
+               : 0;
+}
 
 int GX_SYSV_ABI bb_direct_vk_static_mesh_is_ready(std::uint32_t entity_slot,
                                                   std::uint32_t expected_gen) noexcept {
@@ -1506,6 +1550,11 @@ void EnsureHostSymbolTable() noexcept {
 void DisableGpuShadowMdi() noexcept {
     gx_runtime_flags_init();
     __atomic_store_n(&g_gx_runtime_flags.gpu_shadow_mdi_mode, 0u, __ATOMIC_RELEASE);
+}
+
+void DisableGpuGbufMdi() noexcept {
+    gx_runtime_flags_init();
+    __atomic_store_n(&g_gx_runtime_flags.gpu_gbuf_mdi_mode, 0u, __ATOMIC_RELEASE);
 }
 
 void PatchImage(unsigned char* image, u64 size) {

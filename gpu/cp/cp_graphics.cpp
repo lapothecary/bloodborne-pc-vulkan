@@ -1629,6 +1629,16 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
                     }
                     break;
                 }
+                case DirectVk::Op::GbufMdiDraw: {
+                    constexpr u32 kExpectedWords =
+                        2u + static_cast<u32>(sizeof(DirectVk::GbufMdiDrawArgs) / 4u);
+                    if (rasterizer && body_words == kExpectedWords) {
+                        rasterizer->RunInOrder(&Tasks::DirectVkGbufMdiDrawTask, body + 2u,
+                                               sizeof(DirectVk::GbufMdiDrawArgs),
+                                               BbToggle::PipelinedMemoryWrites, false);
+                    }
+                    break;
+                }
                 case DirectVk::Op::DrawIndexAddr: {
                     if (rasterizer && body_words == 6u) {
                         const auto* prepared =

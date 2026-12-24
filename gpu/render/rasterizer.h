@@ -49,6 +49,7 @@ struct NativePostProcessArgs;
 struct GenerateMipsSpdArgs;
 struct LocalShadowStaticOpArgs;
 struct ShadowMdiDrawArgs;
+struct GbufMdiDrawArgs;
 }
 
 namespace Vulkan {
@@ -439,6 +440,7 @@ public:
     void DirectGenerateMipsSpd(const BbCp::DirectVk::GenerateMipsSpdArgs& args);
     void DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStaticOpArgs& args);
     void DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& args);
+    void DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args);
     void DirectUploadTextureSubresource(const DirectUploadTextureArgs& args);
     void DirectClearDepthStencil(const DirectClearDepthStencilArgs& args);
     /// bbport: whether FillBuffer/CopyBuffer into guest memory at `dst` may write it on the CPU
@@ -1970,6 +1972,7 @@ private:
     std::unique_ptr<class BindlessRegistry> bindless_registry;      ///< GPU-Driven Tier 2 Set 2 Bindless Registry
     std::unique_ptr<class StaticMeshRegistry> static_mesh_registry; ///< GPU-Driven Tier 1/2 + RT foundation
     std::unique_ptr<class VkShadowMdiPass> shadow_mdi_pass;         ///< GPU-Driven Tier 1 batched shadow MDI executor
+    std::unique_ptr<class VkGbufMdiPass> gbuf_mdi_pass;             ///< GPU-Driven Tier 2 static G-Buffer MDI executor
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;

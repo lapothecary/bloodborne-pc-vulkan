@@ -359,9 +359,63 @@ constexpr size_t kFlverMatSpxStrDataOffset      = 0x58u;  // inline char16_t[8] 
 constexpr size_t kFlverMatSpxStrLenOffset       = 0x68u;  // uint64_t
 constexpr size_t kFlverMatSpxStrCapOffset       = 0x70u;  // uint64_t
 constexpr size_t kFlverMatAlphaTestFlagOffset   = 0x8cu;  // uint32_t != 0 -> alpha-test cutout
+constexpr size_t kFlverMatNoShadowRecvOffset    = 0x90u;  // uint8_t != 0 -> clears stencil bit 0 (0x0e573d0:4690)
 constexpr size_t kFlverMatCbStatePtrOffset      = 0x128u; // GXMaterialCBState* (+0x08 float* cbData, +0x18 u32 regCount)
+constexpr size_t kFlverMatCbSlotOffset          = 0x138u; // uint32_t PS CB slot (typically 3)
 constexpr size_t kCbStateDataPtrOffset          = 0x08u;
 constexpr size_t kCbStateRegCountOffset         = 0x18u;
+
+// Sealed Tier 2 Static G-Buffer CB / DOL / Lightmap / Stencil contract
+// Extracted from eboot.bin `0x22d32d0`, `0x22d45e0`, `0x0edccc0`, `0x2253650`, `0x2253970`,
+// `0x1d6f9d0`, `0x1d245f0`, `0x0e573d0`, and native SPIR-V shaders (`ps_bb10e440`/`ps_8aba0ecd`/`ps_1c3953c6`):
+constexpr size_t kPassCtxCameraCbOffset         = 0x15d0u; // 0x360 B (216 floats) -> VS/PS CB8
+constexpr size_t kPassCtxGparamCbOffset         = 0x1930u; // 0x0b4 B (45 floats)  -> PS CB9
+constexpr uint32_t kCamCbScreenSizeDw           = 4u;      // dw 4..5: width, height
+constexpr uint32_t kCamCbInvProjDw              = 20u;     // dw 20..35: 4x4 row-major inv_proj
+constexpr uint32_t kCamCbEyeXDw                 = 183u;    // +0x18ac: camera world X
+constexpr uint32_t kCamCbEyeYDw                 = 187u;    // +0x18bc: camera world Y
+constexpr uint32_t kCamCbEyeZDw                 = 191u;    // +0x18cc: camera world Z
+constexpr uint32_t kCamCbViewProjDw             = 200u;    // dw 200..215: camera-relative ViewProj (incl. TAA jitter)
+constexpr uint32_t kGparamCbGlobalSpecScaleDw   = 12u;     // dw 12: global_spec_scale
+constexpr uint32_t kGparamCbLmPowMinDw          = 40u;     // dw 40: lm_spec_pow_min
+constexpr uint32_t kGparamCbLmDirBiasDw         = 41u;     // dw 41: lm_dir_bias
+constexpr uint32_t kGparamCbLmPowExpDw          = 42u;     // dw 42: lm_spec_pow_exp
+constexpr uint32_t kGparamCbLmIntScaleDw        = 43u;     // dw 43: lm_intensity_scale
+
+constexpr uint64_t kVmaPtrLightMgrSingleton     = 0x05540dd8ULL; // Global GXLightManager*
+constexpr size_t kLightMgrEnvHostPtrOffset      = 0x5880u; // -> +0x978 = EnvProbeMap*
+constexpr size_t kEnvHostProbeMapPtrOffset      = 0x978u;
+constexpr size_t kLightMgrEnvTableBaseOffset    = 0x58a0u; // void* tbl[lo] -> +hi*48+4 = mat_id
+constexpr size_t kLightMgrUseEnvTableFlagOffset = 0x5940u; // u8 != 0 -> LightEnvTable else EnvProbeMap
+constexpr size_t kLightMgrDefaultTintCbWrapOff  = 0x5a38u; // void* wrap -> [+0x00] = CGBuffer* (PS CB0 tint)
+
+constexpr size_t kModelInsLightEnvObjOffset     = 0x60u;   // d30 (ModelIns + 0x60, 0x1d6f9d0:5161)
+constexpr size_t kMapClusterBLightEnvObjOffset  = 0x230u;  // d30 (MapClusterB + 0x230, 0x1d247dc)
+constexpr size_t kModelDispDrawParamOffset      = 0xa0u;   // item_env (DispEntity + 0xa0, 0x1d6f9d0:5321)
+constexpr size_t kMapClusterBDrawParamOffset    = 0xd0u;   // item_env (MapClusterB + 0xd0, 0x1d24a63)
+constexpr size_t kLightEnvObjDol1WrapOffset     = 0xb0u;   // DOL1 texture wrapper (vtbl[3]=SRV, vtbl[15]=tint CGBuffer)
+constexpr size_t kLightEnvObjDol2WrapOffset     = 0xb8u;   // DOL2 texture wrapper (vtbl[3]=SRV)
+constexpr size_t kLightEnvObjLmUvOffset         = 0xc0u;   // float[4] lm_uv_scale_off (sx, sy, ox, oy)
+constexpr size_t kLightEnvObjFlagD0Offset       = 0xd0u;   // u8 != 0 -> force identity lm_uv
+constexpr size_t kLightEnvObjFlagD1Offset       = 0xd1u;   // u8 != 0 -> force identity lm_uv & skip per-entity DOL
+constexpr size_t kDrawParamInstAlphaOffset      = 0xecu;   // float inst_alpha (item_env+0xe0 vec4.w)
+constexpr size_t kDrawParamLightEnvKeyOffset    = 0x100u;  // uint64_t (lo, hi) key into LightEnvTable
+constexpr size_t kDrawParamProbeKeyOffset       = 0x108u;  // uint64_t key into EnvProbeMap
+constexpr size_t kDrawParamAmbWOffset           = 0x158u;  // float amb_w (item_env+0x14c vec4.w -> RT5.w)
+
+constexpr size_t kResolvedMatParamBlkOffset     = 0xe0u;   // r12 in sub_0edccc0 (VS/PS/GS CB2 overrides)
+constexpr size_t kMatParamMaskFlagAOffset       = 0x08u;   // u8 != 0 -> mask_scale active
+constexpr size_t kMatParamSubsurfFlagOffset     = 0x0cu;   // u8 != 0 -> subsurf_scale active
+constexpr size_t kMatParamMaskFlagBOffset       = 0x14u;   // u8 != 0 -> mask_scale active
+constexpr size_t kMatParamMaskScaleOffset       = 0x1cu;   // float mask_scale (mask_offset = mask_scale * -0.5f)
+constexpr size_t kMatParamSubsurfScaleOffset    = 0x2cu;   // float subsurf_scale
+constexpr uint32_t kMatCbRegDiffuseTintDw       = 0u;      // dw 0..2: g_DiffuseMapColor
+constexpr uint32_t kMatCbRegSpecTintDw          = 4u;      // dw 4..6: g_SpecularMapColor
+constexpr uint32_t kMatCbRegGlossRawDw          = 8u;      // dw 8: g_SpecularPower (* 0.00390625)
+constexpr uint32_t kMatCbRegAlphaRefDw          = 20u;     // dw 20: g_AlphaRef (cutout)
+constexpr uint32_t kMatCbRegDitherScaleDw       = 21u;     // dw 21: dither_scale (cutout)
+constexpr uint32_t kMatCbRegAlphaPassDw         = 22u;     // dw 22: alpha_pass
+constexpr uint8_t kGbufStencilRefDefault        = 0x09u;   // pass_kind==0xf (bit3=8) | recv_shadow (bit0=1)
 
 // ABI-exact mirrors of `Vulkan::StaticSubmeshRegDesc` / `Vulkan::StaticEntityRegHeader`
 // (byte-for-byte static_assert verified in `gpu/shim/bb_golden_engine.cpp`).
@@ -401,9 +455,13 @@ struct GxStaticSubmeshRegDesc {
     float    custom_world_row0[4];
     float    custom_world_row1[4];
     float    custom_world_row2[4];
-    float    mat_cb_reg0[4];
-    float    mat_cb_reg1[4];
-    float    mat_uv_scale01[4];
+    float    mat_cb_reg0[4];            // {diffuse_tint.r, g, b, alpha_pass}
+    float    mat_cb_reg1[4];            // {spec_tint.r, g, b, gloss_raw * 0.00390625f}
+    float    mat_uv_scale01[4];         // {diff0_sx, diff0_sy, diff1_sx, diff1_sy}
+    float    mat_uv_scale23[4];         // {norm0_sx, norm0_sy, mask_sx, mask_sy}
+    float    mat_extra_params[4];       // {subsurf_scale, mask_scale, mask_offset, dither_scale}
+    float    mat_alpha_ref;             // cbData[20] alpha_ref (0.0f for opaque)
+    float    mat_pad0;
     uint64_t tex_guest_addrs[12];
     uint16_t tex_srgb_mask;
     uint16_t tex_present_mask;
@@ -431,7 +489,58 @@ struct GxStaticEntityRegHeader {
     uint16_t wind_or_skin_submeshes;
     uint16_t cutout_gbuf_submeshes;
     uint16_t bone_obj_fb_submeshes;
+    uint16_t gbuf_hdr_pad0;
+    // Tier 2 Static G-Buffer per-entity cold metadata (`d30` + `item_env`) & skip masks:
+    uint64_t entity_dol_addrs[2];       // Per-entity DOL1/DOL2 GPU VA from d30+0xb0/+0xb8 (0 if absent)
+    uint64_t gbuf_skip_mask_lo;         // Submesh indices 0..63 eligible for Tier 2 G-Buffer MDI
+    uint64_t gbuf_skip_mask_hi;         // Submesh indices 64..127 eligible for Tier 2 G-Buffer MDI
+    float    lm_uv_scale_off[4];        // d30+0xc0 (sx, sy, ox, oy); identity {1,1,0,0} if d30[0xd0/0xd1]!=0
+    float    lm_tint[3];                // d30+0xb0 -> vtbl[0x78] tint RGB (default {1,1,1})
+    float    amb_w;                     // item_env+0x158 (RT5.w ambient weight)
+    float    inst_alpha;                // item_env+0xec (per-instance alpha)
+    uint32_t mat_id_u8;                 // G-Buffer RT3.w lighting/probe ID [0..255]
+    uint8_t  entity_dol_srgb_mask;      // Bit 0=DOL1 sRGB, Bit 1=DOL2 sRGB
+    uint8_t  entity_gbuf_flags;         // Bit 0=has_dol1, 1=has_dol2, 2=has_tint, 3=valid
+    uint8_t  gbuf_bucket_mask;          // Bit b set if entity has submesh in GbufPsoBucket(b)
+    uint8_t  gbuf_pad1;
 };
+
+struct alignas(16) GxGbufCullViewPod {
+    float frustum_planes[6][4];         // +0x00 (96 B): 6 inward-pointing world frustum planes
+    float eye_xyz_near_sq[4];           // +0x60 (16 B): xyz = camera world pos, w = Early-Z near dist^2 (256.0 = 16m^2)
+    uint32_t active_draw_group[8];      // +0x70 (32 B): 256-bit active Map DrawGroup mask
+    uint64_t vis_mask64;                // +0x90 (8 B):  Main scene 0x3e dual-32-bit visMask64
+    uint32_t view_flags;                // +0x98 (4 B):  bit0=has_draw_group, bit1=enable_near_earlyz, bit2=enable_cutout
+    uint32_t max_draws_per_bucket;      // +0x9c (4 B):  Per-bucket draw capacity clamp
+    uint32_t bucket_enable_mask;        // +0xa0 (4 B):  Bitmask of enabled GbufPsoBuckets (bits 1..4)
+    uint32_t pad_a4[3];                 // +0xa4 (12 B)
+};
+static_assert(sizeof(GxGbufCullViewPod) == 176u);
+
+struct alignas(16) GxGbufMdiFrameSubmit {
+    GxGbufCullViewPod cull;             // +0x000 (176 B)
+    float vp_row0[4];                   // +0x0B0 (16 B): Camera-relative ViewProj row 0 (incl. TAA jitter)
+    float vp_row1[4];                   // +0x0C0 (16 B)
+    float vp_row2[4];                   // +0x0D0 (16 B)
+    float vp_row3[4];                   // +0x0E0 (16 B)
+    float inv_proj_row0[4];             // +0x0F0 (16 B): pass_ctx+0x15d0 dw 20..35
+    float inv_proj_row1[4];             // +0x100 (16 B)
+    float inv_proj_row2[4];             // +0x110 (16 B)
+    float inv_proj_row3[4];             // +0x120 (16 B)
+    float gparam_lm[4];                 // +0x130 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
+    float default_lm_tint_spec[4];      // +0x140 (16 B): {def_tint.rgb, global_spec_scale}
+    float screen_size[2];               // +0x150 (8 B):  pass_ctx+0x15d0 dw 4..5
+    uint32_t frame_id;                  // +0x158 (4 B)
+    uint32_t stencil_ref;               // +0x15c (4 B):  default 0x09 (G-Buffer main scene)
+    uint32_t pass_id;                   // +0x160 (4 B):  0x3e
+    uint32_t view_idx;                  // +0x164 (4 B):  0 (primary main view)
+    uint32_t flags;                     // +0x168 (4 B)
+    uint32_t pad_16c;                   // +0x16c (4 B)
+};
+static_assert(sizeof(GxGbufMdiFrameSubmit) == 368u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, vp_row0) == 0x0B0u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, gparam_lm) == 0x130u);
+static_assert(offsetof(GxGbufMdiFrameSubmit, frame_id) == 0x158u);
 
 struct alignas(16) GxShadowCullViewPod {
     float frustum_planes[6][4];
@@ -593,4 +702,9 @@ __attribute__((visibility("hidden"))) void bb_gx_end_shadow_mdi_skip(void* pRend
 __attribute__((visibility("hidden"))) bool bb_gx_flush_instancing_sync(void* pInstMgr, uint8_t* passCtx, uint32_t subPassMin, uint32_t subPassMax) noexcept;
 // Per-frame tick called once from main scene view (passId == 0x3eu) so indoor rigid-Obj tracking advances even when CSM is inactive.
 __attribute__((visibility("hidden"))) void bb_gx_tick_local_shadow_frame() noexcept;
+// Shared helper reading the active 256-bit Map DrawGroup mask (StageRend +0x4e0 | observed area masks).
+__attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint32_t outDg[8]) noexcept;
+// Tier 2 Static G-Buffer MDI Render-Thread callback at main scene (passId=0x3e, subPass=4, phase=1):
+// captures live Camera CB (+0x15d0), GPARAM CB (+0x1930), default tint CB, frustum planes, and emits Op::GbufMdiDraw.
+__attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept;
 }

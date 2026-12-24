@@ -43,6 +43,15 @@ class Instance;
 class Runtime;
 class Scheduler;
 
+struct BindlessMaterialCbAuditSample {
+    u32 total_materials = 0;
+    u32 mats_with_dol1 = 0;
+    u32 mats_with_dol2 = 0;
+    u32 mats_with_nontrivial_cb = 0;
+    GpuMaterialEntry sample_entry{};
+    bool has_sample = false;
+};
+
 struct BindlessRegistrySnapshot {
     u32 tex_live = 0;
     u32 tex_cap = 0;
@@ -110,6 +119,10 @@ public:
     /// Exact `(guest_addr, is_srgb)` lookup for currently-resident sampled 2D texture slot.
     [[nodiscard]] u32 LookupTextureSlot(VAddr guest_addr, bool is_srgb) const noexcept;
 
+    /// Ensures a guest texture key (e.g., per-entity DOL1/DOL2) is queued for CPU 3 materialization
+    /// if its T# was cached and no ImageView is resident yet.
+    void EnsureTextureKeyEnqueued(VAddr guest_addr, bool is_srgb) noexcept;
+
     // ------------------------------------------------------------------------
     // Refcounted Material Table & G-Buffer Static Coverage Audit
     // ------------------------------------------------------------------------
@@ -150,6 +163,7 @@ public:
     [[nodiscard]] vk::Buffer MaterialBuffer() const noexcept;
 
     [[nodiscard]] BindlessRegistrySnapshot SnapshotStats() const noexcept;
+    [[nodiscard]] BindlessMaterialCbAuditSample SnapshotMaterialCbAudit() const noexcept;
     void LogAuditSummary(const char* reason = "periodic") const;
 
 private:

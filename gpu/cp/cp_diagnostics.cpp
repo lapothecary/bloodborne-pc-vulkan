@@ -227,6 +227,7 @@ const char* DirectVkOpShortName(u32 op) {
     case DirectVk::Op::SetDirectStateIds: return "SetDirState";
     case DirectVk::Op::LocalShadowStaticOp: return "LocalShdStat";
     case DirectVk::Op::ShadowMdiDraw: return "ShadowMdi";
+    case DirectVk::Op::GbufMdiDraw: return "GbufMdi";
     default: return "Op?";
     }
 }

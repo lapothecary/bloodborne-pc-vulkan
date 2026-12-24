@@ -201,6 +201,139 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_end_shadow_mdi_skip(
     }
 }
 
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
+    void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept {
+    const uint32_t gbufMode = gx_direct_vk::GpuGbufMdiMode();
+    if (!pRenderCtx || gbufMode == 0u || visMask64 == 0ULL) {
+        return;
+    }
+    uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
+    const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(renderBytes + 0x110);
+    const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+    if (rtViewIdx != 0u || rtPassId != 0x3eu) {
+        return;
+    }
+    uint8_t* gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(renderBytes + 0x438);
+    if (!gnmx_ctx_wrapper) {
+        uint8_t* pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x430);
+        if (!pDevCtx) {
+            pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x730);
+        }
+        if (pDevCtx) {
+            gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(pDevCtx + 0x08);
+        }
+    }
+    if (!gnmx_ctx_wrapper) {
+        return;
+    }
+
+    const uint32_t frameId = static_cast<uint32_t>(packedFrameFlags & 0xFFFFFFFFULL);
+    if (frameId == 0u) {
+        return;
+    }
+
+    auto isSanePtr = [](const void* p) noexcept -> bool {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        return a >= 0x10000ULL && a < 0x0000800000000000ULL;
+    };
+
+    // Sealed contract: `RenderPassCtx_ApplyPassState` (`0x22d32d0`) already copied the live
+    // Camera CB (`+0x15d0`, 216 floats) and GPARAM Lighting CB (`+0x1930`, 45 floats) onto pRenderCtx.
+    const auto* camCb = reinterpret_cast<const float*>(renderBytes + gx_csm::kPassCtxCameraCbOffset);
+    const auto* gpCb  = reinterpret_cast<const float*>(renderBytes + gx_csm::kPassCtxGparamCbOffset);
+
+    gx_csm::GxGbufMdiFrameSubmit fsub{};
+    const float eyeX = camCb[gx_csm::kCamCbEyeXDw];
+    const float eyeY = camCb[gx_csm::kCamCbEyeYDw];
+    const float eyeZ = camCb[gx_csm::kCamCbEyeZDw];
+    const float* r0 = camCb + gx_csm::kCamCbViewProjDw + 0u;
+    const float* r1 = camCb + gx_csm::kCamCbViewProjDw + 4u;
+    const float* r2 = camCb + gx_csm::kCamCbViewProjDw + 8u;
+    const float* r3 = camCb + gx_csm::kCamCbViewProjDw + 12u;
+
+    std::memcpy(fsub.vp_row0, r0, 16u);
+    std::memcpy(fsub.vp_row1, r1, 16u);
+    std::memcpy(fsub.vp_row2, r2, 16u);
+    std::memcpy(fsub.vp_row3, r3, 16u);
+    std::memcpy(fsub.inv_proj_row0, camCb + gx_csm::kCamCbInvProjDw + 0u, 16u);
+    std::memcpy(fsub.inv_proj_row1, camCb + gx_csm::kCamCbInvProjDw + 4u, 16u);
+    std::memcpy(fsub.inv_proj_row2, camCb + gx_csm::kCamCbInvProjDw + 8u, 16u);
+    std::memcpy(fsub.inv_proj_row3, camCb + gx_csm::kCamCbInvProjDw + 12u, 16u);
+
+    // Extract exact 6 inward-pointing world frustum planes from row-major camera-relative ViewProj
+    // (`vs_9da6aacb_gbuf.vert:74-81`: clip.i = dot(vp_row[i].xyz, world - eye) + vp_row[i].w).
+    // Works identically for Reverse-Z and Standard-Z since Vulkan/GNM clip Z is always in [0, w].
+    auto setPlane = [&](int idx, float nx, float ny, float nz, float camD) noexcept {
+        fsub.cull.frustum_planes[idx][0] = nx;
+        fsub.cull.frustum_planes[idx][1] = ny;
+        fsub.cull.frustum_planes[idx][2] = nz;
+        fsub.cull.frustum_planes[idx][3] = camD - (nx * eyeX + ny * eyeY + nz * eyeZ);
+    };
+    setPlane(0, r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]); // Left:   x + w >= 0
+    setPlane(1, r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]); // Right:  w - x >= 0
+    setPlane(2, r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]); // Bottom: y + w >= 0
+    setPlane(3, r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]); // Top:    w - y >= 0
+    setPlane(4, r2[0],         r2[1],         r2[2],         r2[3]);         // Far/Near: z >= 0
+    setPlane(5, r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]); // Near/Far: w - z >= 0
+
+    fsub.cull.eye_xyz_near_sq[0] = eyeX;
+    fsub.cull.eye_xyz_near_sq[1] = eyeY;
+    fsub.cull.eye_xyz_near_sq[2] = eyeZ;
+    fsub.cull.eye_xyz_near_sq[3] = 256.0f; // 16.0 m squared Early-Z near threshold
+    const uint32_t dgFlag = bb_gx_fill_active_draw_group(fsub.cull.active_draw_group);
+    fsub.cull.vis_mask64 = visMask64;
+    fsub.cull.view_flags = ((dgFlag != 0u) ? 1u : 0u) | (1u << 1) | (1u << 2);
+    fsub.cull.max_draws_per_bucket = 1024u;
+    fsub.cull.bucket_enable_mask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+
+    fsub.gparam_lm[0] = gpCb[gx_csm::kGparamCbLmPowMinDw];
+    fsub.gparam_lm[1] = gpCb[gx_csm::kGparamCbLmDirBiasDw];
+    fsub.gparam_lm[2] = gpCb[gx_csm::kGparamCbLmPowExpDw];
+    fsub.gparam_lm[3] = gpCb[gx_csm::kGparamCbLmIntScaleDw];
+
+    fsub.default_lm_tint_spec[0] = 1.0f;
+    fsub.default_lm_tint_spec[1] = 1.0f;
+    fsub.default_lm_tint_spec[2] = 1.0f;
+    fsub.default_lm_tint_spec[3] = gpCb[gx_csm::kGparamCbGlobalSpecScaleDw];
+
+    // Sealed default lightmap tint CB (`0x2253650`: `light_mgr + 0x5a38` -> `[+0x00]` -> `cb_res + 0x20`).
+    const uint8_t* lightMgr = *reinterpret_cast<const uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrLightMgrSingleton));
+    if (isSanePtr(lightMgr)) {
+        const auto* tintWrap = *reinterpret_cast<const uint8_t* const*>(
+            lightMgr + gx_csm::kLightMgrDefaultTintCbWrapOff);
+        if (isSanePtr(tintWrap)) {
+            const auto* cbRes = *reinterpret_cast<const uint8_t* const*>(tintWrap);
+            if (isSanePtr(cbRes)) {
+                const uint32_t reqSz =
+                    *reinterpret_cast<const uint32_t*>(cbRes + gx_csm::kRefBufRequestedSizeOffset);
+                const auto* pTint = *reinterpret_cast<const float* const*>(
+                    cbRes + gx_csm::kRefBufGpuBaseAddrOffset);
+                if (reqSz >= 12u && isSanePtr(pTint)) {
+                    fsub.default_lm_tint_spec[0] = pTint[0];
+                    fsub.default_lm_tint_spec[1] = pTint[1];
+                    fsub.default_lm_tint_spec[2] = pTint[2];
+                }
+            }
+        }
+    }
+
+    fsub.screen_size[0] = camCb[gx_csm::kCamCbScreenSizeDw + 0u];
+    fsub.screen_size[1] = camCb[gx_csm::kCamCbScreenSizeDw + 1u];
+    fsub.frame_id = frameId;
+    fsub.stencil_ref = gx_csm::kGbufStencilRefDefault;
+    fsub.pass_id = rtPassId;
+    fsub.view_idx = rtViewIdx;
+    fsub.flags = (gbufMode == 2u) ? 1u : 0u;
+
+    if (!gx_direct_vk::GbufMdiSubmitFrame(&fsub)) {
+        return;
+    }
+    gx_direct_vk::GbufMdiDrawArgs args{};
+    args.frame_id = frameId;
+    args.flags = fsub.flags;
+    gx_direct_vk::EmitGbufMdiDraw(gnmx_ctx_wrapper + 0x10, args);
+}
+
 namespace Bloodborne::CoreGraphics2::Gnm {
 
 // ============================================================================

@@ -185,6 +185,8 @@ struct GxMdiEntityRecord {
     uint64_t  drawMask64;
     uint64_t  skipMaskLo;
     uint64_t  skipMaskHi;
+    uint64_t  gbufSkipMaskLo;
+    uint64_t  gbufSkipMaskHi;
     uint64_t  dispMaskLo;
     uint64_t  dispMaskHi;
     uint32_t  entitySlot;
@@ -199,6 +201,7 @@ struct GxMdiEntityRecord {
     uint8_t   isObj;
     uint8_t   nodeKind;         // 1=DispEntity, 2=MapClusterB, 3=MapClusterA
     uint8_t   visibleModelMask; // Bitmask (bits 0..3) of visible ModelIns slots at registration
+    uint8_t   gbufBucketMask;   // Bitmask (bits 1..4) of Tier 2 GbufPsoBuckets on this entity
 };
 
 struct GxMdiSyncResult {
@@ -516,7 +519,8 @@ static inline uint8_t queryDispEntityLod(const uint8_t* ent, uint32_t lodBitmask
 }
 
 static void deactivateMdiTrackedEntity(const void* pNode) noexcept {
-    if (gx_direct_vk::GpuShadowMdiMode() == 0u || pNode == nullptr) {
+    if ((gx_direct_vk::GpuShadowMdiMode() == 0u && gx_direct_vk::GpuGbufMdiMode() == 0u) ||
+        pNode == nullptr) {
         return;
     }
     const uintptr_t key = reinterpret_cast<uintptr_t>(pNode);
@@ -710,6 +714,7 @@ static inline void extractMaterialTexturesFromResolvedMat(
     uint16_t& outSrgbMask,
     uint16_t& outPresentMask,
     float outUvScale01[4],
+    float outUvScale23[4],
     uint32_t& outSamplerWrapPack,
     uint32_t ioDiag[8]) noexcept {
     for (int i = 0; i < 12; ++i) {
@@ -721,6 +726,10 @@ static inline void extractMaterialTexturesFromResolvedMat(
     outUvScale01[1] = 1.0f;
     outUvScale01[2] = 1.0f;
     outUvScale01[3] = 1.0f;
+    outUvScale23[0] = 1.0f;
+    outUvScale23[1] = 1.0f;
+    outUvScale23[2] = 1.0f;
+    outUvScale23[3] = 1.0f;
     outSamplerWrapPack = 0u; // Default all 4 groups to Repeat/Repeat (slot 0)
     if (!isSaneGuestPtr(resolvedMat)) {
         ++ioDiag[0]; // bad_mat
@@ -799,6 +808,14 @@ static inline void extractMaterialTexturesFromResolvedMat(
             }
         } else if (dstIdx == 1) {
             setGroupWrap(0u, false);
+            const float sx =
+                *reinterpret_cast<const float*>(entry + gx_csm::kMatTexEntryUvScaleXOffset);
+            const float sy =
+                *reinterpret_cast<const float*>(entry + gx_csm::kMatTexEntryUvScaleYOffset);
+            if (std::isfinite(sx) && std::isfinite(sy) && sx != 0.0f && sy != 0.0f) {
+                outUvScale23[0] = sx;
+                outUvScale23[1] = sy;
+            }
         } else if (dstIdx == 4) {
             setGroupWrap(1u, true);
             const float sx =
@@ -811,6 +828,14 @@ static inline void extractMaterialTexturesFromResolvedMat(
             }
         } else if (dstIdx == 8) {
             setGroupWrap(1u, false);
+            const float sx =
+                *reinterpret_cast<const float*>(entry + gx_csm::kMatTexEntryUvScaleXOffset);
+            const float sy =
+                *reinterpret_cast<const float*>(entry + gx_csm::kMatTexEntryUvScaleYOffset);
+            if (std::isfinite(sx) && std::isfinite(sy) && sx != 0.0f && sy != 0.0f) {
+                outUvScale23[2] = sx;
+                outUvScale23[3] = sy;
+            }
         } else if (dstIdx == 9) {
             setGroupWrap(2u, true);
         } else if (dstIdx == 10) {
@@ -912,10 +937,12 @@ static inline bool isEligibleCutoutGbufMaterial(const uint8_t* flverMat,
            !u16ContainsAscii(spx, slen, "DirtMask") && !u16ContainsAscii(spx, slen, "Mul");
 }
 
-// Sealed from all 71 unique .spx shaders in allmaterialbnd.mtdbnd.dcx & 2,767 real FLVER2 maps:
-// classifies static submesh into Tier 2 `GbufPsoBucket` (0..4) + `GbufFallbackReason` (0..6)
-// and computes a stable content-only material hash (no raw guest pointers -> cross-FLVER dedup!).
+// Sealed from all 71 unique .spx shaders in allmaterialbnd.mtdbnd.dcx, `sub_0edccc0`, and
+// `flverMat + 0x128`: classifies static submesh into Tier 2 `GbufPsoBucket` (0..4) +
+// `GbufFallbackReason` (0..7), packs exact 128 B GpuMaterialEntry CB scalars, and computes
+// a deterministic content-only material hash (no raw guest pointers -> cross-FLVER dedup!).
 static inline void classifyFlverGbufMaterial(
+    const uint8_t* resolvedMat,
     const uint8_t* flverMat,
     uint32_t matFlags,
     uint32_t info8c,
@@ -927,23 +954,33 @@ static inline void classifyFlverGbufMaterial(
     uint16_t texSrgbMask,
     uint32_t texSamplerWrapPack,
     const float uvScale01[4],
+    const float uvScale23[4],
     uint8_t& outBucket,
     uint8_t& outFbReason,
     uint8_t& outFlagsExtra,
     uint32_t& outMatKeyHash,
     float outCbReg0[4],
-    float outCbReg1[4]) noexcept {
+    float outCbReg1[4],
+    float outExtraParams[4],
+    float& outAlphaRef) noexcept {
     outBucket = 0u;      // GbufPsoBucket::Fallback
     outFbReason = 7u;    // GbufFallbackReason::Other
     outFlagsExtra = 0u;
     outMatKeyHash = 0u;
-    outCbReg0[0] = 1.0f; outCbReg0[1] = 1.0f; outCbReg0[2] = 1.0f; outCbReg0[3] = 1.0f;
+    outCbReg0[0] = 1.0f; outCbReg0[1] = 1.0f; outCbReg0[2] = 1.0f; outCbReg0[3] = 0.0f;
     outCbReg1[0] = 1.0f; outCbReg1[1] = 1.0f; outCbReg1[2] = 1.0f; outCbReg1[3] = 0.0f;
+    outExtraParams[0] = 0.0f; outExtraParams[1] = 0.0f; outExtraParams[2] = 0.0f; outExtraParams[3] = 0.0f;
+    outAlphaRef = 0.0f;
 
     uint64_t h = 0xcbf29ce484222325ULL;
     auto mix64 = [&h](uint64_t v) noexcept {
         h ^= v;
         h *= 0x100000001b3ULL;
+    };
+    auto mixFloat = [&mix64](float v) noexcept {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &v, sizeof(bits));
+        mix64(bits);
     };
     mix64((static_cast<uint64_t>(matFlags) << 32u) | static_cast<uint64_t>(info8c));
     for (int i = 0; i < 12; ++i) {
@@ -951,9 +988,28 @@ static inline void classifyFlverGbufMaterial(
     }
     mix64((static_cast<uint64_t>(texSamplerWrapPack) << 16u) | static_cast<uint64_t>(texSrgbMask));
     for (int i = 0; i < 4; ++i) {
-        uint32_t bits = 0u;
-        std::memcpy(&bits, &uvScale01[i], sizeof(bits));
-        mix64(bits);
+        mixFloat(uvScale01[i]);
+        mixFloat(uvScale23[i]);
+    }
+
+    // Sealed param-override CB (`sub_0edccc0`, `resolvedMat + 0xe0` -> VS/PS/GS CB2):
+    //   extra_params[0] = subsurf_scale, [1] = mask_scale, [2] = mask_offset (-0.5 * mask_scale).
+    if (isSaneGuestPtr(resolvedMat)) {
+        const uint8_t* pBlk = resolvedMat + gx_csm::kResolvedMatParamBlkOffset;
+        if (pBlk[gx_csm::kMatParamSubsurfFlagOffset] != 0u) {
+            const float ss = *reinterpret_cast<const float*>(pBlk + gx_csm::kMatParamSubsurfScaleOffset);
+            if (std::isfinite(ss)) {
+                outExtraParams[0] = ss;
+            }
+        }
+        if (pBlk[gx_csm::kMatParamMaskFlagAOffset] != 0u ||
+            pBlk[gx_csm::kMatParamMaskFlagBOffset] != 0u) {
+            const float ms = *reinterpret_cast<const float*>(pBlk + gx_csm::kMatParamMaskScaleOffset);
+            if (std::isfinite(ms)) {
+                outExtraParams[1] = ms;
+                outExtraParams[2] = ms * -0.5f;
+            }
+        }
     }
 
     if (isSaneGuestPtr(flverMat)) {
@@ -972,21 +1028,54 @@ static inline void classifyFlverGbufMaterial(
                     mix64(lo);
                     mix64(hi);
                 }
-                auto copyFinite4 = [](const float* src, float dst[4]) noexcept {
-                    for (int i = 0; i < 4; ++i) {
-                        const float v = src[i];
-                        if (std::isfinite(v)) {
-                            dst[i] = v;
-                        }
+                const uint32_t dwords = regCount * 4u;
+                // dw 0..2: diffuse_tint_rgb (`g_DiffuseMapColor`)
+                for (uint32_t i = 0u; i < 3u && (gx_csm::kMatCbRegDiffuseTintDw + i) < dwords; ++i) {
+                    const float v = cbData[gx_csm::kMatCbRegDiffuseTintDw + i];
+                    if (std::isfinite(v)) {
+                        outCbReg0[i] = v;
                     }
-                };
-                copyFinite4(cbData, outCbReg0);
-                if (regCount >= 2u) {
-                    copyFinite4(cbData + 4u, outCbReg1);
+                }
+                // dw 4..6: spec_tint_rgb (`g_SpecularMapColor`)
+                for (uint32_t i = 0u; i < 3u && (gx_csm::kMatCbRegSpecTintDw + i) < dwords; ++i) {
+                    const float v = cbData[gx_csm::kMatCbRegSpecTintDw + i];
+                    if (std::isfinite(v)) {
+                        outCbReg1[i] = v;
+                    }
+                }
+                // dw 8: gloss_raw (`g_SpecularPower` -> gloss_scale = gloss_raw * 0.00390625f)
+                if (gx_csm::kMatCbRegGlossRawDw < dwords) {
+                    const float g = cbData[gx_csm::kMatCbRegGlossRawDw];
+                    if (std::isfinite(g)) {
+                        outCbReg1[3] = g * 0.00390625f;
+                    }
+                }
+                // dw 20..22: alpha_ref, dither_scale, alpha_pass (cutout `ps_1c3953c6`)
+                if (gx_csm::kMatCbRegAlphaRefDw < dwords) {
+                    const float ar = cbData[gx_csm::kMatCbRegAlphaRefDw];
+                    if (std::isfinite(ar)) {
+                        outAlphaRef = ar;
+                    }
+                }
+                if (gx_csm::kMatCbRegDitherScaleDw < dwords) {
+                    const float ds = cbData[gx_csm::kMatCbRegDitherScaleDw];
+                    if (std::isfinite(ds)) {
+                        outExtraParams[3] = ds;
+                    }
+                }
+                if (gx_csm::kMatCbRegAlphaPassDw < dwords) {
+                    const float ap = cbData[gx_csm::kMatCbRegAlphaPassDw];
+                    if (std::isfinite(ap)) {
+                        outCbReg0[3] = ap;
+                    }
                 }
             }
         }
     }
+    for (int i = 0; i < 4; ++i) {
+        mixFloat(outExtraParams[i]);
+    }
+    mixFloat(outAlphaRef);
 
     if (numVbs > 1u) {
         outFbReason = 4u; // MultiVbStream
@@ -1133,6 +1222,230 @@ static inline bool inspectDispEntityLiveState(const uint8_t* ent,
     return hasFirst;
 }
 
+// Sealed from `0x2253650`, `0x2253970`, `0x1d6f9d0`, and `0x1d245f0`: extracts per-entity
+// lightmap UV scale/offset (`d30+0xc0`), per-entity DOL1/DOL2 SRV T# (`d30+0xb0/+0xb8`),
+// DOL1 tint CB (`d30+0xb0 -> vtbl[0x78]`), `inst_alpha` (`item_env+0xec`), `amb_w`
+// (`item_env+0x158`), and G-Buffer RT3.w `mat_id_u8` (`LightEnvTable` / `EnvProbeMap`).
+static inline uint64_t dinkumHashU64(uint64_t key) noexcept {
+    const uint64_t x = (key & 0x7fffffffffffffffULL) ^ 0xdeadbeefULL;
+    const int64_t q = static_cast<int64_t>(x / 127773ULL);
+    const int64_t r = static_cast<int64_t>(x - static_cast<uint64_t>(q) * 127773ULL);
+    const int64_t d = r * 16807LL - q * 2836LL;
+    return (d >= 0) ? static_cast<uint64_t>(d)
+                    : static_cast<uint64_t>(d + 0x7fffffffffffffffLL);
+}
+
+static inline const uint8_t* dinkumBucketFindU64Safe(const uint8_t* mapBase,
+                                                     uint64_t key, uint64_t h) noexcept {
+    if (!isSaneGuestPtr(mapBase)) {
+        return nullptr;
+    }
+    const uint64_t mask = *reinterpret_cast<const uint64_t*>(mapBase + 0x40u);
+    const uint64_t maxidx = *reinterpret_cast<const uint64_t*>(mapBase + 0x48u);
+    if (mask == 0ULL || maxidx == 0ULL || maxidx > 0x100000ULL) {
+        return nullptr;
+    }
+    uint64_t b = h & mask;
+    if (b >= maxidx) {
+        b += ~(mask >> 1u);
+    }
+    if (b >= maxidx) {
+        return nullptr;
+    }
+    const uint8_t* head = *reinterpret_cast<const uint8_t* const*>(mapBase + 0x00u);
+    const uint8_t* vec  = *reinterpret_cast<const uint8_t* const*>(mapBase + 0x20u);
+    if (!isSaneGuestPtr(head) || !isSaneGuestPtr(vec)) {
+        return nullptr;
+    }
+    const size_t off = static_cast<size_t>(b) * 48u;
+    const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(vec + off + 0x10u);
+    if (!isSaneGuestPtr(node) || node == head) {
+        return nullptr;
+    }
+    const uint8_t* last = *reinterpret_cast<const uint8_t* const*>(vec + off + 0x28u);
+    if (!isSaneGuestPtr(last)) {
+        return nullptr;
+    }
+    const uint8_t* endNode = *reinterpret_cast<const uint8_t* const*>(last);
+    for (uint32_t guard = 0u; guard < 256u && isSaneGuestPtr(node) && node != endNode; ++guard) {
+        const uint64_t nk = *reinterpret_cast<const uint64_t*>(node + 0x10u);
+        if (nk < key) {
+            node = *reinterpret_cast<const uint8_t* const*>(node);
+            continue;
+        }
+        if (nk == key) {
+            return node;
+        }
+        break;
+    }
+    return nullptr;
+}
+
+static inline void extractEntityGbufColdData(const uint8_t* d30,
+                                             const uint8_t* itemEnv,
+                                             gx_csm::GxStaticEntityRegHeader& hdr) noexcept {
+    hdr.entity_dol_addrs[0] = 0ULL;
+    hdr.entity_dol_addrs[1] = 0ULL;
+    hdr.lm_uv_scale_off[0] = 1.0f;
+    hdr.lm_uv_scale_off[1] = 1.0f;
+    hdr.lm_uv_scale_off[2] = 0.0f;
+    hdr.lm_uv_scale_off[3] = 0.0f;
+    hdr.lm_tint[0] = 1.0f;
+    hdr.lm_tint[1] = 1.0f;
+    hdr.lm_tint[2] = 1.0f;
+    hdr.amb_w = 1.0f;
+    hdr.inst_alpha = 1.0f;
+    hdr.mat_id_u8 = 0u;
+    hdr.entity_dol_srgb_mask = 0u;
+    hdr.entity_gbuf_flags = 0u;
+
+    const uintptr_t expectedSrvVtbl = GX_VMA(gx_csm::kVmaVtblCgShaderResourceView);
+    using GetPtrFn = const uint8_t* (GX_SYSV_ABI *)(void*);
+    uint32_t dolTSharps[2][8];
+    uint32_t dolTSharpCount = 0u;
+
+    if (isSaneGuestPtr(d30)) {
+        const uint8_t flagD0 = d30[gx_csm::kLightEnvObjFlagD0Offset];
+        const uint8_t flagD1 = d30[gx_csm::kLightEnvObjFlagD1Offset];
+        if (flagD0 == 0u && flagD1 == 0u) {
+            const auto* uv = reinterpret_cast<const float*>(d30 + gx_csm::kLightEnvObjLmUvOffset);
+            if (std::isfinite(uv[0]) && std::isfinite(uv[1]) &&
+                std::isfinite(uv[2]) && std::isfinite(uv[3])) {
+                std::memcpy(hdr.lm_uv_scale_off, uv, 16u);
+            }
+        }
+        if (flagD1 == 0u) {
+            auto extractDolSlot = [&](const uint8_t* wrap, uint32_t idx) noexcept {
+                if (!isSaneGuestPtr(wrap)) {
+                    return;
+                }
+                void* const* wvt = *reinterpret_cast<void* const* const*>(wrap);
+                if (!isSaneGuestPtr(wvt) || !isSaneGuestPtr(wvt[3])) {
+                    return;
+                }
+                const uint8_t* srv = reinterpret_cast<GetPtrFn>(wvt[3])(const_cast<uint8_t*>(wrap));
+                if (isSaneGuestPtr(srv) &&
+                    *reinterpret_cast<const uintptr_t*>(srv) == expectedSrvVtbl) {
+                    const uint64_t q0 =
+                        *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset);
+                    const uint64_t q1 =
+                        *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset + 8u);
+                    const uint64_t imgType = (q1 >> 60u) & 0xFu;
+                    const uint64_t va = (q0 & ((1ULL << 38u) - 1ULL)) << 8u;
+                    if (imgType == 9u && va != 0ULL) {
+                        const uint32_t dfmt = static_cast<uint32_t>((q0 >> 52u) & 0x3Fu);
+                        const uint32_t nfmt = static_cast<uint32_t>((q0 >> 58u) & 0xFu);
+                        const bool isSrgb =
+                            (nfmt == 9u) && (dfmt == 1u || dfmt == 3u || dfmt == 10u ||
+                                             dfmt == 35u || dfmt == 36u || dfmt == 37u || dfmt == 41u);
+                        hdr.entity_dol_addrs[idx] = va;
+                        hdr.entity_gbuf_flags |= static_cast<uint8_t>(1u << idx);
+                        if (isSrgb) {
+                            hdr.entity_dol_srgb_mask |= static_cast<uint8_t>(1u << idx);
+                        }
+                        if (dolTSharpCount < 2u) {
+                            std::memcpy(dolTSharps[dolTSharpCount],
+                                        srv + gx_csm::kCgSrvTSharpOffset, 32u);
+                            ++dolTSharpCount;
+                        }
+                    }
+                }
+                if (idx == 0u && isSaneGuestPtr(wvt[15])) {
+                    const uint8_t* cbRes =
+                        reinterpret_cast<GetPtrFn>(wvt[15])(const_cast<uint8_t*>(wrap));
+                    if (isSaneGuestPtr(cbRes)) {
+                        const uint32_t reqSz = *reinterpret_cast<const uint32_t*>(
+                            cbRes + gx_csm::kRefBufRequestedSizeOffset);
+                        const auto* pTint = *reinterpret_cast<const float* const*>(
+                            cbRes + gx_csm::kRefBufGpuBaseAddrOffset);
+                        if (reqSz >= 12u && isSaneGuestPtr(pTint) &&
+                            std::isfinite(pTint[0]) && std::isfinite(pTint[1]) &&
+                            std::isfinite(pTint[2])) {
+                            hdr.lm_tint[0] = pTint[0];
+                            hdr.lm_tint[1] = pTint[1];
+                            hdr.lm_tint[2] = pTint[2];
+                            hdr.entity_gbuf_flags |= (1u << 2u);
+                        }
+                    }
+                }
+            };
+            const auto* dol1Wrap = *reinterpret_cast<const uint8_t* const*>(
+                d30 + gx_csm::kLightEnvObjDol1WrapOffset);
+            const auto* dol2Wrap = *reinterpret_cast<const uint8_t* const*>(
+                d30 + gx_csm::kLightEnvObjDol2WrapOffset);
+            extractDolSlot(dol1Wrap, 0u);
+            extractDolSlot(dol2Wrap, 1u);
+        }
+    }
+    if (dolTSharpCount > 0u) {
+        gx_direct_vk::BindlessNoteTexTSharps(&dolTSharps[0][0], dolTSharpCount);
+    }
+
+    if (isSaneGuestPtr(itemEnv)) {
+        const float ia = *reinterpret_cast<const float*>(itemEnv + gx_csm::kDrawParamInstAlphaOffset);
+        if (std::isfinite(ia)) {
+            hdr.inst_alpha = ia;
+        }
+        const float aw = *reinterpret_cast<const float*>(itemEnv + gx_csm::kDrawParamAmbWOffset);
+        if (std::isfinite(aw)) {
+            hdr.amb_w = aw;
+        }
+        const uint8_t* lightMgr =
+            *reinterpret_cast<const uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrLightMgrSingleton));
+        if (isSaneGuestPtr(lightMgr)) {
+            if (lightMgr[gx_csm::kLightMgrUseEnvTableFlagOffset] != 0u) {
+                const uint64_t k =
+                    *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamLightEnvKeyOffset);
+                const uint32_t lo = static_cast<uint32_t>(k);
+                const uint32_t hi = static_cast<uint32_t>(k >> 32u);
+                if (lo < 16u && hi < 65536u) {
+                    const uint8_t* tbl = *reinterpret_cast<const uint8_t* const*>(
+                        lightMgr + gx_csm::kLightMgrEnvTableBaseOffset + static_cast<size_t>(lo) * 8u);
+                    if (isSaneGuestPtr(tbl)) {
+                        hdr.mat_id_u8 =
+                            *reinterpret_cast<const uint32_t*>(tbl + static_cast<size_t>(hi) * 48u + 4u) &
+                            0xFFu;
+                    }
+                }
+            } else {
+                const uint8_t* host =
+                    *reinterpret_cast<const uint8_t* const*>(lightMgr + gx_csm::kLightMgrEnvHostPtrOffset);
+                if (isSaneGuestPtr(host)) {
+                    const uint8_t* probeMap = *reinterpret_cast<const uint8_t* const*>(
+                        host + gx_csm::kEnvHostProbeMapPtrOffset);
+                    if (isSaneGuestPtr(probeMap)) {
+                        const uint64_t pkey =
+                            *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamProbeKeyOffset);
+                        const uint8_t* mb = probeMap + 0x10u;
+                        const uint8_t* node = dinkumBucketFindU64Safe(mb, pkey, dinkumHashU64(pkey));
+                        if (!node) {
+                            node = dinkumBucketFindU64Safe(mb, 0x0000000100000001ULL,
+                                                           dinkumHashU64(0x0000000100000001ULL));
+                        }
+                        if (!node) {
+                            node = dinkumBucketFindU64Safe(mb, 0xffffffffffffffffULL,
+                                                           dinkumHashU64(0xffffffffffffffffULL));
+                        }
+                        const uint8_t* probe = nullptr;
+                        if (isSaneGuestPtr(node)) {
+                            probe = *reinterpret_cast<const uint8_t* const*>(node + 0x18u);
+                        } else {
+                            const uint8_t* head = *reinterpret_cast<const uint8_t* const*>(mb);
+                            if (isSaneGuestPtr(head)) {
+                                probe = *reinterpret_cast<const uint8_t* const*>(head + 0x18u);
+                            }
+                        }
+                        if (isSaneGuestPtr(probe)) {
+                            hdr.mat_id_u8 = *reinterpret_cast<const uint32_t*>(probe + 0x08u) & 0xFFu;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hdr.entity_gbuf_flags |= (1u << 3u); // Valid
+}
+
 static bool extractSubmeshesFromModelRes(
     const uint8_t* model,
     const float* pMatData,
@@ -1142,12 +1455,16 @@ static bool extractSubmeshesFromModelRes(
     uint64_t dispMaskHi,
     gx_csm::GxStaticSubmeshRegDesc* outSubs,
     uint32_t maxSubs,
-    uint32_t& outOpaqueCount,
+    uint32_t& outSubCount,
+    uint32_t& outShadowOpaqueCount,
     uint32_t& outFallbackCount,
     uint32_t& outWindOrSkinCount,
     uint32_t& outTotalShadowSubs,
     uint64_t& outOpaqueMeshMaskLo,
     uint64_t& outOpaqueMeshMaskHi,
+    uint64_t& outGbufSkipMaskLo,
+    uint64_t& outGbufSkipMaskHi,
+    uint8_t& outGbufBucketMask,
     GxExtractFailCounts& outFails) noexcept {
     if (!isSaneGuestPtr(model)) {
         return false;
@@ -1288,15 +1605,22 @@ static bool extractSubmeshesFromModelRes(
                 continue;
             }
         }
+        bool isCutoutGbufOnly = false;
         if (matFlags != 1u || info8c != 0u) {
             ++outFallbackCount;
             ++outFails.alpha;
-            // Honest Tier 2 G-Buffer audit: count rigid 1-layer cutout submeshes
-            // (`GbufPsoBucket::AlphaCutout1L`) while keeping Tier 1 Shadow MDI untouched.
+            // Honest Tier 2 G-Buffer audit: rigid 1-layer cutout submeshes (`AlphaCutout1L`)
+            // remain Shadow Fallbacks (`is_shadow_caster = 0`), and when `BB_GPU_GBUF_MDI != 0`
+            // are also registered into StaticMeshRegistry so `gbuf_cull.comp` culls bucket 4.
             if (isEligibleCutoutGbufMaterial(flverMat, matFlags, info8c)) {
                 ++outFails.cutoutGbuf;
+                if (gx_direct_vk::GpuGbufMdiMode() != 0u) {
+                    isCutoutGbufOnly = true;
+                }
             }
-            continue;
+            if (!isCutoutGbufOnly) {
+                continue;
+            }
         }
 
         const uint16_t numIbs = *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntryNumIbsOffset);
@@ -1386,20 +1710,27 @@ static bool extractSubmeshesFromModelRes(
         uint16_t matTexSrgbMask = 0u;
         uint16_t matTexPresentMask = 0u;
         float matUvScale01[4]{1.0f, 1.0f, 1.0f, 1.0f};
+        float matUvScale23[4]{1.0f, 1.0f, 1.0f, 1.0f};
         uint32_t matSamplerWrapPack = 0u;
         extractMaterialTexturesFromResolvedMat(mat, matTexAddrs, matTexSrgbMask,
-                                               matTexPresentMask, matUvScale01,
+                                               matTexPresentMask, matUvScale01, matUvScale23,
                                                matSamplerWrapPack, localTexDiag);
         uint8_t gbufBucket = 0u;
         uint8_t gbufFbReason = 0u;
         uint8_t matFlagsExtra = 0u;
         uint32_t matKeyHash = 0u;
-        float matCbReg0[4]{1.0f, 1.0f, 1.0f, 1.0f};
+        float matCbReg0[4]{1.0f, 1.0f, 1.0f, 0.0f};
         float matCbReg1[4]{1.0f, 1.0f, 1.0f, 0.0f};
-        classifyFlverGbufMaterial(flverMat, matFlags, info8c, numVbs, hasNormal, hasUv0,
+        float matExtraParams[4]{0.0f, 0.0f, 0.0f, 0.0f};
+        float matAlphaRef = 0.0f;
+        classifyFlverGbufMaterial(mat, flverMat, matFlags, info8c, numVbs, hasNormal, hasUv0,
                                   attrUv1Off, matTexAddrs, matTexSrgbMask, matSamplerWrapPack,
-                                  matUvScale01, gbufBucket, gbufFbReason, matFlagsExtra,
-                                  matKeyHash, matCbReg0, matCbReg1);
+                                  matUvScale01, matUvScale23, gbufBucket, gbufFbReason,
+                                  matFlagsExtra, matKeyHash, matCbReg0, matCbReg1,
+                                  matExtraParams, matAlphaRef);
+        if (isCutoutGbufOnly && gbufBucket != 4u) {
+            continue;
+        }
         const uint64_t vbGpuBase = reinterpret_cast<uint64_t>(
             *reinterpret_cast<const void* const*>(vbGpuObj + gx_csm::kRefBufGpuBaseAddrOffset));
         const uint32_t vbReqSize =
@@ -1430,7 +1761,8 @@ static bool extractSubmeshesFromModelRes(
             }
         }
 
-        const uint32_t prevOpaqueCount = outOpaqueCount;
+        const uint32_t prevSubCount = outSubCount;
+        const uint32_t prevShadowCount = outShadowOpaqueCount;
         bool subOk = false;
         bool hadCandidateIb = false;
         bool subUnsupported = (m >= 128);
@@ -1477,12 +1809,15 @@ static bool extractSubmeshesFromModelRes(
                 subUnsupported = true;
                 continue;
             }
-            if (outOpaqueCount >= maxSubs) {
+            if (outSubCount >= maxSubs) {
                 subUnsupported = true;
                 break;
             }
 
-            auto& dst = outSubs[outOpaqueCount++];
+            auto& dst = outSubs[outSubCount++];
+            if (!isCutoutGbufOnly) {
+                ++outShadowOpaqueCount;
+            }
             dst = {};
             dst.vb_va = vbGpuBase + vbFoldedOff;
             dst.vb2_va = vb2Va;
@@ -1506,8 +1841,8 @@ static bool extractSubmeshesFromModelRes(
             dst.lod_level = static_cast<uint8_t>(entryLod);
             dst.is_u32_index = (fmt == 0x2au) ? 1u : 0u;
             dst.cull_mode = static_cast<uint8_t>(cull);
-            dst.is_alpha_test = 0u;
-            dst.is_shadow_caster = 1u;
+            dst.is_alpha_test = isCutoutGbufOnly ? 1u : 0u;
+            dst.is_shadow_caster = isCutoutGbufOnly ? 0u : 1u;
             dst.has_custom_world = useCustomWorld ? 1u : 0u;
             dst.color_offset = attrColOff;
             dst.pso_bucket_id = gbufBucket;
@@ -1522,6 +1857,9 @@ static bool extractSubmeshesFromModelRes(
             std::memcpy(dst.mat_cb_reg0, matCbReg0, 16u);
             std::memcpy(dst.mat_cb_reg1, matCbReg1, 16u);
             std::memcpy(dst.mat_uv_scale01, matUvScale01, 16u);
+            std::memcpy(dst.mat_uv_scale23, matUvScale23, 16u);
+            std::memcpy(dst.mat_extra_params, matExtraParams, 16u);
+            dst.mat_alpha_ref = matAlphaRef;
             std::memcpy(dst.tex_guest_addrs, matTexAddrs, sizeof(matTexAddrs));
             dst.tex_srgb_mask = matTexSrgbMask;
             dst.tex_present_mask = matTexPresentMask;
@@ -1534,23 +1872,36 @@ static bool extractSubmeshesFromModelRes(
             subOk = true;
         }
         if (subUnsupported) {
-            outOpaqueCount = prevOpaqueCount; // Never partially split one meshIdx across MDI & legacy
-            ++outFallbackCount;
-            if (subCullFail) {
-                ++outFails.cull;
-            } else {
-                ++outFails.other;
+            outSubCount = prevSubCount;
+            outShadowOpaqueCount = prevShadowCount;
+            if (!isCutoutGbufOnly) {
+                ++outFallbackCount;
+                if (subCullFail) {
+                    ++outFails.cull;
+                } else {
+                    ++outFails.other;
+                }
             }
         } else if (!subOk) {
-            if (hadCandidateIb) {
+            if (!isCutoutGbufOnly && hadCandidateIb) {
                 ++outFallbackCount;
                 ++outFails.other;
             }
         } else {
-            if (m < 64) {
-                outOpaqueMeshMaskLo |= (1ULL << static_cast<uint32_t>(m));
-            } else {
-                outOpaqueMeshMaskHi |= (1ULL << static_cast<uint32_t>(m - 64));
+            if (!isCutoutGbufOnly) {
+                if (m < 64) {
+                    outOpaqueMeshMaskLo |= (1ULL << static_cast<uint32_t>(m));
+                } else {
+                    outOpaqueMeshMaskHi |= (1ULL << static_cast<uint32_t>(m - 64));
+                }
+            }
+            if (gbufBucket >= 1u && gbufBucket <= 4u) {
+                outGbufBucketMask |= static_cast<uint8_t>(1u << gbufBucket);
+                if (m < 64) {
+                    outGbufSkipMaskLo |= (1ULL << static_cast<uint32_t>(m));
+                } else {
+                    outGbufSkipMaskHi |= (1ULL << static_cast<uint32_t>(m - 64));
+                }
             }
         }
     }
@@ -1591,7 +1942,8 @@ static inline bool insertMdiTableRecordLocked(uintptr_t key, uint32_t hidx,
 
 static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     const uint32_t mdiMode = gx_direct_vk::GpuShadowMdiMode();
-    if (mdiMode == 0u || !isSaneGuestPtr(ent)) {
+    const uint32_t gbufMode = gx_direct_vk::GpuGbufMdiMode();
+    if ((mdiMode == 0u && gbufMode == 0u) || !isSaneGuestPtr(ent)) {
         return {};
     }
     const uintptr_t key = reinterpret_cast<uintptr_t>(ent);
@@ -1637,9 +1989,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
 
     if (matchSlot >= 0) {
         auto& rec = tbl[matchSlot];
-        if (rec.entityClass == 3u) {
+        if (rec.entityClass == 3u && rec.entitySlot == 0xFFFFFFFFu) {
             unlockMdiTable();
-            return {}; // Already classified as Fallback
+            return {}; // Already classified as Fallback with no G-Buffer MDI submeshes
         }
         // Detect runtime ModelDispMask / ModelIns visibility / custom materialResolver mutations
         // (e.g., breaking tables/furniture or toggling hidden map/object parts): immediately retire
@@ -1738,18 +2090,23 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     // Cold path: extract submeshes & classify entity (PureOpaqueMdi / MixedMdi / Fallback).
     gx_csm::GxStaticEntityRegHeader hdr{};
     gx_csm::GxStaticSubmeshRegDesc subs[64];
+    uint32_t totalSubsOut = 0u;
     uint32_t opaqueCnt = 0u;
     uint32_t fallbackCnt = 0u;
     uint32_t windOrSkinCnt = 0u;
     uint32_t totalShadowCnt = 0u;
     uint64_t opaqueMaskLo = 0ULL;
     uint64_t opaqueMaskHi = 0ULL;
+    uint64_t gbufMaskLo = 0ULL;
+    uint64_t gbufMaskHi = 0ULL;
+    uint8_t gbufBucketMask = 0u;
     uintptr_t modelResAddr = 0u;
     uint32_t lodBitmask = 1u;
     uint8_t initLod = 0u;
     uint64_t regDispMaskLo = ~0ULL;
     uint64_t regDispMaskHi = ~0ULL;
     uint8_t regVisModelMask = 0u;
+    const uint8_t* chosenModelIns = nullptr;
     bool isObj = false;
     uint32_t fbReason = 0u; // 1=mapA, 2=wind, 3=objMix, 4=multiIns, 5=alpha, 6=noMat, 7=bone, 8=cull, 9=other
     GxExtractFailCounts failCounts{};
@@ -1807,8 +2164,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
             return {};
         }
         if (!extractSubmeshesFromModelRes(modelRes, nullptr, 1u, 0u, ~0ULL, ~0ULL, subs, 64u,
-                                          opaqueCnt, fallbackCnt, windOrSkinCnt, totalShadowCnt,
-                                          opaqueMaskLo, opaqueMaskHi, failCounts)) {
+                                          totalSubsOut, opaqueCnt, fallbackCnt, windOrSkinCnt,
+                                          totalShadowCnt, opaqueMaskLo, opaqueMaskHi,
+                                          gbufMaskLo, gbufMaskHi, gbufBucketMask, failCounts)) {
             return {}; // GPU buffers not ready yet -> retry next frame
         }
         modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
@@ -1833,6 +2191,10 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         hdr.world_aabb_min[0] = aabb[0]; hdr.world_aabb_min[1] = aabb[1]; hdr.world_aabb_min[2] = aabb[2];
         hdr.world_aabb_max[0] = aabb[4]; hdr.world_aabb_max[1] = aabb[5]; hdr.world_aabb_max[2] = aabb[6];
         hdr.entity_flags = (1u << 1) | (1u << 5); // kInstFlagMapPiece | kInstFlagMapClusterB
+        if (gbufMode != 0u) {
+            extractEntityGbufColdData(ent + gx_csm::kMapClusterBLightEnvObjOffset,
+                                      ent + gx_csm::kMapClusterBDrawParamOffset, hdr);
+        }
     } else {
         // SprjFD4ModelDispEntity (<Map or stationary rigid <Obj)
         if (!isDispEntityVisibleAndNoteAreaDg(ent)) {
@@ -1916,13 +2278,15 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
             }
             if (!extractSubmeshesFromModelRes(modelRes, pMatData, matCount, rootSlot,
                                               curDispLo, curDispHi, subs, 64u,
-                                              opaqueCnt, fallbackCnt, windOrSkinCnt,
+                                              totalSubsOut, opaqueCnt, fallbackCnt, windOrSkinCnt,
                                               totalShadowCnt, opaqueMaskLo, opaqueMaskHi,
+                                              gbufMaskLo, gbufMaskHi, gbufBucketMask,
                                               failCounts)) {
                 return {}; // GPU buffers not ready yet
             }
             if (chosenMat == nullptr) {
                 chosenMat = curMat;
+                chosenModelIns = m;
                 modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
                 lodBitmask = curLodMask;
                 regDispMaskLo = curDispLo;
@@ -1941,6 +2305,10 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
                 fallbackCnt += opaqueCnt;
             }
             opaqueCnt = 0u;
+            totalSubsOut = 0u;
+            gbufMaskLo = 0ULL;
+            gbufMaskHi = 0ULL;
+            gbufBucketMask = 0u;
         }
         if (chosenMat == nullptr) {
             if (fallbackCnt > 0u) {
@@ -1979,10 +2347,14 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         hdr.world_aabb_max[0] = aabb[4]; hdr.world_aabb_max[1] = aabb[5]; hdr.world_aabb_max[2] = aabb[6];
         hdr.entity_flags = (isObj ? (1u << 2) : (1u << 1)) | (1u << 6); // MapPiece|RigidObj + DispEntity
         initLod = queryDispEntityLod(ent, lodBitmask);
+        if (gbufMode != 0u && chosenModelIns != nullptr) {
+            extractEntityGbufColdData(chosenModelIns + gx_csm::kModelInsLightEnvObjOffset,
+                                      ent + gx_csm::kModelDispDrawParamOffset, hdr);
+        }
     }
 
     const uint8_t cls = (opaqueCnt == 0u) ? 3u : ((fallbackCnt == 0u) ? 1u : 2u);
-    if (cls == 3u) {
+    if (cls == 3u && totalSubsOut == 0u) {
         GxMdiEntityRecord fbRec{};
         fbRec.nodePtr = key;
         fbRec.modelResPtr = modelResAddr;
@@ -2046,6 +2418,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     hdr.wind_or_skin_submeshes = static_cast<uint16_t>(windOrSkinCnt);
     hdr.cutout_gbuf_submeshes = static_cast<uint16_t>(failCounts.cutoutGbuf);
     hdr.bone_obj_fb_submeshes = static_cast<uint16_t>(failCounts.bone);
+    hdr.gbuf_skip_mask_lo = gbufMaskLo;
+    hdr.gbuf_skip_mask_hi = gbufMaskHi;
+    hdr.gbuf_bucket_mask = gbufBucketMask;
 
     GxMdiEntityRecord liveRec{};
     liveRec.nodePtr = key;
@@ -2053,6 +2428,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     liveRec.drawMask64 = hdr.draw_mask64;
     liveRec.skipMaskLo = opaqueMaskLo;
     liveRec.skipMaskHi = opaqueMaskHi;
+    liveRec.gbufSkipMaskLo = gbufMaskLo;
+    liveRec.gbufSkipMaskHi = gbufMaskHi;
     liveRec.dispMaskLo = regDispMaskLo;
     liveRec.dispMaskHi = regDispMaskHi;
     liveRec.entitySlot = eslot;
@@ -2064,6 +2441,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     liveRec.isObj = static_cast<uint8_t>(isObj ? 1u : 0u);
     liveRec.nodeKind = nodeKind;
     liveRec.visibleModelMask = regVisModelMask;
+    liveRec.gbufBucketMask = gbufBucketMask;
     lockMdiTable();
     const bool stored = insertMdiTableRecordLocked(key, hidx, liveRec);
     if (stored) {
@@ -2073,6 +2451,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
             }
         } else if (cls == 2u) {
             rtMixedSkipOnRegisterLocked(modelResAddr, opaqueMaskLo, opaqueMaskHi, curFrame);
+        } else if (cls == 3u && modelResAddr != 0u) {
+            rtMixedSkipPoisonIfPresentLocked(modelResAddr);
         }
     }
     unlockMdiTable();
@@ -2081,7 +2461,7 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         gx_direct_vk::StaticMeshReleaseSlot(eslot, egen);
         return {};
     }
-    gx_direct_vk::StaticMeshRegister(&hdr, subs, opaqueCnt);
+    gx_direct_vk::StaticMeshRegister(&hdr, subs, totalSubsOut);
     // Freshly queued to CPU 3: keep on legacy path until `entity_ready_gen` publishes (0-frame flicker).
     return {};
 }
@@ -4033,6 +4413,60 @@ static inline void emitShadowMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, u
     *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
 }
 
+static inline void emitGbufMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
+                                         uint64_t visMask64, uint32_t frameId) noexcept {
+    using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
+    using FnCommitHdr = void (GX_SYSV_ABI *)(void*, const void*);
+    auto* fnAlloc  = reinterpret_cast<FnAllocPkt>(GX_VMA(0x2289bb0ULL));
+    auto* fnCommit = reinterpret_cast<FnCommitHdr>(GX_VMA(0x2289ca0ULL));
+
+    void* pCmdQueue = *reinterpret_cast<void**>(passCtx + 0x450);
+    if (pCmdQueue == nullptr) {
+        return;
+    }
+    passCtx[0x400] = 1u;
+    passCtx[0x401] = 1u;
+    passCtx[0x402] = 0u;
+    passCtx[0x403] = 0u; // Serial main-loop packet sorted strictly by (passId=0x3e, subPass=4, phase=1)
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
+
+    auto* pPkt = static_cast<uint8_t*>(fnAlloc(pCmdQueue, 4u, 0x18u, 4u));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0u) {
+            GxCmdHeader24 hdr{};
+            hdr.packedWord = packLocalCmdKey(
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x110),
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x114),
+                subPass, phase);
+            hdr.bFlag0 = 0u;
+            hdr.bFlag1 = 0u;
+            hdr.pPayload = pPkt;
+            fnCommit(pCmdQueue, &hdr);
+            passCtx[0x401] = 0u;
+        }
+        uint8_t* pSlot = pPkt + pPkt[1] + 4u;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x00) =
+            reinterpret_cast<uintptr_t>(&bb_gx_emit_gbuf_mdi_draw);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = visMask64;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = static_cast<uint64_t>(frameId);
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+    } else {
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        if (bFlag == 0u) {
+            fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0u;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
+}
+
 static inline void emitShadowMdiSkipEndPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
                                               bool clearPass) noexcept {
     using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
@@ -5743,6 +6177,10 @@ __attribute__((visibility("hidden"))) void bb_gx_begin_csm_scene_filter(const vo
     __atomic_store_n(&g_csm_scene_filter.activePassCtx, pPassCtx, __ATOMIC_RELEASE);
 }
 
+__attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint32_t outDg[8]) noexcept {
+    return fillActiveShadowDrawGroup(outDg);
+}
+
 __attribute__((visibility("hidden"))) uint64_t bb_gx_get_csm_last_vis_mask(uint32_t cascadeIdx) noexcept {
     if (cascadeIdx >= 4u) {
         return 0ULL;
@@ -6102,6 +6540,25 @@ void sub_2295500(void* pSelf, void* pContext) {
         // Non-split local shadow pass (e.g. spotlight faceType==6 or collect overflow):
         // clear per-passId RT MixedMdi skip state before any draws of this pass run.
         emitShadowMdiSkipEndPacket(visitorPassCtx, 0u, 4u, /*clearPass=*/true);
+    }
+    // Tier 2 Static G-Buffer MDI (Step 3.1 Phase A): when BB_GPU_GBUF_MDI != 0, emit a serial
+    // Render-Thread callback on Main Scene `passId == 0x3e, viewIdx == 0` at `(subPass=4, phase=1)`
+    // — strictly AFTER `(4, 0)` SetRenderTargets + ApplyPassState and BEFORE `(4, 5)` geometry draws.
+    if (isSceneVisitor && isSaneGuestPtr(visitorPassCtx) && passId == 0x3eu &&
+        gx_direct_vk::GpuGbufMdiMode() != 0u) {
+        const uint32_t viewIdx = *reinterpret_cast<const uint32_t*>(visitorPassCtx + 0x110);
+        if (viewIdx == 0u) {
+            static uint32_t s_gbuf_mdi_frame_seq = 0u;
+            uint32_t fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);
+            if (fid == 0u) {
+                fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);
+            }
+            const uint64_t gbufVisMask =
+                *reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(pContext) + 0x08);
+            if (gbufVisMask != 0ULL) {
+                emitGbufMdiDrawPacket(visitorPassCtx, 4u, 1u, gbufVisMask, fid);
+            }
+        }
     }
     void** pCur = *reinterpret_cast<void***>(selfBytes + 0x18);
     void** pEnd = *reinterpret_cast<void***>(selfBytes + 0x20);

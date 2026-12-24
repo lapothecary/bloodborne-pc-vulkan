@@ -730,6 +730,56 @@ u32 BindlessRegistry::LookupTextureSlot(VAddr guest_addr, bool is_srgb) const no
     return tex_lookup_.Lookup(guest_addr, is_srgb);
 }
 
+void BindlessRegistry::EnsureTextureKeyEnqueued(VAddr guest_addr, bool is_srgb) noexcept {
+    if (guest_addr == 0u) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (!initialized_) {
+        return;
+    }
+    if (tex_lookup_.Lookup(guest_addr, is_srgb) != kInvalidBindlessSlot) {
+        return;
+    }
+    if (pending_materialize_.Enqueue(BindlessTexLookupKey{guest_addr, is_srgb})) {
+        has_pending_materialize_.store(true, std::memory_order_release);
+    }
+}
+
+BindlessMaterialCbAuditSample BindlessRegistry::SnapshotMaterialCbAudit() const noexcept {
+    BindlessMaterialCbAuditSample out{};
+    std::scoped_lock lk{mutex_};
+    if (!initialized_) {
+        return out;
+    }
+    const u32 cap = material_table_.Capacity();
+    for (u32 slot = 1u; slot < cap; ++slot) {
+        if (!material_table_.IsLive(slot)) {
+            continue;
+        }
+        const auto& e = material_table_.EntryAt(slot);
+        ++out.total_materials;
+        if (e.tex_slots[kMatTexLightmapDol1] != kBindlessTexFallbackBlack) {
+            ++out.mats_with_dol1;
+        }
+        if (e.tex_slots[kMatTexLightmapDol2] != kBindlessTexFallbackBlack) {
+            ++out.mats_with_dol2;
+        }
+        const bool nontrivial =
+            (e.albedo_scale[0] != 1.0f || e.albedo_scale[1] != 1.0f ||
+             e.albedo_scale[2] != 1.0f || e.spec_rough_params[3] != 0.0f ||
+             e.extra_params[1] != 0.0f || e.uv_scale01[0] != 1.0f);
+        if (nontrivial) {
+            ++out.mats_with_nontrivial_cb;
+        }
+        if (!out.has_sample || (nontrivial && out.sample_entry.spec_rough_params[3] == 0.0f)) {
+            out.sample_entry = e;
+            out.has_sample = true;
+        }
+    }
+    return out;
+}
+
 u32 BindlessRegistry::AcquireMaterial(const GpuMaterialEntry& base_entry,
                                       const u64 (&tex_guest_addrs)[kMatTexSlotCount],
                                       u16 tex_srgb_mask, u16 tex_present_mask) noexcept {

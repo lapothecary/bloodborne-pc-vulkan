@@ -30,6 +30,9 @@ namespace Vulkan {
 
 inline constexpr uint32_t kMaxCullViewsPerBatch = 12u; // Up to 2 full cubemaps (12 faces) or all 4 CSM cascades per dispatch
 inline constexpr uint32_t kNumShadowMdiBuckets = 5u;   // 0=u16_CullBack_Far, 1=u16_CullNone, 2=u32_CullBack, 3=u32_CullNone, 4=u16_CullBack_Near (Local Early-Z)
+inline constexpr uint32_t kGbufMdiCullRingSlots = 4u;  // Main-scene G-Buffer single-view cull/indirect ring (lazy 0 B when BB_GPU_GBUF_MDI=0)
+inline constexpr uint32_t kNumGbufMdiBuckets = 17u;    // 0..7=u16 (1L/2LAlb/2LFull/Cutout x Back/None), 8..15=u32, 16=u16_1L_Back_Near (<16m Early-Z)
+inline constexpr float kGbufMdiEarlyZNearDistSq = 256.0f; // 16.0 m squared for Early-Z near bucket
 inline constexpr uint32_t kShadowMdiFramesInFlight = 4u; // Staging upload ring depth
 inline constexpr uint32_t kShadowMdiCullRingSlots = 32u; // Per-batch cull/indirect ring (eliminates CPU 3/GPU stalls at 5-6 batches/frame)
 inline constexpr uint32_t kMaxStaticMeshEntities = 16384u;
@@ -63,6 +66,56 @@ inline ShadowMdiMode ParseShadowMdiModeEnv(const char* env) noexcept {
 inline ShadowMdiMode GetShadowMdiMode() noexcept {
     static const ShadowMdiMode mode = ParseShadowMdiModeEnv(std::getenv("BB_GPU_SHADOW_MDI"));
     return mode;
+}
+
+/// GPU-Driven Tier 2 (Module 3): Static G-Buffer MDI execution mode (`BB_GPU_GBUF_MDI`).
+/// Default is `Off` (0) during Tier 2 development so non-testers spend 0 B VRAM and 0.000 ms CPU.
+enum class GbufMdiMode : uint32_t {
+    Off = 0u,
+    Active = 1u,
+    DryRunAudit = 2u,
+};
+
+[[nodiscard]] inline GbufMdiMode ParseGbufMdiModeEnv(const char* env) noexcept {
+    if (!env || !env[0]) {
+        return GbufMdiMode::Off;
+    }
+    const int v = std::atoi(env);
+    if (v == 1) {
+        return GbufMdiMode::Active;
+    }
+    if (v == 2) {
+        return GbufMdiMode::DryRunAudit;
+    }
+    return GbufMdiMode::Off;
+}
+
+[[nodiscard]] inline GbufMdiMode GetGbufMdiMode() noexcept {
+    static const GbufMdiMode mode = ParseGbufMdiModeEnv(std::getenv("BB_GPU_GBUF_MDI"));
+    return mode;
+}
+
+// `GpuGbufCullView::view_flags` bits.
+inline constexpr uint32_t kGbufCullFlagHasDrawGroup = 1u << 0;
+inline constexpr uint32_t kGbufCullFlagNearEarlyZ = 1u << 1;
+inline constexpr uint32_t kGbufCullFlagAllowCutout = 1u << 2;
+
+/// Computes Tier 2 G-Buffer indirect bucket index in `[0..16]`:
+///   - `16`: `u16` + `Opaque1Layer (1)` + `CullBack` + `is_near (< 16 m)` (Early-Z priority)
+///   - `0..7`:  `u16` + `(pso_bucket_id - 1) * 2 + (is_cull_none ? 1 : 0)` for `pso_bucket_id in [1..4]`
+///   - `8..15`: `u32` + `(pso_bucket_id - 1) * 2 + (is_cull_none ? 1 : 0)` for `pso_bucket_id in [1..4]`
+/// Returns `0xFFu` if `pso_bucket_id` is out of `[1..4]`.
+[[nodiscard]] constexpr uint8_t ComputeGbufMdiBucket(bool is_u32_index, uint8_t pso_bucket_id,
+                                                     bool is_cull_none, bool is_near) noexcept {
+    if (pso_bucket_id < 1u || pso_bucket_id > 4u) {
+        return 0xFFu;
+    }
+    if (!is_u32_index && pso_bucket_id == 1u && !is_cull_none && is_near) {
+        return 16u;
+    }
+    const uint32_t base = is_u32_index ? 8u : 0u;
+    return static_cast<uint8_t>(base + static_cast<uint32_t>(pso_bucket_id - 1u) * 2u +
+                                (is_cull_none ? 1u : 0u));
 }
 
 /// Entity-level classification for honest mixed-entity accounting (`PureOpaqueMdi` / `MixedMdi` / `Fallback`).
@@ -300,6 +353,75 @@ struct GpuIndirectDrawCmd {
 };
 static_assert(sizeof(GpuIndirectDrawCmd) == 20u, "GpuIndirectDrawCmd must match VkDrawIndexedIndirectCommand");
 
+/// Compact per-entity cold G-Buffer SSBO record (48 B, indexed by `entity_slot`).
+/// Allocated lazily ONLY when `BB_GPU_GBUF_MDI != 0` (`16384 * 48 B = 768 KiB`; `0 B` when Off).
+/// Never read by Tier 1 shadow culling/vertex shaders; keeps `GpuStaticInstance` strictly 128 B!
+inline constexpr uint32_t kEntityGbufFlagHasDol1 = 1u << 0;
+inline constexpr uint32_t kEntityGbufFlagHasDol2 = 1u << 1;
+inline constexpr uint32_t kEntityGbufFlagHasLmTint = 1u << 2;
+inline constexpr uint32_t kEntityGbufFlagValid = 1u << 3;
+
+struct alignas(16) GpuStaticEntityGbufCold {
+    float lm_uv_scale_off[4]{1.0f, 1.0f, 0.0f, 0.0f}; // +0x00 (16 B): vs_9da6aacb ssbo_8[d7+12..15]
+    float lm_tint_amb[4]{1.0f, 1.0f, 1.0f, 1.0f};     // +0x10 (16 B): xyz=DOL tint (PS CB0), w=amb_w (RT5.w)
+    uint16_t dol1_slot{0xFFFFu};                      // +0x20 (2 B): Set 2 tex slot (0xFFFF = use material slot 10)
+    uint16_t dol2_slot{0xFFFFu};                      // +0x22 (2 B): Set 2 tex slot (0xFFFF = use material slot 11)
+    uint32_t mat_id_u8{0u};                           // +0x24 (4 B): G-Buffer RT3.w lighting/probe ID [0..255]
+    float inst_alpha{1.0f};                           // +0x28 (4 B): item_env+0xec instance alpha
+    uint32_t flags{0u};                               // +0x2c (4 B): `kEntityGbufFlag*`
+};
+static_assert(sizeof(GpuStaticEntityGbufCold) == 48u, "GpuStaticEntityGbufCold must be exactly 48 bytes");
+static_assert(offsetof(GpuStaticEntityGbufCold, lm_uv_scale_off) == 0x00u);
+static_assert(offsetof(GpuStaticEntityGbufCold, lm_tint_amb) == 0x10u);
+static_assert(offsetof(GpuStaticEntityGbufCold, dol1_slot) == 0x20u);
+static_assert(offsetof(GpuStaticEntityGbufCold, dol2_slot) == 0x22u);
+static_assert(offsetof(GpuStaticEntityGbufCold, mat_id_u8) == 0x24u);
+static_assert(offsetof(GpuStaticEntityGbufCold, inst_alpha) == 0x28u);
+static_assert(offsetof(GpuStaticEntityGbufCold, flags) == 0x2cu);
+
+/// Single-view main-camera culling input for `gbuf_cull.comp` (176 B, scalarBlockLayout).
+struct alignas(16) GpuGbufCullView {
+    float frustum_planes[6][4]{};      // +0x00 (96 B): 6 inward-pointing world frustum planes
+    float eye_xyz_near_sq[4]{};        // +0x60 (16 B): xyz = camera world pos, w = Early-Z near dist^2 (256.0)
+    uint32_t active_draw_group[8]{};   // +0x70 (32 B): 256-bit active Map DrawGroup mask
+    uint64_t vis_mask64{0};            // +0x90 (8 B):  Main scene 0x3e dual-32-bit visMask64
+    uint32_t view_flags{0};            // +0x98 (4 B):  `kGbufCullFlag*`
+    uint32_t max_draws_per_bucket{0};  // +0x9c (4 B):  Per-bucket draw capacity clamp
+    uint32_t bucket_enable_mask{0};    // +0xa0 (4 B):  Bitmask of enabled `GbufPsoBucket` (bits 1..4)
+    uint32_t pad_a4[3]{};              // +0xa4 (12 B)
+};
+static_assert(sizeof(GpuGbufCullView) == 176u, "GpuGbufCullView must be exactly 176 bytes");
+static_assert(offsetof(GpuGbufCullView, eye_xyz_near_sq) == 0x60u);
+static_assert(offsetof(GpuGbufCullView, active_draw_group) == 0x70u);
+static_assert(offsetof(GpuGbufCullView, vis_mask64) == 0x90u);
+static_assert(offsetof(GpuGbufCullView, bucket_enable_mask) == 0xa0u);
+
+/// CPU 1 (`passId == 0x3e`) -> CPU 3 (`VkGbufMdiPass`) main-scene frame submission POD (368 B).
+struct alignas(16) GbufMdiFrameSubmit {
+    GpuGbufCullView cull{};                    // +0x000 (176 B)
+    float vp_row0[4]{};                        // +0x0B0 (16 B): camera-relative ViewProj (incl. TAA jitter)
+    float vp_row1[4]{};                        // +0x0C0 (16 B)
+    float vp_row2[4]{};                        // +0x0D0 (16 B)
+    float vp_row3[4]{};                        // +0x0E0 (16 B)
+    float inv_proj_row0[4]{};                  // +0x0F0 (16 B): pass_ctx+0x15d0 dw 20..35
+    float inv_proj_row1[4]{};                  // +0x100 (16 B)
+    float inv_proj_row2[4]{};                  // +0x110 (16 B)
+    float inv_proj_row3[4]{};                  // +0x120 (16 B)
+    float gparam_lm[4]{};                      // +0x130 (16 B): {lm_spec_pow_min, lm_dir_bias, lm_spec_pow_exp, lm_intensity_scale}
+    float default_lm_tint_spec[4]{1, 1, 1, 1}; // +0x140 (16 B): {def_tint.rgb, global_spec_scale}
+    float screen_size[2]{1920.0f, 1080.0f};    // +0x150 (8 B):  pass_ctx+0x15d0 dw 4..5
+    uint32_t frame_id{0u};                     // +0x158 (4 B)
+    uint32_t stencil_ref{0x09u};               // +0x15c (4 B):  G-Buffer stencil reference (default 0x09)
+    uint32_t pass_id{0x3eu};                   // +0x160 (4 B)
+    uint32_t view_idx{0u};                     // +0x164 (4 B)
+    uint32_t flags{0u};                        // +0x168 (4 B)
+    uint32_t pad_16c{0u};                      // +0x16c (4 B)
+};
+static_assert(sizeof(GbufMdiFrameSubmit) == 368u, "GbufMdiFrameSubmit must be exactly 368 bytes");
+static_assert(offsetof(GbufMdiFrameSubmit, vp_row0) == 0x0B0u);
+static_assert(offsetof(GbufMdiFrameSubmit, gparam_lm) == 0x130u);
+static_assert(offsetof(GbufMdiFrameSubmit, frame_id) == 0x158u);
+
 // ============================================================================
 // CPU 1 (`dantelion_gx`) -> CPU 3 (`GpuStaticMeshRegistry`) Registration PODs
 // ============================================================================
@@ -340,9 +462,13 @@ struct StaticSubmeshRegDesc {
     float custom_world_row0[4]{1, 0, 0, 0};
     float custom_world_row1[4]{0, 1, 0, 0};
     float custom_world_row2[4]{0, 0, 1, 0};
-    float mat_cb_reg0[4]{1, 1, 1, 1};    ///< First vec4 from GXMaterialCBState (albedo/diffuse scale)
-    float mat_cb_reg1[4]{1, 1, 1, 0};    ///< Second vec4 from GXMaterialCBState (spec/rough params)
-    float mat_uv_scale01[4]{1, 1, 1, 1}; ///< Layer 0 & Layer 1 UV scales from resolvedMat+0xb0
+    float mat_cb_reg0[4]{1, 1, 1, 0};      ///< {diffuse_tint.rgb, alpha_pass} from flverMat+0x128
+    float mat_cb_reg1[4]{1, 1, 1, 0};      ///< {spec_tint.rgb, gloss_raw * 0.00390625f} from flverMat+0x128
+    float mat_uv_scale01[4]{1, 1, 1, 1};   ///< {diff0_sx, diff0_sy, diff1_sx, diff1_sy} from resolvedMat+0xb0
+    float mat_uv_scale23[4]{1, 1, 1, 1};   ///< {norm0_sx, norm0_sy, mask_sx, mask_sy} from resolvedMat+0xb0
+    float mat_extra_params[4]{0, 0, 0, 0}; ///< {subsurf_scale, mask_scale, mask_offset, dither_scale}
+    float mat_alpha_ref{0.0f};             ///< cbData[20] alpha_ref (cutout; 0.0f for opaque)
+    float mat_pad0{0.0f};
     uint64_t tex_guest_addrs[12]{};      ///< Sealed real GPU texture base VAs (from CGShaderResourceView T#)
     uint16_t tex_srgb_mask{0};           ///< Bit i = 1 if tex_guest_addrs[i] uses Gcn::NumberFormat::Srgb
     uint16_t tex_present_mask{0};        ///< Bit i = 1 if material explicitly binds texture slot i
@@ -371,6 +497,20 @@ struct StaticEntityRegHeader {
     uint16_t wind_or_skin_submeshes{0};
     uint16_t cutout_gbuf_submeshes{0}; ///< Rigid 1-layer cutout submeshes eligible for Tier 2 AlphaCutout1L
     uint16_t bone_obj_fb_submeshes{0}; ///< Multi-bone / mixed-<Obj fallback submeshes (excluded from map static %)
+    uint16_t gbuf_hdr_pad0{0};
+    // Tier 2 Static G-Buffer per-entity cold metadata (`d30` + `item_env`) & skip masks:
+    uint64_t entity_dol_addrs[2]{0, 0}; ///< Per-entity DOL1/DOL2 GPU VA from d30+0xb0/+0xb8 (0 if absent)
+    uint64_t gbuf_skip_mask_lo{0};      ///< Submesh indices 0..63 eligible for Tier 2 G-Buffer MDI
+    uint64_t gbuf_skip_mask_hi{0};      ///< Submesh indices 64..127 eligible for Tier 2 G-Buffer MDI
+    float lm_uv_scale_off[4]{1, 1, 0, 0};
+    float lm_tint[3]{1, 1, 1};
+    float amb_w{1.0f};
+    float inst_alpha{1.0f};
+    uint32_t mat_id_u8{0u};
+    uint8_t entity_dol_srgb_mask{0u};
+    uint8_t entity_gbuf_flags{0u};
+    uint8_t gbuf_bucket_mask{0u};
+    uint8_t gbuf_pad1{0u};
 };
 
 [[nodiscard]] inline bool TransformLocalAabbToWorld(const float row0[4], const float row1[4],
