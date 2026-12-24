@@ -238,9 +238,18 @@ constexpr size_t kFlatListenerDrawMaskOffset    = 0x38u;
 constexpr size_t kModelDispDrawMaskOffset       = 0x20u;
 constexpr size_t kModelDispAabbOffset           = 0x40u;
 constexpr size_t kModelDispListHeadOffset       = 0x88u;
+constexpr size_t kModelDispLodPtrOffset         = 0x208u; // *(u8**)(ent+0x208) -> i32 lodOffset (0x1d6f9d0)
+constexpr size_t kModelDispVisFlagsOffset       = 0x210u; // (ent[0x210] & 7) == 7 -> visible (0x1d213c0)
 constexpr size_t kModelDispCategoryMaskOffset   = 0x214u;
+constexpr size_t kModelDispDrawGroupOffset      = 0x224u; // uint32_t mapDrawGroup[8] (32 B, 0x1d2143e)
 constexpr size_t kMapClusterCategoryMaskOffset  = 0x70u;
+constexpr size_t kMapClusterDrawGroupOffset     = 0x80u;  // uint32_t mapDrawGroup[8] (32 B, 0x1d24528)
+constexpr size_t kMapClusterBModelHolderOffset  = 0xb8u;  // *(node+0xb8) -> +0x08 = GXModelMeshResource* (0x1d24688)
 constexpr size_t kMapClusterBWindHandleOffset   = 0x628u; // 0x01d24a17: != -1 -> calls sub_2313870 foliage wind
+constexpr size_t kMapClusterBMatPtrBaseOffset   = 0x6f8u; // *(node + ((node[0x830]>>4)&1)*24 + 0x6f8) = float[12] (0x1d246eb)
+constexpr size_t kMapClusterBFlagsOffset        = 0x830u; // bit0=visible, bit4=active matrix bank (0x1d244c0)
+constexpr size_t kMapClusterAFlagsOffset        = 0x828u; // bit0=visible (0x1d1b184)
+constexpr size_t kModelInsModelResOffset        = 0x50u;  // GXModelMeshResource* (0x1d6f9d0)
 constexpr size_t kModelInsFlags458Offset        = 0x458u;
 constexpr size_t kModelInsMatArrayOffset        = 0x460u;
 constexpr size_t kModelInsExtraMatOffset        = 0x468u;
@@ -255,6 +264,153 @@ constexpr uint32_t kMaxStaticObjMatrices        = 64u;
 constexpr size_t kDrawCategoryMapPieceOffset    = 0x10u;
 constexpr size_t kDrawCategoryObjOffset         = 0x20u;
 constexpr size_t kStageRendActiveDrawGroupOff   = 0x4e0u;
+constexpr uint64_t kVmaGlobalLodBiasInt32       = 0x05587d20ULL; // Added to *(i32*)(*(u8**)(ent+0x208))
+
+// Sealed GXModelMeshResource / MeshEntry / IbEntry / VbEntry / GXRefCountedBufferResource offsets
+// Extracted directly from decompiled sub_21cfb30 / sub_21d0640 / sub_21d1080 / sub_21cf3c0 / sub_e4efb0 / sub_e52950:
+constexpr size_t kModelResBoneCountOffset       = 0x1cu;  // int32_t boneCount (sub_21d1080:2139)
+constexpr size_t kModelResMeshCountOffset       = 0xa0u;  // int32_t meshEntryCount
+constexpr size_t kModelResMeshTableOffset       = 0xa8u;  // uint8_t* meshTable (stride 0x48)
+constexpr size_t kModelResLodBitmaskOffset      = 0xb4u;  // uint32_t lodBitmask (bits 0..2)
+constexpr size_t kModelResSubAabbBeginOffset    = 0xd0u;  // float[6] per submesh (24 B stride)
+constexpr size_t kModelResSubAabbEndOffset      = 0xd8u;
+constexpr size_t kModelResIbTableOffset         = 0x138u; // uint8_t* ibTable (stride 0x20)
+constexpr size_t kModelResVbTableOffset         = 0x170u; // uint8_t* vbTable (stride 0x90)
+constexpr size_t kModelResIsGlobalBoneOffset    = 0x200u; // uint8_t != 0 when FLVER hdr[0x68] & 0x04 (sub_21d1080:2138)
+constexpr size_t kModelResMaxLodOffset          = 0x204u; // uint32_t maxLod
+constexpr size_t kModelResMatTableOffset        = 0x220u; // void** matTable (`model + 0x210 + 0x10`)
+constexpr size_t kModelResMatTableEndOffset     = 0x228u; // void** matTableEnd (`model + 0x210 + 0x18`)
+constexpr size_t kModelResMatMaskOrOffset       = 0x248u; // uint32_t OR of resolvedMat+0x18
+constexpr size_t kModelResLayer24FlagOffset     = 0x250u; // uint8_t special layer 0x24 (skipped in shadows)
+constexpr size_t kModelResGpuReadyOffset        = 0x2ccu; // uint8_t 1 when GPU buffers uploaded
+
+constexpr size_t kMeshEntryStride               = 0x48u;
+constexpr size_t kMeshEntryMatIndexOffset       = 0x00u;  // uint16_t matIndex
+constexpr size_t kMeshEntryHasInvBindOffset     = 0x04u;  // uint8_t  != 0 -> multiplies bonePalette * invBindBase
+constexpr size_t kMeshEntryFlagsOffset          = 0x10u;  // uint32_t entryFlags
+constexpr size_t kMeshEntryLodMaskOffset        = 0x14u;  // uint16_t entryLodMask
+constexpr size_t kMeshEntrySingleBoneIdxOffset  = 0x16u;  // uint16_t singleBoneIdx when paletteCount == 0
+constexpr size_t kMeshEntryPaletteCountOffset   = 0x18u;  // uint16_t paletteCount (0 = single rigid bone)
+constexpr size_t kMeshEntryNumIbsOffset         = 0x28u;  // uint16_t numIbs
+constexpr size_t kMeshEntryNumVbsOffset         = 0x2au;  // uint16_t numVbs
+constexpr size_t kMeshEntryIbIdxArrOffset       = 0x30u;  // const int32_t*
+constexpr size_t kMeshEntryVbIdxArrOffset       = 0x38u;  // const int32_t*
+
+constexpr size_t kIbEntryStride                 = 0x20u;
+constexpr size_t kIbEntryFlagsOffset            = 0x00u;  // int32_t (bits 24..27 = LOD, sign bit = special)
+constexpr size_t kIbEntryTopologyOffset         = 0x04u;  // uint32_t (4 = TriangleList, 5 = TriangleStrip)
+constexpr size_t kIbEntryFormatOffset           = 0x08u;  // uint32_t (0x39 = R16_UINT, 0x2a = R32_UINT)
+constexpr size_t kIbEntryCullModeOffset         = 0x0cu;  // uint32_t (0 = CullNone, 1 = CullFront, 2 = CullBack)
+constexpr size_t kIbEntryIndexCountOffset       = 0x10u;  // uint32_t indexCount
+constexpr size_t kIbEntrySubStartIdxOffset      = 0x14u;  // uint32_t subStartIndex
+constexpr size_t kIbEntryWrapperPtrOffset       = 0x18u;  // uint8_t* ibBufferWrapper
+constexpr size_t kIbWrapperBaseStartIdxOffset   = 0x08u;  // uint32_t baseStartIndex
+constexpr size_t kIbWrapperGpuBufObjOffset      = 0x10u;  // GXRefCountedBufferResource*
+
+constexpr size_t kVbEntryStride                 = 0x90u;
+constexpr size_t kVbEntryVertexStrideOffset     = 0x68u;  // uint32_t vertex byte stride
+constexpr size_t kVbEntryBaseVertexOffset       = 0x6cu;  // uint32_t baseVertex (vertOff)
+constexpr size_t kVbEntryGpuBufObjOffset        = 0x70u;  // GXRefCountedBufferResource*
+constexpr size_t kVbEntryByteOffsetOffset       = 0x78u;  // uint32_t byteOff
+constexpr size_t kVbEntryVertexCountOffset      = 0x7cu;  // uint32_t vertexCount (max_vertex)
+
+constexpr size_t kRefBufGpuBaseAddrOffset       = 0x20u;  // +0x18 (hwResource) + 0x08 (gpuBaseAddr)
+constexpr size_t kRefBufRequestedSizeOffset     = 0x2cu;  // +0x18 (hwResource) + 0x14 (requestedSize)
+
+constexpr size_t kResolvedMatFlagsOffset        = 0x18u;  // uint32_t (1=opaque, 4=alpha-test, 2/8/0x40/0x80=special)
+constexpr size_t kResolvedMatIsSkinnedOffset    = 0x1du;  // uint8_t (0=rigid, !=0=skinned)
+constexpr size_t kResolvedMatDualSkinOffset     = 0x2cu;  // uint8_t (0=rigid)
+constexpr size_t kResolvedMatFlverMatPtrOffset  = 0x88u;  // uint8_t* GXFlverMaterial*
+constexpr size_t kFlverMatSpxStrDataOffset      = 0x58u;  // inline char16_t[8] or const char16_t* if cap >= 8
+constexpr size_t kFlverMatSpxStrLenOffset       = 0x68u;  // uint64_t
+constexpr size_t kFlverMatSpxStrCapOffset       = 0x70u;  // uint64_t
+constexpr size_t kFlverMatAlphaTestFlagOffset   = 0x8cu;  // uint32_t != 0 -> alpha-test cutout
+
+// ABI-exact mirrors of `Vulkan::StaticSubmeshRegDesc` / `Vulkan::StaticEntityRegHeader`
+// (byte-for-byte static_assert verified in `gpu/shim/bb_golden_engine.cpp`).
+struct GxStaticSubmeshRegDesc {
+    uint64_t vb_va;
+    uint64_t vb2_va;
+    uint64_t ib_va;
+    uint32_t ib_first_idx;
+    uint32_t index_count;
+    int32_t  vertex_offset;
+    uint32_t max_vertex;
+    uint32_t submesh_idx;
+    uint32_t flver_mat_flags;
+    uint16_t vb_stride;
+    uint16_t vb2_stride;
+    uint16_t pos_offset;
+    uint16_t normal_offset;
+    uint16_t tangent_offset;
+    uint16_t uv0_offset;
+    uint16_t uv1_offset;
+    uint8_t  normal_fmt;
+    uint8_t  uv_fmt;
+    uint8_t  lod_level;
+    uint8_t  is_u32_index;
+    uint8_t  cull_mode;
+    uint8_t  is_alpha_test;
+    uint8_t  is_shadow_caster;
+    uint8_t  has_custom_world;
+    float    local_aabb_min[3];
+    float    local_aabb_max[3];
+    float    custom_world_row0[4];
+    float    custom_world_row1[4];
+    float    custom_world_row2[4];
+};
+
+struct GxStaticEntityRegHeader {
+    uint64_t node_ptr;
+    uint64_t model_res_ptr;
+    uint64_t draw_mask64;
+    uint32_t draw_group[8];
+    float    world_row0[4];
+    float    world_row1[4];
+    float    world_row2[4];
+    float    world_aabb_min[3];
+    float    world_aabb_max[3];
+    uint32_t entity_slot;
+    uint32_t entity_gen;
+    uint32_t entity_flags;
+    uint32_t lod_bitmask;
+    uint8_t  entity_class;
+    uint8_t  initial_lod;
+    uint16_t fallback_submesh_count;
+    uint16_t total_submesh_count;
+    uint16_t wind_or_skin_submeshes;
+};
+
+struct alignas(16) GxShadowCullViewPod {
+    float frustum_planes[6][4];
+    float light_pos_range[4];
+    uint32_t active_draw_group[8];
+    uint64_t vis_mask64;
+    uint32_t view_flags;
+    float min_angular_rad;
+    uint32_t max_draws_per_bucket;
+    uint32_t output_view_idx;
+    float local_cull_scale_sq;
+    uint32_t pad_ac;
+};
+static_assert(sizeof(GxShadowCullViewPod) == 176u);
+
+struct alignas(16) GxShadowMdiViewSubmit {
+    GxShadowCullViewPod cull;
+    float vp_row0[4];
+    float vp_row1[4];
+    float vp_row2[4];
+    float vp_row3[4];
+    float eye_inv_far[4];
+    uint32_t viewport_dim;
+    uint32_t pass_kind;
+    float depth_bias_const;
+    float depth_bias_slope;
+};
+static_assert(sizeof(GxShadowMdiViewSubmit) == 272u);
+static_assert(offsetof(GxShadowMdiViewSubmit, vp_row0) == 0xB0u);
+static_assert(offsetof(GxShadowMdiViewSubmit, eye_inv_far) == 0xF0u);
+static_assert(offsetof(GxShadowMdiViewSubmit, viewport_dim) == 0x100u);
 
 struct GXSceneDrawJobList {
     uint8_t   pad00[0x10];
@@ -276,7 +432,75 @@ enum CsmStaticFilterMode : uint32_t {
     kCsmFilterStaticOnly     = 1u,
     kCsmFilterDynamicOnly    = 2u,
     kCsmFilterDynamicOverlay = 3u,
+    kCsmFilterFullMdi        = 4u,
 };
+
+// Render-Thread (sub_ec6f80 playback) MixedMdi opaque-submesh skip table (zero PT_TLS).
+// Keyed strictly by `modelRes` for immutable `<Map` MixedMdi entities (never `<Obj`/`<Chr`).
+// Active ONLY between serial shadow MDI start `(subPass=0, phase=4)` and pass end `(0x1f/0x3f, 0)`.
+constexpr uint32_t kRtMixedSkipSlots = 4096u; // Power-of-two open-addressed table
+
+struct GxRtMixedSkipEntry {
+    uintptr_t modelResPtr;    // 0 = empty, 1 = tombstone; published RELEASE after skipMaskLo/Hi
+    uint64_t  skipMaskLo;     // meshIdx 0..63 rendered by GPU MDI
+    uint64_t  skipMaskHi;     // meshIdx 64..127 rendered by GPU MDI
+    uint32_t  state;          // bits 0..14 = totalOwners, bits 15..29 = readyOwners, bit 30 = poisoned
+    uint32_t  lastReadyFrame; // monotonic frame when a ready <Map MixedMdi owner was last synced
+};
+
+__attribute__((visibility("hidden"))) extern GxRtMixedSkipEntry g_rt_mixed_skip_table[kRtMixedSkipSlots];
+// Per-passId max subPass allowed for Render-Thread MixedMdi skipping (0 = disabled, 0x1e = Build static, 0x3e = Normal/CSM).
+// Keyed by passId (1..0x34) so parallel GXWorkers never race with other passes or G-Buffer (0x3e).
+__attribute__((visibility("hidden"))) extern uint32_t g_rt_pass_mdi_max_subpass[64];
+__attribute__((visibility("hidden"))) extern uint32_t g_rt_mixed_cur_frame;
+__attribute__((visibility("hidden"))) extern uint64_t g_rt_mixed_submeshes_skipped;
+
+inline bool LookupRtMixedSkipLockFree(const void* modelRes,
+                                      uint64_t& outMaskLo,
+                                      uint64_t& outMaskHi) noexcept {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(modelRes);
+    if (key <= 1u) {
+        return false;
+    }
+    const uint32_t curFrame = __atomic_load_n(&g_rt_mixed_cur_frame, __ATOMIC_RELAXED);
+    uint64_t h = static_cast<uint64_t>(key);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    constexpr uint32_t mask = kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(h) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        const auto& e = g_rt_mixed_skip_table[(base + probe) & mask];
+        const uintptr_t cur = __atomic_load_n(&e.modelResPtr, __ATOMIC_ACQUIRE);
+        if (cur == 0u) {
+            return false;
+        }
+        if (cur == key) {
+            const uint32_t st = __atomic_load_n(&e.state, __ATOMIC_ACQUIRE);
+            const uint32_t total = st & 0x7FFFu;
+            const uint32_t ready = (st >> 15u) & 0x7FFFu;
+            const uint32_t poisoned = (st >> 30u) & 1u;
+            const uint32_t lastF = __atomic_load_n(&e.lastReadyFrame, __ATOMIC_RELAXED);
+            const bool fresh = (static_cast<uint32_t>(curFrame - lastF) <= 8u) ||
+                               (static_cast<uint32_t>(lastF - curFrame) <= 2u);
+            if (poisoned == 0u && total > 0u && ready == total && fresh) {
+                const uint64_t lo = __atomic_load_n(&e.skipMaskLo, __ATOMIC_RELAXED);
+                const uint64_t hi = __atomic_load_n(&e.skipMaskHi, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&e.modelResPtr, __ATOMIC_RELAXED) == key &&
+                    __atomic_load_n(&e.state, __ATOMIC_RELAXED) == st) {
+                    outMaskLo = lo;
+                    outMaskHi = hi;
+                    return (lo | hi) != 0ULL;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
+}
 
 } // namespace gx_csm
 
@@ -302,6 +526,17 @@ __attribute__((visibility("hidden"))) void bb_gx_reset_csm_static_tracker() noex
 // Step C (Split Static/Dynamic Local Shadow Cubemaps):
 // Emits Op::LocalShadowStaticOp on the active render-thread GNM context.
 __attribute__((visibility("hidden"))) void bb_gx_emit_local_shadow_static_op(void* pRenderCtx, uint64_t packedMeta, uint64_t camHash) noexcept;
+// Emits Op::ShadowMdiDraw on the active render-thread GNM context.
+__attribute__((visibility("hidden"))) void bb_gx_emit_shadow_mdi_draw(void* pRenderCtx, uint64_t packedBatchView, uint64_t packedDimFlags) noexcept;
+// Phase 2B (CSM GPU-Driven MDI):
+// Returns the exact 64-bit visitor drawMask captured synchronously in sub_2295500 for cascade `c`.
+__attribute__((visibility("hidden"))) uint64_t bb_gx_get_csm_last_vis_mask(uint32_t cascadeIdx) noexcept;
+// Render-thread (CPU 1) callback at (subPass=0, phase=4): reads fresh lightView/lightProj & bias
+// from GXCsmManagerLayout, enqueues cascade into the frame's CSM cull batch, and emits ShadowMdiDraw.
+__attribute__((visibility("hidden"))) void bb_gx_emit_csm_shadow_mdi_draw(void* pRenderCtx, uint64_t packedCsmCascade, uint64_t visMask64) noexcept;
+// Render-thread (CPU 1) serial barrier at end of static shadow subPass (0x1f,0 / 0x3f,0): disables
+// Render-Thread MixedMdi opaque-submesh skipping and flushes skipped submesh telemetry to GPU registry.
+__attribute__((visibility("hidden"))) void bb_gx_end_shadow_mdi_skip(void* pRenderCtx, uint64_t unused0, uint64_t unused1) noexcept;
 // Synchronously flushes passCtx->InstancingManager into passCtx with optional subPass range remap.
 __attribute__((visibility("hidden"))) bool bb_gx_flush_instancing_sync(void* pInstMgr, uint8_t* passCtx, uint32_t subPassMin, uint32_t subPassMax) noexcept;
 // Per-frame tick called once from main scene view (passId == 0x3eu) so indoor rigid-Obj tracking advances even when CSM is inactive.

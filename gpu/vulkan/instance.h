@@ -266,6 +266,13 @@ public:
     bool IsBufferInt64AtomicsSupported() const {
         return vk12_features.shaderBufferInt64Atomics;
     }
+    bool IsGpuDrivenMdiSupported() const noexcept {
+        return bool(features.multiDrawIndirect) && bool(features.shaderInt64) &&
+               bool(vk12_features.drawIndirectCount) && bool(vk12_features.bufferDeviceAddress) &&
+               bool(vk12_features.scalarBlockLayout) && shader_draw_parameters &&
+               bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eQuad) &&
+               bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment);
+    }
     bool IsSharedInt64AtomicsSupported() const {
         return vk12_features.shaderSharedInt64Atomics;
     }
@@ -547,6 +554,7 @@ private:
     bool subgroup_clock = false;
     bool derivatives_linear = false;
     bool block_texel_view = false;
+    bool shader_draw_parameters = false;
 
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;

@@ -58,6 +58,7 @@ GPU_TESTS=(
     native-shaders-amd-test
     present-pacing-test
     ui-interp-test
+    static-mesh-registry-test
 )
 
 echo "[ci-tests] Building ${#GPU_TESTS[@]} GPU unit tests..."

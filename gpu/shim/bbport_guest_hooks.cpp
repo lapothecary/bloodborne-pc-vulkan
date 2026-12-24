@@ -2433,6 +2433,7 @@ struct DynamicShadowTrackSlot {
     float smooth_radius = 0.0f;
     float smooth_luma = 0.0f;
     float promo_fade = 0.0f;
+    float ts_accum_dt = 0.0f;
     int tier = 1;
 };
 
@@ -2461,8 +2462,46 @@ u64 g_dyn_shadow_frame_start_us = 0;
 u64 g_dyn_shadow_last_dump_us = 0;
 u64 g_dyn_shadow_preloop_fid = 0;
 float g_dyn_shadow_dt = 1.0f / 60.0f;
+float g_dyn_shadow_smooth_dt = 1.0f / 60.0f;
 bool g_dyn_has_prev_player = false;
 float g_dyn_prev_player[3]{0.0f, 0.0f, 0.0f};
+
+struct LocalShadowTimeSliceSeqBox {
+    std::atomic<u32> seq{0u};
+    BbGuestHooks::LocalShadowTimeSliceInfo data{};
+};
+LocalShadowTimeSliceSeqBox g_local_shadow_ts_box{};
+
+inline bool LocalShadowTimeSliceEnabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* env = std::getenv("BB_LOCAL_SHADOW_TIMESLICE");
+        if (!env || env[0] == '\0') {
+            return true;
+        }
+        return std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+inline u32 ComputeLocalShadowTimeSliceStride(float smooth_dt) noexcept {
+    if (!LocalShadowTimeSliceEnabled() || smooth_dt >= 0.0115f) {
+        return 1u; // < ~87 FPS or explicitly disabled -> 100% native every-frame cadence
+    }
+    if (smooth_dt >= 0.0069f) {
+        return 2u; // ~87..145 FPS -> ~44..72 Hz staggered distant/enemy-torch cadence
+    }
+    return 3u; // > ~145 FPS -> ~48..60+ Hz staggered distant/enemy-torch cadence
+}
+
+inline void PublishLocalShadowTimeSliceInfo(
+    const BbGuestHooks::LocalShadowTimeSliceInfo& info) noexcept {
+    const u32 s = g_local_shadow_ts_box.seq.load(std::memory_order_relaxed);
+    g_local_shadow_ts_box.seq.store(s + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    g_local_shadow_ts_box.data = info;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_local_shadow_ts_box.seq.store(s + 2u, std::memory_order_release);
+}
 bool g_dyn_shadow_cam_planes_valid = false;
 float g_dyn_shadow_cam_planes[6][4]{};
 float g_dyn_shadow_cam_fwd_sign = 1.0f;
@@ -3063,6 +3102,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const u64 mute_key =
         inspect_on ? BbSettings::Get().dbg_light_mute_key.load(std::memory_order_relaxed) : 0ull;
     if (mode < 1 && !inspect_on) {
+        PublishLocalShadowTimeSliceInfo({});
         return;
     }
 
@@ -3163,6 +3203,18 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     g_dyn_shadow_preloop_fid = fid;
     g_dyn_shadow_near_count = 0;
     const float dt = g_dyn_shadow_dt;
+    g_dyn_shadow_smooth_dt += (dt - g_dyn_shadow_smooth_dt) * 0.15f;
+    const u32 ts_stride =
+        (mode >= 1) ? ComputeLocalShadowTimeSliceStride(g_dyn_shadow_smooth_dt) : 1u;
+    BbGuestHooks::LocalShadowTimeSliceInfo ts_pub{};
+    if (have_player_pos) {
+        ts_pub.player_pos[0] = ref_pos[0];
+        ts_pub.player_pos[1] = ref_pos[1];
+        ts_pub.player_pos[2] = ref_pos[2];
+        ts_pub.flags = 1u;
+    }
+    ts_pub.stride = ts_stride;
+    PublishLocalShadowTimeSliceInfo(ts_pub);
 
     // Extract and self-verify the main camera's 6 world-space frustum planes from
     // `GXCullContext` at `render_ctx_addr` (verified in sub_2290dd0 / sub_2291c30:
@@ -3681,13 +3733,26 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         s.raw_pos[1] = nc.orig_world[1];
         s.raw_pos[2] = nc.orig_world[2];
         s.radius = nc.radius;
-        UpdateRadiusStabilizer(s, nc.radius);
         UpdateStationaryWorldFlag(s, nc.orig_world, nc.horiz_d, player_step, now_us);
         if (!is_new) {
-            if (mode >= 2) {
-                s.tier = UpdateHysteresisTier(s.tier, nc.d_player, min_tier);
+            const bool ts_hold =
+                (mode >= 2 && ts_stride > 1u && s.is_moving_carrier && nc.d_player > 4.5f &&
+                 ((fid + static_cast<u64>(sidx)) % ts_stride) != 0ull);
+            if (ts_hold) {
+                // Hold smooth_pos/smooth_radius/tier bit-identical on intermediate frames so
+                // camHash matches FullFaceCache (staggered ~60 Hz enemy-torch time-slicing).
+                s.ts_accum_dt += dt;
+            } else {
+                const float step_dt = std::clamp(s.ts_accum_dt + dt, 0.002f, 0.05f);
+                s.ts_accum_dt = 0.0f;
+                UpdateRadiusStabilizer(s, nc.radius);
+                if (mode >= 2) {
+                    s.tier = UpdateHysteresisTier(s.tier, nc.d_player, min_tier);
+                }
+                UpdateFlameDamping(s, nc.orig_world, step_dt, false);
             }
-            UpdateFlameDamping(s, nc.orig_world, dt, false);
+        } else {
+            UpdateRadiusStabilizer(s, nc.radius);
         }
         if (mode == 1) {
             // Default mode: preserve 100% vanilla PS4 LOD score (`packed+0x98`) & 256/128/64px
@@ -3839,10 +3904,28 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             s.idle_settled_sec = 0.0f;
             s.idle_locked = false;
             s.smooth_radius = c.radius;
+            s.ts_accum_dt = 0.0f;
         } else {
-            s.tier = UpdateHysteresisTier(s.tier, c.d_player, min_tier);
-            UpdateFlameDamping(s, target_world, dt, c.is_player_held, feet_still);
-            UpdateRadiusStabilizer(s, c.radius);
+            const bool ts_hold =
+                (ts_stride > 1u && !c.is_player_held && s.is_moving_carrier && c.d_player > 4.5f &&
+                 ((fid + static_cast<u64>(c.slot_idx)) % ts_stride) != 0ull);
+            if (ts_hold) {
+                // Staggered ~60 Hz time-slicing for distant (> 4.5 m) moving enemy torches:
+                // keep smooth_pos/smooth_radius/tier bit-identical on hold frames so camHash hits FullFaceCache.
+                s.ts_accum_dt += dt;
+            } else {
+                const float step_dt = std::clamp(s.ts_accum_dt + dt, 0.002f, 0.05f);
+                s.ts_accum_dt = 0.0f;
+                s.tier = UpdateHysteresisTier(s.tier, c.d_player, min_tier);
+                UpdateFlameDamping(s, target_world, step_dt, c.is_player_held, feet_still);
+                UpdateRadiusStabilizer(s, c.radius);
+            }
+        }
+        if (c.is_player_held) {
+            ts_pub.player_torch_pos[0] = s.smooth_pos[0];
+            ts_pub.player_torch_pos[1] = s.smooth_pos[1];
+            ts_pub.player_torch_pos[2] = s.smooth_pos[2];
+            ts_pub.flags |= 2u;
         }
 
         int tier = in_active ? s.tier : std::max(s.tier, 1);
@@ -3895,6 +3978,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                         c.radius, c.d_player, c.horiz_d, c.dy, c.diff_luma, c.spec_luma, tier,
                         final_strength, s.promo_fade, int(s.is_stationary_world));
         }
+    }
+
+    if ((ts_pub.flags & 2u) != 0u) {
+        PublishLocalShadowTimeSliceInfo(ts_pub);
     }
 
     if (inspect_on) {
@@ -6981,6 +7068,24 @@ std::size_t GetPointLightInspectSnapshot(PointLightInspectEntry* out, std::size_
         out[i] = g_light_inspect_snap[i];
     }
     return n;
+}
+
+void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept {
+    for (int tries = 0; tries < 8; ++tries) {
+        const u32 s0 = g_local_shadow_ts_box.seq.load(std::memory_order_acquire);
+        if ((s0 & 1u) != 0u) {
+            continue;
+        }
+        const LocalShadowTimeSliceInfo snap = g_local_shadow_ts_box.data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const u32 s1 = g_local_shadow_ts_box.seq.load(std::memory_order_acquire);
+        if (s0 == s1) {
+            out = snap;
+            return;
+        }
+    }
+    out = {};
+    out.stride = 1u;
 }
 } // namespace BbGuestHooks
 

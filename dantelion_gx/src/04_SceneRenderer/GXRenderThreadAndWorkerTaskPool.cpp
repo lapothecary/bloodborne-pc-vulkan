@@ -133,6 +133,18 @@ __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_runtime_flags_init() n
             f.extra_workers_override = (v <= 0) ? 0 : ((v > 6) ? 6 : static_cast<int32_t>(v));
         }
 
+        f.gpu_shadow_mdi_mode = 1u;
+        if (const char* env_mdi = std::getenv("BB_GPU_SHADOW_MDI"); env_mdi && env_mdi[0] != '\0') {
+            const long v = std::strtol(env_mdi, nullptr, 10);
+            if (v == 0L) {
+                f.gpu_shadow_mdi_mode = 0u;
+            } else if (v == 2L) {
+                f.gpu_shadow_mdi_mode = 2u;
+            } else {
+                f.gpu_shadow_mdi_mode = 1u;
+            }
+        }
+
         if (const char* env_mt = std::getenv("BB_MT_DIRECT_VK"); env_mt && env_mt[0] != '\0') {
             const long parsed = std::strtol(env_mt, nullptr, 10);
             f.mt_direct_vk_mode = (parsed <= 0) ? 0 : ((parsed >= 2) ? 2 : 1);
@@ -169,6 +181,7 @@ __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_runtime_flags_init() n
         g_gx_runtime_flags.extra_workers_override = f.extra_workers_override;
         g_gx_runtime_flags.mt_direct_vk_mode = f.mt_direct_vk_mode;
         g_gx_runtime_flags.gx_max_workers = f.gx_max_workers;
+        g_gx_runtime_flags.gpu_shadow_mdi_mode = f.gpu_shadow_mdi_mode;
         __atomic_store_n(&g_gx_runtime_flags.initialized, 1u, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&s_init_lock, 0u, __ATOMIC_RELEASE);

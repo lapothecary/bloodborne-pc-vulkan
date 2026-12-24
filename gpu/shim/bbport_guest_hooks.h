@@ -77,4 +77,14 @@ struct PointLightInspectEntry {
     char status[24]{};
 };
 std::size_t GetPointLightInspectSnapshot(PointLightInspectEntry* out, std::size_t cap) noexcept;
+
+/// Lock-free snapshot published every frame by `PreShadowLoopHook` for staggered ~60 Hz
+/// local shadow time-slicing (only distant lights > 4.5 m from the Hunter, never player torch).
+struct LocalShadowTimeSliceInfo {
+    float player_pos[3]{0.0f, 0.0f, 0.0f};
+    float player_torch_pos[3]{0.0f, 0.0f, 0.0f};
+    std::uint32_t stride = 1u; // 1 = off / <87 FPS, 2 = 87..145 FPS, 3 = >145 FPS
+    std::uint32_t flags = 0u;  // bit 0 = has_player_pos, bit 1 = has_player_torch
+};
+void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept;
 } // namespace BbGuestHooks

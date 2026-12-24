@@ -24,6 +24,13 @@ __attribute__((visibility("hidden"))) uint32_t GX_SYSV_ABI gx_worker_pool_curren
 void (*g_bb_sub_2293060_record)(uint64_t fn_va, uint64_t cycles, uint32_t kind, uint32_t count) noexcept = nullptr;
 }
 
+namespace gx_csm {
+__attribute__((visibility("hidden"))) constinit GxRtMixedSkipEntry g_rt_mixed_skip_table[kRtMixedSkipSlots] = {};
+__attribute__((visibility("hidden"))) constinit uint32_t g_rt_pass_mdi_max_subpass[64] = {};
+__attribute__((visibility("hidden"))) constinit uint32_t g_rt_mixed_cur_frame = 1u;
+__attribute__((visibility("hidden"))) constinit uint64_t g_rt_mixed_submeshes_skipped = 0ULL;
+} // namespace gx_csm
+
 namespace {
 
 // ============================================================================
@@ -89,8 +96,9 @@ __attribute__((visibility("hidden"))) constinit uint32_t g_csm_sub2295500_active
 //   bits 48..61: lastFrame14 (14-bit monotonic frame counter of last state/matrix transition)
 //   bits 62..63: state2 (0=STATIONARY, 1=SETTLING[3f], 2=MOVING[60f], 3=PROMOTING[1f])
 __attribute__((visibility("hidden"))) constinit uint64_t g_csm_rigid_tracker[4096] = {};
-__attribute__((visibility("hidden"))) constinit uint64_t g_csm_shadow_vtbl[12][gx_csm::kImmediateVisitorVtblSlots] = {};
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_shadow_vtbl[16][gx_csm::kImmediateVisitorVtblSlots] = {};
 __attribute__((visibility("hidden"))) constinit uint32_t g_csm_shadow_vtbl_state = 0u;
+__attribute__((visibility("hidden"))) constinit uint64_t g_csm_last_vis_mask[4] = {};
 
 static inline uint64_t mix64(uint64_t x) noexcept {
     x ^= x >> 33;
@@ -165,6 +173,1152 @@ struct CsmNodeClass {
     uint64_t sigHash;     // 64-bit identity + transform/visibility hash for auto-invalidation
 };
 
+// ============================================================================
+// GPU-Driven Tier 1/2 + RT Foundation: CPU 1 Static Entity Registry Tracker
+// Zero static PT_TLS; zero overhead when `BB_GPU_SHADOW_MDI == 0`.
+// ============================================================================
+static constexpr uint32_t kMdiTableSlots = 16384u; // Power-of-two open-addressed table
+
+struct GxMdiEntityRecord {
+    uintptr_t nodePtr;
+    uintptr_t modelResPtr;
+    uint64_t  drawMask64;
+    uint64_t  skipMaskLo;
+    uint64_t  skipMaskHi;
+    uint32_t  entitySlot;
+    uint32_t  entityGen;
+    uint32_t  lodBitmask;
+    uint32_t  readySinceFrame;
+    uint8_t   entityClass; // 1=PureOpaqueMdi, 2=MixedMdi, 3=Fallback
+    uint8_t   lastLod;
+    uint8_t   lastActive;
+    uint8_t   everReady;
+    uint8_t   rtReadyPublished;
+    uint8_t   isObj;
+    uint8_t   nodeKind;    // 1=DispEntity, 2=MapClusterB, 3=MapClusterA
+    uint8_t   pad;
+};
+
+struct GxMdiSyncResult {
+    uint8_t     action;     // 0=Legacy, 1=SkipAll(PureOpaqueMdi), 2=MixedMdiReady(RT skip)
+    const void* modelRes;
+    uint64_t    skipMaskLo;
+    uint64_t    skipMaskHi;
+};
+
+__attribute__((visibility("hidden"))) static uint32_t g_mdi_table_lock = 0u;
+__attribute__((visibility("hidden"))) static GxMdiEntityRecord g_mdi_table[kMdiTableSlots];
+__attribute__((visibility("hidden"))) static uint64_t g_mdi_map_cluster_a_seen = 0ULL;
+// Double-buffered per-frame OR-union of live map-area drawGroup masks (`*(ent+0x70)+0x08..0x27`).
+// Populated strictly from live DispEntity instances visited this frame (zero cached pointers -> 0 UAF).
+__attribute__((visibility("hidden"))) static uint32_t g_mdi_area_dg_or[2][8] = {};
+__attribute__((visibility("hidden"))) static uint32_t g_mdi_area_dg_bank = 0u;
+
+static inline void noteLiveAreaDrawGroupMask(const uint32_t* mask8) noexcept {
+    const uint32_t bank = __atomic_load_n(&g_mdi_area_dg_bank, __ATOMIC_RELAXED) & 1u;
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        const uint32_t bits = mask8[w];
+        if (bits != 0u) {
+            __atomic_fetch_or(&g_mdi_area_dg_or[bank][w], bits, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+static inline void rotateLiveAreaDrawGroupBank() noexcept {
+    const uint32_t nextBank = (__atomic_load_n(&g_mdi_area_dg_bank, __ATOMIC_RELAXED) ^ 1u) & 1u;
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        __atomic_store_n(&g_mdi_area_dg_or[nextBank][w], 0u, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_mdi_area_dg_bank, nextBank, __ATOMIC_RELEASE);
+}
+
+static inline bool hasAnyBitOverlap256(const uint32_t* a, const uint32_t* b) noexcept {
+    uint32_t acc = 0u;
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        acc |= (a[w] & b[w]);
+    }
+    return acc != 0u;
+}
+
+static inline const uint32_t* getStageRendActiveDrawGroupPtr() noexcept {
+    const auto* ppStageRend =
+        reinterpret_cast<uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrStageRendSingleton));
+    if (ppStageRend != nullptr) {
+        const uint8_t* pStageRend = *ppStageRend;
+        if (isSaneGuestPtr(pStageRend)) {
+            const uint8_t* pInner = *reinterpret_cast<uint8_t* const*>(pStageRend + 0x10u);
+            if (isSaneGuestPtr(pInner)) {
+                return reinterpret_cast<const uint32_t*>(
+                    pInner + gx_csm::kStageRendActiveDrawGroupOff);
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Mirrors eboot.bin DispEntity::EmitToPass (0x1d213c0..0x1d214b8) 1:1:
+// Checks `(ent[0x210] & 7) == 7`, then tests 256-bit overlap of `ent+0x224` against
+// `*(ent+0x70)+0x08` (when non-null) or `g_stageRend_5540298->[+0x10]+0x4e0`.
+static inline bool isDispEntityVisibleAndNoteAreaDg(const uint8_t* ent) noexcept {
+    if ((ent[gx_csm::kModelDispVisFlagsOffset] & 7u) != 7u) {
+        return false;
+    }
+    const auto* entDg = reinterpret_cast<const uint32_t*>(ent + gx_csm::kModelDispDrawGroupOffset);
+    const uint8_t* pAreaDg = *reinterpret_cast<const uint8_t* const*>(ent + 0x70u);
+    if (isSaneGuestPtr(pAreaDg)) {
+        const auto* areaMask = reinterpret_cast<const uint32_t*>(pAreaDg + 0x08u);
+        if (!hasAnyBitOverlap256(areaMask, entDg)) {
+            return false;
+        }
+        noteLiveAreaDrawGroupMask(areaMask);
+        return true;
+    }
+    if (const uint32_t* stageDg = getStageRendActiveDrawGroupPtr()) {
+        return hasAnyBitOverlap256(stageDg, entDg);
+    }
+    return true;
+}
+
+static inline uint32_t fillActiveShadowDrawGroup(uint32_t outDg[8]) noexcept {
+    uint32_t anyBits = 0u;
+    const uint32_t* stageDg = getStageRendActiveDrawGroupPtr();
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        const uint32_t s = stageDg ? stageDg[w] : 0u;
+        const uint32_t a0 = __atomic_load_n(&g_mdi_area_dg_or[0][w], __ATOMIC_RELAXED);
+        const uint32_t a1 = __atomic_load_n(&g_mdi_area_dg_or[1][w], __ATOMIC_RELAXED);
+        const uint32_t combined = s | a0 | a1;
+        outDg[w] = combined;
+        anyBits |= combined;
+    }
+    if (anyBits != 0u) {
+        return (1u << 2); // kCullViewFlagHasDrawGroup
+    }
+    std::memset(outDg, 0xFF, 32u);
+    return 0u;
+}
+
+// Render-Thread MixedMdi skip table writers (ALWAYS called under `lockMdiTable()`).
+static inline uint32_t packRtMixedState(uint32_t total, uint32_t ready, uint32_t poisoned) noexcept {
+    return (total & 0x7FFFu) | ((ready & 0x7FFFu) << 15u) | ((poisoned & 1u) << 30u);
+}
+
+static void rtMixedSkipOnRegisterLocked(uintptr_t key, uint64_t maskLo, uint64_t maskHi,
+                                        uint32_t curFrame) noexcept {
+    if (key <= 1u || (maskLo | maskHi) == 0ULL) {
+        return;
+    }
+    constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
+    int emptySlot = -1;
+    int staleSlot = -1;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        const uint32_t idx = (base + probe) & mask;
+        auto& e = gx_csm::g_rt_mixed_skip_table[idx];
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            uint32_t total = st & 0x7FFFu;
+            uint32_t ready = (st >> 15u) & 0x7FFFu;
+            uint32_t poisoned = (st >> 30u) & 1u;
+            const bool isStale = (total == 0u) ||
+                                 (static_cast<uint32_t>(curFrame - e.lastReadyFrame) > 64u &&
+                                  static_cast<uint32_t>(e.lastReadyFrame - curFrame) > 4u);
+            if (isStale) {
+                __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
+                __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
+                __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+                __atomic_store_n(&e.state, packRtMixedState(1u, 0u, 0u), __ATOMIC_RELEASE);
+                return;
+            }
+            if (e.skipMaskLo != maskLo || e.skipMaskHi != maskHi) {
+                poisoned = 1u;
+            }
+            if (total < 0x7FFEu) {
+                ++total;
+            }
+            __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.state, packRtMixedState(total, ready, poisoned), __ATOMIC_RELEASE);
+            return;
+        }
+        if (e.modelResPtr == 0u || e.modelResPtr == 1u) {
+            if (emptySlot < 0) {
+                emptySlot = static_cast<int>(idx);
+            }
+            if (e.modelResPtr == 0u) {
+                break;
+            }
+        } else if (staleSlot < 0) {
+            const uint32_t total = e.state & 0x7FFFu;
+            const bool isStale = (total == 0u) ||
+                                 (static_cast<uint32_t>(curFrame - e.lastReadyFrame) > 64u &&
+                                  static_cast<uint32_t>(e.lastReadyFrame - curFrame) > 4u);
+            if (isStale) {
+                staleSlot = static_cast<int>(idx);
+            }
+        }
+    }
+    const int ins = (emptySlot >= 0) ? emptySlot : staleSlot;
+    if (ins < 0) {
+        return;
+    }
+    auto& e = gx_csm::g_rt_mixed_skip_table[ins];
+    __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&e.modelResPtr, static_cast<uintptr_t>(1u), __ATOMIC_RELEASE);
+    __atomic_store_n(&e.skipMaskLo, maskLo, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.skipMaskHi, maskHi, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.state, packRtMixedState(1u, 0u, 0u), __ATOMIC_RELEASE);
+    __atomic_store_n(&e.modelResPtr, key, __ATOMIC_RELEASE);
+}
+
+static void rtMixedSkipOnReadyLocked(uintptr_t key, uint32_t curFrame) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        auto& e = gx_csm::g_rt_mixed_skip_table[(base + probe) & mask];
+        if (e.modelResPtr == 0u) {
+            return;
+        }
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            const uint32_t total = st & 0x7FFFu;
+            uint32_t ready = (st >> 15u) & 0x7FFFu;
+            const uint32_t poisoned = (st >> 30u) & 1u;
+            if (ready < total) {
+                ++ready;
+            }
+            __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.state, packRtMixedState(total, ready, poisoned), __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+static void rtMixedSkipTouchFrameLocked(uintptr_t key, uint32_t curFrame) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        auto& e = gx_csm::g_rt_mixed_skip_table[(base + probe) & mask];
+        if (e.modelResPtr == 0u) {
+            return;
+        }
+        if (e.modelResPtr == key) {
+            __atomic_store_n(&e.lastReadyFrame, curFrame, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+}
+
+static void rtMixedSkipOnRetireLocked(uintptr_t key, bool wasReadyPublished) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        auto& e = gx_csm::g_rt_mixed_skip_table[(base + probe) & mask];
+        if (e.modelResPtr == 0u) {
+            return;
+        }
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            uint32_t total = st & 0x7FFFu;
+            uint32_t ready = (st >> 15u) & 0x7FFFu;
+            const uint32_t poisoned = (st >> 30u) & 1u;
+            if (total > 0u) {
+                --total;
+            }
+            if (wasReadyPublished && ready > 0u) {
+                --ready;
+            }
+            if (ready > total) {
+                ready = total;
+            }
+            if (total == 0u) {
+                __atomic_store_n(&e.state, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&e.modelResPtr, static_cast<uintptr_t>(1u), __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&e.state, packRtMixedState(total, ready, poisoned), __ATOMIC_RELEASE);
+            }
+            return;
+        }
+    }
+}
+
+static void rtMixedSkipPoisonIfPresentLocked(uintptr_t key) noexcept {
+    if (key <= 1u) {
+        return;
+    }
+    constexpr uint32_t mask = gx_csm::kRtMixedSkipSlots - 1u;
+    const uint32_t base = static_cast<uint32_t>(mixPtr64(key)) & mask;
+    for (uint32_t probe = 0u; probe < 32u; ++probe) {
+        auto& e = gx_csm::g_rt_mixed_skip_table[(base + probe) & mask];
+        if (e.modelResPtr == 0u) {
+            return;
+        }
+        if (e.modelResPtr == key) {
+            const uint32_t st = e.state;
+            __atomic_store_n(&e.state, st | (1u << 30u), __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+static inline void lockMdiTable() noexcept {
+    uint32_t spins = 0u;
+    while (__atomic_exchange_n(&g_mdi_table_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        if ((++spins & 255u) == 0u) {
+            __gx_sysv_yield();
+        } else {
+            __builtin_ia32_pause();
+        }
+    }
+}
+
+static inline void unlockMdiTable() noexcept {
+    __atomic_store_n(&g_mdi_table_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static inline uint8_t resolveGxModelLod(uint8_t reqLod, uint32_t lodBitmask) noexcept {
+    const uint32_t req = (reqLod <= 2u) ? static_cast<uint32_t>(reqLod) : 2u;
+    if (req == 0u || ((lodBitmask >> req) & 1u) != 0u) {
+        return static_cast<uint8_t>(req);
+    }
+    for (uint32_t p = req; p > 0u; --p) {
+        if (((lodBitmask >> (p - 1u)) & 1u) != 0u) {
+            return static_cast<uint8_t>(p - 1u);
+        }
+    }
+    return 0u;
+}
+
+static inline uint8_t queryDispEntityLod(const uint8_t* ent, uint32_t lodBitmask) noexcept {
+    int32_t lodRaw = 0;
+    const auto* pGlobalBias = reinterpret_cast<const int32_t*>(GX_VMA(gx_csm::kVmaGlobalLodBiasInt32));
+    if (isSaneGuestPtr(pGlobalBias)) {
+        lodRaw = *pGlobalBias;
+    }
+    const auto* pLodOff = *reinterpret_cast<const int32_t* const*>(ent + gx_csm::kModelDispLodPtrOffset);
+    if (isSaneGuestPtr(pLodOff)) {
+        lodRaw += *pLodOff;
+    }
+    const uint8_t clamped = (lodRaw <= 0) ? 0u : ((lodRaw >= 2) ? 2u : static_cast<uint8_t>(lodRaw));
+    return resolveGxModelLod(clamped, lodBitmask);
+}
+
+static void deactivateMdiTrackedEntity(const void* pNode) noexcept {
+    if (gx_direct_vk::GpuShadowMdiMode() == 0u || pNode == nullptr) {
+        return;
+    }
+    const uintptr_t key = reinterpret_cast<uintptr_t>(pNode);
+    const uint32_t mask = kMdiTableSlots - 1u;
+    uint32_t idx = static_cast<uint32_t>(mixPtr64(key)) & mask;
+    lockMdiTable();
+    for (uint32_t probe = 0u; probe < 16u; ++probe) {
+        auto& rec = g_mdi_table[(idx + probe) & mask];
+        if (rec.nodePtr == 0u) {
+            break;
+        }
+        if (rec.nodePtr == key) {
+            if (rec.isObj == 0u && rec.entityClass == 2u) {
+                rtMixedSkipOnRetireLocked(rec.modelResPtr, rec.rtReadyPublished != 0u);
+            }
+            if (rec.entitySlot != 0xFFFFFFFFu && rec.entityGen != 0u) {
+                gx_direct_vk::StaticMeshReleaseSlot(rec.entitySlot, rec.entityGen);
+            }
+            rec = {};
+            rec.nodePtr = 1u; // Tombstone: preserves probe chain while allowing reuse
+            rec.entitySlot = 0xFFFFFFFFu;
+            break;
+        }
+    }
+    unlockMdiTable();
+}
+
+template <size_t N>
+static inline bool u16ContainsAscii(const char16_t* str, size_t len, const char (&needle)[N]) noexcept {
+    constexpr size_t nlen = N - 1u;
+    if (str == nullptr || nlen == 0u || nlen > len) {
+        return false;
+    }
+    for (size_t i = 0u; i + nlen <= len; ++i) {
+        bool match = true;
+        for (size_t j = 0u; j < nlen; ++j) {
+            if (static_cast<uint16_t>(str[i + j]) != static_cast<uint8_t>(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool isAnimatedOrSpecialFlverSpx(const uint8_t* flverMat) noexcept {
+    if (!isSaneGuestPtr(flverMat)) {
+        return false;
+    }
+    const uint64_t len = *reinterpret_cast<const uint64_t*>(flverMat + gx_csm::kFlverMatSpxStrLenOffset);
+    const uint64_t cap = *reinterpret_cast<const uint64_t*>(flverMat + gx_csm::kFlverMatSpxStrCapOffset);
+    if (len == 0u || len > 256u) {
+        return false;
+    }
+    const char16_t* spx = (cap >= 8u)
+                              ? *reinterpret_cast<const char16_t* const*>(
+                                    flverMat + gx_csm::kFlverMatSpxStrDataOffset)
+                              : reinterpret_cast<const char16_t*>(
+                                    flverMat + gx_csm::kFlverMatSpxStrDataOffset);
+    if (!isSaneGuestPtr(spx)) {
+        return false;
+    }
+    // Sealed from all 71 unique .spx shaders in allmaterialbnd.mtdbnd.dcx:
+    // keep wind/foliage, cloth, water, displacement/tessellation, stream-out, and hair on legacy path.
+    return u16ContainsAscii(spx, static_cast<size_t>(len), "Grass") ||
+           u16ContainsAscii(spx, static_cast<size_t>(len), "Cloth") ||
+           u16ContainsAscii(spx, static_cast<size_t>(len), "Water") ||
+           u16ContainsAscii(spx, static_cast<size_t>(len), "Displacement") ||
+           u16ContainsAscii(spx, static_cast<size_t>(len), "SOPos") ||
+           u16ContainsAscii(spx, static_cast<size_t>(len), "Hair");
+}
+
+struct GxExtractFailCounts {
+    uint32_t alpha{0u};
+    uint32_t bone{0u};
+    uint32_t cull{0u};
+    uint32_t other{0u};
+};
+
+static bool extractSubmeshesFromModelRes(
+    const uint8_t* model,
+    const float* pMatData,
+    uint32_t matCount,
+    uint32_t expectedBoneSlot,
+    gx_csm::GxStaticSubmeshRegDesc* outSubs,
+    uint32_t maxSubs,
+    uint32_t& outOpaqueCount,
+    uint32_t& outFallbackCount,
+    uint32_t& outWindOrSkinCount,
+    uint32_t& outTotalShadowSubs,
+    uint64_t& outOpaqueMeshMaskLo,
+    uint64_t& outOpaqueMeshMaskHi,
+    GxExtractFailCounts& outFails) noexcept {
+    if (!isSaneGuestPtr(model)) {
+        return false;
+    }
+    if (model[gx_csm::kModelResGpuReadyOffset] == 0u) {
+        return false; // GPU buffers not uploaded yet; retry next frame
+    }
+    if (model[gx_csm::kModelResLayer24FlagOffset] != 0u) {
+        outFallbackCount = 1u;
+        ++outFails.other;
+        return true; // Special layer 0x24 -> skipped in shadow passes / fallback
+    }
+    const uint32_t matMaskOr = *reinterpret_cast<const uint32_t*>(model + gx_csm::kModelResMatMaskOrOffset);
+    if ((matMaskOr & 0x87u) == 0u) {
+        return true; // Zero shadow-casting materials
+    }
+
+    const int32_t meshCount = *reinterpret_cast<const int32_t*>(model + gx_csm::kModelResMeshCountOffset);
+    if (meshCount <= 0 || meshCount > 512) {
+        return true;
+    }
+    const uint8_t* meshTable = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResMeshTableOffset);
+    const uint8_t* ibTable   = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResIbTableOffset);
+    const uint8_t* vbTable   = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResVbTableOffset);
+    void* const* matTable    = *reinterpret_cast<void* const* const*>(model + gx_csm::kModelResMatTableOffset);
+    void* const* matTableEnd = *reinterpret_cast<void* const* const*>(model + gx_csm::kModelResMatTableEndOffset);
+    if (!isSaneGuestPtr(meshTable) || !isSaneGuestPtr(ibTable) || !isSaneGuestPtr(vbTable) ||
+        !isSaneGuestPtr(matTable) || !isSaneGuestPtr(matTableEnd) || matTableEnd < matTable) {
+        return false;
+    }
+    const size_t matTableCount = static_cast<size_t>(matTableEnd - matTable);
+
+    const uint8_t* subAabbBegin = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResSubAabbBeginOffset);
+    const uint8_t* subAabbEnd   = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResSubAabbEndOffset);
+    const size_t subAabbCount =
+        (isSaneGuestPtr(subAabbBegin) && isSaneGuestPtr(subAabbEnd) && subAabbEnd > subAabbBegin)
+            ? static_cast<size_t>(subAabbEnd - subAabbBegin) / 24u
+            : 0u;
+
+    for (int32_t m = 0; m < meshCount; ++m) {
+        const uint8_t* me = meshTable + static_cast<size_t>(m) * gx_csm::kMeshEntryStride;
+        const uint32_t entryFlags = *reinterpret_cast<const uint32_t*>(me + gx_csm::kMeshEntryFlagsOffset);
+        if ((entryFlags & 1u) == 0u) {
+            continue; // Matches sub_21cfb30: edge-only / non-standard submesh skipped in shadow passes
+        }
+        const uint16_t matIdx = *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntryMatIndexOffset);
+        if (matIdx >= matTableCount) {
+            ++outFallbackCount;
+            ++outFails.other;
+            continue;
+        }
+        const auto* mat = static_cast<const uint8_t*>(matTable[matIdx]);
+        if (!isSaneGuestPtr(mat)) {
+            ++outFallbackCount;
+            ++outFails.other;
+            continue;
+        }
+        const uint32_t matFlags = *reinterpret_cast<const uint32_t*>(mat + gx_csm::kResolvedMatFlagsOffset);
+        if ((matFlags & 0x87u) == 0u) {
+            continue; // Does not cast shadows (e.g. non-shadow layer)
+        }
+        ++outTotalShadowSubs;
+
+        const uint8_t isSkinned = mat[gx_csm::kResolvedMatIsSkinnedOffset];
+        const uint8_t dualSkin  = mat[gx_csm::kResolvedMatDualSkinOffset];
+        const uint8_t* flverMat = *reinterpret_cast<const uint8_t* const*>(mat + gx_csm::kResolvedMatFlverMatPtrOffset);
+        const uint32_t info8c   = isSaneGuestPtr(flverMat)
+                                      ? *reinterpret_cast<const uint32_t*>(flverMat + gx_csm::kFlverMatAlphaTestFlagOffset)
+                                      : 0u;
+        if (isSkinned != 0u || dualSkin != 0u || isAnimatedOrSpecialFlverSpx(flverMat)) {
+            ++outFallbackCount;
+            ++outWindOrSkinCount;
+            continue;
+        }
+        // Support rigid single-bone submeshes (hasInvBind == 0 && palCnt == 0): when a rigid
+        // stationary `<Obj` (e.g. Hunter's Dream shelves/furniture o214001..o214007) binds a
+        // submesh to a distinct rigid bone slot, capture its exact 3x4 world matrix per-submesh.
+        const uint8_t hasInvBind = me[gx_csm::kMeshEntryHasInvBindOffset];
+        const uint16_t palCnt = *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntryPaletteCountOffset);
+        const uint16_t singleBone = *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntrySingleBoneIdxOffset);
+        if (hasInvBind != 0u || palCnt != 0u) {
+            ++outFallbackCount;
+            ++outWindOrSkinCount;
+            ++outFails.bone;
+            continue;
+        }
+        bool useCustomWorld = false;
+        const float* customMat = nullptr;
+        // Sealed sub_21d1080 (0x21d1080): when model[0x200] != 0 (`isGlobalBone`, set on 100% of
+        // map FLVERs via hdr[0x68] & 0x04) and group[0x04] == 0 (`hasInvBind == 0`), the engine
+        // never reads `group + 0x16` (`singleBoneIdx`) and binds `bonePalette[0..boneCount]`
+        // directly. When `boneCount <= 1` and `expectedBoneSlot == 0`, there is only bonePalette[0],
+        // so non-zero leftover `defaultBoneIndex` metadata in map FLVERs must be ignored.
+        const bool ignoreSingleBone =
+            (model[gx_csm::kModelResIsGlobalBoneOffset] != 0u) &&
+            (*reinterpret_cast<const int32_t*>(model + gx_csm::kModelResBoneCountOffset) <= 1) &&
+            (expectedBoneSlot == 0u);
+        if (!ignoreSingleBone && singleBone != expectedBoneSlot) {
+            if (pMatData != nullptr && singleBone < matCount) {
+                const float* boneMat = pMatData + static_cast<size_t>(singleBone) * 12u;
+                const bool sameMat =
+                    (expectedBoneSlot < matCount &&
+                     std::memcmp(boneMat,
+                                 pMatData + static_cast<size_t>(expectedBoneSlot) * 12u,
+                                 12u * sizeof(float)) == 0);
+                if (!sameMat) {
+                    useCustomWorld = true;
+                    customMat = boneMat;
+                }
+            } else {
+                ++outFallbackCount;
+                ++outFails.bone;
+                continue;
+            }
+        }
+        if (matFlags != 1u || info8c != 0u) {
+            ++outFallbackCount;
+            ++outFails.alpha;
+            continue;
+        }
+
+        const uint16_t numIbs = *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntryNumIbsOffset);
+        const uint16_t numVbs = *reinterpret_cast<const uint16_t*>(me + gx_csm::kMeshEntryNumVbsOffset);
+        if (numIbs == 0u || numVbs == 0u) {
+            continue;
+        }
+        const auto* ibIdxArr = *reinterpret_cast<const int32_t* const*>(me + gx_csm::kMeshEntryIbIdxArrOffset);
+        const auto* vbIdxArr = *reinterpret_cast<const int32_t* const*>(me + gx_csm::kMeshEntryVbIdxArrOffset);
+        if (!isSaneGuestPtr(ibIdxArr) || !isSaneGuestPtr(vbIdxArr) || vbIdxArr[0] < 0) {
+            ++outFallbackCount;
+            ++outFails.other;
+            continue;
+        }
+
+        const uint8_t* vb0 = vbTable + static_cast<size_t>(vbIdxArr[0]) * gx_csm::kVbEntryStride;
+        const uint32_t vbStride   = *reinterpret_cast<const uint32_t*>(vb0 + gx_csm::kVbEntryVertexStrideOffset);
+        const uint32_t vbBaseVtx  = *reinterpret_cast<const uint32_t*>(vb0 + gx_csm::kVbEntryBaseVertexOffset);
+        const uint8_t* vbGpuObj   = *reinterpret_cast<const uint8_t* const*>(vb0 + gx_csm::kVbEntryGpuBufObjOffset);
+        const uint32_t vbByteOff  = *reinterpret_cast<const uint32_t*>(vb0 + gx_csm::kVbEntryByteOffsetOffset);
+        const uint32_t vbMaxVert  = *reinterpret_cast<const uint32_t*>(vb0 + gx_csm::kVbEntryVertexCountOffset);
+        if (!isSaneGuestPtr(vbGpuObj) || vbStride < 12u || vbStride > 256u) {
+            ++outFallbackCount;
+            ++outFails.other;
+            continue;
+        }
+        const uint64_t vbGpuBase = reinterpret_cast<uint64_t>(
+            *reinterpret_cast<const void* const*>(vbGpuObj + gx_csm::kRefBufGpuBaseAddrOffset));
+        const uint32_t vbReqSize =
+            *reinterpret_cast<const uint32_t*>(vbGpuObj + gx_csm::kRefBufRequestedSizeOffset);
+        const uint64_t vbFoldedOff = static_cast<uint64_t>(vbByteOff) +
+                                     static_cast<uint64_t>(vbBaseVtx) * static_cast<uint64_t>(vbStride);
+        if (vbGpuBase == 0ULL || vbFoldedOff + vbStride > vbReqSize) {
+            ++outFallbackCount;
+            ++outFails.other;
+            continue;
+        }
+
+        uint64_t vb2Va = 0ULL;
+        uint16_t vb2Stride = 0u;
+        if (numVbs >= 2u && vbIdxArr[1] >= 0) {
+            const uint8_t* vb1 = vbTable + static_cast<size_t>(vbIdxArr[1]) * gx_csm::kVbEntryStride;
+            const uint32_t s1 = *reinterpret_cast<const uint32_t*>(vb1 + gx_csm::kVbEntryVertexStrideOffset);
+            const uint32_t v1 = *reinterpret_cast<const uint32_t*>(vb1 + gx_csm::kVbEntryBaseVertexOffset);
+            const uint8_t* obj1 = *reinterpret_cast<const uint8_t* const*>(vb1 + gx_csm::kVbEntryGpuBufObjOffset);
+            const uint32_t off1 = *reinterpret_cast<const uint32_t*>(vb1 + gx_csm::kVbEntryByteOffsetOffset);
+            if (isSaneGuestPtr(obj1) && s1 > 0u && s1 <= 256u) {
+                const uint64_t base1 = reinterpret_cast<uint64_t>(
+                    *reinterpret_cast<const void* const*>(obj1 + gx_csm::kRefBufGpuBaseAddrOffset));
+                if (base1 != 0ULL) {
+                    vb2Va = base1 + off1 + static_cast<uint64_t>(v1) * s1;
+                    vb2Stride = static_cast<uint16_t>(s1);
+                }
+            }
+        }
+
+        const uint32_t prevOpaqueCount = outOpaqueCount;
+        bool subOk = false;
+        bool subUnsupported = (m >= 128);
+        bool subCullFail = false;
+        for (uint32_t ii = 0u; !subUnsupported && ii < numIbs; ++ii) {
+            if (ibIdxArr[ii] < 0) {
+                continue;
+            }
+            const uint8_t* ibe = ibTable + (static_cast<size_t>(ibIdxArr[ii]) << 5);
+            const int32_t ibFlags = *reinterpret_cast<const int32_t*>(ibe + gx_csm::kIbEntryFlagsOffset);
+            if (ibFlags < 0) {
+                continue; // Non-standard edge/debug FaceSet
+            }
+            const uint32_t entryLod = (static_cast<uint32_t>(ibFlags) >> 24) & 0xFu;
+            if (entryLod > 2u) {
+                continue;
+            }
+            const uint32_t topo = *reinterpret_cast<const uint32_t*>(ibe + gx_csm::kIbEntryTopologyOffset);
+            const uint32_t fmt  = *reinterpret_cast<const uint32_t*>(ibe + gx_csm::kIbEntryFormatOffset);
+            const uint32_t cull = *reinterpret_cast<const uint32_t*>(ibe + gx_csm::kIbEntryCullModeOffset);
+            const uint32_t idxCnt = *reinterpret_cast<const uint32_t*>(ibe + gx_csm::kIbEntryIndexCountOffset);
+            const uint32_t subStart = *reinterpret_cast<const uint32_t*>(ibe + gx_csm::kIbEntrySubStartIdxOffset);
+            const uint8_t* ibWrap = *reinterpret_cast<const uint8_t* const*>(ibe + gx_csm::kIbEntryWrapperPtrOffset);
+            // Only TriangleList + u16/u32 + CullNone(0) / CullBack(2) enter GPU MDI buckets;
+            // CullFront(1) stays on legacy fallback so winding is never inverted.
+            if (topo != 4u || (fmt != 0x39u && fmt != 0x2au) || (cull != 0u && cull != 2u) ||
+                idxCnt < 3u || !isSaneGuestPtr(ibWrap)) {
+                subUnsupported = true;
+                if (topo != 4u || (fmt != 0x39u && fmt != 0x2au) || (cull != 0u && cull != 2u)) {
+                    subCullFail = true;
+                }
+                continue;
+            }
+            const uint32_t baseStart = *reinterpret_cast<const uint32_t*>(ibWrap + gx_csm::kIbWrapperBaseStartIdxOffset);
+            const uint8_t* ibGpuObj = *reinterpret_cast<const uint8_t* const*>(ibWrap + gx_csm::kIbWrapperGpuBufObjOffset);
+            if (!isSaneGuestPtr(ibGpuObj)) {
+                subUnsupported = true;
+                continue;
+            }
+            const uint64_t ibGpuBase = reinterpret_cast<uint64_t>(
+                *reinterpret_cast<const void* const*>(ibGpuObj + gx_csm::kRefBufGpuBaseAddrOffset));
+            if (ibGpuBase == 0ULL) {
+                subUnsupported = true;
+                continue;
+            }
+            if (outOpaqueCount >= maxSubs) {
+                subUnsupported = true;
+                break;
+            }
+
+            auto& dst = outSubs[outOpaqueCount++];
+            dst = {};
+            dst.vb_va = vbGpuBase + vbFoldedOff;
+            dst.vb2_va = vb2Va;
+            dst.ib_va = ibGpuBase;
+            dst.ib_first_idx = baseStart + subStart;
+            dst.index_count = idxCnt;
+            dst.vertex_offset = 0; // Base vertex folded directly into vb_va
+            dst.max_vertex = vbMaxVert;
+            dst.submesh_idx = static_cast<uint32_t>(m);
+            dst.flver_mat_flags = matFlags;
+            dst.vb_stride = static_cast<uint16_t>(vbStride);
+            dst.vb2_stride = vb2Stride;
+            dst.pos_offset = 0u;
+            dst.lod_level = static_cast<uint8_t>(entryLod);
+            dst.is_u32_index = (fmt == 0x2au) ? 1u : 0u;
+            dst.cull_mode = static_cast<uint8_t>(cull);
+            dst.is_alpha_test = 0u;
+            dst.is_shadow_caster = 1u;
+            dst.has_custom_world = useCustomWorld ? 1u : 0u;
+            if (useCustomWorld && customMat != nullptr) {
+                std::memcpy(dst.custom_world_row0, customMat + 0, 16u);
+                std::memcpy(dst.custom_world_row1, customMat + 4, 16u);
+                std::memcpy(dst.custom_world_row2, customMat + 8, 16u);
+            }
+            if (static_cast<size_t>(m) < subAabbCount) {
+                const auto* ab = reinterpret_cast<const float*>(subAabbBegin + static_cast<size_t>(m) * 24u);
+                dst.local_aabb_min[0] = ab[0]; dst.local_aabb_min[1] = ab[1]; dst.local_aabb_min[2] = ab[2];
+                dst.local_aabb_max[0] = ab[3]; dst.local_aabb_max[1] = ab[4]; dst.local_aabb_max[2] = ab[5];
+            }
+            subOk = true;
+        }
+        if (subUnsupported) {
+            outOpaqueCount = prevOpaqueCount; // Never partially split one meshIdx across MDI & legacy
+            ++outFallbackCount;
+            if (subCullFail) {
+                ++outFails.cull;
+            } else {
+                ++outFails.other;
+            }
+        } else if (!subOk) {
+            ++outFallbackCount;
+            ++outFails.other;
+        } else {
+            if (m < 64) {
+                outOpaqueMeshMaskLo |= (1ULL << static_cast<uint32_t>(m));
+            } else {
+                outOpaqueMeshMaskHi |= (1ULL << static_cast<uint32_t>(m - 64));
+            }
+        }
+    }
+    return true;
+}
+
+static inline bool insertMdiTableRecordLocked(uintptr_t key, uint32_t hidx,
+                                              const GxMdiEntityRecord& rec) noexcept {
+    constexpr uint32_t mask = kMdiTableSlots - 1u;
+    int dupSlot = -1;
+    int insSlot = -1;
+    for (uint32_t probe = 0u; probe < 16u; ++probe) {
+        const uint32_t idx = (hidx + probe) & mask;
+        if (g_mdi_table[idx].nodePtr == key) {
+            dupSlot = static_cast<int>(idx);
+            break;
+        }
+        if (g_mdi_table[idx].nodePtr <= 1u && insSlot < 0) {
+            insSlot = static_cast<int>(idx);
+        }
+        if (g_mdi_table[idx].nodePtr == 0u) {
+            break;
+        }
+    }
+    if (dupSlot >= 0 || insSlot < 0) {
+        return false;
+    }
+    g_mdi_table[insSlot] = rec;
+    return true;
+}
+
+static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
+    const uint32_t mdiMode = gx_direct_vk::GpuShadowMdiMode();
+    if (mdiMode == 0u || !isSaneGuestPtr(ent)) {
+        return {};
+    }
+    const uintptr_t key = reinterpret_cast<uintptr_t>(ent);
+    const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(ent);
+    const uintptr_t dispVtbl = GX_VMA(gx_csm::kVmaVtblSprjModelDispEntity);
+    const uintptr_t clusBVtbl = GX_VMA(gx_csm::kVmaVtblMapClusterB);
+    const uintptr_t clusAVtbl = GX_VMA(gx_csm::kVmaVtblMapClusterA);
+
+    uint8_t nodeKind = 0u;
+    if (vtbl == dispVtbl) {
+        nodeKind = 1u;
+    } else if (vtbl == clusBVtbl) {
+        nodeKind = 2u;
+    } else if (vtbl == clusAVtbl) {
+        nodeKind = 3u;
+    } else {
+        return {};
+    }
+
+    const uint32_t mask = kMdiTableSlots - 1u;
+    const uint32_t hidx = static_cast<uint32_t>(mixPtr64(key)) & mask;
+
+    // Fast path: already tracked -> update live LOD / visibility state only.
+    lockMdiTable();
+    GxMdiEntityRecord* tbl = g_mdi_table;
+    int matchSlot = -1;
+    int emptySlot = -1;
+    for (uint32_t probe = 0u; probe < 16u; ++probe) {
+        const uint32_t idx = (hidx + probe) & mask;
+        if (tbl[idx].nodePtr == key) {
+            matchSlot = static_cast<int>(idx);
+            break;
+        }
+        if ((tbl[idx].nodePtr == 0u || tbl[idx].nodePtr == 1u) && emptySlot < 0) {
+            emptySlot = static_cast<int>(idx);
+        }
+        if (tbl[idx].nodePtr == 0u) {
+            break;
+        }
+    }
+
+    const uint32_t curFrame = __atomic_load_n(&gx_csm::g_rt_mixed_cur_frame, __ATOMIC_RELAXED);
+
+    if (matchSlot >= 0) {
+        auto& rec = tbl[matchSlot];
+        if (rec.entityClass == 3u) {
+            unlockMdiTable();
+            return {}; // Already classified as Fallback
+        }
+        const uint8_t curLod = (rec.nodeKind == 1u) ? queryDispEntityLod(ent, rec.lodBitmask) : 0u;
+        const bool visible = (rec.nodeKind == 1u)
+                                 ? isDispEntityVisibleAndNoteAreaDg(ent)
+                                 : ((ent[gx_csm::kMapClusterBFlagsOffset] & 1u) != 0u);
+        const uint32_t eslot = rec.entitySlot;
+        const uint32_t egen  = rec.entityGen;
+        const uint8_t ecls   = rec.entityClass;
+        const uintptr_t mres = rec.modelResPtr;
+        const uint64_t smLo  = rec.skipMaskLo;
+        const uint64_t smHi  = rec.skipMaskHi;
+        const bool ready = gx_direct_vk::StaticMeshIsReady(eslot, egen);
+        if (ready) {
+            if (rec.everReady == 0u) {
+                rec.everReady = 1u;
+                rec.readySinceFrame = curFrame;
+            }
+            if (rec.isObj == 0u && ecls == 2u) {
+                if (rec.rtReadyPublished == 0u) {
+                    // 1-frame grace ensures Render Thread playing back frame F-1 cannot skip
+                    // opaque submeshes before GPU MDI actually includes this entity.
+                    if (static_cast<uint32_t>(curFrame - rec.readySinceFrame) >= 1u) {
+                        rec.rtReadyPublished = 1u;
+                        rtMixedSkipOnReadyLocked(mres, curFrame);
+                    }
+                } else {
+                    rtMixedSkipTouchFrameLocked(mres, curFrame);
+                }
+            }
+        } else if (rec.everReady != 0u) {
+            // Buffer retired on GPU (map unload/reload at same address): place tombstone so
+            // open-addressed probe chains remain intact and re-register next pass.
+            if (rec.isObj == 0u && ecls == 2u) {
+                rtMixedSkipOnRetireLocked(mres, rec.rtReadyPublished != 0u);
+            }
+            rec = {};
+            rec.nodePtr = 1u;
+            rec.entitySlot = 0xFFFFFFFFu;
+            unlockMdiTable();
+            return {};
+        }
+        const bool stateChanged = (rec.lastLod != curLod || rec.lastActive != (visible ? 1u : 0u));
+        if (stateChanged) {
+            rec.lastLod = curLod;
+            rec.lastActive = visible ? 1u : 0u;
+        }
+        unlockMdiTable();
+        if (stateChanged) {
+            gx_direct_vk::StaticMeshNoteLiveState(eslot, egen, visible, curLod);
+        }
+        if (mdiMode == 1u && ready && visible) {
+            if (ecls == 1u) {
+                return GxMdiSyncResult{1u, nullptr, 0ULL, 0ULL};
+            }
+            if (ecls == 2u && mres != 0u && (smLo | smHi) != 0ULL) {
+                return GxMdiSyncResult{2u, reinterpret_cast<const void*>(mres), smLo, smHi};
+            }
+        }
+        return {};
+    }
+    if (emptySlot < 0) {
+        unlockMdiTable();
+        return {};
+    }
+    unlockMdiTable();
+
+    // Cold path: extract submeshes & classify entity (PureOpaqueMdi / MixedMdi / Fallback).
+    gx_csm::GxStaticEntityRegHeader hdr{};
+    gx_csm::GxStaticSubmeshRegDesc subs[64];
+    uint32_t opaqueCnt = 0u;
+    uint32_t fallbackCnt = 0u;
+    uint32_t windOrSkinCnt = 0u;
+    uint32_t totalShadowCnt = 0u;
+    uint64_t opaqueMaskLo = 0ULL;
+    uint64_t opaqueMaskHi = 0ULL;
+    uintptr_t modelResAddr = 0u;
+    uint32_t lodBitmask = 1u;
+    uint8_t initLod = 0u;
+    bool isObj = false;
+    uint32_t fbReason = 0u; // 1=mapA, 2=wind, 3=objMix, 4=multiIns, 5=alpha, 6=noMat, 7=bone, 8=cull, 9=other
+    GxExtractFailCounts failCounts{};
+
+    if (nodeKind == 3u) {
+        // MapClusterA: counted honestly in dry-run audit as Fallback until sub-item extraction is needed.
+        __atomic_fetch_add(&g_mdi_map_cluster_a_seen, 1ULL, __ATOMIC_RELAXED);
+        const GxMdiEntityRecord fbRec{key, 0u, 0ULL, 0ULL, 0ULL, 0xFFFFFFFFu, 0u, 1u, 0u, 3u, 0u, 0u, 0u, 0u, 0u, 3u, 0u};
+        lockMdiTable();
+        const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
+        unlockMdiTable();
+        if (inserted) {
+            gx_direct_vk::StaticMeshNoteFallback(1u, (1u << 16u));
+        }
+        return {};
+    } else if (nodeKind == 2u) {
+        // MapClusterB: single map cluster piece
+        if ((ent[gx_csm::kMapClusterBFlagsOffset] & 1u) == 0u) {
+            return {};
+        }
+        const uint8_t* pHolder = *reinterpret_cast<const uint8_t* const*>(ent + gx_csm::kMapClusterBModelHolderOffset);
+        if (!isSaneGuestPtr(pHolder)) {
+            return {};
+        }
+        const uint8_t* modelRes = *reinterpret_cast<const uint8_t* const*>(pHolder + 0x08u);
+        if (!isSaneGuestPtr(modelRes)) {
+            return {};
+        }
+        const uint64_t windH = *reinterpret_cast<const uint64_t*>(ent + gx_csm::kMapClusterBWindHandleOffset);
+        if (windH != 0xFFFFFFFFFFFFFFFFULL) {
+            const uintptr_t mresAddr = reinterpret_cast<uintptr_t>(modelRes);
+            const GxMdiEntityRecord fbRec{key, mresAddr, 0ULL, 0ULL, 0ULL,
+                                          0xFFFFFFFFu, 0u, 1u, 0u, 3u, 0u, 0u, 0u, 0u, 0u, 2u, 0u};
+            lockMdiTable();
+            rtMixedSkipPoisonIfPresentLocked(mresAddr);
+            const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
+            unlockMdiTable();
+            if (inserted) {
+                gx_direct_vk::StaticMeshNoteFallback(1u, 1u | (2u << 16u));
+            }
+            return {};
+        }
+        if (!extractSubmeshesFromModelRes(modelRes, nullptr, 1u, 0u, subs, 64u, opaqueCnt,
+                                          fallbackCnt, windOrSkinCnt, totalShadowCnt,
+                                          opaqueMaskLo, opaqueMaskHi, failCounts)) {
+            return {}; // GPU buffers not ready yet -> retry next frame
+        }
+        modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
+        lodBitmask = *reinterpret_cast<const uint32_t*>(modelRes + gx_csm::kModelResLodBitmaskOffset);
+        const uint32_t matBank = (ent[gx_csm::kMapClusterBFlagsOffset] >> 4u) & 1u;
+        const float* pMat = *reinterpret_cast<const float* const*>(
+            ent + gx_csm::kMapClusterBMatPtrBaseOffset + static_cast<size_t>(matBank) * 24u);
+        if (!isSaneGuestPtr(pMat)) {
+            return {};
+        }
+        std::memcpy(hdr.world_row0, pMat + 0, 16u);
+        std::memcpy(hdr.world_row1, pMat + 4, 16u);
+        std::memcpy(hdr.world_row2, pMat + 8, 16u);
+        std::memcpy(hdr.draw_group, ent + gx_csm::kMapClusterDrawGroupOffset, 32u);
+        hdr.draw_mask64 = *reinterpret_cast<const uint64_t*>(ent + gx_csm::kModelDispDrawMaskOffset);
+        auto* eVtbl = *reinterpret_cast<void** const*>(ent);
+        const auto* aabb = reinterpret_cast<const float*>(
+            reinterpret_cast<const void* (GX_SYSV_ABI *)(void*)>(eVtbl[0x28 / 8])(ent));
+        if (!isSaneGuestPtr(aabb)) {
+            return {};
+        }
+        hdr.world_aabb_min[0] = aabb[0]; hdr.world_aabb_min[1] = aabb[1]; hdr.world_aabb_min[2] = aabb[2];
+        hdr.world_aabb_max[0] = aabb[4]; hdr.world_aabb_max[1] = aabb[5]; hdr.world_aabb_max[2] = aabb[6];
+        hdr.entity_flags = (1u << 1) | (1u << 5); // kInstFlagMapPiece | kInstFlagMapClusterB
+    } else {
+        // SprjFD4ModelDispEntity (<Map or stationary rigid <Obj)
+        if (!isDispEntityVisibleAndNoteAreaDg(ent)) {
+            return {};
+        }
+        uint64_t mapLo = 0ULL, mapHi = 0ULL, objLo = 0ULL, objHi = 0ULL;
+        if (!resolveStaticCategoryMasks(mapLo, mapHi, objLo, objHi)) {
+            return {};
+        }
+        uint64_t catLo = 0ULL, catHi = 0ULL;
+        std::memcpy(&catLo, ent + gx_csm::kModelDispCategoryMaskOffset, 8u);
+        std::memcpy(&catHi, ent + gx_csm::kModelDispCategoryMaskOffset + 8u, 8u);
+        isObj = (catLo == objLo && catHi == objHi);
+
+        const void* pHead = *reinterpret_cast<void* const*>(ent + gx_csm::kModelDispListHeadOffset);
+        if (!isSaneGuestPtr(pHead)) {
+            return {};
+        }
+        const void* pCur = *reinterpret_cast<void* const*>(pHead);
+        if (!isSaneGuestPtr(pCur) || pCur == pHead) {
+            return {};
+        }
+        const uintptr_t modelInsVtbl = GX_VMA(gx_csm::kVmaVtblModelIns);
+        const uintptr_t matArrayVtbl = GX_VMA(gx_csm::kVmaVtblModelMatArray);
+
+        uint32_t modelCnt = 0u;
+        const float* chosenMat = nullptr;
+        while (pCur != pHead && modelCnt < 4u) {
+            ++modelCnt;
+            const auto* entryBytes = static_cast<const uint8_t*>(pCur);
+            const auto* m = *reinterpret_cast<const uint8_t* const*>(entryBytes + 0x10u);
+            pCur = *reinterpret_cast<void* const*>(entryBytes);
+            if (!isSaneGuestPtr(m) || *reinterpret_cast<const uintptr_t*>(m) != modelInsVtbl) {
+                ++fallbackCnt;
+                continue;
+            }
+            if (m[gx_csm::kModelInsVisibleOffset] == 0u) {
+                continue;
+            }
+            if (*reinterpret_cast<void* const*>(m + gx_csm::kModelInsClothOffset) != nullptr ||
+                *reinterpret_cast<void* const*>(m + gx_csm::kModelInsExtraDeformOffset) != nullptr ||
+                *reinterpret_cast<const uint64_t*>(m + gx_csm::kModelInsWindHandleOffset) != 0xFFFFFFFFFFFFFFFFULL) {
+                ++fallbackCnt;
+                ++windOrSkinCnt;
+                continue;
+            }
+            const auto* pMatArr = *reinterpret_cast<const uint8_t* const*>(m + gx_csm::kModelInsMatArrayOffset);
+            if (!isSaneGuestPtr(pMatArr) || *reinterpret_cast<const uintptr_t*>(pMatArr) != matArrayVtbl) {
+                ++fallbackCnt;
+                continue;
+            }
+            const uint32_t matCount = *reinterpret_cast<const uint32_t*>(pMatArr + gx_csm::kMatArrayCountOffset);
+            const auto* pMatData = *reinterpret_cast<const float* const*>(pMatArr + gx_csm::kMatArrayDataOffset);
+            const uint32_t rootSlot = *reinterpret_cast<const uint32_t*>(m + gx_csm::kModelInsRootMatSlotOffset);
+            if (matCount == 0u || rootSlot >= matCount || !isSaneGuestPtr(pMatData)) {
+                ++fallbackCnt;
+                continue;
+            }
+            const auto* modelRes = *reinterpret_cast<const uint8_t* const*>(m + gx_csm::kModelInsModelResOffset);
+            if (!isSaneGuestPtr(modelRes)) {
+                continue;
+            }
+            const float* curMat = pMatData + static_cast<size_t>(rootSlot) * 12u;
+            const uint32_t curLodMask =
+                *reinterpret_cast<const uint32_t*>(modelRes + gx_csm::kModelResLodBitmaskOffset);
+            if (chosenMat != nullptr &&
+                (std::memcmp(curMat, chosenMat, 12u * sizeof(float)) != 0 ||
+                 curLodMask != lodBitmask)) {
+                // Secondary ModelIns uses a distinct transform or LOD bitmask -> keep on fallback.
+                ++fallbackCnt;
+                if (!isSaneGuestPtr(pCur)) {
+                    break;
+                }
+                continue;
+            }
+            if (!extractSubmeshesFromModelRes(modelRes, pMatData, matCount, rootSlot, subs, 64u,
+                                              opaqueCnt, fallbackCnt, windOrSkinCnt,
+                                              totalShadowCnt, opaqueMaskLo, opaqueMaskHi,
+                                              failCounts)) {
+                return {}; // GPU buffers not ready yet
+            }
+            if (chosenMat == nullptr) {
+                chosenMat = curMat;
+                modelResAddr = reinterpret_cast<uintptr_t>(modelRes);
+                lodBitmask = curLodMask;
+            }
+            if (!isSaneGuestPtr(pCur)) {
+                break;
+            }
+        }
+        if (pCur != pHead) {
+            ++fallbackCnt; // More than 4 ModelIns on one entity -> stay Fallback
+        }
+        // Render-Thread MixedMdi skip is strictly `<Map`-only and 1:1 (single modelRes -> meshIdx mask).
+        // Keep multi-ModelIns mixed entities and mixed `<Obj` props cleanly on legacy Fallback
+        // so moving/breakable `<Obj` props sharing a modelRes are never skipped on Render Thread.
+        if ((modelCnt > 1u || isObj) && fallbackCnt > 0u) {
+            if (opaqueCnt > 0u) {
+                fbReason = (modelCnt > 1u) ? 4u : 3u;
+                fallbackCnt += opaqueCnt;
+            }
+            opaqueCnt = 0u;
+        }
+        if (chosenMat == nullptr) {
+            if (fallbackCnt > 0u) {
+                const uint32_t r = (windOrSkinCnt > 0u) ? 2u : 6u;
+                const GxMdiEntityRecord fbRec{key, 0u, 0ULL, 0ULL, 0ULL, 0xFFFFFFFFu, 0u, 1u, 0u, 3u, 0u, 0u, 0u, 0u,
+                                              static_cast<uint8_t>(isObj ? 1u : 0u), 1u, 0u};
+                lockMdiTable();
+                const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
+                unlockMdiTable();
+                if (inserted) {
+                    gx_direct_vk::StaticMeshNoteFallback(fallbackCnt, (windOrSkinCnt & 0xFFFFu) | (r << 16u));
+                }
+            }
+            return {};
+        }
+        std::memcpy(hdr.world_row0, chosenMat + 0, 16u);
+        std::memcpy(hdr.world_row1, chosenMat + 4, 16u);
+        std::memcpy(hdr.world_row2, chosenMat + 8, 16u);
+        // Always store the real 256-bit mapDrawGroup (`ent + 0x224`) so room-culling works
+        // accurately in `shadow_cull.comp` (per-area masks from `*(ent+0x70)+0x08` are OR'd
+        // into `vsub.cull.active_draw_group` without destroying per-entity drawGroup diversity).
+        std::memcpy(hdr.draw_group, ent + gx_csm::kModelDispDrawGroupOffset, 32u);
+        hdr.draw_mask64 = *reinterpret_cast<const uint64_t*>(ent + gx_csm::kModelDispDrawMaskOffset);
+        const auto* aabb = reinterpret_cast<const float*>(ent + gx_csm::kModelDispAabbOffset);
+        hdr.world_aabb_min[0] = aabb[0]; hdr.world_aabb_min[1] = aabb[1]; hdr.world_aabb_min[2] = aabb[2];
+        hdr.world_aabb_max[0] = aabb[4]; hdr.world_aabb_max[1] = aabb[5]; hdr.world_aabb_max[2] = aabb[6];
+        hdr.entity_flags = (isObj ? (1u << 2) : (1u << 1)) | (1u << 6); // MapPiece|RigidObj + DispEntity
+        initLod = queryDispEntityLod(ent, lodBitmask);
+    }
+
+    const uint8_t cls = (opaqueCnt == 0u) ? 3u : ((fallbackCnt == 0u) ? 1u : 2u);
+    if (cls == 3u) {
+        const GxMdiEntityRecord fbRec{key, modelResAddr, hdr.draw_mask64, 0ULL, 0ULL, 0xFFFFFFFFu, 0u,
+                                      lodBitmask, 0u, 3u, initLod, 0u, 0u, 0u,
+                                      static_cast<uint8_t>(isObj ? 1u : 0u), nodeKind, 0u};
+        lockMdiTable();
+        if (modelResAddr != 0u) {
+            rtMixedSkipPoisonIfPresentLocked(modelResAddr);
+        }
+        const bool inserted = insertMdiTableRecordLocked(key, hidx, fbRec);
+        unlockMdiTable();
+        if (inserted) {
+            uint32_t r = fbReason;
+            if (r == 0u) {
+                if (failCounts.bone > 0u) {
+                    r = 7u;
+                } else if (windOrSkinCnt > 0u) {
+                    r = 2u;
+                } else if (failCounts.alpha > 0u) {
+                    r = 5u;
+                } else if (failCounts.cull > 0u) {
+                    r = 8u;
+                } else {
+                    r = 9u;
+                }
+            }
+            gx_direct_vk::StaticMeshNoteFallback(fallbackCnt, (windOrSkinCnt & 0xFFFFu) | (r << 16u));
+        }
+        return {};
+    }
+
+    uint32_t egen = 0u;
+    const uint32_t eslot = gx_direct_vk::StaticMeshAllocSlot(egen);
+    if (eslot == 0xFFFFFFFFu || egen == 0u) {
+        return {};
+    }
+
+    if (cls == 2u) {
+        hdr.entity_flags |= (1u << 3); // kInstFlagMixedEntity
+    }
+    hdr.node_ptr = static_cast<uint64_t>(key);
+    hdr.model_res_ptr = static_cast<uint64_t>(modelResAddr);
+    hdr.entity_slot = eslot;
+    hdr.entity_gen = egen;
+    hdr.lod_bitmask = lodBitmask;
+    hdr.entity_class = cls;
+    hdr.initial_lod = initLod;
+    hdr.fallback_submesh_count = static_cast<uint16_t>(fallbackCnt);
+    hdr.total_submesh_count = static_cast<uint16_t>(totalShadowCnt);
+    hdr.wind_or_skin_submeshes = static_cast<uint16_t>(windOrSkinCnt);
+
+    const GxMdiEntityRecord liveRec{key, modelResAddr, hdr.draw_mask64, opaqueMaskLo, opaqueMaskHi,
+                                    eslot, egen, lodBitmask, 0u, cls, initLod, 1u, 0u, 0u,
+                                    static_cast<uint8_t>(isObj ? 1u : 0u), nodeKind, 0u};
+    lockMdiTable();
+    const bool stored = insertMdiTableRecordLocked(key, hidx, liveRec);
+    if (stored) {
+        if (isObj) {
+            if (modelResAddr != 0u) {
+                rtMixedSkipPoisonIfPresentLocked(modelResAddr);
+            }
+        } else if (cls == 2u) {
+            rtMixedSkipOnRegisterLocked(modelResAddr, opaqueMaskLo, opaqueMaskHi, curFrame);
+        }
+    }
+    unlockMdiTable();
+
+    if (!stored) {
+        gx_direct_vk::StaticMeshReleaseSlot(eslot, egen);
+        return {};
+    }
+    gx_direct_vk::StaticMeshRegister(&hdr, subs, opaqueCnt);
+    // Freshly queued to CPU 3: keep on legacy path until `entity_ready_gen` publishes (0-frame flicker).
+    return {};
+}
+
 static inline uint64_t packRigidTrackerEntry(uint64_t matHash28, uint64_t nodeTag20,
                                              uint32_t frame14, uint64_t state2) noexcept {
     return (matHash28 & 0x0FFFFFFFULL) |
@@ -212,11 +1366,17 @@ static inline CsmNodeClass trackStationaryRigidObj(const void* pNode, uint64_t m
             const uint64_t oldState = (matchVal >> 62) & 0x3ULL;
 
             if (oldMat28 != matHash28) {
-                // Transform, AABB, or visibility changed -> switch to MOVING (60f dynamic cooldown).
+                // Transform, AABB, or visibility changed -> switch to MOVING (60f dynamic cooldown)
+                // and immediately deactivate in GPU StaticMeshRegistry (0-frame ghost prevention).
+                deactivateMdiTrackedEntity(pNode);
                 uint64_t expected = matchVal;
                 const uint64_t nextVal = packRigidTrackerEntry(matHash28, nodeTag20, f14, 2ULL);
                 if (__atomic_compare_exchange_n(&g_csm_rigid_tracker[matchIdx], &expected, nextVal,
                                                 true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    if (oldState == 0ULL) {
+                        __atomic_store_n(&g_csm_static_hash_mismatch[2], 1u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&g_csm_static_hash_mismatch[3], 1u, __ATOMIC_RELEASE);
+                    }
                     if (outRejReason) *outRejReason = 6u;
                     return {false, false, 0ULL};
                 }
@@ -460,6 +1620,7 @@ static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
     const CsmNodeClass cls = classifyCsmCasterNode(pNode, curFrame);
     const uint32_t slot = gx_worker_pool_current_slot();
     CsmVisitAccum& acc = g_csm_worker_accum[slot];
+    GxMdiSyncResult mdiRes{};
 
     if constexpr (FilterMode == gx_csm::kCsmFilterStaticOnly) {
         if (!cls.inStaticSet) {
@@ -467,8 +1628,17 @@ static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
         }
         acc.staticXor ^= cls.sigHash;
         acc.staticCount += 1ULL;
+        if (gx_direct_vk::GpuShadowMdiMode() != 0u) {
+            mdiRes = syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
+            if (mdiRes.action == 1u) {
+                return;
+            }
+        }
     } else if constexpr (FilterMode == gx_csm::kCsmFilterDynamicOnly) {
         if (cls.inStaticSet) {
+            if (gx_direct_vk::GpuShadowMdiMode() != 0u) {
+                (void)syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
+            }
             acc.staticXor ^= cls.sigHash;
             acc.staticCount += 1ULL;
         }
@@ -480,6 +1650,13 @@ static void GX_SYSV_ABI csmImmediateVisitNode(void* pVisitor, void* pNode) {
     } else if constexpr (FilterMode == gx_csm::kCsmFilterDynamicOverlay) {
         if (cls.skipDraw) {
             return;
+        }
+    } else if constexpr (FilterMode == gx_csm::kCsmFilterFullMdi) {
+        if (cls.inStaticSet && gx_direct_vk::GpuShadowMdiMode() != 0u) {
+            mdiRes = syncStaticEntityForMdi(static_cast<uint8_t*>(pNode));
+            if (mdiRes.action == 1u) {
+                return;
+            }
         }
     }
 
@@ -524,7 +1701,7 @@ static void initCsmShadowVtablesOnce() noexcept {
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         const auto* srcVtbl =
             reinterpret_cast<const uint64_t*>(GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
-        for (uint32_t s = 0u; s < 12u; ++s) {
+        for (uint32_t s = 0u; s < 16u; ++s) {
             std::memcpy(g_csm_shadow_vtbl[s], srcVtbl,
                         gx_csm::kImmediateVisitorVtblSlots * sizeof(uint64_t));
         }
@@ -546,6 +1723,10 @@ static void initCsmShadowVtablesOnce() noexcept {
         patch(3u, 1u, &csmImmediateVisitNode<3u, 1u>, &csmImmediateSubClone<3u, 1u>);
         patch(3u, 2u, &csmImmediateVisitNode<3u, 2u>, &csmImmediateSubClone<3u, 2u>);
         patch(3u, 3u, &csmImmediateVisitNode<3u, 3u>, &csmImmediateSubClone<3u, 3u>);
+        patch(4u, 0u, &csmImmediateVisitNode<4u, 0u>, &csmImmediateSubClone<4u, 0u>);
+        patch(4u, 1u, &csmImmediateVisitNode<4u, 1u>, &csmImmediateSubClone<4u, 1u>);
+        patch(4u, 2u, &csmImmediateVisitNode<4u, 2u>, &csmImmediateSubClone<4u, 2u>);
+        patch(4u, 3u, &csmImmediateVisitNode<4u, 3u>, &csmImmediateSubClone<4u, 3u>);
         __atomic_store_n(&g_csm_shadow_vtbl_state, 2u, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&g_csm_shadow_vtbl_state, __ATOMIC_ACQUIRE) != 2u) {
@@ -577,7 +1758,8 @@ static inline void commitCsmStaticSignature(uint32_t filterMode, uint32_t cascad
 }
 
 static void filterCsmVisitorJobList(void* pVisitor, uint32_t filterMode, uint32_t cascadeIdx) noexcept {
-    if (pVisitor == nullptr || filterMode == gx_csm::kCsmFilterFull) {
+    if (pVisitor == nullptr || filterMode == gx_csm::kCsmFilterFull ||
+        filterMode == gx_csm::kCsmFilterFullMdi) {
         return;
     }
     if (*reinterpret_cast<const uintptr_t*>(pVisitor) != GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor)) {
@@ -1300,8 +2482,9 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
         }
     }
 
+    GxMdiSyncResult mdiRes{};
     if (tc.csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
-        tc.csmFilterMode <= gx_csm::kCsmFilterDynamicOverlay &&
+        tc.csmFilterMode <= gx_csm::kCsmFilterFullMdi &&
         tc.csmCascadeIdx < 4u) {
         const CsmNodeClass cls = classifyCsmCasterNode(entity, tc.curFrame);
         CsmVisitAccum& acc = g_csm_worker_accum[tc.workerSlot];
@@ -1311,8 +2494,17 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
             }
             acc.staticXor ^= cls.sigHash;
             acc.staticCount += 1ULL;
+            if (gx_direct_vk::GpuShadowMdiMode() != 0u) {
+                mdiRes = syncStaticEntityForMdi(entity);
+                if (mdiRes.action == 1u) {
+                    return;
+                }
+            }
         } else if (tc.csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
             if (cls.inStaticSet) {
+                if (gx_direct_vk::GpuShadowMdiMode() != 0u) {
+                    (void)syncStaticEntityForMdi(entity);
+                }
                 acc.staticXor ^= cls.sigHash;
                 acc.staticCount += 1ULL;
             }
@@ -1321,6 +2513,13 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
                 return;
             }
             acc.dynCount += 1ULL;
+        } else if (tc.csmFilterMode == gx_csm::kCsmFilterFullMdi) {
+            if (cls.inStaticSet && gx_direct_vk::GpuShadowMdiMode() != 0u) {
+                mdiRes = syncStaticEntityForMdi(entity);
+                if (mdiRes.action == 1u) {
+                    return;
+                }
+            }
         } else {
             if (cls.skipDraw) {
                 return;
@@ -1384,9 +2583,12 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
 
     auto* entVtbl = *reinterpret_cast<void** const*>(entity);
     void* emitFn = entVtbl[0x10 / 8];
+    auto callEmit = [&]() noexcept {
+        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(emitFn)(entity, tc.passCtx);
+    };
     if (tc.xrayOn) [[unlikely]] {
         const uint64_t te0 = gx_adhoc_opt::ReadTsc();
-        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(emitFn)(entity, tc.passCtx);
+        callEmit();
         const uint64_t te1 = gx_adhoc_opt::ReadTsc();
         if (te1 >= te0) {
             const uint64_t dt = te1 - te0;
@@ -1399,7 +2601,7 @@ static inline void visitImmediateEntityFast(FastBvhTraverseCtx& tc, uint8_t* ent
             tc.xrayFn((0xF4ULL << 56u) | fnOff, dt << 3u);
         }
     } else {
-        reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(emitFn)(entity, tc.passCtx);
+        callEmit();
     }
 }
 
@@ -1541,7 +2743,7 @@ static void executeBvhLeafRangeWithCsmFilter(const DeferredListenerJob* job, voi
     const uint32_t csmCascadeIdx = job->csmCascadeIdx;
     const bool filterBvh =
         (csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
-         csmFilterMode <= gx_csm::kCsmFilterDynamicOverlay &&
+         csmFilterMode <= gx_csm::kCsmFilterFullMdi &&
          csmCascadeIdx < 4u && pVisitor != nullptr);
     const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
     const bool isImmediate =
@@ -1618,7 +2820,7 @@ static void executeBvhBatchWithCsmFilter(const DeferredListenerJob* job, void* p
     const uint32_t csmCascadeIdx = job->csmCascadeIdx;
     const bool filterBvh =
         (csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
-         csmFilterMode <= gx_csm::kCsmFilterDynamicOverlay &&
+         csmFilterMode <= gx_csm::kCsmFilterFullMdi &&
          csmCascadeIdx < 4u && pVisitor != nullptr);
     const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
     const bool isImmediate =
@@ -1722,6 +2924,28 @@ static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisi
          static_cast<uint32_t>(visMask >> 32)) == 0u) {
         return;
     }
+
+    const uint32_t csmFilterMode = job->csmFilterMode;
+    const uint32_t csmCascadeIdx = job->csmCascadeIdx;
+    const bool filterFlat =
+        (csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
+         csmFilterMode <= gx_csm::kCsmFilterFullMdi &&
+         csmCascadeIdx < 4u && pVisitor != nullptr);
+    const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
+    const bool hookImmediate =
+        filterFlat && (origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
+    const uint32_t workerSlot = gx_worker_pool_current_slot();
+
+    if (hookImmediate) {
+        initCsmShadowVtablesOnce();
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+            csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            g_csm_worker_accum[workerSlot] = {};
+        }
+        const uint32_t slot = csmShadowVtblSlot(csmFilterMode, csmCascadeIdx);
+        *reinterpret_cast<const void**>(pVisitor) = &g_csm_shadow_vtbl[slot][0];
+    }
+
     visBytes[0x13] = 0u;
     void** base = *reinterpret_cast<void***>(lisBytes + gx_csm::kFlatListenerBeginOffset);
     void** endPtr = *reinterpret_cast<void***>(lisBytes + gx_csm::kFlatListenerEndOffset);
@@ -1742,6 +2966,28 @@ static void executeFlatListenerRange(const DeferredListenerJob* job, void* pVisi
             auto* eVtbl = *reinterpret_cast<void** const*>(ent);
             reinterpret_cast<void (GX_SYSV_ABI *)(void*, void*)>(eVtbl[0x18 / 8])(ent, pVisitor);
         }
+    }
+
+    if (hookImmediate) {
+        *reinterpret_cast<uintptr_t*>(pVisitor) = origVtbl;
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+            csmFilterMode == gx_csm::kCsmFilterDynamicOnly) {
+            const CsmVisitAccum local = g_csm_worker_accum[workerSlot];
+            if (job->splitGroupIdx < kMaxBvhSplitGroups) {
+                accumBvhSplitGroupCsmStats(job->splitGroupIdx, local);
+            }
+            // Keep BvhListener as the sole owner of g_csm_built_static_sig[csmCascadeIdx]
+            // (multiple FlatListeners exist per scene); still record accurate skip/dyn/built stats.
+            if (csmFilterMode == gx_csm::kCsmFilterStaticOnly) {
+                __atomic_fetch_add(&g_csm_stat_static_built, local.staticCount, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_csm_stat_static_built_total, local.staticCount, __ATOMIC_RELAXED);
+            } else {
+                __atomic_fetch_add(&g_csm_stat_static_skipped, local.skipCount, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_csm_stat_dyn_kept, local.dynCount, __ATOMIC_RELAXED);
+            }
+        }
+    } else if (filterFlat && origVtbl == GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor)) {
+        filterCsmVisitorJobList(pVisitor, csmFilterMode, csmCascadeIdx);
     }
 }
 
@@ -1819,12 +3065,24 @@ struct LocalShadowStaticTelemetry {
     uint64_t sampleRejVtbl;
 };
 
+struct LocalShadowFullSlot {
+    uint64_t camHash;
+    uint64_t cachedStaticSig;
+    uint32_t dim;
+    uint32_t savedFrame;
+    uint32_t lastUsedFrame;
+    bool     allocated;
+    bool     hasGpuBackup;
+};
+
 constexpr uint32_t kMaxLocalShadowSlots = 96u;
+constexpr uint32_t kMaxLocalFullSlots   = 96u;
 constexpr uint32_t kMaxLocalRecentCams  = 128u;
 constexpr uint32_t kMaxLocalBuildsPerFrame = 18u;
 
 __attribute__((visibility("hidden"))) constinit uint32_t g_local_static_lock = 0u;
 __attribute__((visibility("hidden"))) constinit LocalShadowStaticSlot g_local_static_slots[kMaxLocalShadowSlots] = {};
+__attribute__((visibility("hidden"))) constinit LocalShadowFullSlot g_local_full_slots[kMaxLocalFullSlots] = {};
 __attribute__((visibility("hidden"))) constinit LocalShadowRecentCam g_local_recent_cams[kMaxLocalRecentCams] = {};
 __attribute__((visibility("hidden"))) constinit uint32_t g_local_recent_cursor = 0u;
 __attribute__((visibility("hidden"))) constinit uint32_t g_local_static_last_epoch = 0u;
@@ -1906,6 +3164,119 @@ static inline void emitLocalShadowStaticPacket(uint8_t* passCtx, uint32_t subPas
             reinterpret_cast<uintptr_t>(&bb_gx_emit_local_shadow_static_op);
         *reinterpret_cast<uint64_t*>(pSlot + 0x08) = packedMeta;
         *reinterpret_cast<uint64_t*>(pSlot + 0x10) = camHash;
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+    } else {
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        if (bFlag == 0u) {
+            fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0u;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
+}
+
+static inline void emitShadowMdiDrawPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
+                                           uint32_t batchId, uint32_t viewIdx, uint32_t dim,
+                                           uint32_t flags) noexcept {
+    using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
+    using FnCommitHdr = void (GX_SYSV_ABI *)(void*, const void*);
+    auto* fnAlloc  = reinterpret_cast<FnAllocPkt>(GX_VMA(0x2289bb0ULL));
+    auto* fnCommit = reinterpret_cast<FnCommitHdr>(GX_VMA(0x2289ca0ULL));
+
+    void* pCmdQueue = *reinterpret_cast<void**>(passCtx + 0x450);
+    if (pCmdQueue == nullptr) {
+        return;
+    }
+    passCtx[0x400] = 1u;
+    passCtx[0x401] = 1u;
+    passCtx[0x402] = 0u;
+    passCtx[0x403] = 0u; // Serial main-loop packet strictly sorted by (passId, subPass, phase)
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
+
+    auto* pPkt = static_cast<uint8_t*>(fnAlloc(pCmdQueue, 4u, 0x18u, 4u));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0u) {
+            GxCmdHeader24 hdr{};
+            hdr.packedWord = packLocalCmdKey(
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x110),
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x114),
+                subPass, phase);
+            hdr.bFlag0 = 0u;
+            hdr.bFlag1 = 0u;
+            hdr.pPayload = pPkt;
+            fnCommit(pCmdQueue, &hdr);
+            passCtx[0x401] = 0u;
+        }
+        uint8_t* pSlot = pPkt + pPkt[1] + 4u;
+        const uint64_t packedBatchView =
+            static_cast<uint64_t>(batchId) | (static_cast<uint64_t>(viewIdx) << 32);
+        const uint64_t packedDimFlags =
+            static_cast<uint64_t>(dim) | (static_cast<uint64_t>(flags) << 32);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x00) =
+            reinterpret_cast<uintptr_t>(&bb_gx_emit_shadow_mdi_draw);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = packedBatchView;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = packedDimFlags;
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+    } else {
+        passCtx[0x400] = 0u;
+        passCtx[0x403] = 0u;
+        passCtx[0x402] = 0u;
+        if (bFlag == 0u) {
+            fnAlloc(pCmdQueue, 0xffu, 0u, 4u);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0u;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0u;
+}
+
+static inline void emitShadowMdiSkipEndPacket(uint8_t* passCtx, uint32_t subPass, uint32_t phase,
+                                              bool clearPass) noexcept {
+    using FnAllocPkt  = void* (GX_SYSV_ABI *)(void*, uint32_t, uint32_t, uint32_t);
+    using FnCommitHdr = void (GX_SYSV_ABI *)(void*, const void*);
+    auto* fnAlloc  = reinterpret_cast<FnAllocPkt>(GX_VMA(0x2289bb0ULL));
+    auto* fnCommit = reinterpret_cast<FnCommitHdr>(GX_VMA(0x2289ca0ULL));
+
+    void* pCmdQueue = *reinterpret_cast<void**>(passCtx + 0x450);
+    if (pCmdQueue == nullptr) {
+        return;
+    }
+    passCtx[0x400] = 1u;
+    passCtx[0x401] = 1u;
+    passCtx[0x402] = 0u;
+    passCtx[0x403] = 0u; // Serial main-loop barrier packet
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
+
+    auto* pPkt = static_cast<uint8_t*>(fnAlloc(pCmdQueue, 4u, 0x18u, 4u));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0u) {
+            GxCmdHeader24 hdr{};
+            hdr.packedWord = packLocalCmdKey(
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x110),
+                *reinterpret_cast<const uint32_t*>(passCtx + 0x114),
+                subPass, phase);
+            hdr.bFlag0 = 0u;
+            hdr.bFlag1 = 0u;
+            hdr.pPayload = pPkt;
+            fnCommit(pCmdQueue, &hdr);
+            passCtx[0x401] = 0u;
+        }
+        uint8_t* pSlot = pPkt + pPkt[1] + 4u;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x00) =
+            reinterpret_cast<uintptr_t>(&bb_gx_end_shadow_mdi_skip);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = clearPass ? 1ULL : 0ULL;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = 0ULL;
         passCtx[0x400] = 0u;
         passCtx[0x403] = 0u;
         passCtx[0x402] = 0u;
@@ -2191,9 +3562,45 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         return false; // Fall back cleanly to stock traversal with zero truncation.
     }
 
+    uint8_t staticMdiReady[LocalShadowCollectBuf::kMaxStatic] = {};
+    uint32_t mdiReadyCount = 0u;
+    const uint32_t mdiMode = gx_direct_vk::GpuShadowMdiMode();
+    if (mdiMode != 0u) {
+        for (uint32_t i = 0u; i < collect.staticCount; ++i) {
+            const GxMdiSyncResult res = syncStaticEntityForMdi(collect.staticEnts[i]);
+            if (res.action != 0u) {
+                staticMdiReady[i] = res.action;
+                ++mdiReadyCount;
+            }
+        }
+    }
+
     const uint64_t camHash = computeLocalFaceCamHash(pCam, tc.visMask, vpW);
     const uint64_t staticSig = collect.staticXor ^ mix64(static_cast<uint64_t>(collect.staticCount));
     const uint32_t gpuEpoch = gx_direct_vk::LocalShadowStaticEpoch();
+    const uint32_t faceIdx = (passId >= 5u) ? ((passId - 5u) % 6u) : 0u;
+
+    // Staggered ~60 Hz time-slicing eligibility (strict safety guards):
+    //   - OFF when BB_LOCAL_SHADOW_TIMESLICE=0 or FPS < ~87 (stride == 1)
+    //   - NEVER time-slice player-held Torch / Hand Lantern or ANY light within <= 4.5 m of player
+    gx_direct_vk::LocalShadowTimeSliceInfo tsInfo{};
+    gx_direct_vk::GetLocalShadowTimeSliceInfo(tsInfo);
+    bool canTimeSlice = false;
+    if (tsInfo.stride > 1u && (tsInfo.flags & 1u) != 0u) {
+        const auto* eye = reinterpret_cast<const float*>(pCam + 0x3b0u + 0x80u);
+        const float pdx = eye[0] - tsInfo.player_pos[0];
+        const float pdy = eye[1] - tsInfo.player_pos[1];
+        const float pdz = eye[2] - tsInfo.player_pos[2];
+        const float dPlayerSq = pdx * pdx + pdy * pdy + pdz * pdz;
+        bool isPlayerTorch = false;
+        if ((tsInfo.flags & 2u) != 0u) {
+            const float tdx = eye[0] - tsInfo.player_torch_pos[0];
+            const float tdy = eye[1] - tsInfo.player_torch_pos[1];
+            const float tdz = eye[2] - tsInfo.player_torch_pos[2];
+            isPlayerTorch = ((tdx * tdx + tdy * tdy + tdz * tdz) <= (0.65f * 0.65f));
+        }
+        canTimeSlice = (!isPlayerTorch && dPlayerSq > (4.5f * 4.5f));
+    }
 
     auto emitEntity = [&](uint8_t* ent, uint8_t flags) noexcept {
         auto* eVtbl = *reinterpret_cast<void** const*>(ent);
@@ -2207,15 +3614,51 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         }
     };
 
-    enum class Decision : uint32_t { Hit, Build, Normal };
+    enum class Decision : uint32_t { FullHit, Hit, Build, Normal };
     Decision decision = Decision::Normal;
     uint32_t chosenSlot = 0u;
+    uint32_t chosenFullSlot = 0u;
+    bool wantSaveFull = false;
+
+    auto allocLocalFullSlotLocked = [&](int existingFullIdx) noexcept -> int {
+        if (existingFullIdx >= 0) {
+            auto& fs = g_local_full_slots[existingFullIdx];
+            fs.lastUsedFrame = localFrame;
+            fs.dim = vpW;
+            fs.hasGpuBackup = false;
+            return existingFullIdx;
+        }
+        int freeFull = -1;
+        int lruFull = -1;
+        uint32_t bestFullAge = 0u;
+        for (uint32_t i = 0u; i < kMaxLocalFullSlots; ++i) {
+            if (!g_local_full_slots[i].allocated) {
+                freeFull = static_cast<int>(i);
+                break;
+            }
+            const uint32_t age = localFrame - g_local_full_slots[i].lastUsedFrame;
+            if (age >= 2u && age > bestFullAge) {
+                bestFullAge = age;
+                lruFull = static_cast<int>(i);
+            }
+        }
+        const int picked = (freeFull >= 0) ? freeFull : lruFull;
+        if (picked >= 0) {
+            g_local_full_slots[picked] = {
+                camHash, 0ULL, vpW, 0u, localFrame, true, false
+            };
+        }
+        return picked;
+    };
 
     lockLocalStatic();
     if (g_local_static_last_epoch != gpuEpoch) {
         g_local_static_last_epoch = gpuEpoch;
         for (auto& s : g_local_static_slots) {
             s = {};
+        }
+        for (auto& fs : g_local_full_slots) {
+            fs = {};
         }
         for (auto& r : g_local_recent_cams) {
             r = {};
@@ -2234,75 +3677,141 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             break;
         }
     }
+    int fullMatch = -1;
+    for (uint32_t i = 0u; i < kMaxLocalFullSlots; ++i) {
+        if (g_local_full_slots[i].allocated && g_local_full_slots[i].camHash == camHash) {
+            fullMatch = static_cast<int>(i);
+            break;
+        }
+    }
+    const bool fullValidFresh =
+        (fullMatch >= 0 && g_local_full_slots[fullMatch].hasGpuBackup &&
+         g_local_full_slots[fullMatch].dim == vpW &&
+         g_local_full_slots[fullMatch].cachedStaticSig == staticSig &&
+         (localFrame - g_local_full_slots[fullMatch].savedFrame) > 0u &&
+         (localFrame - g_local_full_slots[fullMatch].savedFrame) < tsInfo.stride);
 
-    if (collect.staticCount == 0u) {
-        // Empty static face: skip caching (normal clear is faster & saves backing slots).
+    if (collect.staticCount == 0u && collect.dynCount == 0u) {
+        // Completely empty face (0 static + 0 dyn): skip all caching (clear is free).
         if (matchSlot >= 0) {
             g_local_static_slots[matchSlot].hasGpuBackup = false;
             g_local_static_slots[matchSlot].allocated = false;
         }
+        if (fullMatch >= 0) {
+            g_local_full_slots[fullMatch].hasGpuBackup = false;
+            g_local_full_slots[fullMatch].allocated = false;
+        }
         decision = Decision::Normal;
-    } else if (matchSlot >= 0) {
+    } else if (matchSlot >= 0 && collect.staticCount > 0u) {
         auto& s = g_local_static_slots[matchSlot];
         s.lastUsedFrame = localFrame;
         chosenSlot = static_cast<uint32_t>(matchSlot);
         if (s.hasGpuBackup && s.dim == vpW && s.cachedStaticSig == staticSig) {
-            decision = Decision::Hit;
+            if (canTimeSlice && collect.dynCount > 0u) {
+                const bool updateFaceNow = (((localFrame + faceIdx) % tsInfo.stride) == 0u);
+                if (!updateFaceNow && fullValidFresh) {
+                    decision = Decision::FullHit;
+                    chosenFullSlot = static_cast<uint32_t>(fullMatch);
+                    g_local_full_slots[fullMatch].lastUsedFrame = localFrame;
+                } else {
+                    decision = Decision::Hit;
+                    const int fslot = allocLocalFullSlotLocked(fullMatch);
+                    if (fslot >= 0) {
+                        chosenFullSlot = static_cast<uint32_t>(fslot);
+                        wantSaveFull = true;
+                    }
+                }
+            } else {
+                decision = Decision::Hit;
+            }
         } else {
             // Static signature changed (e.g. broken urn/bottle or promoted Obj): rebuild immediately (0-frame lag).
             s.hasGpuBackup = false;
             s.dim = vpW;
+            if (fullMatch >= 0) {
+                g_local_full_slots[fullMatch].hasGpuBackup = false;
+            }
             decision = Decision::Build;
             ++g_local_builds_count;
+            if (canTimeSlice && collect.dynCount > 0u) {
+                const int fslot = allocLocalFullSlotLocked(fullMatch);
+                if (fslot >= 0) {
+                    chosenFullSlot = static_cast<uint32_t>(fslot);
+                    wantSaveFull = true;
+                }
+            }
         }
+    } else if (canTimeSlice && fullValidFresh) {
+        // Moving enemy torch (> 4.5 m) or freshly spawned distant light on an intermediate hold frame:
+        // replay cached full color face (0 static draws, 0 skinned draws, 0 ShadowMdi, 0 ClearDepth)
+        // WITHOUT promoting the moving torch into the heavy static color+depth cache!
+        decision = Decision::FullHit;
+        chosenFullSlot = static_cast<uint32_t>(fullMatch);
+        g_local_full_slots[fullMatch].lastUsedFrame = localFrame;
     } else {
-        // Check recent stationary camera ring so moving lights (sprinting Torch) never waste backing slots.
-        int recentIdx = -1;
-        for (uint32_t i = 0u; i < kMaxLocalRecentCams; ++i) {
-            if (g_local_recent_cams[i].camHash == camHash) {
-                recentIdx = static_cast<int>(i);
-                break;
-            }
+        if (matchSlot >= 0 && collect.staticCount == 0u) {
+            g_local_static_slots[matchSlot].hasGpuBackup = false;
+            g_local_static_slots[matchSlot].allocated = false;
         }
-        bool isStationary = false;
-        if (recentIdx >= 0) {
-            auto& r = g_local_recent_cams[recentIdx];
-            const uint32_t delta = localFrame - r.lastFrame;
-            if (delta >= 1u && delta <= 4u) {
-                ++r.stableFrames;
-            } else if (delta > 4u) {
-                r.stableFrames = 0u;
-            }
-            r.lastFrame = localFrame;
-            isStationary = (r.stableFrames >= 1u);
-        } else {
-            const uint32_t w = g_local_recent_cursor++ & (kMaxLocalRecentCams - 1u);
-            g_local_recent_cams[w] = {camHash, localFrame, 0u};
-        }
-
-        if (isStationary && g_local_builds_count < kMaxLocalBuildsPerFrame) {
-            int freeSlot = -1;
-            int lruSlot = -1;
-            uint32_t bestAge = 0u;
-            for (uint32_t i = 0u; i < kMaxLocalShadowSlots; ++i) {
-                if (!g_local_static_slots[i].allocated) {
-                    freeSlot = static_cast<int>(i);
+        // Check recent stationary camera ring so moving lights (sprinting Torch / patrolling enemies)
+        // never waste static backing slots.
+        bool promotedToBuild = false;
+        if (collect.staticCount > 0u) {
+            int recentIdx = -1;
+            for (uint32_t i = 0u; i < kMaxLocalRecentCams; ++i) {
+                if (g_local_recent_cams[i].camHash == camHash) {
+                    recentIdx = static_cast<int>(i);
                     break;
                 }
-                const uint32_t age = localFrame - g_local_static_slots[i].lastUsedFrame;
-                if (age >= 2u && age > bestAge) {
-                    bestAge = age;
-                    lruSlot = static_cast<int>(i);
+            }
+            bool isStationary = false;
+            if (recentIdx >= 0) {
+                auto& r = g_local_recent_cams[recentIdx];
+                const uint32_t delta = localFrame - r.lastFrame;
+                if (delta >= 1u && delta <= 4u) {
+                    ++r.stableFrames;
+                } else if (delta > 4u) {
+                    r.stableFrames = 0u;
+                }
+                r.lastFrame = localFrame;
+                isStationary = (r.stableFrames >= 1u);
+            } else {
+                const uint32_t w = g_local_recent_cursor++ & (kMaxLocalRecentCams - 1u);
+                g_local_recent_cams[w] = {camHash, localFrame, 0u};
+            }
+
+            if (isStationary && g_local_builds_count < kMaxLocalBuildsPerFrame) {
+                int freeSlot = -1;
+                int lruSlot = -1;
+                uint32_t bestAge = 0u;
+                for (uint32_t i = 0u; i < kMaxLocalShadowSlots; ++i) {
+                    if (!g_local_static_slots[i].allocated) {
+                        freeSlot = static_cast<int>(i);
+                        break;
+                    }
+                    const uint32_t age = localFrame - g_local_static_slots[i].lastUsedFrame;
+                    if (age >= 2u && age > bestAge) {
+                        bestAge = age;
+                        lruSlot = static_cast<int>(i);
+                    }
+                }
+                const int allocSlot = (freeSlot >= 0) ? freeSlot : lruSlot;
+                if (allocSlot >= 0) {
+                    chosenSlot = static_cast<uint32_t>(allocSlot);
+                    g_local_static_slots[allocSlot] = {
+                        camHash, 0ULL, vpW, localFrame, true, false
+                    };
+                    decision = Decision::Build;
+                    ++g_local_builds_count;
+                    promotedToBuild = true;
                 }
             }
-            const int allocSlot = (freeSlot >= 0) ? freeSlot : lruSlot;
-            if (allocSlot >= 0) {
-                chosenSlot = static_cast<uint32_t>(allocSlot);
-                g_local_static_slots[allocSlot] = {
-                    camHash, 0ULL, vpW, localFrame, true, false
-                };
-                decision = Decision::Build;
-                ++g_local_builds_count;
+        }
+        if (canTimeSlice && (!promotedToBuild || collect.dynCount > 0u)) {
+            const int fslot = allocLocalFullSlotLocked(fullMatch);
+            if (fslot >= 0) {
+                chosenFullSlot = static_cast<uint32_t>(fslot);
+                wantSaveFull = true;
             }
         }
     }
@@ -2314,7 +3823,11 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
     if (g_local_static_stats.sampleRejVtbl == 0ULL && collect.sampleRejVtbl != 0ULL) {
         g_local_static_stats.sampleRejVtbl = collect.sampleRejVtbl;
     }
-    if (decision == Decision::Hit) {
+    if (decision == Decision::FullHit) {
+        ++g_local_static_stats.hits;
+        ++g_local_static_stats.zeroDynHits;
+        g_local_static_stats.staticSkipped += collect.staticCount;
+    } else if (decision == Decision::Hit) {
         ++g_local_static_stats.hits;
         if (collect.dynCount == 0u) {
             ++g_local_static_stats.zeroDynHits;
@@ -2357,6 +3870,14 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         gx_direct_vk::LogLocalShadowStaticStats(logSnap);
     }
 
+    if (decision == Decision::FullHit) {
+        // Color-only FullFaceCache replay: replaces ClearColor, skips ClearDepth, ShadowMdi & all draws!
+        emitLocalShadowStaticPacket(passCtx, 0u, 2u,
+                                    gx_direct_vk::LocalShadowStaticAction::LoadFull,
+                                    chosenFullSlot, vpW, 0u, camHash);
+        return true;
+    }
+
     if (decision == Decision::Hit) {
         const uint32_t loadFlags = (collect.dynCount > 0u) ? 1u : 0u;
         emitLocalShadowStaticPacket(passCtx, 0u, 2u,
@@ -2370,19 +3891,91 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
             emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
             remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
-                                 1u, 0x3eu, hitAborted, localSp0);
+                                 1u, 0x3du, hitAborted, localSp0);
         }
         if (void* pDynInst = *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset)) {
-            bb_gx_flush_instancing_sync(pDynInst, passCtx, 1u, 0x3eu);
+            if (!bb_gx_flush_instancing_sync(pDynInst, passCtx, 1u, 0x3du)) {
+                hitAborted = true;
+            }
             destroyAndFreeInstancingManager(pDynInst);
             *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset) = nullptr;
         }
-        if (localSp0 != 0ULL) {
+        if (wantSaveFull && !hitAborted) {
+            emitLocalShadowStaticPacket(passCtx, 0x3eu, 0u,
+                                        gx_direct_vk::LocalShadowStaticAction::SaveFull,
+                                        chosenFullSlot, vpW, 0u, camHash);
+        }
+        if (localSp0 != 0ULL || wantSaveFull) {
             lockLocalStatic();
             g_local_static_stats.sp0Remapped += localSp0;
+            if (wantSaveFull && g_local_full_slots[chosenFullSlot].allocated &&
+                g_local_full_slots[chosenFullSlot].camHash == camHash) {
+                if (!hitAborted) {
+                    g_local_full_slots[chosenFullSlot].cachedStaticSig = staticSig;
+                    g_local_full_slots[chosenFullSlot].savedFrame = localFrame;
+                    g_local_full_slots[chosenFullSlot].hasGpuBackup = true;
+                } else {
+                    g_local_full_slots[chosenFullSlot].hasGpuBackup = false;
+                }
+            }
             unlockLocalStatic();
         }
         return true;
+    }
+
+    // Phase 2A: Enqueue this face into the frame's batched `shadow_cull.comp` wave when GPU MDI
+    // is active (`BB_GPU_SHADOW_MDI=1`) and at least one PureOpaque static caster is GPU-ready.
+    bool mdiActiveOnFace = false;
+    uint32_t mdiBatchId = 0u;
+    uint32_t mdiViewIdx = 0u;
+    if (mdiMode == 1u && mdiReadyCount > 0u &&
+        decision != Decision::Hit && decision != Decision::FullHit) {
+        const uint8_t* pCullVol = pCam + 0x3b0u; // Populated by sub_2291c30 before this pass
+        const float farZ = *reinterpret_cast<const float*>(pCam + 0x58u);
+        if (farZ > 1e-4f && std::isfinite(farZ)) {
+            gx_csm::GxShadowMdiViewSubmit vsub{};
+            // Negate game's outward-pointing world planes (+0x160..+0x1bf) -> inward-pointing normals.
+            for (uint32_t p = 0u; p < 6u; ++p) {
+                const auto* pl = reinterpret_cast<const float*>(pCullVol + 0x160u + p * 0x10u);
+                vsub.cull.frustum_planes[p][0] = -pl[0];
+                vsub.cull.frustum_planes[p][1] = -pl[1];
+                vsub.cull.frustum_planes[p][2] = -pl[2];
+                vsub.cull.frustum_planes[p][3] = -pl[3];
+            }
+            const auto* eye = reinterpret_cast<const float*>(pCullVol + 0x80u);
+            vsub.cull.light_pos_range[0] = eye[0];
+            vsub.cull.light_pos_range[1] = eye[1];
+            vsub.cull.light_pos_range[2] = eye[2];
+            vsub.cull.light_pos_range[3] = farZ;
+
+            uint32_t vflags = fillActiveShadowDrawGroup(vsub.cull.active_draw_group);
+            if (tc.filterLocalBit0) {
+                vflags |= (1u << 3); // kCullViewFlagFilterLocalBit0 (exact isLocalShadowSolidCasterEntity parity)
+            }
+            vsub.cull.vis_mask64 = tc.visMask;
+            vsub.cull.view_flags = vflags;
+            vsub.cull.min_angular_rad = 0.0f; // Exact 1:1 parity on initial 2A rollout
+            vsub.cull.local_cull_scale_sq = tc.localCullScaleSq;
+
+            // Camera-relative ViewProj: rows 0..2 = viewProj[0..2] (+0xd0..+0xff), row 3 = proj[3] (+0xc0).
+            std::memcpy(vsub.vp_row0, pCullVol + 0xd0u, 16u);
+            std::memcpy(vsub.vp_row1, pCullVol + 0xe0u, 16u);
+            std::memcpy(vsub.vp_row2, pCullVol + 0xf0u, 16u);
+            std::memcpy(vsub.vp_row3, pCullVol + 0xc0u, 16u);
+            vsub.eye_inv_far[0] = eye[0];
+            vsub.eye_inv_far[1] = eye[1];
+            vsub.eye_inv_far[2] = eye[2];
+            vsub.eye_inv_far[3] = 1.0f / farZ;
+            vsub.viewport_dim = vpW;
+            vsub.pass_kind = 0u; // LocalShadow (VSM/PCSS)
+            vsub.depth_bias_const = 0.0f;
+            vsub.depth_bias_slope = 0.0f;
+
+            if (gx_direct_vk::StaticMeshEnqueueCullView(localFrame, &vsub, mdiBatchId, mdiViewIdx) &&
+                mdiBatchId != 0u) {
+                mdiActiveOnFace = true;
+            }
+        }
     }
 
     if (decision == Decision::Build) {
@@ -2391,9 +3984,17 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         emitLocalShadowStaticPacket(passCtx, 0u, 2u,
                                     gx_direct_vk::LocalShadowStaticAction::BeginBuild,
                                     chosenSlot, vpW, 0u, camHash);
+        if (mdiActiveOnFace) {
+            // Strictly after ClearColor+ClearDepth (0, 3) and before fallback static draws (1..0x1e) & SaveStatic (0x1f, 0).
+            emitShadowMdiDrawPacket(passCtx, 0u, 4u, mdiBatchId, mdiViewIdx, vpW, 1u);
+        }
 
-        // Phase 1: Static casters in subPass [1..0x1e]
+        // Phase 1: Static casters in subPass [1..0x1e] (PureOpaque skipped here; MixedMdi opaque submeshes skipped on Render Thread)
         for (uint32_t i = 0u; i < collect.staticCount; ++i) {
+            const uint8_t mAct = mdiActiveOnFace ? staticMdiReady[i] : 0u;
+            if (mAct == 1u) {
+                continue;
+            }
             flushCmdQueueIfNearlyFull(pCmdQueue);
             void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
             const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
@@ -2412,10 +4013,13 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
         }
 
         // Phase 2: Snapshot static (color + depth) at (subPass=0x1f, phase=0)
+        // SaveStatic also flushes skipped submesh telemetry; dynamic [0x20..0x3d] stays excluded by maxSubPass=0x1e.
         if (!splitAborted) {
             emitLocalShadowStaticPacket(passCtx, 0x1fu, 0u,
                                         gx_direct_vk::LocalShadowStaticAction::SaveStatic,
                                         chosenSlot, vpW, 0u, camHash);
+        } else if (mdiActiveOnFace) {
+            emitShadowMdiSkipEndPacket(passCtx, 0x1fu, 0u, /*clearPass=*/false);
         }
 
         // Phase 3: Dynamic casters in subPass [0x20..0x3d]
@@ -2435,6 +4039,12 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
             *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset) = nullptr;
         }
 
+        if (wantSaveFull && !splitAborted) {
+            emitLocalShadowStaticPacket(passCtx, 0x3eu, 0u,
+                                        gx_direct_vk::LocalShadowStaticAction::SaveFull,
+                                        chosenFullSlot, vpW, 0u, camHash);
+        }
+
         lockLocalStatic();
         g_local_static_stats.sp0Remapped += localSp0;
         if (!splitAborted && g_local_static_slots[chosenSlot].allocated &&
@@ -2447,12 +4057,82 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
                 g_local_static_slots[chosenSlot].hasGpuBackup = false;
             }
         }
+        if (wantSaveFull && g_local_full_slots[chosenFullSlot].allocated &&
+            g_local_full_slots[chosenFullSlot].camHash == camHash) {
+            if (!splitAborted) {
+                g_local_full_slots[chosenFullSlot].cachedStaticSig = staticSig;
+                g_local_full_slots[chosenFullSlot].savedFrame = localFrame;
+                g_local_full_slots[chosenFullSlot].hasGpuBackup = true;
+            } else {
+                g_local_full_slots[chosenFullSlot].hasGpuBackup = false;
+            }
+        }
         unlockLocalStatic();
         return true;
     }
 
     // Normal full pass (moving light, brand-new face, or empty static face)
+    if (mdiActiveOnFace) {
+        emitShadowMdiDrawPacket(passCtx, 0u, 4u, mdiBatchId, mdiViewIdx, vpW, 0u);
+        emitShadowMdiSkipEndPacket(passCtx, 0x3fu, 0u, /*clearPass=*/false);
+    } else if (mdiMode == 1u) {
+        emitShadowMdiSkipEndPacket(passCtx, 0u, 4u, /*clearPass=*/true);
+    }
+    if (wantSaveFull) {
+        bool saveFullAborted = false;
+        uint64_t localSp0 = 0ULL;
+        for (uint32_t i = 0u; i < collect.staticCount; ++i) {
+            const uint8_t mAct = mdiActiveOnFace ? staticMdiReady[i] : 0u;
+            if (mAct == 1u) {
+                continue;
+            }
+            flushCmdQueueIfNearlyFull(pCmdQueue);
+            void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
+            const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
+            emitEntity(collect.staticEnts[i], collect.staticFlags[i]);
+            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
+                                 1u, 0x3du, saveFullAborted, localSp0);
+        }
+        for (uint32_t i = 0u; i < collect.dynCount; ++i) {
+            flushCmdQueueIfNearlyFull(pCmdQueue);
+            void* beforeBuf = *reinterpret_cast<void**>(pCmdQueue + 0x70);
+            const uint32_t beforeCnt = *reinterpret_cast<const uint32_t*>(pCmdQueue + 0x7c);
+            emitEntity(collect.dynEnts[i], collect.dynFlags[i]);
+            remapCmdQueueSubPass(pCmdQueue, beforeBuf, beforeCnt, passId,
+                                 1u, 0x3du, saveFullAborted, localSp0);
+        }
+        if (void* pInst = *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset)) {
+            if (!bb_gx_flush_instancing_sync(pInst, passCtx, 1u, 0x3du)) {
+                saveFullAborted = true;
+            }
+            destroyAndFreeInstancingManager(pInst);
+            *reinterpret_cast<void**>(passCtx + gx_csm::kPassCtxInstMgrOffset) = nullptr;
+        }
+        if (!saveFullAborted) {
+            emitLocalShadowStaticPacket(passCtx, 0x3eu, 0u,
+                                        gx_direct_vk::LocalShadowStaticAction::SaveFull,
+                                        chosenFullSlot, vpW, 0u, camHash);
+        }
+        lockLocalStatic();
+        g_local_static_stats.sp0Remapped += localSp0;
+        if (g_local_full_slots[chosenFullSlot].allocated &&
+            g_local_full_slots[chosenFullSlot].camHash == camHash) {
+            if (!saveFullAborted) {
+                g_local_full_slots[chosenFullSlot].cachedStaticSig = staticSig;
+                g_local_full_slots[chosenFullSlot].savedFrame = localFrame;
+                g_local_full_slots[chosenFullSlot].hasGpuBackup = true;
+            } else {
+                g_local_full_slots[chosenFullSlot].hasGpuBackup = false;
+            }
+        }
+        unlockLocalStatic();
+        return true;
+    }
     for (uint32_t i = 0u; i < collect.staticCount; ++i) {
+        const uint8_t mAct = mdiActiveOnFace ? staticMdiReady[i] : 0u;
+        if (mAct == 1u) {
+            continue;
+        }
         emitEntity(collect.staticEnts[i], collect.staticFlags[i]);
     }
     for (uint32_t i = 0u; i < collect.dynCount; ++i) {
@@ -2463,12 +4143,15 @@ static bool tryExecuteLocalShadowSplitPass(uint8_t* selfBytes, uint8_t* visBytes
 
 static void invokeBvhListenerWithCsmFilter(void* pListener, void* pVisitor,
                                            uint32_t csmFilterMode, uint32_t csmCascadeIdx) {
+    const uintptr_t lisVtblAddr = pListener ? *reinterpret_cast<const uintptr_t*>(pListener) : 0ULL;
+    const bool isBvhLis = (lisVtblAddr == GX_VMA(gx_csm::kVmaVtblSceneBvhListener));
+    const bool isFlatLis = (lisVtblAddr == GX_VMA(gx_csm::kVmaVtblFlatListener));
     const bool filterBvh =
         (csmFilterMode >= gx_csm::kCsmFilterStaticOnly &&
-         csmFilterMode <= gx_csm::kCsmFilterDynamicOverlay &&
+         csmFilterMode <= gx_csm::kCsmFilterFullMdi &&
          csmCascadeIdx < 4u &&
          pListener != nullptr && pVisitor != nullptr &&
-         *reinterpret_cast<const uintptr_t*>(pListener) == GX_VMA(gx_csm::kVmaVtblSceneBvhListener));
+         (isBvhLis || isFlatLis));
     const uintptr_t origVtbl = pVisitor ? *reinterpret_cast<const uintptr_t*>(pVisitor) : 0ULL;
     const bool hookImmediate =
         filterBvh && (origVtbl == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor));
@@ -2513,7 +4196,15 @@ static void invokeBvhListenerWithCsmFilter(void* pListener, void* pVisitor,
                 sk = g_csm_worker_accum[workerSlot].skipCount;
                 dc = g_csm_worker_accum[workerSlot].dynCount;
             }
-            commitCsmStaticSignature(csmFilterMode, csmCascadeIdx, sx, sc, sk, dc);
+            if (isBvhLis) {
+                commitCsmStaticSignature(csmFilterMode, csmCascadeIdx, sx, sc, sk, dc);
+            } else if (csmFilterMode == gx_csm::kCsmFilterStaticOnly) {
+                __atomic_fetch_add(&g_csm_stat_static_built, sc, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_csm_stat_static_built_total, sc, __ATOMIC_RELAXED);
+            } else {
+                __atomic_fetch_add(&g_csm_stat_static_skipped, sk, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_csm_stat_dyn_kept, dc, __ATOMIC_RELAXED);
+            }
         }
     } else if (filterBvh && origVtbl == GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor)) {
         filterCsmVisitorJobList(pVisitor, csmFilterMode, csmCascadeIdx);
@@ -3236,6 +4927,9 @@ uint32_t sub_2295750() { return 0; }
 uint32_t sub_2295740() { return 0; }
 
 __attribute__((visibility("hidden"))) void bb_gx_begin_csm_scene_filter(const void* pPassCtx, uint32_t filterMode, uint32_t cascadeIdx) noexcept {
+    if (cascadeIdx < 4u) {
+        __atomic_store_n(&g_csm_last_vis_mask[cascadeIdx], 0ULL, __ATOMIC_RELEASE);
+    }
     if (filterMode == gx_csm::kCsmFilterStaticOnly && cascadeIdx < 4u) {
         __atomic_store_n(&g_csm_built_static_sig[cascadeIdx], 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_csm_static_hash_mismatch[cascadeIdx], 0u, __ATOMIC_RELEASE);
@@ -3243,6 +4937,110 @@ __attribute__((visibility("hidden"))) void bb_gx_begin_csm_scene_filter(const vo
     __atomic_store_n(&g_csm_scene_filter.filterMode, filterMode, __ATOMIC_RELAXED);
     __atomic_store_n(&g_csm_scene_filter.cascadeIdx, cascadeIdx, __ATOMIC_RELAXED);
     __atomic_store_n(&g_csm_scene_filter.activePassCtx, pPassCtx, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("hidden"))) uint64_t bb_gx_get_csm_last_vis_mask(uint32_t cascadeIdx) noexcept {
+    if (cascadeIdx >= 4u) {
+        return 0ULL;
+    }
+    return __atomic_load_n(&g_csm_last_vis_mask[cascadeIdx], __ATOMIC_ACQUIRE);
+}
+
+__attribute__((visibility("hidden"))) void bb_gx_emit_csm_shadow_mdi_draw(
+    void* pRenderCtx, uint64_t packedCsmCascade, uint64_t visMask64) noexcept {
+    if (!pRenderCtx || visMask64 == 0ULL || gx_direct_vk::GpuShadowMdiMode() != 1u) {
+        return;
+    }
+    const uint32_t cascadeIdx = static_cast<uint32_t>(packedCsmCascade & 3ULL);
+    const auto* csm = reinterpret_cast<const gx_csm::GXCsmManagerLayout*>(packedCsmCascade & ~0xFULL);
+    if (!isSaneGuestPtr(csm)) {
+        return;
+    }
+    const gx_csm::GXCsmCascadeProjector* proj = csm->projectors[cascadeIdx];
+    if (!isSaneGuestPtr(proj)) {
+        return;
+    }
+
+    // Multiply fresh CPU 1 `lightView * lightProj` (matches sub_22911b0 row-vector convention 1:1).
+    float vp[4][4];
+    for (int r = 0; r < 4; ++r) {
+        const float a0 = proj->lightView[r][0];
+        const float a1 = proj->lightView[r][1];
+        const float a2 = proj->lightView[r][2];
+        const float a3 = proj->lightView[r][3];
+        for (int c = 0; c < 4; ++c) {
+            vp[r][c] = a0 * proj->lightProj[0][c] +
+                       a1 * proj->lightProj[1][c] +
+                       a2 * proj->lightProj[2][c] +
+                       a3 * proj->lightProj[3][c];
+        }
+    }
+
+    gx_csm::GxShadowMdiViewSubmit vsub{};
+    // Extract exact 6 inward-pointing world frustum planes directly from `vp` columns (Standard-Z [0..1]).
+    for (int k = 0; k < 4; ++k) {
+        const float c0 = vp[k][0];
+        const float c1 = vp[k][1];
+        const float c2 = vp[k][2];
+        const float c3 = vp[k][3];
+        vsub.cull.frustum_planes[0][k] = c3 + c0; // Left:   clip.x >= -clip.w
+        vsub.cull.frustum_planes[1][k] = c3 - c0; // Right:  clip.x <= +clip.w
+        vsub.cull.frustum_planes[2][k] = c3 + c1; // Bottom: clip.y >= -clip.w
+        vsub.cull.frustum_planes[3][k] = c3 - c1; // Top:    clip.y <= +clip.w
+        vsub.cull.frustum_planes[4][k] = c2;      // Near:   clip.z >=  0
+        vsub.cull.frustum_planes[5][k] = c3 - c2; // Far:    clip.z <= +clip.w
+    }
+    // Ortho directional light: w == 0 disables point-light range sphere cull in shadow_cull.comp.
+    vsub.cull.light_pos_range[0] = 0.0f;
+    vsub.cull.light_pos_range[1] = 0.0f;
+    vsub.cull.light_pos_range[2] = 0.0f;
+    vsub.cull.light_pos_range[3] = 0.0f;
+
+    const uint32_t vflags = (1u << 0) | fillActiveShadowDrawGroup(vsub.cull.active_draw_group);
+    vsub.cull.vis_mask64 = visMask64;
+    vsub.cull.view_flags = vflags;
+    vsub.cull.min_angular_rad = 0.0f;
+    vsub.cull.local_cull_scale_sq = 0.0f;
+
+    std::memcpy(vsub.vp_row0, vp[0], 16u);
+    std::memcpy(vsub.vp_row1, vp[1], 16u);
+    std::memcpy(vsub.vp_row2, vp[2], 16u);
+    std::memcpy(vsub.vp_row3, vp[3], 16u);
+    vsub.eye_inv_far[0] = 0.0f;
+    vsub.eye_inv_far[1] = 0.0f;
+    vsub.eye_inv_far[2] = 0.0f;
+    vsub.eye_inv_far[3] = 0.0f;
+    vsub.viewport_dim = csm->atlasWidth;
+    vsub.pass_kind = 1u; // CsmDepth (all active Q0..Q3 coalesce into 1 frame batch!)
+    vsub.depth_bias_const = 0.0f;
+    vsub.depth_bias_slope = csm->cascadeConfigs[cascadeIdx].slopeScaleDepthBias;
+
+    // CPU 1 executes cascades in strictly increasing passId order (1..4 = Q0..Q3) per frame:
+    // keep the same csmFrameId across increasing cascadeIdx so all active cascades coalesce
+    // into 1 batched `shadow_cull.comp` dispatch!
+    static uint32_t s_cpu1_csm_frame_id = 1u;
+    static uint32_t s_cpu1_prev_cascade = 4u;
+    if (cascadeIdx <= s_cpu1_prev_cascade) {
+        ++s_cpu1_csm_frame_id;
+        if (s_cpu1_csm_frame_id == 0u) {
+            s_cpu1_csm_frame_id = 1u;
+        }
+    }
+    s_cpu1_prev_cascade = cascadeIdx;
+
+    uint32_t batchId = 0u;
+    uint32_t viewIdx = 0u;
+    if (!gx_direct_vk::StaticMeshEnqueueCullView(s_cpu1_csm_frame_id, &vsub, batchId, viewIdx) ||
+        batchId == 0u) {
+        bb_gx_end_shadow_mdi_skip(pRenderCtx, 1ULL, 0ULL);
+        return;
+    }
+    const uint64_t packedBatchView =
+        static_cast<uint64_t>(batchId) | (static_cast<uint64_t>(viewIdx) << 32);
+    const uint64_t packedDimFlags =
+        static_cast<uint64_t>(csm->atlasWidth) |
+        (static_cast<uint64_t>(0x8000u | (cascadeIdx & 3u)) << 32);
+    bb_gx_emit_shadow_mdi_draw(pRenderCtx, packedBatchView, packedDimFlags);
 }
 
 __attribute__((visibility("hidden"))) void bb_gx_end_csm_scene_filter() noexcept {
@@ -3275,14 +5073,18 @@ __attribute__((visibility("hidden"))) uint64_t bb_gx_peek_csm_static_built_total
 
 __attribute__((visibility("hidden"))) void bb_gx_advance_csm_static_frame() noexcept {
     if (__atomic_exchange_n(&g_csm_frame_advanced_by_main, 0u, __ATOMIC_ACQ_REL) == 0u) {
-        __atomic_fetch_add(&g_csm_static_frame, 1u, __ATOMIC_RELAXED);
+        const uint32_t f = __atomic_add_fetch(&g_csm_static_frame, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gx_csm::g_rt_mixed_cur_frame, f, __ATOMIC_RELAXED);
+        rotateLiveAreaDrawGroupBank();
     }
 }
 
 __attribute__((visibility("hidden"))) void bb_gx_tick_local_shadow_frame() noexcept {
     __atomic_fetch_add(&g_local_shadow_frame, 1u, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_csm_static_frame, 1u, __ATOMIC_RELAXED);
+    const uint32_t f = __atomic_add_fetch(&g_csm_static_frame, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gx_csm::g_rt_mixed_cur_frame, f, __ATOMIC_RELAXED);
     __atomic_store_n(&g_csm_frame_advanced_by_main, 1u, __ATOMIC_RELEASE);
+    rotateLiveAreaDrawGroupBank();
 }
 
 __attribute__((visibility("hidden"))) void bb_gx_reset_csm_static_tracker() noexcept {
@@ -3414,10 +5216,16 @@ void sub_2295500(void* pSelf, void* pContext) {
     if (__atomic_load_n(&g_csm_sub2295500_active, __ATOMIC_RELAXED) == 0u) {
         __atomic_store_n(&g_csm_sub2295500_active, 1u, __ATOMIC_RELEASE);
     }
+    const uintptr_t ctxVtblAddr =
+        isSaneGuestPtr(pContext) ? *reinterpret_cast<const uintptr_t*>(pContext) : 0ULL;
+    const bool isSceneVisitor =
+        (ctxVtblAddr == GX_VMA(gx_csm::kVmaVtblImmediateSceneVisitor) ||
+         ctxVtblAddr == GX_VMA(gx_csm::kVmaVtblJobListSceneVisitor));
+
     uint32_t csmFilterMode = gx_csm::kCsmFilterFull;
     uint32_t csmCascadeIdx = 0u;
     const void* activePassCtx = __atomic_load_n(&g_csm_scene_filter.activePassCtx, __ATOMIC_ACQUIRE);
-    if (activePassCtx != nullptr && pContext != nullptr) {
+    if (activePassCtx != nullptr && isSceneVisitor) {
         const void* visitorPassCtx =
             *reinterpret_cast<const void* const*>(static_cast<const uint8_t*>(pContext) + 0x80);
         if (visitorPassCtx == activePassCtx) {
@@ -3431,6 +5239,12 @@ void sub_2295500(void* pSelf, void* pContext) {
                 uint64_t& drawMask = *reinterpret_cast<uint64_t*>(visBytes + 0x08);
                 drawMask = (drawMask & ~0x3FULL) | 0x2ULL;
                 visBytes[0x10] = 0u;
+            } else if ((csmFilterMode == gx_csm::kCsmFilterStaticOnly ||
+                        csmFilterMode == gx_csm::kCsmFilterFullMdi) &&
+                       csmCascadeIdx < 4u) {
+                const uint64_t csmVis = *reinterpret_cast<const uint64_t*>(
+                    static_cast<const uint8_t*>(pContext) + 0x08);
+                __atomic_store_n(&g_csm_last_vis_mask[csmCascadeIdx], csmVis, __ATOMIC_RELEASE);
             }
         }
     }
@@ -3448,19 +5262,28 @@ void sub_2295500(void* pSelf, void* pContext) {
         pGlobal6c8[0x2a9] = 1;
     };
 
-    uint8_t* visitorPassCtx = pContext
+    // Guard against non-SceneVisitor callers (e.g. GXDecalManager_SpawnDecal passing a Decal
+    // query visitor whose +0x80 is NOT a GXPassContext*): only inspect +0x80 on verified SceneVisitors.
+    uint8_t* visitorPassCtx = isSceneVisitor
         ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(pContext) + 0x80)
         : nullptr;
-    const uint32_t passId = visitorPassCtx
+    const uint32_t passId = isSaneGuestPtr(visitorPassCtx)
         ? *reinterpret_cast<const uint32_t*>(visitorPassCtx + 0x114)
         : 0u;
-    const bool isLocalShadowPass = (passId >= 5u && passId <= 0x34u);
+    const bool isLocalShadowPass = isSceneVisitor && isSaneGuestPtr(visitorPassCtx) &&
+                                   (passId >= 5u && passId <= 0x34u);
 
     uint8_t* selfBytes = static_cast<uint8_t*>(pSelf);
     if (isLocalShadowPass &&
         tryExecuteLocalShadowSplitPass(selfBytes, static_cast<uint8_t*>(pContext),
                                        visitorPassCtx, passId)) {
         return;
+    }
+    if (isLocalShadowPass && gx_direct_vk::GpuShadowMdiMode() == 1u &&
+        resolveLocalShadowFaceEntry(passId) != nullptr) {
+        // Non-split local shadow pass (e.g. spotlight faceType==6 or collect overflow):
+        // clear per-passId RT MixedMdi skip state before any draws of this pass run.
+        emitShadowMdiSkipEndPacket(visitorPassCtx, 0u, 4u, /*clearPass=*/true);
     }
     void** pCur = *reinterpret_cast<void***>(selfBytes + 0x18);
     void** pEnd = *reinterpret_cast<void***>(selfBytes + 0x20);
@@ -3469,9 +5292,10 @@ void sub_2295500(void* pSelf, void* pContext) {
         const uintptr_t lisVtbl = pListener ? *reinterpret_cast<const uintptr_t*>(pListener) : 0ULL;
         const bool isBvhListener = (lisVtbl == GX_VMA(gx_csm::kVmaVtblSceneBvhListener));
         const bool isFlatListener = (lisVtbl == GX_VMA(gx_csm::kVmaVtblFlatListener));
-        // StaticOnly pass builds the immutable MapPiece static CSM quadrant: skip dynamic flat
-        // lists (Listener2) and SFX listeners completely.
-        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly && !isBvhListener) {
+        // StaticOnly pass builds the immutable MapPiece / stationary rigid Obj static CSM quadrant:
+        // include BOTH SceneBvhListener and FlatListener (which also hosts static Map/Obj props),
+        // skipping only non-geometry SFX / decal / sky listeners.
+        if (csmFilterMode == gx_csm::kCsmFilterStaticOnly && !isBvhListener && !isFlatListener) {
             ++pCur;
             continue;
         }
@@ -3526,7 +5350,11 @@ void sub_2295500(void* pSelf, void* pContext) {
                           static_cast<uint8_t*>(ctxVtbl) + 0x30))(pContext) != 0u);
                 const uintptr_t bvhAVtbl = GX_VMA(gx_csm::kVmaVtblBvhTreeA);
                 const uintptr_t bvhBVtbl = GX_VMA(gx_csm::kVmaVtblBvhTreeB);
-                const uint32_t maxJobs = (csmFilterMode == gx_csm::kCsmFilterFull) ? kMaxBvhSplitJobs : 8u;
+                const uint32_t maxJobs =
+                    (csmFilterMode == gx_csm::kCsmFilterFull ||
+                     csmFilterMode == gx_csm::kCsmFilterFullMdi)
+                        ? kMaxBvhSplitJobs
+                        : 8u;
 
                 constexpr uint32_t kFrontierCap = 64u;
                 void* frontier[kFrontierCap];

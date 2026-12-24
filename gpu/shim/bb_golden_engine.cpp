@@ -17,6 +17,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_obj_vel_cull.h"
+#include "render/vk_static_mesh_registry.h"
 
 #define GX_HOST_PROVIDES_CYG_PROFILE 1
 #define GX_HOST_PROVIDES_CGMEMORY_MEMCPY 1
@@ -26,6 +27,7 @@
 #endif
 #include "../../dantelion_gx/include/gx_runtime_vma_and_tls.h"
 #include "../../dantelion_gx/include/gx_eboot_external_imports.h"
+#include "../../dantelion_gx/include/gx_csm_shadow_layout.h"
 #include "../../dantelion_gx/include/gx_decomp_registry.h"
 #include "../../dantelion_gx/include/gx_direct_vulkan.h"
 
@@ -437,6 +439,117 @@ std::uint32_t GX_SYSV_ABI bb_direct_vk_local_shadow_static_epoch() noexcept {
     return Vulkan::Runtime::LocalShadowStaticEpoch();
 }
 
+static_assert(sizeof(gx_direct_vk::LocalShadowTimeSliceInfo) ==
+                  sizeof(BbGuestHooks::LocalShadowTimeSliceInfo),
+              "LocalShadowTimeSliceInfo ABI size mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, player_torch_pos) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, player_torch_pos),
+              "LocalShadowTimeSliceInfo player_torch_pos offset mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, stride) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, stride),
+              "LocalShadowTimeSliceInfo stride offset mismatch");
+static_assert(offsetof(gx_direct_vk::LocalShadowTimeSliceInfo, flags) ==
+                  offsetof(BbGuestHooks::LocalShadowTimeSliceInfo, flags),
+              "LocalShadowTimeSliceInfo flags offset mismatch");
+
+void GX_SYSV_ABI bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept {
+    if (!out_pod) {
+        return;
+    }
+    BbGuestHooks::LocalShadowTimeSliceInfo info{};
+    BbGuestHooks::GetLocalShadowTimeSliceInfo(info);
+    std::memcpy(out_pod, &info, sizeof(info));
+}
+
+// ============================================================================
+// GPU-Driven Tier 1/2 + RT Foundation: StaticMeshRegistry CPU 1 -> CPU 3 Bridge
+// ============================================================================
+static_assert(sizeof(gx_csm::GxStaticSubmeshRegDesc) == sizeof(Vulkan::StaticSubmeshRegDesc),
+              "GxStaticSubmeshRegDesc ABI mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, has_custom_world) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, has_custom_world),
+              "GxStaticSubmeshRegDesc has_custom_world offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, custom_world_row2) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, custom_world_row2),
+              "GxStaticSubmeshRegDesc custom_world_row2 offset mismatch");
+static_assert(sizeof(gx_csm::GxStaticEntityRegHeader) == sizeof(Vulkan::StaticEntityRegHeader),
+              "GxStaticEntityRegHeader ABI mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, wind_or_skin_submeshes) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, wind_or_skin_submeshes),
+              "GxStaticEntityRegHeader field offset mismatch");
+
+std::uint32_t GX_SYSV_ABI bb_direct_vk_static_mesh_alloc_slot(std::uint32_t* out_gen) noexcept {
+    std::uint32_t gen = 0u;
+    const std::uint32_t slot = Vulkan::StaticMeshRegistry::AllocateEntitySlotGlobal(gen);
+    if (out_gen) {
+        *out_gen = gen;
+    }
+    return slot;
+}
+
+void GX_SYSV_ABI bb_direct_vk_static_mesh_release_slot(std::uint32_t entity_slot,
+                                                       std::uint32_t expected_gen) noexcept {
+    Vulkan::StaticMeshRegistry::ReleaseEntitySlotGlobal(entity_slot, expected_gen);
+}
+
+void GX_SYSV_ABI bb_direct_vk_static_mesh_register(const void* hdr_pod, const void* submeshes_pod,
+                                                   std::uint32_t submesh_count) noexcept {
+    if (!hdr_pod) {
+        return;
+    }
+    Vulkan::StaticMeshRegistry::EnqueueEntityRegistrationGlobal(
+        *static_cast<const Vulkan::StaticEntityRegHeader*>(hdr_pod),
+        static_cast<const Vulkan::StaticSubmeshRegDesc*>(submeshes_pod), submesh_count);
+}
+
+void GX_SYSV_ABI bb_direct_vk_static_mesh_note_fallback(
+    std::uint32_t fallback_submeshes, std::uint32_t wind_or_skin_submeshes) noexcept {
+    Vulkan::StaticMeshRegistry::NoteFallbackEntityGlobal(fallback_submeshes,
+                                                         wind_or_skin_submeshes);
+}
+
+void GX_SYSV_ABI bb_direct_vk_static_mesh_note_rt_skipped(std::uint64_t skipped_submeshes) noexcept {
+    Vulkan::StaticMeshRegistry::NoteRtMixedSkippedGlobal(skipped_submeshes);
+}
+
+void GX_SYSV_ABI bb_direct_vk_static_mesh_note_live_state(std::uint32_t entity_slot,
+                                                          std::uint32_t expected_gen,
+                                                          std::uint32_t is_active,
+                                                          std::uint32_t resolved_lod) noexcept {
+    Vulkan::StaticMeshRegistry::NoteEntityLiveStateGlobal(
+        entity_slot, expected_gen, is_active != 0u, static_cast<std::uint8_t>(resolved_lod));
+}
+
+static_assert(sizeof(gx_csm::GxShadowMdiViewSubmit) == sizeof(Vulkan::ShadowMdiViewSubmit),
+              "GxShadowMdiViewSubmit ABI mismatch");
+static_assert(offsetof(gx_csm::GxShadowMdiViewSubmit, vp_row0) ==
+                  offsetof(Vulkan::ShadowMdiViewSubmit, vp_row0),
+              "GxShadowMdiViewSubmit vp_row0 offset mismatch");
+static_assert(offsetof(gx_csm::GxShadowMdiViewSubmit, eye_inv_far) ==
+                  offsetof(Vulkan::ShadowMdiViewSubmit, eye_inv_far),
+              "GxShadowMdiViewSubmit eye_inv_far offset mismatch");
+
+int GX_SYSV_ABI bb_direct_vk_static_mesh_is_ready(std::uint32_t entity_slot,
+                                                  std::uint32_t expected_gen) noexcept {
+    return Vulkan::StaticMeshRegistry::IsEntityGpuReadyGlobal(entity_slot, expected_gen) ? 1 : 0;
+}
+
+int GX_SYSV_ABI bb_direct_vk_static_mesh_enqueue_cull_view(std::uint32_t frame_id,
+                                                           const void* view_pod,
+                                                           std::uint32_t* out_batch_id,
+                                                           std::uint32_t* out_view_idx) noexcept {
+    if (!view_pod || !out_batch_id || !out_view_idx) {
+        return 0;
+    }
+    std::uint32_t bid = 0u;
+    std::uint32_t vidx = 0u;
+    const bool ok = Vulkan::StaticMeshRegistry::EnqueueCullViewGlobal(
+        frame_id, *static_cast<const Vulkan::ShadowMdiViewSubmit*>(view_pod), bid, vidx);
+    *out_batch_id = bid;
+    *out_view_idx = vidx;
+    return ok ? 1 : 0;
+}
+
 void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t* stats19) noexcept {
     if (!stats19 || stats19[0] == 0) {
         return;
@@ -446,7 +559,8 @@ void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t*
                  "[LocalShadow-Static] faces=%llu | hit=%llu (zero_dyn=%llu) build=%llu "
                  "moving=%llu abort=%llu inv=%llu sp0=%llu | ents: static_skipped=%llu dyn_kept=%llu "
                  "static_built=%llu | rej: vtbl=%llu(0x%llx) cat=%llu mdl=%llu def=%llu mat>64=%llu "
-                 "move=%llu coll=%llu | gpu: save=%llu/%llu loadC=%llu/%llu loadD=%llu(skip=%llu)/%llu\n",
+                 "move=%llu coll=%llu | gpu: save=%llu/%llu loadC=%llu/%llu loadD=%llu(skip=%llu)/%llu "
+                 "full_hits=%llu (saveF=%llu/%llu loadF=%llu/%llu)\n",
                  static_cast<unsigned long long>(stats19[0]),
                  static_cast<unsigned long long>(stats19[1]),
                  static_cast<unsigned long long>(stats19[2]),
@@ -472,7 +586,12 @@ void GX_SYSV_ABI bb_direct_vk_log_local_shadow_static_stats(const std::uint64_t*
                  static_cast<unsigned long long>(g.load_c_fail),
                  static_cast<unsigned long long>(g.load_d_ok),
                  static_cast<unsigned long long>(g.load_d_skip),
-                 static_cast<unsigned long long>(g.load_d_fail));
+                 static_cast<unsigned long long>(g.load_d_fail),
+                 static_cast<unsigned long long>(g.load_full_ok),
+                 static_cast<unsigned long long>(g.save_full_ok),
+                 static_cast<unsigned long long>(g.save_full_fail),
+                 static_cast<unsigned long long>(g.load_full_ok),
+                 static_cast<unsigned long long>(g.load_full_fail));
     std::fflush(stderr);
 }
 
@@ -1331,6 +1450,11 @@ void EnsureHostSymbolTable() noexcept {
 }
 
 } // namespace
+
+void DisableGpuShadowMdi() noexcept {
+    gx_runtime_flags_init();
+    __atomic_store_n(&g_gx_runtime_flags.gpu_shadow_mdi_mode, 0u, __ATOMIC_RELEASE);
+}
 
 void PatchImage(unsigned char* image, u64 size) {
     gx_runtime_flags_init();

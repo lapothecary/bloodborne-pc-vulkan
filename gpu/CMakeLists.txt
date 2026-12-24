@@ -205,6 +205,10 @@ add_own_shader(render/shaders/native_ao_denoise.comp native_ao_denoise_p2_comp F
 add_own_shader(render/shaders/light_shaft_radial.frag light_shaft_radial_frag)
 add_own_shader(render/shaders/light_shaft_composite.frag light_shaft_composite_frag)
 add_own_shader(render/shaders/vsm_blur_to_scratch.comp vsm_blur_to_scratch_comp)
+add_own_shader(render/shaders/shadow_cull.comp shadow_cull_comp)
+add_own_shader(render/shaders/shadow_mdi.vert shadow_mdi_vert)
+add_own_shader(render/shaders/shadow_mdi_pcss.frag shadow_mdi_pcss_frag)
+add_own_shader(render/shaders/shadow_mdi_vsm.frag shadow_mdi_vsm_frag)
 add_own_shader(render/shaders/light_cmb_albedo.comp light_cmb_albedo_comp)
 add_own_shader(render/shaders/ssr_glossy_spd.comp ssr_glossy_spd_comp)
 add_own_shader(render/shaders/native_ssr_hiz.comp native_ssr_hiz_comp)
@@ -773,3 +777,7 @@ add_executable(ui-interp-test EXCLUDE_FROM_ALL ../tests/test_ui_interp.cpp
 target_include_directories(ui-interp-test PRIVATE .. . shim)
 target_link_libraries(ui-interp-test PRIVATE bbgpu)
 target_compile_options(ui-interp-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+add_executable(static-mesh-registry-test EXCLUDE_FROM_ALL ../tests/test_static_mesh_registry.cpp)
+target_include_directories(static-mesh-registry-test PRIVATE .)
+target_compile_options(static-mesh-registry-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

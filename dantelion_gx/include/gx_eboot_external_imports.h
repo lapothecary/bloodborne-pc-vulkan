@@ -24002,6 +24002,7 @@ __attribute__((weak, visibility("hidden"))) void bb_direct_vk_log_csm_static_sta
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_note_csm_frame(uint32_t, uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_local_shadow_static_cache_allowed() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_local_shadow_static_epoch() noexcept { return 0u; }
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept { if (out_pod) { __builtin_memset(out_pod, 0, 32u); static_cast<uint32_t*>(out_pod)[6] = 1u; } }
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_log_local_shadow_static_stats(const uint64_t*) noexcept {}
 __attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_motion_blur_scales(float* a, float* b, float* c, float* d) noexcept { if (a) *a = 1.0f; if (b) *b = 1.0f; if (c) *c = 1.0f; if (d) *d = 1.0f; return 3u; }
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_note_vel_silhouette_mask() noexcept {}
@@ -24027,6 +24028,14 @@ __attribute__((weak, visibility("hidden"))) void bb_direct_vk_mt_invalidate_copy
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_native_postfx_enabled() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) float bb_direct_vk_frame_dt_sec() noexcept { return 1.0f / 60.0f; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_true_black_enabled() noexcept { return 1; }
+__attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_static_mesh_alloc_slot(uint32_t* out_gen) noexcept { if (out_gen) *out_gen = 0u; return 0xFFFFFFFFu; }
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_release_slot(uint32_t, uint32_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_register(const void*, const void*, uint32_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_note_fallback(uint32_t, uint32_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_note_rt_skipped(uint64_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_static_mesh_note_live_state(uint32_t, uint32_t, uint32_t, uint32_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) int bb_direct_vk_static_mesh_is_ready(uint32_t, uint32_t) noexcept { return 0; }
+__attribute__((weak, visibility("hidden"))) int bb_direct_vk_static_mesh_enqueue_cull_view(uint32_t, const void*, uint32_t* b, uint32_t* v) noexcept { if (b) *b = 0u; if (v) *v = 0u; return 0; }
 __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_OnYebisJitter(float, float) {}
 __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_OnYebisCameraMatrix(uint32_t, const float*) {}
 __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_OnYebisCameraParams(float, float, float) {}

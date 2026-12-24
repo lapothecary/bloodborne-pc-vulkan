@@ -23,6 +23,8 @@
 #include "render/vk_vfx_ui_batch.h"
 #include "render/vk_native_postfx.h"
 #include "render/vk_portrait_studio.h"
+#include "render/vk_shadow_mdi.h"
+#include "render/vk_static_mesh_registry.h"
 #include "shader/bb_shader_ids.h"
 #include "shader/backend/spirv/native_shaders.h"
 #include "shim/bbport_frame_rate.h"
@@ -1315,6 +1317,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (bind_helper.Available()) [[unlikely]] {
         runtime.SetImageAccessHook(&JoinBindHelper, this);
     }
+    static_mesh_registry = std::make_unique<StaticMeshRegistry>(instance, scheduler, runtime);
+    shadow_mdi_pass =
+        std::make_unique<VkShadowMdiPass>(instance, scheduler, runtime, *static_mesh_registry);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         // work_semaphore.NextTick() has already advanced CurrentTick() to (submitted + 1).
         // Pin BufferCache's active recording tick to `submitted` while pre-submit buffer copies
@@ -1326,6 +1331,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             buffer_cache.FlushInPassShadows();
         }
         direct_buffers.FlushPendingWritebacks();
+        if (static_mesh_registry && static_mesh_registry->IsAvailable()) {
+            static_mesh_registry->ProcessPendingUploads(direct_buffers);
+        }
         runtime.FlushBarriers();
         buffer_cache.SetSubmittingTick(0);
         buffer_cache.SubmitPendingArenaBinds(info);
@@ -1334,6 +1342,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
 Rasterizer::~Rasterizer() {
     texture_cache.SetImageDeletedCallback({});
+    shadow_mdi_pass.reset();
+    static_mesh_registry.reset();
     light_shaft.reset();
     native_ao.reset();
     bilateral_blur.reset();

@@ -578,6 +578,7 @@ void Instance::CreateDevice() {
         .storageBuffer16BitAccess = vk11.storageBuffer16BitAccess,
         .shaderDrawParameters = vk11.shaderDrawParameters,
     };
+    shader_draw_parameters = bool(vk11.shaderDrawParameters);
     vk::PhysicalDeviceVulkan12Features enable12{
         .samplerMirrorClampToEdge = vk12_features.samplerMirrorClampToEdge,
         .drawIndirectCount = vk12_features.drawIndirectCount,

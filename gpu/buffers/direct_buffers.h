@@ -72,6 +72,22 @@ struct NativeCopyRegion {
     u32 flags{0};
 };
 
+/// Result of resolving a static FLVER VB/IB into its settled `DEVICE_LOCAL` `VkBuffer` + BDA.
+enum class StaticDeviceBufResult : u8 {
+    Resolved = 0,
+    PendingWriteback = 1, ///< Initial bytes still in `stream_override_buf` / awaiting `FlushPendingWritebacks`
+    Unavailable = 2,
+};
+
+struct StaticDeviceBufInfo {
+    vk::Buffer handle{};
+    vk::DeviceAddress device_address{0};
+    u64 offset{0};
+    u64 alloc_size{0};
+    VAddr base_va{0};
+    u32 resource_id{0};
+};
+
 void SetActiveCaches(BufferCache* buf_cache, TextureCache* tex_cache) noexcept;
 [[nodiscard]] bool HasPendingEvents() noexcept;
 void DrainEvents(std::vector<Event>& out);
@@ -328,6 +344,12 @@ public:
     /// N1.2b: Writes the latest deduplicated `stream_buffer` version of each dirty native buffer
     /// back into its persistent `DEVICE_LOCAL` `VkBuffer` once per submission outside RenderPasses.
     void FlushPendingWritebacks();
+
+    /// Stage B: resolves a static immutable/initial-data FLVER VB or IB strictly into its settled
+    /// permanent `DEVICE_LOCAL` `VkBuffer` (`eTransferSrc` + `eShaderDeviceAddress`). Returns
+    /// `PendingWriteback` if `stream_override_buf` / `dirty_writeback` has not yet been flushed.
+    [[nodiscard]] StaticDeviceBufResult TryResolveStaticDeviceBuffer(
+        VAddr addr, u64 size, StaticDeviceBufInfo& out) const noexcept;
 
     /// Stage B: checks whether [addr, addr + size) overlaps any live Stage B native VkBuffer entry.
     [[nodiscard]] bool OverlapsLiveEntry(VAddr addr, u64 size) const noexcept;

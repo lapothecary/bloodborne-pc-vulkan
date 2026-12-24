@@ -20,7 +20,7 @@ extern "C" {
 __attribute__((visibility("hidden"))) GxRuntimeFlags g_gx_runtime_flags = {
     0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
     0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, -1,          0,           6u,          1u,
-    {0u, 0u},
+    0u,          {0u},
 };
 __attribute__((visibility("hidden"))) void GX_SYSV_ABI gx_runtime_flags_init() noexcept {}
 }

@@ -68,6 +68,8 @@ std::uint32_t GetShaderManifestCount() noexcept;
 /// True only when all 6 cooperative dantelion_gx functions required for >6 extra GXWorkers
 /// (0x2194580, 0x21b7050, 0x21b7e10, 0x21b8140, 0x21b8710, 0x21b8af0) are actively hooked.
 bool IsGxExtraWorkersReady() noexcept;
+/// Forces dantelion_gx GPU-Driven Shadow MDI off when Vulkan hardware lacks required MDI features.
+void DisableGpuShadowMdi() noexcept;
 
 /// In-game GX (dantelion_gx) Bisector config persisted to `gx_bisect.cfg` beside `bbport.ini`
 /// so Windows & Linux users can bisect GX modules/functions without Python scripts.

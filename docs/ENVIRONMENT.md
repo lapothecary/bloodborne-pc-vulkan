@@ -243,6 +243,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
 | `BB_GPU_LABELS` | =1 / 0: GPU-written labels on / off (default off on AMD GFX8) |
 | `BB_GPU_LABELS_PORTABLE` | =1: portable GPU label writes |
+| `BB_GPU_SHADOW_MDI` | =0 / 1 / 2: GPU-Driven Tier 1 batched shadow culling and MDI (0=off, 1=active [default], 2=dry-run audit) |
+| `BB_LOCAL_SHADOW_TIMESLICE` | =0 / 1: staggered ~60 Hz time-slicing + color-only FullFaceCache for distant (>4.5 m) local lights at high FPS (default 1) |
 | `BB_GPU_SPIN_US` | =N: microseconds the GPU thread spins before sleeping (default 200 with 12+ threads) |
 | `BB_GPU_TIMESTAMPS` | =0: timestamps written by the CPU instead of the GPU |
 | `BB_GPU_WRITES_IN_PLACE` | =1: GPU-written buffers in place with write tracking, as before |

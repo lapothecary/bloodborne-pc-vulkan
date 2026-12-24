@@ -90,6 +90,7 @@ GX_HOST_IMPORT void bb_direct_vk_note_csm_frame(uint32_t packed_events,
                                                 uint32_t static_nodes_built) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_local_shadow_static_cache_allowed() noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_local_shadow_static_epoch() noexcept;
+GX_HOST_IMPORT void bb_direct_vk_local_shadow_timeslice_info(void* out_pod) noexcept;
 GX_HOST_IMPORT void bb_direct_vk_log_local_shadow_static_stats(const uint64_t* stats19) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_motion_blur_scales(float* out_time_scale,
                                                         float* out_obj_vel_scale,
@@ -140,6 +141,27 @@ GX_HOST_IMPORT void bb_direct_vk_mt_invalidate_copy_shadow(uint64_t dst_va,
 GX_HOST_IMPORT int bb_direct_vk_native_postfx_enabled() noexcept;
 GX_HOST_IMPORT float bb_direct_vk_frame_dt_sec() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_true_black_enabled() noexcept;
+
+// GPU-Driven Tier 1/2 + RT Foundation: StaticMeshRegistry CPU 1 -> CPU 3 bridge
+GX_HOST_IMPORT uint32_t bb_direct_vk_static_mesh_alloc_slot(uint32_t* out_gen) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_static_mesh_release_slot(uint32_t entity_slot,
+                                                          uint32_t expected_gen) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_static_mesh_register(const void* hdr_pod,
+                                                      const void* submeshes_pod,
+                                                      uint32_t submesh_count) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_fallback(uint32_t fallback_submeshes,
+                                                           uint32_t wind_or_skin_submeshes) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_rt_skipped(uint64_t skipped_submeshes) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_static_mesh_note_live_state(uint32_t entity_slot,
+                                                             uint32_t expected_gen,
+                                                             uint32_t is_active,
+                                                             uint32_t resolved_lod) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_static_mesh_is_ready(uint32_t entity_slot,
+                                                     uint32_t expected_gen) noexcept;
+GX_HOST_IMPORT int bb_direct_vk_static_mesh_enqueue_cull_view(uint32_t frame_id,
+                                                              const void* view_pod,
+                                                              uint32_t* out_batch_id,
+                                                              uint32_t* out_view_idx) noexcept;
 }
 
 namespace gx_direct_vk {
@@ -269,6 +291,68 @@ inline uint32_t LookupDirectDepthTargetUid(const void* gnm_dt_13dw) noexcept {
 
 inline bool NativeStreamEnabled() noexcept {
     return (GetGxRuntimeFlags().bool_bits & kGxFlag_NativeStream) != 0u;
+}
+
+inline uint32_t GpuShadowMdiMode() noexcept {
+    return __atomic_load_n(&GetGxRuntimeFlags().gpu_shadow_mdi_mode, __ATOMIC_RELAXED);
+}
+
+inline uint32_t StaticMeshAllocSlot(uint32_t& out_gen) noexcept {
+    if (!bb_direct_vk_static_mesh_alloc_slot) {
+        out_gen = 0u;
+        return 0xFFFFFFFFu;
+    }
+    return bb_direct_vk_static_mesh_alloc_slot(&out_gen);
+}
+
+inline void StaticMeshReleaseSlot(uint32_t entity_slot, uint32_t expected_gen) noexcept {
+    if (bb_direct_vk_static_mesh_release_slot) {
+        bb_direct_vk_static_mesh_release_slot(entity_slot, expected_gen);
+    }
+}
+
+inline void StaticMeshRegister(const void* hdr_pod, const void* submeshes_pod,
+                               uint32_t submesh_count) noexcept {
+    if (bb_direct_vk_static_mesh_register && hdr_pod) {
+        bb_direct_vk_static_mesh_register(hdr_pod, submeshes_pod, submesh_count);
+    }
+}
+
+inline void StaticMeshNoteFallback(uint32_t fallback_submeshes,
+                                   uint32_t wind_or_skin_submeshes) noexcept {
+    if (bb_direct_vk_static_mesh_note_fallback) {
+        bb_direct_vk_static_mesh_note_fallback(fallback_submeshes, wind_or_skin_submeshes);
+    }
+}
+
+inline void StaticMeshNoteRtMixedSkipped(uint64_t skipped_submeshes) noexcept {
+    if (bb_direct_vk_static_mesh_note_rt_skipped && skipped_submeshes != 0ULL) {
+        bb_direct_vk_static_mesh_note_rt_skipped(skipped_submeshes);
+    }
+}
+
+inline void StaticMeshNoteLiveState(uint32_t entity_slot, uint32_t expected_gen, bool is_active,
+                                    uint8_t resolved_lod) noexcept {
+    if (bb_direct_vk_static_mesh_note_live_state) {
+        bb_direct_vk_static_mesh_note_live_state(entity_slot, expected_gen, is_active ? 1u : 0u,
+                                                 static_cast<uint32_t>(resolved_lod));
+    }
+}
+
+inline bool StaticMeshIsReady(uint32_t entity_slot, uint32_t expected_gen) noexcept {
+    return bb_direct_vk_static_mesh_is_ready &&
+           bb_direct_vk_static_mesh_is_ready(entity_slot, expected_gen) != 0;
+}
+
+inline bool StaticMeshEnqueueCullView(uint32_t frame_id, const void* view_pod,
+                                      uint32_t& out_batch_id, uint32_t& out_view_idx) noexcept {
+    out_batch_id = 0u;
+    out_view_idx = 0u;
+    if (!bb_direct_vk_static_mesh_enqueue_cull_view || !view_pod) {
+        return false;
+    }
+    return bb_direct_vk_static_mesh_enqueue_cull_view(frame_id, view_pod, &out_batch_id,
+                                                      &out_view_idx) != 0;
 }
 
 inline uint16_t LookupDirectRasterStateId(const void* rs_obj) noexcept {
@@ -541,6 +625,23 @@ inline uint32_t LocalShadowStaticEpoch() noexcept {
     return bb_direct_vk_local_shadow_static_epoch ? bb_direct_vk_local_shadow_static_epoch() : 0u;
 }
 
+struct LocalShadowTimeSliceInfo {
+    float player_pos[3];
+    float player_torch_pos[3];
+    uint32_t stride; // 1 = off / <87 FPS, 2 = 87..145 FPS, 3 = >145 FPS
+    uint32_t flags;  // bit 0 = has_player_pos, bit 1 = has_player_torch
+};
+static_assert(sizeof(LocalShadowTimeSliceInfo) == 32, "LocalShadowTimeSliceInfo is 32 B");
+
+inline void GetLocalShadowTimeSliceInfo(LocalShadowTimeSliceInfo& out) noexcept {
+    if (bb_direct_vk_local_shadow_timeslice_info) {
+        bb_direct_vk_local_shadow_timeslice_info(&out);
+    } else {
+        out = {};
+        out.stride = 1u;
+    }
+}
+
 inline void LogLocalShadowStaticStats(const uint64_t stats19[19]) noexcept {
     if (bb_direct_vk_log_local_shadow_static_stats && stats19) {
         bb_direct_vk_log_local_shadow_static_stats(stats19);
@@ -786,6 +887,8 @@ enum class Op : uint32_t {
     SetDirectStateIds        = 38u,
     // Step C: Split Static/Dynamic Local Shadow Cubemap save/load markers
     LocalShadowStaticOp      = 39u,
+    // GPU-Driven Tier 1: Batched Shadow MDI compute cull + vkCmdDrawIndexedIndirectCount
+    ShadowMdiDraw            = 40u,
 };
 
 // Stage 3C-1 / 4C: Flag bit in `Op::SetStageUserData` `pkt[2]` (`op_word`) proving that this
@@ -1311,6 +1414,8 @@ enum class LocalShadowStaticAction : uint32_t {
     BeginBuild = 1u,
     SaveStatic = 2u,
     LoadStatic = 3u,
+    SaveFull   = 4u,
+    LoadFull   = 5u,
 };
 
 struct LocalShadowStaticOpArgs {
@@ -1324,6 +1429,18 @@ static_assert(sizeof(LocalShadowStaticOpArgs) == 24, "LocalShadowStaticOpArgs is
 
 inline bool EmitLocalShadowStaticOp(void* dcb_raw, const LocalShadowStaticOpArgs& args) noexcept {
     return EmitFixedPacket<Op::LocalShadowStaticOp>(dcb_raw, args);
+}
+
+struct ShadowMdiDrawArgs {
+    uint32_t batch_id;
+    uint32_t view_idx;
+    uint32_t dim;
+    uint32_t flags; // bit 0 = is_build_pass, bit 1 = is_csm
+};
+static_assert(sizeof(ShadowMdiDrawArgs) == 16, "ShadowMdiDrawArgs is 4 dwords");
+
+inline bool EmitShadowMdiDraw(void* dcb_raw, const ShadowMdiDrawArgs& args) noexcept {
+    return EmitFixedPacket<Op::ShadowMdiDraw>(dcb_raw, args);
 }
 
 // ============================================================================

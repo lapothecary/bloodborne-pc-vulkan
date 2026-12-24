@@ -174,6 +174,7 @@ public:
     /// storing immutable static `<Map` + stationary `<Obj` linear depth (`R16G16Sfloat`) and
     /// hardware depth (`D32Sfloat`) so stationary lights replay only dynamic casters (`~3-6` draws).
     static constexpr u32 kMaxLocalShadowStaticSlots = 96u;
+    static constexpr u32 kMaxLocalShadowFullSlots = 96u;
     struct LocalShadowGpuStats {
         u64 saves_ok;
         u64 saves_fail;
@@ -182,19 +183,27 @@ public:
         u64 load_d_ok;
         u64 load_d_skip;
         u64 load_d_fail;
+        u64 save_full_ok;
+        u64 save_full_fail;
+        u64 load_full_ok;
+        u64 load_full_fail;
     };
     [[nodiscard]] static bool LocalShadowStaticCacheAllowed() noexcept;
     [[nodiscard]] static bool IsLocalShadowStaticCacheLowVram() noexcept;
     [[nodiscard]] static u32 LocalShadowStaticEpoch() noexcept;
     static void BumpLocalShadowStaticEpoch() noexcept;
     [[nodiscard]] static LocalShadowGpuStats GetLocalShadowGpuStats() noexcept;
-    static void NoteLocalShadowGpuFail(u32 kind) noexcept; // 0=save, 1=load_c, 2=load_d
+    static void NoteLocalShadowGpuFail(u32 kind) noexcept; // 0=save, 1=load_c, 2=load_d, 3=save_full, 4=load_full, 5=load_d_skip
     bool SaveLocalShadowStaticFace(u32 slot_id, u32 dim, u64 cam_hash, VideoCore::Image* live_color,
                                    u32 color_layer, VideoCore::Image* live_depth, u32 depth_layer);
     bool LoadLocalShadowStaticColor(u32 slot_id, u32 dim, u64 cam_hash,
                                     VideoCore::Image* live_color, u32 color_layer);
     bool LoadLocalShadowStaticDepth(u32 slot_id, u32 dim, u64 cam_hash,
                                     VideoCore::Image* live_depth, u32 depth_layer, bool has_dyn);
+    bool SaveLocalShadowFullFace(u32 slot_id, u32 dim, u64 cam_hash, VideoCore::Image* live_color,
+                                 u32 color_layer);
+    bool LoadLocalShadowFullColor(u32 slot_id, u32 dim, u64 cam_hash, VideoCore::Image* live_color,
+                                  u32 color_layer);
     void RetireAllLocalShadowStaticSlots();
 
     /// Switches `image` to its backing with `num_samples` (made on first use), copying the
@@ -320,6 +329,18 @@ private:
     };
     std::array<LocalShadowStaticSlot, kMaxLocalShadowStaticSlots> local_shadow_static_slots{};
     void RetireLocalShadowStaticSlot(u32 slot_id);
+    struct LocalShadowFullSlot {
+        vk::Image color_image{};
+        VmaAllocation color_alloc{};
+        vk::DeviceSize color_bytes = 0;
+        vk::Format color_format = vk::Format::eUndefined;
+        vk::ImageLayout color_layout = vk::ImageLayout::eUndefined;
+        u32 dim = 0;
+        u64 cam_hash = 0;
+        bool valid = false;
+    };
+    std::array<LocalShadowFullSlot, kMaxLocalShadowFullSlots> local_shadow_full_slots{};
+    void RetireLocalShadowFullSlot(u32 slot_id);
     AccessTracker accesses;
     VideoCore::Image::Barriers image_barriers;
     vk::PipelineStageFlags2 pending_stages{};       ///< of accesses since the last barrier

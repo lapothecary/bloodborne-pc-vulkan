@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// GPU-Driven Tier 1 Batched Shadow Culler (`CullView[N]` -> `VkDrawIndexedIndirectCommand[]`).
+// One compute dispatch culls all active shadow faces / CSM cascades in a batch simultaneously,
+// enforcing strict single-LOD exclusivity, 0-frame entity disable, dual-32-bit visMask64,
+// 256-bit Map DrawGroup visibility, light-range sphere test, and 6-plane AABB frustum test.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuStaticMeshHot {
+    uint64_t vb_bda;
+    uint mega_ib_first_idx;
+    uint index_count;
+    int vertex_offset;
+    uint vb_stride_pos_offset; // low16 = vb_stride, high16 = pos_offset
+    uint flags_lod_bucket;     // low16 = flags, bits 16..23 = lod_level, bits 24..31 = bucket_id
+    uint chunk_gen;
+    vec4 local_sphere;
+    uint submesh_idx;
+    uint model_uid;
+    uint reserved0;
+    uint reserved1;
+};
+
+struct GpuStaticInstance {
+    vec4 world_row0;
+    vec4 world_row1;
+    vec4 world_row2;
+    vec4 sphere_xyz_r;
+    vec3 aabb_min;
+    uint mesh_id;
+    vec3 aabb_max;
+    uint flags;
+    uint64_t draw_mask64;
+    uint draw_group_slot;
+    uint entity_slot;
+    uint chunk_gen;
+    uint lod_level;
+    uint bucket_id;
+    uint entity_gen;
+};
+
+struct GpuDrawGroupEntry {
+    uint words[8];
+};
+
+struct GpuShadowCullView {
+    vec4 frustum_planes[6];
+    vec4 light_pos_range;
+    uint active_draw_group[8];
+    uint64_t vis_mask64;
+    uint view_flags;
+    float min_angular_rad;
+    uint max_draws_per_bucket;
+    uint output_view_idx;
+    float local_cull_scale_sq;
+    uint pad_ac;
+};
+
+struct GpuIndirectDrawCmd {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+};
+
+layout(push_constant) uniform CullPush {
+    uint instance_count;
+    uint view_count;
+    uint max_draws_per_bucket;
+    uint pad0;
+} pc;
+
+layout(set = 0, binding = 0, scalar) readonly buffer MeshesHotBuf {
+    GpuStaticMeshHot meshes_hot[];
+};
+
+layout(set = 0, binding = 1, scalar) readonly buffer InstancesBuf {
+    GpuStaticInstance instances[];
+};
+
+layout(set = 0, binding = 2, scalar) readonly buffer DrawGroupsBuf {
+    GpuDrawGroupEntry draw_groups[];
+};
+
+layout(set = 0, binding = 3, scalar) readonly buffer EntityStatesBuf {
+    uint entity_states[];
+};
+
+layout(set = 0, binding = 4, scalar) readonly buffer CullViewsBuf {
+    GpuShadowCullView views[];
+};
+
+layout(set = 0, binding = 5, scalar) writeonly buffer IndirectCmdsBuf {
+    GpuIndirectDrawCmd indirect_cmds[];
+};
+
+layout(set = 0, binding = 6, scalar) writeonly buffer VisibleInstIdsBuf {
+    uint visible_inst_ids[];
+};
+
+layout(set = 0, binding = 7, scalar) buffer DrawCountsBuf {
+    uint draw_counts[];
+};
+
+const uint kInstFlagActive      = 1u << 0;
+const uint kInstFlagMixedEntity = 1u << 3;
+const uint kInstFlagDispEntity  = 1u << 6;
+const uint kMeshFlagAlive       = 1u << 7; // Matches static_mesh_registry_types.h!
+
+const uint kCullViewFlagCsmOrtho        = 1u << 0;
+const uint kCullViewFlagAngularCull     = 1u << 1;
+const uint kCullViewFlagHasDrawGroup    = 1u << 2;
+const uint kCullViewFlagFilterLocalBit0 = 1u << 3;
+const uint kCullViewFlagSkipMixed       = 1u << 4;
+
+const uint kNumBuckets   = 5u;  // 0=u16_Back_Far, 1=u16_None, 2=u32_Back, 3=u32_None, 4=u16_Back_Near
+const uint kIndexSumBase = 60u; // 12 views * 5 buckets; draw_counts[60..71] = per-view total emitted indices
+
+void main() {
+    const uint inst_id = gl_GlobalInvocationID.x;
+    const uint view_idx = gl_GlobalInvocationID.y;
+    if (inst_id >= pc.instance_count || view_idx >= pc.view_count) {
+        return;
+    }
+
+    const GpuStaticInstance inst = instances[inst_id];
+    if ((inst.flags & kInstFlagActive) == 0u || inst.mesh_id == 0xFFFFFFFFu) {
+        return;
+    }
+
+    const GpuShadowCullView view = views[view_idx];
+    if ((view.view_flags & kCullViewFlagSkipMixed) != 0u &&
+        (inst.flags & kInstFlagMixedEntity) != 0u) {
+        return;
+    }
+
+    // Strict 0-frame disable + single-LOD exclusivity (matches PackEntityLiveState):
+    //   bits [0..1] = resolved_lod, bit 2 = is_active, bits [8..31] = entity_gen.
+    const uint estate = entity_states[inst.entity_slot];
+    if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u ||
+        (estate & 3u) != inst.lod_level) {
+        return;
+    }
+
+    // Bloodborne dual-32-bit pass visMask64 filter.
+    const uint64_t masked = inst.draw_mask64 & view.vis_mask64;
+    if (uint(masked) == 0u || uint(masked >> 32u) == 0u) {
+        return;
+    }
+
+    // 256-bit Map DrawGroup room/area visibility mask.
+    if ((view.view_flags & kCullViewFlagHasDrawGroup) != 0u && inst.draw_group_slot != 0u) {
+        const GpuDrawGroupEntry dg = draw_groups[inst.draw_group_slot];
+        uint any_bit = 0u;
+        for (int w = 0; w < 8; ++w) {
+            any_bit |= (dg.words[w] & view.active_draw_group[w]);
+        }
+        if (any_bit == 0u) {
+            return;
+        }
+    }
+
+    // Light range sphere test + optional conservative angular size cull (local point lights).
+    if (view.light_pos_range.w > 0.0) {
+        const vec3 delta = inst.sphere_xyz_r.xyz - view.light_pos_range.xyz;
+        const float dist_sq = dot(delta, delta);
+        const float max_d = view.light_pos_range.w + inst.sphere_xyz_r.w;
+        if (dist_sq > max_d * max_d) {
+            return;
+        }
+        if (view.min_angular_rad > 0.0 && inst.sphere_xyz_r.w > 0.0) {
+            const float thresh = inst.sphere_xyz_r.w / view.min_angular_rad;
+            if (dist_sq > thresh * thresh) {
+                return;
+            }
+        }
+    }
+
+    // Exact 6-plane world-space AABB frustum test (inward-pointing normals).
+    const vec3 bmin = inst.aabb_min;
+    const vec3 bmax = inst.aabb_max;
+
+    // Resolution-aware local-shadow sub-texel angular cull (exact parity with
+    // CPU `isLocalShadowSolidCasterEntity` in GXDeferredLightVolumeAndShadowCuller.cpp:2157-2236).
+    if ((view.view_flags & kCullViewFlagFilterLocalBit0) != 0u &&
+        view.local_cull_scale_sq > 0.0 &&
+        (uint(inst.draw_mask64) & 4u) == 0u &&
+        (inst.flags & kInstFlagDispEntity) != 0u) {
+        const vec3 ext = bmax - bmin;
+        const float diam_sq = dot(ext, ext);
+        const bool is_hero_512 = (view.local_cull_scale_sq >= 60000.0);
+        const bool is_csm_bit1 = (uint(inst.draw_mask64) & 2u) != 0u;
+        const float max_cull_diam_sq = is_hero_512 ? (is_csm_bit1 ? 0.64 : 1.44) : 2.56;
+        if (diam_sq > 0.0 && diam_sq < max_cull_diam_sq) {
+            const vec3 d = 0.5 * (bmin + bmax) - view.light_pos_range.xyz;
+            const float d_sq = dot(d, d);
+            const float min_cull_dist_sq = is_hero_512 ? (is_csm_bit1 ? 12.25 : 1.44) : 4.00;
+            const float texel_thresh_sq = is_hero_512 ? 12.25 : 36.0;
+            if (d_sq > min_cull_dist_sq &&
+                (diam_sq * view.local_cull_scale_sq) < (texel_thresh_sq * d_sq)) {
+                return;
+            }
+        }
+    }
+
+    for (int p = 0; p < 6; ++p) {
+        const vec4 pl = view.frustum_planes[p];
+        const vec3 vp = mix(bmin, bmax, greaterThanEqual(pl.xyz, vec3(0.0)));
+        if (dot(pl.xyz, vp) + pl.w < 0.0) {
+            return;
+        }
+    }
+
+    // Validate Hot mesh descriptor & chunk_gen before emitting indirect draw.
+    const GpuStaticMeshHot mesh = meshes_hot[inst.mesh_id];
+    const uint mflags = mesh.flags_lod_bucket & 0xFFFFu;
+    if ((mflags & kMeshFlagAlive) == 0u || mesh.chunk_gen != inst.chunk_gen ||
+        mesh.index_count < 3u) {
+        return;
+    }
+
+    // 2-tier Early-Z priority for LocalShadow (u16 CullBack): route nearby room walls/furniture
+    // (< 4m closest-point distance, bounding radius <= 8m) into bucket 4 drawn FIRST so giant
+    // outdoor chunks behind room walls get rejected by Early-Z.
+    uint bucket = inst.bucket_id & 3u;
+    if (bucket == 0u && (view.view_flags & kCullViewFlagCsmOrtho) == 0u &&
+        inst.sphere_xyz_r.w <= 8.0) {
+        const vec3 closest = clamp(view.light_pos_range.xyz, bmin, bmax);
+        const vec3 cd = closest - view.light_pos_range.xyz;
+        if (dot(cd, cd) < 16.0) {
+            bucket = 4u;
+        }
+    }
+    const uint count_idx = view.output_view_idx * kNumBuckets + bucket;
+    const uint draw_idx = atomicAdd(draw_counts[count_idx], 1u);
+    if (draw_idx >= view.max_draws_per_bucket) {
+        return;
+    }
+
+    const uint out_slot = count_idx * pc.max_draws_per_bucket + draw_idx;
+    GpuIndirectDrawCmd cmd;
+    cmd.index_count = mesh.index_count;
+    cmd.instance_count = 1u;
+    cmd.first_index = mesh.mega_ib_first_idx;
+    cmd.vertex_offset = mesh.vertex_offset;
+    cmd.first_instance = out_slot;
+    indirect_cmds[out_slot] = cmd;
+    visible_inst_ids[out_slot] = inst_id;
+    atomicAdd(draw_counts[kIndexSumBase + view.output_view_idx], mesh.index_count);
+}

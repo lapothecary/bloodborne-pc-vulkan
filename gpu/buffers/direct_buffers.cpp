@@ -17,6 +17,7 @@
 #include "render/presenter.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/vk_static_mesh_registry.h"
 #include "render/vk_vsm_shadow_memo.h"
 #include "shim/bbport_toggles.h"
 #include "textures/texture_cache.h"
@@ -1451,6 +1452,7 @@ void Manager::RetireOverlapping(VAddr addr, u64 size, bool clear_global_owned) {
                 Vulkan::VsmShadowMemo::NoteBufferWriteGlobal(e_start, e_size);
                 Vulkan::VsmShadowMemo::NoteBufferRetireGlobal(e_start, e_size);
             }
+            Vulkan::StaticMeshRegistry::NoteBufferRangeRetiredGlobal(e_start, e_size, tick);
             dead_shadows.emplace_back(e_start, std::move(it->second.cpu_shadow));
             it->second.has_cpu_shadow = false;
             retired.emplace_back(tick, std::move(it->second.buffer));
@@ -1470,6 +1472,49 @@ void Manager::RetireOverlapping(VAddr addr, u64 size, bool clear_global_owned) {
     for (auto& [dead_base, dead_buf] : dead_shadows) {
         UnpublishShadowDirEntry(dead_base, std::move(dead_buf), tick);
     }
+}
+
+StaticDeviceBufResult Manager::TryResolveStaticDeviceBuffer(
+    VAddr addr, u64 size, StaticDeviceBufInfo& out) const noexcept {
+    out = {};
+    if (size == 0u || addr == 0u || addr >= kMaxGuestVa || entries_by_base.empty()) {
+        return StaticDeviceBufResult::Unavailable;
+    }
+    const u64 page = addr >> kPageShift64K;
+    if ((bitmap_64k[page >> 6] & (1ULL << (page & 63ULL))) == 0ULL) {
+        return StaticDeviceBufResult::Unavailable;
+    }
+    auto it = entries_by_base.upper_bound(addr);
+    if (it == entries_by_base.begin()) {
+        return StaticDeviceBufResult::Unavailable;
+    }
+    --it;
+    const VAddr base = it->first;
+    const Entry& e = it->second;
+    if (addr < base || addr >= base + e.alloc_size) {
+        return StaticDeviceBufResult::Unavailable;
+    }
+    const u64 sub_off = addr - base;
+    if (sub_off + size > e.alloc_size) {
+        return StaticDeviceBufResult::Unavailable;
+    }
+    if (e.stream_override_buf != nullptr || e.dirty_writeback) {
+        return StaticDeviceBufResult::PendingWriteback;
+    }
+    if (!e.buffer || e.needs_zero_init || e.noted_ext_gpu_mod || e.gpu_written_without_shadow ||
+        e.zero_known || (e.usage_type != 1u && e.usage_type != 0u)) {
+        return StaticDeviceBufResult::Unavailable;
+    }
+    if (e.buffer->buffer.bda_addr == 0u || !e.buffer->Handle()) {
+        return StaticDeviceBufResult::Unavailable;
+    }
+    out.handle = e.buffer->Handle();
+    out.device_address = e.buffer->buffer.bda_addr + sub_off;
+    out.offset = sub_off;
+    out.alloc_size = e.alloc_size;
+    out.base_va = base;
+    out.resource_id = e.resource_id;
+    return StaticDeviceBufResult::Resolved;
 }
 
 bool Manager::OverlapsLiveEntry(VAddr addr, u64 size) const noexcept {

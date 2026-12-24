@@ -126,8 +126,79 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_local_shadow_st
     args.dim      = static_cast<uint32_t>((packedMeta >> 16) & 0xFFFFu);
     args.flags    = static_cast<uint32_t>((packedMeta >> 32) & 0xFFFFFFFFu);
     args.cam_hash = camHash;
+    const uint32_t rtPassId = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+    if (args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::LoadStatic) ||
+        args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::LoadFull) ||
+        args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::BeginBuild)) {
+        // Clear any stale per-passId skip state before draws (or before ShadowMdiDraw sets 0x1e).
+        if (rtPassId < 64u) {
+            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], 0u, __ATOMIC_RELEASE);
+        }
+    } else if (args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::SaveStatic) ||
+               args.action == static_cast<uint32_t>(gx_direct_vk::LocalShadowStaticAction::SaveFull)) {
+        // Flush skipped submesh telemetry ONLY (do NOT zero g_rt_pass_mdi_max_subpass[rtPassId]
+        // while parallel GXWorkers may still be executing static subPass [1..0x1e]; dynamic draws
+        // in [0x20..0x3d] are strictly excluded by `rtSubPass <= 0x1eu`).
+        bb_gx_end_shadow_mdi_skip(pRenderCtx, 0ULL, 0ULL);
+    }
     void* gnmx_ctx = gnmx_ctx_wrapper + 0x10;
     gx_direct_vk::EmitLocalShadowStaticOp(gnmx_ctx, args);
+}
+
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_shadow_mdi_draw(
+    void* pRenderCtx, uint64_t packedBatchView, uint64_t packedDimFlags) noexcept {
+    if (!pRenderCtx || gx_direct_vk::GpuShadowMdiMode() != 1u) {
+        return;
+    }
+    uint8_t* renderBytes = static_cast<uint8_t*>(pRenderCtx);
+    uint8_t* gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(renderBytes + 0x438);
+    if (!gnmx_ctx_wrapper) {
+        uint8_t* pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x430);
+        if (!pDevCtx) {
+            pDevCtx = *reinterpret_cast<uint8_t**>(renderBytes + 0x730);
+        }
+        if (pDevCtx) {
+            gnmx_ctx_wrapper = *reinterpret_cast<uint8_t**>(pDevCtx + 0x08);
+        }
+    }
+    if (!gnmx_ctx_wrapper) {
+        return;
+    }
+    gx_direct_vk::ShadowMdiDrawArgs args{};
+    args.batch_id = static_cast<uint32_t>(packedBatchView & 0xFFFFFFFFULL);
+    args.view_idx = static_cast<uint32_t>(packedBatchView >> 32);
+    args.dim      = static_cast<uint32_t>(packedDimFlags & 0xFFFFFFFFULL);
+    args.flags    = static_cast<uint32_t>(packedDimFlags >> 32);
+    void* gnmx_ctx = gnmx_ctx_wrapper + 0x10;
+    gx_direct_vk::EmitShadowMdiDraw(gnmx_ctx, args);
+    // Arm per-passId Render-Thread MixedMdi skipping strictly for this shadow pass (view 0, pass 1..0x34).
+    // Local Decision::Build sets maxSubPass=0x1e (protects dynEnts in [0x20..0x3d]); Normal & CSM set 0x3e.
+    const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(renderBytes + 0x110);
+    const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+    if (rtViewIdx == 0u && rtPassId >= 1u && rtPassId <= 0x34u) {
+        const bool isLocalBuild = ((args.flags & 0x8000u) == 0u) && ((args.flags & 1u) != 0u);
+        __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId],
+                         isLocalBuild ? 0x1eu : 0x3eu, __ATOMIC_RELEASE);
+    }
+    const uint64_t delta = __atomic_exchange_n(&gx_csm::g_rt_mixed_submeshes_skipped, 0ULL, __ATOMIC_ACQ_REL);
+    if (delta != 0ULL) {
+        gx_direct_vk::StaticMeshNoteRtMixedSkipped(delta);
+    }
+}
+
+extern "C" __attribute__((visibility("hidden"))) void bb_gx_end_shadow_mdi_skip(
+    void* pRenderCtx, uint64_t clearPassFlag, uint64_t /*unused1*/) noexcept {
+    if (clearPassFlag != 0ULL && pRenderCtx != nullptr) {
+        const auto* renderBytes = static_cast<const uint8_t*>(pRenderCtx);
+        const uint32_t rtPassId = *reinterpret_cast<const uint32_t*>(renderBytes + 0x114);
+        if (rtPassId < 64u) {
+            __atomic_store_n(&gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], 0u, __ATOMIC_RELEASE);
+        }
+    }
+    const uint64_t delta = __atomic_exchange_n(&gx_csm::g_rt_mixed_submeshes_skipped, 0ULL, __ATOMIC_ACQ_REL);
+    if (delta != 0ULL) {
+        gx_direct_vk::StaticMeshNoteRtMixedSkipped(delta);
+    }
 }
 
 namespace Bloodborne::CoreGraphics2::Gnm {

@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Unified GPU-Driven Static Mesh Registry data contract & pure CPU allocator/state helpers.
+//
+// Shared foundation engineered simultaneously for:
+//   - GPU-Driven Tier 1: Batched Shadow Culling (`shadow_cull.comp`) + `vkCmdDrawIndexedIndirectCount`
+//                        across Local Shadows (Default & Enhanced) and 4-Cascade CSM.
+//   - GPU-Driven Tier 2: Static G-Buffer Bindless (`Set 2`) + PSO-Bucketed MDI + GPU Hi-Z Culling.
+//   - Stage 2 Hardware RT: Persistent Static World BLAS (`VK_KHR_acceleration_structure`) + TLAS.
+//
+// Design invariants:
+//   1. Hot/Cold SoA split by `mesh_id`: `GpuStaticMeshHot` (64 B) holds culling/Tier-1 fields;
+//      `GpuStaticMeshCold` (64 B) holds compressed normal/tangent/UV/2nd-VB/Tier-2/RT-BLAS fields.
+//   2. Batched `GpuShadowCullView` (`CullView[N]`) + `kShadowMdiFramesInFlight` ring buffers.
+//   3. Per-entity `EntityLiveState` guarantees strict single-LOD exclusivity (0 simultaneous LODs)
+//      and 0-frame deactivation of broken/moving rigid `<Obj` entities.
+//   4. `IndexArenaAllocator` enforces strict `gpu_timeline` deferred reclamation (0 in-flight UAF).
+//   5. Zero Vulkan/heavy headers so pure logic is 100% standalone unit-testable.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <utility>
+#include <vector>
+
+namespace Vulkan {
+
+inline constexpr uint32_t kMaxCullViewsPerBatch = 12u; // Up to 2 full cubemaps (12 faces) or all 4 CSM cascades per dispatch
+inline constexpr uint32_t kNumShadowMdiBuckets = 5u;   // 0=u16_CullBack_Far, 1=u16_CullNone, 2=u32_CullBack, 3=u32_CullNone, 4=u16_CullBack_Near (Local Early-Z)
+inline constexpr uint32_t kShadowMdiFramesInFlight = 4u; // Staging upload ring depth
+inline constexpr uint32_t kShadowMdiCullRingSlots = 32u; // Per-batch cull/indirect ring (eliminates CPU 3/GPU stalls at 5-6 batches/frame)
+inline constexpr uint32_t kMaxStaticMeshEntities = 16384u;
+inline constexpr uint32_t kMaxStaticMeshes = 32768u;
+inline constexpr uint32_t kMaxStaticInstances = 65536u;
+inline constexpr uint32_t kMaxStaticDrawGroups = 2048u;
+inline constexpr uint32_t kMaxSubmeshesPerEntity = 64u;
+inline constexpr uint32_t kInvalidMeshId = 0xFFFFFFFFu;
+inline constexpr uint32_t kInvalidEntitySlot = 0xFFFFFFFFu;
+
+enum class ShadowMdiMode : uint32_t {
+    Off = 0u,
+    Active = 1u,
+    DryRunAudit = 2u,
+};
+
+inline ShadowMdiMode ParseShadowMdiModeEnv(const char* env) noexcept {
+    if (!env || !env[0]) {
+        return ShadowMdiMode::Active;
+    }
+    const int v = std::atoi(env);
+    if (v == 0) {
+        return ShadowMdiMode::Off;
+    }
+    if (v == 2) {
+        return ShadowMdiMode::DryRunAudit;
+    }
+    return ShadowMdiMode::Active;
+}
+
+inline ShadowMdiMode GetShadowMdiMode() noexcept {
+    static const ShadowMdiMode mode = ParseShadowMdiModeEnv(std::getenv("BB_GPU_SHADOW_MDI"));
+    return mode;
+}
+
+/// Entity-level classification for honest mixed-entity accounting (`PureOpaqueMdi` / `MixedMdi` / `Fallback`).
+enum class StaticEntityClass : uint8_t {
+    Unknown = 0u,
+    PureOpaqueMdi = 1u, ///< >= 1 opaque rigid MDI submesh and 0 fallback (alpha/wind/custom) submeshes
+    MixedMdi = 2u,      ///< >= 1 opaque rigid MDI submesh AND >= 1 fallback submesh (never blindly skip whole entity)
+    Fallback = 3u,      ///< 0 MDI-eligible submeshes (pure alpha/wind/skinned/unsupported -> legacy path)
+};
+
+[[nodiscard]] constexpr StaticEntityClass ClassifyStaticEntity(uint32_t opaque_mdi_submeshes,
+                                                               uint32_t fallback_submeshes) noexcept {
+    if (opaque_mdi_submeshes == 0u) {
+        return StaticEntityClass::Fallback;
+    }
+    return (fallback_submeshes == 0u) ? StaticEntityClass::PureOpaqueMdi
+                                      : StaticEntityClass::MixedMdi;
+}
+
+// `GpuStaticMeshHot::flags` bits.
+inline constexpr uint16_t kMeshFlagIndexU32 = 1u << 0;
+inline constexpr uint16_t kMeshFlagCullNone = 1u << 1;
+inline constexpr uint16_t kMeshFlagCullFront = 1u << 2;
+inline constexpr uint16_t kMeshFlagAlphaTest = 1u << 3;
+inline constexpr uint16_t kMeshFlagShadowCaster = 1u << 4;
+inline constexpr uint16_t kMeshFlagGBufEligible = 1u << 5;
+inline constexpr uint16_t kMeshFlagRtBlasEligible = 1u << 6;
+inline constexpr uint16_t kMeshFlagAlive = 1u << 7;
+
+// `GpuStaticInstance::flags` bits.
+inline constexpr uint32_t kInstFlagActive = 1u << 0;
+inline constexpr uint32_t kInstFlagMapPiece = 1u << 1;
+inline constexpr uint32_t kInstFlagRigidObj = 1u << 2;
+inline constexpr uint32_t kInstFlagMixedEntity = 1u << 3;
+inline constexpr uint32_t kInstFlagMapClusterA = 1u << 4;
+inline constexpr uint32_t kInstFlagMapClusterB = 1u << 5;
+inline constexpr uint32_t kInstFlagDispEntity = 1u << 6;
+
+// `GpuShadowCullView::view_flags` bits.
+inline constexpr uint32_t kCullViewFlagCsmOrtho = 1u << 0;
+inline constexpr uint32_t kCullViewFlagAngularCull = 1u << 1;
+inline constexpr uint32_t kCullViewFlagHasDrawGroup = 1u << 2;
+inline constexpr uint32_t kCullViewFlagFilterLocalBit0 = 1u << 3;
+inline constexpr uint32_t kCullViewFlagSkipMixed = 1u << 4;
+
+/// Computes indirect draw bucket index in `[0..3]`:
+///   0 = u16 + CullBack, 1 = u16 + CullNone, 2 = u32 + CullBack, 3 = u32 + CullNone.
+[[nodiscard]] constexpr uint8_t ComputeShadowMdiBucket(bool is_u32_index, bool is_cull_none) noexcept {
+    return static_cast<uint8_t>((is_u32_index ? 2u : 0u) | (is_cull_none ? 1u : 0u));
+}
+
+/// Packs per-entity live state into a compact uint32_t word for GPU compute culling:
+///   - bits [0..1]: resolved active LOD (`0, 1, 2`) — strictly 1 LOD per entity (never double-drawn)
+///   - bit 2: `is_active` (`1` = visible & stationary; `0` = hidden / broken / moving -> 0-frame disable)
+///   - bits [8..31]: `entity_gen` (24-bit generation tag)
+[[nodiscard]] constexpr uint32_t PackEntityLiveState(bool is_active, uint8_t resolved_lod,
+                                                     uint32_t entity_gen = 0u) noexcept {
+    const uint32_t lod_clamped = (resolved_lod <= 2u) ? static_cast<uint32_t>(resolved_lod) : 2u;
+    const uint32_t active_bit = is_active ? 0x4u : 0u;
+    return lod_clamped | active_bit | ((entity_gen & 0x00FFFFFFu) << 8u);
+}
+
+[[nodiscard]] constexpr bool UnpackEntityActive(uint32_t packed) noexcept {
+    return (packed & 0x4u) != 0u;
+}
+
+[[nodiscard]] constexpr uint8_t UnpackEntityLod(uint32_t packed) noexcept {
+    return static_cast<uint8_t>(packed & 0x3u);
+}
+
+/// Exact match to `sub_21cfb30` (0x21d3c0b) LOD resolution against `model->lodBitmask`:
+/// falls back to highest lower LOD bit present if `requested_lod` bit is absent.
+[[nodiscard]] constexpr uint8_t ResolveModelLod(uint8_t requested_lod,
+                                                uint32_t lod_bitmask) noexcept {
+    const uint32_t req = (requested_lod <= 2u) ? static_cast<uint32_t>(requested_lod) : 2u;
+    if (req == 0u || ((lod_bitmask >> req) & 1u) != 0u) {
+        return static_cast<uint8_t>(req);
+    }
+    for (uint32_t probe = req; probe > 0u; --probe) {
+        const uint32_t cand = probe - 1u;
+        if (((lod_bitmask >> cand) & 1u) != 0u) {
+            return static_cast<uint8_t>(cand);
+        }
+    }
+    return 0u;
+}
+
+// ============================================================================
+// GPU SSBO / UBO Layouts (Hot/Cold SoA by `mesh_id`, scalarBlockLayout / std430)
+// ============================================================================
+
+/// Hot per-submesh geometry descriptor (64 B = 1 cache line).
+/// Consumed directly by `shadow_cull.comp`, `shadow_mdi.vert`, and future Tier 2 `gbuf_hiz_cull.comp`.
+struct alignas(16) GpuStaticMeshHot {
+    uint64_t vb_bda{0};             // +0x00: DirectImmutableBuf VkDeviceAddress + vb_byte_off (0 extra VB VRAM)
+    uint32_t mega_ib_first_idx{0};  // +0x08: Offset (in indices) inside StaticIndexMegaBuffer (u16 or u32 pool)
+    uint32_t index_count{0};        // +0x0c: TriangleList index count
+    int32_t vertex_offset{0};       // +0x10: Base vertex (`sharedBaseVertex` / `vbEntry+0x6c`)
+    uint16_t vb_stride{0};          // +0x14: Vertex stride in bytes (e.g. 28/32/36/40/44)
+    uint16_t pos_offset{0};         // +0x16: Position byte offset (`0` for R32G32B32_SFLOAT)
+    uint16_t flags{0};              // +0x18: `kMeshFlag*` bitmask
+    uint8_t lod_level{0};           // +0x1a: FLVER FaceSet LOD (`0, 1, 2`)
+    uint8_t bucket_id{0};           // +0x1b: `ComputeShadowMdiBucket(u32, cull_none)` in `[0..3]`
+    uint32_t chunk_gen{0};          // +0x1c: Monotonic generation bumped on `DirectBuffers` VA retirement
+    float local_sphere[4]{0, 0, 0, 0}; // +0x20: Local-space bounding sphere `(cx, cy, cz, r)`
+    uint32_t submesh_idx{0};        // +0x30: Submesh index inside parent `GXModelMeshResource`
+    uint32_t model_uid{0};          // +0x34: Dense parent model UID
+    uint32_t reserved0{0};          // +0x38: Reserved for future Tier 2 fast bucket tag
+    uint32_t reserved1{0};          // +0x3c: Reserved
+};
+static_assert(sizeof(GpuStaticMeshHot) == 64u, "GpuStaticMeshHot must be exactly 64 bytes");
+static_assert(offsetof(GpuStaticMeshHot, vb_bda) == 0x00u);
+static_assert(offsetof(GpuStaticMeshHot, mega_ib_first_idx) == 0x08u);
+static_assert(offsetof(GpuStaticMeshHot, index_count) == 0x0cu);
+static_assert(offsetof(GpuStaticMeshHot, vertex_offset) == 0x10u);
+static_assert(offsetof(GpuStaticMeshHot, vb_stride) == 0x14u);
+static_assert(offsetof(GpuStaticMeshHot, pos_offset) == 0x16u);
+static_assert(offsetof(GpuStaticMeshHot, flags) == 0x18u);
+static_assert(offsetof(GpuStaticMeshHot, lod_level) == 0x1au);
+static_assert(offsetof(GpuStaticMeshHot, bucket_id) == 0x1bu);
+static_assert(offsetof(GpuStaticMeshHot, chunk_gen) == 0x1cu);
+static_assert(offsetof(GpuStaticMeshHot, local_sphere) == 0x20u);
+
+/// Cold per-submesh descriptor (64 B, parallel SoA array indexed by `mesh_id`).
+/// Never read by Tier 1 shadow culling/vertex shaders; powers Tier 2 Static G-Buffer & Stage 2 RT BLAS.
+struct alignas(16) GpuStaticMeshCold {
+    uint64_t ib_bda{0};             // +0x00: Original DirectImmutableBuf IB VkDeviceAddress (for Stage 2 RT BLAS)
+    uint64_t vb2_bda{0};            // +0x08: Optional 2nd VB stream VkDeviceAddress (for Tier 2 multi-stream FLVERs)
+    uint32_t max_vertex{0};         // +0x10: `vbEntry+0x7c` vertexCount (for VkAccelerationStructureGeometryTrianglesDataKHR)
+    uint16_t vb2_stride{0};         // +0x14: Optional 2nd VB stream stride
+    uint16_t normal_offset{0};      // +0x16: Compressed normal offset (Tier 2 G-Buffer & RT Shadow Terminator)
+    uint16_t tangent_offset{0};     // +0x18: Compressed tangent offset (Tier 2)
+    uint16_t uv0_offset{0};         // +0x1a: UV0 offset (Tier 2 / future alpha-cutout)
+    uint16_t uv1_offset{0};         // +0x1c: UV1 / lightmap UV offset (Tier 2)
+    uint8_t normal_fmt{0};          // +0x1e: FLVER compressed normal format ID
+    uint8_t uv_fmt{0};              // +0x1f: FLVER compressed UV format ID
+    uint32_t pso_bucket_id{0};      // +0x20: Tier 2 Static G-Buffer PSO bucket ID
+    uint32_t material_id{0};        // +0x24: Tier 2 Bindless material table index (`Set 2`)
+    uint32_t blas_id{0};            // +0x28: Stage 2 compacted static `VkAccelerationStructureKHR` handle index
+    uint32_t ib_first_idx_orig{0};  // +0x2c: Original `startIndex` inside `ib_bda`
+    uint32_t flver_mat_flags{0};    // +0x30: Raw `GXFlverMaterial` (`resolvedMat + 0x18`) classification flags
+    uint32_t chunk_gen{0};          // +0x34: Matching generation counter
+    uint64_t reserved{0};           // +0x38: Padding to 64 B
+};
+static_assert(sizeof(GpuStaticMeshCold) == 64u, "GpuStaticMeshCold must be exactly 64 bytes");
+static_assert(offsetof(GpuStaticMeshCold, ib_bda) == 0x00u);
+static_assert(offsetof(GpuStaticMeshCold, vb2_bda) == 0x08u);
+static_assert(offsetof(GpuStaticMeshCold, max_vertex) == 0x10u);
+static_assert(offsetof(GpuStaticMeshCold, pso_bucket_id) == 0x20u);
+static_assert(offsetof(GpuStaticMeshCold, material_id) == 0x24u);
+static_assert(offsetof(GpuStaticMeshCold, blas_id) == 0x28u);
+
+/// Placed static world instance descriptor (128 B = 2 cache lines).
+/// `world_row0..2` uses exact 3x4 row-major world transform matching `VkTransformMatrixKHR`.
+struct alignas(16) GpuStaticInstance {
+    float world_row0[4]{1, 0, 0, 0};    // +0x00: World 3x4 row 0 (X)
+    float world_row1[4]{0, 1, 0, 0};    // +0x10: World 3x4 row 1 (Y)
+    float world_row2[4]{0, 0, 1, 0};    // +0x20: World 3x4 row 2 (Z)
+    float sphere_xyz_r[4]{0, 0, 0, 0};  // +0x30: World bounding sphere `(cx, cy, cz, r)`
+    float aabb_min[3]{0, 0, 0};         // +0x40: Tight world AABB min (exact frustum & Tier 2 Hi-Z)
+    uint32_t mesh_id{kInvalidMeshId};   // +0x4c: Index into `GpuStaticMeshHot[]` / `GpuStaticMeshCold[]`
+    float aabb_max[3]{0, 0, 0};         // +0x50: Tight world AABB max
+    uint32_t flags{0};                  // +0x5c: `kInstFlag*` bitmask
+    uint64_t draw_mask64{0};            // +0x60: Entity `drawMask64` (`+0x20`)
+    uint32_t draw_group_slot{0};        // +0x68: Interned index into `GpuDrawGroupEntry[]` (`0` = always visible)
+    uint32_t entity_slot{0};            // +0x6c: Index into `EntityLiveState[]` (active + single-LOD check)
+    uint32_t chunk_gen{0};              // +0x70: Generation tag matching `GpuStaticMeshHot::chunk_gen`
+    uint32_t lod_level{0};              // +0x74: Pre-copied `GpuStaticMeshHot::lod_level` (`0, 1, 2`)
+    uint32_t bucket_id{0};              // +0x78: Pre-copied `GpuStaticMeshHot::bucket_id` (`0..3`)
+    uint32_t entity_gen{0};             // +0x7c: Generation tag matching `EntityLiveState` bits `[8..31]`
+};
+static_assert(sizeof(GpuStaticInstance) == 128u, "GpuStaticInstance must be exactly 128 bytes");
+static_assert(offsetof(GpuStaticInstance, world_row0) == 0x00u);
+static_assert(offsetof(GpuStaticInstance, sphere_xyz_r) == 0x30u);
+static_assert(offsetof(GpuStaticInstance, aabb_min) == 0x40u);
+static_assert(offsetof(GpuStaticInstance, mesh_id) == 0x4cu);
+static_assert(offsetof(GpuStaticInstance, aabb_max) == 0x50u);
+static_assert(offsetof(GpuStaticInstance, flags) == 0x5cu);
+static_assert(offsetof(GpuStaticInstance, draw_mask64) == 0x60u);
+static_assert(offsetof(GpuStaticInstance, draw_group_slot) == 0x68u);
+static_assert(offsetof(GpuStaticInstance, entity_slot) == 0x6cu);
+static_assert(offsetof(GpuStaticInstance, chunk_gen) == 0x70u);
+static_assert(offsetof(GpuStaticInstance, lod_level) == 0x74u);
+static_assert(offsetof(GpuStaticInstance, bucket_id) == 0x78u);
+static_assert(offsetof(GpuStaticInstance, entity_gen) == 0x7cu);
+
+/// Interned 256-bit Bloodborne `mapDrawGroup[8]` room/area visibility mask (32 B).
+struct alignas(16) GpuDrawGroupEntry {
+    uint32_t words[8]{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                      0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+};
+static_assert(sizeof(GpuDrawGroupEntry) == 32u, "GpuDrawGroupEntry must be 32 bytes");
+
+/// Batched culling view input for `shadow_cull.comp` (`CullView[N]`, 176 B).
+/// One compute dispatch culls up to `kMaxCullViewsPerBatch` views (e.g. 6 cubemap faces or 4 CSM cascades).
+struct alignas(16) GpuShadowCullView {
+    float frustum_planes[6][4]{};      // +0x00 (96 B): 6 inward-pointing world frustum planes
+    float light_pos_range[4]{};        // +0x60 (16 B): xyz = light world pos, w = range (<= 0 for ortho CSM)
+    uint32_t active_draw_group[8]{};   // +0x70 (32 B): 256-bit active Map DrawGroup mask
+    uint64_t vis_mask64{0};            // +0x90 (8 B):  Bloodborne dual-32-bit pass visMask64
+    uint32_t view_flags{0};            // +0x98 (4 B):  `kCullViewFlag*`
+    float min_angular_rad{0.0f};       // +0x9c (4 B):  Conservative sub-texel cull threshold (0 on 512px/CSM)
+    uint32_t max_draws_per_bucket{0};  // +0xa0 (4 B):  Capacity clamp per `(view, bucket)`
+    uint32_t output_view_idx{0};       // +0xa4 (4 B):  View slot index `[0 .. view_count-1]` in batch buffers
+    float local_cull_scale_sq{0.0f};   // +0xa8 (4 B):  Matches `tc.localCullScaleSq` when `FilterLocalBit0` set
+    uint32_t pad_ac{0};                // +0xac (4 B)
+};
+static_assert(sizeof(GpuShadowCullView) == 176u, "GpuShadowCullView must be 176 bytes");
+
+/// Combined CPU 1 -> CPU 3 view submission POD (272 B): culling view + camera-relative ViewProj.
+struct alignas(16) ShadowMdiViewSubmit {
+    GpuShadowCullView cull{};     // +0x00 (176 B)
+    float vp_row0[4]{};           // +0xB0 (16 B): camera-relative ViewProj row 0
+    float vp_row1[4]{};           // +0xC0 (16 B): camera-relative ViewProj row 1
+    float vp_row2[4]{};           // +0xD0 (16 B): camera-relative ViewProj row 2
+    float vp_row3[4]{};           // +0xE0 (16 B): proj row 3
+    float eye_inv_far[4]{};       // +0xF0 (16 B): xyz = eye/light world pos, w = 1.0 / farZ
+    uint32_t viewport_dim{512u};  // +0x100
+    uint32_t pass_kind{0u};       // +0x104: 0 = LocalShadow (VSM/PCSS), 1 = CSM Depth-Only
+    float depth_bias_const{0.0f}; // +0x108
+    float depth_bias_slope{0.0f}; // +0x10C
+};
+static_assert(sizeof(ShadowMdiViewSubmit) == 272u, "ShadowMdiViewSubmit must be exactly 272 bytes");
+static_assert(offsetof(ShadowMdiViewSubmit, vp_row0) == 0xB0u);
+static_assert(offsetof(ShadowMdiViewSubmit, eye_inv_far) == 0xF0u);
+static_assert(offsetof(ShadowMdiViewSubmit, viewport_dim) == 0x100u);
+
+/// Exact layout match for `VkDrawIndexedIndirectCommand` (20 B).
+struct GpuIndirectDrawCmd {
+    uint32_t index_count{0};
+    uint32_t instance_count{0};
+    uint32_t first_index{0};
+    int32_t vertex_offset{0};
+    uint32_t first_instance{0};
+};
+static_assert(sizeof(GpuIndirectDrawCmd) == 20u, "GpuIndirectDrawCmd must match VkDrawIndexedIndirectCommand");
+
+// ============================================================================
+// CPU 1 (`dantelion_gx`) -> CPU 3 (`GpuStaticMeshRegistry`) Registration PODs
+// ============================================================================
+
+struct StaticSubmeshRegDesc {
+    uint64_t vb_va{0};             ///< Guest GPU VA of primary VB (`vbGpuObj->gpuBaseAddr + byteOff`)
+    uint64_t vb2_va{0};            ///< Guest GPU VA of optional 2nd VB stream (for Tier 2)
+    uint64_t ib_va{0};             ///< Guest GPU VA of IB (`ibGpuObj->gpuBaseAddr`)
+    uint32_t ib_first_idx{0};      ///< `baseStartIndex + subStartIndex` inside `ib_va`
+    uint32_t index_count{0};       ///< TriangleList index count
+    int32_t vertex_offset{0};      ///< Base vertex (`sharedBaseVertex` / `vbEntry+0x6c`)
+    uint32_t max_vertex{0};        ///< `vbEntry+0x7c` vertex count (for RT BLAS)
+    uint32_t submesh_idx{0};       ///< Submesh index inside parent `GXModelMeshResource`
+    uint32_t flver_mat_flags{0};   ///< Raw `resolvedMat + 0x18` flags
+    uint16_t vb_stride{0};         ///< Primary VB stride in bytes
+    uint16_t vb2_stride{0};        ///< Optional 2nd VB stride in bytes
+    uint16_t pos_offset{0};        ///< Position byte offset (`0` for Float3)
+    uint16_t normal_offset{0};     ///< Compressed normal byte offset (Tier 2 & RT)
+    uint16_t tangent_offset{0};    ///< Compressed tangent byte offset (Tier 2)
+    uint16_t uv0_offset{0};        ///< UV0 byte offset (Tier 2)
+    uint16_t uv1_offset{0};        ///< UV1 byte offset (Tier 2)
+    uint8_t normal_fmt{0};         ///< Compressed normal format ID
+    uint8_t uv_fmt{0};             ///< Compressed UV format ID
+    uint8_t lod_level{0};          ///< FLVER FaceSet LOD (`0, 1, 2`)
+    uint8_t is_u32_index{0};       ///< 0 = R16_UINT (`0x39`), 1 = R32_UINT (`0x2a`)
+    uint8_t cull_mode{2};          ///< 0 = CullNone, 1 = CullFront, 2 = CullBack
+    uint8_t is_alpha_test{0};      ///< 1 if cutout/alpha-test material
+    uint8_t is_shadow_caster{1};   ///< 1 if shadow permutation exists
+    uint8_t has_custom_world{0};   ///< 1 if rigid singleBone != rootSlot uses custom_world_row0..2
+    float local_aabb_min[3]{0, 0, 0};
+    float local_aabb_max[3]{0, 0, 0};
+    float custom_world_row0[4]{1, 0, 0, 0};
+    float custom_world_row1[4]{0, 1, 0, 0};
+    float custom_world_row2[4]{0, 0, 1, 0};
+};
+
+struct StaticEntityRegHeader {
+    uint64_t node_ptr{0};          ///< Guest `pNode` identity (`SprjFD4ModelDispEntity` / `MapClusterA/B`)
+    uint64_t model_res_ptr{0};     ///< Guest `GXModelMeshResource*`
+    uint64_t draw_mask64{0};       ///< Entity `drawMask64` (`+0x20`)
+    uint32_t draw_group[8]{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                           0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    float world_row0[4]{1, 0, 0, 0};
+    float world_row1[4]{0, 1, 0, 0};
+    float world_row2[4]{0, 0, 1, 0};
+    float world_aabb_min[3]{0, 0, 0};
+    float world_aabb_max[3]{0, 0, 0};
+    uint32_t entity_slot{kInvalidEntitySlot};
+    uint32_t entity_gen{0};
+    uint32_t entity_flags{0};      ///< `kInstFlag*`
+    uint32_t lod_bitmask{1u};      ///< `model->lodBitmask` (`+0xb4`)
+    uint8_t entity_class{0};       ///< `StaticEntityClass`
+    uint8_t initial_lod{0};        ///< Resolved initial LOD (`0, 1, 2`)
+    uint16_t fallback_submesh_count{0};
+    uint16_t total_submesh_count{0};
+    uint16_t wind_or_skin_submeshes{0};
+};
+
+[[nodiscard]] inline bool TransformLocalAabbToWorld(const float row0[4], const float row1[4],
+                                                    const float row2[4], const float lmin[3],
+                                                    const float lmax[3], float out_min[3],
+                                                    float out_max[3]) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(lmin[i]) || !std::isfinite(lmax[i]) || lmax[i] < lmin[i]) {
+            return false;
+        }
+    }
+    if (lmax[0] == lmin[0] && lmax[1] == lmin[1] && lmax[2] == lmin[2]) {
+        return false; // Empty/unpopulated local AABB -> caller falls back to entity world AABB
+    }
+    const float cx = 0.5f * (lmin[0] + lmax[0]);
+    const float cy = 0.5f * (lmin[1] + lmax[1]);
+    const float cz = 0.5f * (lmin[2] + lmax[2]);
+    const float ex = 0.5f * (lmax[0] - lmin[0]);
+    const float ey = 0.5f * (lmax[1] - lmin[1]);
+    const float ez = 0.5f * (lmax[2] - lmin[2]);
+    const float* rows[3] = {row0, row1, row2};
+    for (int i = 0; i < 3; ++i) {
+        const float* r = rows[i];
+        const float wc = r[0] * cx + r[1] * cy + r[2] * cz + r[3];
+        const float we = std::fabs(r[0]) * ex + std::fabs(r[1]) * ey + std::fabs(r[2]) * ez;
+        if (!std::isfinite(wc) || !std::isfinite(we)) {
+            return false;
+        }
+        out_min[i] = wc - we;
+        out_max[i] = wc + we;
+    }
+    return true;
+}
+
+// ============================================================================
+// Pure CPU Coalescing Index Arena Sub-Allocator with `gpu_timeline` Quarantine
+// ============================================================================
+
+class IndexArenaAllocator {
+public:
+    struct Allocation {
+        uint32_t first_index{0};
+        uint32_t count{0};
+        [[nodiscard]] explicit operator bool() const noexcept {
+            return count != 0u;
+        }
+    };
+
+    IndexArenaAllocator() = default;
+    explicit IndexArenaAllocator(uint32_t total_capacity_indices) {
+        Reset(total_capacity_indices);
+    }
+
+    void Reset(uint32_t total_capacity_indices) {
+        capacity_ = total_capacity_indices;
+        used_ = 0u;
+        quarantined_ = 0u;
+        reclaimed_slices_ = 0u;
+        free_blocks_.clear();
+        pending_frees_.clear();
+        if (total_capacity_indices > 0u) {
+            free_blocks_.push_back({0u, total_capacity_indices});
+        }
+    }
+
+    [[nodiscard]] Allocation Allocate(uint32_t count, uint32_t alignment = 1u) {
+        if (count == 0u || free_blocks_.empty()) {
+            return {};
+        }
+        const uint32_t align = (alignment == 0u) ? 1u : alignment;
+        // First-fit with alignment handling; fast and low-fragmentation when coalesced on reclaim.
+        for (size_t i = 0; i < free_blocks_.size(); ++i) {
+            const Block blk = free_blocks_[i];
+            const uint32_t aligned_start = AlignUp(blk.offset, align);
+            if (aligned_start < blk.offset) {
+                continue; // overflow guard
+            }
+            const uint32_t pad = aligned_start - blk.offset;
+            if (blk.count < pad || (blk.count - pad) < count) {
+                continue;
+            }
+            const uint32_t tail_start = aligned_start + count;
+            const uint32_t tail_count = (blk.offset + blk.count) - tail_start;
+
+            if (pad > 0u && tail_count > 0u) {
+                free_blocks_[i].count = pad;
+                free_blocks_.insert(free_blocks_.begin() + static_cast<std::ptrdiff_t>(i + 1u),
+                                    Block{tail_start, tail_count});
+            } else if (pad > 0u) {
+                free_blocks_[i].count = pad;
+            } else if (tail_count > 0u) {
+                free_blocks_[i] = Block{tail_start, tail_count};
+            } else {
+                free_blocks_.erase(free_blocks_.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+            used_ += count;
+            return Allocation{aligned_start, count};
+        }
+        return {};
+    }
+
+    /// Defers freeing `[first_index, first_index + count)` strictly until `retire_tick` completes on GPU.
+    void DeferFree(uint32_t first_index, uint32_t count, uint64_t retire_tick) {
+        if (count == 0u) {
+            return;
+        }
+        if (used_ >= count) {
+            used_ -= count;
+        } else {
+            used_ = 0u;
+        }
+        quarantined_ += count;
+        pending_frees_.push_back(PendingFree{retire_tick, first_index, count});
+    }
+
+    /// Reclaims all quarantined slices whose GPU timeline tick satisfies `is_free(retire_tick)`.
+    template <typename IsFreeFn>
+    uint32_t Reclaim(IsFreeFn&& is_free) {
+        uint32_t reclaimed_now = 0u;
+        while (!pending_frees_.empty() && is_free(pending_frees_.front().retire_tick)) {
+            const PendingFree pf = pending_frees_.front();
+            pending_frees_.pop_front();
+            if (quarantined_ >= pf.count) {
+                quarantined_ -= pf.count;
+            } else {
+                quarantined_ = 0u;
+            }
+            InsertAndCoalesce(pf.first_index, pf.count);
+            ++reclaimed_now;
+            ++reclaimed_slices_;
+        }
+        return reclaimed_now;
+    }
+
+    [[nodiscard]] uint32_t Capacity() const noexcept {
+        return capacity_;
+    }
+    [[nodiscard]] uint32_t UsedIndices() const noexcept {
+        return used_;
+    }
+    [[nodiscard]] uint32_t QuarantinedIndices() const noexcept {
+        return quarantined_;
+    }
+    [[nodiscard]] uint32_t FreeIndices() const noexcept {
+        return (capacity_ >= used_ + quarantined_) ? (capacity_ - used_ - quarantined_) : 0u;
+    }
+    [[nodiscard]] size_t FreeBlockCount() const noexcept {
+        return free_blocks_.size();
+    }
+    [[nodiscard]] uint64_t TotalReclaimedSlices() const noexcept {
+        return reclaimed_slices_;
+    }
+
+private:
+    struct Block {
+        uint32_t offset{0};
+        uint32_t count{0};
+    };
+
+    struct PendingFree {
+        uint64_t retire_tick{0};
+        uint32_t first_index{0};
+        uint32_t count{0};
+    };
+
+    static constexpr uint32_t AlignUp(uint32_t v, uint32_t align) noexcept {
+        return ((v + align - 1u) / align) * align;
+    }
+
+    void InsertAndCoalesce(uint32_t offset, uint32_t count) {
+        auto it = std::lower_bound(
+            free_blocks_.begin(), free_blocks_.end(), offset,
+            [](const Block& b, uint32_t off) noexcept { return b.offset < off; });
+        it = free_blocks_.insert(it, Block{offset, count});
+        // Merge with next block if contiguous.
+        if (auto next = it + 1; next != free_blocks_.end() && it->offset + it->count == next->offset) {
+            it->count += next->count;
+            free_blocks_.erase(next);
+        }
+        // Merge with previous block if contiguous.
+        if (it != free_blocks_.begin()) {
+            auto prev = it - 1;
+            if (prev->offset + prev->count == it->offset) {
+                prev->count += it->count;
+                free_blocks_.erase(it);
+            }
+        }
+    }
+
+    uint32_t capacity_{0};
+    uint32_t used_{0};
+    uint32_t quarantined_{0};
+    uint64_t reclaimed_slices_{0};
+    std::vector<Block> free_blocks_;
+    std::deque<PendingFree> pending_frees_;
+};
+
+} // namespace Vulkan

@@ -2031,6 +2031,19 @@ __attribute__((visibility("hidden"))) void gx_csm_dyn_redirect_cb(
     bb_gx_emit_csm_dyn_redirect(pRenderCtx, enableU64 != 0ULL);
 }
 
+// Render-Thread callback executed at (0, 4) strictly after sub_eacb30 op=0/op=1 and before
+// fallback static / dynamic draws on CSM cascades (Q0..Q3): enqueues cascade into frame batch
+// and emits Op::ShadowMdiDraw.
+__attribute__((visibility("hidden"))) void gx_csm_shadow_mdi_draw_cb(
+    void* pRenderCtx, uint64_t packedCsmCascade, uint64_t visMask64) noexcept {
+    bb_gx_emit_csm_shadow_mdi_draw(pRenderCtx, packedCsmCascade, visMask64);
+}
+
+__attribute__((visibility("hidden"))) void gx_csm_shadow_mdi_skip_end_cb(
+    void* pRenderCtx, uint64_t unused0, uint64_t unused1) noexcept {
+    bb_gx_end_shadow_mdi_skip(pRenderCtx, unused0, unused1);
+}
+
 static inline void emitCsmSetupPacket(uint8_t* passCtx,
                                       const void* pArmDepthTarget,
                                       uint32_t packedMasks) noexcept {
@@ -2119,6 +2132,105 @@ static inline void emitCsmDynRedirectPacket(uint8_t* passCtx,
         uint8_t* pSlot = pPkt + pPkt[1] + 4;
         *reinterpret_cast<uint64_t*>(pSlot)        = reinterpret_cast<uintptr_t>(&gx_csm_dyn_redirect_cb);
         *reinterpret_cast<uint64_t*>(pSlot + 0x08) = enable ? 1ULL : 0ULL;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = 0ULL;
+        passCtx[0x400] = 0;
+        passCtx[0x403] = 0;
+        passCtx[0x402] = 0;
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+    } else {
+        passCtx[0x400] = 0;
+        passCtx[0x403] = 0;
+        passCtx[0x402] = 0;
+        if (bFlag == 0) {
+            sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
+}
+
+static inline void emitCsmShadowMdiDrawPacket(uint8_t* passCtx,
+                                              uint32_t subPass,
+                                              uint32_t phase,
+                                              void* pCsmMgr,
+                                              uint32_t cascadeIdx,
+                                              uint64_t visMask64) noexcept {
+    // Serial main-loop packet (bFlag1 = 0, bFlag0 = 0): executes strictly at (subPass=0, phase=4)
+    // right after sub_eacb30 op=0 (0, 1) and op=1 (0, 3) and strictly before sub_2294570 (0, 5)
+    // and all fallback static / dynamic draws.
+    passCtx[0x400] = 1;
+    passCtx[0x401] = 1;
+    passCtx[0x402] = 0;
+    passCtx[0x403] = 0;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
+
+    uint8_t* pPkt = static_cast<uint8_t*>(
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 4, 0x18, 4));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0) {
+            CmdPacketHeader hdr{};
+            hdr.packedWord = packCmdQueueHeader(*reinterpret_cast<uint64_t*>(passCtx + 0x110),
+                                                *reinterpret_cast<uint64_t*>(passCtx + 0x118));
+            uint8_t bFlag403 = passCtx[0x403];
+            hdr.bFlag0 = (bFlag403 != 0) ? 0 : (passCtx[0x402] != 0 ? 1 : 0);
+            hdr.bFlag1 = bFlag403;
+            hdr.pPayload = pPkt;
+            sub_2289ca0(*reinterpret_cast<void**>(passCtx + 0x450), &hdr);
+            passCtx[0x401] = 0;
+        }
+        const uint64_t packedCsmCascade =
+            (reinterpret_cast<uintptr_t>(pCsmMgr) & ~0xFULL) | static_cast<uint64_t>(cascadeIdx & 3u);
+        uint8_t* pSlot = pPkt + pPkt[1] + 4;
+        *reinterpret_cast<uint64_t*>(pSlot)        = reinterpret_cast<uintptr_t>(&gx_csm_shadow_mdi_draw_cb);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = packedCsmCascade;
+        *reinterpret_cast<uint64_t*>(pSlot + 0x10) = visMask64;
+        passCtx[0x400] = 0;
+        passCtx[0x403] = 0;
+        passCtx[0x402] = 0;
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+    } else {
+        passCtx[0x400] = 0;
+        passCtx[0x403] = 0;
+        passCtx[0x402] = 0;
+        if (bFlag == 0) {
+            sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 0xff, 0, 4);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = 0;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = 0;
+}
+
+static inline void emitCsmShadowMdiSkipEndPacket(uint8_t* passCtx,
+                                                 uint32_t subPass,
+                                                 uint32_t phase,
+                                                 bool clearPass) noexcept {
+    passCtx[0x400] = 1;
+    passCtx[0x401] = 1;
+    passCtx[0x402] = 0;
+    passCtx[0x403] = 0; // Serial main-loop barrier packet
+    *reinterpret_cast<uint32_t*>(passCtx + 0x118) = subPass;
+    *reinterpret_cast<uint32_t*>(passCtx + 0x11c) = phase;
+
+    uint8_t* pPkt = static_cast<uint8_t*>(
+        sub_2289bb0(*reinterpret_cast<void**>(passCtx + 0x450), 4, 0x18, 4));
+    const uint8_t bFlag = passCtx[0x401];
+    if (pPkt != nullptr) {
+        if (bFlag != 0) {
+            CmdPacketHeader hdr{};
+            hdr.packedWord = packCmdQueueHeader(*reinterpret_cast<uint64_t*>(passCtx + 0x110),
+                                                *reinterpret_cast<uint64_t*>(passCtx + 0x118));
+            uint8_t bFlag403 = passCtx[0x403];
+            hdr.bFlag0 = (bFlag403 != 0) ? 0 : (passCtx[0x402] != 0 ? 1 : 0);
+            hdr.bFlag1 = bFlag403;
+            hdr.pPayload = pPkt;
+            sub_2289ca0(*reinterpret_cast<void**>(passCtx + 0x450), &hdr);
+            passCtx[0x401] = 0;
+        }
+        uint8_t* pSlot = pPkt + pPkt[1] + 4;
+        *reinterpret_cast<uint64_t*>(pSlot)        = reinterpret_cast<uintptr_t>(&gx_csm_shadow_mdi_skip_end_cb);
+        *reinterpret_cast<uint64_t*>(pSlot + 0x08) = clearPass ? 1ULL : 0ULL;
         *reinterpret_cast<uint64_t*>(pSlot + 0x10) = 0ULL;
         passCtx[0x400] = 0;
         passCtx[0x403] = 0;
@@ -2326,13 +2438,30 @@ void sub_229cb70(void* pSelf, void* pRenderDevHolder, const void* pCamera,
                 // on [pRenderCtx + 0x730], and strictly precedes sub_2294570 (0, 5) and all draws.
                 emitCsmDynRedirectPacket(passCtx, 0u, 4u, true);
             }
-            if (filterMode != gx_csm::kCsmFilterFull) {
-                bb_gx_begin_csm_scene_filter(passCtx, filterMode, cascadeIdx);
+            const uint32_t mdiMode = (viewIdx == 0u) ? gx_direct_vk::GpuShadowMdiMode() : 0u;
+            const bool csmMdiPass = (mdiMode != 0u) && !redirectToDynAtlas &&
+                                    (filterMode == gx_csm::kCsmFilterFull ||
+                                     filterMode == gx_csm::kCsmFilterStaticOnly);
+            const uint32_t effFilterMode =
+                (csmMdiPass && filterMode == gx_csm::kCsmFilterFull) ? gx_csm::kCsmFilterFullMdi
+                                                                     : filterMode;
+            if (effFilterMode != gx_csm::kCsmFilterFull) {
+                bb_gx_begin_csm_scene_filter(passCtx, effFilterMode, cascadeIdx);
             }
             void* vtbl = *reinterpret_cast<void**>(pArg4);
             (*reinterpret_cast<void (**)(void*, void*)>(vtbl))(pArg4, passCtx);
-            if (filterMode != gx_csm::kCsmFilterFull) {
+            if (effFilterMode != gx_csm::kCsmFilterFull) {
                 bb_gx_end_csm_scene_filter();
+            }
+            if (mdiMode == 1u) {
+                const uint64_t visMask = csmMdiPass ? bb_gx_get_csm_last_vis_mask(cascadeIdx) : 0ULL;
+                if (csmMdiPass && visMask != 0ULL) {
+                    emitCsmShadowMdiDrawPacket(passCtx, 0u, 4u, pCsmMgr, cascadeIdx, visMask);
+                    emitCsmShadowMdiSkipEndPacket(passCtx, 0x3fu, 0u, /*clearPass=*/false);
+                } else {
+                    // Non-MDI CSM pass (DynamicOnly / DynamicOverlay / empty): clear per-passId skip before draws.
+                    emitCsmShadowMdiSkipEndPacket(passCtx, 0u, 4u, /*clearPass=*/true);
+                }
             }
             if (redirectToDynAtlas) {
                 // Phase 2 at subPass=0x3f strictly follows all draws and precedes sub_eacb30 op=2

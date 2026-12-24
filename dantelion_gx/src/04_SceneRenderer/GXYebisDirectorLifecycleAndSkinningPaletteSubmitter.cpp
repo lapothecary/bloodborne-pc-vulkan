@@ -40,6 +40,7 @@
 #include <cstring>
 #include <immintrin.h>
 #include "gx_adhoc_opt.h"
+#include "gx_csm_shadow_layout.h"
 #include "gx_direct_vulkan.h"
 
 namespace GX {
@@ -2930,8 +2931,44 @@ uint32_t sub_21cfb30(
     uint64_t cyc_pass_hook = 0ULL;
     uint64_t cyc_submit = 0ULL;
 
+    // Triple-locked Render-Thread MixedMdi opaque-submesh skip (sealed from eboot.bin 0x22530a2..0x22530cb,
+    // 0x225692f..0x22569b3, 0xecb543..0xecb575, 0x2254a51..0x2254a58):
+    //   1. ctxMask40 == 0x87 && ctx+0x1c in {2=CSM, 4=LocalVSM, 6=LocalPCSS} (mathematically excludes
+    //      G-Buffer 0x3e, Z-Prepass 0x3d [0x85], Reflections 0x36, Cubemap 0x37..0x3c, Velocity, Decals).
+    //   2. ctx+0x08 == pRenderCtx+0x440 && ctx+0xf8 == pRenderCtx+0x720 -> exact (viewIdx, passId, subPass).
+    //   3. g_rt_pass_mdi_max_subpass[rtPassId] != 0 && rtSubPass <= maxSp (race-free across parallel GXWorkers).
+    bool hasMdiSkip = false;
+    uint64_t mdiSkipLo = 0ULL;
+    uint64_t mdiSkipHi = 0ULL;
+    const uint32_t passMode = *reinterpret_cast<const uint32_t*>(ctx + 0x1c);
+    if (ctxMask40 == 0x87u && (passMode == 2u || passMode == 4u || passMode == 6u)) [[unlikely]] {
+        const auto* p08 = *reinterpret_cast<const uint8_t* const*>(ctx + 0x08);
+        const auto* pf8 = *reinterpret_cast<const uint8_t* const*>(ctx + 0xf8);
+        if (p08 != nullptr && pf8 == p08 + 0x2e0u) {
+            const uint8_t* pRenderCtx = p08 - 0x440u;
+            const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x110u);
+            const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x114u);
+            const uint32_t rtSubPass = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x118u);
+            if (rtViewIdx == 0u && rtPassId >= 1u && rtPassId <= 0x34u) {
+                const uint32_t maxSp = __atomic_load_n(
+                    &gx_csm::g_rt_pass_mdi_max_subpass[rtPassId], __ATOMIC_ACQUIRE);
+                if (maxSp != 0u && rtSubPass <= maxSp) {
+                    hasMdiSkip = gx_csm::LookupRtMixedSkipLockFree(modelRes, mdiSkipLo, mdiSkipHi);
+                }
+            }
+        }
+    }
+
+    uint64_t localMdiSkipped = 0ULL;
     uint8_t* const meshTable = *reinterpret_cast<uint8_t**>(model + 0xa8);
     for (int32_t meshIdx = 0; meshIdx < meshEntryCount; ++meshIdx) {
+        if (hasMdiSkip && static_cast<uint32_t>(meshIdx) < 128u) {
+            const uint64_t m = (meshIdx < 64) ? mdiSkipLo : mdiSkipHi;
+            if (((m >> (meshIdx & 63)) & 1ULL) != 0ULL) {
+                ++localMdiSkipped;
+                continue;
+            }
+        }
         uint8_t* meshEntry = meshTable + static_cast<std::size_t>(meshIdx) * 0x48u;
 
         uint32_t entryFlags = *reinterpret_cast<uint32_t*>(meshEntry + 0x10);
@@ -3121,6 +3158,10 @@ uint32_t sub_21cfb30(
         }
 
         modeFlag = *reinterpret_cast<uint32_t*>(ctx + 0x108);
+    }
+
+    if (localMdiSkipped != 0ULL) {
+        __atomic_fetch_add(&gx_csm::g_rt_mixed_submeshes_skipped, localMdiSkipped, __ATOMIC_RELAXED);
     }
 
     *reinterpret_cast<uint32_t*>(ctx + 0x18) = origLod;

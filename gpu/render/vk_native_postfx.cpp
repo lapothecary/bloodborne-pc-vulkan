@@ -934,7 +934,7 @@ bool NativePostFx::EnsureInit() {
 
     // 5d. Compute pipeline: Step 4 DoF Half-Res 24-Tap Vogel Disk Bokeh Gather.
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 3> bindings{{
             {.binding = 0,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
@@ -945,10 +945,6 @@ bool NativePostFx::EnsureInit() {
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
             {.binding = 2,
              .descriptorType = vk::DescriptorType::eStorageImage,
-             .descriptorCount = 1,
-             .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 3,
-             .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute},
         }};

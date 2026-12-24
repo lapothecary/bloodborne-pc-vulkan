@@ -48,6 +48,7 @@ namespace BbCp::DirectVk {
 struct NativePostProcessArgs;
 struct GenerateMipsSpdArgs;
 struct LocalShadowStaticOpArgs;
+struct ShadowMdiDrawArgs;
 }
 
 namespace Vulkan {
@@ -437,6 +438,7 @@ public:
     void DirectNativePostProcess(const BbCp::DirectVk::NativePostProcessArgs& args);
     void DirectGenerateMipsSpd(const BbCp::DirectVk::GenerateMipsSpdArgs& args);
     void DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStaticOpArgs& args);
+    void DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& args);
     void DirectUploadTextureSubresource(const DirectUploadTextureArgs& args);
     void DirectClearDepthStencil(const DirectClearDepthStencilArgs& args);
     /// bbport: whether FillBuffer/CopyBuffer into guest memory at `dst` may write it on the CPU
@@ -1965,6 +1967,8 @@ private:
     std::unique_ptr<class SsrSpdCompute> ssr_spd; ///< Phase 2 (v1.2.4): Compute SPD (LDS) for SSR glossy mips 1..5
     std::unique_ptr<class GpuTimestamps> timestamps;
     std::unique_ptr<class IndirectGuard> indirect_guard; ///< stage B only (lazily)
+    std::unique_ptr<class StaticMeshRegistry> static_mesh_registry; ///< GPU-Driven Tier 1/2 + RT foundation
+    std::unique_ptr<class VkShadowMdiPass> shadow_mdi_pass;         ///< GPU-Driven Tier 1 batched shadow MDI executor
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;
@@ -2013,13 +2017,26 @@ private:
         VideoCore::ImageId build_depth_id{};
         u32 build_depth_layer = 0u;
         bool load_active = false;
+        bool load_full = false;
         u32 load_slot = 0u;
         u32 load_dim = 0u;
         u64 load_cam_hash = 0ull;
         bool load_has_dyn = false;
         bool load_color_done = false;
+        VideoCore::ImageId face_color_id{};
+        u32 face_color_layer = 0u;
+        u32 face_color_dim = 0u;
     };
     LocalShadowStaticState local_shadow_static_state{};
+    struct ShadowMdiLastTarget {
+        VideoCore::ImageId id{};
+        u32 layer = 0u;
+        u32 dim = 0u;
+        bool valid = false;
+    };
+    ShadowMdiLastTarget shadow_mdi_last_color_{};
+    ShadowMdiLastTarget shadow_mdi_last_depth_{};
+    VideoCore::ImageId shadow_mdi_csm_atlas_id_{};
     bool TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_id, VideoCore::Image& image,
                                               const VideoCore::SubresourceRange& range);
 

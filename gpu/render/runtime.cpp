@@ -113,6 +113,10 @@ std::atomic<u64> g_ls_gpu_load_c_fail{0u};
 std::atomic<u64> g_ls_gpu_load_d_ok{0u};
 std::atomic<u64> g_ls_gpu_load_d_skip{0u};
 std::atomic<u64> g_ls_gpu_load_d_fail{0u};
+std::atomic<u64> g_ls_gpu_save_full_ok{0u};
+std::atomic<u64> g_ls_gpu_save_full_fail{0u};
+std::atomic<u64> g_ls_gpu_load_full_ok{0u};
+std::atomic<u64> g_ls_gpu_load_full_fail{0u};
 
 } // namespace
 
@@ -204,6 +208,13 @@ Runtime::~Runtime() {
         }
         slot = {};
     }
+    for (auto& slot : local_shadow_full_slots) {
+        if (slot.color_image) {
+            BbStats::vk_image_bytes.fetch_sub(slot.color_bytes, std::memory_order_relaxed);
+            vmaDestroyImage(instance.GetAllocator(), slot.color_image, slot.color_alloc);
+        }
+        slot = {};
+    }
 }
 
 bool Runtime::IsCsmStaticCacheLowVram() noexcept {
@@ -231,6 +242,10 @@ Runtime::LocalShadowGpuStats Runtime::GetLocalShadowGpuStats() noexcept {
         .load_d_ok = g_ls_gpu_load_d_ok.load(std::memory_order_relaxed),
         .load_d_skip = g_ls_gpu_load_d_skip.load(std::memory_order_relaxed),
         .load_d_fail = g_ls_gpu_load_d_fail.load(std::memory_order_relaxed),
+        .save_full_ok = g_ls_gpu_save_full_ok.load(std::memory_order_relaxed),
+        .save_full_fail = g_ls_gpu_save_full_fail.load(std::memory_order_relaxed),
+        .load_full_ok = g_ls_gpu_load_full_ok.load(std::memory_order_relaxed),
+        .load_full_fail = g_ls_gpu_load_full_fail.load(std::memory_order_relaxed),
     };
 }
 
@@ -241,6 +256,12 @@ void Runtime::NoteLocalShadowGpuFail(u32 kind) noexcept {
         g_ls_gpu_load_c_fail.fetch_add(1u, std::memory_order_relaxed);
     } else if (kind == 2u) {
         g_ls_gpu_load_d_fail.fetch_add(1u, std::memory_order_relaxed);
+    } else if (kind == 3u) {
+        g_ls_gpu_save_full_fail.fetch_add(1u, std::memory_order_relaxed);
+    } else if (kind == 4u) {
+        g_ls_gpu_load_full_fail.fetch_add(1u, std::memory_order_relaxed);
+    } else if (kind == 5u) {
+        g_ls_gpu_load_d_skip.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
@@ -288,9 +309,35 @@ void Runtime::RetireLocalShadowStaticSlot(u32 slot_id) {
         });
 }
 
+void Runtime::RetireLocalShadowFullSlot(u32 slot_id) {
+    if (slot_id >= kMaxLocalShadowFullSlots) {
+        return;
+    }
+    auto& slot = local_shadow_full_slots[slot_id];
+    if (!slot.color_image) {
+        slot.valid = false;
+        slot.cam_hash = 0ull;
+        return;
+    }
+    const VmaAllocator allocator = instance.GetAllocator();
+    const VkImage old_color = slot.color_image;
+    const VmaAllocation old_color_alloc = slot.color_alloc;
+    const vk::DeviceSize old_color_bytes = slot.color_bytes;
+    slot = {};
+    scheduler.DeferOperation([allocator, old_color, old_color_alloc, old_color_bytes]() {
+        if (old_color) {
+            BbStats::vk_image_bytes.fetch_sub(old_color_bytes, std::memory_order_relaxed);
+            vmaDestroyImage(allocator, old_color, old_color_alloc);
+        }
+    });
+}
+
 void Runtime::RetireAllLocalShadowStaticSlots() {
     for (u32 i = 0u; i < kMaxLocalShadowStaticSlots; ++i) {
         RetireLocalShadowStaticSlot(i);
+    }
+    for (u32 i = 0u; i < kMaxLocalShadowFullSlots; ++i) {
+        RetireLocalShadowFullSlot(i);
     }
     BumpLocalShadowStaticEpoch();
 }
@@ -635,6 +682,187 @@ bool Runtime::LoadLocalShadowStaticDepth(u32 slot_id, u32 dim, u64 cam_hash,
     return true;
 }
 
+bool Runtime::SaveLocalShadowFullFace(u32 slot_id, u32 dim, u64 cam_hash,
+                                      VideoCore::Image* live_color, u32 color_layer) {
+    if (slot_id >= kMaxLocalShadowFullSlots ||
+        (dim != 512u && dim != 256u && dim != 128u && dim != 64u) || !live_color ||
+        !live_color->backing || instance.IsLowVramDevice() ||
+        g_local_shadow_static_low_vram.load(std::memory_order_relaxed)) {
+        g_ls_gpu_save_full_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    const auto& color_ci = live_color->backing->image.image_ci;
+    if (color_ci.samples != vk::SampleCountFlagBits::e1 || live_color->info.size.width != dim ||
+        live_color->info.size.height != dim || color_layer >= live_color->info.resources.layers) {
+        g_ls_gpu_save_full_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+
+    scheduler.EndRendering();
+    FlushPendingClear(live_color);
+
+    auto& slot = local_shadow_full_slots[slot_id];
+    const bool need_recreate =
+        !slot.color_image || slot.dim != dim || slot.color_format != color_ci.format;
+    if (need_recreate) {
+        RetireLocalShadowFullSlot(slot_id);
+        const vk::ImageCreateInfo ci{
+            .imageType = vk::ImageType::e2D,
+            .format = color_ci.format,
+            .extent = {dim, dim, 1u},
+            .mipLevels = 1u,
+            .arrayLayers = 1u,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+            .sharingMode = vk::SharingMode::eExclusive,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        };
+        const VkImageCreateInfo vk_ci = ci;
+        const VmaAllocationCreateInfo alloc_ci{
+            .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            .priority = 0.60f,
+        };
+        VkImage c_img{};
+        VmaAllocation c_alloc{};
+        VmaAllocationInfo info{};
+        const VkResult res =
+            vmaCreateImage(instance.GetAllocator(), &vk_ci, &alloc_ci, &c_img, &c_alloc, &info);
+        if (res != VK_SUCCESS || !c_img) {
+            g_ls_gpu_save_full_fail.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        BbStats::vk_image_bytes.fetch_add(info.size, std::memory_order_relaxed);
+        slot.color_image = c_img;
+        slot.color_alloc = c_alloc;
+        slot.color_bytes = info.size;
+        slot.color_format = color_ci.format;
+        slot.color_layout = Layout::eUndefined;
+        slot.dim = dim;
+    }
+
+    const VideoCore::SubresourceRange c_range{
+        .base = {.level = 0u, .layer = color_layer},
+        .extent = {.levels = 1u, .layers = 1u},
+    };
+    if (Transit(live_color, Layout::eTransferSrcOptimal, Stage::eCopy, AccessBit::eTransferRead,
+                c_range) ||
+        !image_barriers.empty()) {
+        FlushBarriers();
+    }
+
+    const vk::Image src_c = live_color->GetImage();
+    const vk::Image dst_c = slot.color_image;
+    const Layout old_c_layout = slot.color_layout;
+    slot.color_layout = Layout::eTransferDstOptimal;
+    slot.cam_hash = cam_hash;
+    slot.valid = true;
+
+    scheduler.Record([src_c, dst_c, old_c_layout, color_layer, dim](vk::CommandBuffer cmdbuf) {
+        const vk::ImageMemoryBarrier2 pre{
+            .srcStageMask = (old_c_layout == Layout::eUndefined) ? Stage::eNone : Stage::eCopy,
+            .srcAccessMask = (old_c_layout == Layout::eUndefined)
+                                 ? AccessBit::eNone
+                                 : (AccessBit::eTransferRead | AccessBit::eTransferWrite),
+            .dstStageMask = Stage::eCopy,
+            .dstAccessMask = AccessBit::eTransferWrite,
+            .oldLayout = old_c_layout,
+            .newLayout = Layout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = dst_c,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1u,
+            .pImageMemoryBarriers = &pre,
+        });
+        const vk::ImageCopy c_copy{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0u, color_layer, 1u},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+            .extent = {dim, dim, 1u},
+        };
+        cmdbuf.copyImage(src_c, Layout::eTransferSrcOptimal, dst_c, Layout::eTransferDstOptimal,
+                         c_copy);
+    });
+    g_ls_gpu_save_full_ok.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+bool Runtime::LoadLocalShadowFullColor(u32 slot_id, u32 dim, u64 cam_hash,
+                                       VideoCore::Image* live_color, u32 color_layer) {
+    if (slot_id >= kMaxLocalShadowFullSlots || !live_color || !live_color->backing) {
+        g_ls_gpu_load_full_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    auto& slot = local_shadow_full_slots[slot_id];
+    if (!slot.valid || !slot.color_image || slot.dim != dim || slot.cam_hash != cam_hash ||
+        slot.color_format != live_color->backing->image.image_ci.format ||
+        live_color->info.size.width != dim || live_color->info.size.height != dim ||
+        color_layer >= live_color->info.resources.layers) {
+        g_ls_gpu_load_full_fail.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    scheduler.EndRendering();
+    auto& pc = live_color->backing->pending_clear;
+    if (pc.kind != VideoCore::Image::BackingImage::PendingClear::Kind::None) {
+        if (pc.kind == VideoCore::Image::BackingImage::PendingClear::Kind::Color &&
+            pc.base_level == 0u && pc.base_layer == color_layer && pc.level_count == 1u &&
+            pc.layer_count == 1u) {
+            pc = {};
+        } else {
+            FlushPendingClear(live_color);
+        }
+    }
+
+    const VideoCore::SubresourceRange c_range{
+        .base = {.level = 0u, .layer = color_layer},
+        .extent = {.levels = 1u, .layers = 1u},
+    };
+    if (Transit(live_color, Layout::eTransferDstOptimal, Stage::eCopy, AccessBit::eTransferWrite,
+                c_range) ||
+        !image_barriers.empty()) {
+        FlushBarriers();
+    }
+
+    const vk::Image src_c = slot.color_image;
+    const vk::Image dst_c = live_color->GetImage();
+    const Layout old_c_layout = slot.color_layout;
+    slot.color_layout = Layout::eTransferSrcOptimal;
+
+    scheduler.Record([src_c, dst_c, old_c_layout, color_layer, dim](vk::CommandBuffer cmdbuf) {
+        if (old_c_layout != Layout::eTransferSrcOptimal) {
+            const vk::ImageMemoryBarrier2 pre{
+                .srcStageMask = Stage::eCopy,
+                .srcAccessMask = AccessBit::eTransferWrite,
+                .dstStageMask = Stage::eCopy,
+                .dstAccessMask = AccessBit::eTransferRead,
+                .oldLayout = old_c_layout,
+                .newLayout = Layout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_c,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u},
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1u,
+                .pImageMemoryBarriers = &pre,
+            });
+        }
+        const vk::ImageCopy c_copy{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0u, color_layer, 1u},
+            .extent = {dim, dim, 1u},
+        };
+        cmdbuf.copyImage(src_c, Layout::eTransferSrcOptimal, dst_c, Layout::eTransferDstOptimal,
+                         c_copy);
+    });
+    MarkCopied(live_color, VideoCore::ImageFlagBits::GpuModified);
+    g_ls_gpu_load_full_ok.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
 void Runtime::RetireCsmDynamicAtlas() {
     if (!csm_dyn_atlas.image && !csm_dyn_atlas.view) {
         return;
@@ -674,6 +902,14 @@ void Runtime::TickFrame() {
             if (s.color_image || s.depth_image) {
                 any_alloc = true;
                 break;
+            }
+        }
+        if (!any_alloc) {
+            for (const auto& s : local_shadow_full_slots) {
+                if (s.color_image) {
+                    any_alloc = true;
+                    break;
+                }
             }
         }
         if (any_alloc) {
