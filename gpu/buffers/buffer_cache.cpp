@@ -2483,15 +2483,62 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes, bool 
             return {vk::DeviceMemory{}, 0}; // the caller makes room (EnsureResident)
         }
         if (!memory) {
-            // Still full (#163, #173: 4 GB cards on area loads; PR #206): the images the
-            // collector evicted are destroyed only once the GPU is past them (DeleteImage), so
-            // their VRAM was still taken. Wait for the submitted work (not the one being
-            // recorded), run those deletions, try again.
+            // Still full (#163, #173, #75: 4 GB cards under heavy streaming):
+            // 1. Release any pre-allocated background `spare_residency` block sitting unused.
+            if (spare_residency.valid()) {
+                if (const vk::DeviceMemory spare = spare_residency.get()) {
+                    instance.GetDevice().freeMemory(spare);
+                    BbStats::residency_alloc_bytes.fetch_sub(ResidencyBlock,
+                                                             std::memory_order_relaxed);
+                    BbStats::device_free_bytes.fetch_add(ResidencyBlock,
+                                                         std::memory_order_relaxed);
+                    NoteResidencyUnused();
+                }
+            }
+            // Helper: immediately return any empty residency chunks whose GPU unbinds have already
+            // completed (bypassing the 5 s idle cooldown used during normal play).
+            const auto reclaim_empty_chunks_now = [&] {
+                for (auto it = residency_chunks.begin(); it != residency_chunks.end();) {
+                    const ResidencyChunk& chunk = it->second;
+                    const VkDeviceMemory mem_handle = it->first;
+                    if (chunk.used != 0 ||
+                        mem_handle == static_cast<VkDeviceMemory>(residency_memory) ||
+                        !scheduler.GetWorkSemaphore()->IsFree(chunk.empty_tick + 1)) {
+                        ++it;
+                        continue;
+                    }
+                    free_slot_count -= chunk.free_offsets.size();
+                    instance.GetDevice().freeMemory(vk::DeviceMemory{mem_handle});
+                    BbStats::residency_alloc_bytes.fetch_sub(chunk.size,
+                                                             std::memory_order_relaxed);
+                    BbStats::device_free_bytes.fetch_add(chunk.size, std::memory_order_relaxed);
+                    BbStats::vram_chunks_freed_bytes.fetch_add(chunk.size,
+                                                               std::memory_order_relaxed);
+                    it = residency_chunks.erase(it);
+                    NoteResidencyUnused();
+                }
+            };
+            // 2. Wait for already-submitted GPU work, drain deferred deletions (evicted textures
+            //    and retired buffers), and free all GPU-completed empty residency chunks.
+            reclaim_empty_chunks_now();
             scheduler.WaitSubmittedWork();
             scheduler.PopPendingOperations();
+            reclaim_empty_chunks_now();
             memory = allocate(size);
             if (!memory) {
                 memory = other_types();
+            }
+            // 3. Last-resort pass: evict all >= 1 s idle residency copies and wait once more for
+            //    any queued deletions to release VRAM back to the driver before failing.
+            if (!memory && !GuestInPlace()) {
+                EvictIdleCopies(1, ~u64{0});
+                scheduler.WaitSubmittedWork();
+                scheduler.PopPendingOperations();
+                reclaim_empty_chunks_now();
+                memory = allocate(size);
+                if (!memory) {
+                    memory = other_types();
+                }
             }
             static std::atomic<u32> waited{0};
             if (memory && waited.fetch_add(1, std::memory_order_relaxed) < 8) {
