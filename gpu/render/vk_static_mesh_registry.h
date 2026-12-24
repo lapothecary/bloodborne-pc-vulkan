@@ -263,6 +263,7 @@ private:
         u32 mega_ib_count{0};
         u32 ref_count{0};
         u32 chunk_gen{0};
+        u32 material_id{0};
         bool is_u32{false};
         bool alive{false};
     };
@@ -296,9 +297,10 @@ private:
     };
 
     bool EnsureGpuResources();
-    void ProcessRetirements(const std::vector<PendingRetireItem>& retires);
+    void ProcessRetirements(const std::vector<PendingRetireItem>& retires,
+                            BindlessRegistry* bindless);
     void TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen, u64 retire_tick,
-                               bool recycle_slot);
+                               bool recycle_slot, BindlessRegistry* bindless);
     u32 InternDrawGroup(const u32 (&words)[8], bool& out_dirty);
     bool UploadDirtySsboRanges(u64 submit_tick);
     void MaybeLogPeriodicAudit();
@@ -379,6 +381,7 @@ private:
     u64 last_synced_fb_subs_{0};
     u64 last_synced_fb_wind_{0};
     u64 last_synced_fb_alpha_{0};
+    u64 last_synced_fb_cutout_{0};
 };
 
 } // namespace Vulkan

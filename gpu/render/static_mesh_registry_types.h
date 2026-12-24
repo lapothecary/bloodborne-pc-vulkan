@@ -340,8 +340,13 @@ struct StaticSubmeshRegDesc {
     float custom_world_row0[4]{1, 0, 0, 0};
     float custom_world_row1[4]{0, 1, 0, 0};
     float custom_world_row2[4]{0, 0, 1, 0};
-    float mat_cb_reg0[4]{1, 1, 1, 1}; ///< First vec4 from GXMaterialCBState (albedo/diffuse scale)
-    float mat_cb_reg1[4]{1, 1, 1, 0}; ///< Second vec4 from GXMaterialCBState (spec/rough params)
+    float mat_cb_reg0[4]{1, 1, 1, 1};    ///< First vec4 from GXMaterialCBState (albedo/diffuse scale)
+    float mat_cb_reg1[4]{1, 1, 1, 0};    ///< Second vec4 from GXMaterialCBState (spec/rough params)
+    float mat_uv_scale01[4]{1, 1, 1, 1}; ///< Layer 0 & Layer 1 UV scales from resolvedMat+0xb0
+    uint64_t tex_guest_addrs[12]{};      ///< Sealed real GPU texture base VAs (from CGShaderResourceView T#)
+    uint16_t tex_srgb_mask{0};           ///< Bit i = 1 if tex_guest_addrs[i] uses Gcn::NumberFormat::Srgb
+    uint16_t tex_present_mask{0};        ///< Bit i = 1 if material explicitly binds texture slot i
+    uint32_t tex_pad{0};
 };
 
 struct StaticEntityRegHeader {
@@ -364,6 +369,8 @@ struct StaticEntityRegHeader {
     uint16_t fallback_submesh_count{0};
     uint16_t total_submesh_count{0};
     uint16_t wind_or_skin_submeshes{0};
+    uint16_t cutout_gbuf_submeshes{0}; ///< Rigid 1-layer cutout submeshes eligible for Tier 2 AlphaCutout1L
+    uint16_t pad_hdr{0};
 };
 
 [[nodiscard]] inline bool TransformLocalAabbToWorld(const float row0[4], const float row1[4],

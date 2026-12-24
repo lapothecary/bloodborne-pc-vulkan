@@ -287,6 +287,15 @@ void TextureCache::DeleteImage(ImageId image_id) {
         std::scoped_lock lk{download_mutex};
         download_images.erase(image_id);
     }
+    // Detach Bindless Set 2 descriptors IMMEDIATELY before DeferOperation so no subsequent
+    // command buffer (tick T+1) can bind a view that will be destroyed when tick T finishes.
+    for (const auto& backing : image.backing_images) {
+        for (const ImageViewId view_id : backing.image_view_ids) {
+            if (slot_image_views.is_allocated(view_id)) {
+                slot_image_views[view_id].DetachBindlessEarly();
+            }
+        }
+    }
     // The image and its views go once the GPU is done with them.
     scheduler.DeferOperation([this, image_id] {
         Image& dead = slot_images[image_id];

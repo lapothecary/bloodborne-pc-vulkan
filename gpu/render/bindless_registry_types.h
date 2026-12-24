@@ -9,7 +9,8 @@
 //       * binding 1: `sampler[]`   (VK_DESCRIPTOR_TYPE_SAMPLER,       UPDATE_AFTER_BIND | PARTIALLY_BOUND)
 //       * binding 2: `GpuMaterialEntry[]` SSBO (128 B per deduplicated static material)
 //
-// Zero Vulkan headers so all allocators, timeline quarantine, and tables are 100% unit-testable.
+// Zero Vulkan headers so all allocators, timeline quarantine, lookup indices, staging ring,
+// and refcounted tables are 100% standalone unit-testable.
 #pragma once
 
 #include <algorithm>
@@ -29,6 +30,7 @@ inline constexpr uint32_t kBindlessDescriptorSetIndex = 2u;
 inline constexpr uint32_t kBindlessBindingTextures = 0u;
 inline constexpr uint32_t kBindlessBindingSamplers = 1u;
 inline constexpr uint32_t kBindlessBindingMaterials = 2u;
+inline constexpr uint32_t kBindlessStagingRingSlots = 4u;
 
 inline constexpr uint32_t kInvalidBindlessSlot = 0xFFFFFFFFu;
 
@@ -107,19 +109,42 @@ inline constexpr uint32_t kGpuMatFlagTwoLayer = 1u << 11;
 inline constexpr uint32_t kGpuMatFlagHasDetailBump = 1u << 12;
 inline constexpr uint32_t kGpuMatFlagCullNone = 1u << 13;
 
-// Texture slot indices inside `GpuMaterialEntry::tex_slots[12]`.
-inline constexpr uint32_t kMatTexDiffuse0 = 0u;
-inline constexpr uint32_t kMatTexNormal0 = 1u;
-inline constexpr uint32_t kMatTexSpec0 = 2u;
-inline constexpr uint32_t kMatTexShininess0 = 3u;
-inline constexpr uint32_t kMatTexDiffuse1 = 4u;
-inline constexpr uint32_t kMatTexNormal1 = 5u;
-inline constexpr uint32_t kMatTexSpec1 = 6u;
-inline constexpr uint32_t kMatTexShininess1 = 7u;
-inline constexpr uint32_t kMatTexBlendMask = 8u;
-inline constexpr uint32_t kMatTexDetailBump = 9u;
-inline constexpr uint32_t kMatTexLightmapDol1 = 10u;
-inline constexpr uint32_t kMatTexLightmapDol2 = 11u;
+// Texture slot indices inside `GpuMaterialEntry::tex_slots[12]` (sealed from eboot 0x5360720).
+inline constexpr uint32_t kMatTexDiffuse0 = 0u;     // PS slot 0  (g_DiffuseTexture)
+inline constexpr uint32_t kMatTexNormal0 = 1u;      // PS slot 3  (g_BumpmapTexture)
+inline constexpr uint32_t kMatTexSpec0 = 2u;        // PS slot 1  (g_SpecularTexture)
+inline constexpr uint32_t kMatTexShininess0 = 3u;   // PS slot 2  (g_ShininessTexture)
+inline constexpr uint32_t kMatTexDiffuse1 = 4u;     // PS slot 7  (g_DiffuseTexture2)
+inline constexpr uint32_t kMatTexNormal1 = 5u;      // PS slot 10 (g_BumpmapTexture2)
+inline constexpr uint32_t kMatTexSpec1 = 6u;        // PS slot 8  (g_SpecularTexture2)
+inline constexpr uint32_t kMatTexShininess1 = 7u;   // PS slot 9  (g_ShininessTexture2)
+inline constexpr uint32_t kMatTexBlendMask = 8u;    // PS slot 14 (g_BlendMaskTexture, tex_type=9)
+inline constexpr uint32_t kMatTexDetailBump = 9u;   // PS slot 4  (g_DetailBumpmapTexture)
+inline constexpr uint32_t kMatTexLightmapDol1 = 10u; // PS slot 26 (g_DOLTexture1 / g_GITexture)
+inline constexpr uint32_t kMatTexLightmapDol2 = 11u; // PS slot 27 (g_DOLTexture2)
+inline constexpr uint32_t kMatTexSlotCount = 12u;
+
+[[nodiscard]] constexpr uint16_t DefaultFallbackTexSlotForIndex(uint32_t tex_idx) noexcept {
+    switch (tex_idx) {
+    case kMatTexDiffuse0:
+    case kMatTexDiffuse1:
+        return static_cast<uint16_t>(kBindlessTexFallbackWhite);
+    case kMatTexNormal0:
+    case kMatTexNormal1:
+    case kMatTexDetailBump:
+        return static_cast<uint16_t>(kBindlessTexFallbackFlatNormal);
+    case kMatTexSpec0:
+    case kMatTexShininess0:
+    case kMatTexSpec1:
+    case kMatTexShininess1:
+        return static_cast<uint16_t>(kBindlessTexFallbackDefaultRoughSpec);
+    case kMatTexBlendMask:
+    case kMatTexLightmapDol1:
+    case kMatTexLightmapDol2:
+    default:
+        return static_cast<uint16_t>(kBindlessTexFallbackBlack);
+    }
+}
 
 /// GPU SSBO record for `Set 2, binding 2` (`GpuMaterialTable`, 128 B = 2 cache lines).
 /// Read by Tier 2 Static G-Buffer fragment shaders via `nonuniformEXT(tex_slots[i])`.
@@ -141,7 +166,7 @@ struct alignas(16) GpuMaterialEntry {
     uint16_t sampler_slots[4]{0u, 0u, 0u, 0u};  // +0x18 (8 B): [0]=base, [1]=layer2, [2]=detail, [3]=lightmap
     uint32_t flags{0u};                         // +0x20: bits [0..7]=GbufPsoBucket, bits [8..]=kGpuMatFlag*
     uint32_t flver_mat_flags{0u};               // +0x24: raw resolvedMat+0x18 flags
-    uint32_t mat_key_hash{0u};                  // +0x28: deterministic GXFlverMaterial identity hash
+    uint32_t mat_key_hash{0u};                  // +0x28: deterministic content-only GXFlverMaterial hash
     float alpha_cutoff{0.0f};                   // +0x2c: 0.5f for cutout, 0.0f for opaque
     float albedo_scale[4]{1.0f, 1.0f, 1.0f, 1.0f};       // +0x30: GXMaterialCBState reg 0 / albedo scale
     float spec_rough_params[4]{1.0f, 1.0f, 1.0f, 0.0f};  // +0x40: GXMaterialCBState reg 1 / spec-rough params
@@ -183,6 +208,32 @@ static_assert(offsetof(GpuMaterialEntry, extra_params) == 0x70u);
     e.flags = static_cast<uint32_t>(GbufPsoBucket::Opaque1Layer);
     return e;
 }
+
+/// Stable content-only deduplication key for `BindlessMaterialTable` (decoupled from live
+/// `tex_slots[]` patching so streaming textures never invalidate material deduplication).
+struct BindlessMaterialKey {
+    GpuMaterialEntry base_entry{}; // Always has default fallback tex_slots[] for stable hashing
+    std::array<uint64_t, kMatTexSlotCount> tex_guest_addrs{};
+    uint16_t tex_srgb_mask{0u};
+    uint16_t tex_present_mask{0u};
+    uint32_t pad{0u};
+
+    [[nodiscard]] bool operator==(const BindlessMaterialKey& rhs) const noexcept {
+        return std::memcmp(this, &rhs, sizeof(BindlessMaterialKey)) == 0;
+    }
+
+    [[nodiscard]] uint64_t Hash() const noexcept {
+        uint64_t h = base_entry.Hash();
+        for (uint64_t va : tex_guest_addrs) {
+            h ^= va + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+        }
+        h ^= (static_cast<uint64_t>(tex_srgb_mask) << 16u) | tex_present_mask;
+        h ^= h >> 33u;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33u;
+        return h;
+    }
+};
 
 // ============================================================================
 // Pure CPU Slot Allocator with Immutable Reserved Slots & gpu_timeline Quarantine
@@ -337,6 +388,118 @@ private:
 };
 
 // ============================================================================
+// Pure CPU Multi-View (guest_addr, is_srgb) Texture Lookup Index
+// ============================================================================
+
+struct BindlessTexLookupKey {
+    uint64_t guest_addr{0u};
+    bool is_srgb{false};
+
+    [[nodiscard]] bool operator==(const BindlessTexLookupKey& rhs) const noexcept {
+        return guest_addr == rhs.guest_addr && is_srgb == rhs.is_srgb;
+    }
+};
+
+struct BindlessTexLookupKeyHash {
+    size_t operator()(const BindlessTexLookupKey& k) const noexcept {
+        uint64_t h = k.guest_addr * 0x9e3779b97f4a7c15ULL;
+        h ^= k.is_srgb ? 0xbf58476d1ce4e5b9ULL : 0x94d049bb133111ebULL;
+        h ^= h >> 30u;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27u;
+        return static_cast<size_t>(h);
+    }
+};
+
+/// Tracks all live eligible sampled 2D views per `(guest_addr, is_srgb)` with priority ordering
+/// (`2` = full mip-chain, `1` = mip-skipped world chain). Deleting a lower/higher view cleanly
+/// falls back to the best remaining live view without losing the key or confusing sRGB/UNORM.
+class BindlessTextureLookupIndex {
+public:
+    void Clear() { map_.clear(); }
+
+    /// Inserts `(slot, priority)` under `(guest_addr, is_srgb)`. Returns true if the active
+    /// winning slot for this key changed, and sets `out_active_slot` to the current winner.
+    bool Insert(uint64_t guest_addr, bool is_srgb, uint32_t slot, uint8_t priority,
+                uint32_t& out_active_slot) {
+        out_active_slot = kInvalidBindlessSlot;
+        if (guest_addr == 0u || slot == kInvalidBindlessSlot) {
+            return false;
+        }
+        auto& vec = map_[BindlessTexLookupKey{guest_addr, is_srgb}];
+        const uint32_t prev_best = vec.empty() ? kInvalidBindlessSlot : vec.front().slot;
+        for (auto& e : vec) {
+            if (e.slot == slot) {
+                e.priority = std::max(e.priority, priority);
+                SortDescending(vec);
+                out_active_slot = vec.front().slot;
+                return out_active_slot != prev_best;
+            }
+        }
+        vec.push_back(Entry{slot, priority});
+        SortDescending(vec);
+        out_active_slot = vec.front().slot;
+        return out_active_slot != prev_best;
+    }
+
+    /// Removes `slot` from `(guest_addr, is_srgb)`. Returns true if the active winning slot
+    /// changed; `out_fallback_slot` is the best remaining live slot or `kInvalidBindlessSlot`.
+    bool Remove(uint64_t guest_addr, bool is_srgb, uint32_t slot, uint32_t& out_fallback_slot) {
+        out_fallback_slot = kInvalidBindlessSlot;
+        if (guest_addr == 0u || slot == kInvalidBindlessSlot) {
+            return false;
+        }
+        auto it = map_.find(BindlessTexLookupKey{guest_addr, is_srgb});
+        if (it == map_.end()) {
+            return false;
+        }
+        auto& vec = it->second;
+        const uint32_t prev_best = vec.empty() ? kInvalidBindlessSlot : vec.front().slot;
+        auto rm = std::find_if(vec.begin(), vec.end(),
+                               [slot](const Entry& e) { return e.slot == slot; });
+        if (rm == vec.end()) {
+            out_fallback_slot = prev_best;
+            return false;
+        }
+        vec.erase(rm);
+        if (vec.empty()) {
+            map_.erase(it);
+            out_fallback_slot = kInvalidBindlessSlot;
+            return prev_best != kInvalidBindlessSlot;
+        }
+        SortDescending(vec);
+        out_fallback_slot = vec.front().slot;
+        return out_fallback_slot != prev_best;
+    }
+
+    [[nodiscard]] uint32_t Lookup(uint64_t guest_addr, bool is_srgb) const noexcept {
+        if (guest_addr == 0u) {
+            return kInvalidBindlessSlot;
+        }
+        auto it = map_.find(BindlessTexLookupKey{guest_addr, is_srgb});
+        if (it == map_.end() || it->second.empty()) {
+            return kInvalidBindlessSlot;
+        }
+        return it->second.front().slot;
+    }
+
+    [[nodiscard]] size_t KeyCount() const noexcept { return map_.size(); }
+
+private:
+    struct Entry {
+        uint32_t slot{kInvalidBindlessSlot};
+        uint8_t priority{0u};
+    };
+
+    static void SortDescending(std::vector<Entry>& vec) noexcept {
+        std::stable_sort(vec.begin(), vec.end(),
+                         [](const Entry& a, const Entry& b) { return a.priority > b.priority; });
+    }
+
+    std::unordered_map<BindlessTexLookupKey, std::vector<Entry>, BindlessTexLookupKeyHash> map_;
+};
+
+// ============================================================================
 // Pure CPU Deduplicated Sampler Table (refcounted + gpu_timeline quarantine)
 // ============================================================================
 
@@ -424,7 +587,7 @@ private:
 };
 
 // ============================================================================
-// Pure CPU Deduplicated Material Table (GpuMaterialEntry[] + dirty upload range)
+// Pure CPU Refcounted Material Table (BindlessSlotAllocator + gpu_timeline quarantine)
 // ============================================================================
 
 class BindlessMaterialTable {
@@ -435,68 +598,197 @@ public:
     }
 
     void Reset(uint32_t capacity) {
-        capacity_ = std::max(capacity, 1u);
-        entries_.clear();
+        const uint32_t cap = std::max(capacity, 2u);
+        alloc_.Reset(cap, 1u); // Slot 0 = immutable default fallback material
+        entries_.assign(cap, MakeDefaultGpuMaterialEntry());
+        ref_counts_.assign(cap, 0u);
+        slot_keys_.clear();
+        slot_keys_.resize(cap);
+        slot_dirty_.assign(cap, 0u);
+        dirty_queue_.clear();
         dedup_.clear();
         dedup_hits_ = 0u;
-        const GpuMaterialEntry def = MakeDefaultGpuMaterialEntry();
-        entries_.push_back(def);
-        dedup_.emplace(def, kBindlessDefaultMaterialSlot);
-        dirty_min_ = 0u;
-        dirty_max_ = 1u;
+        MarkDirty(kBindlessDefaultMaterialSlot);
     }
 
-    [[nodiscard]] uint32_t Intern(const GpuMaterialEntry& entry) {
+    /// Acquires or deduplicates a material by its immutable content key.
+    /// Increments refcount on dedup hit; allocates a fresh or reclaimed slot on miss.
+    [[nodiscard]] uint32_t Acquire(const BindlessMaterialKey& key, bool& out_newly_allocated) {
+        out_newly_allocated = false;
         if (entries_.empty()) {
-            Reset(capacity_ > 0u ? capacity_ : kBindlessMaxMaterialsDefault);
+            Reset(kBindlessMaxMaterialsDefault);
         }
-        auto it = dedup_.find(entry);
+        auto it = dedup_.find(key);
         if (it != dedup_.end()) {
+            const uint32_t id = it->second;
+            ++ref_counts_[id];
             ++dedup_hits_;
-            return it->second;
+            return id;
         }
-        if (entries_.size() >= capacity_) {
+        const uint32_t id = alloc_.Allocate();
+        if (id == kInvalidBindlessSlot) {
             return kBindlessDefaultMaterialSlot;
         }
-        const uint32_t id = static_cast<uint32_t>(entries_.size());
-        entries_.push_back(entry);
-        dedup_.emplace(entry, id);
-        dirty_min_ = std::min(dirty_min_, id);
-        dirty_max_ = std::max(dirty_max_, id + 1u);
+        entries_[id] = key.base_entry;
+        ref_counts_[id] = 1u;
+        slot_keys_[id] = key;
+        dedup_.emplace(key, id);
+        MarkDirty(id);
+        out_newly_allocated = true;
         return id;
     }
 
-    [[nodiscard]] bool ConsumeDirtyRange(uint32_t& out_first, uint32_t& out_count) noexcept {
-        if (dirty_min_ >= dirty_max_) {
-            out_first = 0u;
-            out_count = 0u;
+    /// Releases one reference to `mat_id`. When refcount reaches 0, erases from dedup, resets to
+    /// safe default, and quarantines `mat_id` until `retire_tick` completes on GPU.
+    /// Returns true ONLY when the final reference dropped to 0 and the slot entered quarantine.
+    bool Release(uint32_t mat_id, uint64_t retire_tick) {
+        if (mat_id == kBindlessDefaultMaterialSlot || mat_id >= entries_.size()) {
             return false;
         }
-        out_first = dirty_min_;
-        out_count = dirty_max_ - dirty_min_;
-        dirty_min_ = UINT32_MAX;
-        dirty_max_ = 0u;
+        if (ref_counts_[mat_id] == 0u) {
+            return false;
+        }
+        if (ref_counts_[mat_id] > 1u) {
+            --ref_counts_[mat_id];
+            return false;
+        }
+        ref_counts_[mat_id] = 0u;
+        dedup_.erase(slot_keys_[mat_id]);
+        slot_keys_[mat_id] = {};
+        entries_[mat_id] = MakeDefaultGpuMaterialEntry();
+        MarkDirty(mat_id);
+        return alloc_.Retire(mat_id, retire_tick);
+    }
+
+    void UpdateEntry(uint32_t mat_id, const GpuMaterialEntry& entry) {
+        if (mat_id == kBindlessDefaultMaterialSlot || mat_id >= entries_.size() ||
+            ref_counts_[mat_id] == 0u) {
+            return;
+        }
+        if (!(entries_[mat_id] == entry)) {
+            entries_[mat_id] = entry;
+            MarkDirty(mat_id);
+        }
+    }
+
+    bool PatchTexSlot(uint32_t mat_id, uint32_t tex_idx, uint16_t new_slot) {
+        if (mat_id == kBindlessDefaultMaterialSlot || mat_id >= entries_.size() ||
+            ref_counts_[mat_id] == 0u || tex_idx >= kMatTexSlotCount) {
+            return false;
+        }
+        if (entries_[mat_id].tex_slots[tex_idx] == new_slot) {
+            return false;
+        }
+        entries_[mat_id].tex_slots[tex_idx] = new_slot;
+        MarkDirty(mat_id);
         return true;
     }
 
-    [[nodiscard]] const std::vector<GpuMaterialEntry>& Entries() const noexcept { return entries_; }
-    [[nodiscard]] uint32_t Count() const noexcept { return static_cast<uint32_t>(entries_.size()); }
-    [[nodiscard]] uint32_t Capacity() const noexcept { return capacity_; }
+    [[nodiscard]] bool HasDirtySlots() const noexcept { return !dirty_queue_.empty(); }
+
+    /// Pops up to `max_entries` dirty slot IDs (sorted ascending for contiguous copy coalescing).
+    void PopDirtyBatch(uint32_t max_entries, std::vector<uint32_t>& out_ids) {
+        out_ids.clear();
+        if (dirty_queue_.empty() || max_entries == 0u) {
+            return;
+        }
+        const size_t n = std::min<size_t>(dirty_queue_.size(), max_entries);
+        out_ids.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t id = dirty_queue_.front();
+            dirty_queue_.pop_front();
+            if (id < slot_dirty_.size()) {
+                slot_dirty_[id] = 0u;
+            }
+            out_ids.push_back(id);
+        }
+        std::sort(out_ids.begin(), out_ids.end());
+    }
+
+    template <typename IsFreePred>
+    uint32_t ReclaimCompletedIf(IsFreePred&& is_free) {
+        return alloc_.ReclaimCompletedIf(std::forward<IsFreePred>(is_free));
+    }
+
+    uint32_t ReclaimCompleted(uint64_t completed_tick) {
+        return alloc_.ReclaimCompleted(completed_tick);
+    }
+
+    [[nodiscard]] const GpuMaterialEntry& EntryAt(uint32_t mat_id) const noexcept {
+        return entries_[mat_id];
+    }
+    [[nodiscard]] const BindlessMaterialKey& KeyAt(uint32_t mat_id) const noexcept {
+        return slot_keys_[mat_id];
+    }
+    [[nodiscard]] bool IsLive(uint32_t mat_id) const noexcept {
+        return mat_id < ref_counts_.size() && ref_counts_[mat_id] > 0u;
+    }
+    [[nodiscard]] uint32_t LiveCount() const noexcept {
+        return alloc_.LiveCount() + 1u; // +1 for immutable slot 0 default material
+    }
+    [[nodiscard]] uint32_t Capacity() const noexcept { return alloc_.Capacity(); }
+    [[nodiscard]] size_t QuarantinedCount() const noexcept { return alloc_.QuarantinedCount(); }
+    [[nodiscard]] uint64_t TotalReclaimed() const noexcept { return alloc_.TotalReclaimed(); }
     [[nodiscard]] uint64_t DedupHits() const noexcept { return dedup_hits_; }
 
 private:
-    struct EntryHash {
-        size_t operator()(const GpuMaterialEntry& e) const noexcept {
-            return static_cast<size_t>(e.Hash());
+    struct KeyHash {
+        size_t operator()(const BindlessMaterialKey& k) const noexcept {
+            return static_cast<size_t>(k.Hash());
         }
     };
 
-    uint32_t capacity_{kBindlessMaxMaterialsDefault};
+    void MarkDirty(uint32_t id) {
+        if (id < slot_dirty_.size() && slot_dirty_[id] == 0u) {
+            slot_dirty_[id] = 1u;
+            dirty_queue_.push_back(id);
+        }
+    }
+
+    BindlessSlotAllocator alloc_;
     std::vector<GpuMaterialEntry> entries_;
-    std::unordered_map<GpuMaterialEntry, uint32_t, EntryHash> dedup_;
-    uint32_t dirty_min_{UINT32_MAX};
-    uint32_t dirty_max_{0u};
+    std::vector<uint32_t> ref_counts_;
+    std::vector<BindlessMaterialKey> slot_keys_;
+    std::vector<uint8_t> slot_dirty_;
+    std::deque<uint32_t> dirty_queue_;
+    std::unordered_map<BindlessMaterialKey, uint32_t, KeyHash> dedup_;
     uint64_t dedup_hits_{0u};
+};
+
+/// Pure CPU 4-slot staging ring scheduler helper (prevents overwriting in-flight vkCmdCopyBuffer).
+template <uint32_t kSlots = kBindlessStagingRingSlots>
+class BindlessStagingRingTracker {
+public:
+    void Reset() noexcept {
+        ticks_.fill(0u);
+        cursor_ = 0u;
+    }
+
+    template <typename IsFreePred>
+    [[nodiscard]] uint32_t TryAcquire(IsFreePred&& is_free) noexcept {
+        for (uint32_t step = 0u; step < kSlots; ++step) {
+            const uint32_t idx = (cursor_ + step) % kSlots;
+            if (ticks_[idx] == 0u || is_free(ticks_[idx])) {
+                cursor_ = (idx + 1u) % kSlots;
+                return idx;
+            }
+        }
+        return kInvalidBindlessSlot;
+    }
+
+    void MarkSubmitted(uint32_t idx, uint64_t submit_tick) noexcept {
+        if (idx < kSlots) {
+            ticks_[idx] = submit_tick;
+        }
+    }
+
+    [[nodiscard]] uint64_t LastTick(uint32_t idx) const noexcept {
+        return idx < kSlots ? ticks_[idx] : 0u;
+    }
+
+private:
+    std::array<uint64_t, kSlots> ticks_{};
+    uint32_t cursor_{0u};
 };
 
 struct BindlessGbufAuditStats {

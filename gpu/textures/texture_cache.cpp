@@ -1551,6 +1551,11 @@ bool TextureCache::SyncTextureQualityLive(Core::MemoryManager* memory) {
            tq_submit_counter >= retired_tq_batches.front().retire_after_submit) {
         auto batch = std::make_unique<RetiredTqBatch>(std::move(retired_tq_batches.front()));
         retired_tq_batches.pop_front();
+        for (const ImageViewId vid : batch->view_ids) {
+            if (slot_image_views.is_allocated(vid)) {
+                slot_image_views[vid].DetachBindlessEarly();
+            }
+        }
         scheduler.DeferOperation([this, batch = std::move(batch)]() mutable {
             for (const u64 old_uid : batch->uids) {
                 NotifyImageDeleted(old_uid);
@@ -1622,6 +1627,9 @@ bool TextureCache::SyncTextureQualityLive(Core::MemoryManager* memory) {
                 old_csm_bytes += img.backing->image.size_bytes;
                 csm_retired.images.push_back(std::move(img.backing->image));
                 for (const ImageViewId vid : img.backing->image_view_ids) {
+                    if (slot_image_views.is_allocated(vid)) {
+                        slot_image_views[vid].DetachBindlessEarly();
+                    }
                     csm_retired.view_ids.push_back(vid);
                 }
                 img.backing->image_view_infos.clear();
@@ -1754,6 +1762,9 @@ bool TextureCache::SyncTextureQualityLive(Core::MemoryManager* memory) {
             old_bytes += img.backing->image.size_bytes;
             retired.images.push_back(std::move(img.backing->image));
             for (const ImageViewId vid : img.backing->image_view_ids) {
+                if (slot_image_views.is_allocated(vid)) {
+                    slot_image_views[vid].DetachBindlessEarly();
+                }
                 retired.view_ids.push_back(vid);
             }
             img.backing->image_view_infos.clear();

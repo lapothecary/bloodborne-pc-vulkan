@@ -288,6 +288,7 @@ public:
         return bool(vk12_features.descriptorIndexing) &&
                bool(vk12_features.shaderSampledImageArrayNonUniformIndexing) &&
                bool(vk12_features.descriptorBindingSampledImageUpdateAfterBind) &&
+               bool(vk12_features.descriptorBindingUpdateUnusedWhilePending) &&
                bool(vk12_features.descriptorBindingPartiallyBound) &&
                bool(vk12_features.runtimeDescriptorArray) &&
                MaxBindlessSampledImages() >= 4096u && MaxBindlessSamplers() >= 128u;

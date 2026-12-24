@@ -67,6 +67,7 @@ struct GlobalRegistryBridge {
     std::atomic<u64> submeshes_fallback{0};
     std::atomic<u64> submeshes_wind_or_skin{0};
     std::atomic<u64> submeshes_fb_alpha{0};
+    std::atomic<u64> submeshes_fb_cutout{0};
     std::atomic<u64> rt_mixed_submeshes_skipped{0};
     std::array<std::atomic<u64>, 10> fallback_reasons{};
 
@@ -215,8 +216,12 @@ void StaticMeshRegistry::EnqueueEntityRegistrationGlobal(const StaticEntityRegHe
     b.submeshes_opaque_mdi.fetch_add(submesh_count, std::memory_order_relaxed);
     b.submeshes_fallback.fetch_add(hdr.fallback_submesh_count, std::memory_order_relaxed);
     b.submeshes_wind_or_skin.fetch_add(hdr.wind_or_skin_submeshes, std::memory_order_relaxed);
-    if (hdr.fallback_submesh_count > hdr.wind_or_skin_submeshes) {
-        b.submeshes_fb_alpha.fetch_add(hdr.fallback_submesh_count - hdr.wind_or_skin_submeshes,
+    b.submeshes_fb_cutout.fetch_add(hdr.cutout_gbuf_submeshes, std::memory_order_relaxed);
+    const u32 non_wind_fb = (hdr.fallback_submesh_count > hdr.wind_or_skin_submeshes)
+                                ? (hdr.fallback_submesh_count - hdr.wind_or_skin_submeshes)
+                                : 0u;
+    if (non_wind_fb > hdr.cutout_gbuf_submeshes) {
+        b.submeshes_fb_alpha.fetch_add(non_wind_fb - hdr.cutout_gbuf_submeshes,
                                        std::memory_order_relaxed);
     }
 
@@ -258,11 +263,15 @@ void StaticMeshRegistry::NoteFallbackEntityGlobal(u32 fallback_submeshes,
     }
     const u32 reason = (wind_or_skin_submeshes >> 16u) & 0xFu;
     const u32 wind_cnt = wind_or_skin_submeshes & 0xFFFFu;
+    const u32 cutout_cnt = (wind_or_skin_submeshes >> 20u) & 0xFFFu;
     b.entities_fallback.fetch_add(1u, std::memory_order_relaxed);
     b.submeshes_fallback.fetch_add(fallback_submeshes, std::memory_order_relaxed);
     b.submeshes_wind_or_skin.fetch_add(wind_cnt, std::memory_order_relaxed);
-    if (reason == 5u && fallback_submeshes > wind_cnt) {
-        b.submeshes_fb_alpha.fetch_add(fallback_submeshes - wind_cnt, std::memory_order_relaxed);
+    b.submeshes_fb_cutout.fetch_add(cutout_cnt, std::memory_order_relaxed);
+    const u32 non_wind_fb =
+        (fallback_submeshes > wind_cnt) ? (fallback_submeshes - wind_cnt) : 0u;
+    if (reason == 5u && non_wind_fb > cutout_cnt) {
+        b.submeshes_fb_alpha.fetch_add(non_wind_fb - cutout_cnt, std::memory_order_relaxed);
     }
     b.fallback_reasons[(reason < 10u) ? reason : 9u].fetch_add(1u, std::memory_order_relaxed);
 }
@@ -546,7 +555,7 @@ u32 StaticMeshRegistry::InternDrawGroup(const u32 (&words)[8], bool& out_dirty) 
 }
 
 void StaticMeshRegistry::TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen, u64 retire_tick,
-                                               bool recycle_slot) {
+                                               bool recycle_slot, BindlessRegistry* bindless) {
     if (entity_slot >= entity_to_instances_.size()) {
         return;
     }
@@ -617,6 +626,12 @@ void StaticMeshRegistry::TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen
                 } else {
                     u16_arena_.DeferFree(mm.mega_ib_first_idx, mm.mega_ib_count, retire_tick);
                 }
+                if (bindless && bindless->IsAvailable() &&
+                    mm.material_id != kBindlessDefaultMaterialSlot) {
+                    bindless->ReleaseMaterial(mm.material_id, retire_tick);
+                    mm.material_id = kBindlessDefaultMaterialSlot;
+                }
+                cpu_meshes_cold_[mid].material_id = kBindlessDefaultMaterialSlot;
                 free_mesh_ids_.push_back(mid);
                 if (live_meshes_ > 0u) {
                     --live_meshes_;
@@ -632,7 +647,8 @@ void StaticMeshRegistry::TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen
     }
 }
 
-void StaticMeshRegistry::ProcessRetirements(const std::vector<PendingRetireItem>& retires) {
+void StaticMeshRegistry::ProcessRetirements(const std::vector<PendingRetireItem>& retires,
+                                            BindlessRegistry* bindless) {
     if (retires.empty() || live_meshes_ == 0u || mesh_high_water_ == 0u) {
         return;
     }
@@ -686,7 +702,8 @@ void StaticMeshRegistry::ProcessRetirements(const std::vector<PendingRetireItem>
         }
         // Tombstone & recycle slot immediately (with gen-guard so any later CPU 1 release
         // for the same (eslot, egen) cannot double-free or clobber a recycled occupant).
-        TombstoneEntityOnCpu3(eslot, entity_gen_cpu3_[eslot], max_tick, /*recycle_slot=*/true);
+        TombstoneEntityOnCpu3(eslot, entity_gen_cpu3_[eslot], max_tick, /*recycle_slot=*/true,
+                              bindless);
     }
 }
 
@@ -844,19 +861,28 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
     auto& b = Bridge();
     const bool bindless_on = (bindless != nullptr && bindless->IsAvailable());
 
-    // Forward fallback submesh deltas (wind/skin, alpha-only, other) into Tier 2 G-Buffer audit.
+    // Forward fallback & cutout submesh deltas into Tier 2 G-Buffer audit (zero double counting).
     if (bindless_on) {
         const u64 cur_fb = b.submeshes_fallback.load(std::memory_order_relaxed);
         const u64 cur_wind = b.submeshes_wind_or_skin.load(std::memory_order_relaxed);
         const u64 cur_alpha = b.submeshes_fb_alpha.load(std::memory_order_relaxed);
+        const u64 cur_cutout = b.submeshes_fb_cutout.load(std::memory_order_relaxed);
         const u64 d_fb = (cur_fb > last_synced_fb_subs_) ? (cur_fb - last_synced_fb_subs_) : 0u;
         const u64 d_wind = (cur_wind > last_synced_fb_wind_) ? (cur_wind - last_synced_fb_wind_) : 0u;
         const u64 d_alpha =
             (cur_alpha > last_synced_fb_alpha_) ? (cur_alpha - last_synced_fb_alpha_) : 0u;
+        const u64 d_cutout =
+            (cur_cutout > last_synced_fb_cutout_) ? (cur_cutout - last_synced_fb_cutout_) : 0u;
         if (d_fb > 0u) {
-            const u64 w = std::min(d_wind, d_fb);
-            const u64 a = std::min(d_alpha, d_fb - w);
-            const u64 o = d_fb - w - a;
+            const u64 c = std::min(d_cutout, d_fb);
+            for (u64 k = 0; k < c; ++k) {
+                bindless->NoteGbufSubmeshAudit(GbufPsoBucket::AlphaCutout1L,
+                                               GbufFallbackReason::None);
+            }
+            const u64 rem_fb = d_fb - c;
+            const u64 w = std::min(d_wind, rem_fb);
+            const u64 a = std::min(d_alpha, rem_fb - w);
+            const u64 o = rem_fb - w - a;
             bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(w), GbufFallbackReason::WindOrSkin);
             bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(a),
                                                 GbufFallbackReason::AlphaOrTranslucent);
@@ -864,6 +890,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
             last_synced_fb_subs_ = cur_fb;
             last_synced_fb_wind_ = cur_wind;
             last_synced_fb_alpha_ = cur_alpha;
+            last_synced_fb_cutout_ = cur_cutout;
         }
     }
 
@@ -909,10 +936,10 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
 
     // 3. Process VA retirements & CPU 1 entity releases BEFORE reclaiming or adding new entries.
     if (!retires.empty()) {
-        ProcessRetirements(retires);
+        ProcessRetirements(retires, bindless);
     }
     for (const auto& [eslot, egen] : releases) {
-        TombstoneEntityOnCpu3(eslot, egen, cur_tick, /*recycle_slot=*/true);
+        TombstoneEntityOnCpu3(eslot, egen, cur_tick, /*recycle_slot=*/true, bindless);
     }
 
     // 4. Strictly gpu_timeline-gated reclamation of StaticIndexMegaBuffer slices.
@@ -1028,7 +1055,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
 
             // Clear any prior instances owned by this entity slot before replacing.
             if (!entity_to_instances_[eslot].empty()) {
-                TombstoneEntityOnCpu3(eslot, 0u, cur_tick, /*recycle_slot=*/false);
+                TombstoneEntityOnCpu3(eslot, 0u, cur_tick, /*recycle_slot=*/false, bindless);
             }
 
             bool dg_dirty = false;
@@ -1138,7 +1165,9 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                         mat_entry.mat_key_hash = sm.mat_key_hash;
                         std::memcpy(mat_entry.albedo_scale, sm.mat_cb_reg0, 16u);
                         std::memcpy(mat_entry.spec_rough_params, sm.mat_cb_reg1, 16u);
-                        material_id = bindless->InternMaterial(mat_entry);
+                        std::memcpy(mat_entry.uv_scale01, sm.mat_uv_scale01, 16u);
+                        material_id = bindless->AcquireMaterial(
+                            mat_entry, sm.tex_guest_addrs, sm.tex_srgb_mask, sm.tex_present_mask);
                     }
 
                     GpuStaticMeshCold cold{};
@@ -1173,6 +1202,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                         .mega_ib_count = alloc.count,
                         .ref_count = 1u,
                         .chunk_gen = cgen,
+                        .material_id = material_id,
                         .is_u32 = is_u32,
                         .alive = true,
                     };
@@ -1269,7 +1299,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                 // Roll back partial entity cleanly so it stays 100% on legacy path.
                 entity_to_instances_[eslot] = std::move(created_instances);
                 entity_gen_cpu3_[eslot] = egen;
-                TombstoneEntityOnCpu3(eslot, egen, cur_tick, /*recycle_slot=*/false);
+                TombstoneEntityOnCpu3(eslot, egen, cur_tick, /*recycle_slot=*/false, bindless);
             }
         }
 

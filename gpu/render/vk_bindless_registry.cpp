@@ -6,7 +6,6 @@
 #include <cstring>
 
 #include "buffers/buffer.h"
-#include "common/logging/log.h"
 #include "render/scheduler.h"
 #include "vulkan/instance.h"
 
@@ -30,6 +29,9 @@ constexpr std::array<const char*, kBindlessReservedTextureSlots> kFallbackNames 
 
 } // namespace
 
+BindlessRegistry::MaterialStagingSlot::MaterialStagingSlot() = default;
+BindlessRegistry::MaterialStagingSlot::~MaterialStagingSlot() = default;
+
 BindlessRegistry::BindlessRegistry(const Instance& instance, Scheduler& scheduler)
     : instance_{instance}, scheduler_{scheduler}, mode_{GetBindlessMode()},
       supported_{instance.IsBindlessSupported()} {
@@ -37,17 +39,20 @@ BindlessRegistry::BindlessRegistry(const Instance& instance, Scheduler& schedule
         return; // Strictly 0 B VRAM and 0.000 ms CPU
     }
     if (!supported_) {
-        LOG_WARNING(Render_Vulkan,
-                    "[VkBindlessRegistry] BB_GPU_BINDLESS={} requested but device lacks Vulkan 1.2 "
-                    "descriptor indexing (sampled={} samplers={}); falling back to Off",
-                    static_cast<u32>(mode_), instance_.MaxBindlessSampledImages(),
-                    instance_.MaxBindlessSamplers());
+        std::fprintf(stderr,
+                     "[VkBindlessRegistry] BB_GPU_BINDLESS=%u requested but device lacks Vulkan 1.2 "
+                     "descriptor indexing / UpdateUnusedWhilePending (sampled=%u samplers=%u); "
+                     "falling back to Off\n",
+                     static_cast<u32>(mode_), instance_.MaxBindlessSampledImages(),
+                     instance_.MaxBindlessSamplers());
+        std::fflush(stderr);
         return;
     }
 
     if (!InitVulkanResources()) {
-        LOG_ERROR(Render_Vulkan,
-                  "[VkBindlessRegistry] Failed to initialize Set 2 resources; falling back to Off");
+        std::fprintf(stderr,
+                     "[VkBindlessRegistry] Failed to initialize Set 2 resources; falling back to Off\n");
+        std::fflush(stderr);
         return;
     }
 
@@ -55,11 +60,14 @@ BindlessRegistry::BindlessRegistry(const Instance& instance, Scheduler& schedule
     initialized_ = true;
     s_active_instance_.store(this, std::memory_order_release);
 
-    LOG_INFO(Render_Vulkan,
-             "[VkBindlessRegistry] Set 2 initialized (mode={} [1=Active,2=DryRunAudit] | "
-             "tex_cap={} sampler_cap={} mat_cap={} | low_vram={})",
-             static_cast<u32>(mode_), max_textures_, max_samplers_, max_materials_,
-             instance_.IsLowVramDevice() ? 1 : 0);
+    std::fprintf(stderr,
+                 "[VkBindlessRegistry] Set 2 initialized (mode=%u [1=Active,2=DryRunAudit] | "
+                 "tex_cap=%u sampler_cap=%u mat_cap=%u staging_ring=%ux%uB | low_vram=%d)\n",
+                 static_cast<u32>(mode_), max_textures_, max_samplers_, max_materials_,
+                 kBindlessStagingRingSlots,
+                 static_cast<u32>(staging_slot_capacity_entries_ * sizeof(GpuMaterialEntry)),
+                 instance_.IsLowVramDevice() ? 1 : 0);
+    std::fflush(stderr);
 }
 
 BindlessRegistry::~BindlessRegistry() {
@@ -73,8 +81,11 @@ BindlessRegistry::~BindlessRegistry() {
     std::scoped_lock lk{mutex_};
     initialized_ = false;
     sampler_key_handles_.clear();
-    guest_addr_to_tex_slot_.clear();
-    material_staging_.reset();
+    tex_key_to_mat_subs_.clear();
+    tex_lookup_.Clear();
+    for (auto& s : material_staging_ring_) {
+        s.buf.reset();
+    }
     material_ssbo_.reset();
     fallback_init_staging_.reset();
     fallback_sampler_.reset();
@@ -105,6 +116,7 @@ bool BindlessRegistry::InitVulkanResources() {
     tex_alloc_.Reset(max_textures_, kBindlessReservedTextureSlots);
     sampler_table_.Reset(max_samplers_, kBindlessReservedSamplerSlots);
     material_table_.Reset(max_materials_);
+    material_staging_tracker_.Reset();
 
     // 1. Set 2 DescriptorSetLayout (binding 0: texture2D[], binding 1: sampler[], binding 2: SSBO)
     constexpr vk::ShaderStageFlags kBindlessStages = vk::ShaderStageFlagBits::eVertex |
@@ -131,12 +143,10 @@ bool BindlessRegistry::InitVulkanResources() {
         },
     }};
 
-    vk::DescriptorBindingFlags array_flags =
+    const vk::DescriptorBindingFlags array_flags =
         vk::DescriptorBindingFlagBits::eUpdateAfterBind |
-        vk::DescriptorBindingFlagBits::ePartiallyBound;
-    if (instance_.IsBindlessUpdateUnusedWhilePendingSupported()) {
-        array_flags |= vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending;
-    }
+        vk::DescriptorBindingFlagBits::ePartiallyBound |
+        vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending;
     const std::array<vk::DescriptorBindingFlags, 3> binding_flags = {
         array_flags,
         array_flags,
@@ -252,13 +262,18 @@ bool BindlessRegistry::InitVulkanResources() {
     fallback_sampler_ = std::move(smp);
     Vulkan::SetObjectName(dev, *fallback_sampler_, "BindlessFallbackSampler0");
 
-    // 5. GpuMaterialTable SSBO (DeviceLocal + HostUncached staging for dirty uploads)
+    // 5. GpuMaterialTable SSBO + 4-slot HostUncached staging ring (never overwrites in-flight copies)
     const u64 mat_bytes = static_cast<u64>(max_materials_) * sizeof(GpuMaterialEntry);
     material_ssbo_ = std::make_unique<VideoCore::Buffer>(
         instance_, 0, mat_bytes, VideoCore::MemoryType::DeviceLocal, "BindlessMaterialTableSSBO");
-    material_staging_ = std::make_unique<VideoCore::Buffer>(
-        instance_, 0, mat_bytes, VideoCore::MemoryType::HostUncached,
-        "BindlessMaterialTableStaging");
+    staging_slot_capacity_entries_ = low_vram ? 1024u : 2048u; // 128 KiB / 256 KiB per ring slot
+    const u64 staging_slot_bytes =
+        static_cast<u64>(staging_slot_capacity_entries_) * sizeof(GpuMaterialEntry);
+    for (u32 i = 0; i < kBindlessStagingRingSlots; ++i) {
+        material_staging_ring_[i].buf = std::make_unique<VideoCore::Buffer>(
+            instance_, 0, staging_slot_bytes, VideoCore::MemoryType::HostUncached,
+            "BindlessMaterialStagingRing");
+    }
 
     // 6. Write immutable fallback slots [0..3], sampler [0], and material SSBO [binding 2]
     std::array<vk::DescriptorImageInfo, kBindlessReservedTextureSlots> fb_infos{};
@@ -412,16 +427,49 @@ void BindlessRegistry::WriteSamplerDescriptorLocked(u32 slot, vk::Sampler sample
     instance_.GetDevice().updateDescriptorSets(1u, &write, 0u, nullptr);
 }
 
-u32 BindlessRegistry::RegisterSampledImageViewGlobal(vk::ImageView view,
-                                                     VAddr guest_addr) noexcept {
+void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKey& key,
+                                                       u32 active_slot) noexcept {
+    auto it = tex_key_to_mat_subs_.find(key);
+    if (it == tex_key_to_mat_subs_.end()) {
+        return;
+    }
+    const bool valid = (active_slot != kInvalidBindlessSlot && active_slot <= 0xFFFFu);
+    for (auto& sub : it->second) {
+        if (!material_table_.IsLive(sub.mat_id)) {
+            continue;
+        }
+        const u16 dst_slot = valid ? static_cast<u16>(active_slot)
+                                   : DefaultFallbackTexSlotForIndex(sub.tex_idx);
+        material_table_.PatchTexSlot(sub.mat_id, sub.tex_idx, dst_slot);
+        if (valid && sub.is_resolved == 0u) {
+            sub.is_resolved = 1u;
+            ++stat_mat_tex_resolved_;
+            if (stat_mat_tex_pending_ > 0u) {
+                --stat_mat_tex_pending_;
+            }
+        } else if (!valid && sub.is_resolved != 0u) {
+            sub.is_resolved = 0u;
+            if (stat_mat_tex_resolved_ > 0u) {
+                --stat_mat_tex_resolved_;
+            }
+            ++stat_mat_tex_pending_;
+        }
+    }
+}
+
+u32 BindlessRegistry::RegisterSampledImageViewGlobal(vk::ImageView view, VAddr guest_addr,
+                                                     bool is_srgb, bool lookup_eligible,
+                                                     u8 lookup_priority) noexcept {
     BindlessRegistry* inst = s_active_instance_.load(std::memory_order_acquire);
     if (!inst || !view) {
         return kInvalidBindlessSlot;
     }
-    return inst->RegisterSampledImageView(view, guest_addr);
+    return inst->RegisterSampledImageView(view, guest_addr, is_srgb, lookup_eligible,
+                                          lookup_priority);
 }
 
-void BindlessRegistry::UnregisterSampledImageViewGlobal(u32 slot, VAddr guest_addr) noexcept {
+void BindlessRegistry::UnregisterSampledImageViewGlobal(u32 slot, VAddr guest_addr,
+                                                        bool is_srgb) noexcept {
     if (slot == kInvalidBindlessSlot) {
         return;
     }
@@ -429,7 +477,7 @@ void BindlessRegistry::UnregisterSampledImageViewGlobal(u32 slot, VAddr guest_ad
     if (!inst) {
         return;
     }
-    inst->UnregisterSampledImageView(slot, guest_addr);
+    inst->UnregisterSampledImageView(slot, guest_addr, is_srgb);
 }
 
 u32 BindlessRegistry::RegisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept {
@@ -451,7 +499,9 @@ void BindlessRegistry::UnregisterSamplerGlobal(u64 sampler_key, vk::Sampler samp
     inst->UnregisterSampler(sampler_key, sampler);
 }
 
-u32 BindlessRegistry::RegisterSampledImageView(vk::ImageView view, VAddr guest_addr) noexcept {
+u32 BindlessRegistry::RegisterSampledImageView(vk::ImageView view, VAddr guest_addr, bool is_srgb,
+                                               bool lookup_eligible,
+                                               u8 lookup_priority) noexcept {
     std::scoped_lock lk{mutex_};
     if (!initialized_) {
         return kInvalidBindlessSlot;
@@ -461,27 +511,32 @@ u32 BindlessRegistry::RegisterSampledImageView(vk::ImageView view, VAddr guest_a
         return kInvalidBindlessSlot;
     }
     WriteTextureDescriptorLocked(slot, view);
-    if (guest_addr != 0u) {
-        guest_addr_to_tex_slot_[guest_addr] = slot;
+    if (lookup_eligible && guest_addr != 0u) {
+        u32 active_slot = kInvalidBindlessSlot;
+        if (tex_lookup_.Insert(guest_addr, is_srgb, slot, lookup_priority, active_slot)) {
+            RepatchMaterialsForTexKeyLocked(BindlessTexLookupKey{guest_addr, is_srgb}, active_slot);
+        }
     }
     return slot;
 }
 
-void BindlessRegistry::UnregisterSampledImageView(u32 slot, VAddr guest_addr) noexcept {
+void BindlessRegistry::UnregisterSampledImageView(u32 slot, VAddr guest_addr,
+                                                  bool is_srgb) noexcept {
     std::scoped_lock lk{mutex_};
     if (!initialized_) {
         return;
     }
     if (guest_addr != 0u) {
-        auto it = guest_addr_to_tex_slot_.find(guest_addr);
-        if (it != guest_addr_to_tex_slot_.end() && it->second == slot) {
-            guest_addr_to_tex_slot_.erase(it);
+        u32 fallback_slot = kInvalidBindlessSlot;
+        if (tex_lookup_.Remove(guest_addr, is_srgb, slot, fallback_slot)) {
+            RepatchMaterialsForTexKeyLocked(BindlessTexLookupKey{guest_addr, is_srgb},
+                                            fallback_slot);
         }
     }
     const u64 retire_tick = scheduler_.CurrentTick();
     if (tex_alloc_.Retire(slot, retire_tick)) {
         // Immediately overwrite with immutable fallback slot 0 so no live descriptor references
-        // the VkImageView that is about to be destroyed.
+        // the VkImageView that is being retired/destroyed.
         WriteTextureDescriptorLocked(slot, *fallback_views_[kBindlessTexFallbackWhite]);
     }
 }
@@ -525,8 +580,6 @@ void BindlessRegistry::UnregisterSampler(u64 sampler_key, vk::Sampler sampler) n
         return;
     }
 
-    // Another VideoCore::Sampler still shares this deduplicated slot: ensure the descriptor
-    // points to a live handle if the destroyed one was currently bound.
     if (hit != sampler_key_handles_.end()) {
         auto& live = hit->second.live;
         auto rm = std::find(live.begin(), live.end(), sampler);
@@ -546,21 +599,105 @@ void BindlessRegistry::UnregisterSampler(u64 sampler_key, vk::Sampler sampler) n
     }
 }
 
-u32 BindlessRegistry::LookupTextureSlotByGuestAddr(VAddr guest_addr) const noexcept {
+u32 BindlessRegistry::LookupTextureSlot(VAddr guest_addr, bool is_srgb) const noexcept {
     if (guest_addr == 0u) {
         return kInvalidBindlessSlot;
     }
     std::scoped_lock lk{mutex_};
-    auto it = guest_addr_to_tex_slot_.find(guest_addr);
-    return (it != guest_addr_to_tex_slot_.end()) ? it->second : kInvalidBindlessSlot;
+    return tex_lookup_.Lookup(guest_addr, is_srgb);
 }
 
-u32 BindlessRegistry::InternMaterial(const GpuMaterialEntry& entry) noexcept {
+u32 BindlessRegistry::AcquireMaterial(const GpuMaterialEntry& base_entry,
+                                      const u64 (&tex_guest_addrs)[kMatTexSlotCount],
+                                      u16 tex_srgb_mask, u16 tex_present_mask) noexcept {
     std::scoped_lock lk{mutex_};
     if (!initialized_) {
         return kBindlessDefaultMaterialSlot;
     }
-    return material_table_.Intern(entry);
+
+    BindlessMaterialKey key{};
+    key.base_entry = base_entry;
+    for (u32 i = 0; i < kMatTexSlotCount; ++i) {
+        key.base_entry.tex_slots[i] = DefaultFallbackTexSlotForIndex(i);
+        key.tex_guest_addrs[i] = tex_guest_addrs[i];
+    }
+    key.tex_srgb_mask = tex_srgb_mask;
+    key.tex_present_mask = tex_present_mask;
+
+    bool newly_allocated = false;
+    const u32 mat_id = material_table_.Acquire(key, newly_allocated);
+    if (!newly_allocated || mat_id == kBindlessDefaultMaterialSlot) {
+        return mat_id;
+    }
+
+    GpuMaterialEntry resolved = key.base_entry;
+    for (u32 i = 0; i < kMatTexSlotCount; ++i) {
+        const u64 va = tex_guest_addrs[i];
+        if (va == 0u) {
+            continue;
+        }
+        const bool is_srgb = ((tex_srgb_mask >> i) & 1u) != 0u;
+        const BindlessTexLookupKey tkey{va, is_srgb};
+        const u32 live_slot = tex_lookup_.Lookup(va, is_srgb);
+        const bool is_res = (live_slot != kInvalidBindlessSlot && live_slot <= 0xFFFFu);
+        if (is_res) {
+            resolved.tex_slots[i] = static_cast<u16>(live_slot);
+            ++stat_mat_tex_resolved_;
+        } else {
+            ++stat_mat_tex_pending_;
+        }
+        ++stat_mat_tex_total_;
+        tex_key_to_mat_subs_[tkey].push_back(
+            MaterialTexSub{mat_id, static_cast<u8>(i), is_res ? u8{1u} : u8{0u}});
+    }
+    material_table_.UpdateEntry(mat_id, resolved);
+    return mat_id;
+}
+
+void BindlessRegistry::ReleaseMaterial(u32 mat_id, u64 retire_tick) noexcept {
+    if (mat_id == kBindlessDefaultMaterialSlot) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (!initialized_ || !material_table_.IsLive(mat_id)) {
+        return;
+    }
+    // Snapshot the material's texture key before Release clears it if refcount drops to 0.
+    const BindlessMaterialKey prev_key = material_table_.KeyAt(mat_id);
+    if (!material_table_.Release(mat_id, retire_tick)) {
+        return; // Still referenced by other live meshes
+    }
+
+    for (u32 i = 0; i < kMatTexSlotCount; ++i) {
+        const u64 va = prev_key.tex_guest_addrs[i];
+        if (va == 0u) {
+            continue;
+        }
+        const bool is_srgb = ((prev_key.tex_srgb_mask >> i) & 1u) != 0u;
+        const BindlessTexLookupKey tkey{va, is_srgb};
+        auto it = tex_key_to_mat_subs_.find(tkey);
+        if (it == tex_key_to_mat_subs_.end()) {
+            continue;
+        }
+        auto& subs = it->second;
+        for (size_t k = 0; k < subs.size();) {
+            if (subs[k].mat_id == mat_id && subs[k].tex_idx == i) {
+                if (subs[k].is_resolved != 0u) {
+                    if (stat_mat_tex_resolved_ > 0u) --stat_mat_tex_resolved_;
+                } else {
+                    if (stat_mat_tex_pending_ > 0u) --stat_mat_tex_pending_;
+                }
+                if (stat_mat_tex_total_ > 0u) --stat_mat_tex_total_;
+                subs[k] = subs.back();
+                subs.pop_back();
+            } else {
+                ++k;
+            }
+        }
+        if (subs.empty()) {
+            tex_key_to_mat_subs_.erase(it);
+        }
+    }
 }
 
 void BindlessRegistry::NoteGbufSubmeshAudit(GbufPsoBucket bucket,
@@ -587,29 +724,63 @@ void BindlessRegistry::NoteGbufFallbackSubmeshes(u32 count,
 }
 
 void BindlessRegistry::FlushDirtyMaterials() {
-    u64 byte_off = 0u;
-    u64 byte_len = 0u;
+    u32 ring_idx = kInvalidBindlessSlot;
+    std::vector<vk::BufferCopy> copies;
+    u64 flush_bytes = 0u;
+
     {
         std::scoped_lock lk{mutex_};
-        u32 first = 0u;
-        u32 count = 0u;
-        if (!material_table_.ConsumeDirtyRange(first, count) || count == 0u) {
+        if (!material_table_.HasDirtySlots()) {
             return;
         }
-        byte_off = static_cast<u64>(first) * sizeof(GpuMaterialEntry);
-        byte_len = static_cast<u64>(count) * sizeof(GpuMaterialEntry);
-        u8* staging = material_staging_->mapped_data.data();
-        std::memcpy(staging + byte_off, material_table_.Entries().data() + first, byte_len);
-        material_staging_->Flush(byte_off, byte_len);
+        auto is_free = [this](u64 tick) { return scheduler_.IsFree(tick); };
+        ring_idx = material_staging_tracker_.TryAcquire(is_free);
+        if (ring_idx == kInvalidBindlessSlot) {
+            return; // All 4 staging ring slots still in flight; leave dirty slots for next tick
+        }
+
+        std::vector<u32> dirty_ids;
+        material_table_.PopDirtyBatch(staging_slot_capacity_entries_, dirty_ids);
+        if (dirty_ids.empty()) {
+            return;
+        }
+
+        u8* staging = material_staging_ring_[ring_idx].buf->mapped_data.data();
+        u64 staging_off = 0u;
+        size_t i = 0;
+        while (i < dirty_ids.size()) {
+            const u32 run_start = dirty_ids[i];
+            u32 run_len = 1u;
+            while (i + run_len < dirty_ids.size() &&
+                   dirty_ids[i + run_len] == run_start + run_len) {
+                ++run_len;
+            }
+            const u64 run_bytes = static_cast<u64>(run_len) * sizeof(GpuMaterialEntry);
+            for (u32 k = 0; k < run_len; ++k) {
+                std::memcpy(staging + staging_off + static_cast<u64>(k) * sizeof(GpuMaterialEntry),
+                            &material_table_.EntryAt(run_start + k), sizeof(GpuMaterialEntry));
+            }
+            copies.push_back(vk::BufferCopy{
+                .srcOffset = staging_off,
+                .dstOffset = static_cast<u64>(run_start) * sizeof(GpuMaterialEntry),
+                .size = run_bytes,
+            });
+            staging_off += run_bytes;
+            i += run_len;
+        }
+        flush_bytes = staging_off;
+        material_staging_ring_[ring_idx].buf->Flush(0u, flush_bytes);
     }
 
-    const vk::Buffer src = material_staging_->Handle();
-    const vk::Buffer dst = material_ssbo_->Handle();
-    const vk::BufferCopy region{byte_off, byte_off, byte_len};
+    if (copies.empty() || flush_bytes == 0u) {
+        return;
+    }
 
+    const vk::Buffer src = material_staging_ring_[ring_idx].buf->Handle();
+    const vk::Buffer dst = material_ssbo_->Handle();
     scheduler_.EndRendering();
-    scheduler_.Record([src, dst, region](vk::CommandBuffer cmdbuf) {
-        cmdbuf.copyBuffer(src, dst, 1u, &region);
+    scheduler_.Record([src, dst, regions = std::move(copies)](vk::CommandBuffer cmdbuf) {
+        cmdbuf.copyBuffer(src, dst, static_cast<u32>(regions.size()), regions.data());
         const vk::MemoryBarrier2 mb{
             .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -623,6 +794,10 @@ void BindlessRegistry::FlushDirtyMaterials() {
             .pMemoryBarriers = &mb,
         });
     });
+
+    const u64 submit_tick = scheduler_.CurrentTick();
+    std::scoped_lock lk{mutex_};
+    material_staging_tracker_.MarkSubmitted(ring_idx, submit_tick);
 }
 
 void BindlessRegistry::ProcessFrameMaintenance() {
@@ -644,6 +819,7 @@ void BindlessRegistry::ProcessFrameMaintenance() {
         auto is_free = [this](u64 retire_tick) { return scheduler_.IsFree(retire_tick); };
         tex_alloc_.ReclaimCompletedIf(is_free);
         sampler_table_.ReclaimCompletedIf(is_free);
+        material_table_.ReclaimCompletedIf(is_free);
 
         const auto now = std::chrono::steady_clock::now();
         if (now - last_log_tp_ >= std::chrono::seconds(5)) {
@@ -675,9 +851,14 @@ BindlessRegistrySnapshot BindlessRegistry::SnapshotStats() const noexcept {
     s.sampler_dedup_hits = sampler_table_.DedupHits();
     s.sampler_quarantined = sampler_table_.QuarantinedCount();
     s.sampler_reclaimed = sampler_table_.TotalReclaimed();
-    s.material_count = material_table_.Count();
+    s.material_live = material_table_.LiveCount();
     s.material_cap = material_table_.Capacity();
     s.material_dedup_hits = material_table_.DedupHits();
+    s.material_quarantined = material_table_.QuarantinedCount();
+    s.material_reclaimed = material_table_.TotalReclaimed();
+    s.mat_tex_total = stat_mat_tex_total_;
+    s.mat_tex_resolved = stat_mat_tex_resolved_;
+    s.mat_tex_pending = stat_mat_tex_pending_;
     s.gbuf_audit = gbuf_audit_;
     return s;
 }
@@ -689,28 +870,53 @@ void BindlessRegistry::LogAuditSummary(const char* reason) const {
     const u64 covered = s.gbuf_audit.CoveredSubmeshes();
     const u64 total = s.gbuf_audit.total_static_submeshes;
     const double cov_pct = s.gbuf_audit.CoveragePercent();
+    const double tex_pct =
+        s.mat_tex_total > 0u
+            ? (100.0 * static_cast<double>(s.mat_tex_resolved) / static_cast<double>(s.mat_tex_total))
+            : 0.0;
 
-    LOG_INFO(Render_Vulkan,
-             "[VkBindlessRegistry][{}] tex_slots={}/{} (q={} recl={}) | "
-             "sampler_slots={}/{} (dedup={} q={} recl={}) | "
-             "materials={}/{} (dedup={}) | "
-             "gbuf_static={}/{} ({:.1f}%: 1L={} 2LAlb={} 2LFull={} Cutout={}) | "
-             "fb={} (spx={} alpha={} wind={} multiVB={} attrs={} other={})",
-             reason ? reason : "periodic", s.tex_live, s.tex_cap, s.tex_quarantined,
-             s.tex_reclaimed, s.sampler_live, s.sampler_cap, s.sampler_dedup_hits,
-             s.sampler_quarantined, s.sampler_reclaimed, s.material_count, s.material_cap,
-             s.material_dedup_hits, covered, total, cov_pct,
-             b[static_cast<size_t>(GbufPsoBucket::Opaque1Layer)],
-             b[static_cast<size_t>(GbufPsoBucket::Opaque2LayerAlb)],
-             b[static_cast<size_t>(GbufPsoBucket::Opaque2LayerFull)],
-             b[static_cast<size_t>(GbufPsoBucket::AlphaCutout1L)],
-             b[static_cast<size_t>(GbufPsoBucket::Fallback)],
-             fb[static_cast<size_t>(GbufFallbackReason::UnsupportedSpx)],
-             fb[static_cast<size_t>(GbufFallbackReason::AlphaOrTranslucent)],
-             fb[static_cast<size_t>(GbufFallbackReason::WindOrSkin)],
-             fb[static_cast<size_t>(GbufFallbackReason::MultiVbStream)],
-             fb[static_cast<size_t>(GbufFallbackReason::MissingAttrs)],
-             fb[static_cast<size_t>(GbufFallbackReason::Other)]);
+    std::fprintf(stderr,
+                 "[VkBindlessRegistry][%s] tex_slots=%u/%u (q=%llu recl=%llu) | "
+                 "sampler_slots=%u/%u (dedup=%llu q=%llu recl=%llu) | "
+                 "materials=%u/%u (dedup=%llu q=%llu mat_recl=%llu) | "
+                 "mat_tex_resolved=%llu/%llu (%.1f%% | pending=%llu) | "
+                 "gbuf_static=%llu/%llu (%.1f%%: 1L=%llu 2LAlb=%llu 2LFull=%llu Cutout=%llu) | "
+                 "fb=%llu (spx=%llu alpha=%llu wind=%llu multiVB=%llu attrs=%llu other=%llu)\n",
+                 reason ? reason : "periodic", s.tex_live, s.tex_cap,
+                 static_cast<unsigned long long>(s.tex_quarantined),
+                 static_cast<unsigned long long>(s.tex_reclaimed), s.sampler_live, s.sampler_cap,
+                 static_cast<unsigned long long>(s.sampler_dedup_hits),
+                 static_cast<unsigned long long>(s.sampler_quarantined),
+                 static_cast<unsigned long long>(s.sampler_reclaimed), s.material_live,
+                 s.material_cap, static_cast<unsigned long long>(s.material_dedup_hits),
+                 static_cast<unsigned long long>(s.material_quarantined),
+                 static_cast<unsigned long long>(s.material_reclaimed),
+                 static_cast<unsigned long long>(s.mat_tex_resolved),
+                 static_cast<unsigned long long>(s.mat_tex_total), tex_pct,
+                 static_cast<unsigned long long>(s.mat_tex_pending),
+                 static_cast<unsigned long long>(covered), static_cast<unsigned long long>(total),
+                 cov_pct,
+                 static_cast<unsigned long long>(b[static_cast<size_t>(GbufPsoBucket::Opaque1Layer)]),
+                 static_cast<unsigned long long>(
+                     b[static_cast<size_t>(GbufPsoBucket::Opaque2LayerAlb)]),
+                 static_cast<unsigned long long>(
+                     b[static_cast<size_t>(GbufPsoBucket::Opaque2LayerFull)]),
+                 static_cast<unsigned long long>(
+                     b[static_cast<size_t>(GbufPsoBucket::AlphaCutout1L)]),
+                 static_cast<unsigned long long>(b[static_cast<size_t>(GbufPsoBucket::Fallback)]),
+                 static_cast<unsigned long long>(
+                     fb[static_cast<size_t>(GbufFallbackReason::UnsupportedSpx)]),
+                 static_cast<unsigned long long>(
+                     fb[static_cast<size_t>(GbufFallbackReason::AlphaOrTranslucent)]),
+                 static_cast<unsigned long long>(
+                     fb[static_cast<size_t>(GbufFallbackReason::WindOrSkin)]),
+                 static_cast<unsigned long long>(
+                     fb[static_cast<size_t>(GbufFallbackReason::MultiVbStream)]),
+                 static_cast<unsigned long long>(
+                     fb[static_cast<size_t>(GbufFallbackReason::MissingAttrs)]),
+                 static_cast<unsigned long long>(
+                     fb[static_cast<size_t>(GbufFallbackReason::Other)]));
+    std::fflush(stderr);
 }
 
 } // namespace Vulkan

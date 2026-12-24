@@ -46,10 +46,15 @@ struct ImageView {
     ImageView(ImageView&& other) noexcept;
     ImageView& operator=(ImageView&& other) noexcept;
 
+    /// Immediately detaches this view from Set 2 Bindless Registry (switches descriptor to fallback
+    /// and enters gpu_timeline quarantine at CurrentTick) BEFORE Deferred destruction starts.
+    void DetachBindlessEarly() noexcept;
+
     ImageViewInfo info;
     vk::UniqueImageView image_view;
     u32 bindless_tex_slot = 0xFFFFFFFFu;
     VAddr bindless_guest_addr = 0;
+    bool bindless_is_srgb = false;
 };
 
 } // namespace VideoCore

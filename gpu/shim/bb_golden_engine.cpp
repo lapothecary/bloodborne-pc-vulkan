@@ -495,11 +495,17 @@ static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, custom_world_row2) ==
 static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, mat_cb_reg1) ==
                   offsetof(Vulkan::StaticSubmeshRegDesc, mat_cb_reg1),
               "GxStaticSubmeshRegDesc mat_cb_reg1 offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, tex_guest_addrs) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, tex_guest_addrs),
+              "GxStaticSubmeshRegDesc tex_guest_addrs offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, tex_srgb_mask) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, tex_srgb_mask),
+              "GxStaticSubmeshRegDesc tex_srgb_mask offset mismatch");
 static_assert(sizeof(gx_csm::GxStaticEntityRegHeader) == sizeof(Vulkan::StaticEntityRegHeader),
               "GxStaticEntityRegHeader ABI mismatch");
-static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, wind_or_skin_submeshes) ==
-                  offsetof(Vulkan::StaticEntityRegHeader, wind_or_skin_submeshes),
-              "GxStaticEntityRegHeader field offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, cutout_gbuf_submeshes) ==
+                  offsetof(Vulkan::StaticEntityRegHeader, cutout_gbuf_submeshes),
+              "GxStaticEntityRegHeader cutout_gbuf_submeshes offset mismatch");
 
 std::uint32_t GX_SYSV_ABI bb_direct_vk_static_mesh_alloc_slot(std::uint32_t* out_gen) noexcept {
     std::uint32_t gen = 0u;

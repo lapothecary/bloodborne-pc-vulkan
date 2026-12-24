@@ -340,6 +340,17 @@ constexpr size_t kResolvedMatFlagsOffset        = 0x18u;  // uint32_t (1=opaque,
 constexpr size_t kResolvedMatIsSkinnedOffset    = 0x1du;  // uint8_t (0=rigid, !=0=skinned)
 constexpr size_t kResolvedMatDualSkinOffset     = 0x2cu;  // uint8_t (0=rigid)
 constexpr size_t kResolvedMatFlverMatPtrOffset  = 0x88u;  // uint8_t* GXFlverMaterial*
+constexpr size_t kResolvedMatTexListOffset      = 0xb0u;  // GXMaterialTextureList (sub_0e553b0)
+constexpr size_t kResolvedMatTexBeginOffset     = 0xb8u;  // const uint8_t* texEntry[count] (stride 0x38)
+constexpr size_t kResolvedMatTexEndOffset       = 0xc0u;  // const uint8_t* texEntryEnd
+constexpr size_t kMatTexEntryStride             = 0x38u;  // Sealed from 0x0e553b0 Material_BindTextures
+constexpr size_t kMatTexEntrySlotOffset         = 0x00u;  // int32_t PS SRV slot (sealed from 0x5360720)
+constexpr size_t kMatTexEntrySlotObjOffset      = 0x08u;  // void* slot_obj -> vtbl[0x18] -> tex_wrap -> vtbl[0x18] -> srv
+constexpr size_t kMatTexEntryTypeOffset         = 0x10u;  // uint32_t tex_type (1=Dif,2=Spc,3=Shi,5=Bump,6=Det,8=LM,9=Blend)
+constexpr size_t kMatTexEntryUvScaleXOffset     = 0x14u;  // float UV scale X
+constexpr size_t kMatTexEntryUvScaleYOffset     = 0x18u;  // float UV scale Y
+constexpr uint64_t kVmaVtblCgShaderResourceView = 0x0535f480ULL; // Sealed from 0x2166c99 GXDevice::CreateShaderResourceView
+constexpr size_t kCgSrvTSharpOffset             = 0x10u;  // 8-dword GCN T# inside CGShaderResourceView (0x2166cbc)
 constexpr size_t kFlverMatSpxStrDataOffset      = 0x58u;  // inline char16_t[8] or const char16_t* if cap >= 8
 constexpr size_t kFlverMatSpxStrLenOffset       = 0x68u;  // uint64_t
 constexpr size_t kFlverMatSpxStrCapOffset       = 0x70u;  // uint64_t
@@ -388,6 +399,11 @@ struct GxStaticSubmeshRegDesc {
     float    custom_world_row2[4];
     float    mat_cb_reg0[4];
     float    mat_cb_reg1[4];
+    float    mat_uv_scale01[4];
+    uint64_t tex_guest_addrs[12];
+    uint16_t tex_srgb_mask;
+    uint16_t tex_present_mask;
+    uint32_t tex_pad;
 };
 
 struct GxStaticEntityRegHeader {
@@ -409,6 +425,8 @@ struct GxStaticEntityRegHeader {
     uint16_t fallback_submesh_count;
     uint16_t total_submesh_count;
     uint16_t wind_or_skin_submeshes;
+    uint16_t cutout_gbuf_submeshes;
+    uint16_t pad_hdr;
 };
 
 struct alignas(16) GxShadowCullViewPod {

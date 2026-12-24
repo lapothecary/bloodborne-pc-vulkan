@@ -5,10 +5,11 @@
 //   - Set 2 `VkDescriptorSetLayout` / `VkDescriptorPool` / `VkDescriptorSet`:
 //       * binding 0: `texture2D[]` (UPDATE_AFTER_BIND | PARTIALLY_BOUND, up to 32768 / 8192 low-VRAM)
 //       * binding 1: `sampler[]`   (UPDATE_AFTER_BIND | PARTIALLY_BOUND, up to 1024 deduplicated)
-//       * binding 2: `GpuMaterialEntry[]` SSBO (128 B each, deduplicated)
+//       * binding 2: `GpuMaterialEntry[]` SSBO (128 B each, refcounted + gpu_timeline quarantined)
 //   - 4 immutable 1x1 fallback textures (white, flat normal, black, default rough/spec) + 1 default sampler.
-//   - Strict `gpu_timeline` quarantine (`scheduler.IsFree(retire_tick)`) with immediate fallback overwrite
-//     on ImageView/Sampler destruction so zero descriptors ever reference a destroyed handle.
+//   - 4-slot `HostUncached` staging ring (`material_staging_ring_`) gated by `scheduler_.IsFree(tick)`.
+//   - Priority-aware `(guest_addr, is_srgb)` multi-view lookup index with automatic deferred patching
+//     of `GpuMaterialEntry::tex_slots[12]` when world textures stream in or get recreated/detached.
 //   - Strictly `0 B` VRAM and `0.000 ms` CPU when `BB_GPU_BINDLESS=0` (default) or unsupported GPU.
 #pragma once
 
@@ -45,9 +46,14 @@ struct BindlessRegistrySnapshot {
     u64 sampler_dedup_hits = 0;
     u64 sampler_quarantined = 0;
     u64 sampler_reclaimed = 0;
-    u32 material_count = 0;
+    u32 material_live = 0;
     u32 material_cap = 0;
     u64 material_dedup_hits = 0;
+    u64 material_quarantined = 0;
+    u64 material_reclaimed = 0;
+    u64 mat_tex_total = 0;
+    u64 mat_tex_resolved = 0;
+    u64 mat_tex_pending = 0;
     BindlessGbufAuditStats gbuf_audit{};
 };
 
@@ -64,31 +70,43 @@ public:
     // ------------------------------------------------------------------------
 
     /// Registers a live 2D sampled color `VkImageView` from `TextureCache`.
-    /// Returns its bindless texture slot in `[4 .. max_textures-1]`, or `kInvalidBindlessSlot`.
-    [[nodiscard]] static u32 RegisterSampledImageViewGlobal(vk::ImageView view,
-                                                            VAddr guest_addr) noexcept;
+    /// When `lookup_eligible` is true, also indexes `(guest_addr, is_srgb)` with `lookup_priority`
+    /// (`2` = full mip-chain, `1` = mip-skipped world chain) and automatically patches any pending
+    /// `GpuMaterialEntry::tex_slots[]` referencing that texture.
+    [[nodiscard]] static u32 RegisterSampledImageViewGlobal(vk::ImageView view, VAddr guest_addr,
+                                                            bool is_srgb, bool lookup_eligible,
+                                                            u8 lookup_priority) noexcept;
 
-    /// Immediately overwrites `slot` with fallback slot 0 and quarantines it until `gpu_timeline`
-    /// completes. Safe to call during shutdown after `~BindlessRegistry()`.
-    static void UnregisterSampledImageViewGlobal(u32 slot, VAddr guest_addr) noexcept;
+    /// Immediately overwrites `slot` with fallback slot 0, repatches any affected materials to
+    /// remaining live views (or fallback), and quarantines `slot` until `gpu_timeline` completes.
+    static void UnregisterSampledImageViewGlobal(u32 slot, VAddr guest_addr,
+                                                 bool is_srgb) noexcept;
 
     /// Registers/deduplicates a live `VkSampler` by its state hash `sampler_key`.
-    /// Returns its bindless sampler slot in `[1 .. max_samplers-1]`, or `kInvalidBindlessSlot`.
     [[nodiscard]] static u32 RegisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept;
 
-    /// Releases a `VkSampler` reference; if other live `VideoCore::Sampler` objects share `sampler_key`,
-    /// seamlessly rebinds the slot to a remaining live handle; otherwise overwrites with fallback slot 0
-    /// and quarantines until `gpu_timeline` completes.
+    /// Releases a `VkSampler` reference; seamlessly rebinds if another live handle shares the key,
+    /// otherwise overwrites with fallback slot 0 and quarantines until `gpu_timeline` completes.
     static void UnregisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept;
 
-    /// Optional fast lookup for a currently-resident sampled 2D texture slot by guest GPU address.
-    [[nodiscard]] u32 LookupTextureSlotByGuestAddr(VAddr guest_addr) const noexcept;
+    /// Exact `(guest_addr, is_srgb)` lookup for currently-resident sampled 2D texture slot.
+    [[nodiscard]] u32 LookupTextureSlot(VAddr guest_addr, bool is_srgb) const noexcept;
 
     // ------------------------------------------------------------------------
-    // Material Table & G-Buffer Static Coverage Audit
+    // Refcounted Material Table & G-Buffer Static Coverage Audit
     // ------------------------------------------------------------------------
 
-    [[nodiscard]] u32 InternMaterial(const GpuMaterialEntry& entry) noexcept;
+    /// Acquires (or deduplicates) a refcounted `GpuMaterialEntry` slot, resolving all present
+    /// `tex_guest_addrs[12]` against `(guest_addr, is_srgb)` and subscribing any unstreamed slots
+    /// for automatic deferred patching when the texture arrives in `TextureCache`.
+    [[nodiscard]] u32 AcquireMaterial(const GpuMaterialEntry& base_entry,
+                                      const u64 (&tex_guest_addrs)[kMatTexSlotCount],
+                                      u16 tex_srgb_mask, u16 tex_present_mask) noexcept;
+
+    /// Decrements material refcount; when it reaches 0, unlinks texture subscriptions and
+    /// quarantines the slot until `retire_tick` finishes on the GPU.
+    void ReleaseMaterial(u32 mat_id, u64 retire_tick) noexcept;
+
     void NoteGbufSubmeshAudit(GbufPsoBucket bucket, GbufFallbackReason fb_reason) noexcept;
     void NoteGbufFallbackSubmeshes(u32 count, GbufFallbackReason fb_reason) noexcept;
 
@@ -96,9 +114,6 @@ public:
     // Per-submission maintenance (strictly outside RenderPass on CPU 3)
     // ------------------------------------------------------------------------
 
-    /// Transitions & uploads the 4 1x1 fallback textures on first call, flushes dirty
-    /// `GpuMaterialEntry[]` ranges to `material_ssbo_`, reclaims completed quarantine slots via
-    /// `scheduler.IsFree(tick)`, and emits periodic `[VkBindlessRegistry][5s]` audit telemetry.
     void ProcessFrameMaintenance();
 
     [[nodiscard]] bool IsAvailable() const noexcept {
@@ -113,14 +128,23 @@ public:
     void LogAuditSummary(const char* reason = "periodic") const;
 
 private:
+    struct MaterialTexSub {
+        u32 mat_id{0u};
+        u8 tex_idx{0u};
+        u8 is_resolved{0u};
+    };
+
     bool InitVulkanResources();
     void RecordFallbackTextureInit();
     void FlushDirtyMaterials();
     void WriteTextureDescriptorLocked(u32 slot, vk::ImageView view) noexcept;
     void WriteSamplerDescriptorLocked(u32 slot, vk::Sampler sampler) noexcept;
+    void RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKey& key,
+                                         u32 active_slot) noexcept;
 
-    u32 RegisterSampledImageView(vk::ImageView view, VAddr guest_addr) noexcept;
-    void UnregisterSampledImageView(u32 slot, VAddr guest_addr) noexcept;
+    u32 RegisterSampledImageView(vk::ImageView view, VAddr guest_addr, bool is_srgb,
+                                 bool lookup_eligible, u8 lookup_priority) noexcept;
+    void UnregisterSampledImageView(u32 slot, VAddr guest_addr, bool is_srgb) noexcept;
     u32 RegisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept;
     void UnregisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept;
 
@@ -134,6 +158,7 @@ private:
     u32 max_textures_{0u};
     u32 max_samplers_{0u};
     u32 max_materials_{0u};
+    u32 staging_slot_capacity_entries_{0u};
 
     vk::UniqueDescriptorSetLayout set_layout_;
     vk::UniqueDescriptorPool descriptor_pool_;
@@ -145,19 +170,31 @@ private:
     std::unique_ptr<VideoCore::Buffer> fallback_init_staging_;
     u64 fallback_init_tick_{0u};
 
+    struct MaterialStagingSlot {
+        MaterialStagingSlot();
+        ~MaterialStagingSlot();
+        std::unique_ptr<VideoCore::Buffer> buf;
+    };
+
     std::unique_ptr<VideoCore::Buffer> material_ssbo_;
-    std::unique_ptr<VideoCore::Buffer> material_staging_;
+    std::array<MaterialStagingSlot, kBindlessStagingRingSlots> material_staging_ring_{};
+    BindlessStagingRingTracker<kBindlessStagingRingSlots> material_staging_tracker_{};
 
     mutable std::mutex mutex_;
     BindlessSlotAllocator tex_alloc_;
     BindlessSamplerTable sampler_table_;
     BindlessMaterialTable material_table_;
+    BindlessTextureLookupIndex tex_lookup_;
     BindlessGbufAuditStats gbuf_audit_;
 
-    // Maps guest texture base VA -> active bindless texture slot (0 extra VRAM).
-    std::unordered_map<VAddr, u32> guest_addr_to_tex_slot_;
-    // Tracks live VkSampler handles per deduplicated sampler_key to prevent handle UAF when
-    // two VideoCore::Sampler instances share a key and the first one is destroyed.
+    // Reverse subscription map: `(guest_addr, is_srgb) -> list of (mat_id, tex_idx)` for automatic
+    // deferred patching on texture stream-in and clean fallback on texture eviction/recreation.
+    std::unordered_map<BindlessTexLookupKey, std::vector<MaterialTexSub>, BindlessTexLookupKeyHash>
+        tex_key_to_mat_subs_;
+    u64 stat_mat_tex_total_{0u};
+    u64 stat_mat_tex_resolved_{0u};
+    u64 stat_mat_tex_pending_{0u};
+
     struct SamplerSlotLiveHandles {
         vk::Sampler bound{};
         std::vector<vk::Sampler> live;
