@@ -38,6 +38,7 @@ layout(set = 0, binding = 3) uniform texture2D fs_img1;      // live_csm_atlas
 layout(set = 0, binding = 4) uniform sampler fs_samp0;       // SS_ClampPoint
 layout(set = 0, binding = 5) uniform samplerShadow fs_samp1; // SS_Shadow
 layout(set = 0, binding = 6) uniform texture2D fs_gbuf_norm; // g_GBuffer2 (smooth world-space normal)
+layout(set = 0, binding = 7) uniform texture2D fs_csm_dyn;   // CsmDynamicAtlas (2048x2048, Q2/Q3)
 
 // Precomputed 16-tap Vogel disk unit pattern (r_i = sqrt((i + 0.5) / 16), theta_i = i * 2.39996323).
 const vec2 kVogel16[16] = vec2[16](
@@ -144,6 +145,58 @@ bool ComputeSmoothNormalOffset(vec3 N_vs,
     return true;
 }
 
+// Evaluates dynamic-only Chr/Obj casters in CsmDynamicAtlas (2048x2048, Q2/Q3) with matching
+// Smooth Normal-Offset bias & tangent-plane RPDB so Cascade 1 -> 2 and 2 -> 3 blending stays
+// mathematically identical to full unsplit CSM with zero horizontal seam at split1/split2.
+float SampleCsmDynamic(uint c_idx,
+                       vec2 raw_uv,
+                       float raw_dref,
+                       bool has_smooth_n,
+                       vec3 N_vs,
+                       vec4 m0, vec4 m1, vec4 m2, vec4 m3,
+                       mat4 M_proj_rows,
+                       float k_world_m,
+                       float k_texel_scale,
+                       float rot_ca,
+                       float rot_sa) {
+    const vec2 dq_base = vec2(float(c_idx & 1u) * 0.5, float(c_idx >> 1u) * 0.5);
+    const float dyn_texel = 1.0 / 2048.0;
+    const float dyn_pad = 1.5 * dyn_texel;
+    const vec2 dq_min = dq_base + vec2(dyn_pad);
+    const vec2 dq_max = dq_base + vec2(0.5 - dyn_pad);
+    if (raw_uv.x < dq_min.x || raw_uv.x > dq_max.x ||
+        raw_uv.y < dq_min.y || raw_uv.y > dq_max.y ||
+        raw_dref <= 0.0 || raw_dref >= 1.0) {
+        return 1.0;
+    }
+    vec2 duv_c = raw_uv;
+    float ddref_c = max(raw_dref - 0.00018, 0.0);
+    vec2 d_grad = vec2(0.0);
+    if (has_smooth_n) {
+        vec2 d_duv;
+        float d_dz;
+        float dc_c, dc_s;
+        if (ComputeSmoothNormalOffset(N_vs, m0, m1, m2, m3, M_proj_rows, c_idx,
+                                      dyn_texel, k_world_m, k_texel_scale, d_duv,
+                                      d_dz, d_grad, dc_c, dc_s)) {
+            duv_c = clamp(raw_uv + d_duv, dq_min, dq_max);
+            ddref_c = clamp(raw_dref + d_dz, 0.0, 1.0);
+        }
+    }
+    const float r = 0.85 * dyn_texel;
+    const vec2 o0 = vec2( rot_ca * r,  rot_sa * r);
+    const vec2 o1 = vec2(-rot_sa * r,  rot_ca * r);
+    const vec2 p0 = clamp(duv_c + o0, dq_min, dq_max);
+    const vec2 p1 = clamp(duv_c - o0, dq_min, dq_max);
+    const vec2 p2 = clamp(duv_c + o1, dq_min, dq_max);
+    const vec2 p3 = clamp(duv_c - o1, dq_min, dq_max);
+    return 0.25 * (
+        textureLod(sampler2DShadow(fs_csm_dyn, fs_samp1), vec3(p0, clamp(ddref_c + clamp(dot(d_grad, p0 - duv_c), -0.0025, 0.0025), 0.0, 1.0)), 0.0) +
+        textureLod(sampler2DShadow(fs_csm_dyn, fs_samp1), vec3(p1, clamp(ddref_c + clamp(dot(d_grad, p1 - duv_c), -0.0025, 0.0025), 0.0, 1.0)), 0.0) +
+        textureLod(sampler2DShadow(fs_csm_dyn, fs_samp1), vec3(p2, clamp(ddref_c + clamp(dot(d_grad, p2 - duv_c), -0.0025, 0.0025), 0.0, 1.0)), 0.0) +
+        textureLod(sampler2DShadow(fs_csm_dyn, fs_samp1), vec3(p3, clamp(ddref_c + clamp(dot(d_grad, p3 - duv_c), -0.0025, 0.0025), 0.0, 1.0)), 0.0));
+}
+
 void main() {
     uint b0 = bitfieldExtract(push_data.buf_offsets0.x, 0, 8) >> 2;
     uint b1 = bitfieldExtract(push_data.buf_offsets0.x, 8, 8) >> 2;
@@ -244,6 +297,7 @@ void main() {
 
     const uint fx_bits = push_data.buf_offsets2.y >> 24u;
     const uint dbg_mode = push_data.buf_offsets2.y & 0xFFu;
+    const uint csm_dyn_mask = push_data.buf_offsets2.x & 0x0Cu;
     const uint world_mm_raw = (push_data.buf_offsets2.x >> 16u) & 0xFFu;
     const uint texel_sc_raw = (push_data.buf_offsets2.x >> 24u) & 0xFFu;
     const float k_world_m = (world_mm_raw == 0u) ? 0.022 : (float(world_mm_raw - 1u) * 0.001);
@@ -416,6 +470,16 @@ void main() {
             }
         }
 
+        // Merge dynamic-only Chr/Obj casters from CsmDynamicAtlas into cached Q2/Q3 BEFORE cascade
+        // blending so dynamic shadows in C2/C3 never snap or wash out across split1/split2.
+        if (dbg_mode < 2u && d < 0.9999 && (csm_dyn_mask & (1u << cascade)) != 0u &&
+            pcf_avg > 0.001) {
+            const float dyn_pcf = SampleCsmDynamic(
+                cascade, vec2(u_c, v_c), dref, has_smooth_n, N_vs, sm0, sm1, sm2, sm3,
+                M_proj_rows, k_world_m, k_texel_scale, rot_ca, rot_sa);
+            pcf_avg = min(pcf_avg, dyn_pcf);
+        }
+
         // Smooth cascade-boundary blending (with matching Smooth Normal-Offset Bias on next_c).
         if (dbg_mode < 2u && cascade < 3u && d < 0.9999) {
             const float c_far  = (cascade == 0u) ? split0 : ((cascade == 1u) ? split1 : split2);
@@ -435,8 +499,10 @@ void main() {
                     const float nsz = n2.x * in_x + (n2.y * in_y + (n2.z * d + n2.w));
                     const float nsw = n3.x * in_x + (n3.y * in_y + (n3.z * d + n3.w));
                     const float inv_nsw = 1.0 / nsw;
-                    vec2 nuv = vec2(nsx * inv_nsw, nsy * inv_nsw);
-                    float ndref = nsz * inv_nsw;
+                    const vec2 raw_nuv = vec2(nsx * inv_nsw, nsy * inv_nsw);
+                    const float raw_ndref = nsz * inv_nsw;
+                    vec2 nuv = raw_nuv;
+                    float ndref = raw_ndref;
                     const vec2 nq_base = vec2(float(next_c & 1u) * 0.5, float(next_c >> 1u) * 0.5);
                     const vec2 nq_min = nq_base + vec2(uv_pad);
                     const vec2 nq_max = nq_base + vec2(0.5 - uv_pad);
@@ -471,6 +537,12 @@ void main() {
                                 v_sum += textureLod(sampler2DShadow(fs_img1, fs_samp1), vec3(puv, ndref), 0.0);
                             }
                             next_pcf = v_sum * (1.0 / 8.0);
+                        }
+                        if ((csm_dyn_mask & (1u << next_c)) != 0u && next_pcf > 0.001) {
+                            const float next_dyn_pcf = SampleCsmDynamic(
+                                next_c, raw_nuv, raw_ndref, has_smooth_n, N_vs, n0, n1, n2, n3,
+                                M_proj_rows, k_world_m, k_texel_scale, rot_ca, rot_sa);
+                            next_pcf = min(next_pcf, next_dyn_pcf);
                         }
                         const float margin = min(min(nuv.x - nq_min.x, nq_max.x - nuv.x),
                                                  min(nuv.y - nq_min.y, nq_max.y - nuv.y));

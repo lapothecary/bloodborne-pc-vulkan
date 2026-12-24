@@ -892,8 +892,16 @@ bool Rasterizer::InspectMtPassTargets(
     out.is_csm_shadow_pass =
         !pass_reduced && active_guest_cb_mask == 0u && want_depth &&
         VideoCore::Image::IsCsmShadowAtlas(db_info);
-    if (out.is_csm_shadow_pass && runtime.IsCsmDynamicRedirectActive()) {
-        return fail(14, db_addr);
+    if (out.is_csm_shadow_pass) {
+        // Never race CPU 3's CsmDynamicRedirect flag from CPU 2 MT DirectVk workers:
+        // live near cascades Q0/Q1 (`yoffset < height * 0.5`) stay 100% MT DirectVk, while
+        // far cascades Q2/Q3 defer deterministically whenever CsmStaticCache can redirect them.
+        const bool targets_far_quad =
+            regs.viewports[0].yoffset >= static_cast<float>(db_info.size.height) * 0.5f;
+        if (runtime.IsCsmDynamicRedirectActive() ||
+            (targets_far_quad && runtime.IsCsmFarRedirectPossible())) {
+            return fail(14, db_addr);
+        }
     }
 
     if (pass_reduced && scene_targets) {

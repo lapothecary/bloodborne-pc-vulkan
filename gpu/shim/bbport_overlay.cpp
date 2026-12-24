@@ -5172,6 +5172,12 @@ void DrawSettingsTabBody(bool& keep_open) {
                     rng_changed = true;
                 }
                 ImGui::SameLine();
+                if (ImGui::Button("-10") && dmin > 1) {
+                    dmin = std::max(1, dmin - 10);
+                    dmax = dmin;
+                    rng_changed = true;
+                }
+                ImGui::SameLine();
                 if (ImGui::Button("-1") && dmin > 1) {
                     --dmin;
                     dmax = dmin;
@@ -5180,6 +5186,12 @@ void DrawSettingsTabBody(bool& keep_open) {
                 ImGui::SameLine();
                 if (ImGui::Button("+1") && dmin < slider_hi) {
                     dmin = (dmin <= 0) ? 1 : (dmin + 1);
+                    dmax = dmin;
+                    rng_changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("+10") && dmin < slider_hi) {
+                    dmin = (dmin <= 0) ? 1 : std::min(slider_hi, dmin + 10);
                     dmax = dmin;
                     rng_changed = true;
                 }

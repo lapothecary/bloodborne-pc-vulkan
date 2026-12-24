@@ -139,6 +139,10 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
       staging_pool{instance_, scheduler_} {
     g_csm_static_cache_low_vram.store(instance_.IsLowVramDevice(), std::memory_order_relaxed);
     g_local_shadow_static_low_vram.store(instance_.IsLowVramDevice(), std::memory_order_relaxed);
+    const char* csm_sc_env = std::getenv("BB_CSM_STATIC_CACHE");
+    const bool csm_sc_on =
+        !instance_.IsLowVramDevice() && !(csm_sc_env && csm_sc_env[0] == '0' && csm_sc_env[1] == '\0');
+    csm_dyn_atlas.far_redirect_possible.store(csm_sc_on, std::memory_order_relaxed);
 }
 
 Runtime::~Runtime() {
@@ -175,7 +179,20 @@ Runtime::~Runtime() {
         BbStats::vk_image_bytes.fetch_sub(csm_dyn_atlas.size_bytes, std::memory_order_relaxed);
         vmaDestroyImage(instance.GetAllocator(), csm_dyn_atlas.image, csm_dyn_atlas.allocation);
     }
-    csm_dyn_atlas = {};
+    csm_dyn_atlas.image = vk::Image{};
+    csm_dyn_atlas.view = vk::ImageView{};
+    csm_dyn_atlas.allocation = nullptr;
+    csm_dyn_atlas.size_bytes = 0;
+    csm_dyn_atlas.overlay_vs = vk::ShaderModule{};
+    csm_dyn_atlas.overlay_fs = vk::ShaderModule{};
+    csm_dyn_atlas.overlay_pipe_count = 0;
+    csm_dyn_atlas.normal_dsl = vk::DescriptorSetLayout{};
+    csm_dyn_atlas.normal_layout = vk::PipelineLayout{};
+    csm_dyn_atlas.normal_fs = vk::ShaderModule{};
+    csm_dyn_atlas.normal_pipe_count = 0;
+    csm_dyn_atlas.redirect_active.store(false, std::memory_order_relaxed);
+    csm_dyn_atlas.far_redirect_possible.store(false, std::memory_order_relaxed);
+    csm_dyn_atlas.sampled_ready = false;
     for (auto& slot : local_shadow_static_slots) {
         if (slot.color_image) {
             BbStats::vk_image_bytes.fetch_sub(slot.color_bytes, std::memory_order_relaxed);
@@ -636,7 +653,7 @@ void Runtime::RetireCsmDynamicAtlas() {
     csm_dyn_atlas.width = 0;
     csm_dyn_atlas.height = 0;
     csm_dyn_atlas.layout = Layout::eUndefined;
-    csm_dyn_atlas.redirect_active = false;
+    csm_dyn_atlas.redirect_active.store(false, std::memory_order_release);
     csm_dyn_atlas.sampled_ready = false;
     scheduler.DeferOperation([dev, allocator, old_view, old_img, old_alloc, old_bytes]() {
         if (old_view) {
@@ -1890,7 +1907,7 @@ void Runtime::ResetCsmDynamicFrame() noexcept {
     csm_dyn_atlas.active_quad_mask = 0u;
     csm_dyn_atlas.valid_quad_mask = 0u;
     csm_dyn_atlas.draw_count = 0u;
-    csm_dyn_atlas.redirect_active = false;
+    csm_dyn_atlas.redirect_active.store(false, std::memory_order_release);
     csm_dyn_atlas.sampled_ready = false;
 }
 
@@ -1903,7 +1920,7 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
     const u64 prev_live_addr = csm_dyn_atlas.live_guest_address;
     csm_dyn_atlas.active_quad_mask = 0u;
     csm_dyn_atlas.draw_count = 0u;
-    csm_dyn_atlas.redirect_active = false;
+    csm_dyn_atlas.redirect_active.store(false, std::memory_order_release);
     csm_dyn_atlas.sampled_ready = false;
 
     dyn_quad_mask &= 0x0Cu;
@@ -1949,6 +1966,7 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
                                             &created_img, &created_alloc, &alloc_info);
         if (res != VK_SUCCESS || !created_img) {
             g_csm_static_cache_low_vram.store(true, std::memory_order_relaxed);
+            csm_dyn_atlas.far_redirect_possible.store(false, std::memory_order_release);
             return false;
         }
         const vk::ImageViewCreateInfo view_ci{
@@ -1963,6 +1981,7 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
             !created_view) {
             vmaDestroyImage(instance.GetAllocator(), created_img, created_alloc);
             g_csm_static_cache_low_vram.store(true, std::memory_order_relaxed);
+            csm_dyn_atlas.far_redirect_possible.store(false, std::memory_order_release);
             return false;
         }
         BbStats::vk_image_bytes.fetch_add(alloc_info.size, std::memory_order_relaxed);
@@ -2157,12 +2176,13 @@ bool Runtime::BeginCsmDynamicFrame(VideoCore::Image* live_csm,
 
 void Runtime::SetCsmDynamicRedirect(bool enable) {
     if (enable) {
-        csm_dyn_atlas.redirect_active =
+        csm_dyn_atlas.redirect_active.store(
             bool(csm_dyn_atlas.image) && bool(csm_dyn_atlas.view) &&
-            (csm_dyn_atlas.active_quad_mask != 0u);
+                (csm_dyn_atlas.active_quad_mask != 0u),
+            std::memory_order_release);
         return;
     }
-    csm_dyn_atlas.redirect_active = false;
+    csm_dyn_atlas.redirect_active.store(false, std::memory_order_release);
     if (!csm_dyn_atlas.image || csm_dyn_atlas.draw_count == 0u ||
         csm_dyn_atlas.layout == Layout::eShaderReadOnlyOptimal) {
         if (csm_dyn_atlas.draw_count > 0u && csm_dyn_atlas.layout == Layout::eShaderReadOnlyOptimal) {
@@ -2375,7 +2395,7 @@ vk::Pipeline Runtime::GetCsmNormalShadowPipeline(vk::Format color_format,
     }
     const vk::Device dev = instance.GetDevice();
     if (!csm_dyn_atlas.normal_dsl) {
-        static constexpr std::array<vk::DescriptorSetLayoutBinding, 7> bindings{{
+        static constexpr std::array<vk::DescriptorSetLayoutBinding, 8> bindings{{
             {.binding = 0u,
              .descriptorType = vk::DescriptorType::eStorageBuffer,
              .descriptorCount = 1u,
@@ -2401,6 +2421,10 @@ vk::Pipeline Runtime::GetCsmNormalShadowPipeline(vk::Format color_format,
              .descriptorCount = 1u,
              .stageFlags = vk::ShaderStageFlagBits::eFragment},
             {.binding = 6u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .descriptorCount = 1u,
+             .stageFlags = vk::ShaderStageFlagBits::eFragment},
+            {.binding = 7u,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .descriptorCount = 1u,
              .stageFlags = vk::ShaderStageFlagBits::eFragment},

@@ -2282,7 +2282,7 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
     }
 
     std::array<vk::DescriptorBufferInfo, 2> bufs{};
-    std::array<vk::DescriptorImageInfo, 5> imgs{};
+    std::array<vk::DescriptorImageInfo, 6> imgs{};
     u32 found_mask = 0u;
     for (u32 i = 0; i < set_write_index; ++i) {
         const auto& w = set_writes[i];
@@ -2316,6 +2316,12 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
         return false;
     }
     imgs[4] = vk::DescriptorImageInfo{VK_NULL_HANDLE, csm_normal_view, csm_normal_layout};
+    const u32 csm_dyn_mask =
+        runtime.CsmDynamicOverlayReady() ? (runtime.CsmDynamicActiveQuadMask() & 0x0Cu) : 0u;
+    imgs[5] = (csm_dyn_mask != 0u)
+                  ? vk::DescriptorImageInfo{VK_NULL_HANDLE, runtime.CsmDynamicAtlasView(),
+                                            vk::ImageLayout::eShaderReadOnlyOptimal}
+                  : imgs[1];
 
     const auto& vps = scheduler.GetDynamicState().CurrentViewports();
     const u32 y_flip = (!vps.empty() && vps[0].height < 0.0f) ? 1u : 0u;
@@ -2324,13 +2330,14 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
     constexpr int kMode = 0;
 
     Shader::PushData csm_push = push_data;
+    csm_push.buf_offsets[32] = static_cast<u8>(csm_dyn_mask);
     csm_push.buf_offsets[33] = static_cast<u8>(y_flip);
     csm_push.buf_offsets[34] = static_cast<u8>(1 + kWorldMm);
     csm_push.buf_offsets[35] = static_cast<u8>(1 + kTexelX10);
     csm_push.buf_offsets[36] = static_cast<u8>(kMode);
 
     scheduler.Record([normal_pipe, normal_layout, csm_push, bufs, imgs](vk::CommandBuffer cmdbuf) {
-        std::array<vk::WriteDescriptorSet, 7> writes{{
+        std::array<vk::WriteDescriptorSet, 8> writes{{
             {.dstBinding = 0u,
              .descriptorCount = 1u,
              .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -2359,6 +2366,10 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
              .descriptorCount = 1u,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .pImageInfo = &imgs[4]},
+            {.dstBinding = 7u,
+             .descriptorCount = 1u,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &imgs[5]},
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, normal_pipe);
         cmdbuf.pushConstants(normal_layout,
@@ -2367,6 +2378,9 @@ bool Rasterizer::DrawCsmNormalShadow(const GraphicsPipeline* pipeline,
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, normal_layout, 0u, writes);
         cmdbuf.draw(3u, 1u, 0u, 0u);
     });
+    if (csm_dyn_mask != 0u) {
+        Runtime::NoteCsmDynamicOverlay();
+    }
 
     static bool logged_active = false;
     if (!logged_active) {

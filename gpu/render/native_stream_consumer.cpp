@@ -1327,8 +1327,10 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 r.begin_memo.cmd_epoch = r.scheduler.DescriptorStateEpoch();
             }
 
-            if (use_csm_norm && r.DrawCsmNormalShadow(pipeline, *active_state)) [[unlikely]] {
-                // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
+            const bool drew_csm_norm =
+                use_csm_norm && r.DrawCsmNormalShadow(pipeline, *active_state);
+            if (drew_csm_norm) [[unlikely]] {
+                // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass (includes CsmDynamicAtlas).
             } else {
             // Emit vertex & index buffers, push descriptors, bind pipeline (deduped), draw!
             r.EmitVertexBuffers(pipeline->Handle());
@@ -1437,7 +1439,7 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
 
             if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
                 post_ps && active_state) {
-                if (post_ps->pgm_hash == 0x00000000f55643deULL &&
+                if (!drew_csm_norm && post_ps->pgm_hash == 0x00000000f55643deULL &&
                     r.runtime.CsmDynamicOverlayReady()) [[unlikely]] {
                     r.DrawCsmDynamicOverlay(pipeline, *active_state);
                 } else if (post_ps->pgm_hash == 0x000000003fe9e964ULL) [[unlikely]] {
@@ -2667,8 +2669,9 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
         r.begin_memo.cmd_epoch = r.scheduler.DescriptorStateEpoch();
     }
 
-    if (use_csm_norm && r.DrawCsmNormalShadow(pipeline, *active_state)) [[unlikely]] {
-        // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
+    const bool drew_csm_norm = use_csm_norm && r.DrawCsmNormalShadow(pipeline, *active_state);
+    if (drew_csm_norm) [[unlikely]] {
+        // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass (includes CsmDynamicAtlas).
     } else {
     r.EmitVertexBuffers(pipeline->Handle());
     if (is_indexed) {
@@ -2775,7 +2778,7 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
 
     if (const auto* post_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         post_ps && active_state) {
-        if (post_ps->pgm_hash == 0x00000000f55643deULL &&
+        if (!drew_csm_norm && post_ps->pgm_hash == 0x00000000f55643deULL &&
             r.runtime.CsmDynamicOverlayReady()) [[unlikely]] {
             r.DrawCsmDynamicOverlay(pipeline, *active_state);
         } else if (post_ps->pgm_hash == 0x000000003fe9e964ULL) [[unlikely]] {

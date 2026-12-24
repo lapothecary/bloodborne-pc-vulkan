@@ -73,11 +73,13 @@ void main() {
     float inv_w = 1.0 / (r3.x * in_x + (r3.y * in_y + (r3.z * d + r3.w)));
     float vz = (r2.x * in_x + (r2.y * in_y + (r2.z * d + r2.w))) * inv_w;
 
+    float split0 = uintBitsToFloat(ssbo_1.data[b0 + 80u]);
     float split1 = uintBitsToFloat(ssbo_1.data[b0 + 81u]);
-    if (vz <= split1) {
+    float split2 = uintBitsToFloat(ssbo_1.data[b0 + 82u]);
+    float band1  = max(0.08 * split1, min(0.20 * (split1 - split0), 1.25));
+    if (vz <= (split1 - band1)) {
         discard; // Cascades 0 & 1 render 100% live full-res into live_csm_atlas
     }
-    float split2 = uintBitsToFloat(ssbo_1.data[b0 + 82u]);
     uint cascade = (vz > split2) ? 3u : 2u;
     if ((dyn_mask & (1u << cascade)) == 0u) {
         discard;
@@ -150,6 +152,9 @@ void main() {
         discard; // Fast reject: unshadowed by dynamic casters -> keep static shadow untouched
     }
 
-    float out_a = 1.0 - fade * (1.0 - pcf);
+    float enter_t = (vz < split1 && band1 > 1e-3)
+                        ? smoothstep(split1 - band1, split1 - 0.45 * band1, vz)
+                        : 1.0;
+    float out_a = 1.0 - fade * enter_t * (1.0 - pcf);
     frag_color0 = vec4(0.0, 0.0, 0.0, out_a);
 }

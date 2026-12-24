@@ -5425,8 +5425,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
-    if (use_csm_norm && DrawCsmNormalShadow(pipeline, state)) [[unlikely]] {
-        // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass.
+    const bool drew_csm_norm = use_csm_norm && DrawCsmNormalShadow(pipeline, state);
+    if (drew_csm_norm) [[unlikely]] {
+        // Replaced ps_f55643de in-place with Smooth Normal-Offset CSM pass (includes CsmDynamicAtlas).
     } else {
         BB_SECTION(BDrawEmit);
         const auto& fetch_shader = pipeline->GetFetchShader();
@@ -5606,7 +5607,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (gbuf_reorder_bucket < Scheduler::kNumReorderBuckets) {
         scheduler.LeaveReorderBucket();
     }
-    if (ps_info_sort && ps_info_sort->pgm_hash == 0x00000000f55643deULL &&
+    if (!drew_csm_norm && ps_info_sort && ps_info_sort->pgm_hash == 0x00000000f55643deULL &&
         runtime.CsmDynamicOverlayReady()) [[unlikely]] {
         DrawCsmDynamicOverlay(pipeline, state);
     }

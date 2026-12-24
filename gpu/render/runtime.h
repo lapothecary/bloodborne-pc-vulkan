@@ -130,7 +130,10 @@ public:
     void SetCsmDynamicRedirect(bool enable);
     void TransitCsmDynamicForWrite();
     [[nodiscard]] bool IsCsmDynamicRedirectActive() const noexcept {
-        return csm_dyn_atlas.redirect_active;
+        return csm_dyn_atlas.redirect_active.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool IsCsmFarRedirectPossible() const noexcept {
+        return csm_dyn_atlas.far_redirect_possible.load(std::memory_order_acquire);
     }
     [[nodiscard]] u64 CsmLiveGuestAddress() const noexcept {
         return csm_dyn_atlas.live_guest_address;
@@ -285,7 +288,8 @@ private:
         u32 active_quad_mask = 0;
         u32 valid_quad_mask = 0;
         u32 draw_count = 0;
-        bool redirect_active = false;
+        std::atomic<bool> redirect_active{false};
+        std::atomic<bool> far_redirect_possible{false};
         bool sampled_ready = false;
         vk::ShaderModule overlay_vs{};
         vk::ShaderModule overlay_fs{};
