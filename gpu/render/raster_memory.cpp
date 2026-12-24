@@ -1169,23 +1169,45 @@ void Rasterizer::MaterializePendingCmbAlbedo(bool transit_dst_sampled) {
     vk::ImageLayout irrad_l = vk::ImageLayout::eShaderReadOnlyOptimal;
     vk::ImageLayout albedo_l = vk::ImageLayout::eShaderReadOnlyOptimal;
     vk::ImageView dst_storage_view{};
-    if (p.use_proxy && scene_targets) {
+    const bool irrad_is_proxy =
+        scene_targets && scene_targets->OwnsView(irrad_img->image_uid, p.irrad_view);
+    const bool albedo_is_proxy =
+        scene_targets && scene_targets->OwnsView(albedo_img->image_uid, p.albedo_view);
+    const bool dst_is_proxy =
+        p.use_proxy && scene_targets && scene_targets->Reduced() && scene_targets->Eligible(*dst_img);
+    bool need_raw_barrier = false;
+    if (irrad_is_proxy) {
         irrad_l = scene_targets->PrepareSample(*irrad_img, 0u);
-        albedo_l = scene_targets->PrepareSample(*albedo_img, 0u);
-        const auto dp = scene_targets->StorageWrite(p.dst_id, dst_sv_info);
-        dst_storage_view = dp.view;
-    } else {
+    } else if (irrad_img->backing) {
         runtime.Transit(irrad_img, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead, one_range);
+        need_raw_barrier = true;
+    } else {
+        return;
+    }
+    if (albedo_is_proxy) {
+        albedo_l = scene_targets->PrepareSample(*albedo_img, 0u);
+    } else if (albedo_img->backing) {
         runtime.Transit(albedo_img, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead, one_range);
+        need_raw_barrier = true;
+    } else {
+        return;
+    }
+    if (dst_is_proxy) {
+        const auto dp = scene_targets->StorageWrite(p.dst_id, dst_sv_info);
+        dst_storage_view = dp.view;
+    } else if (dst_img->backing) {
         runtime.Transit(dst_img, vk::ImageLayout::eGeneral,
                         vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderWrite, one_range);
-        runtime.FlushBarriers();
+        need_raw_barrier = true;
         dst_storage_view = *dst_img->FindView(dst_sv_info).image_view;
+    }
+    if (need_raw_barrier) {
+        runtime.FlushBarriers();
     }
     if (!dst_storage_view) {
         return;
@@ -1223,9 +1245,9 @@ void Rasterizer::MaterializePendingCmbAlbedo(bool transit_dst_sampled) {
     dst_img->flags |= VideoCore::ImageFlagBits::GpuModified;
     dst_img->gpu_write_tick = scheduler.CurrentTick();
     if (transit_dst_sampled) {
-        if (p.use_proxy && scene_targets) {
+        if (dst_is_proxy && scene_targets->ProxyCurrent(*dst_img, 0u, 1u)) {
             scene_targets->PrepareSample(*dst_img, 0u);
-        } else {
+        } else if (dst_img->backing) {
             runtime.Transit(dst_img, vk::ImageLayout::eShaderReadOnlyOptimal,
                             vk::PipelineStageFlagBits2::eFragmentShader |
                                 vk::PipelineStageFlagBits2::eComputeShader,

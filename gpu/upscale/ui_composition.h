@@ -64,6 +64,16 @@ inline uint32_t EdgeParam(float edge_x, float edge_y, bool y_down) {
     return std::max(2u, q(edge_x, 65535.0f) << 16 | q(edge_y, 32767.0f) << 1) | (y_down ? 1u : 0u);
 }
 
+// Textures that must keep their native 16:9 proportions inside Scaleform UI rather than snapping
+// to ultrawide/non-16:9 output edges (EmitUiEdgeStretch):
+// - Full-screen static artwork (title/loading screens: 2048x1024) and font glyph sheets (2048x2048).
+// - Pre-rendered video cutscenes (1920x1080 / 1280x720 via CSMovieIns -> menu/movie.gfx).
+// Solid fills, menu dimming/fade curtains, and UI spritesheets bind either no texture or <= 1024px
+// textures, so they continue stretching cleanly to the output edges.
+constexpr bool SkipEdgeStretchForTexture(uint32_t width, uint32_t height) noexcept {
+    return width >= 2048u || height >= 2048u || (width >= 1280u && height >= 720u);
+}
+
 // Snapshot of the actual allocated off-screen UI Vulkan resources.
 // Intentionally omits cached ui_width/ui_height fields: zero-copy `ui_in_place` updates cached
 // target dimensions without reallocating off-screen images, so recreation decisions MUST compare

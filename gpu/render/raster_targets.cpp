@@ -1615,7 +1615,8 @@ void Rasterizer::UiEdgeStretch(const GraphicsPipeline* pipeline) {
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     if (ps && !ps->images.empty()) {
         const auto texture = ps->images[0].GetSharp(*ps);
-        if (u32(texture.width) + 1 >= 2048 || u32(texture.height) + 1 >= 2048) {
+        if (UiComposition::SkipEdgeStretchForTexture(u32(texture.width) + 1u,
+                                                     u32(texture.height) + 1u)) {
             return;
         }
     }

@@ -1172,8 +1172,8 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                         Gcn::Image tsharp{};
                         if ((ps_first_srv_dw7 >> 24) == VideoCore::DirectTextures::kSrvTagMagic &&
                             VideoCore::DirectTextures::ReadNativeSrvByUid(uid, gen8, tsharp)) {
-                            big_tex = (u32(tsharp.width) + 1u >= 2048u ||
-                                       u32(tsharp.height) + 1u >= 2048u);
+                            big_tex = UiComposition::SkipEdgeStretchForTexture(
+                                u32(tsharp.width) + 1u, u32(tsharp.height) + 1u);
                         }
                     }
                     if (!big_tex) {
@@ -2527,8 +2527,8 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
                 Gcn::Image tsharp{};
                 if ((ps_first_srv_dw7 >> 24) == VideoCore::DirectTextures::kSrvTagMagic &&
                     VideoCore::DirectTextures::ReadNativeSrvByUid(uid, gen8, tsharp)) {
-                    big_tex =
-                        (u32(tsharp.width) + 1u >= 2048u || u32(tsharp.height) + 1u >= 2048u);
+                    big_tex = UiComposition::SkipEdgeStretchForTexture(
+                        u32(tsharp.width) + 1u, u32(tsharp.height) + 1u);
                 }
             }
             if (!big_tex) {

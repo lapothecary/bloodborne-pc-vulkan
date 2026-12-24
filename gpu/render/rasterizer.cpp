@@ -4810,7 +4810,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                         if (irrad_id && albedo_id && irrad_id != albedo_id) {
                             auto& irrad_img = texture_cache.GetImage(irrad_id);
                             auto& albedo_img = texture_cache.GetImage(albedo_id);
-                            if (irrad_img.info.size.width == dst_img.info.size.width &&
+                            const bool irrad_proxy =
+                                scene_targets &&
+                                scene_targets->OwnsView(irrad_img.image_uid, sampled_views[0]);
+                            const bool albedo_proxy =
+                                scene_targets &&
+                                scene_targets->OwnsView(albedo_img.image_uid, sampled_views[1]);
+                            if (irrad_proxy == use_proxy && albedo_proxy == use_proxy &&
+                                irrad_img.info.size.width == dst_img.info.size.width &&
                                 irrad_img.info.size.height == dst_img.info.size.height &&
                                 albedo_img.info.size.width == dst_img.info.size.width &&
                                 albedo_img.info.size.height == dst_img.info.size.height &&
@@ -4819,20 +4826,28 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                 vk::ImageView dst_view{};
                                 u32 eff_w = dst_img.info.size.width;
                                 u32 eff_h = dst_img.info.size.height;
+                                bool dims_ok = true;
                                 if (use_proxy) {
-                                    const auto tgt = scene_targets->Attachment(
-                                        cb_descs[0].first, cb_descs[0].second.view_info);
                                     const auto psz = scene_targets->ProxySize(dst_img, 0u);
-                                    dst_view = tgt.view;
-                                    eff_w = psz.width;
-                                    eff_h = psz.height;
+                                    const auto isz = scene_targets->ProxySize(irrad_img, 0u);
+                                    const auto asz = scene_targets->ProxySize(albedo_img, 0u);
+                                    dims_ok = (psz.width > 0u && psz.height > 0u &&
+                                               isz.width == psz.width && isz.height == psz.height &&
+                                               asz.width == psz.width && asz.height == psz.height);
+                                    if (dims_ok) {
+                                        const auto tgt = scene_targets->Attachment(
+                                            cb_descs[0].first, cb_descs[0].second.view_info);
+                                        dst_view = tgt.view;
+                                        eff_w = psz.width;
+                                        eff_h = psz.height;
+                                    }
                                 } else {
                                     dst_view =
                                         *texture_cache
                                              .FindRenderTarget(cb_descs[0].first, cb_descs[0].second)
                                              .image_view;
                                 }
-                                if (dst_view) {
+                                if (dims_ok && dst_view) {
                                     pending_cmb_albedo = {
                                         .active = true,
                                         .consumed_by_composite = false,

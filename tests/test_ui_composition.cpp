@@ -53,5 +53,19 @@ int main() {
         const auto tweak = DetectPreShiftedHud(170.0, 149.4, true, -73.0, true, 1380.0, true, 980.2);
         assert(!tweak.preshifted_x && !tweak.preshifted_y);
     }
-    std::puts("UI composition: PASS (menu without camera, HUD, FSR off, viewport scaling, ultrawide fe.gfx probe)");
+
+    // Ultrawide UiEdgeStretch exclusion (Issue #73): pre-rendered 16:9 MP4 cutscenes
+    // (1920x1080 / 1280x720 via CSMovieIns -> movie.gfx), fullscreen title/loading art (2048x1024),
+    // and font sheets (2048x2048) must preserve 16:9 aspect; dimming/fades & <=1024px UI atlases
+    // keep stretching cleanly to ultrawide edges.
+    assert(SkipEdgeStretchForTexture(1920, 1080));
+    assert(SkipEdgeStretchForTexture(1280, 720));
+    assert(SkipEdgeStretchForTexture(2048, 1024));
+    assert(SkipEdgeStretchForTexture(2048, 2048));
+    assert(!SkipEdgeStretchForTexture(1024, 1024));
+    assert(!SkipEdgeStretchForTexture(1024, 512));
+    assert(!SkipEdgeStretchForTexture(256, 1));
+    assert(!SkipEdgeStretchForTexture(0, 0));
+
+    std::puts("UI composition: PASS (menu without camera, HUD, FSR off, viewport scaling, ultrawide fe.gfx probe, video edge stretch)");
 }

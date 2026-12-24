@@ -752,7 +752,11 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, u32 src_level, VideoCore
     if (!src_orig || !dst_orig || !ProxyCurrent(*src_orig, src_level, 1u) || !Eligible(*dst_orig)) {
         return false;
     }
-    auto& src_e = *entries.find(Key(src_orig->image_uid, src_level))->second;
+    const auto src_it = entries.find(Key(src_orig->image_uid, src_level));
+    if (src_it == entries.end()) {
+        return false;
+    }
+    auto& src_e = *src_it->second;
     auto& dst_e = Get(dst_id, dst_level, /*discard_contents=*/true);
     const auto s_ext = src_e.image.image_ci.extent;
     const auto d_ext = dst_e.image.image_ci.extent;
@@ -801,7 +805,12 @@ bool SceneTargets::OwnsView(u64 image_uid, vk::ImageView view, u32 level) const 
     return false;
 }
 vk::ImageLayout SceneTargets::PrepareSample(const VideoCore::Image& image, u32 level) {
-    auto& e = *entries.find(Key(image.image_uid, level))->second;
+    const auto it = entries.find(Key(image.image_uid, level));
+    if (it == entries.end()) {
+        return image.info.props.is_depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                         : vk::ImageLayout::eShaderReadOnlyOptimal;
+    }
+    auto& e = *it->second;
     if (image.info.props.is_depth) {
         constexpr auto layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
         if (e.layout != layout) {
@@ -829,7 +838,11 @@ std::optional<SceneTargets::Target> SceneTargets::SampleProxy(
     if (!ProxyCurrent(image, level, info.range.extent.levels)) {
         return std::nullopt;
     }
-    auto& e = *entries.find(Key(image.image_uid, level))->second;
+    const auto it = entries.find(Key(image.image_uid, level));
+    if (it == entries.end()) {
+        return std::nullopt;
+    }
+    auto& e = *it->second;
     const auto layout = PrepareSample(image, level);
     return Target{e.image, View(e, image, info), layout, e.image.image_ci.usage};
 }
