@@ -117,6 +117,55 @@ inline void Bswap16SignedInPlace(uint8_t* base, uint64_t offset) {
     *reinterpret_cast<uint16_t*>(base + offset) = ByteSwap16SignedViaBextr(v);
 }
 
+// ----------------------------------------------------------------------------
+// Surgical Asset Fix: Hemwick Charnel Lane upper-room clipping boulder (Issue #54)
+// Vanilla m22_00_00_00_001379.flver is an exterior boulder/cliff mesh whose top
+// edge protrudes ~0.6m past the wooden barn wall (planks wz = 664.50..664.60)
+// into the dark upper room before the Witch of Hemwick, where FromSoftware's
+// offline PS4 GI baker baked RGB=0.00 into the occluded overhang. Clamping only
+// the protruding vertices (y_local >= 26.0, z_local > 246.55 -> wz <= 664.55)
+// tucks the black rock tip cleanly into the exact center of the wooden wall
+// with zero gap outside, zero clipping inside, zero shader overhead, and strict
+// vanilla header fingerprinting so modded FLVERs are never touched.
+// ----------------------------------------------------------------------------
+inline void FixHemwickClippingCliffFlver(uint8_t* hdr) noexcept {
+    if (hdr[0] != 'F' || hdr[1] != 'L' || hdr[2] != 'V' || hdr[3] != 'E' ||
+        hdr[4] != 'R' || hdr[5] != 0 || hdr[6] != 'L' || hdr[7] != 0) {
+        return;
+    }
+    auto rd32 = [hdr](size_t off) noexcept -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, hdr + off, sizeof(v));
+        return v;
+    };
+    if (rd32(0x08) != 0x20014u || rd32(0x0c) != 0x1830u || rd32(0x10) != 0x1338a0u ||
+        rd32(0x14) != 0u || rd32(0x18) != 2u || rd32(0x1c) != 1u ||
+        rd32(0x20) != 2u || rd32(0x24) != 2u ||
+        rd32(0x28) != 0xc316b3cbu || rd32(0x2c) != 0x415747b4u || rd32(0x30) != 0x4347f41du ||
+        rd32(0x34) != 0xc3081347u || rd32(0x38) != 0x41d6d77fu || rd32(0x3c) != 0x4377290du ||
+        rd32(0x50) != 6u || rd32(0x54) != 4u || rd32(0x58) != 20u) {
+        return;
+    }
+    // Verify VB[1] header at +0x280 (stride=32, vcnt=24940, voff=0x70b20) within data block.
+    if (rd32(0x288) != 32u || rd32(0x28c) != 24940u || rd32(0x29c) != 0x70b20u) {
+        return;
+    }
+    uint8_t* vb1 = hdr + 0x1830u + 0x70b20u;
+    // Wooden barn wall planks at floor height (Y=12.42..12.85) span wz=664.50 (outer) .. 664.60 (inner).
+    // Clamping to wz=664.55 (z_local=246.55) hugs the exterior wall with 0 gap while staying 5cm behind the inner baseboard.
+    constexpr float kMaxWallCenterLocalZ = 246.55f;
+    for (uint32_t i = 0; i < 24940u; ++i) {
+        uint8_t* v = vb1 + static_cast<size_t>(i) * 32u;
+        float y = 0.0f;
+        float z = 0.0f;
+        std::memcpy(&y, v + 4, sizeof(float));
+        std::memcpy(&z, v + 8, sizeof(float));
+        if (y >= 26.0f && z > kMaxWallCenterLocalZ) {
+            std::memcpy(v + 8, &kMaxWallCenterLocalZ, sizeof(float));
+        }
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -565,6 +614,8 @@ bool sub_21ce5d0(void* flverContainer, void* rawFlverData) {
             }
         }
     }
+
+    FixHemwickClippingCliffFlver(hdr);
 
     int32_t rawUvFactor = static_cast<int8_t>(hdr[0x48]);
     cont[0x60] = static_cast<uint8_t>(rawUvFactor / 8);
