@@ -853,7 +853,14 @@ static inline void extractMaterialTexturesFromResolvedMat(
             ++ioDiag[7]; // zero_va
             continue;
         }
-        const bool isSrgb = (((q0 >> 58u) & 0xFu) == 9u); // Gcn::NumberFormat::Srgb == 9
+        const uint32_t dataFmt = static_cast<uint32_t>((q0 >> 52u) & 0x3Fu);
+        const uint32_t numFmt = static_cast<uint32_t>((q0 >> 58u) & 0xFu);
+        // Match Gcn::RemapNumberFormat + GcnToVk::TrySurfaceFormat (only 7 GCN formats have a
+        // Vulkan sRGB equivalent: Format8=1, Format8_8=3, Format8_8_8_8=10, Bc1=35, Bc2=36,
+        // Bc3=37, Bc7=41). BC4 (38), BC5 (39), and BC6 (40) remap NumberFormat::Srgb -> Unorm.
+        const bool isSrgb =
+            (numFmt == 9u) && (dataFmt == 1u || dataFmt == 3u || dataFmt == 10u ||
+                               dataFmt == 35u || dataFmt == 36u || dataFmt == 37u || dataFmt == 41u);
         outTexAddrs[dstIdx] = guestVa;
         outPresentMask |= static_cast<uint16_t>(1u << dstIdx);
         if (isSrgb) {

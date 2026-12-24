@@ -50,6 +50,8 @@ struct ImageView {
     /// and enters gpu_timeline quarantine at CurrentTick) BEFORE Deferred destruction starts.
     void DetachBindlessEarly() noexcept;
 
+    [[nodiscard]] u32 BindlessTextureSlot() const noexcept { return bindless_tex_slot; }
+
     ImageViewInfo info;
     vk::UniqueImageView image_view;
     u32 bindless_tex_slot = 0xFFFFFFFFu;

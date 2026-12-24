@@ -225,6 +225,14 @@ private:
     BindlessPendingMaterializeQueue pending_materialize_;
     std::atomic<bool> has_pending_materialize_{false};
 
+    // Tracks alias keys inserted via `MaterializePendingTextures` (e.g. parent-image overlaps,
+    // sRGB->UNORM hardware format downgrades, or non-lookup-eligible cached views) keyed by live
+    // texture slot so `UnregisterSampledImageView` always cleans them up on eviction/retirement.
+    std::unordered_map<u32, std::vector<BindlessTexLookupKey>> slot_alias_keys_;
+    std::unordered_map<BindlessTexLookupKey, u32, BindlessTexLookupKeyHash>
+        diag_pending_view_slots_;
+    mutable std::atomic<bool> pending_diag_logged_{false};
+
     struct SemMissSample {
         std::string name;
         u32 tex_type{0u};

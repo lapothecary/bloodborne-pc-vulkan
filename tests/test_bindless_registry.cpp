@@ -328,6 +328,9 @@ static void TestPendingMaterializeQueue() {
     assert(!q.CacheTSharp(k0, t0)); // Update existing -> false
     assert(q.CacheTSharp(k1, t1));
     assert(q.CachedTSharpCount() == 2u);
+    std::array<uint32_t, 8> readback{};
+    assert(q.TryGetCachedTSharp(k0, readback) && readback[0] == 1u && readback[6] == 7u);
+    assert(!q.TryGetCachedTSharp(k2, readback));
 
     // Deduplicated enqueue.
     assert(q.Enqueue(k0));

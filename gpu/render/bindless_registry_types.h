@@ -964,6 +964,17 @@ public:
         tsharp_cache_.erase(key);
     }
 
+    /// Looks up a cached raw 8-dword `T#` for `key` (used for diagnostics / audit).
+    [[nodiscard]] bool TryGetCachedTSharp(const BindlessTexLookupKey& key,
+                                          std::array<uint32_t, 8>& out) const noexcept {
+        auto it = tsharp_cache_.find(key);
+        if (it == tsharp_cache_.end()) {
+            return false;
+        }
+        out = it->second;
+        return true;
+    }
+
     [[nodiscard]] bool Empty() const noexcept { return in_queue_.empty(); }
     [[nodiscard]] size_t PendingCount() const noexcept { return in_queue_.size(); }
     [[nodiscard]] size_t CachedTSharpCount() const noexcept { return tsharp_cache_.size(); }
