@@ -10,7 +10,8 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D lower_mip_tex;
 layout(set = 0, binding = 1) uniform sampler linear_samp;
-layout(set = 0, binding = 2, rgba16f) uniform image2D dst_img;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dst_img;
+layout(set = 0, binding = 3) uniform texture2D cur_mip_tex;
 
 layout(push_constant) uniform BloomUpPush {
     uint dst_w;
@@ -43,9 +44,13 @@ void main() {
             const uint tx = idx - ty * 20u;
             // Exact PS4 Yebis2 EGPUSSF_ADDRESS_BORDERBLACK (boot.bin 0xc70e54, 0xbfab20):
             // zero-pad outside the screen border so edge sky/lights do not double-bleed inward.
+            // Read immutable downsampled mip (`cur_mip_tex`) rather than in-place `dst_img` so
+            // neighboring 16x16 workgroups can never race on the 2-pixel LDS apron (fixes #29
+            // flickering horizontal/vertical dashed lines along multi-wave tile boundaries).
             const ivec2 sp = wg_base + ivec2(int(tx), int(ty));
             const bool sp_in = all(greaterThanEqual(sp, ivec2(0))) && all(lessThan(sp, dst_dim));
-            s_tile[ty][tx] = sp_in ? imageLoad(dst_img, sp).rgb : vec3(0.0);
+            s_tile[ty][tx] = sp_in ? texelFetch(sampler2D(cur_mip_tex, linear_samp), sp, 0).rgb
+                                   : vec3(0.0);
         }
         barrier();
 

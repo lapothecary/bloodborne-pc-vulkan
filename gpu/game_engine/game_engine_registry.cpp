@@ -326,6 +326,43 @@ int FindGeModuleIndex(const char* mod_name) noexcept {
 }
 bool g_site2_expanded = false;
 std::uint32_t g_auto_gx_extra = 0u;
+bool g_boot_hk_pool_locked = false;
+bool g_boot_sf_rw_locked = false;
+bool g_boot_gx_16w_locked = false;
+
+bool IsHavokPoolSyncVma(std::uint64_t vma) noexcept {
+    switch (vma) {
+    case 0x0423810ULL:
+    case 0x0423880ULL:
+    case 0x04238d0ULL:
+    case 0x0423930ULL:
+    case 0x04239a0ULL:
+    case 0x0423a20ULL:
+    case 0x04234b0ULL:
+    case 0x0423610ULL:
+    case 0x0423b70ULL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsScaleformRwSyncVma(std::uint64_t vma) noexcept {
+    switch (vma) {
+    case 0x1f62e30ULL:
+    case 0x1f59150ULL:
+    case 0x1f58670ULL:
+    case 0x1f62ae0ULL:
+    case 0x1f62d10ULL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsGx16wSyncVma(std::uint64_t vma) noexcept {
+    return vma == 0x0e58310ULL || vma == 0x23824f0ULL;
+}
 
 const char* GetEngineEnv(const char* primary, const char* legacy) noexcept {
     if (const char* v = std::getenv(primary); v && v[0] != '\0') {
@@ -398,7 +435,7 @@ bool MatchesModuleFilter(const char* mod_name, const char* env_mods) noexcept {
     return false;
 }
 
-void RefreshLiveFlagsLocked(const char* env_mods) noexcept {
+void RefreshLiveFlagsLocked(const char* env_mods, bool is_boot = false) noexcept {
     const GameEngineMode mode = g_mode.load(std::memory_order_relaxed);
     g_ge_mode_fast.store(static_cast<int>(mode), std::memory_order_relaxed);
     if (!g_live_flag_page || kEntryCount == 0u) {
@@ -411,6 +448,15 @@ void RefreshLiveFlagsLocked(const char* env_mods) noexcept {
     const int skip_hi = g_skip_max.load(std::memory_order_relaxed);
     const std::uint32_t dis_mask = g_disabled_mod_mask.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < kEntryCount; ++i) {
+        const std::uint64_t vma = kEntriesStorage[i].vma;
+        // Once worker threads are already running on Mode 2 sync primitives (Havok epoch pool,
+        // Scaleform RW-lock, or 12-worker GX pool), keep their lifecycle hooks pinned active so
+        // live bisection / switching GameEngine Mode -> OFF can never deadlock parked threads.
+        const bool pinned_sync =
+            !is_boot && g_entry_installed[i] &&
+            ((g_boot_hk_pool_locked && IsHavokPoolSyncVma(vma)) ||
+             (g_boot_sf_rw_locked && IsScaleformRwSyncVma(vma)) ||
+             (g_boot_gx_16w_locked && IsGx16wSyncVma(vma)));
         const bool in_range = (static_cast<int>(i) >= lo && static_cast<int>(i) <= hi);
         const bool mod_ok =
             env_mods ? MatchesModuleFilter(kEntriesStorage[i].module_name, env_mods) : true;
@@ -420,7 +466,8 @@ void RefreshLiveFlagsLocked(const char* env_mods) noexcept {
         const bool mod_dis =
             (mod_idx >= 0) && (((dis_mask >> static_cast<unsigned>(mod_idx)) & 1u) != 0u);
         const u8 val =
-            (master && g_entry_installed[i] && in_range && mod_ok && !skipped_rng && !mod_dis)
+            (pinned_sync ||
+             (master && g_entry_installed[i] && in_range && mod_ok && !skipped_rng && !mod_dis))
                 ? 1u
                 : 0u;
         __atomic_store_n(&g_live_flag_page[i], val, __ATOMIC_RELEASE);
@@ -437,29 +484,41 @@ void RefreshLiveFlagsLocked(const char* env_mods) noexcept {
     // Bisection-safe guard: only enable lock-free Havok epoch sync when all 9
     // hkCpuJobThreadPool lifecycle/barrier hooks are simultaneously active (VMA lookup).
     const bool all_hk_pool_active =
-        (mode == GameEngineMode::NativeOpt) &&
-        is_vma_active(0x0423810ULL) && is_vma_active(0x0423880ULL) &&
-        is_vma_active(0x04238d0ULL) && is_vma_active(0x0423930ULL) &&
-        is_vma_active(0x04239a0ULL) && is_vma_active(0x0423a20ULL) &&
-        is_vma_active(0x04234b0ULL) && is_vma_active(0x0423610ULL) &&
-        is_vma_active(0x0423b70ULL);
+        (g_boot_hk_pool_locked && !is_boot) ||
+        ((mode == GameEngineMode::NativeOpt) &&
+         is_vma_active(0x0423810ULL) && is_vma_active(0x0423880ULL) &&
+         is_vma_active(0x04238d0ULL) && is_vma_active(0x0423930ULL) &&
+         is_vma_active(0x04239a0ULL) && is_vma_active(0x0423a20ULL) &&
+         is_vma_active(0x04234b0ULL) && is_vma_active(0x0423610ULL) &&
+         is_vma_active(0x0423b70ULL));
+    if (is_boot) {
+        g_boot_hk_pool_locked = all_hk_pool_active;
+    }
     SetHavokPoolFastSyncEligible(all_hk_pool_active);
 
     // Bisection-safe guard: only enable Mode 2 Scaleform RW-lock when all 5
     // `kVmaSfMutex` (`0x5594200`) runtime holders are active (VMA lookup).
     const bool all_sf_rw_active =
-        (mode == GameEngineMode::NativeOpt) &&
-        is_vma_active(0x1f62e30ULL) && is_vma_active(0x1f59150ULL) &&
-        is_vma_active(0x1f58670ULL) && is_vma_active(0x1f62ae0ULL) &&
-        is_vma_active(0x1f62d10ULL);
+        (g_boot_sf_rw_locked && !is_boot) ||
+        ((mode == GameEngineMode::NativeOpt) &&
+         is_vma_active(0x1f62e30ULL) && is_vma_active(0x1f59150ULL) &&
+         is_vma_active(0x1f58670ULL) && is_vma_active(0x1f62ae0ULL) &&
+         is_vma_active(0x1f62d10ULL));
+    if (is_boot) {
+        g_boot_sf_rw_locked = all_sf_rw_active;
+    }
     SetScaleformRwLockEligible(all_sf_rw_active);
 
     // Bisection-safe guard: only auto-enable extra GXWorkers (> 6) when Mode 2, all 6 cooperative
     // dantelion_gx worker-pool hooks, AND all 3 eboot 16w expansion sites (0x0e58310, 0x22d2d22, 0x23824f0) are active.
     const bool all_gx_16w_active =
-        (mode == GameEngineMode::NativeOpt) && g_site2_expanded &&
-        BbGoldenEngine::IsGxExtraWorkersReady() &&
-        is_vma_active(0x0e58310ULL) && is_vma_active(0x23824f0ULL);
+        (g_boot_gx_16w_locked && !is_boot) ||
+        ((mode == GameEngineMode::NativeOpt) && g_site2_expanded &&
+         BbGoldenEngine::IsGxExtraWorkersReady() &&
+         is_vma_active(0x0e58310ULL) && is_vma_active(0x23824f0ULL));
+    if (is_boot) {
+        g_boot_gx_16w_locked = all_gx_16w_active;
+    }
     g_auto_gx_extra = all_gx_16w_active ? ComputeAutoGxExtraWorkers() : 0u;
     gx_adhoc_opt_set_auto_extra_workers(g_auto_gx_extra);
     gx_adhoc_opt_set_xray_recorder(Cmd294XRayEnabled() ? &GameEngine_RecordXRaySample : nullptr);
@@ -822,7 +881,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) noexcept {
     {
         std::lock_guard<std::mutex> lk(g_state_mutex);
         g_mode.store(mode, std::memory_order_release);
-        RefreshLiveFlagsLocked(env_mods);
+        RefreshLiveFlagsLocked(env_mods, /*is_boot=*/true);
         auto_gx = g_auto_gx_extra;
     }
     std::printf("[GameEngine] Native CPU 1 Engine ready: %zu / %zu functions hooked "

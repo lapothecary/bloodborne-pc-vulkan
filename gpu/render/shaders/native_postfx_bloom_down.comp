@@ -50,7 +50,15 @@ mediump float Luma(mediump vec3 c) {
 mediump vec3 PrefilterSample(mediump vec3 raw_rgb, float exp_scale) {
     // Exact PS4 Yebis2 Bright-Pass (verified from eboot.bin 0xbff7d6..0xc28362 & ps_4eb5a42f.frag):
     // 1. Convert raw HDR scene into Yebis2 exposed linear space (exposure / SceneLuminanceScale).
-    vec3 c = max(vec3(raw_rgb) * exp_scale, vec3(0.0));
+    vec3 c = vec3(raw_rgb) * exp_scale;
+    if (any(isnan(c)) || any(isinf(c))) {
+        c = vec3(
+            (isnan(c.r) || isinf(c.r)) ? (isinf(c.r) && c.r > 0.0 ? 64.0 : 0.0) : c.r,
+            (isnan(c.g) || isinf(c.g)) ? (isinf(c.g) && c.g > 0.0 ? 64.0 : 0.0) : c.g,
+            (isnan(c.b) || isinf(c.b)) ? (isinf(c.b) && c.b > 0.0 ? 64.0 : 0.0) : c.b
+        );
+    }
+    c = max(c, vec3(0.0));
     // Softly cap extreme >64.0 subpixel spikes (matches Yebis2 0x108 = 64.0 HDR range).
     const float peak = max(c.r, max(c.g, c.b));
     if (peak > 64.0) {
@@ -83,7 +91,15 @@ mediump vec3 PrefilterSample(mediump vec3 raw_rgb, float exp_scale) {
 }
 
 mediump vec3 SampleSrc3(vec2 uv) {
-    return max(textureLod(sampler2D(src_tex, linear_samp), uv, 0.0).rgb, vec3(0.0));
+    vec3 s = textureLod(sampler2D(src_tex, linear_samp), uv, 0.0).rgb;
+    if (any(isnan(s)) || any(isinf(s))) {
+        s = vec3(
+            (isnan(s.r) || isinf(s.r)) ? (isinf(s.r) && s.r > 0.0 ? 64.0 : 0.0) : s.r,
+            (isnan(s.g) || isinf(s.g)) ? (isinf(s.g) && s.g > 0.0 ? 64.0 : 0.0) : s.g,
+            (isnan(s.b) || isinf(s.b)) ? (isinf(s.b) && s.b > 0.0 ? 64.0 : 0.0) : s.b
+        );
+    }
+    return max(s, vec3(0.0));
 }
 
 void main() {

@@ -467,7 +467,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_EnqueueMovieUpdates(void* sf_obj, void* s
     const bool sample = g_s3_xray.sample_active;
 
     EnsureSfGlobalsInit(opt);
-    const bool use_rw = opt && g_sf_rw_eligible.load(std::memory_order_acquire);
+    const bool use_rw = g_sf_rw_eligible.load(std::memory_order_acquire);
     auto* gs_pre = *GuestPtr<std::uint8_t*>(kVmaMenuGameState);
     const bool sync_mode = (gs_pre != nullptr && gs_pre[0xb11] == 0u);
 
@@ -640,7 +640,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_DisplayMovie(void* movie_disp) noexcept {
 
     const bool opt = NativeOptActive();
     EnsureSfGlobalsInit(opt);
-    const bool use_rw = opt && g_sf_rw_eligible.load(std::memory_order_acquire);
+    const bool use_rw = g_sf_rw_eligible.load(std::memory_order_acquire);
     if (use_rw) {
         g_sf_rw_lock.LockRead();
     } else {
@@ -691,7 +691,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_MovieDtor(void* movie_disp) noexcept {
 
     const bool opt = NativeOptActive();
     EnsureSfGlobalsInit(opt);
-    const bool use_rw = opt && g_sf_rw_eligible.load(std::memory_order_acquire);
+    const bool use_rw = g_sf_rw_eligible.load(std::memory_order_acquire);
     if (use_rw) {
         g_sf_rw_lock.LockWrite();
     } else {
@@ -754,7 +754,7 @@ void* PS4_SYSV_ABI GameEngine_Scaleform_CreateMovie(void* sf_obj, void* load_inf
     auto* sf = static_cast<std::uint8_t*>(sf_obj);
     const bool opt = NativeOptActive();
     EnsureSfGlobalsInit(opt);
-    const bool use_rw = opt && g_sf_rw_eligible.load(std::memory_order_acquire);
+    const bool use_rw = g_sf_rw_eligible.load(std::memory_order_acquire);
     if (use_rw) {
         g_sf_rw_lock.LockWrite();
     } else {
@@ -829,7 +829,7 @@ void PS4_SYSV_ABI GameEngine_Scaleform_DestroyMovie(void* sf_obj, void* movie) n
     auto* sf = static_cast<std::uint8_t*>(sf_obj);
     const bool opt = NativeOptActive();
     EnsureSfGlobalsInit(opt);
-    const bool use_rw = opt && g_sf_rw_eligible.load(std::memory_order_acquire);
+    const bool use_rw = g_sf_rw_eligible.load(std::memory_order_acquire);
     if (use_rw) {
         g_sf_rw_lock.LockWrite();
     } else {

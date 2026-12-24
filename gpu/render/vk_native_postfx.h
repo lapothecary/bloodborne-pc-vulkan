@@ -118,6 +118,8 @@ private:
 
     VideoCore::HostImage bloom_pyramid;
     std::array<vk::UniqueImageView, kMaxBloomMips> bloom_mip_views;
+    VideoCore::HostImage bloom_up_pyramid;
+    std::array<vk::UniqueImageView, kMaxBloomMips> bloom_up_mip_views;
     std::array<vk::Extent2D, kMaxBloomMips> bloom_mip_extents{};
     u32 bloom_base_w = 0u;
     u32 bloom_base_h = 0u;
