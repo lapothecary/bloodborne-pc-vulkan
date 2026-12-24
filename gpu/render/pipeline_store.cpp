@@ -738,6 +738,9 @@ namespace PipelineStore {
 
 void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::SerializationSupport& sdata,
                  bool capture_recipe) {
+    if (Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
+        return;
+    }
     SavePipeline(key, sdata, 1, fmt::format("c_{:#018x}", key.value));
     if (capture_recipe) {
         RecipeCatalog::Get().CaptureComputePsoIfUnknown(key);
@@ -746,6 +749,9 @@ void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::Serializa
 
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
                   const GraphicsPipeline::SerializationSupport& sdata, bool capture_recipe) {
+    if (Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
+        return;
+    }
     SavePipeline(key, sdata, 0, fmt::format("g_{:#018x}", hash));
     if (capture_recipe) {
         RecipeCatalog::Get().CaptureGraphicsPsoIfUnknown(key, hash, sdata);
@@ -754,7 +760,7 @@ void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
 
 void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization& spec,
                     u64 perm_hash, size_t perm_idx, bool capture_recipe) {
-    if (!Store().IsOpened()) {
+    if (!Store().IsOpened() || Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
         return;
     }
     Serialization::Archive ar;
@@ -772,14 +778,14 @@ void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization&
 }
 
 void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
-    if (!Store().IsOpened()) {
+    if (!Store().IsOpened() || Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
         return;
     }
     Store().Save(BbCache::BlobType::ShaderBinary, BinaryName(pgm_hash, perm_idx), std::move(spv));
 }
 
 void SaveOptShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
-    if (!Store().IsOpened() ||
+    if (!Store().IsOpened() || Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u ||
         ((!Shader::Backend::SPIRV::NativeShadersEnabled() ||
           Shader::Backend::SPIRV::NativeShadersCustomRange()) &&
          Shader::Backend::SPIRV::HasNativeShader(pgm_hash))) {
@@ -972,7 +978,8 @@ bool PipelineCache::InitDriverPipelineCache(bool load_from_store, size_t* loaded
 
 void PipelineCache::SaveDriverPipelineCache() {
     std::scoped_lock lk{driver_cache_save_mutex};
-    if (!pipeline_cache || !Store().IsOpened()) {
+    if (!pipeline_cache || !Store().IsOpened() ||
+        Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
         return;
     }
     // Clear dirty before reading the driver cache so any new PSO compiled concurrently on
@@ -989,6 +996,9 @@ void PipelineCache::SaveDriverPipelineCache() {
 }
 
 void PipelineCache::NoteDriverPipelineCacheDirty() {
+    if (Shader::Backend::SPIRV::NativeShaderBisectEpoch() != 0u) {
+        return;
+    }
     driver_cache_dirty.store(true, std::memory_order_relaxed);
     if (!Store().IsOpened() || driver_cache_save_inflight.load(std::memory_order_acquire)) {
         return;
@@ -1680,6 +1690,7 @@ void PipelineCache::WarmUp() {
     };
     std::unordered_map<u64, ResolvedStage> resolved_stages;
     resolved_stages.reserve(valid_stage_indices.size() * 2 + 64);
+    u32 perm_conflicts = 0u;
 
     for (const size_t idx : valid_stage_indices) {
         auto& entry = loaded_stages[idx];
@@ -1713,6 +1724,7 @@ void PipelineCache::WarmUp() {
                     const size_t existing_idx = std::distance(modules.begin(), dup);
                     instance.GetDevice().destroyShaderModule(entry.module);
                     if (entry.perm_idx != existing_idx) {
+                        ++perm_conflicts;
                         LOG_WARNING(Render_Vulkan,
                                     "Cached permutation {} of {}_{:x} conflicts with index {}, "
                                     "skipping preload",
@@ -2258,9 +2270,22 @@ void PipelineCache::WarmUp() {
     std::fflush(stdout);
     LOG_INFO(Render, "Preloaded {} pipelines ({} graphics, {} compute) in {:.1f} ms",
              num_pipelines, graphics_pipelines.size(), compute_pipelines.size(), elapsed_ms);
-    if (num_total > num_pipelines) {
+    const u32 stale_pipelines = (num_total > num_pipelines) ? (num_total - num_pipelines) : 0u;
+    if (stale_pipelines > 0u) {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
-                    num_total - num_pipelines);
+                    stale_pipelines);
+    }
+    if (perm_conflicts >= 80u || stale_pipelines >= 400u) {
+        std::printf("[bb_vulkan] Detected corrupted shader cache (perm_conflicts=%u, stale=%u); "
+                    "auto-clearing cache so next boot stays clean\n",
+                    perm_conflicts, stale_pipelines);
+        std::fflush(stdout);
+        DropPreloaded();
+        InitDriverPipelineCache(false);
+        Store().Clear();
+        Store().FinishPreload();
+        SaveProfile();
+        return;
     }
 
     // Optional developer export mode (`BB_EXPORT_RECIPES=1`): exports all extra runtime shader

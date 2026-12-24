@@ -5310,30 +5310,34 @@ void DrawSettingsTabBody(bool& keep_open) {
             }
             if (open_npfx) {
                 u32 mask = npfx_mask_now;
-                auto bit_cb = [&](const char* en, const char* ru, u32 bit, bool same_line) {
-                    if (same_line) ImGui::SameLine(260.0f);
-                    bool v = ((mask >> bit) & 1u) != 0u;
-                    if (ImGui::Checkbox(BbSettings::MenuText(en, ru), &v)) {
-                        if (v) mask |= (1u << bit);
-                        else mask &= ~(1u << bit);
-                        s.dbg_npfx_disable_mask.store(mask, std::memory_order_relaxed);
-                    }
-                };
-                bit_cb("Skip Bloom", "Выкл Bloom", 0u, false);
-                bit_cb("Skip DoF", "Выкл DoF", 1u, true);
-                bit_cb("Skip Motion Blur", "Выкл Motion Blur", 2u, false);
-                bit_cb("Skip Auto-Exposure", "Выкл Auto-Exposure", 3u, true);
-                bit_cb("Skip 3D LUT", "Выкл 3D LUT", 4u, false);
-                bit_cb("Skip 3-in-1 Fusion", "Выкл 3-в-1 Fusion", 5u, true);
-                bit_cb("Skip Vignette", "Выкл Vignette", 6u, false);
-                bit_cb("Skip Chromatic Aberr.", "Выкл Хром. аберр.", 7u, true);
-                bit_cb("Skip True Black", "Выкл True Black", 8u, false);
-                bit_cb("Skip Fire Heat Haze", "Выкл Марево огня", 9u, true);
-                bit_cb("Sync Bloom: Raw HDR In", "Sync Bloom: Raw HDR", 10u, false);
-                bit_cb("Disable Bloom LDS Blur", "Выкл Bloom LDS Blur", 11u, true);
+                if (ImGui::BeginTable("npfx_bisect_tbl", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    auto bit_cb = [&](const char* en, const char* ru, u32 bit) {
+                        ImGui::TableNextColumn();
+                        bool v = ((mask >> bit) & 1u) != 0u;
+                        if (ImGui::Checkbox(BbSettings::MenuText(en, ru), &v)) {
+                            if (v) mask |= (1u << bit);
+                            else mask &= ~(1u << bit);
+                            s.dbg_npfx_disable_mask.store(mask, std::memory_order_relaxed);
+                        }
+                    };
+                    bit_cb("Skip Bloom", "Выкл Bloom", 0u);
+                    bit_cb("Skip DoF", "Выкл DoF", 1u);
+                    bit_cb("Skip Motion Blur", "Выкл Motion Blur", 2u);
+                    bit_cb("Skip Auto-Exposure", "Выкл Auto-Exposure", 3u);
+                    bit_cb("Skip 3D LUT", "Выкл 3D LUT", 4u);
+                    bit_cb("Skip 3-in-1 Fusion", "Выкл 3-в-1 Fusion", 5u);
+                    bit_cb("Skip Vignette", "Выкл Vignette", 6u);
+                    bit_cb("Skip Chromatic Aberr.", "Выкл Хром. аберр.", 7u);
+                    bit_cb("Skip True Black", "Выкл True Black", 8u);
+                    bit_cb("Skip Fire Heat Haze", "Выкл Марево огня", 9u);
+                    bit_cb("Sync Bloom: Raw HDR", "Sync Bloom: Raw HDR", 10u);
+                    bit_cb("Disable Bloom LDS", "Выкл Bloom LDS", 11u);
+                    ImGui::EndTable();
+                }
 
+                const float ctrl_w = std::min(300.0f, ImGui::GetContentRegionAvail().x * 0.52f);
                 int mcap = std::clamp(npfx_mcap_now, 0, 8);
-                ImGui::SetNextItemWidth(220.0f);
+                ImGui::SetNextItemWidth(ctrl_w);
                 if (ImGui::SliderInt(BbSettings::MenuText("Bloom Mip Cap (0=Auto, 2..8)",
                                                           "Лимит мипов Bloom (0=Авто, 2..8)"),
                                      &mcap, 0, 8)) {
@@ -5346,7 +5350,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                     BbSettings::MenuText("Force Async Compute", "Принудительно Async Compute"),
                 };
                 int aov = std::clamp(npfx_async_now, 0, 2);
-                ImGui::SetNextItemWidth(260.0f);
+                ImGui::SetNextItemWidth(ctrl_w);
                 if (ImGui::Combo(BbSettings::MenuText("Bloom Queue Mode", "Очередь Bloom"),
                                  &aov, async_labels, 3)) {
                     s.dbg_npfx_async_bloom.store(aov, std::memory_order_relaxed);
@@ -5357,7 +5361,7 @@ void DrawSettingsTabBody(bool& keep_open) {
                     BbSettings::MenuText("Force Half-Res (1/2)", "Принудительно Half-Res (1/2)"),
                 };
                 int rov = std::clamp(npfx_res_now, 0, 2);
-                ImGui::SetNextItemWidth(260.0f);
+                ImGui::SetNextItemWidth(ctrl_w);
                 if (ImGui::Combo(BbSettings::MenuText("Bloom Pyramid Res", "Разрешение Bloom"),
                                  &rov, res_labels, 3)) {
                     s.dbg_npfx_bloom_res.store(rov, std::memory_order_relaxed);
@@ -5558,7 +5562,6 @@ void DrawSettingsTabBody(bool& keep_open) {
                 u32 dis = ge_dis_mods;
                 const std::size_t n_mods = BbGameEngine::ModuleCount();
                 for (std::size_t m = 0; m < n_mods; ++m) {
-                    if ((m & 1u) != 0u) ImGui::SameLine(280.0f);
                     bool skip_m = ((dis >> m) & 1u) != 0u;
                     char lbl[64];
                     std::snprintf(lbl, sizeof(lbl), "Skip %s##gem%zu", BbGameEngine::ModuleName(m), m);
@@ -5718,7 +5721,6 @@ void DrawSettingsTabBody(bool& keep_open) {
                                 &gx_draft.all_off);
                 const std::size_t n_gx_mods = BbGoldenEngine::GetGxModuleCount();
                 for (std::size_t m = 0; m < n_gx_mods; ++m) {
-                    if ((m & 1u) != 0u) ImGui::SameLine(280.0f);
                     bool skip_m = ((gx_draft.disabled_mod_mask >> m) & 1u) != 0u;
                     char lbl[64];
                     std::snprintf(lbl, sizeof(lbl), "Skip %s##gxm%zu",
