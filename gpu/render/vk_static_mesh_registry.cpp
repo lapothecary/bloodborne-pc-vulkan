@@ -11,6 +11,7 @@
 #include "buffers/direct_buffers.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/vk_bindless_registry.h"
 #include "shim/bb_golden_engine.h"
 #include "vulkan/instance.h"
 
@@ -65,6 +66,7 @@ struct GlobalRegistryBridge {
     std::atomic<u64> submeshes_opaque_mdi{0};
     std::atomic<u64> submeshes_fallback{0};
     std::atomic<u64> submeshes_wind_or_skin{0};
+    std::atomic<u64> submeshes_fb_alpha{0};
     std::atomic<u64> rt_mixed_submeshes_skipped{0};
     std::array<std::atomic<u64>, 10> fallback_reasons{};
 
@@ -213,6 +215,10 @@ void StaticMeshRegistry::EnqueueEntityRegistrationGlobal(const StaticEntityRegHe
     b.submeshes_opaque_mdi.fetch_add(submesh_count, std::memory_order_relaxed);
     b.submeshes_fallback.fetch_add(hdr.fallback_submesh_count, std::memory_order_relaxed);
     b.submeshes_wind_or_skin.fetch_add(hdr.wind_or_skin_submeshes, std::memory_order_relaxed);
+    if (hdr.fallback_submesh_count > hdr.wind_or_skin_submeshes) {
+        b.submeshes_fb_alpha.fetch_add(hdr.fallback_submesh_count - hdr.wind_or_skin_submeshes,
+                                       std::memory_order_relaxed);
+    }
 
     if (submesh_count == 0u || submeshes == nullptr || hdr.entity_slot >= kMaxStaticMeshEntities ||
         hdr.entity_gen == 0u) {
@@ -255,6 +261,9 @@ void StaticMeshRegistry::NoteFallbackEntityGlobal(u32 fallback_submeshes,
     b.entities_fallback.fetch_add(1u, std::memory_order_relaxed);
     b.submeshes_fallback.fetch_add(fallback_submeshes, std::memory_order_relaxed);
     b.submeshes_wind_or_skin.fetch_add(wind_cnt, std::memory_order_relaxed);
+    if (reason == 5u && fallback_submeshes > wind_cnt) {
+        b.submeshes_fb_alpha.fetch_add(fallback_submeshes - wind_cnt, std::memory_order_relaxed);
+    }
     b.fallback_reasons[(reason < 10u) ? reason : 9u].fetch_add(1u, std::memory_order_relaxed);
 }
 
@@ -827,11 +836,36 @@ bool StaticMeshRegistry::UploadDirtySsboRanges(u64 submit_tick) {
     return fully_flushed;
 }
 
-void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager& direct_buffers) {
+void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager& direct_buffers,
+                                               BindlessRegistry* bindless) {
     if (!IsAvailable()) {
         return;
     }
     auto& b = Bridge();
+    const bool bindless_on = (bindless != nullptr && bindless->IsAvailable());
+
+    // Forward fallback submesh deltas (wind/skin, alpha-only, other) into Tier 2 G-Buffer audit.
+    if (bindless_on) {
+        const u64 cur_fb = b.submeshes_fallback.load(std::memory_order_relaxed);
+        const u64 cur_wind = b.submeshes_wind_or_skin.load(std::memory_order_relaxed);
+        const u64 cur_alpha = b.submeshes_fb_alpha.load(std::memory_order_relaxed);
+        const u64 d_fb = (cur_fb > last_synced_fb_subs_) ? (cur_fb - last_synced_fb_subs_) : 0u;
+        const u64 d_wind = (cur_wind > last_synced_fb_wind_) ? (cur_wind - last_synced_fb_wind_) : 0u;
+        const u64 d_alpha =
+            (cur_alpha > last_synced_fb_alpha_) ? (cur_alpha - last_synced_fb_alpha_) : 0u;
+        if (d_fb > 0u) {
+            const u64 w = std::min(d_wind, d_fb);
+            const u64 a = std::min(d_alpha, d_fb - w);
+            const u64 o = d_fb - w - a;
+            bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(w), GbufFallbackReason::WindOrSkin);
+            bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(a),
+                                                GbufFallbackReason::AlphaOrTranslucent);
+            bindless->NoteGbufFallbackSubmeshes(static_cast<u32>(o), GbufFallbackReason::Other);
+            last_synced_fb_subs_ = cur_fb;
+            last_synced_fb_wind_ = cur_wind;
+            last_synced_fb_alpha_ = cur_alpha;
+        }
+    }
 
     // 1. Drain VA retirements from DirectBuffers::RetireOverlapping.
     std::vector<PendingRetireItem> retires;
@@ -1067,7 +1101,8 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                     if (sm.cull_mode == 1u) mflags |= kMeshFlagCullFront;
                     if (sm.is_alpha_test != 0u) mflags |= kMeshFlagAlphaTest;
                     if (sm.is_shadow_caster != 0u) mflags |= kMeshFlagShadowCaster;
-                    mflags |= kMeshFlagGBufEligible | kMeshFlagRtBlasEligible;
+                    if (sm.pso_bucket_id != 0u) mflags |= kMeshFlagGBufEligible;
+                    mflags |= kMeshFlagRtBlasEligible;
 
                     GpuStaticMeshHot hot{};
                     hot.vb_bda = rp.vb.device_address;
@@ -1084,6 +1119,28 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                     hot.submesh_idx = sm.submesh_idx;
                     hot.model_uid = static_cast<u32>(item.hdr.model_res_ptr >> 4u);
 
+                    u32 material_id = kBindlessDefaultMaterialSlot;
+                    if (bindless_on) {
+                        GpuMaterialEntry mat_entry = MakeDefaultGpuMaterialEntry();
+                        u32 m_flags = static_cast<u32>(sm.pso_bucket_id);
+                        if (sm.is_alpha_test != 0u ||
+                            sm.pso_bucket_id == static_cast<u8>(GbufPsoBucket::AlphaCutout1L)) {
+                            m_flags |= kGpuMatFlagAlphaTest;
+                            mat_entry.alpha_cutoff = 0.5f;
+                        }
+                        if ((sm.mat_flags_extra & 1u) != 0u) m_flags |= kGpuMatFlagHasLightmap;
+                        if ((sm.mat_flags_extra & 2u) != 0u) m_flags |= kGpuMatFlagHasEnvMap;
+                        if ((sm.mat_flags_extra & 4u) != 0u) m_flags |= kGpuMatFlagTwoLayer;
+                        if ((sm.mat_flags_extra & 8u) != 0u) m_flags |= kGpuMatFlagHasDetailBump;
+                        if (is_cull_none) m_flags |= kGpuMatFlagCullNone;
+                        mat_entry.flags = m_flags;
+                        mat_entry.flver_mat_flags = sm.flver_mat_flags;
+                        mat_entry.mat_key_hash = sm.mat_key_hash;
+                        std::memcpy(mat_entry.albedo_scale, sm.mat_cb_reg0, 16u);
+                        std::memcpy(mat_entry.spec_rough_params, sm.mat_cb_reg1, 16u);
+                        material_id = bindless->InternMaterial(mat_entry);
+                    }
+
                     GpuStaticMeshCold cold{};
                     cold.ib_bda = rp.ib.device_address;
                     cold.vb2_bda = rp.vb2.device_address;
@@ -1095,9 +1152,14 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                     cold.uv1_offset = sm.uv1_offset;
                     cold.normal_fmt = sm.normal_fmt;
                     cold.uv_fmt = sm.uv_fmt;
+                    cold.pso_bucket_id = static_cast<u32>(sm.pso_bucket_id);
+                    cold.material_id = material_id;
                     cold.ib_first_idx_orig = sm.ib_first_idx;
                     cold.flver_mat_flags = sm.flver_mat_flags;
                     cold.chunk_gen = cgen;
+                    cold.reserved = static_cast<u64>(sm.color_offset) |
+                                    (static_cast<u64>(sm.tan1_offset) << 8u) |
+                                    (static_cast<u64>(sm.mat_flags_extra) << 24u);
 
                     cpu_meshes_hot_[mesh_id] = hot;
                     cpu_meshes_cold_[mesh_id] = cold;
@@ -1183,6 +1245,26 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                 entity_gen_cpu3_[eslot] = egen;
                 pending_ready_entities_.emplace_back(eslot, egen);
                 ++stat_entities_committed_;
+                if (bindless_on) {
+                    // Audit exactly 1 count per logical FLVER submesh (ignore duplicate LOD FaceSets)
+                    // so G-Buffer coverage % is 100% honest apples-to-apples with fallback submeshes.
+                    u32 last_audited_sub = UINT32_MAX;
+                    for (const auto& sm : item.submeshes) {
+                        if (sm.submesh_idx == last_audited_sub) {
+                            continue;
+                        }
+                        last_audited_sub = sm.submesh_idx;
+                        const auto bucket =
+                            (sm.pso_bucket_id < static_cast<u8>(GbufPsoBucket::Count))
+                                ? static_cast<GbufPsoBucket>(sm.pso_bucket_id)
+                                : GbufPsoBucket::Fallback;
+                        const auto fb =
+                            (sm.gbuf_fallback_reason < static_cast<u8>(GbufFallbackReason::Count))
+                                ? static_cast<GbufFallbackReason>(sm.gbuf_fallback_reason)
+                                : GbufFallbackReason::Other;
+                        bindless->NoteGbufSubmeshAudit(bucket, fb);
+                    }
+                }
             } else {
                 // Roll back partial entity cleanly so it stays 100% on legacy path.
                 entity_to_instances_[eslot] = std::move(created_instances);

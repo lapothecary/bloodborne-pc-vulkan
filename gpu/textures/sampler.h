@@ -21,17 +21,19 @@ public:
     ~Sampler();
     Sampler(const Sampler&) = delete;
     Sampler& operator=(const Sampler&) = delete;
-    Sampler(Sampler&&) = default;
-    Sampler& operator=(Sampler&&) = default;
+    Sampler(Sampler&& other) noexcept;
+    Sampler& operator=(Sampler&& other) noexcept;
 
     vk::Sampler Handle() const noexcept {
         return *handle;
     }
 
     size_t lru_id{};
+    u32 bindless_sampler_slot = 0xFFFFFFFFu;
 
 private:
     vk::UniqueSampler handle;
+    u64 bindless_sampler_key = 0;
 };
 
 } // namespace VideoCore

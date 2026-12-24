@@ -321,19 +321,27 @@ struct StaticSubmeshRegDesc {
     uint16_t tangent_offset{0};    ///< Compressed tangent byte offset (Tier 2)
     uint16_t uv0_offset{0};        ///< UV0 byte offset (Tier 2)
     uint16_t uv1_offset{0};        ///< UV1 byte offset (Tier 2)
-    uint8_t normal_fmt{0};         ///< Compressed normal format ID
-    uint8_t uv_fmt{0};             ///< Compressed UV format ID
+    uint16_t tan1_offset{0};       ///< Optional 2nd tangent byte offset (Tier 2 2-layer blend)
+    uint8_t normal_fmt{0};         ///< Compressed normal format ID (GXVertexElement +0x08)
+    uint8_t uv_fmt{0};             ///< Compressed UV format ID (GXVertexElement +0x08)
     uint8_t lod_level{0};          ///< FLVER FaceSet LOD (`0, 1, 2`)
     uint8_t is_u32_index{0};       ///< 0 = R16_UINT (`0x39`), 1 = R32_UINT (`0x2a`)
     uint8_t cull_mode{2};          ///< 0 = CullNone, 1 = CullFront, 2 = CullBack
     uint8_t is_alpha_test{0};      ///< 1 if cutout/alpha-test material
     uint8_t is_shadow_caster{1};   ///< 1 if shadow permutation exists
     uint8_t has_custom_world{0};   ///< 1 if rigid singleBone != rootSlot uses custom_world_row0..2
+    uint8_t color_offset{0xFFu};   ///< Vertex color byte offset (0xFF = absent)
+    uint8_t pso_bucket_id{0};      ///< Tier 2 `GbufPsoBucket` (0=Fallback, 1=1L, 2=2LAlb, 3=2LFull, 4=Cutout)
+    uint8_t gbuf_fallback_reason{0}; ///< Tier 2 `GbufFallbackReason` when pso_bucket_id == 0
+    uint8_t mat_flags_extra{0};    ///< Bit 0=Lightmap, 1=EnvMap, 2=TwoLayer, 3=DetailBump
+    uint32_t mat_key_hash{0};      ///< Deterministic `GXFlverMaterial` identity + CB hash
     float local_aabb_min[3]{0, 0, 0};
     float local_aabb_max[3]{0, 0, 0};
     float custom_world_row0[4]{1, 0, 0, 0};
     float custom_world_row1[4]{0, 1, 0, 0};
     float custom_world_row2[4]{0, 0, 1, 0};
+    float mat_cb_reg0[4]{1, 1, 1, 1}; ///< First vec4 from GXMaterialCBState (albedo/diffuse scale)
+    float mat_cb_reg1[4]{1, 1, 1, 0}; ///< Second vec4 from GXMaterialCBState (spec/rough params)
 };
 
 struct StaticEntityRegHeader {

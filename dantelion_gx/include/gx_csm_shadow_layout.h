@@ -281,6 +281,8 @@ constexpr size_t kModelResSubAabbBeginOffset    = 0xd0u;  // float[6] per submes
 constexpr size_t kModelResSubAabbEndOffset      = 0xd8u;
 constexpr size_t kModelResIbTableOffset         = 0x138u; // uint8_t* ibTable (stride 0x20)
 constexpr size_t kModelResVbTableOffset         = 0x170u; // uint8_t* vbTable (stride 0x90)
+constexpr size_t kModelResLayoutCountOffset     = 0x190u; // uint32_t bufferLayoutCount (boot.bin sub_e4faa0)
+constexpr size_t kModelResLayoutTableOffset     = 0x198u; // uint8_t* bufferLayoutTable (stride 0x18, sub_e4faa0)
 constexpr size_t kModelResIsGlobalBoneOffset    = 0x200u; // uint8_t != 0 when FLVER hdr[0x68] & 0x04 (sub_21d1080:2138)
 constexpr size_t kModelResMaxLodOffset          = 0x204u; // uint32_t maxLod
 constexpr size_t kModelResMatTableOffset        = 0x220u; // void** matTable (`model + 0x210 + 0x10`)
@@ -313,11 +315,22 @@ constexpr size_t kIbWrapperBaseStartIdxOffset   = 0x08u;  // uint32_t baseStartI
 constexpr size_t kIbWrapperGpuBufObjOffset      = 0x10u;  // GXRefCountedBufferResource*
 
 constexpr size_t kVbEntryStride                 = 0x90u;
+constexpr size_t kVbEntryLayoutIdxOffset        = 0x64u;  // uint32_t layoutIndex into model+0x198 (sub_e4faa0)
 constexpr size_t kVbEntryVertexStrideOffset     = 0x68u;  // uint32_t vertex byte stride
 constexpr size_t kVbEntryBaseVertexOffset       = 0x6cu;  // uint32_t baseVertex (vertOff)
 constexpr size_t kVbEntryGpuBufObjOffset        = 0x70u;  // GXRefCountedBufferResource*
 constexpr size_t kVbEntryByteOffsetOffset       = 0x78u;  // uint32_t byteOff
 constexpr size_t kVbEntryVertexCountOffset      = 0x7cu;  // uint32_t vertexCount (max_vertex)
+
+constexpr size_t kBufferLayoutEntryStride       = 0x18u;  // +0x00 elemArray*, +0x08 elemCount (sub_e4faa0/e52950)
+constexpr size_t kBufferLayoutElemArrayOffset   = 0x00u;
+constexpr size_t kBufferLayoutElemCountOffset   = 0x08u;
+constexpr size_t kVertexElemStride              = 0x1cu;  // +0x00 sem, +0x04 idx, +0x08 fmt, +0x0c stream, +0x10 off
+constexpr size_t kVertexElemSemanticOffset      = 0x00u;
+constexpr size_t kVertexElemSemIdxOffset        = 0x04u;
+constexpr size_t kVertexElemFormatOffset        = 0x08u;
+constexpr size_t kVertexElemStreamOffset        = 0x0cu;
+constexpr size_t kVertexElemByteOffsetOffset    = 0x10u;
 
 constexpr size_t kRefBufGpuBaseAddrOffset       = 0x20u;  // +0x18 (hwResource) + 0x08 (gpuBaseAddr)
 constexpr size_t kRefBufRequestedSizeOffset     = 0x2cu;  // +0x18 (hwResource) + 0x14 (requestedSize)
@@ -331,6 +344,9 @@ constexpr size_t kFlverMatSpxStrDataOffset      = 0x58u;  // inline char16_t[8] 
 constexpr size_t kFlverMatSpxStrLenOffset       = 0x68u;  // uint64_t
 constexpr size_t kFlverMatSpxStrCapOffset       = 0x70u;  // uint64_t
 constexpr size_t kFlverMatAlphaTestFlagOffset   = 0x8cu;  // uint32_t != 0 -> alpha-test cutout
+constexpr size_t kFlverMatCbStatePtrOffset      = 0x128u; // GXMaterialCBState* (+0x08 float* cbData, +0x18 u32 regCount)
+constexpr size_t kCbStateDataPtrOffset          = 0x08u;
+constexpr size_t kCbStateRegCountOffset         = 0x18u;
 
 // ABI-exact mirrors of `Vulkan::StaticSubmeshRegDesc` / `Vulkan::StaticEntityRegHeader`
 // (byte-for-byte static_assert verified in `gpu/shim/bb_golden_engine.cpp`).
@@ -351,6 +367,7 @@ struct GxStaticSubmeshRegDesc {
     uint16_t tangent_offset;
     uint16_t uv0_offset;
     uint16_t uv1_offset;
+    uint16_t tan1_offset;
     uint8_t  normal_fmt;
     uint8_t  uv_fmt;
     uint8_t  lod_level;
@@ -359,11 +376,18 @@ struct GxStaticSubmeshRegDesc {
     uint8_t  is_alpha_test;
     uint8_t  is_shadow_caster;
     uint8_t  has_custom_world;
+    uint8_t  color_offset;
+    uint8_t  pso_bucket_id;
+    uint8_t  gbuf_fallback_reason;
+    uint8_t  mat_flags_extra;
+    uint32_t mat_key_hash;
     float    local_aabb_min[3];
     float    local_aabb_max[3];
     float    custom_world_row0[4];
     float    custom_world_row1[4];
     float    custom_world_row2[4];
+    float    mat_cb_reg0[4];
+    float    mat_cb_reg1[4];
 };
 
 struct GxStaticEntityRegHeader {

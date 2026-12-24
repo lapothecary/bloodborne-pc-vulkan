@@ -1967,6 +1967,7 @@ private:
     std::unique_ptr<class SsrSpdCompute> ssr_spd; ///< Phase 2 (v1.2.4): Compute SPD (LDS) for SSR glossy mips 1..5
     std::unique_ptr<class GpuTimestamps> timestamps;
     std::unique_ptr<class IndirectGuard> indirect_guard; ///< stage B only (lazily)
+    std::unique_ptr<class BindlessRegistry> bindless_registry;      ///< GPU-Driven Tier 2 Set 2 Bindless Registry
     std::unique_ptr<class StaticMeshRegistry> static_mesh_registry; ///< GPU-Driven Tier 1/2 + RT foundation
     std::unique_ptr<class VkShadowMdiPass> shadow_mdi_pass;         ///< GPU-Driven Tier 1 batched shadow MDI executor
     /// Submissions (prepared draws) kept alive until stage B reaches the position.

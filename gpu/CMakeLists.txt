@@ -781,3 +781,7 @@ target_compile_options(ui-interp-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 add_executable(static-mesh-registry-test EXCLUDE_FROM_ALL ../tests/test_static_mesh_registry.cpp)
 target_include_directories(static-mesh-registry-test PRIVATE .)
 target_compile_options(static-mesh-registry-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
+add_executable(bindless-registry-test EXCLUDE_FROM_ALL ../tests/test_bindless_registry.cpp)
+target_include_directories(bindless-registry-test PRIVATE .)
+target_compile_options(bindless-registry-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

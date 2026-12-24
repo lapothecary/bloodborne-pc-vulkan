@@ -273,6 +273,25 @@ public:
                bool(vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eQuad) &&
                bool(vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment);
     }
+    u32 MaxBindlessSampledImages() const noexcept {
+        return std::min(vk12_props.maxDescriptorSetUpdateAfterBindSampledImages,
+                        vk12_props.maxPerStageDescriptorUpdateAfterBindSampledImages);
+    }
+    u32 MaxBindlessSamplers() const noexcept {
+        return std::min(vk12_props.maxDescriptorSetUpdateAfterBindSamplers,
+                        vk12_props.maxPerStageDescriptorUpdateAfterBindSamplers);
+    }
+    bool IsBindlessUpdateUnusedWhilePendingSupported() const noexcept {
+        return bool(vk12_features.descriptorBindingUpdateUnusedWhilePending);
+    }
+    bool IsBindlessSupported() const noexcept {
+        return bool(vk12_features.descriptorIndexing) &&
+               bool(vk12_features.shaderSampledImageArrayNonUniformIndexing) &&
+               bool(vk12_features.descriptorBindingSampledImageUpdateAfterBind) &&
+               bool(vk12_features.descriptorBindingPartiallyBound) &&
+               bool(vk12_features.runtimeDescriptorArray) &&
+               MaxBindlessSampledImages() >= 4096u && MaxBindlessSamplers() >= 128u;
+    }
     bool IsSharedInt64AtomicsSupported() const {
         return vk12_features.shaderSharedInt64Atomics;
     }

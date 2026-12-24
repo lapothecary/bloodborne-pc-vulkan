@@ -483,9 +483,18 @@ static_assert(sizeof(gx_csm::GxStaticSubmeshRegDesc) == sizeof(Vulkan::StaticSub
 static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, has_custom_world) ==
                   offsetof(Vulkan::StaticSubmeshRegDesc, has_custom_world),
               "GxStaticSubmeshRegDesc has_custom_world offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, pso_bucket_id) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, pso_bucket_id),
+              "GxStaticSubmeshRegDesc pso_bucket_id offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, mat_key_hash) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, mat_key_hash),
+              "GxStaticSubmeshRegDesc mat_key_hash offset mismatch");
 static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, custom_world_row2) ==
                   offsetof(Vulkan::StaticSubmeshRegDesc, custom_world_row2),
               "GxStaticSubmeshRegDesc custom_world_row2 offset mismatch");
+static_assert(offsetof(gx_csm::GxStaticSubmeshRegDesc, mat_cb_reg1) ==
+                  offsetof(Vulkan::StaticSubmeshRegDesc, mat_cb_reg1),
+              "GxStaticSubmeshRegDesc mat_cb_reg1 offset mismatch");
 static_assert(sizeof(gx_csm::GxStaticEntityRegHeader) == sizeof(Vulkan::StaticEntityRegHeader),
               "GxStaticEntityRegHeader ABI mismatch");
 static_assert(offsetof(gx_csm::GxStaticEntityRegHeader, wind_or_skin_submeshes) ==

@@ -8,6 +8,7 @@
 #include "shader/resource.h"
 #include "textures/image.h"
 #include "render/gcn_to_vk.h"
+#include "render/vk_bindless_registry.h"
 #include "vulkan/descriptor_heap.h"
 #include "vulkan/instance.h"
 
@@ -187,9 +188,53 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
                           info.range.base.level + info.range.extent.levels - 1,
                           info.range.base.layer,
                           info.range.base.layer + info.range.extent.layers - 1, aspect_name);
+
+    // Tier 2 Bindless Set 2 registration for sampled 2D color views (0.000 ms no-op when
+    // BB_GPU_BINDLESS=0). Never allocates extra image VRAM — references existing VkImageView.
+    const bool bindless_eligible =
+        (info.type == Gcn::ImageType::Color2D) && !info.is_storage &&
+        bool(image.usage_flags & vk::ImageUsageFlagBits::eSampled) &&
+        !(aspect & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil));
+    if (bindless_eligible) {
+        bindless_tex_slot =
+            Vulkan::BindlessRegistry::RegisterSampledImageViewGlobal(*image_view,
+                                                                     image.info.guest_address);
+        if (bindless_tex_slot != Vulkan::kInvalidBindlessSlot) {
+            bindless_guest_addr = image.info.guest_address;
+        }
+    }
+}
+
+ImageView::ImageView(ImageView&& other) noexcept
+    : info{other.info}, image_view{std::move(other.image_view)},
+      bindless_tex_slot{other.bindless_tex_slot}, bindless_guest_addr{other.bindless_guest_addr} {
+    other.bindless_tex_slot = Vulkan::kInvalidBindlessSlot;
+    other.bindless_guest_addr = 0;
+}
+
+ImageView& ImageView::operator=(ImageView&& other) noexcept {
+    if (this != &other) {
+        if (bindless_tex_slot != Vulkan::kInvalidBindlessSlot) {
+            Vulkan::BindlessRegistry::UnregisterSampledImageViewGlobal(bindless_tex_slot,
+                                                                       bindless_guest_addr);
+        }
+        info = other.info;
+        image_view = std::move(other.image_view);
+        bindless_tex_slot = other.bindless_tex_slot;
+        bindless_guest_addr = other.bindless_guest_addr;
+        other.bindless_tex_slot = Vulkan::kInvalidBindlessSlot;
+        other.bindless_guest_addr = 0;
+    }
+    return *this;
 }
 
 ImageView::~ImageView() {
+    if (bindless_tex_slot != Vulkan::kInvalidBindlessSlot) {
+        Vulkan::BindlessRegistry::UnregisterSampledImageViewGlobal(bindless_tex_slot,
+                                                                   bindless_guest_addr);
+        bindless_tex_slot = Vulkan::kInvalidBindlessSlot;
+        bindless_guest_addr = 0;
+    }
     if (image_view) {
         Vulkan::DescriptorHeap::InvalidateResourceEpoch();
     }

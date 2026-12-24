@@ -43,11 +43,13 @@ struct ImageView {
     ~ImageView();
     ImageView(const ImageView&) = delete;
     ImageView& operator=(const ImageView&) = delete;
-    ImageView(ImageView&&) = default;
-    ImageView& operator=(ImageView&&) = default;
+    ImageView(ImageView&& other) noexcept;
+    ImageView& operator=(ImageView&& other) noexcept;
 
     ImageViewInfo info;
     vk::UniqueImageView image_view;
+    u32 bindless_tex_slot = 0xFFFFFFFFu;
+    VAddr bindless_guest_addr = 0;
 };
 
 } // namespace VideoCore

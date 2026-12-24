@@ -24,6 +24,7 @@
 #include "render/vk_native_postfx.h"
 #include "render/vk_portrait_studio.h"
 #include "render/vk_shadow_mdi.h"
+#include "render/vk_bindless_registry.h"
 #include "render/vk_static_mesh_registry.h"
 #include "shader/bb_shader_ids.h"
 #include "shader/backend/spirv/native_shaders.h"
@@ -1317,6 +1318,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (bind_helper.Available()) [[unlikely]] {
         runtime.SetImageAccessHook(&JoinBindHelper, this);
     }
+    bindless_registry = std::make_unique<BindlessRegistry>(instance, scheduler);
     static_mesh_registry = std::make_unique<StaticMeshRegistry>(instance, scheduler, runtime);
     shadow_mdi_pass =
         std::make_unique<VkShadowMdiPass>(instance, scheduler, runtime, *static_mesh_registry);
@@ -1332,7 +1334,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         }
         direct_buffers.FlushPendingWritebacks();
         if (static_mesh_registry && static_mesh_registry->IsAvailable()) {
-            static_mesh_registry->ProcessPendingUploads(direct_buffers);
+            static_mesh_registry->ProcessPendingUploads(direct_buffers, bindless_registry.get());
+        }
+        if (bindless_registry && bindless_registry->IsAvailable()) {
+            bindless_registry->ProcessFrameMaintenance();
         }
         runtime.FlushBarriers();
         buffer_cache.SetSubmittingTick(0);
@@ -1344,6 +1349,7 @@ Rasterizer::~Rasterizer() {
     texture_cache.SetImageDeletedCallback({});
     shadow_mdi_pass.reset();
     static_mesh_registry.reset();
+    bindless_registry.reset();
     light_shaft.reset();
     native_ao.reset();
     bilateral_blur.reset();

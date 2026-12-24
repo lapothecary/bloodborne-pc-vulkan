@@ -36,6 +36,7 @@ class Manager;
 
 namespace Vulkan {
 
+class BindlessRegistry;
 class Instance;
 class Runtime;
 class Scheduler;
@@ -165,9 +166,11 @@ public:
 
     /// Drains VA retirements, reclaims completed `gpu_timeline` arena slices, resolves pending
     /// CPU 1 registrations against `DirectBuffers::TryResolveStaticDeviceBuffer`, copies indices
-    /// GPU->GPU into `StaticIndexMegaBuffer`, uploads dirty Hot/Cold/Instance SSBOs, and publishes
-    /// `entity_ready_gen` atomics. Must be called outside any active `vkCmdBeginRendering`.
-    void ProcessPendingUploads(VideoCore::DirectBuffers::Manager& direct_buffers);
+    /// GPU->GPU into `StaticIndexMegaBuffer`, uploads dirty Hot/Cold/Instance SSBOs, interns
+    /// Tier 2 Bindless materials into `GpuStaticMeshCold`, and publishes `entity_ready_gen` atomics.
+    /// Must be called outside any active `vkCmdBeginRendering`.
+    void ProcessPendingUploads(VideoCore::DirectBuffers::Manager& direct_buffers,
+                               BindlessRegistry* bindless = nullptr);
 
     /// Acquires a free `kShadowMdiFramesInFlight` ring slot (waiting/skipping safely if needed),
     /// copies the latest `EntityLiveState` snapshot into `entity_state_mapped`, and returns
@@ -373,6 +376,9 @@ private:
     u64 stat_retired_instances_{0};
     u64 stat_entities_committed_{0};
     u64 last_audit_log_ns_{0};
+    u64 last_synced_fb_subs_{0};
+    u64 last_synced_fb_wind_{0};
+    u64 last_synced_fb_alpha_{0};
 };
 
 } // namespace Vulkan

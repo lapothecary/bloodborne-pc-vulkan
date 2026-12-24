@@ -592,6 +592,134 @@ static inline bool isAnimatedOrSpecialFlverSpx(const uint8_t* flverMat) noexcept
            u16ContainsAscii(spx, static_cast<size_t>(len), "Hair");
 }
 
+// Sealed from all 71 unique .spx shaders in allmaterialbnd.mtdbnd.dcx & 2,767 real FLVER2 maps:
+// classifies static submesh into Tier 2 `GbufPsoBucket` (0..4) + `GbufFallbackReason` (0..6)
+// and extracts deterministic material key hash + GXMaterialCBState reg0/reg1 scalars.
+static inline void classifyFlverGbufMaterial(
+    const uint8_t* flverMat,
+    uint32_t matFlags,
+    uint32_t info8c,
+    uint16_t numVbs,
+    bool hasNormal,
+    bool hasUv0,
+    uint16_t uv1Offset,
+    uint8_t& outBucket,
+    uint8_t& outFbReason,
+    uint8_t& outFlagsExtra,
+    uint32_t& outMatKeyHash,
+    float outCbReg0[4],
+    float outCbReg1[4]) noexcept {
+    outBucket = 0u;      // GbufPsoBucket::Fallback
+    outFbReason = 6u;    // GbufFallbackReason::Other
+    outFlagsExtra = 0u;
+    outMatKeyHash = 0u;
+    outCbReg0[0] = 1.0f; outCbReg0[1] = 1.0f; outCbReg0[2] = 1.0f; outCbReg0[3] = 1.0f;
+    outCbReg1[0] = 1.0f; outCbReg1[1] = 1.0f; outCbReg1[2] = 1.0f; outCbReg1[3] = 0.0f;
+
+    uint64_t h = 0xcbf29ce484222325ULL;
+    auto mix64 = [&h](uint64_t v) noexcept {
+        h ^= v;
+        h *= 0x100000001b3ULL;
+    };
+    mix64(reinterpret_cast<uintptr_t>(flverMat));
+    mix64((static_cast<uint64_t>(matFlags) << 32u) | static_cast<uint64_t>(info8c));
+
+    if (isSaneGuestPtr(flverMat)) {
+        const auto* cbState = *reinterpret_cast<const uint8_t* const*>(
+            flverMat + gx_csm::kFlverMatCbStatePtrOffset);
+        if (isSaneGuestPtr(cbState)) {
+            const auto* cbData =
+                *reinterpret_cast<const float* const*>(cbState + gx_csm::kCbStateDataPtrOffset);
+            const uint32_t regCount =
+                *reinterpret_cast<const uint32_t*>(cbState + gx_csm::kCbStateRegCountOffset);
+            if (isSaneGuestPtr(cbData) && regCount > 0u && regCount <= 256u) {
+                const uint32_t hashRegs = (regCount < 8u) ? regCount : 8u;
+                for (uint32_t r = 0u; r < hashRegs; ++r) {
+                    const uint64_t lo = *reinterpret_cast<const uint64_t*>(cbData + r * 4u);
+                    const uint64_t hi = *reinterpret_cast<const uint64_t*>(cbData + r * 4u + 2u);
+                    mix64(lo);
+                    mix64(hi);
+                }
+                auto copyFinite4 = [](const float* src, float dst[4]) noexcept {
+                    for (int i = 0; i < 4; ++i) {
+                        const float v = src[i];
+                        if (std::isfinite(v)) {
+                            dst[i] = v;
+                        }
+                    }
+                };
+                copyFinite4(cbData, outCbReg0);
+                if (regCount >= 2u) {
+                    copyFinite4(cbData + 4u, outCbReg1);
+                }
+            }
+        }
+    }
+
+    if (numVbs > 1u) {
+        outFbReason = 4u; // MultiVbStream
+    } else if (!hasNormal || !hasUv0) {
+        outFbReason = 5u; // MissingAttrs
+    } else if (!isSaneGuestPtr(flverMat)) {
+        outFbReason = 1u; // UnsupportedSpx
+    } else {
+        const uint64_t len =
+            *reinterpret_cast<const uint64_t*>(flverMat + gx_csm::kFlverMatSpxStrLenOffset);
+        const uint64_t cap =
+            *reinterpret_cast<const uint64_t*>(flverMat + gx_csm::kFlverMatSpxStrCapOffset);
+        const char16_t* spx =
+            (len > 0u && len <= 256u)
+                ? ((cap >= 8u)
+                       ? *reinterpret_cast<const char16_t* const*>(
+                             flverMat + gx_csm::kFlverMatSpxStrDataOffset)
+                       : reinterpret_cast<const char16_t*>(
+                             flverMat + gx_csm::kFlverMatSpxStrDataOffset))
+                : nullptr;
+        if (!isSaneGuestPtr(spx)) {
+            outFbReason = 1u; // UnsupportedSpx
+        } else {
+            const size_t slen = static_cast<size_t>(len);
+            for (size_t i = 0u; i < slen; ++i) {
+                mix64(static_cast<uint16_t>(spx[i]));
+            }
+            const bool isSpecial =
+                u16ContainsAscii(spx, slen, "Grass") || u16ContainsAscii(spx, slen, "Cloth") ||
+                u16ContainsAscii(spx, slen, "Water") || u16ContainsAscii(spx, slen, "Displacement") ||
+                u16ContainsAscii(spx, slen, "SOPos") || u16ContainsAscii(spx, slen, "Hair") ||
+                u16ContainsAscii(spx, slen, "Snow") || u16ContainsAscii(spx, slen, "Pom") ||
+                u16ContainsAscii(spx, slen, "Emi") || u16ContainsAscii(spx, slen, "Glow") ||
+                u16ContainsAscii(spx, slen, "Bloody") || u16ContainsAscii(spx, slen, "Ghost") ||
+                u16ContainsAscii(spx, slen, "Eye") || u16ContainsAscii(spx, slen, "SSS") ||
+                u16ContainsAscii(spx, slen, "Skin") || u16ContainsAscii(spx, slen, "TrIbl") ||
+                u16ContainsAscii(spx, slen, "FRPG_");
+            if (isSpecial || !u16ContainsAscii(spx, slen, "ColDifSpcBump")) {
+                outFbReason = 1u; // UnsupportedSpx
+            } else {
+                if (u16ContainsAscii(spx, slen, "DOL")) outFlagsExtra |= 1u; // HasLightmap
+                if (u16ContainsAscii(spx, slen, "Env")) outFlagsExtra |= 2u; // HasEnvMap
+                if (uv1Offset != 0xFFFFu) outFlagsExtra |= 8u;               // HasUV1/Detail
+                if (u16ContainsAscii(spx, slen, "DirtMask")) {
+                    outFlagsExtra |= 4u; // TwoLayer
+                    outBucket = 2u;      // GbufPsoBucket::Opaque2LayerAlb
+                    outFbReason = 0u;
+                } else if (u16ContainsAscii(spx, slen, "Mul")) {
+                    outFlagsExtra |= 4u; // TwoLayer
+                    outBucket = 3u;      // GbufPsoBucket::Opaque2LayerFull
+                    outFbReason = 0u;
+                } else {
+                    outBucket = (matFlags == 4u || info8c != 0u) ? 4u : 1u; // Cutout1L or Opaque1Layer
+                    outFbReason = 0u;
+                }
+            }
+        }
+    }
+
+    h ^= h >> 33u;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33u;
+    outMatKeyHash = static_cast<uint32_t>(h ^ (h >> 32u));
+}
+
 struct GxExtractFailCounts {
     uint32_t alpha{0u};
     uint32_t bone{0u};
@@ -711,6 +839,8 @@ static bool extractSubmeshesFromModelRes(
     const uint8_t* meshTable = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResMeshTableOffset);
     const uint8_t* ibTable   = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResIbTableOffset);
     const uint8_t* vbTable   = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResVbTableOffset);
+    const uint32_t layoutCount = *reinterpret_cast<const uint32_t*>(model + gx_csm::kModelResLayoutCountOffset);
+    const uint8_t* layoutTable = *reinterpret_cast<const uint8_t* const*>(model + gx_csm::kModelResLayoutTableOffset);
     void* const* matTable    = *reinterpret_cast<void* const* const*>(model + gx_csm::kModelResMatTableOffset);
     void* const* matTableEnd = *reinterpret_cast<void* const* const*>(model + gx_csm::kModelResMatTableEndOffset);
     if (!isSaneGuestPtr(meshTable) || !isSaneGuestPtr(ibTable) || !isSaneGuestPtr(vbTable) ||
@@ -844,6 +974,7 @@ static bool extractSubmeshesFromModelRes(
         }
 
         const uint8_t* vb0 = vbTable + static_cast<size_t>(vbIdxArr[0]) * gx_csm::kVbEntryStride;
+        const uint32_t vbLayoutIdx = *reinterpret_cast<const uint32_t*>(vb0 + gx_csm::kVbEntryLayoutIdxOffset);
         const uint32_t vbStride   = *reinterpret_cast<const uint32_t*>(vb0 + gx_csm::kVbEntryVertexStrideOffset);
         const uint32_t vbBaseVtx  = *reinterpret_cast<const uint32_t*>(vb0 + gx_csm::kVbEntryBaseVertexOffset);
         const uint8_t* vbGpuObj   = *reinterpret_cast<const uint8_t* const*>(vb0 + gx_csm::kVbEntryGpuBufObjOffset);
@@ -854,6 +985,73 @@ static bool extractSubmeshesFromModelRes(
             ++outFails.other;
             continue;
         }
+        // Parse sealed GXModelMeshResource BufferLayoutEntry (`model+0x198` -> `GXVertexElement[]`)
+        // to populate exact Tier 2 G-Buffer compressed attribute offsets & formats.
+        uint16_t attrPosOff = 0u;
+        uint16_t attrNrmOff = 0xFFFFu;
+        uint16_t attrTanOff = 0xFFFFu;
+        uint16_t attrTan1Off = 0xFFFFu;
+        uint16_t attrUv0Off = 0xFFFFu;
+        uint16_t attrUv1Off = 0xFFFFu;
+        uint8_t attrColOff = 0xFFu;
+        uint8_t attrNrmFmt = 0u;
+        uint8_t attrUvFmt = 0u;
+        bool hasNormal = false;
+        bool hasUv0 = false;
+        if (isSaneGuestPtr(layoutTable) && vbLayoutIdx < layoutCount && layoutCount <= 256u) {
+            const uint8_t* ble =
+                layoutTable + static_cast<size_t>(vbLayoutIdx) * gx_csm::kBufferLayoutEntryStride;
+            const uint8_t* elems = *reinterpret_cast<const uint8_t* const*>(
+                ble + gx_csm::kBufferLayoutElemArrayOffset);
+            const uint32_t elemCount =
+                *reinterpret_cast<const uint32_t*>(ble + gx_csm::kBufferLayoutElemCountOffset);
+            if (isSaneGuestPtr(elems) && elemCount > 0u && elemCount <= 32u) {
+                for (uint32_t ei = 0u; ei < elemCount; ++ei) {
+                    const uint8_t* ve = elems + static_cast<size_t>(ei) * gx_csm::kVertexElemStride;
+                    const uint32_t sem =
+                        *reinterpret_cast<const uint32_t*>(ve + gx_csm::kVertexElemSemanticOffset);
+                    const uint32_t sidx =
+                        *reinterpret_cast<const uint32_t*>(ve + gx_csm::kVertexElemSemIdxOffset);
+                    const uint32_t fmt =
+                        *reinterpret_cast<const uint32_t*>(ve + gx_csm::kVertexElemFormatOffset);
+                    const uint32_t stream =
+                        *reinterpret_cast<const uint32_t*>(ve + gx_csm::kVertexElemStreamOffset);
+                    const uint32_t boff =
+                        *reinterpret_cast<const uint32_t*>(ve + gx_csm::kVertexElemByteOffsetOffset);
+                    if (stream != 0u || boff >= vbStride) {
+                        continue;
+                    }
+                    if (sem == 0u && sidx == 0u) {
+                        attrPosOff = static_cast<uint16_t>(boff);
+                    } else if (sem == 3u && sidx == 0u) {
+                        attrNrmOff = static_cast<uint16_t>(boff);
+                        attrNrmFmt = static_cast<uint8_t>(fmt & 0xFFu);
+                        hasNormal = true;
+                    } else if (sem == 6u && sidx == 0u) {
+                        attrTanOff = static_cast<uint16_t>(boff);
+                    } else if (sem == 6u && sidx == 1u) {
+                        attrTan1Off = static_cast<uint16_t>(boff);
+                    } else if (sem == 9u && (attrColOff == 0xFFu || sidx == 1u)) {
+                        attrColOff = static_cast<uint8_t>(boff & 0xFFu);
+                    } else if (sem == 5u && sidx == 0u) {
+                        attrUv0Off = static_cast<uint16_t>(boff);
+                        attrUvFmt = static_cast<uint8_t>(fmt & 0xFFu);
+                        hasUv0 = true;
+                    } else if (sem == 5u && sidx == 1u) {
+                        attrUv1Off = static_cast<uint16_t>(boff);
+                    }
+                }
+            }
+        }
+        uint8_t gbufBucket = 0u;
+        uint8_t gbufFbReason = 0u;
+        uint8_t matFlagsExtra = 0u;
+        uint32_t matKeyHash = 0u;
+        float matCbReg0[4]{1.0f, 1.0f, 1.0f, 1.0f};
+        float matCbReg1[4]{1.0f, 1.0f, 1.0f, 0.0f};
+        classifyFlverGbufMaterial(flverMat, matFlags, info8c, numVbs, hasNormal, hasUv0,
+                                  attrUv1Off, gbufBucket, gbufFbReason, matFlagsExtra, matKeyHash,
+                                  matCbReg0, matCbReg1);
         const uint64_t vbGpuBase = reinterpret_cast<uint64_t>(
             *reinterpret_cast<const void* const*>(vbGpuObj + gx_csm::kRefBufGpuBaseAddrOffset));
         const uint32_t vbReqSize =
@@ -949,18 +1147,32 @@ static bool extractSubmeshesFromModelRes(
             dst.flver_mat_flags = matFlags;
             dst.vb_stride = static_cast<uint16_t>(vbStride);
             dst.vb2_stride = vb2Stride;
-            dst.pos_offset = 0u;
+            dst.pos_offset = attrPosOff;
+            dst.normal_offset = attrNrmOff;
+            dst.tangent_offset = attrTanOff;
+            dst.uv0_offset = attrUv0Off;
+            dst.uv1_offset = attrUv1Off;
+            dst.tan1_offset = attrTan1Off;
+            dst.normal_fmt = attrNrmFmt;
+            dst.uv_fmt = attrUvFmt;
             dst.lod_level = static_cast<uint8_t>(entryLod);
             dst.is_u32_index = (fmt == 0x2au) ? 1u : 0u;
             dst.cull_mode = static_cast<uint8_t>(cull);
             dst.is_alpha_test = 0u;
             dst.is_shadow_caster = 1u;
             dst.has_custom_world = useCustomWorld ? 1u : 0u;
+            dst.color_offset = attrColOff;
+            dst.pso_bucket_id = gbufBucket;
+            dst.gbuf_fallback_reason = gbufFbReason;
+            dst.mat_flags_extra = matFlagsExtra;
+            dst.mat_key_hash = matKeyHash;
             if (useCustomWorld && customMat != nullptr) {
                 std::memcpy(dst.custom_world_row0, customMat + 0, 16u);
                 std::memcpy(dst.custom_world_row1, customMat + 4, 16u);
                 std::memcpy(dst.custom_world_row2, customMat + 8, 16u);
             }
+            std::memcpy(dst.mat_cb_reg0, matCbReg0, 16u);
+            std::memcpy(dst.mat_cb_reg1, matCbReg1, 16u);
             if (static_cast<size_t>(m) < subAabbCount) {
                 const auto* ab = reinterpret_cast<const float*>(subAabbBegin + static_cast<size_t>(m) * 24u);
                 dst.local_aabb_min[0] = ab[0]; dst.local_aabb_min[1] = ab[1]; dst.local_aabb_min[2] = ab[2];
