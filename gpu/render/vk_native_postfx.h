@@ -45,7 +45,7 @@ public:
     /// copy `viewBytes + 0xf48` that leaves skybox depth on Rom's Moonside Lake water).
     bool Execute(const BbCp::DirectVk::NativePostProcessArgs& args, TemporalUpscaler* upscaler,
                  VideoCore::ImageId live_scene_depth_id = {}, u64 live_scene_depth_uid = 0u,
-                 const CameraMotion* camera_motion = nullptr);
+                 const CameraMotion* camera_motion = nullptr, u8 pass2e_fps_q4 = 0u);
 
     /// Runs Vulkan 1.3 SSGI v3 (Single-Pass 4-Mip LDS SPD + Real-Normal 24-tap HBIL + 2-Pass
     /// Depth+Normal A-Trous + Pure Additive Upsample) onto `hdr_image` right after `ps_32e47788`.

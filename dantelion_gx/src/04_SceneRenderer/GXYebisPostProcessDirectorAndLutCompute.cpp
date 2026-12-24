@@ -1789,6 +1789,75 @@ static inline void InvertMatrix4x4Simd(float* dst, const float* src) noexcept {
     _mm_storeu_ps(dst + 12, xmm2);
 }
 
+static inline bool InvertMatrix4x4Double(double dst[16], const double src[16]) noexcept {
+    double a[4][8];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            a[r][c]     = src[r * 4 + c];
+            a[r][c + 4] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    for (int col = 0; col < 4; ++col) {
+        int piv = col;
+        double maxAbs = std::fabs(a[col][col]);
+        for (int r = col + 1; r < 4; ++r) {
+            const double v = std::fabs(a[r][col]);
+            if (v > maxAbs) {
+                maxAbs = v;
+                piv = r;
+            }
+        }
+        if (!(maxAbs > 1e-18) || !std::isfinite(maxAbs)) {
+            return false;
+        }
+        if (piv != col) {
+            for (int c = 0; c < 8; ++c) {
+                const double tmp = a[col][c];
+                a[col][c] = a[piv][c];
+                a[piv][c] = tmp;
+            }
+        }
+        const double invDiag = 1.0 / a[col][col];
+        for (int c = col; c < 8; ++c) {
+            a[col][c] *= invDiag;
+        }
+        for (int r = 0; r < 4; ++r) {
+            if (r == col) {
+                continue;
+            }
+            const double f = a[r][col];
+            if (f != 0.0) {
+                for (int c = col; c < 8; ++c) {
+                    a[r][c] -= f * a[col][c];
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            const double v = a[r][c + 4];
+            if (!std::isfinite(v)) {
+                return false;
+            }
+            dst[r * 4 + c] = v;
+        }
+    }
+    return true;
+}
+
+static inline void MulMatrix4x4Double(double dst[16], const double a[16], const double b[16]) noexcept {
+    for (int r = 0; r < 4; ++r) {
+        const double a0 = a[r * 4 + 0];
+        const double a1 = a[r * 4 + 1];
+        const double a2 = a[r * 4 + 2];
+        const double a3 = a[r * 4 + 3];
+        for (int c = 0; c < 4; ++c) {
+            dst[r * 4 + c] = a0 * b[0 * 4 + c] + a1 * b[1 * 4 + c] +
+                             a2 * b[2 * 4 + c] + a3 * b[3 * 4 + c];
+        }
+    }
+}
+
 // ============================================================================
 // 15. 0x21d5f80 (15,969 B) - GXYebisPostProcessDirector_ExecutePostProcessAndLutCompute
 // ============================================================================
@@ -2205,50 +2274,83 @@ void sub_21d5f80(void* self, void* renderCmdCtx, void* filterParam) {
             postArgs.bloom_reserved     = static_cast<uint32_t>(
                 (rawNativeBloomLevels > 0 && rawNativeBloomLevels <= 8) ? rawNativeBloomLevels : 8);
 
-            // Step 3: Exact row-vector clip_to_prev_clip = inv(curVP) * prevVP for Camera Motion Blur.
-            static bool s_hasPrevVp = false;
-            alignas(16) static float s_prevVp[16] = {};
-            alignas(16) float curVp[16] = {};
-            if (sceneView != nullptr) {
-                sub_21aaa90(curVp, sceneView);
-            }
-            const bool resetCamera = ((resetFlags & 1u) != 0u) || !s_hasPrevVp || (sceneView == nullptr);
-            bool camMoved = false;
-            if (resetCamera) {
-                // Identity matrix -> zero camera velocity on cutscenes / warps / first frame.
+            // Step 3: Exact double-precision decomposed clip_to_prev_clip for Motion Blur:
+            //   curVP = inv(curCamToWorld) * curProj, prevVP = inv(prevCamToWorld) * prevProj
+            //   clip_to_prev_clip = inv(curVP) * prevVP
+            //                     = inv(curProj) * (curCamToWorld * inv(prevCamToWorld)) * prevProj
+            // Computing (curCamToWorld * inv(prevCamToWorld)) in float64 cancels large world
+            // coordinates (e.g. Fishing Hamlet at Pos=(-670, +1615, -888), ||Pos|| ~ 2 km) BEFORE
+            // touching projection planes, eliminating float32 inv(VP)*VP catastrophic cancellation
+            // that caused ~25-35px fake diagonal Object Motion Blur on a standing Hunter!
+            // Uses Bloodborne's own prevSceneView (param + 0x440) so camera history matches Pass 0x2e 1:1.
+            auto setIdentityClipToPrev = [&]() noexcept {
                 for (int i = 0; i < 16; ++i) {
                     postArgs.clip_to_prev_clip[i] = ((i & 3) == (i >> 2)) ? 1.0f : 0.0f;
                 }
+            };
+            const uint8_t* const prevSceneView = param + 0x440;
+            const bool resetCamera = ((resetFlags & 1u) != 0u) || (sceneView == nullptr);
+            bool camMoved = false;
+            if (resetCamera) {
+                setIdentityClipToPrev();
             } else {
+                const auto* curCam  = reinterpret_cast<const float*>(sceneView + 0x00);
+                const auto* prevCam = reinterpret_cast<const float*>(prevSceneView + 0x00);
+                alignas(16) float curProj[16]  = {};
+                alignas(16) float prevProj[16] = {};
+                sub_21aa290(curProj, sceneView);
+                sub_21aa290(prevProj, prevSceneView);
+
                 float maxCamDelta = 0.0f;
+                bool allFinite = true;
                 for (int i = 0; i < 16; ++i) {
-                    const float d = std::fabs(curVp[i] - s_prevVp[i]);
-                    if (d > maxCamDelta) {
-                        maxCamDelta = d;
+                    if (!std::isfinite(curCam[i]) || !std::isfinite(prevCam[i]) ||
+                        !std::isfinite(curProj[i]) || !std::isfinite(prevProj[i])) {
+                        allFinite = false;
+                        break;
+                    }
+                    const float dc = std::fabs(curCam[i] - prevCam[i]);
+                    const float dp = std::fabs(curProj[i] - prevProj[i]);
+                    if (dc > maxCamDelta) {
+                        maxCamDelta = dc;
+                    }
+                    if (dp > maxCamDelta) {
+                        maxCamDelta = dp;
                     }
                 }
-                camMoved = (maxCamDelta > (f0_0001 * mbCamThreshScale));
-                alignas(16) float invCurVp[16] = {};
-                InvertMatrix4x4Simd(invCurVp, curVp);
-                // Row-vector multiply: M = invCurVp * prevVp (so cur_clip * M = prev_clip).
-                for (int r = 0; r < 4; ++r) {
-                    const float a0 = invCurVp[r * 4 + 0];
-                    const float a1 = invCurVp[r * 4 + 1];
-                    const float a2 = invCurVp[r * 4 + 2];
-                    const float a3 = invCurVp[r * 4 + 3];
-                    for (int c = 0; c < 4; ++c) {
-                        postArgs.clip_to_prev_clip[r * 4 + c] =
-                            a0 * s_prevVp[0 * 4 + c] + a1 * s_prevVp[1 * 4 + c] +
-                            a2 * s_prevVp[2 * 4 + c] + a3 * s_prevVp[3 * 4 + c];
+                camMoved = allFinite && (maxCamDelta > (f0_0001 * mbCamThreshScale));
+                if (!allFinite || maxCamDelta == 0.0f) {
+                    setIdentityClipToPrev();
+                } else {
+                    double curCam64[16], prevCam64[16], curProj64[16], prevProj64[16];
+                    for (int i = 0; i < 16; ++i) {
+                        curCam64[i]   = static_cast<double>(curCam[i]);
+                        prevCam64[i]  = static_cast<double>(prevCam[i]);
+                        curProj64[i]  = static_cast<double>(curProj[i]);
+                        prevProj64[i] = static_cast<double>(prevProj[i]);
+                    }
+                    double invPrevCam64[16], curToPrevView64[16], invCurProj64[16], tmp64[16], clipToPrev64[16];
+                    bool ok = InvertMatrix4x4Double(invPrevCam64, prevCam64) &&
+                              InvertMatrix4x4Double(invCurProj64, curProj64);
+                    if (ok) {
+                        MulMatrix4x4Double(curToPrevView64, curCam64, invPrevCam64);
+                        MulMatrix4x4Double(tmp64, invCurProj64, curToPrevView64);
+                        MulMatrix4x4Double(clipToPrev64, tmp64, prevProj64);
+                        for (int i = 0; i < 16; ++i) {
+                            if (!std::isfinite(clipToPrev64[i])) {
+                                ok = false;
+                                break;
+                            }
+                            postArgs.clip_to_prev_clip[i] = static_cast<float>(clipToPrev64[i]);
+                        }
+                    }
+                    if (!ok) {
+                        setIdentityClipToPrev();
                     }
                 }
             }
             if (camMoved) {
                 postArgs.flags |= gx_direct_vk::kNativePostFlag_CamMoved;
-            }
-            if (sceneView != nullptr) {
-                std::memcpy(s_prevVp, curVp, sizeof(s_prevVp));
-                s_hasPrevVp = true;
             }
             postArgs.mb_time_ratio = *reinterpret_cast<const float*>(param + 0x1e4);
             postArgs.mb_max_len    = *reinterpret_cast<const float*>(param + 0x1e8);
@@ -3823,10 +3925,12 @@ void sub_21d5a80(void* self, void* passCtx, void** packetPtrPtr) {
 
     sub_2bbe578(dstPkt, srcPkt, 0x398);
     std::memcpy(dstPkt + 0x3a0, srcPkt + 0x3a0, 0x68);
+    dstPkt[0x408] = srcPkt[0x408];
     *reinterpret_cast<uint32_t*>(dstPkt + 0x40c) = *reinterpret_cast<const uint32_t*>(srcPkt + 0x40c);
     std::memcpy(dstPkt + 0x410, srcPkt + 0x410, 0x14);
     *reinterpret_cast<uint64_t*>(dstPkt + 0x430) = *reinterpret_cast<const uint64_t*>(srcPkt + 0x430);
     std::memcpy(dstPkt + 0x440, srcPkt + 0x440, 0x68);
+    dstPkt[0x4a8] = srcPkt[0x4a8];
     *reinterpret_cast<uint32_t*>(dstPkt + 0x4ac) = *reinterpret_cast<const uint32_t*>(srcPkt + 0x4ac);
     std::memcpy(dstPkt + 0x4b0, srcPkt + 0x4b0, 0x14);
 

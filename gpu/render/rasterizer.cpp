@@ -5901,14 +5901,10 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
         const u8 mb_native_bit =
             BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
         frame_mb_mask = static_cast<u8>((mb_cam & 0x3u) | ((mb_obj & 0x3u) << 2u) | mb_native_bit);
-        const float mb_frames = std::clamp(BbFrameRate::CurrentFramesPer30(), 0.05f, 1.5f);
-        const float mb_fps_scale = std::clamp(1.0f / mb_frames, 1.0f, 12.0f);
-        frame_mb_fps_q4 = static_cast<u8>(
-            std::clamp(static_cast<int>(std::lround(mb_fps_scale * 16.0f)), 16, 255));
         frame_fx_mask_valid = true;
     }
     push_data.buf_offsets[36] = 0u;
-    push_data.buf_offsets[37] = frame_mb_fps_q4;
+    push_data.buf_offsets[37] = frame_mb_fps_q4.load(std::memory_order_relaxed);
     push_data.buf_offsets[38] = frame_mb_mask;
     push_data.buf_offsets[39] = frame_fx_mask;
 }
@@ -8041,6 +8037,15 @@ void Rasterizer::NoteFrameStart() {
     g_draws_in_frame.store(0, std::memory_order_relaxed);
     g_mid_frame_flushed.store(false, std::memory_order_relaxed);
     frame_fx_mask_valid = false;
+    {
+        // Latch Pass 0x2e / NativePostFX Q4.4 FPS scale once per frame so ST draws, MT worker
+        // draws, NativePostFX motion blur, and upscaler velocity decode use the exact same byte.
+        const float mb_frames = std::clamp(BbFrameRate::CurrentFramesPer30(), 0.05f, 1.5f);
+        const float mb_fps_scale = std::clamp(1.0f / mb_frames, 1.0f, 12.0f);
+        frame_mb_fps_q4.store(
+            static_cast<u8>(std::clamp(static_cast<int>(std::lround(mb_fps_scale * 16.0f)), 16, 255)),
+            std::memory_order_relaxed);
+    }
     g_frame_first_draw_ns.store(0, std::memory_order_relaxed);
     if (scene_occlusion_culler) {
         scene_occlusion_culler->OnFrameStart(instance, scheduler, camera_motion.get());

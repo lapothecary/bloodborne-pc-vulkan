@@ -3342,12 +3342,7 @@ bool VkMtDirectRecorder::TryCompileDeferredCommandList(const void* /*ctx_base*/,
             BbSettings::NativePostFxActive() ? 0x10u : 0x00u;
         return static_cast<u8>((cam & 0x3u) | ((obj & 0x3u) << 2u) | native_bit);
     }();
-    const u8 mb_fps_q4 = []() noexcept -> u8 {
-        const float frames = std::clamp(BbFrameRate::CurrentFramesPer30(), 0.05f, 1.5f);
-        const float fps_scale = std::clamp(1.0f / frames, 1.0f, 12.0f);
-        return static_cast<u8>(
-            std::clamp(static_cast<int>(std::lround(fps_scale * 16.0f)), 16, 255));
-    }();
+    const u8 mb_fps_q4 = rasterizer.FrameMbFpsQ4();
     static const bool all_motion = [] {
         const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
         return value && value[0] == '1';

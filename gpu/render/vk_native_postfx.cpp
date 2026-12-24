@@ -2720,7 +2720,8 @@ vk::Pipeline NativePostFx::GetOrCreateTonemapFusedHdrPipeline(vk::Format color_f
 
 bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
                            TemporalUpscaler* upscaler, VideoCore::ImageId live_scene_depth_id,
-                           u64 live_scene_depth_uid, const CameraMotion* camera_motion) {
+                           u64 live_scene_depth_uid, const CameraMotion* camera_motion,
+                           u8 pass2e_fps_q4) {
     if (!EnsureInit()) {
         return false;
     }
@@ -3022,10 +3023,14 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     // jittered Linear HDR BEFORE MotionBlur, DoF, Bloom, Heat Haze, Tonemap & CA.
     // Running DoF before DLSS feeds stochastic IGN bokeh noise into the upscaler and ruins
     // fine foliage reconstruction at low input resolutions (e.g. DLSS 4.5 Ultra Performance).
-    const float frames30_now = std::clamp(BbFrameRate::CurrentFramesPer30(), 0.05f, 1.5f);
-    const float fps_scale_now = std::clamp(1.0f / frames30_now, 1.0f, 12.0f);
-    const int fps_q4_int_now =
-        std::clamp(static_cast<int>(std::lround(fps_scale_now * 16.0f)), 16, 255);
+    const int fps_q4_int_now = [&]() noexcept -> int {
+        if (pass2e_fps_q4 >= 16u) {
+            return static_cast<int>(pass2e_fps_q4);
+        }
+        const float frames30_now = std::clamp(BbFrameRate::CurrentFramesPer30(), 0.05f, 1.5f);
+        const float fps_scale_now = std::clamp(1.0f / frames30_now, 1.0f, 12.0f);
+        return std::clamp(static_cast<int>(std::lround(fps_scale_now * 16.0f)), 16, 255);
+    }();
     bool vel_transited_early = false;
     if (upscaler && has_vel && vel_id && obj_moved &&
         (wants_prepost_hdr || fg_wanted_now || smaa_t2x_wanted)) {
@@ -3446,12 +3451,9 @@ bool NativePostFx::Execute(const BbCp::DirectVk::NativePostProcessArgs& args,
     if (mb_active) {
         static constexpr float kMbMult[4] = {0.0f, 0.45f, 1.00f, 1.75f};
         static constexpr float kLenMult[4] = {0.0f, 0.65f, 1.00f, 1.60f};
-        const float frames30 = std::clamp(BbFrameRate::CurrentFramesPer30(), 0.05f, 1.5f);
-        const float fps_scale_raw = std::clamp(1.0f / frames30, 1.0f, 12.0f);
-        // Match exact Q4.4 quantization used in Pass 0x2e (`buf_offsets[37]`) so
-        // `obj_ndc_30 - cam_ndc_30` cancels to 0.000 on static NPCs at every FPS!
-        const int fps_q4_int =
-            std::clamp(static_cast<int>(std::lround(fps_scale_raw * 16.0f)), 16, 255);
+        // Use exact Q4.4 quantization latched for Pass 0x2e (`buf_offsets[37]`) on this frame
+        // so `obj_ndc_30 - cam_ndc_30` cancels to 0.000 on static NPCs even across FPS spikes!
+        const int fps_q4_int = fps_q4_int_now;
         const float fps_q4 = float(fps_q4_int) * 0.0625f;
         const float time_ratio =
             (std::isfinite(args.mb_time_ratio) && args.mb_time_ratio >= 0.0f &&
