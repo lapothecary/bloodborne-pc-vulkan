@@ -2417,6 +2417,7 @@ struct DynamicShadowTrackSlot {
     bool is_moving_carrier = false;
     bool ever_far_from_player = false;
     bool has_prev_raw = false;
+    bool idle_locked = false;
     u64 last_frame_id = 0;
     u64 last_seen_us = 0;
     u64 moving_until_us = 0;
@@ -2425,6 +2426,8 @@ struct DynamicShadowTrackSlot {
     float smooth_pos[3]{0.0f, 0.0f, 0.0f};
     float smooth_vel[3]{0.0f, 0.0f, 0.0f};
     float anchor_pos[3]{0.0f, 0.0f, 0.0f};
+    float idle_settle_anchor[3]{0.0f, 0.0f, 0.0f};
+    float idle_settled_sec = 0.0f;
     float player_moved_while_still = 0.0f;
     float radius = 0.0f;
     float smooth_radius = 0.0f;
@@ -2547,7 +2550,7 @@ inline float DynShadowLanternNearM() noexcept {
 }
 
 inline float DynShadowWorldNearM() noexcept {
-    static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_WORLD_NEAR", 0.14f, 0.01f, 0.40f);
+    static const float v = DynShadowEnvFloat("BB_DYN_SHADOW_WORLD_NEAR", 0.22f, 0.01f, 0.40f);
     return v;
 }
 
@@ -2667,6 +2670,9 @@ int MatchOrAllocDynShadowSlot(u64 fid, u64 now_us, const float orig_world[3], fl
     s.anchor_pos[0] = orig_world[0];
     s.anchor_pos[1] = orig_world[1];
     s.anchor_pos[2] = orig_world[2];
+    s.idle_settle_anchor[0] = orig_world[0];
+    s.idle_settle_anchor[1] = orig_world[1];
+    s.idle_settle_anchor[2] = orig_world[2];
     s.radius = radius;
     s.smooth_radius = radius;
     int t = 3;
@@ -2742,7 +2748,7 @@ int UpdateHysteresisTier(int cur_tier, float d_player, int min_tier) noexcept {
 }
 
 void UpdateFlameDamping(DynamicShadowTrackSlot& s, const float target_pos[3], float dt,
-                        bool zero_lag, bool idle_lock = false) noexcept {
+                        bool zero_lag, bool feet_still = false) noexcept {
     const float safe_dt = std::clamp(dt, 0.002f, 0.05f);
     float inst_vx = 0.0f, inst_vy = 0.0f, inst_vz = 0.0f;
     if (s.has_prev_raw) {
@@ -2757,22 +2763,67 @@ void UpdateFlameDamping(DynamicShadowTrackSlot& s, const float target_pos[3], fl
     s.has_prev_raw = true;
 
     if (zero_lag) {
-        // Player-held Torch / Hand Lantern MUST have 0.00 m position lag while walking, turning,
-        // or swinging arms so the shadow camera never drags behind the flame into the torso.
-        // While standing completely still (idle breathing bob reaches ~3.6-3.8 cm), freeze the
-        // anchor bit-identically inside a 5.5 cm deadzone so Torch cubemaps don't snap-jitter!
+        // Player-held Torch / Hand Lantern:
+        // 1. Track smoothly every frame while moving, attacking, raising the torch, or decelerating
+        //    from run/attack -> idle (NEVER freeze-and-snap in 5.5 cm steps on wall shadows!).
+        // 2. Engage bit-identical idle lock ONLY after BOTH the player's feet AND the flame have
+        //    remained calm inside a 4.2 cm rest sphere for 0.45 s continuously (0.000 m jump on lock).
+        // 3. When exiting idle lock (walk/run/attack/L2 raise), blend smoothly over ~80 ms instead
+        //    of teleporting 5.5 cm in a single frame.
         s.smooth_vel[0] = s.smooth_vel[1] = s.smooth_vel[2] = 0.0f;
-        if (idle_lock) {
+        if (s.idle_locked) {
             const float dx = target_pos[0] - s.smooth_pos[0];
             const float dy = target_pos[1] - s.smooth_pos[1];
             const float dz = target_pos[2] - s.smooth_pos[2];
-            if ((dx * dx + dy * dy + dz * dz) <= (0.055f * 0.055f)) {
+            if (feet_still && (dx * dx + dy * dy + dz * dz) <= (0.055f * 0.055f)) {
                 return;
             }
+            s.idle_locked = false;
+            s.idle_settled_sec = 0.0f;
+            s.idle_settle_anchor[0] = target_pos[0];
+            s.idle_settle_anchor[1] = target_pos[1];
+            s.idle_settle_anchor[2] = target_pos[2];
+        } else {
+            const float ax = target_pos[0] - s.idle_settle_anchor[0];
+            const float ay = target_pos[1] - s.idle_settle_anchor[1];
+            const float az = target_pos[2] - s.idle_settle_anchor[2];
+            if (!feet_still || (ax * ax + ay * ay + az * az) > (0.042f * 0.042f)) {
+                s.idle_settled_sec = 0.0f;
+                s.idle_settle_anchor[0] = target_pos[0];
+                s.idle_settle_anchor[1] = target_pos[1];
+                s.idle_settle_anchor[2] = target_pos[2];
+            } else {
+                s.idle_settled_sec += safe_dt;
+                if (s.idle_settled_sec >= 0.45f) {
+                    s.idle_locked = true;
+                    return;
+                }
+            }
         }
-        s.smooth_pos[0] = target_pos[0];
-        s.smooth_pos[1] = target_pos[1];
-        s.smooth_pos[2] = target_pos[2];
+        const float rx = target_pos[0] - s.smooth_pos[0];
+        const float ry = target_pos[1] - s.smooth_pos[1];
+        const float rz = target_pos[2] - s.smooth_pos[2];
+        const float rem = std::sqrt(rx * rx + ry * ry + rz * rz);
+        if (rem <= 0.0004f || rem > 0.35f) {
+            s.smooth_pos[0] = target_pos[0];
+            s.smooth_pos[1] = target_pos[1];
+            s.smooth_pos[2] = target_pos[2];
+        } else {
+            const float alpha = 1.0f - std::exp(-safe_dt * 28.0f);
+            s.smooth_pos[0] += rx * alpha;
+            s.smooth_pos[1] += ry * alpha;
+            s.smooth_pos[2] += rz * alpha;
+            const float ex = target_pos[0] - s.smooth_pos[0];
+            const float ey = target_pos[1] - s.smooth_pos[1];
+            const float ez = target_pos[2] - s.smooth_pos[2];
+            const float post_rem = std::sqrt(ex * ex + ey * ey + ez * ez);
+            if (post_rem > 0.020f) {
+                const float pull = (post_rem - 0.020f) / post_rem;
+                s.smooth_pos[0] += ex * pull;
+                s.smooth_pos[1] += ey * pull;
+                s.smooth_pos[2] += ez * pull;
+            }
+        }
         return;
     }
     if (s.is_stationary_world) {
@@ -3054,7 +3105,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     const bool expanded = g_dyn_shadow_pool_expanded.load(std::memory_order_acquire);
     const int sq = BbSettings::Get().shadow_quality.load(std::memory_order_relaxed);
     const int min_tier = (expanded && sq <= 1) ? 1 : 0;
-    const int max_lod0 = expanded ? ((sq <= 1) ? 0 : ((sq == 2) ? 2 : 3)) : 2;
+    const int max_lod0 = expanded ? ((sq <= 1) ? 0 : ((sq == 2) ? 3 : 4)) : 2;
     static const int env_max_promo = []() -> int {
         if (const char* env = std::getenv("BB_DYN_SHADOW_MAX_PROMOTED"); env && env[0] != '\0') {
             char* end = nullptr;
@@ -3065,15 +3116,16 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         }
         return -1;
     }();
-    // Smart cubemap budget: 1x Player Torch/Lantern (always guaranteed when pool has >=1 cube)
-    // + closest dominant world lights. Keeping total cubemaps to 4/5/6 (Low-Med/Default/High-Ultra)
-    // stays well inside the 48-face (8-cubemap) pool while keeping AdhocDraw CPU fast.
+    // Post-Step-C cubemap budget: stationary world cubemaps cost 0 static draws/frame via
+    // LocalShadowStaticCache, so Default (SQ=2) easily holds 5 promoted / 6 total lights (fitting
+    // all 4 Hunter's Dream Workshop lamps + Player Torch simultaneously without musical chairs)
+    // while keeping >=1 spare cubemap in the 48-face (8-cube) hardware pool for smooth fade-outs.
     const int max_total_cfg =
         (env_max_promo >= 0) ? std::clamp(env_max_promo + 1, 1, 8)
-                             : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 6));
+                             : ((sq <= 1) ? 5 : ((sq == 2) ? 6 : 7));
     const int max_promoted_cfg =
         (env_max_promo >= 0) ? env_max_promo
-                             : ((sq <= 1) ? 2 : ((sq == 2) ? 3 : 4));
+                             : ((sq <= 1) ? 4 : ((sq == 2) ? 5 : 6));
     const bool allow_promote = (mode >= 2) && DynShadowPromoteEnabled();
 
     struct PromoCandidate {
@@ -3119,6 +3171,9 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     //   `dot(pl.xyz, P) + pl.w <= 0` = inside)
     // so `LocalShadowFaceCullHook` can skip cubemap faces 100% outside the main camera frustum.
     g_dyn_shadow_cam_planes_valid = false;
+    bool have_cam_basis = false;
+    float cam_eye_w[3]{0.0f, 0.0f, 0.0f};
+    float cam_fwd_w[3]{0.0f, 0.0f, 1.0f};
     if (DynShadowFaceCullEnabled()) {
         float cam_to_world[4][4]{};
         float raw_planes[6][4]{};
@@ -3171,6 +3226,14 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                 g_dyn_shadow_cam_fwd_sign = plus_in ? 1.0f : -1.0f;
                 g_dyn_shadow_cam_planes_valid = true;
                 g_dyn_shadow_cam_thread = std::this_thread::get_id();
+                cam_eye_w[0] = ex;
+                cam_eye_w[1] = ey;
+                cam_eye_w[2] = ez;
+                const float inv_f = g_dyn_shadow_cam_fwd_sign / flen;
+                cam_fwd_w[0] = fx * inv_f;
+                cam_fwd_w[1] = fy * inv_f;
+                cam_fwd_w[2] = fz * inv_f;
+                have_cam_basis = true;
             }
         }
     }
@@ -3332,6 +3395,11 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         const float diff_luma =
             0.2126f * std::max(0.0f, diff_rgb[0]) + 0.7152f * std::max(0.0f, diff_rgb[1]) +
             0.0722f * std::max(0.0f, diff_rgb[2]);
+        // Warm deep-orange firelights in low-exposure interiors (e.g. Hunter's Dream Workshop)
+        // have low linear G/B so Rec.709 luma under-weights them ~3x vs cool white lights; blend
+        // max channel so dim orange lanterns/fireplaces aren't starved below promotion gates.
+        const float max_rgb = std::max({0.0f, diff_rgb[0], diff_rgb[1], diff_rgb[2]});
+        const float light_energy = std::max(diff_luma, max_rgb * 0.60f);
         const bool is_warm = (diff_rgb[0] > diff_rgb[2] * 1.18f) && (diff_rgb[0] >= diff_rgb[1] * 0.85f);
 
         const bool is_muted =
@@ -3406,16 +3474,18 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             // are invisible mid-air ambient/route fill lights with no physical lamp mesh. Never
             // promote them to cast shadows (vanilla shadowed cool lights in Bucket C stay untouched).
             skip_reason = "cool_fill";
-        } else if (d_player > 27.5f) {
+        } else if (d_player > 34.0f) {
             skip_reason = "far";
         } else if (light_sphere_outside_camera(orig_world, radius, d_player)) {
             skip_reason = "offscreen";
-        } else if (diff_luma < 0.08f) {
+        } else if (light_energy < 0.005f) {
+            // Only hard-skip truly extinguished lights before slot hysteresis so a brief
+            // LightBlinkCtrl / OrganicFireFlicker dip NEVER bypasses `was_promoted` and kills a shadow!
             skip_reason = "dim";
         }
 
         if (skip_reason != nullptr) {
-            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy, is_warm,
                          2u, false, skip_reason);
             if (do_dump && d_player < 20.0f) {
                 std::printf("  [skip:%s] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) sl=%.2f\n",
@@ -3436,26 +3506,27 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         slot.raw_pos[2] = orig_world[2];
         slot.radius = radius;
         if (is_new || slot.smooth_luma <= 0.001f) {
-            slot.smooth_luma = diff_luma;
+            slot.smooth_luma = light_energy;
         } else {
-            const float luma_a = 1.0f - std::exp(-std::clamp(dt, 0.001f, 0.10f) * 1.8f);
-            slot.smooth_luma += (diff_luma - slot.smooth_luma) * luma_a;
+            const float luma_a = 1.0f - std::exp(-std::clamp(dt, 0.001f, 0.10f) * 0.85f);
+            slot.smooth_luma += (light_energy - slot.smooth_luma) * luma_a;
         }
         UpdateStationaryWorldFlag(slot, orig_world, horiz_d, player_step, now_us);
 
-        // Hysteretic distance & brightness gates: once promoted, stay promoted out to 27 m /
-        // smooth_luma >= 0.10 so breathing outdoor bonfires never cycle Default <-> Enhanced.
+        // Hysteretic distance & brightness gates: once promoted, stay promoted out to 33 m /
+        // smooth_luma >= 0.02 so flickering fireplaces & lanterns never drop out regardless of
+        // whether Organic Fire Flicker is ON or OFF.
         const bool was_promoted = !is_new && slot.promoted_last_frame;
         if (was_promoted) {
-            if (d_player > 27.0f) {
+            if (d_player > 33.0f) {
                 skip_reason = "far_exit";
-            } else if (slot.smooth_luma < 0.10f) {
+            } else if (slot.smooth_luma < 0.02f) {
                 skip_reason = "dim_exit";
             }
         } else {
-            if (d_player > 24.0f) {
+            if (d_player > 29.0f) {
                 skip_reason = "far";
-            } else if (diff_luma < 0.16f) {
+            } else if (light_energy < 0.045f) {
                 skip_reason = "dim";
             }
         }
@@ -3467,14 +3538,14 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         if (skip_reason == nullptr && have_player_pos && !slot.is_stationary_world) {
             if (!is_warm && horiz_d < 0.42f && dy > 0.15f && dy < 2.20f) {
                 skip_reason = "player_fill";
-            } else if (horiz_d < 0.10f && dy > 0.25f && dy < 1.95f && diff_luma < 0.35f) {
+            } else if (horiz_d < 0.10f && dy > 0.25f && dy < 1.95f && light_energy < 0.35f) {
                 skip_reason = "player_center";
             }
         }
         if (skip_reason != nullptr) {
             slot.promoted_last_frame = false;
             slot.promo_fade = 0.0f;
-            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, diff_luma, is_warm,
+            push_inspect(orig_world, d_player, horiz_d, dy, radius, diff_rgb, light_energy, is_warm,
                          2u, false, skip_reason);
             if (do_dump && d_player < 20.0f) {
                 std::printf("  [skip:%s] b=%#x r=%.2f d=%.2f hd=%.2f dy=%.2f rgb=(%.2f,%.2f,%.2f) "
@@ -3494,15 +3565,50 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
             horiz_d <= 1.65f && dy >= -0.25f && dy <= 2.50f && radius >= 1.5f && radius <= 22.0f;
         const bool is_hand_lantern = is_player_held && horiz_d < 0.44f && dy >= 0.55f && dy <= 1.30f;
 
-        const float score_luma = is_player_held ? diff_luma : slot.smooth_luma;
+        const float score_luma = is_player_held ? light_energy : slot.smooth_luma;
         const float score_rad =
             (slot.smooth_radius > 0.01f) ? slot.smooth_radius : radius;
         float score = 0.0f;
         if (is_player_held) {
             score = 10000.0f + score_luma * 100.0f;
         } else {
-            score = (score_luma * std::min(score_rad, 14.0f)) / (1.0f + 0.15f * d_player * d_player);
+            // Sublinear radius weight (`sqrt(r)`) + camera-frustum visibility priority:
+            // Lights visibly inside the camera view right in front of the player get a 4x boost,
+            // while distant lights behind the camera (e.g. outdoor porch/yard lamps behind walls
+            // when looking into the Workshop doorway) get penalized so they never steal slots from
+            // visible room lamps (close lights <= 2.5 m behind the Hunter stay unpenalized so they
+            // still cast the Hunter's own shadow forward onto the floor).
+            const float eff_rad = std::sqrt(std::clamp(score_rad, 1.5f, 16.0f));
+            score = (score_luma * eff_rad) / (1.0f + 0.14f * d_player * d_player);
             score *= is_warm ? 1.25f : 0.85f;
+            if (have_cam_basis) {
+                bool center_visible = true;
+                for (int j = 0; j < 6; ++j) {
+                    const float pd = g_dyn_shadow_cam_planes[j][0] * orig_world[0] +
+                                     g_dyn_shadow_cam_planes[j][1] * orig_world[1] +
+                                     g_dyn_shadow_cam_planes[j][2] * orig_world[2] +
+                                     g_dyn_shadow_cam_planes[j][3];
+                    if (pd > 0.35f) {
+                        center_visible = false;
+                        break;
+                    }
+                }
+                if (center_visible) {
+                    score *= 4.0f;
+                } else {
+                    const float vx = orig_world[0] - cam_eye_w[0];
+                    const float vy = orig_world[1] - cam_eye_w[1];
+                    const float vz = orig_world[2] - cam_eye_w[2];
+                    const float vlen = std::sqrt(vx * vx + vy * vy + vz * vz);
+                    const float cos_v =
+                        (vlen > 1e-4f) ? ((vx * cam_fwd_w[0] + vy * cam_fwd_w[1] + vz * cam_fwd_w[2]) / vlen)
+                                       : 1.0f;
+                    if (cos_v < -0.05f && d_player > 2.5f) {
+                        const float t_back = std::clamp((d_player - 2.5f) / 2.5f, 0.0f, 1.0f);
+                        score *= (1.0f - 0.85f * t_back);
+                    }
+                }
+            }
         }
         // Strong 1.45x stickiness on EMA-smoothed luma/radius prevents ~1.5 s bonfire pulse oscillation.
         if (was_promoted) {
@@ -3524,7 +3630,7 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         c.d_player = d_player;
         c.horiz_d = horiz_d;
         c.dy = dy;
-        c.diff_luma = diff_luma;
+        c.diff_luma = light_energy;
         c.spec_luma = spec_luma;
         c.score = score;
     }
@@ -3638,18 +3744,16 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
     }
 
     // Pass 2: Dynamic 48-face pool budget accounting for exact spotlight count, guaranteed
-    // player-held Torch/Lantern floor (>= 1), and 1 fade-out slot when extra headroom allows.
+    // player-held Torch/Lantern floor (>= 1), and 1 transient fade-out slot drawn from spare
+    // 48-face pool headroom (never shrinking `active_budget` when extra candidates enter range!).
     const int max_total = std::min(max_total_cfg, pool_avail_cubes);
     const int pool_promo_headroom = std::max(0, pool_avail_cubes - native_shadow_count);
     const int desired_promo = std::max(reserved_for_player, max_total - native_near_count);
     const int hi_promo = std::min(max_promoted_cfg, pool_promo_headroom);
     const int lo_promo = std::min(reserved_for_player, hi_promo);
     const int total_promo_cap = std::clamp(desired_promo, lo_promo, hi_promo);
-    // Reserve 1 fade-out slot whenever candidates exceed active cap (if >= 2 slots available).
-    const bool need_fadeout_slot =
-        (total_promo_cap >= 2) && (static_cast<int>(num_candidates) > total_promo_cap);
-    const int active_budget = need_fadeout_slot ? (total_promo_cap - 1) : total_promo_cap;
-    int fadeout_budget = total_promo_cap - active_budget;
+    const int active_budget = total_promo_cap;
+    int fadeout_budget = (pool_promo_headroom > active_budget) ? 1 : 0;
 
     if (num_candidates > 1u) {
         std::sort(candidates.begin(), candidates.begin() + ptrdiff_t(num_candidates),
@@ -3665,23 +3769,34 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
 
         const bool in_active = (promoted_this_frame < active_budget);
         if (in_active) {
-            const float fade_rate = c.is_player_held ? (1.0f / 0.14f) : (1.0f / 0.22f);
-            s.promo_fade = c.is_new ? std::min(1.0f, dt * fade_rate)
-                                    : std::min(1.0f, s.promo_fade + dt * fade_rate);
+            // Instant full-strength activation (no sluggish 0.22 s timer lag on Default -> Enhanced
+            // toggles or Torch equip; distant world lights still fade smoothly via spatial `dist_fade`).
+            s.promo_fade = 1.0f;
             s.promoted_last_frame = true;
         } else {
             s.promoted_last_frame = false;
             s.promo_fade = std::max(0.0f, s.promo_fade - dt * (1.0f / 0.25f));
             if (s.promo_fade <= 0.01f || fadeout_budget <= 0) {
+                if (inspect_on) {
+                    float dbg_rgb[3]{};
+                    std::memcpy(dbg_rgb, c.packed + 0x30, sizeof(dbg_rgb));
+                    push_inspect(c.orig_world, c.d_player, c.horiz_d, c.dy, c.radius, dbg_rgb,
+                                 c.diff_luma, c.is_warm, 2u, false, "budget");
+                }
+                if (do_dump && c.d_player < 25.0f) {
+                    std::printf("  [BUDGET-EVICT] r=%.2f d=%.2f luma=%.2f score=%.3f pos=(%.2f,%.2f,%.2f)\n",
+                                c.radius, c.d_player, c.diff_luma, c.score, c.orig_world[0],
+                                c.orig_world[1], c.orig_world[2]);
+                }
                 continue;
             }
             --fadeout_budget;
         }
 
         const float dist_fade =
-            c.is_player_held ? 1.0f : std::clamp((27.0f - c.d_player) / 8.0f, 0.0f, 1.0f);
+            c.is_player_held ? 1.0f : std::clamp((33.0f - c.d_player) / 8.0f, 0.0f, 1.0f);
         const float luma_fade =
-            c.is_player_held ? std::clamp((c.diff_luma - 0.16f) / 0.28f, 0.0f, 1.0f) : 1.0f;
+            c.is_player_held ? std::clamp((c.diff_luma - 0.04f) / 0.16f, 0.0f, 1.0f) : 1.0f;
         // Universal anti-inside-body proximity guard: if the Hunter walks directly through an
         // invisible warm mid-air fill light (e.g. NPC conversation / Doll / stairwell fill), smoothly
         // fade its shadow to 0 inside the Hunter's torso radius so it never casts grotesque arm shadows.
@@ -3708,18 +3823,25 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
                                            : (c.is_player_held ? "PROMO:TORCH" : "PROMO:WORLD"));
         }
 
-        // Keep player-held Torch / Hand Lantern 100% locked to the live flame while moving (0 lag);
-        // freeze idle breathing bob (<= 3.5 cm) while standing still so static Torch faces memoize!
-        const bool idle_torch_lock = c.is_player_held && have_player_pos && (player_step < 0.0015f);
+        // FPS-independent player foot speed (m/s): never trigger idle settle while decelerating at
+        // 170-360 FPS, and wait for the Torch arm to finish settling into idle before locking.
+        const float player_speed =
+            have_player_pos ? (player_step / std::clamp(dt, 0.002f, 0.05f)) : 0.0f;
+        const bool feet_still = c.is_player_held && have_player_pos && (player_speed < 0.06f);
         const float target_world[3] = {c.orig_world[0], c.orig_world[1], c.orig_world[2]};
         if (c.is_new) {
             s.smooth_pos[0] = target_world[0];
             s.smooth_pos[1] = target_world[1];
             s.smooth_pos[2] = target_world[2];
+            s.idle_settle_anchor[0] = target_world[0];
+            s.idle_settle_anchor[1] = target_world[1];
+            s.idle_settle_anchor[2] = target_world[2];
+            s.idle_settled_sec = 0.0f;
+            s.idle_locked = false;
             s.smooth_radius = c.radius;
         } else {
             s.tier = UpdateHysteresisTier(s.tier, c.d_player, min_tier);
-            UpdateFlameDamping(s, target_world, dt, c.is_player_held, idle_torch_lock);
+            UpdateFlameDamping(s, target_world, dt, c.is_player_held, feet_still);
             UpdateRadiusStabilizer(s, c.radius);
         }
 
@@ -3738,7 +3860,10 @@ void PS4_SYSV_ABI PreShadowLoopHook(u64 /*user*/, const Core::GuestRegisterSnaps
         std::memcpy(c.packed + 0x98, &new_score, sizeof(new_score));
         std::memcpy(c.packed + 0x7c, &s.smooth_radius, sizeof(s.smooth_radius));
 
-        if (!c.is_player_held || idle_torch_lock) {
+        const float ox = s.smooth_pos[0] - c.orig_world[0];
+        const float oy = s.smooth_pos[1] - c.orig_world[1];
+        const float oz = s.smooth_pos[2] - c.orig_world[2];
+        if ((ox * ox + oy * oy + oz * oz) > 1.0e-10f) {
             float cols[4][4]{};
             if (ReadViewMatVerified(render_ctx_addr, c.orig_world, c.packed, cols)) {
                 any_viewmat_ok = true;
@@ -3961,11 +4086,11 @@ void PS4_SYSV_ABI LocalShadowDrawMaskHook(u64 /*user*/, const Core::GuestRegiste
     u64 mask = DynShadowCasterMaskBits();
     if (mask != 0x4ull) {
         // Tiered caster expansion by cubemap resolution:
-        // - 512px hero cubemaps (Player Torch + closest room lamp): full `0x7` (walls, pillars,
-        //   arches, bottles, candlesticks, hats, pebbles, urns, Chr, Obj).
-        // - 256px secondary room lamps (9..16 m): `0x6` (CSM + VSM solid casters + sub-texel cull).
-        // - 128px / 64px far background lamps (> 16 m): vanilla `0x4` (major casters + Chr only),
-        //   avoiding ~500-700 distant small-prop shadow draws/frame with zero visible loss!
+        // - 512px & 256px room cubemaps: full `0x7` (walls, pillars, tables, books, furniture,
+        //   candlesticks, urns, Chr, Obj). Step C LocalShadowStaticCache caches static geometry on
+        //   both 512px and 256px at 0 static draws/frame, and keeping bit 0 on 256px guarantees that
+        //   stepping across a 512px <-> 256px LOD boundary NEVER makes table/book shadows pop off!
+        // - 128px / 64px far background lamps (> 16 m): vanilla `0x4` (major casters + Chr only).
         if (r->rax >= 0x10000ull) {
             // Sealed from sub_22b5b10 (0x22b5b52..0x22b5b6e): pass_ctx + 0x3f8 holds the MAIN
             // camera (2560x1440); the actual face LocalShadowEntry (0x680 B, vpW/vpH at +0x5c/+0x60)
@@ -3994,8 +4119,6 @@ void PS4_SYSV_ABI LocalShadowDrawMaskHook(u64 /*user*/, const Core::GuestRegiste
                             if (vp_w > 0u && vp_w == vp_h) {
                                 if (vp_w <= 128u) {
                                     mask = 0x4ull;
-                                } else if (vp_w < 512u) {
-                                    mask &= ~0x1ull;
                                 }
                             }
                         }
@@ -4009,9 +4132,9 @@ void PS4_SYSV_ABI LocalShadowDrawMaskHook(u64 /*user*/, const Core::GuestRegiste
             const_cast<Core::GuestRegisterSnapshot*>(r)->rcx |= (mask & 0x3full);
         }
         if (!g_dyn_shadow_casters_logged.exchange(true, std::memory_order_relaxed)) {
-            std::printf("[DynShadow] Expanded local shadow casters active (hero 512px "
-                        "drawMask=%#llx solid Map/walls/pillars/candlesticks+Chr+Obj, secondary "
-                        "256px 0x6+subtexel, far 128/64px 0x4, SFX/VFX listeners filtered)\n",
+            std::printf("[DynShadow] Expanded local shadow casters active (512/256px "
+                        "drawMask=%#llx solid Map/walls/tables/books/pillars+Chr+Obj, "
+                        "far 128/64px 0x4, SFX/VFX listeners filtered)\n",
                         static_cast<unsigned long long>(DynShadowCasterMaskBits() | 0x4ull));
         }
     }
@@ -4563,10 +4686,9 @@ void PS4_SYSV_ABI OrganicFireFlickerHook(u64 /*user*/, const Core::GuestRegister
     const float burst = 0.5f + 0.5f * std::sin(u * 5.29f + p4);
     const float w3 = 0.16f * std::sin(u * 29.11f + p2 * 2.3f) * burst * burst;
 
-    // Bright-biased asymmetric shaping: real fire stays lively-bright with quick organic dips.
-    float n = std::clamp((w1 + w2 + w3) * 0.42f + 0.60f, 0.0f, 1.0f);
-    const float inv = 1.0f - n;
-    n = 1.0f - (inv * inv * 0.80f + inv * 0.20f);
+    // Mean-preserving (avg 0.500 = exact 1:1 vanilla FromSoftware triangle-wave brightness parity)
+    // multi-octave combustion turbulence so lamps/candles never get artificially brighter than vanilla.
+    const float n = std::clamp((w1 + w2 + w3) * 0.38f + 0.50f, 0.0f, 1.0f);
     *reinterpret_cast<float*>(r->rdi + 0x2cull) = f_min + n * (f_max - f_min);
 }
 
