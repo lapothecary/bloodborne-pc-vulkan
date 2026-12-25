@@ -342,10 +342,22 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     const bool emitted = gx_direct_vk::EmitGbufMdiDraw(gnmx_ctx_wrapper + 0x10, args);
     __atomic_store_n(&gx_csm::g_rt_gbuf_mdi_skip_armed, (emitted && activeRender) ? 1u : 0u,
                      __ATOMIC_RELEASE);
-    const uint64_t gbufSkippedDelta =
+    const uint64_t cpu1SkippedDelta =
+        __atomic_exchange_n(&gx_csm::g_cpu1_gbuf_submeshes_skipped, 0ULL, __ATOMIC_ACQ_REL);
+    const uint64_t rtSkippedDelta =
         __atomic_exchange_n(&gx_csm::g_rt_gbuf_submeshes_skipped, 0ULL, __ATOMIC_ACQ_REL);
-    if (gbufSkippedDelta != 0ULL) {
-        gx_direct_vk::StaticMeshNoteGbufLegacySkipped(gbufSkippedDelta);
+    uint64_t diagDelta[8]{};
+    bool anyDiag = false;
+    for (size_t di = 0u; di < 8u; ++di) {
+        diagDelta[di] =
+            __atomic_exchange_n(&gx_csm::g_rt_gbuf_skip_diag[di], 0ULL, __ATOMIC_ACQ_REL);
+        if (diagDelta[di] != 0ULL) {
+            anyDiag = true;
+        }
+    }
+    if (cpu1SkippedDelta != 0ULL || rtSkippedDelta != 0ULL || anyDiag) {
+        gx_direct_vk::StaticMeshNoteGbufLegacySkipped(cpu1SkippedDelta, rtSkippedDelta,
+                                                      anyDiag ? diagDelta : nullptr);
     }
 }
 

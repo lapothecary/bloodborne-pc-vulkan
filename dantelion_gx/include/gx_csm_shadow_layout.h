@@ -385,13 +385,16 @@ constexpr uint32_t kGparamCbLmPowExpDw          = 42u;     // dw 42: lm_spec_pow
 constexpr uint32_t kGparamCbLmIntScaleDw        = 43u;     // dw 43: lm_intensity_scale (cbOut[3])
 
 // Sealed `GXFlverMaterial` active param vector (`sub_21c3f60` 0x21c3f60, `0x0e4c1e0`, `0x0e4c2e0`,
-// `0x0e4c450`, `0x0e4c880`, `0x0e4ca90`): at load time `sub_e4aed0` zero-initializes `cbData`, and
-// instanced draws evaluate params into a stack CB without mutating `cbData`, so we evaluate static
-// `GXMaterialParam` entries directly into a local CB snapshot at material registration time.
+// `0x0e4c450`, `0x0e4c880`, `0x0e4ca90`, `0x22f8460`/`0x22f86b0`, `0x22f78b0`): at load time
+// `sub_e4aed0` zero-initializes `cbData`, and instanced draws evaluate params into a stack CB
+// without mutating `cbData`, so we evaluate static `GXMaterialParam` entries directly into a local
+// CB snapshot at material registration time.
 constexpr size_t   kFlverMatActiveParamBeginOffset = 0xb8u;       // void** active param begin
 constexpr size_t   kFlverMatActiveParamEndOffset   = 0xc0u;       // void** active param end
 constexpr uint64_t kMatParamVfn10Dispatch          = 0x00e4c450ULL; // vtable[+0x10]: calls [param+0x20]
 constexpr uint64_t kMatParamVfn10ScaledColor       = 0x00e4ca90ULL; // vtable[+0x10]: rgb * scale, w = 1.0f
+constexpr uint64_t kMatParamVfn10SpecularPower     = 0x022f86b0ULL; // vtbl 0x53b8dd0 [+0x10]: reg 2 (dw 8..10) = *(float*)(+0x10..+0x18), default 256.0f
+constexpr uint64_t kMatParamVfn10AlphaCutout       = 0x022f78b0ULL; // vtbl 0x53b8c50 [+0x10]: reg [+0x18] = {alphaRef, dither, alphaPass, 0}
 constexpr uint64_t kMatParamApplyFnBasic           = 0x00e4c2e0ULL; // [param+0x20]: vec4 / scalar write
 constexpr size_t   kMatParamApplyCbFnPtrOffset     = 0x20u;       // uintptr_t member fn ptr
 constexpr size_t   kMatParamRegIndexOffset         = 0x30u;       // uint32_t CB vec4 register index
@@ -399,6 +402,11 @@ constexpr size_t   kMatParamCompIndexOffset        = 0x34u;       // uint32_t sc
 constexpr size_t   kMatParamElemCountOffset        = 0x38u;       // uint32_t >=2 -> vec4, <2 -> scalar
 constexpr size_t   kMatParamValueVec4Offset        = 0x50u;       // float[4] default MTD value
 constexpr size_t   kMatParamColorScaleOffset       = 0x64u;       // float multiplier for ScaledColor
+constexpr size_t   kMatParamSpecPowerVec3Offset    = 0x10u;       // float[3] {g_SpecularPower, +0x14, +0x18}
+constexpr size_t   kMatParamAlphaRefIntOffset      = 0x10u;       // uint32_t alpha_ref [0..255]
+constexpr size_t   kMatParamAlphaDitherIntOffset   = 0x14u;       // uint32_t dither_scale [0..255]
+constexpr size_t   kMatParamAlphaRegIdxOffset      = 0x18u;       // int32_t CB vec4 register index
+constexpr size_t   kMatParamAlphaPassObjOffset     = 0x20u;       // ptr -> *(u32*)(p + 0x10) != 0 -> alpha_pass = 1.0f
 
 constexpr uint64_t kVmaPtrLightMgrSingleton     = 0x05540dd8ULL; // Global GXLightManager*
 constexpr size_t kLightMgrEnvHostPtrOffset      = 0x5880u; // -> +0x978 = EnvProbeMap*
@@ -634,17 +642,25 @@ __attribute__((visibility("hidden"))) extern uint32_t g_rt_pass_mdi_max_subpass[
 __attribute__((visibility("hidden"))) extern uint32_t g_rt_mixed_cur_frame;
 __attribute__((visibility("hidden"))) extern uint64_t g_rt_mixed_submeshes_skipped;
 
-// Render-Thread Tier 2 Static G-Buffer MDI (`passId == 0x3e, viewIdx == 0, passMode == 0`)
+// Render-Thread Tier 2 Static G-Buffer MDI (`passId == 0x3e, viewIdx == 0, passMode == 0x0f`)
 // per-submesh skip table strictly for Step 3.2 buckets `{Opaque1Layer (1), Opaque2LayerAlb (2)}`
 // on `<Map` entities that have remaining non-Step-3.2 submeshes (never `<Obj`/`<Chr`).
 __attribute__((visibility("hidden"))) extern GxRtMixedSkipEntry g_rt_gbuf_skip_table[kRtMixedSkipSlots];
 __attribute__((visibility("hidden"))) extern uint32_t g_rt_gbuf_mdi_skip_armed;
+__attribute__((visibility("hidden"))) extern uint64_t g_cpu1_gbuf_submeshes_skipped;
 __attribute__((visibility("hidden"))) extern uint64_t g_rt_gbuf_submeshes_skipped;
+// Diagnostic breakdown for `sub_21cfb30` Tier 2 G-Buffer RT skip (passId == 0x3e, viewIdx == 0):
+//   [0]=hit, [1]=miss, [2]=poison, [3]=notReady, [4]=stale, [5]=badPassMode, [6]=badMask, [7]=badPtr
+__attribute__((visibility("hidden"))) extern uint64_t g_rt_gbuf_skip_diag[8];
 
 inline bool LookupRtSkipTableLockFree(const GxRtMixedSkipEntry* table,
                                       const void* modelRes,
                                       uint64_t& outMaskLo,
-                                      uint64_t& outMaskHi) noexcept {
+                                      uint64_t& outMaskHi,
+                                      uint32_t* outDiagReason = nullptr) noexcept {
+    if (outDiagReason) {
+        *outDiagReason = 1u; // miss
+    }
     const uintptr_t key = reinterpret_cast<uintptr_t>(modelRes);
     if (key <= 1u) {
         return false;
@@ -680,7 +696,22 @@ inline bool LookupRtSkipTableLockFree(const GxRtMixedSkipEntry* table,
                     __atomic_load_n(&e.state, __ATOMIC_RELAXED) == st) {
                     outMaskLo = lo;
                     outMaskHi = hi;
-                    return (lo | hi) != 0ULL;
+                    if ((lo | hi) != 0ULL) {
+                        if (outDiagReason) {
+                            *outDiagReason = 0u; // hit
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            if (outDiagReason) {
+                if (poisoned != 0u) {
+                    *outDiagReason = 2u; // poison
+                } else if (total == 0u || ready != total) {
+                    *outDiagReason = 3u; // notReady
+                } else if (!fresh) {
+                    *outDiagReason = 4u; // stale
                 }
             }
             return false;
@@ -697,8 +728,10 @@ inline bool LookupRtMixedSkipLockFree(const void* modelRes,
 
 inline bool LookupRtGbufSkipLockFree(const void* modelRes,
                                      uint64_t& outMaskLo,
-                                     uint64_t& outMaskHi) noexcept {
-    return LookupRtSkipTableLockFree(g_rt_gbuf_skip_table, modelRes, outMaskLo, outMaskHi);
+                                     uint64_t& outMaskHi,
+                                     uint32_t* outDiagReason = nullptr) noexcept {
+    return LookupRtSkipTableLockFree(g_rt_gbuf_skip_table, modelRes, outMaskLo, outMaskHi,
+                                     outDiagReason);
 }
 
 // Lock-free seqlock snapshot of true PS CB9 (`lightEnvCBufferData[12]` & `[40..43]`),

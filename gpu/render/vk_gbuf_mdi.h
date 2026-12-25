@@ -49,6 +49,8 @@ struct GbufMdiTargetAudit {
     u32 live_stencil_mask{0xFFu};
     u32 live_stencil_write_mask{0xFFu};
     bool live_stencil_enable{false};
+    u32 live_depth_func{0};
+    bool live_depth_enable{false};
 };
 
 struct GbufMdiRenderTargets {

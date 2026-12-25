@@ -31,7 +31,9 @@ __attribute__((visibility("hidden"))) constinit uint32_t g_rt_mixed_cur_frame = 
 __attribute__((visibility("hidden"))) constinit uint64_t g_rt_mixed_submeshes_skipped = 0ULL;
 __attribute__((visibility("hidden"))) constinit GxRtMixedSkipEntry g_rt_gbuf_skip_table[kRtMixedSkipSlots] = {};
 __attribute__((visibility("hidden"))) constinit uint32_t g_rt_gbuf_mdi_skip_armed = 0u;
+__attribute__((visibility("hidden"))) constinit uint64_t g_cpu1_gbuf_submeshes_skipped = 0ULL;
 __attribute__((visibility("hidden"))) constinit uint64_t g_rt_gbuf_submeshes_skipped = 0ULL;
+__attribute__((visibility("hidden"))) constinit uint64_t g_rt_gbuf_skip_diag[8] = {};
 } // namespace gx_csm
 
 namespace {
@@ -1098,6 +1100,8 @@ static inline void classifyFlverGbufMaterial(
                     if (paramCount <= 256u) {
                         const uintptr_t vfnScaledColor = GX_VMA(gx_csm::kMatParamVfn10ScaledColor);
                         const uintptr_t vfnDispatch = GX_VMA(gx_csm::kMatParamVfn10Dispatch);
+                        const uintptr_t vfnSpecPower = GX_VMA(gx_csm::kMatParamVfn10SpecularPower);
+                        const uintptr_t vfnAlphaCutout = GX_VMA(gx_csm::kMatParamVfn10AlphaCutout);
                         const uintptr_t fnApplyBasic = GX_VMA(gx_csm::kMatParamApplyFnBasic);
                         for (size_t pi = 0u; pi < paramCount; ++pi) {
                             const auto* param = static_cast<const uint8_t*>(pBegin[pi]);
@@ -1121,6 +1125,46 @@ static inline void classifyFlverGbufMaterial(
                                     evalCb[regIdx * 4u + 1u] = vals[1] * scale;
                                     evalCb[regIdx * 4u + 2u] = vals[2] * scale;
                                     evalCb[regIdx * 4u + 3u] = 1.0f;
+                                }
+                            } else if (vfn10 == vfnSpecPower) {
+                                // Sealed (`0x22f8460` / `0x22f86b0`, vtbl `0x53b8dd0`):
+                                // Writes reg 2 (dw 8..11) = {g_SpecularPower, +0x14, +0x18, 0.0f}.
+                                if (2u < evalRegs) {
+                                    const auto* sp = reinterpret_cast<const float*>(
+                                        param + gx_csm::kMatParamSpecPowerVec3Offset);
+                                    evalCb[8u] = sp[0];
+                                    evalCb[9u] = sp[1];
+                                    evalCb[10u] = sp[2];
+                                    evalCb[11u] = 0.0f;
+                                }
+                            } else if (vfn10 == vfnAlphaCutout) {
+                                // Sealed (`0x22f78b0`, vtbl `0x53b8c50`):
+                                // Writes reg `[+0x18]` = {alpha_ref, dither_scale, alpha_pass, 0}.
+                                const int32_t regIdxS = *reinterpret_cast<const int32_t*>(
+                                    param + gx_csm::kMatParamAlphaRegIdxOffset);
+                                if (regIdxS >= 0 && static_cast<uint32_t>(regIdxS) < evalRegs) {
+                                    const auto* p20 = *reinterpret_cast<const uint8_t* const*>(
+                                        param + gx_csm::kMatParamAlphaPassObjOffset);
+                                    const float alphaPass =
+                                        (isSaneGuestPtr(p20) &&
+                                         *reinterpret_cast<const uint32_t*>(p20 + 0x10u) != 0u)
+                                            ? 1.0f
+                                            : 0.0f;
+                                    const uint32_t p10 = *reinterpret_cast<const uint32_t*>(
+                                        param + gx_csm::kMatParamAlphaRefIntOffset);
+                                    const uint32_t p14 = *reinterpret_cast<const uint32_t*>(
+                                        param + gx_csm::kMatParamAlphaDitherIntOffset);
+                                    const uint32_t baseDw = static_cast<uint32_t>(regIdxS) * 4u;
+                                    if (p10 != 0u) {
+                                        evalCb[baseDw + 0u] =
+                                            (static_cast<float>(p10) - 0.0001f) / 255.0f;
+                                        evalCb[baseDw + 1u] = static_cast<float>(p14) / 255.0f;
+                                    } else {
+                                        evalCb[baseDw + 0u] = -100.0f;
+                                        evalCb[baseDw + 1u] = 0.0f;
+                                    }
+                                    evalCb[baseDw + 2u] = alphaPass;
+                                    evalCb[baseDw + 3u] = 0.0f;
                                 }
                             } else if (vfn10 == vfnDispatch) {
                                 uintptr_t applyFn = *reinterpret_cast<const uintptr_t*>(
@@ -1219,8 +1263,13 @@ static inline void classifyFlverGbufMaterial(
     }
     mixFloat(outAlphaRef);
 
+    // Sealed (`0x0e573d0` game_engine_adhoc_gx.cpp:4689-4699): normal opaque Main Scene G-Buffer
+    // meshes write stencil 0x09 (0x08 | 0x01). Keep materials with custom stencil bits
+    // (`resolvedMat[0x25/0x29] != 0` -> 0x02/0x04, or `flverMat[0x90] != 0` -> clears bit 0 -> 0x08)
+    // cleanly on legacy for 100% 1:1 stencil parity.
     const bool specialStencilMat =
-        isSaneGuestPtr(resolvedMat) && (resolvedMat[0x25u] != 0u || resolvedMat[0x29u] != 0u);
+        (isSaneGuestPtr(resolvedMat) && (resolvedMat[0x25u] != 0u || resolvedMat[0x29u] != 0u)) ||
+        (isSaneGuestPtr(flverMat) && flverMat[gx_csm::kFlverMatNoShadowRecvOffset] != 0u);
     if (numVbs > 1u) {
         outFbReason = 4u; // MultiVbStream
     } else if (!hasNormal || !hasUv0 || !hasTangent || !attrsValidFor1L) {
@@ -3897,7 +3946,7 @@ static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t cur
         if (lo == mapLo && hi == mapHi) {
             const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
             if (allowSkip && res.gbufSkipAll != 0u) {
-                __atomic_fetch_add(&gx_csm::g_rt_gbuf_submeshes_skipped,
+                __atomic_fetch_add(&gx_csm::g_cpu1_gbuf_submeshes_skipped,
                                    static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
                 return true;
             }
@@ -3910,7 +3959,7 @@ static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t cur
     if (catLo == mapLo && catHi == mapHi) {
         const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
         if (allowSkip && res.gbufSkipAll != 0u) {
-            __atomic_fetch_add(&gx_csm::g_rt_gbuf_submeshes_skipped,
+            __atomic_fetch_add(&gx_csm::g_cpu1_gbuf_submeshes_skipped,
                                static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
             return true;
         }
@@ -3919,7 +3968,7 @@ static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t cur
         if (cls.inStaticSet) {
             const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
             if (allowSkip && cls.skipDraw && res.gbufSkipAll != 0u) {
-                __atomic_fetch_add(&gx_csm::g_rt_gbuf_submeshes_skipped,
+                __atomic_fetch_add(&gx_csm::g_cpu1_gbuf_submeshes_skipped,
                                    static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
                 return true;
             }

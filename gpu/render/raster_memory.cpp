@@ -2964,6 +2964,8 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     audit.live_stencil_mask = regs.stencil_ref_front.stencil_mask;
     audit.live_stencil_write_mask = regs.stencil_ref_front.stencil_write_mask;
     audit.live_stencil_enable = regs.depth_control.stencil_enable != 0u;
+    audit.live_depth_func = static_cast<u32>(regs.depth_control.depth_func);
+    audit.live_depth_enable = regs.depth_control.depth_enable != 0u;
     audit.valid =
         (audit.color_count >= 6u && audit.has_depth && audit.target_width > 0u &&
          audit.target_height > 0u);
@@ -3141,11 +3143,12 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
             render_targets.render_state = rs;
             render_targets.width = rs.width;
             render_targets.height = rs.height;
-            // Preserve pass-level stencil bits (bit0=recv_shadow, bit3=pass_kind) while masking
-            // off per-material bits 1..2 in case the triggering legacy draw was a character mesh.
-            render_targets.stencil_ref = regs.depth_control.stencil_enable
-                                             ? (regs.stencil_ref_front.stencil_op_val & 0xF9u)
-                                             : 0u;
+            // Sealed (`0x0e573d0` game_engine_adhoc_gx.cpp:4689-4699 + `0x225279e`/`0x2252963` +
+            // `0x22b2df4`): Main Scene 0x3e opaque G-Buffer (passMode=0x0f) writes stencil 0x09
+            // (0x08=G-Buffer geometry tested by DSS 0x65b8 | 0x01=shadow receiver). Materials with
+            // `flverMat[0x90]!=0` (0x08) or `mat[0x25/0x29]!=0` stay on legacy, so MDI always
+            // writes 0x09 (never inherit 0x08 from an arbitrary triggering draw).
+            render_targets.stencil_ref = regs.depth_control.stencil_enable ? 0x09u : 0u;
             render_targets.stencil_compare_mask = regs.stencil_ref_front.stencil_mask;
             render_targets.stencil_write_mask =
                 regs.depth_control.stencil_enable ? regs.stencil_ref_front.stencil_write_mask : 0u;

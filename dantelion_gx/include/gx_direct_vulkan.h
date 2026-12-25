@@ -170,7 +170,9 @@ GX_HOST_IMPORT int bb_direct_vk_static_mesh_enqueue_cull_view(uint32_t frame_id,
                                                               uint32_t* out_view_idx) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
-GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_note_skipped(uint64_t skipped_draws) noexcept;
+GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_note_skipped(uint64_t cpu1_skipped,
+                                                       uint64_t rt_skipped,
+                                                       const uint64_t* diag8) noexcept;
 }
 
 namespace gx_direct_vk {
@@ -398,9 +400,11 @@ inline bool IsGbufMdiSkipAllowed() noexcept {
     return bb_direct_vk_gbuf_mdi_skip_enabled && (bb_direct_vk_gbuf_mdi_skip_enabled() != 0);
 }
 
-inline void StaticMeshNoteGbufLegacySkipped(uint64_t skipped_draws) noexcept {
-    if (bb_direct_vk_gbuf_mdi_note_skipped && skipped_draws != 0ULL) {
-        bb_direct_vk_gbuf_mdi_note_skipped(skipped_draws);
+inline void StaticMeshNoteGbufLegacySkipped(uint64_t cpu1_skipped, uint64_t rt_skipped,
+                                            const uint64_t* diag8) noexcept {
+    if (bb_direct_vk_gbuf_mdi_note_skipped &&
+        (cpu1_skipped != 0ULL || rt_skipped != 0ULL || diag8 != nullptr)) {
+        bb_direct_vk_gbuf_mdi_note_skipped(cpu1_skipped, rt_skipped, diag8);
     }
 }
 

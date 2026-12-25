@@ -136,9 +136,10 @@ void main() {
     const float nz = sqrt(1.0 - clamp(nx * nx + ny * ny, 0.0, 1.0));
     const vec3 N = safe_norm(B_vert * nx + (T_vert * ny + N_vert * nz));
 
-    // Stage 2: Lightmap direction + Gloss (exact parity with ps_bb10e440_gbuf.frag:92-119)
-    const vec4 tex1 = (dol1_slot != 2u)
-        ? texture(sampler2D(g_bindless_textures[nonuniformEXT(dol1_slot)],
+    // Stage 2: Lightmap direction (`dol2_slot` = PS T# slot 27 = `g_DOLTexture2`, sealed from
+    // `GXFlver_ColDifSpcBumpDOL_Gbuf.ppo` `s_load_dwordx16 off=0xd0`) + Gloss (`ps_bb10e440_gbuf.frag:92-119`)
+    const vec4 tex1 = (dol2_slot != 2u)
+        ? texture(sampler2D(g_bindless_textures[nonuniformEXT(dol2_slot)],
                             g_bindless_samplers[nonuniformEXT(samp_lm)]),
                   uv_lm)
         : vec4(0.0);
@@ -149,7 +150,7 @@ void main() {
     const mediump float gloss_scale = mat.spec_rough_params.w;
     const mediump float gloss = tex3_x * gloss_scale;
 
-    const float lm_w = (dol1_slot != 2u) ? clamp(frame_ubo.gparam_lm.y + tex1.w, 0.0, 1.0) : 0.0;
+    const float lm_w = (dol2_slot != 2u) ? clamp(frame_ubo.gparam_lm.y + tex1.w, 0.0, 1.0) : 0.0;
     mediump float vh_fres = 0.0;
     float nh_spec = 0.0;
     mediump float nl_wrap = 0.0;
@@ -176,9 +177,10 @@ void main() {
         }
     }
 
-    // Stage 3: Lightmap color + Specular + Albedo -> 6-MRT export (exact parity with ps_bb10e440_gbuf.frag:122-144)
-    const mediump vec4 tex2 = (dol2_slot != 2u)
-        ? texture(sampler2D(g_bindless_textures[nonuniformEXT(dol2_slot)],
+    // Stage 3: Lightmap color + AO (`dol1_slot` = PS T# slot 26 = `g_DOLTexture1`, sealed from
+    // `GXFlver_ColDifSpcBumpDOL_Gbuf.ppo`) + Specular + Albedo -> 6-MRT export (`ps_bb10e440_gbuf.frag:122-144`)
+    const mediump vec4 tex2 = (dol1_slot != 2u)
+        ? texture(sampler2D(g_bindless_textures[nonuniformEXT(dol1_slot)],
                             g_bindless_samplers[nonuniformEXT(samp_lm)]),
                   uv_lm)
         : vec4(0.0, 0.0, 0.0, 1.0);

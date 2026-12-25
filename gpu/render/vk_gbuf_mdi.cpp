@@ -263,7 +263,9 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
     const vk::PipelineDepthStencilStateCreateInfo ds{
         .depthTestEnable = VK_TRUE,
         .depthWriteEnable = VK_TRUE,
-        .depthCompareOp = vk::CompareOp::eGreaterOrEqual, // Bloodborne Main Scene Reverse-Z
+        // Bloodborne Main Scene Forward-Z (`depthFunc = 3` LessEqual, clear = 1.0, sky >= 0.99999;
+        // sealed from `GXStatePresetCacheAndDebugProps.cpp:649-652` preset +0x1d0 -> DSS +0x6598).
+        .depthCompareOp = vk::CompareOp::eLessOrEqual,
         .depthBoundsTestEnable = VK_FALSE,
         .stencilTestEnable = has_stencil ? VK_TRUE : VK_FALSE,
         .front = stencil_op,
@@ -694,7 +696,7 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         stderr,
         "[VkGbufMdiPass][cb_audit] pass=0x%x view=%u eye=(%.2f,%.2f,%.2f) screen=%.0fx%.0f "
         "tgt=%ux%u(base=%ux%u proxy=%u mrt=0x%x motion=%u depth=%d stencil=%d) "
-        "stencil(fsub=0x%02x live_op=0x%02x mask=0x%02x wmask=0x%02x en=%u) | "
+        "z_func=%u(en=%u) stencil(fsub=0x%02x live_op=0x%02x mask=0x%02x wmask=0x%02x en=%u) | "
         "gparam: spec_scale=%.3f lm=(powMin=%.3f dirBias=%.3f powExp=%.3f intScale=%.3f) "
         "def_tint=(%.3f,%.3f,%.3f) | "
         "entity_cold(valid=%u dol1=%u/%u dol2=%u/%u pending_dol=%u tint=%u nonid_lmuv=%u "
@@ -710,7 +712,8 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
         frame.screen_size[1], target_audit.target_width, target_audit.target_height,
         target_audit.base_width, target_audit.base_height, target_audit.proxy_active ? 1u : 0u,
         target_audit.mrt_mask, target_audit.motion_mrt_active ? 1u : 0u,
-        target_audit.has_depth ? 1 : 0, target_audit.has_stencil ? 1 : 0, frame.stencil_ref,
+        target_audit.has_depth ? 1 : 0, target_audit.has_stencil ? 1 : 0,
+        target_audit.live_depth_func, target_audit.live_depth_enable ? 1u : 0u, frame.stencil_ref,
         target_audit.live_stencil_op_val, target_audit.live_stencil_mask,
         target_audit.live_stencil_write_mask, target_audit.live_stencil_enable ? 1u : 0u,
         frame.default_lm_tint_spec[3], frame.gparam_lm[0], frame.gparam_lm[1], frame.gparam_lm[2],
@@ -781,15 +784,17 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
     }
 
     const u64 rendered_draws = b1l_draws + b2a_draws;
-    const u64 skipped_legacy = StaticMeshRegistry::SnapshotGbufLegacySkippedGlobal();
+    const auto skip_stats = StaticMeshRegistry::SnapshotGbufLegacySkipStatsGlobal();
+    const u64 skipped_tot = skip_stats.cpu1_skipped + skip_stats.rt_skipped;
 
     std::fprintf(
         stderr,
         "[VkGbufMdiPass][%s] frames=%llu (rend=%llu rb=%llu active=%u) tgt_ok=%llu tgt_miss=%llu "
         "fetch_miss=%llu | proxy=%ux%u(on=%u) mrt=0x%x(mv=%u) | "
-        "culled/f=%.1fd (%.1fkIdx) rendered_draws/f=%.1f skipped_legacy/f=%.1f "
-        "[1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | u16=%.1f u32=%.1f] | "
-        "max_bkt=%u ring_waits=%llu\n",
+        "culled/f=%.1fd (%.1fkIdx) rendered_draws/f=%.1f skip_cpu1/f=%.1f skip_rt/f=%.1f "
+        "(skip_tot=%.1f) [1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | "
+        "u16=%.1f u32=%.1f] | rt_diag(hit=%llu miss=%llu pois=%llu nrdy=%llu stl=%llu pm=%llu "
+        "msk=%llu ptr=%llu) | max_bkt=%u ring_waits=%llu\n",
         reason ? reason : "5s", static_cast<unsigned long long>(stats_.frames_culled),
         static_cast<unsigned long long>(stats_.frames_rendered),
         static_cast<unsigned long long>(rb.frames_readback),
@@ -801,11 +806,21 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         stats_.last_motion_mrt ? 1u : 0u, static_cast<double>(tot_draws) / f,
         static_cast<double>(tot_idx) / (f * 1000.0),
         (stats_.frames_rendered > 0u) ? (static_cast<double>(rendered_draws) / f) : 0.0,
-        static_cast<double>(skipped_legacy) / f_tot, static_cast<double>(b1l_draws) / f,
+        static_cast<double>(skip_stats.cpu1_skipped) / f_tot,
+        static_cast<double>(skip_stats.rt_skipped) / f_tot,
+        static_cast<double>(skipped_tot) / f_tot, static_cast<double>(b1l_draws) / f,
         static_cast<double>(near_draws) / f, static_cast<double>(near_idx) / (f * 1000.0),
         static_cast<double>(b2a_draws) / f, static_cast<double>(b2f_draws) / f,
         static_cast<double>(bcut_draws) / f, static_cast<double>(u16_draws) / f,
-        static_cast<double>(u32_draws) / f, rb.max_bucket_draws,
+        static_cast<double>(u32_draws) / f,
+        static_cast<unsigned long long>(skip_stats.rt_diag[0]),
+        static_cast<unsigned long long>(skip_stats.rt_diag[1]),
+        static_cast<unsigned long long>(skip_stats.rt_diag[2]),
+        static_cast<unsigned long long>(skip_stats.rt_diag[3]),
+        static_cast<unsigned long long>(skip_stats.rt_diag[4]),
+        static_cast<unsigned long long>(skip_stats.rt_diag[5]),
+        static_cast<unsigned long long>(skip_stats.rt_diag[6]),
+        static_cast<unsigned long long>(skip_stats.rt_diag[7]), rb.max_bucket_draws,
         static_cast<unsigned long long>(rb.cull_ring_waits));
     std::fflush(stderr);
 }

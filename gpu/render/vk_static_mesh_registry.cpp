@@ -75,7 +75,9 @@ struct GlobalRegistryBridge {
     std::atomic<u64> submeshes_fb_cutout{0};
     std::atomic<u64> submeshes_fb_bone_obj{0};
     std::atomic<u64> rt_mixed_submeshes_skipped{0};
-    std::atomic<u64> gbuf_legacy_draws_skipped{0};
+    std::atomic<u64> gbuf_legacy_cpu1_skipped{0};
+    std::atomic<u64> gbuf_legacy_rt_skipped{0};
+    std::array<std::atomic<u64>, 8> gbuf_rt_skip_diag{};
     std::atomic<bool> gbuf_motion_or_proxy_blocked{false};
     std::array<std::atomic<u64>, 10> fallback_reasons{};
     std::array<std::atomic<u64>, 8> tex_extract_diag{};
@@ -322,14 +324,34 @@ void StaticMeshRegistry::NoteRtMixedSkippedGlobal(u64 skipped_submeshes) noexcep
     }
 }
 
-void StaticMeshRegistry::NoteGbufLegacySkippedGlobal(u64 skipped_draws) noexcept {
-    if (skipped_draws != 0u) {
-        Bridge().gbuf_legacy_draws_skipped.fetch_add(skipped_draws, std::memory_order_relaxed);
+void StaticMeshRegistry::NoteGbufLegacySkippedGlobal(u64 cpu1_skipped, u64 rt_skipped,
+                                                     const u64* diag8) noexcept {
+    auto& b = Bridge();
+    if (cpu1_skipped != 0u) {
+        b.gbuf_legacy_cpu1_skipped.fetch_add(cpu1_skipped, std::memory_order_relaxed);
+    }
+    if (rt_skipped != 0u) {
+        b.gbuf_legacy_rt_skipped.fetch_add(rt_skipped, std::memory_order_relaxed);
+    }
+    if (diag8 != nullptr) {
+        for (size_t i = 0; i < 8u; ++i) {
+            if (diag8[i] != 0u) {
+                b.gbuf_rt_skip_diag[i].fetch_add(diag8[i], std::memory_order_relaxed);
+            }
+        }
     }
 }
 
-u64 StaticMeshRegistry::SnapshotGbufLegacySkippedGlobal() noexcept {
-    return Bridge().gbuf_legacy_draws_skipped.load(std::memory_order_relaxed);
+StaticMeshRegistry::GbufLegacySkipStats
+StaticMeshRegistry::SnapshotGbufLegacySkipStatsGlobal() noexcept {
+    auto& b = Bridge();
+    GbufLegacySkipStats out{};
+    out.cpu1_skipped = b.gbuf_legacy_cpu1_skipped.load(std::memory_order_relaxed);
+    out.rt_skipped = b.gbuf_legacy_rt_skipped.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < 8u; ++i) {
+        out.rt_diag[i] = b.gbuf_rt_skip_diag[i].load(std::memory_order_relaxed);
+    }
+    return out;
 }
 
 void StaticMeshRegistry::SetGbufMotionOrProxyBlockedGlobal(bool blocked) noexcept {

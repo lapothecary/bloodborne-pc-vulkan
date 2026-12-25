@@ -167,9 +167,17 @@ public:
     /// Records count of MixedMdi opaque submeshes skipped on Render Thread (`sub_21cfb30`).
     static void NoteRtMixedSkippedGlobal(u64 skipped_submeshes) noexcept;
 
-    /// Records count of Tier 2 Static G-Buffer legacy submeshes/entities skipped on CPU 1 / RT.
-    static void NoteGbufLegacySkippedGlobal(u64 skipped_draws) noexcept;
-    [[nodiscard]] static u64 SnapshotGbufLegacySkippedGlobal() noexcept;
+    struct GbufLegacySkipStats {
+        u64 cpu1_skipped{0};
+        u64 rt_skipped{0};
+        // [0]=hit, [1]=miss, [2]=poison, [3]=notReady, [4]=stale, [5]=badPassMode, [6]=badMask, [7]=badPtr
+        std::array<u64, 8> rt_diag{};
+    };
+
+    /// Records split Tier 2 Static G-Buffer legacy skip counts (CPU 1 pure + RT mixed) & diag.
+    static void NoteGbufLegacySkippedGlobal(u64 cpu1_skipped, u64 rt_skipped,
+                                            const u64* diag8 = nullptr) noexcept;
+    [[nodiscard]] static GbufLegacySkipStats SnapshotGbufLegacySkipStatsGlobal() noexcept;
 
     /// Runtime CPU 3 -> CPU 1 safety gate: blocks G-Buffer legacy skip whenever 7th-MRT Motion
     /// Vectors (`0xBF`) or `SceneTargets` raster-scaling proxy is active (deferred to Step 3.3).

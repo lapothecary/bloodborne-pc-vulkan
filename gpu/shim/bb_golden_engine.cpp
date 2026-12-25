@@ -644,8 +644,10 @@ int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_skip_enabled() noexcept {
     return 1;
 }
 
-void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_skipped(std::uint64_t skipped_draws) noexcept {
-    Vulkan::StaticMeshRegistry::NoteGbufLegacySkippedGlobal(skipped_draws);
+void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_skipped(std::uint64_t cpu1_skipped,
+                                                    std::uint64_t rt_skipped,
+                                                    const std::uint64_t* diag8) noexcept {
+    Vulkan::StaticMeshRegistry::NoteGbufLegacySkippedGlobal(cpu1_skipped, rt_skipped, diag8);
 }
 
 int GX_SYSV_ABI bb_direct_vk_static_mesh_is_ready(std::uint32_t entity_slot,
