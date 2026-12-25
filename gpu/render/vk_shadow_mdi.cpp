@@ -94,8 +94,8 @@ VkShadowMdiPass::~VkShadowMdiPass() {
         std::fprintf(stderr,
                      "[VkShadowMdiPass][shutdown] batches=%llu (views/b=%.1f) faces=%llu "
                      "(pcss=%llu vsm=%llu csm=%llu u32=%llu) avg_draws_local=%.1f (%.1fk idx) "
-                     "avg_draws_csm=%.1f (%.1fk idx) max_bkt=%u ring_waits=%llu full_hits=%llu "
-                     "tgt_miss=%llu pipes=%zu\n",
+                     "avg_draws_csm=%.1f (%.1fk idx) max_bkt=%u ovf=%llu ring_waits=%llu "
+                     "full_hits=%llu tgt_miss=%llu pipes=%zu\n",
                      static_cast<unsigned long long>(stats_.batches_culled), views_per_batch,
                      static_cast<unsigned long long>(stats_.faces_drawn),
                      static_cast<unsigned long long>(stats_.pcss_faces),
@@ -103,6 +103,7 @@ VkShadowMdiPass::~VkShadowMdiPass() {
                      static_cast<unsigned long long>(stats_.csm_cascades),
                      static_cast<unsigned long long>(stats_.u32_faces_drawn), avg_local,
                      avg_local_kidx, avg_csm, avg_csm_kidx, rb.max_bucket_draws,
+                     static_cast<unsigned long long>(rb.bucket_overflows),
                      static_cast<unsigned long long>(rb.cull_ring_waits),
                      static_cast<unsigned long long>(lsg.load_full_ok),
                      static_cast<unsigned long long>(stats_.target_misses), gfx_pipelines_.size());
@@ -169,8 +170,8 @@ void VkShadowMdiPass::MaybeLogPeriodicStats() {
         std::fprintf(stderr,
                      "[VkShadowMdiPass][5s] batches=%llu (views/b=%.1f) faces=%llu "
                      "(pcss=%llu vsm=%llu csm=%llu u32=%llu) avg_draws_local=%.1f (%.1fk idx) "
-                     "avg_draws_csm=%.1f (%.1fk idx) max_bkt=%u ring_waits=%llu full_hits=%llu "
-                     "tgt_miss=%llu pipes=%zu\n",
+                     "avg_draws_csm=%.1f (%.1fk idx) max_bkt=%u ovf=%llu ring_waits=%llu "
+                     "full_hits=%llu tgt_miss=%llu pipes=%zu\n",
                      static_cast<unsigned long long>(stats_.batches_culled), views_per_batch,
                      static_cast<unsigned long long>(stats_.faces_drawn),
                      static_cast<unsigned long long>(stats_.pcss_faces),
@@ -178,6 +179,7 @@ void VkShadowMdiPass::MaybeLogPeriodicStats() {
                      static_cast<unsigned long long>(stats_.csm_cascades),
                      static_cast<unsigned long long>(stats_.u32_faces_drawn), avg_local,
                      avg_local_kidx, avg_csm, avg_csm_kidx, rb.max_bucket_draws,
+                     static_cast<unsigned long long>(rb.bucket_overflows),
                      static_cast<unsigned long long>(rb.cull_ring_waits),
                      static_cast<unsigned long long>(lsg.load_full_ok),
                      static_cast<unsigned long long>(stats_.target_misses), gfx_pipelines_.size());

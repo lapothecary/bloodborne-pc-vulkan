@@ -80,6 +80,7 @@ struct ShadowMdiCullReadbackStats {
     u64 csm_indices_sum = 0;
     u64 csm_views_sum = 0;
     u32 max_bucket_draws = 0;
+    u64 bucket_overflows = 0;
     u64 cull_ring_waits = 0;
 };
 
@@ -118,6 +119,7 @@ struct GbufMdiCullReadbackStats {
     std::array<u64, kNumGbufMdiBuckets> bucket_draws_sum{};
     std::array<u64, kNumGbufMdiBuckets> bucket_indices_sum{};
     u32 max_bucket_draws{0};
+    u64 bucket_overflows{0};
     u64 cull_ring_waits{0};
 };
 
@@ -595,17 +597,21 @@ private:
     std::vector<GpuStaticMeshHot> cpu_meshes_hot_;
     std::vector<GpuStaticMeshCold> cpu_meshes_cold_;
     std::vector<MeshCpuMeta> mesh_meta_;
-    std::vector<u32> free_mesh_ids_;
+    GpuQuarantinePool<u32> mesh_slot_pool_;
     std::unordered_map<MeshDedupKey, u32, MeshDedupHash> mesh_dedup_;
 
     std::vector<GpuStaticInstance> cpu_instances_;
     std::vector<InstanceCpuMeta> instance_meta_;
-    std::vector<u32> free_instance_ids_;
+    GpuQuarantinePool<u32> inst_slot_pool_;
+    GpuQuarantinePool<std::pair<u32, u32>> entity_slot_quarantine_;
     std::vector<std::vector<u32>> entity_to_instances_;
     std::vector<u32> entity_gen_cpu3_;
+    std::vector<u32> entity_draw_group_;
+    std::vector<std::vector<u32>> entity_mat_ids_;
+    std::unordered_map<u32, std::vector<u32>> mat_id_to_eslots_;
     std::vector<std::pair<u32, u32>> pending_ready_entities_;
 
-    std::vector<GpuDrawGroupEntry> cpu_draw_groups_;
+    StaticDrawGroupTable draw_groups_;
     std::vector<GpuStaticEntityGbufCold> cpu_entity_gbuf_cold_; // Lazy: 0 B when BB_GPU_GBUF_MDI == 0
     EntityDolSlotTracker entity_dol_tracker_;
     MapEntityFingerprintIndex map_fp_index_;
@@ -613,17 +619,15 @@ private:
     std::vector<u32> scratch_retired_mat_ids_;
     std::vector<BindlessTexLookupKey> scratch_retired_ext_keys_;
     std::vector<u32> scratch_retired_dol_eslots_;
+    std::vector<u32> scratch_dirty_eslots_;
+    std::vector<u32> scratch_entity_state_l1_;
     std::deque<PendingRegItem> deferred_regs_;
 
-    // Dirty upload range watermarks (reset after each `UploadDirtySsboRanges()`).
-    u32 dirty_mesh_min_{UINT32_MAX};
-    u32 dirty_mesh_max_{0};
-    u32 dirty_inst_min_{UINT32_MAX};
-    u32 dirty_inst_max_{0};
-    u32 dirty_dg_min_{UINT32_MAX};
-    u32 dirty_dg_max_{0};
-    u32 dirty_entity_gbuf_min_{UINT32_MAX};
-    u32 dirty_entity_gbuf_max_{0};
+    // Page-granular dirty bitsets (`64` elements/page) for SSBO dirty-run coalescing (P1-10).
+    DirtyPageBitset<kMaxStaticMeshes, 64u> dirty_mesh_pages_{};
+    DirtyPageBitset<kMaxStaticInstances, 64u> dirty_inst_pages_{};
+    DirtyPageBitset<kMaxStaticDrawGroups, 64u> dirty_dg_pages_{};
+    DirtyPageBitset<kMaxStaticMeshEntities, 64u> dirty_entity_gbuf_pages_{};
 
     u32 mesh_high_water_{0};
     u32 instance_high_water_{0};

@@ -34,14 +34,6 @@ struct GbufCullPushConstants {
 };
 static_assert(sizeof(GbufCullPushConstants) == 16u);
 
-struct GbufDrawPushConstants {
-    u32 bucket_flags;
-    u32 pad0;
-    u32 pad1;
-    u32 pad2;
-};
-static_assert(sizeof(GbufDrawPushConstants) == 16u);
-
 std::mutex g_gbuf_mdi_inst_mutex;
 VkGbufMdiPass* g_gbuf_mdi_active = nullptr;
 
@@ -234,16 +226,11 @@ bool VkGbufMdiPass::EnsurePipelines() {
             *gfx_set1_empty_dsl_,
             bindless.SetLayout(),
         };
-        const vk::PushConstantRange gfx_pc{
-            .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-            .offset = 0u,
-            .size = sizeof(GbufDrawPushConstants),
-        };
         auto [rpl, pl] = dev.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo{
             .setLayoutCount = static_cast<u32>(set_layouts.size()),
             .pSetLayouts = set_layouts.data(),
-            .pushConstantRangeCount = 1u,
-            .pPushConstantRanges = &gfx_pc,
+            .pushConstantRangeCount = 0u,
+            .pPushConstantRanges = nullptr,
         });
         if (rpl != vk::Result::eSuccess) {
             return false;
@@ -429,6 +416,23 @@ bool VkGbufMdiPass::EnsureGraphicsPipelines(const std::array<vk::Format, 6>& col
         return false;
     }
 
+    // P0-3: Defer destruction of replaced pipelines until in-flight frames retire
+    // (closes VUID-vkDestroyPipeline-pipeline-00765 on format/target transitions).
+    const std::array<vk::Pipeline, 4> old_pipes = {
+        gfx_pipe_1l_back_.release(),
+        gfx_pipe_1l_none_.release(),
+        gfx_pipe_2l_alb_back_.release(),
+        gfx_pipe_2l_alb_none_.release(),
+    };
+    if (old_pipes[0] || old_pipes[1] || old_pipes[2] || old_pipes[3]) {
+        scheduler.DeferOperation([dev, old_pipes]() {
+            for (vk::Pipeline p : old_pipes) {
+                if (p) {
+                    dev.destroyPipeline(p);
+                }
+            }
+        });
+    }
     gfx_pipe_1l_back_ = std::move(p1b);
     gfx_pipe_1l_none_ = std::move(p1n);
     gfx_pipe_2l_alb_back_ = std::move(p2b);
@@ -454,10 +458,12 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         return false;
     }
 
+    const bool bisect_on =
+        BbSettings::Get().dbg_gbuf_mdi_bisect_enable.load(std::memory_order_relaxed);
     if (!scratch_live_mat_ids_) {
         scratch_live_mat_ids_ = std::make_unique<u8[]>(kMaxStaticMeshEntities);
     }
-    if (!scratch_live_mat_srcs_) {
+    if (bisect_on && !scratch_live_mat_srcs_) {
         scratch_live_mat_srcs_ = std::make_unique<u8[]>(kMaxStaticMeshEntities);
     }
     GbufMdiFrameSubmit frame{};
@@ -465,7 +471,7 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     GbufLiveMatIdAudit lset_audit{};
     if (!registry.TryFetchGbufFrame(frame_id, frame, scratch_live_mat_ids_.get(),
                                     kMaxStaticMeshEntities, &live_mat_count, &lset_audit,
-                                    scratch_live_mat_srcs_.get())) {
+                                    bisect_on ? scratch_live_mat_srcs_.get() : nullptr)) {
         ++stats_.frame_fetch_misses;
         MaybeLogPeriodicStats();
         return false;
@@ -815,11 +821,6 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             const std::array<vk::DescriptorSet, 2> sets12 = {gfx_set1_empty_set, bindless_set2};
             cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, gfx_layout, 1u, sets12, {});
 
-            const GbufDrawPushConstants dpc{0u, 0u, 0u, 0u};
-            cmdbuf.pushConstants(
-                gfx_layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-                0u, sizeof(dpc), &dpc);
-
             auto issue_bucket = [&](u32 bucket_id) {
                 const u64 cmd_off =
                     static_cast<u64>(bucket_id) * max_draws * sizeof(GpuIndirectDrawCmd);
@@ -828,31 +829,39 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                                                 cnt_off, max_draws, sizeof(GpuIndirectDrawCmd));
             };
 
-            // 1. u16 MegaIB: Near Early-Z (< 16 m) 1L CullBack FIRST -> Far 1L -> 2LAlb
-            if (mega_u16) {
-                cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_back);
-                issue_bucket(16u); // Near < 16 m Early-Z occluders first!
-                issue_bucket(0u);  // Far u16 1L CullBack
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_none);
-                issue_bucket(1u);  // u16 1L CullNone
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_back);
-                issue_bucket(2u);  // u16 2LAlb CullBack
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_none);
-                issue_bucket(3u);  // u16 2LAlb CullNone
-            }
-
-            // 2. u32 MegaIB: 1L -> 2LAlb (skipped completely when 0 u32 meshes are loaded)
-            if (has_u32) {
-                cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_back);
-                issue_bucket(8u);  // u32 1L CullBack
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_none);
-                issue_bucket(9u);  // u32 1L CullNone
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_back);
-                issue_bucket(10u); // u32 2LAlb CullBack
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_none);
-                issue_bucket(11u); // u32 2LAlb CullNone
+            // Group draws by PSO (strictly 4 vkCmdBindPipeline calls instead of 8), switching only
+            // between u16/u32 MegaIB inside each PSO when u32 meshes are live; Near < 16 m Early-Z
+            // bucket 16 always goes first.
+            if (!has_u32) {
+                if (mega_u16) {
+                    cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_back);
+                    issue_bucket(16u); // Near < 16 m Early-Z occluders first!
+                    issue_bucket(0u);  // Far u16 1L CullBack
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_1l_none);
+                    issue_bucket(1u);  // u16 1L CullNone
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_back);
+                    issue_bucket(2u);  // u16 2LAlb CullBack
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, p_2l_none);
+                    issue_bucket(3u);  // u16 2LAlb CullNone
+                }
+            } else {
+                auto draw_pso_pair = [&](vk::Pipeline pipe, bool has_near, u32 b_u16, u32 b_u32) {
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe);
+                    if (mega_u16) {
+                        cmdbuf.bindIndexBuffer(mega_u16, 0u, vk::IndexType::eUint16);
+                        if (has_near) {
+                            issue_bucket(16u);
+                        }
+                        issue_bucket(b_u16);
+                    }
+                    cmdbuf.bindIndexBuffer(mega_u32, 0u, vk::IndexType::eUint32);
+                    issue_bucket(b_u32);
+                };
+                draw_pso_pair(p_1l_back, /*has_near=*/true, 0u, 8u);
+                draw_pso_pair(p_1l_none, /*has_near=*/false, 1u, 9u);
+                draw_pso_pair(p_2l_back, /*has_near=*/false, 2u, 10u);
+                draw_pso_pair(p_2l_none, /*has_near=*/false, 3u, 11u);
             }
         });
         scheduler.EndRendering();
@@ -869,9 +878,11 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
 }
 
 void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& frame,
-                                   const GbufMdiTargetAudit& target_audit) {
-    const auto ec = registry.SnapshotEntityGbufColdAudit();
-    const auto mc = bindless.SnapshotMaterialCbAudit();
+                                   const GbufMdiTargetAudit& target_audit,
+                                   const EntityGbufColdAuditSample* pre_ec,
+                                   const BindlessMaterialCbAuditSample* pre_mc) {
+    const auto ec = pre_ec ? *pre_ec : registry.SnapshotEntityGbufColdAudit();
+    const auto mc = pre_mc ? *pre_mc : bindless.SnapshotMaterialCbAudit();
     const auto skip_stats = StaticMeshRegistry::SnapshotGbufLegacySkipStatsGlobal();
     const auto tex_probe = StaticMeshRegistry::SnapshotLegacyGbufTexProbeGlobal();
 
@@ -986,7 +997,7 @@ void VkGbufMdiPass::MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
             return;
         }
         cb_audit_logged_ = true;
-        LogCbAuditLine("cb_audit", frame, target_audit);
+        LogCbAuditLine("cb_audit", frame, target_audit, &ec, &mc);
         return;
     }
 
@@ -1085,7 +1096,7 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         "(skip_tot=%.1f) [1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | "
         "u16=%.1f u32=%.1f] | lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | "
         "rt_diag(hit=%llu miss=%llu pois=%llu nrdy=%llu stl=%llu pm=%llu "
-        "msk=%llu ptr=%llu) | ph_ents=%llu(tot=%llu resync=%llu dup_evicted=%llu) | max_bkt=%u ring_waits=%llu\n",
+        "msk=%llu ptr=%llu) | ph_ents=%llu(tot=%llu resync=%llu dup_evicted=%llu) | max_bkt=%u ovf=%llu ring_waits=%llu\n",
         reason ? reason : "5s", static_cast<unsigned long long>(stats_.frames_culled),
         static_cast<unsigned long long>(stats_.frames_rendered),
         static_cast<unsigned long long>(rb.frames_readback),
@@ -1118,6 +1129,7 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         static_cast<unsigned long long>(skip_stats.placeholder_total),
         static_cast<unsigned long long>(skip_stats.placeholder_resynced),
         static_cast<unsigned long long>(registry.DupEntitiesEvicted()), rb.max_bucket_draws,
+        static_cast<unsigned long long>(rb.bucket_overflows),
         static_cast<unsigned long long>(rb.cull_ring_waits));
     std::fflush(stderr);
 }

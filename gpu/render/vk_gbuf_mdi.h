@@ -8,7 +8,7 @@
 //   - Set 2: BindlessRegistry (`texture2D[]`, `sampler[]`, `GpuMaterialEntry[]`).
 //
 // Step 3.2 (Phase B — Active 1L + 2LAlb + Near Early-Z < 16 m):
-//   - Runs `gbuf_cull.comp` into the 4-slot ring + zero-stall readback of all 17 buckets.
+//   - Runs `gbuf_cull.comp` into the 8-slot ring + zero-stall readback of all 17 buckets.
 //   - When `BB_GPU_GBUF_MDI == 1` (and not Force-Legacy A/B, not 7-MRT MotionVectors `0xBF`, not
 //     `SceneTargets` proxy): renders buckets `{16 (Near < 16m), 0, 1, 2, 3}` (u16 MegaIB) and
 //     `{8, 9, 10, 11}` (u32 MegaIB) directly into the live 6-MRT G-Buffer + D32S8 Depth/Stencil
@@ -27,6 +27,7 @@
 namespace Vulkan {
 
 class BindlessRegistry;
+struct BindlessMaterialCbAuditSample;
 class Instance;
 class Runtime;
 class Scheduler;
@@ -129,7 +130,9 @@ private:
     void MaybeLogCbAuditOnce(const GbufMdiFrameSubmit& frame,
                              const GbufMdiTargetAudit& target_audit);
     void LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& frame,
-                        const GbufMdiTargetAudit& target_audit);
+                        const GbufMdiTargetAudit& target_audit,
+                        const EntityGbufColdAuditSample* pre_ec = nullptr,
+                        const BindlessMaterialCbAuditSample* pre_mc = nullptr);
     void MaybeLogLegacyTexProbeOnce();
     void MaybeLogPeriodicStats();
     void LogSummary(const char* reason);

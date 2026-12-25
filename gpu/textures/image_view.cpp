@@ -217,29 +217,33 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         !(aspect & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil));
     if (bindless_eligible) {
         const bool is_srgb = IsVkFormatSrgb(create_info.format);
+        bindless_vk_format = create_info.format;
+        bindless_is_srgb = is_srgb;
         // Only exclude genuine GPU render/depth/storage targets (`IsBindlessGpuRenderTarget()`).
-        // Do NOT filter on `eColorAttachment` (set on all non-BC textures) and do NOT exclude
-        // CPU->GPU streamed textures (`CpuUploadedTex` from `DirectUploadTextureSubresource`).
+        // P0-5: Do NOT consume Set 2 descriptor slots for transient/RT-only views (if an image is
+        // later promoted via `MarkDirectImmutableAsset` / `PromoteBindlessFromGpuRt`, the view is
+        // registered on-demand there). Do NOT filter on `eColorAttachment` (set on non-BC assets).
         const bool is_gpu_rt = image.IsBindlessGpuRenderTarget();
-        const u32 guest_levels = std::max(1u, image.info.resources.levels);
-        const bool is_full_mip =
-            (info.range.base.level == 0u && info.range.extent.levels >= guest_levels);
-        const bool covers_tail =
-            (info.range.base.level + info.range.extent.levels >= guest_levels);
-        // Exclude transient 1-mip blit/RT views from the `(guest_addr, is_srgb)` lookup index;
-        // prioritize full mip-chains (priority 2) over mip-skipped Texture Quality views (1).
-        const bool lookup_eligible =
-            !is_gpu_rt &&
-            (is_full_mip || (covers_tail && info.range.extent.levels >= 2u) || guest_levels <= 1u);
-        const u8 lookup_priority = is_full_mip ? u8{2u} : u8{1u};
+        if (!is_gpu_rt) {
+            const u32 guest_levels = std::max(1u, image.info.resources.levels);
+            const bool is_full_mip =
+                (info.range.base.level == 0u && info.range.extent.levels >= guest_levels);
+            const bool covers_tail =
+                (info.range.base.level + info.range.extent.levels >= guest_levels);
+            // Exclude transient 1-mip blit views from `(guest_addr, is_srgb)` lookup; prioritize
+            // full mip-chains (priority 2) over mip-skipped Texture Quality views (1).
+            const bool lookup_eligible =
+                is_full_mip || (covers_tail && info.range.extent.levels >= 2u) ||
+                guest_levels <= 1u;
+            const u8 lookup_priority = is_full_mip ? u8{2u} : u8{1u};
 
-        bindless_tex_slot = Vulkan::BindlessRegistry::RegisterSampledImageViewGlobal(
-            *image_view, image.info.guest_address, is_srgb, lookup_eligible, lookup_priority,
-            image.info.size.width, image.info.size.height, static_cast<u32>(create_info.format),
-            is_gpu_rt);
-        if (bindless_tex_slot != Vulkan::kInvalidBindlessSlot) {
-            bindless_guest_addr = lookup_eligible ? image.info.guest_address : 0;
-            bindless_is_srgb = is_srgb;
+            bindless_tex_slot = Vulkan::BindlessRegistry::RegisterSampledImageViewGlobal(
+                *image_view, image.info.guest_address, is_srgb, lookup_eligible, lookup_priority,
+                image.info.size.width, image.info.size.height,
+                static_cast<u32>(create_info.format), /*is_gpu_rt=*/false);
+            if (bindless_tex_slot != Vulkan::kInvalidBindlessSlot) {
+                bindless_guest_addr = lookup_eligible ? image.info.guest_address : 0;
+            }
         }
     }
 }
@@ -255,8 +259,13 @@ void ImageView::DetachBindlessEarly() noexcept {
 }
 
 void ImageView::PromoteBindlessFromGpuRt(const Image& image) noexcept {
-    if (bindless_tex_slot == Vulkan::kInvalidBindlessSlot || image.info.guest_address == 0 ||
-        image.IsBindlessGpuRenderTarget()) {
+    if (!image_view || image.info.guest_address == 0 || image.IsBindlessGpuRenderTarget()) {
+        return;
+    }
+    const bool bindless_eligible =
+        (info.type == Gcn::ImageType::Color2D) && !info.is_storage &&
+        bool(image.usage_flags & vk::ImageUsageFlagBits::eSampled) && !image.info.props.is_depth;
+    if (!bindless_eligible) {
         return;
     }
     const u32 guest_levels = std::max(1u, image.info.resources.levels);
@@ -270,6 +279,21 @@ void ImageView::PromoteBindlessFromGpuRt(const Image& image) noexcept {
         return;
     }
     const u8 lookup_priority = is_full_mip ? u8{2u} : u8{1u};
+    if (bindless_tex_slot == Vulkan::kInvalidBindlessSlot) {
+        const vk::Format fmt =
+            (bindless_vk_format != vk::Format::eUndefined) ? bindless_vk_format : info.format;
+        const bool is_srgb = IsVkFormatSrgb(fmt);
+        bindless_vk_format = fmt;
+        bindless_is_srgb = is_srgb;
+        bindless_tex_slot = Vulkan::BindlessRegistry::RegisterSampledImageViewGlobal(
+            *image_view, image.info.guest_address, is_srgb, /*lookup_eligible=*/true,
+            lookup_priority, image.info.size.width, image.info.size.height,
+            static_cast<u32>(fmt), /*is_gpu_rt=*/false);
+        if (bindless_tex_slot != Vulkan::kInvalidBindlessSlot) {
+            bindless_guest_addr = image.info.guest_address;
+        }
+        return;
+    }
     if (Vulkan::BindlessRegistry::PromoteSlotFromGpuRtGlobal(
             bindless_tex_slot, image.info.guest_address, bindless_is_srgb, lookup_priority)) {
         bindless_guest_addr = image.info.guest_address;
@@ -279,9 +303,10 @@ void ImageView::PromoteBindlessFromGpuRt(const Image& image) noexcept {
 ImageView::ImageView(ImageView&& other) noexcept
     : info{other.info}, image_view{std::move(other.image_view)},
       bindless_tex_slot{other.bindless_tex_slot}, bindless_guest_addr{other.bindless_guest_addr},
-      bindless_is_srgb{other.bindless_is_srgb} {
+      bindless_vk_format{other.bindless_vk_format}, bindless_is_srgb{other.bindless_is_srgb} {
     other.bindless_tex_slot = Vulkan::kInvalidBindlessSlot;
     other.bindless_guest_addr = 0;
+    other.bindless_vk_format = vk::Format::eUndefined;
     other.bindless_is_srgb = false;
 }
 
@@ -292,9 +317,11 @@ ImageView& ImageView::operator=(ImageView&& other) noexcept {
         image_view = std::move(other.image_view);
         bindless_tex_slot = other.bindless_tex_slot;
         bindless_guest_addr = other.bindless_guest_addr;
+        bindless_vk_format = other.bindless_vk_format;
         bindless_is_srgb = other.bindless_is_srgb;
         other.bindless_tex_slot = Vulkan::kInvalidBindlessSlot;
         other.bindless_guest_addr = 0;
+        other.bindless_vk_format = vk::Format::eUndefined;
         other.bindless_is_srgb = false;
     }
     return *this;

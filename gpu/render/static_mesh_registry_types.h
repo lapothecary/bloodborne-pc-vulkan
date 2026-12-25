@@ -924,4 +924,292 @@ private:
     std::unordered_map<uint64_t, std::vector<uint32_t>> hash_to_slots_;
 };
 
+// ============================================================================
+// Pure CPU Helpers for Wave 0 Hardening (P0-2, P0-5, P1-8, P1-9, P1-10)
+// ============================================================================
+
+/// Generic GPU-timeline quarantined slot pool (`inst_id`, `mesh_id`, `(entity_slot, gen)`).
+/// Guarantees freed slots are NEVER reused before `is_free(retire_tick)` confirms GPU completion.
+template <typename T>
+class GpuQuarantinePool {
+public:
+    struct Entry {
+        T value{};
+        uint64_t retire_tick{0};
+    };
+
+    void Clear() noexcept {
+        free_list_.clear();
+        quarantined_.clear();
+    }
+
+    void DeferFree(const T& value, uint64_t retire_tick) {
+        quarantined_.push_back(Entry{value, retire_tick});
+    }
+
+    template <typename IsFreeFn>
+    size_t ReclaimCompleted(IsFreeFn&& is_free) {
+        size_t reclaimed = 0u;
+        while (!quarantined_.empty() && is_free(quarantined_.front().retire_tick)) {
+            free_list_.push_back(quarantined_.front().value);
+            quarantined_.pop_front();
+            ++reclaimed;
+        }
+        return reclaimed;
+    }
+
+    template <typename IsFreeFn, typename OnReclaimFn>
+    size_t ReclaimCompletedEach(IsFreeFn&& is_free, OnReclaimFn&& on_reclaim) {
+        size_t reclaimed = 0u;
+        while (!quarantined_.empty() && is_free(quarantined_.front().retire_tick)) {
+            on_reclaim(quarantined_.front().value);
+            quarantined_.pop_front();
+            ++reclaimed;
+        }
+        return reclaimed;
+    }
+
+    [[nodiscard]] bool TryPop(T& out) noexcept {
+        if (free_list_.empty()) {
+            return false;
+        }
+        out = free_list_.back();
+        free_list_.pop_back();
+        return true;
+    }
+
+    [[nodiscard]] size_t FreeCount() const noexcept { return free_list_.size(); }
+    [[nodiscard]] size_t QuarantinedCount() const noexcept { return quarantined_.size(); }
+
+private:
+    std::vector<T> free_list_;
+    std::deque<Entry> quarantined_;
+};
+
+/// O(1) refcounted draw-group table with GPU-timeline quarantine GC (slot 0 permanently reserved
+/// for canonical `0xFFFFFFFF` always-visible fallback).
+struct DrawGroupKey {
+    std::array<uint32_t, 8> words{};
+    bool operator==(const DrawGroupKey& o) const noexcept = default;
+};
+
+struct DrawGroupKeyHash {
+    size_t operator()(const DrawGroupKey& k) const noexcept {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (uint32_t w : k.words) {
+            h ^= static_cast<uint64_t>(w);
+            h *= 0x100000001b3ULL;
+        }
+        return static_cast<size_t>(h ^ (h >> 33u));
+    }
+};
+
+class StaticDrawGroupTable {
+public:
+    void Reset(uint32_t capacity = kMaxStaticDrawGroups) {
+        capacity_ = std::max<uint32_t>(1u, capacity);
+        entries_.assign(capacity_, GpuDrawGroupEntry{});
+        refcounts_.assign(capacity_, 0u);
+        key_to_slot_.clear();
+        pool_.Clear();
+        high_water_ = 1u;
+        live_count_ = 1u;
+        entries_[0] = GpuDrawGroupEntry{};
+        refcounts_[0] = UINT32_MAX;
+        DrawGroupKey k0{};
+        k0.words.fill(0xFFFFFFFFu);
+        key_to_slot_.emplace(k0, 0u);
+    }
+
+    uint32_t Acquire(const uint32_t (&words)[8], uint32_t& out_dirty_slot) {
+        out_dirty_slot = UINT32_MAX;
+        if (capacity_ == 0u) {
+            Reset(kMaxStaticDrawGroups);
+        }
+        DrawGroupKey key{};
+        std::memcpy(key.words.data(), words, sizeof(words));
+        if (auto it = key_to_slot_.find(key); it != key_to_slot_.end()) {
+            const uint32_t slot = it->second;
+            if (slot != 0u) {
+                ++refcounts_[slot];
+            }
+            return slot;
+        }
+        uint32_t slot = UINT32_MAX;
+        if (!pool_.TryPop(slot)) {
+            if (high_water_ < capacity_) {
+                slot = high_water_++;
+            } else {
+                return 0u; // Safe always-visible fallback if saturated
+            }
+        }
+        std::memcpy(entries_[slot].words, words, sizeof(words));
+        refcounts_[slot] = 1u;
+        key_to_slot_.emplace(key, slot);
+        ++live_count_;
+        out_dirty_slot = slot;
+        return slot;
+    }
+
+    void Release(uint32_t slot, uint64_t retire_tick) {
+        if (slot == 0u || slot >= high_water_ || refcounts_[slot] == 0u) {
+            return;
+        }
+        --refcounts_[slot];
+        if (refcounts_[slot] == 0u) {
+            DrawGroupKey key{};
+            std::memcpy(key.words.data(), entries_[slot].words, sizeof(key.words));
+            key_to_slot_.erase(key);
+            if (live_count_ > 1u) {
+                --live_count_;
+            }
+            pool_.DeferFree(slot, retire_tick);
+        }
+    }
+
+    template <typename IsFreeFn>
+    size_t ReclaimCompleted(IsFreeFn&& is_free) {
+        return pool_.ReclaimCompleted(std::forward<IsFreeFn>(is_free));
+    }
+
+    [[nodiscard]] const GpuDrawGroupEntry* Data() const noexcept { return entries_.data(); }
+    [[nodiscard]] const GpuDrawGroupEntry& At(uint32_t slot) const noexcept {
+        return entries_[slot];
+    }
+    [[nodiscard]] uint32_t HighWater() const noexcept { return high_water_; }
+    [[nodiscard]] uint32_t LiveCount() const noexcept { return live_count_; }
+    [[nodiscard]] uint32_t Capacity() const noexcept { return capacity_; }
+    [[nodiscard]] size_t QuarantinedCount() const noexcept { return pool_.QuarantinedCount(); }
+
+private:
+    uint32_t capacity_{0};
+    uint32_t high_water_{0};
+    uint32_t live_count_{0};
+    std::vector<GpuDrawGroupEntry> entries_;
+    std::vector<uint32_t> refcounts_;
+    std::unordered_map<DrawGroupKey, uint32_t, DrawGroupKeyHash> key_to_slot_;
+    GpuQuarantinePool<uint32_t> pool_;
+};
+
+/// Page-granular dirty bitset (`PageSize = 64` elements/page) for SSBO dirty-run coalescing.
+/// Eliminates `[min, max)` gap inflation when recycling low slots while allocating high slots.
+template <uint32_t MaxElements, uint32_t PageSize = 64u>
+class DirtyPageBitset {
+public:
+    static constexpr uint32_t kNumPages = (MaxElements + PageSize - 1u) / PageSize;
+    static constexpr uint32_t kNumWords = (kNumPages + 63u) / 64u;
+
+    void Clear() noexcept {
+        words_.fill(0ULL);
+        any_dirty_ = false;
+    }
+
+    void MarkElement(uint32_t idx) noexcept {
+        if (idx >= MaxElements) {
+            return;
+        }
+        const uint32_t page = idx / PageSize;
+        words_[page >> 6u] |= (1ULL << (page & 63u));
+        any_dirty_ = true;
+    }
+
+    void MarkRange(uint32_t lo, uint32_t hi) noexcept {
+        if (lo >= hi || lo >= MaxElements) {
+            return;
+        }
+        const uint32_t clamped_hi = std::min<uint32_t>(hi, MaxElements);
+        const uint32_t p0 = lo / PageSize;
+        const uint32_t p1 = (clamped_hi - 1u) / PageSize;
+        for (uint32_t p = p0; p <= p1; ++p) {
+            words_[p >> 6u] |= (1ULL << (p & 63u));
+        }
+        any_dirty_ = true;
+    }
+
+    [[nodiscard]] bool HasAny() const noexcept { return any_dirty_; }
+
+    /// Pops the lowest contiguous dirty page run fitting within `max_elements_budget` and clamped
+    /// to `total_limit`. Returns false if no dirty pages remain or budget < PageSize (partial page).
+    bool PopNextRun(uint32_t max_elements_budget, uint32_t total_limit, uint32_t& out_start,
+                    uint32_t& out_count) noexcept {
+        out_start = 0u;
+        out_count = 0u;
+        if (!any_dirty_ || total_limit == 0u || max_elements_budget == 0u) {
+            return false;
+        }
+        const uint32_t limit = std::min<uint32_t>(total_limit, MaxElements);
+        uint32_t first_page = UINT32_MAX;
+        for (uint32_t w = 0u; w < kNumWords; ++w) {
+            if (words_[w] != 0ULL) {
+                first_page = (w << 6u) | static_cast<uint32_t>(__builtin_ctzll(words_[w]));
+                break;
+            }
+        }
+        if (first_page == UINT32_MAX) {
+            any_dirty_ = false;
+            return false;
+        }
+        const uint32_t start_elem = first_page * PageSize;
+        if (start_elem >= limit) {
+            // Clear stale dirty bits past `limit`.
+            for (uint32_t p = first_page; p < kNumPages; ++p) {
+                words_[p >> 6u] &= ~(1ULL << (p & 63u));
+            }
+            RecomputeAnyDirty();
+            return false;
+        }
+        const uint32_t first_page_elems = std::min<uint32_t>(PageSize, limit - start_elem);
+        if (max_elements_budget < first_page_elems) {
+            return false; // Caller staging buffer too small for even 1 dirty page; defer to next tick
+        }
+        uint32_t end_elem = start_elem + first_page_elems;
+        words_[first_page >> 6u] &= ~(1ULL << (first_page & 63u));
+
+        for (uint32_t p = first_page + 1u; p < kNumPages && end_elem < limit; ++p) {
+            if ((words_[p >> 6u] & (1ULL << (p & 63u))) == 0ULL) {
+                break;
+            }
+            const uint32_t next_elems = std::min<uint32_t>(PageSize, limit - end_elem);
+            if ((end_elem - start_elem) + next_elems > max_elements_budget) {
+                break;
+            }
+            words_[p >> 6u] &= ~(1ULL << (p & 63u));
+            end_elem += next_elems;
+        }
+        RecomputeAnyDirty();
+        out_start = start_elem;
+        out_count = end_elem - start_elem;
+        return out_count > 0u;
+    }
+
+private:
+    void RecomputeAnyDirty() noexcept {
+        uint64_t acc = 0ULL;
+        for (uint64_t w : words_) {
+            acc |= w;
+        }
+        any_dirty_ = (acc != 0ULL);
+    }
+
+    std::array<uint64_t, kNumWords> words_{};
+    bool any_dirty_{false};
+};
+
+/// P1-9: Counts bucket overflow strictly BEFORE clamping GPU draw count to `max_draws`.
+[[nodiscard]] constexpr uint32_t ClampBucketDrawCount(uint32_t raw_count, uint32_t max_draws,
+                                                      uint64_t& out_overflows) noexcept {
+    if (raw_count > max_draws) {
+        ++out_overflows;
+        return max_draws;
+    }
+    return raw_count;
+}
+
+/// P0-5: Hard overflow contract — a G-Buffer-eligible submesh whose Bindless material allocation
+/// failed (`material_id == 0`) MUST NOT publish `entity_ready_gen` (keeps geometry safely in Legacy).
+[[nodiscard]] constexpr bool IsGbufSubmeshMaterialValid(bool bindless_on, uint8_t pso_bucket_id,
+                                                        uint32_t material_id) noexcept {
+    return !(bindless_on && pso_bucket_id != 0u && material_id == 0u);
+}
+
 } // namespace Vulkan

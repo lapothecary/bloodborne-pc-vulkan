@@ -2823,17 +2823,22 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
             shadow_mdi_pass->NoteTargetMiss();
             return;
         }
-        (void)shadow_mdi_pass->ExecuteCsmCascade(args.batch_id, args.view_idx, cascade_idx,
-                                                 depth_img);
-        begin_memo.valid = false;
-        native_stage_a_pass.valid = false;
-        native_stage_a_pass.has_dyn = false;
-        if (native_consumer) {
-            native_consumer->InvalidatePass();
+        if (shadow_mdi_pass->ExecuteCsmCascade(args.batch_id, args.view_idx, cascade_idx,
+                                               depth_img)) {
+            begin_memo.valid = false;
+            prepared_pass.valid = false;
+            native_stage_a_pass.valid = false;
+            native_stage_a_pass.has_dyn = false;
+            bound_graphics_epoch = 0;
+            bound_graphics_pipeline = nullptr;
+            bound_bucket_pipeline.fill(nullptr);
+            bound_bucket_epoch.fill(0);
+            scheduler.BumpDescriptorStateEpoch();
+            scheduler.GetDynamicState().Invalidate();
+            if (native_consumer) {
+                native_consumer->InvalidatePass();
+            }
         }
-        bound_graphics_epoch = 0;
-        bound_bucket_pipeline.fill(nullptr);
-        bound_bucket_epoch.fill(0);
         return;
     }
 
@@ -2858,18 +2863,22 @@ void Rasterizer::DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& ar
     auto& color_img = texture_cache.GetImage(c_tgt.id);
     auto& depth_img = texture_cache.GetImage(d_tgt.id);
     const bool is_pcss = BbSettings::EffectiveDynamicShadowsMode() >= 2;
-    (void)shadow_mdi_pass->ExecuteLocalShadowFace(args.batch_id, args.view_idx, args.dim, color_img,
-                                                  c_tgt.layer, depth_img, d_tgt.layer, is_pcss);
-
-    begin_memo.valid = false;
-    native_stage_a_pass.valid = false;
-    native_stage_a_pass.has_dyn = false;
-    if (native_consumer) {
-        native_consumer->InvalidatePass();
+    if (shadow_mdi_pass->ExecuteLocalShadowFace(args.batch_id, args.view_idx, args.dim, color_img,
+                                                c_tgt.layer, depth_img, d_tgt.layer, is_pcss)) {
+        begin_memo.valid = false;
+        prepared_pass.valid = false;
+        native_stage_a_pass.valid = false;
+        native_stage_a_pass.has_dyn = false;
+        bound_graphics_epoch = 0;
+        bound_graphics_pipeline = nullptr;
+        bound_bucket_pipeline.fill(nullptr);
+        bound_bucket_epoch.fill(0);
+        scheduler.BumpDescriptorStateEpoch();
+        scheduler.GetDynamicState().Invalidate();
+        if (native_consumer) {
+            native_consumer->InvalidatePass();
+        }
     }
-    bound_graphics_epoch = 0;
-    bound_bucket_pipeline.fill(nullptr);
-    bound_bucket_epoch.fill(0);
 }
 
 void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) {
@@ -3023,9 +3032,15 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     std::array<VideoCore::Image*, 6> resolved_color_imgs{};
     std::array<VideoCore::Image::BackingImage::PendingClear, 6> saved_color_clears{};
     std::array<bool, 6> folded_color_clears{};
+    std::array<VAddr, 6> touched_cmask_addrs{};
+    std::array<u32, 6> touched_cmask_slices{};
+    std::array<bool, 6> touched_cmask_was_clear{};
     VideoCore::Image* resolved_depth_img = nullptr;
     VideoCore::Image::BackingImage::PendingClear saved_depth_clear{};
     bool folded_depth_clear = false;
+    VAddr touched_htile_addr = 0;
+    u32 touched_htile_slice = 0;
+    bool touched_htile_was_clear = false;
 
     if (want_active_render) {
         // Ensure we are strictly outside any active RenderPass before issuing layout transitions.
@@ -3060,8 +3075,14 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
             }
             const u32 slice = view.info.range.base.layer;
             const u32 mip = view.info.range.base.level;
-            bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
-            texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+            const VAddr cmask_addr = col_buf.CmaskAddress();
+            bool is_clear = texture_cache.IsMetaCleared(cmask_addr, slice);
+            if (is_clear) {
+                touched_cmask_addrs[cb] = cmask_addr;
+                touched_cmask_slices[cb] = slice;
+                touched_cmask_was_clear[cb] = true;
+            }
+            texture_cache.TouchMeta(cmask_addr, slice, false);
             vk::ClearValue clear_value =
                 is_clear ? GcnToVk::ColorBufferClearValue(col_buf) : vk::ClearValue{};
             if (image.backing &&
@@ -3116,6 +3137,11 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
                 } else {
                     const u32 dslice = dview.info.range.base.layer;
                     bool is_depth_clear = texture_cache.IsMetaCleared(htile_address, dslice);
+                    if (is_depth_clear) {
+                        touched_htile_addr = htile_address;
+                        touched_htile_slice = dslice;
+                        touched_htile_was_clear = true;
+                    }
                     bool is_stencil_clear = false;
                     float depth_clear_val = regs.depth_clear;
                     u32 stencil_clear_val = regs.stencil_clear;
@@ -3202,14 +3228,21 @@ bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
     const bool executed =
         gbuf_mdi_pass->ExecuteFrame(frame_id, audit, render_targets.ready ? &render_targets : nullptr);
 
-    // If pending clears were folded in anticipation of Phase B rendering, but Phase B did not
-    // execute (e.g. Force-Legacy flip or frame fetch miss), restore them so nothing is ever lost.
+    // If pending clears or CMASK/HTILE clear flags were consumed in anticipation of Phase B
+    // rendering, but Phase B did not execute (e.g. Force-Legacy flip or frame fetch miss),
+    // restore both pending_clear and CMASK/HTILE metadata so nothing is ever lost.
     if (!executed || !gbuf_mdi_pass->Stats().last_rendered_active) {
         for (u32 cb = 0u; cb < 6u; ++cb) {
+            if (touched_cmask_was_clear[cb]) {
+                texture_cache.TouchMeta(touched_cmask_addrs[cb], touched_cmask_slices[cb], true);
+            }
             if (folded_color_clears[cb] && resolved_color_imgs[cb] &&
                 resolved_color_imgs[cb]->backing) {
                 resolved_color_imgs[cb]->backing->pending_clear = saved_color_clears[cb];
             }
+        }
+        if (touched_htile_was_clear) {
+            texture_cache.TouchMeta(touched_htile_addr, touched_htile_slice, true);
         }
         if (folded_depth_clear && resolved_depth_img && resolved_depth_img->backing) {
             resolved_depth_img->backing->pending_clear = saved_depth_clear;

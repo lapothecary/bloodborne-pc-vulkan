@@ -119,18 +119,11 @@ layout(set = 0, binding = 5, std140) uniform GbufMdiFrameUbo {
     vec4 screen_size_pad;
 } frame_ubo;
 
-layout(push_constant) uniform GbufMdiPush {
-    uint bucket_flags;
-    uint pad0;
-    uint pad1;
-    uint pad2;
-} pc;
-
 layout(location = 0) out vec3 out_normal;
 layout(location = 1) out vec4 out_tangent;
 layout(location = 2) out vec4 out_color;
 layout(location = 3) out vec4 out_uv0_lm;
-layout(location = 4) out vec4 out_clip_pos;
+layout(location = 4) out vec3 out_cam_rel;
 layout(location = 5) out vec2 out_uv_mask;
 layout(location = 6) flat out uvec2 out_mat_ent;
 
@@ -244,7 +237,7 @@ void main() {
     out_tangent = vec4(t_world, t_in.w);
     out_color = col_in;
     out_uv0_lm = vec4(uv0, uv_lm);
-    out_clip_pos = clip_pos;
+    out_cam_rel = vec3(rx, ry, rz);
     out_uv_mask = uv_mask;
     out_mat_ent = uvec2(mc.material_id, (entity_slot & 0xFFFFu) | ((resolved_mat_id & 0xFFu) << 16u));
     gl_Position = clip_pos;

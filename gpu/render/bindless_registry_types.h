@@ -67,10 +67,21 @@ inline constexpr uint32_t kBindlessReservedSamplerSlots = 4u;
 inline constexpr uint32_t kBindlessDefaultMaterialSlot = 0u;
 
 inline constexpr uint32_t kBindlessMaxTexturesDefault = 32768u;
-inline constexpr uint32_t kBindlessMaxTexturesLowVram = 8192u;
-inline constexpr uint32_t kBindlessMaxSamplersDefault = 1024u;
+inline constexpr uint32_t kBindlessMaxTexturesLowVram = 16384u; // ~1 MiB descriptor pool; avoids 8192 exhaustion on 8 GiB cards
+inline constexpr uint32_t kBindlessMaxSamplersDefault = kBindlessReservedSamplerSlots; // Strictly 4 immutable wrap samplers (0..3)
 inline constexpr uint32_t kBindlessMaxMaterialsDefault = 16384u;
-inline constexpr uint32_t kBindlessMaxMaterialsLowVram = 8192u;
+inline constexpr uint32_t kBindlessMaxMaterialsLowVram = 16384u;
+
+/// Resolves effective anisotropic filtering level (`1.0f` = disabled, else clamped `[1..hw_max]`)
+/// for Bindless immutable wrap samplers `0..3` from `BbSettings::anisotropic`.
+[[nodiscard]] constexpr float ResolveBindlessAnisoLevel(int setting_af, bool hw_supported,
+                                                        float hw_max_aniso) noexcept {
+    if (!hw_supported || setting_af <= 1 || hw_max_aniso <= 1.0f) {
+        return 1.0f;
+    }
+    const float req = static_cast<float>(setting_af);
+    return (req < hw_max_aniso) ? req : hw_max_aniso;
+}
 
 enum class BindlessMode : uint32_t {
     Off = 0u,
@@ -1286,8 +1297,8 @@ public:
     template <typename ColdEntry>
     uint32_t ResetRetiredKeySubscribers(const BindlessTexLookupKey& key,
                                         std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
-                                        uint32_t& dirty_max,
-                                        std::vector<uint32_t>& out_eslots) noexcept {
+                                        uint32_t& dirty_max, std::vector<uint32_t>& out_eslots,
+                                        std::vector<uint32_t>* out_dirty_eslots = nullptr) noexcept {
         auto it = key_to_subs_.find(key);
         if (it == key_to_subs_.end()) {
             return 0u;
@@ -1305,6 +1316,9 @@ public:
                 field = 0xFFFFu;
                 dirty_min = std::min(dirty_min, sub.entity_slot);
                 dirty_max = std::max(dirty_max, sub.entity_slot + 1u);
+                if (out_dirty_eslots) {
+                    out_dirty_eslots->push_back(sub.entity_slot);
+                }
                 ++reset_cnt;
             }
         }
@@ -1317,7 +1331,8 @@ public:
                                        std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
                                        uint32_t& dirty_max, EnqueueFn&& enqueue,
                                        ValidateSlotFn&& is_dol_slot_valid,
-                                       OnAlienEntityFn&& on_alien_entity) noexcept {
+                                       OnAlienEntityFn&& on_alien_entity,
+                                       std::vector<uint32_t>* out_dirty_eslots = nullptr) noexcept {
         auto it = key_to_subs_.find(key);
         if (it == key_to_subs_.end()) {
             return 0u;
@@ -1337,6 +1352,9 @@ public:
                 field = dst_slot;
                 dirty_min = std::min(dirty_min, sub.entity_slot);
                 dirty_max = std::max(dirty_max, sub.entity_slot + 1u);
+                if (out_dirty_eslots) {
+                    out_dirty_eslots->push_back(sub.entity_slot);
+                }
                 ++patched;
             }
             if (alien_format) {
@@ -1373,7 +1391,8 @@ public:
     uint32_t ResolvePendingChecked(std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
                                    uint32_t& dirty_max, LookupFn&& lookup,
                                    ValidateSlotFn&& is_dol_slot_valid,
-                                   OnAlienEntityFn&& on_alien_entity) noexcept {
+                                   OnAlienEntityFn&& on_alien_entity,
+                                   std::vector<uint32_t>* out_dirty_eslots = nullptr) noexcept {
         uint32_t patched = 0u;
         for (auto it = pending_entities_.begin(); it != pending_entities_.end();) {
             const uint32_t eslot = it->first;
@@ -1397,6 +1416,9 @@ public:
                             field = static_cast<uint16_t>(s);
                             dirty_min = std::min(dirty_min, eslot);
                             dirty_max = std::max(dirty_max, eslot + 1u);
+                            if (out_dirty_eslots) {
+                                out_dirty_eslots->push_back(eslot);
+                            }
                             ++patched;
                         } else {
                             alien_hit = true;

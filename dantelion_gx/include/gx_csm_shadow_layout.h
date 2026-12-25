@@ -985,6 +985,7 @@ __attribute__((visibility("hidden"))) extern uint64_t g_rt_mixed_submeshes_skipp
 // on `<Map` entities that have remaining non-Step-3.2 submeshes (never `<Obj`/`<Chr`).
 __attribute__((visibility("hidden"))) extern GxRtMixedSkipEntry g_rt_gbuf_skip_table[kRtMixedSkipSlots];
 __attribute__((visibility("hidden"))) extern uint32_t g_rt_gbuf_mdi_skip_armed;
+__attribute__((visibility("hidden"))) extern uint32_t g_rt_gbuf_mdi_diag_enabled;
 __attribute__((visibility("hidden"))) extern uint64_t g_cpu1_gbuf_submeshes_skipped;
 __attribute__((visibility("hidden"))) extern uint64_t g_rt_gbuf_submeshes_skipped;
 // Diagnostic breakdown for `sub_21cfb30` Tier 2 G-Buffer RT skip (passId == 0x3e, viewIdx == 0):

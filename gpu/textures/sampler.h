@@ -18,22 +18,20 @@ public:
     /// Vulkan); `extra_lod_bias`: added to the S#'s (reduced-size scene rendering).
     Sampler(const Vulkan::Instance& instance, const Gcn::Sampler& sampler,
             Gcn::BorderColorBuffer border_color_base, bool is_depth, float extra_lod_bias = 0.0f);
-    ~Sampler();
+    ~Sampler() = default;
     Sampler(const Sampler&) = delete;
     Sampler& operator=(const Sampler&) = delete;
-    Sampler(Sampler&& other) noexcept;
-    Sampler& operator=(Sampler&& other) noexcept;
+    Sampler(Sampler&& other) noexcept = default;
+    Sampler& operator=(Sampler&& other) noexcept = default;
 
     vk::Sampler Handle() const noexcept {
         return *handle;
     }
 
     size_t lru_id{};
-    u32 bindless_sampler_slot = 0xFFFFFFFFu;
 
 private:
     vk::UniqueSampler handle;
-    u64 bindless_sampler_key = 0;
 };
 
 } // namespace VideoCore

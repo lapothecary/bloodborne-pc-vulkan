@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "bbport_settings.h"
 #include "buffers/buffer.h"
 #include "core/memory.h"
 #include "gcn/sharps.h"
@@ -119,7 +120,6 @@ BindlessRegistry::~BindlessRegistry() {
 
     std::scoped_lock lk{mutex_};
     initialized_ = false;
-    sampler_key_handles_.clear();
     tex_key_to_mat_subs_.clear();
     pending_materialize_.Clear();
     has_pending_materialize_.store(false, std::memory_order_relaxed);
@@ -152,11 +152,11 @@ bool BindlessRegistry::InitVulkanResources() {
 
     const u32 target_tex = low_vram ? kBindlessMaxTexturesLowVram : kBindlessMaxTexturesDefault;
     max_textures_ = std::min(target_tex, instance_.MaxBindlessSampledImages());
-    max_samplers_ = std::min(kBindlessMaxSamplersDefault, instance_.MaxBindlessSamplers());
+    max_samplers_ = kBindlessReservedSamplerSlots;
     max_materials_ = low_vram ? kBindlessMaxMaterialsLowVram : kBindlessMaxMaterialsDefault;
 
     if (max_textures_ <= kBindlessReservedTextureSlots ||
-        max_samplers_ <= kBindlessReservedSamplerSlots) {
+        instance_.MaxBindlessSamplers() < kBindlessReservedSamplerSlots) {
         return false;
     }
 
@@ -174,11 +174,10 @@ bool BindlessRegistry::InitVulkanResources() {
             .live = 1u,
         };
     }
-    sampler_table_.Reset(max_samplers_, kBindlessReservedSamplerSlots);
     material_table_.Reset(max_materials_);
     material_staging_tracker_.Reset();
 
-    // 1. Set 2 DescriptorSetLayout (binding 0: texture2D[], binding 1: sampler[], binding 2: SSBO)
+    // 1. Set 2 DescriptorSetLayout (binding 0: texture2D[], binding 1: 4 immutable samplers, binding 2: SSBO)
     constexpr vk::ShaderStageFlags kBindlessStages = vk::ShaderStageFlagBits::eVertex |
                                                      vk::ShaderStageFlagBits::eFragment |
                                                      vk::ShaderStageFlagBits::eCompute;
@@ -203,13 +202,13 @@ bool BindlessRegistry::InitVulkanResources() {
         },
     }};
 
-    const vk::DescriptorBindingFlags array_flags =
+    const vk::DescriptorBindingFlags tex_array_flags =
         vk::DescriptorBindingFlagBits::eUpdateAfterBind |
         vk::DescriptorBindingFlagBits::ePartiallyBound |
         vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending;
     const std::array<vk::DescriptorBindingFlags, 3> binding_flags = {
-        array_flags,
-        array_flags,
+        tex_array_flags,
+        vk::DescriptorBindingFlags{}, // 4 immutable wrap samplers (updated only when GPU idle on AF change)
         vk::DescriptorBindingFlags{},
     };
     const vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_ci{
@@ -300,43 +299,12 @@ bool BindlessRegistry::InitVulkanResources() {
         Vulkan::SetObjectName(dev, *fallback_views_[i], "{}View", kFallbackNames[i]);
     }
 
-    // 4. Immutable built-in material samplers (slots 0..3: RR, CC, CR, RC — Aniso16x Linear)
-    const bool aniso = instance_.IsAnisotropicFilteringSupported();
-    const float max_aniso = aniso ? std::min(16.0f, instance_.MaxSamplerAnisotropy()) : 1.0f;
-    static constexpr std::array<std::pair<vk::SamplerAddressMode, vk::SamplerAddressMode>,
-                                kBindlessReservedSamplerSlots>
-        kWrapModes = {{
-            {vk::SamplerAddressMode::eRepeat, vk::SamplerAddressMode::eRepeat},             // 0: RR
-            {vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge},   // 1: CC
-            {vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eRepeat},        // 2: CR
-            {vk::SamplerAddressMode::eRepeat, vk::SamplerAddressMode::eClampToEdge},        // 3: RC
-        }};
-    static constexpr std::array<const char*, kBindlessReservedSamplerSlots> kSmpNames = {
-        "BindlessSampler0_RepeatRepeat",
-        "BindlessSampler1_ClampClamp",
-        "BindlessSampler2_ClampRepeat",
-        "BindlessSampler3_RepeatClamp",
-    };
-    for (u32 i = 0; i < kBindlessReservedSamplerSlots; ++i) {
-        const vk::SamplerCreateInfo smp_ci{
-            .magFilter = vk::Filter::eLinear,
-            .minFilter = vk::Filter::eLinear,
-            .mipmapMode = vk::SamplerMipmapMode::eLinear,
-            .addressModeU = kWrapModes[i].first,
-            .addressModeV = kWrapModes[i].second,
-            .addressModeW = vk::SamplerAddressMode::eRepeat,
-            .anisotropyEnable = aniso,
-            .maxAnisotropy = max_aniso,
-            .minLod = 0.0f,
-            .maxLod = VK_LOD_CLAMP_NONE,
-            .borderColor = vk::BorderColor::eFloatOpaqueBlack,
-        };
-        auto [sres, smp] = dev.createSamplerUnique(smp_ci);
-        if (sres != vk::Result::eSuccess) {
-            return false;
-        }
-        fallback_samplers_[i] = std::move(smp);
-        Vulkan::SetObjectName(dev, *fallback_samplers_[i], "{}", kSmpNames[i]);
+    // 4. Immutable built-in material samplers (slots 0..3: RR, CC, CR, RC — real player AF setting)
+    active_aniso_level_ = ResolveBindlessAnisoLevel(
+        BbSettings::Get().anisotropic.load(std::memory_order_relaxed),
+        instance_.IsAnisotropicFilteringSupported(), instance_.MaxSamplerAnisotropy());
+    if (!CreateImmutableSamplers(active_aniso_level_, fallback_samplers_)) {
+        return false;
     }
 
     // 5. GpuMaterialTable SSBO + 4-slot HostUncached staging ring (never overwrites in-flight copies)
@@ -399,6 +367,92 @@ bool BindlessRegistry::InitVulkanResources() {
     }};
     dev.updateDescriptorSets(init_writes, {});
     return true;
+}
+
+bool BindlessRegistry::CreateImmutableSamplers(
+    float aniso_level, std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots>& out) {
+    const vk::Device dev = instance_.GetDevice();
+    const bool aniso_enable = aniso_level > 1.0f;
+    static constexpr std::array<std::pair<vk::SamplerAddressMode, vk::SamplerAddressMode>,
+                                kBindlessReservedSamplerSlots>
+        kWrapModes = {{
+            {vk::SamplerAddressMode::eRepeat, vk::SamplerAddressMode::eRepeat},           // 0: RR
+            {vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge}, // 1: CC
+            {vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eRepeat},      // 2: CR
+            {vk::SamplerAddressMode::eRepeat, vk::SamplerAddressMode::eClampToEdge},      // 3: RC
+        }};
+    static constexpr std::array<const char*, kBindlessReservedSamplerSlots> kSmpNames = {
+        "BindlessSampler0_RepeatRepeat",
+        "BindlessSampler1_ClampClamp",
+        "BindlessSampler2_ClampRepeat",
+        "BindlessSampler3_RepeatClamp",
+    };
+    for (u32 i = 0; i < kBindlessReservedSamplerSlots; ++i) {
+        const vk::SamplerCreateInfo smp_ci{
+            .magFilter = vk::Filter::eLinear,
+            .minFilter = vk::Filter::eLinear,
+            .mipmapMode = vk::SamplerMipmapMode::eLinear,
+            .addressModeU = kWrapModes[i].first,
+            .addressModeV = kWrapModes[i].second,
+            .addressModeW = vk::SamplerAddressMode::eRepeat,
+            .anisotropyEnable = aniso_enable,
+            .maxAnisotropy = aniso_enable ? aniso_level : 1.0f,
+            .minLod = 0.0f,
+            .maxLod = VK_LOD_CLAMP_NONE,
+            .borderColor = vk::BorderColor::eFloatOpaqueBlack,
+        };
+        auto [sres, smp] = dev.createSamplerUnique(smp_ci);
+        if (sres != vk::Result::eSuccess) {
+            return false;
+        }
+        out[i] = std::move(smp);
+        Vulkan::SetObjectName(dev, *out[i], "{}", kSmpNames[i]);
+    }
+    return true;
+}
+
+void BindlessRegistry::SyncImmutableSamplersAf() {
+    if (!initialized_) {
+        return;
+    }
+    const float desired = ResolveBindlessAnisoLevel(
+        BbSettings::Get().anisotropic.load(std::memory_order_relaxed),
+        instance_.IsAnisotropicFilteringSupported(), instance_.MaxSamplerAnisotropy());
+    if (desired == active_aniso_level_) {
+        return;
+    }
+    std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots> fresh{};
+    if (!CreateImmutableSamplers(desired, fresh)) {
+        return;
+    }
+    // Wait strictly for GPU idle before rewriting immutable binding 1 slots [0..3]
+    // (0 cost during gameplay; runs only when the player changes AF in Settings).
+    scheduler_.Finish();
+    std::array<vk::DescriptorImageInfo, kBindlessReservedSamplerSlots> smp_infos{};
+    for (u32 i = 0; i < kBindlessReservedSamplerSlots; ++i) {
+        smp_infos[i] = vk::DescriptorImageInfo{.sampler = *fresh[i]};
+    }
+    const vk::WriteDescriptorSet write{
+        .dstSet = set2_,
+        .dstBinding = kBindlessBindingSamplers,
+        .dstArrayElement = 0u,
+        .descriptorCount = kBindlessReservedSamplerSlots,
+        .descriptorType = vk::DescriptorType::eSampler,
+        .pImageInfo = smp_infos.data(),
+    };
+    instance_.GetDevice().updateDescriptorSets(1u, &write, 0u, nullptr);
+    fallback_samplers_ = std::move(fresh);
+    active_aniso_level_ = desired;
+}
+
+void BindlessRegistry::EnsureFallbackTexturesUploaded() {
+    if (!fallback_textures_uploaded_) {
+        RecordFallbackTextureInit();
+    } else if (fallback_init_staging_ && fallback_init_tick_ != 0u &&
+               scheduler_.IsFree(fallback_init_tick_)) {
+        fallback_init_staging_.reset();
+        fallback_init_tick_ = 0u;
+    }
 }
 
 void BindlessRegistry::RecordFallbackTextureInit() {
@@ -487,21 +541,6 @@ void BindlessRegistry::WriteTextureDescriptorLocked(u32 slot, vk::ImageView view
         .dstArrayElement = slot,
         .descriptorCount = 1u,
         .descriptorType = vk::DescriptorType::eSampledImage,
-        .pImageInfo = &info,
-    };
-    instance_.GetDevice().updateDescriptorSets(1u, &write, 0u, nullptr);
-}
-
-void BindlessRegistry::WriteSamplerDescriptorLocked(u32 slot, vk::Sampler sampler) noexcept {
-    const vk::DescriptorImageInfo info{
-        .sampler = sampler,
-    };
-    const vk::WriteDescriptorSet write{
-        .dstSet = set2_,
-        .dstBinding = kBindlessBindingSamplers,
-        .dstArrayElement = slot,
-        .descriptorCount = 1u,
-        .descriptorType = vk::DescriptorType::eSampler,
         .pImageInfo = &info,
     };
     instance_.GetDevice().updateDescriptorSets(1u, &write, 0u, nullptr);
@@ -779,25 +818,6 @@ void BindlessRegistry::DrainRetiredExtTexKeys(std::vector<BindlessTexLookupKey>&
     has_retired_ext_tex_keys_.store(false, std::memory_order_release);
 }
 
-u32 BindlessRegistry::RegisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept {
-    BindlessRegistry* inst = s_active_instance_.load(std::memory_order_acquire);
-    if (!inst || !sampler) {
-        return kInvalidBindlessSlot;
-    }
-    return inst->RegisterSampler(sampler_key, sampler);
-}
-
-void BindlessRegistry::UnregisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept {
-    if (!sampler) {
-        return;
-    }
-    BindlessRegistry* inst = s_active_instance_.load(std::memory_order_acquire);
-    if (!inst) {
-        return;
-    }
-    inst->UnregisterSampler(sampler_key, sampler);
-}
-
 void BindlessRegistry::NoteMaterialTexTSharpsGlobal(const u32* tsharps_8dw, u32 count) noexcept {
     if (!tsharps_8dw || count == 0u) {
         return;
@@ -939,65 +959,6 @@ void BindlessRegistry::UnregisterSampledImageView(u32 slot, VAddr guest_addr,
     (void)tex_alloc_.Retire(slot, retire_tick);
 }
 
-u32 BindlessRegistry::RegisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept {
-    std::scoped_lock lk{mutex_};
-    if (!initialized_) {
-        return kInvalidBindlessSlot;
-    }
-    bool newly_allocated = false;
-    const u32 slot = sampler_table_.Acquire(sampler_key, newly_allocated);
-    if (slot == kInvalidBindlessSlot) {
-        return kInvalidBindlessSlot;
-    }
-    auto& handles = sampler_key_handles_[sampler_key];
-    handles.live.push_back(sampler);
-    if (newly_allocated || !handles.bound) {
-        handles.bound = sampler;
-        WriteSamplerDescriptorLocked(slot, sampler);
-    }
-    return slot;
-}
-
-void BindlessRegistry::UnregisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept {
-    std::scoped_lock lk{mutex_};
-    if (!initialized_) {
-        return;
-    }
-    u32 retired_slot = kInvalidBindlessSlot;
-    const u64 retire_tick = scheduler_.CurrentTick();
-    const bool retired = sampler_table_.Release(sampler_key, retire_tick, retired_slot);
-
-    auto hit = sampler_key_handles_.find(sampler_key);
-    if (retired) {
-        if (hit != sampler_key_handles_.end()) {
-            sampler_key_handles_.erase(hit);
-        }
-        // Descriptor fallback overwrite happens post-retire in `ProcessFrameMaintenance()`
-        // (`VUID-vkUpdateDescriptorSets-None-03047`); `TextureCache` defers `vkDestroySampler`.
-        (void)retired_slot;
-        return;
-    }
-
-    if (hit != sampler_key_handles_.end()) {
-        auto& live = hit->second.live;
-        auto rm = std::find(live.begin(), live.end(), sampler);
-        if (rm != live.end()) {
-            live.erase(rm);
-        }
-        if (hit->second.bound == sampler) {
-            const u32 live_slot = sampler_table_.FindSlot(sampler_key);
-            if (!live.empty() && live_slot != kInvalidBindlessSlot) {
-                hit->second.bound = live.front();
-                WriteSamplerDescriptorLocked(live_slot, hit->second.bound);
-            } else if (live_slot != kInvalidBindlessSlot) {
-                hit->second.bound = vk::Sampler{};
-                WriteSamplerDescriptorLocked(live_slot,
-                                             *fallback_samplers_[kBindlessSamplerFallbackDefault]);
-            }
-        }
-    }
-}
-
 u32 BindlessRegistry::LookupTextureSlot(VAddr guest_addr, bool is_srgb) const noexcept {
     if (guest_addr == 0u) {
         return kInvalidBindlessSlot;
@@ -1080,8 +1041,10 @@ void BindlessRegistry::FlushPendingMaterialPatches() {
     if (!IsAvailable()) {
         return;
     }
-    // Guarantee every dirty material repatch reaches `material_ssbo_` before `GbufMdi:Draw`
-    // executes (waiting on the oldest staging slot tick only if all 4 slots are in flight).
+    // Guarantee 1x1 fallback textures are initialized and player AF is synced BEFORE the very
+    // first `GbufMdi:Draw`, then flush every dirty material patch into `material_ssbo_`.
+    EnsureFallbackTexturesUploaded();
+    SyncImmutableSamplersAf();
     FlushDirtyMaterials(/*wait_if_busy=*/true);
 }
 
@@ -1113,6 +1076,25 @@ BindlessTexSlotMeta BindlessRegistry::InspectTextureSlot(u32 tex_slot) const noe
         return BindlessTexSlotMeta{};
     }
     return tex_slot_meta_[tex_slot];
+}
+
+void BindlessRegistry::InspectTextureSlotsBatch(const u16* tex_slots, BindlessTexSlotMeta* out_meta,
+                                                size_t count) const noexcept {
+    if (!tex_slots || !out_meta || count == 0u) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (!initialized_) {
+        for (size_t i = 0; i < count; ++i) {
+            out_meta[i] = BindlessTexSlotMeta{};
+        }
+        return;
+    }
+    const size_t sz = tex_slot_meta_.size();
+    for (size_t i = 0; i < count; ++i) {
+        const u32 slot = tex_slots[i];
+        out_meta[i] = (slot < sz) ? tex_slot_meta_[slot] : BindlessTexSlotMeta{};
+    }
 }
 
 BindlessMaterialCbAuditSample BindlessRegistry::SnapshotMaterialCbAudit() const noexcept {
@@ -1439,9 +1421,25 @@ void BindlessRegistry::FlushDirtyMaterials(bool wait_if_busy) {
         const vk::Buffer dst = material_ssbo_->Handle();
         scheduler_.EndRendering();
         scheduler_.Record([src, dst, regions = std::move(copies)](vk::CommandBuffer cmdbuf) {
+            // P0-2: Pre-copy WAR Sync2 barrier before overwriting device-local material SSBO.
+            const vk::MemoryBarrier2 pre_war{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eVertexShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader |
+                                vk::PipelineStageFlagBits2::eIndexInput,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                 vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eIndexRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .memoryBarrierCount = 1u,
+                .pMemoryBarriers = &pre_war,
+            });
             cmdbuf.copyBuffer(src, dst, static_cast<u32>(regions.size()), regions.data());
             const vk::MemoryBarrier2 mb{
-                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
                 .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
                 .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader |
                                 vk::PipelineStageFlagBits2::eFragmentShader |
@@ -1652,26 +1650,38 @@ void BindlessRegistry::ProcessFrameMaintenance() {
         return;
     }
 
-    if (!fallback_textures_uploaded_) {
-        RecordFallbackTextureInit();
-    } else if (fallback_init_staging_ && fallback_init_tick_ != 0u &&
-               scheduler_.IsFree(fallback_init_tick_)) {
-        fallback_init_staging_.reset();
-        fallback_init_tick_ = 0u;
-    }
+    EnsureFallbackTexturesUploaded();
+    SyncImmutableSamplersAf();
 
     bool should_log = false;
     {
         std::scoped_lock lk{mutex_};
         auto is_free = [this](u64 retire_tick) { return scheduler_.IsFree(retire_tick); };
-        tex_alloc_.ReclaimCompletedIf(is_free, [this](u32 reclaimed_slot) noexcept {
-            WriteTextureDescriptorLocked(reclaimed_slot,
-                                         *fallback_views_[kBindlessTexFallbackWhite]);
+        // P1-11: Batch all reclaimed texture slot fallback writes into ONE vkUpdateDescriptorSets.
+        std::vector<u32> reclaimed_tex_slots;
+        tex_alloc_.ReclaimCompletedIf(is_free, [&](u32 reclaimed_slot) {
+            reclaimed_tex_slots.push_back(reclaimed_slot);
         });
-        sampler_table_.ReclaimCompletedIf(is_free, [this](u32 reclaimed_slot) noexcept {
-            WriteSamplerDescriptorLocked(reclaimed_slot,
-                                         *fallback_samplers_[kBindlessSamplerFallbackDefault]);
-        });
+        if (!reclaimed_tex_slots.empty()) {
+            const vk::DescriptorImageInfo fb_info{
+                .imageView = *fallback_views_[kBindlessTexFallbackWhite],
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            };
+            std::vector<vk::WriteDescriptorSet> writes;
+            writes.reserve(reclaimed_tex_slots.size());
+            for (u32 slot : reclaimed_tex_slots) {
+                writes.push_back(vk::WriteDescriptorSet{
+                    .dstSet = set2_,
+                    .dstBinding = kBindlessBindingTextures,
+                    .dstArrayElement = slot,
+                    .descriptorCount = 1u,
+                    .descriptorType = vk::DescriptorType::eSampledImage,
+                    .pImageInfo = &fb_info,
+                });
+            }
+            instance_.GetDevice().updateDescriptorSets(static_cast<u32>(writes.size()),
+                                                       writes.data(), 0u, nullptr);
+        }
         material_table_.ReclaimCompletedIf(is_free);
 
         const auto now = std::chrono::steady_clock::now();
@@ -1712,11 +1722,11 @@ BindlessRegistrySnapshot BindlessRegistry::SnapshotStats() const noexcept {
     s.tex_cap = tex_alloc_.Capacity();
     s.tex_quarantined = tex_alloc_.QuarantinedCount();
     s.tex_reclaimed = tex_alloc_.TotalReclaimed();
-    s.sampler_live = sampler_table_.LiveCount();
-    s.sampler_cap = sampler_table_.Capacity();
-    s.sampler_dedup_hits = sampler_table_.DedupHits();
-    s.sampler_quarantined = sampler_table_.QuarantinedCount();
-    s.sampler_reclaimed = sampler_table_.TotalReclaimed();
+    s.sampler_live = kBindlessReservedSamplerSlots;
+    s.sampler_cap = max_samplers_;
+    s.sampler_dedup_hits = 0u;
+    s.sampler_quarantined = 0u;
+    s.sampler_reclaimed = 0u;
     s.material_live = material_table_.LiveCount();
     s.material_cap = material_table_.Capacity();
     s.material_dedup_hits = material_table_.DedupHits();

@@ -291,7 +291,7 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     const uint32_t dgFlag = bb_gx_fill_active_draw_group(fsub.cull.active_draw_group);
     fsub.cull.vis_mask64 = visMask64;
     fsub.cull.view_flags = ((dgFlag != 0u) ? 1u : 0u) | (1u << 1) | (1u << 2);
-    fsub.cull.max_draws_per_bucket = 2048u;
+    fsub.cull.max_draws_per_bucket = 0u; // Filled on CPU 3 from `ring.max_draws_per_bucket` (P1-9)
     fsub.cull.bucket_enable_mask =
         (gbufMode == 1u) ? ((1u << 1u) | (1u << 2u))
                          : ((1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u));
@@ -334,15 +334,21 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     fsub.flags = ((gbufMode == 2u) ? 1u : 0u) | (activeRender ? 2u : 0u);
 
     // Resolve per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback)
-    // and 2-bit source tags (`0=dir, 1=ex, 2=k0, 3=miss`) right after `0x2219540`
-    // (`LightEnvTable::CompactAndAssignIndices`) and forward them into CPU 3's per-frame ring
-    // slot before submitting `fsub`. Static BSS scratch -> 0 PT_TLS / 0 stack.
+    // right after `0x2219540` (`LightEnvTable::CompactAndAssignIndices`) and forward them into
+    // CPU 3's per-frame ring slot before submitting `fsub`. Only populate & forward 2-bit source
+    // tags (`s_gbuf_live_mat_srcs`) when MDI Draw Bisector is active (saves ~48 KiB/frame).
+    const uint32_t diagFlags = gx_direct_vk::GbufMdiDiagFlags();
+    const bool wantLiveMatSrcs = (diagFlags & 1u) != 0u;
+    const bool wantRtDiag = (gbufMode == 2u) || ((diagFlags & 2u) != 0u);
+    __atomic_store_n(&gx_csm::g_rt_gbuf_mdi_diag_enabled, wantRtDiag ? 1u : 0u, __ATOMIC_RELEASE);
+
     static uint8_t s_gbuf_live_mat_ids[16384u] = {};
     static uint8_t s_gbuf_live_mat_srcs[16384u] = {};
+    uint8_t* const srcsPtr = wantLiveMatSrcs ? s_gbuf_live_mat_srcs : nullptr;
     uint32_t lsetStats7[7] = {0u, 0u, 0xFFu, 0u, 0u, 0u, 0u};
     const uint32_t lsetCount = bb_gx_resolve_gbuf_live_mat_ids(
-        frameId, s_gbuf_live_mat_ids, s_gbuf_live_mat_srcs, 16384u, lsetStats7);
-    gx_direct_vk::StaticMeshSetGbufLiveMatIds(frameId, s_gbuf_live_mat_ids, s_gbuf_live_mat_srcs,
+        frameId, s_gbuf_live_mat_ids, srcsPtr, 16384u, lsetStats7);
+    gx_direct_vk::StaticMeshSetGbufLiveMatIds(frameId, s_gbuf_live_mat_ids, srcsPtr,
                                               lsetCount, lsetStats7);
 
     if (!gx_direct_vk::GbufMdiSubmitFrame(&fsub)) {

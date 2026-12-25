@@ -867,6 +867,160 @@ static void TestLiveAbForceLegacyGates() {
     }
 }
 
+static void TestGpuQuarantineSlotPools() {
+    // Wave 0 P0-2: Freed `inst_id`, `mesh_id`, and `(entity_slot, gen)` MUST NOT be reused
+    // until `is_free(retire_tick)` confirms GPU completion of in-flight frames.
+    GpuQuarantinePool<uint32_t> inst_pool;
+    inst_pool.DeferFree(10u, /*retire_tick=*/100u);
+    inst_pool.DeferFree(20u, /*retire_tick=*/105u);
+    assert(inst_pool.QuarantinedCount() == 2u);
+    assert(inst_pool.FreeCount() == 0u);
+
+    uint64_t completed_tick = 99u;
+    auto is_free = [&](uint64_t t) noexcept { return t <= completed_tick; };
+    assert(inst_pool.ReclaimCompleted(is_free) == 0u);
+    uint32_t popped = 999u;
+    assert(!inst_pool.TryPop(popped));
+
+    completed_tick = 100u;
+    assert(inst_pool.ReclaimCompleted(is_free) == 1u);
+    assert(inst_pool.FreeCount() == 1u && inst_pool.QuarantinedCount() == 1u);
+    assert(inst_pool.TryPop(popped) && popped == 10u);
+    assert(!inst_pool.TryPop(popped));
+
+    completed_tick = 105u;
+    assert(inst_pool.ReclaimCompleted(is_free) == 1u);
+    assert(inst_pool.TryPop(popped) && popped == 20u);
+    assert(inst_pool.FreeCount() == 0u && inst_pool.QuarantinedCount() == 0u);
+
+    // Entity slot quarantine via `ReclaimCompletedEach`:
+    GpuQuarantinePool<std::pair<uint32_t, uint32_t>> entity_pool;
+    entity_pool.DeferFree({42u, 7u}, 200u);
+    entity_pool.DeferFree({43u, 8u}, 202u);
+    std::vector<std::pair<uint32_t, uint32_t>> recycled;
+    completed_tick = 199u;
+    assert(entity_pool.ReclaimCompletedEach(is_free, [&](const auto& p) { recycled.push_back(p); }) ==
+           0u);
+    assert(recycled.empty());
+    completed_tick = 200u;
+    assert(entity_pool.ReclaimCompletedEach(is_free, [&](const auto& p) { recycled.push_back(p); }) ==
+           1u);
+    assert(recycled.size() == 1u && recycled[0].first == 42u && recycled[0].second == 7u);
+    completed_tick = 202u;
+    assert(entity_pool.ReclaimCompletedEach(is_free, [&](const auto& p) { recycled.push_back(p); }) ==
+           1u);
+    assert(recycled.size() == 2u && recycled[1].first == 43u && recycled[1].second == 8u);
+}
+
+static void TestStaticDrawGroupTableInternAndGc() {
+    // Wave 0 P1-8: O(1) intern, refcounting, slot 0 reserved, and GPU-quarantine GC recycle.
+    StaticDrawGroupTable tbl;
+    tbl.Reset(8u);
+    assert(tbl.LiveCount() == 1u && tbl.HighWater() == 1u);
+
+    // Slot 0 always matches canonical 0xFFFFFFFF x 8 and ignores Release(0).
+    const uint32_t all_ones[8] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                                  0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint32_t dirty_slot = 999u;
+    assert(tbl.Acquire(all_ones, dirty_slot) == 0u);
+    assert(dirty_slot == UINT32_MAX);
+    tbl.Release(0u, 10u);
+    assert(tbl.LiveCount() == 1u && tbl.QuarantinedCount() == 0u);
+
+    const uint32_t mask_a[8] = {0x11u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const uint32_t mask_b[8] = {0x22u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const uint32_t slot_a1 = tbl.Acquire(mask_a, dirty_slot);
+    assert(slot_a1 == 1u && dirty_slot == 1u && tbl.LiveCount() == 2u);
+    // Dedup hit returns same slot with no dirty upload & bumps refcount.
+    const uint32_t slot_a2 = tbl.Acquire(mask_a, dirty_slot);
+    assert(slot_a2 == 1u && dirty_slot == UINT32_MAX && tbl.LiveCount() == 2u);
+
+    // Releasing 1 of 2 refs keeps slot alive; releasing 2nd quarantines it.
+    tbl.Release(slot_a1, 50u);
+    assert(tbl.LiveCount() == 2u && tbl.QuarantinedCount() == 0u);
+    tbl.Release(slot_a2, 50u);
+    assert(tbl.LiveCount() == 1u && tbl.QuarantinedCount() == 1u);
+
+    // Before tick 50 completes, slot 1 MUST NOT be reused (new mask allocates slot 2).
+    uint64_t gpu_tick = 49u;
+    auto is_free = [&](uint64_t t) noexcept { return t <= gpu_tick; };
+    assert(tbl.ReclaimCompleted(is_free) == 0u);
+    const uint32_t slot_b = tbl.Acquire(mask_b, dirty_slot);
+    assert(slot_b == 2u && dirty_slot == 2u && tbl.HighWater() == 3u);
+
+    // After tick 50 completes, slot 1 is reclaimed and reused for a new draw group!
+    gpu_tick = 50u;
+    assert(tbl.ReclaimCompleted(is_free) == 1u);
+    const uint32_t mask_c[8] = {0x33u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const uint32_t slot_c = tbl.Acquire(mask_c, dirty_slot);
+    assert(slot_c == 1u && dirty_slot == 1u && tbl.HighWater() == 3u);
+    assert(tbl.At(1u).words[0] == 0x33u);
+
+    // Long-session churn: 100 acquire/release/reclaim cycles stay strictly within capacity 8!
+    tbl.Release(slot_b, 60u);
+    tbl.Release(slot_c, 60u);
+    gpu_tick = 60u;
+    assert(tbl.ReclaimCompleted(is_free) == 2u);
+    for (uint32_t iter = 0u; iter < 100u; ++iter) {
+        const uint32_t m[8] = {0x1000u + iter, iter, 0u, 0u, 0u, 0u, 0u, 0u};
+        const uint32_t s = tbl.Acquire(m, dirty_slot);
+        assert(s >= 1u && s < 8u && dirty_slot == s);
+        tbl.Release(s, 70u + iter);
+        gpu_tick = 70u + iter;
+        assert(tbl.ReclaimCompleted(is_free) == 1u);
+    }
+    assert(tbl.LiveCount() == 1u && tbl.HighWater() <= 3u);
+}
+
+static void TestDirtyPageBitsetCoalescingAndBudget() {
+    // Wave 0 P1-10: Two distant dirty slots (`2` and `50000`) produce TWO compact 64-elem runs
+    // instead of a giant `[2, 50001)` gap copy.
+    DirtyPageBitset<65536u, 64u> bs;
+    assert(!bs.HasAny());
+    bs.MarkElement(2u);
+    bs.MarkElement(50000u);
+    assert(bs.HasAny());
+
+    uint32_t start = 0u, count = 0u;
+    assert(bs.PopNextRun(/*budget=*/4096u, /*limit=*/50010u, start, count));
+    assert(start == 0u && count == 64u);
+    assert(bs.HasAny());
+
+    assert(bs.PopNextRun(/*budget=*/4096u, /*limit=*/50010u, start, count));
+    assert(start == 49984u && count == 26u); // Clamped cleanly to `limit = 50010`!
+    assert(!bs.HasAny());
+    assert(!bs.PopNextRun(4096u, 50010u, start, count));
+
+    // Adjacent dirty pages coalesce into 1 run when budget suffices, or split cleanly across ticks.
+    bs.MarkElement(65u);  // page 1: [64, 128)
+    bs.MarkElement(130u); // page 2: [128, 192)
+    bs.MarkElement(195u); // page 3: [192, 256)
+    // Insufficient budget (< 64) defers safely without losing dirty bits.
+    assert(!bs.PopNextRun(32u, 1024u, start, count));
+    assert(bs.HasAny());
+    // Budget = 128 pops pages 1..2 as one run, leaving page 3 for next tick.
+    assert(bs.PopNextRun(128u, 1024u, start, count));
+    assert(start == 64u && count == 128u && bs.HasAny());
+    assert(bs.PopNextRun(128u, 1024u, start, count));
+    assert(start == 192u && count == 64u && !bs.HasAny());
+}
+
+static void TestBucketOverflowClampAndMaterialZeroGuard() {
+    // Wave 0 P1-9: Overflow counter MUST increment BEFORE clamping GPU draw count.
+    uint64_t ovf = 0u;
+    assert(ClampBucketDrawCount(0u, 4096u, ovf) == 0u && ovf == 0u);
+    assert(ClampBucketDrawCount(4096u, 4096u, ovf) == 4096u && ovf == 0u);
+    assert(ClampBucketDrawCount(4097u, 4096u, ovf) == 4096u && ovf == 1u);
+    assert(ClampBucketDrawCount(2500u, 1024u, ovf) == 1024u && ovf == 2u);
+
+    // Wave 0 P0-5: G-Buffer submesh with Bindless ON and `material_id == 0` MUST abort entity commit.
+    static_assert(!IsGbufSubmeshMaterialValid(true, 1u, 0u));
+    static_assert(!IsGbufSubmeshMaterialValid(true, 2u, 0u));
+    static_assert(IsGbufSubmeshMaterialValid(true, 1u, 5u));
+    static_assert(IsGbufSubmeshMaterialValid(true, 0u, 0u));  // Shadow-only submesh allowed
+    static_assert(IsGbufSubmeshMaterialValid(false, 1u, 0u)); // Bindless OFF allowed
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -883,6 +1037,10 @@ int main() {
     TestGoldenEngineLightEnvHookAllowed();
     TestMapEntityFingerprintDedupGuard();
     TestLiveAbForceLegacyGates();
+    TestGpuQuarantineSlotPools();
+    TestStaticDrawGroupTableInternAndGc();
+    TestDirtyPageBitsetCoalescingAndBudget();
+    TestBucketOverflowClampAndMaterialZeroGuard();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

@@ -814,6 +814,56 @@ static void TestDolFormatValidationAndReactiveRetire() {
     assert(retired_bits.TestAndClear(1551u, 88u));
 }
 
+static void TestWave0BindlessLimitsAndAnisoHelper() {
+    // Wave 0 P0-5: Low-VRAM (8 GiB) Bindless capacity raised to >= 16384 to prevent exhaustion.
+    static_assert(kBindlessMaxTexturesLowVram >= 16384u);
+    static_assert(kBindlessMaxMaterialsLowVram >= 16384u);
+    // Wave 0 P0-4: Binding 1 holds strictly the 4 immutable wrap samplers (0..3).
+    static_assert(kBindlessMaxSamplersDefault == 4u);
+
+    // Wave 0 P0-4: Real player AF helper clamped strictly to hardware limit.
+    assert(ResolveBindlessAnisoLevel(16, false, 16.0f) == 1.0f);
+    assert(ResolveBindlessAnisoLevel(0, true, 16.0f) == 1.0f);
+    assert(ResolveBindlessAnisoLevel(1, true, 16.0f) == 1.0f);
+    assert(ResolveBindlessAnisoLevel(4, true, 16.0f) == 4.0f);
+    assert(ResolveBindlessAnisoLevel(8, true, 16.0f) == 8.0f);
+    assert(ResolveBindlessAnisoLevel(16, true, 16.0f) == 16.0f);
+    assert(ResolveBindlessAnisoLevel(16, true, 8.0f) == 8.0f);
+    assert(ResolveBindlessAnisoLevel(32, true, 16.0f) == 16.0f);
+    assert(ResolveBindlessAnisoLevel(16, true, 0.5f) == 1.0f);
+
+    // Wave 0 P1-10: `EntityDolSlotTracker` optional `out_dirty_eslots` reports exact mutated slots.
+    struct MockColdEntry {
+        uint16_t dol1_slot{0xFFFFu};
+        uint16_t dol2_slot{0xFFFFu};
+    };
+    EntityDolSlotTracker tracker;
+    tracker.Reset(1024u);
+    std::vector<MockColdEntry> cold(1024u);
+    const uint64_t dol_va = 0x10a0000000ULL;
+    tracker.SetEntityDols(
+        5u, dol_va, false, 0u, false, cold[5],
+        [](uint64_t, bool) { return kInvalidBindlessSlot; },
+        [](const BindlessTexLookupKey&) {}, [](const BindlessTexLookupKey&) {},
+        [](uint64_t, bool) {});
+    tracker.SetEntityDols(
+        900u, dol_va, false, 0u, false, cold[900],
+        [](uint64_t, bool) { return kInvalidBindlessSlot; },
+        [](const BindlessTexLookupKey&) {}, [](const BindlessTexLookupKey&) {},
+        [](uint64_t, bool) {});
+
+    uint32_t dmin = UINT32_MAX, dmax = 0u;
+    std::vector<uint32_t> exact_dirty;
+    const uint32_t updated = tracker.ApplyTexSlotChangeChecked(
+        BindlessTexLookupKey{dol_va, false}, 77u, cold, dmin, dmax, [](uint64_t, bool) {},
+        [](uint32_t) { return true; }, [](uint32_t) {}, &exact_dirty);
+    assert(updated == 2u);
+    assert(exact_dirty.size() == 2u);
+    std::sort(exact_dirty.begin(), exact_dirty.end());
+    assert(exact_dirty[0] == 5u && exact_dirty[1] == 900u);
+    assert(cold[5].dol1_slot == 77u && cold[900].dol1_slot == 77u);
+}
+
 int main() {
     TestEnvParser();
     TestMaterialEntryLayoutAndHash();
@@ -830,6 +880,7 @@ int main() {
     TestCpuUploadedTexVsGpuRtPredicate();
     TestRetiredEntityBitsetAndReactiveResync();
     TestDolFormatValidationAndReactiveRetire();
-    std::printf("[bindless-registry-test] All 15 test suites PASSED!\n");
+    TestWave0BindlessLimitsAndAnisoHelper();
+    std::printf("[bindless-registry-test] All 16 test suites PASSED!\n");
     return 0;
 }

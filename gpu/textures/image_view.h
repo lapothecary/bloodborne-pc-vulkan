@@ -61,6 +61,7 @@ struct ImageView {
     vk::UniqueImageView image_view;
     u32 bindless_tex_slot = 0xFFFFFFFFu;
     VAddr bindless_guest_addr = 0;
+    vk::Format bindless_vk_format = vk::Format::eUndefined;
     bool bindless_is_srgb = false;
 };
 

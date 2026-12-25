@@ -2958,7 +2958,7 @@ uint32_t sub_21cfb30(
                 }
             }
         }
-    } else if (__atomic_load_n(&gx_csm::g_rt_gbuf_mdi_skip_armed, __ATOMIC_ACQUIRE) != 0u) [[unlikely]] {
+    } else if (__atomic_load_n(&gx_csm::g_rt_gbuf_mdi_skip_armed, __ATOMIC_ACQUIRE) != 0u) {
         // Triple-locked Tier 2 Static G-Buffer MDI skip (sealed from eboot.bin `sub_224df10`
         // 0x224e929..0x224ed61 & `sub_2251f10` 0x2252963):
         //   1. rtViewIdx == 0 && rtPassId == 0x3e (Primary main camera G-Buffer ONLY).
@@ -2967,33 +2967,60 @@ uint32_t sub_21cfb30(
         //   3. (ctxMask40 & 1) != 0 (opaque layer bit 0 ONLY: 0x01 or 0x05; excludes alpha-only 0x04 & 0x08).
         //   4. g_rt_gbuf_mdi_skip_armed != 0 (strictly when BB_GPU_GBUF_MDI=1 & !ForceLegacy & !Motion/Proxy).
         //   5. LookupRtGbufSkipLockFree covers strictly Step 3.2 buckets {Opaque1Layer, Opaque2LayerAlb}.
-        const auto* p08 = *reinterpret_cast<const uint8_t* const*>(ctx + 0x08);
-        const auto* pf8 = *reinterpret_cast<const uint8_t* const*>(ctx + 0xf8);
-        if (p08 != nullptr && pf8 == p08 + 0x2e0u) {
-            const uint8_t* pRenderCtx = p08 - 0x440u;
-            const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x110u);
-            const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x114u);
-            if (rtViewIdx == 0u && rtPassId == 0x3eu) {
-                if (passMode != 0x0fu) {
-                    if ((ctxMask40 & 1u) != 0u) {
-                        __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[5], 1ULL, __ATOMIC_RELAXED);
-                    }
-                } else if ((ctxMask40 & 1u) == 0u) {
-                    __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[6], 1ULL, __ATOMIC_RELAXED);
-                } else {
-                    uint32_t diagReason = 1u;
-                    if (gx_csm::LookupRtGbufSkipLockFree(modelRes, mdiSkipLo, mdiSkipHi, &diagReason)) {
-                        hasMdiSkip = true;
-                        isGbufMdiSkip = true;
-                    }
-                    if (diagReason < 5u) {
-                        __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[diagReason], 1ULL,
-                                           __ATOMIC_RELAXED);
+        const bool diagOn =
+            (__atomic_load_n(&gx_csm::g_rt_gbuf_mdi_diag_enabled, __ATOMIC_RELAXED) != 0u);
+        if (!diagOn) [[likely]] {
+            // Fast path (normal gameplay): skip pointer-chasing & all 8 atomic diagnostic
+            // counters for non-G-Buffer / non-opaque draws (~118 fewer LOCK XADD/frame).
+            if (passMode == 0x0fu && (ctxMask40 & 1u) != 0u) {
+                const auto* p08 = *reinterpret_cast<const uint8_t* const*>(ctx + 0x08);
+                const auto* pf8 = *reinterpret_cast<const uint8_t* const*>(ctx + 0xf8);
+                if (p08 != nullptr && pf8 == p08 + 0x2e0u) {
+                    const uint8_t* pRenderCtx = p08 - 0x440u;
+                    const uint32_t rtViewIdx =
+                        *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x110u);
+                    const uint32_t rtPassId =
+                        *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x114u);
+                    if (rtViewIdx == 0u && rtPassId == 0x3eu) {
+                        if (gx_csm::LookupRtGbufSkipLockFree(modelRes, mdiSkipLo, mdiSkipHi,
+                                                             nullptr)) {
+                            hasMdiSkip = true;
+                            isGbufMdiSkip = true;
+                        }
                     }
                 }
             }
-        } else if (passMode == 0x0fu && (ctxMask40 & 1u) != 0u) {
-            __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[7], 1ULL, __ATOMIC_RELAXED);
+        } else {
+            const auto* p08 = *reinterpret_cast<const uint8_t* const*>(ctx + 0x08);
+            const auto* pf8 = *reinterpret_cast<const uint8_t* const*>(ctx + 0xf8);
+            if (p08 != nullptr && pf8 == p08 + 0x2e0u) {
+                const uint8_t* pRenderCtx = p08 - 0x440u;
+                const uint32_t rtViewIdx = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x110u);
+                const uint32_t rtPassId  = *reinterpret_cast<const uint32_t*>(pRenderCtx + 0x114u);
+                if (rtViewIdx == 0u && rtPassId == 0x3eu) {
+                    if (passMode != 0x0fu) {
+                        if ((ctxMask40 & 1u) != 0u) {
+                            __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[5], 1ULL,
+                                               __ATOMIC_RELAXED);
+                        }
+                    } else if ((ctxMask40 & 1u) == 0u) {
+                        __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[6], 1ULL, __ATOMIC_RELAXED);
+                    } else {
+                        uint32_t diagReason = 1u;
+                        if (gx_csm::LookupRtGbufSkipLockFree(modelRes, mdiSkipLo, mdiSkipHi,
+                                                             &diagReason)) {
+                            hasMdiSkip = true;
+                            isGbufMdiSkip = true;
+                        }
+                        if (diagReason < 5u) {
+                            __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[diagReason], 1ULL,
+                                               __ATOMIC_RELAXED);
+                        }
+                    }
+                }
+            } else if (passMode == 0x0fu && (ctxMask40 & 1u) != 0u) {
+                __atomic_fetch_add(&gx_csm::g_rt_gbuf_skip_diag[7], 1ULL, __ATOMIC_RELAXED);
+            }
         }
     }
 

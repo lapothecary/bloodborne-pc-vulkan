@@ -24042,6 +24042,7 @@ __attribute__((weak, visibility("hidden"))) int bb_direct_vk_static_mesh_enqueue
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_submit_frame(const void*) noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_shadow_mdi_skip_enabled() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept { return 0; }
+__attribute__((weak, visibility("hidden"))) uint32_t bb_direct_vk_gbuf_mdi_diag_flags() noexcept { return 0u; }
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_gbuf_mdi_note_skipped(uint64_t, uint64_t, const uint64_t*) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_gbuf_mdi_note_placeholder_stats(uint64_t, uint64_t, uint64_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_gbuf_mdi_set_live_mat_ids(uint32_t, const uint8_t*, const uint8_t*, uint32_t, const uint32_t*) noexcept {}

@@ -171,6 +171,7 @@ GX_HOST_IMPORT int bb_direct_vk_static_mesh_enqueue_cull_view(uint32_t frame_id,
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_shadow_mdi_skip_enabled() noexcept;
 GX_HOST_IMPORT int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept;
+GX_HOST_IMPORT uint32_t bb_direct_vk_gbuf_mdi_diag_flags() noexcept;
 GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_note_skipped(uint64_t cpu1_skipped,
                                                        uint64_t rt_skipped,
                                                        const uint64_t* diag8) noexcept;
@@ -415,6 +416,10 @@ inline bool IsShadowMdiSkipAllowed() noexcept {
 
 inline bool IsGbufMdiSkipAllowed() noexcept {
     return bb_direct_vk_gbuf_mdi_skip_enabled && (bb_direct_vk_gbuf_mdi_skip_enabled() != 0);
+}
+
+inline uint32_t GbufMdiDiagFlags() noexcept {
+    return bb_direct_vk_gbuf_mdi_diag_flags ? bb_direct_vk_gbuf_mdi_diag_flags() : 0u;
 }
 
 inline void StaticMeshNoteGbufLegacySkipped(uint64_t cpu1_skipped, uint64_t rt_skipped,

@@ -3,8 +3,8 @@
 //
 // Owns:
 //   - Set 2 `VkDescriptorSetLayout` / `VkDescriptorPool` / `VkDescriptorSet`:
-//       * binding 0: `texture2D[]` (UPDATE_AFTER_BIND | PARTIALLY_BOUND, up to 32768 / 8192 low-VRAM)
-//       * binding 1: `sampler[]`   (UPDATE_AFTER_BIND | PARTIALLY_BOUND, up to 1024 deduplicated)
+//       * binding 0: `texture2D[]` (UPDATE_AFTER_BIND | PARTIALLY_BOUND, 32768 / 16384 low-VRAM)
+//       * binding 1: `sampler[]`   (4 immutable wrap samplers 0..3: RR/CC/CR/RC with live player AF)
 //       * binding 2: `GpuMaterialEntry[]` SSBO (128 B each, refcounted + gpu_timeline quarantined)
 //   - 4 immutable 1x1 fallback textures (white, flat normal, black, default rough/spec) + 1 default sampler.
 //   - 4-slot `HostUncached` staging ring (`material_staging_ring_`) gated by `scheduler_.IsFree(tick)`.
@@ -142,13 +142,6 @@ public:
     /// cached `T#` entries in `[addr, addr + size)` are cleared and freed blocks never resurrect.
     static void NoteGuestTextureRangeRetiredGlobal(VAddr addr, u64 size) noexcept;
 
-    /// Registers/deduplicates a live `VkSampler` by its state hash `sampler_key`.
-    [[nodiscard]] static u32 RegisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept;
-
-    /// Releases a `VkSampler` reference; seamlessly rebinds if another live handle shares the key,
-    /// otherwise overwrites with fallback slot 0 and quarantines until `gpu_timeline` completes.
-    static void UnregisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept;
-
     /// Caches raw 8-dword GCN `T#` descriptors extracted from `GXFlverMaterial` SRVs on CPU 1 so
     /// CPU 3 can self-sufficiently materialize pending textures through `TextureCache` (Module 3).
     static void NoteMaterialTexTSharpsGlobal(const u32* tsharps_8dw, u32 count) noexcept;
@@ -245,6 +238,8 @@ public:
     [[nodiscard]] BindlessMaterialCbAuditSample SnapshotMaterialCbAudit() const noexcept;
     [[nodiscard]] BindlessMaterialInspectInfo InspectMaterialSlots(u32 mat_id) const noexcept;
     [[nodiscard]] BindlessTexSlotMeta InspectTextureSlot(u32 tex_slot) const noexcept;
+    void InspectTextureSlotsBatch(const u16* tex_slots, BindlessTexSlotMeta* out_meta,
+                                  size_t count) const noexcept;
     void LogAuditSummary(const char* reason = "periodic") const;
 
 private:
@@ -255,12 +250,15 @@ private:
     };
 
     bool InitVulkanResources();
+    bool CreateImmutableSamplers(float aniso_level,
+                                 std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots>& out);
+    void SyncImmutableSamplersAf();
+    void EnsureFallbackTexturesUploaded();
     void RecordFallbackTextureInit();
     void FlushDirtyMaterials(bool wait_if_busy = false);
     void NoteGuestTextureRangeRetired(VAddr addr, u64 size) noexcept;
     [[nodiscard]] bool IsGuestAddrSubscribed(VAddr guest_addr) const noexcept;
     void WriteTextureDescriptorLocked(u32 slot, vk::ImageView view) noexcept;
-    void WriteSamplerDescriptorLocked(u32 slot, vk::Sampler sampler) noexcept;
     void RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKey& key,
                                          u32 active_slot) noexcept;
 
@@ -270,8 +268,6 @@ private:
     [[nodiscard]] bool PromoteSlotFromGpuRt(u32 slot, VAddr guest_addr, bool is_srgb,
                                             u8 lookup_priority) noexcept;
     void UnregisterSampledImageView(u32 slot, VAddr guest_addr, bool is_srgb) noexcept;
-    u32 RegisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept;
-    void UnregisterSampler(u64 sampler_key, vk::Sampler sampler) noexcept;
 
     const Instance& instance_;
     Scheduler& scheduler_;
@@ -292,6 +288,7 @@ private:
     std::array<VideoCore::HostImage, kBindlessReservedTextureSlots> fallback_images_{};
     std::array<vk::UniqueImageView, kBindlessReservedTextureSlots> fallback_views_{};
     std::array<vk::UniqueSampler, kBindlessReservedSamplerSlots> fallback_samplers_{};
+    float active_aniso_level_{1.0f};
     std::unique_ptr<VideoCore::Buffer> fallback_init_staging_;
     u64 fallback_init_tick_{0u};
 
@@ -307,7 +304,6 @@ private:
 
     mutable std::mutex mutex_;
     BindlessSlotAllocator tex_alloc_;
-    BindlessSamplerTable sampler_table_;
     BindlessMaterialTable material_table_;
     BindlessTextureLookupIndex tex_lookup_;
     std::vector<BindlessTexSlotMeta> tex_slot_meta_;
@@ -376,12 +372,6 @@ private:
     static constexpr size_t kMaxSemMissSamples = 8u;
     std::vector<SemMissSample> sem_miss_samples_;
     mutable std::atomic<bool> sem_miss_logged_{false};
-
-    struct SamplerSlotLiveHandles {
-        vk::Sampler bound{};
-        std::vector<vk::Sampler> live;
-    };
-    std::unordered_map<u64, SamplerSlotLiveHandles> sampler_key_handles_;
 
     std::chrono::steady_clock::time_point last_log_tp_{};
 

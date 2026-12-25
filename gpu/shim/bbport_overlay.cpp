@@ -10399,13 +10399,14 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             out,
             "[ShadowMDI] batches=%llu (views/b=%.1f) faces=%llu (pcss=%llu vsm=%llu csm=%llu u32=%llu) "
             "avg_local=%.1fd (%.1fkIdx) avg_csm=%.1fd (%.1fkIdx) full_hits=%llu static_hits=%llu "
-            "ring_waits=%llu tgt_miss=%llu pipes=%u\n",
+            "ovf=%llu ring_waits=%llu tgt_miss=%llu pipes=%u\n",
             static_cast<unsigned long long>(d_bat), vpb,
             static_cast<unsigned long long>(d_fac), static_cast<unsigned long long>(d_pcss),
             static_cast<unsigned long long>(d_vsm), static_cast<unsigned long long>(d_csm),
             static_cast<unsigned long long>(d_u32), avg_loc, avg_loc_ki, avg_csm, avg_csm_ki,
             static_cast<unsigned long long>(d64(sb.local_load_full_ok, sa.local_load_full_ok)),
             static_cast<unsigned long long>(d64(sb.local_load_static_ok, sa.local_load_static_ok)),
+            static_cast<unsigned long long>(d64(sb.rb.bucket_overflows, sa.rb.bucket_overflows)),
             static_cast<unsigned long long>(d64(sb.rb.cull_ring_waits, sa.rb.cull_ring_waits)),
             static_cast<unsigned long long>(d64(sb.pass.target_misses, sa.pass.target_misses)),
             sb.pipelines);
@@ -10447,7 +10448,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             "[GbufMDI] frames=%llu (rend=%llu rb=%llu) tgt_ok=%llu tgt_miss=%llu fetch_miss=%llu "
             "trig_st_bad=%llu | culled/f=%.1fd (%.1fkIdx) rend/f=%.1fd skip_cpu1/f=%.1f "
             "skip_rt/f=%.1f (skip_tot=%.1f) [1L=%.1f(near=%.1f) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f] | "
-            "lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | ph_resync=%llu dup_ev=%llu ring_waits=%llu\n",
+            "lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | ph_resync=%llu dup_ev=%llu ovf=%llu ring_waits=%llu\n",
             static_cast<unsigned long long>(d_fc), static_cast<unsigned long long>(d_fr),
             static_cast<unsigned long long>(d_rb),
             static_cast<unsigned long long>(d64(gb.pass.target_ok, ga.pass.target_ok)),
@@ -10466,6 +10467,7 @@ std::string FormatAbSnapshotReport(std::uint32_t snap_id, const AbRawSnapshot& a
             static_cast<unsigned long long>(
                 d64(gb.skip.placeholder_resynced, ga.skip.placeholder_resynced)),
             static_cast<unsigned long long>(d64(gb.dup_entities_evicted, ga.dup_entities_evicted)),
+            static_cast<unsigned long long>(d64(gb.rb.bucket_overflows, ga.rb.bucket_overflows)),
             static_cast<unsigned long long>(d64(gb.rb.cull_ring_waits, ga.rb.cull_ring_waits)));
     }
 
@@ -10547,6 +10549,7 @@ void StartAbTelemetrySnapshot() noexcept {
     g_ab_bench.ms_sq_sum = 0.0;
     g_ab_bench.ms_count = 0u;
     g_ab_bench.active.store(true, std::memory_order_release);
+    BbSettings::Get().dbg_ab_snapshot_active.store(true, std::memory_order_relaxed);
 }
 
 bool IsAbTelemetrySnapshotActive() noexcept {
@@ -10607,6 +10610,7 @@ void TickAbTelemetrySnapshot(HudBreakdown& h) {
         if (g_ab_bench.state != AbTelemetryBench::State::Warmup &&
             g_ab_bench.state != AbTelemetryBench::State::Capturing) {
             g_ab_bench.active.store(false, std::memory_order_release);
+            BbSettings::Get().dbg_ab_snapshot_active.store(false, std::memory_order_relaxed);
             return;
         }
         const std::uint32_t df32 =
@@ -10644,6 +10648,7 @@ void TickAbTelemetrySnapshot(HudBreakdown& h) {
         g_ab_bench.last_text = completed_report;
         g_ab_bench.state = AbTelemetryBench::State::Done;
         g_ab_bench.active.store(false, std::memory_order_release);
+        BbSettings::Get().dbg_ab_snapshot_active.store(false, std::memory_order_relaxed);
     }
     if (!completed_report.empty()) {
         AsyncTelemetryWorker::Get().EnqueueThreadCpuAndFlush(false, 0, 0.0, false,

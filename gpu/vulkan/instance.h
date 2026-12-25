@@ -291,7 +291,7 @@ public:
                bool(vk12_features.descriptorBindingUpdateUnusedWhilePending) &&
                bool(vk12_features.descriptorBindingPartiallyBound) &&
                bool(vk12_features.runtimeDescriptorArray) &&
-               MaxBindlessSampledImages() >= 4096u && MaxBindlessSamplers() >= 128u;
+               MaxBindlessSampledImages() >= 16384u && MaxBindlessSamplers() >= 16u;
     }
     bool IsSharedInt64AtomicsSupported() const {
         return vk12_features.shaderSharedInt64Atomics;

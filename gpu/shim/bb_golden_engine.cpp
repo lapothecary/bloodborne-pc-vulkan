@@ -656,6 +656,19 @@ int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_skip_enabled() noexcept {
     return Vulkan::IsGbufMdiSkipEffective(Vulkan::GetGbufMdiMode(), force_legacy, blocked) ? 1 : 0;
 }
 
+std::uint32_t GX_SYSV_ABI bb_direct_vk_gbuf_mdi_diag_flags() noexcept {
+    const auto& s = BbSettings::Get();
+    std::uint32_t flags = 0u;
+    if (s.dbg_gbuf_mdi_bisect_enable.load(std::memory_order_relaxed)) {
+        flags |= 1u; // bit0: MDI Draw Bisector active (fill & forward live_mat_srcs)
+    }
+    if (s.dbg_ab_snapshot_active.load(std::memory_order_relaxed) ||
+        Vulkan::GetGbufMdiMode() == Vulkan::GbufMdiMode::DryRunAudit) {
+        flags |= 2u; // bit1: Audit/Snapshot mode (enable per-draw RT skip diagnostics)
+    }
+    return flags;
+}
+
 void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_skipped(std::uint64_t cpu1_skipped,
                                                     std::uint64_t rt_skipped,
                                                     const std::uint64_t* diag8) noexcept {
