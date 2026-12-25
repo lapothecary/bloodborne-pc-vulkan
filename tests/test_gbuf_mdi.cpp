@@ -88,6 +88,7 @@ static void TestGbufBucketMapping() {
 
 static void TestSealedStructContracts() {
     // Strictly preserve Hot/Cold/Instance/Material sizes (zero Hot bloat!)
+    static_assert(kGbufMdiCullRingSlots == 8u);
     static_assert(sizeof(GpuStaticMeshHot) == 64u);
     static_assert(sizeof(GpuStaticMeshCold) == 64u);
     static_assert(sizeof(GpuStaticInstance) == 128u);

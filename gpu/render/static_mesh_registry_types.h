@@ -30,7 +30,7 @@ namespace Vulkan {
 
 inline constexpr uint32_t kMaxCullViewsPerBatch = 12u; // Up to 2 full cubemaps (12 faces) or all 4 CSM cascades per dispatch
 inline constexpr uint32_t kNumShadowMdiBuckets = 5u;   // 0=u16_CullBack_Far, 1=u16_CullNone, 2=u32_CullBack, 3=u32_CullNone, 4=u16_CullBack_Near (Local Early-Z)
-inline constexpr uint32_t kGbufMdiCullRingSlots = 4u;  // Main-scene G-Buffer single-view cull/indirect ring (lazy 0 B when BB_GPU_GBUF_MDI=0)
+inline constexpr uint32_t kGbufMdiCullRingSlots = 8u;  // Main-scene G-Buffer single-view cull/indirect ring (lazy 0 B when BB_GPU_GBUF_MDI=0)
 inline constexpr uint32_t kNumGbufMdiBuckets = 17u;    // 0..7=u16 (1L/2LAlb/2LFull/Cutout x Back/None), 8..15=u32, 16=u16_1L_Back_Near (<16m Early-Z)
 inline constexpr float kGbufMdiEarlyZNearDistSq = 256.0f; // 16.0 m squared for Early-Z near bucket
 inline constexpr uint32_t kShadowMdiFramesInFlight = 4u; // Staging upload ring depth

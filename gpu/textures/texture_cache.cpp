@@ -23,6 +23,7 @@
 #include "vulkan/instance.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/vk_bindless_registry.h"
 #include "upscale/vk_scene_resolution.h"
 
 namespace VideoCore {
@@ -710,6 +711,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
     Image& image = slot_images[image_id];
     WatchImage(image, refresh ? "texture (refresh)" : "texture (no refresh)");
     if (desc.type == BindingType::Storage) {
+        const bool was_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
         if (True(image.flags & ImageFlagBits::SharedHotPage)) {
             std::scoped_lock lock{mutex};
             UntrackImage(image_id);
@@ -718,7 +720,11 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
         if (True(image.flags & ImageFlagBits::DirectImmutable)) {
             DemoteDirectImmutable(image_id);
         }
-        image.flags |= ImageFlagBits::GpuModified;
+        if (!was_gpu_modified) {
+            std::scoped_lock lock{mutex};
+            image.flags |= ImageFlagBits::GpuModified;
+            DetachImageBindlessViewsLocked(image);
+        }
         image.prompt_icon_checked = false;
         image.gpu_write_tick = CurrentTick();
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
@@ -750,6 +756,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc, ViewMemo* memo) {
     Image& image = slot_images[image_id];
     WatchImage(image, "render target");
+    const bool was_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     if (True(image.flags & ImageFlagBits::SharedHotPage)) {
         std::scoped_lock lock{mutex};
         UntrackImage(image_id);
@@ -758,7 +765,11 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     if (True(image.flags & ImageFlagBits::DirectImmutable)) {
         DemoteDirectImmutable(image_id);
     }
-    image.flags |= ImageFlagBits::GpuModified;
+    if (!was_gpu_modified) {
+        std::scoped_lock lock{mutex};
+        image.flags |= ImageFlagBits::GpuModified;
+        DetachImageBindlessViewsLocked(image);
+    }
     image.prompt_icon_checked = false;
     image.gpu_write_tick = CurrentTick();
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
@@ -799,6 +810,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc, ViewMemo* memo) {
     Image& image = slot_images[image_id];
     WatchImage(image, "depth target");
+    const bool was_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     if (True(image.flags & ImageFlagBits::SharedHotPage)) {
         std::scoped_lock lock{mutex};
         UntrackImage(image_id);
@@ -807,7 +819,11 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     if (True(image.flags & ImageFlagBits::DirectImmutable)) {
         DemoteDirectImmutable(image_id);
     }
-    image.flags |= ImageFlagBits::GpuModified;
+    if (!was_gpu_modified) {
+        std::scoped_lock lock{mutex};
+        image.flags |= ImageFlagBits::GpuModified;
+        DetachImageBindlessViewsLocked(image);
+    }
     image.prompt_icon_checked = false;
     image.gpu_write_tick = CurrentTick();
     image.usage.depth_target = 1;
@@ -1403,13 +1419,24 @@ void TextureCache::MarkDirectImmutableAsset(ImageId image_id,
     TouchImage(image);
 }
 
+void TextureCache::DetachImageBindlessViewsLocked(Image& image) noexcept {
+    for (const auto& b : image.backing_images) {
+        for (const ImageViewId vid : b.image_view_ids) {
+            if (vid && slot_image_views.is_allocated(vid)) {
+                slot_image_views[vid].DetachBindlessEarly();
+            }
+        }
+    }
+}
+
 void TextureCache::DemoteDirectImmutableLocked(ImageId image_id, Image& image) noexcept {
     if (False(image.flags & ImageFlagBits::DirectImmutable)) {
         return;
     }
     UntrackImage(image_id);
-    image.flags &= ~ImageFlagBits::DirectImmutable;
+    image.flags &= ~(ImageFlagBits::DirectImmutable | ImageFlagBits::NoGuestBacking);
     image.flags |= ImageFlagBits::GpuModified;
+    DetachImageBindlessViewsLocked(image);
     if (const auto it = direct_assets_by_addr.find(image.info.guest_address);
         it != direct_assets_by_addr.end() && (!image_id || it->second == image_id)) {
         direct_assets_by_addr.erase(it);
@@ -1447,6 +1474,10 @@ void TextureCache::ProcessDirectTextureEvents(Core::MemoryManager* memory) {
             if (ev.addr == 0 || ev.byte_size == 0) {
                 continue;
             }
+            // Erase stale cached T# descriptors for the retired guest range BEFORE FreeImage
+            // triggers Bindless unregistration, preventing ghost-texture resurrection from freed
+            // CGGpuFreeListAllocatorGnm blocks.
+            Vulkan::BindlessRegistry::NoteGuestTextureRangeRetiredGlobal(ev.addr, ev.byte_size);
             ImageIds stale;
             ForEachImageInRegion(ev.addr, static_cast<size_t>(ev.byte_size),
                                  [&](ImageId id, Image& img) {

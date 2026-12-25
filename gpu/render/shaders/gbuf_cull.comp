@@ -94,8 +94,8 @@ struct GpuIndirectDrawCmd {
 layout(push_constant) uniform GbufCullPush {
     uint instance_count;
     uint max_draws_per_bucket;
-    uint pad0;
-    uint pad1;
+    uint bisect_min_inst; // 0xFFFFFFFFu = disabled
+    uint bisect_max_inst;
 } pc;
 
 layout(set = 0, binding = 0, scalar) readonly buffer MeshesHotBuf {
@@ -148,6 +148,10 @@ const uint kNumGbufBuckets = 17u;
 void main() {
     const uint inst_id = gl_GlobalInvocationID.x;
     if (inst_id >= pc.instance_count) {
+        return;
+    }
+    if (pc.bisect_min_inst != 0xFFFFFFFFu &&
+        inst_id >= pc.bisect_min_inst && inst_id <= pc.bisect_max_inst) {
         return;
     }
 

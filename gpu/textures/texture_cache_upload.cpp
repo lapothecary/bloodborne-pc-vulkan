@@ -259,6 +259,7 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += linear_offset;
     }
     runtime.UploadImage(&image, linear, copies);
+    image.flags &= ~ImageFlagBits::NoGuestBacking;
     if (True(image.flags & ImageFlagBits::SharedHotPage)) {
         image.hash = ComputeSmallOrSampleHash(info);
         image.hot_check_tick = gc_tick;

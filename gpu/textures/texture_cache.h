@@ -472,6 +472,7 @@ private:
     void NoteHotImageHit(Image& image) noexcept;
     [[nodiscard]] bool IsHotGranuleRange(VAddr addr, u64 size) const noexcept;
     void DeleteImage(ImageId image_id);
+    void DetachImageBindlessViewsLocked(Image& image) noexcept;
     void FreeImage(ImageId image_id) {
         UntrackImage(image_id);
         UnregisterImage(image_id);

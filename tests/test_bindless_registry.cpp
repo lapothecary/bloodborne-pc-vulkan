@@ -458,6 +458,86 @@ static void TestEntityDolSlotReactiveEvictAndRebind() {
     assert(sub_balance == 0u);
 }
 
+static void TestRetireRangeAndPostRetireCallback() {
+    // 1. RetireRange (`EraseRange`) clears cached T# + pending queue for [addr, addr + size)
+    //    without touching neighbors, preventing ghost-texture re-enqueue.
+    BindlessPendingMaterializeQueue q;
+    const BindlessTexLookupKey k_before{0x81FFF0000ULL, false};
+    const BindlessTexLookupKey k_in0{0x820000000ULL, false};
+    const BindlessTexLookupKey k_in1{0x820018000ULL, true};
+    const BindlessTexLookupKey k_end{0x820040000ULL, false}; // exclusive end
+    const std::array<uint32_t, 8> ts{10u, 20u, 30u, 40u, 50u, 60u, 70u, 0u};
+
+    assert(q.CacheTSharp(k_before, ts));
+    assert(q.CacheTSharp(k_in0, ts));
+    assert(q.CacheTSharp(k_in1, ts));
+    assert(q.CacheTSharp(k_end, ts));
+    assert(q.Enqueue(k_before));
+    assert(q.Enqueue(k_in0));
+    assert(q.Enqueue(k_in1));
+    assert(q.Enqueue(k_end));
+
+    const size_t erased = q.EraseRange(0x820000000ULL, 0x40000ULL);
+    assert(erased == 4u); // 2 T# entries + 2 queued entries
+    assert(!q.HasCachedTSharp(k_in0) && !q.HasCachedTSharp(k_in1));
+    assert(q.HasCachedTSharp(k_before) && q.HasCachedTSharp(k_end));
+
+    // Simulating RepatchMaterialsForTexKeyLocked guard: retired keys without T# are NOT re-enqueued.
+    assert(!(q.HasCachedTSharp(k_in0) && q.Enqueue(k_in0)));
+
+    // 2. PopBatch predicate accepts keys held solely by external_tex_sub_refs_ (entity DOL1/DOL2).
+    std::unordered_map<BindlessTexLookupKey, uint32_t, BindlessTexLookupKeyHash> ext_refs;
+    ext_refs[k_before] = 1u; // DOL-only subscriber (no material subscriber!)
+    ext_refs[k_end] = 1u;
+    std::vector<BindlessPendingMaterializeQueue::BatchItem> batch;
+    q.PopBatch(
+        8u,
+        [&](const BindlessTexLookupKey& k) noexcept {
+            return ext_refs.find(k) != ext_refs.end();
+        },
+        batch);
+    assert(batch.size() == 2u);
+    assert((batch[0].key == k_before && batch[1].key == k_end) ||
+           (batch[0].key == k_end && batch[1].key == k_before));
+    assert(q.Empty());
+
+    // 3. BindlessSlotAllocator::ReclaimCompletedIf reports exact reclaimed slots strictly post-tick
+    //    (used to overwrite Vulkan descriptors only after retire_tick finishes: VUID 03047).
+    BindlessSlotAllocator alloc(32u, kBindlessReservedTextureSlots);
+    const uint32_t s0 = alloc.Allocate();
+    const uint32_t s1 = alloc.Allocate();
+    const uint32_t s2 = alloc.Allocate();
+    assert(alloc.Retire(s0, 20u));
+    assert(alloc.Retire(s1, 10u)); // Unsorted tick forces unsorted quarantine scan
+    assert(alloc.Retire(s2, 30u));
+
+    std::vector<uint32_t> reclaimed_slots;
+    assert(alloc.ReclaimCompletedIf([](uint64_t t) { return t <= 5u; },
+                                    [&](uint32_t s) { reclaimed_slots.push_back(s); }) == 0u);
+    assert(reclaimed_slots.empty());
+
+    assert(alloc.ReclaimCompletedIf([](uint64_t t) { return t <= 15u; },
+                                    [&](uint32_t s) { reclaimed_slots.push_back(s); }) == 1u);
+    assert(reclaimed_slots.size() == 1u && reclaimed_slots[0] == s1);
+
+    reclaimed_slots.clear();
+    assert(alloc.ReclaimCompletedIf([](uint64_t t) { return t <= 30u; },
+                                    [&](uint32_t s) { reclaimed_slots.push_back(s); }) == 2u);
+    assert(reclaimed_slots.size() == 2u);
+    assert((reclaimed_slots[0] == s0 && reclaimed_slots[1] == s2) ||
+           (reclaimed_slots[0] == s2 && reclaimed_slots[1] == s0));
+
+    // 4. BindlessStagingRingTracker::OldestInFlightTick() returns exact oldest tick for wait flush.
+    BindlessStagingRingTracker<4u> ring;
+    ring.Reset();
+    assert(ring.OldestInFlightTick() == 0u);
+    ring.MarkSubmitted(0u, 105u);
+    ring.MarkSubmitted(1u, 102u);
+    ring.MarkSubmitted(2u, 108u);
+    ring.MarkSubmitted(3u, 104u);
+    assert(ring.OldestInFlightTick() == 102u);
+}
+
 int main() {
     TestEnvParser();
     TestMaterialEntryLayoutAndHash();
@@ -469,6 +549,7 @@ int main() {
     TestGbufAuditStats();
     TestPendingMaterializeQueue();
     TestEntityDolSlotReactiveEvictAndRebind();
-    std::printf("[bindless-registry-test] All 10 test suites PASSED!\n");
+    TestRetireRangeAndPostRetireCallback();
+    std::printf("[bindless-registry-test] All 11 test suites PASSED!\n");
     return 0;
 }

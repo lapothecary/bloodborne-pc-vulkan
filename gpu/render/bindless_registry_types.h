@@ -350,8 +350,8 @@ public:
         return true;
     }
 
-    template <typename IsFreePred>
-    uint32_t ReclaimCompletedIf(IsFreePred&& is_free) {
+    template <typename IsFreePred, typename OnReclaimFn>
+    uint32_t ReclaimCompletedIf(IsFreePred&& is_free, OnReclaimFn&& on_reclaimed) {
         uint32_t reclaimed = 0u;
         if (!has_unsorted_ticks_) {
             while (!quarantine_.empty() && is_free(quarantine_.front().retire_tick)) {
@@ -359,6 +359,7 @@ public:
                 quarantine_.pop_front();
                 if (slot >= reserved_slots_ && slot < capacity_ && slot_state_[slot] == 2u) {
                     slot_state_[slot] = 0u;
+                    on_reclaimed(slot);
                     free_list_.push_back(slot);
                     ++total_reclaimed_;
                     ++reclaimed;
@@ -378,6 +379,7 @@ public:
                 if (item.slot >= reserved_slots_ && item.slot < capacity_ &&
                     slot_state_[item.slot] == 2u) {
                     slot_state_[item.slot] = 0u;
+                    on_reclaimed(item.slot);
                     free_list_.push_back(item.slot);
                     ++total_reclaimed_;
                     ++reclaimed;
@@ -395,6 +397,11 @@ public:
         max_retire_tick_ = new_max;
         has_unsorted_ticks_ = still_unsorted;
         return reclaimed;
+    }
+
+    template <typename IsFreePred>
+    uint32_t ReclaimCompletedIf(IsFreePred&& is_free) {
+        return ReclaimCompletedIf(std::forward<IsFreePred>(is_free), [](uint32_t) noexcept {});
     }
 
     uint32_t ReclaimCompleted(uint64_t completed_tick) {
@@ -609,6 +616,12 @@ public:
         return (it != key_to_entry_.end()) ? it->second.slot : kInvalidBindlessSlot;
     }
 
+    template <typename IsFreePred, typename OnReclaimFn>
+    uint32_t ReclaimCompletedIf(IsFreePred&& is_free, OnReclaimFn&& on_reclaimed) {
+        return alloc_.ReclaimCompletedIf(std::forward<IsFreePred>(is_free),
+                                         std::forward<OnReclaimFn>(on_reclaimed));
+    }
+
     template <typename IsFreePred>
     uint32_t ReclaimCompletedIf(IsFreePred&& is_free) {
         return alloc_.ReclaimCompletedIf(std::forward<IsFreePred>(is_free));
@@ -754,6 +767,12 @@ public:
         std::sort(out_ids.begin(), out_ids.end());
     }
 
+    template <typename IsFreePred, typename OnReclaimFn>
+    uint32_t ReclaimCompletedIf(IsFreePred&& is_free, OnReclaimFn&& on_reclaimed) {
+        return alloc_.ReclaimCompletedIf(std::forward<IsFreePred>(is_free),
+                                         std::forward<OnReclaimFn>(on_reclaimed));
+    }
+
     template <typename IsFreePred>
     uint32_t ReclaimCompletedIf(IsFreePred&& is_free) {
         return alloc_.ReclaimCompletedIf(std::forward<IsFreePred>(is_free));
@@ -833,6 +852,16 @@ public:
 
     [[nodiscard]] uint64_t LastTick(uint32_t idx) const noexcept {
         return idx < kSlots ? ticks_[idx] : 0u;
+    }
+
+    [[nodiscard]] uint64_t OldestInFlightTick() const noexcept {
+        uint64_t oldest = 0u;
+        for (uint32_t i = 0u; i < kSlots; ++i) {
+            if (ticks_[i] != 0u && (oldest == 0u || ticks_[i] < oldest)) {
+                oldest = ticks_[i];
+            }
+        }
+        return oldest;
     }
 
 private:
@@ -982,6 +1011,36 @@ public:
     void EraseKey(const BindlessTexLookupKey& key) noexcept {
         in_queue_.erase(key);
         tsharp_cache_.erase(key);
+    }
+
+    /// Removes all cached `T#` and pending queue entries whose `guest_addr` falls in `[addr, addr + size)`.
+    /// Used on `DirectTextures::EventKind::RetireRange` so freed GARLIC blocks never resurrect.
+    size_t EraseRange(uint64_t addr, uint64_t size) noexcept {
+        if (addr == 0u || size == 0u) {
+            return 0u;
+        }
+        const uint64_t end = (UINT64_MAX - addr < size) ? UINT64_MAX : (addr + size);
+        size_t erased = 0u;
+        for (auto it = tsharp_cache_.begin(); it != tsharp_cache_.end();) {
+            if (it->first.guest_addr >= addr && it->first.guest_addr < end) {
+                it = tsharp_cache_.erase(it);
+                ++erased;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = in_queue_.begin(); it != in_queue_.end();) {
+            if (it->first.guest_addr >= addr && it->first.guest_addr < end) {
+                it = in_queue_.erase(it);
+                ++erased;
+            } else {
+                ++it;
+            }
+        }
+        if (in_queue_.empty()) {
+            queue_.clear();
+        }
+        return erased;
     }
 
     /// Checks whether a cached raw 8-dword `T#` exists for `key`.

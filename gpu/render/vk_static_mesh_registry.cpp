@@ -811,7 +811,7 @@ bool StaticMeshRegistry::EnsureGbufGpuResources() {
         return false;
     }
     const bool low_vram = instance.IsLowVramDevice();
-    gbuf_max_draws_per_bucket_ = low_vram ? 512u : 1024u;
+    gbuf_max_draws_per_bucket_ = low_vram ? 1024u : 2048u;
 
     entity_gbuf_cold_ssbo_ = std::make_unique<VideoCore::Buffer>(
         instance, 0, static_cast<u64>(kMaxStaticMeshEntities) * sizeof(GpuStaticEntityGbufCold),
@@ -2306,6 +2306,175 @@ void StaticMeshRegistry::MaybeLogPeriodicAudit() {
         last_audit_log_ns_ = now_ns;
         LogAuditSummary("5s");
     }
+}
+
+namespace {
+std::mutex g_gbuf_mdi_bisect_mutex;
+GbufMdiBisectInfo g_gbuf_mdi_bisect_info{};
+} // namespace
+
+void StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(const GbufMdiBisectInfo& info) noexcept {
+    std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
+    g_gbuf_mdi_bisect_info = info;
+}
+
+GbufMdiBisectInfo StaticMeshRegistry::SnapshotGbufMdiBisectInfoGlobal() noexcept {
+    std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
+    return g_gbuf_mdi_bisect_info;
+}
+
+void StaticMeshRegistry::SnapshotVisibleGbufInstances(
+    const GpuGbufCullView& view, const u32* entity_states, u32 inst_count,
+    std::vector<u32>& out_visible_inst_ids) const {
+    out_visible_inst_ids.clear();
+    if (!entity_states || inst_count == 0u || cpu_instances_.empty()) {
+        return;
+    }
+    const u32 limit = std::min<u32>(inst_count, static_cast<u32>(cpu_instances_.size()));
+    const u32 mesh_limit = static_cast<u32>(
+        std::min(cpu_meshes_hot_.size(), cpu_meshes_cold_.size()));
+    const u32 dg_limit = static_cast<u32>(cpu_draw_groups_.size());
+    constexpr u16 kReqFlags = kMeshFlagAlive | kMeshFlagGBufEligible;
+    const bool check_dg = (view.view_flags & kGbufCullFlagHasDrawGroup) != 0u;
+
+    out_visible_inst_ids.reserve(1024u);
+    for (u32 inst_id = 0u; inst_id < limit; ++inst_id) {
+        const auto& inst = cpu_instances_[inst_id];
+        if ((inst.flags & kInstFlagActive) == 0u || inst.mesh_id >= mesh_limit ||
+            inst.entity_slot >= kMaxStaticMeshEntities) {
+            continue;
+        }
+        const u32 estate = entity_states[inst.entity_slot];
+        if ((estate >> 8u) != inst.entity_gen || (estate & 4u) == 0u ||
+            (estate & 3u) != inst.lod_level) {
+            continue;
+        }
+        const u64 masked = inst.draw_mask64 & view.vis_mask64;
+        if (static_cast<u32>(masked) == 0u || static_cast<u32>(masked >> 32u) == 0u) {
+            continue;
+        }
+        if (check_dg && inst.draw_group_slot != 0u && inst.draw_group_slot < dg_limit) {
+            const auto& dg = cpu_draw_groups_[inst.draw_group_slot];
+            u32 any_bit = 0u;
+            for (u32 w = 0u; w < 8u; ++w) {
+                any_bit |= (dg.words[w] & view.active_draw_group[w]);
+            }
+            if (any_bit == 0u) {
+                continue;
+            }
+        }
+        bool culled = false;
+        for (u32 p = 0u; p < 6u; ++p) {
+            const float nx = view.frustum_planes[p][0];
+            const float ny = view.frustum_planes[p][1];
+            const float nz = view.frustum_planes[p][2];
+            const float nw = view.frustum_planes[p][3];
+            const float vx = (nx >= 0.0f) ? inst.aabb_max[0] : inst.aabb_min[0];
+            const float vy = (ny >= 0.0f) ? inst.aabb_max[1] : inst.aabb_min[1];
+            const float vz = (nz >= 0.0f) ? inst.aabb_max[2] : inst.aabb_min[2];
+            if (nx * vx + ny * vy + nz * vz + nw < 0.0f) {
+                culled = true;
+                break;
+            }
+        }
+        if (culled) {
+            continue;
+        }
+        const auto& mesh = cpu_meshes_hot_[inst.mesh_id];
+        if ((mesh.flags & kReqFlags) != kReqFlags || mesh.chunk_gen != inst.chunk_gen ||
+            mesh.index_count < 3u) {
+            continue;
+        }
+        const auto& cold = cpu_meshes_cold_[inst.mesh_id];
+        const u32 pso_bkt = cold.pso_bucket_id;
+        if (pso_bkt < 1u || pso_bkt > 4u || cold.material_id == 0u ||
+            cold.chunk_gen != inst.chunk_gen) {
+            continue;
+        }
+        if (((view.bucket_enable_mask >> pso_bkt) & 1u) == 0u) {
+            continue;
+        }
+        out_visible_inst_ids.push_back(inst_id);
+    }
+}
+
+GbufMdiBisectInfo StaticMeshRegistry::BuildGbufMdiBisectInfo(
+    u32 selected_ordinal, u32 inst_id, u32 total_visible, const u32* entity_states,
+    const BindlessRegistry& bindless) const noexcept {
+    GbufMdiBisectInfo info{};
+    info.total_visible = total_visible;
+    info.selected_ordinal = selected_ordinal;
+    info.inst_id = inst_id;
+    if (inst_id >= cpu_instances_.size()) {
+        return info;
+    }
+    const auto& inst = cpu_instances_[inst_id];
+    if (inst.mesh_id >= cpu_meshes_hot_.size() || inst.mesh_id >= cpu_meshes_cold_.size()) {
+        return info;
+    }
+    const auto& mesh = cpu_meshes_hot_[inst.mesh_id];
+    const auto& cold = cpu_meshes_cold_[inst.mesh_id];
+    info.valid = true;
+    info.entity_slot = inst.entity_slot;
+    info.mesh_id = inst.mesh_id;
+    info.pso_bucket = cold.pso_bucket_id;
+    info.index_count = mesh.index_count;
+    info.mat_id = cold.material_id;
+    if (entity_states && inst.entity_slot < kMaxStaticMeshEntities) {
+        const u32 packed_mid = entity_states[kMaxStaticMeshEntities + (inst.entity_slot >> 2u)];
+        info.live_mat_id_u8 = (packed_mid >> ((inst.entity_slot & 3u) * 8u)) & 0xFFu;
+    }
+    if (inst.entity_slot < cpu_entity_gbuf_cold_.size()) {
+        const auto& ecold = cpu_entity_gbuf_cold_[inst.entity_slot];
+        info.static_mat_id_u8 = ecold.mat_id_u8;
+        info.dol1_slot = ecold.dol1_slot;
+        info.dol2_slot = ecold.dol2_slot;
+    }
+
+    const auto fill_tex = [](u16 slot, const BindlessTexSlotMeta& m,
+                             u64 key_va) noexcept -> GbufMdiBisectTexInfo {
+        GbufMdiBisectTexInfo t{};
+        t.slot = slot;
+        t.guest_va = (m.guest_addr != 0u) ? m.guest_addr : key_va;
+        t.width = m.width;
+        t.height = m.height;
+        t.vk_format = m.vk_format;
+        t.is_srgb = m.is_srgb;
+        t.is_gpu_rt = m.is_gpu_rt;
+        t.live = m.live;
+        return t;
+    };
+
+    const auto minsp = bindless.InspectMaterialSlots(cold.material_id);
+    if (minsp.valid) {
+        static constexpr std::array<u32, 6> kMap = {
+            kMatTexDiffuse0, kMatTexNormal0, kMatTexSpec0,
+            kMatTexShininess0, kMatTexDiffuse1, kMatTexBlendMask,
+        };
+        for (u32 i = 0u; i < 6u; ++i) {
+            const u32 ti = kMap[i];
+            info.mat_tex[i] =
+                fill_tex(minsp.entry.tex_slots[ti], minsp.slot_meta[ti], minsp.key.tex_guest_addrs[ti]);
+        }
+        const u16 eff_dol1 = (info.dol1_slot != 0xFFFFu)
+                                 ? info.dol1_slot
+                                 : minsp.entry.tex_slots[kMatTexLightmapDol1];
+        const u16 eff_dol2 = (info.dol2_slot != 0xFFFFu)
+                                 ? info.dol2_slot
+                                 : minsp.entry.tex_slots[kMatTexLightmapDol2];
+        info.dol1_tex = fill_tex(eff_dol1, bindless.InspectTextureSlot(eff_dol1),
+                                 minsp.key.tex_guest_addrs[kMatTexLightmapDol1]);
+        info.dol2_tex = fill_tex(eff_dol2, bindless.InspectTextureSlot(eff_dol2),
+                                 minsp.key.tex_guest_addrs[kMatTexLightmapDol2]);
+    } else {
+        if (info.dol1_slot != 0xFFFFu) {
+            info.dol1_tex = fill_tex(info.dol1_slot, bindless.InspectTextureSlot(info.dol1_slot), 0u);
+        }
+        if (info.dol2_slot != 0xFFFFu) {
+            info.dol2_tex = fill_tex(info.dol2_slot, bindless.InspectTextureSlot(info.dol2_slot), 0u);
+        }
+    }
+    return info;
 }
 
 } // namespace Vulkan

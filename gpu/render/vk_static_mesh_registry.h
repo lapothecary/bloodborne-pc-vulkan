@@ -143,6 +143,37 @@ struct EntityGbufColdAuditSample {
     bool has_sample{false};
 };
 
+struct GbufMdiBisectTexInfo {
+    u16 slot{0xFFFFu};
+    u64 guest_va{0};
+    u32 width{0};
+    u32 height{0};
+    u32 vk_format{0};
+    u8 is_srgb{0};
+    u8 is_gpu_rt{0};
+    u8 live{0};
+};
+
+struct GbufMdiBisectInfo {
+    bool valid{false};
+    u32 total_visible{0};
+    u32 selected_ordinal{0}; // 1-based ordinal when min == max >= 1
+    u32 inst_id{0};
+    u32 entity_slot{0};
+    u32 mesh_id{0};
+    u32 pso_bucket{0};
+    u32 index_count{0};
+    u32 mat_id{0};
+    u32 live_mat_id_u8{0xFFu};
+    u32 static_mat_id_u8{0u};
+    u16 dol1_slot{0xFFFFu};
+    u16 dol2_slot{0xFFFFu};
+    GbufMdiBisectTexInfo dol1_tex{};
+    GbufMdiBisectTexInfo dol2_tex{};
+    // [0]=Diff0, [1]=Norm0, [2]=Spec0, [3]=Shin0, [4]=Diff1, [5]=Mask
+    std::array<GbufMdiBisectTexInfo, 6> mat_tex{};
+};
+
 class StaticMeshRegistry {
 public:
     StaticMeshRegistry(const Instance& instance, Scheduler& scheduler, Runtime& runtime);
@@ -283,6 +314,17 @@ public:
 
     [[nodiscard]] GbufMdiCullReadbackStats SnapshotGbufCullReadbackStats() noexcept;
     [[nodiscard]] EntityGbufColdAuditSample SnapshotEntityGbufColdAudit() const noexcept;
+
+    /// One-shot CPU visibility snapshot matching `gbuf_cull.comp` (sorted ascending by `inst_id`).
+    /// Called ONLY when God Menu MDI Draw Bisector is enabled (`0.000 ms` when OFF, `0 B` VRAM).
+    void SnapshotVisibleGbufInstances(const GpuGbufCullView& view, const u32* entity_states,
+                                      u32 inst_count,
+                                      std::vector<u32>& out_visible_inst_ids) const;
+    [[nodiscard]] GbufMdiBisectInfo BuildGbufMdiBisectInfo(
+        u32 selected_ordinal, u32 inst_id, u32 total_visible, const u32* entity_states,
+        const BindlessRegistry& bindless) const noexcept;
+    static void PublishGbufMdiBisectInfoGlobal(const GbufMdiBisectInfo& info) noexcept;
+    [[nodiscard]] static GbufMdiBisectInfo SnapshotGbufMdiBisectInfoGlobal() noexcept;
 
     /// Returns whether GPU-Driven StaticMeshRegistry is supported and enabled (Tier 1 or Tier 2).
     [[nodiscard]] bool IsAvailable() const noexcept {
@@ -503,11 +545,11 @@ private:
     u32 max_draws_per_view_bucket_{2048u};
     ShadowMdiCullReadbackStats cull_readback_stats_{};
 
-    // Lazy 4-slot ring for Tier 2 Main-Scene G-Buffer MDI (`gbuf_cull.comp`, 0 B when Off).
+    // Lazy 8-slot ring for Tier 2 Main-Scene G-Buffer MDI (`gbuf_cull.comp`, 0 B when Off).
     std::array<GbufRingFrameBuffers, kGbufMdiCullRingSlots> gbuf_ring_{};
     std::unique_ptr<VideoCore::Buffer> gbuf_draw_count_readback_buf_;
     u32 gbuf_ring_cursor_{0};
-    u32 gbuf_max_draws_per_bucket_{1024u};
+    u32 gbuf_max_draws_per_bucket_{2048u};
     GbufMdiCullReadbackStats gbuf_readback_stats_{};
 
     // CPU mirrors & metadata tables (CPU 3 thread only).

@@ -41,6 +41,7 @@ enum ImageFlagBits : u32 {
     SharedHotPage = 1 << 5,   ///< C1: small (<= 16 KiB) CPU-hot page texture checked once/tick via XXH3 (no page traps)
     Registered = 1 << 6,      ///< in the cache's page table
     Picked = 1 << 7,      ///< seen in the current region walk
+    NoGuestBacking = 1 << 8,  ///< V3.2g: uploaded straight into VkImage without CPU-tiled dst_va (never GC-evict)
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 

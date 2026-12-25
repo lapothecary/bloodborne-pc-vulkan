@@ -5114,6 +5114,173 @@ void DrawSettingsTabBody(bool& keep_open) {
                     "%s", BbSettings::MenuText("(Auto-fallback: Upscaler/Motion MRT active)",
                                                "(Авто-фоллбэк: активен Upscaler/Motion MRT)"));
             }
+            bool mdi_bisect = s.dbg_gbuf_mdi_bisect_enable.load(std::memory_order_relaxed);
+            if (ImGui::Checkbox(BbSettings::MenuText("Enable MDI Draw Bisector (skip range)",
+                                                     "Включить бисекцию MDI дроу (пропуск диапазона)"),
+                                &mdi_bisect)) {
+                s.dbg_gbuf_mdi_bisect_enable.store(mdi_bisect, std::memory_order_relaxed);
+                if (!mdi_bisect) {
+                    s.dbg_gbuf_mdi_bisect_min.store(0, std::memory_order_relaxed);
+                    s.dbg_gbuf_mdi_bisect_max.store(0, std::memory_order_relaxed);
+                } else {
+                    s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);
+                }
+            }
+            if (mdi_bisect) {
+                const auto binfo = Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectInfoGlobal();
+                const int mtotal = static_cast<int>(binfo.total_visible);
+                const int mhi = std::max(mtotal, 1);
+                int mmin =
+                    std::clamp(s.dbg_gbuf_mdi_bisect_min.load(std::memory_order_relaxed), 0, mhi);
+                int mmax =
+                    std::clamp(s.dbg_gbuf_mdi_bisect_max.load(std::memory_order_relaxed), 0, mhi);
+                if (ImGui::Button(BbSettings::MenuText("Refresh Snapshot##gbuf_mdi",
+                                                       "Обновить снимок##gbuf_mdi"))) {
+                    s.dbg_gbuf_mdi_bisect_refresh.store(true, std::memory_order_release);
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled(
+                    BbSettings::MenuText("Visible MDI draws: %d | Skipping: %d..%d",
+                                         "Видимых MDI дроу: %d | Пропуск: %d..%d"),
+                    mtotal, mmin, mmax);
+                bool mrng_changed = false;
+                ImGui::SetNextItemWidth(300.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("MDI Skip Min", "MDI Пропуск От (Min)"),
+                                     &mmin, 0, mhi)) {
+                    if (mmin == 0) {
+                        mmax = 0;
+                    } else if (mmax < mmin) {
+                        mmax = mmin;
+                    }
+                    mrng_changed = true;
+                }
+                ImGui::SetNextItemWidth(300.0f);
+                if (ImGui::SliderInt(BbSettings::MenuText("MDI Skip Max", "MDI Пропуск До (Max)"),
+                                     &mmax, 0, mhi)) {
+                    if (mmax == 0) {
+                        mmin = 0;
+                    } else if (mmin == 0) {
+                        mmin = 1;
+                    } else if (mmin > mmax) {
+                        mmin = mmax;
+                    }
+                    mrng_changed = true;
+                }
+                if (ImGui::Button("All (1..N)##gbuf_mdi") && mtotal > 0) {
+                    mmin = 1;
+                    mmax = mtotal;
+                    mrng_changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("First Half##gbuf_mdi") && mmin >= 1 && mmax > mmin) {
+                    mmax = mmin + (mmax - mmin) / 2;
+                    mrng_changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Second Half##gbuf_mdi") && mmin >= 1 && mmax > mmin) {
+                    mmin = mmin + (mmax - mmin) / 2 + 1;
+                    mrng_changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Prev##gbuf_mdi") && mtotal > 0) {
+                    mmin = (mmin > 1) ? (mmin - 1) : 1;
+                    mmax = mmin;
+                    mrng_changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Next##gbuf_mdi") && mtotal > 0) {
+                    mmin = (mmin < mtotal) ? (mmin + 1) : mtotal;
+                    mmax = mmin;
+                    mrng_changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Reset##gbuf_mdi")) {
+                    mmin = 0;
+                    mmax = 0;
+                    mrng_changed = true;
+                }
+                if (mrng_changed) {
+                    s.dbg_gbuf_mdi_bisect_min.store(mmin, std::memory_order_relaxed);
+                    s.dbg_gbuf_mdi_bisect_max.store(mmax, std::memory_order_relaxed);
+                }
+                if (mmin >= 1 && mmin == mmax && binfo.valid) {
+                    ImGui::Text("MDI #%u/%u: inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
+                                "lset=%u(st=%u) dol=(%u,%u)",
+                                binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
+                                binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket,
+                                binfo.index_count, binfo.mat_id, binfo.live_mat_id_u8,
+                                binfo.static_mat_id_u8, static_cast<unsigned>(binfo.dol1_slot),
+                                static_cast<unsigned>(binfo.dol2_slot));
+                    static constexpr const char* kTexNames[6] = {
+                        "Diff0", "Norm0", "Spec0", "Shin0", "Diff1", "Mask",
+                    };
+                    const int tex_count = (binfo.pso_bucket == 2u) ? 6 : 4;
+                    for (int ti = 0; ti < tex_count; ++ti) {
+                        const auto& t = binfo.mat_tex[ti];
+                        ImGui::TextDisabled("  %-5s: slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                            kTexNames[ti], static_cast<unsigned>(t.slot),
+                                            static_cast<unsigned long long>(t.guest_va), t.width,
+                                            t.height, t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                            static_cast<unsigned>(t.is_gpu_rt),
+                                            static_cast<unsigned>(t.live));
+                    }
+                    ImGui::TextDisabled("  DOL1 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                        static_cast<unsigned>(binfo.dol1_tex.slot),
+                                        static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
+                                        binfo.dol1_tex.width, binfo.dol1_tex.height,
+                                        binfo.dol1_tex.vk_format,
+                                        static_cast<unsigned>(binfo.dol1_tex.is_srgb),
+                                        static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
+                                        static_cast<unsigned>(binfo.dol1_tex.live));
+                    ImGui::TextDisabled("  DOL2 : slot=%-5u va=0x%012llx %ux%u fmt=%u srgb=%u rt=%u live=%u",
+                                        static_cast<unsigned>(binfo.dol2_tex.slot),
+                                        static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
+                                        binfo.dol2_tex.width, binfo.dol2_tex.height,
+                                        binfo.dol2_tex.vk_format,
+                                        static_cast<unsigned>(binfo.dol2_tex.is_srgb),
+                                        static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
+                                        static_cast<unsigned>(binfo.dol2_tex.live));
+                    if (ImGui::Button(BbSettings::MenuText("Log to stderr##gbuf_mdi",
+                                                           "Записать в stderr##gbuf_mdi"))) {
+                        std::fprintf(
+                            stderr,
+                            "[GbufMdiBisect] #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u mat=%u "
+                            "lset=%u(st=%u) dol=(%u,%u)\n",
+                            binfo.selected_ordinal, binfo.total_visible, binfo.inst_id,
+                            binfo.entity_slot, binfo.mesh_id, binfo.pso_bucket, binfo.index_count,
+                            binfo.mat_id, binfo.live_mat_id_u8, binfo.static_mat_id_u8,
+                            static_cast<unsigned>(binfo.dol1_slot),
+                            static_cast<unsigned>(binfo.dol2_slot));
+                        for (int ti = 0; ti < tex_count; ++ti) {
+                            const auto& t = binfo.mat_tex[ti];
+                            std::fprintf(
+                                stderr,
+                                "  [GbufMdiBisect] %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
+                                kTexNames[ti], static_cast<unsigned>(t.slot),
+                                static_cast<unsigned long long>(t.guest_va), t.width, t.height,
+                                t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                static_cast<unsigned>(t.is_gpu_rt), static_cast<unsigned>(t.live));
+                        }
+                        std::fprintf(
+                            stderr,
+                            "  [GbufMdiBisect] DOL1  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n"
+                            "  [GbufMdiBisect] DOL2  slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
+                            static_cast<unsigned>(binfo.dol1_tex.slot),
+                            static_cast<unsigned long long>(binfo.dol1_tex.guest_va),
+                            binfo.dol1_tex.width, binfo.dol1_tex.height, binfo.dol1_tex.vk_format,
+                            static_cast<unsigned>(binfo.dol1_tex.is_srgb),
+                            static_cast<unsigned>(binfo.dol1_tex.is_gpu_rt),
+                            static_cast<unsigned>(binfo.dol1_tex.live),
+                            static_cast<unsigned>(binfo.dol2_tex.slot),
+                            static_cast<unsigned long long>(binfo.dol2_tex.guest_va),
+                            binfo.dol2_tex.width, binfo.dol2_tex.height, binfo.dol2_tex.vk_format,
+                            static_cast<unsigned>(binfo.dol2_tex.is_srgb),
+                            static_cast<unsigned>(binfo.dol2_tex.is_gpu_rt),
+                            static_cast<unsigned>(binfo.dol2_tex.live));
+                        std::fflush(stderr);
+                    }
+                }
+            }
             ImGui::Spacing();
         }
         ImGui::SeparatorText(BbSettings::MenuText("Draw Call Bisector & Shadow Inspector (Dev)",

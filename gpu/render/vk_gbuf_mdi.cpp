@@ -8,6 +8,7 @@
 
 #include <fmt/format.h>
 
+#include "bbport_settings.h"
 #include "bbgpu/shaders/gbuf_cull_comp.h"
 #include "bbgpu/shaders/gbuf_mdi_1l_frag.h"
 #include "bbgpu/shaders/gbuf_mdi_2l_alb_frag.h"
@@ -27,8 +28,8 @@ namespace {
 struct GbufCullPushConstants {
     u32 instance_count;
     u32 max_draws_per_bucket;
-    u32 pad0;
-    u32 pad1;
+    u32 bisect_min_inst; // 0xFFFFFFFFu = disabled
+    u32 bisect_max_inst;
 };
 static_assert(sizeof(GbufCullPushConstants) == 16u);
 
@@ -530,11 +531,62 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         return false;
     }
 
+    u32 bisect_min_inst = 0xFFFFFFFFu;
+    u32 bisect_max_inst = 0u;
+    auto& settings = BbSettings::Get();
+    if (settings.dbg_gbuf_mdi_bisect_enable.load(std::memory_order_relaxed)) [[unlikely]] {
+        const bool want_refresh =
+            !bisect_was_enabled_ ||
+            settings.dbg_gbuf_mdi_bisect_refresh.exchange(false, std::memory_order_acq_rel);
+        bisect_was_enabled_ = true;
+        if (want_refresh) {
+            registry.SnapshotVisibleGbufInstances(cv, ring.entity_state_mapped, inst_count,
+                                                  bisect_snapshot_insts_);
+            bisect_published_total_ = static_cast<u32>(bisect_snapshot_insts_.size());
+            bisect_published_valid_ = false;
+            GbufMdiBisectInfo hdr{};
+            hdr.total_visible = bisect_published_total_;
+            StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(hdr);
+        }
+        const u32 total_vis = static_cast<u32>(bisect_snapshot_insts_.size());
+        const int raw_min = settings.dbg_gbuf_mdi_bisect_min.load(std::memory_order_relaxed);
+        const int raw_max = settings.dbg_gbuf_mdi_bisect_max.load(std::memory_order_relaxed);
+        if (total_vis > 0u && raw_min >= 1 && raw_max >= raw_min) {
+            const u32 lo = std::clamp<u32>(static_cast<u32>(raw_min), 1u, total_vis);
+            const u32 hi = std::clamp<u32>(static_cast<u32>(raw_max), lo, total_vis);
+            bisect_min_inst = bisect_snapshot_insts_[lo - 1u];
+            bisect_max_inst = bisect_snapshot_insts_[hi - 1u];
+            if (lo == hi) {
+                const auto info = registry.BuildGbufMdiBisectInfo(
+                    lo, bisect_snapshot_insts_[lo - 1u], total_vis, ring.entity_state_mapped,
+                    bindless);
+                StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(info);
+                bisect_published_valid_ = true;
+            } else if (bisect_published_valid_) {
+                GbufMdiBisectInfo hdr{};
+                hdr.total_visible = total_vis;
+                StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(hdr);
+                bisect_published_valid_ = false;
+            }
+        } else if (bisect_published_valid_) {
+            GbufMdiBisectInfo hdr{};
+            hdr.total_visible = total_vis;
+            StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(hdr);
+            bisect_published_valid_ = false;
+        }
+    } else if (bisect_was_enabled_) [[unlikely]] {
+        bisect_was_enabled_ = false;
+        bisect_snapshot_insts_.clear();
+        bisect_published_total_ = 0u;
+        bisect_published_valid_ = false;
+        StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(GbufMdiBisectInfo{});
+    }
+
     const GbufCullPushConstants pc{
         .instance_count = inst_count,
         .max_draws_per_bucket = ring.max_draws_per_bucket,
-        .pad0 = 0u,
-        .pad1 = 0u,
+        .bisect_min_inst = bisect_min_inst,
+        .bisect_max_inst = bisect_max_inst,
     };
     const u32 groups_x = (inst_count + 63u) / 64u;
     const u64 count_bytes = static_cast<u64>(kNumGbufMdiBuckets) * 2u * sizeof(u32);

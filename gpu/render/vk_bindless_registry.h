@@ -76,6 +76,14 @@ struct BindlessMaterialCbAuditSample {
     bool has_sample_2l_alb = false;
 };
 
+struct BindlessMaterialInspectInfo {
+    bool valid = false;
+    u32 mat_id = 0u;
+    GpuMaterialEntry entry{};
+    BindlessMaterialKey key{};
+    std::array<BindlessTexSlotMeta, kMatTexSlotCount> slot_meta{};
+};
+
 struct BindlessRegistrySnapshot {
     u32 tex_live = 0;
     u32 tex_cap = 0;
@@ -95,6 +103,7 @@ struct BindlessRegistrySnapshot {
     u64 mat_tex_resolved = 0;
     u64 mat_tex_pending = 0;
     u64 mat_tex_materialized = 0;
+    u64 retired_range_sub_hits = 0;
     std::array<u64, kTexExtractDiagCount> tex_extract_diag{};
     BindlessGbufAuditStats gbuf_audit{};
 };
@@ -122,10 +131,19 @@ public:
                                                             u32 vk_format = 0u,
                                                             bool is_gpu_rt = false) noexcept;
 
-    /// Immediately overwrites `slot` with fallback slot 0, repatches any affected materials to
-    /// remaining live views (or fallback), and quarantines `slot` until `gpu_timeline` completes.
+    /// Repatches affected materials to remaining live views (or fallback) and quarantines `slot`
+    /// until `gpu_timeline` completes; descriptor fallback overwrite happens post-retire in
+    /// `ProcessFrameMaintenance()` (`VUID-vkUpdateDescriptorSets-None-03047`).
     static void UnregisterSampledImageViewGlobal(u32 slot, VAddr guest_addr,
                                                  bool is_srgb) noexcept;
+
+    /// Returns true if any live material or external subscriber (e.g., entity DOL1/DOL2) currently
+    /// references `guest_addr` (UNORM or sRGB). Called by `TextureCache::GarbageCollectImages()`.
+    [[nodiscard]] static bool IsGuestAddrSubscribedGlobal(VAddr guest_addr) noexcept;
+
+    /// Called by `TextureCache::ProcessDirectTextureEvents(RetireRange)` BEFORE `FreeImage()` so
+    /// cached `T#` entries in `[addr, addr + size)` are cleared and freed blocks never resurrect.
+    static void NoteGuestTextureRangeRetiredGlobal(VAddr addr, u64 size) noexcept;
 
     /// Registers/deduplicates a live `VkSampler` by its state hash `sampler_key`.
     [[nodiscard]] static u32 RegisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept;
@@ -206,6 +224,8 @@ public:
 
     [[nodiscard]] BindlessRegistrySnapshot SnapshotStats() const noexcept;
     [[nodiscard]] BindlessMaterialCbAuditSample SnapshotMaterialCbAudit() const noexcept;
+    [[nodiscard]] BindlessMaterialInspectInfo InspectMaterialSlots(u32 mat_id) const noexcept;
+    [[nodiscard]] BindlessTexSlotMeta InspectTextureSlot(u32 tex_slot) const noexcept;
     void LogAuditSummary(const char* reason = "periodic") const;
 
 private:
@@ -217,7 +237,9 @@ private:
 
     bool InitVulkanResources();
     void RecordFallbackTextureInit();
-    void FlushDirtyMaterials();
+    void FlushDirtyMaterials(bool wait_if_busy = false);
+    void NoteGuestTextureRangeRetired(VAddr addr, u64 size) noexcept;
+    [[nodiscard]] bool IsGuestAddrSubscribed(VAddr guest_addr) const noexcept;
     void WriteTextureDescriptorLocked(u32 slot, vk::ImageView view) noexcept;
     void WriteSamplerDescriptorLocked(u32 slot, vk::Sampler sampler) noexcept;
     void RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKey& key,
@@ -278,6 +300,7 @@ private:
     u64 stat_mat_tex_resolved_{0u};
     u64 stat_mat_tex_pending_{0u};
     u64 stat_mat_tex_materialized_{0u};
+    u64 stat_retired_range_sub_hits_{0u};
     std::array<u64, kTexExtractDiagCount> tex_extract_diag_{};
 
     BindlessPendingMaterializeQueue pending_materialize_;

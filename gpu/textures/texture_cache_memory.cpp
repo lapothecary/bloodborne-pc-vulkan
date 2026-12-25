@@ -15,6 +15,7 @@
 #include "vulkan/instance.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/vk_bindless_registry.h"
 
 namespace VideoCore {
 
@@ -107,8 +108,11 @@ void TextureCache::UpdateMemoryBudget() {
     critical_gc_memory = std::max<u64>(
         u64(std::max<s64>(0, std::min(local - threshold * 2 / 10, local - s64(512 * MiB)))),
         DefaultCriticalMemory);
-    const u64 half_headroom = u64(std::max<s64>(0, (local - threshold) / 2));
-    trigger_gc_memory = (half_headroom > 0) ? half_headroom : (pressure_gc_memory * 7 / 10);
+    trigger_gc_memory = pressure_gc_memory * 7 / 10;
+    if (local >= s64(16 * GiB)) {
+        trigger_gc_memory = std::max(trigger_gc_memory, u64(local) * 65 / 100);
+        trigger_gc_memory = std::min(trigger_gc_memory, pressure_gc_memory * 85 / 100);
+    }
 }
 
 void TextureCache::ProcessDownloadImages() {
@@ -290,9 +294,11 @@ void TextureCache::GarbageCollectImages() {
                 return true;
             }
             Image& image = slot_images[image_id];
-            if (True(image.flags & (ImageFlagBits::DirectImmutable | ImageFlagBits::GpuModified)) ||
+            if (True(image.flags & (ImageFlagBits::DirectImmutable | ImageFlagBits::GpuModified |
+                                    ImageFlagBits::NoGuestBacking)) ||
                 image.SafeToDownload() || image.MtLastGcTick() >= idle_tick ||
-                cur_sched_tick - image.LastAccessTick() <= 64u) {
+                cur_sched_tick - image.LastAccessTick() <= 64u ||
+                Vulkan::BindlessRegistry::IsGuestAddrSubscribedGlobal(image.info.guest_address)) {
                 TouchImage(image);
                 return false;
             }
@@ -338,7 +344,8 @@ void TextureCache::GarbageCollectImages() {
             return true;
         }
         Image& image = slot_images[image_id];
-        if (image.binding.is_bound || image.binding.is_target) {
+        if (image.binding.is_bound || image.binding.is_target ||
+            True(image.flags & ImageFlagBits::NoGuestBacking)) {
             TouchImage(image);
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -357,8 +364,9 @@ void TextureCache::GarbageCollectImages() {
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (True(image.flags & ImageFlagBits::DirectImmutable) &&
-            True(image.flags & ImageFlagBits::GpuModified)) {
+        if (!is_emergency &&
+            (True(image.flags & ImageFlagBits::DirectImmutable) ||
+             Vulkan::BindlessRegistry::IsGuestAddrSubscribedGlobal(image.info.guest_address))) {
             TouchImage(image);
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -503,6 +511,7 @@ u64 TextureCache::PurgeIdleForAllocation(u64 desired_bytes) {
                 }
                 Image& image = slot_images[image_id];
                 if (image.binding.is_bound || image.binding.is_target ||
+                    True(image.flags & ImageFlagBits::NoGuestBacking) ||
                     cur_sched_tick - image.LastAccessTick() <= min_sched_age) {
                     return false;
                 }
