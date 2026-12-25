@@ -1351,6 +1351,104 @@ static void TestStep41HiZPyramidAndOcclusionMath() {
     }
 }
 
+static void TestGbufFrameEntityStateSnapshotAndDeferredRelease() {
+    // 1. Pure wrap-safe `ShouldDrainDeferredEntityRelease` contract:
+    //    - Frame F not yet executed on CPU 3 (`last=99, after=100`, active gameplay) -> HOLD (false)
+    static_assert(!ShouldDrainDeferredEntityRelease(99u, 100u, true, 0u));
+    static_assert(!ShouldDrainDeferredEntityRelease(99u, 100u, true, 3u));
+    //    - Frame 0 (startup before first executed G-Buffer frame) with `after=1` -> HOLD (false)
+    static_assert(!ShouldDrainDeferredEntityRelease(0u, 1u, true, 0u));
+    //    - Frame F completed (`last=100` or `last=101`, `after=100`) -> DRAIN (true)
+    static_assert(ShouldDrainDeferredEntityRelease(100u, 100u, true, 0u));
+    static_assert(ShouldDrainDeferredEntityRelease(101u, 100u, true, 0u));
+    //    - Loading screen / title menu fallback (`idle_ticks >= 4`) -> DRAIN (true)
+    static_assert(ShouldDrainDeferredEntityRelease(99u, 100u, true, 4u));
+    static_assert(ShouldDrainDeferredEntityRelease(0u, 100u, true, 4u));
+    //    - G-Buffer MDI disabled (`gbuf_available == false`) -> DRAIN immediately (true)
+    static_assert(ShouldDrainDeferredEntityRelease(99u, 100u, false, 0u));
+    //    - Pre-first-submit release (`release_after == 0`) -> DRAIN immediately (true)
+    static_assert(ShouldDrainDeferredEntityRelease(0u, 0u, true, 0u));
+    //    - 32-bit wraparound across `0xFFFFFFFF -> 1`:
+    static_assert(!ShouldDrainDeferredEntityRelease(0xFFFFFFFFu, 1u, true, 0u));
+    static_assert(ShouldDrainDeferredEntityRelease(1u, 0xFFFFFFFFu, true, 0u));
+    static_assert(ShouldDrainDeferredEntityRelease(0xFFFFFFFFu, 0xFFFFFFFFu, true, 0u));
+
+    // 2. End-to-end pipelined CPU 1 vs CPU 3 `wantResync` scenario via `GbufEntityStateSnapshotSlot`:
+    //    - Frame F=100: Entity in slot 42 (gen 7, active=true, lod=2) is skipped in Legacy on CPU 1;
+    //      `SubmitGbufFrameGlobal(100)` snapshots `entity_live_state[0..hw)`.
+    //    - Frame F+1=101 (before CPU 3 executes Frame 100): CPU 1 `wantResync` calls
+    //      `ReleaseEntitySlotGlobal(42, 7)` (zeroes live state[42] = 0, queues deferred release
+    //      with `release_after = 100`), allocates new slot 43 (gen 8, active=true, lod=2), and
+    //      submits Frame 101.
+    //    - Verify:
+    //      (a) Before Frame 100 runs (`last_exec = 99`), deferred release for (42, 7) is HELD.
+    //      (b) Frame 100 fetch returns slot 42 STILL ACTIVE `(gen=7, active=1, lod=2)` and `hw=43`
+    //          (so slot 43 from Frame 101 is zeroed in the GPU upload tail -> 0 double-draw!).
+    //      (c) After Frame 100 completes (`last_exec = 100`), deferred release for (42, 7) DRAINS.
+    //      (d) Frame 101 fetch returns slot 42 == 0 and slot 43 ACTIVE `(gen=8, active=1, lod=2)`.
+    std::array<GbufEntityStateSnapshotSlot, kGbufFrameRingSlots> ring{};
+    std::vector<std::atomic<uint32_t>> live_states(64u);
+    for (auto& a : live_states) {
+        a.store(0u, std::memory_order_relaxed);
+    }
+
+    const uint32_t packed_old = PackEntityLiveState(true, 2u, 7u);
+    const uint32_t packed_new = PackEntityLiveState(true, 2u, 8u);
+    live_states[42].store(packed_old, std::memory_order_release);
+    uint32_t hw = 43u;
+
+    // CPU 1 submits Frame F = 100
+    const uint32_t frame_f = 100u;
+    ring[frame_f & (kGbufFrameRingSlots - 1u)].CaptureFromAtomics(frame_f, live_states.data(), hw);
+    uint32_t last_submitted_fid = frame_f;
+
+    // CPU 1 races ahead to Frame F+1 = 101 and fires `wantResync` -> Release(42, 7) + Alloc(43, 8)
+    live_states[42].store(0u, std::memory_order_release);
+    const PendingEntityRelease rel{42u, 7u, last_submitted_fid};
+    live_states[43].store(packed_new, std::memory_order_release);
+    hw = 44u;
+    const uint32_t frame_f1 = 101u;
+    ring[frame_f1 & (kGbufFrameRingSlots - 1u)].CaptureFromAtomics(frame_f1, live_states.data(), hw);
+    last_submitted_fid = frame_f1;
+    assert(last_submitted_fid == 101u);
+
+    // CPU 3 ProcessPendingUploads before ExecuteFrame(100): MUST NOT drain `rel` yet!
+    uint32_t last_exec_fid = 99u;
+    assert(!ShouldDrainDeferredEntityRelease(last_exec_fid, rel.release_after_gbuf_frame_id, true,
+                                             0u));
+
+    // CPU 3 ExecuteFrame(100): fetches Frame 100 snapshot -> slot 42 STILL ACTIVE, slot 43 zeroed!
+    std::vector<uint32_t> gpu_upload(hw, 0xDEADBEEFu);
+    uint32_t snap_hw = 0u;
+    const bool ok_f = ring[frame_f & (kGbufFrameRingSlots - 1u)].CopyOut(
+        frame_f, gpu_upload.data(), static_cast<uint32_t>(gpu_upload.size()), &snap_hw);
+    assert(ok_f && snap_hw == 43u);
+    if (hw > snap_hw) {
+        std::memset(gpu_upload.data() + snap_hw, 0, static_cast<size_t>(hw - snap_hw) * sizeof(uint32_t));
+    }
+    assert(gpu_upload[42] == packed_old);
+    assert(gpu_upload[43] == 0u);
+
+    // CPU 3 finishes ExecuteFrame(100) -> advances `last_exec_fid = 100` -> `rel` DRAINS cleanly!
+    last_exec_fid = frame_f;
+    assert(ShouldDrainDeferredEntityRelease(last_exec_fid, rel.release_after_gbuf_frame_id, true,
+                                            0u));
+
+    // CPU 3 ExecuteFrame(101): fetches Frame 101 snapshot -> slot 42 == 0, slot 43 == packed_new!
+    std::fill(gpu_upload.begin(), gpu_upload.end(), 0xDEADBEEFu);
+    snap_hw = 0u;
+    const bool ok_f1 = ring[frame_f1 & (kGbufFrameRingSlots - 1u)].CopyOut(
+        frame_f1, gpu_upload.data(), static_cast<uint32_t>(gpu_upload.size()), &snap_hw);
+    assert(ok_f1 && snap_hw == 44u);
+    assert(gpu_upload[42] == 0u);
+    assert(gpu_upload[43] == packed_new);
+
+    // Wrong frame_id lookup in ring slot cleanly fails (returns false, hw=0).
+    assert(!ring[frame_f & (kGbufFrameRingSlots - 1u)].CopyOut(
+        frame_f + kGbufFrameRingSlots, gpu_upload.data(), hw, &snap_hw));
+    assert(snap_hw == 0u);
+}
+
 int main() {
     TestGbufEnvAndAutoBindless();
     TestGbufBucketMapping();
@@ -1375,6 +1473,7 @@ int main() {
     TestStep33aActiveMaskAndGbufPureAllDecoupling();
     TestStep33bObjectMotionAndAttachmentLayout();
     TestStep41HiZPyramidAndOcclusionMath();
+    TestGbufFrameEntityStateSnapshotAndDeferredRelease();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

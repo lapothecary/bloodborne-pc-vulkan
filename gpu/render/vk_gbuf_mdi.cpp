@@ -953,6 +953,20 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     if (!IsEnabled()) {
         return false;
     }
+    // Step 4.1b: Always advance `last_executed_gbuf_frame_id_` on scope exit (including ForceLegacy
+    // early returns) — NEVER before `ExecuteFrame(frame_id)` finishes recording (e.g. during
+    // `SyncImmutableSamplersAf`'s `Finish()`), so deferred releases from CPU 1 frame F+1 never
+    // deactivate entities still needed by frame F and still drain promptly in ForceLegacy.
+    struct GbufFrameExecGuard {
+        StaticMeshRegistry& reg;
+        u32 fid;
+        ~GbufFrameExecGuard() noexcept {
+            if (fid != 0u) {
+                reg.NoteGbufFrameExecuted(fid);
+            }
+        }
+    } frame_exec_guard{registry, frame_id};
+
     if (!EnsurePipelines()) {
         return false;
     }
@@ -962,15 +976,22 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
     if (!scratch_live_mat_ids_) {
         scratch_live_mat_ids_ = std::make_unique<u8[]>(kMaxStaticMeshEntities);
     }
+    if (!scratch_entity_states_) {
+        scratch_entity_states_ = std::make_unique<u32[]>(kMaxStaticMeshEntities);
+    }
     if (bisect_on && !scratch_live_mat_srcs_) {
         scratch_live_mat_srcs_ = std::make_unique<u8[]>(kMaxStaticMeshEntities);
     }
     GbufMdiFrameSubmit frame{};
     u32 live_mat_count = 0u;
+    u32 entity_states_hw = 0u;
+    bool entity_states_valid = false;
     GbufLiveMatIdAudit lset_audit{};
     if (!registry.TryFetchGbufFrame(frame_id, frame, scratch_live_mat_ids_.get(),
                                     kMaxStaticMeshEntities, &live_mat_count, &lset_audit,
-                                    bisect_on ? scratch_live_mat_srcs_.get() : nullptr)) {
+                                    bisect_on ? scratch_live_mat_srcs_.get() : nullptr,
+                                    scratch_entity_states_.get(), kMaxStaticMeshEntities,
+                                    &entity_states_hw, &entity_states_valid)) {
         ++stats_.frame_fetch_misses;
         MaybeLogPeriodicStats();
         return false;
@@ -1040,8 +1061,9 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
 
     GbufMdiRingSlot ring{};
     u32 inst_count = 0u;
-    if (!registry.AcquireGbufCullRingSlot(ring, inst_count, scratch_live_mat_ids_.get(),
-                                          live_mat_count) ||
+    if (!registry.AcquireGbufCullRingSlot(
+            ring, inst_count, scratch_live_mat_ids_.get(), live_mat_count,
+            entity_states_valid ? scratch_entity_states_.get() : nullptr, entity_states_hw) ||
         inst_count == 0u || !ring.cull_view_mapped || !ring.phase2_candidates_buf ||
         !hiz_dummy_view_) {
         prev_hiz_valid_ = false;
@@ -1582,20 +1604,30 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                 };
 
                 scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-                    // Safe WAR barrier: Phase 1 Draw finished reading `indirect_cmd_buf` &
-                    // `visible_inst_buf` before Phase 2 reuses them (saves 13.4 MiB VRAM).
-                    const vk::MemoryBarrier2 war_to_p2{
-                        .srcStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                                        vk::PipelineStageFlagBits2::eVertexShader |
-                                        vk::PipelineStageFlagBits2::eComputeShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                                         vk::AccessFlagBits2::eShaderStorageWrite,
-                    };
+                    // Step 4.1b: Split into 2 strict Sync2 barriers (0 stage/access mismatch):
+                    //   1. WAR execution dependency (Phase 1 Draw reads of `indirect_cmd_buf` &
+                    //      `visible_inst_buf` -> Phase 2 Compute storage writes, saving 13.4 MiB).
+                    //   2. RAW memory dependency (Phase 1 Compute writes of `phase2_candidates` &
+                    //      `draw_counts` -> Phase 2 Setup/Cull Compute reads & writes).
+                    const std::array<vk::MemoryBarrier2, 2> pre_p2_barriers{{
+                        {
+                            .srcStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                                            vk::PipelineStageFlagBits2::eVertexShader,
+                            .srcAccessMask = {},
+                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                        },
+                        {
+                            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                             vk::AccessFlagBits2::eShaderStorageWrite,
+                        },
+                    }};
                     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-                        .memoryBarrierCount = 1u,
-                        .pMemoryBarriers = &war_to_p2,
+                        .memoryBarrierCount = static_cast<u32>(pre_p2_barriers.size()),
+                        .pMemoryBarriers = pre_p2_barriers.data(),
                     });
 
                     const std::array<vk::DescriptorBufferInfo, 10> p2_bufs{{

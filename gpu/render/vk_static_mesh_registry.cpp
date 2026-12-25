@@ -12,6 +12,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_bindless_registry.h"
+#include "render/vk_frame_capture.h"
 #include "shim/bb_golden_engine.h"
 #include "vulkan/instance.h"
 
@@ -40,7 +41,7 @@ namespace {
 struct GlobalRegistryBridge {
     std::mutex reg_mutex;
     std::vector<std::pair<StaticEntityRegHeader, std::vector<StaticSubmeshRegDesc>>> pending_regs;
-    std::vector<std::pair<u32, u32>> pending_entity_releases;
+    std::vector<PendingEntityRelease> pending_entity_releases;
 
     std::mutex retire_mutex;
     struct RetireEntry {
@@ -70,9 +71,8 @@ struct GlobalRegistryBridge {
     u32 next_batch_id{1};
 
     // CPU 1 -> CPU 3 circular ring of Main-Scene (passId 0x3e) G-Buffer MDI frame submits.
-    // Each slot holds its own `live_mat_ids` buffer keyed by `frame_id` so CPU 1 frame F never
-    // clobbers CPU 3 frame F-1 during pipelined execution.
-    static constexpr u32 kGbufFrameRingSlots = 16u;
+    // Each slot holds its own `live_mat_ids` and `entity_state_snap` keyed by `frame_id` so CPU 1
+    // frame F+1 never clobbers CPU 3 frame F during pipelined execution.
     struct GbufFrameRingEntry {
         GbufMdiFrameSubmit frame{};
         u32 live_mat_frame_id{0};
@@ -81,9 +81,11 @@ struct GlobalRegistryBridge {
         GbufLiveMatIdAudit lset_audit{};
         std::unique_ptr<u8[]> live_mat_ids;  // Lazy-allocated 16 KiB/slot (0 B when GbufMdi Off)
         std::unique_ptr<u8[]> live_mat_srcs; // Lazy-allocated 16 KiB/slot (0 B unless Bisector ON)
+        GbufEntityStateSnapshotSlot entity_state_snap{}; // Lazy 64 KiB/slot (0 B when Off)
     };
     std::mutex gbuf_frame_mutex;
     std::array<GbufFrameRingEntry, kGbufFrameRingSlots> gbuf_frame_ring{};
+    std::atomic<u32> last_submitted_gbuf_frame_id{0};
 
     // Heap-allocated dense arrays (zero static PT_TLS, O(1) lock-free reads/writes on hot paths).
     std::unique_ptr<std::atomic<u32>[]> entity_ready_gen;
@@ -239,9 +241,12 @@ void StaticMeshRegistry::ReleaseEntitySlotGlobal(u32 entity_slot, u32 expected_g
             }
         }
     }
+    const u32 release_after_fid =
+        b.last_submitted_gbuf_frame_id.load(std::memory_order_acquire);
     {
         std::scoped_lock lk{b.reg_mutex};
-        b.pending_entity_releases.emplace_back(entity_slot, expected_gen);
+        b.pending_entity_releases.push_back(
+            PendingEntityRelease{entity_slot, expected_gen, release_after_fid});
     }
 }
 
@@ -590,12 +595,20 @@ bool StaticMeshRegistry::SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) 
         return false;
     }
     std::scoped_lock lk{b.gbuf_frame_mutex};
-    auto& slot = b.gbuf_frame_ring[frame.frame_id & (GlobalRegistryBridge::kGbufFrameRingSlots - 1u)];
+    auto& slot = b.gbuf_frame_ring[frame.frame_id & (kGbufFrameRingSlots - 1u)];
     slot.frame = frame;
     if (slot.live_mat_frame_id != frame.frame_id) {
         slot.live_mat_count = 0u;
         slot.lset_audit = {};
     }
+    if (b.initialized.load(std::memory_order_acquire) && b.entity_live_state) {
+        const u32 hw = std::min<u32>(b.entity_slot_high_water.load(std::memory_order_acquire),
+                                     kMaxStaticMeshEntities);
+        slot.entity_state_snap.CaptureFromAtomics(frame.frame_id, b.entity_live_state.get(), hw);
+    } else {
+        slot.entity_state_snap.CaptureFromAtomics(frame.frame_id, nullptr, 0u);
+    }
+    b.last_submitted_gbuf_frame_id.store(frame.frame_id, std::memory_order_release);
     return true;
 }
 
@@ -627,7 +640,7 @@ void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, co
     }
     const u32 clamped = std::min<u32>(count, kMaxStaticMeshEntities);
     std::scoped_lock lk{b.gbuf_frame_mutex};
-    auto& slot = b.gbuf_frame_ring[frame_id & (GlobalRegistryBridge::kGbufFrameRingSlots - 1u)];
+    auto& slot = b.gbuf_frame_ring[frame_id & (kGbufFrameRingSlots - 1u)];
     slot.live_mat_frame_id = frame_id;
     slot.lset_audit = {};
     if (stats7) {
@@ -664,20 +677,27 @@ bool StaticMeshRegistry::TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out
                                            u8* out_live_mat_ids, u32 max_live_mat_ids,
                                            u32* out_live_mat_count,
                                            GbufLiveMatIdAudit* out_lset_audit,
-                                           u8* out_live_mat_srcs) const noexcept {
+                                           u8* out_live_mat_srcs, u32* out_entity_states,
+                                           u32 max_entity_states, u32* out_entity_states_hw,
+                                           bool* out_entity_states_valid) const noexcept {
     if (out_live_mat_count) {
         *out_live_mat_count = 0u;
     }
     if (out_lset_audit) {
         *out_lset_audit = {};
     }
+    if (out_entity_states_hw) {
+        *out_entity_states_hw = 0u;
+    }
+    if (out_entity_states_valid) {
+        *out_entity_states_valid = false;
+    }
     if (frame_id == 0u) {
         return false;
     }
     auto& b = Bridge();
     std::scoped_lock lk{b.gbuf_frame_mutex};
-    const auto& slot =
-        b.gbuf_frame_ring[frame_id & (GlobalRegistryBridge::kGbufFrameRingSlots - 1u)];
+    const auto& slot = b.gbuf_frame_ring[frame_id & (kGbufFrameRingSlots - 1u)];
     if (slot.frame.frame_id != frame_id) {
         return false;
     }
@@ -702,7 +722,22 @@ bool StaticMeshRegistry::TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out
             }
         }
     }
+    const bool snap_ok = slot.entity_state_snap.CopyOut(frame_id, out_entity_states,
+                                                        max_entity_states, out_entity_states_hw);
+    if (out_entity_states_valid) {
+        *out_entity_states_valid = snap_ok;
+    }
     return true;
+}
+
+void StaticMeshRegistry::NoteGbufFrameExecuted(u32 frame_id) noexcept {
+    if (frame_id != 0u &&
+        (last_executed_gbuf_frame_id_ == 0u ||
+         static_cast<int32_t>(frame_id - last_executed_gbuf_frame_id_) > 0)) {
+        last_executed_gbuf_frame_id_ = frame_id;
+    }
+    last_gbuf_exec_flip_ = FrameCapture::Flips();
+    maint_ticks_since_gbuf_exec_ = 0u;
 }
 
 // ============================================================================
@@ -1541,19 +1576,29 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
     }
 
     // 2. Drain CPU 1 entity releases & new registrations.
-    std::vector<std::pair<u32, u32>> releases;
+    std::vector<PendingEntityRelease> releases;
     std::vector<std::pair<StaticEntityRegHeader, std::vector<StaticSubmeshRegDesc>>> incoming;
     {
         std::scoped_lock lk{b.reg_mutex};
         releases.swap(b.pending_entity_releases);
         incoming.swap(b.pending_regs);
     }
+    if (!releases.empty()) {
+        deferred_entity_releases_.insert(deferred_entity_releases_.end(), releases.begin(),
+                                         releases.end());
+    }
+    const u64 cur_flip = FrameCapture::Flips();
+    if (cur_flip > last_gbuf_exec_flip_) {
+        maint_ticks_since_gbuf_exec_ =
+            static_cast<u32>(std::min<u64>(cur_flip - last_gbuf_exec_flip_, 0xFFFFu));
+    }
 
     const bool has_dirty_ssbo = dirty_mesh_pages_.HasAny() || dirty_inst_pages_.HasAny() ||
                                 dirty_dg_pages_.HasAny() ||
                                 (gbuf_resources_initialized_ && dirty_entity_gbuf_pages_.HasAny());
     if (!resources_initialized_) {
-        if (incoming.empty() && deferred_regs_.empty() && retires.empty() && releases.empty()) {
+        if (incoming.empty() && deferred_regs_.empty() && retires.empty() &&
+            deferred_entity_releases_.empty()) {
             if (b.entities_fallback.load(std::memory_order_relaxed) > 0u) {
                 MaybeLogPeriodicAudit();
             }
@@ -1567,12 +1612,27 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
 
     const u64 cur_tick = scheduler.CurrentTick();
 
-    // 3. Process VA retirements & CPU 1 entity releases BEFORE reclaiming or adding new entries.
+    // 3. Process VA retirements & frame-gated CPU 1 entity releases BEFORE reclaiming or adding new
+    //    entries. Releases triggered on CPU 1 frame F+1 wait until CPU 3 finishes frame F so
+    //    `inst.flags` is never cleared mid-flight for entities already skipped in Legacy on frame F.
     if (!retires.empty()) {
         ProcessRetirements(retires, bindless);
     }
-    for (const auto& [eslot, egen] : releases) {
-        TombstoneEntityOnCpu3(eslot, egen, cur_tick, /*recycle_slot=*/true, bindless);
+    if (!deferred_entity_releases_.empty()) {
+        const bool gbuf_avail = IsGbufAvailable();
+        size_t keep = 0u;
+        for (size_t i = 0u; i < deferred_entity_releases_.size(); ++i) {
+            const PendingEntityRelease r = deferred_entity_releases_[i];
+            if (ShouldDrainDeferredEntityRelease(last_executed_gbuf_frame_id_,
+                                                 r.release_after_gbuf_frame_id, gbuf_avail,
+                                                 maint_ticks_since_gbuf_exec_)) {
+                TombstoneEntityOnCpu3(r.entity_slot, r.expected_gen, cur_tick,
+                                      /*recycle_slot=*/true, bindless);
+            } else {
+                deferred_entity_releases_[keep++] = r;
+            }
+        }
+        deferred_entity_releases_.resize(keep);
     }
 
     // 4. Strictly gpu_timeline-gated reclamation of Mega-IB slices & quarantined SSBO/entity slots.
@@ -1988,12 +2048,25 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                         dup_eslot != kInvalidEntitySlot && dup_eslot != eslot &&
                         dup_eslot < entity_gen_cpu3_.size()) {
                         const u32 dup_gen = entity_gen_cpu3_[dup_eslot];
-                        TombstoneEntityOnCpu3(dup_eslot, dup_gen, cur_tick, /*recycle_slot=*/true,
-                                              bindless);
-                        if (dup_gen != 0u) {
-                            b.entity_tex_retired_bits.Mark(dup_eslot, dup_gen);
+                        // Step 4.1b: If `dup_eslot` is already queued in `deferred_entity_releases_`
+                        // (normal `wantResync` handoff from CPU 1 frame F+1 while CPU 3 is still
+                        // finishing frame F), do NOT tombstone it prematurely — let the deferred
+                        // release finish right after `ExecuteFrame(F)` completes!
+                        bool already_deferred = false;
+                        for (const auto& dr : deferred_entity_releases_) {
+                            if (dr.entity_slot == dup_eslot && dr.expected_gen == dup_gen) {
+                                already_deferred = true;
+                                break;
+                            }
                         }
-                        ++stat_dup_entities_evicted_;
+                        if (!already_deferred) {
+                            TombstoneEntityOnCpu3(dup_eslot, dup_gen, cur_tick,
+                                                  /*recycle_slot=*/true, bindless);
+                            if (dup_gen != 0u) {
+                                b.entity_tex_retired_bits.Mark(dup_eslot, dup_gen);
+                            }
+                            ++stat_dup_entities_evicted_;
+                        }
                     }
                 }
                 entity_to_instances_[eslot] = std::move(created_instances);
@@ -2344,7 +2417,9 @@ void StaticMeshRegistry::ConsumeGbufRingReadbackLocked(u32 ring_idx) noexcept {
 bool StaticMeshRegistry::AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot,
                                                  u32& out_instance_count,
                                                  const u8* live_mat_ids,
-                                                 u32 live_mat_count) {
+                                                 u32 live_mat_count,
+                                                 const u32* snap_entity_states,
+                                                 u32 snap_entity_states_hw) {
     if (!IsGbufAvailable() || !resources_initialized_ || live_instances_ == 0u ||
         instance_high_water_ == 0u) {
         return false;
@@ -2391,20 +2466,35 @@ bool StaticMeshRegistry::AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot,
             : reinterpret_cast<u32*>(slot.entity_state_buf->mapped_data.data());
     auto& b = Bridge();
     if (dst_states && b.initialized.load(std::memory_order_acquire)) {
-        const u32 hw =
+        const u32 live_hw =
             std::min<u32>(b.entity_slot_high_water.load(std::memory_order_acquire),
                           kMaxStaticMeshEntities);
+        const u32 clamped_snap_hw =
+            snap_entity_states ? std::min<u32>(snap_entity_states_hw, kMaxStaticMeshEntities) : 0u;
+        const u32 hw = std::max(live_hw, clamped_snap_hw);
         if (hw > 0u) {
             constexpr u32 kTotalScratchWords =
                 kMaxStaticMeshEntities + (kMaxStaticMeshEntities / 4u);
             if (scratch_entity_state_l1_.size() < kTotalScratchWords) {
                 scratch_entity_state_l1_.resize(kTotalScratchWords);
             }
-            // P1-11: Gather atomic entity states & packed live_mat_ids in cached L1 scratch
-            // first, then stream sequentially into WC (`HostUncached`) memory via `std::memcpy`.
+            // P1-11 + Step 4.1b: Stream the per-frame `entity_live_state` snapshot (with any
+            // newer Frame F+1 slots `[clamped_snap_hw .. hw)` explicitly zeroed so they never
+            // double-draw on Frame F!) via cached L1 scratch into WC (`HostUncached`) memory.
             u32* const l1_states = scratch_entity_state_l1_.data();
-            for (u32 i = 0; i < hw; ++i) {
-                l1_states[i] = b.entity_live_state[i].load(std::memory_order_relaxed);
+            if (snap_entity_states != nullptr) {
+                if (clamped_snap_hw > 0u) {
+                    std::memcpy(l1_states, snap_entity_states,
+                                static_cast<u64>(clamped_snap_hw) * sizeof(u32));
+                }
+                if (hw > clamped_snap_hw) {
+                    std::memset(l1_states + clamped_snap_hw, 0,
+                                static_cast<u64>(hw - clamped_snap_hw) * sizeof(u32));
+                }
+            } else {
+                for (u32 i = 0; i < hw; ++i) {
+                    l1_states[i] = b.entity_live_state[i].load(std::memory_order_relaxed);
+                }
             }
             const u64 state_bytes = static_cast<u64>(hw) * sizeof(u32);
             std::memcpy(dst_states, l1_states, state_bytes);

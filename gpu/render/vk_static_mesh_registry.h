@@ -332,19 +332,28 @@ public:
                                         const u32* stats7) noexcept;
 
     /// Fetches the queued main-scene G-Buffer frame matching `frame_id` on CPU 3, together with
-    /// its frame-matched `LightEnvTable` live `mat_id` / source bytes and audit telemetry.
+    /// its frame-matched `LightEnvTable` live `mat_id` / source bytes, audit telemetry, and
+    /// per-frame `entity_live_state` snapshot (prevents CPU 1 F+1 releases clobbering CPU 3 F).
     [[nodiscard]] bool TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out_frame,
                                          u8* out_live_mat_ids = nullptr,
                                          u32 max_live_mat_ids = 0u,
                                          u32* out_live_mat_count = nullptr,
                                          GbufLiveMatIdAudit* out_lset_audit = nullptr,
-                                         u8* out_live_mat_srcs = nullptr) const noexcept;
+                                         u8* out_live_mat_srcs = nullptr,
+                                         u32* out_entity_states = nullptr,
+                                         u32 max_entity_states = 0u,
+                                         u32* out_entity_states_hw = nullptr,
+                                         bool* out_entity_states_valid = nullptr) const noexcept;
 
-    /// Acquires a free 4-slot G-Buffer cull ring slot, snapshots `EntityLiveState` + per-frame
-    /// `live_mat_ids`, and returns buffer handles for single-view `gbuf_cull.comp` + readback.
+    /// Acquires a free 8-slot G-Buffer cull ring slot, uploads the per-frame `EntityLiveState`
+    /// snapshot (falling back to live atomics if unavailable) + per-frame `live_mat_ids`, and
+    /// returns buffer handles for `gbuf_cull.comp` + readback.
     [[nodiscard]] bool AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot, u32& out_instance_count,
                                                const u8* live_mat_ids = nullptr,
-                                               u32 live_mat_count = 0u);
+                                               u32 live_mat_count = 0u,
+                                               const u32* snap_entity_states = nullptr,
+                                               u32 snap_entity_states_hw = 0u);
+    void NoteGbufFrameExecuted(u32 frame_id) noexcept;
     void FlushGbufCullViewBuffer(u32 ring_idx) noexcept;
     void FlushGbufFrameUboBuffer(u32 ring_idx) noexcept;
     void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick, bool hiz_active = false) noexcept;
@@ -638,6 +647,10 @@ private:
     std::vector<u32> scratch_dirty_eslots_;
     std::vector<u32> scratch_entity_state_l1_;
     std::deque<PendingRegItem> deferred_regs_;
+    std::vector<PendingEntityRelease> deferred_entity_releases_;
+    u32 last_executed_gbuf_frame_id_{0};
+    u64 last_gbuf_exec_flip_{0};
+    u32 maint_ticks_since_gbuf_exec_{0};
 
     // Page-granular dirty bitsets (`64` elements/page) for SSBO dirty-run coalescing (P1-10).
     DirtyPageBitset<kMaxStaticMeshes, 64u> dirty_mesh_pages_{};

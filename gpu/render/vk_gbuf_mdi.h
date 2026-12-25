@@ -171,6 +171,7 @@ private:
     u64 first_resync_seen_frame_{0};
     std::unique_ptr<u8[]> scratch_live_mat_ids_;  // Lazy 16 KiB scratch (0 B when GbufMdi Off)
     std::unique_ptr<u8[]> scratch_live_mat_srcs_; // Lazy 16 KiB scratch (0 B when GbufMdi Off)
+    std::unique_ptr<u32[]> scratch_entity_states_; // Lazy 64 KiB scratch (0 B when GbufMdi Off)
     GbufLiveMatIdAudit last_lset_audit_{};
 
     // Compute culling pipeline (Set 0 push descriptors: 10 SSBOs + 1 sampled Hi-Z image + 24 B PC).

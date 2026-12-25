@@ -19,12 +19,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -281,6 +283,86 @@ template <typename RenderStateLike>
     rs.depth_stencil_attachment.clear_value = {};
     return rs;
 }
+
+// ============================================================================
+// Step 4.1b: Per-frame `entity_live_state` snapshot & frame-gated entity releases
+// ============================================================================
+// Prevents the 1-frame CPU 1 vs CPU 3 pipelining race when `wantResync` / `ReleaseEntitySlotGlobal`
+// runs on Frame F+1 before CPU 3 executes Frame F (which had already skipped Legacy G-Buffer on CPU 1).
+
+inline constexpr uint32_t kGbufFrameRingSlots = 16u;
+inline constexpr uint32_t kDeferredEntityReleaseIdleFrames = 4u;
+
+struct PendingEntityRelease {
+    uint32_t entity_slot{0};
+    uint32_t expected_gen{0};
+    uint32_t release_after_gbuf_frame_id{0}; // latest CPU 1 submitted GbufMdi frame_id at release time
+};
+
+/// Wrap-safe predicate deciding whether a CPU 1 entity release captured after
+/// `release_after_gbuf_frame_id` may now be tombstoned on CPU 3 without vanishing geometry on an
+/// in-flight G-Buffer MDI frame.
+[[nodiscard]] constexpr bool ShouldDrainDeferredEntityRelease(
+    uint32_t last_executed_gbuf_frame_id, uint32_t release_after_gbuf_frame_id,
+    bool gbuf_available, uint32_t idle_ticks) noexcept {
+    if (release_after_gbuf_frame_id == 0u || !gbuf_available ||
+        idle_ticks >= kDeferredEntityReleaseIdleFrames) {
+        return true;
+    }
+    if (last_executed_gbuf_frame_id == 0u) {
+        return false;
+    }
+    return static_cast<int32_t>(last_executed_gbuf_frame_id - release_after_gbuf_frame_id) >= 0;
+}
+
+/// Per-frame snapshot of CPU 1 `entity_live_state[]` stored in each `GbufFrameRingEntry` slot
+/// (lazy-allocated 64 KiB/slot; 0 B when `BB_GPU_GBUF_MDI=0`).
+struct GbufEntityStateSnapshotSlot {
+    uint32_t frame_id{0};
+    uint32_t entity_states_hw{0};
+    bool entity_states_valid{false};
+    std::unique_ptr<uint32_t[]> entity_states_snap;
+
+    void CaptureFromAtomics(uint32_t fid, const std::atomic<uint32_t>* live_states,
+                            uint32_t hw) noexcept {
+        frame_id = fid;
+        const uint32_t clamped_hw = std::min<uint32_t>(hw, kMaxStaticMeshEntities);
+        if (live_states != nullptr) {
+            if (clamped_hw > 0u) {
+                if (!entity_states_snap) {
+                    entity_states_snap = std::make_unique<uint32_t[]>(kMaxStaticMeshEntities);
+                }
+                for (uint32_t i = 0u; i < clamped_hw; ++i) {
+                    entity_states_snap[i] = live_states[i].load(std::memory_order_acquire);
+                }
+            }
+            entity_states_hw = clamped_hw;
+            entity_states_valid = true;
+        } else {
+            entity_states_hw = 0u;
+            entity_states_valid = false;
+        }
+    }
+
+    [[nodiscard]] bool CopyOut(uint32_t expected_fid, uint32_t* out_states, uint32_t max_states,
+                               uint32_t* out_hw) const noexcept {
+        if (out_hw) {
+            *out_hw = 0u;
+        }
+        if (frame_id != expected_fid || !entity_states_valid) {
+            return false;
+        }
+        const uint32_t n = std::min<uint32_t>(entity_states_hw, max_states);
+        if (out_states && n > 0u && entity_states_snap) {
+            std::memcpy(out_states, entity_states_snap.get(),
+                        static_cast<size_t>(n) * sizeof(uint32_t));
+        }
+        if (out_hw) {
+            *out_hw = n;
+        }
+        return true;
+    }
+};
 
 /// Pure canonical runtime predicate for 7-MRT (`0xBF`) Object Motion Vectors.
 /// Shared by `ObjectMotion::IsRuntimeActive`, `PipelineCache`, `Rasterizer::BeginRenderingFull`,
