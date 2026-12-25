@@ -182,9 +182,9 @@ GX_HOST_IMPORT void bb_direct_vk_gbuf_mdi_set_live_mat_ids(uint32_t frame_id,
                                                            uint32_t count,
                                                            const uint32_t* stats7) noexcept;
 GX_HOST_IMPORT uint32_t bb_direct_vk_static_mesh_drain_retired_tex_entities(
-    uint32_t* out_eslots, uint32_t max_count) noexcept;
+    uint32_t* out_eslots, uint32_t* out_gens, uint32_t max_count) noexcept;
 GX_HOST_IMPORT int bb_direct_vk_static_mesh_consume_retired_tex_entity(
-    uint32_t entity_slot) noexcept;
+    uint32_t entity_slot, uint32_t expected_gen) noexcept;
 }
 
 namespace gx_direct_vk {
@@ -436,18 +436,20 @@ inline void StaticMeshSetGbufLiveMatIds(uint32_t frame_id, const uint8_t* ids,
 }
 
 inline uint32_t StaticMeshDrainRetiredTexEntities(uint32_t* out_eslots,
+                                                  uint32_t* out_gens,
                                                   uint32_t max_count) noexcept {
     if (!bb_direct_vk_static_mesh_drain_retired_tex_entities || !out_eslots || max_count == 0u) {
         return 0u;
     }
-    return bb_direct_vk_static_mesh_drain_retired_tex_entities(out_eslots, max_count);
+    return bb_direct_vk_static_mesh_drain_retired_tex_entities(out_eslots, out_gens, max_count);
 }
 
-inline bool StaticMeshConsumeRetiredTexEntity(uint32_t entity_slot) noexcept {
+inline bool StaticMeshConsumeRetiredTexEntity(uint32_t entity_slot,
+                                              uint32_t expected_gen = 0u) noexcept {
     if (!bb_direct_vk_static_mesh_consume_retired_tex_entity) {
         return false;
     }
-    return bb_direct_vk_static_mesh_consume_retired_tex_entity(entity_slot) != 0;
+    return bb_direct_vk_static_mesh_consume_retired_tex_entity(entity_slot, expected_gen) != 0;
 }
 
 inline uint16_t LookupDirectRasterStateId(const void* rs_obj) noexcept {

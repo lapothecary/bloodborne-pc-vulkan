@@ -17,6 +17,23 @@
 
 namespace Vulkan {
 
+// Compile-time seal of `IsValidDolTextureFormat` integer constants against real `vk::Format` enums.
+static_assert(static_cast<u32>(vk::Format::eBc7UnormBlock) == 145u &&
+              IsValidDolTextureFormat(static_cast<u32>(vk::Format::eBc7UnormBlock), 1024u, 512u));
+static_assert(static_cast<u32>(vk::Format::eBc6HUfloatBlock) == 143u &&
+              IsValidDolTextureFormat(static_cast<u32>(vk::Format::eBc6HUfloatBlock), 512u, 512u));
+static_assert(static_cast<u32>(vk::Format::eBc6HSfloatBlock) == 144u &&
+              IsValidDolTextureFormat(static_cast<u32>(vk::Format::eBc6HSfloatBlock), 512u, 512u));
+static_assert(static_cast<u32>(vk::Format::eR16G16B16A16Sfloat) == 97u &&
+              IsValidDolTextureFormat(static_cast<u32>(vk::Format::eR16G16B16A16Sfloat), 128u, 128u));
+static_assert(static_cast<u32>(vk::Format::eR8G8B8A8Unorm) == 37u &&
+              IsValidDolTextureFormat(static_cast<u32>(vk::Format::eR8G8B8A8Unorm), 1u, 1u) &&
+              !IsValidDolTextureFormat(static_cast<u32>(vk::Format::eR8G8B8A8Unorm), 256u, 256u));
+static_assert(static_cast<u32>(vk::Format::eB8G8R8A8Unorm) == 44u &&
+              IsValidDolTextureFormat(static_cast<u32>(vk::Format::eB8G8R8A8Unorm), 1u, 1u));
+static_assert(static_cast<u32>(vk::Format::eBc1RgbaUnormBlock) == 133u &&
+              !IsValidDolTextureFormat(static_cast<u32>(vk::Format::eBc1RgbaUnormBlock), 2048u, 2048u));
+
 namespace {
 
 // Global CPU 1 <-> CPU 3 lock-free state & mutex-guarded queues (zero static PT_TLS).
@@ -581,20 +598,21 @@ bool StaticMeshRegistry::SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) 
     return true;
 }
 
-u32 StaticMeshRegistry::DrainRetiredTexEntitiesGlobal(u32* out_eslots, u32 max_count) noexcept {
+u32 StaticMeshRegistry::DrainRetiredTexEntitiesGlobal(u32* out_eslots, u32* out_gens,
+                                                      u32 max_count) noexcept {
     auto& b = Bridge();
     if (!b.active_registry_present.load(std::memory_order_acquire)) {
         return 0u;
     }
-    return b.entity_tex_retired_bits.Drain(out_eslots, max_count);
+    return b.entity_tex_retired_bits.Drain(out_eslots, max_count, out_gens);
 }
 
-bool StaticMeshRegistry::ConsumeRetiredTexEntityGlobal(u32 entity_slot) noexcept {
+bool StaticMeshRegistry::ConsumeRetiredTexEntityGlobal(u32 entity_slot, u32 expected_gen) noexcept {
     auto& b = Bridge();
     if (!b.active_registry_present.load(std::memory_order_acquire)) {
         return false;
     }
-    return b.entity_tex_retired_bits.TestAndClear(entity_slot);
+    return b.entity_tex_retired_bits.TestAndClear(entity_slot, expected_gen);
 }
 
 void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, const u8* srcs,
@@ -821,6 +839,7 @@ bool StaticMeshRegistry::EnsureGpuResources() {
     instance_meta_.resize(kMaxStaticInstances);
     entity_to_instances_.resize(kMaxStaticMeshEntities);
     entity_gen_cpu3_.assign(kMaxStaticMeshEntities, 0u);
+    map_fp_index_.Reset(kMaxStaticMeshEntities);
 
     // Slot 0 in draw_group_ssbo is the canonical always-visible mask (`0xFFFFFFFF` x 8).
     cpu_draw_groups_.clear();
@@ -1014,6 +1033,7 @@ void StaticMeshRegistry::TombstoneEntityOnCpu3(u32 entity_slot, u32 expected_gen
     }
     inst_list.clear();
     entity_gen_cpu3_[entity_slot] = 0u;
+    map_fp_index_.Erase(entity_slot);
     if (gbuf_resources_initialized_ && entity_slot < cpu_entity_gbuf_cold_.size()) {
         cpu_entity_gbuf_cold_[entity_slot] = GpuStaticEntityGbufCold{};
         dirty_entity_gbuf_min_ = std::min(dirty_entity_gbuf_min_, entity_slot);
@@ -1033,6 +1053,22 @@ void StaticMeshRegistry::SyncEntityDolSlots(BindlessRegistry* bindless, bool flu
     if (!gbuf_resources_initialized_ || !bindless || !bindless->IsAvailable()) {
         return;
     }
+    auto& b = Bridge();
+    auto mark_entity_retired_safe = [&](u32 eslot) noexcept {
+        if (eslot >= kMaxStaticMeshEntities) {
+            return;
+        }
+        const u32 egen = (eslot < entity_gen_cpu3_.size()) ? entity_gen_cpu3_[eslot] : 0u;
+        if (egen != 0u) {
+            b.entity_tex_retired_bits.Mark(eslot, egen);
+        }
+    };
+    auto is_dol_slot_valid = [bindless](u32 slot) noexcept -> bool {
+        const BindlessTexSlotMeta m = bindless->InspectTextureSlot(slot);
+        return m.live != 0u && m.is_gpu_rt == 0u &&
+               IsValidDolTextureFormat(m.vk_format, m.width, m.height);
+    };
+
     if (bindless->HasRetiredMatIds()) {
         bindless->DrainRetiredMatIds(scratch_retired_mat_ids_);
         if (!scratch_retired_mat_ids_.empty()) {
@@ -1040,7 +1076,6 @@ void StaticMeshRegistry::SyncEntityDolSlots(BindlessRegistry* bindless, bool flu
             scratch_retired_mat_ids_.erase(
                 std::unique(scratch_retired_mat_ids_.begin(), scratch_retired_mat_ids_.end()),
                 scratch_retired_mat_ids_.end());
-            auto& b = Bridge();
             const u32 inst_limit =
                 std::min<u32>(instance_high_water_, static_cast<u32>(instance_meta_.size()));
             const u32 mesh_limit = static_cast<u32>(cpu_meshes_cold_.size());
@@ -1054,8 +1089,22 @@ void StaticMeshRegistry::SyncEntityDolSlots(BindlessRegistry* bindless, bool flu
                 if (mid != kBindlessDefaultMaterialSlot &&
                     std::binary_search(scratch_retired_mat_ids_.begin(),
                                        scratch_retired_mat_ids_.end(), mid)) {
-                    b.entity_tex_retired_bits.Mark(im.entity_slot);
+                    mark_entity_retired_safe(im.entity_slot);
                 }
+            }
+        }
+    }
+    if (bindless->HasRetiredExtTexKeys()) {
+        bindless->DrainRetiredExtTexKeys(scratch_retired_ext_keys_);
+        if (!scratch_retired_ext_keys_.empty()) {
+            scratch_retired_dol_eslots_.clear();
+            for (const auto& key : scratch_retired_ext_keys_) {
+                (void)entity_dol_tracker_.ResetRetiredKeySubscribers(
+                    key, cpu_entity_gbuf_cold_, dirty_entity_gbuf_min_, dirty_entity_gbuf_max_,
+                    scratch_retired_dol_eslots_);
+            }
+            for (const u32 eslot : scratch_retired_dol_eslots_) {
+                mark_entity_retired_safe(eslot);
             }
         }
     }
@@ -1065,17 +1114,18 @@ void StaticMeshRegistry::SyncEntityDolSlots(BindlessRegistry* bindless, bool flu
             bindless->EnsureTextureKeyEnqueued(va, is_srgb);
         };
         for (const auto& ev : scratch_dol_events_) {
-            (void)entity_dol_tracker_.ApplyTexSlotChange(
+            (void)entity_dol_tracker_.ApplyTexSlotChangeChecked(
                 ev.key, ev.active_slot, cpu_entity_gbuf_cold_, dirty_entity_gbuf_min_,
-                dirty_entity_gbuf_max_, enqueue);
+                dirty_entity_gbuf_max_, enqueue, is_dol_slot_valid, mark_entity_retired_safe);
         }
     }
     if (entity_dol_tracker_.PendingEntityCount() > 0u) {
         auto lookup = [bindless](VAddr va, bool is_srgb) noexcept {
             return bindless->LookupTextureSlot(va, is_srgb);
         };
-        (void)entity_dol_tracker_.ResolvePending(cpu_entity_gbuf_cold_, dirty_entity_gbuf_min_,
-                                                 dirty_entity_gbuf_max_, lookup);
+        (void)entity_dol_tracker_.ResolvePendingChecked(
+            cpu_entity_gbuf_cold_, dirty_entity_gbuf_min_, dirty_entity_gbuf_max_, lookup,
+            is_dol_slot_valid, mark_entity_retired_safe);
     }
     if (flush_dirty_ssbo && resources_initialized_ &&
         dirty_entity_gbuf_min_ < dirty_entity_gbuf_max_) {
@@ -1137,9 +1187,14 @@ void StaticMeshRegistry::ProcessRetirements(const std::vector<PendingRetireItem>
             ++i;
         }
         // Tombstone & recycle slot immediately (with gen-guard so any later CPU 1 release
-        // for the same (eslot, egen) cannot double-free or clobber a recycled occupant).
-        TombstoneEntityOnCpu3(eslot, entity_gen_cpu3_[eslot], max_tick, /*recycle_slot=*/true,
-                              bindless);
+        // for the same (eslot, egen) cannot double-free or clobber a recycled occupant), and
+        // notify CPU 1 (`g_mdi_table` / `g_rt_gbuf_skip_table`) generation-safely so unloaded
+        // streaming chunks never leave stale CPU 1 records behind.
+        const u32 owned_gen = (eslot < entity_gen_cpu3_.size()) ? entity_gen_cpu3_[eslot] : 0u;
+        TombstoneEntityOnCpu3(eslot, owned_gen, max_tick, /*recycle_slot=*/true, bindless);
+        if (owned_gen != 0u) {
+            Bridge().entity_tex_retired_bits.Mark(eslot, owned_gen);
+        }
     }
 }
 
@@ -1780,6 +1835,47 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
             }
 
             if (entity_ok && !created_instances.empty()) {
+                // CPU 3 duplicate `<Map` entity safety net: if an older zombie `<Map` entity still
+                // occupies the exact same `(world_row0..2 + submesh_count + per-submesh geometry)`
+                // fingerprint in another slot, evict it immediately before committing the fresh one.
+                const bool is_static_map_entity =
+                    ((item.hdr.entity_flags & kInstFlagMapPiece) != 0u) &&
+                    ((item.hdr.entity_flags & kInstFlagRigidObj) == 0u);
+                if (is_static_map_entity) {
+                    MapEntityFingerprint fp{};
+                    fp.submeshes.reserve(item.submeshes.size());
+                    for (size_t si = 0; si < item.submeshes.size(); ++si) {
+                        const auto& sm = item.submeshes[si];
+                        const auto& rp = resolved[si];
+                        const u64 cw_hash =
+                            (sm.has_custom_world != 0u)
+                                ? HashWorldRows3x4(sm.custom_world_row0, sm.custom_world_row1,
+                                                   sm.custom_world_row2)
+                                : 0u;
+                        fp.submeshes.push_back(MapEntitySubmeshGeoKey{
+                            .vb_base_va = rp.vb.base_va,
+                            .ib_base_va = rp.ib.base_va,
+                            .ib_first_idx = sm.ib_first_idx,
+                            .index_count = sm.index_count,
+                            .vertex_offset = sm.vertex_offset,
+                            .lod_level = sm.lod_level,
+                            .custom_world_hash = cw_hash,
+                        });
+                    }
+                    fp.Finalize(item.hdr.world_row0, item.hdr.world_row1, item.hdr.world_row2);
+                    u32 dup_eslot = kInvalidEntitySlot;
+                    if (map_fp_index_.RegisterOrFindDuplicate(eslot, std::move(fp), dup_eslot) &&
+                        dup_eslot != kInvalidEntitySlot && dup_eslot != eslot &&
+                        dup_eslot < entity_gen_cpu3_.size()) {
+                        const u32 dup_gen = entity_gen_cpu3_[dup_eslot];
+                        TombstoneEntityOnCpu3(dup_eslot, dup_gen, cur_tick, /*recycle_slot=*/true,
+                                              bindless);
+                        if (dup_gen != 0u) {
+                            b.entity_tex_retired_bits.Mark(dup_eslot, dup_gen);
+                        }
+                        ++stat_dup_entities_evicted_;
+                    }
+                }
                 entity_to_instances_[eslot] = std::move(created_instances);
                 entity_gen_cpu3_[eslot] = egen;
                 pending_ready_entities_.emplace_back(eslot, egen);
@@ -1795,7 +1891,7 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                     ec.inst_alpha = item.hdr.inst_alpha;
                     ec.flags = static_cast<u32>(item.hdr.entity_gbuf_flags) | kEntityGbufFlagValid;
                     if (bindless_on) {
-                        entity_dol_tracker_.SetEntityDols(
+                        entity_dol_tracker_.SetEntityDolsChecked(
                             eslot, item.hdr.entity_dol_addrs[0],
                             (item.hdr.entity_dol_srgb_mask & 1u) != 0u,
                             item.hdr.entity_dol_addrs[1],
@@ -1811,6 +1907,16 @@ void StaticMeshRegistry::ProcessPendingUploads(VideoCore::DirectBuffers::Manager
                             },
                             [bindless](VAddr va, bool is_srgb) noexcept {
                                 bindless->EnsureTextureKeyEnqueued(va, is_srgb);
+                            },
+                            [bindless](u32 slot) noexcept -> bool {
+                                const BindlessTexSlotMeta m = bindless->InspectTextureSlot(slot);
+                                return m.live != 0u && m.is_gpu_rt == 0u &&
+                                       IsValidDolTextureFormat(m.vk_format, m.width, m.height);
+                            },
+                            [&b, egen](u32 bad_eslot) noexcept {
+                                if (egen != 0u) {
+                                    b.entity_tex_retired_bits.Mark(bad_eslot, egen);
+                                }
                             });
                     } else {
                         entity_dol_tracker_.ClearEntity(eslot, [](const BindlessTexLookupKey&) {});
@@ -2287,6 +2393,7 @@ StaticMeshRegistryAuditStats StaticMeshRegistry::SnapshotStats() const noexcept 
     s.mega_ib_oom = stat_mega_ib_oom_;
     s.retired_meshes = stat_retired_meshes_;
     s.retired_instances = stat_retired_instances_;
+    s.dup_entities_evicted = stat_dup_entities_evicted_;
     s.reclaimed_u16_slices = u16_arena_.TotalReclaimedSlices();
     s.reclaimed_u32_slices = u32_arena_.TotalReclaimedSlices();
     s.mega_ib_u16_used_bytes = static_cast<u64>(u16_arena_.UsedIndices()) * sizeof(u16);
@@ -2314,7 +2421,7 @@ void StaticMeshRegistry::LogAuditSummary(const char* reason) const {
         "cull=%llu other=%llu}, gpu_ready=%llu) | subs: mdi=%.1f%% (%llu) fb=%llu (wind/skin=%llu) "
         "rt_mixed_skipped=%llu | gpu: meshes=%llu (dedup=%llu bkt=%u/%u/%u/%u) insts=%llu dg=%llu | "
         "megaIB u16=%.2f/%.0f MiB u32=%.2f/%.0f MiB | wb_defer=%llu unavail=%llu oom=%llu "
-        "retire(m=%llu i=%llu) reclaim(u16=%llu u32=%llu)\n",
+        "retire(m=%llu i=%llu dup=%llu) reclaim(u16=%llu u32=%llu)\n",
         reason ? reason : "audit", static_cast<unsigned long long>(s.entities_registered),
         100.0 * static_cast<double>(s.entities_pure_opaque) / static_cast<double>(tot_ents),
         static_cast<unsigned long long>(s.entities_pure_opaque),
@@ -2350,6 +2457,7 @@ void StaticMeshRegistry::LogAuditSummary(const char* reason) const {
         static_cast<unsigned long long>(s.mega_ib_oom),
         static_cast<unsigned long long>(s.retired_meshes),
         static_cast<unsigned long long>(s.retired_instances),
+        static_cast<unsigned long long>(s.dup_entities_evicted),
         static_cast<unsigned long long>(s.reclaimed_u16_slices),
         static_cast<unsigned long long>(s.reclaimed_u32_slices));
 }
@@ -2373,6 +2481,7 @@ void StaticMeshRegistry::MaybeLogPeriodicAudit() {
 namespace {
 std::mutex g_gbuf_mdi_bisect_mutex;
 GbufMdiBisectInfo g_gbuf_mdi_bisect_info{};
+GbufMdiBisectRangeSnapshot g_gbuf_mdi_bisect_range{};
 } // namespace
 
 void StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(const GbufMdiBisectInfo& info) noexcept {
@@ -2383,6 +2492,16 @@ void StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(const GbufMdiBisectInfo&
 GbufMdiBisectInfo StaticMeshRegistry::SnapshotGbufMdiBisectInfoGlobal() noexcept {
     std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
     return g_gbuf_mdi_bisect_info;
+}
+
+void StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(GbufMdiBisectRangeSnapshot range) noexcept {
+    std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
+    g_gbuf_mdi_bisect_range = std::move(range);
+}
+
+GbufMdiBisectRangeSnapshot StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal() noexcept {
+    std::scoped_lock lk{g_gbuf_mdi_bisect_mutex};
+    return g_gbuf_mdi_bisect_range;
 }
 
 void StaticMeshRegistry::SnapshotVisibleGbufInstances(

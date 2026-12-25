@@ -70,6 +70,11 @@ std::uint32_t GetShaderManifestCount() noexcept;
 bool IsGxExtraWorkersReady() noexcept;
 /// True when 0x2219540 (GXLightEnvTable_CompactAndAssignIndices) was installed by PatchImage.
 bool IsLightEnvCompactHookInstalled() noexcept;
+/// Bitmask of Step 3.2j..3.2m cross-span MDI hooks installed by PatchImage:
+///   bit 0 = 0x2219540 (GXLightEnvTable_CompactAndAssignIndices)
+///   bit 1 = 0x227af20 (GXSceneBvhListener_RemoveEntity)
+///   bit 2 = 0x2282d10 (GXSceneEntity_Dtor)
+std::uint32_t GetGbufMdiLifecycleHooksMask() noexcept;
 /// Hardcoded host-hook conflict skip list shared between PatchImage (ShouldInstallEntry) and CI tests.
 [[nodiscard]] inline bool IsGxHardcodedSkipVma(std::uint64_t vma) noexcept {
     return vma == 0x22777d0ULL || vma == 0x22c39f0ULL ||
@@ -78,16 +83,18 @@ bool IsLightEnvCompactHookInstalled() noexcept;
 }
 /// Per-module VMA span filter shared between PatchImage (ShouldInstallEntry) and CI tests.
 /// Preserves verified continuous module spans plus explicitly allowed cross-span native hooks
-/// (0x2219540 GXLightEnvTable_CompactAndAssignIndices in 06_DeferredLightingAndAO).
+/// (0x2219540 GXLightEnvTable_CompactAndAssignIndices, 0x227af20 GXSceneBvhListener_RemoveEntity,
+/// 0x2282d10 GXSceneEntity_Dtor in 06_DeferredLightingAndAO).
 [[nodiscard]] inline bool IsGxModuleVmaSpanAllowed(const char* module_name,
                                                    std::uint64_t vma) noexcept {
     if (!module_name) {
         return false;
     }
     // 06_DeferredLightingAndAO ("06"): verified span 0x22900a0..0x22af630 (Files 1..3: 125/125)
-    // plus explicit cross-span hook 0x2219540 (GXLightEnvTable_CompactAndAssignIndices).
+    // plus explicit cross-span MDI hooks 0x2219540, 0x227af20, and 0x2282d10.
     if (module_name[0] == '0' && module_name[1] == '6') {
-        return (vma >= 0x22900a0ULL && vma <= 0x22af630ULL) || vma == 0x2219540ULL;
+        return (vma >= 0x22900a0ULL && vma <= 0x22af630ULL) ||
+               vma == 0x2219540ULL || vma == 0x227af20ULL || vma == 0x2282d10ULL;
     }
     // 04_SceneRenderer ("05"): verified span 0x21b6420..0x220fef0 (Sub-batches 4-1..4-8: 656/656)
     if (module_name[0] == '0' && module_name[1] == '5') {

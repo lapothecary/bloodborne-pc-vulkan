@@ -703,12 +703,17 @@ static void TestRtGbufPureNonPoisoning() {
     assert(diag == 0u && lo == 0x03ULL);
 }
 
-// Step 3.2l CI guard: verify 0x2219540 (GXLightEnvTable_CompactAndAssignIndices) is registered in
-// dantelion_gx/include/gx_decomp_registry.h and NEVER filtered out by BbGoldenEngine's module VMA
-// span filter or hardcoded skip list (and that 0 registered entries fall outside their module span).
+// Step 3.2l/3.2m CI guard: verify cross-span MDI hooks (0x2219540 LightEnvTable compaction,
+// 0x227af20 SceneBvhListener::RemoveEntity, 0x2282d10 GXSceneEntity::~GXSceneEntity) are
+// registered in dantelion_gx/include/gx_decomp_registry.h and NEVER filtered out by
+// BbGoldenEngine's module VMA span filter or hardcoded skip list (0 out-of-span entries).
 static void TestGoldenEngineLightEnvHookAllowed() {
     assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x2219540ULL));
+    assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x227af20ULL));
+    assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x2282d10ULL));
     assert(!BbGoldenEngine::IsGxHardcodedSkipVma(0x2219540ULL));
+    assert(!BbGoldenEngine::IsGxHardcodedSkipVma(0x227af20ULL));
+    assert(!BbGoldenEngine::IsGxHardcodedSkipVma(0x2282d10ULL));
     assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x22900a0ULL));
     assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x22af630ULL));
     assert(!BbGoldenEngine::IsGxModuleVmaSpanAllowed("06_DeferredLightingAndAO", 0x2219000ULL));
@@ -720,7 +725,7 @@ static void TestGoldenEngineLightEnvHookAllowed() {
     assert(BbGoldenEngine::IsGxModuleVmaSpanAllowed("01_CoreGraphics2_GNM", 0x26a8090ULL));
     assert(!BbGoldenEngine::IsGxModuleVmaSpanAllowed("01_CoreGraphics2_GNM", 0x26a8080ULL));
 
-    // Scan live gx_decomp_registry.h to prove 0x2219540 is present and 0 entries are out-of-span.
+    // Scan live gx_decomp_registry.h to prove all 3 cross-span hooks are present and 0 entries are out-of-span.
     const std::filesystem::path reg_path =
         std::filesystem::path(__FILE__).parent_path().parent_path() /
         "dantelion_gx" / "include" / "gx_decomp_registry.h";
@@ -730,6 +735,8 @@ static void TestGoldenEngineLightEnvHookAllowed() {
     std::size_t total_entries = 0;
     std::size_t out_of_span = 0;
     bool found_2219540 = false;
+    bool found_227af20 = false;
+    bool found_2282d10 = false;
     std::string line;
     while (std::getline(in, line)) {
         const std::size_t brace = line.find("{ 0x");
@@ -763,17 +770,72 @@ static void TestGoldenEngineLightEnvHookAllowed() {
                          static_cast<unsigned long long>(vma), mod_name.c_str());
             ++out_of_span;
         }
-        if (vma == 0x2219540ULL) {
-            found_2219540 = true;
+        if (vma == 0x2219540ULL || vma == 0x227af20ULL || vma == 0x2282d10ULL) {
+            if (vma == 0x2219540ULL) found_2219540 = true;
+            if (vma == 0x227af20ULL) found_227af20 = true;
+            if (vma == 0x2282d10ULL) found_2282d10 = true;
             assert(fn_size >= 5u);
             assert(mod_name == "06_DeferredLightingAndAO");
             assert(span_ok);
             assert(!BbGoldenEngine::IsGxHardcodedSkipVma(vma));
         }
     }
-    assert(total_entries >= 2942u);
-    assert(found_2219540);
+    assert(total_entries >= 2944u);
+    assert(found_2219540 && found_227af20 && found_2282d10);
     assert(out_of_span == 0u);
+}
+
+// Step 3.2m CPU 3 duplicate `<Map` entity fingerprint guard:
+//   - Evicts zombie duplicate at identical world matrix + exact submesh geometry even if submeshes
+//     arrive in different order or with `-0.0f` vs `+0.0f`.
+//   - NEVER falsely collides two distinct `<Map` pieces sharing identity `(0,0,0)` world matrix.
+static void TestMapEntityFingerprintDedupGuard() {
+    MapEntityFingerprintIndex idx;
+    idx.Reset(4096u);
+
+    const float r0[4] = {1.0f, 0.0f, -0.0f, 34.5f};
+    const float r1[4] = {0.0f, 1.0f, 0.0f, -17.25f};
+    const float r2[4] = {0.0f, 0.0f, 1.0f, 102.0f};
+    const float r0_pos0[4] = {1.0f, 0.0f, 0.0f, 34.5f};
+
+    MapEntityFingerprint fp_old{};
+    fp_old.submeshes = {
+        {0x100000ULL, 0x200000ULL, 0u, 1200u, 0, 0u, 0u, 0u, 0ULL},
+        {0x100000ULL, 0x200000ULL, 1200u, 600u, 400, 0u, 0u, 0u, 0ULL},
+    };
+    fp_old.Finalize(r0, r1, r2);
+
+    uint32_t dup = kInvalidEntitySlot;
+    assert(!idx.RegisterOrFindDuplicate(1550u, fp_old, dup));
+    assert(dup == kInvalidEntitySlot && idx.LiveTrackedCount() == 1u);
+
+    // Distinct building at the EXACT SAME world matrix (e.g. world-baked identity map pieces)
+    // with different VB/IB -> MUST NOT collide or evict 1550!
+    MapEntityFingerprint fp_other{};
+    fp_other.submeshes = {
+        {0x300000ULL, 0x400000ULL, 0u, 1200u, 0, 0u, 0u, 0u, 0ULL},
+        {0x300000ULL, 0x400000ULL, 1200u, 600u, 400, 0u, 0u, 0u, 0ULL},
+    };
+    fp_other.Finalize(r0_pos0, r1, r2);
+    assert(!idx.RegisterOrFindDuplicate(1551u, fp_other, dup));
+    assert(dup == kInvalidEntitySlot && idx.LiveTrackedCount() == 2u);
+
+    // Same tower reloaded in a brand-new slot `2100` (reversed submesh order, +0.0f instead of -0.0f)
+    // -> MUST detect and evict zombie `1550` while leaving `1551` intact!
+    MapEntityFingerprint fp_new{};
+    fp_new.submeshes = {
+        {0x100000ULL, 0x200000ULL, 1200u, 600u, 400, 0u, 0u, 0u, 0ULL},
+        {0x100000ULL, 0x200000ULL, 0u, 1200u, 0, 0u, 0u, 0u, 0ULL},
+    };
+    fp_new.Finalize(r0_pos0, r1, r2);
+    assert(idx.RegisterOrFindDuplicate(2100u, fp_new, dup));
+    assert(dup == 1550u && idx.LiveTrackedCount() == 2u);
+
+    // Erasing `2100` leaves only `1551`; re-registering `fp_new` in `2101` now finds no duplicate.
+    idx.Erase(2100u);
+    assert(idx.LiveTrackedCount() == 1u);
+    assert(!idx.RegisterOrFindDuplicate(2101u, fp_new, dup));
+    assert(dup == kInvalidEntitySlot && idx.LiveTrackedCount() == 2u);
 }
 
 int main() {
@@ -790,6 +852,7 @@ int main() {
     TestLightEnvSeedingAndCanonicalSort();
     TestRtGbufPureNonPoisoning();
     TestGoldenEngineLightEnvHookAllowed();
+    TestMapEntityFingerprintDedupGuard();
     std::printf("test_gbuf_mdi: ALL PASS\n");
     return 0;
 }

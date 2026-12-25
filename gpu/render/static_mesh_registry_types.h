@@ -18,11 +18,14 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -742,6 +745,171 @@ private:
     uint64_t reclaimed_slices_{0};
     std::vector<Block> free_blocks_;
     std::deque<PendingFree> pending_frees_;
+};
+
+// ============================================================================
+// Pure CPU `<Map` Entity Exact-Placement + Geometry Fingerprint Index (CPU 3 Dedup)
+// ============================================================================
+// Prevents streaming zombie duplicates (same `<Map` building/tower staying registered in an old
+// `entity_slot` on top of the freshly streamed replacement at identical world coordinates + submesh
+// geometry -> Z-fighting / alien recycled DOL). Matches strictly on full `world_row0..2` + exact
+// submesh count + sorted exact `(vb_base_va, ib_base_va, ib_first_idx, index_count, vertex_offset,
+// lod_level, custom_world_hash)` tuples so two distinct objects at the same origin NEVER collide.
+struct MapEntitySubmeshGeoKey {
+    uint64_t vb_base_va{0u};
+    uint64_t ib_base_va{0u};
+    uint32_t ib_first_idx{0u};
+    uint32_t index_count{0u};
+    int32_t vertex_offset{0};
+    uint8_t lod_level{0u};
+    uint8_t pad0{0u};
+    uint16_t pad1{0u};
+    uint64_t custom_world_hash{0u};
+
+    bool operator==(const MapEntitySubmeshGeoKey& o) const noexcept = default;
+    bool operator<(const MapEntitySubmeshGeoKey& o) const noexcept {
+        if (vb_base_va != o.vb_base_va) return vb_base_va < o.vb_base_va;
+        if (ib_base_va != o.ib_base_va) return ib_base_va < o.ib_base_va;
+        if (ib_first_idx != o.ib_first_idx) return ib_first_idx < o.ib_first_idx;
+        if (index_count != o.index_count) return index_count < o.index_count;
+        if (vertex_offset != o.vertex_offset) return vertex_offset < o.vertex_offset;
+        if (lod_level != o.lod_level) return lod_level < o.lod_level;
+        return custom_world_hash < o.custom_world_hash;
+    }
+};
+
+[[nodiscard]] inline uint32_t CanonicalFloatBits(float f) noexcept {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+    if (bits == 0x80000000u) {
+        bits = 0u; // Normalize -0.0f -> +0.0f
+    }
+    return bits;
+}
+
+[[nodiscard]] inline uint64_t HashWorldRows3x4(const float r0[4], const float r1[4],
+                                               const float r2[4]) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    const float* rows[3] = {r0, r1, r2};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            h ^= static_cast<uint64_t>(CanonicalFloatBits(rows[r][c]));
+            h *= 0x100000001b3ULL;
+        }
+    }
+    h ^= h >> 33u;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33u;
+    return h;
+}
+
+struct MapEntityFingerprint {
+    std::array<uint32_t, 12> world_bits{};
+    std::vector<MapEntitySubmeshGeoKey> submeshes;
+    uint64_t hash{0u};
+
+    void Finalize(const float row0[4], const float row1[4], const float row2[4]) noexcept {
+        for (int c = 0; c < 4; ++c) {
+            world_bits[c + 0] = CanonicalFloatBits(row0[c]);
+            world_bits[c + 4] = CanonicalFloatBits(row1[c]);
+            world_bits[c + 8] = CanonicalFloatBits(row2[c]);
+        }
+        std::sort(submeshes.begin(), submeshes.end());
+        uint64_t h = HashWorldRows3x4(row0, row1, row2);
+        h ^= static_cast<uint64_t>(submeshes.size()) * 0x9e3779b97f4a7c15ULL;
+        for (const auto& s : submeshes) {
+            h ^= s.vb_base_va * 0xbf58476d1ce4e5b9ULL;
+            h ^= s.ib_base_va * 0x94d049bb133111ebULL;
+            h ^= (static_cast<uint64_t>(s.ib_first_idx) << 32u) | s.index_count;
+            h ^= (static_cast<uint64_t>(static_cast<uint32_t>(s.vertex_offset)) << 8u) | s.lod_level;
+            h ^= s.custom_world_hash;
+            h ^= h >> 30u;
+            h *= 0xbf58476d1ce4e5b9ULL;
+        }
+        h ^= h >> 27u;
+        hash = (h != 0u) ? h : 1u;
+    }
+
+    bool operator==(const MapEntityFingerprint& o) const noexcept {
+        return hash == o.hash && world_bits == o.world_bits && submeshes == o.submeshes;
+    }
+};
+
+class MapEntityFingerprintIndex {
+public:
+    void Reset(uint32_t max_entities) {
+        slot_fps_.clear();
+        slot_fps_.resize(max_entities);
+        slot_has_fp_.assign(max_entities, 0u);
+        hash_to_slots_.clear();
+    }
+
+    void Erase(uint32_t eslot) noexcept {
+        if (eslot >= slot_has_fp_.size() || slot_has_fp_[eslot] == 0u) {
+            return;
+        }
+        const uint64_t h = slot_fps_[eslot].hash;
+        slot_has_fp_[eslot] = 0u;
+        slot_fps_[eslot].submeshes.clear();
+        slot_fps_[eslot].hash = 0u;
+        auto it = hash_to_slots_.find(h);
+        if (it != hash_to_slots_.end()) {
+            auto& vec = it->second;
+            for (size_t i = 0; i < vec.size();) {
+                if (vec[i] == eslot) {
+                    vec[i] = vec.back();
+                    vec.pop_back();
+                } else {
+                    ++i;
+                }
+            }
+            if (vec.empty()) {
+                hash_to_slots_.erase(it);
+            }
+        }
+    }
+
+    /// Registers `fp` for `eslot`. If another live `<Map` entity (`dup_eslot != eslot`) holds the
+    /// exact same fingerprint, removes `dup_eslot` from the index, sets `out_dup_eslot = dup_eslot`,
+    /// and returns `true` so the caller can immediately tombstone `dup_eslot`.
+    bool RegisterOrFindDuplicate(uint32_t eslot, MapEntityFingerprint fp,
+                                 uint32_t& out_dup_eslot) {
+        out_dup_eslot = kInvalidEntitySlot;
+        if (eslot >= slot_has_fp_.size() || fp.submeshes.empty() || fp.hash == 0u) {
+            return false;
+        }
+        Erase(eslot);
+        if (auto it = hash_to_slots_.find(fp.hash); it != hash_to_slots_.end()) {
+            for (const uint32_t cand : it->second) {
+                if (cand != eslot && cand < slot_has_fp_.size() && slot_has_fp_[cand] != 0u &&
+                    slot_fps_[cand] == fp) {
+                    out_dup_eslot = cand;
+                    break;
+                }
+            }
+        }
+        if (out_dup_eslot != kInvalidEntitySlot) {
+            Erase(out_dup_eslot);
+        }
+        const uint64_t h = fp.hash;
+        slot_fps_[eslot] = std::move(fp);
+        slot_has_fp_[eslot] = 1u;
+        hash_to_slots_[h].push_back(eslot);
+        return out_dup_eslot != kInvalidEntitySlot;
+    }
+
+    [[nodiscard]] size_t LiveTrackedCount() const noexcept {
+        size_t n = 0u;
+        for (const auto& [_, vec] : hash_to_slots_) {
+            n += vec.size();
+        }
+        return n;
+    }
+
+private:
+    std::vector<MapEntityFingerprint> slot_fps_;
+    std::vector<uint8_t> slot_has_fp_;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> hash_to_slots_;
 };
 
 } // namespace Vulkan

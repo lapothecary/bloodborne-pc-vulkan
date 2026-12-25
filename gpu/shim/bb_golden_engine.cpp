@@ -666,13 +666,16 @@ void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_note_placeholder_stats(std::uint64_t acti
 }
 
 std::uint32_t GX_SYSV_ABI bb_direct_vk_static_mesh_drain_retired_tex_entities(
-    std::uint32_t* out_eslots, std::uint32_t max_count) noexcept {
-    return Vulkan::StaticMeshRegistry::DrainRetiredTexEntitiesGlobal(out_eslots, max_count);
+    std::uint32_t* out_eslots, std::uint32_t* out_gens, std::uint32_t max_count) noexcept {
+    return Vulkan::StaticMeshRegistry::DrainRetiredTexEntitiesGlobal(out_eslots, out_gens,
+                                                                     max_count);
 }
 
 int GX_SYSV_ABI bb_direct_vk_static_mesh_consume_retired_tex_entity(
-    std::uint32_t entity_slot) noexcept {
-    return Vulkan::StaticMeshRegistry::ConsumeRetiredTexEntityGlobal(entity_slot) ? 1 : 0;
+    std::uint32_t entity_slot, std::uint32_t expected_gen) noexcept {
+    return Vulkan::StaticMeshRegistry::ConsumeRetiredTexEntityGlobal(entity_slot, expected_gen)
+               ? 1
+               : 0;
 }
 
 int GX_SYSV_ABI bb_direct_vk_static_mesh_is_ready(std::uint32_t entity_slot,
@@ -1371,7 +1374,7 @@ namespace {
 using u8  = std::uint8_t;
 using u64 = std::uint64_t;
 
-// All 2,942 functions in libbb_gx_engine_native.a across Modules 01..07 have been verified 1-to-1 against eboot.bin (0 unsafe stubs remaining).
+// All 2,944 functions in libbb_gx_engine_native.a across Modules 01..07 have been verified 1-to-1 against eboot.bin (0 unsafe stubs remaining).
 bool IsUnsafeStubOrCaller(u64 /*vma*/) {
     return false;
 }
@@ -1528,7 +1531,7 @@ std::atomic<std::size_t> g_sorted_host_sym_count{0};
 std::atomic<std::uintptr_t> g_near_stubs_base{0};
 std::atomic<std::uintptr_t> g_near_stubs_end{0};
 std::atomic<bool> g_host_sym_init_lock{false};
-std::atomic<bool> g_light_env_compact_hook_installed{false};
+std::atomic<std::uint32_t> g_gbuf_mdi_lifecycle_hooks_mask{0u};
 
 void EnsureHostSymbolTable() noexcept {
     if (g_sorted_host_sym_count.load(std::memory_order_acquire) != 0) {
@@ -1651,7 +1654,7 @@ void PatchImage(unsigned char* image, u64 size) {
     std::uint32_t csm_hooks_mask = 0u;
     std::uint32_t extra_w_hooks_mask = 0u;
     bool native_postfx_hook_installed = false;
-    bool light_env_compact_hook_installed = false;
+    std::uint32_t mdi_lifecycle_hooks_mask = 0u;
     for (std::size_t i = 0; i < kGXDecompiledFunctionCount; ++i) {
         const GXDecompiledFunctionEntry& e = kGXDecompiledFunctions[i];
         bool skipped_by_cfg = false;
@@ -1738,13 +1741,17 @@ void PatchImage(unsigned char* image, u64 size) {
         } else if (e.vma == 0x021d5f80ULL) {
             native_postfx_hook_installed = true;
         } else if (e.vma == 0x02219540ULL) {
-            light_env_compact_hook_installed = true;
+            mdi_lifecycle_hooks_mask |= 0x01u;
+        } else if (e.vma == 0x0227af20ULL) {
+            mdi_lifecycle_hooks_mask |= 0x02u;
+        } else if (e.vma == 0x02282d10ULL) {
+            mdi_lifecycle_hooks_mask |= 0x04u;
         }
         ++installed;
     }
     g_csm_static_hooks_installed.store(csm_hooks_mask, std::memory_order_release);
     g_gx_extra_workers_hooks_installed.store(extra_w_hooks_mask, std::memory_order_release);
-    g_light_env_compact_hook_installed.store(light_env_compact_hook_installed, std::memory_order_release);
+    g_gbuf_mdi_lifecycle_hooks_mask.store(mdi_lifecycle_hooks_mask, std::memory_order_release);
     BbSettings::SetNativePostFxPipelineAvailable(
         native_postfx_hook_installed &&
         gx_direct_vk::EnabledV5Sub(gx_direct_vk::kV5Sub_NativePostFx));
@@ -1800,21 +1807,27 @@ void PatchImage(unsigned char* image, u64 size) {
     g_near_stubs_base.store(reinterpret_cast<std::uintptr_t>(stubs), std::memory_order_release);
     g_near_stubs_end.store(reinterpret_cast<std::uintptr_t>(stubs) + installed * kSlotSize,
                            std::memory_order_release);
-    std::printf("[bb_vulkan] Golden Engine C++20: installed %zu / %zu native C++ functions, redirected %zu skipped host symbols to guest, %u manifest shaders active (slide=0x%llx, filter=%s%s%s, lightenv_0x2219540=%s)\n",
+    std::printf("[bb_vulkan] Golden Engine C++20: installed %zu / %zu native C++ functions, redirected %zu skipped host symbols to guest, %u manifest shaders active (slide=0x%llx, filter=%s%s%s, lightenv_0x2219540=%s, bvh_rm_0x227af20=%s, ent_dtor_0x2282d10=%s)\n",
                 installed, kGXDecompiledFunctionCount, redirected,
                 GXShaderLibrary_GetTotalShaderCount(),
                 static_cast<unsigned long long>(g_eboot_live_slide),
                 (env_mods && env_mods[0]) ? env_mods : "all",
                 (env_skip_mods && env_skip_mods[0]) ? ", skip_mods=" : "",
                 (env_skip_mods && env_skip_mods[0]) ? env_skip_mods : "",
-                light_env_compact_hook_installed ? "ON" : "OFF");
-    if (!light_env_compact_hook_installed &&
+                (mdi_lifecycle_hooks_mask & 0x01u) ? "ON" : "OFF",
+                (mdi_lifecycle_hooks_mask & 0x02u) ? "ON" : "OFF",
+                (mdi_lifecycle_hooks_mask & 0x04u) ? "ON" : "OFF");
+    if ((mdi_lifecycle_hooks_mask & 0x07u) != 0x07u &&
         (!env_mods || env_mods[0] == '\0' || std::strcmp(env_mods, "all") == 0 ||
          std::strcmp(env_mods, "1") == 0) &&
         skip_max == 0ULL && (!env_skip_mods || !env_skip_mods[0]) &&
         !g_active_gx_bisect_cfg.enabled) {
         std::fprintf(stderr,
-                     "[bb_vulkan] WARNING: 0x2219540 (GXLightEnvTable_CompactAndAssignIndices) was NOT installed under default/all filter!\n");
+                     "[bb_vulkan] WARNING: MDI lifecycle hooks incomplete under default/all filter (mask=0x%x/0x7: 0x2219540=%u 0x227af20=%u 0x2282d10=%u)!\n",
+                     mdi_lifecycle_hooks_mask,
+                     (mdi_lifecycle_hooks_mask & 0x01u) ? 1u : 0u,
+                     (mdi_lifecycle_hooks_mask & 0x02u) ? 1u : 0u,
+                     (mdi_lifecycle_hooks_mask & 0x04u) ? 1u : 0u);
         std::fflush(stderr);
     }
     Vulkan::DirectShaders::InitializeManifestLibrary();
@@ -1971,7 +1984,11 @@ bool IsGxExtraWorkersReady() noexcept {
 }
 
 bool IsLightEnvCompactHookInstalled() noexcept {
-    return g_light_env_compact_hook_installed.load(std::memory_order_acquire);
+    return (g_gbuf_mdi_lifecycle_hooks_mask.load(std::memory_order_acquire) & 0x01u) != 0u;
+}
+
+std::uint32_t GetGbufMdiLifecycleHooksMask() noexcept {
+    return g_gbuf_mdi_lifecycle_hooks_mask.load(std::memory_order_acquire);
 }
 
 std::size_t GetGxEntryCount() noexcept {

@@ -547,10 +547,16 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
             registry.SnapshotVisibleGbufInstances(cv, ring.entity_state_mapped, inst_count,
                                                   bisect_snapshot_insts_);
             bisect_published_total_ = static_cast<u32>(bisect_snapshot_insts_.size());
+            bisect_published_lo_ = 0u;
+            bisect_published_hi_ = 0u;
+            bisect_range_refresh_ticks_ = 0u;
             bisect_published_valid_ = false;
             GbufMdiBisectInfo hdr{};
             hdr.total_visible = bisect_published_total_;
             StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(hdr);
+            GbufMdiBisectRangeSnapshot empty_rng{};
+            empty_rng.total_visible = bisect_published_total_;
+            StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(std::move(empty_rng));
         }
         const u32 total_vis = static_cast<u32>(bisect_snapshot_insts_.size());
         const int raw_min = settings.dbg_gbuf_mdi_bisect_min.load(std::memory_order_relaxed);
@@ -565,25 +571,69 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
                     lo, bisect_snapshot_insts_[lo - 1u], total_vis, ring.entity_state_mapped,
                     scratch_live_mat_srcs_.get(), live_mat_count, lset_audit.unique_cnt, bindless);
                 StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(info);
+                GbufMdiBisectRangeSnapshot rng{};
+                rng.total_visible = total_vis;
+                rng.range_min = lo;
+                rng.range_max = hi;
+                rng.draws.push_back(info);
+                StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(std::move(rng));
+                bisect_published_lo_ = lo;
+                bisect_published_hi_ = hi;
                 bisect_published_valid_ = true;
-            } else if (bisect_published_valid_) {
-                GbufMdiBisectInfo hdr{};
-                hdr.total_visible = total_vis;
-                StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(hdr);
-                bisect_published_valid_ = false;
+            } else {
+                if (bisect_published_valid_) {
+                    GbufMdiBisectInfo hdr{};
+                    hdr.total_visible = total_vis;
+                    StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(hdr);
+                    bisect_published_valid_ = false;
+                }
+                const bool range_changed =
+                    (lo != bisect_published_lo_ || hi != bisect_published_hi_);
+                if (range_changed || (++bisect_range_refresh_ticks_ >= 30u)) {
+                    bisect_range_refresh_ticks_ = 0u;
+                    bisect_published_lo_ = lo;
+                    bisect_published_hi_ = hi;
+                    const u32 span = (hi - lo) + 1u;
+                    const u32 take = std::min<u32>(span, kMaxGbufMdiBisectRangeDraws);
+                    GbufMdiBisectRangeSnapshot rng{};
+                    rng.total_visible = total_vis;
+                    rng.range_min = lo;
+                    rng.range_max = hi;
+                    rng.truncated = (span > kMaxGbufMdiBisectRangeDraws);
+                    rng.draws.reserve(take);
+                    for (u32 off = 0u; off < take; ++off) {
+                        const u32 ord = lo + off;
+                        rng.draws.push_back(registry.BuildGbufMdiBisectInfo(
+                            ord, bisect_snapshot_insts_[ord - 1u], total_vis,
+                            ring.entity_state_mapped, scratch_live_mat_srcs_.get(), live_mat_count,
+                            lset_audit.unique_cnt, bindless));
+                    }
+                    StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(std::move(rng));
+                }
             }
-        } else if (bisect_published_valid_) {
+        } else if (bisect_published_valid_ || bisect_published_lo_ != 0u ||
+                   bisect_published_hi_ != 0u) {
             GbufMdiBisectInfo hdr{};
             hdr.total_visible = total_vis;
             StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(hdr);
+            GbufMdiBisectRangeSnapshot empty_rng{};
+            empty_rng.total_visible = total_vis;
+            StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(std::move(empty_rng));
+            bisect_published_lo_ = 0u;
+            bisect_published_hi_ = 0u;
+            bisect_range_refresh_ticks_ = 0u;
             bisect_published_valid_ = false;
         }
     } else if (bisect_was_enabled_) [[unlikely]] {
         bisect_was_enabled_ = false;
         bisect_snapshot_insts_.clear();
         bisect_published_total_ = 0u;
+        bisect_published_lo_ = 0u;
+        bisect_published_hi_ = 0u;
+        bisect_range_refresh_ticks_ = 0u;
         bisect_published_valid_ = false;
         StaticMeshRegistry::PublishGbufMdiBisectInfoGlobal(GbufMdiBisectInfo{});
+        StaticMeshRegistry::PublishGbufMdiBisectRangeGlobal(GbufMdiBisectRangeSnapshot{});
     }
 
     const GbufCullPushConstants pc{
@@ -1004,7 +1054,7 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         "(skip_tot=%.1f) [1L=%.1f(near=%.1f/%.0fkIdx) 2LAlb=%.1f 2LFull=%.1f Cutout=%.1f | "
         "u16=%.1f u32=%.1f] | lset(res=%u ex=%u k0=%u miss=%u ucnt=%u) | "
         "rt_diag(hit=%llu miss=%llu pois=%llu nrdy=%llu stl=%llu pm=%llu "
-        "msk=%llu ptr=%llu) | ph_ents=%llu(tot=%llu resync=%llu) | max_bkt=%u ring_waits=%llu\n",
+        "msk=%llu ptr=%llu) | ph_ents=%llu(tot=%llu resync=%llu dup_evicted=%llu) | max_bkt=%u ring_waits=%llu\n",
         reason ? reason : "5s", static_cast<unsigned long long>(stats_.frames_culled),
         static_cast<unsigned long long>(stats_.frames_rendered),
         static_cast<unsigned long long>(rb.frames_readback),
@@ -1035,7 +1085,8 @@ void VkGbufMdiPass::LogSummary(const char* reason) {
         static_cast<unsigned long long>(skip_stats.rt_diag[7]),
         static_cast<unsigned long long>(skip_stats.placeholder_active),
         static_cast<unsigned long long>(skip_stats.placeholder_total),
-        static_cast<unsigned long long>(skip_stats.placeholder_resynced), rb.max_bucket_draws,
+        static_cast<unsigned long long>(skip_stats.placeholder_resynced),
+        static_cast<unsigned long long>(registry.DupEntitiesEvicted()), rb.max_bucket_draws,
         static_cast<unsigned long long>(rb.cull_ring_waits));
     std::fflush(stderr);
 }

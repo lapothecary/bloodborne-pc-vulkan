@@ -59,6 +59,7 @@ struct StaticMeshRegistryAuditStats {
     u64 mega_ib_oom = 0;
     u64 retired_meshes = 0;
     u64 retired_instances = 0;
+    u64 dup_entities_evicted = 0;
     u64 reclaimed_u16_slices = 0;
     u64 reclaimed_u32_slices = 0;
     u64 mega_ib_u16_used_bytes = 0;
@@ -179,6 +180,16 @@ struct GbufMdiBisectInfo {
     std::array<GbufMdiBisectTexInfo, 6> mat_tex{};
 };
 
+inline constexpr u32 kMaxGbufMdiBisectRangeDraws = 64u;
+
+struct GbufMdiBisectRangeSnapshot {
+    u32 total_visible{0};
+    u32 range_min{0}; // 1-based inclusive
+    u32 range_max{0}; // 1-based inclusive
+    bool truncated{false};
+    std::vector<GbufMdiBisectInfo> draws;
+};
+
 class StaticMeshRegistry {
 public:
     StaticMeshRegistry(const Instance& instance, Scheduler& scheduler, Runtime& runtime);
@@ -255,11 +266,13 @@ public:
                                                u32 flags) noexcept;
     [[nodiscard]] static LegacyGbufTexProbeSnapshot SnapshotLegacyGbufTexProbeGlobal() noexcept;
 
-    /// Drains per-entity slots whose Bindless material textures were freed/retired (`RetireRange`
-    /// or fallback without cached T#), allowing CPU 1 (`dantelion_gx`) to immediately retire &
-    /// re-register them with fresh hi-res TPF VAs instead of rendering white 1x1 plastic fallbacks.
-    static u32 DrainRetiredTexEntitiesGlobal(u32* out_eslots, u32 max_count) noexcept;
-    [[nodiscard]] static bool ConsumeRetiredTexEntityGlobal(u32 entity_slot) noexcept;
+    /// Drains per-entity slots whose Bindless material/DOL textures, VB/IB buffers, or duplicate
+    /// `<Map` replacements were retired on CPU 3, together with their monotonic retired generation
+    /// (`out_gens`, optional) so CPU 1 (`dantelion_gx`) never clobbers a freshly recycled occupant.
+    static u32 DrainRetiredTexEntitiesGlobal(u32* out_eslots, u32* out_gens,
+                                             u32 max_count) noexcept;
+    [[nodiscard]] static bool ConsumeRetiredTexEntityGlobal(u32 entity_slot,
+                                                            u32 expected_gen = 0u) noexcept;
 
     /// Runtime CPU 3 -> CPU 1 safety gate: blocks G-Buffer legacy skip whenever 7th-MRT Motion
     /// Vectors (`0xBF`) or `SceneTargets` raster-scaling proxy is active (deferred to Step 3.3).
@@ -339,6 +352,8 @@ public:
         const BindlessRegistry& bindless) const noexcept;
     static void PublishGbufMdiBisectInfoGlobal(const GbufMdiBisectInfo& info) noexcept;
     [[nodiscard]] static GbufMdiBisectInfo SnapshotGbufMdiBisectInfoGlobal() noexcept;
+    static void PublishGbufMdiBisectRangeGlobal(GbufMdiBisectRangeSnapshot range) noexcept;
+    [[nodiscard]] static GbufMdiBisectRangeSnapshot SnapshotGbufMdiBisectRangeGlobal() noexcept;
 
     /// Returns whether GPU-Driven StaticMeshRegistry is supported and enabled (Tier 1 or Tier 2).
     [[nodiscard]] bool IsAvailable() const noexcept {
@@ -408,6 +423,9 @@ public:
     }
     [[nodiscard]] u32 BucketMeshCount(u32 bucket_id) const noexcept {
         return (bucket_id < 4u) ? bucket_mesh_counts_[bucket_id] : 0u;
+    }
+    [[nodiscard]] u64 DupEntitiesEvicted() const noexcept {
+        return stat_dup_entities_evicted_;
     }
 
     [[nodiscard]] StaticMeshRegistryAuditStats SnapshotStats() const noexcept;
@@ -583,8 +601,11 @@ private:
     std::vector<GpuDrawGroupEntry> cpu_draw_groups_;
     std::vector<GpuStaticEntityGbufCold> cpu_entity_gbuf_cold_; // Lazy: 0 B when BB_GPU_GBUF_MDI == 0
     EntityDolSlotTracker entity_dol_tracker_;
+    MapEntityFingerprintIndex map_fp_index_;
     std::vector<BindlessTexSlotEvent> scratch_dol_events_;
     std::vector<u32> scratch_retired_mat_ids_;
+    std::vector<BindlessTexLookupKey> scratch_retired_ext_keys_;
+    std::vector<u32> scratch_retired_dol_eslots_;
     std::deque<PendingRegItem> deferred_regs_;
 
     // Dirty upload range watermarks (reset after each `UploadDirtySsboRanges()`).
@@ -612,6 +633,7 @@ private:
     u64 stat_mega_ib_oom_{0};
     u64 stat_retired_meshes_{0};
     u64 stat_retired_instances_{0};
+    u64 stat_dup_entities_evicted_{0};
     u64 stat_entities_committed_{0};
     u64 last_audit_log_ns_{0};
     u64 last_synced_fb_subs_{0};

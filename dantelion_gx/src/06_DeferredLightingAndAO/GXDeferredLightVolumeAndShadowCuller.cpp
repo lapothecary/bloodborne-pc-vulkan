@@ -621,11 +621,13 @@ static void deactivateMdiTrackedEntity(const void* pNode) noexcept {
     unlockMdiTable();
 }
 
-// Reactive texture-retire bridge (`BindlessRegistry::NoteGuestTextureRangeRetired` ->
-// `StaticMeshRegistry` -> CPU 1): immediately retires & tombstones live MDI entities whose
-// Bindless material textures were freed so they seamlessly drop to Legacy until fresh TPF VAs
-// stream in and never stay stuck on 1x1 plastic fallbacks.
-static void retireMdiEntitiesByEslots(const uint32_t* eslots, uint32_t count) noexcept {
+// Reactive generation-safe retire bridge (`BindlessRegistry` / `StaticMeshRegistry` -> CPU 1):
+// immediately retires & tombstones live MDI entities whose material/DOL textures, VB/IB buffers,
+// or duplicate `<Map` replacements were retired on CPU 3. Checks `rec.entityGen <= reqGen` BEFORE
+// mutating `g_mdi_eslot_to_table_idx` or `rec` so a delayed bit can never clobber a freshly
+// recycled occupant in the same `eslot`.
+static void retireMdiEntitiesByEslots(const uint32_t* eslots, const uint32_t* gens,
+                                      uint32_t count) noexcept {
     if (!eslots || count == 0u) {
         return;
     }
@@ -638,6 +640,7 @@ static void retireMdiEntitiesByEslots(const uint32_t* eslots, uint32_t count) no
     lockMdiTable();
     for (uint32_t i = 0u; i < count; ++i) {
         const uint32_t eslot = eslots[i];
+        const uint32_t reqGen = gens ? gens[i] : 0u;
         if (eslot >= kMdiTableSlots) {
             continue;
         }
@@ -646,14 +649,20 @@ static void retireMdiEntitiesByEslots(const uint32_t* eslots, uint32_t count) no
             continue;
         }
         const uint32_t tidx = static_cast<uint32_t>(packedIdx - 1u);
-        g_mdi_eslot_to_table_idx[eslot] = 0u;
         if (tidx >= kMdiTableSlots) {
+            g_mdi_eslot_to_table_idx[eslot] = 0u;
             continue;
         }
         auto& rec = g_mdi_table[tidx];
         if (rec.nodePtr <= 1u || rec.entitySlot != eslot) {
+            g_mdi_eslot_to_table_idx[eslot] = 0u;
             continue;
         }
+        // Generation guard: never clobber a newer recycled occupant in `eslot`.
+        if (reqGen != 0u && rec.entityGen > reqGen) {
+            continue;
+        }
+        g_mdi_eslot_to_table_idx[eslot] = 0u;
         if (rec.isObj == 0u && rec.entityClass == 2u) {
             rtMixedSkipOnRetireLocked(rec.modelResPtr, rec.rtReadyPublished != 0u);
         }
@@ -689,12 +698,13 @@ static void retireMdiEntitiesByEslots(const uint32_t* eslots, uint32_t count) no
 
 static void drainRetiredTexEntitiesOnce() noexcept {
     uint32_t batch[128];
+    uint32_t gens[128];
     for (uint32_t iter = 0u; iter < 128u; ++iter) {
-        const uint32_t n = gx_direct_vk::StaticMeshDrainRetiredTexEntities(batch, 128u);
+        const uint32_t n = gx_direct_vk::StaticMeshDrainRetiredTexEntities(batch, gens, 128u);
         if (n == 0u) {
             break;
         }
-        retireMdiEntitiesByEslots(batch, n);
+        retireMdiEntitiesByEslots(batch, gens, n);
         if (n < 128u) {
             break;
         }
@@ -2916,7 +2926,8 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = f
         // retirement signal (`StaticMeshConsumeRetiredTexEntity`), verify/retire & tombstone so
         // the entity drops back to Legacy and re-registers with fresh TPF VAs.
         const bool texRetiredHit =
-            (eslot < kMdiTableSlots && gx_direct_vk::StaticMeshConsumeRetiredTexEntity(eslot));
+            (eslot < kMdiTableSlots &&
+             gx_direct_vk::StaticMeshConsumeRetiredTexEntity(eslot, egen));
         bool wantResync = texRetiredHit;
         if (!wantResync && needTexReprobe) {
             wantResync = probeModelSubmeshTexturesReady(mres, reprobeSubIdx, reprobePhVa,
@@ -7552,6 +7563,185 @@ extern "C" void sub_2219540(void* pSelf) {
         (seedCount > 0u) ? s_mdi_seeds : nullptr, seedCount);
     *reinterpret_cast<uint32_t*>(self + 0x90u) = uniqueCnt;
     *reinterpret_cast<uint32_t*>(GX_VMA(gx_csm::kVmaGlobalLightEnvUniqueCount)) = uniqueCnt;
+}
+
+extern "C" void* sub_2bbe658(void* dst, const void* src, size_t len);
+
+// ============================================================================
+// 0x0227af20: GXSceneBvhListener::RemoveEntity (436 B, vtbl 0x05360d20 +0x40)
+// Exact 1:1 C++20 match of eboot.bin `0x227af20..0x227b0d3` + immediate
+// `deactivateMdiTrackedEntity(pNode)` so streaming chunk unloads / area hides
+// retire GPU-Driven MDI entities on the exact frame they leave the scene BVH.
+// ============================================================================
+extern "C" uint8_t sub_227af20(void* pSelf, void* pNode) {
+    if (pNode == nullptr) {
+        return 0u;
+    }
+    deactivateMdiTrackedEntity(pNode);
+
+    auto* self = static_cast<uint8_t*>(pSelf);
+    auto* node = static_cast<uint8_t*>(pNode);
+    const uint64_t bucketIdx = reinterpret_cast<uintptr_t>(pNode) % 13ULL;
+    uint8_t* buckets = *reinterpret_cast<uint8_t**>(self + 0x90u);
+    uint8_t* bucket = buckets + bucketIdx * 40ULL;
+
+    void** it = *reinterpret_cast<void***>(bucket + 0x08u);
+    void*** pEnd = reinterpret_cast<void***>(bucket + 0x10u);
+    void** end = *pEnd;
+
+    bool found = false;
+    while (it != end) {
+        void* cur = *it;
+        ++it;
+        if (cur == pNode) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return 0u;
+    }
+
+    // Remove `&node[+0x28]` from its owning BVH leaf (`node[+0x30]`) via swap-and-pop.
+    uint8_t* leaf = *reinterpret_cast<uint8_t**>(node + 0x30u);
+    if (leaf != nullptr) {
+        void* const targetElem = node + 0x28u;
+        void** lBeg = *reinterpret_cast<void***>(leaf + 0x28u);
+        void** lEnd = *reinterpret_cast<void***>(leaf + 0x30u);
+        void** lIt = lBeg;
+        while (lIt != lEnd) {
+            void* elem = *lIt;
+            ++lIt;
+            if (elem == targetElem) {
+                void** matchPos = lIt - 1;
+                if (lIt != lEnd) {
+                    *matchPos = lEnd[-1];
+                    lBeg = *reinterpret_cast<void***>(leaf + 0x28u);
+                    lEnd = *reinterpret_cast<void***>(leaf + 0x30u);
+                    if (lBeg != lEnd) {
+                        *reinterpret_cast<void***>(leaf + 0x30u) = lEnd - 1;
+                    }
+                } else {
+                    if (lBeg != lEnd) {
+                        *reinterpret_cast<void***>(leaf + 0x30u) = matchPos;
+                    }
+                }
+                *reinterpret_cast<void**>(node + 0x30u) = nullptr;
+                void* const* lvt = *reinterpret_cast<void* const* const*>(leaf);
+                reinterpret_cast<void (GX_SYSV_ABI*)(void*)>(lvt[0x40u / 8u])(leaf);
+                end = *pEnd;
+                break;
+            }
+        }
+    }
+    *reinterpret_cast<void**>(node + 0x18u) = nullptr;
+
+    // Shift intrusive refcounted pointers `[it, end)` left by 1, preserving exact dtor/free order.
+    while (it != end) {
+        uint8_t* oldObj = static_cast<uint8_t*>(it[-1]);
+        uint8_t* nextObj = static_cast<uint8_t*>(it[0]);
+        if (oldObj != nextObj) {
+            if (oldObj != nullptr) {
+                auto* refCnt = reinterpret_cast<int32_t*>(oldObj + 0x08u);
+                if (--(*refCnt) == 0) {
+                    void* alloc = sub_207b720(oldObj);
+                    void* const* ovt = *reinterpret_cast<void* const* const*>(oldObj);
+                    reinterpret_cast<void (GX_SYSV_ABI*)(void*)>(ovt[0])(oldObj);
+                    void* const* avt = *reinterpret_cast<void* const* const*>(alloc);
+                    reinterpret_cast<void (GX_SYSV_ABI*)(void*, void*)>(avt[0x70u / 8u])(
+                        alloc, oldObj);
+                    nextObj = static_cast<uint8_t*>(it[0]);
+                }
+                it[-1] = nullptr;
+            }
+            it[-1] = nextObj;
+            if (nextObj != nullptr) {
+                ++(*reinterpret_cast<int32_t*>(nextObj + 0x08u));
+            }
+        }
+        ++it;
+    }
+
+    // Pop final duplicated slot from `*pEnd`.
+    void** tailEnd = *pEnd;
+    uint8_t* tailObj = static_cast<uint8_t*>(tailEnd[-1]);
+    if (tailObj != nullptr) {
+        auto* refCnt = reinterpret_cast<int32_t*>(tailObj + 0x08u);
+        void** curEnd = tailEnd;
+        if (--(*refCnt) == 0) {
+            void* alloc = sub_207b720(tailObj);
+            void* const* ovt = *reinterpret_cast<void* const* const*>(tailObj);
+            reinterpret_cast<void (GX_SYSV_ABI*)(void*)>(ovt[0])(tailObj);
+            void* const* avt = *reinterpret_cast<void* const* const*>(alloc);
+            reinterpret_cast<void (GX_SYSV_ABI*)(void*, void*)>(avt[0x70u / 8u])(alloc, tailObj);
+            curEnd = *pEnd;
+        }
+        tailEnd[-1] = nullptr;
+        tailEnd = curEnd;
+    }
+    *pEnd = tailEnd - 1;
+    return 1u;
+}
+
+// ============================================================================
+// 0x02282d10: GXSceneEntity::~GXSceneEntity (260 B, common base dtor called by
+// BOTH SprjModelDispEntity::~SprjModelDispEntity `0x1d21010` AND
+// MapClusterB::~MapClusterB `0x1d24040`). Immediately deactivates any tracked
+// MDI slot (catching flat-listener / MapClusterB unloads that bypass SceneBvh).
+// ============================================================================
+extern "C" void sub_2282d10(void* pSelf) {
+    if (pSelf == nullptr) {
+        return;
+    }
+    deactivateMdiTrackedEntity(pSelf);
+
+    auto* self = static_cast<uint8_t*>(pSelf);
+    *reinterpret_cast<uintptr_t*>(self + 0x00u) = GX_VMA(0x053b7e00ULL);
+    *reinterpret_cast<uintptr_t*>(self + 0x10u) = GX_VMA(0x053b7e48ULL);
+
+    void* const p68 = *reinterpret_cast<void**>(self + 0x68u);
+    uint8_t* const p60 = *reinterpret_cast<uint8_t**>(self + 0x60u);
+    if (p68 != nullptr && p60 != nullptr) {
+        void** it150 = *reinterpret_cast<void***>(p60 + 0x150u);
+        void** end150 = *reinterpret_cast<void***>(p60 + 0x158u);
+        while (it150 != end150) {
+            void* cur = *it150;
+            ++it150;
+            if (cur == p68) {
+                const size_t tailBytes =
+                    static_cast<size_t>(reinterpret_cast<const uint8_t*>(end150) -
+                                        reinterpret_cast<const uint8_t*>(it150));
+                sub_2bbe658(it150 - 1, it150, tailBytes);
+                *reinterpret_cast<void***>(p60 + 0x158u) = end150 - 1;
+                break;
+            }
+        }
+
+        void** it128 = *reinterpret_cast<void***>(p60 + 0x128u);
+        void** end128 = *reinterpret_cast<void***>(p60 + 0x130u);
+        while (it128 != end128) {
+            void* cur = *it128;
+            ++it128;
+            if (cur == p68) {
+                void* const alloc = *reinterpret_cast<void**>(p60 + 0x80u);
+                reinterpret_cast<void (GX_SYSV_ABI*)(void*)>(GX_VMA(0x02283290ULL))(p68);
+                void* const* avt = *reinterpret_cast<void* const* const*>(alloc);
+                reinterpret_cast<void (GX_SYSV_ABI*)(void*, void*)>(avt[0x70u / 8u])(alloc, p68);
+                void** curEnd128 = *reinterpret_cast<void***>(p60 + 0x130u);
+                const size_t tailBytes =
+                    static_cast<size_t>(reinterpret_cast<const uint8_t*>(curEnd128) -
+                                        reinterpret_cast<const uint8_t*>(it128));
+                sub_2bbe658(it128 - 1, it128, tailBytes);
+                *reinterpret_cast<void***>(p60 + 0x130u) = curEnd128 - 1;
+                break;
+            }
+        }
+
+        *reinterpret_cast<void**>(self + 0x68u) = nullptr;
+        *reinterpret_cast<void**>(self + 0x60u) = nullptr;
+    }
+
+    *reinterpret_cast<uintptr_t*>(self + 0x00u) = GX_VMA(0x053b7cf0ULL);
 }
 
 __attribute__((visibility("hidden"))) uint32_t bb_gx_resolve_gbuf_live_mat_ids(

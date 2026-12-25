@@ -534,9 +534,14 @@ void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKe
     const bool has_ext_sub = (external_tex_sub_refs_.find(key) != external_tex_sub_refs_.end());
     auto it = tex_key_to_mat_subs_.find(key);
     if (it == tex_key_to_mat_subs_.end()) {
-        if (!valid && has_ext_sub && pending_materialize_.HasCachedTSharp(key)) {
-            if (pending_materialize_.Enqueue(key)) {
-                has_pending_materialize_.store(true, std::memory_order_release);
+        if (!valid && has_ext_sub) {
+            if (pending_materialize_.HasCachedTSharp(key)) {
+                if (pending_materialize_.Enqueue(key)) {
+                    has_pending_materialize_.store(true, std::memory_order_release);
+                }
+            } else {
+                retired_ext_tex_keys_.insert(key);
+                has_retired_ext_tex_keys_.store(true, std::memory_order_release);
             }
         }
         return;
@@ -587,6 +592,10 @@ void BindlessRegistry::RepatchMaterialsForTexKeyLocked(const BindlessTexLookupKe
             if (any_mat_marked) {
                 has_retired_mat_ids_.store(true, std::memory_order_release);
             }
+        }
+        if (!has_tsharp && has_ext_sub) {
+            retired_ext_tex_keys_.insert(key);
+            has_retired_ext_tex_keys_.store(true, std::memory_order_release);
         }
         RecordPendingDiagLocked(
             key, kInvalidBindlessSlot,
@@ -707,10 +716,16 @@ void BindlessRegistry::NoteGuestTextureRangeRetired(VAddr addr, u64 size) noexce
     if (any_mat_retired) {
         has_retired_mat_ids_.store(true, std::memory_order_release);
     }
+    bool any_ext_retired = false;
     for (const auto& [k, _] : external_tex_sub_refs_) {
         if (k.guest_addr >= addr && k.guest_addr < end) {
             ++hits;
+            retired_ext_tex_keys_.insert(k);
+            any_ext_retired = true;
         }
+    }
+    if (any_ext_retired) {
+        has_retired_ext_tex_keys_.store(true, std::memory_order_release);
     }
     stat_retired_range_sub_hits_ += hits;
 }
@@ -731,6 +746,24 @@ void BindlessRegistry::DrainRetiredMatIds(std::vector<u32>& out_mat_ids) noexcep
     }
     retired_mat_ids_.clear();
     has_retired_mat_ids_.store(false, std::memory_order_release);
+}
+
+void BindlessRegistry::DrainRetiredExtTexKeys(std::vector<BindlessTexLookupKey>& out_keys) noexcept {
+    out_keys.clear();
+    if (!has_retired_ext_tex_keys_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lk{mutex_};
+    if (retired_ext_tex_keys_.empty()) {
+        has_retired_ext_tex_keys_.store(false, std::memory_order_release);
+        return;
+    }
+    out_keys.reserve(retired_ext_tex_keys_.size());
+    for (const auto& k : retired_ext_tex_keys_) {
+        out_keys.push_back(k);
+    }
+    retired_ext_tex_keys_.clear();
+    has_retired_ext_tex_keys_.store(false, std::memory_order_release);
 }
 
 u32 BindlessRegistry::RegisterSamplerGlobal(u64 sampler_key, vk::Sampler sampler) noexcept {

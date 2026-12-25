@@ -5313,6 +5313,117 @@ void DrawSettingsTabBody(bool& keep_open) {
                         ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
                                            BbSettings::MenuText("Copied!", "Скопировано!"));
                     }
+                } else if (mmin >= 1 && mmax > mmin) {
+                    const auto brange =
+                        Vulkan::StaticMeshRegistry::SnapshotGbufMdiBisectRangeGlobal();
+                    if (!brange.draws.empty()) {
+                        const unsigned span_cnt = static_cast<unsigned>((mmax - mmin) + 1);
+                        if (brange.truncated) {
+                            ImGui::TextDisabled(
+                                "MDI Range #%u..#%u (%u draws, showing first %zu / cap %u)",
+                                brange.range_min, brange.range_max, span_cnt, brange.draws.size(),
+                                static_cast<unsigned>(Vulkan::kMaxGbufMdiBisectRangeDraws));
+                        } else {
+                            ImGui::TextDisabled("MDI Range #%u..#%u (%zu draws)",
+                                                brange.range_min, brange.range_max,
+                                                brange.draws.size());
+                        }
+                        auto format_mdi_bisect_range_report = [&]() {
+                            static constexpr const char* kLsetSrcNames[4] = {
+                                "dir", "ex", "k0", "miss"};
+                            static constexpr const char* kTexNames[6] = {
+                                "Diff0", "Norm0", "Spec0", "Shin0", "Diff1", "Mask"};
+                            std::string out;
+                            out.reserve(brange.draws.size() * 384u + 1024u);
+                            char line[512];
+                            std::snprintf(
+                                line, sizeof(line),
+                                "[GbufMdiBisectRange] #%u..#%u (captured=%zu/%u total_vis=%u%s)\n",
+                                brange.range_min, brange.range_max, brange.draws.size(), span_cnt,
+                                brange.total_visible,
+                                brange.truncated ? " TRUNCATED_TO_64" : "");
+                            out += line;
+                            std::vector<std::uint32_t> seen_mats;
+                            seen_mats.reserve(brange.draws.size());
+                            for (const auto& d : brange.draws) {
+                                const char* dsrc = kLsetSrcNames[d.lset_src & 3u];
+                                const char* dskip =
+                                    (d.is_pure_gbuf && d.in_rt_gbuf_tbl)
+                                        ? "pure+rt"
+                                        : (d.is_pure_gbuf ? "pure"
+                                                          : (d.in_rt_gbuf_tbl ? "rt" : "none"));
+                                std::snprintf(
+                                    line, sizeof(line),
+                                    "[GbufMdiBisect] #%u/%u inst=%u eslot=%u mesh=%u bkt=%u idx=%u "
+                                    "mat=%u lset=%u(st=%u src=%s ucnt=%u) skip=%s "
+                                    "DOL1(s=%u va=0x%llx %ux%u fmt=%u live=%u) "
+                                    "DOL2(s=%u va=0x%llx %ux%u fmt=%u live=%u)\n",
+                                    d.selected_ordinal, d.total_visible, d.inst_id, d.entity_slot,
+                                    d.mesh_id, d.pso_bucket, d.index_count, d.mat_id,
+                                    d.live_mat_id_u8, d.static_mat_id_u8, dsrc, d.lset_ucnt, dskip,
+                                    static_cast<unsigned>(d.dol1_tex.slot),
+                                    static_cast<unsigned long long>(d.dol1_tex.guest_va),
+                                    d.dol1_tex.width, d.dol1_tex.height, d.dol1_tex.vk_format,
+                                    static_cast<unsigned>(d.dol1_tex.live),
+                                    static_cast<unsigned>(d.dol2_tex.slot),
+                                    static_cast<unsigned long long>(d.dol2_tex.guest_va),
+                                    d.dol2_tex.width, d.dol2_tex.height, d.dol2_tex.vk_format,
+                                    static_cast<unsigned>(d.dol2_tex.live));
+                                out += line;
+                            }
+                            out += "[GbufMdiBisectRange] Unique Materials:\n";
+                            for (const auto& d : brange.draws) {
+                                bool dup = false;
+                                for (std::uint32_t m : seen_mats) {
+                                    if (m == d.mat_id) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (dup) {
+                                    continue;
+                                }
+                                seen_mats.push_back(d.mat_id);
+                                const int tc = (d.pso_bucket == 2u) ? 6 : 4;
+                                std::snprintf(line, sizeof(line), "  mat=%u (bkt=%u):\n",
+                                              d.mat_id, d.pso_bucket);
+                                out += line;
+                                for (int ti = 0; ti < tc; ++ti) {
+                                    const auto& t = d.mat_tex[ti];
+                                    std::snprintf(
+                                        line, sizeof(line),
+                                        "    %-5s slot=%u va=0x%llx %ux%u fmt=%u srgb=%u rt=%u live=%u\n",
+                                        kTexNames[ti], static_cast<unsigned>(t.slot),
+                                        static_cast<unsigned long long>(t.guest_va), t.width,
+                                        t.height, t.vk_format, static_cast<unsigned>(t.is_srgb),
+                                        static_cast<unsigned>(t.is_gpu_rt),
+                                        static_cast<unsigned>(t.live));
+                                    out += line;
+                                }
+                            }
+                            return out;
+                        };
+                        if (ImGui::Button(BbSettings::MenuText(
+                                "Log Range to stderr##gbuf_mdi_rng",
+                                "Записать диапазон в stderr##gbuf_mdi_rng"))) {
+                            const std::string report = format_mdi_bisect_range_report();
+                            std::fprintf(stderr, "%s", report.c_str());
+                            std::fflush(stderr);
+                        }
+                        ImGui::SameLine();
+                        static double gbuf_mdi_rng_copied_until = 0.0;
+                        if (ImGui::Button(BbSettings::MenuText("Copy Range##gbuf_mdi_rng",
+                                                               "Копировать диапазон##gbuf_mdi_rng"))) {
+                            const std::string report = format_mdi_bisect_range_report();
+                            ImGui::SetClipboardText(report.c_str());
+                            gbuf_mdi_rng_copied_until = ImGui::GetTime() + 1.5;
+                        }
+                        if (ImGui::GetTime() < gbuf_mdi_rng_copied_until) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s",
+                                               BbSettings::MenuText("Copied!", "Скопировано!"));
+                        }
+                    }
                 }
             }
             ImGui::Spacing();

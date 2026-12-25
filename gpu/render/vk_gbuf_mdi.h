@@ -169,6 +169,9 @@ private:
     bool bisect_was_enabled_{false};
     std::vector<u32> bisect_snapshot_insts_;
     u32 bisect_published_total_{0};
+    u32 bisect_published_lo_{0};
+    u32 bisect_published_hi_{0};
+    u32 bisect_range_refresh_ticks_{0};
     bool bisect_published_valid_{false};
 };
 

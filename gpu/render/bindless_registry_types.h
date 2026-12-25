@@ -1127,6 +1127,30 @@ private:
 // Pure CPU Reactive Entity DOL1/DOL2 Bindless Slot Tracker (Zero-Lag Evict/Rebind)
 // ============================================================================
 
+/// Validates whether a resident Bindless texture slot's Vulkan format + dimensions can legally
+/// represent a Bloodborne DOL1/DOL2 lightmap (sealed across all 14 `gi_env_*.tpfbdt` archives:
+/// 100% `VK_FORMAT_BC7_UNORM_BLOCK` = 145, plus BC6H HDR = 143/144, HDR float = 97/109/122, or
+/// 1x1 engine default `RGBA8`/`BGRA8` = 37/44). Rejects BC1 (131..134), BC2 (135..136),
+/// BC3 (137..138), BC4 (139..140), BC5 (141..142), BC7_SRGB (146), and non-1x1 RGBA8/BGRA8 so a
+/// recycled VRAM address belonging to a regular albedo/normal texture can never corrupt DOL lighting.
+[[nodiscard]] constexpr bool IsValidDolTextureFormat(uint32_t vk_format, uint32_t width,
+                                                     uint32_t height) noexcept {
+    switch (vk_format) {
+    case 145u: // VK_FORMAT_BC7_UNORM_BLOCK (100% of Bloodborne gi_env DOL1/DOL2 lightmaps)
+    case 143u: // VK_FORMAT_BC6H_UFLOAT_BLOCK
+    case 144u: // VK_FORMAT_BC6H_SFLOAT_BLOCK
+    case 97u:  // VK_FORMAT_R16G16B16A16_SFLOAT
+    case 109u: // VK_FORMAT_R32G32B32A32_SFLOAT
+    case 122u: // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        return true;
+    case 37u:  // VK_FORMAT_R8G8B8A8_UNORM (1x1 engine default fallback only)
+    case 44u:  // VK_FORMAT_B8G8R8A8_UNORM (1x1 engine default fallback only)
+        return width <= 1u && height <= 1u;
+    default:
+        return false;
+    }
+}
+
 struct BindlessTexSlotEvent {
     BindlessTexLookupKey key{};
     uint32_t active_slot{kInvalidBindlessSlot};
@@ -1184,10 +1208,12 @@ public:
     }
 
     template <typename ColdEntry, typename LookupFn, typename SubFn, typename UnsubFn,
-              typename EnqueueFn>
-    void SetEntityDols(uint32_t eslot, uint64_t dol1_va, bool dol1_srgb, uint64_t dol2_va,
-                       bool dol2_srgb, ColdEntry& cold, LookupFn&& lookup, SubFn&& on_key_subscribed,
-                       UnsubFn&& on_key_unsubscribed, EnqueueFn&& enqueue) {
+              typename EnqueueFn, typename ValidateSlotFn, typename OnAlienEntityFn>
+    void SetEntityDolsChecked(uint32_t eslot, uint64_t dol1_va, bool dol1_srgb, uint64_t dol2_va,
+                              bool dol2_srgb, ColdEntry& cold, LookupFn&& lookup,
+                              SubFn&& on_key_subscribed, UnsubFn&& on_key_unsubscribed,
+                              EnqueueFn&& enqueue, ValidateSlotFn&& is_dol_slot_valid,
+                              OnAlienEntityFn&& on_alien_entity) {
         if (eslot >= entity_keys_.size()) {
             return;
         }
@@ -1197,6 +1223,7 @@ public:
         cold.dol1_slot = 0xFFFFu;
         cold.dol2_slot = 0xFFFFu;
         bool any_pending = false;
+        bool alien_hit = false;
         for (uint8_t d = 0u; d < 2u; ++d) {
             if (vas[d] == 0u) {
                 continue;
@@ -1207,30 +1234,97 @@ public:
             on_key_subscribed(k);
             const uint32_t s = lookup(k.guest_addr, k.is_srgb);
             if (s != kInvalidBindlessSlot && s <= 0xFFFFu) {
-                if (d == 0u) {
-                    cold.dol1_slot = static_cast<uint16_t>(s);
+                if (is_dol_slot_valid(s)) {
+                    if (d == 0u) {
+                        cold.dol1_slot = static_cast<uint16_t>(s);
+                    } else {
+                        cold.dol2_slot = static_cast<uint16_t>(s);
+                    }
                 } else {
-                    cold.dol2_slot = static_cast<uint16_t>(s);
+                    alien_hit = true;
                 }
             } else {
                 enqueue(k.guest_addr, k.is_srgb);
                 any_pending = true;
             }
         }
-        if (any_pending) {
+        if (alien_hit) {
+            on_alien_entity(eslot);
+        } else if (any_pending) {
             pending_entities_[eslot] = 1u;
         }
     }
 
-    template <typename ColdEntry, typename EnqueueFn>
-    uint32_t ApplyTexSlotChange(const BindlessTexLookupKey& key, uint32_t active_slot,
-                                std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
-                                uint32_t& dirty_max, EnqueueFn&& enqueue) noexcept {
+    template <typename ColdEntry, typename LookupFn, typename SubFn, typename UnsubFn,
+              typename EnqueueFn>
+    void SetEntityDols(uint32_t eslot, uint64_t dol1_va, bool dol1_srgb, uint64_t dol2_va,
+                       bool dol2_srgb, ColdEntry& cold, LookupFn&& lookup, SubFn&& on_key_subscribed,
+                       UnsubFn&& on_key_unsubscribed, EnqueueFn&& enqueue) {
+        SetEntityDolsChecked(
+            eslot, dol1_va, dol1_srgb, dol2_va, dol2_srgb, cold, std::forward<LookupFn>(lookup),
+            std::forward<SubFn>(on_key_subscribed), std::forward<UnsubFn>(on_key_unsubscribed),
+            std::forward<EnqueueFn>(enqueue), [](uint32_t) noexcept { return true; },
+            [](uint32_t) noexcept {});
+    }
+
+    /// Collects all subscribed `entity_slot`s for `key` (used when `NoteGuestTextureRangeRetired`
+    /// frees a DOL1/DOL2 VRAM range so affected entities immediately retire on CPU 1).
+    void CollectEntitiesForKey(const BindlessTexLookupKey& key,
+                               std::vector<uint32_t>& out_eslots) const {
+        auto it = key_to_subs_.find(key);
+        if (it == key_to_subs_.end()) {
+            return;
+        }
+        for (const auto& sub : it->second) {
+            out_eslots.push_back(sub.entity_slot);
+        }
+    }
+
+    /// Immediately resets `dol1_slot`/`dol2_slot = 0xFFFFu` on every entity subscribed to a
+    /// retired DOL `key`, clears them from `pending_entities_`, and appends affected `entity_slot`s
+    /// to `out_eslots`.
+    template <typename ColdEntry>
+    uint32_t ResetRetiredKeySubscribers(const BindlessTexLookupKey& key,
+                                        std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
+                                        uint32_t& dirty_max,
+                                        std::vector<uint32_t>& out_eslots) noexcept {
         auto it = key_to_subs_.find(key);
         if (it == key_to_subs_.end()) {
             return 0u;
         }
-        const bool valid = (active_slot != kInvalidBindlessSlot && active_slot <= 0xFFFFu);
+        uint32_t reset_cnt = 0u;
+        for (const auto& sub : it->second) {
+            out_eslots.push_back(sub.entity_slot);
+            pending_entities_.erase(sub.entity_slot);
+            if (sub.entity_slot >= cpu_cold.size()) {
+                continue;
+            }
+            auto& cold = cpu_cold[sub.entity_slot];
+            uint16_t& field = (sub.dol_idx == 0u) ? cold.dol1_slot : cold.dol2_slot;
+            if (field != 0xFFFFu) {
+                field = 0xFFFFu;
+                dirty_min = std::min(dirty_min, sub.entity_slot);
+                dirty_max = std::max(dirty_max, sub.entity_slot + 1u);
+                ++reset_cnt;
+            }
+        }
+        return reset_cnt;
+    }
+
+    template <typename ColdEntry, typename EnqueueFn, typename ValidateSlotFn,
+              typename OnAlienEntityFn>
+    uint32_t ApplyTexSlotChangeChecked(const BindlessTexLookupKey& key, uint32_t active_slot,
+                                       std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
+                                       uint32_t& dirty_max, EnqueueFn&& enqueue,
+                                       ValidateSlotFn&& is_dol_slot_valid,
+                                       OnAlienEntityFn&& on_alien_entity) noexcept {
+        auto it = key_to_subs_.find(key);
+        if (it == key_to_subs_.end()) {
+            return 0u;
+        }
+        const bool slot_in_range = (active_slot != kInvalidBindlessSlot && active_slot <= 0xFFFFu);
+        const bool alien_format = slot_in_range && !is_dol_slot_valid(active_slot);
+        const bool valid = slot_in_range && !alien_format;
         const uint16_t dst_slot = valid ? static_cast<uint16_t>(active_slot) : uint16_t{0xFFFFu};
         uint32_t patched = 0u;
         for (const auto& sub : it->second) {
@@ -1245,7 +1339,10 @@ public:
                 dirty_max = std::max(dirty_max, sub.entity_slot + 1u);
                 ++patched;
             }
-            if (!valid) {
+            if (alien_format) {
+                pending_entities_.erase(sub.entity_slot);
+                on_alien_entity(sub.entity_slot);
+            } else if (!valid) {
                 pending_entities_[sub.entity_slot] = 1u;
             } else {
                 const auto& ek = entity_keys_[sub.entity_slot];
@@ -1256,15 +1353,27 @@ public:
                 }
             }
         }
-        if (!valid) {
+        if (!slot_in_range) {
             enqueue(key.guest_addr, key.is_srgb);
         }
         return patched;
     }
 
-    template <typename ColdEntry, typename LookupFn>
-    uint32_t ResolvePending(std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
-                            uint32_t& dirty_max, LookupFn&& lookup) noexcept {
+    template <typename ColdEntry, typename EnqueueFn>
+    uint32_t ApplyTexSlotChange(const BindlessTexLookupKey& key, uint32_t active_slot,
+                                std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
+                                uint32_t& dirty_max, EnqueueFn&& enqueue) noexcept {
+        return ApplyTexSlotChangeChecked(
+            key, active_slot, cpu_cold, dirty_min, dirty_max, std::forward<EnqueueFn>(enqueue),
+            [](uint32_t) noexcept { return true; }, [](uint32_t) noexcept {});
+    }
+
+    template <typename ColdEntry, typename LookupFn, typename ValidateSlotFn,
+              typename OnAlienEntityFn>
+    uint32_t ResolvePendingChecked(std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
+                                   uint32_t& dirty_max, LookupFn&& lookup,
+                                   ValidateSlotFn&& is_dol_slot_valid,
+                                   OnAlienEntityFn&& on_alien_entity) noexcept {
         uint32_t patched = 0u;
         for (auto it = pending_entities_.begin(); it != pending_entities_.end();) {
             const uint32_t eslot = it->first;
@@ -1275,6 +1384,7 @@ public:
             auto& cold = cpu_cold[eslot];
             const auto& ek = entity_keys_[eslot];
             bool still_pending = false;
+            bool alien_hit = false;
             for (uint8_t d = 0u; d < 2u; ++d) {
                 if (ek[d].guest_addr == 0u) {
                     continue;
@@ -1283,22 +1393,37 @@ public:
                 if (field == 0xFFFFu) {
                     const uint32_t s = lookup(ek[d].guest_addr, ek[d].is_srgb);
                     if (s != kInvalidBindlessSlot && s <= 0xFFFFu) {
-                        field = static_cast<uint16_t>(s);
-                        dirty_min = std::min(dirty_min, eslot);
-                        dirty_max = std::max(dirty_max, eslot + 1u);
-                        ++patched;
+                        if (is_dol_slot_valid(s)) {
+                            field = static_cast<uint16_t>(s);
+                            dirty_min = std::min(dirty_min, eslot);
+                            dirty_max = std::max(dirty_max, eslot + 1u);
+                            ++patched;
+                        } else {
+                            alien_hit = true;
+                        }
                     } else {
                         still_pending = true;
                     }
                 }
             }
-            if (!still_pending) {
+            if (alien_hit) {
+                on_alien_entity(eslot);
+                it = pending_entities_.erase(it);
+            } else if (!still_pending) {
                 it = pending_entities_.erase(it);
             } else {
                 ++it;
             }
         }
         return patched;
+    }
+
+    template <typename ColdEntry, typename LookupFn>
+    uint32_t ResolvePending(std::vector<ColdEntry>& cpu_cold, uint32_t& dirty_min,
+                            uint32_t& dirty_max, LookupFn&& lookup) noexcept {
+        return ResolvePendingChecked(
+            cpu_cold, dirty_min, dirty_max, std::forward<LookupFn>(lookup),
+            [](uint32_t) noexcept { return true; }, [](uint32_t) noexcept {});
     }
 
     [[nodiscard]] size_t PendingEntityCount() const noexcept { return pending_entities_.size(); }
@@ -1312,29 +1437,43 @@ private:
 };
 
 // ============================================================================
-// Lock-Free Per-Entity Retired-Texture Bitset (`2 KiB` for 16,384 entities)
+// Lock-Free Generation-Safe Per-Entity Retired Bitset (16,384 entities)
 // ============================================================================
-// Bridges CPU 3 (`BindlessRegistry` -> `StaticMeshRegistry::SyncEntityDolSlots`)
-// back to CPU 1 (`dantelion_gx`) with O(1) idle overhead (single atomic load) and
-// zero mutex contention so entities whose TPF textures were freed (`RetireRange`)
-// immediately retire/resync back to Legacy until fresh hi-res VAs stream in.
+// Bridges CPU 3 (`BindlessRegistry` / `StaticMeshRegistry` texture, DOL, VB/IB, and
+// duplicate-entity retirements) back to CPU 1 (`dantelion_gx`) with O(1) idle overhead
+// (single atomic load), zero mutex contention, and monotonic generation stamping so a
+// delayed retirement bit can NEVER clobber a freshly recycled occupant with a newer gen.
 struct RetiredEntityBitset {
     static constexpr uint32_t kMaxEntities = 16384u;
     static constexpr uint32_t kWords = kMaxEntities / 64u; // 256 words = 2 KiB
 
     std::array<std::atomic<uint64_t>, kWords> words{};
+    // Monotonic highest retired generation per slot (`0u` = wildcard / unspecified gen).
+    std::array<std::atomic<uint32_t>, kMaxEntities> expected_gen{};
     std::atomic<bool> has_any{false};
 
     void ClearAll() noexcept {
         for (auto& w : words) {
             w.store(0ULL, std::memory_order_relaxed);
         }
+        for (auto& g : expected_gen) {
+            g.store(0u, std::memory_order_relaxed);
+        }
         has_any.store(false, std::memory_order_release);
     }
 
-    void Mark(uint32_t eslot) noexcept {
+    void Mark(uint32_t eslot, uint32_t gen = 0u) noexcept {
         if (eslot >= kMaxEntities) {
             return;
+        }
+        if (gen == 0u) {
+            expected_gen[eslot].store(0u, std::memory_order_release);
+        } else {
+            uint32_t cur = expected_gen[eslot].load(std::memory_order_acquire);
+            while (cur < gen &&
+                   !expected_gen[eslot].compare_exchange_weak(
+                       cur, gen, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            }
         }
         const uint32_t word_idx = eslot >> 6u;
         const uint64_t bit = 1ULL << (eslot & 63u);
@@ -1346,7 +1485,10 @@ struct RetiredEntityBitset {
         return has_any.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] bool TestAndClear(uint32_t eslot) noexcept {
+    /// Generation-safe fast-path check: returns true and clears the bit ONLY if `cur_gen == 0u`
+    /// (wildcard) OR `expected_gen[eslot] == 0u` OR `cur_gen <= expected_gen[eslot]`. Never
+    /// clears or triggers on a newer generation (`cur_gen > expected_gen[eslot]`).
+    [[nodiscard]] bool TestAndClear(uint32_t eslot, uint32_t cur_gen = 0u) noexcept {
         if (eslot >= kMaxEntities || !has_any.load(std::memory_order_acquire)) {
             return false;
         }
@@ -1355,11 +1497,18 @@ struct RetiredEntityBitset {
         if ((words[word_idx].load(std::memory_order_acquire) & bit) == 0ULL) {
             return false;
         }
+        if (cur_gen != 0u) {
+            const uint32_t req_gen = expected_gen[eslot].load(std::memory_order_acquire);
+            if (req_gen != 0u && cur_gen > req_gen) {
+                return false;
+            }
+        }
         const uint64_t prev = words[word_idx].fetch_and(~bit, std::memory_order_acq_rel);
         return (prev & bit) != 0ULL;
     }
 
-    uint32_t Drain(uint32_t* out_eslots, uint32_t max_count) noexcept {
+    uint32_t Drain(uint32_t* out_eslots, uint32_t max_count,
+                   uint32_t* out_gens = nullptr) noexcept {
         if (!out_eslots || max_count == 0u || !has_any.exchange(false, std::memory_order_acq_rel)) {
             return 0u;
         }
@@ -1399,7 +1548,12 @@ struct RetiredEntityBitset {
             while (take_mask != 0ULL) {
                 const uint32_t bit_idx = static_cast<uint32_t>(__builtin_ctzll(take_mask));
                 take_mask &= (take_mask - 1ULL);
-                out_eslots[written++] = (wi << 6u) | bit_idx;
+                const uint32_t eslot = (wi << 6u) | bit_idx;
+                out_eslots[written] = eslot;
+                if (out_gens) {
+                    out_gens[written] = expected_gen[eslot].load(std::memory_order_acquire);
+                }
+                ++written;
             }
         }
         if (remaining) {

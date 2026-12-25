@@ -701,6 +701,117 @@ static void TestRetiredEntityBitsetAndReactiveResync() {
     assert(n2 == 2u && out[0] == 64u && out[1] == 16383u);
     assert(!bits.HasAny());
     assert(bits.Drain(out, 16u) == 0u);
+
+    // Step 3.2m generation-safe ABA guard:
+    //   - `Mark(1550, gen=42)` MUST NOT trigger `TestAndClear(1550, cur_gen=43)` on a freshly
+    //     recycled occupant with newer generation 43, and MUST preserve the bit for `Drain`.
+    //   - `Drain` returns `(eslot=1550, gen=42)` so CPU 1 skips `rec.entityGen (43) > reqGen (42)`.
+    //   - `Mark(1550, 42)` followed by `Mark(1550, 44)` keeps monotonic max gen `44`, matching
+    //     `cur_gen == 44` and `cur_gen == 43` (any gen <= 44 is dead on CPU 3).
+    bits.ClearAll();
+    bits.Mark(1550u, 42u);
+    assert(!bits.TestAndClear(1550u, 43u)); // Newer occupant (gen 43) protected!
+    assert(bits.HasAny());
+    uint32_t out_gens[16]{};
+    const uint32_t ng1 = bits.Drain(out, 16u, out_gens);
+    assert(ng1 == 1u && out[0] == 1550u && out_gens[0] == 42u);
+    assert(!bits.HasAny());
+
+    bits.Mark(1550u, 44u);
+    bits.Mark(1550u, 42u); // Older late mark must NEVER downgrade monotonic expected_gen 44 -> 42!
+    assert(!bits.TestAndClear(1550u, 45u));
+    assert(bits.TestAndClear(1550u, 44u));
+    assert(!bits.TestAndClear(1550u, 44u));
+}
+
+static void TestDolFormatValidationAndReactiveRetire() {
+    // Valid Bloodborne DOL1/DOL2 formats: BC7_UNORM (145), BC6H (143/144), HDR floats (97/109/122),
+    // and 1x1 engine default RGBA8/BGRA8 (37/44).
+    assert(IsValidDolTextureFormat(145u, 1024u, 512u));
+    assert(IsValidDolTextureFormat(143u, 512u, 512u));
+    assert(IsValidDolTextureFormat(144u, 512u, 512u));
+    assert(IsValidDolTextureFormat(97u, 128u, 128u));
+    assert(IsValidDolTextureFormat(109u, 64u, 64u));
+    assert(IsValidDolTextureFormat(122u, 64u, 64u));
+    assert(IsValidDolTextureFormat(37u, 1u, 1u));
+    assert(IsValidDolTextureFormat(44u, 1u, 1u));
+
+    // Reject alien recycled formats: BC1 (131..134, e.g. eslot=1550 2048x2048 fmt=133 bug),
+    // BC2/BC3/BC4/BC5, BC7_SRGB (146), and non-1x1 RGBA8/BGRA8.
+    assert(!IsValidDolTextureFormat(131u, 2048u, 2048u));
+    assert(!IsValidDolTextureFormat(133u, 2048u, 2048u));
+    assert(!IsValidDolTextureFormat(137u, 1024u, 1024u));
+    assert(!IsValidDolTextureFormat(141u, 1024u, 1024u));
+    assert(!IsValidDolTextureFormat(146u, 1024u, 512u));
+    assert(!IsValidDolTextureFormat(37u, 256u, 256u));
+    assert(!IsValidDolTextureFormat(44u, 256u, 256u));
+    assert(!IsValidDolTextureFormat(0u, 1u, 1u));
+
+    // End-to-end EntityDolSlotTracker reactive retire + alien format rejection:
+    struct MockCold {
+        uint16_t dol1_slot{0xFFFFu};
+        uint16_t dol2_slot{0xFFFFu};
+    };
+    EntityDolSlotTracker tracker;
+    tracker.Reset(2048u);
+    std::vector<MockCold> cold(2048u);
+    const uint64_t dol1_va = 0x10d9785b00ULL;
+    const uint64_t dol2_va = 0x10d9800000ULL;
+    const BindlessTexLookupKey k1{dol1_va, false};
+
+    RetiredEntityBitset retired_bits{};
+    auto slot_is_bc7 = [](uint32_t s) noexcept { return s == 400u || s == 401u; };
+    tracker.SetEntityDolsChecked(
+        1550u, dol1_va, false, dol2_va, false, cold[1550u],
+        [](uint64_t va, bool) noexcept -> uint32_t {
+            if (va == 0x10d9785b00ULL) return 400u;
+            if (va == 0x10d9800000ULL) return 401u;
+            return kInvalidBindlessSlot;
+        },
+        [](const BindlessTexLookupKey&) noexcept {},
+        [](const BindlessTexLookupKey&) noexcept {},
+        [](uint64_t, bool) noexcept {},
+        slot_is_bc7,
+        [&](uint32_t es) noexcept { retired_bits.Mark(es, 77u); });
+    assert(cold[1550u].dol1_slot == 400u && cold[1550u].dol2_slot == 401u);
+    assert(!retired_bits.HasAny());
+
+    // 1) Simulate `NoteGuestTextureRangeRetired` hitting DOL1 (`external_tex_sub_refs_`):
+    //    `ResetRetiredKeySubscribers` immediately resets `dol1_slot = 0xFFFFu` and returns `1550`.
+    uint32_t dmin = UINT32_MAX, dmax = 0u;
+    std::vector<uint32_t> affected;
+    const uint32_t resets =
+        tracker.ResetRetiredKeySubscribers(k1, cold, dmin, dmax, affected);
+    assert(resets == 1u && cold[1550u].dol1_slot == 0xFFFFu && cold[1550u].dol2_slot == 401u);
+    assert(dmin == 1550u && dmax == 1551u);
+    assert(affected.size() == 1u && affected[0] == 1550u);
+    for (uint32_t es : affected) {
+        retired_bits.Mark(es, 77u);
+    }
+    assert(retired_bits.TestAndClear(1550u, 77u));
+
+    // 2) Simulate an alien `BC1` texture (slot 4358) reusing `dol1_va` before CPU 1 drains:
+    //    `ApplyTexSlotChangeChecked` MUST refuse to bind slot 4358 and MUST re-mark `1550`!
+    dmin = UINT32_MAX;
+    dmax = 0u;
+    tracker.ApplyTexSlotChangeChecked(
+        k1, 4358u, cold, dmin, dmax, [](uint64_t, bool) noexcept {},
+        [](uint32_t s) noexcept { return s != 4358u; }, // 4358 fails IsValidDolTextureFormat
+        [&](uint32_t es) noexcept { retired_bits.Mark(es, 77u); });
+    assert(cold[1550u].dol1_slot == 0xFFFFu); // Never bound alien BC1 slot!
+    assert(retired_bits.TestAndClear(1550u, 77u));
+
+    // 3) Simulate `SetEntityDolsChecked` at registration when VA already holds alien BC1 slot:
+    tracker.SetEntityDolsChecked(
+        1551u, dol1_va, false, 0ULL, false, cold[1551u],
+        [](uint64_t, bool) noexcept -> uint32_t { return 4358u; },
+        [](const BindlessTexLookupKey&) noexcept {},
+        [](const BindlessTexLookupKey&) noexcept {},
+        [](uint64_t, bool) noexcept {},
+        [](uint32_t s) noexcept { return s != 4358u; },
+        [&](uint32_t es) noexcept { retired_bits.Mark(es, 88u); });
+    assert(cold[1551u].dol1_slot == 0xFFFFu);
+    assert(retired_bits.TestAndClear(1551u, 88u));
 }
 
 int main() {
@@ -718,6 +829,7 @@ int main() {
     TestPromoteSlotFromGpuRt();
     TestCpuUploadedTexVsGpuRtPredicate();
     TestRetiredEntityBitsetAndReactiveResync();
-    std::printf("[bindless-registry-test] All 14 test suites PASSED!\n");
+    TestDolFormatValidationAndReactiveRetire();
+    std::printf("[bindless-registry-test] All 15 test suites PASSED!\n");
     return 0;
 }
