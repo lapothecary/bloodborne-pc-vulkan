@@ -892,8 +892,8 @@ struct BindlessGbufAuditStats {
 /// materialization on CPU 3 (prevents white textures in Module 3 when legacy G-Buffer draws are skipped).
 class BindlessPendingMaterializeQueue {
 public:
-    static constexpr size_t kMaxCachedTSharps = 8192u;
-    static constexpr uint8_t kMaxRetries = 4u;
+    static constexpr size_t kMaxCachedTSharps = 16384u;
+    static constexpr uint8_t kMaxRetries = 32u;
 
     struct BatchItem {
         BindlessTexLookupKey key{};
@@ -982,6 +982,11 @@ public:
     void EraseKey(const BindlessTexLookupKey& key) noexcept {
         in_queue_.erase(key);
         tsharp_cache_.erase(key);
+    }
+
+    /// Checks whether a cached raw 8-dword `T#` exists for `key`.
+    [[nodiscard]] bool HasCachedTSharp(const BindlessTexLookupKey& key) const noexcept {
+        return tsharp_cache_.find(key) != tsharp_cache_.end();
     }
 
     /// Looks up a cached raw 8-dword `T#` for `key` (used for diagnostics / audit).

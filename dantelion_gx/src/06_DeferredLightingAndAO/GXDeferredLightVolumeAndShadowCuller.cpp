@@ -1020,51 +1020,123 @@ static inline void classifyFlverGbufMaterial(
                 *reinterpret_cast<const float* const*>(cbState + gx_csm::kCbStateDataPtrOffset);
             const uint32_t regCount =
                 *reinterpret_cast<const uint32_t*>(cbState + gx_csm::kCbStateRegCountOffset);
-            if (isSaneGuestPtr(cbData) && regCount > 0u && regCount <= 256u) {
-                const uint32_t hashRegs = (regCount < 8u) ? regCount : 8u;
+            if (regCount > 0u && regCount <= 256u) {
+                constexpr uint32_t kEvalMaxRegs = 32u;
+                const uint32_t evalRegs = (regCount < kEvalMaxRegs) ? regCount : kEvalMaxRegs;
+                const uint32_t dwords = evalRegs * 4u;
+                float evalCb[kEvalMaxRegs * 4u]{};
+                if (isSaneGuestPtr(cbData)) {
+                    std::memcpy(evalCb, cbData, static_cast<size_t>(dwords) * sizeof(float));
+                }
+
+                // Sealed (`sub_21c3f60` 0x21c3f60, `0x0e4c2e0`, `0x0e4c450`, `0x0e4ca90`):
+                // `sub_e4aed0` zero-initializes `cbData`, and instanced draws evaluate params into
+                // a stack CB without ever writing back to `cbData`. Evaluate static `GXMaterialParam`
+                // entries directly into `evalCb` so 1L / 2LAlb / 2LFull / Cutout materials always
+                // carry exact PS4 diffuse/spec/gloss/cutout constants even before their first draw!
+                void* const* pBegin = *reinterpret_cast<void* const* const*>(
+                    flverMat + gx_csm::kFlverMatActiveParamBeginOffset);
+                void* const* pEnd = *reinterpret_cast<void* const* const*>(
+                    flverMat + gx_csm::kFlverMatActiveParamEndOffset);
+                if (isSaneGuestPtr(pBegin) && isSaneGuestPtr(pEnd) && pEnd > pBegin) {
+                    const size_t paramCount = static_cast<size_t>(pEnd - pBegin);
+                    if (paramCount <= 256u) {
+                        const uintptr_t vfnScaledColor = GX_VMA(gx_csm::kMatParamVfn10ScaledColor);
+                        const uintptr_t vfnDispatch = GX_VMA(gx_csm::kMatParamVfn10Dispatch);
+                        const uintptr_t fnApplyBasic = GX_VMA(gx_csm::kMatParamApplyFnBasic);
+                        for (size_t pi = 0u; pi < paramCount; ++pi) {
+                            const auto* param = static_cast<const uint8_t*>(pBegin[pi]);
+                            if (!isSaneGuestPtr(param)) {
+                                continue;
+                            }
+                            const auto* vtbl = *reinterpret_cast<const uintptr_t* const*>(param);
+                            if (!isSaneGuestPtr(vtbl)) {
+                                continue;
+                            }
+                            const uintptr_t vfn10 = vtbl[2]; // vtable[+0x10]
+                            if (vfn10 == vfnScaledColor) {
+                                const uint32_t regIdx = *reinterpret_cast<const uint32_t*>(
+                                    param + gx_csm::kMatParamRegIndexOffset);
+                                if (regIdx < evalRegs) {
+                                    const float scale = *reinterpret_cast<const float*>(
+                                        param + gx_csm::kMatParamColorScaleOffset);
+                                    const auto* vals = reinterpret_cast<const float*>(
+                                        param + gx_csm::kMatParamValueVec4Offset);
+                                    evalCb[regIdx * 4u + 0u] = vals[0] * scale;
+                                    evalCb[regIdx * 4u + 1u] = vals[1] * scale;
+                                    evalCb[regIdx * 4u + 2u] = vals[2] * scale;
+                                    evalCb[regIdx * 4u + 3u] = 1.0f;
+                                }
+                            } else if (vfn10 == vfnDispatch) {
+                                const uintptr_t applyFn = *reinterpret_cast<const uintptr_t*>(
+                                    param + gx_csm::kMatParamApplyCbFnPtrOffset);
+                                if (applyFn == fnApplyBasic) {
+                                    const uint32_t regIdx = *reinterpret_cast<const uint32_t*>(
+                                        param + gx_csm::kMatParamRegIndexOffset);
+                                    const uint32_t elemCnt = *reinterpret_cast<const uint32_t*>(
+                                        param + gx_csm::kMatParamElemCountOffset);
+                                    const auto* vals = reinterpret_cast<const float*>(
+                                        param + gx_csm::kMatParamValueVec4Offset);
+                                    if (regIdx < evalRegs) {
+                                        if (elemCnt >= 2u) {
+                                            std::memcpy(evalCb + regIdx * 4u, vals, 16u);
+                                        } else {
+                                            const uint32_t compIdx = *reinterpret_cast<const uint32_t*>(
+                                                param + gx_csm::kMatParamCompIndexOffset);
+                                            if (compIdx < 4u) {
+                                                evalCb[regIdx * 4u + compIdx] = vals[0];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const uint32_t hashRegs = (evalRegs < 8u) ? evalRegs : 8u;
                 for (uint32_t r = 0u; r < hashRegs; ++r) {
-                    const uint64_t lo = *reinterpret_cast<const uint64_t*>(cbData + r * 4u);
-                    const uint64_t hi = *reinterpret_cast<const uint64_t*>(cbData + r * 4u + 2u);
+                    const uint64_t lo = *reinterpret_cast<const uint64_t*>(evalCb + r * 4u);
+                    const uint64_t hi = *reinterpret_cast<const uint64_t*>(evalCb + r * 4u + 2u);
                     mix64(lo);
                     mix64(hi);
                 }
-                const uint32_t dwords = regCount * 4u;
                 // dw 0..2: diffuse_tint_rgb (`g_DiffuseMapColor`)
                 for (uint32_t i = 0u; i < 3u && (gx_csm::kMatCbRegDiffuseTintDw + i) < dwords; ++i) {
-                    const float v = cbData[gx_csm::kMatCbRegDiffuseTintDw + i];
+                    const float v = evalCb[gx_csm::kMatCbRegDiffuseTintDw + i];
                     if (std::isfinite(v)) {
                         outCbReg0[i] = v;
                     }
                 }
                 // dw 4..6: spec_tint_rgb (`g_SpecularMapColor`)
                 for (uint32_t i = 0u; i < 3u && (gx_csm::kMatCbRegSpecTintDw + i) < dwords; ++i) {
-                    const float v = cbData[gx_csm::kMatCbRegSpecTintDw + i];
+                    const float v = evalCb[gx_csm::kMatCbRegSpecTintDw + i];
                     if (std::isfinite(v)) {
                         outCbReg1[i] = v;
                     }
                 }
                 // dw 8: gloss_raw (`g_SpecularPower` -> gloss_scale = gloss_raw * 0.00390625f)
                 if (gx_csm::kMatCbRegGlossRawDw < dwords) {
-                    const float g = cbData[gx_csm::kMatCbRegGlossRawDw];
+                    const float g = evalCb[gx_csm::kMatCbRegGlossRawDw];
                     if (std::isfinite(g)) {
                         outCbReg1[3] = g * 0.00390625f;
                     }
                 }
                 // dw 20..22: alpha_ref, dither_scale, alpha_pass (cutout `ps_1c3953c6`)
                 if (gx_csm::kMatCbRegAlphaRefDw < dwords) {
-                    const float ar = cbData[gx_csm::kMatCbRegAlphaRefDw];
+                    const float ar = evalCb[gx_csm::kMatCbRegAlphaRefDw];
                     if (std::isfinite(ar)) {
                         outAlphaRef = ar;
                     }
                 }
                 if (gx_csm::kMatCbRegDitherScaleDw < dwords) {
-                    const float ds = cbData[gx_csm::kMatCbRegDitherScaleDw];
+                    const float ds = evalCb[gx_csm::kMatCbRegDitherScaleDw];
                     if (std::isfinite(ds)) {
                         outExtraParams[3] = ds;
                     }
                 }
                 if (gx_csm::kMatCbRegAlphaPassDw < dwords) {
-                    const float ap = cbData[gx_csm::kMatCbRegAlphaPassDw];
+                    const float ap = evalCb[gx_csm::kMatCbRegAlphaPassDw];
                     if (std::isfinite(ap)) {
                         outCbReg0[3] = ap;
                     }
@@ -1336,7 +1408,7 @@ static inline void extractEntityGbufColdData(const uint8_t* d30,
                         const uint32_t dfmt = static_cast<uint32_t>((q0 >> 52u) & 0x3Fu);
                         const uint32_t nfmt = static_cast<uint32_t>((q0 >> 58u) & 0xFu);
                         const bool isSrgb =
-                            (nfmt == 9u) && (dfmt == 1u || dfmt == 4u || dfmt == 10u ||
+                            (nfmt == 9u) && (dfmt == 1u || dfmt == 3u || dfmt == 10u ||
                                              dfmt == 35u || dfmt == 36u || dfmt == 37u || dfmt == 41u);
                         hdr.entity_dol_addrs[idx] = va;
                         hdr.entity_gbuf_flags |= static_cast<uint8_t>(1u << idx);

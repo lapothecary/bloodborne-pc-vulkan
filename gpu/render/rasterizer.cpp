@@ -2153,6 +2153,9 @@ void Rasterizer::ExecuteSecondaryCmdBuf(u32 worker_id, u64 cmd_seq, u32 recorded
     if (pending_cmb_albedo.active) [[unlikely]] {
         FinalizePendingCmbAlbedoOnBoundary();
     }
+    if (pending_gbuf_mdi_active_) [[unlikely]] {
+        TryExecutePendingGbufMdiForCurrentDraw(pipeline);
+    }
     PrepareRenderState(pipeline, meta->scene_color_submode == 1u);
     NoteUpscalerDraw(pipeline);
     if (gbuffer_draw && meta->has_camera_cb) {
@@ -3890,6 +3893,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (!bilat_ps_pre || bilat_ps_pre->pgm_hash != 0x0000000011ffdfb5ULL) {
             bilateral_blur->FlushDeferredCopy();
         }
+    }
+    if (pending_gbuf_mdi_active_) [[unlikely]] {
+        TryExecutePendingGbufMdiForCurrentDraw(pipeline);
     }
     PrepareRenderState(pipeline);
     if (vsm_blur_batcher && vsm_blur_batcher->HasPendingCopyBacks() && cb_descs[0].first)
@@ -6973,6 +6979,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             bilateral_blur->FlushDeferredCopy();
         }
     }
+    if (pending_gbuf_mdi_active_) [[unlikely]] {
+        TryExecutePendingGbufMdiForCurrentDraw(pipeline);
+    }
     PrepareRenderState(pipeline, true);
     NoteUpscalerDraw(pipeline);
     if (!BindResources(pipeline)) {
@@ -8059,6 +8068,7 @@ void Rasterizer::NoteFrameStart() {
     }
     g_draws_in_frame.store(0, std::memory_order_relaxed);
     g_mid_frame_flushed.store(false, std::memory_order_relaxed);
+    pending_gbuf_mdi_active_ = false;
     frame_fx_mask_valid = false;
     {
         // Latch Pass 0x2e / NativePostFX Q4.4 FPS scale once per frame so ST draws, MT worker

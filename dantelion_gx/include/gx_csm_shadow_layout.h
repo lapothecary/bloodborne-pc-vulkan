@@ -384,11 +384,21 @@ constexpr uint32_t kGparamCbLmDirBiasDw         = 41u;     // dw 41: lm_dir_bias
 constexpr uint32_t kGparamCbLmPowExpDw          = 42u;     // dw 42: lm_spec_pow_exp (cbOut[2])
 constexpr uint32_t kGparamCbLmIntScaleDw        = 43u;     // dw 43: lm_intensity_scale (cbOut[3])
 
-// Sealed GNM Output Merger cache & pipeline state shadow offsets inside `gnmx_ctx_wrapper`
-// (`CGShaderResourceBinderGnm.cpp:2498`, `CGContextStateShadowGnm.cpp:38`, `0x26d2790`):
-constexpr uint64_t kVmaCgOmCacheBindRtAndDepth  = 0x026d2790ULL; // CGOutputMergerCacheGnm_BindRenderTargetsAndDepth
-constexpr size_t kGnmCtxOmCacheOffset           = 0xb558u;       // CGOutputMergerCacheGnm*
-constexpr size_t kGnmCtxPipelineStateOffset     = 0xb758u;       // &CGContextStateShadowGnm::input_layout (+0x4e0 = rtvs[8], +0x520 = dsv)
+// Sealed `GXFlverMaterial` active param vector (`sub_21c3f60` 0x21c3f60, `0x0e4c1e0`, `0x0e4c2e0`,
+// `0x0e4c450`, `0x0e4c880`, `0x0e4ca90`): at load time `sub_e4aed0` zero-initializes `cbData`, and
+// instanced draws evaluate params into a stack CB without mutating `cbData`, so we evaluate static
+// `GXMaterialParam` entries directly into a local CB snapshot at material registration time.
+constexpr size_t   kFlverMatActiveParamBeginOffset = 0xb8u;       // void** active param begin
+constexpr size_t   kFlverMatActiveParamEndOffset   = 0xc0u;       // void** active param end
+constexpr uint64_t kMatParamVfn10Dispatch          = 0x00e4c450ULL; // vtable[+0x10]: calls [param+0x20]
+constexpr uint64_t kMatParamVfn10ScaledColor       = 0x00e4ca90ULL; // vtable[+0x10]: rgb * scale, w = 1.0f
+constexpr uint64_t kMatParamApplyFnBasic           = 0x00e4c2e0ULL; // [param+0x20]: vec4 / scalar write
+constexpr size_t   kMatParamApplyCbFnPtrOffset     = 0x20u;       // uintptr_t member fn ptr
+constexpr size_t   kMatParamRegIndexOffset         = 0x30u;       // uint32_t CB vec4 register index
+constexpr size_t   kMatParamCompIndexOffset        = 0x34u;       // uint32_t scalar component [0..3]
+constexpr size_t   kMatParamElemCountOffset        = 0x38u;       // uint32_t >=2 -> vec4, <2 -> scalar
+constexpr size_t   kMatParamValueVec4Offset        = 0x50u;       // float[4] default MTD value
+constexpr size_t   kMatParamColorScaleOffset       = 0x64u;       // float multiplier for ScaledColor
 
 constexpr uint64_t kVmaPtrLightMgrSingleton     = 0x05540dd8ULL; // Global GXLightManager*
 constexpr size_t kLightMgrEnvHostPtrOffset      = 0x5880u; // -> +0x978 = EnvProbeMap*
@@ -773,6 +783,7 @@ __attribute__((visibility("hidden"))) void bb_gx_tick_local_shadow_frame() noexc
 // Shared helper reading the active 256-bit Map DrawGroup mask (StageRend +0x4e0 | observed area masks).
 __attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint32_t outDg[8]) noexcept;
 // Tier 2 Static G-Buffer MDI Render-Thread callback at main scene (passId=0x3e, subPass=4, phase=1):
-// captures live Camera CB (+0x15d0), GPARAM CB (+0x1930), default tint CB, frustum planes, and emits Op::GbufMdiDraw.
+// captures live Camera CB (+0x15d0), true PS CB9 (g_last_gparam_cb9), default tint CB, frustum planes,
+// and emits Op::GbufMdiDraw (deferred on CPU 3 until the first 6-MRT G-Buffer draw of pass 0x3e).
 __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept;
 }

@@ -326,18 +326,11 @@ extern "C" __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(
     if (!gx_direct_vk::GbufMdiSubmitFrame(&fsub)) {
         return;
     }
-    // Sealed (`sub_22a0a30` 0x22a1c28 + `CGShaderResourceBinderGnm.cpp:2498`):
-    // `(passId=0x3e, subPass=3, phase=3)` calls `OMSetRenderTargets(6, gbuf_rtvs, gbuf_dsv)`
-    // into `CGContextStateShadowGnm` (`+0xb758`) and marks `CGOutputMergerCacheGnm` (`+0xb558`)
-    // pending without emitting PM4/DirectVk `SetRenderTarget` until the first draw. Flush the
-    // pending RTV/DSV bank right now (idempotent, clears `pending_rtv_count = 0` so the first
-    // legacy draw does zero duplicate work) so CPU 3 sees all 6 live MRTs + D32SfloatS8Uint!
-    reinterpret_cast<void (*)(void*, void*, const void*)>(
-        GX_VMA(gx_csm::kVmaCgOmCacheBindRtAndDepth))(
-        gnmx_ctx_wrapper + gx_csm::kGnmCtxOmCacheOffset,
-        gnmx_ctx_wrapper,
-        gnmx_ctx_wrapper + gx_csm::kGnmCtxPipelineStateOffset);
 
+    // Do NOT mutate `CGOutputMergerCacheGnm` here: Bloodborne's `(passId=0x3e, subPass=4, phase=4)`
+    // `OMSetRenderTargets(6, gbuf_rtvs, gbuf_dsv)` runs AFTER `(4, 1)`. CPU 3 arms this packet and
+    // executes `gbuf_cull.comp` (and Step 3.2 G-Buffer MDI) right before the first 6-MRT G-Buffer
+    // draw of pass 0x3e once all 6 live RTVs + D32S8 DSV are cleanly bound in `Gcn::Regs`.
     gx_direct_vk::GbufMdiDrawArgs args{};
     args.frame_id = frameId;
     args.flags = fsub.flags;

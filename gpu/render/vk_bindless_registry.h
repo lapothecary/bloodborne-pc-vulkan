@@ -53,6 +53,7 @@ struct BindlessMaterialCbAuditSample {
     u32 mats_with_dol2 = 0;
     u32 mats_with_nontrivial_cb = 0;
     u32 mats_with_mask_scale_nz = 0;
+    u32 zero_diff_mats = 0;
     GpuMaterialEntry sample_1l{};
     GpuMaterialEntry sample_2l_alb{};
     bool has_sample_1l = false;
@@ -246,12 +247,35 @@ private:
     BindlessPendingMaterializeQueue pending_materialize_;
     std::atomic<bool> has_pending_materialize_{false};
 
+    enum class PendingDiagReason : u8 {
+        None = 0u,
+        NotAttempted = 1u,
+        NoCachedTSharp = 2u,
+        EvictedRequeued = 3u,
+        InvalidTSharp = 4u,
+        InvalidSwizzle = 5u,
+        UndefinedVkFmt = 6u,
+        ZeroGuestDesc = 7u,
+        UnmappedGpuPages = 8u,
+        FindImageNull = 9u,
+        ViewNoBindlessSlot = 10u,
+        SlotNotLive = 11u,
+    };
+    struct PendingDiagState {
+        u32 view_slot{kInvalidBindlessSlot};
+        PendingDiagReason reason{PendingDiagReason::None};
+        u8 tries{0u};
+    };
+    static const char* PendingDiagReasonName(PendingDiagReason r) noexcept;
+    void RecordPendingDiagLocked(const BindlessTexLookupKey& key, u32 view_slot,
+                                 PendingDiagReason reason, u8 tries) noexcept;
+
     // Tracks alias keys inserted via `MaterializePendingTextures` (e.g. parent-image overlaps,
     // sRGB->UNORM hardware format downgrades, or non-lookup-eligible cached views) keyed by live
     // texture slot so `UnregisterSampledImageView` always cleans them up on eviction/retirement.
     std::unordered_map<u32, std::vector<BindlessTexLookupKey>> slot_alias_keys_;
-    std::unordered_map<BindlessTexLookupKey, u32, BindlessTexLookupKeyHash>
-        diag_pending_view_slots_;
+    std::unordered_map<BindlessTexLookupKey, PendingDiagState, BindlessTexLookupKeyHash>
+        diag_pending_state_;
     mutable std::atomic<bool> pending_diag_logged_{false};
 
     struct SemMissSample {

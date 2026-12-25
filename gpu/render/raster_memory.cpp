@@ -2846,6 +2846,40 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
     if (!gbuf_mdi_pass || !gbuf_mdi_pass->IsEnabled()) {
         return;
     }
+    // Arm deferred execution on CPU 3 until the very first 6-MRT G-Buffer draw of pass 0x3e.
+    // Bloodborne's `(subPass=4, phase=4)` OMSetRenderTargets runs AFTER `(4, 1)` and only flushes
+    // all 6 G-Buffer RTVs + D32SfloatS8Uint DSV into `Gcn::Regs` right before the first G-Buffer
+    // draw: deferring guarantees 100% live 6-MRT + Depth/Stencil + SceneTargets proxy without
+    // touching `CGOutputMergerCacheGnm` or interrupting whatever pass preceded 0x3e.
+    pending_gbuf_mdi_active_ = true;
+    pending_gbuf_mdi_frame_id_ = args.frame_id;
+    pending_gbuf_mdi_flags_ = args.flags;
+}
+
+void Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline) {
+    if (!pending_gbuf_mdi_active_ || !gbuf_mdi_pass || !gbuf_mdi_pass->IsEnabled() || !pipeline) {
+        return;
+    }
+    // Fire strictly on the first Main Scene 6-MRT G-Buffer draw (bits 0..5 >= 5 active MRTs in
+    // pipeline + all 6 color_buffers[0..5] bound in Gcn::Regs + valid Depth/Stencil target),
+    // strictly BEFORE `PrepareRenderState` / `BeginRendering` of that legacy draw.
+    const u32 gbuf_pipe_mrts = static_cast<u32>(pipeline->GetGraphicsKey().mrt_mask) & 0x3Fu;
+    if (std::popcount(gbuf_pipe_mrts) < 5) {
+        return;
+    }
+    const auto& regs = Regs();
+    for (u32 cb = 0u; cb < 6u; ++cb) {
+        if (!regs.color_buffers[cb] || regs.color_buffers[cb].Address() == 0u) {
+            return;
+        }
+    }
+    if (!regs.depth_buffer.DepthValid() || regs.depth_buffer.DepthAddress() == 0u) {
+        return;
+    }
+
+    pending_gbuf_mdi_active_ = false;
+    const u32 frame_id = pending_gbuf_mdi_frame_id_;
+
     if (!pending_tex_copies.empty()) {
         FlushPendingTextureRegionCopies();
     }
@@ -2853,10 +2887,7 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
         FlushPendingHleCopies(*this);
     }
 
-    // Read-only audit of live G-Buffer 6 MRT + Depth/Stencil + SceneTargets proxy + MotionVectors
-    // state right after Bloodborne's `(subPass=4, phase=0)` SetRenderTargets (zero state mutations!).
     GbufMdiTargetAudit audit{};
-    const auto& regs = Regs();
     for (u32 cb = 0u; cb < 6u; ++cb) {
         const auto& cbuf = regs.color_buffers[cb];
         if (cbuf && cbuf.Address() != 0u) {
@@ -2881,7 +2912,8 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
         audit.base_width = regs.screen_scissor.bottom_right_x;
         audit.base_height = regs.screen_scissor.bottom_right_y;
     }
-    if (scene_targets && scene_targets->ReducedMt()) {
+    if (scene_targets && upscaler && upscaler->RasterScaling() &&
+        pipeline->GetGraphicsKey().num_samples == 1) {
         const auto sz = scene_targets->Size();
         audit.proxy_active = (sz.width > 0u && sz.height > 0u);
         audit.target_width = audit.proxy_active ? sz.width : audit.base_width;
@@ -2906,10 +2938,11 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
         (audit.color_count >= 6u && audit.has_depth && audit.target_width > 0u &&
          audit.target_height > 0u);
 
-    if (gbuf_mdi_pass->ExecutePhaseACullAndAudit(args.frame_id, audit)) {
-        // Phase A only runs `gbuf_cull.comp` (compute bind point) outside any RenderPass without
-        // touching graphics pipelines or `Gcn::Regs` dynamic state: preserve `bound_graphics_epoch`
-        // and `bound_bucket_pipeline` so legacy G-Buffer draws incur zero extra CPU 3 state churn.
+    if (gbuf_mdi_pass->ExecutePhaseACullAndAudit(frame_id, audit)) {
+        // ExecutePhaseACullAndAudit calls `scheduler.EndRendering()` before dispatching
+        // `gbuf_cull.comp`: ALWAYS invalidate `begin_memo` so the following RenderPass never
+        // reuses a stale RenderState (prevents HDR 2-MRT corruption / PSO-SYNC hitches).
+        begin_memo.valid = false;
         native_stage_a_pass.valid = false;
         if (native_consumer) {
             native_consumer->InvalidatePassKeepDyn();
