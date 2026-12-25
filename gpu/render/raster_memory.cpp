@@ -2854,30 +2854,55 @@ void Rasterizer::DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args) 
     pending_gbuf_mdi_active_ = true;
     pending_gbuf_mdi_frame_id_ = args.frame_id;
     pending_gbuf_mdi_flags_ = args.flags;
+
+    if (static_mesh_registry && static_mesh_registry->LiveInstanceCount() > 0u) {
+        ++gbuf_mdi_armed_window_;
+        const u64 now_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        if (gbuf_mdi_warn_last_ns_ == 0u) {
+            gbuf_mdi_warn_last_ns_ = now_ns;
+        } else if (now_ns - gbuf_mdi_warn_last_ns_ >= 5'000'000'000ULL) {
+            if (gbuf_mdi_armed_window_ >= 30u && gbuf_mdi_exec_window_ == 0u) {
+                std::fprintf(stderr,
+                             "[VkGbufMdiPass][WARN] DirectGbufMdiDraw armed %llu times in last 5s "
+                             "with live instances=%u but executed 0 times (no 6-MRT draw fired "
+                             "TryExecutePendingGbufMdiForCurrentDraw)!\n",
+                             static_cast<unsigned long long>(gbuf_mdi_armed_window_),
+                             static_mesh_registry->LiveInstanceCount());
+                std::fflush(stderr);
+            }
+            gbuf_mdi_armed_window_ = 0u;
+            gbuf_mdi_exec_window_ = 0u;
+            gbuf_mdi_warn_last_ns_ = now_ns;
+        }
+    }
 }
 
-void Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline) {
+bool Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline) {
     if (!pending_gbuf_mdi_active_ || !gbuf_mdi_pass || !gbuf_mdi_pass->IsEnabled() || !pipeline) {
-        return;
+        return false;
     }
     // Fire strictly on the first Main Scene 6-MRT G-Buffer draw (bits 0..5 >= 5 active MRTs in
     // pipeline + all 6 color_buffers[0..5] bound in Gcn::Regs + valid Depth/Stencil target),
     // strictly BEFORE `PrepareRenderState` / `BeginRendering` of that legacy draw.
     const u32 gbuf_pipe_mrts = static_cast<u32>(pipeline->GetGraphicsKey().mrt_mask) & 0x3Fu;
     if (std::popcount(gbuf_pipe_mrts) < 5) {
-        return;
+        return false;
     }
     const auto& regs = Regs();
     for (u32 cb = 0u; cb < 6u; ++cb) {
         if (!regs.color_buffers[cb] || regs.color_buffers[cb].Address() == 0u) {
-            return;
+            return false;
         }
     }
     if (!regs.depth_buffer.DepthValid() || regs.depth_buffer.DepthAddress() == 0u) {
-        return;
+        return false;
     }
 
     pending_gbuf_mdi_active_ = false;
+    ++gbuf_mdi_exec_window_;
     const u32 frame_id = pending_gbuf_mdi_frame_id_;
 
     if (!pending_tex_copies.empty()) {
@@ -2947,7 +2972,9 @@ void Rasterizer::TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* 
         if (native_consumer) {
             native_consumer->InvalidatePassKeepDyn();
         }
+        return true;
     }
+    return false;
 }
 
 void Rasterizer::RegisterMemory(VAddr addr, u64 size) {

@@ -658,6 +658,9 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                 }
             }
             r.FlushDeferredBilateralCopy();
+            if (r.HasPendingGbufMdi()) [[unlikely]] {
+                (void)r.TryExecutePendingGbufMdiForCurrentDraw(pipeline);
+            }
             r.PrepareRenderState(pipeline);
             if (r.vsm_blur_batcher && r.vsm_blur_batcher->HasPendingCopyBacks() &&
                 r.cb_descs[0].first) [[unlikely]] {
@@ -1014,6 +1017,33 @@ bool NativeStreamConsumer::ExecuteDrawStream(Rasterizer& r, const u32* stream, u
                     }
                 }
                 r.FlushDeferredBilateralCopy();
+                if (r.HasPendingGbufMdi()) [[unlikely]] {
+                    const Gcn::Regs* const prev_regs = Rasterizer::stage_regs;
+                    Rasterizer::stage_regs =
+                        (has_pass_regs_ && pass_regs_) ? pass_regs_.get() : &r.pipe_regs;
+                    const bool gbuf_ran = r.TryExecutePendingGbufMdiForCurrentDraw(pipeline);
+                    Rasterizer::stage_regs = prev_regs;
+                    if (gbuf_ran) {
+                        if (!pass_guard.active) {
+                            pass_guard.active = true;
+                            pass_guard.prev_stage_regs = Rasterizer::stage_regs;
+                            pass_guard.prev_cb_ext = r.pipe_cb_extent;
+                            pass_guard.prev_cb_uid = r.pipe_cb_uid;
+                            pass_guard.prev_db_ext = r.pipe_db_extent;
+                            pass_guard.prev_db_uid = r.pipe_db_uid;
+                        }
+                        if (has_pass_regs_ && pass_regs_) {
+                            r.pipe_cb_extent = last_pass_cb_ext_;
+                            r.pipe_cb_uid = last_pass_cb_uid_;
+                            r.pipe_db_extent = last_pass_db_ext_;
+                            r.pipe_db_uid = last_pass_db_uid_;
+                            Rasterizer::stage_regs = pass_regs_.get();
+                        } else {
+                            Rasterizer::stage_regs = &r.pipe_regs;
+                        }
+                        r.PrepareRenderState(pipeline);
+                    }
+                }
                 if (r.upscaler->Enabled() && r.db_desc.first &&
                     r.db_desc.first == r.camera_motion->Depth() && r.cb_descs[0].first &&
                     std::popcount(gkey.mrt_mask) <= 2) {
@@ -1641,6 +1671,14 @@ bool NativeStreamConsumer::ExecuteDirectDraw(
     r.needs_barrier = false;
     r.motion_draw = (gkey.motion_vectors != 0u);
     r.motion_geometry = 0u;
+
+    if (r.HasPendingGbufMdi()) [[unlikely]] {
+        if (r.TryExecutePendingGbufMdiForCurrentDraw(pipeline)) {
+            need_begin_pass = true;
+            has_dyn_ = false;
+            last_unified_dyn_epoch_ = 0u;
+        }
+    }
 
     // 1. Dynamic state (1-cycle epoch fast-skip when regs & rs_id unchanged).
     const bool allow_dyn_delta =

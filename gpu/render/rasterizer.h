@@ -441,7 +441,10 @@ public:
     void DirectLocalShadowStaticOp(const BbCp::DirectVk::LocalShadowStaticOpArgs& args);
     void DirectShadowMdiDraw(const BbCp::DirectVk::ShadowMdiDrawArgs& args);
     void DirectGbufMdiDraw(const BbCp::DirectVk::GbufMdiDrawArgs& args);
-    void TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline);
+    [[nodiscard]] bool HasPendingGbufMdi() const noexcept {
+        return pending_gbuf_mdi_active_;
+    }
+    bool TryExecutePendingGbufMdiForCurrentDraw(const GraphicsPipeline* pipeline);
     void DirectUploadTextureSubresource(const DirectUploadTextureArgs& args);
     void DirectClearDepthStencil(const DirectClearDepthStencilArgs& args);
     /// bbport: whether FillBuffer/CopyBuffer into guest memory at `dst` may write it on the CPU
@@ -2045,6 +2048,9 @@ private:
     bool pending_gbuf_mdi_active_{false};
     u32 pending_gbuf_mdi_frame_id_{0u};
     u32 pending_gbuf_mdi_flags_{0u};
+    u64 gbuf_mdi_armed_window_{0u};
+    u64 gbuf_mdi_exec_window_{0u};
+    u64 gbuf_mdi_warn_last_ns_{0u};
     bool TryHandleLocalShadowStaticClearColor(VideoCore::ImageId image_id, VideoCore::Image& image,
                                               const VideoCore::SubresourceRange& range);
 
