@@ -136,6 +136,8 @@ private:
     bool tex_probe_logged_{false};
     bool bindless_warned_{false};
     u64 first_resync_seen_frame_{0};
+    std::unique_ptr<u8[]> scratch_live_mat_ids_; // Lazy 16 KiB scratch (0 B when GbufMdi Off)
+    GbufLiveMatIdAudit last_lset_audit_{};
 
     // Compute culling pipeline (Set 0 push descriptors: 9 SSBOs + 16 B push constants).
     vk::UniqueDescriptorSetLayout cull_dsl_;

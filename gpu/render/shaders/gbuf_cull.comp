@@ -229,6 +229,11 @@ void main() {
     }
 
     const uint out_slot = bucket * pc.max_draws_per_bucket + draw_idx;
+    // Tail of `entity_states` starting at index 16384 stores 4 packed per-entity live LightEnvTable
+    // `mat_id` bytes (`0..223`, `0xFF` = static EnvProbeMap fallback). Pack into upper byte of
+    // `visible_inst_ids` (`inst_id < 65536`, upper byte is completely free).
+    const uint packed_mid = entity_states[16384u + (inst.entity_slot >> 2u)];
+    const uint live_mid = (packed_mid >> ((inst.entity_slot & 3u) * 8u)) & 0xFFu;
     GpuIndirectDrawCmd cmd;
     cmd.index_count = mesh.index_count;
     cmd.instance_count = 1u;
@@ -236,6 +241,6 @@ void main() {
     cmd.vertex_offset = mesh.vertex_offset;
     cmd.first_instance = out_slot;
     indirect_cmds[out_slot] = cmd;
-    visible_inst_ids[out_slot] = inst_id;
+    visible_inst_ids[out_slot] = (inst_id & 0x00FFFFFFu) | (live_mid << 24u);
     atomicAdd(draw_counts[kNumGbufBuckets + bucket], mesh.index_count);
 }

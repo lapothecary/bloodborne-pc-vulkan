@@ -119,7 +119,9 @@ vec4 sample_bindless(uint tex_slot, uint samp_idx, vec2 uv) {
 
 void main() {
     const GpuMaterialEntry mat = materials[in_mat_ent.x];
-    const GpuStaticEntityGbufCold ec = entity_cold[in_mat_ent.y];
+    const uint ent_slot = in_mat_ent.y & 0xFFFFu;
+    const uint live_mat_id = (in_mat_ent.y >> 16u) & 0xFFu;
+    const GpuStaticEntityGbufCold ec = entity_cold[ent_slot];
 
     const uint diff0_slot = mat_tex_slot(mat, 0u);
     const uint norm0_slot = mat_tex_slot(mat, 1u);
@@ -203,7 +205,7 @@ void main() {
     const mediump float alpha_val = (tex5.w * in_color.w) * ec.inst_alpha;
     const bool alpha_pass = (mat.albedo_scale.w != 0.0);
     const mediump float alpha_zero = alpha_pass ? alpha_val : 0.0;
-    const mediump float mat_id = 0.00392156886 * float(ec.mat_id_u8);
+    const mediump float mat_id = 0.00392156886 * float(live_mat_id);
 
     frag_color5 = vec4(dir_spec * env_tint, alpha_pass ? alpha_val : ec.lm_tint_amb.w);
     frag_color4 = vec4((((-spec) * nl_wrap + nl_wrap) * lm_dir_rgb + (lm_rgb - lm_dir_rgb)) * (1.0 - spec),

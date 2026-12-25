@@ -24043,6 +24043,7 @@ __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_submit_fra
 __attribute__((weak, visibility("hidden"))) int bb_direct_vk_gbuf_mdi_skip_enabled() noexcept { return 0; }
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_gbuf_mdi_note_skipped(uint64_t, uint64_t, const uint64_t*) noexcept {}
 __attribute__((weak, visibility("hidden"))) void bb_direct_vk_gbuf_mdi_note_placeholder_stats(uint64_t, uint64_t, uint64_t) noexcept {}
+__attribute__((weak, visibility("hidden"))) void bb_direct_vk_gbuf_mdi_set_live_mat_ids(uint32_t, const uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t) noexcept {}
 __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_OnYebisJitter(float, float) {}
 __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_OnYebisCameraMatrix(uint32_t, const float*) {}
 __attribute__((weak, visibility("hidden"))) void BbGoldenEngine_OnYebisCameraParams(float, float, float) {}

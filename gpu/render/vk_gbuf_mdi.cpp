@@ -422,12 +422,19 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
         return false;
     }
 
+    if (!scratch_live_mat_ids_) {
+        scratch_live_mat_ids_ = std::make_unique<u8[]>(kMaxStaticMeshEntities);
+    }
     GbufMdiFrameSubmit frame{};
-    if (!registry.TryFetchGbufFrame(frame_id, frame)) {
+    u32 live_mat_count = 0u;
+    GbufLiveMatIdAudit lset_audit{};
+    if (!registry.TryFetchGbufFrame(frame_id, frame, scratch_live_mat_ids_.get(),
+                                    kMaxStaticMeshEntities, &live_mat_count, &lset_audit)) {
         ++stats_.frame_fetch_misses;
         MaybeLogPeriodicStats();
         return false;
     }
+    last_lset_audit_ = lset_audit;
 
     if (registry.LiveInstanceCount() == 0u) {
         MaybeLogPeriodicStats();
@@ -468,8 +475,9 @@ bool VkGbufMdiPass::ExecuteFrame(u32 frame_id, const GbufMdiTargetAudit& target_
 
     GbufMdiRingSlot ring{};
     u32 inst_count = 0u;
-    if (!registry.AcquireGbufCullRingSlot(ring, inst_count) || inst_count == 0u ||
-        !ring.cull_view_mapped) {
+    if (!registry.AcquireGbufCullRingSlot(ring, inst_count, scratch_live_mat_ids_.get(),
+                                          live_mat_count) ||
+        inst_count == 0u || !ring.cull_view_mapped) {
         MaybeLogPeriodicStats();
         return false;
     }
@@ -737,7 +745,7 @@ void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& fr
         "tgt=%ux%u(base=%ux%u proxy=%u mrt=0x%x motion=%u depth=%d stencil=%d) "
         "z_func=%u(en=%u) stencil(fsub=0x%02x live_op=0x%02x mask=0x%02x wmask=0x%02x en=%u) | "
         "gparam: spec_scale=%.3f lm=(powMin=%.3f dirBias=%.3f powExp=%.3f intScale=%.3f) "
-        "def_tint=(%.3f,%.3f,%.3f) | "
+        "def_tint=(%.3f,%.3f,%.3f) lset_live(active=%u resolved=%u sample_id=%u) | "
         "placeholder_ents=%llu(tot=%llu) resynced_ents=%llu legacy_gbuf_ovr_vs_plain=(%llu/%llu) | "
         "entity_cold(valid=%u dol1=%u/%u dol2=%u/%u pending_dol=%u tint=%u nonid_lmuv=%u "
         "mat_id_nz=%u) sample{lmuv=(%.3f,%.3f,%.3f,%.3f) tint=(%.2f,%.2f,%.2f) amb_w=%.2f "
@@ -764,7 +772,8 @@ void VkGbufMdiPass::LogCbAuditLine(const char* tag, const GbufMdiFrameSubmit& fr
         target_audit.live_stencil_write_mask, target_audit.live_stencil_enable ? 1u : 0u,
         frame.default_lm_tint_spec[3], frame.gparam_lm[0], frame.gparam_lm[1], frame.gparam_lm[2],
         frame.gparam_lm[3], frame.default_lm_tint_spec[0], frame.default_lm_tint_spec[1],
-        frame.default_lm_tint_spec[2],
+        frame.default_lm_tint_spec[2], last_lset_audit_.active, last_lset_audit_.resolved,
+        last_lset_audit_.sample_id,
         static_cast<unsigned long long>(skip_stats.placeholder_active),
         static_cast<unsigned long long>(skip_stats.placeholder_total),
         static_cast<unsigned long long>(skip_stats.placeholder_resynced),

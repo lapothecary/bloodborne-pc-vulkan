@@ -198,6 +198,12 @@ struct GxMdiEntityRecord {
     uint64_t  dispMaskLo;
     uint64_t  dispMaskHi;
     uint64_t  placeholderTexVa;    // VA of detected TPF placeholder texture (0 if none)
+    uint64_t  leK0;                // Saved LightEnvTable 6-tuple (itemEnv +0x108/+0x110/+0x120/+0x128)
+    uint64_t  leK1;
+    uint64_t  leK2;
+    uint64_t  leK3;
+    float     leF0;                // itemEnv +0x118
+    float     leF1;                // itemEnv +0x130
     uint32_t  entitySlot;
     uint32_t  entityGen;
     uint32_t  lodBitmask;
@@ -205,6 +211,7 @@ struct GxMdiEntityRecord {
     uint32_t  lastTexReprobeFrame; // Frame of last 15-frame TPF texture re-probe
     uint16_t  placeholderSubIdx;   // First submesh index that hit placeholder texture
     uint8_t   hasPlaceholderTex;   // 1 iff any G-Buffer-eligible submesh hit placeholder tex
+    uint8_t   hasLightEnvKey;      // 1 iff leK0..leF1 valid
     uint8_t   entityClass; // 1=PureOpaqueMdi, 2=MixedMdi, 3=Fallback
     uint8_t   lastLod;
     uint8_t   lastActive;
@@ -238,6 +245,110 @@ __attribute__((visibility("hidden"))) static uint32_t g_mdi_area_dg_or[2][8] = {
 __attribute__((visibility("hidden"))) static uint32_t g_mdi_area_dg_bank = 0u;
 __attribute__((visibility("hidden"))) static uint8_t  g_shadow_bisect_force_legacy = 0u;
 __attribute__((visibility("hidden"))) static uint8_t  g_gbuf_mdi_frame_skip_active = 0u;
+__attribute__((visibility("hidden"))) static uint32_t g_gbuf_mdi_cur_frame_id = 0u;
+// Lock-free per-entity LightEnvTable handle recorded strictly on Main Scene (passId 0x3e, viewIdx 0):
+// bits [0..31]  = gbuf frameId
+// bits [32..34] = worker id (0..7)
+// bits [35..63] = entry index inside worker table (`hi`)
+__attribute__((visibility("hidden"))) static uint64_t g_mdi_entity_light_env[kMdiTableSlots] = {};
+__attribute__((visibility("hidden"))) static uint32_t g_mdi_entity_light_env_hw = 0u;
+
+struct GxMdiLightEnvFallback {
+    uint64_t k0;
+    uint64_t k1;
+    uint64_t k2;
+    uint64_t k3;
+    float    f0;
+    float    f1;
+    uint8_t  valid;
+};
+
+static inline bool readEntityLightEnv6Tuple(const uint8_t* ent, uint8_t nodeKind,
+                                            uint64_t& k0, uint64_t& k1,
+                                            uint64_t& k2, uint64_t& k3,
+                                            float& f0, float& f1) noexcept {
+    if (!isSaneGuestPtr(ent) || (nodeKind != 1u && nodeKind != 2u)) {
+        return false;
+    }
+    const size_t off = (nodeKind == 1u) ? gx_csm::kModelDispDrawParamOffset
+                                        : gx_csm::kMapClusterBDrawParamOffset;
+    const uint8_t* itemEnv = ent + off;
+    k0 = *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamProbeKeyOffset);
+    k1 = *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamLightEnvK1Offset);
+    f0 = *reinterpret_cast<const float*>(itemEnv + gx_csm::kDrawParamLightEnvF0Offset);
+    k2 = *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamLightEnvK2Offset);
+    k3 = *reinterpret_cast<const uint64_t*>(itemEnv + gx_csm::kDrawParamLightEnvK3Offset);
+    f1 = *reinterpret_cast<const float*>(itemEnv + gx_csm::kDrawParamLightEnvF1Offset);
+    return true;
+}
+
+static inline void noteEntityLightEnvForMainScene(uint32_t eslot,
+                                                  const uint8_t* ent,
+                                                  uint8_t nodeKind,
+                                                  const GxMdiLightEnvFallback* fallback) noexcept {
+    if (eslot >= kMdiTableSlots) {
+        return;
+    }
+    const uint32_t curGbufFid = __atomic_load_n(&g_gbuf_mdi_cur_frame_id, __ATOMIC_ACQUIRE);
+    if (curGbufFid == 0u) {
+        return;
+    }
+    uint8_t* lightMgr =
+        *reinterpret_cast<uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrLightMgrSingleton));
+    if (!isSaneGuestPtr(lightMgr) ||
+        lightMgr[gx_csm::kLightMgrUseEnvTableFlagOffset] == 0u) {
+        return;
+    }
+    const uint8_t* curWorker =
+        *reinterpret_cast<const uint8_t* const*>(gx_guest_tls_slot(0x53e4658ULL));
+    if (!isSaneGuestPtr(curWorker)) {
+        return;
+    }
+    const uint32_t tlsWid = *reinterpret_cast<const uint32_t*>(curWorker + 0xa0u);
+    if (tlsWid >= 8u) {
+        return;
+    }
+    const uint8_t* workerTbl = *reinterpret_cast<const uint8_t* const*>(
+        lightMgr + gx_csm::kLightMgrEnvTableBaseOffset + static_cast<size_t>(tlsWid) * 8u);
+    if (!isSaneGuestPtr(workerTbl)) {
+        return;
+    }
+    uint64_t k0 = 0ULL, k1 = 0ULL, k2 = 0ULL, k3 = 0ULL;
+    float f0 = 0.0f, f1 = 0.0f;
+    bool haveTuple = readEntityLightEnv6Tuple(ent, nodeKind, k0, k1, k2, k3, f0, f1);
+    if (!haveTuple && fallback != nullptr && fallback->valid != 0u) {
+        k0 = fallback->k0;
+        k1 = fallback->k1;
+        k2 = fallback->k2;
+        k3 = fallback->k3;
+        f0 = fallback->f0;
+        f1 = fallback->f1;
+        haveTuple = true;
+    }
+    if (!haveTuple) {
+        return;
+    }
+    using FindOrInsertFn = uint64_t (GX_SYSV_ABI *)(void*, const void*, const void*,
+                                                    const void*, const void*, float, float);
+    auto fn = reinterpret_cast<FindOrInsertFn>(GX_VMA(gx_csm::kVmaFnLightEnvTableFindOrInsert));
+    const uint64_t handle =
+        fn(lightMgr + gx_csm::kLightMgrLightEnvTableOffset, &k0, &k1, &k2, &k3, f0, f1);
+    const uint64_t wid = handle & 0xFFFFFFFFULL;
+    const uint64_t hi = handle >> 32u;
+    if (wid >= 8ULL || hi >= 0x20000000ULL) {
+        return;
+    }
+    const uint64_t packed = static_cast<uint64_t>(curGbufFid) | (wid << 32u) | (hi << 35u);
+    __atomic_store_n(&g_mdi_entity_light_env[eslot], packed, __ATOMIC_RELEASE);
+    uint32_t hw = __atomic_load_n(&g_mdi_entity_light_env_hw, __ATOMIC_RELAXED);
+    const uint32_t needed = eslot + 1u;
+    while (hw < needed) {
+        if (__atomic_compare_exchange_n(&g_mdi_entity_light_env_hw, &hw, needed, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
 
 static inline void noteLiveAreaDrawGroupMask(const uint32_t* mask8) noexcept {
     const uint32_t bank = __atomic_load_n(&g_mdi_area_dg_bank, __ATOMIC_RELAXED) & 1u;
@@ -777,6 +888,36 @@ static inline const void* getDefaultPlaceholderTexObj() noexcept {
     return isSaneGuestPtr(obj) ? obj : nullptr;
 }
 
+static inline uint64_t getDefaultPlaceholderTexVa(const void* defaultTexObj) noexcept {
+    if (!isSaneGuestPtr(defaultTexObj)) {
+        return 0ULL;
+    }
+    using GetPtrFn = const uint8_t* (GX_SYSV_ABI *)(void*);
+    void* const* svt = *reinterpret_cast<void* const* const*>(defaultTexObj);
+    if (!isSaneGuestPtr(svt) || !isSaneGuestPtr(svt[3])) {
+        return 0ULL;
+    }
+    const uint8_t* texWrap = reinterpret_cast<GetPtrFn>(svt[3])(const_cast<void*>(defaultTexObj));
+    if (!isSaneGuestPtr(texWrap)) {
+        return 0ULL;
+    }
+    void* const* wvt = *reinterpret_cast<void* const* const*>(texWrap);
+    if (!isSaneGuestPtr(wvt) || !isSaneGuestPtr(wvt[3])) {
+        return 0ULL;
+    }
+    const uint8_t* srv = reinterpret_cast<GetPtrFn>(wvt[3])(const_cast<uint8_t*>(texWrap));
+    const uintptr_t expectedSrvVtbl = GX_VMA(gx_csm::kVmaVtblCgShaderResourceView);
+    if (!isSaneGuestPtr(srv) || *reinterpret_cast<const uintptr_t*>(srv) != expectedSrvVtbl) {
+        return 0ULL;
+    }
+    const uint64_t q0 = *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset);
+    const uint64_t q1 = *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset + 8u);
+    if (((q1 >> 60u) & 0xFu) != 9u) {
+        return 0ULL;
+    }
+    return (q0 & ((1ULL << 38u) - 1ULL)) << 8u;
+}
+
 // Sealed from eboot.bin `0x0e553b0` (`Material_BindTextures`), `0x0e55c70` (`AddTextureEntry`),
 // `0x5360720` (semantic table), and `0x2166ad8` (`GXDevice::CreateShaderResourceView` vtable `0x535f460`, T# at `+0x10`):
 // extracts up to 12 real GPU texture base VAs + sRGB mask + UV0/1 scale + 4-group wrap sampler modes
@@ -830,11 +971,12 @@ static inline void extractMaterialTexturesFromResolvedMat(
     }
     const uintptr_t expectedSrvVtbl = GX_VMA(gx_csm::kVmaVtblCgShaderResourceView);
     const void* defaultTexObj = getDefaultPlaceholderTexObj();
+    const uint64_t defaultTexVa = getDefaultPlaceholderTexVa(defaultTexObj);
     using GetPtrFn = const uint8_t* (GX_SYSV_ABI *)(void*);
     uint8_t groupWrapSetMask = 0u;
     uint32_t collectedTSharps[12][8];
     uint32_t collectedTSharpCount = 0u;
-    bool primarySlotHitDefault = false;
+    bool diff0HitDefault = false;
 
     for (size_t i = 0u; i < count; ++i) {
         const uint8_t* entry = base + i * gx_csm::kMatTexEntryStride;
@@ -960,8 +1102,8 @@ static inline void extractMaterialTexturesFromResolvedMat(
             ++ioDiag[7]; // zero_va
             continue;
         }
-        if (isDefaultObj && (dstIdx == 0 || dstIdx == 1 || dstIdx == 4 || dstIdx == 8)) {
-            primarySlotHitDefault = true;
+        if (dstIdx == 0 && (isDefaultObj || (defaultTexVa != 0ULL && guestVa == defaultTexVa))) {
+            diff0HitDefault = true;
             if (outPlaceholderVa == 0ULL) {
                 outPlaceholderVa = guestVa;
             }
@@ -988,12 +1130,11 @@ static inline void extractMaterialTexturesFromResolvedMat(
     const uint64_t d0 = outTexAddrs[0];
     const uint64_t n0 = outTexAddrs[1];
     const uint64_t s0 = outTexAddrs[2];
-    const bool dupDiffNorm = (d0 != 0ULL && n0 != 0ULL && d0 == n0);
     const bool dupAllThree = (d0 != 0ULL && n0 != 0ULL && s0 != 0ULL && d0 == n0 && d0 == s0);
-    if (primarySlotHitDefault || dupDiffNorm || dupAllThree) {
+    if (diff0HitDefault || dupAllThree) {
         outHasPlaceholder = true;
         if (outPlaceholderVa == 0ULL) {
-            outPlaceholderVa = (d0 != 0ULL) ? d0 : n0;
+            outPlaceholderVa = d0;
         }
     }
     if (collectedTSharpCount > 0u) {
@@ -1049,9 +1190,11 @@ static inline bool probeModelSubmeshTexturesReady(uintptr_t modelResAddr,
     }
     const uintptr_t expectedSrvVtbl = GX_VMA(gx_csm::kVmaVtblCgShaderResourceView);
     const void* defaultTexObj = getDefaultPlaceholderTexObj();
+    const uint64_t defaultTexVa = getDefaultPlaceholderTexVa(defaultTexObj);
     using GetPtrFn = const uint8_t* (GX_SYSV_ABI *)(void*);
     uint64_t diff0Va = 0ULL;
     uint64_t norm0Va = 0ULL;
+    uint64_t spec0Va = 0ULL;
     for (size_t i = 0u; i < count; ++i) {
         const uint8_t* entry = base + i * gx_csm::kMatTexEntryStride;
         const int32_t psSlot =
@@ -1061,45 +1204,75 @@ static inline bool probeModelSubmeshTexturesReady(uintptr_t modelResAddr,
         const auto* semName =
             *reinterpret_cast<const char16_t* const*>(entry + gx_csm::kMatTexEntrySemNameOffset);
         const int dstIdx = mapTextureSemanticToMatSlot(semName, texType, psSlot);
-        if (dstIdx != 0 && dstIdx != 1 && dstIdx != 4 && dstIdx != 8) {
+        if (dstIdx != 0 && dstIdx != 1 && dstIdx != 2) {
             continue;
         }
         void* slotObj = *reinterpret_cast<void* const*>(entry + gx_csm::kMatTexEntrySlotObjOffset);
-        if (!isSaneGuestPtr(slotObj) || (defaultTexObj != nullptr && slotObj == defaultTexObj)) {
-            return false; // Primary slot still points to global default placeholder
+        if (!isSaneGuestPtr(slotObj)) {
+            if (dstIdx == 0) {
+                return false;
+            }
+            continue;
+        }
+        if (dstIdx == 0 && defaultTexObj != nullptr && slotObj == defaultTexObj) {
+            return false; // Primary diffuse still points to global default placeholder
         }
         void* const* svt = *reinterpret_cast<void* const* const*>(slotObj);
         if (!isSaneGuestPtr(svt) || !isSaneGuestPtr(svt[3])) {
-            return false;
+            if (dstIdx == 0) {
+                return false;
+            }
+            continue;
         }
         const uint8_t* texWrap = reinterpret_cast<GetPtrFn>(svt[3])(slotObj);
         if (!isSaneGuestPtr(texWrap)) {
-            return false;
+            if (dstIdx == 0) {
+                return false;
+            }
+            continue;
         }
         void* const* wvt = *reinterpret_cast<void* const* const*>(texWrap);
         if (!isSaneGuestPtr(wvt) || !isSaneGuestPtr(wvt[3])) {
-            return false;
+            if (dstIdx == 0) {
+                return false;
+            }
+            continue;
         }
         const uint8_t* srv = reinterpret_cast<GetPtrFn>(wvt[3])(const_cast<uint8_t*>(texWrap));
         if (!isSaneGuestPtr(srv) || *reinterpret_cast<const uintptr_t*>(srv) != expectedSrvVtbl) {
-            return false;
+            if (dstIdx == 0) {
+                return false;
+            }
+            continue;
         }
         const uint64_t q0 = *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset);
         const uint64_t q1 = *reinterpret_cast<const uint64_t*>(srv + gx_csm::kCgSrvTSharpOffset + 8u);
         if (((q1 >> 60u) & 0xFu) != 9u) {
-            return false;
+            if (dstIdx == 0) {
+                return false;
+            }
+            continue;
         }
         const uint64_t guestVa = (q0 & ((1ULL << 38u) - 1ULL)) << 8u;
-        if (guestVa == 0ULL || (placeholderVa != 0ULL && guestVa == placeholderVa)) {
-            return false; // Still pointing to placeholder VA
-        }
         if (dstIdx == 0) {
+            if (guestVa == 0ULL || (defaultTexVa != 0ULL && guestVa == defaultTexVa) ||
+                (placeholderVa != 0ULL && guestVa == placeholderVa)) {
+                return false; // Primary diffuse still pointing to placeholder VA
+            }
             diff0Va = guestVa;
         } else if (dstIdx == 1) {
             norm0Va = guestVa;
+        } else if (dstIdx == 2) {
+            spec0Va = guestVa;
         }
     }
-    return (diff0Va != 0ULL && norm0Va != 0ULL && diff0Va != norm0Va);
+    if (diff0Va == 0ULL) {
+        return false;
+    }
+    if (norm0Va != 0ULL && spec0Va != 0ULL && diff0Va == norm0Va && diff0Va == spec0Va) {
+        return false;
+    }
+    return true;
 }
 
 static inline bool isEligibleCutoutGbufMaterial(const uint8_t* flverMat,
@@ -2316,7 +2489,7 @@ static inline bool insertMdiTableRecordLocked(uintptr_t key, uint32_t hidx,
     return true;
 }
 
-static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
+static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent, bool isMainScene = false) noexcept {
     const uint32_t mdiMode = gx_direct_vk::GpuShadowMdiMode();
     const uint32_t gbufMode = gx_direct_vk::GpuGbufMdiMode();
     if ((mdiMode == 0u && gbufMode == 0u) || !isSaneGuestPtr(ent)) {
@@ -2418,6 +2591,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         const uint8_t gbufPure = rec.gbufPureStep32;
         const uint16_t gbufSubCnt = rec.gbufStep32Subs;
         const uint8_t hasPhTex = rec.hasPlaceholderTex;
+        const uint8_t recNodeKind = rec.nodeKind;
+        const GxMdiLightEnvFallback savedLe{
+            rec.leK0, rec.leK1, rec.leK2, rec.leK3, rec.leF0, rec.leF1, rec.hasLightEnvKey};
         bool needTexReprobe = false;
         uint16_t reprobeSubIdx = 0u;
         uint64_t reprobePhVa = 0ULL;
@@ -2516,6 +2692,9 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         }
         if (stateChanged) {
             gx_direct_vk::StaticMeshNoteLiveState(eslot, egen, visible, curLod);
+        }
+        if (isMainScene && visible && eslot < kMdiTableSlots) {
+            noteEntityLightEnvForMainScene(eslot, ent, recNodeKind, &savedLe);
         }
         const uint8_t gbufSkipAll =
             (gbufMode == 1u && gbufReadyGraced && visible && gbufPure != 0u && hasPhTex == 0u)
@@ -2922,6 +3101,11 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
     liveRec.dispMaskLo = regDispMaskLo;
     liveRec.dispMaskHi = regDispMaskHi;
     liveRec.placeholderTexVa = entityPlaceholderTexVa;
+    liveRec.hasLightEnvKey =
+        readEntityLightEnv6Tuple(ent, nodeKind, liveRec.leK0, liveRec.leK1, liveRec.leK2,
+                                 liveRec.leK3, liveRec.leF0, liveRec.leF1)
+            ? 1u
+            : 0u;
     liveRec.entitySlot = eslot;
     liveRec.entityGen = egen;
     liveRec.lodBitmask = lodBitmask;
@@ -2971,6 +3155,11 @@ static GxMdiSyncResult syncStaticEntityForMdi(uint8_t* ent) noexcept {
         return {};
     }
     gx_direct_vk::StaticMeshRegister(&hdr, subs, totalSubsOut);
+    if (isMainScene && eslot < kMdiTableSlots) {
+        const GxMdiLightEnvFallback fb{liveRec.leK0, liveRec.leK1, liveRec.leK2, liveRec.leK3,
+                                       liveRec.leF0, liveRec.leF1, liveRec.hasLightEnvKey};
+        noteEntityLightEnvForMainScene(eslot, ent, nodeKind, &fb);
+    }
     // Freshly queued to CPU 3: keep on legacy path until `entity_ready_gen` publishes (0-frame flicker).
     return {};
 }
@@ -4170,7 +4359,7 @@ static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t cur
         std::memcpy(&lo, entity + gx_csm::kMapClusterCategoryMaskOffset, 8u);
         std::memcpy(&hi, entity + gx_csm::kMapClusterCategoryMaskOffset + 8u, 8u);
         if (lo == mapLo && hi == mapHi) {
-            const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
+            const GxMdiSyncResult res = syncStaticEntityForMdi(entity, /*isMainScene=*/true);
             if (allowSkip && res.gbufSkipAll != 0u) {
                 __atomic_fetch_add(&gx_csm::g_cpu1_gbuf_submeshes_skipped,
                                    static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
@@ -4183,7 +4372,7 @@ static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t cur
     std::memcpy(&catLo, entity + gx_csm::kModelDispCategoryMaskOffset, 8u);
     std::memcpy(&catHi, entity + gx_csm::kModelDispCategoryMaskOffset + 8u, 8u);
     if (catLo == mapLo && catHi == mapHi) {
-        const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
+        const GxMdiSyncResult res = syncStaticEntityForMdi(entity, /*isMainScene=*/true);
         if (allowSkip && res.gbufSkipAll != 0u) {
             __atomic_fetch_add(&gx_csm::g_cpu1_gbuf_submeshes_skipped,
                                static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
@@ -4192,7 +4381,7 @@ static inline bool syncStaticEntityForGbufMainPass(uint8_t* entity, uint32_t cur
     } else if (catLo == objLo && catHi == objHi) {
         const CsmNodeClass cls = classifyCsmCasterNode(entity, curFrame);
         if (cls.inStaticSet) {
-            const GxMdiSyncResult res = syncStaticEntityForMdi(entity);
+            const GxMdiSyncResult res = syncStaticEntityForMdi(entity, /*isMainScene=*/true);
             if (allowSkip && cls.skipDraw && res.gbufSkipAll != 0u) {
                 __atomic_fetch_add(&gx_csm::g_cpu1_gbuf_submeshes_skipped,
                                    static_cast<uint64_t>(res.gbufStep32Subs), __ATOMIC_RELAXED);
@@ -6779,6 +6968,83 @@ __attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint
     return fillActiveShadowDrawGroup(outDg);
 }
 
+__attribute__((visibility("hidden"))) uint32_t bb_gx_resolve_gbuf_live_mat_ids(
+    uint32_t frameId, uint8_t* outIds, uint32_t maxIds,
+    uint32_t* outActive, uint32_t* outResolved, uint32_t* outSampleId) noexcept {
+    if (outActive) {
+        *outActive = 0u;
+    }
+    if (outResolved) {
+        *outResolved = 0u;
+    }
+    if (outSampleId) {
+        *outSampleId = 0xFFu;
+    }
+    if (!outIds || maxIds == 0u || frameId == 0u) {
+        return 0u;
+    }
+    const uint8_t* lightMgr =
+        *reinterpret_cast<const uint8_t* const*>(GX_VMA(gx_csm::kVmaPtrLightMgrSingleton));
+    if (!isSaneGuestPtr(lightMgr) ||
+        lightMgr[gx_csm::kLightMgrUseEnvTableFlagOffset] == 0u) {
+        return 0u;
+    }
+    if (outActive) {
+        *outActive = 1u;
+    }
+    uint32_t hw = __atomic_load_n(&g_mdi_entity_light_env_hw, __ATOMIC_ACQUIRE);
+    if (hw > kMdiTableSlots) {
+        hw = kMdiTableSlots;
+    }
+    if (hw > maxIds) {
+        hw = maxIds;
+    }
+    if (hw == 0u) {
+        return 0u;
+    }
+    const uint8_t* workerTbls[8];
+    uint32_t workerCounts[8];
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        const uint8_t* tbl = *reinterpret_cast<const uint8_t* const*>(
+            lightMgr + gx_csm::kLightMgrEnvTableBaseOffset + static_cast<size_t>(w) * 8u);
+        workerTbls[w] = isSaneGuestPtr(tbl) ? tbl : nullptr;
+        workerCounts[w] = *reinterpret_cast<const uint32_t*>(
+            lightMgr + gx_csm::kLightMgrLightEnvCountOffset + static_cast<size_t>(w) * 4u);
+    }
+    uint32_t resolvedCount = 0u;
+    uint32_t sampleId = 0xFFu;
+    for (uint32_t i = 0u; i < hw; ++i) {
+        const uint64_t packed = __atomic_load_n(&g_mdi_entity_light_env[i], __ATOMIC_ACQUIRE);
+        const uint32_t recFid = static_cast<uint32_t>(packed & 0xFFFFFFFFULL);
+        if (recFid != frameId) {
+            outIds[i] = 0xFFu;
+            continue;
+        }
+        const uint32_t wid = static_cast<uint32_t>((packed >> 32u) & 7ULL);
+        const uint32_t hi = static_cast<uint32_t>(packed >> 35u);
+        const uint8_t* tbl = workerTbls[wid];
+        if (tbl != nullptr && hi < workerCounts[wid]) {
+            const uint32_t mid =
+                *reinterpret_cast<const uint32_t*>(tbl + static_cast<size_t>(hi) * 48u + 0x04u) &
+                0xFFu;
+            outIds[i] = static_cast<uint8_t>(mid);
+            ++resolvedCount;
+            if (sampleId == 0xFFu) {
+                sampleId = mid;
+            }
+        } else {
+            outIds[i] = 0xFFu;
+        }
+    }
+    if (outResolved) {
+        *outResolved = resolvedCount;
+    }
+    if (outSampleId) {
+        *outSampleId = sampleId;
+    }
+    return hw;
+}
+
 __attribute__((visibility("hidden"))) uint64_t bb_gx_get_csm_last_vis_mask(uint32_t cascadeIdx) noexcept {
     if (cascadeIdx >= 4u) {
         return 0ULL;
@@ -7183,6 +7449,7 @@ void sub_2295500(void* pSelf, void* pContext) {
             if (fid == 0u) {
                 fid = __atomic_add_fetch(&s_gbuf_mdi_frame_seq, 1u, __ATOMIC_RELAXED);
             }
+            __atomic_store_n(&g_gbuf_mdi_cur_frame_id, fid, __ATOMIC_RELEASE);
             const bool gbufActiveNow = (gx_direct_vk::GpuGbufMdiMode() == 1u) &&
                                        gx_direct_vk::IsGbufMdiSkipAllowed();
             __atomic_store_n(&g_gbuf_mdi_frame_skip_active, gbufActiveNow ? 1u : 0u, __ATOMIC_RELEASE);

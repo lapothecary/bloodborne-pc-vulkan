@@ -149,7 +149,9 @@ vec2 unpack_s16x2_uv(uint w) {
 }
 
 void main() {
-    const uint inst_id = visible_inst_ids[uint(gl_BaseInstanceARB)];
+    const uint vis_word = visible_inst_ids[uint(gl_BaseInstanceARB)];
+    const uint inst_id = vis_word & 0x00FFFFFFu;
+    const uint live_mid = vis_word >> 24u;
     const GpuStaticInstance inst = instances[inst_id];
     const uint mesh_id = inst.mesh_id;
     const uint entity_slot = inst.entity_slot;
@@ -157,6 +159,7 @@ void main() {
     const GpuStaticMeshHot mh = meshes_hot[mesh_id];
     const GpuStaticMeshCold mc = meshes_cold[mesh_id];
     const GpuStaticEntityGbufCold ec = entity_cold[entity_slot];
+    const uint resolved_mat_id = (live_mid != 0xFFu) ? live_mid : (ec.mat_id_u8 & 0xFFu);
 
     const uint vb_stride = mh.vb_stride_pos_offset & 0xFFFFu;
     const uint pos_off = mh.vb_stride_pos_offset >> 16u;
@@ -243,6 +246,6 @@ void main() {
     out_uv0_lm = vec4(uv0, uv_lm);
     out_clip_pos = clip_pos;
     out_uv_mask = uv_mask;
-    out_mat_ent = uvec2(mc.material_id, entity_slot);
+    out_mat_ent = uvec2(mc.material_id, (entity_slot & 0xFFFFu) | ((resolved_mat_id & 0xFFu) << 16u));
     gl_Position = clip_pos;
 }

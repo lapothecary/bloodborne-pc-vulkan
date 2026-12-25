@@ -118,6 +118,12 @@ struct GbufMdiCullReadbackStats {
     u64 cull_ring_waits{0};
 };
 
+struct GbufLiveMatIdAudit {
+    u32 active{0};
+    u32 resolved{0};
+    u32 sample_id{0xFFu};
+};
+
 struct EntityGbufColdAuditSample {
     u32 valid_entities{0};
     u32 with_entity_dol1{0};
@@ -242,12 +248,25 @@ public:
     /// from CPU 1 to CPU 3. Returns true if stored cleanly.
     [[nodiscard]] static bool SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) noexcept;
 
-    /// Fetches the queued main-scene G-Buffer frame matching `frame_id` on CPU 3.
-    [[nodiscard]] bool TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out_frame) const noexcept;
+    /// Stores per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback)
+    /// keyed strictly by `frame_id` inside `gbuf_frame_ring` (0 cross-frame race with CPU 3).
+    static void SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, u32 count,
+                                        u32 active_flag, u32 resolved_count,
+                                        u32 sample_id) noexcept;
 
-    /// Acquires a free 4-slot G-Buffer cull ring slot, snapshots `EntityLiveState`, and returns
-    /// buffer handles for single-view `gbuf_cull.comp` + readback.
-    [[nodiscard]] bool AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot, u32& out_instance_count);
+    /// Fetches the queued main-scene G-Buffer frame matching `frame_id` on CPU 3, together with
+    /// its frame-matched `LightEnvTable` live `mat_id` bytes and audit telemetry.
+    [[nodiscard]] bool TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out_frame,
+                                         u8* out_live_mat_ids = nullptr,
+                                         u32 max_live_mat_ids = 0u,
+                                         u32* out_live_mat_count = nullptr,
+                                         GbufLiveMatIdAudit* out_lset_audit = nullptr) const noexcept;
+
+    /// Acquires a free 4-slot G-Buffer cull ring slot, snapshots `EntityLiveState` + per-frame
+    /// `live_mat_ids`, and returns buffer handles for single-view `gbuf_cull.comp` + readback.
+    [[nodiscard]] bool AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot, u32& out_instance_count,
+                                               const u8* live_mat_ids = nullptr,
+                                               u32 live_mat_count = 0u);
     void FlushGbufCullViewBuffer(u32 ring_idx) noexcept;
     void FlushGbufFrameUboBuffer(u32 ring_idx) noexcept;
     void MarkGbufCullRingSlotUsed(u32 ring_idx, u64 submit_tick) noexcept;

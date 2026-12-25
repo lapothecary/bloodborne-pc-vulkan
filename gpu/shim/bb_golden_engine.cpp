@@ -625,6 +625,16 @@ int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_submit_frame(const void* frame_pod) noexce
                : 0;
 }
 
+void GX_SYSV_ABI bb_direct_vk_gbuf_mdi_set_live_mat_ids(std::uint32_t frame_id,
+                                                        const std::uint8_t* ids,
+                                                        std::uint32_t count,
+                                                        std::uint32_t active_flag,
+                                                        std::uint32_t resolved_count,
+                                                        std::uint32_t sample_id) noexcept {
+    Vulkan::StaticMeshRegistry::SetGbufLiveMatIdsGlobal(frame_id, ids, count, active_flag,
+                                                        resolved_count, sample_id);
+}
+
 int GX_SYSV_ABI bb_direct_vk_gbuf_mdi_skip_enabled() noexcept {
     if (Vulkan::GetGbufMdiMode() != Vulkan::GbufMdiMode::Active) {
         return 0;

@@ -53,9 +53,18 @@ struct GlobalRegistryBridge {
     u32 next_batch_id{1};
 
     // CPU 1 -> CPU 3 circular ring of Main-Scene (passId 0x3e) G-Buffer MDI frame submits.
+    // Each slot holds its own `live_mat_ids` buffer keyed by `frame_id` so CPU 1 frame F never
+    // clobbers CPU 3 frame F-1 during pipelined execution.
     static constexpr u32 kGbufFrameRingSlots = 16u;
+    struct GbufFrameRingEntry {
+        GbufMdiFrameSubmit frame{};
+        u32 live_mat_frame_id{0};
+        u32 live_mat_count{0};
+        GbufLiveMatIdAudit lset_audit{};
+        std::unique_ptr<u8[]> live_mat_ids; // Lazy-allocated 16 KiB/slot (0 B when GbufMdi Off)
+    };
     std::mutex gbuf_frame_mutex;
-    std::array<GbufMdiFrameSubmit, kGbufFrameRingSlots> gbuf_frame_ring{};
+    std::array<GbufFrameRingEntry, kGbufFrameRingSlots> gbuf_frame_ring{};
 
     // Heap-allocated dense arrays (zero static PT_TLS, O(1) lock-free reads/writes on hot paths).
     std::unique_ptr<std::atomic<u32>[]> entity_ready_gen;
@@ -560,12 +569,53 @@ bool StaticMeshRegistry::SubmitGbufFrameGlobal(const GbufMdiFrameSubmit& frame) 
         return false;
     }
     std::scoped_lock lk{b.gbuf_frame_mutex};
-    b.gbuf_frame_ring[frame.frame_id & (GlobalRegistryBridge::kGbufFrameRingSlots - 1u)] = frame;
+    auto& slot = b.gbuf_frame_ring[frame.frame_id & (GlobalRegistryBridge::kGbufFrameRingSlots - 1u)];
+    slot.frame = frame;
+    if (slot.live_mat_frame_id != frame.frame_id) {
+        slot.live_mat_count = 0u;
+        slot.lset_audit = {};
+    }
     return true;
 }
 
-bool StaticMeshRegistry::TryFetchGbufFrame(u32 frame_id,
-                                           GbufMdiFrameSubmit& out_frame) const noexcept {
+void StaticMeshRegistry::SetGbufLiveMatIdsGlobal(u32 frame_id, const u8* ids, u32 count,
+                                                 u32 active_flag, u32 resolved_count,
+                                                 u32 sample_id) noexcept {
+    if (frame_id == 0u) {
+        return;
+    }
+    auto& b = Bridge();
+    if (!b.active_registry_present.load(std::memory_order_acquire)) {
+        return;
+    }
+    const u32 clamped = std::min<u32>(count, kMaxStaticMeshEntities);
+    std::scoped_lock lk{b.gbuf_frame_mutex};
+    auto& slot = b.gbuf_frame_ring[frame_id & (GlobalRegistryBridge::kGbufFrameRingSlots - 1u)];
+    slot.live_mat_frame_id = frame_id;
+    slot.lset_audit.active = active_flag;
+    slot.lset_audit.resolved = resolved_count;
+    slot.lset_audit.sample_id = sample_id;
+    if (ids && clamped > 0u) {
+        if (!slot.live_mat_ids) {
+            slot.live_mat_ids = std::make_unique<u8[]>(kMaxStaticMeshEntities);
+        }
+        std::memcpy(slot.live_mat_ids.get(), ids, clamped);
+        slot.live_mat_count = clamped;
+    } else {
+        slot.live_mat_count = 0u;
+    }
+}
+
+bool StaticMeshRegistry::TryFetchGbufFrame(u32 frame_id, GbufMdiFrameSubmit& out_frame,
+                                           u8* out_live_mat_ids, u32 max_live_mat_ids,
+                                           u32* out_live_mat_count,
+                                           GbufLiveMatIdAudit* out_lset_audit) const noexcept {
+    if (out_live_mat_count) {
+        *out_live_mat_count = 0u;
+    }
+    if (out_lset_audit) {
+        *out_lset_audit = {};
+    }
     if (frame_id == 0u) {
         return false;
     }
@@ -573,10 +623,23 @@ bool StaticMeshRegistry::TryFetchGbufFrame(u32 frame_id,
     std::scoped_lock lk{b.gbuf_frame_mutex};
     const auto& slot =
         b.gbuf_frame_ring[frame_id & (GlobalRegistryBridge::kGbufFrameRingSlots - 1u)];
-    if (slot.frame_id != frame_id) {
+    if (slot.frame.frame_id != frame_id) {
         return false;
     }
-    out_frame = slot;
+    out_frame = slot.frame;
+    if (slot.live_mat_frame_id == frame_id) {
+        if (out_lset_audit) {
+            *out_lset_audit = slot.lset_audit;
+        }
+        if (out_live_mat_ids && max_live_mat_ids > 0u && slot.live_mat_ids &&
+            slot.live_mat_count > 0u) {
+            const u32 n = std::min<u32>(slot.live_mat_count, max_live_mat_ids);
+            std::memcpy(out_live_mat_ids, slot.live_mat_ids.get(), n);
+            if (out_live_mat_count) {
+                *out_live_mat_count = n;
+            }
+        }
+    }
     return true;
 }
 
@@ -751,7 +814,12 @@ bool StaticMeshRegistry::EnsureGbufGpuResources() {
     cpu_entity_gbuf_cold_.assign(kMaxStaticMeshEntities, GpuStaticEntityGbufCold{});
     runtime.FillBuffer(entity_gbuf_cold_ssbo_.get(), 0, entity_gbuf_cold_ssbo_->SizeBytes(), 0u);
 
-    const u64 state_bytes = static_cast<u64>(kMaxStaticMeshEntities) * sizeof(u32);
+    // Layout of `entity_state_buf` (80 KiB total):
+    //   [0 .. 16383]     u32 EntityLiveState (bit0=active, bits1..7=lod, bits8..31=entity_gen)
+    //   [16384 .. 20479] packed u8 live LightEnvTable mat_id (4 bytes/u32, 0xFF = static fallback)
+    constexpr u32 kLiveMatIdWords = kMaxStaticMeshEntities / 4u;
+    const u64 state_bytes =
+        static_cast<u64>(kMaxStaticMeshEntities + kLiveMatIdWords) * sizeof(u32);
     const u64 view_bytes = sizeof(GpuGbufCullView);
     const u64 indirect_bytes =
         static_cast<u64>(kNumGbufMdiBuckets) * gbuf_max_draws_per_bucket_ * sizeof(GpuIndirectDrawCmd);
@@ -763,6 +831,14 @@ bool StaticMeshRegistry::EnsureGbufGpuResources() {
         auto& r = gbuf_ring_[i];
         r.entity_state_buf = std::make_unique<VideoCore::Buffer>(
             instance, 0, state_bytes, VideoCore::MemoryType::HostUncached, "GbufMdiEntityState");
+        if (!r.entity_state_buf->mapped_data.empty()) {
+            std::memset(r.entity_state_buf->mapped_data.data(), 0x00,
+                        static_cast<size_t>(kMaxStaticMeshEntities) * sizeof(u32));
+            std::memset(r.entity_state_buf->mapped_data.data() +
+                            static_cast<size_t>(kMaxStaticMeshEntities) * sizeof(u32),
+                        0xFF, static_cast<size_t>(kLiveMatIdWords) * sizeof(u32));
+            r.entity_state_buf->Flush(0u, state_bytes);
+        }
         r.cull_view_buf = std::make_unique<VideoCore::Buffer>(
             instance, 0, view_bytes, VideoCore::MemoryType::HostUncached, "GbufMdiCullView");
         r.frame_ubo_buf = std::make_unique<VideoCore::Buffer>(
@@ -1951,7 +2027,9 @@ void StaticMeshRegistry::ConsumeGbufRingReadbackLocked(u32 ring_idx) noexcept {
 }
 
 bool StaticMeshRegistry::AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot,
-                                                 u32& out_instance_count) {
+                                                 u32& out_instance_count,
+                                                 const u8* live_mat_ids,
+                                                 u32 live_mat_count) {
     if (!IsGbufAvailable() || !resources_initialized_ || live_instances_ == 0u ||
         instance_high_water_ == 0u) {
         return false;
@@ -2006,6 +2084,27 @@ bool StaticMeshRegistry::AcquireGbufCullRingSlot(GbufMdiRingSlot& out_slot,
         }
         if (hw > 0u) {
             slot.entity_state_buf->Flush(0u, static_cast<u64>(hw) * sizeof(u32));
+            const u32 live_words = (hw + 3u) >> 2u;
+            const u32 clamped_live = std::min<u32>(live_mat_count, kMaxStaticMeshEntities);
+            u32* dst_live = dst_states + kMaxStaticMeshEntities;
+            for (u32 w = 0u; w < live_words; ++w) {
+                const u32 base = w << 2u;
+                const u32 b0 = (live_mat_ids && (base + 0u) < clamped_live)
+                                   ? static_cast<u32>(live_mat_ids[base + 0u])
+                                   : 0xFFu;
+                const u32 b1 = (live_mat_ids && (base + 1u) < clamped_live)
+                                   ? static_cast<u32>(live_mat_ids[base + 1u])
+                                   : 0xFFu;
+                const u32 b2 = (live_mat_ids && (base + 2u) < clamped_live)
+                                   ? static_cast<u32>(live_mat_ids[base + 2u])
+                                   : 0xFFu;
+                const u32 b3 = (live_mat_ids && (base + 3u) < clamped_live)
+                                   ? static_cast<u32>(live_mat_ids[base + 3u])
+                                   : 0xFFu;
+                dst_live[w] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            }
+            slot.entity_state_buf->Flush(static_cast<u64>(kMaxStaticMeshEntities) * sizeof(u32),
+                                         static_cast<u64>(live_words) * sizeof(u32));
         }
     }
 

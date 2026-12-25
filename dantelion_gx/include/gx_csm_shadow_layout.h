@@ -413,9 +413,12 @@ constexpr size_t   kMatParamAlphaPassObjOffset     = 0x20u;       // ptr -> *(u3
 constexpr uint64_t kVmaPtrLightMgrSingleton     = 0x05540dd8ULL; // Global GXLightManager*
 constexpr size_t kLightMgrEnvHostPtrOffset      = 0x5880u; // -> +0x978 = EnvProbeMap*
 constexpr size_t kEnvHostProbeMapPtrOffset      = 0x978u;
-constexpr size_t kLightMgrEnvTableBaseOffset    = 0x58a0u; // void* tbl[lo] -> +hi*48+4 = mat_id
+constexpr size_t kLightMgrLightEnvTableOffset   = 0x5898u; // LightEnvTable object (passed to 0x22193d0)
+constexpr size_t kLightMgrEnvTableBaseOffset    = 0x58a0u; // void* tbl[8] -> +hi*48+4 = live mat_id (0..223)
+constexpr size_t kLightMgrLightEnvCountOffset   = 0x58e0u; // uint32_t count[8] per worker
 constexpr size_t kLightMgrUseEnvTableFlagOffset = 0x5940u; // u8 != 0 -> LightEnvTable else EnvProbeMap
 constexpr size_t kLightMgrDefaultTintCbWrapOff  = 0x5a38u; // void* wrap -> [+0x00] = CGBuffer* (PS CB0 tint)
+constexpr uint64_t kVmaFnLightEnvTableFindOrInsert = 0x022193d0ULL; // uint64_t (void* tbl, const void* p108, p110, p120, p128, float f118, f130)
 
 constexpr size_t kModelInsLightEnvObjOffset     = 0x60u;   // d30 (ModelIns + 0x60, 0x1d6f9d0:5161)
 constexpr size_t kMapClusterBLightEnvObjOffset  = 0x230u;  // d30 (MapClusterB + 0x230, 0x1d247dc)
@@ -428,7 +431,12 @@ constexpr size_t kLightEnvObjFlagD0Offset       = 0xd0u;   // u8 != 0 -> force i
 constexpr size_t kLightEnvObjFlagD1Offset       = 0xd1u;   // u8 != 0 -> force identity lm_uv & skip per-entity DOL
 constexpr size_t kDrawParamInstAlphaOffset      = 0xecu;   // float inst_alpha (item_env+0xe0 vec4.w)
 constexpr size_t kDrawParamLightEnvKeyOffset    = 0x100u;  // uint64_t (lo, hi) key into LightEnvTable
-constexpr size_t kDrawParamProbeKeyOffset       = 0x108u;  // uint64_t key into EnvProbeMap
+constexpr size_t kDrawParamProbeKeyOffset       = 0x108u;  // uint64_t k0 (also EnvProbeMap key)
+constexpr size_t kDrawParamLightEnvK1Offset     = 0x110u;  // uint64_t k1
+constexpr size_t kDrawParamLightEnvF0Offset     = 0x118u;  // float f0
+constexpr size_t kDrawParamLightEnvK2Offset     = 0x120u;  // uint64_t k2
+constexpr size_t kDrawParamLightEnvK3Offset     = 0x128u;  // uint64_t k3
+constexpr size_t kDrawParamLightEnvF1Offset     = 0x130u;  // float f1
 constexpr size_t kDrawParamAmbWOffset           = 0x158u;  // float amb_w (item_env+0x14c vec4.w -> RT5.w)
 
 constexpr size_t kResolvedMatParamBlkOffset     = 0xe0u;   // r12 in sub_0edccc0 (VS/PS/GS CB2 overrides)
@@ -845,4 +853,9 @@ __attribute__((visibility("hidden"))) uint32_t bb_gx_fill_active_draw_group(uint
 // captures live Camera CB (+0x15d0), true PS CB9 (g_last_gparam_cb9), default tint CB, frustum planes,
 // and emits Op::GbufMdiDraw (deferred on CPU 3 until the first 6-MRT G-Buffer draw of pass 0x3e).
 __attribute__((visibility("hidden"))) void bb_gx_emit_gbuf_mdi_draw(void* pRenderCtx, uint64_t visMask64, uint64_t packedFrameFlags) noexcept;
+// Resolves per-frame compacted `LightEnvTable` indices (`0..223`, `0xFF` = static fallback) for all
+// active static entities visited during `frameId`'s Main Scene pass (called after `0x2219540`).
+__attribute__((visibility("hidden"))) uint32_t bb_gx_resolve_gbuf_live_mat_ids(
+    uint32_t frameId, uint8_t* outIds, uint32_t maxIds,
+    uint32_t* outActive, uint32_t* outResolved, uint32_t* outSampleId) noexcept;
 }
